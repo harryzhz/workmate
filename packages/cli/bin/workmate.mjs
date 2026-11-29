@@ -34,6 +34,7 @@ import { homedir, networkInterfaces } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { migrateFromDshHome, runDbCliCommand } from '@workmate/workbench/db-cli'
+import { runWorkmateCutover } from './cutover.mjs'
 import { runWorkmateHelperCli } from './workmate-helper.mjs'
 
 const WORKMATE_PACKAGE_NAME = '@harryzhz/workmate'
@@ -50,6 +51,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
   workmate logs [--tail 80] [--home <目录>]
   workmate open [--home <目录>] [--print-only]
   workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--json]
+  workmate cutover [--from ~/.dsh] [--to ~/.workmate] [--host <IP>] [--port <端口>] [--old-label <label>] [--new-label <label>] [--cleanup-global|--no-cleanup-global] [--json]
   workmate home [--home <目录>]
 
 数字伙伴协作与运维命令：
@@ -655,6 +657,77 @@ function runMigrate(args) {
   }
 }
 
+async function runCutover(args) {
+  let from
+  let to
+  let explicitHost
+  let explicitPort
+  let oldLabel
+  let newLabel
+  let cleanupGlobal
+  let skipDrain = false
+  let drainTimeoutSec = 45
+  let healthTimeoutSec = 45
+  let notifyBot
+  let notifyChat
+  let logFile
+  let json = false
+
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i]
+    if (t === '--from' && args[i + 1]) from = args[++i]
+    else if (t.startsWith('--from=')) from = t.slice('--from='.length)
+    else if (t === '--to' && args[i + 1]) to = args[++i]
+    else if (t.startsWith('--to=')) to = t.slice('--to='.length)
+    else if (t === '--host' && args[i + 1]) explicitHost = args[++i]
+    else if (t.startsWith('--host=')) explicitHost = t.slice('--host='.length)
+    else if (t === '--port' && args[i + 1]) explicitPort = args[++i]
+    else if (t.startsWith('--port=')) explicitPort = t.slice('--port='.length)
+    else if (t === '--old-label' && args[i + 1]) oldLabel = args[++i]
+    else if (t.startsWith('--old-label=')) oldLabel = t.slice('--old-label='.length)
+    else if (t === '--new-label' && args[i + 1]) newLabel = args[++i]
+    else if (t.startsWith('--new-label=')) newLabel = t.slice('--new-label='.length)
+    else if (t === '--cleanup-global') cleanupGlobal = true
+    else if (t === '--no-cleanup-global') cleanupGlobal = false
+    else if (t === '--skip-drain') skipDrain = true
+    else if (t === '--drain-timeout' && args[i + 1]) drainTimeoutSec = Math.max(5, Number(args[++i]) || 45)
+    else if (t === '--health-timeout' && args[i + 1]) healthTimeoutSec = Math.max(10, Number(args[++i]) || 45)
+    else if (t === '--notify-bot' && args[i + 1]) notifyBot = args[++i]
+    else if (t === '--notify-chat' && args[i + 1]) notifyChat = args[++i]
+    else if (t === '--log-file' && args[i + 1]) logFile = args[++i]
+    else if (t === '--json') json = true
+  }
+
+  const packageRoot = locatePackageRoot()
+  const kernelBin = locateKernelBinary(packageRoot)
+  const result = await runWorkmateCutover({
+    from,
+    to,
+    explicitHost,
+    explicitPort,
+    oldLabel,
+    newLabel,
+    cleanupGlobal,
+    skipDrain,
+    drainTimeoutSec,
+    healthTimeoutSec,
+    notifyBot,
+    notifyChat,
+    logFile,
+    packageRoot,
+    kernelBin,
+    ensureWorkmateProfile,
+    migrateFromDshHome,
+    detectLanIpv4,
+    startDaemonFallback: async ({ home, host, port }) => {
+      await runStart(['--home', home, '--host', host, '--port', String(port), '-d'], true)
+    },
+  })
+  if (json) {
+    console.log(JSON.stringify(result, null, 2))
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2)
   const cmd = argv[0]
@@ -701,6 +774,11 @@ async function main() {
 
   if (cmd === 'migrate') {
     runMigrate(argv.slice(1))
+    return
+  }
+
+  if (cmd === 'cutover') {
+    await runCutover(argv.slice(1))
     return
   }
 

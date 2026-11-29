@@ -85,7 +85,7 @@ function assertNotLiveLocked(dataDir: string, force: boolean, action: string): v
   const lock = inspectInstanceLockFile(dataDir)
   if (lock.locked && lock.alive) {
     throw new Error(
-      `检测到 dsh-lark-bridge 实例正在运行（PID=${lock.pid}），为避免并发写入冲突，已拒绝执行 \`db ${action}\`。请先停止服务后再重试，或确认无写入风险后传入 --force。`,
+      `检测到 WorkMate 实例正在运行（PID=${lock.pid}），为避免并发写入冲突，已拒绝执行 \`db ${action}\`。请先停止服务后再重试，或确认无写入风险后传入 --force。`,
     )
   }
 }
@@ -279,7 +279,7 @@ export function runDbCliCommand(
     assertNotLiveLocked(dataDir, force, 'rollback')
     const fromPath = typeof flags.from === 'string' ? resolve(flags.from) : ''
     if (!fromPath) {
-      throw new Error('用法：lark-bridge db rollback --from <backup.json> [--to-json] [--data-dir <dir>]')
+      throw new Error('用法：workmate db rollback --from <backup.json> [--to-json] [--data-dir <dir>]')
     }
     const result = rollbackDbFromJson(dataDir, fromPath, {
       toJsonOnly: Boolean(flags['to-json']),

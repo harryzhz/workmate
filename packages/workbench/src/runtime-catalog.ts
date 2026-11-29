@@ -598,7 +598,7 @@ export class RuntimeCatalog {
 
     if (input.requireNativeModel && this.ctx.llm && (!provider || !model)) {
       throw new Error(
-        `内置运行时 "${presetId || 'standard'}" 缺少可用的原生模型配置（provider/model）：请先在 DSH「设置 → 模型」中配置原生模型服务商并设置默认模型，或在本智能体配置中指定可用模型。`,
+        `内置运行时 "${presetId || 'standard'}" 缺少可用的原生模型配置（provider/model）：请先在 WorkMate「设置 → 模型」中配置原生模型服务商并设置默认模型，或在本数字伙伴配置中指定可用模型。`,
       )
     }
 

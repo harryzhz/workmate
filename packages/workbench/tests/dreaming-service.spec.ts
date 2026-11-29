@@ -720,7 +720,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     })
     expect(failedState.status).toBe('failed')
     expect(failedState.processedSessionIds).not.toContain('sess-dream-src-1')
-    expect(capturedPrompts[0]).toContain('lark-bridge memory upsert')
+    expect(capturedPrompts[0]).toContain('workmate memory upsert')
     expect(capturedPrompts[0]).toContain(memory.memoryMarkdownPath('dream-mem-bot'))
 
     // 2. Retry with real Memory writes -> succeeds, records exact memoryStats & advances watermark!

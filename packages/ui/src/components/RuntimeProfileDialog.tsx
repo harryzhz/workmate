@@ -654,7 +654,7 @@ export function RuntimeProfilePanel({
             {caps.supportsExposeAsPreset && (
               <SettingRow
                 title="同步为 DSH 预设"
-                desc="开启后可在 DSH 原生新建会话中直接选择"
+                desc="开启后可在 WorkMate 新建会话中直接选择"
               >
                 <Switch
                   label="同步为 DSH 预设"

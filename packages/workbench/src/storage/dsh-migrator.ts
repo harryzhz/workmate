@@ -215,7 +215,12 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
     copiedItems.push(entry)
   }
 
-  const homeExtraDirs: Array<{ readonly rel: string; readonly src: string; readonly dest: string }> = []
+  const homeExtraDirs: Array<{
+    readonly rel: string
+    readonly src: string
+    readonly dest: string
+    readonly sensitiveFile?: boolean
+  }> = []
   if (sourceHome) {
     const extSrc = join(sourceHome, 'external-agents')
     if (existsSync(extSrc) && statSync(extSrc).isDirectory()) {
@@ -226,8 +231,24 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
       })
       copiedItems.push('external-agents/')
     }
+    for (const fileName of [
+      '.credentials.yaml',
+      'cordis.patch.yml',
+      'cordis.patch.yml.arkcli-custom.json',
+    ]) {
+      const srcFile = join(sourceHome, fileName)
+      if (existsSync(srcFile) && statSync(srcFile).isFile()) {
+        homeExtraDirs.push({
+          rel: fileName,
+          src: srcFile,
+          dest: join(targetHome, fileName),
+          sensitiveFile: true,
+        })
+        copiedItems.push(fileName)
+      }
+    }
     if (includeSessions) {
-      for (const dirName of ['sessions', 'storages']) {
+      for (const dirName of ['sessions', 'storages', 'attachments']) {
         const srcDir = join(sourceHome, dirName)
         if (existsSync(srcDir) && statSync(srcDir).isDirectory()) {
           homeExtraDirs.push({
@@ -305,9 +326,16 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
     }
   }
 
-  // 3. Copy external-agents profiles and (optionally) session history when migrating from DSH home
+  // 3. Copy external-agents profiles, LLM credentials/config, and (optionally) session history when migrating from DSH home
   for (const item of homeExtraDirs) {
     cpSync(item.src, item.dest, { recursive: true, force: true })
+    if (item.sensitiveFile && process.platform !== 'win32') {
+      try {
+        chmodSync(item.dest, 0o600)
+      } catch {
+        // Ignore chmod failure on unsupported filesystems.
+      }
+    }
   }
 
   // Verify target database is readable after migration

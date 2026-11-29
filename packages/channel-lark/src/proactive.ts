@@ -280,7 +280,7 @@ export interface ProactiveSessionReminderInput {
 /**
  * Injected as a compact `<proactive>` directive on the first turn of a session when
  * proactive capabilities are enabled. Carries only dynamic runtime config, trigger/non-trigger
- * boundaries, and hard isolation redlines; full CLI flags and examples live in the `lark-bridge` skill.
+ * boundaries, and hard isolation redlines; full CLI flags and examples live in the `workmate` skill.
  */
 export function composeProactiveSessionReminder(
   input: ProactiveSessionReminderInput,
@@ -309,16 +309,16 @@ export function composeProactiveSessionReminder(
             : ''
     const maxChainDays = Math.round(MAX_REMINDER_CHAIN_WINDOW_MS / (24 * 3_600_000))
     lines.push(
-      `- **主动跟进提醒（\`lark-bridge reminder\`）**：用于待闭环锚点（发版/止损/待审/下周待办/群委派 A@B）；纯问答或已有 \`schedule\` 不建。首条可设未来日期（无时间紧急 10m、常规 1h），工作日必调 \`lark-bridge workday\`。群聊必 \`--mention\`（按需 \`--cc\`）；先 \`list\` 去重，续查限 ${MAX_REMINDER_CHAIN_DEPTH} 次/${maxChainDays} 天，闭环调 \`lark-bridge silence\`；${modeRule}${quietRule}，见 \`lark-bridge\` 技能。`,
+      `- **主动跟进提醒（\`workmate reminder\`）**：用于待闭环锚点（发版/止损/待审/下周待办/群委派 A@B）；纯问答或已有 \`schedule\` 不建。首条可设未来日期（无时间紧急 10m、常规 1h），工作日必调 \`workmate workday\`。群聊必 \`--mention\`（按需 \`--cc\`）；先 \`list\` 去重，续查限 ${MAX_REMINDER_CHAIN_DEPTH} 次/${maxChainDays} 天，闭环调 \`workmate silence\`；${modeRule}${quietRule}，见 \`lark-bridge\` 技能。`,
     )
   }
 
   if (config.autoCodeEnabled) {
     const reminderPairSuffix = config.remindersEnabled
-      ? '（错峰提审配 `lark-bridge reminder create --worktree <path> --branch <branch> [--pr <url>]`）'
+      ? '（错峰提审配 `workmate reminder create --worktree <path> --branch <branch> [--pr <url>]`）'
       : ''
     lines.push(
-      `- **隔离编码（\`lark-bridge worktree\`）**：仅限根因明确可验证缺陷或共识小改；模糊或大改只给方案。**严禁直改主目录**，用 \`lark-bridge worktree create <slug> --prefix "${config.branchPrefix}"\` 在 \`${absWorkDir}/.worktrees/<slug>\` 验证提审${reminderPairSuffix}。`,
+      `- **隔离编码（\`workmate worktree\`）**：仅限根因明确可验证缺陷或共识小改；模糊或大改只给方案。**严禁直改主目录**，用 \`workmate worktree create <slug> --prefix "${config.branchPrefix}"\` 在 \`${absWorkDir}/.worktrees/<slug>\` 验证提审${reminderPairSuffix}。`,
     )
   }
 
@@ -377,43 +377,43 @@ export function composeReminderTriggerPrompt(input: ReminderTriggerPromptInput):
       .map((s) => `${s.id}「${s.title}」(计划 ${s.scheduledAt})`)
       .join('；')
     const moreSuffix =
-      remaining > 0 ? `；另有 ${remaining} 条待触发（运行 \`lark-bridge reminder list\` 查看）` : ''
+      remaining > 0 ? `；另有 ${remaining} 条待触发（运行 \`workmate reminder list\` 查看）` : ''
     innerLines.push(
-      `- 同源待触发提醒：${sibs}${moreSuffix}（若整体事项已提前闭环，运行 \`lark-bridge reminder cancel <id>\` 取消冗余提醒；需跟进下一阶段时运行 \`lark-bridge reminder create ...\`）`,
+      `- 同源待触发提醒：${sibs}${moreSuffix}（若整体事项已提前闭环，运行 \`workmate reminder cancel <id>\` 取消冗余提醒；需跟进下一阶段时运行 \`workmate reminder create ...\`）`,
     )
   }
 
   const currentDepth = item.chainDepth ?? 0
   if (currentDepth >= MAX_REMINDER_CHAIN_DEPTH) {
     innerLines.push(
-      `- 链式续查额度：${currentDepth}/${MAX_REMINDER_CHAIN_DEPTH}（**本轮为链末次核查，系统已禁止继续创建续查提醒**；若事项仍未闭环请直接提醒主负责人${ccList.length > 0 ? '并 cc 抄送人' : ''}处理，或建议改用周期性 \`lark-bridge schedule\`）`,
+      `- 链式续查额度：${currentDepth}/${MAX_REMINDER_CHAIN_DEPTH}（**本轮为链末次核查，系统已禁止继续创建续查提醒**；若事项仍未闭环请直接提醒主负责人${ccList.length > 0 ? '并 cc 抄送人' : ''}处理，或建议改用周期性 \`workmate schedule\`）`,
     )
   } else {
     innerLines.push(
-      `- 链式续查额度：${currentDepth}/${MAX_REMINDER_CHAIN_DEPTH}（严禁将单次提醒用作无限轮询；若确需顺延复查且未超上限，须拉大间隔且仅写增量要点，勿复制长段历史日志；跨天/下周顺延前先用 \`lark-bridge workday\` 确认工作日）`,
+      `- 链式续查额度：${currentDepth}/${MAX_REMINDER_CHAIN_DEPTH}（严禁将单次提醒用作无限轮询；若确需顺延复查且未超上限，须拉大间隔且仅写增量要点，勿复制长段历史日志；跨天/下周顺延前先用 \`workmate workday\` 确认工作日）`,
     )
   }
 
   const checkGuideline =
     item.origin.chatType === 'group'
-      ? '  1. 同时核查原话题与群主消息流（运行 `lark-bridge history --limit 20` 及 `lark-bridge history --thread none --limit 20`），并按需核对关联提交/PR/工单/部署状态。'
-      : '  1. 先按下方指令核查最新事实（如 `lark-bridge history` 查看最新消息、检查仓库提交/分支/PR 或部署状态）。'
+      ? '  1. 同时核查原话题与群主消息流（运行 `workmate history --limit 20` 及 `workmate history --thread none --limit 20`），并按需核对关联提交/PR/工单/部署状态。'
+      : '  1. 先按下方指令核查最新事实（如 `workmate history` 查看最新消息、检查仓库提交/分支/PR 或部署状态）。'
 
   const deferLine =
     item.origin.chatType === 'group' && currentDepth < MAX_REMINDER_CHAIN_DEPTH
-      ? '  3. 若主负责人已回复（如“收到/在看/稍后处理”）但**尚未给出最终结果**：不要在群内重复催办，请结合承诺时间或自适应延迟（紧急故障 10–30m，常规协作/CR/审批 1–2h；跨天/下周顺延先用 `lark-bridge workday` 核对工作日）运行 `lark-bridge reminder create` 顺延复查（保留 `--mention` 主负责人与 `--cc` 抄送人），再调用 `lark-bridge silence --reason "负责人已响应，已顺延复查"` 静默。'
+      ? '  3. 若主负责人已回复（如“收到/在看/稍后处理”）但**尚未给出最终结果**：不要在群内重复催办，请结合承诺时间或自适应延迟（紧急故障 10–30m，常规协作/CR/审批 1–2h；跨天/下周顺延先用 `workmate workday` 核对工作日）运行 `workmate reminder create` 顺延复查（保留 `--mention` 主负责人与 `--cc` 抄送人），再调用 `workmate silence --reason "负责人已响应，已顺延复查"` 静默。'
       : undefined
 
   const outputStepNum = deferLine ? 4 : 3
   const outputGuideline =
     item.origin.chatType === 'group'
-      ? `  ${outputStepNum}. 若需发出消息：**群聊提醒严禁无 @ 群发**，必须以 \`<at id="ou_xxx">姓名</at>\` 明确 @ 主负责人，有抄送或关注人员时通过 \`cc <at id="ou_xxx">姓名</at>\` 一并周知；正文直接说明具体事项或询问当前进展（像群内同事自然沟通，勿将系统或提醒指令中的语气要求字面写进正文，且不武断断言“未处理”）；未给出 \`open_id\` 时先运行 \`lark-bridge members --query <姓名>\` 按需查询本群真实 ID，禁止编造或跨应用混用；勿用 \`lark-bridge send\` 重复发送正文。`
-      : `  ${outputStepNum}. 若需发出消息，直接输出简洁的简体中文 Markdown 正文说明事项或待确认点（勿将系统或提醒指令中的语气要求字面写进正文，勿用 \`lark-bridge send\` 重复发送正文）。`
+      ? `  ${outputStepNum}. 若需发出消息：**群聊提醒严禁无 @ 群发**，必须以 \`<at id="ou_xxx">姓名</at>\` 明确 @ 主负责人，有抄送或关注人员时通过 \`cc <at id="ou_xxx">姓名</at>\` 一并周知；正文直接说明具体事项或询问当前进展（像群内同事自然沟通，勿将系统或提醒指令中的语气要求字面写进正文，且不武断断言“未处理”）；未给出 \`open_id\` 时先运行 \`workmate members --query <姓名>\` 按需查询本群真实 ID，禁止编造或跨应用混用；勿用 \`workmate send\` 重复发送正文。`
+      : `  ${outputStepNum}. 若需发出消息，直接输出简洁的简体中文 Markdown 正文说明事项或待确认点（勿将系统或提醒指令中的语气要求字面写进正文，勿用 \`workmate send\` 重复发送正文）。`
 
   innerLines.push(
     '- 执行准则：',
     checkGuideline,
-    `  2. 若事项已完成、已取消或无需干预，优先运行 \`lark-bridge silence --reason "<简短原因>"\`（或仅输出 \`${REMINDER_SILENT_SENTINEL}\`）静默归档。`,
+    `  2. 若事项已完成、已取消或无需干预，优先运行 \`workmate silence --reason "<简短原因>"\`（或仅输出 \`${REMINDER_SILENT_SENTINEL}\`）静默归档。`,
     ...(deferLine ? [deferLine] : []),
     outputGuideline,
     '</reminder_trigger>',

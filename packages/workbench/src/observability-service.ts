@@ -2158,8 +2158,9 @@ export class ObservabilityService {
     const dbBytes = stats.dbBytes
     const walShmBytes = stats.walBytes + stats.shmBytes
 
-    // Only scan sibling DSH directories when dataDir follows the canonical `<dshHome>/lark-bridge` layout.
-    const hasCanonicalDshParent = basename(dataDir) === 'lark-bridge'
+    // Only scan sibling home directories when dataDir follows `<home>/workmate` or legacy `<home>/lark-bridge`.
+    const dataDirName = basename(dataDir)
+    const hasCanonicalDshParent = dataDirName === 'workmate' || dataDirName === 'lark-bridge'
     const dshHome = hasCanonicalDshParent ? dirname(dataDir) : null
 
     const [
@@ -2201,7 +2202,7 @@ export class ObservabilityService {
     const rawCategories: Array<Omit<StorageCategoryEntry, 'sharePct'>> = [
       {
         id: 'dsh_sessions',
-        label: 'DSH 会话归档',
+        label: '会话归档',
         pathLabel: 'sessions/',
         scope: 'dsh',
         bytes: dshSessionsStat.bytes,
@@ -2209,8 +2210,8 @@ export class ObservabilityService {
       },
       {
         id: 'bridge_db',
-        label: '桥接主库 (SQLite)',
-        pathLabel: 'lark-bridge/lark-bridge.db',
+        label: 'WorkMate 主库 (SQLite)',
+        pathLabel: `${dataDirName}/lark-bridge.db`,
         scope: 'bridge',
         bytes: effectiveDbBytes,
         fileCount: effectiveDbBytes > 0 ? 1 : 0,
@@ -2218,7 +2219,7 @@ export class ObservabilityService {
       {
         id: 'bridge_wal',
         label: 'SQLite WAL / SHM',
-        pathLabel: 'lark-bridge/lark-bridge.db-wal',
+        pathLabel: `${dataDirName}/lark-bridge.db-wal`,
         scope: 'bridge',
         bytes: walShmBytes,
         fileCount: walShmBytes > 0 ? 2 : 0,
@@ -2233,8 +2234,8 @@ export class ObservabilityService {
       },
       {
         id: 'bridge_backups',
-        label: '桥接历史备份',
-        pathLabel: 'lark-bridge/backups/',
+        label: '历史备份',
+        pathLabel: `${dataDirName}/backups/`,
         scope: 'bridge',
         bytes: backupsStat.bytes,
         fileCount: backupsStat.fileCount,
@@ -2250,7 +2251,7 @@ export class ObservabilityService {
       {
         id: 'bridge_memory_dream',
         label: '记忆镜像与 Dreaming',
-        pathLabel: 'lark-bridge/memory & dreaming',
+        pathLabel: `${dataDirName}/memory & dreaming`,
         scope: 'bridge',
         bytes: memoryStat.bytes + dreamingStat.bytes + bridgeOtherStat.bytes,
         fileCount: memoryStat.fileCount + dreamingStat.fileCount + bridgeOtherStat.fileCount,

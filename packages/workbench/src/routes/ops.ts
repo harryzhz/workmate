@@ -244,7 +244,7 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
       const bot = manager.store.getBot(botId)
       const botName =
         bot?.name ??
-        (typeof body.botName === 'string' && body.botName.trim() ? body.botName.trim() : 'DSH 控制台')
+        (typeof body.botName === 'string' && body.botName.trim() ? body.botName.trim() : 'WorkMate 控制台')
       const issued = manager.issueConsoleLoginLink({
         botId: bot?.id ?? botId,
         botName,

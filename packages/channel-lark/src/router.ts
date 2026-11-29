@@ -314,7 +314,7 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
       // Explicit mid-thread quotes keep a minimal pointer without re-sending body/images.
       if (!msg.rootId || msg.parentId !== msg.rootId) {
         bodyLines.push(
-          `引用消息：${msg.parentId}（内容已在本会话前文中，可直接结合上文回复；若前文已被压缩可运行 \`lark-bridge message ${msg.parentId}\` 查原文）`,
+          `引用消息：${msg.parentId}（内容已在本会话前文中，可直接结合上文回复；若前文已被压缩可运行 \`workmate message ${msg.parentId}\` 查原文）`,
         )
       }
     } else {
@@ -337,11 +337,11 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
         }
         if (q.imageCount > q.attachedImageCount) {
           notes.push(
-            `另有 ${q.imageCount - q.attachedImageCount} 张引用图片未附带，可运行 \`lark-bridge message ${msg.parentId}\` 查看`,
+            `另有 ${q.imageCount - q.attachedImageCount} 张引用图片未附带，可运行 \`workmate message ${msg.parentId}\` 查看`,
           )
         }
         if (truncated || q.hasUnfetchedResources) {
-          notes.push(`完整内容或附件可运行 \`lark-bridge message ${msg.parentId}\``)
+          notes.push(`完整内容或附件可运行 \`workmate message ${msg.parentId}\``)
         }
         const quoteContent =
           displayText || (q.imageCount > 0 ? `[图片消息，共 ${q.imageCount} 张]` : `[${q.msgType}]`)
@@ -353,19 +353,19 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
         )
       } else {
         bodyLines.push(
-          `引用消息：${msg.parentId}（查看全文或下载附件：\`lark-bridge message ${msg.parentId}\`）`,
+          `引用消息：${msg.parentId}（查看全文或下载附件：\`workmate message ${msg.parentId}\`）`,
         )
       }
     }
   }
   if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
     bodyLines.push(
-      `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`lark-bridge silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`,
+      `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`,
     )
   }
   if (input.includeFullGuide !== false) {
     bodyLines.push(
-      '飞书工具：发送本地图片/文件/卡片、读取群或话题历史、查询本群成员 `open_id`（`<at id="ou_xxx">姓名</at>`）及管理提醒/定时任务，使用 `lark-bridge` CLI（见 `lark-bridge` 技能）。',
+      '飞书工具：发送本地图片/文件/卡片、读取群或话题历史、查询本群成员 `open_id`（`<at id="ou_xxx">姓名</at>`）及管理提醒/定时任务，使用 `workmate` CLI（见 `workmate` 技能）。',
     )
   }
 
@@ -418,12 +418,12 @@ export function composeScheduleContextReminder(input: ScheduleContextReminderInp
 
   if (input.workday) {
     lines.push(
-      `- 今日日历（确定性工具判定，勿自行推算）：${input.workday.date} ${describeWorkdayReason(input.workday)}；如需判断其他日期是否为工作日/非工作日，运行 \`lark-bridge workday [YYYY-MM-DD]\`。`,
+      `- 今日日历（确定性工具判定，勿自行推算）：${input.workday.date} ${describeWorkdayReason(input.workday)}；如需判断其他日期是否为工作日/非工作日，运行 \`workmate workday [YYYY-MM-DD]\`。`,
     )
   }
 
   if (!input.enabled || input.targets.length === 0) {
-    lines.push('通知目标：未配置默认群（如需主动推送飞书消息，使用 `lark-bridge send`）。')
+    lines.push('通知目标：未配置默认群（如需主动推送飞书消息，使用 `workmate send`）。')
     lines.push('</schedule>')
     return lines.join('\n')
   }
@@ -447,8 +447,8 @@ export function composeScheduleContextReminder(input: ScheduleContextReminderInp
         : '每次执行均输出汇总结果；'
 
   lines.push(
-    `- 输出规则：直接输出简体中文 Markdown 报告（${outputRule}勿用 \`lark-bridge send\` 重复发送正文；附带本地图片/文件时再用 \`lark-bridge send\`）。`,
-    `- 提及规则：如需 @ 群成员，先运行 \`lark-bridge members --bot <botId> --chat <chatId> --query <姓名>\` 按需获取本群真实 \`open_id\`，再输出 \`<at id="ou_xxx">姓名</at>\`；不在群内人员写姓名并标注「（不在本群）」，禁止编造或跨应用混用 \`open_id\`。`,
+    `- 输出规则：直接输出简体中文 Markdown 报告（${outputRule}勿用 \`workmate send\` 重复发送正文；附带本地图片/文件时再用 \`workmate send\`）。`,
+    `- 提及规则：如需 @ 群成员，先运行 \`workmate members --bot <botId> --chat <chatId> --query <姓名>\` 按需获取本群真实 \`open_id\`，再输出 \`<at id="ou_xxx">姓名</at>\`；不在群内人员写姓名并标注「（不在本群）」，禁止编造或跨应用混用 \`open_id\`。`,
   )
   lines.push('</schedule>')
   return lines.join('\n')

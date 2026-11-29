@@ -48,11 +48,11 @@ const P2P_HELP_TEXT = [
   '可用命令：',
   '/status - 查看当前会话、工作区与接管链接',
   '/cot [on|off|status] - 查看或开关原生思考过程展示',
-  '/console - 获取 DSH 管理面一次性登录链接（仅限管理员）',
+  '/console - 获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
   '/cancel - 中断执行中的任务',
-  '/agent <运行时 ID> [启动配置 ID] - 切换智能体默认运行时或启动配置',
+  '/agent <运行时 ID> [启动配置 ID] - 切换数字伙伴默认运行时或启动配置',
   '/model [模型 ID] [思考强度] - 查看可用模型列表或切换当前会话模型',
 ].join('\n')
 
@@ -61,15 +61,15 @@ const GROUP_HELP_TEXT = [
   '/status - 查看当前会话、工作区与会话链接',
   '/model [模型 ID] [思考强度] - 查看当前会话可用模型，或仅切换当前会话模型（不改群默认配置）',
   '/cot [on|off|inherit|status] - 查看或开关本群思考过程展示（修改仅限管理员）',
-  '/console - 私聊获取 DSH 管理面一次性登录链接（仅限管理员）',
+  '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
   '/cancel - 中断执行中的任务',
-  '（安全限制：运行时 /agent 配置仅允许在 DSH 控制台或私聊中修改）',
+  '（安全限制：运行时 /agent 配置仅允许在 WorkMate 控制台或私聊中修改）',
 ].join('\n')
 
 const GROUP_AGENT_COMMAND_DENIED_TEXT =
-  '安全限制：群聊中禁止通过 /agent 修改运行时配置，请在 DSH 控制台或私聊中调整。'
+  '安全限制：群聊中禁止通过 /agent 修改运行时配置，请在 WorkMate 控制台或私聊中调整。'
 
 function formatRuntimeWithProfile(presetId: string, profileId?: string): string {
   return profileId ? `${presetId} (${profileId})` : presetId
@@ -170,8 +170,8 @@ async function handleCotCommand(
         ? '本群单独开启'
         : group?.cotEnabled === 'off'
           ? '本群单独关闭'
-          : `跟随智能体默认（${bot.cotEnabled ? '开启' : '关闭'}）`
-      : `智能体默认（${bot.cotEnabled ? '开启' : '关闭'}）`
+          : `跟随数字伙伴默认（${bot.cotEnabled ? '开启' : '关闭'}）`
+      : `数字伙伴默认（${bot.cotEnabled ? '开启' : '关闭'}）`
     const toolDesc = effective.toolResultEnabled ? '附带工具输出' : '仅展示工具标题'
     await reply(
       [
@@ -211,17 +211,17 @@ async function handleCotCommand(
     }
     if (admins.length === 0) {
       await reply(
-        `安全限制：尚未为智能体「${bot.name}」配置管理员，请在 DSH 控制台修改本群思考过程开关或先添加管理员。`,
+        `安全限制：尚未为数字伙伴「${bot.name}」配置管理员，请在 WorkMate 控制台修改本群思考过程开关或先添加管理员。`,
       )
       return
     }
     if (!admins.includes(senderOpenId)) {
-      await reply(`安全限制：仅智能体「${bot.name}」配置的管理员可在群聊中修改 /cot 开关。`)
+      await reply(`安全限制：仅数字伙伴「${bot.name}」配置的管理员可在群聊中修改 /cot 开关。`)
       return
     }
     const targetChatId = input.chatId?.trim() || group?.chatId?.trim() || ''
     if (!targetChatId) {
-      await reply('无法识别当前群聊 ID，请在 DSH 控制台修改思考过程开关。')
+      await reply('无法识别当前群聊 ID，请在 WorkMate 控制台修改思考过程开关。')
       return
     }
     const existingGroup = host.store.getGroup(bot.id, targetChatId) ?? group
@@ -234,7 +234,7 @@ async function handleCotCommand(
         ? '已为本群开启原生思考过程展示'
         : normalized === 'off'
           ? '已为本群关闭原生思考过程展示'
-          : `本群已恢复跟随智能体默认（当前为${bot.cotEnabled ? '开启' : '关闭'}）`
+          : `本群已恢复跟随数字伙伴默认（当前为${bot.cotEnabled ? '开启' : '关闭'}）`
     await reply(`${label}，从下一轮对话开始生效。`)
     return
   }
@@ -245,8 +245,8 @@ async function handleCotCommand(
   })
   await reply(
     normalized === 'on'
-      ? `已开启智能体「${bot.name}」默认原生思考过程展示，从下一轮对话开始生效。`
-      : `已关闭智能体「${bot.name}」默认原生思考过程展示，从下一轮对话开始生效。`,
+      ? `已开启数字伙伴「${bot.name}」默认原生思考过程展示，从下一轮对话开始生效。`
+      : `已关闭数字伙伴「${bot.name}」默认原生思考过程展示，从下一轮对话开始生效。`,
   )
 }
 
@@ -277,7 +277,7 @@ async function handleConsoleCommand(
       summary: '/console 已拒绝（未配置 adminUsers）',
     })
     await reply(
-      `安全限制：尚未为智能体「${bot.name}」配置管理员，请先在 DSH 控制台 → 飞书桥接 → 智能体配置中添加管理员后再使用 /console。`,
+      `安全限制：尚未为数字伙伴「${bot.name}」配置管理员，请先在 WorkMate 控制台 → 数字伙伴配置中添加管理员后再使用 /console。`,
     )
     return
   }
@@ -289,7 +289,7 @@ async function handleConsoleCommand(
       kind: 'command',
       summary: '/console 已拒绝（非管理员用户）',
     })
-    await reply(`安全限制：仅智能体「${bot.name}」配置的管理员可使用 /console 获取管理面登录链接。`)
+    await reply(`安全限制：仅数字伙伴「${bot.name}」配置的管理员可使用 /console 获取控制台登录链接。`)
     return
   }
 
@@ -299,12 +299,12 @@ async function handleConsoleCommand(
     adminOpenId: senderOpenId,
   })
   if (!issued) {
-    await reply('当前 DSH 服务未检测到可用的 Web 管理面入口，请确认 dsh web 已启动。')
+    await reply('当前 WorkMate 服务未检测到可用的 Web 控制台入口，请确认 workmate start 已启动。')
     return
   }
 
   const dmBody = [
-    `DSH 管理面一次性登录链接（${issued.expiresInSec} 秒内有效，单次使用）：`,
+    `WorkMate 控制台一次性登录链接（${issued.expiresInSec} 秒内有效，单次使用）：`,
     issued.url,
     '',
     '使用说明：',

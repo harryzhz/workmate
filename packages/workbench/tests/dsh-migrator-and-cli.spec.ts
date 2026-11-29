@@ -55,6 +55,8 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
     writeFileSync(join(srcDataDir, 'bridge.lock'), '{"pid":99999}\n', 'utf8')
     mkdirSync(join(srcHome, 'external-agents'), { recursive: true })
     writeFileSync(join(srcHome, 'external-agents', 'profiles.json'), '{"profiles":[]}\n', 'utf8')
+    writeFileSync(join(srcHome, '.credentials.yaml'), 'demo: test_placeholder\n', 'utf8')
+    writeFileSync(join(srcHome, 'cordis.patch.yml'), '- id: agent-default-model\n', 'utf8')
 
     // 1. Dry-run reports exact counts without touching destination
     const dry = migrateFromDshHome({ from: srcHome, to: targetHome, dryRun: true })
@@ -75,6 +77,8 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
     expect(existsSync(join(targetHome, 'workmate', 'open-platform-session.json'))).toBe(true)
     expect(existsSync(join(targetHome, 'workmate', 'cli-endpoint.json'))).toBe(false)
     expect(existsSync(join(targetHome, 'external-agents', 'profiles.json'))).toBe(true)
+    expect(existsSync(join(targetHome, '.credentials.yaml'))).toBe(true)
+    expect(existsSync(join(targetHome, 'cordis.patch.yml'))).toBe(true)
 
     // 3. Re-running without --force refuses to overwrite existing DB
     expect(() => migrateFromDshHome({ from: srcHome, to: targetHome })).toThrow(/--force/)
@@ -113,5 +117,54 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
       encoding: 'utf8',
     })
     expect(stopOut).toContain('未在后台运行')
+  })
+
+  it('parses legacy LaunchAgent plists, derives WorkMate labels, renders new plists, and cleans legacy CLI/skills', async () => {
+    const cutoverMod = await import('../../cli/bin/cutover.mjs')
+    const samplePlist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.demo.dsh-web-e2e</string>
+  <key>ProgramArguments</key><array>
+    <string>/Users/demo/.local/bin/dsh</string>
+    <string>--profile</string><string>web</string>
+    <string>--host</string><string>127.0.0.1</string>
+    <string>--port</string><string>3890</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>DSH_HOME</key><string>/Users/demo/.dsh-e2e</string>
+    <key>PATH</key><string>/Users/demo/.dsh-e2e/lark-bridge/bin:/usr/bin:/bin</string>
+  </dict>
+</dict></plist>`
+
+    const parsed = cutoverMod.parseDshLaunchAgentPlist(samplePlist)
+    expect(parsed.label).toBe('com.demo.dsh-web-e2e')
+    expect(parsed.dshHome).toBe('/Users/demo/.dsh-e2e')
+    expect(parsed.host).toBe('127.0.0.1')
+    expect(parsed.port).toBe(3890)
+    expect(cutoverMod.deriveWorkmateLabel(parsed.label, '/Users/demo/.workmate-e2e')).toBe('com.demo.workmate-e2e')
+
+    const rendered = cutoverMod.renderWorkmateLaunchAgentPlist({
+      label: 'com.demo.workmate-e2e',
+      kernelBin: '/Users/demo/.local/share/workmate/node_modules/.bin/dsh',
+      workmateHome: '/Users/demo/.workmate-e2e',
+      host: '127.0.0.1',
+      port: 3890,
+      basePathEnv: parsed.envPath,
+    })
+    expect(rendered).toContain('<string>com.demo.workmate-e2e</string>')
+    expect(rendered).toContain('<key>WORKMATE_HOME</key>')
+    expect(rendered).toContain('/Users/demo/.workmate-e2e/workmate/bin')
+    expect(rendered).not.toContain('/lark-bridge/bin')
+
+    const fakeHome = makeTempDir('cutover-home-')
+    mkdirSync(join(fakeHome, '.local', 'bin'), { recursive: true })
+    mkdirSync(join(fakeHome, '.agents', 'skills', 'lark-bridge'), { recursive: true })
+    writeFileSync(join(fakeHome, '.local', 'bin', 'lark-bridge'), '#!/bin/sh\n', 'utf8')
+    writeFileSync(join(fakeHome, '.agents', 'skills', 'lark-bridge', 'SKILL.md'), '# old\n', 'utf8')
+
+    const removed = cutoverMod.cleanupLegacyGlobalArtifacts({ homeDir: fakeHome })
+    expect(removed).toHaveLength(2)
+    expect(existsSync(join(fakeHome, '.local', 'bin', 'lark-bridge'))).toBe(false)
+    expect(existsSync(join(fakeHome, '.agents', 'skills', 'lark-bridge'))).toBe(false)
   })
 })

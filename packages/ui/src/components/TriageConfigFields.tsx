@@ -408,7 +408,7 @@ export function TriageConfigFields({
       {nativeGroups.length === 0 && (
         <div className="fb-banner" data-tone="warn" style={{ margin: '12px 0 4px' }}>
           <div className="fb-row-desc" style={{ minWidth: 0, flex: 1 }}>
-            当前未检测到可用的 DSH 原生或自定义模型，请先在 DSH「设置 → 模型」配置至少一个轻量模型；未就绪期间消息将自动直通主运行时。
+            当前未检测到可用的原生或自定义模型，请先在「设置 → 模型」配置至少一个轻量模型；未就绪期间消息将自动直通主运行时。
           </div>
         </div>
       )}

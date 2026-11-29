@@ -581,7 +581,7 @@ export async function handleSessionOpen(
       status,
       status === 403
         ? '无权查看该会话。'
-        : '只读会话视图服务暂不可用，请确认 DSH Web 端服务已就绪。',
+        : '只读会话视图服务暂不可用，请确认 WorkMate Web 端服务已就绪。',
     )
     return
   }

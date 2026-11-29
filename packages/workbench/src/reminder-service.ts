@@ -461,7 +461,7 @@ export class ProactiveReminderService {
 
     if (origin.chatType === 'group' && normalizedMentions.length === 0) {
       throw new Error(
-        '群聊提醒必须至少指定一位主负责人（--mention <openId:姓名>），禁止无 @ 群发；请先运行 lark-bridge members --query <姓名> 查询本群成员真实 open_id',
+        '群聊提醒必须至少指定一位主负责人（--mention <openId:姓名>），禁止无 @ 群发；请先运行 workmate members --query <姓名> 查询本群成员真实 open_id',
       )
     }
 
@@ -706,7 +706,7 @@ export class ProactiveReminderService {
   ): string | undefined {
     const operator = operatorOpenId?.trim()
     if (!operator) {
-      return '无法确认操作者身份，请在 DSH 控制台处理提醒事项'
+      return '无法确认操作者身份，请在 WorkMate 控制台处理提醒事项'
     }
     const bot = this.host.store.getBot(item.origin.botId)
     const admins = bot?.adminUsers ?? []
@@ -720,7 +720,7 @@ export class ProactiveReminderService {
       return '仅本人或智能体管理员可操作该私聊提醒'
     }
     if (admins.length === 0) {
-      return '未配置智能体管理员，请在 DSH 控制台处理提醒事项'
+      return '未配置数字伙伴管理员，请在 WorkMate 控制台处理提醒事项'
     }
     return '仅智能体管理员可操作群内提醒事项'
   }
@@ -1212,7 +1212,7 @@ export class ProactiveReminderService {
 
       if (nextDepth > MAX_REMINDER_CHAIN_DEPTH) {
         throw new Error(
-          `已达到单次提醒链式续查上限（最多 ${MAX_REMINDER_CHAIN_DEPTH} 次续查），禁止继续自动轮询；若事项仍未闭环请直接提醒负责人处理，或改用周期性任务（lark-bridge schedule）`,
+          `已达到单次提醒链式续查上限（最多 ${MAX_REMINDER_CHAIN_DEPTH} 次续查），禁止继续自动轮询；若事项仍未闭环请直接提醒负责人处理，或改用周期性任务（workmate schedule）`,
         )
       }
 
@@ -1257,7 +1257,7 @@ export class ProactiveReminderService {
         )
       if (duplicate) {
         throw new Error(
-          `当前话题已存在待触发提醒 ${duplicate.id}「${duplicate.title}」（${formatFriendlyLocalTime(duplicate.scheduledAt)}），请使用 lark-bridge reminder update ${duplicate.id} 更新或先取消原提醒，禁止重复创建`,
+          `当前话题已存在待触发提醒 ${duplicate.id}「${duplicate.title}」（${formatFriendlyLocalTime(duplicate.scheduledAt)}），请使用 workmate reminder update ${duplicate.id} 更新或先取消原提醒，禁止重复创建`,
         )
       }
     }

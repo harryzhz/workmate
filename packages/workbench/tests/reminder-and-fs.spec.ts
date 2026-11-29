@@ -222,7 +222,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
     expect(silentResult.lastSessionId).toBeTruthy()
     expect(submittedReminderPrompts[0]).toContain('- 主负责人（必 @）：Sam(open_id="ou_dev_1")')
     expect(submittedReminderPrompts[0]).not.toContain('- 群成员：')
-    expect(submittedReminderPrompts[0]).toContain('lark-bridge members --query <姓名>')
+    expect(submittedReminderPrompts[0]).toContain('workmate members --query <姓名>')
     expect(silentResult.resultSummary).not.toContain('核查')
     expect(deliveredOutputs).toHaveLength(0)
     expect(archivedSessions).toHaveLength(0)
@@ -321,7 +321,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
       },
       { operatorOpenId: 'ou_member_1' },
     )
-    expect(unconfiguredAdminToast).toContain('未配置智能体管理员')
+    expect(unconfiguredAdminToast).toContain('未配置数字伙伴管理员')
     expect(store.getReminder(notifyItem.id)?.status).toBe('scheduled')
 
     // Configure adminUsers: non-admin rejected, admin succeeds
@@ -799,7 +799,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
     await reminders.runNow(hop3Id, baseNow + 14400_000)
     // Prompt injected on depth=3 explicitly warns agent not to re-chain
     expect(submittedPrompts[submittedPrompts.length - 1]).toContain('本轮为链末次核查')
-    expect(submittedPrompts[submittedPrompts.length - 1]).toContain('lark-bridge silence')
+    expect(submittedPrompts[submittedPrompts.length - 1]).toContain('workmate silence')
 
     // 6. Future reminder scheduled a full week ahead ("next week") still allows chained deferral once it fires
     const nextWeekTarget = new Date(baseNow + 8 * 24 * 3600_000)

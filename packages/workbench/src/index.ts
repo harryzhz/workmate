@@ -29,7 +29,7 @@ function defaultDataDir(): string {
   return join(workmateHome, 'workmate')
 }
 
-export function detectDefaultPublicBaseUrl(defaultPort = 3880): string {
+export function detectDefaultPublicBaseUrl(defaultPort = 3980): string {
   const ifaces = networkInterfaces()
   for (const list of Object.values(ifaces)) {
     for (const addr of list ?? []) {

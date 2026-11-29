@@ -1526,7 +1526,7 @@ function BotConversationAndMessageSection({
       </SettingRow>
       {draft.useInteractiveCard && (
         <>
-          <SettingRow title="附带会话链接" desc="卡片底部提供跳转 DSH 接管会话的入口">
+          <SettingRow title="附带会话链接" desc="卡片底部提供跳转 WorkMate 接管会话的入口">
             <Switch label="附带会话链接" checked={draft.dshSessionLinkInCard} onChange={(dshSessionLinkInCard) => patch({ dshSessionLinkInCard })} />
           </SettingRow>
           {draft.dshSessionLinkInCard && (

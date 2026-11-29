@@ -357,7 +357,7 @@ describe('/cot slash command, SQLite v12 migration, and turn-runner event forwar
         },
       })
       expect(store.getGroup('cot-bot', 'oc_group_1')?.cotEnabled).toBe('inherit')
-      expect(adminReplies.at(-1)).toContain('跟随智能体默认')
+      expect(adminReplies.at(-1)).toContain('跟随数字伙伴默认')
     } finally {
       store.close()
     }

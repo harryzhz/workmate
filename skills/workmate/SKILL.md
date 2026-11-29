@@ -1,36 +1,181 @@
 ---
 name: workmate
-description: WorkMate 数字伙伴控制台辅助技能与 CLI。用于在协作会话或自动化任务中查询当前绑定的数字伙伴与群上下文、获取真实群成员 OpenID、主动发送图片/文件附件/自定义飞书卡片/进度播报、读取群聊或话题历史消息与被引用消息附件、读写跨运行时团队长期记忆（memory）、管理一次性智能跟进提醒事项（reminder）、创建隔离 Git Worktree 分支（worktree），以及管理周期性定时任务（schedule）。
+description: WorkMate 数字伙伴控制台辅助技能与 CLI。用于在协作会话或自动化任务中查询当前绑定的数字伙伴与群上下文、获取应用级真实群成员 OpenID（用于 @ 提及）、主动发送图片/文件附件/自定义飞书卡片/进度播报、读取群聊或话题历史消息与被引用消息附件、读写跨运行时团队长期记忆（memory）、管理一次性智能跟进提醒事项（reminder）、创建隔离 Git Worktree 分支（worktree），以及管理周期性定时任务（schedule）。
 ---
 
 # WorkMate CLI 技能
 
-在 WorkMate 管理的协作会话中，通过 `workmate` CLI 访问团队记忆、协作空间历史、主动提醒、隔离 Worktree 和定时任务能力（零密钥暴露，自动感知当前会话上下文）。
+会话首轮与自动化任务通过两级 `<system_reminder>`（内含 `<role>`、`<proactive>`、`<memory>`、`<lark_context>`、`<substitute>`、`<listener>`、`<schedule>`、`<reminder_trigger>`、`<dream_job>` 等子标签）提供会话元数据与协作约束，并通过环境变量自动注入 `workmate` CLI（零密钥暴露，自动感知当前会话上下文）。
 
-## 常用命令
+## 一、使用边界
 
-- **服务管理**：
-  - `workmate start [--port 3980] [--host auto|127.0.0.1|<IP>] [-d|--daemon]`
-  - `workmate stop | restart | status | logs [--tail 80] | open`
-  - `workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force]`
-- **上下文与群成员**：
-  - `workmate context`
-  - `workmate members [--query <关键词>]`
-  - `workmate history [--thread <id|none>] [--limit <n>]`
-  - `workmate message <messageId>`
-- **主动发送与静默**：
-  - `workmate send [text] [--file <路径>] [--image <路径>] [--card-file <json>]`
-  - `workmate silence --reason "<原因>"`
-- **团队记忆（Memory）**：
-  - `workmate memory list|search|get|upsert|supersede|forget`
-- **跟进提醒（Reminder）**：
-  - `workmate reminder list|create|update|cancel|run`
-- **隔离修补（Worktree）**：
-  - `workmate worktree create <slug> --prefix "agent/"`
-  - `workmate worktree list`
-- **定时巡检（Schedule）**：
-  - `workmate schedule list|create|update|delete|bind|run`
-- **运维与自检**：
-  - `workmate doctor`
-  - `workmate db status|backup|verify`
-  - `workmate plugin status|check|update`
+1. **产物目录规范**：
+   - 工作区级桥接产物（引用消息附件下载、待上传图表、临时内容文件等）统一写入 `<workingDir>/.dsh-lark-bridge/`（自动写入 `.gitignore`），**禁止写入 `.local/`**。
+   - 主动代码修复与优化统一通过 `workmate worktree create <slug>` 在 `<workingDir>/.worktrees/<slug>` 创建隔离分支，**禁止直接修改主工作目录分支**。
+2. **输出与主动发送分工**：
+   - 常规文字/Markdown 回复直接作为当轮最终响应输出即可，不要再用 `workmate send` 重复发送同一份正文。
+   - 仅在发送本地图片/文件附件、原始飞书 Schema 2.0 卡片 JSON、中途阶段播报或跨群/跨人推送时调用 `workmate send`。
+   - 仅在旁听监听（`<listener>`）或主动提醒/定时巡检轮次判断**无需向飞书群发送任何消息**时，优先运行 `workmate silence --reason "<简要原因>"`（结构化静默控制面，即便末尾伴随总结说明也不会误发到群），纯文本环境可输出 `<no_reply/>` 或 `<no_reminder_needed/>` 兜底；当用户显式 `@` 提及（`trigger="mention"`）或私聊时禁止静默或输出 `<no_reply/>`，若问题超出角色职责范围请简短礼貌说明职责边界并拒答。
+
+## 二、常用命令速查
+
+### 1. 服务管理与迁移
+
+```bash
+# 独立启停、状态查看、日志与数据迁移
+workmate start [--port 3980] [--host auto|127.0.0.1|<IP>] [-d|--daemon]
+workmate stop | restart | status | logs [--tail 80] | open
+workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--disable-bots]
+```
+
+### 2. 查询当前上下文、数字伙伴与群聊
+
+```bash
+# 查看当前会话绑定的 botId、chatId、话题根消息 ID 及在线数字伙伴/群列表
+workmate context
+
+# 列出已接入的数字伙伴或已加入的飞书群聊
+workmate bots
+workmate chats [--bot <botId>]
+```
+
+### 3. 查询群成员与人员 OpenID（按数字伙伴应用隔离）
+
+飞书 `open_id`（`ou_xxx`）按飞书应用隔离：同一人在不同应用下的 `open_id` 不同，禁止混用其他应用的 `open_id` 或编造。
+
+```bash
+# 按姓名/邮箱关键词按需查询本群（或指定 --bot / --chat）成员真实 OpenID（推荐，避免大群全量输出）
+workmate members --query "<姓名或邮箱>"
+workmate members --bot <botId> --chat <chatId> --query "<姓名或邮箱>"
+
+# 确需查看整群成员与应用列表时可省略 --query
+workmate members
+
+# 在当前数字伙伴应用视角下搜索人员
+workmate users search "<姓名或邮箱>" [--bot <botId>]
+```
+
+- 在正文中 `@` 群内成员：`<at id="ou_xxx">姓名</at>`。
+- 目标人员不在目标群内时：直接写姓名并标注「（不在本群）」。
+
+### 4. 发送图片、文件附件、卡片或跨群通知
+
+```bash
+# 上传本地图片并发送图文混排卡片（可用 ![说明](img:0) 指定位置，省略则附在末尾）
+workmate send --image ./.dsh-lark-bridge/tmp/chart.png <<'EOF'
+## 指标趋势
+
+![延迟趋势](img:0)
+
+核心接口 P95 已回落至正常区间。
+EOF
+
+# 发送二维码等小图（可选 fit_horizontal | medium | small | tiny）
+workmate send --image ./.dsh-lark-bridge/tmp/qr.png --image-mode small "请扫码确认"
+
+# 上传并发送本地文件附件
+workmate send --file ./.dsh-lark-bridge/tmp/report.pdf "完整报告见附件。"
+
+# 向指定群顶层或指定用户推送通知并 @ 成员
+workmate send --bot <botId> --chat <chatId> --top-level --title "巡检通知" --mention "ou_xxx:姓名" --content-file ./.dsh-lark-bridge/tmp/summary.md
+
+# 发送飞书 Schema 2.0 原始卡片 JSON
+workmate send --card-file ./.dsh-lark-bridge/tmp/card.json
+```
+
+> 多行正文请使用单引号 `<<'EOF'` heredoc 或 `--content-file <UTF-8文件>`，避免在命令行参数中手写字面量 `\n`。
+
+### 5. 读取历史消息与被引用消息（含附件下载）
+
+```bash
+# 读取当前话题（或群聊）最近 30 条消息；传 --thread none 读取整群主消息流
+workmate history --limit 30
+workmate history --thread none --limit 30
+
+# 读取单条消息全文（如 quoted_message_id="om_xxx"），自动下载图片/文件到 .dsh-lark-bridge/attachments/<messageId>/
+workmate message om_xxx
+workmate message om_xxx --raw --download-dir ./.dsh-lark-bridge/attachments/quoted
+```
+
+### 6. 一次性跟进提醒（`reminder`）与隔离工作树（`worktree`）
+
+`reminder` 单次到期触发后自动归档，默认继承创建会话的群聊/话题或私聊路由；**群聊提醒必须至少指定一位主负责人（`--mention <open_id:负责人>`），禁止无 `@` 群发**，有需要周知的发起人或关注人时使用 `--cc <open_id:抄送人>`（可重复传参）。创建前先 `reminder list` 去重，系统硬限制单链最多续查 3 次（普通提醒总跨度 ≤ 6 小时、委派跟进 `--kind delegation` 总跨度 ≤ 24 小时）、单条指令 ≤ 2400 字（禁止用作无限小时级轮询）：
+
+```bash
+# 查看待触发（active）或已归档（archived）提醒事项
+workmate reminder list [--status active|archived|all]
+
+# 按时间点核查（群聊必填 --mention 负责人，可选 --cc 抄送关注人）
+workmate reminder create \
+  --title "核查下午发版结果" \
+  --at "<YYYY-MM-DD HH:mm>" \
+  --mention "<open_id>:<负责人>" \
+  [--cc "<open_id>:<关注人>"] \
+  --prompt '运行 workmate history --limit 20 并检查部署状态：已完成或群内已同步延期则调用 workmate silence --reason "已闭环" 静默；未完成则 @ 负责人同步当前部署状态并询问发布安排，cc 关注人。'
+
+# 群内 A@B 委派事项跟进（--kind delegation；无明确时间则紧急故障 600s、常规协作/CR/审批 3600s）
+workmate reminder create \
+  --kind delegation \
+  --title "跟进 PR 评审与合入" \
+  --after 3600 \
+  --mention "<B_open_id>:<负责人B>" \
+  --cc "<A_open_id>:<发起人A>" \
+  --prompt '同时运行 workmate history --limit 20 与 workmate history --thread none --limit 20 检查进展：已闭环则调 workmate silence 静默；若 B 已回应（如“收到/在看”）但尚未给出结果则顺延复查并静默；仍无进展则直接 @ B 询问当前进展或是否需要协助，并 cc A。'
+
+# 提前闭环时取消后续冗余提醒
+workmate reminder cancel <reminderId>
+
+# 在 <workingDir>/.worktrees/<slug> 创建隔离 Git Worktree 分支
+workmate worktree create <slug> --prefix agent/
+workmate worktree list
+
+# 确定性工作日 / 节假日核对（禁止凭记忆推算）
+workmate workday [YYYY-MM-DD] [--next]
+```
+
+### 7. 管理周期性定时任务（`schedule`）
+
+```bash
+workmate schedule list
+workmate schedule create \
+  --title "每日服务巡检" \
+  --weekly "1,2,3,4,5@09:30" \
+  --tz Asia/Shanghai \
+  --prompt-file ./.dsh-lark-bridge/tmp/patrol-prompt.md
+workmate schedule update <scheduleId> --daily 07:00 --tz Asia/Shanghai
+workmate schedule update <scheduleId> --pause | --resume
+workmate schedule delete <scheduleId>
+workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> --mode chat --notify non_empty
+workmate schedule run <scheduleId>
+```
+
+### 8. 跨运行时团队长期记忆（`memory`）
+
+Memory 为所有原生与外部运行时提供统一的长期记忆库（四类分类：`feedback` 纠偏规则、`user` 用户偏好、`project` 项目决策、`reference` 外部指针；三级作用域：`bot` 全局、`chat` 群聊、`workspace` 工作区；支持双时态纠偏 `supersede`）。写入时将 `--title` 写为自包含核心结论或触发词（建议 ≤ 35 字）：
+
+```bash
+workmate memory list [--bot <botId>] [--scope bot|chat|workspace] [--type feedback|user|project|reference] [--status active|superseded|archived|all]
+workmate memory search "<关键词>" [--bot <botId>] [--limit 20]
+workmate memory get <memoryId>
+
+workmate memory upsert \
+  --type feedback \
+  --title "发布前必须核对灰度指标" \
+  --content "团队要求每次发版先看核心接口 P95 与错误率 10 分钟再推进全量。" \
+  [--scope bot|chat|workspace] [--scope-id <id>] [--tags "release,ops"] [--pin]
+
+workmate memory supersede <oldMemoryId> \
+  --reason "已迁移至统一网关鉴权" \
+  --type project --title "<新标题>" --content "<新结论>"
+
+workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
+```
+
+### 9. 结构化静默、存储维护与健康自检
+
+```bash
+workmate silence --reason "常规确认消息，无需介入"
+workmate db status | backup | verify | compact
+workmate doctor
+workmate plugin status [--check] | check [--force] | update [bridge|all] [--version <vX.Y.Z>] [--detached]
+```

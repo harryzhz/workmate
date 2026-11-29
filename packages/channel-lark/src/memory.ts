@@ -340,7 +340,7 @@ function formatMemoryExpandedLine(entry: LarkMemoryEntry): string {
 /**
  * Progressive Disclosure Layer 1:
  * Synthesizes a compact `<memory>` block for the first turn of a session:
- * - Default: Title-Only index + `MEMORY.md` file pointer (full CLI syntax lives in the `lark-bridge` skill).
+ * - Default: Title-Only index + `MEMORY.md` file pointer (full CLI syntax lives in the `workmate` skill).
  * - Query-Aware: Expands top query-relevant entries inline (up to `maxExpanded`) without starving
  *   high-priority title anchors, keeping total size strictly budgeted.
  */
@@ -365,7 +365,7 @@ export function composeMemoryReminder(input: {
   if (input.entries.length === 0) {
     const emptyBlock = [
       header,
-      '尚无长期记忆；收到明确纠偏、长期偏好或关键隐性决策时用 `lark-bridge memory upsert` 沉淀（参数见 `lark-bridge` 技能）。',
+      '尚无长期记忆；收到明确纠偏、长期偏好或关键隐性决策时用 `workmate memory upsert` 沉淀（参数见 `workmate` 技能）。',
       '</memory>',
     ].join('\n')
     return { reminder: emptyBlock, includedEntryIds: [], expandedEntryIds: [] }
@@ -378,8 +378,8 @@ export function composeMemoryReminder(input: {
   const indexCandidates = input.entries.filter((e) => !expandedCandidateIds.has(e.id))
 
   const detailHint = cleanFilePath
-    ? '用 `lark-bridge memory get <id>` 或读上表文件查全文'
-    : '用 `lark-bridge memory get <id>` 查全文'
+    ? '用 `workmate memory get <id>` 或读上表文件查全文'
+    : '用 `workmate memory get <id>` 查全文'
   const indexOnlyLead = `长期记忆索引（遇相关话题${detailHint}；执行代码操作前以仓库现状为准，读写见 \`lark-bridge\` 技能）：`
   const expandedLead = '相关记忆（命中当前话题，执行代码操作前仍以仓库现状为准）：'
   const remainingLead = `其余记忆目录（遇相关话题${detailHint}；读写见 \`lark-bridge\` 技能）：`
@@ -436,7 +436,7 @@ export function composeMemoryReminder(input: {
   const includedEntryIds = [...expandedEntryIds, ...indexEntryIds]
   const omittedCount = Math.max(0, totalActive - includedEntryIds.length)
   const omittedLine =
-    omittedCount > 0 ? `（另有 ${omittedCount} 条，按需 \`lark-bridge memory search\` 查询）` : ''
+    omittedCount > 0 ? `（另有 ${omittedCount} 条，按需 \`workmate memory search\` 查询）` : ''
 
   const bodyLines: string[] = [header]
   if (expandedLines.length > 0) {
@@ -491,7 +491,7 @@ export function renderMemoryMarkdownProjection(input: {
   ]
 
   if (active.length === 0) {
-    lines.push('（暂无有效长期记忆。可通过 `lark-bridge memory upsert` 或 Dreaming 自动整理写入。）', '')
+    lines.push('（暂无有效长期记忆。可通过 `workmate memory upsert` 或 Dreaming 自动整理写入。）', '')
     return lines.join('\n')
   }
 
@@ -536,7 +536,7 @@ export function renderMemoryMarkdownProjection(input: {
 
   if (truncatedCount > 0) {
     lines.push(
-      `> 还有 ${truncatedCount} 条记忆因展示预算截断，完整内容请使用 \`lark-bridge memory list --bot ${input.botId}\` 查询。`,
+      `> 还有 ${truncatedCount} 条记忆因展示预算截断，完整内容请使用 \`workmate memory list --bot ${input.botId}\` 查询。`,
       '',
     )
   }
@@ -549,7 +549,7 @@ const DREAM_WRITE_FAILURE_PATTERNS: readonly RegExp[] = [
   /无法写入.{0,12}(?:memory|记忆)/i,
   /记忆写入.{0,8}(?:未完成|失败)/i,
   /没有.{0,12}(?:memory|记忆).{0,8}(?:工具|接口|权限)/i,
-  /lark-bridge\s*:\s*command not found/i,
+  /(?:workmate|lark-bridge)\s*:\s*command not found/i,
   /memory\s+(?:write|api|cli)\s+(?:failed|unavailable)/i,
 ]
 

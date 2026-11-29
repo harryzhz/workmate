@@ -949,7 +949,7 @@ describe('Group slash-command permission tightening', () => {
     })
     expect(replies.at(-1)).toContain('/status')
     expect(replies.at(-1)).toContain('/model [模型 ID] [思考强度]')
-    expect(replies.at(-1)).toContain('仅允许在 DSH 控制台或私聊中修改')
+    expect(replies.at(-1)).toContain('仅允许在 WorkMate 控制台或私聊中修改')
     expect(replies.at(-1)).not.toContain('/agent <')
 
     // Group /status still works

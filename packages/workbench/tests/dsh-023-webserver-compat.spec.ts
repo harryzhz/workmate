@@ -422,7 +422,7 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
         },
       })
       expect(crossSiteGet.status).toBe(200)
-      expect(crossSiteGet.body).toContain('确认并登录管理面')
+      expect(crossSiteGet.body).toContain('确认并登录控制台')
       expect(crossSiteGet.body).not.toContain('alpha2-secret-token')
 
       // Cross-site POST to /console-login must NOT bypass outer authorization / CSRF fence

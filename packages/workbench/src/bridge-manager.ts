@@ -1292,10 +1292,10 @@ export class LarkBridgeManager {
     for (const list of Object.values(networkInterfaces())) {
       for (const addr of list ?? []) {
         if (addr.family === 'IPv4' && !addr.internal) {
-          return `http://${addr.address}:3880`
+          return `http://${addr.address}:3980`
         }
       }
     }
-    return 'http://127.0.0.1:3880'
+    return 'http://127.0.0.1:3980'
   }
 }

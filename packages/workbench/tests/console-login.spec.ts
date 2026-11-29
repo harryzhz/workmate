@@ -130,7 +130,7 @@ describe('/console slash command and single-use console-login handoff', () => {
         replies1.push(t)
       },
     })
-    expect(replies1[0]).toContain('尚未为智能体')
+    expect(replies1[0]).toContain('尚未为数字伙伴')
     expect(issueConsoleLoginLink).not.toHaveBeenCalled()
 
     // 2. Fail-closed for non-admin user
@@ -148,7 +148,7 @@ describe('/console slash command and single-use console-login handoff', () => {
         replies2.push(t)
       },
     })
-    expect(replies2[0]).toContain('仅智能体')
+    expect(replies2[0]).toContain('仅数字伙伴')
     expect(issueConsoleLoginLink).not.toHaveBeenCalled()
 
     // 3. Fail-closed for bot sender even if senderOpenId matches
@@ -266,7 +266,7 @@ describe('/console slash command and single-use console-login handoff', () => {
     const getRes = getTx.result()
     expect(getRes.status).toBe(200)
     expect(getRes.headers['referrer-policy']).toBe('same-origin')
-    expect(getRes.body).toContain('确认并登录管理面')
+    expect(getRes.body).toContain('确认并登录控制台')
     expect(getRes.body).toContain(ticket.code)
     expect(getRes.body).not.toContain('master-launch-token-xyz')
     expect(handoff.peek(ticket.code, now)).toBeDefined()

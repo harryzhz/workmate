@@ -144,7 +144,7 @@ export function buildDiagnosticAlerts(input: {
       severity: 'error',
       title: 'SQLite 数据库完整性检查异常',
       detail: `integrity_check=${input.integrity.messages.join('; ')}，外键冲突数=${input.integrity.foreignKeyErrors}`,
-      suggestion: '请先运行 `lark-bridge db backup` 备份当前库，再运行 `lark-bridge db verify` / `rollback` 排查修复。',
+      suggestion: '请先运行 `workmate db backup` 备份当前库，再运行 `workmate db verify` / `rollback` 排查修复。',
       timestampMs: Date.now(),
     })
   }
@@ -158,7 +158,7 @@ export function buildDiagnosticAlerts(input: {
         severity: 'warning',
         title: `SQLite WAL 文件体积偏大（${walCheck.walMb} MB）`,
         detail: walCheck.detail,
-        suggestion: '系统会在空闲周期自动执行非阻塞 WAL checkpoint；若持续偏大，可在低峰期运行 `lark-bridge db compact` 回收空间。',
+        suggestion: '系统会在空闲周期自动执行非阻塞 WAL checkpoint；若持续偏大，可在低峰期运行 `workmate db compact` 回收空间。',
         timestampMs: Date.now(),
       })
     }
@@ -173,7 +173,7 @@ export function buildDiagnosticAlerts(input: {
         botId: st.botId,
         title: `智能体「${st.name}」长连接异常`,
         detail: st.lastError,
-        suggestion: '请检查网络连通性、飞书应用凭证，或点击重连；也可运行 `lark-bridge doctor` 查看详细错误码。',
+        suggestion: '请检查网络连通性、飞书应用凭证，或点击重连；也可运行 `workmate doctor` 查看详细错误码。',
         timestampMs: Date.now(),
       })
     }
@@ -304,7 +304,7 @@ export function runOfflineDoctor(dataDir: string): OfflineDoctorReport {
         const walCheck = assessWalBloat(stats)
         if (walCheck.bloated) {
           issues.push(
-            `${walCheck.detail} 建议在低峰期运行 lark-bridge db compact`,
+            `${walCheck.detail} 建议在低峰期运行 workmate db compact`,
           )
         }
       } finally {
@@ -314,7 +314,7 @@ export function runOfflineDoctor(dataDir: string): OfflineDoctorReport {
       issues.push(`无法打开 SQLite 数据库：${err instanceof Error ? err.message : String(err)}`)
     }
   } else if (hasLegacyJson) {
-    issues.push('当前仍为旧版 JSON 状态文件，首次启动或运行 `lark-bridge db migrate` 将自动迁移至 SQLite')
+    issues.push('当前仍为旧版 JSON 状态文件，首次启动或运行 `workmate db migrate` 将自动迁移至 SQLite')
   }
 
   return {

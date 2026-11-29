@@ -327,7 +327,7 @@ function summarizeSessionEvents(
     }
     if (ev.type === 'tool/call') {
       const args = (ev.data as { arguments?: unknown }).arguments
-      if (typeof args === 'string' && args.includes('lark-bridge silence')) {
+      if (typeof args === 'string' && /\b(?:workmate|lark-bridge)\s+silence\b/.test(args)) {
         currentTurnUsedSilenceCli = true
       }
       continue

@@ -38,7 +38,7 @@ export class InstanceLockConflictError extends Error {
 
   constructor(holder: InstanceLockPayload) {
     super(
-      `检测到另一 dsh-lark-bridge 实例正在使用同一数据目录（PID=${holder.pid}, host=${holder.host}, startedAt=${new Date(holder.startedAtMs).toISOString()}）。为避免多进程争抢状态与飞书长连接，已中止重复启动。`,
+      `检测到另一 WorkMate 实例正在使用同一数据目录（PID=${holder.pid}, host=${holder.host}, startedAt=${new Date(holder.startedAtMs).toISOString()}）。为避免多进程争抢状态与飞书长连接，已中止重复启动。`,
     )
     this.name = 'InstanceLockConflictError'
     this.holder = holder

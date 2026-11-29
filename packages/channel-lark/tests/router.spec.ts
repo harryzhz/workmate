@@ -174,7 +174,7 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     expect(ctxReminder).toContain('session_id="session-demo-42"')
     expect(ctxReminder).toContain('quoted_message_id="om_quoted_99"')
     expect(ctxReminder).toContain('Sam(open_id="ou_peer")')
-    expect(ctxReminder).toContain('lark-bridge')
+    expect(ctxReminder).toContain('workmate')
     expect(ctxReminder).not.toContain('回复投递：')
     expect(ctxReminder).not.toContain('.dsh')
 
@@ -231,7 +231,7 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     expect(schedWrapped).not.toContain('lark_schedule')
     expect(schedWrapped).toContain('智能体「DSH-Bot」')
     expect(schedWrapped).not.toContain('群成员：')
-    expect(schedWrapped).toContain('lark-bridge members --bot <botId> --chat <chatId> --query <姓名>')
+    expect(schedWrapped).toContain('workmate members --bot <botId> --chat <chatId> --query <姓名>')
     expect(schedWrapped).not.toContain('.dsh')
     expect(schedWrapped).not.toContain('本自动化任务已绑定飞书通知投递')
 
@@ -249,7 +249,7 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
         '<system_reminder>',
         '<lark_context bot_id="b1" message_id="om_turn_1" thread_id="om_root_1" quoted_message_id="om_root_1">',
         '<quoted_message message_id="om_root_1" msg_type="text">原始长消息</quoted_message>',
-        '引用消息：om_failed_fetch（查看全文或下载附件：`lark-bridge message om_failed_fetch`）',
+        '引用消息：om_failed_fetch（查看全文或下载附件：`workmate message om_failed_fetch`）',
         '</lark_context>',
         '</system_reminder>',
         '<user_message>',
@@ -301,7 +301,7 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     })
     expect(midThreadQuote).not.toContain('<quoted_message')
     expect(midThreadQuote).toContain('引用消息：om_reply_2（内容已在本会话前文中')
-    expect(midThreadQuote).toContain('lark-bridge message om_reply_2')
+    expect(midThreadQuote).toContain('workmate message om_reply_2')
   })
 })
 
@@ -989,11 +989,11 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(dreamPrompt).toContain('<system_reminder>\n<dream_job ')
     expect(dreamPrompt).not.toContain('lark_dream_job')
     expect(dreamPrompt).toContain('核心链路发布红线')
-    expect(dreamPrompt).toContain('lark-bridge memory upsert')
-    expect(dreamPrompt).toContain('lark-bridge memory supersede')
-    expect(dreamPrompt).toContain('lark-bridge memory forget')
+    expect(dreamPrompt).toContain('workmate memory upsert')
+    expect(dreamPrompt).toContain('workmate memory supersede')
+    expect(dreamPrompt).toContain('workmate memory forget')
     expect(dreamPrompt).toContain(`${workDir}/.worktrees/`)
-    expect(dreamPrompt).toContain('lark-bridge reminder create')
+    expect(dreamPrompt).toContain('workmate reminder create')
 
     // Session-level proactive reminder injection
     expect(
@@ -1043,7 +1043,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(quietHoursReminder).toContain('<proactive reminders="silent" auto_code="off">')
     expect(quietHoursReminder).toContain('免打扰 23:00–09:00')
     expect(quietHoursReminder).toContain('--urgency high')
-    expect(quietHoursReminder).not.toContain('lark-bridge worktree')
+    expect(quietHoursReminder).not.toContain('workmate worktree')
 
     const skipNonWorkdaysAndQuietReminder = composeProactiveSessionReminder({
       botId: bot.id,
@@ -1059,7 +1059,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
       },
     })
     expect(skipNonWorkdaysAndQuietReminder).toContain('夜间免打扰 00:00–08:00 且避开非工作日')
-    expect(skipNonWorkdaysAndQuietReminder).toContain('lark-bridge workday')
+    expect(skipNonWorkdaysAndQuietReminder).toContain('workmate workday')
     expect(skipNonWorkdaysAndQuietReminder).toContain('--urgency high')
 
     const skipNonWorkdaysOnlyReminder = composeProactiveSessionReminder({
@@ -1208,7 +1208,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     })
     expect(autoCodeOnlyReminder).toContain('<proactive reminders="off" auto_code="on">')
     expect(autoCodeOnlyReminder).toContain(`${workDir}/.worktrees/`)
-    expect(autoCodeOnlyReminder).not.toContain('lark-bridge reminder create')
+    expect(autoCodeOnlyReminder).not.toContain('workmate reminder create')
 
     // One-shot reminder trigger prompt & cards
     const item = LarkReminderItemSchema.parse({
@@ -1252,7 +1252,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(triggerPrompt).toContain('bot_id="dsh-bot"')
     expect(triggerPrompt).toContain('- 主负责人（必 @）：Alex Chen(open_id="ou_owner")')
     expect(triggerPrompt).not.toContain('- 群成员：')
-    expect(triggerPrompt).toContain('lark-bridge members --query <姓名>')
+    expect(triggerPrompt).toContain('workmate members --query <姓名>')
     expect(triggerPrompt).toContain('群聊提醒严禁无 @ 群发')
     expect(triggerPrompt).toContain('rem-sib-10「同源事项 10」')
     expect(triggerPrompt).not.toContain('rem-sib-11')
@@ -1277,7 +1277,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
       },
       currentLocalTimeStr: '2026-11-22 17:00',
     })
-    expect(p2pTriggerPrompt).not.toContain('lark-bridge members')
+    expect(p2pTriggerPrompt).not.toContain('workmate members')
     expect(p2pTriggerPrompt).not.toContain('- 群成员：')
 
     expect(extractReminderTriggerOutput(REMINDER_SILENT_SENTINEL)).toBeUndefined()
@@ -1312,7 +1312,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(unifiedProactive).not.toContain('delegation="on"')
     expect(unifiedProactive).not.toContain('--kind delegation')
     expect(unifiedProactive).toContain('紧急 10m')
-    expect(unifiedProactive).toContain('lark-bridge workday')
+    expect(unifiedProactive).toContain('workmate workday')
     expect(unifiedProactive).toContain('免打扰 00:00–08:00')
 
     const groupFollowupItem = LarkReminderItemSchema.parse({
@@ -1334,9 +1334,9 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(unifiedTrigger).not.toContain('kind="delegation"')
     expect(unifiedTrigger).toContain('- 主负责人（必 @）：Bob(open_id="ou_bob")')
     expect(unifiedTrigger).toContain('- 抄送关注（cc）：Alex(open_id="ou_alex")')
-    expect(unifiedTrigger).toContain('lark-bridge history --thread none --limit 20')
+    expect(unifiedTrigger).toContain('workmate history --thread none --limit 20')
     expect(unifiedTrigger).toContain('尚未给出最终结果')
-    expect(unifiedTrigger).toContain('lark-bridge workday')
+    expect(unifiedTrigger).toContain('workmate workday')
     expect(unifiedTrigger).toContain('勿将系统或提醒指令中的语气要求字面写进正文')
     expect(unifiedTrigger).not.toContain('温和')
     expect(unifiedTrigger).not.toContain('确认口吻')

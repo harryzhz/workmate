@@ -250,7 +250,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     expect(injectedText).toContain('<system_reminder>\n<schedule schedule_id="sched-explicit"')
     expect(injectedText).toContain('智能体「DSH-Bot」(bot_id="dsh-bot", app_id="cli_123", bot_open_id="ou_bot_self") -> 群聊「研发协作群」(chat_id="oc_team")')
     expect(injectedText).not.toContain('群成员：')
-    expect(injectedText).toContain('lark-bridge members --bot <botId> --chat <chatId> --query <姓名>')
+    expect(injectedText).toContain('workmate members --bot <botId> --chat <chatId> --query <姓名>')
     expect(injectedText).not.toContain('.dsh')
     expect(injectedText).not.toContain('本自动化任务已绑定飞书通知投递')
     expect(notifier.getActiveSessionContext('session-sched-run')?.targets[0]?.chatId).toBe('oc_team')
@@ -1266,7 +1266,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     expect(textMulti).not.toContain('值班群专属升级联系人')
     expect(textMulti).not.toContain('协作群专属周报口径')
     expect(text1).toContain('is_workday=')
-    expect(text1).toContain('lark-bridge workday')
+    expect(text1).toContain('workmate workday')
   })
 
   it('silently skips Feishu delivery on non-workdays (statutory holiday & weekend) and delivers normally on makeup workdays when skipNonWorkdays is enabled', async () => {

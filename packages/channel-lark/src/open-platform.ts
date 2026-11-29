@@ -1022,8 +1022,8 @@ export class LarkPlatformManager {
           appVersion: nextSemanticVersion(versionsPayload),
           mobileDefaultAbility: 'bot',
           pcDefaultAbility: 'bot',
-          changeLog: 'Sync bot profile from DSH Lark Bridge',
-          remark: 'Sync bot profile from DSH Lark Bridge',
+          changeLog: 'Sync bot profile from WorkMate',
+          remark: 'Sync bot profile from WorkMate',
           visibleSuggest: whiteList,
           blackVisibleSuggest: blackList,
         })
@@ -1174,8 +1174,8 @@ export class LarkPlatformManager {
           appVersion,
           mobileDefaultAbility: 'bot',
           pcDefaultAbility: 'bot',
-          changeLog: 'Sync baseline events from DSH Lark Bridge',
-          remark: 'Sync baseline events from DSH Lark Bridge',
+          changeLog: 'Sync baseline events from WorkMate',
+          remark: 'Sync baseline events from WorkMate',
           visibleSuggest: whiteList,
           blackVisibleSuggest: blackList,
         })

@@ -260,12 +260,22 @@ export function buildRuntimeEnv(
   spec: ExternalRuntimeConfig,
   extraEnv?: Readonly<Record<string, string>>,
 ): NodeJS.ProcessEnv {
-  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
-  const bridgeBinDir = join(dshHome, 'lark-bridge', 'bin')
+  const workmateHome =
+    process.env.WORKMATE_HOME?.trim() ||
+    process.env.DSH_HOME?.trim() ||
+    join(homedir(), '.workmate')
+  const workmateBinDir = join(workmateHome, 'workmate', 'bin')
+  const legacyBridgeBinDir = join(workmateHome, 'lark-bridge', 'bin')
   const userLocalBinDir = join(homedir(), '.local', 'bin')
   const traeBinDir = join(homedir(), '.trae', 'bin')
   const currentPath = process.env.PATH ?? ''
-  const pathParts = [bridgeBinDir, userLocalBinDir, traeBinDir, ...currentPath.split(delimiter).filter(Boolean)]
+  const pathParts = [
+    workmateBinDir,
+    legacyBridgeBinDir,
+    userLocalBinDir,
+    traeBinDir,
+    ...currentPath.split(delimiter).filter(Boolean),
+  ]
   const dedupedPath = [...new Set(pathParts)].join(delimiter)
 
   // Never propagate ambient parent/host session IDs into newly spawned external

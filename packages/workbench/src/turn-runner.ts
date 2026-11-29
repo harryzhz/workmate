@@ -58,7 +58,7 @@ export function isSilenceCliToolCallEvent(event: SessionEvent): boolean {
   if (event.type !== 'tool/call') return false
   const data = event.data as { name?: unknown; arguments?: unknown }
   const args = typeof data.arguments === 'string' ? data.arguments : ''
-  return /\blark-bridge\s+silence\b/.test(args)
+  return /\b(?:workmate|lark-bridge)\s+silence\b/.test(args)
 }
 
 function extractUserMessageText(event: SessionEvent): string {

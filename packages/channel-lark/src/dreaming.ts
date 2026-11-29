@@ -596,7 +596,7 @@ export interface DreamExecutionPromptInput {
 /**
  * Stage 1 (or single-pass fallback) Auto-Dream prompt:
  * Ingests the current batch of denoised head+tail transcripts (with speaker open_ids & thread IDs),
- * consolidates runtime-agnostic Memory via `lark-bridge memory`, and surfaces open-loop clues.
+ * consolidates runtime-agnostic Memory via `workmate memory`, and surfaces open-loop clues.
  */
 export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): string {
   const { config, currentDateIso, proactive } = input
@@ -622,7 +622,7 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
     ...(input.memoryMarkdownPath
       ? [`- 读取当前 Memory 只读镜像：\`${input.memoryMarkdownPath}\`（当前有效 ${input.activeMemoryCount ?? 0} 条）。`]
       : []),
-    `- 按需运行 \`lark-bridge memory list --bot ${input.botId} --status active\` 查看完整有效条目与 ID，避免重复写入。`,
+    `- 按需运行 \`workmate memory list --bot ${input.botId} --status active\` 查看完整有效条目与 ID，避免重复写入。`,
   ]
 
   const gatherLines = [
@@ -636,11 +636,11 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
     '### Phase 3 · 沉淀、合并与双时态纠偏（Consolidate & Supersede）',
     scopeBlock,
     '- 使用运行时无关的 Memory CLI 持久化写入（4 类语义分类：`feedback` 纠偏/防踩坑规则/可复用 SOP、`user` 用户/团队偏好、`project` 项目决策与背景、`reference` 外部系统/文档指针）：',
-    `  - 新增或幂等更新：\`lark-bridge memory upsert --bot ${input.botId} --type <feedback|user|project|reference> --title "<自包含触发标题(≤35字)>" --content "<事实要点>" [--scope bot|chat|workspace] [--scope-id <chatId或目录>] [--tags "a,b"] [--pin]\`（标题须直接写清核心结论或触发词；可复用排障流程请加 \`sop\` 标签）`,
+    `  - 新增或幂等更新：\`workmate memory upsert --bot ${input.botId} --type <feedback|user|project|reference> --title "<自包含触发标题(≤35字)>" --content "<事实要点>" [--scope bot|chat|workspace] [--scope-id <chatId或目录>] [--tags "a,b"] [--pin]\`（标题须直接写清核心结论或触发词；可复用排障流程请加 \`sop\` 标签）`,
     config.cleanupAndCorrect
-      ? `  - 事实纠偏与旧结论替代（优先 \`代码库与文档现状 > 最新用户明确反馈 > 历史旧记忆\`）：\`lark-bridge memory supersede <oldId> --bot ${input.botId} --reason "<纠偏依据>" --type <type> --title "<新标题>" --content "<新结论>"\``
-      : '  - 合并重复条目时使用 `lark-bridge memory supersede <oldId> --bot ' + input.botId + ' --reason "合并重复条目"`。',
-    `  - 彻底过期或已闭环临时事项归档：\`lark-bridge memory forget <oldId> --bot ${input.botId} --reason "<过期原因>"\``,
+      ? `  - 事实纠偏与旧结论替代（优先 \`代码库与文档现状 > 最新用户明确反馈 > 历史旧记忆\`）：\`workmate memory supersede <oldId> --bot ${input.botId} --reason "<纠偏依据>" --type <type> --title "<新标题>" --content "<新结论>"\``
+      : '  - 合并重复条目时使用 `workmate memory supersede <oldId> --bot ' + input.botId + ' --reason "合并重复条目"`。',
+    `  - 彻底过期或已闭环临时事项归档：\`workmate memory forget <oldId> --bot ${input.botId} --reason "<过期原因>"\``,
     `- 以 \`${currentDateIso}\` 为基准将相对时间（如“昨天”“下周三”）统一转为绝对日期 \`YYYY-MM-DD\`；群聊专属规则用 \`--scope chat --scope-id <chatId>\`，仓库专属规则用 \`--scope workspace --scope-id <目录>\`，禁止在业务目录新建记忆文件。`,
   ]
 
@@ -655,12 +655,12 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
     proactiveLines.push('### Phase 4 · 主动跟进（按需执行，无确切事项跳过）')
     if (proactive.autoCodeEnabled) {
       proactiveLines.push(
-        `- **隔离分支优化**：若发现根因明确且可本地验证的代码缺陷或共识待办，通过 \`lark-bridge worktree create <slug> --prefix "${proactive.branchPrefix}"\` 在 \`${absWorkingDir}/.worktrees/<slug>\` 独立分支完成修改与单测（严禁改动主工作目录 \`${absWorkingDir}\`），并按仓库规范提交分支或 PR/MR。`,
+        `- **隔离分支优化**：若发现根因明确且可本地验证的代码缺陷或共识待办，通过 \`workmate worktree create <slug> --prefix "${proactive.branchPrefix}"\` 在 \`${absWorkingDir}/.worktrees/<slug>\` 独立分支完成修改与单测（严禁改动主工作目录 \`${absWorkingDir}\`），并按仓库规范提交分支或 PR/MR。`,
       )
     }
     if (proactive.remindersEnabled && maxReminders > 0) {
       proactiveLines.push(
-        `- **登记跟进提醒（单次上限 ${maxReminders} 条）**：若增量对话存在待闭环承诺，或新建的优化分支需在工作时段提审，先运行 \`lark-bridge reminder list\` 去重，再运行 \`lark-bridge reminder create --bot ${input.botId} --chat <chat_id> [--reply-to <thread_reply_to>] --mention <open_id:负责人> [--cc <open_id:关注人>] --title "<标题>" --at "<YYYY-MM-DD HH:mm>" --prompt "<核查或提审指令>"\` 创建单次提醒（群聊必填 \`--mention\` 负责人）。`,
+        `- **登记跟进提醒（单次上限 ${maxReminders} 条）**：若增量对话存在待闭环承诺，或新建的优化分支需在工作时段提审，先运行 \`workmate reminder list\` 去重，再运行 \`workmate reminder create --bot ${input.botId} --chat <chat_id> [--reply-to <thread_reply_to>] --mention <open_id:负责人> [--cc <open_id:关注人>] --title "<标题>" --at "<YYYY-MM-DD HH:mm>" --prompt "<核查或提审指令>"\` 创建单次提醒（群聊必填 \`--mention\` 负责人）。`,
       )
     }
   }
@@ -677,7 +677,7 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
     ...(proactiveLines.length > 0 ? ['', ...proactiveLines] : []),
     '',
     '### 输出要求',
-    '- 用 3~5 行简体中文总结本次实际调用 `lark-bridge memory` 完成的新增、更新、纠偏与归档要点；若本次增量无值得沉淀的长期记忆，直接说明“无新增长期记忆”。',
+    '- 用 3~5 行简体中文总结本次实际调用 `workmate memory` 完成的新增、更新、纠偏与归档要点；若本次增量无值得沉淀的长期记忆，直接说明“无新增长期记忆”。',
     ...(input.stagedMode
       ? ['- 若发现潜在未闭环事项，另附 `未闭环线索：` 列表（无则省略）。']
       : []),
@@ -761,13 +761,13 @@ export function composeDreamDeepConsolidationPrompt(
       inspectDirLine,
       '- 对体检报告中涉及文件路径、配置项、接口行为或架构结论的存量记忆逐项核对真实代码与近期 `git log`：',
       input.config.cleanupAndCorrect
-        ? `  - 已被最新代码推翻或过时：立即用 \`lark-bridge memory supersede <oldId> --bot ${input.botId} --reason "<代码事实依据>" ...\` 双时态替换，或对彻底失效条目用 \`lark-bridge memory forget <oldId> --bot ${input.botId} --reason "<原因>"\` 归档。`
+        ? `  - 已被最新代码推翻或过时：立即用 \`workmate memory supersede <oldId> --bot ${input.botId} --reason "<代码事实依据>" ...\` 双时态替换，或对彻底失效条目用 \`workmate memory forget <oldId> --bot ${input.botId} --reason "<原因>"\` 归档。`
         : '  - 发现事实明显失效或冲突时，谨慎合并重复条目或补充纠偏说明。',
       '- 若某条记忆已核验仍然准确，无需重复写入（避免无意义刷写）。',
       '',
       `### ${nextStep + 1}. 碎片合并、冷记忆治理与程序性 SOP 提炼`,
       '- **碎片合并**：检查高重叠标签簇，将同一主题的零散多条记忆整合为一条高密度、结构清晰的权威记忆，旧条目以 `supersede` 退场。',
-      '- **冷记忆治理**：审视长期 0 次召回的冷条目——若确实过时则 `forget` 归档；若仍有长期价值但标题/标签太泛导致白天检索命中不了，调用 `lark-bridge memory upsert` 重写自包含触发标题并补齐精准 `--tags`（中英文核心关键词）。',
+      '- **冷记忆治理**：审视长期 0 次召回的冷条目——若确实过时则 `forget` 归档；若仍有长期价值但标题/标签太泛导致白天检索命中不了，调用 `workmate memory upsert` 重写自包含触发标题并补齐精准 `--tags`（中英文核心关键词）。',
       '- **程序性 SOP 沉淀**：若多轮会话反复出现同类排障套路、发布检查清单或高频踩坑处置流程，提炼成结构化 SOP（`--type feedback --tags "sop,<领域>"`，写明“触发症状 → 核查步骤 → 根治原则”）。',
     )
     nextStep += 2
@@ -781,7 +781,7 @@ export function composeDreamDeepConsolidationPrompt(
       '  - **高运行时空跑静默**：若大量命中穿透进主运行时才静默（浪费 Token 与耗时），指出具体应补哪些排除词、是否应开启/收紧智能分流或缩小 `scope` / `mentionFilter`；',
       '  - **高耗时规则**：若 P95 耗时偏长，结合规则场景判断是否应拆简 Prompt、缩短工具链、提高防抖窗口或切轻量模型；',
       '  - **零命中 / 高异常规则**：判断是否关键词过严、群已沉寂可关闭，或存在稳定报错需加护栏；',
-      '  - **沉淀可复用调优结论**：仅对确有明显收益的规则调优建议，调用 `lark-bridge memory upsert --bot ' +
+      '  - **沉淀可复用调优结论**：仅对确有明显收益的规则调优建议，调用 `workmate memory upsert --bot ' +
         input.botId +
         ' --type feedback --scope chat --scope-id <chatId> --title "监听规则周度优化建议：<规则名>" --content "<带本周量化数据的具体调优建议>" --tags "listener,rule-reflection"` 幂等更新（使用固定标题避免跨周重复堆积；全部规则健康则无需写入）；',
       '  - **红线约束**：本阶段仅输出量化反思与调优建议，**严禁擅自修改群聊配置或关闭监听开关**。',
@@ -862,7 +862,7 @@ export function composeDreamProactivePrompt(input: DreamProactiveAuditPromptInpu
       '',
       '### 3. 夜间隔离分支预修复（可选，仅限明确小缺陷）',
       `- 仅当发现**根因 100% 明确、改动边界清晰、且可在本地跑通构建与测试门禁**的遗留缺陷或已达成共识的小改造时，才执行隔离预修复：`,
-      `  - 使用 \`lark-bridge worktree create <slug> --prefix "${proactive.branchPrefix}" --cwd <仓库目录>\` 创建隔离分支（**严禁直接修改主工作目录 \`${absWorkingDir}\` 或合入 main**）；`,
+      `  - 使用 \`workmate worktree create <slug> --prefix "${proactive.branchPrefix}" --cwd <仓库目录>\` 创建隔离分支（**严禁直接修改主工作目录 \`${absWorkingDir}\` 或合入 main**）；`,
       '  - 在隔离 worktree 内完成修改并跑通对应仓库的构建、类型检查、单元测试与隐私检查；',
       '  - 验证全部通过后提交分支（按仓库规范可发起 Draft/常规 PR），并进入下方提醒步骤创建一条白天工作时段的提审提醒（携带 `--worktree <路径> --branch <分支> [--pr <链接>]`）；若测试不通过或发现范围扩大，及时放弃并在结论中如实说明。',
     )
@@ -872,11 +872,11 @@ export function composeDreamProactivePrompt(input: DreamProactiveAuditPromptInpu
     sections.push(
       '',
       `### ${canAutoCode ? '4' : '3'}. 创建白天跟进提醒（硬上限：本次最多 ${config.maxRemindersPerRun} 条）`,
-      `- 先运行 \`lark-bridge reminder list --status active\` 再次确认无重复提醒。`,
-      `- 若缺少群成员 \`open_id\`，先运行 \`lark-bridge members --bot ${input.botId} --chat <chat_id> --query <姓名>\` 查询真实 \`open_id\`（严禁编造）。`,
-      `- 创建命令：\`lark-bridge reminder create --bot ${input.botId} --chat <chat_id> [--reply-to <thread_reply_to>] --mention <open_id:负责人> [--cc <open_id:关注人>] --title "<简洁事项标题>" --at "${nextWorkdayMorningIso}" --reason "<未闭环依据>" --prompt "<到点后要核查的具体状态、判断条件与汇报要点>" [--worktree <路径> --branch <分支> [--pr <链接>]]\``,
+      `- 先运行 \`workmate reminder list --status active\` 再次确认无重复提醒。`,
+      `- 若缺少群成员 \`open_id\`，先运行 \`workmate members --bot ${input.botId} --chat <chat_id> --query <姓名>\` 查询真实 \`open_id\`（严禁编造）。`,
+      `- 创建命令：\`workmate reminder create --bot ${input.botId} --chat <chat_id> [--reply-to <thread_reply_to>] --mention <open_id:负责人> [--cc <open_id:关注人>] --title "<简洁事项标题>" --at "${nextWorkdayMorningIso}" --reason "<未闭环依据>" --prompt "<到点后要核查的具体状态、判断条件与汇报要点>" [--worktree <路径> --branch <分支> [--pr <链接>]]\``,
       '- 时间与礼仪约定：',
-      `  - 触发时间默认安排在${proactive.skipNonWorkdays ? '工作日' : ''}白天工作时段（直接使用系统确定性工具算好的参考基准 \`${nextWorkdayMorningIso}\`，多条提醒请错开 15~30 分钟避免同时轰炸；如需另行判断工作日/非工作日请调 \`lark-bridge workday\`，勿自行推算）；系统也会自动对凌晨时段${proactive.skipNonWorkdays ? '与非工作日（周末及法定节假日）' : ''}执行免打扰顺延；`,
+      `  - 触发时间默认安排在${proactive.skipNonWorkdays ? '工作日' : ''}白天工作时段（直接使用系统确定性工具算好的参考基准 \`${nextWorkdayMorningIso}\`，多条提醒请错开 15~30 分钟避免同时轰炸；如需另行判断工作日/非工作日请调 \`workmate workday\`，勿自行推算）；系统也会自动对凌晨时段${proactive.skipNonWorkdays ? '与非工作日（周末及法定节假日）' : ''}执行免打扰顺延；`,
       '  - 群聊提醒优先带 `--reply-to <thread_reply_to>` 回到原话题内跟进，且必填 `--mention <open_id:姓名>`；私聊任务使用 `--user <open_id>`；',
       `  - 系统会在代码层硬拦截超过 ${config.maxRemindersPerRun} 条的新增请求，请只挑真正重要、未闭环、可验收的事项建单。`,
     )

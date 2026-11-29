@@ -11,52 +11,52 @@ import {
   nextWorkday,
 } from '@workmate/channel-lark'
 
-const HELP = `lark-bridge — DSH 飞书桥接辅助 CLI（零密钥暴露，自动感知当前会话上下文）
+const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，自动感知当前会话上下文）
 
 用法:
-  lark-bridge context [--session <id>]
-  lark-bridge bots
-  lark-bridge chats [--bot <botId>]
-  lark-bridge members [--bot <botId>] [--chat <chatId>] [--query <关键词>]
-  lark-bridge users search <query> [--bot <botId>]
-  lark-bridge send [text] [选项]
-  lark-bridge silence [--reason <原因>] [--session <id>]
-  lark-bridge history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
-  lark-bridge message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
-  lark-bridge memory list [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
-  lark-bridge memory search <query> [--bot <botId>] [--scope bot|chat|workspace] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
-  lark-bridge memory get <memoryId>
-  lark-bridge memory upsert --type <feedback|user|project|reference> --title <标题> (--content <正文> | --content-file <路径>) [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--confidence high|medium] [--supersedes <oldId>] [--reason <原因>] [--pin]
-  lark-bridge memory supersede <memoryId> --reason <原因> [--type <type>] [--title <标题> (--content <正文> | --content-file <路径>)] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--pin]
-  lark-bridge memory forget <memoryId> [--reason <原因>]
-  lark-bridge workday [YYYY-MM-DD] [--next]
-  lark-bridge reminder list [--status active|archived|all]
-  lark-bridge reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm|ISO>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>) [--reason <原因>] [--urgency normal|high] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>] [--bot <botId>] [--chat <chatId>] [--user <openId>] [--reply-to <messageId>] [--mode thread|chat|p2p] [--cwd <目录>] [--worktree <路径> --branch <分支> [--pr <链接>]]
-  lark-bridge reminder update <reminderId> [--title <标题>] [--at "<YYYY-MM-DD HH:mm|ISO>"] [--prompt <文本> | --prompt-file <路径>] [--reason <原因>] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>]
-  lark-bridge reminder cancel <reminderId>
-  lark-bridge reminder run <reminderId>
-  lark-bridge worktree create <slug> [--prefix agent/] [--base HEAD] [--cwd <仓库目录>]
-  lark-bridge worktree list [--cwd <仓库目录>]
-  lark-bridge schedule list
-  lark-bridge schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) (--cron <表达式> | --daily <HH:MM> | --weekly <1,2..@HH:MM> | --every <秒> | --after <秒>) [--tz Asia/Shanghai] [--bot <botId> --chat <chatId>] [--mode chat|thread] [--notify non_empty|always|error_only] [--skip-non-workdays] [--cwd <目录>] [--preset <id>]
-  lark-bridge schedule update <scheduleId> [--title <标题>] [--prompt <文本> | --prompt-file <路径>] [--cron <表达式> | --daily <HH:MM> | --weekly <1,2..@HH:MM> | --every <秒> | --after <秒>] [--tz Asia/Shanghai] [--cwd <目录>] [--preset <id>] [--pause | --resume]
-  lark-bridge schedule delete <scheduleId>
-  lark-bridge schedule bind <scheduleId> --bot <botId> --chat <chatId> [--mode chat|thread] [--notify non_empty|always|error_only] [--skip-non-workdays]
-  lark-bridge schedule run <scheduleId>
-  lark-bridge db status [--data-dir <目录>]
-  lark-bridge db migrate [--data-dir <目录>] [--from <state.json>] [--dry-run] [--force]
-  lark-bridge db verify [--data-dir <目录>] [--against <backup.json>]
-  lark-bridge db backup [--data-dir <目录>] [--out <输出路径>]
-  lark-bridge db export [--data-dir <目录>] [--out <输出路径>] [--redact]
-  lark-bridge db rollback --from <backup.json> [--to-json] [--data-dir <目录>] [--force]
-  lark-bridge db compact [--data-dir <目录>] [--force]
-  lark-bridge lifecycle status
-  lark-bridge lifecycle drain [--wait] [--timeout <秒>] [--reason <原因>]
-  lark-bridge lifecycle resume-intake
-  lark-bridge plugin status [--check] [--force]
-  lark-bridge plugin check [--force]
-  lark-bridge plugin update [bridge|external-agents|all] [--version <vX.Y.Z>] [--timeout <秒>] [--force] [--no-wait] [--detached [--delay <秒>] [--notify-bot <botId> --notify-chat <chatId>]]
-  lark-bridge doctor [--data-dir <目录>] [--json]
+  workmate context [--session <id>]
+  workmate bots
+  workmate chats [--bot <botId>]
+  workmate members [--bot <botId>] [--chat <chatId>] [--query <关键词>]
+  workmate users search <query> [--bot <botId>]
+  workmate send [text] [选项]
+  workmate silence [--reason <原因>] [--session <id>]
+  workmate history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
+  workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
+  workmate memory list [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
+  workmate memory search <query> [--bot <botId>] [--scope bot|chat|workspace] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
+  workmate memory get <memoryId>
+  workmate memory upsert --type <feedback|user|project|reference> --title <标题> (--content <正文> | --content-file <路径>) [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--confidence high|medium] [--supersedes <oldId>] [--reason <原因>] [--pin]
+  workmate memory supersede <memoryId> --reason <原因> [--type <type>] [--title <标题> (--content <正文> | --content-file <路径>)] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--pin]
+  workmate memory forget <memoryId> [--reason <原因>]
+  workmate workday [YYYY-MM-DD] [--next]
+  workmate reminder list [--status active|archived|all]
+  workmate reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm|ISO>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>) [--reason <原因>] [--urgency normal|high] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>] [--bot <botId>] [--chat <chatId>] [--user <openId>] [--reply-to <messageId>] [--mode thread|chat|p2p] [--cwd <目录>] [--worktree <路径> --branch <分支> [--pr <链接>]]
+  workmate reminder update <reminderId> [--title <标题>] [--at "<YYYY-MM-DD HH:mm|ISO>"] [--prompt <文本> | --prompt-file <路径>] [--reason <原因>] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>]
+  workmate reminder cancel <reminderId>
+  workmate reminder run <reminderId>
+  workmate worktree create <slug> [--prefix agent/] [--base HEAD] [--cwd <仓库目录>]
+  workmate worktree list [--cwd <仓库目录>]
+  workmate schedule list
+  workmate schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) (--cron <表达式> | --daily <HH:MM> | --weekly <1,2..@HH:MM> | --every <秒> | --after <秒>) [--tz Asia/Shanghai] [--bot <botId> --chat <chatId>] [--mode chat|thread] [--notify non_empty|always|error_only] [--skip-non-workdays] [--cwd <目录>] [--preset <id>]
+  workmate schedule update <scheduleId> [--title <标题>] [--prompt <文本> | --prompt-file <路径>] [--cron <表达式> | --daily <HH:MM> | --weekly <1,2..@HH:MM> | --every <秒> | --after <秒>] [--tz Asia/Shanghai] [--cwd <目录>] [--preset <id>] [--pause | --resume]
+  workmate schedule delete <scheduleId>
+  workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> [--mode chat|thread] [--notify non_empty|always|error_only] [--skip-non-workdays]
+  workmate schedule run <scheduleId>
+  workmate db status [--data-dir <目录>]
+  workmate db migrate [--data-dir <目录>] [--from <state.json>] [--dry-run] [--force]
+  workmate db verify [--data-dir <目录>] [--against <backup.json>]
+  workmate db backup [--data-dir <目录>] [--out <输出路径>]
+  workmate db export [--data-dir <目录>] [--out <输出路径>] [--redact]
+  workmate db rollback --from <backup.json> [--to-json] [--data-dir <目录>] [--force]
+  workmate db compact [--data-dir <目录>] [--force]
+  workmate lifecycle status
+  workmate lifecycle drain [--wait] [--timeout <秒>] [--reason <原因>]
+  workmate lifecycle resume-intake
+  workmate plugin status [--check] [--force]
+  workmate plugin check [--force]
+  workmate plugin update [bridge|external-agents|all] [--version <vX.Y.Z>] [--timeout <秒>] [--force] [--no-wait] [--detached [--delay <秒>] [--notify-bot <botId> --notify-chat <chatId>]]
+  workmate doctor [--data-dir <目录>] [--json]
 
 send 选项:
   --bot <botId>             指定发送智能体（默认使用当前会话绑定的智能体）
@@ -322,7 +322,7 @@ async function apiRequest(endpoint, method, path, body, extraHeaders, options = 
       if (res.status === 401) {
         const detail = data.error ? ` (${data.error})` : ''
         throw new Error(
-          `本机桥接接口认证失败（HTTP 401${detail}，并非飞书用户未授权）：请检查 cli-endpoint.json 是否指向当前运行的 DSH 实例、是否存在多实例冲突，或升级 @harryzhz/dsh-lark-bridge 至最新版本。`,
+          `本机桥接接口认证失败（HTTP 401${detail}，并非飞书用户未授权）：请检查 cli-endpoint.json 是否指向当前运行的 WorkMate 实例、是否存在多实例冲突，或升级 @harryzhz/workmate 至最新版本。`,
         )
       }
       throw new Error(data.error || `HTTP ${res.status}`)
@@ -335,7 +335,7 @@ function loadOperatorToken(flags) {
   const dataDir = resolveDataDir(flags['data-dir'])
   const tokenFile = join(dataDir, 'operator-token')
   if (!existsSync(tokenFile)) {
-    throw new Error(`未找到本机运维凭证 (${tokenFile})，请确认 dsh-lark-bridge 服务已启动。`)
+    throw new Error(`未找到本机运维凭证 (${tokenFile})，请确认 WorkMate 服务已启动。`)
   }
   const token = readFileSync(tokenFile, 'utf8').trim()
   if (token.length < 32) {
@@ -449,7 +449,7 @@ async function pollPluginUpdateOperation(endpoint, operationId, headers, maxWait
         const stageKey = `${op.status}:${op.message}`
         if (stageKey !== lastStage) {
           lastStage = stageKey
-          process.stderr.write(`[lark-bridge plugin] ${op.status}: ${op.message}\n`)
+          process.stderr.write(`[workmate plugin] ${op.status}: ${op.message}\n`)
         }
         if (terminalStates.has(op.status)) {
           return op
@@ -458,7 +458,7 @@ async function pollPluginUpdateOperation(endpoint, operationId, headers, maxWait
     } catch {
       consecutiveErrors += 1
       if (consecutiveErrors === 1) {
-        process.stderr.write('[lark-bridge plugin] 插件正在热重载，等待服务恢复连接…\n')
+        process.stderr.write('[workmate plugin] 插件正在热重载，等待服务恢复连接…\n')
       }
     }
     await sleepMs(1500)
@@ -553,7 +553,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
       normalizedTarget === '@harryzhz/dsh-lark-bridge'
     if (inAgentSession && !flags['allow-in-session'] && !isBridgeOnlyTarget) {
       throw new Error(
-        '拒绝在活跃 Agent 会话内直接热更新插件（更新外部运行时可能中断当前外部会话）；请使用 --detached 派发后台热更新，或仅指定 `lark-bridge plugin update bridge`（飞书桥接支持无损热更新）。',
+        '拒绝在活跃 Agent 会话内直接热更新插件（更新外部运行时可能中断当前外部会话）；请使用 --detached 派发后台热更新，或仅指定 `workmate plugin update bridge`（飞书桥接支持无损热更新）。',
       )
     }
 
@@ -624,7 +624,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
   }
 
   throw new Error(
-    '用法：lark-bridge plugin status [--check] | check [--force] | update [bridge|external-agents|all] [--version <vX.Y.Z>] [--detached]',
+    '用法：workmate plugin status [--check] | check [--force] | update [bridge|external-agents|all] [--version <vX.Y.Z>] [--detached]',
   )
 }
 
@@ -667,7 +667,7 @@ function handleWorktreeCommand(positionals, flags) {
     const rawSlug = String(positionals[2] || '').trim()
     const slug = rawSlug.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
     if (!slug) {
-      throw new Error('用法：lark-bridge worktree create <slug> [--prefix agent/] [--base HEAD]')
+      throw new Error('用法：workmate worktree create <slug> [--prefix agent/] [--base HEAD]')
     }
     const rawPrefix = flags.prefix !== undefined ? String(flags.prefix).trim() : 'agent/'
     const branchPrefix = rawPrefix ? (rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`) : ''
@@ -709,7 +709,7 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
     if (flags.limit) params.set('limit', String(flags.limit))
     if (sub === 'search') {
       const q = positionals.slice(2).join(' ').trim() || String(flags.query || flags.q || '').trim()
-      if (!q) throw new Error('用法：lark-bridge memory search "<关键词>" [--bot <botId>]')
+      if (!q) throw new Error('用法：workmate memory search "<关键词>" [--bot <botId>]')
       params.set('q', q)
     } else if (flags.query || flags.q) {
       params.set('q', String(flags.query || flags.q).trim())
@@ -720,7 +720,7 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
 
   if (sub === 'get') {
     const memoryId = positionals[2]
-    if (!memoryId) throw new Error('用法：lark-bridge memory get <memoryId>')
+    if (!memoryId) throw new Error('用法：workmate memory get <memoryId>')
     printJson(await apiRequest(endpoint, 'GET', `/memory/${encodeURIComponent(memoryId)}`))
     return
   }
@@ -735,7 +735,7 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
         : (await readPipedStdin()).trim()
     if (!type || !title || !content) {
       throw new Error(
-        '用法：lark-bridge memory upsert --type <feedback|user|project|reference> --title <标题> (--content <正文> | --content-file <路径>)',
+        '用法：workmate memory upsert --type <feedback|user|project|reference> --title <标题> (--content <正文> | --content-file <路径>)',
       )
     }
     const payload = {
@@ -761,7 +761,7 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
     const reason = String(flags.reason || '').trim()
     if (!memoryId || !reason) {
       throw new Error(
-        '用法：lark-bridge memory supersede <memoryId> --reason <原因> [--type <type> --title <标题> --content <正文>]',
+        '用法：workmate memory supersede <memoryId> --reason <原因> [--type <type> --title <标题> --content <正文>]',
       )
     }
     const content = flags['content-file']
@@ -789,7 +789,7 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
 
   if (sub === 'forget' || sub === 'archive') {
     const memoryId = positionals[2]
-    if (!memoryId) throw new Error('用法：lark-bridge memory forget <memoryId> [--reason <原因>]')
+    if (!memoryId) throw new Error('用法：workmate memory forget <memoryId> [--reason <原因>]')
     const params = new URLSearchParams()
     if (flags.reason) params.set('reason', String(flags.reason))
     const qs = params.toString()
@@ -828,7 +828,7 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId) {
         : (await readPipedStdin()).trim()
     if (!title || !prompt) {
       throw new Error(
-        '用法：lark-bridge reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>)',
+        '用法：workmate reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>)',
       )
     }
     const mentions = parseMentions(flags.mention)
@@ -867,7 +867,7 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId) {
 
   if (sub === 'update') {
     const reminderId = positionals[2]
-    if (!reminderId) throw new Error('用法：lark-bridge reminder update <reminderId> [--title ...] [--at ...] [--prompt ...] [--mention ...] [--cc ...]')
+    if (!reminderId) throw new Error('用法：workmate reminder update <reminderId> [--title ...] [--at ...] [--prompt ...] [--mention ...] [--cc ...]')
     const prompt = flags['prompt-file']
       ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8').trim()
       : flags.prompt !== undefined
@@ -889,7 +889,7 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId) {
 
   if (sub === 'cancel' || sub === 'run') {
     const reminderId = positionals[2]
-    if (!reminderId) throw new Error(`用法：lark-bridge reminder ${sub} <reminderId>`)
+    if (!reminderId) throw new Error(`用法：workmate reminder ${sub} <reminderId>`)
     const data = await apiRequest(
       endpoint,
       'POST',
@@ -914,7 +914,7 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
       ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8')
       : String(flags.prompt || '').trim()
     if (!title || !prompt) {
-      throw new Error('用法：lark-bridge schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) ...')
+      throw new Error('用法：workmate schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) ...')
     }
     const timing = buildScheduleTiming(flags)
     const data = await apiRequest(endpoint, 'POST', '/agent/schedules', {
@@ -937,7 +937,7 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
     const scheduleId = positionals[2]
     if (!scheduleId) {
       throw new Error(
-        '用法：lark-bridge schedule update <scheduleId> [--title <标题>] [--prompt <文本> | --prompt-file <路径>] [--daily <HH:MM> | --weekly <1,2..@HH:MM> | --cron <表达式> | --every <秒> | --after <秒>] [--tz Asia/Shanghai] [--cwd <目录>] [--preset <id>] [--pause | --resume]',
+        '用法：workmate schedule update <scheduleId> [--title <标题>] [--prompt <文本> | --prompt-file <路径>] [--daily <HH:MM> | --weekly <1,2..@HH:MM> | --cron <表达式> | --every <秒> | --after <秒>] [--tz Asia/Shanghai] [--cwd <目录>] [--preset <id>] [--pause | --resume]',
       )
     }
     if (flags.pause && flags.resume) {
@@ -972,7 +972,7 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
   }
   if (sub === 'delete') {
     const scheduleId = positionals[2]
-    if (!scheduleId) throw new Error('用法：lark-bridge schedule delete <scheduleId>')
+    if (!scheduleId) throw new Error('用法：workmate schedule delete <scheduleId>')
     printJson(
       await apiRequest(endpoint, 'DELETE', `/agent/schedules/${encodeURIComponent(scheduleId)}`),
     )
@@ -983,7 +983,7 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
     const botId = String(flags.bot || '').trim()
     const chatId = String(flags.chat || '').trim()
     if (!scheduleId || !botId || !chatId) {
-      throw new Error('用法：lark-bridge schedule bind <scheduleId> --bot <botId> --chat <chatId>')
+      throw new Error('用法：workmate schedule bind <scheduleId> --bot <botId> --chat <chatId>')
     }
     const data = await apiRequest(
       endpoint,
@@ -1002,7 +1002,7 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
   }
   if (sub === 'run') {
     const scheduleId = positionals[2]
-    if (!scheduleId) throw new Error('用法：lark-bridge schedule run <scheduleId>')
+    if (!scheduleId) throw new Error('用法：workmate schedule run <scheduleId>')
     printJson(await apiRequest(endpoint, 'POST', `/schedules/${encodeURIComponent(scheduleId)}/run`))
     return
   }
@@ -1133,7 +1133,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       return
     }
     throw new Error(
-      '用法：lark-bridge lifecycle status | drain [--wait] [--timeout <秒>] [--reason <原因>] | resume-intake',
+      '用法：workmate lifecycle status | drain [--wait] [--timeout <秒>] [--reason <原因>] | resume-intake',
     )
   }
 
@@ -1209,7 +1209,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
     const sub = positionals[1]
     const query = positionals.slice(2).join(' ').trim()
     if (sub !== 'search') {
-      throw new Error('用法：lark-bridge users search <关键词> [--bot <botId>]')
+      throw new Error('用法：workmate users search <关键词> [--bot <botId>]')
     }
     let botId = flags.bot ? String(flags.bot).trim() : ''
     if (!botId) {
@@ -1323,7 +1323,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
 
   if (cmd === 'message') {
     const messageId = positionals[1]
-    if (!messageId) throw new Error('用法：lark-bridge message <messageId> [--download-dir <dir>] [--raw]')
+    if (!messageId) throw new Error('用法：workmate message <messageId> [--download-dir <dir>] [--raw]')
     const shouldDownload = !flags['no-download']
     const params = new URLSearchParams()
     if (sessionId) params.set('sessionId', sessionId)
