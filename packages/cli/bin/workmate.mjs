@@ -271,6 +271,7 @@ function parseServiceArgs(args) {
   let dryRun = false
   let force = false
   let noSessions = false
+  let disableBots = false
   const passthrough = []
 
   for (let i = 0; i < args.length; i += 1) {
@@ -323,6 +324,8 @@ function parseServiceArgs(args) {
       force = true
     } else if (token === '--no-sessions') {
       noSessions = true
+    } else if (token === '--disable-bots') {
+      disableBots = true
     } else {
       passthrough.push(token)
     }
@@ -351,6 +354,7 @@ function parseServiceArgs(args) {
     dryRun,
     force,
     noSessions,
+    disableBots,
     passthrough,
   }
 }
@@ -633,6 +637,7 @@ function runMigrate(args) {
     dryRun: opts.dryRun,
     force: opts.force,
     includeSessions: !opts.noSessions,
+    disableBots: opts.disableBots,
   })
   if (opts.json) {
     console.log(JSON.stringify(report, null, 2))

@@ -783,6 +783,8 @@ interface ClientContext {
   slots: {
     inject: (slot: string, fn: () => unknown) => void
     register: (def: Record<string, unknown>, component: ComponentType<any>) => unknown
+    entriesOfSlot?: (key: string) => readonly { readonly options?: Record<string, unknown> }[]
+    subscribe?: (key: string, fn: () => void) => () => void
   }
   get?: (name: string) => unknown
   connection?: { rpc?: BridgeConnectionRpcLike }
@@ -1073,11 +1075,51 @@ export function apply(ctx: ClientContext): void {
     if (openDshSchedules === navigateSchedules) openDshSchedules = undefined
   }, 'workmate-ui.session-deep-link')
 
+  // Keep built-in "插件" (id: 'plugins', default order: 0) positioned below "记忆库" (order: 20).
+  // Target top-level sidebar order: 驾驶舱 (-30) -> 控制台 (-20) -> 自动化任务 (10) -> 记忆库 (20) -> 插件 (30).
+  const PLUGINS_SIDEBAR_ORDER = 30
+  const repositionPluginsSidebarEntry = (): boolean => {
+    const entries = ctx.slots.entriesOfSlot?.('sidebar.panellist')
+    if (!entries) return false
+    let updated = false
+    for (const entry of entries) {
+      const opts = entry?.options as { id?: unknown; order?: number } | undefined
+      if (opts?.id === 'plugins' && opts.order !== PLUGINS_SIDEBAR_ORDER) {
+        opts.order = PLUGINS_SIDEBAR_ORDER
+        updated = true
+      }
+    }
+    return updated
+  }
+  repositionPluginsSidebarEntry()
+  if (typeof ctx.slots.subscribe === 'function') {
+    const unsubSidebarOrder = ctx.slots.subscribe('sidebar.panellist', () => {
+      if (repositionPluginsSidebarEntry()) {
+        // Trigger sidebar panel metadata re-sync via locale publish (no-op if unavailable)
+        const loc = ctx.get?.('locale') as
+          | { getSnapshot?: () => { active?: string }; publish?: (active: string, persist?: boolean) => void }
+          | undefined
+        const active = loc?.getSnapshot?.().active
+        if (active && typeof loc?.publish === 'function') {
+          queueMicrotask(() => {
+            try {
+              loc.publish?.(active, false)
+            } catch {
+              // Ignore.
+            }
+          })
+        }
+      }
+    })
+    ctx.effect?.(() => unsubSidebarOrder, 'workmate-ui.sidebar-plugins-order')
+  }
+
   // Top-level WorkMate sidebar menus & main panels:
   //   1. 驾驶舱 (order -30, default landing)
   //   2. 控制台 (order -20, 数字伙伴 / 协作空间 / 自动化 / 会话)
-  //   ... 插件 (order 0), 自动化任务 (order 10)
-  //   3. 记忆库 (order 20, placed below 自动化任务)
+  //   3. 自动化任务 (built-in order 10)
+  //   4. 记忆库 (order 20, placed below 自动化任务)
+  //   5. 插件 (repositioned to order 30, below 记忆库)
   ctx.slots.inject('main', () =>
     ctx.slots.register({ name: 'main', key: COCKPIT_PANEL_ID }, WorkmateCockpitPage),
   )

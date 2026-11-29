@@ -32,6 +32,8 @@ export interface DshMigrationOptions {
   readonly force?: boolean
   /** Also migrate `~/.dsh/sessions` and `~/.dsh/storages` when source is a DSH home. Defaults to true. */
   readonly includeSessions?: boolean
+  /** Mark migrated bots as disabled in target DB (safe for preview/staging without Feishu WebSocket split-brain). */
+  readonly disableBots?: boolean
 }
 
 export interface DshMigrationReport {
@@ -266,6 +268,28 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
 
   // 1. Snapshot SQLite database atomically (strictly non-destructive to source)
   snapshotSqliteDb(srcDbPath, destDbPath)
+
+  if (options.disableBots) {
+    const targetDb = new DatabaseSync(destDbPath)
+    try {
+      const rows = targetDb.prepare(`SELECT id, config_json FROM bots`).all() as Array<{
+        id: string
+        config_json: string
+      }>
+      const updateStmt = targetDb.prepare(`UPDATE bots SET enabled = 0, config_json = ? WHERE id = ?`)
+      for (const row of rows) {
+        try {
+          const cfg = JSON.parse(row.config_json) as Record<string, unknown>
+          cfg.enabled = false
+          updateStmt.run(JSON.stringify(cfg), row.id)
+        } catch {
+          updateStmt.run(row.config_json, row.id)
+        }
+      }
+    } finally {
+      targetDb.close()
+    }
+  }
 
   // 2. Copy companion directories/files (memory mirrors, media, Open Platform session, etc.)
   for (const entry of plannedCompanions) {

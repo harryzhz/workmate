@@ -1,6 +1,9 @@
 import type { ComponentType, ReactNode } from 'react'
 
 export const WORKMATE_PRODUCT_TITLE = 'WorkMate'
+export const WORKMATE_HERO_HEADLINE_ZH = '与数字伙伴并肩协作'
+export const WORKMATE_HERO_HEADLINE_EN = 'Work Alongside Your Digital Partner'
+export const WORKMATE_HERO_BADGE = 'v0.1'
 
 const WORKMATE_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="wm-shell" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E293B"/><stop offset="100%" stop-color="#0F172A"/></linearGradient><linearGradient id="wm-partner" x1="31" y1="20" x2="50" y2="48" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FB923C"/><stop offset="100%" stop-color="#EA580C"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="16" fill="url(#wm-shell)"/><rect x="4.75" y="4.75" width="54.5" height="54.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/><path d="M16.5 23.5L23.5 43.5L32 29.5" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 29.5L40.5 43.5L47.5 23.5" stroke="url(#wm-partner)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 13.2L33.6 17.4L37.8 19L33.6 20.6L32 24.8L30.4 20.6L26.2 19L30.4 17.4L32 13.2Z" fill="#FDE68A"/></svg>`
 
@@ -131,15 +134,84 @@ export function normalizeDocumentTitle(rawTitle: string): string {
   return trimmed
 }
 
+export interface BrandLocaleServiceLike {
+  readonly dicts?: Map<string, Map<string, Record<string, string>>>
+  subscribe?: (fn: () => void) => () => void
+  getSnapshot?: () => { readonly active?: string }
+  publish?: (active: string, persist?: boolean) => void
+}
+
 export interface BrandClientContext {
   slots: {
     inject: (slot: string, fn: () => unknown) => void
     register: (def: Record<string, unknown>, component: ComponentType<any>) => unknown
+    entriesOfSlot?: (key: string) => readonly { readonly options?: Record<string, unknown> }[]
+    subscribe?: (key: string, fn: () => void) => () => void
   }
+  get?: (name: string) => unknown
+  inject?: (deps: readonly string[], callback: (scope: any) => void) => unknown
   effect?: (fn: () => () => void, label?: string) => void
 }
 
+export function applyConversationHeroCopy(locale: BrandLocaleServiceLike | undefined): boolean {
+  const convMap = locale?.dicts?.get('conversation')
+  if (!convMap) return false
+  let changed = false
+  for (const [lang, dict] of convMap.entries()) {
+    if (!dict || typeof dict !== 'object') continue
+    const targetHeadline = lang.toLowerCase().startsWith('zh')
+      ? WORKMATE_HERO_HEADLINE_ZH
+      : WORKMATE_HERO_HEADLINE_EN
+    if (dict['hero.headline'] !== targetHeadline) {
+      dict['hero.headline'] = targetHeadline
+      changed = true
+    }
+    if (dict['hero.preview'] !== WORKMATE_HERO_BADGE) {
+      dict['hero.preview'] = WORKMATE_HERO_BADGE
+      changed = true
+    }
+  }
+  if (changed && typeof locale?.publish === 'function') {
+    const active = locale.getSnapshot?.().active
+    if (active) {
+      try {
+        locale.publish(active, false)
+      } catch {
+        // Non-fatal if locale service disallows external publish.
+      }
+    }
+  }
+  return changed
+}
+
 export function applyWorkmateBrandClient(ctx: BrandClientContext): void {
+  const bindLocaleOverrides = (locale: BrandLocaleServiceLike | undefined, hostCtx: { effect?: BrandClientContext['effect'] }) => {
+    if (!locale) return
+    let patching = false
+    const sync = () => {
+      if (patching) return
+      patching = true
+      try {
+        applyConversationHeroCopy(locale)
+      } finally {
+        patching = false
+      }
+    }
+    sync()
+    if (typeof locale.subscribe === 'function') {
+      const unsub = locale.subscribe(sync)
+      hostCtx.effect?.(() => unsub, 'workmate-brand.locale-hero-copy')
+    }
+  }
+
+  const immediateLocale = ctx.get?.('locale') as BrandLocaleServiceLike | undefined
+  if (immediateLocale) {
+    bindLocaleOverrides(immediateLocale, ctx)
+  }
+  ctx.inject?.(['locale'], (scope: { locale?: BrandLocaleServiceLike; effect?: BrandClientContext['effect'] }) => {
+    bindLocaleOverrides(scope.locale, scope)
+  })
+
   ctx.slots.inject('conversation.hero.frame', () =>
     ctx.slots.register(
       {

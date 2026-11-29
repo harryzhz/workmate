@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { rewriteIndexHtmlForWorkmate, WORKMATE_BRAND_NAME } from '../src/index.js'
-import { applyWorkmateBrandClient, normalizeDocumentTitle, WorkmateHeroFrame } from '../src/client.js'
+import {
+  applyConversationHeroCopy,
+  applyWorkmateBrandClient,
+  normalizeDocumentTitle,
+  WORKMATE_HERO_BADGE,
+  WORKMATE_HERO_HEADLINE_EN,
+  WORKMATE_HERO_HEADLINE_ZH,
+  WorkmateHeroFrame,
+} from '../src/client.js'
 
 describe('@workmate/brand', () => {
   it('rewrites host index.html title, mobile app title, and favicons to WorkMate', () => {
@@ -56,5 +64,22 @@ describe('@workmate/brand', () => {
     }
     expect(el.props.style.display).toBe('contents')
     expect(el.props.children).toContain('composer-body')
+  })
+
+  it('overrides conversation hero headline and preview badge in locale dictionaries', () => {
+    const zhDict: Record<string, string> = { 'hero.headline': '探索未至之境', 'hero.preview': '预览版' }
+    const enDict: Record<string, string> = { 'hero.headline': 'Into the Unknown', 'hero.preview': 'Preview' }
+    const publish = vi.fn()
+    const locale = {
+      dicts: new Map([['conversation', new Map([['zh', zhDict], ['en', enDict]])]]),
+      getSnapshot: () => ({ active: 'zh' }),
+      publish,
+    }
+    expect(applyConversationHeroCopy(locale)).toBe(true)
+    expect(zhDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_ZH)
+    expect(zhDict['hero.preview']).toBe(WORKMATE_HERO_BADGE)
+    expect(enDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_EN)
+    expect(enDict['hero.preview']).toBe(WORKMATE_HERO_BADGE)
+    expect(publish).toHaveBeenCalledWith('zh', false)
   })
 })
