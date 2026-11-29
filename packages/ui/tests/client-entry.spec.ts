@@ -229,6 +229,8 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'sidebar.panellist',
       'main',
       'sidebar.panellist',
+      'main',
+      'sidebar.panellist',
     ])
     expect(registeredDefs.map((entry) => entry.def)).toEqual([
       { name: 'conversation.hero.frame', id: 'workmate-hero' },
@@ -239,6 +241,8 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       { name: 'sidebar.panellist', id: 'workmate-cockpit', order: -30, label: '驾驶舱' },
       { name: 'main', key: 'workmate-workbench' },
       { name: 'sidebar.panellist', id: 'workmate-workbench', order: -20, label: '控制台' },
+      { name: 'main', key: 'schedules', priority: -1 },
+      { name: 'sidebar.panellist', id: 'schedules', order: 10, priority: -1, label: '自动化' },
       { name: 'main', key: 'workmate-memory' },
       { name: 'sidebar.panellist', id: 'workmate-memory', order: 20, label: '记忆库' },
     ])
@@ -297,6 +301,8 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'conversation.hero.brand.mark',
       'sidebar.brand.mark',
       'sidebar.brand.name',
+      'main',
+      'sidebar.panellist',
       'main',
       'sidebar.panellist',
       'main',
@@ -467,14 +473,14 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     await ctx.fiber.dispose()
   })
 
-  it('promotes Cockpit and Memory to top-level menus and keeps the 4 operational tabs inside Workbench', () => {
+  it('promotes Cockpit, Automation, and Memory to top-level menus and keeps 3 operational tabs inside Workbench', () => {
     expect(clientPlugin.COCKPIT_PANEL_ID).toBe('workmate-cockpit')
     expect(clientPlugin.WORKBENCH_PANEL_ID).toBe('workmate-workbench')
+    expect(clientPlugin.AUTOMATION_PANEL_ID).toBe('schedules')
     expect(clientPlugin.MEMORY_PANEL_ID).toBe('workmate-memory')
     expect(clientPlugin.WORKBENCH_TAB_KEYS).toEqual([
       'bots',
       'groups',
-      'schedules',
       'sessions',
     ])
   })
@@ -506,5 +512,38 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window
       else (globalThis as Record<string, unknown>).window = prevWin
     }
+  })
+
+  it('renames schedule.manager locale panel and title entries to 自动化 / Automation', async () => {
+    installMockWindow('file:///app/index.html')
+    const ctx = new Context()
+    provideSiblingService(ctx, 'slots', {
+      inject: vi.fn((_slot: string, fn: () => unknown) => fn()),
+      register: vi.fn((def, component) => ({ def, component })),
+    })
+    const zhDict: Record<string, string> = { panel: '自动化任务', title: '自动化任务' }
+    const enDict: Record<string, string> = { panel: 'Automation tasks', title: 'Automation tasks' }
+    const dicts = new Map<string, Map<string, Record<string, string>>>([
+      ['schedule.manager', new Map([['zh', zhDict], ['en', enDict]])],
+    ])
+    const publish = vi.fn()
+    provideSiblingService(ctx, 'locale', {
+      dicts,
+      getSnapshot: () => ({ active: 'zh' }),
+      publish,
+      subscribe: () => () => {},
+    })
+
+    const fiber = ctx.plugin(clientPlugin as never)
+    await flushMicrotasks()
+
+    expect(zhDict.panel).toBe('自动化')
+    expect(zhDict.title).toBe('自动化')
+    expect(enDict.panel).toBe('Automation')
+    expect(enDict.title).toBe('Automation')
+    expect(publish).toHaveBeenCalledWith('zh', false)
+
+    await fiber.dispose()
+    await ctx.fiber.dispose()
   })
 })

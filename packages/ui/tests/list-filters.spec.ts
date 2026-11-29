@@ -143,6 +143,9 @@ describe('Unified list filter helpers (bots, automation, sessions, audit events)
     expect(filterSchedules(schedules, 'bot-b', '', groups).map((s) => s.id)).toEqual(['sch-2'])
     expect(filterSchedules(schedules, '', '研发协作群', groups).map((s) => s.id)).toEqual(['sch-1'])
     expect(filterSchedules(schedules, 'bot-b', '研发协作群', groups)).toEqual([])
+    expect(filterSchedules(schedules, '', '', groups, 'active').map((s) => s.id)).toEqual(['sch-1', 'sch-2'])
+    expect(filterSchedules(schedules, '', '', groups, 'paused').map((s) => s.id)).toEqual(['sch-3'])
+    expect(filterSchedules(schedules, '', '', groups, 'ended')).toEqual([])
   })
 
   it('filters reminders by bot scope, status tab, and search query', () => {

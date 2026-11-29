@@ -376,6 +376,35 @@ export interface LarkScheduleOriginHint {
   readonly replyToMessageId?: string
 }
 
+export type LarkScheduleTargetSpec =
+  | { readonly kind: 'session'; readonly sessionId: string }
+  | {
+      readonly kind: 'new_once'
+      readonly sessionId?: string
+      readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
+    }
+  | {
+      readonly kind: 'new'
+      readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
+    }
+
+export interface LarkScheduleDeliveryRecord {
+  readonly scheduledAt: string
+  readonly deliveredAt: string
+  readonly messageId: string
+  readonly targetSessionId: string
+  readonly prompt?: string
+}
+
+export interface LarkScheduleHistoryPage {
+  readonly id: string
+  readonly records: readonly LarkScheduleDeliveryRecord[]
+  readonly earlierRecordsUnavailable: boolean
+  readonly earlierRecordsPruned: boolean
+  readonly retention: { readonly days: number; readonly records: number }
+  readonly nextBefore?: string
+}
+
 export interface LarkScheduleView {
   readonly id: string
   readonly title: string
@@ -385,8 +414,19 @@ export interface LarkScheduleView {
   readonly status: 'active' | 'paused' | 'ended'
   readonly scheduledAt: string
   readonly executionActive: boolean
+  readonly time?: string
+  readonly timeZone?: string
+  readonly weekdays?: readonly number[]
+  readonly everySeconds?: number
+  readonly afterSeconds?: number
+  readonly expression?: string
+  readonly rrule?: string
+  readonly target?: LarkScheduleTargetSpec
+  readonly updatedAt?: string
+  readonly deliveryFloorEndsAt?: string
   readonly lastDeliveredAt?: string
   readonly lastTargetSessionId?: string
+  readonly lastDeliveryMessageId?: string
   readonly inferredOrigin?: LarkScheduleOriginHint
   readonly configured: boolean
   readonly binding: LarkScheduleBinding

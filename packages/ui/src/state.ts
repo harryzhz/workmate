@@ -43,8 +43,8 @@ export interface BridgeData {
   pluginUpdates: PluginUpdatesOverview | null
 }
 
-export type BridgeDataScope = 'cockpit' | 'workbench' | 'memory' | 'all'
-export type WorkbenchTabScope = 'bots' | 'groups' | 'schedules' | 'sessions'
+export type BridgeDataScope = 'cockpit' | 'workbench' | 'automation' | 'memory' | 'all'
+export type WorkbenchTabScope = 'bots' | 'groups' | 'sessions'
 
 export interface UseBridgeDataOptions {
   readonly scope?: BridgeDataScope
@@ -189,7 +189,7 @@ export async function fetchBridgeGroups(force = false): Promise<GroupView[]> {
   })
 }
 
-async function fetchBridgeSchedulesAndReminders(force = false): Promise<void> {
+export async function fetchBridgeSchedulesAndReminders(force = false): Promise<void> {
   if (!force && isFresh('schedules', MOUNT_STALE_MS)) return
   await runDedup('schedules', async () => {
     const [schedulePayload, reminders] = await Promise.all([
@@ -318,11 +318,17 @@ async function refreshScope(
       await Promise.all([fetchBridgeBots(force), fetchBridgeGroups(force)])
       return
     }
+    if (scope === 'automation') {
+      await Promise.all([
+        fetchBridgeBots(force),
+        fetchBridgeGroups(force),
+        fetchBridgeSchedulesAndReminders(force),
+      ])
+      return
+    }
     if (scope === 'workbench') {
       const tasks: Promise<unknown>[] = [fetchBridgeBots(force), fetchBridgeGroups(force)]
-      if (workbenchTab === 'schedules') {
-        tasks.push(fetchBridgeSchedulesAndReminders(force))
-      } else if (workbenchTab === 'sessions') {
+      if (workbenchTab === 'sessions') {
         tasks.push(fetchBridgeSessionsAndEvents(force))
       }
       await Promise.all(tasks)

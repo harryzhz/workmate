@@ -30,7 +30,7 @@ import {
   markPendingSelfReload,
 } from './components/PluginUpdateDialog.js'
 import { ReminderEditDialog } from './components/ReminderEditDialog.js'
-import { ScheduleConfigDialog } from './components/ScheduleConfigDialog.js'
+import { ScheduleEditorDialog, type ScheduleEditorRequest } from './components/ScheduleEditorDialog.js'
 import { installSessionModelFilter } from './session-model-filter.js'
 import { installSessionTitleRetention, type SessionTitleRetentionScope } from './session-title-retention.js'
 import { installWorkspaceStreamGuard, type WorkspaceStreamGuardScope } from './workspace-stream-guard.js'
@@ -43,7 +43,11 @@ import {
   type SessionActivationResult,
   type WorkspaceNavigationScope,
 } from './session-navigation.js'
-import { fetchBridgeGroups, useBridgeData } from './state.js'
+import {
+  fetchBridgeGroups,
+  fetchBridgeSchedulesAndReminders,
+  useBridgeData,
+} from './state.js'
 import { ensureLarkUiStyles } from './styles.js'
 import type {
   BotConfig,
@@ -51,31 +55,30 @@ import type {
   GroupView,
   PluginUpdateOperation,
   ReminderItem,
-  ScheduleView,
 } from './types.js'
 import { BotsView } from './views/BotsView.js'
 import { GroupsView } from './views/GroupsView.js'
 import { MemoryView, prefetchMemories } from './views/MemoryView.js'
 import { ObservabilityView } from './views/ObservabilityView.js'
-import { SchedulesView } from './views/SchedulesView.js'
+import { SchedulesView, type AutomationKind } from './views/SchedulesView.js'
 import { SessionsView } from './views/SessionsView.js'
 
 export const COCKPIT_PANEL_ID = 'workmate-cockpit'
 export const WORKBENCH_PANEL_ID = 'workmate-workbench'
+export const AUTOMATION_PANEL_ID = 'schedules'
 export const MEMORY_PANEL_ID = 'workmate-memory'
-const SCHEDULE_PANEL_ID = 'schedules'
 
 export type WorkmatePanelId =
   | typeof COCKPIT_PANEL_ID
   | typeof WORKBENCH_PANEL_ID
+  | typeof AUTOMATION_PANEL_ID
   | typeof MEMORY_PANEL_ID
 
-type WorkbenchTab = 'bots' | 'groups' | 'schedules' | 'sessions'
+type WorkbenchTab = 'bots' | 'groups' | 'sessions'
 
 export const WORKBENCH_TAB_KEYS: readonly WorkbenchTab[] = [
   'bots',
   'groups',
-  'schedules',
   'sessions',
 ]
 
@@ -85,7 +88,6 @@ export const HOMEPAGE_TAB_KEYS: readonly WorkbenchTab[] = WORKBENCH_TAB_KEYS
 const WORKBENCH_TABS: ReadonlyArray<{ key: WorkbenchTab; label: string; icon: ReactNode }> = [
   { key: 'bots', label: '数字伙伴', icon: <RobotTabIcon size={16} /> },
   { key: 'groups', label: '协作空间', icon: <IconUsersOutlineRegular size={16} /> },
-  { key: 'schedules', label: '自动化', icon: <IconAlarmClockOutlineRegular size={16} /> },
   { key: 'sessions', label: '会话', icon: <IconNewChatOutlineRegular size={16} /> },
 ]
 
@@ -104,12 +106,16 @@ function WorkbenchSidebarIcon({ size = 18 }: { readonly size?: number }) {
   )
 }
 
+function AutomationSidebarIcon({ size = 18 }: { readonly size?: number }) {
+  return <IconAlarmClockOutlineRegular size={size} />
+}
+
 function MemorySidebarIcon({ size = 18 }: { readonly size?: number }) {
   return <IconDatabaseOutlineRegular size={size} />
 }
 
 let openDshSession: ((sessionId: string) => Promise<SessionActivationResult>) | undefined
-let openDshSchedules: (() => void) | undefined
+let startDshScheduleChat: (() => void) | undefined
 let pendingPostSelfReloadOpId: string | undefined
 let pendingPostSelfReloadTab: WorkbenchTab | undefined
 let currentActiveTab: WorkbenchTab = 'bots'
@@ -119,6 +125,7 @@ const VALID_WORKBENCH_TABS = new Set<WorkbenchTab>(WORKBENCH_TAB_KEYS)
 const VALID_PANELS = new Set<WorkmatePanelId>([
   COCKPIT_PANEL_ID,
   WORKBENCH_PANEL_ID,
+  AUTOMATION_PANEL_ID,
   MEMORY_PANEL_ID,
 ])
 
@@ -129,6 +136,7 @@ function normalizeRestoredTab(raw: string | undefined): WorkbenchTab | undefined
 
 function normalizeRestoredPanel(raw: string | undefined, tab?: string): WorkmatePanelId {
   if (raw && VALID_PANELS.has(raw as WorkmatePanelId)) return raw as WorkmatePanelId
+  if (tab === 'schedules') return AUTOMATION_PANEL_ID
   if (tab === 'memory') return MEMORY_PANEL_ID
   if (tab && VALID_WORKBENCH_TABS.has(tab as WorkbenchTab)) return WORKBENCH_PANEL_ID
   return COCKPIT_PANEL_ID
@@ -215,14 +223,15 @@ function WorkmateCockpitPage() {
     }
   }, [])
 
-  // Quietly warm Console (`groups`) and Memory (`memories`) caches once after Cockpit renders
-  // so first-time navigation to 控制台 or 记忆库 opens immediately on frame 0.
+  // Quietly warm Console (`groups`), Automation (`schedules`/`reminders`) and Memory (`memories`)
+  // caches once after Cockpit renders so first-time navigation opens immediately on frame 0.
   const warmedCachesRef = useRef(false)
   useEffect(() => {
     if (!data.cockpit || warmedCachesRef.current) return
     warmedCachesRef.current = true
     const timer = window.setTimeout(() => {
       void fetchBridgeGroups(false).catch(() => {})
+      void fetchBridgeSchedulesAndReminders(false).catch(() => {})
       const singleBotId = data.bots.length === 1 ? data.bots[0]?.id : undefined
       void prefetchMemories(singleBotId)
     }, 150)
@@ -331,8 +340,6 @@ function WorkmateWorkbenchPage() {
   const data = useBridgeData({ scope: 'workbench', workbenchTab: tab })
   const [editingBot, setEditingBot] = useState<BotRecord | 'new' | null>(null)
   const [editingGroup, setEditingGroup] = useState<GroupView | null>(null)
-  const [editingSchedule, setEditingSchedule] = useState<ScheduleView | null>(null)
-  const [editingReminder, setEditingReminder] = useState<ReminderItem | null>(null)
   const [authOpen, setAuthOpen] = useState(false)
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null)
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
@@ -484,47 +491,6 @@ function WorkmateWorkbenchPage() {
             }}
           />
         )}
-        {tab === 'schedules' && (
-          <SchedulesView
-            available={data.scheduleAvailable}
-            schedules={data.schedules}
-            reminders={data.reminders}
-            groups={data.groups}
-            bots={data.bots}
-            onOpenScheduleManager={data.scheduleAvailable ? () => openDshSchedules?.() : undefined}
-            actions={{
-              edit: setEditingSchedule,
-              toggle: (s, enabled) =>
-                void act(() =>
-                  bridgeApi.saveSchedule(s.id, {
-                    enabled,
-                    targets: s.binding.targets,
-                    deliveryMode: s.binding.deliveryMode,
-                    notifyOn: s.binding.notifyOn,
-                    sendIntermediateMessages: s.binding.sendIntermediateMessages,
-                    skipNonWorkdays: s.binding.skipNonWorkdays,
-                  }),
-                ),
-              runNow: (s) => void act(() => bridgeApi.runSchedule(s.id), '已触发执行'),
-              openSession: handleOpenSession,
-              reset: (s) =>
-                setConfirm({
-                  title: `恢复「${s.title}」的默认通知设置？`,
-                  description: '将清除手动绑定的通知群聊与推送策略。',
-                  confirmLabel: '恢复默认',
-                  run: () => act(() => bridgeApi.resetSchedule(s.id), '已恢复默认'),
-                }),
-            }}
-            reminderActions={{
-              edit: setEditingReminder,
-              approve: (r) => void act(() => bridgeApi.approveReminder(r.id), '已确认创建提醒事项'),
-              cancel: (r) => void act(() => bridgeApi.cancelReminder(r.id), '提醒事项已取消并归档'),
-              runNow: (r) => void act(() => bridgeApi.runReminder(r.id), '已触发执行'),
-              remove: (r) => void act(() => bridgeApi.deleteReminder(r.id), '已删除记录'),
-              openSession: handleOpenSession,
-            }}
-          />
-        )}
         {tab === 'sessions' && (
           <SessionsView
             bindings={data.bindings}
@@ -617,27 +583,6 @@ function WorkmateWorkbenchPage() {
           await data.refresh()
         }}
       />
-      <ScheduleConfigDialog
-        target={editingSchedule}
-        groups={data.groups}
-        bots={data.bots}
-        onOpenScheduleManager={data.scheduleAvailable ? () => openDshSchedules?.() : undefined}
-        onClose={() => setEditingSchedule(null)}
-        onSave={async (scheduleId, binding) => {
-          await bridgeApi.saveSchedule(scheduleId, binding)
-          setToast({ text: '已保存', ok: true })
-          await data.refresh()
-        }}
-      />
-      <ReminderEditDialog
-        target={editingReminder}
-        onClose={() => setEditingReminder(null)}
-        onSave={async (id, patch) => {
-          await bridgeApi.updateReminder(id, patch)
-          setToast({ text: '提醒事项已更新', ok: true })
-          await data.refresh()
-        }}
-      />
       <LarkAuthDialog
         open={authOpen}
         auth={data.auth}
@@ -645,6 +590,179 @@ function WorkmateWorkbenchPage() {
         onClose={() => setAuthOpen(false)}
         onUpdated={async () => {
           await data.refreshAuth(true)
+          await data.refresh()
+        }}
+      />
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />
+      {toast && (
+        <Toast
+          key={toast.text}
+          text={toast.text}
+          {...(toast.ok ? { tone: 'success' as const } : {})}
+          onDone={() => setToast(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+function WorkmateAutomationPage() {
+  const data = useBridgeData({ scope: 'automation' })
+  const [kind, setKind] = useState<AutomationKind>('schedules')
+  const [scheduleDialog, setScheduleDialog] = useState<ScheduleEditorRequest | null>(null)
+  const [editingReminder, setEditingReminder] = useState<ReminderItem | null>(null)
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null)
+  const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
+
+  useEffect(() => {
+    currentMountedPanel = AUTOMATION_PANEL_ID
+    return () => {
+      if (currentMountedPanel === AUTOMATION_PANEL_ID) currentMountedPanel = undefined
+    }
+  }, [])
+
+  usePendingSelfReloadNotice(data, setToast)
+
+  const act = async (task: () => Promise<unknown>, success?: string) => {
+    try {
+      await task()
+      if (success) setToast({ text: success, ok: true })
+    } catch (err) {
+      setToast({ text: `操作失败：${err instanceof Error ? err.message : String(err)}`, ok: false })
+    } finally {
+      await data.refresh()
+    }
+  }
+
+  const handleOpenSession = (sessionId: string) => handleOpenSessionWithToast(sessionId, setToast)
+
+  const handleCreateInChat = startDshScheduleChat
+    ? () => {
+        startDshScheduleChat?.()
+      }
+    : undefined
+
+  return (
+    <div className="fb-page">
+      <div className="fb-container">
+        <header className="fb-header">
+          <h1 className="fb-title">
+            <span>自动化</span>
+          </h1>
+          {kind === 'schedules' && data.scheduleAvailable && (
+            <div className="fb-actions">
+              {handleCreateInChat && (
+                <Button
+                  variant="outline"
+                  icon={<IconNewChatOutlineRegular size={16} />}
+                  onClick={handleCreateInChat}
+                >
+                  对话创建
+                </Button>
+              )}
+              <Button
+                variant="primary"
+                icon={<IconPlusOutlineRegular size={16} />}
+                onClick={() => setScheduleDialog({ mode: 'create' })}
+              >
+                新建任务
+              </Button>
+            </div>
+          )}
+        </header>
+
+        {data.error && <div className="fb-card fb-empty">无法连接 WorkMate 服务：{data.error}</div>}
+
+        <SchedulesView
+          available={data.scheduleAvailable}
+          schedules={data.schedules}
+          reminders={data.reminders}
+          groups={data.groups}
+          bots={data.bots}
+          kind={kind}
+          onKindChange={setKind}
+          actions={{
+            createManual: () => setScheduleDialog({ mode: 'create' }),
+            ...(handleCreateInChat ? { createInChat: handleCreateInChat } : {}),
+            edit: (s, initialSection = 'rule') =>
+              setScheduleDialog({ mode: 'edit', schedule: s, initialSection }),
+            toggleActive: (s, active) =>
+              void act(
+                () =>
+                  bridgeApi.updateScheduleRule(s.id, {
+                    active,
+                    ...(s.updatedAt !== undefined ? { expectedUpdatedAt: s.updatedAt } : {}),
+                  }),
+                active ? '任务已启用' : '任务已暂停',
+              ),
+            runNow: (s) => void act(() => bridgeApi.runSchedule(s.id), '已触发执行'),
+            openSession: handleOpenSession,
+            remove: (s) =>
+              setConfirm({
+                title: `删除定时任务「${s.title}」？`,
+                description: '将删除该定时任务及其执行记录和飞书通知绑定，此操作不可撤销。',
+                confirmLabel: '删除',
+                run: () => act(() => bridgeApi.deleteScheduleTask(s.id), '任务已删除'),
+              }),
+            clearEnded: () =>
+              setConfirm({
+                title: '清理所有已结束的定时任务？',
+                description: '将移除全部状态为「已结束」的任务及其执行记录。',
+                confirmLabel: '清理',
+                run: () =>
+                  act(async () => {
+                    const res = await bridgeApi.clearEndedSchedules()
+                    setToast({
+                      text: res.deleted > 0 ? `已清理 ${res.deleted} 条已结束任务` : '没有可清理的已结束任务',
+                      ok: true,
+                    })
+                  }),
+              }),
+          }}
+          reminderActions={{
+            edit: setEditingReminder,
+            approve: (r) => void act(() => bridgeApi.approveReminder(r.id), '已确认创建提醒事项'),
+            cancel: (r) => void act(() => bridgeApi.cancelReminder(r.id), '提醒事项已取消并归档'),
+            runNow: (r) => void act(() => bridgeApi.runReminder(r.id), '已触发执行'),
+            remove: (r) => void act(() => bridgeApi.deleteReminder(r.id), '已删除记录'),
+            openSession: handleOpenSession,
+          }}
+        />
+      </div>
+
+      <ScheduleEditorDialog
+        request={scheduleDialog}
+        groups={data.groups}
+        bots={data.bots}
+        onClose={() => setScheduleDialog(null)}
+        onCreate={async (input) => {
+          await bridgeApi.createSchedule(input)
+          setToast({ text: '定时任务已创建', ok: true })
+          await data.refresh()
+        }}
+        onSaveEdit={async (scheduleId, { rulePatch, binding }) => {
+          if (rulePatch) {
+            await bridgeApi.updateScheduleRule(scheduleId, rulePatch)
+          }
+          if (binding) {
+            await bridgeApi.saveSchedule(scheduleId, binding)
+          }
+          setToast({ text: '已保存', ok: true })
+          await data.refresh()
+        }}
+        onResetBinding={async (s) => {
+          await bridgeApi.resetSchedule(s.id)
+          setToast({ text: '已恢复默认通知设置', ok: true })
+          await data.refresh()
+        }}
+        onOpenSession={handleOpenSession}
+      />
+      <ReminderEditDialog
+        target={editingReminder}
+        onClose={() => setEditingReminder(null)}
+        onSave={async (id, patch) => {
+          await bridgeApi.updateReminder(id, patch)
+          setToast({ text: '提醒事项已更新', ok: true })
           await data.refresh()
         }}
       />
@@ -1005,15 +1123,89 @@ export function apply(ctx: ClientContext): void {
     },
   )
 
-  const navigateSchedules = () => {
-    const layout = layoutRef ?? readOptionalService<LayoutNavigationLike>(ctx, 'layout')
-    if (layout?.selectPanel) {
-      if (!layout.hasMainPanel || layout.hasMainPanel(SCHEDULE_PANEL_ID)) {
-        layout.selectPanel(SCHEDULE_PANEL_ID)
+  ctx.inject?.(
+    ['remote'],
+    (scope: {
+      remote?: { $on?: (event: string, listener: () => void) => () => void }
+      effect?: ClientContext['effect']
+    }) => {
+      if (typeof scope.remote?.$on !== 'function') return
+      const unsub = scope.remote.$on('schedule/changed', () => {
+        void fetchBridgeSchedulesAndReminders(true).catch(() => {})
+      })
+      scope.effect?.(() => unsub, 'workmate-ui.schedule-changed-sync')
+    },
+  )
+
+  const patchScheduleLocale = (locale: {
+    dicts?: Map<string, Map<string, Record<string, string>>>
+    getSnapshot?: () => { active?: string }
+    publish?: (active: string, persist?: boolean) => void
+  } | undefined) => {
+    const map = locale?.dicts?.get('schedule.manager')
+    if (!map) return
+    let changed = false
+    for (const [lang, dict] of map.entries()) {
+      if (!dict || typeof dict !== 'object') continue
+      const isZh = lang.toLowerCase().startsWith('zh')
+      const nextLabel = isZh ? '自动化' : 'Automation'
+      if (dict.panel !== nextLabel) {
+        dict.panel = nextLabel
+        changed = true
+      }
+      if (dict.title !== nextLabel) {
+        dict.title = nextLabel
+        changed = true
+      }
+    }
+    if (changed && typeof locale?.publish === 'function') {
+      const active = locale.getSnapshot?.().active
+      if (active) {
+        try {
+          locale.publish(active, false)
+        } catch {
+          // Non-fatal.
+        }
       }
     }
   }
-  openDshSchedules = navigateSchedules
+
+  const bindScheduleLocale = (
+    locale:
+      | {
+          dicts?: Map<string, Map<string, Record<string, string>>>
+          subscribe?: (fn: () => void) => () => void
+          getSnapshot?: () => { active?: string }
+          publish?: (active: string, persist?: boolean) => void
+        }
+      | undefined,
+    hostCtx: { effect?: ClientContext['effect'] },
+  ) => {
+    if (!locale) return
+    let syncing = false
+    const sync = () => {
+      if (syncing) return
+      syncing = true
+      try {
+        patchScheduleLocale(locale)
+      } finally {
+        syncing = false
+      }
+    }
+    sync()
+    if (typeof locale.subscribe === 'function') {
+      const unsub = locale.subscribe(sync)
+      hostCtx.effect?.(() => unsub, 'workmate-ui.schedule-locale-rename')
+    }
+  }
+
+  const immediateLocale = ctx.get?.('locale') as Parameters<typeof bindScheduleLocale>[0]
+  if (immediateLocale) {
+    bindScheduleLocale(immediateLocale, ctx)
+  }
+  ctx.inject?.(['locale'], (scope: { locale?: Parameters<typeof bindScheduleLocale>[0]; effect?: ClientContext['effect'] }) => {
+    bindScheduleLocale(scope.locale, scope)
+  })
 
   const trySelectPanel = (panelId: WorkmatePanelId): boolean => {
     const layout = layoutRef ?? readOptionalService<LayoutNavigationLike>(ctx, 'layout')
@@ -1044,6 +1236,34 @@ export function apply(ctx: ClientContext): void {
   const navigate = (sessionId: string): Promise<SessionActivationResult> =>
     openSessionAndAwaitDetailed(sessionId)
   openDshSession = navigate
+
+  ctx.inject?.(
+    ['uiWorkspace'],
+    (scope: {
+      uiWorkspace?: {
+        startSession?: (
+          workspaceId?: string,
+          opts?: { prompt?: string; whenDraftExists?: 'append' | 'replace' },
+        ) => void
+      }
+      effect?: ClientContext['effect']
+    }) => {
+      const uiWorkspace = scope.uiWorkspace
+      if (typeof uiWorkspace?.startSession !== 'function') return
+      const launchChat = () => {
+        uiWorkspace.startSession?.(undefined, {
+          prompt: '请根据需求帮我创建一个自动化定时任务。',
+          whenDraftExists: 'append',
+        })
+      }
+      startDshScheduleChat = launchChat
+      scope.effect?.(() => () => {
+        if (startDshScheduleChat === launchChat) {
+          startDshScheduleChat = undefined
+        }
+      }, 'workmate-ui.schedule-chat-starter')
+    },
+  )
 
   ctx.inject?.(
     ['uiWorkspace', 'workspaces', 'sessions'],
@@ -1095,11 +1315,10 @@ export function apply(ctx: ClientContext): void {
     window.removeEventListener('hashchange', consumeUrlDeepLink)
     window.removeEventListener('popstate', consumeUrlDeepLink)
     if (openDshSession === navigate) openDshSession = undefined
-    if (openDshSchedules === navigateSchedules) openDshSchedules = undefined
   }, 'workmate-ui.session-deep-link')
 
   // Keep built-in "插件" (id: 'plugins', default order: 0) positioned below "记忆库" (order: 20).
-  // Target top-level sidebar order: 驾驶舱 (-30) -> 控制台 (-20) -> 自动化任务 (10) -> 记忆库 (20) -> 插件 (30).
+  // Target top-level sidebar order: 驾驶舱 (-30) -> 控制台 (-20) -> 自动化 (10) -> 记忆库 (20) -> 插件 (30).
   const PLUGINS_SIDEBAR_ORDER = 30
   const repositionPluginsSidebarEntry = (): boolean => {
     const entries = ctx.slots.entriesOfSlot?.('sidebar.panellist')
@@ -1139,9 +1358,9 @@ export function apply(ctx: ClientContext): void {
 
   // Top-level WorkMate sidebar menus & main panels:
   //   1. 驾驶舱 (order -30, default landing)
-  //   2. 控制台 (order -20, 数字伙伴 / 协作空间 / 自动化 / 会话)
-  //   3. 自动化任务 (built-in order 10)
-  //   4. 记忆库 (order 20, placed below 自动化任务)
+  //   2. 控制台 (order -20, 数字伙伴 / 协作空间 / 会话)
+  //   3. 自动化 (id: 'schedules', order 10, priority -1 shadowing DSH built-in schedule panel)
+  //   4. 记忆库 (order 20, placed below 自动化)
   //   5. 插件 (repositioned to order 30, below 记忆库)
   ctx.slots.inject('main', () =>
     ctx.slots.register({ name: 'main', key: COCKPIT_PANEL_ID }, WorkmateCockpitPage),
@@ -1160,6 +1379,16 @@ export function apply(ctx: ClientContext): void {
     ctx.slots.register(
       { name: 'sidebar.panellist', id: WORKBENCH_PANEL_ID, order: -20, label: '控制台' },
       WorkbenchSidebarIcon,
+    ),
+  )
+
+  ctx.slots.inject('main', () =>
+    ctx.slots.register({ name: 'main', key: AUTOMATION_PANEL_ID, priority: -1 }, WorkmateAutomationPage),
+  )
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      { name: 'sidebar.panellist', id: AUTOMATION_PANEL_ID, order: 10, priority: -1, label: '自动化' },
+      AutomationSidebarIcon,
     ),
   )
 

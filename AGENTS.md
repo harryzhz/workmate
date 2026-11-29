@@ -1,6 +1,6 @@
 # WorkMate 仓库开发规范
 
-WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴工作台」产品，一体化打包白标外壳、驾驶舱 / 控制台 / 记忆库一级视图、渠道适配器（首发飞书）与外部 Coding Agent 运行时（Codex / Antigravity / Claude Code / TRAE CLI）。
+WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴工作台」产品，一体化打包白标外壳、驾驶舱 / 控制台 / 自动化 / 记忆库一级视图、渠道适配器（首发飞书）与外部 Coding Agent 运行时（Codex / Antigravity / Claude Code / TRAE CLI）。
 
 ## 目录结构
 
@@ -10,7 +10,7 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 | `packages/channels/lark` | `@workmate/channel-lark` | 飞书渠道协议核心（零宿主依赖：WebSocket 长连接、卡片、思维链、记忆/分流/主动跟进算法） |
 | `packages/runtimes/*` | `@workmate/runtimes` | 外部 Coding Agent 运行时（Codex / Antigravity / Claude Code / TRAE CLI） |
 | `packages/workbench` | `@workmate/workbench` | 数字伙伴核心服务（SQLite 状态与记忆库、Auto-Dream、分流、委派跟进、驾驶舱指标、数据迁移、HTTP/RPC） |
-| `packages/ui` | `@workmate/ui` | 一级导航页面（驾驶舱 / 控制台 / 记忆库）与配置交互弹窗 |
+| `packages/ui` | `@workmate/ui` | 一级导航页面（驾驶舱 / 控制台 / 自动化 / 记忆库）与配置交互弹窗 |
 | `packages/cli` | `@workmate/cli` | 统一对外 CLI `workmate`（服务托管 `start/stop/restart/status/migrate` + 全部数字伙伴辅助命令） |
 
 ## 开发工作流（默认规则）

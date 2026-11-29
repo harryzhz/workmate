@@ -103,29 +103,6 @@ export function NestedSettings({ children }: { children: ReactNode }) {
   return <div className="fb-nested">{children}</div>
 }
 
-/** Shared hint bar redirecting users to DSH's native automation schedules panel. */
-export function ScheduleAutomationHint({
-  onOpenScheduleManager,
-  inDialog,
-}: {
-  onOpenScheduleManager?: (() => void) | undefined
-  inDialog?: boolean
-}) {
-  return (
-    <div className="fb-schedule-hint" data-dialog={inDialog ? '' : undefined}>
-      <span>此处仅配置定时任务的飞书群通知方式，新建或修改自动化配置请前往</span>
-      {onOpenScheduleManager ? (
-        <button type="button" className="fb-inline-jump" onClick={onOpenScheduleManager}>
-          <span>自动化任务</span>
-          <IconChevronRightOutlineRegular size={13} />
-        </button>
-      ) : (
-        <span>左侧「自动化任务」</span>
-      )}
-    </div>
-  )
-}
-
 export interface CountTabOption<T extends string> {
   readonly value: T
   readonly label: string

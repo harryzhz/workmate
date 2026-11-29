@@ -939,6 +939,44 @@ export interface ScheduleOriginHint {
   replyToMessageId?: string
 }
 
+export type ScheduleTimingInput =
+  | { readonly kind: 'cron'; readonly cron: { readonly expression: string; readonly time_zone: string } }
+  | { readonly kind: 'weekly'; readonly weekly: { readonly time: string; readonly time_zone: string; readonly weekdays: readonly number[] } }
+  | { readonly kind: 'daily'; readonly daily: { readonly time: string; readonly time_zone: string } }
+  | { readonly kind: 'every'; readonly every_seconds: number }
+  | { readonly kind: 'after'; readonly after_seconds: number }
+  | { readonly kind: 'at'; readonly at: string | { readonly date: string; readonly time: string; readonly time_zone: string } }
+  | { readonly kind: 'rrule'; readonly rrule: string }
+
+export type ScheduleTargetSpec =
+  | { readonly kind: 'session'; readonly sessionId: string }
+  | {
+      readonly kind: 'new_once'
+      readonly sessionId?: string
+      readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
+    }
+  | {
+      readonly kind: 'new'
+      readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
+    }
+
+export interface ScheduleDeliveryRecord {
+  scheduledAt: string
+  deliveredAt: string
+  messageId: string
+  targetSessionId: string
+  prompt?: string
+}
+
+export interface ScheduleHistoryPage {
+  id: string
+  records: ScheduleDeliveryRecord[]
+  earlierRecordsUnavailable: boolean
+  earlierRecordsPruned: boolean
+  retention: { days: number; records: number }
+  nextBefore?: string
+}
+
 export interface ScheduleView {
   id: string
   title: string
@@ -948,8 +986,19 @@ export interface ScheduleView {
   status: 'active' | 'paused' | 'ended'
   scheduledAt: string
   executionActive: boolean
+  time?: string
+  timeZone?: string
+  weekdays?: number[]
+  everySeconds?: number
+  afterSeconds?: number
+  expression?: string
+  rrule?: string
+  target?: ScheduleTargetSpec
+  updatedAt?: string
+  deliveryFloorEndsAt?: string
   lastDeliveredAt?: string
   lastTargetSessionId?: string
+  lastDeliveryMessageId?: string
   inferredOrigin?: ScheduleOriginHint
   configured: boolean
   binding: ScheduleBinding

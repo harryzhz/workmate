@@ -34,6 +34,8 @@ import {
   type LarkOriginRecord,
   type LarkScheduleBinding,
   type LarkScheduleDeliveryMode,
+  type LarkScheduleDeliveryRecord,
+  type LarkScheduleHistoryPage,
   type LarkScheduleNotifyOn,
   type LarkScheduleOriginHint,
   type LarkScheduleTarget,
@@ -52,9 +54,12 @@ export interface ScheduleEntryLike {
   readonly afterSeconds?: number
   readonly everySeconds?: number
   readonly time?: string
+  readonly timeZone?: string
   readonly weekdays?: readonly number[]
   readonly expression?: string
   readonly rrule?: string
+  readonly updatedAt?: string
+  readonly deliveryFloorEndsAt?: string
   readonly executionActive?: boolean
   readonly target:
     | { readonly kind: 'session'; readonly sessionId: string }
@@ -78,20 +83,26 @@ export interface ScheduleCreateInputLike {
     | { readonly kind: 'daily'; readonly daily: { readonly time: string; readonly time_zone: string } }
     | { readonly kind: 'every'; readonly every_seconds: number }
     | { readonly kind: 'after'; readonly after_seconds: number }
-  readonly target?: {
-    readonly kind: 'new'
-    readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
-  }
+    | { readonly kind: 'at'; readonly at: string | { readonly date: string; readonly time: string; readonly time_zone: string } }
+    | { readonly kind: 'rrule'; readonly rrule: string }
+  readonly target?:
+    | { readonly kind: 'session'; readonly sessionId: string }
+    | {
+        readonly kind: 'new' | 'new_once'
+        readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
+      }
 }
 
 export interface ScheduleUpdatePatchLike {
   readonly title?: string
   readonly prompt?: string
   readonly timing?: ScheduleCreateInputLike['timing']
-  readonly target?: {
-    readonly kind: 'new' | 'new_once'
-    readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
-  }
+  readonly target?:
+    | { readonly kind: 'session'; readonly sessionId: string }
+    | {
+        readonly kind: 'new' | 'new_once'
+        readonly create?: { readonly cwd?: string; readonly agentPreset?: string }
+      }
   readonly active?: boolean
 }
 
@@ -118,10 +129,22 @@ export interface HostScheduleService {
   create?(request: ScheduleCreateInputLike): Promise<ScheduleEntryLike>
   edit?(request: ScheduleEditRequestLike): Promise<ScheduleEditResultLike>
   view(request: { readonly id: string }): Promise<ScheduleEntryLike | { readonly code: string }>
-  history?(request: { readonly id: string; readonly limit: number }): Promise<
-    | { readonly records: readonly { readonly messageId: string; readonly targetSessionId: string }[] }
+  history?(request: {
+    readonly id: string
+    readonly limit: number
+    readonly before?: string
+  }): Promise<
+    | {
+        readonly id?: string
+        readonly records: readonly (LarkScheduleDeliveryRecord | { readonly messageId: string; readonly targetSessionId: string; readonly scheduledAt?: string; readonly deliveredAt?: string; readonly prompt?: string })[]
+        readonly earlierRecordsUnavailable?: boolean
+        readonly earlierRecordsPruned?: boolean
+        readonly retention?: { readonly days: number; readonly records: number }
+        readonly nextBefore?: string
+      }
     | { readonly code: string }
   >
+  deleteInactive?(): Promise<{ readonly deleted: number }>
   run(request: { readonly id: string }): Promise<ScheduleEntryLike | { readonly code: string }>
 }
 
@@ -162,9 +185,69 @@ interface ActiveScheduleTurn {
 }
 
 const WEEKDAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+const RRULE_WEEKDAY_MAP: Record<string, number> = {
+  MO: 1,
+  TU: 2,
+  WE: 3,
+  TH: 4,
+  FR: 5,
+  SA: 6,
+  SU: 7,
+}
 
 function formatClockShort(hhmmss?: string): string {
   return hhmmss ? hhmmss.slice(0, 5) : ''
+}
+
+function formatRRuleSummary(rrule?: string): string {
+  if (!rrule) return '自定义日历规则'
+  const startMatch = /^DTSTART(?:;TZID=([^:]+))?:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?/m.exec(rrule)
+  const rruleLine = rrule
+    .split(/\r?\n/)
+    .find((line) => line.startsWith('RRULE:'))
+    ?.slice('RRULE:'.length)
+  if (!rruleLine) return '自定义日历规则'
+  const fields = new Map<string, string>()
+  for (const part of rruleLine.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx > 0) fields.set(part.slice(0, idx).toUpperCase(), part.slice(idx + 1))
+  }
+  const freq = fields.get('FREQ')?.toUpperCase()
+  const interval = Math.max(1, Number.parseInt(fields.get('INTERVAL') ?? '1', 10) || 1)
+  const count = fields.get('COUNT')
+  if (count === '1') return '单次定时'
+  const hour = (fields.get('BYHOUR') ?? startMatch?.[5] ?? '00').padStart(2, '0')
+  const minute = (fields.get('BYMINUTE') ?? startMatch?.[6] ?? '00').padStart(2, '0')
+  const clock = `${hour}:${minute}`
+  switch (freq) {
+    case 'MINUTELY':
+      return interval === 1 ? '每分钟' : `每 ${interval} 分钟`
+    case 'HOURLY':
+      return interval === 1 ? '每小时' : `每 ${interval} 小时`
+    case 'DAILY':
+      return interval === 1 ? `每天 ${clock}` : `每 ${interval} 天 ${clock}`
+    case 'WEEKLY': {
+      const wd = (fields.get('BYDAY') ?? '')
+        .split(',')
+        .map((code) => RRULE_WEEKDAY_MAP[code.trim().toUpperCase()])
+        .filter((n): n is number => typeof n === 'number')
+        .sort((a, b) => a - b)
+      if (interval === 1 && wd.length === 5 && wd[0] === 1 && wd[4] === 5) {
+        return `每周一至周五 ${clock}`
+      }
+      const prefix = interval === 1 ? '每' : `每 ${interval} 周`
+      const days = wd.length > 0 ? wd.map((d) => WEEKDAY_NAMES[d] ?? String(d)).join('、') : ''
+      return days ? `${prefix}${days} ${clock}` : `${prefix}周 ${clock}`
+    }
+    case 'MONTHLY': {
+      const rawDay = fields.get('BYMONTHDAY')?.split(',')[0]
+      const day = Number.parseInt(rawDay ?? startMatch?.[4] ?? '1', 10) || 1
+      const prefix = interval === 1 ? '每月' : `每 ${interval} 月`
+      return `${prefix} ${day} 日 ${clock}`
+    }
+    default:
+      return '自定义日历规则'
+  }
 }
 
 export function formatScheduleRuleSummary(entry: ScheduleEntryLike): string {
@@ -188,7 +271,7 @@ export function formatScheduleRuleSummary(entry: ScheduleEntryLike): string {
     case 'cron':
       return `Cron ${entry.expression ?? ''}`.trim()
     case 'rrule':
-      return '自定义日历规则'
+      return formatRRuleSummary(entry.rrule)
     case 'after':
     case 'at':
       return '单次定时'
@@ -652,8 +735,19 @@ export class ScheduleNotifier {
         status: entry.status,
         scheduledAt: entry.scheduledAt,
         executionActive: Boolean(entry.executionActive),
+        ...(entry.time !== undefined ? { time: entry.time } : {}),
+        ...(entry.timeZone !== undefined ? { timeZone: entry.timeZone } : {}),
+        ...(entry.weekdays !== undefined ? { weekdays: [...entry.weekdays] } : {}),
+        ...(entry.everySeconds !== undefined ? { everySeconds: entry.everySeconds } : {}),
+        ...(entry.afterSeconds !== undefined ? { afterSeconds: entry.afterSeconds } : {}),
+        ...(entry.expression !== undefined ? { expression: entry.expression } : {}),
+        ...(entry.rrule !== undefined ? { rrule: entry.rrule } : {}),
+        ...(entry.target ? { target: entry.target } : {}),
+        ...(entry.updatedAt !== undefined ? { updatedAt: entry.updatedAt } : {}),
+        ...(entry.deliveryFloorEndsAt !== undefined ? { deliveryFloorEndsAt: entry.deliveryFloorEndsAt } : {}),
         ...(entry.lastDelivery?.deliveredAt ? { lastDeliveredAt: entry.lastDelivery.deliveredAt } : {}),
         ...(entry.lastDelivery?.targetSessionId ? { lastTargetSessionId: entry.lastDelivery.targetSessionId } : {}),
+        ...(entry.lastDelivery?.messageId ? { lastDeliveryMessageId: entry.lastDelivery.messageId } : {}),
         ...(inferredOrigin ? { inferredOrigin } : {}),
         configured: Boolean(explicit),
         binding,
@@ -666,13 +760,16 @@ export class ScheduleNotifier {
     readonly title: string
     readonly prompt: string
     readonly timing: ScheduleCreateInputLike['timing']
+    readonly targetKind?: 'new' | 'new_once'
     readonly cwd?: string
     readonly agentPreset?: string
     readonly botId?: string
     readonly targets?: readonly LarkScheduleTarget[]
     readonly deliveryMode?: LarkScheduleDeliveryMode
     readonly notifyOn?: LarkScheduleNotifyOn
+    readonly sendIntermediateMessages?: boolean
     readonly skipNonWorkdays?: boolean
+    readonly bindingEnabled?: boolean
   }): Promise<{ readonly entry: ScheduleEntryLike; readonly binding?: LarkScheduleBinding }> {
     const service = this.service()
     if (!service?.create) {
@@ -698,24 +795,29 @@ export class ScheduleNotifier {
             ...(resolvedPreset ? { agentPreset: resolvedPreset } : {}),
           }
         : undefined
+    const targetKind = input.targetKind === 'new_once' ? 'new_once' : 'new'
     const entry = await service.create({
       title: input.title,
       prompt: input.prompt,
       timing: input.timing,
       target: {
-        kind: 'new',
+        kind: targetKind,
         ...(createSpec ? { create: createSpec } : {}),
       },
     })
     this.catalogById.set(entry.id, entry)
     let binding: LarkScheduleBinding | undefined
-    if (input.targets && input.targets.length > 0) {
+    const shouldBind =
+      input.bindingEnabled === true ||
+      (input.bindingEnabled !== false && Boolean(input.targets && input.targets.length > 0))
+    if (shouldBind && input.targets && input.targets.length > 0) {
       binding = this.host.store.upsertScheduleBinding({
         scheduleId: entry.id,
         enabled: true,
         targets: input.targets,
         deliveryMode: input.deliveryMode ?? 'chat',
         notifyOn: input.notifyOn ?? 'non_empty',
+        ...(input.sendIntermediateMessages ? { sendIntermediateMessages: true } : {}),
         ...(input.skipNonWorkdays ? { skipNonWorkdays: true } : {}),
       })
       void this.refreshScheduleContextCache()
@@ -729,9 +831,12 @@ export class ScheduleNotifier {
       readonly title?: string
       readonly prompt?: string
       readonly timing?: ScheduleCreateInputLike['timing']
+      readonly targetKind?: 'new' | 'new_once' | 'session'
+      readonly sessionId?: string
       readonly cwd?: string
       readonly agentPreset?: string
       readonly active?: boolean
+      readonly expectedUpdatedAt?: string | null
     },
   ): Promise<
     | {
@@ -762,7 +867,7 @@ export class ScheduleNotifier {
     }
 
     let target: ScheduleUpdatePatchLike['target']
-    if (input.cwd !== undefined || input.agentPreset !== undefined) {
+    if (input.targetKind !== undefined || input.cwd !== undefined || input.agentPreset !== undefined) {
       const current = await service.view({ id })
       if ('code' in current) {
         return {
@@ -771,23 +876,35 @@ export class ScheduleNotifier {
           error: current.code === 'schedule_not_found' ? '未找到该自动化任务' : current.code,
         }
       }
-      if (current.target.kind === 'session') {
-        throw new Error('复用已有会话的自动化任务不支持直接修改 cwd 或 agentPreset')
-      }
-      const nextCwd =
-        input.cwd !== undefined
-          ? assertExistingWorkingDirectory(input.cwd)
-          : current.target.create?.cwd
-      const nextPreset =
-        input.agentPreset !== undefined
-          ? input.agentPreset.trim() || undefined
-          : current.target.create?.agentPreset
-      target = {
-        kind: current.target.kind,
-        create: {
-          ...(nextCwd ? { cwd: nextCwd } : {}),
-          ...(nextPreset ? { agentPreset: nextPreset } : {}),
-        },
+      const nextKind = input.targetKind ?? current.target.kind
+      if (nextKind === 'session') {
+        const sid = input.sessionId?.trim() || (current.target.kind === 'session' ? current.target.sessionId : '')
+        if (!sid) {
+          throw new Error('复用已有会话的自动化任务不支持直接修改 cwd 或 agentPreset')
+        }
+        if (input.targetKind === undefined && (input.cwd !== undefined || input.agentPreset !== undefined)) {
+          throw new Error('复用已有会话的自动化任务不支持直接修改 cwd 或 agentPreset')
+        }
+        target = { kind: 'session', sessionId: sid }
+      } else {
+        const prevCreate = current.target.kind === 'session' ? undefined : current.target.create
+        const nextCwd =
+          input.cwd !== undefined
+            ? input.cwd.trim()
+              ? assertExistingWorkingDirectory(input.cwd)
+              : undefined
+            : prevCreate?.cwd
+        const nextPreset =
+          input.agentPreset !== undefined
+            ? input.agentPreset.trim() || undefined
+            : prevCreate?.agentPreset
+        target = {
+          kind: nextKind,
+          create: {
+            ...(nextCwd ? { cwd: nextCwd } : {}),
+            ...(nextPreset ? { agentPreset: nextPreset } : {}),
+          },
+        }
       }
     }
 
@@ -802,7 +919,12 @@ export class ScheduleNotifier {
       throw new Error('请至少指定一个要更新的字段（title、prompt、timing、active、cwd 或 agentPreset）')
     }
 
-    const res = await service.edit({ id, action: 'update', patch })
+    const res = await service.edit({
+      id,
+      action: 'update',
+      patch,
+      ...(input.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: input.expectedUpdatedAt } : {}),
+    })
     if ('code' in res) {
       const friendly =
         res.code === 'schedule_not_found'
@@ -852,6 +974,68 @@ export class ScheduleNotifier {
     this.inferredOriginById.delete(id)
     const bindingDeleted = this.host.store.deleteScheduleBinding(id)
     return { ok: true, id, deleted: true, bindingDeleted }
+  }
+
+  async deleteInactive(): Promise<
+    | { readonly ok: true; readonly deleted: number }
+    | { readonly ok: false; readonly error: string }
+  > {
+    const service = this.service()
+    if (!service?.deleteInactive) {
+      return { ok: false, error: '当前宿主未启用清理已结束任务能力' }
+    }
+    const res = await service.deleteInactive()
+    await this.pruneDeletedBindings().catch(() => {})
+    void this.refreshScheduleContextCache()
+    return { ok: true, deleted: res.deleted }
+  }
+
+  async getHistory(
+    scheduleId: string,
+    opts?: { readonly limit?: number; readonly before?: string },
+  ): Promise<
+    | { readonly ok: true; readonly page: LarkScheduleHistoryPage }
+    | { readonly ok: false; readonly code: string; readonly error: string }
+  > {
+    const id = scheduleId.trim()
+    if (!id) return { ok: false, code: 'invalid_id', error: 'scheduleId 不能为空' }
+    const service = this.service()
+    if (!service?.history) {
+      return { ok: false, code: 'unavailable', error: '当前宿主未启用执行记录查询能力' }
+    }
+    const limit = Math.max(1, Math.min(100, Math.floor(opts?.limit ?? 20)))
+    const res = await service.history({
+      id,
+      limit,
+      ...(opts?.before ? { before: opts.before } : {}),
+    })
+    if ('code' in res) {
+      const friendly =
+        res.code === 'schedule_not_found'
+          ? '未找到该自动化任务'
+          : res.code === 'delivery_cursor_not_found'
+            ? '执行记录已更新，请重新刷新'
+            : res.code
+      return { ok: false, code: res.code, error: friendly }
+    }
+    const records: LarkScheduleDeliveryRecord[] = res.records.map((r) => ({
+      scheduledAt: r.scheduledAt ?? r.deliveredAt ?? '',
+      deliveredAt: r.deliveredAt ?? r.scheduledAt ?? '',
+      messageId: r.messageId,
+      targetSessionId: r.targetSessionId,
+      ...(r.prompt !== undefined ? { prompt: r.prompt } : {}),
+    }))
+    return {
+      ok: true,
+      page: {
+        id: res.id ?? id,
+        records,
+        earlierRecordsUnavailable: Boolean(res.earlierRecordsUnavailable),
+        earlierRecordsPruned: Boolean(res.earlierRecordsPruned),
+        retention: res.retention ?? { days: 30, records: 100 },
+        ...(res.nextBefore ? { nextBefore: res.nextBefore } : {}),
+      },
+    }
   }
 
   async runNow(scheduleId: string): Promise<{ readonly ok: boolean; readonly error?: string }> {

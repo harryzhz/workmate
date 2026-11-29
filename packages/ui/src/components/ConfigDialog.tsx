@@ -28,6 +28,7 @@ export function ConfigDialog<K extends string>({
   onClose,
   onSave,
   saving,
+  saveLabel,
   error,
   subview,
   children,
@@ -40,6 +41,7 @@ export function ConfigDialog<K extends string>({
   onClose: () => void
   onSave: () => void
   saving: boolean
+  saveLabel?: string
   error?: string
   subview?: ConfigDialogSubview | null
   children: ReactNode
@@ -101,7 +103,7 @@ export function ConfigDialog<K extends string>({
               取消
             </Button>
             <Button variant="primary" disabled={saving} onClick={onSave}>
-              {saving ? '保存中…' : '保存'}
+              {saving ? '保存中…' : saveLabel ?? '保存'}
             </Button>
           </div>
         </>

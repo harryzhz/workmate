@@ -38,6 +38,8 @@ import type {
   RuntimeProfileInput,
   RuntimeProfileSummary,
   ScheduleBinding,
+  ScheduleHistoryPage,
+  ScheduleTimingInput,
   ScheduleView,
   SessionBinding,
   TriageSession,
@@ -115,6 +117,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
 const put = <T>(path: string, body: unknown) => request<T>(path, { method: 'PUT', body: JSON.stringify(body) })
+const patch = <T>(path: string, body: unknown) => request<T>(path, { method: 'PATCH', body: JSON.stringify(body) })
 const del = <T>(path: string) => request<T>(path, { method: 'DELETE' })
 const seg = encodeURIComponent
 
@@ -310,6 +313,38 @@ export const bridgeApi = {
   resetGroup: (botId: string, chatId: string) => del(`/groups/${seg(botId)}/${seg(chatId)}`),
 
   schedules: () => request<{ available: boolean; schedules: ScheduleView[] }>('/schedules'),
+  createSchedule: (input: {
+    title: string
+    prompt: string
+    timing: ScheduleTimingInput
+    targetKind?: 'new' | 'new_once'
+    cwd?: string
+    agentPreset?: string
+    binding?: Omit<ScheduleBinding, 'scheduleId'>
+  }) => post<{ entry: { id: string } }>('/schedules', input),
+  updateScheduleRule: (
+    id: string,
+    input: {
+      title?: string
+      prompt?: string
+      timing?: ScheduleTimingInput
+      targetKind?: 'new' | 'new_once' | 'session'
+      sessionId?: string
+      cwd?: string
+      agentPreset?: string
+      active?: boolean
+      expectedUpdatedAt?: string | null
+    },
+  ) => patch<{ entry: { id: string }; ruleSummary: string }>(`/schedules/${seg(id)}/rule`, input),
+  deleteScheduleTask: (id: string) => del<{ id: string; deleted: true }>(`/schedules/${seg(id)}/task`),
+  clearEndedSchedules: () => post<{ deleted: number }>('/schedules/clear-ended'),
+  scheduleHistory: (id: string, opts?: { limit?: number; before?: string }) => {
+    const qs = new URLSearchParams()
+    if (opts?.limit) qs.set('limit', String(opts.limit))
+    if (opts?.before) qs.set('before', opts.before)
+    const suffix = qs.toString()
+    return request<ScheduleHistoryPage>(`/schedules/${seg(id)}/history${suffix ? `?${suffix}` : ''}`)
+  },
   saveSchedule: (id: string, binding: Omit<ScheduleBinding, 'scheduleId'>) => put(`/schedules/${seg(id)}`, binding),
   resetSchedule: (id: string) => del(`/schedules/${seg(id)}`),
   runSchedule: (id: string) => post(`/schedules/${seg(id)}/run`),

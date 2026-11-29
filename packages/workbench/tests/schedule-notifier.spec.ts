@@ -15,6 +15,7 @@ import { OPERATOR_TOKEN_HEADER } from '../src/cli-support.js'
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
 import { MemoryService } from '../src/memory-service.js'
 import {
+  formatScheduleRuleSummary,
   ScheduleNotifier,
   type HostScheduleService,
   type ScheduleCreateInputLike,
@@ -1395,5 +1396,224 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
       notifier.stop()
       store.close()
     }
+  })
+
+  it('supports unified owner schedule CRUD, history pagination, clear-ended, and RRULE summaries', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'WorkMate Bot',
+      larkAppId: 'cli_test_auto',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: dir,
+    })
+
+    const entries = new Map<string, ScheduleEntryLike>()
+    const scheduleService: HostScheduleService = {
+      async catalog() {
+        return [...entries.values()]
+      },
+      async create(request: ScheduleCreateInputLike) {
+        const id = `sched-${entries.size + 1}`
+        const created: ScheduleEntryLike = {
+          id,
+          kind: request.timing.kind,
+          title: request.title,
+          prompt: request.prompt,
+          status: 'active',
+          scheduledAt: '2026-12-15T01:00:00.000Z',
+          updatedAt: '2026-11-29T10:00:00.000Z',
+          ...(request.timing.kind === 'rrule' ? { rrule: request.timing.rrule } : {}),
+          ...(request.timing.kind === 'daily'
+            ? { time: request.timing.daily.time, timeZone: request.timing.daily.time_zone }
+            : {}),
+          target:
+            request.target?.kind === 'new_once'
+              ? { kind: 'new_once', sessionId: 'sess-reserved', create: request.target.create }
+              : { kind: 'new', create: request.target?.kind === 'new' ? request.target.create : undefined },
+          involvedSessionIds: [],
+        }
+        entries.set(id, created)
+        return created
+      },
+      async edit(request: ScheduleEditRequestLike) {
+        const current = entries.get(request.id)
+        if (!current) return { id: request.id, code: 'schedule_not_found' }
+        if (request.action === 'delete') {
+          entries.delete(request.id)
+          return { id: request.id, deleted: true }
+        }
+        const next: ScheduleEntryLike = {
+          ...current,
+          ...(request.patch.title !== undefined ? { title: request.patch.title } : {}),
+          ...(request.patch.prompt !== undefined ? { prompt: request.patch.prompt } : {}),
+          ...(request.patch.active !== undefined ? { status: request.patch.active ? 'active' : 'paused' } : {}),
+          updatedAt: '2026-11-29T11:00:00.000Z',
+        }
+        entries.set(request.id, next)
+        return next
+      },
+      async view({ id }) {
+        return entries.get(id) ?? { code: 'schedule_not_found' }
+      },
+      async history({ id, limit, before }) {
+        if (!entries.has(id)) return { code: 'schedule_not_found' }
+        const all = [
+          {
+            scheduledAt: '2026-11-29T01:00:00.000Z',
+            deliveredAt: '2026-11-29T01:00:02.000Z',
+            messageId: 'msg-2',
+            targetSessionId: 'sess-run-2',
+            prompt: '第二轮执行',
+          },
+          {
+            scheduledAt: '2026-11-28T01:00:00.000Z',
+            deliveredAt: '2026-11-28T01:00:03.000Z',
+            messageId: 'msg-1',
+            targetSessionId: 'sess-run-1',
+            prompt: '第一轮执行',
+          },
+        ]
+        const startIdx = before ? all.findIndex((r) => r.messageId === before) + 1 : 0
+        const slice = all.slice(startIdx, startIdx + limit)
+        return {
+          id,
+          records: slice,
+          earlierRecordsUnavailable: false,
+          earlierRecordsPruned: false,
+          retention: { days: 30, records: 100 },
+          ...(startIdx + limit < all.length ? { nextBefore: slice[slice.length - 1]?.messageId } : {}),
+        }
+      },
+      async deleteInactive() {
+        let deleted = 0
+        for (const [id, item] of entries.entries()) {
+          if (item.status === 'ended') {
+            entries.delete(id)
+            deleted += 1
+          }
+        }
+        return { deleted }
+      },
+      async run({ id }) {
+        return entries.get(id) ?? { code: 'schedule_not_found' }
+      },
+    }
+
+    const fakeCtx = {
+      on: () => () => {},
+      get: (name: string) => (name === 'schedule' ? scheduleService : undefined),
+      sessions: { get: () => undefined },
+    } as unknown as Context
+
+    const manager = {
+      store,
+      schedules: new ScheduleNotifier({
+        ctx: fakeCtx,
+        store,
+        workspaces: { attachSession: async () => {} } as unknown as WorkspaceGrouping,
+        sendScheduleMessage: async () => {},
+      }),
+    } as unknown as LarkBridgeManager
+
+    const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+
+    // 1. Create monthly RRULE schedule + bind Lark notification in one request
+    const createRes = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/workmate/schedules',
+      body: {
+        title: '月度费用汇总',
+        prompt: '汇总本月资源消耗',
+        timing: {
+          kind: 'rrule',
+          rrule: 'DTSTART;TZID=Asia/Shanghai:20261215T093000\nRRULE:FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=15,-1;BYSETPOS=1',
+        },
+        targetKind: 'new_once',
+        cwd: dir,
+        binding: {
+          enabled: true,
+          targets: [{ botId: 'dsh-bot', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'always',
+          skipNonWorkdays: true,
+        },
+      },
+    })
+    expect(createRes.status).toBe(201)
+    expect((createRes.json.entry as { id: string }).id).toBe('sched-1')
+
+    // 2. List views exposes rich metadata & readable Chinese RRULE summary
+    const listRes = await invokeHandler(handler, { method: 'GET', url: '/api/workmate/schedules' })
+    expect(listRes.status).toBe(200)
+    const views = listRes.json.schedules as Array<Record<string, unknown>>
+    expect(views).toHaveLength(1)
+    expect(views[0]?.ruleSummary).toBe('每月 15 日 09:30')
+    expect(views[0]?.rrule).toContain('FREQ=MONTHLY')
+    expect((views[0]?.target as { kind: string }).kind).toBe('new_once')
+    expect((views[0]?.binding as { enabled: boolean; skipNonWorkdays: boolean }).skipNonWorkdays).toBe(true)
+
+    // 3. Pause + rename via PATCH /schedules/:id/rule
+    const patchRes = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/workmate/schedules/sched-1/rule',
+      body: { title: '月度账单汇总', active: false },
+    })
+    expect(patchRes.status).toBe(200)
+    expect((patchRes.json.entry as { title: string; status: string }).title).toBe('月度账单汇总')
+    expect((patchRes.json.entry as { status: string }).status).toBe('paused')
+
+    // 4. Paginated history endpoint
+    const hist1 = await invokeHandler(handler, { method: 'GET', url: '/api/workmate/schedules/sched-1/history?limit=1' })
+    expect(hist1.status).toBe(200)
+    expect((hist1.json.records as unknown[]).length).toBe(1)
+    expect(hist1.json.nextBefore).toBe('msg-2')
+    const hist2 = await invokeHandler(handler, {
+      method: 'GET',
+      url: '/api/workmate/schedules/sched-1/history?limit=1&before=msg-2',
+    })
+    expect(hist2.status).toBe(200)
+    expect((hist2.json.records as Array<{ messageId: string }>)[0]?.messageId).toBe('msg-1')
+
+    // 5. Clear ended tasks
+    entries.set('sched-ended', {
+      id: 'sched-ended',
+      kind: 'at',
+      title: '一次性已结束',
+      prompt: 'test',
+      status: 'ended',
+      scheduledAt: '2026-11-01T00:00:00.000Z',
+      target: { kind: 'new' },
+      involvedSessionIds: [],
+    })
+    const clearRes = await invokeHandler(handler, { method: 'POST', url: '/api/workmate/schedules/clear-ended' })
+    expect(clearRes.status).toBe(200)
+    expect(clearRes.json.deleted).toBe(1)
+    expect(entries.has('sched-ended')).toBe(false)
+
+    // 6. Delete schedule task also cleans up binding
+    const delRes = await invokeHandler(handler, { method: 'DELETE', url: '/api/workmate/schedules/sched-1/task' })
+    expect(delRes.status).toBe(200)
+    expect(delRes.json.deleted).toBe(true)
+    expect(store.getScheduleBinding('sched-1')).toBeUndefined()
+
+    // 7. formatScheduleRuleSummary covers weekly weekdays RRULE
+    expect(
+      formatScheduleRuleSummary({
+        id: 'r1',
+        kind: 'rrule',
+        title: 't',
+        prompt: 'p',
+        status: 'active',
+        scheduledAt: '2026-12-01T01:30:00.000Z',
+        rrule: 'DTSTART;TZID=Asia/Shanghai:20261201T093000\nRRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR',
+        target: { kind: 'new' },
+        involvedSessionIds: [],
+      }),
+    ).toBe('每周一至周五 09:30')
+
+    store.close()
   })
 })

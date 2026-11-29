@@ -3,6 +3,12 @@ import {
   type ResolvedCliSessionIdentity,
 } from '../bridge-manager.js'
 import type { CreateReminderInput, UpdateReminderInput } from '../reminder-service.js'
+import type { ScheduleCreateInputLike } from '../schedule-notifier.js'
+import type {
+  LarkScheduleDeliveryMode,
+  LarkScheduleNotifyOn,
+  LarkScheduleTarget,
+} from '../types.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const automationRoutes: readonly LarkRouteDefinition[] = [
@@ -14,6 +20,86 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     handler: async ({ manager }) => {
       const payload = await manager.schedules.listViews()
       return ok({ ok: true, ...payload })
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/schedules',
+    policy: 'owner',
+    handler: async ({ manager, request }) => {
+      const body = bodyRecord(request.body) as {
+        title?: unknown
+        prompt?: unknown
+        timing?: ScheduleCreateInputLike['timing']
+        targetKind?: unknown
+        cwd?: unknown
+        agentPreset?: unknown
+        binding?: {
+          enabled?: unknown
+          targets?: unknown
+          deliveryMode?: unknown
+          notifyOn?: unknown
+          sendIntermediateMessages?: unknown
+          skipNonWorkdays?: unknown
+        }
+      }
+      const title = typeof body.title === 'string' ? body.title.trim() : ''
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+      if (!title || !prompt || !body.timing) {
+        return ok({ ok: false, error: '任务名称、执行指令和触发规则不能为空' }, 400)
+      }
+      const targetKind = body.targetKind === 'new_once' ? 'new_once' : 'new'
+      const rawBinding = body.binding && typeof body.binding === 'object' ? body.binding : undefined
+      const targets: LarkScheduleTarget[] = Array.isArray(rawBinding?.targets)
+        ? rawBinding.targets
+            .filter(
+              (item): item is { botId: string; chatId: string } =>
+                Boolean(item) &&
+                typeof item === 'object' &&
+                typeof (item as { botId?: unknown }).botId === 'string' &&
+                typeof (item as { chatId?: unknown }).chatId === 'string' &&
+                Boolean((item as { botId: string }).botId.trim()) &&
+                Boolean((item as { chatId: string }).chatId.trim()),
+            )
+            .map((item) => ({ botId: item.botId.trim(), chatId: item.chatId.trim() }))
+        : []
+      const bindingEnabled = rawBinding?.enabled === true
+      const created = await manager.schedules.createAndBind({
+        title,
+        prompt,
+        timing: body.timing,
+        targetKind,
+        ...(typeof body.cwd === 'string' && body.cwd.trim() ? { cwd: body.cwd.trim() } : {}),
+        ...(typeof body.agentPreset === 'string' && body.agentPreset.trim()
+          ? { agentPreset: body.agentPreset.trim() }
+          : {}),
+        bindingEnabled,
+        ...(bindingEnabled && targets.length > 0 ? { targets } : {}),
+        ...(rawBinding?.deliveryMode === 'chat' || rawBinding?.deliveryMode === 'thread'
+          ? { deliveryMode: rawBinding.deliveryMode as LarkScheduleDeliveryMode }
+          : {}),
+        ...(rawBinding?.notifyOn === 'non_empty' ||
+        rawBinding?.notifyOn === 'always' ||
+        rawBinding?.notifyOn === 'error_only'
+          ? { notifyOn: rawBinding.notifyOn as LarkScheduleNotifyOn }
+          : {}),
+        ...(typeof rawBinding?.sendIntermediateMessages === 'boolean'
+          ? { sendIntermediateMessages: rawBinding.sendIntermediateMessages }
+          : {}),
+        ...(typeof rawBinding?.skipNonWorkdays === 'boolean'
+          ? { skipNonWorkdays: rawBinding.skipNonWorkdays }
+          : {}),
+      })
+      return ok({ ok: true, ...created }, 201)
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/schedules/clear-ended',
+    policy: 'owner',
+    handler: async ({ manager }) => {
+      const res = await manager.schedules.deleteInactive()
+      return ok(res, res.ok ? 200 : 400)
     },
   },
   {
@@ -34,6 +120,91 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     handler: ({ manager, params }) => {
       const deleted = manager.store.deleteScheduleBinding(params.scheduleId!)
       return ok({ ok: true, deleted })
+    },
+  },
+  {
+    method: 'PATCH',
+    pattern: '/schedules/:scheduleId/rule',
+    policy: 'owner',
+    handler: async ({ manager, request, params }) => {
+      const body = bodyRecord(request.body) as {
+        title?: unknown
+        prompt?: unknown
+        timing?: ScheduleCreateInputLike['timing']
+        targetKind?: unknown
+        sessionId?: unknown
+        cwd?: unknown
+        agentPreset?: unknown
+        active?: unknown
+        expectedUpdatedAt?: unknown
+      }
+      if (body.active !== undefined && typeof body.active !== 'boolean') {
+        return ok({ ok: false, error: 'active 必须是布尔值' }, 400)
+      }
+      const targetKind =
+        body.targetKind === 'new' || body.targetKind === 'new_once' || body.targetKind === 'session'
+          ? body.targetKind
+          : undefined
+      const updated = await manager.schedules.updateSchedule(params.scheduleId!, {
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+        ...(body.timing !== undefined ? { timing: body.timing } : {}),
+        ...(targetKind !== undefined ? { targetKind } : {}),
+        ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+        ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
+        ...(typeof body.agentPreset === 'string' ? { agentPreset: body.agentPreset } : {}),
+        ...(typeof body.active === 'boolean' ? { active: body.active } : {}),
+        ...(body.expectedUpdatedAt === null || typeof body.expectedUpdatedAt === 'string'
+          ? { expectedUpdatedAt: body.expectedUpdatedAt }
+          : {}),
+      })
+      if (!updated.ok) {
+        const status =
+          updated.code === 'schedule_not_found'
+            ? 404
+            : updated.code === 'schedule_conflict'
+              ? 409
+              : 400
+        return ok(updated, status)
+      }
+      return ok(updated)
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: '/schedules/:scheduleId/task',
+    policy: 'owner',
+    handler: async ({ manager, params }) => {
+      const deleted = await manager.schedules.deleteSchedule(params.scheduleId!)
+      if (!deleted.ok) {
+        const status =
+          deleted.code === 'schedule_not_found'
+            ? 404
+            : deleted.code === 'schedule_conflict'
+              ? 409
+              : 400
+        return ok(deleted, status)
+      }
+      return ok(deleted)
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/schedules/:scheduleId/history',
+    policy: 'owner_or_cli',
+    handler: async ({ manager, params, url }) => {
+      const rawLimit = url.searchParams.get('limit')
+      const limit = rawLimit ? Number.parseInt(rawLimit, 10) : 20
+      const before = url.searchParams.get('before')?.trim() || undefined
+      const res = await manager.schedules.getHistory(params.scheduleId!, {
+        ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
+        ...(before ? { before } : {}),
+      })
+      if (!res.ok) {
+        const status = res.code === 'schedule_not_found' ? 404 : 400
+        return ok(res, status)
+      }
+      return ok({ ok: true, ...res.page })
     },
   },
   {

@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react'
 import {
   Button,
-  IconAlarmClockOutlineRegular,
+  IconNewChatOutlineRegular,
+  IconPlusOutlineRegular,
   StateDot,
   Switch,
   Tag,
@@ -14,16 +15,20 @@ import {
   OverflowMenu,
   resolveEffectiveBotId,
 } from '../components/fields.js'
+import type { ScheduleDialogSection } from '../components/ScheduleEditorDialog.js'
 import { choiceLabel, SCHEDULE_NOTIFY_ON } from '../presets.js'
 import { formatIsoTime } from '../state.js'
 import type { BotRecord, GroupView, ReminderItem, ScheduleView } from '../types.js'
 
 export interface ScheduleActions {
-  edit: (schedule: ScheduleView) => void
-  toggle: (schedule: ScheduleView, enabled: boolean) => void
+  createManual: () => void
+  createInChat?: () => void
+  edit: (schedule: ScheduleView, section?: ScheduleDialogSection) => void
+  toggleActive: (schedule: ScheduleView, active: boolean) => void
   runNow: (schedule: ScheduleView) => void
   openSession: (sessionId: string) => void
-  reset: (schedule: ScheduleView) => void
+  remove: (schedule: ScheduleView) => void
+  clearEnded?: () => void
 }
 
 export interface ReminderActions {
@@ -35,7 +40,8 @@ export interface ReminderActions {
   openSession: (sessionId: string) => void
 }
 
-type AutomationKind = 'reminders' | 'schedules'
+export type AutomationKind = 'schedules' | 'reminders'
+export type ScheduleStatusFilter = 'active' | 'paused' | 'ended' | 'all'
 export type ReminderFilter = 'active' | 'archived' | 'all'
 
 export function scheduleMatchesBot(schedule: ScheduleView, botId: string): boolean {
@@ -65,19 +71,29 @@ export function filterSchedules(
   botId: string,
   query: string,
   groups: readonly GroupView[] = [],
+  statusFilter: ScheduleStatusFilter = 'all',
 ): ScheduleView[] {
   const q = query.trim().toLowerCase()
-  return schedules.filter((s) => {
-    if (!scheduleMatchesBot(s, botId)) return false
-    if (!q) return true
-    const targetNames = resolveTargetNames(s, groups)
-    return (
-      s.title.toLowerCase().includes(q) ||
-      s.prompt.toLowerCase().includes(q) ||
-      s.ruleSummary.toLowerCase().includes(q) ||
-      targetNames.some((name) => name.toLowerCase().includes(q))
-    )
-  })
+  return schedules
+    .filter((s) => {
+      if (!scheduleMatchesBot(s, botId)) return false
+      if (statusFilter !== 'all' && s.status !== statusFilter) return false
+      if (!q) return true
+      const targetNames = resolveTargetNames(s, groups)
+      return (
+        s.title.toLowerCase().includes(q) ||
+        s.prompt.toLowerCase().includes(q) ||
+        s.ruleSummary.toLowerCase().includes(q) ||
+        targetNames.some((name) => name.toLowerCase().includes(q))
+      )
+    })
+    .slice()
+    .sort((a, b) => {
+      const rank = (status: ScheduleView['status']) => (status === 'active' ? 0 : status === 'paused' ? 1 : 2)
+      const diff = rank(a.status) - rank(b.status)
+      if (diff !== 0) return diff
+      return Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt)
+    })
 }
 
 export function filterReminders(
@@ -139,7 +155,8 @@ export function SchedulesView({
   reminders,
   groups,
   bots = [],
-  onOpenScheduleManager,
+  kind: controlledKind,
+  onKindChange,
   actions,
   reminderActions,
 }: {
@@ -148,11 +165,19 @@ export function SchedulesView({
   reminders: readonly ReminderItem[]
   groups: readonly GroupView[]
   bots?: readonly BotRecord[]
-  onOpenScheduleManager?: () => void
+  kind?: AutomationKind
+  onKindChange?: (next: AutomationKind) => void
   actions: ScheduleActions
   reminderActions: ReminderActions
 }) {
-  const [kind, setKind] = useState<AutomationKind>('schedules')
+  const [internalKind, setInternalKind] = useState<AutomationKind>('schedules')
+  const kind = controlledKind ?? internalKind
+  const setKind = (next: AutomationKind) => {
+    setInternalKind(next)
+    onKindChange?.(next)
+  }
+
+  const [scheduleStatus, setScheduleStatus] = useState<ScheduleStatusFilter>('active')
   const [reminderFilter, setReminderFilter] = useState<ReminderFilter>('active')
   const [botId, setBotId] = useState('')
   const [query, setQuery] = useState('')
@@ -162,11 +187,27 @@ export function SchedulesView({
     () => schedules.filter((s) => scheduleMatchesBot(s, effectiveBotId)),
     [schedules, effectiveBotId],
   )
+  const activeScheduleCount = useMemo(
+    () => botSchedules.filter((s) => s.status === 'active').length,
+    [botSchedules],
+  )
+  const pausedScheduleCount = useMemo(
+    () => botSchedules.filter((s) => s.status === 'paused').length,
+    [botSchedules],
+  )
+  const endedScheduleCount = useMemo(
+    () => botSchedules.filter((s) => s.status === 'ended').length,
+    [botSchedules],
+  )
+  const totalEndedCount = useMemo(
+    () => schedules.filter((s) => s.status === 'ended').length,
+    [schedules],
+  )
+
   const botReminders = useMemo(
     () => (effectiveBotId ? reminders.filter((r) => r.origin.botId === effectiveBotId) : reminders),
     [reminders, effectiveBotId],
   )
-
   const activeReminderCount = useMemo(
     () => botReminders.filter((r) => r.status !== 'archived').length,
     [botReminders],
@@ -179,8 +220,8 @@ export function SchedulesView({
   )
 
   const visibleSchedules = useMemo(
-    () => filterSchedules(schedules, effectiveBotId, query, groups),
-    [schedules, effectiveBotId, query, groups],
+    () => filterSchedules(schedules, effectiveBotId, query, groups, scheduleStatus),
+    [schedules, effectiveBotId, query, groups, scheduleStatus],
   )
 
   const hasFilter = Boolean(effectiveBotId || query.trim())
@@ -201,18 +242,41 @@ export function SchedulesView({
           }}
         />
 
-        {kind === 'reminders' && (
-          <FilterTabs
-            label="提醒事项状态筛选"
-            value={reminderFilter}
-            options={[
-              { value: 'active', label: '待触发', count: activeReminderCount },
-              { value: 'archived', label: '已归档', count: archivedReminderCount },
-              { value: 'all', label: '全部', count: botReminders.length },
-            ]}
-            onChange={setReminderFilter}
-          />
-        )}
+        <div className="fb-view-bar-right">
+          {kind === 'schedules' && available && (
+            <>
+              <FilterTabs
+                label="定时任务状态筛选"
+                value={scheduleStatus}
+                options={[
+                  { value: 'active', label: '启用中', count: activeScheduleCount },
+                  { value: 'paused', label: '已暂停', count: pausedScheduleCount },
+                  { value: 'ended', label: '已结束', count: endedScheduleCount },
+                  { value: 'all', label: '全部', count: botSchedules.length },
+                ]}
+                onChange={setScheduleStatus}
+              />
+              {totalEndedCount > 0 && actions.clearEnded && (
+                <Button size="sm" variant="ghost" onClick={actions.clearEnded}>
+                  清理已结束
+                </Button>
+              )}
+            </>
+          )}
+
+          {kind === 'reminders' && (
+            <FilterTabs
+              label="提醒事项状态筛选"
+              value={reminderFilter}
+              options={[
+                { value: 'active', label: '待触发', count: activeReminderCount },
+                { value: 'archived', label: '已归档', count: archivedReminderCount },
+                { value: 'all', label: '全部', count: botReminders.length },
+              ]}
+              onChange={setReminderFilter}
+            />
+          )}
+        </div>
       </div>
 
       {(kind === 'reminders' || available) && (
@@ -220,7 +284,7 @@ export function SchedulesView({
           query={query}
           onQueryChange={setQuery}
           searchPlaceholder={
-            kind === 'reminders' ? '搜索提醒事项名称、群聊或成员' : '搜索定时任务名称、规则或群聊'
+            kind === 'reminders' ? '搜索提醒事项名称、群聊或成员' : '搜索定时任务名称、指令、规则或群聊'
           }
           bots={bots}
           botId={effectiveBotId}
@@ -236,13 +300,14 @@ export function SchedulesView({
           actions={reminderActions}
         />
       ) : !available ? (
-        <div className="fb-card fb-empty">当前宿主未启用周期性定时任务服务</div>
+        <div className="fb-card fb-empty">当前宿主未启用定时任务服务</div>
       ) : (
         <PeriodicSchedulesList
           schedules={schedules}
           visible={visibleSchedules}
           groups={groups}
-          onOpenScheduleManager={onOpenScheduleManager}
+          statusFilter={scheduleStatus}
+          filtered={hasFilter}
           actions={actions}
         />
       )}
@@ -437,42 +502,66 @@ function PeriodicSchedulesList({
   schedules,
   visible,
   groups,
-  onOpenScheduleManager,
+  statusFilter,
+  filtered,
   actions,
 }: {
   schedules: readonly ScheduleView[]
   visible: readonly ScheduleView[]
   groups: readonly GroupView[]
-  onOpenScheduleManager?: () => void
+  statusFilter: ScheduleStatusFilter
+  filtered: boolean
   actions: ScheduleActions
 }) {
+  const emptyLabel = filtered
+    ? '没有匹配的定时任务'
+    : schedules.length === 0
+      ? null
+      : statusFilter === 'active'
+        ? '暂无启用中的定时任务'
+        : statusFilter === 'paused'
+          ? '暂无已暂停的定时任务'
+          : statusFilter === 'ended'
+            ? '暂无已结束的定时任务'
+            : '暂无定时任务'
+
   return (
     <div className="fb-card fb-list">
       {visible.length === 0 && (
         <div className="fb-empty">
-          {schedules.length === 0 ? (
+          {emptyLabel ? (
+            emptyLabel
+          ) : (
             <div className="fb-empty-stack">
-              <div>暂无周期性定时任务。此处用于为「自动化任务」绑定飞书群通知投递</div>
-              {onOpenScheduleManager && (
+              <div>暂无定时任务，可通过对话让助手生成规则，或手动新建并绑定飞书通知</div>
+              <div className="fb-empty-actions">
+                {actions.createInChat && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon={<IconNewChatOutlineRegular size={14} />}
+                    onClick={actions.createInChat}
+                  >
+                    对话创建
+                  </Button>
+                )}
                 <Button
                   size="sm"
-                  variant="outline"
-                  icon={<IconAlarmClockOutlineRegular size={14} />}
-                  onClick={onOpenScheduleManager}
+                  variant="primary"
+                  icon={<IconPlusOutlineRegular size={14} />}
+                  onClick={actions.createManual}
                 >
-                  前往「自动化任务」创建
+                  手动创建
                 </Button>
-              )}
+              </div>
             </div>
-          ) : (
-            '没有匹配的定时任务'
           )}
         </div>
       )}
       {visible.map((s) => {
         const targetNames = resolveTargetNames(s, groups)
         const hasTargets = targetNames.length > 0
-        const effectiveEnabled = s.binding.enabled && hasTargets
+        const effectiveNotifyEnabled = s.binding.enabled && hasTargets
         const dotState = s.executionActive
           ? 'ongoing'
           : s.status === 'active'
@@ -490,7 +579,7 @@ function PeriodicSchedulesList({
                 {s.executionActive && <Tag tone="info">执行中</Tag>}
                 {!s.executionActive && s.status === 'paused' && <Tag tone="warning">已暂停</Tag>}
                 {!s.executionActive && s.status === 'ended' && <Tag tone="quiet">已结束</Tag>}
-                {effectiveEnabled ? (
+                {effectiveNotifyEnabled && (
                   <Tag tone="neutral">
                     {s.binding.targets.length > 0
                       ? targetNames.length === 1
@@ -498,8 +587,6 @@ function PeriodicSchedulesList({
                         : `通知 · ${targetNames.length} 个群`
                       : `自动回传 · ${targetNames[0]}`}
                   </Tag>
-                ) : (
-                  <Tag tone="quiet">{s.configured && !s.binding.enabled ? '通知已关' : '未绑定群'}</Tag>
                 )}
               </div>
               <div className="fb-item-meta">
@@ -507,41 +594,41 @@ function PeriodicSchedulesList({
                   s.ruleSummary,
                   s.status === 'active' ? `下次 ${formatIsoTime(s.scheduledAt)}` : null,
                   s.lastDeliveredAt ? `上次 ${formatIsoTime(s.lastDeliveredAt)}` : null,
-                  effectiveEnabled ? choiceLabel(SCHEDULE_NOTIFY_ON, s.binding.notifyOn) : null,
-                  effectiveEnabled && s.binding.skipNonWorkdays ? '避开非工作日' : null,
-                  effectiveEnabled && targetNames.length > 1 ? targetNames.join('、') : null,
+                  effectiveNotifyEnabled ? choiceLabel(SCHEDULE_NOTIFY_ON, s.binding.notifyOn) : null,
+                  effectiveNotifyEnabled && s.binding.skipNonWorkdays ? '避开非工作日' : null,
+                  effectiveNotifyEnabled && targetNames.length > 1 ? targetNames.join('、') : null,
                 ]
                   .filter(Boolean)
                   .join(' · ')}
               </div>
             </div>
             <div className="fb-item-side">
-              <Switch
-                label={`${s.title} 飞书通知`}
-                checked={effectiveEnabled}
-                onChange={(on) => {
-                  if (on && !hasTargets) actions.edit(s)
-                  else actions.toggle(s, on)
-                }}
-              />
-              <Button size="sm" variant="outline" onClick={() => actions.edit(s)}>
-                {hasTargets ? '通知设置' : '绑定群聊'}
+              {s.status !== 'ended' && (
+                <Switch
+                  label={`${s.title} 启用状态`}
+                  checked={s.status === 'active'}
+                  onChange={(active) => actions.toggleActive(s, active)}
+                />
+              )}
+              <Button size="sm" variant="outline" onClick={() => actions.edit(s, 'rule')}>
+                编辑
               </Button>
               <OverflowMenu
                 label={`${s.title} 更多操作`}
                 items={[
-                  ...(onOpenScheduleManager
-                    ? [
-                        {
-                          id: 'manage-rule',
-                          label: '在「自动化任务」中编辑规则',
-                          onSelect: onOpenScheduleManager,
-                        },
-                      ]
-                    : []),
+                  {
+                    id: 'notify',
+                    label: hasTargets ? '飞书通知设置' : '绑定飞书通知',
+                    onSelect: () => actions.edit(s, 'notify'),
+                  },
+                  {
+                    id: 'history',
+                    label: '查看执行记录',
+                    onSelect: () => actions.edit(s, 'history'),
+                  },
                   {
                     id: 'run',
-                    label: '立即试跑',
+                    label: '立即执行',
                     disabled: s.executionActive,
                     onSelect: () => actions.runNow(s),
                   },
@@ -554,17 +641,13 @@ function PeriodicSchedulesList({
                         },
                       ]
                     : []),
-                  ...(s.configured
-                    ? [
-                        { type: 'separator' as const, id: 'sep' },
-                        {
-                          id: 'reset',
-                          label: '恢复默认',
-                          danger: true,
-                          onSelect: () => actions.reset(s),
-                        },
-                      ]
-                    : []),
+                  { type: 'separator' as const, id: 'sep' },
+                  {
+                    id: 'delete',
+                    label: '删除任务',
+                    danger: true,
+                    onSelect: () => actions.remove(s),
+                  },
                 ]}
               />
             </div>
