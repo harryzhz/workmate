@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Button, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronRightOutlineRegular, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
 import { Avatar } from '../components/fields.js'
 import { resolveModelDisplayName, resolveRuntimeDisplayName } from '../components/options.js'
@@ -231,7 +231,8 @@ export function OverviewView({
               className="fb-inline-jump"
               onClick={onOpenObservability}
             >
-              查看洞察 →
+              <span>查看洞察</span>
+              <IconChevronRightOutlineRegular size={13} />
             </button>
           )}
         </div>
