@@ -28,7 +28,7 @@ describe('shared bridge SWR store', () => {
         if (req.path === '/bots') {
           botsCallCount += 1
           await new Promise((r) => setTimeout(r, 15))
-          return { ok: true, value: { ok: true, bots: [{ id: 'bot-1', name: 'OneAI' }] } }
+          return { ok: true, value: { ok: true, bots: [{ id: 'bot-1', name: 'DemoBot' }] } }
         }
         if (req.path === '/groups') {
           groupsCallCount += 1

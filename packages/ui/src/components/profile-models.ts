@@ -11,7 +11,7 @@ export function profileCatalogCacheKey(runtimeId: string, profileId?: string): s
 /**
  * Look up an already-loaded model list for `(runtime, profileId)` from:
  * 1. Explicit live-probed `profileCatalogs` cache;
- * 2. Exposed profile preset provider group already bundled in `/models` (e.g. `agy--mh-proxy-cli`).
+ * 2. Exposed profile preset provider group already bundled in `/models` (e.g. `agy--demo-proxy-cli`).
  */
 export function resolveProfileCatalogModels(
   runtime: RuntimeOption | undefined,

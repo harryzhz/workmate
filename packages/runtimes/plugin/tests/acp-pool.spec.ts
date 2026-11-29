@@ -197,14 +197,14 @@ describe('agy isolation helpers & executor error detection', () => {
     expect(hasAgyDataDirFlag(['acp', '--gemini-dir', '/opt/gemini'])).toBe(true)
 
     const prodDefault = buildAgyIsolatedAppDataDirName('/tmp/dsh-prod/external-agents')
-    const prodProxy = buildAgyIsolatedAppDataDirName('/tmp/dsh-prod/external-agents', 'mh-proxy')
+    const prodProxy = buildAgyIsolatedAppDataDirName('/tmp/dsh-prod/external-agents', 'demo-proxy')
     const e2eDefault = buildAgyIsolatedAppDataDirName('/tmp/dsh-e2e/external-agents')
-    const coldProbe = buildAgyIsolatedAppDataDirName('/tmp/dsh-prod/external-agents', 'mh-proxy', 'ab12cd34')
+    const coldProbe = buildAgyIsolatedAppDataDirName('/tmp/dsh-prod/external-agents', 'demo-proxy', 'ab12cd34')
 
     expect(prodDefault).toMatch(/^dsh-agy-[0-9a-f]{8}-default$/)
-    expect(prodProxy).toMatch(/^dsh-agy-[0-9a-f]{8}-mh-proxy$/)
+    expect(prodProxy).toMatch(/^dsh-agy-[0-9a-f]{8}-demo-proxy$/)
     expect(e2eDefault).toMatch(/^dsh-agy-[0-9a-f]{8}-default$/)
-    expect(coldProbe).toMatch(/^dsh-agy-probe-[0-9a-f]{8}-mh-proxy-ab12cd34$/)
+    expect(coldProbe).toMatch(/^dsh-agy-probe-[0-9a-f]{8}-demo-proxy-ab12cd34$/)
     expect(new Set([prodDefault, prodProxy, e2eDefault, coldProbe]).size).toBe(4)
   })
 
