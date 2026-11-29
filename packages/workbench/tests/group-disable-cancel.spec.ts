@@ -324,7 +324,7 @@ describe('Group/bot disable immediate turn cancellation & recovery silence guard
     // 4. Disable oc_target through the exact same HTTP route the UI switch calls
     const res = await dispatchLarkApiRequest(runtime.ctx, manager, {
       method: 'PUT',
-      path: '/api/lark-bridge/groups/bot-a/oc_target',
+      path: '/api/workmate/groups/bot-a/oc_target',
       body: { enabled: false },
       isCliAuthenticated: false,
       principalKind: 'owner',
@@ -570,7 +570,7 @@ describe('Group/bot disable immediate turn cancellation & recovery silence guard
 
     const res = await dispatchLarkApiRequest(runtime.ctx, manager, {
       method: 'POST',
-      path: '/api/lark-bridge/bots/bot-a/toggle',
+      path: '/api/workmate/bots/bot-a/toggle',
       body: {},
       isCliAuthenticated: false,
       principalKind: 'owner',

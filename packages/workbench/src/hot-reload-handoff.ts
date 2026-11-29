@@ -2,7 +2,7 @@ import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentHandle } from '@deepseek-ai/dsh-agent'
 
-const GLOBAL_HANDOFF_KEY = Symbol.for('dsh-lark-bridge.hot-reload-handoff')
+const GLOBAL_HANDOFF_KEY = Symbol.for('workmate.hot-reload-handoff')
 const CORDIS_ROOT_SYMBOL = Symbol.for('cordis.root')
 const DEFAULT_SWAP_TTL_MS = 3 * 60_000
 const DEFAULT_ORPHAN_HANDLE_TTL_MS = 3 * 60_000
@@ -77,8 +77,8 @@ function handleEntryKey(dataDir: string, sessionId: string): string {
 
 /**
  * Resolve the DSH host root `agents` service so agents created or resumed by
- * `dsh-lark-bridge` are owned by the host root fiber rather than this plugin's
- * HMR-disposable fiber. When `dsh-lark-bridge` hot-reloads, live agents keep
+ * `workmate` are owned by the host root fiber rather than this plugin's
+ * HMR-disposable fiber. When `workmate` hot-reloads, live agents keep
  * running uninterrupted in the host process; when the host process shuts down,
  * the host root context still disposes them cleanly.
  */
@@ -108,7 +108,7 @@ export function resolveHostAgentPresets<T>(ctx: Context): T | undefined {
 }
 
 /**
- * Mark that `dsh-lark-bridge` for `dataDir` is undergoing an in-place HMR self-swap.
+ * Mark that `workmate` for `dataDir` is undergoing an in-place HMR self-swap.
  * While active, `LarkBridgeManager.stop()` preserves live in-flight agents instead of
  * cancelling/disposing them so the reloaded instance can reattach seamlessly.
  */
@@ -148,7 +148,7 @@ export function clearBridgeHotReloadSwap(dataDir: string, operationId?: string):
 }
 
 /**
- * Park an active `AgentHandle` across a `dsh-lark-bridge` hot-reload swap without
+ * Park an active `AgentHandle` across a `workmate` hot-reload swap without
  * disposing it. Installs an unref'd orphan guard so that if no reloaded bridge
  * claims the handle (e.g. failed install or permanent plugin removal), it disposes
  * itself once the agent finishes its current work.
@@ -194,7 +194,7 @@ export function stashDetachedAgentHandle(
 }
 
 /**
- * Reclaim a previously stashed `AgentHandle` after `dsh-lark-bridge` finishes hot-reloading.
+ * Reclaim a previously stashed `AgentHandle` after `workmate` finishes hot-reloading.
  */
 export function claimDetachedAgentHandle(dataDir: string, sessionId: string): AgentHandle | undefined {
   const state = getGlobalHandoffState()

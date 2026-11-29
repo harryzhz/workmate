@@ -326,7 +326,7 @@ export class LarkDeclarativeRouter {
     try {
       const normalized = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
       const url = new URL(normalized, 'http://127.0.0.1')
-      const pathname = url.pathname.replace(/^\/api\/lark-bridge\/?/, '').replace(/^\/+/, '')
+      const pathname = url.pathname.replace(/^\/api\/workmate\/?/, '').replace(/^\/+/, '')
       const segments = pathname ? pathname.split('/').map(decodeURIComponent) : []
       const matched = this.match(method, segments)
       return matched?.definition.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES

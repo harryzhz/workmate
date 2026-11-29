@@ -21,7 +21,7 @@ flowchart LR
     B["store.bindings\n活跃会话主绑定 (1 会话 = 1 条记录)"]
     M["store.managedSessions\n受管会话台账 (上限 600)"]
     H["manager.handles & pendingAcquires\n按 sessionId 索引句柄 + 同路由创建合并锁"]
-    D["DSH Session & WorkspaceRegistry\nplugin:lark-bridge/origin + 侧边栏归属/归档"]
+    D["DSH Session & WorkspaceRegistry\nplugin:workmate/origin + 侧边栏归属/归档"]
 
     Lark --> RK
     RK --> IDX
@@ -35,10 +35,10 @@ flowchart LR
 
 | 状态层 | 存储位置 | 键值映射 | 核心职责 |
 |---|---|---|---|
-| **活跃路由绑定 `bindings` + 别名索引 `binding_aliases`** | SQLite WAL 主库 `$WORKMATE_HOME/workmate/lark-bridge.db`（外键级联） | 主键 `routeKey` → `LarkSessionBinding`（含关联 `aliasRouteKeys`）；`aliasRouteKey` → `primaryRouteKey` | 决定**会话复用**与**活跃话题免 `@` 续聊**的唯一索引；支持多飞书锚点（原引用根、升级后话题根、`omt_*` 话题 ID、`chat` 模式直发消息 ID）透明指向同一份主绑定，确保单点真相且 UI 会话列表不重复 |
+| **活跃路由绑定 `bindings` + 别名索引 `binding_aliases`** | SQLite WAL 主库 `$WORKMATE_HOME/workmate/workmate.db`（外键级联） | 主键 `routeKey` → `LarkSessionBinding`（含关联 `aliasRouteKeys`）；`aliasRouteKey` → `primaryRouteKey` | 决定**会话复用**与**活跃话题免 `@` 续聊**的唯一索引；支持多飞书锚点（原引用根、升级后话题根、`omt_*` 话题 ID、`chat` 模式直发消息 ID）透明指向同一份主绑定，确保单点真相且 UI 会话列表不重复 |
 | **受管会话台账 `managed_sessions`** | 同上（按 `lastActivityMs` 淘汰，上限 600 条） | `sessionId` → `LarkManagedSession` | 覆盖所有桥接创建的会话（含 `per_message`、已解绑会话、`schedule`、`reminder`、`dreaming`），支撑**超时兜底归档**与 **Dreaming 增量整理** |
 | **进程内句柄与并发控制** | `SessionCoordinator` 内存 `SessionActor`（5 态：`creating → idle → running → closing → archived`）与 `pendingAcquires` | `sessionId` → `SessionActor`（持有 `AgentHandle` 与 FIFO 串行队列）；`primaryRouteKey` → `Promise` | 按 `sessionId` 独占管理运行时句柄与回合串行化避免覆写泄漏；同路由并发首消息串行复用单次创建；`running` 期间阻塞空闲归档与抢占释放 |
-| **DSH 原生归属与溯源** | DSH Session 事件流 + `workspaceRegistry` | `sessionId` → `plugin:lark-bridge/origin` & `workspaceId` | 挂载到目标工作区、经 `SessionTitleGuard` 维护会话标题净化、供定时任务/提醒反推来源群与话题、供启动期历史会话识别与归档 |
+| **DSH 原生归属与溯源** | DSH Session 事件流 + `workspaceRegistry` | `sessionId` → `plugin:workmate/origin` & `workspaceId` | 挂载到目标工作区、经 `SessionTitleGuard` 维护会话标题净化、供定时任务/提醒反推来源群与话题、供启动期历史会话识别与归档 |
 
 ---
 
@@ -170,7 +170,7 @@ stateDiagram-v2
 | **变更 `agentPreset` 或 `workingDir`** | 调用 `unbindRoute(existing.routeKey, { archive: false })`，以新运行时/目录新建会话 | 新建（旧会话待超时归档） |
 | **同话题多消息并发到达** | `pendingAcquires` 按主 `routeKey` 串行合并首轮创建：第一条创建（`isNew: true`），后续等待并直接复用同一会话（`isNew: false`） | 共享同一会话 |
 | **服务重启后内存无句柄** | `ctx.agents.resume(sessionId)` 恢复持久化会话；恢复失败才清理 binding 并新建 | 保留 |
-| **首轮 vs 续轮提示词** | 首轮（`isNew: true`）注入 `<role>`、`<proactive>`、有界 `<memory>` 核心记忆索引与完整 `lark-bridge` 工具指引；续轮只注入本轮 `<lark_context>` 与 `turnReminders` | 续轮共享会话上下文 |
+| **首轮 vs 续轮提示词** | 首轮（`isNew: true`）注入 `<role>`、`<proactive>`、有界 `<memory>` 核心记忆索引与完整 `workmate` 工具指引；续轮只注入本轮 `<lark_context>` 与 `turnReminders` | 续轮共享会话上下文 |
 
 ### 5.2 四条关闭与归档路径
 
@@ -298,7 +298,7 @@ sequenceDiagram
 sequenceDiagram
     participant U as 成员 Sam
     participant F as 飞书服务端
-    participant B as dsh-lark-bridge
+    participant B as workmate
     participant S as Binding & 别名索引
 
     U->>F: M1 (om_msg_1, 顶层): 发起讨论或 @Bot
@@ -384,7 +384,7 @@ sequenceDiagram
 宿主 DSH 在收到 `SIGTERM` / `SIGINT` 时提供 `5s` 进程停机宽限期。为消除计划内发版重启与意外重载/崩溃导致的消息中断报错，系统提供三层重启韧性保障：
 
 1. **计划内重启零中断（优雅排空 Drain，默认超时 2 分钟）**：
-   - 重启前在宿主机运维终端执行 `workmate lifecycle drain --wait`（**默认等待超时 `120` 秒 / 2 分钟**，可通过 `--timeout <秒>` 覆盖，上限 `900` 秒；底层调用 `POST /api/lark-bridge/lifecycle/drain`，严格限定 Owner 会话或独立 `0600` `operator-token`，普通 Agent CLI Token 及 Agent 会话内默认禁止调用）；
+   - 重启前在宿主机运维终端执行 `workmate lifecycle drain --wait`（**默认等待超时 `120` 秒 / 2 分钟**，可通过 `--timeout <秒>` 覆盖，上限 `900` 秒；底层调用 `POST /api/workmate/lifecycle/drain`，严格限定 Owner 会话或独立 `0600` `operator-token`，普通 Agent CLI Token 及 Agent 会话内默认禁止调用）；
    - 进入排空后立即暂停所有 Bot 的飞书 WSClient 入站长连接与新提醒/Dreaming 派发，同时**保留 REST 客户端在线**，等待全部在途回合、分流与后台任务自然回复完成；退出码 `0` 表示完全排空，`2` 表示超过等待超时仍有在途任务，`1` 表示调用或鉴权失败；若取消维护可执行 `workmate lifecycle resume-intake` 恢复入站：
      ```bash
      # 查看排空与在途任务状态

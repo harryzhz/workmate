@@ -667,7 +667,7 @@ export class TurnStateRegistry {
 
     if (cancelled > 0) {
       this.host.ctx.logger.info(
-        `[lark-bridge][bot=${normalizedBotId}]${normalizedChatId ? `[chat=${normalizedChatId}]` : ''} scope disabled; cancelled ${cancelled} in-flight/queued turn(s)`,
+        `[workmate][bot=${normalizedBotId}]${normalizedChatId ? `[chat=${normalizedChatId}]` : ''} scope disabled; cancelled ${cancelled} in-flight/queued turn(s)`,
       )
     }
     return cancelled
@@ -748,7 +748,7 @@ export class TurnStateRegistry {
 
     if (matchedAny) {
       this.host.ctx.logger.info(
-        `[lark-bridge][bot=${botId}][msg=${messageId}] message recalled; cancelling in-flight turn`,
+        `[workmate][bot=${botId}][msg=${messageId}] message recalled; cancelling in-flight turn`,
       )
     }
   }

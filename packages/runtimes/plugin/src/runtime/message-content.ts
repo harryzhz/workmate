@@ -74,7 +74,7 @@ export async function resolveImageSource(
         }
       } catch (err) {
         ctx.logger?.warn?.(
-          `[dsh-external-agents] failed to resolve image host path: ${err instanceof Error ? err.message : String(err)}`,
+          `[workmate-runtimes] failed to resolve image host path: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }
@@ -98,7 +98,7 @@ export async function resolveImageSource(
         }
       } catch (err) {
         ctx.logger?.warn?.(
-          `[dsh-external-agents] failed to read image attachment: ${err instanceof Error ? err.message : String(err)}`,
+          `[workmate-runtimes] failed to read image attachment: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }

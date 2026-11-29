@@ -302,7 +302,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
       entries,
       totalActiveCount: entries.length,
       queryText: '请问 e2e 验收环境怎么运行 browser-smoke',
-      markdownPath: '/Users/demo/.dsh/lark-bridge/memory/bot-scale/MEMORY.md',
+      markdownPath: '/Users/demo/.workmate/workmate/memory/bot-scale/MEMORY.md',
     })
     expect(result).toBeDefined()
     expect(result!.reminder.length).toBeLessThanOrEqual(MEMORY_LAYER1_MAX_CHARS)
@@ -352,7 +352,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     // 1. CLI Bearer can create & auto-infer botId + chatId scope from sessionId
     const createRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/memory',
+      url: '/api/workmate/memory',
       headers: { authorization: `Bearer ${cliAuth.token}` },
       body: {
         sessionId: 'sess-ctx-1',
@@ -368,7 +368,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     expect((createRes.json.entry as { scopeId: string }).scopeId).toBe('oc_ctx_chat')
 
     // GET /bots reports activeMemoryCount
-    const botsRes = await invokeHandler(handler, { url: '/api/lark-bridge/bots' })
+    const botsRes = await invokeHandler(handler, { url: '/api/workmate/bots' })
     expect(botsRes.status).toBe(200)
     const botList = botsRes.json.bots as Array<{ id: string; activeMemoryCount?: number }>
     expect(botList.find((b) => b.id === 'cli-bot')?.activeMemoryCount).toBe(1)
@@ -376,7 +376,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     // 2. CLI Bearer is FORBIDDEN from physical hard delete (?hard=1)
     const cliHardDel = await invokeHandler(handler, {
       method: 'DELETE',
-      url: `/api/lark-bridge/memory/${encodeURIComponent(createdId)}?hard=1`,
+      url: `/api/workmate/memory/${encodeURIComponent(createdId)}?hard=1`,
       headers: { authorization: `Bearer ${cliAuth.token}` },
     })
     expect(cliHardDel.status).toBe(403)
@@ -388,15 +388,15 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     })
     await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
     const addr = server.address() as { port: number }
-    const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/lark-bridge`
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
 
     try {
       const runCli = async (args: string[]) => {
         const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
           env: {
             ...process.env,
-            LARK_BRIDGE_API_URL: apiBaseUrl,
-            LARK_BRIDGE_CLI_TOKEN: cliAuth.token,
+            WORKMATE_API_URL: apiBaseUrl,
+            WORKMATE_CLI_TOKEN: cliAuth.token,
             DSH_SESSION_ID: 'sess-ctx-1',
           },
           encoding: 'utf8',
@@ -422,7 +422,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
 
       // Owner Web UI live search must NOT increment recallCount
       const webSearch = await invokeHandler(handler, {
-        url: `/api/lark-bridge/memory?botId=cli-bot&q=${encodeURIComponent('模拟桩')}`,
+        url: `/api/workmate/memory?botId=cli-bot&q=${encodeURIComponent('模拟桩')}`,
       })
       expect(webSearch.status).toBe(200)
       expect(memory.get(memId, { recordRecall: false })?.recallCount).toBe(0)
@@ -462,7 +462,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     // 4. Owner Web session CAN physically hard-delete
     const ownerHardDel = await invokeHandler(handler, {
       method: 'DELETE',
-      url: `/api/lark-bridge/memory/${encodeURIComponent(createdId)}?hard=1`,
+      url: `/api/workmate/memory/${encodeURIComponent(createdId)}?hard=1`,
     })
     expect(ownerHardDel.status).toBe(200)
     expect(memory.get(createdId, { recordRecall: false })).toBeUndefined()
@@ -603,7 +603,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     })
     const createdWs = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/memory',
+      url: '/api/workmate/memory',
       headers: cliHeaders,
       body: {
         sessionId: 'sess-exec-1',
@@ -617,7 +617,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     expect((createdWs.json.entry as { scopeId: string }).scopeId).toBe(repoMain)
 
     const listedWs = await invokeHandler(handler, {
-      url: '/api/lark-bridge/memory?sessionId=sess-exec-1&scope=workspace',
+      url: '/api/workmate/memory?sessionId=sess-exec-1&scope=workspace',
       headers: cliHeaders,
     })
     expect(listedWs.status).toBe(200)

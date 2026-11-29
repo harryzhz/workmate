@@ -255,7 +255,7 @@ interface ModelDirectoriesServiceLike {
   directoryFor(sessionId: string): DirectoryLike
 }
 
-const ENHANCED_STORE = Symbol.for('dsh-lark-ui.scoped-model-store')
+const ENHANCED_STORE = Symbol.for('workmate-ui.scoped-model-store')
 
 function readSessionPreset(sessions: SessionsServiceLike, sessionId: string): string | undefined {
   const face = sessions.binding?.(sessionId)?.session?.projections?.faceOf?.('agentPreset')
@@ -344,7 +344,7 @@ export function enhanceDirectory(
   }
   store[ENHANCED_STORE] = restore
 
-  sessions.scope?.(sessionId)?.effect?.(() => restore, 'dsh-lark-ui.session-model-filter.session')
+  sessions.scope?.(sessionId)?.effect?.(() => restore, 'workmate-ui.session-model-filter.session')
 
   // Immediately notify any subscriber that mounted before `enhanceDirectory` ran.
   pulseStore()
@@ -391,6 +391,6 @@ export function installSessionModelFilter(scope: {
       for (const restore of restorers) restore()
       restorers.clear()
     },
-    'dsh-lark-ui.session-model-filter',
+    'workmate-ui.session-model-filter',
   )
 }

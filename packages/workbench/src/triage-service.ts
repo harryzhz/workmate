@@ -922,7 +922,7 @@ export class LlmTriageService {
     if (run.errorMessage) {
       const classified = classifyTriageError(run.errorMessage, run.timedOut)
       this.ctx.logger.warn(
-        `[lark-bridge][trace=${input.traceId}][bot=${input.bot.id}] triage fail-open [${classified.errorCode}] (${target.provider}/${target.model}): ${classified.errorMessage}`,
+        `[workmate][trace=${input.traceId}][bot=${input.bot.id}] triage fail-open [${classified.errorCode}] (${target.provider}/${target.model}): ${classified.errorMessage}`,
       )
       const fallbackReason = run.timedOut
         ? '分流超时，自动直通主运行时'

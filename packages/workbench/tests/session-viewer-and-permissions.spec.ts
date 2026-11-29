@@ -500,7 +500,7 @@ describe('Read-only guest session viewer & RBAC policy', () => {
         'x-lark-view-session': 'sess-group-1',
         'x-lark-view-ticket': ticket,
       },
-      body: JSON.stringify({ path: '/api/lark-bridge-rpc', envelope: {} }),
+      body: JSON.stringify({ path: '/api/workmate-rpc', envelope: {} }),
     })
     expect(blockedBridgeRpc.status).toBe(403)
 

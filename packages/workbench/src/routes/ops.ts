@@ -170,13 +170,11 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
       const body = bodyRecord(request.body)
       const rawTarget = typeof body.target === 'string' ? body.target.trim().toLowerCase() : 'all'
       const target =
-        rawTarget === 'bridge' || rawTarget === 'lark-bridge' || rawTarget === '@harryzhz/dsh-lark-bridge'
-          ? 'bridge'
-          : rawTarget === 'external-agents' || rawTarget === 'ext' || rawTarget === '@harryzhz/dsh-external-agents'
-            ? 'external-agents'
-            : rawTarget === 'all' || rawTarget === ''
-              ? 'all'
-              : undefined
+        rawTarget === 'workmate' || rawTarget === '@harryzhz/workmate' || rawTarget === 'bridge'
+          ? 'workmate'
+          : rawTarget === 'all' || rawTarget === ''
+            ? 'all'
+            : undefined
       if (!target) {
         return ok({ ok: false, error: `不支持的插件目标：${rawTarget}` }, 400)
       }

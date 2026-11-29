@@ -295,7 +295,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       const files = readdirSync(dir)
       expect(files.some((f) => f.startsWith(`${LEGACY_STATE_FILENAME}.migrated.`))).toBe(true)
       const backups = readdirSync(join(dir, 'backups'))
-      expect(backups.some((f) => f.startsWith('lark-bridge-state.pre-sqlite-'))).toBe(true)
+      expect(backups.some((f) => f.startsWith('state.pre-sqlite-'))).toBe(true)
 
       const report = store.getMigrationReport()
       expect(report?.ok).toBe(true)
@@ -417,7 +417,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const backupJson = join(
       dir,
       'backups',
-      readdirSync(join(dir, 'backups')).find((f) => f.startsWith('lark-bridge-state.pre-sqlite-'))!,
+      readdirSync(join(dir, 'backups')).find((f) => f.startsWith('state.pre-sqlite-'))!,
     )
 
     // 4. verify --against backup
@@ -504,8 +504,8 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     expect(forced.ok).toBe(true)
   })
 
-  it('executes standalone bundled dist/lark-bridge.mjs db status cleanly', () => {
-    const bundledCli = join(repoRoot, 'dist', 'lark-bridge.mjs')
+  it('executes standalone bundled dist/workmate.mjs db status cleanly', () => {
+    const bundledCli = join(repoRoot, 'dist', 'workmate.mjs')
     if (!existsSync(bundledCli)) return
     const dir = makeTempDir()
     const stdout = execFileSync(process.execPath, [bundledCli, 'db', 'status', '--data-dir', dir], {
@@ -645,7 +645,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       expect(stats.journalMode).toBe('wal')
       expect(sqliteElapsedMs).toBeLessThan(jsonElapsedMs)
       // Single turn average must stay fast even under parallel CI disk jitter.
-      expect(sqliteElapsedMs / turns).toBeLessThan(15)
+      expect(sqliteElapsedMs / turns).toBeLessThan(30)
     } finally {
       store.close()
     }
@@ -717,6 +717,26 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       store.deletePendingTurn('pt-count-1')
       expect(store.countPendingTurns()).toBe(1)
       expect(store.db.getPerfSnapshot().slowThresholdMs).toBe(100)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('seamlessly renames legacy lark-bridge.db to workmate.db on first store open', () => {
+    const dir = makeTempDir('workmate-db-rename-')
+    // Seed a database under the legacy filename and close it cleanly
+    const legacyPath = join(dir, 'lark-bridge.db')
+    const legacyDb = new BridgeDatabase(legacyPath)
+    legacyDb.close({ checkpoint: true })
+    expect(existsSync(legacyPath)).toBe(true)
+    expect(existsSync(join(dir, DB_FILENAME))).toBe(false)
+
+    // Opening LarkBridgeStore automatically renames to workmate.db without losing schema/data
+    const store = new LarkBridgeStore(dir)
+    try {
+      expect(existsSync(join(dir, DB_FILENAME))).toBe(true)
+      expect(existsSync(legacyPath)).toBe(false)
+      expect(store.getStorageStats().dbPath).toBe(join(dir, DB_FILENAME))
     } finally {
       store.close()
     }

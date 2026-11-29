@@ -570,7 +570,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     // 1. Agent CLI Bearer token cannot drain or resume-intake (403), only read status.
     const cliStatus = await dispatchLarkApiRequest(host.ctx, manager, {
       method: 'GET',
-      path: '/api/lark-bridge/lifecycle/status',
+      path: '/api/workmate/lifecycle/status',
       isCliAuthenticated: true,
       principalKind: 'cli',
     })
@@ -578,7 +578,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
 
     const cliDrain = await dispatchLarkApiRequest(host.ctx, manager, {
       method: 'POST',
-      path: '/api/lark-bridge/lifecycle/drain',
+      path: '/api/workmate/lifecycle/drain',
       body: { reason: 'unauthorized_attempt' },
       isCliAuthenticated: true,
       principalKind: 'cli',
@@ -600,7 +600,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
 
     const drainResPromise = dispatchLarkApiRequest(host.ctx, manager, {
       method: 'POST',
-      path: '/api/lark-bridge/lifecycle/drain',
+      path: '/api/workmate/lifecycle/drain',
       body: { wait: true, timeoutMs: 5000, reason: 'planned_upgrade' },
       isCliAuthenticated: true,
       isOperatorAuthenticated: true,
@@ -634,7 +634,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     // 3. Resume intake clears draining state.
     const resumeRes = await dispatchLarkApiRequest(host.ctx, manager, {
       method: 'POST',
-      path: '/api/lark-bridge/lifecycle/resume-intake',
+      path: '/api/workmate/lifecycle/resume-intake',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })

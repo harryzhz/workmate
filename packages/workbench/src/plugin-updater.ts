@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { BridgeLifecycleStatus } from './types.js'
 
-export type ManagedPluginId = 'bridge' | 'external-agents'
+export type ManagedPluginId = 'workmate'
 
 export type PluginSourceKind =
   | 'github-release'
@@ -38,22 +38,13 @@ export interface ManagedPluginSpec {
 
 export const MANAGED_PLUGINS: readonly ManagedPluginSpec[] = [
   {
-    id: 'bridge',
+    id: 'workmate',
     displayName: 'WorkMate',
     packageName: '@harryzhz/workmate',
-    legacyPackageNames: ['workmate', '@harryzhz/dsh-lark-bridge', 'dsh-lark-bridge'],
+    legacyPackageNames: ['workmate'],
     githubRepo: 'harryzhz/workmate',
     versionedAssetPrefix: 'harryzhz-workmate-',
     latestAssetAlias: 'workmate.tgz',
-  },
-  {
-    id: 'external-agents',
-    displayName: '外部 Agent 运行时（内置）',
-    packageName: '@harryzhz/dsh-external-agents',
-    legacyPackageNames: ['dsh-external-agents'],
-    githubRepo: 'harryzhz/dsh-external-agents',
-    versionedAssetPrefix: 'harryzhz-dsh-external-agents-',
-    latestAssetAlias: 'dsh-external-agents.tgz',
   },
 ] as const
 
@@ -152,7 +143,7 @@ export interface PluginUpdatesOverview {
   readonly checkedAtMs?: number
   readonly inFlightTurns: number
   readonly activeExternalAgents: number
-  /** True when `dsh-lark-bridge` self-updates preserve live agents and reattach seamlessly without draining. */
+  /** True when WorkMate self-updates preserve live agents and reattach seamlessly without draining. */
   readonly bridgeSeamlessReload: boolean
   readonly updatableCount: number
   readonly plugins: readonly ManagedPluginStatus[]
@@ -249,11 +240,11 @@ interface HostClientModulesLike {
 }
 
 /**
- * Hold intermediate client-module removal broadcasts while self-updating `dsh-lark-bridge`.
+ * Hold intermediate client-module removal broadcasts while self-updating WorkMate.
  * Without this guard, `removeBundle` emits a graph frame deleting the UI bundle, immediately
- * unmounting the Lark Bridge panel & sidebar icon for 8-15 seconds until `installBundle` finishes.
+ * unmounting the WorkMate panel & sidebar icon for 8-15 seconds until `installBundle` finishes.
  * Holding only deletion (while still allowing the newly installed source to publish) makes the
- * browser receive ONE atomic `graph` update with a changed `rev`, triggering DSH `entries.replace()`
+ * browser receive ONE atomic `graph` update with a changed `rev`, triggering `entries.replace()`
  * which prefetches the new `client.js` before swapping in ~15ms.
  */
 export function holdClientModulesDuringSwap(
@@ -324,8 +315,8 @@ export function holdClientModulesDuringSwap(
   }
 }
 
-const GLOBAL_UPDATE_KEY = Symbol.for('dsh-lark-bridge.plugin-update-state')
-const GLOBAL_RELOCATOR_KEY = Symbol.for('dsh-lark-bridge.esm-relocator')
+const GLOBAL_UPDATE_KEY = Symbol.for('workmate.plugin-update-state')
+const GLOBAL_RELOCATOR_KEY = Symbol.for('workmate.esm-relocator')
 const UPDATE_STATUS_FILENAME = 'plugin-update-status.json'
 const CHECK_CACHE_TTL_MS = 15 * 60_000
 const RELEASE_FETCH_TIMEOUT_MS = 12_000
@@ -478,7 +469,7 @@ function detectRunningBridgeVersion(): string | undefined {
       try {
         const pkg = JSON.parse(readFileSync(candidate, 'utf8')) as { name?: string; version?: string }
         if (
-          (pkg.name === '@harryzhz/dsh-lark-bridge' || pkg.name === '@dsh-lark/dsh-lark-bridge') &&
+          pkg.name === '@harryzhz/workmate' &&
           typeof pkg.version === 'string' &&
           pkg.version.trim()
         ) {
@@ -802,7 +793,7 @@ function readPersistedOperation(filePath: string): PluginUpdateOperation | undef
 }
 
 function resolveLoopbackMirrorBase(): string | undefined {
-  const raw = process.env.DSH_LARK_PLUGIN_TEST_MIRROR_URL?.trim()
+  const raw = process.env.WORKMATE_PLUGIN_TEST_MIRROR_URL?.trim()
   if (!raw || !LOOPBACK_MIRROR_RE.test(raw)) return undefined
   return raw.replace(/\/+$/, '')
 }
@@ -962,7 +953,7 @@ export class PluginUpdateService {
         }
       }
       if (!matchedName) {
-        if (spec.id === 'bridge' && this.runningBridgeVersion) {
+        if (spec.id === 'workmate' && this.runningBridgeVersion) {
           map.set(spec.id, {
             installedPackageName: spec.packageName,
             installedVersion: this.runningBridgeVersion,
@@ -1046,7 +1037,7 @@ export class PluginUpdateService {
       : `https://api.github.com/repos/${spec.githubRepo}/releases/latest`
     const headers: Record<string, string> = {
       accept: 'application/vnd.github+json',
-      'user-agent': 'dsh-lark-bridge-updater',
+      'user-agent': 'workmate-updater',
     }
     if (!normalizedReq && cached?.etag) {
       headers['if-none-match'] = cached.etag
@@ -1131,7 +1122,7 @@ export class PluginUpdateService {
       const res = await this.fetchImpl(latestUrl, {
         method: 'HEAD',
         redirect: 'manual',
-        headers: { 'user-agent': 'dsh-lark-bridge-updater' },
+        headers: { 'user-agent': 'workmate-updater' },
         signal: AbortSignal.timeout(RELEASE_FETCH_TIMEOUT_MS),
       })
       if (res.status !== 301 && res.status !== 302) {
@@ -1160,7 +1151,7 @@ export class PluginUpdateService {
       const head = await this.fetchImpl(tarballUrl, {
         method: 'HEAD',
         redirect: 'manual',
-        headers: { 'user-agent': 'dsh-lark-bridge-updater' },
+        headers: { 'user-agent': 'workmate-updater' },
         signal: AbortSignal.timeout(RELEASE_FETCH_TIMEOUT_MS),
       })
       if (head.status === 200 || head.status === 301 || head.status === 302) {
@@ -1222,7 +1213,7 @@ export class PluginUpdateService {
     if (!expectedSha256 && release.checksumUrl) {
       try {
         const sumRes = await this.fetchImpl(release.checksumUrl, {
-          headers: { 'user-agent': 'dsh-lark-bridge-updater' },
+          headers: { 'user-agent': 'workmate-updater' },
           signal: AbortSignal.timeout(RELEASE_FETCH_TIMEOUT_MS),
         })
         if (sumRes.ok) {
@@ -1235,7 +1226,7 @@ export class PluginUpdateService {
     }
 
     const res = await this.fetchImpl(release.tarballUrl, {
-      headers: { 'user-agent': 'dsh-lark-bridge-updater' },
+      headers: { 'user-agent': 'workmate-updater' },
       signal: AbortSignal.timeout(TARBALL_VERIFY_TIMEOUT_MS),
     })
     if (!res.ok) {
@@ -1314,7 +1305,7 @@ export class PluginUpdateService {
     if (managedChecksum) {
       try {
         const sumRes = await this.fetchImpl(managedChecksum.checksumUrl, {
-          headers: { 'user-agent': 'dsh-lark-bridge-updater' },
+          headers: { 'user-agent': 'workmate-updater' },
           signal: AbortSignal.timeout(RELEASE_FETCH_TIMEOUT_MS),
         })
         if (sumRes.ok) {
@@ -1327,7 +1318,7 @@ export class PluginUpdateService {
     }
 
     const res = await this.fetchImpl(tarballUrl, {
-      headers: { 'user-agent': 'dsh-lark-bridge-updater' },
+      headers: { 'user-agent': 'workmate-updater' },
       signal: AbortSignal.timeout(TARBALL_VERIFY_TIMEOUT_MS),
     })
     if (!res.ok) return undefined
@@ -1440,9 +1431,9 @@ export class PluginUpdateService {
     const pluginManagerAvailable = Boolean(pm)
     const hotReloadSupported = hmrAvailable && pluginManagerAvailable
     const hotReloadUnavailableReason = !pluginManagerAvailable
-      ? '当前 DSH 运行环境未提供 pluginManager 服务'
+      ? '当前运行环境未提供 pluginManager 服务'
       : !hmrAvailable
-        ? '当前 DSH Profile 未启用 HMR（请确认 cordis.patch.yml 未禁用 hmr），无法免重启热更新'
+        ? '当前 Profile 未启用 HMR（请确认 cordis.patch.yml 未禁用 hmr），无法免重启热更新'
         : undefined
 
     const installedMap = await this.resolveInstalledPackages()
@@ -1480,7 +1471,7 @@ export class PluginUpdateService {
         }
 
         const installedVersion = installedPkg?.installedVersion
-        const runningVersion = spec.id === 'bridge' ? this.runningBridgeVersion : installedVersion
+        const runningVersion = spec.id === 'workmate' ? this.runningBridgeVersion : installedVersion
         const updateAvailable = Boolean(
           installedPkg?.installed &&
             latest &&
@@ -1595,15 +1586,15 @@ export class PluginUpdateService {
 
     try {
       if (!pm) {
-        throw new Error('当前 DSH 运行环境未提供 pluginManager 服务，无法执行在线更新')
+        throw new Error('当前运行环境未提供 pluginManager 服务，无法执行在线更新')
       }
       if (!hmr && !options.allowRestartRequired) {
-        throw new Error('当前 DSH Profile 未启用 HMR，无法免重启热更新（请先移除 cordis.patch.yml 中的 hmr 禁用配置并重启一次）')
+        throw new Error('当前 Profile 未启用 HMR，无法免重启热更新（请先移除 cordis.patch.yml 中的 hmr 禁用配置并重启一次）')
       }
 
       targetSelector = options.target ?? 'all'
-      if (options.version && targetSelector === 'all') {
-        throw new Error('指定 --version 时必须明确选择单个插件（bridge 或 external-agents）')
+      if (options.version && targetSelector === 'all' && this.plugins.length > 1) {
+        throw new Error('指定 --version 时必须明确选择单个更新目标')
       }
 
       const installedMap = await this.resolveInstalledPackages()
@@ -1660,10 +1651,9 @@ export class PluginUpdateService {
         throw new Error('所有目标插件均已是最新版本，无需更新')
       }
 
-      // Always update external-agents before self-updating bridge so the coordinator stays alive as long as possible.
       planned.sort((a, b) => {
-        if (a.spec.id === 'bridge' && b.spec.id !== 'bridge') return 1
-        if (a.spec.id !== 'bridge' && b.spec.id === 'bridge') return -1
+        if (a.spec.id === 'workmate' && b.spec.id !== 'workmate') return 1
+        if (a.spec.id !== 'workmate' && b.spec.id === 'workmate') return -1
         return 0
       })
 
@@ -1773,11 +1763,10 @@ export class PluginUpdateService {
           }
         }
 
-        // Stage 2: Drain only when updating `external-agents` while external agent sessions are active.
-        // Self-updating `dsh-lark-bridge` preserves live host agents and reattaches to their event
-        // streams after HMR reload without blocking on in-flight Feishu turns.
-        const includesBridge = planned.some((p) => p.spec.id === 'bridge')
-        const includesExternal = planned.some((p) => p.spec.id === 'external-agents')
+        // Stage 2: Self-updating WorkMate preserves live host & external agents and reattaches
+        // to their event streams after HMR reload without blocking on in-flight Feishu turns.
+        const includesBridge = planned.some((p) => p.spec.id === 'workmate')
+        const includesExternal = false
         const lcStatus = lifecycle.getLifecycleStatus()
         const activeExternalCount = includesExternal
           ? (lifecycle.countActiveExternalAgents?.() ?? 0)
@@ -1860,7 +1849,7 @@ export class PluginUpdateService {
           const target = planned[i]!
           updateItem(i, { status: 'running' })
           const preserveSuffix =
-            target.spec.id === 'bridge' && preservedTurns > 0
+            target.spec.id === 'workmate' && preservedTurns > 0
               ? `（后台保持 ${preservedTurns} 个在途会话运行，重载后自动续传）`
               : ''
           updateOp({
@@ -1890,7 +1879,7 @@ export class PluginUpdateService {
           // 1) Signal `LarkBridgeManager.stop()` to preserve live host agents for seamless reattach.
           // 2) Hold intermediate client-module deletion broadcasts so the browser keeps the UI &
           //    sidebar mounted during pnpm swap and transitions atomically via `entries.replace()`.
-          if (target.spec.id === 'bridge') {
+          if (target.spec.id === 'workmate') {
             lifecycle.prepareHotReloadSwap?.(operationId)
             markedHotReloadSwap = true
             releaseClientModulesHold = holdClientModulesDuringSwap(rootCtx, [
@@ -1955,7 +1944,7 @@ export class PluginUpdateService {
                     enableRes.application !== 'failed' &&
                     enableRes.application !== 'cancelled',
                 )
-                if (target.spec.id === 'bridge' && enableRes?.application === 'applied') {
+                if (target.spec.id === 'workmate' && enableRes?.application === 'applied') {
                   bridgeHotReloaded = true
                 }
               }
@@ -1985,7 +1974,7 @@ export class PluginUpdateService {
                     reinstallRes.application !== 'failed' &&
                     reinstallRes.application !== 'cancelled',
                 )
-                if (target.spec.id === 'bridge' && reinstallRes?.application === 'applied') {
+                if (target.spec.id === 'workmate' && reinstallRes?.application === 'applied') {
                   bridgeHotReloaded = true
                 }
               }
@@ -2093,7 +2082,7 @@ export class PluginUpdateService {
                   restoreRes.application !== 'failed' &&
                   restoreRes.application !== 'cancelled',
               )
-              if (target.spec.id === 'bridge' && restoreRes?.application === 'applied') {
+              if (target.spec.id === 'workmate' && restoreRes?.application === 'applied') {
                 bridgeHotReloaded = true
               }
             }
@@ -2121,10 +2110,10 @@ export class PluginUpdateService {
 
           const hotReloaded = installRes.application === 'applied'
           const restartRequired = installRes.application === 'restart-required'
-          if (target.spec.id === 'bridge' && hotReloaded) {
+          if (target.spec.id === 'workmate' && hotReloaded) {
             bridgeHotReloaded = true
           }
-          if (target.spec.id === 'bridge' && markedHotReloadSwap && !hotReloaded) {
+          if (target.spec.id === 'workmate' && markedHotReloadSwap && !hotReloaded) {
             lifecycle.finishHotReloadSwap?.(operationId, { disposeDetached: false })
             markedHotReloadSwap = false
           }
@@ -2149,7 +2138,7 @@ export class PluginUpdateService {
           hotReloaded: allHotReloaded && !anyRestartRequired,
           restartRequired: anyRestartRequired,
           message: anyRestartRequired
-            ? `已安装 ${summary}，但当前环境需要重启 DSH Web 后生效`
+            ? `已安装 ${summary}，但当前环境需要重启 WorkMate 后生效`
             : includesBridge && preservedTurns > 0
               ? `已无损热更新至 ${summary}（已自动续接 ${preservedTurns} 个后台运行中的会话）`
               : `已免重启热更新至 ${summary}`,

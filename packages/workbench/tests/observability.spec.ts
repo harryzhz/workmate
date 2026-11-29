@@ -440,7 +440,7 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     // Default window is 24h when omitted
     const defaultWindowRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
       method: 'GET',
-      path: '/api/lark-bridge/observability',
+      path: '/api/workmate/observability',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -449,7 +449,7 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     const obsRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
       method: 'GET',
-      path: '/api/lark-bridge/observability?window=24h',
+      path: '/api/workmate/observability?window=24h',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -486,7 +486,7 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     const cliCheckpointRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
       method: 'POST',
-      path: '/api/lark-bridge/observability/checkpoint',
+      path: '/api/workmate/observability/checkpoint',
       isCliAuthenticated: true,
       principalKind: 'owner',
     })
@@ -494,7 +494,7 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     const ownerCheckpointRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
       method: 'POST',
-      path: '/api/lark-bridge/observability/checkpoint',
+      path: '/api/workmate/observability/checkpoint',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -1187,7 +1187,7 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     }
     const filteredRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
       method: 'GET',
-      path: `/api/lark-bridge/observability?window=24h&senderId=${encodeURIComponent('on_alex_union')}`,
+      path: `/api/workmate/observability?window=24h&senderId=${encodeURIComponent('on_alex_union')}`,
       isCliAuthenticated: false,
       principalKind: 'owner',
     })

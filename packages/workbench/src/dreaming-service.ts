@@ -1179,7 +1179,7 @@ export class DreamingService {
         openLoopsAudited,
       }
 
-      this.host.ctx.logger.error(`[lark-bridge] dreaming failed for "${bot.name}": ${msg}`)
+      this.host.ctx.logger.error(`[workmate] dreaming failed for "${bot.name}": ${msg}`)
       if (createdMainSession) {
         await this.host.workspaces.archiveSession(mainSessionId).catch(() => {})
         this.host.store.markSessionArchived?.(mainSessionId)

@@ -21,6 +21,7 @@ import { ConfigRepo } from './storage/config-repo.js'
 import {
   BridgeDatabase,
   DB_FILENAME,
+  ensureWorkmateDbFilename,
   type DatabasePerfSnapshot,
   type IntegrityCheckResult,
   type StorageStats,
@@ -77,6 +78,7 @@ export class LarkBridgeStore {
     private readonly dataDir: string,
     maxAuditEvents = 2000,
   ) {
+    ensureWorkmateDbFilename(dataDir)
     this.lastMigrationReport = migrateLegacyJsonToSqlite(dataDir, {
       onWarn: (msg) => console.warn(msg),
     })

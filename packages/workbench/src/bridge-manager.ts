@@ -199,7 +199,7 @@ export class LarkBridgeManager {
         if (this.phase === 'draining' || this.disposed) return
         void this.inbound.recoverStalePendingTurns(botId).catch((err) => {
           this.ctx.logger.warn(
-            `[lark-bridge] bot "${botId}" pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
+            `[workmate] bot "${botId}" pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
           )
         })
       },
@@ -473,7 +473,7 @@ export class LarkBridgeManager {
     })
     if (lockStatus.recoveredStaleLock) {
       this.ctx.logger.warn(
-        `[lark-bridge] recovered stale instance lock from PID=${lockStatus.recoveredStaleLock.pid} (${lockStatus.recoveredStaleLock.host})`,
+        `[workmate] recovered stale instance lock from PID=${lockStatus.recoveredStaleLock.pid} (${lockStatus.recoveredStaleLock.host})`,
       )
     }
   }
@@ -500,7 +500,7 @@ export class LarkBridgeManager {
     this.dreaming.start(this.config.idleSweepIntervalMs > 0 ? 60_000 : 0)
     await this.reminders.recoverStaleRunningReminders().catch((err) => {
       this.ctx.logger.warn(
-        `[lark-bridge] stale reminder recovery warning: ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] stale reminder recovery warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
     this.disposers.push(this.titleGuard.install())
@@ -514,7 +514,7 @@ export class LarkBridgeManager {
 
     await this.inbound.recoverStalePendingTurns().catch((err) => {
       this.ctx.logger.warn(
-        `[lark-bridge] stale pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] stale pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
     clearBridgeHotReloadSwap(this.config.dataDir)
@@ -523,12 +523,12 @@ export class LarkBridgeManager {
     void this.schedules.refreshScheduleContextCache()
     void this.backfillExternalSessionLinks().catch((err) => {
       this.ctx.logger.warn(
-        `[lark-bridge] external session link backfill warning: ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] external session link backfill warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
     void this.titleGuard.reconcileHistoricalSessions().catch((err) => {
       this.ctx.logger.warn(
-        `[lark-bridge] historical session reconciliation warning: ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] historical session reconciliation warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
 
@@ -540,7 +540,7 @@ export class LarkBridgeManager {
             .then(() =>
               this.workspaces.reconcileBindings().catch((err) => {
                 this.ctx.logger.warn(
-                  `[lark-bridge] periodic workspace reconciliation warning: ${err instanceof Error ? err.message : String(err)}`,
+                  `[workmate] periodic workspace reconciliation warning: ${err instanceof Error ? err.message : String(err)}`,
                 )
               }),
             )
@@ -666,7 +666,7 @@ export class LarkBridgeManager {
     const preserveLiveAgents = isBridgeHotReloadSwapping(this.config.dataDir)
     // 1. Snapshot recoverable in-flight turns to SQLite BEFORE aborting handles so
     //    no turn is prematurely failed or stripped of its Feishu reaction. During a
-    //    `dsh-lark-bridge` hot-reload swap, active host agents are kept alive for
+    //    `workmate` hot-reload swap, active host agents are kept alive for
     //    seamless event-stream reattachment by the reloaded instance.
     await this.inbound.suspendActiveTurnsForShutdown({ preserveLiveAgents })
     // Mark background proactive services as stopping BEFORE aborting `shutdownController`
@@ -891,13 +891,13 @@ export class LarkBridgeManager {
       this.lastWalCheckpointAtMs = now
       if (result.truncated && result.beforeWalBytes > result.afterWalBytes) {
         this.ctx.logger.info(
-          `[lark-bridge] periodic WAL checkpoint truncated ${Math.round(result.beforeWalBytes / 1024)} KB -> ${Math.round(result.afterWalBytes / 1024)} KB`,
+          `[workmate] periodic WAL checkpoint truncated ${Math.round(result.beforeWalBytes / 1024)} KB -> ${Math.round(result.afterWalBytes / 1024)} KB`,
         )
       }
       return true
     } catch (err) {
       this.ctx.logger.warn(
-        `[lark-bridge] periodic WAL checkpoint warning: ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] periodic WAL checkpoint warning: ${err instanceof Error ? err.message : String(err)}`,
       )
       return false
     }
@@ -934,7 +934,7 @@ export class LarkBridgeManager {
     if (this.config.enableInstanceLock !== false && !this.instanceLock.status().held) {
       return
     }
-    // Prefer the live local listener origin so local `lark-bridge` CLI calls talk
+    // Prefer the live local listener origin so local `workmate` CLI calls talk
     // directly to this process without detouring through an external reverse proxy.
     const targetBase = this.liveWebOrigin || this.config.publicBaseUrl.trim()
     if (targetBase) {

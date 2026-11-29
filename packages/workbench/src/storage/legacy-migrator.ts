@@ -965,7 +965,7 @@ function cleanupStaleMigratingFiles(dataDir: string): void {
 }
 
 /**
- * Zero-touch atomic migration executed on store initialization or via `lark-bridge db migrate`.
+ * Zero-touch atomic migration executed on store initialization or via `workmate db migrate`.
  * Guarantees: backup -> temp DB single-tx import -> 16-table verification -> atomic rename -> archive legacy JSON.
  */
 export function migrateLegacyJsonToSqlite(
@@ -1038,7 +1038,7 @@ export function migrateLegacyJsonToSqlite(
       // Best-effort backup.
     }
     options.onWarn?.(
-      `[lark-bridge] Failed to parse legacy state JSON (${msg}); backed up unreadable file to ${corruptBackup} and initialized empty SQLite database`,
+      `[workmate] Failed to parse legacy state JSON (${msg}); backed up unreadable file to ${corruptBackup} and initialized empty SQLite database`,
     )
     return undefined
   }
@@ -1066,7 +1066,7 @@ export function migrateLegacyJsonToSqlite(
   // Step 1: Full pre-migration backup of original JSON bytes.
   const backupDir = join(dataDir, 'backups')
   mkdirSync(backupDir, { recursive: true, mode: 0o700 })
-  const backupPath = join(backupDir, `lark-bridge-state.pre-sqlite-${ts}.json`)
+  const backupPath = join(backupDir, `state.pre-sqlite-${ts}.json`)
   writeFileSync(backupPath, rawBuf, { mode: 0o600 })
   tightenFileMode(backupPath, 0o600)
 
@@ -1106,7 +1106,7 @@ export function migrateLegacyJsonToSqlite(
 
   // Step 5: If force-overwriting an existing DB, preserve a safety backup first.
   if (existsSync(dbPath) && options.force) {
-    const prevDbBackup = join(backupDir, `lark-bridge.pre-force-migrate-${ts}.db`)
+    const prevDbBackup = join(backupDir, `workmate.pre-force-migrate-${ts}.db`)
     try {
       const prev = new BridgeDatabase(dbPath, { readOnly: true })
       try {
@@ -1318,7 +1318,7 @@ export function rollbackDbFromJson(
 
   let previousDbBackupPath: string | undefined
   if (existsSync(dbPath)) {
-    previousDbBackupPath = join(backupDir, `lark-bridge.db.rollback-${ts}.bak`)
+    previousDbBackupPath = join(backupDir, `workmate.db.rollback-${ts}.bak`)
     try {
       const existing = new BridgeDatabase(dbPath, { readOnly: true })
       try {

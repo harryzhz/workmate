@@ -9,9 +9,35 @@ import {
   type SqlMigration,
 } from './migrations/index.js'
 
-export const DB_FILENAME = 'lark-bridge.db'
-export const LEGACY_STATE_FILENAME = 'lark-bridge-state.json'
+export const DB_FILENAME = 'workmate.db'
+export const LEGACY_STATE_FILENAME = 'state.json'
 export const CONFIG_SNAPSHOT_FILENAME = 'config.snapshot.json'
+
+/**
+ * Seamlessly rename pre-migration SQLite DB files (plus WAL/SHM sidecars) to `workmate.db`
+ * when opening an existing data directory that has not yet been renamed.
+ */
+export function ensureWorkmateDbFilename(dataDir: string): string {
+  const targetDb = `${dataDir}/${DB_FILENAME}`
+  if (existsSync(targetDb)) return targetDb
+  for (const legacyName of ['lark-bridge.db', 'bridge.db']) {
+    const legacyDb = `${dataDir}/${legacyName}`
+    if (!existsSync(legacyDb)) continue
+    try {
+      renameSync(legacyDb, targetDb)
+      for (const suffix of ['-wal', '-shm']) {
+        const legacySidecar = `${legacyDb}${suffix}`
+        if (existsSync(legacySidecar)) {
+          renameSync(legacySidecar, `${targetDb}${suffix}`)
+        }
+      }
+      return targetDb
+    } catch {
+      // Fall back to opening the target path below.
+    }
+  }
+  return targetDb
+}
 
 export interface AppliedMigrationRecord {
   readonly version: number
@@ -129,7 +155,7 @@ export function assertNodeSqliteSupported(): void {
   if (typeof DatabaseSync !== 'function') {
     throw new Error(
       `node:sqlite (DatabaseSync) is unavailable on Node ${process.version}. ` +
-        'dsh-lark-bridge requires Node.js >= 22.13.0 or Electron with built-in node:sqlite.',
+        'WorkMate requires Node.js >= 22.13.0 or Electron with built-in node:sqlite.',
     )
   }
 }

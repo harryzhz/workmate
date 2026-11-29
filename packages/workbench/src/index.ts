@@ -71,16 +71,16 @@ export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<
         store.close()
       }
     },
-    'dsh-lark-bridge.lifecycle',
+    'workmate.lifecycle',
   )
 
   // Acquire the per-dataDir instance lock BEFORE mounting HTTP/RPC routes or writing
   // `cli-endpoint.json` so a conflicting secondary process (e.g. Desktop + Web sharing
-  // the same `DSH_HOME`) never overwrites the live instance's CLI endpoint metadata.
+  // the same `WORKMATE_HOME`) never overwrites the live instance's CLI endpoint metadata.
   await manager.acquireInstanceLock()
 
-  // 1. Register carrier-independent `/api/lark-bridge-rpc` exact Fetch route on DSH Connection
-  //    so both DSH Web and DSH Electron Desktop UI (`file://` + `__DSH_TRANSPORT__`) communicate
+  // 1. Register carrier-independent `/api/workmate-rpc` exact Fetch route on Connection
+  //    so both Web and Electron Desktop UI (`file://` + `__DSH_TRANSPORT__`) communicate
   //    through the authenticated owner channel without CORS or origin issues.
   ctx.inject(['connection'], (connCtx) => {
     const fetchRegistry = connCtx.connection?.fetch
@@ -94,12 +94,12 @@ export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<
           requestBody: 'buffered',
           fetch: rpcFetch,
         }),
-      'dsh-lark-bridge.connection-rpc',
+      'workmate.connection-rpc',
     )
   })
 
-  // 2. Register `/api/lark-bridge` HTTP route for `lark-bridge` CLI (Bearer token), loopback
-  //    Desktop session handoff (`/api/lark-bridge/open`), and sync the live listener origin
+  // 2. Register `/api/workmate` HTTP route for `workmate` CLI (Bearer token), loopback
+  //    Desktop session handoff (`/api/workmate/open`), and sync the live listener origin
   //    (including Desktop's OS-assigned port) into `cli-endpoint.json`.
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     const mountHttpSurface = (routeCtx: typeof webCtx): void => {
@@ -133,13 +133,13 @@ export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<
       // fail-closed credential verification (`cliAuth` / `operatorAuth` / `connection.admit`) to the plugin.
       const route = {
         kind: 'prefix',
-        path: '/api/lark-bridge',
+        path: '/api/workmate',
         auth: 'anonymous',
         handler,
       } as WebRoute
       routeCtx.effect(
         () => routeCtx.webServer.register(route),
-        'dsh-lark-bridge.http-api',
+        'workmate.http-api',
       )
     }
 

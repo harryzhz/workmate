@@ -185,7 +185,7 @@ export class TriageSessionRecorder {
       return sessionId
     } catch (err) {
       this.ctx.logger.warn(
-        `[lark-bridge] failed to persist triage session for bot "${input.bot.id}": ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] failed to persist triage session for bot "${input.bot.id}": ${err instanceof Error ? err.message : String(err)}`,
       )
       return undefined
     }

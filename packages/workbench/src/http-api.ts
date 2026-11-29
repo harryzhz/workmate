@@ -23,12 +23,14 @@ export interface ConnectionAdmitter extends LoopbackConnectionAuth {
 }
 
 /** Shared `/api` exact Fetch route used by Web and Desktop UI clients via `ctx.connection.rpc`. */
-export const LARK_BRIDGE_RPC_ENDPOINT = 'lark-bridge-rpc'
-export const LARK_BRIDGE_RPC_PATH = `/api/${LARK_BRIDGE_RPC_ENDPOINT}`
+export const WORKMATE_RPC_ENDPOINT = 'workmate-rpc'
+export const WORKMATE_RPC_PATH = `/api/${WORKMATE_RPC_ENDPOINT}`
+export const LARK_BRIDGE_RPC_ENDPOINT = WORKMATE_RPC_ENDPOINT
+export const LARK_BRIDGE_RPC_PATH = WORKMATE_RPC_PATH
 
 export interface LarkApiRequest {
   readonly method: string
-  /** Route relative to `/api/lark-bridge`, e.g. `/bots` or `/events?limit=120`. */
+  /** Route relative to `/api/workmate`, e.g. `/bots` or `/events?limit=120`. */
   readonly path: string
   readonly body?: unknown
   readonly externalSessionId?: string
@@ -83,9 +85,9 @@ function isSameOriginMutationAllowed(req: IncomingMessage, isCliAuth: boolean): 
 }
 
 /**
- * Transport-agnostic Lark Bridge API dispatcher shared by:
- * 1) `ctx.connection.fetch.register('/api/lark-bridge-rpc')` (Web & Electron Desktop UI)
- * 2) `ctx.webServer.register('/api/lark-bridge')` (`lark-bridge` CLI Bearer auth & direct HTTP)
+ * Transport-agnostic WorkMate API dispatcher shared by:
+ * 1) `ctx.connection.fetch.register('/api/workmate-rpc')` (Web & Electron Desktop UI)
+ * 2) `ctx.webServer.register('/api/workmate')` (`workmate` CLI Bearer auth & direct HTTP)
  *
  * Every registered route declares a mandatory fail-closed `RouteAuthPolicy` in `routes/*`.
  */
@@ -101,7 +103,7 @@ export async function dispatchLarkApiRequest(
   try {
     const rawPath = request.path.startsWith('/') ? request.path : `/${request.path}`
     const url = new URL(rawPath, 'http://127.0.0.1')
-    const pathname = url.pathname.replace(/^\/api\/lark-bridge\/?/, '').replace(/^\/+/, '')
+    const pathname = url.pathname.replace(/^\/api\/workmate\/?/, '').replace(/^\/+/, '')
     const segments = pathname ? pathname.split('/').map(decodeURIComponent) : []
     routeLabel = normalizeApiRouteLabel(method, segments)
 
@@ -165,8 +167,8 @@ async function handlePublicNavigationEndpoint(
 
 /**
  * Pre-authorization `webserver/request` waterfall handler for DSH 0.2.3-alpha.2+.
- * Handles `GET`/`HEAD` top-level browser navigations to `/api/lark-bridge/open`
- * and `/api/lark-bridge/console-login` before outer `webserver/authorize` rejects
+ * Handles `GET`/`HEAD` top-level browser navigations to `/api/workmate/open`
+ * and `/api/workmate/console-login` before outer `webserver/authorize` rejects
  * `Sec-Fetch-Site: cross-site` clicks coming from Feishu Web. Both endpoints
  * enforce their own strict Host allowlist, top-level document checks, and HMAC
  * ticket verification; all `POST` and API requests continue through `next()`.
@@ -342,8 +344,8 @@ export function createLarkConnectionRpcHandler(
           result: {
             ok: false,
             error: {
-              code: 'lark-bridge/bad-request',
-              message: 'invalid lark-bridge RPC request envelope',
+              code: 'workmate/bad-request',
+              message: 'invalid workmate RPC request envelope',
               details: {},
             },
           },
@@ -377,7 +379,7 @@ export function createLarkConnectionRpcHandler(
           result: {
             ok: false,
             error: {
-              code: 'lark-bridge/error',
+              code: 'workmate/error',
               message: errorMessage,
               details: { status: dispatched.status },
             },

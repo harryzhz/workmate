@@ -91,6 +91,21 @@ interface MountedProfilePreset {
   unregisterPreset?: () => Promise<void>
 }
 
+const WORKMATE_HANDOFF_SYMBOL = Symbol.for('workmate.hot-reload-handoff')
+
+function isWorkmateHotReloadSwapping(): boolean {
+  const g = globalThis as Record<PropertyKey, unknown>
+  const state = g[WORKMATE_HANDOFF_SYMBOL] as
+    | { readonly activeSwaps?: ReadonlyMap<string, { readonly expiresAtMs: number }> }
+    | undefined
+  if (!state?.activeSwaps || state.activeSwaps.size === 0) return false
+  const now = Date.now()
+  for (const marker of state.activeSwaps.values()) {
+    if (marker && now < marker.expiresAtMs) return true
+  }
+  return false
+}
+
 export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise<void> {
   const registry = createExternalRuntimeRegistry(config.runtimes, {
     ...(config.dataDir?.trim() ? { dataDir: config.dataDir.trim() } : {}),
@@ -108,13 +123,23 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
         // Ignore factory unregister errors during unload.
       }
       unregisterFactory = undefined
+      const preserveRunning = isWorkmateHotReloadSwapping()
+      let deferredCleanups: readonly Promise<void>[] = []
       try {
-        await activeRouter?.dispose()
+        const disposeRes = await activeRouter?.dispose({ preserveRunning })
+        deferredCleanups = disposeRes?.deferredCleanups ?? []
       } finally {
-        await registry.dispose()
+        if (deferredCleanups.length > 0) {
+          // Keep driver pools alive until preserved in-flight external turns finish, then clean up.
+          void Promise.allSettled(deferredCleanups).finally(() => {
+            void registry.dispose().catch(() => {})
+          })
+        } else {
+          await registry.dispose()
+        }
       }
     },
-    'dsh-external-agents.lifecycle',
+    'workmate-runtimes.lifecycle',
   )
   const captured = await mountWrappedAgentLoop(ctx, config.maxParallelToolCalls)
 
@@ -129,7 +154,7 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
     registry.attachCatalog(runtime.providerId, () => catalog.listCatalogEntries())
     ctx.effect(
       () => ctx.llm.registerAdapter([runtime.providerId], catalog),
-      `dsh-external-agents.catalog(${runtime.id})`,
+      `workmate-runtimes.catalog(${runtime.id})`,
     )
   }
 
@@ -179,7 +204,7 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
         })
       } catch (err) {
         ctx.logger.warn(
-          `[dsh-external-agents] failed to register dynamic preset "${presetId}": ${
+          `[workmate-runtimes] failed to register dynamic preset "${presetId}": ${
             err instanceof Error ? err.message : String(err)
           }`,
         )
@@ -201,7 +226,7 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
         await unmountOneProfilePreset(id)
       }
     },
-    'dsh-external-agents.dynamic-profile-presets',
+    'workmate-runtimes.dynamic-profile-presets',
   )
 
   await registry.syncAllExposedPresets()
@@ -215,7 +240,7 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
       liveAgentPresets = svc
       void registry.syncAllExposedPresets().catch((err) => {
         ctx.logger.warn(
-          `[dsh-external-agents] dynamic preset sync warning: ${
+          `[workmate-runtimes] dynamic preset sync warning: ${
             err instanceof Error ? err.message : String(err)
           }`,
         )

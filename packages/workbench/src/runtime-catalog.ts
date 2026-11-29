@@ -7,7 +7,7 @@ import { resolveHostAgentPresets } from './hot-reload-handoff.js'
 import { buildRuntimeConcurrencyKey } from './runtime-concurrency.js'
 
 /**
- * Session plugin record consumed by `dsh-external-agents` to bind a session
+ * Session plugin record consumed by `workmate-runtimes` to bind a session
  * to a specific launch profile (env/configFile/cliProfile/args/authMethodId).
  */
 export const EXTERNAL_LAUNCH_RECORD_TYPE = 'plugin:external-agent/launch' as const
@@ -28,7 +28,7 @@ declare module '@deepseek-ai/dsh-session/types' {
 
 /**
  * Consumer-side contract of the optional `externalRuntimes` service published by
- * `dsh-external-agents`. Declared here (not imported) so the bridge
+ * `workmate-runtimes`. Declared here (not imported) so the bridge
  * depends only on the shape it reads, never on any external runtime implementation.
  */
 export interface ExternalRuntimeSummary {
@@ -336,7 +336,7 @@ export class RuntimeCatalog {
     return await this.findFirstNativeModel(externalProviders)
   }
 
-  /** Exposed profile presets dynamically registered by `dsh-external-agents`. */
+  /** Exposed profile presets dynamically registered by `workmate-runtimes`. */
   listExposedPresets(): readonly ExposedExternalPresetSummary[] {
     const raw = this.directory()?.listExposedPresets?.() ?? []
     const out: ExposedExternalPresetSummary[] = []
@@ -378,7 +378,7 @@ export class RuntimeCatalog {
   async upsertProfile(input: RuntimeProfileInput): Promise<RuntimeProfileSummary> {
     const dir = this.directory()
     if (typeof dir?.upsertProfile !== 'function') {
-      throw new Error('当前宿主未启用外部 Agent 启动配置管理能力，请升级 dsh-external-agents 插件')
+      throw new Error('当前宿主未启用外部 Agent 启动配置管理能力，请升级 WorkMate')
     }
     return await dir.upsertProfile(input)
   }
@@ -386,7 +386,7 @@ export class RuntimeCatalog {
   async deleteProfile(runtimeId: string, profileId: string): Promise<boolean> {
     const dir = this.directory()
     if (typeof dir?.deleteProfile !== 'function') {
-      throw new Error('当前宿主未启用外部 Agent 启动配置管理能力，请升级 dsh-external-agents 插件')
+      throw new Error('当前宿主未启用外部 Agent 启动配置管理能力，请升级 WorkMate')
     }
     return await dir.deleteProfile(runtimeId, profileId)
   }
@@ -495,7 +495,7 @@ export class RuntimeCatalog {
 
   /**
    * Resolve `provider`, `model`, `reasoningEffort`, `runtimeProfileId`, and preset-plugin mounting for
-   * both external runtimes (`dsh-external-agents`) and built-in DSH native presets
+   * both external runtimes (`workmate-runtimes`) and built-in DSH native presets
    * (`standard`, `ptc`, `minimal`, `cordis`). Mirrors `@deepseek-ai/dsh-api-session-controller`
    * so native `AgentLoop` always receives valid `AgentOptions` and preset tools.
    */
@@ -831,7 +831,7 @@ export class RuntimeCatalog {
       return (await presets.remoteExportList()).presets
     } catch (err) {
       this.ctx.logger.warn(
-        `[lark-bridge] agent preset roster unavailable: ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] agent preset roster unavailable: ${err instanceof Error ? err.message : String(err)}`,
       )
       return []
     }

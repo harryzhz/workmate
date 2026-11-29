@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { type LoopbackConnectionAuth, renderSessionBounceHtml } from './session-handoff.js'
 
-export const LARK_CONSOLE_LOGIN_PATH = '/api/lark-bridge/console-login'
+export const LARK_CONSOLE_LOGIN_PATH = '/api/workmate/console-login'
 export const DEFAULT_CONSOLE_LOGIN_TTL_MS = 120_000
 
 const MAX_PENDING_TICKETS = 16
@@ -321,7 +321,7 @@ export function renderConsoleLoginDeniedHtml(message: string): string {
 }
 
 /**
- * Handles `/api/lark-bridge/console-login`:
+ * Handles `/api/workmate/console-login`:
  * - `GET` / `HEAD`: validates one-time ticket without consuming it and renders a
  *   same-origin confirmation form (immune to link-preview crawlers and prefetchers).
  *   Already-authenticated Owners skip straight to the console root.

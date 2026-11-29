@@ -246,7 +246,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     // Transport bound synchronously via `ctx.get('connection')` before `modelDirectories` runs
     const bots = await bridgeApi.bots()
     expect(bots).toEqual([{ id: 'bot-1', name: 'Bot 1' }])
-    expect(rpc.call).toHaveBeenCalledWith('/api', 'lark-bridge-rpc', { method: 'GET', path: '/bots' }, undefined)
+    expect(rpc.call).toHaveBeenCalledWith('/api', 'workmate-rpc', { method: 'GET', path: '/bots' }, undefined)
     expect(fetchSpy).not.toHaveBeenCalled()
 
     // Pending deep-link session consumed without undeclared `ctx.layout` / `ctx.uiWorkspace` access
@@ -407,7 +407,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
 
   it('activates cleanly in read-only guest viewer mode without registering bridge UI, mutating URL, or unarchiving', async () => {
     const win = installMockWindow(
-      'https://dsh.example.com/api/lark-bridge/open?session=sess-shared-1&ticket=tkt-demo',
+      'https://dsh.example.com/api/workmate/open?session=sess-shared-1&ticket=tkt-demo',
     )
     vi.stubGlobal('__DSH_LARK_VIEWER__', { sessionId: 'sess-shared-1', readOnly: true })
     vi.stubGlobal('__DSH_REMOTE_ACCESS__', { owner: false })

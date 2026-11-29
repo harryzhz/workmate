@@ -8,23 +8,23 @@ WorkMate 是运行在用户本地宿主机的独立数字伙伴工作台（基�
 
 - **零遥测与无第三方中转**：本产品不收集任何使用遥测数据，不向除用户主动连接的渠道开放平台官方接口（如 `open.feishu.cn`、`accounts.feishu.cn`、`ask.feishu.cn`）与用户自行配置的模型服务商之外的任何第三方服务器发送配置、消息或代码内容。
 - **本地存储与严格文件权限**：
-  - 全局状态与敏感凭据统一存储在 `$WORKMATE_HOME/workmate/`（默认 `~/.workmate/workmate/`），包括 `lark-bridge.db`（SQLite WAL 主库）、`config.snapshot.json`、`bridge.lock`、`operator-token`、`open-platform-session.json`、`user-oauth-tokens.json`、`cli-endpoint.json`，以及宿主根目录下 `.credentials.yaml`、`workmate-daemon.json`。
+  - 全局状态与敏感凭据统一存储在 `$WORKMATE_HOME/workmate/`（默认 `~/.workmate/workmate/`），包括 `workmate.db`（SQLite WAL 主库）、`config.snapshot.json`、`bridge.lock`、`operator-token`、`open-platform-session.json`、`user-oauth-tokens.json`、`cli-endpoint.json`，以及宿主根目录下 `.credentials.yaml`、`workmate-daemon.json`。
   - 数据目录以 `0o700` 创建，凭据与状态文件均以 `0o600` 权限原子写入（POSIX 平台）。
-  - 工作区级附件下载与临时文件隔离写入 `<workingDir>/.dsh-lark-bridge/`，主动代码修改隔离在 `<workingDir>/.worktrees/`，均自动加入目标仓库 `.gitignore`。
+  - 工作区级附件下载与临时文件隔离写入 `<workingDir>/.workmate/`，主动代码修改隔离在 `<workingDir>/.worktrees/`，均自动加入目标仓库 `.gitignore`。
 - **密钥隔离边界**：
   - 面向前端控制台返回的视图经 `toPublicBotView()` 脱敏，不回传 `larkAppSecret` 明文。
-  - 面向 Agent 会话注入的 `workmate` CLI 仅持有本地受限 Bearer Token（`timingSafeEqual` 校验），严禁访问 `/api/lark-bridge/auth/*`、`bots` 写接口、`/api/lark-bridge/lifecycle/drain|resume-intake` 运维排空接口及任何渠道应用密钥或用户 OAuth Token；运维排空接口严格限定 Owner 会话或独立 `0o600` `operator-token`。
+  - 面向 Agent 会话注入的 `workmate` CLI 仅持有本地受限 Bearer Token（`timingSafeEqual` 校验），严禁访问 `/api/workmate/auth/*`、`bots` 写接口、`/api/workmate/lifecycle/drain|resume-intake` 运维排空接口及任何渠道应用密钥或用户 OAuth Token；运维排空接口严格限定 Owner 会话或独立 `0o600` `operator-token`。
 - **鉴权与会话接管边界**：
-  - `/api/lark-bridge/*` 与 `/api/lark-bridge-rpc` 默认 fail-closed，必须通过宿主 `ctx.connection.admit(req)` 或本地 CLI Bearer Token 鉴权，写操作额外执行同源（Origin/Host）校验。
-  - 宿主机本地目录浏览接口（`/api/lark-bridge/fs/dirs`）、只读链接密钥重置接口（`/api/lark-bridge/viewer/rotate-secret`）与桌面端会话打开通道（`/api/lark-bridge/desktop/*`）严格限定为 Owner 会话访问。
-  - **纯 loopback（本机访问）**：`/api/lark-bridge/open` 使用进程级 32 字节随机密钥签发的 HMAC-SHA256 票据完成同源 Owner 跳转，绝不向群聊消息泄露主 `launchToken`。
-  - **非 loopback（局域网 / 服务器 / 反向代理）**：`/api/lark-bridge/open` 绝不签发 `launchToken`。已认证的 Owner 点击后直接跳转进入完整会话；未登录的群成员仅在持有对应会话的有效 HMAC 票据且开启「允许群成员只读查看」时，通过只读隔离策略进入单会话只读视图，管理员可随时在控制台一键重置签名密钥令历史链接立即失效。
+  - `/api/workmate/*` 与 `/api/workmate-rpc` 默认 fail-closed，必须通过宿主 `ctx.connection.admit(req)` 或本地 CLI Bearer Token 鉴权，写操作额外执行同源（Origin/Host）校验。
+  - 宿主机本地目录浏览接口（`/api/workmate/fs/dirs`）、只读链接密钥重置接口（`/api/workmate/viewer/rotate-secret`）与桌面端会话打开通道（`/api/workmate/desktop/*`）严格限定为 Owner 会话访问。
+  - **纯 loopback（本机访问）**：`/api/workmate/open` 使用进程级 32 字节随机密钥签发的 HMAC-SHA256 票据完成同源 Owner 跳转，绝不向群聊消息泄露主 `launchToken`。
+  - **非 loopback（局域网 / 服务器 / 反向代理）**：`/api/workmate/open` 绝不签发 `launchToken`。已认证的 Owner 点击后直接跳转进入完整会话；未登录的群成员仅在持有对应会话的有效 HMAC 票据且开启「允许群成员只读查看」时，通过只读隔离策略进入单会话只读视图，管理员可随时在控制台一键重置签名密钥令历史链接立即失效。
   - **群内指令与卡片按钮权限收紧**：群聊内禁止执行会修改全局/群运行时配置的 `/agent` 指令；群内提醒事项卡片的确认/取消按钮默认 fail-closed，仅允许数字伙伴配置的 `adminUsers` 点击。
   - **控制台一次性登录指令（`/console`）**：仅允许 `bot.adminUsers` 中的人类管理员触发，签发进程内存态 **2 分钟有效、单次使用** 的 256-bit 不透明登录码，群内触发时仅通过私聊发送给该管理员，`GET`/`HEAD` 仅渲染确认页而不消耗凭据，仅在同源 `POST` 确认时原子消费并换取 30 天 `SameSite=Strict` Owner Cookie。
 
 ### 部署建议
 
-- 如需在局域网或反向代理后暴露 WorkMate Web 服务，请配合 HTTPS 与可信反向代理鉴权，并避免将 `lark-bridge.db*`、`config.snapshot.json`、`bridge.lock`、`cli-endpoint.json`、`operator-token`、`workmate-daemon.json`、`.credentials.yaml`、`open-platform-session.json`、`user-oauth-tokens.json` 同步到云盘或纳入版本控制。
+- 如需在局域网或反向代理后暴露 WorkMate Web 服务，请配合 HTTPS 与可信反向代理鉴权，并避免将 `workmate.db*`、`config.snapshot.json`、`bridge.lock`、`cli-endpoint.json`、`operator-token`、`workmate-daemon.json`、`.credentials.yaml`、`open-platform-session.json`、`user-oauth-tokens.json` 同步到云盘或纳入版本控制。
 - 为飞书自建应用按最小必要范围配置可见成员与群权限；不再使用时可随时在「渠道认证」中撤销用户 OAuth 授权或登出开放平台会话。
 
 ## 2. 开源仓库防泄露规范（面向贡献者）

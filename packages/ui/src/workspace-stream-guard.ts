@@ -75,7 +75,7 @@ export interface WorkspaceStreamGuardOptions {
   readonly logger?: Pick<Console, 'warn' | 'info'>
 }
 
-const WORKSPACE_STREAM_TAKEN_OVER = Symbol.for('dsh-lark-ui.workspace-stream-recovered')
+const WORKSPACE_STREAM_TAKEN_OVER = Symbol.for('workmate-ui.workspace-stream-recovered')
 const DEFAULT_RETRY_BASE_MS = 500
 const DEFAULT_RETRY_MAX_MS = 8_000
 const DEFAULT_MAX_RETRIES_PER_GEN = 5
@@ -250,7 +250,7 @@ class WorkspaceStreamGuard {
       if (!this.warnedIncompatible) {
         this.warnedIncompatible = true
         this.logger.warn(
-          '[dsh-lark-ui] workspace stream entered error state, but host model lacks WorkspaceFollowSink methods; automatic recovery skipped',
+          '[workmate-ui] workspace stream entered error state, but host model lacks WorkspaceFollowSink methods; automatic recovery skipped',
         )
       }
       return false
@@ -258,7 +258,7 @@ class WorkspaceStreamGuard {
     this.takenOver = true
     this.markedModel[WORKSPACE_STREAM_TAKEN_OVER] = true
     this.logger.warn(
-      `[dsh-lark-ui] detected terminated DSH workspace stream (${wsSnap?.error?.code ?? 'error'}); activating generation-aware recovery`,
+      `[workmate-ui] detected terminated DSH workspace stream (${wsSnap?.error?.code ?? 'error'}); activating generation-aware recovery`,
     )
     return true
   }
@@ -275,7 +275,7 @@ class WorkspaceStreamGuard {
       if (this.disposed || signal.aborted) return
       if (outcome.nonRetryableCode) {
         this.logger.warn(
-          `[dsh-lark-ui] workspace stream recovery paused on non-retryable error (${outcome.nonRetryableCode}) until next connection generation`,
+          `[workmate-ui] workspace stream recovery paused on non-retryable error (${outcome.nonRetryableCode}) until next connection generation`,
         )
         return
       }
@@ -287,7 +287,7 @@ class WorkspaceStreamGuard {
       attempt += 1
       if (attempt > this.maxRetriesPerGeneration) {
         this.logger.warn(
-          `[dsh-lark-ui] workspace stream recovery exhausted ${this.maxRetriesPerGeneration} retries in generation #${generationId}; waiting for next connection generation`,
+          `[workmate-ui] workspace stream recovery exhausted ${this.maxRetriesPerGeneration} retries in generation #${generationId}; waiting for next connection generation`,
         )
         return
       }
@@ -366,6 +366,6 @@ export function installWorkspaceStreamGuard(
 
   const guard = new WorkspaceStreamGuard(generationSource, remoteWorkspace, rawList, options)
   const dispose = guard.start()
-  scope.effect?.(() => dispose, 'dsh-lark-ui.workspace-stream-guard')
+  scope.effect?.(() => dispose, 'workmate-ui.workspace-stream-guard')
   return dispose
 }

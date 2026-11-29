@@ -1582,7 +1582,7 @@ export class LarkPlatformManager {
       const botId = input.id?.trim() || slugifyBotId(name)
 
       const result = await registerApp({
-        source: 'dsh-lark-bridge',
+        source: 'workmate',
         onQRCodeReady: (info: { url: string }) => {
           this.updateJob(jobId, {
             status: 'waiting_scan',

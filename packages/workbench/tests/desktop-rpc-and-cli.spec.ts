@@ -149,13 +149,13 @@ describe('Desktop Connection RPC handler & cross-platform CLI support', () => {
     expect(existsSync(auth.endpointFile)).toBe(false)
 
     auth.updateBaseUrl('http://127.0.0.1:54321/')
-    expect(auth.apiBaseUrl).toBe('http://127.0.0.1:54321/api/lark-bridge')
+    expect(auth.apiBaseUrl).toBe('http://127.0.0.1:54321/api/workmate')
     const saved = JSON.parse(readFileSync(auth.endpointFile, 'utf8')) as {
       apiBaseUrl: string
       publicBaseUrl: string
       token: string
     }
-    expect(saved.apiBaseUrl).toBe('http://127.0.0.1:54321/api/lark-bridge')
+    expect(saved.apiBaseUrl).toBe('http://127.0.0.1:54321/api/workmate')
     expect(saved.publicBaseUrl).toBe('http://127.0.0.1:54321')
     expect(saved.token).toBe(auth.token)
 
@@ -163,7 +163,7 @@ describe('Desktop Connection RPC handler & cross-platform CLI support', () => {
     const reloaded = ensureCliAuthEndpoint(dir, '')
     expect(reloaded.token).toBe(auth.token)
     reloaded.updateBaseUrl('http://127.0.0.1:59999')
-    expect(reloaded.apiBaseUrl).toBe('http://127.0.0.1:59999/api/lark-bridge')
+    expect(reloaded.apiBaseUrl).toBe('http://127.0.0.1:59999/api/workmate')
 
     // Electron wrapper sets ELECTRON_RUN_AS_NODE=1 on both POSIX and Windows
     const macElectron = buildCliWrapperContent({
@@ -255,24 +255,24 @@ describe('Desktop Connection RPC handler & cross-platform CLI support', () => {
 
     // 3. resolveDataDir follows precedence: explicit flag > WORKMATE_ENDPOINT_FILE > WORKMATE_HOME/DSH_HOME.
     const prevWmEndpoint = process.env.WORKMATE_ENDPOINT_FILE
-    const prevEndpoint = process.env.LARK_BRIDGE_ENDPOINT_FILE
+    const prevEndpoint = process.env.WORKMATE_ENDPOINT_FILE
     const prevWmHome = process.env.WORKMATE_HOME
     const prevDshHome = process.env.DSH_HOME
     try {
       delete process.env.WORKMATE_ENDPOINT_FILE
       delete process.env.WORKMATE_HOME
       process.env.DSH_HOME = join(fakeHome, '.workmate')
-      process.env.LARK_BRIDGE_ENDPOINT_FILE = e2eEndpoint
+      process.env.WORKMATE_ENDPOINT_FILE = e2eEndpoint
       expect(resolveDataDir()).toBe(e2eDataDir)
       expect(resolveDataDir(defaultDataDir)).toBe(defaultDataDir)
-      delete process.env.LARK_BRIDGE_ENDPOINT_FILE
+      delete process.env.WORKMATE_ENDPOINT_FILE
       process.env.WORKMATE_HOME = join(fakeHome, '.workmate-e2e')
       expect(resolveDataDir()).toBe(e2eDataDir)
     } finally {
       if (prevWmEndpoint === undefined) delete process.env.WORKMATE_ENDPOINT_FILE
       else process.env.WORKMATE_ENDPOINT_FILE = prevWmEndpoint
-      if (prevEndpoint === undefined) delete process.env.LARK_BRIDGE_ENDPOINT_FILE
-      else process.env.LARK_BRIDGE_ENDPOINT_FILE = prevEndpoint
+      if (prevEndpoint === undefined) delete process.env.WORKMATE_ENDPOINT_FILE
+      else process.env.WORKMATE_ENDPOINT_FILE = prevEndpoint
       if (prevWmHome === undefined) delete process.env.WORKMATE_HOME
       else process.env.WORKMATE_HOME = prevWmHome
       if (prevDshHome === undefined) delete process.env.DSH_HOME
@@ -428,7 +428,7 @@ describe('Desktop Connection RPC handler & cross-platform CLI support', () => {
     })
     expect(wrongMethod.status).toBe(405)
 
-    // 5. Non-loopback LAN/public listener NEVER emits handoff URLs and disables `/api/lark-bridge/open`
+    // 5. Non-loopback LAN/public listener NEVER emits handoff URLs and disables `/api/workmate/open`
     manager.bindLiveWebOrigin('http://192.168.1.10:3880', connection)
     expect(manager.sessionWebUrl(sid)).toBe(`http://192.168.1.10:3880/#session=${encodeURIComponent(sid)}`)
     const lanOpenRes = await runHttp({

@@ -997,10 +997,10 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
 
     const server = createServer((req, res) => {
       const url = req.url ?? '/'
-      if (url.startsWith('/api/lark-bridge/agent/context')) {
+      if (url.startsWith('/api/workmate/agent/context')) {
         contextHits += 1
         if (contextHits === 1) {
-          // DSH 0.2.3+ outer webserver/authorize returns plain-text 401 when `/api/lark-bridge` is briefly unregistered.
+          // DSH 0.2.3+ outer webserver/authorize returns plain-text 401 when `/api/workmate` is briefly unregistered.
           res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
           res.end('unauthorized')
           return
@@ -1014,19 +1014,19 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
         res.end(JSON.stringify({ ok: true, sessionId: 'session-live-cli', attempts: contextHits }))
         return
       }
-      if (url.startsWith('/api/lark-bridge/memory/')) {
+      if (url.startsWith('/api/workmate/memory/')) {
         unauthHits += 1
         res.writeHead(401, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: false, error: 'unauthorized' }))
         return
       }
-      if (url.startsWith('/api/lark-bridge/groups')) {
+      if (url.startsWith('/api/workmate/groups')) {
         failJsonHits += 1
         res.writeHead(404, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: false, error: 'route_not_found' }))
         return
       }
-      if (url === '/api/lark-bridge/plugins/update') {
+      if (url === '/api/workmate/plugins/update') {
         bridgeUpdateHits += 1
         res.writeHead(202, { 'content-type': 'application/json' })
         res.end(
@@ -1047,13 +1047,13 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     const { writeFileSync } = await import('node:fs')
     writeFileSync(join(dataDir, 'operator-token'), 'a'.repeat(48), 'utf8')
     // Simulate an active bridge HMR swap recorded in `plugin-update-status.json` so DSH 0.2.3
-    // plain-text 401 from unregistered `/api/lark-bridge` is treated as a transient reload window.
+    // plain-text 401 from unregistered `/api/workmate` is treated as a transient reload window.
     writeFileSync(
       join(dataDir, 'plugin-update-status.json'),
       JSON.stringify({
         operationId: 'upd_cli_retry',
         status: 'removing',
-        currentTarget: 'bridge',
+        currentTarget: 'workmate',
         updatedAtMs: Date.now(),
       }),
       'utf8',
@@ -1061,10 +1061,10 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
 
     const baseEnv = {
       ...process.env,
-      LARK_BRIDGE_API_URL: `http://127.0.0.1:${addr.port}/api/lark-bridge`,
-      LARK_BRIDGE_CLI_TOKEN: 'cli_token_retry_test',
-      LARK_BRIDGE_DATA_DIR: dataDir,
-      LARK_BRIDGE_CLI_RETRY_MAX_MS: '5000',
+      WORKMATE_API_URL: `http://127.0.0.1:${addr.port}/api/workmate`,
+      WORKMATE_CLI_TOKEN: 'cli_token_retry_test',
+      WORKMATE_DATA_DIR: dataDir,
+      WORKMATE_CLI_RETRY_MAX_MS: '5000',
     }
 
     try {
@@ -1090,11 +1090,11 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       ).rejects.toThrow(/HTTP 401/)
       expect(unauthHits).toBe(1)
 
-      // 4. Inside an active Agent session, `plugin update bridge --no-wait` is allowed (seamless!),
-      //    while `plugin update external-agents` and `plugin update all` stay blocked without --detached.
+      // 4. Inside an active Agent session, `plugin update workmate --no-wait` is allowed (seamless!),
+      //    while `plugin update all` stays blocked without --detached.
       const bridgeRes = await execFileAsync(
         process.execPath,
-        [CLI_ENTRY_PATH, 'plugin', 'update', 'bridge', '--no-wait', '--data-dir', dataDir],
+        [CLI_ENTRY_PATH, 'plugin', 'update', 'workmate', '--no-wait', '--data-dir', dataDir],
         { env: { ...baseEnv, DSH_IN_AGENT_SESSION: '1' } },
       )
       expect(JSON.parse(bridgeRes.stdout).operation?.operationId).toBe('upd_bridge_in_session')
@@ -1103,7 +1103,7 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       await expect(
         execFileAsync(
           process.execPath,
-          [CLI_ENTRY_PATH, 'plugin', 'update', 'external-agents', '--data-dir', dataDir],
+          [CLI_ENTRY_PATH, 'plugin', 'update', 'all', '--data-dir', dataDir],
           { env: { ...baseEnv, DSH_IN_AGENT_SESSION: '1' } },
         ),
       ).rejects.toThrow(/拒绝在活跃 Agent 会话内直接热更新插件/)

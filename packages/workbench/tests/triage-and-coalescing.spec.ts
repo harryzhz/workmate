@@ -704,7 +704,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     h.store.close()
   })
 
-  it('tags native and custom configurable providers accurately on GET /api/lark-bridge/models and adapts call params for reasoning models', async () => {
+  it('tags native and custom configurable providers accurately on GET /api/workmate/models and adapts call params for reasoning models', async () => {
     const h = createHarness({
       triageStream: () => makeToolCallStream({ action: 'silent', reason: '纯确认' }),
     })
@@ -712,7 +712,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
 
     const res = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'GET',
-      path: '/api/lark-bridge/models',
+      path: '/api/workmate/models',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -972,7 +972,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     expect(silentLog.header.delegationDepth).toBe(0)
     const types = silentLog.events.map((e) => e.type)
     expect(types).toEqual([
-      'plugin:lark-bridge/origin',
+      'plugin:workmate/origin',
       'session/title',
       'model/selection',
       'turn/start',
@@ -1030,7 +1030,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     // HTTP endpoints: GET /cockpit returns triageDefaults, GET /bindings returns triageSessions
     const cockpitRes = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'GET',
-      path: '/api/lark-bridge/cockpit',
+      path: '/api/workmate/cockpit',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -1051,7 +1051,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
 
     const bindingsRes = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'GET',
-      path: '/api/lark-bridge/bindings',
+      path: '/api/workmate/bindings',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -1065,7 +1065,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     // CLI bearer token must be rejected from destructive DELETE /triage-sessions
     const cliDelRes = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'DELETE',
-      path: `/api/lark-bridge/triage-sessions/${silentRow.sessionId}`,
+      path: `/api/workmate/triage-sessions/${silentRow.sessionId}`,
       isCliAuthenticated: true,
       principalKind: 'cli',
     })
@@ -1074,7 +1074,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     // Owner delete single + clear all
     const delOne = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'DELETE',
-      path: `/api/lark-bridge/triage-sessions/${silentRow.sessionId}`,
+      path: `/api/workmate/triage-sessions/${silentRow.sessionId}`,
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -1083,7 +1083,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
 
     const delAll = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'DELETE',
-      path: '/api/lark-bridge/triage-sessions',
+      path: '/api/workmate/triage-sessions',
       isCliAuthenticated: false,
       principalKind: 'owner',
     })

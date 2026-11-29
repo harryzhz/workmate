@@ -99,7 +99,7 @@ describe('/console slash command and single-use console-login handoff', () => {
     })
 
     const issueConsoleLoginLink = vi.fn(() => ({
-      url: 'http://198.51.100.10:3890/api/lark-bridge/console-login?code=opaque-ticket-123',
+      url: 'http://198.51.100.10:3890/api/workmate/console-login?code=opaque-ticket-123',
       origin: 'http://198.51.100.10:3890',
       expiresInSec: 120,
       expiresAtMs: Date.now() + 120_000,
@@ -372,7 +372,7 @@ describe('/console slash command and single-use console-login handoff', () => {
     expect(alreadyAuthedGet.result().body).not.toContain('master-launch-token-xyz')
   })
 
-  it('wires /api/lark-bridge/console-login through createLarkHttpHandler and LarkBridgeManager.issueConsoleLoginLink', async () => {
+  it('wires /api/workmate/console-login through createLarkHttpHandler and LarkBridgeManager.issueConsoleLoginLink', async () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
     const fakeCtx = {

@@ -29,6 +29,7 @@ import { EXTERNAL_LAUNCH_RECORD_TYPE } from './runtime-catalog.js'
 import type { LarkBridgeStore } from './store.js'
 import { TurnFinalReplyTracker } from './turn-runner.js'
 import {
+  isOriginPluginRecordType,
   LARK_ORIGIN_RECORD_TYPE,
   type LarkOriginRecord,
   type LarkScheduleBinding,
@@ -973,7 +974,7 @@ export class ScheduleNotifier {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         this.host.ctx.logger.warn(
-          `[lark-bridge] intermediate schedule step notify failed (${entry.title}): ${msg}`,
+          `[workmate] intermediate schedule step notify failed (${entry.title}): ${msg}`,
         )
       }
     }
@@ -1105,7 +1106,7 @@ export class ScheduleNotifier {
         })
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        this.host.ctx.logger.error(`[lark-bridge] schedule notify failed (${entry.title}): ${msg}`)
+        this.host.ctx.logger.error(`[workmate] schedule notify failed (${entry.title}): ${msg}`)
         this.host.store.recordEvent({
           botId: target.botId,
           chatId: target.chatId,
@@ -1244,7 +1245,7 @@ export class ScheduleNotifier {
   private scanEventsForOrigin(events: readonly SessionEvent[]): LarkOriginRecord | undefined {
     for (const ev of events) {
       const rec = pluginRecordOf(ev as never) as { type?: string; data?: Record<string, unknown> } | undefined
-      if (rec?.type === LARK_ORIGIN_RECORD_TYPE && rec.data) {
+      if (rec && isOriginPluginRecordType(rec.type) && rec.data) {
         return rec.data as unknown as LarkOriginRecord
       }
     }

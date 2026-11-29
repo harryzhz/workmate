@@ -121,8 +121,8 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
       botName: '研发助手',
       workingDir: '/Users/demo/repo',
       currentDateIso: '2026-11-27',
-      memoryMarkdownPath: '/Users/demo/.dsh/lark-bridge/memory/dev-bot/MEMORY.md',
-      memoryAuditPath: '/Users/demo/.dsh/lark-bridge/dreaming/dev-bot/memory-audit.md',
+      memoryMarkdownPath: '/Users/demo/.workmate/workmate/memory/dev-bot/MEMORY.md',
+      memoryAuditPath: '/Users/demo/.workmate/workmate/dreaming/dev-bot/memory-audit.md',
       activeMemoryCount: 12,
       config: { ...DEFAULT_BOT_DREAMING_CONFIG, enabled: true },
     })
@@ -136,7 +136,7 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
       workingDir: '/Users/demo/repo',
       currentDateIso: '2026-11-27',
       nextWorkdayMorningIso: '2026-11-27 09:30',
-      openLoopsSnapshotPath: '/Users/demo/.dsh/lark-bridge/dreaming/dev-bot/open-loops-snapshot.md',
+      openLoopsSnapshotPath: '/Users/demo/.workmate/workmate/dreaming/dev-bot/open-loops-snapshot.md',
       config: { ...DEFAULT_BOT_DREAMING_CONFIG, enabled: true, maxRemindersPerRun: 5 },
       proactive: { ...DEFAULT_BOT_PROACTIVE_CONFIG, remindersEnabled: true, autoCodeEnabled: true },
     })

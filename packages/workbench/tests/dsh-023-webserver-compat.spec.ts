@@ -298,7 +298,7 @@ function createSimulatedDsh023Host(options: {
 }
 
 describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compatible with 0.2.2-rc.5)', () => {
-  it('registers /api/lark-bridge with auth: anonymous so CLI Bearer & Operator tokens pass outer webserver/authorize while keeping fail-closed auth', async () => {
+  it('registers /api/workmate with auth: anonymous so CLI Bearer & Operator tokens pass outer webserver/authorize while keeping fail-closed auth', async () => {
     const dir = makeTempDir()
     const host = createSimulatedDsh023Host({
       origin: 'http://127.0.0.1:54321',
@@ -317,18 +317,18 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
     try {
       // 1. Route must explicitly declare auth: 'anonymous' for DSH 0.2.3-alpha.2+
       expect(host.webServer.register).toHaveBeenCalledTimes(1)
-      expect(host.routes[0]?.path).toBe('/api/lark-bridge')
+      expect(host.routes[0]?.path).toBe('/api/workmate')
       expect(host.routes[0]?.auth).toBe('anonymous')
 
       const endpoint = JSON.parse(readFileSync(join(dir, 'cli-endpoint.json'), 'utf8')) as {
         apiBaseUrl: string
         token: string
       }
-      expect(endpoint.apiBaseUrl).toBe('http://127.0.0.1:54321/api/lark-bridge')
+      expect(endpoint.apiBaseUrl).toBe('http://127.0.0.1:54321/api/workmate')
 
       // 2. CLI Bearer token succeeds without a DSH browser cookie
       const cliHealth = await host.dispatchHttp({
-        url: '/api/lark-bridge/health',
+        url: '/api/workmate/health',
         headers: {
           host: '127.0.0.1:54321',
           authorization: `Bearer ${endpoint.token}`,
@@ -339,7 +339,7 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
 
       // 3. Unauthenticated request still fails closed inside plugin handler (401 JSON)
       const unauth = await host.dispatchHttp({
-        url: '/api/lark-bridge/health',
+        url: '/api/workmate/health',
         headers: { host: '127.0.0.1:54321' },
       })
       expect(unauth.status).toBe(401)
@@ -348,7 +348,7 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
       // 4. 503 rejection from DSH 0.2.3-alpha.2 auth provider maps cleanly to authentication_unavailable
       host.setAdmitRejection(503)
       const authUnavailable = await host.dispatchHttp({
-        url: '/api/lark-bridge/health',
+        url: '/api/workmate/health',
         headers: { host: '127.0.0.1:54321' },
       })
       expect(authUnavailable.status).toBe(503)
@@ -360,7 +360,7 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
 
       // 5. Cross-site API calls remain blocked (403) by outer webserver/authorize
       const crossSiteApi = await host.dispatchHttp({
-        url: '/api/lark-bridge/health',
+        url: '/api/workmate/health',
         headers: {
           host: '127.0.0.1:54321',
           authorization: `Bearer ${endpoint.token}`,
@@ -394,7 +394,7 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
       host.setOwnerAuthed(true)
       const issueRes = await host.dispatchHttp({
         method: 'POST',
-        url: '/api/lark-bridge/console-login/issue',
+        url: '/api/workmate/console-login/issue',
         headers: {
           host: '127.0.0.1:54321',
           origin: 'http://127.0.0.1:54321',
@@ -457,7 +457,7 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
     }
   })
 
-  it('supports loopback session handoff (/api/lark-bridge/open) on DSH 0.2.3-alpha.2 and fails closed when no tokenized entry URL exists', async () => {
+  it('supports loopback session handoff (/api/workmate/open) on DSH 0.2.3-alpha.2 and fails closed when no tokenized entry URL exists', async () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
     const host = createSimulatedDsh023Host({
@@ -584,7 +584,7 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
         apiBaseUrl: string
         token: string
       }
-      expect(after.apiBaseUrl).toBe('http://127.0.0.1:3880/api/lark-bridge')
+      expect(after.apiBaseUrl).toBe('http://127.0.0.1:3880/api/workmate')
       expect(after.token).toBe(activeEndpoint.token)
       // Conflicting secondary instance never mounted routes or request hooks
       expect(secondaryHost.webServer.register).not.toHaveBeenCalled()
@@ -610,8 +610,8 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
           {
             env: {
               ...process.env,
-              LARK_BRIDGE_API_URL: `http://127.0.0.1:${addr.port}/api/lark-bridge`,
-              LARK_BRIDGE_CLI_TOKEN: 'dummy-token-0123456789abcdef0123456789abcdef',
+              WORKMATE_API_URL: `http://127.0.0.1:${addr.port}/api/workmate`,
+              WORKMATE_CLI_TOKEN: 'dummy-token-0123456789abcdef0123456789abcdef',
             },
             encoding: 'utf8',
           },

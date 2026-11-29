@@ -669,7 +669,7 @@ export function runTurnAndCollectReply(
               const postStepGapMs = Date.now() - stallAnchorMs
               if (postStepGapMs >= POST_STEP_STALL_WARN_MS) {
                 ctx.logger?.warn?.(
-                  `[lark-bridge][session=${sessionId}][turn=${targetTurn}] post-step turn-stopping stall detected: ${postStepGapMs}ms between step completion and turn/end (check DSH workspace-changes git snapshot or turn-stopping hooks)`,
+                  `[workmate][session=${sessionId}][turn=${targetTurn}] post-step turn-stopping stall detected: ${postStepGapMs}ms between step completion and turn/end (check DSH workspace-changes git snapshot or turn-stopping hooks)`,
                 )
               }
             }
@@ -720,7 +720,7 @@ export function runTurnAndCollectReply(
             if (phase !== 'running') return
             fail(new TurnAbortedError('disposed', '本轮执行因服务重载或停机已中断'), true)
           },
-          'dsh-lark-bridge.turn-runner',
+          'workmate.turn-runner',
         )
       }
 
@@ -780,7 +780,7 @@ function locateTurnInSnapshot(
 
 /**
  * Reattach to an already-submitted turn on a surviving live host agent after a
- * `dsh-lark-bridge` hot-reload swap without calling `agent.followup()` again.
+ * `workmate` hot-reload swap without calling `agent.followup()` again.
  *
  * Guarantees gap-free and duplicate-free delivery across the reload window by:
  * 1. Installing the live `session/event` listener first (buffering events while scanning),
@@ -1121,7 +1121,7 @@ export function reattachTurnAndCollectReply(
             if (phase !== 'running') return
             fail(new TurnAbortedError('disposed', '本轮执行因服务重载或停机已中断'), true)
           },
-          'dsh-lark-bridge.turn-reattach',
+          'workmate.turn-reattach',
         )
       }
 

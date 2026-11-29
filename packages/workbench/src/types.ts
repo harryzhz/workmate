@@ -12,8 +12,15 @@ import type {
   TriageToolSchema,
 } from '@workmate/channel-lark'
 
-export const LARK_ORIGIN_RECORD_TYPE = 'plugin:lark-bridge/origin'
-export const LARK_SENT_MESSAGE_RECORD_TYPE = 'plugin:lark-bridge/sent-message'
+export const LARK_ORIGIN_RECORD_TYPE = 'plugin:workmate/origin'
+export const LARK_SENT_MESSAGE_RECORD_TYPE = 'plugin:workmate/sent-message'
+
+export function isOriginPluginRecordType(type: unknown): boolean {
+  return (
+    type === LARK_ORIGIN_RECORD_TYPE ||
+    (typeof type === 'string' && type.startsWith('plugin:') && type.endsWith('/origin'))
+  )
+}
 
 export interface LarkSentMessageRecord {
   readonly messageId: string
@@ -38,7 +45,7 @@ export interface LarkOriginRecord {
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
-    'plugin:lark-bridge/origin': {
+    'plugin:workmate/origin': {
       botId: string
       botName: string
       larkAppId: string
@@ -54,7 +61,7 @@ declare module '@deepseek-ai/dsh-session/types' {
       listenerName?: string
       scheduleId?: string
     }
-    'plugin:lark-bridge/sent-message': {
+    'plugin:workmate/sent-message': {
       messageId: string
     }
   }

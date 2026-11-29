@@ -211,11 +211,11 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     const handler = createLarkHttpHandler(fakeCtx, fakeConnection, manager)
 
     // 1. Rejects unauthenticated requests, but admits valid CLI bearer token for agent endpoints
-    const unauth = await invokeHandler(handler, { url: '/api/lark-bridge/cockpit' })
+    const unauth = await invokeHandler(handler, { url: '/api/workmate/cockpit' })
     expect(unauth.status).toBe(401)
 
     const cliCtxRes = await invokeHandler(handler, {
-      url: '/api/lark-bridge/agent/context?sessionId=s1',
+      url: '/api/workmate/agent/context?sessionId=s1',
       headers: { authorization: `Bearer ${cliAuth.token}` },
     })
     expect(cliCtxRes.status).toBe(200)
@@ -223,7 +223,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     const cliSendRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/agent/send',
+      url: '/api/workmate/agent/send',
       headers: { authorization: `Bearer ${cliAuth.token}` },
       body: { text: '进度播报' },
     })
@@ -232,14 +232,14 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     // CLI token cannot mutate bot credentials or open-platform auth
     const cliBlockedAuth = await invokeHandler(handler, {
-      url: '/api/lark-bridge/auth/status',
+      url: '/api/workmate/auth/status',
       headers: { authorization: `Bearer ${cliAuth.token}` },
     })
     expect(cliBlockedAuth.status).toBe(403)
 
     // 2. Exposes dynamic runtimes catalog for owner Web session (all runtimes support reasoningEffort UI)
     allowAuth = true
-    const runtimesRes = await invokeHandler(handler, { url: '/api/lark-bridge/runtimes' })
+    const runtimesRes = await invokeHandler(handler, { url: '/api/workmate/runtimes' })
     expect(runtimesRes.status).toBe(200)
     const runtimeList = runtimesRes.json.runtimes as Array<Record<string, unknown>>
     expect(runtimeList.map((r) => [r.id, r.name, r.kind, r.group, r.supportsReasoningEffort])).toEqual([
@@ -253,7 +253,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 3. Creates bot with allowedUsers & signature, redacts secret, and hydrates allowedUserProfiles
     const created = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots',
+      url: '/api/workmate/bots',
       body: {
         id: 'dsh-bot',
         name: 'DSH-Bot',
@@ -272,7 +272,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     expect((created.json.bot as Record<string, unknown>).hasSecret).toBe(true)
     expect((created.json.bot as Record<string, unknown>).larkAppSecret).toBeUndefined()
 
-    const botsListRes = await invokeHandler(handler, { url: '/api/lark-bridge/bots' })
+    const botsListRes = await invokeHandler(handler, { url: '/api/workmate/bots' })
     const firstBot = (botsListRes.json.bots as Array<Record<string, unknown>>)[0]!
     expect(firstBot.allowedUserProfiles).toEqual([{ openId: 'ou_user_1', name: 'Alex Chen' }])
 
@@ -303,7 +303,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 5. Partial PUT preserves secret and updates workspaceName
     const updated = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/bots/dsh-bot',
+      url: '/api/workmate/bots/dsh-bot',
       body: {
         name: 'DSH-Bot',
         larkAppId: 'cli_123',
@@ -317,14 +317,14 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     expect(store.getBot('dsh-bot')?.workspaceName).toBe('DSH 研发工作区')
 
     // 6. Syncs discovered Lark chats, fetches & filters group members & user search, and updates listener template prompt
-    await invokeHandler(handler, { method: 'POST', url: '/api/lark-bridge/sync-chats' })
-    const membersRes = await invokeHandler(handler, { url: '/api/lark-bridge/groups/dsh-bot/oc_team/members' })
+    await invokeHandler(handler, { method: 'POST', url: '/api/workmate/sync-chats' })
+    const membersRes = await invokeHandler(handler, { url: '/api/workmate/groups/dsh-bot/oc_team/members' })
     expect(membersRes.status).toBe(200)
     expect((membersRes.json.members as unknown[]).length).toBe(2)
     expect(manager.listGroupMembers).toHaveBeenCalledWith('dsh-bot', 'oc_team')
 
     const filteredMembersRes = await invokeHandler(handler, {
-      url: '/api/lark-bridge/groups/dsh-bot/oc_team/members?q=alex&includeAvatars=0',
+      url: '/api/workmate/groups/dsh-bot/oc_team/members?q=alex&includeAvatars=0',
     })
     expect(filteredMembersRes.status).toBe(200)
     expect(filteredMembersRes.json.members).toEqual([
@@ -334,13 +334,13 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       includeAvatars: false,
     })
 
-    const searchRes = await invokeHandler(handler, { url: '/api/lark-bridge/bots/dsh-bot/users/search?q=Alex' })
+    const searchRes = await invokeHandler(handler, { url: '/api/workmate/bots/dsh-bot/users/search?q=Alex' })
     expect(searchRes.status).toBe(200)
     expect((searchRes.json.users as Array<{ name: string }>)[0]?.name).toBe('Alex Chen')
 
     const savedGroup = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/groups/dsh-bot/oc_team',
+      url: '/api/workmate/groups/dsh-bot/oc_team',
       body: {
         enabled: true,
         workspaceName: '核心工程工作区',
@@ -358,13 +358,13 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       },
     })
     expect(savedGroup.status).toBe(200)
-    const templatesRes = await invokeHandler(handler, { url: '/api/lark-bridge/listener-templates' })
+    const templatesRes = await invokeHandler(handler, { url: '/api/workmate/listener-templates' })
     const projectTpl = (templatesRes.json.templates as Array<{ key: string; prompt: string }>).find(
       (t) => t.key === 'project',
     )
     expect(projectTpl?.prompt).toBe('定制后的项目讨论监听提示词：遇到架构问题先查代码再回答')
 
-    const groupViews = await invokeHandler(handler, { url: '/api/lark-bridge/groups' })
+    const groupViews = await invokeHandler(handler, { url: '/api/workmate/groups' })
     const firstView = (groupViews.json.groups as Array<Record<string, unknown>>)[0]!
     expect(firstView.chatName).toBe('核心研发协作群')
     expect(firstView.effectiveWorkspaceName).toBe('核心工程工作区')
@@ -373,7 +373,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     store.recordMetric({ botId: 'dsh-bot', chatId: 'oc_team', kind: 'inbound' })
     store.recordMetric({ botId: 'dsh-bot', chatId: 'oc_team', kind: 'replied', latencyMs: 1200 })
     store.recordMetric({ botId: 'dsh-bot', chatId: 'oc_team', kind: 'silent_skip' })
-    const cockpitRes = await invokeHandler(handler, { url: '/api/lark-bridge/cockpit' })
+    const cockpitRes = await invokeHandler(handler, { url: '/api/workmate/cockpit' })
     expect(cockpitRes.status).toBe(200)
     const summary = cockpitRes.json.summary as Record<string, unknown>
     expect(summary.inbound24h).toBe(1)
@@ -413,7 +413,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 1. POST /bots rejects nonexistent directory and does NOT persist bot
     const badCreate = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots',
+      url: '/api/workmate/bots',
       body: {
         id: 'bad-bot',
         name: 'BadBot',
@@ -430,7 +430,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 2. POST /bots rejects regular file path (not a directory)
     const fileCreate = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots',
+      url: '/api/workmate/bots',
       body: {
         id: 'file-bot',
         name: 'FileBot',
@@ -447,7 +447,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 3. POST /bots/auto-create rejects nonexistent directory before starting platform job
     const badAutoCreate = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/auto-create',
+      url: '/api/workmate/bots/auto-create',
       body: {
         mode: 'open_platform',
         name: 'AutoBot',
@@ -460,7 +460,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 4. Create valid bot, then verify PUT /bots/:id with nonexistent dir fails without overwriting validBotDir
     const okCreate = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots',
+      url: '/api/workmate/bots',
       body: {
         id: 'ok-bot',
         name: 'OkBot',
@@ -474,7 +474,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     const badUpdate = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/bots/ok-bot',
+      url: '/api/workmate/bots/ok-bot',
       body: {
         name: 'OkBot',
         enabled: false,
@@ -490,7 +490,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 5. PUT /groups/:botId/:chatId rejects nonexistent custom workingDir, accepts valid custom dir & empty inherited dir
     const badGroup = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/groups/ok-bot/oc_group_1',
+      url: '/api/workmate/groups/ok-bot/oc_group_1',
       body: {
         enabled: true,
         workingDir: missingDir,
@@ -502,7 +502,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     const okGroupCustom = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/groups/ok-bot/oc_group_1',
+      url: '/api/workmate/groups/ok-bot/oc_group_1',
       body: {
         enabled: true,
         workingDir: validGroupDir,
@@ -513,7 +513,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     const okGroupInherit = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/groups/ok-bot/oc_group_1',
+      url: '/api/workmate/groups/ok-bot/oc_group_1',
       body: {
         enabled: true,
         workingDir: '',
@@ -720,13 +720,13 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     // 1. CLI bearer token cannot list Open Platform apps or import existing apps
     const cliList = await invokeHandler(handler, {
-      url: '/api/lark-bridge/auth/open-platform/apps',
+      url: '/api/workmate/auth/open-platform/apps',
       headers: { authorization: `Bearer ${manager.cliAuth.token}` },
     })
     expect(cliList.status).toBe(403)
     const cliImport = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/import-existing',
+      url: '/api/workmate/bots/import-existing',
       headers: { authorization: `Bearer ${manager.cliAuth.token}` },
       body: { larkAppId: 'cli_ready_2', defaultWorkingDir: validDir },
     })
@@ -734,7 +734,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     // 2. Owner session receives annotated Open Platform app list
     const listRes = await invokeHandler(handler, {
-      url: '/api/lark-bridge/auth/open-platform/apps',
+      url: '/api/workmate/auth/open-platform/apps',
     })
     expect(listRes.status).toBe(200)
     expect(listRes.json.authenticated).toBe(true)
@@ -755,7 +755,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 3. Rejects invalid workingDir before calling Open Platform credentials API
     const badDirRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/import-existing',
+      url: '/api/workmate/bots/import-existing',
       body: { larkAppId: 'cli_ready_2', defaultWorkingDir: missingDir },
     })
     expect(badDirRes.status).toBe(400)
@@ -764,7 +764,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 4. Rejects already connected app
     const dupRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/import-existing',
+      url: '/api/workmate/bots/import-existing',
       body: { larkAppId: 'cli_connected_1', defaultWorkingDir: validDir },
     })
     expect(dupRes.status).toBe(400)
@@ -773,7 +773,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 5. Imports new existing app without manual basic info, persists secret locally, redacts from response
     const importedRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/import-existing',
+      url: '/api/workmate/bots/import-existing',
       body: {
         larkAppId: 'cli_ready_2',
         defaultWorkingDir: validDir,
@@ -813,7 +813,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     const syncedImportRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/import-existing',
+      url: '/api/workmate/bots/import-existing',
       body: {
         larkAppId: 'cli_ready_3',
         defaultWorkingDir: validDir,
@@ -888,14 +888,14 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     }
 
     // 1. Pure operator token can access health, lifecycle, and diagnostics
-    expect((await invokeHandler(handler, { url: '/api/lark-bridge/health', headers: opHeaders })).status).toBe(200)
-    expect((await invokeHandler(handler, { url: '/api/lark-bridge/lifecycle/status', headers: opHeaders })).status).toBe(200)
-    expect((await invokeHandler(handler, { url: '/api/lark-bridge/diagnostics', headers: opHeaders })).status).toBe(200)
+    expect((await invokeHandler(handler, { url: '/api/workmate/health', headers: opHeaders })).status).toBe(200)
+    expect((await invokeHandler(handler, { url: '/api/workmate/lifecycle/status', headers: opHeaders })).status).toBe(200)
+    expect((await invokeHandler(handler, { url: '/api/workmate/diagnostics', headers: opHeaders })).status).toBe(200)
     expect(
       (
         await invokeHandler(handler, {
           method: 'POST',
-          url: '/api/lark-bridge/lifecycle/drain',
+          url: '/api/workmate/lifecycle/drain',
           headers: opHeaders,
           body: { reason: 'test-drain' },
         })
@@ -905,7 +905,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       (
         await invokeHandler(handler, {
           method: 'POST',
-          url: '/api/lark-bridge/lifecycle/resume-intake',
+          url: '/api/workmate/lifecycle/resume-intake',
           headers: opHeaders,
         })
       ).status,
@@ -913,22 +913,22 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     // 2. Pure operator token is blocked fail-closed from business and owner-only endpoints
     const operatorBlockedCases: Array<{ method: string; url: string; body?: unknown }> = [
-      { method: 'GET', url: '/api/lark-bridge/fs/dirs' },
-      { method: 'POST', url: '/api/lark-bridge/fs/dirs', body: { parentPath: validDir, name: 'x' } },
-      { method: 'GET', url: '/api/lark-bridge/auth/status' },
-      { method: 'POST', url: '/api/lark-bridge/bots', body: { name: 'X', larkAppId: 'cli_x', larkAppSecret: 's', defaultWorkingDir: validDir } },
-      { method: 'POST', url: '/api/lark-bridge/bots/auto-create', body: {} },
-      { method: 'POST', url: '/api/lark-bridge/bots/import-existing', body: {} },
-      { method: 'PUT', url: '/api/lark-bridge/bots/bot-sec', body: { name: 'Hacked' } },
-      { method: 'DELETE', url: '/api/lark-bridge/bots/bot-sec' },
-      { method: 'POST', url: '/api/lark-bridge/bots/bot-sec/dream', body: {} },
-      { method: 'DELETE', url: '/api/lark-bridge/triage-sessions' },
-      { method: 'DELETE', url: '/api/lark-bridge/triage-sessions/sess-1' },
-      { method: 'POST', url: '/api/lark-bridge/reminders/rem-1/approve' },
-      { method: 'POST', url: '/api/lark-bridge/console-login/issue', body: {} },
-      { method: 'DELETE', url: `/api/lark-bridge/memory/${encodeURIComponent(mem.entry.id)}?hard=1` },
-      { method: 'GET', url: '/api/lark-bridge/bots' },
-      { method: 'POST', url: '/api/lark-bridge/agent/send', body: { text: 'blocked' } },
+      { method: 'GET', url: '/api/workmate/fs/dirs' },
+      { method: 'POST', url: '/api/workmate/fs/dirs', body: { parentPath: validDir, name: 'x' } },
+      { method: 'GET', url: '/api/workmate/auth/status' },
+      { method: 'POST', url: '/api/workmate/bots', body: { name: 'X', larkAppId: 'cli_x', larkAppSecret: 's', defaultWorkingDir: validDir } },
+      { method: 'POST', url: '/api/workmate/bots/auto-create', body: {} },
+      { method: 'POST', url: '/api/workmate/bots/import-existing', body: {} },
+      { method: 'PUT', url: '/api/workmate/bots/bot-sec', body: { name: 'Hacked' } },
+      { method: 'DELETE', url: '/api/workmate/bots/bot-sec' },
+      { method: 'POST', url: '/api/workmate/bots/bot-sec/dream', body: {} },
+      { method: 'DELETE', url: '/api/workmate/triage-sessions' },
+      { method: 'DELETE', url: '/api/workmate/triage-sessions/sess-1' },
+      { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
+      { method: 'POST', url: '/api/workmate/console-login/issue', body: {} },
+      { method: 'DELETE', url: `/api/workmate/memory/${encodeURIComponent(mem.entry.id)}?hard=1` },
+      { method: 'GET', url: '/api/workmate/bots' },
+      { method: 'POST', url: '/api/workmate/agent/send', body: { text: 'blocked' } },
     ]
     for (const c of operatorBlockedCases) {
       const res = await invokeHandler(handler, { ...c, headers: opHeaders })
@@ -938,24 +938,24 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     // 3. Non-owner web principal (`viewer`) and CLI+operator dual headers are blocked on all owner-only endpoints
     const ownerOnlyCases: Array<{ method: string; url: string; body?: unknown; expectedError?: string }> = [
-      { method: 'GET', url: '/api/lark-bridge/fs/dirs' },
-      { method: 'POST', url: '/api/lark-bridge/fs/dirs', body: { parentPath: validDir, name: 'x' } },
-      { method: 'GET', url: '/api/lark-bridge/auth/status' },
-      { method: 'POST', url: '/api/lark-bridge/bots', body: { name: 'X', larkAppId: 'cli_x', larkAppSecret: 's', defaultWorkingDir: validDir } },
-      { method: 'POST', url: '/api/lark-bridge/bots/auto-create', body: {} },
-      { method: 'POST', url: '/api/lark-bridge/bots/import-existing', body: {} },
-      { method: 'PUT', url: '/api/lark-bridge/bots/bot-sec', body: { name: 'Hacked' } },
-      { method: 'DELETE', url: '/api/lark-bridge/bots/bot-sec' },
-      { method: 'POST', url: '/api/lark-bridge/bots/bot-sec/dream', body: {} },
-      { method: 'DELETE', url: '/api/lark-bridge/triage-sessions' },
-      { method: 'DELETE', url: '/api/lark-bridge/triage-sessions/sess-1' },
-      { method: 'POST', url: '/api/lark-bridge/reminders/rem-1/approve' },
-      { method: 'POST', url: '/api/lark-bridge/console-login/issue', body: {} },
-      { method: 'POST', url: '/api/lark-bridge/viewer/rotate-secret' },
-      { method: 'GET', url: '/api/lark-bridge/runtime-profiles' },
-      { method: 'POST', url: '/api/lark-bridge/diagnostics/split-brain/bot-sec/clear' },
-      { method: 'POST', url: '/api/lark-bridge/desktop/open-ack', body: {}, expectedError: 'owner_session_required' },
-      { method: 'DELETE', url: `/api/lark-bridge/memory/${encodeURIComponent(mem.entry.id)}?hard=1` },
+      { method: 'GET', url: '/api/workmate/fs/dirs' },
+      { method: 'POST', url: '/api/workmate/fs/dirs', body: { parentPath: validDir, name: 'x' } },
+      { method: 'GET', url: '/api/workmate/auth/status' },
+      { method: 'POST', url: '/api/workmate/bots', body: { name: 'X', larkAppId: 'cli_x', larkAppSecret: 's', defaultWorkingDir: validDir } },
+      { method: 'POST', url: '/api/workmate/bots/auto-create', body: {} },
+      { method: 'POST', url: '/api/workmate/bots/import-existing', body: {} },
+      { method: 'PUT', url: '/api/workmate/bots/bot-sec', body: { name: 'Hacked' } },
+      { method: 'DELETE', url: '/api/workmate/bots/bot-sec' },
+      { method: 'POST', url: '/api/workmate/bots/bot-sec/dream', body: {} },
+      { method: 'DELETE', url: '/api/workmate/triage-sessions' },
+      { method: 'DELETE', url: '/api/workmate/triage-sessions/sess-1' },
+      { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
+      { method: 'POST', url: '/api/workmate/console-login/issue', body: {} },
+      { method: 'POST', url: '/api/workmate/viewer/rotate-secret' },
+      { method: 'GET', url: '/api/workmate/runtime-profiles' },
+      { method: 'POST', url: '/api/workmate/diagnostics/split-brain/bot-sec/clear' },
+      { method: 'POST', url: '/api/workmate/desktop/open-ack', body: {}, expectedError: 'owner_session_required' },
+      { method: 'DELETE', url: `/api/workmate/memory/${encodeURIComponent(mem.entry.id)}?hard=1` },
     ]
     for (const c of ownerOnlyCases) {
       const viewerRes = await invokeHandler(handler, c)
@@ -1024,7 +1024,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 1. Minimal POST /bots gets Citlalin-aligned conversation & message defaults
     const createdBot = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots',
+      url: '/api/workmate/bots',
       body: {
         id: 'bot-defaults',
         name: 'DefaultBot',
@@ -1089,8 +1089,8 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     expect('longTurnProgressNotice' in (createdBot.json.bot as Record<string, unknown>)).toBe(false)
 
     // 2. Discovered unconfigured group view starts disabled (configured_only) with new-group conversation defaults
-    await invokeHandler(handler, { method: 'POST', url: '/api/lark-bridge/sync-chats' })
-    const unconfiguredViews = await invokeHandler(handler, { url: '/api/lark-bridge/groups' })
+    await invokeHandler(handler, { method: 'POST', url: '/api/workmate/sync-chats' })
+    const unconfiguredViews = await invokeHandler(handler, { url: '/api/workmate/groups' })
     const unconfigured = (unconfiguredViews.json.groups as Array<Record<string, unknown>>)[0]!
     expect(unconfigured.configured).toBe(false)
     expect(unconfigured.config).toMatchObject({
@@ -1112,7 +1112,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 3. First PUT /groups with minimal payload persists new-group conversation defaults
     const enabledRes = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/groups/bot-defaults/oc_new_group',
+      url: '/api/workmate/groups/bot-defaults/oc_new_group',
       body: { enabled: true },
     })
     expect(enabledRes.status).toBe(200)
@@ -1128,7 +1128,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // 4. Switching idleCloseMinutes back to inherit (null) is preserved across subsequent partial updates
     const inheritIdleRes = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/groups/bot-defaults/oc_new_group',
+      url: '/api/workmate/groups/bot-defaults/oc_new_group',
       body: {
         idleCloseMinutes: null,
         replyMode: 'inherit',
@@ -1144,7 +1144,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     const subsequentPartialRes = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/groups/bot-defaults/oc_new_group',
+      url: '/api/workmate/groups/bot-defaults/oc_new_group',
       body: { workspaceName: '自定义工作区' },
     })
     expect(subsequentPartialRes.status).toBe(200)
@@ -1254,7 +1254,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       // 1. Manual POST /bots with empty adminUsers auto-seeds app creator & profile
       const manualRes = await invokeHandler(handler, {
         method: 'POST',
-        url: '/api/lark-bridge/bots',
+        url: '/api/workmate/bots',
         body: {
           id: 'bot-manual-creator',
           name: 'ManualCreatorBot',
@@ -1281,7 +1281,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       // 2. Clearing adminUsers via PUT /bots/:id stays empty even after sync-profile
       const clearRes = await invokeHandler(handler, {
         method: 'PUT',
-        url: '/api/lark-bridge/bots/bot-manual-creator',
+        url: '/api/workmate/bots/bot-manual-creator',
         body: {
           ...store.getBot('bot-manual-creator'),
           larkAppSecret: '',
@@ -1293,14 +1293,14 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       expect((clearRes.json.bot as Record<string, unknown>).adminUsers).toEqual([])
       await invokeHandler(handler, {
         method: 'POST',
-        url: '/api/lark-bridge/bots/bot-manual-creator/sync-profile',
+        url: '/api/workmate/bots/bot-manual-creator/sync-profile',
       })
       expect(store.getBot('bot-manual-creator')?.adminUsers).toEqual([])
 
       // 3. Manual POST /bots with explicit adminUsers does NOT overwrite caller's admins
       const explicitRes = await invokeHandler(handler, {
         method: 'POST',
-        url: '/api/lark-bridge/bots',
+        url: '/api/workmate/bots',
         body: {
           id: 'bot-manual-explicit',
           name: 'ExplicitAdminBot',
@@ -1333,7 +1333,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       })
       const importTrueCreatorRes = await invokeHandler(handler, {
         method: 'POST',
-        url: '/api/lark-bridge/bots/import-existing',
+        url: '/api/workmate/bots/import-existing',
         body: { larkAppId: 'cli_import_true_creator', defaultWorkingDir: validDir },
       })
       expect(importTrueCreatorRes.status).toBe(201)
@@ -1353,7 +1353,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       })
       const importFallbackRes = await invokeHandler(handler, {
         method: 'POST',
-        url: '/api/lark-bridge/bots/import-existing',
+        url: '/api/workmate/bots/import-existing',
         body: { larkAppId: 'cli_import_email_fallback', defaultWorkingDir: validDir },
       })
       expect(importFallbackRes.status).toBe(201)
@@ -1494,22 +1494,22 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     const cliHeaders = { authorization: `Bearer ${cliAuth.token}` }
 
     const ownerOnlyMutations: Array<{ method: string; url: string; body?: unknown }> = [
-      { method: 'POST', url: '/api/lark-bridge/listener-templates' },
-      { method: 'POST', url: '/api/lark-bridge/bots/ops-bot/toggle' },
-      { method: 'POST', url: '/api/lark-bridge/bots/ops-bot/reconnect' },
-      { method: 'POST', url: '/api/lark-bridge/bots/ops-bot/sync-profile' },
-      { method: 'POST', url: '/api/lark-bridge/bots/ops-bot/sync-chats' },
-      { method: 'POST', url: '/api/lark-bridge/sync-chats' },
+      { method: 'POST', url: '/api/workmate/listener-templates' },
+      { method: 'POST', url: '/api/workmate/bots/ops-bot/toggle' },
+      { method: 'POST', url: '/api/workmate/bots/ops-bot/reconnect' },
+      { method: 'POST', url: '/api/workmate/bots/ops-bot/sync-profile' },
+      { method: 'POST', url: '/api/workmate/bots/ops-bot/sync-chats' },
+      { method: 'POST', url: '/api/workmate/sync-chats' },
       {
         method: 'PUT',
-        url: '/api/lark-bridge/groups/ops-bot/oc_team_ops',
+        url: '/api/workmate/groups/ops-bot/oc_team_ops',
         body: { enabled: false },
       },
-      { method: 'DELETE', url: '/api/lark-bridge/groups/ops-bot/oc_team_ops' },
-      { method: 'DELETE', url: '/api/lark-bridge/dream-sessions/session-dream-1' },
-      { method: 'POST', url: '/api/lark-bridge/sessions/sweep' },
-      { method: 'DELETE', url: '/api/lark-bridge/bindings/ops-bot:oc_team_ops:om_1' },
-      { method: 'DELETE', url: '/api/lark-bridge/schedules/sched-1' },
+      { method: 'DELETE', url: '/api/workmate/groups/ops-bot/oc_team_ops' },
+      { method: 'DELETE', url: '/api/workmate/dream-sessions/session-dream-1' },
+      { method: 'POST', url: '/api/workmate/sessions/sweep' },
+      { method: 'DELETE', url: '/api/workmate/bindings/ops-bot:oc_team_ops:om_1' },
+      { method: 'DELETE', url: '/api/workmate/schedules/sched-1' },
     ]
 
     for (const req of ownerOnlyMutations) {
@@ -1530,14 +1530,14 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // Legitimate CLI schedule bind & run + group listing continue to work
     const cliGroups = await invokeHandler(handler, {
       method: 'GET',
-      url: '/api/lark-bridge/groups',
+      url: '/api/workmate/groups',
       headers: cliHeaders,
     })
     expect(cliGroups.status).toBe(200)
 
     const cliBind = await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/schedules/sched-1',
+      url: '/api/workmate/schedules/sched-1',
       headers: cliHeaders,
       body: { enabled: true, targets: [{ botId: 'ops-bot', chatId: 'oc_team_ops' }] },
     })
@@ -1545,7 +1545,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     const cliRun = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/schedules/sched-1/run',
+      url: '/api/workmate/schedules/sched-1/run',
       headers: cliHeaders,
     })
     expect(cliRun.status).toBe(200)
@@ -1554,7 +1554,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     // Owner web session can still execute admin mutations
     const ownerToggle = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/ops-bot/toggle',
+      url: '/api/workmate/bots/ops-bot/toggle',
     })
     expect(ownerToggle.status).toBe(200)
     expect(store.getBot('ops-bot')?.enabled).toBe(false)

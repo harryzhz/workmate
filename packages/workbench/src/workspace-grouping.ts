@@ -235,7 +235,7 @@ export class WorkspaceGrouping {
       if (ok) {
         attachedIds.add(ms.sessionId)
         this.ctx.logger?.info?.(
-          `[lark-bridge] reconciled ungrouped managed session ${ms.sessionId} (${ms.trigger ?? 'managed'}) -> "${target.title || target.workingDir}"`,
+          `[workmate] reconciled ungrouped managed session ${ms.sessionId} (${ms.trigger ?? 'managed'}) -> "${target.title || target.workingDir}"`,
         )
       }
     }
@@ -389,7 +389,7 @@ export class WorkspaceGrouping {
     if (warnDeferred && this.deferredWarnCount < MAX_DEFERRED_WARNINGS) {
       this.deferredWarnCount += 1
       this.ctx.logger?.warn?.(
-        `[lark-bridge] workspaceRegistry not ready; deferred attachSession(${sessionId}) to "${title || workingDir}"`,
+        `[workmate] workspaceRegistry not ready; deferred attachSession(${sessionId}) to "${title || workingDir}"`,
       )
     }
   }
@@ -403,7 +403,7 @@ export class WorkspaceGrouping {
     if (warnDeferred && this.deferredWarnCount < MAX_DEFERRED_WARNINGS) {
       this.deferredWarnCount += 1
       this.ctx.logger?.warn?.(
-        `[lark-bridge] workspaceRegistry not ready; deferred archiveSession(${sessionId})`,
+        `[workmate] workspaceRegistry not ready; deferred archiveSession(${sessionId})`,
       )
     }
   }
@@ -438,7 +438,7 @@ export class WorkspaceGrouping {
 
   private warn(subject: string, err: unknown): void {
     this.ctx.logger?.warn?.(
-      `[lark-bridge] ${subject} skipped: ${err instanceof Error ? err.message : String(err)}`,
+      `[workmate] ${subject} skipped: ${err instanceof Error ? err.message : String(err)}`,
     )
   }
 }

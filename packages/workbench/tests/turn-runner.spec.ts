@@ -483,7 +483,7 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
         deliveredIntermediate.push(stepText)
       },
     })
-    expect(pluginCtx.fiber.getEffects().map((e) => e.label)).toContain('dsh-lark-bridge.turn-runner')
+    expect(pluginCtx.fiber.getEffects().map((e) => e.label)).toContain('workmate.turn-runner')
 
     finishAsyncTurn()
     // Effect and event listener should already be detached on turn/end before flush finishes

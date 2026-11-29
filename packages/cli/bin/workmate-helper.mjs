@@ -181,10 +181,10 @@ function parseMentions(rawList) {
 }
 
 function loadEndpointConfig() {
-  const envUrl = process.env.WORKMATE_API_URL?.trim() || process.env.LARK_BRIDGE_API_URL?.trim()
-  const envToken = process.env.WORKMATE_CLI_TOKEN?.trim() || process.env.LARK_BRIDGE_CLI_TOKEN?.trim()
+  const envUrl = process.env.WORKMATE_API_URL?.trim()
+  const envToken = process.env.WORKMATE_CLI_TOKEN?.trim()
   if (envUrl && envToken) {
-    const envDataDir = process.env.WORKMATE_DATA_DIR?.trim() || process.env.LARK_BRIDGE_DATA_DIR?.trim()
+    const envDataDir = process.env.WORKMATE_DATA_DIR?.trim()
     return {
       apiBaseUrl: envUrl.replace(/\/+$/, ''),
       token: envToken,
@@ -196,11 +196,8 @@ function loadEndpointConfig() {
     process.env.WORKMATE_HOME?.trim() ||
     process.env.DSH_HOME?.trim() ||
     join(homedir(), '.workmate')
-  const explicitEndpoint =
-    process.env.WORKMATE_ENDPOINT_FILE?.trim() || process.env.LARK_BRIDGE_ENDPOINT_FILE?.trim()
-  const primaryEndpoint = join(workmateHome, 'workmate', 'cli-endpoint.json')
-  const legacyEndpoint = join(workmateHome, 'lark-bridge', 'cli-endpoint.json')
-  const endpointFile = explicitEndpoint || (existsSync(primaryEndpoint) ? primaryEndpoint : legacyEndpoint)
+  const explicitEndpoint = process.env.WORKMATE_ENDPOINT_FILE?.trim()
+  const endpointFile = explicitEndpoint || join(workmateHome, 'workmate', 'cli-endpoint.json')
 
   if (!existsSync(endpointFile)) {
     throw new Error(
@@ -223,7 +220,7 @@ let defaultRequestHeaders = undefined
 const RELOAD_RETRY_DELAYS_MS = [400, 600, 1000, 1500, 2000, 2000, 2000, 2000, 2000, 2000]
 
 function parseCliRetryBudgetMs() {
-  const raw = process.env.LARK_BRIDGE_CLI_RETRY_MAX_MS
+  const raw = process.env.WORKMATE_CLI_RETRY_MAX_MS
   if (raw === undefined || raw === '') return 18_000
   const parsed = Number(raw)
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 18_000
@@ -240,9 +237,9 @@ function isBridgeHotReloadInProgress(dataDir) {
     if (status !== 'removing' && status !== 'installing' && status !== 'restoring') return false
     const updatedAtMs = Number(parsed.updatedAtMs || 0)
     if (!Number.isFinite(updatedAtMs) || Date.now() - updatedAtMs > 120_000) return false
-    if (parsed.currentTarget === 'bridge') return true
+    if (parsed.currentTarget === 'workmate') return true
     if (Array.isArray(parsed.items)) {
-      return parsed.items.some((item) => item && item.id === 'bridge' && item.status === 'running')
+      return parsed.items.some((item) => item && item.id === 'workmate' && item.status === 'running')
     }
     return false
   } catch {
@@ -251,14 +248,14 @@ function isBridgeHotReloadInProgress(dataDir) {
 }
 
 function isTransientReloadResponse(status, isJson, parsedJson, rawText, dataDir) {
-  // Never retry structured bridge application errors (`{ ok: false, error }`) or HTTP 403.
+  // Never retry structured application errors (`{ ok: false, error }`) or HTTP 403.
   if (status === 403) return false
   if (isJson) return false
   if (parsedJson && typeof parsedJson === 'object' && parsedJson.ok === false) return false
-  // On DSH 0.2.3+, when `/api/lark-bridge` (`auth: 'anonymous'`) is briefly unregistered during an
-  // active `dsh-lark-bridge` HMR swap, outer `webserver/authorize` returns plain-text 401
+  // On DSH 0.2.3+, when `/api/workmate` (`auth: 'anonymous'`) is briefly unregistered during an
+  // active WorkMate HMR swap, outer `webserver/authorize` returns plain-text 401
   // ("unauthorized"). Only retry plain-text 401 while `plugin-update-status.json` confirms an
-  // active bridge hot-reload swap so genuine auth misconfigurations fail immediately.
+  // active WorkMate hot-reload swap so genuine auth misconfigurations fail immediately.
   if (status === 401) {
     return rawText.trim().toLowerCase() === 'unauthorized' && isBridgeHotReloadInProgress(dataDir)
   }
@@ -497,7 +494,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
 
   if (sub === 'update') {
     const target = String(positionals[2] || flags.target || 'all').trim()
-    const delaySecEnv = Number(process.env.DSH_LARK_DETACHED_DELAY_SEC || 0)
+    const delaySecEnv = Number(process.env.WORKMATE_DETACHED_DELAY_SEC || 0)
     if (Number.isFinite(delaySecEnv) && delaySecEnv > 0) {
       await sleepMs(delaySecEnv * 1000)
     }
@@ -518,7 +515,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
       if (flags['notify-bot']) forwarded.push('--notify-bot', String(flags['notify-bot']))
       if (flags['notify-chat']) forwarded.push('--notify-chat', String(flags['notify-chat']))
 
-      const childEnv = { ...process.env, DSH_LARK_DETACHED_DELAY_SEC: String(delaySec) }
+      const childEnv = { ...process.env, WORKMATE_DETACHED_DELAY_SEC: String(delaySec) }
       delete childEnv.DSH_SESSION_ID
       delete childEnv.DSH_IN_AGENT_SESSION
       delete childEnv.ANTIGRAVITY_CONVERSATION_ID
@@ -547,18 +544,18 @@ async function handlePluginCommand(endpoint, positionals, flags) {
         process.env.ANTIGRAVITY_CONVERSATION_ID,
     )
     const normalizedTarget = target.toLowerCase()
-    const isBridgeOnlyTarget =
-      normalizedTarget === 'bridge' ||
-      normalizedTarget === 'lark-bridge' ||
-      normalizedTarget === '@harryzhz/dsh-lark-bridge'
-    if (inAgentSession && !flags['allow-in-session'] && !isBridgeOnlyTarget) {
+    const isSeamlessTarget =
+      normalizedTarget === 'workmate' ||
+      normalizedTarget === '@harryzhz/workmate' ||
+      normalizedTarget === 'bridge'
+    if (inAgentSession && !flags['allow-in-session'] && !isSeamlessTarget) {
       throw new Error(
-        '拒绝在活跃 Agent 会话内直接热更新插件（更新外部运行时可能中断当前外部会话）；请使用 --detached 派发后台热更新，或仅指定 `workmate plugin update bridge`（飞书桥接支持无损热更新）。',
+        '拒绝在活跃 Agent 会话内直接热更新插件；请使用 --detached 派发后台热更新，或明确指定 `workmate plugin update workmate`（支持无损热更新）。',
       )
     }
 
     const operatorToken = loadOperatorToken(flags)
-    const headers = { 'x-lark-bridge-operator': operatorToken }
+    const headers = { 'x-workmate-operator': operatorToken }
     const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 90
     const drainTimeoutMs = Number.isFinite(timeoutSec) ? Math.max(0, timeoutSec * 1000) : 90_000
 
@@ -600,7 +597,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
         )
         .join('\n')
       const text = [
-        ok ? '✅ **插件热更新完成**' : '⚠️ **插件热更新未完成**',
+        ok ? '✅ **WorkMate 热更新完成**' : '⚠️ **WorkMate 热更新未完成**',
         '',
         op.message || '',
         itemsText ? `\n${itemsText}` : '',
@@ -611,7 +608,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
         botId: notifyBot,
         chatId: notifyChat,
         replyInThread: false,
-        title: ok ? 'DSH 插件热更新完成' : 'DSH 插件热更新告警',
+        title: ok ? 'WorkMate 热更新完成' : 'WorkMate 热更新告警',
         text,
       }).catch(() => {})
     }
@@ -624,7 +621,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
   }
 
   throw new Error(
-    '用法：workmate plugin status [--check] | check [--force] | update [bridge|external-agents|all] [--version <vX.Y.Z>] [--detached]',
+    '用法：workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached]',
   )
 }
 
@@ -1086,7 +1083,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   // can detect and fail-closed on cross-process env hijacks (skipped when --session is explicit).
   defaultRequestHeaders =
     !explicitFlagSessionId && envExternalSessionId
-      ? { 'x-lark-external-session-id': envExternalSessionId }
+      ? { 'x-workmate-external-session-id': envExternalSessionId }
       : undefined
   const qSession = sessionId ? `sessionId=${encodeURIComponent(sessionId)}` : ''
   const inAgentSession = Boolean(
@@ -1108,7 +1105,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
         )
       }
       const operatorToken = loadOperatorToken(flags)
-      const headers = { 'x-lark-bridge-operator': operatorToken }
+      const headers = { 'x-workmate-operator': operatorToken }
       if (sub === 'drain') {
         const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 120
         const timeoutMs = Number.isFinite(timeoutSec) ? Math.max(0, timeoutSec * 1000) : 120_000

@@ -79,10 +79,10 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
   })
 
   it('resolves body size limits declaratively from matched routes', () => {
-    expect(LARK_API_ROUTER.resolveMaxBodyBytes('POST', '/api/lark-bridge/agent/send')).toBe(
+    expect(LARK_API_ROUTER.resolveMaxBodyBytes('POST', '/api/workmate/agent/send')).toBe(
       UPLOAD_MAX_BODY_BYTES,
     )
-    expect(LARK_API_ROUTER.resolveMaxBodyBytes('POST', '/api/lark-bridge/bots')).toBe(
+    expect(LARK_API_ROUTER.resolveMaxBodyBytes('POST', '/api/workmate/bots')).toBe(
       DEFAULT_MAX_BODY_BYTES,
     )
   })

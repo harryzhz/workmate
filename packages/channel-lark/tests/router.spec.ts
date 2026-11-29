@@ -979,7 +979,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
       botName: bot.name,
       workingDir: workDir,
       currentDateIso: '2026-11-22',
-      transcriptDigestPath: '/Users/demo/.dsh/lark-bridge/dreaming/dsh-bot/recent-transcripts.md',
+      transcriptDigestPath: '/Users/demo/.workmate/workmate/dreaming/dsh-bot/recent-transcripts.md',
       sessionCount: 4,
       config: bot.experimental.dreaming,
       proactive: bot.experimental.proactive,

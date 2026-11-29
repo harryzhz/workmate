@@ -100,7 +100,7 @@ export class AcpRuntimeClient {
       options.cancelGraceTimeoutMs !== undefined && Number.isFinite(options.cancelGraceTimeoutMs)
         ? Math.max(10, options.cancelGraceTimeoutMs)
         : DEFAULT_CANCEL_GRACE_TIMEOUT_MS
-    this.clientName = options.clientName ?? 'dsh-external-agents'
+    this.clientName = options.clientName ?? 'workmate'
     this.clientVersion = options.clientVersion ?? '0.1.0'
     this.logger = options.logger ?? (() => {})
     this.transportFactory = options.transportFactory ?? ((opts) => new AcpStdioTransport(opts))

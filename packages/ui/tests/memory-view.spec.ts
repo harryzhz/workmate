@@ -416,7 +416,7 @@ describe('MemoryView three-column helpers & memory API transport', () => {
       await bridgeApi.supersedeMemory('mem-5', {
         reason: '新结论替代旧方案',
         title: '采用 SQLite WAL',
-        content: '统一存储于 lark-bridge.db。',
+        content: '统一存储于 workmate.db。',
       })
     } finally {
       configureBridgeTransport(undefined, rpc)
@@ -430,7 +430,7 @@ describe('MemoryView three-column helpers & memory API transport', () => {
       body: {
         reason: '新结论替代旧方案',
         title: '采用 SQLite WAL',
-        content: '统一存储于 lark-bridge.db。',
+        content: '统一存储于 workmate.db。',
       },
     })
   })

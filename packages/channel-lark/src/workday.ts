@@ -1,8 +1,8 @@
 /**
  * Deterministic China statutory holiday & workday calendar utilities.
  *
- * All non-workday / workday judgments in `lark-core`, `dsh-lark-bridge`, and
- * the `lark-bridge workday` CLI MUST go through this module instead of relying
+ * All non-workday / workday judgments in `@workmate/channel-lark`, `@workmate/workbench`, and
+ * the `workmate workday` CLI MUST go through this module instead of relying
  * on LLM guesswork.
  *
  * Official State Council holiday schedules embedded for 2025, 2026, and 2027:

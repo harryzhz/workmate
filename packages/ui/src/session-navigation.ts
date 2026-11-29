@@ -177,7 +177,7 @@ async function ensureSessionInCatalog(
   try {
     await scope.sessions.refresh()
   } catch (err) {
-    console.warn(`[dsh-lark-ui] sessions.refresh() failed while locating "${sid}":`, err)
+    console.warn(`[workmate-ui] sessions.refresh() failed while locating "${sid}":`, err)
     return hasSession(scope.sessions.list.getSnapshot())
   }
   if (isDisposed()) return false
@@ -213,7 +213,7 @@ export async function activateDshSessionDetailed(options: {
     return { ok: false, reason: 'disposed', message: '页面已卸载' }
   }
   if (!found) {
-    console.warn(`[dsh-lark-ui] session "${sid}" does not exist in session catalog after refresh`)
+    console.warn(`[workmate-ui] session "${sid}" does not exist in session catalog after refresh`)
     return {
       ok: false,
       reason: 'not_found',
@@ -237,7 +237,7 @@ export async function activateDshSessionDetailed(options: {
         isDisposed,
       )
     } catch (err) {
-      console.warn(`[dsh-lark-ui] unarchiveSession("${sid}") failed:`, err)
+      console.warn(`[workmate-ui] unarchiveSession("${sid}") failed:`, err)
     }
     if (isDisposed()) {
       return { ok: false, reason: 'disposed', message: '页面已卸载' }
@@ -250,7 +250,7 @@ export async function activateDshSessionDetailed(options: {
     return { ok: true }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
-    console.warn(`[dsh-lark-ui] openSession("${sid}") failed:`, err)
+    console.warn(`[workmate-ui] openSession("${sid}") failed:`, err)
     return {
       ok: false,
       reason: 'open_failed',

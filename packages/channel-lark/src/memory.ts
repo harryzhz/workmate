@@ -380,10 +380,10 @@ export function composeMemoryReminder(input: {
   const detailHint = cleanFilePath
     ? '用 `workmate memory get <id>` 或读上表文件查全文'
     : '用 `workmate memory get <id>` 查全文'
-  const indexOnlyLead = `长期记忆索引（遇相关话题${detailHint}；执行代码操作前以仓库现状为准，读写见 \`lark-bridge\` 技能）：`
+  const indexOnlyLead = `长期记忆索引（遇相关话题${detailHint}；执行代码操作前以仓库现状为准，读写见 \`workmate\` 技能）：`
   const expandedLead = '相关记忆（命中当前话题，执行代码操作前仍以仓库现状为准）：'
-  const remainingLead = `其余记忆目录（遇相关话题${detailHint}；读写见 \`lark-bridge\` 技能）：`
-  const allExpandedFooter = `（${detailHint}；读写见 \`lark-bridge\` 技能）`
+  const remainingLead = `其余记忆目录（遇相关话题${detailHint}；读写见 \`workmate\` 技能）：`
+  const allExpandedFooter = `（${detailHint}；读写见 \`workmate\` 技能）`
 
   const hasExpandedCandidates = expandedCandidates.length > 0
   const hasIndexCandidates = indexCandidates.length > 0
@@ -463,7 +463,7 @@ export function composeMemoryReminder(input: {
 
 /**
  * Generates a human-auditable, strictly budgeted Markdown projection (`MEMORY.md`)
- * under `$DSH_HOME/lark-bridge/memory/<botId>/MEMORY.md`. SQLite remains the single
+ * under `$WORKMATE_HOME/workmate/memory/<botId>/MEMORY.md`. SQLite remains the single
  * source of truth; this file is atomically regenerated after memory mutations.
  */
 export function renderMemoryMarkdownProjection(input: {

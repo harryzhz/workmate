@@ -33,7 +33,7 @@ declare module '@deepseek-ai/dsh-session/types' {
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    /** Read-only catalog and profile registry of enabled external runtimes, provided by `dsh-external-agents`. */
+    /** Read-only catalog and profile registry of enabled external runtimes, provided by `workmate-runtimes`. */
     externalRuntimes: ExternalRuntimeRegistry
   }
 }
@@ -80,7 +80,7 @@ export interface ExternalRuntimeProfileConfig {
   readonly exposeAsPreset?: boolean
 }
 
-/** Full launch profile owned by `dsh-external-agents` (may hold secret env values). */
+/** Full launch profile owned by `workmate-runtimes` (may hold secret env values). */
 export interface ExternalRuntimeProfile {
   readonly id: string
   readonly runtimeId: string

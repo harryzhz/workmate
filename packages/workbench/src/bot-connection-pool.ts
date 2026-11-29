@@ -126,7 +126,7 @@ export class BotConnectionPool {
       if (!bot.enabled) continue
       await this.startBot(bot).catch((err) => {
         const message = err instanceof Error ? err.message : String(err)
-        this.host.ctx.logger.error(`[lark-bridge] failed to start bot "${bot.name}": ${message}`)
+        this.host.ctx.logger.error(`[workmate] failed to start bot "${bot.name}": ${message}`)
         this.host.store.recordEvent({ botId: bot.id, kind: 'error', summary: `启动失败：${message}` })
       })
     }
@@ -637,7 +637,7 @@ export class BotConnectionPool {
         results.push(...chats)
       } catch (err) {
         this.host.ctx.logger.warn(
-          `[lark-bridge] syncJoinedChats(${entry.config.name}) failed: ${err instanceof Error ? err.message : String(err)}`,
+          `[workmate] syncJoinedChats(${entry.config.name}) failed: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }
@@ -845,7 +845,7 @@ export class BotConnectionPool {
           currentBot.name,
         )
         this.host.ctx.logger.warn(
-          `[lark-bridge][bot=${bot.id}] split-brain detected: observed external self message ${ev.messageId} in chat ${ev.chatId} (count=${alert.observedCount})`,
+          `[workmate][bot=${bot.id}] split-brain detected: observed external self message ${ev.messageId} in chat ${ev.chatId} (count=${alert.observedCount})`,
         )
         if (shouldAudit) {
           this.host.store.recordEvent({
@@ -869,7 +869,7 @@ export class BotConnectionPool {
       },
       logger: (level, message) =>
         this.host.ctx.logger[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info'](
-          `[lark-bridge] ${message}`,
+          `[workmate] ${message}`,
         ),
     })
 
@@ -1111,7 +1111,7 @@ export class BotConnectionPool {
       } catch (err) {
         greetError = err instanceof Error ? err.message : String(err)
         this.host.ctx.logger.warn(
-          `[lark-bridge][bot=${bot.id}] failed to greet new group "${chatName || chatId}": ${greetError}`,
+          `[workmate][bot=${bot.id}] failed to greet new group "${chatName || chatId}": ${greetError}`,
         )
       }
     }

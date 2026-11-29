@@ -95,7 +95,7 @@ export class CodexRuntimeClient {
     this.args = options.args ?? DEFAULT_APP_SERVER_ARGS
     this.env = options.env ?? process.env
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
-    this.clientName = options.clientName ?? 'dsh-external-agents'
+    this.clientName = options.clientName ?? 'workmate'
     this.clientVersion = options.clientVersion ?? '0.1.0'
     this.logger = options.logger ?? (() => {})
     this.transportFactory = options.transportFactory ?? ((opts) => new CodexStdioTransport(opts))

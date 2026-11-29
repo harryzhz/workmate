@@ -6,7 +6,7 @@
 > - 领域协议与纯函数（零 DSH 依赖）：[packages/channel-lark/src/memory.ts](../../packages/channel-lark/src/memory.ts)、[packages/channel-lark/src/dreaming.ts](../../packages/channel-lark/src/dreaming.ts)
 > - 存储迁移与仓储：[packages/workbench/src/storage/migrations/003-memory.ts](../../packages/workbench/src/storage/migrations/003-memory.ts)、[packages/workbench/src/storage/memory-repo.ts](../../packages/workbench/src/storage/memory-repo.ts)
 > - 服务编排、首轮注入与 HTTP 路由：[packages/workbench/src/memory-service.ts](../../packages/workbench/src/memory-service.ts)、[packages/workbench/src/inbound-pipeline.ts](../../packages/workbench/src/inbound-pipeline.ts)、[packages/workbench/src/http-memory-routes.ts](../../packages/workbench/src/http-memory-routes.ts)、[packages/workbench/src/dreaming-service.ts](../../packages/workbench/src/dreaming-service.ts)
-> - CLI、技能文档与控制台 UI：[packages/dsh-bundle/bin/lark-bridge.mjs](../../packages/dsh-bundle/bin/lark-bridge.mjs)、[skills/lark-bridge/SKILL.md](../../skills/lark-bridge/SKILL.md)、[packages/ui/src/views/MemoryView.tsx](../../packages/ui/src/views/MemoryView.tsx)、[packages/ui/src/components/MemoryEditDialog.tsx](../../packages/ui/src/components/MemoryEditDialog.tsx)、[packages/ui/src/components/ExperimentalSection.tsx](../../packages/ui/src/components/ExperimentalSection.tsx)
+> - CLI、技能文档与控制台 UI：[packages/cli/bin/workmate.mjs](../../packages/cli/bin/workmate.mjs)、[skills/workmate/SKILL.md](../../skills/workmate/SKILL.md)、[packages/ui/src/views/MemoryView.tsx](../../packages/ui/src/views/MemoryView.tsx)、[packages/ui/src/components/MemoryEditDialog.tsx](../../packages/ui/src/components/MemoryEditDialog.tsx)、[packages/ui/src/components/ExperimentalSection.tsx](../../packages/ui/src/components/ExperimentalSection.tsx)
 
 ---
 
@@ -41,18 +41,18 @@ flowchart TB
         Inbound["InboundPipeline\n新会话首轮 Layer 1 注入"]
         DreamSvc["DreamingService\n分页/去噪/折叠 + MutationTracker\n诚实水位线控制"]
         MemSvc["MemoryService\n业务编排 / 变更追踪 / MEMORY.md 同步"]
-        MemHttp["http-memory-routes.ts\n/api/lark-bridge/memory/*\nOwner vs CLI 鉴权边界"]
+        MemHttp["http-memory-routes.ts\n/api/workmate/memory/*\nOwner vs CLI 鉴权边界"]
         MemRepo["MemoryRepo\nSQLite 事务 / FTS5 + LIKE 混合检索"]
     end
 
     subgraph Storage["运行期持久化 ($WORKMATE_HOME/workmate/)"]
-        DB[("lark-bridge.db (WAL)\nmemory_entries (STRICT)\nmemory_entries_fts (trigram)")]
+        DB[("workmate.db (WAL)\nmemory_entries (STRICT)\nmemory_entries_fts (trigram)")]
         Mirror["memory/<botId>/MEMORY.md\n人类可读只读镜像 (0o600)"]
         Digest["dreaming/<botId>/recent-transcripts.md\n增量会话去噪摘要"]
     end
 
     subgraph Surfaces["交互与工具面"]
-        CLI["lark-bridge memory CLI\nlist / search / get / upsert / supersede / forget"]
+        CLI["workmate memory CLI\nlist / search / get / upsert / supersede / forget"]
         UI["MemoryView & MemoryEditDialog\n主页独立记忆库标签页 + 分类/历史筛选与双时态纠偏"]
     end
 
@@ -137,8 +137,8 @@ Memory 严格遵守 `AGENTS.md` 与 [overview.md](./overview.md) 的产物目录
 
 ```text
 ~/.workmate/workmate/                              # 产品运行期全局数据目录 (0o700)
-├── lark-bridge.db                               # SQLite WAL 唯一真相源 (0o600，含 schema v3)
-├── lark-bridge.db-wal / -shm                    # SQLite WAL 事务日志与共享内存 (0o600)
+├── workmate.db                               # SQLite WAL 唯一真相源 (0o600，含 schema v3)
+├── workmate.db-wal / -shm                    # SQLite WAL 事务日志与共享内存 (0o600)
 ├── memory/                                      # Memory 派生只读镜像目录
 │   └── <botId>/
 │       └── MEMORY.md                            # 人类/Agent 可直接审阅的 Markdown 投影 (0o600, ≤ 200 行 / 12 KB)
@@ -151,14 +151,14 @@ Memory 严格遵守 `AGENTS.md` 与 [overview.md](./overview.md) 的产物目录
 └── bridge.lock                                  # 本机单实例 PID 互斥锁
 
 <workingDir>/                                    # 目标业务代码仓
-├── .dsh-lark-bridge/                            # 仅存放飞书消息附件、待发图表等工作区临时产物 (自动 .gitignore)
+├── .workmate/                            # 仅存放飞书消息附件、待发图表等工作区临时产物 (自动 .gitignore)
 └── .worktrees/                                  # 仅存放主动代码优化的隔离 Git Worktree (自动 .gitignore)
                                                  # ❌ 严禁写入记忆文件，严禁污染 <workingDir>/.local/
 ```
 
 | 产物 | 权威角色 | 写入方式与权限 | 预算与维护策略 |
 | --- | --- | --- | --- |
-| `lark-bridge.db`（`memory_entries` + `memory_entries_fts`） | **唯一真相源（Single Source of Truth）** | SQLite `BEGIN IMMEDIATE` 事务，主表与 FTS5 同步更新，文件权限 `0o600` | Schema Migration v3（`003_memory`）自动无损升级 |
+| `workmate.db`（`memory_entries` + `memory_entries_fts`） | **唯一真相源（Single Source of Truth）** | SQLite `BEGIN IMMEDIATE` 事务，主表与 FTS5 同步更新，文件权限 `0o600` | Schema Migration v3（`003_memory`）自动无损升级 |
 | `memory/<botId>/MEMORY.md` | **只读派生产物（投影镜像）** | 每次记忆变更后 `tmp + chmod 0o600 + renameSync` 原子替换；Auto-Dream 启动前也会刷新 | 严格 ≤ 200 行 / 12 KB，按 `feedback → user → project → reference` 分组，超预算末尾提示使用 CLI 查全量 |
 | `dreaming/<botId>/recent-transcripts.md` | **单批增量摘要输入** | 每批执行前原子覆写（`0o600`） | 单会话预算默认 `5000` 字（可配 `1000~20000`），采用头尾保底采样（首 35% + 尾 58%），保留发言人 `open_id`、被提及成员、话题 `thread_reply_to` 与中断状态；按每批 ≤ 15 会话 / 75 KB 动态切批排空全部未处理会话（可配 `maxSessionsPerRun`，`0` = 全部） |
 | `dreaming/<botId>/memory-audit.md` | **存量记忆体检报告** | Stage 2 执行前零 LLM 预生成（`0o600`） | 标记超期未核验条目、长期零召回冷记忆候选与高重叠标签簇 |
@@ -168,7 +168,7 @@ Memory 严格遵守 `AGENTS.md` 与 [overview.md](./overview.md) 的产物目录
 
 ### 4.2 SQLite Schema v3 与中英文混合检索
 
-Migration `003_memory` 在 `lark-bridge.db` 中创建两张表：
+Migration `003_memory` 在 `workmate.db` 中创建两张表：
 
 1. **主表 `memory_entries`（`STRICT`）**：
    - `idx_memory_bot_status(bot_id, status, pinned DESC, last_verified_ms DESC)`：支撑按 Bot 快速拉取活跃记忆与 UI 列表排序。
@@ -201,7 +201,7 @@ sequenceDiagram
     participant Pipe as InboundPipeline
     participant Mem as MemoryService
     participant Agent as 任意 DSH / 外部 Agent
-    participant CLI as lark-bridge memory CLI
+    participant CLI as workmate memory CLI
     participant DB as SQLite + MEMORY.md
 
     U->>Pipe: 新话题首条消息 (isNewSession = true)
@@ -212,13 +212,13 @@ sequenceDiagram
     Pipe->>Agent: 首轮 <system_reminder> 注入 <memory> 索引
 
     Note over Agent: 回合中按需进入 Layer 2
-    Agent->>CLI: lark-bridge memory search "限流" / get mem-xxx
-    CLI->>Mem: GET /api/lark-bridge/memory (Bearer Token)
+    Agent->>CLI: workmate memory search "限流" / get mem-xxx
+    CLI->>Mem: GET /api/workmate/memory (Bearer Token)
     Mem->>DB: FTS5 / LIKE 检索或查详情 (+recall_count)
     DB-->>Agent: 返回完整记忆 JSON
 
     Note over Agent: 收到用户纠偏或重要长期决策时自编辑
-    Agent->>CLI: lark-bridge memory upsert / supersede / forget
+    Agent->>CLI: workmate memory upsert / supersede / forget
     CLI->>Mem: POST /memory 或 POST /memory/:id/supersede
     Mem->>DB: SQLite 事务写库 + 原子刷新 MEMORY.md
     DB-->>Agent: 返回新条目与 markdownPath
@@ -236,14 +236,14 @@ sequenceDiagram
   2. 类型权重：`feedback (0) < user (1) < project (2) < reference (3)`
   3. 作用域特异度：`chat` / `workspace`（`0`）优先于 `bot` 全局（`1`）
   4. `lastVerifiedAtMs DESC` → `updatedAtMs DESC`
-- **预算上限与极简分层**：最多 **15 条**、总字符 **≤ 1000 字符**，尾部冗余 CLI 完整参数说明统一收口至 `skills/lark-bridge/SKILL.md`，标签属性直接暴露 `file="<dataDir>/memory/<botId>/MEMORY.md"`：
+- **预算上限与极简分层**：最多 **15 条**、总字符 **≤ 1000 字符**，尾部冗余 CLI 完整参数说明统一收口至 `skills/workmate/SKILL.md`，标签属性直接暴露 `file="<dataDir>/memory/<botId>/MEMORY.md"`：
   1. **Query-Aware 命中展开（最多 2 条）**：利用首条用户消息（含引用消息）做毫秒级本地词法/标签打分（短英文词采用词边界匹配防误伤），仅将高相关条目（分数 ≥ 4）展开至 ≤ 180 字要点，并为其预留索引保底预算，防止挤掉置顶/纠偏标题；
   2. **Title-Only 常驻目录**：其余活跃条目仅保留 `[id][置顶?] type: title` 单行锚点（约 35 字符/条），消除 Unknown Unknowns 且避免截断半截正文；超出预算在末尾提示调用 `workmate memory search`。
 - **真实召回计数校准**：被动进入 Title-Only 目录不再虚增 `recallCount`；仅当条目经首轮 Query-Aware 命中展开、或 Agent 通过 CLI 调用 `memory search` / `memory get` 时递增，Web 控制台搜索框键入不计入召回。
 
 ### 5.2 Layer 2（HTTP API、CLI 与鉴权边界）
 
-| 操作 | HTTP 路由（`/api/lark-bridge` 下） | CLI 命令 | Owner Web / Desktop | CLI Bearer Token |
+| 操作 | HTTP 路由（`/api/workmate` 下） | CLI 命令 | Owner Web / Desktop | CLI Bearer Token |
 | --- | --- | --- | --- | --- |
 | 列表与检索 | `GET /memory?botId&sessionId&scope&type&status&q&limit` | `workmate memory list` / `search "<关键词>"` | 允许 | 允许（支持 `sessionId` 自动推断） |
 | 查询详情 | `GET /memory/:id` | `workmate memory get <id>` | 允许 | 允许（自动递增 `recallCount`） |

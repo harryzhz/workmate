@@ -89,7 +89,7 @@ export class TurnReplyDelivery {
       },
       log: (level, message) => {
         this.host.ctx.logger[level](
-          `[lark-bridge][trace=${activeTurn.traceId}][bot=${bot.id}] ${message}`,
+          `[workmate][trace=${activeTurn.traceId}][bot=${bot.id}] ${message}`,
         )
       },
     })
@@ -456,7 +456,7 @@ export class TurnReplyDelivery {
     } else {
       if (interceptedSilentSentinel) {
         this.host.ctx.logger.warn(
-          `[lark-bridge][trace=${latestItem.traceId}][bot=${bot.id}][session=${acquired.sessionId}] intercepted silent sentinel on non-silent turn (trigger=${effectiveDecision.trigger})`,
+          `[workmate][trace=${latestItem.traceId}][bot=${bot.id}][session=${acquired.sessionId}] intercepted silent sentinel on non-silent turn (trigger=${effectiveDecision.trigger})`,
         )
       }
       const fallbackText = interceptedSilentSentinel
@@ -759,7 +759,7 @@ export class TurnReplyDelivery {
     const errorMsg = err instanceof Error ? err.message : String(err)
     await this.closeBatchCot(batchItems, 'interrupted', { notice: errorMsg })
     this.host.ctx.logger.error(
-      `[lark-bridge][trace=${targetTurn.traceId}][bot=${bot.id}][msg=${targetMsg.messageId}] turn handling failed: ${errorMsg}`,
+      `[workmate][trace=${targetTurn.traceId}][bot=${bot.id}][msg=${targetMsg.messageId}] turn handling failed: ${errorMsg}`,
     )
     if (err instanceof TurnAbortedError) {
       for (const item of batchItems) {

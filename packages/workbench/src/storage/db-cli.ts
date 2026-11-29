@@ -6,6 +6,7 @@ import {
   CONFIG_SNAPSHOT_FILENAME,
   DB_FILENAME,
   LEGACY_STATE_FILENAME,
+  ensureWorkmateDbFilename,
   tightenFileMode,
 } from './database.js'
 import {
@@ -72,8 +73,7 @@ export { resolveDataDir }
 
 function resolveDataDir(rawFlag?: string): string {
   if (rawFlag && rawFlag.trim()) return resolve(rawFlag.trim())
-  const endpointFile =
-    process.env.WORKMATE_ENDPOINT_FILE?.trim() || process.env.LARK_BRIDGE_ENDPOINT_FILE?.trim()
+  const endpointFile = process.env.WORKMATE_ENDPOINT_FILE?.trim()
   if (endpointFile) return dirname(resolve(endpointFile))
   const workmateHome = process.env.WORKMATE_HOME?.trim() || process.env.DSH_HOME?.trim()
   if (workmateHome) return join(resolve(workmateHome), 'workmate')
@@ -100,7 +100,9 @@ export function runDbCliCommand(
   flags: Record<string, string | boolean | string[]>,
 ): DbCliResult {
   const dataDir = resolveDataDir(typeof flags['data-dir'] === 'string' ? flags['data-dir'] : undefined)
-  const dbPath = join(dataDir, DB_FILENAME)
+  const dbPath = existsSync(join(dataDir, DB_FILENAME))
+    ? join(dataDir, DB_FILENAME)
+    : ensureWorkmateDbFilename(dataDir)
   const legacyPath = join(dataDir, LEGACY_STATE_FILENAME)
   const snapshotPath = join(dataDir, CONFIG_SNAPSHOT_FILENAME)
   const force = Boolean(flags.force)
@@ -210,7 +212,7 @@ export function runDbCliCommand(
     const outPath =
       typeof flags.out === 'string' && flags.out.trim()
         ? resolve(flags.out.trim())
-        : join(dataDir, 'backups', `lark-bridge.backup-${Date.now()}.db`)
+        : join(dataDir, 'backups', `workmate.backup-${Date.now()}.db`)
     const db = new BridgeDatabase(dbPath, { readOnly: true })
     try {
       db.backupTo(outPath)

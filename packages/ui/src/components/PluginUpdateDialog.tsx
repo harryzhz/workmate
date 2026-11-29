@@ -217,7 +217,7 @@ export function PluginUpdateDialog({
         }
       } catch {
         if (cancelled) return
-        // During bridge self-swap (`removeBundle` -> `installBundle`), `/api/lark-bridge-rpc` is
+        // During WorkMate self-swap (`removeBundle` -> `installBundle`), `/api/workmate-rpc` is
         // briefly unregistered while the host holds the client graph to keep this UI mounted.
         misses += 1
         setReconnecting(true)
@@ -245,8 +245,7 @@ export function PluginUpdateDialog({
   const inFlightTurns = overview?.inFlightTurns ?? 0
   const activeExternalAgents = overview?.activeExternalAgents ?? 0
   const bridgeSeamlessReload = overview?.bridgeSeamlessReload !== false
-  const hasUpdatableExternal = updatableHotPlugins.some((p) => p.id === 'external-agents')
-  const externalUpdateNeedsDrain = hasUpdatableExternal && activeExternalAgents > 0
+  const externalUpdateNeedsDrain = false
   const showSeamlessNotice =
     !externalUpdateNeedsDrain && bridgeSeamlessReload && inFlightTurns > 0 && updatableHotPlugins.length > 0
 
@@ -272,7 +271,7 @@ export function PluginUpdateDialog({
         target,
         ...(options.force ? { force: true } : {}),
       })
-      if (op.items.some((item) => item.id === 'bridge')) {
+      if (op.items.some((item) => item.id === 'workmate')) {
         markPendingSelfReload(op.operationId, activeTab)
       }
       setOperation(op)
@@ -308,12 +307,12 @@ export function PluginUpdateDialog({
     updatableHotPlugins.length === 1 && updatableHotPlugins[0] ? updatableHotPlugins[0].id : 'all'
 
   return (
-    <Modal open onClose={onClose} title="插件版本与热更新" headless className="fb-schedule-dialog fb-update-dialog">
+    <Modal open onClose={onClose} title="WorkMate 版本与热更新" headless className="fb-schedule-dialog fb-update-dialog">
       <div className="fb-schedule-dialog-head">
         <div style={{ minWidth: 0 }}>
-          <div className="fb-schedule-dialog-title">插件版本与热更新</div>
+          <div className="fb-schedule-dialog-title">WorkMate 版本与热更新</div>
           <div className="fb-schedule-dialog-sub">
-            检测 GitHub Release 发布包并原地热重载，无需重启 DSH Web
+            检测 GitHub Release 发布包并原地热重载，无需重启服务
           </div>
         </div>
         <button type="button" className="fb-icon-btn" aria-label="关闭" onClick={onClose}>
@@ -333,8 +332,8 @@ export function PluginUpdateDialog({
             overview?.hotReloadSupported
               ? overview.checkedAtMs
                 ? `最近检查：${formatIsoTime(new Date(overview.checkedAtMs).toISOString())}`
-                : '校验 SHA256 并原地热重载，支持失败回滚；更新飞书桥接不中断在途会话'
-              : overview?.hotReloadUnavailableReason || '请确认 DSH HMR 与 Plugin Manager 已启用'
+                : '校验 SHA256 并原地热重载，支持失败回滚；升级过程不中断在途会话'
+              : overview?.hotReloadUnavailableReason || '请确认 HMR 与 Plugin Manager 已启用'
           }
         >
           <Button
@@ -375,7 +374,7 @@ export function PluginUpdateDialog({
         {showSeamlessNotice && !activeOpId && (
           <div className="fb-update-busy-banner">
             <span>
-              当前有 {inFlightTurns} 个飞书回合运行中，更新飞书桥接将后台保活并在重载后自动续传
+              当前有 {inFlightTurns} 个会话回合运行中，更新 WorkMate 将后台保活并在重载后自动续传
             </span>
           </div>
         )}

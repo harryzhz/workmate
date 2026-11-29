@@ -1,4 +1,4 @@
-/** Wire DTOs served by `/api/lark-bridge/*`. Mirrors the host payloads without importing them. */
+/** Wire DTOs served by `/api/workmate/*`. Mirrors the host payloads without importing them. */
 
 export type GroupReplyMode = 'new-topic' | 'reply' | 'chat'
 export type GroupSessionMode = 'thread' | 'per_message' | 'chat'
@@ -955,7 +955,7 @@ export interface ScheduleView {
   binding: ScheduleBinding
 }
 
-export type ManagedPluginId = 'bridge' | 'external-agents'
+export type ManagedPluginId = 'workmate'
 
 export type PluginSourceKind =
   | 'github-release'

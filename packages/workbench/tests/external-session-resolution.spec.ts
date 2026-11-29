@@ -459,7 +459,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
     writeFileSync(
       endpointFile,
       JSON.stringify({
-        apiBaseUrl: `http://127.0.0.1:${addr.port}/api/lark-bridge`,
+        apiBaseUrl: `http://127.0.0.1:${addr.port}/api/workmate`,
         publicBaseUrl: `http://127.0.0.1:${addr.port}`,
         token: 'tok_demo_test',
       }),
@@ -467,7 +467,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
     )
 
     try {
-      const baseEnv: NodeJS.ProcessEnv = { ...process.env, LARK_BRIDGE_ENDPOINT_FILE: endpointFile }
+      const baseEnv: NodeJS.ProcessEnv = { ...process.env, WORKMATE_ENDPOINT_FILE: endpointFile }
       delete baseEnv.DSH_SESSION_ID
       delete baseEnv.DSH_IN_AGENT_SESSION
       delete baseEnv.ANTIGRAVITY_CONVERSATION_ID
@@ -477,7 +477,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
         env: { ...baseEnv, DSH_IN_AGENT_SESSION: '1', ANTIGRAVITY_CONVERSATION_ID: 'conv-uuid-123' },
       })
       expect(receivedRequests.at(-1)).toEqual({
-        url: '/api/lark-bridge/agent/context?sessionId=ext%3Aconv-uuid-123',
+        url: '/api/workmate/agent/context?sessionId=ext%3Aconv-uuid-123',
         extHeader: 'conv-uuid-123',
       })
 
@@ -490,7 +490,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
         },
       })
       expect(receivedRequests.at(-1)).toEqual({
-        url: '/api/lark-bridge/agent/context?sessionId=session-explicit-9',
+        url: '/api/workmate/agent/context?sessionId=session-explicit-9',
         extHeader: 'conv-uuid-123',
       })
 
@@ -503,7 +503,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
         },
       })
       expect(receivedRequests.at(-1)).toEqual({
-        url: '/api/lark-bridge/agent/context?sessionId=session-manual-7',
+        url: '/api/workmate/agent/context?sessionId=session-manual-7',
         extHeader: undefined,
       })
 

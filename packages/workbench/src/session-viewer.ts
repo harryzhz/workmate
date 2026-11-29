@@ -6,8 +6,8 @@ import { LARK_SESSION_OPEN_PATH } from './session-handoff.js'
 import type { LarkBridgeStore } from './store.js'
 
 export const LARK_VIEWER_PRINCIPAL_KIND = 'lark-viewer' as const
-export const LARK_VIEW_RPC_PATH = '/api/lark-bridge/view/rpc'
-export const LARK_VIEW_STREAM_PATH = '/api/lark-bridge/view/stream'
+export const LARK_VIEW_RPC_PATH = '/api/workmate/view/rpc'
+export const LARK_VIEW_STREAM_PATH = '/api/workmate/view/stream'
 
 const VIEWER_TICKET_DOMAIN = 'lark-viewer:v1:'
 const HEADER_SESSION = 'x-lark-view-session'
@@ -102,7 +102,7 @@ interface ViewerWorkspaceRegistryLike {
 
 /** Minimal global read actions required by DSH's Web shell to display one shared session. */
 export const LARK_VIEWER_GLOBAL_ROLE: ViewerRemoteAccessRole = {
-  name: 'lark-bridge:viewer-global',
+  name: 'workmate:viewer-global',
   resource: 'global',
   actions: [
     'commands/list',
@@ -117,7 +117,7 @@ export const LARK_VIEWER_GLOBAL_ROLE: ViewerRemoteAccessRole = {
 
 /** Strictly read-only actions bound exclusively to the single shared session. */
 export const LARK_VIEWER_SESSION_READ_ROLE: ViewerRemoteAccessRole = {
-  name: 'lark-bridge:viewer-session-read',
+  name: 'workmate:viewer-session-read',
   resource: 'session',
   actions: [
     'commands/list',
@@ -147,7 +147,7 @@ export const LARK_VIEWER_SESSION_READ_ROLE: ViewerRemoteAccessRole = {
 
 /** Read-only workspace visibility limited to the workspace hosting the shared session. */
 export const LARK_VIEWER_WORKSPACE_ROLE: ViewerRemoteAccessRole = {
-  name: 'lark-bridge:viewer-workspace',
+  name: 'workmate:viewer-workspace',
   resource: 'workspace',
   actions: ['workspace/follow'],
 }
@@ -398,7 +398,7 @@ function installLarkViewerCarrier(
     const loc = (globalThis as { location?: { href?: string } }).location
     return doc?.baseURI || loc?.href || '/'
   }
-  const streamUrl = () => new URL('api/lark-bridge/view/stream', baseUri()).href
+  const streamUrl = () => new URL('api/workmate/view/stream', baseUri()).href
   const makeStreamError: CarrierStreamErrorMaker = (message, failure) => {
     const err = new Error(message) as Error & { dshRemoteStreamFailure?: object }
     if (failure.kind === 'remote') err.name = failure.code
@@ -410,7 +410,7 @@ function installLarkViewerCarrier(
     const marker = targetUrl.pathname.lastIndexOf('/api/')
     const apiPath = marker === -1 ? targetUrl.pathname : targetUrl.pathname.slice(marker)
     const rawBody = typeof init.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : undefined
-    const res = await pageFetch(new URL('api/lark-bridge/view/rpc', baseUri()).href, {
+    const res = await pageFetch(new URL('api/workmate/view/rpc', baseUri()).href, {
       method: 'POST',
       credentials: 'same-origin',
       headers: authHeaders,
@@ -536,7 +536,7 @@ export function renderViewerCarrierScript(options: ViewerCarrierScriptOptions): 
 
 /**
  * Transform DSH's native rendered `index.html` so it runs cleanly under
- * `/api/lark-bridge/open?session=...&ticket=...` (2 segments below the app root)
+ * `/api/workmate/open?session=...&ticket=...` (2 segments below the app root)
  * with the read-only transport carrier installed before shell scripts load.
  */
 export function transformViewerIndexHtml(
@@ -584,7 +584,7 @@ export class LarkSessionViewerService {
         })
       } catch (err) {
         this.ctx.logger.warn(
-          `[lark-bridge] failed to register lark-viewer remoteAccess policy: ${err instanceof Error ? err.message : String(err)}`,
+          `[workmate] failed to register lark-viewer remoteAccess policy: ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }
@@ -718,7 +718,7 @@ export class LarkSessionViewerService {
       }
     } catch (err) {
       this.ctx.logger.warn(
-        `[lark-bridge] failed to render read-only viewer page for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+        `[workmate] failed to render read-only viewer page for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
       )
       return { status: 503, error: 'viewer_render_failed' }
     }
@@ -763,7 +763,7 @@ export class LarkSessionViewerService {
     } catch {
       normalizedPath = ''
     }
-    if (!normalizedPath.startsWith('/api/') || normalizedPath.startsWith('/api/lark-bridge')) {
+    if (!normalizedPath.startsWith('/api/') || normalizedPath.startsWith('/api/workmate')) {
       sendViewerJson(res, 403, { ok: false, error: 'route_not_allowed' })
       return
     }

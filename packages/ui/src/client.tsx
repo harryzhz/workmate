@@ -217,7 +217,7 @@ function WorkmateCockpitPage() {
   usePendingSelfReloadNotice(data, setToast)
 
   const opIdentity = data.auth?.openPlatform.authenticated ? data.auth.openPlatform.identity : undefined
-  const bridgePluginStatus = data.pluginUpdates?.plugins.find((p) => p.id === 'bridge')
+  const bridgePluginStatus = data.pluginUpdates?.plugins.find((p) => p.id === 'workmate')
   const runningBridgeVer = bridgePluginStatus?.runningVersion ?? bridgePluginStatus?.installedVersion
   const updatableCount = data.pluginUpdates?.updatableCount ?? 0
 

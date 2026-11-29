@@ -49,7 +49,7 @@ import {
   type RuntimeConcurrencyLimiter,
 } from './runtime-concurrency.js'
 import type { LarkBridgeStore } from './store.js'
-import { LARK_ORIGIN_RECORD_TYPE, type LarkOriginRecord } from './types.js'
+import { isOriginPluginRecordType, LARK_ORIGIN_RECORD_TYPE, type LarkOriginRecord } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
 const SWEEP_INTERVAL_MS = 30_000
@@ -327,7 +327,7 @@ export class ProactiveReminderService {
   }
 
   /**
-   * Structured control-plane silence hook (`lark-bridge silence`) for active reminder sessions.
+   * Structured control-plane silence hook (`workmate silence`) for active reminder sessions.
    */
   markSessionSilent(sessionId: string, reason?: string): boolean {
     const state = this.activeReminderSessions.get(sessionId)
@@ -1422,7 +1422,7 @@ export class ProactiveReminderService {
       const rec = pluginRecordOf(ev as never) as
         | { type?: string; data?: unknown; payload?: unknown }
         | undefined
-      if (rec?.type === LARK_ORIGIN_RECORD_TYPE) {
+      if (rec && isOriginPluginRecordType(rec.type)) {
         const value = rec.data ?? rec.payload
         if (value && typeof value === 'object') return value as LarkOriginRecord
       }

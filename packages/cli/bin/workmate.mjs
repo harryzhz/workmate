@@ -157,6 +157,7 @@ function locatePackageRoot() {
 
 function locateKernelBinary(packageRoot) {
   const localCandidates = [
+    join(homedir(), '.local', 'bin', 'dsh'),
     join(packageRoot, 'packages/cli/node_modules/.bin/dsh'),
     join(packageRoot, 'node_modules/.bin/dsh'),
   ]
@@ -173,7 +174,11 @@ function locateKernelBinary(packageRoot) {
   throw new Error('未找到 WorkMate 运行内核（@deepseek-ai/dsh）。请先执行 pnpm install 或运行安装脚本。')
 }
 
-function ensureWorkmateProfile(workmateHome, profileName, packageRoot) {
+function isRemoteReleaseSpec(spec) {
+  return typeof spec === 'string' && /^https?:\/\/.+\.tgz(?:$|[?#])/i.test(spec.trim())
+}
+
+function ensureWorkmateProfile(workmateHome, profileName, packageRoot, options = {}) {
   const profileDir = join(workmateHome, 'profiles', profileName)
   mkdirSync(profileDir, { recursive: true })
 
@@ -199,9 +204,11 @@ function ensureWorkmateProfile(workmateHome, profileName, packageRoot) {
   }
 
   pkg.private = true
+  const existingDep = pkg.dependencies?.[WORKMATE_PACKAGE_NAME]
+  const preserveRemoteRelease = !options.forceLink && isRemoteReleaseSpec(existingDep)
   pkg.dependencies = {
     ...(pkg.dependencies ?? {}),
-    [WORKMATE_PACKAGE_NAME]: `link:${packageRoot}`,
+    [WORKMATE_PACKAGE_NAME]: preserveRemoteRelease ? existingDep : `link:${packageRoot}`,
   }
   const existingBundles = Array.isArray(pkg.dsh?.profile?.bundles)
     ? pkg.dsh.profile.bundles.filter((b) => typeof b === 'string')
@@ -229,28 +236,30 @@ function ensureWorkmateProfile(workmateHome, profileName, packageRoot) {
     writeFileSync(patchPath, '[]\n', 'utf8')
   }
 
-  const scopeDir = join(profileDir, 'node_modules', '@harryzhz')
-  mkdirSync(scopeDir, { recursive: true })
-  const linkPath = join(scopeDir, 'workmate')
-  let needsLink = true
-  if (existsSync(linkPath)) {
-    try {
-      const stat = lstatSync(linkPath)
-      if (stat.isSymbolicLink() && realpathSync(linkPath) === packageRoot) {
-        needsLink = false
-      } else {
-        unlinkSync(linkPath)
-      }
-    } catch {
+  if (!preserveRemoteRelease) {
+    const scopeDir = join(profileDir, 'node_modules', '@harryzhz')
+    mkdirSync(scopeDir, { recursive: true })
+    const linkPath = join(scopeDir, 'workmate')
+    let needsLink = true
+    if (existsSync(linkPath)) {
       try {
-        unlinkSync(linkPath)
+        const stat = lstatSync(linkPath)
+        if (stat.isSymbolicLink() && realpathSync(linkPath) === packageRoot) {
+          needsLink = false
+        } else {
+          unlinkSync(linkPath)
+        }
       } catch {
-        // Ignore cleanup failure.
+        try {
+          unlinkSync(linkPath)
+        } catch {
+          // Ignore cleanup failure.
+        }
       }
     }
-  }
-  if (needsLink) {
-    symlinkSync(packageRoot, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+    if (needsLink) {
+      symlinkSync(packageRoot, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+    }
   }
 
   return profileDir
@@ -548,7 +557,7 @@ async function runStatus(args) {
   const dataDir = join(workmateHome, 'workmate')
   let dbStatus = null
   try {
-    if (existsSync(join(dataDir, 'lark-bridge.db'))) {
+    if (existsSync(join(dataDir, 'workmate.db')) || existsSync(join(dataDir, 'lark-bridge.db'))) {
       dbStatus = runDbCliCommand('status', { 'data-dir': dataDir })
     }
   } catch {

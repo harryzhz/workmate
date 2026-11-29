@@ -413,7 +413,7 @@ export class TurnRecoveryCoordinator {
     })
       .catch((err) => {
         this.host.ctx.logger.warn(
-          `[lark-bridge][bot=${bot.id}][msg=${item.messageId}] live hot-reload reattach failed: ${err instanceof Error ? err.message : String(err)}`,
+          `[workmate][bot=${bot.id}][msg=${item.messageId}] live hot-reload reattach failed: ${err instanceof Error ? err.message : String(err)}`,
         )
       })
       .finally(() => {
@@ -470,7 +470,7 @@ export class TurnRecoveryCoordinator {
         0,
       )
 
-      // 0. Reclaim a surviving live host agent (from seamless `dsh-lark-bridge` hot-reload) if present.
+      // 0. Reclaim a surviving live host agent (from seamless `workmate` hot-reload) if present.
       const liveAgent = item.sessionId
         ? this.host.sessions.reclaimLiveAgent(item.sessionId)
         : undefined
@@ -630,7 +630,7 @@ export class TurnRecoveryCoordinator {
     })
       .catch((err) => {
         this.host.ctx.logger.warn(
-          `[lark-bridge][bot=${bot.id}][msg=${item.messageId}] auto-resume failed: ${err instanceof Error ? err.message : String(err)}`,
+          `[workmate][bot=${bot.id}][msg=${item.messageId}] auto-resume failed: ${err instanceof Error ? err.message : String(err)}`,
         )
       })
       .finally(() => {

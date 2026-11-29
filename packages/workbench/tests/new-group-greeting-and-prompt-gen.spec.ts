@@ -166,7 +166,7 @@ describe('BotConnectionPool.handleBotAddedToChat', () => {
   })
 })
 
-describe('PromptGeneratorService and POST /api/lark-bridge/generate-prompt', () => {
+describe('PromptGeneratorService and POST /api/workmate/generate-prompt', () => {
   const dirs: string[] = []
   const stores: LarkBridgeStore[] = []
 

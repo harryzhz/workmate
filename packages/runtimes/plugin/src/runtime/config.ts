@@ -265,13 +265,11 @@ export function buildRuntimeEnv(
     process.env.DSH_HOME?.trim() ||
     join(homedir(), '.workmate')
   const workmateBinDir = join(workmateHome, 'workmate', 'bin')
-  const legacyBridgeBinDir = join(workmateHome, 'lark-bridge', 'bin')
   const userLocalBinDir = join(homedir(), '.local', 'bin')
   const traeBinDir = join(homedir(), '.trae', 'bin')
   const currentPath = process.env.PATH ?? ''
   const pathParts = [
     workmateBinDir,
-    legacyBridgeBinDir,
     userLocalBinDir,
     traeBinDir,
     ...currentPath.split(delimiter).filter(Boolean),

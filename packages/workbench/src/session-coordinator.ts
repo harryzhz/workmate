@@ -588,7 +588,7 @@ export class SessionCoordinator {
 
   /**
    * Reclaim a live host agent (and its stashed `AgentHandle`, if any) after a seamless
-   * `dsh-lark-bridge` hot-reload without creating or restarting the agent.
+   * `workmate` hot-reload without creating or restarting the agent.
    */
   reclaimLiveAgent(sessionId: string): Agent | undefined {
     const dataDirKey = this.host.dataDir ?? ''

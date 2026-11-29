@@ -207,7 +207,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     expect(digestContent).not.toContain('<lark_context')
     expect(archivedSessions).toHaveLength(1)
 
-    // 3. Owner Web endpoint POST /api/lark-bridge/bots/dsh-agent/dream runs on demand; CLI token is rejected with 403.
+    // 3. Owner Web endpoint POST /api/workmate/bots/dsh-agent/dream runs on demand; CLI token is rejected with 403.
     const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:3880')
     const manager = {
       store,
@@ -222,7 +222,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
 
     const cliRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/dsh-agent/dream',
+      url: '/api/workmate/bots/dsh-agent/dream',
       headers: { authorization: `Bearer ${cliAuth.token}` },
     })
     expect(cliRes.status).toBe(403)
@@ -230,7 +230,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     nextDreamReply = '已核查当前代码库，无需新增记忆'
     const webRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/bots/dsh-agent/dream',
+      url: '/api/workmate/bots/dsh-agent/dream',
       body: { force: true },
     })
     expect(webRes.status).toBe(200)
@@ -238,8 +238,8 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     expect((webRes.json.dreamState as { lastSummary: string }).lastSummary).toContain('已核查当前代码库')
     expect(archivedSessions.length).toBeGreaterThanOrEqual(2)
 
-    // 4. GET /api/lark-bridge/bindings exposes unified dreamSessions (both runs preserved), and DELETE removes finished entries.
-    const bindingsRes = await invokeHandler(handler, { url: '/api/lark-bridge/bindings' })
+    // 4. GET /api/workmate/bindings exposes unified dreamSessions (both runs preserved), and DELETE removes finished entries.
+    const bindingsRes = await invokeHandler(handler, { url: '/api/workmate/bindings' })
     expect(bindingsRes.status).toBe(200)
     const dreamSessions = bindingsRes.json.dreamSessions as Array<Record<string, unknown>>
     expect(dreamSessions).toHaveLength(2)
@@ -260,7 +260,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     const olderSessionId = String(dreamSessions[1]?.sessionId)
     const delRes = await invokeHandler(handler, {
       method: 'DELETE',
-      url: `/api/lark-bridge/dream-sessions/${encodeURIComponent(olderSessionId)}`,
+      url: `/api/workmate/dream-sessions/${encodeURIComponent(olderSessionId)}`,
     })
     expect(delRes.status).toBe(200)
     expect(store.listDreamSessions()).toHaveLength(1)
@@ -280,7 +280,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     })
     const delRunningRes = await invokeHandler(handler, {
       method: 'DELETE',
-      url: '/api/lark-bridge/dream-sessions/sess-dream-running',
+      url: '/api/workmate/dream-sessions/sess-dream-running',
     })
     expect(delRunningRes.status).toBe(400)
   })
@@ -343,7 +343,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
         },
       ],
     }
-    writeFileSync(join(dataDir, 'lark-bridge-state.json'), JSON.stringify(legacyState, null, 2), 'utf8')
+    writeFileSync(join(dataDir, 'state.json'), JSON.stringify(legacyState, null, 2), 'utf8')
 
     // First load migrates both latest dreamState and older auditEvent without duplicating latest
     const store1 = new LarkBridgeStore(dataDir)

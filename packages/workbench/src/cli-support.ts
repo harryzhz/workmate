@@ -26,8 +26,8 @@ export interface OperatorAuthToken {
 }
 
 export const OPERATOR_TOKEN_FILENAME = 'operator-token'
-export const OPERATOR_TOKEN_HEADER = 'x-lark-bridge-operator'
-export const EXTERNAL_SESSION_ID_HEADER = 'x-lark-external-session-id'
+export const OPERATOR_TOKEN_HEADER = 'x-workmate-operator'
+export const EXTERNAL_SESSION_ID_HEADER = 'x-workmate-external-session-id'
 
 /**
  * Separate host-operator secret (`0600`) for maintenance operations like graceful
@@ -122,7 +122,7 @@ export function ensureCliAuthEndpoint(
     const cleanBase = normalizeHttpOrigin(base)
     if (!cleanBase) return
     currentBase = cleanBase
-    const apiBaseUrl = `${cleanBase}/api/lark-bridge`
+    const apiBaseUrl = `${cleanBase}/api/workmate`
     atomicWrite(
       endpointFile,
       `${JSON.stringify({ apiBaseUrl, publicBaseUrl: cleanBase, token, updatedAtMs: Date.now() }, null, 2)}\n`,
@@ -138,7 +138,7 @@ export function ensureCliAuthEndpoint(
   return {
     endpointFile,
     get apiBaseUrl(): string {
-      return currentBase ? `${currentBase}/api/lark-bridge` : ''
+      return currentBase ? `${currentBase}/api/workmate` : ''
     },
     token,
     verify(candidate: string | undefined): boolean {
@@ -161,9 +161,9 @@ export interface BundledAssetPaths {
 }
 
 /**
- * Locate bundled `lark-bridge.mjs` and `SKILL.md` in both standalone npm/bundle
- * installations (`dist/index.js` -> `../bin/lark-bridge.mjs`) and monorepo
- * development checkouts (`packages/dsh-lark-bridge/dist/` -> `../../dsh-bundle/bin/`).
+ * Locate bundled `workmate.mjs` and `SKILL.md` in both standalone npm/bundle
+ * installations (`dist/index.js` -> `./workmate.mjs`) and monorepo
+ * development checkouts (`packages/workbench/dist/` -> `../../cli/bin/workmate.mjs`).
  */
 export function resolveBundledAssetPaths(baseDir = __dirname): BundledAssetPaths {
   const cliCandidates = [
@@ -188,10 +188,7 @@ export function resolveBundledAssetPaths(baseDir = __dirname): BundledAssetPaths
 
 export function isDefaultDshHomeDataDir(dataDir: string, homeDir = homedir()): boolean {
   const resolved = resolve(dataDir)
-  return (
-    resolved === resolve(homeDir, '.workmate', 'workmate') ||
-    resolved === resolve(homeDir, '.dsh', 'lark-bridge')
-  )
+  return resolved === resolve(homeDir, '.workmate', 'workmate')
 }
 
 export interface InstallLocalCliOptions {
@@ -200,10 +197,10 @@ export interface InstallLocalCliOptions {
   readonly homeDir?: string
   readonly agentsHome?: string
   /**
-   * Mirror CLI wrapper into `~/.local/bin` and Agent skill into `$AGENTS_HOME/skills/lark-bridge`.
-   * Defaults to `isDefaultDshHomeDataDir(dataDir, homeDir)` so secondary isolated `DSH_HOME`
-   * instances (e.g. E2E/staging) still install `<dataDir>/bin/lark-bridge` without overwriting
-   * host-global `~/.local/bin/lark-bridge` or `~/.agents/skills/lark-bridge`.
+   * Mirror CLI wrapper into `~/.local/bin` and Agent skill into `$AGENTS_HOME/skills/workmate`.
+   * Defaults to `isDefaultDshHomeDataDir(dataDir, homeDir)` so secondary isolated `WORKMATE_HOME`
+   * instances (e.g. E2E/staging) still install `<dataDir>/bin/workmate` without overwriting
+   * host-global `~/.local/bin/workmate` or `~/.agents/skills/workmate`.
    */
   readonly syncGlobalPaths?: boolean
 }
@@ -215,10 +212,10 @@ export function buildCliWrapperContent(options: {
   readonly isElectron?: boolean
   readonly platform?: NodeJS.Platform
   /**
-   * When true (used for host-global `~/.local/bin/lark-bridge`), yield to caller's `DSH_HOME`
-   * or `LARK_BRIDGE_ENDPOINT_FILE` so `DSH_HOME=~/.dsh-e2e lark-bridge ...` targets that home.
-   * When false (default, used for instance-local `<dataDir>/bin/lark-bridge`), bind to this
-   * instance unless `LARK_BRIDGE_ENDPOINT_FILE` is explicitly set.
+   * When true (used for host-global `~/.local/bin/workmate`), yield to caller's `WORKMATE_HOME`
+   * or `WORKMATE_ENDPOINT_FILE` so `WORKMATE_HOME=~/.workmate-e2e workmate ...` targets that home.
+   * When false (default, used for instance-local `<dataDir>/bin/workmate`), bind to this
+   * instance unless `WORKMATE_ENDPOINT_FILE` is explicitly set.
    */
   readonly respectDshHome?: boolean
 }): { readonly fileName: string; readonly content: string } {
@@ -229,8 +226,8 @@ export function buildCliWrapperContent(options: {
 
   if (platform === 'win32') {
     const endpointLine = respectDshHome
-      ? `if not defined LARK_BRIDGE_ENDPOINT_FILE if not defined DSH_HOME set "LARK_BRIDGE_ENDPOINT_FILE=${options.endpointFile}"`
-      : `if not defined LARK_BRIDGE_ENDPOINT_FILE set "LARK_BRIDGE_ENDPOINT_FILE=${options.endpointFile}"`
+      ? `if not defined WORKMATE_ENDPOINT_FILE if not defined WORKMATE_HOME set "WORKMATE_ENDPOINT_FILE=${options.endpointFile}"`
+      : `if not defined WORKMATE_ENDPOINT_FILE set "WORKMATE_ENDPOINT_FILE=${options.endpointFile}"`
     const lines = [
       '@echo off',
       'setlocal',
@@ -244,12 +241,12 @@ export function buildCliWrapperContent(options: {
 
   const endpointLines = respectDshHome
     ? [
-        'if [ -z "${WORKMATE_ENDPOINT_FILE:-}" ] && [ -z "${LARK_BRIDGE_ENDPOINT_FILE:-}" ] && [ -z "${WORKMATE_HOME:-}" ] && [ -z "${DSH_HOME:-}" ]; then',
+        'if [ -z "${WORKMATE_ENDPOINT_FILE:-}" ] && [ -z "${WORKMATE_HOME:-}" ]; then',
         `  export WORKMATE_ENDPOINT_FILE="${options.endpointFile}"`,
         'fi',
       ]
     : [
-        'if [ -z "${WORKMATE_ENDPOINT_FILE:-}" ] && [ -z "${LARK_BRIDGE_ENDPOINT_FILE:-}" ]; then',
+        'if [ -z "${WORKMATE_ENDPOINT_FILE:-}" ]; then',
         `  export WORKMATE_ENDPOINT_FILE="${options.endpointFile}"`,
         'fi',
       ]
@@ -280,7 +277,7 @@ function writeWrapperFile(
     }
   } catch (err) {
     logger?.warn?.(
-      `[lark-bridge] skipped CLI wrapper in ${binDir}: ${err instanceof Error ? err.message : String(err)}`,
+      `[workmate] skipped CLI wrapper in ${binDir}: ${err instanceof Error ? err.message : String(err)}`,
     )
   }
 }

@@ -392,7 +392,7 @@ describe('createExternalAgentRouter HMR lifecycle ownership', () => {
 
     const sid = brandString<SessionId>('session-hmr-survivor-1')
 
-    // Generation 1 of dsh-external-agents
+    // Generation 1 of workmate-runtimes
     const gen1 = createFakePooledRegistry('gen1')
     const router1 = createExternalAgentRouter(host.rootCtx, {
       registry: gen1.registry,
@@ -426,7 +426,7 @@ describe('createExternalAgentRouter HMR lifecycle ownership', () => {
     handle1.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'stale followup' }] }))
     await handle1.agent.whenIdle()
 
-    // Generation 2 of dsh-external-agents mounts with a fresh AcpRuntimePool.
+    // Generation 2 of workmate-runtimes mounts with a fresh AcpRuntimePool.
     const gen2 = createFakePooledRegistry('gen2')
     const router2 = createExternalAgentRouter(host.rootCtx, {
       registry: gen2.registry,
@@ -588,5 +588,75 @@ describe('createExternalAgentRouter HMR lifecycle ownership', () => {
 
     await router.dispose()
     await gen.registry.dispose()
+  })
+
+  it('preserves running external agents across hot-reload dispose({ preserveRunning: true }) while tearing down idle agents immediately', async () => {
+    const host = createFakeHostEnv()
+    const ownerFork = host.rootCtx.plugin({ name: 'owner-hot-reload-preserve', apply() {} })
+    await ownerFork.await()
+
+    let releaseRunningTurn!: () => void
+    let runningTurnStarted!: () => void
+    const startedPromise = new Promise<void>((r) => {
+      runningTurnStarted = r
+    })
+    const activeTurnPromise = new Promise<AcpTurnResult>((resolve) => {
+      releaseRunningTurn = () => resolve({ text: 'completed after hot reload', stopReason: 'end_turn' })
+    })
+
+    const gen = createFakePooledRegistry('preserve-hot-reload', async (_sid, prompt) => {
+      const text = prompt.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+      if (text.includes('long-turn')) {
+        runningTurnStarted()
+        return await activeTurnPromise
+      }
+      return { text: 'quick', stopReason: 'end_turn' }
+    })
+    const router = createExternalAgentRouter(host.rootCtx, {
+      registry: gen.registry,
+      captured: host.captured,
+      idleEvictMs: 0,
+    })
+
+    const idleSid = brandString<SessionId>('session-preserve-idle')
+    const runningSid = brandString<SessionId>('session-preserve-running')
+
+    const idleHandle = await router.createAgent(ownerFork.ctx, {
+      sessionId: idleSid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+    idleHandle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'quick-turn' }] }))
+    await idleHandle.agent.whenIdle()
+
+    const runningHandle = await router.createAgent(ownerFork.ctx, {
+      sessionId: runningSid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+    runningHandle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'long-turn' }] }))
+    await startedPromise
+    expect(runningHandle.agent.status).toBe('running')
+
+    // Dispose router in hot-reload preservation mode: idle agent closes now, running agent stays alive
+    const { deferredCleanups } = await router.dispose({ preserveRunning: true })
+    expect(deferredCleanups).toHaveLength(1)
+    expect(host.liveAgents.has(idleSid)).toBe(false)
+    expect(host.liveAgents.has(runningSid)).toBe(true)
+    expect(runningHandle.agent.status).toBe('running')
+
+    // Finish the in-flight turn -> deferred cleanup disposes the agent automatically
+    releaseRunningTurn()
+    await Promise.allSettled(deferredCleanups)
+    expect(host.liveAgents.has(runningSid)).toBe(false)
+
+    const turnEnds = host.sessionRecords
+      .get(runningSid)!
+      .events.filter((e) => e.type === 'turn/end') as Array<{ data: { reason: { kind: string } } }>
+    expect(turnEnds).toHaveLength(1)
+    expect(turnEnds[0]!.data.reason.kind).toBe('completed')
+
+    await gen.registry.dispose()
+    await ownerFork.dispose()
   })
 })

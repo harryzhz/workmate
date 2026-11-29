@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
-export const LARK_SESSION_OPEN_PATH = '/api/lark-bridge/open'
+export const LARK_SESSION_OPEN_PATH = '/api/workmate/open'
 
 export interface LoopbackConnectionAuth {
   admit(req: IncomingMessage): { peer: unknown } | { rejection: 401 | 403 | 503 }
@@ -470,7 +470,7 @@ function matchesAnyAllowedAuthority(
 }
 
 /**
- * Unified session-open handler for `GET /api/lark-bridge/open`:
+ * Unified session-open handler for `GET /api/workmate/open`:
  * - Pure loopback deployments (Desktop / local `dsh web`): delegates strictly to
  *   `handleLoopbackSessionOpen` (Desktop handoff or local Owner bounce).
  * - Non-loopback deployments (LAN / server / reverse proxy): never mints `launchToken`;
@@ -589,7 +589,7 @@ export async function handleSessionOpen(
 }
 
 /**
- * Loopback-only session handoff endpoint (`GET /api/lark-bridge/open`).
+ * Loopback-only session handoff endpoint (`GET /api/workmate/open`).
  * In DSH Desktop, prefers switching directly to the session inside the Desktop
  * app and bringing its window to the front; falls back smoothly to an
  * authenticated same-origin Web bounce when Desktop is unavailable or `mode=web`.

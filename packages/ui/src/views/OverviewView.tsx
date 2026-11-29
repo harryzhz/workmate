@@ -95,8 +95,8 @@ export function OverviewView({
               </div>
               <div className="fb-alert-detail">
                 {pluginUpdates?.hotReloadSupported
-                  ? '支持原地免重启热更新，飞书桥接升级不中断在途会话'
-                  : pluginUpdates?.hotReloadUnavailableReason || '点击查看插件更新详情'}
+                  ? '支持原地免重启热更新，后台保活在途会话并在重载后自动续传'
+                  : pluginUpdates?.hotReloadUnavailableReason || '点击查看版本更新详情'}
               </div>
             </div>
             <Button size="sm" variant="primary" onClick={onOpenPluginUpdates}>

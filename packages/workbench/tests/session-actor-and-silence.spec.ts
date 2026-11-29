@@ -305,7 +305,7 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
     // Agent calls `lark-bridge silence --reason "常规确认语"` via HTTP API.
     const silenceRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
       method: 'POST',
-      path: '/api/lark-bridge/agent/silence',
+      path: '/api/workmate/agent/silence',
       body: { sessionId: listenerSessionId, reason: '常规确认语，无需打扰' },
       isCliAuthenticated: true,
       principalKind: 'cli',
@@ -394,7 +394,7 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
 
     const deniedRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
       method: 'POST',
-      path: '/api/lark-bridge/agent/silence',
+      path: '/api/workmate/agent/silence',
       body: { sessionId, reason: '不应允许显式提及静默' },
       isCliAuthenticated: true,
       principalKind: 'cli',
@@ -432,7 +432,7 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
 
     const allowedRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
       method: 'POST',
-      path: '/api/lark-bridge/agent/silence',
+      path: '/api/workmate/agent/silence',
       body: { sessionId, reason: '同事间旁白，无需插话' },
       isCliAuthenticated: true,
       principalKind: 'cli',

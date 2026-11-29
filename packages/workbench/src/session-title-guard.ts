@@ -194,7 +194,7 @@ export class SessionTitleGuard {
               }
             }
             this.ctx.logger.info(
-              `[lark-bridge] repaired polluted session title for ${sid} -> "${clean}"`,
+              `[workmate] repaired polluted session title for ${sid} -> "${clean}"`,
             )
           } catch {
             // Best-effort historical title repair.
@@ -224,7 +224,7 @@ export class SessionTitleGuard {
       if (!this.warnedHostDrift && typeof svc.rename === 'function') {
         this.warnedHostDrift = true
         this.ctx.logger?.warn?.(
-          '[lark-bridge] sessionTitle host provider hook unavailable; falling back to reactive session/title sanitization',
+          '[workmate] sessionTitle host provider hook unavailable; falling back to reactive session/title sanitization',
         )
       }
       return
@@ -245,7 +245,7 @@ export class SessionTitleGuard {
       if (!this.warnedHostDrift) {
         this.warnedHostDrift = true
         this.ctx.logger?.warn?.(
-          `[lark-bridge] sessionTitle provider wrap skipped (${err instanceof Error ? err.message : String(err)}); using reactive fallback`,
+          `[workmate] sessionTitle provider wrap skipped (${err instanceof Error ? err.message : String(err)}); using reactive fallback`,
         )
       }
     }

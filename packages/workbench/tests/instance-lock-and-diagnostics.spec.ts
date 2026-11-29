@@ -281,7 +281,7 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
 
       const diagRes = await dispatchLarkApiRequest({} as never, fakeManager as never, {
         method: 'GET',
-        path: '/api/lark-bridge/diagnostics',
+        path: '/api/workmate/diagnostics',
         isCliAuthenticated: true,
         principalKind: 'cli',
       })
@@ -301,7 +301,7 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
       // Cockpit embeds alerts; events filterable by traceId.
       const cockpitRes = await dispatchLarkApiRequest({} as never, fakeManager as never, {
         method: 'GET',
-        path: '/api/lark-bridge/cockpit',
+        path: '/api/workmate/cockpit',
         isCliAuthenticated: false,
         principalKind: 'owner',
       })
@@ -309,7 +309,7 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
 
       const traceRes = await dispatchLarkApiRequest({} as never, fakeManager as never, {
         method: 'GET',
-        path: '/api/lark-bridge/events?traceId=tr_deadbeef',
+        path: '/api/workmate/events?traceId=tr_deadbeef',
         isCliAuthenticated: true,
         principalKind: 'cli',
       })
@@ -318,7 +318,7 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
       // Clear split-brain requires owner session.
       const cliClear = await dispatchLarkApiRequest({} as never, fakeManager as never, {
         method: 'POST',
-        path: '/api/lark-bridge/diagnostics/split-brain/bot-diag/clear',
+        path: '/api/workmate/diagnostics/split-brain/bot-diag/clear',
         isCliAuthenticated: true,
         principalKind: 'cli',
       })
@@ -326,7 +326,7 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
 
       const ownerClear = await dispatchLarkApiRequest({} as never, fakeManager as never, {
         method: 'POST',
-        path: '/api/lark-bridge/diagnostics/split-brain/bot-diag/clear',
+        path: '/api/workmate/diagnostics/split-brain/bot-diag/clear',
         isCliAuthenticated: false,
         principalKind: 'owner',
       })
@@ -348,7 +348,7 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
             encoding: 'utf8',
             env: {
               ...process.env,
-              LARK_BRIDGE_ENDPOINT_FILE: join(dir, 'nonexistent-endpoint.json'),
+              WORKMATE_ENDPOINT_FILE: join(dir, 'nonexistent-endpoint.json'),
             },
           },
         )

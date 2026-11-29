@@ -80,7 +80,7 @@ export async function mountWrappedAgentLoop(
   })
 
   const bridgeFiber = loopCtx.plugin({
-    name: 'dsh-external-agents-loop-proxy',
+    name: 'workmate-runtimes-loop-proxy',
     apply(subCtx: Context) {
       subCtx.provide('agents', agentsProxy)
       subCtx.provide('sessionProjections', projectionsProxy)
@@ -119,9 +119,23 @@ export interface ExternalAgentRouterOptions {
   readonly teardownIdleGraceMs?: number
 }
 
+export interface ManagedExternalAgentRouterDisposeOptions {
+  /**
+   * When true (during a WorkMate hot-reload self-swap), idle external agents are
+   * torn down immediately while actively running external agents are allowed to
+   * finish their in-flight turn before cleaning up in the background.
+   */
+  readonly preserveRunning?: boolean
+}
+
+export interface ManagedExternalAgentRouterDisposeResult {
+  /** Background cleanup promises for running agents preserved across hot-reload. */
+  readonly deferredCleanups: readonly Promise<void>[]
+}
+
 export interface ManagedExternalAgentRouter extends AgentFactory {
   /** Stop accepting new external agents and tear down every live external agent created by this router. */
-  dispose(): Promise<void>
+  dispose(options?: ManagedExternalAgentRouterDisposeOptions): Promise<ManagedExternalAgentRouterDisposeResult>
 }
 
 async function waitWithTimeout(task: Promise<void>, timeoutMs: number): Promise<'settled' | 'timeout'> {
@@ -236,7 +250,10 @@ export function createExternalAgentRouter(
   }: ExternalAgentRouterOptions,
 ): ManagedExternalAgentRouter {
   let active = true
-  const liveDisposers = new Set<() => Promise<void>>()
+  const liveEntries = new Set<{
+    readonly agent: ExternalAgent
+    readonly dispose: () => Promise<void>
+  }>()
   const inFlightOps = new Set<Promise<unknown>>()
 
   const trackOp = <T>(op: Promise<T>): Promise<T> => {
@@ -364,9 +381,10 @@ export function createExternalAgentRouter(
       }
     }
 
-    liveDisposers.add(dispose)
+    const liveEntry = { agent, dispose }
+    liveEntries.add(liveEntry)
     untrack = () => {
-      liveDisposers.delete(dispose)
+      liveEntries.delete(liveEntry)
     }
 
     try {
@@ -529,19 +547,40 @@ export function createExternalAgentRouter(
       )
     },
 
-    async dispose(): Promise<void> {
+    async dispose(
+      options?: ManagedExternalAgentRouterDisposeOptions,
+    ): Promise<ManagedExternalAgentRouterDisposeResult> {
       active = false
-      const firstPass = [...liveDisposers]
-      if (firstPass.length > 0) {
-        await Promise.allSettled(firstPass.map((fn) => fn()))
+      const preserveRunning = Boolean(options?.preserveRunning)
+      const deferredCleanups: Promise<void>[] = []
+
+      const drainEntries = async (): Promise<void> => {
+        const snapshot = [...liveEntries]
+        const immediate: Array<() => Promise<void>> = []
+        for (const entry of snapshot) {
+          if (preserveRunning && entry.agent.status === 'running') {
+            liveEntries.delete(entry)
+            const deferred = Promise.resolve(entry.agent.whenIdle())
+              .catch(() => {})
+              .finally(() => entry.dispose().catch(() => {}))
+            deferredCleanups.push(deferred)
+          } else {
+            immediate.push(entry.dispose)
+          }
+        }
+        if (immediate.length > 0) {
+          await Promise.allSettled(immediate.map((fn) => fn()))
+        }
       }
+
+      await drainEntries()
       if (inFlightOps.size > 0) {
         await Promise.allSettled([...inFlightOps])
       }
-      if (liveDisposers.size > 0) {
-        const remainder = [...liveDisposers]
-        await Promise.allSettled(remainder.map((fn) => fn()))
+      if (liveEntries.size > 0) {
+        await drainEntries()
       }
+      return { deferredCleanups }
     },
   }
 }

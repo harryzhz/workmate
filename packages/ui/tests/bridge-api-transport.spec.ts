@@ -46,7 +46,7 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
         if (req.path === '/dream-sessions/sess-dream-1' && req.method === 'DELETE') {
           return { ok: true, value: { ok: true } }
         }
-        return { ok: false, error: { code: 'lark-bridge/error', message: 'not_found' } }
+        return { ok: false, error: { code: 'workmate/error', message: 'not_found' } }
       },
     }
 
@@ -80,25 +80,25 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
 
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(calls).toEqual([
-      { channel: '/api', endpoint: 'lark-bridge-rpc', payload: { method: 'GET', path: '/bots' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/bots' } },
       {
         channel: '/api',
-        endpoint: 'lark-bridge-rpc',
+        endpoint: 'workmate-rpc',
         payload: { method: 'POST', path: '/fs/dirs', body: { parentPath: '/tmp', name: 'new-dir' } },
       },
-      { channel: '/api', endpoint: 'lark-bridge-rpc', payload: { method: 'GET', path: '/auth/open-platform/apps' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/auth/open-platform/apps' } },
       {
         channel: '/api',
-        endpoint: 'lark-bridge-rpc',
+        endpoint: 'workmate-rpc',
         payload: {
           method: 'POST',
           path: '/bots/import-existing',
           body: { larkAppId: 'cli_demo', defaultWorkingDir: '~', agentPreset: 'standard' },
         },
       },
-      { channel: '/api', endpoint: 'lark-bridge-rpc', payload: { method: 'GET', path: '/bindings' } },
-      { channel: '/api', endpoint: 'lark-bridge-rpc', payload: { method: 'DELETE', path: '/dream-sessions/sess-dream-1' } },
-      { channel: '/api', endpoint: 'lark-bridge-rpc', payload: { method: 'DELETE', path: '/bots/missing' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/bindings' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/dream-sessions/sess-dream-1' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/bots/missing' } },
     ])
   })
 

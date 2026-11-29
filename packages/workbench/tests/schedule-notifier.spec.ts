@@ -65,7 +65,7 @@ function invokeHandler(
   })
 }
 
-describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-bridge/schedules', () => {
+describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmate/schedules', () => {
   it('injects bound group delivery context (without dumping member rosters) into scheduled prompts and delivers notifications', async () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
@@ -183,7 +183,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
 
     // 1. Implicit inheritance + weekday rule formatting in GET /schedules
-    const list1 = await invokeHandler(handler, { url: '/api/lark-bridge/schedules' })
+    const list1 = await invokeHandler(handler, { url: '/api/workmate/schedules' })
     expect(list1.status).toBe(200)
     const views1 = list1.json.schedules as Array<Record<string, unknown>>
     expect(views1).toHaveLength(2)
@@ -206,7 +206,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 2. Bind sched-explicit to oc_team and verify <system_reminder source="lark_schedule"> injection!
     await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/schedules/sched-explicit',
+      url: '/api/workmate/schedules/sched-explicit',
       body: {
         enabled: true,
         targets: [{ botId: 'dsh-bot', chatId: 'oc_team' }],
@@ -310,7 +310,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     sendScheduleMessage.mockClear()
     await invokeHandler(handler, {
       method: 'PUT',
-      url: '/api/lark-bridge/schedules/sched-explicit',
+      url: '/api/workmate/schedules/sched-explicit',
       body: {
         enabled: true,
         targets: [{ botId: 'dsh-bot', chatId: 'oc_ops' }],
@@ -489,7 +489,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 1. Bound group session with custom group workingDir & override runtime -> auto-backfills groupDir + agy
     const res1 = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/agent/schedules',
+      url: '/api/workmate/agent/schedules',
       body: {
         sessionId: 'sess-custom-group',
         title: '群独立目录巡检',
@@ -510,7 +510,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 2. Group without custom workingDir -> inherits Bot defaultWorkingDir + Bot agentPreset
     const res2 = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/agent/schedules',
+      url: '/api/workmate/agent/schedules',
       body: {
         botId: 'dsh-bot',
         chatId: 'oc_inherit_group',
@@ -528,7 +528,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 3. Unbound standalone call (no chatId, falls back to default bot) -> still backfills Bot defaultWorkingDir
     const res3 = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/agent/schedules',
+      url: '/api/workmate/agent/schedules',
       body: {
         title: '全局默认目录任务',
         prompt: '生成周报草稿',
@@ -544,7 +544,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 4. Explicit cwd overrides Group/Bot workingDir
     const res4 = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/agent/schedules',
+      url: '/api/workmate/agent/schedules',
       body: {
         sessionId: 'sess-custom-group',
         cwd: customDir,
@@ -564,7 +564,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     const missingDir = join(dataDir, 'does-not-exist-dir')
     const resBad = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/agent/schedules',
+      url: '/api/workmate/agent/schedules',
       body: {
         sessionId: 'sess-custom-group',
         cwd: missingDir,
@@ -694,7 +694,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     notifier.stop()
   })
 
-  it('supports updating and deleting schedules via /api/lark-bridge/agent/schedules/:id with auth and validation', async () => {
+  it('supports updating and deleting schedules via /api/workmate/agent/schedules/:id with auth and validation', async () => {
     const dataDir = makeTempDir()
     const repoDir = makeTempDir()
     const nextDir = makeTempDir()
@@ -807,7 +807,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 1. Update timing to daily 07:00
     const resTiming = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       body: {
         timing: { kind: 'daily', daily: { time: '07:00:00', time_zone: 'Asia/Shanghai' } },
       },
@@ -825,7 +825,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 2. Update cwd alone preserves existing agentPreset; pause & resume work
     const resCwd = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       body: { cwd: nextDir, active: false },
     })
     expect(resCwd.status).toBe(200)
@@ -842,28 +842,28 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 3. Validation failures: empty patch, bad active type, nonexistent cwd, session-target cwd edit
     const resEmpty = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       body: {},
     })
     expect(resEmpty.status).toBe(400)
 
     const resBadActive = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       body: { active: 'false' },
     })
     expect(resBadActive.status).toBe(400)
 
     const resBadCwd = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       body: { cwd: join(dataDir, 'missing-dir') },
     })
     expect(resBadCwd.status).toBe(400)
 
     const resSessionTarget = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-session-1',
+      url: '/api/workmate/agent/schedules/sched-session-1',
       body: { cwd: nextDir },
     })
     expect(resSessionTarget.status).toBe(400)
@@ -871,7 +871,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 4. Not found (404) & conflict (409)
     const resMissing = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-missing',
+      url: '/api/workmate/agent/schedules/sched-missing',
       body: { title: '新标题' },
     })
     expect(resMissing.status).toBe(404)
@@ -880,7 +880,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     forceConflict = true
     const resConflict = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       body: { title: '冲突标题' },
     })
     expect(resConflict.status).toBe(409)
@@ -891,7 +891,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     const opHeaders = { [OPERATOR_TOKEN_HEADER]: manager.operatorAuth.token }
     const resOpPatch = await invokeHandler(handler, {
       method: 'PATCH',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       headers: opHeaders,
       body: { title: '禁止修改' },
     })
@@ -899,7 +899,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
 
     const resOpDel = await invokeHandler(handler, {
       method: 'DELETE',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
       headers: opHeaders,
     })
     expect(resOpDel.status).toBe(403)
@@ -907,7 +907,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     // 6. Delete removes host task and cascades to bridge schedule binding
     const resDel = await invokeHandler(handler, {
       method: 'DELETE',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
     })
     expect(resDel.status).toBe(200)
     expect(resDel.json).toEqual({
@@ -920,7 +920,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
 
     const resDelAgain = await invokeHandler(handler, {
       method: 'DELETE',
-      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      url: '/api/workmate/agent/schedules/sched-daily-1',
     })
     expect(resDelAgain.status).toBe(404)
 
@@ -949,13 +949,13 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
     })
     await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
     const addr = server.address() as { port: number }
-    const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/lark-bridge`
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
 
     const cliScript = resolve(import.meta.dirname, '../../cli/bin/workmate.mjs')
     const env = {
       ...process.env,
-      LARK_BRIDGE_API_URL: apiBaseUrl,
-      LARK_BRIDGE_CLI_TOKEN: token,
+      WORKMATE_API_URL: apiBaseUrl,
+      WORKMATE_CLI_TOKEN: token,
     }
 
     try {
@@ -967,7 +967,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
       expect(JSON.parse(updateOut).ok).toBe(true)
       expect(received[0]).toEqual({
         method: 'PATCH',
-        url: '/api/lark-bridge/agent/schedules/sched-cli-1',
+        url: '/api/workmate/agent/schedules/sched-cli-1',
         auth: `Bearer ${token}`,
         body: {
           timing: { kind: 'daily', daily: { time: '07:00:00', time_zone: 'Asia/Shanghai' } },
@@ -980,7 +980,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
       })
       expect(received[1]).toEqual({
         method: 'PATCH',
-        url: '/api/lark-bridge/agent/schedules/sched-cli-1',
+        url: '/api/workmate/agent/schedules/sched-cli-1',
         auth: `Bearer ${token}`,
         body: { active: false },
       })
@@ -991,7 +991,7 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-br
       })
       expect(received[2]).toEqual({
         method: 'DELETE',
-        url: '/api/lark-bridge/agent/schedules/sched-cli-1',
+        url: '/api/workmate/agent/schedules/sched-cli-1',
         auth: `Bearer ${token}`,
         body: undefined,
       })

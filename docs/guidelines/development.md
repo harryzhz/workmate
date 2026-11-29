@@ -50,7 +50,7 @@
 单元测试与静态检查不能替代真实运行环境的联调验收。除纯文档修改外，所有需求开发与缺陷修复在交付闭环前，均须在独立隔离的本地 E2E 环境中完成端到端真实验证，通过后再合入 `main`：
 
 ### 2.1 隔离 E2E 环境与自动验收群脱敏原则
-- **优先使用独立隔离的本地 E2E 实例（推荐）**：在本机维护与正式实例（默认 `~/.dsh`）完全隔离的常驻 E2E DSH Web 实例（独立 `DSH_HOME` 如 `~/.workmate-e2e`、独立端口、独立测试机器人与专用测试群）。`workmate` 会自动为非默认 `DSH_HOME` 实例隔离私有 `<dataDir>/bin/lark-bridge` 而不覆写宿主机全局 `~/.local/bin/lark-bridge` 与 Skill。PR 验收时直接将 E2E 实例挂载到当前 PR worktree 的构建产物并重启 E2E 服务，全程不中断或污染正式实例；多个并行 worktree 同时进入验收或合入主干阶段时，应通过本机互斥租约锁排队串行占用 E2E 实例与主干构建重启流程（支持崩溃按 PID/TTL 自动回收死锁，避免相互抢占覆盖）。
+- **优先使用独立隔离的本地 E2E 实例（推荐）**：在本机维护与正式实例（默认 `~/.dsh`）完全隔离的常驻 E2E DSH Web 实例（独立 `DSH_HOME` 如 `~/.workmate-e2e`、独立端口、独立测试机器人与专用测试群）。`workmate` 会自动为非默认 `DSH_HOME` 实例隔离私有 `<dataDir>/bin/workmate` 而不覆写宿主机全局 `~/.local/bin/workmate` 与 Skill。PR 验收时直接将 E2E 实例挂载到当前 PR worktree 的构建产物并重启 E2E 服务，全程不中断或污染正式实例；多个并行 worktree 同时进入验收或合入主干阶段时，应通过本机互斥租约锁排队串行占用 E2E 实例与主干构建重启流程（支持崩溃按 PID/TTL 自动回收死锁，避免相互抢占覆盖）。
 - **未配置独立 E2E 环境时的回退规则**：
   - **飞书端发起的任务**：默认以当前触发任务所在的飞书群聊/话题作为端到端验收目标，无需再次向用户索要测试群。
   - **用户显式提供了验收群**：自动使用用户提供的验收群执行端到端实测。
@@ -76,8 +76,8 @@
   - **CLI 免重启更新**：
     ```bash
     # 查看状态与检测 GitHub Release 新版本
-    lark-bridge plugin status --check
-    lark-bridge plugin check
+    workmate plugin status --check
+    workmate plugin check
 
     # 宿主机终端直接执行免重启热更新（可指定 bridge | external-agents | all）
     workmate plugin update all
@@ -95,7 +95,7 @@
 
 | 命令 | 说明 |
 | --- | --- |
-| `pnpm build` | 构建各子包并生成根目录双端 DSH Bundle（`dist/index.js`、`dist/client.js`、`dist/lark-bridge.mjs`） |
+| `pnpm build` | 构建各子包并生成根目录双端 DSH Bundle（`dist/index.js`、`dist/client.js`、`dist/workmate.mjs`） |
 | `pnpm build:bundle` | 仅执行 `scripts/prepare-root.mjs` 重新打包根目录 Bundle |
 | `pnpm typecheck` | 全仓库 TypeScript 类型检查 |
 | `pnpm test` | 运行 Vitest 单元测试（自动排除 `.worktrees/**` 与 `.local/**`） |
@@ -112,7 +112,7 @@
 本仓库面向 GitHub 公开发布，完整运行期与开源安全规范见 [SECURITY.md](../../SECURITY.md)。提交代码、测试、文档、配置或媒体资源前逐项确认：
 
 1. **禁止非公开信息与运行期状态文件**：
-   - 严禁提交真实密钥、App Secret、OAuth Token、Cookie、Bearer Token、私钥及运行期状态文件（`lark-bridge.db*`、`config.snapshot.json`、`bridge.lock`、`lark-bridge-state*.json`、`state.json`、`cli-endpoint.json`、`open-platform-session.json`、`user-oauth-tokens.json`）。
+   - 严禁提交真实密钥、App Secret、OAuth Token、Cookie、Bearer Token、私钥及运行期状态文件（`workmate.db*`、`config.snapshot.json`、`bridge.lock`、`lark-bridge-state*.json`、`state.json`、`cli-endpoint.json`、`open-platform-session.json`、`user-oauth-tokens.json`）。
    - 严禁提交真实飞书租户、群聊、成员或应用的真实 ID（`cli_*`、`ou_*`、`oc_*`、`on_*`、`om_*`）、真实姓名、个人邮箱、手机号及宿主机真实绝对路径（如 `/Users/<真实用户名>`）。
    - 严禁提交公司/组织内部系统名称、内部域名、私有 npm registry 镜像源、未公开产品/内部版本代号，以及直接复制自真实生产环境的告警文本、日志、错误码或业务源码文件名/行号；严禁在注释、测试或文档中提及或暗示任何非公开/内部版本的存在。
 2. **测试夹具与示例脱敏约定**：

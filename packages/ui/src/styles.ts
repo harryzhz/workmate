@@ -1,4 +1,4 @@
-const STYLE_ELEMENT_ID = 'dsh-lark-bridge-styles'
+const STYLE_ELEMENT_ID = 'workmate-styles'
 
 /**
  * Page-level layout only. Controls come from `@deepseek-ai/dsh-client-ui-primitives`;

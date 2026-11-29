@@ -29,9 +29,10 @@ import {
   calcPercentiles,
   P2P_CHAT_FILTER_VALUE,
 } from './storage/observability-repo.js'
+import { DB_FILENAME } from './storage/database.js'
 import type { LarkBridgeStore } from './store.js'
 import {
-  LARK_ORIGIN_RECORD_TYPE,
+  isOriginPluginRecordType,
   type BridgeLifecycleStatus,
   type LarkDiagnosticAlert,
   type LarkOriginRecord,
@@ -1343,7 +1344,7 @@ export class ObservabilityService {
     if (!found && liveSession && typeof liveSession.snapshotEvents === 'function') {
       const originEvent = liveSession
         .snapshotEvents()
-        .find((e) => (e as { type?: string }).type === LARK_ORIGIN_RECORD_TYPE)
+        .find((e) => isOriginPluginRecordType((e as { type?: string }).type))
       if (originEvent) {
         const origin = (originEvent as unknown as { data?: LarkOriginRecord }).data
         if (origin?.botId) {
@@ -2182,9 +2183,9 @@ export class ObservabilityService {
           'backups',
           'memory',
           'dreaming',
-          'lark-bridge.db',
-          'lark-bridge.db-wal',
-          'lark-bridge.db-shm',
+          DB_FILENAME,
+          `${DB_FILENAME}-wal`,
+          `${DB_FILENAME}-shm`,
         ]),
       ),
       dshHome ? measureDirectoryAsync(join(dshHome, 'sessions')) : Promise.resolve({ bytes: 0, fileCount: 0 }),
@@ -2197,7 +2198,7 @@ export class ObservabilityService {
 
     // Fallback check for db file size if in-memory DB returned 0
     const effectiveDbBytes =
-      dbBytes || (await safeFileSizeAsync(join(dataDir, 'lark-bridge.db')))
+      dbBytes || (await safeFileSizeAsync(join(dataDir, DB_FILENAME)))
 
     const rawCategories: Array<Omit<StorageCategoryEntry, 'sharePct'>> = [
       {
@@ -2211,7 +2212,7 @@ export class ObservabilityService {
       {
         id: 'bridge_db',
         label: 'WorkMate 主库 (SQLite)',
-        pathLabel: `${dataDirName}/lark-bridge.db`,
+        pathLabel: `${dataDirName}/${DB_FILENAME}`,
         scope: 'bridge',
         bytes: effectiveDbBytes,
         fileCount: effectiveDbBytes > 0 ? 1 : 0,
@@ -2219,7 +2220,7 @@ export class ObservabilityService {
       {
         id: 'bridge_wal',
         label: 'SQLite WAL / SHM',
-        pathLabel: `${dataDirName}/lark-bridge.db-wal`,
+        pathLabel: `${dataDirName}/${DB_FILENAME}-wal`,
         scope: 'bridge',
         bytes: walShmBytes,
         fileCount: walShmBytes > 0 ? 2 : 0,

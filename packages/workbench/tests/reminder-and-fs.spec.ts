@@ -393,7 +393,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
                 id: sid,
                 snapshotEvents: () => [
                   {
-                    type: 'plugin:lark-bridge/origin',
+                    type: 'plugin:workmate/origin',
                     ignorable: true,
                     data: {
                       botId: 'alert-bot',
@@ -513,7 +513,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
 
     const runRes = await invokeHandler(handler, {
       method: 'POST',
-      url: `/api/lark-bridge/reminders/${encodeURIComponent(fresh.id)}/run`,
+      url: `/api/workmate/reminders/${encodeURIComponent(fresh.id)}/run`,
       body: { async: true },
     })
     expect(runRes.status).toBe(200)
@@ -1231,7 +1231,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
     // 1. CLI trying to pass creationMode: 'silent' on a confirm-mode bot must NOT bypass pending_confirm
     const cliCreate = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/reminders',
+      url: '/api/workmate/reminders',
       headers: { authorization: `Bearer ${cliAuth.token}` },
       body: {
         botId: 'confirm-bot',
@@ -1250,7 +1250,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
     // 2. Attempting to execute the unapproved reminder via /run (CLI or service) must be rejected
     const cliRun = await invokeHandler(handler, {
       method: 'POST',
-      url: `/api/lark-bridge/reminders/${encodeURIComponent(created.id)}/run`,
+      url: `/api/workmate/reminders/${encodeURIComponent(created.id)}/run`,
       headers: { authorization: `Bearer ${cliAuth.token}` },
       body: { async: true },
     })
@@ -1263,7 +1263,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
     // 3. Malformed percent-encoded path must return 400 cleanly instead of throwing unhandled URIError
     const badPath = await invokeHandler(handler, {
       method: 'GET',
-      url: '/api/lark-bridge/%E0%A4%A',
+      url: '/api/workmate/%E0%A4%A',
     })
     expect(badPath.status).toBe(400)
     expect(badPath.json.ok).toBe(false)
@@ -1297,7 +1297,7 @@ describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {
     // CLI bearer token must be strictly blocked on /fs/dirs
     const cliDenied = await invokeHandler(handler, {
       method: 'GET',
-      url: `/api/lark-bridge/fs/dirs?path=${encodeURIComponent(browseRoot)}`,
+      url: `/api/workmate/fs/dirs?path=${encodeURIComponent(browseRoot)}`,
       headers: { authorization: `Bearer ${cliAuth.token}` },
     })
     expect(cliDenied.status).toBe(403)
@@ -1305,14 +1305,14 @@ describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {
     // Owner Web session lists only directories (including hidden flag) and expands ~
     const homeRes = await invokeHandler(handler, {
       method: 'GET',
-      url: '/api/lark-bridge/fs/dirs?path=~',
+      url: '/api/workmate/fs/dirs?path=~',
     })
     expect(homeRes.status).toBe(200)
     expect(homeRes.json.path).toBe(homedir())
 
     const listRes = await invokeHandler(handler, {
       method: 'GET',
-      url: `/api/lark-bridge/fs/dirs?path=${encodeURIComponent(browseRoot)}`,
+      url: `/api/workmate/fs/dirs?path=${encodeURIComponent(browseRoot)}`,
     })
     expect(listRes.status).toBe(200)
     const entries = listRes.json.entries as Array<{ name: string; hidden: boolean }>
@@ -1321,10 +1321,10 @@ describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {
       { name: 'alpha-service', path: join(browseRoot, 'alpha-service'), hidden: false },
     ])
 
-    // Create a new subdirectory via POST /api/lark-bridge/fs/dirs
+    // Create a new subdirectory via POST /api/workmate/fs/dirs
     const createRes = await invokeHandler(handler, {
       method: 'POST',
-      url: '/api/lark-bridge/fs/dirs',
+      url: '/api/workmate/fs/dirs',
       body: { parentPath: browseRoot, name: 'new-workspace' },
     })
     expect(createRes.status).toBe(201)
@@ -1935,7 +1935,7 @@ describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {
                 id: sid,
                 snapshotEvents: () => [
                   {
-                    type: 'plugin:lark-bridge/origin',
+                    type: 'plugin:workmate/origin',
                     ignorable: true,
                     data: {
                       botId: 'dream-bot',

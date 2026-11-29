@@ -16,7 +16,7 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 ## 开发工作流（默认规则）
 
 - **Worktree + 分支 + PR**：新需求或修复默认基于最新 `origin/main` 在 `.worktrees/<slug>` 新建独立 worktree 与功能分支（如 `feat/<slug>`、`fix/<slug>`、`docs/<slug>`）开发，**禁止直接在 `main` 分支提交**（除非用户明确要求）。完成后推送分支并向 `main` 发起 GitHub PR；自动化门禁、CI 与隔离 E2E 验证全部通过后合入 `main` 并清理 worktree 与已合并分支（详见 [docs/guidelines/development.md](./docs/guidelines/development.md)）。
-- **产物目录边界**：本仓库研发临时产物、截图与 E2E 控制脚本统一放 `.local/`（已 gitignore）；产品运行产物放 `$WORKMATE_HOME/workmate/`、`<workingDir>/.dsh-lark-bridge/` 与 `<workingDir>/.worktrees/`，**严禁将产品运行产物写入目标工作区的 `.local/`**。
+- **产物目录边界**：本仓库研发临时产物、截图与 E2E 控制脚本统一放 `.local/`（已 gitignore）；产品运行产物放 `$WORKMATE_HOME/workmate/`、`<workingDir>/.workmate/` 与 `<workingDir>/.worktrees/`，**严禁将产品运行产物写入目标工作区的 `.local/`**。
 - **合并前门禁**：提交与发起 PR 前必须全部通过：
   ```bash
   pnpm build && pnpm typecheck && pnpm test && pnpm run check:privacy
@@ -32,8 +32,8 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 
 ## 核心红线（每次必守）
 
-- **防腐层与能力驱动**：`packages/channel-lark` 不得依赖任何 `@deepseek-ai/*` 包；工作台与前端统一经 `RuntimeCatalog` / `/api/lark-bridge/runtimes` 动态发现运行时能力，禁止硬编码引擎分支或各 Agent 私有记忆路径。
-- **鉴权与会话安全**：`/api/lark-bridge/*` 与 `/api/lark-bridge-rpc` 必须显式执行 `ctx.connection.admit(req)` 或受限 CLI Bearer Token 的 fail-closed 鉴权；敏感端点严格限定 Owner，绝不向群聊消息泄露主 `launchToken`。
+- **防腐层与能力驱动**：`packages/channel-lark` 不得依赖任何 `@deepseek-ai/*` 包；工作台与前端统一经 `RuntimeCatalog` / `/api/workmate/runtimes` 动态发现运行时能力，禁止硬编码引擎分支或各 Agent 私有记忆路径。
+- **鉴权与会话安全**：`/api/workmate/*` 与 `/api/workmate-rpc` 必须显式执行 `ctx.connection.admit(req)` 或受限 CLI Bearer Token 的 fail-closed 鉴权；敏感端点严格限定 Owner，绝不向群聊消息泄露主 `launchToken`。
 - **UI 规范与验收标准一致**：修改 `packages/ui` 与 `packages/brand` 必须遵守 [docs/guidelines/ui.md](./docs/guidelines/ui.md)（简洁美观、信息减法优先、复用 `--dsw-*` 令牌零硬编码颜色、所有页面共用统一自适应 `.fb-container`、局部交互不扰全局、配置控件右对齐与原位下钻防双弹框）。
 - **开源与隐私红线**：仓库面向 GitHub 公开，严禁提交真实凭据、Token、运行期状态文件、真实飞书 ID（`cli_*`/`ou_*`/`oc_*`/`on_*`/`om_*`）、真实群名、宿主机真实路径或未脱敏媒体资源，提交前必过 `pnpm run check:privacy`（详见 [SECURITY.md](./SECURITY.md)）。
 

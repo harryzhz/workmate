@@ -44,9 +44,9 @@ import type {
   UserSearchHit,
 } from './types.js'
 
-const API_BASE = '/api/lark-bridge'
+const API_BASE = '/api/workmate'
 const RPC_CHANNEL = '/api'
-const RPC_ENDPOINT = 'lark-bridge-rpc'
+const RPC_ENDPOINT = 'workmate-rpc'
 
 export interface BridgeConnectionRpcLike {
   call(

@@ -56,10 +56,15 @@ const SENSITIVE_FILENAMES = new Set([
   'config.snapshot.json',
 ])
 
+const LEGACY_SOURCE_DB_FILENAMES = [DB_FILENAME, 'lark-bridge.db', 'bridge.db'] as const
+
 const SKIP_EPHEMERAL_ENTRIES = new Set([
   DB_FILENAME,
   `${DB_FILENAME}-wal`,
   `${DB_FILENAME}-shm`,
+  'lark-bridge.db',
+  'lark-bridge.db-wal',
+  'lark-bridge.db-shm',
   'bridge.db',
   'bridge.db-wal',
   'bridge.db-shm',
@@ -67,6 +72,7 @@ const SKIP_EPHEMERAL_ENTRIES = new Set([
   'state.db-wal',
   'state.db-shm',
   'bridge.lock',
+  'workmate.lock',
   'cli-endpoint.json',
   'operator-token',
   'plugin-update-status.json',
@@ -75,6 +81,14 @@ const SKIP_EPHEMERAL_ENTRIES = new Set([
   'logs',
 ])
 
+function findDbInDir(dir: string): string | undefined {
+  for (const name of LEGACY_SOURCE_DB_FILENAMES) {
+    const p = join(dir, name)
+    if (existsSync(p)) return p
+  }
+  return undefined
+}
+
 function expandHome(raw: string): string {
   return resolve(raw.trim().replace(/^~(?=\/|$)/, homedir()))
 }
@@ -82,25 +96,29 @@ function expandHome(raw: string): string {
 function resolveSourcePaths(rawFrom?: string): {
   readonly sourceHome?: string
   readonly sourceDataDir: string
+  readonly srcDbPath: string
 } {
   const candidate = rawFrom?.trim()
     ? expandHome(rawFrom)
     : join(homedir(), '.dsh')
 
-  if (existsSync(join(candidate, DB_FILENAME))) {
-    return { sourceDataDir: candidate }
+  const directDb = findDbInDir(candidate)
+  if (directDb) {
+    return { sourceDataDir: candidate, srcDbPath: directDb }
   }
   const nestedLark = join(candidate, 'lark-bridge')
-  if (existsSync(join(nestedLark, DB_FILENAME))) {
-    return { sourceHome: candidate, sourceDataDir: nestedLark }
+  const nestedLarkDb = findDbInDir(nestedLark)
+  if (nestedLarkDb) {
+    return { sourceHome: candidate, sourceDataDir: nestedLark, srcDbPath: nestedLarkDb }
   }
   const nestedWorkmate = join(candidate, 'workmate')
-  if (existsSync(join(nestedWorkmate, DB_FILENAME))) {
-    return { sourceHome: candidate, sourceDataDir: nestedWorkmate }
+  const nestedWorkmateDb = findDbInDir(nestedWorkmate)
+  if (nestedWorkmateDb) {
+    return { sourceHome: candidate, sourceDataDir: nestedWorkmate, srcDbPath: nestedWorkmateDb }
   }
 
   throw new Error(
-    `未在源路径中找到 ${DB_FILENAME}（已检查 ${candidate} 与 ${nestedLark}）。请使用 --from 指定正确的源目录。`,
+    `未在源路径中找到数据库文件（已检查 ${candidate} 与 ${nestedLark}）。请使用 --from 指定正确的源目录。`,
   )
 }
 
@@ -178,7 +196,7 @@ function snapshotSqliteDb(srcDbPath: string, destDbPath: string): void {
 }
 
 export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrationReport {
-  const { sourceHome, sourceDataDir } = resolveSourcePaths(options.from)
+  const { sourceHome, sourceDataDir, srcDbPath } = resolveSourcePaths(options.from)
   const targetHome = options.to?.trim()
     ? expandHome(options.to)
     : expandHome(process.env.WORKMATE_HOME?.trim() || join(homedir(), '.workmate'))
@@ -188,7 +206,6 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
     throw new Error(`源目录与目标目录相同（${sourceDataDir}），无需迁移。`)
   }
 
-  const srcDbPath = join(sourceDataDir, DB_FILENAME)
   const destDbPath = join(targetDataDir, DB_FILENAME)
   const dryRun = Boolean(options.dryRun)
   const force = Boolean(options.force)

@@ -146,8 +146,8 @@ describe('plugin-updater pure helpers', () => {
         'https://github.com/harryzhz/workmate/releases/latest/download/workmate.tgz',
       ).kind,
     ).toBe('github-release')
-    expect(classifySourceSpec('link:/Users/demo/dsh-lark-bridge').kind).toBe('local-link')
-    expect(classifySourceSpec('file:/Users/demo/dsh-external-agents').kind).toBe('local-file')
+    expect(classifySourceSpec('link:/Users/demo/workmate').kind).toBe('local-link')
+    expect(classifySourceSpec('file:/Users/demo/workmate').kind).toBe('local-file')
     expect(classifySourceSpec('^0.4.0').kind).toBe('registry')
     expect(classifySourceSpec('github:harryzhz/workmate').kind).toBe('git')
   })
@@ -163,24 +163,25 @@ describe('plugin-updater pure helpers', () => {
 
 describe('PluginUpdateService release detection & restart-free hot update', () => {
   it('checks GitHub API with ETag and falls back to 302 redirect on rate limit', async () => {
-    const profileDir = makeTempDir('dsh-prof-')
-    const dataDir = makeTempDir('dsh-data-')
+    const profileDir = makeTempDir('wm-prof-')
+    const dataDir = makeTempDir('wm-data-')
     writeProfileFixtures(
       profileDir,
       {
         '@harryzhz/workmate':
           'https://github.com/harryzhz/workmate/releases/download/v0.3.6/harryzhz-workmate-0.3.6.tgz',
-        '@harryzhz/dsh-external-agents':
-          'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.3.1/harryzhz-dsh-external-agents-0.3.1.tgz',
       },
       {
         '@harryzhz/workmate': '0.3.6',
-        '@harryzhz/dsh-external-agents': '0.3.1',
       },
     )
 
+    let simulateRateLimit = false
     const fetchImpl: FetchLike = async (url, init) => {
       if (url === 'https://api.github.com/repos/harryzhz/workmate/releases/latest') {
+        if (simulateRateLimit) {
+          return new Response('rate limited', { status: 403 })
+        }
         return new Response(
           JSON.stringify({
             tag_name: 'v0.4.0',
@@ -199,18 +200,15 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
           { status: 200, headers: { 'content-type': 'application/json', etag: '"etag-1"' } },
         )
       }
-      if (url === 'https://api.github.com/repos/harryzhz/dsh-external-agents/releases/latest') {
-        return new Response('rate limited', { status: 403 })
-      }
-      if (url === 'https://github.com/harryzhz/dsh-external-agents/releases/latest' && init?.method === 'HEAD') {
+      if (url === 'https://github.com/harryzhz/workmate/releases/latest' && init?.method === 'HEAD') {
         return new Response(null, {
           status: 302,
-          headers: { location: 'https://github.com/harryzhz/dsh-external-agents/releases/tag/v0.4.0' },
+          headers: { location: 'https://github.com/harryzhz/workmate/releases/tag/v0.4.1' },
         })
       }
       if (
         url ===
-          'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.0/harryzhz-dsh-external-agents-0.4.0.tgz' &&
+          'https://github.com/harryzhz/workmate/releases/download/v0.4.1/harryzhz-workmate-0.4.1.tgz' &&
         init?.method === 'HEAD'
       ) {
         return new Response(null, { status: 302 })
@@ -223,13 +221,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
         {
           name: '@harryzhz/workmate',
           version: '0.3.6',
-          enabled: true,
-          installed: true,
-          removable: true,
-        },
-        {
-          name: '@harryzhz/dsh-external-agents',
-          version: '0.3.1',
           enabled: true,
           installed: true,
           removable: true,
@@ -253,32 +244,36 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
 
     const overview = await service.getOverview({ check: true, force: true })
     expect(overview.hotReloadSupported).toBe(true)
-    expect(overview.updatableCount).toBe(2)
+    expect(overview.updatableCount).toBe(1)
 
-    const bridge = overview.plugins.find((p) => p.id === 'bridge')!
-    const ext = overview.plugins.find((p) => p.id === 'external-agents')!
-    expect(bridge.latest?.version).toBe('0.4.0')
-    expect(bridge.latest?.source).toBe('github-api')
-    expect(bridge.updateAvailable).toBe(true)
-    expect(ext.latest?.version).toBe('0.4.0')
-    expect(ext.latest?.source).toBe('github-redirect')
-    expect(ext.updateAvailable).toBe(true)
+    const wm = overview.plugins.find((p) => p.id === 'workmate')!
+    expect(wm.latest?.version).toBe('0.4.0')
+    expect(wm.latest?.source).toBe('github-api')
+    expect(wm.updateAvailable).toBe(true)
+
+    // Fallback to 302 redirect probe when GitHub API returns 403 rate limit
+    simulateRateLimit = true
+    const overview2 = await service.getOverview({ check: true, force: true })
+    const wm2 = overview2.plugins.find((p) => p.id === 'workmate')!
+    expect(wm2.latest?.version).toBe('0.4.1')
+    expect(wm2.latest?.source).toBe('github-redirect')
+    expect(wm2.updateAvailable).toBe(true)
   })
 
   it('rejects overwriting local link/file plugins unless allowMigrateLocal is set', async () => {
-    const profileDir = makeTempDir('dsh-prof-')
-    const dataDir = makeTempDir('dsh-data-')
+    const profileDir = makeTempDir('wm-prof-')
+    const dataDir = makeTempDir('wm-data-')
     writeProfileFixtures(
       profileDir,
       {
-        'dsh-lark-bridge': 'link:/Users/demo/dsh-lark-bridge',
+        '@harryzhz/workmate': 'link:/Users/demo/workmate',
       },
-      { 'dsh-lark-bridge': '0.3.6' },
+      { '@harryzhz/workmate': '0.3.6' },
     )
 
     const pm: HostPluginManagerLike = {
       listBundles: vi.fn(async () => [
-        { name: 'dsh-lark-bridge', version: '0.3.6', enabled: true, installed: true, removable: true },
+        { name: '@harryzhz/workmate', version: '0.3.6', enabled: true, installed: true, removable: true },
       ]),
       removeBundle: vi.fn(),
       installBundle: vi.fn(),
@@ -295,28 +290,23 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       runningBridgeVersion: '0.3.6',
     })
 
-    await expect(service.startUpdate({ target: 'bridge' })).rejects.toThrow(/本地开发链接/)
+    await expect(service.startUpdate({ target: 'workmate' })).rejects.toThrow(/本地开发链接/)
   })
 
-  it('verifies SHA256, updates external-agents before bridge, and persists final hot-reloaded state', async () => {
-    const profileDir = makeTempDir('dsh-prof-')
-    const dataDir = makeTempDir('dsh-data-')
-    const bridgeTarballBytes = Buffer.from('fake-bridge-tgz-v0.4.0')
-    const extTarballBytes = Buffer.from('fake-ext-tgz-v0.4.0')
-    const bridgeSha = createHash('sha256').update(bridgeTarballBytes).digest('hex')
-    const extSha = createHash('sha256').update(extTarballBytes).digest('hex')
+  it('verifies SHA256, hot-reloads @harryzhz/workmate, and persists final hot-reloaded state', async () => {
+    const profileDir = makeTempDir('wm-prof-')
+    const dataDir = makeTempDir('wm-data-')
+    const tarballBytes = Buffer.from('fake-workmate-tgz-v0.4.0')
+    const sha = createHash('sha256').update(tarballBytes).digest('hex')
 
     writeProfileFixtures(
       profileDir,
       {
         '@harryzhz/workmate':
           'https://github.com/harryzhz/workmate/releases/download/v0.3.6/harryzhz-workmate-0.3.6.tgz',
-        '@harryzhz/dsh-external-agents':
-          'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.3.1/harryzhz-dsh-external-agents-0.3.1.tgz',
       },
       {
         '@harryzhz/workmate': '0.3.6',
-        '@harryzhz/dsh-external-agents': '0.3.1',
       },
     )
 
@@ -330,23 +320,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
                 name: 'harryzhz-workmate-0.4.0.tgz',
                 browser_download_url:
                   'https://github.com/harryzhz/workmate/releases/download/v0.4.0/harryzhz-workmate-0.4.0.tgz',
-                digest: `sha256:${bridgeSha}`,
-              },
-            ],
-          }),
-          { status: 200 },
-        )
-      }
-      if (url.endsWith('/harryzhz/dsh-external-agents/releases/latest')) {
-        return new Response(
-          JSON.stringify({
-            tag_name: 'v0.4.0',
-            assets: [
-              {
-                name: 'harryzhz-dsh-external-agents-0.4.0.tgz',
-                browser_download_url:
-                  'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.0/harryzhz-dsh-external-agents-0.4.0.tgz',
-                digest: `sha256:${extSha}`,
+                digest: `sha256:${sha}`,
               },
             ],
           }),
@@ -354,10 +328,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
         )
       }
       if (url.endsWith('harryzhz-workmate-0.4.0.tgz')) {
-        return new Response(bridgeTarballBytes, { status: 200 })
-      }
-      if (url.endsWith('harryzhz-dsh-external-agents-0.4.0.tgz')) {
-        return new Response(extTarballBytes, { status: 200 })
+        return new Response(tarballBytes, { status: 200 })
       }
       return new Response('not found', { status: 404 })
     }
@@ -366,7 +337,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const pm: HostPluginManagerLike = {
       listBundles: vi.fn(async (): Promise<HostBundleInfoLike[]> => [
         { name: '@harryzhz/workmate', version: '0.3.6', enabled: true, installed: true, removable: true },
-        { name: '@harryzhz/dsh-external-agents', version: '0.3.1', enabled: true, installed: true, removable: true },
       ]),
       removeBundle: vi.fn(async (name): Promise<HostChangeResultLike> => {
         callOrder.push(`remove:${name}`)
@@ -397,8 +367,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     expect(settled.hotReloaded).toBe(true)
     expect(settled.restartRequired).toBe(false)
     expect(callOrder).toEqual([
-      'remove:@harryzhz/dsh-external-agents',
-      'install:@harryzhz/dsh-external-agents@0.4.0',
       'remove:@harryzhz/workmate',
       'install:@harryzhz/workmate@0.4.0',
     ])
@@ -460,7 +428,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       runningBridgeVersion: '0.3.6',
     })
 
-    const op = await service.startUpdate({ target: 'bridge' })
+    const op = await service.startUpdate({ target: 'workmate' })
     const settled = await waitForSettledOp(service, op.operationId)
     expect(settled.status).toBe('failed')
     expect(settled.error).toMatch(/SHA256/)
@@ -534,7 +502,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       runningBridgeVersion: '0.3.6',
     })
 
-    const op = await service.startUpdate({ target: 'bridge' })
+    const op = await service.startUpdate({ target: 'workmate' })
     const settled = await waitForSettledOp(service, op.operationId)
     expect(settled.status).toBe('rolled_back')
     expect(installedSpecs).toEqual([
@@ -588,7 +556,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const operatorWrite = await dispatchLarkApiRequest(fakeCtx, fakeManager, {
       method: 'POST',
       path: '/plugins/update',
-      body: { target: 'bridge' },
+      body: { target: 'workmate' },
       isCliAuthenticated: false,
       isOperatorAuthenticated: true,
       principalKind: 'operator',
@@ -599,7 +567,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const ownerWrite = await dispatchLarkApiRequest(fakeCtx, fakeManager, {
       method: 'POST',
       path: '/plugins/update',
-      body: { target: 'external-agents' },
+      body: { target: 'all' },
       isCliAuthenticated: false,
       principalKind: 'owner',
     })
@@ -655,10 +623,10 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     expect(relocateStaleModuleUrl(v1Url, undefined, staleMap)).toBeUndefined()
   })
 
-  it('updates bridge seamlessly without draining in-flight Feishu turns, while draining external-agents with force & mid-drain preemption', async () => {
-    const profileDir = makeTempDir('dsh-prof-')
-    const dataDir = makeTempDir('dsh-data-')
-    const tarballBytes = Buffer.from('fake-bridge-tgz-v0.4.4')
+  it('updates WorkMate seamlessly without draining in-flight Feishu turns even while external agents are active', async () => {
+    const profileDir = makeTempDir('wm-prof-')
+    const dataDir = makeTempDir('wm-data-')
+    const tarballBytes = Buffer.from('fake-workmate-tgz-v0.4.4')
     const sha = createHash('sha256').update(tarballBytes).digest('hex')
 
     writeProfileFixtures(
@@ -666,12 +634,9 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       {
         '@harryzhz/workmate':
           'https://github.com/harryzhz/workmate/releases/download/v0.4.3/harryzhz-workmate-0.4.3.tgz',
-        '@harryzhz/dsh-external-agents':
-          'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.1/harryzhz-dsh-external-agents-0.4.1.tgz',
       },
       {
         '@harryzhz/workmate': '0.4.3',
-        '@harryzhz/dsh-external-agents': '0.4.1',
       },
     )
 
@@ -692,22 +657,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
           { status: 200 },
         )
       }
-      if (url.endsWith('/harryzhz/dsh-external-agents/releases/latest')) {
-        return new Response(
-          JSON.stringify({
-            tag_name: 'v0.4.2',
-            assets: [
-              {
-                name: 'harryzhz-dsh-external-agents-0.4.2.tgz',
-                browser_download_url:
-                  'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.2/harryzhz-dsh-external-agents-0.4.2.tgz',
-                digest: `sha256:${sha}`,
-              },
-            ],
-          }),
-          { status: 200 },
-        )
-      }
       return new Response(tarballBytes, { status: 200 })
     }
 
@@ -715,7 +664,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const pm: HostPluginManagerLike = {
       listBundles: vi.fn(async (): Promise<HostBundleInfoLike[]> => [
         { name: '@harryzhz/workmate', version: '0.4.3', enabled: true, installed: true, removable: true },
-        { name: '@harryzhz/dsh-external-agents', version: '0.4.1', enabled: true, installed: true, removable: true },
       ]),
       removeBundle: vi.fn(async (name): Promise<HostChangeResultLike> => {
         removed.push(name)
@@ -760,7 +708,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const prepareHotReloadSwap = vi.fn()
     const finishHotReloadSwap = vi.fn()
 
-    let activeExternalAgents = 1
     const lifecycle: PluginUpdateLifecycleHost = {
       getLifecycleStatus: vi.fn(() => busyStatus),
       beginDrain: vi.fn(async () => ({ ...busyStatus, draining: true })),
@@ -768,7 +715,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       cancelDrain: vi.fn(async () => busyStatus),
       prepareHotReloadSwap,
       finishHotReloadSwap,
-      countActiveExternalAgents: vi.fn(() => activeExternalAgents),
+      countActiveExternalAgents: vi.fn(() => 1),
     }
 
     const service = new PluginUpdateService({
@@ -783,89 +730,34 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       runningBridgeVersion: '0.4.3',
     })
 
-    // 1. Overview reports active workload counts & bridgeSeamlessReload=true
     const overview = await service.getOverview({ check: true })
     expect(overview.inFlightTurns).toBe(1)
     expect(overview.activeExternalAgents).toBe(1)
     expect(overview.bridgeSeamlessReload).toBe(true)
 
-    // 2. Updating ONLY bridge succeeds immediately without waiting for drain and preserves the live turn
-    const opBridge = await service.startUpdate({ target: 'bridge', drainTimeoutMs: 50 })
-    const settledBridge = await waitForSettledOp(service, opBridge.operationId)
-    expect(settledBridge.status).toBe('succeeded')
-    expect(settledBridge.seamlessBridgeSwap).toBe(true)
-    expect(settledBridge.preservedTurns).toBe(1)
-    expect(settledBridge.message).toContain('无损热更新')
-    expect(settledBridge.message).toContain('1 个后台运行中的会话')
+    const op = await service.startUpdate({ target: 'workmate', drainTimeoutMs: 50 })
+    const settled = await waitForSettledOp(service, op.operationId)
+    expect(settled.status).toBe('succeeded')
+    expect(settled.seamlessBridgeSwap).toBe(true)
+    expect(settled.preservedTurns).toBe(1)
+    expect(settled.message).toContain('无损热更新')
+    expect(settled.message).toContain('1 个后台运行中的会话')
     expect(waitForDrain).not.toHaveBeenCalled()
-    expect(prepareHotReloadSwap).toHaveBeenCalledWith(opBridge.operationId)
+    expect(prepareHotReloadSwap).toHaveBeenCalledWith(op.operationId)
     expect(removed).toEqual(['@harryzhz/workmate'])
 
-    // 3. Updating target='all' (including external-agents) while external agent is busy hits drain_timeout
-    removed.length = 0
-    const op1 = await service.startUpdate({ target: 'all', drainTimeoutMs: 80 })
-    const settled1 = await waitForSettledOp(service, op1.operationId)
-    expect(settled1.status).toBe('failed')
-    expect(settled1.failureCode).toBe('drain_timeout')
-    expect(settled1.targetSelector).toBe('all')
-    expect(removed).toEqual([])
-
-    // 4. Force update with target='all' bypasses external drain wait completely
-    const op2 = await service.startUpdate({ target: 'all', force: true })
-    const settled2 = await waitForSettledOp(service, op2.operationId)
-    expect(settled2.status).toBe('succeeded')
-    expect(settled2.forced).toBe(true)
-    expect(removed).toEqual(['@harryzhz/dsh-external-agents', '@harryzhz/workmate'])
-
-    // 5. Mid-drain force preemption via POST /plugins/update/force wakes external-agents drain and succeeds
-    removed.length = 0
-    const op3 = await service.startUpdate({ target: 'external-agents', drainTimeoutMs: 10_000 })
-    const waitDrainingDeadline = Date.now() + 3000
-    while (Date.now() < waitDrainingDeadline) {
-      if (service.getOperation(op3.operationId)?.status === 'draining') break
-      await new Promise((r) => setTimeout(r, 20))
-    }
-    expect(service.getOperation(op3.operationId)?.status).toBe('draining')
-
+    // CLI token is still blocked on POST /plugins/update/force
     const fakeManager = {
       pluginUpdater: service,
     } as unknown as import('../src/index.js').LarkBridgeManager
-    const fakeCtx = makeFakeContext({})
-    // CLI token is blocked (403)
-    const cliPreempt = await dispatchLarkApiRequest(fakeCtx, fakeManager, {
+    const cliPreempt = await dispatchLarkApiRequest(makeFakeContext({}), fakeManager, {
       method: 'POST',
       path: '/plugins/update/force',
-      body: { operationId: op3.operationId },
+      body: { operationId: op.operationId },
       isCliAuthenticated: true,
       principalKind: 'cli',
     })
     expect(cliPreempt.status).toBe(403)
-
-    // Owner session preempts drain immediately (200)
-    const ownerPreempt = await dispatchLarkApiRequest(fakeCtx, fakeManager, {
-      method: 'POST',
-      path: '/plugins/update/force',
-      body: { operationId: op3.operationId },
-      isCliAuthenticated: false,
-      principalKind: 'owner',
-    })
-    expect(ownerPreempt.status).toBe(200)
-    expect((ownerPreempt.payload as { forced?: boolean }).forced).toBe(true)
-
-    const settled3 = await waitForSettledOp(service, op3.operationId)
-    expect(settled3.status).toBe('succeeded')
-    expect(settled3.forced).toBe(true)
-    expect(removed).toEqual(['@harryzhz/dsh-external-agents'])
-
-    // 6. When activeExternalAgents === 0, updating target='all' even with active Feishu turns succeeds without draining
-    removed.length = 0
-    activeExternalAgents = 0
-    const op4 = await service.startUpdate({ target: 'all', drainTimeoutMs: 50 })
-    const settled4 = await waitForSettledOp(service, op4.operationId)
-    expect(settled4.status).toBe('succeeded')
-    expect(settled4.seamlessBridgeSwap).toBe(true)
-    expect(settled4.preservedTurns).toBe(1)
-    expect(removed).toEqual(['@harryzhz/dsh-external-agents', '@harryzhz/workmate'])
   })
 
   it('holds intermediate client-module deletion during bridge self-swap and converges cleanly on release', async () => {
@@ -925,7 +817,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
 
   it('detects and patches missing remote tarball integrity entries in pnpm-lock.yaml (inline and multi-line)', () => {
     const urlA =
-      'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.6/harryzhz-dsh-external-agents-0.4.6.tgz'
+      'https://github.com/harryzhz/workmate-runtimes/releases/download/v0.4.6/harryzhz-workmate-runtimes-0.4.6.tgz'
     const urlB =
       'https://github.com/harryzhz/workmate/releases/download/v0.4.31/harryzhz-workmate-0.4.31.tgz'
     const urlC =
@@ -933,7 +825,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const sample = [
       "lockfileVersion: '9.0'",
       'packages:',
-      `  '@harryzhz/dsh-external-agents@${urlA}':`,
+      `  '@harryzhz/workmate-runtimes@${urlA}':`,
       `    resolution: {tarball: ${urlA}}`,
       '    version: 0.4.6',
       `  '@harryzhz/workmate@${urlB}':`,
@@ -967,7 +859,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
         error: {
           code: 'operation-error',
           diagnostic:
-            'ERR_PNPM_MISSING_TARBALL_INTEGRITY Cannot install package "@harryzhz/dsh-external-agents@...": its lockfile entry has no "integrity" field, so pnpm cannot verify the downloaded tarball.',
+            'ERR_PNPM_MISSING_TARBALL_INTEGRITY Cannot install package "@harryzhz/workmate-runtimes@...": its lockfile entry has no "integrity" field, so pnpm cannot verify the downloaded tarball.',
         },
       }),
     ).toBe(true)
@@ -993,7 +885,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const profileDir = makeTempDir('dsh-prof-')
     const dataDir = makeTempDir('dsh-data-')
     const extUrl =
-      'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.6/harryzhz-dsh-external-agents-0.4.6.tgz'
+      'https://github.com/harryzhz/workmate-runtimes/releases/download/v0.4.6/harryzhz-workmate-runtimes-0.4.6.tgz'
     const undeclaredUrl =
       'https://example.com/untrusted-injected-package-1.0.0.tgz'
     const extBytes = Buffer.from('verified-external-agents-v0.4.6-tarball')
@@ -1003,10 +895,10 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     writeProfileFixtures(
       profileDir,
       {
-        '@harryzhz/dsh-external-agents': extUrl,
+        '@harryzhz/workmate-runtimes': extUrl,
       },
       {
-        '@harryzhz/dsh-external-agents': '0.4.6',
+        '@harryzhz/workmate-runtimes': '0.4.6',
       },
     )
     writeFileSync(
@@ -1014,7 +906,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       [
         "lockfileVersion: '9.0'",
         'packages:',
-        `  '@harryzhz/dsh-external-agents@${extUrl}':`,
+        `  '@harryzhz/workmate-runtimes@${extUrl}':`,
         `    resolution: {tarball: ${extUrl}}`,
         '    version: 0.4.6',
         `  'evil@${undeclaredUrl}':`,
@@ -1027,7 +919,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const fetchImpl: FetchLike = async (url) => {
       fetchedUrls.push(url)
       if (url.endsWith('/SHA256SUMS.txt')) {
-        return new Response(`${extSha256}  harryzhz-dsh-external-agents-0.4.6.tgz\n`, { status: 200 })
+        return new Response(`${extSha256}  harryzhz-workmate-runtimes-0.4.6.tgz\n`, { status: 200 })
       }
       if (url === extUrl) {
         return new Response(extBytes, { status: 200 })
@@ -1108,7 +1000,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
         error: {
           code: 'operation-error',
           diagnostic:
-            'ERR_PNPM_MISSING_TARBALL_INTEGRITY Cannot install package "@harryzhz/dsh-external-agents": its lockfile entry has no "integrity" field',
+            'ERR_PNPM_MISSING_TARBALL_INTEGRITY Cannot install package "@harryzhz/workmate-runtimes": its lockfile entry has no "integrity" field',
         },
       }
     })
@@ -1137,7 +1029,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       runningBridgeVersion: '0.4.31',
     })
 
-    const op = await service.startUpdate({ target: 'bridge' })
+    const op = await service.startUpdate({ target: 'workmate' })
     const settled = await waitForSettledOp(service, op.operationId)
 
     // Tried removeBundle twice (initial + once after clearing lockfile), then rolled back via setBundleEnabled
@@ -1231,20 +1123,16 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       runningBridgeVersion: '0.4.31',
     })
 
-    const op = await service.startUpdate({ target: 'bridge' })
+    const op = await service.startUpdate({ target: 'workmate' })
     const settled = await waitForSettledOp(service, op.operationId)
     expect(removeAttempts).toBe(2)
     expect(settled.status).toBe('succeeded')
     expect(settled.hotReloaded).toBe(true)
   })
 
-  it('clears stale lockfile on installBundle missing-integrity error and cancels drain when external-agents fails', async () => {
-    const profileDir = makeTempDir('dsh-prof-')
-    const dataDir = makeTempDir('dsh-data-')
-    const prevExt =
-      'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.5/harryzhz-dsh-external-agents-0.4.5.tgz'
-    const newExt =
-      'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.6/harryzhz-dsh-external-agents-0.4.6.tgz'
+  it('clears stale lockfile on installBundle missing-integrity error and rolls back cleanly while cancelling drain', async () => {
+    const profileDir = makeTempDir('wm-prof-')
+    const dataDir = makeTempDir('wm-data-')
     const prevBridge =
       'https://github.com/harryzhz/workmate/releases/download/v0.4.31/harryzhz-workmate-0.4.31.tgz'
     const newBridge =
@@ -1255,26 +1143,15 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     writeProfileFixtures(
       profileDir,
       {
-        '@harryzhz/dsh-external-agents': prevExt,
         '@harryzhz/workmate': prevBridge,
       },
       {
-        '@harryzhz/dsh-external-agents': '0.4.5',
         '@harryzhz/workmate': '0.4.31',
       },
     )
     writeFileSync(join(profileDir, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\npackages: {}\n", 'utf8')
 
     const fetchImpl: FetchLike = async (url) => {
-      if (url.endsWith('/harryzhz/dsh-external-agents/releases/latest')) {
-        return new Response(
-          JSON.stringify({
-            tag_name: 'v0.4.6',
-            assets: [{ name: 'harryzhz-dsh-external-agents-0.4.6.tgz', browser_download_url: newExt, digest: `sha256:${sha}` }],
-          }),
-          { status: 200 },
-        )
-      }
       if (url.endsWith('/harryzhz/workmate/releases/latest')) {
         return new Response(
           JSON.stringify({
@@ -1290,7 +1167,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const installCalls: string[] = []
     const pm: HostPluginManagerLike = {
       listBundles: vi.fn(async () => [
-        { name: '@harryzhz/dsh-external-agents', version: '0.4.5', enabled: true, installed: true, removable: true },
         { name: '@harryzhz/workmate', version: '0.4.31', enabled: true, installed: true, removable: true },
       ]),
       removeBundle: vi.fn(async (): Promise<HostChangeResultLike> => ({
@@ -1300,7 +1176,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       })),
       installBundle: vi.fn(async (spec): Promise<HostChangeResultLike> => {
         installCalls.push(spec)
-        if (spec === newExt) {
+        if (spec === newBridge) {
           return {
             changed: false,
             application: 'failed',
@@ -1311,7 +1187,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
             },
           }
         }
-        return { changed: true, application: 'applied', stage: 'enable' }
+        return { changed: true, application: 'restart-required', stage: 'enable' }
       }),
     }
 
@@ -1345,19 +1221,17 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     const op = await service.startUpdate({ target: 'all' })
     const settled = await waitForSettledOp(service, op.operationId)
 
-    // Retried newExt once after clearing lockfile, then rolled back to prevExt, and resumed bridge drain
-    expect(installCalls).toEqual([newExt, newExt, prevExt])
+    // Retried newBridge once after clearing lockfile, then rolled back to prevBridge, and resumed drain
+    expect(installCalls).toEqual([newBridge, newBridge, prevBridge])
     expect(cancelDrain).toHaveBeenCalledTimes(1)
     expect(settled.status).toBe('rolled_back')
     expect(settled.error).toContain('升级 pnpm 至 11.x')
   })
 
-  it('blocks concurrent startUpdate calls during release fetch and resumes drain on restart-required bridge exit or rollback', async () => {
-    const profileDir = makeTempDir('dsh-prof-')
-    const dataDir = makeTempDir('dsh-data-')
-    const extTarball = Buffer.from('fake-ext-tgz-v0.4.2')
-    const extSha = createHash('sha256').update(extTarball).digest('hex')
-    const bridgeTarball = Buffer.from('fake-bridge-tgz-v0.4.10')
+  it('blocks concurrent startUpdate calls during release fetch and resumes drain on restart-required exit or rollback', async () => {
+    const profileDir = makeTempDir('wm-prof-')
+    const dataDir = makeTempDir('wm-data-')
+    const bridgeTarball = Buffer.from('fake-workmate-tgz-v0.4.10')
     const bridgeSha = createHash('sha256').update(bridgeTarball).digest('hex')
 
     writeProfileFixtures(
@@ -1365,12 +1239,9 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       {
         '@harryzhz/workmate':
           'https://github.com/harryzhz/workmate/releases/download/v0.4.9/harryzhz-workmate-0.4.9.tgz',
-        '@harryzhz/dsh-external-agents':
-          'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.1/harryzhz-dsh-external-agents-0.4.1.tgz',
       },
       {
         '@harryzhz/workmate': '0.4.9',
-        '@harryzhz/dsh-external-agents': '0.4.1',
       },
     )
 
@@ -1384,22 +1255,6 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
             resolve()
           }
         })
-      }
-      if (url.endsWith('/harryzhz/dsh-external-agents/releases/latest')) {
-        return new Response(
-          JSON.stringify({
-            tag_name: 'v0.4.2',
-            assets: [
-              {
-                name: 'harryzhz-dsh-external-agents-0.4.2.tgz',
-                browser_download_url:
-                  'https://github.com/harryzhz/dsh-external-agents/releases/download/v0.4.2/harryzhz-dsh-external-agents-0.4.2.tgz',
-                digest: `sha256:${extSha}`,
-              },
-            ],
-          }),
-          { status: 200 },
-        )
       }
       if (url.endsWith('/harryzhz/workmate/releases/latest')) {
         return new Response(
@@ -1417,16 +1272,14 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
           { status: 200 },
         )
       }
-      if (url.includes('external-agents')) return new Response(extTarball, { status: 200 })
       return new Response(bridgeTarball, { status: 200 })
     }
 
     let bridgeApplication: HostChangeResultLike['application'] = 'restart-required'
-    let failExtInstall = false
+    let failNewInstall = false
     const pm: HostPluginManagerLike = {
       listBundles: vi.fn(async (): Promise<HostBundleInfoLike[]> => [
         { name: '@harryzhz/workmate', version: '0.4.9', enabled: true, installed: true, removable: true },
-        { name: '@harryzhz/dsh-external-agents', version: '0.4.1', enabled: true, installed: true, removable: true },
       ]),
       removeBundle: vi.fn(async (): Promise<HostChangeResultLike> => ({
         changed: true,
@@ -1434,7 +1287,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
         stage: 'remove',
       })),
       installBundle: vi.fn(async (spec): Promise<HostChangeResultLike> => {
-        if (failExtInstall && spec.includes('0.4.2')) {
+        if (failNewInstall && spec.includes('0.4.10')) {
           return {
             changed: false,
             application: 'failed',
@@ -1445,7 +1298,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
         if (spec.includes('0.4.10')) {
           return { changed: true, application: bridgeApplication, stage: 'enable' }
         }
-        return { changed: true, application: 'applied', stage: 'enable' }
+        return { changed: true, application: 'restart-required', stage: 'enable' }
       }),
     }
 
@@ -1487,10 +1340,10 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     })
 
     // 1. Concurrent startUpdate during async release fetch must reject the second caller,
-    // and bridge returning `restart-required` (not hot-reloaded) must call cancelDrain to avoid deadlock
+    // and restart-required (not hot-reloaded) must call cancelDrain to avoid deadlock
     holdReleaseResolve = () => {}
-    const firstStart = service.startUpdate({ target: 'bridge' })
-    await expect(service.startUpdate({ target: 'bridge' })).rejects.toThrow(/初始化中|进行中/)
+    const firstStart = service.startUpdate({ target: 'workmate' })
+    await expect(service.startUpdate({ target: 'workmate' })).rejects.toThrow(/初始化中|进行中/)
     const releaseGate = holdReleaseResolve
     holdReleaseResolve = undefined
     releaseGate()
@@ -1502,11 +1355,11 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     expect(beginDrain).toHaveBeenCalledTimes(1)
     expect(cancelDrain).toHaveBeenCalledTimes(1)
 
-    // 2. Rollback early-return when external-agents install fails during target='all' must also resume drain
+    // 2. Rollback early-return when install fails must also resume drain
     beginDrain.mockClear()
     cancelDrain.mockClear()
     bridgeApplication = 'applied'
-    failExtInstall = true
+    failNewInstall = true
     const op2 = await service.startUpdate({ target: 'all' })
     const settled2 = await waitForSettledOp(service, op2.operationId)
     expect(settled2.status).toBe('rolled_back')

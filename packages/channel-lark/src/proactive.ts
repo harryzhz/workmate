@@ -309,7 +309,7 @@ export function composeProactiveSessionReminder(
             : ''
     const maxChainDays = Math.round(MAX_REMINDER_CHAIN_WINDOW_MS / (24 * 3_600_000))
     lines.push(
-      `- **主动跟进提醒（\`workmate reminder\`）**：用于待闭环锚点（发版/止损/待审/下周待办/群委派 A@B）；纯问答或已有 \`schedule\` 不建。首条可设未来日期（无时间紧急 10m、常规 1h），工作日必调 \`workmate workday\`。群聊必 \`--mention\`（按需 \`--cc\`）；先 \`list\` 去重，续查限 ${MAX_REMINDER_CHAIN_DEPTH} 次/${maxChainDays} 天，闭环调 \`workmate silence\`；${modeRule}${quietRule}，见 \`lark-bridge\` 技能。`,
+      `- **主动跟进提醒（\`workmate reminder\`）**：用于待闭环锚点（发版/止损/待审/下周待办/群委派 A@B）；纯问答或已有 \`schedule\` 不建。首条可设未来日期（无时间紧急 10m、常规 1h），工作日必调 \`workmate workday\`。群聊必 \`--mention\`（按需 \`--cc\`）；先 \`list\` 去重，续查限 ${MAX_REMINDER_CHAIN_DEPTH} 次/${maxChainDays} 天，闭环调 \`workmate silence\`；${modeRule}${quietRule}，见 \`workmate\` 技能。`,
     )
   }
 

@@ -109,7 +109,7 @@ function extractBindingReplyAnchor(
 }
 
 /**
- * Serves `lark-bridge` CLI / HTTP agent endpoints and proactive outbound delivery
+ * Serves `workmate` CLI / HTTP agent endpoints and proactive outbound delivery
  * for scheduled jobs and reminders.
  */
 export class AgentToolFacade {
@@ -404,7 +404,7 @@ export class AgentToolFacade {
   }
 
   /**
-   * Structured control-plane silence command (`lark-bridge silence --reason ...`).
+   * Structured control-plane silence command (`workmate silence --reason ...`).
    * Decouples control decision from assistant prose so silent listener/reminder turns
    * never leak accidental trailing commentary to Feishu.
    */

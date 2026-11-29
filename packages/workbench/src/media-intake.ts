@@ -200,7 +200,7 @@ export class InboundMediaCache {
         return block
       } catch (err) {
         ctx.logger?.warn?.(
-          `[lark-bridge] failed to save image attachment (${imageKey}): ${err instanceof Error ? err.message : String(err)}`,
+          `[workmate] failed to save image attachment (${imageKey}): ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }
