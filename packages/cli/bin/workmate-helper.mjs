@@ -31,7 +31,7 @@ const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，�
   workmate memory forget <memoryId> [--reason <原因>]
   workmate workday [YYYY-MM-DD] [--next]
   workmate reminder list [--status active|archived|all]
-  workmate reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm|ISO>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>) [--reason <原因>] [--urgency normal|high] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>] [--bot <botId>] [--chat <chatId>] [--user <openId>] [--reply-to <messageId>] [--mode thread|chat|p2p] [--cwd <目录>] [--worktree <路径> --branch <分支> [--pr <链接>]]
+  workmate reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm|ISO>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>) [--kind general|delegation] [--reason <原因>] [--urgency normal|high] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>] [--bot <botId>] [--chat <chatId>] [--user <openId>] [--reply-to <messageId>] [--mode thread|chat|p2p] [--cwd <目录>] [--worktree <路径> --branch <分支> [--pr <链接>]]
   workmate reminder update <reminderId> [--title <标题>] [--at "<YYYY-MM-DD HH:mm|ISO>"] [--prompt <文本> | --prompt-file <路径>] [--reason <原因>] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>]
   workmate reminder cancel <reminderId>
   workmate reminder run <reminderId>
@@ -55,7 +55,7 @@ const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，�
   workmate lifecycle resume-intake
   workmate plugin status [--check] [--force]
   workmate plugin check [--force]
-  workmate plugin update [bridge|external-agents|all] [--version <vX.Y.Z>] [--timeout <秒>] [--force] [--no-wait] [--detached [--delay <秒>] [--notify-bot <botId> --notify-chat <chatId>]]
+  workmate plugin update [workmate|all] [--version <vX.Y.Z>] [--timeout <秒>] [--force] [--no-wait] [--detached [--delay <秒>] [--notify-bot <botId> --notify-chat <chatId>]]
   workmate doctor [--data-dir <目录>] [--json]
 
 send 选项:

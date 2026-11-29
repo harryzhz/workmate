@@ -33,6 +33,9 @@ function unwrapSystemReminder(block: string): string {
   return match?.[1]?.trim() ?? trimmed
 }
 
+export const FEISHU_PII_COMPLIANCE_NOTE =
+  '合规约束：飞书渠道返回消息严禁包含手机号或邮箱地址，否则会被飞书安全策略拦截导致对方收不到消息（如需提及请用文字代称或脱敏表述）。'
+
 export function composeSystemReminder(
   sections: readonly (string | undefined)[],
 ): string | undefined {
@@ -366,6 +369,7 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
   if (input.includeFullGuide !== false) {
     bodyLines.push(
       '飞书工具：发送本地图片/文件/卡片、读取群或话题历史、查询本群成员 `open_id`（`<at id="ou_xxx">姓名</at>`）及管理提醒/定时任务，使用 `workmate` CLI（见 `workmate` 技能）。',
+      FEISHU_PII_COMPLIANCE_NOTE,
     )
   }
 
@@ -424,6 +428,7 @@ export function composeScheduleContextReminder(input: ScheduleContextReminderInp
 
   if (!input.enabled || input.targets.length === 0) {
     lines.push('通知目标：未配置默认群（如需主动推送飞书消息，使用 `workmate send`）。')
+    lines.push(`- ${FEISHU_PII_COMPLIANCE_NOTE}`)
     lines.push('</schedule>')
     return lines.join('\n')
   }
@@ -449,6 +454,7 @@ export function composeScheduleContextReminder(input: ScheduleContextReminderInp
   lines.push(
     `- 输出规则：直接输出简体中文 Markdown 报告（${outputRule}勿用 \`workmate send\` 重复发送正文；附带本地图片/文件时再用 \`workmate send\`）。`,
     `- 提及规则：如需 @ 群成员，先运行 \`workmate members --bot <botId> --chat <chatId> --query <姓名>\` 按需获取本群真实 \`open_id\`，再输出 \`<at id="ou_xxx">姓名</at>\`；不在群内人员写姓名并标注「（不在本群）」，禁止编造或跨应用混用 \`open_id\`。`,
+    `- ${FEISHU_PII_COMPLIANCE_NOTE}`,
   )
   lines.push('</schedule>')
   return lines.join('\n')

@@ -80,6 +80,7 @@ export function consumePendingSelfReloadMarker(): PendingSelfReloadMarker | unde
     ) {
       return {
         operationId: parsed.operationId,
+        ...(typeof parsed.panel === 'string' ? { panel: parsed.panel } : {}),
         ...(typeof parsed.tab === 'string' ? { tab: parsed.tab } : {}),
         ...(typeof parsed.wasMounted === 'boolean' ? { wasMounted: parsed.wasMounted } : {}),
         at: parsed.at,
@@ -184,6 +185,11 @@ export function PluginUpdateDialog({
     }
   }, [overview?.operation])
 
+  const onCheckRef = useRef(onCheck)
+  onCheckRef.current = onCheck
+  const onUpdatedRef = useRef(onUpdated)
+  onUpdatedRef.current = onUpdated
+
   useEffect(() => {
     if (!open) {
       setActionError('')
@@ -191,8 +197,8 @@ export function PluginUpdateDialog({
       setPendingForce(null)
       return
     }
-    void onCheck(false)
-  }, [open, onCheck])
+    void onCheckRef.current(false)
+  }, [open])
 
   const activeOpId = operation && ACTIVE_OP_STATES.has(operation.status) ? operation.operationId : null
 
@@ -212,8 +218,8 @@ export function PluginUpdateDialog({
           settledNotifiedRef.current = next.operationId
           clearPendingSelfReloadMarker()
           setPendingForce(null)
-          await onCheck(true)
-          await onUpdated(next.message, next.status === 'succeeded')
+          await onCheckRef.current(true)
+          await onUpdatedRef.current(next.message, next.status === 'succeeded')
         }
       } catch {
         if (cancelled) return
@@ -225,7 +231,7 @@ export function PluginUpdateDialog({
           cancelled = true
           window.clearInterval(timer)
           clearPendingSelfReloadMarker()
-          setActionError('等待新版本恢复超时，请刷新页面查看当前插件状态')
+          setActionError('等待新版本恢复超时，请刷新页面查看当前状态')
           setReconnecting(false)
         }
       }
@@ -235,7 +241,7 @@ export function PluginUpdateDialog({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [open, activeOpId, onCheck, onUpdated])
+  }, [open, activeOpId])
 
   if (!open) return null
 

@@ -72,8 +72,11 @@ export function normalizeProfileId(raw: string): string {
 }
 
 function defaultExternalAgentsDataDir(): string {
-  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
-  return join(dshHome, 'external-agents')
+  const workmateHome =
+    process.env.WORKMATE_HOME?.trim() ||
+    process.env.DSH_HOME?.trim() ||
+    join(homedir(), '.workmate')
+  return join(workmateHome, 'external-agents')
 }
 
 function normalizeArgsMode(mode?: string): RuntimeArgsMode | undefined {

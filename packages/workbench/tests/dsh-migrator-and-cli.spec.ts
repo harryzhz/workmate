@@ -50,11 +50,30 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
     mkdirSync(join(srcDataDir, 'memory', 'partner-alpha'), { recursive: true })
     writeFileSync(join(srcDataDir, 'memory', 'partner-alpha', 'MEMORY.md'), '# Memory Index\n', 'utf8')
     writeFileSync(join(srcDataDir, 'open-platform-session.json'), '{"demo":true}\n', 'utf8')
-    // Ephemeral runtime files that MUST NOT be copied across homes
+    // Ephemeral runtime & cutover files that MUST NOT be copied across homes
     writeFileSync(join(srcDataDir, 'cli-endpoint.json'), '{"apiBaseUrl":"http://old"}\n', 'utf8')
     writeFileSync(join(srcDataDir, 'bridge.lock'), '{"pid":99999}\n', 'utf8')
+    writeFileSync(join(srcDataDir, 'workmate-cutover.lock'), '{"pid":99999}\n', 'utf8')
+    writeFileSync(join(srcDataDir, 'workmate-cutover.log'), 'cutover log\n', 'utf8')
+    writeFileSync(join(srcDataDir, 'workmate-cutover-runner.mjs'), '// temp runner\n', 'utf8')
     mkdirSync(join(srcHome, 'external-agents'), { recursive: true })
     writeFileSync(join(srcHome, 'external-agents', 'profiles.json'), '{"profiles":[]}\n', 'utf8')
+    mkdirSync(join(srcHome, 'storages'), { recursive: true })
+    writeFileSync(
+      join(srcHome, 'storages', 'schedule.json'),
+      JSON.stringify(
+        [
+          {
+            id: 'sched-updater',
+            title: '凌晨热更',
+            prompt: '请运行 lark-bridge plugin check --force 和 lark-bridge plugin update bridge --detached',
+          },
+        ],
+        null,
+        2,
+      ),
+      'utf8',
+    )
     writeFileSync(join(srcHome, '.credentials.yaml'), 'demo: test_placeholder\n', 'utf8')
     writeFileSync(join(srcHome, 'cordis.patch.yml'), '- id: agent-default-model\n', 'utf8')
 
@@ -65,20 +84,31 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
     expect(dry.counts.memories).toBe(1)
     expect(existsSync(join(targetHome, 'workmate', DB_FILENAME))).toBe(false)
 
-    // 2. Real migration copies DB + companion files + external-agents and skips ephemeral lock/endpoint
-    const report = migrateFromDshHome({ from: srcHome, to: targetHome })
+    // 2. Real migration copies DB + companion files + external-agents + storages (even with includeSessions: false) and skips ephemeral files
+    const report = migrateFromDshHome({ from: srcHome, to: targetHome, includeSessions: false })
     expect(report.dryRun).toBe(false)
     expect(report.counts.bots).toBe(1)
     expect(report.counts.memories).toBe(1)
     expect(report.skippedItems).toContain('cli-endpoint.json')
     expect(report.skippedItems).toContain('bridge.lock')
+    expect(report.skippedItems).toContain('workmate-cutover.lock')
+    expect(report.skippedItems).toContain('workmate-cutover.log')
+    expect(report.skippedItems).toContain('workmate-cutover-runner.mjs')
+    expect(report.rewrittenSchedules).toEqual(['凌晨热更'])
     expect(existsSync(join(targetHome, 'workmate', DB_FILENAME))).toBe(true)
     expect(existsSync(join(targetHome, 'workmate', 'memory', 'partner-alpha', 'MEMORY.md'))).toBe(true)
     expect(existsSync(join(targetHome, 'workmate', 'open-platform-session.json'))).toBe(true)
     expect(existsSync(join(targetHome, 'workmate', 'cli-endpoint.json'))).toBe(false)
+    expect(existsSync(join(targetHome, 'workmate', 'workmate-cutover.lock'))).toBe(false)
     expect(existsSync(join(targetHome, 'external-agents', 'profiles.json'))).toBe(true)
     expect(existsSync(join(targetHome, '.credentials.yaml'))).toBe(true)
     expect(existsSync(join(targetHome, 'cordis.patch.yml'))).toBe(true)
+    const migratedSchedule = JSON.parse(readFileSync(join(targetHome, 'storages', 'schedule.json'), 'utf8'))
+    expect(migratedSchedule[0].prompt).toBe(
+      '请运行 workmate plugin check --force 和 workmate plugin update workmate --detached',
+    )
+    // Source schedule file remains untouched
+    expect(readFileSync(join(srcHome, 'storages', 'schedule.json'), 'utf8')).toContain('lark-bridge plugin check')
 
     // 3. Re-running without --force refuses to overwrite existing DB
     expect(() => migrateFromDshHome({ from: srcHome, to: targetHome })).toThrow(/--force/)
@@ -166,5 +196,30 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
     expect(removed).toHaveLength(2)
     expect(existsSync(join(fakeHome, '.local', 'bin', 'lark-bridge'))).toBe(false)
     expect(existsSync(join(fakeHome, '.agents', 'skills', 'lark-bridge'))).toBe(false)
+
+    // Diagnostics health check must inspect `storage.integrity.ok` & `ok`, not legacy `sqlite.ok`,
+    // and compare connected bots against the pre-cutover baseline when available.
+    const corruptHealth = cutoverMod.evaluateDiagnosticsHealth({
+      ok: false,
+      storage: { integrity: { ok: false } },
+      bots: [{ botId: 'b1', enabled: true, connected: true }],
+    })
+    expect(corruptHealth.ok).toBe(false)
+    expect(corruptHealth.sqliteOk).toBe(false)
+
+    const baselineHealth = cutoverMod.evaluateDiagnosticsHealth(
+      {
+        ok: true,
+        storage: { integrity: { ok: true } },
+        bots: [
+          { botId: 'b1', enabled: true, connected: true },
+          { botId: 'b2-expired', enabled: true, connected: false },
+        ],
+      },
+      { expectedConnectedBotIds: ['b1'] },
+    )
+    expect(baselineHealth.ok).toBe(true)
+    expect(baselineHealth.requiredCount).toBe(1)
+    expect(baselineHealth.connectedRequiredCount).toBe(1)
   })
 })

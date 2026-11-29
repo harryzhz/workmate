@@ -43,6 +43,7 @@ import {
   BridgeDatabase,
   DB_FILENAME,
   LEGACY_STATE_FILENAME,
+  resolveExistingLegacyStatePath,
   tightenFileMode,
 } from './database.js'
 import { ENTITY_TABLE_NAMES, type EntityTableName } from './migrations/001-initial.js'
@@ -979,7 +980,7 @@ export function migrateLegacyJsonToSqlite(
   } = {},
 ): MigrationVerificationReport | undefined {
   const dbPath = join(dataDir, DB_FILENAME)
-  const legacyPath = options.legacyPath ?? join(dataDir, LEGACY_STATE_FILENAME)
+  const legacyPath = options.legacyPath ?? resolveExistingLegacyStatePath(dataDir)
   const archiveLegacy = options.archiveLegacy !== false
 
   // Case 1: Target SQLite DB already exists.

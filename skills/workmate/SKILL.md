@@ -10,10 +10,11 @@ description: WorkMate 数字伙伴控制台辅助技能与 CLI。用于在协作
 ## 一、使用边界
 
 1. **产物目录规范**：
-   - 工作区级桥接产物（引用消息附件下载、待上传图表、临时内容文件等）统一写入 `<workingDir>/.dsh-lark-bridge/`（自动写入 `.gitignore`），**禁止写入 `.local/`**。
+   - 工作区级桥接产物（引用消息附件下载、待上传图表、临时内容文件等）统一写入 `<workingDir>/.workmate/`（自动写入 `.gitignore`），**禁止写入 `.local/`**。
    - 主动代码修复与优化统一通过 `workmate worktree create <slug>` 在 `<workingDir>/.worktrees/<slug>` 创建隔离分支，**禁止直接修改主工作目录分支**。
 2. **输出与主动发送分工**：
    - 常规文字/Markdown 回复直接作为当轮最终响应输出即可，不要再用 `workmate send` 重复发送同一份正文。
+   - **飞书合规红线**：飞书渠道返回消息严禁包含手机号或邮箱地址，否则会被飞书安全策略拦截导致对方收不到消息（如需提及请用文字代称或脱敏表述）。
    - 仅在发送本地图片/文件附件、原始飞书 Schema 2.0 卡片 JSON、中途阶段播报或跨群/跨人推送时调用 `workmate send`。
    - 仅在旁听监听（`<listener>`）或主动提醒/定时巡检轮次判断**无需向飞书群发送任何消息**时，优先运行 `workmate silence --reason "<简要原因>"`（结构化静默控制面，即便末尾伴随总结说明也不会误发到群），纯文本环境可输出 `<no_reply/>` 或 `<no_reminder_needed/>` 兜底；当用户显式 `@` 提及（`trigger="mention"`）或私聊时禁止静默或输出 `<no_reply/>`，若问题超出角色职责范围请简短礼貌说明职责边界并拒答。
 
@@ -25,7 +26,7 @@ description: WorkMate 数字伙伴控制台辅助技能与 CLI。用于在协作
 # 独立启停、状态查看、日志与数据迁移
 workmate start [--port 3980] [--host auto|127.0.0.1|<IP>] [-d|--daemon]
 workmate stop | restart | status | logs [--tail 80] | open
-workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--disable-bots]
+workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--disable-bots] [--json]
 ```
 
 ### 2. 查询当前上下文、数字伙伴与群聊
@@ -62,7 +63,7 @@ workmate users search "<姓名或邮箱>" [--bot <botId>]
 
 ```bash
 # 上传本地图片并发送图文混排卡片（可用 ![说明](img:0) 指定位置，省略则附在末尾）
-workmate send --image ./.dsh-lark-bridge/tmp/chart.png <<'EOF'
+workmate send --image ./.workmate/tmp/chart.png <<'EOF'
 ## 指标趋势
 
 ![延迟趋势](img:0)
@@ -71,16 +72,16 @@ workmate send --image ./.dsh-lark-bridge/tmp/chart.png <<'EOF'
 EOF
 
 # 发送二维码等小图（可选 fit_horizontal | medium | small | tiny）
-workmate send --image ./.dsh-lark-bridge/tmp/qr.png --image-mode small "请扫码确认"
+workmate send --image ./.workmate/tmp/qr.png --image-mode small "请扫码确认"
 
 # 上传并发送本地文件附件
-workmate send --file ./.dsh-lark-bridge/tmp/report.pdf "完整报告见附件。"
+workmate send --file ./.workmate/tmp/report.pdf "完整报告见附件。"
 
 # 向指定群顶层或指定用户推送通知并 @ 成员
-workmate send --bot <botId> --chat <chatId> --top-level --title "巡检通知" --mention "ou_xxx:姓名" --content-file ./.dsh-lark-bridge/tmp/summary.md
+workmate send --bot <botId> --chat <chatId> --top-level --title "巡检通知" --mention "ou_xxx:姓名" --content-file ./.workmate/tmp/summary.md
 
 # 发送飞书 Schema 2.0 原始卡片 JSON
-workmate send --card-file ./.dsh-lark-bridge/tmp/card.json
+workmate send --card-file ./.workmate/tmp/card.json
 ```
 
 > 多行正文请使用单引号 `<<'EOF'` heredoc 或 `--content-file <UTF-8文件>`，避免在命令行参数中手写字面量 `\n`。
@@ -92,25 +93,26 @@ workmate send --card-file ./.dsh-lark-bridge/tmp/card.json
 workmate history --limit 30
 workmate history --thread none --limit 30
 
-# 读取单条消息全文（如 quoted_message_id="om_xxx"），自动下载图片/文件到 .dsh-lark-bridge/attachments/<messageId>/
+# 读取单条消息全文（如 quoted_message_id="om_xxx"），自动下载图片/文件到 .workmate/attachments/<messageId>/
 workmate message om_xxx
-workmate message om_xxx --raw --download-dir ./.dsh-lark-bridge/attachments/quoted
+workmate message om_xxx --raw --download-dir ./.workmate/attachments/quoted
 ```
 
 ### 6. 一次性跟进提醒（`reminder`）与隔离工作树（`worktree`）
 
-`reminder` 单次到期触发后自动归档，默认继承创建会话的群聊/话题或私聊路由；**群聊提醒必须至少指定一位主负责人（`--mention <open_id:负责人>`），禁止无 `@` 群发**，有需要周知的发起人或关注人时使用 `--cc <open_id:抄送人>`（可重复传参）。创建前先 `reminder list` 去重，系统硬限制单链最多续查 3 次（普通提醒总跨度 ≤ 6 小时、委派跟进 `--kind delegation` 总跨度 ≤ 24 小时）、单条指令 ≤ 2400 字（禁止用作无限小时级轮询）：
+`reminder` 单次到期触发后自动归档，默认继承创建会话的群聊/话题或私聊路由；**群聊提醒必须至少指定一位主负责人（`--mention <open_id:负责人>`），禁止无 `@` 群发**，有需要周知的发起人或关注人时使用 `--cc <open_id:抄送人>`（可重复传参）。创建前先 `reminder list` 去重，系统硬限制单链最多续查 3 次、总跨度 ≤ 14 天、单条指令 ≤ 2400 字（禁止用作无限小时级轮询）：
 
 ```bash
 # 查看待触发（active）或已归档（archived）提醒事项
 workmate reminder list [--status active|archived|all]
 
-# 按时间点核查（群聊必填 --mention 负责人，可选 --cc 抄送关注人）
+# 按时间点核查（群聊必填 --mention 负责人，可选 --cc 抄送关注人、--urgency high）
 workmate reminder create \
   --title "核查下午发版结果" \
   --at "<YYYY-MM-DD HH:mm>" \
   --mention "<open_id>:<负责人>" \
   [--cc "<open_id>:<关注人>"] \
+  [--worktree "<path>" --branch "<branch>" [--pr "<url>"]] \
   --prompt '运行 workmate history --limit 20 并检查部署状态：已完成或群内已同步延期则调用 workmate silence --reason "已闭环" 静默；未完成则 @ 负责人同步当前部署状态并询问发布安排，cc 关注人。'
 
 # 群内 A@B 委派事项跟进（--kind delegation；无明确时间则紧急故障 600s、常规协作/CR/审批 3600s）
@@ -122,7 +124,9 @@ workmate reminder create \
   --cc "<A_open_id>:<发起人A>" \
   --prompt '同时运行 workmate history --limit 20 与 workmate history --thread none --limit 20 检查进展：已闭环则调 workmate silence 静默；若 B 已回应（如“收到/在看”）但尚未给出结果则顺延复查并静默；仍无进展则直接 @ B 询问当前进展或是否需要协助，并 cc A。'
 
-# 提前闭环时取消后续冗余提醒
+# 改期/更新已有提醒，或立即手动触发，或提前闭环取消
+workmate reminder update <reminderId> [--at "<YYYY-MM-DD HH:mm>"|--after 1800] [--title "..."] [--prompt "..."]
+workmate reminder run <reminderId>
 workmate reminder cancel <reminderId>
 
 # 在 <workingDir>/.worktrees/<slug> 创建隔离 Git Worktree 分支
@@ -141,11 +145,12 @@ workmate schedule create \
   --title "每日服务巡检" \
   --weekly "1,2,3,4,5@09:30" \
   --tz Asia/Shanghai \
-  --prompt-file ./.dsh-lark-bridge/tmp/patrol-prompt.md
+  [--skip-non-workdays] \
+  --prompt-file ./.workmate/tmp/patrol-prompt.md
 workmate schedule update <scheduleId> --daily 07:00 --tz Asia/Shanghai
 workmate schedule update <scheduleId> --pause | --resume
 workmate schedule delete <scheduleId>
-workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> --mode chat --notify non_empty
+workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> --mode chat --notify non_empty [--skip-non-workdays]
 workmate schedule run <scheduleId>
 ```
 
@@ -177,5 +182,5 @@ workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
 workmate silence --reason "常规确认消息，无需介入"
 workmate db status | backup | verify | compact
 workmate doctor
-workmate plugin status [--check] | check [--force] | update [bridge|all] [--version <vX.Y.Z>] [--detached]
+workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached]
 ```

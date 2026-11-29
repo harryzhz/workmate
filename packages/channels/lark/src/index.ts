@@ -114,6 +114,7 @@ export {
   extractInjectedLarkMessageIdsFromText,
   extractPeerUserMentions,
   extractRouteScope,
+  FEISHU_PII_COMPLIANCE_NOTE,
   isGroupEnabled,
   isListenerSenderEnabled,
   isNativeThreadRouteKey,

@@ -240,8 +240,10 @@ export function migrateLegacyAgySession(
 export function resolveDefaultInstanceScopeKey(dataDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   const explicit = dataDir?.trim()
   if (explicit) return resolve(explicit)
-  const dshHome = env.DSH_HOME?.trim() || join(env.HOME?.trim() || env.USERPROFILE?.trim() || homedir(), '.dsh')
-  return resolve(dshHome, 'external-agents')
+  const homeBase = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
+  const workmateHome =
+    env.WORKMATE_HOME?.trim() || env.DSH_HOME?.trim() || join(homeBase, '.workmate')
+  return resolve(workmateHome, 'external-agents')
 }
 
 function poolKeyFor(runtimeId: string, profileId?: string): string {

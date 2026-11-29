@@ -3,15 +3,18 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DB_FILENAME, tightenFileMode } from './database.js'
+import { inspectInstanceLockFile } from './db-cli.js'
 
 export interface DshMigrationCounts {
   readonly bots: number
@@ -30,10 +33,12 @@ export interface DshMigrationOptions {
   readonly dryRun?: boolean
   /** Overwrite existing target `bridge.db` (creates a timestamped backup first). */
   readonly force?: boolean
-  /** Also migrate `~/.dsh/sessions` and `~/.dsh/storages` when source is a DSH home. Defaults to true. */
+  /** Also migrate `~/.dsh/sessions` and `~/.dsh/attachments` when source is a DSH home. Defaults to true. */
   readonly includeSessions?: boolean
   /** Mark migrated bots as disabled in target DB (safe for preview/staging without Feishu WebSocket split-brain). */
   readonly disableBots?: boolean
+  /** Rewrite legacy `lark-bridge` CLI commands in migrated `storages/schedule.json` to `workmate`. Defaults to true. */
+  readonly rewriteLegacyCliCommands?: boolean
 }
 
 export interface DshMigrationReport {
@@ -46,6 +51,7 @@ export interface DshMigrationReport {
   readonly counts: DshMigrationCounts
   readonly copiedItems: readonly string[]
   readonly skippedItems: readonly string[]
+  readonly rewrittenSchedules?: readonly string[]
   readonly backupPath?: string
 }
 
@@ -76,6 +82,9 @@ const SKIP_EPHEMERAL_ENTRIES = new Set([
   'cli-endpoint.json',
   'operator-token',
   'plugin-update-status.json',
+  'workmate-cutover.lock',
+  'workmate-cutover.log',
+  'workmate-cutover-runner.mjs',
   'bin',
   'backups',
   'logs',
@@ -177,10 +186,23 @@ function snapshotSqliteDb(srcDbPath: string, destDbPath: string): void {
         cpSync(sidecar, `${tmpDest}${suffix}`, { force: true })
       }
     }
-    // Checkpoint the copied temporary DB cleanly into a standalone file.
+    // Checkpoint the copied temporary DB cleanly into a standalone file and verify integrity.
     const copied = new DatabaseSync(tmpDest)
     try {
       copied.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+      const rows = copied.prepare('PRAGMA integrity_check;').all() as Array<Record<string, unknown>>
+      const ok =
+        rows.length === 1 &&
+        String(Object.values(rows[0] ?? {})[0] ?? '').toLowerCase() === 'ok'
+      if (!ok) {
+        const msg = rows.map((r) => String(Object.values(r)[0] ?? '')).join('; ')
+        throw new Error(`迁移后的 SQLite 快照完整性校验失败：${msg || 'unknown error'}`)
+      }
+    } catch (err) {
+      rmSync(tmpDest, { force: true })
+      rmSync(`${tmpDest}-wal`, { force: true })
+      rmSync(`${tmpDest}-shm`, { force: true })
+      throw err
     } finally {
       copied.close()
     }
@@ -193,6 +215,91 @@ function snapshotSqliteDb(srcDbPath: string, destDbPath: string): void {
   rmSync(`${destDbPath}-shm`, { force: true })
   renameSync(tmpDest, destDbPath)
   tightenFileMode(destDbPath)
+}
+
+const LEGACY_CLI_SUBCOMMANDS =
+  'context|bots|chats|members|users|send|silence|history|message|memory|workday|reminder|worktree|schedule|db|lifecycle|plugin|doctor'
+const LEGACY_CLI_COMMAND_RE = new RegExp(
+  `(^|[\\s\`'"(;|&])(?:dsh-)?lark-bridge(?=\\s+(?:${LEGACY_CLI_SUBCOMMANDS})\\b)`,
+  'g',
+)
+const LEGACY_PLUGIN_UPDATE_TARGET_RE =
+  /\b(workmate\s+plugin\s+update\s+)(?:bridge|external-agents)(?=\s|$|[`'".,;)])/g
+
+function rewriteLegacyCommandString(text: string): { readonly next: string; readonly changed: boolean } {
+  let next = text.replace(LEGACY_CLI_COMMAND_RE, '$1workmate')
+  next = next.replace(LEGACY_PLUGIN_UPDATE_TARGET_RE, '$1workmate')
+  return { next, changed: next !== text }
+}
+
+function rewriteMigratedScheduleFile(schedulePath: string): string[] {
+  if (!existsSync(schedulePath)) return []
+  let raw: unknown
+  try {
+    raw = JSON.parse(readFileSync(schedulePath, 'utf8'))
+  } catch {
+    return []
+  }
+
+  const rewritten: string[] = []
+  let mutated = false
+
+  const visitEntry = (entry: Record<string, unknown>, fallbackId: string) => {
+    const label =
+      (typeof entry.title === 'string' && entry.title.trim()) ||
+      (typeof entry.id === 'string' && entry.id.trim()) ||
+      fallbackId
+    let entryChanged = false
+    for (const key of ['prompt', 'message', 'instruction', 'command']) {
+      if (typeof entry[key] === 'string') {
+        const res = rewriteLegacyCommandString(entry[key] as string)
+        if (res.changed) {
+          entry[key] = res.next
+          entryChanged = true
+        }
+      }
+    }
+    if (entryChanged) {
+      mutated = true
+      rewritten.push(label)
+    }
+  }
+
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i += 1) {
+      const item = raw[i]
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        visitEntry(item as Record<string, unknown>, `schedule-${i}`)
+      }
+    }
+  } else if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>
+    if (Array.isArray(rec.schedules)) {
+      for (let i = 0; i < rec.schedules.length; i += 1) {
+        const item = rec.schedules[i]
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          visitEntry(item as Record<string, unknown>, `schedule-${i}`)
+        }
+      }
+    } else if (rec.schedules && typeof rec.schedules === 'object') {
+      for (const [id, item] of Object.entries(rec.schedules as Record<string, unknown>)) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          visitEntry(item as Record<string, unknown>, id)
+        }
+      }
+    } else {
+      for (const [id, item] of Object.entries(rec)) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          visitEntry(item as Record<string, unknown>, id)
+        }
+      }
+    }
+  }
+
+  if (mutated) {
+    writeFileSync(schedulePath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8')
+  }
+  return rewritten
 }
 
 export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrationReport {
@@ -215,6 +322,15 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
     throw new Error(
       `目标数据库已存在：${destDbPath}。如需覆盖（会自动备份旧库），请追加 --force。`,
     )
+  }
+
+  if (!dryRun) {
+    const targetLock = inspectInstanceLockFile(targetDataDir)
+    if (targetLock.locked && targetLock.alive) {
+      throw new Error(
+        `目标 WorkMate 实例正在运行（PID=${targetLock.pid}），为避免破坏活动中的 SQLite 数据库，已拒绝写入。请先停止目标实例后再执行迁移。`,
+      )
+    }
   }
 
   const counts = readDbCounts(srcDbPath)
@@ -264,8 +380,18 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
         copiedItems.push(fileName)
       }
     }
+    // Always migrate `storages/` (schedules, workspaces, permissions) even when `--no-sessions` is passed.
+    const storagesSrc = join(sourceHome, 'storages')
+    if (existsSync(storagesSrc) && statSync(storagesSrc).isDirectory()) {
+      homeExtraDirs.push({
+        rel: 'storages',
+        src: storagesSrc,
+        dest: join(targetHome, 'storages'),
+      })
+      copiedItems.push('storages/')
+    }
     if (includeSessions) {
-      for (const dirName of ['sessions', 'storages', 'attachments']) {
+      for (const dirName of ['sessions', 'attachments']) {
         const srcDir = join(sourceHome, dirName)
         if (existsSync(srcDir) && statSync(srcDir).isDirectory()) {
           homeExtraDirs.push({
@@ -293,66 +419,93 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
     }
   }
 
-  mkdirSync(targetDataDir, { recursive: true })
+  mkdirSync(targetDataDir, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(targetDataDir, 0o700)
+    } catch {
+      // Ignore chmod failure on unsupported filesystems.
+    }
+  }
 
   let backupPath: string | undefined
   if (existsSync(destDbPath)) {
     const backupDir = join(targetDataDir, 'backups')
-    mkdirSync(backupDir, { recursive: true })
+    mkdirSync(backupDir, { recursive: true, mode: 0o700 })
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     backupPath = join(backupDir, `pre-migrate-${stamp}.db`)
     snapshotSqliteDb(destDbPath, backupPath)
   }
 
+  // Remove any stale endpoint/lock artifacts from previous runs before writing new data.
+  rmSync(join(targetDataDir, 'cli-endpoint.json'), { force: true })
+
   // 1. Snapshot SQLite database atomically (strictly non-destructive to source)
   snapshotSqliteDb(srcDbPath, destDbPath)
 
-  if (options.disableBots) {
-    const targetDb = new DatabaseSync(destDbPath)
-    try {
-      const rows = targetDb.prepare(`SELECT id, config_json FROM bots`).all() as Array<{
-        id: string
-        config_json: string
-      }>
-      const updateStmt = targetDb.prepare(`UPDATE bots SET enabled = 0, config_json = ? WHERE id = ?`)
-      for (const row of rows) {
+  let rewrittenSchedules: string[] = []
+  try {
+    if (options.disableBots) {
+      const targetDb = new DatabaseSync(destDbPath)
+      try {
+        const rows = targetDb.prepare(`SELECT id, config_json FROM bots`).all() as Array<{
+          id: string
+          config_json: string
+        }>
+        const updateStmt = targetDb.prepare(`UPDATE bots SET enabled = 0, config_json = ? WHERE id = ?`)
+        for (const row of rows) {
+          try {
+            const cfg = JSON.parse(row.config_json) as Record<string, unknown>
+            cfg.enabled = false
+            updateStmt.run(JSON.stringify(cfg), row.id)
+          } catch {
+            updateStmt.run(row.config_json, row.id)
+          }
+        }
+      } finally {
+        targetDb.close()
+      }
+    }
+
+    // 2. Copy companion directories/files (memory mirrors, media, Open Platform session, etc.)
+    for (const entry of plannedCompanions) {
+      const srcPath = join(sourceDataDir, entry)
+      const destPath = join(targetDataDir, entry)
+      cpSync(srcPath, destPath, { recursive: true, force: true })
+      if (SENSITIVE_FILENAMES.has(entry) && process.platform !== 'win32') {
         try {
-          const cfg = JSON.parse(row.config_json) as Record<string, unknown>
-          cfg.enabled = false
-          updateStmt.run(JSON.stringify(cfg), row.id)
+          chmodSync(destPath, 0o600)
         } catch {
-          updateStmt.run(row.config_json, row.id)
+          // Ignore chmod failure on unsupported filesystems.
         }
       }
-    } finally {
-      targetDb.close()
     }
-  }
 
-  // 2. Copy companion directories/files (memory mirrors, media, Open Platform session, etc.)
-  for (const entry of plannedCompanions) {
-    const srcPath = join(sourceDataDir, entry)
-    const destPath = join(targetDataDir, entry)
-    cpSync(srcPath, destPath, { recursive: true, force: true })
-    if (SENSITIVE_FILENAMES.has(entry) && process.platform !== 'win32') {
-      try {
-        chmodSync(destPath, 0o600)
-      } catch {
-        // Ignore chmod failure on unsupported filesystems.
+    // 3. Copy external-agents profiles, LLM credentials/config, and (optionally) session history when migrating from DSH home
+    for (const item of homeExtraDirs) {
+      cpSync(item.src, item.dest, { recursive: true, force: true })
+      if (item.sensitiveFile && process.platform !== 'win32') {
+        try {
+          chmodSync(item.dest, 0o600)
+        } catch {
+          // Ignore chmod failure on unsupported filesystems.
+        }
       }
     }
-  }
 
-  // 3. Copy external-agents profiles, LLM credentials/config, and (optionally) session history when migrating from DSH home
-  for (const item of homeExtraDirs) {
-    cpSync(item.src, item.dest, { recursive: true, force: true })
-    if (item.sensitiveFile && process.platform !== 'win32') {
+    // 4. Rewrite legacy `lark-bridge` CLI commands in migrated schedules so scheduled patrols continue working.
+    if (options.rewriteLegacyCliCommands !== false && sourceHome) {
+      rewrittenSchedules = rewriteMigratedScheduleFile(join(targetHome, 'storages', 'schedule.json'))
+    }
+  } catch (err) {
+    if (backupPath && existsSync(backupPath)) {
       try {
-        chmodSync(item.dest, 0o600)
+        snapshotSqliteDb(backupPath, destDbPath)
       } catch {
-        // Ignore chmod failure on unsupported filesystems.
+        // Best-effort rollback of target DB.
       }
     }
+    throw err
   }
 
   // Verify target database is readable after migration
@@ -368,6 +521,7 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
     counts: verifiedCounts,
     copiedItems,
     skippedItems,
+    ...(rewrittenSchedules.length > 0 ? { rewrittenSchedules } : {}),
     ...(backupPath ? { backupPath } : {}),
   }
 }

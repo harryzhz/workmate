@@ -14,6 +14,7 @@
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -100,12 +101,14 @@ export function findLegacyLaunchAgent(sourceHome, explicitLabel, launchAgentsDir
 
   for (const entry of readdirSync(dir)) {
     if (!entry.endsWith('.plist')) continue
-    if (!/dsh-web/i.test(entry)) continue
     const plistPath = join(dir, entry)
     try {
       const xml = readFileSync(plistPath, 'utf8')
       const parsed = parseDshLaunchAgentPlist(xml)
-      if (parsed.dshHome && resolve(parsed.dshHome) === resolvedSource) {
+      const looksLikeDsh =
+        /dsh-web/i.test(entry) ||
+        parsed.args.some((arg) => /(?:^|[\\/])dsh(?:\.cmd)?$/i.test(arg))
+      if (looksLikeDsh && parsed.dshHome && resolve(parsed.dshHome) === resolvedSource) {
         return { plistPath, ...parsed, label: parsed.label || entry.replace(/\.plist$/, '') }
       }
     } catch {
@@ -332,12 +335,121 @@ function getNewEndpoint(targetHome) {
   }
 }
 
-async function waitForWorkmateHealthy(targetHome, expectedHost, expectedPort, timeoutMs, log) {
+async function probeLegacyServiceBaseline(sourceHome) {
+  const dataDir = join(sourceHome, 'lark-bridge')
+  const epFile = join(dataDir, 'cli-endpoint.json')
+  if (!existsSync(epFile)) return {}
+  let ep
+  try {
+    ep = JSON.parse(readFileSync(epFile, 'utf8'))
+  } catch {
+    return {}
+  }
+
+  let host
+  let port
+  const rawBase = typeof ep?.publicBaseUrl === 'string' && ep.publicBaseUrl ? ep.publicBaseUrl : ep?.apiBaseUrl
+  if (rawBase) {
+    try {
+      const parsed = new URL(rawBase)
+      host = parsed.hostname
+      const parsedPort = Number(parsed.port)
+      if (Number.isFinite(parsedPort) && parsedPort > 0) port = parsedPort
+    } catch {
+      // Ignore malformed URL.
+    }
+  }
+
+  let connectedBotIds
+  if (ep?.apiBaseUrl && ep?.token) {
+    try {
+      const res = await fetch(`${ep.apiBaseUrl}/diagnostics`, {
+        headers: { authorization: `Bearer ${ep.token}` },
+        signal: AbortSignal.timeout(4000),
+      })
+      if (res.ok) {
+        const diag = await res.json()
+        const bots = Array.isArray(diag?.bots) ? diag.bots : []
+        connectedBotIds = bots
+          .filter((b) => b && b.enabled !== false && b.connected === true && typeof b.botId === 'string')
+          .map((b) => b.botId)
+      }
+    } catch {
+      // Legacy service may already be stopped.
+    }
+  }
+
+  return {
+    ...(host ? { host } : {}),
+    ...(port ? { port } : {}),
+    ...(connectedBotIds !== undefined ? { connectedBotIds } : {}),
+  }
+}
+
+export function evaluateDiagnosticsHealth(diag, options = {}) {
+  const expectedConnectedBotIds = Array.isArray(options.expectedConnectedBotIds)
+    ? options.expectedConnectedBotIds
+    : undefined
+  const storageIntegrityOk = diag?.storage?.integrity?.ok !== false
+  const topLevelOk = diag?.ok !== false
+  const sqliteOk = topLevelOk && storageIntegrityOk
+  const bots = Array.isArray(diag?.bots) ? diag.bots : []
+  const enabledBots = bots.filter((b) => b && b.enabled !== false)
+  const requiredBots =
+    expectedConnectedBotIds !== undefined
+      ? enabledBots.filter((b) => expectedConnectedBotIds.includes(b.botId))
+      : enabledBots
+  const connectedRequiredCount = requiredBots.filter((b) => b.connected === true).length
+  const allRequiredConnected = connectedRequiredCount === requiredBots.length
+  return {
+    ok: sqliteOk && allRequiredConnected,
+    sqliteOk,
+    totalBots: bots.length,
+    enabledCount: enabledBots.length,
+    requiredCount: requiredBots.length,
+    connectedRequiredCount,
+    connectedEnabledCount: enabledBots.filter((b) => b.connected === true).length,
+    reason: !sqliteOk
+      ? 'SQLite 完整性或服务健康检查未通过'
+      : allRequiredConnected
+        ? undefined
+        : `等待数字伙伴重连（已连 ${connectedRequiredCount}/${requiredBots.length}）`,
+  }
+}
+
+async function waitForWorkmateHealthy(
+  targetHome,
+  expectedHost,
+  expectedPort,
+  timeoutMs,
+  log,
+  options = {},
+) {
+  const startedAtMs = typeof options.startedAtMs === 'number' ? options.startedAtMs : 0
+  const expectedConnectedBotIds = options.expectedConnectedBotIds
   const deadline = Date.now() + timeoutMs
   let lastReason = '尚未生成 cli-endpoint.json'
   while (Date.now() < deadline) {
     const ep = getNewEndpoint(targetHome)
     if (ep?.apiBaseUrl && ep?.token) {
+      const updatedAt = typeof ep.updatedAtMs === 'number' ? ep.updatedAtMs : undefined
+      if (startedAtMs > 0 && updatedAt !== undefined && updatedAt < startedAtMs) {
+        lastReason = '等待新实例刷新 cli-endpoint.json'
+        await sleep(500)
+        continue
+      }
+      if (expectedPort) {
+        try {
+          const epPort = Number(new URL(ep.apiBaseUrl).port)
+          if (Number.isFinite(epPort) && epPort > 0 && epPort !== Number(expectedPort)) {
+            lastReason = `等待端口对齐（当前 ${epPort}，期望 ${expectedPort}）`
+            await sleep(500)
+            continue
+          }
+        } catch {
+          // Ignore malformed URL.
+        }
+      }
       try {
         const res = await fetch(`${ep.apiBaseUrl}/diagnostics`, {
           headers: { authorization: `Bearer ${ep.token}` },
@@ -345,19 +457,14 @@ async function waitForWorkmateHealthy(targetHome, expectedHost, expectedPort, ti
         })
         if (res.ok) {
           const diag = await res.json()
-          const sqliteOk = diag?.sqlite?.ok !== false
-          const bots = Array.isArray(diag?.bots) ? diag.bots : []
-          const enabledBots = bots.filter((b) => b.enabled !== false)
-          const allBotsConnected = enabledBots.every((b) => b.connected === true)
-          if (sqliteOk && allBotsConnected) {
+          const evalRes = evaluateDiagnosticsHealth(diag, { expectedConnectedBotIds })
+          if (evalRes.ok) {
             log(
-              `WorkMate 健康自检通过（http://${expectedHost}:${expectedPort}，在线数字伙伴 ${enabledBots.length}/${bots.length}）。`,
+              `WorkMate 健康自检通过（http://${expectedHost}:${expectedPort}，在线数字伙伴 ${evalRes.connectedEnabledCount}/${evalRes.totalBots}）。`,
             )
             return { ok: true, diagnostics: diag, endpoint: ep }
           }
-          lastReason = !sqliteOk
-            ? 'SQLite 健康检查未通过'
-            : `等待数字伙伴重连（已连 ${enabledBots.filter((b) => b.connected).length}/${enabledBots.length}）`
+          lastReason = evalRes.reason || '健康自检未通过'
         } else {
           lastReason = `diagnostics HTTP ${res.status}`
         }
@@ -447,6 +554,7 @@ export async function runWorkmateCutover(options) {
     migrateFromDshHome,
     detectLanIpv4,
     startDaemonFallback,
+    stopDaemonFallback,
   } = options
 
   const sourceHome = expandHome(from || join(homedir(), '.dsh'))
@@ -460,15 +568,13 @@ export async function runWorkmateCutover(options) {
   const shouldCleanupGlobal =
     cleanupGlobal !== undefined ? Boolean(cleanupGlobal) : sourceHome === resolve(homedir(), '.dsh')
 
-  const logs = []
   const log = (msg) => {
     const line = `[${new Date().toISOString()}] ${msg}`
-    logs.push(line)
     console.log(line)
     if (logFile) {
       try {
         mkdirSync(dirname(logFile), { recursive: true })
-        writeFileSync(logFile, `${logs.join('\n')}\n`, 'utf8')
+        appendFileSync(logFile, `${line}\n`, 'utf8')
       } catch {
         // Ignore log write failure.
       }
@@ -482,9 +588,10 @@ export async function runWorkmateCutover(options) {
     process.platform === 'darwin'
       ? findLegacyLaunchAgent(sourceHome, oldLabel, launchAgentsDir)
       : null
+  const legacyBaseline = await probeLegacyServiceBaseline(sourceHome)
 
-  const resolvedHost = explicitHost || legacyAgent?.host || detectLanIpv4()
-  const resolvedPort = Number(explicitPort || legacyAgent?.port || 3980)
+  const resolvedHost = explicitHost || legacyAgent?.host || legacyBaseline.host || detectLanIpv4()
+  const resolvedPort = Number(explicitPort || legacyAgent?.port || legacyBaseline.port || 3980)
   const resolvedNewLabel =
     newLabel || (legacyAgent ? deriveWorkmateLabel(legacyAgent.label, targetHome) : undefined)
 
@@ -535,10 +642,13 @@ export async function runWorkmateCutover(options) {
   }
 
   // 4. Prepare WorkMate profile & start new service
-  ensureWorkmateProfile(targetHome, 'web', packageRoot)
+  ensureWorkmateProfile(targetHome, 'web', packageRoot, { kernelBin })
   mkdirSync(join(targetHome, 'logs'), { recursive: true })
+  rmSync(join(targetHome, 'workmate', 'cli-endpoint.json'), { force: true })
+  const newServiceStartedAtMs = Date.now()
 
   let newPlistPath
+  let startedViaDaemonFallback = false
   const uid = typeof process.getuid === 'function' ? process.getuid() : 501
   if (process.platform === 'darwin' && resolvedNewLabel) {
     newPlistPath = join(launchAgentsDir, `${resolvedNewLabel}.plist`)
@@ -561,6 +671,7 @@ export async function runWorkmateCutover(options) {
     log(`已启动新 WorkMate LaunchAgent: ${resolvedNewLabel} (http://${resolvedHost}:${resolvedPort})`)
   } else if (typeof startDaemonFallback === 'function') {
     await startDaemonFallback({ home: targetHome, host: resolvedHost, port: resolvedPort })
+    startedViaDaemonFallback = true
     log(`已以守护进程模式启动 WorkMate (http://${resolvedHost}:${resolvedPort})`)
   }
 
@@ -571,6 +682,12 @@ export async function runWorkmateCutover(options) {
     resolvedPort,
     healthTimeoutSec * 1000,
     log,
+    {
+      startedAtMs: newServiceStartedAtMs,
+      ...(legacyBaseline.connectedBotIds !== undefined
+        ? { expectedConnectedBotIds: legacyBaseline.connectedBotIds }
+        : {}),
+    },
   )
 
   if (!health.ok) {
@@ -578,6 +695,12 @@ export async function runWorkmateCutover(options) {
     if (process.platform === 'darwin' && newPlistPath && resolvedNewLabel) {
       spawnSync('launchctl', ['bootout', `gui/${uid}/${resolvedNewLabel}`], { stdio: 'ignore' })
       rmSync(newPlistPath, { force: true })
+    } else if (startedViaDaemonFallback && typeof stopDaemonFallback === 'function') {
+      try {
+        await stopDaemonFallback({ home: targetHome })
+      } catch {
+        // Best-effort cleanup of failed WorkMate daemon.
+      }
     }
     if (process.platform === 'darwin' && legacyAgent?.plistPath && oldPlistBackup) {
       copyFileSync(oldPlistBackup, legacyAgent.plistPath)
@@ -624,7 +747,7 @@ export async function runWorkmateCutover(options) {
         body: JSON.stringify({
           botId: notifyBot,
           chatId: notifyChat,
-          topLevel: true,
+          replyInThread: false,
           title: 'WorkMate 自动迁移完成',
           text: [
             `已自动完成旧版 DSH 飞书桥接到 **WorkMate** 的无感迁移与服务切换：`,

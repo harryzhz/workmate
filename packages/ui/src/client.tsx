@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import {
   Button,
   IconAlarmClockOutlineRegular,
@@ -215,10 +215,12 @@ function WorkmateCockpitPage() {
     }
   }, [])
 
-  // Quietly warm Console (`groups`) and Memory (`memories`) caches after Cockpit renders
+  // Quietly warm Console (`groups`) and Memory (`memories`) caches once after Cockpit renders
   // so first-time navigation to 控制台 or 记忆库 opens immediately on frame 0.
+  const warmedCachesRef = useRef(false)
   useEffect(() => {
-    if (!data.cockpit) return
+    if (!data.cockpit || warmedCachesRef.current) return
+    warmedCachesRef.current = true
     const timer = window.setTimeout(() => {
       void fetchBridgeGroups(false).catch(() => {})
       const singleBotId = data.bots.length === 1 ? data.bots[0]?.id : undefined
@@ -500,6 +502,7 @@ function WorkmateWorkbenchPage() {
                     deliveryMode: s.binding.deliveryMode,
                     notifyOn: s.binding.notifyOn,
                     sendIntermediateMessages: s.binding.sendIntermediateMessages,
+                    skipNonWorkdays: s.binding.skipNonWorkdays,
                   }),
                 ),
               runNow: (s) => void act(() => bridgeApi.runSchedule(s.id), '已触发执行'),
@@ -673,6 +676,8 @@ function WorkmateMemoryPage() {
       if (currentMountedPanel === MEMORY_PANEL_ID) currentMountedPanel = undefined
     }
   }, [])
+
+  usePendingSelfReloadNotice(data, setToast)
 
   return (
     <div className="fb-page">
@@ -1174,17 +1179,28 @@ export function apply(ctx: ClientContext): void {
       const existingRaw = window.sessionStorage.getItem(PENDING_SELF_RELOAD_STORAGE_KEY)
       if (existingRaw) {
         const parsed = JSON.parse(existingRaw) as Record<string, unknown>
+        const resolvedPanel = currentMountedPanel ?? (typeof parsed.panel === 'string' ? parsed.panel : undefined)
+        const resolvedTab =
+          resolvedPanel === WORKBENCH_PANEL_ID
+            ? currentActiveTab
+            : typeof parsed.tab === 'string'
+              ? parsed.tab
+              : undefined
         window.sessionStorage.setItem(
           PENDING_SELF_RELOAD_STORAGE_KEY,
           JSON.stringify({
             ...parsed,
-            panel: currentMountedPanel ?? parsed.panel,
-            tab: currentActiveTab,
+            ...(resolvedPanel ? { panel: resolvedPanel } : {}),
+            ...(resolvedTab ? { tab: resolvedTab } : {}),
             wasMounted: Boolean(currentMountedPanel),
           }),
         )
       } else if (currentMountedPanel) {
-        markPendingSelfReload('', currentActiveTab, currentMountedPanel)
+        markPendingSelfReload(
+          '',
+          currentMountedPanel === WORKBENCH_PANEL_ID ? currentActiveTab : undefined,
+          currentMountedPanel,
+        )
       }
     } catch {
       // Ignore storage error.

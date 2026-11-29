@@ -175,6 +175,9 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     expect(ctxReminder).toContain('quoted_message_id="om_quoted_99"')
     expect(ctxReminder).toContain('Sam(open_id="ou_peer")')
     expect(ctxReminder).toContain('workmate')
+    expect(ctxReminder).toContain('手机号')
+    expect(ctxReminder).toContain('邮箱')
+    expect(ctxReminder).toContain('飞书')
     expect(ctxReminder).not.toContain('回复投递：')
     expect(ctxReminder).not.toContain('.dsh')
 
@@ -185,6 +188,7 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
       includeFullGuide: false,
     })
     expect(compactCtx).toMatch(/^<lark_context\b[^>]*\/>$/)
+    expect(compactCtx).not.toContain('手机号')
 
     const mentionCtx = composeLarkContextReminder({
       bot,
@@ -232,6 +236,8 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     expect(schedWrapped).toContain('智能体「DSH-Bot」')
     expect(schedWrapped).not.toContain('群成员：')
     expect(schedWrapped).toContain('workmate members --bot <botId> --chat <chatId> --query <姓名>')
+    expect(schedWrapped).toContain('手机号')
+    expect(schedWrapped).toContain('邮箱')
     expect(schedWrapped).not.toContain('.dsh')
     expect(schedWrapped).not.toContain('本自动化任务已绑定飞书通知投递')
 
@@ -1337,6 +1343,8 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(unifiedTrigger).toContain('workmate history --thread none --limit 20')
     expect(unifiedTrigger).toContain('尚未给出最终结果')
     expect(unifiedTrigger).toContain('workmate workday')
+    expect(unifiedTrigger).toContain('手机号')
+    expect(unifiedTrigger).toContain('邮箱')
     expect(unifiedTrigger).toContain('勿将系统或提醒指令中的语气要求字面写进正文')
     expect(unifiedTrigger).not.toContain('温和')
     expect(unifiedTrigger).not.toContain('确认口吻')

@@ -675,6 +675,7 @@ export class LarkPlatformManager {
   private cachedIdentity?: LarkOpenPlatformIdentity
   private statusCache?: { readonly fetchedAtMs: number; readonly status: LarkOpenPlatformStatus }
   private statusInFlight?: Promise<LarkOpenPlatformStatus>
+  private statusCacheEpoch = 0
 
   constructor(
     private readonly dataDir: string,
@@ -715,7 +716,9 @@ export class LarkPlatformManager {
   }
 
   invalidateOpenPlatformSessionCache(): void {
+    this.statusCacheEpoch += 1
     this.statusCache = undefined
+    this.statusInFlight = undefined
   }
 
   async inspectOpenPlatformSession(options?: { readonly force?: boolean }): Promise<LarkOpenPlatformStatus> {
@@ -730,6 +733,7 @@ export class LarkPlatformManager {
     if (!force && this.statusInFlight) {
       return this.statusInFlight
     }
+    const epoch = this.statusCacheEpoch
     const task = (async (): Promise<LarkOpenPlatformStatus> => {
       const loaded = await this.loadValidConsoleClient()
       const status: LarkOpenPlatformStatus = loaded
@@ -742,7 +746,9 @@ export class LarkPlatformManager {
             authenticated: false,
             message: '尚未登录飞书开放平台，扫码登录后可一键创建智能体并同步签名信息',
           }
-      this.statusCache = { fetchedAtMs: Date.now(), status }
+      if (this.statusCacheEpoch === epoch) {
+        this.statusCache = { fetchedAtMs: Date.now(), status }
+      }
       return status
     })()
     this.statusInFlight = task
@@ -757,7 +763,7 @@ export class LarkPlatformManager {
 
   logoutOpenPlatform(): void {
     this.cachedIdentity = undefined
-    this.statusCache = undefined
+    this.invalidateOpenPlatformSessionCache()
     try {
       if (existsSync(this.sessionPath)) unlinkSync(this.sessionPath)
     } catch {

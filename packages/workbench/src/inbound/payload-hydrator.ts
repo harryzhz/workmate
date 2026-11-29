@@ -15,7 +15,7 @@ import {
 } from '@workmate/channel-lark'
 import type { ImageRefTarget, InboundMediaCache } from '../media-intake.js'
 import type { AgentDecision } from '../session-coordinator.js'
-import { LARK_SENT_MESSAGE_RECORD_TYPE } from '../types.js'
+import { isSentMessagePluginRecordType, LARK_SENT_MESSAGE_RECORD_TYPE } from '../types.js'
 import type {
   DebouncedInboundItem,
   DebouncedTurnRunOptions,
@@ -48,12 +48,12 @@ export function collectSessionInjectedMessageIds(session?: Session): Set<string>
       }
       continue
     }
-    if (raw.type === LARK_SENT_MESSAGE_RECORD_TYPE) {
+    if (isSentMessagePluginRecordType(raw.type)) {
       const msgId = raw.data?.messageId
       if (typeof msgId === 'string' && msgId.trim()) ids.add(msgId.trim())
       continue
     }
-    if (raw.type === 'plugin/record' && raw.data?.type === LARK_SENT_MESSAGE_RECORD_TYPE) {
+    if (raw.type === 'plugin/record' && isSentMessagePluginRecordType(raw.data?.type)) {
       const payload = raw.data?.data as { messageId?: unknown } | undefined
       if (typeof payload?.messageId === 'string' && payload.messageId.trim()) {
         ids.add(payload.messageId.trim())

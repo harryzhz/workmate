@@ -10,8 +10,8 @@ import type { SplitBrainAlert } from './split-brain-detector.js'
 import {
   BridgeDatabase,
   CONFIG_SNAPSHOT_FILENAME,
-  DB_FILENAME,
-  LEGACY_STATE_FILENAME,
+  resolveExistingDbPath,
+  resolveExistingLegacyStatePath,
   type IntegrityCheckResult,
   type StorageStats,
 } from './storage/database.js'
@@ -268,8 +268,8 @@ export function runOfflineDoctor(dataDir: string): OfflineDoctorReport {
     issues.push(`Node 版本过低（${process.version}），要求 >= 22.13.0`)
   }
 
-  const dbPath = join(dataDir, DB_FILENAME)
-  const legacyPath = join(dataDir, LEGACY_STATE_FILENAME)
+  const dbPath = resolveExistingDbPath(dataDir)
+  const legacyPath = resolveExistingLegacyStatePath(dataDir)
   const snapshotPath = join(dataDir, CONFIG_SNAPSHOT_FILENAME)
   const hasDb = existsSync(dbPath)
   const hasLegacyJson = existsSync(legacyPath)

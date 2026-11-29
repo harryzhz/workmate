@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button,
   IconRefreshOutlineRegular,
@@ -1371,9 +1371,11 @@ export function ObservabilityView({
   const [refreshing, setRefreshing] = useState(false)
   const [compacting, setCompacting] = useState(false)
   const [error, setError] = useState('')
+  const reqSeqRef = useRef(0)
 
   const loadData = useCallback(
     async (opts: { readonly refreshStorage?: boolean; readonly silent?: boolean } = {}) => {
+      const seq = ++reqSeqRef.current
       const cached = OBSERVABILITY_SWR_CACHE.get(swrKey)
       if (cached && !opts.refreshStorage) {
         setPayload(cached)
@@ -1389,13 +1391,17 @@ export function ObservabilityView({
           ...(opts.refreshStorage ? { refreshStorage: true } : {}),
         })
         OBSERVABILITY_SWR_CACHE.set(swrKey, res)
+        if (seq !== reqSeqRef.current) return
         setPayload(res)
         setError('')
       } catch (err) {
+        if (seq !== reqSeqRef.current) return
         setError(err instanceof Error ? err.message : String(err))
       } finally {
-        setLoading(false)
-        setRefreshing(false)
+        if (seq === reqSeqRef.current) {
+          setLoading(false)
+          setRefreshing(false)
+        }
       }
     },
     [windowKey, effectiveBotId, chatId, senderId, swrKey],

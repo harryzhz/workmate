@@ -4,9 +4,9 @@ import { dirname, join, resolve } from 'node:path'
 import {
   BridgeDatabase,
   CONFIG_SNAPSHOT_FILENAME,
-  DB_FILENAME,
-  LEGACY_STATE_FILENAME,
   ensureWorkmateDbFilename,
+  resolveExistingDbPath,
+  resolveExistingLegacyStatePath,
   tightenFileMode,
 } from './database.js'
 import {
@@ -100,10 +100,8 @@ export function runDbCliCommand(
   flags: Record<string, string | boolean | string[]>,
 ): DbCliResult {
   const dataDir = resolveDataDir(typeof flags['data-dir'] === 'string' ? flags['data-dir'] : undefined)
-  const dbPath = existsSync(join(dataDir, DB_FILENAME))
-    ? join(dataDir, DB_FILENAME)
-    : ensureWorkmateDbFilename(dataDir)
-  const legacyPath = join(dataDir, LEGACY_STATE_FILENAME)
+  const dbPath = resolveExistingDbPath(dataDir)
+  const legacyPath = resolveExistingLegacyStatePath(dataDir)
   const snapshotPath = join(dataDir, CONFIG_SNAPSHOT_FILENAME)
   const force = Boolean(flags.force)
 
@@ -295,10 +293,11 @@ export function runDbCliCommand(
 
   if (subCommand === 'compact') {
     assertNotLiveLocked(dataDir, force, 'compact')
-    if (!existsSync(dbPath)) {
-      throw new Error(`未找到 SQLite 数据库：${dbPath}`)
+    const writeDbPath = ensureWorkmateDbFilename(dataDir)
+    if (!existsSync(writeDbPath)) {
+      throw new Error(`未找到 SQLite 数据库：${writeDbPath}`)
     }
-    const db = new BridgeDatabase(dbPath)
+    const db = new BridgeDatabase(writeDbPath)
     try {
       const runtime = new RuntimeRepo(db)
       const prunedSeenMessages = runtime.pruneSeenMessages(Date.now())
@@ -306,7 +305,7 @@ export function runDbCliCommand(
       const integrity = db.integrityCheck()
       return {
         ok: integrity.ok,
-        dbPath,
+        dbPath: writeDbPath,
         prunedSeenMessages,
         beforeBytes: compacted.beforeBytes,
         afterBytes: compacted.afterBytes,

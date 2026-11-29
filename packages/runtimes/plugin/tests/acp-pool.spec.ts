@@ -636,4 +636,20 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     expect(createdClients).toHaveLength(1)
     expect(createdClients[0]!.closed).toBe(true)
   })
+
+  it('prefers WORKMATE_HOME over DSH_HOME and defaults to ~/.workmate/external-agents for instance scope keys', async () => {
+    const { resolveDefaultInstanceScopeKey } = await import('../src/runtime/acp-pool.js')
+    expect(
+      resolveDefaultInstanceScopeKey(undefined, {
+        WORKMATE_HOME: '/tmp/custom-workmate',
+        DSH_HOME: '/tmp/legacy-dsh',
+        HOME: '/Users/demo',
+      }),
+    ).toBe('/tmp/custom-workmate/external-agents')
+    expect(
+      resolveDefaultInstanceScopeKey(undefined, {
+        HOME: '/Users/demo',
+      }),
+    ).toBe('/Users/demo/.workmate/external-agents')
+  })
 })

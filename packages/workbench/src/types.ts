@@ -14,11 +14,20 @@ import type {
 
 export const LARK_ORIGIN_RECORD_TYPE = 'plugin:workmate/origin'
 export const LARK_SENT_MESSAGE_RECORD_TYPE = 'plugin:workmate/sent-message'
+export const LEGACY_LARK_SENT_MESSAGE_RECORD_TYPE = 'plugin:lark-bridge/sent-message'
 
 export function isOriginPluginRecordType(type: unknown): boolean {
   return (
     type === LARK_ORIGIN_RECORD_TYPE ||
     (typeof type === 'string' && type.startsWith('plugin:') && type.endsWith('/origin'))
+  )
+}
+
+export function isSentMessagePluginRecordType(type: unknown): boolean {
+  return (
+    type === LARK_SENT_MESSAGE_RECORD_TYPE ||
+    type === LEGACY_LARK_SENT_MESSAGE_RECORD_TYPE ||
+    (typeof type === 'string' && type.startsWith('plugin:') && type.endsWith('/sent-message'))
   )
 }
 

@@ -11,7 +11,36 @@ import {
 
 export const DB_FILENAME = 'workmate.db'
 export const LEGACY_STATE_FILENAME = 'state.json'
+export const LEGACY_BRIDGE_STATE_FILENAME = 'lark-bridge-state.json'
 export const CONFIG_SNAPSHOT_FILENAME = 'config.snapshot.json'
+
+const LEGACY_DB_FILENAMES = ['lark-bridge.db', 'bridge.db'] as const
+
+/**
+ * Read-only lookup for an existing SQLite database file in `dataDir` without
+ * performing any in-place rename (safe for read-only CLI inspection on live dirs).
+ */
+export function resolveExistingDbPath(dataDir: string): string {
+  const targetDb = `${dataDir}/${DB_FILENAME}`
+  if (existsSync(targetDb)) return targetDb
+  for (const legacyName of LEGACY_DB_FILENAMES) {
+    const legacyDb = `${dataDir}/${legacyName}`
+    if (existsSync(legacyDb)) return legacyDb
+  }
+  return targetDb
+}
+
+/**
+ * Resolve an existing pre-SQLite JSON state file, preferring `state.json`
+ * and falling back to legacy `lark-bridge-state.json`.
+ */
+export function resolveExistingLegacyStatePath(dataDir: string): string {
+  const current = `${dataDir}/${LEGACY_STATE_FILENAME}`
+  if (existsSync(current)) return current
+  const legacy = `${dataDir}/${LEGACY_BRIDGE_STATE_FILENAME}`
+  if (existsSync(legacy)) return legacy
+  return current
+}
 
 /**
  * Seamlessly rename pre-migration SQLite DB files (plus WAL/SHM sidecars) to `workmate.db`
@@ -20,7 +49,7 @@ export const CONFIG_SNAPSHOT_FILENAME = 'config.snapshot.json'
 export function ensureWorkmateDbFilename(dataDir: string): string {
   const targetDb = `${dataDir}/${DB_FILENAME}`
   if (existsSync(targetDb)) return targetDb
-  for (const legacyName of ['lark-bridge.db', 'bridge.db']) {
+  for (const legacyName of LEGACY_DB_FILENAMES) {
     const legacyDb = `${dataDir}/${legacyName}`
     if (!existsSync(legacyDb)) continue
     try {

@@ -1,4 +1,4 @@
-import type { ComponentType, ReactNode } from 'react'
+import { useId, type ComponentType, type ReactNode } from 'react'
 
 export const WORKMATE_PRODUCT_TITLE = 'WorkMate'
 export const WORKMATE_HERO_HEADLINE_ZH = '与工作搭子并肩协作'
@@ -15,6 +15,9 @@ export function WorkmateBrandMark({
   readonly size?: number
   readonly className?: string
 }) {
+  const uid = useId()
+  const shellId = `wm-mark-shell-${uid}`
+  const partnerId = `wm-mark-partner-${uid}`
   return (
     <svg
       width={size}
@@ -26,16 +29,16 @@ export function WorkmateBrandMark({
       style={{ display: 'block', flexShrink: 0 }}
     >
       <defs>
-        <linearGradient id="wm-mark-shell" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+        <linearGradient id={shellId} x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#1E293B" />
           <stop offset="100%" stopColor="#0F172A" />
         </linearGradient>
-        <linearGradient id="wm-mark-partner" x1="31" y1="20" x2="50" y2="48" gradientUnits="userSpaceOnUse">
+        <linearGradient id={partnerId} x1="31" y1="20" x2="50" y2="48" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#FB923C" />
           <stop offset="100%" stopColor="#EA580C" />
         </linearGradient>
       </defs>
-      <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#wm-mark-shell)" />
+      <rect x="4" y="4" width="56" height="56" rx="16" fill={`url(#${shellId})`} />
       <rect
         x="4.75"
         y="4.75"
@@ -55,7 +58,7 @@ export function WorkmateBrandMark({
       />
       <path
         d="M32 29.5L40.5 43.5L47.5 23.5"
-        stroke="url(#wm-mark-partner)"
+        stroke={`url(#${partnerId})`}
         strokeWidth="5.2"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -79,7 +82,7 @@ export function WorkmateBrandName() {
         fontSize: 15,
         fontWeight: 700,
         letterSpacing: '-0.02em',
-        color: 'var(--text-primary, inherit)',
+        color: 'var(--dsw-alias-label-primary, inherit)',
         lineHeight: 1,
         userSelect: 'none',
       }}
@@ -186,8 +189,10 @@ export function applyConversationHeroCopy(locale: BrandLocaleServiceLike | undef
 }
 
 export function applyWorkmateBrandClient(ctx: BrandClientContext): void {
+  const boundLocales = new WeakSet<BrandLocaleServiceLike>()
   const bindLocaleOverrides = (locale: BrandLocaleServiceLike | undefined, hostCtx: { effect?: BrandClientContext['effect'] }) => {
-    if (!locale) return
+    if (!locale || boundLocales.has(locale)) return
+    boundLocales.add(locale)
     let patching = false
     const sync = () => {
       if (patching) return

@@ -887,6 +887,7 @@ export class PluginUpdateService {
     readonly value: Map<ManagedPluginId, InstalledProfilePackage>
   }
   private installedInFlight?: Promise<Map<ManagedPluginId, InstalledProfilePackage>>
+  private installedCacheEpoch = 0
 
   constructor(options: PluginUpdateServiceOptions) {
     this.ctx = options.ctx
@@ -969,7 +970,9 @@ export class PluginUpdateService {
   }
 
   private invalidateInstalledPackagesCache(): void {
+    this.installedCacheEpoch += 1
     this.installedCache = undefined
+    this.installedInFlight = undefined
   }
 
   private async resolveInstalledPackages(force = false): Promise<Map<ManagedPluginId, InstalledProfilePackage>> {
@@ -983,8 +986,11 @@ export class PluginUpdateService {
     if (!force && this.installedInFlight) {
       return this.installedInFlight
     }
+    const epoch = this.installedCacheEpoch
     const task = this.loadInstalledPackagesUncached().then((result) => {
-      this.installedCache = { fetchedAtMs: Date.now(), value: result }
+      if (this.installedCacheEpoch === epoch) {
+        this.installedCache = { fetchedAtMs: Date.now(), value: result }
+      }
       return result
     })
     this.installedInFlight = task

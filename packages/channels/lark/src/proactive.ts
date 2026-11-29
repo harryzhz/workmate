@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { normalizeReplyText } from './reply-text.js'
-import { composeSystemReminder } from './router.js'
+import { composeSystemReminder, FEISHU_PII_COMPLIANCE_NOTE } from './router.js'
 import {
   expandWorkingDir,
   type BotProactiveConfig,
@@ -416,6 +416,7 @@ export function composeReminderTriggerPrompt(input: ReminderTriggerPromptInput):
     `  2. 若事项已完成、已取消或无需干预，优先运行 \`workmate silence --reason "<简短原因>"\`（或仅输出 \`${REMINDER_SILENT_SENTINEL}\`）静默归档。`,
     ...(deferLine ? [deferLine] : []),
     outputGuideline,
+    `- ${FEISHU_PII_COMPLIANCE_NOTE}`,
     '</reminder_trigger>',
   )
 

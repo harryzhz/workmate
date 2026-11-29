@@ -478,4 +478,33 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'sessions',
     ])
   })
+
+  it('preserves top-level panel in pending self-reload marker across HMR consumption', async () => {
+    const store = new Map<string, string>()
+    const prevWin = (globalThis as Record<string, unknown>).window
+    ;(globalThis as Record<string, unknown>).window = {
+      sessionStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v)
+        },
+        removeItem: (k: string) => {
+          store.delete(k)
+        },
+      },
+    }
+    try {
+      const { consumePendingSelfReloadMarker, markPendingSelfReload } = await import(
+        '../src/components/PluginUpdateDialog.js'
+      )
+      markPendingSelfReload('op-hmr-1', undefined, 'workmate-cockpit')
+      const consumed = consumePendingSelfReloadMarker()
+      expect(consumed?.operationId).toBe('op-hmr-1')
+      expect(consumed?.panel).toBe('workmate-cockpit')
+      expect(consumed?.tab).toBeUndefined()
+    } finally {
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window
+      else (globalThis as Record<string, unknown>).window = prevWin
+    }
+  })
 })

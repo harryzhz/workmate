@@ -9,7 +9,7 @@
  *   workmate status [--home <dir>] [--show-token] [--json]
  *   workmate logs [--tail 80] [--home <dir>]
  *   workmate open [--home <dir>] [--print-only]
- *   workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--json]
+ *   workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--disable-bots] [--json]
  *   workmate home [--home <dir>]
  *
  * Digital partner & console helper commands:
@@ -50,7 +50,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
   workmate status [--home <目录>] [--show-token] [--json]
   workmate logs [--tail 80] [--home <目录>]
   workmate open [--home <目录>] [--print-only]
-  workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--json]
+  workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--disable-bots] [--json]
   workmate cutover [--from ~/.dsh] [--to ~/.workmate] [--host <IP>] [--port <端口>] [--old-label <label>] [--new-label <label>] [--cleanup-global|--no-cleanup-global] [--json]
   workmate home [--home <目录>]
 
@@ -158,6 +158,8 @@ function locatePackageRoot() {
 function locateKernelBinary(packageRoot) {
   const localCandidates = [
     join(homedir(), '.local', 'bin', 'dsh'),
+    resolve(packageRoot, '../../.bin/dsh'), // ~/.local/share/workmate/node_modules/@harryzhz/workmate -> ../../.bin/dsh
+    join(homedir(), '.local', 'share', 'workmate', 'node_modules', '.bin', 'dsh'),
     join(packageRoot, 'packages/cli/node_modules/.bin/dsh'),
     join(packageRoot, 'node_modules/.bin/dsh'),
   ]
@@ -176,6 +178,25 @@ function locateKernelBinary(packageRoot) {
 
 function isRemoteReleaseSpec(spec) {
   return typeof spec === 'string' && /^https?:\/\/.+\.tgz(?:$|[?#])/i.test(spec.trim())
+}
+
+function isPackagedInstallRoot(packageRoot) {
+  // Source repository always contains `packages/workbench`; packaged installs live under `node_modules/@harryzhz/workmate`.
+  if (existsSync(join(packageRoot, 'packages', 'workbench'))) return false
+  return /[\\/]node_modules[\\/]@harryzhz[\\/]workmate$/i.test(packageRoot)
+}
+
+function resolveDefaultReleaseSpec(packageRoot) {
+  try {
+    const pkg = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'))
+    const version = typeof pkg?.version === 'string' ? pkg.version.trim() : ''
+    if (version && /^\d+\.\d+\.\d+/.test(version)) {
+      return `https://github.com/harryzhz/workmate/releases/download/v${version}/harryzhz-workmate-${version}.tgz`
+    }
+  } catch {
+    // Ignore version read error.
+  }
+  return 'https://github.com/harryzhz/workmate/releases/latest/download/workmate.tgz'
 }
 
 const CANONICAL_PROFILE_PNPM_WORKSPACE = `packages:
@@ -245,11 +266,12 @@ function ensureWorkmateProfile(workmateHome, profileName, packageRoot, options =
 
   pkg.private = true
   const existingDep = pkg.dependencies?.[WORKMATE_PACKAGE_NAME]
-  const preserveRemoteRelease = !options.forceLink && isRemoteReleaseSpec(existingDep)
-  pkg.dependencies = {
-    ...(pkg.dependencies ?? {}),
-    [WORKMATE_PACKAGE_NAME]: preserveRemoteRelease ? existingDep : `link:${packageRoot}`,
-  }
+  const installedPkgPath = join(profileDir, 'node_modules', '@harryzhz', 'workmate', 'package.json')
+  const preserveRemoteRelease =
+    !options.forceLink && isRemoteReleaseSpec(existingDep) && existsSync(installedPkgPath)
+  const desiredReleaseSpec =
+    !options.forceLink && (options.releaseSpec || (isPackagedInstallRoot(packageRoot) ? resolveDefaultReleaseSpec(packageRoot) : undefined))
+
   const existingBundles = Array.isArray(pkg.dsh?.profile?.bundles)
     ? pkg.dsh.profile.bundles.filter((b) => typeof b === 'string')
     : ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']
@@ -269,37 +291,78 @@ function ensureWorkmateProfile(workmateHome, profileName, packageRoot, options =
       bundles: existingBundles,
     },
   }
-  writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
 
   const patchPath = join(profileDir, 'cordis.patch.yml')
   if (!existsSync(patchPath)) {
     writeFileSync(patchPath, '[]\n', 'utf8')
   }
 
-  if (!preserveRemoteRelease) {
-    const scopeDir = join(profileDir, 'node_modules', '@harryzhz')
-    mkdirSync(scopeDir, { recursive: true })
-    const linkPath = join(scopeDir, 'workmate')
-    let needsLink = true
-    if (existsSync(linkPath)) {
+  // For packaged installs (not local dev repos), install via `dsh plugin add <releaseSpec>`
+  // so the profile tracks a GitHub Release tarball (enabling lossless hot-reload updates)
+  // and isolates `@deepseek-ai/*` peers via `autoInstallPeers: false`.
+  if (preserveRemoteRelease) {
+    writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
+    return profileDir
+  }
+
+  if (desiredReleaseSpec && options.kernelBin) {
+    // Write base manifest first (without `link:` spec), then let `dsh plugin add` install cleanly.
+    const nextDeps = { ...(pkg.dependencies ?? {}) }
+    delete nextDeps[WORKMATE_PACKAGE_NAME]
+    pkg.dependencies = nextDeps
+    writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
+    ensureProfilePnpmWorkspace(profileDir)
+    const addRes = spawnSync(
+      options.kernelBin,
+      ['plugin', '--profile', profileName, 'add', desiredReleaseSpec],
+      {
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          WORKMATE_HOME: workmateHome,
+          DSH_HOME: workmateHome,
+        },
+      },
+    )
+    ensureProfilePnpmWorkspace(profileDir)
+    if (addRes.status === 0 && existsSync(installedPkgPath)) {
+      return profileDir
+    }
+    console.warn(
+      `[workmate] 从 Release 安装到 profile 失败（exit=${addRes.status ?? 'err'}），将回退到本地路径挂载。`,
+    )
+  }
+
+  pkg.dependencies = {
+    ...(pkg.dependencies ?? {}),
+    [WORKMATE_PACKAGE_NAME]: `link:${packageRoot}`,
+  }
+  writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
+
+  const scopeDir = join(profileDir, 'node_modules', '@harryzhz')
+  mkdirSync(scopeDir, { recursive: true })
+  const linkPath = join(scopeDir, 'workmate')
+  let needsLink = true
+  if (existsSync(linkPath)) {
+    try {
+      const stat = lstatSync(linkPath)
+      if (stat.isSymbolicLink() && realpathSync(linkPath) === packageRoot) {
+        needsLink = false
+      } else if (stat.isSymbolicLink()) {
+        unlinkSync(linkPath)
+      } else {
+        rmSync(linkPath, { recursive: true, force: true })
+      }
+    } catch {
       try {
-        const stat = lstatSync(linkPath)
-        if (stat.isSymbolicLink() && realpathSync(linkPath) === packageRoot) {
-          needsLink = false
-        } else {
-          unlinkSync(linkPath)
-        }
+        rmSync(linkPath, { recursive: true, force: true })
       } catch {
-        try {
-          unlinkSync(linkPath)
-        } catch {
-          // Ignore cleanup failure.
-        }
+        // Ignore cleanup failure.
       }
     }
-    if (needsLink) {
-      symlinkSync(packageRoot, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
-    }
+  }
+  if (needsLink) {
+    symlinkSync(packageRoot, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
   }
 
   return profileDir
@@ -429,7 +492,7 @@ async function runStart(args, forceDaemon = false) {
     return
   }
 
-  ensureWorkmateProfile(workmateHome, opts.profile, packageRoot)
+  ensureWorkmateProfile(workmateHome, opts.profile, packageRoot, { kernelBin })
 
   const kernelArgs = [
     '--profile',
@@ -589,15 +652,74 @@ async function runRestart(args) {
   await runStart(nextArgs, true)
 }
 
+function probeManagedServiceMeta(workmateHome) {
+  const dataDir = join(workmateHome, 'workmate')
+  let pid
+  let startedAt
+  const lockFile = join(dataDir, 'bridge.lock')
+  if (existsSync(lockFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(lockFile, 'utf8'))
+      if (Number.isInteger(parsed?.pid) && isPidAlive(parsed.pid)) {
+        pid = parsed.pid
+        if (typeof parsed.startedAtMs === 'number') {
+          startedAt = new Date(parsed.startedAtMs).toISOString()
+        }
+      }
+    } catch {
+      // Ignore corrupt lock file.
+    }
+  }
+
+  let host
+  let port
+  let url
+  const epFile = join(dataDir, 'cli-endpoint.json')
+  if (existsSync(epFile)) {
+    try {
+      const ep = JSON.parse(readFileSync(epFile, 'utf8'))
+      const rawBase = typeof ep?.publicBaseUrl === 'string' && ep.publicBaseUrl ? ep.publicBaseUrl : ep?.apiBaseUrl
+      if (rawBase) {
+        const parsedUrl = new URL(rawBase)
+        host = parsedUrl.hostname
+        port = Number(parsedUrl.port) || (parsedUrl.protocol === 'https:' ? 443 : 80)
+        url = parsedUrl.origin
+      }
+    } catch {
+      // Ignore malformed endpoint file.
+    }
+  }
+
+  const stdoutLog = join(workmateHome, 'logs', 'workmate.stdout.log')
+  const daemonLog = join(workmateHome, 'logs', 'workmate.log')
+  const logFile = existsSync(stdoutLog) ? stdoutLog : existsSync(daemonLog) ? daemonLog : undefined
+  if (!pid) return null
+  return {
+    pid,
+    ...(host ? { host } : {}),
+    ...(port ? { port } : {}),
+    ...(url ? { url } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(logFile ? { logFile } : {}),
+    managed: 'service',
+  }
+}
+
 async function runStatus(args) {
   const opts = parseServiceArgs(args)
   const workmateHome = resolveWorkmateHome(opts.home)
-  const meta = readDaemonMeta(workmateHome)
+  const daemonMeta = readDaemonMeta(workmateHome)
+  const daemonRunning = Boolean(daemonMeta?.pid && isPidAlive(daemonMeta.pid))
+  const meta = daemonRunning ? daemonMeta : probeManagedServiceMeta(workmateHome) ?? daemonMeta
   const running = Boolean(meta?.pid && isPidAlive(meta.pid))
   const dataDir = join(workmateHome, 'workmate')
   let dbStatus = null
   try {
-    if (existsSync(join(dataDir, 'workmate.db')) || existsSync(join(dataDir, 'lark-bridge.db'))) {
+    if (
+      existsSync(join(dataDir, 'workmate.db')) ||
+      existsSync(join(dataDir, 'lark-bridge.db')) ||
+      existsSync(join(dataDir, 'bridge.db'))
+    ) {
       dbStatus = runDbCliCommand('status', { 'data-dir': dataDir })
     }
   } catch {
@@ -605,6 +727,8 @@ async function runStatus(args) {
   }
 
   const launchUrl = meta?.launchUrl || (meta?.logFile ? extractLaunchUrlFromLog(meta.logFile) : undefined)
+  const listenUrl =
+    meta?.url || (meta?.host && meta?.port ? `http://${meta.host}:${meta.port}` : undefined)
   const payload = {
     ok: true,
     running,
@@ -613,11 +737,11 @@ async function runStatus(args) {
     ...(meta
       ? {
           pid: meta.pid,
-          host: meta.host,
-          port: meta.port,
-          startedAt: meta.startedAt,
-          logFile: meta.logFile,
-          url: `http://${meta.host}:${meta.port}`,
+          ...(meta.host ? { host: meta.host } : {}),
+          ...(meta.port ? { port: meta.port } : {}),
+          ...(meta.startedAt ? { startedAt: meta.startedAt } : {}),
+          ...(meta.logFile ? { logFile: meta.logFile } : {}),
+          ...(listenUrl ? { url: listenUrl } : {}),
           ...(launchUrl ? { launchUrl: opts.showToken ? launchUrl : redactLaunchUrl(launchUrl) } : {}),
         }
       : {}),
@@ -632,17 +756,17 @@ async function runStatus(args) {
   console.log(`WorkMate 服务状态: ${running ? `运行中 (PID ${meta.pid})` : '未运行'}`)
   console.log(`  数据目录: ${workmateHome}`)
   if (meta) {
-    console.log(`  监听地址: http://${meta.host}:${meta.port}`)
+    if (listenUrl) console.log(`  监听地址: ${listenUrl}`)
     if (launchUrl) {
       console.log(`  访问链接: ${opts.showToken ? launchUrl : redactLaunchUrl(launchUrl)}`)
     }
     if (meta.startedAt) console.log(`  启动时间: ${meta.startedAt}`)
     if (meta.logFile) console.log(`  日志文件: ${meta.logFile}`)
   }
-  if (dbStatus?.counts) {
-    const c = dbStatus.counts
+  const counts = dbStatus?.stats?.tableCounts ?? dbStatus?.counts
+  if (counts) {
     console.log(
-      `  数据统计: 数字伙伴 ${c.bots ?? 0} · 协作空间 ${c.groups ?? 0} · 记忆 ${c.memories ?? 0} · 提醒 ${c.reminders ?? 0}`,
+      `  数据统计: 数字伙伴 ${counts.bots ?? 0} · 协作空间 ${counts.groups ?? 0} · 记忆 ${counts.memory_entries ?? counts.memories ?? 0} · 提醒 ${counts.reminders ?? 0}`,
     )
   }
 }
@@ -651,7 +775,11 @@ function runLogs(args) {
   const opts = parseServiceArgs(args)
   const workmateHome = resolveWorkmateHome(opts.home)
   const meta = readDaemonMeta(workmateHome)
-  const logFile = meta?.logFile || join(workmateHome, 'logs', 'workmate.log')
+  const daemonLog = join(workmateHome, 'logs', 'workmate.log')
+  const stdoutLog = join(workmateHome, 'logs', 'workmate.stdout.log')
+  const logFile =
+    meta?.logFile ||
+    (existsSync(daemonLog) ? daemonLog : existsSync(stdoutLog) ? stdoutLog : daemonLog)
   if (!existsSync(logFile)) {
     console.log(`暂无日志文件：${logFile}`)
     return
@@ -770,6 +898,9 @@ async function runCutover(args) {
     detectLanIpv4,
     startDaemonFallback: async ({ home, host, port }) => {
       await runStart(['--home', home, '--host', host, '--port', String(port), '-d'], true)
+    },
+    stopDaemonFallback: async ({ home }) => {
+      await stopDaemon(home, 10)
     },
   })
   if (json) {
