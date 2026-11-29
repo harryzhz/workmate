@@ -108,7 +108,7 @@ export const ROUTER_SCOPE_MODES: readonly Choice<RouterScopeMode>[] = [
   {
     value: 'passive_only',
     label: '仅监听与活跃话题',
-    desc: '显式 @ 智能体直达主运行时，仅对主动监听与活跃话题续聊做分流',
+    desc: '显式 @ 数字伙伴直达主运行时，仅对主动监听与活跃话题续聊做分流',
   },
   {
     value: 'active_thread_only',
@@ -412,10 +412,10 @@ export const FALLBACK_TRIAGE_DEFAULTS: TriageDefaultsPayload = {
     },
   },
   variables: [
-    { key: 'bot_name', token: '{{bot_name}}', label: '智能体名称', desc: '当前响应的智能体显示名称' },
+    { key: 'bot_name', token: '{{bot_name}}', label: '数字伙伴名称', desc: '当前响应的数字伙伴显示名称' },
     { key: 'bot_role', token: '{{bot_role}}', label: '角色设定', desc: '当前生效的角色名称与说明全文（未配置时为空）' },
     { key: 'chat_name', token: '{{chat_name}}', label: '群聊名称', desc: '当前消息所在群聊名称' },
-    { key: 'trigger', token: '{{trigger}}', label: '触发来源', desc: '群主动监听 / 显式 @ 智能体 / 活跃话题续聊 / 代答模式' },
+    { key: 'trigger', token: '{{trigger}}', label: '触发来源', desc: '群主动监听 / 显式 @ 数字伙伴 / 活跃话题续聊 / 代答模式' },
     { key: 'trigger_guide', token: '{{trigger_guide}}', label: '触发场景规则', desc: '按触发来源自动生成的对应判断说明' },
     { key: 'active_session_rule', token: '{{active_session_rule}}', label: '活跃会话约束', desc: '根据是否存在活跃主会话决定是否允许 quick_reply' },
     { key: 'listener_name', token: '{{listener_name}}', label: '监听规则名', desc: '命中主动监听时的规则名称（非监听为空）' },
@@ -467,7 +467,7 @@ export const MSG_TYPES: readonly Choice<ListenerMsgType>[] = [
 
 export const SENDER_TYPES: readonly Choice<ListenerSenderType>[] = [
   { value: 'user', label: '成员' },
-  { value: 'bot', label: '应用 / 智能体' },
+  { value: 'bot', label: '应用 / 数字伙伴' },
 ]
 
 export const LISTENER_SCOPES: readonly Choice<'top_level' | 'all'>[] = [
@@ -654,7 +654,7 @@ export function withInherit<T extends string>(
   return [
     {
       value: 'inherit',
-      label: `跟随智能体（${inheritedChoice?.label ?? inherited}）`,
+      label: `跟随数字伙伴（${inheritedChoice?.label ?? inherited}）`,
     },
     ...choices,
   ]

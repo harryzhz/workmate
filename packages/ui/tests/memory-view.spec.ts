@@ -152,7 +152,7 @@ describe('MemoryView three-column helpers & memory API transport', () => {
     expect(resolveMemoryScopeLabel(entries[0]!, groups)).toEqual({
       label: '全局记忆',
       shortLabel: '全局记忆',
-      fullTitle: '智能体全局（该智能体所有群聊与私聊可见）',
+      fullTitle: '数字伙伴全局（该数字伙伴所有群聊与私聊可见）',
     })
     expect(resolveMemoryScopeLabel(entries[1]!, groups)).toEqual({
       label: '群聊 · 研发协作群',

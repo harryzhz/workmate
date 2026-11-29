@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
-import { rewriteIndexHtmlForWorkmate, WORKMATE_BRAND_NAME } from '../src/index.js'
+import {
+  rewriteIndexHtmlForWorkmate,
+  WORKMATE_BRAND_NAME,
+  WORKSPACE_VIEW_STORAGE_KEY,
+} from '../src/index.js'
 import {
   applyConversationHeroCopy,
   applyWorkmateBrandClient,
   normalizeDocumentTitle,
   WORKMATE_HERO_BADGE,
+  WORKMATE_HERO_BADGE_EN,
   WORKMATE_HERO_HEADLINE_EN,
   WORKMATE_HERO_HEADLINE_ZH,
   WorkmateHeroFrame,
@@ -29,6 +34,8 @@ describe('@workmate/brand', () => {
     expect(out).not.toContain('favicon-dark.svg')
     expect(out.match(/rel="icon"/g)?.length).toBe(1)
     expect(out).toContain('data:image/svg+xml,')
+    expect(out).toContain(WORKSPACE_VIEW_STORAGE_KEY)
+    expect(out).toContain("groupBy:'workspace-tree'")
   })
 
   it('normalizes document titles containing host brand names', () => {
@@ -67,8 +74,8 @@ describe('@workmate/brand', () => {
   })
 
   it('overrides conversation hero headline and preview badge in locale dictionaries', () => {
-    const zhDict: Record<string, string> = { 'hero.headline': '探索未至之境', 'hero.preview': '预览版' }
-    const enDict: Record<string, string> = { 'hero.headline': 'Into the Unknown', 'hero.preview': 'Preview' }
+    const zhDict: Record<string, string> = { 'hero.headline': '探索未至之境', 'hero.preview': 'v0.1' }
+    const enDict: Record<string, string> = { 'hero.headline': 'Into the Unknown', 'hero.preview': 'v0.1' }
     const publish = vi.fn()
     const locale = {
       dicts: new Map([['conversation', new Map([['zh', zhDict], ['en', enDict]])]]),
@@ -76,10 +83,12 @@ describe('@workmate/brand', () => {
       publish,
     }
     expect(applyConversationHeroCopy(locale)).toBe(true)
+    expect(zhDict['hero.headline']).toBe('与工作搭子并肩协作')
     expect(zhDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_ZH)
+    expect(zhDict['hero.preview']).toBe('预览版')
     expect(zhDict['hero.preview']).toBe(WORKMATE_HERO_BADGE)
     expect(enDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_EN)
-    expect(enDict['hero.preview']).toBe(WORKMATE_HERO_BADGE)
+    expect(enDict['hero.preview']).toBe(WORKMATE_HERO_BADGE_EN)
     expect(publish).toHaveBeenCalledWith('zh', false)
   })
 })

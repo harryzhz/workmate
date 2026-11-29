@@ -87,7 +87,7 @@ const DEFAULT_GROUP_ROUTER: GroupRouterConfig = {
 }
 
 const GROUP_ROUTER_MODES: ReadonlyArray<{ readonly value: GroupRouterMode; readonly label: string }> = [
-  { value: 'inherit', label: '跟随智能体' },
+  { value: 'inherit', label: '跟随数字伙伴' },
   { value: 'override', label: '独立配置' },
   { value: 'off', label: '关闭' },
 ]
@@ -103,12 +103,12 @@ const SECTIONS: readonly ConfigSection<Section>[] = [
 ]
 
 const RUNTIME_MODES = [
-  { value: 'inherit', label: '跟随智能体' },
+  { value: 'inherit', label: '跟随数字伙伴' },
   { value: 'override', label: '独立配置' },
 ] as const
 
 const ROLE_MODES = [
-  { value: 'inherit', label: '跟随智能体' },
+  { value: 'inherit', label: '跟随数字伙伴' },
   { value: 'append', label: '追加' },
   { value: 'override', label: '覆盖' },
 ] as const
@@ -198,7 +198,7 @@ export function GroupConfigDialog({
         models,
         bot.runtimeProfileId,
       )
-    : '跟随智能体默认运行时'
+    : '跟随数字伙伴默认运行时'
 
   const switchRuntimeMode = (nextMode: 'inherit' | 'override') => {
     setConcurrencyDraft(undefined)
@@ -365,10 +365,10 @@ export function GroupConfigDialog({
     >
       {section === 'basic' && (
         <>
-          <SettingRow title="在本群响应" desc={`由智能体「${target.botName}」处理本群消息`}>
+          <SettingRow title="在本群响应" desc={`由数字伙伴「${target.botName}」处理本群消息`}>
             <Switch label="在本群响应" checked={draft.enabled} onChange={(enabled) => patch({ enabled })} />
           </SettingRow>
-          <SettingRow title="工作目录" desc="留空继承智能体工作目录">
+          <SettingRow title="工作目录" desc="留空继承数字伙伴工作目录">
             <DirectoryField
               value={draft.workingDir}
               onChange={(workingDir) => patch({ workingDir })}
@@ -458,8 +458,8 @@ export function GroupConfigDialog({
               ? resolveNativeModelLabel(bot.router.provider, bot.router.model, models)
               : ''
             const emptyGroupModelLabel = botRouterModelLabel
-              ? `跟随智能体（${botRouterModelLabel}）`
-              : '跟随智能体 / DSH 默认原生模型'
+              ? `跟随数字伙伴（${botRouterModelLabel}）`
+              : '跟随数字伙伴 / 默认原生模型'
             return (
               <>
                 <SettingRow
@@ -837,7 +837,7 @@ function ListenerSection({
           <SettingRow title="消息位置" desc="「仅群内新消息」会忽略已有话题下的楼中楼回复">
             <SelectMenu value={rule.scope} options={LISTENER_SCOPES} onChange={(scope) => patch({ scope })} />
           </SettingRow>
-          <SettingRow title="@ 消息过滤" desc="不影响直接 @ 本智能体的消息">
+          <SettingRow title="@ 消息过滤" desc="不影响直接 @ 本数字伙伴的消息">
             <SelectMenu
               value={rule.mentionFilter ?? 'all'}
               options={LISTENER_MENTION_FILTERS}
@@ -900,8 +900,8 @@ function GroupConversationAndMessageSection({
         : 'custom'
   const inheritedIdleLabel =
     bot.idleCloseMinutes > 0
-      ? `跟随智能体（${bot.idleCloseMinutes} 分钟）`
-      : '跟随智能体（不自动归档）'
+      ? `跟随数字伙伴（${bot.idleCloseMinutes} 分钟）`
+      : '跟随数字伙伴（不自动归档）'
 
   const effectiveFormat =
     (draft.replyFormat ?? 'inherit') === 'inherit'
@@ -1064,7 +1064,7 @@ function GroupConversationAndMessageSection({
               options={[
                 {
                   value: 'inherit',
-                  label: botSignature ? '跟随智能体（已设签名）' : '跟随智能体（不展示）',
+                  label: botSignature ? '跟随数字伙伴（已设签名）' : '跟随数字伙伴（不展示）',
                 },
                 { value: 'custom', label: '自定义签名' },
                 { value: 'off', label: '不展示' },
@@ -1131,9 +1131,9 @@ function GroupRoleSection({
         title="角色来源"
         desc={
           draft.role.mode === 'append'
-            ? '在智能体角色之后追加本群设定'
+            ? '在数字伙伴角色之后追加本群设定'
             : draft.role.mode === 'override'
-              ? '忽略智能体角色，仅使用本群设定'
+              ? '忽略数字伙伴角色，仅使用本群设定'
               : undefined
         }
       >
@@ -1167,7 +1167,7 @@ function GroupRoleSection({
         ) : (
           <div className="fb-banner" style={{ marginTop: 12 }}>
             <span className="fb-row-desc">
-              {`智能体「${bot?.name ?? draft.botId}」未启用角色设定；如需单独配置可切换为「追加」或「覆盖」。`}
+              {`数字伙伴「${bot?.name ?? draft.botId}」未启用角色设定；如需单独配置可切换为「追加」或「覆盖」。`}
             </span>
           </div>
         ))}
@@ -1186,7 +1186,7 @@ function GroupRoleSection({
             ) : (
               <div className="fb-banner" style={{ marginTop: 12, marginBottom: 4 }}>
                 <span className="fb-row-desc">
-                  {`智能体「${bot?.name ?? draft.botId}」未启用基础角色，将仅注入下方本群设定。`}
+                  {`数字伙伴「${bot?.name ?? draft.botId}」未启用基础角色，将仅注入下方本群设定。`}
                 </span>
               </div>
             ))}

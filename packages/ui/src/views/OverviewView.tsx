@@ -138,7 +138,7 @@ export function OverviewView({
 
       <div className="fb-obs-kpi-grid">
         <KpiCard
-          label="智能体在线"
+          label="数字伙伴在线"
           value={`${summary.onlineBots}`}
           unit={`/ ${summary.totalBots}`}
           delta={{
@@ -152,7 +152,7 @@ export function OverviewView({
               healthy={summary.serviceHealthy}
             />
           }
-          foot={summary.serviceHealthy ? '飞书长连接运行正常' : '存在未连接智能体'}
+          foot={summary.serviceHealthy ? '飞书长连接运行正常' : '存在未连接数字伙伴'}
         />
         <KpiCard
           label="24H 消息吞吐"
@@ -249,14 +249,14 @@ export function OverviewView({
         <section className="fb-card fb-obs-panel">
           <div className="fb-obs-panel-head">
             <div className="fb-obs-panel-title-wrap">
-              <h2 className="fb-obs-panel-title">智能体</h2>
+              <h2 className="fb-obs-panel-title">数字伙伴</h2>
               <span className="fb-obs-panel-sub fb-mono">
                 {summary.onlineBots}/{summary.totalBots} ONLINE
               </span>
             </div>
           </div>
           <div className="fb-obs-list">
-            {botRows.length === 0 && <div className="fb-obs-empty-inline">暂无智能体</div>}
+            {botRows.length === 0 && <div className="fb-obs-empty-inline">暂无数字伙伴</div>}
             {botRows.map((b) => (
               <div key={b.botId} className="fb-obs-list-item">
                 <Avatar src={b.avatarUrl} name={b.name} kind="bot" size="sm" />

@@ -302,8 +302,8 @@ export function reactionOptionsWithInherit(inheritedEmoji: string): SelectOption
   const botEmoji = clean && clean !== REACTION_NONE ? REACTION_EMOJIS.find((e) => e.type === clean) : undefined
   const inheritLabel =
     !clean || clean === REACTION_NONE
-      ? '跟随智能体（不添加）'
-      : `跟随智能体（${botEmoji?.label ?? clean}）`
+      ? '跟随数字伙伴（不添加）'
+      : `跟随数字伙伴（${botEmoji?.label ?? clean}）`
   return [
     {
       value: 'inherit',
@@ -313,7 +313,7 @@ export function reactionOptionsWithInherit(inheritedEmoji: string): SelectOption
             node: (
               <span className="fb-option">
                 <img className="fb-emoji" src={botEmoji.src} alt="" />
-                <span>跟随智能体 · {botEmoji.label}</span>
+                <span>跟随数字伙伴 · {botEmoji.label}</span>
               </span>
             ),
           }

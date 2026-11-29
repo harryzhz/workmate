@@ -268,7 +268,7 @@ function RemindersList({
           {filtered
             ? '没有匹配的提醒事项'
             : filter === 'active'
-              ? '暂无待触发的提醒事项。智能体开启「主动工作 → 主动跟进提醒」或调用 lark-bridge reminder create 后会自动显示在这里'
+              ? '暂无待触发的提醒事项。数字伙伴开启「主动工作 → 主动跟进提醒」或调用 workmate reminder create 后会自动显示在这里'
               : filter === 'archived'
                 ? '暂无已归档的提醒事项'
                 : '暂无提醒事项'}
@@ -306,7 +306,7 @@ function RemindersList({
               </div>
               <div className="fb-item-meta">
                 {[
-                  item.origin.botName ? `智能体「${item.origin.botName}」` : null,
+                  item.origin.botName ? `数字伙伴「${item.origin.botName}」` : null,
                   `计划触发 ${formatIsoTime(item.scheduledAt)}`,
                   item.deferredFromScheduledAt
                     ? `${

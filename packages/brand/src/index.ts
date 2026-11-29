@@ -8,6 +8,10 @@ export const WORKMATE_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBo
 
 export const WORKMATE_FAVICON_DATA_URI = `data:image/svg+xml,${encodeURIComponent(WORKMATE_ICON_SVG)}`
 
+export const WORKSPACE_VIEW_STORAGE_KEY = 'dsh.workspace.view.v5'
+
+const WORKSPACE_TREE_DEFAULT_SCRIPT = `<script>try{if(localStorage.getItem('${WORKSPACE_VIEW_STORAGE_KEY}')===null){localStorage.setItem('${WORKSPACE_VIEW_STORAGE_KEY}',JSON.stringify({groupBy:'workspace-tree',orderBy:'updated',groupExpansion:{},sessionOrderByAccount:{},archivedFilter:'default'}));}}catch(e){}</script>`
+
 export function rewriteIndexHtmlForWorkmate(html: string): string {
   let next = html
 
@@ -32,6 +36,10 @@ export function rewriteIndexHtmlForWorkmate(html: string): string {
     })
   } else if (/<\/head>/i.test(next)) {
     next = next.replace(/<\/head>/i, `  ${faviconTag}\n  </head>`)
+  }
+
+  if (!next.includes(WORKSPACE_VIEW_STORAGE_KEY) && /<\/head>/i.test(next)) {
+    next = next.replace(/<\/head>/i, `  ${WORKSPACE_TREE_DEFAULT_SCRIPT}\n  </head>`)
   }
 
   return next

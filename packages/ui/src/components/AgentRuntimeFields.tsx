@@ -173,7 +173,7 @@ export function AgentRuntimeFields({
     <>
       <SettingRow
         title={runtimeTitle}
-        desc={runtime?.broken ?? runtime?.description ?? '选择处理飞书消息的智能体运行时'}
+        desc={runtime?.broken ?? runtime?.description ?? '选择处理飞书消息的数字伙伴运行时'}
       >
         <SelectMenu
           value={value.agentPreset}

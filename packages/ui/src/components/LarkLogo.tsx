@@ -39,7 +39,7 @@ export function LarkTitleIcon({ size = 24, className }: { size?: number; classNa
 }
 
 /**
- * Monochrome 16x16 outline agent icon for the "智能体" tab.
+ * Monochrome 16x16 outline agent icon for the "数字伙伴" tab.
  * Features rounded visor head, top antenna node, side ears, and friendly eyes
  * using the exact stroke weight (`1.15`) as sibling DSH outline icons.
  */

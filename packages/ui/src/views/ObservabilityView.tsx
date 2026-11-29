@@ -538,7 +538,7 @@ function InsightsPane({
               options={[
                 { value: 'chats' as const, label: '群聊 / 私聊', count: product.chatRanking.length },
                 { value: 'senders' as const, label: '触发人', count: senderRanking.length },
-                { value: 'bots' as const, label: '智能体', count: product.botRanking.length },
+                { value: 'bots' as const, label: '数字伙伴', count: product.botRanking.length },
               ]}
               onChange={handleRankTabChange}
             />
@@ -567,7 +567,7 @@ function InsightsPane({
                     u.llmSteps > 0 ? `步数 ${formatCompactNumber(u.llmSteps)}` : '',
                     u.activeChats > 0 ? `活跃渠道 ${u.activeChats}` : '',
                     topBots.length > 0
-                      ? `智能体 ${topBots.map((tb) => tb.botName).join(' · ')}`
+                      ? `数字伙伴 ${topBots.map((tb) => tb.botName).join(' · ')}`
                       : '',
                     u.silentSkipped > 0 ? `静默 ${u.silentSkipped}` : '',
                     u.errors > 0 ? `异常 ${u.errors}` : '',
@@ -683,7 +683,7 @@ function InsightsPane({
             )
           ) : rankTab === 'bots' ? (
             product.botRanking.length === 0 ? (
-              <div className="fb-obs-empty-inline">暂无智能体数据</div>
+              <div className="fb-obs-empty-inline">暂无数字伙伴数据</div>
             ) : (
               <div className="fb-obs-rank-list fb-num">
                 {product.botRanking.map((b) => {
@@ -1225,13 +1225,13 @@ function MonitorPane({
           <div className="fb-obs-divider" />
 
           {connections.bots.length === 0 ? (
-            <div className="fb-obs-empty-inline">暂无已配置智能体</div>
+            <div className="fb-obs-empty-inline">暂无已配置数字伙伴</div>
           ) : (
             <div className="fb-obs-table-wrap">
               <table className="fb-obs-table fb-num">
                 <thead>
                   <tr>
-                    <th>智能体</th>
+                    <th>数字伙伴</th>
                     <th className="fb-obs-tr">ACK P50 / P95</th>
                     <th className="fb-obs-tr">成功率</th>
                     <th className="fb-obs-tr">绑定</th>
@@ -1528,7 +1528,7 @@ export function ObservabilityView({
                   size="sm"
                   value={effectiveBotId}
                   options={[
-                    { value: '', label: '全部智能体' },
+                    { value: '', label: '全部数字伙伴' },
                     ...bots.map((b) => ({ value: b.id, label: b.name })),
                   ]}
                   onChange={handleBotChange}

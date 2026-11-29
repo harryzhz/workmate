@@ -603,7 +603,7 @@ function CreateBotDialog({
       : normalizeModelAndEffort(runtime, models, draft.model, draft.reasoningEffort)
     if (createMode === 'auto') {
       if (!draft.name.trim() || !draft.defaultWorkingDir.trim()) {
-        setError('请填写智能体名称与工作目录')
+        setError('请填写数字伙伴名称与工作目录')
         return
       }
       setSaving(true)
@@ -716,7 +716,7 @@ function CreateBotDialog({
         ? '接入中…'
         : existingSource === 'open_platform'
           ? '接入所选应用'
-          : '接入智能体'
+          : '接入数字伙伴'
 
   return (
     <Modal
@@ -727,7 +727,7 @@ function CreateBotDialog({
           ? `${profileViewRuntime.name} 启动配置`
           : dirPickerOpen
             ? '选择本地工作目录'
-            : '新增智能体'
+            : '新增数字伙伴'
       }
       headless
       className={profileViewRuntime ? 'fb-dialog' : 'fb-schedule-dialog fb-create-bot-dialog'}
@@ -753,7 +753,7 @@ function CreateBotDialog({
         <RuntimeProfilePanel
           runtime={profileViewRuntime}
           initialProfileId={profileView?.initialProfileId}
-          backLabel="新增智能体"
+          backLabel="新增数字伙伴"
           onBack={() => setProfileView(null)}
           onClose={onClose}
           onChanged={async (nextProfileId) => {
@@ -771,7 +771,7 @@ function CreateBotDialog({
       ) : dirPickerOpen ? (
         <DirectoryPickerPanel
           initialPath={draft.defaultWorkingDir.trim() || '~'}
-          backLabel="新增飞书智能体"
+          backLabel="新增飞书数字伙伴"
           onBack={() => setDirPickerOpen(false)}
           onClose={onClose}
           onSelect={(selected) => {
@@ -783,7 +783,7 @@ function CreateBotDialog({
         <>
           <div className="fb-schedule-dialog-head">
         <div style={{ minWidth: 0 }}>
-          <div className="fb-schedule-dialog-title">新增飞书智能体</div>
+          <div className="fb-schedule-dialog-title">新增飞书数字伙伴</div>
           <div className="fb-schedule-dialog-sub">
             支持一键自动创建飞书应用，或登录开放平台直接选择已有应用接入
           </div>
@@ -800,7 +800,7 @@ function CreateBotDialog({
             label="创建方式"
             value={createMode}
             options={[
-              { value: 'auto', label: '自动创建飞书智能体' },
+              { value: 'auto', label: '自动创建飞书数字伙伴' },
               { value: 'existing', label: '接入已有应用' },
             ]}
             onChange={(m) => {
@@ -819,7 +819,7 @@ function CreateBotDialog({
                   ? isOpAuthenticated && opAuth?.identity
                     ? `已登录开放平台：${opAuth.identity.userName}（${opAuth.identity.tenantName}）`
                     : '扫码自动创建自建应用并开通权限与长连接'
-                  : '通过官方 SDK 设备流注册个人智能体凭证'
+                  : '通过官方 SDK 设备流注册个人数字伙伴凭证'
               }
             >
               <SelectMenu
@@ -831,10 +831,10 @@ function CreateBotDialog({
                 onChange={setAutoProtocol}
               />
             </SettingRow>
-            <SettingRow title="智能体名称">
+            <SettingRow title="数字伙伴名称">
               <TextField value={draft.name} onChange={(name) => patch({ name })} placeholder="例如 研发协作助手" />
             </SettingRow>
-            <SettingRow title="智能体签名">
+            <SettingRow title="数字伙伴签名">
               <TextField value={draft.description} onChange={(description) => patch({ description })} placeholder="飞书名片简介（选填）" />
             </SettingRow>
           </>
@@ -901,7 +901,7 @@ function CreateBotDialog({
                 <SettingRow title="显示名称">
                   <TextField value={draft.name} onChange={(name) => patch({ name })} placeholder="例如 DSH-Agent" />
                 </SettingRow>
-                <SettingRow title="智能体签名">
+                <SettingRow title="数字伙伴签名">
                   <TextField value={draft.description} onChange={(description) => patch({ description })} placeholder="留空保存可从飞书自动同步" />
                 </SettingRow>
                 <SettingRow title="标识" desc="内部唯一 ID，留空自动生成">
@@ -961,7 +961,7 @@ function CreateBotDialog({
 
         {createMode === 'auto' && autoJob && (
           <div className="fb-qr-panel" style={{ marginTop: 12 }}>
-            {autoJob.qrSvgDataUrl && <img className="fb-qr-img" src={autoJob.qrSvgDataUrl} alt="扫码创建智能体" />}
+            {autoJob.qrSvgDataUrl && <img className="fb-qr-img" src={autoJob.qrSvgDataUrl} alt="扫码创建数字伙伴" />}
             <div className="fb-qr-info">
               <div style={{ fontWeight: 500 }}>自动创建进度</div>
               <div className="fb-row-desc">{autoJob.stepMessage}</div>
@@ -1206,7 +1206,7 @@ function EditBotDialog({
     >
       {section === 'basic' && (
         <>
-          <SettingRow title="智能体头像">
+          <SettingRow title="数字伙伴头像">
             <Avatar src={draft.avatarUrl} name={draft.name || existingId} kind="bot" />
             <Button
               size="sm"
@@ -1222,7 +1222,7 @@ function EditBotDialog({
             <TextField value={draft.name} onChange={(name) => patch({ name })} placeholder="例如 DSH-Agent" />
           </SettingRow>
           <SettingRow
-            title="智能体签名"
+            title="数字伙伴签名"
             desc={auth?.openPlatform.authenticated ? '修改保存后同步更新至飞书名片' : '留空保存可从飞书自动同步'}
           >
             <TextField value={draft.description} onChange={(description) => patch({ description })} placeholder="飞书名片简介" />
@@ -1466,7 +1466,7 @@ function BotConversationAndMessageSection({
               rows={3}
               value={draft.newGroupGreetingMessage ?? ''}
               onChange={(e) => patch({ newGroupGreetingMessage: e.target.value })}
-              placeholder={`大家好，我是 ${draft.name.trim() || '智能体'}，很高兴加入本群！有需要时直接 @我 即可开始协作。`}
+              placeholder={`大家好，我是 ${draft.name.trim() || '数字伙伴'}，很高兴加入本群！有需要时直接 @我 即可开始协作。`}
             />
           </SettingRow>
         </NestedSettings>
@@ -1618,7 +1618,7 @@ function AccessSection({
         )}
       </span>
     ) : (
-      `${prefix}${prefix ? ' ' : ''}请先保存智能体后再搜索成员`
+      `${prefix}${prefix ? ' ' : ''}请先保存数字伙伴后再搜索成员`
     )
 
   return (
@@ -1654,7 +1654,7 @@ function AccessSection({
 
       <GroupTitle>管理权限</GroupTitle>
       <SettingRow
-        title="智能体管理员"
+        title="数字伙伴管理员"
         desc={renderSearchHint('默认设为应用创建人，拥有群提醒、/cot 与 /console 权限；留空时需在控制台处理。')}
         stack
       >
@@ -1672,7 +1672,7 @@ function AccessSection({
       </SettingRow>
 
       <GroupTitle>代答</GroupTitle>
-      <SettingRow title="代答指定成员" desc="群里 @ 这些成员时，由智能体先行检索并协助回复">
+      <SettingRow title="代答指定成员" desc="群里 @ 这些成员时，由数字伙伴先行检索并协助回复">
         <Switch label="代答指定成员" checked={sub.enabled} onChange={(enabled) => setSub({ enabled })} />
       </SettingRow>
       {sub.enabled && (

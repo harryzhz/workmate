@@ -223,17 +223,17 @@ export function SessionsView({
       : sessionFilter === 'triage'
         ? '暂无智能分流会话。开启智能分流并收到群消息后，每次分流判断过程会完整记录在这里'
         : sessionFilter === 'dreaming'
-          ? '暂无 Dreaming 会话。智能体定时整理或点击「立即整理」后会自动显示在这里'
+          ? '暂无 Dreaming 会话。数字伙伴定时整理或点击「立即整理」后会自动显示在这里'
           : '暂无会话'
 
   const searchPlaceholder =
     pane === 'events'
-      ? '搜索日志内容、群聊或智能体'
+      ? '搜索日志内容、群聊或数字伙伴'
       : sessionFilter === 'triage'
-        ? '搜索群聊、成员、分流原因或智能体'
+        ? '搜索群聊、成员、分流原因或数字伙伴'
         : sessionFilter === 'dreaming'
-          ? '搜索智能体、工作区或整理摘要'
-          : '搜索群聊、工作区或智能体'
+          ? '搜索数字伙伴、工作区或整理摘要'
+          : '搜索群聊、工作区或数字伙伴'
 
   return (
     <>

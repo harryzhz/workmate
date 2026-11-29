@@ -33,7 +33,7 @@ const TYPE_OPTIONS: readonly SelectOption<MemoryType>[] = [
 ]
 
 const SCOPE_OPTIONS: readonly SelectOption<MemoryScope>[] = [
-  { value: 'bot', label: '智能体全局', desc: '该智能体所有群聊与私聊可见' },
+  { value: 'bot', label: '数字伙伴全局', desc: '该数字伙伴所有群聊与私聊可见' },
   { value: 'chat', label: '指定群聊', desc: '仅在指定群聊或私聊生效' },
   { value: 'workspace', label: '指定工作区', desc: '仅在指定工作目录生效' },
 ]
@@ -105,7 +105,7 @@ function validateMemoryDraft(
   mode: MemoryDialogRequest['mode'],
   draft: MemoryDraft,
 ): string | null {
-  if (mode === 'create' && !draft.botId.trim()) return '请选择所属智能体'
+  if (mode === 'create' && !draft.botId.trim()) return '请选择所属数字伙伴'
   if (mode === 'supersede' && !draft.supersedeReason.trim()) return '请填写纠偏原因'
   const needsBody = mode !== 'supersede' || draft.createReplacement
   if (!needsBody) return null
@@ -445,7 +445,7 @@ export function MemoryEditDialog({
   const dialogSubtitle =
     request.mode === 'create'
       ? targetBot
-        ? `所属智能体：${targetBot.name} · 跨会话持久化并同步只读镜像`
+        ? `所属数字伙伴：${targetBot.name} · 跨会话持久化并同步只读镜像`
         : '跨会话持久化并同步只读镜像'
       : [
           targetBot?.name ?? request.entry.botId,
@@ -522,7 +522,7 @@ export function MemoryEditDialog({
 
           <div className="fb-schedule-dialog-body">
             {request.mode === 'create' && bots.length > 1 && (
-              <SettingRow title="所属智能体">
+              <SettingRow title="所属数字伙伴">
                 <SelectMenu
                   value={draft.botId}
                   options={bots.map((b) => ({ value: b.id, label: b.name }))}

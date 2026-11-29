@@ -236,7 +236,7 @@ function MemoryNavColumn({
             align="start"
             value={effectiveBotId}
             options={[
-              { value: '', label: '全部智能体' },
+              { value: '', label: '全部数字伙伴' },
               ...bots.map((b) => ({ value: b.id, label: b.name })),
             ]}
             onChange={onBotIdChange}
@@ -1292,7 +1292,7 @@ export function MemoryView({
                 align="end"
                 value={effectiveBotId}
                 options={[
-                  { value: '', label: '全部智能体' },
+                  { value: '', label: '全部数字伙伴' },
                   ...bots.map((b) => ({ value: b.id, label: b.name })),
                 ]}
                 onChange={handleBotChange}

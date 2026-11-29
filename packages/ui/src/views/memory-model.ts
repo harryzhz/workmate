@@ -60,7 +60,7 @@ export function resolveMemoryScopeLabel(
     return {
       label: '全局记忆',
       shortLabel: '全局记忆',
-      fullTitle: '智能体全局（该智能体所有群聊与私聊可见）',
+      fullTitle: '数字伙伴全局（该数字伙伴所有群聊与私聊可见）',
     }
   }
   if (entry.scope === 'chat') {

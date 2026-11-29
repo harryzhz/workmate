@@ -50,7 +50,7 @@ export function GroupsView({
 
       <div className="fb-card fb-list">
         {visible.length === 0 && (
-          <div className="fb-empty">{groups.length === 0 ? '把智能体拉进飞书群后，点击「同步群聊」即可在这里配置' : '没有匹配的群聊'}</div>
+          <div className="fb-empty">{groups.length === 0 ? '把数字伙伴拉进飞书群后，点击「同步群聊」即可在这里配置' : '没有匹配的群聊'}</div>
         )}
         {visible.map((g) => {
           const cfg = g.config
@@ -91,7 +91,7 @@ export function GroupsView({
                     <Tag tone="neutral">已关分流</Tag>
                   )}
                   {cfg.listener.enabled && <Tag tone="info">监听中</Tag>}
-                  {!g.inChat && <Tag tone="warning">智能体不在群内</Tag>}
+                  {!g.inChat && <Tag tone="warning">数字伙伴不在群内</Tag>}
                 </div>
                 <div className="fb-item-meta">
                   {[

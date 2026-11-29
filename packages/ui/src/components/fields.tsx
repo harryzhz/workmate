@@ -218,7 +218,7 @@ export interface BotFilterOption {
 
 /**
  * Clamp a selected bot filter ID against the live bot list.
- * Falls back to `''` ("全部智能体") when only 0/1 bot exists or the selected bot was removed.
+ * Falls back to `''` ("全部数字伙伴") when only 0/1 bot exists or the selected bot was removed.
  */
 export function resolveEffectiveBotId(
   botId: string,
@@ -258,7 +258,7 @@ export function ListFilterBar({
         <SelectMenu
           value={effectiveBotId}
           options={[
-            { value: '', label: '全部智能体' },
+            { value: '', label: '全部数字伙伴' },
             ...bots.map((b) => ({ value: b.id, label: b.name })),
           ]}
           onChange={onBotIdChange}

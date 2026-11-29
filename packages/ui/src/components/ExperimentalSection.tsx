@@ -206,7 +206,7 @@ export function ExperimentalSection({
   const useModelDropdown = runtime?.kind === 'external' || runtimeCatalog.length > 0
   const dreamModelChoices = useMemo(
     () => [
-      { value: '', label: '跟随智能体默认' },
+      { value: '', label: '跟随数字伙伴默认' },
       ...modelOptions(runtime, effectiveModels, dreamModelValue),
     ],
     [runtime, effectiveModels, dreamModelValue],
@@ -219,7 +219,7 @@ export function ExperimentalSection({
   )
   const dreamEffortChoices = useMemo(
     () => [
-      { value: '', label: '跟随智能体默认' },
+      { value: '', label: '跟随数字伙伴默认' },
       ...effortMeta.options.filter((o) => o.value !== ''),
     ],
     [effortMeta.options],
@@ -422,7 +422,7 @@ export function ExperimentalSection({
               <TextField
                 value={dreamModelValue}
                 onChange={(model) => patchDreaming({ model })}
-                placeholder="跟随智能体默认"
+                placeholder="跟随数字伙伴默认"
                 mono
               />
             )}

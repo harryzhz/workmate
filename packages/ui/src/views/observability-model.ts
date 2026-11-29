@@ -71,7 +71,7 @@ export const TABLE_LABELS: Readonly<Record<string, string>> = {
   hourly_buckets: '小时指标桶',
   pending_turns: '断点续跑表',
   groups: '群聊配置',
-  bots: '智能体配置',
+  bots: '数字伙伴配置',
 }
 
 export function resolveTriggerLabel(trigger: string): string {

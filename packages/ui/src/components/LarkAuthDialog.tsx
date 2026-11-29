@@ -111,7 +111,7 @@ export function LarkAuthDialog({
       <div className="fb-schedule-dialog-head">
         <div style={{ minWidth: 0 }}>
           <div className="fb-schedule-dialog-title">飞书登录与授权</div>
-          <div className="fb-schedule-dialog-sub">用于一键自动创建飞书智能体、同步简介签名与搜索企业通讯录成员</div>
+          <div className="fb-schedule-dialog-sub">用于一键自动创建飞书数字伙伴、同步简介签名与搜索企业通讯录成员</div>
         </div>
         <button type="button" className="fb-icon-btn" aria-label="关闭" onClick={onClose}>
           <IconCloseOutlineRegular size={14} />
@@ -159,7 +159,7 @@ export function LarkAuthDialog({
         <GroupTitle>企业通讯录成员搜索授权</GroupTitle>
         {bots.length === 0 ? (
           <div className="fb-row-desc" style={{ padding: '12px 0' }}>
-            添加智能体后，可在此按智能体扫码授权全企业成员姓名搜索（未授权时默认可搜索已加入群内的成员）
+            添加数字伙伴后，可在此按数字伙伴扫码授权全企业成员姓名搜索（未授权时默认可搜索已加入群内的成员）
           </div>
         ) : (
           bots.map((b) => {
