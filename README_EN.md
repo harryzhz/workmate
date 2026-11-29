@@ -82,7 +82,7 @@
 
 ## Quick Start (3 Minutes)
 
-Supports macOS, Windows, and Linux (requires `Node.js >= 22.13.0`):
+Supports macOS, Windows, and Linux (requires `Node.js >= 24.22.3` or `>= 26.13.1`):
 
 #### macOS / Linux
 

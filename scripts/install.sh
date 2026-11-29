@@ -8,9 +8,11 @@ set -euo pipefail
 REPO_SLUG="harryzhz/workmate"
 PACKAGE_NAME="@harryzhz/workmate"
 KERNEL_PACKAGE="@deepseek-ai/dsh"
-KERNEL_VERSION="0.2.2-rc.5"
-MIN_NODE_MAJOR=22
-MIN_NODE_MINOR=13
+KERNEL_VERSION="0.2.3-alpha.3"
+MIN_NODE24_MINOR=22
+MIN_NODE24_PATCH=3
+MIN_NODE26_MINOR=13
+MIN_NODE26_PATCH=1
 
 WORKMATE_INSTALL_DIR="${WORKMATE_INSTALL_DIR:-$HOME/.local/share/workmate}"
 WORKMATE_BIN_DIR="${WORKMATE_BIN_DIR:-$HOME/.local/bin}"
@@ -122,15 +124,28 @@ build_tarball_url() {
 
 check_node() {
   if ! command -v node >/dev/null 2>&1; then
-    echo "错误: 未检测到 Node.js，请先安装 Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.0" >&2
+    echo "错误: 未检测到 Node.js，请先安装 Node.js >= 24.${MIN_NODE24_MINOR}.${MIN_NODE24_PATCH}（24.x）或 >= 26.${MIN_NODE26_MINOR}.${MIN_NODE26_PATCH}" >&2
     exit 1
   fi
-  local raw major minor
+  local raw major minor patch supported=0
   raw="$(node -v | sed 's/^v//')"
   major="${raw%%.*}"
   minor="$(printf '%s' "$raw" | cut -d. -f2)"
-  if [ "$major" -lt "$MIN_NODE_MAJOR" ] || { [ "$major" -eq "$MIN_NODE_MAJOR" ] && [ "$minor" -lt "$MIN_NODE_MINOR" ]; }; then
-    echo "错误: 当前 Node.js 版本为 v${raw}，需要 >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.0" >&2
+  patch="$(printf '%s' "$raw" | cut -d. -f3 | sed 's/[^0-9].*$//')"
+  patch="${patch:-0}"
+  if [ "$major" -eq 24 ]; then
+    if [ "$minor" -gt "$MIN_NODE24_MINOR" ] || { [ "$minor" -eq "$MIN_NODE24_MINOR" ] && [ "$patch" -ge "$MIN_NODE24_PATCH" ]; }; then
+      supported=1
+    fi
+  elif [ "$major" -eq 26 ]; then
+    if [ "$minor" -gt "$MIN_NODE26_MINOR" ] || { [ "$minor" -eq "$MIN_NODE26_MINOR" ] && [ "$patch" -ge "$MIN_NODE26_PATCH" ]; }; then
+      supported=1
+    fi
+  elif [ "$major" -gt 26 ]; then
+    supported=1
+  fi
+  if [ "$supported" -ne 1 ]; then
+    echo "错误: 当前 Node.js 版本为 v${raw}，需要 Node.js >= 24.${MIN_NODE24_MINOR}.${MIN_NODE24_PATCH}（24.x）或 >= 26.${MIN_NODE26_MINOR}.${MIN_NODE26_PATCH}" >&2
     exit 1
   fi
   printf '%s' "$raw"
