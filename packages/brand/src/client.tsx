@@ -1,10 +1,12 @@
 import { useId, type ComponentType, type ReactNode } from 'react'
 
 export const WORKMATE_PRODUCT_TITLE = 'WorkMate'
+export const WORKMATE_POWERED_BY_BADGE = 'on DSH'
+export const WORKMATE_POWERED_BY_TOOLTIP = 'Powered by DeepSeek Harness (DSH)'
 export const WORKMATE_HERO_HEADLINE_ZH = '与工作搭子并肩协作'
 export const WORKMATE_HERO_HEADLINE_EN = 'Work Alongside Your WorkMate'
-export const WORKMATE_HERO_BADGE = '预览版'
-export const WORKMATE_HERO_BADGE_EN = 'Preview'
+export const WORKMATE_HERO_BADGE = WORKMATE_POWERED_BY_BADGE
+export const WORKMATE_HERO_BADGE_EN = WORKMATE_POWERED_BY_BADGE
 
 const WORKMATE_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="wm-shell" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E293B"/><stop offset="100%" stop-color="#0F172A"/></linearGradient><linearGradient id="wm-partner" x1="31" y1="20" x2="50" y2="48" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FB923C"/><stop offset="100%" stop-color="#EA580C"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="16" fill="url(#wm-shell)"/><rect x="4.75" y="4.75" width="54.5" height="54.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/><path d="M16.5 23.5L23.5 43.5L32 29.5" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 29.5L40.5 43.5L47.5 23.5" stroke="url(#wm-partner)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 13.2L33.6 17.4L37.8 19L33.6 20.6L32 24.8L30.4 20.6L26.2 19L30.4 17.4L32 13.2Z" fill="#FDE68A"/></svg>`
 
@@ -74,20 +76,44 @@ export function WorkmateBrandMark({
 export function WorkmateBrandName() {
   return (
     <span
-      data-workmate-brand-name="true"
+      data-workmate-brand-lockup="true"
       style={{
         display: 'inline-flex',
         alignItems: 'center',
         gap: 6,
+        minWidth: 0,
         fontSize: 15,
         fontWeight: 700,
         letterSpacing: '-0.02em',
         color: 'var(--dsw-alias-label-primary, inherit)',
         lineHeight: 1,
         userSelect: 'none',
+        whiteSpace: 'nowrap',
       }}
     >
-      <span>WorkMate</span>
+      <span data-workmate-brand-name="true">{WORKMATE_PRODUCT_TITLE}</span>
+      <span
+        data-workmate-dsh-badge="true"
+        title={WORKMATE_POWERED_BY_TOOLTIP}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          padding: '2px 6px',
+          borderRadius: 999,
+          border: '0.5px solid var(--dsw-alias-border-l2)',
+          background: 'color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent)',
+          color: 'var(--dsw-alias-label-tertiary)',
+          fontFamily: 'var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace)',
+          fontSize: 10,
+          fontWeight: 500,
+          lineHeight: 1.2,
+          letterSpacing: '0.02em',
+          flexShrink: 0,
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {WORKMATE_POWERED_BY_BADGE}
+      </span>
     </span>
   )
 }

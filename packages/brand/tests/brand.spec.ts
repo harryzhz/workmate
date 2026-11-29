@@ -14,6 +14,9 @@ import {
   WORKMATE_HERO_BADGE_EN,
   WORKMATE_HERO_HEADLINE_EN,
   WORKMATE_HERO_HEADLINE_ZH,
+  WORKMATE_POWERED_BY_BADGE,
+  WORKMATE_POWERED_BY_TOOLTIP,
+  WorkmateBrandName,
   WorkmateHeroFrame,
 } from '../src/client.js'
 
@@ -149,6 +152,26 @@ describe('@workmate/brand', () => {
     expect(el.props.children).toContain('composer-body')
   })
 
+  it('renders understated DSH attribution badge next to the sidebar product name', () => {
+    const el = WorkmateBrandName() as {
+      props: {
+        'data-workmate-brand-lockup': string
+        children: [
+          { props: { 'data-workmate-brand-name': string; children: string } },
+          { props: { 'data-workmate-dsh-badge': string; title: string; children: string } },
+        ]
+      }
+    }
+    expect(el.props['data-workmate-brand-lockup']).toBe('true')
+    const [titleNode, badgeNode] = el.props.children
+    expect(titleNode.props['data-workmate-brand-name']).toBe('true')
+    expect(titleNode.props.children).toBe('WorkMate')
+    expect(badgeNode.props['data-workmate-dsh-badge']).toBe('true')
+    expect(badgeNode.props.title).toBe(WORKMATE_POWERED_BY_TOOLTIP)
+    expect(badgeNode.props.children).toBe(WORKMATE_POWERED_BY_BADGE)
+    expect(badgeNode.props.children).toBe('on DSH')
+  })
+
   it('overrides conversation hero headline and preview badge in locale dictionaries', () => {
     const zhDict: Record<string, string> = { 'hero.headline': '探索未至之境', 'hero.preview': 'v0.1' }
     const enDict: Record<string, string> = { 'hero.headline': 'Into the Unknown', 'hero.preview': 'v0.1' }
@@ -161,10 +184,11 @@ describe('@workmate/brand', () => {
     expect(applyConversationHeroCopy(locale)).toBe(true)
     expect(zhDict['hero.headline']).toBe('与工作搭子并肩协作')
     expect(zhDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_ZH)
-    expect(zhDict['hero.preview']).toBe('预览版')
+    expect(zhDict['hero.preview']).toBe('on DSH')
     expect(zhDict['hero.preview']).toBe(WORKMATE_HERO_BADGE)
     expect(enDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_EN)
     expect(enDict['hero.preview']).toBe(WORKMATE_HERO_BADGE_EN)
+    expect(enDict['hero.preview']).toBe(WORKMATE_POWERED_BY_BADGE)
     expect(publish).toHaveBeenCalledWith('zh', false)
   })
 })
