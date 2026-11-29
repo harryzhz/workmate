@@ -313,7 +313,7 @@ export function PluginUpdateDialog({
     updatableHotPlugins.length === 1 && updatableHotPlugins[0] ? updatableHotPlugins[0].id : 'all'
 
   return (
-    <Modal open onClose={onClose} title="WorkMate 版本与热更新" headless className="fb-schedule-dialog fb-update-dialog">
+    <Modal open onClose={onClose} title="WorkMate 版本与热更新" headless className="fb-schedule-dialog">
       <div className="fb-schedule-dialog-head">
         <div style={{ minWidth: 0 }}>
           <div className="fb-schedule-dialog-title">WorkMate 版本与热更新</div>
