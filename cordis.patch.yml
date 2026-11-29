@@ -1,0 +1,70 @@
+# WorkMate Master Bundle Patch
+# White-label digital teammate workbench built on top of the DeepSeek Harness (MIT) kernel.
+# Replaces official host branding, mounts external Coding Agent runtimes (Codex, Antigravity,
+# Claude Code, TRAE CLI), and registers WorkMate top-level navigation (驾驶舱 / 工作台 / 记忆库).
+
+- id: ui-brand-official
+  disabled: true
+
+- id: ui-settings-general
+  config:
+    welcomeNoticeVersion: '2026-09-28.1'
+
+- id: agent-loop
+  disabled: true
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are WorkMate, a 24/7 digital teammate powered by the {{model}} model.
+
+- insert:
+    - id: preset-codex
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: codex
+        name: Codex
+        description: 通过 codex app-server 接入 OpenAI Codex，擅长仓库级代码工程与长程任务，支持推理强度调节与线程续接
+        order: 10
+        plugins: []
+    - id: preset-agy
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy
+        name: Antigravity
+        description: 通过 ACP 协议接入 Antigravity CLI，支持多模型切换与工具协作，适合通用研发与调研
+        order: 11
+        plugins: []
+    - id: preset-claude-code
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: claude-code
+        name: ClaudeCode
+        description: 通过 ACP 适配器接入 Anthropic Claude Code，擅长代码理解、重构与多步骤工程任务
+        order: 12
+        plugins: []
+    - id: preset-trae
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: trae
+        name: TRAE
+        description: 通过 traecli app-server 接入 TRAE CLI，支持多模型切换、推理强度调节与工程协作
+        order: 13
+        plugins: []
+    - id: workmate-runtimes
+      name: '@harryzhz/workmate/runtimes'
+      config:
+        idleEvictMs: 900000
+        runtimes:
+          - id: codex
+            enabled: true
+          - id: agy
+            enabled: true
+          - id: claude-code
+            enabled: true
+          - id: trae
+            enabled: true
+    - id: workmate
+      name: '@harryzhz/workmate'
+      config:
+        publicBaseUrl: ''

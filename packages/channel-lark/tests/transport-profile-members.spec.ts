@@ -1,0 +1,810 @@
+import * as lark from '@larksuiteoapi/node-sdk'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  LarkBotConfigSchema,
+  LarkBotTransport,
+  isLarkMessageRecalledError,
+  type LarkBotProfile,
+  type RecalledLarkMessageEvent,
+} from '../src/index.js'
+
+function createBot() {
+  return LarkBotConfigSchema.parse({
+    id: 'bot-alpha',
+    name: 'AlphaBot',
+    larkAppId: 'cli_alpha_001',
+    larkAppSecret: 'sec_alpha_001',
+    defaultWorkingDir: '~',
+  })
+}
+
+describe('LarkBotTransport profile description sync & member/bot avatar resolution', () => {
+  it('fetches both bot/v3/info and application/v6/applications/:app_id to sync avatar and description', async () => {
+    const observedProfiles: LarkBotProfile[] = []
+    const transport = new LarkBotTransport(createBot(), {
+      onMessage: () => {},
+      onBotProfile: (profile) => observedProfiles.push(profile),
+    })
+
+    const client = (transport as unknown as { client: { request: ReturnType<typeof vi.fn> } }).client
+    client.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return {
+          bot: {
+            open_id: 'ou_bot_self',
+            app_name: 'AlphaBot',
+            avatar_url: 'https://cdn.example.com/bot-alpha.png',
+          },
+        }
+      }
+      if (req.url.startsWith('/open-apis/application/v6/applications/')) {
+        return {
+          data: {
+            app: {
+              app_name: 'AlphaBot',
+              description: 'Fallback description',
+              i18n: [
+                {
+                  i18n_key: 'zh_cn',
+                  name: 'AlphaBot',
+                  description: '24 小时在线研发协作分身',
+                },
+              ],
+            },
+          },
+        }
+      }
+      return {}
+    })
+
+    const profile = await transport.fetchBotProfile()
+    expect(profile).toEqual({
+      openId: 'ou_bot_self',
+      name: 'AlphaBot',
+      avatarUrl: 'https://cdn.example.com/bot-alpha.png',
+      description: '24 小时在线研发协作分身',
+    })
+    expect(observedProfiles).toHaveLength(1)
+    expect(transport.state.description).toBe('24 小时在线研发协作分身')
+  })
+
+  it('classifies is_agent=true as bot, enriches 41050 human avatars via directory lookup, and resolves peer bot avatars', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const internalClient = (
+      transport as unknown as {
+        client: {
+          request: ReturnType<typeof vi.fn>
+          im: { chatMembers: { get: ReturnType<typeof vi.fn> } }
+          contact: { user: { get: ReturnType<typeof vi.fn> } }
+        }
+      }
+    ).client
+
+    internalClient.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return { bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' } }
+      }
+      if (req.url.endsWith('/members/list')) {
+        return {
+          data: {
+            bots: [
+              { app_id: 'cli_alpha_001', member_id: 'ou_bot_self', name: 'AlphaBot' },
+              { app_id: 'cli_peer_002', member_id: 'ou_peer_bot', name: 'PeerBot' },
+            ],
+            has_more: false,
+          },
+        }
+      }
+      if (req.url.endsWith('/members/bots')) {
+        return {
+          data: {
+            items: [
+              { bot_id: 'ou_bot_self', bot_name: 'AlphaBot' },
+              { bot_id: 'ou_peer_bot', bot_name: 'PeerBot' },
+            ],
+            has_more: false,
+          },
+        }
+      }
+      return {}
+    })
+
+    internalClient.im.chatMembers.get = vi.fn(async ({ params }: { params: { member_id_type: string } }) => {
+      if (params.member_id_type === 'user_id') {
+        return {
+          data: {
+            items: [
+              { member_id: 'emp_owner', name: 'Owner', is_agent: false },
+              { member_id: 'emp_colleague', name: 'Colleague', is_agent: false },
+              { member_id: 'emp_agent', name: 'AgentClone', is_agent: true },
+            ],
+            has_more: false,
+          },
+        }
+      }
+      return {
+        data: {
+          items: [
+            { member_id: 'ou_owner', name: 'Owner', is_agent: false },
+            { member_id: 'ou_colleague', name: 'Colleague', is_agent: false },
+            { member_id: 'ou_agent_clone', name: 'AgentClone', is_agent: true },
+          ],
+          has_more: false,
+        },
+      }
+    })
+
+    internalClient.contact.user.get = vi.fn(async ({ path }: { path: { user_id: string } }) => {
+      if (path.user_id === 'ou_owner') {
+        return {
+          data: {
+            user: {
+              name: 'Owner',
+              avatar: { avatar_72: 'https://cdn.example.com/owner.png' },
+            },
+          },
+        }
+      }
+      const err = new Error('41050 no user authority error')
+      throw err
+    })
+
+    const members = await transport.listChatMembersAndBots('oc_demo', {
+      userDirectoryLookup: async (queries) => {
+        expect(queries).toEqual(['Colleague'])
+        return [
+          {
+            openId: 'ou_other_app_scoped_id',
+            userId: 'emp_colleague',
+            name: 'Colleague',
+            avatarUrl: 'https://cdn.example.com/colleague.png',
+          },
+        ]
+      },
+      resolveBotAvatar: async (bot) => {
+        if (bot.larkAppId === 'cli_peer_002') {
+          return 'https://cdn.example.com/peer-bot.png'
+        }
+        return undefined
+      },
+    })
+
+    expect(members).toEqual([
+      {
+        openId: 'ou_colleague',
+        userId: 'emp_colleague',
+        name: 'Colleague',
+        memberType: 'user',
+        avatarUrl: 'https://cdn.example.com/colleague.png',
+      },
+      {
+        openId: 'ou_owner',
+        name: 'Owner',
+        memberType: 'user',
+        avatarUrl: 'https://cdn.example.com/owner.png',
+      },
+      {
+        openId: 'ou_agent_clone',
+        name: 'AgentClone',
+        memberType: 'bot',
+      },
+      {
+        openId: 'ou_peer_bot',
+        larkAppId: 'cli_peer_002',
+        name: 'PeerBot',
+        memberType: 'bot',
+        avatarUrl: 'https://cdn.example.com/peer-bot.png',
+      },
+    ])
+  })
+
+  it('refuses blank/invisible-only sendReply payloads, ACKs inbound events without blocking on onMessage, and prevents WSClient leaks on concurrent start/stop', async () => {
+    const logs: string[] = []
+    let releaseMessageHandler!: () => void
+    const onMessageStarted = vi.fn()
+    const onChatMembershipChange = vi.fn()
+    const onBotAddedToChat = vi.fn()
+
+    const transport = new LarkBotTransport(createBot(), {
+      onMessage: async () => {
+        onMessageStarted()
+        await new Promise<void>((resolve) => {
+          releaseMessageHandler = resolve
+        })
+      },
+      onChatMembershipChange,
+      onBotAddedToChat,
+      logger: (_level, msg) => logs.push(msg),
+    })
+
+    const internalClient = (
+      transport as unknown as {
+        client: {
+          request: ReturnType<typeof vi.fn>
+          im: {
+            message: {
+              create: ReturnType<typeof vi.fn>
+              reply: ReturnType<typeof vi.fn>
+            }
+          }
+        }
+      }
+    ).client
+    internalClient.im.message.create = vi.fn()
+    internalClient.im.message.reply = vi.fn()
+
+    // 1. Blank / zero-width replies are refused at the transport boundary without hitting Feishu API
+    expect(
+      await transport.sendReply({ chatId: 'oc_demo', replyMode: 'chat', text: '\u200b' }),
+    ).toEqual({})
+    expect(
+      await transport.sendReply({
+        chatId: 'oc_demo',
+        replyToMessageId: 'om_1',
+        replyMode: 'reply',
+        text: ' \u200c\uFEFF\n ',
+      }),
+    ).toEqual({})
+    expect(internalClient.im.message.create).not.toHaveBeenCalled()
+    expect(internalClient.im.message.reply).not.toHaveBeenCalled()
+    expect(logs.some((l) => l.includes('Refused to send blank reply'))).toBe(true)
+
+    // 2. Non-blocking ACK + subscribed event handlers + concurrent start/stop WSClient leak guard
+    let capturedDispatcher: lark.EventDispatcher | undefined
+    const closeSpy = vi.fn()
+    let releaseProfile!: () => void
+    internalClient.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        await new Promise<void>((resolve) => {
+          releaseProfile = resolve
+        })
+        return { bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' } }
+      }
+      return {}
+    })
+
+    const wsStartSpy = vi
+      .spyOn(lark.WSClient.prototype, 'start')
+      .mockImplementation(async function (this: lark.WSClient, params: { eventDispatcher: lark.EventDispatcher }) {
+        capturedDispatcher = params.eventDispatcher
+      })
+    const wsCloseSpy = vi
+      .spyOn(lark.WSClient.prototype, 'close')
+      .mockImplementation(function () {
+        closeSpy()
+      })
+
+    try {
+      // Concurrent start() calls share one startup and only spawn one WSClient
+      const p1 = transport.start()
+      const p2 = transport.start()
+      await vi.waitFor(() => expect(releaseProfile).toBeTypeOf('function'))
+      releaseProfile()
+      await Promise.all([p1, p2])
+      expect(wsStartSpy).toHaveBeenCalledTimes(1)
+      expect(capturedDispatcher).toBeDefined()
+
+      // im.message.receive_v1 resolves immediately without awaiting slow onMessage (preventing Feishu 3s ACK timeout)
+      const invokeResult = capturedDispatcher!.invoke(
+        {
+          schema: '2.0',
+          header: { event_type: 'im.message.receive_v1' },
+          event: {
+            sender: { sender_id: { open_id: 'ou_user_1' }, sender_type: 'user' },
+            message: {
+              message_id: 'om_ack_fast',
+              chat_id: 'oc_demo',
+              chat_type: 'group',
+              message_type: 'text',
+              content: '{"text":"hello"}',
+            },
+          },
+        },
+        { needCheck: false },
+      )
+      await expect(invokeResult).resolves.toBeUndefined()
+      await vi.waitFor(() => expect(onMessageStarted).toHaveBeenCalledTimes(1))
+      releaseMessageHandler()
+
+      // Common subscribed events are registered so SDK does not spam unhandled-event warnings
+      await capturedDispatcher!.invoke(
+        { schema: '2.0', header: { event_type: 'im.message.reaction.created_v1' }, event: {} },
+        { needCheck: false },
+      )
+      await capturedDispatcher!.invoke(
+        {
+          schema: '2.0',
+          header: { event_type: 'im.chat.member.bot.added_v1', event_id: 'ev_join_1' },
+          event: {
+            chat_id: 'oc_new_group',
+            name: '新协作群',
+            operator_id: { open_id: 'ou_inviter_1' },
+          },
+        },
+        { needCheck: false },
+      )
+      expect(onChatMembershipChange).toHaveBeenCalledTimes(1)
+      await vi.waitFor(() => expect(onBotAddedToChat).toHaveBeenCalledTimes(1))
+      expect(onBotAddedToChat).toHaveBeenCalledWith(
+        expect.objectContaining({
+          botId: 'bot-alpha',
+          chatId: 'oc_new_group',
+          chatName: '新协作群',
+          operatorOpenId: 'ou_inviter_1',
+        }),
+      )
+
+      await transport.stop()
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+
+      // Calling stop() mid-start (during fetchBotProfile) aborts startup without creating a zombie WSClient
+      wsStartSpy.mockClear()
+      let releaseAbortedProfile!: () => void
+      internalClient.request = vi.fn(async (req: { url: string }) => {
+        if (req.url === '/open-apis/bot/v3/info/') {
+          await new Promise<void>((resolve) => {
+            releaseAbortedProfile = resolve
+          })
+        }
+        return {}
+      })
+      const startAborted = transport.start()
+      await vi.waitFor(() => expect(releaseAbortedProfile).toBeTypeOf('function'))
+      await transport.stop()
+      releaseAbortedProfile()
+      await startAborted
+      expect(wsStartSpy).not.toHaveBeenCalled()
+    } finally {
+      wsStartSpy.mockRestore()
+      wsCloseSpy.mockRestore()
+    }
+  })
+
+  it('caps listMessages page_size to <= 50 and paginates via page_token when filtering non-thread om_* roots or fetching > 50 items', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const internalClient = (
+      transport as unknown as {
+        client: {
+          im: {
+            message: {
+              get: ReturnType<typeof vi.fn>
+              list: ReturnType<typeof vi.fn>
+            }
+          }
+        }
+      }
+    ).client
+
+    // Non-thread message (no thread_id) -> falls back to chat list filtering by filterRootMessageId
+    internalClient.im.message.get = vi.fn().mockResolvedValue({
+      data: { items: [{ message_id: 'om_root_1' }] },
+    })
+
+    const observedPageSizes: number[] = []
+    internalClient.im.message.list = vi.fn(
+      async ({ params }: { params: { page_size: number; page_token?: string } }) => {
+        observedPageSizes.push(params.page_size)
+        expect(params.page_size).toBeLessThanOrEqual(50)
+        if (!params.page_token) {
+          return {
+            data: {
+              has_more: true,
+              page_token: 'tok_page_2',
+              items: [
+                {
+                  message_id: 'om_unrelated',
+                  chat_id: 'oc_demo',
+                  msg_type: 'text',
+                  body: { content: '{"text":"unrelated"}' },
+                  sender: { id: 'ou_other', sender_type: 'user' },
+                  create_time: '2000',
+                },
+                {
+                  message_id: 'om_reply_1',
+                  root_id: 'om_root_1',
+                  chat_id: 'oc_demo',
+                  msg_type: 'text',
+                  body: { content: '{"text":"second reply"}' },
+                  sender: { id: 'ou_user_1', sender_type: 'user' },
+                  create_time: '1900',
+                },
+              ],
+            },
+          }
+        }
+        return {
+          data: {
+            has_more: false,
+            items: [
+              {
+                message_id: 'om_root_1',
+                chat_id: 'oc_demo',
+                msg_type: 'text',
+                body: { content: '{"text":"initial root"}' },
+                sender: { id: 'ou_user_1', sender_type: 'user' },
+                create_time: '1000',
+              },
+            ],
+          },
+        }
+      },
+    )
+
+    const threadMsgs = await transport.listMessages({
+      chatId: 'oc_demo',
+      threadId: 'om_root_1',
+      limit: 30,
+    })
+    expect(observedPageSizes).toEqual([50, 50])
+    expect(threadMsgs.map((m) => m.messageId)).toEqual(['om_root_1', 'om_reply_1'])
+
+    // Unfiltered request with limit=75 must split into 50 + 25 pages
+    observedPageSizes.length = 0
+    internalClient.im.message.list = vi.fn(
+      async ({ params }: { params: { page_size: number; page_token?: string } }) => {
+        observedPageSizes.push(params.page_size)
+        expect(params.page_size).toBeLessThanOrEqual(50)
+        if (!params.page_token) {
+          return {
+            data: {
+              has_more: true,
+              page_token: 'tok_2',
+              items: Array.from({ length: 50 }, (_, idx) => ({
+                message_id: `om_p1_${idx}`,
+                chat_id: 'oc_demo',
+                msg_type: 'text',
+                body: { content: `{"text":"msg ${idx}"}` },
+                sender: { id: 'ou_user_1', sender_type: 'user' },
+                create_time: String(3000 - idx),
+              })),
+            },
+          }
+        }
+        return {
+          data: {
+            has_more: false,
+            items: Array.from({ length: 25 }, (_, idx) => ({
+              message_id: `om_p2_${idx}`,
+              chat_id: 'oc_demo',
+              msg_type: 'text',
+              body: { content: `{"text":"older ${idx}"}` },
+              sender: { id: 'ou_user_1', sender_type: 'user' },
+              create_time: String(2000 - idx),
+            })),
+          },
+        }
+      },
+    )
+
+    const chatMsgs = await transport.listMessages({ chatId: 'oc_demo', limit: 75 })
+    expect(observedPageSizes).toEqual([50, 25])
+    expect(chatMsgs).toHaveLength(75)
+  })
+
+  it('normalizes and dispatches im.message.recalled_v1 without blocking ACK and recognizes 230006 recall errors', async () => {
+    const recalledEvents: RecalledLarkMessageEvent[] = []
+    let releaseRecallHandler!: () => void
+    const transport = new LarkBotTransport(createBot(), {
+      onMessage: () => {},
+      onMessageRecalled: async (ev) => {
+        recalledEvents.push(ev)
+        await new Promise<void>((resolve) => {
+          releaseRecallHandler = resolve
+        })
+      },
+    })
+
+    const internalClient = (
+      transport as unknown as { client: { request: ReturnType<typeof vi.fn> } }
+    ).client
+    internalClient.request = vi.fn(async () => ({
+      bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' },
+    }))
+
+    let capturedDispatcher: lark.EventDispatcher | undefined
+    const wsStartSpy = vi
+      .spyOn(lark.WSClient.prototype, 'start')
+      .mockImplementation(async function (this: lark.WSClient, params: { eventDispatcher: lark.EventDispatcher }) {
+        capturedDispatcher = params.eventDispatcher
+      })
+    const wsCloseSpy = vi
+      .spyOn(lark.WSClient.prototype, 'close')
+      .mockImplementation(function () {})
+
+    try {
+      await transport.start()
+      expect(capturedDispatcher).toBeDefined()
+
+      const invokePromise = capturedDispatcher!.invoke(
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_recall_1', event_type: 'im.message.recalled_v1' },
+          event: {
+            message_id: 'om_recalled_1',
+            chat_id: 'oc_demo',
+            recall_time: '1730000000000',
+            recall_type: 'message_owner',
+          },
+        },
+        { needCheck: false },
+      )
+      await expect(invokePromise).resolves.toBeUndefined()
+      await vi.waitFor(() => expect(recalledEvents).toHaveLength(1))
+      expect(recalledEvents[0]).toMatchObject({
+        botId: 'bot-alpha',
+        larkAppId: 'cli_alpha_001',
+        messageId: 'om_recalled_1',
+        chatId: 'oc_demo',
+        recallTimeMs: 1730000000000,
+        recallType: 'message_owner',
+      })
+      releaseRecallHandler()
+      await transport.stop()
+    } finally {
+      wsStartSpy.mockRestore()
+      wsCloseSpy.mockRestore()
+    }
+
+    expect(
+      isLarkMessageRecalledError(
+        Object.assign(new Error('400'), { response: { data: { code: 230006, msg: 'recalled' } } }),
+      ),
+    ).toBe(true)
+    expect(isLarkMessageRecalledError('code=230006 message recalled')).toBe(true)
+    expect(isLarkMessageRecalledError(new Error('code=230002 not in chat'))).toBe(false)
+  })
+
+  it('destroys stream and returns undefined when downloadResourceBuffer exceeds maxBytes or times out', async () => {
+    const logs: string[] = []
+    const transport = new LarkBotTransport(createBot(), {
+      onMessage: () => {},
+      logger: (_level, msg) => logs.push(msg),
+    })
+
+    const internalClient = (
+      transport as unknown as {
+        client: {
+          im: {
+            messageResource: {
+              get: ReturnType<typeof vi.fn>
+            }
+          }
+        }
+      }
+    ).client
+
+    // 1. Oversized stream -> immediately destroyed without buffering full payload
+    let destroyedOnOverflow = false
+    let emittedChunks = 0
+    internalClient.im.messageResource.get = vi.fn().mockResolvedValue({
+      getReadableStream: () => {
+        const stream = {
+          destroy: vi.fn(() => {
+            destroyedOnOverflow = true
+          }),
+          async *[Symbol.asyncIterator]() {
+            for (let i = 0; i < 10; i += 1) {
+              if (destroyedOnOverflow) break
+              emittedChunks += 1
+              yield Buffer.alloc(60, 0x41)
+            }
+          },
+        }
+        return stream
+      },
+    })
+    const oversized = await transport.downloadResourceBuffer('om_big', 'file_big', 'file', {
+      maxBytes: 100,
+    })
+    expect(oversized).toBeUndefined()
+    expect(destroyedOnOverflow).toBe(true)
+    expect(emittedChunks).toBeLessThanOrEqual(2)
+    expect(logs.some((l) => l.includes('exceeded limit'))).toBe(true)
+
+    // 2. Stalled stream -> destroyed on timeout
+    let destroyedOnTimeout = false
+    internalClient.im.messageResource.get = vi.fn().mockResolvedValue({
+      getReadableStream: () => {
+        let rejectNext: ((err: Error) => void) | undefined
+        return {
+          destroy: vi.fn((err?: Error) => {
+            destroyedOnTimeout = true
+            rejectNext?.(err ?? new Error('destroyed'))
+          }),
+          [Symbol.asyncIterator]() {
+            return {
+              next: () =>
+                new Promise<IteratorResult<Buffer>>((_resolve, reject) => {
+                  rejectNext = reject
+                }),
+            }
+          },
+        }
+      },
+    })
+    const stalled = await transport.downloadResourceBuffer('om_slow', 'file_slow', 'file', {
+      timeoutMs: 30,
+    })
+    expect(stalled).toBeUndefined()
+    expect(destroyedOnTimeout).toBe(true)
+    expect(logs.some((l) => l.includes('timed out'))).toBe(true)
+  })
+
+  it('populates memberProfileCache on listChatMembersAndBots and skips contact.user.get when resolveUserDetails is false', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const internalClient = (
+      transport as unknown as {
+        client: {
+          request: ReturnType<typeof vi.fn>
+          im: { chatMembers: { get: ReturnType<typeof vi.fn> } }
+          contact: { user: { get: ReturnType<typeof vi.fn> } }
+        }
+      }
+    ).client
+
+    internalClient.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return { bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' } }
+      }
+      if (req.url.endsWith('/members/list')) {
+        return {
+          data: {
+            bots: [
+              { app_id: 'cli_alert_01', member_id: 'ou_alert_bot', name: 'Alert Bot' },
+            ],
+            has_more: false,
+          },
+        }
+      }
+      if (req.url.endsWith('/members/bots')) {
+        return { data: { items: [], has_more: false } }
+      }
+      return {}
+    })
+    internalClient.im.chatMembers.get = vi.fn(async () => ({
+      data: {
+        items: [
+          { member_id: 'ou_colleague_41050', name: '林晓', is_agent: false },
+        ],
+        has_more: false,
+      },
+    }))
+    internalClient.contact.user.get = vi.fn(async () => {
+      throw new Error('should not call contact.user.get when resolveUserDetails is false')
+    })
+
+    const members = await transport.listChatMembersAndBots('oc_alert', {
+      resolveUserDetails: false,
+      resolveBotAvatar: async (bot) =>
+        bot.larkAppId === 'cli_alert_01' ? 'https://cdn.example.com/alert-bot.png' : undefined,
+    })
+
+    expect(internalClient.contact.user.get).not.toHaveBeenCalled()
+    expect(members).toEqual([
+      { openId: 'ou_colleague_41050', name: '林晓', memberType: 'user' },
+      {
+        openId: 'ou_alert_bot',
+        larkAppId: 'cli_alert_01',
+        name: 'Alert Bot',
+        memberType: 'bot',
+        avatarUrl: 'https://cdn.example.com/alert-bot.png',
+      },
+    ])
+
+    expect(transport.getCachedUserName('ou_alert_bot')).toBe('Alert Bot')
+    expect(transport.getCachedUserProfile('ou_alert_bot')).toEqual({
+      openId: 'ou_alert_bot',
+      name: 'Alert Bot',
+      avatarUrl: 'https://cdn.example.com/alert-bot.png',
+    })
+    expect(transport.getCachedUserName('ou_colleague_41050')).toBe('林晓')
+    expect(transport.getCachedUserProfile('ou_colleague_41050')).toEqual({
+      openId: 'ou_colleague_41050',
+      name: '林晓',
+    })
+  })
+
+  it('extracts app creator open_id via application/v6 with user_id_type=open_id and resolves open_id by email', async () => {
+    const observedProfiles: LarkBotProfile[] = []
+    const transport = new LarkBotTransport(createBot(), {
+      onMessage: () => {},
+      onBotProfile: (profile) => observedProfiles.push(profile),
+    })
+    const client = (transport as unknown as { client: { request: ReturnType<typeof vi.fn> } }).client
+
+    // 1. Primary creator_id (ou_*) with explicit user_id_type=open_id
+    const seenParams: Array<Record<string, unknown> | undefined> = []
+    client.request = vi.fn(async (req: { url: string; params?: Record<string, unknown> }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return { bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' } }
+      }
+      if (req.url.startsWith('/open-apis/application/v6/applications/')) {
+        seenParams.push(req.params)
+        return {
+          data: {
+            app: {
+              app_name: 'AlphaBot',
+              creator_id: 'ou_creator_primary',
+              owner: { type: 2, owner_id: 'ou_owner_secondary' },
+            },
+          },
+        }
+      }
+      return {}
+    })
+
+    const primaryProfile = await transport.fetchBotProfile()
+    expect(seenParams[0]).toEqual({ lang: 'zh_cn', user_id_type: 'open_id' })
+    expect(primaryProfile.creatorOpenId).toBe('ou_creator_primary')
+    expect(transport.state.creatorOpenId).toBe('ou_creator_primary')
+    expect(observedProfiles.at(-1)?.creatorOpenId).toBe('ou_creator_primary')
+
+    // 2. Falls back to owner.owner_id when creator_id is absent and owner.type === 2; ignores non-ou_ IDs
+    const transportOwnerFallback = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const fallbackClient = (
+      transportOwnerFallback as unknown as { client: { request: ReturnType<typeof vi.fn> } }
+    ).client
+    fallbackClient.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return { bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' } }
+      }
+      if (req.url.startsWith('/open-apis/application/v6/applications/')) {
+        return {
+          data: {
+            app: {
+              app_name: 'AlphaBot',
+              owner: { type: 2, owner_id: 'ou_self_built_owner' },
+            },
+          },
+        }
+      }
+      return {}
+    })
+    const ownerProfile = await transportOwnerFallback.fetchBotProfile()
+    expect(ownerProfile.creatorOpenId).toBe('ou_self_built_owner')
+
+    // Non-ou_ creator_id or non-type-2 owner_id is ignored
+    const transportNonOpenId = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const nonOpenIdClient = (
+      transportNonOpenId as unknown as { client: { request: ReturnType<typeof vi.fn> } }
+    ).client
+    nonOpenIdClient.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return { bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' } }
+      }
+      if (req.url.startsWith('/open-apis/application/v6/applications/')) {
+        return {
+          data: {
+            app: {
+              app_name: 'AlphaBot',
+              creator_id: 'emp_raw_user_id',
+              owner: { type: 1, owner_id: 'ou_isv_owner' },
+            },
+          },
+        }
+      }
+      return {}
+    })
+    const ignoredProfile = await transportNonOpenId.fetchBotProfile()
+    expect(ignoredProfile.creatorOpenId).toBeUndefined()
+
+    // 3. resolveOpenIdByEmail resolves ou_* and degrades cleanly on failure or non-ou_ IDs
+    client.request = vi.fn(async (req: { url: string; data?: { emails?: string[] } }) => {
+      if (req.url === '/open-apis/contact/v3/users/batch_get_id') {
+        const email = req.data?.emails?.[0]
+        if (email === 'alex@example.com') {
+          return { data: { user_list: [{ email, user_id: 'ou_alex_email' }] } }
+        }
+        if (email === 'invalid@example.com') {
+          return { data: { user_list: [{ email, user_id: 'not_an_open_id' }] } }
+        }
+        throw new Error('permission denied')
+      }
+      return {}
+    })
+    expect(await transport.resolveOpenIdByEmail('alex@example.com')).toBe('ou_alex_email')
+    expect(await transport.resolveOpenIdByEmail('invalid@example.com')).toBeUndefined()
+    expect(await transport.resolveOpenIdByEmail('blocked@example.com')).toBeUndefined()
+    expect(await transport.resolveOpenIdByEmail('not-an-email')).toBeUndefined()
+  })
+})

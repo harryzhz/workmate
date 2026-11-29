@@ -1,0 +1,1775 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { InboundLarkMessage, LarkBotTransport, LarkChatMember } from '@workmate/channel-lark'
+import { BotConnectionPool } from '../src/bot-connection-pool.js'
+import { dispatchLarkApiRequest } from '../src/http-api.js'
+import { InboundPipeline } from '../src/inbound-pipeline.js'
+import { ObservabilityService } from '../src/observability-service.js'
+import { P2P_CHAT_FILTER_VALUE } from '../src/storage/observability-repo.js'
+import { LarkBridgeStore } from '../src/store.js'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'lark-obs-test-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
+  it('records idempotent token usage, aggregates across windows/bot/chat/p2p, and calculates percentiles & deltas', async () => {
+    const baseDir = makeTempDir()
+    const dataDir = join(baseDir, 'lark-bridge')
+    mkdirSync(dataDir, { recursive: true })
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.UTC(2026, 10, 25, 14, 30, 0)
+
+    store.upsertBot({
+      id: 'bot-alpha',
+      name: 'Alpha Bot',
+      larkAppId: 'cli_alpha',
+      larkAppSecret: 'sec_alpha',
+      defaultWorkingDir: '/Users/demo/alpha',
+      agentPreset: 'codex',
+      model: 'gpt-5.4',
+    })
+    store.upsertBot({
+      id: 'bot-beta',
+      name: 'Beta Bot',
+      larkAppId: 'cli_beta',
+      larkAppSecret: 'sec_beta',
+      defaultWorkingDir: '/Users/demo/beta',
+      agentPreset: 'claude',
+      model: 'claude-sonnet',
+    })
+    store.upsertGroup({
+      botId: 'bot-alpha',
+      chatId: 'oc_group_a',
+      chatName: 'Engineering Room',
+      enabled: true,
+    })
+
+    // Idempotent insert test (same id must only count once)
+    const stepEvent = {
+      id: 'step:sess-1:10',
+      timestampMs: nowMs - 2 * 3_600_000,
+      recordKind: 'llm_step' as const,
+      botId: 'bot-alpha',
+      chatId: 'oc_group_a',
+      chatType: 'group' as const,
+      sessionId: 'sess-1',
+      trigger: 'mention',
+      agentPreset: 'codex',
+      provider: 'openai',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 1000,
+      cacheReadTokens: 3000,
+      cacheWriteTokens: 0,
+      outputTokens: 500,
+      reasoningTokens: 120,
+      toolCalls: 2,
+    }
+    expect(store.recordUsageEvent(stepEvent)).toBe(true)
+    expect(store.recordUsageEvent(stepEvent)).toBe(false)
+
+    // Previous window step for delta calculation (8 days ago for 7d window)
+    store.recordUsageEvent({
+      ...stepEvent,
+      id: 'step:sess-prev:1',
+      timestampMs: nowMs - 8 * 24 * 3_600_000,
+      sessionId: 'sess-prev',
+      inputTokens: 1000,
+      cacheReadTokens: 1000,
+      outputTokens: 250,
+    })
+
+    // Group turn replies with latencies
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'oc_group_a',
+      chatType: 'group',
+      sessionId: 'sess-1',
+      trigger: 'mention',
+      kind: 'inbound',
+      now: nowMs - 2 * 3_600_000,
+    })
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'oc_group_a',
+      chatType: 'group',
+      sessionId: 'sess-1',
+      trigger: 'mention',
+      kind: 'replied',
+      latencyMs: 1200,
+      now: nowMs - 2 * 3_600_000,
+    })
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'oc_group_a',
+      chatType: 'group',
+      sessionId: 'sess-1',
+      trigger: 'mention',
+      kind: 'replied',
+      latencyMs: 15000,
+      now: nowMs - 3_600_000,
+    })
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'oc_group_a',
+      chatType: 'group',
+      sessionId: 'sess-1',
+      trigger: 'mention',
+      kind: 'error',
+      errorCode: 'timeout',
+      now: nowMs - 1_800_000,
+    })
+
+    // P2P traffic on bot-beta
+    store.recordUsageEvent({
+      id: 'step:sess-p2p:3',
+      timestampMs: nowMs - 3_600_000,
+      recordKind: 'llm_step',
+      botId: 'bot-beta',
+      chatId: 'oc_p2p_1',
+      chatType: 'p2p',
+      sessionId: 'sess-p2p',
+      trigger: 'p2p',
+      agentPreset: 'claude',
+      provider: 'anthropic',
+      model: 'claude-sonnet',
+      outcome: 'completed',
+      inputTokens: 400,
+      cacheReadTokens: 600,
+      outputTokens: 200,
+    })
+
+    // Seed canonical sibling DSH directories to verify storage breakdown
+    mkdirSync(join(baseDir, 'sessions', 'ws-demo'), { recursive: true })
+    writeFileSync(join(baseDir, 'sessions', 'ws-demo', 'log.bin'), Buffer.alloc(4096))
+    mkdirSync(join(baseDir, 'attachments'), { recursive: true })
+    writeFileSync(join(baseDir, 'attachments', 'img.bin'), Buffer.alloc(2048))
+
+    const fakeCtx = { get: () => undefined } as unknown as Context
+    const svc = new ObservabilityService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 3_600_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [
+        {
+          botId: 'bot-alpha',
+          name: 'Alpha Bot',
+          larkAppId: 'cli_alpha',
+          enabled: true,
+          connected: true,
+          activeBindings: 1,
+        },
+        {
+          botId: 'bot-beta',
+          name: 'Beta Bot',
+          larkAppId: 'cli_beta',
+          enabled: true,
+          connected: false,
+          activeBindings: 0,
+        },
+      ],
+      getTransportDiagnostics: (id) =>
+        id === 'bot-alpha'
+          ? { ackP50Ms: 42, ackP95Ms: 118, ackSamples: 12, sdkErrors: [] }
+          : undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        drained: true,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        totalInFlight: 0,
+        persistedPendingTurns: 0,
+        pid: process.pid,
+        startedAtMs: nowMs - 3_600_000,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 1, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 2,
+    })
+
+    const allPayload = await svc.getPayload({ window: '7d', nowMs })
+    expect(allPayload.series).toHaveLength(28)
+    // Total tokens = 4500 (alpha) + 1200 (beta) = 5700; prev = 2250 -> +153.3%
+    expect(allPayload.product.tokens.total).toBe(5700)
+    expect(allPayload.product.tokens.cacheRead).toBe(3600)
+    expect(allPayload.product.tokens.cacheHitRate).toBe(72)
+    expect(allPayload.product.tokens.deltaPct).toBe(153.3)
+    expect(allPayload.product.models).toHaveLength(2)
+    expect(allPayload.product.models[0]?.agents).toEqual(['codex'])
+    expect(allPayload.product.agents).toHaveLength(2)
+    expect(allPayload.product.agents[0]?.agentKey).toBe('codex')
+    expect(allPayload.product.agents[0]?.totalTokens).toBe(4500)
+    expect(allPayload.product.agents[0]?.models[0]?.model).toBe('gpt-5.4')
+    expect(allPayload.product.agents[1]?.agentKey).toBe('claude')
+    expect(allPayload.product.chatRanking[0]?.cacheReadTokens).toBe(3000)
+    expect(allPayload.product.chatRanking[0]?.topModels?.[0]?.model).toBe('gpt-5.4')
+    expect(allPayload.product.botRanking[0]?.inputTokens).toBe(1000)
+    expect(allPayload.product.botRanking[0]?.topModels?.[0]?.model).toBe('gpt-5.4')
+    expect(allPayload.technical.latency.samples).toBe(2)
+    expect(allPayload.technical.latency.p50Ms).toBe(1200)
+    expect(allPayload.technical.latency.p95Ms).toBe(15000)
+    expect(allPayload.technical.sla.totalErrors).toBe(1)
+    expect(allPayload.technical.sla.successRate).toBe(66.7)
+    expect(allPayload.technical.connections.onlineBots).toBe(1)
+    expect(allPayload.technical.connections.avgAckP50Ms).toBe(42)
+    expect(allPayload.technical.storage.dshBytes).toBeGreaterThanOrEqual(6144)
+    expect(
+      allPayload.technical.storage.categories.every((c) => !c.pathLabel.includes(baseDir)),
+    ).toBe(true)
+
+    // Filter by bot-alpha only
+    const alphaOnly = await svc.getPayload({ window: '24h', botId: 'bot-alpha', nowMs })
+    expect(alphaOnly.series).toHaveLength(24)
+    expect(alphaOnly.product.tokens.total).toBe(4500)
+    expect(alphaOnly.product.models).toHaveLength(1)
+
+    // Filter by P2P only
+    const p2pOnly = await svc.getPayload({
+      window: '7d',
+      chatId: P2P_CHAT_FILTER_VALUE,
+      nowMs,
+    })
+    expect(p2pOnly.product.tokens.total).toBe(1200)
+    expect(p2pOnly.product.models[0]?.model).toBe('claude-sonnet')
+
+    store.close()
+  })
+
+  it('captures live session/event tokens and backfills historical persisted sessions without double-counting', async () => {
+    const dataDir = makeTempDir('lark-obs-live-')
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.now()
+
+    store.upsertBot({
+      id: 'bot-live',
+      name: 'Live Bot',
+      larkAppId: 'cli_live',
+      larkAppSecret: 'sec_live',
+      defaultWorkingDir: '/Users/demo/live',
+      agentPreset: 'codex',
+      model: 'gpt-5.4',
+    })
+    store.upsertBinding({
+      routeKey: 'bot-live:oc_room:main',
+      sessionId: 'sess-live-1',
+      botId: 'bot-live',
+      larkAppId: 'cli_live',
+      chatType: 'group',
+      chatId: 'oc_room',
+      chatName: 'Live Room',
+      workspaceName: 'live',
+      agentPreset: 'codex',
+      model: 'gpt-5.4',
+      workingDir: '/Users/demo/live',
+      trigger: 'mention',
+      createdAtMs: nowMs - 60_000,
+      lastActivityMs: nowMs - 10_000,
+    })
+    store.upsertManagedSession({
+      sessionId: 'sess-hist-1',
+      botId: 'bot-live',
+      chatId: 'oc_room',
+      trigger: 'mention',
+      createdAtMs: nowMs - 3_600_000,
+      lastActivityMs: nowMs - 3_500_000,
+    })
+
+    let sessionEventListener: ((session: Session, event: SessionEvent) => void) | undefined
+    const persistedEvents: Record<string, SessionEvent[]> = {
+      'sess-hist-1': [
+        {
+          type: 'request/header',
+          seq: 1 as never,
+          time: nowMs - 3_550_000,
+          data: { header: { config: { provider: 'deepseek', model: 'deepseek-reasoner' } } },
+        } as unknown as SessionEvent,
+        {
+          type: 'assistant/message',
+          seq: 2 as never,
+          time: nowMs - 3_540_000,
+          data: {
+            turn: 1,
+            step: 1,
+            message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', input: {} }] },
+            stream: [],
+            usage: {
+              inputTokens: 800,
+              outputTokens: 300,
+              cacheReadTokens: 2200,
+              reasoningTokens: 150,
+            },
+          },
+        } as unknown as SessionEvent,
+        {
+          type: 'tool/result',
+          seq: 3 as never,
+          time: nowMs - 3_530_000,
+          data: { isError: true, name: 'bash' },
+        } as unknown as SessionEvent,
+      ],
+      'sess-live-1': [
+        {
+          type: 'assistant/message',
+          seq: 5 as never,
+          time: nowMs - 5_000,
+          data: {
+            turn: 1,
+            step: 1,
+            message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+            stream: [],
+            usage: { inputTokens: 500, outputTokens: 100, cacheReadTokens: 1000 },
+          },
+        } as unknown as SessionEvent,
+      ],
+    }
+
+    const fakePersistence = {
+      open: async (id: string) => ({
+        read: async (offset = 0, len = 300) => ({
+          events: (persistedEvents[id] ?? []).slice(offset, offset + len),
+        }),
+        close: async () => {},
+      }),
+    }
+
+    const fakeCtx = {
+      on: (name: string, fn: (session: Session, event: SessionEvent) => void) => {
+        if (name === 'session/event') sessionEventListener = fn
+        return () => {
+          sessionEventListener = undefined
+        }
+      },
+      get: (name: string) => (name === 'sessionPersistence' ? fakePersistence : undefined),
+    } as unknown as Context
+
+    const svc = new ObservabilityService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 60_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        drained: true,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        totalInFlight: 0,
+        persistedPendingTurns: 0,
+        pid: process.pid,
+        startedAtMs: nowMs - 60_000,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 0,
+    })
+
+    const dispose = svc.install()
+
+    // Live events on sess-live-1
+    const liveSession = { id: 'sess-live-1' } as unknown as Session
+    sessionEventListener?.(liveSession, {
+      type: 'request/header',
+      seq: 4 as never,
+      time: nowMs - 6_000,
+      data: { header: { config: { provider: 'openai', model: 'gpt-5.4' } } },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, persistedEvents['sess-live-1']![0]!)
+
+    // Triage recorded directly with usage
+    svc.recordTriageEvaluation({
+      botId: 'bot-live',
+      chatId: 'oc_room',
+      triageSessionId: 'triage-1',
+      action: 'quick_reply',
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      durationMs: 420,
+      usage: { inputTokens: 200, outputTokens: 50, cacheReadTokens: 100 },
+      timestampMs: nowMs - 4_000,
+    })
+
+    // Run backfill twice: must pick up sess-hist-1 once and NOT double-count sess-live-1
+    await svc.triggerBackfill()
+    await svc.triggerBackfill()
+
+    const payload = await svc.getPayload({ window: '24h', nowMs })
+    // hist (3300) + live (1600) + triage (350) = 5250
+    expect(payload.product.tokens.total).toBe(5250)
+    expect(payload.product.traffic.toolCalls).toBe(1)
+    expect(payload.product.traffic.toolErrors).toBe(1)
+    expect(payload.product.triage.total).toBe(1)
+    expect(payload.product.triage.quickReply).toBe(1)
+    expect(payload.product.triage.deflectRate).toBe(100)
+    expect(payload.backfill.completed).toBe(true)
+
+    // Verify HTTP API routing, API timing capture, DB perf telemetry, and fail-closed checkpoint auth
+    const fakeManager = {
+      store,
+      getObservability: (opts: Record<string, unknown>) => svc.getPayload(opts),
+      recordApiTiming: (route: string, ms: number) => svc.recordApiTiming(route, ms),
+    }
+
+    // Default window is 24h when omitted
+    const defaultWindowRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
+      method: 'GET',
+      path: '/api/lark-bridge/observability',
+      isCliAuthenticated: false,
+      principalKind: 'owner',
+    })
+    expect(defaultWindowRes.status).toBe(200)
+    expect((defaultWindowRes.payload as { window: string }).window).toBe('24h')
+
+    const obsRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
+      method: 'GET',
+      path: '/api/lark-bridge/observability?window=24h',
+      isCliAuthenticated: false,
+      principalKind: 'owner',
+    })
+    expect(obsRes.status).toBe(200)
+    const obsPayload = obsRes.payload as {
+      product: { tokens: { total: number } }
+      technical: {
+        database: {
+          totalQueries: number
+          sampleCount: number
+          p50Ms: number
+          p95Ms: number
+          slowQueries: Array<{ fingerprint: string; count: number }>
+          apiRoutes: Array<{ route: string; count: number }>
+        }
+      }
+    }
+    expect(obsPayload.product.tokens.total).toBe(5250)
+    expect(obsPayload.technical.database.totalQueries).toBeGreaterThan(0)
+    expect(obsPayload.technical.database.sampleCount).toBeGreaterThan(0)
+    expect(obsPayload.technical.database.slowQueries.length).toBeGreaterThan(0)
+    expect(
+      obsPayload.technical.database.apiRoutes.some((r) => r.route === 'GET /observability'),
+    ).toBe(true)
+
+    // Verify O(1) session ownership lookups & cached integrity check
+    expect(store.hasDreamSession('sess-live-1')).toBe(false)
+    expect(store.getBindingBySessionId('sess-live-1')?.botId).toBe('bot-live')
+    expect(store.findReminderOriginBySessionId('sess-live-1')).toBeUndefined()
+    const check1 = store.runIntegrityCheck()
+    const check2 = store.runIntegrityCheck()
+    expect(check1.ok).toBe(true)
+    expect(check2.ok).toBe(true)
+
+    const cliCheckpointRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
+      method: 'POST',
+      path: '/api/lark-bridge/observability/checkpoint',
+      isCliAuthenticated: true,
+      principalKind: 'owner',
+    })
+    expect(cliCheckpointRes.status).toBe(403)
+
+    const ownerCheckpointRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
+      method: 'POST',
+      path: '/api/lark-bridge/observability/checkpoint',
+      isCliAuthenticated: false,
+      principalKind: 'owner',
+    })
+    expect(ownerCheckpointRes.status).toBe(200)
+    expect((ownerCheckpointRes.payload as { ok: boolean }).ok).toBe(true)
+
+    dispose()
+    store.close()
+  })
+
+  it('captures concrete external-agent model from message.source/model.selection, repairs historical empty models, and never fabricates "<agent> (default)"', async () => {
+    const dataDir = makeTempDir('lark-obs-model-repair-')
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.now()
+
+    store.upsertBot({
+      id: 'bot-ext',
+      name: 'Ext Bot',
+      larkAppId: 'cli_ext',
+      larkAppSecret: 'sec_ext',
+      defaultWorkingDir: '/Users/demo/ext',
+      agentPreset: 'agy',
+    })
+    store.upsertGroup({
+      botId: 'bot-ext',
+      chatId: 'oc_alert',
+      chatName: 'Alert Room',
+      enabled: true,
+    })
+
+    // Simulate a reminder session with no explicit binding.model (only managed_sessions)
+    store.upsertManagedSession({
+      sessionId: 'sess-rem-live',
+      botId: 'bot-ext',
+      chatId: 'oc_alert',
+      trigger: 'reminder',
+      createdAtMs: nowMs - 30_000,
+      lastActivityMs: nowMs - 10_000,
+    })
+
+    // Pre-seed legacy rows: one reminder session with empty model & provider + high watermark,
+    // and one legacy row of same model with empty provider to verify model deduplication.
+    store.recordUsageEvent({
+      id: 'step:sess-rem-old:8',
+      timestampMs: nowMs - 120_000,
+      recordKind: 'llm_step',
+      botId: 'bot-ext',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-rem-old',
+      trigger: 'reminder',
+      agentPreset: 'codex',
+      provider: '',
+      model: '',
+      outcome: 'completed',
+      inputTokens: 1200,
+      cacheReadTokens: 800,
+      outputTokens: 100,
+    })
+    store.observabilityRepo.setSessionWatermark('sess-rem-old', 99, nowMs - 120_000)
+
+    store.recordUsageEvent({
+      id: 'step:sess-legacy-merge:3',
+      timestampMs: nowMs - 110_000,
+      recordKind: 'llm_step',
+      botId: 'bot-ext',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-legacy-merge',
+      trigger: 'mention',
+      agentPreset: 'codex',
+      provider: '',
+      model: 'gpt-6.1-sol',
+      outcome: 'completed',
+      inputTokens: 500,
+      cacheReadTokens: 500,
+      outputTokens: 50,
+    })
+    store.observabilityRepo.setSessionWatermark('sess-legacy-merge', 99, nowMs - 110_000)
+
+    // Tool-error marker row with 0 tokens should not pollute model or agent breakdown
+    store.recordUsageEvent({
+      id: 'toolerr:sess-rem-old:9',
+      timestampMs: nowMs - 119_000,
+      recordKind: 'llm_step',
+      botId: 'bot-ext',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-rem-old',
+      trigger: 'reminder',
+      agentPreset: 'codex',
+      provider: '',
+      model: '',
+      outcome: 'completed',
+      errorCode: 'tool_error',
+      toolErrors: 1,
+    })
+
+    // Orphaned session whose log no longer exists and has empty model must NEVER become "agy (default)"
+    store.recordUsageEvent({
+      id: 'step:sess-deleted:1',
+      timestampMs: nowMs - 100_000,
+      recordKind: 'llm_step',
+      botId: 'bot-ext',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-deleted',
+      trigger: 'mention',
+      agentPreset: 'agy',
+      provider: '',
+      model: '',
+      outcome: 'completed',
+      inputTokens: 100,
+      outputTokens: 20,
+    })
+
+    const persistedSessions: Record<
+      string,
+      { header?: { agentPreset?: string }; events: SessionEvent[] }
+    > = {
+      'sess-rem-old': {
+        header: { agentPreset: 'codex' },
+        events: [
+          {
+            type: 'model/selection',
+            seq: 5 as never,
+            time: nowMs - 125_000,
+            data: { provider: 'codex-cli', model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' },
+          } as unknown as SessionEvent,
+          {
+            type: 'assistant/message',
+            seq: 8 as never,
+            time: nowMs - 120_000,
+            data: {
+              message: {
+                role: 'assistant',
+                content: [{ type: 'text', text: 'done' }],
+                source: { kind: 'model', provider: 'codex-cli', model: 'gpt-6.1-sol' },
+              },
+              usage: { inputTokens: 1200, cacheReadTokens: 800, outputTokens: 100 },
+            },
+          } as unknown as SessionEvent,
+        ],
+      },
+    }
+
+    let sessionEventListener: ((session: Session, event: SessionEvent) => void) | undefined
+    const fakePersistence = {
+      open: async (id: string) => {
+        const entry = persistedSessions[id]
+        if (!entry) throw new Error('ENOENT')
+        return {
+          header: entry.header ?? {},
+          read: async (offset = 0, len = 300) => ({
+            events: entry.events.slice(offset, offset + len),
+          }),
+          close: async () => {},
+        }
+      },
+    }
+
+    const fakeCtx = {
+      on: (name: string, fn: (session: Session, event: SessionEvent) => void) => {
+        if (name === 'session/event') sessionEventListener = fn
+        return () => {
+          sessionEventListener = undefined
+        }
+      },
+      get: (name: string) => (name === 'sessionPersistence' ? fakePersistence : undefined),
+    } as unknown as Context
+
+    const svc = new ObservabilityService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 60_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        drained: true,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        totalInFlight: 0,
+        persistedPendingTurns: 0,
+        pid: process.pid,
+        startedAtMs: nowMs - 60_000,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 0,
+    })
+
+    const dispose = svc.install()
+
+    // Live external-agent session emitting model/selection + assistant/message.source (no request/header!)
+    const liveSession = {
+      id: 'sess-rem-live',
+      header: { agentPreset: 'agy' },
+    } as unknown as Session
+    sessionEventListener?.(liveSession, {
+      type: 'model/selection',
+      seq: 3 as never,
+      time: nowMs - 20_000,
+      data: { provider: 'agy-cli', model: 'gemini-4-carbon' },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'assistant/message',
+      seq: 4 as never,
+      time: nowMs - 15_000,
+      data: {
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'checked' }],
+          source: { kind: 'model', provider: 'agy-cli', model: 'gemini-4-carbon' },
+        },
+        usage: { inputTokens: 2000, cacheReadTokens: 3000, outputTokens: 200 },
+      },
+    } as unknown as SessionEvent)
+
+    // Triage evaluation for Agent dimension check
+    svc.recordTriageEvaluation({
+      botId: 'bot-ext',
+      chatId: 'oc_alert',
+      triageSessionId: 'triage-ext-1',
+      action: 'silent',
+      provider: 'native-prov',
+      model: 'deepseek-v4.1-flash',
+      durationMs: 220,
+      usage: { inputTokens: 300, outputTokens: 20 },
+      timestampMs: nowMs - 5_000,
+    })
+
+    await svc.triggerBackfill()
+
+    const payload = await svc.getPayload({ window: '24h', nowMs })
+    // Never fabricate "<agent> (default)"
+    expect(payload.product.models.some((m) => m.model.includes('(default)'))).toBe(false)
+
+    // Repaired sess-rem-old (2100) merged with sess-legacy-merge (1050) under single gpt-6.1-sol row = 3150
+    const sol = payload.product.models.find((m) => m.model === 'gpt-6.1-sol')
+    expect(sol).toBeDefined()
+    expect(sol?.totalTokens).toBe(3150)
+    expect(sol?.steps).toBe(2)
+    expect(sol?.agents).toEqual(['codex'])
+
+    // Live reminder captured exact gemini-4-carbon from message.source
+    const carbon = payload.product.models.find((m) => m.model === 'gemini-4-carbon')
+    expect(carbon).toBeDefined()
+    expect(carbon?.totalTokens).toBe(5200)
+    expect(carbon?.provider).toBe('agy-cli')
+    expect(carbon?.agents).toEqual(['agy'])
+
+    // Orphaned empty model stays empty string (never "agy (default)")
+    const unattributed = payload.product.models.find((m) => m.model === '')
+    expect(unattributed?.totalTokens).toBe(120)
+
+    // Agent dimension aggregates cleanly across agy, codex, and triage
+    const agyAgent = payload.product.agents.find((a) => a.agentKey === 'agy')
+    const codexAgent = payload.product.agents.find((a) => a.agentKey === 'codex')
+    const triageAgent = payload.product.agents.find((a) => a.agentKey === '__triage__')
+    expect(agyAgent?.totalTokens).toBe(5320)
+    expect(agyAgent?.models.map((m) => m.model)).toEqual(['gemini-4-carbon'])
+    expect(codexAgent?.totalTokens).toBe(3150)
+    expect(codexAgent?.steps).toBe(2)
+    expect(codexAgent?.models.map((m) => m.model)).toEqual(['gpt-6.1-sol'])
+    expect(triageAgent?.kind).toBe('triage')
+    expect(triageAgent?.totalTokens).toBe(320)
+    expect(triageAgent?.models.map((m) => m.model)).toEqual(['deepseek-v4.1-flash'])
+
+    dispose()
+    store.close()
+  })
+
+  it('tracks per-turn sender attribution across multi-sender sessions, merges cross-bot identities safely, repairs historical data, and filters consistently by senderId', async () => {
+    const dataDir = makeTempDir('lark-obs-sender-')
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.now()
+
+    store.upsertBot({
+      id: 'bot-a',
+      name: 'Bot Alpha',
+      larkAppId: 'cli_a',
+      larkAppSecret: 'sec_a',
+      defaultWorkingDir: '/Users/demo/a',
+      agentPreset: 'codex',
+      allowedUserProfiles: [
+        {
+          openId: 'ou_alex_a',
+          name: 'Alex Chen',
+          avatarUrl: 'https://cdn.example.com/alex.png',
+        },
+      ],
+    })
+    store.upsertBot({
+      id: 'bot-b',
+      name: 'Bot Beta',
+      larkAppId: 'cli_b',
+      larkAppSecret: 'sec_b',
+      defaultWorkingDir: '/Users/demo/b',
+      agentPreset: 'agy',
+    })
+    store.upsertGroup({
+      botId: 'bot-a',
+      chatId: 'oc_dev',
+      chatName: 'Dev Group',
+      enabled: true,
+    })
+
+    // Seed managed sessions so scoped session counts can be verified under senderId filter
+    store.upsertManagedSession({
+      sessionId: 'sess-shared-live',
+      botId: 'bot-a',
+      chatId: 'oc_dev',
+      trigger: 'mention',
+      createdAtMs: nowMs - 20_000,
+      lastActivityMs: nowMs - 5_000,
+    })
+    store.upsertManagedSession({
+      sessionId: 'sess-hist-b',
+      botId: 'bot-b',
+      chatId: 'oc_dev',
+      trigger: 'mention',
+      createdAtMs: nowMs - 120_000,
+      lastActivityMs: nowMs - 100_000,
+    })
+    store.upsertManagedSession({
+      sessionId: 'sess-sam-only',
+      botId: 'bot-a',
+      chatId: 'oc_dev',
+      trigger: 'mention',
+      createdAtMs: nowMs - 60_000,
+      lastActivityMs: nowMs - 50_000,
+    })
+
+    // Seed pre-migration historical rows without sender info (high watermark already set)
+    store.recordUsageEvent({
+      id: 'step:sess-hist-b:4',
+      timestampMs: nowMs - 110_000,
+      recordKind: 'llm_step',
+      botId: 'bot-b',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'sess-hist-b',
+      trigger: 'mention',
+      agentPreset: 'agy',
+      model: 'gemini-4-neon',
+      outcome: 'completed',
+      inputTokens: 1000,
+      cacheReadTokens: 1000,
+      outputTokens: 500,
+    })
+    store.recordMetric({
+      botId: 'bot-b',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      trigger: 'mention',
+      kind: 'inbound',
+      now: nowMs - 115_500,
+    })
+    store.recordMetric({
+      botId: 'bot-b',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'sess-hist-b',
+      trigger: 'mention',
+      kind: 'replied',
+      latencyMs: 1800,
+      now: nowMs - 108_000,
+    })
+    store.observabilityRepo.setSessionWatermark('sess-hist-b', 10, nowMs - 105_000)
+
+    // Pre-migration historical triage row with senderName only (no sender_id)
+    store.upsertTriageSession({
+      sessionId: 'triage-hist-alex',
+      botId: 'bot-a',
+      botName: 'Bot Alpha',
+      chatId: 'oc_dev',
+      chatName: 'Dev Group',
+      workspaceName: 'a',
+      workingDir: '/Users/demo/a',
+      routeKey: 'bot-a:oc_dev:m1',
+      trigger: 'listener',
+      senderName: 'Alex Chen',
+      action: 'quick_reply',
+      reason: 'simple',
+      model: 'deepseek-chat',
+      durationMs: 320,
+      createdAtMs: nowMs - 95_000,
+      lastActivityMs: nowMs - 94_000,
+    })
+    store.recordUsageEvent({
+      id: 'triage:triage-hist-alex',
+      timestampMs: nowMs - 95_000,
+      recordKind: 'triage',
+      botId: 'bot-a',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'triage-hist-alex',
+      trigger: 'triage',
+      model: 'deepseek-chat',
+      outcome: 'quick_reply',
+      latencyMs: 320,
+      inputTokens: 200,
+      outputTokens: 50,
+    })
+
+    // Same-bot homonym collision: two distinct open_ids named "林晓" on bot-a must NEVER merge
+    store.recordUsageEvent({
+      id: 'step:sess-hom-1:1',
+      timestampMs: nowMs - 80_000,
+      recordKind: 'llm_step',
+      botId: 'bot-a',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'sess-hom-1',
+      senderId: 'ou_lin_1',
+      senderName: '林晓',
+      senderType: 'user',
+      trigger: 'mention',
+      agentPreset: 'codex',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 600,
+      outputTokens: 100,
+    })
+    store.recordUsageEvent({
+      id: 'step:sess-hom-2:1',
+      timestampMs: nowMs - 75_000,
+      recordKind: 'llm_step',
+      botId: 'bot-a',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'sess-hom-2',
+      senderId: 'ou_lin_2',
+      senderName: '林晓',
+      senderType: 'user',
+      trigger: 'mention',
+      agentPreset: 'codex',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 300,
+      outputTokens: 50,
+    })
+
+    // System scheduled event with no sender must stay excluded from senderRanking
+    store.recordUsageEvent({
+      id: 'step:sess-sched:1',
+      timestampMs: nowMs - 70_000,
+      recordKind: 'llm_step',
+      botId: 'bot-a',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'sess-sched',
+      trigger: 'schedule',
+      agentPreset: 'codex',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 4000,
+      outputTokens: 500,
+    })
+
+    const persistedSessions: Record<string, SessionEvent[]> = {
+      'sess-hist-b': [
+        {
+          type: 'turn/start',
+          seq: 1 as never,
+          time: nowMs - 115_000,
+          data: { turn: 1 },
+        } as unknown as SessionEvent,
+        {
+          type: 'user/message',
+          seq: 2 as never,
+          time: nowMs - 114_000,
+          data: {
+            content: [
+              {
+                type: 'text',
+                text: '<system_reminder>\n<lark_context bot_id="bot-b" chat_id="oc_dev" sender_open_id="ou_alex_b" sender_name="Alex Chen" sender_type="user" />\n</system_reminder>\n\n<user_message>\nhi\n</user_message>',
+              },
+            ],
+          },
+        } as unknown as SessionEvent,
+        {
+          type: 'assistant/message',
+          seq: 4 as never,
+          time: nowMs - 110_000,
+          data: {
+            turn: 1,
+            message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+            usage: { inputTokens: 1000, cacheReadTokens: 1000, outputTokens: 500 },
+          },
+        } as unknown as SessionEvent,
+      ],
+    }
+
+    let sessionEventListener: ((session: Session, event: SessionEvent) => void) | undefined
+    const fakePersistence = {
+      open: async (id: string) => {
+        const events = persistedSessions[id]
+        if (!events) throw new Error('ENOENT')
+        return {
+          header: {},
+          read: async (offset = 0, len = 300) => ({
+            events: events.slice(offset, offset + len),
+          }),
+          close: async () => {},
+        }
+      },
+    }
+
+    const fakeCtx = {
+      on: (name: string, fn: (session: Session, event: SessionEvent) => void) => {
+        if (name === 'session/event') sessionEventListener = fn
+        return () => {
+          sessionEventListener = undefined
+        }
+      },
+      get: (name: string) => (name === 'sessionPersistence' ? fakePersistence : undefined),
+    } as unknown as Context
+
+    const svc = new ObservabilityService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 120_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        drained: true,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        totalInFlight: 0,
+        persistedPendingTurns: 0,
+        pid: process.pid,
+        startedAtMs: nowMs - 120_000,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 1,
+    })
+
+    const dispose = svc.install()
+
+    // Live shared thread session: Turn 1 Alex (with union_id), Turn 2 Sam, Turn 3 schedule reuse (no sender!)
+    const liveSession = {
+      id: 'sess-shared-live',
+      header: { agentPreset: 'codex' },
+    } as unknown as Session
+    sessionEventListener?.(liveSession, {
+      type: 'turn/start',
+      seq: 1 as never,
+      time: nowMs - 18_000,
+      data: { turn: 1 },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'user/message',
+      seq: 2 as never,
+      time: nowMs - 17_000,
+      data: {
+        content: [
+          {
+            type: 'text',
+            text: '<lark_context bot_id="bot-a" sender_open_id="ou_alex_a" sender_union_id="on_alex_union" sender_name="Alex Chen" sender_type="user" />',
+          },
+        ],
+      },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'assistant/message',
+      seq: 3 as never,
+      time: nowMs - 16_000,
+      data: {
+        turn: 1,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          source: { provider: 'openai', model: 'gpt-5.4' },
+        },
+        usage: { inputTokens: 1000, cacheReadTokens: 1500, outputTokens: 500 },
+      },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'turn/start',
+      seq: 4 as never,
+      time: nowMs - 12_000,
+      data: { turn: 2 },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'user/message',
+      seq: 5 as never,
+      time: nowMs - 11_000,
+      data: {
+        content: [
+          {
+            type: 'text',
+            text: '<lark_context bot_id="bot-a" sender_open_id="ou_sam_a" sender_name="Sam Lin" sender_type="user" />',
+          },
+        ],
+      },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'assistant/message',
+      seq: 6 as never,
+      time: nowMs - 10_000,
+      data: {
+        turn: 2,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'sam reply' }],
+          source: { provider: 'openai', model: 'gpt-5.4' },
+        },
+        usage: { inputTokens: 2000, cacheReadTokens: 2500, outputTokens: 500 },
+      },
+    } as unknown as SessionEvent)
+    // Turn 3: scheduled prompt reused the same session -> MUST clear sender (never attribute to Sam!)
+    sessionEventListener?.(liveSession, {
+      type: 'turn/start',
+      seq: 7 as never,
+      time: nowMs - 8_000,
+      data: { turn: 3 },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'user/message',
+      seq: 8 as never,
+      time: nowMs - 7_000,
+      data: {
+        content: [{ type: 'text', text: '<schedule schedule_id="sch-1" title="Daily Check" />' }],
+      },
+    } as unknown as SessionEvent)
+    sessionEventListener?.(liveSession, {
+      type: 'assistant/message',
+      seq: 9 as never,
+      time: nowMs - 6_000,
+      data: {
+        turn: 3,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'scheduled done' }],
+          source: { provider: 'openai', model: 'gpt-5.4' },
+        },
+        usage: { inputTokens: 1800, outputTokens: 200 },
+      },
+    } as unknown as SessionEvent)
+
+    await svc.triggerBackfill()
+
+    const fullPayload = await svc.getPayload({ window: '24h', nowMs })
+
+    // Alex Chen merged across bot-a live (3000) + bot-b historical (2500) + triage (250) = 5750
+    const alexRow = fullPayload.product.senderRanking.find((s) => s.senderName === 'Alex Chen')
+    expect(alexRow).toBeDefined()
+    expect(alexRow?.senderId).toBe('on_alex_union')
+    expect(alexRow?.totalTokens).toBe(5750)
+    expect(alexRow?.inbound).toBe(1) // repaired from legacy sessionless inbound row via timestamp match
+    expect(alexRow?.replied).toBe(1) // repaired from sess-hist-b turn metric
+    expect(alexRow?.avatarUrl).toBe('https://cdn.example.com/alex.png')
+    expect(alexRow?.topBots?.map((b) => b.botId)).toEqual(['bot-a', 'bot-b'])
+
+    // Sam Lin strictly gets Turn 2 only (5000), NOT Turn 3 schedule (2000)
+    const samRow = fullPayload.product.senderRanking.find((s) => s.senderName === 'Sam Lin')
+    expect(samRow).toBeDefined()
+    expect(samRow?.totalTokens).toBe(5000)
+
+    // Homonym collision: two distinct "林晓" entries preserved separately
+    const homonymRows = fullPayload.product.senderRanking.filter((s) => s.senderName === '林晓')
+    expect(homonymRows).toHaveLength(2)
+    expect(homonymRows.map((r) => r.totalTokens).sort((a, b) => b - a)).toEqual([700, 350])
+
+    // Total ranked senders = 4 (Alex, Sam, 林晓 #1, 林晓 #2); scheduled turns excluded
+    expect(fullPayload.product.senderRanking).toHaveLength(4)
+    expect(fullPayload.filters.senders).toHaveLength(4)
+
+    // HTTP endpoint with ?senderId=on_alex_union must match Alex's totals & keep full sender filter list
+    const fakeManager = {
+      store,
+      getObservability: (opts: Record<string, unknown>) => svc.getPayload(opts),
+      recordApiTiming: () => {},
+    }
+    const filteredRes = await dispatchLarkApiRequest(fakeCtx, fakeManager as never, {
+      method: 'GET',
+      path: `/api/lark-bridge/observability?window=24h&senderId=${encodeURIComponent('on_alex_union')}`,
+      isCliAuthenticated: false,
+      principalKind: 'owner',
+    })
+    expect(filteredRes.status).toBe(200)
+    const filteredPayload = filteredRes.payload as typeof fullPayload
+    expect(filteredPayload.filters.senderId).toBe('on_alex_union')
+    expect(filteredPayload.filters.senders).toHaveLength(4)
+    expect(filteredPayload.product.tokens.total).toBe(5750)
+    expect(filteredPayload.product.triage.total).toBe(1)
+    // Only Alex's 2 managed sessions (sess-shared-live + sess-hist-b), NOT sess-sam-only
+    expect(filteredPayload.product.sessions.createdInWindow).toBe(2)
+
+    dispose()
+    store.close()
+  })
+
+  it('auto-hydrates unnamed bot and 41050-restricted user display names from group member directory and avoids redundant syncs', async () => {
+    const dataDir = makeTempDir('lark-obs-bot-names-')
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.now()
+
+    store.upsertBot({
+      id: 'bot-monitor',
+      name: 'Monitor Assistant',
+      larkAppId: 'cli_monitor',
+      larkAppSecret: 'sec_monitor',
+      defaultWorkingDir: '/Users/demo/monitor',
+      agentPreset: 'codex',
+    })
+    store.upsertGroup({
+      botId: 'bot-monitor',
+      chatId: 'oc_alert',
+      chatName: 'Alert Group',
+      enabled: true,
+    })
+
+    // Seed historical unnamed bot senders (open_id only + union_id mapped via profile) and a 41050 human
+    store.upsertSenderProfile({
+      botId: 'bot-monitor',
+      openId: 'ou_pipeline_bot',
+      unionId: 'on_pipeline_bot',
+      senderType: 'bot',
+      updatedAtMs: nowMs - 60_000,
+    })
+    store.recordUsageEvent({
+      id: 'step:alert-1:1',
+      timestampMs: nowMs - 50_000,
+      recordKind: 'llm_step',
+      botId: 'bot-monitor',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-alert-1',
+      senderId: 'ou_alert_bot',
+      senderType: 'bot',
+      trigger: 'listener',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 1000,
+      outputTokens: 200,
+    })
+    store.recordUsageEvent({
+      id: 'step:pipe-old:1',
+      timestampMs: nowMs - 40_000,
+      recordKind: 'llm_step',
+      botId: 'bot-monitor',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-pipe-1',
+      senderId: 'ou_pipeline_bot',
+      senderType: 'bot',
+      trigger: 'listener',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 500,
+      outputTokens: 100,
+    })
+    store.recordUsageEvent({
+      id: 'step:pipe-new:1',
+      timestampMs: nowMs - 30_000,
+      recordKind: 'llm_step',
+      botId: 'bot-monitor',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-pipe-2',
+      senderId: 'on_pipeline_bot',
+      senderType: 'bot',
+      trigger: 'listener',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 400,
+      outputTokens: 100,
+    })
+    store.recordUsageEvent({
+      id: 'step:human-41050:1',
+      timestampMs: nowMs - 20_000,
+      recordKind: 'llm_step',
+      botId: 'bot-monitor',
+      chatId: 'oc_alert',
+      chatType: 'group',
+      sessionId: 'sess-human-1',
+      senderId: 'ou_colleague_41050',
+      senderType: 'user',
+      trigger: 'mention',
+      model: 'gpt-5.4',
+      outcome: 'completed',
+      inputTokens: 300,
+      outputTokens: 50,
+    })
+
+    // Before sync, listChatsWithUnnamedSenders detects oc_alert
+    expect(store.observabilityRepo.listChatsWithUnnamedSenders(10)).toEqual([
+      { botId: 'bot-monitor', chatId: 'oc_alert' },
+    ])
+
+    const syncCalls: Array<{ botId: string; chatId: string }> = []
+    const svc = new ObservabilityService({
+      ctx: {} as unknown as Context,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 60_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      syncGroupMemberProfiles: async (botId, chatId) => {
+        syncCalls.push({ botId, chatId })
+        return store.upsertSenderProfilesBatch([
+          {
+            botId,
+            openId: 'ou_alert_bot',
+            name: 'Alert Bot',
+            avatarUrl: 'https://cdn.example.com/alert.png',
+            senderType: 'bot',
+          },
+          {
+            botId,
+            openId: 'ou_pipeline_bot',
+            name: 'Pipeline Bot',
+            senderType: 'bot',
+          },
+          {
+            botId,
+            openId: 'ou_colleague_41050',
+            name: '林晓',
+          },
+        ])
+      },
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        persistedPendingTurns: 0,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 0,
+    })
+
+    const firstPayload = await svc.getPayload({ window: '24h', nowMs })
+    expect(syncCalls).toEqual([{ botId: 'bot-monitor', chatId: 'oc_alert' }])
+
+    // Both filter dropdown options and sender ranking resolve readable bot & colleague names
+    expect(
+      firstPayload.filters.senders.map((s) => ({
+        senderId: s.senderId,
+        senderName: s.senderName,
+        senderType: s.senderType,
+      })),
+    ).toEqual([
+      { senderId: 'name:alert bot', senderName: 'Alert Bot', senderType: 'bot' },
+      { senderId: 'on_pipeline_bot', senderName: 'Pipeline Bot', senderType: 'bot' },
+      { senderId: 'name:林晓', senderName: '林晓', senderType: 'user' },
+    ])
+
+    const alertRow = firstPayload.product.senderRanking.find((r) => r.senderName === 'Alert Bot')
+    expect(alertRow?.senderType).toBe('bot')
+    expect(alertRow?.avatarUrl).toBe('https://cdn.example.com/alert.png')
+    expect(alertRow?.totalTokens).toBe(1200)
+
+    const pipeRow = firstPayload.product.senderRanking.find((r) => r.senderName === 'Pipeline Bot')
+    expect(pipeRow?.senderId).toBe('on_pipeline_bot')
+    expect(pipeRow?.senderType).toBe('bot')
+    expect(pipeRow?.totalTokens).toBe(1100) // merged ou_pipeline_bot (600) + on_pipeline_bot (500)
+
+    const humanRow = firstPayload.product.senderRanking.find((r) => r.senderName === '林晓')
+    expect(humanRow?.senderType).toBe('user')
+    expect(humanRow?.totalTokens).toBe(350)
+
+    // Second query must NOT re-trigger group sync because all senders now have readable names
+    await svc.getPayload({ window: '24h', nowMs: nowMs + 10_000 })
+    expect(syncCalls).toHaveLength(1)
+    expect(store.observabilityRepo.listChatsWithUnnamedSenders(10)).toEqual([])
+
+    store.close()
+  })
+
+  it('deduplicates BotConnectionPool group member sync, preserves user type on non-app members, and resolves bot/41050 sender names in InboundPipeline', async () => {
+    const dataDir = makeTempDir('lark-pool-member-sync-')
+    const store = new LarkBridgeStore(dataDir)
+    const bot = store.upsertBot({
+      id: 'bot-a',
+      name: 'Bot Alpha',
+      larkAppId: 'cli_a',
+      larkAppSecret: 'sec_a',
+      defaultWorkingDir: '/Users/demo/a',
+      agentPreset: 'codex',
+    })
+
+    const fakeMembers: LarkChatMember[] = [
+      {
+        openId: 'ou_alert_bot',
+        name: 'Alert Bot',
+        memberType: 'bot',
+        larkAppId: 'cli_alert',
+        avatarUrl: 'https://cdn.example.com/alert.png',
+      },
+      {
+        // Member flagged without larkAppId must NOT force-flip a human user event into 'bot'
+        openId: 'ou_human_agent_flag',
+        name: '陈明',
+        memberType: 'bot',
+      },
+      {
+        openId: 'ou_colleague_41050',
+        name: '林晓',
+        memberType: 'user',
+      },
+    ]
+
+    let releaseList!: () => void
+    const listChatMembersAndBots = vi.fn(
+      () =>
+        new Promise<LarkChatMember[]>((resolve) => {
+          releaseList = () => resolve(fakeMembers)
+        }),
+    )
+    const fakeTransport = {
+      state: { botOpenId: 'ou_self_bot', name: 'Bot Alpha', connected: true },
+      getCachedUserProfile: vi.fn(() => undefined),
+      resolveUserSummary: vi.fn(async () => undefined),
+      listChatMembersAndBots,
+    } as unknown as LarkBotTransport
+
+    const pool = new BotConnectionPool({
+      ctx: { logger: { info: () => {}, warn: () => {}, error: () => {} } } as unknown as Context,
+      store,
+      runtimes: {} as never,
+      workspaces: {} as never,
+      platform: { getValidUserAccessToken: async () => undefined } as never,
+      directoryEnricher: {
+        searchByQueries: async () => [],
+        resolveAppAvatar: async () => undefined,
+      } as never,
+      isDisposed: () => false,
+      onInboundMessage: async () => {},
+      onCardAction: async () => undefined,
+      onBotReady: () => {},
+    })
+    pool.transports.set(bot.id, { config: bot, transport: fakeTransport })
+
+    // Concurrent calls to ensureGroupMembersSynced share one in-flight Feishu API call
+    const p1 = pool.ensureGroupMembersSynced(bot.id, 'oc_team', { includeAvatars: false })
+    const p2 = pool.ensureGroupMembersSynced(bot.id, 'oc_team', { includeAvatars: false })
+    await Promise.resolve()
+    releaseList()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(listChatMembersAndBots).toHaveBeenCalledTimes(1)
+    expect(r1.updatedProfiles).toBe(3)
+    expect(r2.members).toHaveLength(3)
+
+    // Subsequent call within TTL reuses cache without hitting Feishu API again
+    const r3 = await pool.ensureGroupMembersSynced(bot.id, 'oc_team', { includeAvatars: false })
+    expect(listChatMembersAndBots).toHaveBeenCalledTimes(1)
+    expect(r3.updatedProfiles).toBe(0)
+
+    // Verify persisted profiles: confirmed app bot stays 'bot', non-app member stays 'user'
+    expect(store.getSenderProfile(bot.id, 'ou_alert_bot')).toMatchObject({
+      name: 'Alert Bot',
+      avatarUrl: 'https://cdn.example.com/alert.png',
+      senderType: 'bot',
+    })
+    expect(store.getSenderProfile(bot.id, 'ou_human_agent_flag')).toMatchObject({
+      name: '陈明',
+      senderType: 'user',
+    })
+    expect(store.getSenderProfile(bot.id, 'ou_colleague_41050')).toMatchObject({
+      name: '林晓',
+      senderType: 'user',
+    })
+
+    // InboundPipeline resolves both bot senders and 41050-restricted human senders via group directory
+    const pipeline = new InboundPipeline({
+      ctx: { logger: { info: () => {}, warn: () => {}, error: () => {} } } as unknown as Context,
+      store,
+      runtimes: {} as never,
+      connections: pool,
+      sessions: {} as never,
+      titleGuard: {} as never,
+      shutdownSignal: new AbortController().signal,
+      isDisposed: () => false,
+      sessionWebUrl: (sid) => `http://127.0.0.1:3880/sessions/${sid}`,
+    })
+    const resolveSenderName = (
+      pipeline as unknown as {
+        resolveSenderName: (
+          botId: string,
+          transport: LarkBotTransport,
+          msg: InboundLarkMessage,
+        ) => Promise<string | undefined>
+      }
+    ).resolveSenderName.bind(pipeline)
+
+    const botMsg: InboundLarkMessage = {
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      messageId: 'om_bot_1',
+      chatId: 'oc_team',
+      chatType: 'group',
+      msgType: 'interactive',
+      senderOpenId: 'ou_alert_bot',
+      senderUnionId: 'on_alert_bot',
+      senderType: 'bot',
+      text: 'CPU high',
+      rawContent: '{}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    }
+    const resolvedBotName = await resolveSenderName(bot.id, fakeTransport, botMsg)
+    expect(resolvedBotName).toBe('Alert Bot')
+    expect(store.getSenderProfile(bot.id, 'ou_alert_bot')?.unionId).toBe('on_alert_bot')
+
+    const user41050Msg: InboundLarkMessage = {
+      ...botMsg,
+      messageId: 'om_user_1',
+      senderOpenId: 'ou_colleague_41050',
+      senderUnionId: 'on_colleague_41050',
+      senderType: 'user',
+      text: 'hello',
+    }
+    const resolvedUserName = await resolveSenderName(bot.id, fakeTransport, user41050Msg)
+    expect(resolvedUserName).toBe('林晓')
+    expect(store.getSenderProfile(bot.id, 'ou_colleague_41050')?.unionId).toBe('on_colleague_41050')
+
+    // Error backoff: failed sync for another chat caches failure and skips immediate retry
+    const failingList = vi.fn(async () => {
+      throw new Error('feishu rate limit')
+    })
+    ;(fakeTransport as unknown as { listChatMembersAndBots: typeof failingList }).listChatMembersAndBots =
+      failingList
+    const fail1 = await pool.ensureGroupMembersSynced(bot.id, 'oc_broken', { includeAvatars: false })
+    const fail2 = await pool.ensureGroupMembersSynced(bot.id, 'oc_broken', { includeAvatars: false })
+    expect(fail1.members).toEqual([])
+    expect(fail2.members).toEqual([])
+    expect(failingList).toHaveBeenCalledTimes(1)
+
+    store.close()
+  })
+
+  it('aligns cockpit latency to 24h interactive replies, excludes proactive background jobs, and splits queueWaitMs vs execMs', async () => {
+    const dataDir = makeTempDir('lark-obs-p1-split-')
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.UTC(2026, 10, 26, 15, 30, 0)
+
+    store.upsertBot({
+      id: 'bot-fast',
+      name: 'Fast Bot',
+      larkAppId: 'cli_fast',
+      larkAppSecret: 'sec_fast',
+      defaultWorkingDir: '/Users/demo/fast',
+      agentPreset: 'codex',
+    })
+    store.upsertBot({
+      id: 'bot-heavy',
+      name: 'Heavy Bot',
+      larkAppId: 'cli_heavy',
+      larkAppSecret: 'sec_heavy',
+      defaultWorkingDir: '/Users/demo/heavy',
+      agentPreset: 'agy',
+    })
+
+    // 1. Stale 48h-old heavy turn on bot-heavy (must NOT pollute 24h cockpit KPI or bot-heavy 24h avg)
+    store.recordMetric({
+      botId: 'bot-heavy',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'sess-stale',
+      trigger: 'mention',
+      kind: 'replied',
+      latencyMs: 3_600_000, // 60 minutes, 48h ago
+      queueWaitMs: 0,
+      execMs: 3_600_000,
+      now: nowMs - 48 * 3_600_000,
+    })
+
+    // 2. Proactive background tasks in last 24h (reminder + schedule + dreaming) must NOT pollute interactive latency
+    store.recordMetric({
+      botId: 'bot-fast',
+      chatId: 'oc_ops',
+      chatType: 'group',
+      sessionId: 'sess-rem-1',
+      trigger: 'reminder',
+      kind: 'replied',
+      latencyMs: 600_000, // 10 min reminder
+      queueWaitMs: 30_000,
+      execMs: 570_000,
+      now: nowMs - 2 * 3_600_000,
+    })
+    store.recordMetric({
+      botId: 'bot-heavy',
+      chatId: 'oc_dev',
+      chatType: 'group',
+      sessionId: 'sess-sched-1',
+      trigger: 'schedule',
+      kind: 'replied',
+      latencyMs: 900_000, // 15 min schedule
+      now: nowMs - 3_600_000,
+    })
+    store.recordUsageEvent({
+      id: 'dream:sess-dream-1',
+      timestampMs: nowMs - 3_600_000,
+      recordKind: 'proactive',
+      botId: 'bot-heavy',
+      chatId: 'dream:internal',
+      chatType: 'internal',
+      sessionId: 'sess-dream-1',
+      trigger: 'dreaming',
+      outcome: 'completed',
+      latencyMs: 1_200_000, // 20 min dreaming
+    })
+
+    // Verify telemetryRepo excluded proactive latency from hourly_buckets & bot_metrics
+    const botFastMetrics = store.telemetryRepo.listBotMetricsMap().get('bot-fast')
+    expect(botFastMetrics?.latenciesMs ?? []).toEqual([])
+
+    // 3. Interactive replies in last 24h with explicit queueWaitMs vs execMs breakdown
+    store.recordMetric({
+      botId: 'bot-fast',
+      chatId: 'oc_ops',
+      chatType: 'group',
+      sessionId: 'sess-i1',
+      senderId: 'ou_u1',
+      senderName: 'Alex',
+      senderType: 'user',
+      trigger: 'mention',
+      kind: 'replied',
+      latencyMs: 4_000,
+      queueWaitMs: 0,
+      execMs: 4_000,
+      now: nowMs - 3_600_000,
+    })
+    store.recordMetric({
+      botId: 'bot-fast',
+      chatId: 'oc_ops',
+      chatType: 'group',
+      sessionId: 'sess-i2',
+      senderId: 'ou_u1',
+      senderName: 'Alex',
+      senderType: 'user',
+      trigger: 'active-thread',
+      kind: 'replied',
+      latencyMs: 26_000,
+      queueWaitMs: 12_000,
+      execMs: 14_000,
+      now: nowMs - 1_800_000,
+    })
+    store.recordMetric({
+      botId: 'bot-fast',
+      chatId: 'oc_ops',
+      chatType: 'group',
+      sessionId: 'sess-i3',
+      senderId: 'ou_u1',
+      senderName: 'Alex',
+      senderType: 'user',
+      trigger: 'triage',
+      kind: 'replied',
+      latencyMs: 3_000,
+      queueWaitMs: 0,
+      execMs: 3_000,
+      now: nowMs - 600_000,
+    })
+
+    const statuses = [
+      {
+        botId: 'bot-fast',
+        name: 'Fast Bot',
+        larkAppId: 'cli_fast',
+        enabled: true,
+        connected: true,
+        activeBindings: 1,
+      },
+      {
+        botId: 'bot-heavy',
+        name: 'Heavy Bot',
+        larkAppId: 'cli_heavy',
+        enabled: true,
+        connected: true,
+        activeBindings: 0,
+      },
+    ]
+
+    // Cockpit projection uses 24h interactive window only: [3000, 4000, 26000] -> avg 11000, p95 26000
+    const cockpit = store.buildCockpit(statuses, (sid) => `/s/${sid}`, nowMs)
+    expect(cockpit.summary.avgLatencyMs).toBe(11_000)
+    expect(cockpit.summary.p95LatencyMs).toBe(26_000)
+    expect(cockpit.summary.interactiveLatencySamples24h).toBe(3)
+    expect(cockpit.summary.queuedReplies24h).toBe(1)
+    expect(cockpit.summary.avgQueueWaitMs24h).toBe(4_000)
+    expect(cockpit.summary.avgExecMs24h).toBe(7_000)
+    expect(cockpit.summary.proactiveSamples24h).toBe(3)
+    expect(cockpit.summary.proactiveAvgLatencyMs24h).toBe(900_000)
+
+    const fastRow = cockpit.botRows.find((b) => b.botId === 'bot-fast')
+    const heavyRow = cockpit.botRows.find((b) => b.botId === 'bot-heavy')
+    expect(fastRow?.avgLatencyMs).toBe(11_000)
+    expect(heavyRow?.avgLatencyMs).toBe(0)
+
+    // Observability payload splits interactive latency vs queueWait / exec / proactive
+    const fakeCtx = { get: () => undefined } as unknown as Context
+    const svc = new ObservabilityService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 3_600_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => statuses,
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        drained: true,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        totalInFlight: 0,
+        persistedPendingTurns: 0,
+        pid: process.pid,
+        startedAtMs: nowMs - 3_600_000,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 0,
+    })
+
+    const obs = await svc.getPayload({ window: '24h', nowMs })
+    expect(obs.technical.latency.samples).toBe(3)
+    expect(obs.technical.latency.avgMs).toBe(11_000)
+    expect(obs.technical.latency.p50Ms).toBe(4_000)
+    expect(obs.technical.latency.p95Ms).toBe(26_000)
+    expect(obs.technical.latency.breakdown?.queueWait).toMatchObject({
+      samples: 3,
+      queuedCount: 1,
+      avgMs: 4_000,
+      p95Ms: 12_000,
+      maxMs: 12_000,
+    })
+    expect(obs.technical.latency.breakdown?.exec).toMatchObject({
+      samples: 3,
+      avgMs: 7_000,
+      p95Ms: 14_000,
+      maxMs: 14_000,
+    })
+    expect(obs.technical.latency.breakdown?.proactive).toMatchObject({
+      samples: 3,
+      avgMs: 900_000,
+      p95Ms: 1_200_000,
+      maxMs: 1_200_000,
+    })
+
+    // Rankings exclude proactive latency from interactive avgLatencyMs
+    const opsChat = obs.product.chatRanking.find((c) => c.chatId === 'oc_ops')
+    expect(opsChat?.avgLatencyMs).toBe(11_000)
+    const fastBotRank = obs.product.botRanking.find((b) => b.botId === 'bot-fast')
+    const heavyBotRank = obs.product.botRanking.find((b) => b.botId === 'bot-heavy')
+    expect(fastBotRank?.avgLatencyMs).toBe(11_000)
+    expect(heavyBotRank?.avgLatencyMs).toBe(0)
+
+    store.close()
+  })
+})

@@ -1,0 +1,1399 @@
+import { execFile } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
+import { promisify } from 'node:util'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LarkBridgeManager } from '../src/bridge-manager.js'
+import { OPERATOR_TOKEN_HEADER } from '../src/cli-support.js'
+import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
+import { MemoryService } from '../src/memory-service.js'
+import {
+  ScheduleNotifier,
+  type HostScheduleService,
+  type ScheduleCreateInputLike,
+  type ScheduleEditRequestLike,
+  type ScheduleEntryLike,
+} from '../src/schedule-notifier.js'
+import { LarkBridgeStore } from '../src/store.js'
+import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+
+const tempDirs: string[] = []
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'lark-schedule-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function invokeHandler(
+  handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
+  opts: { method?: string; url: string; body?: unknown; headers?: Record<string, string> },
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const rawBody = opts.body !== undefined ? JSON.stringify(opts.body) : ''
+    const req = Readable.from(rawBody ? [Buffer.from(rawBody)] : []) as unknown as IncomingMessage
+    req.method = opts.method ?? 'GET'
+    req.url = opts.url
+    req.headers = opts.headers ?? {}
+
+    let status = 200
+    let body = ''
+    const res = {
+      writeHead(code: number) {
+        status = code
+        return res
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk) body += chunk.toString()
+        resolve({ status, json: body ? JSON.parse(body) : {} })
+      },
+    } as unknown as ServerResponse
+
+    Promise.resolve(handler(req, res)).catch(reject)
+  })
+}
+
+describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/lark-bridge/schedules', () => {
+  it('injects bound group delivery context (without dumping member rosters) into scheduled prompts and delivers notifications', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'DSH-Bot',
+      larkAppId: 'cli_123',
+      larkAppSecret: 'sec',
+      defaultWorkingDir: '~',
+    })
+    store.mergeDiscoveredChats('dsh-bot', [
+      {
+        botId: 'dsh-bot',
+        botName: 'DSH-Bot',
+        larkAppId: 'cli_123',
+        chatId: 'oc_team',
+        name: '研发协作群',
+      },
+      {
+        botId: 'dsh-bot',
+        botName: 'DSH-Bot',
+        larkAppId: 'cli_123',
+        chatId: 'oc_ops',
+        name: '研发值班群',
+      },
+    ])
+    store.upsertBinding({
+      routeKey: 'cli_123:oc_team:om_root_topic',
+      botId: 'dsh-bot',
+      botName: 'DSH-Bot',
+      larkAppId: 'cli_123',
+      chatId: 'oc_team',
+      chatName: '研发协作群',
+      workspaceName: 'DSH-Bot',
+      sessionId: 'session-origin',
+      agentPreset: 'codex',
+      workingDir: '/repo',
+      trigger: 'mention',
+      createdAtMs: 1000,
+      lastActivityMs: 1000,
+    })
+
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const fn of listeners.get(event) ?? []) fn(...args)
+    }
+
+    const catalogEntries: ScheduleEntryLike[] = [
+      {
+        id: 'sched-implicit',
+        kind: 'daily',
+        title: '每日构建巡检',
+        prompt: '检查每日构建状态',
+        status: 'active',
+        scheduledAt: '2026-11-21T09:00:00.000Z',
+        time: '09:00:00',
+        target: { kind: 'new', create: { cwd: '/repo' } },
+        involvedSessionIds: ['session-origin'],
+      },
+      {
+        id: 'sched-explicit',
+        kind: 'weekly',
+        title: '代码仓库 PR 巡检',
+        prompt: '巡检开启中的 PR 状态',
+        status: 'active',
+        scheduledAt: '2026-11-21T02:00:00.000Z',
+        time: '09:30:00',
+        weekdays: [1, 2, 3, 4, 5],
+        target: { kind: 'new', create: { cwd: '/repo' } },
+        involvedSessionIds: [],
+      },
+    ]
+
+    const scheduleService: HostScheduleService = {
+      catalog: async () => catalogEntries,
+      view: async ({ id }) => catalogEntries.find((e) => e.id === id) ?? { code: 'schedule_not_found' },
+      run: vi.fn(async ({ id }) => catalogEntries.find((e) => e.id === id) ?? { code: 'schedule_not_found' }),
+    }
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      on(event: string, fn: (...args: unknown[]) => void) {
+        const list = listeners.get(event) ?? []
+        list.push(fn)
+        listeners.set(event, list)
+        return () => {
+          listeners.set(
+            event,
+            (listeners.get(event) ?? []).filter((item) => item !== fn),
+          )
+        }
+      },
+      get(name: string) {
+        if (name === 'schedule') return scheduleService
+        return undefined
+      },
+    } as unknown as Context
+
+    const attachSession = vi.fn().mockResolvedValue(undefined)
+    const sendScheduleMessage = vi.fn().mockResolvedValue(undefined)
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: { attachSession, archiveSession: vi.fn().mockResolvedValue(true) } as unknown as WorkspaceGrouping,
+      getBotOpenId: () => 'ou_bot_self',
+      sendScheduleMessage,
+    })
+    notifier.start()
+
+    const manager = { store, schedules: notifier } as unknown as LarkBridgeManager
+    const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+
+    // 1. Implicit inheritance + weekday rule formatting in GET /schedules
+    const list1 = await invokeHandler(handler, { url: '/api/lark-bridge/schedules' })
+    expect(list1.status).toBe(200)
+    const views1 = list1.json.schedules as Array<Record<string, unknown>>
+    expect(views1).toHaveLength(2)
+    expect(views1[0]).toMatchObject({
+      id: 'sched-implicit',
+      ruleSummary: '每天 09:00',
+      configured: false,
+      inferredOrigin: {
+        botId: 'dsh-bot',
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        replyToMessageId: 'om_root_topic',
+      },
+    })
+    expect(views1[1]).toMatchObject({
+      id: 'sched-explicit',
+      ruleSummary: '每周一至周五 09:30',
+    })
+
+    // 2. Bind sched-explicit to oc_team and verify <system_reminder source="lark_schedule"> injection!
+    await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/lark-bridge/schedules/sched-explicit',
+      body: {
+        enabled: true,
+        targets: [{ botId: 'dsh-bot', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      },
+    })
+
+    const receivedMessages: UserMessage[] = []
+    const fakeAgent = {
+      session: { id: 'session-sched-run' },
+      followup: (msg: UserMessage) => {
+        receivedMessages.push(msg)
+      },
+    } as unknown as Agent
+
+    // Simulate Cordis `schedule/resolve-agent` waterfall firing via registered `ctx.on` listener
+    const resolveHook = listeners.get('schedule/resolve-agent')?.[0] as
+      | ((sid: string, next: () => Promise<Agent>) => Promise<Agent>)
+      | undefined
+    expect(resolveHook).toBeTypeOf('function')
+    await resolveHook!('session-sched-run', async () => fakeAgent)
+    fakeAgent.followup({
+      id: 'msg-sched-1',
+      role: 'user',
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: [
+            '[SCHEDULE REMINDER]',
+            'schedule_id_json: "sched-explicit"',
+            'occurrence_at: 2026-11-21T01:30:00.000Z',
+            'reminder_prompt_json: "巡检开启中的 PR 状态"',
+          ].join('\n'),
+        },
+      ],
+    } as unknown as UserMessage)
+
+    const injectedText = (receivedMessages[0]!.content[0] as { text: string }).text
+    expect(injectedText).toContain('<system_reminder>\n<schedule schedule_id="sched-explicit"')
+    expect(injectedText).toContain('智能体「DSH-Bot」(bot_id="dsh-bot", app_id="cli_123", bot_open_id="ou_bot_self") -> 群聊「研发协作群」(chat_id="oc_team")')
+    expect(injectedText).not.toContain('群成员：')
+    expect(injectedText).toContain('lark-bridge members --bot <botId> --chat <chatId> --query <姓名>')
+    expect(injectedText).not.toContain('.dsh')
+    expect(injectedText).not.toContain('本自动化任务已绑定飞书通知投递')
+    expect(notifier.getActiveSessionContext('session-sched-run')?.targets[0]?.chatId).toBe('oc_team')
+
+    // 3. Implicit schedule fires across multiple steps (commentary + tool call -> final answer)
+    // and pushes ONLY the final response to the inherited group
+    const spawnedSession = { id: 'session-spawned-1', header: { cwd: '/repo' } } as unknown as Session
+    ;(catalogEntries[0] as { lastDelivery?: unknown }).lastDelivery = {
+      scheduledAt: '2026-11-21T09:00:00.000Z',
+      deliveredAt: '2026-11-21T09:00:01.000Z',
+      messageId: 'msg-1',
+      targetSessionId: 'session-spawned-1',
+    }
+    emit('session/event', spawnedSession, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+    emit('session/event', spawnedSession, {
+      type: 'user/message',
+      data: { id: 'msg-1', source: { kind: 'schedule' } },
+    } as unknown as SessionEvent)
+    emit('session/event', spawnedSession, {
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '我会先查询流水线记录，再汇总巡检结果。' },
+            { type: 'tool-call', id: 'tc_1', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    } as unknown as SessionEvent)
+    emit('session/event', spawnedSession, {
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'tc_1', name: 'bash', arguments: '{}' },
+    } as unknown as SessionEvent)
+    emit('session/event', spawnedSession, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 2, message: { content: [{ type: 'text', text: '巡检正常：全部流水线绿灯' }] } },
+    } as unknown as SessionEvent)
+    emit('session/event', spawnedSession, {
+      type: 'turn/end',
+      data: { turn: 1, reason: { kind: 'complete' } },
+    } as unknown as SessionEvent)
+
+    await vi.waitFor(() => {
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(1)
+    })
+    expect(sendScheduleMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        markdown: '巡检正常：全部流水线绿灯',
+      }),
+    )
+    expect(attachSession).toHaveBeenCalledWith('/repo', 'repo', 'session-spawned-1')
+
+    // 4. When sendIntermediateMessages is enabled on the schedule binding, intermediate progress
+    // steps are pushed immediately (`isIntermediate: true`) and NOT concatenated into the final card
+    sendScheduleMessage.mockClear()
+    await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/lark-bridge/schedules/sched-explicit',
+      body: {
+        enabled: true,
+        targets: [{ botId: 'dsh-bot', chatId: 'oc_ops' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+        sendIntermediateMessages: true,
+      },
+    })
+    const spawnedSession2 = { id: 'session-spawned-2', header: { cwd: '/repo' } } as unknown as Session
+    ;(catalogEntries[1] as { lastDelivery?: unknown }).lastDelivery = {
+      scheduledAt: '2026-11-21T09:30:00.000Z',
+      deliveredAt: '2026-11-21T09:30:01.000Z',
+      messageId: 'msg-2',
+      targetSessionId: 'session-spawned-2',
+    }
+    emit('session/event', spawnedSession2, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+    emit('session/event', spawnedSession2, {
+      type: 'user/message',
+      data: { id: 'msg-2', source: { kind: 'schedule' } },
+    } as unknown as SessionEvent)
+    emit('session/event', spawnedSession2, {
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '正在拉取开启中的 PR 列表…' },
+            { type: 'tool-call', id: 'tc_pr_1', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    } as unknown as SessionEvent)
+
+    // Intermediate progress card is pushed BEFORE turn/end!
+    await vi.waitFor(() => {
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(1)
+    })
+    expect(sendScheduleMessage).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        chatId: 'oc_ops',
+        markdown: '正在拉取开启中的 PR 列表…',
+        isIntermediate: true,
+      }),
+    )
+
+    emit('session/event', spawnedSession2, {
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: 'PR 巡检完成：共 3 个待审。' }] },
+      },
+    } as unknown as SessionEvent)
+    emit('session/event', spawnedSession2, {
+      type: 'turn/end',
+      data: { turn: 1, reason: { kind: 'complete' } },
+    } as unknown as SessionEvent)
+
+    await vi.waitFor(() => {
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(2)
+    })
+    expect(sendScheduleMessage).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        chatId: 'oc_ops',
+        markdown: 'PR 巡检完成：共 3 个待审。',
+        isError: false,
+      }),
+    )
+    expect(sendScheduleMessage.mock.calls[1]?.[0]?.isIntermediate).toBeUndefined()
+
+    notifier.stop()
+  })
+
+  it('auto-backfills Group/Bot workingDir and agentPreset in agentCreateSchedule / createAndBind and rejects nonexistent cwd', async () => {
+    const dataDir = makeTempDir()
+    const botDir = makeTempDir()
+    const groupDir = makeTempDir()
+    const customDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'DSH-Bot',
+      enabled: false,
+      larkAppId: 'cli_sched_bot',
+      larkAppSecret: 'sec',
+      defaultWorkingDir: botDir,
+      agentPreset: 'claude-code',
+    })
+    store.upsertGroup({
+      botId: 'dsh-bot',
+      chatId: 'oc_custom_group',
+      chatName: '独立目录研发群',
+      enabled: true,
+      workingDir: groupDir,
+      runtimeMode: 'override',
+      agentPreset: 'agy',
+    })
+    store.upsertGroup({
+      botId: 'dsh-bot',
+      chatId: 'oc_inherit_group',
+      chatName: '继承目录群',
+      enabled: true,
+      workingDir: '',
+    })
+    store.upsertBinding({
+      routeKey: 'cli_sched_bot:oc_custom_group:om_topic_1',
+      botId: 'dsh-bot',
+      botName: 'DSH-Bot',
+      larkAppId: 'cli_sched_bot',
+      chatId: 'oc_custom_group',
+      chatName: '独立目录研发群',
+      workspaceName: 'DSH-Bot',
+      sessionId: 'sess-custom-group',
+      agentPreset: 'agy',
+      workingDir: groupDir,
+      trigger: 'mention',
+      createdAtMs: 1000,
+      lastActivityMs: 1000,
+    })
+
+    const createdRequests: ScheduleCreateInputLike[] = []
+    const scheduleService: HostScheduleService = {
+      catalog: async () => [],
+      create: vi.fn(async (req: ScheduleCreateInputLike) => {
+        createdRequests.push(req)
+        const idx = createdRequests.length
+        return {
+          id: `sched-created-${idx}`,
+          kind: req.timing.kind,
+          title: req.title,
+          prompt: req.prompt,
+          status: 'active',
+          scheduledAt: '2026-11-23T01:30:00.000Z',
+          target: { kind: 'new', ...(req.target?.create ? { create: req.target.create } : {}) },
+          involvedSessionIds: [],
+        }
+      }),
+      view: async () => ({ code: 'schedule_not_found' }),
+      run: async () => ({ code: 'schedule_not_found' }),
+    }
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      llm: { listProviders: () => [] },
+      on: () => () => {},
+      get(name: string) {
+        if (name === 'schedule') return scheduleService
+        return undefined
+      },
+    } as unknown as Context
+
+    const manager = new LarkBridgeManager(
+      fakeCtx,
+      {
+        dataDir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 50,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+    const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+
+    const dailyTiming: ScheduleCreateInputLike['timing'] = {
+      kind: 'daily',
+      daily: { time: '09:30:00', time_zone: 'Asia/Shanghai' },
+    }
+
+    // 1. Bound group session with custom group workingDir & override runtime -> auto-backfills groupDir + agy
+    const res1 = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/lark-bridge/agent/schedules',
+      body: {
+        sessionId: 'sess-custom-group',
+        title: '群独立目录巡检',
+        prompt: '检查服务状态',
+        timing: dailyTiming,
+      },
+    })
+    expect(res1.status).toBe(201)
+    expect(createdRequests[0]?.target).toEqual({
+      kind: 'new',
+      create: { cwd: groupDir, agentPreset: 'agy' },
+    })
+    expect(res1.json.binding).toMatchObject({
+      scheduleId: 'sched-created-1',
+      targets: [{ botId: 'dsh-bot', chatId: 'oc_custom_group' }],
+    })
+
+    // 2. Group without custom workingDir -> inherits Bot defaultWorkingDir + Bot agentPreset
+    const res2 = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/lark-bridge/agent/schedules',
+      body: {
+        botId: 'dsh-bot',
+        chatId: 'oc_inherit_group',
+        title: '群继承目录巡检',
+        prompt: '检查流水线',
+        timing: dailyTiming,
+      },
+    })
+    expect(res2.status).toBe(201)
+    expect(createdRequests[1]?.target).toEqual({
+      kind: 'new',
+      create: { cwd: botDir, agentPreset: 'claude-code' },
+    })
+
+    // 3. Unbound standalone call (no chatId, falls back to default bot) -> still backfills Bot defaultWorkingDir
+    const res3 = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/lark-bridge/agent/schedules',
+      body: {
+        title: '全局默认目录任务',
+        prompt: '生成周报草稿',
+        timing: dailyTiming,
+      },
+    })
+    expect(res3.status).toBe(201)
+    expect(createdRequests[2]?.target).toEqual({
+      kind: 'new',
+      create: { cwd: botDir, agentPreset: 'claude-code' },
+    })
+
+    // 4. Explicit cwd overrides Group/Bot workingDir
+    const res4 = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/lark-bridge/agent/schedules',
+      body: {
+        sessionId: 'sess-custom-group',
+        cwd: customDir,
+        agentPreset: 'codex',
+        title: '显式指定目录任务',
+        prompt: '巡检指定仓库',
+        timing: dailyTiming,
+      },
+    })
+    expect(res4.status).toBe(201)
+    expect(createdRequests[3]?.target).toEqual({
+      kind: 'new',
+      create: { cwd: customDir, agentPreset: 'codex' },
+    })
+
+    // 5. Nonexistent explicit cwd fails fast with HTTP 400
+    const missingDir = join(dataDir, 'does-not-exist-dir')
+    const resBad = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/lark-bridge/agent/schedules',
+      body: {
+        sessionId: 'sess-custom-group',
+        cwd: missingDir,
+        title: '错误目录任务',
+        prompt: '巡检',
+        timing: dailyTiming,
+      },
+    })
+    expect(resBad.status).toBe(400)
+    expect(String(resBad.json.error)).toContain('工作目录不存在')
+    expect(createdRequests).toHaveLength(4)
+
+    await manager.stop()
+  })
+
+  it('silences zero-width/sentinel scheduled outputs, skips interrupted/blocked turns, and resolves promoted aliasRouteKeys', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'DSH-Bot',
+      larkAppId: 'cli_123',
+      larkAppSecret: 'sec',
+      defaultWorkingDir: '~',
+    })
+    store.upsertBinding({
+      routeKey: 'cli_123:oc_team:om_initial_1',
+      aliasRouteKeys: ['cli_123:oc_team:om_promoted_root', 'cli_123:oc_team:omt_topic_1'],
+      botId: 'dsh-bot',
+      botName: 'DSH-Bot',
+      larkAppId: 'cli_123',
+      chatId: 'oc_team',
+      chatName: '研发协作群',
+      workspaceName: 'DSH-Bot',
+      sessionId: 'session-promoted',
+      agentPreset: 'codex',
+      workingDir: '/repo',
+      trigger: 'mention',
+      createdAtMs: 1000,
+      lastActivityMs: 1000,
+    })
+
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const fn of listeners.get(event) ?? []) fn(...args)
+    }
+
+    const entry: ScheduleEntryLike = {
+      id: 'sched-silent-check',
+      kind: 'daily',
+      title: '巡检静默测试',
+      prompt: '无异常输出 <no_reply/>',
+      status: 'active',
+      scheduledAt: '2026-11-23T09:00:00.000Z',
+      time: '09:00:00',
+      target: { kind: 'new', create: { cwd: '/repo' } },
+      involvedSessionIds: ['session-promoted'],
+    }
+    const scheduleService: HostScheduleService = {
+      catalog: async () => [entry],
+      view: async () => entry,
+      run: async () => entry,
+    }
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      on(event: string, fn: (...args: unknown[]) => void) {
+        const list = listeners.get(event) ?? []
+        list.push(fn)
+        listeners.set(event, list)
+        return () => {}
+      },
+      get(name: string) {
+        return name === 'schedule' ? scheduleService : undefined
+      },
+    } as unknown as Context
+
+    const sendScheduleMessage = vi.fn().mockResolvedValue(undefined)
+    const archiveSession = vi.fn().mockResolvedValue(true)
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: { attachSession: vi.fn().mockResolvedValue(undefined), archiveSession } as unknown as WorkspaceGrouping,
+      sendScheduleMessage,
+    })
+    notifier.start()
+
+    // 1. Inferred origin resolves promoted alias message id `om_promoted_root`
+    const views = await notifier.listViews()
+    expect(views.schedules[0]?.inferredOrigin?.replyToMessageId).toBe('om_promoted_root')
+
+    // 2. Zero-width & `<no_reply/>` replies are silently skipped and archived
+    const runWith = async (sid: string, msgId: string, text: string, endKind = 'completed') => {
+      const s = { id: sid, header: { cwd: '/repo' } } as unknown as Session
+      ;(entry as { lastDelivery?: unknown }).lastDelivery = {
+        scheduledAt: '2026-11-23T09:00:00.000Z',
+        deliveredAt: '2026-11-23T09:00:01.000Z',
+        messageId: msgId,
+        targetSessionId: sid,
+      }
+      emit('session/event', s, { type: 'turn/start', data: { turn: 1 } })
+      emit('session/event', s, { type: 'user/message', data: { id: msgId, source: { kind: 'schedule' } } })
+      emit('session/event', s, {
+        type: 'assistant/message',
+        data: { turn: 1, step: 1, message: { content: [{ type: 'text', text }] } },
+      })
+      emit('session/event', s, { type: 'turn/end', data: { turn: 1, reason: { kind: endKind } } })
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    await runWith('sess-zwsp', 'm-zwsp', '\u200b')
+    await runWith('sess-sentinel', 'm-sentinel', '<no_reply/>')
+    // 3. Interrupted turn does not falsely notify even under notifyOn='always'
+    store.upsertScheduleBinding({
+      scheduleId: entry.id,
+      enabled: true,
+      targets: [{ botId: 'dsh-bot', chatId: 'oc_team' }],
+      deliveryMode: 'thread',
+      notifyOn: 'always',
+      sendIntermediateMessages: false,
+    })
+    await runWith('sess-interrupted', 'm-interrupted', '', 'interrupted')
+
+    expect(sendScheduleMessage).not.toHaveBeenCalled()
+    expect(archiveSession).toHaveBeenCalledWith('sess-zwsp')
+    expect(archiveSession).toHaveBeenCalledWith('sess-sentinel')
+    notifier.stop()
+  })
+
+  it('supports updating and deleting schedules via /api/lark-bridge/agent/schedules/:id with auth and validation', async () => {
+    const dataDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const nextDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'DSH-Bot',
+      enabled: false,
+      larkAppId: 'cli_sched_edit',
+      larkAppSecret: 'sec',
+      defaultWorkingDir: repoDir,
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-daily-1',
+      enabled: true,
+      targets: [{ botId: 'dsh-bot', chatId: 'oc_team' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+
+    const entries = new Map<string, ScheduleEntryLike>([
+      [
+        'sched-daily-1',
+        {
+          id: 'sched-daily-1',
+          kind: 'daily',
+          title: '每日服务巡检',
+          prompt: '检查服务状态',
+          status: 'active',
+          time: '09:00:00.000',
+          scheduledAt: '2026-11-26T01:00:00.000Z',
+          target: { kind: 'new', create: { cwd: repoDir, agentPreset: 'agy' } },
+          involvedSessionIds: [],
+        },
+      ],
+      [
+        'sched-session-1',
+        {
+          id: 'sched-session-1',
+          kind: 'daily',
+          title: '复用会话任务',
+          prompt: '检查状态',
+          status: 'active',
+          time: '10:00:00.000',
+          scheduledAt: '2026-11-26T02:00:00.000Z',
+          target: { kind: 'session', sessionId: 'sess-existing' },
+          involvedSessionIds: ['sess-existing'],
+        },
+      ],
+    ])
+    const editCalls: ScheduleEditRequestLike[] = []
+    let forceConflict = false
+
+    const scheduleService: HostScheduleService = {
+      catalog: async () => [...entries.values()],
+      view: async ({ id }) => entries.get(id) ?? { code: 'schedule_not_found' },
+      run: async ({ id }) => entries.get(id) ?? { code: 'schedule_not_found' },
+      edit: vi.fn(async (req: ScheduleEditRequestLike) => {
+        editCalls.push(req)
+        if (forceConflict) return { id: req.id, code: 'schedule_conflict' }
+        const cur = entries.get(req.id)
+        if (!cur) return { id: req.id, code: 'schedule_not_found' }
+        if (req.action === 'delete') {
+          entries.delete(req.id)
+          return { id: req.id, deleted: true as const }
+        }
+        const next: ScheduleEntryLike = {
+          ...cur,
+          ...(req.patch.title !== undefined ? { title: req.patch.title } : {}),
+          ...(req.patch.prompt !== undefined ? { prompt: req.patch.prompt } : {}),
+          ...(req.patch.active !== undefined ? { status: req.patch.active ? 'active' : 'paused' } : {}),
+          ...(req.patch.timing?.kind === 'daily'
+            ? {
+                kind: 'daily',
+                time: `${req.patch.timing.daily.time}.000`,
+                scheduledAt: '2026-11-25T23:00:00.000Z',
+              }
+            : {}),
+          ...(req.patch.target ? { target: req.patch.target as ScheduleEntryLike['target'] } : {}),
+        }
+        entries.set(req.id, next)
+        return next
+      }),
+    }
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      llm: { listProviders: () => [] },
+      on: () => () => {},
+      get(name: string) {
+        return name === 'schedule' ? scheduleService : undefined
+      },
+    } as unknown as Context
+
+    const manager = new LarkBridgeManager(
+      fakeCtx,
+      {
+        dataDir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 50,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+    const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+
+    // 1. Update timing to daily 07:00
+    const resTiming = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      body: {
+        timing: { kind: 'daily', daily: { time: '07:00:00', time_zone: 'Asia/Shanghai' } },
+      },
+    })
+    expect(resTiming.status).toBe(200)
+    expect(resTiming.json.ok).toBe(true)
+    expect(resTiming.json.ruleSummary).toBe('每天 07:00')
+    expect(resTiming.json.binding).toMatchObject({ scheduleId: 'sched-daily-1' })
+    expect(editCalls[0]).toEqual({
+      id: 'sched-daily-1',
+      action: 'update',
+      patch: { timing: { kind: 'daily', daily: { time: '07:00:00', time_zone: 'Asia/Shanghai' } } },
+    })
+
+    // 2. Update cwd alone preserves existing agentPreset; pause & resume work
+    const resCwd = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      body: { cwd: nextDir, active: false },
+    })
+    expect(resCwd.status).toBe(200)
+    expect(editCalls[1]).toEqual({
+      id: 'sched-daily-1',
+      action: 'update',
+      patch: {
+        target: { kind: 'new', create: { cwd: nextDir, agentPreset: 'agy' } },
+        active: false,
+      },
+    })
+    expect((resCwd.json.entry as ScheduleEntryLike).status).toBe('paused')
+
+    // 3. Validation failures: empty patch, bad active type, nonexistent cwd, session-target cwd edit
+    const resEmpty = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      body: {},
+    })
+    expect(resEmpty.status).toBe(400)
+
+    const resBadActive = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      body: { active: 'false' },
+    })
+    expect(resBadActive.status).toBe(400)
+
+    const resBadCwd = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      body: { cwd: join(dataDir, 'missing-dir') },
+    })
+    expect(resBadCwd.status).toBe(400)
+
+    const resSessionTarget = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-session-1',
+      body: { cwd: nextDir },
+    })
+    expect(resSessionTarget.status).toBe(400)
+
+    // 4. Not found (404) & conflict (409)
+    const resMissing = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-missing',
+      body: { title: '新标题' },
+    })
+    expect(resMissing.status).toBe(404)
+    expect(resMissing.json.code).toBe('schedule_not_found')
+
+    forceConflict = true
+    const resConflict = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      body: { title: '冲突标题' },
+    })
+    expect(resConflict.status).toBe(409)
+    expect(resConflict.json.code).toBe('schedule_conflict')
+    forceConflict = false
+
+    // 5. Operator token is rejected fail-closed (403)
+    const opHeaders = { [OPERATOR_TOKEN_HEADER]: manager.operatorAuth.token }
+    const resOpPatch = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      headers: opHeaders,
+      body: { title: '禁止修改' },
+    })
+    expect(resOpPatch.status).toBe(403)
+
+    const resOpDel = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+      headers: opHeaders,
+    })
+    expect(resOpDel.status).toBe(403)
+
+    // 6. Delete removes host task and cascades to bridge schedule binding
+    const resDel = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+    })
+    expect(resDel.status).toBe(200)
+    expect(resDel.json).toEqual({
+      ok: true,
+      id: 'sched-daily-1',
+      deleted: true,
+      bindingDeleted: true,
+    })
+    expect(store.getScheduleBinding('sched-daily-1')).toBeUndefined()
+
+    const resDelAgain = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: '/api/lark-bridge/agent/schedules/sched-daily-1',
+    })
+    expect(resDelAgain.status).toBe(404)
+
+    await manager.stop()
+  })
+
+  it('lark-bridge CLI supports schedule update and delete commands against the agent API', async () => {
+    const execFileAsync = promisify(execFile)
+    const token = 'test-cli-bearer-token-1234567890'
+    const received: Array<{ method: string; url: string; auth?: string; body: unknown }> = []
+
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8').trim()
+        received.push({
+          method: req.method ?? '',
+          url: req.url ?? '',
+          auth: req.headers.authorization,
+          body: raw ? JSON.parse(raw) : undefined,
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, id: 'sched-cli-1', ruleSummary: '每天 07:00' }))
+      })
+    })
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    const addr = server.address() as { port: number }
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/lark-bridge`
+
+    const cliScript = resolve(import.meta.dirname, '../../cli/bin/workmate.mjs')
+    const env = {
+      ...process.env,
+      LARK_BRIDGE_API_URL: apiBaseUrl,
+      LARK_BRIDGE_CLI_TOKEN: token,
+    }
+
+    try {
+      const { stdout: updateOut } = await execFileAsync(
+        process.execPath,
+        [cliScript, 'schedule', 'update', 'sched-cli-1', '--daily', '07:00', '--tz', 'Asia/Shanghai'],
+        { env, encoding: 'utf8' },
+      )
+      expect(JSON.parse(updateOut).ok).toBe(true)
+      expect(received[0]).toEqual({
+        method: 'PATCH',
+        url: '/api/lark-bridge/agent/schedules/sched-cli-1',
+        auth: `Bearer ${token}`,
+        body: {
+          timing: { kind: 'daily', daily: { time: '07:00:00', time_zone: 'Asia/Shanghai' } },
+        },
+      })
+
+      await execFileAsync(process.execPath, [cliScript, 'schedule', 'update', 'sched-cli-1', '--pause'], {
+        env,
+        encoding: 'utf8',
+      })
+      expect(received[1]).toEqual({
+        method: 'PATCH',
+        url: '/api/lark-bridge/agent/schedules/sched-cli-1',
+        auth: `Bearer ${token}`,
+        body: { active: false },
+      })
+
+      await execFileAsync(process.execPath, [cliScript, 'schedule', 'delete', 'sched-cli-1'], {
+        env,
+        encoding: 'utf8',
+      })
+      expect(received[2]).toEqual({
+        method: 'DELETE',
+        url: '/api/lark-bridge/agent/schedules/sched-cli-1',
+        auth: `Bearer ${token}`,
+        body: undefined,
+      })
+
+      // Conflicting --pause & --resume fails fast before hitting server
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [cliScript, 'schedule', 'update', 'sched-cli-1', '--pause', '--resume'],
+          { env, encoding: 'utf8' },
+        ),
+      ).rejects.toThrow()
+
+      // Specifying --tz without any timing selector fails fast
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [cliScript, 'schedule', 'update', 'sched-cli-1', '--tz', 'Asia/Shanghai'],
+          { env, encoding: 'utf8' },
+        ),
+      ).rejects.toThrow()
+      expect(received).toHaveLength(3)
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+  })
+
+  it('injects <role> and scoped <memory> on first turn of fresh single-bot schedule sessions without duplicating reused sessions or leaking cross-group rules', async () => {
+    const dir = makeTempDir()
+    const repoDir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const memory = new MemoryService(dir, store)
+
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'DSH-Bot',
+      larkAppId: 'cli_123',
+      larkAppSecret: 'sec',
+      defaultWorkingDir: repoDir,
+      role: {
+        enabled: true,
+        name: '运维巡检助手',
+        systemPrompt: '巡检报告结论先行，禁止编造指标。',
+      },
+      experimental: {
+        dreaming: { enabled: true },
+        proactive: { remindersEnabled: true },
+      },
+    })
+    store.upsertGroup({
+      botId: 'dsh-bot',
+      chatId: 'oc_ops',
+      chatName: '研发值班群',
+      enabled: true,
+      role: {
+        mode: 'append',
+        name: '',
+        systemPrompt: '值班群告警必须附带排查建议。',
+      },
+    })
+    store.upsertGroup({
+      botId: 'dsh-bot',
+      chatId: 'oc_team',
+      chatName: '研发协作群',
+      enabled: true,
+      role: {
+        mode: 'append',
+        name: '',
+        systemPrompt: '协作群仅汇报阻塞项。',
+      },
+    })
+
+    memory.upsert({
+      botId: 'dsh-bot',
+      scope: 'bot',
+      type: 'feedback',
+      title: '巡检报告禁止贴内部字段名',
+      content: '输出巡检结论时用自然语言表述异常原因，不要罗列底层表字段名。',
+      tags: ['巡检', 'report'],
+    })
+    memory.upsert({
+      botId: 'dsh-bot',
+      scope: 'chat',
+      scopeId: 'oc_ops',
+      type: 'project',
+      title: '值班群专属升级联系人',
+      content: 'P0 故障升级通知主值班。',
+    })
+    memory.upsert({
+      botId: 'dsh-bot',
+      scope: 'chat',
+      scopeId: 'oc_team',
+      type: 'project',
+      title: '协作群专属周报口径',
+      content: '仅统计核心交付。',
+    })
+    memory.upsert({
+      botId: 'dsh-bot',
+      scope: 'workspace',
+      scopeId: repoDir,
+      type: 'reference',
+      title: '健康检查命令为 lark-bridge doctor',
+      content: '巡检先跑 lark-bridge doctor。',
+    })
+
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-single',
+      enabled: true,
+      targets: [{ botId: 'dsh-bot', chatId: 'oc_ops' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-multi',
+      enabled: true,
+      targets: [
+        { botId: 'dsh-bot', chatId: 'oc_ops' },
+        { botId: 'dsh-bot', chatId: 'oc_team' },
+      ],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-reused',
+      enabled: true,
+      targets: [{ botId: 'dsh-bot', chatId: 'oc_ops' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+
+    const catalogEntries: ScheduleEntryLike[] = [
+      {
+        id: 'sched-single',
+        kind: 'daily',
+        title: '每日巡检',
+        prompt: '执行每日服务健康巡检并汇报异常',
+        status: 'active',
+        scheduledAt: '2026-11-26T07:00:00.000Z',
+        time: '07:00:00',
+        target: { kind: 'new', create: { cwd: repoDir } },
+        involvedSessionIds: [],
+      },
+      {
+        id: 'sched-multi',
+        kind: 'daily',
+        title: '跨群公告巡检',
+        prompt: '汇总巡检结果广播给各群',
+        status: 'active',
+        scheduledAt: '2026-11-26T08:00:00.000Z',
+        time: '08:00:00',
+        target: { kind: 'new', create: { cwd: repoDir } },
+        involvedSessionIds: [],
+      },
+      {
+        id: 'sched-reused',
+        kind: 'every',
+        title: '复用旧会话巡检',
+        prompt: '检查状态',
+        status: 'active',
+        scheduledAt: '2026-11-26T09:00:00.000Z',
+        everySeconds: 3600,
+        target: { kind: 'session', sessionId: 'sess-existing-1' },
+        involvedSessionIds: ['sess-existing-1'],
+      },
+    ]
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      on: () => () => {},
+      get: (name: string) =>
+        name === 'schedule'
+          ? ({
+              catalog: async () => catalogEntries,
+              view: async ({ id }: { id: string }) =>
+                catalogEntries.find((e) => e.id === id) ?? { code: 'schedule_not_found' },
+              run: async ({ id }: { id: string }) =>
+                catalogEntries.find((e) => e.id === id) ?? { code: 'schedule_not_found' },
+            } satisfies HostScheduleService)
+          : undefined,
+    } as unknown as Context
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: { attachSession: vi.fn(), archiveSession: vi.fn() } as unknown as WorkspaceGrouping,
+      memory,
+      sendScheduleMessage: vi.fn().mockResolvedValue(undefined),
+    })
+    await notifier.refreshScheduleContextCache()
+
+    const makeSchedMsg = (id: string, prompt: string): UserMessage =>
+      ({
+        id: `msg-${id}`,
+        role: 'user',
+        source: { kind: 'schedule' },
+        content: [
+          {
+            type: 'text',
+            text: `[SCHEDULE REMINDER]\nschedule_id_json: "${id}"\nreminder_prompt_json: "${prompt}"`,
+          },
+        ],
+      }) as unknown as UserMessage
+
+    // 1. Fresh single-group session gets <role> (bot + group) + <memory> (bot + ops + workspace, no team) + <schedule>
+    const freshSession = {
+      id: 'sess-sched-fresh',
+      header: { cwd: repoDir },
+      snapshotEvents: () => [],
+    } as unknown as Session
+    const enriched1 = notifier.enrichScheduleUserMessage(
+      freshSession.id,
+      makeSchedMsg('sched-single', '执行每日服务健康巡检'),
+      freshSession,
+    )
+    const text1 = (enriched1.content[0] as { text: string }).text
+    expect(text1.match(/<system_reminder>/g)).toHaveLength(1)
+    expect(text1.indexOf('<role ')).toBeLessThan(text1.indexOf('<memory '))
+    expect(text1.indexOf('<memory ')).toBeLessThan(text1.indexOf('<schedule '))
+    expect(text1).toContain('值班群告警必须附带排查建议。')
+    expect(text1).toContain('巡检报告禁止贴内部字段名')
+    expect(text1).toContain('不要罗列底层表字段名')
+    expect(text1).toContain('值班群专属升级联系人')
+    expect(text1).toContain('健康检查命令为 lark-bridge doctor')
+    expect(text1).not.toContain('协作群专属周报口径')
+
+    // 2. Subsequent turn on the same session must NOT re-inject <role> or <memory>
+    const enrichedSecondTurn = notifier.enrichScheduleUserMessage(
+      freshSession.id,
+      makeSchedMsg('sched-single', '二次巡检'),
+      freshSession,
+    )
+    const text2 = (enrichedSecondTurn.content[0] as { text: string }).text
+    expect(text2).toContain('<system_reminder>\n<schedule schedule_id="sched-single"')
+    expect(text2).not.toContain('<role ')
+    expect(text2).not.toContain('<memory ')
+
+    // 3. Reused existing session (`target.kind === 'session'` or existing user/message) skips <role> and <memory>
+    const reusedSession = {
+      id: 'sess-existing-1',
+      header: { cwd: repoDir },
+      snapshotEvents: () => [{ type: 'user/message' }],
+    } as unknown as Session
+    const enrichedReused = notifier.enrichScheduleUserMessage(
+      reusedSession.id,
+      makeSchedMsg('sched-reused', '检查状态'),
+      reusedSession,
+    )
+    const textReused = (enrichedReused.content[0] as { text: string }).text
+    expect(textReused).toContain('<system_reminder>\n<schedule schedule_id="sched-reused"')
+    expect(textReused).not.toContain('<role ')
+    expect(textReused).not.toContain('<memory ')
+
+    // 4. Multi-group broadcast injects bot-level <role> + bot/workspace <memory>, blocking chat-scoped leakage
+    const multiSession = {
+      id: 'sess-sched-multi',
+      header: { cwd: repoDir },
+      snapshotEvents: () => [],
+    } as unknown as Session
+    const enrichedMulti = notifier.enrichScheduleUserMessage(
+      multiSession.id,
+      makeSchedMsg('sched-multi', '汇总巡检结果'),
+      multiSession,
+    )
+    const textMulti = (enrichedMulti.content[0] as { text: string }).text
+    expect(textMulti.match(/<system_reminder>/g)).toHaveLength(1)
+    expect(textMulti).toContain('巡检报告结论先行，禁止编造指标。')
+    expect(textMulti).not.toContain('值班群告警必须附带排查建议。')
+    expect(textMulti).not.toContain('协作群仅汇报阻塞项。')
+    expect(textMulti).toContain('巡检报告禁止贴内部字段名')
+    expect(textMulti).toContain('健康检查命令为 lark-bridge doctor')
+    expect(textMulti).not.toContain('值班群专属升级联系人')
+    expect(textMulti).not.toContain('协作群专属周报口径')
+    expect(text1).toContain('is_workday=')
+    expect(text1).toContain('lark-bridge workday')
+  })
+
+  it('silently skips Feishu delivery on non-workdays (statutory holiday & weekend) and delivers normally on makeup workdays when skipNonWorkdays is enabled', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'sched-wd-bot',
+      name: 'WorkdaySchedBot',
+      enabled: true,
+      larkAppId: 'cli_sched_wd',
+      larkAppSecret: 'sec_sched_wd',
+      defaultWorkingDir: dir,
+    })
+    store.upsertGroup({
+      botId: 'sched-wd-bot',
+      chatId: 'oc_sched_wd',
+      chatName: '工作日晨报群',
+      enabled: true,
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-wd-1',
+      enabled: true,
+      targets: [{ botId: 'sched-wd-bot', chatId: 'oc_sched_wd' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+      skipNonWorkdays: true,
+    })
+
+    const sendScheduleMessage = vi.fn().mockResolvedValue(undefined)
+    const archiveSession = vi.fn().mockResolvedValue(true)
+    const listeners: Array<(session: Session, event: unknown) => void> = []
+    const entry: ScheduleEntryLike = {
+      id: 'sched-wd-1',
+      kind: 'daily',
+      title: '每日工作日晨报',
+      prompt: '生成今日研发晨报',
+      status: 'active',
+      scheduledAt: '2026-10-01T01:30:00.000Z',
+      time: '09:30:00',
+      target: { kind: 'new', create: { cwd: dir } },
+      involvedSessionIds: [],
+      lastDelivery: {
+        scheduledAt: '2026-10-01T01:30:00.000Z',
+        deliveredAt: '2026-10-01T01:30:01.000Z',
+        messageId: 'msg-sched-wd',
+        targetSessionId: 'sess-sched-wd',
+      },
+    }
+    const hostService: HostScheduleService = {
+      catalog: async () => [entry],
+      view: async () => entry,
+      run: async () => entry,
+    }
+    const fakeCtx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      on: (ev: string, cb: (session: Session, event: unknown) => void) => {
+        if (ev === 'session/event') listeners.push(cb)
+        return () => {}
+      },
+      get: (name: string) => (name === 'schedule' ? hostService : undefined),
+    } as unknown as Context
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: {
+        attachSession: vi.fn().mockResolvedValue(undefined),
+        archiveSession,
+      } as unknown as WorkspaceGrouping,
+      sendScheduleMessage,
+    })
+    notifier.start()
+
+    const emitScheduleTurn = async (sessionId: string, msgId: string) => {
+      ;(entry as { lastDelivery: unknown }).lastDelivery = {
+        scheduledAt: new Date().toISOString(),
+        deliveredAt: new Date().toISOString(),
+        messageId: msgId,
+        targetSessionId: sessionId,
+      }
+      const fakeSession = {
+        id: sessionId,
+        header: { cwd: dir },
+        snapshotEvents: () => [],
+      } as unknown as Session
+      for (const cb of listeners) {
+        cb(fakeSession, { type: 'turn/start', data: { turn: 1 } })
+        cb(fakeSession, {
+          type: 'user/message',
+          data: { id: msgId, source: { kind: 'schedule' } },
+        })
+        cb(fakeSession, {
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            message: { content: [{ type: 'text', text: '今日晨报：系统稳定运行。' }] },
+          },
+        })
+        cb(fakeSession, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      }
+      await new Promise((r) => setTimeout(r, 30))
+    }
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      // 1. Statutory holiday (2026-10-01 National Day): silently skipped, no Feishu message sent
+      vi.setSystemTime(new Date(2026, 9, 1, 9, 30, 0))
+      await emitScheduleTurn('sess-wd-holiday', 'msg-wd-holiday')
+      expect(sendScheduleMessage).not.toHaveBeenCalled()
+      expect(archiveSession).toHaveBeenCalledWith('sess-wd-holiday')
+      expect(store.listEvents(5)[0]?.summary).toContain('法定节假日（国庆节）')
+
+      // 2. Official makeup workday Saturday (2026-10-10): delivered normally!
+      vi.setSystemTime(new Date(2026, 9, 10, 9, 30, 0))
+      await emitScheduleTurn('sess-wd-makeup', 'msg-wd-makeup')
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(1)
+      expect(sendScheduleMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scheduleTitle: '每日工作日晨报',
+          markdown: '今日晨报：系统稳定运行。',
+        }),
+      )
+    } finally {
+      vi.useRealTimers()
+      notifier.stop()
+      store.close()
+    }
+  })
+})

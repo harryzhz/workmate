@@ -1,0 +1,675 @@
+import { execFile } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  MEMORY_LAYER1_MAX_CHARS,
+  composeMemoryReminder,
+  type LarkMemoryEntry,
+} from '@workmate/channel-lark'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LarkBridgeManager } from '../src/bridge-manager.js'
+import { ensureCliAuthEndpoint } from '../src/cli-support.js'
+import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
+import { MemoryService } from '../src/memory-service.js'
+import { LarkBridgeStore } from '../src/store.js'
+
+const execFileAsync = promisify(execFile)
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const cliEntryPath = resolve(__dirname, '../../cli/bin/workmate.mjs')
+const tempDirs: string[] = []
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+function makeTempDir(prefix = 'lark-memory-test-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function invokeHandler(
+  handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
+  opts: { method?: string; url: string; body?: unknown; headers?: Record<string, string> },
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  return new Promise((resolvePromise, reject) => {
+    const rawBody = opts.body !== undefined ? JSON.stringify(opts.body) : ''
+    const req = Readable.from(rawBody ? [Buffer.from(rawBody)] : []) as unknown as IncomingMessage
+    req.method = opts.method ?? 'GET'
+    req.url = opts.url
+    req.headers = opts.headers ?? {}
+
+    let status = 200
+    let body = ''
+    const res = {
+      writeHead(code: number) {
+        status = code
+        return res
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk) body += chunk.toString()
+        resolvePromise({ status, json: body ? JSON.parse(body) : {} })
+      },
+    } as unknown as ServerResponse
+
+    Promise.resolve(handler(req, res)).catch(reject)
+  })
+}
+
+describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-temporal supersede & CLI/HTTP auth', () => {
+  it('supports scope isolation, priority ranking, FTS5 + short-token LIKE search, bi-temporal supersede, Layer 1 budget & MEMORY.md projection', () => {
+    const dataDir = makeTempDir()
+    const repoA = makeTempDir('repo-a-')
+    const repoB = makeTempDir('repo-b-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+
+    store.upsertBot({
+      id: 'bot-main',
+      name: '研发助手',
+      enabled: true,
+      larkAppId: 'cli_demo_mem',
+      larkAppSecret: 'sec_demo_mem',
+      defaultWorkingDir: repoA,
+    })
+
+    // 1. Seed entries across types & scopes
+    const refEntry = memory.upsert({
+      botId: 'bot-main',
+      scope: 'bot',
+      type: 'reference',
+      title: '发布监控看板入口',
+      content: '灰度发布核心 P95 看板位于内部监控台 dashboard-release。',
+      tags: ['ops', 'dashboard'],
+    })
+    expect(refEntry.action).toBe('created')
+
+    const feedbackEntry = memory.upsert({
+      botId: 'bot-main',
+      scope: 'chat',
+      scopeId: 'oc_group_alpha',
+      type: 'feedback',
+      title: '禁止在晚间自动合并 PR',
+      content: '2026-11-24 团队明确要求 22:00 后仅做检查不自动合入主干。',
+      tags: ['PR', '发版'],
+      pinned: true,
+    })
+    expect(feedbackEntry.action).toBe('created')
+
+    const otherGroupEntry = memory.upsert({
+      botId: 'bot-main',
+      scope: 'chat',
+      scopeId: 'oc_group_beta',
+      type: 'feedback',
+      title: 'Beta 群专属静默规则',
+      content: '此条仅在 Beta 群生效，绝不可泄露到 Alpha 群。',
+    })
+    expect(otherGroupEntry.entry.scopeId).toBe('oc_group_beta')
+
+    const repoAEntry = memory.upsert({
+      botId: 'bot-main',
+      scope: 'workspace',
+      scopeId: `${repoA}/`,
+      type: 'project',
+      title: '存储层迁移至 SQLite WAL',
+      content: '2026-11-23 已完成全量迁移，旧 JSON 仅保留只读快照。',
+      tags: ['sqlite', 'architecture'],
+    })
+    expect(repoAEntry.entry.scopeId).toBe(repoA)
+
+    const repoBEntry = memory.upsert({
+      botId: 'bot-main',
+      scope: 'workspace',
+      scopeId: repoB,
+      type: 'project',
+      title: 'RepoB 独立策略',
+      content: '不应出现在 RepoA 会话中。',
+    })
+    expect(repoBEntry.entry.scopeId).toBe(repoB)
+
+    // 2. Idempotent upsert by same (botId, scope, scopeId, normalized title)
+    const idempotent = memory.upsert({
+      botId: 'bot-main',
+      scope: 'bot',
+      type: 'reference',
+      title: '  发布监控看板入口  ',
+      content: '灰度发布核心 P95 与错误率看板位于 dashboard-release-v2。',
+    })
+    expect(idempotent.action).toBe('updated')
+    expect(idempotent.entry.id).toBe(refEntry.entry.id)
+
+    // 3. FTS5 trigram search (>= 3 chars Chinese & English) + short-token (< 3 chars) LIKE fallback
+    const cjkHits = memory.list({ botId: 'bot-main', query: '自动合并' })
+    expect(cjkHits.map((e) => e.id)).toContain(feedbackEntry.entry.id)
+
+    const englishHits = memory.list({ botId: 'bot-main', query: 'SQLite' })
+    expect(englishHits.map((e) => e.id)).toContain(repoAEntry.entry.id)
+
+    const shortTokenHits = memory.list({ botId: 'bot-main', query: '发版' })
+    expect(shortTokenHits.map((e) => e.id)).toContain(feedbackEntry.entry.id)
+
+    // 4. Bi-temporal supersede: old fact invalidated non-destructively, replacement active
+    const sup = memory.supersede(repoAEntry.entry.id, {
+      reason: '2026-11-24 已升级至 SQLite WAL v3 并引入 FTS5 索引',
+      replacement: {
+        type: 'project',
+        title: '存储层已升级至 SQLite WAL v3 + FTS5',
+        content: '2026-11-24 已新增 memory_entries 与 trigram FTS5 检索表。',
+        tags: ['sqlite', 'fts5'],
+      },
+    })
+    expect(sup?.oldEntry.status).toBe('superseded')
+    expect(sup?.oldEntry.supersededBy).toBe(sup?.replacementEntry?.id)
+    expect(sup?.oldEntry.supersedeReason).toContain('FTS5')
+    expect(sup?.replacementEntry?.status).toBe('active')
+
+    // Active-only queries never surface superseded facts
+    const activeEntries = memory.list({ botId: 'bot-main', status: 'active' })
+    expect(activeEntries.map((e) => e.id)).not.toContain(repoAEntry.entry.id)
+    expect(activeEntries.map((e) => e.id)).toContain(sup?.replacementEntry?.id)
+
+    // History audit (`status: 'all'`) preserves superseded entry
+    const allEntries = memory.list({ botId: 'bot-main', status: 'all' })
+    expect(allEntries.map((e) => e.id)).toContain(repoAEntry.entry.id)
+
+    // 5. Progressive Disclosure Layer 1 injection: compact Title-Only index + MEMORY.md pointer,
+    //    strict scope isolation, pinned/type priority, and calibrated recall telemetry
+    const mdPath = memory.memoryMarkdownPath('bot-main')
+    const indexReminder = memory.composeFirstTurnReminder({
+      botId: 'bot-main',
+      chatId: 'oc_group_alpha',
+      workingDir: repoA,
+    })
+    expect(indexReminder).toBeDefined()
+    expect(indexReminder).toContain('<memory bot_id="bot-main" active="3"')
+    expect(indexReminder).toContain(`file="${mdPath}"`)
+    expect(indexReminder).toContain('禁止在晚间自动合并 PR')
+    expect(indexReminder).toContain('存储层已升级至 SQLite WAL v3 + FTS5')
+    expect(indexReminder).toContain('发布监控看板入口')
+    // Compact Title-Only index omits truncated body excerpts and redundant CLI flag tutorial
+    expect(indexReminder).not.toContain('22:00 后仅做检查')
+    expect(indexReminder).not.toContain('memory upsert --type')
+    expect(indexReminder!.length).toBeLessThan(450)
+    // Must NEVER leak other group or other workspace memories or superseded facts
+    expect(indexReminder).not.toContain('Beta 群专属静默规则')
+    expect(indexReminder).not.toContain('RepoB 独立策略')
+    expect(indexReminder).not.toContain('存储层迁移至 SQLite WAL')
+    // Pinned feedback appears before project and reference
+    expect(indexReminder!.indexOf('禁止在晚间自动合并 PR')).toBeLessThan(
+      indexReminder!.indexOf('存储层已升级至 SQLite WAL v3 + FTS5'),
+    )
+    expect(indexReminder!.indexOf('存储层已升级至 SQLite WAL v3 + FTS5')).toBeLessThan(
+      indexReminder!.indexOf('发布监控看板入口'),
+    )
+    // Passive Title-Only directory listing must NOT artificially inflate recallCount
+    expect(memory.get(feedbackEntry.entry.id, { recordRecall: false })?.recallCount).toBe(0)
+
+    // 5b. Unrelated query keeps Title-Only mode and zero false-positive expansion
+    const unrelatedReminder = memory.composeFirstTurnReminder(
+      { botId: 'bot-main', chatId: 'oc_group_alpha', workingDir: repoA },
+      { queryText: '帮我看下今天 prompt 长度怎么优化' },
+    )
+    expect(unrelatedReminder).toBeDefined()
+    expect(unrelatedReminder).not.toContain('相关记忆（命中当前话题')
+    // Word-boundary guard: `prompt` must never false-match short ASCII tag `PR`
+    expect(unrelatedReminder).not.toContain('22:00 后仅做检查')
+    expect(memory.get(feedbackEntry.entry.id, { recordRecall: false })?.recallCount).toBe(0)
+
+    // 5c. Query-Aware expansion: matching query expands top hits inline and records genuine recall
+    //     ONLY for expanded entries (never leaking out-of-scope Beta group entries even on exact match)
+    const matchedReminder = memory.composeFirstTurnReminder(
+      { botId: 'bot-main', chatId: 'oc_group_alpha', workingDir: repoA },
+      { queryText: '请问 SQLite FTS5 索引和 Beta 群专属静默规则 怎么看？' },
+    )
+    expect(matchedReminder).toBeDefined()
+    expect(matchedReminder).toContain('相关记忆（命中当前话题')
+    expect(matchedReminder).toContain('已新增 memory_entries 与 trigram FTS5 检索表')
+    expect(matchedReminder).toContain('其余记忆目录')
+    expect(matchedReminder).toContain('禁止在晚间自动合并 PR')
+    expect(matchedReminder).not.toContain('Beta 群专属静默规则')
+    // Expanded entry appears once (not duplicated in remaining directory)
+    expect(matchedReminder!.split(sup!.replacementEntry!.id).length - 1).toBe(1)
+    // Only the query-expanded entry gets its recallCount incremented
+    expect(memory.get(sup!.replacementEntry!.id, { recordRecall: false })?.recallCount).toBe(1)
+    expect(memory.get(feedbackEntry.entry.id, { recordRecall: false })?.recallCount).toBe(0)
+    expect(memory.get(refEntry.entry.id, { recordRecall: false })?.recallCount).toBe(0)
+
+    // 6. Human-auditable Markdown mirror strictly under <dataDir>/memory/<botId>/MEMORY.md (never in workDir/.local)
+    expect(existsSync(mdPath)).toBe(true)
+    expect(existsSync(join(repoA, '.local'))).toBe(false)
+    const mdText = readFileSync(mdPath, 'utf8')
+    expect(mdText).toContain('# Memory — 研发助手 (bot-main)')
+    expect(mdText).toContain('禁止在晚间自动合并 PR')
+    expect(mdText).toContain('存储层已升级至 SQLite WAL v3 + FTS5')
+    expect(mdText).not.toContain('存储层迁移至 SQLite WAL')
+
+    store.close()
+  })
+
+  it('keeps Layer 1 strictly budgeted with many entries and preserves high-priority title anchors when query hits expand', () => {
+    const now = Date.now()
+    const entries: LarkMemoryEntry[] = [
+      {
+        id: 'mem-pin0000001',
+        botId: 'bot-scale',
+        scope: 'workspace',
+        scopeId: '/Users/demo/repo',
+        type: 'feedback',
+        title: '配置控制面保持单一真相，避免跨面板冲突',
+        content: '同一行为控制逻辑收口在单一配置面。',
+        tags: ['config', 'ui'],
+        confidence: 'high',
+        pinned: true,
+        status: 'active',
+        createdAtMs: now,
+        updatedAtMs: now,
+        lastVerifiedAtMs: now,
+        recallCount: 0,
+      },
+      ...Array.from({ length: 18 }, (_, i) => ({
+        id: `mem-item${String(i).padStart(6, '0')}`,
+        botId: 'bot-scale',
+        scope: 'bot' as const,
+        scopeId: '',
+        type: (i % 2 === 0 ? 'project' : 'reference') as 'project' | 'reference',
+        title: i === 12 ? '隔离常驻 E2E 验收环境与工作流' : `常规长期记忆条目编号 ${i + 1}`,
+        content:
+          i === 12
+            ? '使用独立的 E2E 测试实例与专用验收群执行 browser-smoke 与 feishu-smoke，全绿后再合入主干并执行优雅排空重启。'
+            : `这是第 ${i + 1} 条用于测试预算控制的模拟长期记忆正文内容，包含足够多的字符以验证截断边界。`,
+        tags: i === 12 ? ['e2e', 'testing'] : [`tag-${i}`],
+        confidence: 'high' as const,
+        pinned: false,
+        status: 'active' as const,
+        createdAtMs: now - i * 1000,
+        updatedAtMs: now - i * 1000,
+        lastVerifiedAtMs: now - i * 1000,
+        recallCount: 0,
+      })),
+    ]
+
+    const result = composeMemoryReminder({
+      botId: 'bot-scale',
+      entries,
+      totalActiveCount: entries.length,
+      queryText: '请问 e2e 验收环境怎么运行 browser-smoke',
+      markdownPath: '/Users/demo/.dsh/lark-bridge/memory/bot-scale/MEMORY.md',
+    })
+    expect(result).toBeDefined()
+    expect(result!.reminder.length).toBeLessThanOrEqual(MEMORY_LAYER1_MAX_CHARS)
+    expect(result!.expandedEntryIds).toEqual(['mem-item000012'])
+    expect(result!.reminder).toContain('browser-smoke 与 feishu-smoke')
+    // Pinned feedback anchor is still preserved in remaining directory
+    expect(result!.reminder).toContain('配置控制面保持单一真相，避免跨面板冲突')
+    // Omitted count note appears when capped by maxEntries/maxChars
+    expect(result!.reminder).toMatch(/另有 \d+ 条/)
+  })
+
+  it('enforces HTTP auth boundaries (CLI soft-archive only, Owner hard-delete) and works end-to-end via lark-bridge memory CLI', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir('work-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+
+    store.upsertBot({
+      id: 'cli-bot',
+      name: 'CLI 测试助手',
+      enabled: true,
+      larkAppId: 'cli_demo_cli',
+      larkAppSecret: 'sec_demo_cli',
+      defaultWorkingDir: workDir,
+    })
+
+    const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:3880')
+    const fakeCtx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as Context
+    const manager = {
+      store,
+      memory,
+      cliAuth,
+      listBotStatuses: () => [],
+      resolveAgentContext: (sid?: string) =>
+        sid === 'sess-ctx-1'
+          ? { botId: 'cli-bot', chatId: 'oc_ctx_chat', workingDir: workDir }
+          : {},
+    } as unknown as LarkBridgeManager
+
+    const admitter: ConnectionAdmitter = {
+      admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+    }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+
+    // 1. CLI Bearer can create & auto-infer botId + chatId scope from sessionId
+    const createRes = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/lark-bridge/memory',
+      headers: { authorization: `Bearer ${cliAuth.token}` },
+      body: {
+        sessionId: 'sess-ctx-1',
+        scope: 'chat',
+        type: 'user',
+        title: '群内汇报偏好',
+        content: '先给结论与数据，再列细节。',
+      },
+    })
+    expect(createRes.status).toBe(201)
+    const createdId = String((createRes.json.entry as { id: string }).id)
+    expect((createRes.json.entry as { botId: string; scopeId: string }).botId).toBe('cli-bot')
+    expect((createRes.json.entry as { scopeId: string }).scopeId).toBe('oc_ctx_chat')
+
+    // GET /bots reports activeMemoryCount
+    const botsRes = await invokeHandler(handler, { url: '/api/lark-bridge/bots' })
+    expect(botsRes.status).toBe(200)
+    const botList = botsRes.json.bots as Array<{ id: string; activeMemoryCount?: number }>
+    expect(botList.find((b) => b.id === 'cli-bot')?.activeMemoryCount).toBe(1)
+
+    // 2. CLI Bearer is FORBIDDEN from physical hard delete (?hard=1)
+    const cliHardDel = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: `/api/lark-bridge/memory/${encodeURIComponent(createdId)}?hard=1`,
+      headers: { authorization: `Bearer ${cliAuth.token}` },
+    })
+    expect(cliHardDel.status).toBe(403)
+    expect(cliHardDel.json.error).toBe('owner_web_session_required')
+
+    // 3. Spin up real ephemeral loopback HTTP server & exercise real `lark-bridge memory` CLI commands
+    const server = createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    const addr = server.address() as { port: number }
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/lark-bridge`
+
+    try {
+      const runCli = async (args: string[]) => {
+        const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
+          env: {
+            ...process.env,
+            LARK_BRIDGE_API_URL: apiBaseUrl,
+            LARK_BRIDGE_CLI_TOKEN: cliAuth.token,
+            DSH_SESSION_ID: 'sess-ctx-1',
+          },
+          encoding: 'utf8',
+        })
+        return JSON.parse(stdout) as Record<string, unknown>
+      }
+
+      const upserted = await runCli([
+        'memory',
+        'upsert',
+        '--type',
+        'feedback',
+        '--title',
+        '接口测试使用模拟桩',
+        '--content',
+        '禁止在自动化单测中请求线上外部 API。',
+        '--tags',
+        'testing,mock',
+        '--pin',
+      ])
+      expect(upserted.ok).toBe(true)
+      const memId = String((upserted.entry as { id: string }).id)
+
+      // Owner Web UI live search must NOT increment recallCount
+      const webSearch = await invokeHandler(handler, {
+        url: `/api/lark-bridge/memory?botId=cli-bot&q=${encodeURIComponent('模拟桩')}`,
+      })
+      expect(webSearch.status).toBe(200)
+      expect(memory.get(memId, { recordRecall: false })?.recallCount).toBe(0)
+
+      // CLI `memory search` DOES count as a real Agent recall
+      const searched = await runCli(['memory', 'search', '模拟桩'])
+      expect(searched.ok).toBe(true)
+      expect((searched.entries as Array<{ id: string }>).map((e) => e.id)).toContain(memId)
+      expect(memory.get(memId, { recordRecall: false })?.recallCount).toBe(1)
+
+      const got = await runCli(['memory', 'get', memId])
+      expect((got.entry as { pinned: boolean }).pinned).toBe(true)
+      expect((got.entry as { recallCount: number }).recallCount).toBe(2)
+
+      const superseded = await runCli([
+        'memory',
+        'supersede',
+        memId,
+        '--reason',
+        '补充离线契约测试要求',
+        '--title',
+        '接口测试使用模拟桩与契约测试',
+        '--content',
+        '所有单测使用本地模拟桩，并覆盖契约边界。',
+      ])
+      expect(superseded.ok).toBe(true)
+      const replacementId = String((superseded.replacementEntry as { id: string }).id)
+      expect((superseded.oldEntry as { status: string }).status).toBe('superseded')
+
+      const forgotten = await runCli(['memory', 'forget', replacementId, '--reason', '测试清理'])
+      expect(forgotten.ok).toBe(true)
+      expect((forgotten.entry as { status: string }).status).toBe('archived')
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+
+    // 4. Owner Web session CAN physically hard-delete
+    const ownerHardDel = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: `/api/lark-bridge/memory/${encodeURIComponent(createdId)}?hard=1`,
+    })
+    expect(ownerHardDel.status).toBe(200)
+    expect(memory.get(createdId, { recordRecall: false })).toBeUndefined()
+
+    store.close()
+  })
+
+  it('derives workingDir from real AgentToolFacade across executingTurn/binding/reminder/schedule and enforces upsert supersede & bot isolation', async () => {
+    const dataDir = makeTempDir('lark-mem-ctx-')
+    const repoMain = makeTempDir('repo-main-')
+    const repoOther = makeTempDir('repo-other-')
+    const repoReminder = makeTempDir('repo-rem-')
+    const store = new LarkBridgeStore(dataDir)
+
+    store.upsertBot({
+      id: 'bot-a',
+      name: '助手 A',
+      enabled: false,
+      larkAppId: 'cli_mem_a',
+      larkAppSecret: 'sec_a',
+      defaultWorkingDir: repoMain,
+    })
+    store.upsertBot({
+      id: 'bot-b',
+      name: '助手 B',
+      enabled: false,
+      larkAppId: 'cli_mem_b',
+      larkAppSecret: 'sec_b',
+      defaultWorkingDir: repoOther,
+    })
+    store.upsertBinding({
+      routeKey: 'cli_mem_a:oc_team:om_root_1',
+      botId: 'bot-a',
+      botName: '助手 A',
+      larkAppId: 'cli_mem_a',
+      chatId: 'oc_team',
+      chatName: '研发群',
+      workspaceName: 'repo-main',
+      sessionId: 'sess-binding-1',
+      agentPreset: 'standard',
+      workingDir: repoMain,
+      trigger: 'mention',
+      createdAtMs: 1000,
+      lastActivityMs: 1000,
+    })
+    store.upsertReminder({
+      id: 'rem-ctx-1',
+      title: '核查任务',
+      prompt: '核查状态',
+      scheduledAt: '2026-11-26T01:00:00.000Z',
+      status: 'running',
+      workingDir: repoReminder,
+      lastSessionId: 'sess-rem-1',
+      origin: {
+        botId: 'bot-a',
+        botName: '助手 A',
+        larkAppId: 'cli_mem_a',
+        chatType: 'group',
+        chatId: 'oc_team',
+        deliveryMode: 'thread',
+      },
+      mentions: [{ openId: 'ou_owner', name: 'Alex' }],
+      createdAtMs: 1000,
+      updatedAtMs: 1000,
+    })
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      sessions: {
+        get: (sid: string) =>
+          sid === 'sess-sched-1' ? { id: sid, header: { cwd: repoOther } } : undefined,
+      },
+      llm: { listProviders: () => [] },
+      on: () => () => {},
+      get: () => undefined,
+    } as unknown as Context
+
+    const manager = new LarkBridgeManager(
+      fakeCtx,
+      {
+        dataDir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 50,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    // Inject active executing turn (PR #43 highest-priority path) and schedule context
+    vi.spyOn(manager.inbound, 'getExecutingTurnContext').mockImplementation((sid: string) =>
+      sid === 'sess-exec-1'
+        ? {
+            botId: 'bot-a',
+            larkAppId: 'cli_mem_a',
+            chatId: 'oc_team',
+            chatType: 'group',
+            chatName: '研发群',
+            workingDir: repoMain,
+            routeKey: 'cli_mem_a:oc_team:om_exec_1',
+            messageId: 'om_exec_1',
+            replyMode: 'new-topic',
+            replyToMessageId: 'om_exec_1',
+            replyInThread: true,
+          }
+        : undefined,
+    )
+    vi.spyOn(manager.schedules, 'getActiveSessionContext').mockImplementation((sid: string) =>
+      sid === 'sess-sched-1'
+        ? {
+            scheduleId: 'sched-1',
+            title: '每日巡检',
+            deliveryMode: 'chat',
+            notifyOn: 'non_empty',
+            targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+          }
+        : undefined,
+    )
+
+    // 1. Real resolveAgentContext returns workingDir across all 4 bound paths
+    expect(manager.resolveAgentContext('sess-exec-1').workingDir).toBe(repoMain)
+    expect(manager.resolveAgentContext('sess-binding-1').workingDir).toBe(repoMain)
+    expect(manager.resolveAgentContext('sess-rem-1').workingDir).toBe(repoReminder)
+    expect(manager.resolveAgentContext('sess-sched-1').workingDir).toBe(repoOther)
+
+    // 2. HTTP /memory with scope=workspace derives scopeId automatically via executingTurn
+    const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+    const cliHeaders = { authorization: `Bearer ${manager.cliAuth.token}` }
+
+    const otherWsMem = manager.memory.upsert({
+      botId: 'bot-a',
+      scope: 'workspace',
+      scopeId: repoOther,
+      type: 'project',
+      title: '其他仓库规范',
+      content: '仅属于 repoOther。',
+    })
+    const createdWs = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/lark-bridge/memory',
+      headers: cliHeaders,
+      body: {
+        sessionId: 'sess-exec-1',
+        scope: 'workspace',
+        type: 'project',
+        title: '主仓库测试规范',
+        content: '必须通过全量单元测试。',
+      },
+    })
+    expect(createdWs.status).toBe(201)
+    expect((createdWs.json.entry as { scopeId: string }).scopeId).toBe(repoMain)
+
+    const listedWs = await invokeHandler(handler, {
+      url: '/api/lark-bridge/memory?sessionId=sess-exec-1&scope=workspace',
+      headers: cliHeaders,
+    })
+    expect(listedWs.status).toBe(200)
+    const ids = (listedWs.json.entries as Array<{ id: string }>).map((e) => e.id)
+    expect(ids).toContain((createdWs.json.entry as { id: string }).id)
+    expect(ids).not.toContain(otherWsMem.entry.id)
+
+    // 3. Upsert updating an existing id WITH supersedesId still transitions old entry to superseded
+    const oldFact = manager.memory.upsert({
+      botId: 'bot-a',
+      scope: 'bot',
+      type: 'reference',
+      title: '旧版接口地址',
+      content: '使用 v1 端点。',
+    })
+    const targetFact = manager.memory.upsert({
+      botId: 'bot-a',
+      scope: 'bot',
+      type: 'reference',
+      title: '新版接口地址',
+      content: '使用 v2 端点。',
+    })
+    const updatedWithSupersede = manager.memory.upsert({
+      id: targetFact.entry.id,
+      botId: 'bot-a',
+      scope: 'bot',
+      type: 'reference',
+      title: '新版接口地址（最终）',
+      content: '全量切换至 v2 端点。',
+      supersedesId: oldFact.entry.id,
+      supersedeReason: 'v1 已下线',
+    })
+    expect(updatedWithSupersede.action).toBe('updated')
+    expect(updatedWithSupersede.supersededEntry?.id).toBe(oldFact.entry.id)
+    expect(updatedWithSupersede.supersededEntry?.status).toBe('superseded')
+    expect(manager.memory.get(oldFact.entry.id, { recordRecall: false })?.supersededBy).toBe(
+      targetFact.entry.id,
+    )
+
+    // 4. Cross-bot overwrite via explicit id is rejected
+    expect(() =>
+      manager.memory.upsert({
+        id: targetFact.entry.id,
+        botId: 'bot-b',
+        scope: 'bot',
+        type: 'reference',
+        title: '越权篡改',
+        content: '尝试覆写其他智能体的记忆。',
+      }),
+    ).toThrow(/禁止跨智能体修改/)
+    expect(manager.memory.get(targetFact.entry.id, { recordRecall: false })?.botId).toBe('bot-a')
+
+    await manager.stop()
+  })
+})

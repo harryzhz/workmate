@@ -1,0 +1,19 @@
+{
+  "name": "@workmate/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "workmate": "./bin/workmate.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@workmate/channel-lark": "workspace:*",
+    "@workmate/workbench": "workspace:*"
+  },
+  "scripts": {
+    "build": "echo '@workmate/cli ready'",
+    "typecheck": "echo '@workmate/cli typecheck ok'",
+    "clean": "echo 'nothing to clean'"
+  }
+}

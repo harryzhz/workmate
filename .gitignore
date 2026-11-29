@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+!.env.example
+.local/
+.worktrees/
+.workmate/
+*.tgz
+*.db
+*.db-wal
+*.db-shm
