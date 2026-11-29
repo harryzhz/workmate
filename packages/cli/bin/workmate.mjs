@@ -543,7 +543,7 @@ async function runStatus(args) {
   let dbStatus = null
   try {
     if (existsSync(join(dataDir, 'lark-bridge.db'))) {
-      dbStatus = runDbCliCommand('status', { dataDir })
+      dbStatus = runDbCliCommand('status', { 'data-dir': dataDir })
     }
   } catch {
     // Ignore offline db inspection errors.
