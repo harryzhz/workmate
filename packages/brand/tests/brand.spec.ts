@@ -169,7 +169,7 @@ describe('@workmate/brand', () => {
     expect(badgeNode.props['data-workmate-dsh-badge']).toBe('true')
     expect(badgeNode.props.title).toBe(WORKMATE_POWERED_BY_TOOLTIP)
     expect(badgeNode.props.children).toBe(WORKMATE_POWERED_BY_BADGE)
-    expect(badgeNode.props.children).toBe('on DSH')
+    expect(badgeNode.props.children).toBe('base DSH')
   })
 
   it('overrides conversation hero headline and preview badge in locale dictionaries', () => {
@@ -184,7 +184,7 @@ describe('@workmate/brand', () => {
     expect(applyConversationHeroCopy(locale)).toBe(true)
     expect(zhDict['hero.headline']).toBe('与工作搭子并肩协作')
     expect(zhDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_ZH)
-    expect(zhDict['hero.preview']).toBe('on DSH')
+    expect(zhDict['hero.preview']).toBe('base DSH')
     expect(zhDict['hero.preview']).toBe(WORKMATE_HERO_BADGE)
     expect(enDict['hero.headline']).toBe(WORKMATE_HERO_HEADLINE_EN)
     expect(enDict['hero.preview']).toBe(WORKMATE_HERO_BADGE_EN)

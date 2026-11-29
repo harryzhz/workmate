@@ -1,7 +1,7 @@
 import { useId, type ComponentType, type ReactNode } from 'react'
 
 export const WORKMATE_PRODUCT_TITLE = 'WorkMate'
-export const WORKMATE_POWERED_BY_BADGE = 'on DSH'
+export const WORKMATE_POWERED_BY_BADGE = 'base DSH'
 export const WORKMATE_POWERED_BY_TOOLTIP = 'Powered by DeepSeek Harness (DSH)'
 export const WORKMATE_HERO_HEADLINE_ZH = '与工作搭子并肩协作'
 export const WORKMATE_HERO_HEADLINE_EN = 'Work Alongside Your WorkMate'
