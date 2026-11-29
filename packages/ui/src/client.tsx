@@ -32,6 +32,7 @@ import {
 import { ReminderEditDialog } from './components/ReminderEditDialog.js'
 import { ScheduleConfigDialog } from './components/ScheduleConfigDialog.js'
 import { installSessionModelFilter } from './session-model-filter.js'
+import { installSessionTitleRetention, type SessionTitleRetentionScope } from './session-title-retention.js'
 import { installWorkspaceStreamGuard, type WorkspaceStreamGuardScope } from './workspace-stream-guard.js'
 import {
   activateDshSession,
@@ -986,6 +987,10 @@ export function apply(ctx: ClientContext): void {
 
   ctx.inject?.(['modelDirectories', 'sessions'], (scope) => {
     installSessionModelFilter(scope)
+  })
+
+  ctx.inject?.(['sessions'], (scope: SessionTitleRetentionScope) => {
+    installSessionTitleRetention(scope)
   })
 
   ctx.inject?.(

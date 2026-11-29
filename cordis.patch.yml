@@ -10,6 +10,13 @@
   config:
     welcomeNoticeVersion: '2026-09-28.1'
 
+# Raise multiplexed WebSocket Ping interval from DSH's 2s localhost default (4s kill threshold)
+# to 15s (30s dead-peer tolerance) so remote VPN / Wi-Fi / mobile clients and throttled tabs
+# do not repeatedly disconnect on brief packet-loss retransmissions.
+- id: typert-gateway
+  config:
+    websocketHeartbeatIntervalMs: 15000
+
 - id: agent-loop
   disabled: true
 
