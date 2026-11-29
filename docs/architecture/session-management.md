@@ -3,7 +3,7 @@
 本文档系统说明 `workmate` 在飞书（Lark）消息拓扑与 DeepSeek Harness（DSH）会话之间的映射、路由、复用、热切换与自动归档机制，并给出典型配置模式下的端到端示例。
 
 > 核心源码参考：
-> - 路由与上下文协议：[packages/channel-lark/src/router.ts](../../packages/channel-lark/src/router.ts)、[packages/channel-lark/src/types.ts](../../packages/channel-lark/src/types.ts)、[packages/channel-lark/src/lark-transport.ts](../../packages/channel-lark/src/lark-transport.ts)
+> - 路由与上下文协议：[packages/channels/lark/src/router.ts](../../packages/channels/lark/src/router.ts)、[packages/channels/lark/src/types.ts](../../packages/channels/lark/src/types.ts)、[packages/channels/lark/src/lark-transport.ts](../../packages/channels/lark/src/lark-transport.ts)
 > - 会话编排与生命周期：[packages/workbench/src/session-coordinator.ts](../../packages/workbench/src/session-coordinator.ts)、[packages/workbench/src/inbound-pipeline.ts](../../packages/workbench/src/inbound-pipeline.ts)、[packages/workbench/src/store.ts](../../packages/workbench/src/store.ts)、[packages/workbench/src/workspace-grouping.ts](../../packages/workbench/src/workspace-grouping.ts)
 > - 特殊会话与交互入口：[packages/workbench/src/slash-commands.ts](../../packages/workbench/src/slash-commands.ts)、[packages/workbench/src/schedule-notifier.ts](../../packages/workbench/src/schedule-notifier.ts)、[packages/workbench/src/reminder-service.ts](../../packages/workbench/src/reminder-service.ts)、[packages/workbench/src/dreaming-service.ts](../../packages/workbench/src/dreaming-service.ts)
 
@@ -96,7 +96,7 @@ flowchart LR
 
 ## 4. 五级入站路由决策链
 
-每条经 WebSocket 长连接到达的消息先通过 `MessageDeduplicator`（按 `{larkAppId}:{messageId}` 去重），过滤禁用智能体与机器人自发消息后，严格按 **1 → 5 短路优先级** 路由（[router.ts:417-687](../../packages/channel-lark/src/router.ts#L417-L687)）：
+每条经 WebSocket 长连接到达的消息先通过 `MessageDeduplicator`（按 `{larkAppId}:{messageId}` 去重），过滤禁用智能体与机器人自发消息后，严格按 **1 → 5 短路优先级** 路由（[router.ts:417-687](../../packages/channels/lark/src/router.ts#L417-L687)）：
 
 ```mermaid
 flowchart TD
@@ -286,7 +286,7 @@ sequenceDiagram
 > - **统一触发与到期核查（`proactive.remindersEnabled`）**：在 Bot 参与的对话（`@Bot`、活跃话题、私聊、Dreaming）及已启用主动监听的群内统一识别待跟进事项（含发版承诺、变更止损复查、待审、未来/下周日程与群内委派 `A @ B`），不再在未开监听的群做全局 `A @ B` 隐式旁听；到期拉起独立会话（自动注入 Bot/群 `<role>` 与 `<memory>`）并同时核查原话题与群主消息流，若负责人已回应但未给最终结果则在链额内自动顺延复查，逾期未回应则直接 `@负责人` 询问进展并按需 `cc` 关注人。
 > - **链条护栏**：首条提醒可按实际约定设到任意未来日期（如“下周三”）；同一跟进链限制续查深度 ≤ 3、提示词 ≤ 2400 字符且同话题去重；链式续查窗口从首次触发基准起算、最长跨度 ≤ 14 天（支持跨周末/跨周顺延），递增退避 10 / 30 / 60 分钟，且续查自动继承父提醒主负责人与抄送人。
 > - **非阻塞并发与重启补跑**：到期队列按上限 3 并发派发，互不阻塞；若服务重启时存在 2 小时内中断的 `running` 提醒，自动重排补跑 1 次（`retryCount` 记录补跑次数），超次后归档为 `error`。
-> - **夜间与非工作日免打扰（确定性工具判定）**：Bot 启用夜间免打扰（默认 `00:00–08:00`）或非工作日免打扰（`skipNonWorkdays`，兼容旧 `skipWeekends`）后，普通优先级（`normal`）提醒若落入静默时段、周末或中国法定节假日，将通过 `packages/channel-lark/src/workday.ts` 确定性日历自动顺延至下一个真实工作日早晨（调休补班按工作日正常触发，记录 `deferredFromScheduledAt` 与 `deferredReason`）；周期性定时任务同样支持 `skipNonWorkdays` 非工作日静默跳过推送；高优提醒（`--urgency high`）允许穿透免打扰按时触发。大模型需要判断某日是否工作日/节假日时统一调用 `workmate workday [YYYY-MM-DD]`，禁止自行推算。
+> - **夜间与非工作日免打扰（确定性工具判定）**：Bot 启用夜间免打扰（默认 `00:00–08:00`）或非工作日免打扰（`skipNonWorkdays`，兼容旧 `skipWeekends`）后，普通优先级（`normal`）提醒若落入静默时段、周末或中国法定节假日，将通过 `packages/channels/lark/src/workday.ts` 确定性日历自动顺延至下一个真实工作日早晨（调休补班按工作日正常触发，记录 `deferredFromScheduledAt` 与 `deferredReason`）；周期性定时任务同样支持 `skipNonWorkdays` 非工作日静默跳过推送；高优提醒（`--urgency high`）允许穿透免打扰按时触发。大模型需要判断某日是否工作日/节假日时统一调用 `workmate workday [YYYY-MM-DD]`，禁止自行推算。
 
 ---
 

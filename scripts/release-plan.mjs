@@ -16,7 +16,7 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const VERSIONED_PACKAGE_PATHS = [
   'package.json',
   'packages/brand/package.json',
-  'packages/channel-lark/package.json',
+  'packages/channels/lark/package.json',
   'packages/runtimes/shared-stdio/package.json',
   'packages/runtimes/codex/package.json',
   'packages/runtimes/acp/package.json',

@@ -79,7 +79,7 @@ importers:
         specifier: ^19.0.0
         version: 19.3.1
 
-  packages/channel-lark:
+  packages/channels/lark:
     dependencies:
       '@larksuiteoapi/node-sdk':
         specifier: 1.73.0
@@ -102,7 +102,7 @@ importers:
         version: 0.2.2-rc.5(4c89d38c6582e5317e5b20802caf0cb0)
       '@workmate/channel-lark':
         specifier: workspace:*
-        version: link:../channel-lark
+        version: link:../channels/lark
       '@workmate/workbench':
         specifier: workspace:*
         version: link:../workbench
@@ -196,7 +196,7 @@ importers:
         version: link:../brand
       '@workmate/channel-lark':
         specifier: workspace:*
-        version: link:../channel-lark
+        version: link:../channels/lark
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 4.1.0

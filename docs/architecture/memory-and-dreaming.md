@@ -3,7 +3,7 @@
 本文档说明 `workmate` 跨运行时长期记忆（**Memory**）与离线整理（**Auto-Dream**）的整体架构、数据模型、存储与混合检索机制、两层渐进披露协议、鉴权边界及磁盘产物组织。
 
 > 核心源码参考：
-> - 领域协议与纯函数（零 DSH 依赖）：[packages/channel-lark/src/memory.ts](../../packages/channel-lark/src/memory.ts)、[packages/channel-lark/src/dreaming.ts](../../packages/channel-lark/src/dreaming.ts)
+> - 领域协议与纯函数（零 DSH 依赖）：[packages/channels/lark/src/memory.ts](../../packages/channels/lark/src/memory.ts)、[packages/channels/lark/src/dreaming.ts](../../packages/channels/lark/src/dreaming.ts)
 > - 存储迁移与仓储：[packages/workbench/src/storage/migrations/003-memory.ts](../../packages/workbench/src/storage/migrations/003-memory.ts)、[packages/workbench/src/storage/memory-repo.ts](../../packages/workbench/src/storage/memory-repo.ts)
 > - 服务编排、首轮注入与 HTTP 路由：[packages/workbench/src/memory-service.ts](../../packages/workbench/src/memory-service.ts)、[packages/workbench/src/inbound-pipeline.ts](../../packages/workbench/src/inbound-pipeline.ts)、[packages/workbench/src/http-memory-routes.ts](../../packages/workbench/src/http-memory-routes.ts)、[packages/workbench/src/dreaming-service.ts](../../packages/workbench/src/dreaming-service.ts)
 > - CLI、技能文档与控制台 UI：[packages/cli/bin/workmate.mjs](../../packages/cli/bin/workmate.mjs)、[skills/workmate/SKILL.md](../../skills/workmate/SKILL.md)、[packages/ui/src/views/MemoryView.tsx](../../packages/ui/src/views/MemoryView.tsx)、[packages/ui/src/components/MemoryEditDialog.tsx](../../packages/ui/src/components/MemoryEditDialog.tsx)、[packages/ui/src/components/ExperimentalSection.tsx](../../packages/ui/src/components/ExperimentalSection.tsx)
@@ -32,7 +32,7 @@ Memory 系统将长期记忆下沉为**桥接层一等公民**，做到**运行�
 
 ```mermaid
 flowchart TB
-    subgraph Core["packages/channel-lark (零 DSH 依赖 · 纯协议层)"]
+    subgraph Core["packages/channels/lark (零 DSH 依赖 · 纯协议层)"]
         MemProto["memory.ts\nSchema / 排序打分 / Layer 1 合成\nMEMORY.md 渲染 / 写失败检测"]
         DreamProto["dreaming.ts\n4-Phase Auto-Dream Prompt 合成"]
     end

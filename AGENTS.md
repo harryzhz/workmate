@@ -7,7 +7,7 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 | 目录 | 包名 | 职责 |
 | --- | --- | --- |
 | `packages/brand` | `@workmate/brand` | 白标外壳（品牌 Logo / 字标 / 新会话首页标语 / HTML 标题与 Favicon / 工作区树默认偏好） |
-| `packages/channel-lark` | `@workmate/channel-lark` | 飞书渠道协议核心（零宿主依赖：WebSocket 长连接、卡片、思维链、记忆/分流/主动跟进算法） |
+| `packages/channels/lark` | `@workmate/channel-lark` | 飞书渠道协议核心（零宿主依赖：WebSocket 长连接、卡片、思维链、记忆/分流/主动跟进算法） |
 | `packages/runtimes/*` | `@workmate/runtimes` | 外部 Coding Agent 运行时（Codex / Antigravity / Claude Code / TRAE CLI） |
 | `packages/workbench` | `@workmate/workbench` | 数字伙伴核心服务（SQLite 状态与记忆库、Auto-Dream、分流、委派跟进、驾驶舱指标、数据迁移、HTTP/RPC） |
 | `packages/ui` | `@workmate/ui` | 一级导航页面（驾驶舱 / 控制台 / 记忆库）与配置交互弹窗 |
@@ -32,7 +32,8 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 
 ## 核心红线（每次必守）
 
-- **防腐层与能力驱动**：`packages/channel-lark` 不得依赖任何 `@deepseek-ai/*` 包；工作台与前端统一经 `RuntimeCatalog` / `/api/workmate/runtimes` 动态发现运行时能力，禁止硬编码引擎分支或各 Agent 私有记忆路径。
+- **目录组织约定**：同类多实现模块统一采用子目录分组（`packages/<类别>/<实现>`，如 `packages/channels/lark`、`packages/runtimes/*`），禁止使用连字符平铺（如 `channel-xxx`）。
+- **防腐层与能力驱动**：`packages/channels/lark` 不得依赖任何 `@deepseek-ai/*` 包；工作台与前端统一经 `RuntimeCatalog` / `/api/workmate/runtimes` 动态发现运行时能力，禁止硬编码引擎分支或各 Agent 私有记忆路径。
 - **鉴权与会话安全**：`/api/workmate/*` 与 `/api/workmate-rpc` 必须显式执行 `ctx.connection.admit(req)` 或受限 CLI Bearer Token 的 fail-closed 鉴权；敏感端点严格限定 Owner，绝不向群聊消息泄露主 `launchToken`。
 - **UI 规范与验收标准一致**：修改 `packages/ui` 与 `packages/brand` 必须遵守 [docs/guidelines/ui.md](./docs/guidelines/ui.md)（简洁美观、信息减法优先、复用 `--dsw-*` 令牌零硬编码颜色、所有页面共用统一自适应 `.fb-container`、局部交互不扰全局、配置控件右对齐与原位下钻防双弹框）。
 - **开源与隐私红线**：仓库面向 GitHub 公开，严禁提交真实凭据、Token、运行期状态文件、真实飞书 ID（`cli_*`/`ou_*`/`oc_*`/`on_*`/`om_*`）、真实群名、宿主机真实路径或未脱敏媒体资源，提交前必过 `pnpm run check:privacy`（详见 [SECURITY.md](./SECURITY.md)）。

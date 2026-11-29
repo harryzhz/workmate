@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    Core["packages/channel-lark\n纯 TS 飞书协议/路由/卡片\n(零 DSH 依赖)"]
+    Core["packages/channels/lark\n纯 TS 飞书协议/路由/卡片\n(零 DSH 依赖)"]
     Host["packages/workbench\n薄 DSH Host 插件\n编排/RPC/鉴权/RuntimeCatalog"]
     UI["packages/ui\nDSH Client 插件\ndsh-client-ui-primitives"]
     Bundle["packages/dsh-bundle\nWeb Profile 装配 & workmate CLI"]
@@ -22,7 +22,7 @@ flowchart LR
 
 | 模块路径 | 职责与边界 |
 | --- | --- |
-| `packages/channel-lark` | 纯 TS 飞书多智能体长连接、SDK 脱敏日志与错误码翻译（`lark-logger`）、开放平台与 OAuth 认证、群路由、`<system_reminder>` / `<user_message>` 合成、监听规则、代答协作、卡片与实验性 Dreaming / 主动工作协议层（**零 DSH 依赖**） |
+| `packages/channels/lark` | 纯 TS 飞书多智能体长连接、SDK 脱敏日志与错误码翻译（`lark-logger`）、开放平台与 OAuth 认证、群路由、`<system_reminder>` / `<user_message>` 合成、监听规则、代答协作、卡片与实验性 Dreaming / 主动工作协议层（**零 DSH 依赖**） |
 | `packages/workbench` | 薄 DSH Host 插件：模块化编排（`LarkBridgeManager` 协调 `BotConnectionPool` / `SessionCoordinator` & `SessionActor` / `InboundPipeline` / `AgentToolFacade` / `SessionTitleGuard` / `InstanceLock` / `SplitBrainDetector` / `Diagnostics`）、基于 Node/Electron 原生 `node:sqlite` WAL 的分层仓储与自动迁移引擎（`storage/*`）、Dreaming 离线记忆整理、一次性智能提醒、本地目录浏览、运行时目录聚合、工作区与过期会话归档、定时任务群通知、斜杠命令及 Web / Desktop RPC / CLI 鉴权 API |
 | `packages/ui` | DSH Client 插件：基于 `@deepseek-ai/dsh-client-ui-primitives` 原生组件构建的概览、智能体、群聊、自动化（定时任务 + 提醒事项）与会话管理界面及悬浮配置窗 |
 | `packages/cli` | 统一对外 CLI（`workmate`）：服务生命周期管理（`start/stop/restart/status/logs/open`）、旧版数据迁移与切换（`migrate/cutover`）及全部数字伙伴协作与运维命令 |
@@ -31,7 +31,7 @@ flowchart LR
 
 ## 2. 防腐层与能力驱动约定
 
-- **协议层零宿主依赖**：`packages/channel-lark` 不得反向依赖任何 `@deepseek-ai/*` 包。
+- **协议层零宿主依赖**：`packages/channels/lark` 不得反向依赖任何 `@deepseek-ai/*` 包。
 - **动态运行时发现**：业务桥接层与前端统一通过 `RuntimeCatalog` / `/api/workmate/runtimes` 动态读取 DSH 原生预设及可选的 `ctx.externalRuntimes`（由独立配套插件 `workmate-runtimes` 提供），**禁止硬编码引擎分支**。
 - **记忆路径解耦（跨运行时 Memory）**：桥接层不得感知或硬编码各 Agent 运行时私有的本地记忆文件路径，而是通过统一、运行时无关的 Memory 层（SQLite `memory_entries` + FTS5 trigram 索引 + `$WORKMATE_HOME/workmate/memory/<botId>/MEMORY.md` 只读镜像）提供首轮有界渐进披露注入与 `workmate memory` 按需检索/沉淀/双时态纠偏能力，供所有原生与外部运行时及 Auto-Dream 离线整理共享。
 
