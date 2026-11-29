@@ -120,6 +120,11 @@ async function withShutdownBudget(work: Promise<unknown>, budgetMs: number): Pro
  * - `AgentToolFacade` (CLI/HTTP agent endpoints & proactive schedule/reminder delivery)
  * - `SessionTitleGuard` (isolated DSH host title sanitization & historical reconciliation)
  */
+export interface LiveConnectionLike {
+  readonly authenticatedUrl?: (baseUrl: string) => string
+  readonly fetch?: unknown
+}
+
 export class LarkBridgeManager {
   readonly runtimes: RuntimeCatalog
   readonly schedules: ScheduleNotifier
@@ -152,7 +157,7 @@ export class LarkBridgeManager {
   private readonly drainWaiters = new Set<() => void>()
   private readonly startedAtMs = Date.now()
   private liveWebOrigin = ''
-  private liveConnection?: { authenticatedUrl?: (baseUrl: string) => string }
+  private liveConnection?: LiveConnectionLike
   private liveWebServer?: unknown
   private idleTimer: ReturnType<typeof setInterval> | null = null
   private lastWalCheckpointAtMs = 0
@@ -915,7 +920,7 @@ export class LarkBridgeManager {
 
   bindLiveWebOrigin(
     origin: string,
-    connection?: { authenticatedUrl?: (baseUrl: string) => string },
+    connection?: LiveConnectionLike,
     webServer?: unknown,
   ): void {
     const clean = origin.trim().replace(/\/+$/, '')

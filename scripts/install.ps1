@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 $RepoSlug = 'harryzhz/workmate'
 $PackageName = '@harryzhz/workmate'
 $KernelPackage = '@deepseek-ai/dsh'
-$KernelVersion = '0.2.2-rc.5'
+$KernelVersion = '0.2.3-alpha.3'
 
 if ($Help) {
   Write-Host "WorkMate Windows 安装脚本"
@@ -52,12 +52,18 @@ if ($DryRun) {
 
 $NodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if (-not $NodeCmd) {
-  throw "未检测到 Node.js，请先安装 Node.js >= 22.13.0"
+  throw "未检测到 Node.js，请先安装 Node.js >= 24.22.3（24.x）或 >= 26.13.1"
 }
 $NodeVer = (& node -v).TrimStart('v')
 $Parts = $NodeVer.Split('.')
-if ([int]$Parts[0] -lt 22 -or ([int]$Parts[0] -eq 22 -and [int]$Parts[1] -lt 13)) {
-  throw "当前 Node.js 版本为 v$NodeVer，需要 >= 22.13.0"
+$Major = [int]$Parts[0]
+$Minor = [int]$Parts[1]
+$Patch = [int](($Parts[2] -replace '[^0-9].*$', ''))
+$Supported = ($Major -eq 24 -and ($Minor -gt 22 -or ($Minor -eq 22 -and $Patch -ge 3))) -or
+  ($Major -eq 26 -and ($Minor -gt 13 -or ($Minor -eq 13 -and $Patch -ge 1))) -or
+  ($Major -gt 26)
+if (-not $Supported) {
+  throw "当前 Node.js 版本为 v$NodeVer，需要 Node.js >= 24.22.3（24.x）或 >= 26.13.1"
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $BinDir, $HomeDir | Out-Null
