@@ -10,11 +10,11 @@ afterEach(() => {
 })
 
 describe('Hex Terminal Core plugin & UI icons', () => {
-  it('defines plugin icon.svg with the WorkMate teal-cyan brand palette and mask-free geometry', () => {
+  it('defines plugin icon.svg with the WorkMate obsidian-amber partner palette and mask-free geometry', () => {
     const iconSvg = readFileSync(resolve(import.meta.dirname, '../../../icon.svg'), 'utf8')
     expect(iconSvg).toContain('viewBox="0 0 64 64"')
-    expect(iconSvg).toContain('stop-color="#0F766E"')
-    expect(iconSvg).toContain('stop-color="#0284C7"')
+    expect(iconSvg).toContain('stop-color="#1E293B"')
+    expect(iconSvg).toContain('stop-color="#EA580C"')
     expect(iconSvg).toContain('fill="#FDE68A"')
     // Pure vector paths avoid <mask> ID collisions across embedded or scaled contexts.
     expect(iconSvg).not.toContain('<mask')

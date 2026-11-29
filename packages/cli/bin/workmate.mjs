@@ -2,21 +2,30 @@
 /**
  * Unified WorkMate CLI (`workmate`).
  *
- * Host lifecycle commands:
- *   workmate up|web|start [--port 3980] [--host auto|127.0.0.1|<IP>] [--home <dir>] [--no-open] [--profile web]
- *   workmate home
+ * Host service lifecycle & migration commands:
+ *   workmate start|up|web [--port 3980] [--host auto|127.0.0.1|<IP>] [--home <dir>] [-d|--daemon] [--no-open]
+ *   workmate stop [--home <dir>] [--timeout 10]
+ *   workmate restart [same options as start]
+ *   workmate status [--home <dir>] [--show-token] [--json]
+ *   workmate logs [--tail 80] [--home <dir>]
+ *   workmate open [--home <dir>] [--print-only]
+ *   workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--json]
+ *   workmate home [--home <dir>]
  *
- * Digital teammate & workbench helper commands (auto-detects current session context):
+ * Digital partner & console helper commands:
  *   context, bots, chats, members, users, send, silence, history, message,
  *   memory, workday, reminder, worktree, schedule, db, lifecycle, plugin, doctor
  */
 import { spawn, spawnSync } from 'node:child_process'
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -24,19 +33,26 @@ import {
 import { homedir, networkInterfaces } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { migrateFromDshHome, runDbCliCommand } from '@workmate/workbench/db-cli'
 import { runWorkmateHelperCli } from './workmate-helper.mjs'
 
 const WORKMATE_PACKAGE_NAME = '@harryzhz/workmate'
 const DEFAULT_PORT = 3980
+const DAEMON_META_FILENAME = 'workmate-daemon.json'
 
-const TOP_HELP = `workmate — WorkMate 数字同事工作台统一 CLI
+const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
 
-服务启动与宿主管理：
-  workmate up [--port 3980] [--host auto|127.0.0.1|<IP>] [--home <目录>] [--no-open] [--profile web]
-  workmate web [同 up]
+独立服务启停与管理：
+  workmate start|up|web [--port 3980] [--host auto|127.0.0.1|<IP>] [--home <目录>] [-d|--daemon] [--no-open]
+  workmate stop [--home <目录>] [--timeout 10]
+  workmate restart [--port 3980] [--host auto|127.0.0.1|<IP>] [--home <目录>]
+  workmate status [--home <目录>] [--show-token] [--json]
+  workmate logs [--tail 80] [--home <目录>]
+  workmate open [--home <目录>] [--print-only]
+  workmate migrate [--from ~/.dsh] [--to ~/.workmate] [--dry-run] [--force] [--no-sessions] [--json]
   workmate home [--home <目录>]
 
-数字同事协作与运维命令：
+数字伙伴协作与运维命令：
   workmate context | bots | chats | members | users | send | silence | history | message
   workmate memory <list|search|get|upsert|supersede|forget>
   workmate reminder <list|create|update|cancel|run>
@@ -64,6 +80,56 @@ function detectLanIpv4() {
     }
   }
   return '127.0.0.1'
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+function daemonMetaPath(workmateHome) {
+  return join(workmateHome, DAEMON_META_FILENAME)
+}
+
+function readDaemonMeta(workmateHome) {
+  const file = daemonMetaPath(workmateHome)
+  if (!existsSync(file)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (parsed && typeof parsed === 'object') return parsed
+  } catch {
+    // Ignore corrupted metadata.
+  }
+  return null
+}
+
+function writeDaemonMeta(workmateHome, meta) {
+  mkdirSync(workmateHome, { recursive: true })
+  writeFileSync(daemonMetaPath(workmateHome), `${JSON.stringify(meta, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+}
+
+function removeDaemonMeta(workmateHome) {
+  rmSync(daemonMetaPath(workmateHome), { force: true })
+}
+
+function extractLaunchUrlFromLog(logFile) {
+  if (!existsSync(logFile)) return undefined
+  const text = readFileSync(logFile, 'utf8')
+  const matches = [...text.matchAll(/https?:\/\/[^\s"'<>]+\?token=[^\s"'<>]+/g)]
+  return matches.at(-1)?.[0]
+}
+
+function redactLaunchUrl(url) {
+  if (!url) return undefined
+  return url.replace(/([?&]token=)[^&\s]+/i, '$1***')
 }
 
 function locatePackageRoot() {
@@ -95,7 +161,6 @@ function locateKernelBinary(packageRoot) {
   for (const bin of localCandidates) {
     if (existsSync(bin)) return bin
   }
-  // Fall back to system/global kernel binary on PATH.
   const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['dsh'], {
     encoding: 'utf8',
   })
@@ -103,7 +168,7 @@ function locateKernelBinary(packageRoot) {
     const found = probe.stdout.trim().split(/\r?\n/)[0]?.trim()
     if (found && existsSync(found)) return found
   }
-  throw new Error('未找到 WorkMate 运行内核（@deepseek-ai/dsh）。请先执行 pnpm install 或安装运行内核。')
+  throw new Error('未找到 WorkMate 运行内核（@deepseek-ai/dsh）。请先执行 pnpm install 或运行安装脚本。')
 }
 
 function ensureWorkmateProfile(workmateHome, profileName, packageRoot) {
@@ -162,7 +227,6 @@ function ensureWorkmateProfile(workmateHome, profileName, packageRoot) {
     writeFileSync(patchPath, '[]\n', 'utf8')
   }
 
-  // Ensure profile node_modules/@harryzhz/workmate points directly to packageRoot.
   const scopeDir = join(profileDir, 'node_modules', '@harryzhz')
   mkdirSync(scopeDir, { recursive: true })
   const linkPath = join(scopeDir, 'workmate')
@@ -190,12 +254,23 @@ function ensureWorkmateProfile(workmateHome, profileName, packageRoot) {
   return profileDir
 }
 
-function parseUpArgs(args) {
-  let port = String(DEFAULT_PORT)
-  let host = 'auto'
+function parseServiceArgs(args) {
+  let port
+  let host
   let home
   let profile = 'web'
   let noOpen = false
+  let daemon = false
+  let showToken = false
+  let json = false
+  let printOnly = false
+  let tail = 80
+  let timeoutSec = 10
+  let from
+  let to
+  let dryRun = false
+  let force = false
+  let noSessions = false
   const passthrough = []
 
   for (let i = 0; i < args.length; i += 1) {
@@ -216,24 +291,88 @@ function parseUpArgs(args) {
       profile = args[++i]
     } else if (token.startsWith('--profile=')) {
       profile = token.slice('--profile='.length)
+    } else if (token === '--from' && args[i + 1]) {
+      from = args[++i]
+    } else if (token.startsWith('--from=')) {
+      from = token.slice('--from='.length)
+    } else if (token === '--to' && args[i + 1]) {
+      to = args[++i]
+    } else if (token.startsWith('--to=')) {
+      to = token.slice('--to='.length)
+    } else if (token === '--tail' && args[i + 1]) {
+      tail = Math.max(1, Number(args[++i]) || 80)
+    } else if (token.startsWith('--tail=')) {
+      tail = Math.max(1, Number(token.slice('--tail='.length)) || 80)
+    } else if (token === '--timeout' && args[i + 1]) {
+      timeoutSec = Math.max(1, Number(args[++i]) || 10)
+    } else if (token.startsWith('--timeout=')) {
+      timeoutSec = Math.max(1, Number(token.slice('--timeout='.length)) || 10)
     } else if (token === '--no-open') {
       noOpen = true
+    } else if (token === '-d' || token === '--daemon') {
+      daemon = true
+    } else if (token === '--show-token') {
+      showToken = true
+    } else if (token === '--json') {
+      json = true
+    } else if (token === '--print-only') {
+      printOnly = true
+    } else if (token === '--dry-run') {
+      dryRun = true
+    } else if (token === '--force') {
+      force = true
+    } else if (token === '--no-sessions') {
+      noSessions = true
     } else {
       passthrough.push(token)
     }
   }
 
+  const rawHost = host ?? 'auto'
   const resolvedHost =
-    host === 'auto' ? detectLanIpv4() : host === 'loopback' ? '127.0.0.1' : host
+    rawHost === 'auto' ? detectLanIpv4() : rawHost === 'loopback' ? '127.0.0.1' : rawHost
 
-  return { port, host: resolvedHost, home, profile, noOpen, passthrough }
+  return {
+    port: String(port ?? DEFAULT_PORT),
+    explicitPort: port,
+    host: resolvedHost,
+    explicitHost: host,
+    home,
+    profile,
+    noOpen,
+    daemon,
+    showToken,
+    json,
+    printOnly,
+    tail,
+    timeoutSec,
+    from,
+    to,
+    dryRun,
+    force,
+    noSessions,
+    passthrough,
+  }
 }
 
-async function runUp(args) {
-  const opts = parseUpArgs(args)
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+async function runStart(args, forceDaemon = false) {
+  const opts = parseServiceArgs(args)
+  const daemonMode = forceDaemon || opts.daemon
   const workmateHome = resolveWorkmateHome(opts.home)
   const packageRoot = locatePackageRoot()
   const kernelBin = locateKernelBinary(packageRoot)
+
+  const existing = readDaemonMeta(workmateHome)
+  if (existing && isPidAlive(existing.pid)) {
+    console.log(`WorkMate 已在运行中 (PID ${existing.pid})`)
+    console.log(`  访问地址: ${existing.launchUrl || `http://${existing.host}:${existing.port}`}`)
+    console.log(`  数据目录: ${workmateHome}`)
+    return
+  }
 
   ensureWorkmateProfile(workmateHome, opts.profile, packageRoot)
 
@@ -244,9 +383,61 @@ async function runUp(args) {
     opts.host,
     '--port',
     opts.port,
-    ...(opts.noOpen ? ['--no-open'] : []),
+    ...(opts.noOpen || daemonMode ? ['--no-open'] : []),
     ...opts.passthrough,
   ]
+
+  const childEnv = {
+    ...process.env,
+    WORKMATE_HOME: workmateHome,
+    DSH_HOME: workmateHome,
+  }
+
+  if (daemonMode) {
+    const logsDir = join(workmateHome, 'logs')
+    mkdirSync(logsDir, { recursive: true })
+    const logFile = join(logsDir, 'workmate.log')
+    writeFileSync(logFile, '', 'utf8')
+    const outFd = openSync(logFile, 'a')
+
+    const child = spawn(kernelBin, kernelArgs, {
+      detached: true,
+      stdio: ['ignore', outFd, outFd],
+      env: childEnv,
+    })
+    closeSync(outFd)
+    child.unref()
+
+    const startedAt = new Date().toISOString()
+    let launchUrl
+    const deadline = Date.now() + 20_000
+    while (Date.now() < deadline) {
+      launchUrl = extractLaunchUrlFromLog(logFile)
+      if (launchUrl) break
+      if (!isPidAlive(child.pid)) {
+        const tailLog = existsSync(logFile) ? readFileSync(logFile, 'utf8').slice(-1000) : ''
+        throw new Error(`WorkMate 后台启动失败（进程提前退出）。\n日志:\n${tailLog}`)
+      }
+      await sleep(300)
+    }
+
+    const meta = {
+      pid: child.pid,
+      host: opts.host,
+      port: Number(opts.port),
+      profile: opts.profile,
+      startedAt,
+      logFile,
+      ...(launchUrl ? { launchUrl } : {}),
+    }
+    writeDaemonMeta(workmateHome, meta)
+
+    console.log(`WorkMate 已在后台启动 (PID ${child.pid})`)
+    console.log(`  数据目录: ${workmateHome}`)
+    console.log(`  访问地址: ${launchUrl || `http://${opts.host}:${opts.port}`}`)
+    console.log(`  日志文件: ${logFile}`)
+    return
+  }
 
   console.log(`WorkMate 正在启动...`)
   console.log(`  数据目录: ${workmateHome}`)
@@ -254,11 +445,7 @@ async function runUp(args) {
 
   const child = spawn(kernelBin, kernelArgs, {
     stdio: 'inherit',
-    env: {
-      ...process.env,
-      WORKMATE_HOME: workmateHome,
-      DSH_HOME: workmateHome,
-    },
+    env: childEnv,
   })
 
   const forwardSignal = (sig) => {
@@ -276,6 +463,193 @@ async function runUp(args) {
   process.exit(code)
 }
 
+async function stopDaemon(workmateHome, timeoutSec = 10) {
+  const meta = readDaemonMeta(workmateHome)
+  if (!meta || !Number.isInteger(meta.pid)) {
+    return { stopped: false, reason: 'not_running', meta: null }
+  }
+  const pid = meta.pid
+  if (!isPidAlive(pid)) {
+    removeDaemonMeta(workmateHome)
+    return { stopped: false, reason: 'stale_pid', pid, meta }
+  }
+
+  const sendSig = (sig) => {
+    if (process.platform !== 'win32') {
+      try {
+        process.kill(-pid, sig)
+        return
+      } catch {
+        // Fallback to direct PID if not a process group leader.
+      }
+    }
+    try {
+      process.kill(pid, sig)
+    } catch {
+      // Already exited.
+    }
+  }
+
+  sendSig('SIGTERM')
+  const deadline = Date.now() + timeoutSec * 1000
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) break
+    await sleep(200)
+  }
+  if (isPidAlive(pid)) {
+    sendSig('SIGKILL')
+    await sleep(300)
+  }
+
+  removeDaemonMeta(workmateHome)
+  return { stopped: true, pid, meta }
+}
+
+async function runStop(args) {
+  const opts = parseServiceArgs(args)
+  const workmateHome = resolveWorkmateHome(opts.home)
+  const res = await stopDaemon(workmateHome, opts.timeoutSec)
+  if (res.stopped) {
+    console.log(`WorkMate 已停止 (PID ${res.pid})`)
+  } else if (res.reason === 'stale_pid') {
+    console.log(`已清理过期进程记录 (PID ${res.pid} 未在运行)`)
+  } else {
+    console.log(`WorkMate 当前未在后台运行（数据目录：${workmateHome}）`)
+  }
+}
+
+async function runRestart(args) {
+  const opts = parseServiceArgs(args)
+  const workmateHome = resolveWorkmateHome(opts.home)
+  const prev = readDaemonMeta(workmateHome)
+  await stopDaemon(workmateHome, opts.timeoutSec)
+
+  const nextArgs = [...args]
+  if (!opts.explicitPort && prev?.port) {
+    nextArgs.push('--port', String(prev.port))
+  }
+  if (!opts.explicitHost && prev?.host) {
+    nextArgs.push('--host', String(prev.host))
+  }
+  await runStart(nextArgs, true)
+}
+
+async function runStatus(args) {
+  const opts = parseServiceArgs(args)
+  const workmateHome = resolveWorkmateHome(opts.home)
+  const meta = readDaemonMeta(workmateHome)
+  const running = Boolean(meta?.pid && isPidAlive(meta.pid))
+  const dataDir = join(workmateHome, 'workmate')
+  let dbStatus = null
+  try {
+    if (existsSync(join(dataDir, 'lark-bridge.db'))) {
+      dbStatus = runDbCliCommand('status', { dataDir })
+    }
+  } catch {
+    // Ignore offline db inspection errors.
+  }
+
+  const launchUrl = meta?.launchUrl || (meta?.logFile ? extractLaunchUrlFromLog(meta.logFile) : undefined)
+  const payload = {
+    ok: true,
+    running,
+    workmateHome,
+    dataDir,
+    ...(meta
+      ? {
+          pid: meta.pid,
+          host: meta.host,
+          port: meta.port,
+          startedAt: meta.startedAt,
+          logFile: meta.logFile,
+          url: `http://${meta.host}:${meta.port}`,
+          ...(launchUrl ? { launchUrl: opts.showToken ? launchUrl : redactLaunchUrl(launchUrl) } : {}),
+        }
+      : {}),
+    ...(dbStatus ? { db: dbStatus } : {}),
+  }
+
+  if (opts.json) {
+    console.log(JSON.stringify(payload, null, 2))
+    return
+  }
+
+  console.log(`WorkMate 服务状态: ${running ? `运行中 (PID ${meta.pid})` : '未运行'}`)
+  console.log(`  数据目录: ${workmateHome}`)
+  if (meta) {
+    console.log(`  监听地址: http://${meta.host}:${meta.port}`)
+    if (launchUrl) {
+      console.log(`  访问链接: ${opts.showToken ? launchUrl : redactLaunchUrl(launchUrl)}`)
+    }
+    if (meta.startedAt) console.log(`  启动时间: ${meta.startedAt}`)
+    if (meta.logFile) console.log(`  日志文件: ${meta.logFile}`)
+  }
+  if (dbStatus?.counts) {
+    const c = dbStatus.counts
+    console.log(
+      `  数据统计: 数字伙伴 ${c.bots ?? 0} · 协作空间 ${c.groups ?? 0} · 记忆 ${c.memories ?? 0} · 提醒 ${c.reminders ?? 0}`,
+    )
+  }
+}
+
+function runLogs(args) {
+  const opts = parseServiceArgs(args)
+  const workmateHome = resolveWorkmateHome(opts.home)
+  const meta = readDaemonMeta(workmateHome)
+  const logFile = meta?.logFile || join(workmateHome, 'logs', 'workmate.log')
+  if (!existsSync(logFile)) {
+    console.log(`暂无日志文件：${logFile}`)
+    return
+  }
+  const lines = readFileSync(logFile, 'utf8').split(/\r?\n/)
+  const tailLines = lines.slice(-opts.tail).join('\n')
+  console.log(tailLines)
+}
+
+function runOpen(args) {
+  const opts = parseServiceArgs(args)
+  const workmateHome = resolveWorkmateHome(opts.home)
+  const meta = readDaemonMeta(workmateHome)
+  const url =
+    meta?.launchUrl ||
+    (meta?.logFile ? extractLaunchUrlFromLog(meta.logFile) : undefined) ||
+    (meta?.host && meta?.port ? `http://${meta.host}:${meta.port}` : undefined)
+  if (!url) {
+    throw new Error(`未找到运行中的 WorkMate 访问链接，请先执行 \`workmate start -d\``)
+  }
+  console.log(url)
+  if (opts.printOnly) return
+  const opener =
+    process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
+  const openerArgs = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
+  spawn(opener, openerArgs, { detached: true, stdio: 'ignore' }).unref()
+}
+
+function runMigrate(args) {
+  const opts = parseServiceArgs(args)
+  const report = migrateFromDshHome({
+    ...(opts.from ? { from: opts.from } : {}),
+    ...(opts.to || opts.home ? { to: opts.to || opts.home } : {}),
+    dryRun: opts.dryRun,
+    force: opts.force,
+    includeSessions: !opts.noSessions,
+  })
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2))
+    return
+  }
+  console.log(report.dryRun ? 'WorkMate 数据迁移预演（未写入任何文件）：' : 'WorkMate 数据迁移完成：')
+  console.log(`  源数据目录: ${report.sourceDataDir}`)
+  console.log(`  目标目录  : ${report.targetDataDir}`)
+  console.log(
+    `  迁移记录  : 数字伙伴 ${report.counts.bots} · 协作空间 ${report.counts.groups} · 记忆 ${report.counts.memories} · 提醒 ${report.counts.reminders} · 会话绑定 ${report.counts.bindings}`,
+  )
+  console.log(`  迁移条目  : ${report.copiedItems.join(', ')}`)
+  if (report.backupPath) {
+    console.log(`  旧库备份  : ${report.backupPath}`)
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2)
   const cmd = argv[0]
@@ -291,12 +665,42 @@ async function main() {
   }
 
   if (cmd === 'up' || cmd === 'web' || cmd === 'start') {
-    await runUp(argv.slice(1))
+    await runStart(argv.slice(1))
+    return
+  }
+
+  if (cmd === 'stop') {
+    await runStop(argv.slice(1))
+    return
+  }
+
+  if (cmd === 'restart') {
+    await runRestart(argv.slice(1))
+    return
+  }
+
+  if (cmd === 'status') {
+    await runStatus(argv.slice(1))
+    return
+  }
+
+  if (cmd === 'logs') {
+    runLogs(argv.slice(1))
+    return
+  }
+
+  if (cmd === 'open') {
+    runOpen(argv.slice(1))
+    return
+  }
+
+  if (cmd === 'migrate') {
+    runMigrate(argv.slice(1))
     return
   }
 
   if (cmd === 'home') {
-    const opts = parseUpArgs(argv.slice(1))
+    const opts = parseServiceArgs(argv.slice(1))
     console.log(resolveWorkmateHome(opts.home))
     return
   }

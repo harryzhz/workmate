@@ -220,6 +220,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     expect(fiber.state).toBe(FIBER_STATE_ACTIVE)
     expect(injectedSlots.map((item) => item.slot)).toEqual([
       'conversation.hero.frame',
+      'conversation.hero.brand.mark',
       'sidebar.brand.mark',
       'sidebar.brand.name',
       'main',
@@ -231,14 +232,15 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     ])
     expect(registeredDefs.map((entry) => entry.def)).toEqual([
       { name: 'conversation.hero.frame', id: 'workmate-hero' },
+      { name: 'conversation.hero.brand.mark' },
       { name: 'sidebar.brand.mark' },
       { name: 'sidebar.brand.name' },
       { name: 'main', key: 'workmate-cockpit' },
       { name: 'sidebar.panellist', id: 'workmate-cockpit', order: -30, label: '驾驶舱' },
       { name: 'main', key: 'workmate-workbench' },
-      { name: 'sidebar.panellist', id: 'workmate-workbench', order: -20, label: '工作台' },
+      { name: 'sidebar.panellist', id: 'workmate-workbench', order: -20, label: '控制台' },
       { name: 'main', key: 'workmate-memory' },
-      { name: 'sidebar.panellist', id: 'workmate-memory', order: -10, label: '记忆库' },
+      { name: 'sidebar.panellist', id: 'workmate-memory', order: 20, label: '记忆库' },
     ])
 
     // Transport bound synchronously via `ctx.get('connection')` before `modelDirectories` runs
@@ -292,6 +294,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     expect(fiber.state).toBe(FIBER_STATE_ACTIVE)
     expect(injectedSlots).toEqual([
       'conversation.hero.frame',
+      'conversation.hero.brand.mark',
       'sidebar.brand.mark',
       'sidebar.brand.name',
       'main',
@@ -450,6 +453,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     // Read-only viewer still applies WorkMate brand slots, but mounts zero owner workbench/cockpit/memory panels
     expect(injectedSlots).toEqual([
       'conversation.hero.frame',
+      'conversation.hero.brand.mark',
       'sidebar.brand.mark',
       'sidebar.brand.name',
     ])

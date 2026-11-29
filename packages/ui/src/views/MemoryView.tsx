@@ -1247,7 +1247,7 @@ export function MemoryView({
   if (bots.length === 0) {
     return (
       <div className="fb-card fb-empty">
-        还没有数字同事，请先在「工作台 → 数字同事」中接入后再管理记忆库
+        还没有数字伙伴，请先在「控制台 → 数字伙伴」中接入后再管理记忆库
       </div>
     )
   }

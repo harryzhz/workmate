@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { rewriteIndexHtmlForWorkmate, WORKMATE_BRAND_NAME } from '../src/index.js'
-import { applyWorkmateBrandClient, normalizeDocumentTitle } from '../src/client.js'
+import { applyWorkmateBrandClient, normalizeDocumentTitle, WorkmateHeroFrame } from '../src/client.js'
 
 describe('@workmate/brand', () => {
   it('rewrites host index.html title, mobile app title, and favicons to WorkMate', () => {
@@ -30,7 +30,7 @@ describe('@workmate/brand', () => {
     expect(normalizeDocumentTitle('')).toBe('WorkMate')
   })
 
-  it('registers WorkMate brand slots (mark, name, hero)', () => {
+  it('registers WorkMate brand slots (mark, name, hero frame, hero brand mark) and renders HOC children', () => {
     const registered: string[] = []
     const ctx = {
       slots: {
@@ -43,8 +43,18 @@ describe('@workmate/brand', () => {
       effect: vi.fn(),
     }
     applyWorkmateBrandClient(ctx)
-    expect(registered).toContain('sidebar.brand.mark')
-    expect(registered).toContain('sidebar.brand.name')
-    expect(registered).toContain('conversation.hero.frame')
+    expect(registered).toEqual([
+      'conversation.hero.frame',
+      'conversation.hero.brand.mark',
+      'sidebar.brand.mark',
+      'sidebar.brand.name',
+    ])
+
+    // Regression guard: conversation.hero.frame is an HOC and must render children to avoid blank new-chat page.
+    const el = WorkmateHeroFrame({ hero: true, children: 'composer-body' }) as {
+      props: { style: { display: string }; children: unknown[] }
+    }
+    expect(el.props.style.display).toBe('contents')
+    expect(el.props.children).toContain('composer-body')
   })
 })

@@ -24,7 +24,7 @@ export function BotsView({
   actions: BotActions
 }) {
   if (bots.length === 0) {
-    return <div className="fb-card fb-empty">还没有数字同事，点击右上角「新增数字同事」自动创建或接入渠道应用</div>
+    return <div className="fb-card fb-empty">还没有数字伙伴，点击右上角「新增数字伙伴」自动创建或接入渠道应用</div>
   }
   return (
     <div className="fb-card fb-list">

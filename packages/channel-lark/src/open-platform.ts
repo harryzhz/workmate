@@ -1376,7 +1376,7 @@ export class LarkPlatformManager {
     try {
       const name = input.name.trim()
       if (!name) throw new Error('智能体名称不能为空')
-      const description = input.description?.trim() || `${name} · WorkMate 数字同事`
+      const description = input.description?.trim() || `${name} · WorkMate 数字伙伴`
       const botId = input.id?.trim() || slugifyBotId(name)
 
       let loaded = await this.loadValidConsoleClient()

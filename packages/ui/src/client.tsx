@@ -10,7 +10,7 @@ import {
   IconUsersOutlineRegular,
   Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import { applyWorkmateBrandClient, WorkmateBrandMark } from '@workmate/brand/client'
+import { applyWorkmateBrandClient } from '@workmate/brand/client'
 import { bridgeApi, configureBridgeTransport, type BridgeConnectionRpcLike } from './api.js'
 import { BotConfigDialog } from './components/BotConfigDialog.js'
 import { ConfirmDialog, type ConfirmRequest } from './components/ConfirmDialog.js'
@@ -82,7 +82,7 @@ export const WORKBENCH_TAB_KEYS: readonly WorkbenchTab[] = [
 export const HOMEPAGE_TAB_KEYS: readonly WorkbenchTab[] = WORKBENCH_TAB_KEYS
 
 const WORKBENCH_TABS: ReadonlyArray<{ key: WorkbenchTab; label: string; icon: ReactNode }> = [
-  { key: 'bots', label: '数字同事', icon: <RobotTabIcon size={16} /> },
+  { key: 'bots', label: '数字伙伴', icon: <RobotTabIcon size={16} /> },
   { key: 'groups', label: '协作空间', icon: <IconUsersOutlineRegular size={16} /> },
   { key: 'schedules', label: '自动化', icon: <IconAlarmClockOutlineRegular size={16} /> },
   { key: 'sessions', label: '会话', icon: <IconNewChatOutlineRegular size={16} /> },
@@ -226,7 +226,6 @@ function WorkmateCockpitPage() {
       <div className="fb-container">
         <header className="fb-header">
           <h1 className="fb-title">
-            <WorkmateBrandMark size={24} />
             <span>驾驶舱</span>
           </h1>
           <div className="fb-actions">
@@ -319,7 +318,6 @@ function WorkmateWorkbenchPage() {
   const [editingSchedule, setEditingSchedule] = useState<ScheduleView | null>(null)
   const [editingReminder, setEditingReminder] = useState<ReminderItem | null>(null)
   const [authOpen, setAuthOpen] = useState(false)
-  const [updateOpen, setUpdateOpen] = useState(false)
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null)
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
   const [syncing, setSyncing] = useState(false)
@@ -370,35 +368,15 @@ function WorkmateWorkbenchPage() {
   const handleOpenSession = (sessionId: string) => handleOpenSessionWithToast(sessionId, setToast)
 
   const opIdentity = data.auth?.openPlatform.authenticated ? data.auth.openPlatform.identity : undefined
-  const bridgePluginStatus = data.pluginUpdates?.plugins.find((p) => p.id === 'bridge')
-  const runningBridgeVer = bridgePluginStatus?.runningVersion ?? bridgePluginStatus?.installedVersion
-  const updatableCount = data.pluginUpdates?.updatableCount ?? 0
 
   return (
     <div className="fb-page">
       <div className="fb-container">
         <header className="fb-header">
           <h1 className="fb-title">
-            <WorkmateBrandMark size={24} />
-            <span>工作台</span>
+            <span>控制台</span>
           </h1>
           <div className="fb-actions">
-            <Button
-              variant="outline"
-              icon={<PluginUpdateIcon size={16} />}
-              onClick={() => setUpdateOpen(true)}
-            >
-              {updatableCount > 0 ? (
-                <>
-                  <span>有更新</span>
-                  <span className="fb-update-btn-dot" aria-hidden="true" />
-                </>
-              ) : runningBridgeVer ? (
-                `v${runningBridgeVer}`
-              ) : (
-                '检查更新'
-              )}
-            </Button>
             <Button
               variant="outline"
               icon={<ShieldAuthIcon size={16} />}
@@ -411,7 +389,7 @@ function WorkmateWorkbenchPage() {
             </Button>
             {tab === 'bots' && (
               <Button variant="primary" icon={<IconPlusOutlineRegular size={16} />} onClick={() => setEditingBot('new')}>
-                新增数字同事
+                新增数字伙伴
               </Button>
             )}
             {tab === 'groups' && (
@@ -427,7 +405,7 @@ function WorkmateWorkbenchPage() {
           </div>
         </header>
 
-        <nav className="fb-tabs" aria-label="工作台">
+        <nav className="fb-tabs" aria-label="控制台">
           {WORKBENCH_TABS.map((t) => (
             <button
               key={t.key}
@@ -459,7 +437,7 @@ function WorkmateWorkbenchPage() {
               remove: (bot) =>
                 setConfirm({
                   title: `删除「${bot.name}」？`,
-                  description: '数字同事及其协作空间配置会被移除，已有会话记录保留。',
+                  description: '数字伙伴及其协作空间配置会被移除，已有会话记录保留。',
                   confirmLabel: '删除',
                   run: () => act(() => bridgeApi.deleteBot(bot.id), '已删除'),
                 }),
@@ -482,7 +460,7 @@ function WorkmateWorkbenchPage() {
                   description:
                     bot?.groupAccessMode === 'configured_only'
                       ? '本群的单独设置会被清除并停用，重新启用或配置时将使用新群默认设置。'
-                      : '本群的单独设置会被清除，之后跟随数字同事默认配置。',
+                      : '本群的单独设置会被清除，之后跟随数字伙伴默认配置。',
                   confirmLabel: '恢复默认',
                   run: () => act(() => bridgeApi.resetGroup(g.botId, g.chatId), '已恢复默认'),
                 })
@@ -579,22 +557,22 @@ function WorkmateWorkbenchPage() {
         onClose={() => setEditingBot(null)}
         onSave={saveBot}
         onAutoCreated={async () => {
-          setToast({ text: '数字同事已自动创建并接入', ok: true })
+          setToast({ text: '数字伙伴已自动创建并接入', ok: true })
           await data.refresh()
           await data.refreshAuth()
         }}
         onExistingImported={async (botName, eventSync) => {
-          let text = `数字同事「${botName}」已接入`
+          let text = `数字伙伴「${botName}」已接入`
           if (eventSync) {
             if (eventSync.synced && eventSync.skipped) {
-              text = `数字同事「${botName}」已接入（基线事件已齐全）`
+              text = `数字伙伴「${botName}」已接入（基线事件已齐全）`
             } else if (eventSync.synced) {
               const ver = eventSync.version ? `并发布 v${eventSync.version}` : ''
               const added =
                 eventSync.addedEvents.length > 0 ? `新增 ${eventSync.addedEvents.length} 项事件` : '已同步长连接配置'
-              text = `数字同事「${botName}」已接入，${added}${ver}`
+              text = `数字伙伴「${botName}」已接入，${added}${ver}`
             } else {
-              text = `数字同事「${botName}」已接入，但事件补齐未完成${eventSync.message ? `：${eventSync.message}` : ''}`
+              text = `数字伙伴「${botName}」已接入，但事件补齐未完成${eventSync.message ? `：${eventSync.message}` : ''}`
             }
           }
           setToast({ text, ok: !eventSync || eventSync.synced })
@@ -653,17 +631,6 @@ function WorkmateWorkbenchPage() {
           await data.refresh()
         }}
       />
-      <PluginUpdateDialog
-        open={updateOpen}
-        overview={data.pluginUpdates}
-        activeTab={tab}
-        onClose={() => setUpdateOpen(false)}
-        onCheck={(force) => data.refreshPluginUpdates({ check: true, ...(force ? { force: true } : {}) })}
-        onUpdated={async (message, ok) => {
-          setToast({ text: message, ok })
-          await Promise.all([data.refresh(), data.refreshRuntimes(), data.refreshPluginUpdates({ check: true })])
-        }}
-      />
       <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />
       {toast && (
         <Toast
@@ -698,7 +665,6 @@ function WorkmateMemoryPage() {
       <div className="fb-container">
         <header className="fb-header">
           <h1 className="fb-title">
-            <WorkmateBrandMark size={24} />
             <span>记忆库</span>
           </h1>
           <div className="fb-actions">
@@ -1109,8 +1075,9 @@ export function apply(ctx: ClientContext): void {
 
   // Top-level WorkMate sidebar menus & main panels:
   //   1. 驾驶舱 (order -30, default landing)
-  //   2. 工作台 (order -20, 数字同事 / 协作空间 / 自动化 / 会话)
-  //   3. 记忆库 (order -10, 长期记忆与关系图谱)
+  //   2. 控制台 (order -20, 数字伙伴 / 协作空间 / 自动化 / 会话)
+  //   ... 插件 (order 0), 自动化任务 (order 10)
+  //   3. 记忆库 (order 20, placed below 自动化任务)
   ctx.slots.inject('main', () =>
     ctx.slots.register({ name: 'main', key: COCKPIT_PANEL_ID }, WorkmateCockpitPage),
   )
@@ -1126,7 +1093,7 @@ export function apply(ctx: ClientContext): void {
   )
   ctx.slots.inject('sidebar.panellist', () =>
     ctx.slots.register(
-      { name: 'sidebar.panellist', id: WORKBENCH_PANEL_ID, order: -20, label: '工作台' },
+      { name: 'sidebar.panellist', id: WORKBENCH_PANEL_ID, order: -20, label: '控制台' },
       WorkbenchSidebarIcon,
     ),
   )
@@ -1136,7 +1103,7 @@ export function apply(ctx: ClientContext): void {
   )
   ctx.slots.inject('sidebar.panellist', () =>
     ctx.slots.register(
-      { name: 'sidebar.panellist', id: MEMORY_PANEL_ID, order: -10, label: '记忆库' },
+      { name: 'sidebar.panellist', id: MEMORY_PANEL_ID, order: 20, label: '记忆库' },
       MemorySidebarIcon,
     ),
   )

@@ -62,6 +62,12 @@ export function inspectInstanceLockFile(dataDir: string): ActiveLockSummary {
 }
 
 export { runOfflineDoctor, type OfflineDoctorReport } from '../diagnostics.js'
+export {
+  migrateFromDshHome,
+  type DshMigrationCounts,
+  type DshMigrationOptions,
+  type DshMigrationReport,
+} from './dsh-migrator.js'
 export { resolveDataDir }
 
 function resolveDataDir(rawFlag?: string): string {
