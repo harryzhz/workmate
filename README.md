@@ -1,50 +1,172 @@
 <div align="center">
   <img src="./icon.svg" width="76" height="76" alt="WorkMate" />
   <h1>WorkMate</h1>
-  <p><strong>24/7 驻场团队数字伙伴控制台<br/>团队记忆与夜间复盘 · 懂分寸主动值守 · 委派闭环跟进 · 多引擎一体化编排</strong></p>
+  <p><strong>24/7 驻场团队数字伙伴工作台<br/>零公网暴露 · 懂分寸不刷屏 · 会记事与夜间复盘 · 能主动委派跟进 · 多引擎一体编排</strong></p>
+  <p>
+    <a href="https://github.com/harryzhz/workmate/releases/latest"><img src="https://img.shields.io/github/v/release/harryzhz/workmate?style=flat-square&color=0ea5e9" alt="Latest Release" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/harryzhz/workmate?style=flat-square&color=10b981" alt="License: MIT" /></a>
+    <a href="https://github.com/harryzhz/workmate/stargazers"><img src="https://img.shields.io/github/stars/harryzhz/workmate?style=flat-square&color=f59e0b" alt="GitHub Stars" /></a>
+    <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-64748b?style=flat-square" alt="Platform" />
+  </p>
+  <p>
+    <strong>简体中文</strong> · <a href="./README_EN.md">English</a>
+  </p>
+  <p>
+    <a href="#产品亮点">产品亮点</a> ·
+    <a href="#产品演示">产品演示</a> ·
+    <a href="#一键安装3-分钟跑起来">3 分钟安装</a> ·
+    <a href="#典型场景">典型场景</a> ·
+    <a href="./docs/README.md">文档导航</a>
+  </p>
 </div>
 
-> **WorkMate** 将 **Claude Code、Codex、Antigravity、TRAE CLI** 等本地 Coding Agent 统一组织为常驻团队的**数字伙伴**，提供**驾驶舱、控制台、记忆库**三大独立一级视图，并通过渠道适配器（首发飞书长连接，零公网暴露）自然融入团队日常协作。
+> **WorkMate** 将 **Claude Code、Codex、Antigravity、TRAE CLI** 等本地 Coding Agent 统一组织为常驻团队的**数字伙伴**，提供**驾驶舱、控制台、记忆库**三大独立一级视图，并通过渠道适配器（首发飞书官方 WebSocket 长连接，零公网暴露）自然融入团队日常协作。
 >
-> 底层会话、插件与工作区内核基于 MIT 开源的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 构建（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）。
+> 底层会话、插件与工作区内核基于 MIT 开源的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 构建（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)），MIT 协议开源。
 
-## 核心能力
+---
 
-1. **驾驶舱（默认首屏）**：一屏掌握数字伙伴在线状态、Token 结构与缓存命中率、分流减负漏斗、P50/P95 延迟与 SQLite 存储健康度，支持一键检查更新。
-2. **控制台（一级入口）**：集中管理**数字伙伴 / 协作空间 / 自动化 / 会话**，内置 Codex / Antigravity / Claude Code / TRAE CLI 外部运行时，无需单独拼装多插件。
-3. **记忆库（一级入口）**：跨运行时的团队共享长期记忆（SQLite + FTS5 混合检索 + 关系图谱），支持全局 / 工作区 / 协作空间三级隔离与每晚 Auto-Dream 验真纠偏。
-4. **零公网暴露渠道接入（首发飞书）**：基于 WebSocket 长连接与扫码自动建应用，日常闲聊彻底静默、告警秒开话题排障、承诺到期核查进展后精准跟进。
+## 产品亮点
 
-## 一键安装
+1. **零公网暴露，扫码 3 分钟跑起来**
+   基于飞书官方 WebSocket 长连接，无需云服务器、公网域名或内网穿透。一行命令装齐环境，控制台扫码自动创建飞书应用、配齐权限并拉起长连接，拉进群自动启用并打招呼。
+2. **多引擎一体编排，一个群一套配置**
+   开箱内置 **Claude Code / Codex / Antigravity / TRAE CLI** 等主流 Coding Agent 运行时，无需额外拼装多插件。研发群、告警群、发布群可各自绑定代码仓库、引擎、模型与并发上限，支持 AI 一键生成定制角色和监听规则。
+3. **懂分寸、不刷屏的智能分流与主动监听**
+   轻量前置**智能分流** + **逐成员/应用主动监听开关**：同事日常沟通彻底静默；线上告警卡片一到秒开话题查本地代码库，按「止损 → 根因 → 后续行动」回复。支持**飞书原生思考过程气泡**与卡片底部一键跳回 WorkMate 接管同一会话，话题内追问免 `@`。
+4. **越用越懂团队的跨引擎长期记忆 + Auto-Dream**
+   独立**「记忆库」**一级视图，不依赖单一 Agent 的私有文件，所有运行时共享同一座可视化记忆库（**关系图谱 / 三栏列表 / 双时态演进**），按全局 / 工作区 / 协作空间三级隔离防串味。每晚 **Auto-Dream** 自动低优先级复盘增量对话、对照最新代码验真并纠偏过时规则。
+5. **说到做到的主动提醒、委派跟进与隔离修补**
+   静默识别群内 `A @ B` 的明确指派与承诺，到期先核查群历史 / MR / CI 真实状态——**已闭环静默归档，未闭环才精准 `@负责人 cc 发起人`**，夜间免打扰自动顺延至白天。开启主动代码优化后，可在 `.worktrees/` 隔离分支改代码、跑单测并提审 PR/MR，绝不污染主工作分支。
+6. **生产级驾驶舱可观测 + 免重启无损热更新**
+   独立**「驾驶舱（概览 / 洞察 / 监控）」**作为默认首屏，一屏掌握数字伙伴在线状态、24 小时消息吞吐、Token 结构与缓存命中率、分流减负漏斗、P50/P95 延迟与健康度；支持从 GitHub Release **一键原地免重启无损热更新**，不打断在途长任务。
 
-### macOS / Linux
+---
+
+## 产品演示
+
+<div align="center">
+  <a href="https://github.com/harryzhz/workmate/releases/download/media/workmate-demo.mp4">
+    <img src="./docs/assets/demo-cover.png" alt="点击观看 WorkMate 产品实景演示视频" />
+  </a>
+  <p>
+    ▶️ <a href="https://github.com/harryzhz/workmate/releases/download/media/workmate-demo.mp4"><strong>点击观看完整产品实景演示视频（1080p · 2 分 33 秒）</strong></a>
+  </p>
+  <p><sub>涵盖：驾驶舱全景 · 扫码一键建数字伙伴 · 群内 <code>@</code> 排障与 WorkMate 接管 · 告警群免 <code>@</code> 主动值守 · 定时巡检图文卡片 · <code>A @ B</code> 委派跟进与夜间盘点 · 长期记忆关系图谱 · 洞察与监控</sub></p>
+</div>
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="./docs/assets/feishu-alert-triage.png" alt="告警群免 @ 主动值守" />
+      <p align="center"><sub><strong>零打扰主动监听</strong>：同事闲聊静默跳过，P1 告警秒开话题给止损与根因</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/assets/feishu-reminder-nudge.png" alt="Auto-Dream 夜间盘点与精准催办" />
+      <p align="center"><sub><strong>委派跟进与夜间盘点</strong>：核查真实进展，未闭环承诺白天精准 <code>@负责人 cc 发起人</code></sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="./docs/assets/memory-graph.png" alt="长期记忆关系图谱" />
+      <p align="center"><sub><strong>记忆库 · 关系图谱</strong>：跨引擎团队记忆成网，支持演进生长回放与三栏精读</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/assets/cockpit-overview.png" alt="驾驶舱概览" />
+      <p align="center"><sub><strong>驾驶舱 · 概览 / 洞察 / 监控</strong>：一屏掌握吞吐、Token 缓存、分流减负与 SLA</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 一键安装（3 分钟跑起来）
+
+支持 macOS / Windows / Linux（需 `Node.js >= 22.13.0`，macOS / Linux 脚本会自动检测并准备运行环境）：
+
+#### macOS / Linux
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/harryzhz/workmate/main/scripts/install.sh | bash
 ```
 
-### Windows (PowerShell)
+#### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/harryzhz/workmate/main/scripts/install.ps1 | iex
 ```
 
-## 独立 CLI 服务管理与数据迁移
+### 扫码接入只需 3 步
+
+1. **启动服务**：执行 `workmate start -d --port 3980 --host auto` 后台常驻，运行 `workmate status --show-token` 获取登录链接并在浏览器打开 WorkMate。
+2. **扫码一键建数字伙伴**：右上角点 **渠道认证** 扫码登录飞书开放平台 → 进入 **控制台 → 新增数字伙伴**，填名字、工作目录与运行时（Codex / Antigravity / Claude Code / TRAE），扫码自动创建应用、配齐权限并拉起长连接（也支持接入已有应用）。
+3. **拉进群直接用**：在飞书里把数字伙伴拉进群，自动启用并打招呼（或到 **控制台 → 协作空间** 精细配置角色设定、分流与主动监听规则）。
+
+<details>
+<summary>展开查看：CLI 服务管理、安装脚本参数、旧版 DSH 无损迁移与免重启热更新</summary>
+
+#### 独立 CLI 服务管理
 
 ```bash
-# 后台启动 / 重启 / 停止 / 查看状态与日志
+# 后台启动 / 查看状态与登录链接 / 查看日志 / 重启 / 停止
 workmate start -d --port 3980 --host auto
 workmate status --show-token
 workmate logs --tail 80
 workmate restart
 workmate stop
+```
 
-# 从旧版 DSH (~/.dsh/lark-bridge) 无损迁移数据（只读快照，不改动源目录）
+#### 一键脚本常用可选参数
+
+| 参数（`install.sh` / `install.ps1`） | 环境变量 | 说明 |
+| --- | --- | --- |
+| `--version <latest\|vX.Y.Z>` / `-Version` | `WORKMATE_VERSION` | 安装指定 Release 版本（默认 `latest`） |
+| `--home <目录>` / `-HomeDir` | `WORKMATE_HOME` | 指定 WorkMate 数据目录（默认 `~/.workmate`） |
+| `--install-dir <目录>` / `-InstallDir` | `WORKMATE_INSTALL_DIR` | 指定运行安装目录 |
+| `--bin-dir <目录>` / `-BinDir` | `WORKMATE_BIN_DIR` | 指定 `workmate` 命令入口目录（默认 `~/.local/bin`） |
+| `--port <端口>` / `-Port` | `WORKMATE_PORT` | 服务端口（默认 `3980`） |
+| `--host <auto\|loopback\|IP>` / `-HostAddr` | `WORKMATE_HOST` | 监听地址：默认 `auto`（自动绑定局域网 IPv4，离线回退 `127.0.0.1`） |
+| `--github-proxy <url>` / `-GithubProxy` | `GITHUB_PROXY` | 为 GitHub Release 下载添加镜像前缀 |
+| `--dry-run` / `-DryRun` | `WORKMATE_DRY_RUN=1` | 仅检测环境并打印安装计划，不做实际修改 |
+| `-y, --yes` | `WORKMATE_YES=1` | 非交互模式，自动确认全部提示 |
+
+#### 从旧版 DSH (`~/.dsh/lark-bridge`) 无损迁移
+
+```bash
+# 只读预演迁移计划（不改动源目录）
 workmate migrate --from ~/.dsh --dry-run
+
+# 执行无损快照迁移（保留全部数字伙伴、群配置、长期记忆与提醒记录）
 workmate migrate --from ~/.dsh
 ```
 
-## 开发、打包与校验
+#### 日常升级（免重启无损热更新）
+
+- 点击 **驾驶舱** 右上角版本按钮即可原地无损热更新，或运行：
+  ```bash
+  workmate plugin update --detached
+  ```
+
+</details>
+
+---
+
+## 典型场景
+
+| 场景 | 推荐配置 | 实际效果 |
+| --- | --- | --- |
+| **研发群驻群搭档** | 协作空间绑定服务仓库；开启话题内回复、按话题复用与原生思考气泡 | `@Atlas` 查提交、定位根因、改代码跑单测并收进话题；同话题免 `@` 追问，点卡片一键回 WorkMate 接管。 |
+| **告警群自动值班** | 「主动监听」选 **告警排查** 模板（或 AI 一键生成），仅监听告警应用 | 同事日常沟通零打扰；P0/P1 告警卡片一到秒开话题给止损、根因与核查命令。 |
+| **群内委派防遗漏** | 开启 **主动创建提醒 + 委派事项跟进 + 夜间免打扰** | 同事间 `A @ B` 认领的任务自动静默跟进；到期查真实进展，已闭环静默归档，未闭环精准 `@` 提醒。 |
+| **团队知识越用越准** | 开启 **Dreaming 与长期记忆**，在 **记忆库** 置顶核心规范 | 群内一句话「记住…」即刻生效；每晚 Auto-Dream 复盘验真并纠偏过时经验，换模型也不失忆。 |
+| **每日巡检静默播报** | 「控制台 → 自动化」绑定目标群，推送时机选 **有内容或异常时** | 一切正常零消息打扰；发现阻塞 MR 或指标异常自动发图文卡片并精准 `@` 处理人。 |
+| **负责人繁忙期代答** | 「权限与代答」添加目标负责人并开启话题续跟 | 群内 `@负责人` 问代码或接口细节时，数字伙伴先查证作答并承接追问，高风险决策留给本人确认。 |
+
+---
+
+## 文档导航与开发
+
+完整架构设计、会话路由、记忆与 Auto-Dream 机制、UI 规范与开发指引见 **[docs/README.md](./docs/README.md)**（[系统架构](./docs/architecture/overview.md) · [会话与路由](./docs/architecture/session-management.md) · [长期记忆与 Auto-Dream](./docs/architecture/memory-and-dreaming.md) · [安全策略](./SECURITY.md)）。
 
 ```bash
 pnpm install
@@ -53,3 +175,7 @@ pnpm build && pnpm typecheck && pnpm test && pnpm run check:privacy
 # 打包发布产物（.local/releases/workmate.tgz + SHA256SUMS.txt）
 pnpm run pack:bundle
 ```
+
+## License
+
+[MIT](./LICENSE)
