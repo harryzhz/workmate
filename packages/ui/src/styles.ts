@@ -816,7 +816,8 @@ const CSS = `
 .fb-scope-add > button,
 .fb-item-side button,
 .fb-actions button,
-.fb-dialog-footer button {
+.fb-dialog-footer button,
+.fb-schedule-dialog-foot button {
   flex: none;
   white-space: nowrap;
 }
@@ -877,6 +878,55 @@ const CSS = `
 .fb-nav-cell[aria-current='page'] .fb-nav-icon { color: var(--dsw-alias-label-primary); }
 .fb-dialog-options { grid-area: options; min-width: 0; min-height: 0; padding: 0 28px 24px 24px; overflow-y: auto; }
 .fb-dialog-footer { grid-area: footer; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin: 0 28px 0 24px; padding: 14px 0 20px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+
+/* Single-column auxiliary modal shell (shared by auth, update, create-bot, memory, reminder, directory & schema dialogs) */
+.fb-schedule-dialog.fb-schedule-dialog {
+  display: flex;
+  flex-direction: column;
+  width: 580px;
+  max-width: calc(100vw - 48px);
+  max-height: min(640px, calc(100vh - 2 * max(24px, var(--dsh-frame-overlay-top, 24px))));
+  padding: 0;
+  gap: 0;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+.fb-schedule-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 16px 12px 24px;
+}
+.fb-schedule-dialog-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-schedule-dialog-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.fb-schedule-dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 24px 12px;
+}
+.fb-schedule-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0 24px;
+  padding: 14px 0 20px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
 .fb-dialog-subview-single {
   grid-column: 1 / -1;
   grid-row: 1 / -1;
@@ -2187,6 +2237,7 @@ body > [role='presentation']:has(> [role='dialog'][aria-modal='true'])
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
   padding: 36px 16px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-tertiary);
 }
+.fb-history-empty .fb-dialog-error { margin-right: 0; }
 .fb-history-list { display: flex; flex-direction: column; }
 .fb-history-item {
   display: flex; flex-direction: column; gap: 8px;
@@ -3848,6 +3899,9 @@ body > [role='presentation']:has(> [role='dialog'][aria-modal='true'])
   .fb-row-text { padding-right: 16px; }
   .fb-dialog-options { padding: 0 16px 20px; }
   .fb-dialog-footer { margin: 0 16px; }
+  .fb-schedule-dialog-head { padding: 18px 12px 10px 16px; }
+  .fb-schedule-dialog-body { padding: 0 16px 12px; }
+  .fb-schedule-dialog-foot { margin: 0 16px; }
   .fb-env-row { grid-template-columns: minmax(0, 1fr); }
 }
 `

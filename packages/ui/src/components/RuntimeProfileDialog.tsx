@@ -778,7 +778,7 @@ export function RuntimeProfileDialog({
       onClose={onClose}
       title={`${runtime.name} 启动配置`}
       headless
-      className="fb-dialog fb-profile-dialog"
+      className="fb-dialog"
     >
       <RuntimeProfilePanel
         runtime={runtime}
