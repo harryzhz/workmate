@@ -1336,6 +1336,7 @@ function MonitorPane({
 
 export function ObservabilityView({
   cockpit,
+  cockpitUpdatedAtMs,
   bots,
   runtimes,
   models,
@@ -1346,6 +1347,7 @@ export function ObservabilityView({
   onToast,
 }: {
   readonly cockpit: CockpitPayload | null
+  readonly cockpitUpdatedAtMs?: number
   readonly bots: readonly BotRecord[]
   readonly runtimes: readonly RuntimeOption[]
   readonly models: readonly ModelGroup[]
@@ -1400,17 +1402,19 @@ export function ObservabilityView({
   )
 
   useEffect(() => {
+    if (pane === 'overview') return
     void loadData({ silent: OBSERVABILITY_SWR_CACHE.has(swrKey) })
-  }, [loadData, swrKey])
+  }, [pane, loadData, swrKey])
 
   const backfillRunning = Boolean(payload?.backfill.running)
   useEffect(() => {
+    if (pane === 'overview') return
     const interval = backfillRunning ? POLL_BACKFILL_MS : POLL_IDLE_MS
     const timer = window.setInterval(() => {
       void loadData({ silent: true })
     }, interval)
     return () => window.clearInterval(timer)
-  }, [loadData, backfillRunning])
+  }, [pane, loadData, backfillRunning])
 
   const chatOptions = useMemo(() => {
     const chats = payload?.filters.chats ?? []
@@ -1472,10 +1476,12 @@ export function ObservabilityView({
 
   const handleManualRefresh = () => {
     void Promise.all([
-      loadData({ refreshStorage: true }),
+      pane !== 'overview' ? loadData({ refreshStorage: true }) : Promise.resolve(),
       onRefreshOverview ? onRefreshOverview() : Promise.resolve(),
     ])
   }
+
+  const liveTimestampMs = pane === 'overview' ? cockpitUpdatedAtMs || payload?.generatedAtMs : payload?.generatedAtMs
 
   return (
     <div className="fb-obs-root">
@@ -1497,10 +1503,10 @@ export function ObservabilityView({
               索引 {payload.backfill.scannedSessions}/{payload.backfill.totalSessions}
             </span>
           )}
-          {payload && (!payload.backfill.running || pane === 'overview') && (
+          {Boolean(liveTimestampMs) && (!payload?.backfill.running || pane === 'overview') && (
             <span className="fb-obs-status-chip fb-mono" title="实时采集，自动刷新">
               <i className="fb-obs-pulse-dot" />
-              LIVE · {formatTime(payload.generatedAtMs)}
+              LIVE · {formatTime(liveTimestampMs)}
             </span>
           )}
         </div>

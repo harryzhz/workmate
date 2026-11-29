@@ -664,6 +664,8 @@ function appPriorityRank(app: LarkOpenPlatformAppSummary): number {
   return 3
 }
 
+const OPEN_PLATFORM_STATUS_CACHE_TTL_MS = 60_000
+
 export class LarkPlatformManager {
   private readonly sessionPath: string
   private readonly cliFallbackSessionPath: string
@@ -671,6 +673,8 @@ export class LarkPlatformManager {
   private readonly jobs = new Map<string, LarkQrJobView>()
   private readonly oauthTokens = new Map<string, LarkUserOAuthEntry>()
   private cachedIdentity?: LarkOpenPlatformIdentity
+  private statusCache?: { readonly fetchedAtMs: number; readonly status: LarkOpenPlatformStatus }
+  private statusInFlight?: Promise<LarkOpenPlatformStatus>
 
   constructor(
     private readonly dataDir: string,
@@ -710,23 +714,50 @@ export class LarkPlatformManager {
     return deleted
   }
 
-  async inspectOpenPlatformSession(): Promise<LarkOpenPlatformStatus> {
-    const loaded = await this.loadValidConsoleClient()
-    if (!loaded) {
-      return {
-        authenticated: false,
-        message: '尚未登录飞书开放平台，扫码登录后可一键创建智能体并同步签名信息',
-      }
+  invalidateOpenPlatformSessionCache(): void {
+    this.statusCache = undefined
+  }
+
+  async inspectOpenPlatformSession(options?: { readonly force?: boolean }): Promise<LarkOpenPlatformStatus> {
+    const force = Boolean(options?.force)
+    if (
+      !force &&
+      this.statusCache &&
+      Date.now() - this.statusCache.fetchedAtMs < OPEN_PLATFORM_STATUS_CACHE_TTL_MS
+    ) {
+      return this.statusCache.status
     }
-    return {
-      authenticated: true,
-      source: loaded.source,
-      ...(loaded.client.identity ? { identity: loaded.client.identity } : {}),
+    if (!force && this.statusInFlight) {
+      return this.statusInFlight
+    }
+    const task = (async (): Promise<LarkOpenPlatformStatus> => {
+      const loaded = await this.loadValidConsoleClient()
+      const status: LarkOpenPlatformStatus = loaded
+        ? {
+            authenticated: true,
+            source: loaded.source,
+            ...(loaded.client.identity ? { identity: loaded.client.identity } : {}),
+          }
+        : {
+            authenticated: false,
+            message: '尚未登录飞书开放平台，扫码登录后可一键创建智能体并同步签名信息',
+          }
+      this.statusCache = { fetchedAtMs: Date.now(), status }
+      return status
+    })()
+    this.statusInFlight = task
+    try {
+      return await task
+    } finally {
+      if (this.statusInFlight === task) {
+        this.statusInFlight = undefined
+      }
     }
   }
 
   logoutOpenPlatform(): void {
     this.cachedIdentity = undefined
+    this.statusCache = undefined
     try {
       if (existsSync(this.sessionPath)) unlinkSync(this.sessionPath)
     } catch {
@@ -1342,6 +1373,14 @@ export class LarkPlatformManager {
         }
         if (client.identity) this.cachedIdentity = client.identity
         writePrivateJson(this.sessionPath, { cookies })
+        this.statusCache = {
+          fetchedAtMs: Date.now(),
+          status: {
+            authenticated: true,
+            source: 'local_cache',
+            ...(client.identity ? { identity: client.identity } : {}),
+          },
+        }
         return { cookies, client }
       }
     }

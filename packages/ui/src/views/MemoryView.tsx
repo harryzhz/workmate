@@ -995,6 +995,38 @@ function MemoryReaderColumn({
 }
 
 const MEMORY_SWR_CACHE = new Map<string, { entries: MemoryEntry[]; markdownPath: string }>()
+const MEMORY_PREFETCH_IN_FLIGHT = new Map<string, Promise<void>>()
+
+/** Warm the MemoryView SWR cache quietly in the background so opening 记忆库 renders on frame 0. */
+export function prefetchMemories(botId?: string): Promise<void> {
+  const scoped = botId?.trim() || ''
+  const cacheKey = scoped || '__all__'
+  if (MEMORY_SWR_CACHE.has(cacheKey)) return Promise.resolve()
+  const existing = MEMORY_PREFETCH_IN_FLIGHT.get(cacheKey)
+  if (existing) return existing
+  const task = bridgeApi
+    .memories({
+      ...(scoped ? { botId: scoped } : {}),
+      status: 'all',
+      limit: 500,
+    })
+    .then((res) => {
+      MEMORY_SWR_CACHE.set(cacheKey, {
+        entries: res.entries ?? [],
+        markdownPath: res.markdownPath ?? '',
+      })
+    })
+    .catch(() => {
+      // Non-fatal background warm-up.
+    })
+    .finally(() => {
+      if (MEMORY_PREFETCH_IN_FLIGHT.get(cacheKey) === task) {
+        MEMORY_PREFETCH_IN_FLIGHT.delete(cacheKey)
+      }
+    })
+  MEMORY_PREFETCH_IN_FLIGHT.set(cacheKey, task)
+  return task
+}
 
 export function MemoryView({
   bots,

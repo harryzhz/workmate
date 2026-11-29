@@ -202,7 +202,8 @@ export const bridgeApi = {
       ...(signal ? { signal } : {}),
     }),
 
-  authStatus: () => request<AuthStatusPayload>('/auth/status'),
+  authStatus: (force = false) =>
+    request<AuthStatusPayload>(force ? '/auth/status?refresh=1' : '/auth/status'),
   startOpenPlatformLogin: async () => (await post<{ job: QrJobView }>('/auth/open-platform/login')).job,
   logoutOpenPlatform: () => post('/auth/open-platform/logout'),
   openPlatformApps: () => request<OpenPlatformAppsPayload>('/auth/open-platform/apps'),

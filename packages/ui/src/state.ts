@@ -24,6 +24,7 @@ import type {
 
 export interface BridgeData {
   cockpit: CockpitPayload | null
+  cockpitUpdatedAtMs: number
   bots: BotRecord[]
   groups: GroupView[]
   schedules: ScheduleView[]
@@ -42,8 +43,17 @@ export interface BridgeData {
   pluginUpdates: PluginUpdatesOverview | null
 }
 
+export type BridgeDataScope = 'cockpit' | 'workbench' | 'memory' | 'all'
+export type WorkbenchTabScope = 'bots' | 'groups' | 'schedules' | 'sessions'
+
+export interface UseBridgeDataOptions {
+  readonly scope?: BridgeDataScope
+  readonly workbenchTab?: WorkbenchTabScope
+}
+
 const EMPTY: BridgeData = {
   cockpit: null,
+  cockpitUpdatedAtMs: 0,
   bots: [],
   groups: [],
   schedules: [],
@@ -61,125 +71,348 @@ const EMPTY: BridgeData = {
   auth: null,
   pluginUpdates: null,
 }
+
 const POLL_MS = 6000
+const MEMORY_POLL_MS = 12_000
+const MOUNT_STALE_MS = 2500
+const AUTH_TTL_MS = 60_000
+const RUNTIMES_TTL_MS = 60_000
+const LISTENER_TEMPLATES_TTL_MS = 300_000
+const PLUGIN_UPDATES_TTL_MS = 30_000
+const PLUGIN_UPDATES_REMOTE_CHECK_TTL_MS = 10 * 60_000
 
-/** Polls live bridge state; catalogs (runtimes, models, auth) load on mount and on demand. */
-export function useBridgeData(): BridgeData & {
-  refresh: () => Promise<void>
-  refreshAuth: () => Promise<void>
-  refreshRuntimes: () => Promise<void>
-  refreshPluginUpdates: (options?: { check?: boolean; force?: boolean }) => Promise<PluginUpdatesOverview | null>
+interface SharedBridgeStore {
+  data: BridgeData
   error: string
-} {
-  const [data, setData] = useState<BridgeData>(EMPTY)
-  const [error, setError] = useState('')
+  readonly listeners: Set<() => void>
+  readonly inFlight: Map<string, Promise<unknown>>
+  readonly fetchedAt: Map<string, number>
+}
 
-  const refreshPluginUpdates = useCallback(
-    async (options: { check?: boolean; force?: boolean } = {}): Promise<PluginUpdatesOverview | null> => {
-      try {
-        const pluginUpdates = options.force
-          ? await bridgeApi.checkPluginUpdates(true)
-          : await bridgeApi.pluginUpdates(options)
-        setData((prev) => ({ ...prev, pluginUpdates }))
-        return pluginUpdates
-      } catch {
-        return null
-      }
-    },
-    [],
-  )
+const sharedStore: SharedBridgeStore = {
+  data: EMPTY,
+  error: '',
+  listeners: new Set(),
+  inFlight: new Map(),
+  fetchedAt: new Map(),
+}
 
-  const refreshAuth = useCallback(async () => {
-    try {
-      const auth = await bridgeApi.authStatus()
-      setData((prev) => ({ ...prev, auth }))
-    } catch {
-      // Non-fatal.
+function emitStoreChange(): void {
+  for (const listener of sharedStore.listeners) {
+    listener()
+  }
+}
+
+function patchStore(updater: (prev: BridgeData) => BridgeData): void {
+  sharedStore.data = updater(sharedStore.data)
+  emitStoreChange()
+}
+
+function setStoreError(nextError: string): void {
+  if (sharedStore.error === nextError) return
+  sharedStore.error = nextError
+  emitStoreChange()
+}
+
+function isFresh(key: string, ttlMs: number): boolean {
+  const ts = sharedStore.fetchedAt.get(key)
+  return ts !== undefined && Date.now() - ts < ttlMs
+}
+
+function markFetched(key: string): void {
+  sharedStore.fetchedAt.set(key, Date.now())
+}
+
+function runDedup<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const existing = sharedStore.inFlight.get(key)
+  if (existing) return existing as Promise<T>
+  const promise = task().finally(() => {
+    if (sharedStore.inFlight.get(key) === promise) {
+      sharedStore.inFlight.delete(key)
     }
-  }, [])
+  })
+  sharedStore.inFlight.set(key, promise)
+  return promise
+}
 
-  const refreshRuntimes = useCallback(async () => {
-    try {
+/** Reset the shared module-level bridge store (unit tests only). */
+export function resetBridgeStoreForTests(): void {
+  sharedStore.data = EMPTY
+  sharedStore.error = ''
+  sharedStore.inFlight.clear()
+  sharedStore.fetchedAt.clear()
+  emitStoreChange()
+}
+
+export async function fetchBridgeCockpit(force = false): Promise<void> {
+  if (!force && isFresh('cockpit', MOUNT_STALE_MS) && sharedStore.data.cockpit) return
+  await runDedup('cockpit', async () => {
+    const cockpit = await bridgeApi.cockpit()
+    const now = Date.now()
+    markFetched('cockpit')
+    patchStore((prev) => ({
+      ...prev,
+      cockpit,
+      cockpitUpdatedAtMs: now,
+      listenerTemplates: cockpit.listenerTemplates?.length
+        ? [...cockpit.listenerTemplates]
+        : prev.listenerTemplates,
+      triageDefaults: cockpit.triageDefaults ?? prev.triageDefaults,
+    }))
+    setStoreError('')
+  })
+}
+
+export async function fetchBridgeBots(force = false): Promise<BotRecord[]> {
+  if (!force && isFresh('bots', MOUNT_STALE_MS) && sharedStore.data.bots.length > 0) {
+    return sharedStore.data.bots
+  }
+  return runDedup('bots', async () => {
+    const bots = await bridgeApi.bots()
+    markFetched('bots')
+    patchStore((prev) => ({ ...prev, bots }))
+    setStoreError('')
+    return bots
+  })
+}
+
+export async function fetchBridgeGroups(force = false): Promise<GroupView[]> {
+  if (!force && isFresh('groups', MOUNT_STALE_MS) && sharedStore.fetchedAt.has('groups')) {
+    return sharedStore.data.groups
+  }
+  return runDedup('groups', async () => {
+    const groups = await bridgeApi.groups()
+    markFetched('groups')
+    patchStore((prev) => ({ ...prev, groups }))
+    setStoreError('')
+    return groups
+  })
+}
+
+async function fetchBridgeSchedulesAndReminders(force = false): Promise<void> {
+  if (!force && isFresh('schedules', MOUNT_STALE_MS)) return
+  await runDedup('schedules', async () => {
+    const [schedulePayload, reminders] = await Promise.all([
+      bridgeApi.schedules(),
+      bridgeApi.reminders('all'),
+    ])
+    markFetched('schedules')
+    patchStore((prev) => ({
+      ...prev,
+      schedules: schedulePayload.schedules,
+      scheduleAvailable: schedulePayload.available,
+      reminders,
+    }))
+  })
+}
+
+async function fetchBridgeSessionsAndEvents(force = false): Promise<void> {
+  if (!force && isFresh('sessions', MOUNT_STALE_MS)) return
+  await runDedup('sessions', async () => {
+    const [sessionOverview, events] = await Promise.all([
+      bridgeApi.sessionsOverview(),
+      bridgeApi.events(),
+    ])
+    markFetched('sessions')
+    patchStore((prev) => ({
+      ...prev,
+      bindings: sessionOverview.bindings,
+      dreamSessions: sessionOverview.dreamSessions,
+      triageSessions: sessionOverview.triageSessions,
+      events,
+    }))
+  })
+}
+
+async function fetchBridgeAuth(force = false): Promise<void> {
+  if (!force && isFresh('auth', AUTH_TTL_MS) && sharedStore.data.auth) return
+  try {
+    await runDedup(force ? 'auth:force' : 'auth', async () => {
+      const auth = await bridgeApi.authStatus(force)
+      markFetched('auth')
+      patchStore((prev) => ({ ...prev, auth }))
+    })
+  } catch {
+    // Non-fatal.
+  }
+}
+
+async function fetchBridgeRuntimes(force = false): Promise<void> {
+  if (!force && isFresh('runtimes', RUNTIMES_TTL_MS) && sharedStore.data.runtimes.length > 0) return
+  try {
+    await runDedup(force ? 'runtimes:force' : 'runtimes', async () => {
       const [catalog, models] = await Promise.all([
         bridgeApi.runtimeCatalog(),
         bridgeApi.models(),
       ])
       updateSessionFilterRuntimes(catalog.runtimes, catalog.exposedPresets)
-      setData((prev) => ({
+      markFetched('runtimes')
+      patchStore((prev) => ({
         ...prev,
         runtimes: catalog.runtimes,
         ...(catalog.concurrency ? { runtimeConcurrency: catalog.concurrency } : {}),
         models,
       }))
-    } catch {
-      // Non-fatal.
-    }
-  }, [])
-
-  const refresh = useCallback(async () => {
-    const corePromise = Promise.all([
-      bridgeApi.cockpit(),
-      bridgeApi.bots(),
-      bridgeApi.groups(),
-    ]).then(([cockpit, bots, groups]) => {
-      setData((prev) => ({
-        ...prev,
-        cockpit,
-        bots,
-        groups,
-        listenerTemplates: cockpit.listenerTemplates?.length
-          ? [...cockpit.listenerTemplates]
-          : prev.listenerTemplates,
-        triageDefaults: cockpit.triageDefaults ?? prev.triageDefaults,
-      }))
-      setError('')
     })
+  } catch {
+    // Non-fatal.
+  }
+}
 
-    const secondaryPromise = Promise.all([
-      bridgeApi.schedules(),
-      bridgeApi.reminders('all'),
-      bridgeApi.sessionsOverview(),
-      bridgeApi.events(),
-    ]).then(([schedulePayload, reminders, sessionOverview, events]) => {
-      setData((prev) => ({
-        ...prev,
-        schedules: schedulePayload.schedules,
-        scheduleAvailable: schedulePayload.available,
-        reminders,
-        bindings: sessionOverview.bindings,
-        dreamSessions: sessionOverview.dreamSessions,
-        triageSessions: sessionOverview.triageSessions,
-        events,
-      }))
-    })
-
-    try {
-      await Promise.all([corePromise, secondaryPromise])
-    } catch (err) {
-      if (!hasActivePendingSelfReload()) {
-        setError(err instanceof Error ? err.message : String(err))
+async function fetchBridgeListenerTemplates(force = false): Promise<void> {
+  if (!force && isFresh('listenerTemplates', LISTENER_TEMPLATES_TTL_MS)) return
+  try {
+    await runDedup('listenerTemplates', async () => {
+      const listenerTemplates = await bridgeApi.listenerTemplates()
+      markFetched('listenerTemplates')
+      if (listenerTemplates.length) {
+        patchStore((prev) => ({ ...prev, listenerTemplates }))
       }
+    })
+  } catch {
+    // Non-fatal.
+  }
+}
+
+async function fetchBridgePluginUpdates(
+  options: { check?: boolean; force?: boolean } = {},
+): Promise<PluginUpdatesOverview | null> {
+  const force = Boolean(options.force)
+  const check = Boolean(options.check)
+  if (!force) {
+    const ttl = check ? PLUGIN_UPDATES_REMOTE_CHECK_TTL_MS : PLUGIN_UPDATES_TTL_MS
+    const key = check ? 'pluginUpdates:check' : 'pluginUpdates'
+    if (isFresh(key, ttl) && sharedStore.data.pluginUpdates) {
+      return sharedStore.data.pluginUpdates
     }
-  }, [])
+  }
+  try {
+    const dedupKey = force ? 'pluginUpdates:force' : check ? 'pluginUpdates:check' : 'pluginUpdates'
+    return await runDedup(dedupKey, async () => {
+      const pluginUpdates = force
+        ? await bridgeApi.checkPluginUpdates(true)
+        : await bridgeApi.pluginUpdates(options)
+      markFetched('pluginUpdates')
+      if (check || force) {
+        markFetched('pluginUpdates:check')
+      }
+      patchStore((prev) => ({ ...prev, pluginUpdates }))
+      return pluginUpdates
+    })
+  } catch {
+    return null
+  }
+}
+
+async function refreshScope(
+  scope: BridgeDataScope,
+  workbenchTab: WorkbenchTabScope,
+  force: boolean,
+): Promise<void> {
+  try {
+    if (scope === 'cockpit') {
+      await Promise.all([fetchBridgeCockpit(force), fetchBridgeBots(force)])
+      return
+    }
+    if (scope === 'memory') {
+      await Promise.all([fetchBridgeBots(force), fetchBridgeGroups(force)])
+      return
+    }
+    if (scope === 'workbench') {
+      const tasks: Promise<unknown>[] = [fetchBridgeBots(force), fetchBridgeGroups(force)]
+      if (workbenchTab === 'schedules') {
+        tasks.push(fetchBridgeSchedulesAndReminders(force))
+      } else if (workbenchTab === 'sessions') {
+        tasks.push(fetchBridgeSessionsAndEvents(force))
+      }
+      await Promise.all(tasks)
+      return
+    }
+    await Promise.all([
+      fetchBridgeCockpit(force),
+      fetchBridgeBots(force),
+      fetchBridgeGroups(force),
+      fetchBridgeSchedulesAndReminders(force),
+      fetchBridgeSessionsAndEvents(force),
+    ])
+  } catch (err) {
+    if (!hasActivePendingSelfReload()) {
+      setStoreError(err instanceof Error ? err.message : String(err))
+    }
+  }
+}
+
+/**
+ * Shared SWR bridge state across Cockpit, Console, and Memory views.
+ * Switching top-level panels renders cached data immediately on frame 0 without loading flicker,
+ * while scoping active polling strictly to what the visible panel displays.
+ */
+export function useBridgeData(options: UseBridgeDataOptions = {}): BridgeData & {
+  refresh: () => Promise<void>
+  refreshAuth: (force?: boolean) => Promise<void>
+  refreshRuntimes: () => Promise<void>
+  refreshPluginUpdates: (options?: { check?: boolean; force?: boolean }) => Promise<PluginUpdatesOverview | null>
+  error: string
+} {
+  const scope = options.scope ?? 'all'
+  const workbenchTab = options.workbenchTab ?? 'bots'
+  const [, setVersion] = useState(0)
 
   useEffect(() => {
-    void refresh()
-    void refreshAuth()
-    void refreshRuntimes()
-    void refreshPluginUpdates({ check: true })
-    void bridgeApi
-      .listenerTemplates()
-      .then((listenerTemplates) => {
-        if (listenerTemplates.length) {
-          setData((prev) => ({ ...prev, listenerTemplates }))
+    const onChange = () => setVersion((v) => v + 1)
+    sharedStore.listeners.add(onChange)
+    return () => {
+      sharedStore.listeners.delete(onChange)
+    }
+  }, [])
+
+  const refresh = useCallback(
+    () => refreshScope(scope, workbenchTab, true),
+    [scope, workbenchTab],
+  )
+
+  const refreshAuth = useCallback((force = false) => fetchBridgeAuth(force), [])
+  const refreshRuntimes = useCallback(() => fetchBridgeRuntimes(true), [])
+  const refreshPluginUpdates = useCallback(
+    (opts: { check?: boolean; force?: boolean } = {}) => fetchBridgePluginUpdates(opts),
+    [],
+  )
+
+  useEffect(() => {
+    void refreshScope(scope, workbenchTab, false)
+
+    if (scope === 'cockpit' || scope === 'all') {
+      void fetchBridgeRuntimes(false)
+      void fetchBridgeAuth(false)
+      // Load cached local status first (<1ms); only trigger remote GitHub check when stale (>10m).
+      void fetchBridgePluginUpdates({ check: false }).then(() => {
+        if (!isFresh('pluginUpdates:check', PLUGIN_UPDATES_REMOTE_CHECK_TTL_MS)) {
+          void fetchBridgePluginUpdates({ check: true })
         }
       })
-      .catch(() => {})
-    const timer = window.setInterval(() => void refresh(), POLL_MS)
-    return () => window.clearInterval(timer)
-  }, [refresh, refreshAuth, refreshRuntimes, refreshPluginUpdates])
+    } else if (scope === 'workbench') {
+      void fetchBridgeRuntimes(false)
+      void fetchBridgeAuth(false)
+      if (workbenchTab === 'groups') {
+        void fetchBridgeListenerTemplates(false)
+      }
+    }
 
-  return { ...data, refresh, refreshAuth, refreshRuntimes, refreshPluginUpdates, error }
+    const pollInterval = scope === 'memory' ? MEMORY_POLL_MS : POLL_MS
+    const timer = window.setInterval(() => {
+      void refreshScope(scope, workbenchTab, true)
+    }, pollInterval)
+    return () => window.clearInterval(timer)
+  }, [scope, workbenchTab])
+
+  return {
+    ...sharedStore.data,
+    refresh,
+    refreshAuth,
+    refreshRuntimes,
+    refreshPluginUpdates,
+    error: sharedStore.error,
+  }
 }
 
 export function formatDuration(ms: number): string {

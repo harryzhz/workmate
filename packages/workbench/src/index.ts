@@ -228,6 +228,7 @@ export {
   RUNNING_BRIDGE_VERSION,
   classifySourceSpec,
   compareSemver,
+  ensureProfilePnpmWorkspaceConfig,
   findLockfileEntriesMissingTarballIntegrity,
   holdClientModulesDuringSwap,
   isMissingTarballIntegrityError,

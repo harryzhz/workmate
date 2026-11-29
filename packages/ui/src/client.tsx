@@ -42,7 +42,7 @@ import {
   type SessionActivationResult,
   type WorkspaceNavigationScope,
 } from './session-navigation.js'
-import { useBridgeData } from './state.js'
+import { fetchBridgeGroups, useBridgeData } from './state.js'
 import { ensureLarkUiStyles } from './styles.js'
 import type {
   BotConfig,
@@ -54,7 +54,7 @@ import type {
 } from './types.js'
 import { BotsView } from './views/BotsView.js'
 import { GroupsView } from './views/GroupsView.js'
-import { MemoryView } from './views/MemoryView.js'
+import { MemoryView, prefetchMemories } from './views/MemoryView.js'
 import { ObservabilityView } from './views/ObservabilityView.js'
 import { SchedulesView } from './views/SchedulesView.js'
 import { SessionsView } from './views/SessionsView.js'
@@ -202,7 +202,7 @@ function handleOpenSessionWithToast(
 }
 
 function WorkmateCockpitPage() {
-  const data = useBridgeData()
+  const data = useBridgeData({ scope: 'cockpit' })
   const [authOpen, setAuthOpen] = useState(false)
   const [updateOpen, setUpdateOpen] = useState(false)
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
@@ -213,6 +213,18 @@ function WorkmateCockpitPage() {
       if (currentMountedPanel === COCKPIT_PANEL_ID) currentMountedPanel = undefined
     }
   }, [])
+
+  // Quietly warm Console (`groups`) and Memory (`memories`) caches after Cockpit renders
+  // so first-time navigation to 控制台 or 记忆库 opens immediately on frame 0.
+  useEffect(() => {
+    if (!data.cockpit) return
+    const timer = window.setTimeout(() => {
+      void fetchBridgeGroups(false).catch(() => {})
+      const singleBotId = data.bots.length === 1 ? data.bots[0]?.id : undefined
+      void prefetchMemories(singleBotId)
+    }, 150)
+    return () => window.clearTimeout(timer)
+  }, [data.cockpit, data.bots])
 
   usePendingSelfReloadNotice(data, setToast)
 
@@ -249,7 +261,7 @@ function WorkmateCockpitPage() {
               variant="outline"
               icon={<ShieldAuthIcon size={16} />}
               onClick={() => {
-                void data.refreshAuth()
+                void data.refreshAuth(true)
                 setAuthOpen(true)
               }}
             >
@@ -262,6 +274,7 @@ function WorkmateCockpitPage() {
 
         <ObservabilityView
           cockpit={data.cockpit}
+          cockpitUpdatedAtMs={data.cockpitUpdatedAtMs}
           bots={data.bots}
           runtimes={data.runtimes}
           models={data.models}
@@ -279,7 +292,7 @@ function WorkmateCockpitPage() {
         bots={data.bots}
         onClose={() => setAuthOpen(false)}
         onUpdated={async () => {
-          await data.refreshAuth()
+          await data.refreshAuth(true)
           await data.refresh()
         }}
       />
@@ -307,12 +320,12 @@ function WorkmateCockpitPage() {
 }
 
 function WorkmateWorkbenchPage() {
-  const data = useBridgeData()
   const [tab, setTab] = useState<WorkbenchTab>(() => {
     const restored = pendingPostSelfReloadTab
     pendingPostSelfReloadTab = undefined
     return restored ?? 'bots'
   })
+  const data = useBridgeData({ scope: 'workbench', workbenchTab: tab })
   const [editingBot, setEditingBot] = useState<BotRecord | 'new' | null>(null)
   const [editingGroup, setEditingGroup] = useState<GroupView | null>(null)
   const [editingSchedule, setEditingSchedule] = useState<ScheduleView | null>(null)
@@ -381,7 +394,7 @@ function WorkmateWorkbenchPage() {
               variant="outline"
               icon={<ShieldAuthIcon size={16} />}
               onClick={() => {
-                void data.refreshAuth()
+                void data.refreshAuth(true)
                 setAuthOpen(true)
               }}
             >
@@ -627,7 +640,7 @@ function WorkmateWorkbenchPage() {
         bots={data.bots}
         onClose={() => setAuthOpen(false)}
         onUpdated={async () => {
-          await data.refreshAuth()
+          await data.refreshAuth(true)
           await data.refresh()
         }}
       />
@@ -645,7 +658,7 @@ function WorkmateWorkbenchPage() {
 }
 
 function WorkmateMemoryPage() {
-  const data = useBridgeData()
+  const data = useBridgeData({ scope: 'memory' })
   const [memoryDialog, setMemoryDialog] = useState<MemoryDialogRequest | null>(null)
   const [memoryBotId, setMemoryBotId] = useState('')
   const [memoryRevision, setMemoryRevision] = useState(0)

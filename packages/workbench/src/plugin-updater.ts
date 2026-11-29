@@ -833,6 +833,45 @@ export interface PluginUpdateServiceOptions {
   readonly runningBridgeVersion?: string
 }
 
+const CANONICAL_PROFILE_PNPM_WORKSPACE = `packages:
+  - .
+
+nodeLinker: hoisted
+autoInstallPeers: false
+`
+
+/**
+ * Ensure `<profileDir>/pnpm-workspace.yaml` sets `nodeLinker: hoisted` and
+ * `autoInstallPeers: false` (matching DSH's `initProfile`) so online plugin updates
+ * never install duplicate `@deepseek-ai/*` peer packages inside the profile directory.
+ */
+export function ensureProfilePnpmWorkspaceConfig(profileDir: string): boolean {
+  const wsPath = join(profileDir, 'pnpm-workspace.yaml')
+  if (!existsSync(wsPath)) {
+    writeFileSync(wsPath, CANONICAL_PROFILE_PNPM_WORKSPACE, 'utf8')
+    return true
+  }
+  const current = readFileSync(wsPath, 'utf8')
+  let next = current
+  if (/^[ \t]*nodeLinker[ \t]*:/m.test(next)) {
+    next = next.replace(/^[ \t]*nodeLinker[ \t]*:.*$/m, 'nodeLinker: hoisted')
+  } else {
+    next = `${next.replace(/\s*$/, '')}\nnodeLinker: hoisted\n`
+  }
+  if (/^[ \t]*autoInstallPeers[ \t]*:/m.test(next)) {
+    next = next.replace(/^[ \t]*autoInstallPeers[ \t]*:.*$/m, 'autoInstallPeers: false')
+  } else {
+    next = `${next.replace(/\s*$/, '')}\nautoInstallPeers: false\n`
+  }
+  if (next !== current) {
+    writeFileSync(wsPath, next, 'utf8')
+    return true
+  }
+  return false
+}
+
+const INSTALLED_PACKAGES_CACHE_TTL_MS = 30_000
+
 export class PluginUpdateService {
   private readonly ctx: Context
   private readonly dataDir: string
@@ -843,6 +882,11 @@ export class PluginUpdateService {
   private readonly cacheTtlMs: number
   private readonly runningBridgeVersion?: string
   private readonly releaseCache = new Map<string, ReleaseCacheEntry>()
+  private installedCache?: {
+    readonly fetchedAtMs: number
+    readonly value: Map<ManagedPluginId, InstalledProfilePackage>
+  }
+  private installedInFlight?: Promise<Map<ManagedPluginId, InstalledProfilePackage>>
 
   constructor(options: PluginUpdateServiceOptions) {
     this.ctx = options.ctx
@@ -924,7 +968,36 @@ export class PluginUpdateService {
     }
   }
 
-  private async resolveInstalledPackages(): Promise<Map<ManagedPluginId, InstalledProfilePackage>> {
+  private invalidateInstalledPackagesCache(): void {
+    this.installedCache = undefined
+  }
+
+  private async resolveInstalledPackages(force = false): Promise<Map<ManagedPluginId, InstalledProfilePackage>> {
+    if (
+      !force &&
+      this.installedCache &&
+      Date.now() - this.installedCache.fetchedAtMs < INSTALLED_PACKAGES_CACHE_TTL_MS
+    ) {
+      return this.installedCache.value
+    }
+    if (!force && this.installedInFlight) {
+      return this.installedInFlight
+    }
+    const task = this.loadInstalledPackagesUncached().then((result) => {
+      this.installedCache = { fetchedAtMs: Date.now(), value: result }
+      return result
+    })
+    this.installedInFlight = task
+    try {
+      return await task
+    } finally {
+      if (this.installedInFlight === task) {
+        this.installedInFlight = undefined
+      }
+    }
+  }
+
+  private async loadInstalledPackagesUncached(): Promise<Map<ManagedPluginId, InstalledProfilePackage>> {
     const map = new Map<ManagedPluginId, InstalledProfilePackage>()
     const profileDir = this.getProfileContext()?.dir
     const manifest = profileDir ? this.readProfileManifest(profileDir) : { dependencies: {}, bundles: [] }
@@ -1436,7 +1509,7 @@ export class PluginUpdateService {
         ? '当前 Profile 未启用 HMR（请确认 cordis.patch.yml 未禁用 hmr），无法免重启热更新'
         : undefined
 
-    const installedMap = await this.resolveInstalledPackages()
+    const installedMap = await this.resolveInstalledPackages(Boolean(options.force))
     const plugins: ManagedPluginStatus[] = []
     let latestCheckedAtMs: number | undefined
 
@@ -1597,7 +1670,7 @@ export class PluginUpdateService {
         throw new Error('指定 --version 时必须明确选择单个更新目标')
       }
 
-      const installedMap = await this.resolveInstalledPackages()
+      const installedMap = await this.resolveInstalledPackages(true)
       const selectedSpecs =
         targetSelector === 'all'
           ? this.plugins.filter((spec) => installedMap.has(spec.id))
@@ -1834,9 +1907,17 @@ export class PluginUpdateService {
         )
 
         // Stage 3: Execute removeBundle -> installBundle via host-owned `pluginManager` (survives bridge unload!).
-        // Pre-flight repair missing tarball integrity fields in `pnpm-lock.yaml` before unloading any
+        // Ensure `pnpm-workspace.yaml` enforces `autoInstallPeers: false` + `nodeLinker: hoisted` so
+        // pnpm never installs duplicate `@deepseek-ai/*` peers into the profile directory, and
+        // pre-flight repair missing tarball integrity fields in `pnpm-lock.yaml` before unloading any
         // bundle so pnpm >=10.34 / >=11.4 does not abort mid-swap with ERR_PNPM_MISSING_TARBALL_INTEGRITY.
+        this.invalidateInstalledPackagesCache()
         if (profileDir) {
+          try {
+            ensureProfilePnpmWorkspaceConfig(profileDir)
+          } catch {
+            // Non-fatal: continue with profile package manager defaults.
+          }
           await repairLockfileFn(profileDir).catch(() => {})
         }
 

@@ -5,8 +5,10 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/auth/status',
     policy: 'owner',
-    handler: async ({ manager }) => {
-      const openPlatform = await manager.platform.inspectOpenPlatformSession()
+    handler: async ({ manager, url }) => {
+      const force =
+        url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+      const openPlatform = await manager.platform.inspectOpenPlatformSession({ force })
       const userAuth = manager.platform.listUserAuthStatuses(
         manager.store.listBots().map((b) => b.id),
       )

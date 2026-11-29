@@ -18,6 +18,7 @@ import {
   classifySourceSpec,
   compareSemver,
   dispatchLarkApiRequest,
+  ensureProfilePnpmWorkspaceConfig,
   findLockfileEntriesMissingTarballIntegrity,
   holdClientModulesDuringSwap,
   isMissingTarballIntegrityError,
@@ -1365,5 +1366,66 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     expect(settled2.status).toBe('rolled_back')
     expect(beginDrain).toHaveBeenCalledTimes(1)
     expect(cancelDrain).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes canonical pnpm-workspace.yaml with autoInstallPeers: false and preserves custom settings', () => {
+    const profileDir = makeTempDir('workmate-ws-cfg-')
+    expect(ensureProfilePnpmWorkspaceConfig(profileDir)).toBe(true)
+    const first = readFileSync(join(profileDir, 'pnpm-workspace.yaml'), 'utf8')
+    expect(first).toContain('nodeLinker: hoisted')
+    expect(first).toContain('autoInstallPeers: false')
+    // Second call is a no-op
+    expect(ensureProfilePnpmWorkspaceConfig(profileDir)).toBe(false)
+
+    // Existing custom settings (e.g. allowBuilds) are preserved while enforcing peer isolation
+    writeFileSync(
+      join(profileDir, 'pnpm-workspace.yaml'),
+      'packages:\n  - .\nallowBuilds:\n  esbuild: true\nautoInstallPeers: true\n',
+      'utf8',
+    )
+    expect(ensureProfilePnpmWorkspaceConfig(profileDir)).toBe(true)
+    const repaired = readFileSync(join(profileDir, 'pnpm-workspace.yaml'), 'utf8')
+    expect(repaired).toContain('allowBuilds:')
+    expect(repaired).toContain('esbuild: true')
+    expect(repaired).toContain('nodeLinker: hoisted')
+    expect(repaired).toContain('autoInstallPeers: false')
+    expect(repaired).not.toContain('autoInstallPeers: true')
+  })
+
+  it('caches installed bundle inspection across repeated getOverview calls until forced', async () => {
+    const profileDir = makeTempDir('workmate-cache-profile-')
+    const dataDir = makeTempDir('workmate-cache-data-')
+    writeProfileFixtures(
+      profileDir,
+      { '@harryzhz/workmate': 'https://github.com/harryzhz/workmate/releases/download/v0.1.0/harryzhz-workmate-0.1.0.tgz' },
+      { '@harryzhz/workmate': '0.1.0' },
+    )
+    const listBundles = vi.fn(async (): Promise<readonly HostBundleInfoLike[]> => [
+      { name: '@harryzhz/workmate', version: '0.1.0', enabled: true, installed: true },
+    ])
+    const pm: HostPluginManagerLike = {
+      listBundles,
+      removeBundle: vi.fn(async () => ({ application: 'applied' as const })),
+      installBundle: vi.fn(async () => ({ application: 'applied' as const })),
+    }
+    const service = new PluginUpdateService({
+      ctx: makeFakeContext({
+        profileContext: { name: 'web', dir: profileDir },
+        pluginManager: pm,
+        hmr: { runExclusive: vi.fn(), reconcileProfile: vi.fn() },
+      }),
+      dataDir,
+      lifecycle: makeFakeLifecycle(),
+      runningBridgeVersion: '0.1.0',
+    })
+
+    await Promise.all([service.getOverview(), service.getOverview()])
+    expect(listBundles).toHaveBeenCalledTimes(1)
+
+    await service.getOverview()
+    expect(listBundles).toHaveBeenCalledTimes(1)
+
+    await service.getOverview({ force: true })
+    expect(listBundles).toHaveBeenCalledTimes(2)
   })
 })

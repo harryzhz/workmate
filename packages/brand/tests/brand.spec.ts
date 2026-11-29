@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   rewriteIndexHtmlForWorkmate,
+  WORKMATE_BOOT_FAILED_TITLE,
+  WORKMATE_BOOT_LOADING_HINT,
   WORKMATE_BRAND_NAME,
   WORKSPACE_VIEW_STORAGE_KEY,
 } from '../src/index.js'
@@ -36,6 +38,80 @@ describe('@workmate/brand', () => {
     expect(out).toContain('data:image/svg+xml,')
     expect(out).toContain(WORKSPACE_VIEW_STORAGE_KEY)
     expect(out).toContain("groupBy:'workspace-tree'")
+    expect(out).toContain('data-workmate-boot="1"')
+    expect(out).toContain(WORKMATE_BOOT_LOADING_HINT)
+    expect(out).toContain(WORKMATE_BOOT_FAILED_TITLE)
+
+    // Idempotent: rewriting twice does not duplicate style/script blocks
+    const second = rewriteIndexHtmlForWorkmate(out)
+    expect(second.match(/data-workmate-boot="1"/g)?.length).toBe(2)
+  })
+
+  it('replaces DSH boot splash HARNESS / Loading plugins DOM with WorkMate brand via injected script', () => {
+    const html = rewriteIndexHtmlForWorkmate('<!doctype html><html><head><title>DSH</title></head><body><div id="root"></div></body></html>')
+    const match = html.match(/<script data-workmate-boot="1">([\s\S]*?)<\/script>/)
+    expect(match?.[1]).toBeTruthy()
+
+    const attrs = new Map<string, string>()
+    const wmAttrs = new Map<string, string>()
+    const wordmark = {
+      textContent: 'HARNESS',
+      innerHTML: 'HARNESS',
+      getAttribute: (k: string) => wmAttrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => {
+        wmAttrs.set(k, v)
+      },
+      hasAttribute: (k: string) => wmAttrs.has(k),
+    }
+    const spinner = {
+      textContent: '',
+      hasAttribute: (k: string) => k === 'data-dsh-boot-spinner',
+    }
+    const hint = {
+      textContent: 'Loading plugins…',
+      hasAttribute: () => false,
+    }
+    const card = {
+      children: [wordmark, spinner, hint],
+    }
+    let bootNode: unknown = {
+      firstElementChild: card,
+      setAttribute: (k: string, v: string) => {
+        attrs.set(k, v)
+      },
+    }
+
+    let observerCb: (() => void) | undefined
+    const disconnect = vi.fn()
+    class FakeMutationObserver {
+      constructor(cb: () => void) {
+        observerCb = cb
+      }
+      observe() {}
+      disconnect() {
+        disconnect()
+      }
+    }
+
+    const fakeDocument = {
+      documentElement: {},
+      querySelector: (selector: string) => (selector === '[data-dsh-boot]' ? bootNode : null),
+    }
+
+    const run = new Function('document', 'MutationObserver', match![1]!)
+    run(fakeDocument, FakeMutationObserver)
+
+    expect(attrs.get('data-workmate-branded')).toBe('1')
+    expect(wmAttrs.get('data-workmate-boot-brand')).toBe('1')
+    expect(wordmark.innerHTML).toContain('<svg')
+    expect(wordmark.innerHTML).toContain('WorkMate')
+    expect(hint.textContent).toBe(WORKMATE_BOOT_LOADING_HINT)
+    expect(disconnect).not.toHaveBeenCalled()
+
+    // Once DSH disposes `[data-dsh-boot]`, the observer disconnects automatically.
+    bootNode = null
+    observerCb?.()
+    expect(disconnect).toHaveBeenCalledTimes(1)
   })
 
   it('normalizes document titles containing host brand names', () => {

@@ -178,9 +178,49 @@ function isRemoteReleaseSpec(spec) {
   return typeof spec === 'string' && /^https?:\/\/.+\.tgz(?:$|[?#])/i.test(spec.trim())
 }
 
+const CANONICAL_PROFILE_PNPM_WORKSPACE = `packages:
+  - .
+
+nodeLinker: hoisted
+autoInstallPeers: false
+`
+
+/**
+ * Keep profile `pnpm-workspace.yaml` aligned with DSH's `initProfile`:
+ * `autoInstallPeers: false` prevents pnpm from installing duplicate `@deepseek-ai/*`
+ * peer packages (such as `@deepseek-ai/dsh-session`) into `<profile>/node_modules`,
+ * which otherwise causes cross-version ES private-field failures like
+ * `TypeError: Receiver must be an instance of class Session`.
+ */
+function ensureProfilePnpmWorkspace(profileDir) {
+  const wsPath = join(profileDir, 'pnpm-workspace.yaml')
+  if (!existsSync(wsPath)) {
+    writeFileSync(wsPath, CANONICAL_PROFILE_PNPM_WORKSPACE, 'utf8')
+    return true
+  }
+  const current = readFileSync(wsPath, 'utf8')
+  let next = current
+  if (/^[ \t]*nodeLinker[ \t]*:/m.test(next)) {
+    next = next.replace(/^[ \t]*nodeLinker[ \t]*:.*$/m, 'nodeLinker: hoisted')
+  } else {
+    next = `${next.replace(/\s*$/, '')}\nnodeLinker: hoisted\n`
+  }
+  if (/^[ \t]*autoInstallPeers[ \t]*:/m.test(next)) {
+    next = next.replace(/^[ \t]*autoInstallPeers[ \t]*:.*$/m, 'autoInstallPeers: false')
+  } else {
+    next = `${next.replace(/\s*$/, '')}\nautoInstallPeers: false\n`
+  }
+  if (next !== current) {
+    writeFileSync(wsPath, next, 'utf8')
+    return true
+  }
+  return false
+}
+
 function ensureWorkmateProfile(workmateHome, profileName, packageRoot, options = {}) {
   const profileDir = join(workmateHome, 'profiles', profileName)
   mkdirSync(profileDir, { recursive: true })
+  ensureProfilePnpmWorkspace(profileDir)
 
   const pkgPath = join(profileDir, 'package.json')
   let pkg = {
