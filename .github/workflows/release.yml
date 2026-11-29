@@ -2,34 +2,124 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'SemVer bump level for manual release'
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
+
+concurrency:
+  group: workmate-release
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Plan release
+        id: plan
+        run: |
+          node scripts/release-plan.mjs \
+            --event "${{ github.event_name }}" \
+            --ref "${{ github.ref }}" \
+            --bump "${{ inputs.bump }}" \
+            --github-output "$GITHUB_OUTPUT"
+
       - uses: pnpm/action-setup@v4
+        if: steps.plan.outputs.should_release == 'true'
         with:
           version: 10
+
       - uses: actions/setup-node@v4
+        if: steps.plan.outputs.should_release == 'true'
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: node scripts/release-plan.mjs --check --tag "${GITHUB_REF_NAME}"
-      - run: pnpm build
-      - run: pnpm typecheck
-      - run: pnpm test
-      - run: pnpm run check:privacy
-      - run: pnpm run pack:bundle
-      - uses: softprops/action-gh-release@v2
+
+      - name: Apply next release version
+        if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.mode == 'auto'
+        run: node scripts/release-plan.mjs --apply "${{ steps.plan.outputs.version }}"
+
+      - name: Verify workspace versions
+        if: steps.plan.outputs.should_release == 'true'
+        run: node scripts/release-plan.mjs --check --tag "${{ steps.plan.outputs.tag }}"
+
+      - name: Install, verify privacy, build, typecheck, and test
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          pnpm install
+          pnpm run check:privacy
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+      - name: Pack release tarballs (versioned + latest alias) and SHA256SUMS.txt
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          pnpm run pack:bundle
+          ls -la .local/releases
+
+      - name: Commit and push version bump
+        id: commit
+        if: steps.plan.outputs.should_release == 'true' && steps.plan.outputs.mode == 'auto'
+        env:
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add \
+            package.json \
+            packages/brand/package.json \
+            packages/channels/lark/package.json \
+            packages/runtimes/shared-stdio/package.json \
+            packages/runtimes/codex/package.json \
+            packages/runtimes/acp/package.json \
+            packages/runtimes/plugin/package.json \
+            packages/workbench/package.json \
+            packages/ui/package.json \
+            packages/cli/package.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${RELEASE_TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+          echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with .tgz assets
+        if: steps.plan.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.plan.outputs.tag }}
+          target_commitish: ${{ steps.commit.outputs.release_sha || github.sha }}
+          name: ${{ steps.plan.outputs.tag }}
+          make_latest: true
           generate_release_notes: true
+          body: |
+            ### 通过 GitHub Release `.tgz` 安装或免重启无损升级
+
+            - **驾驶舱一键热更新**：打开 WorkMate 驾驶舱右上角版本按钮 → 点击更新即可完成原地免重启无损热更新（后台保活在途会话）。
+            - **CLI 无损升级**：
+              ```bash
+              workmate plugin update --detached
+              ```
+            - **最新包直链（始终指向最新 Release）**：
+              `https://github.com/harryzhz/workmate/releases/latest/download/workmate.tgz`
           files: |
             .local/releases/*.tgz
             .local/releases/SHA256SUMS.txt
