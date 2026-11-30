@@ -45,6 +45,7 @@ import { LarkDirectoryEnricher } from './directory-enrichment.js'
 import { DreamingService } from './dreaming-service.js'
 import {
   clearBridgeHotReloadSwap,
+  getHotReloadRecoveryReport,
   isBridgeHotReloadSwapping,
   markBridgeHotReloadSwap,
   sweepUnclaimedDetachedHandles,
@@ -285,6 +286,7 @@ export class LarkBridgeManager {
 
     this.inbound = new InboundPipeline({
       ctx,
+      dataDir: config.dataDir,
       store,
       runtimes: this.runtimes,
       connections: this.connections,
@@ -301,6 +303,7 @@ export class LarkBridgeManager {
       isDisposed: () => this.disposed,
       isDraining: () => this.phase === 'draining' || this.phase === 'stopping',
       onActivityChange: notifyActivityChange,
+      onHotReloadRecoveryUpdated: (report) => this.pluginUpdater?.applyRecoveryReport(report),
       onTriageRecorded: (input) => this.observability?.recordTriageEvaluation(input),
       sessionWebUrl: (sid) => this.sessionWebUrl(sid),
       issueConsoleLoginLink: (input) => this.issueConsoleLoginLink(input),
@@ -569,6 +572,10 @@ export class LarkBridgeManager {
         `[workmate] stale pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
+    const hotReloadReport = getHotReloadRecoveryReport(this.config.dataDir, this.startedAtMs - 180_000)
+    if (hotReloadReport) {
+      this.pluginUpdater.applyRecoveryReport(hotReloadReport)
+    }
     clearBridgeHotReloadSwap(this.config.dataDir)
     void sweepUnclaimedDetachedHandles(this.config.dataDir).catch(() => {})
 

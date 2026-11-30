@@ -1,0 +1,467 @@
+import { Context } from '@deepseek-ai/cordis'
+import type {
+  Agent,
+  AgentFactory,
+  ModelSelectionProjectionState,
+} from '@deepseek-ai/dsh-agent'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type {
+  AcpCatalogSnapshot,
+  AcpPromptBlock,
+  AcpRuntimeOptions,
+  AcpSessionHandle,
+  AcpStartOptions,
+  AcpTurnHandlers,
+  AcpTurnResult,
+} from '@workmate/runtime-acp'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@deepseek-ai/dsh-session')>()
+  return {
+    ...actual,
+    appendPluginRecord: (session: Session, type: string, data: unknown) =>
+      (
+        session as unknown as {
+          append: (t: string, d: unknown, opts?: { ignorable?: boolean }) => unknown
+        }
+      ).append(type, data, { ignorable: true }),
+    interruptedTurnClosers: () => [],
+    SessionPreparation: {
+      create<T>(session: T) {
+        return {
+          session,
+          [Symbol.dispose]() {},
+        }
+      },
+    },
+  }
+})
+
+import {
+  createExternalAgentRouter,
+  type CapturedAgentLoop,
+} from '../src/agent-loop-bridge.js'
+import {
+  resetGlobalRuntimeHandoffForTest,
+  stashAcpPoolForHotReload,
+} from '../src/runtime-handoff.js'
+import { AcpRuntimePool, type AcpPoolClientLike } from '../src/runtime/acp-pool.js'
+import { createAcpRuntime } from '../src/runtime/acp-runtime.js'
+import { resolveRuntimeSpecs } from '../src/runtime/config.js'
+import { ExternalRuntimeRegistry } from '../src/runtime/registry.js'
+
+afterEach(async () => {
+  await resetGlobalRuntimeHandoffForTest()
+})
+
+interface FakeSessionRecord {
+  readonly session: Session
+  readonly events: SessionEvent[]
+  readonly modelState: {
+    lastUsed: ModelSelectionProjectionState['lastUsed']
+    pending: ModelSelectionProjectionState['pending']
+  }
+  readonly inboxState: { 'next-turn': unknown[]; 'next-step': unknown[] }
+}
+
+function createFakeSessionRecord(
+  id: SessionId,
+  header: { cwd?: string; agentPreset?: string },
+): FakeSessionRecord {
+  const events: SessionEvent[] = []
+  let seq = 0
+  const modelState: FakeSessionRecord['modelState'] = { lastUsed: null, pending: null }
+  const inboxState: FakeSessionRecord['inboxState'] = { 'next-turn': [], 'next-step': [] }
+
+  const fold = (ev: { type?: string; data?: Record<string, unknown> }) => {
+    if (ev.type === 'agent/inbox/spliced' && ev.data) {
+      const target = ev.data.target as 'next-turn' | 'next-step'
+      const start = Number(ev.data.start ?? 0)
+      const removedCount = Number(ev.data.removedCount ?? 0)
+      const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+      inboxState[target].splice(start, removedCount, ...inserted)
+    }
+  }
+
+  const session = {
+    id,
+    header: { cwd: header.cwd ?? '/tmp', ...(header.agentPreset ? { agentPreset: header.agentPreset } : {}) },
+    inheritedEventCount: 0,
+    append(type: string, data: unknown, opts?: { ignorable?: boolean }) {
+      const ev = {
+        type,
+        seq: seq++,
+        time: Date.now(),
+        data,
+        ...(opts?.ignorable ? { ignorable: true } : {}),
+      } as unknown as SessionEvent
+      events.push(ev)
+      fold(ev as unknown as { type?: string; data?: Record<string, unknown> })
+      return ev
+    },
+    snapshotEvents(offset = 0) {
+      return events.slice(Number(offset))
+    },
+  } as unknown as Session
+
+  return { session, events, modelState, inboxState }
+}
+
+function createRealCordisHost() {
+  const liveAgents = new Map<string, Agent>()
+  const liveSessions = new Map<string, Session>()
+  const sessionRecords = new Map<string, FakeSessionRecord>()
+  const warnLogs: string[] = []
+
+  const rootCtx = new Context()
+  const agentsSvc = {
+    get: (id: SessionId) => liveAgents.get(id),
+    enter(agent: Agent) {
+      if (liveAgents.has(agent.id)) throw new Error(`agent "${agent.id}" already registered`)
+      liveAgents.set(agent.id, agent)
+      return () => {
+        if (liveAgents.get(agent.id) === agent) liveAgents.delete(agent.id)
+      }
+    },
+    async announce() {},
+    turnBoundaryOf: () => ({ lastTurn: 0, openTurnStartSeq: null }),
+  }
+  const sessionsSvc = {
+    get: (id: SessionId) => liveSessions.get(id),
+    prepare(id: SessionId, opts: { meta?: { cwd?: string; agentPreset?: string } }) {
+      const rec = createFakeSessionRecord(id, opts.meta ?? {})
+      sessionRecords.set(id, rec)
+      return rec.session
+    },
+    enter(session: Session) {
+      liveSessions.set(session.id, session)
+      return () => {
+        if (liveSessions.get(session.id) === session) liveSessions.delete(session.id)
+      }
+    },
+    announce() {},
+  }
+  const loggerWarnSpy = vi.spyOn(rootCtx.logger, 'warn').mockImplementation((...args: unknown[]) => {
+    warnLogs.push(args.map((a) => String(a)).join(' '))
+  })
+  void loggerWarnSpy
+
+  rootCtx.provide('agents' as never, agentsSvc as never)
+  rootCtx.provide('sessions' as never, sessionsSvc as never)
+
+  const captured: CapturedAgentLoop = {
+    nativeFactory: {
+      createAgent: vi.fn(),
+      resume: vi.fn(),
+    } as unknown as AgentFactory,
+    modelProjection: {
+      readerFor: (s: Session) => () => sessionRecords.get(s.id)!.modelState,
+    } as unknown as CapturedAgentLoop['modelProjection'],
+    inboxProjection: {
+      readerFor: (s: Session) => () => sessionRecords.get(s.id)!.inboxState,
+    } as unknown as CapturedAgentLoop['inboxProjection'],
+  }
+
+  return { rootCtx, liveAgents, liveSessions, sessionRecords, captured, warnLogs }
+}
+
+function createFakePooledClient(
+  onTurn: (
+    sid: string,
+    prompt: readonly AcpPromptBlock[],
+    handlers: AcpTurnHandlers,
+    signal: AbortSignal,
+  ) => Promise<AcpTurnResult>,
+) {
+  let activeSessionCount = 0
+  let inFlightTurnCount = 0
+  let closed = false
+  let sessionSeq = 0
+
+  const client: AcpPoolClientLike = {
+    get isConnected() {
+      return !closed
+    },
+    get activeSessionCount() {
+      return activeSessionCount
+    },
+    get inFlightTurnCount() {
+      return inFlightTurnCount
+    },
+    get cachedCatalog(): AcpCatalogSnapshot {
+      return { models: [{ id: 'gemini-4-neon', name: 'Gemini 4' }], currentModelId: 'gemini-4-neon' }
+    },
+    async openSession(startOptions?: AcpStartOptions): Promise<AcpSessionHandle> {
+      const sid = startOptions?.sessionId ?? `ext-conv-${++sessionSeq}`
+      let open = true
+      activeSessionCount += 1
+      return {
+        sessionId: sid,
+        get isOpen() {
+          return open && !closed
+        },
+        setModel: async () => {},
+        setThoughtLevel: async () => {},
+        async runTurn(prompt, handlers, signal) {
+          inFlightTurnCount += 1
+          try {
+            return await onTurn(sid, prompt, handlers, signal)
+          } finally {
+            inFlightTurnCount -= 1
+          }
+        },
+        async close() {
+          if (!open) return
+          open = false
+          activeSessionCount = Math.max(0, activeSessionCount - 1)
+        },
+      }
+    },
+    async close() {
+      closed = true
+      activeSessionCount = 0
+      inFlightTurnCount = 0
+    },
+  }
+  return { client, isClosed: () => closed }
+}
+
+describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience', () => {
+  it('survives real Cordis child plugin fiber unload, adopts live ExternalAgent & AcpRuntimePool in place without spawning a second process, and continues future turns', async () => {
+    const host = createRealCordisHost()
+    const scopeKey = '/tmp/workmate-handoff-e2e-test'
+    const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
+
+    let turn1Started!: () => void
+    const turn1StartedPromise = new Promise<void>((r) => {
+      turn1Started = r
+    })
+    let finishTurn1!: () => void
+    const turn1DonePromise = new Promise<AcpTurnResult>((resolve) => {
+      finishTurn1 = () => resolve({ text: 'turn1 completed across reload', stopReason: 'end_turn' })
+    })
+    const recordedPrompts: string[] = []
+    let clientsSpawned = 0
+    let firstClientIsClosed: () => boolean = () => false
+
+    const poolV1 = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: scopeKey,
+      idleEvictMs: 0,
+      clientFactory: (_opts: AcpRuntimeOptions) => {
+        clientsSpawned += 1
+        const fake = createFakePooledClient(async (_sid, prompt, handlers) => {
+          const text = prompt.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+          recordedPrompts.push(text)
+          if (text.includes('turn-1-long')) {
+            turn1Started()
+            const res = await turn1DonePromise
+            handlers.onEvent({ type: 'text-delta', text: res.text })
+            return res
+          }
+          handlers.onEvent({ type: 'text-delta', text: `echo:${text}` })
+          return { text: `echo:${text}`, stopReason: 'end_turn' }
+        })
+        firstClientIsClosed = fake.isClosed
+        return fake.client
+      },
+    })
+
+    // Generation 1 mounted inside a disposable Cordis child plugin fiber
+    const registryV1 = new ExternalRuntimeRegistry()
+    registryV1.register(createAcpRuntime(agySpec, { pool: poolV1 }))
+    let routerV1!: ReturnType<typeof createExternalAgentRouter>
+    const pluginForkV1 = host.rootCtx.plugin({
+      name: 'workmate-runtimes-v1',
+      apply(childCtx) {
+        routerV1 = createExternalAgentRouter(childCtx, {
+          registry: registryV1,
+          captured: host.captured,
+          idleEvictMs: 0,
+          handoffScopeKey: scopeKey,
+        })
+      },
+    })
+    await pluginForkV1.await()
+
+    const sid = brandString<SessionId>('session-cordis-handoff-1')
+    // Owner is host root fiber (same as WorkMate's resolveHostAgents(ctx))
+    const handle = await routerV1.createAgent(host.rootCtx, {
+      sessionId: sid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+
+    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn-1-long' }] }))
+    await turn1StartedPromise
+    expect(handle.agent.status).toBe('running')
+    expect(clientsSpawned).toBe(1)
+
+    // Hot-reload unload of workmate-runtimes v1 + REAL Cordis fiber disposal!
+    const { deferredCleanups } = await routerV1.dispose({
+      preserveRunning: true,
+      handoffScopeKey: scopeKey,
+    })
+    expect(deferredCleanups).toHaveLength(0)
+    await registryV1.dispose({ preserveForHotReload: true, handoffScopeKey: scopeKey })
+    await pluginForkV1.dispose()
+
+    // Agent scope, host registry entry, and pooled ACP client MUST all stay 100% alive!
+    expect(host.liveAgents.has(sid)).toBe(true)
+    expect(host.liveSessions.has(sid)).toBe(true)
+    expect(handle.agent.status).toBe('running')
+    expect(firstClientIsClosed()).toBe(false)
+
+    // Generation 2 mounts inside a new child plugin fiber and claims both the live pool and live ExternalAgent!
+    const registryV2 = new ExternalRuntimeRegistry()
+    registryV2.register(createAcpRuntime(agySpec, { handoffScopeKey: scopeKey }))
+    let routerV2!: ReturnType<typeof createExternalAgentRouter>
+    const pluginForkV2 = host.rootCtx.plugin({
+      name: 'workmate-runtimes-v2',
+      apply(childCtx) {
+        routerV2 = createExternalAgentRouter(childCtx, {
+          registry: registryV2,
+          captured: host.captured,
+          idleEvictMs: 0,
+          handoffScopeKey: scopeKey,
+        })
+      },
+    })
+    await pluginForkV2.await()
+
+    // External session ID index is immediately populated on v2's registry!
+    expect(registryV2.resolveSessionIdByExternalId('ext-conv-1')).toBe(sid)
+
+    // Finish Turn 1 -> single turn/end (completed), and agent REMAINS live in v2 (NOT evicted!)
+    finishTurn1()
+    await handle.agent.whenIdle()
+    expect(host.liveAgents.has(sid)).toBe(true)
+    expect(firstClientIsClosed()).toBe(false)
+
+    const turn1Ends = host.sessionRecords
+      .get(sid)!
+      .events.filter((e) => e.type === 'turn/end') as Array<{ data: { turn: number; reason: { kind: string } } }>
+    expect(turn1Ends).toHaveLength(1)
+    expect(turn1Ends[0]!.data.reason.kind).toBe('completed')
+
+    // Turn 2 runs on the SAME adopted agent & SAME reused ACP client (zero duplicate process!)
+    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn-2-after-reload' }] }))
+    await handle.agent.whenIdle()
+    expect(clientsSpawned).toBe(1)
+    expect(recordedPrompts).toEqual(['turn-1-long', 'turn-2-after-reload'])
+
+    // Normal (non-hot-reload) disposal tears down adopted agent and pool cleanly
+    await routerV2.dispose({ preserveRunning: false })
+    await registryV2.dispose()
+    await pluginForkV2.dispose()
+    expect(host.liveAgents.has(sid)).toBe(false)
+    expect(firstClientIsClosed()).toBe(true)
+    expect(stashAcpPoolForHotReload).toBeTypeOf('function')
+  })
+
+  it('never double-appends turn/end or evicts a healthy driver when session/flush fails, and logs teardown reason for running agents', async () => {
+    const host = createRealCordisHost()
+    const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
+
+    // Force every `session/flush` event to throw
+    let flushAttempts = 0
+    host.rootCtx.on('session/flush' as never, () => {
+      flushAttempts += 1
+      throw new Error('flush failed on disposed backend')
+    })
+
+    let driverCloseCount = 0
+    let releaseRunning!: () => void
+    let startedRunning!: () => void
+    const runningStarted = new Promise<void>((r) => {
+      startedRunning = r
+    })
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/workmate-flush-resilience',
+      idleEvictMs: 0,
+      clientFactory: () => {
+        const base = createFakePooledClient(async (_sid, prompt, handlers, signal) => {
+          const text = prompt.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+          if (text.includes('hang-until-abort')) {
+            startedRunning()
+            await new Promise<void>((resolve) => {
+              releaseRunning = resolve
+              signal.addEventListener('abort', () => resolve(), { once: true })
+            })
+            return { text: '', stopReason: 'cancelled' }
+          }
+          handlers.onEvent({ type: 'text-delta', text: 'ok' })
+          return { text: 'ok', stopReason: 'end_turn' }
+        })
+        return {
+          ...base.client,
+          openSession: async (opts) => {
+            const h = await base.client.openSession(opts)
+            return {
+              ...h,
+              close: async () => {
+                driverCloseCount += 1
+                await h.close()
+              },
+            }
+          },
+        }
+      },
+    })
+
+    const registry = new ExternalRuntimeRegistry()
+    registry.register(createAcpRuntime(agySpec, { pool }))
+    const router = createExternalAgentRouter(host.rootCtx, {
+      registry,
+      captured: host.captured,
+      idleEvictMs: 0,
+    })
+
+    const sid1 = brandString<SessionId>('session-flush-once-1')
+    const h1 = await router.createAgent(host.rootCtx, {
+      sessionId: sid1,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+
+    h1.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'normal-turn' }] }))
+    await h1.agent.whenIdle()
+
+    // Even though session/flush threw, turn/end was appended EXACTLY ONCE and driver was NOT evicted!
+    expect(flushAttempts).toBe(1)
+    const ends1 = host.sessionRecords.get(sid1)!.events.filter((e) => e.type === 'turn/end')
+    expect(ends1).toHaveLength(1)
+    expect(driverCloseCount).toBe(0)
+    expect(host.warnLogs.some((m) => m.includes('flush warning'))).toBe(true)
+
+    // Now start a running turn owned by a disposable child fiber -> verify teardown logs explicit `reason=owner-dispose`
+    // AND still writes ONLY ONE `turn/end (aborted: disposed)` even when `session/flush` throws!
+    const ownerFork = host.rootCtx.plugin({ name: 'disposable-owner', apply() {} })
+    await ownerFork.await()
+
+    const sid2 = brandString<SessionId>('session-flush-abort-2')
+    const h2 = await router.createAgent(ownerFork.ctx, {
+      sessionId: sid2,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+    h2.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hang-until-abort' }] }))
+    await runningStarted
+
+    await ownerFork.dispose()
+    releaseRunning?.()
+
+    const ends2 = host.sessionRecords.get(sid2)!.events.filter((e) => e.type === 'turn/end')
+    expect(ends2).toHaveLength(1)
+    expect(
+      host.warnLogs.some((m) => m.includes('tearing down running external agent') && m.includes('reason=owner-dispose')),
+    ).toBe(true)
+
+    await router.dispose()
+    await registry.dispose()
+  })
+})

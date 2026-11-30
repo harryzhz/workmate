@@ -38,6 +38,12 @@ export interface ExternalRuntimeRegistryOptions {
   readonly enableDiscovery?: boolean
   readonly processEnv?: NodeJS.ProcessEnv
   readonly onWarn?: (message: string) => void
+  readonly handoffScopeKey?: string
+}
+
+export interface ExternalRuntimeRegistryDisposeOptions {
+  readonly preserveForHotReload?: boolean
+  readonly handoffScopeKey?: string
 }
 
 function profileCacheKey(runtimeId: string, profileId?: string): string {
@@ -251,8 +257,17 @@ export class ExternalRuntimeRegistry {
     return this.externalSessionIndex.get(ext)
   }
 
-  async dispose(): Promise<void> {
-    await Promise.all([...this.runtimes.values()].map((def) => def.dispose?.().catch(() => {})))
+  async dispose(options: ExternalRuntimeRegistryDisposeOptions = {}): Promise<void> {
+    const preserve = Boolean(options.preserveForHotReload && options.handoffScopeKey)
+    await Promise.all(
+      [...this.runtimes.values()].map(async (def) => {
+        if (preserve && def.disposeForHotReload) {
+          def.disposeForHotReload(options.handoffScopeKey!)
+          return
+        }
+        await def.dispose?.().catch(() => {})
+      }),
+    )
   }
 
   async upsertProfile(input: ExternalRuntimeProfileInput): Promise<ExternalRuntimeProfilePublicView> {
@@ -389,6 +404,7 @@ function createRuntimeDefinition(
         ...(options.dataDir ? { dataDir: options.dataDir } : {}),
         ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
         ...(options.onWarn ? { onWarn: options.onWarn } : {}),
+        ...(options.handoffScopeKey ? { handoffScopeKey: options.handoffScopeKey } : {}),
       })
   }
 }

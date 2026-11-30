@@ -292,10 +292,10 @@ interface PoolEntry {
  * races while multiplexing concurrent DSH sessions over one stdio server.
  */
 export class AcpRuntimePool {
-  private readonly spec: ExternalRuntimeSpec
+  private spec: ExternalRuntimeSpec
   private readonly instanceScopeKey: string
-  private readonly idleEvictMs: number
-  private readonly logger: (message: string) => void
+  private idleEvictMs: number
+  private logger: (message: string) => void
   private readonly clientFactory: (options: AcpRuntimeOptions) => AcpPoolClientLike
   private readonly probeCatalogFn: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
   private readonly entries = new Map<string, PoolEntry>()
@@ -309,6 +309,37 @@ export class AcpRuntimePool {
     this.logger = options.logger ?? (() => {})
     this.clientFactory = options.clientFactory ?? ((opts) => new AcpRuntimeClient(opts))
     this.probeCatalogFn = options.probeCatalogFn ?? ((opts) => AcpRuntimeClient.probeCatalog(opts))
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed
+  }
+
+  hasActiveWork(): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.client.activeSessionCount > 0 || entry.client.inFlightTurnCount > 0) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Rebinds spec/logger/idle timeout after a pool is reclaimed across a
+   * `workmate-runtimes` hot-reload swap without interrupting live child processes.
+   */
+  rebindConfig(options: {
+    readonly spec: ExternalRuntimeSpec
+    readonly idleEvictMs?: number
+    readonly logger?: (message: string) => void
+  }): void {
+    this.spec = options.spec
+    if (options.idleEvictMs !== undefined) {
+      this.idleEvictMs = options.idleEvictMs
+    }
+    if (options.logger) {
+      this.logger = options.logger
+    }
   }
 
   /**

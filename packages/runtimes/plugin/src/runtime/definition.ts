@@ -56,6 +56,8 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
   probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]>
   createDriver(host: ExternalRuntimeHost): ExternalRuntimeDriver
   invalidateProfile?(profileId?: string): Promise<void>
+  /** Park stateful pooled processes for in-place handoff across `workmate-runtimes` hot-reload. */
+  disposeForHotReload?(handoffScopeKey: string): void
   dispose?(): Promise<void>
 }
 
