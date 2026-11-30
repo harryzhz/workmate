@@ -249,11 +249,11 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
       replyFooterSignature: true,
       signature: 'AI 可能出错，请谨慎判断结果~',
       router: expect.objectContaining({
-        enabled: true,
+        enabled: false,
         scope: 'all_group',
         timeoutMs: 15_000,
         tierRouting: expect.objectContaining({
-          enabled: true,
+          enabled: false,
           presetKey: 'recommended',
           bypassTier: 'default',
         }),

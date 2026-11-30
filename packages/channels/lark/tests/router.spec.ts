@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_DREAMING_SCOPES,
   DEFAULT_LISTENER_TEMPLATES,
+  DEFAULT_NEW_GROUP_CONVERSATION_CONFIG,
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
   LarkReminderItemSchema,
@@ -900,12 +901,13 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(newBotDefaults).toMatchObject({
       cotEnabled: true,
       cotToolResultEnabled: true,
+      useInteractiveCard: true,
       router: expect.objectContaining({
-        enabled: true,
+        enabled: false,
         scope: 'all_group',
         timeoutMs: 15_000,
         tierRouting: expect.objectContaining({
-          enabled: true,
+          enabled: false,
           presetKey: 'recommended',
           bypassTier: 'default',
         }),
@@ -920,6 +922,34 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
           autoCodeEnabled: true,
         }),
       }),
+    })
+    expect(DEFAULT_NEW_GROUP_CONVERSATION_CONFIG).toEqual({
+      replyMode: 'new-topic',
+      idleCloseMinutes: 360,
+      replyFormat: 'inherit',
+    })
+    const defaultNewGroup = LarkGroupConfigSchema.parse({
+      ...DEFAULT_NEW_GROUP_CONVERSATION_CONFIG,
+      key: 'bot-fresh:oc_default_card',
+      botId: 'bot-fresh',
+      chatId: 'oc_default_card',
+      enabled: true,
+    })
+    const defaultGroupMention = decideLarkRouting(
+      freshBot,
+      createMessage({
+        botId: 'bot-fresh',
+        larkAppId: 'cli_fresh',
+        chatId: 'oc_default_card',
+        text: '@_user_1 你好',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'FreshBot' }],
+      }),
+      { groupConfig: defaultNewGroup, hasActiveSessionForRoute: () => false },
+    )
+    expect(defaultGroupMention).toMatchObject({
+      action: 'agent',
+      useCard: true,
+      replyMode: 'new-topic',
     })
     expect(newBotDefaults.router.tierRouting.tiers.standard.targets).toEqual([
       expect.objectContaining({

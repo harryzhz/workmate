@@ -562,7 +562,7 @@ export interface DefaultNewBotTierRoutingOptions {
 
 /**
  * Build the recommended 3-tier difficulty routing preset (Agy 70% + Codex 30%
- * across lite / standard / heavy) for newly created bots.
+ * across lite / standard / heavy) for newly created bots, disabled by default.
  */
 export function buildDefaultNewBotTierRouting(
   options: DefaultNewBotTierRoutingOptions = {},
@@ -611,7 +611,7 @@ export function buildDefaultNewBotTierRouting(
       }))
 
   return {
-    enabled: true,
+    enabled: false,
     presetKey: 'recommended',
     bypassTier: 'default',
     tiers: {
@@ -689,7 +689,7 @@ export function buildDefaultNewBotSettings(
     },
     router: {
       ...DEFAULT_BOT_ROUTER_CONFIG,
-      enabled: true,
+      enabled: false,
       provider: '',
       model: '',
       scope: 'all_group',
@@ -721,7 +721,7 @@ export function buildDefaultNewBotSettings(
 export const DEFAULT_NEW_GROUP_CONVERSATION_CONFIG = {
   replyMode: 'new-topic',
   idleCloseMinutes: 360,
-  replyFormat: 'text',
+  replyFormat: 'inherit',
 } as const
 
 export const LarkBotConfigSchema = z.preprocess(
