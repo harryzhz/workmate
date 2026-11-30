@@ -520,6 +520,19 @@ describe('Smart triage config, per-group overrides & protocol', () => {
     expect(sys).toContain('禁止使用 `quick_reply`')
     expect(sys).toContain('涉及发布必须移交')
 
+    const sysWithPeerMentions = buildTriageSystemPrompt({
+      botName: 'TriageBot',
+      chatName: '研发群',
+      hasActiveWorker: true,
+      trigger: 'active-thread',
+      peerMentions: ['Alex'],
+    })
+    expect(sysWithPeerMentions).toContain('严防错认 @ 对象')
+    expect(sysWithPeerMentions).toContain('显式 @ 了 Alex')
+    expect(sysWithPeerMentions).toContain('优先选择 `silent`')
+    expect(sysWithPeerMentions).toContain('即便位于活跃话题中或附带截图')
+    expect(sysWithPeerMentions).toContain('若面向本智能体的消息或引用消息附带图片')
+
     const longIncoming = `超长日志正文-${'X'.repeat(4000)}-TAIL_MARKER`
     const longLastReply = `上一轮完整回复-${'Y'.repeat(1200)}-LAST_REPLY_END`
     const longHistory = `历史长消息-${'Z'.repeat(1000)}-HISTORY_END`

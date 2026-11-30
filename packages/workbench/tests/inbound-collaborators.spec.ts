@@ -216,4 +216,35 @@ describe('InboundPipeline extracted collaborators', () => {
     expect(pinned.runtimePinned).toBe(true)
     expect(pinned.routedTier).toBe('deep')
   })
+
+  it('TurnReplyDelivery.closeBatchCot closes silent turns without leaking new bubbles or marking visible bubbles as error', async () => {
+    const host = makeMinimalHost()
+    const registry = new TurnStateRegistry(host)
+    const hydrator = new InboundPayloadHydrator(host)
+    const delivery = new TurnReplyDelivery(host, registry, hydrator)
+
+    const uncreatedFinish = vi.fn().mockResolvedValue(undefined)
+    const createdFinish = vi.fn().mockResolvedValue(undefined)
+
+    const makeItem = (cotId: string | undefined, finishFn: ReturnType<typeof vi.fn>) =>
+      ({
+        activeTurn: {
+          cotId,
+          cotMessageId: cotId ? 'om_cot_1' : undefined,
+          cotController: {
+            entity: cotId ? { cotId, messageId: 'om_cot_1' } : undefined,
+            isSettled: true,
+            finish: finishFn,
+          },
+        },
+      }) as unknown as Parameters<TurnReplyDelivery['closeBatchCot']>[0][number]
+
+    await delivery.closeBatchCot(
+      [makeItem(undefined, uncreatedFinish), makeItem('cot_visible_1', createdFinish)],
+      'silent',
+    )
+
+    expect(uncreatedFinish).toHaveBeenCalledWith('interrupted', {})
+    expect(createdFinish).toHaveBeenCalledWith('done', {})
+  })
 })

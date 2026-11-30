@@ -449,6 +449,200 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
     store.close()
   })
 
+  it('silently skips <no_reply/> and empty replies on unmentioned active-thread followups while preserving fallback for coalesced @mention batches', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const runtime = createMockRuntimeCtx()
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-thread-sentinel',
+      name: 'ThreadBot',
+      larkAppId: 'cli_thread_sentinel_1',
+      larkAppSecret: 'mock-secret-value',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      receivedReactionEmoji: 'NONE',
+      router: {
+        enabled: true,
+        coalesceQueuedMessages: true,
+        bypass: { senderTypes: ['user', 'bot'] },
+      },
+    })
+    store.upsertGroup({
+      botId: 'bot-thread-sentinel',
+      chatId: 'oc_thread_sentinel',
+      chatName: '研发话题群',
+      enabled: true,
+    })
+
+    const sendReply = vi.fn().mockResolvedValue({ messageId: 'om_sentinel_reply_1', threadId: 'omt_sentinel_1', rootId: 'om_root_sentinel' })
+    const fakeTransport = {
+      state: { botOpenId: 'ou_bot_sentinel', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+    } as unknown as LarkBotTransport
+
+    // Turn 1: explicit @mention opens a mention-rooted thread session.
+    let turnStartedResolve: (() => void) | undefined
+    const waitNextTurn = () =>
+      new Promise<void>((resolve) => {
+        turnStartedResolve = resolve
+      })
+    runtime.setOnTurnStarted(() => {
+      turnStartedResolve?.()
+      turnStartedResolve = undefined
+    })
+
+    const t1Ready = waitNextTurn()
+    const t1Promise = manager.inbound.handleInbound('bot-thread-sentinel', fakeTransport, {
+      botId: 'bot-thread-sentinel',
+      larkAppId: 'cli_thread_sentinel_1',
+      botOpenId: 'ou_bot_sentinel',
+      messageId: 'om_root_sentinel',
+      chatId: 'oc_thread_sentinel',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@ThreadBot 总结下这篇文档的优化建议',
+      rawContent: '{"text":"@ThreadBot 总结下这篇文档的优化建议"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_sentinel', name: 'ThreadBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await t1Ready
+    runtime.finishCurrentTurn('已整理好优化建议')
+    await t1Promise
+    expect(sendReply).toHaveBeenCalledTimes(1)
+
+    // Turn 2: unmentioned active-thread follow-up @mentioning a peer -> model emits `<no_reply/>`
+    // Must silently skip without sending the "not in my scope" fallback and keep the thread session active.
+    const t2Ready = waitNextTurn()
+    const t2Promise = manager.inbound.handleInbound('bot-thread-sentinel', fakeTransport, {
+      botId: 'bot-thread-sentinel',
+      larkAppId: 'cli_thread_sentinel_1',
+      botOpenId: 'ou_bot_sentinel',
+      messageId: 'om_peer_question',
+      rootId: 'om_root_sentinel',
+      threadId: 'omt_sentinel_1',
+      chatId: 'oc_thread_sentinel',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@_user_2 这有道理吗，多个标签一起效果可能还更好',
+      rawContent: '{"text":"@_user_2 这有道理吗，多个标签一起效果可能还更好"}',
+      mentions: [{ key: '@_user_2', openId: 'ou_peer_alex', name: 'Alex' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await t2Ready
+    runtime.finishCurrentTurn('<no_reply/>')
+    await t2Promise
+
+    expect(sendReply).toHaveBeenCalledTimes(1)
+    expect(
+      store.listEvents(10).some((e) => e.kind === 'silent_skip' && e.summary.includes('判断无需回复，已静默')),
+    ).toBe(true)
+    expect(
+      store.listEvents(10).some((e) => e.summary.includes('已拦截非静默轮次的 <no_reply/>')),
+    ).toBe(false)
+
+    // Turn 3: coalesced batch containing an explicit @mention followed by an active-thread follow-up
+    // Because an explicit @mention is in the batch, emitting `<no_reply/>` MUST still be intercepted with fallback.
+    const t3Ready = waitNextTurn()
+    const t3Busy = manager.inbound.handleInbound('bot-thread-sentinel', fakeTransport, {
+      botId: 'bot-thread-sentinel',
+      larkAppId: 'cli_thread_sentinel_1',
+      botOpenId: 'ou_bot_sentinel',
+      messageId: 'om_busy_holder',
+      rootId: 'om_root_sentinel',
+      threadId: 'omt_sentinel_1',
+      chatId: 'oc_thread_sentinel',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '先帮我记录下第一条',
+      rawContent: '{"text":"先帮我记录下第一条"}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await t3Ready
+
+    // Queue an explicit @mention and a trailing unmentioned active-thread follow-up while Turn 3 is running.
+    const t4Mention = manager.inbound.handleInbound('bot-thread-sentinel', fakeTransport, {
+      botId: 'bot-thread-sentinel',
+      larkAppId: 'cli_thread_sentinel_1',
+      botOpenId: 'ou_bot_sentinel',
+      messageId: 'om_coalesced_mention',
+      rootId: 'om_root_sentinel',
+      threadId: 'omt_sentinel_1',
+      chatId: 'oc_thread_sentinel',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@ThreadBot 这个问题怎么看',
+      rawContent: '{"text":"@ThreadBot 这个问题怎么看"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_sentinel', name: 'ThreadBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    const t4Followup = manager.inbound.handleInbound('bot-thread-sentinel', fakeTransport, {
+      botId: 'bot-thread-sentinel',
+      larkAppId: 'cli_thread_sentinel_1',
+      botOpenId: 'ou_bot_sentinel',
+      messageId: 'om_coalesced_active_thread',
+      rootId: 'om_root_sentinel',
+      threadId: 'omt_sentinel_1',
+      chatId: 'oc_thread_sentinel',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '顺便补充一条上下文',
+      rawContent: '{"text":"顺便补充一条上下文"}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const t4Ready = waitNextTurn()
+    runtime.finishCurrentTurn('第一条已记录')
+    await t3Busy
+    await t4Ready
+
+    runtime.finishCurrentTurn('<no_reply/>')
+    await Promise.all([t4Mention, t4Followup])
+
+    expect(sendReply).toHaveBeenCalledTimes(3)
+    const lastSentArg = sendReply.mock.calls[2]?.[0] as { text?: string; card?: { body?: { elements?: Array<{ content?: string }> } } }
+    const lastDeliveredText =
+      lastSentArg?.text ?? JSON.stringify(lastSentArg?.card ?? '')
+    expect(lastDeliveredText).toContain('抱歉，当前消息不在我的职责范围内或暂无法直接回复。')
+    expect(
+      store.listEvents(20).some((e) => e.summary.includes('已拦截非静默轮次的 <no_reply/>')),
+    ).toBe(true)
+
+    await manager.stop()
+    store.close()
+  })
+
   it('degrades SessionTitleGuard gracefully when DSH host changes sessionTitle internals', () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)

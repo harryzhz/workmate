@@ -20,6 +20,7 @@ import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import {
+  canSilenceTurnBatch,
   disabledCancelSummary,
   type ActiveTurnRecord,
   type ExecutingTurnContext,
@@ -28,7 +29,7 @@ import {
   type TurnStateRegistry,
 } from './turn-state-registry.js'
 
-const UNEXPECTED_SILENT_SENTINEL_FALLBACK = '抱歉，当前消息不在我的职责范围内或暂无法直接回复。'
+export const UNEXPECTED_SILENT_SENTINEL_FALLBACK = '抱歉，当前消息不在我的职责范围内或暂无法直接回复。'
 
 /**
  * Coordinates turn settlement, failure fallback, native CoT bubble lifecycle,
@@ -128,7 +129,7 @@ export class TurnReplyDelivery {
 
   async closeBatchCot(
     items: readonly QueuedWorkerTurnItem[],
-    status: 'done' | 'interrupted',
+    status: 'done' | 'interrupted' | 'silent',
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
   ): Promise<void> {
     const withCot = items.filter(
@@ -137,7 +138,17 @@ export class TurnReplyDelivery {
         Boolean(item.activeTurn.cotId && item.activeTurn.cotMessageId),
     )
     if (withCot.length === 0) return
-    await Promise.all(withCot.map((item) => this.closeTurnCot(item.activeTurn, status, options)))
+    await Promise.all(
+      withCot.map((item) => {
+        const effectiveStatus: 'done' | 'interrupted' =
+          status === 'silent'
+            ? item.activeTurn.cotId || item.activeTurn.cotController?.entity
+              ? 'done'
+              : 'interrupted'
+            : status
+        return this.closeTurnCot(item.activeTurn, effectiveStatus, options)
+      }),
+    )
   }
 
   shouldNotifyInterruptedTurn(
@@ -399,10 +410,14 @@ export class TurnReplyDelivery {
       false,
     )
 
-    const silencedItem = batchItems.find((i) => i.activeTurn.silencedByControl)
+    const allowSilentTurn = canSilenceTurnBatch(batchItems.map((i) => i.activeTurn))
+    const silencedItem = allowSilentTurn
+      ? batchItems.find((i) => i.activeTurn.silencedByControl)
+      : undefined
     const interceptedSilentSentinel =
       !silencedItem &&
-      !effectiveDecision.allowSilentEmptyReply &&
+      !allowSilentTurn &&
+      intermediateSentCount === 0 &&
       isSilentReplySentinel(replyText)
     const normalizedReply = silencedItem
       ? ''
@@ -411,7 +426,7 @@ export class TurnReplyDelivery {
         })
     const hasFinalText = normalizedReply.length > 0
     const isSilentSkip =
-      (Boolean(silencedItem) || (effectiveDecision.allowSilentEmptyReply && !hasFinalText)) &&
+      (Boolean(silencedItem) || (allowSilentTurn && !hasFinalText)) &&
       intermediateSentCount === 0
 
     const replySender = this.hydrator.resolveTelemetrySender(

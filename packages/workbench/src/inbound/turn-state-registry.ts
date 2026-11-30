@@ -65,6 +65,12 @@ export function canSilenceTurnByControl(
   return turn.allowSilentEmptyReply || turn.trigger === 'active-thread'
 }
 
+export function canSilenceTurnBatch(
+  turns: readonly Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger'>[],
+): boolean {
+  return turns.length > 0 && turns.every((turn) => canSilenceTurnByControl(turn))
+}
+
 export function isEligibleForNativeCot(decision: AgentDecision): boolean {
   return (
     Boolean(decision.cotEnabled) &&

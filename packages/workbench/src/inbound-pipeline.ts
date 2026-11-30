@@ -1,5 +1,6 @@
 import {
   MessageDeduplicator,
+  normalizeReplyText,
   resolveEffectiveRouterConfig,
   shouldRunTriage,
   type InboundLarkMessage,
@@ -18,6 +19,8 @@ import {
 import {
   TurnStateRegistry,
   buildExecutingTurnContext,
+  canSilenceTurnBatch,
+  canSilenceTurnByControl,
   createDisabledAbortError,
   createRecalledAbortError,
   createTraceId,
@@ -726,13 +729,20 @@ export class InboundPipeline {
 
         const buildEffectiveDecision = (items: readonly QueuedWorkerTurnItem[]): AgentDecision => {
           const tail = items[items.length - 1] ?? selfItem
-          return items.length === 1
-            ? tail.decision
-            : {
-                ...tail.decision,
-                allowSilentEmptyReply: items.every((i) => i.decision.allowSilentEmptyReply),
-                autoCloseAfterCompletion: items.every((i) => i.decision.autoCloseAfterCompletion),
-              }
+          if (items.length === 1) return tail.decision
+          // Preserve non-silent trigger semantics when a trailing active-thread follow-up
+          // coalesces behind an explicit @mention (or other non-silent trigger) in the same batch.
+          const nonSilentItem =
+            items.find((i) => i.decision.trigger === 'mention') ??
+            items.find((i) => !canSilenceTurnByControl(i.decision))
+          return {
+            ...tail.decision,
+            ...(nonSilentItem && canSilenceTurnByControl(tail.decision)
+              ? { trigger: nonSilentItem.decision.trigger }
+              : {}),
+            allowSilentEmptyReply: items.every((i) => i.decision.allowSilentEmptyReply),
+            autoCloseAfterCompletion: items.every((i) => i.decision.autoCloseAfterCompletion),
+          }
         }
 
         const allowCoalesce =
@@ -1011,9 +1021,13 @@ export class InboundPipeline {
           disposeBatchCancel = undefined
         }
 
+        const willSilentSkip =
+          canSilenceTurnBatch(batchItems.map((i) => i.activeTurn)) &&
+          !normalizeReplyText(replyText, { allowSilentSentinel: true }) &&
+          batchItems.every((i) => i.activeTurn.intermediateSentCount === 0)
         await this.delivery.closeBatchCot(
           batchItems,
-          isSilenced() || isBatchCancelled() ? 'interrupted' : 'done',
+          isBatchCancelled() ? 'interrupted' : isSilenced() || willSilentSkip ? 'silent' : 'done',
           isBatchCancelled() ? { notice: '执行已取消' } : {},
         )
 

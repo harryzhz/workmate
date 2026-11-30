@@ -214,6 +214,40 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     expect(listenerCtx).toContain('trigger="listener"')
     expect(listenerCtx).not.toContain('本轮禁止静默')
 
+    const activeThreadCtx = composeLarkContextReminder({
+      bot,
+      botOpenId: 'ou_bot',
+      msg: createMessage(),
+      trigger: 'active-thread',
+      allowSilentEmptyReply: false,
+      includeFullGuide: false,
+    })
+    expect(activeThreadCtx).toContain('trigger="active-thread"')
+    expect(activeThreadCtx).toContain('活跃话题内免 @ 续聊')
+    expect(activeThreadCtx).toContain('<no_reply/>')
+    expect(activeThreadCtx).not.toContain('本轮禁止静默')
+
+    const p2pCtx = composeLarkContextReminder({
+      bot,
+      botOpenId: 'ou_bot',
+      msg: createMessage({ chatType: 'p2p' }),
+      trigger: 'p2p',
+      allowSilentEmptyReply: false,
+      includeFullGuide: false,
+    })
+    expect(p2pCtx).toContain('trigger="p2p"')
+    expect(p2pCtx).toContain('本轮禁止静默')
+
+    const strictListenerCtx = composeLarkContextReminder({
+      bot,
+      botOpenId: 'ou_bot',
+      msg: createMessage(),
+      trigger: 'listener',
+      allowSilentEmptyReply: false,
+      includeFullGuide: false,
+    })
+    expect(strictListenerCtx).toContain('本轮禁止静默')
+
     const schedSection = composeScheduleContextReminder({
       scheduleId: 'schedule-1',
       title: '每日巡检',

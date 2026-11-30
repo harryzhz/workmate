@@ -330,6 +330,66 @@ describe('CoT toggle resolution, routing propagation, and /cot slash command par
       expect(listenerDecision.allowSilentEmptyReply).toBe(true)
       expect(listenerDecision.cotEnabled).toBe(false)
     }
+
+    // Active-thread follow-up from a mention thread keeps CoT for normal follow-ups,
+    // but suppresses CoT when the unmentioned message explicitly @mentions another peer.
+    const activeThreadRuntime = {
+      groupConfig: group,
+      hasActiveSessionForRoute: () => true,
+      getRouteTrigger: () => 'mention' as const,
+      hasRouteReplied: () => true,
+    }
+    const normalActiveThreadDecision = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '继续帮我看下第二项方案',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        mentions: [],
+      }),
+      activeThreadRuntime,
+    )
+    expect(normalActiveThreadDecision.action).toBe('agent')
+    if (normalActiveThreadDecision.action === 'agent') {
+      expect(normalActiveThreadDecision.trigger).toBe('active-thread')
+      expect(normalActiveThreadDecision.cotEnabled).toBe(true)
+    }
+
+    const peerMentionActiveThreadDecision = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '@_user_2 这有道理吗，你觉得怎么看',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        mentions: [{ key: '@_user_2', openId: 'ou_peer_1', name: 'Alex' }],
+      }),
+      activeThreadRuntime,
+    )
+    expect(peerMentionActiveThreadDecision.action).toBe('agent')
+    if (peerMentionActiveThreadDecision.action === 'agent') {
+      expect(peerMentionActiveThreadDecision.trigger).toBe('active-thread')
+      expect(peerMentionActiveThreadDecision.cotEnabled).toBe(false)
+    }
+
+    const postAllMentionActiveThreadDecision = decideLarkRouting(
+      bot,
+      createMessage({
+        msgType: 'post',
+        text: '@所有人 同步一下进展',
+        rawContent: JSON.stringify({
+          content: [[{ tag: 'at', user_id: 'all' }, { tag: 'text', text: ' 同步一下进展' }]],
+        }),
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        mentions: [],
+      }),
+      activeThreadRuntime,
+    )
+    expect(postAllMentionActiveThreadDecision.action).toBe('agent')
+    if (postAllMentionActiveThreadDecision.action === 'agent') {
+      expect(postAllMentionActiveThreadDecision.trigger).toBe('active-thread')
+      expect(postAllMentionActiveThreadDecision.cotEnabled).toBe(false)
+    }
   })
 
   it('parses /cot slash commands across P2P and group mentions', () => {
