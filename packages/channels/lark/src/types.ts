@@ -36,6 +36,21 @@ export const RoleDefinitionSchema = z.object({
   presetKey: z.string().optional(),
 })
 
+export const ListenerSenderTypeSchema = z.enum(['user', 'bot'])
+export const SubstituteFilterModeSchema = z.enum(['all_except_excluded', 'include_only'])
+
+function normalizeUniqueStringArray(items: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of items) {
+    const trimmed = raw.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
 export const SubstituteTargetSchema = z.object({
   openId: z.string().min(1),
   name: z.string().min(1),
@@ -44,12 +59,53 @@ export const SubstituteTargetSchema = z.object({
   note: z.string().optional(),
 })
 
-export const SubstituteModeSchema = z.object({
-  enabled: z.boolean().default(false),
-  targets: z.array(SubstituteTargetSchema).default([]),
-  disclosure: z.enum(['none', 'subtle', 'explicit']).default('none'),
-  activeThreadFollowup: z.boolean().default(true),
-})
+function migrateLegacySubstituteModeInput(input: unknown): unknown {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input
+  const rec = { ...(input as Record<string, unknown>) }
+  if (Array.isArray(rec.senderProfiles) && !Array.isArray(rec.senderOpenIds)) {
+    rec.senderOpenIds = rec.senderProfiles
+      .map((u) => (u && typeof u === 'object' ? (u as { openId?: unknown }).openId : undefined))
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+  }
+  return rec
+}
+
+export const SubstituteModeSchema = z.preprocess(
+  migrateLegacySubstituteModeInput,
+  z.object({
+    enabled: z.boolean().default(false),
+    targets: z.array(SubstituteTargetSchema).default([]),
+    disclosure: z.enum(['none', 'subtle', 'explicit']).default('none'),
+    activeThreadFollowup: z.boolean().default(true),
+    /** Filter source groups: default excludes none (`all_except_excluded` + empty list) for legacy compatibility. */
+    chatFilterMode: SubstituteFilterModeSchema.default('all_except_excluded'),
+    chatIds: z.array(z.string()).default([]).transform(normalizeUniqueStringArray),
+    /** Filter sender types: legacy configs without this field keep both user & bot unblocked. */
+    senderTypes: z.array(ListenerSenderTypeSchema).default(['user', 'bot']),
+    /** Filter source senders (who posted the message mentioning a substitute target). */
+    senderFilterMode: SubstituteFilterModeSchema.default('all_except_excluded'),
+    senderOpenIds: z.array(z.string()).default([]).transform(normalizeUniqueStringArray),
+    senderProfiles: z.array(SubstituteTargetSchema).default([]),
+    /** Character / keyword filters applied to message text with `@mentions` stripped (case-insensitive). */
+    includeKeywords: z.array(z.string()).default([]).transform(normalizeUniqueStringArray),
+    excludeKeywords: z.array(z.string()).default([]).transform(normalizeUniqueStringArray),
+  }),
+)
+
+export const DEFAULT_SUBSTITUTE_MODE: z.output<typeof SubstituteModeSchema> = {
+  enabled: false,
+  targets: [],
+  disclosure: 'none',
+  activeThreadFollowup: true,
+  chatFilterMode: 'all_except_excluded',
+  chatIds: [],
+  senderTypes: ['user', 'bot'],
+  senderFilterMode: 'all_except_excluded',
+  senderOpenIds: [],
+  senderProfiles: [],
+  includeKeywords: [],
+  excludeKeywords: [],
+}
 
 export const DEFAULT_DREAMING_SCOPES: readonly string[] = [
   '个人偏好',
@@ -204,7 +260,6 @@ export const DEFAULT_BOT_PROACTIVE_CONFIG: z.output<typeof BotProactiveConfigSch
   branchPrefix: 'agent/',
 }
 
-export const ListenerSenderTypeSchema = z.enum(['user', 'bot'])
 export const RouterScopeModeSchema = z.enum(['passive_only', 'active_thread_only', 'all_group'])
 export const GroupRouterModeSchema = z.enum(['inherit', 'override', 'off'])
 export const RouterBypassMsgTypeSchema = z.enum(['interactive', 'text', 'post', 'image'])
@@ -284,20 +339,7 @@ export const DEFAULT_TIER_ROUTING_CONFIG: z.output<typeof TierRoutingConfigSchem
 export const RouterBypassConfigSchema = z.object({
   senderTypes: z.array(ListenerSenderTypeSchema).default(['bot']),
   msgTypes: z.array(RouterBypassMsgTypeSchema).default([]),
-  keywords: z
-    .array(z.string())
-    .default([])
-    .transform((items) => {
-      const seen = new Set<string>()
-      const out: string[] = []
-      for (const raw of items) {
-        const trimmed = raw.trim()
-        if (!trimmed || seen.has(trimmed)) continue
-        seen.add(trimmed)
-        out.push(trimmed)
-      }
-      return out
-    }),
+  keywords: z.array(z.string()).default([]).transform(normalizeUniqueStringArray),
 })
 
 export const DEFAULT_ROUTER_BYPASS_CONFIG: z.output<typeof RouterBypassConfigSchema> = {
@@ -600,6 +642,7 @@ export function buildDefaultNewBotSettings(
   readonly replyFooterModel: boolean
   readonly replyFooterSignature: boolean
   readonly signature: string
+  readonly substituteMode: z.output<typeof SubstituteModeSchema>
   readonly router: z.output<typeof BotRouterConfigSchema>
   readonly experimental: z.output<typeof BotExperimentalConfigSchema>
 } {
@@ -625,6 +668,16 @@ export function buildDefaultNewBotSettings(
     replyFooterModel: true,
     replyFooterSignature: true,
     signature: DEFAULT_BOT_SIGNATURE,
+    substituteMode: {
+      ...DEFAULT_SUBSTITUTE_MODE,
+      targets: [],
+      chatIds: [],
+      senderTypes: ['user'],
+      senderOpenIds: [],
+      senderProfiles: [],
+      includeKeywords: [],
+      excludeKeywords: [],
+    },
     router: {
       ...DEFAULT_BOT_ROUTER_CONFIG,
       enabled: true,
@@ -715,12 +768,7 @@ export const LarkBotConfigSchema = z.preprocess(
 
     // Persona, substitute collaboration, Router triage & experimental capabilities
     role: RoleDefinitionSchema.default({ enabled: false, name: '', systemPrompt: '' }),
-    substituteMode: SubstituteModeSchema.default({
-      enabled: false,
-      targets: [],
-      disclosure: 'none',
-      activeThreadFollowup: true,
-    }),
+    substituteMode: SubstituteModeSchema.default(DEFAULT_SUBSTITUTE_MODE),
     router: BotRouterConfigSchema.default(DEFAULT_BOT_ROUTER_CONFIG),
     experimental: BotExperimentalConfigSchema.default({
       dreaming: DEFAULT_BOT_DREAMING_CONFIG,
@@ -955,8 +1003,9 @@ export const DEFAULT_LISTENER_TEMPLATES: readonly ListenerTemplate[] = [
 ]
 
 export type RoleDefinition = z.infer<typeof RoleDefinitionSchema>
+export type SubstituteFilterMode = z.infer<typeof SubstituteFilterModeSchema>
 export type SubstituteTarget = z.infer<typeof SubstituteTargetSchema>
-export type SubstituteMode = z.infer<typeof SubstituteModeSchema>
+export type SubstituteMode = z.output<typeof SubstituteModeSchema>
 export type ReminderCreationMode = z.infer<typeof ReminderCreationModeSchema>
 export type BotDreamingConfig = z.output<typeof BotDreamingConfigSchema>
 export type BotProactiveConfig = z.output<typeof BotProactiveConfigSchema>

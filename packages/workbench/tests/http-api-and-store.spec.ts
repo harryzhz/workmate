@@ -159,6 +159,13 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       hydrateAllowedUserProfiles: vi.fn(async (bot: { allowedUsers: string[] }) =>
         bot.allowedUsers.map((id) => ({ openId: id, name: id === 'ou_user_1' ? 'Alex Chen' : id })),
       ),
+      hydrateSubstituteSenderProfiles: vi.fn(
+        async (bot: { substituteMode: { senderOpenIds: string[] } }) =>
+          bot.substituteMode.senderOpenIds.map((id) => ({
+            openId: id,
+            name: id === 'ou_user_1' ? 'Alex Chen' : id,
+          })),
+      ),
       resolveAgentContext: vi.fn(() => ({
         bound: true,
         source: 'session_binding',
@@ -275,6 +282,53 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     const botsListRes = await invokeHandler(handler, { url: '/api/workmate/bots' })
     const firstBot = (botsListRes.json.bots as Array<Record<string, unknown>>)[0]!
     expect(firstBot.allowedUserProfiles).toEqual([{ openId: 'ou_user_1', name: 'Alex Chen' }])
+    expect(firstBot.substituteMode).toMatchObject({
+      enabled: false,
+      chatFilterMode: 'all_except_excluded',
+      chatIds: [],
+      senderTypes: ['user'],
+      senderFilterMode: 'all_except_excluded',
+      senderOpenIds: [],
+      includeKeywords: [],
+      excludeKeywords: [],
+    })
+
+    // 3b. PUT /bots/:id persists substitute filters and GET /bots hydrates senderProfiles
+    const subUpdated = await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/workmate/bots/dsh-bot',
+      body: {
+        ...store.getBot('dsh-bot')!,
+        larkAppSecret: '',
+        substituteMode: {
+          enabled: true,
+          targets: [{ openId: 'ou_owner', name: 'Owner' }],
+          disclosure: 'subtle',
+          activeThreadFollowup: true,
+          chatFilterMode: 'include_only',
+          chatIds: ['oc_team'],
+          senderTypes: ['user'],
+          senderFilterMode: 'include_only',
+          senderOpenIds: ['ou_user_1'],
+          includeKeywords: ['P0', '告警'],
+          excludeKeywords: ['忽略'],
+        },
+      },
+    })
+    expect(subUpdated.status).toBe(200)
+    const botsAfterSub = await invokeHandler(handler, { url: '/api/workmate/bots' })
+    const hydratedBot = (botsAfterSub.json.bots as Array<Record<string, unknown>>)[0]!
+    expect(hydratedBot.substituteMode).toMatchObject({
+      enabled: true,
+      chatFilterMode: 'include_only',
+      chatIds: ['oc_team'],
+      senderTypes: ['user'],
+      senderFilterMode: 'include_only',
+      senderOpenIds: ['ou_user_1'],
+      senderProfiles: [{ openId: 'ou_user_1', name: 'Alex Chen' }],
+      includeKeywords: ['P0', '告警'],
+      excludeKeywords: ['忽略'],
+    })
 
     // 4. Slash command /status uses "工作区"
     const replies: string[] = []

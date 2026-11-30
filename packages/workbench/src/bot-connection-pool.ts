@@ -385,6 +385,15 @@ export class BotConnectionPool {
     )
   }
 
+  async hydrateSubstituteSenderProfiles(bot: LarkBotConfig): Promise<SubstituteTarget[]> {
+    return this.hydrateUserProfiles(
+      bot,
+      bot.substituteMode.senderOpenIds,
+      bot.substituteMode.senderProfiles,
+      'substituteSenderProfiles',
+    )
+  }
+
   private persistGroupMemberProfiles(
     botId: string,
     members: readonly LarkChatMember[],
@@ -904,7 +913,7 @@ export class BotConnectionPool {
     bot: LarkBotConfig,
     userIds: readonly string[],
     existingProfiles: readonly SubstituteTarget[],
-    profileField: 'allowedUserProfiles' | 'adminUserProfiles',
+    profileField: 'allowedUserProfiles' | 'adminUserProfiles' | 'substituteSenderProfiles',
   ): Promise<SubstituteTarget[]> {
     if (userIds.length === 0) return []
     const byId = new Map<string, SubstituteTarget>()
@@ -913,6 +922,7 @@ export class BotConnectionPool {
       ...bot.allowedUserProfiles,
       ...bot.adminUserProfiles,
       ...bot.substituteMode.targets,
+      ...bot.substituteMode.senderProfiles,
     ]) {
       const prev = byId.get(p.openId)
       if (!prev || (!prev.avatarUrl && p.avatarUrl)) byId.set(p.openId, { ...prev, ...p })
@@ -964,10 +974,21 @@ export class BotConnectionPool {
 
     if (mutated) {
       const latestBot = this.host.store.getBot(bot.id) ?? bot
-      this.host.store.upsertBot({
-        ...latestBot,
-        [profileField]: result.filter((p) => p.name !== p.openId),
-      })
+      const resolvedProfiles = result.filter((p) => p.name !== p.openId)
+      if (profileField === 'substituteSenderProfiles') {
+        this.host.store.upsertBot({
+          ...latestBot,
+          substituteMode: {
+            ...latestBot.substituteMode,
+            senderProfiles: resolvedProfiles,
+          },
+        })
+      } else {
+        this.host.store.upsertBot({
+          ...latestBot,
+          [profileField]: resolvedProfiles,
+        })
+      }
     }
     return result
   }

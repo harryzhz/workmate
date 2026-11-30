@@ -529,6 +529,7 @@ function WorkmateWorkbenchPage() {
       <BotConfigDialog
         target={editingBot}
         bots={data.bots}
+        groups={data.groups}
         runtimes={data.runtimes}
         runtimeConcurrency={data.runtimeConcurrency}
         models={data.models}

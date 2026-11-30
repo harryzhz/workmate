@@ -150,6 +150,10 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
             typeof manager.hydrateAdminUserProfiles === 'function'
               ? await manager.hydrateAdminUserProfiles(bot)
               : bot.adminUserProfiles
+          const substituteSenderProfiles =
+            typeof manager.hydrateSubstituteSenderProfiles === 'function'
+              ? await manager.hydrateSubstituteSenderProfiles(bot)
+              : bot.substituteMode.senderProfiles
           const refreshed = manager.store.getBot(bot.id) ?? bot
           const rawDreamState = manager.store.getDreamState?.(refreshed.id)
           const lastDreamSession = rawDreamState?.lastSessionId
@@ -168,10 +172,15 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
                   : {}),
               }
             : undefined
+          const publicBot = toPublicBotView(refreshed)
           return {
-            ...toPublicBotView(refreshed),
+            ...publicBot,
             allowedUserProfiles,
             adminUserProfiles,
+            substituteMode: {
+              ...publicBot.substituteMode,
+              senderProfiles: substituteSenderProfiles,
+            },
             avatarUrl: statuses.get(refreshed.id)?.avatarUrl || refreshed.avatarUrl || '',
             effectiveWorkspaceName:
               typeof manager.store.resolveBotWorkspaceName === 'function'
@@ -233,6 +242,16 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
         createPayload = {
           ...defaults,
           ...body,
+          ...(body.substituteMode &&
+          typeof body.substituteMode === 'object' &&
+          !Array.isArray(body.substituteMode)
+            ? {
+                substituteMode: {
+                  ...defaults.substituteMode,
+                  ...(body.substituteMode as Record<string, unknown>),
+                },
+              }
+            : {}),
           ...(body.router && typeof body.router === 'object' && !Array.isArray(body.router)
             ? { router: { ...defaults.router, ...(body.router as Record<string, unknown>) } }
             : {}),

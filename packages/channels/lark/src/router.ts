@@ -20,6 +20,8 @@ import {
   type MentionTriggerMode,
   type RoutingDecision,
   type RoutingRuntimeContext,
+  type SubstituteMode,
+  type SubstituteTarget,
 } from './types.js'
 import { describeWorkdayReason, type WorkdayInfo } from './workday.js'
 
@@ -516,6 +518,99 @@ function routeScopeForSessionMode(
   return msg.rootId ?? msg.threadId ?? msg.messageId
 }
 
+export function isSubstituteChatAllowed(
+  sub: SubstituteMode,
+  chatId: string | undefined,
+): boolean {
+  const cleanChatId = chatId?.trim() ?? ''
+  if (sub.chatFilterMode === 'include_only') {
+    return Boolean(cleanChatId && sub.chatIds.includes(cleanChatId))
+  }
+  return !(cleanChatId && sub.chatIds.includes(cleanChatId))
+}
+
+export function isSubstituteSenderAllowed(
+  sub: SubstituteMode,
+  senderOpenId: string | undefined,
+  senderType: 'user' | 'bot',
+): boolean {
+  if (sub.senderTypes.length > 0 && !sub.senderTypes.includes(senderType)) {
+    return false
+  }
+  const cleanSenderId = senderOpenId?.trim() ?? ''
+  if (sub.senderFilterMode === 'include_only') {
+    return Boolean(cleanSenderId && sub.senderOpenIds.includes(cleanSenderId))
+  }
+  if (cleanSenderId && sub.senderOpenIds.includes(cleanSenderId)) {
+    return false
+  }
+  return true
+}
+
+export function matchesSubstituteTextFilters(
+  sub: SubstituteMode,
+  msg: Pick<InboundLarkMessage, 'text' | 'mentions'>,
+  options?: { readonly checkInclude?: boolean },
+): { readonly ok: boolean; readonly reason?: string } {
+  const checkInclude = options?.checkInclude ?? true
+  const hasInclude = checkInclude && sub.includeKeywords.length > 0
+  const hasExclude = sub.excludeKeywords.length > 0
+  if (!hasInclude && !hasExclude) {
+    return { ok: true }
+  }
+  const plainText = stripBotMentions(msg.text, msg.mentions).toLowerCase()
+  if (
+    hasInclude &&
+    !sub.includeKeywords.some((kw) => {
+      const needle = kw.trim().toLowerCase()
+      return needle.length > 0 && plainText.includes(needle)
+    })
+  ) {
+    return { ok: false, reason: 'substitute_keyword_miss' }
+  }
+  if (
+    hasExclude &&
+    sub.excludeKeywords.some((kw) => {
+      const needle = kw.trim().toLowerCase()
+      return needle.length > 0 && plainText.includes(needle)
+    })
+  ) {
+    return { ok: false, reason: 'substitute_keyword_excluded' }
+  }
+  return { ok: true }
+}
+
+export function matchesSubstituteRule(
+  sub: SubstituteMode,
+  msg: InboundLarkMessage,
+): {
+  readonly ok: boolean
+  readonly matchedTarget?: SubstituteTarget
+  readonly reason?: string
+} {
+  if (!sub.enabled || sub.targets.length === 0) {
+    return { ok: false, reason: 'substitute_disabled' }
+  }
+  if (msg.msgType !== 'text' && msg.msgType !== 'post') {
+    return { ok: false, reason: 'substitute_msg_type_excluded' }
+  }
+  const matchedTarget = sub.targets.find((t) => mentionsOpenId(msg, t.openId))
+  if (!matchedTarget || msg.senderOpenId === matchedTarget.openId) {
+    return { ok: false, reason: 'substitute_target_miss' }
+  }
+  if (!isSubstituteChatAllowed(sub, msg.chatId)) {
+    return { ok: false, reason: 'substitute_chat_filtered' }
+  }
+  if (!isSubstituteSenderAllowed(sub, msg.senderOpenId, msg.senderType)) {
+    return { ok: false, reason: 'substitute_sender_filtered' }
+  }
+  const textCheck = matchesSubstituteTextFilters(sub, msg, { checkInclude: true })
+  if (!textCheck.ok) {
+    return textCheck
+  }
+  return { ok: true, matchedTarget }
+}
+
 export function isListenerSenderEnabled(
   listener: GroupListenerRule,
   senderOpenId: string | undefined,
@@ -996,9 +1091,14 @@ function evaluateActiveThreadState(
     Boolean(runtime.hasEphemeralRouterThread?.(groupCtx.threadRouteKey))
   const existingThreadTrigger = runtime.getRouteTrigger?.(groupCtx.threadRouteKey)
   const hasThreadReplied = runtime.hasRouteReplied?.(groupCtx.threadRouteKey) ?? true
+  const allowSubstituteFollowup =
+    bot.substituteMode.activeThreadFollowup &&
+    isSubstituteChatAllowed(bot.substituteMode, msg.chatId) &&
+    isSubstituteSenderAllowed(bot.substituteMode, msg.senderOpenId, msg.senderType) &&
+    matchesSubstituteTextFilters(bot.substituteMode, msg, { checkInclude: false }).ok
   const allowThreadFollowup =
     existingThreadTrigger === 'substitute'
-      ? bot.substituteMode.activeThreadFollowup
+      ? allowSubstituteFollowup
       : existingThreadTrigger === 'listener'
         ? hasThreadReplied && groupCtx.mentionTriggerMode === 'mention_and_active_thread'
         : groupCtx.mentionTriggerMode === 'mention_and_active_thread'
@@ -1016,13 +1116,7 @@ function evaluateActiveThreadState(
     msg.mentions.length > 0 &&
     msg.imageKeys.length === 0 &&
     stripBotMentions(msg.text, msg.mentions).length === 0
-  const matchesSubstituteTarget =
-    bot.substituteMode.enabled &&
-    bot.substituteMode.targets.length > 0 &&
-    (msg.msgType === 'text' || msg.msgType === 'post') &&
-    bot.substituteMode.targets.some(
-      (t) => mentionsOpenId(msg, t.openId) && msg.senderOpenId !== t.openId,
-    )
+  const matchesSubstituteTarget = matchesSubstituteRule(bot.substituteMode, msg).ok
 
   return {
     hasWorkerSession,
@@ -1117,13 +1211,11 @@ function routeSubstituteMode(
   runtime: RoutingRuntimeContext,
 ): RoutingDecision | undefined {
   const sub = bot.substituteMode
-  if (!sub.enabled || sub.targets.length === 0 || (msg.msgType !== 'text' && msg.msgType !== 'post')) {
+  const check = matchesSubstituteRule(sub, msg)
+  if (!check.ok || !check.matchedTarget) {
     return undefined
   }
-  const matchedTarget = sub.targets.find((t) => mentionsOpenId(msg, t.openId))
-  if (!matchedTarget || msg.senderOpenId === matchedTarget.openId) {
-    return undefined
-  }
+  const matchedTarget = check.matchedTarget
   const effectiveSubSessionMode: GroupSessionMode =
     sub.activeThreadFollowup && groupCtx.groupSessionMode === 'per_message'
       ? 'thread'
