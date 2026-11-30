@@ -114,7 +114,7 @@ flowchart TD
     B2 -- "否" --> B3{"分支 3: 活跃话题免@续聊?\n有 rootId 或 threadId\n且 bindings/aliases 命中\n且 allowThreadFollowup 为真"}
     B3 -- "是" --> B3OUT["解析斜杠命令 -> command\n其余 -> trigger=active-thread\n强制 sessionMode=thread 复用原会话"]
 
-    B3 -- "否" --> B4{"分支 4: 代答模式命中?\nsubstituteMode.enabled\n消息为 text/post 且 @目标本人之外"}
+    B3 -- "否" --> B4{"分支 4: 代答模式命中?\nsubstituteMode.enabled\n消息为 text/post、@目标本人之外\n且通过来源群/发言人/关键词过滤"}
     B4 -- "是" --> B4OUT["trigger=substitute\n注入 substitute 提示词\n话题内锁定 replyMode=new-topic"]
 
     B4 -- "否" --> B5{"分支 5: 群主动监听命中?\nlistener.enabled 且通过 scope/mentionFilter/msgTypes/sender/keywords"}
@@ -129,7 +129,7 @@ flowchart TD
 | 原绑定 `trigger` | `allowThreadFollowup` 放行条件 | 续聊是否允许空输出静默 |
 |---|---|---|
 | `mention` / `schedule` / `reminder` | `mentionTriggerMode === 'mention_and_active_thread'` | 否（`false`） |
-| `substitute` | `bot.substituteMode.activeThreadFollowup === true` | 否（`false`） |
+| `substitute` | `bot.substituteMode.activeThreadFollowup === true` 且通过来源群、来源发言人与排除关键词过滤（不重复校验包含关键词） | 否（`false`） |
 | `listener` | **`binding.hasReplied !== false`**（持久化跨重启保留）且 `mentionTriggerMode === 'mention_and_active_thread'` | 是（继承 `listener.allowSilentEmptyReply`） |
 
 ---
@@ -252,7 +252,7 @@ sequenceDiagram
    - Sam 在群内发 `om_msg_1`：`@Alex 这个接口限流阈值是多少？`（未 `@Bot`）
    - 命中分支 4（`substitute`）；即便群配置为 `per_message`，也会自动升级为 `thread`，写入 `...:om_msg_1 → S1`。
    - 后续 Sam 在话题内免 `@` 追问 → 命中分支 3（`active-thread`）复用 `S1`（即便群为 `mention_only` 也放行）。
-   - **防自触发**：Alex 本人发消息提及自己时不会触发代答。
+   - **防自触发与精准过滤**：Alex 本人发消息提及自己时不会触发代答；可进一步按来源群（`chatFilterMode` / `chatIds`）、来源成员类型与名单（`senderTypes` / `senderFilterMode` / `senderOpenIds`）及去除 `@` 提及后的正文包含/排除关键词（`includeKeywords` / `excludeKeywords`，大小写不敏感）精准收窄触发范围；已有老配置缺省上述字段时默认全部不拦截，平滑兼容。
 2. **`activeThreadFollowup: false`（仅单轮代答）**：
    - 命中分支 4 后 `autoCloseAfterCompletion = true`，回复完毕立刻解绑并释放句柄，后续不自动续跟。
 

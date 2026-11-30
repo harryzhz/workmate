@@ -14,6 +14,8 @@ import type {
   RuntimeOption,
   ScheduleDeliveryMode,
   ScheduleNotifyOn,
+  SubstituteFilterMode,
+  SubstituteMode,
   TaskDifficultyTier,
   TierRoutingBypassTier,
   TierRoutingConfig,
@@ -86,6 +88,51 @@ export const DISCLOSURE_MODES: readonly Choice<'none' | 'subtle' | 'explicit'>[]
     desc: '回复开头说明正代为先行检索回复，关键决策待本人确认',
   },
 ]
+
+export const SUBSTITUTE_CHAT_FILTER_MODES: readonly Choice<SubstituteFilterMode>[] = [
+  { value: 'all_except_excluded', label: '全部群（可排除）' },
+  { value: 'include_only', label: '仅指定群' },
+]
+
+export const SUBSTITUTE_SENDER_FILTER_MODES: readonly Choice<SubstituteFilterMode>[] = [
+  { value: 'all_except_excluded', label: '全部成员（可排除）' },
+  { value: 'include_only', label: '仅指定成员' },
+]
+
+export const DEFAULT_SUBSTITUTE_MODE: SubstituteMode = {
+  enabled: false,
+  targets: [],
+  disclosure: 'none',
+  activeThreadFollowup: true,
+  chatFilterMode: 'all_except_excluded',
+  chatIds: [],
+  senderTypes: ['user', 'bot'],
+  senderFilterMode: 'all_except_excluded',
+  senderOpenIds: [],
+  senderProfiles: [],
+  includeKeywords: [],
+  excludeKeywords: [],
+}
+
+export function cloneSubstituteMode(
+  source?: Partial<SubstituteMode> | null,
+  fallbackSenderTypes: readonly ListenerSenderType[] = DEFAULT_SUBSTITUTE_MODE.senderTypes,
+): SubstituteMode {
+  return {
+    enabled: Boolean(source?.enabled),
+    targets: source?.targets ? source.targets.map((t) => ({ ...t })) : [],
+    disclosure: source?.disclosure ?? DEFAULT_SUBSTITUTE_MODE.disclosure,
+    activeThreadFollowup: source?.activeThreadFollowup ?? DEFAULT_SUBSTITUTE_MODE.activeThreadFollowup,
+    chatFilterMode: source?.chatFilterMode ?? DEFAULT_SUBSTITUTE_MODE.chatFilterMode,
+    chatIds: source?.chatIds ? [...source.chatIds] : [],
+    senderTypes: source?.senderTypes ? [...source.senderTypes] : [...fallbackSenderTypes],
+    senderFilterMode: source?.senderFilterMode ?? DEFAULT_SUBSTITUTE_MODE.senderFilterMode,
+    senderOpenIds: source?.senderOpenIds ? [...source.senderOpenIds] : [],
+    senderProfiles: source?.senderProfiles ? source.senderProfiles.map((p) => ({ ...p })) : [],
+    includeKeywords: source?.includeKeywords ? [...source.includeKeywords] : [],
+    excludeKeywords: source?.excludeKeywords ? [...source.excludeKeywords] : [],
+  }
+}
 
 export const DEFAULT_BOT_SIGNATURE = 'AI 可能出错，请谨慎判断结果~'
 

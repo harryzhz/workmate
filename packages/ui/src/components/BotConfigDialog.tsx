@@ -14,10 +14,12 @@ import {
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
+import { fetchBridgeGroups } from '../state.js'
 import {
   ACCESS_MODES,
   buildPresetTierRouting,
   cloneRouterBypass,
+  cloneSubstituteMode,
   cloneTierRouting,
   DEFAULT_BOT_SIGNATURE,
   DEFAULT_DREAMING_SCOPES,
@@ -26,7 +28,10 @@ import {
   P2P_SESSION_MODES,
   REPLY_MODES,
   ROLE_PRESETS,
+  SENDER_TYPES,
   SESSION_MODES,
+  SUBSTITUTE_CHAT_FILTER_MODES,
+  SUBSTITUTE_SENDER_FILTER_MODES,
   TRIGGER_MODES,
 } from '../presets.js'
 import type {
@@ -38,6 +43,7 @@ import type {
   BotRecord,
   BotRouterConfig,
   DreamRunState,
+  GroupView,
   ModelGroup,
   OpenPlatformAppItem,
   QrJobView,
@@ -47,17 +53,20 @@ import type {
   TriageDefaultsPayload,
 } from '../types.js'
 import { AgentRuntimeFields } from './AgentRuntimeFields.js'
+import { ChatSearchPicker } from './ChatSearchPicker.js'
 import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import { ExperimentalSection } from './ExperimentalSection.js'
 import {
   Avatar,
+  ChipToggles,
   GroupTitle,
   NestedSettings,
   NumberField,
   SelectMenu,
   SettingRow,
+  TagInput,
   TextArea,
   TextField,
 } from './fields.js'
@@ -242,7 +251,7 @@ export function newBotConfig(
     receivedReactionEmoji: 'OnIt',
     idleCloseMinutes: 720,
     role: { enabled: false, name: '', systemPrompt: '' },
-    substituteMode: { enabled: false, targets: [], disclosure: 'none', activeThreadFollowup: true },
+    substituteMode: cloneSubstituteMode(undefined, ['user']),
     router: {
       ...DEFAULT_ROUTER_CONFIG,
       enabled: true,
@@ -287,6 +296,7 @@ function toBotConfig(record: BotRecord): BotConfig {
     cotEnabled: cloned.cotEnabled ?? false,
     cotToolResultEnabled: cloned.cotToolResultEnabled ?? true,
     sessionLinkGuestReadOnly: cloned.sessionLinkGuestReadOnly ?? true,
+    substituteMode: cloneSubstituteMode(cloned.substituteMode, ['user', 'bot']),
     router: {
       ...DEFAULT_ROUTER_CONFIG,
       ...(cloned.router ?? {}),
@@ -326,6 +336,7 @@ function generateFallbackBotId(name: string, larkAppId: string): string {
 export function BotConfigDialog({
   target,
   bots,
+  groups = [],
   runtimes,
   runtimeConcurrency,
   models,
@@ -343,6 +354,7 @@ export function BotConfigDialog({
 }: {
   target: BotRecord | 'new' | null
   bots: readonly BotRecord[]
+  groups?: readonly GroupView[]
   runtimes: readonly RuntimeOption[]
   runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
@@ -378,6 +390,7 @@ export function BotConfigDialog({
   return (
     <EditBotDialog
       target={target}
+      groups={groups}
       runtimes={runtimes}
       runtimeConcurrency={runtimeConcurrency}
       models={models}
@@ -992,6 +1005,7 @@ function CreateBotDialog({
 
 function EditBotDialog({
   target,
+  groups,
   runtimes,
   runtimeConcurrency,
   models,
@@ -1005,6 +1019,7 @@ function EditBotDialog({
   onOpenSession,
 }: {
   target: BotRecord
+  groups: readonly GroupView[]
   runtimes: readonly RuntimeOption[]
   runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
@@ -1396,6 +1411,7 @@ function EditBotDialog({
       {section === 'access' && (
         <AccessSection
           botId={existingId}
+          groups={groups.filter((g) => g.botId === existingId)}
           draft={draft}
           patch={patch}
           auth={auth}
@@ -1574,6 +1590,7 @@ function resolveUsersAsTargets(
     ...(draft.allowedUserProfiles ?? []),
     ...(draft.adminUserProfiles ?? []),
     ...draft.substituteMode.targets,
+    ...(draft.substituteMode.senderProfiles ?? []),
   ]) {
     if (!byId.has(p.openId)) byId.set(p.openId, p)
   }
@@ -1582,12 +1599,14 @@ function resolveUsersAsTargets(
 
 function AccessSection({
   botId,
+  groups,
   draft,
   patch,
   auth,
   onOpenAuth,
 }: {
   botId: string | null
+  groups: readonly GroupView[]
   draft: BotConfig
   patch: (p: Partial<BotConfig>) => void
   auth: AuthStatusPayload | null
@@ -1595,9 +1614,25 @@ function AccessSection({
 }) {
   const sub = draft.substituteMode
   const setSub = (p: Partial<BotConfig['substituteMode']>) => patch({ substituteMode: { ...sub, ...p } })
+  const [loadingGroups, setLoadingGroups] = useState(false)
   const userAuth = botId ? auth?.userAuth.find((u) => u.botId === botId) : undefined
   const allowedTargets = resolveUsersAsTargets(draft, draft.allowedUsers, draft.allowedUserProfiles)
   const adminTargets = resolveUsersAsTargets(draft, draft.adminUsers ?? [], draft.adminUserProfiles)
+  const subSenderTargets = resolveUsersAsTargets(draft, sub.senderOpenIds ?? [], sub.senderProfiles)
+
+  useEffect(() => {
+    if (!botId || !sub.enabled) return
+    let cancelled = false
+    setLoadingGroups(true)
+    void fetchBridgeGroups(false)
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingGroups(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [botId, sub.enabled])
 
   const renderSearchHint = (prefix: string) =>
     botId ? (
@@ -1696,6 +1731,106 @@ function AccessSection({
               values={sub.targets}
               onChange={(targets) => setSub({ targets })}
               placeholder="输入姓名、邮箱或 ou_xxx 搜索代答成员…"
+            />
+          </SettingRow>
+
+          <GroupTitle>代答过滤</GroupTitle>
+          <SettingRow
+            title="消息来源群"
+            desc={
+              sub.chatFilterMode === 'include_only'
+                ? '仅在下方指定的群聊中触发代答'
+                : '默认所有已启用群均生效，可在下方排除指定群'
+            }
+          >
+            <SelectMenu
+              value={sub.chatFilterMode}
+              options={SUBSTITUTE_CHAT_FILTER_MODES}
+              onChange={(chatFilterMode) => setSub({ chatFilterMode })}
+            />
+          </SettingRow>
+          <NestedSettings>
+            <SettingRow
+              title={sub.chatFilterMode === 'include_only' ? '生效群聊' : '排除群聊'}
+              desc={sub.chatFilterMode === 'include_only' ? '留空时不会触发代答' : '留空不排除任何群聊'}
+              stack
+            >
+              <ChatSearchPicker
+                groups={groups}
+                loading={loadingGroups && groups.length === 0}
+                values={sub.chatIds}
+                onChange={(chatIds) => setSub({ chatIds })}
+                placeholder="输入群名称或 oc_xxx 搜索群聊…"
+              />
+            </SettingRow>
+          </NestedSettings>
+
+          <SettingRow title="消息来源类型" desc="仅响应所选类型发来的 @ 消息，全不选则不限">
+            <ChipToggles
+              values={sub.senderTypes}
+              options={SENDER_TYPES}
+              onChange={(senderTypes) => setSub({ senderTypes })}
+            />
+          </SettingRow>
+
+          <SettingRow
+            title="消息来源成员"
+            desc={
+              sub.senderFilterMode === 'include_only'
+                ? '仅下方指定成员发来 @ 消息时触发代答'
+                : '默认所有成员均可触发，可在下方排除指定成员'
+            }
+          >
+            <SelectMenu
+              value={sub.senderFilterMode}
+              options={SUBSTITUTE_SENDER_FILTER_MODES}
+              onChange={(senderFilterMode) => setSub({ senderFilterMode })}
+            />
+          </SettingRow>
+          <NestedSettings>
+            <SettingRow
+              title={sub.senderFilterMode === 'include_only' ? '生效成员' : '排除成员'}
+              desc={renderSearchHint(
+                sub.senderFilterMode === 'include_only'
+                  ? '留空时不会触发代答。'
+                  : '留空不排除任何成员。',
+              )}
+              stack
+            >
+              <UserSearchPicker
+                botId={botId}
+                values={subSenderTargets}
+                onChange={(next) =>
+                  setSub({
+                    senderOpenIds: next.map((u) => u.openId),
+                    senderProfiles: next,
+                  })
+                }
+                placeholder="输入姓名、邮箱或 ou_xxx 搜索成员…"
+              />
+            </SettingRow>
+          </NestedSettings>
+
+          <SettingRow
+            title="包含关键词"
+            desc="去除 @ 提及后的正文命中任一字符或词才触发，留空不限"
+            stack
+          >
+            <TagInput
+              values={sub.includeKeywords}
+              onChange={(includeKeywords) => setSub({ includeKeywords })}
+              placeholder="回车添加字符或关键词"
+            />
+          </SettingRow>
+          <SettingRow
+            title="排除关键词"
+            desc="去除 @ 提及后的正文命中任一字符或词直接跳过"
+            stack
+          >
+            <TagInput
+              values={sub.excludeKeywords}
+              onChange={(excludeKeywords) => setSub({ excludeKeywords })}
+              placeholder="回车添加字符或关键词"
             />
           </SettingRow>
         </>

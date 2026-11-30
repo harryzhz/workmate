@@ -10,6 +10,7 @@ import {
   MessageDeduplicator,
   REMINDER_SILENT_SENTINEL,
   SILENT_REPLY_SENTINEL,
+  SubstituteModeSchema,
   applyQuietHoursDeferral,
   buildDefaultNewBotSettings,
   buildGroupKey,
@@ -2561,5 +2562,295 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
       action: 'ignore',
       reason: 'listener_peer_mention_excluded',
     })
+  })
+
+  it('supports precise substitute filters (chats, senders, keywords) while keeping legacy configs non-blocking', () => {
+    // 1. Legacy substitute config missing new filter fields must remain non-blocking
+    const legacyParsed = SubstituteModeSchema.parse({
+      enabled: true,
+      targets: [{ openId: 'ou_owner', name: 'Alex Chen' }],
+      disclosure: 'none',
+      activeThreadFollowup: true,
+    })
+    expect(legacyParsed).toMatchObject({
+      chatFilterMode: 'all_except_excluded',
+      chatIds: [],
+      senderTypes: ['user', 'bot'],
+      senderFilterMode: 'all_except_excluded',
+      senderOpenIds: [],
+      senderProfiles: [],
+      includeKeywords: [],
+      excludeKeywords: [],
+    })
+
+    const legacyBot = createBot({
+      substituteMode: legacyParsed,
+    })
+    const botMentioningOwner = createMessage({
+      chatId: 'oc_any_group',
+      senderOpenId: 'ou_peer_bot',
+      senderType: 'bot',
+      text: '@_user_1 帮我确认下发布状态',
+      mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'Alex Chen' }],
+    })
+    expect(
+      decideLarkRouting(legacyBot, botMentioningOwner, { hasActiveSessionForRoute: () => false }),
+    ).toMatchObject({ action: 'agent', trigger: 'substitute' })
+
+    // 2. New bot defaults exclude bot senders from substitute mode by default
+    const newDefaults = buildDefaultNewBotSettings()
+    expect(newDefaults.substituteMode.senderTypes).toEqual(['user'])
+    expect(newDefaults.substituteMode.chatFilterMode).toBe('all_except_excluded')
+    expect(newDefaults.substituteMode.senderFilterMode).toBe('all_except_excluded')
+
+    // 3. Source chat allowlist & blocklist + fallback to group listener when filtered out
+    const chatAllowBot = createBot({
+      substituteMode: {
+        enabled: true,
+        targets: [{ openId: 'ou_owner', name: 'Alex Chen' }],
+        chatFilterMode: 'include_only',
+        chatIds: ['oc_team_allowed'],
+      },
+    })
+    const groupListener = LarkGroupConfigSchema.parse({
+      key: 'bot-1::oc_team_other',
+      botId: 'bot-1',
+      chatId: 'oc_team_other',
+      enabled: true,
+      listener: {
+        enabled: true,
+        name: 'fallback-listener',
+        prompt: '按需回复',
+      },
+    })
+    const ownerMentionInAllowed = createMessage({
+      chatId: 'oc_team_allowed',
+      senderOpenId: 'ou_sam',
+      text: '@_user_1 查下接口超时',
+      mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'Alex Chen' }],
+    })
+    const ownerMentionInOther = createMessage({
+      chatId: 'oc_team_other',
+      senderOpenId: 'ou_sam',
+      text: '@_user_1 查下接口超时',
+      mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'Alex Chen' }],
+    })
+    expect(
+      decideLarkRouting(chatAllowBot, ownerMentionInAllowed, {
+        hasActiveSessionForRoute: () => false,
+      }),
+    ).toMatchObject({ action: 'agent', trigger: 'substitute' })
+    expect(
+      decideLarkRouting(chatAllowBot, ownerMentionInOther, {
+        groupConfig: groupListener,
+        hasActiveSessionForRoute: () => false,
+      }),
+    ).toMatchObject({ action: 'agent', trigger: 'listener' })
+
+    const chatExcludeBot = createBot({
+      substituteMode: {
+        enabled: true,
+        targets: [{ openId: 'ou_owner', name: 'Alex Chen' }],
+        chatFilterMode: 'all_except_excluded',
+        chatIds: ['oc_team_muted'],
+      },
+    })
+    expect(
+      decideLarkRouting(
+        chatExcludeBot,
+        createMessage({
+          chatId: 'oc_team_muted',
+          senderOpenId: 'ou_sam',
+          text: '@_user_1 看下报错',
+          mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'Alex Chen' }],
+        }),
+        { hasActiveSessionForRoute: () => false },
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // 4. Source sender type & sender allowlist/blocklist + senderProfiles migration fallback
+    const senderParsed = SubstituteModeSchema.parse({
+      enabled: true,
+      targets: [{ openId: 'ou_owner', name: 'Alex Chen' }],
+      senderTypes: ['user'],
+      senderFilterMode: 'include_only',
+      senderProfiles: [{ openId: 'ou_sam', name: 'Sam' }],
+    })
+    expect(senderParsed.senderOpenIds).toEqual(['ou_sam'])
+
+    const senderFilterBot = createBot({ substituteMode: senderParsed })
+    expect(
+      decideLarkRouting(senderFilterBot, ownerMentionInAllowed, {
+        hasActiveSessionForRoute: () => false,
+      }),
+    ).toMatchObject({ action: 'agent', trigger: 'substitute' })
+    expect(
+      decideLarkRouting(
+        senderFilterBot,
+        createMessage({
+          chatId: 'oc_team_allowed',
+          senderOpenId: 'ou_other_user',
+          senderType: 'user',
+          text: '@_user_1 帮我看下',
+          mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'Alex Chen' }],
+        }),
+        { hasActiveSessionForRoute: () => false },
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+    expect(
+      decideLarkRouting(
+        senderFilterBot,
+        createMessage({
+          chatId: 'oc_team_allowed',
+          senderOpenId: 'ou_sam',
+          senderType: 'bot',
+          text: '@_user_1 告警通知',
+          mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'Alex Chen' }],
+        }),
+        { hasActiveSessionForRoute: () => false },
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // 5. Character / keyword filtering runs against plain text with @mentions stripped (case-insensitive)
+    const keywordBot = createBot({
+      substituteMode: {
+        enabled: true,
+        targets: [{ openId: 'ou_owner', name: 'P0值班人' }],
+        includeKeywords: ['P0', '#查日志'],
+        excludeKeywords: ['[skip]', '@'],
+        activeThreadFollowup: true,
+      },
+    })
+    // Target display name contains "P0", but plain text does not -> must NOT false-positive
+    expect(
+      decideLarkRouting(
+        keywordBot,
+        createMessage({
+          senderOpenId: 'ou_sam',
+          text: '@_user_1 帮我看下周报格式',
+          mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'P0值班人' }],
+        }),
+        { hasActiveSessionForRoute: () => false },
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // Case-insensitive match on stripped body succeeds even though excludeKeywords includes '@'
+    expect(
+      decideLarkRouting(
+        keywordBot,
+        createMessage({
+          senderOpenId: 'ou_sam',
+          text: '@_user_1 这里有个 p0 线上延迟',
+          mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'P0值班人' }],
+        }),
+        { hasActiveSessionForRoute: () => false },
+      ),
+    ).toMatchObject({ action: 'agent', trigger: 'substitute' })
+
+    // Exclude keyword in stripped body blocks even when include keyword is also present
+    expect(
+      decideLarkRouting(
+        keywordBot,
+        createMessage({
+          senderOpenId: 'ou_sam',
+          text: '@_user_1 [SKIP] p0 演练通知',
+          mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'P0值班人' }],
+        }),
+        { hasActiveSessionForRoute: () => false },
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // Bare @SubstituteTarget poke in an active thread does NOT bypass includeKeywords filter
+    expect(
+      decideLarkRouting(
+        keywordBot,
+        createMessage({
+          rootId: 'om_active_1',
+          senderOpenId: 'ou_sam',
+          text: '@_user_1',
+          mentions: [{ key: '@_user_1', openId: 'ou_owner', name: 'P0值班人' }],
+        }),
+        {
+          hasActiveSessionForRoute: () => true,
+          getRouteTrigger: () => 'mention',
+        },
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // 6. Active-thread continuation on substitute thread skips includeKeywords, but still enforces
+    //    excludeKeywords, source chat, and source sender filters
+    const threadFilterBot = createBot({
+      mentionTriggerMode: 'mention_only',
+      substituteMode: {
+        enabled: true,
+        targets: [{ openId: 'ou_owner', name: 'Alex Chen' }],
+        activeThreadFollowup: true,
+        chatFilterMode: 'include_only',
+        chatIds: ['oc_team_dev'],
+        senderFilterMode: 'all_except_excluded',
+        senderOpenIds: ['ou_blocked'],
+        includeKeywords: ['P0'],
+        excludeKeywords: ['忽略'],
+      },
+    })
+    const activeSubRuntime = {
+      hasActiveSessionForRoute: () => true,
+      getRouteTrigger: () => 'substitute' as const,
+    }
+    // Follow-up without includeKeyword continues smoothly
+    expect(
+      decideLarkRouting(
+        threadFilterBot,
+        createMessage({
+          chatId: 'oc_team_dev',
+          rootId: 'om_sub_root',
+          senderOpenId: 'ou_sam',
+          text: '再帮我看下最近的错误堆栈',
+        }),
+        activeSubRuntime,
+      ),
+    ).toMatchObject({ action: 'agent', trigger: 'active-thread' })
+
+    // Follow-up hitting excludeKeyword is skipped
+    expect(
+      decideLarkRouting(
+        threadFilterBot,
+        createMessage({
+          chatId: 'oc_team_dev',
+          rootId: 'om_sub_root',
+          senderOpenId: 'ou_sam',
+          text: '这条忽略即可',
+        }),
+        activeSubRuntime,
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // Follow-up from an excluded sender is skipped
+    expect(
+      decideLarkRouting(
+        threadFilterBot,
+        createMessage({
+          chatId: 'oc_team_dev',
+          rootId: 'om_sub_root',
+          senderOpenId: 'ou_blocked',
+          text: '我也问一句',
+        }),
+        activeSubRuntime,
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // Follow-up in a chat no longer in allowlist is skipped
+    expect(
+      decideLarkRouting(
+        threadFilterBot,
+        createMessage({
+          chatId: 'oc_team_outside',
+          rootId: 'om_sub_root',
+          senderOpenId: 'ou_sam',
+          text: '继续追问',
+        }),
+        activeSubRuntime,
+      ),
+    ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
   })
 })

@@ -827,6 +827,10 @@ export class LarkBridgeManager {
     return this.connections.hydrateAdminUserProfiles(bot)
   }
 
+  hydrateSubstituteSenderProfiles(bot: LarkBotConfig): Promise<SubstituteTarget[]> {
+    return this.connections.hydrateSubstituteSenderProfiles(bot)
+  }
+
   listGroupMembers(
     botId: string,
     chatId: string,

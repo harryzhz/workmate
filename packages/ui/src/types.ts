@@ -20,11 +20,21 @@ export interface SubstituteTarget {
   note?: string
 }
 
+export type SubstituteFilterMode = 'all_except_excluded' | 'include_only'
+
 export interface SubstituteMode {
   enabled: boolean
   targets: SubstituteTarget[]
   disclosure: 'none' | 'subtle' | 'explicit'
   activeThreadFollowup: boolean
+  chatFilterMode: SubstituteFilterMode
+  chatIds: string[]
+  senderTypes: ListenerSenderType[]
+  senderFilterMode: SubstituteFilterMode
+  senderOpenIds: string[]
+  senderProfiles?: SubstituteTarget[]
+  includeKeywords: string[]
+  excludeKeywords: string[]
 }
 
 export type ReminderCreationMode = 'silent' | 'notify' | 'confirm'

@@ -529,6 +529,7 @@ function collectSenderMaps(
       ...bot.allowedUserProfiles,
       ...bot.adminUserProfiles,
       ...bot.substituteMode.targets,
+      ...bot.substituteMode.senderProfiles,
     ]) {
       if (!p.openId) continue
       mergeOpen(bot.id, p.openId, {
