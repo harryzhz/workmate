@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { bridgeApi } from './api.js'
 import { hasActivePendingSelfReload } from './components/PluginUpdateDialog.js'
 import { FALLBACK_LISTENER_TEMPLATES, FALLBACK_TRIAGE_DEFAULTS } from './presets.js'
-import { updateSessionFilterRuntimes } from './session-model-filter.js'
+import { updateSessionFilterRuntimes } from './host-compat/index.js'
 import type {
   AuditEvent,
   AuthStatusPayload,

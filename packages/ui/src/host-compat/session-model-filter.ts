@@ -1,5 +1,5 @@
-import { bridgeApi } from './api.js'
-import type { ExposedRuntimePreset, RuntimeOption } from './types.js'
+import { bridgeApi } from '../api.js'
+import type { ExposedRuntimePreset, RuntimeOption } from '../types.js'
 
 export interface DshModelReasoning {
   readonly efforts: ReadonlyArray<{ readonly id: string; readonly name: string }>

@@ -3,7 +3,7 @@ import {
   enhanceDirectory,
   filterModelDirectoryState,
   type DshModelDirectoryState,
-} from '../src/session-model-filter.js'
+} from '../src/host-compat/session-model-filter.js'
 
 const ALL_GROUPS_STATE: DshModelDirectoryState = {
   current: { provider: 'codex-cli', model: 'gpt-6.1-sol', reasoningEffort: 'low' },

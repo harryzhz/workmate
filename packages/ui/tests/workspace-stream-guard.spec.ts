@@ -7,7 +7,7 @@ import {
   type WorkspaceFollowFrameLike,
   type WorkspaceFollowSinkLike,
   type WorkspaceSnapshotLike,
-} from '../src/workspace-stream-guard.js'
+} from '../src/host-compat/workspace-stream-guard.js'
 
 interface TestWorkspaceView {
   readonly workspaceId: string
