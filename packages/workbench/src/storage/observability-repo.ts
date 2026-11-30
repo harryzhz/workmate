@@ -26,6 +26,8 @@ import { formatHourKey } from './telemetry-repo.js'
 const DETAIL_RETENTION_MS = 90 * 24 * 60 * 60_000
 const MAX_DETAIL_ROWS = 150_000
 const ROLLUP_RETENTION_DAYS = 365
+const ORPHAN_WATERMARK_RETENTION_MS = 7 * 24 * 60 * 60_000
+const MAX_WATERMARK_ROWS = 5_000
 const PRUNE_EVERY_INSERTS = 200
 
 export const P2P_CHAT_FILTER_VALUE = '__p2p__'
@@ -1468,6 +1470,51 @@ export class ObservabilityRepo {
     this.db
       .prepare('DELETE FROM telemetry_daily_rollups WHERE day_key < ?')
       .run(rollupCutoffDay)
+
+    const orphanWatermarkCutoff = nowMs - ORPHAN_WATERMARK_RETENTION_MS
+    this.db
+      .prepare(
+        `DELETE FROM telemetry_session_watermarks
+         WHERE updated_at_ms < ?
+            OR (
+              updated_at_ms < ?
+              AND session_id NOT IN (
+                SELECT session_id FROM session_bindings
+                UNION
+                SELECT session_id FROM managed_sessions
+                UNION
+                SELECT session_id FROM dream_sessions
+                UNION
+                SELECT session_id FROM triage_sessions
+              )
+            )`,
+      )
+      .run(detailCutoff, orphanWatermarkCutoff)
+    const wmCountRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM telemetry_session_watermarks')
+      .get() as { cnt?: number }
+    const wmExcess = Number(wmCountRow?.cnt ?? 0) - MAX_WATERMARK_ROWS
+    if (wmExcess > 0) {
+      this.db
+        .prepare(
+          `DELETE FROM telemetry_session_watermarks WHERE session_id IN (
+             SELECT session_id FROM telemetry_session_watermarks
+             ORDER BY
+               CASE WHEN session_id IN (
+                 SELECT session_id FROM session_bindings
+                 UNION
+                 SELECT session_id FROM managed_sessions
+                 UNION
+                 SELECT session_id FROM dream_sessions
+                 UNION
+                 SELECT session_id FROM triage_sessions
+               ) THEN 1 ELSE 0 END ASC,
+               updated_at_ms ASC
+             LIMIT ?
+           )`,
+        )
+        .run(wmExcess)
+    }
   }
 
   queryAggregate(options: {

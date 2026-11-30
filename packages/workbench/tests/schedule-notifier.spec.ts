@@ -1616,4 +1616,155 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
 
     store.close()
   })
+
+  it('switches schedule context cache atomically without mid-refresh empty window or stale deleted origins', async () => {
+    const dataDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    store.upsertBot({
+      id: 'bot-a',
+      name: 'BotA',
+      larkAppId: 'cli_a',
+      larkAppSecret: 'sec_a',
+      defaultWorkingDir: dataDir,
+    })
+    store.upsertBinding({
+      routeKey: 'cli_a:oc_origin:main',
+      botId: 'bot-a',
+      larkAppId: 'cli_a',
+      chatId: 'oc_origin',
+      chatName: 'OriginChat',
+      chatType: 'group',
+      workspaceName: 'OriginChat',
+      sessionId: 'session-origin-old',
+      agentPreset: 'agy',
+      trigger: 'mention',
+      createdAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+    })
+
+    const currentEntries = new Map<string, ScheduleEntryLike>([
+      [
+        'sched-old',
+        {
+          id: 'sched-old',
+          kind: 'daily',
+          title: '旧巡检任务',
+          prompt: 'old',
+          status: 'active',
+          scheduledAt: '2026-12-01T01:00:00.000Z',
+          target: { kind: 'session', sessionId: 'session-origin-old' },
+          involvedSessionIds: ['session-origin-old'],
+        },
+      ],
+      [
+        'sched-keep',
+        {
+          id: 'sched-keep',
+          kind: 'daily',
+          title: '保留巡检任务',
+          prompt: 'keep',
+          status: 'active',
+          scheduledAt: '2026-12-01T02:00:00.000Z',
+          target: { kind: 'new' },
+          involvedSessionIds: ['session-slow-lookup'],
+        },
+      ],
+    ])
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-keep',
+      enabled: true,
+      targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+
+    let pauseLookup = false
+    let releaseLookup!: () => void
+    const lookupGate = new Promise<void>((r) => {
+      releaseLookup = r
+    })
+
+    const scheduleService: HostScheduleService = {
+      catalog: async () => [...currentEntries.values()],
+      view: async ({ id }) => currentEntries.get(id) ?? { code: 'schedule_not_found' },
+      run: async ({ id }) => currentEntries.get(id) ?? { code: 'schedule_not_found' },
+    }
+    const persistence = {
+      open: async (sid: string) => ({
+        header: {},
+        read: async () => {
+          if (sid === 'session-slow-lookup' && pauseLookup) {
+            await lookupGate
+          }
+          if (sid === 'session-origin-old') {
+            return {
+              events: [
+                {
+                  type: 'plugin/record',
+                  recordType: 'workmate/origin',
+                  data: {
+                    botId: 'bot-a',
+                    chatId: 'oc_origin',
+                    chatName: 'OriginChat',
+                    chatType: 'group',
+                    trigger: 'mention',
+                  },
+                },
+              ],
+            }
+          }
+          return { events: [] }
+        },
+        close: async () => {},
+      }),
+    }
+
+    const fakeCtx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      on: () => () => {},
+      get: (name: string) => {
+        if (name === 'schedule') return scheduleService
+        if (name === 'sessionPersistence') return persistence
+        return undefined
+      },
+    } as unknown as Context
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: {
+        attachSession: vi.fn().mockResolvedValue(undefined),
+        archiveSession: vi.fn().mockResolvedValue(true),
+      } as unknown as WorkspaceGrouping,
+      sendScheduleMessage: vi.fn(async () => ({ messageId: 'om_1' })),
+    })
+
+    // Seed initial cache
+    await notifier.refreshScheduleContextCache()
+    expect((await notifier.listViews()).schedules.find((s) => s.id === 'sched-old')?.inferredOrigin?.chatId).toBe(
+      'oc_origin',
+    )
+
+    // Remove sched-old from catalog and start a refresh that pauses mid-iteration
+    currentEntries.delete('sched-old')
+    pauseLookup = true
+    const pendingRefresh = notifier.refreshScheduleContextCache()
+    await new Promise((r) => setTimeout(r, 10))
+
+    // While refresh is paused mid-flight, catalogById for sched-keep must NOT have been wiped
+    const reminderMidFlight = (
+      notifier as unknown as { buildScheduleReminderSync: (sid: string, id: string) => string | undefined }
+    ).buildScheduleReminderSync('sess-run-1', 'sched-keep')
+    expect(reminderMidFlight).toContain('保留巡检任务')
+
+    releaseLookup()
+    await pendingRefresh
+
+    // Stale inferredOrigin for deleted sched-old must be purged after refresh settles
+    const internalOrigins = (notifier as unknown as { inferredOriginById: Map<string, unknown> }).inferredOriginById
+    expect(internalOrigins.has('sched-old')).toBe(false)
+
+    store.close()
+  })
 })

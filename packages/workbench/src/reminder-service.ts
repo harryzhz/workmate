@@ -566,6 +566,9 @@ export class ProactiveReminderService {
     const existing = this.host.store.getReminder(id)
     if (!existing) throw new Error('未找到该提醒事项')
     if (existing.status === 'running') throw new Error('提醒事项正在执行中，无法修改')
+    if (existing.status === 'pending_confirm') {
+      throw new Error('提醒事项尚未确认，请先确认创建或取消后再修改')
+    }
     if (patch.prompt !== undefined && patch.prompt.trim().length > MAX_REMINDER_PROMPT_CHARS) {
       throw new Error(
         `提醒指令过长（${patch.prompt.trim().length} 字，上限 ${MAX_REMINDER_PROMPT_CHARS} 字），请精简后重试`,
