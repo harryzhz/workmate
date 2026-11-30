@@ -23,6 +23,9 @@ const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，�
   workmate silence [--reason <原因>] [--session <id>]
   workmate approval request --tool <名称> [--reason <说明>] [--timeout <秒>] [--session <id>]
   workmate approval list
+  workmate ask --question <问题> [--header <标题>] [--detail <说明>] [--option <选项>] [--multi-select] [--timeout <秒>] [--session <id>]
+  workmate ask --questions-json <JSON> | --questions-file <路径> [--timeout <秒>] [--session <id>]
+  workmate ask list
   workmate history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
   workmate memory list [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
@@ -79,7 +82,7 @@ send 选项:
   --mention <openId[:姓名]>  在消息开头 @ 指定成员（可重复传参，open_id 须为当前智能体应用视角）
 `
 
-const MULTI_FLAGS = new Set(['image', 'file', 'mention', 'cc'])
+const MULTI_FLAGS = new Set(['image', 'file', 'mention', 'cc', 'option'])
 const BOOL_FLAGS = new Set([
   'help',
   'h',
@@ -105,6 +108,7 @@ const BOOL_FLAGS = new Set([
   'resume',
   'next',
   'skip-non-workdays',
+  'multi-select',
 ])
 
 function parseCliArgs(argv) {
@@ -1318,6 +1322,76 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       return
     }
     throw new Error('用法：workmate approval <request|list>')
+  }
+
+  if (cmd === 'ask') {
+    const sub = positionals[1]
+    if (sub === 'list') {
+      printJson(await apiRequest(endpoint, 'GET', '/questions'))
+      return
+    }
+    let questions
+    if (flags['questions-file']) {
+      questions = JSON.parse(readFileSync(resolve(String(flags['questions-file'])), 'utf8'))
+    } else if (flags['questions-json']) {
+      questions = JSON.parse(String(flags['questions-json']))
+    } else {
+      const qText = String(flags.question ?? positionals.slice(1).join(' ')).trim()
+      if (!qText) {
+        throw new Error(
+          '用法：workmate ask --question <问题> [--option <选项> ...] [--multi-select] [--timeout <秒>] 或 workmate ask --questions-json <JSON>',
+        )
+      }
+      const rawOpts = Array.isArray(flags.option) ? flags.option : []
+      const options = rawOpts
+        .map((raw) => {
+          const str = String(raw).trim()
+          if (!str) return null
+          const sep = str.indexOf('::')
+          if (sep >= 0) {
+            const label = str.slice(0, sep).trim()
+            const description = str.slice(sep + 2).trim()
+            return label ? { label, ...(description ? { description } : {}) } : null
+          }
+          return { label: str }
+        })
+        .filter(Boolean)
+      questions = [
+        {
+          id: 'q1',
+          question: qText,
+          ...(flags.header ? { header: String(flags.header).trim() } : {}),
+          ...(flags.detail ? { detail: String(flags.detail).trim() } : {}),
+          ...(options.length > 0 ? { options } : {}),
+          ...(flags['multi-select'] ? { multiSelect: true } : {}),
+        },
+      ]
+    }
+    let timeoutMs
+    if (flags.timeout !== undefined) {
+      const secs = Number(flags.timeout)
+      if (!Number.isFinite(secs) || secs <= 0) {
+        throw new Error('--timeout 必须是大于 0 的秒数')
+      }
+      timeoutMs = Math.round(secs * 1000)
+    }
+    const data = await apiRequest(
+      endpoint,
+      'POST',
+      '/agent/ask-user',
+      {
+        ...(sessionId ? { sessionId } : {}),
+        questions,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
+      undefined,
+      { retryOnReload: false },
+    )
+    printJson(data)
+    if (data.status !== 'answered' && data.status !== 'skipped') {
+      process.exitCode = 2
+    }
+    return
   }
 
   if (cmd === 'send') {

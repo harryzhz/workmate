@@ -1,5 +1,6 @@
 import type {
   ApprovalDecision,
+  AskUserAnswerItem,
   AuditEvent,
   AuthStatusPayload,
   AutoCreateBotInput,
@@ -30,11 +31,13 @@ import type {
   OpenPlatformAppsPayload,
   ManagedPluginId,
   PendingToolApprovalView,
+  PendingUserQuestionView,
   PluginUpdateOperation,
   PluginUpdatesOverview,
   QrJobView,
   ReminderItem,
   ResolvedToolApprovalView,
+  ResolvedUserQuestionView,
   RuntimeCatalogPayload,
   RuntimeConcurrencyConfig,
   RuntimeOption,
@@ -133,6 +136,16 @@ export const bridgeApi = {
     post<{ ok: boolean; item?: ResolvedToolApprovalView; pending: PendingToolApprovalView[] }>(
       `/approvals/${seg(approvalId)}/decide`,
       { decision },
+    ),
+  questions: () =>
+    request<{ pending: PendingUserQuestionView[]; recent: ResolvedUserQuestionView[] }>('/questions'),
+  answerQuestion: (
+    questionId: string,
+    payload: { skip?: boolean; answers?: AskUserAnswerItem[] },
+  ) =>
+    post<{ ok: boolean; item?: ResolvedUserQuestionView; pending: PendingUserQuestionView[] }>(
+      `/questions/${seg(questionId)}/answer`,
+      payload,
     ),
   bots: async () => (await request<{ bots: BotRecord[] }>('/bots')).bots,
   groups: async () => (await request<{ groups: GroupView[] }>('/groups')).groups,

@@ -186,6 +186,10 @@ workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
 workmate approval request --tool "deploy-prod" --reason "发布生产配置变更" [--timeout 300]
 workmate approval list
 
+# 向当前飞书群/私聊发送结构化提问卡片（支持选项点选与自定义输入，回答/跳过退出码 0，超时/取消退出码 2）
+workmate ask --question "请选择发布策略" --option "灰度发布 (Recommended)::先放 10% 流量" --option "全量发布" [--multi-select] [--timeout 300]
+workmate ask list
+
 workmate silence --reason "常规确认消息，无需介入"
 workmate db status | backup | verify | compact
 workmate doctor

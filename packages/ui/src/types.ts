@@ -798,6 +798,57 @@ export interface ResolvedToolApprovalView extends PendingToolApprovalView {
   decidedBy?: string
 }
 
+export interface AskUserOption {
+  label: string
+  description?: string
+}
+
+export interface AskUserQuestionItem {
+  id: string
+  question: string
+  header?: string
+  detail?: string
+  options?: AskUserOption[]
+  multiSelect?: boolean
+  intent?:
+    | { kind: 'plan-review'; approve: string }
+    | { kind: 'approval'; approve: string; reject: string; always?: string }
+}
+
+export interface AskUserAnswerItem {
+  id: string
+  selected: string[]
+  custom?: string
+}
+
+export type AskUserResolutionStatus = 'answered' | 'skipped' | 'timed_out' | 'cancelled'
+
+export interface PendingUserQuestionView {
+  id: string
+  sessionId: string
+  botId: string
+  botName: string
+  chatId: string
+  chatName?: string
+  chatType: 'p2p' | 'group'
+  questions: AskUserQuestionItem[]
+  mode: 'blocking' | 'continued'
+  requesterOpenId?: string
+  requesterName?: string
+  cardMessageId?: string
+  cardDeliveryError?: string
+  sessionUrl?: string
+  createdAtMs: number
+  expiresAtMs: number
+}
+
+export interface ResolvedUserQuestionView extends PendingUserQuestionView {
+  status: AskUserResolutionStatus
+  answers: AskUserAnswerItem[]
+  resolvedAtMs: number
+  decidedBy?: string
+}
+
 export interface CockpitPayload {
   summary: {
     serviceHealthy: boolean
@@ -823,6 +874,7 @@ export interface CockpitPayload {
   }
   alerts?: DiagnosticAlert[]
   pendingApprovals?: PendingToolApprovalView[]
+  pendingQuestions?: PendingUserQuestionView[]
   hourlySeries: Array<{
     hourKey: string
     label: string

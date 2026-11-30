@@ -52,6 +52,12 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
         if (req.path === '/approvals/appr_1/decide' && req.method === 'POST') {
           return { ok: true, value: { ok: true, pending: [] } }
         }
+        if (req.path === '/questions' && req.method === 'GET') {
+          return { ok: true, value: { ok: true, pending: [{ id: 'ask_1', questions: [] }], recent: [] } }
+        }
+        if (req.path === '/questions/ask_1/answer' && req.method === 'POST') {
+          return { ok: true, value: { ok: true, pending: [] } }
+        }
         return { ok: false, error: { code: 'workmate/error', message: 'not_found' } }
       },
     }
@@ -87,6 +93,13 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
     const decided = await bridgeApi.decideApproval('appr_1', 'allow_once')
     expect(decided.pending).toEqual([])
 
+    const qs = await bridgeApi.questions()
+    expect(qs.pending).toHaveLength(1)
+    const answered = await bridgeApi.answerQuestion('ask_1', {
+      answers: [{ id: 'q1', selected: ['A'] }],
+    })
+    expect(answered.pending).toEqual([])
+
     await expect(bridgeApi.deleteBot('missing')).rejects.toThrow('not_found')
 
     expect(fetchSpy).not.toHaveBeenCalled()
@@ -114,6 +127,16 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
         channel: '/api',
         endpoint: 'workmate-rpc',
         payload: { method: 'POST', path: '/approvals/appr_1/decide', body: { decision: 'allow_once' } },
+      },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/questions' } },
+      {
+        channel: '/api',
+        endpoint: 'workmate-rpc',
+        payload: {
+          method: 'POST',
+          path: '/questions/ask_1/answer',
+          body: { answers: [{ id: 'q1', selected: ['A'] }] },
+        },
       },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/bots/missing' } },
     ])
