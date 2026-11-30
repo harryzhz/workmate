@@ -23,10 +23,10 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
   ```
 - **隔离 E2E 测试环境与端到端实测**：
   - 本机部署与正式环境（`WORKMATE_HOME=~/.workmate`）完全隔离的**常驻 E2E 测试服务**（`WORKMATE_HOME=~/.workmate-e2e`、独立端口与专用测试数字伙伴/验收群，LaunchAgent `com.harryzhz.workmate-e2e`），统一通过 `.local/e2e/workmate-e2e.mjs` 的原子租约锁 `~/.workmate-e2e/e2e.lock` 串行占用（所有真实飞书 ID、群名与凭据仅存放于本机 `~/.workmate-e2e/`，严禁写入任何 Git 文件或 PR 描述）。
-  - 除纯文档修改外，**每个 PR 合入 `main` 前须先在隔离 E2E 环境完成真实端到端验收**：
+  - 除纯文档修改外，**所有 PR（含人工需求开发、缺陷修复、架构重构与定时巡检/Agent 自动生成的 PR）在提单交付与合入 `main` 前均必须自动先在隔离 E2E 环境完成真实端到端验收（零例外）**：
     1. 在 PR worktree 通过 `pnpm build && pnpm typecheck && pnpm test && pnpm run check:privacy`；
-    2. 推荐走一体化 RAII 命令（自动排队抢锁 → 挂载 PR 产物重启 E2E 服务 → 执行浏览器与飞书验收 → 无活跃等待者自动回切 `main` 并释放锁）：
-       `node .local/e2e/workmate-e2e.mjs run --worktree <worktreePath|main> --browser-smoke --feishu-smoke`
+    2. 自动执行一体化 RAII 验收命令（自动排队抢锁 → 挂载 PR 产物重启 E2E 服务 → 执行浏览器与飞书双机器人验收并校验交互卡片回复对应 `audit_events` 为 `reply` 且无 `error` → 无活跃等待者自动回切 `main` 并释放锁）：
+       `node .local/e2e/workmate-e2e.mjs run --worktree <worktreeSlug|main> --browser-smoke --feishu-smoke`
     3. 涉及前端页面、图表、弹窗或样式改动时，对照 [docs/guidelines/ui.md](./docs/guidelines/ui.md#8-交付前-ui-验收标准四维硬性门禁) 完成四维 UI 验收并截屏复核亮暗主题与宽屏观感。
   - **正式服务更新策略**：PR 合入 `main` 后仅清理 worktree，**禁止自动替换或重启本地正式 WorkMate 服务**；正式环境仅在低峰自动检查发现新 Release 或用户明确要求时更新，且在飞书会话内发起重启/更新必须使用脱离进程组（`--detached`）方式避免自中断。
 
