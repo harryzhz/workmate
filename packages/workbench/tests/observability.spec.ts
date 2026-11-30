@@ -1772,4 +1772,48 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     store.close()
   })
+
+  it('prunes orphan and expired session watermarks while retaining active sessions and recent window', () => {
+    const dataDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.UTC(2026, 10, 30, 0, 0, 0)
+    const dayMs = 24 * 60 * 60_000
+
+    store.upsertBot({
+      id: 'bot-wm',
+      name: 'WatermarkBot',
+      larkAppId: 'cli_wm',
+      larkAppSecret: 'sec_wm',
+      defaultWorkingDir: dataDir,
+    })
+    store.upsertManagedSession({
+      sessionId: 'session-active-managed',
+      botId: 'bot-wm',
+      chatId: 'oc_wm',
+      routeKey: 'cli_wm:oc_wm:main',
+      workspaceName: 'wm',
+      trigger: 'mention',
+      createdAtMs: nowMs - 20 * dayMs,
+      lastActivityMs: nowMs - 20 * dayMs,
+    })
+
+    const repo = store.observabilityRepo
+    // 1) Orphan older than 7 days -> should be pruned
+    repo.setSessionWatermark('session-orphan-stale', 12, nowMs - 10 * dayMs)
+    // 2) Orphan within 7-day grace window -> should be retained
+    repo.setSessionWatermark('session-orphan-recent', 5, nowMs - 2 * dayMs)
+    // 3) Managed session older than 7 days -> should be retained because still in managed_sessions
+    repo.setSessionWatermark('session-active-managed', 42, nowMs - 20 * dayMs)
+    // 4) Expired > 90 days -> should be pruned regardless
+    repo.setSessionWatermark('session-expired-95d', 99, nowMs - 95 * dayMs)
+
+    repo.prune(nowMs)
+
+    expect(repo.getSessionWatermark('session-orphan-stale')).toBe(-1)
+    expect(repo.getSessionWatermark('session-expired-95d')).toBe(-1)
+    expect(repo.getSessionWatermark('session-orphan-recent')).toBe(5)
+    expect(repo.getSessionWatermark('session-active-managed')).toBe(42)
+
+    store.close()
+  })
 })

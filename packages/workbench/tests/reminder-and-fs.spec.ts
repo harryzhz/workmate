@@ -1260,6 +1260,21 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
     await expect(reminders.triggerNow(created.id)).rejects.toThrow('尚未确认')
     expect(runTurn).not.toHaveBeenCalled()
 
+    // 2b. Attempting to mutate prompt/title of a pending_confirm reminder before approval must be rejected
+    const cliMutate = await invokeHandler(handler, {
+      method: 'PUT',
+      url: `/api/workmate/reminders/${encodeURIComponent(created.id)}`,
+      headers: { authorization: `Bearer ${cliAuth.token}` },
+      body: {
+        title: '被掉包标题',
+        prompt: '被掉包指令',
+      },
+    })
+    expect(cliMutate.status).toBe(400)
+    expect(String(cliMutate.json.error ?? '')).toContain('尚未确认')
+    expect(store.getReminder(created.id)?.prompt).toBe('检查状态')
+    expect(store.getReminder(created.id)?.title).toBe('高敏操作复核')
+
     // 3. Malformed percent-encoded path must return 400 cleanly instead of throwing unhandled URIError
     const badPath = await invokeHandler(handler, {
       method: 'GET',

@@ -373,6 +373,7 @@ export class ScheduleNotifier {
   private readonly activeSessionContexts = new Map<string, ActiveScheduleSessionContext>()
   private readonly catalogById = new Map<string, ScheduleEntryLike>()
   private readonly inferredOriginById = new Map<string, LarkScheduleOriginHint>()
+  private refreshContextEpoch = 0
   private readonly originCache = new Map<string, LarkOriginRecord | null>()
   private readonly identityInjectedSessions = new Set<string>()
   private readonly instrumentedAgents = new WeakSet<object>()
@@ -629,18 +630,31 @@ export class ScheduleNotifier {
   async refreshScheduleContextCache(): Promise<void> {
     const service = this.service()
     if (!service) return
+    const epoch = ++this.refreshContextEpoch
     let entries: readonly ScheduleEntryLike[] = []
     try {
       entries = await service.catalog()
     } catch {
       return
     }
+    if (this.refreshContextEpoch !== epoch) return
+
+    const nextCatalog = new Map<string, ScheduleEntryLike>()
+    const nextInferred = new Map<string, LarkScheduleOriginHint>()
+    for (const entry of entries) {
+      nextCatalog.set(entry.id, entry)
+      const inferred = await this.resolveInferredOrigin(entry)
+      if (this.refreshContextEpoch !== epoch) return
+      if (inferred) nextInferred.set(entry.id, inferred)
+    }
 
     this.catalogById.clear()
-    for (const entry of entries) {
-      this.catalogById.set(entry.id, entry)
-      const inferred = await this.resolveInferredOrigin(entry)
-      if (inferred) this.inferredOriginById.set(entry.id, inferred)
+    for (const [id, entry] of nextCatalog) {
+      this.catalogById.set(id, entry)
+    }
+    this.inferredOriginById.clear()
+    for (const [id, inferred] of nextInferred) {
+      this.inferredOriginById.set(id, inferred)
     }
   }
 
@@ -805,6 +819,7 @@ export class ScheduleNotifier {
         ...(createSpec ? { create: createSpec } : {}),
       },
     })
+    this.refreshContextEpoch += 1
     this.catalogById.set(entry.id, entry)
     let binding: LarkScheduleBinding | undefined
     const shouldBind =
@@ -970,6 +985,7 @@ export class ScheduleNotifier {
             : res.code
       return { ok: false, code: res.code, error: friendly }
     }
+    this.refreshContextEpoch += 1
     this.catalogById.delete(id)
     this.inferredOriginById.delete(id)
     const bindingDeleted = this.host.store.deleteScheduleBinding(id)
@@ -1397,8 +1413,10 @@ export class ScheduleNotifier {
     }
 
     const liveSession = (
-      this.host.ctx.sessions as unknown as { get?: (id: SessionId) => Session | undefined }
-    ).get?.(brandString<SessionId>(sessionId))
+      this.host.ctx.sessions as unknown as
+        | { get?: (id: SessionId) => Session | undefined }
+        | undefined
+    )?.get?.(brandString<SessionId>(sessionId))
     if (liveSession) {
       const found = this.scanEventsForOrigin(liveSession.snapshotEvents())
       if (found) {

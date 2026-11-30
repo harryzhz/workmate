@@ -87,6 +87,7 @@ interface SharedBridgeStore {
   readonly listeners: Set<() => void>
   readonly inFlight: Map<string, Promise<unknown>>
   readonly fetchedAt: Map<string, number>
+  readonly requestEpoch: Map<string, number>
 }
 
 const sharedStore: SharedBridgeStore = {
@@ -95,6 +96,7 @@ const sharedStore: SharedBridgeStore = {
   listeners: new Set(),
   inFlight: new Map(),
   fetchedAt: new Map(),
+  requestEpoch: new Map(),
 }
 
 function emitStoreChange(): void {
@@ -135,12 +137,28 @@ function runDedup<T>(key: string, task: () => Promise<T>): Promise<T> {
   return promise
 }
 
+function nextRequestEpoch(resource: string): number {
+  const next = (sharedStore.requestEpoch.get(resource) ?? 0) + 1
+  sharedStore.requestEpoch.set(resource, next)
+  return next
+}
+
+function isLatestEpoch(resource: string, epoch: number): boolean {
+  return (sharedStore.requestEpoch.get(resource) ?? 0) === epoch
+}
+
+/** Read current shared store data snapshot (unit tests only). */
+export function getBridgeStoreSnapshotForTests(): BridgeData {
+  return sharedStore.data
+}
+
 /** Reset the shared module-level bridge store (unit tests only). */
 export function resetBridgeStoreForTests(): void {
   sharedStore.data = EMPTY
   sharedStore.error = ''
   sharedStore.inFlight.clear()
   sharedStore.fetchedAt.clear()
+  sharedStore.requestEpoch.clear()
   emitStoreChange()
 }
 
@@ -224,11 +242,13 @@ async function fetchBridgeSessionsAndEvents(force = false): Promise<void> {
   })
 }
 
-async function fetchBridgeAuth(force = false): Promise<void> {
+export async function fetchBridgeAuth(force = false): Promise<void> {
   if (!force && isFresh('auth', AUTH_TTL_MS) && sharedStore.data.auth) return
   try {
     await runDedup(force ? 'auth:force' : 'auth', async () => {
+      const epoch = nextRequestEpoch('auth')
       const auth = await bridgeApi.authStatus(force)
+      if (!isLatestEpoch('auth', epoch)) return
       markFetched('auth')
       patchStore((prev) => ({ ...prev, auth }))
     })
@@ -237,14 +257,16 @@ async function fetchBridgeAuth(force = false): Promise<void> {
   }
 }
 
-async function fetchBridgeRuntimes(force = false): Promise<void> {
+export async function fetchBridgeRuntimes(force = false): Promise<void> {
   if (!force && isFresh('runtimes', RUNTIMES_TTL_MS) && sharedStore.data.runtimes.length > 0) return
   try {
     await runDedup(force ? 'runtimes:force' : 'runtimes', async () => {
+      const epoch = nextRequestEpoch('runtimes')
       const [catalog, models] = await Promise.all([
         bridgeApi.runtimeCatalog(),
         bridgeApi.models(),
       ])
+      if (!isLatestEpoch('runtimes', epoch)) return
       updateSessionFilterRuntimes(catalog.runtimes, catalog.exposedPresets)
       markFetched('runtimes')
       patchStore((prev) => ({
@@ -274,7 +296,7 @@ async function fetchBridgeListenerTemplates(force = false): Promise<void> {
   }
 }
 
-async function fetchBridgePluginUpdates(
+export async function fetchBridgePluginUpdates(
   options: { check?: boolean; force?: boolean } = {},
 ): Promise<PluginUpdatesOverview | null> {
   const force = Boolean(options.force)
@@ -289,9 +311,13 @@ async function fetchBridgePluginUpdates(
   try {
     const dedupKey = force ? 'pluginUpdates:force' : check ? 'pluginUpdates:check' : 'pluginUpdates'
     return await runDedup(dedupKey, async () => {
+      const epoch = nextRequestEpoch('pluginUpdates')
       const pluginUpdates = force
         ? await bridgeApi.checkPluginUpdates(true)
         : await bridgeApi.pluginUpdates(options)
+      if (!isLatestEpoch('pluginUpdates', epoch)) {
+        return sharedStore.data.pluginUpdates ?? pluginUpdates
+      }
       markFetched('pluginUpdates')
       if (check || force) {
         markFetched('pluginUpdates:check')

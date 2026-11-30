@@ -514,4 +514,71 @@ describe('ExternalAgent model persistence and profile fallback on cold resume', 
       { model: 'model-a', modelChangedSinceStart: false },
     ])
   })
+
+  it('supports DSH >= 0.2.3-alpha.3 nested InboxProjectionState ({ queues, claim }) and records outcome="canceled" on clear/remove', async () => {
+    const specs = resolveRuntimeSpecs([])
+    const agySpec = specs.find((s) => s.id === 'agy')!
+    const receivedTexts: string[] = []
+    const runtimeDef: ExternalRuntimeDefinition = {
+      id: 'agy',
+      name: agySpec.name,
+      description: agySpec.description,
+      providerId: agySpec.providerId,
+      defaultModel: agySpec.defaultModel,
+      fallbackModels: agySpec.models,
+      command: 'agy',
+      createDriver: () => ({
+        kind: 'agy',
+        async ensureConnected() {
+          return 'ext-inbox-v3'
+        },
+        async runTurn(req: ExternalTurnRequest, onEvent) {
+          const first = req.messages[0]?.content.find((b) => b.type === 'text')
+          if (first && first.type === 'text') receivedTexts.push(first.text)
+          onEvent({ type: 'text-delta', text: 'ack' })
+          return { status: 'completed' }
+        },
+        async close() {},
+      }),
+    }
+
+    const base = createMemorySession('session-inbox-v3', 'agy')
+    const claimState: { pending: unknown[]; interrupted: unknown[] } = {
+      pending: [],
+      interrupted: [createUserMessage({ content: [{ type: 'text', text: 'interrupted-msg' }] })],
+    }
+    const nestedProjections = {
+      modelSelection: base.projections.modelSelection,
+      inbox: () => ({
+        queues: base.projections.inbox(),
+        claim: claimState,
+      }),
+    }
+
+    const agent = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: base.session.id,
+      runtime: runtimeDef,
+      idleEvictMs: 60_000,
+      options: {},
+      session: base.session,
+      projections: nestedProjections,
+      lastTurn: 0,
+    })
+
+    agent.inbox.restoreInterrupted()
+    expect(agent.inbox.nextTurn).toHaveLength(1)
+    agent.inbox.clear()
+    expect(agent.inbox.hasPending).toBe(false)
+    const cancelEvent = base.events.find(
+      (ev) =>
+        ev.type === 'agent/inbox/spliced' &&
+        (ev.data as { removedCount?: number; outcome?: string }).removedCount === 1,
+    )
+    expect((cancelEvent?.data as { outcome?: string } | undefined)?.outcome).toBe('canceled')
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello-alpha-3' }] }))
+    await agent.whenIdle()
+    expect(receivedTexts).toEqual(['hello-alpha-3'])
+  })
 })

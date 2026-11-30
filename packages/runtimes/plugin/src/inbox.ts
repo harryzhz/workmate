@@ -2,23 +2,61 @@ import type { AgentEventDispatch, Inbox, InboxState, InboxTarget } from '@deepse
 import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 
+/**
+ * Supports both DSH <= 0.2.3-alpha.2 flat `InboxState` and DSH >= 0.2.3-alpha.3
+ * `InboxProjectionState` (`{ queues: InboxState, claim: { pending, interrupted } }`).
+ */
+export type CompatibleInboxProjectionState =
+  | InboxState
+  | {
+      readonly queues: InboxState
+      readonly claim?: {
+        readonly pending?: readonly UserMessage[]
+        readonly interrupted?: readonly UserMessage[]
+      }
+    }
+
+function resolveInboxQueues(state: Readonly<CompatibleInboxProjectionState>): Readonly<InboxState> {
+  if ('queues' in state && state.queues && typeof state.queues === 'object') {
+    return state.queues
+  }
+  return state as Readonly<InboxState>
+}
+
 export class ExternalAgentInbox implements Inbox {
   constructor(
-    private readonly readState: () => Readonly<InboxState>,
+    private readonly readState: () => Readonly<CompatibleInboxProjectionState>,
     private readonly session: Session,
     private readonly dispatch: AgentEventDispatch,
   ) {}
 
+  private queues(): Readonly<InboxState> {
+    return resolveInboxQueues(this.readState())
+  }
+
   get nextTurn(): readonly UserMessage[] {
-    return this.readState()['next-turn']
+    return this.queues()['next-turn']
   }
 
   get nextStep(): readonly UserMessage[] {
-    return this.readState()['next-step']
+    return this.queues()['next-step']
   }
 
   get hasPending(): boolean {
     return this.nextTurn.length > 0 || this.nextStep.length > 0
+  }
+
+  restoreInterrupted(): void {
+    const raw = this.readState()
+    if (!('claim' in raw) || !raw.claim?.interrupted || raw.claim.interrupted.length === 0) {
+      return
+    }
+    const queues = this.queues()
+    const queued = new Set([...queues['next-turn'], ...queues['next-step']].map((m) => m.id))
+    const missing = raw.claim.interrupted.filter((m) => !queued.has(m.id))
+    if (missing.length > 0) {
+      this.splice('next-turn', 0, 0, missing)
+    }
   }
 
   clear(): void {
@@ -38,7 +76,7 @@ export class ExternalAgentInbox implements Inbox {
   }
 
   append(target: InboxTarget, message: UserMessage): void {
-    this.splice(target, this.readState()[target].length, 0, [message])
+    this.splice(target, this.queues()[target].length, 0, [message])
   }
 
   prepend(target: InboxTarget, message: UserMessage): void {
@@ -69,10 +107,10 @@ export class ExternalAgentInbox implements Inbox {
   }
 
   private locate(messageId: MessageId): { target: InboxTarget; index: number } | undefined {
-    const state = this.readState()
-    const stepIndex = state['next-step'].findIndex((m) => m.id === messageId)
+    const queues = this.queues()
+    const stepIndex = queues['next-step'].findIndex((m) => m.id === messageId)
     if (stepIndex !== -1) return { target: 'next-step', index: stepIndex }
-    const turnIndex = state['next-turn'].findIndex((m) => m.id === messageId)
+    const turnIndex = queues['next-turn'].findIndex((m) => m.id === messageId)
     if (turnIndex !== -1) return { target: 'next-turn', index: turnIndex }
     return undefined
   }
@@ -82,9 +120,9 @@ export class ExternalAgentInbox implements Inbox {
     start: number,
     deleteCount: number,
     inserted: UserMessage[],
-    notify: boolean,
+    discardRemoved: boolean,
   ): UserMessage[] {
-    const current = this.readState()[target]
+    const current = this.queues()[target]
     const clampedStart = Math.max(0, Math.min(start, current.length))
     const clampedDelete = Math.max(0, Math.min(deleteCount, current.length - clampedStart))
     const removed = current.slice(clampedStart, clampedStart + clampedDelete)
@@ -95,11 +133,14 @@ export class ExternalAgentInbox implements Inbox {
       start: clampedStart,
       inserted: [...inserted],
       ...(clampedDelete > 0 ? { removedCount: clampedDelete } : {}),
+      ...(discardRemoved && clampedDelete > 0 ? { outcome: 'canceled' as const } : {}),
     }
     this.session.append('agent/inbox/spliced', data)
-    if (notify) {
+    if (discardRemoved) {
       for (const message of removed) this.dispatch.emit('agent/inbox/discarded', { message })
-      for (const message of inserted) this.dispatch.emit('agent/inbox/inserted', { message })
+    }
+    for (const message of inserted) {
+      this.dispatch.emit('agent/inbox/inserted', { message })
     }
     return removed
   }

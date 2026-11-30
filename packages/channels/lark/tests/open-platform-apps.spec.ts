@@ -547,4 +547,66 @@ describe('LarkPlatformManager Open Platform existing apps listing & credential i
     mgr.logoutOpenPlatform()
     expect(mgr.getCachedIdentity()).toBeUndefined()
   })
+
+  it('evicts expired and excess terminal jobs while keeping active scan jobs intact', async () => {
+    const dir = makeTempDir()
+    let nowMs = 1_700_000_000_000
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+
+    let holdActiveQr = false
+    let releaseActiveQr!: () => void
+    const activeQrGate = new Promise<void>((r) => {
+      releaseActiveQr = r
+    })
+    const fetcher = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/accounts/qrlogin/init')) {
+        if (holdActiveQr) {
+          holdActiveQr = false
+          await activeQrGate
+        }
+        return new Response(JSON.stringify({ code: 500, msg: 'simulated init failure' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    try {
+      const mgr = new LarkPlatformManager(dir, fetcher as unknown as typeof fetch)
+      const first = mgr.startOpenPlatformQrLogin()
+      await vi.waitFor(() => {
+        expect(mgr.getJob(first.jobId)?.status).toBe('failed')
+      })
+
+      // Advance past 30-minute terminal TTL; starting a new job evicts the expired terminal job
+      nowMs += 31 * 60_000
+      holdActiveQr = true
+      const activeJob = mgr.startOpenPlatformQrLogin()
+      expect(mgr.getJob(first.jobId)).toBeUndefined()
+      expect(mgr.getJob(activeJob.jobId)?.status).toBe('waiting_scan')
+
+      // Creating >64 terminal jobs evicts oldest terminal entries without evicting the active job
+      const terminalIds: string[] = []
+      for (let i = 0; i < 70; i += 1) {
+        nowMs += 100
+        const j = mgr.startOpenPlatformQrLogin()
+        terminalIds.push(j.jobId)
+        await vi.waitFor(() => {
+          expect(mgr.getJob(j.jobId)?.status).toBe('failed')
+        })
+      }
+
+      expect(mgr.getJob(activeJob.jobId)?.status).toBe('waiting_scan')
+      expect(mgr.getJob(terminalIds[0]!)).toBeUndefined()
+      expect(mgr.getJob(terminalIds.at(-1)!)).toBeDefined()
+      releaseActiveQr()
+    } finally {
+      dateSpy.mockRestore()
+    }
+  })
 })

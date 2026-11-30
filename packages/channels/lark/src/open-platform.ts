@@ -665,12 +665,20 @@ function appPriorityRank(app: LarkOpenPlatformAppSummary): number {
 }
 
 const OPEN_PLATFORM_STATUS_CACHE_TTL_MS = 60_000
+const PLATFORM_JOB_TERMINAL_TTL_MS = 30 * 60_000
+const PLATFORM_JOB_STALE_ACTIVE_TTL_MS = 2 * 60 * 60_000
+const MAX_PLATFORM_JOBS = 64
+
+function isTerminalJobStatus(status: LarkQrJobView['status']): boolean {
+  return status === 'succeeded' || status === 'expired' || status === 'failed'
+}
 
 export class LarkPlatformManager {
   private readonly sessionPath: string
   private readonly cliFallbackSessionPath: string
   private readonly oauthPath: string
   private readonly jobs = new Map<string, LarkQrJobView>()
+  private readonly jobUpdatedAt = new Map<string, number>()
   private readonly oauthTokens = new Map<string, LarkUserOAuthEntry>()
   private cachedIdentity?: LarkOpenPlatformIdentity
   private statusCache?: { readonly fetchedAtMs: number; readonly status: LarkOpenPlatformStatus }
@@ -773,26 +781,24 @@ export class LarkPlatformManager {
 
   startOpenPlatformQrLogin(): LarkQrJobView {
     const jobId = `qr-${randomUUID()}`
-    const initial: LarkQrJobView = {
+    const initial = this.registerJob({
       jobId,
       status: 'waiting_scan',
       stepMessage: '正在生成飞书扫码二维码…',
-    }
-    this.jobs.set(jobId, initial)
+    })
     void this.runOpenPlatformQrFlow(jobId)
-    return this.jobs.get(jobId)!
+    return this.jobs.get(jobId) ?? initial
   }
 
   startUserOAuthLogin(botId: string, larkAppId: string, larkAppSecret: string): LarkQrJobView {
     const jobId = `oauth-${randomUUID()}`
-    const initial: LarkQrJobView = {
+    const initial = this.registerJob({
       jobId,
       status: 'waiting_scan',
       stepMessage: '正在生成企业通讯录搜索授权码…',
-    }
-    this.jobs.set(jobId, initial)
+    })
     void this.runUserOAuthDeviceFlow(jobId, botId, larkAppId, larkAppSecret)
-    return this.jobs.get(jobId)!
+    return this.jobs.get(jobId) ?? initial
   }
 
   async getValidUserAccessToken(
@@ -966,18 +972,17 @@ export class LarkPlatformManager {
     onCreated: (created: AutoCreatedBotCredentials) => Promise<void>,
   ): LarkQrJobView {
     const jobId = `bot-${randomUUID()}`
-    const initial: LarkQrJobView = {
+    const initial = this.registerJob({
       jobId,
       status: 'working',
       stepMessage: '正在检查飞书登录态…',
-    }
-    this.jobs.set(jobId, initial)
+    })
     if (input.mode === 'device_flow') {
       void this.runSdkDeviceFlowCreate(jobId, input, onCreated)
     } else {
       void this.runOpenPlatformCreate(jobId, input, onCreated)
     }
-    return this.jobs.get(jobId)!
+    return this.jobs.get(jobId) ?? initial
   }
 
   /**
@@ -1250,10 +1255,48 @@ export class LarkPlatformManager {
     }
   }
 
+  private registerJob(initial: LarkQrJobView, now = Date.now()): LarkQrJobView {
+    this.pruneJobs(now)
+    this.jobs.set(initial.jobId, initial)
+    this.jobUpdatedAt.set(initial.jobId, now)
+    this.pruneJobs(now)
+    return initial
+  }
+
   private updateJob(jobId: string, patch: Partial<LarkQrJobView>): void {
     const cur = this.jobs.get(jobId)
     if (!cur) return
+    const now = Date.now()
     this.jobs.set(jobId, { ...cur, ...patch })
+    this.jobUpdatedAt.set(jobId, now)
+    if (patch.status && isTerminalJobStatus(patch.status)) {
+      this.pruneJobs(now)
+    }
+  }
+
+  private pruneJobs(now = Date.now()): void {
+    for (const [id, job] of this.jobs) {
+      const updatedAt = this.jobUpdatedAt.get(id) ?? now
+      const ttl = isTerminalJobStatus(job.status)
+        ? PLATFORM_JOB_TERMINAL_TTL_MS
+        : PLATFORM_JOB_STALE_ACTIVE_TTL_MS
+      if (now - updatedAt >= ttl) {
+        this.jobs.delete(id)
+        this.jobUpdatedAt.delete(id)
+      }
+    }
+    while (this.jobs.size > MAX_PLATFORM_JOBS) {
+      let evictId: string | undefined
+      for (const [id, job] of this.jobs) {
+        if (isTerminalJobStatus(job.status)) {
+          evictId = id
+          break
+        }
+      }
+      if (!evictId) break
+      this.jobs.delete(evictId)
+      this.jobUpdatedAt.delete(evictId)
+    }
   }
 
   private readCookieFile(path: string): StoredWebCookie[] {

@@ -6,7 +6,6 @@ import type {
   AgentHandle,
   AgentOptions,
   CreateAgentOptions,
-  InboxState,
   ModelSelectionProjectionState,
   ResumeAgentOptions,
 } from '@deepseek-ai/dsh-agent'
@@ -22,13 +21,14 @@ import {
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { ExternalAgent } from './external-agent.js'
+import type { CompatibleInboxProjectionState } from './inbox.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import type { ExternalRuntimeRegistry } from './runtime/registry.js'
 
 export interface CapturedAgentLoop {
   readonly nativeFactory: AgentFactory
   readonly modelProjection: ProjectionHandle<ModelSelectionProjectionState>
-  readonly inboxProjection: ProjectionHandle<InboxState>
+  readonly inboxProjection: ProjectionHandle<CompatibleInboxProjectionState>
 }
 
 /**
@@ -98,7 +98,7 @@ export async function mountWrappedAgentLoop(
     | ProjectionHandle<ModelSelectionProjectionState>
     | undefined
   const inboxProjection = capturedProjections.get('inbox') as
-    | ProjectionHandle<InboxState>
+    | ProjectionHandle<CompatibleInboxProjectionState>
     | undefined
 
   if (!nativeFactory || !modelProjection || !inboxProjection) {
@@ -304,6 +304,7 @@ export function createExternalAgentRouter(
     let detachAgent: (() => void) | undefined
     const detachSession = agent.ctx.sessions.enter(session)
     agent.ctx.sessions.announce(session)
+    agent.inbox.restoreInterrupted()
 
     let setupDone = false
     let releaseSetup!: () => void

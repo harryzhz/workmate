@@ -4,9 +4,12 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({}))
 
 import { configureBridgeTransport, type BridgeConnectionRpcLike } from '../src/api.js'
 import {
+  fetchBridgeAuth,
   fetchBridgeBots,
   fetchBridgeCockpit,
   fetchBridgeGroups,
+  fetchBridgePluginUpdates,
+  getBridgeStoreSnapshotForTests,
   resetBridgeStoreForTests,
 } from '../src/state.js'
 
@@ -89,5 +92,95 @@ describe('shared bridge SWR store', () => {
     expect(cockpitCallCount).toBe(1)
     await fetchBridgeCockpit()
     expect(cockpitCallCount).toBe(1)
+  })
+
+  it('prevents slow non-forced responses from overwriting newer forced refreshes', async () => {
+    let resolveStaleAuth!: () => void
+    const staleAuthBarrier = new Promise<void>((r) => {
+      resolveStaleAuth = r
+    })
+    let resolveStaleUpdates!: () => void
+    const staleUpdatesBarrier = new Promise<void>((r) => {
+      resolveStaleUpdates = r
+    })
+
+    const rpc: BridgeConnectionRpcLike = {
+      call: vi.fn(async (_channel, _endpoint, payload) => {
+        const req = payload as { method: string; path: string }
+        if (req.path === '/auth/status') {
+          await staleAuthBarrier
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              openPlatform: { authenticated: false, message: 'stale' },
+              userAuth: [],
+            },
+          }
+        }
+        if (req.path === '/auth/status?refresh=1') {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              openPlatform: { authenticated: true, source: 'local_cache' },
+              userAuth: [],
+            },
+          }
+        }
+        if (req.path === '/plugins/updates') {
+          await staleUpdatesBarrier
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              hmrAvailable: true,
+              pluginManagerAvailable: true,
+              hotReloadSupported: true,
+              inFlightTurns: 0,
+              activeExternalAgents: 0,
+              bridgeSeamlessReload: true,
+              updatableCount: 0,
+              plugins: [],
+            },
+          }
+        }
+        if (req.method === 'POST' && req.path === '/plugins/check') {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              hmrAvailable: true,
+              pluginManagerAvailable: true,
+              hotReloadSupported: true,
+              inFlightTurns: 0,
+              activeExternalAgents: 0,
+              bridgeSeamlessReload: true,
+              updatableCount: 1,
+              plugins: [],
+            },
+          }
+        }
+        return { ok: true, value: { ok: true } }
+      }),
+    }
+
+    configureBridgeTransport(rpc)
+
+    const slowAuth = fetchBridgeAuth(false)
+    await fetchBridgeAuth(true)
+    expect(getBridgeStoreSnapshotForTests().auth?.openPlatform.authenticated).toBe(true)
+
+    resolveStaleAuth()
+    await slowAuth
+    expect(getBridgeStoreSnapshotForTests().auth?.openPlatform.authenticated).toBe(true)
+
+    const slowUpdates = fetchBridgePluginUpdates({ check: false })
+    await fetchBridgePluginUpdates({ force: true })
+    expect(getBridgeStoreSnapshotForTests().pluginUpdates?.updatableCount).toBe(1)
+
+    resolveStaleUpdates()
+    await slowUpdates
+    expect(getBridgeStoreSnapshotForTests().pluginUpdates?.updatableCount).toBe(1)
   })
 })
