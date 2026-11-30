@@ -22,6 +22,7 @@ interface MutableStats {
   updated: number
   superseded: number
   archived: number
+  verified: number
 }
 
 export interface MemoryMutationTracker {
@@ -83,7 +84,7 @@ export class MemoryService {
   }
 
   beginMutationTracker(botId: string): MemoryMutationTracker {
-    const stats: MutableStats = { created: 0, updated: 0, superseded: 0, archived: 0 }
+    const stats: MutableStats = { created: 0, updated: 0, superseded: 0, archived: 0, verified: 0 }
     let set = this.trackersByBot.get(botId)
     if (!set) {
       set = new Set()
@@ -91,7 +92,13 @@ export class MemoryService {
     }
     set.add(stats)
     return {
-      snapshot: () => ({ ...stats }),
+      snapshot: () => ({
+        created: stats.created,
+        updated: stats.updated,
+        superseded: stats.superseded,
+        archived: stats.archived,
+        ...(stats.verified > 0 ? { verified: stats.verified } : {}),
+      }),
       totalMutations: () => stats.created + stats.updated + stats.superseded + stats.archived,
       dispose: () => {
         const cur = this.trackersByBot.get(botId)
@@ -186,6 +193,45 @@ export class MemoryService {
   }
 
   /**
+   * Refreshes `lastVerifiedAtMs` for active entries confirmed accurate against code/reality
+   * without mutating content or inflating `updated` counts.
+   */
+  verify(
+    ids: readonly string[],
+    options: { readonly botId?: string } = {},
+    nowMs = Date.now(),
+  ): {
+    readonly verifiedIds: readonly string[]
+    readonly missingIds: readonly string[]
+    readonly verifiedAtMs: number
+  } {
+    const result = this.store.verifyMemoryEntries(ids, options, nowMs)
+    if (result.verifiedIds.length > 0) {
+      if (options.botId?.trim()) {
+        this.recordMutationCount(options.botId.trim(), 'verified', result.verifiedIds.length)
+      } else {
+        for (const bid of result.touchedBotIds) {
+          const countForBot =
+            result.touchedBotIds.length === 1
+              ? result.verifiedIds.length
+              : result.verifiedIds.filter(
+                  (id) => this.store.getMemoryEntry(id)?.botId === bid,
+                ).length
+          this.recordMutationCount(bid, 'verified', countForBot)
+        }
+      }
+      for (const bid of result.touchedBotIds) {
+        this.syncMirrorBestEffort(bid, nowMs)
+      }
+    }
+    return {
+      verifiedIds: result.verifiedIds,
+      missingIds: result.missingIds,
+      verifiedAtMs: nowMs,
+    }
+  }
+
+  /**
    * Builds Layer 1 progressive disclosure `<memory>` reminder for a new session:
    * - Surfaces a compact Title-Only index plus the atomic `MEMORY.md` file path.
    * - Expands top query-matched entries inline when `options.queryText` hits active memories.
@@ -228,10 +274,15 @@ export class MemoryService {
   }
 
   private recordMutation(botId: string, kind: keyof MutableStats): void {
+    this.recordMutationCount(botId, kind, 1)
+  }
+
+  private recordMutationCount(botId: string, kind: keyof MutableStats, delta: number): void {
+    if (delta <= 0) return
     const trackers = this.trackersByBot.get(botId)
     if (!trackers) return
     for (const t of trackers) {
-      t[kind] += 1
+      t[kind] += delta
     }
   }
 

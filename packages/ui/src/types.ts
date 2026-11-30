@@ -85,6 +85,7 @@ export interface BotDreamingConfig {
   maxRemindersPerRun?: number
   maxDurationMinutes?: number
   deepConsolidation?: boolean
+  memorySoftLimit?: number
   weeklyRuleReflection?: boolean
   model?: string
   reasoningEffort?: string
@@ -164,10 +165,18 @@ export interface BotExperimentalConfig {
   proactive: BotProactiveConfig
 }
 
+export interface DreamStageSession {
+  stage: 'ingest' | 'deep_consolidate' | 'proactive_audit'
+  label: string
+  sessionId: string
+  durationMs: number
+}
+
 export interface DreamProactiveStats {
   batchesRun: number
   backlogRemaining: number
   remindersCreated: number
+  remindersUpdated?: number
   worktreesCreated: number
   deepConsolidated: boolean
   openLoopsAudited: boolean
@@ -175,6 +184,7 @@ export interface DreamProactiveStats {
   rulesEvaluated?: number
   ruleSuggestionsCount?: number
   ruleReflectionSummary?: string
+  stageSessions?: DreamStageSession[]
 }
 
 export interface DreamRunState {
@@ -225,6 +235,7 @@ export interface MemoryMutationStats {
   updated: number
   superseded: number
   archived: number
+  verified?: number
 }
 
 export interface DreamSession {

@@ -78,6 +78,7 @@ export interface CreateReminderInput {
 }
 
 export interface UpdateReminderInput {
+  readonly sessionId?: string
   readonly title?: string
   readonly prompt?: string
   readonly reason?: string
@@ -175,6 +176,8 @@ export interface DreamingReminderBudgetTracker {
   bindSessionId(sessionId: string): void
   createdCount(): number
   createdItems(): readonly LarkReminderItem[]
+  updatedCount(): number
+  updatedItems(): readonly LarkReminderItem[]
   dispose(): void
 }
 
@@ -183,6 +186,7 @@ interface InternalDreamingReminderTracker {
   readonly maxPerRun: number
   readonly sessionIds: Set<string>
   readonly items: LarkReminderItem[]
+  readonly updatedMap: Map<string, LarkReminderItem>
 }
 
 const DREAMING_FALLBACK_QUIET_HOURS = {
@@ -232,6 +236,7 @@ export class ProactiveReminderService {
       maxPerRun: Math.max(0, Math.floor(options.maxPerRun)),
       sessionIds: new Set(),
       items: [],
+      updatedMap: new Map(),
     }
     const bindSessionId = (sid: string) => {
       const clean = sid.trim()
@@ -245,6 +250,8 @@ export class ProactiveReminderService {
       bindSessionId,
       createdCount: () => tracker.items.length,
       createdItems: () => [...tracker.items],
+      updatedCount: () => tracker.updatedMap.size,
+      updatedItems: () => [...tracker.updatedMap.values()],
       dispose: () => {
         for (const sid of tracker.sessionIds) {
           if (this.dreamingTrackersBySession.get(sid) === tracker) {
@@ -607,6 +614,13 @@ export class ProactiveReminderService {
       ...(nextStatus === 'scheduled' ? { resolution: undefined, archivedAtMs: undefined } : {}),
       updatedAtMs: nowMs,
     })
+    const callerSessionId = patch.sessionId?.trim()
+    if (callerSessionId) {
+      const tracker = this.dreamingTrackersBySession.get(callerSessionId)
+      if (tracker && tracker.botId === existing.origin.botId) {
+        tracker.updatedMap.set(updated.id, updated)
+      }
+    }
     this.rearmNextDueTimer()
     return updated
   }

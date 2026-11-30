@@ -4,9 +4,15 @@ import {
   MEMORY_SCOPE_LABELS,
   MEMORY_TYPE_LABELS,
   type LarkMemoryEntry,
+  type LarkMemoryType,
 } from './memory.js'
 import { composeSystemReminder } from './router.js'
-import { expandWorkingDir, type BotDreamingConfig, type BotProactiveConfig } from './types.js'
+import {
+  DEFAULT_DREAMING_MEMORY_SOFT_LIMIT,
+  expandWorkingDir,
+  type BotDreamingConfig,
+  type BotProactiveConfig,
+} from './types.js'
 
 function escapeXmlAttr(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -20,10 +26,19 @@ function unescapeXmlAttr(value: string): string {
     .replace(/&amp;/g, '&')
 }
 
+export const LarkDreamStageSessionSchema = z.object({
+  stage: z.enum(['ingest', 'deep_consolidate', 'proactive_audit']),
+  label: z.string(),
+  sessionId: z.string(),
+  durationMs: z.number().int().nonnegative(),
+})
+export type LarkDreamStageSession = z.infer<typeof LarkDreamStageSessionSchema>
+
 export const LarkDreamProactiveStatsSchema = z.object({
   batchesRun: z.number().int().nonnegative().default(1),
   backlogRemaining: z.number().int().nonnegative().default(0),
   remindersCreated: z.number().int().nonnegative().default(0),
+  remindersUpdated: z.number().int().nonnegative().optional(),
   worktreesCreated: z.number().int().nonnegative().default(0),
   deepConsolidated: z.boolean().default(false),
   openLoopsAudited: z.boolean().default(false),
@@ -31,6 +46,7 @@ export const LarkDreamProactiveStatsSchema = z.object({
   rulesEvaluated: z.number().int().nonnegative().optional(),
   ruleSuggestionsCount: z.number().int().nonnegative().optional(),
   ruleReflectionSummary: z.string().optional(),
+  stageSessions: z.array(LarkDreamStageSessionSchema).optional(),
 })
 export type LarkDreamProactiveStats = z.infer<typeof LarkDreamProactiveStatsSchema>
 
@@ -174,57 +190,408 @@ export function truncateSessionTranscriptHeadTail(
   return [...headLines, marker, ...tailLines].join('\n')
 }
 
+export interface RepoRemoteCommitSummary {
+  readonly hash: string
+  readonly dateIso: string
+  readonly subject: string
+}
+
+export interface RepoRemoteDiffSnapshot {
+  readonly repoDir: string
+  readonly repoName: string
+  readonly remoteRef: string
+  readonly localHead: string
+  readonly remoteHead: string
+  readonly behindCount: number
+  readonly fetchStatus: 'ok' | 'offline_fallback'
+  readonly commits: readonly RepoRemoteCommitSummary[]
+  readonly changedFiles: readonly string[]
+}
+
+export interface MemoryRepoImpactMatch {
+  readonly entry: LarkMemoryEntry
+  readonly repo: RepoRemoteDiffSnapshot
+  readonly matchedFiles: readonly string[]
+}
+
+export interface SimilarMemoryPair {
+  readonly a: LarkMemoryEntry
+  readonly b: LarkMemoryEntry
+  readonly score: number
+  readonly sharedTerms: readonly string[]
+}
+
+const MEMORY_FILE_REF_RE =
+  /(?:^|[\s`('"[（【])(?:\.\/)?([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.(?:go|ts|tsx|mts|cts|js|mjs|cjs|jsx|py|rs|java|kt|rb|sh|sql|json|toml|ya?ml|md|proto|thrift|idl))(?::\d+(?:[-–]\d+)?)?/g
+
+const GENERIC_FILE_BASENAMES = new Set([
+  'index.ts',
+  'index.js',
+  'index.tsx',
+  'main.go',
+  'main.ts',
+  'main.py',
+  'readme.md',
+  'agents.md',
+  'package.json',
+  'tsconfig.json',
+  'go.mod',
+  'go.sum',
+  'config.json',
+  'config.toml',
+  'types.ts',
+  'utils.ts',
+  'router.ts',
+  'store.ts',
+  'spec.md',
+])
+
+const AUDIT_LEXICAL_STOP_WORDS = new Set([
+  '的',
+  '了',
+  '和',
+  '与',
+  '在',
+  '为',
+  '是',
+  '不',
+  '有',
+  '及',
+  '或',
+  '按',
+  '对',
+  '将',
+  '由',
+  '至',
+  '已',
+  '须',
+  '需',
+  '应',
+  '可',
+  '仅',
+  '若',
+  '时',
+  '中',
+  '内',
+  '后',
+  '前',
+  '无',
+  '非',
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'that',
+  'this',
+  'all',
+  'use',
+  'non',
+  'via',
+  'true',
+  'false',
+  'null',
+  'http',
+  'https',
+  'json',
+  'yaml',
+  'toml',
+])
+
+const AUDIT_TYPE_PRIORITY: Readonly<Record<LarkMemoryType, number>> = {
+  feedback: 0,
+  user: 1,
+  project: 2,
+  reference: 3,
+}
+
+/**
+ * Extracts explicit repository-relative code/config file references cited inside a memory
+ * entry so Auto-Dream Stage 2 can intersect them deterministically against remote git diffs.
+ */
+export function extractMemoryFileRefs(
+  entry: Pick<LarkMemoryEntry, 'title' | 'content'>,
+): string[] {
+  const haystack = `${entry.title}\n${entry.content}`
+  const seen = new Set<string>()
+  const refs: string[] = []
+  for (const match of haystack.matchAll(MEMORY_FILE_REF_RE)) {
+    const raw = (match[1] ?? '').trim().replace(/^\/+/, '').replace(/\\/g, '/')
+    if (!raw || raw.startsWith('http://') || raw.startsWith('https://')) continue
+    const key = raw.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    refs.push(raw)
+  }
+  return refs
+}
+
+function filePathsOverlap(refPath: string, changedFile: string, repoName: string): boolean {
+  const refLower = refPath.toLowerCase().replace(/^\/+/, '')
+  const changedLower = changedFile.toLowerCase().replace(/^\/+/, '')
+  const repoPrefix = `${repoName.toLowerCase()}/`
+  const strippedRef = refLower.startsWith(repoPrefix) ? refLower.slice(repoPrefix.length) : refLower
+
+  if (
+    changedLower === strippedRef ||
+    changedLower === refLower ||
+    changedLower.endsWith(`/${strippedRef}`) ||
+    strippedRef.endsWith(`/${changedLower}`)
+  ) {
+    return true
+  }
+
+  const refBase = strippedRef.split('/').pop() ?? ''
+  const changedBase = changedLower.split('/').pop() ?? ''
+  if (
+    refBase &&
+    refBase === changedBase &&
+    !GENERIC_FILE_BASENAMES.has(refBase) &&
+    refBase.length >= 8
+  ) {
+    // Require matching parent segment when both have directory depth to reduce false matches.
+    const refParts = strippedRef.split('/')
+    const changedParts = changedLower.split('/')
+    const refParent = refParts.length >= 2 ? refParts[refParts.length - 2] : ''
+    const changedParent = changedParts.length >= 2 ? changedParts[changedParts.length - 2] : ''
+    if (!refParent || !changedParent || refParent === changedParent) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Deterministically intersects active memories with remote repository changed files,
+ * returning high-priority verification targets for Stage 2 Deep Sleep.
+ */
+export function matchMemoriesToRepoDiffs(
+  entries: readonly LarkMemoryEntry[],
+  repoDiffs: readonly RepoRemoteDiffSnapshot[],
+): MemoryRepoImpactMatch[] {
+  const active = entries.filter((e) => e.status === 'active')
+  if (active.length === 0 || repoDiffs.length === 0) return []
+
+  const matches: MemoryRepoImpactMatch[] = []
+  for (const entry of active) {
+    const refs = extractMemoryFileRefs(entry)
+    if (refs.length === 0) continue
+    const normalizedScopeDir =
+      entry.scope === 'workspace' ? (expandWorkingDir(entry.scopeId) || entry.scopeId).replace(/\/+$/, '') : ''
+
+    for (const repo of repoDiffs) {
+      if (repo.changedFiles.length === 0) continue
+      const repoDirClean = (expandWorkingDir(repo.repoDir) || repo.repoDir).replace(/\/+$/, '')
+      const repoMentioned =
+        (normalizedScopeDir && (normalizedScopeDir === repoDirClean || repoDirClean.startsWith(`${normalizedScopeDir}/`))) ||
+        `${entry.title} ${entry.content} ${entry.tags.join(' ')}`
+          .toLowerCase()
+          .includes(repo.repoName.toLowerCase())
+
+      const matchedFiles: string[] = []
+      for (const changed of repo.changedFiles) {
+        const hit = refs.some((ref) => filePathsOverlap(ref, changed, repo.repoName))
+        if (hit && (repoMentioned || changed.includes('/'))) {
+          matchedFiles.push(changed)
+          if (matchedFiles.length >= 5) break
+        }
+      }
+      if (matchedFiles.length > 0) {
+        matches.push({ entry, repo, matchedFiles })
+      }
+    }
+  }
+  return matches
+}
+
+function extractAuditLexicalTerms(
+  entry: Pick<LarkMemoryEntry, 'title' | 'content' | 'tags'>,
+): Map<string, number> {
+  const titleText = entry.title.toLowerCase()
+  const bodyText = entry.content.toLowerCase()
+  const terms = new Map<string, number>()
+  const add = (token: string, weight: number) => {
+    if (token.length < 2 || AUDIT_LEXICAL_STOP_WORDS.has(token)) return
+    terms.set(token, (terms.get(token) ?? 0) + weight)
+  }
+
+  for (const latin of titleText.match(/[a-z][a-z0-9_-]{2,}/g) ?? []) add(latin, 2.5)
+  for (const latin of bodyText.match(/[a-z][a-z0-9_-]{2,}/g) ?? []) add(latin, 1.2)
+  for (const run of titleText.match(/[\u4e00-\u9fff]{2,}/g) ?? []) {
+    for (let i = 0; i < run.length - 1; i += 1) add(run.slice(i, i + 2), 1.8)
+  }
+  for (const run of bodyText.match(/[\u4e00-\u9fff]{2,}/g) ?? []) {
+    for (let i = 0; i < run.length - 1; i += 1) add(run.slice(i, i + 2), 0.8)
+  }
+  for (const rawTag of entry.tags) {
+    const tag = rawTag.trim().toLowerCase()
+    if (tag.length >= 2) add(`#${tag}`, 2.0)
+  }
+  return terms
+}
+
+/**
+ * Computes zero-LLM TF-IDF cosine similarity across active memories to surface
+ * real near-duplicate / overlapping pairs for Stage 2 consolidation.
+ */
+export function findSimilarMemoryPairs(
+  entries: readonly LarkMemoryEntry[],
+  options: { readonly limit?: number; readonly minScore?: number } = {},
+): SimilarMemoryPair[] {
+  const active = entries.filter((e) => e.status === 'active')
+  if (active.length < 2) return []
+
+  const limit = Math.max(1, options.limit ?? 10)
+  const minScore = options.minScore ?? 0.22
+  const rawTerms = active.map(extractAuditLexicalTerms)
+  const df = new Map<string, number>()
+  for (const tm of rawTerms) {
+    for (const term of tm.keys()) {
+      df.set(term, (df.get(term) ?? 0) + 1)
+    }
+  }
+
+  const maxDf = Math.max(4, Math.floor(active.length * 0.5))
+  const vectors = rawTerms.map((tm) => {
+    const vec = new Map<string, number>()
+    let normSq = 0
+    for (const [term, tf] of tm.entries()) {
+      const docFreq = df.get(term) ?? 1
+      if (docFreq < 2 || docFreq > maxDf) continue
+      const weight = tf * (Math.log((active.length + 1) / (docFreq + 0.5)) + 0.3)
+      vec.set(term, weight)
+      normSq += weight * weight
+    }
+    return { vec, norm: Math.sqrt(normSq) || 1 }
+  })
+
+  const pairs: SimilarMemoryPair[] = []
+  for (let i = 0; i < active.length; i += 1) {
+    const va = vectors[i]!
+    if (va.vec.size === 0) continue
+    for (let j = i + 1; j < active.length; j += 1) {
+      const vb = vectors[j]!
+      if (vb.vec.size === 0) continue
+      let dot = 0
+      const shared: Array<[string, number]> = []
+      const [smaller, larger] = va.vec.size <= vb.vec.size ? [va.vec, vb.vec] : [vb.vec, va.vec]
+      for (const [term, w1] of smaller.entries()) {
+        const w2 = larger.get(term)
+        if (w2 === undefined) continue
+        const contrib = w1 * w2
+        dot += contrib
+        shared.push([term, contrib])
+      }
+      if (dot <= 0) continue
+      const cos = dot / (va.norm * vb.norm)
+      if (cos < minScore) continue
+      shared.sort((x, y) => y[1] - x[1])
+      pairs.push({
+        a: active[i]!,
+        b: active[j]!,
+        score: Math.round(cos * 100) / 100,
+        sharedTerms: shared.slice(0, 5).map(([t]) => t),
+      })
+    }
+  }
+
+  pairs.sort((x, y) => y.score - x.score)
+  return pairs.slice(0, limit)
+}
+
 export interface MemoryAuditReportInput {
   readonly botId: string
   readonly botName: string
   readonly entries: readonly LarkMemoryEntry[]
   readonly nowMs: number
+  /** Threshold (days) for zero-recall prune candidates (default: 21). */
   readonly coldDaysThreshold?: number
+  /** Threshold (days) for zero-recall early warning (default: 7). */
+  readonly coldWarningDaysThreshold?: number
+  /** Threshold (days) for periodic codebase verification (default: 7). */
   readonly staleProjectDaysThreshold?: number
+  /** Soft cap on active memories per bot (default: 100). */
+  readonly memorySoftLimit?: number
+  /** Pre-collected read-only remote git diff snapshots for referenced repos. */
+  readonly repoDiffs?: readonly RepoRemoteDiffSnapshot[]
+  /** Number of top Layer 1 prime slots to preview (default: 15). */
+  readonly layer1PreviewLimit?: number
 }
 
 /**
  * Deterministically builds a zero-LLM memory health & consolidation audit report
- * highlighting stale entries, zero-recall cold candidates, and overlapping tag clusters.
+ * highlighting remote codebase changes, stale entries, tiered cold candidates,
+ * TF-IDF near-duplicate pairs, capacity soft-cap status, and Layer 1 top-15 slots.
  */
 export function renderMemoryAuditReport(input: MemoryAuditReportInput): string {
-  const coldDays = input.coldDaysThreshold ?? 30
-  const staleProjectDays = input.staleProjectDaysThreshold ?? 14
+  const coldPruneDays = input.coldDaysThreshold ?? 21
+  const coldWarnDays = Math.min(coldPruneDays, input.coldWarningDaysThreshold ?? 7)
+  const staleProjectDays = input.staleProjectDaysThreshold ?? 7
+  const softLimit = Math.max(1, input.memorySoftLimit ?? DEFAULT_DREAMING_MEMORY_SOFT_LIMIT)
+  const layer1Limit = Math.max(1, input.layer1PreviewLimit ?? 15)
   const dayMs = 24 * 60 * 60_000
   const active = input.entries.filter((e) => e.status === 'active')
   const dateStr = formatMemoryDateIso(input.nowMs)
+  const repoDiffs = input.repoDiffs ?? []
+  const impactMatches = matchMemoriesToRepoDiffs(active, repoDiffs)
+  const impactedByEntryId = new Map<string, MemoryRepoImpactMatch[]>()
+  for (const m of impactMatches) {
+    const list = impactedByEntryId.get(m.entry.id) ?? []
+    list.push(m)
+    impactedByEntryId.set(m.entry.id, list)
+  }
 
-  const coldCandidates: Array<{ entry: LarkMemoryEntry; daysSinceVerified: number }> = []
-  const staleVerifyCandidates: Array<{ entry: LarkMemoryEntry; daysSinceVerified: number }> = []
+  const coldPruneCandidates: Array<{ entry: LarkMemoryEntry; daysSinceVerified: number }> = []
+  const coldWarnCandidates: Array<{ entry: LarkMemoryEntry; daysSinceVerified: number }> = []
+  const allUnpinnedZeroRecall: Array<{ entry: LarkMemoryEntry; daysSinceVerified: number }> = []
+  const staleVerifyCandidates: Array<{
+    entry: LarkMemoryEntry
+    daysSinceVerified: number
+    impactedFiles: readonly string[]
+  }> = []
 
   for (const entry of active) {
     const daysSinceVerified = Math.max(0, Math.floor((input.nowMs - entry.lastVerifiedAtMs) / dayMs))
-    if (!entry.pinned && entry.recallCount === 0 && daysSinceVerified >= coldDays) {
-      coldCandidates.push({ entry, daysSinceVerified })
+    if (!entry.pinned && entry.recallCount === 0) {
+      allUnpinnedZeroRecall.push({ entry, daysSinceVerified })
+      if (daysSinceVerified >= coldPruneDays) {
+        coldPruneCandidates.push({ entry, daysSinceVerified })
+      } else if (daysSinceVerified >= coldWarnDays) {
+        coldWarnCandidates.push({ entry, daysSinceVerified })
+      }
     }
+    const hits = impactedByEntryId.get(entry.id) ?? []
+    const impactedFiles = Array.from(new Set(hits.flatMap((h) => h.matchedFiles)))
     if (
-      daysSinceVerified >= staleProjectDays &&
-      (entry.type === 'project' || entry.type === 'reference' || entry.type === 'feedback')
+      impactedFiles.length > 0 ||
+      (daysSinceVerified >= staleProjectDays &&
+        (entry.type === 'project' || entry.type === 'reference' || entry.type === 'feedback'))
     ) {
-      staleVerifyCandidates.push({ entry, daysSinceVerified })
+      staleVerifyCandidates.push({ entry, daysSinceVerified, impactedFiles })
     }
   }
 
-  coldCandidates.sort((a, b) => b.daysSinceVerified - a.daysSinceVerified)
-  staleVerifyCandidates.sort((a, b) => b.daysSinceVerified - a.daysSinceVerified)
+  coldPruneCandidates.sort((a, b) => b.daysSinceVerified - a.daysSinceVerified)
+  coldWarnCandidates.sort((a, b) => b.daysSinceVerified - a.daysSinceVerified)
+  allUnpinnedZeroRecall.sort((a, b) => b.daysSinceVerified - a.daysSinceVerified)
+  staleVerifyCandidates.sort((a, b) => {
+    const aImpacted = a.impactedFiles.length > 0 ? 1 : 0
+    const bImpacted = b.impactedFiles.length > 0 ? 1 : 0
+    if (aImpacted !== bImpacted) return bImpacted - aImpacted
+    return b.daysSinceVerified - a.daysSinceVerified
+  })
 
-  // Detect candidate duplicate/fragment clusters by shared normalized tags (zero LLM cost).
+  const similarPairs = findSimilarMemoryPairs(active, { limit: 10, minScore: 0.22 })
+
+  // Focused tag clusters (excluding overly broad mega-tags > 15 entries from drowning out real overlaps).
   const byTag = new Map<string, LarkMemoryEntry[]>()
   for (const entry of active) {
     for (const rawTag of entry.tags) {
       const key = rawTag.trim().toLowerCase()
       if (key.length < 2) continue
-      let list = byTag.get(key)
-      if (!list) {
-        list = []
-        byTag.set(key, list)
-      }
-      list.push(entry)
+      const list = byTag.get(key)
+      if (list) list.push(entry)
+      else byTag.set(key, [entry])
     }
   }
   const overlappingClusters = [...byTag.entries()]
@@ -232,49 +599,161 @@ export function renderMemoryAuditReport(input: MemoryAuditReportInput): string {
     .sort((a, b) => b[1].length - a[1].length)
     .slice(0, 8)
 
+  const overSoftLimit = Math.max(0, active.length - softLimit)
+  const capacityLine =
+    overSoftLimit > 0
+      ? `- ⚠️ 容量水位：**${active.length} / ${softLimit} 条（超出软上限 ${overSoftLimit} 条）** — 本阶段必须优先执行碎片合并与低价值条目归档，将总量压回上限以内！`
+      : `- 容量水位：${active.length} / ${softLimit} 条（置顶 ${active.filter((e) => e.pinned).length} 条 · 未置顶零召回 ${allUnpinnedZeroRecall.length} 条）`
+
   const lines: string[] = [
     `# Memory Health & Consolidation Audit (${dateStr})`,
     '',
     `- 智能体：${input.botName} (\`${input.botId}\`)`,
     `- 当前有效记忆：${active.length} 条（置顶 ${active.filter((e) => e.pinned).length} 条）`,
+    capacityLine,
     '',
-    '## 1. 待代码库/现状验真条目（距上次核验较久）',
+    '## 1. 远端代码库近期变更与受影响记忆（优先核验）',
   ]
 
-  if (staleVerifyCandidates.length === 0) {
-    lines.push('- 暂无超期未核验条目。')
+  if (repoDiffs.length === 0) {
+    lines.push('- 未检测到可巡检的 Git 仓库或无远端变更记录。')
   } else {
-    for (const { entry, daysSinceVerified } of staleVerifyCandidates.slice(0, 20)) {
+    for (const repo of repoDiffs) {
+      const statusParts: string[] = [`远端 \`${repo.remoteRef}\` (${repo.remoteHead})`]
+      if (repo.fetchStatus === 'offline_fallback') {
+        statusParts.push('⚠️ 远端 fetch 失败已回退本地引用')
+      }
+      if (repo.behindCount > 0) {
+        statusParts.push(
+          `⚠️ 本地 HEAD (${repo.localHead}) 落后远端 **${repo.behindCount}** 个提交，验真务必使用 \`git show ${repo.remoteRef}:<路径>\``,
+        )
+      } else {
+        statusParts.push(`本地已同步 (${repo.localHead})`)
+      }
+      lines.push(`- **${repo.repoName}**（\`${repo.repoDir}\`）：${statusParts.join(' · ')}`)
+      if (repo.commits.length === 0) {
+        lines.push('  - 近期无新增远端提交。')
+      } else {
+        for (const c of repo.commits.slice(0, 8)) {
+          lines.push(`  - \`${c.hash}\` (${c.dateIso}) ${c.subject}`)
+        }
+        if (repo.commits.length > 8) {
+          lines.push(`  - …其余 ${repo.commits.length - 8} 个提交省略（变更文件共 ${repo.changedFiles.length} 个）`)
+        }
+      }
+      const repoHits = impactMatches.filter((m) => m.repo.repoDir === repo.repoDir)
+      if (repoHits.length > 0) {
+        for (const hit of repoHits.slice(0, 10)) {
+          lines.push(
+            `  - 命中存量记忆：\`${hit.entry.id}\` **${hit.entry.title}**（变动文件：${hit.matchedFiles.map((f) => `\`${f}\``).join('、')}）`,
+          )
+        }
+      }
+    }
+  }
+
+  lines.push(
+    '',
+    `## 2. 待代码库/现状验真条目（命中远端变更或 ≥ ${staleProjectDays} 天未核验）`,
+  )
+  if (staleVerifyCandidates.length === 0) {
+    lines.push('- 暂无命中远端变更或超期未核验条目。')
+  } else {
+    for (const { entry, daysSinceVerified, impactedFiles } of staleVerifyCandidates.slice(0, 25)) {
       const scopeLabel =
         entry.scope === 'bot' ? '全局' : `${MEMORY_SCOPE_LABELS[entry.scope]}:${entry.scopeId}`
+      const impactTag =
+        impactedFiles.length > 0
+          ? ` · ⚠️ 远端改动命中 ${impactedFiles.slice(0, 2).join(', ')}`
+          : ''
       lines.push(
-        `- \`${entry.id}\` [${MEMORY_TYPE_LABELS[entry.type]} · ${scopeLabel}] **${entry.title}**（${daysSinceVerified} 天未核验，累计召回 ${entry.recallCount} 次）`,
+        `- \`${entry.id}\` [${MEMORY_TYPE_LABELS[entry.type]} · ${scopeLabel}] **${entry.title}**（${daysSinceVerified} 天未核验，累计召回 ${entry.recallCount} 次${impactTag}）`,
       )
     }
   }
 
-  lines.push('', `## 2. 冷记忆治理候选（未置顶、累计 0 次召回且 ≥ ${coldDays} 天未核验）`)
-  if (coldCandidates.length === 0) {
-    lines.push('- 暂无长期零召回冷记忆。')
-  } else {
-    for (const { entry, daysSinceVerified } of coldCandidates.slice(0, 15)) {
+  lines.push(
+    '',
+    `## 3. 冷记忆治理候选（${coldWarnDays} 天零召回预警 / ${coldPruneDays} 天淘汰候选）`,
+  )
+  if (coldPruneCandidates.length > 0) {
+    lines.push(`### 淘汰/归档候选（未置顶、0 召回且 ≥ ${coldPruneDays} 天未核验）`)
+    for (const { entry, daysSinceVerified } of coldPruneCandidates.slice(0, 15)) {
       const tagsText = entry.tags.length > 0 ? ` · 标签: ${entry.tags.join(', ')}` : ' · 无标签'
       lines.push(
         `- \`${entry.id}\` [${entry.type}] **${entry.title}**（${daysSinceVerified} 天未核验${tagsText}）`,
       )
     }
   }
+  if (coldWarnCandidates.length > 0) {
+    lines.push(`### 零召回预警（未置顶、0 召回且 ${coldWarnDays}~${coldPruneDays - 1} 天）`)
+    for (const { entry, daysSinceVerified } of coldWarnCandidates.slice(0, 12)) {
+      const tagsText = entry.tags.length > 0 ? ` · 标签: ${entry.tags.join(', ')}` : ' · 无标签'
+      lines.push(
+        `- \`${entry.id}\` [${entry.type}] **${entry.title}**（${daysSinceVerified} 天未核验${tagsText}）`,
+      )
+    }
+  }
+  if (coldPruneCandidates.length === 0 && coldWarnCandidates.length === 0) {
+    if (allUnpinnedZeroRecall.length > 0) {
+      lines.push(
+        `- 暂无 ≥ ${coldWarnDays} 天零召回条目；当前共有 **${allUnpinnedZeroRecall.length}** 条未置顶新记忆累计 0 召回，抽查最早期条目确认是否含一次性现场快照或需优化触发标题/标签：`,
+      )
+      for (const { entry, daysSinceVerified } of allUnpinnedZeroRecall.slice(0, 8)) {
+        const tagsText = entry.tags.length > 0 ? ` · 标签: ${entry.tags.join(', ')}` : ' · 无标签'
+        lines.push(
+          `  - \`${entry.id}\` [${entry.type}] **${entry.title}**（${daysSinceVerified} 天前核验${tagsText}）`,
+        )
+      }
+    } else {
+      lines.push('- 暂无长期零召回冷记忆。')
+    }
+  }
 
-  lines.push('', '## 3. 高重叠标签簇（可检查是否存在碎片重复可合并）')
-  if (overlappingClusters.length === 0) {
-    lines.push('- 暂无显著碎片聚集簇。')
+  lines.push('', '## 4. 主题高相似疑似重复对（TF-IDF Top-10）与高重叠标签簇')
+  if (similarPairs.length === 0) {
+    lines.push('- 暂未检出高相似度疑似重复记忆对。')
   } else {
+    for (const pair of similarPairs) {
+      const termsStr = pair.sharedTerms.length > 0 ? ` · 共词: ${pair.sharedTerms.join(', ')}` : ''
+      lines.push(
+        `- 相似度 **${pair.score.toFixed(2)}**${termsStr}：\`${pair.a.id}\` ${pair.a.title} ↔ \`${pair.b.id}\` ${pair.b.title}`,
+      )
+    }
+  }
+  if (overlappingClusters.length > 0) {
+    lines.push('', '### 高频标签分布')
     for (const [tag, list] of overlappingClusters) {
-      const items = list
-        .slice(0, 6)
-        .map((e) => `\`${e.id}\` ${e.title}`)
-        .join(' / ')
-      lines.push(`- \`#${tag}\`（${list.length} 条）：${items}`)
+      const shown = list.slice(0, 8)
+      const items = shown.map((e) => `\`${e.id}\` ${e.title}`).join(' / ')
+      const more = list.length > shown.length ? ` …（另 ${list.length - shown.length} 条）` : ''
+      lines.push(`- \`#${tag}\`（${list.length} 条）：${items}${more}`)
+    }
+  }
+
+  const rankedForLayer1 = [...active].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+    const typeDiff = AUDIT_TYPE_PRIORITY[a.type] - AUDIT_TYPE_PRIORITY[b.type]
+    if (typeDiff !== 0) return typeDiff
+    const specA = a.scope === 'bot' ? 1 : 0
+    const specB = b.scope === 'bot' ? 1 : 0
+    if (specA !== specB) return specA - specB
+    if (b.lastVerifiedAtMs !== a.lastVerifiedAtMs) return b.lastVerifiedAtMs - a.lastVerifiedAtMs
+    return b.updatedAtMs - a.updatedAtMs
+  })
+
+  lines.push('', `## 5. 首轮注入黄金位（Layer 1 前 ${layer1Limit} 坑位）预览`)
+  if (rankedForLayer1.length === 0) {
+    lines.push('- 当前无有效记忆。')
+  } else {
+    for (let idx = 0; idx < Math.min(layer1Limit, rankedForLayer1.length); idx += 1) {
+      const entry = rankedForLayer1[idx]!
+      const pinMark = entry.pinned ? '[置顶]' : ''
+      const scopeLabel =
+        entry.scope === 'bot' ? '全局' : `${MEMORY_SCOPE_LABELS[entry.scope]}:${entry.scopeId}`
+      lines.push(
+        `${idx + 1}. \`${entry.id}\`${pinMark} [${entry.type} · ${scopeLabel} · 召回 ${entry.recallCount}] **${entry.title}**`,
+      )
     }
   }
 
@@ -620,16 +1099,22 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
   const orientationLines = [
     '### Phase 1 · 摸底现有记忆（Orientation）',
     ...(input.memoryMarkdownPath
-      ? [`- 读取当前 Memory 只读镜像：\`${input.memoryMarkdownPath}\`（当前有效 ${input.activeMemoryCount ?? 0} 条）。`]
+      ? [
+          `- 先读取精简索引镜像 \`${input.memoryMarkdownPath}\`（当前有效 ${input.activeMemoryCount ?? 0} 条，单行展示全部标题、ID、作用域与钩子），无需整库导出全量 JSON。`,
+        ]
       : []),
-    `- 按需运行 \`workmate memory list --bot ${input.botId} --status active\` 查看完整有效条目与 ID，避免重复写入。`,
+    `- 仅在发现与本批增量可能冲突或需合并的特定条目时，按需调用 \`workmate memory get <id>\` 或 \`workmate memory search "<关键词>" --bot ${input.botId}\` 查单条全文。`,
   ]
 
   const gatherLines = [
     `### Phase 2 · 采信增量信号（Gather Signal）${batchSuffix}`,
     `- 读取 ${input.sessionCount} 个有效增量会话摘要：\`${input.transcriptDigestPath}\`（已保留首尾对话、发言人 \`open_id\`、话题 \`thread_reply_to\` 与中断状态）。`,
-    inspectDirLine,
-    '- 严禁抄录代码仓文档（如 `README.md` / `AGENTS.md`）或源码中已清晰存在的静态事实；仅关注跨会话复用的隐性认知、纠偏、决策依据、反复踩坑排障套路（SOP）与外部指针。',
+    ...(input.stagedMode
+      ? [
+          `- **边界约束（浅睡增量）**：仅针对本批会话**直接提及**的代码改动、配置或结论做定向只读核对（${normalizeActiveDirs(input.workingDir, input.activeWorkingDirs).map((d) => `\`${d}\``).join('、')}）；**不要**在本阶段做全库代码扫荡、跨条目重组或冷记忆清理（这些交由独立干净会话的阶段二深度睡眠专门完成）。`,
+        ]
+      : [inspectDirLine]),
+    '- 严禁抄录代码仓文档（如 `README.md` / `AGENTS.md`）或源码中已清晰存在的静态事实；也**严禁把仅属于某次故障当刻的瞬时现场数字（如某分钟副本/Pending 数）原样当长期记忆写入**——仅提炼跨会话可复用的隐性认知、纠偏、决策依据、排障规律与外部指针。',
   ]
 
   const consolidateLines = [
@@ -705,6 +1190,7 @@ export interface DreamDeepConsolidationPromptInput {
   readonly memoryAuditPath?: string
   readonly stage1NotesPath?: string
   readonly activeMemoryCount: number
+  readonly memorySoftLimit?: number
   readonly listenerRuleReportPath?: string
   readonly listenerRulesEvaluated?: number
   readonly listenerRuleDiagnosesCount?: number
@@ -713,34 +1199,41 @@ export interface DreamDeepConsolidationPromptInput {
 
 /**
  * Stage 2 (Deep Sleep / Memory Rethink & Weekly Rule Reflection):
- * Full-library codebase verification, cold-memory curation, duplicate/fragment merging,
- * cross-session procedural SOP synthesis, and (on weekly cadence) listener-rule effectiveness reflection.
+ * Runs in an isolated clean session for remote-diff codebase verification, capacity-aware
+ * consolidation & pruning, cold-memory curation, Layer 1 top-slot review, procedural SOP
+ * synthesis, and (on weekly cadence) listener-rule effectiveness reflection.
  */
 export function composeDreamDeepConsolidationPrompt(
   input: DreamDeepConsolidationPromptInput,
 ): string {
-  const inspectDirLine = buildInspectDirLine(input.workingDir, input.activeWorkingDirs)
   const hasMemoryAudit = Boolean(input.memoryAuditPath && input.activeMemoryCount > 0)
   const hasRuleReflection = Boolean(input.listenerRuleReportPath)
+  const softLimit = Math.max(
+    1,
+    input.memorySoftLimit ?? input.config.memorySoftLimit ?? DEFAULT_DREAMING_MEMORY_SOFT_LIMIT,
+  )
+  const overSoftLimit = Math.max(0, input.activeMemoryCount - softLimit)
 
   const headerDesc =
     hasMemoryAudit && hasRuleReflection
-      ? '执行离线 **Auto-Dream 阶段二：深度睡眠（全库代码验真、跨会话 SOP 提炼、记忆代谢与周度监听规则效果反思）**：'
+      ? '执行离线 **Auto-Dream 阶段二：深度睡眠（独立会话 · 远端代码验真、容量压缩代谢、跨会话 SOP 提炼与周度监听规则效果反思）**：'
       : hasRuleReflection
         ? '执行离线 **Auto-Dream 阶段二：周度主动监听规则效果反思与调优建议**：'
-        : '执行离线 **Auto-Dream 阶段二：深度睡眠（全库代码验真、跨会话 SOP 提炼与记忆代谢）**：'
+        : '执行离线 **Auto-Dream 阶段二：深度睡眠（独立会话 · 远端代码验真、容量压缩代谢与跨会话 SOP 提炼）**：'
 
   const sections: string[] = [
     `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" date="${escapeXmlAttr(input.currentDateIso)}" stage="deep_consolidate"${hasRuleReflection ? ' weekly_rule_reflection="true"' : ''}>`,
     headerDesc,
     '',
-    '### 1. 读取体检报告与运行快照',
+    '### 1. 读取索引、确定性体检报告与阶段一摘要',
     ...(input.memoryMarkdownPath && hasMemoryAudit
-      ? [`- 读取当前 Memory 镜像：\`${input.memoryMarkdownPath}\`（有效 ${input.activeMemoryCount} 条）。`]
+      ? [
+          `- 读取精简记忆索引：\`${input.memoryMarkdownPath}\`（当前有效 **${input.activeMemoryCount} / ${softLimit}** 条；需查单条完整正文时按需 \`workmate memory get <id>\`）。`,
+        ]
       : []),
     ...(input.memoryAuditPath && hasMemoryAudit
       ? [
-          `- 读取记忆健康体检报告：\`${input.memoryAuditPath}\`（已标出久未核验条目、长期零召回冷记忆与标签高重叠簇）。`,
+          `- 读取记忆健康体检报告：\`${input.memoryAuditPath}\`（已由系统预生成：远端代码库近期变更与命中条目、≥7天待验真列表、分层冷记忆候选、TF-IDF Top-10 高相似记忆对及首轮 Layer 1 前 15 黄金位预览）。`,
         ]
       : []),
     ...(input.listenerRuleReportPath
@@ -755,19 +1248,27 @@ export function composeDreamDeepConsolidationPrompt(
 
   let nextStep = 2
   if (hasMemoryAudit) {
+    const capacityDirective =
+      overSoftLimit > 0
+        ? `- **⚠️ 容量超限强压缩（当前 ${input.activeMemoryCount} / ${softLimit} 条，超额 ${overSoftLimit} 条）**：本阶段必须优先做减法——合并同域相似条目、归档过期或低价值一次性条目，力争将有效记忆压回软上限以内，严禁无节制净增。`
+        : `- **容量水位与克制写入（当前 ${input.activeMemoryCount} / ${softLimit} 条）**：深度睡眠以「验真、去重、提纯、减法」为核心，除确有跨会话高频复用的新程序性 SOP 外，尽量避免净增条目。`
+
     sections.push(
       '',
-      `### ${nextStep}. 代码库真值验真（防 Memory Rot）`,
-      inspectDirLine,
-      '- 对体检报告中涉及文件路径、配置项、接口行为或架构结论的存量记忆逐项核对真实代码与近期 `git log`：',
+      `### ${nextStep}. 远端代码库真值验真（防 Memory Rot，严禁拿过期本地分支下结论）`,
+      '- 优先核验 `memory-audit.md` 第 1 节「远端代码库近期变更与受影响记忆」与第 2 节「待验真条目」：',
+      '  - **远端真值优先**：当体检报告提示某仓库本地 `HEAD` 落后远端默认分支时，**严禁**只读本地旧文件下结论，必须使用只读命令对照远端版本核查（如 `git -C <repo> show <remoteRef>:<文件路径>` 或 `git -C <repo> diff HEAD..<remoteRef> -- <路径>`）；',
+      '  - **双向核对**：既核对记忆中引用的文件路径、函数/配置行为是否仍然成立，也对照近期远端 commit 列表反查是否有新重构、替代实现或默认值变化推翻了存量 `project` / `reference` / `feedback` 记忆；',
       input.config.cleanupAndCorrect
-        ? `  - 已被最新代码推翻或过时：立即用 \`workmate memory supersede <oldId> --bot ${input.botId} --reason "<代码事实依据>" ...\` 双时态替换，或对彻底失效条目用 \`workmate memory forget <oldId> --bot ${input.botId} --reason "<原因>"\` 归档。`
-        : '  - 发现事实明显失效或冲突时，谨慎合并重复条目或补充纠偏说明。',
-      '- 若某条记忆已核验仍然准确，无需重复写入（避免无意义刷写）。',
+        ? `  - 已被最新代码或现状推翻：立即用 \`workmate memory supersede <oldId> --bot ${input.botId} --reason "<远端commit或代码事实依据>" ...\` 双时态替换，或对彻底失效条目用 \`workmate memory forget <oldId> --bot ${input.botId} --reason "<原因>"\` 归档；`
+        : '  - 发现事实明显失效或冲突时，谨慎合并重复条目或补充纠偏说明；',
+      `  - **确认仍然准确 → 刷新核验时间戳**：对经代码或现状实查确认无误的条目，批量调用 \`workmate memory verify <id1> <id2> ... --bot ${input.botId}\` 仅刷新核验时间（不改正文、不刷无意义更新），避免后续反复误报过期。`,
       '',
-      `### ${nextStep + 1}. 碎片合并、冷记忆治理与程序性 SOP 提炼`,
-      '- **碎片合并**：检查高重叠标签簇，将同一主题的零散多条记忆整合为一条高密度、结构清晰的权威记忆，旧条目以 `supersede` 退场。',
-      '- **冷记忆治理**：审视长期 0 次召回的冷条目——若确实过时则 `forget` 归档；若仍有长期价值但标题/标签太泛导致白天检索命中不了，调用 `workmate memory upsert` 重写自包含触发标题并补齐精准 `--tags`（中英文核心关键词）。',
+      `### ${nextStep + 1}. 容量压缩瘦身、相似对合并、冷记忆与首轮黄金位治理`,
+      capacityDirective,
+      '- **高相似对合并与去瞬时快照**：逐对审视 `memory-audit.md` 第 4 节 TF-IDF Top-10 高相似记忆对，将同一主题的零散多条碎片整合为一条结构清晰的权威记忆（旧条目以 `supersede` 退场）；同时剥离记忆正文中仅属于某次故障当刻的瞬时快照数字（如单次偶发时间戳或瞬时副本数），只保留长期稳定规律、阈值红线与排查步骤。',
+      '- **冷记忆分层治理**：审视第 3 节淘汰候选（≥21天零召回）与零召回预警条目——确已过时或属一次性事件则 `forget` 归档；若仍有长期价值但标题/标签太泛导致白天检索命中不了，调用 `workmate memory upsert` 重写自包含触发标题并补齐精准中英文 `--tags`。',
+      '- **首轮黄金位（Layer 1 前 15）审计**：检查第 5 节前 15 坑位排位，若发现低频或过期条目占据置顶/高优位置，及时降级、合并或归档，把黄金位留给高频铁律与核心 SOP。',
       '- **程序性 SOP 沉淀**：若多轮会话反复出现同类排障套路、发布检查清单或高频踩坑处置流程，提炼成结构化 SOP（`--type feedback --tags "sop,<领域>"`，写明“触发症状 → 核查步骤 → 根治原则”）。',
     )
     nextStep += 2
@@ -792,20 +1293,20 @@ export function composeDreamDeepConsolidationPrompt(
     '',
     '### 输出要求',
     hasMemoryAudit && hasRuleReflection
-      ? '- 用 4~7 行简体中文分别汇报：（1）深度验真、冷记忆与 SOP 沉淀结果；（2）以 `规则反思：` 开头给出 1~3 条带具体规则名与数据依据的周度调优建议（若全部健康则写 `规则反思：本周监听规则整体健康，暂无需调整。`）。'
+      ? '- 用 4~7 行简体中文分别汇报：（1）远端代码验真（含 `verify` 刷新条数）、相似对合并/归档与 SOP 沉淀结果；（2）以 `规则反思：` 开头给出 1~3 条带具体规则名与数据依据的周度调优建议（若全部健康则写 `规则反思：本周监听规则整体健康，暂无需调整。`）。'
       : hasRuleReflection
         ? '- 用 3~5 行简体中文以 `规则反思：` 开头汇报本周各监听规则的量化效果评估与 1~3 条可落地的具体调优建议（若全部健康则写 `规则反思：本周监听规则整体健康，暂无需调整。`）。'
-        : '- 用 3~5 行简体中文汇报本次深度验真、合并/归档、冷记忆优化与 SOP 沉淀结果；若全库健康无需变更，直接说明“全库核验健康，无需额外变更”。',
+        : '- 用 3~5 行简体中文汇报本次远端代码验真（含 `verify` 刷新条数）、合并/归档、冷记忆优化与 SOP 沉淀结果；若全库健康无需内容变更，如实列出已 `verify` 条数并说明“全库核验健康，无需内容变更”。',
     '</dream_job>',
   )
 
   const systemBlock = composeSystemReminder([sections.join('\n')])!
   const userMsg =
     hasMemoryAudit && hasRuleReflection
-      ? `执行 ${input.currentDateIso} 周期 Dreaming 阶段二：存量记忆代码验真、SOP 反思与周度监听规则效果评估。`
+      ? `执行 ${input.currentDateIso} 周期 Dreaming 阶段二：远端代码真值验真、记忆压缩代谢、SOP 反思与周度监听规则效果评估。`
       : hasRuleReflection
         ? `执行 ${input.currentDateIso} 周期 Dreaming 阶段二：周度主动监听规则效果反思与调优建议。`
-        : `执行 ${input.currentDateIso} 周期 Dreaming 阶段二：存量记忆代码验真、冷记忆治理与 SOP 反思。`
+        : `执行 ${input.currentDateIso} 周期 Dreaming 阶段二：远端代码真值验真、记忆压缩代谢与 SOP 反思。`
 
   return [systemBlock, '', '<user_message>', userMsg, '</user_message>'].join('\n')
 }
@@ -871,10 +1372,10 @@ export function composeDreamProactivePrompt(input: DreamProactiveAuditPromptInpu
   if (canRemind) {
     sections.push(
       '',
-      `### ${canAutoCode ? '4' : '3'}. 创建白天跟进提醒（硬上限：本次最多 ${config.maxRemindersPerRun} 条）`,
-      `- 先运行 \`workmate reminder list --status active\` 再次确认无重复提醒。`,
-      `- 若缺少群成员 \`open_id\`，先运行 \`workmate members --bot ${input.botId} --chat <chat_id> --query <姓名>\` 查询真实 \`open_id\`（严禁编造）。`,
-      `- 创建命令：\`workmate reminder create --bot ${input.botId} --chat <chat_id> [--reply-to <thread_reply_to>] --mention <open_id:负责人> [--cc <open_id:关注人>] --title "<简洁事项标题>" --at "${nextWorkdayMorningIso}" --reason "<未闭环依据>" --prompt "<到点后要核查的具体状态、判断条件与汇报要点>" [--worktree <路径> --branch <分支> [--pr <链接>]]\``,
+      `### ${canAutoCode ? '4' : '3'}. 维护与创建白天跟进提醒（新建硬上限：本次最多 ${config.maxRemindersPerRun} 条）`,
+      `- 先运行 \`workmate reminder list --status active\` 再次确认现有活跃提醒，严禁对同源事项重复建单。`,
+      `- **优先原位更新同源既有提醒**：若某事项已有活跃提醒覆盖，但远端代码/MR/告警进展已有新变化、或原提醒正文含过时命令/事实，调用 \`workmate reminder update <reminderId> --reason "<最新核验依据>" --prompt "<更新后的核查指令>"\` 原位同步最新事实（保留原白天触发时间与负责人，不消耗新建上限）。`,
+      `- **确无既有覆盖再新建**：若缺少群成员 \`open_id\`，先运行 \`workmate members --bot ${input.botId} --chat <chat_id> --query <姓名>\` 查询真实 \`open_id\`（严禁编造）；再调用 \`workmate reminder create --bot ${input.botId} --chat <chat_id> [--reply-to <thread_reply_to>] --mention <open_id:负责人> [--cc <open_id:关注人>] --title "<简洁事项标题>" --at "${nextWorkdayMorningIso}" --reason "<未闭环依据>" --prompt "<到点后要核查的具体状态、判断条件与汇报要点>" [--worktree <路径> --branch <分支> [--pr <链接>]]\`。`,
       '- 时间与礼仪约定：',
       `  - 触发时间默认安排在${proactive.skipNonWorkdays ? '工作日' : ''}白天工作时段（直接使用系统确定性工具算好的参考基准 \`${nextWorkdayMorningIso}\`，多条提醒请错开 15~30 分钟避免同时轰炸；如需另行判断工作日/非工作日请调 \`workmate workday\`，勿自行推算）；系统也会自动对凌晨时段${proactive.skipNonWorkdays ? '与非工作日（周末及法定节假日）' : ''}执行免打扰顺延；`,
       '  - 群聊提醒优先带 `--reply-to <thread_reply_to>` 回到原话题内跟进，且必填 `--mention <open_id:姓名>`；私聊任务使用 `--user <open_id>`；',
@@ -885,7 +1386,7 @@ export function composeDreamProactivePrompt(input: DreamProactiveAuditPromptInpu
   sections.push(
     '',
     '### 输出要求',
-    '- 用 3~5 行简体中文总结：核查了哪些候选未完事项、哪些经代码验真已完结跳过、实际创建了几条提醒（含标题与触发时间）及是否产出隔离分支；若无确切未闭环事项，直接说明“未发现需要新增跟进提醒的未闭环事项”。',
+    '- 用 3~5 行简体中文总结：核查了哪些候选未完事项、哪些经远端验真已完结跳过、实际新建或更新了几条提醒（含标题与触发时间）及是否产出隔离分支；若无确切未闭环事项，直接说明“未发现需要新增跟进提醒的未闭环事项”。',
     '</dream_job>',
   )
 

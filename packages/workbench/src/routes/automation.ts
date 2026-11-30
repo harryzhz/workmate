@@ -358,15 +358,27 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
       if (!manager.reminders) {
         return ok({ ok: false, error: 'reminder_service_unavailable' }, 400)
       }
+      const rawBody = bodyRecord(request.body) as unknown as UpdateReminderInput
+      const rawSessionId =
+        (typeof rawBody.sessionId === 'string' && rawBody.sessionId.trim()) ||
+        url.searchParams.get('sessionId')?.trim() ||
+        request.sessionId?.trim() ||
+        undefined
       if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
-        const rawSessionId =
-          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
         manager.assertCliReminderScope(params.reminderId!, {
           ...(rawSessionId ? { sessionId: rawSessionId } : {}),
           ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
         })
       }
-      const body = bodyRecord(request.body) as unknown as UpdateReminderInput
+      const canonicalSessionId =
+        typeof manager.resolveCliSessionIdentity === 'function'
+          ? manager.resolveCliSessionIdentity(rawSessionId, request.externalSessionId)
+              .canonicalSessionId
+          : rawSessionId
+      const body: UpdateReminderInput = {
+        ...rawBody,
+        ...(canonicalSessionId ? { sessionId: canonicalSessionId } : {}),
+      }
       const updated = manager.reminders.update(params.reminderId!, body)
       return ok({ ok: true, reminder: updated })
     },

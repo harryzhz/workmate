@@ -160,6 +160,61 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     },
   },
   {
+    method: 'POST',
+    pattern: '/memory/verify',
+    policy: 'owner_or_cli',
+    handler: ({ manager, request, auth }) => {
+      const memory = manager.memory
+      const body = bodyRecord(request.body)
+      const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : undefined
+      const identity = resolveMemorySessionIdentity(manager, rawSessionId, request.externalSessionId)
+      const explicitBotId = typeof body.botId === 'string' ? body.botId.trim() || undefined : undefined
+      const hints = identity.provided
+        ? resolveSessionContextHints(manager, rawSessionId, request.externalSessionId)
+        : { bound: false }
+      if (identity.provided && !hints.bound && !explicitBotId) {
+        throw new SessionIdentityError(
+          'unresolved_session_context',
+          `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝回退到默认智能体核验记忆；请显式指定 --bot`,
+          400,
+        )
+      }
+      const botId = explicitBotId || hints.botId
+      if (auth.isCliAuthenticated && !botId) {
+        return ok({ ok: false, error: 'botId is required' }, 400)
+      }
+      if (botId && !manager.store.getBot(botId)) {
+        return ok({ ok: false, error: `bot "${botId}" not found` }, 404)
+      }
+
+      const rawIds = body.ids
+      const ids: string[] = Array.isArray(rawIds)
+        ? rawIds.filter((v): v is string => typeof v === 'string').map((s) => s.trim()).filter(Boolean)
+        : typeof rawIds === 'string'
+          ? rawIds.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+          : []
+      if (ids.length === 0) {
+        return ok({ ok: false, error: 'ids is required' }, 400)
+      }
+      if (ids.length > 200) {
+        return ok({ ok: false, error: 'too many ids (max 200)' }, 400)
+      }
+
+      try {
+        const result = memory.verify(ids, ...(botId ? [{ botId }] : []))
+        return ok({
+          ok: true,
+          ...result,
+          ...(botId ? { botId, markdownPath: memory.memoryMarkdownPath(botId) } : {}),
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = msg.includes('禁止跨智能体') ? 403 : 400
+        return ok({ ok: false, error: msg }, status)
+      }
+    },
+  },
+  {
     method: 'GET',
     pattern: '/memory/:id',
     policy: 'owner_or_cli',

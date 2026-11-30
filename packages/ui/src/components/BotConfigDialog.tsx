@@ -104,6 +104,7 @@ export const DEFAULT_DREAMING_CONFIG: BotDreamingConfig = {
   maxRemindersPerRun: 5,
   maxDurationMinutes: 45,
   deepConsolidation: true,
+  memorySoftLimit: 100,
   model: '',
   reasoningEffort: '',
   scopes: [...DEFAULT_DREAMING_SCOPES],

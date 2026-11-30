@@ -670,6 +670,121 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     ).toThrow(/禁止跨智能体修改/)
     expect(manager.memory.get(targetFact.entry.id, { recordRecall: false })?.botId).toBe('bot-a')
 
+    // 5. Lightweight verify refreshes lastVerifiedAtMs without modifying updatedAtMs/content,
+    //    tracks verified count separately from mutations, and enforces cross-bot isolation
+    const beforeVerify = manager.memory.get(targetFact.entry.id, { recordRecall: false })!
+    const tracker = manager.memory.beginMutationTracker('bot-a')
+    const verifyRes = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/workmate/memory/verify',
+      headers: cliHeaders,
+      body: {
+        botId: 'bot-a',
+        ids: [targetFact.entry.id, 'mem-nonexistent'],
+      },
+    })
+    expect(verifyRes.status).toBe(200)
+    expect(verifyRes.json.verifiedIds).toEqual([targetFact.entry.id])
+    expect(verifyRes.json.missingIds).toEqual(['mem-nonexistent'])
+    const afterVerify = manager.memory.get(targetFact.entry.id, { recordRecall: false })!
+    expect(afterVerify.lastVerifiedAtMs).toBeGreaterThanOrEqual(beforeVerify.lastVerifiedAtMs)
+    expect(afterVerify.updatedAtMs).toBe(beforeVerify.updatedAtMs)
+    expect(afterVerify.content).toBe(beforeVerify.content)
+    expect(tracker.snapshot()).toEqual({ created: 0, updated: 0, superseded: 0, archived: 0, verified: 1 })
+    expect(tracker.totalMutations()).toBe(0)
+    tracker.dispose()
+
+    // Cross-bot verify is rejected with 403
+    const crossBotVerify = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/workmate/memory/verify',
+      headers: cliHeaders,
+      body: {
+        botId: 'bot-b',
+        ids: [targetFact.entry.id],
+      },
+    })
+    expect(crossBotVerify.status).toBe(403)
+
+    // CLI verify with unresolved session and no --bot fails closed with 400
+    const unresolvedVerify = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/workmate/memory/verify',
+      headers: cliHeaders,
+      body: {
+        sessionId: 'sess-unknown',
+        ids: [targetFact.entry.id],
+      },
+    })
+    expect(unresolvedVerify.status).toBe(400)
+
     await manager.stop()
+  })
+
+  it('supports `workmate memory verify` CLI end-to-end against local HTTP server', async () => {
+    const dataDir = makeTempDir('lark-mem-verify-cli-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    store.upsertBot({
+      id: 'cli-bot',
+      name: 'CLI 助手',
+      enabled: true,
+      larkAppId: 'cli_verify_test',
+      larkAppSecret: 'sec_verify_test',
+      defaultWorkingDir: dataDir,
+    })
+    const created = memory.upsert(
+      {
+        botId: 'cli-bot',
+        type: 'project',
+        title: '远端校验锚点测试',
+        content: '核验时间戳刷新后不应改动 updatedAtMs。',
+      },
+      Date.now() - 10 * 24 * 60 * 60_000,
+    )
+
+    let port = 0
+    const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:1')
+    const manager = {
+      store,
+      memory,
+      cliAuth,
+      resolveAgentContext: () => ({ bound: false }),
+    } as unknown as LarkBridgeManager
+    const admitter: ConnectionAdmitter = { admit: () => null }
+    const handler = createLarkHttpHandler({} as Context, admitter, manager)
+    const server = createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', res))
+    try {
+      const addr = server.address()
+      port = typeof addr === 'object' && addr ? addr.port : 0
+      ensureCliAuthEndpoint(dataDir, `http://127.0.0.1:${port}`)
+
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [cliEntryPath, 'memory', 'verify', created.entry.id, '--bot', 'cli-bot'],
+        {
+          env: {
+            ...process.env,
+            WORKMATE_API_URL: `http://127.0.0.1:${port}/api/workmate`,
+            WORKMATE_CLI_TOKEN: cliAuth.token,
+            DSH_SESSION_ID: '',
+          },
+          encoding: 'utf8',
+        },
+      )
+      const parsed = JSON.parse(stdout) as { ok: boolean; verifiedIds: string[] }
+      expect(parsed.ok).toBe(true)
+      expect(parsed.verifiedIds).toEqual([created.entry.id])
+
+      const refreshed = memory.get(created.entry.id, { recordRecall: false })!
+      expect(refreshed.lastVerifiedAtMs).toBeGreaterThan(created.entry.lastVerifiedAtMs)
+      expect(refreshed.updatedAtMs).toBe(created.entry.updatedAtMs)
+    } finally {
+      await new Promise<void>((res) => server.close(() => res()))
+      store.close()
+    }
   })
 })

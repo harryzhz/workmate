@@ -505,6 +505,52 @@ export class MemoryRepo {
     })
   }
 
+  /**
+   * Lightweight verification touch: advances `last_verified_ms` for still-accurate
+   * active memories without modifying content, title, or `updated_at_ms`.
+   */
+  verifyEntries(
+    ids: readonly string[],
+    options: { readonly botId?: string } = {},
+    nowMs = Date.now(),
+  ): {
+    readonly verifiedIds: readonly string[]
+    readonly missingIds: readonly string[]
+    readonly touchedBotIds: readonly string[]
+  } {
+    const uniqueIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)))
+    if (uniqueIds.length === 0) {
+      return { verifiedIds: [], missingIds: [], touchedBotIds: [] }
+    }
+    const expectedBotId = options.botId?.trim() || undefined
+    return this.db.transaction(() => {
+      const verifiedIds: string[] = []
+      const missingIds: string[] = []
+      const touchedBots = new Set<string>()
+      const updateStmt = this.db.prepare(
+        "UPDATE memory_entries SET last_verified_ms = ? WHERE id = ? AND status = 'active'",
+      )
+      for (const id of uniqueIds) {
+        const existing = this.get(id)
+        if (!existing || existing.status !== 'active') {
+          missingIds.push(id)
+          continue
+        }
+        if (expectedBotId && existing.botId !== expectedBotId) {
+          throw new Error(`记忆条目 "${existing.id}" 属于其他智能体，禁止跨智能体核验`)
+        }
+        updateStmt.run(nowMs, existing.id)
+        verifiedIds.push(existing.id)
+        touchedBots.add(existing.botId)
+      }
+      return {
+        verifiedIds,
+        missingIds,
+        touchedBotIds: [...touchedBots],
+      }
+    })
+  }
+
   private applySupersedeTarget(
     botId: string,
     replacementId: string,

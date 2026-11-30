@@ -390,6 +390,23 @@ export function ExperimentalSection({
           {dreaming.deepConsolidation !== false && (
             <NestedSettings>
               <SettingRow
+                title="记忆容量软上限"
+                desc="超过后深度睡眠优先合并同类碎片并归档低价值条目"
+              >
+                <NumberField
+                  value={dreaming.memorySoftLimit ?? 100}
+                  min={20}
+                  max={500}
+                  step={10}
+                  onChange={(memorySoftLimit) =>
+                    patchDreaming({
+                      memorySoftLimit: Math.min(500, Math.max(20, Math.floor(memorySoftLimit))),
+                    })
+                  }
+                  suffix="条"
+                />
+              </SettingRow>
+              <SettingRow
                 title="周度监听规则反思"
                 desc="每周评估各主动监听规则的命中、静默与耗时效果并沉淀调优建议"
               >

@@ -173,6 +173,9 @@ workmate memory supersede <oldMemoryId> \
   --reason "已迁移至统一网关鉴权" \
   --type project --title "<新标题>" --content "<新结论>"
 
+# 批量刷新经核验仍然准确的记忆时间戳（不改正文、不虚增更新计数）
+workmate memory verify <memoryId1> [<memoryId2> ...] [--bot <botId>]
+
 workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
 ```
 
