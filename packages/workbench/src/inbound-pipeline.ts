@@ -12,6 +12,10 @@ import {
   type RecentContextImageRef,
 } from '@workmate/channel-lark'
 import { InboundPayloadHydrator } from './inbound/payload-hydrator.js'
+import {
+  shouldAuditIgnoredDecision,
+  shouldRecordIgnoredGroupContext,
+} from './inbound/ignore-policy.js'
 import { TurnRecoveryCoordinator } from './inbound/recovery-coordinator.js'
 import { TurnReplyDelivery } from './inbound/reply-delivery.js'
 import {
@@ -190,15 +194,10 @@ export class InboundPipeline {
     const decision = this.routing.resolveDecisionForMessage(bot, msg, groupConfig, knownChatName)
 
     if (decision.action === 'ignore') {
-      if (
-        msg.chatType === 'group' &&
-        decision.reason !== 'bot_disabled' &&
-        decision.reason !== 'self_message' &&
-        decision.reason !== 'group_disabled'
-      ) {
+      if (shouldRecordIgnoredGroupContext(msg, decision.reason)) {
         this.routing.recordIgnoredGroupContext(bot, transport, msg, groupConfig)
       }
-      if (decision.reason !== 'no_matching_rule' && decision.reason !== 'self_message') {
+      if (shouldAuditIgnoredDecision(msg, decision.reason)) {
         const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
         this.host.store.recordMetric({
           botId: bot.id,
