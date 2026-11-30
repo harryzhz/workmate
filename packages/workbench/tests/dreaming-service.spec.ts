@@ -1294,7 +1294,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
       GIT_COMMITTER_NAME: 'Alex Chen',
       GIT_COMMITTER_EMAIL: 'alex@example.com',
     }
-    execFileSync('git', ['init', '--bare', originBare], { env: gitEnv })
+    execFileSync('git', ['init', '--bare', '-b', 'main', originBare], { env: gitEnv })
     execFileSync('git', ['init', '-b', 'main', localRepo], { env: gitEnv })
     mkdirSync(join(localRepo, 'src', 'cache'), { recursive: true })
     writeFileSync(join(localRepo, 'src', 'cache', 'limiter.ts'), 'export const MAX_BURST = 10\n')
@@ -1304,7 +1304,7 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     execFileSync('git', ['-C', localRepo, 'push', '-u', 'origin', 'main'], { env: gitEnv })
 
     // Push a newer remote commit from a separate clone so localRepo HEAD lags origin/main by 1 commit
-    execFileSync('git', ['clone', originBare, peerClone], { env: gitEnv })
+    execFileSync('git', ['clone', '-b', 'main', originBare, peerClone], { env: gitEnv })
     writeFileSync(join(peerClone, 'src', 'cache', 'limiter.ts'), 'export const MAX_BURST = 25\n')
     execFileSync('git', ['-C', peerClone, 'add', '.'], { env: gitEnv })
     execFileSync('git', ['-C', peerClone, 'commit', '-m', 'feat(cache): raise burst limit to 25'], {
