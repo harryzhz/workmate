@@ -51,7 +51,45 @@ export const Config: z<Partial<LarkBridgeConfig>, LarkBridgeConfig> = z.object({
   maxConcurrentTurnsPerRuntime: z.number().min(0).max(32).default(3),
 }) as z<Partial<LarkBridgeConfig>, LarkBridgeConfig>
 
+const HELP_OR_VERSION_FLAGS = new Set(['-h', '--help', '-V', '--version'])
+
+function hasHelpOrVersionToken(tokens: readonly unknown[]): boolean {
+  for (const token of tokens) {
+    if (typeof token !== 'string') continue
+    if (token === '--') break
+    if (HELP_OR_VERSION_FLAGS.has(token)) return true
+  }
+  return false
+}
+
+/**
+ * Detects host CLI `--help` / `--version` invocations (e.g. `dsh --profile web --help`),
+ * where the launcher still boots the profile plugin tree before printing help and
+ * disposing. Skipping WorkMate startup prevents grabbing `bridge.lock`, opening SQLite,
+ * or dialing Feishu WebSockets during a short-lived help/version query.
+ */
+export function isHostCliHelpOrVersionInvocation(
+  argv: readonly string[] = process.argv,
+  cmdlineArgs?: unknown,
+): boolean {
+  if (hasHelpOrVersionToken(argv.slice(2))) return true
+  if (Array.isArray(cmdlineArgs)) {
+    return hasHelpOrVersionToken(cmdlineArgs)
+  }
+  if (cmdlineArgs && typeof cmdlineArgs === 'object') {
+    const nested = (cmdlineArgs as { readonly argv?: unknown; readonly args?: unknown })
+    if (Array.isArray(nested.argv) && hasHelpOrVersionToken(nested.argv)) return true
+    if (Array.isArray(nested.args) && hasHelpOrVersionToken(nested.args)) return true
+  }
+  return false
+}
+
 export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<void> {
+  const cmdlineArgs = (ctx as unknown as { get?: (name: string) => unknown }).get?.('cmdlineArgs')
+  if (isHostCliHelpOrVersionInvocation(process.argv, cmdlineArgs)) {
+    return
+  }
+
   applyWorkmateBrandHost(ctx)
 
   const config: LarkBridgeConfig = {

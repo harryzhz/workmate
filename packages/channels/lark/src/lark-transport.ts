@@ -13,6 +13,7 @@ import { createLarkSdkLogger, type LarkSdkErrorRecord } from './lark-logger.js'
 import { buildLarkPostPayload } from './markdown.js'
 import { parseLarkMessageContent } from './message-parser.js'
 import { hasVisibleText } from './reply-text.js'
+import { createGuardedLarkWsClient, forceCloseLarkWsClient } from './ws-lifecycle.js'
 import type {
   BotAddedToChatEvent,
   DiscoveredLarkChat,
@@ -445,12 +446,24 @@ export class LarkBotTransport {
 
     if (epoch !== this.lifecycleEpoch) return
 
+    let wsRef: lark.WSClient | undefined
+    const isCurrentEpoch = (): boolean =>
+      epoch === this.lifecycleEpoch && (!wsRef || this.wsClient === wsRef)
+    const ensureActiveOrCloseWs = (): boolean => {
+      if (isCurrentEpoch()) return true
+      if (wsRef) forceCloseLarkWsClient(wsRef)
+      return false
+    }
+    const onQuietEvent = (): void => {
+      ensureActiveOrCloseWs()
+    }
+
     const dispatcher = new lark.EventDispatcher({
       loggerLevel: lark.LoggerLevel.warn,
       logger: this.sdkLogger,
     }).register({
       'im.message.receive_v1': (data: unknown) => {
-        if (epoch !== this.lifecycleEpoch) return
+        if (!ensureActiveOrCloseWs()) return
         const t0 = performance.now()
         this.lastEventAtMs = Date.now()
         try {
@@ -498,7 +511,7 @@ export class LarkBotTransport {
         }
       },
       'card.action.trigger': async (data: unknown) => {
-        if (epoch !== this.lifecycleEpoch) return {}
+        if (!ensureActiveOrCloseWs()) return {}
         this.lastEventAtMs = Date.now()
         try {
           const event = this.normalizeCardAction(data)
@@ -515,7 +528,7 @@ export class LarkBotTransport {
         }
       },
       'im.message.recalled_v1': (data: unknown) => {
-        if (epoch !== this.lifecycleEpoch) return
+        if (!ensureActiveOrCloseWs()) return
         const t0 = performance.now()
         this.lastEventAtMs = Date.now()
         try {
@@ -534,12 +547,12 @@ export class LarkBotTransport {
           this.recordAckLatency(performance.now() - t0)
         }
       },
-      'im.message.reaction.created_v1': () => {},
-      'im.message.reaction.deleted_v1': () => {},
-      'im.message.updated_v1': () => {},
-      'im.message.message_read_v1': () => {},
+      'im.message.reaction.created_v1': onQuietEvent,
+      'im.message.reaction.deleted_v1': onQuietEvent,
+      'im.message.updated_v1': onQuietEvent,
+      'im.message.message_read_v1': onQuietEvent,
       'im.chat.member.bot.added_v1': (data: unknown) => {
-        if (epoch !== this.lifecycleEpoch) return
+        if (!ensureActiveOrCloseWs()) return
         this.lastEventAtMs = Date.now()
         void Promise.resolve(this.callbacks.onChatMembershipChange?.()).catch(() => {})
         try {
@@ -557,24 +570,27 @@ export class LarkBotTransport {
         }
       },
       'im.chat.member.bot.deleted_v1': () => {
-        if (epoch !== this.lifecycleEpoch) return
+        if (!ensureActiveOrCloseWs()) return
         this.lastEventAtMs = Date.now()
         void Promise.resolve(this.callbacks.onChatMembershipChange?.()).catch(() => {})
       },
     })
 
-    const ws = new lark.WSClient({
+    const ws = createGuardedLarkWsClient({
       appId: this.bot.larkAppId,
       appSecret: this.bot.larkAppSecret,
-      loggerLevel: lark.LoggerLevel.warn,
       logger: this.sdkLogger,
+      isActive: isCurrentEpoch,
+      onStaleClose: (phase) => {
+        this.log(
+          'warn',
+          `Closed stale Lark WSClient (${phase}) for bot "${this.bot.name}" (${this.bot.larkAppId})`,
+        )
+      },
     })
+    wsRef = ws
     if (epoch !== this.lifecycleEpoch) {
-      try {
-        ws.close({ force: true })
-      } catch {
-        // Best-effort cleanup.
-      }
+      forceCloseLarkWsClient(ws)
       return
     }
     this.wsClient = ws
@@ -586,20 +602,12 @@ export class LarkBotTransport {
         this.wsClient = undefined
         this.connected = false
       }
-      try {
-        ws.close({ force: true })
-      } catch {
-        // Best-effort cleanup.
-      }
+      forceCloseLarkWsClient(ws)
       throw err
     }
 
-    if (epoch !== this.lifecycleEpoch || this.wsClient !== ws) {
-      try {
-        ws.close({ force: true })
-      } catch {
-        // Best-effort cleanup.
-      }
+    if (!isCurrentEpoch()) {
+      forceCloseLarkWsClient(ws)
       return
     }
 
@@ -615,11 +623,7 @@ export class LarkBotTransport {
     this.wsClient = undefined
     this.connected = false
     if (ws) {
-      try {
-        ws.close({ force: true })
-      } catch {
-        // SDK close best-effort.
-      }
+      forceCloseLarkWsClient(ws)
     }
     this.callbacks.onStatusChange?.()
   }
