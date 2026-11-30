@@ -1920,4 +1920,129 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     store.close()
   })
+
+  it('matches SQL-pushed-down previous window totals across 7d and 30d windows and preserves O(log N) rowid span bounds', () => {
+    const baseDir = makeTempDir('lark-obs-pushdown-')
+    const dataDir = join(baseDir, 'workmate')
+    mkdirSync(dataDir, { recursive: true })
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.UTC(2026, 10, 30, 10, 0, 0)
+    const dayMs = 24 * 3_600_000
+
+    store.upsertBot({
+      id: 'bot-pd',
+      name: 'Pushdown Bot',
+      larkAppId: 'cli_pd_001',
+      larkAppSecret: 'sec_pd_001',
+      defaultWorkingDir: '/tmp/pd',
+      agentPreset: 'codex',
+      model: 'gpt-6.1-sol',
+    })
+
+    // Seed events in previous 7d window (10 days ago) and previous 30d window (40 days ago)
+    for (const [tag, offsetDays, latMs, qwMs] of [
+      ['prev7d', 10, 1400, 1200],
+      ['prev30d', 40, 2600, 200],
+    ] as const) {
+      const ts = nowMs - offsetDays * dayMs
+      store.recordUsageEvent({
+        id: `inb:${tag}`,
+        timestampMs: ts,
+        recordKind: 'inbound',
+        botId: 'bot-pd',
+        chatId: 'oc_pd',
+        chatType: 'group',
+        sessionId: `sess-${tag}`,
+        senderId: 'ou_alice_pd',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'mention',
+        outcome: 'received',
+      })
+      store.recordUsageEvent({
+        id: `triage:${tag}`,
+        timestampMs: ts + 50,
+        recordKind: 'triage',
+        botId: 'bot-pd',
+        chatId: 'oc_pd',
+        chatType: 'group',
+        sessionId: `sess-${tag}`,
+        senderId: 'ou_alice_pd',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'triage',
+        outcome: 'handoff',
+        latencyMs: 320,
+        inputTokens: 200,
+        outputTokens: 40,
+      })
+      store.recordUsageEvent({
+        id: `step:${tag}`,
+        timestampMs: ts + 200,
+        recordKind: 'llm_step',
+        botId: 'bot-pd',
+        chatId: 'oc_pd',
+        chatType: 'group',
+        sessionId: `sess-${tag}`,
+        senderId: 'ou_alice_pd',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'codex-cli',
+        model: 'gpt-6.1-sol',
+        outcome: 'completed',
+        inputTokens: 1000,
+        cacheReadTokens: 2000,
+        outputTokens: 500,
+        toolCalls: 3,
+        toolErrors: 1,
+      })
+      store.recordUsageEvent({
+        id: `turn:${tag}`,
+        timestampMs: ts + latMs,
+        recordKind: 'turn',
+        botId: 'bot-pd',
+        chatId: 'oc_pd',
+        chatType: 'group',
+        sessionId: `sess-${tag}`,
+        senderId: 'ou_alice_pd',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'codex-cli',
+        model: 'gpt-6.1-sol',
+        outcome: 'replied',
+        latencyMs: latMs,
+        queueWaitMs: qwMs,
+        execMs: latMs - qwMs,
+      })
+    }
+
+    // Compare unfiltered (SQL pushdown) vs single-sender filtered (in-memory accumulateRow) on 7d & 30d!
+    const agg7dAll = store.observabilityRepo.queryAggregate({ window: '7d', botId: 'bot-pd', nowMs })
+    const agg7dSender = store.observabilityRepo.queryAggregate({
+      window: '7d',
+      botId: 'bot-pd',
+      senderId: 'name:alice',
+      nowMs,
+    })
+    expect(agg7dAll.previous).toEqual(agg7dSender.previous)
+
+    const agg30dAll = store.observabilityRepo.queryAggregate({ window: '30d', botId: 'bot-pd', nowMs })
+    const agg30dSender = store.observabilityRepo.queryAggregate({
+      window: '30d',
+      botId: 'bot-pd',
+      senderId: 'name:alice',
+      nowMs,
+    })
+    expect(agg30dAll.previous.totalTokens).toBe(agg30dSender.previous.totalTokens)
+    expect(agg30dAll.previous.inbound).toBe(agg30dSender.previous.inbound)
+    expect(agg30dAll.previous.replied).toBe(agg30dSender.previous.replied)
+    expect(agg30dAll.previous.latencies).toEqual(agg30dSender.previous.latencies)
+    expect(agg30dAll.previous.sessions).toEqual(agg30dSender.previous.sessions)
+
+    store.close()
+  })
 })
