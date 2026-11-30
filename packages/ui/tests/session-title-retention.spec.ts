@@ -5,7 +5,7 @@ import {
   installSessionTitleRetention,
   type SessionListSnapshotLike,
   type SessionListStoreLike,
-} from '../src/session-title-retention.js'
+} from '../src/host-compat/session-title-retention.js'
 
 function createFakeSessionListStore(initial: SessionListSnapshotLike): SessionListStoreLike {
   let state = initial

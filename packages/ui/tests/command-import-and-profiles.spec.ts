@@ -8,7 +8,7 @@ import {
   getRuntimeTargetsSnapshot,
   updateSessionFilterRuntimes,
   type DshModelDirectoryState,
-} from '../src/session-model-filter.js'
+} from '../src/host-compat/session-model-filter.js'
 
 describe('parseCommandLineToProfileDraft', () => {
   it('parses Antigravity proxy command with inline env vars and --settings path', () => {

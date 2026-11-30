@@ -31,9 +31,11 @@ import {
 } from './components/PluginUpdateDialog.js'
 import { ReminderEditDialog } from './components/ReminderEditDialog.js'
 import { ScheduleEditorDialog, type ScheduleEditorRequest } from './components/ScheduleEditorDialog.js'
-import { installSessionModelFilter } from './session-model-filter.js'
-import { installSessionTitleRetention, type SessionTitleRetentionScope } from './session-title-retention.js'
-import { installWorkspaceStreamGuard, type WorkspaceStreamGuardScope } from './workspace-stream-guard.js'
+import {
+  installDshHostCompat,
+  installWorkspaceStreamGuard,
+  type WorkspaceStreamGuardScope,
+} from './host-compat/index.js'
 import {
   activateDshSession,
   activateDshSessionDetailed,
@@ -1106,20 +1108,7 @@ export function apply(ctx: ClientContext): void {
     }, 'workmate-ui.connection-rpc-scope')
   })
 
-  ctx.inject?.(['modelDirectories', 'sessions'], (scope) => {
-    installSessionModelFilter(scope)
-  })
-
-  ctx.inject?.(['sessions'], (scope: SessionTitleRetentionScope) => {
-    installSessionTitleRetention(scope)
-  })
-
-  ctx.inject?.(
-    ['connection', 'remote', 'remote.workspace', 'workspaces'],
-    (scope: WorkspaceStreamGuardScope) => {
-      installWorkspaceStreamGuard(scope)
-    },
-  )
+  installDshHostCompat(ctx as unknown as Parameters<typeof installDshHostCompat>[0])
 
   ctx.inject?.(
     ['remote'],
@@ -1134,76 +1123,6 @@ export function apply(ctx: ClientContext): void {
       scope.effect?.(() => unsub, 'workmate-ui.schedule-changed-sync')
     },
   )
-
-  const patchScheduleLocale = (locale: {
-    dicts?: Map<string, Map<string, Record<string, string>>>
-    getSnapshot?: () => { active?: string }
-    publish?: (active: string, persist?: boolean) => void
-  } | undefined) => {
-    const map = locale?.dicts?.get('schedule.manager')
-    if (!map) return
-    let changed = false
-    for (const [lang, dict] of map.entries()) {
-      if (!dict || typeof dict !== 'object') continue
-      const isZh = lang.toLowerCase().startsWith('zh')
-      const nextLabel = isZh ? '自动化' : 'Automation'
-      if (dict.panel !== nextLabel) {
-        dict.panel = nextLabel
-        changed = true
-      }
-      if (dict.title !== nextLabel) {
-        dict.title = nextLabel
-        changed = true
-      }
-    }
-    if (changed && typeof locale?.publish === 'function') {
-      const active = locale.getSnapshot?.().active
-      if (active) {
-        try {
-          locale.publish(active, false)
-        } catch {
-          // Non-fatal.
-        }
-      }
-    }
-  }
-
-  const bindScheduleLocale = (
-    locale:
-      | {
-          dicts?: Map<string, Map<string, Record<string, string>>>
-          subscribe?: (fn: () => void) => () => void
-          getSnapshot?: () => { active?: string }
-          publish?: (active: string, persist?: boolean) => void
-        }
-      | undefined,
-    hostCtx: { effect?: ClientContext['effect'] },
-  ) => {
-    if (!locale) return
-    let syncing = false
-    const sync = () => {
-      if (syncing) return
-      syncing = true
-      try {
-        patchScheduleLocale(locale)
-      } finally {
-        syncing = false
-      }
-    }
-    sync()
-    if (typeof locale.subscribe === 'function') {
-      const unsub = locale.subscribe(sync)
-      hostCtx.effect?.(() => unsub, 'workmate-ui.schedule-locale-rename')
-    }
-  }
-
-  const immediateLocale = ctx.get?.('locale') as Parameters<typeof bindScheduleLocale>[0]
-  if (immediateLocale) {
-    bindScheduleLocale(immediateLocale, ctx)
-  }
-  ctx.inject?.(['locale'], (scope: { locale?: Parameters<typeof bindScheduleLocale>[0]; effect?: ClientContext['effect'] }) => {
-    bindScheduleLocale(scope.locale, scope)
-  })
 
   const trySelectPanel = (panelId: WorkmatePanelId): boolean => {
     const layout = layoutRef ?? readOptionalService<LayoutNavigationLike>(ctx, 'layout')
@@ -1314,45 +1233,6 @@ export function apply(ctx: ClientContext): void {
     window.removeEventListener('popstate', consumeUrlDeepLink)
     if (openDshSession === navigate) openDshSession = undefined
   }, 'workmate-ui.session-deep-link')
-
-  // Keep built-in "插件" (id: 'plugins', default order: 0) positioned below "记忆库" (order: 20).
-  // Target top-level sidebar order: 驾驶舱 (-30) -> 控制台 (-20) -> 自动化 (10) -> 记忆库 (20) -> 插件 (30).
-  const PLUGINS_SIDEBAR_ORDER = 30
-  const repositionPluginsSidebarEntry = (): boolean => {
-    const entries = ctx.slots.entriesOfSlot?.('sidebar.panellist')
-    if (!entries) return false
-    let updated = false
-    for (const entry of entries) {
-      const opts = entry?.options as { id?: unknown; order?: number } | undefined
-      if (opts?.id === 'plugins' && opts.order !== PLUGINS_SIDEBAR_ORDER) {
-        opts.order = PLUGINS_SIDEBAR_ORDER
-        updated = true
-      }
-    }
-    return updated
-  }
-  repositionPluginsSidebarEntry()
-  if (typeof ctx.slots.subscribe === 'function') {
-    const unsubSidebarOrder = ctx.slots.subscribe('sidebar.panellist', () => {
-      if (repositionPluginsSidebarEntry()) {
-        // Trigger sidebar panel metadata re-sync via locale publish (no-op if unavailable)
-        const loc = ctx.get?.('locale') as
-          | { getSnapshot?: () => { active?: string }; publish?: (active: string, persist?: boolean) => void }
-          | undefined
-        const active = loc?.getSnapshot?.().active
-        if (active && typeof loc?.publish === 'function') {
-          queueMicrotask(() => {
-            try {
-              loc.publish?.(active, false)
-            } catch {
-              // Ignore.
-            }
-          })
-        }
-      }
-    })
-    ctx.effect?.(() => unsubSidebarOrder, 'workmate-ui.sidebar-plugins-order')
-  }
 
   // Top-level WorkMate sidebar menus & main panels:
   //   1. 驾驶舱 (order -30, default landing)

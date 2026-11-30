@@ -1,4 +1,4 @@
-import type { SnapshotSourceLike } from './session-navigation.js'
+import type { SnapshotSourceLike } from '../session-navigation.js'
 
 /**
  * Minimal structural mirror of DSH Host's `WorkspaceSnapshot` + `WorkspaceFollowSink`
