@@ -1816,4 +1816,108 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     store.close()
   })
+
+  it('attributes turn/proactive recordMetric rows with runtime/model and preserves 90d comparison baseline via daily rollups after detail pruning', () => {
+    const dataDir = makeTempDir('lark-obs-rollup-90d-')
+    const store = new LarkBridgeStore(dataDir)
+    const dayMs = 24 * 60 * 60_000
+    const nowMs = Date.UTC(2026, 10, 30, 12, 0, 0)
+
+    store.upsertBot({
+      id: 'bot-attr',
+      name: 'AttrBot',
+      larkAppId: 'cli_attr',
+      larkAppSecret: 'sec_attr',
+      defaultWorkingDir: dataDir,
+      agentPreset: 'agy',
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+    })
+
+    // Previous 90d window events (120 days ago -> will be deleted from telemetry_usage_events by prune(), retained in telemetry_daily_rollups)
+    const prevTs = nowMs - 120 * dayMs
+    store.recordMetric({
+      botId: 'bot-attr',
+      chatId: 'oc_attr',
+      chatType: 'group',
+      trigger: 'mention',
+      kind: 'inbound',
+      now: prevTs,
+    })
+    store.observabilityRepo.recordUsageEvent({
+      id: 'step-prev-120d',
+      timestampMs: prevTs + 500,
+      recordKind: 'llm_step',
+      botId: 'bot-attr',
+      chatId: 'oc_attr',
+      chatType: 'group',
+      trigger: 'mention',
+      agentPreset: 'agy',
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+      outcome: 'completed',
+      inputTokens: 4000,
+      outputTokens: 1000,
+      totalTokens: 5000,
+    })
+    store.recordMetric({
+      botId: 'bot-attr',
+      chatId: 'oc_attr',
+      chatType: 'group',
+      trigger: 'mention',
+      kind: 'replied',
+      latencyMs: 1200,
+      now: prevTs + 1000,
+    })
+
+    // Current 90d window: pre-step failed turn should still carry bot runtime/model attribution
+    const curTs = nowMs - 5 * dayMs
+    store.recordMetric({
+      botId: 'bot-attr',
+      chatId: 'oc_attr',
+      chatType: 'group',
+      trigger: 'mention',
+      kind: 'inbound',
+      now: curTs,
+    })
+    store.recordMetric({
+      botId: 'bot-attr',
+      chatId: 'oc_attr',
+      chatType: 'group',
+      trigger: 'mention',
+      kind: 'error',
+      errorCode: 'spawn_failed',
+      latencyMs: 300,
+      now: curTs + 300,
+    })
+
+    // Prune >90d raw detail rows
+    store.observabilityRepo.prune(nowMs)
+
+    const agg = store.queryObservabilityAggregate({ window: '90d', botId: 'bot-attr', nowMs })
+    // Previous window (90d..180d ago) must still report exact counts & tokens from telemetry_daily_rollups!
+    expect(agg.previous.inbound).toBe(1)
+    expect(agg.previous.replied).toBe(1)
+    expect(agg.previous.totalTokens).toBe(5000)
+
+    // Pre-step failed turn in current window must be attributed to 'agy' & 'gemini-4-neon' in both detail & daily rollups
+    expect(agg.current.errors).toBe(1)
+    const errRow = (store as unknown as { db: { prepare: (s: string) => { get: () => Record<string, unknown> } } }).db
+      .prepare("SELECT agent_preset, provider, model FROM telemetry_usage_events WHERE record_kind = 'turn' AND outcome = 'error'")
+      .get()
+    expect(errRow).toEqual({
+      agent_preset: 'agy',
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+    })
+    const rollupErrRow = (store as unknown as { db: { prepare: (s: string) => { get: () => Record<string, unknown> } } }).db
+      .prepare("SELECT model, error_count FROM telemetry_daily_rollups WHERE error_count > 0")
+      .get()
+    expect(rollupErrRow).toEqual({
+      model: 'gemini-4-neon',
+      error_count: 1,
+    })
+
+    store.close()
+  })
 })

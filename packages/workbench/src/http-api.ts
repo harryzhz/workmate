@@ -2,7 +2,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { SessionIdentityError, type LarkBridgeManager } from './bridge-manager.js'
-import { EXTERNAL_SESSION_ID_HEADER, OPERATOR_TOKEN_HEADER } from './cli-support.js'
+import {
+  CLI_SESSION_ID_HEADER,
+  EXTERNAL_SESSION_ID_HEADER,
+  OPERATOR_TOKEN_HEADER,
+} from './cli-support.js'
 import { LARK_CONSOLE_LOGIN_PATH, handleConsoleLogin } from './console-login.js'
 import {
   DEFAULT_MAX_BODY_BYTES,
@@ -33,6 +37,7 @@ export interface LarkApiRequest {
   /** Route relative to `/api/workmate`, e.g. `/bots` or `/events?limit=120`. */
   readonly path: string
   readonly body?: unknown
+  readonly sessionId?: string
   readonly externalSessionId?: string
   readonly isCliAuthenticated: boolean
   readonly isOperatorAuthenticated?: boolean
@@ -291,6 +296,10 @@ export function createLarkHttpHandler(
       }
     }
 
+    const cliSessionHeader =
+      typeof req.headers[CLI_SESSION_ID_HEADER] === 'string'
+        ? req.headers[CLI_SESSION_ID_HEADER].trim() || undefined
+        : undefined
     const externalSessionHeader =
       typeof req.headers[EXTERNAL_SESSION_ID_HEADER] === 'string'
         ? req.headers[EXTERNAL_SESSION_ID_HEADER].trim() || undefined
@@ -299,6 +308,7 @@ export function createLarkHttpHandler(
       method,
       path: rawUrl,
       body,
+      ...(cliSessionHeader ? { sessionId: cliSessionHeader } : {}),
       ...(externalSessionHeader ? { externalSessionId: externalSessionHeader } : {}),
       isCliAuthenticated,
       isOperatorAuthenticated,

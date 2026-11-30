@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import type {
-  DiscoveredLarkChat,
-  LarkBotConfig,
-  LarkBotStatus,
-  LarkGroupConfig,
-  LarkMemoryEntry,
-  LarkReminderItem,
-  ListenerTemplate,
-  SeenMessageEntry,
+import {
+  resolveEffectiveAgentRuntime,
+  type DiscoveredLarkChat,
+  type LarkBotConfig,
+  type LarkBotStatus,
+  type LarkGroupConfig,
+  type LarkMemoryEntry,
+  type LarkReminderItem,
+  type ListenerTemplate,
+  type SeenMessageEntry,
 } from '@workmate/channel-lark'
 import type {
   ObservabilityWindow,
@@ -576,6 +577,9 @@ export class LarkBridgeStore {
     readonly trigger?: string
     readonly listenerName?: string
     readonly silenceSource?: TelemetrySilenceSource
+    readonly agentPreset?: string
+    readonly provider?: string
+    readonly model?: string
     readonly errorCode?: string
     readonly kind: 'inbound' | 'replied' | 'listener' | 'silent_skip' | 'ignored' | 'error'
     readonly latencyMs?: number
@@ -610,6 +614,30 @@ export class LarkBridgeStore {
             : input.kind === 'ignored'
               ? 'ignored'
               : 'error'
+
+    let agentPreset = input.agentPreset?.trim() ?? ''
+    let provider = input.provider?.trim() ?? ''
+    let model = input.model?.trim() ?? ''
+    if ((recordKind === 'turn' || recordKind === 'proactive') && (!agentPreset || !model)) {
+      if (input.sessionId) {
+        const binding = this.runtimeRepo.getBindingBySessionId(input.sessionId)
+        if (binding) {
+          if (!agentPreset && binding.agentPreset) agentPreset = binding.agentPreset
+          if (!model && binding.model) model = binding.model
+        }
+      }
+      if ((!agentPreset || !model || !provider) && input.botId && input.botId !== 'system') {
+        const bot = this.configRepo.getBot(input.botId)
+        if (bot) {
+          const group = input.chatId ? this.configRepo.getGroup(input.botId, input.chatId) : undefined
+          const eff = resolveEffectiveAgentRuntime(bot, group)
+          if (!agentPreset && eff.agentPreset) agentPreset = eff.agentPreset
+          if (!provider && eff.provider) provider = eff.provider
+          if (!model && eff.model) model = eff.model
+        }
+      }
+    }
+
     this.observabilityRepo.recordUsageEvent({
       id: `metric:${ts}:${randomUUID()}`,
       timestampMs: ts,
@@ -624,6 +652,9 @@ export class LarkBridgeStore {
       ...(input.trigger ? { trigger: input.trigger } : {}),
       ...(input.listenerName ? { listenerName: input.listenerName } : {}),
       ...(input.silenceSource ? { silenceSource: input.silenceSource } : {}),
+      ...(agentPreset ? { agentPreset } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
       ...(input.errorCode ? { errorCode: input.errorCode } : {}),
       outcome,
       ...(input.latencyMs !== undefined ? { latencyMs: input.latencyMs } : {}),

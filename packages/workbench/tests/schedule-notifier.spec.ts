@@ -10,10 +10,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AgentToolFacade } from '../src/agent-tool-facade.js'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
-import { OPERATOR_TOKEN_HEADER } from '../src/cli-support.js'
+import { CLI_SESSION_ID_HEADER, OPERATOR_TOKEN_HEADER, ensureCliAuthEndpoint } from '../src/cli-support.js'
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
 import { MemoryService } from '../src/memory-service.js'
+import { ProactiveReminderService } from '../src/reminder-service.js'
 import {
   formatScheduleRuleSummary,
   ScheduleNotifier,
@@ -1765,6 +1767,283 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
     const internalOrigins = (notifier as unknown as { inferredOriginById: Map<string, unknown> }).inferredOriginById
     expect(internalOrigins.has('sched-old')).toBe(false)
 
+    store.close()
+  })
+
+  it('enforces CLI session scope on schedule and reminder mutations (blocks cross-chat, cross-bot, unbound, and unresolved session writes)', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const cliAuth = ensureCliAuthEndpoint(dir, 'http://127.0.0.1:3980')
+    store.upsertBot({
+      id: 'bot-a',
+      name: 'BotA',
+      larkAppId: 'cli_a',
+      larkAppSecret: 'sec_a',
+      defaultWorkingDir: dir,
+    })
+    store.upsertBot({
+      id: 'bot-b',
+      name: 'BotB',
+      larkAppId: 'cli_b',
+      larkAppSecret: 'sec_b',
+      defaultWorkingDir: dir,
+    })
+    store.upsertBinding({
+      routeKey: 'cli_a:oc_chat_a:main',
+      botId: 'bot-a',
+      larkAppId: 'cli_a',
+      chatId: 'oc_chat_a',
+      chatName: 'ChatA',
+      chatType: 'group',
+      workspaceName: 'ChatA',
+      sessionId: 'sess-chat-a',
+      agentPreset: 'agy',
+      trigger: 'mention',
+      createdAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+    })
+
+    const entries = new Map<string, ScheduleEntryLike>([
+      [
+        'sched-a',
+        {
+          id: 'sched-a',
+          kind: 'daily',
+          title: 'ChatA Task',
+          prompt: 'run a',
+          status: 'active',
+          scheduledAt: '2026-12-01T01:00:00.000Z',
+          target: { kind: 'new' },
+          involvedSessionIds: [],
+        },
+      ],
+      [
+        'sched-b',
+        {
+          id: 'sched-b',
+          kind: 'daily',
+          title: 'ChatB Task',
+          prompt: 'run b',
+          status: 'active',
+          scheduledAt: '2026-12-01T02:00:00.000Z',
+          target: { kind: 'new' },
+          involvedSessionIds: [],
+        },
+      ],
+      [
+        'sched-owner',
+        {
+          id: 'sched-owner',
+          kind: 'daily',
+          title: 'Owner Unbound Task',
+          prompt: 'run owner',
+          status: 'active',
+          scheduledAt: '2026-12-01T03:00:00.000Z',
+          target: { kind: 'new' },
+          involvedSessionIds: [],
+        },
+      ],
+    ])
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-a',
+      enabled: true,
+      targets: [{ botId: 'bot-a', chatId: 'oc_chat_a' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-b',
+      enabled: true,
+      targets: [{ botId: 'bot-b', chatId: 'oc_chat_b' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+
+    const scheduleService: HostScheduleService = {
+      catalog: async () => [...entries.values()],
+      view: async ({ id }) => entries.get(id) ?? { code: 'schedule_not_found' },
+      run: async ({ id }) => entries.get(id) ?? { code: 'schedule_not_found' },
+      edit: async (req) => {
+        const cur = entries.get(req.id)
+        if (!cur) return { id: req.id, code: 'schedule_not_found' }
+        if (req.action === 'delete') {
+          entries.delete(req.id)
+          return { id: req.id, deleted: true }
+        }
+        const next = { ...cur, ...(req.patch.title ? { title: req.patch.title } : {}) }
+        entries.set(req.id, next)
+        return next
+      },
+      create: async (req) => {
+        const item: ScheduleEntryLike = {
+          id: 'sched-created',
+          kind: req.timing.kind,
+          title: req.title,
+          prompt: req.prompt,
+          status: 'active',
+          scheduledAt: '2026-12-01T04:00:00.000Z',
+          target: { kind: 'new' },
+          involvedSessionIds: [],
+        }
+        entries.set(item.id, item)
+        return item
+      },
+    }
+
+    const fakeCtx = {
+      on: () => () => {},
+      get: (name: string) => (name === 'schedule' ? scheduleService : undefined),
+      sessions: { get: () => undefined },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    } as unknown as Context
+
+    const schedules = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: { attachSession: async () => {} } as unknown as WorkspaceGrouping,
+      sendScheduleMessage: async () => {},
+    })
+    const reminders = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      workspaces: { attachSession: async () => {} } as unknown as WorkspaceGrouping,
+      deliverReminderOutput: async () => ({ messageIds: ['om_r1'] }),
+      sendConfirmationCard: async () => 'om_conf',
+      updateCardMessage: async () => {},
+    } as never)
+    const facade = new AgentToolFacade({
+      ctx: fakeCtx,
+      store,
+      connections: {
+        listBotStatuses: () => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'BotA', enabled: true, connected: true, activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'BotB', enabled: true, connected: true, activeBindings: 0 },
+        ],
+        transportFor: () => ({}) as never,
+      } as never,
+      sessions: {} as never,
+      inbound: { getExecutingTurnContext: () => undefined } as never,
+      getSchedules: () => schedules,
+      getReminders: () => reminders,
+      sessionWebUrl: (sid) => `http://127.0.0.1:3980/#session=${sid}`,
+    })
+
+    const remB = await reminders.create({
+      botId: 'bot-b',
+      chatId: 'oc_chat_b',
+      title: 'BotB Reminder',
+      prompt: 'ping b',
+      afterSeconds: 3600,
+      mentions: [{ openId: 'ou_owner', name: 'Owner' }],
+    })
+
+    const manager = {
+      store,
+      cliAuth,
+      schedules,
+      reminders,
+      resolveCliSessionIdentity: facade.resolveCliSessionIdentity.bind(facade),
+      resolveAgentContext: facade.resolveAgentContext.bind(facade),
+      assertCliScheduleScope: facade.assertCliScheduleScope.bind(facade),
+      assertCliReminderScope: facade.assertCliReminderScope.bind(facade),
+      agentCreateSchedule: facade.agentCreateSchedule.bind(facade),
+      agentUpdateSchedule: facade.agentUpdateSchedule.bind(facade),
+      agentDeleteSchedule: facade.agentDeleteSchedule.bind(facade),
+    } as unknown as LarkBridgeManager
+
+    const admitter: ConnectionAdmitter = { admit: () => ({ rejection: 401 }) }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+    const cliHeadersA = {
+      authorization: `Bearer ${cliAuth.token}`,
+      [CLI_SESSION_ID_HEADER]: 'sess-chat-a',
+    }
+
+    // 1. Same-scope schedule PATCH succeeds (200)
+    const okPatch = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/workmate/agent/schedules/sched-a',
+      headers: cliHeadersA,
+      body: { title: 'Updated ChatA Task' },
+    })
+    expect(okPatch.status).toBe(200)
+
+    // 2. Cross-scope schedule PATCH/DELETE/RUN/BIND are blocked with 403
+    const crossPatch = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/workmate/agent/schedules/sched-b',
+      headers: cliHeadersA,
+      body: { title: 'Hijack B' },
+    })
+    expect(crossPatch.status).toBe(403)
+    expect(crossPatch.json.code).toBe('cross_scope_schedule_forbidden')
+
+    const ownerRun = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/workmate/schedules/sched-owner/run',
+      headers: cliHeadersA,
+    })
+    expect(ownerRun.status).toBe(403)
+
+    const crossBind = await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/workmate/schedules/sched-a',
+      headers: cliHeadersA,
+      body: { enabled: true, targets: [{ botId: 'bot-b', chatId: 'oc_chat_b' }] },
+    })
+    expect(crossBind.status).toBe(403)
+
+    const crossCreate = await invokeHandler(handler, {
+      method: 'POST',
+      url: '/api/workmate/agent/schedules',
+      headers: cliHeadersA,
+      body: {
+        title: 'Cross Create',
+        prompt: 'p',
+        timing: { kind: 'daily', daily: { time: '09:00:00', time_zone: 'Asia/Shanghai' } },
+        botId: 'bot-b',
+        chatId: 'oc_chat_b',
+      },
+    })
+    expect(crossCreate.status).toBe(403)
+
+    // 3. Cross-scope reminder PUT/CANCEL/DELETE are blocked with 403
+    const crossRemUpdate = await invokeHandler(handler, {
+      method: 'PUT',
+      url: `/api/workmate/reminders/${remB.id}`,
+      headers: cliHeadersA,
+      body: { title: 'Hijack Rem' },
+    })
+    expect(crossRemUpdate.status).toBe(403)
+    expect(crossRemUpdate.json.code).toBe('cross_scope_reminder_forbidden')
+
+    const crossRemCancel = await invokeHandler(handler, {
+      method: 'POST',
+      url: `/api/workmate/reminders/${remB.id}/cancel`,
+      headers: cliHeadersA,
+    })
+    expect(crossRemCancel.status).toBe(403)
+
+    const crossRemDelete = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: `/api/workmate/reminders/${remB.id}`,
+      headers: cliHeadersA,
+    })
+    expect(crossRemDelete.status).toBe(403)
+
+    // 4. Unresolved CLI session header fails closed with 400
+    const unresolvedPatch = await invokeHandler(handler, {
+      method: 'PATCH',
+      url: '/api/workmate/agent/schedules/sched-a',
+      headers: {
+        authorization: `Bearer ${cliAuth.token}`,
+        [CLI_SESSION_ID_HEADER]: 'ext:nonexistent-conv',
+      },
+      body: { title: 'Fail Closed' },
+    })
+    expect(unresolvedPatch.status).toBe(400)
+    expect(unresolvedPatch.json.code).toBe('unresolved_session_context')
+
+    reminders.stop()
     store.close()
   })
 })

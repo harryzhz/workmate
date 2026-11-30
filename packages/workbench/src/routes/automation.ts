@@ -106,8 +106,29 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'PUT',
     pattern: '/schedules/:scheduleId',
     policy: 'owner_or_cli',
-    handler: ({ manager, request, params }) => {
+    handler: async ({ manager, request, params, auth, url }) => {
       const body = bodyRecord(request.body)
+      if (auth.isCliAuthenticated && typeof manager.assertCliScheduleScope === 'function') {
+        const rawSessionId =
+          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        const rawTargets: LarkScheduleTarget[] = Array.isArray(body.targets)
+          ? body.targets
+              .filter(
+                (item): item is { botId: string; chatId: string } =>
+                  Boolean(item) &&
+                  typeof item === 'object' &&
+                  typeof (item as { botId?: unknown }).botId === 'string' &&
+                  typeof (item as { chatId?: unknown }).chatId === 'string',
+              )
+              .map((item) => ({ botId: item.botId.trim(), chatId: item.chatId.trim() }))
+              .filter((item) => Boolean(item.botId && item.chatId))
+          : []
+        await manager.assertCliScheduleScope(params.scheduleId!, {
+          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+          nextTargets: rawTargets,
+        })
+      }
       const saved = manager.store.upsertScheduleBinding({ ...body, scheduleId: params.scheduleId! })
       void manager.schedules.refreshScheduleContextCache()
       return ok({ ok: true, binding: saved })
@@ -211,7 +232,15 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/schedules/:scheduleId/run',
     policy: 'owner_or_cli',
-    handler: async ({ manager, params }) => {
+    handler: async ({ manager, request, params, auth, url }) => {
+      if (auth.isCliAuthenticated && typeof manager.assertCliScheduleScope === 'function') {
+        const rawSessionId =
+          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        await manager.assertCliScheduleScope(params.scheduleId!, {
+          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+        })
+      }
       const runRes = await manager.schedules.runNow(params.scheduleId!)
       return ok(runRes, runRes.ok ? 200 : 400)
     },
@@ -240,14 +269,15 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         sessionId?: string
       }
       const { sessionId: rawSessionId, creationMode: rawCreationMode, ...restBody } = rawBody
+      const effectiveRawSessionId =
+        (typeof rawSessionId === 'string' && rawSessionId.trim()) ||
+        request.sessionId?.trim() ||
+        undefined
       const identity: ResolvedCliSessionIdentity =
         typeof manager.resolveCliSessionIdentity === 'function'
-          ? manager.resolveCliSessionIdentity(
-              typeof rawSessionId === 'string' ? rawSessionId : undefined,
-              request.externalSessionId,
-            )
+          ? manager.resolveCliSessionIdentity(effectiveRawSessionId, request.externalSessionId)
           : ((): ResolvedCliSessionIdentity => {
-              const rawStr = typeof rawSessionId === 'string' ? rawSessionId.trim() : ''
+              const rawStr = effectiveRawSessionId ?? ''
               const extStr = request.externalSessionId?.trim() ?? ''
               if (!rawStr && !extStr) {
                 return { provided: false, unresolved: false }
@@ -279,6 +309,35 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           400,
         )
       }
+      if (
+        auth.isCliAuthenticated &&
+        identity.provided &&
+        !identity.unresolved &&
+        typeof manager.resolveAgentContext === 'function'
+      ) {
+        const ctxInfo = manager.resolveAgentContext(
+          effectiveRawSessionId,
+          request.externalSessionId,
+        )
+        if (ctxInfo.bound && ctxInfo.botId) {
+          const explicitBot = typeof restBody.botId === 'string' ? restBody.botId.trim() : ''
+          const explicitChat = typeof restBody.chatId === 'string' ? restBody.chatId.trim() : ''
+          if (explicitBot && explicitBot !== ctxInfo.botId) {
+            throw new SessionIdentityError(
+              'cross_scope_reminder_forbidden',
+              `当前会话归属智能体 "${ctxInfo.botId}"，禁止跨智能体创建归属 "${explicitBot}" 的提醒事项`,
+              403,
+            )
+          }
+          if (explicitChat && ctxInfo.chatId && explicitChat !== ctxInfo.chatId) {
+            throw new SessionIdentityError(
+              'cross_scope_reminder_forbidden',
+              `当前会话归属群聊 "${ctxInfo.chatId}"，禁止跨群创建投递到 "${explicitChat}" 的提醒事项`,
+              403,
+            )
+          }
+        }
+      }
       // CLI callers must never override the bot's configured creationMode (e.g. bypassing `confirm`).
       const body: CreateReminderInput = {
         ...restBody,
@@ -295,9 +354,17 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'PUT',
     pattern: '/reminders/:reminderId',
     policy: 'owner_or_cli',
-    handler: ({ manager, request, params }) => {
+    handler: ({ manager, request, params, auth, url }) => {
       if (!manager.reminders) {
         return ok({ ok: false, error: 'reminder_service_unavailable' }, 400)
+      }
+      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+        const rawSessionId =
+          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        manager.assertCliReminderScope(params.reminderId!, {
+          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+        })
       }
       const body = bodyRecord(request.body) as unknown as UpdateReminderInput
       const updated = manager.reminders.update(params.reminderId!, body)
@@ -317,7 +384,15 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/reminders/:reminderId/cancel',
     policy: 'owner_or_cli',
-    handler: async ({ manager, params }) => {
+    handler: async ({ manager, request, params, auth, url }) => {
+      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+        const rawSessionId =
+          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        manager.assertCliReminderScope(params.reminderId!, {
+          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+        })
+      }
       const cancelled = await manager.reminders.cancel(params.reminderId!, 'cancelled')
       return ok({ ok: true, reminder: cancelled })
     },
@@ -326,8 +401,16 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/reminders/:reminderId/run',
     policy: 'owner_or_cli',
-    handler: async ({ manager, request, params }) => {
+    handler: async ({ manager, request, params, auth, url }) => {
       const reminderId = params.reminderId!
+      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+        const rawSessionId =
+          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        manager.assertCliReminderScope(reminderId, {
+          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+        })
+      }
       const body = bodyRecord(request.body) as { async?: boolean }
       const reminder =
         body.async === true && typeof manager.reminders.triggerNow === 'function'
@@ -340,7 +423,15 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'DELETE',
     pattern: '/reminders/:reminderId',
     policy: 'owner_or_cli',
-    handler: ({ manager, params }) => {
+    handler: ({ manager, request, params, auth, url }) => {
+      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+        const rawSessionId =
+          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        manager.assertCliReminderScope(params.reminderId!, {
+          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+        })
+      }
       const deleted = manager.store.deleteReminder(params.reminderId!)
       return ok({ ok: deleted }, deleted ? 200 : 404)
     },

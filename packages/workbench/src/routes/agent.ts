@@ -118,8 +118,9 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
       if (!body.title?.trim() || !body.prompt?.trim() || !body.timing) {
         return ok({ ok: false, error: 'title, prompt and timing are required' }, 400)
       }
+      const sessionId = body.sessionId?.trim() || request.sessionId?.trim() || undefined
       const created = await manager.agentCreateSchedule({
-        ...(body.sessionId ? { sessionId: body.sessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
         title: body.title.trim(),
         prompt: body.prompt.trim(),
@@ -141,8 +142,9 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     method: ['PATCH', 'PUT'],
     pattern: '/agent/schedules/:scheduleId',
     policy: 'owner_or_cli_no_operator',
-    handler: async ({ manager, request, params }) => {
+    handler: async ({ manager, request, params, auth, url }) => {
       const body = bodyRecord(request.body) as {
+        sessionId?: unknown
         title?: unknown
         prompt?: unknown
         timing?: ScheduleCreateInputLike['timing']
@@ -153,14 +155,25 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
       if (body.active !== undefined && typeof body.active !== 'boolean') {
         return ok({ ok: false, error: 'active must be a boolean' }, 400)
       }
-      const updated = await manager.agentUpdateSchedule(params.scheduleId!, {
-        ...(typeof body.title === 'string' ? { title: body.title } : {}),
-        ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
-        ...(body.timing !== undefined ? { timing: body.timing } : {}),
-        ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
-        ...(typeof body.agentPreset === 'string' ? { agentPreset: body.agentPreset } : {}),
-        ...(typeof body.active === 'boolean' ? { active: body.active } : {}),
-      })
+      const rawSessionId =
+        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+        url.searchParams.get('sessionId')?.trim() ||
+        request.sessionId?.trim() ||
+        undefined
+      const updated = await manager.agentUpdateSchedule(
+        params.scheduleId!,
+        {
+          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+          ...(typeof body.title === 'string' ? { title: body.title } : {}),
+          ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+          ...(body.timing !== undefined ? { timing: body.timing } : {}),
+          ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
+          ...(typeof body.agentPreset === 'string' ? { agentPreset: body.agentPreset } : {}),
+          ...(typeof body.active === 'boolean' ? { active: body.active } : {}),
+        },
+        { enforceCliScope: auth.isCliAuthenticated },
+      )
       if (!updated.ok) {
         const status =
           updated.code === 'schedule_not_found'
@@ -177,8 +190,14 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     method: 'DELETE',
     pattern: '/agent/schedules/:scheduleId',
     policy: 'owner_or_cli_no_operator',
-    handler: async ({ manager, params }) => {
-      const deleted = await manager.agentDeleteSchedule(params.scheduleId!)
+    handler: async ({ manager, request, params, auth, url }) => {
+      const rawSessionId =
+        url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+      const deleted = await manager.agentDeleteSchedule(params.scheduleId!, {
+        ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+        ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+        enforceCliScope: auth.isCliAuthenticated,
+      })
       if (!deleted.ok) {
         const status =
           deleted.code === 'schedule_not_found'

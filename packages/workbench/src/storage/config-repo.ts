@@ -241,11 +241,43 @@ export class ConfigRepo {
       this.db.prepare('DELETE FROM groups WHERE bot_id = ?').run(id)
       // binding_aliases rows cascade automatically via FK ON DELETE CASCADE.
       this.db.prepare('DELETE FROM session_bindings WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM managed_sessions WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM triage_sessions WHERE bot_id = ?').run(id)
+      this.db
+        .prepare('DELETE FROM triage_context_scopes WHERE scope_key LIKE ?')
+        .run(`chat:${id}:%`)
       this.db.prepare('DELETE FROM bot_metrics WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM group_traffic WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM dream_states WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM dream_sessions WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM reminders WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM pending_turns WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM memory_entries_fts WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM memory_entries WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM telemetry_sender_profiles WHERE bot_id = ?').run(id)
+
+      const schedRows = this.db
+        .prepare('SELECT schedule_id, enabled, targets_json FROM schedule_bindings')
+        .all() as Array<{ schedule_id: string; enabled: number; targets_json: string }>
+      const updateSchedStmt = this.db.prepare(
+        'UPDATE schedule_bindings SET targets_json = ?, enabled = ?, updated_at_ms = ? WHERE schedule_id = ?',
+      )
+      const nowMs = Date.now()
+      for (const row of schedRows) {
+        try {
+          const parsedTargets = JSON.parse(row.targets_json) as Array<{
+            botId?: string
+            chatId?: string
+          }>
+          if (!Array.isArray(parsedTargets)) continue
+          const filtered = parsedTargets.filter((t) => t?.botId !== id)
+          if (filtered.length === parsedTargets.length) continue
+          const nextEnabled = filtered.length > 0 ? Number(row.enabled) : 0
+          updateSchedStmt.run(JSON.stringify(filtered), nextEnabled, nowMs, row.schedule_id)
+        } catch {
+          // Ignore malformed row.
+        }
+      }
       return true
     })
     if (deleted) {

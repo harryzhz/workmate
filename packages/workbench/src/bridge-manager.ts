@@ -82,6 +82,7 @@ import type {
   LarkBridgeConfig,
   LarkScheduleDeliveryMode,
   LarkScheduleNotifyOn,
+  LarkScheduleTarget,
 } from './types.js'
 import { WorkspaceGrouping } from './workspace-grouping.js'
 
@@ -1254,9 +1255,32 @@ export class LarkBridgeManager {
     return this.facade.agentCreateSchedule(input)
   }
 
+  assertCliScheduleScope(
+    scheduleId: string,
+    options?: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
+      readonly nextTargets?: readonly LarkScheduleTarget[]
+    },
+  ) {
+    return this.facade.assertCliScheduleScope(scheduleId, options)
+  }
+
+  assertCliReminderScope(
+    reminderId: string,
+    options?: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
+    },
+  ) {
+    return this.facade.assertCliReminderScope(reminderId, options)
+  }
+
   agentUpdateSchedule(
     scheduleId: string,
     input: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
       readonly title?: string
       readonly prompt?: string
       readonly timing?: ScheduleCreateInputLike['timing']
@@ -1264,12 +1288,20 @@ export class LarkBridgeManager {
       readonly agentPreset?: string
       readonly active?: boolean
     },
+    options?: { readonly enforceCliScope?: boolean },
   ) {
-    return this.facade.agentUpdateSchedule(scheduleId, input)
+    return this.facade.agentUpdateSchedule(scheduleId, input, options)
   }
 
-  agentDeleteSchedule(scheduleId: string) {
-    return this.facade.agentDeleteSchedule(scheduleId)
+  agentDeleteSchedule(
+    scheduleId: string,
+    options?: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
+      readonly enforceCliScope?: boolean
+    },
+  ) {
+    return this.facade.agentDeleteSchedule(scheduleId, options)
   }
 
   private shouldUseLoopbackSessionHandoff(base: string): boolean {

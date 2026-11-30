@@ -27,6 +27,7 @@ export interface OperatorAuthToken {
 
 export const OPERATOR_TOKEN_FILENAME = 'operator-token'
 export const OPERATOR_TOKEN_HEADER = 'x-workmate-operator'
+export const CLI_SESSION_ID_HEADER = 'x-workmate-session-id'
 export const EXTERNAL_SESSION_ID_HEADER = 'x-workmate-external-session-id'
 
 /**

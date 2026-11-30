@@ -1079,12 +1079,15 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
     explicitFlagSessionId ||
     envDshSessionId ||
     (envExternalSessionId ? `ext:${envExternalSessionId}` : undefined)
-  // Forward ambient external conversation ID alongside env DSH_SESSION_ID so the server
-  // can detect and fail-closed on cross-process env hijacks (skipped when --session is explicit).
-  defaultRequestHeaders =
-    !explicitFlagSessionId && envExternalSessionId
+  // Forward canonical/ext session ID and ambient external conversation ID on every CLI HTTP
+  // call so server-side scope checks and hijack detection apply uniformly across all subcommands.
+  const reqHeaders = {
+    ...(sessionId ? { 'x-workmate-session-id': sessionId } : {}),
+    ...(!explicitFlagSessionId && envExternalSessionId
       ? { 'x-workmate-external-session-id': envExternalSessionId }
-      : undefined
+      : {}),
+  }
+  defaultRequestHeaders = Object.keys(reqHeaders).length > 0 ? reqHeaders : undefined
   const qSession = sessionId ? `sessionId=${encodeURIComponent(sessionId)}` : ''
   const inAgentSession = Boolean(
     process.env.DSH_SESSION_ID ||
