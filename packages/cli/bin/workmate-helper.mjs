@@ -21,6 +21,8 @@ const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，�
   workmate users search <query> [--bot <botId>]
   workmate send [text] [选项]
   workmate silence [--reason <原因>] [--session <id>]
+  workmate approval request --tool <名称> [--reason <说明>] [--timeout <秒>] [--session <id>]
+  workmate approval list
   workmate history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
   workmate memory list [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
@@ -1272,6 +1274,50 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       }),
     )
     return
+  }
+
+  if (cmd === 'approval') {
+    const sub = positionals[1] || 'list'
+    if (sub === 'list') {
+      printJson(await apiRequest(endpoint, 'GET', '/approvals'))
+      return
+    }
+    if (sub === 'request') {
+      const toolName = String(flags.tool ?? positionals[2] ?? '').trim()
+      if (!toolName) {
+        throw new Error(
+          '用法：workmate approval request --tool <工具或操作名> [--reason <说明>] [--timeout <秒>] [--session <id>]',
+        )
+      }
+      const reason = String(flags.reason ?? positionals.slice(3).join(' ')).trim() || undefined
+      let timeoutMs
+      if (flags.timeout !== undefined) {
+        const secs = Number(flags.timeout)
+        if (!Number.isFinite(secs) || secs <= 0) {
+          throw new Error('--timeout 必须是大于 0 的秒数')
+        }
+        timeoutMs = Math.round(secs * 1000)
+      }
+      const data = await apiRequest(
+        endpoint,
+        'POST',
+        '/agent/approval/request',
+        {
+          ...(sessionId ? { sessionId } : {}),
+          toolName,
+          ...(reason ? { reason } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        },
+        undefined,
+        { retryOnReload: false },
+      )
+      printJson(data)
+      if (!data.approved) {
+        process.exitCode = 2
+      }
+      return
+    }
+    throw new Error('用法：workmate approval <request|list>')
   }
 
   if (cmd === 'send') {

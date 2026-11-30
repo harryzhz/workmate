@@ -1,10 +1,15 @@
 export {
   buildApprovalCard,
+  buildApprovalStatusCard,
   buildReminderConfirmCard,
   buildReminderNoticeCard,
   buildReminderStatusCard,
   buildReplyCard,
+  sanitizeApprovalReasonForCard,
   type ApprovalCardOptions,
+  type ApprovalStatusCardOptions,
+  type LarkApprovalDecision,
+  type LarkApprovalResolutionStatus,
   type ReplyCardImage,
   type ReplyCardOptions,
 } from './cards.js'
@@ -58,6 +63,7 @@ export {
 export {
   LarkBotTransport,
   type CardActionEvent,
+  type CardActionResult,
   type ExternalSelfMessageEvent,
   type LarkBotProfile,
   type LarkTransportCallbacks,

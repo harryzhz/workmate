@@ -46,6 +46,12 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
         if (req.path === '/dream-sessions/sess-dream-1' && req.method === 'DELETE') {
           return { ok: true, value: { ok: true } }
         }
+        if (req.path === '/approvals' && req.method === 'GET') {
+          return { ok: true, value: { ok: true, pending: [{ id: 'appr_1', toolName: 'bash' }], recent: [] } }
+        }
+        if (req.path === '/approvals/appr_1/decide' && req.method === 'POST') {
+          return { ok: true, value: { ok: true, pending: [] } }
+        }
         return { ok: false, error: { code: 'workmate/error', message: 'not_found' } }
       },
     }
@@ -76,6 +82,11 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
 
     await bridgeApi.deleteDreamSession('sess-dream-1')
 
+    const approvals = await bridgeApi.approvals()
+    expect(approvals.pending).toHaveLength(1)
+    const decided = await bridgeApi.decideApproval('appr_1', 'allow_once')
+    expect(decided.pending).toEqual([])
+
     await expect(bridgeApi.deleteBot('missing')).rejects.toThrow('not_found')
 
     expect(fetchSpy).not.toHaveBeenCalled()
@@ -98,6 +109,12 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
       },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/bindings' } },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/dream-sessions/sess-dream-1' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/approvals' } },
+      {
+        channel: '/api',
+        endpoint: 'workmate-rpc',
+        payload: { method: 'POST', path: '/approvals/appr_1/decide', body: { decision: 'allow_once' } },
+      },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/bots/missing' } },
     ])
   })

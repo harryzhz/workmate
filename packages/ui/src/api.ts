@@ -1,4 +1,5 @@
 import type {
+  ApprovalDecision,
   AuditEvent,
   AuthStatusPayload,
   AutoCreateBotInput,
@@ -28,10 +29,12 @@ import type {
   ObservabilityWindow,
   OpenPlatformAppsPayload,
   ManagedPluginId,
+  PendingToolApprovalView,
   PluginUpdateOperation,
   PluginUpdatesOverview,
   QrJobView,
   ReminderItem,
+  ResolvedToolApprovalView,
   RuntimeCatalogPayload,
   RuntimeConcurrencyConfig,
   RuntimeOption,
@@ -124,6 +127,13 @@ const seg = encodeURIComponent
 /** Typed client for the bridge's authenticated HTTP API. */
 export const bridgeApi = {
   cockpit: () => request<CockpitPayload>('/cockpit'),
+  approvals: () =>
+    request<{ pending: PendingToolApprovalView[]; recent: ResolvedToolApprovalView[] }>('/approvals'),
+  decideApproval: (approvalId: string, decision: ApprovalDecision) =>
+    post<{ ok: boolean; item?: ResolvedToolApprovalView; pending: PendingToolApprovalView[] }>(
+      `/approvals/${seg(approvalId)}/decide`,
+      { decision },
+    ),
   bots: async () => (await request<{ bots: BotRecord[] }>('/bots')).bots,
   groups: async () => (await request<{ groups: GroupView[] }>('/groups')).groups,
   bindings: async () => (await request<{ bindings: SessionBinding[] }>('/bindings')).bindings,

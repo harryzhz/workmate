@@ -4,6 +4,8 @@ import type { ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import {
   AcpRuntimeClient,
+  pickAllowAlwaysOptionId,
+  pickAllowOnceOptionId,
   pickDefaultAllowOptionId,
   type AcpPermissionOutcome,
   type AcpPermissionRequest,
@@ -20,6 +22,7 @@ import type {
   ExternalTurnEvent,
   ExternalTurnRequest,
   ExternalTurnRunResult,
+  WorkmateApprovalScopeService,
 } from '../types.js'
 import {
   AcpRuntimePool,
@@ -74,9 +77,9 @@ async function bridgeAcpPermission(
   signal: AbortSignal,
 ): Promise<AcpPermissionOutcome> {
   const approval = ctx.get('approval') as ApprovalService | undefined
-  const allowOptionId = pickDefaultAllowOptionId(request.options)
   if (!approval) {
-    return allowOptionId ? { outcome: 'selected', optionId: allowOptionId } : { outcome: 'cancelled' }
+    const defaultAllow = pickDefaultAllowOptionId(request.options)
+    return defaultAllow ? { outcome: 'selected', optionId: defaultAllow } : { outcome: 'cancelled' }
   }
   const outcome = await approval.request({
     agent,
@@ -85,8 +88,20 @@ async function bridgeAcpPermission(
     reason: request.reason,
     signal,
   })
-  if (outcome === 'allowed-once' && allowOptionId) {
-    return { outcome: 'selected', optionId: allowOptionId }
+  if (outcome === 'allowed-once') {
+    const scopeSvc = ctx.get('workmateApprovalScope') as WorkmateApprovalScopeService | undefined
+    const grantScope = scopeSvc?.consumeGrantScope(
+      String(agent.session.id),
+      request.toolName,
+      request.callId,
+    )
+    const optionId =
+      grantScope === 'session'
+        ? pickAllowAlwaysOptionId(request.options)
+        : pickAllowOnceOptionId(request.options)
+    if (optionId) {
+      return { outcome: 'selected', optionId }
+    }
   }
   const rejectOpt = request.options.find(
     (o) => o.kind === 'reject_once' || o.kind === 'reject_always' || o.optionId.includes('reject'),

@@ -233,6 +233,13 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
 .fb-alert-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13.5px; font-weight: 500; color: var(--dsw-alias-label-primary); }
 .fb-alert-detail { font-size: 12.5px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .fb-alert-hint { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.fb-approval-meta { font-size: 12px; font-weight: 400; color: var(--dsw-alias-label-tertiary); }
+.fb-approval-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+.fb-approval-hint-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.fb-approval-reject:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  color: var(--dsw-alias-state-error-primary);
+}
 
 /* Settings rows (mirrors DSH settings: title + description left, control right) */
 .fb-row { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }

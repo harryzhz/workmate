@@ -1597,6 +1597,9 @@ export function ObservabilityView({
           pluginUpdates={pluginUpdates}
           onOpenPluginUpdates={onOpenPluginUpdates}
           onOpenObservability={() => setPane('insights')}
+          onOpenSession={onOpenSession}
+          onRefreshOverview={onRefreshOverview}
+          onToast={onToast}
         />
       )}
 

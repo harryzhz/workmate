@@ -171,6 +171,7 @@ export function normalizeApiRouteLabel(method: string, segments: readonly string
   }
   if (s0 === 'memory') return `${method} /memory`
   if (
+    s0 === 'approvals' ||
     s0 === 'bindings' ||
     s0 === 'events' ||
     s0 === 'bots' ||

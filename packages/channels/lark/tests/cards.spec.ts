@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildApprovalCard,
+  buildApprovalStatusCard,
   buildReminderConfirmCard,
   buildReminderNoticeCard,
   buildReminderStatusCard,
   buildReplyCard,
   LarkBotConfigSchema,
   LarkReminderItemSchema,
+  sanitizeApprovalReasonForCard,
 } from '../src/index.js'
 
 function createBot() {
@@ -92,5 +94,70 @@ describe('Feishu Card JSON 2.0 width_mode configuration', () => {
       })
       expect(card.config).not.toHaveProperty('wide_screen_mode')
     }
+  })
+
+  it('builds interactive approval card with three decisions and redacts secrets/PII in reason', () => {
+    const rawReason =
+      'Deploy with Bearer secret_abc token=tok_123 sk-1234567890abcd contact user@example.com 13800138000'
+    const sanitized = sanitizeApprovalReasonForCard(rawReason)
+    expect(sanitized).toContain('Bearer [REDACTED]')
+    expect(sanitized).toContain('[REDACTED_SECRET]')
+    expect(sanitized).toContain('sk-[REDACTED]')
+    expect(sanitized).toContain('[已脱敏邮箱]')
+    expect(sanitized).toContain('[已脱敏号码]')
+    expect(sanitized).not.toContain('secret_abc')
+    expect(sanitized).not.toContain('user@example.com')
+    expect(sanitized).not.toContain('13800138000')
+
+    const card = buildApprovalCard({
+      approvalId: 'appr_demo_1',
+      toolName: 'bash',
+      reason: rawReason,
+      requesterName: 'Alex Chen',
+      timeoutMinutes: 5,
+      sessionUrl: 'http://127.0.0.1:3980/#session=s1',
+    }) as {
+      header: { title: { content: string }; template: string }
+      body: { elements: Array<Record<string, unknown>> }
+    }
+
+    expect(card.header.template).toBe('orange')
+    expect(card.header.title.content).toContain('bash')
+    const md = String(card.body.elements[0]?.content ?? '')
+    expect(md).toContain('Alex Chen')
+    expect(md).toContain('5 分钟')
+    expect(md).not.toContain('user@example.com')
+
+    const columns = (card.body.elements[1]?.columns as Array<{ elements: Array<{ value?: Record<string, unknown> }> }>) ?? []
+    const decisions = columns.map((c) => c.elements[0]?.value?.decision)
+    expect(decisions).toEqual(['allow_once', 'allow_session', 'reject'])
+
+    const approvedStatus = buildApprovalStatusCard({
+      toolName: 'bash',
+      reason: rawReason,
+      status: 'allowed_session',
+      operatorLabel: 'Alex Chen',
+      resolvedAtText: '12:30:00',
+    }) as {
+      header: { title: { content: string }; template: string }
+      body: { elements: Array<Record<string, unknown>> }
+    }
+    expect(approvedStatus.header.template).toBe('green')
+    expect(approvedStatus.body.elements.some((el) => el.tag === 'column_set')).toBe(false)
+
+    const timedOutStatus = buildApprovalStatusCard({
+      toolName: 'bash',
+      reason: '执行高危命令',
+      status: 'timed_out',
+    }) as { header: { template: string } }
+    expect(timedOutStatus.header.template).toBe('grey')
+
+    const rejectedStatus = buildApprovalStatusCard({
+      toolName: 'bash',
+      reason: '执行高危命令',
+      status: 'rejected',
+      operatorLabel: 'Sam',
+    }) as { header: { template: string } }
+    expect(rejectedStatus.header.template).toBe('red')
   })
 })

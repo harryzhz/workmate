@@ -20,6 +20,8 @@ export {
   normalizeAcpSessionUpdate,
   parseAcpCatalog,
   parseAcpInitializeResult,
+  pickAllowAlwaysOptionId,
+  pickAllowOnceOptionId,
   pickDefaultAllowOptionId,
 } from './event-normalizer.js'
 export { AcpStdioTransport, stripSshSessionEnv } from './stdio-transport.js'

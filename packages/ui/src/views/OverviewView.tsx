@@ -5,10 +5,12 @@ import { Avatar } from '../components/fields.js'
 import { resolveModelDisplayName, resolveRuntimeDisplayName } from '../components/options.js'
 import { formatTime } from '../state.js'
 import type {
+  ApprovalDecision,
   AuditEventKind,
   CockpitPayload,
   DiagnosticAlert,
   ModelGroup,
+  PendingToolApprovalView,
   PluginUpdatesOverview,
   RuntimeOption,
 } from '../types.js'
@@ -38,6 +40,9 @@ export function OverviewView({
   pluginUpdates,
   onOpenPluginUpdates,
   onOpenObservability,
+  onOpenSession,
+  onRefreshOverview,
+  onToast,
 }: {
   cockpit: CockpitPayload | null
   runtimes: readonly RuntimeOption[]
@@ -45,8 +50,13 @@ export function OverviewView({
   pluginUpdates?: PluginUpdatesOverview | null
   onOpenPluginUpdates?: () => void
   onOpenObservability?: () => void
+  onOpenSession?: (sessionId: string) => void
+  onRefreshOverview?: () => Promise<void> | void
+  onToast?: (text: string, ok?: boolean) => void
 }) {
   const [dismissedAlertIds, setDismissedAlertIds] = useState<Record<string, boolean>>({})
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string>('')
+  const [settledApprovalIds, setSettledApprovalIds] = useState<Record<string, boolean>>({})
 
   const inboundSpark = useMemo(
     () => (cockpit?.hourlySeries ?? []).map((h) => h.inbound),
@@ -63,6 +73,9 @@ export function OverviewView({
 
   if (!cockpit) return <div className="fb-card fb-empty">加载中…</div>
   const { summary, hourlySeries, botRows, topGroups, recentEvents } = cockpit
+  const pendingApprovals = (cockpit.pendingApprovals ?? []).filter(
+    (item) => !settledApprovalIds[item.id],
+  )
   const visibleAlerts = (cockpit.alerts ?? []).filter(
     (a) => a.severity !== 'info' && !dismissedAlertIds[a.id],
   )
@@ -73,6 +86,26 @@ export function OverviewView({
       await bridgeApi.clearSplitBrainAlert(alert.botId).catch(() => {})
     }
   }
+  const handleDecideApproval = async (item: PendingToolApprovalView, decision: ApprovalDecision) => {
+    if (decidingApprovalId) return
+    setDecidingApprovalId(item.id)
+    try {
+      await bridgeApi.decideApproval(item.id, decision)
+      setSettledApprovalIds((prev) => ({ ...prev, [item.id]: true }))
+      const label =
+        decision === 'allow_session'
+          ? `已批准本会话放行 ${item.toolName}`
+          : decision === 'allow_once'
+            ? `已允许本次执行 ${item.toolName}`
+            : `已拒绝执行 ${item.toolName}`
+      onToast?.(label, true)
+      await onRefreshOverview?.()
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : String(err), false)
+    } finally {
+      setDecidingApprovalId('')
+    }
+  }
   const slotTotals = hourlySeries.map((h) => Math.max(h.inbound, h.replied) + h.errors)
   const silent24h = summary.silentSkipped24h ?? 0
   const peakCount = summary.peakHourlyCount ?? Math.max(0, ...slotTotals)
@@ -81,6 +114,80 @@ export function OverviewView({
 
   return (
     <div className="fb-obs-stack">
+      {pendingApprovals.length > 0 && (
+        <div className="fb-card fb-alert-card">
+          {pendingApprovals.map((item) => {
+            const busy = decidingApprovalId === item.id
+            const chatLabel = item.chatName || (item.chatType === 'p2p' ? '私聊' : '群聊')
+            const metaText = [item.botName, chatLabel, item.requesterName]
+              .filter(Boolean)
+              .join(' · ')
+            return (
+              <div key={item.id} className="fb-alert-row">
+                <div className="fb-alert-main">
+                  <div className="fb-alert-head">
+                    <Tag tone="warning">待审批</Tag>
+                    <span className="fb-mono">{item.toolName}</span>
+                    {metaText && <span className="fb-approval-meta">{metaText}</span>}
+                  </div>
+                  <div className="fb-alert-detail">{item.reason}</div>
+                  <div className="fb-approval-hint-row">
+                    <span className="fb-alert-hint">
+                      {item.cardDeliveryError
+                        ? `飞书卡片投递异常（${item.cardDeliveryError}），可直接在此审批`
+                        : `截止 ${formatTime(item.expiresAtMs)} 未确认将自动拒绝`}
+                    </span>
+                    {onOpenSession && (
+                      <button
+                        type="button"
+                        className="fb-inline-jump"
+                        onClick={() => onOpenSession(item.sessionId)}
+                      >
+                        <span>查看会话</span>
+                        <IconChevronRightOutlineRegular size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="fb-approval-actions">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={Boolean(decidingApprovalId)}
+                    onClick={() => {
+                      void handleDecideApproval(item, 'allow_once')
+                    }}
+                  >
+                    {busy ? '处理中…' : '允许本次'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={Boolean(decidingApprovalId)}
+                    onClick={() => {
+                      void handleDecideApproval(item, 'allow_session')
+                    }}
+                  >
+                    本会话允许
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="fb-approval-reject"
+                    disabled={Boolean(decidingApprovalId)}
+                    onClick={() => {
+                      void handleDecideApproval(item, 'reject')
+                    }}
+                  >
+                    拒绝
+                  </Button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
       {updatablePlugins.length > 0 && onOpenPluginUpdates && (
         <div className="fb-card fb-alert-card">
           <div className="fb-alert-row">

@@ -31,10 +31,20 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
+export interface WorkmateApprovalScopeService {
+  /**
+   * Consumes whether the most recent `'allowed-once'` approval outcome for `(sessionId, toolName, callId)`
+   * was granted for the entire live session (`'session'`) vs single invocation (`'once'`).
+   */
+  consumeGrantScope(sessionId: string, toolName: string, callId?: string): 'once' | 'session' | undefined
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Read-only catalog and profile registry of enabled external runtimes, provided by `workmate-runtimes`. */
     externalRuntimes: ExternalRuntimeRegistry
+    /** Optional session-level approval grant scope bridge registered by `@workmate/workbench`. */
+    workmateApprovalScope?: WorkmateApprovalScopeService
   }
 }
 

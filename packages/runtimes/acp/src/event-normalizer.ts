@@ -372,9 +372,19 @@ export function normalizeAcpPermissionRequest(params: unknown): AcpPermissionReq
   }
 }
 
-export function pickDefaultAllowOptionId(options: readonly AcpPermissionOption[]): string | undefined {
+export function pickAllowOnceOptionId(options: readonly AcpPermissionOption[]): string | undefined {
+  const allowOnce = options.find((o) => o.kind === 'allow_once' || o.optionId === 'allow_once')
+  if (allowOnce) return allowOnce.optionId
+  const allowAlways = options.find((o) => o.kind === 'allow_always' || o.optionId === 'allow_always')
+  return allowAlways?.optionId ?? options[0]?.optionId
+}
+
+export function pickAllowAlwaysOptionId(options: readonly AcpPermissionOption[]): string | undefined {
   const allowAlways = options.find((o) => o.kind === 'allow_always' || o.optionId === 'allow_always')
   if (allowAlways) return allowAlways.optionId
-  const allowOnce = options.find((o) => o.kind === 'allow_once' || o.optionId === 'allow_once')
-  return allowOnce?.optionId ?? options[0]?.optionId
+  return pickAllowOnceOptionId(options)
+}
+
+export function pickDefaultAllowOptionId(options: readonly AcpPermissionOption[]): string | undefined {
+  return pickAllowAlwaysOptionId(options)
 }

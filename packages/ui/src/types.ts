@@ -763,6 +763,41 @@ export interface DiagnosticAlert {
   timestampMs: number
 }
 
+export type ApprovalDecision = 'allow_once' | 'allow_session' | 'reject'
+
+export type ApprovalResolutionStatus =
+  | 'allowed_once'
+  | 'allowed_session'
+  | 'rejected'
+  | 'timed_out'
+  | 'cancelled'
+
+export interface PendingToolApprovalView {
+  id: string
+  sessionId: string
+  botId: string
+  botName: string
+  chatId: string
+  chatName?: string
+  chatType: 'p2p' | 'group'
+  toolName: string
+  callId?: string
+  reason: string
+  requesterOpenId?: string
+  requesterName?: string
+  cardMessageId?: string
+  cardDeliveryError?: string
+  sessionUrl?: string
+  createdAtMs: number
+  expiresAtMs: number
+}
+
+export interface ResolvedToolApprovalView extends PendingToolApprovalView {
+  status: ApprovalResolutionStatus
+  resolvedAtMs: number
+  decidedBy?: string
+}
+
 export interface CockpitPayload {
   summary: {
     serviceHealthy: boolean
@@ -787,6 +822,7 @@ export interface CockpitPayload {
     proactiveSamples24h?: number
   }
   alerts?: DiagnosticAlert[]
+  pendingApprovals?: PendingToolApprovalView[]
   hourlySeries: Array<{
     hourKey: string
     label: string

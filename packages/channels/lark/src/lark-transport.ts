@@ -75,12 +75,17 @@ export interface TransportDiagnosticsSnapshot {
   readonly sdkErrors: readonly LarkSdkErrorRecord[]
 }
 
+export interface CardActionResult {
+  readonly toast?: string
+  readonly toastType?: 'info' | 'success' | 'warning' | 'error'
+}
+
 export interface LarkTransportCallbacks {
   readonly onMessage: (message: InboundLarkMessage) => Promise<void> | void
   readonly onMessageRecalled?: (event: RecalledLarkMessageEvent) => Promise<void> | void
   readonly onCardAction?: (
     action: CardActionEvent,
-  ) => Promise<{ toast?: string } | void> | { toast?: string } | void
+  ) => Promise<CardActionResult | void> | CardActionResult | void
   readonly onChatMembershipChange?: () => Promise<void> | void
   readonly onBotAddedToChat?: (event: BotAddedToChatEvent) => Promise<void> | void
   readonly onExternalSelfMessage?: (event: ExternalSelfMessageEvent) => void
@@ -494,7 +499,7 @@ export class LarkBotTransport {
           if (!event || !this.callbacks.onCardAction) return {}
           const result = await this.callbacks.onCardAction(event)
           if (result?.toast) {
-            return { toast: { type: 'info', content: result.toast } }
+            return { toast: { type: result.toastType ?? 'info', content: result.toast } }
           }
           return {}
         } catch (err) {

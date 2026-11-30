@@ -8,6 +8,7 @@ import {
   slugifyBotId,
   type BotAddedToChatEvent,
   type CardActionEvent,
+  type CardActionResult,
   type DiscoveredLarkChat,
   type InboundLarkMessage,
   type LarkBaselineEventSyncResult,
@@ -87,7 +88,7 @@ export interface BotConnectionPoolHost {
     transport: LarkBotTransport,
     event: RecalledLarkMessageEvent,
   ) => Promise<void> | void
-  readonly onCardAction: (action: CardActionEvent) => Promise<{ toast?: string } | void>
+  readonly onCardAction: (action: CardActionEvent) => Promise<CardActionResult | void>
   readonly onBotReady: (botId: string) => void
 }
 
