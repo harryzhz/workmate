@@ -85,6 +85,7 @@ describe('BotConnectionPool.handleBotAddedToChat', () => {
     const savedGroup = store.getGroup(bot.id, 'oc_new_1')
     expect(savedGroup?.enabled).toBe(true)
     expect(savedGroup?.chatName).toBe('新项目群')
+    expect(savedGroup?.replyFormat).toBe('inherit')
     expect(syncGroup).toHaveBeenCalledWith(bot.id, 'oc_new_1')
     expect(sendReply).toHaveBeenCalledTimes(1)
     expect(sendReply).toHaveBeenCalledWith(

@@ -197,12 +197,15 @@ function buildDefaultNewBotTierRoutingConfig(
   if (runtimes.length > 0 && !hasRecommendedTierRoutingCandidate(runtimes)) {
     return cloneTierRouting()
   }
-  return buildPresetTierRouting('recommended', {
-    runtimes,
-    ...(defaultAgentPreset ? { defaultAgentPreset } : {}),
-    ...(defaultProfileId ? { defaultProfileId } : {}),
-    ...(defaultModel ? { defaultModel } : {}),
-  })
+  return {
+    ...buildPresetTierRouting('recommended', {
+      runtimes,
+      ...(defaultAgentPreset ? { defaultAgentPreset } : {}),
+      ...(defaultProfileId ? { defaultProfileId } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
+    }),
+    enabled: false,
+  }
 }
 
 export function newBotConfig(
@@ -264,7 +267,7 @@ export function newBotConfig(
     substituteMode: cloneSubstituteMode(undefined, ['user']),
     router: {
       ...DEFAULT_ROUTER_CONFIG,
-      enabled: true,
+      enabled: false,
       scope: 'all_group',
       timeoutMs: 15_000,
       bypass: cloneRouterBypass(DEFAULT_ROUTER_BYPASS),

@@ -1106,7 +1106,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       replyFooterSignature: true,
       signature: 'AI 可能出错，请谨慎判断结果~',
       router: expect.objectContaining({
-        enabled: true,
+        enabled: false,
         scope: 'all_group',
         timeoutMs: 15_000,
         maxTriageImages: 5,
@@ -1114,6 +1114,9 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
         contextTtlMinutes: 30,
         includeLastReply: true,
         coalesceQueuedMessages: true,
+        tierRouting: expect.objectContaining({
+          enabled: false,
+        }),
       }),
       experimental: expect.objectContaining({
         dreaming: expect.objectContaining({
@@ -1155,7 +1158,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       replyMode: 'new-topic',
       receivedReactionEmoji: 'inherit',
       intermediateMessages: 'inherit',
-      replyFormat: 'text',
+      replyFormat: 'inherit',
       dshSessionLinkInCard: 'inherit',
       sessionLinkGuestReadOnly: 'inherit',
       replyFooterModel: 'inherit',
@@ -1163,7 +1166,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       signature: '',
     })
 
-    // 3. First PUT /groups with minimal payload persists new-group conversation defaults
+    // 3. First PUT /groups with minimal payload persists new-group conversation defaults (inheriting card reply)
     const enabledRes = await invokeHandler(handler, {
       method: 'PUT',
       url: '/api/workmate/groups/bot-defaults/oc_new_group',
@@ -1174,12 +1177,20 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       enabled: true,
       idleCloseMinutes: 360,
       replyMode: 'new-topic',
-      replyFormat: 'text',
+      replyFormat: 'inherit',
       mentionTriggerMode: 'inherit',
       sessionMode: 'inherit',
     })
 
-    // 4. Switching idleCloseMinutes back to inherit (null) is preserved across subsequent partial updates
+    // 4. Switching idleCloseMinutes back to inherit (null) and overriding replyFormat is preserved across subsequent partial updates
+    const overrideFormatRes = await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/workmate/groups/bot-defaults/oc_new_group',
+      body: { replyFormat: 'text' },
+    })
+    expect(overrideFormatRes.status).toBe(200)
+    expect(overrideFormatRes.json.group).toMatchObject({ replyFormat: 'text' })
+
     const inheritIdleRes = await invokeHandler(handler, {
       method: 'PUT',
       url: '/api/workmate/groups/bot-defaults/oc_new_group',
