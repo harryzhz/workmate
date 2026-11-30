@@ -34,6 +34,7 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 
 - **目录组织约定**：同类多实现模块统一采用子目录分组（`packages/<类别>/<实现>`，如 `packages/channels/lark`、`packages/runtimes/*`），禁止使用连字符平铺（如 `channel-xxx`）。
 - **防腐层与能力驱动**：`packages/channels/lark` 不得依赖任何 `@deepseek-ai/*` 包；工作台与前端统一经 `RuntimeCatalog` / `/api/workmate/runtimes` 动态发现运行时能力，禁止硬编码引擎分支或各 Agent 私有记忆路径。
+- **整洁架构与代码设计红线**：新增或重构代码必须遵守 [docs/guidelines/code-design.md](./docs/guidelines/code-design.md)（单一职责高内聚拆分、源码文件 > 600 行评估拆分 / > 1,000 行禁继续堆砌、函数简洁低嵌套、SSOT 零复制粘贴、零死代码、SQLite 聚合下推与内存/定时器有界可回收、宿主兼容隔离与异常显式传播）。
 - **鉴权与会话安全**：`/api/workmate/*` 与 `/api/workmate-rpc` 必须显式执行 `ctx.connection.admit(req)` 或受限 CLI Bearer Token 的 fail-closed 鉴权；敏感端点严格限定 Owner，绝不向群聊消息泄露主 `launchToken`。
 - **UI 规范与验收标准一致**：修改 `packages/ui` 与 `packages/brand` 必须遵守 [docs/guidelines/ui.md](./docs/guidelines/ui.md)（简洁美观、信息减法优先、复用 `--dsw-*` 令牌零硬编码颜色、所有页面共用统一自适应 `.fb-container`、局部交互不扰全局、配置控件右对齐与原位下钻防双弹框）。
 - **开源与隐私红线**：仓库面向 GitHub 公开，严禁提交真实凭据、Token、运行期状态文件、真实飞书 ID（`cli_*`/`ou_*`/`oc_*`/`on_*`/`om_*`）、真实群名、宿主机真实路径或未脱敏媒体资源，提交前必过 `pnpm run check:privacy`（详见 [SECURITY.md](./SECURITY.md)）。
@@ -45,6 +46,7 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 | 涉及场景 | 文档 | 内容摘要 |
 | --- | --- | --- |
 | 新建 worktree / 提 PR / E2E 验收 / 发版与隐私自检 | [docs/guidelines/development.md](./docs/guidelines/development.md) | Worktree + 分支 + PR 标准流程、隔离 E2E 实测规范、Commit 约定与脱敏清单 |
+| 编写新模块 / 架构重构 / 性能优化 / PR Review（**必读**） | [docs/guidelines/code-design.md](./docs/guidelines/code-design.md) | 整洁架构依赖方向、文件/函数体积红线、SSOT 零脏代码、SQLite 下推与有界资源治理 |
 | 修改前端界面、弹窗、表单或样式（**必读**） | [docs/guidelines/ui.md](./docs/guidelines/ui.md) | 审美基线（简洁/美观/克制）、设计令牌、布局对齐、交互边界与四维 UI 验收门禁 |
 | 改动包分层 / 鉴权路由 / 会话接管 / 目录边界 | [docs/architecture/overview.md](./docs/architecture/overview.md) | 一体化模块分层、能力驱动边界、产物目录、HTTP/RPC 与会话接管约束 |
 | 改动消息路由、话题复用、代答/监听或自动归档 | [docs/architecture/session-management.md](./docs/architecture/session-management.md) | 五级入站路由、多路由别名索引、`SessionActor` 状态机与典型配置场景 |
