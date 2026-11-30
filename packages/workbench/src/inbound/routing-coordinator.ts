@@ -6,6 +6,8 @@ import {
   normalizeReplyText,
   replaceMentionKeysWithNames,
   resolveEffectiveRouterConfig,
+  sanitizeHistoryImageKeys,
+  selectRecentContextImages,
   selectWeightedTierTarget,
   shouldFastBypassTriage,
   type EffectiveRouterConfig,
@@ -13,9 +15,11 @@ import {
   type LarkBotConfig,
   type LarkBotTransport,
   type LarkGroupConfig,
+  type RecentContextImageRef,
   type SendLarkReplyResult,
   type TaskDifficultyTier,
   type TierRoutingTarget,
+  type TriageHistoryEntry,
 } from '@workmate/channel-lark'
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
 import { buildRuntimeConcurrencyKey } from '../runtime-concurrency.js'
@@ -159,15 +163,18 @@ export class TurnRoutingCoordinator {
       typeof transport.getCachedUserName === 'function'
         ? transport.getCachedUserName(msg.senderOpenId)
         : undefined
+    const imageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
     const timestampMs = msg.createTimeMs || Date.now()
     this.host.triage.context.recordChatMessage(
       chatScopeKey,
       {
         role: 'user',
+        ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
         ...(cachedName ? { senderName: cachedName } : {}),
         text,
         timestampMs,
         messageId: msg.messageId,
+        ...(imageKeys ? { imageKeys } : {}),
       },
       { ...(threadRouteKey ? { routeKey: threadRouteKey } : {}), now: timestampMs },
     )
@@ -179,10 +186,12 @@ export class TurnRoutingCoordinator {
           chatScopeKey,
           {
             role: 'user',
+            senderOpenId: msg.senderOpenId,
             senderName: resolvedName,
             text,
             timestampMs,
             messageId: msg.messageId,
+            ...(imageKeys ? { imageKeys } : {}),
           },
           { ...(threadRouteKey ? { routeKey: threadRouteKey } : {}), now: timestampMs },
         )
@@ -273,6 +282,57 @@ export class TurnRoutingCoordinator {
     }
   }
 
+  selectRecentContextImagesForTurn(input: {
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly routerConfig: EffectiveRouterConfig
+    readonly chatScopeKey: string
+    readonly nowMs: number
+    readonly senderName?: string
+    readonly recentMessages?: readonly TriageHistoryEntry[]
+    readonly extraImageTargets?: readonly ImageRefTarget[]
+    readonly prefetchedQuote?: PrefetchedQuotedMessage
+    readonly excludeMessageIds?: ReadonlySet<string>
+    readonly maxImages?: number
+  }): readonly RecentContextImageRef[] {
+    if (!this.host.triage || input.msg.chatType !== 'group') return []
+    const currentHasImages =
+      input.msg.imageKeys.length > 0 ||
+      input.msg.msgType === 'image' ||
+      (input.extraImageTargets?.length ?? 0) > 0 ||
+      (input.prefetchedQuote?.imageKeys.length ?? 0) > 0
+    if (currentHasImages || Boolean(input.msg.parentId)) return []
+
+    const recentMessages =
+      input.recentMessages ??
+      this.host.triage.context.getRecentMessages(input.decision.routeKey, input.chatScopeKey, {
+        ttlMs: input.routerConfig.contextTtlMinutes * 60_000,
+        maxCount: input.routerConfig.recentMessageCount,
+        now: input.nowMs,
+        excludeMessageId: input.msg.messageId,
+      })
+    if (recentMessages.length === 0) return []
+
+    const excludeIds = new Set<string>(input.excludeMessageIds ?? [])
+    excludeIds.add(input.msg.messageId)
+    if (input.prefetchedQuote?.messageId) excludeIds.add(input.prefetchedQuote.messageId)
+    for (const target of input.extraImageTargets ?? []) {
+      excludeIds.add(target.messageId)
+    }
+
+    return selectRecentContextImages({
+      recentMessages,
+      nowMs: input.nowMs,
+      trigger: input.decision.trigger,
+      ...(input.msg.senderOpenId ? { currentSenderOpenId: input.msg.senderOpenId } : {}),
+      ...(input.senderName ? { currentSenderName: input.senderName } : {}),
+      currentHasImages,
+      hasExplicitQuote: Boolean(input.msg.parentId),
+      excludeMessageIds: excludeIds,
+      ...(input.maxImages !== undefined ? { maxImages: input.maxImages } : {}),
+    })
+  }
+
   async evaluateAndHandleTriage(input: {
     readonly bot: LarkBotConfig
     readonly transport: LarkBotTransport
@@ -294,6 +354,7 @@ export class TurnRoutingCoordinator {
     readonly triageNote?: string
     readonly triageSessionId?: string
     readonly routedRuntime?: RoutedTierSelection
+    readonly recentContextImages?: readonly RecentContextImageRef[]
   }> {
     const {
       bot,
@@ -372,12 +433,29 @@ export class TurnRoutingCoordinator {
         })
         return { handled: true }
       }
+      const bypassExcludeIds = initialBinding
+        ? this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
+        : undefined
+      const bypassRecentContextImages = this.selectRecentContextImagesForTurn({
+        msg,
+        decision,
+        routerConfig,
+        chatScopeKey,
+        nowMs: startedMs,
+        ...(senderName ? { senderName } : {}),
+        ...(extraImageTargets.length > 0 ? { extraImageTargets } : {}),
+        ...(prefetchedQuote ? { prefetchedQuote } : {}),
+        ...(bypassExcludeIds ? { excludeMessageIds: bypassExcludeIds } : {}),
+      })
+      const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
       this.host.triage?.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
         role: 'user',
+        ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
         ...(senderName ? { senderName } : {}),
         text: decision.userText,
         timestampMs: startedMs,
         messageId: msg.messageId,
+        ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
       })
       let bypassRouted: RoutedTierSelection | undefined
       if (
@@ -406,6 +484,9 @@ export class TurnRoutingCoordinator {
         handled: false,
         ...(bypass.reason ? { triageNote: bypassSummary } : {}),
         ...(bypassRouted ? { routedRuntime: bypassRouted } : {}),
+        ...(bypassRecentContextImages.length > 0
+          ? { recentContextImages: bypassRecentContextImages }
+          : {}),
       }
     }
 
@@ -455,13 +536,60 @@ export class TurnRoutingCoordinator {
         ? this.registry.listActiveChatListeners(bot.id, msg.chatId, msg.messageId)
         : []
 
+    const recentMessages = this.host.triage!.context.getRecentMessages(
+      decision.routeKey,
+      chatScopeKey,
+      {
+        ttlMs: routerConfig.contextTtlMinutes * 60_000,
+        maxCount: routerConfig.recentMessageCount,
+        now: startedMs,
+        excludeMessageId: msg.messageId,
+      },
+    )
+    const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
+    // Record inbound context immediately after snapshotting prior history so a rapid
+    // follow-up message arriving while this triage call is in flight still sees it.
+    this.host.triage!.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
+      role: 'user',
+      ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+      ...(senderName ? { senderName } : {}),
+      text: decision.userText,
+      timestampMs: startedMs,
+      messageId: msg.messageId,
+      ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
+    })
+
+    const totalImageCount =
+      Math.max(msg.imageKeys.length, msg.msgType === 'image' ? 1 : 0) +
+      quotedImageTargets.length +
+      extraImageTargets.length
+    const sessionExcludeIds = existingBinding
+      ? this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
+      : undefined
+    const candidateRecentContextImages = this.selectRecentContextImagesForTurn({
+      msg,
+      decision,
+      routerConfig,
+      chatScopeKey,
+      nowMs: startedMs,
+      ...(senderName ? { senderName } : {}),
+      recentMessages,
+      ...(extraImageTargets.length > 0 ? { extraImageTargets } : {}),
+      ...(prefetchedQuote ? { prefetchedQuote } : {}),
+      ...(sessionExcludeIds ? { excludeMessageIds: sessionExcludeIds } : {}),
+    })
+    const triageRecentImageBudget = Math.max(
+      0,
+      Math.floor(routerConfig.maxTriageImages) - totalImageCount,
+    )
+    const triageRecentContextImages =
+      totalImageCount === 0 && triageRecentImageBudget > 0
+        ? candidateRecentContextImages.slice(0, triageRecentImageBudget)
+        : []
+
     const linkedTriageSignal = linkAbortSignals([this.host.shutdownSignal, cancelSignal])
     let result: Awaited<ReturnType<LlmTriageService['evaluate']>>
     try {
-      const totalImageCount =
-        Math.max(msg.imageKeys.length, msg.msgType === 'image' ? 1 : 0) +
-        quotedImageTargets.length +
-        extraImageTargets.length
       result = await this.host.triage!.evaluate({
         bot,
         ...(groupConfig ? { group: groupConfig } : {}),
@@ -470,6 +598,7 @@ export class TurnRoutingCoordinator {
         routerConfig,
         ...(senderName ? { senderName } : {}),
         ...(resolvedChatName ? { resolvedChatName } : {}),
+        recentMessages,
         ...(prefetchedQuote
           ? {
               quotedMessage: {
@@ -490,7 +619,16 @@ export class TurnRoutingCoordinator {
                   ...(sig ? { signal: sig } : {}),
                 }),
             }
-          : {}),
+          : triageRecentContextImages.length > 0
+            ? {
+                recentContextImageCount: triageRecentContextImages.length,
+                loadRecentContextImages: (sig) =>
+                  mediaCache.admitImages(this.host.ctx, transport, triageRecentContextImages, {
+                    maxCount: triageRecentContextImages.length,
+                    ...(sig ? { signal: sig } : {}),
+                  }),
+              }
+            : {}),
         hasActiveWorker,
         workerBusy,
         ...(activeChatListeners.length > 0 ? { activeChatListeners } : {}),
@@ -530,14 +668,6 @@ export class TurnRoutingCoordinator {
       })
       return { handled: true }
     }
-
-    this.host.triage!.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
-      role: 'user',
-      ...(senderName ? { senderName } : {}),
-      text: decision.userText,
-      timestampMs: startedMs,
-      messageId: msg.messageId,
-    })
 
     if (this.host.isDisposed()) return { handled: true }
 
@@ -715,6 +845,9 @@ export class TurnRoutingCoordinator {
       triageNote: `${prefix}：${result.verdict.reason}${routedSuffix}${fallbackDiag}（${result.durationMs}ms）`,
       ...(result.triageSessionId ? { triageSessionId: result.triageSessionId } : {}),
       ...(routedRuntime ? { routedRuntime } : {}),
+      ...(candidateRecentContextImages.length > 0
+        ? { recentContextImages: candidateRecentContextImages }
+        : {}),
     }
   }
 }

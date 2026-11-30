@@ -3,6 +3,10 @@ import {
   replaceMentionKeysWithNames,
   stripBotMentions,
 } from './message-parser.js'
+import {
+  composeRecentContextImagesReminder,
+  type AttachedRecentContextImageSummary,
+} from './recent-context-images.js'
 import { SILENT_REPLY_SENTINEL } from './reply-text.js'
 import {
   resolveEffectiveAgentRuntime,
@@ -271,6 +275,8 @@ export interface LarkConversationContextInput {
   readonly useCard?: boolean
   readonly includeFullGuide?: boolean
   readonly prefetchedQuote?: PrefetchedQuotedMessageSummary
+  /** Attached images automatically carried over from very recent prior group messages. */
+  readonly recentContextImages?: readonly AttachedRecentContextImageSummary[]
   /**
    * True when `msg.parentId` was already injected into an earlier turn (or an earlier
    * message in the same coalesced batch) of this session, so its full text and images
@@ -362,6 +368,10 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
         )
       }
     }
+  }
+  const recentContextImagesBlock = composeRecentContextImagesReminder(input.recentContextImages)
+  if (recentContextImagesBlock) {
+    bodyLines.push(recentContextImagesBlock)
   }
   if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
     bodyLines.push(

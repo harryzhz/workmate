@@ -2,12 +2,14 @@ import {
   MessageDeduplicator,
   normalizeReplyText,
   resolveEffectiveRouterConfig,
+  sanitizeHistoryImageKeys,
   shouldRunTriage,
   type InboundLarkMessage,
   type LarkBotConfig,
   type LarkBotTransport,
   type LarkGroupConfig,
   type RecalledLarkMessageEvent,
+  type RecentContextImageRef,
 } from '@workmate/channel-lark'
 import { InboundPayloadHydrator } from './inbound/payload-hydrator.js'
 import { TurnRecoveryCoordinator } from './inbound/recovery-coordinator.js'
@@ -485,6 +487,7 @@ export class InboundPipeline {
       const chatScopeKey = `chat:${bot.id}:${msg.chatId}`
       let triageNote: string | undefined
       let triageSessionId: string | undefined
+      let recentContextImages: readonly RecentContextImageRef[] | undefined
       let routedDecision: AgentDecision = decision
 
       if (
@@ -525,6 +528,7 @@ export class InboundPipeline {
         }
         triageNote = triageOutcome.triageNote
         triageSessionId = triageOutcome.triageSessionId
+        recentContextImages = triageOutcome.recentContextImages
         if (triageOutcome.routedRuntime) {
           const rt = triageOutcome.routedRuntime
           routedDecision = {
@@ -542,12 +546,30 @@ export class InboundPipeline {
           }
         }
       } else if (!recovery && this.host.triage && msg.chatType === 'group') {
+        const excludeIds = this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
+        const picked = this.routing.selectRecentContextImagesForTurn({
+          msg,
+          decision,
+          routerConfig,
+          chatScopeKey,
+          nowMs: startedMs,
+          ...(senderName ? { senderName } : {}),
+          ...(debounced?.extraImageTargets?.length
+            ? { extraImageTargets: debounced.extraImageTargets }
+            : {}),
+          ...(prefetchedQuote ? { prefetchedQuote } : {}),
+          ...(excludeIds.size > 0 ? { excludeMessageIds: excludeIds } : {}),
+        })
+        if (picked.length > 0) recentContextImages = picked
+        const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
         this.host.triage.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
           role: 'user',
+          ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
           ...(senderName ? { senderName } : {}),
           text: decision.userText,
           timestampMs: startedMs,
           messageId: msg.messageId,
+          ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
         })
       }
 
@@ -629,6 +651,7 @@ export class InboundPipeline {
           ...(debounced?.extraImageTargets?.length
             ? { extraImageTargets: debounced.extraImageTargets }
             : {}),
+          ...(recentContextImages?.length ? { recentContextImages } : {}),
           ...(prefetchedQuote ? { prefetchedQuote } : {}),
           traceId,
           ...(senderName ? { senderName } : {}),
@@ -723,6 +746,7 @@ export class InboundPipeline {
           ...(debounced?.extraImageTargets?.length
             ? { extraImageTargets: debounced.extraImageTargets }
             : {}),
+          ...(recentContextImages?.length ? { recentContextImages } : {}),
           ...(prefetchedQuote ? { prefetchedQuote } : {}),
           traceId,
           ...(senderName ? { senderName } : {}),

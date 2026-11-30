@@ -6,18 +6,23 @@ import {
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
   TRIAGE_PROMPT_VARIABLES,
+  buildAttachedRecentContextImageSummaries,
   buildRouteKey,
   buildTriageSystemPrompt,
   buildTriageSystemPromptVars,
   buildTriageUserMessage,
   composeCoalescedUserText,
   composeLarkContextReminder,
+  composeRecentContextImagesReminder,
   composeRouterHandoffReminder,
   decideLarkRouting,
   detectImageMediaType,
+  extractRecentContextImageMessageIdsFromText,
   parseTriageVerdict,
   renderTriageSystemPrompt,
   resolveEffectiveRouterConfig,
+  sanitizeHistoryImageKeys,
+  selectRecentContextImages,
   shouldFastBypassTriage,
   shouldRunTriage,
   type AgentRoutingDecision,
@@ -531,7 +536,7 @@ describe('Smart triage config, per-group overrides & protocol', () => {
     expect(sysWithPeerMentions).toContain('显式 @ 了 Alex')
     expect(sysWithPeerMentions).toContain('优先选择 `silent`')
     expect(sysWithPeerMentions).toContain('即便位于活跃话题中或附带截图')
-    expect(sysWithPeerMentions).toContain('若面向本智能体的消息或引用消息附带图片')
+    expect(sysWithPeerMentions).toContain('若面向本智能体的消息、引用消息或 `<recent_context>` 附带图片')
 
     const longIncoming = `超长日志正文-${'X'.repeat(4000)}-TAIL_MARKER`
     const longLastReply = `上一轮完整回复-${'Y'.repeat(1200)}-LAST_REPLY_END`
@@ -920,5 +925,160 @@ describe('Smart triage config, per-group overrides & protocol', () => {
     })
     expect(mentionPrompt).toContain('纯表情包/梗图/生活趣图')
     expect(mentionPrompt).toContain('业务图表/报错截图')
+    expect(mentionPrompt).toContain('严禁因为缺少前文上下文或看不到 `<recent_context>` 中未附带的图片')
+  })
+
+  it('selects recent context images with 2-minute window, same-sender priority, mention tail fallback, and prompt annotations', () => {
+    const now = 1_700_000_200_000
+    expect(sanitizeHistoryImageKeys([' img_1 ', '', 'img_1', 'img_2', 'img_3', 'img_4', 'img_5', 'img_6'])).toEqual([
+      'img_1',
+      'img_2',
+      'img_3',
+      'img_4',
+      'img_5',
+    ])
+    expect(sanitizeHistoryImageKeys([])).toBeUndefined()
+
+    const recentMessages = [
+      {
+        role: 'user' as const,
+        senderOpenId: 'ou_alex',
+        senderName: 'Alex',
+        text: '[image]',
+        timestampMs: now - 150_000, // > 2 minutes old -> expired
+        messageId: 'om_old',
+        imageKeys: ['img_expired'],
+      },
+      {
+        role: 'user' as const,
+        senderOpenId: 'ou_alex',
+        senderName: 'Alex',
+        text: '先发一张旧截图',
+        timestampMs: now - 40_000,
+        messageId: 'om_a1',
+        imageKeys: ['img_a1'],
+      },
+      {
+        role: 'user' as const,
+        senderOpenId: 'ou_sam',
+        senderName: 'Sam',
+        text: '[image]',
+        timestampMs: now - 20_000,
+        messageId: 'om_s1',
+        imageKeys: ['img_s1'],
+      },
+      {
+        role: 'user' as const,
+        senderOpenId: 'ou_alex',
+        senderName: 'Alex',
+        text: '[image]',
+        timestampMs: now - 7_000,
+        messageId: 'om_a2',
+        imageKeys: ['img_a2_1', 'img_a2_2'],
+      },
+    ]
+
+    // 1. Same sender within 2m: picks newest up to 2 images in chronological order
+    const sameSenderPicked = selectRecentContextImages({
+      recentMessages,
+      nowMs: now,
+      trigger: 'listener',
+      currentSenderOpenId: 'ou_alex',
+      currentSenderName: 'Alex',
+      currentHasImages: false,
+      hasExplicitQuote: false,
+    })
+    expect(sameSenderPicked.map((i) => `${i.messageId}:${i.imageKey}`)).toEqual([
+      'om_a2:img_a2_1',
+      'om_a2:img_a2_2',
+    ])
+
+    // 2. Excluding newest message falls back to earlier in-window same-sender image (not expired one)
+    const afterExclude = selectRecentContextImages({
+      recentMessages,
+      nowMs: now,
+      trigger: 'listener',
+      currentSenderOpenId: 'ou_alex',
+      currentHasImages: false,
+      hasExplicitQuote: false,
+      excludeMessageIds: new Set(['om_a2']),
+    })
+    expect(afterExclude.map((i) => `${i.messageId}:${i.imageKey}`)).toEqual(['om_a1:img_a1'])
+
+    // 3. Explicit quote or current message already having images skips context image carry-over
+    expect(
+      selectRecentContextImages({
+        recentMessages,
+        nowMs: now,
+        trigger: 'listener',
+        currentSenderOpenId: 'ou_alex',
+        currentHasImages: true,
+        hasExplicitQuote: false,
+      }),
+    ).toEqual([])
+    expect(
+      selectRecentContextImages({
+        recentMessages,
+        nowMs: now,
+        trigger: 'listener',
+        currentSenderOpenId: 'ou_alex',
+        currentHasImages: false,
+        hasExplicitQuote: true,
+      }),
+    ).toEqual([])
+
+    // 4. Different sender on passive listener does NOT carry over someone else's image
+    expect(
+      selectRecentContextImages({
+        recentMessages,
+        nowMs: now,
+        trigger: 'listener',
+        currentSenderOpenId: 'ou_lee',
+        currentSenderName: 'Lee',
+        currentHasImages: false,
+        hasExplicitQuote: false,
+      }),
+    ).toEqual([])
+
+    // 5. Different sender on explicit @mention carries over 1 image from trailing 2 messages
+    const crossSenderMention = selectRecentContextImages({
+      recentMessages,
+      nowMs: now,
+      trigger: 'mention',
+      currentSenderOpenId: 'ou_lee',
+      currentSenderName: 'Lee',
+      currentHasImages: false,
+      hasExplicitQuote: false,
+    })
+    expect(crossSenderMention.map((i) => `${i.messageId}:${i.imageKey}`)).toEqual(['om_a2:img_a2_1'])
+
+    // 6. Triage user message annotates attached vs unattached images inside <recent_context>
+    const triageUser = buildTriageUserMessage({
+      botName: 'TriageBot',
+      trigger: 'listener',
+      senderName: 'Alex',
+      senderType: 'user',
+      userText: '这个指标是什么意思？',
+      hasActiveWorker: false,
+      recentMessages,
+      attachedImageCount: 1,
+      attachedRecentContextImageCounts: new Map([['om_a2', 1]]),
+    })
+    expect(triageUser).toContain('images=1')
+    expect(triageUser).toContain('- [Alex] [image]（已附带 1/2 张图片）')
+    expect(triageUser).toContain('- [Sam] [image]（图片未附带）')
+    expect(triageUser).toContain('- [Alex] 先发一张旧截图（图片未附带）')
+
+    // 7. Main runtime reminder renders <recent_context_images> and round-trips message IDs for dedup
+    const summaries = buildAttachedRecentContextImageSummaries(
+      sameSenderPicked,
+      new Map([['om_a2', 2]]),
+    )
+    const reminder = composeRecentContextImagesReminder(summaries)
+    expect(reminder).toContain('<recent_context_images>')
+    expect(reminder).toContain('以下 2 张图片来自本群紧邻前文消息')
+    expect(reminder).toContain('message_id="om_a2"')
+    expect(reminder).toContain('已附带 2 张图片')
+    expect([...extractRecentContextImageMessageIdsFromText(reminder!)]).toEqual(['om_a2'])
   })
 })

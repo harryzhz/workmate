@@ -834,4 +834,556 @@ describe('Multimodal triage, DSH ImageAttachmentRef admission & quoted message a
     await manager.stop()
     store.close()
   })
+
+  it('carries over a recent same-sender image (outside debounce, without quote) to both triage and main runtime with single download', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const triageDecisions: Array<Record<string, unknown>> = [
+      { action: 'silent', reason: '纯分享结论截图，无求助诉求' },
+      { action: 'handoff', reason: '追问前文截图术语，交主运行时结合图片解释' },
+    ]
+    const runtime = createMultimodalMockCtx({
+      inputModalities: ['text', 'image'],
+      triageDecision: () => triageDecisions.shift() ?? { action: 'silent', reason: 'default' },
+    })
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-mm',
+      name: 'VisionBot',
+      larkAppId: 'cli_mm_1',
+      larkAppSecret: 'mock-secret',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      receivedReactionEmoji: 'NONE',
+      router: {
+        enabled: true,
+        provider: 'mock-native',
+        model: 'mock-vision',
+        scope: 'all_group',
+        maxTriageImages: 5,
+      },
+    })
+    store.upsertGroup({
+      botId: 'bot-mm',
+      chatId: 'oc_mm_chat',
+      chatName: '技术交流群',
+      enabled: true,
+      listener: {
+        enabled: true,
+        name: '工作日常',
+        prompt: '遇到技术疑问时结合上下文简明解释',
+        msgTypes: ['text', 'post', 'interactive', 'image'],
+        debounceSeconds: 0,
+      },
+    })
+
+    const downloadResourceBuffer = vi.fn().mockResolvedValue(JPEG_BYTES)
+    const sendReply = vi.fn().mockResolvedValue({ messageId: 'om_reply_ctx_1' })
+    const transport = {
+      state: { botOpenId: 'ou_bot_mm', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+      downloadResourceBuffer,
+      resolveUserSummary: vi.fn().mockResolvedValue({ name: 'Alex' }),
+    } as unknown as LarkBotTransport
+
+    // 1. User posts a standalone screenshot -> triage sees it and decides silent
+    await manager.inbound.handleInbound(
+      'bot-mm',
+      transport,
+      makeMsg({
+        messageId: 'om_screenshot_1',
+        msgType: 'image',
+        senderOpenId: 'ou_alex',
+        text: '',
+        imageKeys: ['img_screenshot_1'],
+      }),
+    )
+    expect(runtime.llmRequests).toHaveLength(1)
+    expect(runtime.workerContentBlocks).toHaveLength(0)
+
+    // 2. Same user posts a standalone text follow-up without quoting the image ->
+    //    triage automatically receives the recent image + annotation, hands off, and
+    //    main runtime reuses the cached attachment (1 download for this turn!)
+    downloadResourceBuffer.mockClear()
+    await manager.inbound.handleInbound(
+      'bot-mm',
+      transport,
+      makeMsg({
+        messageId: 'om_followup_text_1',
+        msgType: 'text',
+        senderOpenId: 'ou_alex',
+        text: '啥叫负载放大？',
+        rawContent: '{"text":"啥叫负载放大？"}',
+        imageKeys: [],
+      }),
+    )
+
+    expect(runtime.llmRequests).toHaveLength(2)
+    const secondTriageBlocks = runtime.llmRequests[1]!.messages[0]!.content
+    const secondTriageText = (secondTriageBlocks[0] as { text: string }).text
+    expect(secondTriageText).toContain('images=1')
+    expect(secondTriageText).toContain('[Alex] [image]（已附带 1 张图片）')
+    expect(secondTriageBlocks.filter((b) => b.type === 'image')).toHaveLength(1)
+
+    // Shared InboundMediaCache ensures the carried-over image is downloaded only once for turn 2
+    expect(downloadResourceBuffer).toHaveBeenCalledTimes(1)
+    expect(downloadResourceBuffer).toHaveBeenCalledWith('om_screenshot_1', 'img_screenshot_1', 'image')
+    expect(runtime.workerContentBlocks).toHaveLength(1)
+    const workerBlocks = runtime.workerContentBlocks[0]!
+    expect(workerBlocks.filter((b) => b.type === 'image')).toHaveLength(1)
+    const workerText = (workerBlocks[0] as { text: string }).text
+    expect(workerText).toContain('<recent_context_images>')
+    expect(workerText).toContain('message_id="om_screenshot_1"')
+    expect(sendReply).toHaveBeenCalledTimes(1)
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('degrades gracefully without triggering image bypass or fail-open when triage model is text-only or context image download fails', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const runtime = createMultimodalMockCtx({
+      inputModalities: ['text'],
+      triageDecision: () => ({ action: 'silent', reason: '无把握旁听静默' }),
+    })
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-mm',
+      name: 'TextOnlyTriageBot',
+      larkAppId: 'cli_mm_1',
+      larkAppSecret: 'mock-secret',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      receivedReactionEmoji: 'NONE',
+      router: {
+        enabled: true,
+        provider: 'mock-native',
+        model: 'mock-text',
+        scope: 'all_group',
+        bypass: { senderTypes: [], msgTypes: ['image'], keywords: [] },
+        maxTriageImages: 5,
+      },
+    })
+    store.upsertGroup({
+      botId: 'bot-mm',
+      chatId: 'oc_mm_chat',
+      enabled: true,
+      listener: {
+        enabled: true,
+        name: '监听纯文本',
+        prompt: '必要时介入',
+        msgTypes: ['text'],
+        debounceSeconds: 0,
+      },
+    })
+
+    const downloadResourceBuffer = vi.fn().mockResolvedValue(undefined)
+    const transport = {
+      state: { botOpenId: 'ou_bot_mm', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply: vi.fn().mockResolvedValue({ messageId: 'om_reply_textonly' }),
+      downloadResourceBuffer,
+      getCachedUserName: () => 'Sam',
+    } as unknown as LarkBotTransport
+
+    // 1. Image message ignored by text-only listener is still recorded in group context with imageKeys
+    await manager.inbound.handleInbound(
+      'bot-mm',
+      transport,
+      makeMsg({
+        messageId: 'om_ignored_img_1',
+        msgType: 'image',
+        senderOpenId: 'ou_sam',
+        text: '',
+        imageKeys: ['img_ignored_1'],
+      }),
+    )
+
+    // 2. Follow-up text must STILL enter text-only triage (NOT image-bypassed / NOT fail-open),
+    //    and <recent_context> marks the prior image as unattached so triage follows anti-awkward rules
+    await manager.inbound.handleInbound(
+      'bot-mm',
+      transport,
+      makeMsg({
+        messageId: 'om_text_after_img',
+        msgType: 'text',
+        senderOpenId: 'ou_sam',
+        text: '啥意思呀',
+        rawContent: '{"text":"啥意思呀"}',
+        imageKeys: [],
+      }),
+    )
+
+    expect(runtime.llmRequests).toHaveLength(1)
+    expect(downloadResourceBuffer).not.toHaveBeenCalled()
+    expect(runtime.workerContentBlocks).toHaveLength(0)
+    const triageText = (runtime.llmRequests[0]!.messages[0]!.content[0] as { text: string }).text
+    expect(triageText).toContain('[Sam] [图片消息]（图片未附带）')
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('carries over a recent ignored group image on explicit @mention (passive_only) and deduplicates it on follow-up thread turns', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const listeners = new Set<(session: Session, event: SessionEvent) => void>()
+    const recordedEvents: SessionEvent[] = []
+    const workerContentBlocks: Array<readonly ContentBlock[]> = []
+    let turnSeq = 0
+    const emit = (session: Session, event: SessionEvent) => {
+      for (const fn of [...listeners]) fn(session, event)
+    }
+
+    let liveAgent: { session: Session } | undefined
+    const ctx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      get: (key: string) => {
+        if (key === 'workspaceRegistry') {
+          return {
+            list: () => [],
+            create: async (_cwd: string, title?: string) => ({
+              id: 'ws-ctx',
+              title: title ?? 'demo',
+              cwd: dir,
+              sessionIds: [],
+              attachSession: vi.fn().mockResolvedValue(undefined),
+              setTitle: vi.fn().mockResolvedValue(undefined),
+            }),
+            archivedSessionIds: [],
+            archiveSession: async () => true,
+          }
+        }
+        return undefined
+      },
+      inject: vi.fn(),
+      effect: () => () => {},
+      on: (name: string, fn: (session: Session, event: SessionEvent) => void) => {
+        if (name === 'session/event') listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+      llm: {
+        listProviders: () => [{ id: 'mock-native', name: 'Mock Native' }],
+        listModels: async () => [{ id: 'mock-vision', name: 'Mock Vision' }],
+        stream: vi.fn(),
+      },
+      sessions: { get: () => undefined },
+      agents: {
+        listPresets: () => [{ id: 'standard', name: 'Standard', defaultModel: 'mock-vision' }],
+        get: (sid: string) => (liveAgent?.session.id === sid ? liveAgent : undefined),
+        create: async (opts: { sessionId: string; meta: { cwd: string; agentPreset: string } }) => {
+          const session = {
+            id: opts.sessionId,
+            header: { cwd: opts.meta.cwd, agentPreset: opts.meta.agentPreset },
+            snapshotEvents: () => [...recordedEvents],
+            append: (type: string, data: unknown) => {
+              const ev = { seq: recordedEvents.length, type, data } as unknown as SessionEvent
+              recordedEvents.push(ev)
+              return ev
+            },
+          } as unknown as Session
+          const agent = {
+            session,
+            cancel: vi.fn(),
+            followup: (userMsg: { id?: string; content: readonly ContentBlock[] }) => {
+              const turn = ++turnSeq
+              workerContentBlocks.push(userMsg.content)
+              const userEv = {
+                seq: recordedEvents.length,
+                type: 'user/message',
+                data: { id: userMsg.id, turn, content: userMsg.content },
+              } as unknown as SessionEvent
+              recordedEvents.push(userEv)
+              queueMicrotask(() => {
+                emit(session, { type: 'turn/start', data: { turn } } as unknown as SessionEvent)
+                emit(session, userEv)
+                emit(session, {
+                  type: 'assistant/message',
+                  data: {
+                    turn,
+                    message: { role: 'assistant', content: [{ type: 'text', text: `回复 #${turn}` }] },
+                  },
+                } as unknown as SessionEvent)
+                emit(session, {
+                  type: 'turn/end',
+                  data: { turn, reason: { kind: 'completed' } },
+                } as unknown as SessionEvent)
+              })
+            },
+          }
+          liveAgent = agent
+          return { agent, dispose: async () => {} }
+        },
+      },
+    } as unknown as Context
+
+    const manager = new LarkBridgeManager(
+      ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-mention-ctx',
+      name: 'HelperBot',
+      larkAppId: 'cli_mctx_1',
+      larkAppSecret: 'mock-secret',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      receivedReactionEmoji: 'NONE',
+      router: {
+        enabled: true,
+        provider: 'mock-native',
+        model: 'mock-vision',
+        scope: 'passive_only',
+      },
+    })
+    store.upsertGroup({
+      botId: 'bot-mention-ctx',
+      chatId: 'oc_mctx_chat',
+      enabled: true,
+    })
+
+    const downloadResourceBuffer = vi.fn().mockResolvedValue(PNG_BYTES)
+    const sendReply = vi.fn().mockResolvedValue({
+      messageId: 'om_bot_mctx_1',
+      rootId: 'om_mention_1',
+      threadId: 'omt_mctx_1',
+    })
+    const transport = {
+      state: { botOpenId: 'ou_bot_mctx', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+      downloadResourceBuffer,
+      getCachedUserName: (oid: string) => (oid === 'ou_peer_a' ? 'Alex' : 'Sam'),
+      resolveUserSummary: vi.fn(async (oid: string) => ({ name: oid === 'ou_peer_a' ? 'Alex' : 'Sam' })),
+    } as unknown as LarkBotTransport
+
+    // 1. Peer Alex posts an image (ignored by trigger rules, recorded into group triage context)
+    await manager.inbound.handleInbound(
+      'bot-mention-ctx',
+      transport,
+      makeMsg({
+        botId: 'bot-mention-ctx',
+        larkAppId: 'cli_mctx_1',
+        botOpenId: 'ou_bot_mctx',
+        chatId: 'oc_mctx_chat',
+        messageId: 'om_peer_img_1',
+        msgType: 'image',
+        senderOpenId: 'ou_peer_a',
+        text: '',
+        imageKeys: ['img_peer_1'],
+      }),
+    )
+
+    // 2. Peer Sam @mentions bot asking about the image (passive_only skips triage -> goes straight to worker)
+    await manager.inbound.handleInbound(
+      'bot-mention-ctx',
+      transport,
+      makeMsg({
+        botId: 'bot-mention-ctx',
+        larkAppId: 'cli_mctx_1',
+        botOpenId: 'ou_bot_mctx',
+        chatId: 'oc_mctx_chat',
+        messageId: 'om_mention_1',
+        msgType: 'text',
+        senderOpenId: 'ou_peer_b',
+        text: '@_user_1 帮看下上面这张图',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_mctx', name: 'HelperBot' }],
+        imageKeys: [],
+      }),
+    )
+    expect(downloadResourceBuffer).toHaveBeenCalledTimes(1)
+    expect(workerContentBlocks[0]!.filter((b) => b.type === 'image')).toHaveLength(1)
+    expect((workerContentBlocks[0]![0] as { text: string }).text).toContain('<recent_context_images>')
+    expect((workerContentBlocks[0]![0] as { text: string }).text).toContain('message_id="om_peer_img_1"')
+
+    // 3. Follow-up @mention in the same active thread must NOT re-attach the same context image
+    await manager.inbound.handleInbound(
+      'bot-mention-ctx',
+      transport,
+      makeMsg({
+        botId: 'bot-mention-ctx',
+        larkAppId: 'cli_mctx_1',
+        botOpenId: 'ou_bot_mctx',
+        chatId: 'oc_mctx_chat',
+        messageId: 'om_mention_2',
+        rootId: 'om_mention_1',
+        threadId: 'omt_mctx_1',
+        msgType: 'text',
+        senderOpenId: 'ou_peer_b',
+        text: '@_user_1 还有别的建议吗',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_mctx', name: 'HelperBot' }],
+        imageKeys: [],
+      }),
+    )
+    expect(downloadResourceBuffer).toHaveBeenCalledTimes(1)
+    expect(workerContentBlocks[1]!.filter((b) => b.type === 'image')).toHaveLength(0)
+    expect((workerContentBlocks[1]![0] as { text: string }).text).not.toContain('<recent_context_images>')
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('backfills imageKeys from Feishu listMessages on cold start and persists them across SQLite restart', async () => {
+    const dir = makeTempDir()
+    const store1 = new LarkBridgeStore(dir)
+    const runtime1 = createMultimodalMockCtx({
+      inputModalities: ['text', 'image'],
+      triageDecision: () => ({ action: 'silent', reason: '测试冷启动历史图片回填' }),
+    })
+    const manager1 = new LarkBridgeManager(
+      runtime1.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store1,
+    )
+
+    store1.upsertBot({
+      id: 'bot-mm',
+      name: 'ColdStartBot',
+      larkAppId: 'cli_mm_1',
+      larkAppSecret: 'mock-secret',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      receivedReactionEmoji: 'NONE',
+      router: {
+        enabled: true,
+        provider: 'mock-native',
+        model: 'mock-vision',
+        scope: 'all_group',
+        maxTriageImages: 5,
+      },
+    })
+    store1.upsertGroup({
+      botId: 'bot-mm',
+      chatId: 'oc_mm_chat',
+      enabled: true,
+      listener: {
+        enabled: true,
+        name: '监听',
+        prompt: '必要时回复',
+        msgTypes: ['text', 'image'],
+        debounceSeconds: 0,
+      },
+    })
+
+    const downloadResourceBuffer = vi.fn().mockResolvedValue(JPEG_BYTES)
+    const listMessages = vi.fn().mockResolvedValue([
+      {
+        messageId: 'om_cold_img_1',
+        msgType: 'image',
+        senderOpenId: 'ou_alex',
+        senderName: 'Alex',
+        senderType: 'user',
+        text: '[image]',
+        createTimeMs: Date.now() - 15_000,
+        resources: [{ type: 'image', key: 'img_cold_1' }],
+      },
+    ])
+    const transport = {
+      state: { botOpenId: 'ou_bot_mm', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply: vi.fn().mockResolvedValue({ messageId: 'om_reply_cold' }),
+      downloadResourceBuffer,
+      listMessages,
+      resolveUserSummary: vi.fn().mockResolvedValue({ name: 'Alex' }),
+    } as unknown as LarkBotTransport
+
+    // Cold start: listMessages backfills om_cold_img_1 with imageKeys -> carried into triage
+    await manager1.inbound.handleInbound(
+      'bot-mm',
+      transport,
+      makeMsg({
+        messageId: 'om_cold_text_1',
+        msgType: 'text',
+        senderOpenId: 'ou_alex',
+        text: '这张图啥意思',
+        imageKeys: [],
+      }),
+    )
+    expect(listMessages).toHaveBeenCalledTimes(1)
+    expect(downloadResourceBuffer).toHaveBeenCalledWith('om_cold_img_1', 'img_cold_1', 'image')
+    expect(runtime1.llmRequests[0]!.messages[0]!.content.filter((b) => b.type === 'image')).toHaveLength(1)
+
+    await manager1.stop()
+    store1.close()
+
+    // Restart with fresh store/manager: persisted SQLite history retains imageKeys without calling listMessages
+    const store2 = new LarkBridgeStore(dir)
+    const runtime2 = createMultimodalMockCtx({
+      inputModalities: ['text', 'image'],
+      triageDecision: () => ({ action: 'silent', reason: '重启后上下文图片仍在' }),
+    })
+    const manager2 = new LarkBridgeManager(
+      runtime2.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store2,
+    )
+    downloadResourceBuffer.mockClear()
+    listMessages.mockClear()
+    listMessages.mockResolvedValue([])
+
+    await manager2.inbound.handleInbound(
+      'bot-mm',
+      transport,
+      makeMsg({
+        messageId: 'om_after_restart_text_2',
+        msgType: 'text',
+        senderOpenId: 'ou_alex',
+        text: '再解释一下细节',
+        imageKeys: [],
+      }),
+    )
+    expect(downloadResourceBuffer).toHaveBeenCalledWith('om_cold_img_1', 'img_cold_1', 'image')
+    expect(runtime2.llmRequests[0]!.messages[0]!.content.filter((b) => b.type === 'image')).toHaveLength(1)
+
+    await manager2.stop()
+    store2.close()
+  })
 })

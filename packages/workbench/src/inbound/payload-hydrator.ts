@@ -1,16 +1,20 @@
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import {
+  buildAttachedRecentContextImageSummaries,
   composeCoalescedUserText,
   composeLarkContextReminder,
   composeProactiveSessionReminder,
   composeRouterHandoffReminder,
   composeTurnPrompt,
   extractInjectedLarkMessageIdsFromText,
+  extractRecentContextImageMessageIdsFromText,
+  sanitizeHistoryImageKeys,
   type EffectiveRouterConfig,
   type InboundLarkMessage,
   type LarkBotConfig,
   type LarkBotTransport,
+  type RecentContextImageRef,
   type TriageHistoryEntry,
 } from '@workmate/channel-lark'
 import type { ImageRefTarget, InboundMediaCache } from '../media-intake.js'
@@ -57,6 +61,28 @@ export function collectSessionInjectedMessageIds(session?: Session): Set<string>
       const payload = raw.data?.data as { messageId?: unknown } | undefined
       if (typeof payload?.messageId === 'string' && payload.messageId.trim()) {
         ids.add(payload.messageId.trim())
+      }
+    }
+  }
+  return ids
+}
+
+export function collectSessionRecentContextImageIds(session?: Session): Set<string> {
+  const ids = new Set<string>()
+  if (!session || typeof session.snapshotEvents !== 'function') return ids
+  for (const ev of session.snapshotEvents()) {
+    const raw = ev as { type?: unknown; data?: Record<string, unknown> }
+    if (raw.type !== 'user/message') continue
+    const data = raw.data as
+      | {
+          content?: ReadonlyArray<{ type?: unknown; text?: unknown }>
+          message?: { content?: ReadonlyArray<{ type?: unknown; text?: unknown }> }
+        }
+      | undefined
+    const blocks = data?.content ?? data?.message?.content ?? []
+    for (const b of blocks) {
+      if (b && b.type === 'text' && typeof b.text === 'string') {
+        extractRecentContextImageMessageIdsFromText(b.text, ids)
       }
     }
   }
@@ -268,12 +294,19 @@ export class InboundPayloadHydrator {
           (botOpenId && item.senderOpenId === botOpenId) ||
             item.senderOpenId === input.bot.larkAppId,
         )
+      const imageKeys = sanitizeHistoryImageKeys(
+        (item.resources ?? [])
+          .filter((r) => r.type === 'image' && typeof r.key === 'string')
+          .map((r) => r.key),
+      )
       entries.push({
         role: isSelfBot ? 'worker' : 'user',
+        ...(!isSelfBot && item.senderOpenId ? { senderOpenId: item.senderOpenId } : {}),
         ...(!isSelfBot && item.senderName ? { senderName: item.senderName } : {}),
         text,
         timestampMs: ts,
         messageId: item.messageId,
+        ...(imageKeys ? { imageKeys } : {}),
       })
     }
     if (entries.length > 0) {
@@ -300,6 +333,18 @@ export class InboundPayloadHydrator {
     const liveAgent = this.host.ctx.agents?.get?.(binding.sessionId as never)
     const ids = this.collectInjectedMessageIds(binding.sessionId, liveAgent?.session)
     return ids.has(cleanId)
+  }
+
+  /** Collects all Feishu message IDs already present in a route's active session (including prior auto-attached context images). */
+  collectRouteSessionMessageIds(routeKey: string): Set<string> {
+    const binding = this.host.store.getBinding(routeKey)
+    if (!binding) return new Set()
+    const liveAgent = this.host.ctx.agents?.get?.(binding.sessionId as never)
+    const ids = this.collectInjectedMessageIds(binding.sessionId, liveAgent?.session)
+    for (const id of collectSessionRecentContextImageIds(liveAgent?.session)) {
+      ids.add(id)
+    }
+    return ids
   }
 
   recordSentLarkMessage(
@@ -400,6 +445,10 @@ export class InboundPayloadHydrator {
     }
 
     const primaryQuote = primaryQuoteAlreadyInSession ? undefined : primary.prefetchedQuote
+    const sessionRecentContextImageIds = isNewSession
+      ? new Set<string>()
+      : collectSessionRecentContextImageIds(session)
+    const admittedContextBlocks: ContentBlock[] = []
     const admittedQuoteBlocks: ContentBlock[] = []
     const admittedMessageBlocks: ContentBlock[] = []
     const seenImageKeys = new Set<string>()
@@ -408,9 +457,11 @@ export class InboundPayloadHydrator {
       cache: InboundMediaCache,
       targets: readonly ImageRefTarget[],
       dest: ContentBlock[],
-    ): Promise<number> => {
-      const remaining = MAX_BATCH_IMAGES - (admittedQuoteBlocks.length + admittedMessageBlocks.length)
-      if (remaining <= 0) return 0
+    ): Promise<{ readonly count: number; readonly attachedByMessageId: ReadonlyMap<string, number> }> => {
+      const remaining =
+        MAX_BATCH_IMAGES -
+        (admittedContextBlocks.length + admittedQuoteBlocks.length + admittedMessageBlocks.length)
+      if (remaining <= 0) return { count: 0, attachedByMessageId: new Map() }
       const pending: ImageRefTarget[] = []
       for (const t of targets) {
         if (pending.length >= remaining) break
@@ -419,10 +470,10 @@ export class InboundPayloadHydrator {
         seenImageKeys.add(k)
         pending.push(t)
       }
-      if (pending.length === 0) return 0
+      if (pending.length === 0) return { count: 0, attachedByMessageId: new Map() }
       const admitted = await cache.admitImages(this.host.ctx, transport, pending)
       dest.push(...admitted.blocks)
-      return admitted.blocks.length
+      return { count: admitted.blocks.length, attachedByMessageId: admitted.attachedByMessageId }
     }
 
     let primaryQuoteAttachedImages = 0
@@ -432,7 +483,7 @@ export class InboundPayloadHydrator {
         if (sessionInjectedIds.has(quoteId) || batchOwnMessageIds.has(quoteId)) {
           continue
         }
-        const count = await collectFromCache(
+        const { count } = await collectFromCache(
           item.mediaCache,
           item.prefetchedQuote.imageKeys.map((imageKey) => ({
             messageId: quoteId,
@@ -458,6 +509,35 @@ export class InboundPayloadHydrator {
         )
       }
     }
+
+    const recentContextRefs: RecentContextImageRef[] = []
+    const recentContextAttachedByMessageId = new Map<string, number>()
+    for (const item of items) {
+      if (!item.recentContextImages || item.recentContextImages.length === 0) continue
+      const eligibleRefs = item.recentContextImages.filter(
+        (ref) =>
+          !sessionInjectedIds.has(ref.messageId) &&
+          !sessionRecentContextImageIds.has(ref.messageId) &&
+          !batchOwnMessageIds.has(ref.messageId),
+      )
+      if (eligibleRefs.length === 0) continue
+      recentContextRefs.push(...eligibleRefs)
+      const { attachedByMessageId } = await collectFromCache(
+        item.mediaCache,
+        eligibleRefs,
+        admittedContextBlocks,
+      )
+      for (const [msgId, count] of attachedByMessageId) {
+        recentContextAttachedByMessageId.set(
+          msgId,
+          (recentContextAttachedByMessageId.get(msgId) ?? 0) + count,
+        )
+      }
+    }
+    const recentContextImageSummaries = buildAttachedRecentContextImageSummaries(
+      recentContextRefs,
+      recentContextAttachedByMessageId,
+    )
 
     reminders.push(
       composeLarkContextReminder({
@@ -487,6 +567,9 @@ export class InboundPayloadHydrator {
               },
             }
           : {}),
+        ...(recentContextImageSummaries.length > 0
+          ? { recentContextImages: recentContextImageSummaries }
+          : {}),
       }),
     )
 
@@ -514,7 +597,12 @@ export class InboundPayloadHydrator {
           )
 
     const text = composeTurnPrompt(reminders, combinedUserText)
-    return [{ type: 'text', text }, ...admittedQuoteBlocks, ...admittedMessageBlocks]
+    return [
+      { type: 'text', text },
+      ...admittedContextBlocks,
+      ...admittedQuoteBlocks,
+      ...admittedMessageBlocks,
+    ]
   }
 
   /**
@@ -576,14 +664,17 @@ export class InboundPayloadHydrator {
         extraImageTargets.push({ messageId: item.msg.messageId, imageKey })
       }
       if (this.host.triage && item.msg.chatType === 'group') {
+        const earlierImageKeys = sanitizeHistoryImageKeys(item.msg.imageKeys)
         this.host.triage.context.recordChatMessage(
           `chat:${item.bot.id}:${item.msg.chatId}`,
           {
             role: 'user',
+            ...(item.msg.senderOpenId ? { senderOpenId: item.msg.senderOpenId } : {}),
             ...(senderNames[i] ? { senderName: senderNames[i] } : {}),
             text: item.decision.userText,
             timestampMs: item.receivedAtMs,
             messageId: item.msg.messageId,
+            ...(earlierImageKeys ? { imageKeys: earlierImageKeys } : {}),
           },
           { now: item.receivedAtMs },
         )
