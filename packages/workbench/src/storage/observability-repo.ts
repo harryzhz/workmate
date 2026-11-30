@@ -1597,7 +1597,38 @@ export class ObservabilityRepo {
     for (const row of currentRows) accumulateRow(current, row)
 
     const previous = emptyWindowTotals()
-    for (const row of previousRows) accumulateRow(previous, row)
+    let rawPrevCutoffMs = prevFromMs
+    if (!senderId && prevFromMs < fromMs) {
+      const minTsRow = this.db
+        .prepare('SELECT MIN(timestamp_ms) AS min_ts FROM telemetry_usage_events')
+        .get() as { min_ts?: number | null } | undefined
+      const minTs =
+        minTsRow?.min_ts !== undefined && minTsRow.min_ts !== null
+          ? Number(minTsRow.min_ts)
+          : null
+      if (minTs === null) {
+        rawPrevCutoffMs = fromMs
+      } else if (minTs > prevFromMs) {
+        const d = new Date(minTs)
+        d.setHours(0, 0, 0, 0)
+        const nextMidnight = d.getTime() === minTs ? minTs : d.getTime() + 24 * 3_600_000
+        rawPrevCutoffMs = Math.min(fromMs, Math.max(prevFromMs, nextMidnight))
+      }
+      if (rawPrevCutoffMs > prevFromMs) {
+        this.accumulateDailyRollupsIntoTotals(
+          previous,
+          formatDayKey(prevFromMs),
+          formatDayKey(rawPrevCutoffMs),
+          botId,
+          chatId,
+        )
+      }
+    }
+    for (const row of previousRows) {
+      if (Number(row.timestamp_ms) >= rawPrevCutoffMs) {
+        accumulateRow(previous, row)
+      }
+    }
 
     const series = this.buildTimeSeries(currentRows, fromMs, alignedEndMs, spec)
     const latencyHistogram = buildLatencyHistogram(current.latencies)
@@ -1704,6 +1735,85 @@ export class ObservabilityRepo {
                  WHERE ${clauses.join(' AND ')}
                  ORDER BY timestamp_ms ASC`
     return this.db.prepare(sql).all(...params) as unknown as RawUsageEventRow[]
+  }
+
+  private accumulateDailyRollupsIntoTotals(
+    target: WindowTotals,
+    fromDayKey: string,
+    toDayKeyExclusive: string,
+    botId: string,
+    chatId: string,
+  ): void {
+    if (fromDayKey >= toDayKeyExclusive) return
+    const clauses: string[] = ['day_key >= ?', 'day_key < ?']
+    const params: Array<string | number> = [fromDayKey, toDayKeyExclusive]
+    if (botId) {
+      clauses.push('bot_id = ?')
+      params.push(botId)
+    }
+    if (chatId === P2P_CHAT_FILTER_VALUE) {
+      clauses.push("trigger = 'p2p'")
+    } else if (chatId) {
+      clauses.push('chat_id = ?')
+      params.push(chatId)
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT trigger,
+                SUM(inbound_count) AS inbound_count,
+                SUM(replied_count) AS replied_count,
+                SUM(silent_count) AS silent_count,
+                SUM(ignored_count) AS ignored_count,
+                SUM(error_count) AS error_count,
+                SUM(triage_count) AS triage_count,
+                SUM(triage_quick_count) AS triage_quick_count,
+                SUM(triage_handoff_count) AS triage_handoff_count,
+                SUM(triage_silent_count) AS triage_silent_count,
+                SUM(triage_fallback_count) AS triage_fallback_count,
+                SUM(llm_steps) AS llm_steps,
+                SUM(tool_calls) AS tool_calls,
+                SUM(tool_errors) AS tool_errors,
+                SUM(input_tokens) AS input_tokens,
+                SUM(output_tokens) AS output_tokens,
+                SUM(cache_read_tokens) AS cache_read_tokens,
+                SUM(cache_write_tokens) AS cache_write_tokens,
+                SUM(reasoning_tokens) AS reasoning_tokens,
+                SUM(total_tokens) AS total_tokens
+         FROM telemetry_daily_rollups
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY trigger`,
+      )
+      .all(...params) as Array<Record<string, number | string | null>>
+
+    for (const row of rows) {
+      const trigger = String(row.trigger ?? '')
+      const replied = Number(row.replied_count) || 0
+      const silent = Number(row.silent_count) || 0
+      const errors = Number(row.error_count) || 0
+      target.inbound += Number(row.inbound_count) || 0
+      target.replied += replied
+      target.silentSkipped += silent
+      target.ignored += Number(row.ignored_count) || 0
+      target.errors += errors
+      target.triageTotal += Number(row.triage_count) || 0
+      target.triageQuickReply += Number(row.triage_quick_count) || 0
+      target.triageHandoff += Number(row.triage_handoff_count) || 0
+      target.triageSilent += Number(row.triage_silent_count) || 0
+      target.triageFallback += Number(row.triage_fallback_count) || 0
+      target.llmSteps += Number(row.llm_steps) || 0
+      target.toolCalls += Number(row.tool_calls) || 0
+      target.toolErrors += Number(row.tool_errors) || 0
+      target.inputTokens += Number(row.input_tokens) || 0
+      target.outputTokens += Number(row.output_tokens) || 0
+      target.cacheReadTokens += Number(row.cache_read_tokens) || 0
+      target.cacheWriteTokens += Number(row.cache_write_tokens) || 0
+      target.reasoningTokens += Number(row.reasoning_tokens) || 0
+      target.totalTokens += Number(row.total_tokens) || 0
+      const runs = replied + silent + errors
+      if (trigger === 'schedule') target.scheduleRuns += runs
+      else if (trigger === 'reminder') target.reminderRuns += runs
+      else if (trigger === 'dreaming') target.dreamRuns += runs
+    }
   }
 
   queryRecent24hLatencyStats(nowMs = Date.now()): {

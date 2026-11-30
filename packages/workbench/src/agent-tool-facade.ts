@@ -32,12 +32,18 @@ import type {
   LarkSessionBinding,
 } from './types.js'
 
+export type SessionIdentityErrorCode =
+  | 'session_identity_mismatch'
+  | 'unresolved_session_context'
+  | 'cross_scope_schedule_forbidden'
+  | 'cross_scope_reminder_forbidden'
+
 export class SessionIdentityError extends Error {
-  readonly code: 'session_identity_mismatch' | 'unresolved_session_context'
+  readonly code: SessionIdentityErrorCode
   readonly status: number
 
   constructor(
-    code: 'session_identity_mismatch' | 'unresolved_session_context',
+    code: SessionIdentityErrorCode,
     message: string,
     status: number,
   ) {
@@ -722,6 +728,7 @@ export class AgentToolFacade {
     const identity = this.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
     const ctxInfo = this.resolveAgentContext(input.sessionId, input.externalSessionId)
     const explicitBotId = input.botId?.trim() || undefined
+    const explicitChatId = input.chatId?.trim() || undefined
     if (identity.provided && !ctxInfo.bound && !explicitBotId) {
       throw new SessionIdentityError(
         'unresolved_session_context',
@@ -729,11 +736,27 @@ export class AgentToolFacade {
         400,
       )
     }
+    if (identity.provided && ctxInfo.bound && ctxInfo.botId) {
+      if (explicitBotId && explicitBotId !== ctxInfo.botId) {
+        throw new SessionIdentityError(
+          'cross_scope_schedule_forbidden',
+          `当前会话归属智能体 "${ctxInfo.botId}"，禁止跨智能体创建归属 "${explicitBotId}" 的定时任务`,
+          403,
+        )
+      }
+      if (explicitChatId && ctxInfo.chatId && explicitChatId !== ctxInfo.chatId) {
+        throw new SessionIdentityError(
+          'cross_scope_schedule_forbidden',
+          `当前会话归属群聊 "${ctxInfo.chatId}"，禁止跨群创建投递到 "${explicitChatId}" 的定时任务`,
+          403,
+        )
+      }
+    }
     if (explicitBotId && !this.host.store.getBot(explicitBotId)) {
       throw new Error(`未找到智能体 "${explicitBotId}"`)
     }
     const botId = explicitBotId || ctxInfo.botId
-    const chatId = input.chatId?.trim() || ctxInfo.chatId
+    const chatId = explicitChatId || ctxInfo.chatId
     const bot = botId ? this.host.store.getBot(botId) : undefined
     const group = bot && chatId ? this.host.store.getGroup(bot.id, chatId) : undefined
     const canonicalSessionId = identity.canonicalSessionId
@@ -762,9 +785,95 @@ export class AgentToolFacade {
     })
   }
 
+  async assertCliScheduleScope(
+    scheduleId: string,
+    options: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
+      readonly nextTargets?: readonly LarkScheduleTarget[]
+    } = {},
+  ): Promise<void> {
+    const identity = this.resolveCliSessionIdentity(options.sessionId, options.externalSessionId)
+    if (!identity.provided) return
+    const ctxInfo = this.resolveAgentContext(options.sessionId, options.externalSessionId)
+    if (identity.unresolved || !ctxInfo.bound || !ctxInfo.botId) {
+      throw new SessionIdentityError(
+        'unresolved_session_context',
+        `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝执行定时任务变更`,
+        400,
+      )
+    }
+    const checkTargets = (targets: readonly LarkScheduleTarget[]): boolean =>
+      targets.length > 0 &&
+      targets.every(
+        (t) => t.botId === ctxInfo.botId && (!ctxInfo.chatId || t.chatId === ctxInfo.chatId),
+      )
+
+    if (options.nextTargets && !checkTargets(options.nextTargets)) {
+      throw new SessionIdentityError(
+        'cross_scope_schedule_forbidden',
+        `禁止将定时任务绑定到其他智能体或群聊（当前会话仅授权 ${ctxInfo.botId}${ctxInfo.chatId ? `:${ctxInfo.chatId}` : ''}）`,
+        403,
+      )
+    }
+
+    const cleanId = scheduleId.trim()
+    if (ctxInfo.scheduleContext?.scheduleId === cleanId) {
+      return
+    }
+    const effectiveTargets = await this.host.getSchedules().resolveEffectiveTargets(cleanId)
+    if (!checkTargets(effectiveTargets)) {
+      throw new SessionIdentityError(
+        'cross_scope_schedule_forbidden',
+        `定时任务 "${cleanId}" 不属于当前会话所在群聊或智能体，禁止越权修改、删除或触发`,
+        403,
+      )
+    }
+  }
+
+  assertCliReminderScope(
+    reminderId: string,
+    options: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
+    } = {},
+  ): void {
+    const identity = this.resolveCliSessionIdentity(options.sessionId, options.externalSessionId)
+    if (!identity.provided) return
+    const ctxInfo = this.resolveAgentContext(options.sessionId, options.externalSessionId)
+    if (identity.unresolved || !ctxInfo.bound || !ctxInfo.botId) {
+      throw new SessionIdentityError(
+        'unresolved_session_context',
+        `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝执行提醒事项变更`,
+        400,
+      )
+    }
+    const existing = this.host.store.getReminder(reminderId.trim())
+    if (!existing) return
+    if (
+      identity.canonicalSessionId &&
+      (existing.lastSessionId === identity.canonicalSessionId ||
+        existing.origin.sourceSessionId === identity.canonicalSessionId)
+    ) {
+      return
+    }
+    const sameBot = existing.origin.botId === ctxInfo.botId
+    const sameChat =
+      !ctxInfo.chatId || !existing.origin.chatId || existing.origin.chatId === ctxInfo.chatId
+    if (!sameBot || !sameChat) {
+      throw new SessionIdentityError(
+        'cross_scope_reminder_forbidden',
+        `提醒事项 "${reminderId}" 归属其他智能体或群聊，禁止从当前会话越权修改、取消或删除`,
+        403,
+      )
+    }
+  }
+
   async agentUpdateSchedule(
     scheduleId: string,
     input: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
       readonly title?: string
       readonly prompt?: string
       readonly timing?: ScheduleCreateInputLike['timing']
@@ -772,11 +881,31 @@ export class AgentToolFacade {
       readonly agentPreset?: string
       readonly active?: boolean
     },
+    options?: { readonly enforceCliScope?: boolean },
   ) {
+    if (options?.enforceCliScope) {
+      await this.assertCliScheduleScope(scheduleId, {
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.externalSessionId ? { externalSessionId: input.externalSessionId } : {}),
+      })
+    }
     return this.host.getSchedules().updateSchedule(scheduleId, input)
   }
 
-  async agentDeleteSchedule(scheduleId: string) {
+  async agentDeleteSchedule(
+    scheduleId: string,
+    options?: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
+      readonly enforceCliScope?: boolean
+    },
+  ) {
+    if (options?.enforceCliScope) {
+      await this.assertCliScheduleScope(scheduleId, {
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+        ...(options.externalSessionId ? { externalSessionId: options.externalSessionId } : {}),
+      })
+    }
     return this.host.getSchedules().deleteSchedule(scheduleId)
   }
 

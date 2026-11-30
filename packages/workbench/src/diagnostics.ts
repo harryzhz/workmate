@@ -45,6 +45,7 @@ export interface BridgeDiagnosticsPayload {
     readonly pid: number
     readonly uptimeSec: number
     readonly sqliteSupported: boolean
+    readonly engineRecommended: boolean
   }
   readonly storage: {
     readonly backend: 'sqlite_wal'
@@ -65,6 +66,7 @@ export interface OfflineDoctorReport {
     readonly nodeVersion: string
     readonly nodeVersionSupported: boolean
     readonly sqliteAvailable: boolean
+    readonly engineRecommended: boolean
   }
   readonly storage: {
     readonly backend: 'sqlite_wal' | 'legacy_json' | 'uninitialized'
@@ -77,14 +79,39 @@ export interface OfflineDoctorReport {
   }
   readonly instanceLock: ActiveLockSummary
   readonly issues: readonly string[]
+  readonly warnings: readonly string[]
+}
+
+export const RECOMMENDED_NODE_ENGINE_RANGE = '^24.22.3 || >=26.13.1'
+
+function parseNodeSemver(
+  version: string,
+): { readonly major: number; readonly minor: number; readonly patch: number } | undefined {
+  const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(version.trim())
+  if (!match) return undefined
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: match[3] !== undefined ? Number(match[3]) : 0,
+  }
 }
 
 export function isNodeVersionSqliteReady(version = process.version): boolean {
-  const match = /^v?(\d+)\.(\d+)/.exec(version)
-  if (!match) return false
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  return major > 22 || (major === 22 && minor >= 13)
+  const parsed = parseNodeSemver(version)
+  if (!parsed) return false
+  return parsed.major > 22 || (parsed.major === 22 && parsed.minor >= 13)
+}
+
+export function isNodeVersionEngineRecommended(version = process.version): boolean {
+  const parsed = parseNodeSemver(version)
+  if (!parsed) return false
+  return (
+    (parsed.major === 24 &&
+      (parsed.minor > 22 || (parsed.minor === 22 && parsed.patch >= 3))) ||
+    (parsed.major === 26 &&
+      (parsed.minor > 13 || (parsed.minor === 13 && parsed.patch >= 1))) ||
+    parsed.major > 26
+  )
 }
 
 export const WAL_BLOAT_HARD_BYTES = 16 * 1024 * 1024
@@ -247,6 +274,7 @@ export function buildBridgeDiagnostics(input: {
       pid: process.pid,
       uptimeSec: Math.max(0, Math.round((Date.now() - input.startedAtMs) / 1000)),
       sqliteSupported: isNodeVersionSqliteReady(),
+      engineRecommended: isNodeVersionEngineRecommended(),
     },
     storage: {
       backend: 'sqlite_wal',
@@ -261,11 +289,23 @@ export function buildBridgeDiagnostics(input: {
   }
 }
 
-export function runOfflineDoctor(dataDir: string): OfflineDoctorReport {
+export function runOfflineDoctor(
+  dataDir: string,
+  options?: { readonly nodeVersion?: string },
+): OfflineDoctorReport {
   const issues: string[] = []
-  const nodeVersionSupported = isNodeVersionSqliteReady()
-  if (!nodeVersionSupported) {
-    issues.push(`Node 版本过低（${process.version}），要求 >= 22.13.0`)
+  const warnings: string[] = []
+  const effectiveNodeVersion = options?.nodeVersion ?? process.version
+  const sqliteAvailable = isNodeVersionSqliteReady(effectiveNodeVersion)
+  const engineRecommended = isNodeVersionEngineRecommended(effectiveNodeVersion)
+  if (!sqliteAvailable) {
+    issues.push(
+      `Node 版本过低（${effectiveNodeVersion}），缺少内置 node:sqlite（要求 >= 22.13.0，推荐 ${RECOMMENDED_NODE_ENGINE_RANGE}）`,
+    )
+  } else if (!engineRecommended) {
+    warnings.push(
+      `当前 Node 版本（${effectiveNodeVersion}）低于推荐引擎范围（${RECOMMENDED_NODE_ENGINE_RANGE}），建议升级以对齐最新内核要求`,
+    )
   }
 
   const dbPath = resolveExistingDbPath(dataDir)
@@ -321,9 +361,10 @@ export function runOfflineDoctor(dataDir: string): OfflineDoctorReport {
     ok: issues.length === 0,
     dataDir,
     runtime: {
-      nodeVersion: process.version,
-      nodeVersionSupported,
-      sqliteAvailable: nodeVersionSupported,
+      nodeVersion: effectiveNodeVersion,
+      nodeVersionSupported: sqliteAvailable,
+      sqliteAvailable,
+      engineRecommended,
     },
     storage: {
       backend: hasDb ? 'sqlite_wal' : hasLegacyJson ? 'legacy_json' : 'uninitialized',
@@ -336,5 +377,6 @@ export function runOfflineDoctor(dataDir: string): OfflineDoctorReport {
     },
     instanceLock,
     issues,
+    warnings,
   }
 }

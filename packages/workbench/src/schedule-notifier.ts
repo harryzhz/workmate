@@ -763,11 +763,35 @@ export class ScheduleNotifier {
         ...(entry.lastDelivery?.targetSessionId ? { lastTargetSessionId: entry.lastDelivery.targetSessionId } : {}),
         ...(entry.lastDelivery?.messageId ? { lastDeliveryMessageId: entry.lastDelivery.messageId } : {}),
         ...(inferredOrigin ? { inferredOrigin } : {}),
-        configured: Boolean(explicit),
-        binding,
-      })
+      configured: Boolean(explicit),
+      binding,
+    })
     }
     return { available: true, schedules: views }
+  }
+
+  async resolveEffectiveTargets(scheduleId: string): Promise<readonly LarkScheduleTarget[]> {
+    const id = scheduleId.trim()
+    if (!id) return []
+    const explicit = this.host.store.getScheduleBinding(id)
+    if (explicit && explicit.targets.length > 0) {
+      return explicit.targets
+    }
+    const cachedInferred = this.inferredOriginById.get(id)
+    if (cachedInferred) {
+      return [{ botId: cachedInferred.botId, chatId: cachedInferred.chatId }]
+    }
+    const service = this.service()
+    if (service?.view) {
+      const entry = await service.view({ id })
+      if (!('code' in entry)) {
+        const inferred = await this.resolveInferredOrigin(entry)
+        if (inferred) {
+          return [{ botId: inferred.botId, chatId: inferred.chatId }]
+        }
+      }
+    }
+    return []
   }
 
   async createAndBind(input: {
@@ -1216,6 +1240,11 @@ export class ScheduleNotifier {
     const isError = Boolean(errorMessage)
     const latencyMs = Date.now() - turn.startedMs
 
+    const schedulePreset =
+      (entry.target.kind !== 'session' ? entry.target.create?.agentPreset : undefined) ||
+      session.header?.agentPreset ||
+      undefined
+
     if (!isError) {
       if (explicit?.skipNonWorkdays) {
         const dayInfo = inspectWorkday(new Date())
@@ -1225,6 +1254,7 @@ export class ScheduleNotifier {
             chatId: primaryTarget.chatId,
             sessionId: session.id,
             trigger: 'schedule',
+            ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
             kind: 'silent_skip',
           })
           this.host.store.recordEvent({
@@ -1249,6 +1279,9 @@ export class ScheduleNotifier {
         this.host.store.recordMetric({
           botId: primaryTarget.botId,
           chatId: primaryTarget.chatId,
+          sessionId: session.id,
+          trigger: 'schedule',
+          ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
           kind: 'silent_skip',
         })
         this.host.store.recordEvent({
@@ -1293,6 +1326,7 @@ export class ScheduleNotifier {
           chatId: target.chatId,
           sessionId: session.id,
           trigger: 'schedule',
+          ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
           kind: isError ? 'error' : 'replied',
           latencyMs,
         })

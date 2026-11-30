@@ -14,6 +14,8 @@ import {
   assessWalBloat,
   buildBridgeDiagnostics,
   buildDiagnosticAlerts,
+  isNodeVersionEngineRecommended,
+  isNodeVersionSqliteReady,
   runOfflineDoctor,
 } from '../src/diagnostics.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
@@ -405,5 +407,35 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
     } finally {
       store.close()
     }
+  })
+
+  it('distinguishes sqlite availability (>=22.13.0) from recommended engine range (^24.22.3 || >=26.13.1) in offline doctor', () => {
+    const dir = makeTempDir('dsh-lark-node-ver-')
+    const store = new LarkBridgeStore(dir)
+    store.close()
+
+    expect(isNodeVersionSqliteReady('v20.19.0')).toBe(false)
+    expect(isNodeVersionSqliteReady('v22.13.0')).toBe(true)
+    expect(isNodeVersionEngineRecommended('v24.21.0')).toBe(false)
+    expect(isNodeVersionEngineRecommended('v24.22.3')).toBe(true)
+    expect(isNodeVersionEngineRecommended('v25.9.0')).toBe(false)
+    expect(isNodeVersionEngineRecommended('v26.13.1')).toBe(true)
+
+    const tooOld = runOfflineDoctor(dir, { nodeVersion: 'v20.19.0' })
+    expect(tooOld.ok).toBe(false)
+    expect(tooOld.runtime.sqliteAvailable).toBe(false)
+    expect(tooOld.runtime.engineRecommended).toBe(false)
+    expect(tooOld.issues.some((m) => m.includes('22.13.0'))).toBe(true)
+
+    const sqliteOkButOldMinor = runOfflineDoctor(dir, { nodeVersion: 'v24.21.0' })
+    expect(sqliteOkButOldMinor.ok).toBe(true)
+    expect(sqliteOkButOldMinor.runtime.sqliteAvailable).toBe(true)
+    expect(sqliteOkButOldMinor.runtime.engineRecommended).toBe(false)
+    expect(sqliteOkButOldMinor.warnings.some((w) => w.includes('^24.22.3 || >=26.13.1'))).toBe(true)
+
+    const recommended = runOfflineDoctor(dir, { nodeVersion: 'v24.22.3' })
+    expect(recommended.ok).toBe(true)
+    expect(recommended.runtime.engineRecommended).toBe(true)
+    expect(recommended.warnings).toHaveLength(0)
   })
 })

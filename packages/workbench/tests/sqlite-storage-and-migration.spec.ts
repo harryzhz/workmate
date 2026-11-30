@@ -369,16 +369,87 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     }
   })
 
-  it('atomically cascades deleteBot across groups, bindings, aliases, reminders, metrics and pending turns', () => {
+  it('atomically cascades deleteBot across groups, bindings, aliases, sessions, memory, sender profiles, schedule targets, reminders, metrics and pending turns', () => {
     const dir = makeTempDir()
     writeFileSync(join(dir, LEGACY_STATE_FILENAME), JSON.stringify(makeRichLegacyState()), 'utf8')
     const store = new LarkBridgeStore(dir)
     try {
+      store.upsertManagedSession({
+        sessionId: 'sess-managed-alpha',
+        botId: 'bot-alpha',
+        chatId: 'oc_team_1',
+        routeKey: 'cli_alpha123:oc_team_1:main',
+        workspaceName: 'alpha-ws',
+        trigger: 'mention',
+        createdAtMs: Date.now(),
+        lastActivityMs: Date.now(),
+      })
+      store.upsertTriageSession({
+        sessionId: 'sess-triage-alpha',
+        botId: 'bot-alpha',
+        chatId: 'oc_team_1',
+        chatName: 'Team 1',
+        routeKey: 'cli_alpha123:oc_team_1:main',
+        trigger: 'listener',
+        action: 'quick_reply',
+        reason: 'ok',
+        userTextPreview: 'hi',
+        createdAtMs: Date.now(),
+        lastActivityMs: Date.now(),
+      })
+      store.upsertTriageContextScope('chat:bot-alpha:oc_team_1', 'history', '{"entries":[]}', Date.now())
+      store.upsertMemoryEntry({
+        botId: 'bot-alpha',
+        scope: 'bot',
+        type: 'feedback',
+        title: 'Alpha Rule',
+        content: 'Keep clean',
+      })
+      store.upsertSenderProfile({
+        botId: 'bot-alpha',
+        openId: 'ou_alpha_sender',
+        unionId: 'on_alpha_sender',
+        name: 'Alpha User',
+        updatedAtMs: Date.now(),
+      })
+      store.upsertScheduleBinding({
+        scheduleId: 'sched-alpha-only',
+        enabled: true,
+        targets: [{ botId: 'bot-alpha', chatId: 'oc_team_1' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      store.upsertScheduleBinding({
+        scheduleId: 'sched-shared',
+        enabled: true,
+        targets: [
+          { botId: 'bot-alpha', chatId: 'oc_team_1' },
+          { botId: 'bot-beta', chatId: 'oc_team_2' },
+        ],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+
       expect(store.deleteBot('bot-alpha')).toBe(true)
       expect(store.getBot('bot-alpha')).toBeUndefined()
       expect(store.listGroups('bot-alpha')).toEqual([])
       expect(store.listBindings()).toEqual([])
       expect(store.getBinding('cli_alpha123:oc_team_1:omt_topic_1')).toBeUndefined()
+      expect(store.listManagedSessionsForBot('bot-alpha')).toEqual([])
+      expect(store.listTriageSessions().filter((s) => s.botId === 'bot-alpha')).toEqual([])
+      expect(
+        store.loadTriageContextScopes(0).some((s) => s.scopeKey === 'chat:bot-alpha:oc_team_1'),
+      ).toBe(false)
+      expect(store.listMemoryEntries({ botId: 'bot-alpha', status: 'all' })).toEqual([])
+      expect(
+        store.observabilityRepo.listSenderProfiles().filter((p) => p.botId === 'bot-alpha'),
+      ).toEqual([])
+      expect(store.getScheduleBinding('sched-alpha-only')?.targets).toEqual([])
+      expect(store.getScheduleBinding('sched-alpha-only')?.enabled).toBe(false)
+      expect(store.getScheduleBinding('sched-shared')?.targets).toEqual([
+        { botId: 'bot-beta', chatId: 'oc_team_2' },
+      ])
+      expect(store.getScheduleBinding('sched-shared')?.enabled).toBe(true)
       expect(store.listReminders('all')).toEqual([])
       expect(store.listPendingTurns()).toEqual([])
       expect(store.getDreamState('bot-alpha')).toBeUndefined()
@@ -388,7 +459,9 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
         messages: ['ok'],
         foreignKeyErrors: 0,
       })
-      expect(store.getStorageStats().tableCounts.binding_aliases).toBe(0)
+      const counts = store.getStorageStats().tableCounts
+      expect(counts.binding_aliases).toBe(0)
+      expect(counts.group_traffic).toBe(0)
     } finally {
       store.close()
     }
