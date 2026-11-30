@@ -84,7 +84,7 @@ flowchart LR
 | **回复方式 (`replyMode`)** | `groupReplyMode`（默认 `reply`，UI 称「引用回复」） | `inherit` / `new-topic` / `reply` / `chat`（新群默认 `new-topic`） | **未在话题中时**用 `listener.replyMode`；**已在话题中时锁定 `new-topic`** | 若原为 `listener` 且无 `threadId` 则用 `listener.replyMode`，其余锁定 `new-topic` |
 | **触发方式 (`mentionTriggerMode`)** | `mention_and_active_thread` / `mention_only` | `inherit` / 覆盖 | 不受此项控制，由监听过滤规则决定 | 决定是否允许 `mention` / `listener` / `schedule` / `reminder` 话题免 `@` 续聊 |
 | **空闲归档 (`idleCloseMinutes`)** | 默认 `720`（12 小时，0 为关闭） | 可选覆盖（新群默认 `360` 分钟） | 继承群 / 智能体生效值 | 继承群 / 智能体生效值 |
-| **允许空输出静默 (`allowSilentEmptyReply`)** | 固定 `false` | 固定 `false` | 由 `listener.allowSilentEmptyReply` 决定（默认 `true`） | 原为 `listener` 话题时继承 `listener.allowSilentEmptyReply`，否则 `false` |
+| **允许静默跳过 (`allowSilentEmptyReply` / `active-thread`)** | 固定 `false` | 固定 `false` | 由 `listener.allowSilentEmptyReply` 决定（默认 `true`） | 原为 `listener` 话题时继承 `listener.allowSilentEmptyReply`，且所有纯 `active-thread` 续聊均允许通过 `workmate silence` 或 `<no_reply/>` 静默跳过（若与显式 `@Bot` 同批合批则保持禁静默） |
 | **完成后自动关闭 (`autoCloseAfterCompletion`)** | 仅 `per_message` 时为 `true` | 仅 `per_message` 时为 `true` | `listener.autoCloseAfterCompletion \|\| listener.sessionMode === 'per_message'` | 固定 `false` |
 | **运行时与工作目录** | `agentPreset` / `model` / `reasoningEffort` / `defaultWorkingDir` | `runtimeMode: override` 与 `workingDir` 可独立覆盖 | 继承群 / 智能体生效值 | 继承群 / 智能体生效值 |
 
@@ -128,8 +128,8 @@ flowchart TD
 
 | 原绑定 `trigger` | `allowThreadFollowup` 放行条件 | 续聊是否允许空输出静默 |
 |---|---|---|
-| `mention` / `schedule` / `reminder` | `mentionTriggerMode === 'mention_and_active_thread'` | 否（`false`） |
-| `substitute` | `bot.substituteMode.activeThreadFollowup === true` 且通过来源群、来源发言人与排除关键词过滤（不重复校验包含关键词） | 否（`false`） |
+| `mention` / `schedule` / `reminder` | `mentionTriggerMode === 'mention_and_active_thread'` | 续聊轮次允许静默（`workmate silence` / `<no_reply/>`）；显式 `@Bot` 仍禁静默 |
+| `substitute` | `bot.substituteMode.activeThreadFollowup === true` 且通过来源群、来源发言人与排除关键词过滤（不重复校验包含关键词） | 续聊轮次允许静默（`workmate silence` / `<no_reply/>`）；显式代答首轮仍禁静默 |
 | `listener` | **`binding.hasReplied !== false`**（持久化跨重启保留）且 `mentionTriggerMode === 'mention_and_active_thread'` | 是（继承 `listener.allowSilentEmptyReply`） |
 
 ---

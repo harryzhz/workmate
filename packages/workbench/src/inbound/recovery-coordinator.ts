@@ -1,5 +1,6 @@
 import {
   buildReplyCard,
+  isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
   type InboundLarkMessage,
@@ -16,11 +17,14 @@ import {
 import { reattachTurnAndCollectReply } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
-import type { TurnReplyDelivery } from './reply-delivery.js'
+import {
+  UNEXPECTED_SILENT_SENTINEL_FALLBACK,
+  type TurnReplyDelivery,
+} from './reply-delivery.js'
 import type { TurnRoutingCoordinator } from './routing-coordinator.js'
 import {
   buildExecutingTurnContext,
-  canSilenceTurnByControl,
+  canSilenceTurnBatch,
   closePendingTurnOrphanCot,
   createTraceId,
   disabledCancelSummary,
@@ -843,7 +847,9 @@ export class TurnRecoveryCoordinator {
           }
         },
         onSilencedByTool: () => {
-          latestItem.activeTurn.silencedByControl = true
+          if (canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))) {
+            latestItem.activeTurn.silencedByControl = true
+          }
         },
         ...(boundDecision.sendIntermediateMessages
           ? {
@@ -911,12 +917,17 @@ export class TurnRecoveryCoordinator {
         return
       }
 
-      if (result.silencedByTool) {
+      const allowSilentBatch = canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))
+      if (result.silencedByTool && allowSilentBatch) {
         latestItem.activeTurn.silencedByControl = true
       }
+      const willSilentSkip =
+        allowSilentBatch &&
+        !normalizeReplyText(result.replyText, { allowSilentSentinel: true }) &&
+        batchItems.every((bi) => bi.activeTurn.intermediateSentCount === 0)
       await this.delivery.closeBatchCot(
         batchItems,
-        isSilenced() || isBatchCancelled() ? 'interrupted' : 'done',
+        isBatchCancelled() ? 'interrupted' : isSilenced() || willSilentSkip ? 'silent' : 'done',
         isBatchCancelled() ? { notice: '执行已取消' } : {},
       )
       const execMs = Math.max(0, Date.now() - execStartedMs)
@@ -999,11 +1010,14 @@ export class TurnRecoveryCoordinator {
       silencedByTool,
       fromHotReload = false,
     } = input
-    const effectiveSilencedByTool = silencedByTool && canSilenceTurnByControl(turn)
+    const allowSilentTurn = canSilenceTurnBatch([turn, ...peerTurns])
+    const effectiveSilencedByTool = silencedByTool && allowSilentTurn
+    const interceptedSilentSentinel =
+      !effectiveSilencedByTool && !allowSilentTurn && isSilentReplySentinel(replyText)
     const normalized = effectiveSilencedByTool
       ? ''
       : normalizeReplyText(replyText, { allowSilentSentinel: true })
-    const isSilent = effectiveSilencedByTool || (turn.allowSilentEmptyReply && !normalized)
+    const isSilent = effectiveSilencedByTool || (allowSilentTurn && !normalized)
     if (turn.reactionId) {
       await transport.removeReaction(turn.messageId, turn.reactionId).catch(() => {})
     }
@@ -1025,6 +1039,7 @@ export class TurnRecoveryCoordinator {
         ...(turn.inboundMsg?.chatType ? { chatType: turn.inboundMsg.chatType } : {}),
         ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
         trigger: turn.trigger,
+        silenceSource: effectiveSilencedByTool ? 'control' : 'sentinel',
         ...recoveredSender,
         kind: 'silent_skip',
       })
@@ -1077,7 +1092,13 @@ export class TurnRecoveryCoordinator {
       }
     }
 
-    const text = normalized || (sentMissedIntermediates > 0 ? '' : '（已完成，无文本输出）')
+    const text =
+      normalized ||
+      (sentMissedIntermediates > 0
+        ? ''
+        : interceptedSilentSentinel
+          ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
+          : '（已完成，无文本输出）')
     if (text) {
       const useCard = bot
         ? resolveEffectiveCardBot(bot, groupConfig).useInteractiveCard
@@ -1126,7 +1147,9 @@ export class TurnRecoveryCoordinator {
       summary:
         sentMissedIntermediates > 0
           ? `${prefix}（${sentMissedIntermediates} 条过程消息${text ? ` + 最终回复 ${text.length} 字` : ''}）`
-          : `${prefix}（${text.length} 字）`,
+          : interceptedSilentSentinel
+            ? `${prefix}，已拦截非静默轮次的 <no_reply/> 并回退兜底回复（${text.length} 字）`
+            : `${prefix}（${text.length} 字）`,
     })
   }
 }

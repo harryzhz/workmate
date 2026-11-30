@@ -837,7 +837,7 @@ function ListenerSection({
           <SettingRow title="消息位置" desc="「仅群内新消息」会忽略已有话题下的楼中楼回复">
             <SelectMenu value={rule.scope} options={LISTENER_SCOPES} onChange={(scope) => patch({ scope })} />
           </SettingRow>
-          <SettingRow title="@ 消息过滤" desc="不影响直接 @ 本数字伙伴的消息">
+          <SettingRow title="@ 消息过滤" desc="仅对主动监听生效，不拦截直接 @ 或活跃话题续聊">
             <SelectMenu
               value={rule.mentionFilter ?? 'all'}
               options={LISTENER_MENTION_FILTERS}

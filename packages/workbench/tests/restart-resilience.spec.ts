@@ -1080,4 +1080,180 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
       turn: 99,
     })
   })
+
+  it('silently skips recovered active-thread <no_reply/> turns while intercepting recovered @mention <no_reply/> turns with fallback', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const now = Date.now()
+
+    store.upsertBot({
+      id: 'bot-res-silent',
+      name: 'ResSilentBot',
+      larkAppId: 'cli_res_silent_1',
+      larkAppSecret: 'mock-secret-value',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      useInteractiveCard: false,
+    })
+    store.upsertGroup({
+      botId: 'bot-res-silent',
+      chatId: 'oc_team_res_silent',
+      chatName: '恢复静默测试群',
+      enabled: true,
+    })
+
+    const persistedEventsBySession = new Map<string, readonly SessionEvent[]>([
+      [
+        'session-active-thread-silent',
+        [
+          { type: 'turn/start', seq: 1, time: now - 5_000, data: { turn: 2 } } as unknown as SessionEvent,
+          {
+            type: 'user/message',
+            seq: 2,
+            time: now - 5_000,
+            data: {
+              content: [
+                { type: 'text', text: '<lark_context message_id="om_at_silent_done" />\n@Alex 这有道理吗' },
+              ],
+            },
+          } as unknown as SessionEvent,
+          {
+            type: 'assistant/message',
+            seq: 3,
+            time: now - 2_000,
+            data: {
+              turn: 2,
+              message: { role: 'assistant', content: [{ type: 'text', text: '<no_reply/>' }] },
+            },
+          } as unknown as SessionEvent,
+          {
+            type: 'turn/end',
+            seq: 4,
+            time: now - 2_000,
+            data: { turn: 2, reason: { kind: 'completed' } },
+          } as unknown as SessionEvent,
+        ],
+      ],
+      [
+        'session-mention-sentinel',
+        [
+          { type: 'turn/start', seq: 1, time: now - 5_000, data: { turn: 1 } } as unknown as SessionEvent,
+          {
+            type: 'user/message',
+            seq: 2,
+            time: now - 5_000,
+            data: {
+              content: [
+                { type: 'text', text: '<lark_context message_id="om_mention_sentinel_done" />\n帮我查天气' },
+              ],
+            },
+          } as unknown as SessionEvent,
+          {
+            type: 'assistant/message',
+            seq: 3,
+            time: now - 2_000,
+            data: {
+              turn: 1,
+              message: { role: 'assistant', content: [{ type: 'text', text: '<no_reply/>' }] },
+            },
+          } as unknown as SessionEvent,
+          {
+            type: 'turn/end',
+            seq: 4,
+            time: now - 2_000,
+            data: { turn: 1, reason: { kind: 'completed' } },
+          } as unknown as SessionEvent,
+        ],
+      ],
+    ])
+
+    // 1. Unmentioned active-thread follow-up (mention-rooted, so allowSilentEmptyReply=false) completed with <no_reply/>
+    store.upsertPendingTurn({
+      id: 'pt-at-silent',
+      botId: 'bot-res-silent',
+      chatId: 'oc_team_res_silent',
+      messageId: 'om_at_silent_done',
+      routeKey: 'cli_res_silent_1:oc_team_res_silent:om_root_at',
+      replyMode: 'new-topic',
+      trigger: 'active-thread',
+      allowSilentEmptyReply: false,
+      reactionId: 'react_at_1',
+      sessionId: 'session-active-thread-silent',
+      startedAtMs: now - 6_000,
+      status: 'interrupted',
+      inboundMsg: makeMsg({
+        botId: 'bot-res-silent',
+        larkAppId: 'cli_res_silent_1',
+        botOpenId: 'ou_bot_res_silent',
+        chatId: 'oc_team_res_silent',
+        messageId: 'om_at_silent_done',
+        rootId: 'om_root_at',
+        threadId: 'omt_at_1',
+        text: '@_user_2 这有道理吗',
+        mentions: [{ key: '@_user_2', openId: 'ou_peer_1', name: 'Alex' }],
+      }),
+    })
+
+    // 2. Explicit @mention completed with <no_reply/> -> must intercept with fallback, NOT "（已完成，无文本输出）"
+    store.upsertPendingTurn({
+      id: 'pt-mention-sentinel',
+      botId: 'bot-res-silent',
+      chatId: 'oc_team_res_silent',
+      messageId: 'om_mention_sentinel_done',
+      routeKey: 'cli_res_silent_1:oc_team_res_silent:om_mention_sentinel_done',
+      replyMode: 'new-topic',
+      trigger: 'mention',
+      allowSilentEmptyReply: false,
+      reactionId: 'react_mention_1',
+      sessionId: 'session-mention-sentinel',
+      startedAtMs: now - 6_000,
+      status: 'interrupted',
+      inboundMsg: makeMsg({
+        botId: 'bot-res-silent',
+        larkAppId: 'cli_res_silent_1',
+        botOpenId: 'ou_bot_res_silent',
+        chatId: 'oc_team_res_silent',
+        messageId: 'om_mention_sentinel_done',
+        text: '@_bot 帮我查天气',
+        mentions: [{ key: '@_bot', openId: 'ou_bot_res_silent', name: 'ResSilentBot' }],
+      }),
+    })
+
+    const host = createFakeHostContext({ persistedEventsBySession })
+    const manager = new LarkBridgeManager(
+      host.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+    const { transport, sentReplies, removedReactions } = createFakeTransport()
+    manager.connections.transports.set('bot-res-silent', {
+      config: store.getBot('bot-res-silent')!,
+      transport,
+    })
+
+    const count = await manager.recoverStalePendingTurns(undefined, now)
+    expect(count).toBe(2)
+    expect(removedReactions).toEqual([
+      { messageId: 'om_at_silent_done', reactionId: 'react_at_1' },
+      { messageId: 'om_mention_sentinel_done', reactionId: 'react_mention_1' },
+    ])
+    // Active-thread turn stayed completely silent; only @mention turn received fallback reply.
+    expect(sentReplies).toHaveLength(1)
+    expect(sentReplies[0]?.replyToMessageId).toBe('om_mention_sentinel_done')
+    expect(sentReplies[0]?.text).toBe('抱歉，当前消息不在我的职责范围内或暂无法直接回复。')
+    expect(store.listEvents(20).some((e) => e.kind === 'silent_skip')).toBe(true)
+    expect(
+      store.listEvents(20).some((e) => e.summary.includes('已拦截非静默轮次的 <no_reply/>')),
+    ).toBe(true)
+
+    await manager.stop()
+    store.close()
+  })
 })

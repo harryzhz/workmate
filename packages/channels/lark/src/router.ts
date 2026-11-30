@@ -367,6 +367,17 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
     bodyLines.push(
       `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`,
     )
+  } else if (input.trigger === 'active-thread') {
+    bodyLines.push(
+      `回复约束：当前为活跃话题内免 @ 续聊；若消息属于同事间旁白、仅 @ 其他成员或无需你介入的确认收尾，请调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默，切勿回复“不在职责范围内”等拒答语。`,
+    )
+  } else if (
+    input.allowSilentEmptyReply === false &&
+    (input.trigger === 'p2p' || input.trigger === 'substitute' || input.trigger === 'listener')
+  ) {
+    bodyLines.push(
+      `回复约束：本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围或暂无法处理，请用一句话简短直接说明原因。`,
+    )
   }
   if (input.includeFullGuide !== false) {
     bodyLines.push(
@@ -1180,6 +1191,8 @@ function routeActiveThreadFollowup(
     state.existingThreadTrigger === 'listener'
       ? (groupCtx.group?.listener?.allowSilentEmptyReply ?? true)
       : false
+  const mentionFlags = classifyListenerMentions(msg)
+  const mentionsOtherPeers = mentionFlags.hasPeerMention || mentionFlags.hasAllMention
   const forksEphemeralToNewTopic =
     !msg.threadId &&
     Boolean(msg.rootId) &&
@@ -1195,7 +1208,7 @@ function routeActiveThreadFollowup(
     ...(forksEphemeralToNewTopic ? { ephemeralHandoffRouteKey: groupCtx.threadRouteKey } : {}),
     sessionMode: 'thread',
     replyMode: activeThreadReplyMode,
-    cotEnabled: !allowSilentEmptyReply && defaults.cotEnabled,
+    cotEnabled: !allowSilentEmptyReply && !mentionsOtherPeers && defaults.cotEnabled,
     allowSilentEmptyReply,
     autoCloseAfterCompletion: false,
     turnReminders: [],
