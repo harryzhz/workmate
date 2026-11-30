@@ -31,6 +31,18 @@ declare module '@deepseek-ai/dsh-session/types' {
  * `workmate-runtimes`. Declared here (not imported) so the bridge
  * depends only on the shape it reads, never on any external runtime implementation.
  */
+export interface RuntimeTierTargetRecommendation {
+  readonly weight: number
+  readonly model: string
+  readonly reasoningEffort: string
+}
+
+export interface RuntimeNewBotPreference {
+  readonly priority: number
+  readonly defaultModel?: string
+  readonly reasoningEffort?: string
+}
+
 export interface ExternalRuntimeSummary {
   readonly id: string
   readonly displayName: string
@@ -38,6 +50,13 @@ export interface ExternalRuntimeSummary {
   readonly providerId: string
   readonly defaultModel: string
   readonly defaultReasoningEffort?: string
+  readonly cliCommandAliases?: readonly string[]
+  readonly ambientSessionEnvKeys?: readonly string[]
+  readonly autoAuthMethodByEnv?: Readonly<Record<string, string>>
+  readonly preferredForNewBot?: RuntimeNewBotPreference
+  readonly recommendedTierRouting?: Readonly<
+    Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
+  >
 }
 
 export interface ExternalModelMeta {
@@ -205,6 +224,13 @@ export interface RuntimeOption {
   readonly supportsProfiles?: boolean
   readonly profileCapabilities?: RuntimeProfileCapabilities
   readonly profiles?: readonly RuntimeProfileSummary[]
+  readonly cliCommandAliases?: readonly string[]
+  readonly ambientSessionEnvKeys?: readonly string[]
+  readonly autoAuthMethodByEnv?: Readonly<Record<string, string>>
+  readonly preferredForNewBot?: RuntimeNewBotPreference
+  readonly recommendedTierRouting?: Readonly<
+    Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
+  >
   readonly isDefault: boolean
   readonly broken?: string
 }
@@ -755,11 +781,23 @@ export class RuntimeCatalog {
     const roster = await this.roster()
 
     const attachExternalMeta = (ext: ExternalRuntimeSummary) => {
+      const capabilityMeta = {
+        ...(ext.cliCommandAliases?.length ? { cliCommandAliases: ext.cliCommandAliases } : {}),
+        ...(ext.ambientSessionEnvKeys?.length
+          ? { ambientSessionEnvKeys: ext.ambientSessionEnvKeys }
+          : {}),
+        ...(ext.autoAuthMethodByEnv ? { autoAuthMethodByEnv: ext.autoAuthMethodByEnv } : {}),
+        ...(ext.preferredForNewBot ? { preferredForNewBot: ext.preferredForNewBot } : {}),
+        ...(ext.recommendedTierRouting
+          ? { recommendedTierRouting: ext.recommendedTierRouting }
+          : {}),
+      }
       if (!profileSupport) {
         return {
           providerId: ext.providerId,
           defaultModel: ext.defaultModel,
           supportsProfiles: false,
+          ...capabilityMeta,
         }
       }
       const caps = dir?.getProfileCapabilities?.(ext.id)
@@ -770,6 +808,7 @@ export class RuntimeCatalog {
         supportsProfiles: true,
         ...(caps ? { profileCapabilities: caps } : {}),
         profiles,
+        ...capabilityMeta,
       }
     }
 
@@ -812,6 +851,19 @@ export class RuntimeCatalog {
       .filter((o) => o.group === 'builtin')
       .sort((a, b) => (BUILTIN_ORDER[a.id] ?? 99) - (BUILTIN_ORDER[b.id] ?? 99))
     return [...customItems, ...builtinItems]
+  }
+
+  listAmbientSessionEnvKeys(): readonly string[] {
+    const keys = new Set<string>()
+    const dir = this.directory()
+    const list = typeof dir?.list === 'function' ? dir.list() : []
+    for (const ext of list) {
+      for (const k of ext.ambientSessionEnvKeys ?? []) {
+        const clean = k.trim()
+        if (clean) keys.add(clean)
+      }
+    }
+    return [...keys]
   }
 
   resolveSessionIdByExternalId(externalId: string): string | undefined {

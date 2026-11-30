@@ -891,6 +891,18 @@ export interface RuntimeCatalogPayload {
   concurrency?: RuntimeConcurrencyConfig
 }
 
+export interface RuntimeTierTargetRecommendation {
+  weight: number
+  model: string
+  reasoningEffort: string
+}
+
+export interface RuntimeNewBotPreference {
+  priority: number
+  defaultModel?: string
+  reasoningEffort?: string
+}
+
 /** One agent runtime (DSH preset) the bridge can route a conversation to. */
 export interface RuntimeOption {
   id: string
@@ -904,6 +916,11 @@ export interface RuntimeOption {
   supportsProfiles?: boolean
   profileCapabilities?: RuntimeProfileCapabilities
   profiles?: RuntimeProfileSummary[]
+  cliCommandAliases?: string[]
+  ambientSessionEnvKeys?: string[]
+  autoAuthMethodByEnv?: Record<string, string>
+  preferredForNewBot?: RuntimeNewBotPreference
+  recommendedTierRouting?: Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   isDefault: boolean
   broken?: string
 }

@@ -1,61 +1,16 @@
+import {
+  asNumber,
+  asRecord,
+  asString,
+  firstLine,
+  isAbsolutePath,
+  safeJson,
+  unwrapShellCommand,
+  type JsonRecord,
+} from '@workmate/runtime-shared-stdio'
 import type { AcpActiveToolCall, AcpDiffHunk, AcpTurnEvent } from './types.js'
 
-type JsonRecord = Record<string, unknown>
-
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico)$/i
-
-function asRecord(value: unknown): JsonRecord | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-  return value as JsonRecord
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value ?? {})
-  } catch {
-    return '{}'
-  }
-}
-
-function firstLine(text: string): string {
-  const trimmed = text.trim()
-  const nl = trimmed.indexOf('\n')
-  return nl === -1 ? trimmed : trimmed.slice(0, nl)
-}
-
-function isAbsolutePath(path: string): boolean {
-  return path.startsWith('/') || /^[A-Za-z]:[/\\]/.test(path) || path.startsWith('\\\\')
-}
-
-function unwrapShellCommand(raw: unknown): string {
-  if (Array.isArray(raw)) {
-    const parts = raw.filter((v): v is string => typeof v === 'string')
-    if (parts.length >= 3 && /^-(?:l?c|cl)$/.test(parts[1] ?? '')) return parts[2] ?? ''
-    return parts.join(' ')
-  }
-  if (typeof raw !== 'string') return ''
-  const trimmed = raw.trim()
-  const match = /^(?:\/usr\/bin\/env\s+)?(?:\/[^\s/]+\/)*(?:zsh|bash|sh)\s+-(?:l?c|cl)\s+([\s\S]+)$/.exec(trimmed)
-  if (!match?.[1]) return trimmed
-  const inner = match[1].trim()
-  if (inner.length >= 2 && inner.startsWith("'") && inner.endsWith("'")) {
-    const body = inner.slice(1, -1)
-    if (!body.replace(/'\\''/g, '').includes("'")) return body.replace(/'\\''/g, "'")
-  }
-  if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) {
-    const body = inner.slice(1, -1)
-    if (!/(?<!\\)"/.test(body)) return body.replace(/\\(["\\$`])/g, '$1')
-  }
-  return inner
-}
 
 function extractDiffsFromContent(rawContent: unknown): AcpDiffHunk[] {
   if (!Array.isArray(rawContent)) return []

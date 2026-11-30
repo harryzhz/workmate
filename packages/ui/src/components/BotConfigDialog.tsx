@@ -25,8 +25,10 @@ import {
   DEFAULT_DREAMING_SCOPES,
   DEFAULT_ROUTER_BYPASS,
   DISCLOSURE_MODES,
+  hasRecommendedTierRoutingCandidate,
   P2P_SESSION_MODES,
   REPLY_MODES,
+  resolveRuntimeNewBotPreference,
   ROLE_PRESETS,
   SENDER_TYPES,
   SESSION_MODES,
@@ -134,11 +136,7 @@ export const DEFAULT_ROUTER_CONFIG: BotRouterConfig = {
   coalesceQueuedMessages: true,
 }
 
-const PREFERRED_NEW_BOT_RUNTIME_ID = 'agy'
-const PREFERRED_NEW_BOT_MODEL = 'gemini-4-neon'
-const PREFERRED_NEW_BOT_EFFORT = 'xhigh'
-
-function pickDefaultNewBotRuntime(
+export function pickDefaultNewBotRuntime(
   runtimes: readonly RuntimeOption[],
   models: readonly ModelGroup[],
 ): {
@@ -147,21 +145,34 @@ function pickDefaultNewBotRuntime(
   readonly reasoningEffort: string
 } {
   const healthy = runtimes.filter((r) => !r.broken)
-  const preferred = healthy.find((r) => r.id === PREFERRED_NEW_BOT_RUNTIME_ID)
-  if (preferred) {
+  const hasExplicitMetadata = runtimes.some(
+    (r) => Boolean(r.preferredForNewBot) || Boolean(r.recommendedTierRouting),
+  )
+  const preferredCandidates = healthy
+    .map((r) => ({ runtime: r, pref: resolveRuntimeNewBotPreference(r, hasExplicitMetadata) }))
+    .filter((entry): entry is { runtime: RuntimeOption; pref: NonNullable<typeof entry.pref> } =>
+      Boolean(entry.pref),
+    )
+    .sort((a, b) => a.pref.priority - b.pref.priority)
+  const top = preferredCandidates[0]
+  if (top) {
+    const { runtime: preferred, pref } = top
+    const targetModel = pref.defaultModel?.trim() || ''
     const providerModels = preferred.providerId
       ? models.find((g) => g.provider === preferred.providerId)?.models
       : undefined
     const hasPreferredModel =
-      !providerModels?.length || providerModels.some((m) => m.id === PREFERRED_NEW_BOT_MODEL)
+      Boolean(targetModel) &&
+      (!providerModels?.length || providerModels.some((m) => m.id === targetModel))
     const rawModel = hasPreferredModel
-      ? PREFERRED_NEW_BOT_MODEL
+      ? targetModel
       : effectiveDefaultModel(preferred, models)
-    const norm = normalizeModelAndEffort(preferred, models, rawModel, PREFERRED_NEW_BOT_EFFORT)
+    const desiredEffort = pref.reasoningEffort ?? ''
+    const norm = normalizeModelAndEffort(preferred, models, rawModel, desiredEffort)
     return {
       runtime: preferred,
       model: norm.model || rawModel,
-      reasoningEffort: norm.reasoningEffort || PREFERRED_NEW_BOT_EFFORT,
+      reasoningEffort: norm.reasoningEffort || desiredEffort,
     }
   }
   const fallback =
@@ -182,11 +193,7 @@ function buildDefaultNewBotTierRoutingConfig(
   defaultProfileId: string,
   defaultModel: string,
 ) {
-  const healthy = runtimes.filter((r) => !r.broken)
-  if (
-    runtimes.length > 0 &&
-    !healthy.some((r) => r.id === 'agy' || r.id === 'codex')
-  ) {
+  if (runtimes.length > 0 && !hasRecommendedTierRoutingCandidate(runtimes)) {
     return cloneTierRouting()
   }
   return buildPresetTierRouting('recommended', {
@@ -208,7 +215,9 @@ export function newBotConfig(
       : {
           runtime: defaultRuntime,
           model: effectiveDefaultModel(defaultRuntime, models),
-          reasoningEffort: defaultRuntime?.id === PREFERRED_NEW_BOT_RUNTIME_ID ? PREFERRED_NEW_BOT_EFFORT : '',
+          reasoningEffort:
+            resolveRuntimeNewBotPreference(defaultRuntime, Boolean(defaultRuntime?.preferredForNewBot))
+              ?.reasoningEffort ?? '',
         }
   const agentPreset = picked.runtime?.id ?? defaultRuntime?.id ?? 'standard'
   return {

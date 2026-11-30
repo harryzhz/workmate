@@ -13,15 +13,26 @@ export interface ParsedCommandProfileDraft {
   readonly authMethodId?: string
 }
 
-const RUNTIME_ALIASES: Readonly<Record<string, string>> = {
+export interface CommandImportRuntimeHint {
+  readonly id: string
+  readonly cliCommandAliases?: readonly string[]
+  readonly autoAuthMethodByEnv?: Readonly<Record<string, string>>
+}
+
+const DEFAULT_RUNTIME_ALIASES: Readonly<Record<string, string>> = {
   codex: 'codex',
   agy: 'agy',
   antigravity: 'agy',
   traecli: 'trae',
   trae: 'trae',
+  'trae-cli': 'trae',
   claude: 'claude-code',
   'claude-code': 'claude-code',
   'claude-agent-acp': 'claude-code',
+}
+
+const DEFAULT_AUTO_AUTH_BY_RUNTIME: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  agy: { GEMINI_API_KEY: 'gemini-api-key' },
 }
 
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -105,7 +116,10 @@ function commandBasename(token: string): string {
   return base.replace(/\.(exe|cmd|bat|mjs|cjs|js)$/i, '')
 }
 
-function suggestNameFromConfigFile(configFile: string): string | undefined {
+function suggestNameFromConfigFile(
+  configFile: string,
+  knownSkipSegments: ReadonlySet<string>,
+): string | undefined {
   const clean = configFile.trim().replace(/[\\/]+$/, '')
   if (!clean) return undefined
   const parts = clean.split(/[\\/]+/).filter(Boolean)
@@ -118,7 +132,7 @@ function suggestNameFromConfigFile(configFile: string): string | undefined {
   for (let i = parts.length - 2; i >= 0; i -= 1) {
     const seg = parts[i]!
     const lower = seg.toLowerCase()
-    if (!seg || seg.startsWith('.') || seg === '~' || lower === 'agy' || lower === 'codex' || lower === 'trae' || lower === 'config') {
+    if (!seg || seg.startsWith('.') || seg === '~' || lower === 'config' || knownSkipSegments.has(lower)) {
       continue
     }
     return seg
@@ -133,7 +147,29 @@ function suggestNameFromConfigFile(configFile: string): string | undefined {
 export function parseCommandLineToProfileDraft(
   rawInput: string,
   targetRuntimeId?: string,
+  runtimes?: readonly CommandImportRuntimeHint[],
 ): ParsedCommandProfileDraft {
+  const aliasMap = new Map<string, string>(Object.entries(DEFAULT_RUNTIME_ALIASES))
+  const autoAuthByRuntime = new Map<string, Readonly<Record<string, string>>>(
+    Object.entries(DEFAULT_AUTO_AUTH_BY_RUNTIME),
+  )
+  const skipSegments = new Set<string>(Object.keys(DEFAULT_RUNTIME_ALIASES))
+  for (const rt of runtimes ?? []) {
+    const id = rt.id.trim()
+    if (!id) continue
+    skipSegments.add(id.toLowerCase())
+    aliasMap.set(id.toLowerCase(), id)
+    for (const alias of rt.cliCommandAliases ?? []) {
+      const cleanAlias = alias.trim().toLowerCase()
+      if (cleanAlias) {
+        aliasMap.set(cleanAlias, id)
+        skipSegments.add(cleanAlias)
+      }
+    }
+    if (rt.autoAuthMethodByEnv) {
+      autoAuthByRuntime.set(id, rt.autoAuthMethodByEnv)
+    }
+  }
   const env: Record<string, string> = {}
   const lines = rawInput
     .replace(/\\\r?\n/g, ' ')
@@ -175,7 +211,7 @@ export function parseCommandLineToProfileDraft(
   let detectedRuntimeId: string | undefined
   if (idx < commandTokens.length && !commandTokens[idx]!.startsWith('-')) {
     const base = commandBasename(commandTokens[idx]!)
-    detectedRuntimeId = RUNTIME_ALIASES[base]
+    detectedRuntimeId = aliasMap.get(base)
     idx += 1
   }
 
@@ -224,13 +260,19 @@ export function parseCommandLineToProfileDraft(
   }
 
   let authMethodId: string | undefined
-  if (effectiveRuntime === 'agy' && Object.keys(env).some((k) => k === 'GEMINI_API_KEY')) {
-    authMethodId = 'gemini-api-key'
+  const autoAuthMap = effectiveRuntime ? autoAuthByRuntime.get(effectiveRuntime) : undefined
+  if (autoAuthMap) {
+    for (const [envKey, methodId] of Object.entries(autoAuthMap)) {
+      if (Object.prototype.hasOwnProperty.call(env, envKey)) {
+        authMethodId = methodId
+        break
+      }
+    }
   }
 
   const suggestedName =
     cliProfile ||
-    (configFile ? suggestNameFromConfigFile(configFile) : undefined) ||
+    (configFile ? suggestNameFromConfigFile(configFile, skipSegments) : undefined) ||
     undefined
 
   return {

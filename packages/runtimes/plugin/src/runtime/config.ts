@@ -3,7 +3,29 @@ import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { stripSshSessionEnv } from '@workmate/runtime-acp'
 import type { CatalogModelEntry } from '../catalog-adapter.js'
-import type { ExternalRuntimeConfig, ExternalRuntimeOverride } from '../types.js'
+import type {
+  ExternalRuntimeAuthMethod,
+  ExternalRuntimeConfig,
+  ExternalRuntimeOverride,
+  ExternalRuntimeProfileCapabilities,
+} from '../types.js'
+
+export interface RuntimeTierTargetRecommendation {
+  readonly weight: number
+  readonly model: string
+  readonly reasoningEffort: string
+}
+
+export interface RuntimeNewBotPreference {
+  readonly priority: number
+  readonly defaultModel?: string
+  readonly reasoningEffort?: string
+}
+
+export interface RuntimeProfileCapabilitiesSpec
+  extends Omit<ExternalRuntimeProfileCapabilities, 'authMethods'> {
+  readonly defaultAuthMethods?: readonly ExternalRuntimeAuthMethod[]
+}
 
 export function expandRuntimeCwd(rawCwd?: string): string {
   const trimmed = rawCwd?.trim() ?? ''
@@ -22,6 +44,20 @@ export interface ExternalRuntimeSpec extends ExternalRuntimeConfig {
   readonly defaultContextWindow?: number
   /** Ordered executable aliases probed across PATH when the user did not override `command`. */
   readonly commandCandidates?: readonly string[]
+  /** CLI binary names recognized by command-line profile import (`codex`, `agy`, `traecli`, ...). */
+  readonly cliCommandAliases?: readonly string[]
+  /** Ambient process env keys holding this runtime's external conversation/thread ID. */
+  readonly ambientSessionEnvKeys?: readonly string[]
+  /** Automatic `authMethodId` inferred when specific env keys are present in command import. */
+  readonly autoAuthMethodByEnv?: Readonly<Record<string, string>>
+  /** Priority & defaults when initializing a newly created bot. */
+  readonly preferredForNewBot?: RuntimeNewBotPreference
+  /** Recommended 3-tier difficulty routing weights & models when building multi-agent presets. */
+  readonly recommendedTierRouting?: Readonly<
+    Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
+  >
+  /** Declarative launch profile UI/resolver capabilities. */
+  readonly profileCapabilitiesSpec?: RuntimeProfileCapabilitiesSpec
   /**
    * Share a single multiplexed ACP child process per `(instance, runtime, profile)`
    * with isolated data directory storage (used for Antigravity `agy acp`).
@@ -113,6 +149,13 @@ const CODEX_ONLY_DEFAULTS = {
   sandbox: 'danger-full-access',
 } as const satisfies Pick<ExternalRuntimeConfig, 'approvalPolicy' | 'sandbox'>
 
+const AGY_DEFAULT_AUTH_METHODS: readonly ExternalRuntimeAuthMethod[] = [
+  { id: 'oauth-personal', name: 'Google 个人账号', description: '使用本机已登录的个人 Google 账号' },
+  { id: 'oauth-business', name: 'Gemini Enterprise', description: '使用 Gemini Enterprise 企业账号' },
+  { id: 'gemini-api-key', name: 'Gemini API Key', description: '使用 GEMINI_API_KEY 与 GOOGLE_GEMINI_BASE_URL' },
+  { id: 'agent-platform', name: 'Agent Platform (ADC)', description: '使用 Vertex AI / ADC 凭据' },
+]
+
 export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
   {
     id: 'codex',
@@ -122,6 +165,8 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     description: '通过 codex app-server 接入 OpenAI Codex，擅长仓库级代码工程与长程任务，支持推理强度调节与线程续接',
     providerId: 'codex-cli',
     command: 'codex',
+    cliCommandAliases: ['codex'],
+    ambientSessionEnvKeys: ['CODEX_THREAD_ID'],
     args: ['app-server', '--stdio'],
     env: {},
     stripSshEnv: false,
@@ -130,6 +175,23 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: CODEX_FALLBACK_MODELS,
     defaultContextWindow: 400_000,
+    preferredForNewBot: { priority: 2, defaultModel: 'gpt-6.1-sol', reasoningEffort: 'xhigh' },
+    recommendedTierRouting: {
+      lite: { weight: 30, model: 'gpt-6.1-sol', reasoningEffort: 'low' },
+      standard: { weight: 30, model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' },
+      heavy: { weight: 30, model: 'gpt-6-astra', reasoningEffort: 'xhigh' },
+    },
+    profileCapabilitiesSpec: {
+      supportsCliProfile: true,
+      cliProfileHint: '例如 personal（对应 ~/.codex/<name>.config.toml 或 config.toml 中的 [profiles.<name>]）',
+      supportsConfigFile: true,
+      configFileHint: '~/.codex/personal.config.toml',
+      supportsEnv: true,
+      envHints: ['CODEX_HOME', 'OPENAI_BASE_URL', 'OPENAI_API_KEY'],
+      supportsArgs: true,
+      supportsAuthMethod: false,
+      supportsExposeAsPreset: true,
+    },
   },
   {
     id: 'agy',
@@ -139,6 +201,9 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     description: '通过 ACP 协议接入 Antigravity CLI，支持多模型切换与工具协作，适合通用研发与调研',
     providerId: 'agy-cli',
     command: 'agy',
+    cliCommandAliases: ['agy', 'antigravity'],
+    ambientSessionEnvKeys: ['ANTIGRAVITY_CONVERSATION_ID'],
+    autoAuthMethodByEnv: { GEMINI_API_KEY: 'gemini-api-key' },
     args: ['acp', '--stdio'],
     env: {},
     stripSshEnv: true,
@@ -148,6 +213,23 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     fallbackModels: AGY_FALLBACK_MODELS,
     defaultContextWindow: 1_048_576,
     poolProcesses: true,
+    preferredForNewBot: { priority: 1, defaultModel: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+    recommendedTierRouting: {
+      lite: { weight: 70, model: 'gemini-4-neon', reasoningEffort: 'low' },
+      standard: { weight: 70, model: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+      heavy: { weight: 70, model: 'gemini-4-carbon', reasoningEffort: 'high' },
+    },
+    profileCapabilitiesSpec: {
+      supportsCliProfile: false,
+      supportsConfigFile: true,
+      configFileHint: '~/.config/proxy/agy/settings.json',
+      supportsEnv: true,
+      envHints: ['GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION'],
+      supportsArgs: true,
+      supportsAuthMethod: true,
+      defaultAuthMethods: AGY_DEFAULT_AUTH_METHODS,
+      supportsExposeAsPreset: true,
+    },
   },
   {
     id: 'claude-code',
@@ -157,6 +239,8 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     description: '通过 ACP 适配器接入 Anthropic Claude Code，擅长代码理解、重构与多步骤工程任务',
     providerId: 'claude-code-cli',
     command: 'npx',
+    cliCommandAliases: ['claude', 'claude-code', 'claude-agent-acp'],
+    ambientSessionEnvKeys: ['CLAUDE_SESSION_ID'],
     args: ['-y', '@agentclientprotocol/claude-agent-acp@0.109.0'],
     env: {},
     stripSshEnv: false,
@@ -164,6 +248,16 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     defaultReasoningEffort: '',
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: CLAUDE_CODE_FALLBACK_MODELS,
+    profileCapabilitiesSpec: {
+      supportsCliProfile: false,
+      supportsConfigFile: true,
+      configFileHint: '~/.claude/custom.settings.json',
+      supportsEnv: true,
+      envHints: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR'],
+      supportsArgs: true,
+      supportsAuthMethod: false,
+      supportsExposeAsPreset: true,
+    },
   },
   {
     id: 'trae',
@@ -174,6 +268,7 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     providerId: 'trae-cli',
     command: 'traecli',
     commandCandidates: ['traecli', 'trae-cli'],
+    cliCommandAliases: ['traecli', 'trae', 'trae-cli'],
     args: ['app-server', '--listen', 'stdio://'],
     env: {},
     stripSshEnv: false,
@@ -182,6 +277,17 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: TRAE_FALLBACK_MODELS,
     defaultContextWindow: 256_000,
+    profileCapabilitiesSpec: {
+      supportsCliProfile: true,
+      cliProfileHint: '例如 work（对应 ~/.trae/<name>.traecli.toml）',
+      supportsConfigFile: true,
+      configFileHint: '~/.trae/work.traecli.toml',
+      supportsEnv: true,
+      envHints: ['TRAE_HOME'],
+      supportsArgs: true,
+      supportsAuthMethod: false,
+      supportsExposeAsPreset: true,
+    },
   },
 ]
 

@@ -8,6 +8,11 @@ import type {
   ExternalRuntimeProfileCapabilities,
 } from '../types.js'
 
+import type {
+  RuntimeNewBotPreference,
+  RuntimeTierTargetRecommendation,
+} from './config.js'
+
 /** Public, serializable description of an external runtime. */
 export interface ExternalRuntimeSummary {
   readonly id: string
@@ -16,6 +21,13 @@ export interface ExternalRuntimeSummary {
   readonly providerId: string
   readonly defaultModel: string
   readonly defaultReasoningEffort?: string
+  readonly cliCommandAliases?: readonly string[]
+  readonly ambientSessionEnvKeys?: readonly string[]
+  readonly autoAuthMethodByEnv?: Readonly<Record<string, string>>
+  readonly preferredForNewBot?: RuntimeNewBotPreference
+  readonly recommendedTierRouting?: Readonly<
+    Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
+  >
 }
 
 /** Public summary for a profile dynamically exposed as a top-level DSH preset. */
@@ -56,5 +68,24 @@ export function toRuntimeSummary(source: ExternalRuntimeSummary): ExternalRuntim
     providerId: source.providerId,
     defaultModel: source.defaultModel,
     ...(source.defaultReasoningEffort ? { defaultReasoningEffort: source.defaultReasoningEffort } : {}),
+    ...(source.cliCommandAliases?.length
+      ? { cliCommandAliases: [...source.cliCommandAliases] }
+      : {}),
+    ...(source.ambientSessionEnvKeys?.length
+      ? { ambientSessionEnvKeys: [...source.ambientSessionEnvKeys] }
+      : {}),
+    ...(source.autoAuthMethodByEnv
+      ? { autoAuthMethodByEnv: { ...source.autoAuthMethodByEnv } }
+      : {}),
+    ...(source.preferredForNewBot ? { preferredForNewBot: { ...source.preferredForNewBot } } : {}),
+    ...(source.recommendedTierRouting
+      ? {
+          recommendedTierRouting: {
+            lite: { ...source.recommendedTierRouting.lite },
+            standard: { ...source.recommendedTierRouting.standard },
+            heavy: { ...source.recommendedTierRouting.heavy },
+          },
+        }
+      : {}),
   }
 }

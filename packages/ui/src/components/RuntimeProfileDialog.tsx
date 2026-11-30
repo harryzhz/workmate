@@ -273,7 +273,7 @@ export function RuntimeProfilePanel({
   const applyCommandImport = () => {
     const raw = importCmd.trim()
     if (!raw) return
-    const parsed = parseCommandLineToProfileDraft(raw, runtime.id)
+    const parsed = parseCommandLineToProfileDraft(raw, runtime.id, [runtime])
     const envEntries = Object.entries(parsed.env)
     const nextRows = [...draft.envRows]
     for (const [k, v] of envEntries) {
