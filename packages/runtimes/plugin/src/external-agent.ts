@@ -7,7 +7,6 @@ import {
   type AgentOptions,
   type AgentStatus,
   type CancelOptions,
-  type InboxState,
   type InboxTarget,
   type ModelSelectionProjectionState,
 } from '@deepseek-ai/dsh-agent'
@@ -21,7 +20,7 @@ import {
   type SessionId,
 } from '@deepseek-ai/dsh-session'
 import type { CatalogModelEntry } from './catalog-adapter.js'
-import { ExternalAgentInbox } from './inbox.js'
+import { ExternalAgentInbox, type CompatibleInboxProjectionState } from './inbox.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import { resolveRuntimeModelSelection } from './runtime/profile-resolver.js'
 import { ExternalStepRecorder } from './step-recorder.js'
@@ -37,7 +36,7 @@ import {
 
 export interface ExternalAgentProjections {
   readonly modelSelection: () => Readonly<ModelSelectionProjectionState>
-  readonly inbox: () => Readonly<InboxState>
+  readonly inbox: () => Readonly<CompatibleInboxProjectionState>
 }
 
 export interface ExternalAgentDeps {
