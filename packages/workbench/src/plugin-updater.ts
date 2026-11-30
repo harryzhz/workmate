@@ -1672,9 +1672,6 @@ export class PluginUpdateService {
       }
 
       targetSelector = options.target ?? 'all'
-      if (options.version && targetSelector === 'all' && this.plugins.length > 1) {
-        throw new Error('指定 --version 时必须明确选择单个更新目标')
-      }
 
       const installedMap = await this.resolveInstalledPackages(true)
       const selectedSpecs =
@@ -1730,12 +1727,6 @@ export class PluginUpdateService {
         throw new Error('所有目标插件均已是最新版本，无需更新')
       }
 
-      planned.sort((a, b) => {
-        if (a.spec.id === 'workmate' && b.spec.id !== 'workmate') return 1
-        if (a.spec.id !== 'workmate' && b.spec.id === 'workmate') return -1
-        return 0
-      })
-
       const now = Date.now()
       operationId = `upd_${randomUUID().slice(0, 12)}`
       const items: PluginUpdateItemResult[] = planned.map((p) => ({
@@ -1789,7 +1780,6 @@ export class PluginUpdateService {
     const lifecycle = this.lifecycle
     const rootCtx = this.ctx
     const profileDir = this.getProfileContext()?.dir
-    const drainTimeoutMs = options.drainTimeoutMs ?? 90_000
     const force = Boolean(options.force)
     const verifyFn = (rel: ReleaseInfo) => this.verifyReleaseAsset(rel)
     const repairLockfileFn = (dir: string) => this.repairProfileLockfileIntegrity(dir)
@@ -1845,57 +1835,14 @@ export class PluginUpdateService {
         // Stage 2: Self-updating WorkMate preserves live host & external agents and reattaches
         // to their event streams after HMR reload without blocking on in-flight Feishu turns.
         const includesBridge = planned.some((p) => p.spec.id === 'workmate')
-        const includesExternal = false
-        const lcStatus = lifecycle.getLifecycleStatus()
-        const activeExternalCount = includesExternal
-          ? (lifecycle.countActiveExternalAgents?.() ?? 0)
-          : 0
-
-        if (force) {
-          // Force update: skip blocking drain wait; still briefly pause new inbound intake when self-swapping bridge.
-          if (includesBridge) {
-            await lifecycle.beginDrain({ reason: `plugin_hot_update_force:${operationId}` }).catch(() => {})
-            drainedByUs = true
-          }
-        } else if (includesExternal && activeExternalCount > 0) {
-          const drainAbort = new AbortController()
-          state.drainAbort = drainAbort
-          state.drainForceRequested = false
-          updateOp({
-            status: 'draining',
-            message: `等待 ${activeExternalCount} 个外部 Agent 会话排空…`,
-          })
-          try {
-            if (includesBridge) {
-              await lifecycle.beginDrain({ reason: `plugin_hot_update:${operationId}` }).catch(() => {})
-              drainedByUs = true
-            }
-            const deadline = Date.now() + drainTimeoutMs
-            while (Date.now() < deadline && !drainAbort.signal.aborted) {
-              if ((lifecycle.countActiveExternalAgents?.() ?? 0) === 0) break
-              await new Promise((r) => setTimeout(r, 400))
-            }
-            if (state.drainForceRequested) {
-              updateOp({ forced: true })
-            } else {
-              const remaining = lifecycle.countActiveExternalAgents?.() ?? 0
-              if (remaining > 0) {
-                await resumeDrainIfNeeded()
-                throw new TaggedUpdateError(
-                  `仍有 ${remaining} 个外部 Agent 会话运行中，已取消更新外部运行时；可等待会话空闲后重试或在弹窗中点击「强制更新」（CLI 使用 --force）`,
-                  'drain_timeout',
-                )
-              }
-            }
-          } finally {
-            state.drainAbort = undefined
-            state.drainForceRequested = false
-          }
-        } else if (includesBridge) {
+        if (includesBridge) {
           // Briefly pause new inbound intake during self-swap so incoming Feishu events
           // wait for the reloaded WS client rather than getting dropped mid-unload, while
           // keeping already-running host agents alive for seamless post-reload reattach.
-          await lifecycle.beginDrain({ reason: `plugin_hot_update:${operationId}` }).catch(() => {})
+          const drainReason = force
+            ? `plugin_hot_update_force:${operationId}`
+            : `plugin_hot_update:${operationId}`
+          await lifecycle.beginDrain({ reason: drainReason }).catch(() => {})
           drainedByUs = true
         }
 

@@ -28,30 +28,6 @@ const CSS = `
 /* Header & monochrome DSH icon tab bar */
 .fb-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; margin-bottom: 14px; }
 .fb-title { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; }
-.fb-title-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  perspective: 140px;
-}
-.fb-title-icon-glyph {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transform-origin: center;
-  transform-style: preserve-3d;
-  will-change: transform;
-  animation: fb-title-icon-flip 5.6s cubic-bezier(0.42, 0, 0.22, 1) infinite;
-}
-@keyframes fb-title-icon-flip {
-  0%, 10% { transform: rotateY(0deg); }
-  24%, 32% { transform: rotateY(180deg); }
-  46%, 100% { transform: rotateY(0deg); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .fb-title-icon-glyph { animation: none; }
-}
 .fb-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .fb-tabs {
   display: flex;
@@ -95,10 +71,7 @@ const CSS = `
   box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 
-/* Sections & lists (settings card language) */
-.fb-section + .fb-section { margin-top: 28px; }
-.fb-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; min-height: 28px; }
-.fb-section-title { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+/* Cards & lists (settings card language) */
 .fb-card {
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-1));

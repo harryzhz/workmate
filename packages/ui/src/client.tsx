@@ -82,9 +82,6 @@ export const WORKBENCH_TAB_KEYS: readonly WorkbenchTab[] = [
   'sessions',
 ]
 
-// Kept as alias for existing tests referencing top-level operational tabs.
-export const HOMEPAGE_TAB_KEYS: readonly WorkbenchTab[] = WORKBENCH_TAB_KEYS
-
 const WORKBENCH_TABS: ReadonlyArray<{ key: WorkbenchTab; label: string; icon: ReactNode }> = [
   { key: 'bots', label: '数字伙伴', icon: <RobotTabIcon size={16} /> },
   { key: 'groups', label: '协作空间', icon: <IconUsersOutlineRegular size={16} /> },

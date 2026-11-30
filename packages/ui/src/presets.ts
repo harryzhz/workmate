@@ -170,17 +170,6 @@ export const TIER_ROUTING_PRESET_OPTIONS: readonly Choice<string>[] = [
   { value: 'custom', label: '自定义' },
 ]
 
-export const DEFAULT_TIER_ROUTING: TierRoutingConfig = {
-  enabled: false,
-  presetKey: '',
-  bypassTier: 'default',
-  tiers: {
-    lite: { prompt: '', targets: [] },
-    standard: { prompt: '', targets: [] },
-    heavy: { prompt: '', targets: [] },
-  },
-}
-
 export function cloneTierRouting(raw?: Partial<TierRoutingConfig>): TierRoutingConfig {
   const cloneTargets = (list?: readonly TierRoutingTarget[]): TierRoutingTarget[] =>
     (list ?? []).map((t) => ({
