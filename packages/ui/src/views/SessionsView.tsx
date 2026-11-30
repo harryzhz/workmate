@@ -422,6 +422,9 @@ export function SessionsView({
                   s.memoryStats.updated > 0 ? `更新 ${s.memoryStats.updated}` : null,
                   s.memoryStats.superseded > 0 ? `纠偏 ${s.memoryStats.superseded}` : null,
                   s.memoryStats.archived > 0 ? `归档 ${s.memoryStats.archived}` : null,
+                  s.memoryStats.verified && s.memoryStats.verified > 0
+                    ? `核验 ${s.memoryStats.verified}`
+                    : null,
                 ].filter(Boolean)
               : []
             const ps = s.proactiveStats
@@ -462,6 +465,12 @@ export function SessionsView({
                     {s.status === 'succeeded' && ps && ps.remindersCreated > 0 && (
                       <Tag tone="info">{`提醒 +${ps.remindersCreated}`}</Tag>
                     )}
+                    {s.status === 'succeeded' &&
+                      ps &&
+                      ps.remindersUpdated !== undefined &&
+                      ps.remindersUpdated > 0 && (
+                        <Tag tone="info">{`更新提醒 ${ps.remindersUpdated}`}</Tag>
+                      )}
                     {s.status === 'succeeded' && ps && ps.worktreesCreated > 0 && (
                       <Tag tone="info">{`分支 +${ps.worktreesCreated}`}</Tag>
                     )}
@@ -488,6 +497,16 @@ export function SessionsView({
                   <OverflowMenu
                     label="Dreaming 会话更多操作"
                     items={[
+                      ...(ps?.stageSessions && ps.stageSessions.length > 1
+                        ? [
+                            ...ps.stageSessions.map((st, idx) => ({
+                              id: `stage-${idx}-${st.sessionId}`,
+                              label: `打开 ${st.label}${st.durationMs > 0 ? ` (${formatDuration(st.durationMs)})` : ''}`,
+                              onSelect: () => onOpen(st.sessionId),
+                            })),
+                            { type: 'separator' as const, id: 'sep-stages' },
+                          ]
+                        : []),
                       {
                         id: 'copy',
                         label: '复制会话 ID',

@@ -159,9 +159,9 @@ Memory 严格遵守 `AGENTS.md` 与 [overview.md](./overview.md) 的产物目录
 | 产物 | 权威角色 | 写入方式与权限 | 预算与维护策略 |
 | --- | --- | --- | --- |
 | `workmate.db`（`memory_entries` + `memory_entries_fts`） | **唯一真相源（Single Source of Truth）** | SQLite `BEGIN IMMEDIATE` 事务，主表与 FTS5 同步更新，文件权限 `0o600` | Schema Migration v3（`003_memory`）自动无损升级 |
-| `memory/<botId>/MEMORY.md` | **只读派生产物（投影镜像）** | 每次记忆变更后 `tmp + chmod 0o600 + renameSync` 原子替换；Auto-Dream 启动前也会刷新 | 严格 ≤ 200 行 / 12 KB，按 `feedback → user → project → reference` 分组，超预算末尾提示使用 CLI 查全量 |
+| `memory/<botId>/MEMORY.md` | **精简索引镜像** | 每次记忆变更或核验后 `tmp + chmod 0o600 + renameSync` 原子替换；Auto-Dream 启动前也会刷新 | 严格 ≤ 200 行 / 16 KB，采用单行标题 + 元信息 + ≤ 60 字钩子索引格式，按 `feedback → user → project → reference` 分组，100 条规模仍可全量展示无截断 |
 | `dreaming/<botId>/recent-transcripts.md` | **单批增量摘要输入** | 每批执行前原子覆写（`0o600`） | 单会话预算默认 `5000` 字（可配 `1000~20000`），采用头尾保底采样（首 35% + 尾 58%），保留发言人 `open_id`、被提及成员、话题 `thread_reply_to` 与中断状态；按每批 ≤ 15 会话 / 75 KB 动态切批排空全部未处理会话（可配 `maxSessionsPerRun`，`0` = 全部） |
-| `dreaming/<botId>/memory-audit.md` | **存量记忆体检报告** | Stage 2 执行前零 LLM 预生成（`0o600`） | 标记超期未核验条目、长期零召回冷记忆候选与高重叠标签簇 |
+| `dreaming/<botId>/memory-audit.md` | **存量记忆体检报告** | Stage 2 独立会话执行前零 LLM 预生成（`0o600`） | 自动对关联仓库执行只读 `git fetch` 并生成远端 Diff 与路径交集受影响条目、容量软上限水位（默认 100 条）、≥ 7 天待验真列表、7 天预警 / 21 天淘汰分层冷记忆、TF-IDF Top-10 高相似记忆对及 Layer 1 前 15 黄金位预览 |
 | `dreaming/<botId>/listener-rules-weekly.md` | **周度监听规则效果报告** | 满足 7 天节律时 Stage 2 前零 LLM 生成，反思后追加建议（`0o600`） | 汇总近 7 天及上周环比的各监听规则命中/回复/分流与运行时静默拆分/P50-P95 耗时/Token 与确定性诊断清单，供 LLM 输出调优建议（严禁自动修改群配置） |
 | `dreaming/<botId>/open-loops-snapshot.md` | **实时未闭环现场快照** | Stage 3 执行前纯代码采集（`0o600`） | 汇总当前活跃提醒、近 48h 异常/已触发提醒、活跃仓库残留 `.worktrees/` 与近期中断/报错会话 |
 | `dreaming/<botId>/DREAMS.md` | **离线复盘日记** | 每次整理结束原子倒序追加（`0o600`） | 保留最近 30 次夜间整理的批次数、记忆变更、新建提醒与隔离分支汇总 |
@@ -250,6 +250,7 @@ sequenceDiagram
 | 新增 / 幂等更新 | `POST /memory` | `workmate memory upsert --type ... --title ... --content ...` | 允许 | 允许（校验目标 `botId` 必须已配置） |
 | 编辑 / 置顶 / 恢复 | `PUT /memory/:id` | —（主要供控制台 UI 编辑） | 允许 | 允许 |
 | 双时态纠偏替代 | `POST /memory/:id/supersede` | `workmate memory supersede <id> --reason ... [--title ... --content ...]` | 允许 | 允许（原子替换旧条目） |
+| 轻量核验刷新 | `POST /memory/verify` | `workmate memory verify <id1> [<id2> ...] [--bot <botId>]` | 允许 | 允许（仅刷新 `lastVerifiedAtMs`，不改正文与 `updatedAtMs`） |
 | 软归档 | `DELETE /memory/:id?reason=...` | `workmate memory forget <id> [--reason ...]` | 允许 | 允许（仅软归档，保留审计） |
 | **物理删除** | `DELETE /memory/:id?hard=1` | 无 CLI 入口 | **允许** | **严格拒绝（403 `owner_web_session_required`）** |
 
@@ -261,9 +262,9 @@ sequenceDiagram
 flowchart TD
     Gate["双闸门触发\n每日 scheduleTime（默认 03:00）30min 窗口\n且有效增量会话 ≥ minNewSessions\n(或控制台手动点击「立即整理」)"]
     Scan["collectNewSessions + prepareTranscriptBatch\n1. 默认扫描全部未处理会话（maxSessionsPerRun=0，可配上限）\n2. 保留发言人姓名/open_id、被提及成员、话题 thread_reply_to 与中断态\n3. 按单会话字数预算（默认 5000 字）头尾保底采样\n4. 过滤静默噪音并折叠重复监听告警，按 15 会话/75KB 动态切批"]
-    S1["Stage 1 · 增量排空 (Light Sleep)\n按批执行增量 Memory 沉淀与未闭环线索摘录\n每批校验写失败并即时推进 processedSessionIds 水位线\n受 maxDurationMinutes 与 background 低优先级并发限流保护"]
-    S2["Stage 2 · 深度验真与反思 (Deep Sleep)\n生成 memory-audit.md（零 LLM）\n对照最新代码验真、合并碎片、治理冷记忆并沉淀 SOP"]
-    S3["Stage 3 & 4 · 前瞻盘点与夜间预备 (Prospective Sleep)\n生成 open-loops-snapshot.md（活跃提醒/残留 worktree/中断会话）\n代码二次验真后按单次硬上限（默认 5 条）静默创建白天提醒\n开启 autoCodeEnabled 时可在 .worktrees/ 隔离预修复并挂白天提审提醒"]
+    S1["Stage 1 · 增量排空 (Light Sleep · 独立会话)\n按批读取精简索引 MEMORY.md 与增量摘要\n仅做增量信号沉淀与未闭环线索摘录（禁抄瞬时现场快照）\n每批校验写失败并即时推进 processedSessionIds 水位线"]
+    S2["Stage 2 · 深度验真与反思 (Deep Sleep · 独立干净会话)\n只读 git fetch 采集关联仓库远端 Diff 并生成 memory-audit.md\n按远端默认分支验真（verify 刷新 / supersede 纠偏）、按软上限(默认100)合并压缩与审计 Layer 1 前15位"]
+    S3["Stage 3 & 4 · 前瞻盘点与夜间预备 (Prospective Sleep · 独立干净会话)\n生成 open-loops-snapshot.md（活跃提醒/残留 worktree/中断会话）\n代码二次验真后优先 reminder update 同步既有提醒，或按上限新建白天提醒与隔离预修复"]
     Audit{"诚信记账与落盘\nMemoryMutationTracker + ReminderBudgetTracker + Worktree 差集"}
     Fail["status = 'failed'\n❌ 绝不推进失败批次水位线\n已完早先批次进度安全保留"]
     Done["status = 'succeeded'\n✅ 写 DREAMS.md 复盘日记\n记录 memoryStats 与 proactiveStats"]
@@ -276,8 +277,9 @@ flowchart TD
 ### 真实记账、防骚扰护栏与反“假成功”机制
 
 1. **进程内双维度真实记账**：
-   - `MemoryService.beginMutationTracker(botId)` 统计真实 `created / updated / superseded / archived`；
-   - `ProactiveReminderService.beginDreamingReminderTracker(sessionId, { maxPerRun })` 在代码层硬拦截超出 `maxRemindersPerRun`（默认 5，可配 `0~20`）的新增提醒，并精准记入 `proactiveStats.remindersCreated`；
+   - `MemoryService.beginMutationTracker(botId)` 统计真实 `created / updated / superseded / archived` 以及轻量 `verified`；
+   - `ProactiveReminderService.beginDreamingReminderTracker(sessionId, { maxPerRun })` 在代码层硬拦截超出 `maxRemindersPerRun`（默认 5，可配 `0~20`）的新增提醒，并精准记入 `proactiveStats.remindersCreated` 与原位更新计数 `proactiveStats.remindersUpdated`；
+   - 三阶段均在独立干净会话中执行并各自归档，各阶段会话 ID 与耗时记入 `proactiveStats.stageSessions` 与 `DREAMS.md`（主会话默认指向阶段二深度睡眠，会话页更多菜单支持一键直达各阶段会话）；
    - `DreamingService` 通过运行前后只读比对 `.worktrees/` 列表得出真实 `worktreesCreated`，连同 `batchesRun` / `backlogRemaining` 写入 `dream_sessions.payload_json` 与 `DREAMS.md`。
 2. **夜间免打扰保底与并发让路**：
    - 新建智能体默认开启「夜间免打扰」（`00:00~08:00`）与「静默创建」；即使历史智能体关闭全局免打扰，Dreaming 来源的非高优提醒落入凌晨仍强制顺延至白天；

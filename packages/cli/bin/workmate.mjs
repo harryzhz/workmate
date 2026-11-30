@@ -56,7 +56,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
 
 数字伙伴协作与运维命令：
   workmate context | bots | chats | members | users | send | silence | history | message
-  workmate memory <list|search|get|upsert|supersede|forget>
+  workmate memory <list|search|get|upsert|supersede|verify|forget>
   workmate reminder <list|create|update|cancel|run>
   workmate schedule <list|create|update|delete|bind|run>
   workmate worktree <create|list>

@@ -511,6 +511,18 @@ export class LarkBridgeStore {
     this.memoryRepo.recordRecalls(ids, nowMs)
   }
 
+  verifyMemoryEntries(
+    ids: readonly string[],
+    options: { readonly botId?: string } = {},
+    nowMs = Date.now(),
+  ): {
+    readonly verifiedIds: readonly string[]
+    readonly missingIds: readonly string[]
+    readonly touchedBotIds: readonly string[]
+  } {
+    return this.memoryRepo.verifyEntries(ids, options, nowMs)
+  }
+
   getMemorySummaryStats(botId?: string): {
     readonly activeCount: number
     readonly pinnedCount: number

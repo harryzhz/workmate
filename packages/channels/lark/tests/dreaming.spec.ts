@@ -4,15 +4,21 @@ import {
   DEFAULT_BOT_DREAMING_CONFIG,
   DEFAULT_BOT_PROACTIVE_CONFIG,
   composeDreamDeepConsolidationPrompt,
+  composeDreamExecutionPrompt,
   composeDreamProactivePrompt,
   extractLarkContextMeta,
+  extractMemoryFileRefs,
+  findSimilarMemoryPairs,
+  matchMemoriesToRepoDiffs,
   renderMemoryAuditReport,
+  renderMemoryMarkdownProjection,
   truncateSessionTranscriptHeadTail,
   type LarkMemoryEntry,
+  type RepoRemoteDiffSnapshot,
 } from '../src/index.js'
 
 describe('Auto-Dream v2 protocol helpers & defaults', () => {
-  it('uses updated overnight defaults (03:00, 5000 chars, all sessions, cap 5 reminders, quiet hours on)', () => {
+  it('uses updated overnight defaults (03:00, 5000 chars, all sessions, cap 5 reminders, soft limit 100, quiet hours on)', () => {
     const dream = BotDreamingConfigSchema.parse({})
     expect(dream).toMatchObject({
       enabled: false,
@@ -23,6 +29,7 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
       maxRemindersPerRun: 5,
       maxDurationMinutes: 45,
       deepConsolidation: true,
+      memorySoftLimit: 100,
       model: '',
       reasoningEffort: '',
       cleanupAndCorrect: true,
@@ -31,6 +38,7 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
     expect(DEFAULT_BOT_DREAMING_CONFIG.maxCharsPerSession).toBe(5000)
     expect(DEFAULT_BOT_DREAMING_CONFIG.maxSessionsPerRun).toBe(0)
     expect(DEFAULT_BOT_DREAMING_CONFIG.maxRemindersPerRun).toBe(5)
+    expect(DEFAULT_BOT_DREAMING_CONFIG.memorySoftLimit).toBe(100)
     expect(DEFAULT_BOT_PROACTIVE_CONFIG.reminderCreationMode).toBe('silent')
     expect(DEFAULT_BOT_PROACTIVE_CONFIG.quietHoursEnabled).toBe(true)
   })
@@ -146,5 +154,147 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
     expect(proactive).toContain('open-loops-snapshot.md')
     expect(proactive).toContain('--reply-to')
     expect(proactive).toContain('worktree create')
+    expect(proactive).toContain('workmate reminder update')
+  })
+
+  it('intersects remote repo diffs with memory file refs, finds TF-IDF similar pairs, flags soft-cap overflow, and renders compact MEMORY.md across all 4 types', () => {
+    const nowMs = Date.UTC(2026, 10, 30, 3, 0, 0)
+    const dayMs = 24 * 60 * 60_000
+    const makeEntry = (
+      patch: Partial<LarkMemoryEntry> & Pick<LarkMemoryEntry, 'id' | 'title'>,
+    ): LarkMemoryEntry => ({
+      botId: 'dev-bot',
+      scope: 'bot',
+      scopeId: '',
+      type: 'feedback',
+      content: '常规内容说明',
+      tags: ['ops'],
+      confidence: 'high',
+      pinned: false,
+      status: 'active',
+      createdAtMs: nowMs - 10 * dayMs,
+      updatedAtMs: nowMs - 10 * dayMs,
+      lastVerifiedAtMs: nowMs - 10 * dayMs,
+      recallCount: 0,
+      ...patch,
+    })
+
+    const e1 = makeEntry({
+      id: 'mem-rate-1',
+      title: '订单限流器与重试退避策略',
+      content: '详见 demo-service/src/cache/limiter.ts:42，单实例 QPS 限流超阈值需指数退避重试。',
+      tags: ['rate-limit', 'retry', 'cache'],
+      lastVerifiedAtMs: nowMs - 2 * dayMs,
+    })
+    const e2 = makeEntry({
+      id: 'mem-rate-2',
+      title: '单实例限流重试退避排障手册',
+      content: '遇到单实例限流报错时检查 limiter.ts 退避窗口与重试上限配置，避免雪崩。',
+      tags: ['rate-limit', 'retry', 'sop'],
+      lastVerifiedAtMs: nowMs - 12 * dayMs,
+    })
+    const e3 = makeEntry({
+      id: 'mem-cold-old',
+      title: '历史临时迁移检查表',
+      content: '旧版网关切换期间的临时手动核对清单。',
+      type: 'project',
+      tags: ['legacy'],
+      lastVerifiedAtMs: nowMs - 25 * dayMs,
+    })
+
+    expect(extractMemoryFileRefs(e1)).toContain('demo-service/src/cache/limiter.ts')
+
+    const repoDiffs: RepoRemoteDiffSnapshot[] = [
+      {
+        repoDir: '/Users/demo/demo-service',
+        repoName: 'demo-service',
+        remoteRef: 'origin/main',
+        localHead: '111aaaa',
+        remoteHead: '222bbbb',
+        behindCount: 3,
+        fetchStatus: 'ok',
+        commits: [{ hash: '222bbbb', dateIso: '2026-11-29', subject: 'refactor(cache): tighten burst limiter' }],
+        changedFiles: ['src/cache/limiter.ts', 'src/http/server.ts'],
+      },
+    ]
+
+    const impacts = matchMemoriesToRepoDiffs([e1, e2, e3], repoDiffs)
+    expect(impacts.map((m) => m.entry.id)).toContain('mem-rate-1')
+
+    const pairs = findSimilarMemoryPairs([e1, e2, e3])
+    expect(pairs.length).toBeGreaterThanOrEqual(1)
+    expect([pairs[0]!.a.id, pairs[0]!.b.id].sort()).toEqual(['mem-rate-1', 'mem-rate-2'])
+
+    const audit = renderMemoryAuditReport({
+      botId: 'dev-bot',
+      botName: '研发助手',
+      entries: [e1, e2, e3],
+      nowMs,
+      memorySoftLimit: 2,
+      repoDiffs,
+    })
+    expect(audit).toContain('超出软上限 1 条')
+    expect(audit).toContain('git show origin/main:<路径>')
+    expect(audit).toContain('命中存量记忆：`mem-rate-1`')
+    expect(audit).toContain('淘汰/归档候选')
+    expect(audit).toContain('零召回预警')
+    expect(audit).toContain('TF-IDF Top-10')
+    expect(audit).toContain('首轮注入黄金位')
+
+    // Stage 1 stagedMode enforces incremental scope boundary; Stage 2 enforces remote verify & soft limit
+    const stage1 = composeDreamExecutionPrompt({
+      botId: 'dev-bot',
+      botName: '研发助手',
+      workingDir: '/Users/demo/demo-service',
+      currentDateIso: '2026-11-30',
+      transcriptDigestPath: '/Users/demo/.workmate/workmate/dreaming/dev-bot/recent-transcripts.md',
+      memoryMarkdownPath: '/Users/demo/.workmate/workmate/memory/dev-bot/MEMORY.md',
+      activeMemoryCount: 3,
+      sessionCount: 4,
+      config: { ...DEFAULT_BOT_DREAMING_CONFIG, enabled: true },
+      stagedMode: true,
+    })
+    expect(stage1).toContain('边界约束（浅睡增量）')
+    expect(stage1).toContain('瞬时现场数字')
+
+    const stage2 = composeDreamDeepConsolidationPrompt({
+      botId: 'dev-bot',
+      botName: '研发助手',
+      workingDir: '/Users/demo/demo-service',
+      currentDateIso: '2026-11-30',
+      memoryMarkdownPath: '/Users/demo/.workmate/workmate/memory/dev-bot/MEMORY.md',
+      memoryAuditPath: '/Users/demo/.workmate/workmate/dreaming/dev-bot/memory-audit.md',
+      activeMemoryCount: 105,
+      memorySoftLimit: 100,
+      config: { ...DEFAULT_BOT_DREAMING_CONFIG, enabled: true, memorySoftLimit: 100 },
+    })
+    expect(stage2).toContain('workmate memory verify')
+    expect(stage2).toContain('git -C <repo> show <remoteRef>:<文件路径>')
+    expect(stage2).toContain('容量超限强压缩（当前 105 / 100 条，超额 5 条）')
+
+    // Compact MEMORY.md index renders 80 entries across all 4 semantic categories without truncating later categories
+    const types: Array<LarkMemoryEntry['type']> = ['feedback', 'user', 'project', 'reference']
+    const bulkEntries = Array.from({ length: 80 }, (_, idx) =>
+      makeEntry({
+        id: `mem-bulk-${String(idx).padStart(3, '0')}`,
+        type: types[idx % types.length]!,
+        title: `核心约定与决策索引条目 ${idx + 1}`,
+        content: `详细背景正文：这是一段超过两百字的背景描述，用于验证索引化镜像仅保留简短一句话钩子而不会把整篇正文倾倒进索引文件导致后续大类被截断，编号 ${idx + 1}。`.repeat(
+          2,
+        ),
+        tags: ['ops', `topic-${idx % 5}`],
+      }),
+    )
+    const md = renderMemoryMarkdownProjection({
+      botId: 'dev-bot',
+      botName: '研发助手',
+      entries: bulkEntries,
+      generatedAtMs: nowMs,
+    })
+    expect(md).toContain('## 纠偏与规范 (`feedback` · 20)')
+    expect(md).toContain('## 用户偏好 (`user` · 20)')
+    expect(md).toContain('## 项目决策 (`project` · 20)')
+    expect(md).toContain('## 外部参考 (`reference` · 20)')
+    expect(md).not.toContain('因展示预算截断')
   })
 })

@@ -266,6 +266,7 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
           maxCharsPerSession: 5000,
           maxRemindersPerRun: 5,
           deepConsolidation: true,
+          memorySoftLimit: 100,
           reasoningEffort: 'high',
         }),
         proactive: expect.objectContaining({

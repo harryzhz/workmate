@@ -28,6 +28,7 @@ const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，�
   workmate memory get <memoryId>
   workmate memory upsert --type <feedback|user|project|reference> --title <标题> (--content <正文> | --content-file <路径>) [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--confidence high|medium] [--supersedes <oldId>] [--reason <原因>] [--pin]
   workmate memory supersede <memoryId> --reason <原因> [--type <type>] [--title <标题> (--content <正文> | --content-file <路径>)] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--pin]
+  workmate memory verify <memoryId> [<memoryId2> ...] [--bot <botId>]
   workmate memory forget <memoryId> [--reason <原因>]
   workmate workday [YYYY-MM-DD] [--next]
   workmate reminder list [--status active|archived|all]
@@ -784,6 +785,24 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
     return
   }
 
+  if (sub === 'verify') {
+    const ids = positionals
+      .slice(2)
+      .flatMap((token) => String(token).split(','))
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (ids.length === 0) {
+      throw new Error('用法：workmate memory verify <memoryId> [<memoryId2> ...] [--bot <botId>]')
+    }
+    const payload = {
+      ...(sessionId ? { sessionId } : {}),
+      ...(flags.bot ? { botId: String(flags.bot) } : {}),
+      ids,
+    }
+    printJson(await apiRequest(endpoint, 'POST', '/memory/verify', payload))
+    return
+  }
+
   if (sub === 'forget' || sub === 'archive') {
     const memoryId = positionals[2]
     if (!memoryId) throw new Error('用法：workmate memory forget <memoryId> [--reason <原因>]')
@@ -800,7 +819,9 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
     return
   }
 
-  throw new Error(`未知的 memory 子命令 "${sub}"（支持 list | search | get | upsert | supersede | forget）`)
+  throw new Error(
+    `未知的 memory 子命令 "${sub}"（支持 list | search | get | upsert | supersede | verify | forget）`,
+  )
 }
 
 async function handleReminderCommand(endpoint, positionals, flags, sessionId) {
@@ -873,6 +894,7 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId) {
     const mentions = flags.mention !== undefined ? parseMentions(flags.mention) : undefined
     const ccMentions = flags.cc !== undefined ? parseMentions(flags.cc) : undefined
     const data = await apiRequest(endpoint, 'PUT', `/reminders/${encodeURIComponent(reminderId)}`, {
+      ...(sessionId ? { sessionId } : {}),
       ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
       ...(flags.at !== undefined ? { at: String(flags.at) } : {}),
       ...(flags.reason !== undefined ? { reason: String(flags.reason) } : {}),

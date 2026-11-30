@@ -10,7 +10,8 @@ export const MEMORY_LAYER1_MAX_EXPANDED = 2
 export const MEMORY_LAYER1_EXPANDED_EXCERPT_CHARS = 180
 export const MEMORY_LAYER1_MIN_QUERY_SCORE = 4
 export const MEMORY_MARKDOWN_MAX_LINES = 200
-export const MEMORY_MARKDOWN_MAX_CHARS = 12_000
+export const MEMORY_MARKDOWN_MAX_CHARS = 16_000
+export const MEMORY_MARKDOWN_HOOK_CHARS = 60
 
 export const LarkMemoryTypeSchema = z.enum(['user', 'feedback', 'project', 'reference'])
 export type LarkMemoryType = z.infer<typeof LarkMemoryTypeSchema>
@@ -53,6 +54,7 @@ export const LarkMemoryMutationStatsSchema = z.object({
   updated: z.number().int().nonnegative().default(0),
   superseded: z.number().int().nonnegative().default(0),
   archived: z.number().int().nonnegative().default(0),
+  verified: z.number().int().nonnegative().optional(),
 })
 export type LarkMemoryMutationStats = z.infer<typeof LarkMemoryMutationStatsSchema>
 
@@ -486,7 +488,7 @@ export function renderMemoryMarkdownProjection(input: {
   const lines: string[] = [
     `# Memory — ${headerName}`,
     '',
-    `> 自动生成的只读镜像（真相源位于 SQLite \`memory_entries\` 表）。更新时间：${updatedIso} · 有效记忆：${active.length} 条。`,
+    `> 自动生成的精简索引镜像（真相源位于 SQLite \`memory_entries\` 表，查单条全文请用 \`workmate memory get <id>\`）。更新时间：${updatedIso} · 有效记忆：${active.length} 条。`,
     '',
   ]
 
@@ -502,7 +504,7 @@ export function renderMemoryMarkdownProjection(input: {
   for (const type of orderedTypes) {
     const group = active.filter((e) => e.type === type)
     if (group.length === 0) continue
-    const heading = `## ${MEMORY_TYPE_LABELS[type]} (\`${type}\`)`
+    const heading = `## ${MEMORY_TYPE_LABELS[type]} (\`${type}\` · ${group.length})`
     if (lines.length + 3 >= MEMORY_MARKDOWN_MAX_LINES || charCount + heading.length > MEMORY_MARKDOWN_MAX_CHARS) {
       truncatedCount += group.length
       continue
@@ -517,9 +519,10 @@ export function renderMemoryMarkdownProjection(input: {
           ? '全局'
           : `${MEMORY_SCOPE_LABELS[entry.scope]}:${entry.scopeId}`
       const dateStr = formatMemoryDateIso(entry.lastVerifiedAtMs)
-      const tagsSuffix = entry.tags.length > 0 ? ` · 标签: ${entry.tags.join(', ')}` : ''
-      const body = singleLineExcerpt(entry.content, 240)
-      const row = `- **${entry.title}** (\`${entry.id}\`${pinMark} · ${scopeDesc} · ${dateStr}${tagsSuffix})：${body}`
+      const recallPart = entry.recallCount > 0 ? ` · 召回 ${entry.recallCount}` : ''
+      const tagsSuffix = entry.tags.length > 0 ? ` · #${entry.tags.slice(0, 4).join(' #')}` : ''
+      const hook = singleLineExcerpt(entry.content, MEMORY_MARKDOWN_HOOK_CHARS)
+      const row = `- **${entry.title}** (\`${entry.id}\`${pinMark} · ${scopeDesc} · ${dateStr}${recallPart}${tagsSuffix}) — ${hook}`
 
       if (
         lines.length + 3 >= MEMORY_MARKDOWN_MAX_LINES ||

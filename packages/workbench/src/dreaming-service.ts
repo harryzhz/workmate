@@ -1,6 +1,14 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
@@ -14,6 +22,7 @@ import {
   DEFAULT_DREAMING_MAX_DURATION_MINUTES,
   DEFAULT_DREAMING_MAX_REMINDERS_PER_RUN,
   DEFAULT_DREAMING_MAX_SESSIONS_PER_RUN,
+  DEFAULT_DREAMING_MEMORY_SOFT_LIMIT,
   composeDreamDeepConsolidationPrompt,
   composeDreamExecutionPrompt,
   composeDreamProactivePrompt,
@@ -32,9 +41,13 @@ import {
   truncateSessionTranscriptHeadTail,
   type LarkBotConfig,
   type LarkDreamProactiveStats,
+  type LarkDreamStageSession,
+  type LarkMemoryEntry,
   type LarkMemoryMutationStats,
   type ListenerRuleWeeklyDiagnosis,
   type ListenerRuleWeeklyMetric,
+  type RepoRemoteCommitSummary,
+  type RepoRemoteDiffSnapshot,
 } from '@workmate/channel-lark'
 import type { MemoryService } from './memory-service.js'
 import type { DreamingReminderBudgetTracker, ProactiveReminderService } from './reminder-service.js'
@@ -64,9 +77,26 @@ const MAX_AGENT_LINE_CHARS = 1200
 const MAX_DREAM_NOTE_CHARS = 220
 const MAX_JOURNAL_ENTRIES = 30
 const GIT_INSPECT_TIMEOUT_MS = 3_000
+const GIT_FETCH_TIMEOUT_MS = 8_000
+const MAX_AUDIT_REPOS = 12
+const MAX_REMOTE_COMMITS_PER_REPO = 25
+const MAX_CHANGED_FILES_PER_REPO = 120
 const RECENT_LOOP_WINDOW_MS = 48 * 60 * 60_000
 const WEEKLY_RULE_REFLECTION_INTERVAL_MS = 7 * 24 * 60 * 60_000
 const MAX_RULE_REFLECTION_SUMMARY_CHARS = 280
+const REPO_SCAN_SKIP_DIRS = new Set([
+  '.git',
+  '.worktrees',
+  '.workmate',
+  '.local',
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  '.next',
+  '.turbo',
+])
 
 export interface DreamingHost {
   readonly ctx: Context
@@ -114,6 +144,7 @@ function formatMemoryStatsBadge(stats?: LarkMemoryMutationStats): string {
   if (stats.updated > 0) parts.push(`更新 ${stats.updated}`)
   if (stats.superseded > 0) parts.push(`纠偏 ${stats.superseded}`)
   if (stats.archived > 0) parts.push(`归档 ${stats.archived}`)
+  if (stats.verified && stats.verified > 0) parts.push(`核验 ${stats.verified}`)
   return parts.join(' · ')
 }
 
@@ -121,6 +152,9 @@ function formatProactiveStatsBadge(stats?: LarkDreamProactiveStats): string {
   if (!stats) return ''
   const parts: string[] = []
   if (stats.remindersCreated > 0) parts.push(`提醒 +${stats.remindersCreated}`)
+  if (stats.remindersUpdated && stats.remindersUpdated > 0) {
+    parts.push(`更新提醒 ${stats.remindersUpdated}`)
+  }
   if (stats.worktreesCreated > 0) parts.push(`分支 +${stats.worktreesCreated}`)
   if (stats.ruleReflectionRan) {
     const sug = stats.ruleSuggestionsCount ?? 0
@@ -128,6 +162,14 @@ function formatProactiveStatsBadge(stats?: LarkDreamProactiveStats): string {
   }
   if (stats.backlogRemaining > 0) parts.push(`剩余积压 ${stats.backlogRemaining}`)
   return parts.join(' · ')
+}
+
+function formatStageDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '<1s'
+  if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))}s`
+  const mins = Math.floor(ms / 60_000)
+  const remSec = Math.round((ms % 60_000) / 1000)
+  return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`
 }
 
 function extractRuleReflectionSummary(
@@ -488,6 +530,278 @@ async function inspectAllActiveWorktrees(dirs: readonly string[]): Promise<Workt
   return out
 }
 
+function isGitRepoDir(dir: string): boolean {
+  if (!dir) return false
+  try {
+    return existsSync(join(dir, '.git'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Discovers Git repositories relevant to Stage 2 Deep Sleep verification:
+ * includes direct seed directories, workspace-scoped memory directories, and
+ * up-to-depth-2 child repos under seed directories whose name is referenced
+ * by active memories (or directly nested under a non-git workspace root).
+ */
+export function discoverAuditGitRepos(
+  seedDirs: readonly string[],
+  entries: readonly LarkMemoryEntry[],
+): string[] {
+  const cleanDir = (raw: string): string => (expandWorkingDir(raw) || raw.trim()).replace(/\/+$/, '')
+  const directSeeds = new Set<string>()
+  for (const raw of seedDirs) {
+    const d = cleanDir(raw)
+    if (d && existsSync(d)) directSeeds.add(d)
+  }
+  for (const entry of entries) {
+    if (entry.status !== 'active' || entry.scope !== 'workspace') continue
+    const d = cleanDir(entry.scopeId)
+    if (d && existsSync(d)) directSeeds.add(d)
+  }
+
+  const memoryCorpus = entries
+    .filter((e) => e.status === 'active')
+    .map((e) => `${e.title} ${e.content} ${e.tags.join(' ')} ${e.scopeId}`)
+    .join('\n')
+    .toLowerCase()
+
+  const found = new Set<string>()
+  const addRepo = (dir: string) => {
+    const norm = cleanDir(dir)
+    if (!norm || found.has(norm) || found.size >= MAX_AUDIT_REPOS) return
+    found.add(norm)
+  }
+
+  // Pass 1: direct seed repos (highest priority)
+  for (const dir of directSeeds) {
+    if (isGitRepoDir(dir)) addRepo(dir)
+  }
+
+  // Pass 2: depth 1-2 child git repos referenced by active memories (or direct child of non-git workspace root)
+  const scanChildren = (parent: string, depth: number) => {
+    if (depth > 2 || found.size >= MAX_AUDIT_REPOS) return
+    let dirents
+    try {
+      dirents = readdirSync(parent, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const d of dirents) {
+      if (!d.isDirectory() || d.name.startsWith('.') || REPO_SCAN_SKIP_DIRS.has(d.name)) continue
+      const childPath = join(parent, d.name)
+      if (isGitRepoDir(childPath)) {
+        const lowerName = d.name.toLowerCase()
+        if (
+          memoryCorpus.includes(lowerName) ||
+          (depth === 1 && !isGitRepoDir(parent) && directSeeds.has(parent))
+        ) {
+          addRepo(childPath)
+        }
+        continue
+      }
+      if (depth < 2) {
+        scanChildren(childPath, depth + 1)
+      }
+    }
+  }
+
+  for (const dir of directSeeds) {
+    scanChildren(dir, 1)
+  }
+
+  return [...found]
+}
+
+async function resolveRemoteDefaultRef(repoDir: string): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      { cwd: repoDir, timeout: GIT_INSPECT_TIMEOUT_MS },
+    )
+    const ref = stdout.trim()
+    if (ref) return ref
+  } catch {
+    // Fall through to common default branch probes.
+  }
+  for (const candidate of ['origin/main', 'origin/master']) {
+    try {
+      await execFileAsync('git', ['rev-parse', '--verify', '--quiet', candidate], {
+        cwd: repoDir,
+        timeout: GIT_INSPECT_TIMEOUT_MS,
+      })
+      return candidate
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return 'HEAD'
+}
+
+/**
+ * Performs a strictly read-only remote sync (`git fetch --quiet origin`) and extracts
+ * recent remote commits, changed files, and local-HEAD lag without mutating the working tree.
+ */
+export async function inspectRepoRemoteDiff(
+  repoDir: string,
+  sinceMs: number,
+): Promise<RepoRemoteDiffSnapshot | undefined> {
+  if (!repoDir || !existsSync(repoDir)) return undefined
+
+  let localHead = ''
+  try {
+    const res = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: repoDir,
+      timeout: GIT_INSPECT_TIMEOUT_MS,
+    })
+    localHead = res.stdout.trim()
+    if (!localHead) return undefined
+  } catch {
+    return undefined
+  }
+
+  let fetchStatus: 'ok' | 'offline_fallback' = 'offline_fallback'
+  try {
+    await execFileAsync('git', ['fetch', '--quiet', 'origin'], {
+      cwd: repoDir,
+      timeout: GIT_FETCH_TIMEOUT_MS,
+      maxBuffer: 128 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    })
+    fetchStatus = 'ok'
+  } catch {
+    // Offline, auth-less, or local-only repo: degrade cleanly without failing Dreaming.
+  }
+
+  const remoteRef = await resolveRemoteDefaultRef(repoDir)
+  let remoteHead = localHead
+  try {
+    const res = await execFileAsync('git', ['rev-parse', '--short', remoteRef], {
+      cwd: repoDir,
+      timeout: GIT_INSPECT_TIMEOUT_MS,
+    })
+    remoteHead = res.stdout.trim() || localHead
+  } catch {
+    remoteHead = localHead
+  }
+
+  let behindCount = 0
+  if (remoteRef !== 'HEAD') {
+    try {
+      const res = await execFileAsync('git', ['rev-list', '--count', `HEAD..${remoteRef}`], {
+        cwd: repoDir,
+        timeout: GIT_INSPECT_TIMEOUT_MS,
+      })
+      behindCount = Math.max(0, Number.parseInt(res.stdout.trim(), 10) || 0)
+    } catch {
+      behindCount = 0
+    }
+  }
+
+  const sinceIso = new Date(sinceMs).toISOString()
+  const commits: RepoRemoteCommitSummary[] = []
+  try {
+    const res = await execFileAsync(
+      'git',
+      [
+        'log',
+        remoteRef,
+        `--since=${sinceIso}`,
+        `--max-count=${MAX_REMOTE_COMMITS_PER_REPO}`,
+        '--format=%h%x1f%cs%x1f%s',
+      ],
+      { cwd: repoDir, timeout: GIT_INSPECT_TIMEOUT_MS, maxBuffer: 256 * 1024 },
+    )
+    for (const line of res.stdout.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      const [hash = '', dateIso = '', ...rest] = trimmed.split('\x1f')
+      const subject = rest.join(' ').trim()
+      if (hash && subject) {
+        commits.push({ hash, dateIso, subject })
+      }
+    }
+  } catch {
+    // Best-effort commit summary.
+  }
+
+  const changedFileSet = new Set<string>()
+  const addChangedLines = (raw: string) => {
+    for (const line of raw.split('\n')) {
+      const clean = line.trim()
+      if (!clean) continue
+      changedFileSet.add(clean)
+      if (changedFileSet.size >= MAX_CHANGED_FILES_PER_REPO) break
+    }
+  }
+
+  try {
+    const res = await execFileAsync(
+      'git',
+      [
+        'log',
+        remoteRef,
+        `--since=${sinceIso}`,
+        `--max-count=${MAX_REMOTE_COMMITS_PER_REPO}`,
+        '--name-only',
+        '--pretty=format:',
+      ],
+      { cwd: repoDir, timeout: GIT_INSPECT_TIMEOUT_MS, maxBuffer: 512 * 1024 },
+    )
+    addChangedLines(res.stdout)
+  } catch {
+    // Best-effort changed files.
+  }
+
+  // Also include files changed between a lagging local HEAD and remoteRef even if older than sinceMs.
+  if (behindCount > 0 && remoteRef !== 'HEAD' && changedFileSet.size < MAX_CHANGED_FILES_PER_REPO) {
+    try {
+      const res = await execFileAsync('git', ['diff', '--name-only', `HEAD..${remoteRef}`], {
+        cwd: repoDir,
+        timeout: GIT_INSPECT_TIMEOUT_MS,
+        maxBuffer: 512 * 1024,
+      })
+      addChangedLines(res.stdout)
+    } catch {
+      // Best-effort lag diff.
+    }
+  }
+
+  return {
+    repoDir,
+    repoName: basename(repoDir) || repoDir,
+    remoteRef,
+    localHead,
+    remoteHead,
+    behindCount,
+    fetchStatus,
+    commits,
+    changedFiles: [...changedFileSet],
+  }
+}
+
+async function collectReposRemoteDiffs(
+  repoDirs: readonly string[],
+  sinceMs: number,
+): Promise<RepoRemoteDiffSnapshot[]> {
+  if (repoDirs.length === 0) return []
+  const results: Array<RepoRemoteDiffSnapshot | undefined> = new Array(repoDirs.length)
+  let cursor = 0
+  const concurrency = Math.min(4, repoDirs.length)
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (cursor < repoDirs.length) {
+        const idx = cursor
+        cursor += 1
+        results[idx] = await inspectRepoRemoteDiff(repoDirs[idx]!, sinceMs)
+      }
+    }),
+  )
+  return results.filter((r): r is RepoRemoteDiffSnapshot => Boolean(r))
+}
+
 /**
  * Orchestrates Auto-Dream v2 multi-stage overnight sleep cycles:
  * - Stage 1 (Light Sleep / Drain): head+tail sampled incremental batches with speaker open_id & thread metadata,
@@ -635,6 +949,7 @@ export class DreamingService {
     const effectiveReasoningEffort = cfg.reasoningEffort?.trim() || bot.reasoningEffort
 
     const mainSessionId = brandString<SessionId>(`session-${randomUUID()}`)
+    let primarySessionId: SessionId = mainSessionId
     let createdMainSession = false
     const mutationTracker = this.host.memory?.beginMutationTracker(bot.id)
     const remindersSvc = this.host.getReminders?.()
@@ -657,6 +972,7 @@ export class DreamingService {
 
     const batches = splitPreparedIntoBatches(prepared.selected)
     const activeMemoryBefore = this.host.memory?.countActiveForBot(bot.id) ?? 0
+    const memorySoftLimit = cfg.memorySoftLimit ?? DEFAULT_DREAMING_MEMORY_SOFT_LIMIT
     const runDeepStage =
       deepConsolidationEnabled &&
       ((Boolean(this.host.memory) && (activeMemoryBefore > 0 || prepared.selected.length > 0)) ||
@@ -665,6 +981,8 @@ export class DreamingService {
       (bot.experimental.proactive.remindersEnabled && maxRemindersPerRun > 0) ||
       bot.experimental.proactive.autoCodeEnabled
     const useStagedMode = runDeepStage || runProactiveStage
+    const runStage1 =
+      batches.length > 0 || (!ruleReflectionDue || Boolean(options.force))
 
     let batchesCompleted = 0
     let sessionsProcessedCount = 0
@@ -676,6 +994,7 @@ export class DreamingService {
     let ruleReflectionSummary = ''
     const stageSummaries: string[] = []
     const stage1NotesSections: string[] = []
+    const stageSessions: LarkDreamStageSession[] = []
     let lastDigestPath = ''
 
     try {
@@ -746,6 +1065,98 @@ export class DreamingService {
         }
       }
 
+      const registerPrimarySession = async (sid: SessionId, runningSummary: string) => {
+        primarySessionId = sid
+        createdMainSession = true
+        await this.host.workspaces.attachSession(workingDir, workspaceName, sid)
+        this.host.store.upsertManagedSession?.({
+          sessionId: sid,
+          botId: bot.id,
+          chatId: 'dream:internal',
+          routeKey: `dream:${bot.id}`,
+          trigger: 'dreaming',
+          createdAtMs: startedMs,
+          lastActivityMs: Date.now(),
+        })
+        this.host.store.upsertDreamSession?.({
+          sessionId: sid,
+          botId: bot.id,
+          botName: bot.name,
+          workspaceName,
+          workingDir,
+          agentPreset: bot.agentPreset,
+          ...(bot.runtimeProfileId ? { runtimeProfileId: bot.runtimeProfileId } : {}),
+          ...(resolvedModelLabel ? { model: resolvedModelLabel } : {}),
+          status: 'running',
+          dateKey,
+          processedCount: prepared.selected.length,
+          summary: runningSummary,
+          createdAtMs: startedMs,
+          lastActivityMs: Date.now(),
+        })
+        this.host.store.upsertDreamState({
+          ...prev,
+          status: 'running',
+          lastCheckedDateKey: dateKey,
+          lastSessionId: sid,
+          lastProcessedCount: sessionsProcessedCount,
+          lastSummary: runningSummary,
+          processedSessionIds: [...processedIdsSoFar],
+        })
+      }
+
+      /**
+       * Executes a single Dreaming stage in its own clean isolated session so Stage 2
+       * (Deep Sleep) and Stage 3 (Prospective Sleep) never inherit Stage 1 transcript
+       * bloat or suffer from self-confirmation bias.
+       */
+      const executeIsolatedStageTurn = async (params: {
+        readonly stage: LarkDreamStageSession['stage']
+        readonly label: string
+        readonly sessionTitle: string
+        readonly runningSummary: string
+        readonly prompt: string
+        readonly isPrimary: boolean
+      }): Promise<string> => {
+        const sid = params.isPrimary
+          ? mainSessionId
+          : brandString<SessionId>(`session-${randomUUID()}`)
+        reminderTracker?.bindSessionId(sid)
+        const stageStartMs = Date.now()
+        const handle = await createDreamAgentHandle(sid, params.sessionTitle)
+        if (params.isPrimary) {
+          await registerPrimarySession(sid, params.runningSummary)
+        } else {
+          this.host.store.upsertDreamState({
+            ...prev,
+            status: 'running',
+            lastCheckedDateKey: dateKey,
+            ...(createdMainSession ? { lastSessionId: primarySessionId } : {}),
+            lastProcessedCount: sessionsProcessedCount,
+            lastSummary: params.runningSummary,
+            processedSessionIds: [...processedIdsSoFar],
+          })
+        }
+
+        let reply = ''
+        try {
+          reply = await runControlledTurn(handle.agent, params.prompt)
+        } finally {
+          await handle.dispose().catch(() => {})
+        }
+        await this.host.workspaces.archiveSession(sid).catch(() => {})
+        if (params.isPrimary) {
+          this.host.store.markSessionArchived?.(sid)
+        }
+        stageSessions.push({
+          stage: params.stage,
+          label: params.label,
+          sessionId: sid,
+          durationMs: Math.max(0, Date.now() - stageStartMs),
+        })
+        return reply
+      }
+
       const markBatchConsumed = (batchItems: readonly PreparedDigestItem[]) => {
         for (const item of batchItems) {
           for (const sid of item.foldedSessionIds) {
@@ -756,7 +1167,7 @@ export class DreamingService {
           ...prev,
           status: 'running',
           lastCheckedDateKey: dateKey,
-          ...(createdMainSession ? { lastSessionId: mainSessionId } : {}),
+          ...(createdMainSession ? { lastSessionId: primarySessionId } : {}),
           lastProcessedCount: sessionsProcessedCount,
           lastSummary: `正在执行 Dreaming（已处理 ${sessionsProcessedCount}/${prepared.selected.length} 个会话）…`,
           processedSessionIds: [...processedIdsSoFar],
@@ -773,126 +1184,21 @@ export class DreamingService {
         }
       }
 
-      // Multi-batch drain: run earlier batches in short-lived isolated sessions to avoid context overflow,
-      // keeping the final main Dreaming session clean and auditable in the Sessions view.
-      const drainBatchesSeparately = batches.length > 1
-      const separateBatchCount = drainBatchesSeparately
-        ? useStagedMode
-          ? batches.length
-          : batches.length - 1
-        : 0
-
-      for (let idx = 0; idx < separateBatchCount; idx += 1) {
-        if (idx > 0 && Date.now() >= deadlineMs) {
-          break
-        }
-        const batchItems = batches[idx]!
-        const batchSid = brandString<SessionId>(`session-${randomUUID()}`)
-        reminderTracker?.bindSessionId(batchSid)
-        lastDigestPath = this.writeTranscriptDigest(bot.id, dateKey, batchItems)
-        const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, Date.now())
-        const activeMemoryCount = this.host.memory?.countActiveForBot(bot.id) ?? 0
-        const batchPrompt = composeDreamExecutionPrompt({
-          botId: bot.id,
-          botName: bot.name,
-          workingDir,
-          ...(prepared.activeWorkingDirs.length > 0
-            ? { activeWorkingDirs: prepared.activeWorkingDirs }
-            : {}),
-          currentDateIso: dateKey,
-          transcriptDigestPath: lastDigestPath,
-          ...(memoryMarkdownPath ? { memoryMarkdownPath, activeMemoryCount } : {}),
-          sessionCount: batchItems.length,
-          config: cfg,
-          proactive: bot.experimental.proactive,
-          batchIndex: idx + 1,
-          totalBatches: batches.length,
-          stagedMode: useStagedMode,
-        })
-
-        const preMutations = mutationTracker?.totalMutations() ?? 0
-        const batchHandle = await createDreamAgentHandle(
-          batchSid,
-          `Dreaming · 增量整理 ${idx + 1}/${batches.length} (${dateKey})`,
-        )
-        let batchReply = ''
-        try {
-          batchReply = await runControlledTurn(batchHandle.agent, batchPrompt)
-        } finally {
-          await batchHandle.dispose().catch(() => {})
-        }
-        await this.host.workspaces.archiveSession(batchSid).catch(() => {})
-
-        checkBatchWriteIntegrity(batchReply, preMutations)
-        batchesCompleted += 1
-        sessionsProcessedCount += batchItems.length
-        markBatchConsumed(batchItems)
-
-        const cleanReply = batchReply.replace(/\s+/g, ' ').trim()
-        if (cleanReply) {
-          stage1NotesSections.push(
-            `## 第 ${idx + 1}/${batches.length} 批（${batchItems.length} 个会话）\n\n${batchReply.trim()}\n`,
-          )
-        }
-      }
-
-      // Create the main auditable Dreaming session registered in `dream_sessions`.
-      const mainHandle = await createDreamAgentHandle(
-        mainSessionId,
-        `Dreaming · 记忆整理 (${dateKey})`,
-      )
-      createdMainSession = true
-      await this.host.workspaces.attachSession(workingDir, workspaceName, mainSessionId)
-
-      this.host.store.upsertManagedSession?.({
-        sessionId: mainSessionId,
-        botId: bot.id,
-        chatId: 'dream:internal',
-        routeKey: `dream:${bot.id}`,
-        trigger: 'dreaming',
-        createdAtMs: startedMs,
-        lastActivityMs: startedMs,
-      })
-      this.host.store.upsertDreamSession?.({
-        sessionId: mainSessionId,
-        botId: bot.id,
-        botName: bot.name,
-        workspaceName,
-        workingDir,
-        agentPreset: bot.agentPreset,
-        ...(bot.runtimeProfileId ? { runtimeProfileId: bot.runtimeProfileId } : {}),
-        ...(resolvedModelLabel ? { model: resolvedModelLabel } : {}),
-        status: 'running',
-        dateKey,
-        processedCount: prepared.selected.length,
-        summary: '正在盘点增量会话与代码库并整理记忆…',
-        createdAtMs: startedMs,
-        lastActivityMs: startedMs,
-      })
-      this.host.store.upsertDreamState({
-        ...prev,
-        status: 'running',
-        lastCheckedDateKey: dateKey,
-        lastSessionId: mainSessionId,
-        lastProcessedCount: sessionsProcessedCount,
-        lastSummary: '正在盘点增量会话与代码库并整理记忆…',
-        processedSessionIds: [...processedIdsSoFar],
-      })
-
-      try {
-        // Stage 1 inside the main session when 0 batches (manual audit without pure weekly reflection)
-        // or 1 remaining batch. On quiet scheduled nights where only weekly rule reflection is due,
-        // skip empty Stage 1 and proceed directly to Stage 2.
-        const runStage1InMain =
-          (batches.length === 0 && (!ruleReflectionDue || Boolean(options.force))) ||
-          (batches.length > 0 && separateBatchCount < batches.length)
-        if (runStage1InMain) {
-          const mainBatch =
-            batches.length === 0 ? [] : batches[batches.length - 1]!
-          lastDigestPath = this.writeTranscriptDigest(bot.id, dateKey, mainBatch)
+      // Stage 1 (Light Sleep / Ingest): each batch runs in its own isolated session.
+      // When Stage 2 (Deep Sleep) will not run, the final Stage 1 batch serves as the primary session.
+      if (runStage1) {
+        const stage1Batches: PreparedDigestItem[][] = batches.length > 0 ? batches : [[]]
+        for (let idx = 0; idx < stage1Batches.length; idx += 1) {
+          if (idx > 0 && Date.now() >= deadlineMs) {
+            break
+          }
+          const batchItems = stage1Batches[idx]!
+          const isLastBatch = idx === stage1Batches.length - 1
+          const isPrimaryStage1 = !runDeepStage && isLastBatch
+          lastDigestPath = this.writeTranscriptDigest(bot.id, dateKey, batchItems)
           const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, Date.now())
           const activeMemoryCount = this.host.memory?.countActiveForBot(bot.id) ?? 0
-          const stage1Prompt = composeDreamExecutionPrompt({
+          const batchPrompt = composeDreamExecutionPrompt({
             botId: bot.id,
             botName: bot.name,
             workingDir,
@@ -902,101 +1208,89 @@ export class DreamingService {
             currentDateIso: dateKey,
             transcriptDigestPath: lastDigestPath,
             ...(memoryMarkdownPath ? { memoryMarkdownPath, activeMemoryCount } : {}),
-            sessionCount: mainBatch.length,
+            sessionCount: batchItems.length,
             config: cfg,
             proactive: bot.experimental.proactive,
-            ...(batches.length > 1
-              ? { batchIndex: batches.length, totalBatches: batches.length }
+            ...(stage1Batches.length > 1
+              ? { batchIndex: idx + 1, totalBatches: stage1Batches.length }
               : {}),
             stagedMode: useStagedMode,
           })
 
           const preMutations = mutationTracker?.totalMutations() ?? 0
-          const stage1Reply = await runControlledTurn(mainHandle.agent, stage1Prompt)
-          checkBatchWriteIntegrity(stage1Reply, preMutations)
+          const batchLabel =
+            stage1Batches.length > 1
+              ? `阶段一 · 增量提炼 ${idx + 1}/${stage1Batches.length}`
+              : '阶段一 · 增量提炼'
+          const batchTitle =
+            stage1Batches.length > 1
+              ? `Dreaming · 阶段一 增量提炼 ${idx + 1}/${stage1Batches.length} (${dateKey})`
+              : `Dreaming · 阶段一 增量提炼 (${dateKey})`
+          const batchReply = await executeIsolatedStageTurn({
+            stage: 'ingest',
+            label: batchLabel,
+            sessionTitle: batchTitle,
+            runningSummary: `正在执行 Dreaming ${batchLabel}（${batchItems.length} 个会话）…`,
+            prompt: batchPrompt,
+            isPrimary: isPrimaryStage1,
+          })
 
+          checkBatchWriteIntegrity(batchReply, preMutations)
           batchesCompleted += 1
-          sessionsProcessedCount += mainBatch.length
-          if (mainBatch.length > 0) {
-            markBatchConsumed(mainBatch)
+          sessionsProcessedCount += batchItems.length
+          if (batchItems.length > 0) {
+            markBatchConsumed(batchItems)
           }
-          const trimmed = stage1Reply.trim()
+
+          const trimmed = batchReply.trim()
           if (trimmed) {
             stageSummaries.push(trimmed)
             stage1NotesSections.push(
-              `## 增量阶段（${mainBatch.length} 个会话）\n\n${trimmed}\n`,
+              stage1Batches.length > 1
+                ? `## 第 ${idx + 1}/${stage1Batches.length} 批（${batchItems.length} 个会话）\n\n${trimmed}\n`
+                : `## 增量阶段（${batchItems.length} 个会话）\n\n${trimmed}\n`,
             )
           }
         }
+      }
 
-        const stage1NotesPath =
-          stage1NotesSections.length > 0
-            ? this.writeStage1Notes(bot.id, dateKey, stage1NotesSections)
-            : undefined
+      const stage1NotesPath =
+        stage1NotesSections.length > 0
+          ? this.writeStage1Notes(bot.id, dateKey, stage1NotesSections)
+          : undefined
 
-        // Stage 2: Deep Sleep (full-library codebase verification, cold-memory curation,
-        // SOP synthesis & weekly listener-rule effectiveness reflection).
-        if (runDeepStage && Date.now() < deadlineMs) {
-          const refreshedNowMs = Date.now()
-          const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, refreshedNowMs)
-          const allActive =
-            this.host.memory?.list({ botId: bot.id, status: 'active', limit: 200 }) ?? []
-          const ruleReport = ruleReflectionDue
-            ? this.writeListenerRuleWeeklyReport(bot, refreshedNowMs)
-            : undefined
-          if (allActive.length > 0 || ruleReport) {
-            const auditPath =
-              allActive.length > 0 ? this.writeMemoryAudit(bot, allActive, refreshedNowMs) : undefined
-            const deepPrompt = composeDreamDeepConsolidationPrompt({
-              botId: bot.id,
-              botName: bot.name,
-              workingDir,
-              ...(prepared.activeWorkingDirs.length > 0
-                ? { activeWorkingDirs: prepared.activeWorkingDirs }
-                : {}),
-              currentDateIso: dateKey,
-              ...(memoryMarkdownPath ? { memoryMarkdownPath } : {}),
-              ...(auditPath ? { memoryAuditPath: auditPath } : {}),
-              ...(stage1NotesPath ? { stage1NotesPath } : {}),
-              activeMemoryCount: allActive.length,
-              ...(ruleReport
-                ? {
-                    listenerRuleReportPath: ruleReport.path,
-                    listenerRulesEvaluated: ruleReport.rulesEvaluated,
-                    listenerRuleDiagnosesCount: ruleReport.diagnoses.length,
-                  }
-                : {}),
-              config: cfg,
+      // Stage 2: Deep Sleep in its own clean isolated session (remote-diff codebase verification,
+      // capacity-aware consolidation & pruning, cold-memory curation, Layer 1 audit, SOP synthesis,
+      // and weekly listener-rule effectiveness reflection).
+      if (runDeepStage && Date.now() < deadlineMs) {
+        const refreshedNowMs = Date.now()
+        const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, refreshedNowMs)
+        const allActive =
+          this.host.memory?.list({ botId: bot.id, status: 'active', limit: 500 }) ?? []
+        const ruleReport = ruleReflectionDue
+          ? this.writeListenerRuleWeeklyReport(bot, refreshedNowMs)
+          : undefined
+        if (allActive.length > 0 || ruleReport) {
+          let auditPath: string | undefined
+          if (allActive.length > 0) {
+            const groupDirs = this.host.store
+              .listGroups(bot.id)
+              .map((g) => resolveEffectiveWorkingDir(bot, g))
+              .filter(Boolean)
+            const repoSeedDirs = Array.from(new Set([...activeDirs, workingDir, ...groupDirs]))
+            const auditRepos = discoverAuditGitRepos(repoSeedDirs, allActive)
+            const defaultLookbackMs = refreshedNowMs - 7 * 24 * 60 * 60_000
+            const sinceMs =
+              prev.lastDreamAtMs !== undefined
+                ? Math.max(defaultLookbackMs, Math.min(prev.lastDreamAtMs, refreshedNowMs - 24 * 60 * 60_000))
+                : defaultLookbackMs
+            const repoDiffs = await collectReposRemoteDiffs(auditRepos, sinceMs)
+            auditPath = this.writeMemoryAudit(bot, allActive, refreshedNowMs, {
+              repoDiffs,
+              memorySoftLimit,
             })
-            const deepReply = await runControlledTurn(mainHandle.agent, deepPrompt)
-            deepConsolidated = true
-            const trimmed = deepReply.trim()
-            if (trimmed) stageSummaries.push(trimmed)
-            if (ruleReport) {
-              ruleReflectionRan = true
-              rulesEvaluated = ruleReport.rulesEvaluated
-              ruleSuggestionsCount = ruleReport.diagnoses.length
-              ruleReflectionSummary = extractRuleReflectionSummary(trimmed, ruleReport.diagnoses)
-              this.appendRuleReflectionOutcome(ruleReport.path, dateKey, trimmed)
-            }
           }
-        }
-
-        // Stage 3 & 4: Prospective Sleep (open-loop audit, daytime reminders & optional isolated fixes).
-        if (runProactiveStage && Date.now() < deadlineMs) {
-          const snapshotPath = await this.writeOpenLoopsSnapshot({
-            bot,
-            dateKey,
-            nowMs: Date.now(),
-            activeDirs,
-            preparedItems: prepared.selected,
-          })
-          const nextMorningIso = computeNextWorkdayMorning(
-            now,
-            bot.experimental.proactive.quietHoursEnd,
-            bot.experimental.proactive.skipNonWorkdays,
-          )
-          const proactivePrompt = composeDreamProactivePrompt({
+          const deepPrompt = composeDreamDeepConsolidationPrompt({
             botId: bot.id,
             botName: bot.name,
             workingDir,
@@ -1004,24 +1298,91 @@ export class DreamingService {
               ? { activeWorkingDirs: prepared.activeWorkingDirs }
               : {}),
             currentDateIso: dateKey,
-            nextWorkdayMorningIso: nextMorningIso,
-            openLoopsSnapshotPath: snapshotPath,
+            ...(memoryMarkdownPath ? { memoryMarkdownPath } : {}),
+            ...(auditPath ? { memoryAuditPath: auditPath } : {}),
             ...(stage1NotesPath ? { stage1NotesPath } : {}),
-            ...(lastDigestPath ? { transcriptDigestPath: lastDigestPath } : {}),
+            activeMemoryCount: allActive.length,
+            memorySoftLimit,
+            ...(ruleReport
+              ? {
+                  listenerRuleReportPath: ruleReport.path,
+                  listenerRulesEvaluated: ruleReport.rulesEvaluated,
+                  listenerRuleDiagnosesCount: ruleReport.diagnoses.length,
+                }
+              : {}),
             config: cfg,
-            proactive: bot.experimental.proactive,
           })
-          const proactiveReply = await runControlledTurn(mainHandle.agent, proactivePrompt)
-          openLoopsAudited = true
-          const trimmed = proactiveReply.trim()
+          const deepReply = await executeIsolatedStageTurn({
+            stage: 'deep_consolidate',
+            label: '阶段二 · 深度睡眠',
+            sessionTitle: `Dreaming · 阶段二 深度睡眠 (${dateKey})`,
+            runningSummary: '正在执行 Dreaming 阶段二（远端代码验真与记忆压缩反思）…',
+            prompt: deepPrompt,
+            isPrimary: !createdMainSession,
+          })
+          deepConsolidated = true
+          const trimmed = deepReply.trim()
           if (trimmed) stageSummaries.push(trimmed)
+          if (ruleReport) {
+            ruleReflectionRan = true
+            rulesEvaluated = ruleReport.rulesEvaluated
+            ruleSuggestionsCount = ruleReport.diagnoses.length
+            ruleReflectionSummary = extractRuleReflectionSummary(trimmed, ruleReport.diagnoses)
+            this.appendRuleReflectionOutcome(ruleReport.path, dateKey, trimmed)
+          }
         }
-      } finally {
-        await mainHandle.dispose().catch(() => {})
       }
 
-      await this.host.workspaces.archiveSession(mainSessionId)
-      this.host.store.markSessionArchived?.(mainSessionId)
+      // Stage 3 & 4: Prospective Sleep in its own clean isolated session (open-loop audit,
+      // updating/creating daytime reminders & optional isolated fixes).
+      if (runProactiveStage && Date.now() < deadlineMs) {
+        const snapshotPath = await this.writeOpenLoopsSnapshot({
+          bot,
+          dateKey,
+          nowMs: Date.now(),
+          activeDirs,
+          preparedItems: prepared.selected,
+        })
+        const nextMorningIso = computeNextWorkdayMorning(
+          now,
+          bot.experimental.proactive.quietHoursEnd,
+          bot.experimental.proactive.skipNonWorkdays,
+        )
+        const proactivePrompt = composeDreamProactivePrompt({
+          botId: bot.id,
+          botName: bot.name,
+          workingDir,
+          ...(prepared.activeWorkingDirs.length > 0
+            ? { activeWorkingDirs: prepared.activeWorkingDirs }
+            : {}),
+          currentDateIso: dateKey,
+          nextWorkdayMorningIso: nextMorningIso,
+          openLoopsSnapshotPath: snapshotPath,
+          ...(stage1NotesPath ? { stage1NotesPath } : {}),
+          ...(lastDigestPath ? { transcriptDigestPath: lastDigestPath } : {}),
+          config: cfg,
+          proactive: bot.experimental.proactive,
+        })
+        const proactiveReply = await executeIsolatedStageTurn({
+          stage: 'proactive_audit',
+          label: '阶段三 · 前瞻盘点',
+          sessionTitle: `Dreaming · 阶段三 前瞻盘点 (${dateKey})`,
+          runningSummary: '正在执行 Dreaming 阶段三（未闭环盘点与提醒维护）…',
+          prompt: proactivePrompt,
+          isPrimary: !createdMainSession,
+        })
+        openLoopsAudited = true
+        const trimmed = proactiveReply.trim()
+        if (trimmed) stageSummaries.push(trimmed)
+      }
+
+      // Fallback: if Stage 2/3 were skipped (e.g. deadline cutoff or 0 active memories after Stage 1),
+      // promote the last executed stage session as the primary auditable Dreaming session.
+      if (!createdMainSession && stageSessions.length > 0) {
+        const fallbackSid = brandString<SessionId>(stageSessions[stageSessions.length - 1]!.sessionId)
+        await registerPrimarySession(fallbackSid, '已完成 Dreaming 整理')
+        this.host.store.markSessionArchived?.(fallbackSid)
+      }
 
       const finalWorktrees = await inspectAllActiveWorktrees(activeDirs)
       const worktreesCreated = finalWorktrees.filter(
@@ -1033,7 +1394,9 @@ export class DreamingService {
       const memoryStats = mutationTracker?.snapshot()
       const totalMutations = mutationTracker?.totalMutations() ?? 0
       const createdReminders = reminderTracker?.createdItems() ?? []
+      const updatedReminders = reminderTracker?.updatedItems() ?? []
       const remindersCreated = createdReminders.length
+      const remindersUpdated = updatedReminders.length
 
       // Unconsumed sessions from either `maxSessionsPerRun` cap or wall-clock budget cutoff.
       const unconsumedSelectedCount = Math.max(0, prepared.selected.length - sessionsProcessedCount)
@@ -1043,6 +1406,7 @@ export class DreamingService {
         batchesRun: Math.max(1, batchesCompleted),
         backlogRemaining: totalBacklogRemaining,
         remindersCreated,
+        ...(remindersUpdated > 0 ? { remindersUpdated } : {}),
         worktreesCreated,
         deepConsolidated,
         openLoopsAudited,
@@ -1054,6 +1418,7 @@ export class DreamingService {
               ...(ruleReflectionSummary ? { ruleReflectionSummary } : {}),
             }
           : {}),
+        ...(stageSessions.length > 0 ? { stageSessions } : {}),
       }
 
       const uniqueSummaries = Array.from(
@@ -1066,7 +1431,11 @@ export class DreamingService {
           : combinedReply
 
       const hasAnyOutput =
-        totalMutations > 0 || remindersCreated > 0 || worktreesCreated > 0 || ruleReflectionRan
+        totalMutations > 0 ||
+        remindersCreated > 0 ||
+        remindersUpdated > 0 ||
+        worktreesCreated > 0 ||
+        ruleReflectionRan
       const outcome: 'memory_updated' | 'no_change' = hasAnyOutput ? 'memory_updated' : 'no_change'
       const memBadge = formatMemoryStatsBadge(memoryStats)
       const proactiveBadge = formatProactiveStatsBadge(proactiveStats)
@@ -1091,11 +1460,16 @@ export class DreamingService {
           title: r.title,
           scheduledAt: r.scheduledAt,
         })),
+        updatedReminders: updatedReminders.map((r) => ({
+          id: r.id,
+          title: r.title,
+          scheduledAt: r.scheduledAt,
+        })),
         stageSummaries,
       })
 
       this.host.store.upsertDreamSession?.({
-        sessionId: mainSessionId,
+        sessionId: primarySessionId,
         botId: bot.id,
         botName: bot.name,
         workspaceName,
@@ -1133,7 +1507,7 @@ export class DreamingService {
                 ? { lastRuleReflectionAtMs: prev.lastRuleReflectionAtMs }
                 : {}),
             }),
-        lastSessionId: mainSessionId,
+        lastSessionId: primarySessionId,
         lastProcessedCount: sessionsProcessedCount,
         lastSummary: summaryNote,
         processedSessionIds: [...processedIdsSoFar],
@@ -1142,13 +1516,13 @@ export class DreamingService {
       })
 
       this.host.store.recordUsageEvent?.({
-        id: `dream:${mainSessionId}`,
+        id: `dream:${primarySessionId}`,
         timestampMs: startedMs,
         recordKind: 'proactive',
         botId,
         chatId: 'dream:internal',
         chatType: 'internal',
-        sessionId: mainSessionId,
+        sessionId: primarySessionId,
         trigger: 'dreaming',
         agentPreset: bot.agentPreset,
         ...(resolvedModelLabel ? { model: resolvedModelLabel } : {}),
@@ -1158,7 +1532,7 @@ export class DreamingService {
 
       this.host.store.recordEvent({
         botId,
-        sessionId: mainSessionId,
+        sessionId: primarySessionId,
         durationMs,
         kind: 'lifecycle',
         summary: `Dreaming 完成：${headerLabel}`,
@@ -1169,22 +1543,25 @@ export class DreamingService {
       const finishedMs = Date.now()
       const memoryStats = mutationTracker?.snapshot()
       const remindersCreated = reminderTracker?.createdCount() ?? 0
+      const remindersUpdated = reminderTracker?.updatedCount() ?? 0
       const proactiveStats: LarkDreamProactiveStats = {
         batchesRun: batchesCompleted,
         backlogRemaining:
           prepared.backlogRemaining + Math.max(0, prepared.selected.length - sessionsProcessedCount),
         remindersCreated,
+        ...(remindersUpdated > 0 ? { remindersUpdated } : {}),
         worktreesCreated: 0,
         deepConsolidated,
         openLoopsAudited,
+        ...(stageSessions.length > 0 ? { stageSessions } : {}),
       }
 
       this.host.ctx.logger.error(`[workmate] dreaming failed for "${bot.name}": ${msg}`)
       if (createdMainSession) {
-        await this.host.workspaces.archiveSession(mainSessionId).catch(() => {})
-        this.host.store.markSessionArchived?.(mainSessionId)
+        await this.host.workspaces.archiveSession(primarySessionId).catch(() => {})
+        this.host.store.markSessionArchived?.(primarySessionId)
         this.host.store.upsertDreamSession?.({
-          sessionId: mainSessionId,
+          sessionId: primarySessionId,
           botId: bot.id,
           botName: bot.name,
           workspaceName,
@@ -1212,20 +1589,20 @@ export class DreamingService {
         ...prev,
         status: 'failed',
         lastCheckedDateKey: dateKey,
-        ...(createdMainSession ? { lastSessionId: mainSessionId } : {}),
+        ...(createdMainSession ? { lastSessionId: primarySessionId } : {}),
         lastSummary: `整理失败：${msg}`,
         processedSessionIds: failedProcessedIds,
         proactiveStats,
         backlogRemaining: proactiveStats.backlogRemaining,
       })
       this.host.store.recordUsageEvent?.({
-        id: `dream:${createdMainSession ? mainSessionId : `${botId}:${startedMs}`}`,
+        id: `dream:${createdMainSession ? primarySessionId : `${botId}:${startedMs}`}`,
         timestampMs: startedMs,
         recordKind: 'proactive',
         botId,
         chatId: 'dream:internal',
         chatType: 'internal',
-        ...(createdMainSession ? { sessionId: mainSessionId } : {}),
+        ...(createdMainSession ? { sessionId: primarySessionId } : {}),
         trigger: 'dreaming',
         agentPreset: bot.agentPreset,
         ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -1235,7 +1612,7 @@ export class DreamingService {
       })
       this.host.store.recordEvent({
         botId,
-        ...(createdMainSession ? { sessionId: mainSessionId } : {}),
+        ...(createdMainSession ? { sessionId: primarySessionId } : {}),
         kind: 'error',
         summary: `Dreaming 失败：${msg}`,
       })
@@ -1399,6 +1776,10 @@ export class DreamingService {
     bot: LarkBotConfig,
     entries: ReturnType<MemoryService['list']>,
     nowMs: number,
+    options: {
+      readonly repoDiffs?: readonly RepoRemoteDiffSnapshot[]
+      readonly memorySoftLimit?: number
+    } = {},
   ): string {
     const auditPath = join(this.host.dataDir, 'dreaming', bot.id, 'memory-audit.md')
     const report = renderMemoryAuditReport({
@@ -1406,6 +1787,8 @@ export class DreamingService {
       botName: bot.name,
       entries,
       nowMs,
+      ...(options.repoDiffs ? { repoDiffs: options.repoDiffs } : {}),
+      ...(options.memorySoftLimit !== undefined ? { memorySoftLimit: options.memorySoftLimit } : {}),
     })
     atomicWritePrivate(auditPath, report)
     return auditPath
@@ -1651,6 +2034,11 @@ export class DreamingService {
       readonly title: string
       readonly scheduledAt: string
     }>
+    readonly updatedReminders?: ReadonlyArray<{
+      readonly id: string
+      readonly title: string
+      readonly scheduledAt: string
+    }>
     readonly stageSummaries: readonly string[]
   }): void {
     try {
@@ -1658,11 +2046,20 @@ export class DreamingService {
       const header = `# Dreaming Journal — ${input.bot.name} (${input.bot.id})\n\n> Auto-Dream 离线整理复盘日志（按时间倒序保留最近 ${MAX_JOURNAL_ENTRIES} 次）。\n`
       const memBadge = formatMemoryStatsBadge(input.memoryStats) || '无记忆变更'
       const durationSec = Math.max(1, Math.round(input.durationMs / 1000))
+      const updatedCount = input.proactiveStats.remindersUpdated ?? 0
+      const updatedRemPart = updatedCount > 0 ? ` · 更新提醒 ${updatedCount} 条` : ''
       const entryLines: string[] = [
         `## ${input.dateKey} · ${formatLocalDateTime(new Date(input.finishedMs))}`,
         '',
         `- 覆盖：整理 ${input.sessionsProcessed} 个会话（${input.proactiveStats.batchesRun} 批，剩余积压 ${input.proactiveStats.backlogRemaining}）· 耗时 ${durationSec}s`,
-        `- 产出：记忆（${memBadge}）· 深度验真 ${input.proactiveStats.deepConsolidated ? '是' : '否'} · 前瞻盘点 ${input.proactiveStats.openLoopsAudited ? '是' : '否'} · 新建提醒 ${input.proactiveStats.remindersCreated} 条 · 新建隔离分支 ${input.proactiveStats.worktreesCreated} 个`,
+        `- 产出：记忆（${memBadge}）· 深度验真 ${input.proactiveStats.deepConsolidated ? '是' : '否'} · 前瞻盘点 ${input.proactiveStats.openLoopsAudited ? '是' : '否'} · 新建提醒 ${input.proactiveStats.remindersCreated} 条${updatedRemPart} · 新建隔离分支 ${input.proactiveStats.worktreesCreated} 个`,
+        ...(input.proactiveStats.stageSessions && input.proactiveStats.stageSessions.length > 0
+          ? [
+              `- 独立阶段会话：${input.proactiveStats.stageSessions
+                .map((s) => `${s.label} ${formatStageDurationCompact(s.durationMs)} (\`${s.sessionId}\`)`)
+                .join(' · ')}`,
+            ]
+          : []),
         ...(input.proactiveStats.ruleReflectionRan
           ? [
               `- 周度监听规则反思：评估 ${input.proactiveStats.rulesEvaluated ?? 0} 条规则（识别 ${input.proactiveStats.ruleSuggestionsCount ?? 0} 项诊断）${input.proactiveStats.ruleReflectionSummary ? ` · ${input.proactiveStats.ruleReflectionSummary}` : ''}`,
@@ -1672,6 +2069,14 @@ export class DreamingService {
       if (input.createdReminders.length > 0) {
         entryLines.push('- 新建提醒：')
         for (const r of input.createdReminders) {
+          entryLines.push(
+            `  - \`${r.id}\` **${r.title}**（触发 ${formatLocalDateTime(new Date(r.scheduledAt))}）`,
+          )
+        }
+      }
+      if (input.updatedReminders && input.updatedReminders.length > 0) {
+        entryLines.push('- 更新提醒：')
+        for (const r of input.updatedReminders) {
           entryLines.push(
             `  - \`${r.id}\` **${r.title}**（触发 ${formatLocalDateTime(new Date(r.scheduledAt))}）`,
           )

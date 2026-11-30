@@ -121,6 +121,7 @@ export const DEFAULT_DREAMING_MAX_SESSIONS_PER_RUN = 0
 export const DEFAULT_DREAMING_MAX_CHARS_PER_SESSION = 5000
 export const DEFAULT_DREAMING_MAX_REMINDERS_PER_RUN = 5
 export const DEFAULT_DREAMING_MAX_DURATION_MINUTES = 45
+export const DEFAULT_DREAMING_MEMORY_SOFT_LIMIT = 100
 
 function migrateLegacyDreamingInput(input: unknown): unknown {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input
@@ -180,6 +181,13 @@ export const BotDreamingConfigSchema = z.preprocess(
       .default(DEFAULT_DREAMING_MAX_DURATION_MINUTES),
     /** Enable Stage 2 deep memory audit (codebase verification, cold-memory pruning & SOP synthesis). */
     deepConsolidation: z.boolean().default(true),
+    /** Soft cap on active memories per bot; exceeding it prompts Stage 2 to prioritize merging & pruning. */
+    memorySoftLimit: z
+      .number()
+      .int()
+      .min(20)
+      .max(500)
+      .default(DEFAULT_DREAMING_MEMORY_SOFT_LIMIT),
     /** Enable weekly listener-rule effectiveness reflection during Auto-Dream deep consolidation. */
     weeklyRuleReflection: z.boolean().default(true),
     /** Optional dedicated model for overnight Dreaming (empty string = inherit bot model). */
@@ -208,6 +216,7 @@ export const DEFAULT_BOT_DREAMING_CONFIG: z.output<typeof BotDreamingConfigSchem
   maxRemindersPerRun: DEFAULT_DREAMING_MAX_REMINDERS_PER_RUN,
   maxDurationMinutes: DEFAULT_DREAMING_MAX_DURATION_MINUTES,
   deepConsolidation: true,
+  memorySoftLimit: DEFAULT_DREAMING_MEMORY_SOFT_LIMIT,
   weeklyRuleReflection: true,
   model: '',
   reasoningEffort: '',
