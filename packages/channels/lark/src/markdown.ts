@@ -1,3 +1,8 @@
+import {
+  measureLeadingIndent,
+  splitMarkdownSegments,
+  stripLeadingColumns,
+} from './markdown-fence.js'
 import { trimInvisibleText } from './reply-text.js'
 
 const LEADING_PUNCT_RE = /^[“‘「『（【《〈〔〖(\[{"']/
@@ -223,16 +228,30 @@ function formatNonCodeLineInline(line: string, target: 'post' | 'card'): string 
   return result
 }
 
-function normalizeListAndRuleLine(line: string): string {
+function normalizeListAndRuleLine(line: string, listIndentStack: number[]): string {
   if (/^\s*(?:\*\s*\*\s*\*+|_\s*_\s*_+)\s*$/.test(line)) {
+    listIndentStack.length = 0
     return '---'
   }
   const listMatch = /^([ \t]*)([-*+]|\d+\.)([ \t]+)(.*)$/.exec(line)
-  if (!listMatch) return line
+  if (!listMatch) {
+    if (line.trim().length > 0 && measureLeadingIndent(line) === 0) {
+      listIndentStack.length = 0
+    }
+    return line
+  }
 
-  const rawIndent = (listMatch[1] ?? '').replace(/\t/g, '    ')
-  const level = rawIndent.length === 0 ? 0 : Math.max(1, Math.ceil(rawIndent.length / 2))
-  const normalizedIndent = rawIndent.length % 4 === 0 ? rawIndent : '    '.repeat(level)
+  const rawIndentWidth = measureLeadingIndent(listMatch[1] ?? '')
+  while (
+    listIndentStack.length > 0 &&
+    listIndentStack[listIndentStack.length - 1]! >= rawIndentWidth
+  ) {
+    listIndentStack.pop()
+  }
+  const level = listIndentStack.length
+  listIndentStack.push(rawIndentWidth)
+
+  const normalizedIndent = '    '.repeat(level)
   const rawMarker = listMatch[2]!
   const marker = /^\d+\.$/.test(rawMarker) ? rawMarker : '-'
   let rest = listMatch[4] ?? ''
@@ -246,22 +265,44 @@ function normalizeListAndRuleLine(line: string): string {
   return `${normalizedIndent}${marker} ${rest}`
 }
 
-function formatNonCodeBlock(block: string, target: 'post' | 'card'): string {
+function formatNonCodeBlock(
+  block: string,
+  target: 'post' | 'card',
+  hasTopLevelHeading: boolean,
+  afterLiftedIndent: number,
+): string {
   const rawLines = block.split('\n')
-  const hasTopLevelHeading = rawLines.some((l) => /^\s*#{1,3}(?:\s+\S|\S)/.test(l))
   const outLines: string[] = []
+  const listIndentStack: number[] = []
   let prevWasHeading = false
+  let dedentContinuation = afterLiftedIndent > 0
 
   for (const rawLine of rawLines) {
-    const headingMatch = /^\s*(#{1,6})\s*([^\s#].*)$/.exec(rawLine)
+    let line = rawLine
+    if (dedentContinuation) {
+      if (line.trim().length === 0) {
+        outLines.push('')
+        continue
+      }
+      const isListOrHeadingOrRule =
+        /^\s*(?:#{1,6}\s*[^\s#]|(?:[-*+]|\d+\.)[ \t]+|(?:\*\s*\*\s*\*+|_\s*_\s*_+)\s*$)/.test(line)
+      const indent = measureLeadingIndent(line)
+      if (!isListOrHeadingOrRule && indent > 0) {
+        line = stripLeadingColumns(line, afterLiftedIndent)
+      } else {
+        dedentContinuation = false
+      }
+    }
+
+    const headingMatch = /^\s*(#{1,6})\s*([^\s#].*)$/.exec(line)
     if (headingMatch) {
+      listIndentStack.length = 0
       const hashes = headingMatch[1]!
       const body = formatNonCodeLineInline(headingMatch[2]!.trim(), target)
       const normalizedHashes = hasTopLevelHeading
         ? hashes.length === 1
           ? '####'
-          : '##### '
-            .trim()
+          : '#####'
         : hashes
       if (prevWasHeading && outLines[outLines.length - 1] !== '') {
         outLines.push('')
@@ -272,7 +313,7 @@ function formatNonCodeBlock(block: string, target: 'post' | 'card'): string {
     }
 
     prevWasHeading = false
-    const listNormalized = normalizeListAndRuleLine(rawLine)
+    const listNormalized = normalizeListAndRuleLine(line, listIndentStack)
     outLines.push(formatNonCodeLineInline(listNormalized, target))
   }
 
@@ -283,42 +324,36 @@ function formatMarkdownForLark(markdown: string, target: 'post' | 'card'): strin
   const normalized = trimInvisibleText(normalizeLineEndings(markdown))
   if (!normalized) return ''
 
-  const lines = normalized.split('\n')
-  const segments: Array<{ readonly isCode: boolean; readonly text: string }> = []
-  let buffer: string[] = []
-  let fenceMarker: string | null = null
+  const segments = splitMarkdownSegments(normalized.split('\n'))
+  const hasTopLevelHeading = segments.some(
+    (seg) => !seg.isCode && /^\s*#{1,3}(?:\s+\S|\S)/m.test(seg.text),
+  )
 
-  for (const line of lines) {
-    if (!fenceMarker) {
-      const openFence = /^\s*(`{3,}|~{3,})/.exec(line)
-      if (openFence) {
-        if (buffer.length > 0) {
-          segments.push({ isCode: false, text: buffer.join('\n') })
-          buffer = []
-        }
-        fenceMarker = openFence[1]!
-        buffer.push(line)
-        continue
-      }
-      buffer.push(line)
-    } else {
-      buffer.push(line)
-      const closeRe = new RegExp(`^\\s*${fenceMarker[0]}{${fenceMarker.length},}\\s*$`)
-      if (closeRe.test(line)) {
-        segments.push({ isCode: true, text: buffer.join('\n') })
-        buffer = []
-        fenceMarker = null
-      }
+  const formattedParts: Array<{ readonly isCode: boolean; readonly text: string }> = []
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!
+    if (seg.isCode) {
+      formattedParts.push({ isCode: true, text: seg.text })
+      continue
+    }
+    const prev = i > 0 ? segments[i - 1] : undefined
+    const afterLiftedIndent = prev?.isCode ? prev.liftedIndent : 0
+    const formattedText = formatNonCodeBlock(seg.text, target, hasTopLevelHeading, afterLiftedIndent)
+    const stripped = formattedText.replace(/^\n+|\n+$/g, '')
+    if (trimInvisibleText(stripped)) {
+      formattedParts.push({ isCode: false, text: stripped })
     }
   }
 
-  if (buffer.length > 0) {
-    segments.push({ isCode: fenceMarker !== null, text: buffer.join('\n') })
+  let formatted = ''
+  for (let i = 0; i < formattedParts.length; i += 1) {
+    const part = formattedParts[i]!
+    if (i > 0) {
+      const prev = formattedParts[i - 1]!
+      formatted += prev.isCode || part.isCode ? '\n\n' : '\n'
+    }
+    formatted += part.text
   }
-
-  const formatted = segments
-    .map((seg) => (seg.isCode ? seg.text : formatNonCodeBlock(seg.text, target)))
-    .join('\n')
 
   return trimInvisibleText(formatted.replace(/\n{3,}/g, '\n\n'))
 }
