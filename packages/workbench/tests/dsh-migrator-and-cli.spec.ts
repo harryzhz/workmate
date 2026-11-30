@@ -163,6 +163,9 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
   <key>EnvironmentVariables</key><dict>
     <key>DSH_HOME</key><string>/Users/demo/.dsh-e2e</string>
     <key>PATH</key><string>/Users/demo/.dsh-e2e/lark-bridge/bin:/usr/bin:/bin</string>
+    <key>HTTPS_PROXY</key><string>http://127.0.0.1:7890</string>
+    <key>NO_PROXY</key><string>localhost,127.0.0.1</string>
+    <key>LARK_BRIDGE_ENDPOINT_FILE</key><string>/Users/demo/.dsh-e2e/lark-bridge/cli-endpoint.json</string>
   </dict>
 </dict></plist>`
 
@@ -171,6 +174,7 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
     expect(parsed.dshHome).toBe('/Users/demo/.dsh-e2e')
     expect(parsed.host).toBe('127.0.0.1')
     expect(parsed.port).toBe(3890)
+    expect(parsed.envVars?.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
     expect(cutoverMod.deriveWorkmateLabel(parsed.label, '/Users/demo/.workmate-e2e')).toBe('com.demo.workmate-e2e')
 
     const rendered = cutoverMod.renderWorkmateLaunchAgentPlist({
@@ -180,11 +184,22 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
       host: '127.0.0.1',
       port: 3890,
       basePathEnv: parsed.envPath,
+      extraEnvVars: parsed.envVars,
+      nodeBinDir: '/opt/node24/bin',
     })
     expect(rendered).toContain('<string>com.demo.workmate-e2e</string>')
     expect(rendered).toContain('<key>WORKMATE_HOME</key>')
     expect(rendered).toContain('/Users/demo/.workmate-e2e/workmate/bin')
     expect(rendered).not.toContain('/lark-bridge/bin')
+    expect(rendered).toContain('<key>HTTPS_PROXY</key>\n    <string>http://127.0.0.1:7890</string>')
+    expect(rendered).toContain('<key>NO_PROXY</key>\n    <string>localhost,127.0.0.1</string>')
+    expect(rendered).not.toContain('LARK_BRIDGE_ENDPOINT_FILE')
+    const renderedParsed = cutoverMod.parseDshLaunchAgentPlist(rendered)
+    const renderedPathParts = (renderedParsed.envPath ?? '').split(':')
+    expect(renderedPathParts.indexOf('/opt/node24/bin')).toBeGreaterThan(-1)
+    expect(renderedPathParts.indexOf('/opt/node24/bin')).toBeLessThan(
+      renderedPathParts.findIndex((p) => p.endsWith('/.local/bin')),
+    )
 
     const fakeHome = makeTempDir('cutover-home-')
     mkdirSync(join(fakeHome, '.local', 'bin'), { recursive: true })
@@ -221,5 +236,152 @@ describe('migrateFromDshHome & standalone workmate CLI', () => {
     expect(baselineHealth.ok).toBe(true)
     expect(baselineHealth.requiredCount).toBe(1)
     expect(baselineHealth.connectedRequiredCount).toBe(1)
+  })
+
+  it('rewrites real DSH tables.tasks.*.record schedule prompts and migrates pre-SQLite legacy JSON homes', () => {
+    const srcHome = makeTempDir('src-legacy-json-')
+    const srcDataDir = join(srcHome, 'lark-bridge')
+    const targetHome = makeTempDir('dst-legacy-json-')
+    mkdirSync(srcDataDir, { recursive: true })
+    mkdirSync(join(srcHome, 'storages'), { recursive: true })
+
+    writeFileSync(
+      join(srcDataDir, 'state.json'),
+      JSON.stringify(
+        {
+          version: 2,
+          bots: [
+            {
+              id: 'legacy-bot',
+              name: 'Legacy 伙伴',
+              larkAppId: 'cli_demo_legacy',
+              larkAppSecret: 'test_secret_value',
+              defaultWorkingDir: srcHome,
+              enabled: true,
+              regularGroupReplyMode: 'new-topic',
+              idleSuspendMinutes: 360,
+            },
+          ],
+          groups: [],
+          bindings: [],
+          managedSessions: [],
+          reminders: [],
+          listenerTemplates: [],
+          scheduleBindings: [],
+          hourlyBuckets: [],
+          botMetrics: [],
+          groupTraffic: [],
+          auditEvents: [],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    writeFileSync(
+      join(srcHome, 'storages', 'schedule.json'),
+      JSON.stringify(
+        {
+          unit: { name: 'schedule' },
+          global: {},
+          tables: {
+            tasks: {
+              'sched-real-1': {
+                record: {
+                  id: 'sched-real-1',
+                  title: '凌晨自动巡检',
+                  prompt:
+                    '执行 lark-bridge plugin update bridge --detached 与 ~/.dsh/lark-bridge/bin/lark-bridge send --chat demo',
+                },
+                status: 'active',
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+
+    const dry = migrateFromDshHome({ from: srcHome, to: targetHome, dryRun: true })
+    expect(dry.dryRun).toBe(true)
+    expect(dry.counts.bots).toBe(1)
+    expect(existsSync(join(targetHome, 'workmate', DB_FILENAME))).toBe(false)
+
+    const report = migrateFromDshHome({ from: srcHome, to: targetHome, includeSessions: false })
+    expect(report.ok).toBe(true)
+    expect(report.counts.bots).toBe(1)
+    expect(report.rewrittenSchedules).toEqual(['凌晨自动巡检'])
+    expect(existsSync(join(srcDataDir, 'state.json'))).toBe(true)
+    expect(existsSync(join(targetHome, 'workmate', 'state.json'))).toBe(false)
+
+    const migratedSchedule = JSON.parse(readFileSync(join(targetHome, 'storages', 'schedule.json'), 'utf8'))
+    expect(migratedSchedule.tables.tasks['sched-real-1'].record.prompt).toBe(
+      '执行 workmate plugin update workmate --detached 与 workmate send --chat demo',
+    )
+
+    const store = new LarkBridgeStore(join(targetHome, 'workmate'))
+    try {
+      expect(store.listBots().map((b) => b.id)).toEqual(['legacy-bot'])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('prefers WorkMate bundled kernel over legacy ~/.local/bin/dsh, applies GITHUB_PROXY, and evaluates Node compatibility', async () => {
+    const cliMod = await import('../../cli/bin/workmate.mjs')
+    const fakeHome = makeTempDir('cli-kernel-home-')
+    const legacyDsh = join(fakeHome, '.local', 'bin', process.platform === 'win32' ? 'dsh.cmd' : 'dsh')
+    const bundledInstallDir = join(fakeHome, '.local', 'share', 'workmate')
+    const bundledDsh = join(bundledInstallDir, 'node_modules', '.bin', process.platform === 'win32' ? 'dsh.cmd' : 'dsh')
+    const bundledPkgRoot = join(bundledInstallDir, 'node_modules', '@harryzhz', 'workmate')
+
+    mkdirSync(join(fakeHome, '.local', 'bin'), { recursive: true })
+    mkdirSync(join(bundledInstallDir, 'node_modules', '.bin'), { recursive: true })
+    mkdirSync(bundledPkgRoot, { recursive: true })
+    writeFileSync(legacyDsh, '#!/bin/sh\necho old\n', 'utf8')
+    writeFileSync(bundledDsh, '#!/bin/sh\necho new\n', 'utf8')
+    writeFileSync(join(bundledPkgRoot, 'package.json'), JSON.stringify({ name: '@harryzhz/workmate', version: '0.1.9' }), 'utf8')
+
+    expect(
+      cliMod.locateKernelBinary(bundledPkgRoot, { homeDir: fakeHome, skipPathProbe: true }),
+    ).toBe(bundledDsh)
+
+    // Falls back to ~/.local/bin/dsh only when no bundled kernel exists
+    rmSync(bundledDsh, { force: true })
+    expect(
+      cliMod.locateKernelBinary(bundledPkgRoot, { homeDir: fakeHome, skipPathProbe: true }),
+    ).toBe(legacyDsh)
+
+    expect(cliMod.resolveDefaultReleaseSpec(bundledPkgRoot, {})).toBe(
+      'https://github.com/harryzhz/workmate/releases/download/v0.1.9/harryzhz-workmate-0.1.9.tgz',
+    )
+    expect(
+      cliMod.resolveDefaultReleaseSpec(bundledPkgRoot, { GITHUB_PROXY: 'https://mirror.example.com/' }),
+    ).toBe(
+      'https://mirror.example.com/https://github.com/harryzhz/workmate/releases/download/v0.1.9/harryzhz-workmate-0.1.9.tgz',
+    )
+
+    expect(cliMod.evaluateNodeVersionCompatibility('20.19.0')).toEqual({
+      supported: false,
+      recommended: false,
+      version: '20.19.0',
+    })
+    expect(cliMod.evaluateNodeVersionCompatibility('24.21.0')).toEqual({
+      supported: true,
+      recommended: false,
+      version: '24.21.0',
+    })
+    expect(cliMod.evaluateNodeVersionCompatibility('24.22.3')).toEqual({
+      supported: true,
+      recommended: true,
+      version: '24.22.3',
+    })
+    expect(cliMod.evaluateNodeVersionCompatibility('26.13.1')).toEqual({
+      supported: true,
+      recommended: true,
+      version: '26.13.1',
+    })
   })
 })

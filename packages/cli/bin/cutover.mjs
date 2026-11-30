@@ -54,8 +54,35 @@ function escapeXml(value) {
     .replaceAll("'", '&apos;')
 }
 
+function unescapeXml(value) {
+  return String(value)
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&')
+}
+
+const MANAGED_LAUNCHAGENT_ENV_KEYS = new Set([
+  'WORKMATE_HOME',
+  'DSH_HOME',
+  'HOME',
+  'LANG',
+  'PATH',
+  'WORKMATE_ENDPOINT_FILE',
+  'LARK_BRIDGE_ENDPOINT_FILE',
+])
+
+function resolveSourceDataDir(sourceHome) {
+  const larkDir = join(sourceHome, 'lark-bridge')
+  if (existsSync(larkDir)) return larkDir
+  const workmateDir = join(sourceHome, 'workmate')
+  if (existsSync(workmateDir)) return workmateDir
+  return larkDir
+}
+
 /**
- * Parse key fields from a macOS LaunchAgent plist XML (`Label`, `DSH_HOME`, `--host`, `--port`).
+ * Parse key fields from a macOS LaunchAgent plist XML (`Label`, `DSH_HOME`, `--host`, `--port`, `EnvironmentVariables`).
  */
 export function parseDshLaunchAgentPlist(xml) {
   const labelMatch = xml.match(/<key>Label<\/key>\s*<string>([^<]+)<\/string>/)
@@ -63,7 +90,7 @@ export function parseDshLaunchAgentPlist(xml) {
   const workmateHomeMatch = xml.match(/<key>WORKMATE_HOME<\/key>\s*<string>([^<]+)<\/string>/)
   const progArgsMatch = xml.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)
   const args = progArgsMatch
-    ? [...progArgsMatch[1].matchAll(/<string>([^<]+)<\/string>/g)].map((m) => m[1])
+    ? [...progArgsMatch[1].matchAll(/<string>([^<]+)<\/string>/g)].map((m) => unescapeXml(m[1]))
     : []
   let host
   let port
@@ -71,13 +98,24 @@ export function parseDshLaunchAgentPlist(xml) {
     if (args[i] === '--host' && args[i + 1]) host = args[++i]
     else if (args[i] === '--port' && args[i + 1]) port = Number(args[++i])
   }
+  const envDictMatch = xml.match(/<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/)
+  const envVars = {}
+  if (envDictMatch) {
+    for (const pair of envDictMatch[1].matchAll(/<key>([^<]+)<\/key>\s*<string>([^<]*)<\/string>/g)) {
+      const key = unescapeXml(pair[1]).trim()
+      if (key) envVars[key] = unescapeXml(pair[2])
+    }
+  }
   const pathMatch = xml.match(/<key>PATH<\/key>\s*<string>([^<]+)<\/string>/)
   return {
-    label: labelMatch?.[1]?.trim(),
-    dshHome: dshHomeMatch?.[1]?.trim() || workmateHomeMatch?.[1]?.trim(),
+    label: labelMatch?.[1] ? unescapeXml(labelMatch[1]).trim() : undefined,
+    dshHome:
+      (dshHomeMatch?.[1] ? unescapeXml(dshHomeMatch[1]).trim() : undefined) ||
+      (workmateHomeMatch?.[1] ? unescapeXml(workmateHomeMatch[1]).trim() : undefined),
     host,
     port: Number.isFinite(port) && port > 0 ? port : undefined,
-    envPath: pathMatch?.[1]?.trim(),
+    envPath: envVars.PATH?.trim() || (pathMatch?.[1] ? unescapeXml(pathMatch[1]).trim() : undefined),
+    envVars,
     args,
   }
 }
@@ -140,15 +178,17 @@ export function renderWorkmateLaunchAgentPlist(options) {
     host,
     port,
     basePathEnv,
+    extraEnvVars,
+    nodeBinDir: explicitNodeBinDir,
   } = options
 
   const workmateBinDir = join(workmateHome, 'workmate', 'bin')
   const localBin = join(homedir(), '.local', 'bin')
-  const nodeBinDir = dirname(process.execPath)
+  const nodeBinDir = explicitNodeBinDir || dirname(process.execPath)
   const fallbackPath = [
     workmateBinDir,
-    localBin,
     nodeBinDir,
+    localBin,
     '/opt/homebrew/bin',
     '/usr/local/bin',
     '/usr/bin',
@@ -161,7 +201,19 @@ export function renderWorkmateLaunchAgentPlist(options) {
         .filter((part) => part && !part.endsWith('/lark-bridge/bin'))
         .join(':')
     : fallbackPath
-  const combinedPath = [...new Set([workmateBinDir, localBin, nodeBinDir, ...filteredBasePath.split(':')].filter(Boolean))].join(':')
+  // Keep `nodeBinDir` ahead of `~/.local/bin` so `#!/usr/bin/env node` resolves the verified Node runtime.
+  const combinedPath = [
+    ...new Set([workmateBinDir, nodeBinDir, localBin, ...filteredBasePath.split(':')].filter(Boolean)),
+  ].join(':')
+
+  const preservedEnvLines = []
+  if (extraEnvVars && typeof extraEnvVars === 'object') {
+    for (const [key, value] of Object.entries(extraEnvVars)) {
+      if (!key || MANAGED_LAUNCHAGENT_ENV_KEYS.has(key) || typeof value !== 'string') continue
+      preservedEnvLines.push(`    <key>${escapeXml(key)}</key>`)
+      preservedEnvLines.push(`    <string>${escapeXml(value)}</string>`)
+    }
+  }
 
   const logsDir = join(workmateHome, 'logs')
   const stdoutLog = join(logsDir, 'workmate.stdout.log')
@@ -195,7 +247,7 @@ export function renderWorkmateLaunchAgentPlist(options) {
     <key>LANG</key>
     <string>en_US.UTF-8</string>
     <key>PATH</key>
-    <string>${escapeXml(combinedPath)}</string>
+    <string>${escapeXml(combinedPath)}</string>${preservedEnvLines.length > 0 ? `\n${preservedEnvLines.join('\n')}` : ''}
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -211,7 +263,7 @@ export function renderWorkmateLaunchAgentPlist(options) {
 }
 
 async function drainLegacyService(sourceHome, timeoutMs, log) {
-  const dataDir = join(sourceHome, 'lark-bridge')
+  const dataDir = resolveSourceDataDir(sourceHome)
   const epFile = join(dataDir, 'cli-endpoint.json')
   const opFile = join(dataDir, 'operator-token')
   if (!existsSync(epFile) || !existsSync(opFile)) {
@@ -231,6 +283,7 @@ async function drainLegacyService(sourceHome, timeoutMs, log) {
   const headers = {
     'content-type': 'application/json',
     'x-lark-bridge-operator': opToken,
+    'x-workmate-operator': opToken,
   }
   try {
     const drainRes = await fetch(`${ep.apiBaseUrl}/lifecycle/drain`, {
@@ -293,7 +346,7 @@ async function waitForPidExit(pid, timeoutMs) {
 }
 
 async function stopLegacyProcess(sourceHome, legacyAgent, log) {
-  const oldPid = readLockPid(join(sourceHome, 'lark-bridge'))
+  const oldPid = readLockPid(resolveSourceDataDir(sourceHome))
   if (process.platform === 'darwin' && legacyAgent?.plistPath) {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 501
     log(`正在卸载旧 LaunchAgent: ${legacyAgent.label}`)
@@ -336,7 +389,7 @@ function getNewEndpoint(targetHome) {
 }
 
 async function probeLegacyServiceBaseline(sourceHome) {
-  const dataDir = join(sourceHome, 'lark-bridge')
+  const dataDir = resolveSourceDataDir(sourceHome)
   const epFile = join(dataDir, 'cli-endpoint.json')
   if (!existsSync(epFile)) return {}
   let ep
@@ -660,6 +713,7 @@ export async function runWorkmateCutover(options) {
       host: resolvedHost,
       port: resolvedPort,
       basePathEnv: legacyAgent?.envPath,
+      extraEnvVars: legacyAgent?.envVars,
     })
     writeFileSync(newPlistPath, plistXml, 'utf8')
     spawnSync('launchctl', ['bootout', `gui/${uid}/${resolvedNewLabel}`], { stdio: 'ignore' })
