@@ -237,10 +237,10 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       { name: 'conversation.hero.brand.mark' },
       { name: 'sidebar.brand.mark' },
       { name: 'sidebar.brand.name' },
-      { name: 'main', key: 'workmate-cockpit' },
-      { name: 'sidebar.panellist', id: 'workmate-cockpit', order: -30, label: '驾驶舱' },
       { name: 'main', key: 'workmate-workbench' },
-      { name: 'sidebar.panellist', id: 'workmate-workbench', order: -20, label: '控制台' },
+      { name: 'sidebar.panellist', id: 'workmate-workbench', order: -30, label: '控制台' },
+      { name: 'main', key: 'workmate-cockpit' },
+      { name: 'sidebar.panellist', id: 'workmate-cockpit', order: -20, label: '观测枢' },
       { name: 'main', key: 'schedules', priority: -1 },
       { name: 'sidebar.panellist', id: 'schedules', order: 10, priority: -1, label: '自动化' },
       { name: 'main', key: 'workmate-memory' },
@@ -322,8 +322,8 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     })
     await flushMicrotasks()
 
-    // Fresh open without deep-link defaults to top-level Cockpit panel
-    expect(selectPanel).toHaveBeenCalledWith('workmate-cockpit')
+    // Fresh open without deep-link defaults to top-level Console panel
+    expect(selectPanel).toHaveBeenCalledWith('workmate-workbench')
 
     const bots = await bridgeApi.bots()
     expect(bots).toEqual([{ id: 'late-bot' }])
@@ -512,6 +512,42 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window
       else (globalThis as Record<string, unknown>).window = prevWin
     }
+  })
+
+  it('restores Observatory panel on HMR reload even when only tab="cockpit" is stored and does not get overwritten by default landing', async () => {
+    const store = new Map<string, string>()
+    const win = installMockWindow('http://127.0.0.1:3980/')
+    ;(win as unknown as Record<string, unknown>).sessionStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+      removeItem: (k: string) => {
+        store.delete(k)
+      },
+    }
+    const { markPendingSelfReload } = await import('../src/components/PluginUpdateDialog.js')
+    markPendingSelfReload('op-hmr-cockpit', 'cockpit')
+
+    const ctx = new Context()
+    provideSiblingService(ctx, 'slots', {
+      inject: vi.fn((_slot: string, fn: () => unknown) => fn()),
+      register: vi.fn((def, component) => ({ def, component })),
+    })
+    const selectPanel = vi.fn()
+    provideSiblingService(ctx, 'layout', {
+      selectPanel,
+      hasMainPanel: () => true,
+    })
+
+    const fiber = ctx.plugin(clientPlugin as never)
+    await flushMicrotasks()
+
+    expect(selectPanel).toHaveBeenCalledWith('workmate-cockpit')
+    expect(selectPanel).not.toHaveBeenCalledWith('workmate-workbench')
+
+    await fiber.dispose()
+    await ctx.fiber.dispose()
   })
 
   it('renames schedule.manager locale panel and title entries to 自动化 / Automation', async () => {

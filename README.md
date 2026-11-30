@@ -20,7 +20,7 @@
   </p>
 </div>
 
-> **WorkMate** 将 **Claude Code、Codex、Antigravity、TRAE CLI** 等本地 Coding Agent 统一组织为常驻团队的**数字伙伴**，提供**驾驶舱、控制台、记忆库**三大独立一级视图，并通过渠道适配器（首发飞书官方 WebSocket 长连接，零公网暴露）自然融入团队日常协作。
+> **WorkMate** 将 **Claude Code、Codex、Antigravity、TRAE CLI** 等本地 Coding Agent 统一组织为常驻团队的**数字伙伴**，提供**控制台、观测枢、自动化、记忆库**独立一级视图，并通过渠道适配器（首发飞书官方 WebSocket 长连接，零公网暴露）自然融入团队日常协作。
 >
 > 底层会话、插件与工作区内核基于 MIT 开源的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 构建（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)），MIT 协议开源。
 
@@ -38,8 +38,8 @@
    独立 **「记忆库」** 一级视图，不依赖单一 Agent 的私有文件，所有运行时共享同一座可视化记忆库（**关系图谱 / 三栏列表 / 双时态演进**），按全局 / 工作区 / 协作空间三级隔离防串味。每晚 **Auto-Dream** 自动低优先级复盘增量对话、对照最新代码验真并纠偏过时规则。
 5. **说到做到的主动提醒、委派跟进与隔离修补**
    静默识别群内 `A @ B` 的明确指派与承诺，到期先核查群历史 / MR / CI 真实状态——**已闭环静默归档，未闭环才精准 `@负责人 cc 发起人`**，夜间免打扰自动顺延至白天。开启主动代码优化后，可在 `.worktrees/` 隔离分支改代码、跑单测并提审 PR/MR，绝不污染主工作分支。
-6. **生产级驾驶舱可观测 + 免重启无损热更新**
-   独立 **「驾驶舱（概览 / 洞察 / 监控）」** 作为默认首屏，一屏掌握数字伙伴在线状态、24 小时消息吞吐、Token 结构与缓存命中率、分流减负漏斗、P50/P95 延迟与健康度；支持从 GitHub Release **一键原地免重启无损热更新**，不打断在途长任务。
+6. **生产级观测枢遥测 + 免重启无损热更新**
+   独立 **「观测枢（概览 / 洞察 / 监控）」** 一级视图，一屏掌握数字伙伴在线状态、24 小时消息吞吐、Token 结构与缓存命中率、分流减负漏斗、P50/P95 延迟与健康度；支持从 GitHub Release **一键原地免重启无损热更新**，不打断在途长任务。
 
 ---
 
@@ -52,7 +52,7 @@
   <p>
     ▶️ <a href="https://github.com/harryzhz/workmate/releases/download/media/workmate-demo.mp4"><strong>点击观看完整产品实景演示视频（1080p · 2 分 33 秒）</strong></a>
   </p>
-  <p><sub>涵盖：驾驶舱全景 · 扫码一键建数字伙伴 · 群内 <code>@</code> 排障与 WorkMate 接管 · 告警群免 <code>@</code> 主动值守 · 定时巡检图文卡片 · <code>A @ B</code> 委派跟进与夜间盘点 · 长期记忆关系图谱 · 洞察与监控</sub></p>
+  <p><sub>涵盖：观测枢全景 · 扫码一键建数字伙伴 · 群内 <code>@</code> 排障与 WorkMate 接管 · 告警群免 <code>@</code> 主动值守 · 定时巡检图文卡片 · <code>A @ B</code> 委派跟进与夜间盘点 · 长期记忆关系图谱 · 洞察与监控</sub></p>
 </div>
 
 <table>
@@ -72,8 +72,8 @@
       <p align="center"><sub><strong>记忆库 · 关系图谱</strong>：跨引擎团队记忆成网，支持演进生长回放与三栏精读</sub></p>
     </td>
     <td width="50%">
-      <img src="./docs/assets/cockpit-overview.png" alt="驾驶舱概览" />
-      <p align="center"><sub><strong>驾驶舱 · 概览 / 洞察 / 监控</strong>：一屏掌握吞吐、Token 缓存、分流减负与 SLA</sub></p>
+      <img src="./docs/assets/cockpit-overview.png" alt="观测枢概览" />
+      <p align="center"><sub><strong>观测枢 · 概览 / 洞察 / 监控</strong>：一屏掌握吞吐、Token 缓存、分流减负与 SLA</sub></p>
     </td>
   </tr>
 </table>
@@ -142,7 +142,7 @@ workmate migrate --from ~/.dsh
 
 #### 日常升级（免重启无损热更新）
 
-- 点击 **驾驶舱** 右上角版本按钮即可原地无损热更新，或运行：
+- 点击 **观测枢** 右上角版本按钮即可原地无损热更新，或运行：
   ```bash
   workmate plugin update --detached
   ```

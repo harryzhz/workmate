@@ -20,7 +20,7 @@
   </p>
 </div>
 
-> **WorkMate** turns local coding agents (**Claude Code, Codex, Antigravity, TRAE CLI**) into 24/7 embedded **digital partners** for your team, unified under three dedicated top-level views (**Cockpit, Console, Memory**) and connected to team chat via zero-public-server channel adapters (starting with official Feishu/Lark WebSocket long connections).
+> **WorkMate** turns local coding agents (**Claude Code, Codex, Antigravity, TRAE CLI**) into 24/7 embedded **digital partners** for your team, unified under dedicated top-level views (**Console, Observatory, Automation, Memory**) and connected to team chat via zero-public-server channel adapters (starting with official Feishu/Lark WebSocket long connections).
 >
 > Built on the MIT-licensed [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) session and workspace kernel (see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)). Open-sourced under **MIT**.
 
@@ -38,8 +38,8 @@
    Dedicated top-level **Memory** view shared across every runtime via SQLite + FTS5 hybrid search and an interactive **Knowledge Graph**, isolated across global / workspace / chat scopes. Every night, **Auto-Dream** reviews new conversations, verifies memories against the latest codebase, and supersedes stale rules.
 5. **Proactive Delegation Follow-Ups & Isolated `.worktrees/` Fixes**
    Quietly tracks peer `A @ B` commitments and checks actual chat/MR/CI state when due — **archives silently if already done, nudges `@owner cc initiator` only if still open**, respecting quiet hours. Optional isolated Git worktree fixes let the partner patch code, run tests, and open PRs without touching your main branch.
-6. **Observability Cockpit & Zero-Restart Lossless Updates**
-   Dedicated **Cockpit (Overview / Insights / Monitor)** landing view tracks partner availability, throughput, token & cache economics, triage savings, P50/P95 latency, and storage health. Supports one-click **zero-restart lossless updates** from GitHub Releases without dropping active turns.
+6. **Observatory Telemetry & Zero-Restart Lossless Updates**
+   Dedicated **Observatory (Overview / Insights / Monitor)** view tracks partner availability, throughput, token & cache economics, triage savings, P50/P95 latency, and storage health. Supports one-click **zero-restart lossless updates** from GitHub Releases without dropping active turns.
 
 ---
 
@@ -52,7 +52,7 @@
   <p>
     ▶️ <a href="https://github.com/harryzhz/workmate/releases/download/media/workmate-demo.mp4"><strong>Watch Full Product Demo Video (1080p · 2m 33s)</strong></a>
   </p>
-  <p><sub>Covers: Cockpit overview · QR one-click partner setup · <code>@mention</code> repo debugging & WorkMate handoff · Zero-mention alert triage · Scheduled patrol cards · <code>A @ B</code> delegation & Auto-Dream audits · Memory Knowledge Graph · Insights & Monitor</sub></p>
+  <p><sub>Covers: Observatory overview · QR one-click partner setup · <code>@mention</code> repo debugging & WorkMate handoff · Zero-mention alert triage · Scheduled patrol cards · <code>A @ B</code> delegation & Auto-Dream audits · Memory Knowledge Graph · Insights & Monitor</sub></p>
 </div>
 
 <table>
@@ -72,8 +72,8 @@
       <p align="center"><sub><strong>Memory · Knowledge Graph</strong>: Cross-engine team memory network with evolution playback</sub></p>
     </td>
     <td width="50%">
-      <img src="./docs/assets/cockpit-overview.png" alt="Observability Cockpit" />
-      <p align="center"><sub><strong>Cockpit · Overview / Insights / Monitor</strong>: Throughput, token cache, triage savings & SLA</sub></p>
+      <img src="./docs/assets/cockpit-overview.png" alt="Observatory Overview" />
+      <p align="center"><sub><strong>Observatory · Overview / Insights / Monitor</strong>: Throughput, token cache, triage savings & SLA</sub></p>
     </td>
   </tr>
 </table>
@@ -124,7 +124,7 @@ workmate migrate --from ~/.dsh
 
 #### Zero-Restart Lossless Updates
 
-- Click the version button in the top-right corner of the **Cockpit**, or run:
+- Click the version button in the top-right corner of the **Observatory**, or run:
   ```bash
   workmate plugin update --detached
   ```

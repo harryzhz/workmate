@@ -1,4 +1,4 @@
-export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("驾驶舱") — precision telemetry visual language using DSH tokens */
+export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — precision telemetry visual language using DSH tokens */
 .fb-obs-root {
   display: flex;
   flex-direction: column;

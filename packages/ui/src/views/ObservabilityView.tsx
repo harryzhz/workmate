@@ -1494,7 +1494,7 @@ export function ObservabilityView({
       <div className="fb-obs-bar">
         <div className="fb-obs-bar-left">
           <CountSegmentedSwitch
-            label="驾驶舱面板切换"
+            label="观测枢面板切换"
             value={pane}
             options={[
               { value: 'overview' as const, label: '概览' },
@@ -1604,7 +1604,7 @@ export function ObservabilityView({
       )}
 
       {pane !== 'overview' && error && (
-        <div className="fb-card fb-empty">驾驶舱数据加载失败：{error}</div>
+        <div className="fb-card fb-empty">观测枢数据加载失败：{error}</div>
       )}
 
       {pane !== 'overview' && !error && loading && !payload && (
