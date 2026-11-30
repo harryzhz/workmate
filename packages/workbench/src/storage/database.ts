@@ -184,7 +184,7 @@ export function assertNodeSqliteSupported(): void {
   if (typeof DatabaseSync !== 'function') {
     throw new Error(
       `node:sqlite (DatabaseSync) is unavailable on Node ${process.version}. ` +
-        'WorkMate requires Node.js >= 22.13.0 or Electron with built-in node:sqlite.',
+        'WorkMate requires Node.js >= 22.13.0 (recommended ^24.22.3 || >=26.13.1) or Electron with built-in node:sqlite.',
     )
   }
 }

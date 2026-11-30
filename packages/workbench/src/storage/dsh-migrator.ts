@@ -13,8 +13,14 @@ import {
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { DB_FILENAME, tightenFileMode } from './database.js'
+import {
+  DB_FILENAME,
+  LEGACY_BRIDGE_STATE_FILENAME,
+  LEGACY_STATE_FILENAME,
+  tightenFileMode,
+} from './database.js'
 import { inspectInstanceLockFile } from './db-cli.js'
+import { migrateLegacyJsonToSqlite, parseLegacyStatePayload } from './legacy-migrator.js'
 
 export interface DshMigrationCounts {
   readonly bots: number
@@ -63,6 +69,7 @@ const SENSITIVE_FILENAMES = new Set([
 ])
 
 const LEGACY_SOURCE_DB_FILENAMES = [DB_FILENAME, 'lark-bridge.db', 'bridge.db'] as const
+const LEGACY_SOURCE_JSON_FILENAMES = [LEGACY_STATE_FILENAME, LEGACY_BRIDGE_STATE_FILENAME] as const
 
 const SKIP_EPHEMERAL_ENTRIES = new Set([
   DB_FILENAME,
@@ -98,6 +105,14 @@ function findDbInDir(dir: string): string | undefined {
   return undefined
 }
 
+function findLegacyJsonInDir(dir: string): string | undefined {
+  for (const name of LEGACY_SOURCE_JSON_FILENAMES) {
+    const p = join(dir, name)
+    if (existsSync(p)) return p
+  }
+  return undefined
+}
+
 function expandHome(raw: string): string {
   return resolve(raw.trim().replace(/^~(?=\/|$)/, homedir()))
 }
@@ -105,7 +120,8 @@ function expandHome(raw: string): string {
 function resolveSourcePaths(rawFrom?: string): {
   readonly sourceHome?: string
   readonly sourceDataDir: string
-  readonly srcDbPath: string
+  readonly srcDbPath?: string
+  readonly srcJsonPath?: string
 } {
   const candidate = rawFrom?.trim()
     ? expandHome(rawFrom)
@@ -126,9 +142,38 @@ function resolveSourcePaths(rawFrom?: string): {
     return { sourceHome: candidate, sourceDataDir: nestedWorkmate, srcDbPath: nestedWorkmateDb }
   }
 
+  // Fallback for pre-SQLite legacy JSON installations (`state.json` / `lark-bridge-state.json`).
+  const directJson = findLegacyJsonInDir(candidate)
+  if (directJson) {
+    return { sourceDataDir: candidate, srcJsonPath: directJson }
+  }
+  const nestedLarkJson = findLegacyJsonInDir(nestedLark)
+  if (nestedLarkJson) {
+    return { sourceHome: candidate, sourceDataDir: nestedLark, srcJsonPath: nestedLarkJson }
+  }
+  const nestedWorkmateJson = findLegacyJsonInDir(nestedWorkmate)
+  if (nestedWorkmateJson) {
+    return { sourceHome: candidate, sourceDataDir: nestedWorkmate, srcJsonPath: nestedWorkmateJson }
+  }
+
   throw new Error(
-    `未在源路径中找到数据库文件（已检查 ${candidate} 与 ${nestedLark}）。请使用 --from 指定正确的源目录。`,
+    `未在源路径中找到数据库或旧版 JSON 状态文件（已检查 ${candidate}、${nestedLark} 与 ${nestedWorkmate}）。请使用 --from 指定正确的源目录。`,
   )
+}
+
+function readLegacyJsonCounts(srcJsonPath: string): DshMigrationCounts {
+  const parsedRaw = JSON.parse(readFileSync(srcJsonPath, 'utf8')) as unknown
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    throw new Error(`旧版状态文件格式无效（根节点必须为 JSON 对象）：${srcJsonPath}`)
+  }
+  const parsed = parseLegacyStatePayload(parsedRaw as Record<string, unknown>)
+  return {
+    bots: parsed.bots.length,
+    groups: parsed.groups.length,
+    memories: 0,
+    reminders: parsed.reminders.length,
+    bindings: parsed.bindings.length,
+  }
 }
 
 function safeTableCount(db: DatabaseSync, table: string): number {
@@ -220,7 +265,7 @@ function snapshotSqliteDb(srcDbPath: string, destDbPath: string): void {
 const LEGACY_CLI_SUBCOMMANDS =
   'context|bots|chats|members|users|send|silence|history|message|memory|workday|reminder|worktree|schedule|db|lifecycle|plugin|doctor'
 const LEGACY_CLI_COMMAND_RE = new RegExp(
-  `(^|[\\s\`'"(;|&])(?:dsh-)?lark-bridge(?=\\s+(?:${LEGACY_CLI_SUBCOMMANDS})\\b)`,
+  `(^|[\\s\`'"(;|&])(?:(?:~|\\/)[^\\s\`'"(;|&]*\\/)?(?:dsh-)?lark-bridge(?=\\s+(?:${LEGACY_CLI_SUBCOMMANDS})\\b)`,
   'g',
 )
 const LEGACY_PLUGIN_UPDATE_TARGET_RE =
@@ -244,20 +289,34 @@ function rewriteMigratedScheduleFile(schedulePath: string): string[] {
   const rewritten: string[] = []
   let mutated = false
 
-  const visitEntry = (entry: Record<string, unknown>, fallbackId: string) => {
-    const label =
-      (typeof entry.title === 'string' && entry.title.trim()) ||
-      (typeof entry.id === 'string' && entry.id.trim()) ||
-      fallbackId
-    let entryChanged = false
+  const rewriteTextFields = (target: Record<string, unknown>): boolean => {
+    let changed = false
     for (const key of ['prompt', 'message', 'instruction', 'command']) {
-      if (typeof entry[key] === 'string') {
-        const res = rewriteLegacyCommandString(entry[key] as string)
+      if (typeof target[key] === 'string') {
+        const res = rewriteLegacyCommandString(target[key] as string)
         if (res.changed) {
-          entry[key] = res.next
-          entryChanged = true
+          target[key] = res.next
+          changed = true
         }
       }
+    }
+    return changed
+  }
+
+  const visitEntry = (entry: Record<string, unknown>, fallbackId: string) => {
+    const nestedRecord =
+      entry.record && typeof entry.record === 'object' && !Array.isArray(entry.record)
+        ? (entry.record as Record<string, unknown>)
+        : undefined
+    const label =
+      (typeof nestedRecord?.title === 'string' && nestedRecord.title.trim()) ||
+      (typeof entry.title === 'string' && entry.title.trim()) ||
+      (typeof nestedRecord?.id === 'string' && nestedRecord.id.trim()) ||
+      (typeof entry.id === 'string' && entry.id.trim()) ||
+      fallbackId
+    let entryChanged = rewriteTextFields(entry)
+    if (nestedRecord && rewriteTextFields(nestedRecord)) {
+      entryChanged = true
     }
     if (entryChanged) {
       mutated = true
@@ -265,34 +324,37 @@ function rewriteMigratedScheduleFile(schedulePath: string): string[] {
     }
   }
 
-  if (Array.isArray(raw)) {
-    for (let i = 0; i < raw.length; i += 1) {
-      const item = raw[i]
-      if (item && typeof item === 'object' && !Array.isArray(item)) {
-        visitEntry(item as Record<string, unknown>, `schedule-${i}`)
+  const visitCollection = (collection: unknown, prefix = 'schedule') => {
+    if (Array.isArray(collection)) {
+      for (let i = 0; i < collection.length; i += 1) {
+        const item = collection[i]
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          visitEntry(item as Record<string, unknown>, `${prefix}-${i}`)
+        }
+      }
+    } else if (collection && typeof collection === 'object') {
+      for (const [id, item] of Object.entries(collection as Record<string, unknown>)) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          visitEntry(item as Record<string, unknown>, id)
+        }
       }
     }
+  }
+
+  if (Array.isArray(raw)) {
+    visitCollection(raw)
   } else if (raw && typeof raw === 'object') {
     const rec = raw as Record<string, unknown>
-    if (Array.isArray(rec.schedules)) {
-      for (let i = 0; i < rec.schedules.length; i += 1) {
-        const item = rec.schedules[i]
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          visitEntry(item as Record<string, unknown>, `schedule-${i}`)
-        }
-      }
+    const tables =
+      rec.tables && typeof rec.tables === 'object' && !Array.isArray(rec.tables)
+        ? (rec.tables as Record<string, unknown>)
+        : undefined
+    if (tables && tables.tasks && typeof tables.tasks === 'object') {
+      visitCollection(tables.tasks)
     } else if (rec.schedules && typeof rec.schedules === 'object') {
-      for (const [id, item] of Object.entries(rec.schedules as Record<string, unknown>)) {
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          visitEntry(item as Record<string, unknown>, id)
-        }
-      }
+      visitCollection(rec.schedules)
     } else {
-      for (const [id, item] of Object.entries(rec)) {
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          visitEntry(item as Record<string, unknown>, id)
-        }
-      }
+      visitCollection(rec)
     }
   }
 
@@ -303,7 +365,7 @@ function rewriteMigratedScheduleFile(schedulePath: string): string[] {
 }
 
 export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrationReport {
-  const { sourceHome, sourceDataDir, srcDbPath } = resolveSourcePaths(options.from)
+  const { sourceHome, sourceDataDir, srcDbPath, srcJsonPath } = resolveSourcePaths(options.from)
   const targetHome = options.to?.trim()
     ? expandHome(options.to)
     : expandHome(process.env.WORKMATE_HOME?.trim() || join(homedir(), '.workmate'))
@@ -333,14 +395,19 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
     }
   }
 
-  const counts = readDbCounts(srcDbPath)
+  const counts = srcDbPath ? readDbCounts(srcDbPath) : readLegacyJsonCounts(srcJsonPath!)
   const copiedItems: string[] = [DB_FILENAME]
   const skippedItems: string[] = []
 
+  const skipJsonSourceNames = srcJsonPath ? new Set<string>(LEGACY_SOURCE_JSON_FILENAMES) : undefined
   const companionEntries = readdirSync(sourceDataDir).sort()
   const plannedCompanions: string[] = []
   for (const entry of companionEntries) {
-    if (SKIP_EPHEMERAL_ENTRIES.has(entry) || entry.includes('.migrated.')) {
+    if (
+      SKIP_EPHEMERAL_ENTRIES.has(entry) ||
+      entry.includes('.migrated.') ||
+      skipJsonSourceNames?.has(entry)
+    ) {
       if (entry !== DB_FILENAME) skippedItems.push(entry)
       continue
     }
@@ -440,8 +507,19 @@ export function migrateFromDshHome(options: DshMigrationOptions = {}): DshMigrat
   // Remove any stale endpoint/lock artifacts from previous runs before writing new data.
   rmSync(join(targetDataDir, 'cli-endpoint.json'), { force: true })
 
-  // 1. Snapshot SQLite database atomically (strictly non-destructive to source)
-  snapshotSqliteDb(srcDbPath, destDbPath)
+  // 1. Snapshot SQLite database atomically (or convert pre-SQLite legacy JSON into target DB, strictly non-destructive to source)
+  if (srcDbPath) {
+    snapshotSqliteDb(srcDbPath, destDbPath)
+  } else if (srcJsonPath) {
+    const jsonReport = migrateLegacyJsonToSqlite(targetDataDir, {
+      legacyPath: srcJsonPath,
+      archiveLegacy: false,
+      force: true,
+    })
+    if (!jsonReport?.ok || !existsSync(destDbPath)) {
+      throw new Error(`旧版 JSON 状态文件转换为 SQLite 失败：${srcJsonPath}`)
+    }
+  }
 
   let rewrittenSchedules: string[] = []
   try {

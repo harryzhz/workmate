@@ -155,16 +155,26 @@ function locatePackageRoot() {
   throw new Error(`无法定位 ${WORKMATE_PACKAGE_NAME} 安装目录`)
 }
 
-function locateKernelBinary(packageRoot) {
-  const localCandidates = [
-    join(homedir(), '.local', 'bin', 'dsh'),
-    resolve(packageRoot, '../../.bin/dsh'), // ~/.local/share/workmate/node_modules/@harryzhz/workmate -> ../../.bin/dsh
-    join(homedir(), '.local', 'share', 'workmate', 'node_modules', '.bin', 'dsh'),
-    join(packageRoot, 'packages/cli/node_modules/.bin/dsh'),
-    join(packageRoot, 'node_modules/.bin/dsh'),
+export function resolveKernelBinaryCandidates(packageRoot, homeDir = homedir()) {
+  const binName = process.platform === 'win32' ? 'dsh.cmd' : 'dsh'
+  return [
+    // Prefer the kernel installed alongside WorkMate over any legacy global `~/.local/bin/dsh`.
+    resolve(packageRoot, '../../.bin', binName), // ~/.local/share/workmate/node_modules/@harryzhz/workmate -> ../../.bin/dsh
+    join(homeDir, '.local', 'share', 'workmate', 'node_modules', '.bin', binName),
+    join(packageRoot, 'packages/cli/node_modules/.bin', binName),
+    join(packageRoot, 'node_modules/.bin', binName),
+    join(homeDir, '.local', 'bin', binName),
   ]
+}
+
+export function locateKernelBinary(packageRoot, options = {}) {
+  const homeDir = options.homeDir ?? homedir()
+  const localCandidates = resolveKernelBinaryCandidates(packageRoot, homeDir)
   for (const bin of localCandidates) {
     if (existsSync(bin)) return bin
+  }
+  if (options.skipPathProbe) {
+    throw new Error('未找到 WorkMate 运行内核（@deepseek-ai/dsh）。请先执行 pnpm install 或运行安装脚本。')
   }
   const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['dsh'], {
     encoding: 'utf8',
@@ -174,6 +184,37 @@ function locateKernelBinary(packageRoot) {
     if (found && existsSync(found)) return found
   }
   throw new Error('未找到 WorkMate 运行内核（@deepseek-ai/dsh）。请先执行 pnpm install 或运行安装脚本。')
+}
+
+export function evaluateNodeVersionCompatibility(nodeVersion = process.versions.node) {
+  const clean = String(nodeVersion || '').trim().replace(/^v/, '')
+  const [rawMajor, rawMinor, rawPatch] = clean.split('.')
+  const major = Number(rawMajor)
+  const minor = Number(rawMinor)
+  const patch = Number(String(rawPatch || '0').replace(/[^0-9].*$/, '')) || 0
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) {
+    return { supported: true, recommended: true, version: clean }
+  }
+  const hasSqlite = major > 22 || (major === 22 && minor >= 13)
+  const recommended =
+    (major === 24 && (minor > 22 || (minor === 22 && patch >= 3))) ||
+    (major === 26 && (minor > 13 || (minor === 13 && patch >= 1))) ||
+    major > 26
+  return { supported: hasSqlite, recommended, version: clean }
+}
+
+function assertOrWarnNodeCompatibility() {
+  const check = evaluateNodeVersionCompatibility(process.versions.node)
+  if (!check.supported) {
+    throw new Error(
+      `当前 Node.js 版本 v${check.version} 过低（缺少内置 node:sqlite）。请升级至 Node.js >= 24.22.3（推荐）或 >= 26.13.1。`,
+    )
+  }
+  if (!check.recommended) {
+    console.warn(
+      `[workmate] 提示：当前 Node.js 版本为 v${check.version}，最新内核（@deepseek-ai/dsh 0.2.3-alpha.3）推荐 Node.js >= 24.22.3（24.x）或 >= 26.13.1。`,
+    )
+  }
 }
 
 function isRemoteReleaseSpec(spec) {
@@ -186,17 +227,24 @@ function isPackagedInstallRoot(packageRoot) {
   return /[\\/]node_modules[\\/]@harryzhz[\\/]workmate$/i.test(packageRoot)
 }
 
-function resolveDefaultReleaseSpec(packageRoot) {
+function applyGithubProxy(url, env = process.env) {
+  const proxy = env?.GITHUB_PROXY?.trim().replace(/\/+$/, '')
+  if (!proxy) return url
+  return `${proxy}/${url}`
+}
+
+export function resolveDefaultReleaseSpec(packageRoot, env = process.env) {
+  let baseUrl = 'https://github.com/harryzhz/workmate/releases/latest/download/workmate.tgz'
   try {
     const pkg = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'))
     const version = typeof pkg?.version === 'string' ? pkg.version.trim() : ''
     if (version && /^\d+\.\d+\.\d+/.test(version)) {
-      return `https://github.com/harryzhz/workmate/releases/download/v${version}/harryzhz-workmate-${version}.tgz`
+      baseUrl = `https://github.com/harryzhz/workmate/releases/download/v${version}/harryzhz-workmate-${version}.tgz`
     }
   } catch {
     // Ignore version read error.
   }
-  return 'https://github.com/harryzhz/workmate/releases/latest/download/workmate.tgz'
+  return applyGithubProxy(baseUrl, env)
 }
 
 const CANONICAL_PROFILE_PNPM_WORKSPACE = `packages:
@@ -481,6 +529,7 @@ async function runStart(args, forceDaemon = false) {
   const opts = parseServiceArgs(args)
   const daemonMode = forceDaemon || opts.daemon
   const workmateHome = resolveWorkmateHome(opts.home)
+  assertOrWarnNodeCompatibility()
   const packageRoot = locatePackageRoot()
   const kernelBin = locateKernelBinary(packageRoot)
 
@@ -875,6 +924,7 @@ async function runCutover(args) {
     else if (t === '--json') json = true
   }
 
+  assertOrWarnNodeCompatibility()
   const packageRoot = locatePackageRoot()
   const kernelBin = locateKernelBinary(packageRoot)
   const result = await runWorkmateCutover({
@@ -971,7 +1021,18 @@ async function main() {
   await runWorkmateHelperCli(argv)
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err))
-  process.exit(1)
-})
+function isDirectCliInvocation() {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  }
+}
+
+if (isDirectCliInvocation()) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err))
+    process.exit(1)
+  })
+}
