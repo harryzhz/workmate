@@ -1074,7 +1074,18 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   const endpoint = loadEndpointConfig()
   const explicitFlagSessionId = flags.session ? String(flags.session).trim() : ''
   const envDshSessionId = String(process.env.DSH_SESSION_ID || '').trim()
-  const envExternalSessionId = String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim()
+  const ambientEnvKeys =
+    Array.isArray(endpoint.ambientSessionEnvKeys) && endpoint.ambientSessionEnvKeys.length > 0
+      ? endpoint.ambientSessionEnvKeys.filter((k) => typeof k === 'string' && k.trim().length > 0)
+      : ['ANTIGRAVITY_CONVERSATION_ID', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID']
+  let envExternalSessionId = ''
+  for (const key of ambientEnvKeys) {
+    const candidate = String(process.env[key] || '').trim()
+    if (candidate) {
+      envExternalSessionId = candidate
+      break
+    }
+  }
   const sessionId =
     explicitFlagSessionId ||
     envDshSessionId ||
@@ -1092,7 +1103,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   const inAgentSession = Boolean(
     process.env.DSH_SESSION_ID ||
       process.env.DSH_IN_AGENT_SESSION ||
-      process.env.ANTIGRAVITY_CONVERSATION_ID,
+      envExternalSessionId,
   )
 
   if (cmd === 'lifecycle') {

@@ -179,7 +179,7 @@ export function TierRoutingFields({
       runtimes.find((r) => r.id === defaultAgentPreset && !r.broken) ??
       runtimes.find((r) => !r.broken) ??
       runtimes[0]
-    const rtId = fallbackRt?.id ?? 'agy'
+    const rtId = fallbackRt?.id ?? (defaultAgentPreset?.trim() || 'standard')
     const profId =
       rtId === defaultAgentPreset && defaultProfileId ? defaultProfileId : ''
     const effModels = buildEffectiveModelsForProfile(

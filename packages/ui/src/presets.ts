@@ -249,6 +249,59 @@ export function cloneTierRouting(raw?: Partial<TierRoutingConfig>): TierRoutingC
   }
 }
 
+const FALLBACK_NEW_BOT_PREFERENCES: Readonly<
+  Record<string, { readonly priority: number; readonly defaultModel?: string; readonly reasoningEffort?: string }>
+> = {
+  agy: { priority: 1, defaultModel: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+  codex: { priority: 2, defaultModel: 'gpt-6.1-sol', reasoningEffort: 'xhigh' },
+}
+
+export function resolveRuntimeNewBotPreference(
+  rt: RuntimeOption | undefined,
+  hasAnyExplicitMetadata: boolean,
+): { readonly priority: number; readonly defaultModel?: string; readonly reasoningEffort?: string } | undefined {
+  if (!rt) return undefined
+  if (rt.preferredForNewBot) return rt.preferredForNewBot
+  return hasAnyExplicitMetadata ? undefined : FALLBACK_NEW_BOT_PREFERENCES[rt.id]
+}
+
+export function hasRecommendedTierRoutingCandidate(runtimes: readonly RuntimeOption[]): boolean {
+  const healthy = runtimes.filter((r) => !r.broken)
+  if (healthy.some((r) => Boolean(r.recommendedTierRouting))) return true
+  const hasExplicitMetadata = runtimes.some(
+    (r) => Boolean(r.recommendedTierRouting) || Boolean(r.preferredForNewBot),
+  )
+  if (hasExplicitMetadata) return false
+  return healthy.some((r) => FALLBACK_RECOMMENDED_TIER_SPECS.some((s) => s.runtimeId === r.id))
+}
+
+const FALLBACK_RECOMMENDED_TIER_SPECS: readonly {
+  readonly runtimeId: string
+  readonly tiers: Readonly<
+    Record<
+      TaskDifficultyTier,
+      { readonly weight: number; readonly model: string; readonly reasoningEffort: string }
+    >
+  >
+}[] = [
+  {
+    runtimeId: 'agy',
+    tiers: {
+      lite: { weight: 70, model: 'gemini-4-neon', reasoningEffort: 'low' },
+      standard: { weight: 70, model: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+      heavy: { weight: 70, model: 'gemini-4-carbon', reasoningEffort: 'high' },
+    },
+  },
+  {
+    runtimeId: 'codex',
+    tiers: {
+      lite: { weight: 30, model: 'gpt-6.1-sol', reasoningEffort: 'low' },
+      standard: { weight: 30, model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' },
+      heavy: { weight: 30, model: 'gpt-6-astra', reasoningEffort: 'xhigh' },
+    },
+  },
+]
+
 export function buildPresetTierRouting(
   presetKey: string,
   options: {
@@ -267,7 +320,7 @@ export function buildPresetTierRouting(
   }
 
   if (presetKey === 'single_agent') {
-    const rtId = options.defaultAgentPreset?.trim() || options.runtimes[0]?.id || 'agy'
+    const rtId = options.defaultAgentPreset?.trim() || options.runtimes[0]?.id || 'standard'
     const profileId = options.defaultProfileId?.trim() || ''
     const model = options.defaultModel?.trim() || findRuntime(rtId)?.defaultModel || ''
     return {
@@ -321,24 +374,37 @@ export function buildPresetTierRouting(
     }
   }
 
-  // Recommended 3-tier preset: Agy + Codex across lite / standard / heavy.
-  const hasAgy = options.runtimes.length === 0 || Boolean(findRuntime('agy'))
-  const hasCodex = options.runtimes.length === 0 || Boolean(findRuntime('codex'))
-  const agyProfile = resolveProfileFor('agy')
-  const codexProfile = resolveProfileFor('codex')
+  // Capability-driven recommended 3-tier preset across healthy runtimes declaring `recommendedTierRouting`.
+  const metadataRuntimes = options.runtimes
+    .filter((r) => !r.broken && r.recommendedTierRouting)
+    .sort((a, b) => (a.preferredForNewBot?.priority ?? 999) - (b.preferredForNewBot?.priority ?? 999))
 
-  const pickPair = (
-    agyTarget: TierRoutingTarget,
-    codexTarget: TierRoutingTarget,
-  ): TierRoutingTarget[] => {
-    const out: TierRoutingTarget[] = []
-    if (hasAgy) out.push(agyTarget)
-    if (hasCodex) out.push(codexTarget)
-    if (out.length === 0) {
-      out.push(agyTarget, codexTarget)
-    }
-    return out
-  }
+  const activeSpecs =
+    metadataRuntimes.length > 0
+      ? metadataRuntimes.map((rt) => ({
+          runtimeId: rt.id,
+          tiers: rt.recommendedTierRouting!,
+        }))
+      : (() => {
+          const matched = FALLBACK_RECOMMENDED_TIER_SPECS.filter(
+            (spec) => options.runtimes.length === 0 || Boolean(findRuntime(spec.runtimeId)),
+          )
+          return matched.length > 0 ? matched : FALLBACK_RECOMMENDED_TIER_SPECS
+        })()
+
+  const buildTargetsForTier = (tier: TaskDifficultyTier, idPrefix: string): TierRoutingTarget[] =>
+    activeSpecs.map((spec) => {
+      const rec = spec.tiers[tier]
+      return {
+        id: `${idPrefix}-${spec.runtimeId}`,
+        agentPreset: spec.runtimeId,
+        runtimeProfileId: resolveProfileFor(spec.runtimeId),
+        model: rec.model,
+        reasoningEffort: rec.reasoningEffort,
+        weight: rec.weight,
+        enabled: true,
+      }
+    })
 
   return {
     enabled: true,
@@ -347,72 +413,15 @@ export function buildPresetTierRouting(
     tiers: {
       lite: {
         prompt: '',
-        targets: pickPair(
-          {
-            id: 'lite-agy',
-            agentPreset: 'agy',
-            runtimeProfileId: agyProfile,
-            model: 'gemini-4-neon',
-            reasoningEffort: 'low',
-            weight: 70,
-            enabled: true,
-          },
-          {
-            id: 'lite-codex',
-            agentPreset: 'codex',
-            runtimeProfileId: codexProfile,
-            model: 'gpt-6.1-sol',
-            reasoningEffort: 'low',
-            weight: 30,
-            enabled: true,
-          },
-        ),
+        targets: buildTargetsForTier('lite', 'lite'),
       },
       standard: {
         prompt: '',
-        targets: pickPair(
-          {
-            id: 'std-agy',
-            agentPreset: 'agy',
-            runtimeProfileId: agyProfile,
-            model: 'gemini-4-neon',
-            reasoningEffort: 'xhigh',
-            weight: 70,
-            enabled: true,
-          },
-          {
-            id: 'std-codex',
-            agentPreset: 'codex',
-            runtimeProfileId: codexProfile,
-            model: 'gpt-6.1-sol',
-            reasoningEffort: 'xhigh',
-            weight: 30,
-            enabled: true,
-          },
-        ),
+        targets: buildTargetsForTier('standard', 'std'),
       },
       heavy: {
         prompt: '',
-        targets: pickPair(
-          {
-            id: 'heavy-agy',
-            agentPreset: 'agy',
-            runtimeProfileId: agyProfile,
-            model: 'gemini-4-carbon',
-            reasoningEffort: 'high',
-            weight: 70,
-            enabled: true,
-          },
-          {
-            id: 'heavy-codex',
-            agentPreset: 'codex',
-            runtimeProfileId: codexProfile,
-            model: 'gpt-6-astra',
-            reasoningEffort: 'xhigh',
-            weight: 30,
-            enabled: true,
-          },
-        ),
+        targets: buildTargetsForTier('heavy', 'heavy'),
       },
     },
   }

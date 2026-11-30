@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildPresetTierRouting } from '../src/presets.js'
+import { pickDefaultNewBotRuntime } from '../src/components/BotConfigDialog.js'
 import {
   buildEffectiveModelsForProfile,
   resolveProfileCatalogModels,
@@ -121,6 +122,58 @@ describe('Profile-specific real model resolution & tier routing presets', () => 
     expect(preset.tiers.heavy.targets).toEqual([
       expect.objectContaining({ agentPreset: 'agy', model: 'gemini-4-carbon', reasoningEffort: 'high', weight: 70 }),
       expect.objectContaining({ agentPreset: 'codex', model: 'gpt-6-astra', reasoningEffort: 'xhigh', weight: 30 }),
+    ])
+  })
+
+  it('builds tier routing & new-bot defaults dynamically from runtime capability metadata', () => {
+    const customRuntimes: RuntimeOption[] = [
+      {
+        id: 'alpha',
+        name: 'Alpha Agent',
+        description: 'Alpha',
+        kind: 'external',
+        providerId: 'alpha-cli',
+        defaultModel: 'alpha-v1',
+        supportsReasoningEffort: true,
+        preferredForNewBot: { priority: 1, defaultModel: 'alpha-pro', reasoningEffort: 'high' },
+        recommendedTierRouting: {
+          lite: { weight: 60, model: 'alpha-lite', reasoningEffort: 'low' },
+          standard: { weight: 60, model: 'alpha-pro', reasoningEffort: 'medium' },
+          heavy: { weight: 60, model: 'alpha-ultra', reasoningEffort: 'high' },
+        },
+      },
+      {
+        id: 'beta',
+        name: 'Beta Agent',
+        description: 'Beta',
+        kind: 'external',
+        providerId: 'beta-cli',
+        defaultModel: 'beta-v1',
+        supportsReasoningEffort: true,
+        preferredForNewBot: { priority: 2, defaultModel: 'beta-pro', reasoningEffort: 'xhigh' },
+        recommendedTierRouting: {
+          lite: { weight: 40, model: 'beta-lite', reasoningEffort: 'low' },
+          standard: { weight: 40, model: 'beta-pro', reasoningEffort: 'high' },
+          heavy: { weight: 40, model: 'beta-max', reasoningEffort: 'xhigh' },
+        },
+      },
+    ]
+
+    const picked = pickDefaultNewBotRuntime(customRuntimes, [])
+    expect(picked).toEqual({
+      runtime: customRuntimes[0],
+      model: 'alpha-pro',
+      reasoningEffort: 'high',
+    })
+
+    const preset = buildPresetTierRouting('recommended', {
+      runtimes: customRuntimes,
+      defaultAgentPreset: 'alpha',
+      defaultProfileId: 'team-alpha',
+    })
+    expect(preset.tiers.lite.targets).toEqual([
+      expect.objectContaining({ agentPreset: 'alpha', runtimeProfileId: 'team-alpha', model: 'alpha-lite', weight: 60 }),
+      expect.objectContaining({ agentPreset: 'beta', runtimeProfileId: '', model: 'beta-lite', weight: 40 }),
     ])
   })
 })

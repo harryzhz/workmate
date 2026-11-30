@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { Config } from '../src/index.js'
 import { buildRuntimeEnv, resolveRuntimeCommand, resolveRuntimeSpecs } from '../src/runtime/config.js'
 import { createExternalRuntimeRegistry } from '../src/runtime/registry.js'
+import { effectivePresetOfSession } from '../src/runtime/session-runtime-state.js'
 
 describe('resolveRuntimeSpecs', () => {
   it('provides codex, agy, claude-code and trae built-ins with their launch commands', () => {
@@ -102,18 +103,22 @@ describe('Config schema + registry', () => {
     const config = Config({ runtimes: [{ id: 'agy', defaultModel: 'gemini-4-carbon' }] })
     const registry = createExternalRuntimeRegistry(config.runtimes)
     expect(config.idleEvictMs).toBe(15 * 60_000)
-    expect(registry.get('agy')).toEqual({
+    expect(registry.get('agy')).toMatchObject({
       id: 'agy',
       displayName: 'Antigravity',
       description: '通过 ACP 协议接入 Antigravity CLI，支持多模型切换与工具协作，适合通用研发与调研',
       providerId: 'agy-cli',
       defaultModel: 'gemini-4-carbon',
       defaultReasoningEffort: 'high',
+      cliCommandAliases: ['agy', 'antigravity'],
+      ambientSessionEnvKeys: ['ANTIGRAVITY_CONVERSATION_ID'],
+      autoAuthMethodByEnv: { GEMINI_API_KEY: 'gemini-api-key' },
+      preferredForNewBot: { priority: 1, defaultModel: 'gemini-4-neon', reasoningEffort: 'xhigh' },
     })
     expect(resolveRuntimeSpecs(config.runtimes).find((s) => s.id === 'agy')?.args).toEqual(['acp', '--stdio'])
   })
 
-  it('lists plain summaries in registration order without driver factories', () => {
+  it('lists plain summaries with declarative capability metadata and without driver factories', () => {
     const registry = createExternalRuntimeRegistry([])
     const summaries = registry.list()
     expect(summaries.map((s) => [s.id, s.displayName, s.defaultReasoningEffort])).toEqual([
@@ -122,14 +127,27 @@ describe('Config schema + registry', () => {
       ['claude-code', 'ClaudeCode', undefined],
       ['trae', 'Trae', undefined],
     ])
-    expect(Object.keys(registry.get('claude-code') ?? {})).toEqual([
-      'id',
-      'displayName',
-      'description',
-      'providerId',
-      'defaultModel',
-    ])
+    expect(registry.get('claude-code')).toEqual({
+      id: 'claude-code',
+      displayName: 'ClaudeCode',
+      description: '通过 ACP 适配器接入 Anthropic Claude Code，擅长代码理解、重构与多步骤工程任务',
+      providerId: 'claude-code-cli',
+      defaultModel: 'default',
+      cliCommandAliases: ['claude', 'claude-code', 'claude-agent-acp'],
+      ambientSessionEnvKeys: ['CLAUDE_SESSION_ID'],
+    })
     expect(registry.get('standard')).toBeUndefined()
+  })
+
+  it('resolves effective session preset in reverse chronological order via session-runtime-state SSOT', () => {
+    expect(effectivePresetOfSession({ agentPreset: 'standard' }, [])).toBe('standard')
+    expect(
+      effectivePresetOfSession({ agentPreset: 'standard' }, [
+        { type: 'agent-preset/selected', data: { agentPreset: 'codex' } },
+        { type: 'message/user', data: {} },
+        { type: 'agent-preset/selected', data: { agentPreset: 'agy:proxy' } },
+      ]),
+    ).toBe('agy:proxy')
   })
 
   it('rejects runtimes that share a provider id', () => {

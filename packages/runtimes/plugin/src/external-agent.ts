@@ -15,21 +15,20 @@ import type { LlmAttemptId, ReasoningEffortId, UserMessage } from '@deepseek-ai/
 import { createScope, scopeTarget, type Scope } from '@deepseek-ai/dsh-scope'
 import {
   appendPluginRecord,
-  pluginRecordOf,
   type Session,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
 import type { CatalogModelEntry } from './catalog-adapter.js'
 import { ExternalAgentInbox, type CompatibleInboxProjectionState } from './inbox.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
-import { resolveRuntimeModelSelection } from './runtime/profile-resolver.js'
+import {
+  readPersistedExternalId,
+  resolveSessionRuntimeSelection,
+} from './runtime/session-runtime-state.js'
 import { ExternalStepRecorder } from './step-recorder.js'
 import {
   EXTERNAL_BINDING_RECORD_TYPE,
   EXTERNAL_LAUNCH_RECORD_TYPE,
-  type ExternalBindingRecord,
-  type ExternalDriverKind,
-  type ExternalLaunchRecord,
   type ExternalRuntimeDriver,
   type ExternalRuntimeProfile,
 } from './types.js'
@@ -56,36 +55,6 @@ export interface ExternalAgentDeps {
     profileId?: string,
   ) => Promise<readonly CatalogModelEntry[] | undefined>
   readonly onExternalBinding?: (externalId: string, sessionId: SessionId) => void
-}
-
-function readPersistedExternalId(session: Session, driver: ExternalDriverKind): string | undefined {
-  const events = session.snapshotEvents()
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const rec = pluginRecordOf(events[i]!)
-    if (rec?.type !== EXTERNAL_BINDING_RECORD_TYPE) continue
-    const data = rec.data as Partial<ExternalBindingRecord> | undefined
-    if (data?.driver === driver && typeof data.externalId === 'string' && data.externalId.length > 0) {
-      return data.externalId
-    }
-  }
-  return undefined
-}
-
-function readPersistedLaunchProfileId(session: Session, runtimeId: string): string | undefined {
-  const events = session.snapshotEvents()
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const rec = pluginRecordOf(events[i]!)
-    if (rec?.type !== EXTERNAL_LAUNCH_RECORD_TYPE) continue
-    const data = rec.data as Partial<ExternalLaunchRecord> | undefined
-    if (
-      data?.runtimeId === runtimeId &&
-      typeof data.profileId === 'string' &&
-      data.profileId.trim().length > 0
-    ) {
-      return data.profileId.trim()
-    }
-  }
-  return undefined
 }
 
 export class ExternalAgent implements Agent {
@@ -225,59 +194,6 @@ export class ExternalAgent implements Agent {
     })
   }
 
-  private resolveActiveProfile(activeRuntime: ExternalRuntimeDefinition): ExternalRuntimeProfile | undefined {
-    const baseRuntimeId = activeRuntime.parentRuntimeId ?? activeRuntime.id
-    if (activeRuntime.profileId) {
-      return this.resolveProfileFn?.(baseRuntimeId, activeRuntime.profileId) ?? activeRuntime.boundProfile
-    }
-    const persistedProfileId = readPersistedLaunchProfileId(this.session, baseRuntimeId)
-    if (!persistedProfileId) return undefined
-    return this.resolveProfileFn?.(baseRuntimeId, persistedProfileId)
-  }
-
-  /**
-   * The session's current selection applies only when it targets this runtime's
-   * provider; when unset, resolves profile-inferred defaults and the live catalog's
-   * default model before falling back to the base runtime's static default id.
-   */
-  private async resolveSelection(
-    activeRuntime: ExternalRuntimeDefinition,
-    activeProfile?: ExternalRuntimeProfile,
-  ): Promise<{ provider: string; model: string; reasoningEffort?: string }> {
-    const current = this.model.current()
-    const provider = activeRuntime.providerId
-    const matched = current?.provider === provider ? current : undefined
-    const catalog = matched?.model
-      ? undefined
-      : await this.resolveCatalogModels
-          ?.(provider, activeRuntime.parentRuntimeId ?? activeRuntime.id, activeProfile?.id)
-          .catch(() => undefined)
-    const profileDefaults = activeProfile
-      ? activeRuntime.resolveProfileDefaults?.(activeProfile) ?? {
-          ...(activeProfile.defaultModel ? { defaultModel: activeProfile.defaultModel } : {}),
-          ...(activeProfile.defaultReasoningEffort
-            ? { defaultReasoningEffort: activeProfile.defaultReasoningEffort }
-            : {}),
-        }
-      : undefined
-    return (
-      resolveRuntimeModelSelection({
-        provider,
-        runtimeDefaultModel: activeRuntime.defaultModel,
-        ...(activeRuntime.defaultReasoningEffort
-          ? { runtimeDefaultReasoningEffort: activeRuntime.defaultReasoningEffort }
-          : {}),
-        hasProfile: Boolean(activeProfile),
-        ...(profileDefaults ? { profileDefaults } : {}),
-        ...(matched ? { matched } : {}),
-        ...(catalog ? { catalog } : {}),
-      }) ?? {
-        provider,
-        model: activeRuntime.defaultModel,
-      }
-    )
-  }
-
   /**
    * Persist the effective model selection to the session log so cold resumes
    * (after host restart or driver eviction) recover the exact model/effort
@@ -326,8 +242,13 @@ export class ExternalAgent implements Agent {
     }
 
     const activeRuntime = this.runtime
-    const activeProfile = this.resolveActiveProfile(activeRuntime)
-    const selection = await this.resolveSelection(activeRuntime, activeProfile)
+    const { activeProfile, selection } = await resolveSessionRuntimeSelection({
+      session: this.session,
+      activeRuntime,
+      ...(this.resolveProfileFn ? { resolveProfile: this.resolveProfileFn } : {}),
+      currentModelSelection: this.model.current(),
+      ...(this.resolveCatalogModels ? { resolveCatalogModels: this.resolveCatalogModels } : {}),
+    })
     this.persistSelection(selection)
     const recorder = new ExternalStepRecorder({
       agentId: this.id,

@@ -948,7 +948,9 @@ export class LarkBridgeManager {
     // directly to this process without detouring through an external reverse proxy.
     const targetBase = this.liveWebOrigin || this.config.publicBaseUrl.trim()
     if (targetBase) {
-      this.cliAuth.updateBaseUrl(targetBase)
+      this.cliAuth.updateBaseUrl(targetBase, {
+        ambientSessionEnvKeys: this.runtimes.listAmbientSessionEnvKeys(),
+      })
     }
   }
 

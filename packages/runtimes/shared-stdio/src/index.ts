@@ -1,5 +1,15 @@
 export { resolveSafeCwd, stripSshSessionEnv } from './env.js'
 export {
+  asNumber,
+  asRecord,
+  asString,
+  firstLine,
+  isAbsolutePath,
+  safeJson,
+  unwrapShellCommand,
+  type JsonRecord,
+} from './normalizer-helpers.js'
+export {
   JsonRpcDispatcher,
   type JsonRpcDispatcherOptions,
   type ManagedRpcRequestContext,

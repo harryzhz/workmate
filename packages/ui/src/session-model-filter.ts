@@ -47,18 +47,16 @@ export interface PresetRuntimeTarget {
   readonly defaultModel?: string
 }
 
-const BUILTIN_PRESET_TARGETS: Readonly<Record<string, PresetRuntimeTarget>> = {
-  codex: { kind: 'external', providerId: 'codex-cli', defaultModel: 'gpt-6.1-sol' },
-  agy: { kind: 'external', providerId: 'agy-cli', defaultModel: 'gemini-4-neon' },
-  'claude-code': { kind: 'external', providerId: 'claude-code-cli', defaultModel: 'default' },
-  trae: { kind: 'external', providerId: 'trae-cli' },
+const BUILTIN_NATIVE_PRESET_TARGETS: Readonly<Record<string, PresetRuntimeTarget>> = {
   standard: { kind: 'native' },
   ptc: { kind: 'native' },
   minimal: { kind: 'native' },
   cordis: { kind: 'native' },
 }
 
-let runtimeTargets = new Map<string, PresetRuntimeTarget>(Object.entries(BUILTIN_PRESET_TARGETS))
+let runtimeTargets = new Map<string, PresetRuntimeTarget>(
+  Object.entries(BUILTIN_NATIVE_PRESET_TARGETS),
+)
 let runtimeTargetsRevision = 1
 const runtimeTargetsListeners = new Set<() => void>()
 
@@ -73,7 +71,9 @@ export function updateSessionFilterRuntimes(
   runtimes: readonly RuntimeOption[],
   exposedPresets: readonly ExposedRuntimePreset[] = [],
 ): void {
-  const next = new Map<string, PresetRuntimeTarget>(Object.entries(BUILTIN_PRESET_TARGETS))
+  const next = new Map<string, PresetRuntimeTarget>(
+    Object.entries(BUILTIN_NATIVE_PRESET_TARGETS),
+  )
   for (const rt of runtimes) {
     next.set(rt.id, {
       kind: rt.kind,
@@ -130,7 +130,12 @@ export function filterModelDirectoryState(
 ): DshModelDirectoryState {
   const trimmedPreset = presetId?.trim() ?? ''
   if (!trimmedPreset) return raw
-  const target = targets.get(trimmedPreset)
+  const inferredCliProvider = `${trimmedPreset}-cli`
+  const target: PresetRuntimeTarget | undefined =
+    targets.get(trimmedPreset) ??
+    (raw.groups.some((g) => g.id === inferredCliProvider)
+      ? { kind: 'external', providerId: inferredCliProvider }
+      : undefined)
   if (!target) return raw
 
   const externalProviderIds = new Set<string>()

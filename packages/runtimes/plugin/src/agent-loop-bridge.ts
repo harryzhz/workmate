@@ -24,6 +24,9 @@ import { ExternalAgent } from './external-agent.js'
 import type { CompatibleInboxProjectionState } from './inbox.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import type { ExternalRuntimeRegistry } from './runtime/registry.js'
+import { effectivePresetOfSession } from './runtime/session-runtime-state.js'
+
+export { effectivePresetOfSession }
 
 export interface CapturedAgentLoop {
   readonly nativeFactory: AgentFactory
@@ -155,23 +158,6 @@ async function waitWithTimeout(task: Promise<void>, timeoutMs: number): Promise<
   } finally {
     if (timer) clearTimeout(timer)
   }
-}
-
-/**
- * Reconstruct the effective `agentPreset` of a session from its persisted event log,
- * honoring blank-session `agent-preset/selected` switches over the creation header.
- */
-export function effectivePresetOfSession(
-  header: { readonly agentPreset?: string } | undefined,
-  events: readonly { readonly type?: string; readonly data?: unknown }[],
-): string | undefined {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i]
-    if (ev?.type !== 'agent-preset/selected') continue
-    const preset = (ev.data as { agentPreset?: unknown } | undefined)?.agentPreset
-    if (typeof preset === 'string' && preset.length > 0) return preset
-  }
-  return header?.agentPreset
 }
 
 /**

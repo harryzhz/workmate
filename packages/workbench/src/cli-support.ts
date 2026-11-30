@@ -16,7 +16,10 @@ export interface CliAuthEndpoint {
   readonly apiBaseUrl: string
   readonly token: string
   verify(candidateHeaderOrToken: string | undefined): boolean
-  updateBaseUrl(nextPublicBaseUrl: string): void
+  updateBaseUrl(
+    nextPublicBaseUrl: string,
+    extra?: { readonly ambientSessionEnvKeys?: readonly string[] },
+  ): void
 }
 
 export interface OperatorAuthToken {
@@ -119,14 +122,33 @@ export function ensureCliAuthEndpoint(
   }
 
   let currentBase = normalizeHttpOrigin(publicBaseUrl) || persistedBaseUrl
-  const persistEndpoint = (base: string): void => {
+  let currentAmbientEnvKeys: readonly string[] = []
+  const persistEndpoint = (
+    base: string,
+    extra?: { readonly ambientSessionEnvKeys?: readonly string[] },
+  ): void => {
     const cleanBase = normalizeHttpOrigin(base)
     if (!cleanBase) return
     currentBase = cleanBase
+    if (extra?.ambientSessionEnvKeys) {
+      currentAmbientEnvKeys = extra.ambientSessionEnvKeys
+    }
     const apiBaseUrl = `${cleanBase}/api/workmate`
     atomicWrite(
       endpointFile,
-      `${JSON.stringify({ apiBaseUrl, publicBaseUrl: cleanBase, token, updatedAtMs: Date.now() }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          apiBaseUrl,
+          publicBaseUrl: cleanBase,
+          token,
+          ...(currentAmbientEnvKeys.length > 0
+            ? { ambientSessionEnvKeys: currentAmbientEnvKeys }
+            : {}),
+          updatedAtMs: Date.now(),
+        },
+        null,
+        2,
+      )}\n`,
       0o600,
     )
   }
@@ -150,8 +172,11 @@ export function ensureCliAuthEndpoint(
       if (candBuf.length !== tokenBuf.length) return false
       return timingSafeEqual(candBuf, tokenBuf)
     },
-    updateBaseUrl(nextPublicBaseUrl: string): void {
-      persistEndpoint(nextPublicBaseUrl)
+    updateBaseUrl(
+      nextPublicBaseUrl: string,
+      extra?: { readonly ambientSessionEnvKeys?: readonly string[] },
+    ): void {
+      persistEndpoint(nextPublicBaseUrl, extra)
     },
   }
 }

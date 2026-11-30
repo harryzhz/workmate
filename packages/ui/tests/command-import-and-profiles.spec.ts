@@ -65,6 +65,30 @@ describe('parseCommandLineToProfileDraft', () => {
     })
     expect(draft.args).toEqual(['--model', 'sonnet'])
   })
+
+  it('discovers custom runtime CLI aliases and autoAuthMethodByEnv dynamically from RuntimeOption metadata', () => {
+    const customRuntimes = [
+      {
+        id: 'qwen',
+        name: 'Qwen Code',
+        description: 'Custom ACP runtime',
+        kind: 'external' as const,
+        cliCommandAliases: ['qwen-code', 'qwen-cli'],
+        autoAuthMethodByEnv: { DASHSCOPE_API_KEY: 'dashscope-key' },
+      },
+    ]
+    const draft = parseCommandLineToProfileDraft(
+      'DASHSCOPE_API_KEY="sk-demo" qwen-code acp --stdio --workspace /tmp/demo',
+      undefined,
+      customRuntimes,
+    )
+    expect(draft).toEqual({
+      detectedRuntimeId: 'qwen',
+      env: { DASHSCOPE_API_KEY: 'sk-demo' },
+      args: ['--workspace', '/tmp/demo'],
+      authMethodId: 'dashscope-key',
+    })
+  })
 })
 
 describe('session-model-filter with exposed runtime profile presets', () => {

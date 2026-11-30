@@ -1,4 +1,11 @@
 import {
+  asNumber,
+  asRecord,
+  asString,
+  safeJson,
+  type JsonRecord,
+} from '@workmate/runtime-shared-stdio'
+import {
   extractCodexToolComplete,
   extractCodexToolStart,
   unwrapShellCommand,
@@ -10,29 +17,6 @@ import type {
   CodexUserInputQuestion,
   CodexUserInputRequest,
 } from './types.js'
-
-type JsonRecord = Record<string, unknown>
-
-function asRecord(value: unknown): JsonRecord | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-  return value as JsonRecord
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value ?? {})
-  } catch {
-    return '{}'
-  }
-}
 
 export function extractCodexTokenUsage(params: unknown): CodexTokenUsage | undefined {
   const root = asRecord(params)

@@ -14,13 +14,6 @@ import { flattenTomlToCodexConfigArgs, parseTomlDocument } from './toml-subset.j
 
 const PATH_LIKE_ENV_KEYS = new Set(['CODEX_HOME', 'TRAE_HOME', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME'])
 
-const AGY_DEFAULT_AUTH_METHODS: readonly ExternalRuntimeAuthMethod[] = [
-  { id: 'oauth-personal', name: 'Google 个人账号', description: '使用本机已登录的个人 Google 账号' },
-  { id: 'oauth-business', name: 'Gemini Enterprise', description: '使用 Gemini Enterprise 企业账号' },
-  { id: 'gemini-api-key', name: 'Gemini API Key', description: '使用 GEMINI_API_KEY 与 GOOGLE_GEMINI_BASE_URL' },
-  { id: 'agent-platform', name: 'Agent Platform (ADC)', description: '使用 Vertex AI / ADC 凭据' },
-]
-
 export interface ResolvedProfileDefaults {
   readonly defaultModel?: string
   readonly defaultReasoningEffort?: string
@@ -38,55 +31,16 @@ export function resolveProfileCapabilities(
   spec: ExternalRuntimeSpec,
   liveAuthMethods?: readonly ExternalRuntimeAuthMethod[],
 ): ExternalRuntimeProfileCapabilities {
-  if (spec.id === 'codex') {
+  if (spec.profileCapabilitiesSpec) {
+    const { defaultAuthMethods, ...base } = spec.profileCapabilitiesSpec
+    const effectiveAuthMethods =
+      liveAuthMethods && liveAuthMethods.length > 0 ? liveAuthMethods : defaultAuthMethods
     return {
-      supportsCliProfile: true,
-      cliProfileHint: '例如 personal（对应 ~/.codex/<name>.config.toml 或 config.toml 中的 [profiles.<name>]）',
-      supportsConfigFile: true,
-      configFileHint: '~/.codex/personal.config.toml',
-      supportsEnv: true,
-      envHints: ['CODEX_HOME', 'OPENAI_BASE_URL', 'OPENAI_API_KEY'],
-      supportsArgs: true,
-      supportsAuthMethod: false,
-      supportsExposeAsPreset: true,
-    }
-  }
-  if (spec.id === 'trae') {
-    return {
-      supportsCliProfile: true,
-      cliProfileHint: '例如 work（对应 ~/.trae/<name>.traecli.toml）',
-      supportsConfigFile: true,
-      configFileHint: '~/.trae/work.traecli.toml',
-      supportsEnv: true,
-      envHints: ['TRAE_HOME'],
-      supportsArgs: true,
-      supportsAuthMethod: false,
-      supportsExposeAsPreset: true,
-    }
-  }
-  if (spec.id === 'agy') {
-    return {
-      supportsCliProfile: false,
-      supportsConfigFile: true,
-      configFileHint: '~/.config/proxy/agy/settings.json',
-      supportsEnv: true,
-      envHints: ['GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION'],
-      supportsArgs: true,
-      supportsAuthMethod: true,
-      authMethods: liveAuthMethods && liveAuthMethods.length > 0 ? liveAuthMethods : AGY_DEFAULT_AUTH_METHODS,
-      supportsExposeAsPreset: true,
-    }
-  }
-  if (spec.id === 'claude-code') {
-    return {
-      supportsCliProfile: false,
-      supportsConfigFile: true,
-      configFileHint: '~/.claude/custom.settings.json',
-      supportsEnv: true,
-      envHints: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR'],
-      supportsArgs: true,
-      supportsAuthMethod: false,
-      supportsExposeAsPreset: true,
+      ...base,
+      supportsAuthMethod: Boolean(base.supportsAuthMethod || effectiveAuthMethods?.length),
+      ...(effectiveAuthMethods && effectiveAuthMethods.length > 0
+        ? { authMethods: effectiveAuthMethods }
+        : {}),
     }
   }
   if (spec.kind === 'codex-app-server') {
