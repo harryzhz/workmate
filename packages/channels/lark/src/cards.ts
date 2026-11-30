@@ -127,18 +127,60 @@ export function buildReplyCard(options: ReplyCardOptions): Record<string, unknow
   }
 }
 
+export type LarkApprovalDecision = 'allow_once' | 'allow_session' | 'reject'
+
+export type LarkApprovalResolutionStatus =
+  | 'allowed_once'
+  | 'allowed_session'
+  | 'rejected'
+  | 'timed_out'
+  | 'cancelled'
+
+export function sanitizeApprovalReasonForCard(raw: string, maxLen = 360): string {
+  const cleaned = raw
+    .trim()
+    .replace(/\bBearer\s+[^\s"'`]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:token|api[_-]?key|secret|password)\s*[=:]\s*[^\s"'`&]+/gi, '[REDACTED_SECRET]')
+    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, 'sk-[REDACTED]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[已脱敏邮箱]')
+    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[已脱敏号码]')
+  if (!cleaned) return '请求执行高危或受控操作'
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned
+}
+
 export interface ApprovalCardOptions {
   readonly approvalId: string
   readonly toolName: string
   readonly reason: string
+  readonly requesterName?: string
+  readonly timeoutMinutes?: number
+  readonly sessionUrl?: string
+}
+
+export interface ApprovalStatusCardOptions {
+  readonly toolName: string
+  readonly reason: string
+  readonly status: LarkApprovalResolutionStatus
+  readonly operatorLabel?: string
+  readonly resolvedAtText?: string
   readonly sessionUrl?: string
 }
 
 export function buildApprovalCard(options: ApprovalCardOptions): Record<string, unknown> {
+  const safeReason = sanitizeApprovalReasonForCard(options.reason)
+  const lines = [
+    `**操作工具**：\`${options.toolName}\``,
+    ...(options.requesterName ? [`**发起成员**：${options.requesterName}`] : []),
+    `**操作说明**：${safeReason}`,
+    ...(options.timeoutMinutes && options.timeoutMinutes > 0
+      ? [`*未在 ${options.timeoutMinutes} 分钟内审批将默认自动拒绝（Fail-Closed）*`]
+      : []),
+  ]
+
   const elements: Record<string, unknown>[] = [
     {
       tag: 'markdown',
-      content: `**工具**: \`${options.toolName}\`\n**原因**: ${options.reason}`,
+      content: lines.join('\n'),
     },
     {
       tag: 'column_set',
@@ -152,7 +194,27 @@ export function buildApprovalCard(options: ApprovalCardOptions): Record<string, 
               tag: 'button',
               text: { tag: 'plain_text', content: '允许本次' },
               type: 'primary',
-              value: { kind: 'dsh_approval', approvalId: options.approvalId, decision: 'allow' },
+              value: {
+                kind: 'dsh_approval',
+                approvalId: options.approvalId,
+                decision: 'allow_once',
+              },
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: '本会话允许' },
+              type: 'default',
+              value: {
+                kind: 'dsh_approval',
+                approvalId: options.approvalId,
+                decision: 'allow_session',
+              },
             },
           ],
         },
@@ -164,7 +226,11 @@ export function buildApprovalCard(options: ApprovalCardOptions): Record<string, 
               tag: 'button',
               text: { tag: 'plain_text', content: '拒绝' },
               type: 'danger',
-              value: { kind: 'dsh_approval', approvalId: options.approvalId, decision: 'reject' },
+              value: {
+                kind: 'dsh_approval',
+                approvalId: options.approvalId,
+                decision: 'reject',
+              },
             },
           ],
         },
@@ -183,8 +249,71 @@ export function buildApprovalCard(options: ApprovalCardOptions): Record<string, 
     schema: '2.0',
     config: buildCardConfig('default'),
     header: {
-      title: { tag: 'plain_text', content: '需要工具执行审批' },
+      title: { tag: 'plain_text', content: `需要高危操作审批 · ${options.toolName}` },
       template: 'orange',
+    },
+    body: { elements },
+  }
+}
+
+export function buildApprovalStatusCard(options: ApprovalStatusCardOptions): Record<string, unknown> {
+  const safeReason = sanitizeApprovalReasonForCard(options.reason)
+  const meta: Record<
+    LarkApprovalResolutionStatus,
+    { readonly title: string; readonly template: 'green' | 'red' | 'grey'; readonly summary: string }
+  > = {
+    allowed_once: {
+      title: `已允许本次 · ${options.toolName}`,
+      template: 'green',
+      summary: options.operatorLabel ? `已由 **${options.operatorLabel}** 批准本次执行` : '已批准本次执行',
+    },
+    allowed_session: {
+      title: `本会话已放行 · ${options.toolName}`,
+      template: 'green',
+      summary: options.operatorLabel
+        ? `已由 **${options.operatorLabel}** 批准本会话内同类操作免重复确认`
+        : '已批准本会话内同类操作免重复确认',
+    },
+    rejected: {
+      title: `已拒绝执行 · ${options.toolName}`,
+      template: 'red',
+      summary: options.operatorLabel ? `已由 **${options.operatorLabel}** 拒绝执行` : '已拒绝执行',
+    },
+    timed_out: {
+      title: `审批超时已拒绝 · ${options.toolName}`,
+      template: 'grey',
+      summary: '超过等待时限未收到确认，已按安全默认策略自动拒绝（Fail-Closed）',
+    },
+    cancelled: {
+      title: `审批已取消 · ${options.toolName}`,
+      template: 'grey',
+      summary: '当前对话轮次已结束或撤回，审批请求已关闭',
+    },
+  }
+  const selected = meta[options.status]
+  const lines = [
+    `**操作工具**：\`${options.toolName}\``,
+    `**操作说明**：${safeReason}`,
+    `**处理结果**：${selected.summary}${options.resolvedAtText ? `（${options.resolvedAtText}）` : ''}`,
+  ]
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'markdown',
+      content: lines.join('\n'),
+    },
+  ]
+  if (options.sessionUrl) {
+    elements.push({
+      tag: 'markdown',
+      content: `[在 WorkMate 查看上下文](${options.sessionUrl})`,
+    })
+  }
+  return {
+    schema: '2.0',
+    config: buildCardConfig('default'),
+    header: {
+      title: { tag: 'plain_text', content: selected.title },
+      template: selected.template,
     },
     body: { elements },
   }

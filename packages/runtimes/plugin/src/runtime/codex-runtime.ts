@@ -18,6 +18,7 @@ import type {
   ExternalTurnEvent,
   ExternalTurnRequest,
   ExternalTurnRunResult,
+  WorkmateApprovalScopeService,
 } from '../types.js'
 import {
   contextWindowFor,
@@ -69,7 +70,14 @@ async function bridgeCodexApproval(
     reason: request.reason,
     signal,
   })
-  return outcome === 'allowed-once' ? 'allow-once' : 'reject'
+  if (outcome !== 'allowed-once') return 'reject'
+  const scopeSvc = ctx.get('workmateApprovalScope') as WorkmateApprovalScopeService | undefined
+  const grantScope = scopeSvc?.consumeGrantScope(
+    String(agent.session.id),
+    request.toolName,
+    request.callId,
+  )
+  return grantScope === 'session' ? 'allow-session' : 'allow-once'
 }
 
 async function bridgeCodexUserInput(

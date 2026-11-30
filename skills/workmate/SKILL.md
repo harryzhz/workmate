@@ -179,9 +179,13 @@ workmate memory verify <memoryId1> [<memoryId2> ...] [--bot <botId>]
 workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
 ```
 
-### 9. 结构化静默、存储维护与健康自检
+### 9. 高危操作审批、结构化静默与运维自检
 
 ```bash
+# 向当前飞书群/私聊发送高危操作交互审批卡片并阻塞等待（批准返回退出码 0，拒绝/超时返回退出码 2）
+workmate approval request --tool "deploy-prod" --reason "发布生产配置变更" [--timeout 300]
+workmate approval list
+
 workmate silence --reason "常规确认消息，无需介入"
 workmate db status | backup | verify | compact
 workmate doctor

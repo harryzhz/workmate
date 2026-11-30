@@ -304,17 +304,35 @@ export function createLarkHttpHandler(
       typeof req.headers[EXTERNAL_SESSION_ID_HEADER] === 'string'
         ? req.headers[EXTERNAL_SESSION_ID_HEADER].trim() || undefined
         : undefined
-    const response = await dispatchLarkApiRequest(ctx, manager, {
-      method,
-      path: rawUrl,
-      body,
-      ...(cliSessionHeader ? { sessionId: cliSessionHeader } : {}),
-      ...(externalSessionHeader ? { externalSessionId: externalSessionHeader } : {}),
-      isCliAuthenticated,
-      isOperatorAuthenticated,
-      principalKind,
-    })
-    sendJson(res, response.status, response.payload)
+    const abortController = new AbortController()
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort()
+      }
+    }
+    if (typeof res.once === 'function') {
+      res.once('close', onClose)
+    }
+    try {
+      const response = await dispatchLarkApiRequest(ctx, manager, {
+        method,
+        path: rawUrl,
+        body,
+        ...(cliSessionHeader ? { sessionId: cliSessionHeader } : {}),
+        ...(externalSessionHeader ? { externalSessionId: externalSessionHeader } : {}),
+        isCliAuthenticated,
+        isOperatorAuthenticated,
+        principalKind,
+        signal: abortController.signal,
+      })
+      if (!res.writableEnded) {
+        sendJson(res, response.status, response.payload)
+      }
+    } finally {
+      if (typeof res.off === 'function') {
+        res.off('close', onClose)
+      }
+    }
   }
 }
 

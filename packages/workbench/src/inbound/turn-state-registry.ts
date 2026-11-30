@@ -130,6 +130,8 @@ export interface ExecutingTurnContext {
   readonly chatId: string
   readonly chatType: 'p2p' | 'group'
   readonly chatName?: string
+  readonly senderOpenId?: string
+  readonly senderName?: string
   readonly workingDir?: string
   routeKey: string
   readonly messageId: string
@@ -145,6 +147,7 @@ export function buildExecutingTurnContext(
   msg: InboundLarkMessage,
   decision: AgentDecision,
   chatName?: string,
+  senderName?: string,
 ): ExecutingTurnContext {
   const chatType: 'p2p' | 'group' = msg.chatType === 'p2p' ? 'p2p' : 'group'
   let replyToMessageId: string | undefined
@@ -167,6 +170,8 @@ export function buildExecutingTurnContext(
     chatId: msg.chatId,
     chatType,
     ...(chatName ? { chatName } : {}),
+    ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+    ...(senderName ? { senderName } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
     routeKey: decision.routeKey,
     messageId: msg.messageId,

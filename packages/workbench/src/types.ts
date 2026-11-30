@@ -474,6 +474,7 @@ export interface LarkDiagnosticAlert {
 export interface LarkCockpitPayload {
   readonly summary: LarkCockpitSummary
   readonly alerts?: readonly LarkDiagnosticAlert[]
+  readonly pendingApprovals?: readonly import('./approval-policy.js').PendingToolApprovalView[]
   readonly hourlySeries: readonly {
     readonly hourKey: string
     readonly label: string

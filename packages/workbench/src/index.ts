@@ -162,6 +162,17 @@ export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<
 }
 
 export { LarkBridgeManager, type AgentCliSendInput } from './bridge-manager.js'
+export {
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  FeishuApprovalService,
+  isOperatorAuthorizedForApproval,
+  type ApprovalBridgeOutcome,
+  type ApprovalCardActionResult,
+  type FeishuApprovalServiceHost,
+  type PendingToolApprovalView,
+  type ResolvedFeishuApprovalOrigin,
+  type ResolvedToolApprovalView,
+} from './approval-service.js'
 export { AgentToolFacade, type AgentToolFacadeHost } from './agent-tool-facade.js'
 export {
   BotConnectionPool,

@@ -37,6 +37,9 @@ export type SessionIdentityErrorCode =
   | 'unresolved_session_context'
   | 'cross_scope_schedule_forbidden'
   | 'cross_scope_reminder_forbidden'
+  | 'approval_missing_session'
+  | 'approval_cross_session_forbidden'
+  | 'approval_unbound_session'
 
 export class SessionIdentityError extends Error {
   readonly code: SessionIdentityErrorCode

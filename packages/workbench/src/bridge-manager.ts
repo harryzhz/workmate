@@ -25,6 +25,7 @@ import {
   type AgentCliSendInput,
   type ResolvedCliSessionIdentity,
 } from './agent-tool-facade.js'
+import { FeishuApprovalService } from './approval-service.js'
 import { BotConnectionPool, type SeedDefaultCreatorAdminOptions } from './bot-connection-pool.js'
 import {
   ensureCliAuthEndpoint,
@@ -132,6 +133,7 @@ export class LarkBridgeManager {
   readonly memory: MemoryService
   readonly dreaming: DreamingService
   readonly reminders: ProactiveReminderService
+  readonly approvals: FeishuApprovalService
   readonly platform: LarkPlatformManager
   readonly cliAuth: CliAuthEndpoint
   readonly operatorAuth: OperatorAuthToken
@@ -196,6 +198,14 @@ export class LarkBridgeManager {
       onMessageRecalled: (botId, transport, event) =>
         this.inbound.handleMessageRecalled(botId, transport, event),
       onCardAction: async (action) => {
+        const approvalResult = await this.approvals.handleCardAction(action.actionValue, {
+          ...(action.operatorOpenId ? { operatorOpenId: action.operatorOpenId } : {}),
+          botId: action.botId,
+          ...(action.messageId ? { messageId: action.messageId } : {}),
+        })
+        if (approvalResult !== undefined) {
+          return approvalResult
+        }
         const toast = await this.reminders.handleCardAction(action.actionValue, {
           ...(action.operatorOpenId ? { operatorOpenId: action.operatorOpenId } : {}),
         })
@@ -219,7 +229,10 @@ export class LarkBridgeManager {
       runtimes: this.runtimes,
       workspaces: this.workspaces,
       instrumentAgent: (agent) => this.schedules.instrumentAgent(agent),
-      disposeReminderHandle: (sessionId) => this.reminders.disposeSessionHandle(sessionId),
+      disposeReminderHandle: async (sessionId) => {
+        this.approvals.clearSessionGrants(sessionId)
+        await this.reminders.disposeSessionHandle(sessionId)
+      },
     })
 
     const persistedConcurrencyLimits =
@@ -347,6 +360,28 @@ export class LarkBridgeManager {
       patchOriginCard: (botId, messageId, card) =>
         this.facade.patchOriginCard(botId, messageId, card),
       deliverReminderOutput: (input) => this.facade.deliverReminderOutput(input),
+    })
+
+    this.approvals = new FeishuApprovalService({
+      ctx,
+      store,
+      sessionWebUrl: (sid) => this.sessionWebUrl(sid),
+      getExecutingTurnContext: (sid) => this.inbound.getExecutingTurnContext(sid),
+      getActiveScheduleContext: (sid) => {
+        const sc = this.schedules.getActiveSessionContext(sid)
+        const target = sc?.targets[0]
+        if (!sc || !target) return undefined
+        return {
+          botId: target.botId,
+          chatId: target.chatId,
+          deliveryMode: sc.deliveryMode,
+        }
+      },
+      sendOriginCard: (origin, card) => this.facade.sendOriginCard(origin, card),
+      patchOriginCard: (botId, messageId, card) =>
+        this.facade.patchOriginCard(botId, messageId, card),
+      resolveMemberName: (botId, chatId, openId) =>
+        this.facade.resolveMemberName(botId, chatId, openId),
     })
 
     this.pluginUpdater = new PluginUpdateService({
@@ -502,6 +537,7 @@ export class LarkBridgeManager {
     this.disposers.push(this.workspaces.install())
     this.disposers.push(this.observability.install())
     this.disposers.push(this.installExternalBindingPersistence())
+    this.approvals.start()
     this.schedules.start()
     this.dreaming.start(this.config.idleSweepIntervalMs > 0 ? 60_000 : 0)
     await this.reminders.recoverStaleRunningReminders().catch((err) => {
@@ -679,6 +715,7 @@ export class LarkBridgeManager {
     // so in-flight reminders interrupted by the abort stay `running` for startup recovery
     // instead of racing into `archived/error` before `reminders.stop()` runs.
     this.reminders.prepareShutdown()
+    this.approvals.dispose()
     this.dreaming.stop()
     this.runtimeLimiter.dispose()
     this.shutdownController.abort()
@@ -1207,6 +1244,62 @@ export class LarkBridgeManager {
     readonly reason?: string
   }) {
     return this.facade.agentSilenceTurn(input)
+  }
+
+  async agentRequestApproval(
+    input: {
+      readonly sessionId?: string
+      readonly externalSessionId?: string
+      readonly toolName: string
+      readonly reason?: string
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+    },
+    options?: { readonly enforceCliScope?: boolean },
+  ) {
+    const identity = this.facade.resolveCliSessionIdentity(
+      input.sessionId,
+      input.externalSessionId,
+    )
+    const canonicalSessionId = identity.canonicalSessionId
+    if (!canonicalSessionId) {
+      throw new SessionIdentityError(
+        'approval_missing_session',
+        '请求高危操作审批必须关联当前飞书会话（缺少有效会话标识）',
+        400,
+      )
+    }
+    if (options?.enforceCliScope && input.sessionId?.trim() && input.externalSessionId) {
+      const headerIdentity = this.facade.resolveCliSessionIdentity(
+        undefined,
+        input.externalSessionId,
+      )
+      if (
+        headerIdentity.canonicalSessionId &&
+        headerIdentity.canonicalSessionId !== canonicalSessionId
+      ) {
+        throw new SessionIdentityError(
+          'approval_cross_session_forbidden',
+          '禁止跨会话代发高危操作审批请求',
+          403,
+        )
+      }
+    }
+    const origin = this.approvals.resolveFeishuOrigin(canonicalSessionId)
+    if (!origin) {
+      throw new SessionIdentityError(
+        'approval_unbound_session',
+        '当前会话未绑定飞书群聊或私聊，无法发送飞书交互审批卡片',
+        400,
+      )
+    }
+    return await this.approvals.requestForSession({
+      sessionId: canonicalSessionId,
+      toolName: input.toolName,
+      ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
+    })
   }
 
   agentSend(input: AgentCliSendInput) {

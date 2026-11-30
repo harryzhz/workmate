@@ -1,4 +1,5 @@
 import { agentRoutes } from './agent.js'
+import { approvalRoutes } from './approvals.js'
 import { authRoutes } from './auth.js'
 import { automationRoutes } from './automation.js'
 import { botRoutes } from './bots.js'
@@ -27,6 +28,7 @@ export {
 
 export const ALL_LARK_ROUTES: readonly LarkRouteDefinition[] = [
   ...opsRoutes,
+  ...approvalRoutes,
   ...agentRoutes,
   ...authRoutes,
   ...memoryRoutes,
