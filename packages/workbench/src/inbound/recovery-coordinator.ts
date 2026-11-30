@@ -1,48 +1,45 @@
-import {
-  buildReplyCard,
-  isSilentReplySentinel,
-  normalizeReplyText,
-  resolveEffectiveCardBot,
-  type InboundLarkMessage,
-  type LarkBotConfig,
-  type LarkBotTransport,
-  type LarkGroupConfig,
+import type {
+  InboundLarkMessage,
+  LarkBotConfig,
+  LarkBotTransport,
+  LarkGroupConfig,
 } from '@workmate/channel-lark'
-import { InboundMediaCache } from '../media-intake.js'
-import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
+import {
+  clearHotReloadRecoveryReport,
+  updateHotReloadRecoveryReport,
+  type HotReloadRecoveryDelta,
+} from '../hot-reload-handoff.js'
+import type { AgentDecision } from '../session-coordinator.js'
+import { resolveExistingBindingDecision } from '../session-resume-policy.js'
 import {
   canAutoResumePendingTurn,
   inspectPersistedTurnCompletion,
 } from '../turn-recovery.js'
-import { reattachTurnAndCollectReply } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import {
-  UNEXPECTED_SILENT_SENTINEL_FALLBACK,
-  type TurnReplyDelivery,
-} from './reply-delivery.js'
+  buildSessionRecoveryPlans,
+  type PendingTurnGroup,
+  type SessionRecoveryPlan,
+} from './recovery-grouping.js'
+import {
+  deliverRecoveredCompletedTurn,
+  runLiveTurnReattach,
+} from './recovery-live-reattach.js'
+import type { TurnReplyDelivery } from './reply-delivery.js'
 import type { TurnRoutingCoordinator } from './routing-coordinator.js'
 import {
-  buildExecutingTurnContext,
-  canSilenceTurnBatch,
   closePendingTurnOrphanCot,
   createTraceId,
   disabledCancelSummary,
-  isEligibleForNativeCot,
   type ActiveTurnRecord,
   type InboundPipelineHost,
-  type QueuedWorkerTurnItem,
   type RecoveryRunContext,
   type TurnStateRegistry,
 } from './turn-state-registry.js'
 
 const SHUTDOWN_TURN_CLEANUP_TIMEOUT_MS = 2_000
 const STALE_PENDING_TURN_MAX_AGE_MS = 24 * 60 * 60_000
-
-interface PendingTurnGroup {
-  lead: LarkPendingTurn
-  readonly members: LarkPendingTurn[]
-}
 
 export type ReplayTurnRunner = (
   bot: LarkBotConfig,
@@ -82,6 +79,13 @@ export class TurnRecoveryCoordinator {
     }
   }
 
+  private recordHotReloadDelta(delta: HotReloadRecoveryDelta): void {
+    const dataDir = this.host.dataDir
+    if (!dataDir) return
+    const updated = updateHotReloadRecoveryReport(dataDir, delta)
+    this.host.onHotReloadRecoveryUpdated?.(updated)
+  }
+
   async recoverStalePendingTurns(botId?: string, nowMs = Date.now()): Promise<number> {
     const stale = this.host.store.listPendingTurns().filter((item) => {
       if (botId && item.botId !== botId) return false
@@ -89,10 +93,15 @@ export class TurnRecoveryCoordinator {
     })
     if (stale.length === 0) return 0
 
-    const groups = this.groupPendingTurnsByExecution(stale)
+    const hasHotReloadTurns = stale.some((item) => item.interruptKind === 'hot_reload')
+    if (hasHotReloadTurns && this.host.dataDir && !botId) {
+      clearHotReloadRecoveryReport(this.host.dataDir)
+    }
+
+    const plans = buildSessionRecoveryPlans(stale)
     let recovered = 0
-    for (const group of groups) {
-      recovered += await this.recoverPendingTurnGroup(group, nowMs)
+    for (const plan of plans) {
+      recovered += await this.recoverSessionPlan(plan, nowMs)
     }
     return recovered
   }
@@ -113,11 +122,12 @@ export class TurnRecoveryCoordinator {
       if (record.settled) continue
       record.settled = true
       record.reactionRemoved = true
+      const isExecutingTurn = record.targetTurn !== undefined || Boolean(record.userMessageId)
       const canPreserveLive =
         preserveLiveAgents &&
         Boolean(record.sessionId) &&
         Boolean(record.inboundMsg) &&
-        (record.targetTurn !== undefined || Boolean(record.userMessageId))
+        isExecutingTurn
       if (canPreserveLive || canAutoResumePendingTurn(record, nowMs, { phase: 'shutdown' })) {
         recoverable.push(record)
       } else {
@@ -128,6 +138,7 @@ export class TurnRecoveryCoordinator {
     this.host.onActivityChange?.()
 
     for (const record of recoverable) {
+      const isExecutingTurn = record.targetTurn !== undefined || Boolean(record.userMessageId)
       record.status = 'interrupted'
       record.interruptedAtMs = nowMs
       record.interruptKind = preserveLiveAgents ? 'hot_reload' : 'graceful_shutdown'
@@ -141,7 +152,9 @@ export class TurnRecoveryCoordinator {
         traceId: record.traceId,
         kind: 'lifecycle',
         summary: preserveLiveAgents
-          ? '飞书桥接热更新切包，已保持后台会话运行，重载后自动续传'
+          ? isExecutingTurn
+            ? '飞书桥接热更新切包，已保持后台会话运行，重载后自动续传'
+            : '飞书桥接热更新切包，已保存排队追问待重载后顺序续传'
           : '服务重载或停机，已保存处理中任务待重启自动恢复',
       })
     }
@@ -195,37 +208,6 @@ export class TurnRecoveryCoordinator {
     } finally {
       if (timer) clearTimeout(timer)
     }
-  }
-
-  /**
-   * Groups coalesced messages that shared the exact same executing DSH turn so we attach
-   * only one listener and deliver a single reply while cleaning up every member's reaction.
-   */
-  private groupPendingTurnsByExecution(stale: readonly LarkPendingTurn[]): PendingTurnGroup[] {
-    const groups: PendingTurnGroup[] = []
-    const groupByTurnKey = new Map<string, PendingTurnGroup>()
-    for (const item of stale) {
-      const turnKey =
-        item.sessionId && item.targetTurn !== undefined
-          ? `${item.botId}|${item.sessionId}|turn:${item.targetTurn}`
-          : item.sessionId && item.userMessageId
-            ? `${item.botId}|${item.sessionId}|msg:${item.userMessageId}`
-            : undefined
-      if (turnKey) {
-        const existing = groupByTurnKey.get(turnKey)
-        if (existing) {
-          existing.members.push(item)
-          existing.lead = item
-          continue
-        }
-        const entry: PendingTurnGroup = { lead: item, members: [item] }
-        groupByTurnKey.set(turnKey, entry)
-        groups.push(entry)
-      } else {
-        groups.push({ lead: item, members: [item] })
-      }
-    }
-    return groups
   }
 
   private filterRecalledMembers(members: readonly LarkPendingTurn[]): {
@@ -342,7 +324,7 @@ export class TurnRecoveryCoordinator {
     await Promise.all(
       survivingMembers.map((member) => closePendingTurnOrphanCot(transport, member, 'done')),
     )
-    await this.deliverRecoveredCompletedTurn({
+    await deliverRecoveredCompletedTurn(this.host, this.hydrator, {
       bot,
       transport,
       turn: item,
@@ -353,6 +335,9 @@ export class TurnRecoveryCoordinator {
       silencedByTool: inspection.silencedByTool,
       fromHotReload: item.interruptKind === 'hot_reload',
     })
+    if (item.interruptKind === 'hot_reload') {
+      this.recordHotReloadDelta({ completedDuringSwapCount: 1 })
+    }
     return true
   }
 
@@ -366,6 +351,8 @@ export class TurnRecoveryCoordinator {
     readonly totalSentIntermediates: number
     readonly nowMs: number
     readonly releaseRecoveringIds: () => void
+    readonly onSlotAcquired?: () => void
+    readonly onSettledWithoutSlot?: () => void
   }): boolean {
     const {
       bot,
@@ -377,6 +364,8 @@ export class TurnRecoveryCoordinator {
       totalSentIntermediates,
       nowMs,
       releaseRecoveringIds,
+      onSlotAcquired,
+      onSettledWithoutSlot,
     } = input
     const canAttemptLiveReattach = Boolean(
       liveAgent &&
@@ -402,19 +391,54 @@ export class TurnRecoveryCoordinator {
       knownChatName,
     )
     if (decision.action !== 'agent') return false
-    const task = this.reattachLiveTurn({
-      bot,
-      transport,
-      liveAgent,
-      sessionId: item.sessionId,
-      lead: item,
-      members: survivingMembers,
-      decision,
-      groupConfig,
-      ...(knownChatName ? { resolvedChatName: knownChatName } : {}),
-      skipFirstIntermediates: totalSentIntermediates,
-      nowMs,
-    })
+    const isHotReload = item.interruptKind === 'hot_reload'
+    if (isHotReload) {
+      this.recordHotReloadDelta({ reattachedCount: 1 })
+    }
+    let slotNotified = false
+    const notifySlotOnce = () => {
+      if (slotNotified) return
+      slotNotified = true
+      onSlotAcquired?.()
+    }
+    const task = runLiveTurnReattach(
+      {
+        host: this.host,
+        registry: this.registry,
+        hydrator: this.hydrator,
+        delivery: this.delivery,
+        onReattachNotFoundReplay: (fallback) =>
+          this.launchReplayRecoveryTask({
+            bot: fallback.bot,
+            transport: fallback.transport,
+            item: fallback.lead,
+            peerItems: fallback.peerItems,
+            groupConfig: fallback.groupConfig,
+            nowMs: Date.now(),
+            forceSessionId: fallback.sessionId,
+            ...(fallback.onTurnSlotAcquired
+              ? { onTurnSlotAcquired: fallback.onTurnSlotAcquired }
+              : {}),
+          }),
+        onHotReloadReattachMissed: () => {
+          this.recordHotReloadDelta({ reattachedCount: -1 })
+        },
+      },
+      {
+        bot,
+        transport,
+        liveAgent,
+        sessionId: item.sessionId,
+        lead: item,
+        members: survivingMembers,
+        decision,
+        groupConfig,
+        ...(knownChatName ? { resolvedChatName: knownChatName } : {}),
+        skipFirstIntermediates: totalSentIntermediates,
+        nowMs,
+        onSlotAcquired: notifySlotOnce,
+      },
+    )
       .catch((err) => {
         this.host.ctx.logger.warn(
           `[workmate][bot=${bot.id}][msg=${item.messageId}] live hot-reload reattach failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -423,12 +447,126 @@ export class TurnRecoveryCoordinator {
       .finally(() => {
         this.recoveryTasks.delete(task)
         releaseRecoveringIds()
+        if (!slotNotified) {
+          onSettledWithoutSlot?.()
+        }
       })
     this.recoveryTasks.add(task)
     return true
   }
 
-  private async recoverPendingTurnGroup(group: PendingTurnGroup, nowMs: number): Promise<number> {
+  private async recoverSessionPlan(plan: SessionRecoveryPlan, nowMs: number): Promise<number> {
+    const rawFollowups = plan.queuedFollowups.filter(
+      (m) => !this.registry.activeTurns.has(m.id) && !this.recoveringTurnIds.has(m.id),
+    )
+    const { surviving: survivingFollowups, recalledCount: recalledFollowups } =
+      this.filterRecalledMembers(rawFollowups)
+
+    for (const followup of survivingFollowups) {
+      this.recoveringTurnIds.add(followup.id)
+    }
+    if (survivingFollowups.length > 0) {
+      this.host.onActivityChange?.()
+    }
+
+    const releaseFollowupId = (id: string) => {
+      if (this.recoveringTurnIds.delete(id)) {
+        this.host.onActivityChange?.()
+      }
+    }
+
+    let followupsDispatched = false
+    const dispatchFollowupsOnce = () => {
+      if (followupsDispatched) return
+      followupsDispatched = true
+      if (survivingFollowups.length === 0) return
+      void this.dispatchQueuedFollowups(survivingFollowups, plan.sessionId, nowMs, releaseFollowupId)
+    }
+
+    let primaryCount = 0
+    try {
+      primaryCount = await this.recoverPendingTurnGroup(plan.primary, nowMs, {
+        onPrimarySlotAcquired: dispatchFollowupsOnce,
+        onPrimarySettled: dispatchFollowupsOnce,
+      })
+    } finally {
+      if (!followupsDispatched && this.recoveringTurnIds.size > 0) {
+        // Primary completed synchronously or exited early without handing off to an async task.
+        dispatchFollowupsOnce()
+      }
+    }
+    return primaryCount + recalledFollowups + survivingFollowups.length
+  }
+
+  private async dispatchQueuedFollowups(
+    followups: readonly LarkPendingTurn[],
+    sessionId: string | undefined,
+    nowMs: number,
+    releaseFollowupId: (id: string) => void,
+  ): Promise<void> {
+    for (const followup of followups) {
+      const transport = this.host.connections.getTransport(followup.botId)
+      if (!transport) {
+        this.handleOfflinePendingGroup(followup, [followup], nowMs)
+        releaseFollowupId(followup.id)
+        continue
+      }
+      const bot = this.host.store.getBot(followup.botId)
+      const groupConfig = this.host.store.getGroup(followup.botId, followup.chatId)
+      const pendingChatType =
+        followup.inboundMsg?.chatType ?? (followup.trigger === 'p2p' ? 'p2p' : 'group')
+      const disabledScope = this.registry.getDisabledScope(
+        followup.botId,
+        pendingChatType,
+        followup.chatId,
+      )
+      if (disabledScope) {
+        await this.cleanupDisabledPendingGroup(transport, [followup], disabledScope)
+        releaseFollowupId(followup.id)
+        continue
+      }
+      if (bot?.enabled && canAutoResumePendingTurn(followup, nowMs, { phase: 'startup' })) {
+        const started = this.launchReplayRecoveryTask({
+          bot,
+          transport,
+          item: followup,
+          groupConfig,
+          nowMs,
+          forceSessionId: sessionId ?? followup.sessionId,
+          isQueuedFollowup: true,
+          onDone: () => releaseFollowupId(followup.id),
+        })
+        if (started) {
+          if (followup.interruptKind === 'hot_reload') {
+            this.recordHotReloadDelta({ queuedFollowupCount: 1 })
+          }
+          continue
+        }
+      }
+      this.host.store.deletePendingTurn(followup.id)
+      await closePendingTurnOrphanCot(transport, followup, 'error', '本轮执行因服务重启中断')
+      await this.delivery.deliverInterruptedTurnCleanup({
+        transport,
+        turn: followup,
+        intermediateSentCount: followup.intermediateSentCount ?? 0,
+        auditSummary: '本轮执行因服务重启中断',
+        replyText: '本轮执行因服务重启中断，可重新回复继续。',
+      })
+      if (followup.interruptKind === 'hot_reload') {
+        this.recordHotReloadDelta({ failedCount: 1 })
+      }
+      releaseFollowupId(followup.id)
+    }
+  }
+
+  private async recoverPendingTurnGroup(
+    group: PendingTurnGroup,
+    nowMs: number,
+    hooks: {
+      readonly onPrimarySlotAcquired?: () => void
+      readonly onPrimarySettled?: () => void
+    } = {},
+  ): Promise<number> {
     const members = group.members.filter(
       (m) => !this.registry.activeTurns.has(m.id) && !this.recoveringTurnIds.has(m.id),
     )
@@ -506,6 +644,8 @@ export class TurnRecoveryCoordinator {
           totalSentIntermediates,
           nowMs,
           releaseRecoveringIds,
+          ...(hooks.onPrimarySlotAcquired ? { onSlotAcquired: hooks.onPrimarySlotAcquired } : {}),
+          ...(hooks.onPrimarySettled ? { onSettledWithoutSlot: hooks.onPrimarySettled } : {}),
         })
       ) {
         handedOffToAsyncTask = true
@@ -521,7 +661,12 @@ export class TurnRecoveryCoordinator {
           peerItems,
           groupConfig,
           nowMs,
-          onDone: releaseRecoveringIds,
+          ...(item.sessionId ? { forceSessionId: item.sessionId } : {}),
+          ...(hooks.onPrimarySlotAcquired ? { onTurnSlotAcquired: hooks.onPrimarySlotAcquired } : {}),
+          onDone: () => {
+            releaseRecoveringIds()
+            hooks.onPrimarySettled?.()
+          },
         })
         if (started) {
           handedOffToAsyncTask = true
@@ -550,10 +695,17 @@ export class TurnRecoveryCoordinator {
         auditSummary: '本轮执行因服务重启中断',
         replyText: '本轮执行因服务重启中断，可重新回复继续。',
       })
+      if (item.interruptKind === 'hot_reload') {
+        this.recordHotReloadDelta({
+          failedCount: 1,
+          detail: `会话 ${item.sessionId ?? item.messageId} 超过自动恢复窗口或不可恢复`,
+        })
+      }
       return recalledCount + survivingMembers.length
     } finally {
       if (!handedOffToAsyncTask) {
         releaseRecoveringIds()
+        hooks.onPrimarySettled?.()
       }
     }
   }
@@ -565,9 +717,23 @@ export class TurnRecoveryCoordinator {
     readonly peerItems?: readonly LarkPendingTurn[]
     readonly groupConfig: LarkGroupConfig | undefined
     readonly nowMs: number
+    readonly forceSessionId?: string
+    readonly isQueuedFollowup?: boolean
+    readonly onTurnSlotAcquired?: () => void
     readonly onDone?: () => void
   }): boolean {
-    const { bot, transport, item, peerItems = [], groupConfig, nowMs, onDone } = input
+    const {
+      bot,
+      transport,
+      item,
+      peerItems = [],
+      groupConfig,
+      nowMs,
+      forceSessionId,
+      isQueuedFollowup = false,
+      onTurnSlotAcquired,
+      onDone,
+    } = input
     const replayMsg = item.inboundMsg
     if (!replayMsg) return false
     const knownChatName =
@@ -575,8 +741,22 @@ export class TurnRecoveryCoordinator {
       (replayMsg.chatType === 'group'
         ? this.host.store.resolveChatName(bot.id, replayMsg.chatId)
         : undefined)
-    const decision = this.routing.resolveDecisionForMessage(bot, replayMsg, groupConfig, knownChatName)
-    if (decision.action !== 'agent') return false
+    const rawDecision = this.routing.resolveDecisionForMessage(
+      bot,
+      replayMsg,
+      groupConfig,
+      knownChatName,
+    )
+    if (rawDecision.action !== 'agent') return false
+
+    const targetSessionId = forceSessionId ?? item.sessionId
+    const existingBinding =
+      (targetSessionId
+        ? this.host.store.listBindings().find((b) => b.sessionId === targetSessionId)
+        : undefined) ?? this.host.store.getBinding(rawDecision.routeKey)
+    const decision = existingBinding
+      ? resolveExistingBindingDecision(rawDecision, existingBinding)
+      : rawDecision
 
     const isGracefulShutdown =
       item.interruptKind === 'graceful_shutdown' || item.interruptKind === 'hot_reload'
@@ -615,24 +795,55 @@ export class TurnRecoveryCoordinator {
       chatId: item.chatId,
       ...(knownChatName ? { chatName: knownChatName } : {}),
       routeKey: decision.routeKey,
-      ...(item.sessionId ? { sessionId: item.sessionId } : {}),
+      ...(targetSessionId ? { sessionId: targetSessionId } : {}),
       traceId,
       kind: 'lifecycle',
-      summary: `服务重启后自动恢复处理中消息（第 ${totalAttempts} 次恢复）`,
+      summary: isQueuedFollowup
+        ? '重载后已按原顺序重新入队等待中的追问消息'
+        : `服务重启后自动恢复处理中消息（第 ${totalAttempts} 次恢复）`,
     })
 
+    const isHotReloadPrimary = item.interruptKind === 'hot_reload' && !isQueuedFollowup
+    let reportedAcquisition = false
     const task = this.runReplayTurn(bot, transport, replayMsg, decision, groupConfig, traceId, {
       pendingTurnId: item.id,
       ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),
-      ...(item.sessionId ? { previousSessionId: item.sessionId } : {}),
+      ...(targetSessionId ? { previousSessionId: targetSessionId } : {}),
+      ...(targetSessionId ? { forceResumeSessionId: targetSessionId } : {}),
       recoveryAttempts: nextCrashAttempts,
       gracefulRecoveryAttempts: nextGracefulAttempts,
       totalRecoveryAttempts: totalAttempts,
       previousIntermediateSentCount: item.intermediateSentCount ?? 0,
       ...(item.handoffTurns ? { handoffTurns: item.handoffTurns } : {}),
       startedAtMs: item.startedAtMs,
+      ...(onTurnSlotAcquired ? { onTurnSlotAcquired } : {}),
+      ...(isHotReloadPrimary
+        ? {
+            onSessionAcquired: ({ previousSessionId, acquiredSessionId, isNew }) => {
+              if (reportedAcquisition) return
+              reportedAcquisition = true
+              const stayedOnSameSession =
+                !isNew && (!previousSessionId || acquiredSessionId === previousSessionId)
+              if (stayedOnSameSession) {
+                this.recordHotReloadDelta({ resumedSameSessionCount: 1 })
+              } else {
+                this.recordHotReloadDelta({
+                  fallbackNewSessionCount: 1,
+                  detail: `原会话 ${previousSessionId ?? 'unknown'} 未能直接恢复，已降级新建 ${acquiredSessionId}`,
+                })
+              }
+            },
+          }
+        : {}),
     })
       .catch((err) => {
+        if (isHotReloadPrimary && !reportedAcquisition) {
+          reportedAcquisition = true
+          this.recordHotReloadDelta({
+            failedCount: 1,
+            detail: `会话 ${targetSessionId ?? item.messageId} 恢复失败：${err instanceof Error ? err.message : String(err)}`,
+          })
+        }
         this.host.ctx.logger.warn(
           `[workmate][bot=${bot.id}][msg=${item.messageId}] auto-resume failed: ${err instanceof Error ? err.message : String(err)}`,
         )
@@ -643,513 +854,5 @@ export class TurnRecoveryCoordinator {
       })
     this.recoveryTasks.add(task)
     return true
-  }
-
-  private async reattachLiveTurn(input: {
-    readonly bot: LarkBotConfig
-    readonly transport: LarkBotTransport
-    readonly liveAgent: import('@deepseek-ai/dsh-agent').Agent
-    readonly sessionId: string
-    readonly lead: LarkPendingTurn
-    readonly members: readonly LarkPendingTurn[]
-    readonly decision: AgentDecision
-    readonly groupConfig: LarkGroupConfig | undefined
-    readonly resolvedChatName?: string
-    readonly skipFirstIntermediates: number
-    readonly nowMs: number
-  }): Promise<void> {
-    const {
-      bot,
-      transport,
-      liveAgent,
-      sessionId,
-      lead,
-      members,
-      decision,
-      groupConfig,
-      resolvedChatName,
-      skipFirstIntermediates,
-    } = input
-
-    const leadMsg = lead.inboundMsg!
-    const traceId = lead.traceId || createTraceId()
-    const boundDecision: AgentDecision = { ...decision, routeKey: lead.routeKey }
-    const acquired: AcquiredAgent = {
-      agent: liveAgent,
-      sessionId,
-      routeKey: lead.routeKey,
-      isNew: false,
-      disposeAfter: boundDecision.sessionMode === 'per_message',
-    }
-
-    const batchItems: QueuedWorkerTurnItem[] = members.map((member) => {
-      const mMsg = member.inboundMsg ?? leadMsg
-      const mCancelController = new AbortController()
-      const mDecision: AgentDecision = { ...boundDecision, routeKey: member.routeKey }
-      const mActiveTurn = this.registry.registerActiveTurn({
-        id: member.id,
-        traceId: member.traceId || traceId,
-        botId: member.botId,
-        chatId: member.chatId,
-        ...(member.chatName || resolvedChatName ? { chatName: member.chatName || resolvedChatName } : {}),
-        messageId: member.messageId,
-        routeKey: member.routeKey,
-        replyMode: member.replyMode,
-        trigger: member.trigger,
-        allowSilentEmptyReply: member.allowSilentEmptyReply,
-        ...(member.reactionId ? { reactionId: member.reactionId } : {}),
-        startedAtMs: member.startedAtMs,
-        transport,
-        inboundMsg: mMsg,
-        ...(member.senderName ? { senderName: member.senderName } : {}),
-        cancelController: mCancelController,
-        ...(member.handoffTurns ? { handoffTurns: member.handoffTurns } : {}),
-        sessionId,
-        ...(member.targetTurn !== undefined ? { targetTurn: member.targetTurn } : {}),
-        ...(member.userMessageId ? { userMessageId: member.userMessageId } : {}),
-        ...(member.lastEventSeq !== undefined ? { lastEventSeq: member.lastEventSeq } : {}),
-        intermediateSentCount: member.intermediateSentCount ?? 0,
-        recoveryAttempts: member.recoveryAttempts ?? 0,
-        gracefulRecoveryAttempts: member.gracefulRecoveryAttempts ?? 0,
-      })
-      return {
-        msg: mMsg,
-        decision: mDecision,
-        activeTurn: mActiveTurn,
-        cancelController: mCancelController,
-        mediaCache: new InboundMediaCache(),
-        traceId: mActiveTurn.traceId,
-        ...(member.senderName ? { senderName: member.senderName } : {}),
-        ...(member.handoffTurns ? { handoffTurns: member.handoffTurns } : {}),
-      }
-    })
-    const latestItem = batchItems[batchItems.length - 1]!
-    const executingTurnCtx = buildExecutingTurnContext(
-      bot,
-      latestItem.msg,
-      boundDecision,
-      resolvedChatName,
-    )
-
-    // Synchronously reserve the session slot, active CLI context, and recall/disable tracking BEFORE any `await`.
-    this.host.sessions.markTurnRegistered(sessionId)
-    this.registry.executingTurnBySession.set(sessionId, executingTurnCtx)
-    const untrackCallbacks = batchItems.map((bi) =>
-      this.registry.trackInflightController(
-        bot.id,
-        bi.msg.chatId,
-        bi.msg.chatType,
-        bi.msg.messageId,
-        bi.cancelController,
-      ),
-    )
-    const untrackInflight = () => {
-      for (const fn of untrackCallbacks) fn()
-    }
-    const linkedCancel = this.registry.createBatchCancelBinding(bot.id, () => batchItems)
-
-    let releaseTurnSlot: (() => void) | undefined
-    let shouldDisposeEphemeral = false
-    let shouldArchiveEphemeral = false
-    let trackedRouteKey = lead.routeKey
-    let fellBackToReplay = false
-
-    try {
-      releaseTurnSlot = await this.host.sessions.acquireTurnSlot(
-        sessionId,
-        this.host.shutdownSignal,
-        () => this.host.isDisposed(),
-      )
-      if (!releaseTurnSlot) {
-        for (const bi of batchItems) {
-          this.registry.suspendSingleTurnForRestart(bi.activeTurn, Date.now(), {
-            preserveLiveAgents: true,
-          })
-        }
-        return
-      }
-
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: lead.chatId,
-        ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
-        routeKey: trackedRouteKey,
-        sessionId,
-        traceId,
-        kind: 'lifecycle',
-        summary: '热更新重载完成，已无损续接后台运行中的会话',
-      })
-
-      const isSilenced = () => batchItems.some((i) => i.activeTurn.silencedByControl)
-      const isBatchCancelled = () =>
-        linkedCancel.signal.aborted ||
-        Boolean(this.registry.getBatchDisabledScope(bot.id, batchItems)) ||
-        batchItems.every((i) => this.registry.isTurnRecalled(bot.id, i))
-
-      await Promise.all(
-        members.map((member) =>
-          closePendingTurnOrphanCot(transport, member, 'error', '服务热更新重载，正在继续执行'),
-        ),
-      )
-
-      const cotController = isEligibleForNativeCot(boundDecision)
-        ? this.delivery.createTurnCotController({
-            bot,
-            transport,
-            msg: latestItem.msg,
-            decision: boundDecision,
-            activeTurn: latestItem.activeTurn,
-            sessionId,
-            session: liveAgent.session,
-            canPublish: () =>
-              !isSilenced() &&
-              !isBatchCancelled() &&
-              !this.host.isDisposed(),
-          })
-        : undefined
-      if (cotController) {
-        latestItem.activeTurn.cotController = cotController
-      }
-
-      const execStartedMs = Date.now()
-      const result = await reattachTurnAndCollectReply(this.host.ctx, liveAgent, {
-        ...(lead.targetTurn !== undefined ? { targetTurn: lead.targetTurn } : {}),
-        ...(lead.userMessageId ? { expectedUserMessageId: lead.userMessageId } : {}),
-        expectedFeishuMessageId: lead.messageId,
-        skipFirstIntermediates,
-        signal: this.host.shutdownSignal,
-        cancelSignal: linkedCancel.signal,
-        ...(cotController ? { onCotEvent: (ev) => cotController.push(ev) } : {}),
-        onActivity: (timestampMs) => {
-          for (const bi of batchItems) {
-            this.registry.touchActiveTurnActivity(bi.activeTurn, timestampMs)
-          }
-        },
-        onTurnBound: ({ turn, userMessageId }) => {
-          for (const bi of batchItems) {
-            let changed = false
-            if (bi.activeTurn.targetTurn !== turn) {
-              bi.activeTurn.targetTurn = turn
-              changed = true
-            }
-            if (userMessageId && bi.activeTurn.userMessageId !== userMessageId) {
-              bi.activeTurn.userMessageId = userMessageId
-              changed = true
-            }
-            if (changed) this.registry.persistActiveTurn(bi.activeTurn)
-          }
-        },
-        onEventSeq: (seq) => {
-          for (const bi of batchItems) {
-            if (bi.activeTurn.lastEventSeq === undefined || seq > bi.activeTurn.lastEventSeq) {
-              bi.activeTurn.lastEventSeq = seq
-            }
-          }
-        },
-        onSilencedByTool: () => {
-          if (canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))) {
-            latestItem.activeTurn.silencedByControl = true
-          }
-        },
-        ...(boundDecision.sendIntermediateMessages
-          ? {
-              onIntermediate: this.delivery.createIntermediateDeliveryHandler({
-                bot,
-                transport,
-                latestItem,
-                decision: boundDecision,
-                session: liveAgent.session,
-                executingTurnCtx,
-                isSuppressed: () => isSilenced() || isBatchCancelled(),
-                onRoutePromoted: (nextRouteKey) => {
-                  trackedRouteKey = nextRouteKey
-                },
-              }),
-            }
-          : {}),
-      })
-
-      if (result.outcome === 'not_found') {
-        await this.delivery.closeBatchCot(batchItems, 'interrupted', {
-          notice: '未匹配到运行中会话，已切回恢复流程',
-        })
-        fellBackToReplay = true
-        for (const bi of batchItems) {
-          bi.activeTurn.settled = true
-          bi.activeTurn.reactionRemoved = true
-          this.registry.activeTurns.delete(bi.activeTurn.id)
-        }
-        this.host.onActivityChange?.()
-        if (this.registry.executingTurnBySession.get(sessionId) === executingTurnCtx) {
-          this.registry.executingTurnBySession.delete(sessionId)
-        }
-        linkedCancel.dispose()
-        this.host.sessions.markTurnFinished(sessionId)
-        releaseTurnSlot()
-        releaseTurnSlot = undefined
-
-        if (canAutoResumePendingTurn(lead, Date.now(), { phase: 'startup' })) {
-          this.launchReplayRecoveryTask({
-            bot,
-            transport,
-            item: lead,
-            peerItems: members.slice(0, -1),
-            groupConfig,
-            nowMs: Date.now(),
-          })
-        } else {
-          for (const member of members) {
-            this.host.store.deletePendingTurn(member.id)
-          }
-          for (const peer of members.slice(0, -1)) {
-            if (peer.reactionId) {
-              await transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {})
-            }
-          }
-          await this.delivery.deliverInterruptedTurnCleanup({
-            transport,
-            turn: lead,
-            intermediateSentCount: skipFirstIntermediates,
-            auditSummary: '本轮执行因服务重载中断',
-            replyText: '本轮执行因服务重载中断，可重新回复继续。',
-          })
-        }
-        return
-      }
-
-      const allowSilentBatch = canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))
-      if (result.silencedByTool && allowSilentBatch) {
-        latestItem.activeTurn.silencedByControl = true
-      }
-      const willSilentSkip =
-        allowSilentBatch &&
-        !normalizeReplyText(result.replyText, { allowSilentSentinel: true }) &&
-        batchItems.every((bi) => bi.activeTurn.intermediateSentCount === 0)
-      await this.delivery.closeBatchCot(
-        batchItems,
-        isBatchCancelled() ? 'interrupted' : isSilenced() || willSilentSkip ? 'silent' : 'done',
-        isBatchCancelled() ? { notice: '执行已取消' } : {},
-      )
-      const execMs = Math.max(0, Date.now() - execStartedMs)
-      const settlement = await this.delivery.settleBatchReply({
-        bot,
-        transport,
-        groupConfig,
-        ...(resolvedChatName ? { resolvedChatName } : {}),
-        acquired,
-        batchItems,
-        effectiveDecision: { ...boundDecision, routeKey: trackedRouteKey },
-        replyText: result.replyText,
-        startedMs: lead.startedAtMs,
-        queueWaitMs: 0,
-        execMs,
-        reattachedFromHotReload: true,
-      })
-      shouldDisposeEphemeral = settlement.dispose
-      shouldArchiveEphemeral = settlement.archive
-    } catch (err) {
-      const failure = await this.delivery.handleBatchFailure({
-        bot,
-        transport,
-        msg: leadMsg,
-        decision: boundDecision,
-        ...(resolvedChatName ? { resolvedChatName } : {}),
-        activeTurn: latestItem.activeTurn,
-        batchItems,
-        acquiredRef: acquired,
-        trackedSessionId: sessionId,
-        err,
-      })
-      shouldDisposeEphemeral = failure.dispose
-      shouldArchiveEphemeral = failure.archive
-    } finally {
-      if (!fellBackToReplay) {
-        if (this.registry.executingTurnBySession.get(sessionId) === executingTurnCtx) {
-          this.registry.executingTurnBySession.delete(sessionId)
-        }
-        linkedCancel.dispose()
-        for (const bi of batchItems) {
-          if (!bi.activeTurn.reactionRemoved && bi.activeTurn.reactionId) {
-            bi.activeTurn.reactionRemoved = true
-            await transport
-              .removeReaction(bi.msg.messageId, bi.activeTurn.reactionId)
-              .catch(() => {})
-          }
-        }
-        const otherTurnsInFlight = this.host.sessions.markTurnFinished(sessionId)
-        if (!otherTurnsInFlight && shouldDisposeEphemeral) {
-          await this.host.sessions
-            .disposeEphemeral(sessionId, trackedRouteKey, { archive: shouldArchiveEphemeral })
-            .catch(() => {})
-        }
-        releaseTurnSlot?.()
-      }
-      untrackInflight()
-    }
-  }
-
-  private async deliverRecoveredCompletedTurn(input: {
-    readonly bot: LarkBotConfig | undefined
-    readonly transport: LarkBotTransport
-    readonly turn: LarkPendingTurn
-    readonly peerTurns?: readonly LarkPendingTurn[]
-    readonly groupConfig: LarkGroupConfig | undefined
-    readonly replyText: string
-    readonly missedIntermediates?: readonly string[]
-    readonly silencedByTool: boolean
-    readonly fromHotReload?: boolean
-  }): Promise<void> {
-    const {
-      bot,
-      transport,
-      turn,
-      peerTurns = [],
-      groupConfig,
-      replyText,
-      missedIntermediates = [],
-      silencedByTool,
-      fromHotReload = false,
-    } = input
-    const allowSilentTurn = canSilenceTurnBatch([turn, ...peerTurns])
-    const effectiveSilencedByTool = silencedByTool && allowSilentTurn
-    const interceptedSilentSentinel =
-      !effectiveSilencedByTool && !allowSilentTurn && isSilentReplySentinel(replyText)
-    const normalized = effectiveSilencedByTool
-      ? ''
-      : normalizeReplyText(replyText, { allowSilentSentinel: true })
-    const isSilent = effectiveSilencedByTool || (allowSilentTurn && !normalized)
-    if (turn.reactionId) {
-      await transport.removeReaction(turn.messageId, turn.reactionId).catch(() => {})
-    }
-    for (const peer of peerTurns) {
-      if (peer.reactionId) {
-        await transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {})
-      }
-    }
-    const recoveredSender = this.hydrator.resolveTelemetrySender(
-      turn.botId,
-      transport,
-      turn.inboundMsg,
-      turn.senderName,
-    )
-    if (isSilent) {
-      this.host.store.recordMetric({
-        botId: turn.botId,
-        chatId: turn.chatId,
-        ...(turn.inboundMsg?.chatType ? { chatType: turn.inboundMsg.chatType } : {}),
-        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
-        trigger: turn.trigger,
-        silenceSource: effectiveSilencedByTool ? 'control' : 'sentinel',
-        ...recoveredSender,
-        kind: 'silent_skip',
-      })
-      this.host.store.recordEvent({
-        botId: turn.botId,
-        chatId: turn.chatId,
-        ...(turn.chatName ? { chatName: turn.chatName } : {}),
-        routeKey: turn.routeKey,
-        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
-        ...(turn.traceId ? { traceId: turn.traceId } : {}),
-        kind: 'silent_skip',
-        summary: fromHotReload ? '热更新期间后台会话已静默完成' : '服务重启后检测到原回合已静默完成',
-      })
-      return
-    }
-
-    const sendIntermediateEnabled = Boolean(
-      bot &&
-        (groupConfig?.intermediateMessages === 'on'
-          ? true
-          : groupConfig?.intermediateMessages === 'off'
-            ? false
-            : bot.sendIntermediateMessages),
-    )
-    let sentMissedIntermediates = 0
-    if (sendIntermediateEnabled && missedIntermediates.length > 0 && bot) {
-      const cardBot = resolveEffectiveCardBot(bot, groupConfig)
-      for (const part of missedIntermediates) {
-        const cleanPart = normalizeReplyText(part, { allowSilentSentinel: true })
-        if (!cleanPart) continue
-        const card =
-          cardBot.useInteractiveCard && turn.sessionId
-            ? buildReplyCard({
-                markdown: cleanPart,
-                bot: cardBot,
-                sessionUrl: this.host.sessionWebUrl(turn.sessionId),
-              })
-            : undefined
-        await transport
-          .sendReply({
-            chatId: turn.chatId,
-            replyToMessageId: turn.messageId,
-            replyMode: turn.replyMode,
-            ...(card ? { card } : { text: cleanPart }),
-          })
-          .then(() => {
-            sentMissedIntermediates += 1
-          })
-          .catch(() => {})
-      }
-    }
-
-    const text =
-      normalized ||
-      (sentMissedIntermediates > 0
-        ? ''
-        : interceptedSilentSentinel
-          ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
-          : '（已完成，无文本输出）')
-    if (text) {
-      const useCard = bot
-        ? resolveEffectiveCardBot(bot, groupConfig).useInteractiveCard
-        : false
-      const card =
-        useCard && bot && turn.sessionId
-          ? buildReplyCard({
-              markdown: text,
-              bot: resolveEffectiveCardBot(bot, groupConfig),
-              sessionUrl: this.host.sessionWebUrl(turn.sessionId),
-            })
-          : undefined
-      await transport
-        .sendReply({
-          chatId: turn.chatId,
-          replyToMessageId: turn.messageId,
-          replyMode: turn.replyMode,
-          ...(card ? { card } : { text }),
-        })
-        .catch(() => {})
-    }
-    this.host.store.markBindingReplied(turn.routeKey)
-    this.host.store.recordMetric({
-      botId: turn.botId,
-      chatId: turn.chatId,
-      ...(turn.inboundMsg?.chatType ? { chatType: turn.inboundMsg.chatType } : {}),
-      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
-      trigger: turn.trigger,
-      ...recoveredSender,
-      ...(turn.chatName ? { chatName: turn.chatName } : {}),
-      kind: 'replied',
-      latencyMs: Date.now() - turn.startedAtMs,
-    })
-    const prefix = fromHotReload
-      ? '热更新期间后台会话已完成，已无损续传补发'
-      : '服务重启后检测到原回合已完成，已补发回复'
-    this.host.store.recordEvent({
-      botId: turn.botId,
-      chatId: turn.chatId,
-      ...(turn.chatName ? { chatName: turn.chatName } : {}),
-      routeKey: turn.routeKey,
-      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
-      ...(turn.traceId ? { traceId: turn.traceId } : {}),
-      durationMs: Date.now() - turn.startedAtMs,
-      kind: 'reply',
-      summary:
-        sentMissedIntermediates > 0
-          ? `${prefix}（${sentMissedIntermediates} 条过程消息${text ? ` + 最终回复 ${text.length} 字` : ''}）`
-          : interceptedSilentSentinel
-            ? `${prefix}，已拦截非静默轮次的 <no_reply/> 并回退兜底回复（${text.length} 字）`
-            : `${prefix}（${text.length} 字）`,
-    })
   }
 }

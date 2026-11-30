@@ -20,6 +20,7 @@ import {
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
 import { buildRuntimeConcurrencyKey } from '../runtime-concurrency.js'
 import { bindingHasNativeThread, type AgentDecision } from '../session-coordinator.js'
+import { resolveExistingBindingDecision } from '../session-resume-policy.js'
 import type { LlmTriageService } from '../triage-service.js'
 import type { LarkSessionBinding } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
@@ -57,35 +58,22 @@ function tierTargetCooldownKey(
 }
 
 /**
- * Applies persisted binding routeKey & runtime pinning (from `/model` or
- * 3-tier routing) onto a turn's effective `AgentDecision`.
+ * Applies persisted binding routeKey & bound runtime identity (including `/model`,
+ * 3-tier routing, and existing-session runtime/profile lock across default config edits)
+ * onto a turn's effective `AgentDecision`.
  */
 export function applyPinnedBindingRuntime(
   decision: AgentDecision,
   acquiredRouteKey: string,
   activeBinding: LarkSessionBinding | undefined,
 ): AgentDecision {
-  if (acquiredRouteKey === decision.routeKey && !activeBinding?.runtimePinned) {
-    return decision
+  if (!activeBinding) {
+    return acquiredRouteKey === decision.routeKey
+      ? decision
+      : { ...decision, routeKey: acquiredRouteKey }
   }
-  return {
-    ...decision,
-    routeKey: acquiredRouteKey,
-    ...(activeBinding?.runtimePinned
-      ? {
-          agentPreset: activeBinding.agentPreset,
-          ...(activeBinding.runtimeProfileId
-            ? { runtimeProfileId: activeBinding.runtimeProfileId }
-            : { runtimeProfileId: undefined }),
-          ...(activeBinding.model ? { model: activeBinding.model } : { model: undefined }),
-          ...(activeBinding.reasoningEffort
-            ? { reasoningEffort: activeBinding.reasoningEffort }
-            : { reasoningEffort: undefined }),
-          runtimePinned: true,
-          ...(activeBinding.routedTier ? { routedTier: activeBinding.routedTier } : {}),
-        }
-      : {}),
-  }
+  const bound = resolveExistingBindingDecision(decision, activeBinding)
+  return bound.routeKey === acquiredRouteKey ? bound : { ...bound, routeKey: acquiredRouteKey }
 }
 
 /**

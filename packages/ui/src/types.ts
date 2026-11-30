@@ -1153,6 +1153,17 @@ export type PluginUpdateFailureCode =
   | 'install_failed'
   | 'unknown'
 
+export interface HotReloadRecoveryReport {
+  recordedAtMs: number
+  reattachedCount: number
+  completedDuringSwapCount: number
+  resumedSameSessionCount: number
+  fallbackNewSessionCount: number
+  failedCount: number
+  queuedFollowupCount: number
+  details?: string[]
+}
+
 export interface PluginUpdateOperation {
   operationId: string
   status: PluginUpdateOpStatus
@@ -1169,6 +1180,7 @@ export interface PluginUpdateOperation {
   restartRequired: boolean
   preservedTurns?: number
   seamlessBridgeSwap?: boolean
+  recoveryReport?: HotReloadRecoveryReport
   error?: string
 }
 

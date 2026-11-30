@@ -22,6 +22,16 @@ import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { ExternalAgent } from './external-agent.js'
 import type { CompatibleInboxProjectionState } from './inbox.js'
+import {
+  claimExternalAgentsFromHotReload,
+  resolveHostAgentsService,
+  resolveHostRootContext,
+  resolveHostSessionsService,
+  stashExternalAgentForHotReload,
+  type ExternalAgentHostBridge,
+  type ExternalAgentTeardownReason,
+  type ManagedLiveExternalAgentEntry,
+} from './runtime-handoff.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import type { ExternalRuntimeRegistry } from './runtime/registry.js'
 import { effectivePresetOfSession } from './runtime/session-runtime-state.js'
@@ -120,15 +130,25 @@ export interface ExternalAgentRouterOptions {
   readonly captured: CapturedAgentLoop
   readonly idleEvictMs: number
   readonly teardownIdleGraceMs?: number
+  /**
+   * Optional instance scope key enabling cross-hot-reload adoption of surviving
+   * running `ExternalAgent` instances across `workmate-runtimes` reloads.
+   */
+  readonly handoffScopeKey?: string
 }
 
 export interface ManagedExternalAgentRouterDisposeOptions {
   /**
    * When true (during a WorkMate hot-reload self-swap), idle external agents are
-   * torn down immediately while actively running external agents are allowed to
-   * finish their in-flight turn before cleaning up in the background.
+   * torn down immediately while actively running external agents survive reload.
    */
   readonly preserveRunning?: boolean
+  /**
+   * When provided alongside `preserveRunning: true`, running agents are parked in
+   * the process-global handoff table for adoption by the reloaded router instead of
+   * being evicted once their current turn completes.
+   */
+  readonly handoffScopeKey?: string
 }
 
 export interface ManagedExternalAgentRouterDisposeResult {
@@ -233,14 +253,35 @@ export function createExternalAgentRouter(
     captured,
     idleEvictMs,
     teardownIdleGraceMs = DEFAULT_TEARDOWN_IDLE_GRACE_MS,
+    handoffScopeKey,
   }: ExternalAgentRouterOptions,
 ): ManagedExternalAgentRouter {
+  const hostCtx = resolveHostRootContext(ctx)
+  const hostAgents = resolveHostAgentsService(ctx)
+  const hostSessions = resolveHostSessionsService(ctx)
   let active = true
-  const liveEntries = new Set<{
-    readonly agent: ExternalAgent
-    readonly dispose: () => Promise<void>
-  }>()
+  const liveEntries = new Set<ManagedLiveExternalAgentEntry>()
   const inFlightOps = new Set<Promise<unknown>>()
+
+  const routerHostBridge: ExternalAgentHostBridge = {
+    resolveRuntime: (s) => registry.resolve(effectivePresetOfSession(s.header, s.snapshotEvents())),
+    resolveProfile: (runtimeId, profileId) => registry.getProfile(runtimeId, profileId),
+    resolveCatalogModels: (providerId, runtimeId, profileId) =>
+      runtimeId && profileId
+        ? registry.listModelsForRuntime(runtimeId, profileId)
+        : registry.listModelsForProvider(providerId),
+    onExternalBinding: (externalId, sid) => registry.registerExternalSession(externalId, sid),
+  }
+
+  if (handoffScopeKey) {
+    const reclaimedEntries = claimExternalAgentsFromHotReload(handoffScopeKey)
+    for (const reclaimed of reclaimedEntries) {
+      reclaimed.rebindRouterHost(routerHostBridge, () => {
+        liveEntries.delete(reclaimed)
+      })
+      liveEntries.add(reclaimed)
+    }
+  }
 
   const trackOp = <T>(op: Promise<T>): Promise<T> => {
     inFlightOps.add(op)
@@ -265,13 +306,13 @@ export function createExternalAgentRouter(
       throw new Error(`external agent "${session.id}" creation aborted: router is not active`)
     }
 
-    const lastTurn = ctx.agents.turnBoundaryOf(session).lastTurn
+    const lastTurn = hostAgents.turnBoundaryOf(session).lastTurn
     const agent = new ExternalAgent({
-      rootCtx: ctx,
+      rootCtx: hostCtx,
       id: session.id,
       runtime,
-      resolveRuntime: (s) => registry.resolve(effectivePresetOfSession(s.header, s.snapshotEvents())),
-      resolveProfile: (runtimeId, profileId) => registry.getProfile(runtimeId, profileId),
+      resolveRuntime: routerHostBridge.resolveRuntime,
+      resolveProfile: routerHostBridge.resolveProfile,
       idleEvictMs,
       options: agentOptions,
       session,
@@ -280,16 +321,14 @@ export function createExternalAgentRouter(
         inbox: captured.inboxProjection.readerFor(session),
       },
       lastTurn,
-      resolveCatalogModels: (providerId, runtimeId, profileId) =>
-        runtimeId && profileId
-          ? registry.listModelsForRuntime(runtimeId, profileId)
-          : registry.listModelsForProvider(providerId),
-      onExternalBinding: (externalId, sid) => registry.registerExternalSession(externalId, sid),
+      resolveCatalogModels: routerHostBridge.resolveCatalogModels,
+      onExternalBinding: (externalId, sid) =>
+        routerHostBridge.onExternalBinding(externalId, String(sid)),
     })
 
     let detachAgent: (() => void) | undefined
-    const detachSession = agent.ctx.sessions.enter(session)
-    agent.ctx.sessions.announce(session)
+    const detachSession = hostSessions.enter(session)
+    hostSessions.announce(session)
     agent.inbox.restoreInterrupted()
 
     let setupDone = false
@@ -307,10 +346,15 @@ export function createExternalAgentRouter(
     let disposing: Promise<void> | undefined
     let untrack: () => void = () => {}
 
-    const teardown = (): Promise<void> => {
+    const teardown = (reason: ExternalAgentTeardownReason): Promise<void> => {
       teardownRequested = true
       return (disposing ??= (async () => {
         await setupSettled
+        if (agent.status === 'running') {
+          hostCtx.logger?.warn?.(
+            `[workmate-runtimes] tearing down running external agent "${session.id}" (reason=${reason})`,
+          )
+        }
         let idleOutcome: 'settled' | 'timeout' = 'settled'
         try {
           agent.cancel({ kind: 'disposed' })
@@ -355,9 +399,9 @@ export function createExternalAgentRouter(
     }
 
     let unfollowOwner: (() => unknown) | undefined
-    const dispose = async (): Promise<void> => {
+    const dispose = async (reason: ExternalAgentTeardownReason = 'handle-dispose'): Promise<void> => {
       try {
-        await teardown()
+        await teardown(reason)
       } finally {
         untrack()
         const releaseOwner = unfollowOwner
@@ -368,7 +412,15 @@ export function createExternalAgentRouter(
       }
     }
 
-    const liveEntry = { agent, dispose }
+    const liveEntry: ManagedLiveExternalAgentEntry = {
+      sessionId: String(session.id),
+      agent,
+      dispose,
+      rebindRouterHost(nextBridge, nextUntrack) {
+        untrack = nextUntrack
+        agent.rebindHost(nextBridge)
+      },
+    }
     liveEntries.add(liveEntry)
     untrack = () => {
       liveEntries.delete(liveEntry)
@@ -376,7 +428,7 @@ export function createExternalAgentRouter(
 
     try {
       unfollowOwner = ownerCtx.effect(
-        () => () => teardown(),
+        () => () => teardown('owner-dispose'),
         `externalAgent.lifecycle(${session.id})`,
       )
       if (!active || teardownRequested) {
@@ -387,8 +439,8 @@ export function createExternalAgentRouter(
         throw new Error(`external agent "${session.id}" setup aborted: disposed during setup`)
       }
       commit?.commit()
-      detachAgent = ctx.agents.enter(agent)
-      await ctx.agents.announce(agent, source)
+      detachAgent = hostAgents.enter(agent)
+      await hostAgents.announce(agent, source)
       if (!active || teardownRequested) {
         throw new Error(`external agent "${session.id}" setup aborted: disposed during announce`)
       }
@@ -402,13 +454,13 @@ export function createExternalAgentRouter(
       }
     } catch (err) {
       markSetupDone()
-      await dispose().catch(() => {})
+      await dispose('setup-error').catch(() => {})
       throw err
     }
 
     return {
       agent,
-      dispose,
+      dispose: () => dispose('handle-dispose'),
     }
   }
 
@@ -425,7 +477,7 @@ export function createExternalAgentRouter(
       return await trackOp(
         (async () => {
           const preparation = SessionPreparation.create(
-            ctx.sessions.prepare(options.sessionId, {
+            hostSessions.prepare(options.sessionId, {
               ...(options.seed === undefined ? {} : { seed: options.seed }),
               ...(options.meta === undefined ? {} : { meta: options.meta }),
               ...(options.inheritedEventCount === undefined
@@ -433,7 +485,8 @@ export function createExternalAgentRouter(
                 : { inheritedEventCount: options.inheritedEventCount }),
             }),
           )
-          const persistence = ctx.get('sessionPersistence')
+          const persistence =
+            hostCtx.get('sessionPersistence') ?? ctx.get('sessionPersistence')
           let stored: { readonly handle: SessionHandle } | undefined
           try {
             if (persistence) {
@@ -469,7 +522,8 @@ export function createExternalAgentRouter(
     },
 
     async resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
-      const persistence = ctx.get('sessionPersistence')
+      const persistence =
+        hostCtx.get('sessionPersistence') ?? ctx.get('sessionPersistence')
       if (!persistence) {
         return await captured.nativeFactory.resume(ownerCtx, options)
       }
@@ -501,7 +555,7 @@ export function createExternalAgentRouter(
             const closers = interruptedTurnClosers(coldRead.events)
             if (closers.length > 0) await handle.append(closers)
             preparation = SessionPreparation.create(
-              ctx.sessions.prepare(options.resumeSessionId, {
+              hostSessions.prepare(options.resumeSessionId, {
                 seed: [...coldRead.events, ...closers],
                 meta: structuredClone(handle.header),
                 inheritedEventCount: handle.inheritedEventCount,
@@ -539,6 +593,7 @@ export function createExternalAgentRouter(
     ): Promise<ManagedExternalAgentRouterDisposeResult> {
       active = false
       const preserveRunning = Boolean(options?.preserveRunning)
+      const disposeScopeKey = options?.handoffScopeKey
       const deferredCleanups: Promise<void>[] = []
 
       const drainEntries = async (): Promise<void> => {
@@ -547,12 +602,16 @@ export function createExternalAgentRouter(
         for (const entry of snapshot) {
           if (preserveRunning && entry.agent.status === 'running') {
             liveEntries.delete(entry)
-            const deferred = Promise.resolve(entry.agent.whenIdle())
-              .catch(() => {})
-              .finally(() => entry.dispose().catch(() => {}))
-            deferredCleanups.push(deferred)
+            if (disposeScopeKey) {
+              stashExternalAgentForHotReload(disposeScopeKey, entry)
+            } else {
+              const deferred = Promise.resolve(entry.agent.whenIdle())
+                .catch(() => {})
+                .finally(() => entry.dispose('router-dispose').catch(() => {}))
+              deferredCleanups.push(deferred)
+            }
           } else {
-            immediate.push(entry.dispose)
+            immediate.push(() => entry.dispose('router-dispose'))
           }
         }
         if (immediate.length > 0) {

@@ -48,10 +48,41 @@ interface DetachedHandleEntry {
   orphanTimer?: ReturnType<typeof setTimeout>
 }
 
+export interface HotReloadRecoveryReport {
+  readonly recordedAtMs: number
+  /** Turns seamlessly reattached to a surviving live host agent with zero replay. */
+  readonly reattachedCount: number
+  /** Turns that completed during the reload gap and had replies delivered without replay. */
+  readonly completedDuringSwapCount: number
+  /** Turns that fell back to cold resume on the SAME original sessionId. */
+  readonly resumedSameSessionCount: number
+  /** Turns that had to fall back to creating a brand-new sessionId. */
+  readonly fallbackNewSessionCount: number
+  /** Turns that could not be recovered (expired or non-recoverable failure). */
+  readonly failedCount: number
+  /** Queued follow-up turns preserved and re-enqueued behind primary turns. */
+  readonly queuedFollowupCount: number
+  /** Optional concise reasons when any turn fell back to a new session or failed. */
+  readonly details?: readonly string[]
+}
+
+export interface HotReloadRecoveryDelta {
+  readonly reattachedCount?: number
+  readonly completedDuringSwapCount?: number
+  readonly resumedSameSessionCount?: number
+  readonly fallbackNewSessionCount?: number
+  readonly failedCount?: number
+  readonly queuedFollowupCount?: number
+  readonly detail?: string
+}
+
 interface GlobalHotReloadHandoffState {
   readonly activeSwaps: Map<string, SwapMarker>
   readonly detachedHandles: Map<string, DetachedHandleEntry>
+  readonly recoveryReports: Map<string, HotReloadRecoveryReport>
 }
+
+const MAX_RECOVERY_DETAILS = 12
 
 function getGlobalHandoffState(): GlobalHotReloadHandoffState {
   const g = globalThis as Record<PropertyKey, unknown>
@@ -60,8 +91,12 @@ function getGlobalHandoffState(): GlobalHotReloadHandoffState {
     state = {
       activeSwaps: new Map(),
       detachedHandles: new Map(),
+      recoveryReports: new Map(),
     }
     g[GLOBAL_HANDOFF_KEY] = state
+  } else if (!state.recoveryReports) {
+    ;(state as { recoveryReports: Map<string, HotReloadRecoveryReport> }).recoveryReports =
+      new Map()
   }
   return state
 }
@@ -250,15 +285,117 @@ export async function sweepUnclaimedDetachedHandles(
   return toDispose.length
 }
 
+export function recordHotReloadRecoveryReport(
+  dataDir: string,
+  report: HotReloadRecoveryReport,
+): HotReloadRecoveryReport {
+  const key = normalizeDataDirKey(dataDir)
+  const bounded: HotReloadRecoveryReport = {
+    ...report,
+    ...(report.details?.length
+      ? { details: report.details.slice(0, MAX_RECOVERY_DETAILS) }
+      : {}),
+  }
+  getGlobalHandoffState().recoveryReports.set(key, bounded)
+  return bounded
+}
+
+export function updateHotReloadRecoveryReport(
+  dataDir: string,
+  delta: HotReloadRecoveryDelta,
+  nowMs = Date.now(),
+): HotReloadRecoveryReport {
+  const key = normalizeDataDirKey(dataDir)
+  const state = getGlobalHandoffState()
+  const prev = state.recoveryReports.get(key)
+  const nextDetails = [
+    ...(prev?.details ?? []),
+    ...(delta.detail ? [delta.detail] : []),
+  ].slice(0, MAX_RECOVERY_DETAILS)
+  const next: HotReloadRecoveryReport = {
+    recordedAtMs: nowMs,
+    reattachedCount: (prev?.reattachedCount ?? 0) + (delta.reattachedCount ?? 0),
+    completedDuringSwapCount:
+      (prev?.completedDuringSwapCount ?? 0) + (delta.completedDuringSwapCount ?? 0),
+    resumedSameSessionCount:
+      (prev?.resumedSameSessionCount ?? 0) + (delta.resumedSameSessionCount ?? 0),
+    fallbackNewSessionCount:
+      (prev?.fallbackNewSessionCount ?? 0) + (delta.fallbackNewSessionCount ?? 0),
+    failedCount: (prev?.failedCount ?? 0) + (delta.failedCount ?? 0),
+    queuedFollowupCount: (prev?.queuedFollowupCount ?? 0) + (delta.queuedFollowupCount ?? 0),
+    ...(nextDetails.length > 0 ? { details: nextDetails } : {}),
+  }
+  state.recoveryReports.set(key, next)
+  return next
+}
+
+export function clearHotReloadRecoveryReport(dataDir: string): void {
+  const key = normalizeDataDirKey(dataDir)
+  getGlobalHandoffState().recoveryReports.delete(key)
+}
+
+export function getHotReloadRecoveryReport(
+  dataDir: string,
+  sinceMs?: number,
+): HotReloadRecoveryReport | undefined {
+  const key = normalizeDataDirKey(dataDir)
+  const report = getGlobalHandoffState().recoveryReports.get(key)
+  if (!report) return undefined
+  if (sinceMs !== undefined && report.recordedAtMs < sinceMs) return undefined
+  return report
+}
+
+/**
+ * Format a truthful user-facing summary for a completed WorkMate hot-reload update,
+ * distinguishing seamless live reattach from same-session cold resume and fallbacks.
+ */
+export function formatHotReloadSuccessMessage(
+  summary: string,
+  preservedTurns: number,
+  report?: HotReloadRecoveryReport,
+): string {
+  if (!report) {
+    return preservedTurns > 0
+      ? `已无损热更新至 ${summary}（已自动续接 ${preservedTurns} 个后台运行中的会话）`
+      : `已免重启热更新至 ${summary}`
+  }
+
+  const seamless = Math.max(0, report.reattachedCount) + Math.max(0, report.completedDuringSwapCount)
+  const resumedSame = Math.max(0, report.resumedSameSessionCount)
+  const fallbackNew = Math.max(0, report.fallbackNewSessionCount)
+  const failed = Math.max(0, report.failedCount)
+  const queued = Math.max(0, report.queuedFollowupCount)
+
+  const parts: string[] = []
+  if (seamless > 0) parts.push(`原位无损续接 ${seamless} 个会话`)
+  if (resumedSame > 0) parts.push(`同会话冷恢复 ${resumedSame} 个`)
+  if (fallbackNew > 0) parts.push(`降级新建 ${fallbackNew} 个`)
+  if (failed > 0) parts.push(`未恢复中断 ${failed} 个`)
+  if (queued > 0) parts.push(`顺序承接 ${queued} 条排队追问`)
+
+  if (parts.length === 0) {
+    return preservedTurns > 0
+      ? `已无损热更新至 ${summary}（已自动续接 ${preservedTurns} 个后台运行中的会话）`
+      : `已免重启热更新至 ${summary}`
+  }
+
+  const fullySeamless = resumedSame === 0 && fallbackNew === 0 && failed === 0
+  return fullySeamless
+    ? `已无损热更新至 ${summary}（${parts.join('，')}）`
+    : `已热更新至 ${summary}（${parts.join('，')}）`
+}
+
 /** Reset global handoff state (intended strictly for unit tests). */
 export async function resetGlobalHotReloadHandoffForTest(dataDir?: string): Promise<void> {
   const state = getGlobalHandoffState()
   if (dataDir) {
     clearBridgeHotReloadSwap(dataDir)
+    clearHotReloadRecoveryReport(dataDir)
     await sweepUnclaimedDetachedHandles(dataDir, { forceAll: true })
     return
   }
   state.activeSwaps.clear()
+  state.recoveryReports.clear()
   const entries = [...state.detachedHandles.values()]
   state.detachedHandles.clear()
   for (const entry of entries) {

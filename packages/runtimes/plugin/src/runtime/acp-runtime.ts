@@ -25,6 +25,10 @@ import type {
   WorkmateApprovalScopeService,
 } from '../types.js'
 import {
+  claimAcpPoolFromHotReload,
+  stashAcpPoolForHotReload,
+} from '../runtime-handoff.js'
+import {
   AcpRuntimePool,
   detectAcpExecutorError,
   resolveDefaultInstanceScopeKey,
@@ -47,6 +51,7 @@ export interface CreateAcpRuntimeOptions {
   readonly idleEvictMs?: number
   readonly onWarn?: (message: string) => void
   readonly pool?: AcpRuntimePool
+  readonly handoffScopeKey?: string
 }
 
 async function extractAcpPromptBlocks(
@@ -303,8 +308,20 @@ export function createAcpRuntime(
   options: CreateAcpRuntimeOptions = {},
 ): ExternalRuntimeDefinition {
   let cachedAuthMethods: readonly ExternalRuntimeAuthMethod[] | undefined
+  const reclaimedPool =
+    !options.pool && spec.poolProcesses && options.handoffScopeKey
+      ? claimAcpPoolFromHotReload(options.handoffScopeKey, spec.id)
+      : undefined
+  if (reclaimedPool) {
+    reclaimedPool.rebindConfig({
+      spec,
+      ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
+      ...(options.onWarn ? { logger: options.onWarn } : {}),
+    })
+  }
   const pool =
     options.pool ??
+    reclaimedPool ??
     (spec.poolProcesses
       ? new AcpRuntimePool({
           spec,
@@ -363,6 +380,8 @@ export function createAcpRuntime(
     ...(pool
       ? {
           invalidateProfile: (profileId?: string) => pool.invalidateProfile(profileId),
+          disposeForHotReload: (scopeKey: string) =>
+            stashAcpPoolForHotReload(scopeKey, spec.id, pool),
           dispose: () => pool.disposeAll(),
         }
       : {}),

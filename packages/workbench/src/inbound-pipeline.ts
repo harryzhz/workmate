@@ -638,7 +638,17 @@ export class InboundPipeline {
       ]
 
       try {
-        const acquired = await this.host.sessions.acquireAgent(bot, msg, routedDecision)
+        const acquired = await this.host.sessions.acquireAgent(bot, msg, routedDecision, {
+          ...(recovery?.forceResumeSessionId
+            ? { forceResumeSessionId: recovery.forceResumeSessionId }
+            : {}),
+          signal: this.host.shutdownSignal,
+        })
+        recovery?.onSessionAcquired?.({
+          ...(recovery.previousSessionId ? { previousSessionId: recovery.previousSessionId } : {}),
+          acquiredSessionId: acquired.sessionId,
+          isNew: acquired.isNew,
+        })
         acquiredRef = acquired
         trackedSessionId = acquired.sessionId
         activeTurn.sessionId = trackedSessionId
@@ -792,6 +802,7 @@ export class InboundPipeline {
         releaseTurnSlot = slot.release
         finishBatch = slot.finishBatch
         batchItems = slot.items
+        recovery?.onTurnSlotAcquired?.()
         const sessionWaitMs = Math.max(0, Date.now() - sessionSlotWaitStartMs)
 
         const preExecDisabled = this.registry.getBatchDisabledScope(bot.id, batchItems)

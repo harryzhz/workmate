@@ -8,6 +8,7 @@ import {
   type ManagedExternalAgentRouter,
 } from './agent-loop-bridge.js'
 import { ExternalCatalogLlmAdapter } from './catalog-adapter.js'
+import { resolveDefaultInstanceScopeKey } from './runtime/acp-pool.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import { createExternalRuntimeRegistry } from './runtime/registry.js'
 import type {
@@ -107,10 +108,12 @@ function isWorkmateHotReloadSwapping(): boolean {
 }
 
 export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise<void> {
+  const handoffScopeKey = resolveDefaultInstanceScopeKey(config.dataDir)
   const registry = createExternalRuntimeRegistry(config.runtimes, {
     ...(config.dataDir?.trim() ? { dataDir: config.dataDir.trim() } : {}),
     idleEvictMs: config.idleEvictMs,
     catalogTtlMs: config.catalogTtlMs,
+    handoffScopeKey,
     onWarn: (msg) => ctx.logger.warn(msg),
   })
   let activeRouter: ManagedExternalAgentRouter | undefined
@@ -126,10 +129,15 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
       const preserveRunning = isWorkmateHotReloadSwapping()
       let deferredCleanups: readonly Promise<void>[] = []
       try {
-        const disposeRes = await activeRouter?.dispose({ preserveRunning })
+        const disposeRes = await activeRouter?.dispose({
+          preserveRunning,
+          ...(preserveRunning ? { handoffScopeKey } : {}),
+        })
         deferredCleanups = disposeRes?.deferredCleanups ?? []
       } finally {
-        if (deferredCleanups.length > 0) {
+        if (preserveRunning) {
+          await registry.dispose({ preserveForHotReload: true, handoffScopeKey })
+        } else if (deferredCleanups.length > 0) {
           // Keep driver pools alive until preserved in-flight external turns finish, then clean up.
           void Promise.allSettled(deferredCleanups).finally(() => {
             void registry.dispose().catch(() => {})
@@ -252,6 +260,7 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
     registry,
     captured,
     idleEvictMs: config.idleEvictMs,
+    handoffScopeKey,
   })
   activeRouter = router
   unregisterFactory = ctx.agents.setFactory(router)
@@ -269,6 +278,14 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
 
 export { ExternalAgent } from './external-agent.js'
 export { effectivePresetOfSession } from './agent-loop-bridge.js'
+export {
+  claimAcpPoolFromHotReload,
+  claimExternalAgentsFromHotReload,
+  resetGlobalRuntimeHandoffForTest,
+  resolveHostRootContext,
+  stashAcpPoolForHotReload,
+  stashExternalAgentForHotReload,
+} from './runtime-handoff.js'
 export { ExternalCatalogLlmAdapter, type CatalogModelEntry } from './catalog-adapter.js'
 export { ExternalAgentInbox } from './inbox.js'
 export { ExternalStepRecorder } from './step-recorder.js'

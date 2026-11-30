@@ -14,6 +14,7 @@ import {
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { IssuedConsoleLoginLink } from '../console-login.js'
 import { closeOrphanCotBubble, type TurnCotController } from '../cot-stream-controller.js'
+import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { ListenerDebounceBuffer } from '../listener-debounce.js'
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
 import type { MemoryService } from '../memory-service.js'
@@ -227,6 +228,7 @@ export interface ActiveTurnRecord {
 
 export interface InboundPipelineHost {
   readonly ctx: Context
+  readonly dataDir?: string
   readonly store: LarkBridgeStore
   readonly runtimes: RuntimeCatalog
   readonly connections: BotConnectionPool
@@ -241,6 +243,7 @@ export interface InboundPipelineHost {
   readonly isDisposed: () => boolean
   readonly isDraining?: () => boolean
   readonly onActivityChange?: () => void
+  readonly onHotReloadRecoveryUpdated?: (report: HotReloadRecoveryReport) => void
   readonly onTriageRecorded?: (input: {
     readonly botId: string
     readonly chatId: string
@@ -272,12 +275,22 @@ export interface RecoveryRunContext {
   readonly pendingTurnId: string
   readonly existingReactionId?: string
   readonly previousSessionId?: string
+  /** Force SessionCoordinator to resume this persisted sessionId rather than creating a new one on config drift. */
+  readonly forceResumeSessionId?: string
   readonly recoveryAttempts: number
   readonly gracefulRecoveryAttempts: number
   readonly totalRecoveryAttempts: number
   readonly previousIntermediateSentCount: number
   readonly handoffTurns?: readonly RouterHandoffTurn[]
   readonly startedAtMs: number
+  /** Optional callback notifying recovery telemetry once `acquireAgent` resolves. */
+  readonly onSessionAcquired?: (info: {
+    readonly previousSessionId?: string
+    readonly acquiredSessionId: string
+    readonly isNew: boolean
+  }) => void
+  /** Optional callback fired once this recovery turn holds the exclusive `SessionActor` turn slot. */
+  readonly onTurnSlotAcquired?: () => void
 }
 
 export interface QueuedWorkerTurnItem {

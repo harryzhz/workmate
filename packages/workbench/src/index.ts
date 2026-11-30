@@ -400,15 +400,31 @@ export { runDbCliCommand, inspectInstanceLockFile, type ActiveLockSummary, type 
 export {
   claimDetachedAgentHandle,
   clearBridgeHotReloadSwap,
+  clearHotReloadRecoveryReport,
+  formatHotReloadSuccessMessage,
+  getHotReloadRecoveryReport,
   isBridgeHotReloadSwapping,
   listDetachedSessionIds,
   markBridgeHotReloadSwap,
+  recordHotReloadRecoveryReport,
   resetGlobalHotReloadHandoffForTest,
   resolveHostAgentPresets,
   resolveHostAgents,
   stashDetachedAgentHandle,
   sweepUnclaimedDetachedHandles,
+  updateHotReloadRecoveryReport,
+  type HotReloadRecoveryDelta,
+  type HotReloadRecoveryReport,
 } from './hot-reload-handoff.js'
+export {
+  DEFAULT_RESUME_RETRY_DELAYS_MS,
+  classifyResumeError,
+  isFallbackToNewSessionAllowed,
+  resolveExistingBindingDecision,
+  retryResumeOnOwnershipConflict,
+  shouldUnbindExistingBinding,
+  type ResumeErrorKind,
+} from './session-resume-policy.js'
 export {
   MAX_AUTO_RESUME_AGE_MS,
   MAX_AUTO_RESUME_ATTEMPTS,

@@ -13,6 +13,11 @@ import * as nodeModule from 'node:module'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
+import {
+  formatHotReloadSuccessMessage,
+  getHotReloadRecoveryReport,
+  type HotReloadRecoveryReport,
+} from './hot-reload-handoff.js'
 import type { BridgeLifecycleStatus } from './types.js'
 
 export type ManagedPluginId = 'workmate'
@@ -130,6 +135,8 @@ export interface PluginUpdateOperation {
   readonly preservedTurns?: number
   /** True when the bridge swap ran without draining in-flight Feishu turns. */
   readonly seamlessBridgeSwap?: boolean
+  /** Post-reload actual continuity breakdown (reattach / same-session resume / fallback / failed). */
+  readonly recoveryReport?: HotReloadRecoveryReport
   readonly error?: string
 }
 
@@ -1502,6 +1509,37 @@ export class PluginUpdateService {
     return state.active ?? state.last ?? readPersistedOperation(this.statusFile)
   }
 
+  /**
+   * Backfills the latest completed seamless hot-reload operation with real post-reload
+   * turn continuity outcomes so `plugin-update-status.json` reflects actual reattach vs.
+   * cold-resume/fallback results rather than pre-swap estimates alone.
+   */
+  applyRecoveryReport(report: HotReloadRecoveryReport): void {
+    const state = getGlobalUpdateState()
+    const target = state.last ?? readPersistedOperation(this.statusFile)
+    if (
+      !target ||
+      target.status !== 'succeeded' ||
+      !target.seamlessBridgeSwap ||
+      target.restartRequired ||
+      report.recordedAtMs < target.startedAtMs
+    ) {
+      return
+    }
+    const summary = target.items.map((p) => `${p.displayName} v${p.toVersion}`).join('、') || 'WorkMate'
+    const updated: PluginUpdateOperation = {
+      ...target,
+      recoveryReport: report,
+      message: formatHotReloadSuccessMessage(summary, target.preservedTurns ?? 0, report),
+      updatedAtMs: Date.now(),
+    }
+    state.last = updated
+    if (state.active?.operationId === updated.operationId) {
+      state.active = updated
+    }
+    atomicWriteJson(this.statusFile, updated)
+  }
+
   async getOverview(options: { readonly check?: boolean; readonly force?: boolean } = {}): Promise<PluginUpdatesOverview> {
     const profileCtx = this.getProfileContext()
     const pm = this.getPluginManager()
@@ -2166,15 +2204,19 @@ export class PluginUpdateService {
         const summary = planned
           .map((p) => `${p.spec.displayName} v${p.release.version}`)
           .join('、')
+        const recoveryReport = includesBridge
+          ? getHotReloadRecoveryReport(this.dataDir, initialOp.startedAtMs)
+          : undefined
         updateOp({
           status: 'succeeded',
           currentTarget: undefined,
           hotReloaded: allHotReloaded && !anyRestartRequired,
           restartRequired: anyRestartRequired,
+          ...(recoveryReport ? { recoveryReport } : {}),
           message: anyRestartRequired
             ? `已安装 ${summary}，但当前环境需要重启 WorkMate 后生效`
-            : includesBridge && preservedTurns > 0
-              ? `已无损热更新至 ${summary}（已自动续接 ${preservedTurns} 个后台运行中的会话）`
+            : includesBridge
+              ? formatHotReloadSuccessMessage(summary, preservedTurns, recoveryReport)
               : `已免重启热更新至 ${summary}`,
           finishedAtMs: Date.now(),
         })

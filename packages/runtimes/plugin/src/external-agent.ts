@@ -25,6 +25,7 @@ import {
   readPersistedExternalId,
   resolveSessionRuntimeSelection,
 } from './runtime/session-runtime-state.js'
+import type { ExternalAgentHostBridge } from './runtime-handoff.js'
 import { ExternalStepRecorder } from './step-recorder.js'
 import {
   EXTERNAL_BINDING_RECORD_TYPE,
@@ -70,19 +71,19 @@ export class ExternalAgent implements Agent {
 
   private readonly rootCtx: Context
   private readonly initialRuntime: ExternalRuntimeDefinition
-  private readonly resolveRuntimeFn?: (session: Session) => ExternalRuntimeDefinition | undefined
-  private readonly resolveProfileFn?: (
+  private resolveRuntimeFn?: (session: Session) => ExternalRuntimeDefinition | undefined
+  private resolveProfileFn?: (
     runtimeId: string,
     profileId: string,
   ) => ExternalRuntimeProfile | undefined
   private readonly idleEvictMs: number
   private readonly dispatch: ReturnType<typeof agentEvents>
-  private readonly resolveCatalogModels?: (
+  private resolveCatalogModels?: (
     providerId: string,
     runtimeId?: string,
     profileId?: string,
   ) => Promise<readonly CatalogModelEntry[] | undefined>
-  private readonly onExternalBinding?: (externalId: string, sessionId: SessionId) => void
+  private onExternalBinding?: (externalId: string, sessionId: SessionId) => void
 
   private lastTurn: number
   private attemptSeq = 0
@@ -128,6 +129,29 @@ export class ExternalAgent implements Agent {
   /** Active external runtime for this session, following blank-session preset switches. */
   get runtime(): ExternalRuntimeDefinition {
     return this.resolveRuntimeFn?.(this.session) ?? this.initialRuntime
+  }
+
+  /**
+   * Rebinds registry-backed lookup callbacks after a surviving `ExternalAgent` is
+   * reclaimed by a newly hot-reloaded `workmate-runtimes` router, and refreshes the
+   * new registry's external conversation ID index immediately.
+   */
+  rebindHost(bridge: ExternalAgentHostBridge): void {
+    this.resolveRuntimeFn = bridge.resolveRuntime
+    this.resolveProfileFn = bridge.resolveProfile
+    this.resolveCatalogModels = bridge.resolveCatalogModels
+    this.onExternalBinding = (externalId, sid) => bridge.onExternalBinding(externalId, String(sid))
+
+    const activeRuntime = this.runtime
+    const knownExternalId =
+      this.driver?.externalId ??
+      readPersistedExternalId(this.session, activeRuntime.id) ??
+      (activeRuntime.parentRuntimeId
+        ? readPersistedExternalId(this.session, activeRuntime.parentRuntimeId)
+        : undefined)
+    if (knownExternalId) {
+      this.onExternalBinding(knownExternalId, this.id)
+    }
   }
 
   send(message: UserMessage, target: InboxTarget, wakeup: boolean): void {
@@ -269,6 +293,7 @@ export class ExternalAgent implements Agent {
     }
 
     const selectionKey = `${selection.provider}/${selection.model}/${selection.reasoningEffort ?? ''}`
+    let turnEnded = false
 
     try {
       const { driver, freshlyConnected } = await this.ensureDriver(
@@ -335,23 +360,38 @@ export class ExternalAgent implements Agent {
       } else {
         this.session.append('turn/end', { turn, reason: { kind: 'completed' } })
       }
-      await this.rootCtx.parallel(scopeTarget(this.session, this.session), 'session/flush', this.session)
+      turnEnded = true
+      await this.flushSessionBestEffort()
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      recorder.finish(true, message)
-      // Drop potentially broken driver so next turn cleanly reconnects/resumes.
-      await this.evictDriver()
-      this.session.append('turn/end', {
-        turn,
-        reason: abort.signal.aborted
-          ? { kind: 'aborted', reason: this.activeCancelCause }
-          : { kind: 'error', error: { message, code: 'UNKNOWN' } },
-      })
-      await this.rootCtx.parallel(scopeTarget(this.session, this.session), 'session/flush', this.session)
+      if (!turnEnded) {
+        const message = err instanceof Error ? err.message : String(err)
+        recorder.finish(true, message)
+        // Drop potentially broken driver so next turn cleanly reconnects/resumes.
+        await this.evictDriver()
+        this.session.append('turn/end', {
+          turn,
+          reason: abort.signal.aborted
+            ? { kind: 'aborted', reason: this.activeCancelCause }
+            : { kind: 'error', error: { message, code: 'UNKNOWN' } },
+        })
+        turnEnded = true
+        await this.flushSessionBestEffort()
+      }
     } finally {
       if (this.activeAbort === abort) {
         this.activeAbort = null
       }
+    }
+  }
+
+  private async flushSessionBestEffort(): Promise<void> {
+    try {
+      await this.rootCtx.parallel(scopeTarget(this.session, this.session), 'session/flush', this.session)
+    } catch (err) {
+      // Non-fatal: turn/end is already appended in-memory; never double-emit turn/end or evict a healthy driver.
+      this.rootCtx.logger?.warn?.(
+        `[workmate-runtimes] session "${this.id}" flush warning: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
   }
 
