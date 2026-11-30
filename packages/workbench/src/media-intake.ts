@@ -226,7 +226,11 @@ export class InboundMediaCache {
       readonly timeoutMs?: number
       readonly signal?: AbortSignal
     } = {},
-  ): Promise<{ readonly blocks: readonly ContentBlock[]; readonly failedCount: number }> {
+  ): Promise<{
+    readonly blocks: readonly ContentBlock[]
+    readonly failedCount: number
+    readonly attachedByMessageId: ReadonlyMap<string, number>
+  }> {
     const seen = new Set<string>()
     const unique: ImageRefTarget[] = []
     const cap = options.maxCount ?? targets.length
@@ -240,6 +244,7 @@ export class InboundMediaCache {
     }
 
     const blocks: ContentBlock[] = []
+    const attachedByMessageId = new Map<string, number>()
     let failedCount = 0
     for (const target of unique) {
       if (options.signal?.aborted) {
@@ -252,10 +257,14 @@ export class InboundMediaCache {
       })
       if (block) {
         blocks.push(block)
+        attachedByMessageId.set(
+          target.messageId,
+          (attachedByMessageId.get(target.messageId) ?? 0) + 1,
+        )
       } else {
         failedCount += 1
       }
     }
-    return { blocks, failedCount }
+    return { blocks, failedCount, attachedByMessageId }
   }
 }

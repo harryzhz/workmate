@@ -8,6 +8,7 @@ import {
   type LarkBotTransport,
   type LarkGroupConfig,
   type RecalledLarkMessageEvent,
+  type RecentContextImageRef,
   type RouterHandoffTurn,
   type TriageActiveListenerSummary,
 } from '@workmate/channel-lark'
@@ -300,6 +301,7 @@ export interface QueuedWorkerTurnItem {
   readonly cancelController: AbortController
   readonly mediaCache: InboundMediaCache
   readonly extraImageTargets?: readonly ImageRefTarget[]
+  readonly recentContextImages?: readonly RecentContextImageRef[]
   readonly prefetchedQuote?: PrefetchedQuotedMessage
   readonly traceId: string
   readonly senderName?: string

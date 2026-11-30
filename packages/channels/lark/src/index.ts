@@ -125,6 +125,22 @@ export {
   type SupportedImageMediaType,
 } from './image-mime.js'
 export {
+  CROSS_SENDER_MENTION_TAIL_WINDOW,
+  DEFAULT_MAX_RECENT_CONTEXT_IMAGES,
+  DEFAULT_RECENT_CONTEXT_IMAGE_WINDOW_MS,
+  MAX_HISTORY_ENTRY_IMAGE_KEYS,
+  buildAttachedRecentContextImageSummaries,
+  composeRecentContextImagesReminder,
+  extractRecentContextImageMessageIdsFromText,
+  formatRecentContextImageAnnotation,
+  isImagePlaceholderText,
+  sanitizeHistoryImageKeys,
+  selectRecentContextImages,
+  type AttachedRecentContextImageSummary,
+  type RecentContextImageRef,
+  type SelectRecentContextImagesInput,
+} from './recent-context-images.js'
+export {
   buildRouteKey,
   composeLarkContextReminder,
   composeRoleReminder,

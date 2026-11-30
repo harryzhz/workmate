@@ -18,6 +18,7 @@ import {
   extractPeerUserMentions,
   hasConfiguredTierRouting,
   parseTriageVerdict,
+  sanitizeHistoryImageKeys,
   type AgentRoutingDecision,
   type EffectiveRouterConfig,
   type InboundLarkMessage,
@@ -67,10 +68,19 @@ export interface EvaluateTriageInput {
   readonly senderName?: string
   readonly resolvedChatName?: string
   readonly quotedMessage?: TriageQuotedMessage
+  readonly recentMessages?: readonly TriageHistoryEntry[]
   readonly totalImageCount?: number
   readonly loadImages?: (
     signal?: AbortSignal,
   ) => Promise<{ readonly blocks: readonly ContentBlock[]; readonly failedCount: number }>
+  readonly recentContextImageCount?: number
+  readonly loadRecentContextImages?: (
+    signal?: AbortSignal,
+  ) => Promise<{
+    readonly blocks: readonly ContentBlock[]
+    readonly failedCount: number
+    readonly attachedByMessageId: ReadonlyMap<string, number>
+  }>
   readonly hasActiveWorker: boolean
   readonly workerBusy: boolean
   readonly activeChatListeners?: readonly TriageActiveListenerSummary[]
@@ -444,11 +454,17 @@ export class TriageContextStore {
   getRecentMessages(
     routeKey: string,
     chatScopeKey: string,
-    options: { readonly ttlMs?: number; readonly maxCount?: number; readonly now?: number } = {},
+    options: {
+      readonly ttlMs?: number
+      readonly maxCount?: number
+      readonly now?: number
+      readonly excludeMessageId?: string
+    } = {},
   ): readonly TriageHistoryEntry[] {
     const now = options.now ?? Date.now()
     const ttlMs = options.ttlMs ?? DEFAULT_CONTEXT_TTL_MS
     const maxCount = options.maxCount ?? MAX_MESSAGES_PER_SCOPE
+    const excludeId = options.excludeMessageId?.trim() || ''
     if (maxCount <= 0) return []
 
     const resolvedRoute =
@@ -456,7 +472,9 @@ export class TriageContextStore {
     const pickFrom = (scopeKey: string): TriageHistoryEntry[] => {
       const bucket = this.recentByScope.get(scopeKey)
       if (!bucket) return []
-      const fresh = bucket.entries.filter((e) => now - e.timestampMs <= ttlMs)
+      const fresh = bucket.entries.filter(
+        (e) => now - e.timestampMs <= ttlMs && (!excludeId || e.messageId !== excludeId),
+      )
       return fresh.slice(-maxCount)
     }
 
@@ -568,6 +586,26 @@ export class TriageContextStore {
                 typeof e.text === 'string' &&
                 typeof e.timestampMs === 'number',
             )
+            .map((e): TriageHistoryEntry => {
+              const imageKeys = sanitizeHistoryImageKeys(e.imageKeys)
+              const senderOpenId =
+                typeof e.senderOpenId === 'string' && e.senderOpenId.trim()
+                  ? e.senderOpenId.trim()
+                  : undefined
+              return {
+                role: e.role,
+                ...(senderOpenId ? { senderOpenId } : {}),
+                ...(typeof e.senderName === 'string' && e.senderName.trim()
+                  ? { senderName: e.senderName.trim() }
+                  : {}),
+                text: e.text,
+                timestampMs: e.timestampMs,
+                ...(typeof e.messageId === 'string' && e.messageId.trim()
+                  ? { messageId: e.messageId.trim() }
+                  : {}),
+                ...(imageKeys ? { imageKeys } : {}),
+              }
+            })
             .slice(-MAX_MESSAGES_PER_SCOPE)
           if (entries.length === 0) continue
           this.recentByScope.set(row.scopeKey, {
@@ -659,24 +697,50 @@ export class TriageContextStore {
   }
 
   private appendHistory(scopeKey: string, entry: TriageHistoryEntry, now: number): void {
+    const cleanImageKeys = sanitizeHistoryImageKeys(entry.imageKeys)
+    const normalizedEntry: TriageHistoryEntry = {
+      role: entry.role,
+      ...(entry.senderOpenId?.trim() ? { senderOpenId: entry.senderOpenId.trim() } : {}),
+      ...(entry.senderName?.trim() ? { senderName: entry.senderName.trim() } : {}),
+      text: entry.text,
+      timestampMs: entry.timestampMs,
+      ...(entry.messageId?.trim() ? { messageId: entry.messageId.trim() } : {}),
+      ...(cleanImageKeys ? { imageKeys: cleanImageKeys } : {}),
+    }
     let bucket = this.recentByScope.get(scopeKey)
     if (!bucket || now - bucket.updatedAtMs > MAX_RETAINED_CONTEXT_TTL_MS) {
       bucket = { entries: [], updatedAtMs: now }
       this.recentByScope.set(scopeKey, bucket)
     }
-    if (entry.messageId) {
-      const existingIdx = bucket.entries.findIndex((item) => item.messageId === entry.messageId)
+    if (normalizedEntry.messageId) {
+      const existingIdx = bucket.entries.findIndex(
+        (item) => item.messageId === normalizedEntry.messageId,
+      )
       if (existingIdx >= 0) {
-        // Upgrade senderName if previously missing, otherwise keep idempotent.
+        // Backfill missing metadata (senderName/senderOpenId/imageKeys) idempotently.
         const existing = bucket.entries[existingIdx]!
-        if (!existing.senderName && entry.senderName) {
-          bucket.entries[existingIdx] = { ...existing, senderName: entry.senderName }
+        const nextSenderName = existing.senderName || normalizedEntry.senderName
+        const nextSenderOpenId = existing.senderOpenId || normalizedEntry.senderOpenId
+        const nextImageKeys = existing.imageKeys?.length
+          ? existing.imageKeys
+          : normalizedEntry.imageKeys
+        if (
+          nextSenderName !== existing.senderName ||
+          nextSenderOpenId !== existing.senderOpenId ||
+          nextImageKeys !== existing.imageKeys
+        ) {
+          bucket.entries[existingIdx] = {
+            ...existing,
+            ...(nextSenderOpenId ? { senderOpenId: nextSenderOpenId } : {}),
+            ...(nextSenderName ? { senderName: nextSenderName } : {}),
+            ...(nextImageKeys ? { imageKeys: nextImageKeys } : {}),
+          }
           this.scheduleHistoryPersist(scopeKey)
         }
         return
       }
     }
-    bucket.entries.push(entry)
+    bucket.entries.push(normalizedEntry)
     if (bucket.entries.length > MAX_MESSAGES_PER_SCOPE) {
       bucket.entries.splice(0, bucket.entries.length - MAX_MESSAGES_PER_SCOPE)
     }
@@ -821,6 +885,7 @@ export class LlmTriageService {
         (input.quotedMessage?.imageCount ?? 0)
 
     let imageBlocks: readonly ContentBlock[] = []
+    let attachedRecentContextImageCounts: ReadonlyMap<string, number> | undefined
     if (totalImageCount > 0) {
       if (!modelCaps.supportsImage) {
         return failOpen('分流模型不支持图片输入，自动直通主运行时', target)
@@ -854,6 +919,31 @@ export class LlmTriageService {
         return failOpen('图片加载失败，自动直通主运行时', target)
       }
       imageBlocks = loaded.blocks
+    } else if (
+      (input.recentContextImageCount ?? 0) > 0 &&
+      modelCaps.supportsImage &&
+      Math.max(0, Math.floor(input.routerConfig.maxTriageImages)) > 0 &&
+      input.loadRecentContextImages
+    ) {
+      // Optional recent-context image enrichment degrades gracefully on download failure
+      // rather than forcing a text-only message to fail-open bypass triage.
+      const loaded = await input.loadRecentContextImages(input.signal).catch(() => ({
+        blocks: [] as readonly ContentBlock[],
+        failedCount: input.recentContextImageCount ?? 0,
+        attachedByMessageId: new Map<string, number>(),
+      }))
+      if (input.signal?.aborted) {
+        return {
+          verdict: { action: 'silent', reason: '原消息已撤回或服务正在关闭，已取消分流' },
+          provider: target.provider,
+          model: target.model,
+          durationMs: Date.now() - startedAtMs,
+        }
+      }
+      if (loaded.blocks.length > 0) {
+        imageBlocks = loaded.blocks
+        attachedRecentContextImageCounts = loaded.attachedByMessageId
+      }
     }
 
     const peerMentions = extractPeerUserMentions(input.msg)
@@ -868,6 +958,7 @@ export class LlmTriageService {
       imageBlocks.length,
       peerMentions,
       tierRoutingActive,
+      attachedRecentContextImageCounts,
     )
     const userContent: readonly ContentBlock[] = [
       { type: 'text', text: userText },
@@ -1009,16 +1100,20 @@ export class LlmTriageService {
       .map((m) => m.name?.trim() || m.openId?.trim() || '')
       .filter(Boolean),
     tierRoutingActive = false,
+    attachedRecentContextImageCounts?: ReadonlyMap<string, number>,
   ): {
     readonly system: string
     readonly userText: string
   } {
     const chatScopeKey = `chat:${input.bot.id}:${input.msg.chatId}`
     const ttlMs = input.routerConfig.contextTtlMinutes * 60_000
-    const recentMessages = this.context.getRecentMessages(input.decision.routeKey, chatScopeKey, {
-      ttlMs,
-      maxCount: input.routerConfig.recentMessageCount,
-    })
+    const recentMessages =
+      input.recentMessages ??
+      this.context.getRecentMessages(input.decision.routeKey, chatScopeKey, {
+        ttlMs,
+        maxCount: input.routerConfig.recentMessageCount,
+        excludeMessageId: input.msg.messageId,
+      })
     const lastWorkerReply =
       input.hasActiveWorker && input.routerConfig.includeLastReply
         ? this.context.getLastWorkerReply(input.decision.routeKey, { ttlMs })
@@ -1070,6 +1165,9 @@ export class LlmTriageService {
       userText: input.decision.userText,
       ...(input.quotedMessage ? { quotedMessage: input.quotedMessage } : {}),
       ...(attachedImageCount > 0 ? { attachedImageCount } : {}),
+      ...(attachedRecentContextImageCounts && attachedRecentContextImageCounts.size > 0
+        ? { attachedRecentContextImageCounts }
+        : {}),
       hasActiveWorker: input.hasActiveWorker,
       workerBusy: input.workerBusy,
       ...(input.activeChatListeners && input.activeChatListeners.length > 0

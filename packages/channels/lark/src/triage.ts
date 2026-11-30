@@ -1,3 +1,4 @@
+import { formatRecentContextImageAnnotation } from './recent-context-images.js'
 import type {
   EffectiveRouterConfig,
   InboundLarkMessage,
@@ -200,10 +201,12 @@ export interface TriagePromptVariable {
 
 export interface TriageHistoryEntry {
   readonly role: 'user' | 'router' | 'worker'
+  readonly senderOpenId?: string
   readonly senderName?: string
   readonly text: string
   readonly timestampMs: number
   readonly messageId?: string
+  readonly imageKeys?: readonly string[]
 }
 
 export interface TriageQuotedMessage {
@@ -236,6 +239,7 @@ export interface TriagePromptInput {
   readonly userText: string
   readonly quotedMessage?: TriageQuotedMessage
   readonly attachedImageCount?: number
+  readonly attachedRecentContextImageCounts?: ReadonlyMap<string, number>
   readonly hasActiveWorker: boolean
   readonly workerBusy?: boolean
   readonly activeChatListeners?: readonly TriageActiveListenerSummary[]
@@ -346,7 +350,7 @@ export const DEFAULT_TRIAGE_SYSTEM_PROMPT = [
   '## 可选动作与铁律',
   '1. `handoff`（直接移交给主运行时智能体接管，高召回优先）：',
   '   - 任何涉及代码库、文档、配置、日志、监控、工具执行、排查排障、写代码、方案设计、数据分析或需要历史记忆的任务；',
-  '   - 若面向本智能体的消息或引用消息附带图片：报错截图、监控图表、界面 Bug、架构/设计图或含实质业务信息的内容，一律选 `handoff`；',
+  '   - 若面向本智能体的消息、引用消息或 `<recent_context>` 附带图片：报错截图、监控图表、界面 Bug、架构/设计图或含实质业务信息的内容，一律选 `handoff`；若 `<recent_context>` 刚出现未附带的图片（如 `[image]`/`[图片消息]（图片未附带）`）且当前消息明显在追问图中内容或术语，需主智能体用工具查群历史和原图，同样优先选 `handoff`（未 `@` 本智能体且拿不准是否面向自己时可选 `silent`）；',
   '   - 任何你无法 100% 确定不需要工具或上下文核实的问题（**拿不准一律选 `handoff`，宁可多移交、绝不漏任务或编造事实**）；',
   '   - 当已有活跃主会话且消息是面向本智能体的追问、补充信息、或对上一轮提问的答复/批准（如上一轮问“是否执行/选 A 还是 B”，用户回“好的”“执行吧”“B”）时，必须选 `handoff`。',
   '2. `silent`（静默跳过，不发消息也不唤醒主运行时；显式 `@` 本智能体时严禁使用）：',
@@ -588,7 +592,8 @@ function activeSessionRuleOf(
   return [
     '3. `quick_reply`（仅在 `has_active_session=false` 时允许）：',
     '   - 仅用于明确面向本智能体的简单打招呼、轻松寒暄、礼貌致谢，或对纯表情包/梗图/生活趣图的简短互动（1-2 句自然简体中文）；',
-    '   - 严禁在 `quick_reply` 中猜测或回答任何需要查代码、文档、系统状态、业务图表/报错截图或专业深思的问题。',
+    '   - 严禁在 `quick_reply` 中猜测或回答任何需要查代码、文档、系统状态、业务图表/报错截图或专业深思的问题；',
+    '   - 严禁因为缺少前文上下文或看不到 `<recent_context>` 中未附带的图片（如 `[image]`/`[图片消息]`）而用 `quick_reply` 反问用户“你在哪看到的/能贴下上下文吗”：符合介入条件或明确求助的追问应选 `handoff` 交给主智能体查阅群历史与图片，未 `@` 本智能体的群友闲聊或拿不准是否需要介入直接选 `silent`。',
   ].join('\n')
 }
 
@@ -760,7 +765,11 @@ export function buildTriageUserMessage(input: TriagePromptInput): string {
           : item.role === 'router'
             ? '[智能分流]'
             : `[${item.senderName || '成员'}]`
-      return `- ${who} ${item.text.trim()}`
+      const imageNote = formatRecentContextImageAnnotation(
+        item,
+        input.attachedRecentContextImageCounts,
+      )
+      return `- ${who} ${item.text.trim()}${imageNote}`
     })
     sections.push(`<recent_context>\n${historyLines.join('\n')}\n</recent_context>`)
   }
