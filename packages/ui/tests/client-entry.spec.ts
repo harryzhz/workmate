@@ -503,11 +503,11 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       const { consumePendingSelfReloadMarker, markPendingSelfReload } = await import(
         '../src/components/PluginUpdateDialog.js'
       )
-      markPendingSelfReload('op-hmr-1', undefined, 'workmate-cockpit')
+      markPendingSelfReload('op-hmr-1', 'groups', 'workmate-workbench')
       const consumed = consumePendingSelfReloadMarker()
       expect(consumed?.operationId).toBe('op-hmr-1')
-      expect(consumed?.panel).toBe('workmate-cockpit')
-      expect(consumed?.tab).toBeUndefined()
+      expect(consumed?.panel).toBe('workmate-workbench')
+      expect(consumed?.tab).toBe('groups')
     } finally {
       if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window
       else (globalThis as Record<string, unknown>).window = prevWin

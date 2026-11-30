@@ -213,8 +213,6 @@ function handleOpenSessionWithToast(
 
 function WorkmateCockpitPage() {
   const data = useBridgeData({ scope: 'cockpit' })
-  const [authOpen, setAuthOpen] = useState(false)
-  const [updateOpen, setUpdateOpen] = useState(false)
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
 
   useEffect(() => {
@@ -241,11 +239,6 @@ function WorkmateCockpitPage() {
 
   usePendingSelfReloadNotice(data, setToast)
 
-  const opIdentity = data.auth?.openPlatform.authenticated ? data.auth.openPlatform.identity : undefined
-  const bridgePluginStatus = data.pluginUpdates?.plugins.find((p) => p.id === 'workmate')
-  const runningBridgeVer = bridgePluginStatus?.runningVersion ?? bridgePluginStatus?.installedVersion
-  const updatableCount = data.pluginUpdates?.updatableCount ?? 0
-
   return (
     <div className="fb-page">
       <div className="fb-container">
@@ -253,34 +246,6 @@ function WorkmateCockpitPage() {
           <h1 className="fb-title">
             <span>观测枢</span>
           </h1>
-          <div className="fb-actions">
-            <Button
-              variant="outline"
-              icon={<PluginUpdateIcon size={16} />}
-              onClick={() => setUpdateOpen(true)}
-            >
-              {updatableCount > 0 ? (
-                <>
-                  <span>有更新</span>
-                  <span className="fb-update-btn-dot" aria-hidden="true" />
-                </>
-              ) : runningBridgeVer ? (
-                `v${runningBridgeVer}`
-              ) : (
-                '检查更新'
-              )}
-            </Button>
-            <Button
-              variant="outline"
-              icon={<ShieldAuthIcon size={16} />}
-              onClick={() => {
-                void data.refreshAuth(true)
-                setAuthOpen(true)
-              }}
-            >
-              {opIdentity ? `已认证 · ${opIdentity.userName}` : '渠道认证'}
-            </Button>
-          </div>
         </header>
 
         {data.error && <div className="fb-card fb-empty">无法连接 WorkMate 服务：{data.error}</div>}
@@ -291,35 +256,12 @@ function WorkmateCockpitPage() {
           bots={data.bots}
           runtimes={data.runtimes}
           models={data.models}
-          pluginUpdates={data.pluginUpdates}
-          onOpenPluginUpdates={() => setUpdateOpen(true)}
           onOpenSession={(sid) => handleOpenSessionWithToast(sid, setToast)}
           onRefreshOverview={data.refresh}
           onToast={(text, ok = true) => setToast({ text, ok })}
         />
       </div>
 
-      <LarkAuthDialog
-        open={authOpen}
-        auth={data.auth}
-        bots={data.bots}
-        onClose={() => setAuthOpen(false)}
-        onUpdated={async () => {
-          await data.refreshAuth(true)
-          await data.refresh()
-        }}
-      />
-      <PluginUpdateDialog
-        open={updateOpen}
-        overview={data.pluginUpdates}
-        activeTab="cockpit"
-        onClose={() => setUpdateOpen(false)}
-        onCheck={(force) => data.refreshPluginUpdates({ check: true, ...(force ? { force: true } : {}) })}
-        onUpdated={async (message, ok) => {
-          setToast({ text: message, ok })
-          await Promise.all([data.refresh(), data.refreshRuntimes(), data.refreshPluginUpdates({ check: true })])
-        }}
-      />
       {toast && (
         <Toast
           key={toast.text}
@@ -342,6 +284,7 @@ function WorkmateWorkbenchPage() {
   const [editingBot, setEditingBot] = useState<BotRecord | 'new' | null>(null)
   const [editingGroup, setEditingGroup] = useState<GroupView | null>(null)
   const [authOpen, setAuthOpen] = useState(false)
+  const [updateOpen, setUpdateOpen] = useState(false)
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null)
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
   const [syncing, setSyncing] = useState(false)
@@ -407,6 +350,9 @@ function WorkmateWorkbenchPage() {
   const handleOpenSession = (sessionId: string) => handleOpenSessionWithToast(sessionId, setToast)
 
   const opIdentity = data.auth?.openPlatform.authenticated ? data.auth.openPlatform.identity : undefined
+  const bridgePluginStatus = data.pluginUpdates?.plugins.find((p) => p.id === 'workmate')
+  const runningBridgeVer = bridgePluginStatus?.runningVersion ?? bridgePluginStatus?.installedVersion
+  const updatableCount = data.pluginUpdates?.updatableCount ?? 0
 
   return (
     <div className="fb-page">
@@ -416,6 +362,22 @@ function WorkmateWorkbenchPage() {
             <span>控制台</span>
           </h1>
           <div className="fb-actions">
+            <Button
+              variant="outline"
+              icon={<PluginUpdateIcon size={16} />}
+              onClick={() => setUpdateOpen(true)}
+            >
+              {updatableCount > 0 ? (
+                <>
+                  <span>有更新</span>
+                  <span className="fb-update-btn-dot" aria-hidden="true" />
+                </>
+              ) : runningBridgeVer ? (
+                `v${runningBridgeVer}`
+              ) : (
+                '检查更新'
+              )}
+            </Button>
             <Button
               variant="outline"
               icon={<ShieldAuthIcon size={16} />}
@@ -608,6 +570,18 @@ function WorkmateWorkbenchPage() {
         onUpdated={async () => {
           await data.refreshAuth(true)
           await data.refresh()
+        }}
+      />
+      <PluginUpdateDialog
+        open={updateOpen}
+        overview={data.pluginUpdates}
+        activeTab={tab}
+        activePanel={WORKBENCH_PANEL_ID}
+        onClose={() => setUpdateOpen(false)}
+        onCheck={(force) => data.refreshPluginUpdates({ check: true, ...(force ? { force: true } : {}) })}
+        onUpdated={async (message, ok) => {
+          setToast({ text: message, ok })
+          await Promise.all([data.refresh(), data.refreshRuntimes(), data.refreshPluginUpdates({ check: true })])
         }}
       />
       <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />

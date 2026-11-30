@@ -12,7 +12,6 @@ import type {
   DiagnosticAlert,
   ModelGroup,
   PendingToolApprovalView,
-  PluginUpdatesOverview,
   RuntimeOption,
 } from '../types.js'
 import { KpiCard, MiniRatioMeter, OverviewHourlyChart } from './ObservabilityCharts.js'
@@ -38,8 +37,6 @@ export function OverviewView({
   cockpit,
   runtimes,
   models,
-  pluginUpdates,
-  onOpenPluginUpdates,
   onOpenObservability,
   onOpenSession,
   onRefreshOverview,
@@ -48,8 +45,6 @@ export function OverviewView({
   cockpit: CockpitPayload | null
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
-  pluginUpdates?: PluginUpdatesOverview | null
-  onOpenPluginUpdates?: () => void
   onOpenObservability?: () => void
   onOpenSession?: (sessionId: string) => void
   onRefreshOverview?: () => Promise<void> | void
@@ -80,7 +75,6 @@ export function OverviewView({
   const visibleAlerts = (cockpit.alerts ?? []).filter(
     (a) => a.severity !== 'info' && !dismissedAlertIds[a.id],
   )
-  const updatablePlugins = (pluginUpdates?.plugins ?? []).filter((p) => p.updateAvailable)
   const handleAckAlert = async (alert: DiagnosticAlert) => {
     setDismissedAlertIds((prev) => ({ ...prev, [alert.id]: true }))
     if (alert.code === 'split_brain' && alert.botId) {
@@ -195,31 +189,6 @@ export function OverviewView({
         onRefreshOverview={onRefreshOverview}
         onToast={onToast}
       />
-
-      {updatablePlugins.length > 0 && onOpenPluginUpdates && (
-        <div className="fb-card fb-alert-card">
-          <div className="fb-alert-row">
-            <div className="fb-alert-main">
-              <div className="fb-alert-head">
-                <Tag tone="info">发现新版本</Tag>
-                <span>
-                  {updatablePlugins
-                    .map((p) => `${p.displayName} ${p.latest?.tagName ?? ''}`)
-                    .join('、')}
-                </span>
-              </div>
-              <div className="fb-alert-detail">
-                {pluginUpdates?.hotReloadSupported
-                  ? '支持原地免重启热更新，后台保活在途会话并在重载后自动续传'
-                  : pluginUpdates?.hotReloadUnavailableReason || '点击查看版本更新详情'}
-              </div>
-            </div>
-            <Button size="sm" variant="primary" onClick={onOpenPluginUpdates}>
-              查看并更新
-            </Button>
-          </div>
-        </div>
-      )}
 
       {visibleAlerts.length > 0 && (
         <div className="fb-card fb-alert-card">

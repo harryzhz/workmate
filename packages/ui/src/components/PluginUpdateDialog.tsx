@@ -153,6 +153,7 @@ export function PluginUpdateDialog({
   open,
   overview,
   activeTab,
+  activePanel,
   onClose,
   onCheck,
   onUpdated,
@@ -160,6 +161,7 @@ export function PluginUpdateDialog({
   open: boolean
   overview: PluginUpdatesOverview | null
   activeTab?: string
+  activePanel?: string
   onClose: () => void
   onCheck: (force?: boolean) => Promise<PluginUpdatesOverview | null>
   onUpdated: (message: string, ok: boolean) => Promise<void>
@@ -278,7 +280,7 @@ export function PluginUpdateDialog({
         ...(options.force ? { force: true } : {}),
       })
       if (op.items.some((item) => item.id === 'workmate')) {
-        markPendingSelfReload(op.operationId, activeTab)
+        markPendingSelfReload(op.operationId, activeTab, activePanel)
       }
       setOperation(op)
     } catch (err) {
