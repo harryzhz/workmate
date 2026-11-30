@@ -142,7 +142,7 @@ workmate migrate --from ~/.dsh
 
 #### 日常升级（免重启无损热更新）
 
-- 点击 **观测枢** 右上角版本按钮即可原地无损热更新，或运行：
+- 点击 **控制台** 右上角版本按钮即可原地无损热更新，或运行：
   ```bash
   workmate plugin update --detached
   ```

@@ -10,6 +10,7 @@ import {
   fetchBridgeGroups,
   fetchBridgePluginUpdates,
   getBridgeStoreSnapshotForTests,
+  prefetchScopeDependencies,
   resetBridgeStoreForTests,
 } from '../src/state.js'
 
@@ -182,5 +183,64 @@ describe('shared bridge SWR store', () => {
     resolveStaleUpdates()
     await slowUpdates
     expect(getBridgeStoreSnapshotForTests().pluginUpdates?.updatableCount).toBe(1)
+  })
+
+  it('prefetches auth and plugin updates for Console (workbench) but not Observatory (cockpit)', async () => {
+    const calledPaths: string[] = []
+    const rpc: BridgeConnectionRpcLike = {
+      call: vi.fn(async (_channel, _endpoint, payload) => {
+        const req = payload as { path: string }
+        calledPaths.push(req.path)
+        if (req.path === '/runtimes') {
+          return { ok: true, value: { ok: true, runtimes: [], exposedPresets: [] } }
+        }
+        if (req.path === '/models') {
+          return { ok: true, value: { ok: true, groups: [] } }
+        }
+        if (req.path === '/auth/status') {
+          return {
+            ok: true,
+            value: { ok: true, openPlatform: { authenticated: false }, userAuth: [] },
+          }
+        }
+        if (req.path.startsWith('/plugins/updates')) {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              hmrAvailable: true,
+              pluginManagerAvailable: true,
+              hotReloadSupported: true,
+              inFlightTurns: 0,
+              activeExternalAgents: 0,
+              bridgeSeamlessReload: true,
+              updatableCount: 0,
+              plugins: [],
+            },
+          }
+        }
+        return { ok: true, value: { ok: true } }
+      }),
+    }
+
+    configureBridgeTransport(rpc)
+
+    prefetchScopeDependencies('cockpit')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calledPaths).toContain('/runtimes')
+    expect(calledPaths).toContain('/models')
+    expect(calledPaths).not.toContain('/auth/status')
+    expect(calledPaths.some((p) => p.startsWith('/plugins/updates'))).toBe(false)
+
+    calledPaths.length = 0
+    resetBridgeStoreForTests()
+
+    prefetchScopeDependencies('workbench', 'bots')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calledPaths).toContain('/runtimes')
+    expect(calledPaths).toContain('/models')
+    expect(calledPaths).toContain('/auth/status')
+    expect(calledPaths).toContain('/plugins/updates')
+    expect(calledPaths).toContain('/plugins/updates?check=1')
   })
 })

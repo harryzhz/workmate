@@ -374,6 +374,29 @@ async function refreshScope(
   }
 }
 
+export function prefetchScopeDependencies(
+  scope: BridgeDataScope,
+  workbenchTab: WorkbenchTabScope = 'bots',
+): void {
+  if (scope === 'cockpit') {
+    void fetchBridgeRuntimes(false)
+    return
+  }
+  if (scope === 'workbench' || scope === 'all') {
+    void fetchBridgeRuntimes(false)
+    void fetchBridgeAuth(false)
+    // Load cached local status first (<1ms); only trigger remote GitHub check when stale (>10m).
+    void fetchBridgePluginUpdates({ check: false }).then(() => {
+      if (!isFresh('pluginUpdates:check', PLUGIN_UPDATES_REMOTE_CHECK_TTL_MS)) {
+        void fetchBridgePluginUpdates({ check: true })
+      }
+    })
+    if (scope === 'workbench' && workbenchTab === 'groups') {
+      void fetchBridgeListenerTemplates(false)
+    }
+  }
+}
+
 /**
  * Shared SWR bridge state across Cockpit, Console, and Memory views.
  * Switching top-level panels renders cached data immediately on frame 0 without loading flicker,
@@ -412,23 +435,7 @@ export function useBridgeData(options: UseBridgeDataOptions = {}): BridgeData & 
 
   useEffect(() => {
     void refreshScope(scope, workbenchTab, false)
-
-    if (scope === 'cockpit' || scope === 'all') {
-      void fetchBridgeRuntimes(false)
-      void fetchBridgeAuth(false)
-      // Load cached local status first (<1ms); only trigger remote GitHub check when stale (>10m).
-      void fetchBridgePluginUpdates({ check: false }).then(() => {
-        if (!isFresh('pluginUpdates:check', PLUGIN_UPDATES_REMOTE_CHECK_TTL_MS)) {
-          void fetchBridgePluginUpdates({ check: true })
-        }
-      })
-    } else if (scope === 'workbench') {
-      void fetchBridgeRuntimes(false)
-      void fetchBridgeAuth(false)
-      if (workbenchTab === 'groups') {
-        void fetchBridgeListenerTemplates(false)
-      }
-    }
+    prefetchScopeDependencies(scope, workbenchTab)
 
     const pollInterval = scope === 'memory' ? MEMORY_POLL_MS : POLL_MS
     const timer = window.setInterval(() => {

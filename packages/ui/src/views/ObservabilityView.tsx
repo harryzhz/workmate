@@ -21,7 +21,6 @@ import type {
   ModelGroup,
   ObservabilityPayload,
   ObservabilityWindow,
-  PluginUpdatesOverview,
   RuntimeOption,
 } from '../types.js'
 import {
@@ -1340,8 +1339,6 @@ export function ObservabilityView({
   bots,
   runtimes,
   models,
-  pluginUpdates,
-  onOpenPluginUpdates,
   onOpenSession,
   onRefreshOverview,
   onToast,
@@ -1351,8 +1348,6 @@ export function ObservabilityView({
   readonly bots: readonly BotRecord[]
   readonly runtimes: readonly RuntimeOption[]
   readonly models: readonly ModelGroup[]
-  readonly pluginUpdates?: PluginUpdatesOverview | null
-  readonly onOpenPluginUpdates?: () => void
   readonly onOpenSession?: ((sessionId: string) => void) | undefined
   readonly onRefreshOverview?: () => Promise<void>
   readonly onToast: (text: string, ok?: boolean) => void
@@ -1594,8 +1589,6 @@ export function ObservabilityView({
           cockpit={cockpit}
           runtimes={runtimes}
           models={models}
-          pluginUpdates={pluginUpdates}
-          onOpenPluginUpdates={onOpenPluginUpdates}
           onOpenObservability={() => setPane('insights')}
           onOpenSession={onOpenSession}
           onRefreshOverview={onRefreshOverview}
