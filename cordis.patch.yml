@@ -1,7 +1,7 @@
 # WorkMate Master Bundle Patch
 # White-label digital teammate workbench built on top of the DeepSeek Harness (MIT) kernel.
 # Replaces official host branding, mounts external Coding Agent runtimes (Codex, Antigravity,
-# Claude Code, TRAE CLI), and registers WorkMate top-level navigation (驾驶舱 / 工作台 / 记忆库).
+# Claude Code, TRAE CLI), and registers WorkMate top-level navigation (控制台 / 观测枢 / 自动化 / 记忆库).
 
 - id: ui-brand-official
   disabled: true

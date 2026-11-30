@@ -46,6 +46,7 @@ import {
   type WorkspaceNavigationScope,
 } from './session-navigation.js'
 import {
+  fetchBridgeCockpit,
   fetchBridgeGroups,
   fetchBridgeSchedulesAndReminders,
   useBridgeData,
@@ -135,10 +136,11 @@ function normalizeRestoredTab(raw: string | undefined): WorkbenchTab | undefined
 
 function normalizeRestoredPanel(raw: string | undefined, tab?: string): WorkmatePanelId {
   if (raw && VALID_PANELS.has(raw as WorkmatePanelId)) return raw as WorkmatePanelId
+  if (tab === 'cockpit') return COCKPIT_PANEL_ID
   if (tab === 'schedules') return AUTOMATION_PANEL_ID
   if (tab === 'memory') return MEMORY_PANEL_ID
   if (tab && VALID_WORKBENCH_TABS.has(tab as WorkbenchTab)) return WORKBENCH_PANEL_ID
-  return COCKPIT_PANEL_ID
+  return WORKBENCH_PANEL_ID
 }
 
 function usePendingSelfReloadNotice(
@@ -249,7 +251,7 @@ function WorkmateCockpitPage() {
       <div className="fb-container">
         <header className="fb-header">
           <h1 className="fb-title">
-            <span>驾驶舱</span>
+            <span>观测枢</span>
           </h1>
           <div className="fb-actions">
             <Button
@@ -354,6 +356,21 @@ function WorkmateWorkbenchPage() {
       if (currentMountedPanel === WORKBENCH_PANEL_ID) currentMountedPanel = undefined
     }
   }, [])
+
+  // Quietly warm Observatory (`cockpit`), Automation (`schedules`/`reminders`) and Memory (`memories`)
+  // caches once after Console renders so first-time navigation opens immediately on frame 0.
+  const warmedCachesRef = useRef(false)
+  useEffect(() => {
+    if (warmedCachesRef.current || (!data.auth && data.bots.length === 0)) return
+    warmedCachesRef.current = true
+    const timer = window.setTimeout(() => {
+      void fetchBridgeCockpit(false).catch(() => {})
+      void fetchBridgeSchedulesAndReminders(false).catch(() => {})
+      const singleBotId = data.bots.length === 1 ? data.bots[0]?.id : undefined
+      void prefetchMemories(singleBotId)
+    }, 150)
+    return () => window.clearTimeout(timer)
+  }, [data.auth, data.bots])
 
   usePendingSelfReloadNotice(data, setToast)
 
@@ -1003,6 +1020,7 @@ export function apply(ctx: ClientContext): void {
   let activatorWaiters: Array<(fn: ((sessionId: string) => Promise<SessionActivationResult>) | undefined) => void> = []
   let pendingDeepLinkSessionId = parseSessionDeepLinkFromLocation(window.location)
   let initialLandingApplied = false
+  let reloadOverrideApplied = false
 
   const resolveActivatorWaiters = (fn: ((sessionId: string) => Promise<SessionActivationResult>) | undefined) => {
     const list = activatorWaiters
@@ -1137,8 +1155,8 @@ export function apply(ctx: ClientContext): void {
     if (!initialLandingApplied && !pendingDeepLinkSessionId) {
       initialLandingApplied = true
       queueMicrotask(() => {
-        if (!pendingDeepLinkSessionId) {
-          trySelectPanel(COCKPIT_PANEL_ID)
+        if (!pendingDeepLinkSessionId && !reloadOverrideApplied) {
+          trySelectPanel(WORKBENCH_PANEL_ID)
         }
       })
     }
@@ -1235,28 +1253,28 @@ export function apply(ctx: ClientContext): void {
   }, 'workmate-ui.session-deep-link')
 
   // Top-level WorkMate sidebar menus & main panels:
-  //   1. 驾驶舱 (order -30, default landing)
-  //   2. 控制台 (order -20, 数字伙伴 / 协作空间 / 会话)
+  //   1. 控制台 (order -30, default landing: 数字伙伴 / 协作空间 / 会话)
+  //   2. 观测枢 (order -20, 概览 / 洞察 / 监控)
   //   3. 自动化 (id: 'schedules', order 10, priority -1 shadowing DSH built-in schedule panel)
   //   4. 记忆库 (order 20, placed below 自动化)
   //   5. 插件 (repositioned to order 30, below 记忆库)
-  ctx.slots.inject('main', () =>
-    ctx.slots.register({ name: 'main', key: COCKPIT_PANEL_ID }, WorkmateCockpitPage),
-  )
-  ctx.slots.inject('sidebar.panellist', () =>
-    ctx.slots.register(
-      { name: 'sidebar.panellist', id: COCKPIT_PANEL_ID, order: -30, label: '驾驶舱' },
-      CockpitSidebarIcon,
-    ),
-  )
-
   ctx.slots.inject('main', () =>
     ctx.slots.register({ name: 'main', key: WORKBENCH_PANEL_ID }, WorkmateWorkbenchPage),
   )
   ctx.slots.inject('sidebar.panellist', () =>
     ctx.slots.register(
-      { name: 'sidebar.panellist', id: WORKBENCH_PANEL_ID, order: -20, label: '控制台' },
+      { name: 'sidebar.panellist', id: WORKBENCH_PANEL_ID, order: -30, label: '控制台' },
       WorkbenchSidebarIcon,
+    ),
+  )
+
+  ctx.slots.inject('main', () =>
+    ctx.slots.register({ name: 'main', key: COCKPIT_PANEL_ID }, WorkmateCockpitPage),
+  )
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      { name: 'sidebar.panellist', id: COCKPIT_PANEL_ID, order: -20, label: '观测枢' },
+      CockpitSidebarIcon,
     ),
   )
 
@@ -1317,6 +1335,7 @@ export function apply(ctx: ClientContext): void {
   const reloadMarker = consumePendingSelfReloadMarker()
   if (reloadMarker) {
     initialLandingApplied = true
+    reloadOverrideApplied = true
     if (reloadMarker.operationId) {
       pendingPostSelfReloadOpId = reloadMarker.operationId
     }
