@@ -34,6 +34,12 @@ export interface CardActionEvent {
   readonly larkAppId: string
   readonly operatorOpenId?: string
   readonly actionValue: Record<string, unknown>
+  readonly formValue?: Record<string, unknown>
+  readonly inputValue?: string
+  readonly option?: string
+  readonly options?: readonly string[]
+  readonly tag?: string
+  readonly name?: string
   readonly messageId?: string
 }
 
@@ -1927,13 +1933,27 @@ export class LarkBotTransport {
     const operator = (root?.operator ?? {}) as Record<string, unknown>
     const action = (root?.action ?? {}) as Record<string, unknown>
     const context = (root?.context ?? {}) as Record<string, unknown>
-    const value = action?.value
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+    const rawValue = action?.value
+    const hasValueObj = Boolean(rawValue && typeof rawValue === 'object' && !Array.isArray(rawValue))
+    const rawFormValue = action?.form_value
+    const hasFormObj = Boolean(
+      rawFormValue && typeof rawFormValue === 'object' && !Array.isArray(rawFormValue),
+    )
+    if (!hasValueObj && !hasFormObj) return undefined
+    const rawOptions = Array.isArray(action?.options)
+      ? action.options.filter((v): v is string => typeof v === 'string')
+      : undefined
     return {
       botId: this.bot.id,
       larkAppId: this.bot.larkAppId,
       ...(typeof operator.open_id === 'string' ? { operatorOpenId: operator.open_id } : {}),
-      actionValue: value as Record<string, unknown>,
+      actionValue: hasValueObj ? (rawValue as Record<string, unknown>) : {},
+      ...(hasFormObj ? { formValue: rawFormValue as Record<string, unknown> } : {}),
+      ...(typeof action?.input_value === 'string' ? { inputValue: action.input_value } : {}),
+      ...(typeof action?.option === 'string' ? { option: action.option } : {}),
+      ...(rawOptions && rawOptions.length > 0 ? { options: rawOptions } : {}),
+      ...(typeof action?.tag === 'string' ? { tag: action.tag } : {}),
+      ...(typeof action?.name === 'string' ? { name: action.name } : {}),
       ...(typeof context.open_message_id === 'string' ? { messageId: context.open_message_id } : {}),
     }
   }

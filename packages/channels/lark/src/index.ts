@@ -5,6 +5,7 @@ export {
   buildReminderNoticeCard,
   buildReminderStatusCard,
   buildReplyCard,
+  redactSecretsAndPii,
   sanitizeApprovalReasonForCard,
   type ApprovalCardOptions,
   type ApprovalStatusCardOptions,
@@ -13,6 +14,20 @@ export {
   type ReplyCardImage,
   type ReplyCardOptions,
 } from './cards.js'
+export {
+  buildAskUserCard,
+  buildAskUserStatusCard,
+  parseAskUserFormSubmission,
+  sanitizeAskUserTextForCard,
+  type AskUserCardOptions,
+  type AskUserStatusCardOptions,
+  type LarkAskUserAnswer,
+  type LarkAskUserAnswerItem,
+  type LarkAskUserIntent,
+  type LarkAskUserOption,
+  type LarkAskUserQuestionItem,
+  type LarkAskUserResolutionStatus,
+} from './ask-user-cards.js'
 export {
   COT_MAX_EVENTS_PER_BATCH,
   COT_MAX_TEXT_CHARS,

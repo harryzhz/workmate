@@ -13,7 +13,7 @@
  *   workmate home [--home <dir>]
  *
  * Digital partner & console helper commands:
- *   context, bots, chats, members, users, send, silence, approval, history, message,
+ *   context, bots, chats, members, users, send, silence, approval, ask, history, message,
  *   memory, workday, reminder, worktree, schedule, db, lifecycle, plugin, doctor
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -57,6 +57,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
 数字伙伴协作与运维命令：
   workmate context | bots | chats | members | users | send | silence | history | message
   workmate approval <request|list>
+  workmate ask --question <问题> [--option <选项> ...] [--multi-select] | list
   workmate memory <list|search|get|upsert|supersede|verify|forget>
   workmate reminder <list|create|update|cancel|run>
   workmate schedule <list|create|update|delete|bind|run>

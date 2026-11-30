@@ -173,6 +173,14 @@ export {
   type ResolvedFeishuApprovalOrigin,
   type ResolvedToolApprovalView,
 } from './approval-service.js'
+export {
+  DEFAULT_ASK_USER_TIMEOUT_MS,
+  FeishuAskUserService,
+  normalizeAskUserQuestions,
+  type FeishuAskUserServiceHost,
+  type PendingUserQuestionView,
+  type ResolvedUserQuestionView,
+} from './ask-user-service.js'
 export { AgentToolFacade, type AgentToolFacadeHost } from './agent-tool-facade.js'
 export {
   BotConnectionPool,

@@ -40,6 +40,9 @@ export type SessionIdentityErrorCode =
   | 'approval_missing_session'
   | 'approval_cross_session_forbidden'
   | 'approval_unbound_session'
+  | 'ask_user_missing_session'
+  | 'ask_user_cross_session_forbidden'
+  | 'ask_user_unbound_session'
 
 export class SessionIdentityError extends Error {
   readonly code: SessionIdentityErrorCode

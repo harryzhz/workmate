@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { Button, IconChevronRightOutlineRegular, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
 import { Avatar } from '../components/fields.js'
+import { PendingQuestionsBanner } from '../components/PendingQuestionsBanner.js'
 import { resolveModelDisplayName, resolveRuntimeDisplayName } from '../components/options.js'
 import { formatTime } from '../state.js'
 import type {
@@ -187,6 +188,13 @@ export function OverviewView({
           })}
         </div>
       )}
+
+      <PendingQuestionsBanner
+        questions={cockpit.pendingQuestions ?? []}
+        onOpenSession={onOpenSession}
+        onRefreshOverview={onRefreshOverview}
+        onToast={onToast}
+      />
 
       {updatablePlugins.length > 0 && onOpenPluginUpdates && (
         <div className="fb-card fb-alert-card">

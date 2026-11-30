@@ -240,6 +240,27 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   background: var(--dsw-alias-interactive-bg-hover-danger);
   color: var(--dsw-alias-state-error-primary);
 }
+.fb-ask-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 2px; }
+.fb-ask-item { display: flex; flex-direction: column; gap: 6px; }
+.fb-ask-q { font-size: 13px; line-height: 19px; color: var(--dsw-alias-label-primary); }
+.fb-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.fb-ask-chip {
+  height: 28px; padding: 0 10px; border-radius: var(--dsw-radius-md);
+  border: 0.5px solid var(--dsw-alias-border-l2); background: transparent;
+  color: var(--dsw-alias-label-secondary); font-size: 12.5px; cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.fb-ask-chip:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.fb-ask-chip[aria-pressed='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 500;
+}
+.fb-ask-custom { max-width: 440px; }
 
 /* Settings rows (mirrors DSH settings: title + description left, control right) */
 .fb-row { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }

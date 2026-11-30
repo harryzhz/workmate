@@ -17,7 +17,8 @@ const cockpitHandler: LarkRouteDefinition['handler'] = ({ manager }) => {
   const cockpit = manager.store.buildCockpit(statuses, (sid) => manager.sessionWebUrl(sid))
   const alerts = manager.getDiagnostics?.().alerts ?? []
   const pendingApprovals = manager.approvals?.listPending?.() ?? []
-  return ok({ ok: true, ...cockpit, alerts, pendingApprovals })
+  const pendingQuestions = manager.questions?.listPending?.() ?? []
+  return ok({ ok: true, ...cockpit, alerts, pendingApprovals, pendingQuestions })
 }
 
 export const opsRoutes: readonly LarkRouteDefinition[] = [

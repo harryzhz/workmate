@@ -132,6 +132,79 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     },
   },
   {
+    method: 'POST',
+    pattern: '/agent/ask-user',
+    policy: 'owner_or_cli_no_operator',
+    handler: async ({ manager, request, auth }) => {
+      const extSessionId = request.externalSessionId?.trim() || undefined
+      const body = bodyRecord(request.body) as {
+        sessionId?: unknown
+        questions?: unknown
+        timeoutMs?: unknown
+      }
+      if (!Array.isArray(body.questions) || body.questions.length === 0) {
+        return ok({ ok: false, error: 'questions is required' }, 400)
+      }
+      const bodySessionId =
+        typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined
+      const headerSessionId = request.sessionId?.trim() || undefined
+      if (auth.isCliAuthenticated && !headerSessionId && !extSessionId) {
+        return ok(
+          {
+            ok: false,
+            code: 'ask_user_missing_session',
+            error: 'CLI 调用发起交互提问必须携带有效会话上下文',
+          },
+          400,
+        )
+      }
+      if (
+        auth.isCliAuthenticated &&
+        bodySessionId &&
+        headerSessionId &&
+        bodySessionId !== headerSessionId
+      ) {
+        return ok(
+          {
+            ok: false,
+            code: 'ask_user_cross_session_forbidden',
+            error: '禁止跨会话代发交互提问卡片',
+          },
+          403,
+        )
+      }
+      const rawSessionId = auth.isCliAuthenticated
+        ? headerSessionId || bodySessionId
+        : bodySessionId || headerSessionId
+      try {
+        const res = await manager.agentAskUser(
+          {
+            ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+            ...(extSessionId ? { externalSessionId: extSessionId } : {}),
+            questions: body.questions,
+            ...(typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
+              ? { timeoutMs: body.timeoutMs }
+              : {}),
+            ...(request.signal ? { signal: request.signal } : {}),
+          },
+          { enforceCliScope: auth.isCliAuthenticated },
+        )
+        return ok({ ok: true, ...res })
+      } catch (err) {
+        const code = (err as { code?: string }).code
+        const status = code === 'ask_user_cross_session_forbidden' ? 403 : 400
+        return ok(
+          {
+            ok: false,
+            ...(code ? { code } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          },
+          status,
+        )
+      }
+    },
+  },
+  {
     method: 'GET',
     pattern: '/agent/history',
     policy: 'owner_or_cli',

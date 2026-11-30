@@ -136,14 +136,18 @@ export type LarkApprovalResolutionStatus =
   | 'timed_out'
   | 'cancelled'
 
-export function sanitizeApprovalReasonForCard(raw: string, maxLen = 360): string {
-  const cleaned = raw
+export function redactSecretsAndPii(raw: string): string {
+  return raw
     .trim()
     .replace(/\bBearer\s+[^\s"'`]+/gi, 'Bearer [REDACTED]')
     .replace(/\b(?:token|api[_-]?key|secret|password)\s*[=:]\s*[^\s"'`&]+/gi, '[REDACTED_SECRET]')
     .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, 'sk-[REDACTED]')
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[已脱敏邮箱]')
     .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[已脱敏号码]')
+}
+
+export function sanitizeApprovalReasonForCard(raw: string, maxLen = 360): string {
+  const cleaned = redactSecretsAndPii(raw)
   if (!cleaned) return '请求执行高危或受控操作'
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned
 }
