@@ -1,15 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import {
   Button,
-  IconChevronDownOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
-  IconCodeOutlineRegular,
   IconCopyOutlineRegular,
   IconRefreshOutlineRegular,
   IconRightUpOutlineRegular,
-  IconThinkOutlineRegular,
-  MarkdownText,
   StateDot,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
@@ -17,32 +22,34 @@ import { formatDuration } from '../state.js'
 import type {
   ModelGroup,
   RuntimeOption,
-  SessionPreviewItem,
   SessionPreviewPayload,
 } from '../types.js'
 import {
   formatCompactTokens,
   groupPreviewTimeline,
-  summarizeToolCallPreview,
   type DreamStageEntry,
-  type PreviewTimelineBlock,
 } from '../views/dreaming-history-model.js'
 import { resolveModelDisplayName, resolveRuntimeDisplayName } from './options.js'
+import {
+  clampDrawerWidth,
+  computeDefaultDrawerWidth,
+  readPersistedDrawerWidth,
+  writePersistedDrawerWidth,
+} from './session-preview-width.js'
+import {
+  AssistantMessageBlock,
+  TurnProcessGroupBlock,
+  UserInputMessageRow,
+} from './SessionPreviewItems.js'
 
 const MAX_PREVIEW_CACHE = 24
-const LONG_PROMPT_COLLAPSE_THRESHOLD = 360
-
-const PREVIEW_MARKDOWN_LABELS = {
-  code: { copyLabel: '复制', copiedLabel: '已复制' },
-  footnotes: '脚注',
-} as const
+const KEYBOARD_RESIZE_STEP = 32
 
 const previewCache = new Map<string, SessionPreviewPayload>()
 
 function getCachedPreview(sessionId: string): SessionPreviewPayload | undefined {
   const hit = previewCache.get(sessionId)
   if (!hit) return undefined
-  // Refresh LRU order.
   previewCache.delete(sessionId)
   previewCache.set(sessionId, hit)
   return hit
@@ -64,214 +71,6 @@ export interface SessionPreviewTarget {
   readonly title?: string
   readonly stages?: readonly DreamStageEntry[]
   readonly defaultExpandProcess?: boolean
-}
-
-function formatPrettyJsonOrText(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return ''
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      return JSON.stringify(JSON.parse(trimmed), null, 2)
-    } catch {
-      return trimmed
-    }
-  }
-  return trimmed
-}
-
-function ToolCallRow({
-  item,
-  forceOpen,
-}: {
-  readonly item: SessionPreviewItem
-  readonly forceOpen?: boolean
-}) {
-  const [open, setOpen] = useState(false)
-  const tool = item.tool
-  if (!tool) return null
-  const isOpen = forceOpen ? true : open
-  const preview = summarizeToolCallPreview(tool)
-  const hasDetail = Boolean(tool.arguments.trim() || tool.result?.trim() || tool.errorMessage)
-
-  return (
-    <div className="fb-sp-tool" data-error={tool.isError ? '' : undefined}>
-      <button
-        type="button"
-        className="fb-sp-tool-head"
-        disabled={!hasDetail}
-        aria-expanded={hasDetail ? isOpen : undefined}
-        onClick={() => hasDetail && setOpen((v) => !v)}
-      >
-        <span className="fb-sp-tool-chevron" aria-hidden="true">
-          {hasDetail ? (
-            isOpen ? (
-              <IconChevronDownOutlineRegular size={12} />
-            ) : (
-              <IconChevronRightOutlineRegular size={12} />
-            )
-          ) : (
-            <IconCodeOutlineRegular size={12} />
-          )}
-        </span>
-        <span className="fb-sp-tool-name fb-mono">{tool.name}</span>
-        {preview && (
-          <span className="fb-sp-tool-preview fb-mono" title={preview}>
-            {preview}
-          </span>
-        )}
-        {tool.isError && <span className="fb-sp-tool-err-badge">失败</span>}
-      </button>
-      {isOpen && hasDetail && (
-        <div className="fb-sp-tool-detail">
-          {tool.arguments.trim() && (
-            <div className="fb-sp-tool-sec">
-              <div className="fb-sp-tool-sec-label">参数</div>
-              <pre className="fb-sp-pre fb-mono">{formatPrettyJsonOrText(tool.arguments)}</pre>
-            </div>
-          )}
-          {(tool.result?.trim() || tool.errorMessage) && (
-            <div className="fb-sp-tool-sec">
-              <div className="fb-sp-tool-sec-label">{tool.isError ? '错误输出' : '返回结果'}</div>
-              <pre className="fb-sp-pre fb-mono" data-error={tool.isError ? '' : undefined}>
-                {tool.result?.trim() || tool.errorMessage}
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function ReasoningBlock({
-  text,
-  defaultOpen = false,
-}: {
-  readonly text: string
-  readonly defaultOpen?: boolean
-}) {
-  const [open, setOpen] = useState(defaultOpen)
-  useEffect(() => {
-    setOpen(defaultOpen)
-  }, [defaultOpen])
-  return (
-    <div className="fb-sp-reasoning">
-      <button
-        type="button"
-        className="fb-sp-disclosure-btn"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <IconThinkOutlineRegular size={13} />
-        <span>思考过程</span>
-        <span className="fb-sp-muted fb-num">{text.length} 字</span>
-        <span className="fb-sp-disclosure-caret" aria-hidden="true">
-          {open ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
-        </span>
-      </button>
-      {open && <div className="fb-sp-reasoning-body">{text}</div>}
-    </div>
-  )
-}
-
-function TrajectoryGroupBlock({
-  block,
-  expandAll,
-}: {
-  readonly block: Extract<PreviewTimelineBlock, { kind: 'trajectory' }>
-  readonly expandAll: boolean
-}) {
-  const autoOpen = block.items.length <= 2
-  const [open, setOpen] = useState(autoOpen || expandAll)
-
-  useEffect(() => {
-    setOpen(expandAll || autoOpen)
-  }, [expandAll, autoOpen])
-
-  const summaryParts = [
-    block.toolCount > 0 ? `${block.toolCount} 次工具调用` : null,
-    block.reasoningCount > 0 ? `${block.reasoningCount} 段思考` : null,
-    block.errorCount > 0 ? `${block.errorCount} 次失败` : null,
-  ].filter(Boolean)
-
-  return (
-    <div className="fb-sp-traj" data-open={open ? '' : undefined}>
-      <button
-        type="button"
-        className="fb-sp-traj-head"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="fb-sp-traj-caret" aria-hidden="true">
-          {open ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
-        </span>
-        <span className="fb-sp-traj-label">执行过程</span>
-        <span className="fb-sp-traj-meta fb-num">{summaryParts.join(' · ')}</span>
-      </button>
-      {open && (
-        <div className="fb-sp-traj-list">
-          {block.items.map((it) =>
-            it.kind === 'tool' ? (
-              <ToolCallRow key={it.id} item={it} />
-            ) : it.reasoning ? (
-              <ReasoningBlock key={it.id} text={it.reasoning} defaultOpen={expandAll} />
-            ) : null,
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function UserMessageBlock({ item }: { readonly item: SessionPreviewItem }) {
-  const text = item.text ?? ''
-  const isLong = text.length > LONG_PROMPT_COLLAPSE_THRESHOLD
-  const [expanded, setExpanded] = useState(!isLong)
-  const firstLine = useMemo(() => {
-    const clean = text
-      .split('\n')
-      .map((l) =>
-        l
-          .replace(/<\/?[a-zA-Z][\w:-]*(?:\s[^>]*)?>/g, '')
-          .replace(/^#+\s*/, '')
-          .replace(/^[-*•]\s*/, '')
-          .replace(/\*\*([^*]+)\*\*/g, '$1')
-          .replace(/`([^`]+)`/g, '$1')
-          .trim(),
-      )
-      .find((l) => l.length > 0)
-    return clean ? clean.slice(0, 96) : '点击展开查看完整指令'
-  }, [text])
-
-  if (!isLong) {
-    return (
-      <div className="fb-sp-user-bubble" data-synthetic={item.synthetic ? '' : undefined}>
-        <div className="fb-sp-user-label">{item.synthetic ? '上下文注入' : '用户输入'}</div>
-        <div className="fb-sp-user-text">{text}</div>
-      </div>
-    )
-  }
-
-  return (
-    <div className="fb-sp-prompt" data-open={expanded ? '' : undefined}>
-      <button
-        type="button"
-        className="fb-sp-prompt-head"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-      >
-        <span className="fb-sp-traj-caret" aria-hidden="true">
-          {expanded ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
-        </span>
-        <span className="fb-sp-prompt-tag">{item.synthetic ? '上下文注入' : '任务指令'}</span>
-        <span className="fb-sp-prompt-excerpt" title={firstLine}>
-          {firstLine}
-        </span>
-        <span className="fb-sp-muted fb-num">{text.length} 字</span>
-      </button>
-      {expanded && <pre className="fb-sp-prompt-body">{text}</pre>}
-    </div>
-  )
 }
 
 export function SessionPreviewDrawer({
@@ -298,8 +97,39 @@ export function SessionPreviewDrawer({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [expandAll, setExpandAll] = useState(false)
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+  )
+  const [customWidth, setCustomWidth] = useState<number | null>(() =>
+    readPersistedDrawerWidth(typeof window !== 'undefined' ? window.innerWidth : 1440),
+  )
+  const [resizing, setResizing] = useState(false)
+
+  const drawerRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+
+  const effectiveWidth = useMemo(
+    () =>
+      customWidth !== null
+        ? clampDrawerWidth(customWidth, viewportWidth)
+        : computeDefaultDrawerWidth(viewportWidth),
+    [customWidth, viewportWidth],
+  )
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      dragCleanupRef.current = null
+    }
+  }, [])
 
   const fetchPreview = useCallback(async (sid: string, force = false) => {
     abortRef.current?.abort()
@@ -364,7 +194,82 @@ export function SessionPreviewDrawer({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [target, onClose])
 
+  const startResize = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      dragCleanupRef.current?.()
+
+      const startX = e.clientX
+      const startWidth = drawerRef.current?.getBoundingClientRect().width ?? effectiveWidth
+      let latestWidth = startWidth
+      const prevCursor = document.body.style.cursor
+      const prevSelect = document.body.style.userSelect
+      document.body.style.cursor = 'col-resize'
+      document.body.style.userSelect = 'none'
+      setResizing(true)
+
+      const onPointerMove = (moveEv: PointerEvent) => {
+        const next = clampDrawerWidth(startWidth + (startX - moveEv.clientX), window.innerWidth)
+        latestWidth = next
+        setCustomWidth(next)
+      }
+
+      const finish = (persist: boolean) => {
+        window.removeEventListener('pointermove', onPointerMove)
+        window.removeEventListener('pointerup', onPointerUp)
+        window.removeEventListener('pointercancel', onPointerCancel)
+        document.body.style.cursor = prevCursor
+        document.body.style.userSelect = prevSelect
+        dragCleanupRef.current = null
+        setResizing(false)
+        if (persist) {
+          writePersistedDrawerWidth(latestWidth)
+        }
+      }
+
+      const onPointerUp = () => finish(true)
+      const onPointerCancel = () => finish(false)
+
+      window.addEventListener('pointermove', onPointerMove)
+      window.addEventListener('pointerup', onPointerUp)
+      window.addEventListener('pointercancel', onPointerCancel)
+      dragCleanupRef.current = () => finish(false)
+    },
+    [effectiveWidth],
+  )
+
+  const handleResizeDoubleClick = useCallback(() => {
+    setCustomWidth(null)
+    writePersistedDrawerWidth(null)
+  }, [])
+
+  const handleResizeKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        const next = clampDrawerWidth(effectiveWidth + KEYBOARD_RESIZE_STEP, window.innerWidth)
+        setCustomWidth(next)
+        writePersistedDrawerWidth(next)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        const next = clampDrawerWidth(effectiveWidth - KEYBOARD_RESIZE_STEP, window.innerWidth)
+        setCustomWidth(next)
+        writePersistedDrawerWidth(next)
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        setCustomWidth(null)
+        writePersistedDrawerWidth(null)
+      }
+    },
+    [effectiveWidth],
+  )
+
   const blocks = useMemo(() => (preview?.found ? groupPreviewTimeline(preview.items) : []), [preview])
+  const hasAssistantReply = useMemo(
+    () => blocks.some((b) => b.kind === 'assistant' && Boolean(b.item.text)),
+    [blocks],
+  )
   const hasTrajectory = useMemo(
     () =>
       blocks.some(
@@ -404,14 +309,38 @@ export function SessionPreviewDrawer({
       .catch(() => onToast?.('复制失败，请手动复制', false))
   }
 
+  const handleOpenFullSession = () => {
+    if (!onOpenFullSession) return
+    onClose()
+    onOpenFullSession(sessionId)
+  }
+
+  const drawerStyle = { width: `${effectiveWidth}px` } as CSSProperties
+
   return (
     <>
       <div className="fb-sp-scrim" aria-hidden="true" onClick={onClose} />
       <aside
+        ref={drawerRef}
         className="fb-sp-drawer"
+        style={drawerStyle}
+        data-resizing={resizing ? '' : undefined}
         role="complementary"
         aria-label={`会话记录预览：${headingTitle}`}
       >
+        <div
+          className="fb-sp-resize-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动左边缘调整抽屉宽度，双击恢复默认"
+          aria-valuenow={effectiveWidth}
+          tabIndex={0}
+          title="拖动调整宽度（双击恢复默认）"
+          onPointerDown={startResize}
+          onDoubleClick={handleResizeDoubleClick}
+          onKeyDown={handleResizeKeyDown}
+        />
+
         <div className="fb-sp-header">
           <div className="fb-sp-head-left">
             {target.eyebrow && <div className="fb-sp-eyebrow">{target.eyebrow}</div>}
@@ -424,15 +353,14 @@ export function SessionPreviewDrawer({
           </div>
           <div className="fb-sp-head-actions">
             {onOpenFullSession && (
-              <button
-                type="button"
-                className="fb-mem-tool-btn"
-                title="在完整会话页中打开此会话"
-                onClick={() => onOpenFullSession(sessionId)}
+              <Button
+                size="sm"
+                variant="outline"
+                icon={<IconRightUpOutlineRegular size={13} />}
+                onClick={handleOpenFullSession}
               >
-                <span>会话页打开</span>
-                <IconRightUpOutlineRegular size={12} />
-              </button>
+                打开原会话
+              </Button>
             )}
             <button
               type="button"
@@ -520,22 +448,39 @@ export function SessionPreviewDrawer({
               <div>未找到该会话的历史记录（可能已被清理或尚未落盘）</div>
             </div>
           ) : preview && blocks.length === 0 ? (
-            <div className="fb-sp-state">该会话暂无可预览的对话内容</div>
+            <div className="fb-sp-state">
+              <div>该会话暂无可预览的对话内容</div>
+              {onOpenFullSession && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon={<IconRightUpOutlineRegular size={13} />}
+                  onClick={handleOpenFullSession}
+                >
+                  打开原会话
+                </Button>
+              )}
+            </div>
           ) : (
             <div className="fb-sp-stream">
               {blocks.map((block) => {
                 if (block.kind === 'user') {
-                  return <UserMessageBlock key={block.item.id} item={block.item} />
+                  return <UserInputMessageRow key={`${sessionId}:${block.item.id}`} item={block.item} />
                 }
                 if (block.kind === 'trajectory') {
                   return (
-                    <TrajectoryGroupBlock key={block.id} block={block} expandAll={expandAll} />
+                    <TurnProcessGroupBlock
+                      key={`${sessionId}:${block.id}`}
+                      block={block}
+                      expandAll={expandAll}
+                      defaultOpen={!hasAssistantReply}
+                    />
                   )
                 }
                 if (block.kind === 'status') {
                   return (
                     <div
-                      key={block.item.id}
+                      key={`${sessionId}:${block.item.id}`}
                       className="fb-sp-status"
                       data-tone={block.item.statusTone ?? 'info'}
                     >
@@ -543,21 +488,12 @@ export function SessionPreviewDrawer({
                     </div>
                   )
                 }
-                const it = block.item
                 return (
-                  <div key={it.id} className="fb-sp-assistant">
-                    {it.reasoning && <ReasoningBlock text={it.reasoning} defaultOpen={expandAll} />}
-                    {it.text && (
-                      <div className="fb-sp-markdown">
-                        <MarkdownText
-                          text={it.text}
-                          labels={PREVIEW_MARKDOWN_LABELS}
-                          variant="compact"
-                        />
-                      </div>
-                    )}
-                    {it.interrupted && <div className="fb-sp-interrupted">此回复在生成过程中被中断</div>}
-                  </div>
+                  <AssistantMessageBlock
+                    key={`${sessionId}:${block.item.id}`}
+                    item={block.item}
+                    expandAll={expandAll}
+                  />
                 )
               })}
               {preview?.truncated && (
@@ -567,9 +503,9 @@ export function SessionPreviewDrawer({
                     <button
                       type="button"
                       className="fb-mem-foot-action"
-                      onClick={() => onOpenFullSession(sessionId)}
+                      onClick={handleOpenFullSession}
                     >
-                      <span>在完整会话页查看全部</span>
+                      <span>打开原会话查看全部</span>
                       <IconChevronRightOutlineRegular size={12} />
                     </button>
                   )}

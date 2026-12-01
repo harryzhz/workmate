@@ -7,7 +7,7 @@ const DEFAULT_MAX_EVENTS = 1500
 const MIN_MAX_EVENTS = 100
 const MAX_MAX_EVENTS = 3000
 const READ_PAGE_SIZE = 200
-const MAX_USER_TEXT_CHARS = 12_000
+const MAX_USER_TEXT_CHARS = 24_000
 const MAX_ASSISTANT_TEXT_CHARS = 24_000
 const MAX_REASONING_CHARS = 8_000
 const MAX_TOOL_ARGS_CHARS = 4_000
@@ -242,14 +242,23 @@ function appendUserMessageEvent(
 ): void {
   const d = data as
     | {
-        readonly content?: readonly RawContentBlock[]
+        readonly content?: readonly RawContentBlock[] | string
+        readonly message?: {
+          readonly content?: readonly RawContentBlock[] | string
+          readonly source?: { readonly kind?: string }
+        }
         readonly source?: { readonly kind?: string }
         readonly turn?: number
       }
     | undefined
-  const text = extractBlocksText(d?.content)
+  const rawContent = d?.content ?? d?.message?.content
+  const text =
+    typeof rawContent === 'string'
+      ? rawContent.trim()
+      : extractBlocksText(Array.isArray(rawContent) ? rawContent : undefined)
   if (!text) return
-  const synthetic = Boolean(d?.source?.kind && d.source.kind !== 'user')
+  const sourceKind = d?.source?.kind ?? d?.message?.source?.kind
+  const synthetic = Boolean(sourceKind && sourceKind !== 'user')
   acc.items.push({
     id: `user-${seqKey}`,
     kind: 'user',

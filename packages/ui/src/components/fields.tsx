@@ -121,16 +121,17 @@ export function CountSegmentedSwitch<T extends string>({
   options: readonly CountTabOption<T>[]
   onChange: (next: T) => void
 }) {
-  const selectedIdx = Math.max(0, options.findIndex((o) => o.value === value))
+  const rawIdx = options.findIndex((o) => o.value === value)
+  const hasSelection = rawIdx >= 0
   const style = {
     '--fb-seg-count': String(options.length),
-    '--fb-seg-index': String(selectedIdx),
+    ...(hasSelection ? { '--fb-seg-index': String(rawIdx) } : {}),
   } as CSSProperties
 
   return (
     <div role="tablist" aria-label={label} className="fb-seg" style={style}>
-      <span aria-hidden="true" className="fb-seg-indicator" />
-      {options.map((opt) => {
+      {hasSelection && <span aria-hidden="true" className="fb-seg-indicator" />}
+      {options.map((opt, idx) => {
         const active = opt.value === value
         return (
           <button
@@ -138,7 +139,7 @@ export function CountSegmentedSwitch<T extends string>({
             type="button"
             role="tab"
             aria-selected={active}
-            tabIndex={active ? 0 : -1}
+            tabIndex={active || (!hasSelection && idx === 0) ? 0 : -1}
             className="fb-seg-tab"
             onClick={() => {
               if (!active) onChange(opt.value)

@@ -185,6 +185,36 @@ describe('session preview projection and HTTP routes', () => {
     expect(preview.items[4]?.text).toContain('## 阶段二结论')
   })
 
+  it('extracts plain-string or wrapped user/message payloads and preserves up to 24k chars', () => {
+    const longInput = '甲'.repeat(18_000)
+    const events = [
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 1000,
+        data: { content: longInput, source: { kind: 'user' } },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        time: 2000,
+        data: {
+          message: {
+            content: [{ type: 'text', text: '注入上下文提示' }],
+            source: { kind: 'system-inject' },
+          },
+        },
+      },
+    ] as unknown as SessionEvent[]
+
+    const preview = projectSessionEventsToPreview(events, { sessionId: 'sess-user-variants', live: false })
+    expect(preview.items).toHaveLength(2)
+    expect(preview.items[0]?.text).toBe(longInput)
+    expect(preview.items[0]?.synthetic).toBeUndefined()
+    expect(preview.items[1]?.text).toBe('注入上下文提示')
+    expect(preview.items[1]?.synthetic).toBe(true)
+  })
+
   it('reads live snapshots first and falls back to paginated cold persistence with bounded truncation', async () => {
     const events = makeSampleEvents()
     const liveCtx = {
