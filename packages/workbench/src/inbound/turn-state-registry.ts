@@ -85,6 +85,10 @@ export interface InflightCancelEntry {
   readonly chatId: string
   readonly chatType: string
   readonly messageId: string
+  readonly routeKey?: string
+  readonly threadId?: string
+  readonly rootId?: string
+  readonly senderOpenId?: string
   readonly controller: AbortController
 }
 
@@ -222,6 +226,7 @@ export interface ActiveTurnRecord {
   silencedByControl: boolean
   silenceReason?: string
   cancelledByRecall: boolean
+  cancelledByUser: boolean
   cancelledByDisable?: DisableCancelScope
   settled: boolean
   reactionRemoved: boolean
@@ -521,12 +526,32 @@ export class TurnStateRegistry {
     chatType: string,
     messageId: string,
     controller: AbortController,
+    meta?: {
+      readonly routeKey?: string
+      readonly threadId?: string
+      readonly rootId?: string
+      readonly senderOpenId?: string
+    },
   ): () => void {
-    const entry: InflightCancelEntry = { botId, chatId, chatType, messageId, controller }
+    const entry: InflightCancelEntry = {
+      botId,
+      chatId,
+      chatType,
+      messageId,
+      ...(meta?.routeKey ? { routeKey: meta.routeKey } : {}),
+      ...(meta?.threadId ? { threadId: meta.threadId } : {}),
+      ...(meta?.rootId ? { rootId: meta.rootId } : {}),
+      ...(meta?.senderOpenId ? { senderOpenId: meta.senderOpenId } : {}),
+      controller,
+    }
     this.inflightCancels.add(entry)
     return () => {
       this.inflightCancels.delete(entry)
     }
+  }
+
+  listInflightCancels(): readonly InflightCancelEntry[] {
+    return [...this.inflightCancels]
   }
 
   getDisabledScope(
@@ -549,6 +574,29 @@ export class TurnStateRegistry {
         signal.reason instanceof TurnAbortedError &&
         signal.reason.kind === 'disabled',
     )
+  }
+
+  isSignalUserCancelled(signal?: AbortSignal): boolean {
+    return Boolean(
+      signal?.aborted &&
+        signal.reason instanceof TurnAbortedError &&
+        signal.reason.kind === 'user',
+    )
+  }
+
+  isTurnUserCancelled(
+    item: Pick<QueuedWorkerTurnItem, 'activeTurn' | 'cancelController'>,
+  ): boolean {
+    return (
+      Boolean(item.activeTurn.cancelledByUser) ||
+      this.isSignalUserCancelled(item.cancelController.signal)
+    )
+  }
+
+  isBatchUserCancelled(
+    items: readonly Pick<QueuedWorkerTurnItem, 'activeTurn' | 'cancelController'>[],
+  ): boolean {
+    return items.some((item) => this.isTurnUserCancelled(item))
   }
 
   getTurnDisabledScope(
@@ -582,14 +630,15 @@ export class TurnStateRegistry {
     return (
       item.cancelController.signal.aborted &&
       !item.activeTurn.cancelledByDisable &&
-      !this.isSignalDisabled(item.cancelController.signal)
+      !this.isSignalDisabled(item.cancelController.signal) &&
+      !this.isTurnUserCancelled(item)
     )
   }
 
   /**
    * Links per-item cancel controllers of a coalesced batch into a single batch
-   * cancel signal: any disable abort fires immediately, whereas recall only
-   * aborts when every member in the batch has been recalled.
+   * cancel signal: disable and explicit user `/stop` aborts fire immediately,
+   * whereas recall only aborts when every member in the batch has been recalled.
    */
   createBatchCancelBinding(
     botId: string,
@@ -599,7 +648,7 @@ export class TurnStateRegistry {
     const cancelListeners: Array<{ readonly signal: AbortSignal; readonly fn: () => void }> = []
     const evaluate = (source: AbortSignal) => {
       if (batchCancelController.signal.aborted) return
-      if (this.isSignalDisabled(source)) {
+      if (this.isSignalDisabled(source) || this.isSignalUserCancelled(source)) {
         batchCancelController.abort(source.reason)
         return
       }
@@ -840,6 +889,22 @@ export class TurnStateRegistry {
     })
   }
 
+  settleUserCancelledTurn(record: ActiveTurnRecord, summary: string): void {
+    record.cancelledByUser = true
+    if (!this.claimActiveTurn(record)) return
+    this.host.store.recordEvent({
+      botId: record.botId,
+      chatId: record.chatId,
+      ...(record.chatName ? { chatName: record.chatName } : {}),
+      routeKey: record.routeKey,
+      ...(record.sessionId ? { sessionId: record.sessionId } : {}),
+      traceId: record.traceId,
+      durationMs: Date.now() - record.startedAtMs,
+      kind: 'lifecycle',
+      summary,
+    })
+  }
+
   suspendSingleTurnForRestart(
     record: ActiveTurnRecord,
     nowMs = Date.now(),
@@ -875,6 +940,7 @@ export class TurnStateRegistry {
       | 'id'
       | 'silencedByControl'
       | 'cancelledByRecall'
+      | 'cancelledByUser'
       | 'settled'
       | 'reactionRemoved'
       | 'status'
@@ -893,6 +959,7 @@ export class TurnStateRegistry {
       lastPersistedActivityAtMs: nowMs,
       silencedByControl: false,
       cancelledByRecall: false,
+      cancelledByUser: false,
       settled: false,
       reactionRemoved: false,
     }
@@ -964,6 +1031,8 @@ export class TurnStateRegistry {
   ): boolean {
     let anyCancelled = false
     const disableSuffix = mode === 'orphaned' ? '已取消排队轮次' : '已从合并队列移除'
+    const userCancelSummary =
+      mode === 'orphaned' ? '用户手动停止，已取消排队轮次' : '用户手动停止，已从合并队列移除'
     const recallSummary =
       mode === 'orphaned' ? '原消息已撤回，已取消排队轮次' : '原消息已撤回，已从合并队列移除'
     for (const item of items) {
@@ -975,6 +1044,9 @@ export class TurnStateRegistry {
           disabledScope,
           disabledCancelSummary(disabledScope, disableSuffix),
         )
+      } else if (this.isTurnUserCancelled(item)) {
+        anyCancelled = true
+        this.settleUserCancelledTurn(item.activeTurn, userCancelSummary)
       } else if (this.isTurnRecalled(botId, item)) {
         anyCancelled = true
         this.settleRecalledTurn(item.activeTurn, recallSummary)

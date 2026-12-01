@@ -52,6 +52,7 @@ export {
   splitCotTextChunks,
   truncateCotText,
   type CotEventPayload,
+  type CotFinishStatus,
   type CotPlacement,
   type CotToolMeta,
   type CotToolSubject,

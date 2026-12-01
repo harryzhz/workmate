@@ -1,10 +1,12 @@
 import { formatLarkEmotionToken } from './markdown.js'
+import { trimInvisibleText } from './reply-text.js'
 import type { LarkMention, ParsedSlashCommand } from './types.js'
 
 const SLASH_COMMANDS = new Set([
   'new',
   'close',
   'cancel',
+  'stop',
   'status',
   'model',
   'agent',
@@ -179,7 +181,7 @@ export function replaceMentionKeysWithNames(
 }
 
 export function parseSlashCommand(cleanText: string): ParsedSlashCommand | undefined {
-  const trimmed = cleanText.trim()
+  const trimmed = trimInvisibleText(cleanText)
   if (!trimmed.startsWith('/')) return undefined
   const match = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
   if (!match) return undefined

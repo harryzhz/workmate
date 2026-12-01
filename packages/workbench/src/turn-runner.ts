@@ -505,7 +505,11 @@ export function runTurnAndCollectReply(
       const cancelFn = (agent as { cancel?: Agent['cancel'] }).cancel
       if (typeof cancelFn === 'function') {
         try {
-          cancelFn.call(agent, { kind: 'user' }, { keepInbox: true })
+          cancelFn.call(
+            agent,
+            { kind: 'user' },
+            cancelError.kind === 'user' ? undefined : { keepInbox: true },
+          )
         } catch {
           // Fall through to timeout/immediate rejection if agent.cancel throws.
         }
@@ -936,7 +940,11 @@ export function reattachTurnAndCollectReply(
       const cancelFn = (agent as { cancel?: Agent['cancel'] }).cancel
       if (typeof cancelFn === 'function') {
         try {
-          cancelFn.call(agent, { kind: 'user' }, { keepInbox: true })
+          cancelFn.call(
+            agent,
+            { kind: 'user' },
+            cancelError.kind === 'user' ? undefined : { keepInbox: true },
+          )
         } catch {
           // Fall through to timeout/immediate rejection if agent.cancel throws.
         }

@@ -167,17 +167,42 @@ describe('Feishu native CoT protocol helpers', () => {
       timestamp: 1005,
     })
     expect(finishDone.map((e) => e.event_type)).toEqual(['REASONING_END', 'RUN_FINISHED'])
+    expect(JSON.parse(finishDone[1]!.content)).toMatchObject({ status: 'done' })
 
-    // Interrupted finish appends notice + REASONING_END (explicit complete endpoint closes as error)
+    // Interrupted finish emits notice + REASONING_END + RUN_FINISHED(status: 'interrupted')
+    // per Feishu native CoT stop protocol so the bubble renders as interrupted.
     const finishInterrupted = buildCotFinishEvents({
       threadId: 'thread-1',
       runId: 'run-1',
       lastReasoningId: 'r-1',
       status: 'interrupted',
-      interruptedNotice: '执行超时',
+      interruptedNotice: '任务已手动停止',
       timestamp: 1006,
     })
     expect(finishInterrupted.map((e) => e.event_type)).toEqual([
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END',
+      'REASONING_END',
+      'RUN_FINISHED',
+    ])
+    expect(JSON.parse(finishInterrupted[4]!.content)).toMatchObject({
+      threadId: 'thread-1',
+      runId: 'run-1',
+      status: 'interrupted',
+    })
+
+    // Genuine error finish appends notice + REASONING_END without RUN_FINISHED
+    // (explicit complete endpoint closes as error / failed).
+    const finishError = buildCotFinishEvents({
+      threadId: 'thread-1',
+      runId: 'run-1',
+      lastReasoningId: 'r-1',
+      status: 'error',
+      interruptedNotice: '执行超时',
+      timestamp: 1007,
+    })
+    expect(finishError.map((e) => e.event_type)).toEqual([
       'REASONING_MESSAGE_START',
       'REASONING_MESSAGE_CONTENT',
       'REASONING_MESSAGE_END',
@@ -392,10 +417,108 @@ describe('CoT toggle resolution, routing propagation, and /cot slash command par
     }
   })
 
-  it('parses /cot slash commands across P2P and group mentions', () => {
+  it('parses /cot and /stop slash commands (including invisible characters) and ignores peer-targeted commands', () => {
     expect(parseSlashCommand('/cot on')).toEqual({ name: 'cot', args: 'on' })
     expect(parseSlashCommand('/cot status')).toEqual({ name: 'cot', args: 'status' })
     expect(parseSlashCommand('/cot inherit')).toEqual({ name: 'cot', args: 'inherit' })
     expect(parseSlashCommand('/cot')).toEqual({ name: 'cot', args: '' })
+    expect(parseSlashCommand('/stop')).toEqual({ name: 'stop', args: '' })
+    expect(parseSlashCommand('\u200b /STOP \ufeff')).toEqual({ name: 'stop', args: '' })
+
+    const bot = createBot({ cotEnabled: true })
+    const group = LarkGroupConfigSchema.parse({
+      key: buildGroupKey('cot-bot', 'oc_chat_1'),
+      botId: 'cot-bot',
+      chatId: 'oc_chat_1',
+      enabled: true,
+      listener: {
+        enabled: true,
+        name: '巡检监听',
+        prompt: '监控告警',
+        mentionFilter: 'all',
+        allowSilentEmptyReply: true,
+      },
+    })
+    const activeThreadRuntime = {
+      groupConfig: group,
+      hasActiveSessionForRoute: () => true,
+      getRouteTrigger: () => 'mention' as const,
+      hasRouteReplied: () => true,
+    }
+
+    // Group @bot /stop routes directly to command instead of agent
+    const directStop = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+      }),
+      activeThreadRuntime,
+    )
+    expect(directStop).toMatchObject({
+      action: 'command',
+      command: { name: 'stop', args: '' },
+    })
+
+    // P2P /stop routes directly to command
+    const p2pStop = decideLarkRouting(
+      bot,
+      createMessage({
+        chatType: 'p2p',
+        text: '/stop',
+        rawContent: '{"text":"/stop"}',
+        mentions: [],
+      }),
+      { hasActiveSessionForRoute: () => true },
+    )
+    expect(p2pStop).toMatchObject({
+      action: 'command',
+      command: { name: 'stop', args: '' },
+    })
+
+    // Bare /stop inside an active thread routes to command
+    const threadBareStop = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '/stop',
+        rawContent: '{"text":"/stop"}',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        mentions: [],
+      }),
+      activeThreadRuntime,
+    )
+    expect(threadBareStop).toMatchObject({
+      action: 'command',
+      command: { name: 'stop', args: '' },
+    })
+
+    // @OtherBot /stop inside a multi-bot active thread is ignored by peer bots
+    const peerStopInThread = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '@_user_2 /stop',
+        rawContent: '{"text":"@_user_2 /stop"}',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        mentions: [{ key: '@_user_2', openId: 'ou_peer_bot', name: 'OtherBot' }],
+      }),
+      activeThreadRuntime,
+    )
+    expect(peerStopInThread).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+
+    // @OtherBot /stop outside active thread also does not wake up passive listeners
+    const peerStopTopLevel = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '@_user_2 /stop',
+        rawContent: '{"text":"@_user_2 /stop"}',
+        mentions: [{ key: '@_user_2', openId: 'ou_peer_bot', name: 'OtherBot' }],
+      }),
+      { groupConfig: group, hasActiveSessionForRoute: () => false },
+    )
+    expect(peerStopTopLevel).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
   })
 })

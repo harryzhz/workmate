@@ -23,6 +23,10 @@ import {
   applyPinnedBindingRuntime,
 } from './inbound/routing-coordinator.js'
 import {
+  cancelTurnsByUserRequest,
+  createUserCancelAbortError,
+} from './inbound/turn-cancel.js'
+import {
   TurnStateRegistry,
   buildExecutingTurnContext,
   canSilenceTurnBatch,
@@ -241,6 +245,8 @@ export class InboundPipeline {
           store: this.host.store,
           runtimes: this.host.runtimes,
           unbindRoute: (key, opts) => this.host.sessions.unbindRoute(key, opts),
+          cancelRouteTurns: (req) =>
+            cancelTurnsByUserRequest(this.host, this.registry, this.delivery, req),
           sessionWebUrl: (sid) => this.host.sessionWebUrl(sid),
           ...(this.host.issueConsoleLoginLink
             ? { issueConsoleLoginLink: (req) => this.host.issueConsoleLoginLink!(req) }
@@ -255,6 +261,9 @@ export class InboundPipeline {
           ...(groupConfig ? { group: groupConfig } : {}),
           chatType: msg.chatType,
           chatId: msg.chatId,
+          ...(msg.threadId ? { threadId: msg.threadId } : {}),
+          ...(msg.rootId ? { rootId: msg.rootId } : {}),
+          ...(msg.parentId ? { parentId: msg.parentId } : {}),
           ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
           senderType: msg.senderType,
           command: decision.command,
@@ -417,13 +426,22 @@ export class InboundPipeline {
       msg.chatType,
       msg.messageId,
       msgCancelController,
+      {
+        routeKey: decision.routeKey,
+        ...(msg.threadId ? { threadId: msg.threadId } : {}),
+        ...(msg.rootId ? { rootId: msg.rootId } : {}),
+        ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+      },
     )
     const getSelfDisabledScope = (): DisableCancelScope | undefined =>
       this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)
+    const isSelfUserCancelled = () =>
+      this.registry.isSignalUserCancelled(msgCancelController.signal)
     const isSelfRecalled = () =>
       this.registry.isMessageRecalled(bot.id, msg.messageId) ||
       (msgCancelController.signal.aborted &&
-        !this.registry.isSignalDisabled(msgCancelController.signal))
+        !this.registry.isSignalDisabled(msgCancelController.signal) &&
+        !this.registry.isSignalUserCancelled(msgCancelController.signal))
     const recordPreTurnCancel = (summary: string) => {
       this.host.store.recordEvent({
         botId: bot.id,
@@ -440,18 +458,35 @@ export class InboundPipeline {
         await transport.removeReaction(msg.messageId, recovery.existingReactionId).catch(() => {})
       }
     }
-
-    try {
-      const preDisabled = getSelfDisabledScope()
-      if (preDisabled) {
-        await cleanupRecoveryReactionIfNeeded()
-        recordPreTurnCancel(disabledCancelSummary(preDisabled, '已取消当前轮次并停止执行'))
-        return
+    const abortPreTurnIfCancelled = async (addedReactionId?: string): Promise<boolean> => {
+      const disabled = getSelfDisabledScope()
+      if (disabled) {
+        if (addedReactionId && !recovery) {
+          await transport.removeReaction(msg.messageId, addedReactionId).catch(() => {})
+        } else {
+          await cleanupRecoveryReactionIfNeeded()
+        }
+        recordPreTurnCancel(disabledCancelSummary(disabled, '已取消当前轮次并停止执行'))
+        return true
+      }
+      if (isSelfUserCancelled()) {
+        if (addedReactionId && !recovery) {
+          await transport.removeReaction(msg.messageId, addedReactionId).catch(() => {})
+        } else {
+          await cleanupRecoveryReactionIfNeeded()
+        }
+        recordPreTurnCancel('用户手动停止，已取消当前轮次并停止执行')
+        return true
       }
       if (isSelfRecalled()) {
         recordPreTurnCancel('原消息已撤回，已取消当前轮次并停止执行')
-        return
+        return true
       }
+      return false
+    }
+
+    try {
+      if (await abortPreTurnIfCancelled()) return
 
       const hasExistingBindingForTriage = Boolean(this.host.store.getBinding(decision.routeKey))
       const needsTriage =
@@ -472,16 +507,7 @@ export class InboundPipeline {
             })
           : Promise.resolve(undefined),
       ])
-      const postSenderDisabled = getSelfDisabledScope()
-      if (postSenderDisabled) {
-        await cleanupRecoveryReactionIfNeeded()
-        recordPreTurnCancel(disabledCancelSummary(postSenderDisabled, '已取消当前轮次并停止执行'))
-        return
-      }
-      if (isSelfRecalled()) {
-        recordPreTurnCancel('原消息已撤回，已取消当前轮次并停止执行')
-        return
-      }
+      if (await abortPreTurnIfCancelled()) return
 
       const chatScopeKey = `chat:${bot.id}:${msg.chatId}`
       let triageNote: string | undefined
@@ -516,15 +542,7 @@ export class InboundPipeline {
           cancelSignal: msgCancelController.signal,
         })
         if (triageOutcome.handled || this.host.isDisposed()) return
-        const postTriageDisabled = getSelfDisabledScope()
-        if (postTriageDisabled) {
-          recordPreTurnCancel(disabledCancelSummary(postTriageDisabled, '已取消当前轮次并停止执行'))
-          return
-        }
-        if (isSelfRecalled()) {
-          recordPreTurnCancel('原消息已撤回，已取消当前轮次并停止执行')
-          return
-        }
+        if (await abortPreTurnIfCancelled()) return
         triageNote = triageOutcome.triageNote
         triageSessionId = triageOutcome.triageSessionId
         recentContextImages = triageOutcome.recentContextImages
@@ -572,15 +590,7 @@ export class InboundPipeline {
         })
       }
 
-      const preReactionDisabled = getSelfDisabledScope()
-      if (preReactionDisabled) {
-        recordPreTurnCancel(disabledCancelSummary(preReactionDisabled, '已取消当前轮次并停止执行'))
-        return
-      }
-      if (isSelfRecalled()) {
-        recordPreTurnCancel('原消息已撤回，已取消当前轮次并停止执行')
-        return
-      }
+      if (await abortPreTurnIfCancelled()) return
 
       const reaction = decision.receivedReactionEmoji
       const reactionId = recovery?.existingReactionId
@@ -592,18 +602,7 @@ export class InboundPipeline {
         if (!recovery && reactionId) await transport.removeReaction(msg.messageId, reactionId)
         return
       }
-      const postReactionDisabled = getSelfDisabledScope()
-      if (postReactionDisabled) {
-        if (!recovery && reactionId) {
-          await transport.removeReaction(msg.messageId, reactionId).catch(() => {})
-        }
-        recordPreTurnCancel(disabledCancelSummary(postReactionDisabled, '已取消当前轮次并停止执行'))
-        return
-      }
-      if (isSelfRecalled()) {
-        recordPreTurnCancel('原消息已撤回，已取消当前轮次并停止执行')
-        return
-      }
+      if (await abortPreTurnIfCancelled(reactionId)) return
 
       const activeTurn = this.registry.registerActiveTurn({
         ...(recovery ? { id: recovery.pendingTurnId } : {}),
@@ -689,6 +688,12 @@ export class InboundPipeline {
             postAcquireDisabled,
             disabledCancelSummary(postAcquireDisabled, '已取消当前轮次并停止执行'),
           )
+          shouldDisposeEphemeral = Boolean(acquired.disposeAfter || acquired.isNew)
+          shouldArchiveEphemeral = shouldDisposeEphemeral
+          return
+        }
+        if (activeTurn.cancelledByUser || isSelfUserCancelled()) {
+          this.registry.settleUserCancelledTurn(activeTurn, '用户手动停止，已取消当前轮次并停止执行')
           shouldDisposeEphemeral = Boolean(acquired.disposeAfter || acquired.isNew)
           shouldArchiveEphemeral = shouldDisposeEphemeral
           return
@@ -789,8 +794,10 @@ export class InboundPipeline {
           isAborted: () =>
             activeTurn.settled ||
             activeTurn.cancelledByRecall ||
+            activeTurn.cancelledByUser ||
             Boolean(activeTurn.cancelledByDisable) ||
             Boolean(getSelfDisabledScope()) ||
+            isSelfUserCancelled() ||
             isSelfRecalled() ||
             this.host.isDisposed(),
           onLeaderRegistered: () => {
@@ -833,6 +840,9 @@ export class InboundPipeline {
         if (preExecDisabled) {
           throw createDisabledAbortError(preExecDisabled)
         }
+        if (this.registry.isBatchUserCancelled(batchItems)) {
+          throw createUserCancelAbortError()
+        }
 
         const pruneRecalledFromBatch = (): boolean => {
           const pruned = this.registry.pruneRecalledBatchItems(bot.id, batchItems)
@@ -855,6 +865,7 @@ export class InboundPipeline {
         const isBatchCancelled = () =>
           linkedCancel.signal.aborted ||
           Boolean(this.registry.getBatchDisabledScope(bot.id, batchItems)) ||
+          this.registry.isBatchUserCancelled(batchItems) ||
           batchItems.every((i) => this.registry.isTurnRecalled(bot.id, i))
 
         if (this.host.runtimeLimiter) {
@@ -884,6 +895,9 @@ export class InboundPipeline {
             if (waitDisabled) {
               throw createDisabledAbortError(waitDisabled)
             }
+            if (this.registry.isBatchUserCancelled(batchItems)) {
+              throw createUserCancelAbortError()
+            }
             if (batchItems.every((i) => this.registry.isTurnRecalled(bot.id, i))) {
               throw createRecalledAbortError()
             }
@@ -894,6 +908,9 @@ export class InboundPipeline {
         const postLimiterDisabled = this.registry.getBatchDisabledScope(bot.id, batchItems)
         if (postLimiterDisabled) {
           throw createDisabledAbortError(postLimiterDisabled)
+        }
+        if (this.registry.isBatchUserCancelled(batchItems)) {
+          throw createUserCancelAbortError()
         }
         if (pruneRecalledFromBatch()) {
           throw createRecalledAbortError()
@@ -949,6 +966,9 @@ export class InboundPipeline {
         const postPromptDisabled = this.registry.getBatchDisabledScope(bot.id, batchItems)
         if (postPromptDisabled) {
           throw createDisabledAbortError(postPromptDisabled)
+        }
+        if (this.registry.isBatchUserCancelled(batchItems)) {
+          throw createUserCancelAbortError()
         }
         if (pruneRecalledFromBatch()) {
           throw createRecalledAbortError()

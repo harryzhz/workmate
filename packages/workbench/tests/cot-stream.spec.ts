@@ -920,3 +920,599 @@ describe('InboundPipeline native CoT end-to-end lifecycle & orphan recovery', ()
     }
   })
 })
+
+describe('CoT /stop and /cancel immediate single-reply turn termination', () => {
+  interface ControlledTurnAgent {
+    readonly sessionId: string
+    readonly session: Session
+    status: 'idle' | 'running'
+    readonly followupCalls: Array<{ readonly turn: number; readonly userMsgId?: string }>
+    readonly cancelCalls: Array<{ readonly cause: unknown; readonly opts?: unknown }>
+    emitReasoning(turn: number, text: string): void
+    finishTurn(turn: number, text: string): void
+    abortTurn(turn: number, kind?: 'user' | 'disposed'): void
+  }
+
+  function createCancellablePipelineHarness(options: {
+    readonly p2pSessionMode?: 'chat' | 'per_message'
+    readonly groupSessionMode?: 'thread' | 'per_message' | 'chat'
+    readonly autoAbortOnCancel?: boolean
+  } = {}) {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const eventListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const agents = new Map<string, ControlledTurnAgent>()
+    const createdAgents: ControlledTurnAgent[] = []
+    let turnSeq = 0
+
+    const emitEvent = (name: string, ...args: unknown[]) => {
+      for (const fn of [...(eventListeners.get(name) ?? [])]) fn(...args)
+    }
+
+    const ctx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      get: (key: string) => {
+        if (key === 'workspaceRegistry') {
+          return {
+            list: () => [],
+            archivedSessionIds: [] as string[],
+            create: async (_cwd: string, title?: string) => ({
+              id: 'ws-cot-stop',
+              title: title ?? 'demo',
+              cwd: dir,
+              sessionIds: [] as string[],
+              setTitle: vi.fn(),
+              attachSession: vi.fn(),
+            }),
+            archiveSession: vi.fn().mockReturnValue(true),
+          }
+        }
+        return undefined
+      },
+      inject: vi.fn(),
+      effect: () => () => {},
+      on: (name: string, fn: (...args: unknown[]) => void) => {
+        let set = eventListeners.get(name)
+        if (!set) {
+          set = new Set()
+          eventListeners.set(name, set)
+        }
+        set.add(fn)
+        return () => {
+          set!.delete(fn)
+        }
+      },
+      sessions: { get: (id: string) => agents.get(id)?.session },
+      agents: {
+        get: (id: string) => agents.get(id),
+        create: async (opts: { sessionId: string; meta: { cwd: string; agentPreset: string } }) => {
+          const session = {
+            id: opts.sessionId,
+            header: { cwd: opts.meta.cwd, agentPreset: opts.meta.agentPreset },
+            snapshotEvents: () => [],
+          } as unknown as Session
+          let currentTurn: number | undefined
+          const agent: ControlledTurnAgent & {
+            followup: (userMsg: { id?: string }) => void
+            cancel: (cause: unknown, cancelOpts?: unknown) => void
+          } = {
+            sessionId: opts.sessionId,
+            session,
+            status: 'idle',
+            followupCalls: [],
+            cancelCalls: [],
+            followup: (userMsg: { id?: string }) => {
+              const turn = ++turnSeq
+              currentTurn = turn
+              agent.status = 'running'
+              agent.followupCalls.push({
+                turn,
+                ...(userMsg.id ? { userMsgId: userMsg.id } : {}),
+              })
+              queueMicrotask(() => {
+                emitEvent('session/event', session, { type: 'turn/start', data: { turn } })
+                emitEvent('session/event', session, {
+                  type: 'user/message',
+                  data: { id: userMsg.id, turn },
+                })
+                emitEvent('agent/assistant-stream', {
+                  agent: { session },
+                  frame: { type: 'start', attemptId: `att-${turn}`, turn, step: 1 },
+                })
+                emitEvent('agent/assistant-stream', {
+                  agent: { session },
+                  frame: {
+                    type: 'chunk',
+                    attemptId: `att-${turn}`,
+                    chunk: { type: 'reasoning-delta', index: 0, text: '正在分析任务...' },
+                  },
+                })
+              })
+            },
+            cancel: (cause: unknown, cancelOpts?: unknown) => {
+              agent.cancelCalls.push({ cause, ...(cancelOpts ? { opts: cancelOpts } : {}) })
+              if (options.autoAbortOnCancel !== false && currentTurn !== undefined && agent.status === 'running') {
+                const t = currentTurn
+                agent.status = 'idle'
+                queueMicrotask(() => {
+                  emitEvent('session/event', session, {
+                    type: 'turn/end',
+                    data: { turn: t, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+                  })
+                })
+              }
+            },
+            emitReasoning: (turn: number, text: string) => {
+              emitEvent('agent/assistant-stream', {
+                agent: { session },
+                frame: {
+                  type: 'chunk',
+                  attemptId: `att-${turn}`,
+                  chunk: { type: 'reasoning-delta', index: 0, text },
+                },
+              })
+            },
+            finishTurn: (turn: number, text: string) => {
+              agent.status = 'idle'
+              emitEvent('session/event', session, {
+                type: 'assistant/message',
+                data: {
+                  turn,
+                  step: 1,
+                  message: { role: 'assistant', content: [{ type: 'text', text }] },
+                },
+              })
+              emitEvent('session/event', session, {
+                type: 'turn/end',
+                data: { turn, reason: { kind: 'completed' } },
+              })
+            },
+            abortTurn: (turn: number, kind: 'user' | 'disposed' = 'user') => {
+              agent.status = 'idle'
+              emitEvent('session/event', session, {
+                type: 'turn/end',
+                data: { turn, reason: { kind: 'aborted', reason: { kind } } },
+              })
+            },
+          }
+          agents.set(opts.sessionId, agent)
+          createdAgents.push(agent)
+          return {
+            agent,
+            dispose: vi.fn().mockResolvedValue(undefined),
+          }
+        },
+        resume: vi.fn(),
+        dispose: vi.fn(async () => {}),
+      },
+    } as unknown as Context
+
+    const bot = store.upsertBot(
+      LarkBotConfigSchema.parse({
+        id: 'cot-stop-bot',
+        name: 'CoT-Stop',
+        larkAppId: 'cli_cot_stop',
+        larkAppSecret: 'sec_demo',
+        defaultWorkingDir: dir,
+        agentPreset: 'standard',
+        groupAccessMode: 'all_joined',
+        p2pSessionMode: options.p2pSessionMode ?? 'chat',
+        groupSessionMode: options.groupSessionMode ?? 'thread',
+        useInteractiveCard: false,
+        cotEnabled: true,
+        cotToolResultEnabled: true,
+        receivedReactionEmoji: 'OnIt',
+      }),
+    )
+
+    const manager = new LarkBridgeManager(
+      ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+        syncGlobalCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+
+    const sentReplies: SendLarkReplyInput[] = []
+    const removedReactions: Array<{ messageId: string; reactionId: string }> = []
+    const cotMock = createMockCotTransport()
+    let reactSeq = 0
+    const fakeTransport = {
+      state: { botOpenId: 'ou_bot_stop', connected: true },
+      sendReply: vi.fn(async (input: SendLarkReplyInput) => {
+        sentReplies.push(input)
+        return { messageId: `om_reply_${sentReplies.length}` }
+      }),
+      addReaction: vi.fn(async () => `react_${++reactSeq}`),
+      removeReaction: vi.fn(async (messageId: string, reactionId: string) => {
+        removedReactions.push({ messageId, reactionId })
+      }),
+      getUserName: vi.fn(async () => '测试同学'),
+      getCachedUserName: vi.fn(() => '测试同学'),
+      resolveUserSummary: vi.fn(async (openId: string) => ({ openId, name: '测试同学' })),
+      createCotMessage: cotMock.transport.createCotMessage,
+      appendCotEvents: cotMock.transport.appendCotEvents,
+      completeCotMessage: cotMock.transport.completeCotMessage,
+    } as unknown as LarkBotTransport
+
+    const pool = (
+      manager as unknown as {
+        connections: {
+          transports: Map<string, { config: typeof bot; transport: LarkBotTransport }>
+        }
+      }
+    ).connections
+    pool.transports.set(bot.id, { config: bot, transport: fakeTransport })
+
+    return {
+      dir,
+      store,
+      manager,
+      bot,
+      fakeTransport,
+      sentReplies,
+      removedReactions,
+      cotMock,
+      createdAgents,
+    }
+  }
+
+  it('immediately aborts the active turn on @bot /stop, closes CoT as interrupted, sends only one reply, and records no error', async () => {
+    const h = createCancellablePipelineHarness()
+    try {
+      const turn1Promise = h.manager.handleInbound(h.bot.id, h.fakeTransport, {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_turn_1',
+        chatId: 'oc_group_stop',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_root_stop',
+        threadId: 'omt_stop_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 整理完整设计方案',
+        rawContent: '{"text":"@_user_1 整理完整设计方案"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      // Wait until Turn 1 has spawned the agent and opened its native CoT bubble.
+      for (let i = 0; i < 40 && h.cotMock.created.length === 0; i += 1) {
+        await sleep(10)
+      }
+      expect(h.createdAgents).toHaveLength(1)
+      expect(h.cotMock.created).toHaveLength(1)
+
+      // Simulate clicking Feishu CoT Stop button (`@bot /stop` inside the same thread).
+      await h.manager.handleInbound(h.bot.id, h.fakeTransport, {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_stop_click',
+        chatId: 'oc_group_stop',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_root_stop',
+        threadId: 'omt_stop_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      await turn1Promise
+
+      // Only Turn 1 ever invoked agent.followup; `/stop` was intercepted before LLM.
+      expect(h.createdAgents[0]!.followupCalls).toHaveLength(1)
+      expect(h.createdAgents[0]!.cancelCalls.length).toBeGreaterThanOrEqual(1)
+
+      // Exactly ONE Feishu reply (no duplicate from interrupted turn cleanup).
+      expect(h.sentReplies).toHaveLength(1)
+      expect(h.sentReplies[0]!.text).toBe('已停止当前任务。')
+
+      // CoT bubble closed with RUN_FINISHED(status: 'interrupted') + completeCotMessage('error').
+      const runFinishedEvents = h.cotMock.appended
+        .flatMap((b) => b.events)
+        .filter((e) => e.event_type === 'RUN_FINISHED')
+      expect(runFinishedEvents).toHaveLength(1)
+      expect(JSON.parse(runFinishedEvents[0]!.content)).toMatchObject({ status: 'interrupted' })
+      expect(h.cotMock.completed).toEqual([
+        { cotId: 'cot_1', messageId: 'om_cot_1', reason: 'error' },
+      ])
+
+      // Reaction cleaned up and ZERO error audit events recorded.
+      expect(h.removedReactions).toEqual([{ messageId: 'om_turn_1', reactionId: 'react_1' }])
+      const events = h.store.listEvents({ botId: h.bot.id, limit: 50 })
+      expect(events.some((e) => e.kind === 'error')).toBe(false)
+      expect(events.some((e) => e.kind === 'command' && e.summary === '/stop')).toBe(true)
+
+      // Second /stop when idle is idempotent and spawns no CoT or LLM turn.
+      await h.manager.handleInbound(h.bot.id, h.fakeTransport, {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_stop_again',
+        chatId: 'oc_group_stop',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_root_stop',
+        threadId: 'omt_stop_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      expect(h.createdAgents[0]!.followupCalls).toHaveLength(1)
+      expect(h.cotMock.created).toHaveLength(1)
+      expect(h.sentReplies).toHaveLength(2)
+      expect(h.sentReplies[1]!.text).toBe('当前没有运行中的任务。')
+    } finally {
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+
+  it('cancels both the running turn and queued follow-up turns in the same thread without leaking replies', async () => {
+    const h = createCancellablePipelineHarness()
+    try {
+      const turn1 = h.manager.handleInbound(h.bot.id, h.fakeTransport, {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_q_1',
+        chatId: 'oc_group_stop',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_q_root',
+        threadId: 'omt_q_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 第一条长任务',
+        rawContent: '{"text":"@_user_1 第一条长任务"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      for (let i = 0; i < 40 && h.createdAgents.length === 0; i += 1) {
+        await sleep(10)
+      }
+      await sleep(20)
+
+      // Queue a second message behind Turn 1 on the same thread.
+      const turn2 = h.manager.handleInbound(h.bot.id, h.fakeTransport, {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_q_2',
+        chatId: 'oc_group_stop',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_q_root',
+        threadId: 'omt_q_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 第二条追加任务',
+        rawContent: '{"text":"@_user_1 第二条追加任务"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      await sleep(30)
+
+      // Stop cancels BOTH Turn 1 and queued Turn 2.
+      await h.manager.handleInbound(h.bot.id, h.fakeTransport, {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_q_stop',
+        chatId: 'oc_group_stop',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_q_root',
+        threadId: 'omt_q_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      await Promise.all([turn1, turn2])
+
+      expect(h.createdAgents[0]!.followupCalls).toHaveLength(1)
+      expect(h.sentReplies).toHaveLength(1)
+      expect(h.sentReplies[0]!.text).toBe('已停止当前任务。')
+      expect(h.removedReactions.map((r) => r.messageId).sort()).toEqual(['om_q_1', 'om_q_2'])
+    } finally {
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+
+  it('supports P2P per_message /stop and sender-scoped group top-level /stop fallback without touching other users', async () => {
+    // 1. P2P per_message mode
+    const p2p = createCancellablePipelineHarness({ p2pSessionMode: 'per_message' })
+    try {
+      const p2pTurn = p2p.manager.handleInbound(p2p.bot.id, p2p.fakeTransport, {
+        botId: p2p.bot.id,
+        larkAppId: p2p.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_p2p_1',
+        chatId: 'oc_p2p_1',
+        chatType: 'p2p',
+        msgType: 'text',
+        senderOpenId: 'ou_user_p2p',
+        senderType: 'user',
+        text: '深度调研架构演进',
+        rawContent: '{"text":"深度调研架构演进"}',
+        mentions: [],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      for (let i = 0; i < 40 && p2p.createdAgents.length === 0; i += 1) {
+        await sleep(10)
+      }
+      await sleep(20)
+
+      await p2p.manager.handleInbound(p2p.bot.id, p2p.fakeTransport, {
+        botId: p2p.bot.id,
+        larkAppId: p2p.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_p2p_stop',
+        chatId: 'oc_p2p_1',
+        chatType: 'p2p',
+        msgType: 'text',
+        senderOpenId: 'ou_user_p2p',
+        senderType: 'user',
+        text: '/stop',
+        rawContent: '{"text":"/stop"}',
+        mentions: [],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      await p2pTurn
+
+      expect(p2p.sentReplies).toHaveLength(1)
+      expect(p2p.sentReplies[0]!.text).toBe('已停止当前任务。')
+    } finally {
+      await p2p.manager.stop()
+      p2p.store.close()
+    }
+
+    // 2. Group top-level /stop (mobile Feishu bug) stops only same sender's thread, leaving other user untouched
+    const grp = createCancellablePipelineHarness()
+    try {
+      const turnA = grp.manager.handleInbound(grp.bot.id, grp.fakeTransport, {
+        botId: grp.bot.id,
+        larkAppId: grp.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_a_1',
+        chatId: 'oc_grp_mobile',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_a_root',
+        threadId: 'omt_a',
+        senderOpenId: 'ou_user_a',
+        senderType: 'user',
+        text: '@_user_1 用户 A 的任务',
+        rawContent: '{"text":"@_user_1 用户 A 的任务"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      const turnB = grp.manager.handleInbound(grp.bot.id, grp.fakeTransport, {
+        botId: grp.bot.id,
+        larkAppId: grp.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_b_1',
+        chatId: 'oc_grp_mobile',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_b_root',
+        threadId: 'omt_b',
+        senderOpenId: 'ou_user_b',
+        senderType: 'user',
+        text: '@_user_1 用户 B 的任务',
+        rawContent: '{"text":"@_user_1 用户 B 的任务"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      for (let i = 0; i < 40 && grp.createdAgents.length < 2; i += 1) {
+        await sleep(10)
+      }
+      await sleep(20)
+
+      // Mobile client sends `@bot /stop` to top-level without rootId/threadId on behalf of User A.
+      await grp.manager.handleInbound(grp.bot.id, grp.fakeTransport, {
+        botId: grp.bot.id,
+        larkAppId: grp.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_mobile_stop',
+        chatId: 'oc_grp_mobile',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_user_a',
+        senderType: 'user',
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      await turnA
+
+      // User B's turn is still running and finishes normally!
+      const agentB = grp.createdAgents.find((a) => a.status === 'running')
+      expect(agentB).toBeDefined()
+      agentB!.finishTurn(agentB!.followupCalls[0]!.turn, '用户 B 的最终回复')
+      await turnB
+
+      expect(grp.sentReplies.map((r) => r.text)).toEqual([
+        '已停止当前任务。',
+        '用户 B 的最终回复',
+      ])
+    } finally {
+      await grp.manager.stop()
+      grp.store.close()
+    }
+  })
+
+  it('notifies once with lifecycle telemetry when an active turn is cancelled externally (e.g. Web UI)', async () => {
+    const h = createCancellablePipelineHarness()
+    try {
+      const turn = h.manager.handleInbound(h.bot.id, h.fakeTransport, {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_webui_1',
+        chatId: 'oc_group_stop',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 执行任务',
+        rawContent: '{"text":"@_user_1 执行任务"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      for (let i = 0; i < 40 && h.createdAgents.length === 0; i += 1) {
+        await sleep(10)
+      }
+      await sleep(20)
+
+      // External cancel from Web UI (does not go through Feishu /stop command)
+      h.createdAgents[0]!.abortTurn(h.createdAgents[0]!.followupCalls[0]!.turn, 'user')
+      await turn
+
+      expect(h.sentReplies).toHaveLength(1)
+      expect(h.sentReplies[0]!.text).toBe('本轮执行已被手动停止，可重新回复继续。')
+      const events = h.store.listEvents({ botId: h.bot.id, limit: 20 })
+      expect(events.some((e) => e.kind === 'error')).toBe(false)
+      expect(events.some((e) => e.kind === 'lifecycle' && e.summary.includes('用户手动停止'))).toBe(true)
+    } finally {
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+})

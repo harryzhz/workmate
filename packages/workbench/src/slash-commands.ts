@@ -11,6 +11,7 @@ import {
   type ParsedSlashCommand,
 } from '@workmate/channel-lark'
 import type { IssuedConsoleLoginLink } from './console-login.js'
+import type { UserCancelTurnRequest, UserCancelTurnResult } from './inbound/turn-cancel.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
 import type { LarkBridgeStore } from './store.js'
 
@@ -20,6 +21,7 @@ export interface SlashCommandHost {
   readonly store: LarkBridgeStore
   readonly runtimes: RuntimeCatalog
   unbindRoute(routeKey: string, options?: { archive?: boolean }): Promise<boolean>
+  cancelRouteTurns?(input: UserCancelTurnRequest): Promise<UserCancelTurnResult>
   sessionWebUrl(sessionId: string): string
   issueConsoleLoginLink?(input: {
     readonly botId: string
@@ -34,6 +36,9 @@ export interface SlashCommandInput {
   readonly group?: LarkGroupConfig
   readonly chatId?: string
   readonly chatType?: 'p2p' | 'group' | string
+  readonly threadId?: string
+  readonly rootId?: string
+  readonly parentId?: string
   readonly senderOpenId?: string
   readonly senderType?: 'user' | 'bot'
   readonly command: ParsedSlashCommand
@@ -51,7 +56,7 @@ const P2P_HELP_TEXT = [
   '/console - 获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
-  '/cancel - 中断执行中的任务',
+  '/cancel（或 /stop） - 中断执行中的任务',
   '/agent <运行时 ID> [启动配置 ID] - 切换数字伙伴默认运行时或启动配置',
   '/model [模型 ID] [思考强度] - 查看可用模型列表或切换当前会话模型',
 ].join('\n')
@@ -64,7 +69,7 @@ const GROUP_HELP_TEXT = [
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
-  '/cancel - 中断执行中的任务',
+  '/cancel（或 /stop） - 中断执行中的任务',
   '（安全限制：运行时 /agent 配置仅允许在 WorkMate 控制台或私聊中修改）',
 ].join('\n')
 
@@ -129,13 +134,34 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       return
     }
     case 'cancel':
+    case 'stop': {
+      if (host.cancelRouteTurns) {
+        const res = await host.cancelRouteTurns({
+          botId: bot.id,
+          ...(input.chatId ? { chatId: input.chatId } : {}),
+          ...(input.chatType ? { chatType: input.chatType } : {}),
+          routeKey,
+          ...(binding?.sessionId ? { sessionId: binding.sessionId } : {}),
+          ...(input.threadId ? { threadId: input.threadId } : {}),
+          ...(input.rootId ? { rootId: input.rootId } : {}),
+          ...(input.parentId ? { parentId: input.parentId } : {}),
+          ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+        })
+        await reply(
+          res.cancelledTurns > 0 || res.cancelledAgent
+            ? '已停止当前任务。'
+            : '当前没有运行中的任务。',
+        )
+        return
+      }
       if (!liveAgent) {
-        await reply('当前没有运行中的会话。')
+        await reply('当前没有运行中的任务。')
         return
       }
       liveAgent.cancel({ kind: 'user' })
-      await reply('已发送中断信号。')
+      await reply('已停止当前任务。')
       return
+    }
     case 'console':
       await handleConsoleCommand(host, input, isGroupChat)
       return
