@@ -1344,47 +1344,61 @@ export function MemoryView({
           options={[
             { value: 'graph', label: '关系图谱', count: scopedEntries.length },
             { value: 'columns', label: '列表阅读' },
-            { value: 'dreaming', label: 'Dreaming', count: scopedDreamSessions.length },
           ]}
           onChange={handleSwitchViewMode}
         />
 
-        {viewMode === 'graph' && (
-          <div className="fb-view-bar-right">
-            {bots.length > 1 && (
-              <SelectMenu
-                size="sm"
-                align="end"
-                value={effectiveBotId}
-                options={[
-                  { value: '', label: '全部数字伙伴' },
-                  ...bots.map((b) => ({ value: b.id, label: b.name })),
-                ]}
-                onChange={handleBotChange}
-              />
-            )}
-            <div className="fb-mem-col-search fb-mem-graph-search">
-              <IconSearchOutlineRegular size={14} className="fb-mem-search-icon" />
-              <input
-                type="text"
-                aria-label="筛选图谱节点或标签"
-                placeholder="筛选节点或 #标签…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-              {query && (
-                <button
-                  type="button"
-                  className="fb-mem-search-clear"
-                  aria-label="清空搜索"
-                  onClick={() => setQuery('')}
-                >
-                  <IconCloseOutlineRegular size={12} />
-                </button>
+        <div className="fb-view-bar-right">
+          {viewMode === 'graph' && (
+            <>
+              {bots.length > 1 && (
+                <SelectMenu
+                  size="sm"
+                  align="end"
+                  value={effectiveBotId}
+                  options={[
+                    { value: '', label: '全部数字伙伴' },
+                    ...bots.map((b) => ({ value: b.id, label: b.name })),
+                  ]}
+                  onChange={handleBotChange}
+                />
               )}
-            </div>
-          </div>
-        )}
+              <div className="fb-mem-col-search fb-mem-graph-search">
+                <IconSearchOutlineRegular size={14} className="fb-mem-search-icon" />
+                <input
+                  type="text"
+                  aria-label="筛选图谱节点或标签"
+                  placeholder="筛选节点或 #标签…"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="fb-mem-search-clear"
+                    aria-label="清空搜索"
+                    onClick={() => setQuery('')}
+                  >
+                    <IconCloseOutlineRegular size={12} />
+                  </button>
+                )}
+              </div>
+              <span className="fb-mem-bar-divider" aria-hidden="true" />
+            </>
+          )}
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'dreaming'}
+            className="fb-mem-dream-tab"
+            onClick={() => handleSwitchViewMode('dreaming')}
+          >
+            <IconClockOutlineRegular size={14} className="fb-mem-dream-tab-icon" />
+            <span>Dreaming 记录</span>
+            <span className="fb-tab-count">{scopedDreamSessions.length}</span>
+          </button>
+        </div>
       </div>
 
       <div className="fb-mem-frame">

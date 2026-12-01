@@ -1,4 +1,14 @@
 import { describe, expect, it } from 'vitest'
+import {
+  clampDrawerWidth,
+  computeDefaultDrawerWidth,
+  DRAWER_WIDTH_STORAGE_KEY,
+  extractCleanInputExcerpt,
+  extractShellCommandFromTool,
+  readPersistedDrawerWidth,
+  unwrapShellToolOutput,
+  writePersistedDrawerWidth,
+} from '../src/components/session-preview-width.js'
 import type { BotRecord, DreamSession, SessionPreviewItem } from '../src/types.js'
 import {
   buildDreamingDateGroups,
@@ -207,5 +217,63 @@ describe('MemoryDreamingView pure history model & preview timeline helpers', () 
     expect(formatCompactTokens(850)).toBe('850')
     expect(formatCompactTokens(42_600)).toBe('42.6k')
     expect(formatCompactTokens(1_500_000)).toBe('1.5M')
+  })
+
+  it('computes wider default drawer widths, clamps drag resizing, and persists width overrides', () => {
+    expect(computeDefaultDrawerWidth(1440)).toBe(864)
+    expect(computeDefaultDrawerWidth(1760)).toBe(980)
+    expect(computeDefaultDrawerWidth(1100)).toBe(680)
+    expect(computeDefaultDrawerWidth(760)).toBe(680)
+    expect(computeDefaultDrawerWidth(540)).toBe(492)
+
+    expect(clampDrawerWidth(300, 1440)).toBe(460)
+    expect(clampDrawerWidth(2000, 1440)).toBe(1320)
+    expect(clampDrawerWidth(1100, 1000)).toBe(952)
+
+    const store = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+      removeItem: (k: string) => {
+        store.delete(k)
+      },
+    }
+    expect(readPersistedDrawerWidth(1440, fakeStorage)).toBeNull()
+    writePersistedDrawerWidth(1040, fakeStorage)
+    expect(store.get(DRAWER_WIDTH_STORAGE_KEY)).toBe('1040')
+    expect(readPersistedDrawerWidth(1440, fakeStorage)).toBe(1040)
+    expect(readPersistedDrawerWidth(900, fakeStorage)).toBe(852)
+    writePersistedDrawerWidth(null, fakeStorage)
+    expect(readPersistedDrawerWidth(1440, fakeStorage)).toBeNull()
+  })
+
+  it('extracts clean input excerpts without raw XML/Markdown and parses shell tool commands', () => {
+    expect(
+      extractCleanInputExcerpt(
+        '<system_reminder>\n<dream_job stage="deep_consolidate">\n## **Auto-Dream 阶段二**：核查 `MEMORY.md` 变更\n',
+      ),
+    ).toBe('Auto-Dream 阶段二：核查 MEMORY.md 变更')
+
+    expect(
+      extractShellCommandFromTool({
+        callId: 'c1',
+        name: 'run_command',
+        arguments: JSON.stringify({ CommandLine: 'git status --short', cwd: '/Users/demo/repo' }),
+      }),
+    ).toEqual({ command: 'git status --short', cwd: '/Users/demo/repo' })
+
+    expect(
+      extractShellCommandFromTool({
+        callId: 'c2',
+        name: 'read_file',
+        arguments: JSON.stringify({ Path: '/Users/demo/README.md' }),
+      }),
+    ).toBeNull()
+
+    expect(unwrapShellToolOutput(JSON.stringify({ output: 'line 1\nline 2\n' }))).toBe('line 1\nline 2')
+    expect(unwrapShellToolOutput(JSON.stringify({ stdout: 'ok', stderr: 'warn' }))).toBe('ok\nwarn')
+    expect(unwrapShellToolOutput('plain stdout')).toBe('plain stdout')
   })
 })
