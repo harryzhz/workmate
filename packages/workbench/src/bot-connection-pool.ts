@@ -16,6 +16,7 @@ import {
   type LarkBotProfile,
   type LarkBotStatus,
   type LarkChatMember,
+  type LarkMessageReactionEvent,
   type LarkPlatformManager,
   type LarkQrJobView,
   type LarkUserSearchHit,
@@ -87,6 +88,11 @@ export interface BotConnectionPoolHost {
     botId: string,
     transport: LarkBotTransport,
     event: RecalledLarkMessageEvent,
+  ) => Promise<void> | void
+  readonly onMessageReactionCreated?: (
+    botId: string,
+    transport: LarkBotTransport,
+    event: LarkMessageReactionEvent,
   ) => Promise<void> | void
   readonly onCardAction: (action: CardActionEvent) => Promise<CardActionResult | void>
   readonly onBotReady: (botId: string) => void
@@ -841,6 +847,8 @@ export class BotConnectionPool {
     const transport: LarkBotTransport = new LarkBotTransport(bot, {
       onMessage: (msg) => this.host.onInboundMessage(bot.id, transport, msg),
       onMessageRecalled: (event) => this.host.onMessageRecalled?.(bot.id, transport, event),
+      onMessageReactionCreated: (event) =>
+        this.host.onMessageReactionCreated?.(bot.id, transport, event),
       onCardAction: (action) => this.host.onCardAction(action),
       onChatMembershipChange: () => {
         void this.syncJoinedChats(bot.id)

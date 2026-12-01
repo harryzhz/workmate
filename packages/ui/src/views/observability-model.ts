@@ -34,6 +34,8 @@ export const TRIGGER_LABELS: Readonly<Record<string, string>> = {
   dreaming: 'Dreaming 记忆整理',
   command: '斜杠命令',
   active_thread: '话题续聊',
+  'active-thread': '话题续聊',
+  'peer-collab': '多智能体协作',
   group: '群聊对话',
 }
 
@@ -70,6 +72,7 @@ export const TABLE_LABELS: Readonly<Record<string, string>> = {
   dream_sessions: 'Dreaming 记录',
   hourly_buckets: '小时指标桶',
   pending_turns: '断点续跑表',
+  peer_collab_events: '多智能体协作事件',
   groups: '群聊配置',
   bots: '数字伙伴配置',
 }

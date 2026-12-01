@@ -1896,3 +1896,55 @@ export interface ObservabilityPayload {
   }
   series: ObservabilitySeriesPoint[]
 }
+
+export type PeerCollabEventKind = 'handoff' | 'ask' | 'backoff' | 'cancel' | 'blocked'
+export type PeerCollabEventMode = 'local' | 'feishu'
+export type PeerCollabEventStatus = 'ok' | 'silenced' | 'error' | 'cancelled'
+
+export interface PeerCollabEventView {
+  id: string
+  traceId?: string
+  kind: PeerCollabEventKind
+  mode: PeerCollabEventMode
+  chatId: string
+  chatName?: string
+  threadAnchor?: string
+  fromBotId: string
+  fromBotName?: string
+  fromOpenId?: string
+  toBotId?: string
+  toBotName?: string
+  toOpenId?: string
+  hopCount?: number
+  maxHops?: number
+  status: PeerCollabEventStatus
+  summary: string
+  artifacts?: { kind: 'git_branch' | 'pr' | 'feishu_doc' | 'file' | 'url'; value: string; label?: string }[]
+  durationMs?: number
+  createdAtMs: number
+}
+
+export interface PeerCollabObservabilityTotals {
+  total: number
+  handoff: number
+  ask: number
+  backoff: number
+  cancel: number
+  blocked: number
+  local: number
+  feishu: number
+  ok: number
+  silenced: number
+  error: number
+  cancelled: number
+  avgAskDurationMs: number | null
+}
+
+export interface PeerCollabObservabilityPayload {
+  window: ObservabilityWindow
+  sinceMs: number
+  generatedAtMs: number
+  enabledGroupCount: number
+  totals: PeerCollabObservabilityTotals
+  recent: PeerCollabEventView[]
+}

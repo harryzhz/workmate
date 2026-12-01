@@ -9,6 +9,7 @@ import {
   type LarkMemoryEntry,
   type LarkReminderItem,
   type ListenerTemplate,
+  type PeerCollabEventRecord,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
 import type {
@@ -55,7 +56,9 @@ import {
 import {
   PeerCollabRepo,
   type ListPeerCollabEventsOptions,
+  type PeerCollabSummaryTotals,
   type RecordPeerCollabEventInput,
+  type SummarizePeerCollabOptions,
 } from './storage/peer-collab-repo.js'
 import { RuntimeRepo } from './storage/runtime-repo.js'
 import { TelemetryRepo } from './storage/telemetry-repo.js'
@@ -747,6 +750,57 @@ export class LarkBridgeStore {
 
   listPeerCollabEvents(options?: ListPeerCollabEventsOptions) {
     return this.peerCollabRepo.listEvents(options)
+  }
+
+  summarizePeerCollab(options: SummarizePeerCollabOptions = {}): {
+    readonly totals: PeerCollabSummaryTotals
+    readonly enabledGroupCount: number
+    readonly recent: readonly (PeerCollabEventRecord & {
+      readonly fromBotName?: string
+      readonly toBotName?: string
+      readonly chatName?: string
+    })[]
+  } {
+    const summary = this.peerCollabRepo.summarizeEvents(options)
+    const bots = this.configRepo.listBots()
+    const botNameById = new Map(bots.map((b) => [b.id, b.name]))
+    const groups = this.configRepo.listGroups()
+    const peerNameByOpenId = new Map<string, string>()
+    let enabledGroupCount = 0
+    for (const g of groups) {
+      for (const peer of g.collab?.peers ?? []) {
+        const oid = peer.openId.trim()
+        const name = peer.name.trim()
+        if (oid && name && !peerNameByOpenId.has(oid)) {
+          peerNameByOpenId.set(oid, name)
+        }
+      }
+      if (!g.collab?.enabled) continue
+      if (options.botId?.trim() && g.botId !== options.botId.trim()) continue
+      if (options.chatId?.trim() && g.chatId !== options.chatId.trim()) continue
+      enabledGroupCount += 1
+    }
+
+    const recent = summary.recent.map((ev) => {
+      const fromBotName = botNameById.get(ev.fromBotId)
+      const toBotName =
+        (ev.toBotId ? botNameById.get(ev.toBotId) : undefined) ??
+        (ev.toOpenId ? peerNameByOpenId.get(ev.toOpenId) : undefined) ??
+        (ev.toOpenId ? this.getSenderProfile(ev.fromBotId, ev.toOpenId)?.name : undefined)
+      const chatName = this.resolveChatName(ev.fromBotId, ev.chatId)
+      return {
+        ...ev,
+        ...(fromBotName ? { fromBotName } : {}),
+        ...(toBotName ? { toBotName } : {}),
+        ...(chatName ? { chatName } : {}),
+      }
+    })
+
+    return {
+      totals: summary.totals,
+      enabledGroupCount,
+      recent,
+    }
   }
 
   pruneOldPeerCollabEvents(cutoffMs: number): number {

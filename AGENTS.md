@@ -51,5 +51,6 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 | 改动包分层 / 鉴权路由 / 会话接管 / 目录边界 | [docs/architecture/overview.md](./docs/architecture/overview.md) | 一体化模块分层、能力驱动边界、产物目录、HTTP/RPC 与会话接管约束 |
 | 改动消息路由、话题复用、代答/监听或自动归档 | [docs/architecture/session-management.md](./docs/architecture/session-management.md) | 五级入站路由、多路由别名索引、`SessionActor` 状态机与典型配置场景 |
 | 改动 Memory、Dreaming 整理或记忆产物组织 | [docs/architecture/memory-and-dreaming.md](./docs/architecture/memory-and-dreaming.md) | 跨运行时 Memory 模型、SQLite v3/FTS5 与 `MEMORY.md` 产物组织、两层渐进披露与 Auto-Dream 机制 |
+| 改动多智能体协作、同机直通、跨机退让或协作观测 | [docs/architecture/multi-agent-collaboration.md](./docs/architecture/multi-agent-collaboration.md) | 双模协作路由、Step 0 防循环护栏、Turn-End 交棒、`peer ask`、跨机多 `@` 仲裁与 `peer_collab_events` 观测 |
 | 涉及凭据、权限边界、脱敏示例或漏洞响应 | [SECURITY.md](./SECURITY.md) | 运行期安全架构、开源防泄露基线与漏洞披露流程 |
 | 新增文档与目录维护 | [docs/README.md](./docs/README.md) | 长期活文档与阶段性产物分类及目录放置约定 |

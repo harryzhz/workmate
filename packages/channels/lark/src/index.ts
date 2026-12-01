@@ -476,6 +476,8 @@ export {
   type LarkHistoryMessage,
   type LarkMention,
   type LarkMessageDetail,
+  type LarkMessageReactionEvent,
+  type LarkMessageReactionItem,
   type LarkResourceRef,
   type ListenerMentionFilter,
   type LarkUserSearchHit,

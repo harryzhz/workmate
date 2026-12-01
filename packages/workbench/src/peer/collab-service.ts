@@ -30,6 +30,7 @@ import type {
   PendingPeerHandoffFile,
 } from './types.js'
 import type { LocalPeerBus } from './local-bus.js'
+import type { CrossHostBackoffCoordinator } from './backoff-coordinator.js'
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
 const PROFILE_FETCH_TIMEOUT_MS = 2_000
@@ -190,6 +191,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
   private localHandoffHandler?: LocalPeerHandoffHandler
   private localBus?: LocalPeerBus
   private crossHostMultiMentionHandler?: CrossHostMultiMentionHandler
+  private crossHostBotMessageObserver?: (msg: InboundLarkMessage) => void
 
   constructor(private readonly host: PeerCollabServiceHost) {}
 
@@ -202,8 +204,21 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     this.localHandoffHandler = bus ? (input) => bus.dispatchLocalHandoff(input) : undefined
   }
 
+  attachBackoffCoordinator(coordinator: CrossHostBackoffCoordinator | undefined): void {
+    this.crossHostMultiMentionHandler = coordinator
+      ? (input) => coordinator.arbitrateCrossHostMultiMention(input)
+      : undefined
+    this.crossHostBotMessageObserver = coordinator
+      ? (msg) => coordinator.observeBotMessage(msg)
+      : undefined
+  }
+
   setCrossHostMultiMentionHandler(handler: CrossHostMultiMentionHandler | undefined): void {
     this.crossHostMultiMentionHandler = handler
+  }
+
+  observeInboundBotMessage(msg: InboundLarkMessage): void {
+    this.crossHostBotMessageObserver?.(msg)
   }
 
   async arbitrateMultiMention(

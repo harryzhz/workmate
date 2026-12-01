@@ -104,6 +104,7 @@ export interface PeerCollabPipelineBridge {
     group: LarkGroupConfig,
     signal?: AbortSignal,
   ): Promise<MultiMentionArbitrationResult>
+  observeInboundBotMessage?(msg: InboundLarkMessage): void
   cancelSessionLocalAsks?(sessionId: string): number
   cancelThreadCollabCascade?(input: {
     readonly excludeBotId: string

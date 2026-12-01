@@ -1164,6 +1164,25 @@ export interface RecalledLarkMessageEvent {
   readonly recallType?: string
 }
 
+export interface LarkMessageReactionEvent {
+  readonly botId: string
+  readonly larkAppId: string
+  readonly messageId: string
+  readonly reactionId?: string
+  readonly emojiType?: string
+  readonly operatorOpenId?: string
+  readonly operatorAppId?: string
+  readonly operatorType: 'user' | 'app' | 'unknown'
+  readonly actionTimeMs: number
+}
+
+export interface LarkMessageReactionItem {
+  readonly reactionId?: string
+  readonly emojiType?: string
+  readonly operatorId?: string
+  readonly operatorType: 'user' | 'app' | 'unknown'
+}
+
 export interface BotAddedToChatEvent {
   readonly botId: string
   readonly larkAppId: string

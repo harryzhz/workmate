@@ -55,6 +55,7 @@ import { InstanceLock } from './instance-lock.js'
 import { MemoryService } from './memory-service.js'
 import { ObservabilityService } from './observability-service.js'
 import type { ObservabilityPayload, ObservabilityWindow } from './observability-types.js'
+import { CrossHostBackoffCoordinator } from './peer/backoff-coordinator.js'
 import { PeerCollabService } from './peer/collab-service.js'
 import { LocalPeerBus } from './peer/local-bus.js'
 import { PluginUpdateService } from './plugin-updater.js'
@@ -152,6 +153,7 @@ export class LarkBridgeManager {
   readonly triage: LlmTriageService
   readonly peerCollab: PeerCollabService
   readonly localPeerBus: LocalPeerBus
+  readonly backoffCoordinator = new CrossHostBackoffCoordinator()
   readonly inbound: InboundPipeline
   readonly facade: AgentToolFacade
   readonly titleGuard: SessionTitleGuard
@@ -205,6 +207,9 @@ export class LarkBridgeManager {
         this.inbound.handleInbound(botId, transport, msg),
       onMessageRecalled: (botId, transport, event) =>
         this.inbound.handleMessageRecalled(botId, transport, event),
+      onMessageReactionCreated: (_botId, _transport, event) => {
+        this.backoffCoordinator.observeReaction(event)
+      },
       onCardAction: async (action) => {
         const approvalResult = await this.approvals.handleCardAction(action.actionValue, {
           ...(action.operatorOpenId ? { operatorOpenId: action.operatorOpenId } : {}),
@@ -308,6 +313,7 @@ export class LarkBridgeManager {
       getCollabService: () => this.peerCollab,
     })
     this.peerCollab.attachLocalBus(this.localPeerBus)
+    this.peerCollab.attachBackoffCoordinator(this.backoffCoordinator)
 
     this.inbound = new InboundPipeline({
       ctx,
@@ -771,6 +777,7 @@ export class LarkBridgeManager {
     // instead of racing into `archived/error` before `reminders.stop()` runs.
     this.reminders.prepareShutdown()
     this.localPeerBus.dispose()
+    this.backoffCoordinator.dispose()
     this.approvals.dispose()
     this.questions.dispose()
     this.dreaming.stop()
@@ -837,6 +844,36 @@ export class LarkBridgeManager {
     readonly refreshStorage?: boolean
   } = {}): Promise<ObservabilityPayload> {
     return this.observability.getPayload(options)
+  }
+
+  getPeerCollabObservability(options: {
+    readonly window?: ObservabilityWindow
+    readonly botId?: string
+    readonly chatId?: string
+    readonly limit?: number
+  } = {}) {
+    const window: ObservabilityWindow = options.window ?? '24h'
+    const durationMs =
+      window === '90d'
+        ? 90 * 24 * 60 * 60_000
+        : window === '30d'
+          ? 30 * 24 * 60 * 60_000
+          : window === '7d'
+            ? 7 * 24 * 60 * 60_000
+            : 24 * 60 * 60_000
+    const sinceMs = Date.now() - durationMs
+    const summary = this.store.summarizePeerCollab({
+      sinceMs,
+      ...(options.botId ? { botId: options.botId } : {}),
+      ...(options.chatId ? { chatId: options.chatId } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    })
+    return {
+      window,
+      sinceMs,
+      generatedAtMs: Date.now(),
+      ...summary,
+    }
   }
 
   recordApiTiming(route: string, durationMs: number): void {
