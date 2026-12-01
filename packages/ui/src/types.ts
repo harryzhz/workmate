@@ -1899,7 +1899,7 @@ export interface ObservabilityPayload {
 
 export type PeerCollabEventKind = 'handoff' | 'ask' | 'backoff' | 'cancel' | 'blocked'
 export type PeerCollabEventMode = 'local' | 'feishu'
-export type PeerCollabEventStatus = 'ok' | 'silenced' | 'error' | 'cancelled'
+export type PeerCollabEventStatus = 'ok' | 'silenced' | 'timeout' | 'error' | 'cancelled'
 
 export interface PeerCollabEventView {
   id: string
@@ -1919,7 +1919,7 @@ export interface PeerCollabEventView {
   maxHops?: number
   status: PeerCollabEventStatus
   summary: string
-  artifacts?: { kind: 'git_branch' | 'pr' | 'feishu_doc' | 'file' | 'url'; value: string; label?: string }[]
+  artifacts?: { kind: 'doc' | 'pr' | 'branch' | 'file' | 'url' | 'issue'; value: string; label?: string }[]
   durationMs?: number
   createdAtMs: number
 }
@@ -1935,6 +1935,7 @@ export interface PeerCollabObservabilityTotals {
   feishu: number
   ok: number
   silenced: number
+  timeout?: number
   error: number
   cancelled: number
   avgAskDurationMs: number | null

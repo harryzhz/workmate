@@ -259,6 +259,20 @@ describe('PeerCollabRepo.summarizeEvents & GET /observability/peer-collab', () =
           ],
         },
       })
+      // Mirrored same-host config for bot-b in the same chat should count as 1 unique group globally.
+      store.upsertGroup({
+        botId: 'bot-b',
+        chatId: 'oc_team',
+        chatName: '研发主群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          maxHops: 4,
+          peers: [
+            { openId: 'ou_alpha', larkAppId: 'cli_a', name: 'Alpha', roleSummary: 'Dev' },
+          ],
+        },
+      })
 
       const now = Date.now()
       store.recordPeerCollabEvent({
@@ -302,8 +316,8 @@ describe('PeerCollabRepo.summarizeEvents & GET /observability/peer-collab', () =
         chatId: 'oc_team',
         fromBotId: 'bot-a',
         toBotId: 'bot-b',
-        status: 'error',
-        summary: '超时失败',
+        status: 'timeout',
+        summary: '委派超时',
         durationMs: 2_800,
         createdAtMs: now - 2_000,
       })
@@ -341,7 +355,8 @@ describe('PeerCollabRepo.summarizeEvents & GET /observability/peer-collab', () =
         feishu: 2,
         ok: 3,
         silenced: 1,
-        error: 1,
+        timeout: 1,
+        error: 0,
         cancelled: 0,
         avgAskDurationMs: 2_000,
       })
