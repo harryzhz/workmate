@@ -1,0 +1,462 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  LarkBotConfigSchema,
+  type InboundLarkMessage,
+  type LarkBotTransport,
+} from '@workmate/channel-lark'
+import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
+import { PeerCollabService } from '../src/peer/collab-service.js'
+import { LocalPeerBus } from '../src/peer/local-bus.js'
+import { LarkBridgeStore } from '../src/store.js'
+
+const tempDirs: string[] = []
+
+function createTempStore(): LarkBridgeStore {
+  const dir = mkdtempSync(join(tmpdir(), 'workmate-local-bus-'))
+  tempDirs.push(dir)
+  return new LarkBridgeStore(dir)
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+function makeBot(id: string, name: string, appId: string) {
+  return LarkBotConfigSchema.parse({
+    id,
+    name,
+    larkAppId: appId,
+    larkAppSecret: `sec_${id}`,
+    defaultWorkingDir: tmpdir(),
+    groupAccessMode: 'all_joined',
+    role: { enabled: true, name: `${name}专家`, systemPrompt: '' },
+  })
+}
+
+function seedTwoLocalBots(store: LarkBridgeStore) {
+  const botA = store.upsertBot(makeBot('bot-a', 'Alpha', 'cli_a'))
+  const botB = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+  const botC = store.upsertBot(makeBot('bot-c', 'Gamma', 'cli_c'))
+  const groupA = store.upsertGroup({
+    botId: botA.id,
+    chatId: 'oc_team',
+    chatName: '研发群',
+    enabled: true,
+    collab: {
+      enabled: true,
+      maxHops: 4,
+      peers: [
+        { openId: 'ou_beta', larkAppId: 'cli_b', localBotId: 'bot-b', name: 'Beta', roleSummary: '后端' },
+        { openId: 'ou_gamma', larkAppId: 'cli_c', localBotId: 'bot-c', name: 'Gamma', roleSummary: 'QA' },
+        { openId: 'ou_remote', larkAppId: 'cli_r', localBotId: '', name: 'Remote', roleSummary: '跨机' },
+      ],
+    },
+  })
+  const groupB = store.upsertGroup({
+    botId: botB.id,
+    chatId: 'oc_team',
+    chatName: '研发群',
+    enabled: true,
+    collab: {
+      enabled: true,
+      maxHops: 4,
+      peers: [
+        { openId: 'ou_alpha', larkAppId: 'cli_a', localBotId: 'bot-a', name: 'Alpha', roleSummary: '架构' },
+        { openId: 'ou_gamma', larkAppId: 'cli_c', localBotId: 'bot-c', name: 'Gamma', roleSummary: 'QA' },
+      ],
+    },
+  })
+  const groupC = store.upsertGroup({
+    botId: botC.id,
+    chatId: 'oc_team',
+    chatName: '研发群',
+    enabled: true,
+    collab: {
+      enabled: true,
+      maxHops: 4,
+      peers: [
+        { openId: 'ou_alpha', larkAppId: 'cli_a', localBotId: 'bot-a', name: 'Alpha', roleSummary: '架构' },
+        { openId: 'ou_beta', larkAppId: 'cli_b', localBotId: 'bot-b', name: 'Beta', roleSummary: '后端' },
+      ],
+    },
+  })
+  return { botA, botB, botC, groupA, groupB, groupC }
+}
+
+describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration & peer ask', () => {
+  it('deterministically serializes same-host multi-@ mentions and dispatches zero-tail local handoffs', async () => {
+    const store = createTempStore()
+    try {
+      const { botA, botB, groupA, groupB } = seedTwoLocalBots(store)
+      const transportA = { state: { botOpenId: 'ou_alpha' }, sendProactiveMessage: vi.fn() } as unknown as LarkBotTransport
+      const transportB = { state: { botOpenId: 'ou_beta' }, sendProactiveMessage: vi.fn() } as unknown as LarkBotTransport
+      const receivedInbound: Array<{ botId: string; msg: InboundLarkMessage }> = []
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 0 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) => (id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : undefined)),
+        transportFor: vi.fn((b: { id: string }) => (b.id === 'bot-a' ? transportA : transportB)),
+      }
+      const inbound = {
+        handleInbound: vi.fn(async (botId: string, _t: unknown, msg: InboundLarkMessage) => {
+          receivedInbound.push({ botId, msg })
+        }),
+      }
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => ({}) as never,
+        getInbound: () => inbound as never,
+      })
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: {} as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => ({}) as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+      })
+      collabService.attachLocalBus(bus)
+
+      // 1. Multi-@ arbitration: human mentions Alpha then Beta -> Alpha leads, Beta deterministically yields
+      const multiMentionMsg: InboundLarkMessage = {
+        botId: 'bot-a',
+        larkAppId: 'cli_a',
+        botOpenId: 'ou_alpha',
+        messageId: 'om_multi_1',
+        chatId: 'oc_team',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_human',
+        senderType: 'user',
+        text: '@_user_1 @_user_2 讨论方案',
+        rawContent: '{}',
+        mentions: [
+          { key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' },
+          { key: '@_user_2', openId: 'ou_beta', name: 'Beta' },
+        ],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      }
+      const resA = await collabService.arbitrateMultiMention(botA, transportA, multiMentionMsg, groupA)
+      expect(resA.action).toBe('lead')
+      const resB = await collabService.arbitrateMultiMention(
+        botB,
+        transportB,
+        { ...multiMentionMsg, botId: 'bot-b', larkAppId: 'cli_b', botOpenId: 'ou_beta' },
+        groupB,
+      )
+      expect(resB).toMatchObject({
+        action: 'yield',
+        mode: 'local',
+        coordinatorOpenId: 'ou_alpha',
+      })
+
+      // 2. Zero-tail local handoff: delivers synthetic inbound to BotB without calling Feishu sendProactiveMessage
+      const delivered = await bus.dispatchLocalHandoff({
+        bot: botA,
+        transport: transportA,
+        msg: multiMentionMsg,
+        decision: {
+          action: 'agent',
+          trigger: 'mention',
+          routeKey: 'cli_a:oc_team:om_multi_1',
+          replyMode: 'new-topic',
+          sessionMode: 'thread',
+          workingDir: botA.defaultWorkingDir,
+          workspaceName: 'demo',
+          agentPreset: 'standard',
+          turnReminders: [],
+          userText: '讨论方案',
+          promptText: '讨论方案',
+          useCard: true,
+          sendIntermediateMessages: false,
+          allowSilentEmptyReply: false,
+          autoCloseAfterCompletion: false,
+        },
+        pending: {
+          targetOpenId: 'ou_beta',
+          targetName: 'Beta',
+          targetLocalBotId: 'bot-b',
+          targetAppId: 'cli_b',
+          mode: 'local',
+          summary: '架构已定，请补充后端接口细节',
+          artifacts: [{ kind: 'doc', value: 'https://example.feishu.cn/docx/1' }],
+          files: [],
+          stagedAtMs: Date.now(),
+        },
+        traceId: 'tr_local',
+        sessionId: 'sess_a',
+        deliveredRouteKey: 'cli_a:oc_team:om_multi_1',
+        sentReply: { messageId: 'om_card_a', rootId: 'om_multi_1', threadId: 'omt_1' },
+        replyText: '我的架构提案如下...',
+        hopIndex: 1,
+      })
+
+      expect(delivered.delivered).toBe(true)
+      expect(transportA.sendProactiveMessage).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect(receivedInbound).toHaveLength(1))
+      expect(receivedInbound[0]!.botId).toBe('bot-b')
+      expect(receivedInbound[0]!.msg.localBusSynthetic).toBe(true)
+      expect(receivedInbound[0]!.msg.replyAnchorMessageId).toBe('om_multi_1')
+      expect(receivedInbound[0]!.msg.threadId).toBe('omt_1')
+      expect(receivedInbound[0]!.msg.senderOpenId).toBe('ou_alpha')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('executes synchronous local peer ask with cross-app human backtrace, rejects cross-host, cycles, depth>2, and cascades cancel', async () => {
+    const store = createTempStore()
+    try {
+      const { botA, botB, botC } = seedTwoLocalBots(store)
+      // Seed cross-app union_id mapping for the human initiator
+      store.upsertSenderProfile({
+        botId: botA.id,
+        openId: 'ou_harry_in_a',
+        unionId: 'on_harry_union',
+        name: 'Harry',
+        senderType: 'user',
+      })
+      store.upsertSenderProfile({
+        botId: botB.id,
+        openId: 'ou_harry_in_b',
+        unionId: 'on_harry_union',
+        name: 'Harry',
+        senderType: 'user',
+      })
+
+      const transportA = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+      const transportB = { state: { botOpenId: 'ou_beta' } } as unknown as LarkBotTransport
+      const transportC = { state: { botOpenId: 'ou_gamma' } } as unknown as LarkBotTransport
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+          { botId: 'bot-c', larkAppId: 'cli_c', name: 'Gamma', enabled: true, connected: true, botOpenId: 'ou_gamma', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) =>
+          id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : id === 'bot-c' ? transportC : undefined,
+        ),
+        transportFor: vi.fn((b: { id: string }) =>
+          b.id === 'bot-a' ? transportA : b.id === 'bot-b' ? transportB : transportC,
+        ),
+      }
+
+      const execContexts = new Map<string, Record<string, unknown>>()
+      execContexts.set('sess_a', {
+        botId: 'bot-a',
+        larkAppId: 'cli_a',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderType: 'user',
+        senderOpenId: 'ou_harry_in_a',
+        senderName: 'Harry',
+        routeKey: 'cli_a:oc_team:om_root_1',
+        messageId: 'om_root_1',
+        rootId: 'om_root_1',
+        threadId: 'omt_1',
+        replyMode: 'new-topic',
+        replyToMessageId: 'om_root_1',
+        replyInThread: true,
+      })
+
+      const parentCancel = new AbortController()
+      const inbound = {
+        getExecutingTurnContext: vi.fn((sid: string) => execContexts.get(sid)),
+        getSessionCancelSignal: vi.fn((sid: string) =>
+          sid === 'sess_a' ? parentCancel.signal : undefined,
+        ),
+        registerEphemeralExecutingContext: vi.fn((sid: string, ctx: Record<string, unknown>) => {
+          execContexts.set(sid, ctx)
+          return () => execContexts.delete(sid)
+        }),
+      }
+      const facade = {
+        resolveCliSessionIdentity: vi.fn((sid?: string) => ({
+          canonicalSessionId: sid,
+          provided: Boolean(sid),
+          unresolved: !sid,
+          rawSessionId: sid,
+        })),
+        resolveAgentContext: vi.fn((sid?: string) => {
+          if (sid === 'ephemeral_b') {
+            return { sessionId: 'ephemeral_b', bound: true, botId: 'bot-b', chatId: 'oc_team' }
+          }
+          if (sid === 'ephemeral_c') {
+            return { sessionId: 'ephemeral_c', bound: true, botId: 'bot-c', chatId: 'oc_team' }
+          }
+          return { sessionId: 'sess_a', bound: true, botId: 'bot-a', chatId: 'oc_team' }
+        }),
+      }
+
+      const disposedSessions: string[] = []
+      let sessionSeq = 0
+      const sessions = {
+        acquireAgent: vi.fn(async (bot: { id: string }, _msg: unknown, decision: { routeKey: string }) => {
+          sessionSeq += 1
+          const sid =
+            bot.id === 'bot-b' ? 'ephemeral_b' : bot.id === 'bot-c' ? 'ephemeral_c' : `ephemeral_${sessionSeq}`
+          return {
+            sessionId: sid,
+            routeKey: decision.routeKey,
+            agent: { session: { id: sid } },
+            isNew: true,
+            disposeAfter: true,
+          }
+        }),
+        disposeEphemeral: vi.fn(async (sid: string) => {
+          disposedSessions.push(sid)
+        }),
+      }
+
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+
+      let observedApprovalRequester: string | undefined
+      let nestedCycleError: unknown
+      let nestedDepthError: unknown
+      let customRunTurn:
+        | ((
+            agent: { session: { id: string } },
+            content: unknown,
+            opts: { signal: AbortSignal; cancelSignal: AbortSignal },
+          ) => Promise<string>)
+        | undefined
+
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: sessions as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+        runTurn: async (agent, content, opts) => {
+          if (customRunTurn) {
+            return customRunTurn(agent as never, content, opts)
+          }
+          const sid = String((agent as unknown as { session: { id: string } }).session.id)
+          if (sid === 'ephemeral_b') {
+            // Verify approval backtrace maps Harry into BotB's app scope!
+            const origin = resolveFeishuApprovalOrigin(
+              {
+                store: {
+                  getBot: (id: string) => (id === 'bot-b' ? botB : id === 'bot-c' ? botC : botA),
+                  resolveChatName: () => '研发群',
+                  listBindings: () => [],
+                  listReminders: () => [],
+                } as never,
+                getExecutingTurnContext: (s: string) => execContexts.get(s) as never,
+              },
+              sid,
+            )
+            observedApprovalRequester = origin?.requesterOpenId
+
+            // Nested cycle check: B -> A must fail with 409 peer_ask_cycle_detected
+            try {
+              await bus.executePeerAsk({
+                sessionId: 'ephemeral_b',
+                to: 'Alpha',
+                question: '反问 Alpha',
+                enforceCliScope: true,
+              })
+            } catch (err) {
+              nestedCycleError = err
+            }
+
+            // Nested depth 2 (A -> B -> C) succeeds, and inside C asking another exceeds depth 2
+            const cRes = await bus.executePeerAsk({
+              sessionId: 'ephemeral_b',
+              to: 'Gamma',
+              question: '请确认测试覆盖率',
+              enforceCliScope: true,
+            })
+            return `已确认后端逻辑；Gamma 反馈：${cRes.answer}`
+          }
+          if (sid === 'ephemeral_c') {
+            try {
+              await bus.executePeerAsk({
+                sessionId: 'ephemeral_c',
+                to: 'Beta',
+                question: '循环调用测试',
+                enforceCliScope: true,
+              })
+            } catch (err) {
+              nestedDepthError = err
+            }
+            return '核心单测全部通过'
+          }
+          return 'ok'
+        },
+      })
+      collabService.attachLocalBus(bus)
+
+      // 1. Cross-host peer ask fails explicitly with guidance to use handoff
+      await expect(
+        bus.executePeerAsk({
+          sessionId: 'sess_a',
+          to: 'Remote',
+          question: '跨机测试',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_ask_local_only', status: 400 })
+
+      // 2. Local peer ask succeeds + maps human requesterOpenId + cleans up ephemeral sessions
+      const result = await bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '核查并发幂等键',
+        enforceCliScope: true,
+      })
+      expect(result.mode).toBe('local')
+      expect(result.toBotId).toBe('bot-b')
+      expect(result.answer).toContain('核心单测全部通过')
+      expect(observedApprovalRequester).toBe('ou_harry_in_b')
+      expect(nestedCycleError).toMatchObject({ code: 'peer_ask_cycle_detected', status: 409 })
+      expect(nestedDepthError).toMatchObject({ code: 'peer_ask_cycle_detected', status: 409 })
+      expect(disposedSessions).toEqual(['ephemeral_c', 'ephemeral_b'])
+      expect(bus.activeAskCount).toBe(0)
+
+      // 3. Cascading cancel aborts in-flight peer ask immediately
+      customRunTurn = (_agent, _content, opts) =>
+        new Promise<string>((_resolve, reject) => {
+          opts.cancelSignal.addEventListener(
+            'abort',
+            () => reject(opts.cancelSignal.reason ?? new Error('aborted')),
+            { once: true },
+          )
+        })
+      const inflightAsk = bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '长任务测试',
+        enforceCliScope: true,
+      })
+      await vi.waitFor(() => expect(bus.activeAskCount).toBe(1))
+      expect(bus.cancelSessionAsks('sess_a')).toBe(1)
+      await expect(inflightAsk).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
+      expect(bus.activeAskCount).toBe(0)
+    } finally {
+      store.close()
+    }
+  })
+})

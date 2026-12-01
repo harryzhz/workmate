@@ -49,6 +49,7 @@ export async function handlePeerCommand({
         '用法：',
         '  workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer handoff --to <伙伴名|botId|openId> --summary "<结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--file <路径>] [--immediate]',
+        '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒>]',
       ].join('\n'),
     )
   }
@@ -117,10 +118,65 @@ export async function handlePeerCommand({
   }
 
   if (sub === 'ask') {
-    throw new Error(
-      '同机后台静默委派（workmate peer ask）将在本机直通总线（LocalBus）阶段启用；公开协作交棒请使用 `workmate peer handoff --to <伙伴> --summary "<结论>"`。',
+    const to = String(flags.to ?? positionals[2] ?? '').trim()
+    if (!to) {
+      throw new Error(
+        '用法：workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<上下文>"] [--doc <URL>] [--pr <URL>] [--timeout <秒>]',
+      )
+    }
+    let question = ''
+    if (flags['question-file']) {
+      question = readFileSync(resolve(String(flags['question-file'])), 'utf8').trim()
+    } else if (flags.question !== undefined) {
+      question = String(flags.question).trim()
+    } else if (positionals.length > 3) {
+      question = positionals.slice(3).join(' ').trim()
+    } else {
+      question = (await readPipedStdin()).trim()
+    }
+    if (!question) {
+      throw new Error('咨询问题不能为空，请通过 --question "<问题>" 或 --question-file <路径> 提供')
+    }
+
+    let context = ''
+    if (flags['context-file']) {
+      context = readFileSync(resolve(String(flags['context-file'])), 'utf8').trim()
+    } else if (flags.context !== undefined) {
+      context = String(flags.context).trim()
+    }
+
+    let timeoutMs
+    if (flags.timeout !== undefined) {
+      const secs = Number(flags.timeout)
+      if (!Number.isFinite(secs) || secs <= 0) {
+        throw new Error('--timeout 必须是大于 0 的秒数')
+      }
+      timeoutMs = Math.round(secs * 1000)
+    }
+
+    const artifacts = collectArtifacts(flags)
+    const payload = {
+      ...(sessionId ? { sessionId } : {}),
+      ...(flags.bot ? { botId: String(flags.bot) } : {}),
+      ...(flags.chat ? { chatId: String(flags.chat) } : {}),
+      to,
+      question,
+      ...(context ? { context } : {}),
+      ...(artifacts.length > 0 ? { artifacts } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    }
+
+    const data = await apiRequest(
+      endpoint,
+      'POST',
+      '/agent/peer/ask',
+      payload,
+      undefined,
+      { retryOnReload: false },
     )
+    printJson(data)
+    return
   }
 
-  throw new Error(`未知 peer 子命令 "${sub}"，支持：list | handoff`)
+  throw new Error(`未知 peer 子命令 "${sub}"，支持：list | handoff | ask`)
 }

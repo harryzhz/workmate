@@ -1148,6 +1148,10 @@ export interface InboundLarkMessage {
   readonly mentions: readonly LarkMention[]
   readonly imageKeys: readonly string[]
   readonly createTimeMs: number
+  /** Real Feishu message_id used to anchor replies/CoT when `messageId` is a synthetic LocalBus ID. */
+  readonly replyAnchorMessageId?: string
+  /** True when injected directly in-process by LocalPeerBus without a Feishu relay tail. */
+  readonly localBusSynthetic?: boolean
 }
 
 export interface RecalledLarkMessageEvent {

@@ -71,7 +71,7 @@ export class TurnReplyDelivery {
       chatId: msg.chatId,
       chatType: msg.chatType,
       replyMode: decision.replyMode,
-      messageId: msg.messageId,
+      messageId: msg.replyAnchorMessageId || msg.messageId,
       ...(msg.rootId ? { rootId: msg.rootId } : {}),
       ...(msg.threadId ? { threadId: msg.threadId } : {}),
       threadKey: sessionId || decision.routeKey,
@@ -887,7 +887,7 @@ export class TurnReplyDelivery {
           await transport
             .sendReply({
               chatId: targetMsg.chatId,
-              replyToMessageId: targetMsg.messageId,
+              replyToMessageId: targetMsg.replyAnchorMessageId || targetMsg.messageId,
               replyMode: targetDecision.replyMode,
               text: '本轮执行已被手动停止，可重新回复继续。',
             })
@@ -970,7 +970,7 @@ export class TurnReplyDelivery {
         await transport
           .sendReply({
             chatId: msg.chatId,
-            replyToMessageId: targetMsg.messageId,
+            replyToMessageId: targetMsg.replyAnchorMessageId || targetMsg.messageId,
             replyMode: targetDecision.replyMode,
             text: `执行异常：${errorMsg}`,
           })
@@ -1059,7 +1059,7 @@ export class TurnReplyDelivery {
       : undefined
     const sent = await transport.sendReply({
       chatId: msg.chatId,
-      replyToMessageId: msg.messageId,
+      replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
       ...(card ? { card } : { text }),
     })
@@ -1111,7 +1111,7 @@ export class TurnReplyDelivery {
       : undefined
     const sent = await transport.sendReply({
       chatId: msg.chatId,
-      replyToMessageId: msg.messageId,
+      replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
       ...(card ? { card } : { text }),
     })

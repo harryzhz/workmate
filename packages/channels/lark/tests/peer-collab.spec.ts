@@ -2,12 +2,15 @@ import { describe, expect, it } from 'vitest'
 import {
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
+  composeMultiMentionCoordinatorReminder,
+  composePeerAskPrompt,
   countPriorPeerCollabHops,
   decideLarkRouting,
   findLastHumanSenderInHistory,
   formatFeishuHandoffMessageText,
   isBareCollabCancelMessage,
   isPurePoliteClosingText,
+  resolveMultiMentionCoordinator,
   type InboundLarkMessage,
 } from '../src/index.js'
 
@@ -194,5 +197,75 @@ describe('peer-collab protocol helpers', () => {
       { ...runtimeBase, groupConfig: collabGroup },
     )
     expect(ignoredTopLevel.action).toBe('ignore')
+  })
+
+  it('elects multi-@ coordinator by configured coordinatorOpenId first, then mention order', () => {
+    const collab = LarkGroupConfigSchema.parse({
+      key: 'bot-a:oc_team',
+      botId: 'bot-a',
+      chatId: 'oc_team',
+      enabled: true,
+      collab: {
+        enabled: true,
+        coordinatorOpenId: 'ou_beta',
+        peers: [
+          { openId: 'ou_beta', name: 'Beta' },
+          { openId: 'ou_gamma', name: 'Gamma' },
+        ],
+      },
+    }).collab!
+
+    // Single mention -> not a multi-mention
+    expect(
+      resolveMultiMentionCoordinator({
+        msg: makeMsg({
+          mentions: [{ key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' }],
+        }),
+        collab,
+        selfBotOpenId: 'ou_alpha',
+        selfBotName: 'Alpha',
+      }),
+    ).toBeUndefined()
+
+    // Alpha mentioned first, Beta is configured coordinator -> Beta wins
+    const coordBeta = resolveMultiMentionCoordinator({
+      msg: makeMsg({
+        mentions: [
+          { key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' },
+          { key: '@_user_2', openId: 'ou_beta', name: 'Beta' },
+        ],
+      }),
+      collab,
+      selfBotOpenId: 'ou_alpha',
+      selfBotName: 'Alpha',
+    })
+    expect(coordBeta?.coordinatorOpenId).toBe('ou_beta')
+    expect(coordBeta?.isSelfCoordinator).toBe(false)
+
+    // Beta NOT mentioned, Alpha & Gamma mentioned -> first mentioned (Alpha) wins
+    const coordAlpha = resolveMultiMentionCoordinator({
+      msg: makeMsg({
+        mentions: [
+          { key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' },
+          { key: '@_user_2', openId: 'ou_gamma', name: 'Gamma' },
+        ],
+      }),
+      collab,
+      selfBotOpenId: 'ou_alpha',
+      selfBotName: 'Alpha',
+    })
+    expect(coordAlpha?.coordinatorOpenId).toBe('ou_alpha')
+    expect(coordAlpha?.isSelfCoordinator).toBe(true)
+
+    expect(
+      composeMultiMentionCoordinatorReminder([{ openId: 'ou_gamma', name: 'Gamma' }]),
+    ).toContain('<peer_collab_coordinator>')
+    expect(
+      composePeerAskPrompt({
+        fromBotName: 'Alpha',
+        question: '核查缓存一致策略',
+        artifacts: [{ kind: 'branch', value: 'feat/cache' }],
+      }),
+    ).toContain('<peer_ask')
   })
 })

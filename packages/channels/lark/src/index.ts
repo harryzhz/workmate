@@ -162,11 +162,15 @@ export {
   type PeerCollabTurnMeta,
 } from './peer-collab-types.js'
 export {
+  composeMultiMentionCoordinatorReminder,
+  composePeerAskPrompt,
   countPriorPeerCollabHops,
   findLastHumanSenderInHistory,
   formatFeishuHandoffMessageText,
   isBareCollabCancelMessage,
   isPurePoliteClosingText,
+  resolveMultiMentionCoordinator,
+  type MultiMentionCoordinatorElection,
 } from './peer-collab.js'
 export {
   composePeerCollabTurnReminder,

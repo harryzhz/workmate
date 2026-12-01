@@ -1,5 +1,8 @@
 import {
   MessageDeduplicator,
+  buildRouteKey,
+  composeMultiMentionCoordinatorReminder,
+  composeTurnPrompt,
   isCollabPeerSender,
   isPurePoliteClosingText,
   normalizeReplyText,
@@ -129,6 +132,40 @@ export class InboundPipeline {
 
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined {
     return this.registry.getExecutingTurnContext(sessionId)
+  }
+
+  registerEphemeralExecutingContext(
+    sessionId: string,
+    ctx: ExecutingTurnContext,
+  ): () => void {
+    return this.registry.registerEphemeralExecutingContext(sessionId, ctx)
+  }
+
+  getSessionCancelSignal(sessionId: string): AbortSignal | undefined {
+    return this.registry.getSessionCancelSignal(sessionId)
+  }
+
+  async cancelThreadForBot(input: {
+    readonly botId: string
+    readonly chatId: string
+    readonly threadId?: string
+    readonly rootId?: string
+    readonly senderOpenId?: string
+  }): Promise<number> {
+    const bot = this.host.store.getBot(input.botId)
+    if (!bot) return 0
+    const scope = input.rootId || input.threadId || 'chat'
+    const routeKey = buildRouteKey(bot.larkAppId, input.chatId, scope)
+    const res = await cancelTurnsByUserRequest(this.host, this.registry, this.delivery, {
+      botId: input.botId,
+      chatId: input.chatId,
+      chatType: 'group',
+      routeKey,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.rootId ? { rootId: input.rootId } : {}),
+      ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+    })
+    return res.cancelledTurns + (res.cancelledAgent && res.cancelledTurns === 0 ? 1 : 0)
   }
 
   flushListenerDebounce(): void {
@@ -338,6 +375,15 @@ export class InboundPipeline {
           ...(decision.silentIfIdle
             ? {
                 onCancelResult: (res) => {
+                  void this.host.peerCollab
+                    ?.cancelThreadCollabCascade?.({
+                      excludeBotId: bot.id,
+                      chatId: msg.chatId,
+                      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+                      ...(msg.rootId ? { rootId: msg.rootId } : {}),
+                      ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+                    })
+                    .catch(() => {})
                   if (res.cancelledTurns <= 0 && !res.cancelledAgent) return
                   this.host.store.recordEvent({
                     botId: bot.id,
@@ -378,6 +424,64 @@ export class InboundPipeline {
     }
 
     this.host.store.rememberSeenMessage?.(dedupKey)
+    let effectiveDecisionForTurn: AgentDecision = decision
+    if (
+      msg.chatType === 'group' &&
+      msg.senderType === 'user' &&
+      groupConfig?.collab?.enabled &&
+      this.host.peerCollab?.arbitrateMultiMention
+    ) {
+      const arbitration = await this.host.peerCollab.arbitrateMultiMention(
+        bot,
+        transport,
+        msg,
+        groupConfig,
+        this.host.shutdownSignal,
+      )
+      if (arbitration.action === 'yield') {
+        const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
+        this.host.store.recordMetric({
+          botId: bot.id,
+          chatId: msg.chatId,
+          chatType: msg.chatType,
+          trigger: decision.trigger,
+          silenceSource: 'control',
+          ...senderMeta,
+          kind: 'silent_skip',
+        })
+        this.host.store.recordEvent({
+          botId: bot.id,
+          chatId: msg.chatId,
+          ...(knownChatName ? { chatName: knownChatName } : {}),
+          routeKey: decision.routeKey,
+          traceId,
+          kind: 'lifecycle',
+          summary: `多 @ 协同退让（${arbitration.reason}）`,
+        })
+        this.host.store.recordPeerCollabEvent?.({
+          kind: 'backoff',
+          mode: arbitration.mode,
+          fromBotId: bot.id,
+          ...(transport.state?.botOpenId ? { fromOpenId: transport.state.botOpenId } : {}),
+          toOpenId: arbitration.coordinatorOpenId,
+          chatId: msg.chatId,
+          threadAnchor: resolvePeerCollabThreadAnchor(msg),
+          traceId,
+          status: 'silenced',
+          summary: arbitration.reason,
+        })
+        return
+      }
+      if (arbitration.action === 'lead' && arbitration.coMentionedPeers.length > 0) {
+        const coordReminder = composeMultiMentionCoordinatorReminder(arbitration.coMentionedPeers)
+        const nextReminders = [...decision.turnReminders, coordReminder]
+        effectiveDecisionForTurn = {
+          ...decision,
+          turnReminders: nextReminders,
+          promptText: composeTurnPrompt(nextReminders, decision.userText),
+        }
+      }
+    }
     if (decision.trigger === 'peer-collab') {
       const canFastSkipPolite =
         (msg.msgType === 'text' || msg.msgType === 'post') &&
@@ -452,7 +556,7 @@ export class InboundPipeline {
       bot,
       transport,
       msg,
-      decision,
+      effectiveDecisionForTurn,
       groupConfig,
       traceId,
       undefined,
@@ -741,7 +845,7 @@ export class InboundPipeline {
 
       if (await abortPreTurnIfCancelled()) return
 
-      const reaction = decision.receivedReactionEmoji
+      const reaction = msg.localBusSynthetic ? undefined : decision.receivedReactionEmoji
       const reactionId = recovery?.existingReactionId
         ? recovery.existingReactionId
         : reaction
