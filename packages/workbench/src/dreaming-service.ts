@@ -17,6 +17,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import { TurnSilenceTracker } from './turn-silence.js'
 import {
   DEFAULT_DREAMING_MAX_CHARS_PER_SESSION,
   DEFAULT_DREAMING_MAX_DURATION_MINUTES,
@@ -340,7 +341,7 @@ function summarizeSessionEvents(
   const lines: string[] = []
   let firstUserText = ''
   let substantiveAgentCount = 0
-  let currentTurnUsedSilenceCli = false
+  let silenceTracker = new TurnSilenceTracker()
   let currentTurnAgentLines: string[] = []
   let rootMessageId: string | undefined
   let wasInterrupted = false
@@ -354,11 +355,11 @@ function summarizeSessionEvents(
   }
 
   const flushTurn = () => {
-    if (!currentTurnUsedSilenceCli && currentTurnAgentLines.length > 0) {
+    if (!silenceTracker.silencedByTool && currentTurnAgentLines.length > 0) {
       substantiveAgentCount += currentTurnAgentLines.length
       lines.push(...currentTurnAgentLines)
     }
-    currentTurnUsedSilenceCli = false
+    silenceTracker = new TurnSilenceTracker()
     currentTurnAgentLines = []
   }
 
@@ -368,10 +369,11 @@ function summarizeSessionEvents(
       continue
     }
     if (ev.type === 'tool/call') {
-      const args = (ev.data as { arguments?: unknown }).arguments
-      if (typeof args === 'string' && /\b(?:workmate|lark-bridge)\s+silence\b/.test(args)) {
-        currentTurnUsedSilenceCli = true
-      }
+      silenceTracker.observeToolCall(ev)
+      continue
+    }
+    if (ev.type === 'tool/result') {
+      silenceTracker.observeToolResult(ev)
       continue
     }
     if (ev.type === 'user/message') {

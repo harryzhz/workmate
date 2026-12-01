@@ -115,6 +115,8 @@ export async function runLiveTurnReattach(
       ...(member.targetTurn !== undefined ? { targetTurn: member.targetTurn } : {}),
       ...(member.userMessageId ? { userMessageId: member.userMessageId } : {}),
       ...(member.lastEventSeq !== undefined ? { lastEventSeq: member.lastEventSeq } : {}),
+      ...(member.cotId ? { cotId: member.cotId } : {}),
+      ...(member.cotMessageId ? { cotMessageId: member.cotMessageId } : {}),
       intermediateSentCount: member.intermediateSentCount ?? 0,
       recoveryAttempts: member.recoveryAttempts ?? 0,
       gracefulRecoveryAttempts: member.gracefulRecoveryAttempts ?? 0,
@@ -199,13 +201,55 @@ export async function runLiveTurnReattach(
       Boolean(registry.getBatchDisabledScope(bot.id, batchItems)) ||
       batchItems.every((i) => registry.isTurnRecalled(bot.id, i))
 
-    await Promise.all(
-      members.map((member) =>
-        closePendingTurnOrphanCot(transport, member, 'error', '服务热更新重载，正在继续执行'),
-      ),
-    )
+    // Adopt the existing open CoT bubble across a lossless hot-reload swap so Feishu
+    // keeps streaming inside the same bubble instead of marking it `Task failed`.
+    const cotEligible = isEligibleForNativeCot(boundDecision)
+    let adoptedCot: { readonly cotId: string; readonly messageId: string } | undefined
+    let adoptedOwner: QueuedWorkerTurnItem | undefined
+    if (cotEligible) {
+      for (let i = batchItems.length - 1; i >= 0; i -= 1) {
+        const candidate = batchItems[i]!
+        if (candidate.activeTurn.cotId && candidate.activeTurn.cotMessageId) {
+          adoptedCot = {
+            cotId: candidate.activeTurn.cotId,
+            messageId: candidate.activeTurn.cotMessageId,
+          }
+          adoptedOwner = candidate
+          break
+        }
+      }
+      if (adoptedCot) {
+        latestItem.activeTurn.cotId = adoptedCot.cotId
+        latestItem.activeTurn.cotMessageId = adoptedCot.messageId
+        if (adoptedOwner && adoptedOwner !== latestItem) {
+          adoptedOwner.activeTurn.cotId = undefined
+          adoptedOwner.activeTurn.cotMessageId = undefined
+          registry.persistActiveTurn(adoptedOwner.activeTurn)
+          registry.persistActiveTurn(latestItem.activeTurn)
+        }
+      }
+    }
 
-    const cotController = isEligibleForNativeCot(boundDecision)
+    const orphanCotMembers = batchItems
+      .filter((bi) => {
+        if (!bi.activeTurn.cotId || !bi.activeTurn.cotMessageId) return false
+        if (adoptedCot && bi === latestItem) return false
+        if (adoptedCot && bi.activeTurn.cotId === adoptedCot.cotId) return false
+        return true
+      })
+      .map((bi) => bi.activeTurn)
+    if (orphanCotMembers.length > 0) {
+      await Promise.all(
+        orphanCotMembers.map(async (turn) => {
+          await closePendingTurnOrphanCot(transport, turn, 'done', '服务热更新重载，正在继续执行')
+          turn.cotId = undefined
+          turn.cotMessageId = undefined
+          registry.persistActiveTurn(turn)
+        }),
+      )
+    }
+
+    const cotController = cotEligible
       ? delivery.createTurnCotController({
           bot,
           transport,
@@ -214,6 +258,7 @@ export async function runLiveTurnReattach(
           activeTurn: latestItem.activeTurn,
           sessionId,
           session: liveAgent.session,
+          ...(adoptedCot ? { existingCot: adoptedCot } : {}),
           canPublish: () =>
             !isSilenced() &&
             !isBatchCancelled() &&
@@ -260,9 +305,17 @@ export async function runLiveTurnReattach(
           }
         }
       },
-      onSilencedByTool: () => {
+      onSilencedByTool: (reason) => {
         if (canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))) {
           latestItem.activeTurn.silencedByControl = true
+          if (reason?.trim()) latestItem.activeTurn.silenceReason = reason.trim()
+        }
+      },
+      onSilenceInvalidated: (cause) => {
+        if (registry.clearSessionTurnSilent(sessionId)) {
+          host.ctx.logger.info(
+            `[workmate][trace=${traceId}][bot=${bot.id}][session=${sessionId}] cleared stale reattached silence flag (${cause})`,
+          )
         }
       },
       ...(boundDecision.sendIntermediateMessages
@@ -287,8 +340,9 @@ export async function runLiveTurnReattach(
       if (lead.interruptKind === 'hot_reload') {
         deps.onHotReloadReattachMissed?.(sessionId)
       }
-      await delivery.closeBatchCot(batchItems, 'interrupted', {
-        notice: '未匹配到运行中会话，已切回恢复流程',
+      const canReplay = canAutoResumePendingTurn(lead, Date.now(), { phase: 'startup' })
+      await delivery.closeBatchCot(batchItems, canReplay ? 'done' : 'interrupted', {
+        notice: canReplay ? '未匹配到运行中会话，已切回恢复流程' : '本轮执行因服务重载中断',
       })
       fellBackToReplay = true
       for (const bi of batchItems) {
@@ -305,12 +359,14 @@ export async function runLiveTurnReattach(
       releaseTurnSlot()
       releaseTurnSlot = undefined
 
-      if (canAutoResumePendingTurn(lead, Date.now(), { phase: 'startup' })) {
+      if (canReplay) {
+        const { cotId: _closedCotId, cotMessageId: _closedCotMsgId, ...replayLead } = lead
+        const replayPeers = members.slice(0, -1).map(({ cotId: _c, cotMessageId: _m, ...rest }) => rest)
         deps.onReattachNotFoundReplay({
           bot,
           transport,
-          lead,
-          peerItems: members.slice(0, -1),
+          lead: replayLead,
+          peerItems: replayPeers,
           groupConfig,
           sessionId,
           ...(onSlotAcquired ? { onTurnSlotAcquired: notifySlotOnce } : {}),
@@ -340,6 +396,9 @@ export async function runLiveTurnReattach(
     const allowSilentBatch = canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))
     if (result.silencedByTool && allowSilentBatch) {
       latestItem.activeTurn.silencedByControl = true
+      if (result.silenceReason && !latestItem.activeTurn.silenceReason) {
+        latestItem.activeTurn.silenceReason = result.silenceReason
+      }
     }
     const willSilentSkip =
       allowSilentBatch &&
@@ -420,6 +479,7 @@ export async function deliverRecoveredCompletedTurn(
     readonly replyText: string
     readonly missedIntermediates?: readonly string[]
     readonly silencedByTool: boolean
+    readonly silenceReason?: string
     readonly fromHotReload?: boolean
   },
 ): Promise<void> {
@@ -432,6 +492,7 @@ export async function deliverRecoveredCompletedTurn(
     replyText,
     missedIntermediates = [],
     silencedByTool,
+    silenceReason,
     fromHotReload = false,
   } = input
   const allowSilentTurn = canSilenceTurnBatch([turn, ...peerTurns])
@@ -475,7 +536,14 @@ export async function deliverRecoveredCompletedTurn(
       ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
       ...(turn.traceId ? { traceId: turn.traceId } : {}),
       kind: 'silent_skip',
-      summary: fromHotReload ? '热更新期间后台会话已静默完成' : '服务重启后检测到原回合已静默完成',
+      summary:
+        effectiveSilencedByTool && silenceReason
+          ? fromHotReload
+            ? `热更新期间后台会话已静默完成（${silenceReason}）`
+            : `服务重启后检测到原回合已静默完成（${silenceReason}）`
+          : fromHotReload
+            ? '热更新期间后台会话已静默完成'
+            : '服务重启后检测到原回合已静默完成',
     })
     return
   }

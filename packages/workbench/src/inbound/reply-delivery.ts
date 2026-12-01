@@ -7,6 +7,7 @@ import {
   isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
+  type CreateCotMessageResult,
   type InboundLarkMessage,
   type LarkBotConfig,
   type LarkBotTransport,
@@ -50,6 +51,7 @@ export class TurnReplyDelivery {
     readonly activeTurn: ActiveTurnRecord
     readonly sessionId: string
     readonly session?: Session
+    readonly existingCot?: CreateCotMessageResult
     readonly canPublish: () => boolean
   }): TurnCotController {
     const {
@@ -60,6 +62,7 @@ export class TurnReplyDelivery {
       activeTurn,
       sessionId,
       session,
+      existingCot,
       canPublish,
     } = input
     return new TurnCotController({
@@ -73,6 +76,7 @@ export class TurnReplyDelivery {
       threadKey: sessionId || decision.routeKey,
       runId: activeTurn.traceId,
       toolResultEnabled: decision.cotToolResultEnabled !== false,
+      ...(existingCot ? { existingCot } : {}),
       canPublish,
       onCreated: (created) => {
         activeTurn.cotId = created.cotId
@@ -124,6 +128,18 @@ export class TurnReplyDelivery {
       })
       record.cotId = undefined
       record.cotMessageId = undefined
+    }
+  }
+
+  async pauseTurnCotForHandoff(
+    record: ActiveTurnRecord,
+    options: { readonly notice?: string; readonly timeoutMs?: number } = {},
+  ): Promise<void> {
+    if (!record.cotController) return
+    const controller = record.cotController
+    await controller.pauseForHandoff(options)
+    if (record.cotController === controller) {
+      record.cotController = undefined
     }
   }
 
@@ -649,7 +665,7 @@ export class TurnReplyDelivery {
         await Promise.all(
           newlySuspendedItems.map(async (item) => {
             if (!item.activeTurn.cotController && !item.activeTurn.cotId) return
-            await this.closeTurnCot(item.activeTurn, 'interrupted', {
+            await this.closeTurnCot(item.activeTurn, 'done', {
               notice: '服务重启中，将自动恢复执行',
               timeoutMs: 1_500,
             })

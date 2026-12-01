@@ -1030,6 +1030,13 @@ export class InboundPipeline {
                 this.registry.touchActiveTurnActivity(item.activeTurn, timestampMs)
               }
             },
+            onSilenceInvalidated: (cause) => {
+              if (this.registry.clearSessionTurnSilent(acquired.sessionId)) {
+                this.host.ctx.logger.info(
+                  `[workmate][trace=${latestItem.traceId}][bot=${bot.id}][session=${acquired.sessionId}] cleared stale turn silence flag (${cause})`,
+                )
+              }
+            },
             ...(effectiveDecision.sendIntermediateMessages
               ? {
                   onIntermediate: this.delivery.createIntermediateDeliveryHandler({

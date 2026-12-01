@@ -379,7 +379,7 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
     )
   } else if (input.trigger === 'active-thread') {
     bodyLines.push(
-      `回复约束：当前为活跃话题内免 @ 续聊；若消息属于同事间旁白、仅 @ 其他成员或无需你介入的确认收尾，请调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默，切勿回复“不在职责范围内”等拒答语。`,
+      `回复约束：当前为活跃话题内免 @ 续聊；仅当判断消息属于同事间旁白、仅 @ 其他成员或无需介入的确认收尾且准备立即结束本轮时，调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默（长任务中途或等待内置 \`schedule\` 定时器期间严禁调用 \`workmate silence\`，以免吞掉最终回复），切勿回复“不在职责范围内”等拒答语。`,
     )
   } else if (
     input.allowSilentEmptyReply === false &&

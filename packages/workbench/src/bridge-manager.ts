@@ -366,6 +366,9 @@ export class LarkBridgeManager {
       runTurn: (agent, content) =>
         runTurnAndCollectReply(this.ctx, agent, content, {
           signal: this.shutdownController.signal,
+          onSilenceInvalidated: () => {
+            this.reminders.clearSessionSilent(String(agent.session.id))
+          },
         }),
       sendOriginCard: (origin, card) => this.facade.sendOriginCard(origin, card),
       patchOriginCard: (botId, messageId, card) =>

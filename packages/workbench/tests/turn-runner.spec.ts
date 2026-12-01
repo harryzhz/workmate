@@ -758,4 +758,64 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
       runTurnAndCollectReply(ctx, quotedExplanationAgent, [{ type: 'text', text: 'explain' }]),
     ).resolves.toContain('已通过进程池隔离修复')
   })
+
+  it('notifies onSilenceInvalidated when a built-in schedule wait timer completes inside the same turn', async () => {
+    let listener: ((session: Session, event: SessionEvent) => void) | undefined
+    const ctx = {
+      on(_name: string, fn: (session: Session, event: SessionEvent) => void) {
+        listener = fn
+        return () => {
+          listener = undefined
+        }
+      },
+    } as unknown as Context
+    const session = { id: 'sess-schedule-wakeup' } as Session
+    const emit = (ev: unknown) => listener?.(session, ev as SessionEvent)
+
+    const invalidated: string[] = []
+    const agent = {
+      session,
+      followup(msg: { id?: string }) {
+        emit({ type: 'turn/start', data: { turn: 1 } })
+        emit({ type: 'user/message', data: { id: msg.id, source: { kind: 'user' } } })
+        emit({
+          type: 'tool/call',
+          data: {
+            turn: 1,
+            callId: 'call_timer_1',
+            name: 'schedule',
+            arguments: JSON.stringify({ DurationSeconds: 60, Prompt: 'Check build' }),
+          },
+        })
+        emit({
+          type: 'tool/result',
+          data: {
+            turn: 1,
+            message: {
+              role: 'tool',
+              toolCallId: 'call_timer_1',
+              isError: false,
+              content: [{ type: 'text', text: 'completed' }],
+            },
+          },
+        })
+        emit({
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 2,
+            message: { content: [{ type: 'text', text: '构建与评测全部完成' }] },
+          },
+        })
+        emit({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    } as unknown as Agent
+
+    const reply = await runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '跑压测' }], {
+      onSilenceInvalidated: (cause) => invalidated.push(cause),
+    })
+
+    expect(reply).toBe('构建与评测全部完成')
+    expect(invalidated).toEqual(['schedule_wakeup'])
+  })
 })

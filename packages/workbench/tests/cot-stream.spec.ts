@@ -258,6 +258,89 @@ describe('TurnCotController & closeOrphanCotBubble', () => {
       { cotId: 'cot_orphan', messageId: 'om_cot_orphan', reason: 'error' },
     ])
   })
+
+  it('pauses cleanly for hot-reload handoff and resumes appending into the exact same CoT bubble without erroring', async () => {
+    const mock = createMockCotTransport()
+    const onSettledV1 = vi.fn()
+    const c1 = new TurnCotController({
+      transport: mock.transport,
+      chatId: 'oc_chat_1',
+      chatType: 'group',
+      replyMode: 'reply',
+      messageId: 'om_msg_handoff',
+      threadKey: 'sess-handoff',
+      runId: 'run-handoff',
+      toolResultEnabled: true,
+      onSettled: onSettledV1,
+    })
+
+    c1.push({ type: 'reasoning-message', text: '热更新前正在执行压测' })
+    await sleep(20)
+    expect(c1.entity).toEqual({ cotId: 'cot_1', messageId: 'om_cot_1' })
+
+    await c1.pauseForHandoff({ notice: '服务热更新重载，正在后台继续执行…' })
+    expect(mock.completed).toHaveLength(0)
+    expect(onSettledV1).not.toHaveBeenCalled()
+    expect(mock.allEventTypes()).not.toContain('REASONING_END')
+    expect(mock.allEventTypes()).not.toContain('RUN_FINISHED')
+
+    // Reloaded controller adopts the same cotId/messageId and completes as done
+    const onSettledV2 = vi.fn()
+    const c2 = new TurnCotController({
+      transport: mock.transport,
+      chatId: 'oc_chat_1',
+      chatType: 'group',
+      replyMode: 'reply',
+      messageId: 'om_msg_handoff',
+      threadKey: 'sess-handoff',
+      runId: 'run-handoff',
+      toolResultEnabled: true,
+      existingCot: c1.entity,
+      onSettled: onSettledV2,
+    })
+
+    c2.push({
+      type: 'tool-call',
+      callId: 'tc_post_reload',
+      name: 'bash',
+      arguments: JSON.stringify({ command: 'echo done' }),
+    })
+    c2.push({
+      type: 'tool-result',
+      callId: 'tc_post_reload',
+      output: 'done',
+      isError: false,
+    })
+    await c2.finish('done')
+
+    expect(mock.created).toHaveLength(1)
+    expect(mock.completed).toHaveLength(0)
+    expect(onSettledV2).toHaveBeenCalledTimes(1)
+    const types = mock.allEventTypes()
+    expect(types.filter((t) => t === 'RUN_STARTED')).toHaveLength(1)
+    expect(types).toContain('TOOL_CALL_START')
+    expect(types.slice(-2)).toEqual(['REASONING_END', 'RUN_FINISHED'])
+  })
+
+  it('annotates before completing in closeOrphanCotBubble when reason is done with notice', async () => {
+    const mock = createMockCotTransport()
+    await closeOrphanCotBubble(mock.transport, {
+      cotId: 'cot_graceful',
+      messageId: 'om_cot_graceful',
+      reason: 'done',
+      notice: '服务重启后正在自动恢复执行',
+    })
+
+    expect(mock.appended).toHaveLength(1)
+    expect(mock.allEventTypes()).toEqual([
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END',
+    ])
+    expect(mock.completed).toEqual([
+      { cotId: 'cot_graceful', messageId: 'om_cot_graceful', reason: 'done' },
+    ])
+  })
 })
 
 describe('/cot slash command, SQLite v12 migration, and turn-runner event forwarding', () => {
