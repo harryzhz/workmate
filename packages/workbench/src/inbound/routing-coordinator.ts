@@ -22,6 +22,7 @@ import {
   type TriageHistoryEntry,
 } from '@workmate/channel-lark'
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
+import type { PeerHopTracker } from '../peer/hop-tracker.js'
 import { buildRuntimeConcurrencyKey } from '../runtime-concurrency.js'
 import { bindingHasNativeThread, type AgentDecision } from '../session-coordinator.js'
 import { resolveExistingBindingDecision } from '../session-resume-policy.js'
@@ -92,6 +93,7 @@ export class TurnRoutingCoordinator {
     private readonly registry: TurnStateRegistry,
     private readonly hydrator: InboundPayloadHydrator,
     private readonly delivery: TurnReplyDelivery,
+    private readonly peerHops?: PeerHopTracker,
   ) {}
 
   resolveDecisionForMessage(
@@ -119,6 +121,12 @@ export class TurnRoutingCoordinator {
         if (this.host.triage?.context.hasEphemeralThread(routeKey)) return true
         return true
       },
+      ...(this.peerHops
+        ? {
+            getPeerCollabHopCount: (threadAnchor: string) =>
+              this.peerHops!.getHopCount(bot.id, msg.chatId, threadAnchor),
+          }
+        : {}),
     })
     return rawDecision.action !== 'ignore'
       ? {

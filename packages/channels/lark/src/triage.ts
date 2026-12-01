@@ -228,7 +228,7 @@ export interface TriagePromptInput {
   readonly botRoleName?: string
   readonly botRoleSummary?: string
   readonly chatName?: string
-  readonly trigger: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener'
+  readonly trigger: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener' | 'peer-collab'
   readonly listenerName?: string
   readonly listenerPrompt?: string
   readonly systemPromptTemplate?: string
@@ -395,6 +395,7 @@ export function shouldRunTriage(
 ): boolean {
   if (!routerConfig.enabled) return false
   if (decision.trigger === 'p2p') return false
+  if (decision.trigger === 'peer-collab') return true
   if (
     decision.trigger === 'mention' &&
     !options?.hasActiveWorker &&
@@ -441,7 +442,10 @@ export function shouldFastBypassTriage(
     if (
       msg.senderType &&
       bypass.senderTypes.includes(msg.senderType) &&
-      !(msg.senderType === 'bot' && decision?.trigger === 'active-thread')
+      !(
+        msg.senderType === 'bot' &&
+        (decision?.trigger === 'active-thread' || decision?.trigger === 'peer-collab')
+      )
     ) {
       return {
         bypass: true,
@@ -500,6 +504,7 @@ function clipReason(raw: string, maxChars: number): string {
 
 function triggerLabelOf(trigger: TriagePromptInput['trigger']): string {
   if (trigger === 'mention') return '显式 @ 智能体'
+  if (trigger === 'peer-collab') return '多智能体协作'
   if (trigger === 'listener') return '群主动监听'
   if (trigger === 'active-thread') return '活跃话题续聊'
   if (trigger === 'substitute') return '代答模式'
@@ -564,6 +569,14 @@ function triggerGuideOf(
     }
     return lines.join('\n')
   }
+  if (trigger === 'peer-collab') {
+    return [
+      '## 触发信号：多智能体协作交棒',
+      `- 消息来自协作同伴智能体并显式 @ 了本智能体${botLabel}：**禁止使用 \`quick_reply\`**，仅在 \`silent\` 与 \`handoff\` 之间二选一；`,
+      '- 若对方仅做纯客套致谢、简单确认（如“收到 / 同意 / 辛苦了”）且没有提出新的问题、分歧或待执行任务，直接选 `silent` 收口防空转；',
+      '- 若对方给出了需本智能体补充、反驳、评审、实现或收尾拍板的实质内容，选 `handoff` 移交主运行时。',
+    ].join('\n')
+  }
   if (trigger === 'substitute') {
     return [
       '## 触发信号：代答模式',
@@ -585,6 +598,9 @@ function activeSessionRuleOf(
       return '3. **当前话题已由主运行时接管且用户显式 @ 本智能体（`has_active_session=true`）**：禁止使用 `silent` 与 `quick_reply`，必须选择 `handoff`。'
     }
     return '3. **当前话题已由主运行时接管（`has_active_session=true`）**：禁止使用 `quick_reply`，只能在 `silent` 与 `handoff` 之间二选一，避免双人格分裂或越权回答。'
+  }
+  if (options?.trigger === 'peer-collab') {
+    return '3. **当前消息属于多智能体协作交棒（`trigger=peer-collab`）**：禁止使用 `quick_reply`，只能在 `silent`（纯客套确认收尾）与 `handoff`（移交主运行时实质推进）之间二选一。'
   }
   if (isUnmentionedPeerDirected(options?.trigger, options?.peerMentions)) {
     return `3. **当前消息仅 @ 了其他成员/智能体（${formatPeerMentionsLabel(options!.peerMentions!)}），未 @ 本智能体**：禁止使用 \`quick_reply\` 抢答，只能在 \`silent\` 与 \`handoff\` 之间二选一。`
@@ -858,6 +874,15 @@ function normalizeVerdictObject(
     // Invariant: once the main runtime owns the route, never allow quick_reply to split persona/context.
     if (hasActiveWorker) {
       return { action: 'handoff', reason: `${reason}（已有活跃会话，转交主运行时）` }
+    }
+    // Invariant: peer-collab messages must never be answered via stateless quick_reply;
+    // escalate to the main runtime instead.
+    if (options?.trigger === 'peer-collab') {
+      return {
+        action: 'handoff',
+        reason: `${reason}（多智能体协作禁止轻回复，转交主运行时）`,
+        ...(parsedTier ? { tier: parsedTier } : {}),
+      }
     }
     // Invariant: passive listener / active-thread messages mentioning other peers (without @Bot)
     // must never trigger a quick_reply hijack pretending to answer for the mentioned peer.

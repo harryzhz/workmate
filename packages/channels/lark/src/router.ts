@@ -4,6 +4,12 @@ import {
   stripBotMentions,
 } from './message-parser.js'
 import {
+  composePeerCollabTurnReminder,
+  evaluateBotDirectMention,
+  isCollabPeerSender,
+  resolvePeerCollabThreadAnchor,
+} from './peer-collab-guard.js'
+import {
   composeRecentContextImagesReminder,
   type AttachedRecentContextImageSummary,
 } from './recent-context-images.js'
@@ -269,7 +275,7 @@ export interface LarkConversationContextInput {
   readonly msg: InboundLarkMessage
   readonly chatName?: string
   readonly senderName?: string
-  readonly trigger?: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener'
+  readonly trigger?: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener' | 'peer-collab'
   readonly allowSilentEmptyReply?: boolean
   readonly replyMode?: GroupReplyMode
   readonly useCard?: boolean
@@ -380,6 +386,10 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
   } else if (input.trigger === 'active-thread') {
     bodyLines.push(
       `回复约束：当前为活跃话题内免 @ 续聊；仅当判断消息属于同事间旁白、仅 @ 其他成员或无需介入的确认收尾且准备立即结束本轮时，调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默（长任务中途或等待内置 \`schedule\` 定时器期间严禁调用 \`workmate silence\`，以免吞掉最终回复），切勿回复“不在职责范围内”等拒答语。`,
+    )
+  } else if (input.trigger === 'peer-collab') {
+    bodyLines.push(
+      `回复约束：当前消息来自协作同伴智能体；若仅是确认、致谢或结论已收口无需补充，请直接调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默，切勿礼貌性互回造成循环。`,
     )
   } else if (
     input.allowSilentEmptyReply === false &&
@@ -1072,6 +1082,45 @@ function routeDirectMention(
   const mentionedBot = Boolean(msg.botOpenId && mentionsOpenId(msg, msg.botOpenId))
   if (!mentionedBot) return undefined
 
+  if (msg.senderType === 'bot') {
+    const threadAnchor = resolvePeerCollabThreadAnchor(msg)
+    const hopCount = runtime.getPeerCollabHopCount?.(threadAnchor) ?? 0
+    const verdict = evaluateBotDirectMention({
+      ...(groupCtx.group ? { group: groupCtx.group } : {}),
+      msg,
+      hopCount,
+    })
+    if (verdict.kind === 'block') {
+      return { action: 'ignore', reason: verdict.reason }
+    }
+    if (verdict.kind === 'fallthrough_to_listener') {
+      return undefined
+    }
+    const clean = stripBotMentions(msg.text, msg.mentions, msg.botOpenId)
+    const resolvedRoute = resolveSessionRoute(
+      bot,
+      msg,
+      groupCtx.groupSessionMode,
+      groupCtx.effectiveGroupReplyMode,
+      runtime,
+    )
+    const userText = clean || (msg.imageKeys.length > 0 ? '[图片消息]' : '')
+    return buildAgentDecision(defaults, {
+      trigger: 'peer-collab',
+      routeKey: resolvedRoute.routeKey,
+      ...(resolvedRoute.ephemeralHandoffRouteKey
+        ? { ephemeralHandoffRouteKey: resolvedRoute.ephemeralHandoffRouteKey }
+        : {}),
+      sessionMode: groupCtx.groupSessionMode,
+      replyMode: groupCtx.effectiveGroupReplyMode,
+      allowSilentEmptyReply: false,
+      autoCloseAfterCompletion: groupCtx.groupSessionMode === 'per_message',
+      turnReminders: [composePeerCollabTurnReminder(verdict.meta)],
+      peerCollab: verdict.meta,
+      userText,
+    })
+  }
+
   const clean = stripBotMentions(msg.text, msg.mentions, msg.botOpenId)
   const resolvedRoute = resolveSessionRoute(
     bot,
@@ -1300,6 +1349,9 @@ function routePassiveListener(
 ): { readonly decision?: RoutingDecision; readonly ignoreReason?: string } {
   const listener = groupCtx.group?.listener
   if (!listener?.enabled) return {}
+  if (msg.senderType === 'bot' && isCollabPeerSender(groupCtx.group?.collab, msg.senderOpenId)) {
+    return { ignoreReason: 'listener_collab_peer_excluded' }
+  }
   const check = matchesListenerRule(listener, msg)
   if (!check.ok) {
     return { ignoreReason: check.reason ?? 'listener_filtered' }

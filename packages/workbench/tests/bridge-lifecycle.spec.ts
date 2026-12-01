@@ -1962,15 +1962,14 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
     expect(store.listBindings()).toHaveLength(0)
     expect(archivedSessionIds).toHaveLength(3)
 
-    // 3. Direct @bot returning `\u200b` falls back to explicit non-blank text (never sends a blank bubble)
-    //    Also verifies bot-originated messages skip human contact lookup (`resolveUserSummary`).
+    // 3. Unauthorized bot-to-bot direct @mention is blocked by default (and skips user lookup),
+    //    while human direct @bot returning `\u200b` falls back to explicit non-blank text.
     fakeTransport.resolveUserSummary.mockClear()
-    queuedBehavior.push({ reply: '\u200b' })
     await handleInbound('audit-bot', fakeTransport, {
       botId: 'audit-bot',
       larkAppId: 'cli_audit',
       botOpenId: 'ou_bot',
-      messageId: 'om_mention_zwsp',
+      messageId: 'om_mention_bot_blocked',
       chatId: 'oc_audit',
       chatType: 'group',
       msgType: 'text',
@@ -1983,6 +1982,25 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       createTimeMs: Date.now(),
     })
     expect(fakeTransport.resolveUserSummary).not.toHaveBeenCalled()
+    expect(sentReplies).toHaveLength(0)
+
+    queuedBehavior.push({ reply: '\u200b' })
+    await handleInbound('audit-bot', fakeTransport, {
+      botId: 'audit-bot',
+      larkAppId: 'cli_audit',
+      botOpenId: 'ou_bot',
+      messageId: 'om_mention_zwsp',
+      chatId: 'oc_audit',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_u1',
+      senderType: 'user',
+      text: '@_b hi',
+      rawContent: '{}',
+      mentions: [{ key: '@_b', openId: 'ou_bot', name: 'AuditBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
     expect(sentReplies).toHaveLength(1)
     expect(sentReplies[0]?.text).toBe('（已完成，无文本输出）')
 

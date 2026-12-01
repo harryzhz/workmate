@@ -1,6 +1,11 @@
 import { homedir } from 'node:os'
 import { basename, join, parse, resolve } from 'node:path'
 import { z } from 'zod'
+import {
+  DEFAULT_GROUP_COLLAB_CONFIG,
+  GroupCollabConfigSchema,
+  type PeerCollabTurnMeta,
+} from './peer-collab-types.js'
 import { DEFAULT_TRIAGE_SYSTEM_PROMPT, RECOMMENDED_TIER_ROUTING_TARGETS } from './triage.js'
 
 export function expandWorkingDir(rawDir: string): string {
@@ -906,6 +911,7 @@ export const LarkGroupConfigSchema = z.preprocess(
       excludeKeywords: [],
       debounceSeconds: 5,
     }),
+    collab: GroupCollabConfigSchema.default(DEFAULT_GROUP_COLLAB_CONFIG),
   }),
 )
 
@@ -1211,7 +1217,7 @@ export type RoutingDecision =
     }
   | {
       readonly action: 'agent'
-      readonly trigger: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener'
+      readonly trigger: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener' | 'peer-collab'
       readonly routeKey: string
       readonly ephemeralHandoffRouteKey?: string
       readonly workingDir: string
@@ -1241,6 +1247,7 @@ export type RoutingDecision =
       readonly promptText: string
       readonly listenerName?: string
       readonly listenerDebounceMs?: number
+      readonly peerCollab?: PeerCollabTurnMeta
     }
 
 export interface RoutingRuntimeContext {
@@ -1251,6 +1258,7 @@ export interface RoutingRuntimeContext {
   readonly hasEphemeralRouterThread?: (routeKey: string) => boolean
   readonly getRouteTrigger?: (routeKey: string) => string | undefined
   readonly hasRouteReplied?: (routeKey: string) => boolean
+  readonly getPeerCollabHopCount?: (threadAnchor: string) => number | undefined
 }
 
 export interface LarkBotStatus {
