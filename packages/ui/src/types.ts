@@ -260,6 +260,63 @@ export interface DreamSession {
   sessionUrl?: string
 }
 
+export interface SessionPreviewToolCall {
+  callId: string
+  name: string
+  arguments: string
+  result?: string
+  isError?: boolean
+  errorMessage?: string
+}
+
+export interface SessionPreviewUsage {
+  inputTokens: number
+  outputTokens: number
+  totalTokens?: number
+  cacheReadTokens?: number
+  reasoningTokens?: number
+}
+
+export interface SessionPreviewItem {
+  id: string
+  kind: 'user' | 'assistant' | 'tool' | 'status'
+  timeMs: number
+  turn?: number
+  step?: number
+  synthetic?: boolean
+  text?: string
+  reasoning?: string
+  model?: string
+  usage?: SessionPreviewUsage
+  interrupted?: boolean
+  tool?: SessionPreviewToolCall
+  statusTone?: 'info' | 'warning' | 'error'
+  statusLabel?: string
+}
+
+export interface SessionPreviewStats {
+  turns: number
+  toolCalls: number
+  toolErrors: number
+  totalTokens: number
+  durationMs?: number
+}
+
+export interface SessionPreviewPayload {
+  sessionId: string
+  found: boolean
+  live: boolean
+  title?: string
+  createdAtMs?: number
+  cwd?: string
+  agentPreset?: string
+  model?: string
+  totalEvents: number
+  truncated: boolean
+  stats: SessionPreviewStats
+  items: SessionPreviewItem[]
+}
+
 export interface TriageSession {
   sessionId: string
   botId: string

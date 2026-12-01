@@ -43,6 +43,32 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
             },
           }
         }
+        if (req.path === '/dream-sessions' && req.method === 'GET') {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              dreamSessions: [{ sessionId: 'sess-dream-1', botId: 'atlas', status: 'succeeded' }],
+            },
+          }
+        }
+        if (req.path === '/sessions/sess-dream-1/preview' && req.method === 'GET') {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              preview: {
+                sessionId: 'sess-dream-1',
+                found: true,
+                live: false,
+                totalEvents: 2,
+                truncated: false,
+                stats: { turns: 1, toolCalls: 0, toolErrors: 0, totalTokens: 0 },
+                items: [],
+              },
+            },
+          }
+        }
         if (req.path === '/dream-sessions/sess-dream-1' && req.method === 'DELETE') {
           return { ok: true, value: { ok: true } }
         }
@@ -86,6 +112,14 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
     expect(overview.dreamSessions).toHaveLength(1)
     expect(overview.dreamSessions[0]?.sessionId).toBe('sess-dream-1')
 
+    const dreamList = await bridgeApi.dreamSessions()
+    expect(dreamList).toHaveLength(1)
+    expect(dreamList[0]?.sessionId).toBe('sess-dream-1')
+
+    const preview = await bridgeApi.sessionPreview('sess-dream-1')
+    expect(preview.found).toBe(true)
+    expect(preview.sessionId).toBe('sess-dream-1')
+
     await bridgeApi.deleteDreamSession('sess-dream-1')
 
     const approvals = await bridgeApi.approvals()
@@ -121,6 +155,8 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
         },
       },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/bindings' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/dream-sessions' } },
+      { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/sessions/sess-dream-1/preview' } },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/dream-sessions/sess-dream-1' } },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'GET', path: '/approvals' } },
       {

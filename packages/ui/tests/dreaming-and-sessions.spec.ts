@@ -23,7 +23,7 @@ import { newBotConfig } from '../src/components/BotConfigDialog.js'
 import { buildDreamStatusPresentation, cleanSummaryDetail } from '../src/components/ExperimentalSection.js'
 import { formatDuration } from '../src/state.js'
 import { mergeSessionRows } from '../src/views/SessionsView.js'
-import type { DreamRunState, DreamSession, SessionBinding, TriageSession } from '../src/types.js'
+import type { DreamRunState, SessionBinding, TriageSession } from '../src/types.js'
 
 describe('Dreaming status presentation & unified SessionsView merging', () => {
   it('splits legacy and structured Dreaming summaries into a clear header and note', () => {
@@ -132,7 +132,7 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
     expect(formatDuration(4500)).toBe('4.5s')
   })
 
-  it('merges chat bindings and Dreaming sessions in reverse chronological order and respects filters', () => {
+  it('merges chat bindings and triage sessions in reverse chronological order and respects filters', () => {
     const bindings: SessionBinding[] = [
       {
         routeKey: 'bot-1:oc_team',
@@ -146,36 +146,6 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
         workingDir: '/Users/demo/project',
         trigger: 'mention',
         lastActivityMs: 2000,
-      },
-    ]
-    const dreams: DreamSession[] = [
-      {
-        sessionId: 'sess-dream-new',
-        botId: 'bot-1',
-        botName: '研发助手',
-        workspaceName: 'demo',
-        workingDir: '/Users/demo/project',
-        agentPreset: 'standard',
-        status: 'succeeded',
-        dateKey: '2026-11-23',
-        processedCount: 4,
-        summary: '更新 2 条约定',
-        createdAtMs: 3000,
-        lastActivityMs: 3500,
-      },
-      {
-        sessionId: 'sess-dream-old',
-        botId: 'bot-1',
-        botName: '研发助手',
-        workspaceName: 'demo',
-        workingDir: '/Users/demo/project',
-        agentPreset: 'standard',
-        status: 'failed',
-        dateKey: '2026-11-22',
-        processedCount: 2,
-        summary: '超时',
-        createdAtMs: 1000,
-        lastActivityMs: 1500,
       },
     ]
 
@@ -201,24 +171,16 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
     ]
 
     const rowId = (r: ReturnType<typeof mergeSessionRows>[number]) =>
-      r.kind === 'chat' ? r.binding.sessionId : r.kind === 'triage' ? r.triage.sessionId : r.dream.sessionId
+      r.kind === 'chat' ? r.binding.sessionId : r.triage.sessionId
 
-    const all = mergeSessionRows(bindings, dreams, 'all', triages)
-    expect(all.map(rowId)).toEqual([
-      'sess-dream-new',
-      'sess-triage-1',
-      'sess-chat-1',
-      'sess-dream-old',
-    ])
+    const all = mergeSessionRows(bindings, 'all', triages)
+    expect(all.map(rowId)).toEqual(['sess-triage-1', 'sess-chat-1'])
 
-    const chatOnly = mergeSessionRows(bindings, dreams, 'chat', triages)
+    const chatOnly = mergeSessionRows(bindings, 'chat', triages)
     expect(chatOnly.map(rowId)).toEqual(['sess-chat-1'])
 
-    const triageOnly = mergeSessionRows(bindings, dreams, 'triage', triages)
+    const triageOnly = mergeSessionRows(bindings, 'triage', triages)
     expect(triageOnly.map(rowId)).toEqual(['sess-triage-1'])
-
-    const dreamOnly = mergeSessionRows(bindings, dreams, 'dreaming', triages)
-    expect(dreamOnly.map(rowId)).toEqual(['sess-dream-new', 'sess-dream-old'])
   })
 
   it('initializes newBotConfig with Citlalin-aligned defaults across conversation, triage, tier routing, dreaming & proactive', () => {

@@ -293,17 +293,18 @@ flowchart TD
 
 遵守 [docs/guidelines/ui.md](../guidelines/ui.md) 的统一双层工具栏、单控件右对齐与防双层遮罩规范：
 
-- **插件主页 → 记忆库标签页**（[MemoryView.tsx](../../packages/ui/src/views/MemoryView.tsx) 与 [MemoryGraphView.tsx](../../packages/ui/src/views/MemoryGraphView.tsx)，位于「会话」左侧，复用统一自适应 `.fb-container` 并在顶部提供 **`关系图谱`（默认） / `列表阅读`** 零位移分段切换）：
+- **插件主页 → 记忆库标签页**（[MemoryView.tsx](../../packages/ui/src/views/MemoryView.tsx)、[MemoryGraphView.tsx](../../packages/ui/src/views/MemoryGraphView.tsx) 与 [MemoryDreamingView.tsx](../../packages/ui/src/views/MemoryDreamingView.tsx)，复用统一自适应 `.fb-container` 并在顶部提供 **`关系图谱`（默认） / `列表阅读` / `Dreaming`** 零位移分段切换）：
   - **关系图谱模式（默认，Obsidian 风格交互图谱）**：
     - 在纯净画布上基于双时态 `supersededBy` 演进箭头、`#tag` 共享标签枢纽节点与本地中英文 TF-IDF 语义共词自动构建记忆关联网络，全程实时解析 `--dsw-*` 语义色令牌（零硬编码色值，亮/暗双模式等质）；
     - 支持弹性力导向拖拽、滚轮缩放、悬停/选中一阶枢纽与二阶关联记忆平滑聚焦、缩放文字淡出阈值、右上角可折叠设置面板（`筛选 / 分组 / 显示 / 力场`）、时间演进生长回放（`▶`），点击节点右侧滑出与列表阅读共享的精读抽屉（含关联记忆跳链与一键「列表打开」）。
   - **列表阅读模式（可一键切换）**：
     - **左栏目录树**：顶部提供智能体切换器与 **`全部有效`** / **`核心置顶`** / **`历史演进`** 视图入口；下方依次展示 **`分类`**（`纠偏与规范 / 用户偏好 / 项目决策 / 外部参考` 四类语义圆点计数）、**`层级`**（`全局记忆` 置顶，下方为可折叠的 `工作区` 与 `群聊` 树状分支）及 **`常用标签`** 快捷筛选。
     - **中栏摘要列表**：展示当前选中目录标题与计数、排序切换（`按优先级 / 按最近核验 / 按召回次数`）、历史状态子筛选（`全部 / 已纠偏 / 已归档`）、实时检索框，以及支持键盘上下方向键浏览的两行标题列表流。
-    - **右栏精读纸面**：无外框精读文档面，支持 Markdown 段落/列表/行内代码安全渲染、一键置顶/编辑/纠偏替代/恢复有效/归档/永久删除（接入 `<ConfirmDialog>` 二次确认）、标签反筛、双时态前驱与替代链双向跳转、来源会话跳转、只读 `MEMORY.md` 路径复制及「图谱定位」一键切回图谱聚焦。
+    - **右栏精读纸面**：无外框精读文档面，支持 Markdown 段落/列表/行内代码安全渲染、一键置顶/编辑/纠偏替代/恢复有效/归档/永久删除（接入 `<ConfirmDialog>` 二次确认）、标签反筛、双时态前驱与替代链双向跳转、来源会话侧边抽屉预览、只读 `MEMORY.md` 路径复制及「图谱定位」一键切回图谱聚焦。
+  - **Dreaming 记录模式（多阶段按日期分组 + 侧边抽屉预览）**：
+    - 左栏提供 **`数字伙伴`**（与记忆库智能体作用域联动）与 **`按日期`** 快捷索引；主区按日期倒序将每个智能体的多阶段 Dreaming 会话（阶段一增量提炼各批次 / 阶段二深度睡眠 / 阶段三前瞻盘点，兼容历史单会话记录）聚合展示并标明真实记忆与主动工作产出；
+    - 点击任意阶段会话原位滑出右侧 **`SessionPreviewDrawer`**（经 Owner 独占的 `GET /api/workmate/sessions/:sessionId/preview` 读取活会话或冷会话事件），内置同次整理多阶段切换条、长指令/执行过程折叠与原生 Markdown 结论渲染，无需跳转会话页即可完整审阅（并保留可选「会话页打开」入口）。
 - **新增 / 编辑 / 纠偏替代弹窗**（[MemoryEditDialog.tsx](../../packages/ui/src/components/MemoryEditDialog.tsx)）：
   - 支持新增、编辑与原子双时态纠偏替代（`POST /memory/:id/supersede`）；作用域选 `指定群聊` 时直接从已同步群聊列表选取（并兼容手动 `chat_id`），选 `指定工作区` 时复用 `<DirectoryField>` 目录选择器，标题与正文提供实时字数统计。
 - **智能体配置 → 实验性 → Dreaming 与长期记忆**（[ExperimentalSection.tsx](../../packages/ui/src/components/ExperimentalSection.tsx)）：
   - 聚焦 Dreaming 离线整理策略配置（定时、触发阈值、提炼范围、清理纠偏开关）与 **`立即整理`** 触发，最近一次整理记录附带状态点、记账摘要与同行无边框轻链接 **`查看会话 ›`**。
-- **会话 → Dreaming 列表**（[SessionsView.tsx](../../packages/ui/src/views/SessionsView.tsx)）：
-  - 依据 `LarkDreamSession.memoryStats` 与 `outcome` 直接渲染绿色 **`新增 X · 纠偏 Y`** 或中性 **`无新增记忆`** 标签，打开会话前即可一目了然看到真实产出。
