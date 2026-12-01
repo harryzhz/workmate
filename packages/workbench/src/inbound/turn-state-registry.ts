@@ -64,7 +64,7 @@ export function disabledCancelSummary(scope: DisableCancelScope, suffix: string)
 export function canSilenceTurnByControl(
   turn: Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger'>,
 ): boolean {
-  return turn.allowSilentEmptyReply || turn.trigger === 'active-thread'
+  return turn.allowSilentEmptyReply || turn.trigger === 'active-thread' || turn.trigger === 'peer-collab'
 }
 
 export function canSilenceTurnBatch(
@@ -133,6 +133,7 @@ export interface ExecutingTurnContext {
   readonly chatType: 'p2p' | 'group'
   readonly chatName?: string
   readonly senderOpenId?: string
+  readonly senderType?: 'user' | 'bot'
   readonly senderName?: string
   readonly workingDir?: string
   routeKey: string
@@ -173,6 +174,7 @@ export function buildExecutingTurnContext(
     chatType,
     ...(chatName ? { chatName } : {}),
     ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+    senderType: msg.senderType,
     ...(senderName ? { senderName } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
     routeKey: decision.routeKey,

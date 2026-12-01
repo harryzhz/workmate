@@ -1,0 +1,55 @@
+import { z } from 'zod'
+
+export const DEFAULT_COLLAB_MAX_HOPS = 4
+export const MIN_COLLAB_MAX_HOPS = 1
+export const MAX_COLLAB_MAX_HOPS = 10
+export const DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC = 8
+export const MIN_COLLAB_MULTI_MENTION_WAIT_SEC = 3
+export const MAX_COLLAB_MULTI_MENTION_WAIT_SEC = 20
+
+export const CollabPeerEntrySchema = z.object({
+  openId: z.string().trim().min(1),
+  larkAppId: z.string().trim().default(''),
+  localBotId: z.string().trim().default(''),
+  name: z.string().trim().default(''),
+  roleSummary: z.string().trim().default(''),
+  allowHandoff: z.boolean().default(true),
+  allowAsk: z.boolean().default(true),
+})
+
+export const GroupCollabConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  peers: z.array(CollabPeerEntrySchema).default([]),
+  coordinatorOpenId: z.string().trim().default(''),
+  maxHops: z
+    .number()
+    .int()
+    .min(MIN_COLLAB_MAX_HOPS)
+    .max(MAX_COLLAB_MAX_HOPS)
+    .default(DEFAULT_COLLAB_MAX_HOPS),
+  multiMentionWaitSec: z
+    .number()
+    .int()
+    .min(MIN_COLLAB_MULTI_MENTION_WAIT_SEC)
+    .max(MAX_COLLAB_MULTI_MENTION_WAIT_SEC)
+    .default(DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC),
+})
+
+export type CollabPeerEntry = z.output<typeof CollabPeerEntrySchema>
+export type GroupCollabConfig = z.output<typeof GroupCollabConfigSchema>
+
+export const DEFAULT_GROUP_COLLAB_CONFIG: GroupCollabConfig = {
+  enabled: false,
+  peers: [],
+  coordinatorOpenId: '',
+  maxHops: DEFAULT_COLLAB_MAX_HOPS,
+  multiMentionWaitSec: DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC,
+}
+
+export interface PeerCollabTurnMeta {
+  readonly peerOpenId?: string
+  readonly peerName?: string
+  readonly hopCount: number
+  readonly maxHops: number
+  readonly finalRound: boolean
+}

@@ -109,7 +109,7 @@ flowchart TD
     GRPGATE -- "否" --> DROP1["忽略 (group_disabled)"]
 
     GRPGATE -- "是" --> B2{"分支 2: 是否直接 @Bot?"}
-    B2 -- "是" --> B2OUT["解析斜杠命令 -> command\n其余 -> trigger=mention\n按 groupSessionMode 生成 routeKey\n话题内锁定 replyMode=new-topic"]
+    B2 -- "是" --> B2OUT["人类: 斜杠命令 -> command / 其余 -> trigger=mention\n其他 Bot: 默认拦 bot_mention_blocked（已配 bot 监听可透传）\n群开 collab 且在白名单且未超 maxHops -> trigger=peer-collab"]
 
     B2 -- "否" --> B3{"分支 3: 活跃话题免@续聊?\n有 rootId 或 threadId\n且 bindings/aliases 命中\n且 allowThreadFollowup 为真"}
     B3 -- "是" --> B3OUT["解析斜杠命令 -> command\n其余 -> trigger=active-thread\n强制 sessionMode=thread 复用原会话"]
@@ -128,7 +128,7 @@ flowchart TD
 
 | 原绑定 `trigger` | `allowThreadFollowup` 放行条件 | 续聊是否允许空输出静默 |
 |---|---|---|
-| `mention` / `schedule` / `reminder` | `mentionTriggerMode === 'mention_and_active_thread'` | 续聊轮次允许静默（`workmate silence` / `<no_reply/>`）；显式 `@Bot` 仍禁静默 |
+| `mention` / `schedule` / `reminder` / `peer-collab` | `mentionTriggerMode === 'mention_and_active_thread'`（仅限人类发言；协作同伴间交互走显式 `peer-collab`） | 续聊与 `peer-collab` 轮次均允许静默（`workmate silence` / `<no_reply/>`）；显式人类 `@Bot` 仍禁静默 |
 | `substitute` | `bot.substituteMode.activeThreadFollowup === true` 且通过来源群、来源发言人与排除关键词过滤（不重复校验包含关键词） | 续聊轮次允许静默（`workmate silence` / `<no_reply/>`）；显式代答首轮仍禁静默 |
 | `listener` | **`binding.hasReplied !== false`**（持久化跨重启保留）且 `mentionTriggerMode === 'mention_and_active_thread'` | 是（继承 `listener.allowSilentEmptyReply`） |
 

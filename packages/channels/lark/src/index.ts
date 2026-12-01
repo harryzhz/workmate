@@ -141,6 +141,31 @@ export {
   type SelectRecentContextImagesInput,
 } from './recent-context-images.js'
 export {
+  DEFAULT_COLLAB_MAX_HOPS,
+  DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC,
+  DEFAULT_GROUP_COLLAB_CONFIG,
+  MAX_COLLAB_MAX_HOPS,
+  MAX_COLLAB_MULTI_MENTION_WAIT_SEC,
+  MIN_COLLAB_MAX_HOPS,
+  MIN_COLLAB_MULTI_MENTION_WAIT_SEC,
+  CollabPeerEntrySchema,
+  GroupCollabConfigSchema,
+  type CollabPeerEntry,
+  type GroupCollabConfig,
+  type PeerCollabTurnMeta,
+} from './peer-collab-types.js'
+export {
+  composePeerCollabTurnReminder,
+  evaluateBotDirectMention,
+  findAllowedCollabHandoffPeer,
+  findCollabPeer,
+  isCollabPeerSender,
+  resolvePeerCollabThreadAnchor,
+  type BotDirectMentionVerdict,
+  type BotMentionGuardGroupLike,
+  type BotMentionGuardMessageLike,
+} from './peer-collab-guard.js'
+export {
   buildRouteKey,
   composeLarkContextReminder,
   composeRoleReminder,

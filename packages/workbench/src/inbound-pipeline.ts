@@ -2,6 +2,7 @@ import {
   MessageDeduplicator,
   normalizeReplyText,
   resolveEffectiveRouterConfig,
+  resolvePeerCollabThreadAnchor,
   sanitizeHistoryImageKeys,
   shouldRunTriage,
   type InboundLarkMessage,
@@ -47,6 +48,7 @@ import {
   type DebouncedListenerEntry,
 } from './listener-debounce.js'
 import { InboundMediaCache } from './media-intake.js'
+import { PeerHopTracker } from './peer/hop-tracker.js'
 import {
   buildRuntimeConcurrencyKey,
   type ConcurrencyLease,
@@ -70,6 +72,7 @@ export type { ActiveTurnRecord, ExecutingTurnContext, InboundPipelineHost }
  */
 export class InboundPipeline {
   private readonly dedup = new MessageDeduplicator()
+  private readonly peerHops = new PeerHopTracker()
   private readonly listenerDebounce: ListenerDebounceBuffer<DebouncedInboundItem>
   private readonly registry: TurnStateRegistry
   private readonly hydrator: InboundPayloadHydrator
@@ -82,7 +85,13 @@ export class InboundPipeline {
     this.registry = new TurnStateRegistry(host)
     this.hydrator = new InboundPayloadHydrator(host)
     this.delivery = new TurnReplyDelivery(host, this.registry, this.hydrator)
-    this.routing = new TurnRoutingCoordinator(host, this.registry, this.hydrator, this.delivery)
+    this.routing = new TurnRoutingCoordinator(
+      host,
+      this.registry,
+      this.hydrator,
+      this.delivery,
+      this.peerHops,
+    )
     this.recovery = new TurnRecoveryCoordinator(
       host,
       this.registry,
@@ -187,6 +196,10 @@ export class InboundPipeline {
     }
     const traceId = createTraceId()
 
+    if (msg.chatType === 'group' && msg.senderType === 'user') {
+      this.peerHops.recordHumanMessage(bot.id, msg.chatId, msg)
+    }
+
     const groupConfig =
       msg.chatType === 'group' ? this.host.store.getGroup(bot.id, msg.chatId) : undefined
     const knownChatName =
@@ -278,6 +291,9 @@ export class InboundPipeline {
     }
 
     this.host.store.rememberSeenMessage?.(dedupKey)
+    if (decision.trigger === 'peer-collab') {
+      this.peerHops.recordPeerHop(bot.id, msg.chatId, resolvePeerCollabThreadAnchor(msg))
+    }
     const effectiveDebounceMs = this.resolveEffectiveListenerDebounceMs(decision)
     if (decision.trigger === 'listener' && !msg.threadId && effectiveDebounceMs > 0) {
       const bucketKey = `${bot.id}:${msg.chatId}:${msg.senderType}:listener`
