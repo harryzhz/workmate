@@ -20,6 +20,11 @@ import type {
   ScheduleTimingInput,
   ScheduleView,
 } from '../types.js'
+import {
+  formatScheduleOriginHintLabel,
+  formatScheduleTargetChipLabel,
+  resolveScheduleTargetDisplay,
+} from './automation-target-format.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import { ChipToggles, GroupTitle, SelectMenu, SettingRow } from './fields.js'
@@ -210,34 +215,58 @@ export function ScheduleEditorDialog({
     return list
   }, [editSchedule?.target?.kind])
 
-  const groupChoices = useMemo<Choice<string>[]>(() => {
+  const { groupChoices, targetMetaByToken } = useMemo(() => {
     const multiBot = bots.length > 1
+    const botNameById = new Map(bots.map((b) => [b.id, b.name]))
     const known = new Map<string, Choice<string>>()
+    const meta = new Map<string, ScheduleTarget>()
     for (const g of groups) {
-      const val = encodeTarget({ botId: g.botId, chatId: g.chatId })
+      const target: ScheduleTarget = {
+        botId: g.botId,
+        chatId: g.chatId,
+        chatType: 'group',
+        ...(g.chatName ? { chatName: g.chatName } : {}),
+      }
+      const val = encodeTarget(target)
+      meta.set(val, target)
       known.set(val, { value: val, label: multiBot ? `${g.chatName}（${g.botName}）` : g.chatName })
     }
     if (editSchedule?.inferredOrigin) {
-      const val = encodeTarget({
-        botId: editSchedule.inferredOrigin.botId,
-        chatId: editSchedule.inferredOrigin.chatId,
-      })
+      const origin = editSchedule.inferredOrigin
+      const target: ScheduleTarget = {
+        botId: origin.botId,
+        chatId: origin.chatId,
+        ...(origin.chatType ? { chatType: origin.chatType } : {}),
+        ...(origin.chatName ? { chatName: origin.chatName } : {}),
+        ...(origin.userOpenId ? { userOpenId: origin.userOpenId } : {}),
+        ...(origin.userName ? { userName: origin.userName } : {}),
+      }
+      const val = encodeTarget(target)
+      if (!meta.has(val)) meta.set(val, target)
       if (!known.has(val)) {
+        const display = resolveScheduleTargetDisplay(target, groups, origin)
         known.set(val, {
           value: val,
-          label: multiBot
-            ? `${editSchedule.inferredOrigin.chatName}（${editSchedule.inferredOrigin.botName}）`
-            : editSchedule.inferredOrigin.chatName,
+          label: formatScheduleTargetChipLabel(
+            display,
+            origin.botName || botNameById.get(origin.botId),
+            multiBot,
+          ),
         })
       }
     }
-    for (const t of bindingDraft.targets) {
+    for (const t of [...(editSchedule?.binding.targets ?? []), ...bindingDraft.targets]) {
       const val = encodeTarget(t)
+      if (!meta.has(val)) meta.set(val, t)
       if (!known.has(val)) {
-        known.set(val, { value: val, label: t.chatId })
+        const display = resolveScheduleTargetDisplay(t, groups, editSchedule?.inferredOrigin)
+        known.set(val, {
+          value: val,
+          label: formatScheduleTargetChipLabel(display, botNameById.get(t.botId), multiBot),
+        })
       }
     }
-    return [...known.values()]
+    return { groupChoices: [...known.values()], targetMetaByToken: meta }
   }, [groups, bots, editSchedule, bindingDraft.targets])
 
   const sections = useMemo<readonly ConfigSection<ScheduleDialogSection>[]>(() => {
@@ -274,7 +303,7 @@ export function ScheduleEditorDialog({
     }
     if (bindingDraft.enabled && bindingDraft.targets.length === 0 && !originHint) {
       setSection('notify')
-      setError('请至少选择一个通知群聊，或关闭飞书通知')
+      setError('请至少选择一个通知对象，或关闭飞书通知')
       return
     }
 
@@ -533,7 +562,7 @@ export function ScheduleEditorDialog({
 
       {section === 'notify' && (
         <>
-          <SettingRow title="启用飞书通知" desc="任务执行完成后将结果自动推送到指定飞书群聊">
+          <SettingRow title="启用飞书通知" desc="任务执行完成后将结果自动推送到指定飞书群聊或私聊">
             <Switch
               label="启用飞书通知"
               checked={bindingDraft.enabled}
@@ -544,12 +573,16 @@ export function ScheduleEditorDialog({
           {bindingDraft.enabled && (
             <>
               <SettingRow
-                title="通知群聊"
-                desc={originHint ? `未勾选时默认回传至「${originHint.chatName}」` : undefined}
+                title="通知对象"
+                desc={
+                  originHint
+                    ? `未勾选时默认回传至「${formatScheduleOriginHintLabel(originHint, groups)}」`
+                    : undefined
+                }
                 stack
               >
                 {groupChoices.length === 0 ? (
-                  <div className="fb-row-desc">暂无可选协作群，请先在「控制台 → 协作空间」同步群聊</div>
+                  <div className="fb-row-desc">暂无可选通知对象，请先在「控制台 → 协作空间」同步群聊</div>
                 ) : (
                   <ChipToggles
                     values={selectedTokens}
@@ -557,7 +590,9 @@ export function ScheduleEditorDialog({
                     onChange={(next) =>
                       setBindingDraft((prev) => ({
                         ...prev,
-                        targets: next.map(decodeTarget).filter((v): v is ScheduleTarget => Boolean(v)),
+                        targets: next
+                          .map((token) => targetMetaByToken.get(token) ?? decodeTarget(token))
+                          .filter((v): v is ScheduleTarget => Boolean(v)),
                       }))
                     }
                   />
@@ -606,7 +641,7 @@ export function ScheduleEditorDialog({
           )}
 
           {isEdit && editSchedule?.configured && onResetBinding && (
-            <SettingRow title="重置通知设置" desc="清除手动绑定的群聊与推送策略，恢复默认">
+            <SettingRow title="重置通知设置" desc="清除手动绑定的通知对象与推送策略，恢复默认">
               <Button
                 size="sm"
                 variant="outline"

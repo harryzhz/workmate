@@ -4,6 +4,7 @@ import {
 } from '../bridge-manager.js'
 import type { CreateReminderInput, UpdateReminderInput } from '../reminder-service.js'
 import type { ScheduleCreateInputLike } from '../schedule-notifier.js'
+import { normalizeScheduleTarget } from '../storage/config-repo.js'
 import type {
   LarkScheduleDeliveryMode,
   LarkScheduleNotifyOn,
@@ -52,16 +53,8 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
       const rawBinding = body.binding && typeof body.binding === 'object' ? body.binding : undefined
       const targets: LarkScheduleTarget[] = Array.isArray(rawBinding?.targets)
         ? rawBinding.targets
-            .filter(
-              (item): item is { botId: string; chatId: string } =>
-                Boolean(item) &&
-                typeof item === 'object' &&
-                typeof (item as { botId?: unknown }).botId === 'string' &&
-                typeof (item as { chatId?: unknown }).chatId === 'string' &&
-                Boolean((item as { botId: string }).botId.trim()) &&
-                Boolean((item as { chatId: string }).chatId.trim()),
-            )
-            .map((item) => ({ botId: item.botId.trim(), chatId: item.chatId.trim() }))
+            .map((item) => normalizeScheduleTarget(item))
+            .filter((item): item is LarkScheduleTarget => Boolean(item))
         : []
       const bindingEnabled = rawBinding?.enabled === true
       const created = await manager.schedules.createAndBind({

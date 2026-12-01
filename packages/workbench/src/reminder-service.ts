@@ -104,6 +104,8 @@ export interface ReminderServiceHost {
         readonly chatType: 'p2p' | 'group'
         readonly chatId: string
         readonly chatName?: string
+        readonly senderOpenId?: string
+        readonly senderName?: string
         readonly routeKey: string
         readonly replyToMessageId?: string
       }
@@ -1309,8 +1311,16 @@ export class ProactiveReminderService {
           ...(executingTurn.replyToMessageId
             ? { replyToMessageId: executingTurn.replyToMessageId }
             : {}),
-          ...(binding?.userOpenId ? { userOpenId: binding.userOpenId } : {}),
-          ...(binding?.userName ? { userName: binding.userName } : {}),
+          ...(binding?.userOpenId
+            ? { userOpenId: binding.userOpenId }
+            : isP2p && executingTurn.senderOpenId
+              ? { userOpenId: executingTurn.senderOpenId }
+              : {}),
+          ...(binding?.userName
+            ? { userName: binding.userName }
+            : isP2p && executingTurn.senderName
+              ? { userName: executingTurn.senderName }
+              : {}),
           workspaceName: binding?.workspaceName ?? '',
           routeKey: executingTurn.routeKey,
           trigger: binding?.trigger ?? 'mention',
@@ -1387,7 +1397,9 @@ export class ProactiveReminderService {
       const userName =
         input.userName?.trim() ||
         (sameP2pSession ? sessionOrigin?.userName : undefined) ||
-        p2pBinding?.userName
+        p2pBinding?.userName ||
+        this.host.store.resolveSenderName?.(bot.id, userOpenId) ||
+        (await this.host.resolveMemberName?.(bot.id, p2pChatId ?? '', userOpenId).catch(() => undefined))
       return {
         botId: bot.id,
         botName: bot.name,

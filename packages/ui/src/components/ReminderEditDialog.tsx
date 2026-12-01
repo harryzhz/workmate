@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Button, IconCloseOutlineRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReminderItem } from '../types.js'
+import { formatReminderOriginLabel } from './automation-target-format.js'
 import { SettingRow, TextArea, TextField } from './fields.js'
 
 function toLocalDateTimeInput(iso: string): string {
@@ -40,12 +41,7 @@ export function ReminderEditDialog({
 
   if (!target) return null
 
-  const originLabel =
-    target.origin.chatType === 'p2p'
-      ? `私聊 · ${target.origin.userName || target.origin.userOpenId || '用户'}`
-      : target.origin.deliveryMode === 'thread'
-        ? `群话题 · ${target.origin.chatName || target.origin.chatId || '飞书群'}`
-        : `群聊 · ${target.origin.chatName || target.origin.chatId || '飞书群'}`
+  const originLabel = formatReminderOriginLabel(target.origin)
 
   const ownerLabel =
     target.mentions.length > 0

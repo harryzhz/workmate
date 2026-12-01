@@ -773,8 +773,11 @@ export interface SessionBinding {
   routeKey: string
   botId: string
   botName?: string
+  chatType?: 'group' | 'p2p'
   chatId: string
   chatName?: string
+  userOpenId?: string
+  userName?: string
   workspaceName: string
   sessionId: string
   agentPreset: string
@@ -1099,6 +1102,10 @@ export interface ModelGroup {
 export interface ScheduleTarget {
   botId: string
   chatId: string
+  chatType?: 'group' | 'p2p'
+  chatName?: string
+  userOpenId?: string
+  userName?: string
 }
 
 export type ScheduleDeliveryMode = 'chat' | 'thread'
@@ -1117,8 +1124,11 @@ export interface ScheduleBinding {
 export interface ScheduleOriginHint {
   botId: string
   botName: string
+  chatType?: 'group' | 'p2p'
   chatId: string
   chatName: string
+  userOpenId?: string
+  userName?: string
   replyToMessageId?: string
 }
 

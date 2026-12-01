@@ -353,6 +353,10 @@ export interface LarkGroupView {
 export interface LarkScheduleTarget {
   readonly botId: string
   readonly chatId: string
+  readonly chatType?: 'group' | 'p2p'
+  readonly chatName?: string
+  readonly userOpenId?: string
+  readonly userName?: string
 }
 
 export type LarkScheduleDeliveryMode = 'chat' | 'thread'
@@ -371,8 +375,11 @@ export interface LarkScheduleBinding {
 export interface LarkScheduleOriginHint {
   readonly botId: string
   readonly botName: string
+  readonly chatType?: 'group' | 'p2p'
   readonly chatId: string
   readonly chatName: string
+  readonly userOpenId?: string
+  readonly userName?: string
   readonly replyToMessageId?: string
 }
 

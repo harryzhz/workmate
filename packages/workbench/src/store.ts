@@ -17,6 +17,11 @@ import type {
   TelemetrySilenceSource,
   TelemetryUsageEventInput,
 } from './observability-types.js'
+import {
+  ChatTargetResolver,
+  type ChatTargetHints,
+  type ResolvedChatTarget,
+} from './storage/chat-target-resolver.js'
 import { CockpitProjector } from './storage/cockpit-projector.js'
 import { ConfigRepo } from './storage/config-repo.js'
 import {
@@ -72,6 +77,7 @@ export class LarkBridgeStore {
   readonly memoryRepo: MemoryRepo
   readonly telemetryRepo: TelemetryRepo
   readonly observabilityRepo: ObservabilityRepo
+  readonly targetResolver: ChatTargetResolver
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
 
@@ -89,11 +95,13 @@ export class LarkBridgeStore {
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
     this.observabilityRepo = new ObservabilityRepo(this.db, this.configRepo)
+    this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
     this.projector = new CockpitProjector(
       this.configRepo,
       this.runtimeRepo,
       this.telemetryRepo,
       this.observabilityRepo,
+      this.targetResolver,
     )
     if (!this.db.getMeta('observability_v7_installed_at_ms')) {
       this.db.setMeta('observability_v7_installed_at_ms', String(Date.now()))
@@ -242,6 +250,18 @@ export class LarkBridgeStore {
 
   resolveChatName(botId: string, chatId: string): string | undefined {
     return this.configRepo.resolveChatName(botId, chatId)
+  }
+
+  resolveChatTarget(
+    botId: string,
+    chatId: string,
+    hints?: ChatTargetHints,
+  ): ResolvedChatTarget {
+    return this.targetResolver.resolveChatTarget(botId, chatId, hints)
+  }
+
+  resolveSenderName(botId: string, senderId: string): string | undefined {
+    return this.targetResolver.resolveSenderName(botId, senderId)
   }
 
   listScheduleBindings(): LarkScheduleBinding[] {
@@ -399,7 +419,9 @@ export class LarkBridgeStore {
   }
 
   listReminders(filter: 'active' | 'archived' | 'all' = 'all'): LarkReminderItem[] {
-    return this.runtimeRepo.listReminders(filter)
+    return this.runtimeRepo
+      .listReminders(filter)
+      .map((item) => this.targetResolver.enrichReminderOrigin(item))
   }
 
   getReminder(id: string): LarkReminderItem | undefined {

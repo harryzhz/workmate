@@ -407,8 +407,10 @@ export interface ScheduleTargetContextItem {
   readonly botName: string
   readonly larkAppId: string
   readonly botOpenId?: string
+  readonly chatType?: 'group' | 'p2p'
   readonly chatId: string
   readonly chatName: string
+  readonly userName?: string
   readonly replyToMessageId?: string
 }
 
@@ -462,8 +464,14 @@ export function composeScheduleContextReminder(input: ScheduleContextReminderInp
       input.deliveryMode === 'thread' && t.replyToMessageId
         ? `, reply_to="${t.replyToMessageId}"`
         : ''
+    const targetDesc =
+      t.chatType === 'p2p'
+        ? t.userName
+          ? `私聊「${t.userName}」`
+          : '私聊'
+        : `群聊「${t.chatName}」`
     lines.push(
-      `- 投递目标：智能体「${t.botName}」(${botMeta}) -> 群聊「${t.chatName}」(chat_id="${t.chatId}"${threadMeta})`,
+      `- 投递目标：智能体「${t.botName}」(${botMeta}) -> ${targetDesc}(chat_id="${t.chatId}"${threadMeta})`,
     )
   }
 
