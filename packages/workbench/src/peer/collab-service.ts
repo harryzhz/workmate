@@ -22,12 +22,14 @@ import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { InboundPipeline } from '../inbound-pipeline.js'
 import type { LarkBridgeStore } from '../store.js'
 import type {
+  MultiMentionArbitrationResult,
   PeerCollabInboundSnapshot,
   PeerCollabPipelineBridge,
   PeerHandoffDispatchInput,
   PendingPeerHandoff,
   PendingPeerHandoffFile,
 } from './types.js'
+import type { LocalPeerBus } from './local-bus.js'
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
 const PROFILE_FETCH_TIMEOUT_MS = 2_000
@@ -176,13 +178,84 @@ function normalizeFiles(
     }))
 }
 
+export type CrossHostMultiMentionHandler = (input: {
+  readonly bot: LarkBotConfig
+  readonly transport: LarkBotTransport
+  readonly msg: InboundLarkMessage
+  readonly group: LarkGroupConfig
+  readonly signal?: AbortSignal
+}) => Promise<MultiMentionArbitrationResult>
+
 export class PeerCollabService implements PeerCollabPipelineBridge {
   private localHandoffHandler?: LocalPeerHandoffHandler
+  private localBus?: LocalPeerBus
+  private crossHostMultiMentionHandler?: CrossHostMultiMentionHandler
 
   constructor(private readonly host: PeerCollabServiceHost) {}
 
   setLocalHandoffHandler(handler: LocalPeerHandoffHandler | undefined): void {
     this.localHandoffHandler = handler
+  }
+
+  attachLocalBus(bus: LocalPeerBus | undefined): void {
+    this.localBus = bus
+    this.localHandoffHandler = bus ? (input) => bus.dispatchLocalHandoff(input) : undefined
+  }
+
+  setCrossHostMultiMentionHandler(handler: CrossHostMultiMentionHandler | undefined): void {
+    this.crossHostMultiMentionHandler = handler
+  }
+
+  async arbitrateMultiMention(
+    bot: LarkBotConfig,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    group: LarkGroupConfig,
+    signal?: AbortSignal,
+  ): Promise<MultiMentionArbitrationResult> {
+    if (!group.collab?.enabled) return { action: 'proceed' }
+    if (this.localBus) {
+      const localDecision = this.localBus.arbitrateSameHostMultiMention(bot, msg, group)
+      if (localDecision.action !== 'proceed') {
+        return localDecision
+      }
+    }
+    if (this.crossHostMultiMentionHandler) {
+      return await this.crossHostMultiMentionHandler({ bot, transport, msg, group, signal })
+    }
+    return { action: 'proceed' }
+  }
+
+  cancelSessionLocalAsks(sessionId: string): number {
+    return this.localBus?.cancelSessionAsks(sessionId) ?? 0
+  }
+
+  async cancelThreadCollabCascade(input: {
+    readonly excludeBotId: string
+    readonly chatId: string
+    readonly threadId?: string
+    readonly rootId?: string
+    readonly senderOpenId?: string
+  }): Promise<number> {
+    const anchor = input.rootId || input.threadId
+    let total = this.localBus?.cancelThreadAsks(input.chatId, anchor) ?? 0
+    const inbound = this.host.getInbound()
+    if (typeof inbound.cancelThreadForBot === 'function') {
+      for (const otherBot of this.host.store.listBots()) {
+        if (otherBot.id === input.excludeBotId) continue
+        const otherGroup = this.host.store.getGroup(otherBot.id, input.chatId)
+        if (!otherGroup?.collab?.enabled) continue
+        const cancelled = await inbound.cancelThreadForBot({
+          botId: otherBot.id,
+          chatId: input.chatId,
+          ...(input.threadId ? { threadId: input.threadId } : {}),
+          ...(input.rootId ? { rootId: input.rootId } : {}),
+          ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+        })
+        total += cancelled
+      }
+    }
+    return total
   }
 
   private findLocalBotForPeer(

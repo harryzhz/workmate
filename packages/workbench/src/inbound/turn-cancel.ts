@@ -290,6 +290,7 @@ export async function cancelTurnsByUserRequest(
 
   let cancelledAgent = false
   for (const sessionId of targetSessionIds) {
+    host.peerCollab?.cancelSessionLocalAsks?.(sessionId)
     const liveAgent =
       host.sessions.getActor(sessionId)?.handle?.agent ??
       host.ctx.agents.get(brandString<SessionId>(sessionId))

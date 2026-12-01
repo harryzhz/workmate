@@ -165,17 +165,18 @@ export function buildExecutingTurnContext(
   originHuman?: PeerCollabOriginHuman,
 ): ExecutingTurnContext {
   const chatType: 'p2p' | 'group' = msg.chatType === 'p2p' ? 'p2p' : 'group'
+  const anchorMessageId = msg.replyAnchorMessageId || msg.messageId
   let replyToMessageId: string | undefined
   let replyInThread = false
   if (chatType === 'group') {
     if (msg.threadId) {
-      replyToMessageId = msg.rootId ?? msg.messageId
+      replyToMessageId = msg.rootId ?? anchorMessageId
       replyInThread = true
     } else if (decision.replyMode === 'new-topic') {
-      replyToMessageId = msg.messageId
+      replyToMessageId = anchorMessageId
       replyInThread = true
     } else if (decision.replyMode === 'reply') {
-      replyToMessageId = msg.messageId
+      replyToMessageId = anchorMessageId
       replyInThread = false
     }
   }
@@ -398,6 +399,31 @@ export class TurnStateRegistry {
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined {
     const sid = sessionId.trim()
     return sid ? this.executingTurnBySession.get(sid) : undefined
+  }
+
+  registerEphemeralExecutingContext(
+    sessionId: string,
+    ctx: ExecutingTurnContext,
+  ): () => void {
+    const sid = sessionId.trim()
+    if (!sid) return () => {}
+    this.executingTurnBySession.set(sid, ctx)
+    return () => {
+      if (this.executingTurnBySession.get(sid) === ctx) {
+        this.executingTurnBySession.delete(sid)
+      }
+    }
+  }
+
+  getSessionCancelSignal(sessionId: string): AbortSignal | undefined {
+    const sid = sessionId.trim()
+    if (!sid) return undefined
+    for (const turn of this.activeTurns.values()) {
+      if (!turn.settled && turn.sessionId === sid && turn.cancelController) {
+        return turn.cancelController.signal
+      }
+    }
+    return undefined
   }
 
   countActiveUnsettled(): number {

@@ -149,4 +149,74 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
       }
     },
   },
+  {
+    method: 'POST',
+    pattern: '/agent/peer/ask',
+    policy: 'owner_or_cli_no_operator',
+    handler: async ({ manager, request, auth }) => {
+      try {
+        const extSessionId = request.externalSessionId?.trim() || undefined
+        const headerSessionId = request.sessionId?.trim() || undefined
+        const body = bodyRecord(request.body) as {
+          sessionId?: unknown
+          botId?: unknown
+          chatId?: unknown
+          to?: unknown
+          question?: unknown
+          context?: unknown
+          artifacts?: unknown
+          timeoutMs?: unknown
+        }
+        const bodySessionId =
+          typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined
+        if (
+          auth.isCliAuthenticated &&
+          bodySessionId &&
+          headerSessionId &&
+          bodySessionId !== headerSessionId
+        ) {
+          return ok(
+            {
+              ok: false,
+              code: 'peer_cross_session_forbidden',
+              error: '禁止跨会话发起同机伙伴静默咨询',
+            },
+            403,
+          )
+        }
+        const to = typeof body.to === 'string' ? body.to.trim() : ''
+        if (!to) {
+          return ok({ ok: false, code: 'missing_target', error: '必须指定咨询目标伙伴（--to）' }, 400)
+        }
+        const question = typeof body.question === 'string' ? body.question : ''
+        const sessionId = auth.isCliAuthenticated
+          ? headerSessionId || bodySessionId
+          : bodySessionId || headerSessionId
+        const res = await manager.localPeerBus.executePeerAsk({
+          ...(sessionId ? { sessionId } : {}),
+          ...(extSessionId ? { externalSessionId: extSessionId } : {}),
+          ...(typeof body.botId === 'string' && body.botId.trim()
+            ? { botId: body.botId.trim() }
+            : {}),
+          ...(typeof body.chatId === 'string' && body.chatId.trim()
+            ? { chatId: body.chatId.trim() }
+            : {}),
+          to,
+          question,
+          ...(typeof body.context === 'string' && body.context.trim()
+            ? { context: body.context }
+            : {}),
+          ...(Array.isArray(body.artifacts) ? { artifacts: body.artifacts } : {}),
+          ...(typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
+            ? { timeoutMs: body.timeoutMs }
+            : {}),
+          ...(request.signal ? { signal: request.signal } : {}),
+          enforceCliScope: auth.isCliAuthenticated,
+        })
+        return ok({ ok: true, ...res })
+      } catch (err) {
+        return peerErrorResponse(err)
+      }
+    },
+  },
 ]

@@ -56,6 +56,7 @@ import { MemoryService } from './memory-service.js'
 import { ObservabilityService } from './observability-service.js'
 import type { ObservabilityPayload, ObservabilityWindow } from './observability-types.js'
 import { PeerCollabService } from './peer/collab-service.js'
+import { LocalPeerBus } from './peer/local-bus.js'
 import { PluginUpdateService } from './plugin-updater.js'
 import {
   PromptGeneratorService,
@@ -150,6 +151,7 @@ export class LarkBridgeManager {
   readonly runtimeLimiter: RuntimeConcurrencyLimiter
   readonly triage: LlmTriageService
   readonly peerCollab: PeerCollabService
+  readonly localPeerBus: LocalPeerBus
   readonly inbound: InboundPipeline
   readonly facade: AgentToolFacade
   readonly titleGuard: SessionTitleGuard
@@ -294,6 +296,18 @@ export class LarkBridgeManager {
       getFacade: () => this.facade,
       getInbound: () => this.inbound,
     })
+
+    this.localPeerBus = new LocalPeerBus({
+      ctx,
+      store,
+      connections: this.connections,
+      sessions: this.sessions,
+      shutdownSignal: this.shutdownController.signal,
+      getFacade: () => this.facade,
+      getInbound: () => this.inbound,
+      getCollabService: () => this.peerCollab,
+    })
+    this.peerCollab.attachLocalBus(this.localPeerBus)
 
     this.inbound = new InboundPipeline({
       ctx,
@@ -756,6 +770,7 @@ export class LarkBridgeManager {
     // so in-flight reminders interrupted by the abort stay `running` for startup recovery
     // instead of racing into `archived/error` before `reminders.stop()` runs.
     this.reminders.prepareShutdown()
+    this.localPeerBus.dispose()
     this.approvals.dispose()
     this.questions.dispose()
     this.dreaming.stop()

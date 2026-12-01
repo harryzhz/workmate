@@ -1,5 +1,5 @@
 import type { InboundLarkMessage, LarkHistoryMessage } from './types.js'
-import type { PeerArtifactKind, PeerArtifactRef } from './peer-collab-types.js'
+import type { GroupCollabConfig, PeerArtifactKind, PeerArtifactRef } from './peer-collab-types.js'
 
 const ARTIFACT_LABELS: Readonly<Record<PeerArtifactKind, string>> = {
   doc: '文档',
@@ -160,4 +160,112 @@ export function isBareCollabCancelMessage(
   if (!msg.rootId && !msg.threadId) return false
   if (msg.mentions.length > 0) return false
   return /^\/cancel$/i.test(msg.text.trim())
+}
+
+export interface MultiMentionCoordinatorElection {
+  readonly mentionedPeers: readonly { readonly openId: string; readonly name: string }[]
+  readonly coordinatorOpenId: string
+  readonly coordinatorName: string
+  readonly isSelfCoordinator: boolean
+}
+
+/**
+ * Deterministic multi-`@` coordinator election for a human group message in a
+ * collab-enabled group:
+ * 1. Collects all mentioned bot OpenIDs belonging to `{self} ∪ collab.peers`
+ *    in their original mention order.
+ * 2. Returns `undefined` when fewer than 2 collab bots were mentioned.
+ * 3. Elects `collab.coordinatorOpenId` if it was mentioned; otherwise elects
+ *    the first mentioned collab bot.
+ */
+export function resolveMultiMentionCoordinator(input: {
+  readonly msg: Pick<InboundLarkMessage, 'chatType' | 'senderType' | 'mentions' | 'botOpenId'>
+  readonly collab?: GroupCollabConfig
+  readonly selfBotOpenId?: string
+  readonly selfBotName?: string
+}): MultiMentionCoordinatorElection | undefined {
+  const { msg, collab } = input
+  if (msg.chatType !== 'group' || msg.senderType !== 'user' || !collab?.enabled) {
+    return undefined
+  }
+  const selfOpenId = (input.selfBotOpenId || msg.botOpenId || '').trim()
+  if (!selfOpenId) return undefined
+
+  const peerNameByOpenId = new Map<string, string>()
+  peerNameByOpenId.set(selfOpenId, input.selfBotName?.trim() || selfOpenId)
+  for (const peer of collab.peers) {
+    const id = peer.openId.trim()
+    if (!id) continue
+    peerNameByOpenId.set(id, peer.name.trim() || id)
+  }
+
+  const seen = new Set<string>()
+  const mentionedPeers: Array<{ readonly openId: string; readonly name: string }> = []
+  for (const mention of msg.mentions) {
+    const id = mention.openId?.trim()
+    if (!id || seen.has(id) || !peerNameByOpenId.has(id)) continue
+    seen.add(id)
+    mentionedPeers.push({
+      openId: id,
+      name: mention.name?.trim() || peerNameByOpenId.get(id) || id,
+    })
+  }
+  if (mentionedPeers.length < 2 || !seen.has(selfOpenId)) {
+    return undefined
+  }
+
+  const configuredCoord = collab.coordinatorOpenId?.trim() || ''
+  const coordEntry =
+    (configuredCoord ? mentionedPeers.find((p) => p.openId === configuredCoord) : undefined) ??
+    mentionedPeers[0]!
+
+  return {
+    mentionedPeers,
+    coordinatorOpenId: coordEntry.openId,
+    coordinatorName: coordEntry.name,
+    isSelfCoordinator: coordEntry.openId === selfOpenId,
+  }
+}
+
+export function composeMultiMentionCoordinatorReminder(
+  coMentionedPeers: readonly { readonly openId: string; readonly name: string }[],
+): string {
+  if (coMentionedPeers.length === 0) return ''
+  const names = coMentionedPeers.map((p) => p.name || p.openId).join('、')
+  return [
+    '<peer_collab_coordinator>',
+    `本消息同时提及了协作伙伴（${names}）。你已作为本轮主控伙伴优先发言，其他同机伙伴已退让等待，不会重复抢答。`,
+    '请先给出你的分析、框架或结论；需要其他伙伴补充、评审或接力执行时，在结束本轮前调用 `workmate peer handoff --to <伙伴> --summary "<摘要>"`（切勿在正文手写多个 @ 触发并发）。',
+    '</peer_collab_coordinator>',
+  ].join('\n')
+}
+
+export function composePeerAskPrompt(input: {
+  readonly fromBotName: string
+  readonly fromRoleSummary?: string
+  readonly chatName?: string
+  readonly question: string
+  readonly context?: string
+  readonly artifacts?: readonly PeerArtifactRef[]
+}): string {
+  const lines = [
+    `<peer_ask from="${input.fromBotName.replace(/"/g, '&quot;')}"${input.chatName ? ` chat="${input.chatName.replace(/"/g, '&quot;')}"` : ''}>`,
+    `同机协作伙伴「${input.fromBotName}」${input.fromRoleSummary ? `（${input.fromRoleSummary}）` : ''}在后台向你发起同步静默咨询。`,
+    '请直接给出准确、精炼的结论或所需数据（你的最终回复会直接返回给发起伙伴，不会公开发到群聊，切勿主动调用 `workmate send` 刷屏群聊）。',
+    '若执行过程中涉及高危操作需人类确认，可直接调用 `workmate approval request` 或 `workmate ask`，审批卡会自动回到原业务群话题由人类发起人确认。',
+    '</peer_ask>',
+    '',
+    `问题：${input.question.trim()}`,
+  ]
+  if (input.context?.trim()) {
+    lines.push('', `补充上下文：\n${input.context.trim()}`)
+  }
+  if (input.artifacts && input.artifacts.length > 0) {
+    lines.push('', '参考产物：')
+    for (const ref of input.artifacts) {
+      const label = ref.label?.trim() || ARTIFACT_LABELS[ref.kind] || ref.kind
+      lines.push(`• ${label}：${ref.value.trim()}`)
+    }
+  }
+  return lines.join('\n')
 }

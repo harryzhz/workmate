@@ -28,6 +28,7 @@ export interface PendingPeerHandoff {
 export interface PeerCollabOriginHuman {
   readonly openId: string
   readonly name?: string
+  readonly unionId?: string
 }
 
 export interface PeerCollabInboundSnapshot {
@@ -49,6 +50,45 @@ export interface PeerHandoffDispatchInput {
   readonly hopIndex: number
 }
 
+export type MultiMentionArbitrationResult =
+  | { readonly action: 'proceed' }
+  | {
+      readonly action: 'lead'
+      readonly coMentionedPeers: readonly { readonly openId: string; readonly name: string }[]
+    }
+  | {
+      readonly action: 'yield'
+      readonly mode: 'local' | 'feishu'
+      readonly coordinatorOpenId: string
+      readonly coordinatorName: string
+      readonly reason: string
+    }
+
+export interface PeerAskRequestInput {
+  readonly sessionId?: string
+  readonly externalSessionId?: string
+  readonly botId?: string
+  readonly chatId?: string
+  readonly to: string
+  readonly question: string
+  readonly context?: string
+  readonly artifacts?: readonly unknown[]
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly enforceCliScope?: boolean
+}
+
+export interface PeerAskResult {
+  readonly mode: 'local'
+  readonly fromBotId: string
+  readonly toBotId: string
+  readonly toBotName: string
+  readonly chatId: string
+  readonly depth: number
+  readonly durationMs: number
+  readonly answer: string
+}
+
 export interface PeerCollabPipelineBridge {
   resolveInboundCollabSnapshot(
     bot: LarkBotConfig,
@@ -57,4 +97,19 @@ export interface PeerCollabPipelineBridge {
     group: LarkGroupConfig,
   ): Promise<PeerCollabInboundSnapshot>
   dispatchStagedHandoff(input: PeerHandoffDispatchInput): Promise<void>
+  arbitrateMultiMention?(
+    bot: LarkBotConfig,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    group: LarkGroupConfig,
+    signal?: AbortSignal,
+  ): Promise<MultiMentionArbitrationResult>
+  cancelSessionLocalAsks?(sessionId: string): number
+  cancelThreadCollabCascade?(input: {
+    readonly excludeBotId: string
+    readonly chatId: string
+    readonly threadId?: string
+    readonly rootId?: string
+    readonly senderOpenId?: string
+  }): Promise<number>
 }
