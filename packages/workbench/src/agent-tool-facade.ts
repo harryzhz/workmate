@@ -452,7 +452,7 @@ export class AgentToolFacade {
         source: 'interactive',
         ...(interactive.turnId ? { turnId: interactive.turnId } : {}),
         ...(reason ? { reason } : {}),
-        message: '已标记本轮静默跳过，不会向飞书发送回复',
+        message: '已标记本轮静默跳过，不会向飞书发送回复（仅用于整轮终结静默；等待 schedule/后台任务中途切勿调用）',
       }
     }
 

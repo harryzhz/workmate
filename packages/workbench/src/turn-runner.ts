@@ -4,6 +4,9 @@ import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, trimInvisibleText } from '@workmate/channel-lark'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
+import { TurnSilenceTracker, isSilenceCliToolCallEvent } from './turn-silence.js'
+
+export { isSilenceCliToolCallEvent } from './turn-silence.js'
 
 export type TurnAbortKind =
   | 'disposed'
@@ -52,13 +55,6 @@ function createTurnAbortedError(reason: TurnEndReason): TurnAbortedError | undef
     return new TurnAbortedError('other', '本轮执行因会话分叉已结束')
   }
   return undefined
-}
-
-export function isSilenceCliToolCallEvent(event: SessionEvent): boolean {
-  if (event.type !== 'tool/call') return false
-  const data = event.data as { name?: unknown; arguments?: unknown }
-  const args = typeof data.arguments === 'string' ? data.arguments : ''
-  return /\b(?:workmate|lark-bridge)\s+silence\b/.test(args)
 }
 
 function extractUserMessageText(event: SessionEvent): string {
@@ -386,6 +382,12 @@ export interface RunTurnOptions {
   readonly onUserMessageSubmitted?: (userMessageId: string) => void
   readonly onTurnBound?: (info: { readonly turn: number; readonly userMessageId?: string }) => void
   readonly onEventSeq?: (seq: number) => void
+  /**
+   * Invoked when a built-in async wait timer (`schedule`) completes inside the
+   * same turn or a recovered silence CLI call turns out rejected, clearing any
+   * stale turn-level silence lock so later substantive replies are not swallowed.
+   */
+  readonly onSilenceInvalidated?: (cause: 'schedule_wakeup' | 'silence_rejected') => void
   readonly signal?: AbortSignal
   /**
    * Optional per-turn cancellation signal (e.g. inbound message recalled).
@@ -401,7 +403,7 @@ export interface ReattachTurnOptions extends RunTurnOptions {
   readonly expectedUserMessageId?: string
   readonly expectedFeishuMessageId?: string
   readonly skipFirstIntermediates?: number
-  readonly onSilencedByTool?: () => void
+  readonly onSilencedByTool?: (reason?: string) => void
   /** Override idle grace window in tests (defaults to 1500ms). */
   readonly idleGraceMs?: number
   /** Override unbound wait timeout in tests (defaults to 5000ms). */
@@ -413,6 +415,7 @@ export interface ReattachTurnResult {
   readonly replyText: string
   readonly turn?: number
   readonly silencedByTool?: boolean
+  readonly silenceReason?: string
 }
 
 /**
@@ -465,6 +468,7 @@ export function runTurnAndCollectReply(
     let tracker = new TurnFinalReplyTracker({
       ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
     })
+    let silenceTracker = new TurnSilenceTracker()
     let targetTurn: number | undefined
     let targetTurnConfirmed = false
     let boundNotifiedTurn: number | undefined
@@ -614,6 +618,7 @@ export function runTurnAndCollectReply(
               tracker = new TurnFinalReplyTracker({
                 ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
               })
+              silenceTracker = new TurnSilenceTracker()
               return
             }
             targetTurnConfirmed = true
@@ -628,6 +633,9 @@ export function runTurnAndCollectReply(
             targetTurnConfirmed = true
             notifyTurnBound(targetTurn)
             if (seq !== undefined) options.onEventSeq?.(seq)
+            if (event.type === 'tool/call') {
+              silenceTracker.observeToolCall(event, { detectSilenceCli: false })
+            }
             if (cancelError || options.cancelSignal?.aborted) return
             const nowMs = Date.now()
             if (event.type === 'assistant/message') {
@@ -645,6 +653,12 @@ export function runTurnAndCollectReply(
             targetTurnConfirmed = true
             notifyTurnBound(targetTurn)
             if (seq !== undefined) options.onEventSeq?.(seq)
+            if (event.type === 'tool/result') {
+              const observed = silenceTracker.observeToolResult(event)
+              if (observed.scheduleWokeUp) {
+                options.onSilenceInvalidated?.('schedule_wakeup')
+              }
+            }
             options.onActivity?.(Date.now())
             if (event.type === 'tool/result' && !cancelError && !options.cancelSignal?.aborted) {
               emitSessionEventForCot(event, options.onCotEvent)
@@ -825,7 +839,7 @@ export function reattachTurnAndCollectReply(
     let targetTurn: number | undefined
     let targetTurnConfirmed = false
     let boundNotifiedTurn: number | undefined
-    let silencedByTool = false
+    let silenceTracker = new TurnSilenceTracker()
     let phase: 'running' | 'flushing' | 'settled' = 'running'
     let offEvent: (() => void) | undefined
     let offStream: (() => void) | undefined
@@ -1002,6 +1016,7 @@ export function reattachTurnAndCollectReply(
             ? { skipFirstIntermediates: options.skipFirstIntermediates }
             : {}),
         })
+        silenceTracker = new TurnSilenceTracker()
         return
       }
 
@@ -1012,9 +1027,13 @@ export function reattachTurnAndCollectReply(
         targetTurnConfirmed = true
         notifyTurnBound(targetTurn)
         if (seq !== undefined) options.onEventSeq?.(seq)
-        if (isSilenceCliToolCallEvent(event)) {
-          silencedByTool = true
-          options.onSilencedByTool?.()
+        if (event.type === 'tool/call') {
+          // Only infer silence from shell CLI events during snapshot replay (covering the reload gap).
+          // Live post-reattach calls go directly through the active `/agent/silence` HTTP control plane.
+          const observed = silenceTracker.observeToolCall(event, { detectSilenceCli: fromSnapshot })
+          if (observed.matchedSilenceCli) {
+            options.onSilencedByTool?.(observed.reason)
+          }
         }
         if (cancelError || options.cancelSignal?.aborted) return
         if (!fromSnapshot) {
@@ -1032,6 +1051,16 @@ export function reattachTurnAndCollectReply(
         targetTurnConfirmed = true
         notifyTurnBound(targetTurn)
         if (seq !== undefined) options.onEventSeq?.(seq)
+        if (event.type === 'tool/result') {
+          const observed = silenceTracker.observeToolResult(event)
+          if (observed.silenceConfirmed && observed.reason) {
+            options.onSilencedByTool?.(observed.reason)
+          } else if (observed.silenceRejected) {
+            options.onSilenceInvalidated?.('silence_rejected')
+          } else if (observed.scheduleWokeUp) {
+            options.onSilenceInvalidated?.('schedule_wakeup')
+          }
+        }
         if (!fromSnapshot) {
           options.onActivity?.(Date.now())
           if (event.type === 'tool/result' && !cancelError && !options.cancelSignal?.aborted) {
@@ -1073,7 +1102,8 @@ export function reattachTurnAndCollectReply(
             outcome: 'completed',
             replyText: finalReply,
             turn: completedTurn,
-            silencedByTool,
+            silencedByTool: silenceTracker.silencedByTool,
+            ...(silenceTracker.silenceReason ? { silenceReason: silenceTracker.silenceReason } : {}),
           })
         })
       }

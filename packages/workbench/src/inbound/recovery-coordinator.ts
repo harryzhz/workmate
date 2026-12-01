@@ -170,12 +170,20 @@ export class TurnRecoveryCoordinator {
 
     const cotCloseTimeoutMs = Math.max(400, SHUTDOWN_TURN_CLEANUP_TIMEOUT_MS - 300)
     const recoverableCotNotice = preserveLiveAgents
-      ? '服务热更新重载，正在后台继续执行'
+      ? '服务热更新重载，正在后台继续执行…'
       : '服务重启中，将自动恢复执行'
 
     const work = Promise.all([
       ...recoverableWithCot.map(async (record) => {
-        await this.delivery.closeTurnCot(record, 'interrupted', {
+        if (preserveLiveAgents) {
+          await this.delivery.pauseTurnCotForHandoff(record, {
+            notice: recoverableCotNotice,
+            timeoutMs: cotCloseTimeoutMs,
+          })
+          this.registry.persistActiveTurn(record, { force: true })
+          return
+        }
+        await this.delivery.closeTurnCot(record, 'done', {
           notice: recoverableCotNotice,
           timeoutMs: cotCloseTimeoutMs,
         })
@@ -333,6 +341,7 @@ export class TurnRecoveryCoordinator {
       replyText: inspection.replyText,
       missedIntermediates: inspection.missedIntermediates,
       silencedByTool: inspection.silencedByTool,
+      ...(inspection.silenceReason ? { silenceReason: inspection.silenceReason } : {}),
       fromHotReload: item.interruptKind === 'hot_reload',
     })
     if (item.interruptKind === 'hot_reload') {
@@ -775,11 +784,11 @@ export class TurnRecoveryCoordinator {
         void transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {})
       }
       if (peer.cotId && peer.cotMessageId) {
-        void closePendingTurnOrphanCot(transport, peer, 'error', '服务重启后正在自动恢复执行')
+        void closePendingTurnOrphanCot(transport, peer, 'done', '服务重启后正在自动恢复执行')
       }
     }
     if (item.cotId && item.cotMessageId) {
-      void closePendingTurnOrphanCot(transport, item, 'error', '服务重启后正在自动恢复执行')
+      void closePendingTurnOrphanCot(transport, item, 'done', '服务重启后正在自动恢复执行')
     }
     const { cotId: _staleCotId, cotMessageId: _staleCotMsgId, ...cleanItem } = item
     this.host.store.upsertPendingTurn({

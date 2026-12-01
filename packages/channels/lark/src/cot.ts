@@ -395,7 +395,7 @@ export function buildCotFinishEvents(input: {
 }): CotEventPayload[] {
   const ts = input.timestamp ?? Date.now()
   const events: CotEventPayload[] = []
-  if (input.status === 'interrupted' && input.interruptedNotice) {
+  if (input.interruptedNotice) {
     events.push(
       ...buildCotReasoningMessageEvents(
         `reasoning-interrupted-${input.lastReasoningId}`,

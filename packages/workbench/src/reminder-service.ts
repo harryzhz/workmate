@@ -346,6 +346,14 @@ export class ProactiveReminderService {
     return true
   }
 
+  clearSessionSilent(sessionId: string): boolean {
+    const state = this.activeReminderSessions.get(sessionId)
+    if (!state || (!state.silenced && state.reason === undefined)) return false
+    state.silenced = false
+    state.reason = undefined
+    return true
+  }
+
   /**
    * Recovers reminders left in `running` from a prior process restart/crash:
    * - Within the retry budget (`retryCount < MAX_REMINDER_RESTART_RETRIES`) and

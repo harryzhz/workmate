@@ -3,7 +3,8 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
-import { TurnFinalReplyTracker, isSilenceCliToolCallEvent } from './turn-runner.js'
+import { TurnFinalReplyTracker } from './turn-runner.js'
+import { TurnSilenceTracker } from './turn-silence.js'
 import type { LarkPendingTurn } from './types.js'
 
 /** Maximum downtime / inactivity gap eligible for automatic post-restart recovery (15 minutes). */
@@ -28,6 +29,7 @@ export type PersistedTurnInspection =
       readonly replyText: string
       readonly missedIntermediates: readonly string[]
       readonly silencedByTool: boolean
+      readonly silenceReason?: string
       readonly turn: number
     }
   | { readonly state: 'incomplete' }
@@ -167,7 +169,7 @@ export async function inspectPersistedTurnCompletion(
       missedIntermediates.push(text)
     },
   })
-  let silencedByTool = false
+  const silenceTracker = new TurnSilenceTracker()
 
   for (let i = matchedStartIndex; i < events.length; i += 1) {
     const ev = events[i]!
@@ -175,10 +177,12 @@ export async function inspectPersistedTurnCompletion(
       (ev.type === 'assistant/message' || ev.type === 'tool/call') &&
       ev.data.turn === matchedTurn
     ) {
-      if (isSilenceCliToolCallEvent(ev)) {
-        silencedByTool = true
+      if (ev.type === 'tool/call') {
+        silenceTracker.observeToolCall(ev)
       }
       tracker.onEvent(ev)
+    } else if (ev.type === 'tool/result' && (ev.data as { turn?: number }).turn === matchedTurn) {
+      silenceTracker.observeToolResult(ev)
     } else if (ev.type === 'turn/end' && ev.data.turn === matchedTurn) {
       if (ev.data.reason.kind === 'completed') {
         await tracker.flush()
@@ -186,7 +190,8 @@ export async function inspectPersistedTurnCompletion(
           state: 'completed',
           replyText: tracker.result(),
           missedIntermediates,
-          silencedByTool,
+          silencedByTool: silenceTracker.silencedByTool,
+          ...(silenceTracker.silenceReason ? { silenceReason: silenceTracker.silenceReason } : {}),
           turn: matchedTurn,
         }
       }

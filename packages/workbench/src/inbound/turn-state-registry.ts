@@ -434,6 +434,21 @@ export class TurnStateRegistry {
     return { matched: true, turnId: first.id, allowSilent: true }
   }
 
+  clearSessionTurnSilent(sessionId: string): boolean {
+    const sid = sessionId.trim()
+    if (!sid) return false
+    let cleared = false
+    for (const turn of this.activeTurns.values()) {
+      if (turn.settled || turn.sessionId !== sid) continue
+      if (turn.silencedByControl || turn.silenceReason !== undefined) {
+        turn.silencedByControl = false
+        turn.silenceReason = undefined
+        cleared = true
+      }
+    }
+    return cleared
+  }
+
   listActiveChatListeners(
     botId: string,
     chatId: string,

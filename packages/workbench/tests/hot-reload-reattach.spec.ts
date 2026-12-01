@@ -66,6 +66,9 @@ interface ControllableLiveTurn {
   readonly turn: number
   readonly userMessageId?: string
   readonly emitIntermediate: (text: string) => void
+  readonly emitReasoning: (text: string) => void
+  readonly emitToolCall: (callId: string, name: string, args: unknown) => void
+  readonly emitToolResult: (callId: string, text: string, isError?: boolean) => void
   readonly emitSilenceToolCall: () => void
   readonly complete: (finalText: string) => void
 }
@@ -167,6 +170,49 @@ function createPersistentHostFixture() {
                   { type: 'text', text: stepText },
                   { type: 'tool-call', id: `tc_${seqCounter}`, name: 'bash', arguments: '{}' },
                 ],
+              },
+            },
+          } as unknown as SessionEvent)
+        },
+        emitReasoning: (text: string) => {
+          emitEvent(session, {
+            type: 'assistant/message',
+            seq: ++seqCounter,
+            time: Date.now(),
+            data: {
+              turn,
+              message: {
+                role: 'assistant',
+                content: [{ type: 'reasoning', text }],
+              },
+            },
+          } as unknown as SessionEvent)
+        },
+        emitToolCall: (callId: string, name: string, args: unknown) => {
+          emitEvent(session, {
+            type: 'tool/call',
+            seq: ++seqCounter,
+            time: Date.now(),
+            data: {
+              turn,
+              callId,
+              name,
+              arguments: typeof args === 'string' ? args : JSON.stringify(args),
+            },
+          } as unknown as SessionEvent)
+        },
+        emitToolResult: (callId: string, text: string, isError = false) => {
+          emitEvent(session, {
+            type: 'tool/result',
+            seq: ++seqCounter,
+            time: Date.now(),
+            data: {
+              turn,
+              message: {
+                role: 'tool',
+                toolCallId: callId,
+                isError,
+                content: [{ type: 'text', text }],
               },
             },
           } as unknown as SessionEvent)
@@ -322,6 +368,9 @@ function createPersistentHostFixture() {
 function makeMockTransport() {
   const sentReplies: Array<{ chatId: string; replyToMessageId?: string; text?: string; card?: unknown }> = []
   const removedReactions: Array<{ messageId: string; reactionId: string }> = []
+  const createdCots: Array<Record<string, unknown>> = []
+  const appendedCots: Array<{ cotId: string; messageId: string; events: readonly { event_type: string; content: string }[] }> = []
+  const completedCots: Array<{ cotId: string; messageId: string; reason: 'done' | 'error' }> = []
   const transport = {
     state: { connected: true, botOpenId: 'ou_bot_hot', botName: 'HotBot' },
     addReaction: vi.fn(async () => 'rx_hot_1'),
@@ -332,6 +381,24 @@ function makeMockTransport() {
       sentReplies.push(input)
       return { messageId: `om_reply_${sentReplies.length}`, rootId: input.replyToMessageId }
     }),
+    createCotMessage: vi.fn(async (opts: Record<string, unknown>) => {
+      createdCots.push(opts)
+      return { cotId: `cot_hot_${createdCots.length}`, messageId: `om_cot_hot_${createdCots.length}` }
+    }),
+    appendCotEvents: vi.fn(
+      async (
+        cotId: string,
+        messageId: string,
+        events: readonly { event_type: string; content: string }[],
+      ) => {
+        appendedCots.push({ cotId, messageId, events })
+        return { alreadyTerminal: false }
+      },
+    ),
+    completeCotMessage: vi.fn(async (cotId: string, messageId: string, reason: 'done' | 'error') => {
+      completedCots.push({ cotId, messageId, reason })
+      return { alreadyTerminal: false }
+    }),
     getCachedUserProfile: vi.fn(() => undefined),
     resolveUserSummary: vi.fn(async (openId: string) => ({ openId, name: 'Alice' })),
     stop: vi.fn(async () => {}),
@@ -339,7 +406,7 @@ function makeMockTransport() {
     pauseInbound: vi.fn(async () => {}),
     resumeInbound: vi.fn(async () => {}),
   } as unknown as LarkBotTransport
-  return { transport, sentReplies, removedReactions }
+  return { transport, sentReplies, removedReactions, createdCots, appendedCots, completedCots }
 }
 
 function seedBot(store: LarkBridgeStore, workDir: string) {
@@ -814,6 +881,237 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
 
     expect(tV2.sentReplies).toHaveLength(0)
     expect(storeV2.listPendingTurns()).toHaveLength(0)
+
+    await mgrV2.stop()
+    storeV2.close()
+  })
+
+  it('keeps the CoT bubble alive without Task failed across hot reload and clears stale pre-schedule silence', async () => {
+    const dir = makeTempDir('dsh-hot-cot-schedule-')
+    const fixture = createPersistentHostFixture()
+
+    const storeV1 = new LarkBridgeStore(dir)
+    seedBot(storeV1, dir)
+    storeV1.upsertBot({
+      ...storeV1.getBot('bot-hot')!,
+      cotEnabled: true,
+      sendIntermediateMessages: false,
+      mentionTriggerMode: 'mention_and_active_thread',
+    })
+    const ctxV1 = fixture.makePluginCtx()
+    const tV1 = makeMockTransport()
+    const mgrV1 = new LarkBridgeManager(
+      ctxV1,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV1,
+    )
+    mgrV1.connections.transports.set('bot-hot', {
+      config: storeV1.getBot('bot-hot')!,
+      transport: tV1.transport,
+    })
+
+    // Seed an active thread with an initial @mention turn
+    const pSeed = mgrV1.inbound.handleInbound(
+      'bot-hot',
+      tV1.transport,
+      makeMsg({ messageId: 'om_root_1', text: '@HotBot 开始优化' }),
+    )
+    await waitUntil(() => fixture.liveTurns.length === 1)
+    fixture.liveTurns[0]!.complete('初始方案已就绪')
+    await pSeed
+
+    // Active-thread follow-up (unmentioned) where silence is permitted by control plane
+    const p2 = mgrV1.inbound.handleInbound(
+      'bot-hot',
+      tV1.transport,
+      makeMsg({
+        messageId: 'om_followup_2',
+        rootId: 'om_root_1',
+        parentId: 'om_root_1',
+        threadId: 'omt_hot_1',
+        text: '继续跑完评测和压测',
+        mentions: [],
+      }),
+    )
+    await waitUntil(() => fixture.liveTurns.length === 2)
+    const turn2 = fixture.liveTurns[1]!
+
+    // Agent starts thinking (creates CoT bubble), then mistakenly calls workmate silence alongside schedule timer
+    turn2.emitReasoning('正在执行代码修改与压测')
+    await waitUntil(() => tV1.createdCots.length === 1)
+    turn2.emitToolCall('c_sched_wait', 'schedule', { DurationSeconds: 120, Prompt: 'Check eval' })
+    mgrV1.inbound.markSessionTurnSilent(turn2.sessionId, 'waiting for eval timer')
+    turn2.emitToolCall('c_sil_wait', 'bash', {
+      command: 'workmate silence --reason "waiting for eval timer"',
+    })
+    turn2.emitToolResult(
+      'c_sil_wait',
+      JSON.stringify({ output: '{"ok":true,"silenced":true,"reason":"waiting for eval timer"}', exit_code: 0 }),
+    )
+    // Timer wakes up the same turn -> stale silence invalidated before hot reload
+    turn2.emitToolResult('c_sched_wait', 'completed')
+
+    // Trigger lossless hot reload while Turn 2 is still running
+    markBridgeHotReloadSwap(dir, 'upd_cot_handoff')
+    await mgrV1.stop()
+    ctxV1.disposePluginFiber()
+    await p2
+    storeV1.close()
+
+    // V1 must NEVER mark the in-flight CoT bubble as `error` (Task failed) during hot reload
+    expect(tV1.completedCots).toHaveLength(0)
+
+    // Boot V2 and reattach live turn
+    const storeV2 = new LarkBridgeStore(dir)
+    const ctxV2 = fixture.makePluginCtx()
+    const tV2 = makeMockTransport()
+    const mgrV2 = new LarkBridgeManager(
+      ctxV2,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV2,
+    )
+    mgrV2.connections.transports.set('bot-hot', {
+      config: storeV2.getBot('bot-hot')!,
+      transport: tV2.transport,
+    })
+
+    await mgrV2.inbound.recoverStalePendingTurns()
+    await waitUntil(() =>
+      storeV2.listEvents(20).some((e) => e.summary.includes('已无损续接后台运行中的会话')),
+    )
+
+    // Emit post-reload tool call and final substantive reply
+    turn2.emitToolCall('c_post_1', 'bash', { command: 'echo report_ready' })
+    turn2.emitToolResult('c_post_1', 'report_ready')
+    turn2.complete('压测与文档更新全部完成')
+    await mgrV2.inbound.waitForRecoveries()
+
+    // V2 reused V1's existing cot_hot_1 bubble without creating a duplicate or calling error complete
+    expect(tV2.createdCots).toHaveLength(0)
+    expect(tV2.completedCots).toHaveLength(0)
+    expect(tV2.appendedCots.some((b) => b.cotId === 'cot_hot_1')).toBe(true)
+    const v2EventTypes = tV2.appendedCots.flatMap((b) => b.events.map((e) => e.event_type))
+    expect(v2EventTypes).toContain('TOOL_CALL_START')
+    expect(v2EventTypes.slice(-2)).toEqual(['REASONING_END', 'RUN_FINISHED'])
+
+    // Final reply MUST be delivered (not swallowed by stale pre-schedule silence)
+    expect(tV2.sentReplies.map((r) => r.text)).toEqual(['压测与文档更新全部完成'])
+    expect(storeV2.listEvents(20).some((e) => e.kind === 'reply')).toBe(true)
+    expect(storeV2.listEvents(20).some((e) => e.kind === 'silent_skip')).toBe(false)
+
+    await mgrV2.stop()
+    storeV2.close()
+  })
+
+  it('does not falsely silence a reattached listener turn when apply_patch or reminder prompt text mentions workmate silence', async () => {
+    const dir = makeTempDir('dsh-hot-no-false-silence-')
+    const fixture = createPersistentHostFixture()
+
+    const storeV1 = new LarkBridgeStore(dir)
+    seedBot(storeV1, dir)
+    storeV1.upsertGroup({
+      botId: 'bot-hot',
+      chatId: 'oc_hot_group',
+      chatName: '热更新测试群',
+      enabled: true,
+      replyMode: 'reply',
+      sessionMode: 'thread',
+      listener: {
+        enabled: true,
+        name: '告警排查',
+        prompt: '排查告警',
+        allowSilentEmptyReply: true,
+        sessionMode: 'thread',
+      },
+    })
+    const ctxV1 = fixture.makePluginCtx()
+    const tV1 = makeMockTransport()
+    const mgrV1 = new LarkBridgeManager(
+      ctxV1,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV1,
+    )
+    mgrV1.connections.transports.set('bot-hot', {
+      config: storeV1.getBot('bot-hot')!,
+      transport: tV1.transport,
+    })
+
+    const p1 = mgrV1.inbound.handleInbound(
+      'bot-hot',
+      tV1.transport,
+      makeMsg({ messageId: 'om_alert_1', text: '服务告警通知', mentions: [] }),
+    )
+    await waitUntil(() => fixture.liveTurns.length === 1)
+    const liveTurn = fixture.liveTurns[0]!
+
+    markBridgeHotReloadSwap(dir, 'upd_no_false_silence')
+    await mgrV1.stop()
+    ctxV1.disposePluginFiber()
+    await p1
+    storeV1.close()
+
+    const storeV2 = new LarkBridgeStore(dir)
+    const ctxV2 = fixture.makePluginCtx()
+    const tV2 = makeMockTransport()
+    const mgrV2 = new LarkBridgeManager(
+      ctxV2,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV2,
+    )
+    mgrV2.connections.transports.set('bot-hot', {
+      config: storeV2.getBot('bot-hot')!,
+      transport: tV2.transport,
+    })
+
+    await mgrV2.inbound.recoverStalePendingTurns()
+    await waitUntil(() =>
+      storeV2.listEvents(20).some((e) => e.summary.includes('已无损续接后台运行中的会话')),
+    )
+
+    // Post-reattach: writing a reminder prompt mentioning `workmate silence` must NOT trigger silence
+    liveTurn.emitToolCall('c_patch', 'apply_patch', {
+      input:
+        '*** Begin Patch\n*** Add File: /Users/demo/followup-prompt.md\n+无变化时执行 workmate silence。\n*** End Patch',
+    })
+    liveTurn.emitToolResult('c_patch', 'ok')
+    liveTurn.emitToolCall('c_rem', 'bash', {
+      command:
+        "workmate reminder create --title '复核' --after 600 --prompt '若已闭环则执行 workmate silence 静默'",
+    })
+    liveTurn.emitToolResult('c_rem', '{"ok":true}')
+    liveTurn.complete('止损建议与根因分析报告')
+    await mgrV2.inbound.waitForRecoveries()
+
+    expect(tV2.sentReplies.map((r) => r.text)).toEqual(['止损建议与根因分析报告'])
+    expect(storeV2.listEvents(20).some((e) => e.kind === 'silent_skip')).toBe(false)
 
     await mgrV2.stop()
     storeV2.close()

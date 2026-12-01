@@ -75,6 +75,12 @@ export interface TurnCotControllerOptions {
   readonly toolResultEnabled: boolean
   readonly flushIntervalMs?: number
   readonly finishTimeoutMs?: number
+  /**
+   * Optional existing open CoT bubble persisted across a lossless hot-reload
+   * handoff so reloaded turns append into the same Feishu bubble without
+   * marking it `Task failed` or spawning a duplicate bubble.
+   */
+  readonly existingCot?: CreateCotMessageResult
   readonly canPublish?: () => boolean
   readonly onCreated?: (info: CreateCotMessageResult) => void
   readonly onSettled?: () => void
@@ -115,6 +121,7 @@ export class TurnCotController {
   private readonly seenToolResults = new Set<string>()
   private readonly toolResultLanguages = new Map<string, string>()
   private readonly streamedStepKeys = new Set<string>()
+  private readonly reasoningIdPrefix: string
   private readonly firstReasoningId: string
 
   private cotId?: string
@@ -135,7 +142,16 @@ export class TurnCotController {
   constructor(private readonly opts: TurnCotControllerOptions) {
     this.flushIntervalMs = Math.max(20, opts.flushIntervalMs ?? DEFAULT_STREAM_FLUSH_MS)
     this.finishTimeoutMs = Math.max(200, opts.finishTimeoutMs ?? DEFAULT_FINISH_TIMEOUT_MS)
-    this.firstReasoningId = `reasoning-${opts.runId}-1`
+    if (opts.existingCot?.cotId && opts.existingCot?.messageId) {
+      this.cotId = opts.existingCot.cotId
+      this.cotMessageId = opts.existingCot.messageId
+      this.prologueQueued = true
+      this.reasoningIdPrefix = `reasoning-${opts.runId}-r${Date.now().toString(36)}`
+      this.firstReasoningId = `${this.reasoningIdPrefix}-1`
+    } else {
+      this.reasoningIdPrefix = `reasoning-${opts.runId}`
+      this.firstReasoningId = `${this.reasoningIdPrefix}-1`
+    }
   }
 
   get entity(): CreateCotMessageResult | undefined {
@@ -204,10 +220,41 @@ export class TurnCotController {
     return this.finishPromise
   }
 
+  /**
+   * Pause streaming for a lossless hot-reload handoff without completing or
+   * erroring the open Feishu CoT bubble. Persisted `cotId` / `cotMessageId`
+   * remain intact so the reloaded plugin can continue appending to the same
+   * bubble until the turn genuinely finishes.
+   */
+  pauseForHandoff(
+    options: { readonly notice?: string; readonly timeoutMs?: number } = {},
+  ): Promise<void> {
+    if (this.finishPromise) return this.finishPromise
+
+    this.clearFlushTimer()
+    this.closeOpenStream()
+    this.finishRequested = {
+      status: 'done',
+      ...(options.notice ? { notice: options.notice } : {}),
+    }
+
+    if (!this.cotId && !this.pumping && this.queuedEvents.length === 0) {
+      this.settled = true
+      this.disabled = true
+      this.finishPromise = Promise.resolve()
+      return this.finishPromise
+    }
+
+    const work = this.runHandoffPauseWork(options.notice)
+    const timeoutMs = Math.max(100, options.timeoutMs ?? this.finishTimeoutMs)
+    this.finishPromise = this.waitWithTimeout(work, timeoutMs)
+    return this.finishPromise
+  }
+
   private nextReasoningId(): string {
     this.nodeCounter += 1
     if (this.nodeCounter === 1) return this.firstReasoningId
-    return `reasoning-${this.opts.runId}-${this.nodeCounter}`
+    return `${this.reasoningIdPrefix}-${this.nodeCounter}`
   }
 
   private ensurePrologue(): void {
@@ -548,6 +595,46 @@ export class TurnCotController {
     }
   }
 
+  private async runHandoffPauseWork(notice?: string): Promise<void> {
+    try {
+      if (this.pumpDonePromise) {
+        await this.pumpDonePromise
+      }
+      if (!this.cotId || !this.cotMessageId || this.disabled) {
+        return
+      }
+      let alreadyTerminal = false
+      if (this.queuedEvents.length > 0) {
+        const pending = this.queuedEvents.splice(0, this.queuedEvents.length)
+        const res = await this.opts.transport.appendCotEvents(
+          this.cotId,
+          this.cotMessageId,
+          pending,
+        )
+        alreadyTerminal = res.alreadyTerminal
+      }
+      if (!alreadyTerminal && notice) {
+        const noticeEvents = buildCotReasoningMessageEvents(
+          `reasoning-handoff-${Date.now()}`,
+          notice,
+        )
+        await this.opts.transport.appendCotEvents(this.cotId, this.cotMessageId, noticeEvents)
+      }
+      this.opts.log?.(
+        'info',
+        `CoT bubble paused for hot-reload handoff on run ${this.opts.runId}: cotId=${this.cotId}`,
+      )
+    } catch (err) {
+      this.opts.log?.(
+        'warn',
+        `CoT handoff pause failed for ${this.cotId ?? 'uncreated'}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      this.disabled = true
+      this.settled = true
+    }
+  }
+
   private async waitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -578,7 +665,7 @@ export async function closeOrphanCotBubble(
   },
 ): Promise<void> {
   if (!input.cotId || !input.messageId) return
-  if (input.reason === 'error' && input.notice) {
+  if (input.notice) {
     try {
       const noticeEvents = buildCotReasoningMessageEvents(
         `reasoning-orphan-${Date.now()}`,
