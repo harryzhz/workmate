@@ -1214,6 +1214,7 @@ export type RoutingDecision =
       readonly workingDir: string
       readonly workspaceName: string
       readonly replyMode: GroupReplyMode
+      readonly silentIfIdle?: boolean
     }
   | {
       readonly action: 'agent'

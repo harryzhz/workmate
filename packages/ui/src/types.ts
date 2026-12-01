@@ -447,6 +447,7 @@ export interface DirectoryBrowseResult {
 
 export interface BotStatusView {
   botId: string
+  botOpenId?: string
   avatarUrl?: string
   connected: boolean
   enabled: boolean
@@ -629,6 +630,34 @@ export interface GroupListenerRule {
   debounceSeconds?: number
 }
 
+export interface CollabPeerEntry {
+  openId: string
+  name: string
+  larkAppId?: string
+  roleSummary: string
+  allowHandoff: boolean
+  allowAsk: boolean
+}
+
+export interface GroupCollabConfig {
+  enabled: boolean
+  coordinatorOpenId?: string
+  maxHops: number
+  multiMentionWaitSec: number
+  peers: CollabPeerEntry[]
+}
+
+export interface GroupCollabCandidate {
+  openId: string
+  name: string
+  larkAppId?: string
+  avatarUrl?: string
+  isLocal: boolean
+  localBotId?: string
+  connected?: boolean
+  defaultRoleSummary?: string
+}
+
 export interface GroupConfig {
   key: string
   botId: string
@@ -660,6 +689,7 @@ export interface GroupConfig {
   router?: GroupRouterConfig
   role: GroupRoleConfig
   listener: GroupListenerRule
+  collab?: GroupCollabConfig
 }
 
 export interface GroupView {

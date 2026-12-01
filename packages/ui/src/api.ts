@@ -16,6 +16,7 @@ import type {
   ExposedRuntimePreset,
   GeneratePromptRequest,
   GeneratePromptResponse,
+  GroupCollabCandidate,
   GroupConfig,
   GroupView,
   ImportExistingBotInput,
@@ -378,10 +379,20 @@ export const bridgeApi = {
   syncAllChats: async () => (await post<{ syncedCount: number }>('/sync-chats')).syncedCount,
   groupMembers: async (botId: string, chatId: string) =>
     (await request<{ members: ChatMemberItem[] }>(`/groups/${seg(botId)}/${seg(chatId)}/members`)).members,
-  saveGroup: (group: GroupConfig) =>
-    put<{ group: GroupConfig; listenerTemplates: ListenerTemplate[] }>(
+  groupCollabCandidates: async (botId: string, chatId: string) =>
+    (
+      await request<{ candidates: GroupCollabCandidate[] }>(
+        `/groups/${seg(botId)}/${seg(chatId)}/collab/candidates`,
+      )
+    ).candidates,
+  saveGroup: (group: GroupConfig, options?: { syncLocalPeers?: boolean }) =>
+    put<{
+      group: GroupConfig
+      syncedLocalBotIds?: string[]
+      listenerTemplates: ListenerTemplate[]
+    }>(
       `/groups/${seg(group.botId)}/${seg(group.chatId)}`,
-      group,
+      options?.syncLocalPeers ? { ...group, syncLocalPeers: true } : group,
     ),
   resetGroup: (botId: string, chatId: string) => del(`/groups/${seg(botId)}/${seg(chatId)}`),
 

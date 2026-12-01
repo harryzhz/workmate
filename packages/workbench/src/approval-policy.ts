@@ -149,6 +149,12 @@ export function resolveFeishuApprovalOrigin(
     const chatName =
       execTurn.chatName || host.store.resolveChatName(execTurn.botId, execTurn.chatId)
     const isBotSender = execTurn.senderType === 'bot'
+    const effectiveRequesterOpenId = isBotSender
+      ? execTurn.originHumanOpenId
+      : execTurn.senderOpenId
+    const effectiveRequesterName = isBotSender
+      ? execTurn.originHumanName
+      : execTurn.senderName
     return {
       bot,
       origin: {
@@ -169,8 +175,8 @@ export function resolveFeishuApprovalOrigin(
           : {}),
         ...(execTurn.replyToMessageId ? { replyToMessageId: execTurn.replyToMessageId } : {}),
       },
-      ...(!isBotSender && execTurn.senderOpenId ? { requesterOpenId: execTurn.senderOpenId } : {}),
-      ...(!isBotSender && execTurn.senderName ? { requesterName: execTurn.senderName } : {}),
+      ...(effectiveRequesterOpenId ? { requesterOpenId: effectiveRequesterOpenId } : {}),
+      ...(effectiveRequesterName ? { requesterName: effectiveRequesterName } : {}),
     }
   }
 

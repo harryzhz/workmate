@@ -86,7 +86,26 @@ workmate send --card-file ./.workmate/tmp/card.json
 
 > 多行正文请使用单引号 `<<'EOF'` heredoc 或 `--content-file <UTF-8文件>`，避免在命令行参数中手写字面量 `\n`。
 
-### 5. 读取历史消息与被引用消息（含附件下载）
+### 5. 多智能体协作（`peer`）
+
+仅当本群在「实验性 → 多智能体协作」中开启并配置白名单伙伴后可用。交棒采用**回合末自动投递（Turn-End Dispatch）**：你在本轮执行中调用 `workmate peer handoff` 暂存交棒摘要与外部产物链接，然后正常输出本轮主回复，系统会在主回复发出后自动向目标伙伴发送标准飞书 `@` 交棒消息（严禁在正文里手写多个 `@Bot` 触发多路并发，也严禁在话题中粘贴大段代码或日志）。
+
+```bash
+# 查看本群已授权协作伙伴与路由模式（local / feishu）
+workmate peer list
+
+# 公开交棒给白名单伙伴（可附带 Git 分支/PR、飞书文档或附件，主回复发出后自动投递）
+workmate peer handoff \
+  --to "<伙伴名称或 openId>" \
+  --summary "已完成方案评审，请接力核查实现细节与边界测试" \
+  --pr "https://github.com/org/repo/pull/123" \
+  --doc "https://example.feishu.cn/docx/xxx"
+```
+
+- 收到 `<peer_collab final_round="true">` 时为收尾轮，系统会硬拒绝继续 `handoff`，请汇总结论与分歧并 `@发起人` 由人类拍板。
+- 若对方仅回复「收到/同意/辛苦了」等纯客套话，系统会自动静默跳过；人类在协作话题发送裸 `/cancel` 可立即停止所有运行中的协作伙伴。
+
+### 6. 读取历史消息与被引用消息（含附件下载）
 
 ```bash
 # 读取当前话题（或群聊）最近 30 条消息；传 --thread none 读取整群主消息流
@@ -98,7 +117,7 @@ workmate message om_xxx
 workmate message om_xxx --raw --download-dir ./.workmate/attachments/quoted
 ```
 
-### 6. 一次性跟进提醒（`reminder`）与隔离工作树（`worktree`）
+### 7. 一次性跟进提醒（`reminder`）与隔离工作树（`worktree`）
 
 `reminder` 单次到期触发后自动归档，默认继承创建会话的群聊/话题或私聊路由；**群聊提醒必须至少指定一位主负责人（`--mention <open_id:负责人>`），禁止无 `@` 群发**，有需要周知的发起人或关注人时使用 `--cc <open_id:抄送人>`（可重复传参）。创建前先 `reminder list` 去重，系统硬限制单链最多续查 3 次、总跨度 ≤ 14 天、单条指令 ≤ 2400 字（禁止用作无限小时级轮询）：
 
@@ -137,7 +156,7 @@ workmate worktree list
 workmate workday [YYYY-MM-DD] [--next]
 ```
 
-### 7. 管理周期性定时任务（`schedule`）
+### 8. 管理周期性定时任务（`schedule`）
 
 ```bash
 workmate schedule list
@@ -154,7 +173,7 @@ workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> --mode chat --
 workmate schedule run <scheduleId>
 ```
 
-### 8. 跨运行时团队长期记忆（`memory`）
+### 9. 跨运行时团队长期记忆（`memory`）
 
 Memory 为所有原生与外部运行时提供统一的长期记忆库（四类分类：`feedback` 纠偏规则、`user` 用户偏好、`project` 项目决策、`reference` 外部指针；三级作用域：`bot` 全局、`chat` 群聊、`workspace` 工作区；支持双时态纠偏 `supersede`）。写入时将 `--title` 写为自包含核心结论或触发词（建议 ≤ 35 字）：
 
@@ -179,7 +198,7 @@ workmate memory verify <memoryId1> [<memoryId2> ...] [--bot <botId>]
 workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
 ```
 
-### 9. 高危操作审批、结构化静默与运维自检
+### 10. 高危操作审批、结构化静默与运维自检
 
 ```bash
 # 向当前飞书群/私聊发送高危操作交互审批卡片并阻塞等待（批准返回退出码 0，拒绝/超时返回退出码 2）

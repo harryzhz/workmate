@@ -34,9 +34,18 @@ export class PeerHopTracker {
     return entry.count
   }
 
-  recordPeerHop(botId: string, chatId: string, threadAnchor: string, nowMs = Date.now()): number {
+  recordPeerHop(
+    botId: string,
+    chatId: string,
+    threadAnchor: string,
+    nowMs = Date.now(),
+    minPriorCount = 0,
+  ): number {
     const key = this.keyOf(botId, chatId, threadAnchor)
-    const prev = this.getHopCount(botId, chatId, threadAnchor, nowMs)
+    const prev = Math.max(
+      this.getHopCount(botId, chatId, threadAnchor, nowMs),
+      Math.max(0, Math.floor(minPriorCount)),
+    )
     const next = prev + 1
     this.entries.delete(key)
     this.entries.set(key, { count: next, updatedAtMs: nowMs })

@@ -7,6 +7,16 @@ export const DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC = 8
 export const MIN_COLLAB_MULTI_MENTION_WAIT_SEC = 3
 export const MAX_COLLAB_MULTI_MENTION_WAIT_SEC = 20
 
+export const PeerArtifactKindSchema = z.enum(['doc', 'pr', 'branch', 'file', 'url', 'issue'])
+export type PeerArtifactKind = z.infer<typeof PeerArtifactKindSchema>
+
+export const PeerArtifactRefSchema = z.object({
+  kind: PeerArtifactKindSchema,
+  value: z.string().trim().min(1),
+  label: z.string().trim().optional(),
+})
+export type PeerArtifactRef = z.output<typeof PeerArtifactRefSchema>
+
 export const CollabPeerEntrySchema = z.object({
   openId: z.string().trim().min(1),
   larkAppId: z.string().trim().default(''),
@@ -52,4 +62,35 @@ export interface PeerCollabTurnMeta {
   readonly hopCount: number
   readonly maxHops: number
   readonly finalRound: boolean
+}
+
+export interface PeerCollabEventRecord {
+  readonly id: string
+  readonly traceId?: string
+  readonly kind: 'handoff' | 'ask' | 'cancel' | 'backoff' | 'blocked'
+  readonly mode: 'local' | 'feishu'
+  readonly chatId: string
+  readonly threadAnchor?: string
+  readonly fromBotId: string
+  readonly fromOpenId?: string
+  readonly toBotId?: string
+  readonly toOpenId?: string
+  readonly hopCount?: number
+  readonly maxHops?: number
+  readonly status: 'ok' | 'silenced' | 'timeout' | 'cancelled' | 'error'
+  readonly summary: string
+  readonly artifacts?: readonly PeerArtifactRef[]
+  readonly durationMs?: number
+  readonly createdAtMs: number
+}
+
+export interface GroupCollabCandidate {
+  readonly openId: string
+  readonly name: string
+  readonly larkAppId?: string
+  readonly avatarUrl?: string
+  readonly isLocal: boolean
+  readonly localBotId?: string
+  readonly defaultRoleSummary?: string
+  readonly connected?: boolean
 }

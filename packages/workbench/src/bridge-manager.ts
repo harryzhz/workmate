@@ -55,6 +55,7 @@ import { InstanceLock } from './instance-lock.js'
 import { MemoryService } from './memory-service.js'
 import { ObservabilityService } from './observability-service.js'
 import type { ObservabilityPayload, ObservabilityWindow } from './observability-types.js'
+import { PeerCollabService } from './peer/collab-service.js'
 import { PluginUpdateService } from './plugin-updater.js'
 import {
   PromptGeneratorService,
@@ -76,6 +77,7 @@ import { SessionTitleGuard } from './session-title-guard.js'
 import { LarkSessionViewerService } from './session-viewer.js'
 import type { SplitBrainDetector } from './split-brain-detector.js'
 import type { LarkBridgeStore } from './store.js'
+import { DEFAULT_PEER_COLLAB_RETENTION_MS } from './storage/peer-collab-repo.js'
 import { TriageSessionRecorder } from './triage-session-recorder.js'
 import { LlmTriageService } from './triage-service.js'
 import { runTurnAndCollectReply } from './turn-runner.js'
@@ -147,6 +149,7 @@ export class LarkBridgeManager {
   readonly sessions: SessionCoordinator
   readonly runtimeLimiter: RuntimeConcurrencyLimiter
   readonly triage: LlmTriageService
+  readonly peerCollab: PeerCollabService
   readonly inbound: InboundPipeline
   readonly facade: AgentToolFacade
   readonly titleGuard: SessionTitleGuard
@@ -284,6 +287,14 @@ export class LarkBridgeManager {
     })
     this.memory = new MemoryService(config.dataDir, store)
 
+    this.peerCollab = new PeerCollabService({
+      ctx,
+      store,
+      connections: this.connections,
+      getFacade: () => this.facade,
+      getInbound: () => this.inbound,
+    })
+
     this.inbound = new InboundPipeline({
       ctx,
       dataDir: config.dataDir,
@@ -298,6 +309,7 @@ export class LarkBridgeManager {
         : {}),
       memory: this.memory,
       triage: this.triage,
+      peerCollab: this.peerCollab,
       titleGuard: this.titleGuard,
       shutdownSignal: this.shutdownController.signal,
       isDisposed: () => this.disposed,
@@ -609,6 +621,13 @@ export class LarkBridgeManager {
               }),
             )
             .finally(() => {
+              try {
+                this.store.pruneOldPeerCollabEvents?.(
+                  Date.now() - DEFAULT_PEER_COLLAB_RETENTION_MS,
+                )
+              } catch {
+                // Best-effort retention pruning.
+              }
               this.maybeCheckpointWal()
             })
         },

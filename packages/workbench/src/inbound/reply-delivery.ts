@@ -347,8 +347,15 @@ export class TurnReplyDelivery {
       return { dispose: acquired.disposeAfter, archive: false }
     }
 
+    const clearBatchPendingHandoffs = () => {
+      for (const item of batchItems) {
+        item.activeTurn.pendingHandoff = undefined
+      }
+    }
+
     const disabledScope = this.registry.getBatchDisabledScope(bot.id, batchItems)
     if (disabledScope) {
+      clearBatchPendingHandoffs()
       this.host.store.recordEvent({
         botId: bot.id,
         chatId: latestItem.msg.chatId,
@@ -368,6 +375,7 @@ export class TurnReplyDelivery {
     }
 
     if (this.registry.isBatchUserCancelled(batchItems)) {
+      clearBatchPendingHandoffs()
       this.host.store.recordEvent({
         botId: bot.id,
         chatId: latestItem.msg.chatId,
@@ -397,6 +405,7 @@ export class TurnReplyDelivery {
       }
     }
     if (survivingItems.length === 0) {
+      clearBatchPendingHandoffs()
       this.host.store.recordEvent({
         botId: bot.id,
         chatId: latestItem.msg.chatId,
@@ -474,6 +483,7 @@ export class TurnReplyDelivery {
     const normalizedQueueWaitMs = Math.min(latencyMs, Math.max(0, Math.round(queueWaitMs)))
     const normalizedExecMs = Math.min(latencyMs, Math.max(0, Math.round(execMs)))
     if (isSilentSkip) {
+      clearBatchPendingHandoffs()
       const silenceSource = silencedItem ? 'control' : 'sentinel'
       this.host.store.recordMetric({
         botId: bot.id,
@@ -516,9 +526,10 @@ export class TurnReplyDelivery {
         ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
         : undefined
       let deliveredRouteKey = effectiveDecision.routeKey
+      let sentReply: SendLarkReplyResult | undefined
       if (hasFinalText || intermediateSentCount === 0) {
         try {
-          deliveredRouteKey = await this.deliverReply(
+          const delivered = await this.deliverReply(
             bot,
             transport,
             deliveryItem.msg,
@@ -529,7 +540,10 @@ export class TurnReplyDelivery {
             fallbackText,
             acquired.agent.session,
           )
+          deliveredRouteKey = delivered.routeKey
+          sentReply = delivered.sent
         } catch (err) {
+          clearBatchPendingHandoffs()
           if (isLarkMessageRecalledError(err)) {
             deliveryItem.activeTurn.reactionRemoved = true
             this.host.store.recordEvent({
@@ -598,6 +612,38 @@ export class TurnReplyDelivery {
         kind: 'reply',
         summary: replySummary + batchSuffix,
       })
+
+      let stagedHandoff = latestItem.activeTurn.pendingHandoff
+      let stagedHopIndex = latestItem.activeTurn.peerCollabHopIndex ?? 0
+      for (const item of batchItems) {
+        if (item.activeTurn.pendingHandoff) {
+          stagedHandoff = item.activeTurn.pendingHandoff
+          stagedHopIndex = item.activeTurn.peerCollabHopIndex ?? stagedHopIndex
+        }
+        item.activeTurn.pendingHandoff = undefined
+      }
+      if (stagedHandoff && this.host.peerCollab) {
+        try {
+          await this.host.peerCollab.dispatchStagedHandoff({
+            bot,
+            transport,
+            msg: deliveryItem.msg,
+            decision: effectiveDecision,
+            pending: stagedHandoff,
+            traceId: latestItem.traceId,
+            sessionId: acquired.sessionId,
+            deliveredRouteKey,
+            ...(sentReply ? { sentReply } : {}),
+            replyText: normalizedReply,
+            hopIndex: stagedHopIndex,
+          })
+        } catch (err) {
+          // Handoff error is already recorded by PeerCollabService; never fail the settled main reply.
+          this.host.ctx.logger.warn(
+            `[workmate][trace=${latestItem.traceId}][bot=${bot.id}] turn-end staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      }
     }
 
     const currentBinding =
@@ -638,6 +684,10 @@ export class TurnReplyDelivery {
       trackedSessionId,
       err,
     } = input
+    activeTurn.pendingHandoff = undefined
+    for (const item of batchItems) {
+      item.activeTurn.pendingHandoff = undefined
+    }
     const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
     const latestItem = batchItems[batchItems.length - 1]
     const targetTurn = latestItem?.activeTurn ?? activeTurn
@@ -1033,7 +1083,7 @@ export class TurnReplyDelivery {
     groupConfig?: LarkGroupConfig,
     fallbackText?: string,
     session?: Session,
-  ): Promise<string> {
+  ): Promise<{ readonly routeKey: string; readonly sent?: SendLarkReplyResult }> {
     const text =
       normalizeReplyText(replyText, { allowSilentSentinel: true }) ||
       fallbackText ||
@@ -1066,7 +1116,8 @@ export class TurnReplyDelivery {
       ...(card ? { card } : { text }),
     })
     this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
-    return this.syncReplyRouteAliases(bot, msg, decision, sent)
+    const routeKey = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    return { routeKey, ...(sent ? { sent } : {}) }
   }
 
   collectReplyAliasKeys(

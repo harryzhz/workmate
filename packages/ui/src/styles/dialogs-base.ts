@@ -233,4 +233,69 @@ body > [role='presentation']:has(> [role='dialog'][aria-modal='true'])
   cursor: pointer;
 }
 .fb-advanced-section { padding-top: 12px; }
+
+/* Experimental: multi-agent collaboration peer checklist inside GroupConfigDialog */
+.fb-collab-peers-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fb-collab-peer-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-collab-peer-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-collab-peer-item:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+.fb-collab-peer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.fb-collab-peer-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.fb-collab-peer-name {
+  font-size: 13.5px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-collab-peer-role {
+  box-sizing: border-box;
+  width: 100%;
+  padding-left: 36px;
+}
+.fb-collab-role-input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+.fb-collab-empty {
+  padding: 12px 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
 `

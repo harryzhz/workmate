@@ -555,9 +555,13 @@ function WorkmateWorkbenchPage() {
         triageDefaults={data.triageDefaults}
         onClose={() => setEditingGroup(null)}
         onProfilesChanged={data.refreshRuntimes}
-        onSave={async (config) => {
-          await bridgeApi.saveGroup(config)
-          setToast({ text: '已保存', ok: true })
+        onSave={async (config, opts) => {
+          const res = await bridgeApi.saveGroup(config, opts)
+          const synced = res.syncedLocalBotIds?.length ?? 0
+          setToast({
+            text: synced > 0 ? `已保存，并同步 ${synced} 个本机同群伙伴` : '已保存',
+            ok: true,
+          })
           await data.refresh()
         }}
       />

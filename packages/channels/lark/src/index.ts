@@ -151,10 +151,23 @@ export {
   MIN_COLLAB_MULTI_MENTION_WAIT_SEC,
   CollabPeerEntrySchema,
   GroupCollabConfigSchema,
+  PeerArtifactKindSchema,
+  PeerArtifactRefSchema,
   type CollabPeerEntry,
+  type GroupCollabCandidate,
   type GroupCollabConfig,
+  type PeerArtifactKind,
+  type PeerArtifactRef,
+  type PeerCollabEventRecord,
   type PeerCollabTurnMeta,
 } from './peer-collab-types.js'
+export {
+  countPriorPeerCollabHops,
+  findLastHumanSenderInHistory,
+  formatFeishuHandoffMessageText,
+  isBareCollabCancelMessage,
+  isPurePoliteClosingText,
+} from './peer-collab.js'
 export {
   composePeerCollabTurnReminder,
   evaluateBotDirectMention,
