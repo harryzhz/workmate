@@ -1,6 +1,7 @@
 import { AUTOMATION_AND_UPDATES_CSS } from './styles/automation-and-updates.js'
 import { COCKPIT_AND_ROUTING_CSS } from './styles/cockpit-and-routing.js'
 import { DIALOGS_BASE_CSS } from './styles/dialogs-base.js'
+import { DREAMING_DRAWER_CSS } from './styles/dreaming-drawer.js'
 import { INTERACTIVE_AND_RESPONSIVE_CSS } from './styles/interactive-and-responsive.js'
 import { LAYOUT_AND_FIELDS_CSS } from './styles/layout-and-fields.js'
 import { MEMORY_CSS } from './styles/memory.js'
@@ -17,6 +18,7 @@ export const WORKMATE_UI_CSS = [
   LAYOUT_AND_FIELDS_CSS,
   DIALOGS_BASE_CSS,
   MEMORY_CSS,
+  DREAMING_DRAWER_CSS,
   AUTOMATION_AND_UPDATES_CSS,
   COCKPIT_AND_ROUTING_CSS,
   INTERACTIVE_AND_RESPONSIVE_CSS,

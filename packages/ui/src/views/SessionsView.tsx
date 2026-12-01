@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Button, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   CountSegmentedSwitch,
   FilterTabs,
@@ -7,15 +7,13 @@ import {
   OverflowMenu,
   resolveEffectiveBotId,
 } from '../components/fields.js'
-import { resolveModelDisplayName, resolveRuntimeDisplayName } from '../components/options.js'
-import { cleanSummaryDetail } from '../components/ExperimentalSection.js'
+import { resolveRuntimeDisplayName } from '../components/options.js'
 import { resolveNativeModelLabel } from '../components/TriageConfigFields.js'
 import { formatDuration, formatTime } from '../state.js'
 import type {
   AuditEvent,
   AuditEventKind,
   BotRecord,
-  DreamSession,
   ModelGroup,
   RuntimeOption,
   SessionBinding,
@@ -24,13 +22,12 @@ import type {
 import { eventTag } from './OverviewView.js'
 
 type Pane = 'sessions' | 'events'
-export type SessionFilter = 'all' | 'chat' | 'triage' | 'dreaming'
+export type SessionFilter = 'all' | 'chat' | 'triage'
 export type EventFilter = 'all' | AuditEventKind
 
 export type UnifiedSessionRow =
   | { readonly kind: 'chat'; readonly lastActivityMs: number; readonly binding: SessionBinding }
   | { readonly kind: 'triage'; readonly lastActivityMs: number; readonly triage: TriageSession }
-  | { readonly kind: 'dreaming'; readonly lastActivityMs: number; readonly dream: DreamSession }
 
 export const EVENT_FILTERS: ReadonlyArray<{ value: EventFilter; label: string }> = [
   { value: 'all', label: '全部' },
@@ -43,7 +40,6 @@ export const EVENT_FILTERS: ReadonlyArray<{ value: EventFilter; label: string }>
 
 export function mergeSessionRows(
   bindings: readonly SessionBinding[],
-  dreamSessions: readonly DreamSession[],
   filter: SessionFilter,
   triageSessions: readonly TriageSession[] = [],
 ): UnifiedSessionRow[] {
@@ -56,11 +52,6 @@ export function mergeSessionRows(
   if (filter === 'all' || filter === 'triage') {
     for (const triage of triageSessions) {
       rows.push({ kind: 'triage', lastActivityMs: triage.lastActivityMs, triage })
-    }
-  }
-  if (filter === 'all' || filter === 'dreaming') {
-    for (const dream of dreamSessions) {
-      rows.push({ kind: 'dreaming', lastActivityMs: dream.lastActivityMs, dream })
     }
   }
   return rows.sort((a, b) => b.lastActivityMs - a.lastActivityMs)
@@ -84,26 +75,17 @@ export function filterSessionRows(
         (b.listenerName ?? '').toLowerCase().includes(q)
       )
     }
-    if (row.kind === 'triage') {
-      const t = row.triage
-      return (
-        (t.chatName ?? '').toLowerCase().includes(q) ||
-        t.chatId.toLowerCase().includes(q) ||
-        (t.senderName ?? '').toLowerCase().includes(q) ||
-        t.reason.toLowerCase().includes(q) ||
-        (t.errorCode ?? '').toLowerCase().includes(q) ||
-        (t.errorMessage ?? '').toLowerCase().includes(q) ||
-        (t.botName ?? '').toLowerCase().includes(q) ||
-        t.botId.toLowerCase().includes(q) ||
-        (t.listenerName ?? '').toLowerCase().includes(q)
-      )
-    }
-    const d = row.dream
+    const t = row.triage
     return (
-      (d.botName ?? '').toLowerCase().includes(q) ||
-      d.botId.toLowerCase().includes(q) ||
-      d.workspaceName.toLowerCase().includes(q) ||
-      (d.summary ?? '').toLowerCase().includes(q)
+      (t.chatName ?? '').toLowerCase().includes(q) ||
+      t.chatId.toLowerCase().includes(q) ||
+      (t.senderName ?? '').toLowerCase().includes(q) ||
+      t.reason.toLowerCase().includes(q) ||
+      (t.errorCode ?? '').toLowerCase().includes(q) ||
+      (t.errorMessage ?? '').toLowerCase().includes(q) ||
+      (t.botName ?? '').toLowerCase().includes(q) ||
+      t.botId.toLowerCase().includes(q) ||
+      (t.listenerName ?? '').toLowerCase().includes(q)
     )
   })
 }
@@ -148,7 +130,6 @@ function triageActionTag(t: TriageSession) {
 
 export function SessionsView({
   bindings,
-  dreamSessions,
   triageSessions = [],
   events,
   bots = [],
@@ -156,13 +137,11 @@ export function SessionsView({
   models = [],
   onOpen,
   onUnbind,
-  onDeleteDreamSession,
   onDeleteTriageSession,
   onClearTriageSessions,
   onRotateViewerSecret,
 }: {
   bindings: readonly SessionBinding[]
-  dreamSessions: readonly DreamSession[]
   triageSessions?: readonly TriageSession[]
   events: readonly AuditEvent[]
   bots?: readonly BotRecord[]
@@ -170,7 +149,6 @@ export function SessionsView({
   models?: readonly ModelGroup[]
   onOpen: (sessionId: string) => void
   onUnbind: (binding: SessionBinding) => void
-  onDeleteDreamSession?: (session: DreamSession) => void
   onDeleteTriageSession?: (session: TriageSession) => void
   onClearTriageSessions?: () => void
   onRotateViewerSecret?: () => void
@@ -185,10 +163,6 @@ export function SessionsView({
   const botBindings = useMemo(
     () => (effectiveBotId ? bindings.filter((b) => b.botId === effectiveBotId) : bindings),
     [bindings, effectiveBotId],
-  )
-  const botDreamSessions = useMemo(
-    () => (effectiveBotId ? dreamSessions.filter((d) => d.botId === effectiveBotId) : dreamSessions),
-    [dreamSessions, effectiveBotId],
   )
   const botTriageSessions = useMemo(
     () => (effectiveBotId ? triageSessions.filter((t) => t.botId === effectiveBotId) : triageSessions),
@@ -206,14 +180,9 @@ export function SessionsView({
     [botEvents, kind, query],
   )
   const visibleSessions = useMemo(
-    () =>
-      filterSessionRows(
-        mergeSessionRows(botBindings, botDreamSessions, sessionFilter, botTriageSessions),
-        query,
-      ),
-    [botBindings, botDreamSessions, sessionFilter, botTriageSessions, query],
+    () => filterSessionRows(mergeSessionRows(botBindings, sessionFilter, botTriageSessions), query),
+    [botBindings, sessionFilter, botTriageSessions, query],
   )
-  const primarySessionCount = botBindings.length + botDreamSessions.length
   const hasFilter = Boolean(effectiveBotId || query.trim())
 
   const emptySessionText = hasFilter
@@ -222,18 +191,14 @@ export function SessionsView({
       ? '暂无活跃对话会话'
       : sessionFilter === 'triage'
         ? '暂无智能分流会话。开启智能分流并收到群消息后，每次分流判断过程会完整记录在这里'
-        : sessionFilter === 'dreaming'
-          ? '暂无 Dreaming 会话。数字伙伴定时整理或点击「立即整理」后会自动显示在这里'
-          : '暂无会话'
+        : '暂无会话'
 
   const searchPlaceholder =
     pane === 'events'
       ? '搜索日志内容、群聊或数字伙伴'
       : sessionFilter === 'triage'
         ? '搜索群聊、成员、分流原因或数字伙伴'
-        : sessionFilter === 'dreaming'
-          ? '搜索数字伙伴、工作区或整理摘要'
-          : '搜索群聊、工作区或数字伙伴'
+        : '搜索群聊、工作区或数字伙伴'
 
   return (
     <>
@@ -242,7 +207,7 @@ export function SessionsView({
           label="会话与日志"
           value={pane}
           options={[
-            { value: 'sessions', label: '会话', count: primarySessionCount },
+            { value: 'sessions', label: '会话', count: botBindings.length },
             { value: 'events', label: '运行日志' },
           ]}
           onChange={(next) => {
@@ -258,7 +223,6 @@ export function SessionsView({
               options={[
                 { value: 'chat', label: '对话', count: botBindings.length },
                 { value: 'triage', label: '智能分流', count: botTriageSessions.length },
-                { value: 'dreaming', label: 'Dreaming', count: botDreamSessions.length },
               ]}
               onChange={setSessionFilter}
             />
@@ -340,186 +304,66 @@ export function SessionsView({
               )
             }
 
-            if (row.kind === 'triage') {
-              const t = row.triage
-              const modelLabel = t.model
-                ? resolveNativeModelLabel(t.provider ?? '', t.model, models)
-                : ''
-              const errorTag =
-                t.fallback && (t.errorCode || t.errorMessage)
-                  ? `[${t.errorCode ?? 'error'}${t.errorMessage ? `: ${t.errorMessage}` : ''}]`
-                  : null
-              const metaText = [
-                t.botName || t.botId,
-                t.listenerName ? `监听「${t.listenerName}」` : null,
-                t.senderName || null,
-                modelLabel || null,
-                t.durationMs ? formatDuration(t.durationMs) : null,
-                errorTag || t.reason || null,
-              ]
-                .filter(Boolean)
-                .join(' · ')
-
-              return (
-                <div key={`triage:${t.sessionId}`} className="fb-item">
-                  <div className="fb-item-main">
-                    <div className="fb-item-title">
-                      <span>{t.chatName || t.chatId}</span>
-                      {triageActionTag(t)}
-                    </div>
-                    <div className="fb-item-meta" title={errorTag ? `${t.reason} ${errorTag}` : t.reason || metaText}>
-                      {metaText}
-                    </div>
-                  </div>
-                  <span className="fb-item-time">{formatTime(t.lastActivityMs)}</span>
-                  <div className="fb-item-side">
-                    <Button size="sm" variant="outline" onClick={() => onOpen(t.sessionId)}>
-                      查看
-                    </Button>
-                    <OverflowMenu
-                      label="分流会话更多操作"
-                      items={[
-                        ...(t.handoffSessionId
-                          ? [
-                              {
-                                id: 'open-handoff',
-                                label: '打开转交的主会话',
-                                onSelect: () => onOpen(t.handoffSessionId!),
-                              },
-                            ]
-                          : []),
-                        {
-                          id: 'copy',
-                          label: '复制会话 ID',
-                          onSelect: () => void navigator.clipboard?.writeText(t.sessionId),
-                        },
-                        ...(onDeleteTriageSession
-                          ? [
-                              { type: 'separator' as const, id: 'sep' },
-                              {
-                                id: 'delete',
-                                label: '移除记录',
-                                danger: true,
-                                onSelect: () => onDeleteTriageSession(t),
-                              },
-                            ]
-                          : []),
-                      ]}
-                    />
-                  </div>
-                </div>
-              )
-            }
-
-            const s = row.dream
-            const runtimeLabel = resolveRuntimeDisplayName(s.agentPreset, runtimes, s.runtimeProfileId)
-            const modelLabel = resolveModelDisplayName(s.agentPreset, s.model, runtimes, models)
-            const dotState =
-              s.status === 'running' ? 'ongoing' : s.status === 'failed' ? 'error' : 'done'
-            const memParts = s.memoryStats
-              ? [
-                  s.memoryStats.created > 0 ? `新增 ${s.memoryStats.created}` : null,
-                  s.memoryStats.updated > 0 ? `更新 ${s.memoryStats.updated}` : null,
-                  s.memoryStats.superseded > 0 ? `纠偏 ${s.memoryStats.superseded}` : null,
-                  s.memoryStats.archived > 0 ? `归档 ${s.memoryStats.archived}` : null,
-                  s.memoryStats.verified && s.memoryStats.verified > 0
-                    ? `核验 ${s.memoryStats.verified}`
-                    : null,
-                ].filter(Boolean)
-              : []
-            const ps = s.proactiveStats
-            const statusProgress =
-              s.status === 'running'
-                ? s.processedCount > 0
-                  ? `正在整理 ${s.processedCount} 个会话`
-                  : '正在核查记忆'
-                : s.status === 'succeeded'
-                  ? ps && ps.batchesRun > 1
-                    ? `已整理 ${s.processedCount} 个会话（${ps.batchesRun} 批）`
-                    : `已整理 ${s.processedCount} 个会话`
-                  : null
-            const cleanDreamSummary = s.summary ? cleanSummaryDetail(s.summary) : ''
+            const t = row.triage
+            const modelLabel = t.model
+              ? resolveNativeModelLabel(t.provider ?? '', t.model, models)
+              : ''
+            const errorTag =
+              t.fallback && (t.errorCode || t.errorMessage)
+                ? `[${t.errorCode ?? 'error'}${t.errorMessage ? `: ${t.errorMessage}` : ''}]`
+                : null
             const metaText = [
-              `${runtimeLabel}${modelLabel ? ` · ${modelLabel}` : ''}`,
-              `工作区 ${s.workspaceName}`,
-              statusProgress,
-              ps && ps.backlogRemaining > 0 ? `剩余积压 ${ps.backlogRemaining}` : null,
-              s.durationMs ? formatDuration(s.durationMs) : null,
-              cleanDreamSummary || null,
+              t.botName || t.botId,
+              t.listenerName ? `监听「${t.listenerName}」` : null,
+              t.senderName || null,
+              modelLabel || null,
+              t.durationMs ? formatDuration(t.durationMs) : null,
+              errorTag || t.reason || null,
             ]
               .filter(Boolean)
               .join(' · ')
 
             return (
-              <div key={`dream:${s.sessionId}`} className="fb-item">
+              <div key={`triage:${t.sessionId}`} className="fb-item">
                 <div className="fb-item-main">
                   <div className="fb-item-title">
-                    <span>{`${s.botName || s.botId} · 记忆整理`}</span>
-                    <StateDot state={dotState} />
-                    <Tag tone="info">Dreaming</Tag>
-                    {s.status === 'running' && <Tag tone="neutral">整理中</Tag>}
-                    {s.status === 'failed' && <Tag tone="danger">失败</Tag>}
-                    {s.status === 'succeeded' && memParts.length > 0 && (
-                      <Tag tone="success">{memParts.join(' · ')}</Tag>
-                    )}
-                    {s.status === 'succeeded' && ps && ps.remindersCreated > 0 && (
-                      <Tag tone="info">{`提醒 +${ps.remindersCreated}`}</Tag>
-                    )}
-                    {s.status === 'succeeded' &&
-                      ps &&
-                      ps.remindersUpdated !== undefined &&
-                      ps.remindersUpdated > 0 && (
-                        <Tag tone="info">{`更新提醒 ${ps.remindersUpdated}`}</Tag>
-                      )}
-                    {s.status === 'succeeded' && ps && ps.worktreesCreated > 0 && (
-                      <Tag tone="info">{`分支 +${ps.worktreesCreated}`}</Tag>
-                    )}
-                    {s.status === 'succeeded' && ps?.ruleReflectionRan && (
-                      <Tag tone={ps.ruleSuggestionsCount && ps.ruleSuggestionsCount > 0 ? 'info' : 'neutral'}>
-                        {ps.ruleSuggestionsCount && ps.ruleSuggestionsCount > 0
-                          ? `规则反思 · ${ps.ruleSuggestionsCount} 项建议`
-                          : '规则反思'}
-                      </Tag>
-                    )}
-                    {s.status === 'succeeded' && s.outcome === 'no_change' && (
-                      <Tag tone="neutral">无新增变更</Tag>
-                    )}
+                    <span>{t.chatName || t.chatId}</span>
+                    {triageActionTag(t)}
                   </div>
-                  <div className="fb-item-meta" title={s.summary || metaText}>
+                  <div className="fb-item-meta" title={errorTag ? `${t.reason} ${errorTag}` : t.reason || metaText}>
                     {metaText}
                   </div>
                 </div>
-                <span className="fb-item-time">{formatTime(s.lastActivityMs)}</span>
+                <span className="fb-item-time">{formatTime(t.lastActivityMs)}</span>
                 <div className="fb-item-side">
-                  <Button size="sm" variant="outline" onClick={() => onOpen(s.sessionId)}>
-                    打开
+                  <Button size="sm" variant="outline" onClick={() => onOpen(t.sessionId)}>
+                    查看
                   </Button>
                   <OverflowMenu
-                    label="Dreaming 会话更多操作"
+                    label="分流会话更多操作"
                     items={[
-                      ...(ps?.stageSessions && ps.stageSessions.length > 1
+                      ...(t.handoffSessionId
                         ? [
-                            ...ps.stageSessions.map((st, idx) => ({
-                              id: `stage-${idx}-${st.sessionId}`,
-                              label: `打开 ${st.label}${st.durationMs > 0 ? ` (${formatDuration(st.durationMs)})` : ''}`,
-                              onSelect: () => onOpen(st.sessionId),
-                            })),
-                            { type: 'separator' as const, id: 'sep-stages' },
+                            {
+                              id: 'open-handoff',
+                              label: '打开转交的主会话',
+                              onSelect: () => onOpen(t.handoffSessionId!),
+                            },
                           ]
                         : []),
                       {
                         id: 'copy',
                         label: '复制会话 ID',
-                        onSelect: () => void navigator.clipboard?.writeText(s.sessionId),
+                        onSelect: () => void navigator.clipboard?.writeText(t.sessionId),
                       },
-                      ...(s.status !== 'running' && onDeleteDreamSession
+                      ...(onDeleteTriageSession
                         ? [
                             { type: 'separator' as const, id: 'sep' },
                             {
                               id: 'delete',
                               label: '移除记录',
                               danger: true,
-                              onSelect: () => onDeleteDreamSession(s),
+                              onSelect: () => onDeleteTriageSession(t),
                             },
                           ]
                         : []),

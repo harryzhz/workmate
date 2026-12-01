@@ -47,6 +47,7 @@ import {
 } from './session-navigation.js'
 import {
   fetchBridgeCockpit,
+  fetchBridgeDreamSessions,
   fetchBridgeGroups,
   fetchBridgeSchedulesAndReminders,
   useBridgeData,
@@ -231,6 +232,7 @@ function WorkmateCockpitPage() {
     const timer = window.setTimeout(() => {
       void fetchBridgeGroups(false).catch(() => {})
       void fetchBridgeSchedulesAndReminders(false).catch(() => {})
+      void fetchBridgeDreamSessions(false).catch(() => {})
       const singleBotId = data.bots.length === 1 ? data.bots[0]?.id : undefined
       void prefetchMemories(singleBotId)
     }, 150)
@@ -309,6 +311,7 @@ function WorkmateWorkbenchPage() {
     const timer = window.setTimeout(() => {
       void fetchBridgeCockpit(false).catch(() => {})
       void fetchBridgeSchedulesAndReminders(false).catch(() => {})
+      void fetchBridgeDreamSessions(false).catch(() => {})
       const singleBotId = data.bots.length === 1 ? data.bots[0]?.id : undefined
       void prefetchMemories(singleBotId)
     }, 150)
@@ -472,7 +475,6 @@ function WorkmateWorkbenchPage() {
         {tab === 'sessions' && (
           <SessionsView
             bindings={data.bindings}
-            dreamSessions={data.dreamSessions}
             triageSessions={data.triageSessions}
             events={data.events}
             bots={data.bots}
@@ -480,9 +482,6 @@ function WorkmateWorkbenchPage() {
             models={data.models}
             onOpen={handleOpenSession}
             onUnbind={(b) => void act(() => bridgeApi.unbind(b.routeKey), '会话已归档')}
-            onDeleteDreamSession={(s) =>
-              void act(() => bridgeApi.deleteDreamSession(s.sessionId), '已移除记录')
-            }
             onDeleteTriageSession={(s) =>
               void act(() => bridgeApi.deleteTriageSession(s.sessionId), '已移除记录')
             }
@@ -819,6 +818,9 @@ function WorkmateMemoryPage() {
         <MemoryView
           bots={data.bots}
           groups={data.groups}
+          dreamSessions={data.dreamSessions}
+          runtimes={data.runtimes}
+          models={data.models}
           selectedBotId={memoryBotId}
           onSelectedBotIdChange={setMemoryBotId}
           revision={memoryRevision}
@@ -829,6 +831,25 @@ function WorkmateMemoryPage() {
           onToast={(text, ok = true) => setToast({ text, ok })}
           onDataChanged={data.refresh}
           onOpenSession={(sid) => handleOpenSessionWithToast(sid, setToast)}
+          onDeleteDreamSession={(s) =>
+            setConfirm({
+              title: '移除此条 Dreaming 记录？',
+              description: '仅清理整理记录索引，不会删除已沉淀的长期记忆。',
+              confirmLabel: '移除记录',
+              run: async () => {
+                try {
+                  await bridgeApi.deleteDreamSession(s.sessionId)
+                  setToast({ text: '已移除记录', ok: true })
+                  await data.refresh()
+                } catch (err) {
+                  setToast({
+                    text: `操作失败：${err instanceof Error ? err.message : String(err)}`,
+                    ok: false,
+                  })
+                }
+              },
+            })
+          }
         />
       </div>
 

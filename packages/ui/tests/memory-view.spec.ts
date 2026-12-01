@@ -439,6 +439,7 @@ describe('MemoryView three-column helpers & memory API transport', () => {
     expect(resolveMemoryViewMode()).toBe('graph')
     expect(resolveMemoryViewMode('unknown')).toBe('graph')
     expect(resolveMemoryViewMode('columns')).toBe('columns')
+    expect(resolveMemoryViewMode('dreaming')).toBe('dreaming')
 
     const graphEntries: MemoryEntry[] = [
       ...entries,

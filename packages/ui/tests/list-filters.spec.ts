@@ -34,7 +34,6 @@ import {
 } from '../src/views/SessionsView.js'
 import type {
   AuditEvent,
-  DreamSession,
   GroupView,
   ReminderItem,
   ScheduleView,
@@ -269,27 +268,9 @@ describe('Unified list filter helpers (bots, automation, sessions, audit events)
         lastActivityMs: 2100,
       },
     ]
-    const dreams: DreamSession[] = [
-      {
-        sessionId: 'drm-1',
-        botId: 'bot-b',
-        botName: '运维助手',
-        workspaceName: 'repo-beta',
-        workingDir: '/Users/demo/beta',
-        agentPreset: 'standard',
-        status: 'succeeded',
-        dateKey: '2026-11-24',
-        processedCount: 3,
-        summary: '整理值班排障手册',
-        createdAtMs: 2200,
-        lastActivityMs: 2200,
-      },
-    ]
-
-    const merged = mergeSessionRows(bindings, dreams, 'all', triages)
+    const merged = mergeSessionRows(bindings, 'all', triages)
     expect(filterSessionRows(merged, 'repo-alpha')).toHaveLength(1)
     expect(filterSessionRows(merged, 'CI 失败')).toHaveLength(1)
-    expect(filterSessionRows(merged, '排障手册')).toHaveLength(1)
 
     const events: AuditEvent[] = [
       {

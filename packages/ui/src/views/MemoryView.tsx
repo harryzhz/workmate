@@ -24,9 +24,22 @@ import {
   SelectMenu,
 } from '../components/fields.js'
 import type { MemoryDialogRequest } from '../components/MemoryEditDialog.js'
+import {
+  SessionPreviewDrawer,
+  type SessionPreviewTarget,
+} from '../components/SessionPreviewDrawer.js'
 import { formatTime } from '../state.js'
-import type { BotRecord, GroupView, MemoryEntry, MemoryType } from '../types.js'
+import type {
+  BotRecord,
+  DreamSession,
+  GroupView,
+  MemoryEntry,
+  MemoryType,
+  ModelGroup,
+  RuntimeOption,
+} from '../types.js'
 import { MemoryContentBlocks } from './memory-content.js'
+import { MemoryDreamingView } from './MemoryDreamingView.js'
 import {
   buildMemoryGraph,
   collectMemoryLinkedItems,
@@ -1031,6 +1044,9 @@ export function prefetchMemories(botId?: string): Promise<void> {
 export function MemoryView({
   bots,
   groups,
+  dreamSessions = [],
+  runtimes = [],
+  models = [],
   selectedBotId,
   onSelectedBotIdChange,
   revision,
@@ -1041,9 +1057,13 @@ export function MemoryView({
   onToast,
   onDataChanged,
   onOpenSession,
+  onDeleteDreamSession,
 }: {
   bots: readonly BotRecord[]
   groups: readonly GroupView[]
+  dreamSessions?: readonly DreamSession[]
+  runtimes?: readonly RuntimeOption[]
+  models?: readonly ModelGroup[]
   selectedBotId: string
   onSelectedBotIdChange: (botId: string) => void
   revision: number
@@ -1054,6 +1074,7 @@ export function MemoryView({
   onToast: (text: string, ok?: boolean) => void
   onDataChanged: () => Promise<void>
   onOpenSession?: (sessionId: string) => void
+  onDeleteDreamSession?: (session: DreamSession) => void
 }) {
   const effectiveBotId = resolveEffectiveBotId(selectedBotId, bots)
   const singleScopedBotId = bots.length === 1 ? bots[0]!.id : effectiveBotId
@@ -1072,6 +1093,7 @@ export function MemoryView({
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [graphSelectedId, setGraphSelectedId] = useState<string | null>(null)
   const [mutatingId, setMutatingId] = useState<string | null>(null)
+  const [previewTarget, setPreviewTarget] = useState<SessionPreviewTarget | null>(null)
   const reqSeqRef = useRef(0)
 
   const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
@@ -1123,6 +1145,10 @@ export function MemoryView({
   const scopedEntries = useMemo(
     () => (effectiveBotId ? entries.filter((e) => e.botId === effectiveBotId) : entries),
     [entries, effectiveBotId],
+  )
+  const scopedDreamSessions = useMemo(
+    () => (effectiveBotId ? dreamSessions.filter((s) => s.botId === effectiveBotId) : dreamSessions),
+    [dreamSessions, effectiveBotId],
   )
   const activeScoped = useMemo(
     () => scopedEntries.filter((e) => e.status === 'active'),
@@ -1264,7 +1290,12 @@ export function MemoryView({
       )
     },
     onJumpToEntry: revealEntry,
-    ...(onOpenSession ? { onOpenSession } : {}),
+    onOpenSession: (sessionId) =>
+      setPreviewTarget({
+        sessionId,
+        eyebrow: '记忆来源会话',
+        title: '来源会话预览',
+      }),
   }
 
   const openCreate = () =>
@@ -1292,6 +1323,7 @@ export function MemoryView({
 
   const handleSwitchViewMode = (next: MemoryViewMode) => {
     setViewMode(next)
+    setPreviewTarget(null)
     if (next === 'columns' && graphSelectedId) {
       const target = entriesById.get(graphSelectedId)
       if (target) {
@@ -1312,6 +1344,7 @@ export function MemoryView({
           options={[
             { value: 'graph', label: '关系图谱', count: scopedEntries.length },
             { value: 'columns', label: '列表阅读' },
+            { value: 'dreaming', label: 'Dreaming', count: scopedDreamSessions.length },
           ]}
           onChange={handleSwitchViewMode}
         />
@@ -1400,6 +1433,21 @@ export function MemoryView({
               )
             }}
           />
+        ) : viewMode === 'dreaming' ? (
+          <MemoryDreamingView
+            bots={bots}
+            botsById={botsById}
+            dreamSessions={dreamSessions}
+            effectiveBotId={effectiveBotId}
+            onBotIdChange={handleBotChange}
+            runtimes={runtimes}
+            models={models}
+            activePreviewSessionId={previewTarget?.sessionId ?? null}
+            onPreviewSession={setPreviewTarget}
+            {...(onOpenSession ? { onOpenFullSession: onOpenSession } : {})}
+            {...(onDeleteDreamSession ? { onDeleteDreamSession } : {})}
+            onToast={onToast}
+          />
         ) : (
           <div className="fb-mem-workspace">
             <MemoryNavColumn
@@ -1479,6 +1527,18 @@ export function MemoryView({
           </div>
         )}
       </div>
+
+      <SessionPreviewDrawer
+        target={previewTarget}
+        runtimes={runtimes}
+        models={models}
+        onClose={() => setPreviewTarget(null)}
+        onSelectSessionId={(nextSessionId) =>
+          setPreviewTarget((prev) => (prev ? { ...prev, sessionId: nextSessionId } : prev))
+        }
+        {...(onOpenSession ? { onOpenFullSession: onOpenSession } : {})}
+        onToast={onToast}
+      />
     </div>
   )
 }

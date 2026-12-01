@@ -1,7 +1,7 @@
 import type { BotRecord, GroupView, MemoryEntry, MemoryType } from '../types.js'
 import { matchesMemorySearch, MEMORY_TYPE_ORDER } from './memory-model.js'
 
-export type MemoryViewMode = 'graph' | 'columns'
+export type MemoryViewMode = 'graph' | 'columns' | 'dreaming'
 
 export type MemoryGraphNodeKind = 'memory' | 'tag'
 export type MemoryGraphGroupKey = MemoryType | 'tag'
@@ -110,7 +110,8 @@ const LEXICAL_STOP_WORDS = new Set([
 ])
 
 export function resolveMemoryViewMode(raw?: string | null): MemoryViewMode {
-  return raw === 'columns' ? 'columns' : 'graph'
+  if (raw === 'columns' || raw === 'dreaming') return raw
+  return 'graph'
 }
 
 export function extractLexicalTerms(entry: Pick<MemoryEntry, 'title' | 'content'>): Map<string, number> {

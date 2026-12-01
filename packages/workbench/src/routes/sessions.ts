@@ -1,3 +1,4 @@
+import { readSessionPreview } from '../session-preview.js'
 import { ok, type LarkRouteDefinition } from './router.js'
 
 export const sessionRoutes: readonly LarkRouteDefinition[] = [
@@ -25,6 +26,36 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
         triageSessions,
         archivedSessionIds: manager.listArchivedSessionIds(),
       })
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/dream-sessions',
+    policy: 'owner_or_cli',
+    handler: ({ manager, url }) => {
+      const botId = url.searchParams.get('botId')?.trim() || undefined
+      const dreamSessions = (manager.store.listDreamSessions?.(botId) ?? []).map((s) => ({
+        ...s,
+        sessionUrl: manager.sessionWebUrl(s.sessionId, { allowGuestViewer: false }),
+      }))
+      return ok({ ok: true, dreamSessions })
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/sessions/:sessionId/preview',
+    policy: 'owner',
+    handler: async ({ ctx, params, url }) => {
+      const sessionId = params.sessionId?.trim() ?? ''
+      if (!sessionId) {
+        return ok({ ok: false, error: 'session_id_required' }, 400)
+      }
+      const rawMax = url.searchParams.get('maxEvents')
+      const parsedMax = rawMax !== null && rawMax.trim() !== '' ? Number(rawMax) : undefined
+      const preview = await readSessionPreview(ctx, sessionId, {
+        ...(parsedMax !== undefined && Number.isFinite(parsedMax) ? { maxEvents: parsedMax } : {}),
+      })
+      return ok({ ok: true, preview })
     },
   },
   {

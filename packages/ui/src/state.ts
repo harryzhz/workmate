@@ -224,6 +224,18 @@ export async function fetchBridgeSchedulesAndReminders(force = false): Promise<v
   })
 }
 
+export async function fetchBridgeDreamSessions(force = false): Promise<DreamSession[]> {
+  if (!force && isFresh('dreamSessions', MOUNT_STALE_MS) && sharedStore.fetchedAt.has('dreamSessions')) {
+    return sharedStore.data.dreamSessions
+  }
+  return runDedup('dreamSessions', async () => {
+    const dreamSessions = await bridgeApi.dreamSessions()
+    markFetched('dreamSessions')
+    patchStore((prev) => ({ ...prev, dreamSessions }))
+    return dreamSessions
+  })
+}
+
 async function fetchBridgeSessionsAndEvents(force = false): Promise<void> {
   if (!force && isFresh('sessions', MOUNT_STALE_MS)) return
   await runDedup('sessions', async () => {
@@ -232,6 +244,7 @@ async function fetchBridgeSessionsAndEvents(force = false): Promise<void> {
       bridgeApi.events(),
     ])
     markFetched('sessions')
+    markFetched('dreamSessions')
     patchStore((prev) => ({
       ...prev,
       bindings: sessionOverview.bindings,
@@ -341,7 +354,11 @@ async function refreshScope(
       return
     }
     if (scope === 'memory') {
-      await Promise.all([fetchBridgeBots(force), fetchBridgeGroups(force)])
+      await Promise.all([
+        fetchBridgeBots(force),
+        fetchBridgeGroups(force),
+        fetchBridgeDreamSessions(force),
+      ])
       return
     }
     if (scope === 'automation') {
@@ -378,7 +395,7 @@ export function prefetchScopeDependencies(
   scope: BridgeDataScope,
   workbenchTab: WorkbenchTabScope = 'bots',
 ): void {
-  if (scope === 'cockpit') {
+  if (scope === 'cockpit' || scope === 'memory') {
     void fetchBridgeRuntimes(false)
     return
   }

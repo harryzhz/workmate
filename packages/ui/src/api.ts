@@ -48,6 +48,7 @@ import type {
   ScheduleTimingInput,
   ScheduleView,
   SessionBinding,
+  SessionPreviewPayload,
   TriageSession,
   UserSearchHit,
 } from './types.js'
@@ -161,6 +162,23 @@ export const bridgeApi = {
       dreamSessions: res.dreamSessions ?? [],
       triageSessions: res.triageSessions ?? [],
     }
+  },
+  dreamSessions: async (botId?: string) => {
+    const suffix = botId?.trim() ? `?botId=${seg(botId.trim())}` : ''
+    return (await request<{ dreamSessions?: DreamSession[] }>(`/dream-sessions${suffix}`)).dreamSessions ?? []
+  },
+  sessionPreview: async (
+    sessionId: string,
+    opts?: { maxEvents?: number; signal?: AbortSignal },
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.maxEvents) qs.set('maxEvents', String(opts.maxEvents))
+    const suffix = qs.toString()
+    const res = await request<{ preview: SessionPreviewPayload }>(
+      `/sessions/${seg(sessionId)}/preview${suffix ? `?${suffix}` : ''}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    )
+    return res.preview
   },
   deleteDreamSession: (sessionId: string) => del(`/dream-sessions/${seg(sessionId)}`),
   deleteTriageSession: (sessionId: string) => del(`/triage-sessions/${seg(sessionId)}`),
