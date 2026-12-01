@@ -23,6 +23,7 @@ import { bridgeApi, configureBridgeTransport } from '../src/api.js'
 import {
   buildMemoryGraph,
   buildMemoryHierarchy,
+  buildMemoryHierarchyFromFacets,
   collectMemoryLinkedItems,
   collectTopMemoryTags,
   computeGraphNeighborhood,
@@ -42,7 +43,13 @@ import {
   resolveNavHeading,
   summarizeMemoryExcerpt,
 } from '../src/views/MemoryView.js'
-import { buildSimNodes, stepGraphPhysics } from '../src/views/memory-graph-engine.js'
+import {
+  buildSimNodes,
+  computeGraphWarmupIterations,
+  GRAPH_PHYSICS_SLEEP_ALPHA,
+  shouldStepGraphPhysics,
+  stepGraphPhysics,
+} from '../src/views/memory-graph-engine.js'
 import type { MemoryEntry } from '../src/types.js'
 
 function makeEntry(overrides: Partial<MemoryEntry> & Pick<MemoryEntry, 'id' | 'title'>): MemoryEntry {
@@ -548,5 +555,92 @@ describe('MemoryView three-column helpers & memory API transport', () => {
       expect(Number.isFinite(node.x)).toBe(true)
       expect(Number.isFinite(node.y)).toBe(true)
     }
+
+    // Physics auto-sleeps below GRAPH_PHYSICS_SLEEP_ALPHA and scales warmup iterations adaptively
+    expect(computeGraphWarmupIterations(40)).toBe(150)
+    expect(computeGraphWarmupIterations(150)).toBe(90)
+    expect(computeGraphWarmupIterations(320)).toBe(45)
+    expect(shouldStepGraphPhysics(GRAPH_PHYSICS_SLEEP_ALPHA / 2, false)).toBe(false)
+    expect(shouldStepGraphPhysics(GRAPH_PHYSICS_SLEEP_ALPHA / 2, true)).toBe(true)
+    expect(shouldStepGraphPhysics(0.2, false)).toBe(true)
+
+    const frozenPositions = new Map(Array.from(sim.entries()).map(([id, n]) => [id, { x: n.x, y: n.y }]))
+    stepGraphPhysics({
+      simNodes: sim,
+      edges: graph.edges,
+      settings: DEFAULT_MEMORY_GRAPH_SETTINGS,
+      alpha: GRAPH_PHYSICS_SLEEP_ALPHA * 0.5,
+      draggingNodeId: null,
+      warmup: false,
+    })
+    for (const [id, pos] of frozenPositions.entries()) {
+      expect(sim.get(id)?.x).toBe(pos.x)
+      expect(sim.get(id)?.y).toBe(pos.y)
+    }
+  })
+
+  it('builds hierarchy from server facets and serializes paginated/facets/lineage API calls cleanly', async () => {
+    const hierarchy = buildMemoryHierarchyFromFacets(
+      {
+        totalCount: 620,
+        activeCount: 510,
+        pinnedCount: 8,
+        historyCount: 110,
+        historyCounts: { superseded: 70, archived: 40 },
+        typeCounts: { feedback: 120, user: 80, project: 210, reference: 100 },
+        scopes: {
+          globalCount: 300,
+          workspaceTotal: 110,
+          workspaces: [{ scopeId: '/Users/demo/repo-alpha', count: 110 }],
+          chatTotal: 100,
+          chats: [{ scopeId: 'oc_dev', count: 100 }],
+        },
+        topTags: [{ tag: 'ops', count: 64 }],
+      },
+      groups,
+      'bot-a',
+    )
+    expect(hierarchy.globalCount).toBe(300)
+    expect(hierarchy.workspaces[0]).toEqual({
+      scopeId: '/Users/demo/repo-alpha',
+      label: 'repo-alpha',
+      fullTitle: '/Users/demo/repo-alpha',
+      count: 110,
+    })
+    expect(hierarchy.chats[0]).toEqual({
+      scopeId: 'oc_dev',
+      label: '研发协作群',
+      fullTitle: '研发协作群 (oc_dev)',
+      count: 100,
+    })
+
+    const calls: Array<{ method: string; path: string }> = []
+    const rpc = {
+      call: vi.fn(async (_channel: string, _endpoint: string, payload: unknown) => {
+        const req = payload as { method: string; path: string }
+        calls.push(req)
+        return { ok: true as const, value: { ok: true, entries: [], facets: {} } }
+      }),
+    }
+    configureBridgeTransport(rpc)
+    try {
+      await bridgeApi.memoryFacets('bot-a')
+      await bridgeApi.memories({
+        botId: 'bot-a',
+        status: 'history',
+        sortBy: 'recall',
+        limit: 100,
+        offset: 100,
+      })
+      await bridgeApi.memory('mem-3', { includeLineage: true })
+    } finally {
+      configureBridgeTransport(undefined, rpc)
+    }
+
+    expect(calls).toEqual([
+      { method: 'GET', path: '/memory/facets?botId=bot-a' },
+      { method: 'GET', path: '/memory?botId=bot-a&status=history&sortBy=recall&limit=100&offset=100' },
+      { method: 'GET', path: '/memory/mem-3?recordRecall=0&includeLineage=1' },
+    ])
   })
 })

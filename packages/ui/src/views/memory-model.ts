@@ -1,5 +1,12 @@
 import { leafDirectoryLabel } from '../components/options.js'
-import type { BotRecord, GroupView, MemoryEntry, MemoryScope, MemoryType } from '../types.js'
+import type {
+  BotRecord,
+  GroupView,
+  MemoryEntry,
+  MemoryFacets,
+  MemoryScope,
+  MemoryType,
+} from '../types.js'
 
 export type MemorySortBy = 'priority' | 'recent' | 'recall'
 export type MemoryHistoryFilter = 'all' | 'superseded' | 'archived'
@@ -166,6 +173,47 @@ export function buildMemoryHierarchy(
     chatTotal,
     chats: sortScopeBranches(
       Array.from(chatMap.entries()).map(([scopeId, v]) => ({ scopeId, ...v })),
+    ),
+  }
+}
+
+/**
+ * Hydrates the 3-level scope tree directly from server-aggregated SQLite facets so counts
+ * stay exact past 500+ memories without pulling full content bodies to the browser.
+ */
+export function buildMemoryHierarchyFromFacets(
+  facets: MemoryFacets,
+  groups: readonly Pick<GroupView, 'botId' | 'chatId' | 'chatName'>[],
+  botId?: string,
+): MemoryHierarchy {
+  const resolveChat = (scopeId: string) => {
+    const found = groups.find(
+      (g) => g.chatId === scopeId && (!botId || g.botId === botId),
+    )
+    if (found?.chatName) {
+      return { label: found.chatName, fullTitle: `${found.chatName} (${scopeId})` }
+    }
+    return { label: scopeId, fullTitle: scopeId }
+  }
+
+  return {
+    globalCount: facets.scopes.globalCount,
+    workspaceTotal: facets.scopes.workspaceTotal,
+    workspaces: sortScopeBranches(
+      facets.scopes.workspaces.map((ws) => ({
+        scopeId: ws.scopeId,
+        label: leafDirectoryLabel(ws.scopeId) || ws.scopeId,
+        fullTitle: ws.scopeId,
+        count: ws.count,
+      })),
+    ),
+    chatTotal: facets.scopes.chatTotal,
+    chats: sortScopeBranches(
+      facets.scopes.chats.map((chat) => ({
+        scopeId: chat.scopeId,
+        ...resolveChat(chat.scopeId),
+        count: chat.count,
+      })),
     ),
   }
 }

@@ -682,6 +682,28 @@ export const MEMORY_CSS = `/* Memory Library inside unified adaptive .fb-contain
   font-size: 12.5px;
   color: var(--dsw-alias-label-tertiary);
 }
+.fb-mem-load-more {
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+.fb-mem-load-more:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.fb-mem-load-more:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 .fb-mem-note-card {
   display: flex;
   flex-direction: column;

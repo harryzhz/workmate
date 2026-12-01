@@ -78,6 +78,81 @@ const MEMORY_TYPE_PRIORITY: Readonly<Record<LarkMemoryType, number>> = {
   reference: 3,
 }
 
+const DAY_MS = 24 * 60 * 60_000
+const UTILITY_FRESHNESS_HALF_LIFE_DAYS = 14
+const UTILITY_RECALL_HALF_LIFE_DAYS = 30
+const UTILITY_SCORE_EPSILON = 1e-6
+
+/**
+ * Computes a bounded, deterministic utility score combining freshness decay (14-day half-life)
+ * with recency-weighted recall reinforcement (30-day half-life) and confidence weighting.
+ * When `recallCount === 0` and confidence matches, degrades monotonically to `lastVerifiedAtMs DESC`
+ * so freshly verified entries retain a fair discovery window while frequently recalled entries
+ * are never evicted by routine Dreaming verification touches on zero-recall items.
+ */
+export function computeMemoryUtilityScore(
+  entry: Pick<
+    LarkMemoryEntry,
+    'lastVerifiedAtMs' | 'updatedAtMs' | 'lastRecalledAtMs' | 'recallCount' | 'confidence'
+  >,
+  nowMs = Date.now(),
+): number {
+  const daysSinceVerified = Math.max(0, (nowMs - entry.lastVerifiedAtMs) / DAY_MS)
+  const freshness = Math.pow(0.5, daysSinceVerified / UTILITY_FRESHNESS_HALF_LIFE_DAYS)
+
+  let recallScore = 0
+  if (entry.recallCount > 0) {
+    const recallAnchorMs = entry.lastRecalledAtMs ?? entry.updatedAtMs
+    const daysSinceRecall = Math.max(0, (nowMs - recallAnchorMs) / DAY_MS)
+    const recallDecay = Math.pow(0.5, daysSinceRecall / UTILITY_RECALL_HALF_LIFE_DAYS)
+    recallScore = Math.log1p(entry.recallCount) * (0.35 + 0.65 * recallDecay)
+  }
+
+  const confidenceWeight = entry.confidence === 'medium' ? 0.85 : 1
+  return (freshness + recallScore) * confidenceWeight
+}
+
+/**
+ * Single source of truth priority comparator for Layer 1 slots, MEMORY.md mirror, and Dreaming
+ * golden-slot audits: pinned > semantic type > scope specificity > utility score > recency.
+ */
+export function compareMemoryEntriesByPriority(
+  a: Pick<
+    LarkMemoryEntry,
+    | 'pinned'
+    | 'type'
+    | 'scope'
+    | 'lastVerifiedAtMs'
+    | 'updatedAtMs'
+    | 'lastRecalledAtMs'
+    | 'recallCount'
+    | 'confidence'
+  >,
+  b: Pick<
+    LarkMemoryEntry,
+    | 'pinned'
+    | 'type'
+    | 'scope'
+    | 'lastVerifiedAtMs'
+    | 'updatedAtMs'
+    | 'lastRecalledAtMs'
+    | 'recallCount'
+    | 'confidence'
+  >,
+  nowMs = Date.now(),
+): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  const typeDiff = MEMORY_TYPE_PRIORITY[a.type] - MEMORY_TYPE_PRIORITY[b.type]
+  if (typeDiff !== 0) return typeDiff
+  const specificityA = a.scope === 'bot' ? 1 : 0
+  const specificityB = b.scope === 'bot' ? 1 : 0
+  if (specificityA !== specificityB) return specificityA - specificityB
+  const utilityDiff = computeMemoryUtilityScore(b, nowMs) - computeMemoryUtilityScore(a, nowMs)
+  if (Math.abs(utilityDiff) > UTILITY_SCORE_EPSILON) return utilityDiff
+  if (b.lastVerifiedAtMs !== a.lastVerifiedAtMs) return b.lastVerifiedAtMs - a.lastVerifiedAtMs
+  return b.updatedAtMs - a.updatedAtMs
+}
+
 export function normalizeMemoryScopeId(scope: LarkMemoryScope, rawScopeId?: string): string {
   if (scope === 'bot') return ''
   const trimmed = (rawScopeId ?? '').trim()
@@ -144,19 +219,11 @@ export function matchesMemoryContext(
 export function rankMemoryEntriesForContext(
   entries: readonly LarkMemoryEntry[],
   context: MemoryRecallContext,
+  nowMs = Date.now(),
 ): LarkMemoryEntry[] {
   return entries
     .filter((entry) => matchesMemoryContext(entry, context))
-    .sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-      const typeDiff = MEMORY_TYPE_PRIORITY[a.type] - MEMORY_TYPE_PRIORITY[b.type]
-      if (typeDiff !== 0) return typeDiff
-      const specificityA = a.scope === 'bot' ? 1 : 0
-      const specificityB = b.scope === 'bot' ? 1 : 0
-      if (specificityA !== specificityB) return specificityA - specificityB
-      if (b.lastVerifiedAtMs !== a.lastVerifiedAtMs) return b.lastVerifiedAtMs - a.lastVerifiedAtMs
-      return b.updatedAtMs - a.updatedAtMs
-    })
+    .sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs))
 }
 
 function escapeXmlAttr(value: string): string {
@@ -472,34 +539,32 @@ export function renderMemoryMarkdownProjection(input: {
   readonly botId: string
   readonly botName?: string
   readonly entries: readonly LarkMemoryEntry[]
+  readonly totalActiveCount?: number
   readonly generatedAtMs?: number
 }): string {
+  const nowMs = input.generatedAtMs ?? Date.now()
   const active = input.entries
     .filter((e) => e.status === 'active')
-    .sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-      const typeDiff = MEMORY_TYPE_PRIORITY[a.type] - MEMORY_TYPE_PRIORITY[b.type]
-      if (typeDiff !== 0) return typeDiff
-      return b.lastVerifiedAtMs - a.lastVerifiedAtMs
-    })
+    .sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs))
+  const totalActive = Math.max(active.length, input.totalActiveCount ?? active.length)
 
-  const updatedIso = formatMemoryDateIso(input.generatedAtMs ?? Date.now())
+  const updatedIso = formatMemoryDateIso(nowMs)
   const headerName = input.botName?.trim() ? `${input.botName.trim()} (${input.botId})` : input.botId
   const lines: string[] = [
     `# Memory — ${headerName}`,
     '',
-    `> 自动生成的精简索引镜像（真相源位于 SQLite \`memory_entries\` 表，查单条全文请用 \`workmate memory get <id>\`）。更新时间：${updatedIso} · 有效记忆：${active.length} 条。`,
+    `> 自动生成的精简索引镜像（真相源位于 SQLite \`memory_entries\` 表，查单条全文请用 \`workmate memory get <id>\`）。更新时间：${updatedIso} · 有效记忆：${totalActive} 条。`,
     '',
   ]
 
-  if (active.length === 0) {
+  if (totalActive === 0) {
     lines.push('（暂无有效长期记忆。可通过 `workmate memory upsert` 或 Dreaming 自动整理写入。）', '')
     return lines.join('\n')
   }
 
   const orderedTypes: readonly LarkMemoryType[] = ['feedback', 'user', 'project', 'reference']
   let charCount = lines.join('\n').length
-  let truncatedCount = 0
+  let truncatedCount = Math.max(0, totalActive - active.length)
 
   for (const type of orderedTypes) {
     const group = active.filter((e) => e.type === type)

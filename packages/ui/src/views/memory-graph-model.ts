@@ -138,6 +138,10 @@ function makeEdgeKey(source: string, target: string, kind: MemoryGraphEdgeKind, 
   return source < target ? `${kind}:${source}--${target}` : `${kind}:${target}--${source}`
 }
 
+export const GRAPH_MAX_ENTRIES = 300
+export const GRAPH_MAX_SEMANTIC_NODES = 200
+export const GRAPH_MAX_DIRECT_TAG_NODES = 200
+
 function appendTagHubsOrDirectEdges(
   entries: readonly MemoryEntry[],
   showTags: boolean,
@@ -184,11 +188,12 @@ function appendTagHubsOrDirectEdges(
     return hubCount
   }
 
+  const scoped = entries.slice(0, GRAPH_MAX_DIRECT_TAG_NODES)
   const pairs: Array<{ a: string; b: string; shared: string[] }> = []
-  for (let i = 0; i < entries.length; i++) {
-    for (let j = i + 1; j < entries.length; j++) {
-      const a = entries[i]!
-      const b = entries[j]!
+  for (let i = 0; i < scoped.length; i++) {
+    for (let j = i + 1; j < scoped.length; j++) {
+      const a = scoped[i]!
+      const b = scoped[j]!
       if (a.supersededBy === b.id || b.supersededBy === a.id) continue
       const setA = new Set(a.tags.map((t) => t.trim().toLowerCase()).filter(Boolean))
       const shared = b.tags
@@ -219,51 +224,75 @@ function appendSemanticBridges(
   entries: readonly MemoryEntry[],
   pushEdge: (edge: Omit<MemoryGraphEdge, 'id'>) => void,
 ): void {
-  if (entries.length < 2) return
-  const rawTerms = entries.map(extractLexicalTerms)
+  const scoped = entries.slice(0, GRAPH_MAX_SEMANTIC_NODES)
+  const n = scoped.length
+  if (n < 2) return
+  const rawTerms = scoped.map(extractLexicalTerms)
   const df = new Map<string, number>()
   for (const tm of rawTerms) {
     for (const term of tm.keys()) df.set(term, (df.get(term) ?? 0) + 1)
   }
-  const maxDf = Math.max(4, entries.length * 0.55)
+  const maxDf = Math.min(60, Math.max(4, n * 0.55))
   const vectors = rawTerms.map((tm) => {
     const vec = new Map<string, number>()
     let normSq = 0
     for (const [term, tf] of tm.entries()) {
       const docFreq = df.get(term) ?? 1
       if (docFreq < 2 || docFreq > maxDf) continue
-      const score = tf * (Math.log((entries.length + 1) / (docFreq + 0.5)) + 0.3)
+      const score = tf * (Math.log((n + 1) / (docFreq + 0.5)) + 0.3)
       vec.set(term, score)
       normSq += score * score
     }
     return { vec, norm: Math.sqrt(normSq) || 1 }
   })
 
-  const candidates: Array<{ a: string; b: string; cos: number; top: string[] }> = []
-  for (let i = 0; i < entries.length; i++) {
-    for (let j = i + 1; j < entries.length; j++) {
-      const a = entries[i]!
-      const b = entries[j]!
-      if (a.supersededBy === b.id || b.supersededBy === a.id) continue
-      const va = vectors[i]!
-      const vb = vectors[j]!
-      let dot = 0
-      const terms: Array<[string, number]> = []
-      const [small, big] = va.vec.size <= vb.vec.size ? [va.vec, vb.vec] : [vb.vec, va.vec]
-      for (const [term, val] of small.entries()) {
-        const other = big.get(term)
-        if (other !== undefined) {
-          const prod = val * other
-          dot += prod
-          terms.push([term, prod])
-        }
+  // Inverted posting-list dot-product accumulation avoids O(N^2) empty pair scans.
+  const postings = new Map<string, Array<{ readonly idx: number; readonly weight: number }>>()
+  for (let i = 0; i < n; i++) {
+    for (const [term, weight] of vectors[i]!.vec.entries()) {
+      let bucket = postings.get(term)
+      if (!bucket) {
+        bucket = []
+        postings.set(term, bucket)
       }
-      const cos = dot / (va.norm * vb.norm)
-      if (cos >= 0.24) {
-        terms.sort((x, y) => y[1] - x[1])
-        candidates.push({ a: a.id, b: b.id, cos, top: terms.slice(0, 3).map((x) => x[0]) })
+      bucket.push({ idx: i, weight })
+    }
+  }
+
+  const pairDots = new Map<number, number>()
+  for (const bucket of postings.values()) {
+    for (let a = 0; a < bucket.length; a++) {
+      const left = bucket[a]!
+      const rowOffset = left.idx * n
+      for (let b = a + 1; b < bucket.length; b++) {
+        const right = bucket[b]!
+        const key = rowOffset + right.idx
+        pairDots.set(key, (pairDots.get(key) ?? 0) + left.weight * right.weight)
       }
     }
+  }
+
+  const candidates: Array<{ a: string; b: string; cos: number; top: string[] }> = []
+  for (const [key, dot] of pairDots.entries()) {
+    if (dot <= 0) continue
+    const i = Math.floor(key / n)
+    const j = key - i * n
+    const a = scoped[i]!
+    const b = scoped[j]!
+    if (a.supersededBy === b.id || b.supersededBy === a.id) continue
+    const va = vectors[i]!
+    const vb = vectors[j]!
+    const cos = dot / (va.norm * vb.norm)
+    if (cos < 0.24) continue
+
+    const terms: Array<[string, number]> = []
+    const [small, big] = va.vec.size <= vb.vec.size ? [va.vec, vb.vec] : [vb.vec, va.vec]
+    for (const [term, val] of small.entries()) {
+      const other = big.get(term)
+      if (other !== undefined) terms.push([term, val * other])
+    }
+    terms.sort((x, y) => y[1] - x[1])
+    candidates.push({ a: a.id, b: b.id, cos, top: terms.slice(0, 3).map((x) => x[0]) })
   }
 
   candidates.sort((x, y) => y.cos - x.cos)

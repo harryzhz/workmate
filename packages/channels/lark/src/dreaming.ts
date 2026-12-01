@@ -1,10 +1,10 @@
 import { z } from 'zod'
 import {
+  compareMemoryEntriesByPriority,
   formatMemoryDateIso,
   MEMORY_SCOPE_LABELS,
   MEMORY_TYPE_LABELS,
   type LarkMemoryEntry,
-  type LarkMemoryType,
 } from './memory.js'
 import { composeSystemReminder } from './router.js'
 import {
@@ -298,13 +298,6 @@ const AUDIT_LEXICAL_STOP_WORDS = new Set([
   'toml',
 ])
 
-const AUDIT_TYPE_PRIORITY: Readonly<Record<LarkMemoryType, number>> = {
-  feedback: 0,
-  user: 1,
-  project: 2,
-  reference: 3,
-}
-
 /**
  * Extracts explicit repository-relative code/config file references cited inside a memory
  * entry so Auto-Dream Stage 2 can intersect them deterministically against remote git diffs.
@@ -451,48 +444,70 @@ export function findSimilarMemoryPairs(
     }
   }
 
-  const maxDf = Math.max(4, Math.floor(active.length * 0.5))
+  const n = active.length
+  const maxDf = Math.min(80, Math.max(4, Math.floor(n * 0.5)))
   const vectors = rawTerms.map((tm) => {
     const vec = new Map<string, number>()
     let normSq = 0
     for (const [term, tf] of tm.entries()) {
       const docFreq = df.get(term) ?? 1
       if (docFreq < 2 || docFreq > maxDf) continue
-      const weight = tf * (Math.log((active.length + 1) / (docFreq + 0.5)) + 0.3)
+      const weight = tf * (Math.log((n + 1) / (docFreq + 0.5)) + 0.3)
       vec.set(term, weight)
       normSq += weight * weight
     }
     return { vec, norm: Math.sqrt(normSq) || 1 }
   })
 
-  const pairs: SimilarMemoryPair[] = []
-  for (let i = 0; i < active.length; i += 1) {
-    const va = vectors[i]!
-    if (va.vec.size === 0) continue
-    for (let j = i + 1; j < active.length; j += 1) {
-      const vb = vectors[j]!
-      if (vb.vec.size === 0) continue
-      let dot = 0
-      const shared: Array<[string, number]> = []
-      const [smaller, larger] = va.vec.size <= vb.vec.size ? [va.vec, vb.vec] : [vb.vec, va.vec]
-      for (const [term, w1] of smaller.entries()) {
-        const w2 = larger.get(term)
-        if (w2 === undefined) continue
-        const contrib = w1 * w2
-        dot += contrib
-        shared.push([term, contrib])
+  // Inverted posting-list accumulation avoids O(N^2) empty pair comparisons as active memories scale.
+  const postings = new Map<string, Array<{ readonly idx: number; readonly weight: number }>>()
+  for (let i = 0; i < n; i += 1) {
+    for (const [term, weight] of vectors[i]!.vec.entries()) {
+      let bucket = postings.get(term)
+      if (!bucket) {
+        bucket = []
+        postings.set(term, bucket)
       }
-      if (dot <= 0) continue
-      const cos = dot / (va.norm * vb.norm)
-      if (cos < minScore) continue
-      shared.sort((x, y) => y[1] - x[1])
-      pairs.push({
-        a: active[i]!,
-        b: active[j]!,
-        score: Math.round(cos * 100) / 100,
-        sharedTerms: shared.slice(0, 5).map(([t]) => t),
-      })
+      bucket.push({ idx: i, weight })
     }
+  }
+
+  const pairDots = new Map<number, number>()
+  for (const bucket of postings.values()) {
+    for (let a = 0; a < bucket.length; a += 1) {
+      const left = bucket[a]!
+      const rowOffset = left.idx * n
+      for (let b = a + 1; b < bucket.length; b += 1) {
+        const right = bucket[b]!
+        const key = rowOffset + right.idx
+        pairDots.set(key, (pairDots.get(key) ?? 0) + left.weight * right.weight)
+      }
+    }
+  }
+
+  const pairs: SimilarMemoryPair[] = []
+  for (const [key, dot] of pairDots.entries()) {
+    if (dot <= 0) continue
+    const i = Math.floor(key / n)
+    const j = key - i * n
+    const va = vectors[i]!
+    const vb = vectors[j]!
+    const cos = dot / (va.norm * vb.norm)
+    if (cos < minScore) continue
+
+    const shared: Array<[string, number]> = []
+    const [smaller, larger] = va.vec.size <= vb.vec.size ? [va.vec, vb.vec] : [vb.vec, va.vec]
+    for (const [term, w1] of smaller.entries()) {
+      const w2 = larger.get(term)
+      if (w2 !== undefined) shared.push([term, w1 * w2])
+    }
+    shared.sort((x, y) => y[1] - x[1])
+    pairs.push({
+      a: active[i]!,
+      b: active[j]!,
+      score: Math.round(cos * 100) / 100,
+      sharedTerms: shared.slice(0, 5).map(([t]) => t),
+    })
   }
 
   pairs.sort((x, y) => y.score - x.score)
@@ -731,16 +746,7 @@ export function renderMemoryAuditReport(input: MemoryAuditReportInput): string {
     }
   }
 
-  const rankedForLayer1 = [...active].sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-    const typeDiff = AUDIT_TYPE_PRIORITY[a.type] - AUDIT_TYPE_PRIORITY[b.type]
-    if (typeDiff !== 0) return typeDiff
-    const specA = a.scope === 'bot' ? 1 : 0
-    const specB = b.scope === 'bot' ? 1 : 0
-    if (specA !== specB) return specA - specB
-    if (b.lastVerifiedAtMs !== a.lastVerifiedAtMs) return b.lastVerifiedAtMs - a.lastVerifiedAtMs
-    return b.updatedAtMs - a.updatedAtMs
-  })
+  const rankedForLayer1 = [...active].sort((a, b) => compareMemoryEntriesByPriority(a, b, input.nowMs))
 
   lines.push('', `## 5. 首轮注入黄金位（Layer 1 前 ${layer1Limit} 坑位）预览`)
   if (rankedForLayer1.length === 0) {

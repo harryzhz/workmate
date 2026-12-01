@@ -166,26 +166,29 @@ Memory 严格遵守 `AGENTS.md` 与 [overview.md](./overview.md) 的产物目录
 | `dreaming/<botId>/open-loops-snapshot.md` | **实时未闭环现场快照** | Stage 3 执行前纯代码采集（`0o600`） | 汇总当前活跃提醒、近 48h 异常/已触发提醒、活跃仓库残留 `.worktrees/` 与近期中断/报错会话 |
 | `dreaming/<botId>/DREAMS.md` | **离线复盘日记** | 每次整理结束原子倒序追加（`0o600`） | 保留最近 30 次夜间整理的批次数、记忆变更、新建提醒与隔离分支汇总 |
 
-### 4.2 SQLite Schema v3 与中英文混合检索
+### 4.2 SQLite Schema（v3 / v16）与中英文混合检索
 
-Migration `003_memory` 在 `workmate.db` 中创建两张表：
+Migration `003_memory` 与 `016_memory_scalability` 在 `workmate.db` 中维护两张表与完整索引：
 
 1. **主表 `memory_entries`（`STRICT`）**：
    - `idx_memory_bot_status(bot_id, status, pinned DESC, last_verified_ms DESC)`：支撑按 Bot 快速拉取活跃记忆与 UI 列表排序。
+   - `idx_memory_bot_status_scope(bot_id, status, scope, scope_id, pinned DESC, last_verified_ms DESC)`：支撑首轮回忆的 SQL 作用域下推（仅查 `bot` + 当前 `chat` + 当前 `workspace`），避免多群/多仓互相挤占候选池。
    - `idx_memory_bot_scope_title(bot_id, scope, scope_id, title_key, status)`：支撑同作用域同标题的幂等 `upsert` 查重。
+   - `idx_memory_superseded_by(superseded_by)`：支撑跨页双时态演进前驱反查。
    - `idx_memory_source_session(source_session_id)`：支撑按会话溯源记忆来源。
-2. **全文索引 `memory_entries_fts`（FTS5 `tokenize='trigram'`）**：
+2. **全文索引 `memory_entries_fts`（FTS5 `tokenize='trigram'`，仅索引 `active` 条目）**：
    - 索引列：`title`、`content`、`tags`（`entry_id`、`bot_id` 为 `UNINDEXED` 关联键）。
-   - 在 `MemoryRepo` 的 `upsert / update / supersede / archive / deleteHard` 事务中同步维护，避免触发器与 `STRICT` 表耦合问题。
+   - 仅保留 `status = 'active'` 条目，`superseded / archived` 退场时同步移出 FTS5，避免历史累积污染 BM25 词频权重；查历史演进走带 `ESCAPE` 的 `LIKE` 检索（同时覆盖 `id`、`scope_id` 与 `supersede_reason`）。
+   - **中英文混合短词保真**：拆词后将 `≥ 3` 字符词送入 FTS5 `MATCH` 走倒排索引与 BM25 排序，同时将 `< 3` 字符短词（如中文二字词“限流”“发版”或短英文 `PR`）追加为同事务 SQL `LIKE` 条件，杜绝混合查询中短词被静默丢弃。
 
 ```mermaid
 flowchart LR
-    Q["检索请求 search(query)"] --> LEN{"拆词后是否存在\n长度 ≥ 3 字符的词?"}
-    LEN -- "是 (中英文长词)" --> FTS["FTS5 trigram MATCH\nORDER BY pinned DESC, bm25(), last_verified_ms DESC"]
-    FTS --> HIT{"FTS5 命中行数 > 0?"}
-    HIT -- "是" --> OUT["返回排序后的 LarkMemoryEntry[]"]
+    Q["检索请求 searchPage(query)"] --> ACT{"仅查 active 且\n含 ≥ 3 字符词?"}
+    ACT -- "是" --> FTS["FTS5 trigram MATCH (长词)\n+ SQL LIKE 过滤全部短词 (<3字)\nORDER BY pinned DESC, bm25(), last_verified_ms DESC"]
+    FTS --> HIT{"FTS5 命中总数 > 0?"}
+    HIT -- "是" --> OUT["返回分页 MemoryPageResult\n(entries / total / offset / limit / hasMore)"]
     HIT -- "否 / 语法异常" --> LIKE
-    LEN -- "否 (如 PR / 发版)" --> LIKE["大小写无关 LIKE 回退\n匹配 title / content / tags_json (带 ESCAPE)"]
+    ACT -- "否 (纯短词或历史状态)" --> LIKE["大小写无关多词 LIKE 回退\n匹配 title / content / tags_json / id / scope_id / supersede_reason"]
     LIKE --> OUT
 ```
 
@@ -231,11 +234,12 @@ sequenceDiagram
   2. 一次性跟进提醒独立会话（`ProactiveReminderService.startReminderExecution`，与 `<role>` 一并合入 `<system_reminder>`）；
   3. 新建独立会话且归属单一智能体的周期性定时任务首轮（`ScheduleNotifier.enrichScheduleUserMessage`，多群群发仅注 `bot`/`workspace` 记忆防跨群串味；复用旧会话 `target.kind === 'session'` 跳过）。
 - **注入条件**：入站会话匹配到 ≥ 1 条 `active` 记忆或该 Bot 已启用 Dreaming（空库时注入极简 3 行能力引导）；提醒与定时任务自动化会话仅在匹配到 ≥ 1 条 `active` 记忆时注入（`includeWhenEmpty: false`，空库零额外 Token 开销）。
-- **排序优先级**（`rankMemoryEntriesForContext`）：
+- **排序优先级**（`compareMemoryEntriesByPriority` / `rankMemoryEntriesForContext`）：
   1. `pinned DESC`（置顶优先）
   2. 类型权重：`feedback (0) < user (1) < project (2) < reference (3)`
   3. 作用域特异度：`chat` / `workspace`（`0`）优先于 `bot` 全局（`1`）
-  4. `lastVerifiedAtMs DESC` → `updatedAtMs DESC`
+  4. **实用度综合分**（`computeMemoryUtilityScore`）：结合 14 天半衰期核验新鲜度、30 天半衰期对数召回强化（`ln(1 + recallCount)`）与置信度权重，防止常规 `verify` 刷新让零召回僵尸条目挤掉高频实用规则
+  5. `lastVerifiedAtMs DESC` → `updatedAtMs DESC`
 - **预算上限与极简分层**：最多 **15 条**、总字符 **≤ 1000 字符**，尾部冗余 CLI 完整参数说明统一收口至 `skills/workmate/SKILL.md`，标签属性直接暴露 `file="<dataDir>/memory/<botId>/MEMORY.md"`：
   1. **Query-Aware 命中展开（最多 2 条）**：利用首条用户消息（含引用消息）做毫秒级本地词法/标签打分（短英文词采用词边界匹配防误伤），仅将高相关条目（分数 ≥ 4）展开至 ≤ 180 字要点，并为其预留索引保底预算，防止挤掉置顶/纠偏标题；
   2. **Title-Only 常驻目录**：其余活跃条目仅保留 `[id][置顶?] type: title` 单行锚点（约 35 字符/条），消除 Unknown Unknowns 且避免截断半截正文；超出预算在末尾提示调用 `workmate memory search`。
@@ -245,8 +249,9 @@ sequenceDiagram
 
 | 操作 | HTTP 路由（`/api/workmate` 下） | CLI 命令 | Owner Web / Desktop | CLI Bearer Token |
 | --- | --- | --- | --- | --- |
-| 列表与检索 | `GET /memory?botId&sessionId&scope&type&status&q&limit` | `workmate memory list` / `search "<关键词>"` | 允许 | 允许（支持 `sessionId` 自动推断） |
-| 查询详情 | `GET /memory/:id` | `workmate memory get <id>` | 允许 | 允许（自动递增 `recallCount`） |
+| 列表与分页检索 | `GET /memory?botId&sessionId&scope&scopeId&type&status&pinned&tag&sortBy&q&limit&offset` | `workmate memory list` / `search "<关键词>"` | 允许 | 允许（支持 `sessionId` 自动推断） |
+| 侧栏聚合统计 | `GET /memory/facets?botId&sessionId` | —（供控制台 UI 精确计数） | 允许 | 允许（支持 `sessionId` 自动推断） |
+| 查询详情与演进链 | `GET /memory/:id?includeLineage=1` | `workmate memory get <id>` | 允许 | 允许（自动递增 `recallCount`） |
 | 新增 / 幂等更新 | `POST /memory` | `workmate memory upsert --type ... --title ... --content ...` | 允许 | 允许（校验目标 `botId` 必须已配置） |
 | 编辑 / 置顶 / 恢复 | `PUT /memory/:id` | —（主要供控制台 UI 编辑） | 允许 | 允许 |
 | 双时态纠偏替代 | `POST /memory/:id/supersede` | `workmate memory supersede <id> --reason ... [--title ... --content ...]` | 允许 | 允许（原子替换旧条目） |

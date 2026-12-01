@@ -1268,7 +1268,7 @@ export class DreamingService {
         const refreshedNowMs = Date.now()
         const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, refreshedNowMs)
         const allActive =
-          this.host.memory?.list({ botId: bot.id, status: 'active', limit: 500 }) ?? []
+          this.host.memory?.listAllActive(bot.id) ?? []
         const ruleReport = ruleReflectionDue
           ? this.writeListenerRuleWeeklyReport(bot, refreshedNowMs)
           : undefined

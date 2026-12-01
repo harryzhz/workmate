@@ -193,6 +193,18 @@ export function buildSimNodes(
   return next
 }
 
+export const GRAPH_PHYSICS_SLEEP_ALPHA = 0.004
+
+export function computeGraphWarmupIterations(nodeCount: number): number {
+  if (nodeCount <= 80) return 150
+  if (nodeCount <= 200) return 90
+  return 45
+}
+
+export function shouldStepGraphPhysics(alpha: number, isDraggingNode: boolean): boolean {
+  return isDraggingNode || alpha >= GRAPH_PHYSICS_SLEEP_ALPHA
+}
+
 export function stepGraphPhysics(input: {
   readonly simNodes: ReadonlyMap<string, GraphSimNode>
   readonly edges: readonly MemoryGraphEdge[]
@@ -205,7 +217,8 @@ export function stepGraphPhysics(input: {
   const count = nodes.length
   if (count === 0) return
 
-  const alpha = input.warmup ? 0.85 : Math.max(0.025, input.alpha)
+  const alpha = input.warmup ? 0.85 : Math.max(0, input.alpha)
+  if (!input.warmup && alpha < GRAPH_PHYSICS_SLEEP_ALPHA && !input.draggingNodeId) return
   const repelK = 4600 * input.settings.repelForce
   const centerK = 0.014 * input.settings.centerForce
   const linkIdeal = input.settings.linkDist

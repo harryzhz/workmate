@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   Button,
   IconChevronDownOutlineRegular,
@@ -62,6 +62,7 @@ import {
 import { MemoryGraphView } from './MemoryGraphView.js'
 import {
   buildMemoryHierarchy,
+  buildMemoryHierarchyFromFacets,
   collectTopMemoryTags,
   countMemoriesByHistoryStatus,
   countMemoriesByType,
@@ -81,10 +82,12 @@ import {
   type MemorySortBy,
   type MemoryTagStat,
 } from './memory-model.js'
+import { prefetchMemories, useMemoryData } from './use-memory-data.js'
 
 export {
   buildMemoryGraph,
   buildMemoryHierarchy,
+  buildMemoryHierarchyFromFacets,
   collectMemoryLinkedItems,
   collectTopMemoryTags,
   computeGraphNeighborhood,
@@ -101,6 +104,7 @@ export {
   MEMORY_SORT_OPTIONS,
   MEMORY_TYPE_META,
   MEMORY_TYPE_ORDER,
+  prefetchMemories,
   resolveMemoryScopeLabel,
   resolveMemoryViewMode,
   resolveNavHeading,
@@ -483,6 +487,10 @@ function MemoryListColumn({
   heading,
   nav,
   entries,
+  totalCount,
+  hasMore,
+  loadingMore,
+  onLoadMore,
   selectedId,
   onSelectId,
   query,
@@ -503,6 +511,10 @@ function MemoryListColumn({
   heading: string
   nav: MemoryNavNode
   entries: readonly MemoryEntry[]
+  totalCount?: number
+  hasMore?: boolean
+  loadingMore?: boolean
+  onLoadMore?: () => void
   selectedId: string | null
   onSelectId: (id: string) => void
   query: string
@@ -548,7 +560,7 @@ function MemoryListColumn({
         <div className="fb-mem-list-title-row">
           <span className="fb-mem-list-heading" title={heading}>
             <span className="fb-mem-list-heading-text">{heading}</span>
-            <span className="fb-mem-list-heading-cnt fb-num">{entries.length}</span>
+            <span className="fb-mem-list-heading-cnt fb-num">{totalCount ?? entries.length}</span>
           </span>
           <div className="fb-mem-sort-wrap">
             <SelectMenu
@@ -637,61 +649,75 @@ function MemoryListColumn({
             )}
           </div>
         ) : (
-          entries.map((entry) => {
-            const typeMeta = MEMORY_TYPE_META[entry.type]
-            const scopeInfo = resolveMemoryScopeLabel(entry, groups)
-            const active = entry.id === selectedId
-            const botName = showBotName ? botsById.get(entry.botId)?.name : undefined
-            return (
-              <button
-                key={entry.id}
-                id={`fb-mem-card-${entry.id}`}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className="fb-mem-note-card"
-                data-active={active ? '' : undefined}
-                data-inactive={entry.status !== 'active' ? '' : undefined}
-                onClick={() => onSelectId(entry.id)}
-              >
-                <div className="fb-mem-note-title">{entry.title}</div>
-                <div className="fb-mem-note-meta fb-num">
-                  <span className="fb-mem-note-meta-left">
-                    <span
-                      className="fb-mem-type-dot"
-                      data-type={entry.type}
-                      title={typeMeta.label}
-                      aria-label={typeMeta.label}
-                    />
-                    <span className="fb-mem-note-scope" title={scopeInfo.fullTitle}>
-                      {scopeInfo.shortLabel}
+          <>
+            {entries.map((entry) => {
+              const typeMeta = MEMORY_TYPE_META[entry.type]
+              const scopeInfo = resolveMemoryScopeLabel(entry, groups)
+              const active = entry.id === selectedId
+              const botName = showBotName ? botsById.get(entry.botId)?.name : undefined
+              return (
+                <button
+                  key={entry.id}
+                  id={`fb-mem-card-${entry.id}`}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className="fb-mem-note-card"
+                  data-active={active ? '' : undefined}
+                  data-inactive={entry.status !== 'active' ? '' : undefined}
+                  onClick={() => onSelectId(entry.id)}
+                >
+                  <div className="fb-mem-note-title">{entry.title}</div>
+                  <div className="fb-mem-note-meta fb-num">
+                    <span className="fb-mem-note-meta-left">
+                      <span
+                        className="fb-mem-type-dot"
+                        data-type={entry.type}
+                        title={typeMeta.label}
+                        aria-label={typeMeta.label}
+                      />
+                      <span className="fb-mem-note-scope" title={scopeInfo.fullTitle}>
+                        {scopeInfo.shortLabel}
+                      </span>
+                      {botName && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="fb-mem-note-scope">{botName}</span>
+                        </>
+                      )}
                     </span>
-                    {botName && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="fb-mem-note-scope">{botName}</span>
-                      </>
-                    )}
-                  </span>
-                  <span className="fb-mem-note-time">
-                    {entry.status === 'active' && entry.pinned && (
-                      <IconPinFillRegular size={11} className="fb-mem-note-pin" />
-                    )}
-                    {entry.status === 'superseded' && (
-                      <span className="fb-mem-status-chip">已纠偏</span>
-                    )}
-                    {entry.status === 'archived' && (
-                      <span className="fb-mem-status-chip">已归档</span>
-                    )}
-                    {sortBy === 'recall' && entry.recallCount > 0 && (
-                      <span>召回 {entry.recallCount} 次</span>
-                    )}
-                    <span>{formatTime(entry.lastVerifiedAtMs)}</span>
-                  </span>
-                </div>
+                    <span className="fb-mem-note-time">
+                      {entry.status === 'active' && entry.pinned && (
+                        <IconPinFillRegular size={11} className="fb-mem-note-pin" />
+                      )}
+                      {entry.status === 'superseded' && (
+                        <span className="fb-mem-status-chip">已纠偏</span>
+                      )}
+                      {entry.status === 'archived' && (
+                        <span className="fb-mem-status-chip">已归档</span>
+                      )}
+                      {sortBy === 'recall' && entry.recallCount > 0 && (
+                        <span>召回 {entry.recallCount} 次</span>
+                      )}
+                      <span>{formatTime(entry.lastVerifiedAtMs)}</span>
+                    </span>
+                  </div>
+                </button>
+              )
+            })}
+            {hasMore && onLoadMore && (
+              <button
+                type="button"
+                className="fb-mem-load-more fb-num"
+                disabled={loadingMore}
+                onClick={onLoadMore}
+              >
+                {loadingMore
+                  ? '加载中…'
+                  : `加载更多（已显示 ${entries.length} / ${totalCount ?? entries.length}）`}
               </button>
-            )
-          })
+            )}
+          </>
         )}
       </div>
     </section>
@@ -1007,40 +1033,6 @@ function MemoryReaderColumn({
   )
 }
 
-const MEMORY_SWR_CACHE = new Map<string, { entries: MemoryEntry[]; markdownPath: string }>()
-const MEMORY_PREFETCH_IN_FLIGHT = new Map<string, Promise<void>>()
-
-/** Warm the MemoryView SWR cache quietly in the background so opening 记忆库 renders on frame 0. */
-export function prefetchMemories(botId?: string): Promise<void> {
-  const scoped = botId?.trim() || ''
-  const cacheKey = scoped || '__all__'
-  if (MEMORY_SWR_CACHE.has(cacheKey)) return Promise.resolve()
-  const existing = MEMORY_PREFETCH_IN_FLIGHT.get(cacheKey)
-  if (existing) return existing
-  const task = bridgeApi
-    .memories({
-      ...(scoped ? { botId: scoped } : {}),
-      status: 'all',
-      limit: 500,
-    })
-    .then((res) => {
-      MEMORY_SWR_CACHE.set(cacheKey, {
-        entries: res.entries ?? [],
-        markdownPath: res.markdownPath ?? '',
-      })
-    })
-    .catch(() => {
-      // Non-fatal background warm-up.
-    })
-    .finally(() => {
-      if (MEMORY_PREFETCH_IN_FLIGHT.get(cacheKey) === task) {
-        MEMORY_PREFETCH_IN_FLIGHT.delete(cacheKey)
-      }
-    })
-  MEMORY_PREFETCH_IN_FLIGHT.set(cacheKey, task)
-  return task
-}
-
 export function MemoryView({
   bots,
   groups,
@@ -1078,155 +1070,160 @@ export function MemoryView({
 }) {
   const effectiveBotId = resolveEffectiveBotId(selectedBotId, bots)
   const singleScopedBotId = bots.length === 1 ? bots[0]!.id : effectiveBotId
-  const memoryCacheKey = singleScopedBotId || '__all__'
-  const initialCached = MEMORY_SWR_CACHE.get(memoryCacheKey)
 
   const [viewMode, setViewMode] = useState<MemoryViewMode>(() => resolveMemoryViewMode())
   const [nav, setNav] = useState<MemoryNavNode>({ kind: 'all' })
   const [sortBy, setSortBy] = useState<MemorySortBy>('priority')
   const [historyFilter, setHistoryFilter] = useState<MemoryHistoryFilter>('all')
   const [query, setQuery] = useState('')
-  const [entries, setEntries] = useState<MemoryEntry[]>(() => initialCached?.entries ?? [])
-  const [markdownPath, setMarkdownPath] = useState(() => initialCached?.markdownPath ?? '')
-  const [loading, setLoading] = useState(() => !initialCached)
-  const [loadError, setLoadError] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [graphSelectedId, setGraphSelectedId] = useState<string | null>(null)
+  const [pinnedDetailEntry, setPinnedDetailEntry] = useState<MemoryEntry | null>(null)
   const [mutatingId, setMutatingId] = useState<string | null>(null)
   const [previewTarget, setPreviewTarget] = useState<SessionPreviewTarget | null>(null)
-  const reqSeqRef = useRef(0)
 
   const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
-  const entriesById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries])
+  const activeDetailId = viewMode === 'graph' ? graphSelectedId : selectedId
 
-  const loadMemories = useCallback(
-    async (silent = false) => {
-      const seq = ++reqSeqRef.current
-      const cached = MEMORY_SWR_CACHE.get(memoryCacheKey)
-      if (cached) {
-        setEntries(cached.entries)
-        setMarkdownPath(cached.markdownPath)
-        setLoading(false)
-      } else if (!silent) {
-        setLoading(true)
-      }
-      try {
-        const res = await bridgeApi.memories({
-          ...(singleScopedBotId ? { botId: singleScopedBotId } : {}),
-          status: 'all',
-          limit: 500,
-        })
-        if (seq !== reqSeqRef.current) return
-        const nextEntries = res.entries ?? []
-        const nextPath = res.markdownPath ?? ''
-        MEMORY_SWR_CACHE.set(memoryCacheKey, { entries: nextEntries, markdownPath: nextPath })
-        setEntries(nextEntries)
-        setMarkdownPath(nextPath)
-        setLoadError('')
-      } catch (err) {
-        if (seq !== reqSeqRef.current) return
-        setLoadError(err instanceof Error ? err.message : String(err))
-      } finally {
-        if (seq === reqSeqRef.current) setLoading(false)
-      }
-    },
-    [singleScopedBotId, memoryCacheKey],
-  )
+  const {
+    facets,
+    markdownPath,
+    graphEntries,
+    graphLoading,
+    listEntries,
+    listTotal,
+    hasMore,
+    listLoading,
+    loadingMore,
+    loadError,
+    lineage,
+    loadMoreList,
+    refreshActiveView,
+    fetchEntryById,
+  } = useMemoryData({
+    botId: singleScopedBotId,
+    viewMode,
+    nav,
+    historyFilter,
+    sortBy,
+    query,
+    revision,
+    activeDetailId,
+  })
 
-  useEffect(() => {
-    void loadMemories(MEMORY_SWR_CACHE.has(memoryCacheKey))
-  }, [loadMemories, revision, memoryCacheKey])
+  const entriesById = useMemo(() => {
+    const map = new Map<string, MemoryEntry>()
+    for (const e of graphEntries) map.set(e.id, e)
+    for (const e of listEntries) map.set(e.id, e)
+    if (pinnedDetailEntry) map.set(pinnedDetailEntry.id, pinnedDetailEntry)
+    return map
+  }, [graphEntries, listEntries, pinnedDetailEntry])
 
-  useEffect(() => {
-    const timer = window.setInterval(() => void loadMemories(true), 12_000)
-    return () => window.clearInterval(timer)
-  }, [loadMemories])
-
-  const scopedEntries = useMemo(
-    () => (effectiveBotId ? entries.filter((e) => e.botId === effectiveBotId) : entries),
-    [entries, effectiveBotId],
+  const scopedGraphEntries = useMemo(
+    () => (effectiveBotId ? graphEntries.filter((e) => e.botId === effectiveBotId) : graphEntries),
+    [graphEntries, effectiveBotId],
   )
   const scopedDreamSessions = useMemo(
     () => (effectiveBotId ? dreamSessions.filter((s) => s.botId === effectiveBotId) : dreamSessions),
     [dreamSessions, effectiveBotId],
   )
-  const activeScoped = useMemo(
-    () => scopedEntries.filter((e) => e.status === 'active'),
-    [scopedEntries],
+
+  const fallbackActive = useMemo(
+    () => scopedGraphEntries.filter((e) => e.status === 'active'),
+    [scopedGraphEntries],
   )
-  const historyScoped = useMemo(
-    () => scopedEntries.filter((e) => e.status !== 'active'),
-    [scopedEntries],
+  const fallbackHistory = useMemo(
+    () => scopedGraphEntries.filter((e) => e.status !== 'active'),
+    [scopedGraphEntries],
   )
-  const pinnedCount = useMemo(
-    () => activeScoped.reduce((acc, e) => acc + (e.pinned ? 1 : 0), 0),
-    [activeScoped],
-  )
-  const typeCounts = useMemo(() => countMemoriesByType(activeScoped), [activeScoped])
+
+  const totalMemoryCount = facets ? facets.totalCount : scopedGraphEntries.length
+  const activeCount = facets ? facets.activeCount : fallbackActive.length
+  const pinnedCount = facets
+    ? facets.pinnedCount
+    : fallbackActive.reduce((acc, e) => acc + (e.pinned ? 1 : 0), 0)
+  const historyCount = facets ? facets.historyCount : fallbackHistory.length
   const historyStatusCounts = useMemo(
-    () => countMemoriesByHistoryStatus(historyScoped),
-    [historyScoped],
+    () => (facets ? facets.historyCounts : countMemoriesByHistoryStatus(fallbackHistory)),
+    [facets, fallbackHistory],
   )
-  const hierarchy = useMemo(() => buildMemoryHierarchy(activeScoped, groups), [activeScoped, groups])
-  const topTags = useMemo(() => collectTopMemoryTags(activeScoped), [activeScoped])
-
-  const visibleEntries = useMemo(
+  const typeCounts = useMemo(
+    () => (facets ? facets.typeCounts : countMemoriesByType(fallbackActive)),
+    [facets, fallbackActive],
+  )
+  const hierarchy = useMemo(
     () =>
-      filterAndSortMemories({
-        entries,
-        botId: effectiveBotId,
-        nav,
-        historyFilter,
-        query,
-        sortBy,
-        bots,
-        groups,
-      }),
-    [entries, effectiveBotId, nav, historyFilter, query, sortBy, bots, groups],
+      facets
+        ? buildMemoryHierarchyFromFacets(facets, groups, effectiveBotId)
+        : buildMemoryHierarchy(fallbackActive, groups),
+    [facets, groups, effectiveBotId, fallbackActive],
+  )
+  const topTags = useMemo(
+    () => (facets ? facets.topTags : collectTopMemoryTags(fallbackActive)),
+    [facets, fallbackActive],
   )
 
-  // Keep right-pane selection valid whenever the visible list changes
+  // Keep right-pane selection valid whenever the visible server-paged list changes
   useEffect(() => {
-    if (visibleEntries.length === 0) {
+    if (viewMode !== 'columns') return
+    if (pinnedDetailEntry && selectedId === pinnedDetailEntry.id) return
+    if (listEntries.length === 0) {
       setSelectedId(null)
       return
     }
-    if (!selectedId || !visibleEntries.some((e) => e.id === selectedId)) {
-      setSelectedId(visibleEntries[0]!.id)
+    if (!selectedId || !listEntries.some((e) => e.id === selectedId)) {
+      setSelectedId(listEntries[0]!.id)
     }
-  }, [visibleEntries, selectedId])
+  }, [viewMode, listEntries, selectedId, pinnedDetailEntry])
 
   const revealEntry = useCallback(
     (entryId: string) => {
-      const target = entriesById.get(entryId)
-      if (!target) {
-        onToast(`未找到记忆 ${entryId}（可能已被删除）`, false)
+      const applyTarget = (target: MemoryEntry) => {
+        setPinnedDetailEntry(target)
+        setNav(target.status === 'active' ? { kind: 'all' } : { kind: 'history' })
+        setHistoryFilter('all')
+        setQuery('')
+        setSelectedId(target.id)
+        if (viewMode === 'graph' && !scopedGraphEntries.some((e) => e.id === target.id)) {
+          setViewMode('columns')
+          setGraphSelectedId(null)
+        } else {
+          setGraphSelectedId(target.id)
+        }
+        window.requestAnimationFrame(() => {
+          document
+            .getElementById(`fb-mem-card-${target.id}`)
+            ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        })
+      }
+
+      const local = entriesById.get(entryId)
+      if (local) {
+        applyTarget(local)
         return
       }
-      setNav(target.status === 'active' ? { kind: 'all' } : { kind: 'history' })
-      setHistoryFilter('all')
-      setQuery('')
-      setSelectedId(entryId)
-      setGraphSelectedId(entryId)
-      window.requestAnimationFrame(() => {
-        document
-          .getElementById(`fb-mem-card-${entryId}`)
-          ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      void fetchEntryById(entryId).then((fetched) => {
+        if (!fetched) {
+          onToast(`未找到记忆 ${entryId}（可能已被删除）`, false)
+          return
+        }
+        applyTarget(fetched)
       })
     },
-    [entriesById, onToast],
+    [entriesById, fetchEntryById, onToast, viewMode, scopedGraphEntries],
   )
 
   useEffect(() => {
-    if (!focusEntryId || !entriesById.has(focusEntryId)) return
+    if (!focusEntryId) return
     revealEntry(focusEntryId)
     onFocusHandled?.()
-  }, [focusEntryId, entriesById, revealEntry, onFocusHandled])
+  }, [focusEntryId, revealEntry, onFocusHandled])
 
   const handleBotChange = (nextBotId: string) => {
     onSelectedBotIdChange(nextBotId)
     setQuery('')
     setGraphSelectedId(null)
+    setPinnedDetailEntry(null)
     setNav((prev) => (prev.kind === 'history' ? prev : { kind: 'all' }))
   }
 
@@ -1234,8 +1231,9 @@ export function MemoryView({
     setMutatingId(entryId)
     try {
       await task()
+      setPinnedDetailEntry((prev) => (prev?.id === entryId ? null : prev))
       onToast(successText, true)
-      await Promise.all([loadMemories(true), onDataChanged()])
+      await Promise.all([refreshActiveView(true), onDataChanged()])
     } catch (err) {
       onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, false)
     } finally {
@@ -1315,11 +1313,23 @@ export function MemoryView({
     )
   }
 
-  const selectedEntry = selectedId ? (visibleEntries.find((e) => e.id === selectedId) ?? null) : null
-  const predecessors = selectedEntry ? findSupersededPredecessors(selectedEntry.id, entries) : []
-  const replacementEntry = selectedEntry?.supersededBy
-    ? entriesById.get(selectedEntry.supersededBy)
-    : undefined
+  const selectedEntry = selectedId
+    ? (listEntries.find((e) => e.id === selectedId) ??
+      (pinnedDetailEntry?.id === selectedId ? pinnedDetailEntry : null))
+    : null
+  const resolveEntryLineage = (entry: MemoryEntry | null) => {
+    if (!entry) return { predecessors: [] as readonly MemoryEntry[], replacementEntry: undefined as MemoryEntry | undefined }
+    const fromServer = lineage?.entryId === entry.id ? lineage : null
+    const predecessors =
+      fromServer !== null
+        ? fromServer.predecessors
+        : findSupersededPredecessors(entry.id, [...graphEntries, ...listEntries])
+    const replacementEntry =
+      fromServer?.replacementEntry ??
+      (entry.supersededBy ? entriesById.get(entry.supersededBy) : undefined)
+    return { predecessors, replacementEntry }
+  }
+  const { predecessors, replacementEntry } = resolveEntryLineage(selectedEntry)
 
   const handleSwitchViewMode = (next: MemoryViewMode) => {
     setViewMode(next)
@@ -1327,6 +1337,7 @@ export function MemoryView({
     if (next === 'columns' && graphSelectedId) {
       const target = entriesById.get(graphSelectedId)
       if (target) {
+        setPinnedDetailEntry(target)
         setNav(target.status === 'active' ? { kind: 'all' } : { kind: 'history' })
         setSelectedId(target.id)
       }
@@ -1342,7 +1353,7 @@ export function MemoryView({
           label="记忆库视图模式"
           value={viewMode}
           options={[
-            { value: 'graph', label: '关系图谱', count: scopedEntries.length },
+            { value: 'graph', label: '关系图谱', count: totalMemoryCount },
             { value: 'columns', label: '列表阅读' },
           ]}
           onChange={handleSwitchViewMode}
@@ -1404,32 +1415,32 @@ export function MemoryView({
       <div className="fb-mem-frame">
         {viewMode === 'graph' ? (
           <MemoryGraphView
-            entries={scopedEntries}
+            entries={scopedGraphEntries}
+            totalMemoryCount={totalMemoryCount}
             botsById={botsById}
             groups={groups}
             query={query}
             selectedEntryId={graphSelectedId}
-            loading={loading}
+            loading={graphLoading}
             onSelectEntryId={(id) => {
               setGraphSelectedId(id)
               if (id) setSelectedId(id)
             }}
             onCreate={openCreate}
             renderDrawerReader={(entry, linkedItems) => {
-              const entryPreds = findSupersededPredecessors(entry.id, entries)
-              const entryReplacement = entry.supersededBy ? entriesById.get(entry.supersededBy) : undefined
+              const drawerLineage = resolveEntryLineage(entry)
               return (
                 <MemoryReaderColumn
                   entry={entry}
                   bot={botsById.get(entry.botId)}
                   groups={groups}
-                  replacementEntry={entryReplacement}
-                  predecessors={entryPreds}
+                  replacementEntry={drawerLineage.replacementEntry}
+                  predecessors={drawerLineage.predecessors}
                   markdownPath={markdownPath}
                   mutating={mutatingId === entry.id}
                   actions={readerActions}
                   onCreate={openCreate}
-                  hasAnyEntries={scopedEntries.length > 0}
+                  hasAnyEntries={totalMemoryCount > 0}
                   compact
                   linkedItems={linkedItems}
                   extraTool={
@@ -1470,12 +1481,13 @@ export function MemoryView({
               onBotIdChange={handleBotChange}
               nav={nav}
               onSelectNav={(next) => {
+                setPinnedDetailEntry(null)
                 setNav(next)
                 if (next.kind === 'history') setHistoryFilter('all')
               }}
-              activeCount={activeScoped.length}
+              activeCount={activeCount}
               pinnedCount={pinnedCount}
-              historyCount={historyScoped.length}
+              historyCount={historyCount}
               typeCounts={typeCounts}
               hierarchy={hierarchy}
               topTags={topTags}
@@ -1484,9 +1496,16 @@ export function MemoryView({
             <MemoryListColumn
               heading={resolveNavHeading(nav, groups)}
               nav={nav}
-              entries={visibleEntries}
+              entries={listEntries}
+              totalCount={listTotal}
+              hasMore={hasMore}
+              loadingMore={loadingMore}
+              onLoadMore={() => void loadMoreList()}
               selectedId={selectedEntry?.id ?? null}
-              onSelectId={setSelectedId}
+              onSelectId={(id) => {
+                setPinnedDetailEntry(null)
+                setSelectedId(id)
+              }}
               query={query}
               onQueryChange={setQuery}
               sortBy={sortBy}
@@ -1494,16 +1513,17 @@ export function MemoryView({
               historyFilter={historyFilter}
               onHistoryFilterChange={setHistoryFilter}
               historyCounts={{
-                total: historyScoped.length,
+                total: historyCount,
                 superseded: historyStatusCounts.superseded,
                 archived: historyStatusCounts.archived,
               }}
               botsById={botsById}
               showBotName={bots.length > 1 && !effectiveBotId}
               groups={groups}
-              loading={loading}
-              hasActiveTotal={activeScoped.length > 0}
+              loading={listLoading}
+              hasActiveTotal={activeCount > 0}
               onClearToAll={() => {
+                setPinnedDetailEntry(null)
                 setQuery('')
                 setHistoryFilter('all')
                 setNav({ kind: 'all' })
@@ -1521,7 +1541,7 @@ export function MemoryView({
               mutating={Boolean(selectedEntry && mutatingId === selectedEntry.id)}
               actions={readerActions}
               onCreate={openCreate}
-              hasAnyEntries={scopedEntries.length > 0}
+              hasAnyEntries={totalMemoryCount > 0}
               extraTool={
                 selectedEntry ? (
                   <button

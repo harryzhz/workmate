@@ -13,7 +13,23 @@ import {
   type LarkBridgeManager,
   type ResolvedCliSessionIdentity,
 } from '../bridge-manager.js'
+import type { MemorySortBy } from '../storage/memory-search.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
+
+function parseOptionalBooleanParam(raw: string | null): boolean | undefined {
+  if (!raw) return undefined
+  const norm = raw.trim().toLowerCase()
+  if (norm === '1' || norm === 'true') return true
+  if (norm === '0' || norm === 'false') return false
+  return undefined
+}
+
+function parseOptionalSortBy(raw: string | null): MemorySortBy | undefined {
+  if (!raw) return undefined
+  const norm = raw.trim().toLowerCase()
+  if (norm === 'priority' || norm === 'recent' || norm === 'recall') return norm
+  return undefined
+}
 
 function parseOptionalEnum<T extends string>(
   raw: unknown,
@@ -130,32 +146,77 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         LarkMemoryTypeSchema.parse(v),
       )
       const rawStatus = url.searchParams.get('status')?.trim()
-      const status: LarkMemoryStatus | 'all' | undefined =
-        rawStatus === 'all'
-          ? 'all'
+      const status: LarkMemoryStatus | 'all' | 'history' | undefined =
+        rawStatus === 'all' || rawStatus === 'history'
+          ? rawStatus
           : parseOptionalEnum(rawStatus, (v) => LarkMemoryStatusSchema.parse(v))
+      const pinned = parseOptionalBooleanParam(url.searchParams.get('pinned'))
+      const tag = url.searchParams.get('tag')?.trim() || undefined
+      const sortBy = parseOptionalSortBy(url.searchParams.get('sortBy'))
       const query = url.searchParams.get('q')?.trim() || undefined
       const limitParam = url.searchParams.get('limit')
       const limit = limitParam && Number.isFinite(Number(limitParam)) ? Number(limitParam) : undefined
+      const offsetParam = url.searchParams.get('offset')
+      const offset =
+        offsetParam && Number.isFinite(Number(offsetParam))
+          ? Math.max(0, Math.floor(Number(offsetParam)))
+          : undefined
 
       const recordRecall =
         auth.isCliAuthenticated && Boolean(query) && url.searchParams.get('recordRecall') !== '0'
-      const entries = memory.list(
+      const page = memory.listPage(
         {
           ...(botId ? { botId } : {}),
           ...(scope ? { scope } : {}),
           ...(scopeId ? { scopeId } : {}),
           ...(type ? { type } : {}),
           ...(status ? { status } : {}),
+          ...(pinned !== undefined ? { pinned } : {}),
+          ...(tag ? { tag } : {}),
+          ...(sortBy ? { sortBy } : {}),
           ...(query ? { query } : {}),
           ...(limit ? { limit } : {}),
+          ...(offset !== undefined ? { offset } : {}),
         },
         { recordRecall },
       )
       return ok({
         ok: true,
         ...(botId ? { botId, markdownPath: memory.memoryMarkdownPath(botId) } : {}),
-        entries,
+        entries: page.entries,
+        total: page.total,
+        offset: page.offset,
+        limit: page.limit,
+        hasMore: page.hasMore,
+      })
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/memory/facets',
+    policy: 'owner_or_cli',
+    handler: ({ manager, url, request }) => {
+      const memory = manager.memory
+      const externalSessionId = request.externalSessionId
+      const rawSessionId = url.searchParams.get('sessionId')?.trim() || undefined
+      const identity = resolveMemorySessionIdentity(manager, rawSessionId, externalSessionId)
+      const explicitBotId = url.searchParams.get('botId')?.trim() || undefined
+      const hints = identity.provided
+        ? resolveSessionContextHints(manager, rawSessionId, externalSessionId)
+        : { bound: false }
+      if (identity.provided && !hints.bound && !explicitBotId) {
+        throw new SessionIdentityError(
+          'unresolved_session_context',
+          `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝回退到默认智能体读取记忆统计；请显式指定 --bot`,
+          400,
+        )
+      }
+      const botId = explicitBotId || hints.botId
+      const facets = memory.getFacets(botId)
+      return ok({
+        ok: true,
+        ...(botId ? { botId, markdownPath: memory.memoryMarkdownPath(botId) } : {}),
+        facets,
       })
     },
   },
@@ -220,11 +281,24 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: ({ manager, url, params }) => {
       const recordRecall = url.searchParams.get('recordRecall') !== '0'
+      const includeLineage = url.searchParams.get('includeLineage') === '1'
       const entry = manager.memory.get(params.id!, { recordRecall })
       if (!entry) {
         return ok({ ok: false, error: 'memory_not_found' }, 404)
       }
-      return ok({ ok: true, entry })
+      if (!includeLineage) {
+        return ok({ ok: true, entry })
+      }
+      const predecessors = manager.memory.listPredecessors(entry.id)
+      const replacementEntry = entry.supersededBy
+        ? manager.memory.get(entry.supersededBy, { recordRecall: false })
+        : undefined
+      return ok({
+        ok: true,
+        entry,
+        predecessors,
+        ...(replacementEntry ? { replacementEntry } : {}),
+      })
     },
   },
   {

@@ -275,22 +275,54 @@ export const bridgeApi = {
     params: {
       botId?: string
       scope?: MemoryScope
-      status?: MemoryStatus | 'all'
+      scopeId?: string
+      status?: MemoryStatus | 'all' | 'history'
       type?: MemoryType
+      pinned?: boolean
+      tag?: string
+      sortBy?: 'priority' | 'recent' | 'recall'
       q?: string
       limit?: number
+      offset?: number
     } = {},
   ) => {
     const qs = new URLSearchParams()
     if (params.botId?.trim()) qs.set('botId', params.botId.trim())
     if (params.scope) qs.set('scope', params.scope)
+    if (params.scopeId?.trim()) qs.set('scopeId', params.scopeId.trim())
     if (params.status) qs.set('status', params.status)
     if (params.type) qs.set('type', params.type)
+    if (params.pinned !== undefined) qs.set('pinned', params.pinned ? '1' : '0')
+    if (params.tag?.trim()) qs.set('tag', params.tag.trim())
+    if (params.sortBy) qs.set('sortBy', params.sortBy)
     if (params.q?.trim()) qs.set('q', params.q.trim())
     if (params.limit) qs.set('limit', String(params.limit))
+    if (params.offset && params.offset > 0) qs.set('offset', String(params.offset))
     const suffix = qs.toString()
-    return request<{ entries: MemoryEntry[]; markdownPath?: string }>(
-      `/memory${suffix ? `?${suffix}` : ''}`,
+    return request<{
+      entries: MemoryEntry[]
+      total?: number
+      offset?: number
+      limit?: number
+      hasMore?: boolean
+      markdownPath?: string
+    }>(`/memory${suffix ? `?${suffix}` : ''}`)
+  },
+  memory: async (id: string, options: { includeLineage?: boolean } = {}) => {
+    const qs = new URLSearchParams({ recordRecall: '0' })
+    if (options.includeLineage) qs.set('includeLineage', '1')
+    return request<{
+      entry: MemoryEntry
+      predecessors?: MemoryEntry[]
+      replacementEntry?: MemoryEntry
+    }>(`/memory/${seg(id)}?${qs.toString()}`)
+  },
+  memoryFacets: async (botId?: string) => {
+    const qs = new URLSearchParams()
+    if (botId?.trim()) qs.set('botId', botId.trim())
+    const suffix = qs.toString()
+    return request<{ facets: import('./types.js').MemoryFacets; markdownPath?: string }>(
+      `/memory/facets${suffix ? `?${suffix}` : ''}`,
     )
   },
   upsertMemory: async (input: {

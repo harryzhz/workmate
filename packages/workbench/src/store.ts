@@ -40,6 +40,8 @@ import {
 } from './storage/legacy-migrator.js'
 import {
   MemoryRepo,
+  type MemoryFacets,
+  type MemoryPageResult,
   type MemoryQueryOptions,
   type MemorySupersedeOutcome,
   type MemoryUpdateInput,
@@ -486,8 +488,31 @@ export class LarkBridgeStore {
     return this.memoryRepo.get(id)
   }
 
+  listMemoryPredecessors(entryId: string): LarkMemoryEntry[] {
+    return this.memoryRepo.listPredecessors(entryId)
+  }
+
   listMemoryEntries(options: MemoryQueryOptions = {}): LarkMemoryEntry[] {
     return this.memoryRepo.list(options)
+  }
+
+  listMemoryEntriesPage(options: MemoryQueryOptions = {}): MemoryPageResult {
+    return this.memoryRepo.listPage(options)
+  }
+
+  listActiveMemoryForContext(
+    context: Parameters<MemoryRepo['listActiveForContext']>[0],
+    maxRows?: number,
+  ): LarkMemoryEntry[] {
+    return this.memoryRepo.listActiveForContext(context, maxRows)
+  }
+
+  listAllActiveMemoryForBot(botId: string, maxRows?: number): LarkMemoryEntry[] {
+    return this.memoryRepo.listAllActiveForBot(botId, maxRows)
+  }
+
+  getMemoryFacets(botId?: string, topTagLimit?: number): MemoryFacets {
+    return this.memoryRepo.getFacets(botId, topTagLimit)
   }
 
   countActiveMemoryByBot(): Map<string, number> {
