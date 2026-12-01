@@ -66,8 +66,11 @@ export function filterSessionRows(
   return rows.filter((row) => {
     if (row.kind === 'chat') {
       const b = row.binding
+      const isP2p = b.chatType === 'p2p' || b.trigger === 'p2p'
       return (
         (b.chatName ?? '').toLowerCase().includes(q) ||
+        (b.userName ?? '').toLowerCase().includes(q) ||
+        (isP2p && '私聊'.includes(q)) ||
         b.chatId.toLowerCase().includes(q) ||
         b.workspaceName.toLowerCase().includes(q) ||
         (b.botName ?? '').toLowerCase().includes(q) ||
@@ -267,11 +270,17 @@ export function SessionsView({
             if (row.kind === 'chat') {
               const b = row.binding
               const runtimeLabel = resolveRuntimeDisplayName(b.agentPreset, runtimes, b.runtimeProfileId)
+              const isP2p = b.chatType === 'p2p' || b.trigger === 'p2p'
+              const sessionChatLabel = isP2p
+                ? b.userName
+                  ? `私聊 · ${b.userName}`
+                  : '私聊'
+                : b.chatName || b.chatId
               return (
                 <div key={`chat:${b.routeKey}`} className="fb-item">
                   <div className="fb-item-main">
                     <div className="fb-item-title">
-                      <span>{b.chatName || (b.trigger === 'p2p' ? '私聊' : b.chatId)}</span>
+                      <span>{sessionChatLabel}</span>
                     </div>
                     <div className="fb-item-meta">
                       {runtimeLabel} · 工作区 {b.workspaceName} ·{' '}

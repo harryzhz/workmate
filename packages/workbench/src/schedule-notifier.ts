@@ -154,6 +154,7 @@ export interface ScheduleDeliveryHost {
   readonly workspaces: WorkspaceGrouping
   readonly memory?: MemoryService
   getBotOpenId?(botId: string): string | undefined
+  getCachedUserName?(botId: string, openId: string): string | undefined
   sendScheduleMessage(input: {
     readonly botId: string
     readonly chatId: string
@@ -691,10 +692,15 @@ export class ScheduleNotifier {
     for (const t of rawTargets) {
       const bot = this.host.store.getBot(t.botId)
       if (!bot) continue
-      const chatName =
-        this.host.store.resolveChatName(t.botId, t.chatId) ||
-        (inferred?.chatId === t.chatId ? inferred.chatName : undefined) ||
-        t.chatId
+      const resolved = this.resolveTargetDisplay(t)
+      const isP2p = resolved.chatType === 'p2p'
+      const chatName = isP2p
+        ? resolved.userName
+          ? `私聊 · ${resolved.userName}`
+          : '私聊'
+        : resolved.chatName ||
+          (inferred?.chatId === t.chatId ? inferred.chatName : undefined) ||
+          t.chatId
       const botOpenId = this.host.getBotOpenId?.(t.botId)
       const replyToMessageId =
         deliveryMode === 'thread' && inferred?.botId === t.botId && inferred.chatId === t.chatId
@@ -705,8 +711,10 @@ export class ScheduleNotifier {
         botName: bot.name,
         larkAppId: bot.larkAppId,
         ...(botOpenId ? { botOpenId } : {}),
+        ...(resolved.chatType ? { chatType: resolved.chatType } : {}),
         chatId: t.chatId,
         chatName,
+        ...(isP2p && resolved.userName ? { userName: resolved.userName } : {}),
         ...(replyToMessageId ? { replyToMessageId } : {}),
       })
     }
@@ -733,13 +741,17 @@ export class ScheduleNotifier {
       const explicit = this.host.store.getScheduleBinding(entry.id)
       const inferredOrigin = await this.resolveInferredOrigin(entry)
       if (inferredOrigin) this.inferredOriginById.set(entry.id, inferredOrigin)
-      const binding: LarkScheduleBinding = explicit ?? {
+      const rawBinding: LarkScheduleBinding = explicit ?? {
         scheduleId: entry.id,
         enabled: Boolean(inferredOrigin),
         targets: [],
         deliveryMode: entry.kind === 'after' || entry.kind === 'at' ? 'thread' : 'chat',
         notifyOn: 'non_empty',
       }
+      const binding: LarkScheduleBinding =
+        rawBinding.targets.length > 0
+          ? { ...rawBinding, targets: rawBinding.targets.map((t) => this.resolveTargetDisplay(t)) }
+          : rawBinding
       views.push({
         id: entry.id,
         title: entry.title,
@@ -1387,6 +1399,34 @@ export class ScheduleNotifier {
     return undefined
   }
 
+  private resolveTargetDisplay(target: LarkScheduleTarget): LarkScheduleTarget {
+    const resolved =
+      typeof this.host.store.resolveChatTarget === 'function'
+        ? this.host.store.resolveChatTarget(target.botId, target.chatId, target)
+        : undefined
+    if (resolved) {
+      let userName = resolved.userName
+      if (resolved.chatType === 'p2p' && !userName && resolved.userOpenId) {
+        const cached = this.host.getCachedUserName?.(target.botId, resolved.userOpenId)?.trim()
+        if (cached && cached !== resolved.userOpenId) userName = cached
+      }
+      return {
+        botId: target.botId,
+        chatId: target.chatId,
+        chatType: resolved.chatType,
+        ...(resolved.chatName ? { chatName: resolved.chatName } : {}),
+        ...(resolved.userOpenId ? { userOpenId: resolved.userOpenId } : {}),
+        ...(userName ? { userName } : {}),
+      }
+    }
+    const fallbackName =
+      this.host.store.resolveChatName?.(target.botId, target.chatId) || target.chatName
+    return {
+      ...target,
+      ...(fallbackName && fallbackName !== target.chatId ? { chatName: fallbackName } : {}),
+    }
+  }
+
   private async resolveInferredOrigin(
     entry: ScheduleEntryLike,
   ): Promise<LarkScheduleOriginHint | undefined> {
@@ -1403,17 +1443,34 @@ export class ScheduleNotifier {
       if (!origin) continue
       const bot = this.host.store.getBot(origin.botId)
       if (!bot) continue
-      const chatName =
-        this.host.store.resolveChatName(origin.botId, origin.chatId) ||
-        origin.chatName ||
-        origin.chatId
+      const resolved = this.resolveTargetDisplay({
+        botId: origin.botId,
+        chatId: origin.chatId,
+        ...(origin.chatType === 'p2p' || origin.trigger === 'p2p'
+          ? { chatType: 'p2p' as const }
+          : origin.chatType
+            ? { chatType: origin.chatType }
+            : {}),
+        ...(origin.chatName ? { chatName: origin.chatName } : {}),
+        ...(origin.userOpenId ? { userOpenId: origin.userOpenId } : {}),
+        ...(origin.userName ? { userName: origin.userName } : {}),
+      })
+      const isP2p = resolved.chatType === 'p2p' || origin.chatType === 'p2p' || origin.trigger === 'p2p'
+      const chatName = isP2p
+        ? resolved.userName
+          ? `私聊 · ${resolved.userName}`
+          : '飞书私聊'
+        : resolved.chatName || origin.chatName || origin.chatId
       const replyToMessageId =
         origin.replyToMessageId || extractReplyToMessageId(origin.routeKey)
       return {
         botId: origin.botId,
         botName: bot.name,
+        chatType: isP2p ? 'p2p' : 'group',
         chatId: origin.chatId,
         chatName,
+        ...(isP2p && resolved.userOpenId ? { userOpenId: resolved.userOpenId } : {}),
+        ...(isP2p && resolved.userName ? { userName: resolved.userName } : {}),
         ...(replyToMessageId ? { replyToMessageId } : {}),
       }
     }
@@ -1427,6 +1484,7 @@ export class ScheduleNotifier {
 
     const fromBinding = this.host.store.listBindings().find((b) => b.sessionId === sessionId)
     if (fromBinding) {
+      const isP2p = fromBinding.chatType === 'p2p' || fromBinding.trigger === 'p2p'
       const replyToMessageId = extractReplyToMessageId(
         fromBinding.routeKey,
         fromBinding.aliasRouteKeys,
@@ -1435,9 +1493,12 @@ export class ScheduleNotifier {
         botId: fromBinding.botId,
         botName: fromBinding.botName ?? fromBinding.botId,
         larkAppId: fromBinding.larkAppId,
+        chatType: isP2p ? 'p2p' : 'group',
         chatId: fromBinding.chatId,
         ...(fromBinding.chatName ? { chatName: fromBinding.chatName } : {}),
         ...(replyToMessageId ? { replyToMessageId } : {}),
+        ...(fromBinding.userOpenId ? { userOpenId: fromBinding.userOpenId } : {}),
+        ...(fromBinding.userName ? { userName: fromBinding.userName } : {}),
         workspaceName: fromBinding.workspaceName,
         routeKey: fromBinding.routeKey,
         trigger: fromBinding.trigger,

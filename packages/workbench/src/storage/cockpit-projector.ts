@@ -21,6 +21,7 @@ import type {
   LarkSessionBinding,
   LarkTriageSession,
 } from '../types.js'
+import type { ChatTargetResolver } from './chat-target-resolver.js'
 import type { ConfigRepo } from './config-repo.js'
 import type { ObservabilityRepo } from './observability-repo.js'
 import type { RuntimeRepo } from './runtime-repo.js'
@@ -47,6 +48,7 @@ export class CockpitProjector {
     private readonly runtime: RuntimeRepo,
     private readonly telemetry: TelemetryRepo,
     private readonly observability?: ObservabilityRepo,
+    private readonly targetResolver?: ChatTargetResolver,
   ) {}
 
   resolveBotWorkspaceName(bot: LarkBotConfig): string {
@@ -81,8 +83,22 @@ export class CockpitProjector {
       const bot = botsById.get(b.botId)
       const grp = groupsByKey.get(gKey)
       const disc = discovered.get(gKey)
-      const isP2p = b.chatType === 'p2p' || b.trigger === 'p2p'
-      const resolvedChatName = b.chatName || grp?.chatName || disc?.name
+      let isP2p = b.chatType === 'p2p' || b.trigger === 'p2p'
+      let resolvedChatName = b.chatName || grp?.chatName || disc?.name
+      let resolvedUserOpenId = b.userOpenId
+      let resolvedUserName = b.userName
+      if (!isP2p && !resolvedChatName && this.targetResolver) {
+        const resolved = this.targetResolver.resolveChatTarget(b.botId, b.chatId)
+        if (resolved.chatType === 'p2p') {
+          isP2p = true
+          resolvedUserOpenId = resolvedUserOpenId || resolved.userOpenId
+          resolvedUserName = resolvedUserName || resolved.userName
+        } else if (resolved.chatName) {
+          resolvedChatName = resolved.chatName
+        }
+      } else if (isP2p && !resolvedUserName && resolvedUserOpenId && this.targetResolver) {
+        resolvedUserName = this.targetResolver.resolveSenderName(b.botId, resolvedUserOpenId)
+      }
       const resolvedWorkspaceName = bot
         ? isP2p
           ? this.resolveBotWorkspaceName(bot)
@@ -90,8 +106,11 @@ export class CockpitProjector {
         : b.workspaceName
       return {
         ...b,
+        ...(isP2p ? { chatType: 'p2p' as const } : {}),
         ...(bot?.name ? { botName: bot.name } : {}),
         ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+        ...(resolvedUserOpenId ? { userOpenId: resolvedUserOpenId } : {}),
+        ...(resolvedUserName ? { userName: resolvedUserName } : {}),
         workspaceName: resolvedWorkspaceName,
       }
     })

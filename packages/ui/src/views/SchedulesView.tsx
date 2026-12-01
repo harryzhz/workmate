@@ -9,6 +9,11 @@ import {
   type TagTone,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
+  formatReminderOriginLabel,
+  formatScheduleTargetBadge,
+  resolveScheduleTargets,
+} from '../components/automation-target-format.js'
+import {
   CountSegmentedSwitch,
   FilterTabs,
   ListFilterBar,
@@ -52,20 +57,6 @@ export function scheduleMatchesBot(schedule: ScheduleView, botId: string): boole
   return schedule.inferredOrigin?.botId === botId
 }
 
-function resolveTargetNames(schedule: ScheduleView, groups: readonly GroupView[]): string[] {
-  if (schedule.binding.targets.length > 0) {
-    return schedule.binding.targets.map((t) => {
-      const found = groups.find((g) => g.botId === t.botId && g.chatId === t.chatId)
-      if (found) return found.chatName
-      if (schedule.inferredOrigin?.botId === t.botId && schedule.inferredOrigin.chatId === t.chatId) {
-        return schedule.inferredOrigin.chatName
-      }
-      return t.chatId
-    })
-  }
-  return schedule.inferredOrigin ? [schedule.inferredOrigin.chatName] : []
-}
-
 export function filterSchedules(
   schedules: readonly ScheduleView[],
   botId: string,
@@ -79,12 +70,12 @@ export function filterSchedules(
       if (!scheduleMatchesBot(s, botId)) return false
       if (statusFilter !== 'all' && s.status !== statusFilter) return false
       if (!q) return true
-      const targetNames = resolveTargetNames(s, groups)
+      const resolvedTargets = resolveScheduleTargets(s, groups)
       return (
         s.title.toLowerCase().includes(q) ||
         s.prompt.toLowerCase().includes(q) ||
         s.ruleSummary.toLowerCase().includes(q) ||
-        targetNames.some((name) => name.toLowerCase().includes(q))
+        resolvedTargets.some((t) => t.searchTerms.some((term) => term.toLowerCase().includes(q)))
       )
     })
     .slice()
@@ -141,12 +132,7 @@ function reminderStatusBadge(item: ReminderItem): { label: string; tone: TagTone
 }
 
 function formatReminderOrigin(item: ReminderItem): string {
-  const { origin } = item
-  if (origin.chatType === 'p2p') {
-    return `私聊 · ${origin.userName || origin.userOpenId || '用户'}`
-  }
-  const chatLabel = origin.chatName || origin.chatId || '飞书群'
-  return origin.deliveryMode === 'thread' ? `群话题 · ${chatLabel}` : `群聊 · ${chatLabel}`
+  return formatReminderOriginLabel(item.origin)
 }
 
 export function SchedulesView({
@@ -284,7 +270,7 @@ export function SchedulesView({
           query={query}
           onQueryChange={setQuery}
           searchPlaceholder={
-            kind === 'reminders' ? '搜索提醒事项名称、群聊或成员' : '搜索定时任务名称、指令、规则或群聊'
+            kind === 'reminders' ? '搜索提醒事项名称、群聊或成员' : '搜索定时任务名称、指令、规则或通知对象'
           }
           bots={bots}
           botId={effectiveBotId}
@@ -559,9 +545,12 @@ function PeriodicSchedulesList({
         </div>
       )}
       {visible.map((s) => {
-        const targetNames = resolveTargetNames(s, groups)
-        const hasTargets = targetNames.length > 0
+        const resolvedTargets = resolveScheduleTargets(s, groups)
+        const hasTargets = resolvedTargets.length > 0
         const effectiveNotifyEnabled = s.binding.enabled && hasTargets
+        const notifyBadgeLabel = effectiveNotifyEnabled
+          ? formatScheduleTargetBadge(s, resolvedTargets)
+          : ''
         const dotState = s.executionActive
           ? 'ongoing'
           : s.status === 'active'
@@ -579,14 +568,8 @@ function PeriodicSchedulesList({
                 {s.executionActive && <Tag tone="info">执行中</Tag>}
                 {!s.executionActive && s.status === 'paused' && <Tag tone="warning">已暂停</Tag>}
                 {!s.executionActive && s.status === 'ended' && <Tag tone="quiet">已结束</Tag>}
-                {effectiveNotifyEnabled && (
-                  <Tag tone="neutral">
-                    {s.binding.targets.length > 0
-                      ? targetNames.length === 1
-                        ? `通知 · ${targetNames[0]}`
-                        : `通知 · ${targetNames.length} 个群`
-                      : `自动回传 · ${targetNames[0]}`}
-                  </Tag>
+                {effectiveNotifyEnabled && notifyBadgeLabel && (
+                  <Tag tone="neutral">{notifyBadgeLabel}</Tag>
                 )}
               </div>
               <div className="fb-item-meta">
@@ -596,7 +579,9 @@ function PeriodicSchedulesList({
                   s.lastDeliveredAt ? `上次 ${formatIsoTime(s.lastDeliveredAt)}` : null,
                   effectiveNotifyEnabled ? choiceLabel(SCHEDULE_NOTIFY_ON, s.binding.notifyOn) : null,
                   effectiveNotifyEnabled && s.binding.skipNonWorkdays ? '避开非工作日' : null,
-                  effectiveNotifyEnabled && targetNames.length > 1 ? targetNames.join('、') : null,
+                  effectiveNotifyEnabled && resolvedTargets.length > 1
+                    ? resolvedTargets.map((t) => t.label).join('、')
+                    : null,
                 ]
                   .filter(Boolean)
                   .join(' · ')}

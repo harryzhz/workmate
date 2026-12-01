@@ -38,6 +38,8 @@ export { SessionActor, type CoalescedTurnSlot, type SessionActorState }
 export interface AcquireAgentOptions {
   /** Force recovery onto a specific persisted sessionId without implicitly unbinding on config drift. */
   readonly forceResumeSessionId?: string
+  /** Optional resolved human-readable sender name for persisting P2P userName metadata. */
+  readonly senderName?: string
   /** Optional abort signal propagated to ownership-conflict retry waits. */
   readonly signal?: AbortSignal
 }
@@ -405,7 +407,18 @@ export class SessionCoordinator {
         await this.unbindRoute(existing.routeKey, { archive: false })
       } else {
         const resumeDecision = resolveExistingBindingDecision(decision, existing)
-        const resumed = await this.resumeAgent(bot, existing, resumeDecision, {
+        const cleanSenderName = options?.senderName?.trim()
+        const bindingForResume =
+          (existing.chatType === 'p2p' || existing.trigger === 'p2p') &&
+          !existing.userName &&
+          cleanSenderName &&
+          cleanSenderName !== existing.userOpenId
+            ? { ...existing, userName: cleanSenderName }
+            : existing
+        if (bindingForResume !== existing) {
+          this.host.store.upsertBinding(bindingForResume)
+        }
+        const resumed = await this.resumeAgent(bot, bindingForResume, resumeDecision, {
           ...(options?.signal ? { signal: options.signal } : {}),
         })
         if (resumed) return resumed
@@ -417,6 +430,7 @@ export class SessionCoordinator {
         decision,
         forceSessionId,
         expandWorkingDir(decision.workingDir) || decision.workingDir,
+        options?.senderName,
       )
       const resumed = await this.resumeAgent(bot, syntheticBinding, decision, {
         ...(options?.signal ? { signal: options.signal } : {}),
@@ -458,6 +472,11 @@ export class SessionCoordinator {
             : decision.replyMode === 'new-topic'
               ? msg.messageId
               : (msg.rootId ?? msg.messageId)
+          const cleanSenderName = options?.senderName?.trim()
+          const p2pUserName =
+            isP2p && cleanSenderName && cleanSenderName !== msg.senderOpenId
+              ? cleanSenderName
+              : undefined
           appendPluginRecord(agent.session, LARK_ORIGIN_RECORD_TYPE, {
             botId: bot.id,
             botName: bot.name,
@@ -467,6 +486,7 @@ export class SessionCoordinator {
             ...(decision.chatName ? { chatName: decision.chatName } : {}),
             ...(!isP2p && decision.replyMode !== 'chat' ? { replyToMessageId: replyAnchor } : {}),
             ...(isP2p && msg.senderOpenId ? { userOpenId: msg.senderOpenId } : {}),
+            ...(p2pUserName ? { userName: p2pUserName } : {}),
             workspaceName: decision.workspaceName,
             routeKey: decision.routeKey,
             trigger: decision.trigger,
@@ -492,7 +512,9 @@ export class SessionCoordinator {
         ...(idleCloseMs ? { idleCloseMs } : {}),
       })
       if (reuseSession) {
-        this.host.store.upsertBinding(this.createBinding(bot, msg, decision, sessionId, resolvedCwd))
+        this.host.store.upsertBinding(
+          this.createBinding(bot, msg, decision, sessionId, resolvedCwd, options?.senderName),
+        )
       }
       return {
         agent: handle.agent,
@@ -699,9 +721,13 @@ export class SessionCoordinator {
     decision: AgentDecision,
     sessionId: string,
     workingDir: string,
+    senderName?: string,
   ): LarkSessionBinding {
     const now = Date.now()
     const isP2p = msg.chatType === 'p2p'
+    const cleanSenderName = senderName?.trim()
+    const p2pUserName =
+      isP2p && cleanSenderName && cleanSenderName !== msg.senderOpenId ? cleanSenderName : undefined
     return {
       routeKey: decision.routeKey,
       botId: bot.id,
@@ -711,6 +737,7 @@ export class SessionCoordinator {
       chatId: msg.chatId,
       ...(decision.chatName ? { chatName: decision.chatName } : {}),
       ...(isP2p && msg.senderOpenId ? { userOpenId: msg.senderOpenId } : {}),
+      ...(p2pUserName ? { userName: p2pUserName } : {}),
       workspaceName: decision.workspaceName,
       sessionId,
       agentPreset: decision.agentPreset,

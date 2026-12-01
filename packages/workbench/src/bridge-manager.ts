@@ -327,6 +327,8 @@ export class LarkBridgeManager {
       workspaces: this.workspaces,
       memory: this.memory,
       getBotOpenId: (botId) => this.connections.getTransport(botId)?.state.botOpenId,
+      getCachedUserName: (botId, openId) =>
+        this.connections.getTransport(botId)?.getCachedUserName?.(openId),
       sendScheduleMessage: (input) => this.facade.sendScheduleMessage(input),
     })
 

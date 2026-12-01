@@ -33,6 +33,29 @@ import {
 const SNAPSHOT_DEBOUNCE_MS = 500
 const RUNTIME_CONCURRENCY_LIMITS_META_KEY = 'runtime_concurrency_limits_json'
 
+export function normalizeScheduleTarget(raw: unknown): LarkScheduleTarget | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const rec = raw as Record<string, unknown>
+  const botId = typeof rec.botId === 'string' ? rec.botId.trim() : ''
+  const chatId = typeof rec.chatId === 'string' ? rec.chatId.trim() : ''
+  if (!botId || !chatId) return undefined
+  const chatType =
+    rec.chatType === 'p2p' || rec.chatType === 'group' ? rec.chatType : undefined
+  const rawChatName = typeof rec.chatName === 'string' ? rec.chatName.trim() : ''
+  const chatName = rawChatName && rawChatName !== chatId ? rawChatName : undefined
+  const userOpenId = typeof rec.userOpenId === 'string' ? rec.userOpenId.trim() || undefined : undefined
+  const rawUserName = typeof rec.userName === 'string' ? rec.userName.trim() : ''
+  const userName = rawUserName && rawUserName !== userOpenId ? rawUserName : undefined
+  return {
+    botId,
+    chatId,
+    ...(chatType ? { chatType } : {}),
+    ...(chatName ? { chatName } : {}),
+    ...(userOpenId ? { userOpenId } : {}),
+    ...(userName ? { userName } : {}),
+  }
+}
+
 export function parseScheduleBinding(raw: unknown): LarkScheduleBinding {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Invalid schedule binding payload')
@@ -44,13 +67,10 @@ export function parseScheduleBinding(raw: unknown): LarkScheduleBinding {
   const rawTargets = Array.isArray(obj.targets) ? obj.targets : []
   const targets: LarkScheduleTarget[] = []
   for (const item of rawTargets) {
-    if (!item || typeof item !== 'object') continue
-    const rec = item as Record<string, unknown>
-    const botId = typeof rec.botId === 'string' ? rec.botId.trim() : ''
-    const chatId = typeof rec.chatId === 'string' ? rec.chatId.trim() : ''
-    if (!botId || !chatId) continue
-    if (!targets.some((t) => t.botId === botId && t.chatId === chatId)) {
-      targets.push({ botId, chatId })
+    const normalized = normalizeScheduleTarget(item)
+    if (!normalized) continue
+    if (!targets.some((t) => t.botId === normalized.botId && t.chatId === normalized.chatId)) {
+      targets.push(normalized)
     }
   }
   const deliveryMode: LarkScheduleDeliveryMode =

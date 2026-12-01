@@ -664,6 +664,7 @@ export class InboundPipeline {
           ...(recovery?.forceResumeSessionId
             ? { forceResumeSessionId: recovery.forceResumeSessionId }
             : {}),
+          ...(senderName ? { senderName } : {}),
           signal: this.host.shutdownSignal,
         })
         recovery?.onSessionAcquired?.({

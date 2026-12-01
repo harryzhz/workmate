@@ -776,7 +776,35 @@ export class AgentToolFacade {
     const resolvedPreset =
       input.agentPreset?.trim() ||
       (bot ? resolveEffectiveAgentRuntime(bot, group).agentPreset : sessionBinding?.agentPreset)
-    const targets: LarkScheduleTarget[] = botId && chatId ? [{ botId, chatId }] : []
+    const executingTurn = canonicalSessionId
+      ? this.host.inbound.getExecutingTurnContext?.(canonicalSessionId)
+      : undefined
+    const targetHints =
+      botId && chatId
+        ? {
+            ...(sessionBinding?.chatId === chatId &&
+            (sessionBinding.chatType === 'p2p' || sessionBinding.trigger === 'p2p')
+              ? {
+                  chatType: 'p2p' as const,
+                  ...(sessionBinding.userOpenId ? { userOpenId: sessionBinding.userOpenId } : {}),
+                  ...(sessionBinding.userName ? { userName: sessionBinding.userName } : {}),
+                }
+              : executingTurn?.chatId === chatId && executingTurn.chatType === 'p2p'
+                ? {
+                    chatType: 'p2p' as const,
+                    ...(executingTurn.senderOpenId ? { userOpenId: executingTurn.senderOpenId } : {}),
+                    ...(executingTurn.senderName ? { userName: executingTurn.senderName } : {}),
+                  }
+                : {}),
+          }
+        : undefined
+    const resolvedTarget =
+      botId && chatId
+        ? typeof this.host.store.resolveChatTarget === 'function'
+          ? this.host.store.resolveChatTarget(botId, chatId, targetHints)
+          : { botId, chatId, ...targetHints }
+        : undefined
+    const targets: LarkScheduleTarget[] = resolvedTarget ? [resolvedTarget] : []
     return this.host.getSchedules().createAndBind({
       title: input.title,
       prompt: input.prompt,
@@ -978,7 +1006,14 @@ export class AgentToolFacade {
         this.host.ctx.sessions as unknown as { get?: (id: SessionId) => Agent['session'] | undefined }
       ).get?.(brandString<SessionId>(input.sessionId))
       const rawDir = liveSession?.header.cwd || group?.workingDir.trim() || bot.defaultWorkingDir
-      const chatName = this.host.store.resolveChatName(bot.id, input.chatId)
+      const resolvedTarget =
+        typeof this.host.store.resolveChatTarget === 'function'
+          ? this.host.store.resolveChatTarget(bot.id, input.chatId)
+          : undefined
+      const isP2p = resolvedTarget?.chatType === 'p2p'
+      const chatName = isP2p
+        ? undefined
+        : resolvedTarget?.chatName || this.host.store.resolveChatName(bot.id, input.chatId)
       const effectiveRuntime = resolveEffectiveAgentRuntime(bot, group)
       const bindingPreset = liveSession?.header.agentPreset ?? effectiveRuntime.agentPreset
       await this.host.sessions.replaceRouteBinding({
@@ -986,9 +1021,14 @@ export class AgentToolFacade {
         botId: bot.id,
         botName: bot.name,
         larkAppId: bot.larkAppId,
+        chatType: isP2p ? 'p2p' : 'group',
         chatId: input.chatId,
         ...(chatName ? { chatName } : {}),
-        workspaceName: this.host.store.resolveGroupWorkspaceName(bot, group, chatName),
+        ...(isP2p && resolvedTarget?.userOpenId ? { userOpenId: resolvedTarget.userOpenId } : {}),
+        ...(isP2p && resolvedTarget?.userName ? { userName: resolvedTarget.userName } : {}),
+        workspaceName: isP2p
+          ? this.host.store.resolveBotWorkspaceName(bot)
+          : this.host.store.resolveGroupWorkspaceName(bot, group, chatName),
         sessionId: input.sessionId,
         agentPreset: bindingPreset,
         ...(effectiveRuntime.runtimeProfileId && effectiveRuntime.agentPreset === bindingPreset
