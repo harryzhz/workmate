@@ -238,6 +238,31 @@ export interface MemoryMutationStats {
   verified?: number
 }
 
+export interface MemoryScopeFacet {
+  scopeId: string
+  count: number
+}
+
+export interface MemoryFacets {
+  totalCount: number
+  activeCount: number
+  pinnedCount: number
+  historyCount: number
+  historyCounts: {
+    superseded: number
+    archived: number
+  }
+  typeCounts: Record<MemoryType, number>
+  scopes: {
+    globalCount: number
+    workspaceTotal: number
+    workspaces: MemoryScopeFacet[]
+    chatTotal: number
+    chats: MemoryScopeFacet[]
+  }
+  topTags: Array<{ tag: string; count: number }>
+}
+
 export interface DreamSession {
   sessionId: string
   botId: string

@@ -9,6 +9,8 @@ import {
   type MemoryRecallContext,
 } from '@workmate/channel-lark'
 import type {
+  MemoryFacets,
+  MemoryPageResult,
   MemoryQueryOptions,
   MemorySupersedeOutcome,
   MemoryUpdateInput,
@@ -68,15 +70,13 @@ export class MemoryService {
   ensureMarkdownMirror(botId: string, nowMs = Date.now()): string {
     const filePath = this.memoryMarkdownPath(botId)
     const bot = this.store.getBot(botId)
-    const activeEntries = this.store.listMemoryEntries({
-      botId,
-      status: 'active',
-      limit: 200,
-    })
+    const activeEntries = this.store.listAllActiveMemoryForBot(botId)
+    const totalActiveCount = this.store.countActiveMemoryForBot(botId)
     const markdown = renderMemoryMarkdownProjection({
       botId,
       ...(bot?.name ? { botName: bot.name } : {}),
       entries: activeEntries,
+      totalActiveCount,
       generatedAtMs: nowMs,
     })
     atomicWritePrivate(filePath, markdown)
@@ -117,18 +117,37 @@ export class MemoryService {
     return this.store.countActiveMemoryByBot()
   }
 
-  list(
+  listPage(
     options: MemoryQueryOptions = {},
     telemetry: { readonly recordRecall?: boolean; readonly nowMs?: number } = {},
-  ): LarkMemoryEntry[] {
-    const entries = this.store.listMemoryEntries(options)
-    if (telemetry.recordRecall && options.query?.trim() && entries.length > 0) {
-      const activeIds = entries.filter((e) => e.status === 'active').map((e) => e.id)
+  ): MemoryPageResult {
+    const page = this.store.listMemoryEntriesPage(options)
+    if (telemetry.recordRecall && options.query?.trim() && page.entries.length > 0) {
+      const activeIds = page.entries.filter((e) => e.status === 'active').map((e) => e.id)
       if (activeIds.length > 0) {
         this.store.recordMemoryRecalls(activeIds, telemetry.nowMs ?? Date.now())
       }
     }
-    return entries
+    return page
+  }
+
+  list(
+    options: MemoryQueryOptions = {},
+    telemetry: { readonly recordRecall?: boolean; readonly nowMs?: number } = {},
+  ): LarkMemoryEntry[] {
+    return [...this.listPage(options, telemetry).entries]
+  }
+
+  listAllActive(botId: string, maxRows?: number): LarkMemoryEntry[] {
+    return this.store.listAllActiveMemoryForBot(botId, maxRows)
+  }
+
+  getFacets(botId?: string, topTagLimit?: number): MemoryFacets {
+    return this.store.getMemoryFacets(botId, topTagLimit)
+  }
+
+  listPredecessors(entryId: string): LarkMemoryEntry[] {
+    return this.store.listMemoryPredecessors(entryId)
   }
 
   get(id: string, options: { readonly recordRecall?: boolean } = {}): LarkMemoryEntry | undefined {
@@ -245,16 +264,12 @@ export class MemoryService {
       readonly nowMs?: number
     } = {},
   ): string | undefined {
-    const allActive = this.store.listMemoryEntries({
-      botId: context.botId,
-      status: 'active',
-      limit: 200,
-    })
-    const ranked = rankMemoryEntriesForContext(allActive, context)
+    const nowMs = options.nowMs ?? Date.now()
+    const scopedActive = this.store.listActiveMemoryForContext(context)
+    const ranked = rankMemoryEntriesForContext(scopedActive, context, nowMs)
     if (ranked.length === 0 && !options.includeWhenEmpty) {
       return undefined
     }
-    const nowMs = options.nowMs ?? Date.now()
     const markdownPath = this.memoryMarkdownPath(context.botId)
     if (ranked.length > 0 && !existsSync(markdownPath)) {
       this.syncMirrorBestEffort(context.botId, nowMs)

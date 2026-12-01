@@ -11,12 +11,15 @@ import {
 import type { BotRecord, GroupView, MemoryEntry } from '../types.js'
 import {
   buildSimNodes,
+  computeGraphWarmupIterations,
   fitGraphCamera,
   focusGraphNode,
+  GRAPH_PHYSICS_SLEEP_ALPHA,
   hitTestGraphNode,
   readGraphThemePalette,
   renderGraphFrame,
   screenToWorld,
+  shouldStepGraphPhysics,
   stepGraphPhysics,
   type GraphBirthRing,
   type GraphCamera,
@@ -248,6 +251,7 @@ function GraphSettingsPanel({
 
 export interface MemoryGraphViewProps {
   readonly entries: readonly MemoryEntry[]
+  readonly totalMemoryCount?: number
   readonly botsById: ReadonlyMap<string, BotRecord>
   readonly groups: readonly GroupView[]
   readonly query: string
@@ -260,6 +264,7 @@ export interface MemoryGraphViewProps {
 
 export function MemoryGraphView({
   entries,
+  totalMemoryCount,
   botsById,
   groups,
   query,
@@ -413,7 +418,8 @@ export function MemoryGraphView({
     const nextSim = buildSimNodes(graph, simNodesRef.current)
     simNodesRef.current = nextSim
     alphaRef.current = 1
-    for (let i = 0; i < 150; i++) {
+    const warmupSteps = computeGraphWarmupIterations(nextSim.size)
+    for (let i = 0; i < warmupSteps; i++) {
       stepGraphPhysics({
         simNodes: nextSim,
         edges: graph.edges,
@@ -491,6 +497,10 @@ export function MemoryGraphView({
     const tick = (ts: number) => {
       const dt = Math.min(0.05, Math.max(0.004, (ts - lastTs) / 1000))
       lastTs = ts
+      if (document.hidden) {
+        rafId = window.requestAnimationFrame(tick)
+        return
+      }
       timeRef.current += dt
 
       const canvas = canvasRef.current
@@ -499,17 +509,21 @@ export function MemoryGraphView({
       const cur = liveRef.current
 
       if (ctx && palette && cur.graph.nodes.length > 0) {
-        if (!dragRef.current.active) {
-          alphaRef.current = Math.max(0.025, alphaRef.current * 0.985)
+        const isDraggingNode = dragRef.current.active && dragRef.current.mode === 'node'
+        if (!isDraggingNode) {
+          alphaRef.current =
+            alphaRef.current < GRAPH_PHYSICS_SLEEP_ALPHA ? 0 : alphaRef.current * 0.96
         }
-        stepGraphPhysics({
-          simNodes: simNodesRef.current,
-          edges: cur.graph.edges,
-          settings: cur.settings,
-          alpha: alphaRef.current,
-          draggingNodeId: dragRef.current.nodeId,
-          warmup: false,
-        })
+        if (shouldStepGraphPhysics(alphaRef.current, isDraggingNode)) {
+          stepGraphPhysics({
+            simNodes: simNodesRef.current,
+            edges: cur.graph.edges,
+            settings: cur.settings,
+            alpha: alphaRef.current,
+            draggingNodeId: dragRef.current.nodeId,
+            warmup: false,
+          })
+        }
 
         const tl = timelapseRef.current
         if (tl.active) {
@@ -825,7 +839,12 @@ export function MemoryGraphView({
       {graph.nodes.length > 0 && (
         <div className="fb-mem-graph-stat fb-num">
           <span>
-            {graph.memoryCount} 条记忆
+            {totalMemoryCount !== undefined &&
+            totalMemoryCount > graph.memoryCount &&
+            settings.showHistory &&
+            !settings.pinnedOnly
+              ? `高优 ${graph.memoryCount} / ${totalMemoryCount} 条记忆`
+              : `${graph.memoryCount} 条记忆`}
             {graph.tagHubCount > 0 ? ` · ${graph.tagHubCount} 标签枢纽` : ''}
             {` · ${graph.edges.length} 条关联`}
           </span>

@@ -787,4 +787,202 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
       store.close()
     }
   })
+
+  it('preserves short CJK/ASCII tokens in mixed FTS5 queries, purges inactive rows from FTS5, and pushes scope filters to SQL past 200 entries', async () => {
+    const dataDir = makeTempDir('lark-mem-scale-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+
+    store.upsertBot({
+      id: 'scale-bot',
+      name: '规模化测试助手',
+      enabled: true,
+      larkAppId: 'cli_scale_mem',
+      larkAppSecret: 'sec_scale_mem',
+      defaultWorkingDir: dataDir,
+    })
+
+    // 1. Mixed long + short query ("WorkMate 限流") MUST enforce BOTH tokens and never silently drop "限流"
+    const onlyWorkmate = memory.upsert({
+      botId: 'scale-bot',
+      scope: 'bot',
+      type: 'project',
+      title: 'WorkMate 构建与打包流程',
+      content: '使用 pnpm build 生成双端产物。',
+      tags: ['workmate', 'build'],
+    })
+    const workmateRateLimit = memory.upsert({
+      botId: 'scale-bot',
+      scope: 'bot',
+      type: 'feedback',
+      title: 'WorkMate 接口限流排查规范',
+      content: '遇到飞书开放平台限流时必须退避重试并记录审计事件。',
+      tags: ['workmate', '限流'],
+    })
+
+    const mixedHits = memory.list({ botId: 'scale-bot', query: 'WorkMate 限流' })
+    expect(mixedHits.map((e) => e.id)).toEqual([workmateRateLimit.entry.id])
+    expect(mixedHits.map((e) => e.id)).not.toContain(onlyWorkmate.entry.id)
+
+    // Non-existent short token with valid long token returns 0 hits (never ignores short token)
+    const zeroHits = memory.list({ botId: 'scale-bot', query: 'WorkMate 暗号' })
+    expect(zeroHits).toEqual([])
+
+    // 2. Inactive (superseded / archived) entries are removed from memory_entries_fts while still searchable via status='history'
+    const sup = memory.supersede(onlyWorkmate.entry.id, {
+      reason: '旧打包命令已淘汰',
+      replacement: {
+        type: 'project',
+        title: 'WorkMate 新版打包规范',
+        content: '统一通过根目录 pnpm build 构建。',
+        tags: ['workmate'],
+      },
+    })
+    expect(sup?.oldEntry.status).toBe('superseded')
+    const activeSearchAfterSupersede = memory.list({ botId: 'scale-bot', query: '构建与打包流程' })
+    expect(activeSearchAfterSupersede).toEqual([])
+    const historySearch = memory.list({
+      botId: 'scale-bot',
+      status: 'history',
+      query: '已淘汰',
+    })
+    expect(historySearch.map((e) => e.id)).toEqual([onlyWorkmate.entry.id])
+
+    // 3. Utility ranking: heavily recalled feedback verified 5 days ago beats zero-recall feedback freshly verified
+    const now = Date.now()
+    const dayMs = 24 * 60 * 60_000
+    const hotRule = memory.upsert(
+      {
+        botId: 'scale-bot',
+        scope: 'chat',
+        scopeId: 'oc_group_target',
+        type: 'feedback',
+        title: '高频命中核心红线',
+        content: '每次发布前务必先跑隔离 E2E 验收。',
+        tags: ['e2e'],
+      },
+      now - 5 * dayMs,
+    )
+    for (let i = 0; i < 6; i += 1) {
+      store.recordMemoryRecalls([hotRule.entry.id], now - dayMs)
+    }
+    const coldRule = memory.upsert(
+      {
+        botId: 'scale-bot',
+        scope: 'chat',
+        scopeId: 'oc_group_target',
+        type: 'feedback',
+        title: '刚核验过的零召回冷规则',
+        content: '极少触发的边缘提醒。',
+      },
+      now,
+    )
+
+    // 4. Seed 220 newer memories in another chat (`oc_group_noisy`) so total active > 220;
+    //    SQL scope pushdown guarantees `oc_group_target` memories are NEVER crowded out of Layer 1!
+    for (let i = 0; i < 220; i += 1) {
+      memory.upsert(
+        {
+          botId: 'scale-bot',
+          scope: 'chat',
+          scopeId: 'oc_group_noisy',
+          type: 'project',
+          title: `噪音群条目 #${i + 1}`,
+          content: `用于验证超过 200 条跨群隔离的测试记忆 ${i + 1}。`,
+          tags: i % 2 === 0 ? ['noisy'] : ['bulk'],
+        },
+        now + 1000 + i,
+      )
+    }
+
+    const reminder = memory.composeFirstTurnReminder(
+      { botId: 'scale-bot', chatId: 'oc_group_target' },
+      { nowMs: now + 5000 },
+    )
+    expect(reminder).toBeDefined()
+    expect(reminder).toContain('高频命中核心红线')
+    expect(reminder).toContain('刚核验过的零召回冷规则')
+    expect(reminder).not.toContain('噪音群条目')
+    // Utility score places recalled hotRule ahead of freshly verified zero-recall coldRule
+    expect(reminder!.indexOf('高频命中核心红线')).toBeLessThan(
+      reminder!.indexOf('刚核验过的零召回冷规则'),
+    )
+
+    // 5. listAllActive & MEMORY.md report true totals > 200 without silent 200-row cap
+    const allActive = memory.listAllActive('scale-bot')
+    expect(allActive.length).toBe(224)
+    const mdPath = memory.ensureMarkdownMirror('scale-bot', now + 5000)
+    expect(readFileSync(mdPath, 'utf8')).toContain('有效记忆：224 条')
+
+    // 6. Server-side pagination, facets & lineage HTTP endpoints
+    const fakeCtx = { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as unknown as Context
+    const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:3880')
+    const manager = {
+      store,
+      memory,
+      cliAuth,
+      resolveAgentContext: () => ({ bound: false }),
+    } as unknown as LarkBridgeManager
+    const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+
+    const page1 = await invokeHandler(handler, {
+      url: '/api/workmate/memory?botId=scale-bot&status=active&sortBy=priority&limit=50&offset=0',
+    })
+    expect(page1.status).toBe(200)
+    expect((page1.json.entries as unknown[]).length).toBe(50)
+    expect(page1.json.total).toBe(224)
+    expect(page1.json.hasMore).toBe(true)
+
+    const page5 = await invokeHandler(handler, {
+      url: '/api/workmate/memory?botId=scale-bot&status=active&sortBy=priority&limit=50&offset=200',
+    })
+    expect(page5.status).toBe(200)
+    expect((page5.json.entries as unknown[]).length).toBe(24)
+    expect(page5.json.total).toBe(224)
+    expect(page5.json.hasMore).toBe(false)
+
+    const tagFiltered = await invokeHandler(handler, {
+      url: '/api/workmate/memory?botId=scale-bot&status=active&tag=noisy&limit=20',
+    })
+    expect(tagFiltered.status).toBe(200)
+    expect(tagFiltered.json.total).toBe(110)
+
+    const facetsRes = await invokeHandler(handler, {
+      url: '/api/workmate/memory/facets?botId=scale-bot',
+    })
+    expect(facetsRes.status).toBe(200)
+    const facets = facetsRes.json.facets as {
+      totalCount: number
+      activeCount: number
+      historyCount: number
+      historyCounts: { superseded: number; archived: number }
+      scopes: { chatTotal: number; chats: Array<{ scopeId: string; count: number }> }
+      topTags: Array<{ tag: string; count: number }>
+    }
+    expect(facets.activeCount).toBe(224)
+    expect(facets.historyCount).toBe(1)
+    expect(facets.historyCounts.superseded).toBe(1)
+    expect(facets.totalCount).toBe(225)
+    expect(facets.scopes.chatTotal).toBe(222)
+    expect(facets.topTags[0]).toEqual({ tag: 'bulk', count: 110 })
+
+    // Fail-closed session resolution on /memory/facets
+    const badFacets = await invokeHandler(handler, {
+      url: '/api/workmate/memory/facets?sessionId=sess-unknown',
+      headers: { authorization: `Bearer ${cliAuth.token}` },
+    })
+    expect(badFacets.status).toBe(400)
+
+    // On-demand lineage endpoint returns superseded predecessors even across pages
+    const lineageRes = await invokeHandler(handler, {
+      url: `/api/workmate/memory/${encodeURIComponent(sup!.replacementEntry!.id)}?recordRecall=0&includeLineage=1`,
+    })
+    expect(lineageRes.status).toBe(200)
+    expect((lineageRes.json.predecessors as Array<{ id: string }>).map((e) => e.id)).toEqual([
+      onlyWorkmate.entry.id,
+    ])
+
+    store.close()
+  })
 })

@@ -319,12 +319,21 @@ export {
 } from './plugin-updater.js'
 export {
   MemoryRepo,
+  type MemoryFacets,
+  type MemoryPageResult,
   type MemoryQueryOptions,
+  type MemoryScopeFacet,
   type MemorySupersedeOutcome,
   type MemoryUpdateInput,
   type MemoryUpsertInput,
   type MemoryUpsertOutcome,
 } from './storage/memory-repo.js'
+export {
+  parseMemorySearchQuery,
+  type MemoryFilterOptions,
+  type MemorySortBy,
+  type ParsedMemorySearchQuery,
+} from './storage/memory-search.js'
 export {
   browseHostDirectories,
   createHostSubdirectory,

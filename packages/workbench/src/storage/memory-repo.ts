@@ -14,8 +14,18 @@ import {
   type LarkMemoryScope,
   type LarkMemoryStatus,
   type LarkMemoryType,
+  type MemoryRecallContext,
 } from '@workmate/channel-lark'
 import type { BridgeDatabase } from './database.js'
+import {
+  appendMemoryFilterClauses,
+  appendTokenLikeClauses,
+  buildMemoryOrderBySql,
+  isActiveOnlyMemoryStatus,
+  parseMemorySearchQuery,
+  type MemoryFilterOptions,
+  type MemorySortBy,
+} from './memory-search.js'
 
 interface MemoryRow {
   id: string
@@ -41,14 +51,44 @@ interface MemoryRow {
   recall_count: number
 }
 
-export interface MemoryQueryOptions {
-  readonly botId?: string
-  readonly scope?: LarkMemoryScope
-  readonly scopeId?: string
-  readonly type?: LarkMemoryType
-  readonly status?: LarkMemoryStatus | 'all'
+export interface MemoryQueryOptions extends MemoryFilterOptions {
   readonly query?: string
   readonly limit?: number
+  readonly offset?: number
+  readonly sortBy?: MemorySortBy
+}
+
+export interface MemoryPageResult {
+  readonly entries: readonly LarkMemoryEntry[]
+  readonly total: number
+  readonly offset: number
+  readonly limit: number
+  readonly hasMore: boolean
+}
+
+export interface MemoryScopeFacet {
+  readonly scopeId: string
+  readonly count: number
+}
+
+export interface MemoryFacets {
+  readonly totalCount: number
+  readonly activeCount: number
+  readonly pinnedCount: number
+  readonly historyCount: number
+  readonly historyCounts: {
+    readonly superseded: number
+    readonly archived: number
+  }
+  readonly typeCounts: Readonly<Record<LarkMemoryType, number>>
+  readonly scopes: {
+    readonly globalCount: number
+    readonly workspaceTotal: number
+    readonly workspaces: readonly MemoryScopeFacet[]
+    readonly chatTotal: number
+    readonly chats: readonly MemoryScopeFacet[]
+  }
+  readonly topTags: ReadonlyArray<{ readonly tag: string; readonly count: number }>
 }
 
 export interface MemoryUpsertInput {
@@ -116,20 +156,6 @@ function parseTagsJson(raw: string): string[] {
   }
 }
 
-function buildFtsMatchQuery(raw: string): string | undefined {
-  const tokens = raw
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.replace(/"/g, '').trim())
-    .filter((t) => t.length >= 3)
-  if (tokens.length === 0) return undefined
-  return tokens.map((t) => `"${t}"`).join(' AND ')
-}
-
-function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`)
-}
-
 export class MemoryRepo {
   constructor(private readonly db: BridgeDatabase) {}
 
@@ -138,6 +164,19 @@ export class MemoryRepo {
       .prepare('SELECT * FROM memory_entries WHERE id = ?')
       .get(id.trim()) as unknown as MemoryRow | undefined
     return row ? this.hydrate(row) : undefined
+  }
+
+  listPredecessors(entryId: string): LarkMemoryEntry[] {
+    const cleanId = entryId.trim()
+    if (!cleanId) return []
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memory_entries
+         WHERE superseded_by = ?
+         ORDER BY COALESCE(superseded_at_ms, updated_at_ms) DESC`,
+      )
+      .all(cleanId) as unknown as MemoryRow[]
+    return rows.map((r) => this.hydrate(r))
   }
 
   countActiveByBot(): Map<string, number> {
@@ -158,82 +197,289 @@ export class MemoryRepo {
     return Number(row?.cnt ?? 0)
   }
 
-  list(options: MemoryQueryOptions = {}): LarkMemoryEntry[] {
+  /**
+   * SQL-pushed context query: fetches only active entries matching the session's
+   * `(bot | current chat | current workspace)` scopes directly via index so other
+   * chats/workspaces never crowd out relevant memories past a global row cap.
+   */
+  listActiveForContext(context: MemoryRecallContext, maxRows = 2000): LarkMemoryEntry[] {
+    const botId = context.botId.trim()
+    if (!botId) return []
+    const bounded = Math.min(5000, Math.max(1, Math.floor(maxRows)))
+    const scopePredicates: string[] = ["scope = 'bot'"]
+    const params: Array<string | number> = [botId]
+
+    const chatId = context.chatId?.trim()
+    if (chatId) {
+      scopePredicates.push("(scope = 'chat' AND scope_id = ?)")
+      params.push(chatId)
+    }
+    if (context.workingDir) {
+      const normalizedDir = normalizeMemoryScopeId('workspace', context.workingDir)
+      if (normalizedDir) {
+        scopePredicates.push("(scope = 'workspace' AND scope_id = ?)")
+        params.push(normalizedDir)
+      }
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memory_entries
+         WHERE bot_id = ? AND status = 'active' AND (${scopePredicates.join(' OR ')})
+         ORDER BY pinned DESC, last_verified_ms DESC, updated_at_ms DESC
+         LIMIT ?`,
+      )
+      .all(...params, bounded) as unknown as MemoryRow[]
+    return rows.map((r) => this.hydrate(r))
+  }
+
+  /**
+   * Fetches all active memories for a single bot (bounded by a generous safety ceiling)
+   * for Dreaming Stage 2 audits and `MEMORY.md` projection without silent 200/500 truncation.
+   */
+  listAllActiveForBot(botId: string, maxRows = 5000): LarkMemoryEntry[] {
+    const cleanBotId = botId.trim()
+    if (!cleanBotId) return []
+    const bounded = Math.min(10_000, Math.max(1, Math.floor(maxRows)))
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memory_entries
+         WHERE bot_id = ? AND status = 'active'
+         ORDER BY pinned DESC, last_verified_ms DESC, updated_at_ms DESC
+         LIMIT ?`,
+      )
+      .all(cleanBotId, bounded) as unknown as MemoryRow[]
+    return rows.map((r) => this.hydrate(r))
+  }
+
+  listPage(options: MemoryQueryOptions = {}): MemoryPageResult {
     const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? 100)))
+    const offset = Math.max(0, Math.floor(options.offset ?? 0))
     const query = options.query?.trim() ?? ''
     if (query) {
-      return this.search(query, { ...options, limit })
+      return this.searchPage(query, { ...options, limit, offset })
     }
 
     const where: string[] = []
     const params: Array<string | number> = []
-    this.appendFilterClauses(where, params, options)
+    appendMemoryFilterClauses(where, params, options)
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM memory_entries
-         ${whereSql}
-         ORDER BY pinned DESC, last_verified_ms DESC, updated_at_ms DESC
-         LIMIT ?`,
-      )
-      .all(...params, limit) as unknown as MemoryRow[]
-    return rows.map((r) => this.hydrate(r))
+    const orderSql = buildMemoryOrderBySql(options.sortBy)
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM memory_entries ${whereSql}`)
+      .get(...params) as { cnt?: number } | undefined
+    const total = Number(countRow?.cnt ?? 0)
+    const rows =
+      offset < total
+        ? (this.db
+            .prepare(
+              `SELECT * FROM memory_entries
+               ${whereSql}
+               ORDER BY ${orderSql}
+               LIMIT ? OFFSET ?`,
+            )
+            .all(...params, limit, offset) as unknown as MemoryRow[])
+        : []
+    const entries = rows.map((r) => this.hydrate(r))
+    return {
+      entries,
+      total,
+      offset,
+      limit,
+      hasMore: offset + entries.length < total,
+    }
   }
 
-  search(rawQuery: string, options: MemoryQueryOptions = {}): LarkMemoryEntry[] {
-    const query = rawQuery.trim()
-    if (!query) return this.list(options)
+  list(options: MemoryQueryOptions = {}): LarkMemoryEntry[] {
+    return [...this.listPage(options).entries]
+  }
 
+  searchPage(rawQuery: string, options: MemoryQueryOptions = {}): MemoryPageResult {
+    const query = rawQuery.trim()
     const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? 20)))
-    const ftsQuery = buildFtsMatchQuery(query)
-    if (ftsQuery) {
+    const offset = Math.max(0, Math.floor(options.offset ?? 0))
+    if (!query) return this.listPage({ ...options, limit, offset })
+
+    const parsed = parseMemorySearchQuery(query)
+    if (parsed.allTokens.length === 0) {
+      return this.listPage({ ...options, limit, offset })
+    }
+
+    // Active-only queries leverage the purified FTS5 trigram index for >=3-char tokens while
+    // preserving every <3-char token (e.g. Chinese bigrams like "限流") via SQL LIKE clauses.
+    if (parsed.ftsMatchQuery && isActiveOnlyMemoryStatus(options.status)) {
       try {
         const where: string[] = ['memory_entries_fts MATCH ?']
-        const params: Array<string | number> = [ftsQuery]
-        this.appendFilterClauses(where, params, options, 'm.')
-        const rows = this.db
+        const params: Array<string | number> = [parsed.ftsMatchQuery]
+        appendMemoryFilterClauses(where, params, options, 'm.')
+        appendTokenLikeClauses(where, params, parsed.shortTokens, { prefix: 'm.' })
+
+        const whereSql = where.join(' AND ')
+        const countRow = this.db
           .prepare(
-            `SELECT m.* FROM memory_entries m
+            `SELECT COUNT(*) AS cnt FROM memory_entries m
              JOIN memory_entries_fts f ON f.entry_id = m.id
-             WHERE ${where.join(' AND ')}
-             ORDER BY m.pinned DESC, bm25(memory_entries_fts), m.last_verified_ms DESC
-             LIMIT ?`,
+             WHERE ${whereSql}`,
           )
-          .all(...params, limit) as unknown as MemoryRow[]
-        if (rows.length > 0) {
-          return rows.map((r) => this.hydrate(r))
+          .get(...params) as { cnt?: number } | undefined
+        const total = Number(countRow?.cnt ?? 0)
+        if (total > 0) {
+          const orderSql = buildMemoryOrderBySql(options.sortBy, { prefix: 'm.', ftsRank: true })
+          const rows =
+            offset < total
+              ? (this.db
+                  .prepare(
+                    `SELECT m.* FROM memory_entries m
+                     JOIN memory_entries_fts f ON f.entry_id = m.id
+                     WHERE ${whereSql}
+                     ORDER BY ${orderSql}
+                     LIMIT ? OFFSET ?`,
+                  )
+                  .all(...params, limit, offset) as unknown as MemoryRow[])
+              : []
+          const entries = rows.map((r) => this.hydrate(r))
+          return {
+            entries,
+            total,
+            offset,
+            limit,
+            hasMore: offset + entries.length < total,
+          }
         }
       } catch {
         // Gracefully fall back to LIKE matching if FTS syntax cannot parse unusual input.
       }
     }
 
-    const likeTokens = query
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter(Boolean)
-      .slice(0, 6)
     const where: string[] = []
     const params: Array<string | number> = []
-    this.appendFilterClauses(where, params, options)
-    for (const token of likeTokens) {
-      const pattern = `%${escapeLikePattern(token.toLowerCase())}%`
-      where.push(
-        "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(tags_json) LIKE ? ESCAPE '\\')",
+    appendMemoryFilterClauses(where, params, options)
+    appendTokenLikeClauses(where, params, parsed.allTokens, { includeMetadataFields: true })
+
+    const whereSql = where.join(' AND ')
+    const orderSql = buildMemoryOrderBySql(options.sortBy)
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM memory_entries WHERE ${whereSql}`)
+      .get(...params) as { cnt?: number } | undefined
+    const total = Number(countRow?.cnt ?? 0)
+    const rows =
+      offset < total
+        ? (this.db
+            .prepare(
+              `SELECT * FROM memory_entries
+               WHERE ${whereSql}
+               ORDER BY ${orderSql}
+               LIMIT ? OFFSET ?`,
+            )
+            .all(...params, limit, offset) as unknown as MemoryRow[])
+        : []
+    const entries = rows.map((r) => this.hydrate(r))
+    return {
+      entries,
+      total,
+      offset,
+      limit,
+      hasMore: offset + entries.length < total,
+    }
+  }
+
+  search(rawQuery: string, options: MemoryQueryOptions = {}): LarkMemoryEntry[] {
+    return [...this.searchPage(rawQuery, options).entries]
+  }
+
+  /**
+   * Computes exact sidebar/filter counts via SQLite GROUP BY pushdown so counts stay
+   * accurate past 500+ memories without hydrating full content bodies into JS.
+   */
+  getFacets(botId?: string, topTagLimit = 12): MemoryFacets {
+    const cleanBotId = botId?.trim() || undefined
+    const botWhere = cleanBotId ? 'WHERE bot_id = ?' : ''
+    const botParams: string[] = cleanBotId ? [cleanBotId] : []
+
+    const overview = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_cnt,
+           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_cnt,
+           SUM(CASE WHEN status = 'active' AND pinned = 1 THEN 1 ELSE 0 END) AS pinned_cnt,
+           SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded_cnt,
+           SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archived_cnt,
+           SUM(CASE WHEN status = 'active' AND type = 'feedback' THEN 1 ELSE 0 END) AS feedback_cnt,
+           SUM(CASE WHEN status = 'active' AND type = 'user' THEN 1 ELSE 0 END) AS user_cnt,
+           SUM(CASE WHEN status = 'active' AND type = 'project' THEN 1 ELSE 0 END) AS project_cnt,
+           SUM(CASE WHEN status = 'active' AND type = 'reference' THEN 1 ELSE 0 END) AS reference_cnt,
+           SUM(CASE WHEN status = 'active' AND scope = 'bot' THEN 1 ELSE 0 END) AS global_cnt
+         FROM memory_entries
+         ${botWhere}`,
       )
-      params.push(pattern, pattern, pattern)
+      .get(...botParams) as
+      | Record<string, number | null | undefined>
+      | undefined
+
+    const activeWhere = cleanBotId ? "WHERE bot_id = ? AND status = 'active'" : "WHERE status = 'active'"
+    const scopeRows = this.db
+      .prepare(
+        `SELECT scope, scope_id, COUNT(*) AS cnt
+         FROM memory_entries
+         ${activeWhere} AND scope IN ('workspace', 'chat')
+         GROUP BY scope, scope_id
+         ORDER BY cnt DESC, scope_id ASC`,
+      )
+      .all(...botParams) as Array<{ scope: string; scope_id: string; cnt: number }>
+
+    const workspaces: MemoryScopeFacet[] = []
+    const chats: MemoryScopeFacet[] = []
+    let workspaceTotal = 0
+    let chatTotal = 0
+    for (const r of scopeRows) {
+      const cnt = Number(r.cnt ?? 0)
+      if (r.scope === 'workspace') {
+        workspaceTotal += cnt
+        workspaces.push({ scopeId: String(r.scope_id), count: cnt })
+      } else if (r.scope === 'chat') {
+        chatTotal += cnt
+        chats.push({ scopeId: String(r.scope_id), count: cnt })
+      }
     }
 
-    const rows = this.db
+    const boundedTagLimit = Math.min(50, Math.max(1, Math.floor(topTagLimit)))
+    const tagRows = this.db
       .prepare(
-        `SELECT * FROM memory_entries
-         WHERE ${where.join(' AND ')}
-         ORDER BY pinned DESC, last_verified_ms DESC, updated_at_ms DESC
+        `SELECT LOWER(TRIM(je.value)) AS tag_key, MIN(TRIM(je.value)) AS tag_label, COUNT(*) AS cnt
+         FROM memory_entries m, json_each(m.tags_json) je
+         ${cleanBotId ? "WHERE m.bot_id = ? AND m.status = 'active'" : "WHERE m.status = 'active'"}
+           AND TRIM(je.value) != ''
+         GROUP BY tag_key
+         ORDER BY cnt DESC, tag_label ASC
          LIMIT ?`,
       )
-      .all(...params, limit) as unknown as MemoryRow[]
-    return rows.map((r) => this.hydrate(r))
+      .all(...botParams, boundedTagLimit) as Array<{ tag_label: string; cnt: number }>
+
+    const superseded = Number(overview?.superseded_cnt ?? 0)
+    const archived = Number(overview?.archived_cnt ?? 0)
+
+    return {
+      totalCount: Number(overview?.total_cnt ?? 0),
+      activeCount: Number(overview?.active_cnt ?? 0),
+      pinnedCount: Number(overview?.pinned_cnt ?? 0),
+      historyCount: superseded + archived,
+      historyCounts: { superseded, archived },
+      typeCounts: {
+        feedback: Number(overview?.feedback_cnt ?? 0),
+        user: Number(overview?.user_cnt ?? 0),
+        project: Number(overview?.project_cnt ?? 0),
+        reference: Number(overview?.reference_cnt ?? 0),
+      },
+      scopes: {
+        globalCount: Number(overview?.global_cnt ?? 0),
+        workspaceTotal,
+        workspaces,
+        chatTotal,
+        chats,
+      },
+      topTags: tagRows.map((r) => ({ tag: String(r.tag_label), count: Number(r.cnt ?? 0) })),
+    }
   }
 
   upsert(input: MemoryUpsertInput, nowMs = Date.now()): MemoryUpsertOutcome {
@@ -575,39 +821,6 @@ export class MemoryRepo {
     return superseded
   }
 
-  private appendFilterClauses(
-    where: string[],
-    params: Array<string | number>,
-    options: MemoryQueryOptions,
-    prefix = '',
-  ): void {
-    if (options.botId?.trim()) {
-      where.push(`${prefix}bot_id = ?`)
-      params.push(options.botId.trim())
-    }
-    if (options.scope) {
-      where.push(`${prefix}scope = ?`)
-      params.push(options.scope)
-    }
-    if (options.scopeId !== undefined && options.scopeId.trim() !== '') {
-      const normalized = options.scope
-        ? normalizeMemoryScopeId(options.scope, options.scopeId)
-        : options.scopeId.trim()
-      where.push(`${prefix}scope_id = ?`)
-      params.push(normalized)
-    }
-    if (options.type) {
-      where.push(`${prefix}type = ?`)
-      params.push(options.type)
-    }
-    if (options.status && options.status !== 'all') {
-      where.push(`${prefix}status = ?`)
-      params.push(options.status)
-    } else if (!options.status) {
-      where.push(`${prefix}status = 'active'`)
-    }
-  }
-
   getSummaryStats(botId?: string): {
     readonly activeCount: number
     readonly pinnedCount: number
@@ -637,6 +850,7 @@ export class MemoryRepo {
 
   private syncFts(entry: LarkMemoryEntry): void {
     this.db.prepare('DELETE FROM memory_entries_fts WHERE entry_id = ?').run(entry.id)
+    if (entry.status !== 'active') return
     this.db
       .prepare(
         'INSERT INTO memory_entries_fts (entry_id, bot_id, title, content, tags) VALUES (?, ?, ?, ?, ?)',
