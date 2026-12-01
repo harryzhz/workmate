@@ -257,6 +257,8 @@ export class InboundPipeline {
 
     if (msg.chatType === 'group' && msg.senderType === 'user') {
       this.peerHops.recordHumanMessage(bot.id, msg.chatId, msg)
+    } else if (msg.chatType === 'group' && msg.senderType === 'bot') {
+      this.host.peerCollab?.observeInboundBotMessage?.(msg)
     }
 
     const groupConfig =
@@ -479,6 +481,7 @@ export class InboundPipeline {
           ...decision,
           turnReminders: nextReminders,
           promptText: composeTurnPrompt(nextReminders, decision.userText),
+          ...(!decision.receivedReactionEmoji ? { receivedReactionEmoji: 'OnIt' } : {}),
         }
       }
     }

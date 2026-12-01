@@ -25,6 +25,8 @@ import type {
   LarkHistoryMessage,
   LarkMention,
   LarkMessageDetail,
+  LarkMessageReactionEvent,
+  LarkMessageReactionItem,
   LarkResourceRef,
   LarkUserSearchHit,
   RecalledLarkMessageEvent,
@@ -90,6 +92,7 @@ export interface CardActionResult {
 export interface LarkTransportCallbacks {
   readonly onMessage: (message: InboundLarkMessage) => Promise<void> | void
   readonly onMessageRecalled?: (event: RecalledLarkMessageEvent) => Promise<void> | void
+  readonly onMessageReactionCreated?: (event: LarkMessageReactionEvent) => Promise<void> | void
   readonly onCardAction?: (
     action: CardActionEvent,
   ) => Promise<CardActionResult | void> | CardActionResult | void
@@ -547,7 +550,27 @@ export class LarkBotTransport {
           this.recordAckLatency(performance.now() - t0)
         }
       },
-      'im.message.reaction.created_v1': onQuietEvent,
+      'im.message.reaction.created_v1': (data: unknown) => {
+        if (!ensureActiveOrCloseWs()) return
+        this.lastEventAtMs = Date.now()
+        try {
+          const parsed = this.normalizeReactionCreatedEvent(data)
+          if (!parsed || !this.callbacks.onMessageReactionCreated) return
+          void Promise.resolve()
+            .then(() => this.callbacks.onMessageReactionCreated?.(parsed))
+            .catch((err) => {
+              this.log(
+                'warn',
+                `im.message.reaction.created_v1 handler failed: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            })
+        } catch (err) {
+          this.log(
+            'warn',
+            `im.message.reaction.created_v1 normalize failed: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      },
       'im.message.reaction.deleted_v1': onQuietEvent,
       'im.message.updated_v1': onQuietEvent,
       'im.message.message_read_v1': onQuietEvent,
@@ -860,6 +883,79 @@ export class LarkBotTransport {
       })
     } catch {
       // Best-effort cleanup.
+    }
+  }
+
+  async listMessageReactions(messageId: string): Promise<LarkMessageReactionItem[]> {
+    const cleanId = messageId.trim()
+    if (!cleanId) return []
+    try {
+      const res = await this.client.im.messageReaction.list({
+        path: { message_id: cleanId },
+        params: {
+          user_id_type: 'open_id',
+          page_size: 50,
+        },
+      })
+      const items = (
+        res as {
+          data?: {
+            items?: Array<{
+              reaction_id?: string
+              reaction_type?: { emoji_type?: string }
+              operator?: { operator_id?: string; operator_type?: string }
+            }>
+          }
+        }
+      )?.data?.items
+      if (!Array.isArray(items)) return []
+      return items.map((item) => {
+        const rawType = item.operator?.operator_type
+        const operatorType: 'user' | 'app' | 'unknown' =
+          rawType === 'user' ? 'user' : rawType === 'app' ? 'app' : 'unknown'
+        return {
+          ...(item.reaction_id ? { reactionId: item.reaction_id } : {}),
+          ...(item.reaction_type?.emoji_type ? { emojiType: item.reaction_type.emoji_type } : {}),
+          ...(item.operator?.operator_id ? { operatorId: item.operator.operator_id.trim() } : {}),
+          operatorType,
+        }
+      })
+    } catch {
+      return []
+    }
+  }
+
+  private normalizeReactionCreatedEvent(raw: unknown): LarkMessageReactionEvent | null {
+    const rec = raw as {
+      message_id?: string
+      reaction_id?: string
+      reaction_type?: { emoji_type?: string }
+      operator_type?: string
+      user_id?: { open_id?: string }
+      app_id?: string
+      action_time?: string
+    }
+    const messageId = rec?.message_id?.trim()
+    if (!messageId) return null
+    const operatorType: 'user' | 'app' | 'unknown' =
+      rec.operator_type === 'user'
+        ? 'user'
+        : rec.operator_type === 'app'
+          ? 'app'
+          : 'unknown'
+    const parsedTime = rec.action_time ? Number(rec.action_time) : Date.now()
+    return {
+      botId: this.bot.id,
+      larkAppId: this.bot.larkAppId,
+      messageId,
+      ...(rec.reaction_id?.trim() ? { reactionId: rec.reaction_id.trim() } : {}),
+      ...(rec.reaction_type?.emoji_type?.trim()
+        ? { emojiType: rec.reaction_type.emoji_type.trim() }
+        : {}),
+      ...(rec.user_id?.open_id?.trim() ? { operatorOpenId: rec.user_id.open_id.trim() } : {}),
+      ...(rec.app_id?.trim() ? { operatorAppId: rec.app_id.trim() } : {}),
+      operatorType,
+      actionTimeMs: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
     }
   }
 

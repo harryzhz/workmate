@@ -479,6 +479,22 @@ export const bridgeApi = {
     const suffix = qs.toString()
     return request<ObservabilityPayload>(`/observability${suffix ? `?${suffix}` : ''}`)
   },
+  observabilityPeerCollab: (params: {
+    window?: ObservabilityWindow
+    botId?: string
+    chatId?: string
+    limit?: number
+  } = {}) => {
+    const qs = new URLSearchParams()
+    if (params.window) qs.set('window', params.window)
+    if (params.botId?.trim()) qs.set('botId', params.botId.trim())
+    if (params.chatId?.trim()) qs.set('chatId', params.chatId.trim())
+    if (params.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString()
+    return request<import('./types.js').PeerCollabObservabilityPayload>(
+      `/observability/peer-collab${suffix ? `?${suffix}` : ''}`,
+    )
+  },
   checkpointWal: () =>
     post<{
       ok: boolean

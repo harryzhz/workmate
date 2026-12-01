@@ -1,0 +1,95 @@
+# 多智能体协作架构（Multi-Agent Collaboration）
+
+WorkMate 的「多智能体协作」（实验性功能，位于群聊配置 **「实验性 → 多智能体协作」**）采用**零后台群、零自建中继、双模自动路由**架构，用统一的 `workmate peer` CLI 和安全护栏覆盖「同群讨论」与「跨角色开发小队」两大协作场景。
+
+## 1. 总体拓扑与双模自动路由
+
+上层 Agent 与人类只面对一套统一入口；底层由 `PeerCollabService` 查询 `BotConnectionPool` 自动识别目标数字伙伴是否位于同一进程且在线，决定走同机 `LocalPeerBus` 还是跨机飞书原话题：
+
+```mermaid
+flowchart TB
+    Entry["统一入口：workmate peer list / handoff / ask & 裸 /cancel"]
+    Router{"目标伙伴是否同机在线？"}
+
+    Entry --> Router
+
+    Router -- "同机在线" --> LocalBus["同机直通 · LocalPeerBus"]
+    Router -- "跨机 / 异地部署" --> Feishu["跨机协作 · 飞书原话题 + 外部共享载体"]
+
+    LocalBus --> LocalHandoff["公开交棒：Turn-End 零尾巴进程内直唤"]
+    LocalBus --> LocalAsk["后台静默问询：peer ask（隔离临时会话，不刷群）"]
+    LocalBus --> LocalMulti["多 @ 并发：0ms 确定性串行退让"]
+
+    Feishu --> FeishuHandoff["公开交棒：Turn-End 发送原生飞书 text @ 消息"]
+    Feishu --> FeishuArtifacts["大产物真相源：Git 分支 / PR / 飞书云文档 / 附件"]
+    Feishu --> FeishuMulti["多 @ 并发：Reaction / 回复观测退让 + 超时兜底接管"]
+```
+
+### 四条核心红线
+
+1. **记忆与凭证本机自治**：不同步 `workmate.db`，不跨机传递密钥或本地环境；拥有对应代码仓与工具权限的数字伙伴在自己所在宿主机执行任务。
+2. **大产物全部走外部真相源**：代码通过 Git 分支 / PR URL 传递，方案、评审与长日志通过飞书云文档或附件传递；话题正文只发精简结论与产物链接。
+3. **硬协议防循环**：由代码层的白名单、轮次计数（`maxHops`，默认 `4`，范围 `1–10`）、收尾轮硬阻断（`final_round`）与纯客套收尾零 LLM 跳过兜底，不依赖 Prompt 自觉；人类任意发言清零本话题计数，裸 `/cancel` 级联停止全员。
+4. **高危审批本群回流**：任意机器或后台 `peer ask` 触发 `workmate approval` / `workmate ask` 时，一律在当前业务群原话题弹交互卡片并映射为真实人类发起人，严禁 Bot 互批。
+
+## 2. 入站护栏与防循环协议
+
+### Step 0 机器人 `@` 默认 fail-closed
+
+`packages/channels/lark/src/peer-collab-guard.ts` 在 `decideLarkRouting` 的 Step 0 统一拦截 `senderType === 'bot'` 的群聊直接 `@` 提及：
+
+- 群未开启 `collab.enabled` 或发送方不在 `collab.peers` 白名单且 `allowHandoff !== false` 时，默认静默拒绝（不进入普通 `mention` 分支，但仍允许落入显式开启 `senderType: 'bot'` 的主动监听规则）。
+- 命中白名单时，按 `PeerHopTracker` 本地计数与远端话题历史重算（`countPriorPeerCollabHops`，跨机/重启恢复不丢计数）取最大值计算当前 `hopCount`：
+  - `hopCount > maxHops`：直接阻断并记录 `peer_collab_events(kind='blocked')`。
+  - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，通知 Agent 汇总共识/分歧并 `@发起人` 拍板，同时后端硬拒绝该轮再次调用 `handoff`。
+- 收到对方纯客套收尾（如「收到」「好的，辛苦了」「LGTM」）且无图片附件时，在 `InboundPipeline` 以零 LLM 成本快速静默跳过。
+
+### Turn-End Dispatch（回合末统一交棒）
+
+`workmate peer handoff` 默认将交棒请求暂存在当前活跃回合（`TurnStateRegistry.stagePendingHandoff`），等待本轮主回复成功投递飞书后再触发投递：
+
+- 若本轮被静默（`workmate silence`）、撤回、禁用、裸 `/cancel` 取消或异常失败，暂存交棒自动清空，避免产生幽灵交棒。
+- 若目标伙伴在同机且在线，`LocalPeerBus.dispatchLocalHandoff` 直接将上下文与本轮回复正文合成进程内交棒回合直唤目标伙伴，群聊内不出现冗余的「`@BotB` 传话尾巴」。
+- 若目标伙伴跨机或同机未连接，自动降级为向原飞书话题发送标准 `text` 消息（飞书仅对 `text` / `post` 消息触发原生 `@` 推送，不发交互卡片）并附带精简摘要与外部产物链接。
+
+## 3. 同机静默问询（`workmate peer ask`）
+
+`LocalPeerBus.askLocalPeer` 面向「主控先在后台查核某个领域专家意见，再由主控统一回复人类」的场景：
+
+- **严格限定同机**：跨机伙伴显式报错（`peer_ask_local_only`），引导改用 `workmate peer handoff`；禁止跨群、跨伙伴越权调用（fail-closed CLI 会话作用域校验）。
+- **隔离临时会话与防死锁**：在目标伙伴侧创建一次性临时会话执行（结束后自动释放并归档），通过 `RuntimeConcurrencyLimiter` 的 `bypassConcurrencyLimit` 避免父回合持槽等子回合导致自死锁。
+- **确定性护栏**：调用链环路检测（A→B→A 立即拒）、最大嵌套深度 ≤ 2、全局并发上限 ≤ 4、超时控制（默认 120s，范围 5–300s），并与父会话及话题级裸 `/cancel` 绑定级联取消。
+- **跨应用人类审批回溯**：解析话题内最近人类发起人的 `union_id` 并通过目标伙伴应用映射为目标应用视角下的 `open_id`，确保后台 `peer ask` 触发的 `workmate approval` / `workmate ask` 仍只接受真实人类审批。
+
+## 4. 多 `@` 并发仲裁（同机确定性 + 跨机退让兜底）
+
+当人类在同一条群消息中同时 `@` 多个协作伙伴时，`resolveMultiMentionCoordinator` 按固定优先级选举主控：**群配置指定主控（`coordinatorOpenId`） > 消息中首位被 `@` 的协作伙伴**。
+
+- **同机确定性串行**（`LocalPeerBus.arbitrateSameHostMultiMention`）：
+  - 主控立即进入执行（`action: 'lead'`），注入 `<multi_mention_coordinator>` 提示优先给框架并按需调用 `workmate peer handoff`。
+  - 非主控检测到主控在本机在线时，0ms 静默退让（`action: 'yield', mode: 'local'`），零碰撞、零额外延迟。
+- **跨机观测退让与离线兜底**（`CrossHostBackoffCoordinator`）：
+  - 主控在执行前确保对原消息加反应（默认复用已配置反应，未配置时自动补 `OnIt`，回合结束后自动撤销）。
+  - 非主控在未检测到同机主控时，进入有界退让窗口（`multiMentionWaitSec`，默认 `6s`，范围 `3–20s`）：实时监听飞书 `im.message.reaction.created_v1`（应用反应）与群内主控机器人回复消息，并在窗口中点做 1 次轻量 `listMessageReactions` 兜底查询。
+  - 一旦确认跨机主控已认领，立刻静默退让并记 `peer_collab_events(kind='backoff', mode='feishu')`；若超时仍无认领（主控离线），自动接管兜底执行，避免群聊无响应。
+
+## 5. 配置、持久化与观测
+
+- **配置入口**：群聊配置弹窗 **「实验性 → 多智能体协作」**（`GroupCollabSection.tsx`），支持自动发现群内机器人并标注「本机 / 跨机」，保存时可一键双向同步同机协作伙伴的群配置。
+- **存储模型**：SQLite schema v17 `peer_collab_events` 表（有界上限 5,000 条 + 90 天保留期清理），记录 `handoff` / `ask` / `backoff` / `cancel` / `blocked` 事件、`mode`（`local`/`feishu`）、轮次、耗时与状态。
+- **观测接口与面板**：
+  - `GET /api/workmate/observability/peer-collab?window=24h|7d|30d|90d&botId=&chatId=&limit=` 通过 SQLite SQL 分组聚合返回计数与最近明细。
+  - 观测枢 **「洞察」** 页签下嵌 `PeerCollabPanel`（未开启协作且无历史事件时自动隐藏，保持界面克制）。
+
+## 6. 关键模块索引
+
+| 模块 | 路径 | 职责 |
+| --- | --- | --- |
+| 协议与防循环纯函数 | `packages/channels/lark/src/peer-collab*.ts` | Schema、Step 0 拦截、轮次重算、多 `@` 选举、客套跳过判定 |
+| 飞书反应事件与查询 | `packages/channels/lark/src/lark-transport.ts` | `im.message.reaction.created_v1` 分发与 `listMessageReactions` |
+| 协作服务与交棒调度 | `packages/workbench/src/peer/collab-service.ts` | 伙伴发现、同机同步、Turn-End 交棒路由与飞书降级 |
+| 同机协作总线 | `packages/workbench/src/peer/local-bus.ts` | 零尾巴直唤、同机多 `@` 仲裁、`peer ask` 与级联取消 |
+| 跨机退让协调器 | `packages/workbench/src/peer/backoff-coordinator.ts` | 反应/消息认领观测、有界等待窗口与离线兜底 |
+| 持久化与聚合查询 | `packages/workbench/src/storage/peer-collab-repo.ts` | `peer_collab_events` 写入、SQL 聚合与有界裁剪 |
+| CLI 入口 | `packages/cli/bin/peer-command.mjs` | `workmate peer list / handoff / ask` |
+| 配置与观测 UI | `packages/ui/src/components/GroupCollabSection.tsx`、`packages/ui/src/views/PeerCollabPanel.tsx` | 群「实验性 → 多智能体协作」配置与观测枢协作明细面板 |

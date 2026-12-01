@@ -20,6 +20,43 @@ export interface ListPeerCollabEventsOptions {
   readonly limit?: number
 }
 
+export interface SummarizePeerCollabOptions {
+  readonly chatId?: string
+  readonly botId?: string
+  readonly sinceMs?: number
+  readonly limit?: number
+}
+
+export interface PeerCollabSummaryTotals {
+  readonly total: number
+  readonly handoff: number
+  readonly ask: number
+  readonly backoff: number
+  readonly cancel: number
+  readonly blocked: number
+  readonly local: number
+  readonly feishu: number
+  readonly ok: number
+  readonly silenced: number
+  readonly error: number
+  readonly cancelled: number
+  readonly avgAskDurationMs: number | null
+}
+
+export interface PeerCollabSummaryResult {
+  readonly totals: PeerCollabSummaryTotals
+  readonly recent: readonly PeerCollabEventRecord[]
+}
+
+interface PeerCollabAggRow {
+  readonly kind: PeerCollabEventRecord['kind']
+  readonly mode: PeerCollabEventRecord['mode']
+  readonly status: PeerCollabEventRecord['status']
+  readonly cnt: number
+  readonly sum_dur_ms: number | null
+  readonly dur_cnt: number
+}
+
 interface PeerCollabEventRow {
   readonly id: string
   readonly trace_id: string | null
@@ -172,6 +209,101 @@ export class PeerCollabRepo {
       )
       .all(...params, limit) as unknown as PeerCollabEventRow[]
     return rows.map(hydrateRow)
+  }
+
+  summarizeEvents(options: SummarizePeerCollabOptions = {}): PeerCollabSummaryResult {
+    const clauses: string[] = []
+    const params: Array<string | number> = []
+    if (options.chatId?.trim()) {
+      clauses.push('chat_id = ?')
+      params.push(options.chatId.trim())
+    }
+    if (options.botId?.trim()) {
+      clauses.push('(from_bot_id = ? OR to_bot_id = ?)')
+      params.push(options.botId.trim(), options.botId.trim())
+    }
+    if (options.sinceMs !== undefined && Number.isFinite(options.sinceMs)) {
+      clauses.push('created_at_ms >= ?')
+      params.push(Math.floor(options.sinceMs))
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const aggRows = this.db
+      .prepare(
+        `SELECT kind, mode, status,
+                COUNT(*) AS cnt,
+                SUM(CASE WHEN kind = 'ask' AND duration_ms IS NOT NULL THEN duration_ms ELSE 0 END) AS sum_dur_ms,
+                SUM(CASE WHEN kind = 'ask' AND duration_ms IS NOT NULL THEN 1 ELSE 0 END) AS dur_cnt
+           FROM peer_collab_events
+           ${whereSql}
+           GROUP BY kind, mode, status`,
+      )
+      .all(...params) as unknown as PeerCollabAggRow[]
+
+    let total = 0
+    let handoff = 0
+    let ask = 0
+    let backoff = 0
+    let cancel = 0
+    let blocked = 0
+    let local = 0
+    let feishu = 0
+    let ok = 0
+    let silenced = 0
+    let error = 0
+    let cancelled = 0
+    let askDurSum = 0
+    let askDurCnt = 0
+
+    for (const row of aggRows) {
+      const cnt = Number(row.cnt) || 0
+      total += cnt
+      if (row.kind === 'handoff') handoff += cnt
+      else if (row.kind === 'ask') ask += cnt
+      else if (row.kind === 'backoff') backoff += cnt
+      else if (row.kind === 'cancel') cancel += cnt
+      else if (row.kind === 'blocked') blocked += cnt
+
+      if (row.mode === 'local') local += cnt
+      else if (row.mode === 'feishu') feishu += cnt
+
+      if (row.status === 'ok') ok += cnt
+      else if (row.status === 'silenced') silenced += cnt
+      else if (row.status === 'error') error += cnt
+      else if (row.status === 'cancelled') cancelled += cnt
+
+      const dCnt = Number(row.dur_cnt) || 0
+      if (dCnt > 0) {
+        askDurSum += Number(row.sum_dur_ms) || 0
+        askDurCnt += dCnt
+      }
+    }
+
+    const limit = Math.max(1, Math.min(Math.floor(options.limit ?? 30) || 30, 100))
+    const recent = this.listEvents({
+      ...(options.chatId ? { chatId: options.chatId } : {}),
+      ...(options.botId ? { botId: options.botId } : {}),
+      ...(options.sinceMs !== undefined ? { sinceMs: options.sinceMs } : {}),
+      limit,
+    })
+
+    return {
+      totals: {
+        total,
+        handoff,
+        ask,
+        backoff,
+        cancel,
+        blocked,
+        local,
+        feishu,
+        ok,
+        silenced,
+        error,
+        cancelled,
+        avgAskDurationMs: askDurCnt > 0 ? Math.round(askDurSum / askDurCnt) : null,
+      },
+      recent,
+    }
   }
 
   trimExcess(): number {

@@ -55,6 +55,7 @@ import {
 } from './observability-model.js'
 import { OverviewView } from './OverviewView.js'
 import { ListenerRulesPanel } from './ListenerRulesPanel.js'
+import { PeerCollabPanel } from './PeerCollabPanel.js'
 
 export type CockpitPane = 'overview' | 'insights' | 'monitor'
 type ConsumptionTab = 'models' | 'agents'
@@ -69,12 +70,18 @@ function InsightsPane({
   runtimes,
   models,
   showBotName,
+  windowKey,
+  botId,
+  chatId,
   onOpenSession,
 }: {
   readonly payload: ObservabilityPayload
   readonly runtimes: readonly RuntimeOption[]
   readonly models: readonly ModelGroup[]
   readonly showBotName: boolean
+  readonly windowKey: ObservabilityWindow
+  readonly botId?: string
+  readonly chatId?: string
   readonly onOpenSession?: ((sessionId: string) => void) | undefined
 }) {
   const [chartMode, setChartMode] = useState<ProductChartMode>('tokens')
@@ -894,6 +901,15 @@ function InsightsPane({
         onOpenSession={onOpenSession}
       />
 
+      {chatId !== P2P_CHAT_FILTER && (
+        <PeerCollabPanel
+          windowKey={windowKey}
+          {...(botId ? { botId } : {})}
+          {...(chatId ? { chatId } : {})}
+          refreshKey={payload.generatedAtMs}
+        />
+      )}
+
       <section className="fb-card fb-obs-panel">
         <div className="fb-obs-panel-head">
           <div className="fb-obs-panel-title-wrap">
@@ -1610,6 +1626,9 @@ export function ObservabilityView({
           runtimes={runtimes}
           models={models}
           showBotName={bots.length > 1 && !effectiveBotId}
+          windowKey={windowKey}
+          {...(effectiveBotId ? { botId: effectiveBotId } : {})}
+          {...(effectiveChatId ? { chatId: effectiveChatId } : {})}
           onOpenSession={onOpenSession}
         />
       )}

@@ -107,6 +107,30 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
     },
   },
   {
+    method: 'GET',
+    pattern: '/observability/peer-collab',
+    policy: 'ops_read',
+    handler: ({ manager, url }) => {
+      const rawWindow = url.searchParams.get('window')?.trim()
+      const window =
+        rawWindow === '24h' || rawWindow === '7d' || rawWindow === '30d' || rawWindow === '90d'
+          ? rawWindow
+          : '24h'
+      const botId = url.searchParams.get('botId')?.trim() || undefined
+      const chatId = url.searchParams.get('chatId')?.trim() || undefined
+      const rawLimit = Number(url.searchParams.get('limit'))
+      const limit =
+        Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 100) : undefined
+      const payload = manager.getPeerCollabObservability({
+        window,
+        ...(botId ? { botId } : {}),
+        ...(chatId ? { chatId } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      })
+      return ok({ ok: true, ...payload })
+    },
+  },
+  {
     method: 'POST',
     pattern: '/observability/checkpoint',
     policy: 'owner_or_operator',
