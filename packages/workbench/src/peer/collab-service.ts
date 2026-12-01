@@ -1,7 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_GROUP_COLLAB_CONFIG,
-  PeerArtifactRefSchema,
   countPriorPeerCollabHops,
   findLastHumanSenderInHistory,
   formatFeishuHandoffMessageText,
@@ -11,16 +10,24 @@ import {
   type GroupCollabConfig,
   type InboundLarkMessage,
   type LarkBotConfig,
-  type LarkBotStatus,
   type LarkBotTransport,
   type LarkGroupConfig,
   type PeerArtifactRef,
-  type SendLarkReplyResult,
 } from '@workmate/channel-lark'
 import type { AgentToolFacade } from '../agent-tool-facade.js'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { InboundPipeline } from '../inbound-pipeline.js'
 import type { LarkBridgeStore } from '../store.js'
+import type { CrossHostBackoffCoordinator } from './backoff-coordinator.js'
+import {
+  MAX_PEER_ARTIFACTS,
+  PeerCollabError,
+  findLocalBotByPeer,
+  normalizePeerArtifacts,
+  resolveTargetCollabPeer,
+  withTimeout,
+} from './helpers.js'
+import type { LocalPeerBus } from './local-bus.js'
 import type {
   MultiMentionArbitrationResult,
   PeerCollabInboundSnapshot,
@@ -29,26 +36,13 @@ import type {
   PendingPeerHandoff,
   PendingPeerHandoffFile,
 } from './types.js'
-import type { LocalPeerBus } from './local-bus.js'
-import type { CrossHostBackoffCoordinator } from './backoff-coordinator.js'
+
+export { PeerCollabError }
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
 const PROFILE_FETCH_TIMEOUT_MS = 2_000
 const MAX_HANDOFF_SUMMARY_CHARS = 2_000
-const MAX_HANDOFF_ARTIFACTS = 12
 const MAX_HANDOFF_FILES = 5
-
-export class PeerCollabError extends Error {
-  readonly code: string
-  readonly status: number
-
-  constructor(code: string, message: string, status = 400) {
-    super(message)
-    this.name = 'PeerCollabError'
-    this.code = code
-    this.status = status
-  }
-}
 
 export interface ResolvedCollabPeer {
   readonly openId: string
@@ -113,51 +107,12 @@ export interface PeerCollabServiceHost {
   readonly getInbound: () => InboundPipeline
 }
 
-async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      work,
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), timeoutMs)
-        timer.unref?.()
-      }),
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
 function summarizeBotRole(bot: LarkBotConfig): string {
   const roleName = bot.role?.enabled ? bot.role.name.trim() : ''
   if (roleName) return roleName.slice(0, 80)
   const desc = bot.description.trim().replace(/\s+/g, ' ')
   if (desc) return desc.slice(0, 80)
   return ''
-}
-
-function normalizeArtifacts(raw: readonly unknown[] | undefined): PeerArtifactRef[] {
-  if (!Array.isArray(raw) || raw.length === 0) return []
-  const out: PeerArtifactRef[] = []
-  for (const item of raw) {
-    if (out.length >= MAX_HANDOFF_ARTIFACTS) break
-    const parsed = PeerArtifactRefSchema.safeParse(item)
-    if (!parsed.success) {
-      throw new PeerCollabError(
-        'invalid_artifact',
-        `产物引用格式无效：${parsed.error.issues[0]?.message ?? 'unknown'}`,
-        400,
-      )
-    }
-    const cleanValue = parsed.data.value.trim()
-    if (!cleanValue) continue
-    out.push({
-      kind: parsed.data.kind,
-      value: cleanValue,
-      ...(parsed.data.label?.trim() ? { label: parsed.data.label.trim() } : {}),
-    })
-  }
-  return out
 }
 
 function normalizeFiles(
@@ -273,30 +228,6 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     return total
   }
 
-  private findLocalBotForPeer(
-    peer: { readonly openId?: string; readonly larkAppId?: string },
-    statuses: readonly LarkBotStatus[],
-    bots: readonly LarkBotConfig[],
-  ): { readonly bot: LarkBotConfig; readonly status?: LarkBotStatus } | undefined {
-    const cleanOpenId = peer.openId?.trim()
-    const cleanAppId = peer.larkAppId?.trim()
-    if (cleanOpenId) {
-      const byOpenId = statuses.find((s) => s.botOpenId && s.botOpenId === cleanOpenId)
-      if (byOpenId) {
-        const bot = bots.find((b) => b.id === byOpenId.botId)
-        if (bot) return { bot, status: byOpenId }
-      }
-    }
-    if (cleanAppId) {
-      const bot = bots.find((b) => b.larkAppId === cleanAppId)
-      if (bot) {
-        const status = statuses.find((s) => s.botId === bot.id)
-        return { bot, ...(status ? { status } : {}) }
-      }
-    }
-    return undefined
-  }
-
   private resolveScopedTarget(input: {
     readonly sessionId?: string
     readonly externalSessionId?: string
@@ -385,7 +316,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     const bots = this.host.store.listBots()
 
     const peers: ResolvedCollabPeer[] = collab.peers.map((peer) => {
-      const local = this.findLocalBotForPeer(peer, statuses, bots)
+      const local = findLocalBotByPeer(peer, statuses, bots)
       const isLocal = Boolean(local)
       const connected = Boolean(local?.status?.connected)
       const localReady = Boolean(local && local.bot.enabled && connected)
@@ -449,7 +380,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
       if (selfOpenId && openId === selfOpenId) return
       if (raw.larkAppId && selfAppId && raw.larkAppId.trim() === selfAppId) return
 
-      const local = this.findLocalBotForPeer(
+      const local = findLocalBotByPeer(
         { openId, ...(raw.larkAppId ? { larkAppId: raw.larkAppId } : {}) },
         statuses,
         bots,
@@ -571,7 +502,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
 
     const syncedBotIds: string[] = []
     for (const peer of sourceCollab.peers) {
-      const local = this.findLocalBotForPeer(peer, statuses, bots)
+      const local = findLocalBotByPeer(peer, statuses, bots)
       if (!local || local.bot.id === sourceBotId) continue
 
       const targetBot = local.bot
@@ -655,22 +586,6 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     }
   }
 
-  private resolveTargetPeer(
-    peers: readonly ResolvedCollabPeer[],
-    query: string,
-  ): ResolvedCollabPeer | undefined {
-    const q = query.trim()
-    if (!q) return undefined
-    const qLower = q.toLowerCase()
-    return (
-      peers.find((p) => p.openId === q) ??
-      peers.find((p) => p.localBotId && p.localBotId === q) ??
-      peers.find((p) => p.larkAppId && p.larkAppId === q) ??
-      peers.find((p) => p.name === q) ??
-      peers.find((p) => p.name.toLowerCase() === qLower)
-    )
-  }
-
   async stageOrDispatchHandoff(
     input: StageOrDispatchHandoffInput,
   ): Promise<StageOrDispatchHandoffResult> {
@@ -705,7 +620,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
       )
     }
 
-    const target = this.resolveTargetPeer(listed.peers, input.to)
+    const target = resolveTargetCollabPeer(listed.peers, input.to)
     if (!target) {
       throw new PeerCollabError(
         'peer_not_whitelisted',
@@ -732,7 +647,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
       throw new PeerCollabError('peer_self_handoff_forbidden', '不能向自己交棒', 400)
     }
 
-    const artifacts = normalizeArtifacts(input.artifacts)
+    const artifacts = normalizePeerArtifacts(input.artifacts, MAX_PEER_ARTIFACTS)
     const files = normalizeFiles(input.files)
     const pending: PendingPeerHandoff = {
       targetOpenId: target.openId,
