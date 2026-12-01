@@ -375,9 +375,12 @@ export class TurnRoutingCoordinator {
     } = input
     const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
     const getDisabledScope = () => this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)
+    const isUserCancelled = () => this.registry.isSignalUserCancelled(cancelSignal)
     const isRecalled = () =>
       this.registry.isMessageRecalled(bot.id, msg.messageId) ||
-      (Boolean(cancelSignal?.aborted) && !this.registry.isSignalDisabled(cancelSignal))
+      (Boolean(cancelSignal?.aborted) &&
+        !this.registry.isSignalDisabled(cancelSignal) &&
+        !this.registry.isSignalUserCancelled(cancelSignal))
 
     const quotedImageTargets: ImageRefTarget[] =
       prefetchedQuote?.imageKeys.map((imageKey) => ({
@@ -418,6 +421,18 @@ export class TurnRoutingCoordinator {
           traceId,
           kind: 'lifecycle',
           summary: disabledCancelSummary(bypassDisabled, '已取消当前轮次并停止执行'),
+        })
+        return { handled: true }
+      }
+      if (isUserCancelled()) {
+        this.host.store.recordEvent({
+          botId: bot.id,
+          chatId: msg.chatId,
+          ...chatName,
+          routeKey: decision.routeKey,
+          traceId,
+          kind: 'lifecycle',
+          summary: '用户手动停止，已取消当前轮次并停止执行',
         })
         return { handled: true }
       }
@@ -509,6 +524,18 @@ export class TurnRoutingCoordinator {
         traceId,
         kind: 'lifecycle',
         summary: disabledCancelSummary(preTriageDisabled, '已取消分流并停止执行'),
+      })
+      return { handled: true }
+    }
+    if (isUserCancelled()) {
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: msg.chatId,
+        ...chatName,
+        routeKey: decision.routeKey,
+        traceId,
+        kind: 'lifecycle',
+        summary: '用户手动停止，已取消分流并停止执行',
       })
       return { handled: true }
     }
@@ -651,6 +678,20 @@ export class TurnRoutingCoordinator {
         durationMs: result.durationMs,
         kind: 'lifecycle',
         summary: disabledCancelSummary(postTriageDisabled, '已取消分流并停止执行'),
+      })
+      return { handled: true }
+    }
+    if (isUserCancelled()) {
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: msg.chatId,
+        ...chatName,
+        routeKey: decision.routeKey,
+        ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
+        traceId,
+        durationMs: result.durationMs,
+        kind: 'lifecycle',
+        summary: '用户手动停止，已取消分流并停止执行',
       })
       return { handled: true }
     }

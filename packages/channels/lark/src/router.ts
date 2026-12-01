@@ -883,7 +883,15 @@ interface ActiveThreadEvaluation {
   readonly isActiveThreadContext: boolean
   readonly allowSenderInActiveThread: boolean
   readonly isBarePeerMentionOnly: boolean
+  readonly isPeerTargetedSlashCommand: boolean
   readonly matchesSubstituteTarget: boolean
+}
+
+function isPeerTargetedSlashCommandMessage(msg: InboundLarkMessage): boolean {
+  if (msg.mentions.length === 0 || msg.imageKeys.length > 0) return false
+  const flags = classifyListenerMentions(msg)
+  if (!flags.hasPeerMention || flags.hasAllMention) return false
+  return Boolean(parseSlashCommand(stripBotMentions(msg.text, msg.mentions)))
 }
 
 type AgentDecisionOverrides = Omit<
@@ -1145,6 +1153,7 @@ function evaluateActiveThreadState(
     msg.mentions.length > 0 &&
     msg.imageKeys.length === 0 &&
     stripBotMentions(msg.text, msg.mentions).length === 0
+  const isPeerTargetedSlashCommand = isPeerTargetedSlashCommandMessage(msg)
   const matchesSubstituteTarget = matchesSubstituteRule(bot.substituteMode, msg).ok
 
   return {
@@ -1155,6 +1164,7 @@ function evaluateActiveThreadState(
     isActiveThreadContext,
     allowSenderInActiveThread,
     isBarePeerMentionOnly,
+    isPeerTargetedSlashCommand,
     matchesSubstituteTarget,
   }
 }
@@ -1175,13 +1185,18 @@ function routeActiveThreadFollowup(
     // (otherwise a bot-enabled `scope: 'all'` listener would re-trigger a multi-bot loop).
     return { action: 'ignore', reason: 'no_matching_rule' }
   }
-  if (state.isActiveThreadContext && state.isBarePeerMentionOnly && !state.matchesSubstituteTarget) {
+  if (
+    state.isActiveThreadContext &&
+    (state.isBarePeerMentionOnly || state.isPeerTargetedSlashCommand) &&
+    !state.matchesSubstituteTarget
+  ) {
     return { action: 'ignore', reason: 'no_matching_rule' }
   }
   if (
     !state.allowThreadFollowup ||
     !state.allowSenderInActiveThread ||
     state.isBarePeerMentionOnly ||
+    state.isPeerTargetedSlashCommand ||
     !state.isActiveThreadContext
   ) {
     return undefined
@@ -1367,6 +1382,12 @@ export function decideLarkRouting(
   // 4. Group chat: substituteMode (@target human)
   const substituteDecision = routeSubstituteMode(bot, msg, defaults, groupCtx, runtime)
   if (substituteDecision) return substituteDecision
+
+  // Never let a passive listener wake up on a slash command explicitly aimed at another bot
+  // (e.g. Feishu's native CoT stop button sending `@OtherBot /stop`).
+  if (activeThreadState.isPeerTargetedSlashCommand) {
+    return { action: 'ignore', reason: 'no_matching_rule' }
+  }
 
   // 5. Group chat: passive listener rule configured on group
   const listenerResult = routePassiveListener(

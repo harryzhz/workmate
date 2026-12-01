@@ -385,11 +385,13 @@ export function buildCotToolResultEvents(input: {
   ]
 }
 
+export type CotFinishStatus = 'done' | 'interrupted' | 'error'
+
 export function buildCotFinishEvents(input: {
   readonly threadId: string
   readonly runId: string
   readonly lastReasoningId: string
-  readonly status: 'done' | 'interrupted'
+  readonly status: CotFinishStatus
   readonly interruptedNotice?: string
   readonly timestamp?: number
 }): CotEventPayload[] {
@@ -405,11 +407,11 @@ export function buildCotFinishEvents(input: {
     )
   }
   events.push(createCotEvent('REASONING_END', { messageId: input.lastReasoningId }, ts))
-  if (input.status === 'done') {
+  if (input.status === 'done' || input.status === 'interrupted') {
     events.push(
       createCotEvent(
         'RUN_FINISHED',
-        { threadId: input.threadId, runId: input.runId, status: 'done' },
+        { threadId: input.threadId, runId: input.runId, status: input.status },
         ts,
       ),
     )

@@ -1608,7 +1608,7 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
     expect(sentReplies).toHaveLength(1)
     expect(sentReplies[0]!.text).toContain('已被手动停止')
     expect(store.listPendingTurns()).toHaveLength(0)
-    const stopAudit = store.listEvents().find((e) => e.kind === 'error' && e.summary.includes('手动停止'))
+    const stopAudit = store.listEvents().find((e) => e.kind === 'lifecycle' && e.summary.includes('手动停止'))
     expect(stopAudit?.sessionId).toBeTruthy()
 
     // 2. Reproduce HMR LIFO unload while a turn is in-flight -> preserves checkpoint & reaction

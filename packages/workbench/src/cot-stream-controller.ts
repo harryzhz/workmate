@@ -10,6 +10,7 @@ import {
   resolveCotPlacement,
   splitCotTextChunks,
   type CotEventPayload,
+  type CotFinishStatus,
   type CreateCotMessageOptions,
   type CreateCotMessageResult,
   type GroupReplyMode,
@@ -134,7 +135,7 @@ export class TurnCotController {
   private pumping = false
   private disabled = false
   private settled = false
-  private finishRequested?: { readonly status: 'done' | 'interrupted'; readonly notice?: string }
+  private finishRequested?: { readonly status: CotFinishStatus; readonly notice?: string }
   private finishPromise?: Promise<void>
   private pumpDonePromise?: Promise<void>
   private resolvePumpDone?: () => void
@@ -195,7 +196,7 @@ export class TurnCotController {
   }
 
   finish(
-    status: 'done' | 'interrupted',
+    status: CotFinishStatus,
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
   ): Promise<void> {
     if (this.finishPromise) return this.finishPromise
@@ -470,7 +471,7 @@ export class TurnCotController {
         if (this.queuedEvents.length === 0) break
 
         if (!this.cotId) {
-          if (this.finishRequested && this.finishRequested.status === 'interrupted') {
+          if (this.finishRequested && this.finishRequested.status !== 'done') {
             this.queuedEvents.length = 0
             break
           }
@@ -522,7 +523,7 @@ export class TurnCotController {
     }
   }
 
-  private async runFinishWork(status: 'done' | 'interrupted', notice?: string): Promise<void> {
+  private async runFinishWork(status: CotFinishStatus, notice?: string): Promise<void> {
     try {
       if (this.pumpDonePromise) {
         await this.pumpDonePromise
@@ -551,7 +552,7 @@ export class TurnCotController {
             this.cotMessageId,
             finishEvents,
           )
-          if (status === 'interrupted' && !appendRes.alreadyTerminal) {
+          if (status !== 'done' && !appendRes.alreadyTerminal) {
             await this.opts.transport.completeCotMessage(this.cotId, this.cotMessageId, 'error')
           }
           this.opts.log?.(

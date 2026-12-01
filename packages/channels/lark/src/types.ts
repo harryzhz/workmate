@@ -1195,7 +1195,7 @@ export function buildNewGroupGreetingText(
 }
 
 export interface ParsedSlashCommand {
-  readonly name: 'new' | 'close' | 'cancel' | 'status' | 'model' | 'agent' | 'console' | 'cot' | 'help'
+  readonly name: 'new' | 'close' | 'cancel' | 'stop' | 'status' | 'model' | 'agent' | 'console' | 'cot' | 'help'
   readonly args: string
 }
 

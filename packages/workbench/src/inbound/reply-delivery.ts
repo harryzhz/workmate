@@ -7,6 +7,7 @@ import {
   isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
+  type CotFinishStatus,
   type CreateCotMessageResult,
   type InboundLarkMessage,
   type LarkBotConfig,
@@ -102,7 +103,7 @@ export class TurnReplyDelivery {
 
   async closeTurnCot(
     record: ActiveTurnRecord,
-    status: 'done' | 'interrupted',
+    status: CotFinishStatus,
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
   ): Promise<void> {
     if (record.cotController) {
@@ -145,7 +146,7 @@ export class TurnReplyDelivery {
 
   async closeBatchCot(
     items: readonly QueuedWorkerTurnItem[],
-    status: 'done' | 'interrupted' | 'silent',
+    status: CotFinishStatus | 'silent',
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
   ): Promise<void> {
     const withCot = items.filter(
@@ -156,7 +157,7 @@ export class TurnReplyDelivery {
     if (withCot.length === 0) return
     await Promise.all(
       withCot.map((item) => {
-        const effectiveStatus: 'done' | 'interrupted' =
+        const effectiveStatus: CotFinishStatus =
           status === 'silent'
             ? item.activeTurn.cotId || item.activeTurn.cotController?.entity
               ? 'done'
@@ -358,6 +359,25 @@ export class TurnReplyDelivery {
         durationMs: Date.now() - startedMs,
         kind: 'lifecycle',
         summary: disabledCancelSummary(disabledScope, '已取消当前轮次并跳过回复'),
+      })
+      const currentBinding = this.host.store.getBinding(effectiveDecision.routeKey)
+      const dispose = Boolean(
+        acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
+      )
+      return { dispose, archive: dispose }
+    }
+
+    if (this.registry.isBatchUserCancelled(batchItems)) {
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: latestItem.msg.chatId,
+        ...chatName,
+        routeKey: effectiveDecision.routeKey,
+        sessionId: acquired.sessionId,
+        traceId: latestItem.traceId,
+        durationMs: Date.now() - startedMs,
+        kind: 'lifecycle',
+        summary: '用户手动停止，已取消当前轮次并跳过回复',
       })
       const currentBinding = this.host.store.getBinding(effectiveDecision.routeKey)
       const dispose = Boolean(
@@ -785,6 +805,56 @@ export class TurnReplyDelivery {
       return { dispose, archive }
     }
 
+    const isUserCancelledByCommand =
+      batchItems.some((item) => this.registry.isTurnUserCancelled(item)) ||
+      Boolean(activeTurn.cancelledByUser)
+    const isUserCancelledAbort =
+      isUserCancelledByCommand || (err instanceof TurnAbortedError && err.kind === 'user')
+    if (isUserCancelledAbort) {
+      await this.closeBatchCot(batchItems, 'interrupted', { notice: '任务已手动停止' })
+      let anyUserCancelledClaimed = false
+      for (const item of batchItems) {
+        if (this.registry.claimActiveTurn(item.activeTurn)) {
+          anyUserCancelledClaimed = true
+        }
+      }
+      if (anyUserCancelledClaimed) {
+        this.host.store.recordEvent({
+          botId: bot.id,
+          chatId: targetMsg.chatId,
+          ...chatName,
+          routeKey: targetDecision.routeKey,
+          ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
+          traceId: targetTurn.traceId,
+          durationMs: Date.now() - targetTurn.startedAtMs,
+          kind: 'lifecycle',
+          summary: '用户手动停止，已取消当前轮次并停止执行',
+        })
+        if (
+          !isUserCancelledByCommand &&
+          this.shouldNotifyInterruptedTurn(targetTurn, totalIntermediate)
+        ) {
+          await transport
+            .sendReply({
+              chatId: targetMsg.chatId,
+              replyToMessageId: targetMsg.messageId,
+              replyMode: targetDecision.replyMode,
+              text: '本轮执行已被手动停止，可重新回复继续。',
+            })
+            .catch(() => {
+              // Best-effort notice for externally cancelled turns.
+            })
+        }
+      }
+      if (acquiredRef) {
+        if (acquiredRef.disposeAfter || (acquiredRef.isNew && totalIntermediate === 0)) {
+          dispose = true
+          archive = true
+        }
+      }
+      return { dispose, archive }
+    }
+
     let anyClaimed = false
     for (const item of batchItems) {
       if (this.registry.claimActiveTurn(item.activeTurn)) anyClaimed = true
@@ -792,7 +862,11 @@ export class TurnReplyDelivery {
     if (!anyClaimed) return { dispose, archive }
 
     const errorMsg = err instanceof Error ? err.message : String(err)
-    await this.closeBatchCot(batchItems, 'interrupted', { notice: errorMsg })
+    await this.closeBatchCot(
+      batchItems,
+      err instanceof TurnAbortedError ? 'interrupted' : 'error',
+      { notice: errorMsg },
+    )
     this.host.ctx.logger.error(
       `[workmate][trace=${targetTurn.traceId}][bot=${bot.id}][msg=${targetMsg.messageId}] turn handling failed: ${errorMsg}`,
     )

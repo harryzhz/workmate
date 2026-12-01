@@ -150,6 +150,12 @@ export async function runLiveTurnReattach(
       bi.msg.chatType,
       bi.msg.messageId,
       bi.cancelController,
+      {
+        routeKey: bi.activeTurn.routeKey,
+        ...(bi.msg.threadId ? { threadId: bi.msg.threadId } : {}),
+        ...(bi.msg.rootId ? { rootId: bi.msg.rootId } : {}),
+        ...(bi.msg.senderOpenId ? { senderOpenId: bi.msg.senderOpenId } : {}),
+      },
     ),
   )
   const untrackInflight = () => {
@@ -199,6 +205,7 @@ export async function runLiveTurnReattach(
     const isBatchCancelled = () =>
       linkedCancel.signal.aborted ||
       Boolean(registry.getBatchDisabledScope(bot.id, batchItems)) ||
+      registry.isBatchUserCancelled(batchItems) ||
       batchItems.every((i) => registry.isTurnRecalled(bot.id, i))
 
     // Adopt the existing open CoT bubble across a lossless hot-reload swap so Feishu
