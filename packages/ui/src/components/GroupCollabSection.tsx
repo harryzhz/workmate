@@ -1,0 +1,322 @@
+import { useMemo } from 'react'
+import {
+  Button,
+  IconRefreshOutlineRegular,
+  Switch,
+  Tag,
+} from '@deepseek-ai/dsh-client-ui-primitives'
+import type {
+  BotRecord,
+  CollabPeerEntry,
+  GroupCollabCandidate,
+  GroupCollabConfig,
+} from '../types.js'
+import { Avatar, GroupTitle, NumberField, SelectMenu, SettingRow } from './fields.js'
+
+export const DEFAULT_GROUP_COLLAB: GroupCollabConfig = {
+  enabled: false,
+  maxHops: 4,
+  multiMentionWaitSec: 8,
+  peers: [],
+}
+
+export function normalizeGroupCollabConfig(
+  raw: GroupCollabConfig | undefined,
+): GroupCollabConfig {
+  if (!raw) return { ...DEFAULT_GROUP_COLLAB, peers: [] }
+  return {
+    enabled: Boolean(raw.enabled),
+    ...(raw.coordinatorOpenId?.trim() ? { coordinatorOpenId: raw.coordinatorOpenId.trim() } : {}),
+    maxHops: Math.min(10, Math.max(1, Math.floor(raw.maxHops || 4))),
+    multiMentionWaitSec: Math.min(20, Math.max(3, Math.floor(raw.multiMentionWaitSec || 8))),
+    peers: Array.isArray(raw.peers) ? raw.peers.map((p) => ({ ...p })) : [],
+  }
+}
+
+export function toggleCollabPeerCandidate(
+  config: GroupCollabConfig,
+  candidate: GroupCollabCandidate,
+  checked: boolean,
+): GroupCollabConfig {
+  const existingIdx = config.peers.findIndex((p) => p.openId === candidate.openId)
+  let nextPeers: CollabPeerEntry[]
+  if (checked) {
+    if (existingIdx >= 0) {
+      nextPeers = config.peers
+    } else {
+      nextPeers = [
+        ...config.peers,
+        {
+          openId: candidate.openId,
+          name: candidate.name,
+          ...(candidate.larkAppId ? { larkAppId: candidate.larkAppId } : {}),
+          roleSummary: candidate.defaultRoleSummary?.trim() ?? '',
+          allowHandoff: true,
+          allowAsk: true,
+        },
+      ]
+    }
+  } else {
+    nextPeers = config.peers.filter((p) => p.openId !== candidate.openId)
+  }
+
+  const keepCoordinator =
+    !config.coordinatorOpenId ||
+    config.coordinatorOpenId !== candidate.openId ||
+    checked
+  return {
+    ...config,
+    ...(keepCoordinator && config.coordinatorOpenId
+      ? { coordinatorOpenId: config.coordinatorOpenId }
+      : { coordinatorOpenId: undefined }),
+    peers: nextPeers,
+  }
+}
+
+export function GroupCollabSection({
+  bot,
+  value,
+  candidates,
+  loadingCandidates,
+  syncLocalPeers,
+  onSyncLocalPeersChange,
+  onRefreshCandidates,
+  onChange,
+}: {
+  bot: BotRecord | undefined
+  value: GroupCollabConfig | undefined
+  candidates: readonly GroupCollabCandidate[]
+  loadingCandidates: boolean
+  syncLocalPeers: boolean
+  onSyncLocalPeersChange: (next: boolean) => void
+  onRefreshCandidates: () => void
+  onChange: (next: GroupCollabConfig) => void
+}) {
+  const collab = useMemo(() => normalizeGroupCollabConfig(value), [value])
+  const selectedByOpenId = useMemo(
+    () => new Map(collab.peers.map((p) => [p.openId, p])),
+    [collab.peers],
+  )
+  const candidateByOpenId = useMemo(
+    () => new Map(candidates.map((c) => [c.openId, c])),
+    [candidates],
+  )
+
+  const patchCollab = (p: Partial<GroupCollabConfig>) =>
+    onChange({ ...collab, ...p })
+
+  const updatePeerRole = (openId: string, roleSummary: string) => {
+    patchCollab({
+      peers: collab.peers.map((p) =>
+        p.openId === openId ? { ...p, roleSummary } : p,
+      ),
+    })
+  }
+
+  const selectedHasLocalPeer = useMemo(
+    () => collab.peers.some((p) => candidateByOpenId.get(p.openId)?.isLocal === true),
+    [collab.peers, candidateByOpenId],
+  )
+  const selectedHasCrossHostPeer = useMemo(
+    () => collab.peers.some((p) => candidateByOpenId.get(p.openId)?.isLocal === false),
+    [collab.peers, candidateByOpenId],
+  )
+
+  const coordinatorOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: '', label: '首位被 @ 的伙伴（默认）' },
+    ]
+    const selfOpenId = bot?.status?.botOpenId?.trim()
+    if (selfOpenId) {
+      opts.push({ value: selfOpenId, label: `${bot?.name ?? '当前伙伴'}（本伙伴）` })
+    }
+    for (const peer of collab.peers) {
+      if (peer.openId === selfOpenId) continue
+      opts.push({ value: peer.openId, label: peer.name || peer.openId })
+    }
+    if (
+      collab.coordinatorOpenId &&
+      !opts.some((o) => o.value === collab.coordinatorOpenId)
+    ) {
+      opts.push({
+        value: collab.coordinatorOpenId,
+        label: collab.coordinatorOpenId,
+      })
+    }
+    return opts
+  }, [bot?.name, bot?.status?.botOpenId, collab.peers, collab.coordinatorOpenId])
+
+  return (
+    <>
+      <GroupTitle>多智能体协作</GroupTitle>
+      <div className="fb-banner" style={{ margin: '6px 0 2px' }}>
+        <div className="fb-row-desc" style={{ minWidth: 0, flex: 1 }}>
+          允许本群已选白名单数字伙伴之间接力交棒与互相 @；未入选的机器人触发会被默认拦截。同一话题触达连续协作上限时自动汇总并请人类拍板，发送裸 /cancel 可立即停止本话题内所有运行中的伙伴。
+        </div>
+      </div>
+
+      <SettingRow
+        title="启用多智能体协作"
+        desc="仅在当前群生效，关闭时禁止其他机器人直接 @ 触发本伙伴"
+      >
+        <Switch
+          label="启用多智能体协作"
+          checked={collab.enabled}
+          onChange={(enabled) => patchCollab({ enabled })}
+        />
+      </SettingRow>
+
+      {collab.enabled && (
+        <>
+          <SettingRow
+            title="协作伙伴白名单"
+            desc={
+              loadingCandidates
+                ? '正在读取群内机器人…'
+                : candidates.length > 0
+                  ? `已选 ${collab.peers.length} / ${candidates.length} 个群内伙伴，可选填简短分工便于自动协作`
+                  : '勾选本群允许互相交棒与 @ 协作的伙伴'
+            }
+            stack
+            headerAction={
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<IconRefreshOutlineRegular size={13} />}
+                disabled={loadingCandidates}
+                onClick={onRefreshCandidates}
+              >
+                刷新
+              </Button>
+            }
+          >
+            <div className="fb-collab-peers-wrap">
+              {candidates.length > 0 ? (
+                <div className="fb-collab-peer-list">
+                  {candidates.map((cand) => {
+                    const selected = selectedByOpenId.get(cand.openId)
+                    return (
+                      <div key={cand.openId} className="fb-collab-peer-item">
+                        <div className="fb-collab-peer-row">
+                          <div className="fb-collab-peer-info">
+                            <Avatar
+                              src={cand.avatarUrl}
+                              name={cand.name}
+                              kind="bot"
+                              size="sm"
+                            />
+                            <span className="fb-collab-peer-name" title={cand.name}>
+                              {cand.name}
+                            </span>
+                            <Tag tone={cand.isLocal ? 'info' : 'neutral'}>
+                              {cand.isLocal ? '本机' : '跨机'}
+                            </Tag>
+                            {cand.isLocal && cand.connected === false && (
+                              <Tag tone="warning">未连接</Tag>
+                            )}
+                          </div>
+                          <Switch
+                            label={`允许与 ${cand.name} 协作`}
+                            checked={Boolean(selected)}
+                            onChange={(checked) =>
+                              onChange(toggleCollabPeerCandidate(collab, cand, checked))
+                            }
+                          />
+                        </div>
+                        {selected && (
+                          <div className="fb-collab-peer-role">
+                            <input
+                              type="text"
+                              className="fb-field fb-collab-role-input"
+                              value={selected.roleSummary}
+                              maxLength={120}
+                              autoComplete="off"
+                              spellCheck={false}
+                              onChange={(e) => updatePeerRole(cand.openId, e.target.value)}
+                              placeholder="分工简述（可选，例如：后端开发 / 方案评审 / 质量验收）"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                !loadingCandidates && (
+                  <div className="fb-collab-empty">
+                    将其他数字伙伴拉入本群后，点击右上角「刷新」即可勾选加入白名单。
+                  </div>
+                )
+              )}
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            title="默认主控伙伴"
+            desc="人类在群里同时 @ 多个伙伴时优先由此伙伴主持分工"
+          >
+            <SelectMenu
+              value={collab.coordinatorOpenId ?? ''}
+              options={coordinatorOptions}
+              onChange={(coordinatorOpenId) =>
+                patchCollab({
+                  coordinatorOpenId: coordinatorOpenId.trim() || undefined,
+                })
+              }
+            />
+          </SettingRow>
+
+          <SettingRow
+            title="连续协作上限"
+            desc="同一话题无人插话时的最大连续接力轮次，末轮自动汇总请发起人拍板"
+          >
+            <NumberField
+              value={collab.maxHops}
+              min={1}
+              max={10}
+              onChange={(maxHops) =>
+                patchCollab({ maxHops: Math.min(10, Math.max(1, Math.floor(maxHops))) })
+              }
+              suffix="轮"
+            />
+          </SettingRow>
+
+          {selectedHasCrossHostPeer && (
+            <SettingRow
+              title="跨机协同等待"
+              desc="跨机同时被 @ 时非主控伙伴观察主控认领的等待窗口"
+            >
+              <NumberField
+                value={collab.multiMentionWaitSec}
+                min={3}
+                max={20}
+                onChange={(multiMentionWaitSec) =>
+                  patchCollab({
+                    multiMentionWaitSec: Math.min(
+                      20,
+                      Math.max(3, Math.floor(multiMentionWaitSec)),
+                    ),
+                  })
+                }
+                suffix="秒"
+              />
+            </SettingRow>
+          )}
+
+          {selectedHasLocalPeer && (
+            <SettingRow
+              title="同步本机同群伙伴"
+              desc="保存时自动为已选的本机伙伴写入对等协作开关、上限与互信白名单"
+            >
+              <Switch
+                label="同步本机同群伙伴"
+                checked={syncLocalPeers}
+                onChange={onSyncLocalPeersChange}
+              />
+            </SettingRow>
+          )}
+        </>
+      )}
+    </>
+  )
+}

@@ -52,6 +52,11 @@ import {
   ObservabilityRepo,
   type ObservabilityRepoAggregate,
 } from './storage/observability-repo.js'
+import {
+  PeerCollabRepo,
+  type ListPeerCollabEventsOptions,
+  type RecordPeerCollabEventInput,
+} from './storage/peer-collab-repo.js'
 import { RuntimeRepo } from './storage/runtime-repo.js'
 import { TelemetryRepo } from './storage/telemetry-repo.js'
 import type {
@@ -79,6 +84,7 @@ export class LarkBridgeStore {
   readonly memoryRepo: MemoryRepo
   readonly telemetryRepo: TelemetryRepo
   readonly observabilityRepo: ObservabilityRepo
+  readonly peerCollabRepo: PeerCollabRepo
   readonly targetResolver: ChatTargetResolver
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
@@ -97,6 +103,7 @@ export class LarkBridgeStore {
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
     this.observabilityRepo = new ObservabilityRepo(this.db, this.configRepo)
+    this.peerCollabRepo = new PeerCollabRepo(this.db)
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
     this.projector = new CockpitProjector(
       this.configRepo,
@@ -732,6 +739,18 @@ export class LarkBridgeStore {
 
   listEventsByTrace(traceId: string): LarkAuditEvent[] {
     return this.telemetryRepo.listEventsByTrace(traceId)
+  }
+
+  recordPeerCollabEvent(input: RecordPeerCollabEventInput) {
+    return this.peerCollabRepo.recordEvent(input)
+  }
+
+  listPeerCollabEvents(options?: ListPeerCollabEventsOptions) {
+    return this.peerCollabRepo.listEvents(options)
+  }
+
+  pruneOldPeerCollabEvents(cutoffMs: number): number {
+    return this.peerCollabRepo.pruneOlderThan(cutoffMs)
   }
 
   listGroupViews(filterBotId?: string): LarkGroupView[] {

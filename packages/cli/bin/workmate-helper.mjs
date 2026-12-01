@@ -10,6 +10,7 @@ import {
   inspectWorkday,
   nextWorkday,
 } from '@workmate/channel-lark'
+import { handlePeerCommand } from './peer-command.mjs'
 
 const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，自动感知当前会话上下文）
 
@@ -26,6 +27,8 @@ const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，�
   workmate ask --question <问题> [--header <标题>] [--detail <说明>] [--option <选项>] [--multi-select] [--timeout <秒>] [--session <id>]
   workmate ask --questions-json <JSON> | --questions-file <路径> [--timeout <秒>] [--session <id>]
   workmate ask list
+  workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]
+  workmate peer handoff --to <伙伴名|botId|openId> --summary "<核心结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--file <路径>] [--immediate]
   workmate history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
   workmate memory list [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
@@ -82,7 +85,7 @@ send 选项:
   --mention <openId[:姓名]>  在消息开头 @ 指定成员（可重复传参，open_id 须为当前智能体应用视角）
 `
 
-const MULTI_FLAGS = new Set(['image', 'file', 'mention', 'cc', 'option'])
+const MULTI_FLAGS = new Set(['image', 'file', 'mention', 'cc', 'option', 'doc', 'pr', 'branch', 'issue', 'ref'])
 const BOOL_FLAGS = new Set([
   'help',
   'h',
@@ -109,6 +112,7 @@ const BOOL_FLAGS = new Set([
   'next',
   'skip-non-workdays',
   'multi-select',
+  'immediate',
 ])
 
 function parseCliArgs(argv) {
@@ -1504,6 +1508,19 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       delete msg.downloaded
     }
     printJson({ ok: true, message: msg })
+    return
+  }
+
+  if (cmd === 'peer') {
+    await handlePeerCommand({
+      endpoint,
+      positionals,
+      flags,
+      sessionId,
+      apiRequest,
+      printJson,
+      readPipedStdin,
+    })
     return
   }
 

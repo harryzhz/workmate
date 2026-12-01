@@ -5,6 +5,7 @@ import {
   IconNewChatOutlineRegular,
   IconPersonalizationOutlineRegular,
   IconSettingsOutlineRegular,
+  IconSparkleRegular,
   SegmentedControl,
   Switch,
   Tag,
@@ -29,6 +30,7 @@ import {
 import type {
   BotRecord,
   ChatMemberItem,
+  GroupCollabCandidate,
   GroupConfig,
   GroupListenerRule,
   GroupRouterConfig,
@@ -44,6 +46,7 @@ import { AgentRuntimeFields } from './AgentRuntimeFields.js'
 import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
+import { GroupCollabSection } from './GroupCollabSection.js'
 import {
   Avatar,
   ChipToggles,
@@ -92,7 +95,7 @@ const GROUP_ROUTER_MODES: ReadonlyArray<{ readonly value: GroupRouterMode; reado
   { value: 'off', label: '关闭' },
 ]
 
-type Section = 'basic' | 'runtime' | 'conversation' | 'role' | 'listener'
+type Section = 'basic' | 'runtime' | 'conversation' | 'role' | 'listener' | 'experimental'
 
 const SECTIONS: readonly ConfigSection<Section>[] = [
   { key: 'basic', label: '基本信息', icon: <IconSettingsOutlineRegular size={16} /> },
@@ -100,6 +103,7 @@ const SECTIONS: readonly ConfigSection<Section>[] = [
   { key: 'conversation', label: '会话与消息', icon: <IconNewChatOutlineRegular size={16} /> },
   { key: 'role', label: '角色设定', icon: <IconPersonalizationOutlineRegular size={16} /> },
   { key: 'listener', label: '主动监听', icon: <IconEyeOutlineRegular size={16} /> },
+  { key: 'experimental', label: '实验性', icon: <IconSparkleRegular size={16} /> },
 ]
 
 const RUNTIME_MODES = [
@@ -133,7 +137,7 @@ export function GroupConfigDialog({
   listenerTemplates: readonly ListenerTemplate[]
   triageDefaults?: TriageDefaultsPayload
   onClose: () => void
-  onSave: (config: GroupConfig) => Promise<void>
+  onSave: (config: GroupConfig, options?: { syncLocalPeers?: boolean }) => Promise<void>
   onProfilesChanged?: () => Promise<void>
 }) {
   const [section, setSection] = useState<Section>('basic')
@@ -141,6 +145,10 @@ export function GroupConfigDialog({
   const [concurrencyDraft, setConcurrencyDraft] = useState<number | null | undefined>(undefined)
   const [members, setMembers] = useState<ChatMemberItem[]>([])
   const [loadingMembers, setLoadingMembers] = useState(false)
+  const [collabCandidates, setCollabCandidates] = useState<GroupCollabCandidate[]>([])
+  const [loadingCollabCandidates, setLoadingCollabCandidates] = useState(false)
+  const [collabReloadTick, setCollabReloadTick] = useState(0)
+  const [syncLocalPeers, setSyncLocalPeers] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [profileView, setProfileView] = useState<{ runtimeId: string; initialProfileId?: string } | null>(null)
@@ -155,8 +163,30 @@ export function GroupConfigDialog({
     setProfileView(null)
     setDirPickerOpen(false)
     setMembers([])
+    setCollabCandidates([])
+    setSyncLocalPeers(true)
     setError('')
   }, [target])
+
+  useEffect(() => {
+    if (!target || section !== 'experimental') return
+    let cancelled = false
+    setLoadingCollabCandidates(true)
+    void bridgeApi
+      .groupCollabCandidates(target.botId, target.chatId)
+      .then((res) => {
+        if (!cancelled) setCollabCandidates(res)
+      })
+      .catch(() => {
+        if (!cancelled) setCollabCandidates([])
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCollabCandidates(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [target, section, collabReloadTick])
 
   useEffect(() => {
     if (!target || section !== 'listener') return
@@ -289,7 +319,14 @@ export function GroupConfigDialog({
           await onProfilesChanged?.()
         }
       }
-      await onSave(savedDraft)
+      const shouldSyncLocalPeers = Boolean(
+        syncLocalPeers &&
+          savedDraft.collab?.enabled &&
+          savedDraft.collab.peers.some((p) =>
+            collabCandidates.some((c) => c.openId === p.openId && c.isLocal),
+          ),
+      )
+      await onSave(savedDraft, shouldSyncLocalPeers ? { syncLocalPeers: true } : undefined)
       onClose()
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -570,6 +607,19 @@ export function GroupConfigDialog({
           members={members}
           loadingMembers={loadingMembers}
           onChange={(listener) => patch({ listener })}
+        />
+      )}
+
+      {section === 'experimental' && (
+        <GroupCollabSection
+          bot={bot}
+          value={draft.collab}
+          candidates={collabCandidates}
+          loadingCandidates={loadingCollabCandidates}
+          syncLocalPeers={syncLocalPeers}
+          onSyncLocalPeersChange={setSyncLocalPeers}
+          onRefreshCandidates={() => setCollabReloadTick((v) => v + 1)}
+          onChange={(collab) => patch({ collab })}
         />
       )}
     </ConfigDialog>

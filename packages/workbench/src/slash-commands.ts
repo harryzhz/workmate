@@ -45,6 +45,8 @@ export interface SlashCommandInput {
   readonly routeKey: string
   readonly workingDir: string
   readonly workspaceName: string
+  readonly silentIfIdle?: boolean
+  readonly onCancelResult?: (result: UserCancelTurnResult) => void
   readonly reply: (text: string) => Promise<void>
   readonly sendDirectMessage?: (openId: string, text: string) => Promise<void>
 }
@@ -147,18 +149,21 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
           ...(input.parentId ? { parentId: input.parentId } : {}),
           ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
         })
-        await reply(
-          res.cancelledTurns > 0 || res.cancelledAgent
-            ? '已停止当前任务。'
-            : '当前没有运行中的任务。',
-        )
+        input.onCancelResult?.(res)
+        const stopped = res.cancelledTurns > 0 || res.cancelledAgent
+        if (!stopped && input.silentIfIdle) {
+          return
+        }
+        await reply(stopped ? '已停止当前任务。' : '当前没有运行中的任务。')
         return
       }
       if (!liveAgent) {
+        if (input.silentIfIdle) return
         await reply('当前没有运行中的任务。')
         return
       }
       liveAgent.cancel({ kind: 'user' })
+      input.onCancelResult?.({ cancelledTurns: 0, cancelledAgent: true })
       await reply('已停止当前任务。')
       return
     }

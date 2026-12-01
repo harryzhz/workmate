@@ -91,6 +91,7 @@ export function GroupsView({
                     <Tag tone="neutral">已关分流</Tag>
                   )}
                   {cfg.listener.enabled && <Tag tone="info">监听中</Tag>}
+                  {cfg.collab?.enabled && <Tag tone="neutral">多体协作</Tag>}
                   {!g.inChat && <Tag tone="warning">数字伙伴不在群内</Tag>}
                 </div>
                 <div className="fb-item-meta">

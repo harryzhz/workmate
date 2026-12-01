@@ -210,6 +210,7 @@ export async function cancelTurnsByUserRequest(
 
   for (const turn of matchedTurns) {
     turn.cancelledByUser = true
+    turn.pendingHandoff = undefined
     cancelledTurns += 1
     if (turn.sessionId) {
       targetSessionIds.add(turn.sessionId)

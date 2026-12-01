@@ -3,6 +3,7 @@ import {
   replaceMentionKeysWithNames,
   stripBotMentions,
 } from './message-parser.js'
+import { isBareCollabCancelMessage } from './peer-collab.js'
 import {
   composePeerCollabTurnReminder,
   evaluateBotDirectMention,
@@ -1415,6 +1416,19 @@ export function decideLarkRouting(
   }
 
   const groupCtx = resolveGroupRoutingContext(bot, msg, group, runtime)
+
+  // 1.5 Group chat: bare `/cancel` from a human inside a collab-enabled thread broadcasts an all-stop
+  if (group?.collab?.enabled && isBareCollabCancelMessage(msg)) {
+    return {
+      action: 'command',
+      command: { name: 'cancel', args: '' },
+      routeKey: groupCtx.threadRouteKey,
+      workingDir: defaults.workingDir,
+      workspaceName: defaults.workspaceName,
+      replyMode: groupCtx.effectiveGroupReplyMode,
+      silentIfIdle: true,
+    }
+  }
 
   // 2. Group chat: direct @bot mention
   const mentionDecision = routeDirectMention(bot, msg, defaults, groupCtx, runtime)

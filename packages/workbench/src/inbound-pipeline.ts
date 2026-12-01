@@ -1,5 +1,7 @@
 import {
   MessageDeduplicator,
+  isCollabPeerSender,
+  isPurePoliteClosingText,
   normalizeReplyText,
   resolveEffectiveRouterConfig,
   resolvePeerCollabThreadAnchor,
@@ -53,6 +55,7 @@ import {
 } from './listener-debounce.js'
 import { InboundMediaCache } from './media-intake.js'
 import { PeerHopTracker } from './peer/hop-tracker.js'
+import type { PeerCollabOriginHuman, PendingPeerHandoff } from './peer/types.js'
 import {
   buildRuntimeConcurrencyKey,
   type ConcurrencyLease,
@@ -155,6 +158,21 @@ export class InboundPipeline {
     return this.registry.markSessionTurnSilent(sessionId, reason)
   }
 
+  stagePendingHandoff(
+    sessionId: string,
+    handoff: PendingPeerHandoff,
+  ): {
+    readonly matched: boolean
+    readonly finalRoundBlocked: boolean
+    readonly turnId?: string
+  } {
+    return this.registry.stagePendingHandoff(sessionId, handoff)
+  }
+
+  isSessionInFinalCollabRound(sessionId: string): boolean {
+    return this.registry.isSessionInFinalCollabRound(sessionId)
+  }
+
   cancelDisabledTurns(botId: string, chatId?: string): number {
     return this.registry.cancelDisabledTurns(botId, chatId, this.listenerDebounce)
   }
@@ -208,9 +226,40 @@ export class InboundPipeline {
       msg.chatType === 'group' ? this.host.store.getGroup(bot.id, msg.chatId) : undefined
     const knownChatName =
       msg.chatType === 'group' ? this.host.store.resolveChatName(bot.id, msg.chatId) : undefined
-    const decision = this.routing.resolveDecisionForMessage(bot, msg, groupConfig, knownChatName)
+    const collabSnapshot =
+      msg.chatType === 'group' &&
+      msg.senderType === 'bot' &&
+      groupConfig?.collab?.enabled &&
+      isCollabPeerSender(groupConfig.collab, msg.senderOpenId) &&
+      this.host.peerCollab
+        ? await this.host.peerCollab.resolveInboundCollabSnapshot(bot, transport, msg, groupConfig)
+        : undefined
+    const decision = this.routing.resolveDecisionForMessage(
+      bot,
+      msg,
+      groupConfig,
+      knownChatName,
+      collabSnapshot?.remotePriorHops !== undefined
+        ? { remotePriorHops: collabSnapshot.remotePriorHops }
+        : undefined,
+    )
 
     if (decision.action === 'ignore') {
+      if (decision.reason === 'peer_collab_hop_limit') {
+        this.host.store.recordPeerCollabEvent?.({
+          kind: 'blocked',
+          mode: 'feishu',
+          fromBotId: bot.id,
+          ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
+          chatId: msg.chatId,
+          threadAnchor: resolvePeerCollabThreadAnchor(msg),
+          traceId,
+          hopCount: groupConfig?.collab?.maxHops ?? 4,
+          maxHops: groupConfig?.collab?.maxHops ?? 4,
+          status: 'cancelled',
+          summary: '达到多智能体协作轮次上限，已停止接力',
+        })
+      }
       if (shouldRecordIgnoredGroupContext(msg, decision.reason)) {
         this.routing.recordIgnoredGroupContext(bot, transport, msg, groupConfig)
       }
@@ -244,14 +293,16 @@ export class InboundPipeline {
 
     if (decision.action === 'command') {
       this.host.store.rememberSeenMessage?.(dedupKey)
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        routeKey: decision.routeKey,
-        traceId,
-        kind: 'command',
-        summary: `/${decision.command.name} ${decision.command.args}`.trim(),
-      })
+      if (!decision.silentIfIdle) {
+        this.host.store.recordEvent({
+          botId: bot.id,
+          chatId: msg.chatId,
+          routeKey: decision.routeKey,
+          traceId,
+          kind: 'command',
+          summary: `/${decision.command.name} ${decision.command.args}`.trim(),
+        })
+      }
       await handleSlashCommand(
         {
           ctx: this.host.ctx,
@@ -283,6 +334,33 @@ export class InboundPipeline {
           routeKey: decision.routeKey,
           workingDir: decision.workingDir,
           workspaceName: decision.workspaceName,
+          ...(decision.silentIfIdle ? { silentIfIdle: true } : {}),
+          ...(decision.silentIfIdle
+            ? {
+                onCancelResult: (res) => {
+                  if (res.cancelledTurns <= 0 && !res.cancelledAgent) return
+                  this.host.store.recordEvent({
+                    botId: bot.id,
+                    chatId: msg.chatId,
+                    routeKey: decision.routeKey,
+                    traceId,
+                    kind: 'command',
+                    summary: '/cancel（协作话题全员刹车）',
+                  })
+                  this.host.store.recordPeerCollabEvent?.({
+                    kind: 'cancel',
+                    mode: 'feishu',
+                    fromBotId: bot.id,
+                    ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
+                    chatId: msg.chatId,
+                    threadAnchor: resolvePeerCollabThreadAnchor(msg),
+                    traceId,
+                    status: 'cancelled',
+                    summary: `裸 /cancel 停止 ${Math.max(1, res.cancelledTurns)} 个协作轮次`,
+                  })
+                },
+              }
+            : {}),
           reply: async (text) => {
             await reply(text)
           },
@@ -301,7 +379,51 @@ export class InboundPipeline {
 
     this.host.store.rememberSeenMessage?.(dedupKey)
     if (decision.trigger === 'peer-collab') {
-      this.peerHops.recordPeerHop(bot.id, msg.chatId, resolvePeerCollabThreadAnchor(msg))
+      const canFastSkipPolite =
+        (msg.msgType === 'text' || msg.msgType === 'post') &&
+        msg.imageKeys.length === 0 &&
+        isPurePoliteClosingText(decision.userText)
+      if (canFastSkipPolite) {
+        const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
+        this.host.store.recordMetric({
+          botId: bot.id,
+          chatId: msg.chatId,
+          chatType: msg.chatType,
+          trigger: 'peer-collab',
+          silenceSource: 'control',
+          ...senderMeta,
+          kind: 'silent_skip',
+        })
+        this.host.store.recordEvent({
+          botId: bot.id,
+          chatId: msg.chatId,
+          ...(knownChatName ? { chatName: knownChatName } : {}),
+          routeKey: decision.routeKey,
+          traceId,
+          kind: 'silent_skip',
+          summary: '协作伙伴客套收尾，零 LLM 快速静默跳过',
+        })
+        this.host.store.recordPeerCollabEvent?.({
+          kind: 'handoff',
+          mode: 'feishu',
+          fromBotId: bot.id,
+          ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
+          chatId: msg.chatId,
+          threadAnchor: resolvePeerCollabThreadAnchor(msg),
+          traceId,
+          ...(decision.peerCollab ? { hopCount: decision.peerCollab.hopCount, maxHops: decision.peerCollab.maxHops } : {}),
+          status: 'silenced',
+          summary: `客套收尾静默跳过：${decision.userText.slice(0, 60)}`,
+        })
+        return
+      }
+      this.peerHops.recordPeerHop(
+        bot.id,
+        msg.chatId,
+        resolvePeerCollabThreadAnchor(msg),
+        Date.now(),
+        collabSnapshot?.remotePriorHops ?? 0,
+      )
     }
     const effectiveDebounceMs = this.resolveEffectiveListenerDebounceMs(decision)
     if (decision.trigger === 'listener' && !msg.threadId && effectiveDebounceMs > 0) {
@@ -326,7 +448,17 @@ export class InboundPipeline {
       await pending
       return
     }
-    await this.runAgentTurn(bot, transport, msg, decision, groupConfig, traceId)
+    await this.runAgentTurn(
+      bot,
+      transport,
+      msg,
+      decision,
+      groupConfig,
+      traceId,
+      undefined,
+      undefined,
+      collabSnapshot?.originHuman,
+    )
   }
 
   private resolveEffectiveListenerDebounceMs(decision: AgentDecision): number {
@@ -405,6 +537,7 @@ export class InboundPipeline {
     traceId: string,
     recovery?: RecoveryRunContext,
     debounced?: DebouncedTurnRunOptions,
+    originHuman?: PeerCollabOriginHuman,
   ): Promise<void> {
     const startedMs = recovery?.startedAtMs ?? debounced?.startedAtMs ?? Date.now()
     const resolvedChatName =
@@ -642,6 +775,10 @@ export class InboundPipeline {
         intermediateSentCount: recovery?.previousIntermediateSentCount ?? 0,
         recoveryAttempts: recovery?.recoveryAttempts ?? 0,
         gracefulRecoveryAttempts: recovery?.gracefulRecoveryAttempts ?? 0,
+        ...(decision.peerCollab?.finalRound ? { peerCollabFinalRound: true } : {}),
+        ...(decision.peerCollab?.hopCount !== undefined
+          ? { peerCollabHopIndex: decision.peerCollab.hopCount }
+          : {}),
       })
 
       let trackedSessionId: string | undefined
@@ -1001,6 +1138,8 @@ export class InboundPipeline {
           latestItem.msg,
           effectiveDecision,
           resolvedChatName,
+          latestItem.senderName,
+          originHuman,
         )
         this.registry.executingTurnBySession.set(acquired.sessionId, executingTurnCtx)
         const cotController = isEligibleForNativeCot(effectiveDecision)

@@ -1,0 +1,198 @@
+import { describe, expect, it } from 'vitest'
+import {
+  LarkBotConfigSchema,
+  LarkGroupConfigSchema,
+  countPriorPeerCollabHops,
+  decideLarkRouting,
+  findLastHumanSenderInHistory,
+  formatFeishuHandoffMessageText,
+  isBareCollabCancelMessage,
+  isPurePoliteClosingText,
+  type InboundLarkMessage,
+} from '../src/index.js'
+
+function makeBot() {
+  return LarkBotConfigSchema.parse({
+    id: 'bot-a',
+    name: 'Alpha',
+    larkAppId: 'cli_a',
+    larkAppSecret: 'sec_a',
+    defaultWorkingDir: '/tmp/demo',
+    groupAccessMode: 'all_joined',
+  })
+}
+
+function makeGroup(collabEnabled: boolean) {
+  return LarkGroupConfigSchema.parse({
+    key: 'bot-a:oc_team',
+    botId: 'bot-a',
+    chatId: 'oc_team',
+    chatName: '协作群',
+    enabled: true,
+    collab: {
+      enabled: collabEnabled,
+      maxHops: 4,
+      peers: [
+        { openId: 'ou_beta', name: 'Beta', roleSummary: '后端开发' },
+      ],
+    },
+  })
+}
+
+function makeMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkMessage {
+  return {
+    botId: 'bot-a',
+    larkAppId: 'cli_a',
+    botOpenId: 'ou_alpha',
+    messageId: 'om_msg_1',
+    chatId: 'oc_team',
+    chatType: 'group',
+    msgType: 'text',
+    senderOpenId: 'ou_human_1',
+    senderType: 'user',
+    text: '/cancel',
+    rawContent: '{"text":"/cancel"}',
+    mentions: [],
+    imageKeys: [],
+    rootId: 'om_root_1',
+    threadId: 'omt_1',
+    createTimeMs: 1_700_000_000_000,
+    ...overrides,
+  }
+}
+
+describe('peer-collab protocol helpers', () => {
+  it('identifies pure polite acknowledgements while preserving substantive messages', () => {
+    expect(isPurePoliteClosingText('收到')).toBe(true)
+    expect(isPurePoliteClosingText('好的，辛苦了！')).toBe(true)
+    expect(isPurePoliteClosingText('<at user_id="ou_alpha">Alpha</at> 同意 👍')).toBe(true)
+    expect(isPurePoliteClosingText('@_user_1 LGTM!')).toBe(true)
+    expect(isPurePoliteClosingText('   ')).toBe(true)
+
+    expect(isPurePoliteClosingText('收到，但这里有个并发竞态问题需要修改')).toBe(false)
+    expect(isPurePoliteClosingText('好的，下一步谁负责？')).toBe(false)
+    expect(isPurePoliteClosingText('PR #42 已提交')).toBe(false)
+    expect(isPurePoliteClosingText('https://example.com/doc/1')).toBe(false)
+    expect(isPurePoliteClosingText('收到', { hasImages: true })).toBe(false)
+  })
+
+  it('collapses consecutive same-bot messages into one speaker turn and resets on human messages', () => {
+    const allowedForBeta = new Set(['ou_alpha', 'ou_gamma'])
+    const allowedForGamma = new Set(['ou_alpha', 'ou_beta'])
+    const history = [
+      { messageId: 'om_h1', senderType: 'user' as const, senderOpenId: 'ou_human', msgType: 'text' },
+      // Turn 1: Bot A emits CoT card + reply card + file attachment + text handoff
+      { messageId: 'om_a1', senderType: 'bot' as const, senderOpenId: 'ou_alpha', msgType: 'interactive' },
+      { messageId: 'om_a2', senderType: 'bot' as const, senderOpenId: 'ou_alpha', msgType: 'file' },
+      { messageId: 'om_a3', senderType: 'bot' as const, senderOpenId: 'ou_alpha', msgType: 'text' },
+      // Turn 2: Bot B replies + hands off to Gamma
+      { messageId: 'om_b1', senderType: 'bot' as const, senderOpenId: 'ou_beta', msgType: 'interactive' },
+      { messageId: 'om_b2', senderType: 'bot' as const, senderOpenId: 'ou_beta', msgType: 'text' },
+    ]
+
+    // First handoff from Alpha to Beta: only Alpha spoke -> 0 prior hops
+    expect(
+      countPriorPeerCollabHops(history.slice(0, 4), {
+        currentMessageId: 'om_a3',
+        currentSenderOpenId: 'ou_alpha',
+        allowedPeerOpenIds: allowedForBeta,
+        selfBotOpenId: 'ou_beta',
+      }),
+    ).toBe(0)
+
+    // Second handoff from Beta to Gamma: Alpha then Beta -> 1 prior hop
+    expect(
+      countPriorPeerCollabHops(history, {
+        currentMessageId: 'om_b2',
+        currentSenderOpenId: 'ou_beta',
+        allowedPeerOpenIds: allowedForGamma,
+        selfBotOpenId: 'ou_gamma',
+      }),
+    ).toBe(1)
+
+    // After a new human message, counter resets to 0
+    const afterHuman = [
+      ...history,
+      { messageId: 'om_h2', senderType: 'user' as const, senderOpenId: 'ou_human', msgType: 'text' },
+      { messageId: 'om_g1', senderType: 'bot' as const, senderOpenId: 'ou_gamma', msgType: 'text' },
+    ]
+    expect(
+      countPriorPeerCollabHops(afterHuman, {
+        currentMessageId: 'om_g1',
+        currentSenderOpenId: 'ou_gamma',
+        allowedPeerOpenIds: new Set(['ou_beta', 'ou_gamma']),
+        selfBotOpenId: 'ou_alpha',
+      }),
+    ).toBe(0)
+  })
+
+  it('finds the most recent human sender from thread history', () => {
+    const found = findLastHumanSenderInHistory([
+      { senderType: 'user', senderOpenId: 'ou_u1', senderName: 'Alice' },
+      { senderType: 'bot', senderOpenId: 'ou_b1', senderName: 'Alpha' },
+      { senderType: 'user', senderOpenId: 'ou_u2', senderName: 'Bob' },
+      { senderType: 'bot', senderOpenId: 'ou_b2', senderName: 'Beta' },
+    ])
+    expect(found).toEqual({ openId: 'ou_u2', name: 'Bob' })
+
+    expect(
+      findLastHumanSenderInHistory([
+        { senderType: 'bot', senderOpenId: 'ou_b1', senderName: 'Alpha' },
+      ]),
+    ).toBeUndefined()
+  })
+
+  it('formats native Feishu text handoff message with <at user_id> and artifact links', () => {
+    const text = formatFeishuHandoffMessageText({
+      targetOpenId: 'ou_beta',
+      targetName: 'Beta',
+      summary: '方案评审已定稿，请实现 API 与单测',
+      artifacts: [
+        { kind: 'doc', value: 'https://example.feishu.cn/docx/abc' },
+        { kind: 'pr', value: 'https://github.com/org/repo/pull/99', label: '实现 PR' },
+        { kind: 'branch', value: 'feat/demo' },
+      ],
+    })
+    expect(text).toBe(
+      [
+        '<at user_id="ou_beta">Beta</at> 方案评审已定稿，请实现 API 与单测',
+        '• 文档：https://example.feishu.cn/docx/abc',
+        '• 实现 PR：https://github.com/org/repo/pull/99',
+        '• 分支：feat/demo',
+      ].join('\n'),
+    )
+  })
+
+  it('routes human bare /cancel inside collab-enabled group threads with silentIfIdle', () => {
+    const bot = makeBot()
+    const collabGroup = makeGroup(true)
+    const plainGroup = makeGroup(false)
+
+    expect(isBareCollabCancelMessage(makeMsg())).toBe(true)
+    expect(isBareCollabCancelMessage(makeMsg({ rootId: undefined, threadId: undefined }))).toBe(false)
+    expect(isBareCollabCancelMessage(makeMsg({ senderType: 'bot' }))).toBe(false)
+    expect(
+      isBareCollabCancelMessage(
+        makeMsg({ mentions: [{ key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' }] }),
+      ),
+    ).toBe(false)
+
+    const runtimeBase = { hasActiveSessionForRoute: () => false }
+    const allowed = decideLarkRouting(bot, makeMsg(), { ...runtimeBase, groupConfig: collabGroup })
+    expect(allowed.action).toBe('command')
+    if (allowed.action === 'command') {
+      expect(allowed.command.name).toBe('cancel')
+      expect(allowed.silentIfIdle).toBe(true)
+    }
+
+    const ignoredPlain = decideLarkRouting(bot, makeMsg(), { ...runtimeBase, groupConfig: plainGroup })
+    expect(ignoredPlain.action).toBe('ignore')
+
+    const ignoredTopLevel = decideLarkRouting(
+      bot,
+      makeMsg({ rootId: undefined, threadId: undefined }),
+      { ...runtimeBase, groupConfig: collabGroup },
+    )
+    expect(ignoredTopLevel.action).toBe('ignore')
+  })
+})

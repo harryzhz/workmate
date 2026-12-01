@@ -18,6 +18,7 @@ import { SESSION_TIER_ROUTING_MIGRATION } from './013-session-tier-routing.js'
 import { TELEMETRY_LISTENER_RULES_MIGRATION } from './014-telemetry-listener-rules.js'
 import { SCHEDULE_SKIP_NON_WORKDAYS_MIGRATION } from './015-schedule-skip-non-workdays.js'
 import { MEMORY_SCALABILITY_MIGRATION } from './016-memory-scalability.js'
+import { PEER_COLLAB_MIGRATION } from './017-peer-collab.js'
 
 export type { SqlMigration }
 export {
@@ -37,6 +38,7 @@ export {
   TELEMETRY_LISTENER_RULES_MIGRATION,
   SCHEDULE_SKIP_NON_WORKDAYS_MIGRATION,
   MEMORY_SCALABILITY_MIGRATION,
+  PEER_COLLAB_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -56,6 +58,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   TELEMETRY_LISTENER_RULES_MIGRATION,
   SCHEDULE_SKIP_NON_WORKDAYS_MIGRATION,
   MEMORY_SCALABILITY_MIGRATION,
+  PEER_COLLAB_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -68,6 +71,7 @@ export const ENTITY_TABLE_NAMES = [
   'telemetry_session_watermarks',
   'external_session_links',
   'telemetry_sender_profiles',
+  'peer_collab_events',
 ] as const
 
 export type EntityTableName = (typeof ENTITY_TABLE_NAMES)[number]

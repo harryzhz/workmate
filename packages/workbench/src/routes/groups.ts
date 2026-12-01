@@ -67,13 +67,22 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
           assertExistingWorkingDirectory(bot.defaultWorkingDir, '继承的智能体工作目录')
         }
       }
-      const saved = manager.store.upsertGroup({ ...body, botId, chatId })
+      const { syncLocalPeers, ...groupPatch } = body
+      const saved = manager.store.upsertGroup({ ...groupPatch, botId, chatId })
       manager.cancelDisabledTurns?.(botId, chatId)
       await manager.syncGroupWorkspace(botId, chatId)
+      const syncedLocalBotIds =
+        syncLocalPeers === true && saved.collab
+          ? await manager.peerCollab.syncLocalPeerGroupConfigs(botId, chatId, saved.collab)
+          : []
+      for (const peerBotId of syncedLocalBotIds) {
+        await manager.syncGroupWorkspace(peerBotId, chatId).catch(() => {})
+      }
       manager.sessionViewer?.invalidateAccess()
       return ok({
         ok: true,
         group: saved,
+        ...(syncedLocalBotIds.length > 0 ? { syncedLocalBotIds } : {}),
         listenerTemplates: manager.store.listListenerTemplates(),
       })
     },

@@ -19,6 +19,11 @@ import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { ListenerDebounceBuffer } from '../listener-debounce.js'
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
 import type { MemoryService } from '../memory-service.js'
+import type {
+  PeerCollabOriginHuman,
+  PeerCollabPipelineBridge,
+  PendingPeerHandoff,
+} from '../peer/types.js'
 import type { RuntimeCatalog } from '../runtime-catalog.js'
 import type { RuntimeConcurrencyLimiter } from '../runtime-concurrency.js'
 import type { AgentDecision, SessionCoordinator } from '../session-coordinator.js'
@@ -139,6 +144,8 @@ export interface ExecutingTurnContext {
   readonly senderOpenId?: string
   readonly senderType?: 'user' | 'bot'
   readonly senderName?: string
+  readonly originHumanOpenId?: string
+  readonly originHumanName?: string
   readonly workingDir?: string
   routeKey: string
   readonly messageId: string
@@ -155,6 +162,7 @@ export function buildExecutingTurnContext(
   decision: AgentDecision,
   chatName?: string,
   senderName?: string,
+  originHuman?: PeerCollabOriginHuman,
 ): ExecutingTurnContext {
   const chatType: 'p2p' | 'group' = msg.chatType === 'p2p' ? 'p2p' : 'group'
   let replyToMessageId: string | undefined
@@ -180,6 +188,8 @@ export function buildExecutingTurnContext(
     ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
     senderType: msg.senderType,
     ...(senderName ? { senderName } : {}),
+    ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
+    ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
     routeKey: decision.routeKey,
     messageId: msg.messageId,
@@ -230,6 +240,9 @@ export interface ActiveTurnRecord {
   cancelledByRecall: boolean
   cancelledByUser: boolean
   cancelledByDisable?: DisableCancelScope
+  peerCollabFinalRound?: boolean
+  peerCollabHopIndex?: number
+  pendingHandoff?: PendingPeerHandoff
   settled: boolean
   reactionRemoved: boolean
 }
@@ -246,6 +259,7 @@ export interface InboundPipelineHost {
   readonly listenerDebounceOverrideMs?: number
   readonly memory?: MemoryService
   readonly triage?: LlmTriageService
+  readonly peerCollab?: PeerCollabPipelineBridge
   readonly titleGuard: SessionTitleGuard
   readonly shutdownSignal: AbortSignal
   readonly isDisposed: () => boolean
@@ -454,6 +468,46 @@ export class TurnStateRegistry {
       }
     }
     return cleared
+  }
+
+  stagePendingHandoff(
+    sessionId: string,
+    handoff: PendingPeerHandoff,
+  ): {
+    readonly matched: boolean
+    readonly finalRoundBlocked: boolean
+    readonly turnId?: string
+  } {
+    const sid = sessionId.trim()
+    if (!sid) return { matched: false, finalRoundBlocked: false }
+    const matching: ActiveTurnRecord[] = []
+    for (const turn of this.activeTurns.values()) {
+      if (turn.settled || turn.sessionId !== sid) continue
+      matching.push(turn)
+    }
+    if (matching.length === 0) return { matched: false, finalRoundBlocked: false }
+    if (matching.some((t) => t.peerCollabFinalRound)) {
+      return { matched: true, finalRoundBlocked: true, turnId: matching[0]!.id }
+    }
+    // Stage onto the latest active turn in this session; repeated calls replace the previous draft.
+    matching.sort((a, b) => a.startedAtMs - b.startedAtMs)
+    const target = matching[matching.length - 1]!
+    for (const turn of matching) {
+      turn.pendingHandoff = undefined
+    }
+    target.pendingHandoff = handoff
+    return { matched: true, finalRoundBlocked: false, turnId: target.id }
+  }
+
+  isSessionInFinalCollabRound(sessionId: string): boolean {
+    const sid = sessionId.trim()
+    if (!sid) return false
+    for (const turn of this.activeTurns.values()) {
+      if (!turn.settled && turn.sessionId === sid && turn.peerCollabFinalRound) {
+        return true
+      }
+    }
+    return false
   }
 
   listActiveChatListeners(
@@ -705,6 +759,7 @@ export class TurnStateRegistry {
       const scope = this.getDisabledScope(turn.botId, chatType, turn.chatId)
       if (!scope) continue
       turn.cancelledByDisable = scope
+      turn.pendingHandoff = undefined
       cancelled += 1
       if (turn.cancelController && !turn.cancelController.signal.aborted) {
         abortedControllers.add(turn.cancelController)
@@ -798,6 +853,7 @@ export class TurnStateRegistry {
       if (turn.settled || turn.botId !== botId || turn.messageId !== messageId) continue
       matchedAny = true
       turn.cancelledByRecall = true
+      turn.pendingHandoff = undefined
       turn.reactionRemoved = true
       if (turn.cancelController && !turn.cancelController.signal.aborted) {
         turn.cancelController.abort(reason)
@@ -860,6 +916,7 @@ export class TurnStateRegistry {
     summary: string,
   ): void {
     record.cancelledByDisable = scope
+    record.pendingHandoff = undefined
     if (!this.claimActiveTurn(record)) return
     this.host.store.recordEvent({
       botId: record.botId,
@@ -876,6 +933,7 @@ export class TurnStateRegistry {
 
   settleRecalledTurn(record: ActiveTurnRecord, summary: string): void {
     record.cancelledByRecall = true
+    record.pendingHandoff = undefined
     record.reactionRemoved = true
     if (!this.claimActiveTurn(record)) return
     this.host.store.recordEvent({
@@ -893,6 +951,7 @@ export class TurnStateRegistry {
 
   settleUserCancelledTurn(record: ActiveTurnRecord, summary: string): void {
     record.cancelledByUser = true
+    record.pendingHandoff = undefined
     if (!this.claimActiveTurn(record)) return
     this.host.store.recordEvent({
       botId: record.botId,

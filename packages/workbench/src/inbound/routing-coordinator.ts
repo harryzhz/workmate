@@ -101,6 +101,7 @@ export class TurnRoutingCoordinator {
     msg: InboundLarkMessage,
     groupConfig: LarkGroupConfig | undefined,
     knownChatName: string | undefined,
+    options?: { readonly remotePriorHops?: number },
   ) {
     const rawDecision = decideLarkRouting(bot, msg, {
       groupConfig,
@@ -121,10 +122,13 @@ export class TurnRoutingCoordinator {
         if (this.host.triage?.context.hasEphemeralThread(routeKey)) return true
         return true
       },
-      ...(this.peerHops
+      ...(this.peerHops || options?.remotePriorHops !== undefined
         ? {
             getPeerCollabHopCount: (threadAnchor: string) =>
-              this.peerHops!.getHopCount(bot.id, msg.chatId, threadAnchor),
+              Math.max(
+                this.peerHops?.getHopCount(bot.id, msg.chatId, threadAnchor) ?? 0,
+                options?.remotePriorHops ?? 0,
+              ),
           }
         : {}),
     })
