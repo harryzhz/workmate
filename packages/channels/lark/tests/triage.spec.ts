@@ -248,6 +248,91 @@ describe('Smart triage config, per-group overrides & protocol', () => {
     expect(resolveEffectiveRouterConfig(offBot, customGroup).enabled).toBe(true)
   })
 
+  it('suppresses inherited bot tierRouting when a group overrides its primary runtime unless group router explicitly overrides', () => {
+    const tierBot = makeBot({
+      router: {
+        enabled: true,
+        scope: 'all_group',
+        tierRouting: {
+          enabled: true,
+          presetKey: 'recommended',
+          bypassTier: 'heavy',
+          tiers: {
+            lite: {
+              prompt: '',
+              targets: [{ id: 'lite-agy', agentPreset: 'agy', weight: 100, enabled: true }],
+            },
+            standard: {
+              prompt: '',
+              targets: [{ id: 'std-agy', agentPreset: 'agy', weight: 100, enabled: true }],
+            },
+            heavy: {
+              prompt: '',
+              targets: [{ id: 'heavy-agy', agentPreset: 'agy', weight: 100, enabled: true }],
+            },
+          },
+        },
+      },
+    })
+
+    const runtimeInheritGroup = LarkGroupConfigSchema.parse({
+      key: 'bot-triage:oc_inherit_rt',
+      botId: 'bot-triage',
+      chatId: 'oc_inherit_rt',
+      runtimeMode: 'inherit',
+      router: { mode: 'inherit' },
+    })
+    expect(resolveEffectiveRouterConfig(tierBot, runtimeInheritGroup).tierRouting.enabled).toBe(true)
+
+    const runtimeOverrideGroup = LarkGroupConfigSchema.parse({
+      key: 'bot-triage:oc_override_rt',
+      botId: 'bot-triage',
+      chatId: 'oc_override_rt',
+      runtimeMode: 'override',
+      agentPreset: 'codex',
+      model: 'gpt-5.2-codex',
+      reasoningEffort: 'xhigh',
+      router: { mode: 'inherit' },
+    })
+    const effOverrideRt = resolveEffectiveRouterConfig(tierBot, runtimeOverrideGroup)
+    expect(effOverrideRt.enabled).toBe(true)
+    expect(effOverrideRt.scope).toBe('all_group')
+    expect(effOverrideRt.tierRouting.enabled).toBe(false)
+
+    // Explicit per-group router override can still opt into group-specific tier routing
+    const explicitGroupTier = LarkGroupConfigSchema.parse({
+      key: 'bot-triage:oc_explicit_tier',
+      botId: 'bot-triage',
+      chatId: 'oc_explicit_tier',
+      runtimeMode: 'override',
+      agentPreset: 'codex',
+      router: {
+        mode: 'override',
+        scope: 'all_group',
+        tierRouting: {
+          enabled: true,
+          presetKey: 'custom',
+          bypassTier: 'default',
+          tiers: {
+            lite: {
+              prompt: '',
+              targets: [{ id: 'lite-codex', agentPreset: 'codex', weight: 100, enabled: true }],
+            },
+            standard: {
+              prompt: '',
+              targets: [{ id: 'std-codex', agentPreset: 'codex', weight: 100, enabled: true }],
+            },
+            heavy: {
+              prompt: '',
+              targets: [{ id: 'heavy-codex', agentPreset: 'codex', weight: 100, enabled: true }],
+            },
+          },
+        },
+      },
+    })
+    expect(resolveEffectiveRouterConfig(tierBot, explicitGroupTier).tierRouting.enabled).toBe(true)
+  })
+
   it('enforces passive_only, active_thread_only, and all_group scope boundaries and excludes p2p', () => {
     const passiveCfg = {
       source: 'bot' as const,

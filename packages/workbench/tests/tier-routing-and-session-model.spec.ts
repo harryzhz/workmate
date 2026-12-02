@@ -106,6 +106,23 @@ describe('Tier routing core & weighted pool scheduling', () => {
 
     expect(shouldRunTriage(mentionDecision, eff, { hasActiveWorker: false })).toBe(true)
     expect(shouldRunTriage(mentionDecision, eff, { hasActiveWorker: true })).toBe(false)
+
+    // When a group pins its own primary runtime (runtimeMode='override') while keeping
+    // router.mode='inherit', inherited bot tierRouting must not hijack the group runtime.
+    const runtimePinnedGroup = LarkGroupConfigSchema.parse({
+      key: 'bot-tier:oc_pinned',
+      botId: 'bot-tier',
+      chatId: 'oc_pinned',
+      runtimeMode: 'override',
+      agentPreset: 'codex',
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'xhigh',
+      router: { mode: 'inherit' },
+    })
+    const effPinnedGroup = resolveEffectiveRouterConfig(bot, runtimePinnedGroup)
+    expect(effPinnedGroup.enabled).toBe(true)
+    expect(hasConfiguredTierRouting(effPinnedGroup)).toBe(false)
+    expect(shouldRunTriage(mentionDecision, effPinnedGroup, { hasActiveWorker: false })).toBe(false)
   })
 
   it('attaches tier schema & guide for new sessions and parses tier on handoff verdicts only', () => {

@@ -13,8 +13,6 @@ import {
 import { bridgeApi } from '../api.js'
 import {
   BINARY_SWITCH_MODES,
-  cloneRouterBypass,
-  DEFAULT_ROUTER_BYPASS,
   INTERMEDIATE_MESSAGE_MODES,
   LISTENER_MENTION_FILTERS,
   LISTENER_SCOPES,
@@ -33,8 +31,6 @@ import type {
   GroupCollabCandidate,
   GroupConfig,
   GroupListenerRule,
-  GroupRouterConfig,
-  GroupRouterMode,
   GroupView,
   ListenerTemplate,
   ModelGroup,
@@ -42,7 +38,6 @@ import type {
   RuntimeOption,
   TriageDefaultsPayload,
 } from '../types.js'
-import { AgentRuntimeFields } from './AgentRuntimeFields.js'
 import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
@@ -66,34 +61,9 @@ import {
   normalizeModelAndEffort,
   reactionOptionsWithInherit,
 } from './options.js'
+import { GroupRuntimeSection } from './GroupRuntimeSection.js'
 import { RuntimeProfilePanel } from './RuntimeProfileDialog.js'
 import { PromptGeneratorPanel } from './PromptGeneratorPanel.js'
-import {
-  formatTriageSummary,
-  resolveNativeModelLabel,
-  TriageConfigFields,
-} from './TriageConfigFields.js'
-
-const DEFAULT_GROUP_ROUTER: GroupRouterConfig = {
-  mode: 'inherit',
-  provider: '',
-  model: '',
-  scope: 'passive_only',
-  bypass: cloneRouterBypass(DEFAULT_ROUTER_BYPASS),
-  timeoutMs: 4000,
-  maxTriageImages: 5,
-  systemPrompt: '',
-  recentMessageCount: 6,
-  contextTtlMinutes: 30,
-  includeLastReply: true,
-  coalesceQueuedMessages: true,
-}
-
-const GROUP_ROUTER_MODES: ReadonlyArray<{ readonly value: GroupRouterMode; readonly label: string }> = [
-  { value: 'inherit', label: '跟随数字伙伴' },
-  { value: 'override', label: '独立配置' },
-  { value: 'off', label: '关闭' },
-]
 
 type Section = 'basic' | 'runtime' | 'conversation' | 'role' | 'listener' | 'experimental'
 
@@ -105,11 +75,6 @@ const SECTIONS: readonly ConfigSection<Section>[] = [
   { key: 'listener', label: '主动监听', icon: <IconEyeOutlineRegular size={16} /> },
   { key: 'experimental', label: '实验性', icon: <IconSparkleRegular size={16} /> },
 ]
-
-const RUNTIME_MODES = [
-  { value: 'inherit', label: '跟随数字伙伴' },
-  { value: 'override', label: '独立配置' },
-] as const
 
 const ROLE_MODES = [
   { value: 'inherit', label: '跟随数字伙伴' },
@@ -432,154 +397,26 @@ export function GroupConfigDialog({
       )}
 
       {section === 'runtime' && (
-        <>
-          <GroupTitle>主运行时</GroupTitle>
-          <SettingRow
-            title="运行时来源"
-            desc={runtimeMode === 'inherit' ? `当前继承：${inheritedSummary}` : undefined}
-          >
-            <SegmentedControl
-              id={`fb-runtime-mode-${draft.key}`}
-              label="运行时来源"
-              value={runtimeMode}
-              options={RUNTIME_MODES}
-              onChange={switchRuntimeMode}
-            />
-          </SettingRow>
-
-          {runtimeMode === 'override' && (
-            <AgentRuntimeFields
-              value={{
-                agentPreset: overridePreset,
-                runtimeProfileId: draft.runtimeProfileId ?? '',
-                model: draft.model,
-                reasoningEffort: draft.reasoningEffort,
-              }}
-              runtimes={runtimes}
-              models={models}
-              concurrency={runtimeConcurrency}
-              concurrencyDraft={concurrencyDraft}
-              onConcurrencyChange={setConcurrencyDraft}
-              profileRevision={profileRevision}
-              onProfilesChanged={onProfilesChanged}
-              onManageProfiles={(rt, pid) =>
-                setProfileView({ runtimeId: rt.id, ...(pid ? { initialProfileId: pid } : {}) })
-              }
-              onChange={({ agentPreset, runtimeProfileId, model, reasoningEffort }) => {
-                const nextProfileId = runtimeProfileId?.trim() ?? ''
-                if (
-                  agentPreset !== overridePreset ||
-                  nextProfileId !== (draft.runtimeProfileId?.trim() ?? '')
-                ) {
-                  setConcurrencyDraft(undefined)
-                }
-                patch({
-                  runtimeMode: 'override',
-                  agentPreset,
-                  runtimeProfileId: nextProfileId,
-                  model,
-                  reasoningEffort,
-                })
-              }}
-            />
-          )}
-
-          <GroupTitle>智能分流</GroupTitle>
-          {(() => {
-            const currentRouter: GroupRouterConfig = {
-              ...DEFAULT_GROUP_ROUTER,
-              ...(draft.router ?? {}),
-              bypass: cloneRouterBypass(draft.router?.bypass),
-            }
-            const botRouterModelLabel = bot?.router?.model
-              ? resolveNativeModelLabel(bot.router.provider, bot.router.model, models)
-              : ''
-            const emptyGroupModelLabel = botRouterModelLabel
-              ? `跟随数字伙伴（${botRouterModelLabel}）`
-              : '跟随数字伙伴 / 默认原生模型'
-            return (
-              <>
-                <SettingRow
-                  title="分流策略"
-                  desc={
-                    currentRouter.mode === 'inherit'
-                      ? `当前继承：${formatTriageSummary(bot?.router, models)}`
-                      : currentRouter.mode === 'off'
-                        ? '本群关闭智能分流，消息直接交由主运行时处理'
-                        : '用轻量模型前置判断本群消息意图，闲聊静默或轻回复，正式任务直通主运行时'
-                  }
-                >
-                  <SegmentedControl
-                    id={`fb-router-mode-${draft.key}`}
-                    label="分流策略"
-                    value={currentRouter.mode}
-                    options={GROUP_ROUTER_MODES}
-                    onChange={(nextMode) => {
-                      if (nextMode === 'override' && currentRouter.mode !== 'override') {
-                        const base = bot?.router
-                        patch({
-                          router: {
-                            mode: 'override',
-                            provider: currentRouter.provider || base?.provider || '',
-                            model: currentRouter.model || base?.model || '',
-                            scope: base?.scope ?? currentRouter.scope,
-                            bypass: cloneRouterBypass(base?.bypass ?? currentRouter.bypass),
-                            timeoutMs: base?.timeoutMs ?? currentRouter.timeoutMs,
-                            maxTriageImages:
-                              base?.maxTriageImages ?? currentRouter.maxTriageImages ?? 5,
-                            systemPrompt: currentRouter.systemPrompt || base?.systemPrompt || '',
-                            recentMessageCount:
-                              base?.recentMessageCount ?? currentRouter.recentMessageCount,
-                            contextTtlMinutes:
-                              base?.contextTtlMinutes ?? currentRouter.contextTtlMinutes,
-                            includeLastReply:
-                              base?.includeLastReply ?? currentRouter.includeLastReply,
-                            coalesceQueuedMessages:
-                              base?.coalesceQueuedMessages ?? currentRouter.coalesceQueuedMessages,
-                            ...(base?.tierRouting
-                              ? { tierRouting: base.tierRouting }
-                              : currentRouter.tierRouting
-                                ? { tierRouting: currentRouter.tierRouting }
-                                : {}),
-                          },
-                        })
-                        return
-                      }
-                      patch({ router: { ...currentRouter, mode: nextMode } })
-                    }}
-                  />
-                </SettingRow>
-                {currentRouter.mode === 'override' && (
-                  <TriageConfigFields
-                    value={currentRouter}
-                    runtimes={runtimes}
-                    models={models}
-                    triageDefaults={triageDefaults}
-                    emptyModelLabel={emptyGroupModelLabel}
-                    defaultAgentPreset={
-                      draft.runtimeMode === 'override' && draft.agentPreset
-                        ? draft.agentPreset
-                        : bot?.agentPreset
-                    }
-                    defaultProfileId={
-                      draft.runtimeMode === 'override'
-                        ? draft.runtimeProfileId || undefined
-                        : bot?.runtimeProfileId
-                    }
-                    defaultModel={
-                      draft.runtimeMode === 'override' && draft.model
-                        ? draft.model
-                        : bot?.model
-                    }
-                    onChange={(next) =>
-                      patch({ router: { ...currentRouter, mode: 'override', ...next } })
-                    }
-                  />
-                )}
-              </>
-            )
-          })()}
-        </>
+        <GroupRuntimeSection
+          draft={draft}
+          bot={bot}
+          runtimeMode={runtimeMode}
+          overridePreset={overridePreset}
+          inheritedSummary={inheritedSummary}
+          runtimes={runtimes}
+          models={models}
+          triageDefaults={triageDefaults}
+          runtimeConcurrency={runtimeConcurrency}
+          concurrencyDraft={concurrencyDraft}
+          onConcurrencyChange={setConcurrencyDraft}
+          profileRevision={profileRevision}
+          onProfilesChanged={onProfilesChanged}
+          onManageProfiles={(rt, pid) =>
+            setProfileView({ runtimeId: rt.id, ...(pid ? { initialProfileId: pid } : {}) })
+          }
+          onSwitchRuntimeMode={switchRuntimeMode}
+          patch={patch}
+        />
       )}
 
       {section === 'conversation' && bot && (
