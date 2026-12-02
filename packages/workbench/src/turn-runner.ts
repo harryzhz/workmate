@@ -250,6 +250,8 @@ export interface TurnReplyTrackerOptions {
    * progress/stage updates are never duplicated in Feishu).
    */
   readonly skipFirstIntermediates?: number
+  /** Optional observer notified when a mid-turn dispatch callback rejects. */
+  readonly onDispatchError?: (kind: TurnDispatchedReplyKind, err: unknown) => void
 }
 
 function extractToolCallIdFromEvent(event: SessionEvent): string {
@@ -287,13 +289,16 @@ export class TurnFinalReplyTracker {
   private queue: Promise<void> = Promise.resolve()
   private readonly openToolCallIds = new Set<string>()
   private readonly preservedStandaloneTexts: string[] = []
+  private readonly failedStandaloneTexts: string[] = []
   private readonly onIntermediate?: (text: string) => void | Promise<void>
   private readonly onStandaloneReply?: (text: string) => void | Promise<void>
+  private readonly onDispatchError?: (kind: TurnDispatchedReplyKind, err: unknown) => void
   private readonly skipFirstIntermediates: number
 
   constructor(options: TurnReplyTrackerOptions = {}) {
     this.onIntermediate = options.onIntermediate
     this.onStandaloneReply = options.onStandaloneReply
+    this.onDispatchError = options.onDispatchError
     this.skipFirstIntermediates = Math.max(0, Math.floor(options.skipFirstIntermediates ?? 0))
   }
 
@@ -332,8 +337,15 @@ export class TurnFinalReplyTracker {
       .then(async () => {
         await cb(trimmed)
       })
-      .catch(() => {
-        // Isolate mid-turn delivery errors so the turn itself continues cleanly.
+      .catch((err) => {
+        // Isolate mid-turn delivery errors so the turn itself continues cleanly,
+        // while preserving failed standalone replies for terminal fallback delivery.
+        if (kind === 'standalone') {
+          this.sentCount = Math.max(0, this.sentCount - 1)
+          this.sentStandaloneCount = Math.max(0, this.sentStandaloneCount - 1)
+          this.failedStandaloneTexts.push(trimmed)
+        }
+        this.onDispatchError?.(kind, err)
       })
   }
 
@@ -407,13 +419,17 @@ export class TurnFinalReplyTracker {
   }
 
   result(): string {
-    if (this.preservedStandaloneTexts.length === 0) {
+    const retained =
+      this.failedStandaloneTexts.length === 0
+        ? this.preservedStandaloneTexts
+        : [...this.preservedStandaloneTexts, ...this.failedStandaloneTexts]
+    if (retained.length === 0) {
       return this.pendingFinalText
     }
     if (this.pendingFinalText && !isSilentReplySentinel(this.pendingFinalText)) {
-      return [...this.preservedStandaloneTexts, this.pendingFinalText].join('\n\n')
+      return [...retained, this.pendingFinalText].join('\n\n')
     }
-    return this.preservedStandaloneTexts.join('\n\n')
+    return retained.join('\n\n')
   }
 }
 
@@ -459,10 +475,13 @@ export interface RunTurnOptions {
   readonly onEventSeq?: (seq: number) => void
   /**
    * Invoked when a built-in async wait timer (`schedule`) completes inside the
-   * same turn or a recovered silence CLI call turns out rejected, clearing any
-   * stale turn-level silence lock so later substantive replies are not swallowed.
+   * same turn, a recovered silence CLI call turns out rejected, or a mid-turn
+   * steered user message arrives, clearing any stale turn-level silence lock so
+   * later substantive replies are not swallowed.
    */
-  readonly onSilenceInvalidated?: (cause: 'schedule_wakeup' | 'silence_rejected') => void
+  readonly onSilenceInvalidated?: (
+    cause: 'schedule_wakeup' | 'silence_rejected' | 'mid_turn_steer',
+  ) => void
   readonly signal?: AbortSignal
   /**
    * Optional per-turn cancellation signal (e.g. inbound message recalled).
@@ -689,27 +708,35 @@ export function runTurnAndCollectReply(
             return
           }
           if (targetTurn === undefined) return
-          if (event.type === 'user/message' && !targetTurnConfirmed) {
-            const eventMsgId = (event.data as { id?: string }).id
-            if (eventMsgId && expectedUserMessageId) {
-              if (eventMsgId === expectedUserMessageId) {
-                targetTurnConfirmed = true
-                if (seq !== undefined) options.onEventSeq?.(seq)
-                notifyTurnBound(targetTurn)
+          if (event.type === 'user/message') {
+            if (!targetTurnConfirmed) {
+              const eventMsgId = (event.data as { id?: string }).id
+              if (eventMsgId && expectedUserMessageId) {
+                if (eventMsgId === expectedUserMessageId) {
+                  targetTurnConfirmed = true
+                  if (seq !== undefined) options.onEventSeq?.(seq)
+                  notifyTurnBound(targetTurn)
+                  return
+                }
+                // Turn belongs to another caller (e.g. Web UI or scheduled run); release and wait for ours.
+                releaseSessionTurn(sessionId, targetTurn)
+                targetTurn = undefined
+                lastStepEndAtMs = undefined
+                lastAssistantMessageAtMs = undefined
+                tracker = createTracker()
+                silenceTracker = new TurnSilenceTracker()
                 return
               }
-              // Turn belongs to another caller (e.g. Web UI or scheduled run); release and wait for ours.
-              releaseSessionTurn(sessionId, targetTurn)
-              targetTurn = undefined
-              lastStepEndAtMs = undefined
-              lastAssistantMessageAtMs = undefined
-              tracker = createTracker()
-              silenceTracker = new TurnSilenceTracker()
+              targetTurnConfirmed = true
+              if (seq !== undefined) options.onEventSeq?.(seq)
+              notifyTurnBound(targetTurn)
               return
             }
-            targetTurnConfirmed = true
             if (seq !== undefined) options.onEventSeq?.(seq)
-            notifyTurnBound(targetTurn)
+            if (silenceTracker.invalidate()) {
+              options.onSilenceInvalidated?.('mid_turn_steer')
+            }
+            options.onActivity?.(Date.now())
             return
           }
           if (
@@ -1089,29 +1116,39 @@ export function reattachTurnAndCollectReply(
         return
       }
 
-      if (event.type === 'user/message' && !targetTurnConfirmed) {
-        const eventMsgId = (event.data as { id?: string }).id
-        const matchesUserId = Boolean(
-          options.expectedUserMessageId && eventMsgId === options.expectedUserMessageId,
-        )
-        const matchesFeishuId = Boolean(
-          options.expectedFeishuMessageId &&
-            extractUserMessageText(event).includes(options.expectedFeishuMessageId),
-        )
-        const hasExplicitFilter = Boolean(
-          options.expectedUserMessageId || options.expectedFeishuMessageId,
-        )
-        if (!hasExplicitFilter || matchesUserId || matchesFeishuId) {
-          targetTurnConfirmed = true
-          if (seq !== undefined) options.onEventSeq?.(seq)
-          notifyTurnBound(targetTurn)
+      if (event.type === 'user/message') {
+        if (!targetTurnConfirmed) {
+          const eventMsgId = (event.data as { id?: string }).id
+          const matchesUserId = Boolean(
+            options.expectedUserMessageId && eventMsgId === options.expectedUserMessageId,
+          )
+          const matchesFeishuId = Boolean(
+            options.expectedFeishuMessageId &&
+              extractUserMessageText(event).includes(options.expectedFeishuMessageId),
+          )
+          const hasExplicitFilter = Boolean(
+            options.expectedUserMessageId || options.expectedFeishuMessageId,
+          )
+          if (!hasExplicitFilter || matchesUserId || matchesFeishuId) {
+            targetTurnConfirmed = true
+            if (seq !== undefined) options.onEventSeq?.(seq)
+            notifyTurnBound(targetTurn)
+            return
+          }
+          // Belongs to another turn; release and continue waiting.
+          releaseSessionTurn(sessionId, targetTurn)
+          targetTurn = undefined
+          tracker = createTracker()
+          silenceTracker = new TurnSilenceTracker()
           return
         }
-        // Belongs to another turn; release and continue waiting.
-        releaseSessionTurn(sessionId, targetTurn)
-        targetTurn = undefined
-        tracker = createTracker()
-        silenceTracker = new TurnSilenceTracker()
+        if (seq !== undefined) options.onEventSeq?.(seq)
+        if (silenceTracker.invalidate()) {
+          options.onSilenceInvalidated?.('mid_turn_steer')
+        }
+        if (!fromSnapshot) {
+          options.onActivity?.(Date.now())
+        }
         return
       }
 

@@ -1305,6 +1305,8 @@ export class ScheduleNotifier {
 
     const deliveryMode: LarkScheduleDeliveryMode =
       explicit?.deliveryMode ?? (entry.kind === 'after' || entry.kind === 'at' ? 'thread' : 'chat')
+    let deliveredCount = 0
+    let lastError: unknown
     for (const target of targets) {
       const replyToMessageId =
         deliveryMode === 'thread' &&
@@ -1325,12 +1327,17 @@ export class ScheduleNotifier {
           sessionId: session.id,
         })
         turn.sentMidTurnCount += 1
+        deliveredCount += 1
       } catch (err) {
+        lastError = err
         const msg = err instanceof Error ? err.message : String(err)
         this.host.ctx.logger.warn(
           `[workmate] intermediate schedule step notify failed (${entry.title}): ${msg}`,
         )
       }
+    }
+    if (kind === 'standalone' && deliveredCount === 0 && lastError) {
+      throw lastError
     }
   }
 

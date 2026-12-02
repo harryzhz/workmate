@@ -362,6 +362,24 @@ export class TurnSilenceTracker {
     return this._silenceReason
   }
 
+  /**
+   * Clears any recorded silence intent inside this turn (e.g. when a mid-turn
+   * steered user message arrives after an earlier `workmate silence` call).
+   */
+  invalidate(): boolean {
+    const hadSilence =
+      this._silencedByTool ||
+      this._silenceReason !== undefined ||
+      this.confirmedSilenceCount > 0 ||
+      this.pendingSilenceCalls.size > 0
+    if (!hadSilence) return false
+    this.confirmedSilenceCount = 0
+    this.pendingSilenceCalls.clear()
+    this._silencedByTool = false
+    this._silenceReason = undefined
+    return true
+  }
+
   observeToolCall(
     event: SessionEvent,
     options: { readonly detectSilenceCli?: boolean } = {},

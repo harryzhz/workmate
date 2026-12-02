@@ -259,6 +259,7 @@ export class TurnReplyDelivery {
     readonly transport: LarkBotTransport
     readonly latestItem: QueuedWorkerTurnItem
     readonly decision: AgentDecision
+    readonly sessionId?: string
     readonly session?: Session
     readonly executingTurnCtx: ExecutingTurnContext
     readonly isSuppressed: () => boolean
@@ -269,40 +270,69 @@ export class TurnReplyDelivery {
       transport,
       latestItem,
       decision,
+      sessionId,
       session,
       executingTurnCtx,
       isSuppressed,
       onRoutePromoted,
     } = input
+    const targetSessionId = sessionId ?? latestItem.activeTurn.sessionId ?? (session?.id as string | undefined)
     return async (stepText: string) => {
       if (isSuppressed()) return
-      const intermediate = await this.deliverIntermediateReply(
-        bot,
-        transport,
-        latestItem.msg,
-        decision,
-        stepText,
-        session,
-      )
+      let intermediate: Awaited<ReturnType<TurnReplyDelivery['deliverIntermediateReply']>>
+      try {
+        intermediate = await this.deliverIntermediateReply(
+          bot,
+          transport,
+          latestItem.msg,
+          decision,
+          stepText,
+          session,
+        )
+      } catch (err) {
+        this.host.ctx.logger.warn(
+          `[workmate][trace=${latestItem.traceId}][bot=${bot.id}][msg=${latestItem.msg.messageId}] mid-turn reply delivery failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+        throw err
+      }
       if (!intermediate.sent) return
       const sentAtMs = Date.now()
       latestItem.activeTurn.intermediateSentCount += 1
       latestItem.activeTurn.lastActivityAtMs = sentAtMs
       latestItem.activeTurn.lastPersistedActivityAtMs = sentAtMs
+      const routePatch: {
+        routeKey?: string
+        threadId?: string
+        rootId?: string
+        replyToMessageId?: string
+        replyInThread?: boolean
+      } = {}
       if (intermediate.routeKey !== decision.routeKey) {
         latestItem.activeTurn.routeKey = intermediate.routeKey
         executingTurnCtx.routeKey = intermediate.routeKey
+        routePatch.routeKey = intermediate.routeKey
         onRoutePromoted(intermediate.routeKey)
       }
       if (intermediate.threadId) {
         executingTurnCtx.threadId = intermediate.threadId
         executingTurnCtx.replyInThread = true
+        routePatch.threadId = intermediate.threadId
+        routePatch.replyInThread = true
       }
       if (intermediate.rootId) {
         executingTurnCtx.rootId = intermediate.rootId
+        routePatch.rootId = intermediate.rootId
         if (executingTurnCtx.replyInThread) {
           executingTurnCtx.replyToMessageId = intermediate.rootId
+          routePatch.replyToMessageId = intermediate.rootId
         }
+      }
+      if (targetSessionId && Object.keys(routePatch).length > 0) {
+        this.registry.updateExecutingTurnRouting(
+          targetSessionId,
+          executingTurnCtx.executionId,
+          routePatch,
+        )
       }
       this.registry.persistActiveTurn(latestItem.activeTurn)
       this.host.store.markBindingReplied(intermediate.routeKey)

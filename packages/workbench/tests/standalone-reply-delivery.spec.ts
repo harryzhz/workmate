@@ -12,6 +12,7 @@ import {
   markBridgeHotReloadSwap,
   resetGlobalHotReloadHandoffForTest,
 } from '../src/index.js'
+import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
 
 const tempDirs: string[] = []
 
@@ -549,6 +550,7 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
       larkAppId: 'cli_demo_1',
       larkAppSecret: 'sec_demo',
       defaultWorkingDir: dir,
+      groupAccessMode: 'all_joined',
       agentPreset: 'agy',
       useInteractiveCard: false,
       sendIntermediateMessages: false,
@@ -597,5 +599,213 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
 
     await mgr.stop()
     store.close()
+  })
+
+  it('retains a failed mid-turn standalone reply for terminal fallback delivery instead of dropping it silently', async () => {
+    const dir = makeTempDir('wm-standalone-retry-fallback-')
+    const fixture = createHostFixture()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'bot-demo',
+      name: 'DemoBot',
+      enabled: true,
+      larkAppId: 'cli_demo_1',
+      larkAppSecret: 'sec_demo',
+      defaultWorkingDir: dir,
+      groupAccessMode: 'all_joined',
+      agentPreset: 'agy',
+      useInteractiveCard: false,
+      sendIntermediateMessages: false,
+      cotEnabled: false,
+    })
+
+    const { transport, sentReplies } = makeMockTransport()
+    let failOnce = true
+    const baseSendReply = transport.sendReply
+    transport.sendReply = vi.fn(async (opts) => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('transient Feishu timeout')
+      }
+      return await baseSendReply(opts)
+    })
+
+    const mgr = new LarkBridgeManager(
+      fixture.makeCtx(),
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3980',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+    mgr.connections.transports.set('bot-demo', { config: store.getBot('bot-demo')!, transport })
+
+    const p = mgr.inbound.handleInbound('bot-demo', transport, makeMsg({ messageId: 'om_retry_1' }))
+    await waitUntil(() => fixture.turns.length === 1)
+    const turn = fixture.turns[0]!
+
+    turn.emitToolCommentary('启动后台任务', 'call_bg_retry', 'schedule')
+    turn.emitStandaloneReply('这是重要阶段汇报，绝不能因单次超时蒸发')
+    await waitUntil(() => (transport.sendReply as ReturnType<typeof vi.fn>).mock.calls.length === 1)
+    turn.emitToolResult('call_bg_retry', 'completed')
+    // Turn finishes without emitting any new final text: terminal settlement MUST retry the failed standalone reply.
+    turn.complete()
+    await p
+
+    expect(sentReplies).toHaveLength(1)
+    expect(sentReplies[0]!.text).toBe('这是重要阶段汇报，绝不能因单次超时蒸发')
+
+    await mgr.stop()
+    store.close()
+  })
+
+  it('invalidates prior workmate silence in inspectPersistedTurnCompletion when a mid-turn steered user/message follows', async () => {
+    const sessionId = 'session-steer-silence-recovery'
+    const events: SessionEvent[] = [
+      { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent,
+      {
+        type: 'user/message',
+        data: {
+          id: 'u-initial-1',
+          content: [{ type: 'text', text: '<lark_context message_id="om_in_steer_rec" />\n旁白' }],
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'tool/call',
+        data: {
+          turn: 1,
+          callId: 'call_sil_1',
+          name: 'run_command',
+          arguments: JSON.stringify({ CommandLine: 'workmate silence --reason "旁白无需回复"' }),
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'tool/result',
+        data: {
+          turn: 1,
+          message: {
+            toolCallId: 'call_sil_1',
+            isError: false,
+            content: [{ type: 'text', text: '{"silenced":true,"reason":"旁白无需回复"}' }],
+          },
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'user/message',
+        data: {
+          id: 'u-steered-2',
+          content: [{ type: 'text', text: '改吧' }],
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: '已按追问完成改动' }] },
+        },
+      } as unknown as SessionEvent,
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } as unknown as SessionEvent,
+    ]
+    const mockCtx = {
+      sessions: {
+        get: (id: string) =>
+          id === sessionId ? ({ snapshotEvents: () => events } as unknown as Session) : undefined,
+      },
+      get: () => undefined,
+    } as unknown as Context
+
+    const inspection = await inspectPersistedTurnCompletion(mockCtx, sessionId, 'om_in_steer_rec', {
+      targetTurn: 1,
+      userMessageId: 'u-initial-1',
+    })
+    expect(inspection.state).toBe('completed')
+    if (inspection.state === 'completed') {
+      expect(inspection.silencedByTool).toBe(false)
+      expect(inspection.replyText).toBe('已按追问完成改动')
+    }
+  })
+
+  it('records an error event instead of false replied when recovered turn redelivery fails to send', async () => {
+    const dir = makeTempDir('wm-recovered-send-fail-')
+    const fixture = createHostFixture()
+    const storeV1 = new LarkBridgeStore(dir)
+    storeV1.upsertBot({
+      id: 'bot-demo',
+      name: 'DemoBot',
+      enabled: true,
+      larkAppId: 'cli_demo_1',
+      larkAppSecret: 'sec_demo',
+      defaultWorkingDir: dir,
+      groupAccessMode: 'all_joined',
+      agentPreset: 'agy',
+      useInteractiveCard: false,
+      sendIntermediateMessages: false,
+      cotEnabled: false,
+    })
+
+    const tV1 = makeMockTransport()
+    const mgrV1 = new LarkBridgeManager(
+      fixture.makeCtx(),
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3980',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV1,
+    )
+    mgrV1.connections.transports.set('bot-demo', {
+      config: storeV1.getBot('bot-demo')!,
+      transport: tV1.transport,
+    })
+
+    const p1 = mgrV1.inbound.handleInbound('bot-demo', tV1.transport, makeMsg({ messageId: 'om_rec_err_1' }))
+    await waitUntil(() => fixture.turns.length === 1)
+    const turn = fixture.turns[0]!
+
+    markBridgeHotReloadSwap(dir, 'swap-rec-err')
+    await mgrV1.stop()
+    await p1.catch(() => {})
+    storeV1.close()
+
+    turn.complete('热更期间生成的最终回复')
+
+    const storeV2 = new LarkBridgeStore(dir)
+    const tV2 = makeMockTransport()
+    tV2.transport.sendReply = vi.fn(async () => {
+      throw new Error('Feishu API 500 internal error')
+    })
+    const mgrV2 = new LarkBridgeManager(
+      fixture.makeCtx(),
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3980',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV2,
+    )
+    mgrV2.connections.transports.set('bot-demo', {
+      config: storeV2.getBot('bot-demo')!,
+      transport: tV2.transport,
+    })
+
+    await mgrV2.inbound.recoverStalePendingTurns()
+    await mgrV2.inbound.waitForRecoveries()
+
+    const events = storeV2.listEvents(20)
+    expect(events.some((e) => e.kind === 'error' && e.summary.includes('Feishu API 500 internal error'))).toBe(true)
+    expect(events.some((e) => e.kind === 'reply' && e.summary.includes('补发'))).toBe(false)
+
+    await mgrV2.stop()
+    storeV2.close()
   })
 })
