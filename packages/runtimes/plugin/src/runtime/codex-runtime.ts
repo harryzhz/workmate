@@ -24,6 +24,7 @@ import type {
 import {
   contextWindowFor,
   expandRuntimeCwd,
+  resolveRuntimeSkillDirs,
   type ExternalRuntimeSpec,
 } from './config.js'
 import { toRuntimeSummary, type ExternalRuntimeDefinition } from './definition.js'
@@ -222,6 +223,7 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
     fallbackModels: spec.fallbackModels,
     getProfileCapabilities: () => resolveProfileCapabilities(spec),
     resolveProfileDefaults: (profile) => resolveProfileDefaults(spec, profile),
+    resolveSkillDirs: (profiles, opts) => resolveRuntimeSkillDirs(spec, profiles, opts),
     async probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]> {
       const plan = resolveRuntimeLaunchPlan(spec, profile)
       const models = await CodexRuntimeClient.probeModels({

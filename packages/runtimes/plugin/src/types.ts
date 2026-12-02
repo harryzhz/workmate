@@ -173,6 +173,11 @@ export interface ExternalRuntimeConfig {
   readonly sandbox: CodexSandboxMode
   /** Static launch profiles declared in `cordis.patch.yml`. */
   readonly profiles?: readonly ExternalRuntimeProfileConfig[]
+  /**
+   * Extra agent-specific global skills root directories (e.g. `['~/.claude/skills']`)
+   * for runtimes that do not read the standard `~/.agents/skills` path.
+   */
+  readonly skillDirs?: readonly string[]
 }
 
 /** User-supplied runtime entry: fields left out inherit the built-in runtime with the same id. */

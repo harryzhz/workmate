@@ -1,4 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -252,6 +262,176 @@ describe('Desktop Connection RPC handler & cross-platform CLI support', () => {
     expect(readFileSync(globalBin, 'utf8')).toContain(defaultEndpoint)
     expect(readFileSync(globalBin, 'utf8')).not.toContain(e2eEndpoint)
     expect(readFileSync(globalSkill, 'utf8')).toBe('# skill v1\n')
+  })
+
+  it('syncs workmate skill into extra agent-specific skill directories (e.g. ClaudeCode) safely and idempotently', () => {
+    const fakeHome = makeTempDir()
+    const pkgDir = makeTempDir()
+    mkdirSync(join(pkgDir, 'dist'), { recursive: true })
+    mkdirSync(join(pkgDir, 'skills', 'workmate'), { recursive: true })
+    writeFileSync(join(pkgDir, 'dist', 'workmate.mjs'), '#!/usr/bin/env node\n', 'utf8')
+    writeFileSync(join(pkgDir, 'skills', 'workmate', 'SKILL.md'), '# skill v1\n', 'utf8')
+
+    const defaultDataDir = join(fakeHome, '.workmate', 'workmate')
+    const defaultEndpoint = join(defaultDataDir, 'cli-endpoint.json')
+    const e2eDataDir = join(fakeHome, '.workmate-e2e', 'workmate')
+    const e2eEndpoint = join(e2eDataDir, 'cli-endpoint.json')
+
+    const agentsHome = join(fakeHome, '.agents')
+    const canonicalDir = join(agentsHome, 'skills', 'workmate')
+    const claudeSkillsRoot = join(fakeHome, '.claude', 'skills')
+    const customExistingRoot = join(fakeHome, '.custom-dir', 'skills')
+    const brokenLinkRoot = join(fakeHome, '.broken-link', 'skills')
+    const blockedFileRoot = join(fakeHome, '.blocked-file', 'skills')
+    const aliasSkillsRoot = join(fakeHome, '.alias-agents-skills')
+
+    // Pre-seed: existing real directory with extra user file, dangling symlink, regular file collision, and root symlink alias.
+    mkdirSync(join(customExistingRoot, 'workmate'), { recursive: true })
+    writeFileSync(join(customExistingRoot, 'workmate', 'SKILL.md'), '# outdated\n', 'utf8')
+    writeFileSync(join(customExistingRoot, 'workmate', 'notes.md'), 'keep me\n', 'utf8')
+
+    mkdirSync(brokenLinkRoot, { recursive: true })
+    symlinkSync(join(fakeHome, 'nonexistent-target'), join(brokenLinkRoot, 'workmate'))
+
+    mkdirSync(blockedFileRoot, { recursive: true })
+    writeFileSync(join(blockedFileRoot, 'workmate'), 'regular-file\n', 'utf8')
+
+    mkdirSync(join(agentsHome, 'skills'), { recursive: true })
+    symlinkSync(join(agentsHome, 'skills'), aliasSkillsRoot)
+
+    const warnings: string[] = []
+    const extraSkillDirs = [
+      '~/.claude/skills',
+      customExistingRoot,
+      brokenLinkRoot,
+      blockedFileRoot,
+      aliasSkillsRoot,
+      join(agentsHome, 'skills'),
+    ]
+
+    installLocalCliAndSkill(defaultDataDir, defaultEndpoint, {
+      baseDir: join(pkgDir, 'dist'),
+      homeDir: fakeHome,
+      agentsHome,
+      extraSkillDirs,
+      logger: { warn: (m) => warnings.push(m) },
+    })
+
+    // 1. Canonical skill is written and ClaudeCode path links directly to it.
+    const claudeSkillDir = join(claudeSkillsRoot, 'workmate')
+    expect(readFileSync(join(canonicalDir, 'SKILL.md'), 'utf8')).toBe('# skill v1\n')
+    expect(lstatSync(claudeSkillDir).isSymbolicLink()).toBe(true)
+    expect(realpathSync(claudeSkillDir)).toBe(realpathSync(canonicalDir))
+    expect(readFileSync(join(claudeSkillDir, 'SKILL.md'), 'utf8')).toBe('# skill v1\n')
+
+    // 2. Existing physical skill dir is updated in place without deleting sibling user files.
+    expect(lstatSync(join(customExistingRoot, 'workmate')).isDirectory()).toBe(true)
+    expect(lstatSync(join(customExistingRoot, 'workmate')).isSymbolicLink()).toBe(false)
+    expect(readFileSync(join(customExistingRoot, 'workmate', 'SKILL.md'), 'utf8')).toBe('# skill v1\n')
+    expect(readFileSync(join(customExistingRoot, 'workmate', 'notes.md'), 'utf8')).toBe('keep me\n')
+
+    // 3. Dangling symlink is repaired to point at canonical skill dir.
+    expect(lstatSync(join(brokenLinkRoot, 'workmate')).isSymbolicLink()).toBe(true)
+    expect(realpathSync(join(brokenLinkRoot, 'workmate'))).toBe(realpathSync(canonicalDir))
+
+    // 4. Non-directory regular file is left untouched with a warning.
+    expect(readFileSync(join(blockedFileRoot, 'workmate'), 'utf8')).toBe('regular-file\n')
+    expect(warnings.some((w) => w.includes('not a directory or symlink'))).toBe(true)
+
+    // 5. Updating bundled SKILL.md refreshes both symlinked and in-place copies cleanly.
+    writeFileSync(join(pkgDir, 'skills', 'workmate', 'SKILL.md'), '# skill v2\n', 'utf8')
+    installLocalCliAndSkill(defaultDataDir, defaultEndpoint, {
+      baseDir: join(pkgDir, 'dist'),
+      homeDir: fakeHome,
+      agentsHome,
+      extraSkillDirs,
+    })
+    expect(lstatSync(claudeSkillDir).isSymbolicLink()).toBe(true)
+    expect(readFileSync(join(claudeSkillDir, 'SKILL.md'), 'utf8')).toBe('# skill v2\n')
+    expect(readFileSync(join(customExistingRoot, 'workmate', 'SKILL.md'), 'utf8')).toBe('# skill v2\n')
+
+    // 6. Isolated secondary WORKMATE_HOME never overwrites canonical or extra global skill paths.
+    writeFileSync(join(pkgDir, 'skills', 'workmate', 'SKILL.md'), '# skill e2e-override\n', 'utf8')
+    installLocalCliAndSkill(e2eDataDir, e2eEndpoint, {
+      baseDir: join(pkgDir, 'dist'),
+      homeDir: fakeHome,
+      agentsHome,
+      extraSkillDirs,
+    })
+    expect(readFileSync(join(claudeSkillDir, 'SKILL.md'), 'utf8')).toBe('# skill v2\n')
+    expect(readFileSync(join(customExistingRoot, 'workmate', 'SKILL.md'), 'utf8')).toBe('# skill v2\n')
+  })
+
+  it('aggregates declared external runtime skillDirs dynamically through RuntimeCatalog', async () => {
+    const fakeCtx = {
+      get: (key: string) => {
+        if (key === 'externalRuntimes') {
+          return {
+            list: () => [
+              {
+                id: 'claude-code',
+                displayName: 'ClaudeCode',
+                description: 'Claude Code ACP',
+                providerId: 'claude-code-cli',
+                defaultModel: 'default',
+                skillDirs: ['/Users/demo/.claude/skills'],
+              },
+              {
+                id: 'codex',
+                displayName: 'Codex',
+                description: 'Codex',
+                providerId: 'codex-cli',
+                defaultModel: 'gpt-6.1-sol',
+              },
+            ],
+            get: () => undefined,
+            listSkillDirs: () => ['/Users/demo/.claude/skills', '/Users/demo/.claude-work/skills'],
+          }
+        }
+        return undefined
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    const catalog = new RuntimeCatalog(fakeCtx)
+    expect(catalog.listSkillDirs()).toEqual([
+      '/Users/demo/.claude/skills',
+      '/Users/demo/.claude-work/skills',
+    ])
+    const runtimes = await catalog.list()
+    expect(runtimes.find((r) => r.id === 'claude-code')?.skillDirs).toEqual([
+      '/Users/demo/.claude/skills',
+    ])
+    expect(runtimes.find((r) => r.id === 'codex')?.skillDirs).toBeUndefined()
+
+    // Fallback path when externalRuntimes only exposes `list()` without `listSkillDirs()`.
+    const fallbackCtx = {
+      get: (key: string) =>
+        key === 'externalRuntimes'
+          ? {
+              list: () => [
+                {
+                  id: 'custom-agent',
+                  displayName: 'Custom',
+                  description: '',
+                  providerId: 'custom-cli',
+                  defaultModel: 'default',
+                  skillDirs: ['/Users/demo/.custom/skills'],
+                },
+              ],
+              get: () => undefined,
+            }
+          : undefined,
+      logger: { warn: () => {} },
+    } as unknown as Context
+    expect(new RuntimeCatalog(fallbackCtx).listSkillDirs()).toEqual(['/Users/demo/.custom/skills'])
+  })
+
+  it('resolves dataDir precedence across explicit flag, WORKMATE_ENDPOINT_FILE, and WORKMATE_HOME/DSH_HOME', () => {
+    const fakeHome = makeTempDir()
+    const defaultDataDir = join(fakeHome, '.workmate', 'workmate')
+    const e2eDataDir = join(fakeHome, '.workmate-e2e', 'workmate')
+    const e2eEndpoint = join(e2eDataDir, 'cli-endpoint.json')
 
     // 3. resolveDataDir follows precedence: explicit flag > WORKMATE_ENDPOINT_FILE > WORKMATE_HOME/DSH_HOME.
     const prevWmEndpoint = process.env.WORKMATE_ENDPOINT_FILE

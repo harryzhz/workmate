@@ -65,6 +65,11 @@ export class ExternalRuntimeRegistry {
   private presetSyncHandler?: ProfilePresetSyncHandler
   private catalogTtlMs = 5 * 60_000
   private onWarn?: (message: string) => void
+  private readonly processEnv: NodeJS.ProcessEnv
+
+  constructor(options: { readonly processEnv?: NodeJS.ProcessEnv } = {}) {
+    this.processEnv = options.processEnv ?? process.env
+  }
 
   attachProfileStore(
     store: RuntimeProfileStore,
@@ -214,18 +219,58 @@ export class ExternalRuntimeRegistry {
     return [...this.exposedPresets.values()]
   }
 
+  private resolveSkillDirsForDefinition(
+    runtime: ExternalRuntimeDefinition,
+    options?: { readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  ): readonly string[] {
+    const baseId = runtime.parentRuntimeId ?? runtime.id
+    const baseDef = this.runtimes.get(baseId) ?? runtime
+    if (typeof baseDef.resolveSkillDirs === 'function') {
+      const profiles = runtime.boundProfile
+        ? [runtime.boundProfile]
+        : this.profileStore?.list(baseId) ?? []
+      return baseDef.resolveSkillDirs(profiles, {
+        env: options?.env ?? this.processEnv,
+        ...(options?.homeDir ? { homeDir: options.homeDir } : {}),
+      })
+    }
+    return runtime.skillDirs ?? []
+  }
+
+  private summarizeRuntime(runtime: ExternalRuntimeDefinition): ExternalRuntimeSummary {
+    const skillDirs = this.resolveSkillDirsForDefinition(runtime)
+    return toRuntimeSummary({
+      ...runtime,
+      ...(skillDirs.length > 0 ? { skillDirs } : {}),
+    })
+  }
+
   get(id: string): ExternalRuntimeSummary | undefined {
     const runtime = this.runtimes.get(id) ?? this.exposedPresets.get(id)
-    return runtime ? toRuntimeSummary(runtime) : undefined
+    return runtime ? this.summarizeRuntime(runtime) : undefined
   }
 
   list(): ExternalRuntimeSummary[] {
-    return [...this.runtimes.values()].map(toRuntimeSummary)
+    return [...this.runtimes.values()].map((runtime) => this.summarizeRuntime(runtime))
+  }
+
+  listSkillDirs(options?: {
+    readonly homeDir?: string
+    readonly env?: NodeJS.ProcessEnv
+  }): readonly string[] {
+    const dirs = new Set<string>()
+    for (const runtime of this.runtimes.values()) {
+      for (const dir of this.resolveSkillDirsForDefinition(runtime, options)) {
+        const clean = dir.trim()
+        if (clean) dirs.add(clean)
+      }
+    }
+    return [...dirs]
   }
 
   listExposedPresets(): ExposedProfilePresetSummary[] {
     return [...this.exposedPresets.values()].map((def) => ({
-      ...toRuntimeSummary(def),
+      ...this.summarizeRuntime(def),
       parentRuntimeId: def.parentRuntimeId!,
       profileId: def.profileId!,
     }))
@@ -423,7 +468,9 @@ export function createExternalRuntimeRegistry(
     ...(options.enableDiscovery !== undefined ? { enableDiscovery: options.enableDiscovery } : {}),
     ...(options.processEnv ? { processEnv: options.processEnv } : {}),
   })
-  const registry = new ExternalRuntimeRegistry()
+  const registry = new ExternalRuntimeRegistry({
+    ...(options.processEnv ? { processEnv: options.processEnv } : {}),
+  })
   for (const spec of specs) {
     if (!spec.enabled) continue
     const profileIds = store.list(spec.id).map((p) => p.id)

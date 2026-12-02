@@ -2,13 +2,17 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export interface CliAuthEndpoint {
@@ -223,10 +227,17 @@ export interface InstallLocalCliOptions {
   readonly homeDir?: string
   readonly agentsHome?: string
   /**
-   * Mirror CLI wrapper into `~/.local/bin` and Agent skill into `$AGENTS_HOME/skills/workmate`.
-   * Defaults to `isDefaultDshHomeDataDir(dataDir, homeDir)` so secondary isolated `WORKMATE_HOME`
-   * instances (e.g. E2E/staging) still install `<dataDir>/bin/workmate` without overwriting
-   * host-global `~/.local/bin/workmate` or `~/.agents/skills/workmate`.
+   * Additional agent-specific global skills root directories (e.g. `~/.claude/skills`
+   * or `$CLAUDE_CONFIG_DIR/skills`) declared by external runtimes that do not discover
+   * skills from `$AGENTS_HOME/skills`. Synced as directory symlinks (falling back to
+   * atomic file copy when symlinks are unavailable) only when global sync is enabled.
+   */
+  readonly extraSkillDirs?: readonly string[]
+  /**
+   * Mirror CLI wrapper into `~/.local/bin` and Agent skill into `$AGENTS_HOME/skills/workmate`
+   * (plus any declared `extraSkillDirs`). Defaults to `isDefaultDshHomeDataDir(dataDir, homeDir)`
+   * so secondary isolated `WORKMATE_HOME` instances (e.g. E2E/staging) still install
+   * `<dataDir>/bin/workmate` without overwriting host-global CLI/skill paths.
    */
   readonly syncGlobalPaths?: boolean
 }
@@ -308,6 +319,98 @@ function writeWrapperFile(
   }
 }
 
+function expandSkillRootPath(rawPath: string, homeDir: string): string {
+  const trimmed = rawPath.trim()
+  if (!trimmed) return ''
+  if (trimmed === '~') return homeDir
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homeDir, trimmed.slice(2))
+  }
+  return resolve(trimmed)
+}
+
+function safeRealpath(targetPath: string): string | undefined {
+  try {
+    return realpathSync(targetPath)
+  } catch {
+    // Non-existent path or dangling symlink.
+    return undefined
+  }
+}
+
+function tryLinkOrWriteSkill(options: {
+  readonly skillRoot: string
+  readonly destDir: string
+  readonly destSkill: string
+  readonly canonicalDir: string
+  readonly skillBody: string
+  readonly platform: NodeJS.Platform
+  readonly logger?: { info?: (msg: string) => void; warn?: (msg: string) => void }
+}): void {
+  const { skillRoot, destDir, destSkill, canonicalDir, skillBody, platform, logger } = options
+  mkdirSync(skillRoot, { recursive: true })
+  const rawRel = platform === 'win32' ? canonicalDir : relative(skillRoot, canonicalDir)
+  const linkTarget = rawRel || canonicalDir
+  const symlinkType = platform === 'win32' ? 'junction' : 'dir'
+  try {
+    symlinkSync(linkTarget, destDir, symlinkType)
+    logger?.info?.(`[workmate] linked skill -> ${destDir} -> ${linkTarget}`)
+  } catch (err) {
+    // Fall back to atomic copy when OS policy or filesystem disallows symlinks/junctions.
+    atomicWrite(destSkill, skillBody)
+    logger?.info?.(
+      `[workmate] synced skill -> ${destSkill} (symlink fallback: ${
+        err instanceof Error ? err.message : String(err)
+      })`,
+    )
+  }
+}
+
+function syncExtraSkillRoot(options: {
+  readonly skillRoot: string
+  readonly canonicalDir: string
+  readonly canonicalRealDir: string
+  readonly skillBody: string
+  readonly platform: NodeJS.Platform
+  readonly logger?: { info?: (msg: string) => void; warn?: (msg: string) => void }
+}): void {
+  const { skillRoot, canonicalDir, canonicalRealDir, skillBody, platform, logger } = options
+  const destDir = join(skillRoot, 'workmate')
+  const destSkill = join(destDir, 'SKILL.md')
+
+  let stat: ReturnType<typeof lstatSync> | undefined
+  try {
+    stat = lstatSync(destDir)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+  }
+
+  if (!stat) {
+    tryLinkOrWriteSkill({ skillRoot, destDir, destSkill, canonicalDir, skillBody, platform, logger })
+    return
+  }
+
+  if (stat.isSymbolicLink()) {
+    if (safeRealpath(destDir) === canonicalRealDir) return
+    unlinkSync(destDir)
+    tryLinkOrWriteSkill({ skillRoot, destDir, destSkill, canonicalDir, skillBody, platform, logger })
+    return
+  }
+
+  if (stat.isDirectory()) {
+    if (safeRealpath(destDir) === canonicalRealDir) return
+    if (!existsSync(destSkill) || readFileSync(destSkill, 'utf8') !== skillBody) {
+      atomicWrite(destSkill, skillBody)
+      logger?.info?.(`[workmate] synced skill -> ${destSkill}`)
+    }
+    return
+  }
+
+  logger?.warn?.(
+    `[workmate] skipped syncing skill to ${destDir}: path exists and is not a directory or symlink`,
+  )
+}
+
 export function installLocalCliAndSkill(
   dataDir: string,
   endpointFile: string,
@@ -322,6 +425,7 @@ export function installLocalCliAndSkill(
     ('syncGlobalPaths' in loggerOrOptions ||
       'homeDir' in loggerOrOptions ||
       'agentsHome' in loggerOrOptions ||
+      'extraSkillDirs' in loggerOrOptions ||
       'baseDir' in loggerOrOptions ||
       'logger' in loggerOrOptions)
   const opts: InstallLocalCliOptions = isOptionsBag
@@ -365,10 +469,40 @@ export function installLocalCliAndSkill(
       const skillBody = readFileSync(skillSource, 'utf8')
       const agentsHome =
         opts.agentsHome?.trim() || process.env.AGENTS_HOME?.trim() || join(homeDir, '.agents')
-      const destSkill = join(agentsHome, 'skills', 'workmate', 'SKILL.md')
+      const canonicalSkillsRoot = join(agentsHome, 'skills')
+      const canonicalDir = join(canonicalSkillsRoot, 'workmate')
+      const destSkill = join(canonicalDir, 'SKILL.md')
       if (!existsSync(destSkill) || readFileSync(destSkill, 'utf8') !== skillBody) {
         atomicWrite(destSkill, skillBody)
         opts.logger?.info?.(`[workmate] synced skill -> ${destSkill}`)
+      }
+
+      const canonicalRealDir = safeRealpath(canonicalDir) ?? resolve(canonicalDir)
+      const seenRoots = new Set<string>([
+        safeRealpath(canonicalSkillsRoot) ?? resolve(canonicalSkillsRoot),
+      ])
+      for (const rawRoot of opts.extraSkillDirs ?? []) {
+        const skillRoot = expandSkillRootPath(rawRoot, homeDir)
+        if (!skillRoot) continue
+        const rootKey = safeRealpath(skillRoot) ?? skillRoot
+        if (seenRoots.has(rootKey)) continue
+        seenRoots.add(rootKey)
+        try {
+          syncExtraSkillRoot({
+            skillRoot,
+            canonicalDir,
+            canonicalRealDir,
+            skillBody,
+            platform: process.platform,
+            logger: opts.logger,
+          })
+        } catch (err) {
+          opts.logger?.warn?.(
+            `[workmate] failed to sync workmate skill to ${skillRoot}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          )
+        }
       }
     } catch (err) {
       opts.logger?.warn?.(

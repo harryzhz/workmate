@@ -27,7 +27,7 @@ flowchart LR
 | `packages/ui` | DSH Client 插件：基于 `@deepseek-ai/dsh-client-ui-primitives` 原生组件构建的概览、智能体、群聊、自动化（定时任务 + 提醒事项）与会话管理界面及悬浮配置窗 |
 | `packages/cli` | 统一对外 CLI（`workmate`）：服务生命周期管理（`start/stop/restart/status/logs/open`）、旧版数据迁移与切换（`migrate/cutover`）、全量控制台管理命令（`bot`/`group`/`auth`/`runtime`/`session`/`template`/`prompt`/`ops` 及完整 `memory`/`schedule`/`reminder` 子命令）与全部数字伙伴协作/运维命令 |
 | 根包 `@harryzhz/workmate` | `package.json` + `cordis.patch.yml` + `scripts/prepare-root.mjs`，面向 DSH Desktop / Web「添加插件」发布的零侵入独立双端 Bundle（整合 Host + Client UI + `workmate` CLI + Skill，支持 GitHub 仓库直装 / Release `.tgz` / 本地目录安装） |
-| `skills/workmate` | 配套 `workmate` Agent 技能（`SKILL.md`），自动同步至 `~/.agents/skills/workmate/` |
+| `skills/workmate` | 配套 `workmate` Agent 技能（`SKILL.md`），自动同步至 `~/.agents/skills/workmate/` 并按已启用外部运行时声明的 `skillDirs` 同步至专属目录（如 Claude Code 的 `~/.claude/skills/workmate` / `$CLAUDE_CONFIG_DIR/skills/workmate`） |
 
 ## 2. 防腐层与能力驱动约定
 

@@ -77,6 +77,9 @@ const RuntimeConfig: z<ExternalRuntimeOverride> = z.object({
     .union(['read-only', 'workspace-write', 'danger-full-access'] as const)
     .description('仅 codex-app-server'),
   profiles: z.array(ProfileConfig).description('静态声明的运行时启动配置档案'),
+  skillDirs: z
+    .array(z.string())
+    .description('额外 Agent 专属全局 Skill 根目录（不读取 ~/.agents/skills 的运行时，如 ~/.claude/skills）'),
 }) as z<ExternalRuntimeOverride>
 
 export const Config: z<Partial<ExternalAgentsConfig>, ExternalAgentsConfig> = z.object({
@@ -309,8 +312,10 @@ export {
 export {
   BUILTIN_RUNTIMES,
   resolveRuntimeCommand,
+  resolveRuntimeSkillDirs,
   resolveRuntimeSpecs,
   type ExternalRuntimeSpec,
+  type RuntimeSkillLocation,
 } from './runtime/config.js'
 export {
   RuntimeProfileStore,

@@ -1,9 +1,14 @@
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Config } from '../src/index.js'
-import { buildRuntimeEnv, resolveRuntimeCommand, resolveRuntimeSpecs } from '../src/runtime/config.js'
+import {
+  buildRuntimeEnv,
+  resolveRuntimeCommand,
+  resolveRuntimeSkillDirs,
+  resolveRuntimeSpecs,
+} from '../src/runtime/config.js'
 import { createExternalRuntimeRegistry } from '../src/runtime/registry.js'
 import { effectivePresetOfSession } from '../src/runtime/session-runtime-state.js'
 
@@ -119,7 +124,7 @@ describe('Config schema + registry', () => {
   })
 
   it('lists plain summaries with declarative capability metadata and without driver factories', () => {
-    const registry = createExternalRuntimeRegistry([])
+    const registry = createExternalRuntimeRegistry([], { processEnv: {} })
     const summaries = registry.list()
     expect(summaries.map((s) => [s.id, s.displayName, s.defaultReasoningEffort])).toEqual([
       ['codex', 'Codex', 'xhigh'],
@@ -135,8 +140,65 @@ describe('Config schema + registry', () => {
       defaultModel: 'default',
       cliCommandAliases: ['claude', 'claude-code', 'claude-agent-acp'],
       ambientSessionEnvKeys: ['CLAUDE_SESSION_ID'],
+      skillDirs: [join(homedir(), '.claude', 'skills')],
     })
+    expect(registry.get('codex')?.skillDirs).toBeUndefined()
+    expect(registry.get('agy')?.skillDirs).toBeUndefined()
+    expect(registry.get('trae')?.skillDirs).toBeUndefined()
     expect(registry.get('standard')).toBeUndefined()
+  })
+
+  it('resolves extra skillDirs for ClaudeCode (default, CLAUDE_CONFIG_DIR, profiles) and custom runtimes', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'wm-skill-dirs-'))
+    const dataDir = join(fakeHome, 'external-agents')
+
+    // 1. Default ClaudeCode skill location resolves to ~/.claude/skills when CLAUDE_CONFIG_DIR is unset.
+    const [claudeSpec] = resolveRuntimeSpecs([]).filter((s) => s.id === 'claude-code')
+    expect(resolveRuntimeSkillDirs(claudeSpec!, [], { homeDir: fakeHome, env: {} })).toEqual([
+      join(fakeHome, '.claude', 'skills'),
+    ])
+
+    // 2. Host CLAUDE_CONFIG_DIR overrides the base ClaudeCode skills root; profile env adds its own root.
+    const envClaudeDir = join(fakeHome, 'claude-global')
+    const profileClaudeDir = join(fakeHome, 'claude-work')
+    expect(
+      resolveRuntimeSkillDirs(
+        claudeSpec!,
+        [{ env: { CLAUDE_CONFIG_DIR: '~/claude-work' } }],
+        { homeDir: fakeHome, env: { CLAUDE_CONFIG_DIR: envClaudeDir } },
+      ),
+    ).toEqual([join(envClaudeDir, 'skills'), join(profileClaudeDir, 'skills')])
+
+    // 3. Registry aggregates built-in, dynamically upserted profiles, and custom runtime skillDirs,
+    //    while excluding disabled runtimes.
+    const config = Config({
+      runtimes: [
+        { id: 'claude-code', enabled: true },
+        { id: 'custom-acp', command: 'custom-acp', skillDirs: ['~/.custom-acp/skills'] },
+        { id: 'disabled-acp', command: 'disabled-acp', enabled: false, skillDirs: ['~/.disabled/skills'] },
+      ],
+    })
+    const registry = createExternalRuntimeRegistry(config.runtimes, {
+      dataDir,
+      enableDiscovery: false,
+      processEnv: {},
+    })
+    expect(registry.listSkillDirs({ homeDir: fakeHome })).toEqual([
+      join(fakeHome, '.claude', 'skills'),
+      join(fakeHome, '.custom-acp', 'skills'),
+    ])
+
+    await registry.upsertProfile({
+      id: 'work',
+      runtimeId: 'claude-code',
+      name: 'Work Claude',
+      env: { CLAUDE_CONFIG_DIR: '~/claude-work' },
+    })
+    expect(registry.listSkillDirs({ homeDir: fakeHome })).toEqual([
+      join(fakeHome, '.claude', 'skills'),
+      join(fakeHome, 'claude-work', 'skills'),
+      join(fakeHome, '.custom-acp', 'skills'),
+    ])
   })
 
   it('resolves effective session preset in reverse chronological order via session-runtime-state SSOT', () => {

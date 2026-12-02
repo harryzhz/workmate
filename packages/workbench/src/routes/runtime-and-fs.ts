@@ -60,6 +60,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
         runtimeId: body.runtimeId.trim(),
         name: body.name.trim(),
       })
+      manager.syncLocalCliAndSkill?.()
       return ok({ ok: true, profile }, 201)
     },
   },
@@ -82,6 +83,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
         runtimeId,
         name: resolvedName,
       })
+      manager.syncLocalCliAndSkill?.()
       return ok({ ok: true, profile })
     },
   },
