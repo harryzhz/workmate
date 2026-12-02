@@ -488,6 +488,11 @@ export class InboundPipeline {
         reply: async (text) => {
           await reply(text)
         },
+        react: async (emojiType) => {
+          if (!msg.messageId) return false
+          const reactionId = await transport.addReaction(msg.messageId, emojiType)
+          return Boolean(reactionId)
+        },
         sendDirectMessage: async (openId, text) => {
           await transport.sendProactiveMessage({
             receiveIdType: 'open_id',

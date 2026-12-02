@@ -135,6 +135,7 @@ export class TurnCotController {
   private pumping = false
   private disabled = false
   private settled = false
+  private closedRemote = false
   private finishRequested?: { readonly status: CotFinishStatus; readonly notice?: string }
   private finishPromise?: Promise<void>
   private pumpDonePromise?: Promise<void>
@@ -167,6 +168,11 @@ export class TurnCotController {
 
   get isSettled(): boolean {
     return this.settled
+  }
+
+  /** True only when a visible Feishu CoT bubble was created and confirmed closed remotely. */
+  get isRemotelyClosed(): boolean {
+    return this.closedRemote
   }
 
   push(event: TurnCotInputEvent): void {
@@ -555,6 +561,7 @@ export class TurnCotController {
           if (status !== 'done' && !appendRes.alreadyTerminal) {
             await this.opts.transport.completeCotMessage(this.cotId, this.cotMessageId, 'error')
           }
+          this.closedRemote = true
           this.opts.log?.(
             'info',
             `CoT bubble finished (${status}) for run ${this.opts.runId}: cotId=${this.cotId}`,
@@ -578,6 +585,7 @@ export class TurnCotController {
           this.cotMessageId,
           status === 'done' ? 'done' : 'error',
         )
+        this.closedRemote = true
         this.opts.log?.(
           'info',
           `CoT bubble explicitly completed (${status}) for run ${this.opts.runId}: cotId=${this.cotId}`,
@@ -664,8 +672,8 @@ export async function closeOrphanCotBubble(
     readonly reason: 'done' | 'error'
     readonly notice?: string
   },
-): Promise<void> {
-  if (!input.cotId || !input.messageId) return
+): Promise<boolean> {
+  if (!input.cotId || !input.messageId) return false
   if (input.notice) {
     try {
       const noticeEvents = buildCotReasoningMessageEvents(
@@ -673,14 +681,16 @@ export async function closeOrphanCotBubble(
         input.notice,
       )
       const res = await transport.appendCotEvents(input.cotId, input.messageId, noticeEvents)
-      if (res.alreadyTerminal) return
+      if (res.alreadyTerminal) return true
     } catch {
       // Proceed to explicit complete even if annotating fails.
     }
   }
   try {
     await transport.completeCotMessage(input.cotId, input.messageId, input.reason)
+    return true
   } catch {
     // Strictly cosmetic cleanup.
+    return false
   }
 }

@@ -105,7 +105,7 @@ export class TurnReplyDelivery {
     record: ActiveTurnRecord,
     status: CotFinishStatus,
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (record.cotController) {
       const controller = record.cotController
       await controller.finish(status, options)
@@ -116,12 +116,12 @@ export class TurnReplyDelivery {
           record.cotController = undefined
         }
       }
-      return
+      return Boolean(controller.isRemotelyClosed)
     }
     if (record.cotId && record.cotMessageId) {
       const cotId = record.cotId
       const messageId = record.cotMessageId
-      await closeOrphanCotBubble(record.transport, {
+      const closed = await closeOrphanCotBubble(record.transport, {
         cotId,
         messageId,
         reason: status === 'done' ? 'done' : 'error',
@@ -129,7 +129,9 @@ export class TurnReplyDelivery {
       })
       record.cotId = undefined
       record.cotMessageId = undefined
+      return closed
     }
+    return false
   }
 
   async pauseTurnCotForHandoff(
