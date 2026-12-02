@@ -215,7 +215,12 @@ export class AgentToolFacade {
     readonly sessionId?: string
     readonly unresolvedSessionId?: string
     readonly bound: boolean
-    readonly source?: 'session_binding' | 'schedule_session' | 'reminder_session' | 'default_bot'
+    readonly source?:
+      | 'session_binding'
+      | 'schedule_session'
+      | 'reminder_session'
+      | 'dreaming_session'
+      | 'default_bot'
     readonly botId?: string
     readonly botName?: string
     readonly larkAppId?: string
@@ -363,6 +368,39 @@ export class AgentToolFacade {
           ...(chatName ? { chatName } : {}),
           ...(workingDir ? { workingDir } : {}),
           scheduleContext: schedCtx,
+          bots,
+          groups,
+        }
+      }
+
+      const activeDreamingBotId = this.host.getReminders?.().getActiveDreamingBotId?.(sid)
+      const managedDreamSession = !activeDreamingBotId
+        ? this.host.store.getManagedSession?.(sid)
+        : undefined
+      const dreamingBotId =
+        activeDreamingBotId ??
+        (managedDreamSession?.trigger === 'dreaming' ? managedDreamSession.botId : undefined)
+      if (dreamingBotId) {
+        const bot = this.host.store.getBot(dreamingBotId)
+        const botStatus = bots.find((b) => b.botId === dreamingBotId)
+        const liveSession = (
+          this.host.ctx.sessions as unknown as { get?: (id: SessionId) => Agent['session'] | undefined }
+        )?.get?.(brandString<SessionId>(sid))
+        const workingDir = this.resolveContextWorkingDir(
+          dreamingBotId,
+          undefined,
+          liveSession?.header.cwd,
+        )
+        return {
+          sessionId: sid,
+          bound: true,
+          source: 'dreaming_session',
+          botId: dreamingBotId,
+          botName: bot?.name ?? dreamingBotId,
+          ...(bot?.larkAppId ? { larkAppId: bot.larkAppId } : {}),
+          ...(botStatus?.botOpenId ? { botOpenId: botStatus.botOpenId } : {}),
+          ...(workingDir ? { workingDir } : {}),
+          routeKey: `dream:${dreamingBotId}`,
           bots,
           groups,
         }

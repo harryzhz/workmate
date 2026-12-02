@@ -12,6 +12,7 @@ import { LarkBridgeManager } from '../src/bridge-manager.js'
 import { EXTERNAL_SESSION_ID_HEADER } from '../src/cli-support.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
 import { MemoryService } from '../src/memory-service.js'
+import { ProactiveReminderService } from '../src/reminder-service.js'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { LarkBridgeStore } from '../src/store.js'
 
@@ -521,6 +522,260 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
       ).rejects.toThrow(/拒绝在 Agent 会话内直接变更桥接排空状态/)
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+  })
+
+  it('resolves isolated Dreaming stage sessions (including ext:<id>) for reminder update/create and memory CLI calls while blocking cross-bot edits', async () => {
+    const dir = makeTempDir('lark-dream-session-ctx-')
+    const store = new LarkBridgeStore(dir)
+    const memory = new MemoryService(dir, store)
+
+    try {
+      store.upsertBot({
+        id: 'bot-dream',
+        name: 'DreamBot',
+        enabled: true,
+        larkAppId: 'app_dream_demo',
+        larkAppSecret: 'sec_dream_demo',
+        defaultWorkingDir: dir,
+      })
+      store.upsertBot({
+        id: 'bot-other',
+        name: 'OtherBot',
+        enabled: true,
+        larkAppId: 'app_other_demo',
+        larkAppSecret: 'sec_other_demo',
+        defaultWorkingDir: dir,
+      })
+      store.upsertGroup({
+        botId: 'bot-dream',
+        chatId: 'chat_dream_demo',
+        name: 'Dream Group',
+        enabled: true,
+        workingDir: dir,
+      })
+      store.upsertGroup({
+        botId: 'bot-other',
+        chatId: 'chat_other_demo',
+        name: 'Other Group',
+        enabled: true,
+      workingDir: dir,
+      })
+
+      const externalToSession = new Map<string, string>([
+        ['ext-dream-stage3-uuid', 'session-dream-stage3'],
+      ])
+      const fakeCtx = {
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+        sessions: { get: vi.fn(() => undefined) },
+        get: (key: string) =>
+          key === 'externalRuntimes'
+            ? {
+                listRuntimes: () => [],
+                resolveSessionIdByExternalId: (extId: string) => externalToSession.get(extId),
+              }
+            : undefined,
+      } as unknown as Context
+      const runtimes = new RuntimeCatalog(fakeCtx)
+
+      const reminders = new ProactiveReminderService({
+        ctx: fakeCtx,
+        store,
+        workspaces: {} as never,
+        isDisposed: () => false,
+        sendOriginCard: vi.fn(async () => ({ messageId: 'msg_card_demo' })),
+        patchOriginCard: vi.fn(async () => undefined),
+        deliverReminderOutput: vi.fn(async () => undefined),
+      })
+
+      const ownExisting = await reminders.create({
+        botId: 'bot-dream',
+        chatId: 'chat_dream_demo',
+        title: 'Check Release v0.1.56',
+        prompt: 'Old prompt',
+        reason: 'Old reason',
+        mentions: [{ openId: 'user_demo_owner', name: 'Owner' }],
+        afterSeconds: 3600,
+      })
+      const otherExisting = await reminders.create({
+        botId: 'bot-other',
+        chatId: 'chat_other_demo',
+        title: 'Other Bot Reminder',
+        prompt: 'Other prompt',
+        mentions: [{ openId: 'user_demo_other', name: 'Other' }],
+        afterSeconds: 3600,
+      })
+
+      const tracker = reminders.beginDreamingReminderTracker('session-dream-main', {
+        botId: 'bot-dream',
+        maxPerRun: 5,
+      })
+      tracker.bindSessionId('session-dream-stage3')
+
+      const facade = new AgentToolFacade({
+        ctx: fakeCtx,
+        store,
+        connections: {
+          listBotStatuses: () => [
+            {
+              botId: 'bot-dream',
+              name: 'DreamBot',
+              larkAppId: 'app_dream_demo',
+              enabled: true,
+              connected: true,
+              activeBindings: 0,
+            },
+            {
+              botId: 'bot-other',
+              name: 'OtherBot',
+              larkAppId: 'app_other_demo',
+              enabled: true,
+              connected: true,
+              activeBindings: 0,
+            },
+          ],
+          transportFor: () => ({}) as never,
+        } as never,
+        sessions: {} as never,
+        inbound: { listActiveTurns: () => [] } as never,
+        getSchedules: () => ({}) as never,
+        getReminders: () => reminders,
+        sessionWebUrl: (sid: string) => `http://127.0.0.1:3880/#session=${sid}`,
+        resolveExternalSessionId: (extId: string) => runtimes.resolveSessionIdByExternalId(extId),
+      })
+
+      // 1. resolveAgentContext resolves isolated Dreaming Stage 3 session via ext:<id>
+      const dreamCtx = facade.resolveAgentContext('ext:ext-dream-stage3-uuid')
+      expect(dreamCtx).toMatchObject({
+        bound: true,
+        source: 'dreaming_session',
+        sessionId: 'session-dream-stage3',
+        botId: 'bot-dream',
+        routeKey: 'dream:bot-dream',
+        workingDir: dir,
+      })
+      expect(dreamCtx.chatId).toBeUndefined()
+
+      const mockManager = {
+        store,
+        memory,
+        reminders,
+        resolveCliSessionId: (sid?: string) => facade.canonicalizeSessionId(sid),
+        resolveCliSessionIdentity: (sid?: string, ext?: string) =>
+          facade.resolveCliSessionIdentity(sid, ext),
+        resolveAgentContext: (sid?: string, ext?: string) => facade.resolveAgentContext(sid, ext),
+        assertCliReminderScope: (
+          id: string,
+          opts?: Parameters<AgentToolFacade['assertCliReminderScope']>[1],
+        ) => facade.assertCliReminderScope(id, opts),
+      } as never
+
+      // 2. Same-bot reminder update in Dreaming Stage 3 succeeds and records in Dreaming tracker
+      const updateOwnRes = await dispatchLarkApiRequest(fakeCtx, mockManager, {
+        method: 'PUT',
+        path: `/reminders/${ownExisting.id}`,
+        sessionId: 'ext:ext-dream-stage3-uuid',
+        externalSessionId: 'ext-dream-stage3-uuid',
+        body: {
+          sessionId: 'ext:ext-dream-stage3-uuid',
+          reason: 'Release v0.1.56 published',
+          prompt: 'Verify runningVersion >= 0.1.56 via workmate plugin status',
+        },
+        principalKind: 'cli',
+        isCliAuthenticated: true,
+      })
+      expect(updateOwnRes.status).toBe(200)
+      expect(store.getReminder(ownExisting.id)).toMatchObject({
+        reason: 'Release v0.1.56 published',
+        prompt: 'Verify runningVersion >= 0.1.56 via workmate plugin status',
+      })
+      expect(tracker.updatedCount()).toBe(1)
+      expect(tracker.updatedItems().map((r) => r.id)).toEqual([ownExisting.id])
+
+      // 3. Cross-bot reminder update from Dreaming session fails closed with 403
+      const updateOtherRes = await dispatchLarkApiRequest(fakeCtx, mockManager, {
+        method: 'PUT',
+        path: `/reminders/${otherExisting.id}`,
+        sessionId: 'ext:ext-dream-stage3-uuid',
+        externalSessionId: 'ext-dream-stage3-uuid',
+        body: {
+          sessionId: 'ext:ext-dream-stage3-uuid',
+          prompt: 'Tamper other bot reminder',
+        },
+        principalKind: 'cli',
+        isCliAuthenticated: true,
+      })
+      expect(updateOtherRes.status).toBe(403)
+      expect(updateOtherRes.payload).toMatchObject({
+        ok: false,
+        code: 'cross_scope_reminder_forbidden',
+      })
+
+      // 4. Reminder create in Dreaming Stage 3 inherits botId from Dreaming session and blocks cross-bot creation
+      const createOwnRes = await dispatchLarkApiRequest(fakeCtx, mockManager, {
+        method: 'POST',
+        path: '/reminders',
+        sessionId: 'ext:ext-dream-stage3-uuid',
+        externalSessionId: 'ext-dream-stage3-uuid',
+        body: {
+          sessionId: 'ext:ext-dream-stage3-uuid',
+          chatId: 'chat_dream_demo',
+          title: 'Daytime review',
+          prompt: 'Check status at 09:30',
+          mentions: [{ openId: 'user_demo_owner', name: 'Owner' }],
+          at: '2026-12-03 09:30',
+        },
+        principalKind: 'cli',
+        isCliAuthenticated: true,
+      })
+      expect(createOwnRes.status).toBe(201)
+      expect(tracker.createdCount()).toBe(1)
+
+      const createOtherRes = await dispatchLarkApiRequest(fakeCtx, mockManager, {
+        method: 'POST',
+        path: '/reminders',
+        sessionId: 'ext:ext-dream-stage3-uuid',
+        externalSessionId: 'ext-dream-stage3-uuid',
+        body: {
+          sessionId: 'ext:ext-dream-stage3-uuid',
+          botId: 'bot-other',
+          chatId: 'chat_other_demo',
+          title: 'Cross bot create',
+          prompt: 'Should fail',
+          mentions: [{ openId: 'user_demo_other', name: 'Other' }],
+          at: '2026-12-03 09:30',
+        },
+        principalKind: 'cli',
+        isCliAuthenticated: true,
+      })
+      expect(createOtherRes.status).toBe(403)
+
+      // 5. Memory write inside Dreaming stage without explicit --bot resolves botId from Dreaming session
+      const memRes = await dispatchLarkApiRequest(fakeCtx, mockManager, {
+        method: 'POST',
+        path: '/memory',
+        sessionId: 'ext:ext-dream-stage3-uuid',
+        externalSessionId: 'ext-dream-stage3-uuid',
+        body: {
+          sessionId: 'ext:ext-dream-stage3-uuid',
+          type: 'feedback',
+          title: 'Dreaming stage memory write',
+          content: 'Resolved botId automatically from active Dreaming session.',
+        },
+        principalKind: 'cli',
+        isCliAuthenticated: true,
+      })
+      expect(memRes.status).toBe(201)
+      expect(
+        (memRes.payload as { entry?: { botId?: string; sourceSessionId?: string } }).entry,
+      ).toMatchObject({
+        botId: 'bot-dream',
+        sourceSessionId: 'session-dream-stage3',
+      })
+
+      tracker.dispose()
+    } finally {
+      store.close()
     }
   })
 })

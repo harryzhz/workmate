@@ -265,6 +265,12 @@ export class ProactiveReminderService {
     }
   }
 
+  getActiveDreamingBotId(sessionId: string): string | undefined {
+    const clean = sessionId.trim()
+    if (!clean) return undefined
+    return this.dreamingTrackersBySession.get(clean)?.botId
+  }
+
   private clearStaggerTimers(): void {
     for (const timer of this.staggerTimers) {
       clearTimeout(timer)
@@ -1355,7 +1361,14 @@ export class ProactiveReminderService {
       }
     }
 
-    if (sid && !sessionOrigin && !input.botId?.trim()) {
+    const dreamingBotId = sid ? this.dreamingTrackersBySession.get(sid)?.botId : undefined
+    if (dreamingBotId && input.botId?.trim() && input.botId.trim() !== dreamingBotId) {
+      throw new Error(
+        `当前 Dreaming 会话归属智能体 "${dreamingBotId}"，禁止跨智能体创建归属 "${input.botId.trim()}" 的提醒事项`,
+      )
+    }
+
+    if (sid && !sessionOrigin && !dreamingBotId && !input.botId?.trim()) {
       throw new Error(
         `无法解析会话 "${sid}" 对应的飞书来源上下文，已拒绝回退到默认智能体以防止串路；请显式指定 --bot 与 --chat/--user`,
       )
@@ -1363,6 +1376,7 @@ export class ProactiveReminderService {
 
     const botId =
       input.botId?.trim() ||
+      dreamingBotId ||
       sessionOrigin?.botId ||
       this.host.store.listBots().find((b) => b.enabled)?.id ||
       this.host.store.listBots()[0]?.id
