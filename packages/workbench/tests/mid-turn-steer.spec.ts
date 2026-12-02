@@ -307,11 +307,13 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
       }),
     )
 
-    // Steered immediately into turn 1 (not queued as turn 2!)
+    // Steered immediately into turn 1 (not queued as turn 2!) with ONLY the plain user message (no XML/system_reminder bloat)
     expect(h.submittedPrompts).toHaveLength(1)
     expect(h.steeredPrompts).toHaveLength(1)
-    expect(h.steeredPrompts[0]).toContain('mid_turn_steer="true"')
-    expect(h.steeredPrompts[0]).toContain('顺便附带回归单测结果')
+    expect(h.steeredPrompts[0]).toBe('顺便附带回归单测结果')
+    expect(h.steeredPrompts[0]).not.toContain('<system_reminder>')
+    expect(h.steeredPrompts[0]).not.toContain('<lark_context')
+    expect(h.steeredPrompts[0]).not.toContain('<user_message>')
 
     // OnIt reaction on om_steer_1 was swapped to OK ack immediately, and no orphan pending turn remains for om_steer_1
     expect(addedReactions.some((r) => r.messageId === 'om_steer_1' && r.emoji === STEER_ACK_REACTION_EMOJI)).toBe(true)
@@ -395,7 +397,7 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
       }),
     )
     expect(h.steeredPrompts).toHaveLength(1)
-    expect(h.steeredPrompts[0]).toContain('开启自动补充后立刻注入')
+    expect(h.steeredPrompts[0]).toBe('开启自动补充后立刻注入')
     h.finishNextTurn('自动补充已完成')
     await p3
 
@@ -523,9 +525,61 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
       }),
     )
     expect(h.steeredPrompts).toHaveLength(1)
-    expect(h.steeredPrompts[0]).toContain('原生引擎补充')
+    expect(h.steeredPrompts[0]).toBe('原生引擎补充')
 
     h.finishNextTurn('原生引擎已完成')
+    await p1
+  })
+
+  it('includes an unseen quoted message cleanly as plain blockquote on mid-turn steer without XML wrappers', async () => {
+    const h = createSteerHarness()
+    const { transport } = makeFakeTransport()
+    transport.getMessageDetail = vi.fn().mockResolvedValue({
+      messageId: 'om_unseen_quote',
+      msgType: 'text',
+      senderName: 'Alex Chen',
+      senderType: 'user',
+      text: '深色模式底色用 #121212',
+      imageKeys: [],
+      resources: [],
+    })
+
+    h.store.upsertBot({
+      id: 'bot1',
+      name: 'Bot',
+      larkAppId: 'cli_test',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: h.dir,
+      groupAccessMode: 'all_joined',
+      useInteractiveCard: false,
+      cotEnabled: false,
+    })
+    const handleInbound = h.manager.inbound.handleInbound.bind(h.manager.inbound)
+
+    const t1Start = h.waitForNextTurnStart()
+    const p1 = handleInbound('bot1', transport, makeGroupMsg({ messageId: 'om_q_steer_root' }))
+    await t1Start
+
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_q_steer_child',
+        rootId: 'om_q_steer_root',
+        parentId: 'om_unseen_quote',
+        threadId: 'omt_q_steer',
+        mentions: [],
+        text: '/steer 黑、暖白两种背景都看下',
+      }),
+    )
+
+    expect(h.steeredPrompts).toHaveLength(1)
+    expect(h.steeredPrompts[0]).toBe('> Alex Chen: 深色模式底色用 #121212\n\n黑、暖白两种背景都看下')
+    expect(h.steeredPrompts[0]).not.toContain('<system_reminder>')
+    expect(h.steeredPrompts[0]).not.toContain('<lark_context')
+    expect(h.steeredPrompts[0]).not.toContain('<user_message>')
+
+    h.finishNextTurn('已补充两种背景')
     await p1
   })
 

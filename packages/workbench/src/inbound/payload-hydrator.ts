@@ -375,6 +375,99 @@ export class InboundPayloadHydrator {
     }
   }
 
+  /**
+   * Builds a clean user-only payload for mid-turn steering without repeating
+   * `<system_reminder>`, `<lark_context>`, or `<user_message>` wrappers that
+   * are already active for the running turn.
+   */
+  async buildMidTurnSteerContent(
+    transport: LarkBotTransport,
+    item: QueuedWorkerTurnItem,
+    sessionId?: string,
+    session?: Session,
+  ): Promise<ContentBlock[]> {
+    const sessionInjectedIds = this.collectInjectedMessageIds(sessionId, session)
+    const quoteAlreadyInSession = Boolean(
+      item.msg.parentId && sessionInjectedIds.has(item.msg.parentId),
+    )
+    const unseenQuote = quoteAlreadyInSession ? undefined : item.prefetchedQuote
+
+    const admittedQuoteBlocks: ContentBlock[] = []
+    const admittedMessageBlocks: ContentBlock[] = []
+    const seenImageKeys = new Set<string>()
+    const admitTargets = async (
+      targets: readonly ImageRefTarget[],
+      dest: ContentBlock[],
+    ): Promise<void> => {
+      const remaining =
+        MAX_BATCH_IMAGES - (admittedQuoteBlocks.length + admittedMessageBlocks.length)
+      if (remaining <= 0) return
+      const pending: ImageRefTarget[] = []
+      for (const t of targets) {
+        if (pending.length >= remaining) break
+        const k = `${t.messageId}:${t.imageKey}`
+        if (seenImageKeys.has(k)) continue
+        seenImageKeys.add(k)
+        pending.push(t)
+      }
+      if (pending.length === 0) return
+      const admitted = await item.mediaCache.admitImages(this.host.ctx, transport, pending)
+      dest.push(...admitted.blocks)
+    }
+
+    if (unseenQuote && unseenQuote.imageKeys.length > 0 && !sessionInjectedIds.has(unseenQuote.messageId)) {
+      await admitTargets(
+        unseenQuote.imageKeys.map((imageKey) => ({
+          messageId: unseenQuote.messageId,
+          imageKey,
+        })),
+        admittedQuoteBlocks,
+      )
+    }
+    if (item.extraImageTargets && item.extraImageTargets.length > 0) {
+      await admitTargets(item.extraImageTargets, admittedMessageBlocks)
+    }
+    if (item.msg.imageKeys.length > 0) {
+      await admitTargets(
+        item.msg.imageKeys.map((imageKey) => ({
+          messageId: item.msg.messageId,
+          imageKey,
+        })),
+        admittedMessageBlocks,
+      )
+    }
+
+    const rawUserText = item.decision.userText.trim()
+    const rawQuoteText = unseenQuote?.text?.trim() ?? ''
+    const maxQuoteChars = 4000
+    const quoteBody =
+      rawQuoteText.length > maxQuoteChars
+        ? `${rawQuoteText.slice(0, maxQuoteChars)}…`
+        : rawQuoteText
+    const quotePrefix = quoteBody
+      ? unseenQuote?.senderName
+        ? `> ${unseenQuote.senderName}: ${quoteBody}`
+        : `> ${quoteBody}`
+      : ''
+
+    let text = rawUserText
+    if (quotePrefix) {
+      text =
+        rawUserText && rawUserText !== '[引用补充]'
+          ? `${quotePrefix}\n\n${rawUserText}`
+          : quotePrefix
+    }
+    const imageBlocks = [...admittedQuoteBlocks, ...admittedMessageBlocks]
+    if (imageBlocks.length > 0 && (text === '[图片消息]' || text === '[引用补充]')) {
+      text = ''
+    }
+    if (!text && imageBlocks.length === 0) {
+      text = rawUserText || '[空消息]'
+    }
+
+    return [...(text ? [{ type: 'text' as const, text }] : []), ...imageBlocks]
+  }
+
   async buildBatchPrompt(
     bot: LarkBotConfig,
     transport: LarkBotTransport,
@@ -384,7 +477,6 @@ export class InboundPayloadHydrator {
     resolvedChatName?: string,
     sessionId?: string,
     session?: Session,
-    options?: { readonly isMidTurnSteer?: boolean },
   ): Promise<ContentBlock[]> {
     const primary = items[items.length - 1]!
     const reminders: string[] = []
@@ -553,7 +645,6 @@ export class InboundPayloadHydrator {
         replyMode: effectiveDecision.replyMode,
         useCard: effectiveDecision.useCard,
         includeFullGuide: isNewSession,
-        ...(options?.isMidTurnSteer ? { isMidTurnSteer: true } : {}),
         ...(primaryQuoteAlreadyInSession ? { quoteAlreadyInSession: true } : {}),
         ...(primaryQuote
           ? {
