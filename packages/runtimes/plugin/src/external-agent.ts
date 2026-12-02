@@ -91,6 +91,15 @@ export class ExternalAgent implements Agent {
   private running: Promise<void> | null = null
   private activeAbort: AbortController | null = null
   private activeCancelCause: AgentCancelCause = { kind: 'user' }
+  private activeTurn: {
+    readonly turn: number
+    readonly driver: ExternalRuntimeDriver
+    readonly recorder: ExternalStepRecorder
+    readonly abort: AbortController
+    active: boolean
+    steerUnsupported: boolean
+    steerQueue: Promise<void>
+  } | null = null
   private driver: ExternalRuntimeDriver | null = null
   private driverRuntimeKey?: string
   private appliedSelectionKey?: string
@@ -165,10 +174,108 @@ export class ExternalAgent implements Agent {
 
   steer(message: UserMessage): void {
     this.send(message, 'next-step', true)
+    if (this.activeTurn?.active) {
+      this.scheduleInboxSteerDrain(this.activeTurn)
+    }
   }
 
   inject(message: UserMessage): void {
     this.send(message, 'next-step', false)
+  }
+
+  /**
+   * Attempts to deliver a supplemental user message directly into the currently running
+   * external turn without leaving an orphaned inbox entry if the turn has already settled
+   * or the driver does not support mid-turn steering.
+   */
+  async trySteerActiveTurn(message: UserMessage): Promise<'steered' | 'fallback'> {
+    const current = this.activeTurn
+    if (
+      !current ||
+      !current.active ||
+      current.steerUnsupported ||
+      current.abort.signal.aborted ||
+      typeof current.driver.steerTurn !== 'function'
+    ) {
+      return 'fallback'
+    }
+
+    const op = current.steerQueue.then(async (): Promise<'steered' | 'fallback'> => {
+      if (
+        !current.active ||
+        current.steerUnsupported ||
+        current.abort.signal.aborted ||
+        typeof current.driver.steerTurn !== 'function'
+      ) {
+        return 'fallback'
+      }
+      try {
+        const res = await current.driver.steerTurn([message], current.abort.signal)
+        if (res.status === 'unsupported') {
+          current.steerUnsupported = true
+          return 'fallback'
+        }
+        if (res.status !== 'steered') {
+          return 'fallback'
+        }
+        current.recorder.recordSteeredUserMessages([message])
+        return 'steered'
+      } catch (err) {
+        this.rootCtx.logger?.warn?.(
+          `[workmate-runtimes] session "${this.id}" mid-turn steer fallback: ${err instanceof Error ? err.message : String(err)}`,
+        )
+        return 'fallback'
+      }
+    })
+    current.steerQueue = op.then(
+      () => {},
+      () => {},
+    )
+    return await op
+  }
+
+  private scheduleInboxSteerDrain(
+    current: NonNullable<ExternalAgent['activeTurn']>,
+  ): void {
+    if (
+      !current.active ||
+      current.steerUnsupported ||
+      current.abort.signal.aborted ||
+      typeof current.driver.steerTurn !== 'function'
+    ) {
+      return
+    }
+    current.steerQueue = current.steerQueue.then(async () => {
+      while (
+        current.active &&
+        !current.steerUnsupported &&
+        !current.abort.signal.aborted &&
+        typeof current.driver.steerTurn === 'function'
+      ) {
+        const batch = [...this.inbox.nextStep]
+        if (batch.length === 0) break
+        try {
+          const res = await current.driver.steerTurn(batch, current.abort.signal)
+          if (res.status === 'unsupported') {
+            current.steerUnsupported = true
+            break
+          }
+          if (res.status !== 'steered') {
+            break
+          }
+          const claimed = this.inbox.claimMatchingNextStep(
+            new Set(batch.map((m) => m.id)),
+            current.turn,
+          )
+          current.recorder.recordSteeredUserMessages(claimed.length > 0 ? claimed : batch)
+        } catch (err) {
+          this.rootCtx.logger?.warn?.(
+            `[workmate-runtimes] session "${this.id}" inbox steer drain fallback: ${err instanceof Error ? err.message : String(err)}`,
+          )
+          break
+        }
+      }
+    })
   }
 
   cancel(cause: AgentCancelCause, opts?: CancelOptions): void {
@@ -308,22 +415,45 @@ export class ExternalAgent implements Agent {
         this.appliedSelectionKey = selectionKey
       }
 
-      const runResult = await driver.runTurn(
-        {
-          messages: claimed,
-          model: selection.model,
-          ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
-          modelChangedSinceStart,
-        },
-        (event) => {
-          if (event.type === 'title') {
-            this.maybeSetSessionTitle(event.title)
-            return
-          }
-          recorder.handleEvent(event)
-        },
-        abort.signal,
-      )
+      const activeTurn: NonNullable<ExternalAgent['activeTurn']> = {
+        turn,
+        driver,
+        recorder,
+        abort,
+        active: true,
+        steerUnsupported: false,
+        steerQueue: Promise.resolve(),
+      }
+      this.activeTurn = activeTurn
+      if (this.inbox.nextStep.length > 0) {
+        this.scheduleInboxSteerDrain(activeTurn)
+      }
+
+      let runResult: Awaited<ReturnType<ExternalRuntimeDriver['runTurn']>>
+      try {
+        runResult = await driver.runTurn(
+          {
+            messages: claimed,
+            model: selection.model,
+            ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+            modelChangedSinceStart,
+          },
+          (event) => {
+            if (event.type === 'title') {
+              this.maybeSetSessionTitle(event.title)
+              return
+            }
+            recorder.handleEvent(event)
+          },
+          abort.signal,
+        )
+      } finally {
+        activeTurn.active = false
+        if (this.activeTurn === activeTurn) {
+          this.activeTurn = null
+        }
+        await activeTurn.steerQueue.catch(() => {})
+      }
 
       const interrupted = abort.signal.aborted || runResult.status === 'interrupted'
       if (!interrupted && runResult.status === 'completed') {

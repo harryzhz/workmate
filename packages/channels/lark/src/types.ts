@@ -641,6 +641,7 @@ export function buildDefaultNewBotSettings(
   readonly newGroupGreetingMessage: string
   readonly mentionTriggerMode: 'mention_and_active_thread'
   readonly groupSessionMode: 'thread'
+  readonly autoSteerRunningTurn: boolean
   readonly idleCloseMinutes: number
   readonly groupReplyMode: typeof DEFAULT_BOT_GROUP_REPLY_MODE
   readonly p2pEnabled: boolean
@@ -667,6 +668,7 @@ export function buildDefaultNewBotSettings(
     newGroupGreetingMessage: '',
     mentionTriggerMode: 'mention_and_active_thread',
     groupSessionMode: 'thread',
+    autoSteerRunningTurn: false,
     idleCloseMinutes: 720,
     groupReplyMode: DEFAULT_BOT_GROUP_REPLY_MODE,
     p2pEnabled: true,
@@ -753,6 +755,7 @@ export const LarkBotConfigSchema = z.preprocess(
     groupReplyMode: GroupReplyModeSchema.default(DEFAULT_BOT_GROUP_REPLY_MODE),
     groupSessionMode: GroupSessionModeSchema.default('thread'),
     mentionTriggerMode: MentionTriggerModeSchema.default('mention_and_active_thread'),
+    autoSteerRunningTurn: z.boolean().default(false),
     groupAccessMode: z.enum(['configured_only', 'all_joined']).default(DEFAULT_BOT_GROUP_ACCESS_MODE),
     autoEnableNewGroup: z.boolean().default(true),
     newGroupGreetingEnabled: z.boolean().default(true),
@@ -874,6 +877,7 @@ export const LarkGroupConfigSchema = z.preprocess(
     mentionTriggerMode: z
       .enum(['inherit', 'mention_and_active_thread', 'mention_only'])
       .default('inherit'),
+    autoSteerRunningTurn: z.enum(['inherit', 'on', 'off']).default('inherit'),
     idleCloseMinutes: z.number().min(0).optional(),
 
     // Message & card overrides
@@ -1224,7 +1228,18 @@ export function buildNewGroupGreetingText(
 }
 
 export interface ParsedSlashCommand {
-  readonly name: 'new' | 'close' | 'cancel' | 'stop' | 'status' | 'model' | 'agent' | 'console' | 'cot' | 'help'
+  readonly name:
+    | 'new'
+    | 'close'
+    | 'cancel'
+    | 'stop'
+    | 'steer'
+    | 'status'
+    | 'model'
+    | 'agent'
+    | 'console'
+    | 'cot'
+    | 'help'
   readonly args: string
 }
 
@@ -1272,6 +1287,12 @@ export type RoutingDecision =
       readonly listenerName?: string
       readonly listenerDebounceMs?: number
       readonly peerCollab?: PeerCollabTurnMeta
+      /**
+       * Mid-turn steering intent when a session turn is already running:
+       * - `explicit`: user explicitly invoked `/steer <content>` (bypasses triage, falls back cleanly when idle)
+       * - `auto`: bot/group enabled `autoSteerRunningTurn` on an eligible session mode (P2P or group `thread`)
+       */
+      readonly steerMode?: 'explicit' | 'auto'
     }
 
 export interface RoutingRuntimeContext {
@@ -1302,6 +1323,7 @@ export interface LarkBotStatus {
 export {
   buildGroupKey,
   resolveEffectiveAgentRuntime,
+  resolveEffectiveAutoSteer,
   resolveEffectiveCardBot,
   resolveEffectiveCotConfig,
   resolveEffectiveGuestReadOnly,

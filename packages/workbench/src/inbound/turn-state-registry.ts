@@ -222,7 +222,7 @@ export interface ActiveTurnRecord {
   readonly replyMode: GroupReplyMode
   readonly trigger: string
   readonly listenerName?: string
-  readonly allowSilentEmptyReply: boolean
+  allowSilentEmptyReply: boolean
   readonly reactionId?: string
   readonly startedAtMs: number
   readonly transport: LarkBotTransport
@@ -503,6 +503,20 @@ export class TurnStateRegistry {
       }
     }
     return cleared
+  }
+
+  /**
+   * Ensures an in-flight session turn cannot silently drop its reply after a non-silent
+   * mid-turn steering supplement (e.g. explicit `/steer`) arrives.
+   */
+  markSessionTurnsNonSilent(sessionId: string): void {
+    const sid = sessionId.trim()
+    if (!sid) return
+    for (const turn of this.activeTurns.values()) {
+      if (turn.settled || turn.sessionId !== sid) continue
+      turn.allowSilentEmptyReply = false
+      clearTurnSilencedState(turn)
+    }
   }
 
   stagePendingHandoff(

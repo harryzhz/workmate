@@ -17,6 +17,8 @@ import type {
   CodexModelInfo,
   CodexRuntimeOptions,
   CodexStartOptions,
+  CodexSteerInput,
+  CodexSteerResult,
   CodexTokenUsage,
   CodexTransportFactoryOptions,
   CodexTurnHandlers,
@@ -30,8 +32,33 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const DEFAULT_APP_SERVER_ARGS: readonly string[] = ['app-server', '--stdio']
 const MAX_MODEL_LIST_PAGES = 20
 const CODEX_RESOURCE_NOT_FOUND_CODE = -32002
+const JSON_RPC_METHOD_NOT_FOUND_CODE = -32601
 const THREAD_NOT_FOUND_RE =
   /no rollout found|thread\s+\S*\s*not found|session\s+\S*\s*not found|unknown thread/i
+const METHOD_NOT_FOUND_RE = /method not found|unknown method|unrecognized method/i
+
+function buildCodexInputBlocks(input: CodexSteerInput): Record<string, unknown>[] {
+  const inputBlocks: Record<string, unknown>[] = []
+  if (input.text.length > 0) {
+    inputBlocks.push({ type: 'text', text: input.text, text_elements: [] })
+  }
+  for (const image of input.images ?? []) {
+    if (image.path) inputBlocks.push({ type: 'localImage', path: image.path })
+    else if (image.url) inputBlocks.push({ type: 'image', url: image.url })
+  }
+  if (inputBlocks.length === 0) {
+    inputBlocks.push({ type: 'text', text: '', text_elements: [] })
+  }
+  return inputBlocks
+}
+
+function isSteerMethodUnsupportedError(err: unknown): boolean {
+  if (err instanceof CodexRpcError && err.code === JSON_RPC_METHOD_NOT_FOUND_CODE) {
+    return true
+  }
+  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  return METHOD_NOT_FOUND_RE.test(message)
+}
 
 /** Error returned by a Codex/TRAE app-server JSON-RPC response, preserving its error code and data. */
 export class CodexRpcError extends Error {
@@ -59,6 +86,8 @@ export function isThreadNotFoundError(err: unknown): boolean {
 
 interface ActiveTurnState {
   nativeTurnId?: string
+  readonly nativeTurnIdReady: Promise<string | undefined>
+  readonly resolveNativeTurnId: (id: string | undefined) => void
   cancelRequested?: boolean
   text: string
   currentItemStreamed: boolean
@@ -255,10 +284,15 @@ export class CodexRuntimeClient {
     }
 
     const turnAbort = new AbortController()
+    let resolveNativeTurnId!: (id: string | undefined) => void
+    const nativeTurnIdReady = new Promise<string | undefined>((resolve) => {
+      resolveNativeTurnId = resolve
+    })
     return await new Promise<CodexTurnResult>((resolve, reject) => {
       let settled = false
       const cleanup = () => {
         signal?.removeEventListener('abort', onExternalAbort)
+        resolveNativeTurnId(undefined)
         if (this.activeTurn?.abortController === turnAbort) {
           this.activeTurn = undefined
         }
@@ -285,6 +319,8 @@ export class CodexRuntimeClient {
       signal?.addEventListener('abort', onExternalAbort, { once: true })
 
       const state: ActiveTurnState = {
+        nativeTurnIdReady,
+        resolveNativeTurnId,
         text: '',
         currentItemStreamed: false,
         handlers,
@@ -294,17 +330,7 @@ export class CodexRuntimeClient {
       }
       this.activeTurn = state
 
-      const inputBlocks: Record<string, unknown>[] = []
-      if (input.text.length > 0) {
-        inputBlocks.push({ type: 'text', text: input.text, text_elements: [] })
-      }
-      for (const image of input.images ?? []) {
-        if (image.path) inputBlocks.push({ type: 'localImage', path: image.path })
-        else if (image.url) inputBlocks.push({ type: 'image', url: image.url })
-      }
-      if (inputBlocks.length === 0) {
-        inputBlocks.push({ type: 'text', text: '', text_elements: [] })
-      }
+      const inputBlocks = buildCodexInputBlocks(input)
 
       const sandboxPolicy = sandboxPolicyForTurn(input.sandbox)
       const pendingSelection = this.pendingTurnSelection
@@ -327,6 +353,7 @@ export class CodexRuntimeClient {
           if (nativeId && this.activeTurn === state) {
             const wasUnset = !state.nativeTurnId
             state.nativeTurnId = nativeId
+            state.resolveNativeTurnId(nativeId)
             if (wasUnset && state.cancelRequested) {
               void this.interruptActiveTurn()
             }
@@ -336,6 +363,70 @@ export class CodexRuntimeClient {
           fail(err instanceof Error ? err : new Error(String(err)))
         })
     })
+  }
+
+  /**
+   * Injects supplemental user input into the currently active turn via `turn/steer`
+   * without interrupting the in-flight turn. Returns `not-running` if no active turn
+   * is eligible (e.g. turn already completed) or `unsupported` if the server lacks `turn/steer`.
+   */
+  async steerTurn(input: CodexSteerInput, signal?: AbortSignal): Promise<CodexSteerResult> {
+    const turn = this.activeTurn
+    const threadId = this.currentThreadId
+    if (!threadId || !turn || this.closed || turn.cancelRequested || signal?.aborted) {
+      return { status: 'not-running' }
+    }
+
+    let expectedTurnId = turn.nativeTurnId
+    if (!expectedTurnId) {
+      expectedTurnId = await this.waitForNativeTurnId(turn, signal)
+    }
+    if (
+      !expectedTurnId ||
+      this.closed ||
+      signal?.aborted ||
+      this.activeTurn !== turn ||
+      turn.cancelRequested
+    ) {
+      return { status: 'not-running' }
+    }
+
+    try {
+      const res = (await this.request('turn/steer', {
+        threadId,
+        expectedTurnId,
+        input: buildCodexInputBlocks(input),
+      })) as { turnId?: unknown } | undefined
+      const returnedTurnId = typeof res?.turnId === 'string' && res.turnId ? res.turnId : expectedTurnId
+      return { status: 'steered', turnId: returnedTurnId }
+    } catch (err) {
+      if (isSteerMethodUnsupportedError(err)) {
+        return { status: 'unsupported' }
+      }
+      this.logger(
+        `${this.label} turn/steer fallback to queue: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return { status: 'not-running' }
+    }
+  }
+
+  private async waitForNativeTurnId(
+    turn: ActiveTurnState,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (turn.nativeTurnId) return turn.nativeTurnId
+    if (!signal) return await turn.nativeTurnIdReady
+    if (signal.aborted) return undefined
+    let onAbort: (() => void) | undefined
+    const aborted = new Promise<undefined>((resolve) => {
+      onAbort = () => resolve(undefined)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    try {
+      return await Promise.race([turn.nativeTurnIdReady, aborted])
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort)
+    }
   }
 
   async interruptActiveTurn(): Promise<void> {
@@ -518,6 +609,7 @@ export class CodexRuntimeClient {
       if (nativeId) {
         const wasUnset = !turn.nativeTurnId
         turn.nativeTurnId = nativeId
+        turn.resolveNativeTurnId(nativeId)
         if (wasUnset && turn.cancelRequested) {
           void this.interruptActiveTurn()
         }

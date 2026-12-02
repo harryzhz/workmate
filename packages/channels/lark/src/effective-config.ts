@@ -314,6 +314,15 @@ export function resolveEffectiveCotConfig(
   }
 }
 
+export function resolveEffectiveAutoSteer(
+  bot: Pick<LarkBotConfig, 'autoSteerRunningTurn'>,
+  group?: Pick<LarkGroupConfig, 'autoSteerRunningTurn'>,
+): boolean {
+  if (group?.autoSteerRunningTurn === 'on') return true
+  if (group?.autoSteerRunningTurn === 'off') return false
+  return Boolean(bot.autoSteerRunningTurn)
+}
+
 export function toPublicBotView(bot: LarkBotConfig): LarkBotPublicView {
   const { larkAppSecret, ...rest } = bot
   return {

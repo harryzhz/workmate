@@ -44,6 +44,8 @@ export type {
   AcpRuntimeOptions,
   AcpSessionHandle,
   AcpStartOptions,
+  AcpSteerResult,
+  AcpSteeringMode,
   AcpThoughtLevelInfo,
   AcpTokenUsage,
   AcpTransportFactoryOptions,

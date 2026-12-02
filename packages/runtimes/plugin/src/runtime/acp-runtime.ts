@@ -19,6 +19,7 @@ import type {
   ExternalRuntimeAuthMethod,
   ExternalRuntimeDriver,
   ExternalRuntimeProfile,
+  ExternalSteerResult,
   ExternalTurnEvent,
   ExternalTurnRequest,
   ExternalTurnRunResult,
@@ -177,6 +178,18 @@ async function executeAcpHandleTurn(
   }
 }
 
+async function executeAcpHandleSteer(
+  ctx: Context,
+  handle: Pick<AcpSessionHandle, 'steerTurn'>,
+  messages: readonly UserMessage[],
+  signal?: AbortSignal,
+): Promise<ExternalSteerResult> {
+  const effectiveSignal = signal ?? new AbortController().signal
+  const promptBlocks = await extractAcpPromptBlocks(ctx, messages, effectiveSignal)
+  const res = await handle.steerTurn(promptBlocks, signal)
+  return { status: res.status }
+}
+
 class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
   readonly kind: string
   private readonly client: AcpRuntimeClient
@@ -220,6 +233,13 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
     signal: AbortSignal,
   ): Promise<ExternalTurnRunResult> {
     return await executeAcpHandleTurn(this.ctx, this.agent, this.client, request, onEvent, signal)
+  }
+
+  async steerTurn(
+    messages: readonly UserMessage[],
+    signal?: AbortSignal,
+  ): Promise<ExternalSteerResult> {
+    return await executeAcpHandleSteer(this.ctx, this.client, messages, signal)
   }
 
   async close(): Promise<void> {
@@ -290,6 +310,16 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       onEvent,
       signal,
     )
+  }
+
+  async steerTurn(
+    messages: readonly UserMessage[],
+    signal?: AbortSignal,
+  ): Promise<ExternalSteerResult> {
+    if (!this.sessionHandle?.isOpen) {
+      return { status: 'not-running' }
+    }
+    return await executeAcpHandleSteer(this.ctx, this.sessionHandle, messages, signal)
   }
 
   async close(): Promise<void> {

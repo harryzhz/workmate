@@ -847,4 +847,90 @@ describe('CodexRuntimeClient', () => {
     await transport.close()
     expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
   })
+
+  it('steers an active turn via turn/steer (including waiting for nativeTurnId) and falls back cleanly on idle/error', async () => {
+    const steerCalls: Array<Record<string, unknown>> = []
+    let releaseTurnStart: (() => void) | undefined
+    let finishTurn: (() => void) | undefined
+    let rejectSteer = false
+    const transport = new MockTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+      } else if (msg.method === 'thread/start') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_steer' } } })
+      } else if (msg.method === 'turn/start') {
+        const startId = msg.id
+        releaseTurnStart = () => {
+          t.emit({ jsonrpc: '2.0', id: startId, result: { turn: { id: 'turn_steer_1' } } })
+        }
+        finishTurn = () => {
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'item/agentMessage/delta',
+            params: { threadId: 'thr_steer', delta: 'Steered done' },
+          })
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: { threadId: 'thr_steer', turn: { id: 'turn_steer_1', status: 'completed' } },
+          })
+        }
+      } else if (msg.method === 'turn/steer') {
+        steerCalls.push((msg.params ?? {}) as Record<string, unknown>)
+        if (rejectSteer) {
+          t.emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32601, message: 'Method not found' },
+          })
+        } else {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { turnId: 'turn_steer_1' } })
+        }
+      }
+    })
+
+    const client = new CodexRuntimeClient({
+      cwd: '/tmp',
+      transportFactory: () => transport,
+    })
+    await client.startOrResume()
+
+    // Idle steer returns not-running
+    expect(await client.steerTurn({ text: 'too early' })).toEqual({ status: 'not-running' })
+
+    const runPromise = client.runTurn({ text: 'initial task' })
+    // Early steer waits for turn/start to resolve nativeTurnId
+    const steerPromise = client.steerTurn({
+      text: 'extra requirement',
+      images: [{ path: '/tmp/shot.png' }],
+    })
+    expect(steerCalls).toHaveLength(0)
+
+    releaseTurnStart?.()
+    const steerRes = await steerPromise
+    expect(steerRes).toEqual({ status: 'steered', turnId: 'turn_steer_1' })
+    expect(steerCalls).toEqual([
+      {
+        threadId: 'thr_steer',
+        expectedTurnId: 'turn_steer_1',
+        input: [
+          { type: 'text', text: 'extra requirement', text_elements: [] },
+          { type: 'localImage', path: '/tmp/shot.png' },
+        ],
+      },
+    ])
+
+    // Method not found maps to unsupported
+    rejectSteer = true
+    expect(await client.steerTurn({ text: 'unsupported check' })).toEqual({ status: 'unsupported' })
+
+    finishTurn?.()
+    const runRes = await runPromise
+    expect(runRes.status).toBe('completed')
+    expect(runRes.text).toBe('Steered done')
+
+    // After turn completes, steer returns not-running
+    expect(await client.steerTurn({ text: 'too late' })).toEqual({ status: 'not-running' })
+    await client.close()
+  })
 })

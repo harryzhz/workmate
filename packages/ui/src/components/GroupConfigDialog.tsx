@@ -826,6 +826,16 @@ function GroupConversationAndMessageSection({
           onChange={(sessionMode) => patch({ sessionMode })}
         />
       </SettingRow>
+      <SettingRow
+        title="运行中自动补充"
+        desc="仅按话题复用模式生效，全群共享会话保持排队合批；随时可用 /steer 手动补充"
+      >
+        <SelectMenu
+          value={draft.autoSteerRunningTurn ?? 'inherit'}
+          options={withInherit(BINARY_SWITCH_MODES, bot.autoSteerRunningTurn ? 'on' : 'off')}
+          onChange={(autoSteerRunningTurn) => patch({ autoSteerRunningTurn })}
+        />
+      </SettingRow>
       <SettingRow title="空闲自动归档">
         <SelectMenu
           value={idleMode}

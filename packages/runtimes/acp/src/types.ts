@@ -48,6 +48,13 @@ export interface AcpCatalogSnapshot {
   readonly thoughtConfigOptionId?: string
 }
 
+/** Mid-turn steering wire protocol supported by an ACP server. */
+export type AcpSteeringMode = 'extension' | 'concurrent_prompt' | 'none'
+
+export interface AcpSteerResult {
+  readonly status: 'steered' | 'not-running' | 'unsupported'
+}
+
 /** Capabilities negotiated during `initialize`, reduced to what session recovery needs. */
 export interface AcpAgentCapabilities {
   /** Agent declares `session/load` (replays history, then continues the session). */
@@ -61,6 +68,8 @@ export interface AcpAgentCapabilities {
   readonly promptImage: boolean
   /** Agent declares `session/close` in `sessionCapabilities`. */
   readonly closeSession?: boolean
+  /** Mid-turn steering protocol supported by the agent (`extension` = `_session/steering`, `concurrent_prompt` = overlapping `session/prompt`). */
+  readonly steering?: AcpSteeringMode
 }
 
 export interface AcpAuthMethod {
@@ -171,6 +180,7 @@ export interface AcpSessionHandle {
   readonly sessionId: string
   readonly isOpen: boolean
   readonly catalog: AcpCatalogSnapshot | undefined
+  readonly steeringMode: AcpSteeringMode
   setModel(modelId: string): Promise<void>
   setThoughtLevel(thoughtLevel: string): Promise<void>
   setMode(modeId: string): Promise<void>
@@ -179,6 +189,7 @@ export interface AcpSessionHandle {
     handlers?: AcpTurnHandlers,
     signal?: AbortSignal,
   ): Promise<AcpTurnResult>
+  steerTurn(prompt: readonly AcpPromptBlock[], signal?: AbortSignal): Promise<AcpSteerResult>
   close(): Promise<void>
 }
 

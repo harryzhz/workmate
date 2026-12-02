@@ -7,6 +7,7 @@ const SLASH_COMMANDS = new Set([
   'close',
   'cancel',
   'stop',
+  'steer',
   'status',
   'model',
   'agent',

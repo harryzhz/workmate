@@ -75,6 +75,25 @@ export class ExternalAgentInbox implements Inbox {
     return claimed
   }
 
+  /**
+   * Claims only the specific `next-step` messages confirmed delivered mid-turn by a live driver,
+   * leaving any concurrently appended newer messages untouched.
+   */
+  claimMatchingNextStep(messageIds: ReadonlySet<MessageId>, turn: number): UserMessage[] {
+    if (messageIds.size === 0) return []
+    const claimed: UserMessage[] = []
+    for (let i = this.nextStep.length - 1; i >= 0; i -= 1) {
+      const candidate = this.nextStep[i]
+      if (!candidate || !messageIds.has(candidate.id)) continue
+      const removed = this.mutate('next-step', i, 1, [], false)
+      claimed.unshift(...removed)
+    }
+    for (const message of claimed) {
+      this.dispatch.emit('agent/inbox/claimed', { message, turn })
+    }
+    return claimed
+  }
+
   append(target: InboxTarget, message: UserMessage): void {
     this.splice(target, this.queues()[target].length, 0, [message])
   }

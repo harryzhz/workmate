@@ -581,4 +581,93 @@ describe('ExternalAgent model persistence and profile fallback on cold resume', 
     await agent.whenIdle()
     expect(receivedTexts).toEqual(['hello-alpha-3'])
   })
+
+  it('delivers mid-turn steer via trySteerActiveTurn and Web UI agent.steer() without interrupting the active turn', async () => {
+    const specs = resolveRuntimeSpecs([])
+    const codexSpec = specs.find((s) => s.id === 'codex')!
+    const steeredTexts: string[] = []
+    let finishTurn!: () => void
+    let onTurnStarted!: () => void
+    const turnStarted = new Promise<void>((r) => {
+      onTurnStarted = r
+    })
+
+    const runtimeDef: ExternalRuntimeDefinition = {
+      id: 'codex',
+      name: codexSpec.name,
+      description: codexSpec.description,
+      providerId: codexSpec.providerId,
+      defaultModel: codexSpec.defaultModel,
+      fallbackModels: codexSpec.models,
+      command: 'codex',
+      createDriver: () => ({
+        kind: 'codex',
+        externalId: 'thr_live_steer',
+        async ensureConnected() {
+          return 'thr_live_steer'
+        },
+        async runTurn(_req, onEvent) {
+          onEvent({ type: 'text-delta', text: 'Working...' })
+          onTurnStarted()
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve
+          })
+          onEvent({ type: 'text-delta', text: `All done (${steeredTexts.join(' + ')})` })
+          return { status: 'completed' }
+        },
+        async steerTurn(messages) {
+          for (const m of messages) {
+            const t = m.content.find((b) => b.type === 'text')
+            if (t && t.type === 'text') steeredTexts.push(t.text)
+          }
+          return { status: 'steered' }
+        },
+        async close() {},
+      }),
+    }
+
+    const mem = createMemorySession('session-live-steer', 'codex')
+    const agent = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: mem.session.id,
+      runtime: runtimeDef,
+      idleEvictMs: 60_000,
+      options: {},
+      session: mem.session,
+      projections: mem.projections,
+      lastTurn: 0,
+    })
+
+    // Idle trySteerActiveTurn cleanly returns fallback without mutating inbox
+    expect(
+      await agent.trySteerActiveTurn(
+        createUserMessage({ content: [{ type: 'text', text: 'idle-fallback' }] }),
+      ),
+    ).toBe('fallback')
+    expect(agent.inbox.hasPending).toBe(false)
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'main task' }] }))
+    await turnStarted
+
+    // 1. Programmatic deterministic steer (Feishu path)
+    const outcome = await agent.trySteerActiveTurn(
+      createUserMessage({ content: [{ type: 'text', text: 'feishu supplement' }] }),
+    )
+    expect(outcome).toBe('steered')
+
+    // 2. Web UI inbox steer path
+    agent.steer(createUserMessage({ content: [{ type: 'text', text: 'web ui steer' }] }))
+    await new Promise((r) => setTimeout(r, 15))
+    expect(steeredTexts).toEqual(['feishu supplement', 'web ui steer'])
+    expect(agent.inbox.nextStep).toHaveLength(0)
+
+    finishTurn()
+    await agent.whenIdle()
+
+    // Only a single turn ran, with all 3 user messages recorded in the session log
+    const turnStarts = mem.events.filter((e) => e.type === 'turn/start')
+    expect(turnStarts).toHaveLength(1)
+    const userMsgs = mem.events.filter((e) => e.type === 'user/message')
+    expect(userMsgs).toHaveLength(3)
+  })
 })

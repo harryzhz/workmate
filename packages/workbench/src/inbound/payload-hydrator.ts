@@ -384,6 +384,7 @@ export class InboundPayloadHydrator {
     resolvedChatName?: string,
     sessionId?: string,
     session?: Session,
+    options?: { readonly isMidTurnSteer?: boolean },
   ): Promise<ContentBlock[]> {
     const primary = items[items.length - 1]!
     const reminders: string[] = []
@@ -552,6 +553,7 @@ export class InboundPayloadHydrator {
         replyMode: effectiveDecision.replyMode,
         useCard: effectiveDecision.useCard,
         includeFullGuide: isNewSession,
+        ...(options?.isMidTurnSteer ? { isMidTurnSteer: true } : {}),
         ...(primaryQuoteAlreadyInSession ? { quoteAlreadyInSession: true } : {}),
         ...(primaryQuote
           ? {
