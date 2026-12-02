@@ -1,6 +1,6 @@
 {
   "name": "@workmate/runtime-shared-stdio",
-  "version": "0.1.50",
+  "version": "0.1.51",
   "private": true,
   "sideEffects": false,
   "type": "module",
