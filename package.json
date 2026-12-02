@@ -1,6 +1,6 @@
 {
   "name": "@harryzhz/workmate",
-  "version": "0.1.43",
+  "version": "0.1.44",
   "description": "WorkMate — 24/7 digital teammate workbench with team memory, auto-dreaming, smart triage, proactive follow-up, and multi-runtime orchestration (Claude Code, Codex, Antigravity, TRAE).",
   "license": "MIT",
   "homepage": "https://github.com/harryzhz/workmate#readme",
