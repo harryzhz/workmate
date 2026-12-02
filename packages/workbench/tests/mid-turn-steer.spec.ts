@@ -7,7 +7,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { InboundLarkMessage, LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
-import { STEER_ACK_REACTION_EMOJI } from '../src/inbound/turn-steer.js'
+import { STEER_ACK_REACTION_EMOJI, trySteerLiveAgent } from '../src/inbound/turn-steer.js'
 import { LarkBridgeStore } from '../src/store.js'
 
 const tempDirs: string[] = []
@@ -527,5 +527,28 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
 
     h.finishNextTurn('原生引擎已完成')
     await p1
+  })
+
+  it('returns fallback instead of invoking native inbox steer on a legacy ExternalAgent lacking trySteerActiveTurn', async () => {
+    const steerSpy = vi.fn()
+    const legacyExternalAgent = {
+      status: 'running',
+      disposeExternal: vi.fn(),
+      steer: steerSpy,
+      inbox: { nextStep: [], remove: vi.fn() },
+    }
+    const msg = {
+      id: 'msg-legacy-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '补充信息' }],
+    } as unknown as UserMessage
+
+    const outcome = await trySteerLiveAgent(
+      legacyExternalAgent as unknown as Parameters<typeof trySteerLiveAgent>[0],
+      msg,
+    )
+    expect(outcome).toBe('fallback')
+    expect(steerSpy).not.toHaveBeenCalled()
   })
 })

@@ -280,6 +280,23 @@ export function createExternalAgentRouter(
         liveEntries.delete(reclaimed)
       })
       liveEntries.add(reclaimed)
+      const sessionRuntime = routerHostBridge.resolveRuntime(reclaimed.agent.session)
+      const needsUpgradeRecycle =
+        typeof (reclaimed.agent as { trySteerActiveTurn?: unknown }).trySteerActiveTurn !==
+          'function' || Boolean(sessionRuntime?.upgradedPoolAcrossHotReload)
+      if (needsUpgradeRecycle) {
+        // Let the surviving in-flight turn finish cleanly, then evict the legacy agent once idle
+        // so its stale handle closes, the legacy ACP pool drains, and subsequent turns use the new runtime.
+        void (async () => {
+          while (true) {
+            await Promise.resolve(reclaimed.agent.whenIdle()).catch(() => {})
+            if (!liveEntries.has(reclaimed)) return
+            if (reclaimed.agent.status === 'running') continue
+            await reclaimed.dispose('hot-reload-upgrade').catch(() => {})
+            return
+          }
+        })()
+      }
     }
   }
 

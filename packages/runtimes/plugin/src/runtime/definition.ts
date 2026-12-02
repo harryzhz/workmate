@@ -48,6 +48,11 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
   readonly parentRuntimeId?: string
   readonly profileId?: string
   readonly boundProfile?: ExternalRuntimeProfile
+  /**
+   * True when this runtime replaced an incompatible legacy ACP pool during hot-reload
+   * so any adopted agents on this runtime should recycle once their surviving turn finishes.
+   */
+  readonly upgradedPoolAcrossHotReload?: boolean
   getProfileCapabilities?(): ExternalRuntimeProfileCapabilities
   getLiveAuthMethods?(): readonly ExternalRuntimeAuthMethod[] | undefined
   resolveProfileDefaults?(

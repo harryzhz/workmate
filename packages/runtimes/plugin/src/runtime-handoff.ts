@@ -17,6 +17,7 @@ export type ExternalAgentTeardownReason =
   | 'router-dispose'
   | 'setup-error'
   | 'orphan-timeout'
+  | 'hot-reload-upgrade'
 
 export interface ExternalAgentHostBridge {
   readonly resolveRuntime: (session: Session) => ExternalRuntimeDefinition | undefined

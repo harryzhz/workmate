@@ -62,6 +62,7 @@ export class ExternalAgent implements Agent {
   readonly id: SessionId
   readonly options: AgentOptions
   readonly session: Session
+  readonly isExternalAgent = true
   readonly scope: Scope
   readonly ctx: Context
   readonly model: AgentModel
