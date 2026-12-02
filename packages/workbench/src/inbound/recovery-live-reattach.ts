@@ -24,6 +24,7 @@ import {
   closePendingTurnOrphanCot,
   createTraceId,
   isEligibleForNativeCot,
+  transitionTurnLifecycle,
   type InboundPipelineHost,
   type QueuedWorkerTurnItem,
   type TurnStateRegistry,
@@ -314,8 +315,9 @@ export async function runLiveTurnReattach(
       },
       onSilencedByTool: (reason) => {
         if (canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))) {
-          latestItem.activeTurn.silencedByControl = true
-          if (reason?.trim()) latestItem.activeTurn.silenceReason = reason.trim()
+          transitionTurnLifecycle(latestItem.activeTurn, 'silenced', {
+            ...(reason?.trim() ? { silenceReason: reason.trim() } : {}),
+          })
         }
       },
       onSilenceInvalidated: (cause) => {
@@ -353,8 +355,7 @@ export async function runLiveTurnReattach(
       })
       fellBackToReplay = true
       for (const bi of batchItems) {
-        bi.activeTurn.settled = true
-        bi.activeTurn.reactionRemoved = true
+        transitionTurnLifecycle(bi.activeTurn, 'suspended_reload', { settle: true })
         registry.activeTurns.delete(bi.activeTurn.id)
       }
       host.onActivityChange?.()
@@ -402,10 +403,11 @@ export async function runLiveTurnReattach(
     notifySlotOnce()
     const allowSilentBatch = canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))
     if (result.silencedByTool && allowSilentBatch) {
-      latestItem.activeTurn.silencedByControl = true
-      if (result.silenceReason && !latestItem.activeTurn.silenceReason) {
-        latestItem.activeTurn.silenceReason = result.silenceReason
-      }
+      transitionTurnLifecycle(latestItem.activeTurn, 'silenced', {
+        ...(result.silenceReason && !latestItem.activeTurn.silenceReason
+          ? { silenceReason: result.silenceReason }
+          : {}),
+      })
     }
     const willSilentSkip =
       allowSilentBatch &&

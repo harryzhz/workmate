@@ -32,6 +32,7 @@ import {
   closePendingTurnOrphanCot,
   createTraceId,
   disabledCancelSummary,
+  transitionTurnLifecycle,
   type ActiveTurnRecord,
   type InboundPipelineHost,
   type RecoveryRunContext,
@@ -120,8 +121,7 @@ export class TurnRecoveryCoordinator {
 
     for (const record of this.registry.activeTurns.values()) {
       if (record.settled) continue
-      record.settled = true
-      record.reactionRemoved = true
+      transitionTurnLifecycle(record, 'suspended_reload', { settle: true })
       const isExecutingTurn = record.targetTurn !== undefined || Boolean(record.userMessageId)
       const canPreserveLive =
         preserveLiveAgents &&

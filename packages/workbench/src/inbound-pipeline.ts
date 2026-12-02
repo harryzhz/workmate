@@ -37,12 +37,11 @@ import {
   buildExecutingTurnContext,
   canSilenceTurnBatch,
   canSilenceTurnByControl,
-  createDisabledAbortError,
-  createRecalledAbortError,
   createTraceId,
   disabledCancelSummary,
   isEligibleForNativeCot,
   linkAbortSignals,
+  resolveTurnCancelOutcome,
   type ActiveTurnRecord,
   type DebouncedInboundItem,
   type DebouncedTurnRunOptions,
@@ -284,44 +283,119 @@ export class InboundPipeline {
     )
 
     if (decision.action === 'ignore') {
-      if (decision.reason === 'peer_collab_hop_limit') {
-        this.host.store.recordPeerCollabEvent?.({
-          kind: 'blocked',
-          mode: 'feishu',
-          fromBotId: bot.id,
-          ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
-          chatId: msg.chatId,
-          threadAnchor: resolvePeerCollabThreadAnchor(msg),
-          traceId,
-          hopCount: groupConfig?.collab?.maxHops ?? 4,
-          maxHops: groupConfig?.collab?.maxHops ?? 4,
-          status: 'cancelled',
-          summary: '达到多智能体协作轮次上限，已停止接力',
-        })
-      }
-      if (shouldRecordIgnoredGroupContext(msg, decision.reason)) {
-        this.routing.recordIgnoredGroupContext(bot, transport, msg, groupConfig)
-      }
-      if (shouldAuditIgnoredDecision(msg, decision.reason)) {
-        const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
-        this.host.store.recordMetric({
-          botId: bot.id,
-          chatId: msg.chatId,
-          chatType: msg.chatType,
-          ...senderMeta,
-          kind: 'ignored',
-        })
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: msg.chatId,
-          traceId,
-          kind: 'ignored',
-          summary: `规则过滤（${decision.reason}）`,
-        })
-      }
+      this.handleIgnoredInboundDecision(bot, transport, msg, decision.reason, groupConfig, traceId)
       return
     }
 
+    if (decision.action === 'command') {
+      this.host.store.rememberSeenMessage?.(dedupKey)
+      await this.handleCommandInboundDecision(bot, transport, msg, decision, groupConfig, traceId)
+      return
+    }
+
+    this.host.store.rememberSeenMessage?.(dedupKey)
+    const preTurn = await this.runPreTurnCollabStages({
+      bot,
+      transport,
+      msg,
+      decision,
+      groupConfig,
+      knownChatName,
+      traceId,
+      remotePriorHops: collabSnapshot?.remotePriorHops,
+    })
+    if (preTurn.kind === 'stop') return
+    const effectiveDecisionForTurn = preTurn.decision
+
+    const effectiveDebounceMs = this.resolveEffectiveListenerDebounceMs(effectiveDecisionForTurn)
+    if (effectiveDecisionForTurn.trigger === 'listener' && !msg.threadId && effectiveDebounceMs > 0) {
+      const bucketKey = `${bot.id}:${msg.chatId}:${msg.senderType}:listener`
+      const pending = this.listenerDebounce.enqueue({
+        bucketKey,
+        botId: bot.id,
+        chatId: msg.chatId,
+        messageId: msg.messageId,
+        debounceMs: effectiveDebounceMs,
+        payload: {
+          bot,
+          transport,
+          msg,
+          decision: effectiveDecisionForTurn,
+          groupConfig,
+          traceId,
+          receivedAtMs: Date.now(),
+        },
+      })
+      this.host.onActivityChange?.()
+      await pending
+      return
+    }
+    await this.runAgentTurn(
+      bot,
+      transport,
+      msg,
+      effectiveDecisionForTurn,
+      groupConfig,
+      traceId,
+      undefined,
+      undefined,
+      collabSnapshot?.originHuman,
+    )
+  }
+
+  private handleIgnoredInboundDecision(
+    bot: LarkBotConfig,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    reason: string,
+    groupConfig: LarkGroupConfig | undefined,
+    traceId: string,
+  ): void {
+    if (reason === 'peer_collab_hop_limit') {
+      this.host.store.recordPeerCollabEvent?.({
+        kind: 'blocked',
+        mode: 'feishu',
+        fromBotId: bot.id,
+        ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
+        chatId: msg.chatId,
+        threadAnchor: resolvePeerCollabThreadAnchor(msg),
+        traceId,
+        hopCount: groupConfig?.collab?.maxHops ?? 4,
+        maxHops: groupConfig?.collab?.maxHops ?? 4,
+        status: 'cancelled',
+        summary: '达到多智能体协作轮次上限，已停止接力',
+      })
+    }
+    if (shouldRecordIgnoredGroupContext(msg, reason)) {
+      this.routing.recordIgnoredGroupContext(bot, transport, msg, groupConfig)
+    }
+    if (shouldAuditIgnoredDecision(msg, reason)) {
+      const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
+      this.host.store.recordMetric({
+        botId: bot.id,
+        chatId: msg.chatId,
+        chatType: msg.chatType,
+        ...senderMeta,
+        kind: 'ignored',
+      })
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: msg.chatId,
+        traceId,
+        kind: 'ignored',
+        summary: `规则过滤（${reason}）`,
+      })
+    }
+  }
+
+  private async handleCommandInboundDecision(
+    bot: LarkBotConfig,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    decision: Extract<ReturnType<TurnRoutingCoordinator['resolveDecisionForMessage']>, { action: 'command' }>,
+    groupConfig: LarkGroupConfig | undefined,
+    traceId: string,
+  ): Promise<void> {
     const reply = (text: string) =>
       transport.sendReply({
         chatId: msg.chatId,
@@ -330,103 +404,112 @@ export class InboundPipeline {
         text,
       })
 
-    if (decision.action === 'command') {
-      this.host.store.rememberSeenMessage?.(dedupKey)
-      if (!decision.silentIfIdle) {
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: msg.chatId,
-          routeKey: decision.routeKey,
-          traceId,
-          kind: 'command',
-          summary: `/${decision.command.name} ${decision.command.args}`.trim(),
-        })
-      }
-      await handleSlashCommand(
-        {
-          ctx: this.host.ctx,
-          store: this.host.store,
-          runtimes: this.host.runtimes,
-          unbindRoute: (key, opts) => this.host.sessions.unbindRoute(key, opts),
-          cancelRouteTurns: (req) =>
-            cancelTurnsByUserRequest(this.host, this.registry, this.delivery, req),
-          sessionWebUrl: (sid) => this.host.sessionWebUrl(sid),
-          ...(this.host.issueConsoleLoginLink
-            ? { issueConsoleLoginLink: (req) => this.host.issueConsoleLoginLink!(req) }
-            : {}),
-          runTurn: (agent, content) =>
-            runTurnAndCollectReply(this.host.ctx, agent, content, {
-              signal: this.host.shutdownSignal,
-            }),
-        },
-        {
-          bot,
-          ...(groupConfig ? { group: groupConfig } : {}),
-          chatType: msg.chatType,
-          chatId: msg.chatId,
-          ...(msg.threadId ? { threadId: msg.threadId } : {}),
-          ...(msg.rootId ? { rootId: msg.rootId } : {}),
-          ...(msg.parentId ? { parentId: msg.parentId } : {}),
-          ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
-          senderType: msg.senderType,
-          command: decision.command,
-          routeKey: decision.routeKey,
-          workingDir: decision.workingDir,
-          workspaceName: decision.workspaceName,
-          ...(decision.silentIfIdle ? { silentIfIdle: true } : {}),
-          ...(decision.silentIfIdle
-            ? {
-                onCancelResult: (res) => {
-                  void this.host.peerCollab
-                    ?.cancelThreadCollabCascade?.({
-                      excludeBotId: bot.id,
-                      chatId: msg.chatId,
-                      ...(msg.threadId ? { threadId: msg.threadId } : {}),
-                      ...(msg.rootId ? { rootId: msg.rootId } : {}),
-                      ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
-                    })
-                    .catch(() => {})
-                  if (res.cancelledTurns <= 0 && !res.cancelledAgent) return
-                  this.host.store.recordEvent({
-                    botId: bot.id,
-                    chatId: msg.chatId,
-                    routeKey: decision.routeKey,
-                    traceId,
-                    kind: 'command',
-                    summary: '/cancel（协作话题全员刹车）',
-                  })
-                  this.host.store.recordPeerCollabEvent?.({
-                    kind: 'cancel',
-                    mode: 'feishu',
-                    fromBotId: bot.id,
-                    ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
-                    chatId: msg.chatId,
-                    threadAnchor: resolvePeerCollabThreadAnchor(msg),
-                    traceId,
-                    status: 'cancelled',
-                    summary: `裸 /cancel 停止 ${Math.max(1, res.cancelledTurns)} 个协作轮次`,
-                  })
-                },
-              }
-            : {}),
-          reply: async (text) => {
-            await reply(text)
-          },
-          sendDirectMessage: async (openId, text) => {
-            await transport.sendProactiveMessage({
-              receiveIdType: 'open_id',
-              receiveId: openId,
-              msgType: 'text',
-              content: JSON.stringify({ text }),
-            })
-          },
-        },
-      )
-      return
+    if (!decision.silentIfIdle) {
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: msg.chatId,
+        routeKey: decision.routeKey,
+        traceId,
+        kind: 'command',
+        summary: `/${decision.command.name} ${decision.command.args}`.trim(),
+      })
     }
 
-    this.host.store.rememberSeenMessage?.(dedupKey)
-    let effectiveDecisionForTurn: AgentDecision = decision
+    await handleSlashCommand(
+      {
+        ctx: this.host.ctx,
+        store: this.host.store,
+        runtimes: this.host.runtimes,
+        unbindRoute: (key, opts) => this.host.sessions.unbindRoute(key, opts),
+        cancelRouteTurns: (req) =>
+          cancelTurnsByUserRequest(this.host, this.registry, this.delivery, req),
+        sessionWebUrl: (sid) => this.host.sessionWebUrl(sid),
+        ...(this.host.issueConsoleLoginLink
+          ? { issueConsoleLoginLink: (req) => this.host.issueConsoleLoginLink!(req) }
+          : {}),
+        runTurn: (agent, content) =>
+          runTurnAndCollectReply(this.host.ctx, agent, content, {
+            signal: this.host.shutdownSignal,
+          }),
+      },
+      {
+        bot,
+        ...(groupConfig ? { group: groupConfig } : {}),
+        chatType: msg.chatType,
+        chatId: msg.chatId,
+        ...(msg.threadId ? { threadId: msg.threadId } : {}),
+        ...(msg.rootId ? { rootId: msg.rootId } : {}),
+        ...(msg.parentId ? { parentId: msg.parentId } : {}),
+        ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+        senderType: msg.senderType,
+        command: decision.command,
+        routeKey: decision.routeKey,
+        workingDir: decision.workingDir,
+        workspaceName: decision.workspaceName,
+        ...(decision.silentIfIdle ? { silentIfIdle: true } : {}),
+        ...(decision.silentIfIdle
+          ? {
+              onCancelResult: (res) => {
+                void this.host.peerCollab
+                  ?.cancelThreadCollabCascade?.({
+                    excludeBotId: bot.id,
+                    chatId: msg.chatId,
+                    ...(msg.threadId ? { threadId: msg.threadId } : {}),
+                    ...(msg.rootId ? { rootId: msg.rootId } : {}),
+                    ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+                  })
+                  .catch(() => {})
+                if (res.cancelledTurns <= 0 && !res.cancelledAgent) return
+                this.host.store.recordEvent({
+                  botId: bot.id,
+                  chatId: msg.chatId,
+                  routeKey: decision.routeKey,
+                  traceId,
+                  kind: 'command',
+                  summary: '/cancel（协作话题全员刹车）',
+                })
+                this.host.store.recordPeerCollabEvent?.({
+                  kind: 'cancel',
+                  mode: 'feishu',
+                  fromBotId: bot.id,
+                  ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
+                  chatId: msg.chatId,
+                  threadAnchor: resolvePeerCollabThreadAnchor(msg),
+                  traceId,
+                  status: 'cancelled',
+                  summary: `裸 /cancel 停止 ${Math.max(1, res.cancelledTurns)} 个协作轮次`,
+                })
+              },
+            }
+          : {}),
+        reply: async (text) => {
+          await reply(text)
+        },
+        sendDirectMessage: async (openId, text) => {
+          await transport.sendProactiveMessage({
+            receiveIdType: 'open_id',
+            receiveId: openId,
+            msgType: 'text',
+            content: JSON.stringify({ text }),
+          })
+        },
+      },
+    )
+  }
+
+  private async runPreTurnCollabStages(input: {
+    readonly bot: LarkBotConfig
+    readonly transport: LarkBotTransport
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly groupConfig: LarkGroupConfig | undefined
+    readonly knownChatName: string | undefined
+    readonly traceId: string
+    readonly remotePriorHops?: number
+  }): Promise<{ readonly kind: 'stop' } | { readonly kind: 'proceed'; readonly decision: AgentDecision }> {
+    const { bot, transport, msg, decision, groupConfig, knownChatName, traceId } = input
+    let effectiveDecision: AgentDecision = decision
+
     if (
       msg.chatType === 'group' &&
       msg.senderType === 'user' &&
@@ -472,12 +555,12 @@ export class InboundPipeline {
           status: 'silenced',
           summary: arbitration.reason,
         })
-        return
+        return { kind: 'stop' }
       }
       if (arbitration.action === 'lead' && arbitration.coMentionedPeers.length > 0) {
         const coordReminder = composeMultiMentionCoordinatorReminder(arbitration.coMentionedPeers)
         const nextReminders = [...decision.turnReminders, coordReminder]
-        effectiveDecisionForTurn = {
+        effectiveDecision = {
           ...decision,
           turnReminders: nextReminders,
           promptText: composeTurnPrompt(nextReminders, decision.userText),
@@ -485,6 +568,7 @@ export class InboundPipeline {
         }
       }
     }
+
     if (decision.trigger === 'peer-collab') {
       const canFastSkipPolite =
         (msg.msgType === 'text' || msg.msgType === 'post') &&
@@ -518,54 +602,24 @@ export class InboundPipeline {
           chatId: msg.chatId,
           threadAnchor: resolvePeerCollabThreadAnchor(msg),
           traceId,
-          ...(decision.peerCollab ? { hopCount: decision.peerCollab.hopCount, maxHops: decision.peerCollab.maxHops } : {}),
+          ...(decision.peerCollab
+            ? { hopCount: decision.peerCollab.hopCount, maxHops: decision.peerCollab.maxHops }
+            : {}),
           status: 'silenced',
           summary: `客套收尾静默跳过：${decision.userText.slice(0, 60)}`,
         })
-        return
+        return { kind: 'stop' }
       }
       this.peerHops.recordPeerHop(
         bot.id,
         msg.chatId,
         resolvePeerCollabThreadAnchor(msg),
         Date.now(),
-        collabSnapshot?.remotePriorHops ?? 0,
+        input.remotePriorHops ?? 0,
       )
     }
-    const effectiveDebounceMs = this.resolveEffectiveListenerDebounceMs(decision)
-    if (decision.trigger === 'listener' && !msg.threadId && effectiveDebounceMs > 0) {
-      const bucketKey = `${bot.id}:${msg.chatId}:${msg.senderType}:listener`
-      const pending = this.listenerDebounce.enqueue({
-        bucketKey,
-        botId: bot.id,
-        chatId: msg.chatId,
-        messageId: msg.messageId,
-        debounceMs: effectiveDebounceMs,
-        payload: {
-          bot,
-          transport,
-          msg,
-          decision,
-          groupConfig,
-          traceId,
-          receivedAtMs: Date.now(),
-        },
-      })
-      this.host.onActivityChange?.()
-      await pending
-      return
-    }
-    await this.runAgentTurn(
-      bot,
-      transport,
-      msg,
-      effectiveDecisionForTurn,
-      groupConfig,
-      traceId,
-      undefined,
-      undefined,
-      collabSnapshot?.originHuman,
-    )
+
+    return { kind: 'proceed', decision: effectiveDecision }
   }
 
   private resolveEffectiveListenerDebounceMs(decision: AgentDecision): number {
@@ -715,30 +769,27 @@ export class InboundPipeline {
       }
     }
     const abortPreTurnIfCancelled = async (addedReactionId?: string): Promise<boolean> => {
-      const disabled = getSelfDisabledScope()
-      if (disabled) {
+      const outcome = resolveTurnCancelOutcome({
+        disabledScope: getSelfDisabledScope(),
+        userCancelled: isSelfUserCancelled(),
+        recalled: isSelfRecalled(),
+      })
+      if (!outcome) return false
+      if (outcome.kind !== 'recalled') {
         if (addedReactionId && !recovery) {
           await transport.removeReaction(msg.messageId, addedReactionId).catch(() => {})
         } else {
           await cleanupRecoveryReactionIfNeeded()
         }
-        recordPreTurnCancel(disabledCancelSummary(disabled, '已取消当前轮次并停止执行'))
-        return true
       }
-      if (isSelfUserCancelled()) {
-        if (addedReactionId && !recovery) {
-          await transport.removeReaction(msg.messageId, addedReactionId).catch(() => {})
-        } else {
-          await cleanupRecoveryReactionIfNeeded()
-        }
-        recordPreTurnCancel('用户手动停止，已取消当前轮次并停止执行')
-        return true
-      }
-      if (isSelfRecalled()) {
-        recordPreTurnCancel('原消息已撤回，已取消当前轮次并停止执行')
-        return true
-      }
-      return false
+      const summary =
+        outcome.kind === 'disabled'
+          ? disabledCancelSummary(outcome.scope, '已取消当前轮次并停止执行')
+          : outcome.kind === 'user'
+            ? '用户手动停止，已取消当前轮次并停止执行'
+            : '原消息已撤回，已取消当前轮次并停止执行'
+      recordPreTurnCancel(summary)
+      return true
     }
 
     try {
@@ -941,25 +992,23 @@ export class InboundPipeline {
           activeTurn.routeKey = acquired.routeKey
         }
 
-        const postAcquireDisabled = activeTurn.cancelledByDisable ?? getSelfDisabledScope()
-        if (postAcquireDisabled) {
-          this.registry.settleDisabledTurn(
-            activeTurn,
-            postAcquireDisabled,
-            disabledCancelSummary(postAcquireDisabled, '已取消当前轮次并停止执行'),
-          )
-          shouldDisposeEphemeral = Boolean(acquired.disposeAfter || acquired.isNew)
-          shouldArchiveEphemeral = shouldDisposeEphemeral
-          return
-        }
-        if (activeTurn.cancelledByUser || isSelfUserCancelled()) {
-          this.registry.settleUserCancelledTurn(activeTurn, '用户手动停止，已取消当前轮次并停止执行')
-          shouldDisposeEphemeral = Boolean(acquired.disposeAfter || acquired.isNew)
-          shouldArchiveEphemeral = shouldDisposeEphemeral
-          return
-        }
-        if (isSelfRecalled() || activeTurn.cancelledByRecall) {
-          this.registry.settleRecalledTurn(activeTurn, '原消息已撤回，已取消当前轮次并停止执行')
+        const postAcquireCancel = resolveTurnCancelOutcome({
+          disabledScope: activeTurn.cancelledByDisable ?? getSelfDisabledScope(),
+          userCancelled: activeTurn.cancelledByUser || isSelfUserCancelled(),
+          recalled: isSelfRecalled() || activeTurn.cancelledByRecall,
+        })
+        if (postAcquireCancel) {
+          if (postAcquireCancel.kind === 'disabled') {
+            this.registry.settleDisabledTurn(
+              activeTurn,
+              postAcquireCancel.scope,
+              disabledCancelSummary(postAcquireCancel.scope, '已取消当前轮次并停止执行'),
+            )
+          } else if (postAcquireCancel.kind === 'user') {
+            this.registry.settleUserCancelledTurn(activeTurn, '用户手动停止，已取消当前轮次并停止执行')
+          } else {
+            this.registry.settleRecalledTurn(activeTurn, '原消息已撤回，已取消当前轮次并停止执行')
+          }
           shouldDisposeEphemeral = Boolean(acquired.disposeAfter || acquired.isNew)
           shouldArchiveEphemeral = shouldDisposeEphemeral
           return
@@ -1096,24 +1145,16 @@ export class InboundPipeline {
         recovery?.onTurnSlotAcquired?.()
         const sessionWaitMs = Math.max(0, Date.now() - sessionSlotWaitStartMs)
 
-        const preExecDisabled = this.registry.getBatchDisabledScope(bot.id, batchItems)
-        if (preExecDisabled) {
-          throw createDisabledAbortError(preExecDisabled)
-        }
-        if (this.registry.isBatchUserCancelled(batchItems)) {
-          throw createUserCancelAbortError()
-        }
-
-        const pruneRecalledFromBatch = (): boolean => {
-          const pruned = this.registry.pruneRecalledBatchItems(bot.id, batchItems)
-          if (pruned.allRecalled) return true
-          batchItems = pruned.surviving
-          return false
+        const assertBatchNotCancelled = (pruneRecalled = true): void => {
+          const check = this.registry.evaluateBatchCancellation(bot.id, batchItems, {
+            createUserCancelError: createUserCancelAbortError,
+            pruneRecalled,
+          })
+          if (check.abortedError) throw check.abortedError
+          batchItems = check.surviving
         }
 
-        if (pruneRecalledFromBatch()) {
-          throw createRecalledAbortError()
-        }
+        assertBatchNotCancelled(true)
 
         let latestItem = batchItems[batchItems.length - 1] ?? selfItem
         const batchSize = batchItems.length
@@ -1124,9 +1165,12 @@ export class InboundPipeline {
         const isSilenced = () => batchItems.some((i) => i.activeTurn.silencedByControl)
         const isBatchCancelled = () =>
           linkedCancel.signal.aborted ||
-          Boolean(this.registry.getBatchDisabledScope(bot.id, batchItems)) ||
-          this.registry.isBatchUserCancelled(batchItems) ||
-          batchItems.every((i) => this.registry.isTurnRecalled(bot.id, i))
+          Boolean(
+            this.registry.evaluateBatchCancellation(bot.id, batchItems, {
+              createUserCancelError: createUserCancelAbortError,
+              pruneRecalled: false,
+            }).abortedError,
+          )
 
         if (this.host.runtimeLimiter) {
           const limiterSignal = linkAbortSignals([this.host.shutdownSignal, linkedCancel.signal])
@@ -1151,30 +1195,12 @@ export class InboundPipeline {
             limiterSignal.dispose()
           }
           if (!runtimeLease) {
-            const waitDisabled = this.registry.getBatchDisabledScope(bot.id, batchItems)
-            if (waitDisabled) {
-              throw createDisabledAbortError(waitDisabled)
-            }
-            if (this.registry.isBatchUserCancelled(batchItems)) {
-              throw createUserCancelAbortError()
-            }
-            if (batchItems.every((i) => this.registry.isTurnRecalled(bot.id, i))) {
-              throw createRecalledAbortError()
-            }
+            assertBatchNotCancelled(false)
             throw new TurnAbortedError('disposed', '服务正在关闭，已取消排队轮次')
           }
         }
 
-        const postLimiterDisabled = this.registry.getBatchDisabledScope(bot.id, batchItems)
-        if (postLimiterDisabled) {
-          throw createDisabledAbortError(postLimiterDisabled)
-        }
-        if (this.registry.isBatchUserCancelled(batchItems)) {
-          throw createUserCancelAbortError()
-        }
-        if (pruneRecalledFromBatch()) {
-          throw createRecalledAbortError()
-        }
+        assertBatchNotCancelled(true)
         latestItem = batchItems[batchItems.length - 1] ?? latestItem
         effectiveDecision = buildEffectiveDecision(batchItems)
 
@@ -1223,16 +1249,7 @@ export class InboundPipeline {
           acquired.sessionId,
           acquired.agent.session,
         )
-        const postPromptDisabled = this.registry.getBatchDisabledScope(bot.id, batchItems)
-        if (postPromptDisabled) {
-          throw createDisabledAbortError(postPromptDisabled)
-        }
-        if (this.registry.isBatchUserCancelled(batchItems)) {
-          throw createUserCancelAbortError()
-        }
-        if (pruneRecalledFromBatch()) {
-          throw createRecalledAbortError()
-        }
+        assertBatchNotCancelled(true)
         latestItem = batchItems[batchItems.length - 1] ?? latestItem
         effectiveDecision = buildEffectiveDecision(batchItems)
         if (batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {

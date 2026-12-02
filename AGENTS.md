@@ -34,7 +34,7 @@ WorkMate 是基于 DeepSeek Harness (MIT) 内核构建的独立「数字伙伴�
 
 - **目录组织约定**：同类多实现模块统一采用子目录分组（`packages/<类别>/<实现>`，如 `packages/channels/lark`、`packages/runtimes/*`），禁止使用连字符平铺（如 `channel-xxx`）。
 - **防腐层与能力驱动**：`packages/channels/lark` 不得依赖任何 `@deepseek-ai/*` 包；工作台与前端统一经 `RuntimeCatalog` / `/api/workmate/runtimes` 动态发现运行时能力，禁止硬编码引擎分支或各 Agent 私有记忆路径。
-- **整洁架构与代码设计红线**：新增或重构代码必须遵守 [docs/guidelines/code-design.md](./docs/guidelines/code-design.md)（单一职责高内聚拆分、源码文件 > 600 行评估拆分 / > 1,000 行禁继续堆砌、函数简洁低嵌套、SSOT 零复制粘贴、零死代码、SQLite 聚合下推与内存/定时器有界可回收、宿主兼容隔离与异常显式传播）。
+- **整洁架构与代码设计红线**：新增或重构代码必须遵守 [docs/guidelines/code-design.md](./docs/guidelines/code-design.md)（单一职责高内聚拆分、源码文件 > 2,000 行评估拆分 / > 3,000 行禁继续堆砌且避免机械拆散、函数简洁低嵌套、SSOT 零复制粘贴、零死代码、SQLite 聚合下推与内存/定时器有界可回收、宿主兼容隔离与异常显式传播）。
 - **鉴权与会话安全**：`/api/workmate/*` 与 `/api/workmate-rpc` 必须显式执行 `ctx.connection.admit(req)` 或受限 CLI Bearer Token 的 fail-closed 鉴权；敏感端点严格限定 Owner，绝不向群聊消息泄露主 `launchToken`。
 - **UI 规范与验收标准一致**：修改 `packages/ui` 与 `packages/brand` 必须遵守 [docs/guidelines/ui.md](./docs/guidelines/ui.md)（简洁美观、信息减法优先、复用 `--dsw-*` 令牌零硬编码颜色、所有页面共用统一自适应 `.fb-container`、局部交互不扰全局、配置控件右对齐与原位下钻防双弹框）。
 - **开源与隐私红线**：仓库面向 GitHub 公开，严禁提交真实凭据、Token、运行期状态文件、真实飞书 ID（`cli_*`/`ou_*`/`oc_*`/`on_*`/`om_*`）、真实群名、宿主机真实路径或未脱敏媒体资源，提交前必过 `pnpm run check:privacy`（详见 [SECURITY.md](./SECURITY.md)）。

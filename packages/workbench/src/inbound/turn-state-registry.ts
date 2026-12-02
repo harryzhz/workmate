@@ -39,11 +39,20 @@ import type {
   PendingTurnStatus,
 } from '../types.js'
 
+import {
+  clearTurnSilencedState,
+  resolveTurnCancelOutcome,
+  transitionTurnLifecycle,
+  type DisableCancelScope,
+  type TurnLifecycleState,
+} from './turn-lifecycle-state.js'
+
+export type { DisableCancelScope, TurnLifecycleState }
+export { clearTurnSilencedState, resolveTurnCancelOutcome, transitionTurnLifecycle }
+
 const ACTIVE_TURN_HEARTBEAT_PERSIST_INTERVAL_MS = 15_000
 const RECALLED_MESSAGE_TTL_MS = 10 * 60_000
 const MAX_RECALLED_MESSAGES = 2_000
-
-export type DisableCancelScope = 'group' | 'bot'
 
 export function createTraceId(): string {
   return `tr_${randomBytes(4).toString('hex')}`
@@ -236,6 +245,7 @@ export interface ActiveTurnRecord {
   interruptedAtMs?: number
   interruptKind?: PendingTurnInterruptKind
   status: PendingTurnStatus
+  lifecycleState: TurnLifecycleState
   silencedByControl: boolean
   silenceReason?: string
   cancelledByRecall: boolean
@@ -475,8 +485,9 @@ export class TurnStateRegistry {
     }
     const trimmedReason = reason?.trim()
     for (const turn of matching) {
-      turn.silencedByControl = true
-      if (trimmedReason) turn.silenceReason = trimmedReason
+      transitionTurnLifecycle(turn, 'silenced', {
+        ...(trimmedReason ? { silenceReason: trimmedReason } : {}),
+      })
     }
     return { matched: true, turnId: first.id, allowSilent: true }
   }
@@ -487,9 +498,7 @@ export class TurnStateRegistry {
     let cleared = false
     for (const turn of this.activeTurns.values()) {
       if (turn.settled || turn.sessionId !== sid) continue
-      if (turn.silencedByControl || turn.silenceReason !== undefined) {
-        turn.silencedByControl = false
-        turn.silenceReason = undefined
+      if (clearTurnSilencedState(turn)) {
         cleared = true
       }
     }
@@ -784,8 +793,7 @@ export class TurnStateRegistry {
       const chatType = turn.inboundMsg?.chatType ?? (turn.trigger === 'p2p' ? 'p2p' : 'group')
       const scope = this.getDisabledScope(turn.botId, chatType, turn.chatId)
       if (!scope) continue
-      turn.cancelledByDisable = scope
-      turn.pendingHandoff = undefined
+      transitionTurnLifecycle(turn, 'cancelled_disable', { disableScope: scope })
       cancelled += 1
       if (turn.cancelController && !turn.cancelController.signal.aborted) {
         abortedControllers.add(turn.cancelController)
@@ -878,9 +886,7 @@ export class TurnStateRegistry {
     for (const turn of this.activeTurns.values()) {
       if (turn.settled || turn.botId !== botId || turn.messageId !== messageId) continue
       matchedAny = true
-      turn.cancelledByRecall = true
-      turn.pendingHandoff = undefined
-      turn.reactionRemoved = true
+      transitionTurnLifecycle(turn, 'cancelled_recall')
       if (turn.cancelController && !turn.cancelController.signal.aborted) {
         turn.cancelController.abort(reason)
       }
@@ -941,8 +947,7 @@ export class TurnStateRegistry {
     scope: DisableCancelScope,
     summary: string,
   ): void {
-    record.cancelledByDisable = scope
-    record.pendingHandoff = undefined
+    transitionTurnLifecycle(record, 'cancelled_disable', { disableScope: scope })
     if (!this.claimActiveTurn(record)) return
     this.host.store.recordEvent({
       botId: record.botId,
@@ -958,9 +963,7 @@ export class TurnStateRegistry {
   }
 
   settleRecalledTurn(record: ActiveTurnRecord, summary: string): void {
-    record.cancelledByRecall = true
-    record.pendingHandoff = undefined
-    record.reactionRemoved = true
+    transitionTurnLifecycle(record, 'cancelled_recall')
     if (!this.claimActiveTurn(record)) return
     this.host.store.recordEvent({
       botId: record.botId,
@@ -976,8 +979,7 @@ export class TurnStateRegistry {
   }
 
   settleUserCancelledTurn(record: ActiveTurnRecord, summary: string): void {
-    record.cancelledByUser = true
-    record.pendingHandoff = undefined
+    transitionTurnLifecycle(record, 'cancelled_user')
     if (!this.claimActiveTurn(record)) return
     this.host.store.recordEvent({
       botId: record.botId,
@@ -999,8 +1001,7 @@ export class TurnStateRegistry {
   ): void {
     if (record.settled) return
     const preserveLiveAgents = Boolean(options.preserveLiveAgents)
-    record.settled = true
-    record.reactionRemoved = true
+    transitionTurnLifecycle(record, 'suspended_reload', { settle: true })
     record.status = 'interrupted'
     record.interruptedAtMs = nowMs
     record.interruptKind = preserveLiveAgents ? 'hot_reload' : 'graceful_shutdown'
@@ -1025,6 +1026,7 @@ export class TurnStateRegistry {
     input: Omit<
       ActiveTurnRecord,
       | 'id'
+      | 'lifecycleState'
       | 'silencedByControl'
       | 'cancelledByRecall'
       | 'cancelledByUser'
@@ -1042,6 +1044,7 @@ export class TurnStateRegistry {
       ...input,
       id: input.id || randomUUID(),
       status: 'running',
+      lifecycleState: 'running',
       lastActivityAtMs: nowMs,
       lastPersistedActivityAtMs: nowMs,
       silencedByControl: false,
@@ -1096,9 +1099,12 @@ export class TurnStateRegistry {
     })
   }
 
-  claimActiveTurn(record: ActiveTurnRecord): boolean {
+  claimActiveTurn(
+    record: ActiveTurnRecord,
+    finalState: 'completed' | 'failed' = 'completed',
+  ): boolean {
     if (record.settled) return false
-    record.settled = true
+    transitionTurnLifecycle(record, finalState, { settle: true })
     this.activeTurns.delete(record.id)
     this.host.store.deletePendingTurn(record.id)
     this.host.onActivityChange?.()
@@ -1174,5 +1180,41 @@ export class TurnStateRegistry {
       this.settleRecalledTurn(item.activeTurn, '原消息已撤回，已从合并批次移除')
     }
     return { allRecalled: false, surviving }
+  }
+
+  /**
+   * Unified batch cancellation gate enforcing deterministic priority:
+   * `disabled > user > recalled` (with in-place recall pruning).
+   * Returns `{ abortedError }` when the whole batch must stop, or `{ surviving }`
+   * when execution can continue.
+   */
+  evaluateBatchCancellation(
+    botId: string,
+    items: readonly QueuedWorkerTurnItem[],
+    options: {
+      readonly createUserCancelError: () => TurnAbortedError
+      readonly pruneRecalled?: boolean
+    },
+  ):
+    | { readonly abortedError: TurnAbortedError }
+    | { readonly abortedError?: undefined; readonly surviving: readonly QueuedWorkerTurnItem[] } {
+    const disabledScope = this.getBatchDisabledScope(botId, items)
+    if (disabledScope) {
+      return { abortedError: createDisabledAbortError(disabledScope) }
+    }
+    if (this.isBatchUserCancelled(items)) {
+      return { abortedError: options.createUserCancelError() }
+    }
+    if (options.pruneRecalled !== false) {
+      const pruned = this.pruneRecalledBatchItems(botId, items)
+      if (pruned.allRecalled) {
+        return { abortedError: createRecalledAbortError() }
+      }
+      return { surviving: pruned.surviving }
+    }
+    if (items.every((i) => this.isTurnRecalled(botId, i))) {
+      return { abortedError: createRecalledAbortError() }
+    }
+    return { surviving: items }
   }
 }
