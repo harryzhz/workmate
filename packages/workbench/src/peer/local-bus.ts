@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
-  PeerArtifactRefSchema,
   composePeerAskPrompt,
   findLastHumanSenderInHistory,
   isGroupEnabled,
@@ -24,7 +23,15 @@ import { linkAbortSignals, type ExecutingTurnContext } from '../inbound/turn-sta
 import type { AgentDecision, SessionCoordinator } from '../session-coordinator.js'
 import type { LarkBridgeStore } from '../store.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
-import { PeerCollabError, type PeerCollabService } from './collab-service.js'
+import type { PeerCollabService } from './collab-service.js'
+import {
+  PeerCollabError,
+  findLocalBotByPeer,
+  findReciprocalPeerEntry,
+  normalizePeerArtifacts,
+  resolveTargetCollabPeer,
+  withTimeout,
+} from './helpers.js'
 import type {
   MultiMentionArbitrationResult,
   PeerAskRequestInput,
@@ -72,45 +79,6 @@ export interface LocalPeerBusHost {
   ) => Promise<string>
 }
 
-async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      work,
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), timeoutMs)
-        timer.unref?.()
-      }),
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-function normalizeAskArtifacts(raw: readonly unknown[] | undefined): PeerArtifactRef[] {
-  if (!Array.isArray(raw) || raw.length === 0) return []
-  const out: PeerArtifactRef[] = []
-  for (const item of raw) {
-    if (out.length >= 12) break
-    const parsed = PeerArtifactRefSchema.safeParse(item)
-    if (!parsed.success) {
-      throw new PeerCollabError(
-        'invalid_artifact',
-        `产物引用格式无效：${parsed.error.issues[0]?.message ?? 'unknown'}`,
-        400,
-      )
-    }
-    if (parsed.data.value.trim()) {
-      out.push({
-        kind: parsed.data.kind,
-        value: parsed.data.value.trim(),
-        ...(parsed.data.label?.trim() ? { label: parsed.data.label.trim() } : {}),
-      })
-    }
-  }
-  return out
-}
-
 function clampAskTimeout(rawMs: number | undefined): number {
   if (rawMs === undefined || !Number.isFinite(rawMs)) return DEFAULT_PEER_ASK_TIMEOUT_MS
   return Math.min(MAX_PEER_ASK_TIMEOUT_MS, Math.max(MIN_PEER_ASK_TIMEOUT_MS, Math.round(rawMs)))
@@ -135,33 +103,6 @@ export class LocalPeerBus {
     return this.activeAsksById.size
   }
 
-  private findLocalBotByIdentifier(
-    query: { readonly openId?: string; readonly larkAppId?: string; readonly botId?: string },
-    statuses: readonly LarkBotStatus[],
-    bots: readonly LarkBotConfig[],
-  ): { readonly bot: LarkBotConfig; readonly status?: LarkBotStatus } | undefined {
-    if (query.botId?.trim()) {
-      const bot = bots.find((b) => b.id === query.botId!.trim())
-      if (bot) {
-        return { bot, status: statuses.find((s) => s.botId === bot.id) }
-      }
-    }
-    if (query.openId?.trim()) {
-      const status = statuses.find((s) => s.botOpenId && s.botOpenId === query.openId!.trim())
-      if (status) {
-        const bot = bots.find((b) => b.id === status.botId)
-        if (bot) return { bot, status }
-      }
-    }
-    if (query.larkAppId?.trim()) {
-      const bot = bots.find((b) => b.larkAppId === query.larkAppId!.trim())
-      if (bot) {
-        return { bot, status: statuses.find((s) => s.botId === bot.id) }
-      }
-    }
-    return undefined
-  }
-
   /**
    * Returns true when `peerOpenId` (or `larkAppId`) resolves to an enabled,
    * connected local bot in this WorkMate process whose group `chatId` is
@@ -173,7 +114,7 @@ export class LocalPeerBus {
   ): { readonly bot: LarkBotConfig; readonly status: LarkBotStatus; readonly group: LarkGroupConfig } | undefined {
     const statuses = this.host.connections.listBotStatuses()
     const bots = this.host.store.listBots()
-    const found = this.findLocalBotByIdentifier(identifier, statuses, bots)
+    const found = findLocalBotByPeer(identifier, statuses, bots)
     if (!found || !found.bot.enabled || !found.status?.connected) return undefined
     const group = this.host.store.getGroup(found.bot.id, chatId)
     if (!group || !isGroupEnabled(found.bot, group) || !group.collab?.enabled) return undefined
@@ -258,12 +199,11 @@ export class LocalPeerBus {
 
     // Verify reciprocal allowlist on target bot (fail-closed -> fall back to Feishu).
     const sourceOpenId = sourceTransport.state?.botOpenId?.trim() || msg.botOpenId?.trim() || ''
-    const reciprocalPeer = targetReady.group.collab?.peers.find(
-      (p) =>
-        (sourceOpenId && p.openId === sourceOpenId) ||
-        (sourceBot.larkAppId && p.larkAppId === sourceBot.larkAppId) ||
-        (p.localBotId && p.localBotId === sourceBot.id),
-    )
+    const reciprocalPeer = findReciprocalPeerEntry(targetReady.group.collab?.peers, {
+      botId: sourceBot.id,
+      larkAppId: sourceBot.larkAppId,
+      openId: sourceOpenId,
+    })
     if (!reciprocalPeer || reciprocalPeer.allowHandoff === false) {
       return { delivered: false }
     }
@@ -469,14 +409,7 @@ export class LocalPeerBus {
       )
     }
 
-    const q = input.to.trim()
-    const qLower = q.toLowerCase()
-    const target =
-      listed.peers.find((p) => p.openId === q) ??
-      listed.peers.find((p) => p.localBotId && p.localBotId === q) ??
-      listed.peers.find((p) => p.larkAppId && p.larkAppId === q) ??
-      listed.peers.find((p) => p.name === q) ??
-      listed.peers.find((p) => p.name.toLowerCase() === qLower)
+    const target = resolveTargetCollabPeer(listed.peers, input.to)
 
     if (!target) {
       throw new PeerCollabError(
@@ -530,12 +463,11 @@ export class LocalPeerBus {
     // Check reciprocal allowAsk opt-out if target explicitly disabled caller
     const sourceOpenId =
       this.host.connections.getTransport(sourceBotId)?.state?.botOpenId?.trim() || ''
-    const reciprocal = targetGroup?.collab?.peers.find(
-      (p) =>
-        (sourceOpenId && p.openId === sourceOpenId) ||
-        (sourceBot.larkAppId && p.larkAppId === sourceBot.larkAppId) ||
-        (p.localBotId && p.localBotId === sourceBotId),
-    )
+    const reciprocal = findReciprocalPeerEntry(targetGroup?.collab?.peers, {
+      botId: sourceBotId,
+      larkAppId: sourceBot.larkAppId,
+      openId: sourceOpenId,
+    })
     if (reciprocal && reciprocal.allowAsk === false) {
       throw new PeerCollabError(
         'peer_ask_disabled',
@@ -575,7 +507,7 @@ export class LocalPeerBus {
       )
     }
 
-    const artifacts = normalizeAskArtifacts(input.artifacts)
+    const artifacts = normalizePeerArtifacts(input.artifacts)
     const timeoutMs = clampAskTimeout(input.timeoutMs)
     const inbound = this.host.getInbound()
     const parentExecCtx = parentSessionId
