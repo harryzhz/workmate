@@ -4,6 +4,7 @@ import { TurnAbortedError } from '../turn-runner.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   closePendingTurnOrphanCot,
+  transitionTurnLifecycle,
   type ActiveTurnRecord,
   type InboundPipelineHost,
   type InflightCancelEntry,
@@ -209,8 +210,7 @@ export async function cancelTurnsByUserRequest(
   let cancelledTurns = 0
 
   for (const turn of matchedTurns) {
-    turn.cancelledByUser = true
-    turn.pendingHandoff = undefined
+    transitionTurnLifecycle(turn, 'cancelled_user')
     cancelledTurns += 1
     if (turn.sessionId) {
       targetSessionIds.add(turn.sessionId)
