@@ -33,6 +33,8 @@ export interface UserCancelTurnRequest {
 export interface UserCancelTurnResult {
   readonly cancelledTurns: number
   readonly cancelledAgent: boolean
+  /** Number of visible native Feishu CoT bubbles confirmed closed as interrupted. */
+  readonly closedCotBubbles?: number
 }
 
 interface TurnMatchCandidate {
@@ -208,6 +210,7 @@ export async function cancelTurnsByUserRequest(
   if (knownSessionId) targetSessionIds.add(knownSessionId)
 
   let cancelledTurns = 0
+  let closedCotBubbles = 0
 
   for (const turn of matchedTurns) {
     transitionTurnLifecycle(turn, 'cancelled_user')
@@ -226,6 +229,9 @@ export async function cancelTurnsByUserRequest(
           .closeTurnCot(turn, 'interrupted', {
             notice: USER_CANCEL_COT_NOTICE,
             timeoutMs: USER_CANCEL_COT_CLOSE_TIMEOUT_MS,
+          })
+          .then((closed) => {
+            if (closed) closedCotBubbles += 1
           })
           .catch(() => {
             // CoT closure is cosmetic; never block /stop acknowledgement.
@@ -271,9 +277,13 @@ export async function cancelTurnsByUserRequest(
     }
     if (pending.cotId && pending.cotMessageId && transport) {
       cotCloseTasks.push(
-        closePendingTurnOrphanCot(transport, pending, 'error', USER_CANCEL_COT_NOTICE).catch(() => {
-          // Best-effort cleanup of persisted CoT bubble.
-        }),
+        closePendingTurnOrphanCot(transport, pending, 'error', USER_CANCEL_COT_NOTICE)
+          .then((closed) => {
+            if (closed) closedCotBubbles += 1
+          })
+          .catch(() => {
+            // Best-effort cleanup of persisted CoT bubble.
+          }),
       )
     }
     host.store.recordEvent({
@@ -318,5 +328,5 @@ export async function cancelTurnsByUserRequest(
     )
   }
 
-  return { cancelledTurns, cancelledAgent }
+  return { cancelledTurns, cancelledAgent, closedCotBubbles }
 }

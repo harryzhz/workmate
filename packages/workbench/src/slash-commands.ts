@@ -33,6 +33,8 @@ export interface SlashCommandHost {
   runTurn(agent: Agent, content: ContentBlock[]): Promise<string>
 }
 
+export const STOP_ACK_REACTION_EMOJI = 'OK'
+
 export interface SlashCommandInput {
   readonly bot: LarkBotConfig
   readonly group?: LarkGroupConfig
@@ -50,6 +52,8 @@ export interface SlashCommandInput {
   readonly silentIfIdle?: boolean
   readonly onCancelResult?: (result: UserCancelTurnResult) => void
   readonly reply: (text: string) => Promise<void>
+  /** Add a lightweight confirmation reaction to the command message; returns true if accepted. */
+  readonly react?: (emojiType: string) => Promise<boolean>
   readonly sendDirectMessage?: (openId: string, text: string) => Promise<void>
 }
 
@@ -172,6 +176,14 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
         const stopped = res.cancelledTurns > 0 || res.cancelledAgent
         if (!stopped && input.silentIfIdle) {
           return
+        }
+        if (stopped && (res.closedCotBubbles ?? 0) > 0 && input.react) {
+          // CoT bubble already rendered the interrupted terminal state; acknowledge
+          // with a lightweight reaction so top-level /stop messages do not spawn stray topics.
+          const reacted = await input.react(STOP_ACK_REACTION_EMOJI).catch(() => false)
+          if (reacted) {
+            return
+          }
         }
         await reply(stopped ? '已停止当前任务。' : '当前没有运行中的任务。')
         return

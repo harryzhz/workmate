@@ -382,9 +382,9 @@ export async function closePendingTurnOrphanCot(
   turn: Pick<LarkPendingTurn, 'cotId' | 'cotMessageId'>,
   reason: 'done' | 'error',
   notice?: string,
-): Promise<void> {
-  if (!transport || !turn.cotId || !turn.cotMessageId) return
-  await closeOrphanCotBubble(transport, {
+): Promise<boolean> {
+  if (!transport || !turn.cotId || !turn.cotMessageId) return false
+  return closeOrphanCotBubble(transport, {
     cotId: turn.cotId,
     messageId: turn.cotMessageId,
     reason,

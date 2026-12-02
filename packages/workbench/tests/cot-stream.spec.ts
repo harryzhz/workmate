@@ -937,6 +937,9 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
     readonly p2pSessionMode?: 'chat' | 'per_message'
     readonly groupSessionMode?: 'thread' | 'per_message' | 'chat'
     readonly autoAbortOnCancel?: boolean
+    readonly cotEnabled?: boolean
+    readonly addReaction?: (messageId: string, emojiType: string) => Promise<string | undefined>
+    readonly cotOverrides?: Parameters<typeof createMockCotTransport>[0]
   } = {}) {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
@@ -1099,7 +1102,7 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
         p2pSessionMode: options.p2pSessionMode ?? 'chat',
         groupSessionMode: options.groupSessionMode ?? 'thread',
         useInteractiveCard: false,
-        cotEnabled: true,
+        cotEnabled: options.cotEnabled ?? true,
         cotToolResultEnabled: true,
         receivedReactionEmoji: 'OnIt',
       }),
@@ -1120,8 +1123,9 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
     )
 
     const sentReplies: SendLarkReplyInput[] = []
+    const addedReactions: Array<{ messageId: string; emojiType: string }> = []
     const removedReactions: Array<{ messageId: string; reactionId: string }> = []
-    const cotMock = createMockCotTransport()
+    const cotMock = createMockCotTransport(options.cotOverrides)
     let reactSeq = 0
     const fakeTransport = {
       state: { botOpenId: 'ou_bot_stop', connected: true },
@@ -1129,7 +1133,13 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
         sentReplies.push(input)
         return { messageId: `om_reply_${sentReplies.length}` }
       }),
-      addReaction: vi.fn(async () => `react_${++reactSeq}`),
+      addReaction: vi.fn(async (messageId: string, emojiType: string) => {
+        addedReactions.push({ messageId, emojiType })
+        if (options.addReaction) {
+          return options.addReaction(messageId, emojiType)
+        }
+        return `react_${++reactSeq}`
+      }),
       removeReaction: vi.fn(async (messageId: string, reactionId: string) => {
         removedReactions.push({ messageId, reactionId })
       }),
@@ -1157,13 +1167,14 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
       bot,
       fakeTransport,
       sentReplies,
+      addedReactions,
       removedReactions,
       cotMock,
       createdAgents,
     }
   }
 
-  it('immediately aborts the active turn on @bot /stop, closes CoT as interrupted, sends only one reply, and records no error', async () => {
+  it('immediately aborts the active turn on @bot /stop, closes CoT as interrupted, acknowledges via OK reaction without reply spam, and records no error', async () => {
     const h = createCancellablePipelineHarness()
     try {
       const turn1Promise = h.manager.handleInbound(h.bot.id, h.fakeTransport, {
@@ -1217,9 +1228,9 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
       expect(h.createdAgents[0]!.followupCalls).toHaveLength(1)
       expect(h.createdAgents[0]!.cancelCalls.length).toBeGreaterThanOrEqual(1)
 
-      // Exactly ONE Feishu reply (no duplicate from interrupted turn cleanup).
-      expect(h.sentReplies).toHaveLength(1)
-      expect(h.sentReplies[0]!.text).toBe('已停止当前任务。')
+      // CoT bubble already displays interrupted terminal state -> acknowledge /stop via OK reaction only (zero reply spam).
+      expect(h.sentReplies).toHaveLength(0)
+      expect(h.addedReactions).toContainEqual({ messageId: 'om_stop_click', emojiType: 'OK' })
 
       // CoT bubble closed with RUN_FINISHED(status: 'interrupted') + completeCotMessage('error').
       const runFinishedEvents = h.cotMock.appended
@@ -1258,8 +1269,8 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
       })
       expect(h.createdAgents[0]!.followupCalls).toHaveLength(1)
       expect(h.cotMock.created).toHaveLength(1)
-      expect(h.sentReplies).toHaveLength(2)
-      expect(h.sentReplies[1]!.text).toBe('当前没有运行中的任务。')
+      expect(h.sentReplies).toHaveLength(1)
+      expect(h.sentReplies[0]!.text).toBe('当前没有运行中的任务。')
     } finally {
       await h.manager.stop()
       h.store.close()
@@ -1336,8 +1347,8 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
       await Promise.all([turn1, turn2])
 
       expect(h.createdAgents[0]!.followupCalls).toHaveLength(1)
-      expect(h.sentReplies).toHaveLength(1)
-      expect(h.sentReplies[0]!.text).toBe('已停止当前任务。')
+      expect(h.sentReplies).toHaveLength(0)
+      expect(h.addedReactions).toContainEqual({ messageId: 'om_q_stop', emojiType: 'OK' })
       expect(h.removedReactions.map((r) => r.messageId).sort()).toEqual(['om_q_1', 'om_q_2'])
     } finally {
       await h.manager.stop()
@@ -1389,14 +1400,14 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
       })
       await p2pTurn
 
-      expect(p2p.sentReplies).toHaveLength(1)
-      expect(p2p.sentReplies[0]!.text).toBe('已停止当前任务。')
+      expect(p2p.sentReplies).toHaveLength(0)
+      expect(p2p.addedReactions).toContainEqual({ messageId: 'om_p2p_stop', emojiType: 'OK' })
     } finally {
       await p2p.manager.stop()
       p2p.store.close()
     }
 
-    // 2. Group top-level /stop (mobile Feishu bug) stops only same sender's thread, leaving other user untouched
+    // 2. Group top-level /stop (mobile Feishu bug) stops only same sender's thread, acknowledges via OK reaction without spawning a stray top-level topic, and leaves other user untouched
     const grp = createCancellablePipelineHarness()
     try {
       const turnA = grp.manager.handleInbound(grp.bot.id, grp.fakeTransport, {
@@ -1466,13 +1477,196 @@ describe('CoT /stop and /cancel immediate single-reply turn termination', () => 
       agentB!.finishTurn(agentB!.followupCalls[0]!.turn, '用户 B 的最终回复')
       await turnB
 
-      expect(grp.sentReplies.map((r) => r.text)).toEqual([
-        '已停止当前任务。',
-        '用户 B 的最终回复',
-      ])
+      expect(grp.addedReactions).toContainEqual({ messageId: 'om_mobile_stop', emojiType: 'OK' })
+      expect(grp.sentReplies.map((r) => r.text)).toEqual(['用户 B 的最终回复'])
     } finally {
       await grp.manager.stop()
       grp.store.close()
+    }
+  })
+
+  it('falls back to text stop reply when no CoT bubble was closed or reaction ack fails', async () => {
+    // 1. CoT disabled -> no CoT bubble closed, must send text reply
+    const noCot = createCancellablePipelineHarness({ cotEnabled: false })
+    try {
+      const turn = noCot.manager.handleInbound(noCot.bot.id, noCot.fakeTransport, {
+        botId: noCot.bot.id,
+        larkAppId: noCot.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_nocot_1',
+        chatId: 'oc_group_nocot',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_nocot_root',
+        threadId: 'omt_nocot_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 普通任务',
+        rawContent: '{"text":"@_user_1 普通任务"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      for (let i = 0; i < 40 && noCot.createdAgents.length === 0; i += 1) {
+        await sleep(10)
+      }
+      await sleep(20)
+
+      await noCot.manager.handleInbound(noCot.bot.id, noCot.fakeTransport, {
+        botId: noCot.bot.id,
+        larkAppId: noCot.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_nocot_stop',
+        chatId: 'oc_group_nocot',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_nocot_root',
+        threadId: 'omt_nocot_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      await turn
+
+      expect(noCot.cotMock.created).toHaveLength(0)
+      expect(noCot.addedReactions.some((r) => r.messageId === 'om_nocot_stop')).toBe(false)
+      expect(noCot.sentReplies.map((r) => r.text)).toEqual(['已停止当前任务。'])
+    } finally {
+      await noCot.manager.stop()
+      noCot.store.close()
+    }
+
+    // 2. CoT bubble closed, but addReaction returns undefined -> gracefully falls back to text reply
+    const failedReact = createCancellablePipelineHarness({
+      addReaction: async (messageId) => (messageId === 'om_react_fail_stop' ? undefined : 'rx_ok'),
+    })
+    try {
+      const turn = failedReact.manager.handleInbound(failedReact.bot.id, failedReact.fakeTransport, {
+        botId: failedReact.bot.id,
+        larkAppId: failedReact.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_react_fail_1',
+        chatId: 'oc_group_rfail',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_rfail_root',
+        threadId: 'omt_rfail_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 表情失败兜底',
+        rawContent: '{"text":"@_user_1 表情失败兜底"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      for (let i = 0; i < 40 && failedReact.cotMock.created.length === 0; i += 1) {
+        await sleep(10)
+      }
+
+      await failedReact.manager.handleInbound(failedReact.bot.id, failedReact.fakeTransport, {
+        botId: failedReact.bot.id,
+        larkAppId: failedReact.bot.larkAppId,
+        botOpenId: 'ou_bot_stop',
+        messageId: 'om_react_fail_stop',
+        chatId: 'oc_group_rfail',
+        chatType: 'group',
+        msgType: 'text',
+        rootId: 'om_rfail_root',
+        threadId: 'omt_rfail_1',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+      await turn
+
+      expect(failedReact.addedReactions).toContainEqual({
+        messageId: 'om_react_fail_stop',
+        emojiType: 'OK',
+      })
+      expect(failedReact.sentReplies.map((r) => r.text)).toEqual(['已停止当前任务。'])
+    } finally {
+      await failedReact.manager.stop()
+      failedReact.store.close()
+    }
+
+    // 3. CoT remote close fails (both appendCotEvents and completeCotMessage reject) -> falls back to text reply
+    let appendCalls = 0
+    const failedCotClose = createCancellablePipelineHarness({
+      cotOverrides: {
+        appendCotEvents: vi.fn(async () => {
+          appendCalls += 1
+          if (appendCalls > 1) throw new Error('cot append network error')
+          return { alreadyTerminal: false }
+        }),
+        completeCotMessage: vi.fn(async () => {
+          throw new Error('cot complete network error')
+        }),
+      },
+    })
+    try {
+      const turn = failedCotClose.manager.handleInbound(
+        failedCotClose.bot.id,
+        failedCotClose.fakeTransport,
+        {
+          botId: failedCotClose.bot.id,
+          larkAppId: failedCotClose.bot.larkAppId,
+          botOpenId: 'ou_bot_stop',
+          messageId: 'om_cotfail_1',
+          chatId: 'oc_group_cotfail',
+          chatType: 'group',
+          msgType: 'text',
+          rootId: 'om_cotfail_root',
+          threadId: 'omt_cotfail_1',
+          senderOpenId: 'ou_user_1',
+          senderType: 'user',
+          text: '@_user_1 收口失败兜底',
+          rawContent: '{"text":"@_user_1 收口失败兜底"}',
+          mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+          imageKeys: [],
+          createTimeMs: Date.now(),
+        },
+      )
+      for (let i = 0; i < 40 && failedCotClose.cotMock.created.length === 0; i += 1) {
+        await sleep(10)
+      }
+
+      await failedCotClose.manager.handleInbound(
+        failedCotClose.bot.id,
+        failedCotClose.fakeTransport,
+        {
+          botId: failedCotClose.bot.id,
+          larkAppId: failedCotClose.bot.larkAppId,
+          botOpenId: 'ou_bot_stop',
+          messageId: 'om_cotfail_stop',
+          chatId: 'oc_group_cotfail',
+          chatType: 'group',
+          msgType: 'text',
+          rootId: 'om_cotfail_root',
+          threadId: 'omt_cotfail_1',
+          senderOpenId: 'ou_user_1',
+          senderType: 'user',
+          text: '@_user_1 /stop',
+          rawContent: '{"text":"@_user_1 /stop"}',
+          mentions: [{ key: '@_user_1', openId: 'ou_bot_stop', name: 'CoT-Stop' }],
+          imageKeys: [],
+          createTimeMs: Date.now(),
+        },
+      )
+      await turn
+
+      expect(failedCotClose.addedReactions.some((r) => r.messageId === 'om_cotfail_stop')).toBe(false)
+      expect(failedCotClose.sentReplies.map((r) => r.text)).toEqual(['已停止当前任务。'])
+    } finally {
+      await failedCotClose.manager.stop()
+      failedCotClose.store.close()
     }
   })
 
