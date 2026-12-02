@@ -29,10 +29,14 @@ import {
 } from './helpers.js'
 import type { LocalPeerBus } from './local-bus.js'
 import type {
+  ActivePeerAskSummary,
   MultiMentionArbitrationResult,
   PeerCollabInboundSnapshot,
   PeerCollabPipelineBridge,
   PeerHandoffDispatchInput,
+  PeerStopRequestInput,
+  PeerStopResult,
+  PeerStopScope,
   PendingPeerHandoff,
   PendingPeerHandoffFile,
 } from './types.js'
@@ -226,6 +230,263 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
       }
     }
     return total
+  }
+
+  listActivePeers(input: {
+    readonly sessionId?: string
+    readonly externalSessionId?: string
+    readonly botId?: string
+    readonly chatId?: string
+    readonly enforceCliScope?: boolean
+  }): {
+    readonly botId: string
+    readonly chatId: string
+    readonly enabled: boolean
+    readonly activeAsks: readonly ActivePeerAskSummary[]
+    readonly activeTurns: readonly {
+      readonly turnId: string
+      readonly botId: string
+      readonly botName: string
+      readonly routeKey: string
+      readonly trigger: string
+      readonly elapsedMs: number
+      readonly sessionId?: string
+    }[]
+  } {
+    const listed = this.listGroupPeers(input)
+    const nowMs = Date.now()
+    const inbound = this.host.getInbound()
+    const allowedLocalBotIds = new Set<string>([listed.botId])
+    const botNameById = new Map<string, string>()
+    const selfBot = this.host.store.getBot(listed.botId)
+    if (selfBot) botNameById.set(selfBot.id, selfBot.name)
+    for (const p of listed.peers) {
+      if (p.localBotId) {
+        allowedLocalBotIds.add(p.localBotId)
+        botNameById.set(p.localBotId, p.name)
+      }
+    }
+
+    const activeAsks = this.localBus?.listActiveAsks({ chatId: listed.chatId, nowMs }) ?? []
+    const activeTurns = (inbound.listActiveTurnSummaries?.(nowMs) ?? [])
+      .filter((t) => t.chatId === listed.chatId && allowedLocalBotIds.has(t.botId))
+      .map((t) => ({
+        turnId: t.id,
+        botId: t.botId,
+        botName: botNameById.get(t.botId) ?? this.host.store.getBot(t.botId)?.name ?? t.botId,
+        routeKey: t.routeKey,
+        trigger: t.trigger,
+        elapsedMs: Math.max(0, nowMs - t.startedAtMs),
+        ...(t.sessionId ? { sessionId: t.sessionId } : {}),
+      }))
+
+    return {
+      botId: listed.botId,
+      chatId: listed.chatId,
+      enabled: listed.enabled,
+      activeAsks,
+      activeTurns,
+    }
+  }
+
+  /**
+   * Precisely stops a single collaborating peer agent (or a single in-flight
+   * `peer ask` delegation by `askId`) without interrupting the caller or other
+   * parallel peers in the same chat/thread.
+   */
+  async stopSinglePeer(input: PeerStopRequestInput): Promise<PeerStopResult> {
+    const scopeInfo = this.resolveScopedTarget({
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.externalSessionId ? { externalSessionId: input.externalSessionId } : {}),
+      ...(input.botId ? { botId: input.botId } : {}),
+      ...(input.chatId ? { chatId: input.chatId } : {}),
+      ...(input.enforceCliScope ? { enforceCliScope: true } : {}),
+    })
+    const listed = this.listGroupPeers({
+      botId: scopeInfo.botId,
+      chatId: scopeInfo.chatId,
+    })
+    if (!listed.enabled) {
+      throw new PeerCollabError(
+        'collab_disabled',
+        '当前群聊未开启多智能体协作（可在群配置「实验性 → 多智能体协作」中启用）',
+        403,
+      )
+    }
+
+    const rawTo = input.to?.trim() || ''
+    const inferredAskId =
+      input.askId?.trim() || (/^ask_[a-z0-9-]+$/i.test(rawTo) ? rawTo : '')
+    const targetQuery = inferredAskId && !input.askId?.trim() ? '' : rawTo
+    if (!inferredAskId && !targetQuery) {
+      throw new PeerCollabError(
+        'missing_target',
+        '请指定要精准停止的单个伙伴名称/botId/openId（--to）或后台问询 ID（--ask-id）',
+        400,
+      )
+    }
+
+    const effectiveScope: PeerStopScope =
+      input.scope ?? (inferredAskId && !targetQuery ? 'ask' : 'all')
+    const threadAnchor = input.rootId || input.threadId || scopeInfo.threadId || scopeInfo.replyToMessageId
+    const selfBot = this.host.store.getBot(scopeInfo.botId)
+    const selfOpenId =
+      this.host.connections.getTransport(scopeInfo.botId)?.state?.botOpenId?.trim() || undefined
+
+    // Case 1: Explicit askId stop (strictly scoped to current chatId).
+    if (inferredAskId && !targetQuery) {
+      if (!this.localBus) {
+        throw new PeerCollabError('peer_stop_unavailable', '同机协作总线未就绪，无法停止后台问询', 503)
+      }
+      const askCancel = this.localBus.cancelTargetPeerAsks({
+        chatId: scopeInfo.chatId,
+        askId: inferredAskId,
+        reason: `精准停止后台委派 ${inferredAskId}`,
+      })
+      const targetMeta = askCancel.matchedTargets[0]
+      const targetName = targetMeta?.botName || inferredAskId
+      const stopped = askCancel.cancelledCount > 0
+      if (stopped) {
+        this.host.store.recordPeerCollabEvent?.({
+          kind: 'cancel',
+          mode: 'local',
+          fromBotId: scopeInfo.botId,
+          ...(selfOpenId ? { fromOpenId: selfOpenId } : {}),
+          ...(targetMeta?.botId ? { toBotId: targetMeta.botId } : {}),
+          ...(targetMeta?.openId ? { toOpenId: targetMeta.openId } : {}),
+          chatId: scopeInfo.chatId,
+          ...(threadAnchor ? { threadAnchor } : {}),
+          status: 'cancelled',
+          summary: `精准停止后台问询 ${inferredAskId}（目标：${targetName}）`,
+        })
+      }
+      return {
+        stopped,
+        botId: scopeInfo.botId,
+        chatId: scopeInfo.chatId,
+        scope: 'ask',
+        target: {
+          ...(targetMeta?.botId ? { botId: targetMeta.botId } : {}),
+          ...(targetMeta?.openId ? { openId: targetMeta.openId } : {}),
+          name: targetName,
+        },
+        cancelledAsks: askCancel.cancelledCount,
+        cancelledAskIds: askCancel.cancelledAskIds,
+        cancelledTurns: 0,
+        message: stopped
+          ? `已精准停止「${targetName}」的后台问询（${inferredAskId}），其他伙伴不受影响。`
+          : `未找到运行中的后台问询 "${inferredAskId}"（可能已结束或不属于当前群聊）。`,
+      }
+    }
+
+    // Case 2: Target peer stop (supports whitelisted peer or self).
+    const cleanQuery = targetQuery.replace(/^@/, '')
+    const queryLower = cleanQuery.toLowerCase()
+    const isSelfTarget =
+      Boolean(selfBot) &&
+      (cleanQuery === scopeInfo.botId ||
+        (selfOpenId && cleanQuery === selfOpenId) ||
+        queryLower === selfBot!.name.trim().toLowerCase() ||
+        cleanQuery === selfBot!.larkAppId)
+
+    let targetBotId: string | undefined
+    let targetOpenId: string | undefined
+    let targetName: string
+
+    if (isSelfTarget && selfBot) {
+      targetBotId = selfBot.id
+      targetOpenId = selfOpenId
+      targetName = selfBot.name
+    } else {
+      const peer = resolveTargetCollabPeer(listed.peers, cleanQuery)
+      if (!peer) {
+        throw new PeerCollabError(
+          'peer_not_whitelisted',
+          `目标伙伴 "${targetQuery}" 不在本群多智能体协作白名单中，请先运行 \`workmate peer list\` 确认伙伴名称`,
+          403,
+        )
+      }
+      if (!peer.isLocal || !peer.localBotId) {
+        throw new PeerCollabError(
+          'peer_stop_local_only',
+          `目标伙伴「${peer.name}」为跨机部署，无法从本机直接终止；请在飞书话题中直接发送 \`@${peer.name} /stop\` 精准停止该伙伴`,
+          400,
+        )
+      }
+      targetBotId = peer.localBotId
+      targetOpenId = peer.openId
+      targetName = peer.name
+    }
+
+    let cancelledAsks = 0
+    let cancelledAskIds: readonly string[] = []
+    if ((effectiveScope === 'all' || effectiveScope === 'ask') && this.localBus) {
+      const askCancel = this.localBus.cancelTargetPeerAsks({
+        chatId: scopeInfo.chatId,
+        ...(inferredAskId ? { askId: inferredAskId } : {}),
+        ...(targetBotId ? { targetBotId } : {}),
+        ...(targetOpenId ? { targetOpenId } : {}),
+        ...(threadAnchor ? { threadAnchor } : {}),
+        reason: `精准停止单个协作伙伴「${targetName}」`,
+      })
+      cancelledAsks = askCancel.cancelledCount
+      cancelledAskIds = askCancel.cancelledAskIds
+    }
+
+    let cancelledTurns = 0
+    if ((effectiveScope === 'all' || effectiveScope === 'turn') && targetBotId) {
+      const inbound = this.host.getInbound()
+      if (typeof inbound.cancelThreadForBot === 'function') {
+        cancelledTurns = await inbound.cancelThreadForBot({
+          botId: targetBotId,
+          chatId: scopeInfo.chatId,
+          ...(input.threadId ? { threadId: input.threadId } : scopeInfo.threadId ? { threadId: scopeInfo.threadId } : {}),
+          ...(input.rootId ? { rootId: input.rootId } : {}),
+          ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+        })
+      }
+    }
+
+    const stopped = cancelledAsks > 0 || cancelledTurns > 0
+    if (stopped) {
+      const parts: string[] = []
+      if (cancelledAsks > 0) parts.push(`${cancelledAsks} 个后台问询`)
+      if (cancelledTurns > 0) parts.push(`${cancelledTurns} 个执行轮次`)
+      this.host.store.recordPeerCollabEvent?.({
+        kind: 'cancel',
+        mode: 'local',
+        fromBotId: scopeInfo.botId,
+        ...(selfOpenId ? { fromOpenId: selfOpenId } : {}),
+        ...(targetBotId ? { toBotId: targetBotId } : {}),
+        ...(targetOpenId ? { toOpenId: targetOpenId } : {}),
+        chatId: scopeInfo.chatId,
+        ...(threadAnchor ? { threadAnchor } : {}),
+        status: 'cancelled',
+        summary: `精准停止「${targetName}」（取消 ${parts.join('、')}）`,
+      })
+    }
+
+    const detailParts: string[] = []
+    if (cancelledAsks > 0) detailParts.push(`${cancelledAsks} 个后台问询`)
+    if (cancelledTurns > 0) detailParts.push(`${cancelledTurns} 个执行轮次`)
+
+    return {
+      stopped,
+      botId: scopeInfo.botId,
+      chatId: scopeInfo.chatId,
+      scope: effectiveScope,
+      target: {
+        ...(targetBotId ? { botId: targetBotId } : {}),
+        ...(targetOpenId ? { openId: targetOpenId } : {}),
+        name: targetName,
+      },
+      cancelledAsks,
+      cancelledAskIds,
+      cancelledTurns,
+      message: stopped
+        ? `已精准停止「${targetName}」（取消 ${detailParts.join('、')}），其他伙伴不受影响。`
+        : `「${targetName}」当前没有运行中的任务。`,
+    }
   }
 
   private resolveScopedTarget(input: {

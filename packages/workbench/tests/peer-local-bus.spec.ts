@@ -10,6 +10,7 @@ import {
 import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
 import { PeerCollabService } from '../src/peer/collab-service.js'
 import { LocalPeerBus } from '../src/peer/local-bus.js'
+import { handleSlashCommand } from '../src/slash-commands.js'
 import { LarkBridgeStore } from '../src/store.js'
 
 const tempDirs: string[] = []
@@ -455,6 +456,200 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       expect(bus.cancelSessionAsks('sess_a')).toBe(1)
       await expect(inflightAsk).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
       expect(bus.activeAskCount).toBe(0)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('precisely stops a single parallel peer ask or single peer agent without interrupting sibling agents', async () => {
+    const store = createTempStore()
+    try {
+      const { botA } = seedTwoLocalBots(store)
+      const transportA = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+      const transportB = { state: { botOpenId: 'ou_beta' } } as unknown as LarkBotTransport
+      const transportC = { state: { botOpenId: 'ou_gamma' } } as unknown as LarkBotTransport
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+          { botId: 'bot-c', larkAppId: 'cli_c', name: 'Gamma', enabled: true, connected: true, botOpenId: 'ou_gamma', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) =>
+          id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : id === 'bot-c' ? transportC : undefined,
+        ),
+        transportFor: vi.fn((b: { id: string }) => (b.id === 'bot-b' ? transportB : b.id === 'bot-c' ? transportC : transportA)),
+      }
+
+      const facade = {
+        resolveCliSessionIdentity: vi.fn((sid?: string) => ({
+          provided: Boolean(sid),
+          canonicalSessionId: sid,
+        })),
+        resolveAgentContext: vi.fn(() => ({
+          bound: true,
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          replyToMessageId: 'om_root_1',
+          replyInThread: true,
+          threadId: 'omt_1',
+        })),
+      }
+
+      const cancelThreadForBot = vi.fn(async () => 0)
+      const inbound = {
+        getExecutingTurnContext: vi.fn(() => ({
+          botId: 'bot-a',
+          larkAppId: 'cli_a',
+          chatId: 'oc_team',
+          chatType: 'group',
+          senderOpenId: 'ou_harry_in_a',
+          senderType: 'user',
+          routeKey: 'cli_a:oc_team:om_root_1',
+          messageId: 'om_root_1',
+          rootId: 'om_root_1',
+          threadId: 'omt_1',
+          replyMode: 'new-topic',
+          replyToMessageId: 'om_root_1',
+          replyInThread: true,
+        })),
+        registerEphemeralExecutingContext: vi.fn(() => () => {}),
+        getSessionCancelSignal: vi.fn(() => undefined),
+        listActiveTurnSummaries: vi.fn(() => []),
+        cancelThreadForBot,
+      }
+
+      let resolveGamma!: (val: string) => void
+      const sessions = {
+        acquireAgent: vi.fn(async (targetBot: { id: string }) => ({
+          sessionId: `eph_${targetBot.id}`,
+          agent: { session: { id: `eph_${targetBot.id}` } },
+        })),
+        disposeEphemeral: vi.fn(async () => {}),
+      }
+
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: sessions as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+        runTurn: (agent, _content, opts) => {
+          const sid = String((agent as unknown as { session: { id: string } }).session.id)
+          return new Promise<string>((resolve, reject) => {
+            opts.cancelSignal.addEventListener(
+              'abort',
+              () => reject(opts.cancelSignal.reason ?? new Error('aborted')),
+              { once: true },
+            )
+            if (sid === 'eph_bot-c') {
+              resolveGamma = resolve
+            }
+          })
+        },
+      })
+      collabService.attachLocalBus(bus)
+
+      // Start two parallel background peer asks: Alpha -> Beta and Alpha -> Gamma
+      const askBeta = bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '核查后端慢查询',
+        enforceCliScope: true,
+      })
+      const askGamma = bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Gamma',
+        question: '核查回归测试覆盖率',
+        enforceCliScope: true,
+      })
+      await vi.waitFor(() => expect(bus.activeAskCount).toBe(2))
+
+      const active = collabService.listActivePeers({
+        sessionId: 'sess_a',
+        enforceCliScope: true,
+      })
+      expect(active.activeAsks).toHaveLength(2)
+      expect(active.activeAsks.map((a) => a.toBotId).sort()).toEqual(['bot-b', 'bot-c'])
+
+      // Precisely stop ONLY Beta -> Beta aborts, Gamma keeps running and resolves cleanly!
+      const stopBeta = await collabService.stopSinglePeer({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        enforceCliScope: true,
+      })
+      expect(stopBeta.stopped).toBe(true)
+      expect(stopBeta.cancelledAsks).toBe(1)
+      expect(stopBeta.target.botId).toBe('bot-b')
+      await expect(askBeta).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
+
+      // Gamma must still be alive and complete normally
+      expect(bus.activeAskCount).toBe(1)
+      resolveGamma('Gamma 回归测试全部通过')
+      const gammaRes = await askGamma
+      expect(gammaRes.answer).toBe('Gamma 回归测试全部通过')
+      expect(bus.activeAskCount).toBe(0)
+
+      // Audit trail recorded targeted single-agent stop
+      const cancelEvents = store.listPeerCollabEvents({ chatId: 'oc_team', kind: 'cancel' })
+      expect(cancelEvents.some((e) => e.toBotId === 'bot-b' && e.status === 'cancelled')).toBe(true)
+
+      // Cross-host peer stop fails with clear guidance
+      await expect(
+        collabService.stopSinglePeer({
+          sessionId: 'sess_a',
+          to: 'Remote',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_stop_local_only', status: 400 })
+
+      // Slash command `@Alpha /stop Beta` delegates targeted stop without cancelling Alpha itself
+      const cancelRouteTurns = vi.fn(async () => ({ cancelledTurns: 0, cancelledAgent: false }))
+      const stopTargetPeer = vi.fn(async (req) => collabService.stopSinglePeer(req))
+      const replies: string[] = []
+      await handleSlashCommand(
+        {
+          ctx: { agents: { get: () => undefined } } as never,
+          store,
+          runtimes: { list: vi.fn(async () => []) } as never,
+          unbindRoute: vi.fn(async () => false),
+          cancelRouteTurns,
+          stopTargetPeer,
+          sessionWebUrl: (sid) => `http://localhost/s/${sid}`,
+          runTurn: vi.fn(async () => ''),
+        },
+        {
+          bot: botA,
+          chatId: 'oc_team',
+          chatType: 'group',
+          threadId: 'omt_1',
+          rootId: 'om_root_1',
+          senderOpenId: 'ou_harry_in_a',
+          senderType: 'user',
+          command: { name: 'stop', args: 'Beta' },
+          routeKey: 'cli_a:oc_team:om_root_1',
+          workingDir: tmpdir(),
+          workspaceName: 'demo',
+          reply: async (text) => {
+            replies.push(text)
+          },
+        },
+      )
+      expect(cancelRouteTurns).not.toHaveBeenCalled()
+      expect(stopTargetPeer).toHaveBeenCalledWith(
+        expect.objectContaining({ botId: 'bot-a', chatId: 'oc_team', to: 'Beta' }),
+      )
+      expect(replies[0]).toContain('Beta')
     } finally {
       store.close()
     }

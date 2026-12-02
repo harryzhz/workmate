@@ -33,6 +33,7 @@ import {
   withTimeout,
 } from './helpers.js'
 import type {
+  ActivePeerAskSummary,
   MultiMentionArbitrationResult,
   PeerAskRequestInput,
   PeerAskResult,
@@ -51,6 +52,12 @@ const THREAD_HISTORY_LOOKUP_TIMEOUT_MS = 1_500
 
 interface ActivePeerAskState {
   readonly askId: string
+  readonly fromBotId: string
+  readonly toBotId: string
+  readonly toBotName: string
+  readonly toOpenId?: string
+  readonly startedAtMs: number
+  readonly questionPreview: string
   readonly parentSessionId?: string
   readonly ephemeralSessionId?: string
   readonly chatId: string
@@ -548,6 +555,12 @@ export class LocalPeerBus {
     const askController = new AbortController()
     const askState: ActivePeerAskState = {
       askId,
+      fromBotId: sourceBotId,
+      toBotId: targetBot.id,
+      toBotName: targetBot.name,
+      ...(target.openId ? { toOpenId: target.openId } : {}),
+      startedAtMs: startedMs,
+      questionPreview: question.slice(0, 80),
       ...(parentSessionId ? { parentSessionId } : {}),
       chatId,
       ...(threadAnchor ? { threadAnchor } : {}),
@@ -767,6 +780,114 @@ export class LocalPeerBus {
           .disposeEphemeral(ephemeralSessionId, routeKey, { archive: true })
           .catch(() => {})
       }
+    }
+  }
+
+  listActiveAsks(
+    filter: {
+      readonly chatId?: string
+      readonly threadAnchor?: string
+      readonly parentSessionId?: string
+      readonly targetBotId?: string
+      readonly nowMs?: number
+    } = {},
+  ): ActivePeerAskSummary[] {
+    const now = filter.nowMs ?? Date.now()
+    const out: ActivePeerAskSummary[] = []
+    for (const state of this.activeAsksById.values()) {
+      if (state.controller.signal.aborted) continue
+      if (filter.chatId && state.chatId !== filter.chatId) continue
+      if (filter.parentSessionId && state.parentSessionId !== filter.parentSessionId) continue
+      if (filter.threadAnchor && state.threadAnchor && state.threadAnchor !== filter.threadAnchor) {
+        continue
+      }
+      if (filter.targetBotId && state.toBotId !== filter.targetBotId) continue
+      out.push({
+        askId: state.askId,
+        fromBotId: state.fromBotId,
+        toBotId: state.toBotId,
+        toBotName: state.toBotName,
+        ...(state.toOpenId ? { toOpenId: state.toOpenId } : {}),
+        chatId: state.chatId,
+        ...(state.threadAnchor ? { threadAnchor: state.threadAnchor } : {}),
+        ...(state.parentSessionId ? { parentSessionId: state.parentSessionId } : {}),
+        depth: state.depth,
+        startedAtMs: state.startedAtMs,
+        elapsedMs: Math.max(0, now - state.startedAtMs),
+        questionPreview: state.questionPreview,
+      })
+    }
+    return out.sort((a, b) => a.startedAtMs - b.startedAtMs)
+  }
+
+  /**
+   * Precisely cancels in-flight `peer ask` delegation(s) matching a single
+   * `askId` or a single target peer (`targetBotId` / `targetOpenId`) within the
+   * scoped chat/thread/session, leaving the caller and other parallel peers untouched.
+   */
+  cancelTargetPeerAsks(filter: {
+    readonly chatId: string
+    readonly askId?: string
+    readonly targetBotId?: string
+    readonly targetOpenId?: string
+    readonly parentSessionId?: string
+    readonly threadAnchor?: string
+    readonly reason?: string
+  }): {
+    readonly cancelledCount: number
+    readonly cancelledAskIds: readonly string[]
+    readonly matchedTargets: readonly { readonly botId: string; readonly botName: string; readonly openId?: string }[]
+  } {
+    const cleanAskId = filter.askId?.trim() || ''
+    const cleanTargetBotId = filter.targetBotId?.trim() || ''
+    const cleanTargetOpenId = filter.targetOpenId?.trim() || ''
+    if (!cleanAskId && !cleanTargetBotId && !cleanTargetOpenId) {
+      return { cancelledCount: 0, cancelledAskIds: [], matchedTargets: [] }
+    }
+
+    const cancelledAskIds: string[] = []
+    const matchedById = new Map<string, { readonly botId: string; readonly botName: string; readonly openId?: string }>()
+    const abortReason = new TurnAbortedError(
+      'user',
+      filter.reason?.trim() || '已精准停止指定的单个同机后台委派任务',
+    )
+
+    for (const state of this.activeAsksById.values()) {
+      if (state.chatId !== filter.chatId) continue
+      if (filter.parentSessionId && state.parentSessionId && state.parentSessionId !== filter.parentSessionId) {
+        continue
+      }
+      if (
+        !cleanAskId &&
+        filter.threadAnchor &&
+        state.threadAnchor &&
+        state.threadAnchor !== filter.threadAnchor
+      ) {
+        continue
+      }
+      const matched = cleanAskId
+        ? state.askId === cleanAskId
+        : (Boolean(cleanTargetBotId) && state.toBotId === cleanTargetBotId) ||
+          (Boolean(cleanTargetOpenId) && state.toOpenId === cleanTargetOpenId)
+      if (!matched) continue
+
+      if (!state.controller.signal.aborted) {
+        state.controller.abort(abortReason)
+        cancelledAskIds.push(state.askId)
+        if (!matchedById.has(state.toBotId)) {
+          matchedById.set(state.toBotId, {
+            botId: state.toBotId,
+            botName: state.toBotName,
+            ...(state.toOpenId ? { openId: state.toOpenId } : {}),
+          })
+        }
+      }
+    }
+
+    return {
+      cancelledCount: cancelledAskIds.length,
+      cancelledAskIds,
+      matchedTargets: [...matchedById.values()],
     }
   }
 

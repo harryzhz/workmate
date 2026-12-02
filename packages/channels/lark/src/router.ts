@@ -3,7 +3,11 @@ import {
   replaceMentionKeysWithNames,
   stripBotMentions,
 } from './message-parser.js'
-import { isBareCollabCancelMessage } from './peer-collab.js'
+import {
+  matchesSingleAgentStopTarget,
+  parseBareCollabCancelCommand,
+  resolveMentionedStopCommand,
+} from './peer-collab.js'
 import {
   composePeerCollabTurnReminder,
   evaluateBotDirectMention,
@@ -1131,9 +1135,46 @@ function routeDirectMention(
     runtime,
   )
   const cmd = parseSlashCommand(clean)
+  if (!cmd && msg.mentions.length > 1) {
+    // Handle `@Lead /stop @Worker` on the `@Worker` side: stripping only self leaves
+    // `@Lead /stop`, so check the all-mentions-stripped command to avoid routing it to the LLM.
+    const allStrippedCmd = parseSlashCommand(stripBotMentions(msg.text, msg.mentions))
+    if (allStrippedCmd && (allStrippedCmd.name === 'stop' || allStrippedCmd.name === 'cancel')) {
+      const stopRes = resolveMentionedStopCommand({
+        msg,
+        commandArgs: allStrippedCmd.args,
+        ...(msg.botOpenId ? { selfBotOpenId: msg.botOpenId } : {}),
+      })
+      if (stopRes.role === 'ignore_target_duplicate') {
+        return { action: 'ignore', reason: 'peer_targeted_stop_delegated' }
+      }
+    }
+  }
   if (cmd) {
     const cmdRouteKey =
       groupCtx.groupSessionMode === 'chat' ? groupCtx.chatRouteKey : groupCtx.threadRouteKey
+    if (cmd.name === 'stop' || cmd.name === 'cancel') {
+      const stopRes = resolveMentionedStopCommand({
+        msg,
+        commandArgs: cmd.args,
+        ...(msg.botOpenId ? { selfBotOpenId: msg.botOpenId } : {}),
+      })
+      if (stopRes.role === 'ignore_target_duplicate') {
+        return { action: 'ignore', reason: 'peer_targeted_stop_delegated' }
+      }
+      const normalizedCmd =
+        stopRes.role === 'delegate'
+          ? { name: cmd.name, args: stopRes.target }
+          : { name: cmd.name, args: '' }
+      return {
+        action: 'command',
+        command: normalizedCmd,
+        routeKey: cmdRouteKey,
+        workingDir: defaults.workingDir,
+        workspaceName: defaults.workspaceName,
+        replyMode: groupCtx.effectiveGroupReplyMode,
+      }
+    }
     return {
       action: 'command',
       command: cmd,
@@ -1417,16 +1458,39 @@ export function decideLarkRouting(
 
   const groupCtx = resolveGroupRoutingContext(bot, msg, group, runtime)
 
-  // 1.5 Group chat: bare `/cancel` from a human inside a collab-enabled thread broadcasts an all-stop
-  if (group?.collab?.enabled && isBareCollabCancelMessage(msg)) {
-    return {
-      action: 'command',
-      command: { name: 'cancel', args: '' },
-      routeKey: groupCtx.threadRouteKey,
-      workingDir: defaults.workingDir,
-      workspaceName: defaults.workspaceName,
-      replyMode: groupCtx.effectiveGroupReplyMode,
-      silentIfIdle: true,
+  // 1.5 Group chat: bare `/cancel` or `/stop` from a human inside a collab-enabled thread
+  // - No args -> emergency all-stop broadcast across the thread (`silentIfIdle: true`)
+  // - With target arg (e.g. `/stop Beta`) -> targeted single-agent stop only for the matching bot
+  if (group?.collab?.enabled) {
+    const bareCancel = parseBareCollabCancelCommand(msg)
+    if (bareCancel?.mode === 'all') {
+      return {
+        action: 'command',
+        command: { name: 'cancel', args: '' },
+        routeKey: groupCtx.threadRouteKey,
+        workingDir: defaults.workingDir,
+        workspaceName: defaults.workspaceName,
+        replyMode: groupCtx.effectiveGroupReplyMode,
+        silentIfIdle: true,
+      }
+    }
+    if (bareCancel?.mode === 'target') {
+      const matchedSelf = matchesSingleAgentStopTarget(bareCancel.target, {
+        botId: bot.id,
+        botName: bot.name,
+        ...(msg.botOpenId ? { botOpenId: msg.botOpenId } : {}),
+      })
+      if (matchedSelf) {
+        return {
+          action: 'command',
+          command: { name: 'stop', args: '' },
+          routeKey: groupCtx.threadRouteKey,
+          workingDir: defaults.workingDir,
+          workspaceName: defaults.workspaceName,
+          replyMode: groupCtx.effectiveGroupReplyMode,
+        }
+      }
+      return { action: 'ignore', reason: 'bare_stop_other_target' }
     }
   }
 

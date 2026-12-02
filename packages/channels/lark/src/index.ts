@@ -169,7 +169,12 @@ export {
   formatFeishuHandoffMessageText,
   isBareCollabCancelMessage,
   isPurePoliteClosingText,
+  matchesSingleAgentStopTarget,
+  parseBareCollabCancelCommand,
+  resolveMentionedStopCommand,
   resolveMultiMentionCoordinator,
+  type BareCollabCancelCommand,
+  type MentionedStopResolution,
   type MultiMentionCoordinatorElection,
 } from './peer-collab.js'
 export {
