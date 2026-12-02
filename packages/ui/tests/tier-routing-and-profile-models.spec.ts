@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { buildPresetTierRouting } from '../src/presets.js'
 import { pickDefaultNewBotRuntime } from '../src/components/BotConfigDialog.js'
+import { resolveModelDisplayName } from '../src/components/options.js'
 import {
   buildEffectiveModelsForProfile,
   resolveProfileCatalogModels,
@@ -76,6 +77,12 @@ describe('Profile-specific real model resolution & tier routing presets', () => 
     const agyGroup = effective.find((g) => g.provider === 'agy-cli')
     expect(agyGroup?.models.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-4-carbon'])
     expect(agyGroup?.models.some((m) => m.id === 'claude-opus-5-5')).toBe(false)
+
+    // Profile-scoped display name resolves from the profile's defaultModel/catalog rather than parent defaultModel
+    expect(resolveModelDisplayName('agy', '', RUNTIMES, MODELS, 'custom-proxy')).toBe(
+      'Gemini 4 Carbon',
+    )
+    expect(resolveModelDisplayName('agy', '', RUNTIMES, MODELS)).toBe('Gemini 4 Neon')
   })
 
   it('hides base runtime models while probing a non-exposed profile for the first time', () => {

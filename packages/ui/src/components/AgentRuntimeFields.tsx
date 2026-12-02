@@ -142,9 +142,9 @@ export function AgentRuntimeFields({
 
   const effectiveRuntime = useMemo<RuntimeOption | undefined>(() => {
     if (!runtime) return undefined
-    if (!activeProfile?.defaultModel) return runtime
-    return { ...runtime, defaultModel: activeProfile.defaultModel }
-  }, [runtime, activeProfile])
+    if (!activeProfileId) return runtime
+    return { ...runtime, defaultModel: activeProfile?.defaultModel ?? '' }
+  }, [runtime, activeProfileId, activeProfile])
 
   const normalized = normalizeModelAndEffort(
     effectiveRuntime,
@@ -233,8 +233,8 @@ export function AgentRuntimeFields({
                 models,
                 profileCatalogs,
               )
-              const nextRt = nextProfile?.defaultModel
-                ? { ...runtime, defaultModel: nextProfile.defaultModel }
+              const nextRt = nextProfileId
+                ? { ...runtime, defaultModel: nextProfile?.defaultModel ?? '' }
                 : runtime
               const preferredModel = nextProfile?.defaultModel
                 ? nextProfile.defaultModel

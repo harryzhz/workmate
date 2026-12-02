@@ -212,6 +212,12 @@ export interface AcpRuntimeOptions {
   readonly authMethodId?: string
   /** Optional default ACP `_meta` object forwarded on `session/new`, `session/resume`, and `session/load`. */
   readonly sessionMeta?: Readonly<Record<string, unknown>>
+  /**
+   * Allow `startOrResume` / `openSession` to send `modelId` even when it is absent from
+   * the initial `session/new` advertised list (used for custom proxy profiles where the
+   * agent accepts arbitrary model IDs beyond its default picker, e.g. Claude Code).
+   */
+  readonly allowUnlistedModel?: boolean
   readonly requestTimeoutMs?: number
   /**
    * Idle timeout (ms) for an in-flight `session/prompt` turn when no `session/update`

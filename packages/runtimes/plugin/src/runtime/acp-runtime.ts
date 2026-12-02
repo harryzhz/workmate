@@ -44,6 +44,13 @@ import {
 import { toRuntimeSummary, type ExternalRuntimeDefinition } from './definition.js'
 import { resolveImageSource } from './message-content.js'
 import {
+  probeProxyEndpointModels,
+  reconcileAgyCatalogModels,
+  reconcileClaudeProxyCatalogModels,
+  resolveAgyProfileCatalogHints,
+  resolveClaudeProxyEndpoint,
+} from './profile-model-catalog.js'
+import {
   resolveProfileCapabilities,
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
@@ -122,14 +129,20 @@ function launchOptions(
   spec: ExternalRuntimeSpec,
   profile?: ExternalRuntimeProfile,
   extraEnv?: Readonly<Record<string, string>>,
-): Pick<AcpRuntimeOptions, 'command' | 'args' | 'env' | 'authMethodId' | 'sessionMeta'> {
+): Pick<
+  AcpRuntimeOptions,
+  'command' | 'args' | 'env' | 'authMethodId' | 'sessionMeta' | 'allowUnlistedModel'
+> {
   const plan = resolveRuntimeLaunchPlan(spec, profile, extraEnv)
+  const allowUnlistedModel =
+    spec.id === 'claude-code' && Boolean(resolveClaudeProxyEndpoint(profile, plan.env))
   return {
     command: plan.command,
     args: plan.args,
     env: plan.env,
     ...(plan.authMethodId ? { authMethodId: plan.authMethodId } : {}),
     ...(plan.sessionMeta ? { sessionMeta: plan.sessionMeta } : {}),
+    ...(allowUnlistedModel ? { allowUnlistedModel: true } : {}),
   }
 }
 
@@ -397,9 +410,18 @@ export function createAcpRuntime(
     resolveSkillDirs: (profiles, opts) => resolveRuntimeSkillDirs(spec, profiles, opts),
     async probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]> {
       const plan = resolveRuntimeLaunchPlan(spec, profile)
-      const snapshot = pool
-        ? await pool.probeCatalog(profile)
-        : await AcpRuntimeClient.probeCatalog({
+      const agyHints =
+        spec.id === 'agy' ? resolveAgyProfileCatalogHints(profile, plan.env) : undefined
+      const claudeProxy =
+        spec.id === 'claude-code' ? resolveClaudeProxyEndpoint(profile, plan.env) : undefined
+      const proxyEndpoint = agyHints?.proxyEndpoint ?? claudeProxy
+      const proxyPromise = proxyEndpoint
+        ? probeProxyEndpointModels(proxyEndpoint)
+        : Promise.resolve(undefined)
+
+      const snapshotPromise = pool
+        ? pool.probeCatalog(profile)
+        : AcpRuntimeClient.probeCatalog({
             cwd: process.cwd(),
             command: plan.command,
             args: plan.args,
@@ -407,11 +429,17 @@ export function createAcpRuntime(
             ...(plan.authMethodId ? { authMethodId: plan.authMethodId } : {}),
             ...(plan.sessionMeta ? { sessionMeta: plan.sessionMeta } : {}),
           })
+
+      const [snapshot, proxyModels] = await Promise.all([snapshotPromise, proxyPromise])
       if (snapshot.authMethods && snapshot.authMethods.length > 0) {
         cachedAuthMethods = snapshot.authMethods
       }
+      if (claudeProxy && proxyModels && proxyModels.length > 0) {
+        return reconcileClaudeProxyCatalogModels(snapshot, proxyModels, plan, spec)
+      }
+
       const preferredDefault = plan.defaultModel || snapshot.currentModelId
-      return snapshot.models.map((m) => {
+      const rawEntries: CatalogModelEntry[] = snapshot.models.map((m) => {
         const contextWindow = contextWindowFor(spec, m.id)
         const isDefault = Boolean(preferredDefault && m.id === preferredDefault)
         const efforts = m.thoughtLevels?.map((t) => t.id)
@@ -430,6 +458,19 @@ export function createAcpRuntime(
           ...(defaultEffort ? { defaultEffort } : {}),
         }
       })
+
+      if (spec.id === 'agy' && (proxyModels?.length || agyHints?.customModelIds?.length)) {
+        return reconcileAgyCatalogModels(rawEntries, {
+          ...(proxyModels ? { proxyModels } : {}),
+          ...(agyHints?.customModelIds ? { customModelIds: agyHints.customModelIds } : {}),
+          ...(preferredDefault ? { preferredDefault } : {}),
+          ...(plan.defaultReasoningEffort
+            ? { defaultReasoningEffort: plan.defaultReasoningEffort }
+            : {}),
+        })
+      }
+
+      return rawEntries
     },
     createDriver: ({ ctx, agent, profile }) =>
       pool
