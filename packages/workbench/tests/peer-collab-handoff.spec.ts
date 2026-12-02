@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -9,10 +9,14 @@ import {
   type LarkBotTransport,
   type LarkHistoryMessage,
 } from '@workmate/channel-lark'
+import { handlePeerCommand } from '../../cli/bin/peer-command.mjs'
 import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
 import { InboundPipeline } from '../src/inbound-pipeline.js'
+import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
 import { buildExecutingTurnContext, type InboundPipelineHost } from '../src/inbound/turn-state-registry.js'
+import { InboundMediaCache } from '../src/media-intake.js'
 import { PeerCollabError, PeerCollabService } from '../src/peer/collab-service.js'
+import { LocalPeerBus } from '../src/peer/local-bus.js'
 import { PeerCollabRepo } from '../src/storage/peer-collab-repo.js'
 import { LarkBridgeStore } from '../src/store.js'
 
@@ -570,5 +574,399 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
     expect(resolved?.requesterName).toBe('Harry')
     expect(resolved?.origin.deliveryMode).toBe('thread')
     expect(resolved?.origin.replyToMessageId).toBe('om_root_1')
+  })
+
+  it('injects <collab_peers> on first turn (including listener) and compact followup note on subsequent turns', async () => {
+    const store = createTempStore()
+    try {
+      const botA = store.upsertBot(makeBot('bot-a', 'Alpha', 'cli_a'))
+      const botB = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          coordinatorOpenId: 'ou_alpha',
+          maxHops: 6,
+          peers: [
+            {
+              openId: 'ou_beta',
+              larkAppId: 'cli_b',
+              localBotId: botB.id,
+              name: 'Beta',
+              roleSummary: '负责编码实现与单测',
+              allowHandoff: true,
+              allowAsk: true,
+            },
+            {
+              openId: 'ou_gamma',
+              larkAppId: 'cli_g',
+              localBotId: '',
+              name: 'Gamma',
+              roleSummary: '负责独立审查验证',
+              allowHandoff: true,
+              allowAsk: true,
+            },
+          ],
+        },
+      })
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          {
+            botId: 'bot-a',
+            larkAppId: 'cli_a',
+            name: 'Alpha',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_alpha',
+            activeBindings: 0,
+          },
+          {
+            botId: 'bot-b',
+            larkAppId: 'cli_b',
+            name: 'Beta',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_beta',
+            activeBindings: 0,
+          },
+        ]),
+        transportFor: vi.fn(),
+        getTransport: vi.fn(),
+      }
+
+      const svc = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => ({}) as never,
+        getInbound: () => ({}) as never,
+      })
+      svc.setLocalHandoffHandler(async () => ({ delivered: true }))
+
+      const roster = svc.resolvePromptCollabRoster({
+        botId: 'bot-a',
+        chatId: 'oc_team',
+        selfBotOpenId: 'ou_alpha',
+      })
+      expect(roster).toMatchObject({
+        selfRole: 'coordinator',
+        maxHops: 6,
+      })
+      expect(roster?.peers).toHaveLength(2)
+      expect(roster?.peers[0]).toMatchObject({ name: 'Beta', mode: 'local' })
+      expect(roster?.peers[1]).toMatchObject({ name: 'Gamma', mode: 'feishu' })
+
+      const hydrator = new InboundPayloadHydrator({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        peerCollab: svc,
+      } as unknown as InboundPipelineHost)
+
+      const transport = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+      const baseDecision = {
+        action: 'agent' as const,
+        trigger: 'listener' as const,
+        routeKey: 'cli_a:oc_team:om_msg_1',
+        replyMode: 'new-topic' as const,
+        sessionMode: 'thread' as const,
+        workingDir: botA.defaultWorkingDir,
+        workspaceName: 'demo',
+        agentPreset: 'standard',
+        userText: '请评估扩容计划',
+        promptText: '请评估扩容计划',
+        turnReminders: [],
+        useCard: true,
+        cotEnabled: false,
+        cotToolResultEnabled: false,
+        sendIntermediateMessages: false,
+        allowSilentEmptyReply: true,
+        autoCloseAfterCompletion: false,
+      }
+      const makeQueued = (
+        msg: InboundLarkMessage,
+        decision: typeof baseDecision & { peerCollab?: { hopCount: number; maxHops: number; finalRound: boolean } },
+      ) => ({
+        msg,
+        decision,
+        traceId: 'tr_test',
+        mediaCache: new InboundMediaCache(),
+        activeTurn: { settled: false } as never,
+      })
+
+      // 1. First turn via listener -> receives full <collab_peers> block
+      const firstBlocks = await hydrator.buildBatchPrompt(
+        botA,
+        transport,
+        [makeQueued(makeInboundMsg({ senderType: 'user', senderOpenId: 'ou_human', mentions: [] }), baseDecision)],
+        baseDecision,
+        true,
+        '研发协作群',
+        'sess_1',
+      )
+      const firstText = (firstBlocks[0] as { type: 'text'; text: string }).text
+      expect(firstText).toContain('<collab_peers role="coordinator" max_hops="6">')
+      expect(firstText).toContain('Beta（同机在线，支持 handoff / ask）：负责编码实现与单测')
+      expect(firstText).toContain('Gamma（跨机飞书，支持 handoff）：负责独立审查验证')
+
+      // 2. Follow-up active-thread turn -> omits full block, injects compact single-line anchor in <lark_context>
+      const followupDecision = {
+        ...baseDecision,
+        trigger: 'active-thread' as const,
+        userText: '按方案 B 执行',
+        promptText: '按方案 B 执行',
+      }
+      const followupBlocks = await hydrator.buildBatchPrompt(
+        botA,
+        transport,
+        [makeQueued(makeInboundMsg({ messageId: 'om_msg_2', senderType: 'user', senderOpenId: 'ou_human', mentions: [] }), followupDecision)],
+        followupDecision,
+        false,
+        '研发协作群',
+        'sess_1',
+      )
+      const followupText = (followupBlocks[0] as { type: 'text'; text: string }).text
+      expect(followupText).not.toContain('<collab_peers')
+      expect(followupText).toContain('协作伙伴：Beta（负责编码实现与单测）、Gamma（负责独立审查验证）')
+
+      // 3. Final peer-collab round follow-up -> skips handoff nudge so it does not contradict final_round
+      const finalRoundDecision = {
+        ...followupDecision,
+        trigger: 'peer-collab' as const,
+        peerCollab: { hopCount: 6, maxHops: 6, finalRound: true },
+      }
+      const finalBlocks = await hydrator.buildBatchPrompt(
+        botA,
+        transport,
+        [makeQueued(makeInboundMsg({ messageId: 'om_msg_3' }), finalRoundDecision)],
+        finalRoundDecision,
+        false,
+        '研发协作群',
+        'sess_1',
+      )
+      const finalText = (finalBlocks[0] as { type: 'text'; text: string }).text
+      expect(finalText).not.toContain('协作伙伴：')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('supports same-host --context-file references in peer handoff while blocking cross-host/immediate leakage', async () => {
+    const store = createTempStore()
+    const tempDir = mkdtempSync(join(tmpdir(), 'workmate-peer-ctx-'))
+    tempDirs.push(tempDir)
+    const snapshotFile = join(tempDir, 'capacity-plan.md')
+    writeFileSync(snapshotFile, '# 扩容分析\n方案 B：20+20 卡', 'utf8')
+
+    try {
+      const botA = store.upsertBot(makeBot('bot-a', 'Alpha', 'cli_a'))
+      const botB = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          maxHops: 4,
+          peers: [
+            { openId: 'ou_beta', larkAppId: 'cli_b', localBotId: botB.id, name: 'Beta' },
+            { openId: 'ou_remote', larkAppId: 'cli_r', localBotId: '', name: 'Remote' },
+          ],
+        },
+      })
+      store.upsertGroup({
+        botId: botB.id,
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          maxHops: 4,
+          peers: [{ openId: 'ou_alpha', larkAppId: 'cli_a', localBotId: botA.id, name: 'Alpha' }],
+        },
+      })
+
+      let stagedPending: unknown
+      const inboundMessages: InboundLarkMessage[] = []
+      const inbound = {
+        stagePendingHandoff: vi.fn((_sid: string, pending: unknown) => {
+          stagedPending = pending
+          return { matched: true }
+        }),
+        isSessionInFinalCollabRound: vi.fn(() => false),
+        handleInbound: vi.fn(async (_botId: string, _t: unknown, msg: InboundLarkMessage) => {
+          inboundMessages.push(msg)
+        }),
+      }
+      const transportA = { state: { botOpenId: 'ou_alpha' }, sendProactiveMessage: vi.fn() }
+      const transportB = { state: { botOpenId: 'ou_beta' } }
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          {
+            botId: 'bot-a',
+            larkAppId: 'cli_a',
+            name: 'Alpha',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_alpha',
+            activeBindings: 0,
+          },
+          {
+            botId: 'bot-b',
+            larkAppId: 'cli_b',
+            name: 'Beta',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_beta',
+            activeBindings: 0,
+          },
+        ]),
+        getTransport: vi.fn((id: string) => (id === 'bot-a' ? transportA : transportB)),
+        transportFor: vi.fn(() => transportA),
+      }
+      const facade = {
+        resolveCliSessionIdentity: () => ({ provided: true, canonicalSessionId: 'sess_a' }),
+        resolveAgentContext: () => ({
+          bound: true,
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          threadId: 'om_root_1',
+        }),
+      }
+
+      const svc = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: {} as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => svc,
+      })
+      svc.attachLocalBus(bus)
+
+      // 1. CLI handoff parses --context-file with optional label::path and verifies file existence
+      let capturedHandoffBody: Record<string, unknown> | undefined
+      await handlePeerCommand({
+        endpoint: { baseUrl: 'http://127.0.0.1:1', token: 'tok' },
+        positionals: ['peer', 'handoff'],
+        flags: {
+          to: 'Beta',
+          summary: '请按方案执行',
+          'context-file': [`扩容分析::${snapshotFile}`],
+        },
+        sessionId: 'sess_a',
+        apiRequest: vi.fn(async (_ep, _method, _path, body) => {
+          capturedHandoffBody = body as Record<string, unknown>
+          return { ok: true, staged: true }
+        }),
+        printJson: vi.fn(),
+        readPipedStdin: async () => '',
+      })
+      expect(capturedHandoffBody?.artifacts).toEqual([
+        { kind: 'context_file', label: '扩容分析', value: snapshotFile },
+      ])
+
+      // Missing context file fails early at CLI layer
+      await expect(
+        handlePeerCommand({
+          endpoint: { baseUrl: 'http://127.0.0.1:1', token: 'tok' },
+          positionals: ['peer', 'handoff'],
+          flags: {
+            to: 'Beta',
+            summary: '请执行',
+            'context-file': join(tempDir, 'missing.md'),
+          },
+          sessionId: 'sess_a',
+          apiRequest: vi.fn(),
+          printJson: vi.fn(),
+          readPipedStdin: async () => '',
+        }),
+      ).rejects.toThrow('本地上下文路径不存在')
+
+      // CLI `peer ask --context-file` still reads file content inline into `context` without adding artifacts
+      let capturedAskBody: Record<string, unknown> | undefined
+      await handlePeerCommand({
+        endpoint: { baseUrl: 'http://127.0.0.1:1', token: 'tok' },
+        positionals: ['peer', 'ask'],
+        flags: {
+          to: 'Beta',
+          question: '请复核结果',
+          'context-file': [snapshotFile],
+        },
+        sessionId: 'sess_a',
+        apiRequest: vi.fn(async (_ep, _method, _path, body) => {
+          capturedAskBody = body as Record<string, unknown>
+          return { ok: true, answer: '通过' }
+        }),
+        printJson: vi.fn(),
+        readPipedStdin: async () => '',
+      })
+      expect(capturedAskBody?.context).toContain('方案 B：20+20 卡')
+      expect(capturedAskBody?.artifacts).toBeUndefined()
+
+      // 2. Service accepts context_file for same-host staged handoff & formats label cleanly via LocalPeerBus
+      const stagedRes = await svc.stageOrDispatchHandoff({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        summary: '请按方案执行',
+        artifacts: [{ kind: 'context_file', value: snapshotFile }],
+        enforceCliScope: true,
+      })
+      expect(stagedRes.staged).toBe(true)
+
+      await bus.dispatchLocalHandoff({
+        bot: botA,
+        transport: transportA as never,
+        msg: makeInboundMsg({ senderType: 'user', senderOpenId: 'ou_human' }),
+        decision: { replyMode: 'new-topic' } as never,
+        pending: stagedPending as never,
+        traceId: 'tr_ctx',
+        sessionId: 'sess_a',
+        deliveredRouteKey: 'cli_a:oc_team:om_root_1',
+        replyText: '已交棒',
+        hopIndex: 1,
+      })
+      expect(inboundMessages).toHaveLength(1)
+      expect(inboundMessages[0]!.text).toContain(`• 本地上下文：${snapshotFile}`)
+
+      // 3. Cross-host peer rejects context_file explicitly (never leak local paths to Feishu)
+      await expect(
+        svc.stageOrDispatchHandoff({
+          sessionId: 'sess_a',
+          to: 'Remote',
+          summary: '请跨机复核',
+          artifacts: [{ kind: 'context_file', value: snapshotFile }],
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'context_file_local_only', status: 400 })
+
+      // 4. --immediate also rejects context_file because immediate bypasses LocalPeerBus and posts to Feishu
+      await expect(
+        svc.stageOrDispatchHandoff({
+          sessionId: 'sess_a',
+          to: 'Beta',
+          summary: '立即交棒',
+          artifacts: [{ kind: 'context_file', value: snapshotFile }],
+          immediate: true,
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'context_file_local_only', status: 400 })
+    } finally {
+      store.close()
+    }
   })
 })

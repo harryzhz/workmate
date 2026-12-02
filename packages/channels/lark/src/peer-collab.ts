@@ -1,5 +1,11 @@
 import type { InboundLarkMessage, LarkHistoryMessage } from './types.js'
-import type { GroupCollabConfig, PeerArtifactKind, PeerArtifactRef } from './peer-collab-types.js'
+import type {
+  CollabPeerRosterEntry,
+  CollabPeerRosterSnapshot,
+  GroupCollabConfig,
+  PeerArtifactKind,
+  PeerArtifactRef,
+} from './peer-collab-types.js'
 
 const ARTIFACT_LABELS: Readonly<Record<PeerArtifactKind, string>> = {
   doc: '文档',
@@ -8,6 +14,14 @@ const ARTIFACT_LABELS: Readonly<Record<PeerArtifactKind, string>> = {
   file: '附件',
   url: '链接',
   issue: '工单',
+  context_file: '本地上下文',
+}
+
+export function formatPeerArtifactLine(ref: PeerArtifactRef): string | undefined {
+  const value = ref.value.trim()
+  if (!value) return undefined
+  const label = ref.label?.trim() || ARTIFACT_LABELS[ref.kind] || ref.kind
+  return `• ${label}：${value}`
 }
 
 const POLITE_CLOSING_TOKEN =
@@ -140,10 +154,10 @@ export function formatFeishuHandoffMessageText(input: {
   const lines: string[] = [summary ? `${atTag} ${summary}` : atTag]
 
   for (const ref of input.artifacts ?? []) {
-    const value = ref.value.trim()
-    if (!value) continue
-    const label = ref.label?.trim() || ARTIFACT_LABELS[ref.kind] || ref.kind
-    lines.push(`• ${label}：${value}`)
+    // Host-local context file references are same-host only and must never leak into public Feishu messages.
+    if (ref.kind === 'context_file') continue
+    const line = formatPeerArtifactLine(ref)
+    if (line) lines.push(line)
   }
 
   return lines.join('\n')
@@ -349,11 +363,115 @@ export function composePeerAskPrompt(input: {
     lines.push('', `补充上下文：\n${input.context.trim()}`)
   }
   if (input.artifacts && input.artifacts.length > 0) {
-    lines.push('', '参考产物：')
-    for (const ref of input.artifacts) {
-      const label = ref.label?.trim() || ARTIFACT_LABELS[ref.kind] || ref.kind
-      lines.push(`• ${label}：${ref.value.trim()}`)
+    const artifactLines = input.artifacts
+      .map((ref) => formatPeerArtifactLine(ref))
+      .filter((line): line is string => Boolean(line))
+    if (artifactLines.length > 0) {
+      lines.push('', '参考产物：', ...artifactLines)
     }
   }
   return lines.join('\n')
+}
+
+function escapeCollabXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function formatPeerCapabilities(peer: CollabPeerRosterEntry): string {
+  const modeLabel = peer.mode === 'local' ? '同机在线' : '跨机飞书'
+  const actions: string[] = []
+  if (peer.allowHandoff) actions.push('handoff')
+  if (peer.mode === 'local' && peer.allowAsk) actions.push('ask')
+  if (actions.length === 0) return modeLabel
+  return `${modeLabel}，支持 ${actions.join(' / ')}`
+}
+
+function truncateRoleBrief(raw: string | undefined, maxChars = 28): string {
+  const clean = (raw ?? '').replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  return clean.length > maxChars ? `${clean.slice(0, maxChars)}…` : clean
+}
+
+/**
+ * Composes a first-turn `<collab_peers>` reminder block listing all configured
+ * peer bots in a collaboration-enabled group so the agent knows its teammates,
+ * responsibilities, and routing modes even on single-mention or listener turns.
+ */
+export function composeCollabPeersReminder(
+  input: CollabPeerRosterSnapshot & { readonly finalRound?: boolean },
+): string {
+  if (input.peers.length === 0) return ''
+  const roleHeader =
+    input.selfRole === 'coordinator'
+      ? `你是本群统筹主控；单话题最多自动接力 ${input.maxHops} 轮`
+      : input.coordinatorName?.trim()
+        ? `主控：${input.coordinatorName.trim()}；单话题最多自动接力 ${input.maxHops} 轮`
+        : `单话题最多自动接力 ${input.maxHops} 轮`
+
+  const attrs = [
+    `role="${input.selfRole}"`,
+    `max_hops="${input.maxHops}"`,
+    ...(input.coordinatorName?.trim()
+      ? [`coordinator="${escapeCollabXmlAttr(input.coordinatorName.trim())}"`]
+      : []),
+  ]
+  const lines = [
+    `<collab_peers ${attrs.join(' ')}>`,
+    `本群已开启多智能体协作（${roleHeader}）：`,
+  ]
+  for (const peer of input.peers) {
+    const roleTag = peer.isCoordinator ? '，主控' : ''
+    const summary = (peer.roleSummary ?? '').replace(/\s+/g, ' ').trim()
+    lines.push(
+      `- ${peer.name}（${formatPeerCapabilities(peer)}${roleTag}）${summary ? `：${summary}` : ''}`,
+    )
+  }
+
+  const hasHandoff = input.peers.some((p) => p.allowHandoff)
+  const hasLocalAsk = input.peers.some((p) => p.mode === 'local' && p.allowAsk)
+  const hasLocalHandoff = input.peers.some((p) => p.mode === 'local' && p.allowHandoff)
+
+  if (!input.finalRound && (hasHandoff || hasLocalAsk)) {
+    const actions: string[] = []
+    if (hasHandoff) {
+      actions.push(
+        `在回复前调用 \`workmate peer handoff --to "<伙伴>" --summary "<摘要>"\`${hasLocalHandoff ? '（同机可附 `--context-file <路径>` 传本地调研文件）' : ''} 公开交棒`,
+      )
+    }
+    if (hasLocalAsk) {
+      actions.push(
+        '调用 `workmate peer ask --to "<同机伙伴>" --question "<问题>"` 后台静默咨询/复核',
+      )
+    }
+    lines.push(
+      `协作指引：涉及伙伴职责范围的执行、审查或复核时，按需${actions.join('，或')}；禁止在正文手写多个 @ 触发并发。`,
+    )
+  }
+
+  lines.push('</collab_peers>')
+  return lines.join('\n')
+}
+
+/**
+ * Composes a compact single-line collaboration anchor injected into `<lark_context>`
+ * on subsequent turns of a long session so the agent retains teammate awareness
+ * without repeating the full `<collab_peers>` block.
+ */
+export function composeCollabPeersFollowupNote(input: CollabPeerRosterSnapshot): string {
+  const actionable = input.peers.filter((p) => p.allowHandoff || (p.mode === 'local' && p.allowAsk))
+  if (actionable.length === 0) return ''
+  const roster = actionable
+    .map((p) => {
+      const brief = truncateRoleBrief(p.roleSummary)
+      return brief ? `${p.name}（${brief}）` : p.name
+    })
+    .join('、')
+  const cmds: string[] = []
+  if (actionable.some((p) => p.allowHandoff)) cmds.push('handoff')
+  if (actionable.some((p) => p.mode === 'local' && p.allowAsk)) cmds.push('ask')
+  return `协作伙伴：${roster}；涉及伙伴职责落地或独立复核时，请用 \`workmate peer ${cmds.join(' / ')}\` 协同（勿独自包办或在正文手写多个 @）。`
 }

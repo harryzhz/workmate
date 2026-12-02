@@ -1,4 +1,5 @@
 import type {
+  CollabPeerRosterSnapshot,
   InboundLarkMessage,
   LarkBotConfig,
   LarkBotTransport,
@@ -161,4 +162,9 @@ export interface PeerCollabPipelineBridge {
     readonly senderOpenId?: string
   }): Promise<number>
   stopSinglePeer?(input: PeerStopRequestInput): Promise<PeerStopResult>
+  resolvePromptCollabRoster?(input: {
+    readonly botId: string
+    readonly chatId: string
+    readonly selfBotOpenId?: string
+  }): CollabPeerRosterSnapshot | undefined
 }

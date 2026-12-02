@@ -7,8 +7,34 @@ export const DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC = 8
 export const MIN_COLLAB_MULTI_MENTION_WAIT_SEC = 3
 export const MAX_COLLAB_MULTI_MENTION_WAIT_SEC = 20
 
-export const PeerArtifactKindSchema = z.enum(['doc', 'pr', 'branch', 'file', 'url', 'issue'])
+export const PeerArtifactKindSchema = z.enum([
+  'doc',
+  'pr',
+  'branch',
+  'file',
+  'url',
+  'issue',
+  'context_file',
+])
 export type PeerArtifactKind = z.infer<typeof PeerArtifactKindSchema>
+
+export interface CollabPeerRosterEntry {
+  readonly name: string
+  readonly openId?: string
+  readonly localBotId?: string
+  readonly roleSummary?: string
+  readonly mode: 'local' | 'feishu'
+  readonly allowHandoff: boolean
+  readonly allowAsk: boolean
+  readonly isCoordinator?: boolean
+}
+
+export interface CollabPeerRosterSnapshot {
+  readonly peers: readonly CollabPeerRosterEntry[]
+  readonly selfRole: 'coordinator' | 'member'
+  readonly coordinatorName?: string
+  readonly maxHops: number
+}
 
 export const PeerArtifactRefSchema = z.object({
   kind: PeerArtifactKindSchema,

@@ -158,6 +158,8 @@ export {
   PeerArtifactKindSchema,
   PeerArtifactRefSchema,
   type CollabPeerEntry,
+  type CollabPeerRosterEntry,
+  type CollabPeerRosterSnapshot,
   type GroupCollabCandidate,
   type GroupCollabConfig,
   type PeerArtifactKind,
@@ -166,11 +168,14 @@ export {
   type PeerCollabTurnMeta,
 } from './peer-collab-types.js'
 export {
+  composeCollabPeersFollowupNote,
+  composeCollabPeersReminder,
   composeMultiMentionCoordinatorReminder,
   composePeerAskPrompt,
   countPriorPeerCollabHops,
   findLastHumanSenderInHistory,
   formatFeishuHandoffMessageText,
+  formatPeerArtifactLine,
   isBareCollabCancelMessage,
   isPurePoliteClosingText,
   matchesSingleAgentStopTarget,

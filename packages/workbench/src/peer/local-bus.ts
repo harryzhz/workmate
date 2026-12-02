@@ -4,6 +4,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
   composePeerAskPrompt,
   findLastHumanSenderInHistory,
+  formatPeerArtifactLine,
   isGroupEnabled,
   normalizeReplyText,
   resolveEffectiveAgentRuntime,
@@ -241,7 +242,8 @@ export class LocalPeerBus {
     const syntheticId = `local_handoff_${randomUUID().slice(0, 12)}`
     const lines = [`@_user_1 ${pending.summary}`]
     for (const ref of effectiveArtifacts) {
-      lines.push(`• ${ref.label?.trim() || ref.kind}：${ref.value}`)
+      const line = formatPeerArtifactLine(ref)
+      if (line) lines.push(line)
     }
     if (sentReply?.messageId) {
       lines.push(`（交棒来源：${sourceBot.name}，已发布主回复 message_id="${sentReply.messageId}"）`)

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 
 function toArray(value) {
@@ -6,22 +6,29 @@ function toArray(value) {
   return Array.isArray(value) ? value : [value]
 }
 
-function collectArtifacts(flags) {
+function splitOptionalLabel(rawValue) {
+  const value = String(rawValue).trim()
+  if (!value) return undefined
+  const sep = value.indexOf('::')
+  if (sep > 0 && !value.slice(0, sep).includes('://')) {
+    const label = value.slice(0, sep).trim()
+    const body = value.slice(sep + 2).trim()
+    return body ? { label, value: body } : undefined
+  }
+  return { value }
+}
+
+function collectArtifacts(flags, options = {}) {
   const artifacts = []
   const pushList = (kind, raw) => {
     for (const item of toArray(raw)) {
-      const value = String(item).trim()
-      if (!value) continue
-      const sep = value.indexOf('::')
-      if (sep > 0 && !value.slice(0, sep).includes('://')) {
-        artifacts.push({
-          kind,
-          label: value.slice(0, sep).trim(),
-          value: value.slice(sep + 2).trim(),
-        })
-      } else {
-        artifacts.push({ kind, value })
-      }
+      const parsed = splitOptionalLabel(item)
+      if (!parsed) continue
+      artifacts.push({
+        kind,
+        ...(parsed.label ? { label: parsed.label } : {}),
+        value: parsed.value,
+      })
     }
   }
   pushList('doc', flags.doc)
@@ -29,6 +36,21 @@ function collectArtifacts(flags) {
   pushList('branch', flags.branch)
   pushList('issue', flags.issue)
   pushList('url', flags.ref)
+  if (options.includeContextFiles) {
+    for (const item of toArray(flags['context-file'])) {
+      const parsed = splitOptionalLabel(item)
+      if (!parsed) continue
+      const abs = resolve(parsed.value)
+      if (!existsSync(abs)) {
+        throw new Error(`本地上下文路径不存在：${abs}`)
+      }
+      artifacts.push({
+        kind: 'context_file',
+        ...(parsed.label ? { label: parsed.label } : {}),
+        value: abs,
+      })
+    }
+  }
   return artifacts
 }
 
@@ -49,7 +71,7 @@ export async function handlePeerCommand({
         '用法：',
         '  workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]',
-        '  workmate peer handoff --to <伙伴名|botId|openId> --summary "<结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--file <路径>] [--immediate]',
+        '  workmate peer handoff --to <伙伴名|botId|openId> --summary "<结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--context-file <[标签::]路径>] [--file <路径>] [--immediate]',
         '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒>]',
         '  workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]',
       ].join('\n'),
@@ -80,7 +102,7 @@ export async function handlePeerCommand({
     const to = String(flags.to ?? positionals[2] ?? '').trim()
     if (!to) {
       throw new Error(
-        '用法：workmate peer handoff --to <伙伴名|botId|openId> --summary "<核心结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--file <路径>]',
+        '用法：workmate peer handoff --to <伙伴名|botId|openId> --summary "<核心结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--context-file <[标签::]路径>] [--file <路径>]',
       )
     }
     let summary = ''
@@ -97,7 +119,7 @@ export async function handlePeerCommand({
       throw new Error('交棒摘要不能为空，请通过 --summary "<结论>" 或 --summary-file <路径> 提供')
     }
 
-    const artifacts = collectArtifacts(flags)
+    const artifacts = collectArtifacts(flags, { includeContextFiles: true })
     const files = toArray(flags.file).map((p) => {
       const abs = resolve(String(p))
       return {
@@ -151,8 +173,12 @@ export async function handlePeerCommand({
     }
 
     let context = ''
-    if (flags['context-file']) {
-      context = readFileSync(resolve(String(flags['context-file'])), 'utf8').trim()
+    const askContextFiles = toArray(flags['context-file'])
+    if (askContextFiles.length > 0) {
+      context = askContextFiles
+        .map((p) => readFileSync(resolve(String(p)), 'utf8').trim())
+        .filter(Boolean)
+        .join('\n\n')
     } else if (flags.context !== undefined) {
       context = String(flags.context).trim()
     }

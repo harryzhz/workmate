@@ -3,6 +3,8 @@ import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import {
   buildAttachedRecentContextImageSummaries,
   composeCoalescedUserText,
+  composeCollabPeersFollowupNote,
+  composeCollabPeersReminder,
   composeLarkContextReminder,
   composeProactiveSessionReminder,
   composeRouterHandoffReminder,
@@ -468,6 +470,33 @@ export class InboundPayloadHydrator {
     return [...(text ? [{ type: 'text' as const, text }] : []), ...imageBlocks]
   }
 
+  private resolveCollabPromptHints(input: {
+    readonly botId: string
+    readonly chatType: InboundLarkMessage['chatType']
+    readonly chatId: string
+    readonly selfBotOpenId?: string
+    readonly isNewSession: boolean
+    readonly isFinalCollabRound: boolean
+  }): { readonly firstTurnReminder?: string; readonly followupNote?: string } {
+    if (input.chatType !== 'group') return {}
+    const roster = this.host.peerCollab?.resolvePromptCollabRoster?.({
+      botId: input.botId,
+      chatId: input.chatId,
+      ...(input.selfBotOpenId ? { selfBotOpenId: input.selfBotOpenId } : {}),
+    })
+    if (!roster) return {}
+    if (input.isNewSession) {
+      const firstTurnReminder = composeCollabPeersReminder({
+        ...roster,
+        ...(input.isFinalCollabRound ? { finalRound: true } : {}),
+      })
+      return firstTurnReminder ? { firstTurnReminder } : {}
+    }
+    if (input.isFinalCollabRound) return {}
+    const followupNote = composeCollabPeersFollowupNote(roster)
+    return followupNote ? { followupNote } : {}
+  }
+
   async buildBatchPrompt(
     bot: LarkBotConfig,
     transport: LarkBotTransport,
@@ -527,6 +556,24 @@ export class InboundPayloadHydrator {
         },
       )
       if (memoryReminder) reminders.push(memoryReminder)
+    }
+
+    const isFinalCollabRound = Boolean(
+      effectiveDecision.peerCollab?.finalRound ||
+        items.some((item) => item.decision.peerCollab?.finalRound),
+    )
+    const collabHints = this.resolveCollabPromptHints({
+      botId: bot.id,
+      chatType: primary.msg.chatType,
+      chatId: primary.msg.chatId,
+      ...(transport.state?.botOpenId ?? primary.msg.botOpenId
+        ? { selfBotOpenId: transport.state?.botOpenId ?? primary.msg.botOpenId }
+        : {}),
+      isNewSession,
+      isFinalCollabRound,
+    })
+    if (collabHints.firstTurnReminder) {
+      reminders.push(collabHints.firstTurnReminder)
     }
 
     const handoffTurns = items.flatMap((i) => i.handoffTurns ?? [])
@@ -645,6 +692,7 @@ export class InboundPayloadHydrator {
         replyMode: effectiveDecision.replyMode,
         useCard: effectiveDecision.useCard,
         includeFullGuide: isNewSession,
+        ...(collabHints.followupNote ? { collabFollowupNote: collabHints.followupNote } : {}),
         ...(primaryQuoteAlreadyInSession ? { quoteAlreadyInSession: true } : {}),
         ...(primaryQuote
           ? {
