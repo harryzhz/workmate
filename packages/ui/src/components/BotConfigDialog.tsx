@@ -1055,6 +1055,8 @@ function EditBotDialog({
   const [localDreamState, setLocalDreamState] = useState<DreamRunState | undefined>(target.dreamState)
   const [saving, setSaving] = useState(false)
   const [syncingProfile, setSyncingProfile] = useState(false)
+  const [uploadingAvatar, setUploadingAvatar] = useState(false)
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null)
   const [error, setError] = useState('')
   const [profileView, setProfileView] = useState<{ runtimeId: string; initialProfileId?: string } | null>(null)
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
@@ -1175,6 +1177,43 @@ function EditBotDialog({
     }
   }
 
+  const handleAvatarFileSelected = async (file: File | undefined) => {
+    if (!file) return
+    if (file.size > 5 * 1024 * 1024) {
+      setError('头像图片不能超过 5 MB')
+      return
+    }
+    setUploadingAvatar(true)
+    setError('')
+    try {
+      const dataBase64 = await new Promise<string>((resolveBase64, rejectBase64) => {
+        const reader = new FileReader()
+        reader.onload = () => {
+          const res = typeof reader.result === 'string' ? reader.result : ''
+          const commaIdx = res.indexOf(',')
+          resolveBase64(commaIdx >= 0 ? res.slice(commaIdx + 1) : res)
+        }
+        reader.onerror = () => rejectBase64(new Error('读取头像文件失败'))
+        reader.readAsDataURL(file)
+      })
+      const uploaded = await bridgeApi.uploadBotAvatar(existingId, {
+        dataBase64,
+        fileName: file.name,
+      })
+      if (uploaded.avatarUrl) {
+        patch({ avatarUrl: uploaded.avatarUrl })
+      }
+      await onSynced()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setUploadingAvatar(false)
+      if (avatarFileInputRef.current) {
+        avatarFileInputRef.current.value = ''
+      }
+    }
+  }
+
   return (
     <ConfigDialog
       open
@@ -1238,13 +1277,31 @@ function EditBotDialog({
     >
       {section === 'basic' && (
         <>
-          <SettingRow title="数字伙伴头像">
+          <SettingRow
+            title="数字伙伴头像"
+            desc={auth?.openPlatform.authenticated ? '上传 PNG / JPG / WebP 同步至飞书名片' : undefined}
+          >
             <Avatar src={draft.avatarUrl} name={draft.name || existingId} kind="bot" />
+            <input
+              ref={avatarFileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              style={{ display: 'none' }}
+              onChange={(e) => void handleAvatarFileSelected(e.target.files?.[0])}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={uploadingAvatar || syncingProfile || !auth?.openPlatform.authenticated}
+              onClick={() => avatarFileInputRef.current?.click()}
+            >
+              {uploadingAvatar ? '上传中…' : '更换头像'}
+            </Button>
             <Button
               size="sm"
               variant="outline"
               icon={<IconRefreshOutlineRegular size={14} />}
-              disabled={syncingProfile}
+              disabled={syncingProfile || uploadingAvatar}
               onClick={() => void syncAvatarAndProfile()}
             >
               {syncingProfile ? '同步中…' : '同步飞书信息'}

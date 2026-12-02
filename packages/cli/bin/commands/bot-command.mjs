@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { basename, resolve } from 'node:path'
 import {
   deepMergePatch,
   parseCsvList,
@@ -18,6 +20,7 @@ const BOT_HELP = `用法：workmate bot <子命令> [选项]
   import --app-id <cli_xxx> [选项]        从飞书开放平台导入已有应用
   create --name <名> --app-id <cli_xxx>   使用手动凭证创建数字伙伴（支持 --secret-env / --secret-stdin）
   update <botId> [选项]                   读取并深度合并更新数字伙伴配置（支持 --patch-json / --patch-file / --dry-run）
+  set-avatar <botId> --file <图片路径>    上传本地 PNG/JPG/WebP 头像并发布同步至飞书名片
   enable <botId> | disable <botId>        启用或停用数字伙伴（幂等）
   toggle <botId>                          切换数字伙伴启用状态
   reconnect <botId>                       重连数字伙伴飞书长连接
@@ -400,6 +403,41 @@ export async function handleBotCommand({
       dryRun: Boolean(flags['dry-run']),
     })
     printJson(result)
+    return
+  }
+
+  if (sub === 'set-avatar' || sub === 'avatar') {
+    const botId = String(positionals[2] || flags.bot || '').trim()
+    const rawFile = Array.isArray(flags.file)
+      ? flags.file[0]
+      : flags.file ?? (Array.isArray(flags.image) ? flags.image[0] : flags.image) ?? positionals[3]
+    const filePath = rawFile ? resolve(String(rawFile).trim()) : ''
+    if (!botId || !filePath) {
+      throw new Error('用法：workmate bot set-avatar <botId> --file <PNG/JPG/WebP路径>')
+    }
+    if (!existsSync(filePath)) {
+      throw new Error(`头像图片不存在：${filePath}`)
+    }
+    const bytes = readFileSync(filePath)
+    if (bytes.byteLength === 0) {
+      throw new Error(`头像图片为空：${filePath}`)
+    }
+    if (bytes.byteLength > 5 * 1024 * 1024) {
+      throw new Error('头像图片不能超过 5 MB')
+    }
+    printJson(
+      await apiRequest(
+        endpoint,
+        'POST',
+        `/bots/${encodeURIComponent(botId)}/avatar`,
+        {
+          dataBase64: bytes.toString('base64'),
+          fileName: basename(filePath),
+        },
+        adminHeaders(),
+        { retryOnReload: false },
+      ),
+    )
     return
   }
 

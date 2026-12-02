@@ -218,13 +218,19 @@ function buildTestHarness() {
       })),
       getJob: (jobId: string) => jobs.get(jobId),
       syncBotBaseInfo: vi.fn(async () => ({ synced: true, skipped: true })),
+      uploadAndSyncBotAvatar: vi.fn(async (_appId: string, bytes: Uint8Array) => {
+        if (bytes.byteLength < 8 || bytes[0] !== 0x89 || bytes[1] !== 0x50) {
+          return { synced: false, message: '仅支持 PNG、JPEG 或 WebP 格式的头像图片' }
+        }
+        return { synced: true, avatarUrl: 'https://example.com/uploaded-avatar.png' }
+      }),
     },
     peerCollab: {
       listGroupCollabCandidates: vi.fn(async () => [
         {
           openId: 'ou_bot_reg',
           name: 'Regular Assistant',
-          botId: 'regular-bot',
+          localBotId: 'regular-bot',
           larkAppId: 'cli_regular',
           isLocal: true,
           connected: true,
@@ -742,11 +748,15 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
         coordinatorOpenId: 'ou_bot_ops',
       })
       expect(groupUpdated.group.collab.peers).toEqual([
-        expect.objectContaining({ openId: 'ou_bot_reg', roleSummary: '代码开发' }),
+        expect.objectContaining({
+          openId: 'ou_bot_reg',
+          localBotId: 'regular-bot',
+          roleSummary: '代码开发',
+        }),
       ])
       expect(groupUpdated.syncedLocalBotIds).toEqual(['regular-bot'])
 
-      // 4. Auth job QR PNG export
+      // 4. Auth job QR PNG export + bot set-avatar CLI round trip
       const qrPath = join(h.workDir, 'test-qr.png')
       const authJob = JSON.parse(
         await runCli(['auth', 'job', 'job-qr-1', '--qr-out', qrPath]),
@@ -755,6 +765,15 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
       expect(authJob.qrPath).toBe(qrPath)
       const pngBytes = readFileSync(qrPath)
       expect(pngBytes.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+
+      const setAvatarRes = JSON.parse(
+        await runCli(['bot', 'set-avatar', 'squad-builder', '--file', qrPath]),
+      ) as { ok: boolean; avatarUrl: string; bot: { avatarUrl: string } }
+      expect(setAvatarRes.ok).toBe(true)
+      expect(setAvatarRes.avatarUrl).toBe('https://example.com/uploaded-avatar.png')
+      expect(h.store.getBot('squad-builder')?.avatarUrl).toBe(
+        'https://example.com/uploaded-avatar.png',
+      )
 
       // 5. Runtime concurrency, session sweep, template list/reset, prompt generate, ops endpoints
       const concRes = JSON.parse(

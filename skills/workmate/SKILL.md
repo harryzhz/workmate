@@ -243,6 +243,7 @@ workmate bot update <botId> [--cwd <dir>] [--runtime <preset>] [--profile <id>] 
   [--role-name "..."] [--role-prompt-file <path>] [--reply-mode new-topic|reply|chat] \
   [--session-mode thread|per_message|chat] [--trigger-mode mention_and_active_thread|mention_only] \
   [--patch-json '{...}'] [--dry-run]
+workmate bot set-avatar <botId> --file <PNG/JPG/WebP路径>
 workmate bot enable|disable|toggle|reconnect|sync-profile|sync-chats|dream <botId>
 workmate bot delete <botId>   # 破坏性操作：Agent 会话内自动触发管理员审批卡片
 

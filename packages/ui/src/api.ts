@@ -268,6 +268,8 @@ export const bridgeApi = {
     post<{
       profile: { openId?: string; name?: string; avatarUrl?: string; description?: string; creatorOpenId?: string }
     }>(`/bots/${seg(id)}/sync-profile`),
+  uploadBotAvatar: (id: string, input: { dataBase64: string; fileName?: string }) =>
+    post<{ avatarUrl: string; bot: BotConfig }>(`/bots/${seg(id)}/avatar`, input),
   deleteBot: (id: string) => del(`/bots/${seg(id)}`),
   syncBotChats: async (id: string) => (await post<{ count: number }>(`/bots/${seg(id)}/sync-chats`)).count,
   runBotDream: async (id: string, force = true) =>
