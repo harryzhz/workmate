@@ -127,9 +127,10 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   flex-wrap: wrap;
   gap: 8px;
 }
-.fb-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-.fb-toolbar .fb-search { flex: 1; min-width: 0; height: 36px; padding: 0 12px; gap: 8px; }
+.fb-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.fb-toolbar .fb-search { box-sizing: border-box; flex: 1 1 200px; min-width: 0; height: 36px; padding: 0 12px; gap: 8px; }
 .fb-toolbar .fb-search input::placeholder { color: var(--dsw-alias-label-tertiary); opacity: 1; }
+.fb-toolbar .fb-select { max-width: min(240px, 100%); }
 
 /* Segmented switch with muted count & borderless status filter tabs (matches DSH TaskManagerPage) */
 .fb-seg {

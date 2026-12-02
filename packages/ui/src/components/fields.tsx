@@ -214,6 +214,7 @@ export function ListFilterBar({
   bots = [],
   botId = '',
   onBotIdChange,
+  extra,
 }: {
   query: string
   onQueryChange: (next: string) => void
@@ -221,6 +222,7 @@ export function ListFilterBar({
   bots?: readonly BotFilterOption[]
   botId?: string
   onBotIdChange?: (next: string) => void
+  extra?: ReactNode
 }) {
   const effectiveBotId = resolveEffectiveBotId(botId, bots)
   return (
@@ -242,6 +244,7 @@ export function ListFilterBar({
           onChange={onBotIdChange}
         />
       )}
+      {extra}
     </div>
   )
 }
@@ -425,6 +428,21 @@ export interface SelectOption<T extends string> extends Choice<T> {
   readonly menuNode?: ReactNode
   readonly group?: string
   readonly disabled?: boolean
+  readonly searchText?: string
+}
+
+export function filterSelectOptions<T extends string>(
+  options: readonly SelectOption<T>[],
+  query: string,
+): SelectOption<T>[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return [...options]
+  return options.filter(
+    (o) =>
+      o.label.toLowerCase().includes(q) ||
+      (o.desc?.toLowerCase().includes(q) ?? false) ||
+      (o.searchText?.toLowerCase().includes(q) ?? false),
+  )
 }
 
 function renderOptionMenuLabel<T extends string>(o: SelectOption<T>): ReactNode {
@@ -496,6 +514,9 @@ export function SelectMenu<T extends string>({
   onChange,
   footer,
   placeholder = '请选择',
+  searchPlaceholder,
+  searchEmptyMessage = '没有匹配项',
+  maxVisibleRows,
   size = 'md',
   align = 'end',
   fullWidth = false,
@@ -507,6 +528,10 @@ export function SelectMenu<T extends string>({
   /** Pinned bottom actions separated by a hairline (e.g. "管理启动配置…"). */
   footer?: readonly SelectFooterAction[]
   placeholder?: string
+  /** Optional search input inside the dropdown menu for long option lists. */
+  searchPlaceholder?: string
+  searchEmptyMessage?: string
+  maxVisibleRows?: number
   size?: 'md' | 'sm'
   align?: 'start' | 'end'
   /** Stretch trigger to fill its container width and truncate long labels cleanly. */
@@ -514,7 +539,13 @@ export function SelectMenu<T extends string>({
   disabled?: boolean
 }) {
   const [open, setOpen] = useState(false)
+  const [menuQuery, setMenuQuery] = useState('')
   const selected = options.find((o) => o.value === value)
+  const visibleOptions = searchPlaceholder ? filterSelectOptions(options, menuQuery) : options
+  const closeMenu = () => {
+    setOpen(false)
+    setMenuQuery('')
+  }
   const footerEntries: MenuEntry[] | undefined =
     footer && footer.length > 0
       ? footer.map((item) => ({
@@ -527,18 +558,31 @@ export function SelectMenu<T extends string>({
   return (
     <Menu
       open={open}
-      onClose={() => setOpen(false)}
-      items={buildSelectMenuEntries(options)}
+      onClose={closeMenu}
+      items={buildSelectMenuEntries(visibleOptions)}
       footer={footerEntries}
+      search={
+        searchPlaceholder
+          ? {
+              label: searchPlaceholder,
+              clearLabel: menuQuery ? '清空搜索' : undefined,
+              value: menuQuery,
+              onChange: setMenuQuery,
+              emptyMessage: searchEmptyMessage,
+              skipAutoFocusOnTouch: true,
+            }
+          : undefined
+      }
+      maxVisibleRows={maxVisibleRows}
       selectedId={value}
       onSelect={(id) => {
         const footerItem = footer?.find((item) => item.id === id)
         if (footerItem) {
-          setOpen(false)
+          closeMenu()
           footerItem.onSelect()
           return
         }
-        setOpen(false)
+        closeMenu()
         if (id !== value) onChange(id as T)
       }}
       align={align}
@@ -555,7 +599,12 @@ export function SelectMenu<T extends string>({
           aria-haspopup="menu"
           aria-expanded={open}
           disabled={disabled}
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => {
+            setOpen((v) => {
+              if (v) setMenuQuery('')
+              return !v
+            })
+          }}
         >
           {selected?.node ? (
             <span className="fb-select-label" data-node="">
