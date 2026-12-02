@@ -2299,4 +2299,61 @@ describe('AcpRuntimeClient prompt idle timeout', () => {
     ])
     await client.close()
   })
+
+  it('skips unlisted startup modelId by default and forwards it when allowUnlistedModel is enabled', async () => {
+    const makeTransport = () =>
+      new MockAcpTransport((msg, t) => {
+        if (msg.method === 'initialize') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+        } else if (msg.method === 'session/new') {
+          t.emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'acp_unlisted',
+              configOptions: [
+                {
+                  id: 'model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: 'default',
+                  options: [{ value: 'default', name: 'Default' }],
+                },
+              ],
+            },
+          })
+        } else if (msg.method === 'session/set_config_option') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+        }
+      })
+
+    const strictTransport = makeTransport()
+    const strictClient = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agent',
+      args: [],
+      transportFactory: () => strictTransport,
+    })
+    await strictClient.startOrResume({ modelId: 'proxy-only-model' })
+    expect(strictTransport.sent.some((m) => m.method === 'session/set_config_option')).toBe(false)
+    await strictClient.close()
+
+    const permissiveTransport = makeTransport()
+    const permissiveClient = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agent',
+      args: [],
+      allowUnlistedModel: true,
+      transportFactory: () => permissiveTransport,
+    })
+    await permissiveClient.startOrResume({ modelId: 'proxy-only-model' })
+    expect(
+      permissiveTransport.sent.find((m) => m.method === 'session/set_config_option')?.params,
+    ).toEqual({
+      sessionId: 'acp_unlisted',
+      configId: 'model',
+      value: 'proxy-only-model',
+    })
+    await permissiveClient.close()
+  })
 })

@@ -64,6 +64,7 @@ export class AcpRuntimeClient {
   private readonly env: NodeJS.ProcessEnv
   private readonly defaultAuthMethodId?: string
   private readonly defaultSessionMeta?: Readonly<Record<string, unknown>>
+  private readonly allowUnlistedModel: boolean
   private readonly label: string
   private readonly requestTimeoutMs: number
   private readonly clientName: string
@@ -92,6 +93,7 @@ export class AcpRuntimeClient {
       options.sessionMeta && Object.keys(options.sessionMeta).length > 0
         ? options.sessionMeta
         : undefined
+    this.allowUnlistedModel = options.allowUnlistedModel === true
     this.label = `acp(${options.command})`
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     const promptIdleTimeoutMs =
@@ -597,7 +599,11 @@ export class AcpRuntimeClient {
 
   private async applyStartModel(sessionId: string, modelId: string): Promise<void> {
     const available = this.sessions.get(sessionId)?.catalogSnapshot.models ?? []
-    if (available.length > 0 && !available.some((m) => m.id === modelId)) {
+    if (
+      !this.allowUnlistedModel &&
+      available.length > 0 &&
+      !available.some((m) => m.id === modelId)
+    ) {
       this.logger(`${this.label} ignoring unknown modelId "${modelId}"`)
       return
     }

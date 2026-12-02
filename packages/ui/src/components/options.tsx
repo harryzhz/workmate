@@ -211,11 +211,20 @@ export function resolveModelDisplayName(
 ): string {
   const runtime = runtimes.find((r) => r.id === agentPreset)
   const cleanProfile = runtimeProfileId?.trim() ?? ''
-  const profileProviderId = cleanProfile
-    ? runtime?.profiles?.find((p) => p.id === cleanProfile)?.providerId
+  const profile = cleanProfile
+    ? runtime?.profiles?.find((p) => p.id === cleanProfile)
     : undefined
-  const normalized = normalizeModelAndEffort(runtime, models, explicitModel, undefined)
-  const modelId = normalized.model || effectiveDefaultModel(runtime, models)
+  const profileProviderId = profile?.providerId
+  const effectiveRuntime: RuntimeOption | undefined =
+    runtime && cleanProfile
+      ? {
+          ...runtime,
+          ...(profileProviderId ? { providerId: profileProviderId } : {}),
+          defaultModel: profile?.defaultModel ?? '',
+        }
+      : runtime
+  const normalized = normalizeModelAndEffort(effectiveRuntime, models, explicitModel, undefined)
+  const modelId = normalized.model || effectiveDefaultModel(effectiveRuntime, models)
   if (!modelId) return ''
 
   if (profileProviderId) {

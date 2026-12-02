@@ -30,6 +30,13 @@ import {
 import { toRuntimeSummary, type ExternalRuntimeDefinition } from './definition.js'
 import { extractTextFromMessages, resolveImageSource } from './message-content.js'
 import {
+  prepareIsolatedCodexProbeEnv,
+  probeProxyEndpointModels,
+  reconcileCodexProxyCatalogModels,
+  resolveCodexProxyEndpoint,
+} from './profile-model-catalog.js'
+import {
+  resolveCodexProfileToml,
   resolveProfileCapabilities,
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
@@ -226,39 +233,67 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
     resolveSkillDirs: (profiles, opts) => resolveRuntimeSkillDirs(spec, profiles, opts),
     async probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]> {
       const plan = resolveRuntimeLaunchPlan(spec, profile)
-      const models = await CodexRuntimeClient.probeModels({
-        cwd: process.cwd(),
-        cliBin: plan.command,
-        args: plan.args,
-        env: plan.env,
-      })
-      const hasPlanDefault = Boolean(
-        plan.defaultModel && models.some((m) => m.id === plan.defaultModel),
-      )
-      return models.map((m) => {
-        const contextWindow = m.contextWindow ?? contextWindowFor(spec, m.id)
-        const isDefault = hasPlanDefault ? m.id === plan.defaultModel : Boolean(m.isDefault)
-        const defaultEffort =
-          isDefault &&
-          plan.defaultReasoningEffort &&
-          m.supportedReasoningEfforts.includes(plan.defaultReasoningEffort)
-            ? plan.defaultReasoningEffort
-            : m.defaultReasoningEffort ?? m.supportedReasoningEfforts[0]
-        return {
-          id: m.id,
-          name: m.name,
-          ...(contextWindow ? { contextWindow } : {}),
-          ...(isDefault ? { isDefault: true } : {}),
-          ...(m.supportedReasoningEfforts.length > 0
-            ? {
-                reasoningEfforts: m.supportedReasoningEfforts,
-                defaultEffort,
-              }
-            : m.reasoningEffortsDeclared
-              ? { reasoningEfforts: [] }
-              : {}),
+      const tomlResolution = profile
+        ? resolveCodexProfileToml(spec, profile, plan.env, false)
+        : undefined
+      const proxyEndpoint = resolveCodexProxyEndpoint(profile, plan.env, tomlResolution)
+      const isolated = prepareIsolatedCodexProbeEnv(spec, profile, plan, tomlResolution)
+      try {
+        const cliProbeOptions = {
+          cwd: process.cwd(),
+          cliBin: plan.command,
+          args: isolated?.args ?? plan.args,
+          env: isolated?.env ?? plan.env,
         }
-      })
+        const [cliSettled, proxyModels] = await Promise.all([
+          CodexRuntimeClient.probeModels(cliProbeOptions).then(
+            (models) => ({ ok: true as const, models }),
+            (error: unknown) => ({ ok: false as const, error }),
+          ),
+          proxyEndpoint ? probeProxyEndpointModels(proxyEndpoint) : Promise.resolve(undefined),
+        ])
+        if (proxyModels && proxyModels.length > 0) {
+          return reconcileCodexProxyCatalogModels(
+            proxyModels,
+            cliSettled.ok ? cliSettled.models : [],
+            plan,
+            spec,
+          )
+        }
+        if (!cliSettled.ok) {
+          throw cliSettled.error
+        }
+        const models = cliSettled.models
+        const hasPlanDefault = Boolean(
+          plan.defaultModel && models.some((m) => m.id === plan.defaultModel),
+        )
+        return models.map((m) => {
+          const contextWindow = m.contextWindow ?? contextWindowFor(spec, m.id)
+          const isDefault = hasPlanDefault ? m.id === plan.defaultModel : Boolean(m.isDefault)
+          const defaultEffort =
+            isDefault &&
+            plan.defaultReasoningEffort &&
+            m.supportedReasoningEfforts.includes(plan.defaultReasoningEffort)
+              ? plan.defaultReasoningEffort
+              : m.defaultReasoningEffort ?? m.supportedReasoningEfforts[0]
+          return {
+            id: m.id,
+            name: m.name,
+            ...(contextWindow ? { contextWindow } : {}),
+            ...(isDefault ? { isDefault: true } : {}),
+            ...(m.supportedReasoningEfforts.length > 0
+              ? {
+                  reasoningEfforts: m.supportedReasoningEfforts,
+                  defaultEffort,
+                }
+              : m.reasoningEffortsDeclared
+                ? { reasoningEfforts: [] }
+                : {}),
+          }
+        })
+      } finally {
+        isolated?.cleanup()
+      }
     },
     createDriver: ({ ctx, agent, profile }) => new CodexDriverAdapter(ctx, agent, spec, profile),
   }

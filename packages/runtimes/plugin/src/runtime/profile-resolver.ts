@@ -80,7 +80,7 @@ function expandProfileEnv(raw?: Readonly<Record<string, string>>): Record<string
   return out
 }
 
-function mergeExtraArgs(
+export function mergeExtraArgs(
   baseArgs: readonly string[],
   extraArgs?: readonly string[],
   argsMode: RuntimeArgsMode = 'append',
@@ -112,11 +112,27 @@ export function parseAgySettingsModel(
   return { model: trimmed.toLowerCase().replace(/\s+/g, '-') }
 }
 
-interface AgySettingsMeta {
+export interface AgySettingsMeta {
   readonly modelProvider?: string
   readonly model?: string
   readonly effort?: string
   readonly hasGcpConfig?: boolean
+  readonly customModelIds?: readonly string[]
+}
+
+export interface ClaudeProfileSettingsMeta {
+  readonly hasModelPicker: boolean
+  readonly baseUrl?: string
+  readonly authToken?: string
+  readonly apiKey?: string
+}
+
+export interface CodexProfileTomlResolution {
+  readonly doc: Record<string, unknown>
+  readonly source: 'standalone' | 'section'
+  readonly homeDir: string
+  readonly filePath: string
+  readonly mainConfigPath: string
 }
 
 function defaultAgySettingsPath(env: NodeJS.ProcessEnv): string {
@@ -124,7 +140,48 @@ function defaultAgySettingsPath(env: NodeJS.ProcessEnv): string {
   return join(userHome, '.gemini', 'antigravity-cli', 'settings.json')
 }
 
-function readAgySettingsFile(filePath: string): AgySettingsMeta {
+function normalizeAgyCustomModelId(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const withoutScheme = trimmed.replace(/^[a-z0-9._+-]+:\/\//i, '')
+  const withoutPrefix = withoutScheme.replace(/^models\//i, '').trim()
+  return withoutPrefix || undefined
+}
+
+function extractAgyCustomModelIds(parsed: Record<string, unknown>): string[] | undefined {
+  const cfg = parsed.customModelsConfig
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return undefined
+  const customModels = (cfg as Record<string, unknown>).customModels
+  if (!customModels || typeof customModels !== 'object' || Array.isArray(customModels)) {
+    return undefined
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  const pushId = (candidate: string | undefined) => {
+    if (!candidate) return
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(candidate)
+  }
+  for (const [entryKey, rawEntry] of Object.entries(customModels as Record<string, unknown>)) {
+    if (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)) {
+      const rec = rawEntry as Record<string, unknown>
+      if (typeof rec.modelName === 'string') {
+        pushId(normalizeAgyCustomModelId(rec.modelName))
+      }
+      pushId(normalizeAgyCustomModelId(entryKey))
+      if (typeof rec.label === 'string' && rec.label.trim()) {
+        pushId(rec.label.trim())
+      }
+    } else {
+      pushId(normalizeAgyCustomModelId(entryKey))
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+export function readAgySettingsFile(filePath: string): AgySettingsMeta {
   if (!existsSync(filePath)) return {}
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
@@ -143,11 +200,13 @@ function readAgySettingsFile(filePath: string): AgySettingsMeta {
         typeof gcp?.location === 'string' &&
         gcp.location.trim(),
     )
+    const customModelIds = extractAgyCustomModelIds(parsed)
     return {
       ...(modelProvider ? { modelProvider } : {}),
       ...(modelParsed?.model ? { model: modelParsed.model } : {}),
       ...(modelParsed?.effort ? { effort: modelParsed.effort } : {}),
       ...(hasGcpConfig ? { hasGcpConfig: true } : {}),
+      ...(customModelIds ? { customModelIds } : {}),
     }
   } catch {
     return {}
@@ -314,13 +373,47 @@ function buildClaudeSessionSettings(
   }
 }
 
-function readCodexProfileToml(
+export function readClaudeProfileSettingsMeta(
+  profile: ExternalRuntimeProfile,
+  env?: NodeJS.ProcessEnv,
+): ClaudeProfileSettingsMeta {
+  const { settings } = buildClaudeSessionSettings(profile, false)
+  const picker =
+    settings?.modelPicker &&
+    typeof settings.modelPicker === 'object' &&
+    !Array.isArray(settings.modelPicker)
+      ? (settings.modelPicker as Record<string, unknown>)
+      : undefined
+  const hasModelPicker = Array.isArray(picker?.options) && picker.options.length > 0
+  const settingsEnv =
+    settings?.env && typeof settings.env === 'object' && !Array.isArray(settings.env)
+      ? (settings.env as Record<string, string>)
+      : undefined
+  const baseUrl =
+    settingsEnv?.ANTHROPIC_BASE_URL?.trim() || env?.ANTHROPIC_BASE_URL?.trim() || undefined
+  const authToken =
+    settingsEnv?.ANTHROPIC_AUTH_TOKEN?.trim() || env?.ANTHROPIC_AUTH_TOKEN?.trim() || undefined
+  const apiKey =
+    settingsEnv?.ANTHROPIC_API_KEY?.trim() || env?.ANTHROPIC_API_KEY?.trim() || undefined
+  return {
+    hasModelPicker,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(authToken ? { authToken } : {}),
+    ...(apiKey ? { apiKey } : {}),
+  }
+}
+
+export function resolveCodexProfileToml(
   spec: ExternalRuntimeSpec,
   profile: ExternalRuntimeProfile,
   env: NodeJS.ProcessEnv,
   strict: boolean,
-): Record<string, unknown> | undefined {
+): CodexProfileTomlResolution | undefined {
   const isTrae = spec.id === 'trae'
+  const homeDir = isTrae
+    ? expandUserPath(env.TRAE_HOME || '~/.trae')
+    : expandUserPath(env.CODEX_HOME || '~/.codex')
+  const mainConfigPath = join(homeDir, isTrae ? 'traecli.toml' : 'config.toml')
   const explicitConfigPath = profile.configFile ? expandUserPath(profile.configFile) : undefined
   if (explicitConfigPath) {
     if (!existsSync(explicitConfigPath)) {
@@ -330,7 +423,8 @@ function readCodexProfileToml(
       return undefined
     }
     try {
-      return parseTomlDocument(readFileSync(explicitConfigPath, 'utf8'))
+      const doc = parseTomlDocument(readFileSync(explicitConfigPath, 'utf8'))
+      return { doc, source: 'standalone', homeDir, filePath: explicitConfigPath, mainConfigPath }
     } catch (err) {
       if (strict) throw err
       return undefined
@@ -338,35 +432,36 @@ function readCodexProfileToml(
   }
   if (!profile.cliProfile) return undefined
 
-  const homeDir = isTrae
-    ? expandUserPath(env.TRAE_HOME || '~/.trae')
-    : expandUserPath(env.CODEX_HOME || '~/.codex')
   const ext = isTrae ? '.traecli.toml' : '.config.toml'
   const standalonePath = join(homeDir, `${profile.cliProfile}${ext}`)
   if (existsSync(standalonePath)) {
     try {
-      return parseTomlDocument(readFileSync(standalonePath, 'utf8'))
+      const doc = parseTomlDocument(readFileSync(standalonePath, 'utf8'))
+      return { doc, source: 'standalone', homeDir, filePath: standalonePath, mainConfigPath }
     } catch (err) {
       if (strict) throw err
       return undefined
     }
   }
-  if (!isTrae) {
-    const mainConfigPath = join(homeDir, 'config.toml')
-    if (existsSync(mainConfigPath)) {
-      try {
-        const mainDoc = parseTomlDocument(readFileSync(mainConfigPath, 'utf8'))
-        const profilesTable = mainDoc.profiles
-        if (profilesTable && typeof profilesTable === 'object' && !Array.isArray(profilesTable)) {
-          const section = (profilesTable as Record<string, unknown>)[profile.cliProfile]
-          if (section && typeof section === 'object' && !Array.isArray(section)) {
-            return section as Record<string, unknown>
+  if (!isTrae && existsSync(mainConfigPath)) {
+    try {
+      const mainDoc = parseTomlDocument(readFileSync(mainConfigPath, 'utf8'))
+      const profilesTable = mainDoc.profiles
+      if (profilesTable && typeof profilesTable === 'object' && !Array.isArray(profilesTable)) {
+        const section = (profilesTable as Record<string, unknown>)[profile.cliProfile]
+        if (section && typeof section === 'object' && !Array.isArray(section)) {
+          return {
+            doc: section as Record<string, unknown>,
+            source: 'section',
+            homeDir,
+            filePath: mainConfigPath,
+            mainConfigPath,
           }
         }
-      } catch (err) {
-        if (strict) throw err
-        return undefined
       }
+    } catch (err) {
+      if (strict) throw err
+      return undefined
     }
   }
   if (strict) {
@@ -375,6 +470,15 @@ function readCodexProfileToml(
     )
   }
   return undefined
+}
+
+function readCodexProfileToml(
+  spec: ExternalRuntimeSpec,
+  profile: ExternalRuntimeProfile,
+  env: NodeJS.ProcessEnv,
+  strict: boolean,
+): Record<string, unknown> | undefined {
+  return resolveCodexProfileToml(spec, profile, env, strict)?.doc
 }
 
 function readTomlModelDefaults(doc: Record<string, unknown> | undefined): ResolvedProfileDefaults {
