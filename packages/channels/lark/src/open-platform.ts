@@ -673,6 +673,42 @@ function isTerminalJobStatus(status: LarkQrJobView['status']): boolean {
   return status === 'succeeded' || status === 'expired' || status === 'failed'
 }
 
+const MAX_BOT_AVATAR_BYTES = 5 * 1024 * 1024
+
+export function detectAvatarImageMime(
+  bytes: Uint8Array,
+): { readonly mime: 'image/png' | 'image/jpeg' | 'image/webp'; readonly ext: string } | undefined {
+  if (bytes.byteLength < 12) return undefined
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { mime: 'image/png', ext: 'png' }
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: 'jpg' }
+  }
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { mime: 'image/webp', ext: 'webp' }
+  }
+  return undefined
+}
+
 export class LarkPlatformManager {
   private readonly sessionPath: string
   private readonly cliFallbackSessionPath: string
@@ -986,13 +1022,19 @@ export class LarkPlatformManager {
   }
 
   /**
-   * Synchronizes bot display name and description (signature/intro) to Lark Open Platform
-   * when a valid Open Platform Web session exists; degrades gracefully when unauthenticated.
+   * Synchronizes bot display name, description (signature/intro), and/or avatar URL
+   * to Lark Open Platform when a valid Open Platform Web session exists; degrades
+   * gracefully when unauthenticated.
    */
   async syncBotBaseInfo(
     larkAppId: string,
-    desired: { readonly name: string; readonly description: string },
-  ): Promise<{ readonly synced: boolean; readonly skipped?: boolean; readonly message?: string }> {
+    desired: { readonly name?: string; readonly description?: string; readonly avatarUrl?: string },
+  ): Promise<{
+    readonly synced: boolean
+    readonly skipped?: boolean
+    readonly avatarUrl?: string
+    readonly message?: string
+  }> {
     const loaded = await this.loadValidConsoleClient()
     if (!loaded) {
       return { synced: false, message: '未登录飞书开放平台，名称与签名仅保存在本地配置' }
@@ -1007,14 +1049,23 @@ export class LarkPlatformManager {
       const langs = rawLangs.length > 0 ? rawLangs : [primaryLang]
       const currentName = pickStr(base, ['name']) ?? localized.name ?? ''
       const currentDesc = (typeof base.desc === 'string' && base.desc) ? base.desc : (localized.description ?? '')
-      const nextName = desired.name.trim() || currentName
-      const nextDesc = desired.description.trim()
+      const currentAvatar = pickStr(base, ['avatar']) ?? ''
+      const nextName = desired.name !== undefined ? desired.name.trim() || currentName : currentName
+      const nextDesc = desired.description !== undefined ? desired.description.trim() : currentDesc
+      const nextAvatar = desired.avatarUrl !== undefined ? desired.avatarUrl.trim() || currentAvatar : currentAvatar
 
       if (!nextName) {
         return { synced: false, message: '开放平台未返回当前应用信息' }
       }
-      if (nextName === currentName && (nextDesc === currentDesc || (!nextDesc && !currentDesc))) {
-        return { synced: true, skipped: true }
+      const nameUnchanged = nextName === currentName
+      const descUnchanged = nextDesc === currentDesc || (!nextDesc && !currentDesc)
+      const avatarUnchanged = nextAvatar === currentAvatar
+      if (nameUnchanged && descUnchanged && avatarUnchanged) {
+        return {
+          synced: true,
+          skipped: true,
+          ...(desired.avatarUrl !== undefined && currentAvatar ? { avatarUrl: currentAvatar } : {}),
+        }
       }
 
       const visPayload = await client.postJson(`/developers/v1/visible/online/${larkAppId}`, {})
@@ -1040,14 +1091,13 @@ export class LarkPlatformManager {
           ...(nextDesc ? { description: nextDesc } : {}),
         }
       }
-      const avatar = pickStr(base, ['avatar'])
       await client.postJson(`/developers/v1/base_info/${larkAppId}`, {
         clientId: larkAppId,
         name: nextName,
         desc: nextDesc || currentDesc,
         languages: langs,
         i18n: i18nNext,
-        ...(avatar ? { avatar } : {}),
+        ...(nextAvatar ? { avatar: nextAvatar } : {}),
       })
 
       const versionsPayload = await client.postJson(`/developers/v1/app_version/list/${larkAppId}`, {})
@@ -1074,7 +1124,63 @@ export class LarkPlatformManager {
       if (versionId) {
         await client.postJson(`/developers/v1/publish/commit/${larkAppId}/${versionId}`, { clientId: larkAppId })
       }
-      return { synced: true }
+      return {
+        synced: true,
+        ...(desired.avatarUrl !== undefined && nextAvatar ? { avatarUrl: nextAvatar } : {}),
+      }
+    } catch (err) {
+      return {
+        synced: false,
+        message: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  /**
+   * Uploads a custom PNG/JPEG/WebP avatar image to Lark Open Platform and publishes
+   * the updated bot icon via `syncBotBaseInfo`.
+   */
+  async uploadAndSyncBotAvatar(
+    larkAppId: string,
+    imageBytes: Uint8Array,
+    fileName?: string,
+  ): Promise<{ readonly synced: boolean; readonly avatarUrl?: string; readonly message?: string }> {
+    const appId = larkAppId.trim()
+    if (!appId) {
+      return { synced: false, message: '缺少飞书 App ID' }
+    }
+    if (!imageBytes || imageBytes.byteLength === 0) {
+      return { synced: false, message: '头像文件内容为空' }
+    }
+    if (imageBytes.byteLength > MAX_BOT_AVATAR_BYTES) {
+      return { synced: false, message: '头像图片不能超过 5 MB' }
+    }
+    const detected = detectAvatarImageMime(imageBytes)
+    if (!detected) {
+      return { synced: false, message: '仅支持 PNG、JPEG 或 WebP 格式的头像图片' }
+    }
+
+    const loaded = await this.loadValidConsoleClient()
+    if (!loaded) {
+      return { synced: false, message: '尚未登录飞书开放平台，请先在「渠道认证」中扫码登录开放平台' }
+    }
+    const { client } = loaded
+    try {
+      const safeName =
+        fileName && /^[a-zA-Z0-9._-]+$/.test(fileName.trim())
+          ? fileName.trim()
+          : `bot-avatar.${detected.ext}`
+      const form = new FormData()
+      form.append('file', new Blob([new Uint8Array(imageBytes)], { type: detected.mime }), safeName)
+      form.append('uploadType', '4')
+      form.append('isIsv', 'false')
+      form.append('scale', JSON.stringify({ width: 512, height: 512 }))
+      const uploaded = await client.postForm('/developers/v1/app/upload/image', form)
+      const iconUrl = pickStr(uploaded, ['url']) ?? pickStr(asRecord(uploaded.data), ['url'])
+      if (!iconUrl) {
+        return { synced: false, message: '上传头像至飞书开放平台失败，未返回图片链接' }
+      }
+      return await this.syncBotBaseInfo(appId, { avatarUrl: iconUrl })
     } catch (err) {
       return {
         synced: false,

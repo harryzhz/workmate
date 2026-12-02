@@ -188,6 +188,7 @@ function matchCollabCandidate(candidates, ref) {
   return candidates.find(
     (c) =>
       c.openId?.toLowerCase() === norm ||
+      c.localBotId?.toLowerCase() === norm ||
       c.botId?.toLowerCase() === norm ||
       c.larkAppId?.toLowerCase() === norm ||
       c.name?.trim().toLowerCase() === norm,
@@ -238,6 +239,7 @@ async function resolveCollabPeersAndCoordinator({
         openId,
         name: matched?.name || openId,
         ...(matched?.larkAppId ? { larkAppId: matched.larkAppId } : {}),
+        ...(matched?.localBotId ? { localBotId: matched.localBotId } : {}),
         roleSummary: roleOverride ?? matched?.defaultRoleSummary ?? '',
         allowHandoff: true,
         allowAsk: true,

@@ -609,4 +609,101 @@ describe('LarkPlatformManager Open Platform existing apps listing & credential i
       dateSpy.mockRestore()
     }
   })
+
+  it('uploads custom PNG avatar, updates base_info while preserving name/desc, and publishes a new version', async () => {
+    const dir = makeTempDir()
+    writeFakeSession(dir)
+
+    const validPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ])
+    const baseInfoPayloads: Array<Record<string, unknown>> = []
+    let publishedVersionId = ''
+
+    const fetcher = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/app')) {
+        return new Response(makeConsoleHtml(), { status: 200 })
+      }
+      if (url.endsWith('/developers/v1/app/upload/image')) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { url: 'https://example.com/new-avatar.png' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/developers/v1/app/cli_avatar_1')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              name: 'Demo Bot',
+              desc: 'Original bio',
+              avatar: 'https://example.com/old-avatar.png',
+              primaryLang: 'zh_cn',
+              langs: ['zh_cn'],
+              i18n: { zh_cn: { name: 'Demo Bot', description: 'Original bio' } },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/developers/v1/visible/online/cli_avatar_1')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: { whiteList: { departments: [], members: [], groups: [], isAll: 1 } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/developers/v1/base_info/cli_avatar_1')) {
+        baseInfoPayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return new Response(JSON.stringify({ code: 0, data: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/developers/v1/app_version/list/cli_avatar_1')) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { versions: [{ appVersion: '1.0.2', versionStatus: 1 }] } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/developers/v1/app_version/create/cli_avatar_1')) {
+        return new Response(JSON.stringify({ code: 0, data: { versionId: 'ver_99' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/developers/v1/publish/commit/cli_avatar_1/ver_99')) {
+        publishedVersionId = 'ver_99'
+        return new Response(JSON.stringify({ code: 0, data: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const mgr = new LarkPlatformManager(dir, fetcher as unknown as typeof fetch)
+
+    // Invalid binary rejected before hitting network
+    const badFormat = await mgr.uploadAndSyncBotAvatar('cli_avatar_1', new Uint8Array([1, 2, 3, 4]))
+    expect(badFormat.synced).toBe(false)
+    expect(badFormat.message).toMatch(/PNG|JPEG|WebP/)
+
+    const res = await mgr.uploadAndSyncBotAvatar('cli_avatar_1', validPng, 'custom.png')
+    expect(res).toEqual({ synced: true, avatarUrl: 'https://example.com/new-avatar.png' })
+    expect(baseInfoPayloads).toHaveLength(1)
+    expect(baseInfoPayloads[0]).toMatchObject({
+      clientId: 'cli_avatar_1',
+      name: 'Demo Bot',
+      desc: 'Original bio',
+      avatar: 'https://example.com/new-avatar.png',
+    })
+    expect(publishedVersionId).toBe('ver_99')
+  })
 })

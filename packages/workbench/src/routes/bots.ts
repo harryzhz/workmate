@@ -464,6 +464,49 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   },
   {
     method: 'POST',
+    pattern: '/bots/:botId/avatar',
+    policy: 'console_admin',
+    maxBodyBytes: 8 * 1024 * 1024,
+    handler: async ({ manager, request, params }) => {
+      const botId = params.botId!
+      const bot = manager.store.getBot(botId)
+      if (!bot) {
+        return ok({ ok: false, error: 'bot_not_found' }, 404)
+      }
+      const body = bodyRecord(request.body)
+      const rawBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : ''
+      const stripped = rawBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
+      if (!stripped) {
+        return ok({ ok: false, error: '缺少头像图片数据（dataBase64）' }, 400)
+      }
+      const bytes = Buffer.from(stripped, 'base64')
+      if (bytes.byteLength === 0) {
+        return ok({ ok: false, error: '头像图片内容为空或 Base64 格式无效' }, 400)
+      }
+      if (bytes.byteLength > 5 * 1024 * 1024) {
+        return ok({ ok: false, error: '头像图片不能超过 5 MB' }, 400)
+      }
+      const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : undefined
+      const result = await manager.platform.uploadAndSyncBotAvatar(bot.larkAppId, bytes, fileName)
+      if (!result.synced || !result.avatarUrl) {
+        return ok(
+          { ok: false, error: result.message || '上传并更新飞书应用头像失败' },
+          400,
+        )
+      }
+      manager.store.upsertBot({ ...bot, avatarUrl: result.avatarUrl })
+      await manager.syncBotProfile?.(botId).catch(() => {})
+      const refreshed = manager.store.getBot(botId) ?? { ...bot, avatarUrl: result.avatarUrl }
+      const finalAvatarUrl = refreshed.avatarUrl || result.avatarUrl
+      return ok({
+        ok: true,
+        avatarUrl: finalAvatarUrl,
+        bot: toPublicBotView({ ...refreshed, avatarUrl: finalAvatarUrl }),
+      })
+    },
+  },
+  {
+    method: 'POST',
     pattern: '/bots/:botId/sync-profile',
     policy: 'console_admin',
     handler: async ({ manager, params }) => {
