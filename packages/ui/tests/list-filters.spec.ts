@@ -19,7 +19,13 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => {
   )
 })
 
-import { resolveEffectiveBotId } from '../src/components/fields.js'
+import { filterSelectOptions, resolveEffectiveBotId } from '../src/components/fields.js'
+import {
+  buildGroupChatSelectOptions,
+  collectGroupChatOptions,
+  filterGroups,
+  resolveEffectiveChatId,
+} from '../src/views/GroupsView.js'
 import {
   filterReminders,
   filterSchedules,
@@ -49,6 +55,101 @@ describe('Unified list filter helpers (bots, automation, sessions, audit events)
     expect(resolveEffectiveBotId('bot-deleted', twoBots)).toBe('')
     expect(resolveEffectiveBotId('bot-a', [{ id: 'bot-a' }])).toBe('')
     expect(resolveEffectiveBotId('bot-a', [])).toBe('')
+  })
+
+  it('deduplicates, scopes, and filters group bindings by bot, chat, and keyword', () => {
+    const groups = [
+      {
+        key: 'bot-a:oc_dev',
+        botId: 'bot-a',
+        botName: '研发助手',
+        chatId: 'oc_dev',
+        chatName: 'oc_dev',
+        configured: false,
+      },
+      {
+        key: 'bot-b:oc_dev',
+        botId: 'bot-b',
+        botName: '评审助手',
+        chatId: 'oc_dev',
+        chatName: '研发协作群',
+        configured: true,
+      },
+      {
+        key: 'bot-a:oc_ops',
+        botId: 'bot-a',
+        botName: '研发助手',
+        chatId: 'oc_ops',
+        chatName: '值班告警群',
+        configured: false,
+      },
+      {
+        key: 'bot-b:oc_dup_1',
+        botId: 'bot-b',
+        botName: '评审助手',
+        chatId: 'oc_dup_1',
+        chatName: '测试群',
+        configured: false,
+      },
+      {
+        key: 'bot-b:oc_dup_2',
+        botId: 'bot-b',
+        botName: '评审助手',
+        chatId: 'oc_dup_2',
+        chatName: '测试群',
+        configured: false,
+      },
+    ] as unknown as GroupView[]
+
+    // Deduplicates by chatId, upgrades fallback chatId name to real chatName, merges configured flag,
+    // and sorts configured groups first then zh-CN alphabetically.
+    const allChats = collectGroupChatOptions(groups)
+    expect(allChats).toEqual([
+      { chatId: 'oc_dev', chatName: '研发协作群', configured: true },
+      { chatId: 'oc_dup_1', chatName: '测试群', configured: false },
+      { chatId: 'oc_dup_2', chatName: '测试群', configured: false },
+      { chatId: 'oc_ops', chatName: '值班告警群', configured: false },
+    ])
+
+    // Scoped to bot-a: only bot-a's chats appear.
+    expect(collectGroupChatOptions(groups, 'bot-a').map((c) => c.chatId)).toEqual(['oc_dev', 'oc_ops'])
+    expect(collectGroupChatOptions(groups, 'bot-missing')).toEqual([])
+
+    // Effective chatId clamping.
+    expect(resolveEffectiveChatId('', allChats)).toBe('')
+    expect(resolveEffectiveChatId('oc_dev', allChats)).toBe('oc_dev')
+    expect(resolveEffectiveChatId('oc_ops', collectGroupChatOptions(groups, 'bot-b'))).toBe('')
+
+    // Select options: keep unique names clean (no desc) and disambiguate duplicate names with chatId.
+    const selectOpts = buildGroupChatSelectOptions(allChats)
+    expect(selectOpts[0]).toEqual({ value: '', label: '全部群聊' })
+    expect(selectOpts.find((o) => o.value === 'oc_dev')).toEqual({
+      value: 'oc_dev',
+      label: '研发协作群',
+      searchText: 'oc_dev',
+    })
+    expect(selectOpts.find((o) => o.value === 'oc_dup_1')).toEqual({
+      value: 'oc_dup_1',
+      label: '测试群',
+      searchText: 'oc_dup_1',
+      desc: 'oc_dup_1',
+    })
+
+    // Dropdown search matches label, desc, and searchText (chatId).
+    expect(filterSelectOptions(selectOpts, '').length).toBe(selectOpts.length)
+    expect(filterSelectOptions(selectOpts, '研发').map((o) => o.value)).toEqual(['oc_dev'])
+    expect(filterSelectOptions(selectOpts, 'OC_OPS').map((o) => o.value)).toEqual(['oc_ops'])
+    expect(filterSelectOptions(selectOpts, 'oc_dup_2').map((o) => o.value)).toEqual(['oc_dup_2'])
+
+    // Combined group list filtering by botId, chatId, and keyword (chatName / chatId / botName).
+    expect(filterGroups(groups, '', 'oc_dev', '').map((g) => g.key)).toEqual([
+      'bot-a:oc_dev',
+      'bot-b:oc_dev',
+    ])
+    expect(filterGroups(groups, 'bot-b', 'oc_dev', '').map((g) => g.key)).toEqual(['bot-b:oc_dev'])
+    expect(filterGroups(groups, '', 'oc_dev', '评审').map((g) => g.key)).toEqual(['bot-b:oc_dev'])
+    expect(filterGroups(groups, '', '', 'oc_ops').map((g) => g.key)).toEqual(['bot-a:oc_ops'])
+    expect(filterGroups(groups, 'bot-a', 'oc_dup_1', '')).toEqual([])
   })
 
   it('filters schedules by bound bot targets, inferred origin, and keyword including group names', () => {
