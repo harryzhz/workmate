@@ -7,10 +7,12 @@ import {
   LarkPlatformManager,
   type DiscoveredLarkChat,
   type InboundLarkMessage,
+  type LarkBaselineEventSyncOptions,
   type LarkBaselineEventSyncResult,
   type LarkBotConfig,
   type LarkBotProfile,
   type LarkBotStatus,
+  type LarkCardCallbackStatus,
   type LarkBotTransport,
   type LarkChatMember,
   type LarkHistoryMessage,
@@ -942,6 +944,17 @@ export class LarkBridgeManager {
 
   syncBotProfile(botId: string): Promise<LarkBotProfile | undefined> {
     return this.connections.syncBotProfile(botId)
+  }
+
+  syncBotBaselineEvents(
+    botId: string,
+    options?: LarkBaselineEventSyncOptions,
+  ): Promise<{
+    readonly bot: LarkBotConfig
+    readonly result: LarkBaselineEventSyncResult
+    readonly cardCallback?: LarkCardCallbackStatus
+  }> {
+    return this.connections.syncBotBaselineEvents(botId, options)
   }
 
   ensureDefaultCreatorAdmin(

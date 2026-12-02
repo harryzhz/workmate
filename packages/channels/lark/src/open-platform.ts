@@ -2,7 +2,28 @@ import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { registerApp } from '@larksuiteoapi/node-sdk'
+import {
+  buildOpenPlatformCallbackUrl,
+  type LarkCardCallbackStatus,
+} from './card-callback-guide.js'
+import {
+  inspectConsoleAppCallbackConfig,
+  normalizeVisibleSuggest,
+  publishConsolePatchVersion,
+  syncConsoleAppBaselineEvents,
+  type LarkBaselineEventSyncOptions,
+  type LarkBaselineEventSyncResult,
+  type OpenPlatformConsoleClient,
+  type OpenPlatformVisibleSuggest,
+} from './open-platform-events.js'
 import { generateDefaultBotIconPng, renderQrSvgDataUrl } from './qr-svg.js'
+
+export {
+  normalizeVisibleSuggest,
+  type LarkBaselineEventSyncOptions,
+  type LarkBaselineEventSyncResult,
+  type OpenPlatformVisibleSuggest,
+}
 
 const ACCOUNTS_ORIGIN = 'https://accounts.feishu.cn'
 const ASK_ORIGIN = 'https://ask.feishu.cn'
@@ -140,6 +161,7 @@ export interface AutoCreatedBotCredentials {
   readonly creatorOpenId?: string
   readonly creatorName?: string
   readonly creatorEmail?: string
+  readonly callbackConfigured?: boolean
 }
 
 export interface LarkOpenPlatformAppSummary {
@@ -162,15 +184,6 @@ export interface LarkOpenPlatformAppCredentials {
   readonly description: string
   readonly avatarUrl?: string
   readonly hasBotAbility: boolean
-}
-
-export interface LarkBaselineEventSyncResult {
-  readonly synced: boolean
-  readonly skipped?: boolean
-  readonly addedEvents: readonly string[]
-  readonly addedCallbacks: readonly string[]
-  readonly version?: string
-  readonly message?: string
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -436,12 +449,7 @@ function extractCsrfAndIdentity(html: string): {
   }
 }
 
-interface ConsoleClient {
-  readonly apiOrigin: string
-  readonly identity?: LarkOpenPlatformIdentity
-  postJson(path: string, body?: unknown): Promise<Record<string, unknown>>
-  postForm(path: string, form: FormData): Promise<Record<string, unknown>>
-}
+type ConsoleClient = OpenPlatformConsoleClient
 
 async function openConsoleClient(
   cookies: readonly StoredWebCookie[],
@@ -512,76 +520,6 @@ function collectScopeEntries(
     const nextBucket = /user/i.test(k) ? 'user' : /app|client|tenant/i.test(k) ? 'tenant' : bucket
     collectScopeEntries(v, nextBucket, out)
   }
-}
-
-export interface OpenPlatformVisibleSuggest {
-  readonly departments: readonly string[]
-  readonly members: readonly string[]
-  readonly groups: readonly string[]
-  readonly isAll: number
-}
-
-function extractVisibleIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return []
-  const ids: string[] = []
-  const seen = new Set<string>()
-  for (const entry of raw) {
-    let id: string | undefined
-    if (typeof entry === 'string') {
-      id = entry.trim() || undefined
-    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-      id = pickStr(entry as Record<string, unknown>, [
-        'id',
-        'memberId',
-        'userId',
-        'departmentId',
-        'groupId',
-      ])
-    }
-    if (id && !seen.has(id)) {
-      seen.add(id)
-      ids.push(id)
-    }
-  }
-  return ids
-}
-
-/**
- * Normalizes a visibility scope block returned by `/developers/v1/visible/online/*`
- * (where `members`/`departments`/`groups` are rich objects `{ id, name, avatar, ... }`)
- * into the string-ID array shape required by `/developers/v1/app_version/create/*`.
- */
-export function normalizeVisibleSuggest(raw: unknown): OpenPlatformVisibleSuggest | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const rec = raw as Record<string, unknown>
-  if (!('departments' in rec || 'members' in rec || 'groups' in rec || 'isAll' in rec)) {
-    return undefined
-  }
-  const isAll = typeof rec.isAll === 'number' ? rec.isAll : rec.isAll === true ? 1 : 0
-  return {
-    departments: extractVisibleIds(rec.departments),
-    members: extractVisibleIds(rec.members),
-    groups: extractVisibleIds(rec.groups),
-    isAll,
-  }
-}
-
-function nextSemanticVersion(versionListPayload: Record<string, unknown>): string {
-  const data = asRecord(versionListPayload.data)
-  const versions = Array.isArray(data.versions) ? data.versions : []
-  const triples = versions
-    .map((v) => pickStr(asRecord(v), ['appVersion']))
-    .filter((v): v is string => Boolean(v))
-    .map((v) => v.split('.').map((n) => Number.parseInt(n, 10)))
-    .filter((parts) => parts.length === 3 && parts.every((n) => Number.isFinite(n)))
-  if (triples.length === 0) return '1.0.0'
-  const max = triples.reduce((a, b) => {
-    for (let i = 0; i < 3; i += 1) {
-      if (b[i]! !== a[i]!) return b[i]! > a[i]! ? b : a
-    }
-    return a
-  })
-  return `${max[0]}.${max[1]}.${max[2]! + 1}`
 }
 
 export function slugifyBotId(name: string, fallbackSuffix?: string): string {
@@ -717,6 +655,7 @@ export class LarkPlatformManager {
   private readonly jobUpdatedAt = new Map<string, number>()
   private readonly oauthTokens = new Map<string, LarkUserOAuthEntry>()
   private cachedIdentity?: LarkOpenPlatformIdentity
+  private lastConsoleOrigin?: string
   private statusCache?: { readonly fetchedAtMs: number; readonly status: LarkOpenPlatformStatus }
   private statusInFlight?: Promise<LarkOpenPlatformStatus>
   private statusCacheEpoch = 0
@@ -737,6 +676,14 @@ export class LarkPlatformManager {
 
   getCachedIdentity(): LarkOpenPlatformIdentity | undefined {
     return this.cachedIdentity
+  }
+
+  getConsoleOrigin(): string {
+    return this.lastConsoleOrigin || OPEN_ORIGIN
+  }
+
+  buildCallbackConfigUrl(larkAppId: string): string {
+    return buildOpenPlatformCallbackUrl(larkAppId, this.lastConsoleOrigin)
   }
 
   listUserAuthStatuses(botIds: readonly string[]): LarkUserAuthView[] {
@@ -1100,30 +1047,10 @@ export class LarkPlatformManager {
         ...(nextAvatar ? { avatar: nextAvatar } : {}),
       })
 
-      const versionsPayload = await client.postJson(`/developers/v1/app_version/list/${larkAppId}`, {})
-      const versions = Array.isArray(asRecord(versionsPayload.data).versions)
-        ? (asRecord(versionsPayload.data).versions as unknown[])
-        : []
-      const draftVersion = versions
-        .map(asRecord)
-        .find((v) => v.versionStatus === 0 && pickStr(v, ['versionId', 'version_id', 'id']))
-      let versionId = draftVersion ? pickStr(draftVersion, ['versionId', 'version_id', 'id']) : undefined
-
-      if (!versionId) {
-        const created = await client.postJson(`/developers/v1/app_version/create/${larkAppId}`, {
-          appVersion: nextSemanticVersion(versionsPayload),
-          mobileDefaultAbility: 'bot',
-          pcDefaultAbility: 'bot',
-          changeLog: 'Sync bot profile from WorkMate',
-          remark: 'Sync bot profile from WorkMate',
-          visibleSuggest: whiteList,
-          blackVisibleSuggest: blackList,
-        })
-        versionId = pickStr(asRecord(created.data), ['versionId', 'version_id', 'id']) ?? pickStr(created, ['versionId'])
-      }
-      if (versionId) {
-        await client.postJson(`/developers/v1/publish/commit/${larkAppId}/${versionId}`, { clientId: larkAppId })
-      }
+      await publishConsolePatchVersion(client, larkAppId, 'Sync bot profile from WorkMate', {
+        whiteList,
+        blackList,
+      })
       return {
         synced: true,
         ...(desired.avatarUrl !== undefined && nextAvatar ? { avatarUrl: nextAvatar } : {}),
@@ -1190,17 +1117,35 @@ export class LarkPlatformManager {
   }
 
   /**
+   * Read-only console inspection of an app's card callback configuration.
+   * Returns `undefined` when not logged into Open Platform or the user cannot access the app.
+   */
+  async inspectAppCallbackConfig(larkAppId: string): Promise<LarkCardCallbackStatus | undefined> {
+    const appId = larkAppId.trim()
+    if (!appId) return undefined
+    const loaded = await this.loadValidConsoleClient()
+    if (!loaded) return undefined
+    return await inspectConsoleAppCallbackConfig(loaded.client, appId)
+  }
+
+  /**
    * Idempotently ensures an existing Open Platform app subscribes to all baseline
    * long-connection events (including message receive & recall) and card callback,
    * creating and publishing a patch version only when changes are actually needed.
    */
-  async syncAppBaselineEvents(larkAppId: string): Promise<LarkBaselineEventSyncResult> {
+  async syncAppBaselineEvents(
+    larkAppId: string,
+    options: LarkBaselineEventSyncOptions = {},
+  ): Promise<LarkBaselineEventSyncResult> {
     const appId = larkAppId.trim()
+    const fallbackUrl = buildOpenPlatformCallbackUrl(appId, this.lastConsoleOrigin)
     if (!appId) {
       return {
         synced: false,
         addedEvents: [],
         addedCallbacks: [],
+        callbackReady: false,
+        consoleCallbackUrl: fallbackUrl,
         message: '缺少有效的飞书 App ID',
       }
     }
@@ -1210,155 +1155,18 @@ export class LarkPlatformManager {
         synced: false,
         addedEvents: [],
         addedCallbacks: [],
-        message: '未登录飞书开放平台，无法自动补齐事件订阅',
+        callbackReady: false,
+        consoleCallbackUrl: fallbackUrl,
+        message: '未登录飞书开放平台，无法自动补齐事件与卡片回调',
       }
     }
-    const { client } = loaded
-    const addedEvents: string[] = []
-    const addedCallbacks: string[] = []
-    try {
-      const eventPayload = await client.postJson(`/developers/v1/event/${appId}`, {})
-      const eventData = asRecord(eventPayload.data)
-      const currentEventMode =
-        typeof eventData.eventMode === 'number' ? eventData.eventMode : undefined
-      const existingEvents = new Set<string>()
-      for (const list of [eventData.events, eventData.appEvents]) {
-        if (!Array.isArray(list)) continue
-        for (const item of list) {
-          if (typeof item === 'string' && item.trim()) existingEvents.add(item.trim())
-        }
-      }
-      const missingEvents = BASELINE_APP_EVENTS.filter((ev) => !existingEvents.has(ev))
-      const needsEventModeSwitch = currentEventMode !== LONG_CONNECTION_EVENT_MODE
-
-      let missingCallbacks: string[] = []
-      let needsCallbackModeSwitch = false
-      try {
-        const callbackPayload = await client.postJson(`/developers/v1/callback/${appId}`, {})
-        const callbackData = asRecord(callbackPayload.data)
-        const currentCallbackMode =
-          typeof callbackData.callbackMode === 'number' ? callbackData.callbackMode : undefined
-        const existingCallbacks = new Set<string>()
-        for (const list of [callbackData.callbacks, callbackData.appCallbacks]) {
-          if (!Array.isArray(list)) continue
-          for (const item of list) {
-            if (typeof item === 'string' && item.trim()) existingCallbacks.add(item.trim())
-          }
-        }
-        missingCallbacks = BASELINE_CALLBACKS.filter((cb) => !existingCallbacks.has(cb))
-        needsCallbackModeSwitch = currentCallbackMode !== LONG_CONNECTION_EVENT_MODE
-      } catch {
-        // Callback inspection is optional; proceed with event sync regardless.
-      }
-
-      if (
-        missingEvents.length === 0 &&
-        !needsEventModeSwitch &&
-        missingCallbacks.length === 0 &&
-        !needsCallbackModeSwitch
-      ) {
-        return {
-          synced: true,
-          skipped: true,
-          addedEvents: [],
-          addedCallbacks: [],
-        }
-      }
-
-      if (missingEvents.length > 0 || needsEventModeSwitch) {
-        await client.postJson(`/developers/v1/event/update/${appId}`, {
-          clientId: appId,
-          operation: 'add',
-          events: [],
-          appEvents: missingEvents.length > 0 ? missingEvents : BASELINE_APP_EVENTS,
-          userEvents: [],
-          eventMode: LONG_CONNECTION_EVENT_MODE,
-        })
-        addedEvents.push(...missingEvents)
-      }
-
-      if (missingCallbacks.length > 0 || needsCallbackModeSwitch) {
-        try {
-          await client.postJson(`/developers/v1/callback/update/${appId}`, {
-            clientId: appId,
-            operation: 'add',
-            callbacks: missingCallbacks.length > 0 ? missingCallbacks : BASELINE_CALLBACKS,
-            callbackMode: LONG_CONNECTION_EVENT_MODE,
-          })
-          addedCallbacks.push(...missingCallbacks)
-        } catch {
-          // Best-effort callback sync; do not fail baseline event completion.
-        }
-      }
-
-      const visPayload = await client.postJson(`/developers/v1/visible/online/${appId}`, {})
-      const visData = asRecord(visPayload.data)
-      const whiteList = normalizeVisibleSuggest(visData.whiteList ?? visData) ?? {
-        departments: [],
-        members: client.identity?.userId ? [client.identity.userId] : [],
-        groups: [],
-        isAll: 0,
-      }
-      const blackList = normalizeVisibleSuggest(visData.blackList) ?? {
-        departments: [],
-        members: [],
-        groups: [],
-        isAll: 0,
-      }
-
-      const versionsPayload = await client.postJson(`/developers/v1/app_version/list/${appId}`, {})
-      const versions = Array.isArray(asRecord(versionsPayload.data).versions)
-        ? (asRecord(versionsPayload.data).versions as unknown[])
-        : []
-      const draftVersion = versions
-        .map(asRecord)
-        .find((v) => v.versionStatus === 0 && pickStr(v, ['versionId', 'version_id', 'id']))
-      let versionId = draftVersion ? pickStr(draftVersion, ['versionId', 'version_id', 'id']) : undefined
-      let appVersion = draftVersion ? pickStr(draftVersion, ['appVersion']) : undefined
-
-      if (!versionId) {
-        appVersion = nextSemanticVersion(versionsPayload)
-        const created = await client.postJson(`/developers/v1/app_version/create/${appId}`, {
-          appVersion,
-          mobileDefaultAbility: 'bot',
-          pcDefaultAbility: 'bot',
-          changeLog: 'Sync baseline events from WorkMate',
-          remark: 'Sync baseline events from WorkMate',
-          visibleSuggest: whiteList,
-          blackVisibleSuggest: blackList,
-        })
-        versionId =
-          pickStr(asRecord(created.data), ['versionId', 'version_id', 'id']) ??
-          pickStr(created, ['versionId'])
-      }
-
-      if (!versionId) {
-        return {
-          synced: false,
-          addedEvents,
-          addedCallbacks,
-          message: '已更新事件配置，但未能创建可发布的应用版本，请在开放平台手动发布',
-        }
-      }
-
-      await client.postJson(`/developers/v1/publish/commit/${appId}/${versionId}`, {
-        clientId: appId,
-      })
-
-      return {
-        synced: true,
-        addedEvents,
-        addedCallbacks,
-        ...(appVersion ? { version: appVersion } : {}),
-      }
-    } catch (err) {
-      return {
-        synced: false,
-        addedEvents,
-        addedCallbacks,
-        message: err instanceof Error ? err.message : String(err),
-      }
-    }
+    return await syncConsoleAppBaselineEvents(
+      loaded.client,
+      appId,
+      BASELINE_APP_EVENTS,
+      BASELINE_CALLBACKS,
+      options,
+    )
   }
 
   private registerJob(initial: LarkQrJobView, now = Date.now()): LarkQrJobView {
@@ -1423,6 +1231,7 @@ export class LarkPlatformManager {
     if (localCookies.length > 0) {
       const client = await openConsoleClient(localCookies, this.fetcher).catch(() => undefined)
       if (client) {
+        this.lastConsoleOrigin = client.apiOrigin
         if (client.identity) this.cachedIdentity = client.identity
         return { client, cookies: localCookies, source: 'local_cache' }
       }
@@ -1431,6 +1240,7 @@ export class LarkPlatformManager {
     if (cliCookies.length > 0) {
       const client = await openConsoleClient(cliCookies, this.fetcher).catch(() => undefined)
       if (client) {
+        this.lastConsoleOrigin = client.apiOrigin
         if (client.identity) this.cachedIdentity = client.identity
         writePrivateJson(this.sessionPath, { cookies: cliCookies })
         return { client, cookies: cliCookies, source: 'cli_cache' }
@@ -1526,6 +1336,7 @@ export class LarkPlatformManager {
         if (!client) {
           throw new Error('扫码完成，但未能获取开放平台控制台凭证')
         }
+        this.lastConsoleOrigin = client.apiOrigin
         if (client.identity) this.cachedIdentity = client.identity
         writePrivateJson(this.sessionPath, { cookies })
         this.statusCache = {
@@ -1647,12 +1458,16 @@ export class LarkPlatformManager {
         clientId: appId,
         eventMode: LONG_CONNECTION_EVENT_MODE,
       })
-      await client
-        .postJson(`/developers/v1/callback/switch/${appId}`, {
+      let callbackSwitchOk = false
+      try {
+        await client.postJson(`/developers/v1/callback/switch/${appId}`, {
           clientId: appId,
           callbackMode: LONG_CONNECTION_EVENT_MODE,
         })
-        .catch(() => {})
+        callbackSwitchOk = true
+      } catch {
+        // May fail before the first WS connection is live; BotConnectionPool retries after WS start.
+      }
 
       // Import scopes best-effort
       try {
@@ -1690,14 +1505,19 @@ export class LarkPlatformManager {
           eventMode: LONG_CONNECTION_EVENT_MODE,
         })
         .catch(() => {})
-      await client
-        .postJson(`/developers/v1/callback/update/${appId}`, {
+      let callbackUpdateOk = false
+      try {
+        await client.postJson(`/developers/v1/callback/update/${appId}`, {
           clientId: appId,
           operation: 'add',
           callbacks: BASELINE_CALLBACKS,
           callbackMode: LONG_CONNECTION_EVENT_MODE,
         })
-        .catch(() => {})
+        callbackUpdateOk = true
+      } catch {
+        // May fail before WS connection is established; retried post-connect.
+      }
+      const callbackConfigured = callbackSwitchOk && callbackUpdateOk
 
       // 4. Create & commit initial version 1.0.0 so the bot is immediately active in tenant
       this.updateJob(jobId, {
@@ -1745,6 +1565,7 @@ export class LarkPlatformManager {
         larkAppSecret: appSecret,
         ...(client.identity.userName ? { creatorName: client.identity.userName } : {}),
         ...(client.identity.email ? { creatorEmail: client.identity.email } : {}),
+        callbackConfigured,
       })
 
       this.updateJob(jobId, {
@@ -1777,10 +1598,28 @@ export class LarkPlatformManager {
 
       const result = await registerApp({
         source: 'workmate',
+        appPreset: {
+          name,
+          ...(description ? { desc: description } : {}),
+        },
+        addons: {
+          scopes: {
+            tenant: [...DEFAULT_TENANT_SCOPES],
+            user: [...DEFAULT_USER_SCOPES],
+          },
+          events: {
+            items: {
+              tenant: [...BASELINE_APP_EVENTS],
+            },
+          },
+          callbacks: {
+            items: [...BASELINE_CALLBACKS],
+          },
+        },
         onQRCodeReady: (info: { url: string }) => {
           this.updateJob(jobId, {
             status: 'waiting_scan',
-            stepMessage: '请使用手机飞书扫码创建个人智能体应用',
+            stepMessage: '请使用手机飞书扫码创建个人智能体应用（已预选基线事件与卡片回调）',
             qrSvgDataUrl: renderQrSvgDataUrl(info.url),
             verificationUrl: info.url,
           })

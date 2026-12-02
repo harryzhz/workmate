@@ -204,6 +204,26 @@ export function buildDiagnosticAlerts(input: {
         timestampMs: Date.now(),
       })
     }
+    if (st.enabled && st.cardCallback?.status === 'missing') {
+      const cb = st.cardCallback
+      const modeHint =
+        cb.callbackType === 'webhook'
+          ? '当前回调方式为 Webhook 而非长连接'
+          : '当前尚未开启长连接模式下的卡片回传交互（card.action.trigger）'
+      const reasonSuffix = cb.autoSyncError ? `；自动配置未生效原因：${cb.autoSyncError}` : ''
+      alerts.push({
+        id: `card-callback:${st.botId}`,
+        code: 'card_callback_missing',
+        severity: 'warning',
+        botId: st.botId,
+        title: `数字伙伴「${st.name}」未配置卡片回调`,
+        detail: `${modeHint}，审批、提问与提醒确认卡片的按钮点击会被飞书拦截${reasonSuffix}。`,
+        suggestion:
+          '可点击右侧「一键配置」（需已扫码登录开放平台且为该应用开发者），或打开开放平台「事件与回调 → 回调配置」切换为「使用长连接接收回调」、添加 card.action.trigger 并发布新版本。',
+        actionUrl: cb.consoleUrl,
+        timestampMs: cb.checkedAtMs,
+      })
+    }
   }
 
   if (input.recoveredStaleLock) {

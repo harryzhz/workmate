@@ -30,6 +30,7 @@ describe('overview inline jump button styles', () => {
     expect(ruleBody).toContain('background: transparent')
     expect(ruleBody).toContain('color: var(--dsw-alias-label-secondary)')
     expect(ruleBody).toContain('border-radius: var(--dsw-radius-sm)')
+    expect(ruleBody).toContain('text-decoration: none')
     expect(css).toContain('.fb-inline-jump:hover')
     expect(css).toContain('.fb-inline-jump:focus-visible')
   })

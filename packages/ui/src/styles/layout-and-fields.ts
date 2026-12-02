@@ -110,6 +110,7 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   font-weight: 500;
   line-height: 18px;
   white-space: nowrap;
+  text-decoration: none;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -790,6 +791,7 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   font-size: 12px;
   line-height: 18px;
   white-space: nowrap;
+  text-decoration: none;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }

@@ -53,6 +53,7 @@ export function OverviewView({
   const [dismissedAlertIds, setDismissedAlertIds] = useState<Record<string, boolean>>({})
   const [decidingApprovalId, setDecidingApprovalId] = useState<string>('')
   const [settledApprovalIds, setSettledApprovalIds] = useState<Record<string, boolean>>({})
+  const [syncingCallbackBotId, setSyncingCallbackBotId] = useState<string>('')
 
   const inboundSpark = useMemo(
     () => (cockpit?.hourlySeries ?? []).map((h) => h.inbound),
@@ -79,6 +80,28 @@ export function OverviewView({
     setDismissedAlertIds((prev) => ({ ...prev, [alert.id]: true }))
     if (alert.code === 'split_brain' && alert.botId) {
       await bridgeApi.clearSplitBrainAlert(alert.botId).catch(() => {})
+    }
+  }
+  const handleSyncCardCallback = async (botId: string) => {
+    if (syncingCallbackBotId) return
+    setSyncingCallbackBotId(botId)
+    try {
+      const res = await bridgeApi.syncBotEvents(botId, { callbacksOnly: true })
+      if (res.result.synced && res.result.callbackReady !== false) {
+        onToast?.(
+          res.result.skipped
+            ? '卡片回调配置已齐全'
+            : `已自动配置卡片回调${res.result.version ? `并发布 v${res.result.version}` : ''}`,
+          true,
+        )
+      } else {
+        onToast?.(res.result.callbackError || res.result.message || '自动配置未完成，请前往开放平台手动配置', false)
+      }
+      await onRefreshOverview?.()
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : String(err), false)
+    } finally {
+      setSyncingCallbackBotId('')
     }
   }
   const handleDecideApproval = async (item: PendingToolApprovalView, decision: ApprovalDecision) => {
@@ -202,7 +225,20 @@ export function OverviewView({
                   <span>{alert.title}</span>
                 </div>
                 <div className="fb-alert-detail">{alert.detail}</div>
-                <div className="fb-alert-hint">{alert.suggestion}</div>
+                <div className="fb-approval-hint-row">
+                  <span className="fb-alert-hint">{alert.suggestion}</span>
+                  {alert.actionUrl && (
+                    <a
+                      href={alert.actionUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="fb-inline-jump"
+                    >
+                      <span>前往开放平台</span>
+                      <IconChevronRightOutlineRegular size={12} />
+                    </a>
+                  )}
+                </div>
               </div>
               {alert.code === 'split_brain' && alert.botId && (
                 <Button
@@ -213,6 +249,18 @@ export function OverviewView({
                   }}
                 >
                   已处理
+                </Button>
+              )}
+              {alert.code === 'card_callback_missing' && alert.botId && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={Boolean(syncingCallbackBotId)}
+                  onClick={() => {
+                    void handleSyncCardCallback(alert.botId!)
+                  }}
+                >
+                  {syncingCallbackBotId === alert.botId ? '配置中…' : '一键配置'}
                 </Button>
               )}
             </div>

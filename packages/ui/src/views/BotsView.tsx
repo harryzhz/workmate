@@ -8,6 +8,7 @@ export interface BotActions {
   toggle: (bot: BotRecord) => void
   reconnect: (bot: BotRecord) => void
   syncProfile: (bot: BotRecord) => void
+  syncEvents: (bot: BotRecord) => void
   syncChats: (bot: BotRecord) => void
   remove: (bot: BotRecord) => void
 }
@@ -39,6 +40,7 @@ export function BotsView({
             bot.experimental?.proactive?.autoCodeEnabled,
         )
         const routerEnabled = Boolean(bot.router?.enabled)
+        const cardCallbackMissing = bot.enabled && bot.status?.cardCallback?.status === 'missing'
         return (
           <div key={bot.id} className="fb-item">
             <Avatar src={avatarUrl} name={bot.name} kind="bot" />
@@ -46,6 +48,7 @@ export function BotsView({
               <div className="fb-item-title">
                 <span>{bot.name}</span>
                 <StateDot state={connected ? 'done' : bot.enabled ? 'error' : 'idle'} />
+                {cardCallbackMissing && <Tag tone="warning">未配卡片回调</Tag>}
                 {routerEnabled && <Tag tone="neutral">智能分流</Tag>}
                 {dreamEnabled && <Tag tone="info">Dreaming</Tag>}
                 {proactiveEnabled && <Tag tone="neutral">主动工作</Tag>}
@@ -72,6 +75,7 @@ export function BotsView({
                 label={`${bot.name} 更多操作`}
                 items={[
                   { id: 'sync-profile', label: '同步飞书信息', onSelect: () => actions.syncProfile(bot) },
+                  { id: 'sync-events', label: '补齐事件与卡片回调', onSelect: () => actions.syncEvents(bot) },
                   { id: 'sync', label: '同步群聊', onSelect: () => actions.syncChats(bot) },
                   { id: 'reconnect', label: '重新连接', onSelect: () => actions.reconnect(bot) },
                   { type: 'separator', id: 'sep' },

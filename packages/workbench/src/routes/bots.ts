@@ -519,6 +519,37 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   },
   {
     method: 'POST',
+    pattern: '/bots/:botId/sync-events',
+    policy: 'console_admin',
+    handler: async ({ manager, request, params }) => {
+      const botId = params.botId!
+      const existing = manager.store.getBot(botId)
+      if (!existing) {
+        return ok({ ok: false, error: 'bot_not_found' }, 404)
+      }
+      const body = bodyRecord(request.body)
+      const callbacksOnly = body.callbacksOnly === true
+      const { result, cardCallback } = await manager.syncBotBaselineEvents(botId, {
+        ...(callbacksOnly ? { callbacksOnly: true } : {}),
+      })
+      const statuses = new Map(manager.listBotStatuses().map((s) => [s.botId, s]))
+      const memoryCounts = manager.memory?.countActiveByBot?.() ?? new Map<string, number>()
+      const bot = await buildBotRecordView(
+        manager,
+        manager.store.getBot(botId) ?? existing,
+        statuses,
+        memoryCounts,
+      )
+      return ok({
+        ok: true,
+        result,
+        ...(cardCallback ? { cardCallback } : {}),
+        bot,
+      })
+    },
+  },
+  {
+    method: 'POST',
     pattern: '/bots/:botId/sync-chats',
     policy: 'console_admin',
     handler: async ({ manager, params }) => {

@@ -1,4 +1,20 @@
 export {
+  CARD_ACTION_TRIGGER_CALLBACK,
+  DEFAULT_OPEN_PLATFORM_ORIGIN,
+  attachCardCallbackGuideIfNeeded,
+  buildCardCallbackGuideMarkdown,
+  buildOpenPlatformCallbackUrl,
+  createReadyCardCallbackStatus,
+  createUnknownCardCallbackStatus,
+  evaluateCardCallbackFromAppInfo,
+  evaluateCardCallbackFromConsole,
+  hasInteractiveCallbackElements,
+  type CardCallbackGuideOptions,
+  type LarkCardCallbackMode,
+  type LarkCardCallbackReadiness,
+  type LarkCardCallbackStatus,
+} from './card-callback-guide.js'
+export {
   buildApprovalCard,
   buildApprovalStatusCard,
   buildReminderConfirmCard,
@@ -111,6 +127,7 @@ export {
   slugifyBotId,
   type AutoCreateBotRequest,
   type AutoCreatedBotCredentials,
+  type LarkBaselineEventSyncOptions,
   type LarkBaselineEventSyncResult,
   type LarkOpenPlatformAppCredentials,
   type LarkOpenPlatformAppSummary,

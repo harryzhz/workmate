@@ -4,6 +4,9 @@ import {
   LarkBotTransport,
   buildDefaultNewBotSettings,
   buildNewGroupGreetingText,
+  buildOpenPlatformCallbackUrl,
+  createReadyCardCallbackStatus,
+  createUnknownCardCallbackStatus,
   isGroupEnabled,
   slugifyBotId,
   type BotAddedToChatEvent,
@@ -11,10 +14,12 @@ import {
   type CardActionResult,
   type DiscoveredLarkChat,
   type InboundLarkMessage,
+  type LarkBaselineEventSyncOptions,
   type LarkBaselineEventSyncResult,
   type LarkBotConfig,
   type LarkBotProfile,
   type LarkBotStatus,
+  type LarkCardCallbackStatus,
   type LarkChatMember,
   type LarkMessageReactionEvent,
   type LarkPlatformManager,
@@ -38,6 +43,9 @@ const MAX_GROUP_MEMBER_SYNC_ENTRIES = 500
 const BOT_ADDED_EVENT_DEDUP_TTL_MS = 10 * 60_000
 const BOT_ADDED_CHAT_COOLDOWN_MS = 60_000
 const MAX_BOT_ADDED_DEDUP_ENTRIES = 500
+const CARD_CALLBACK_RECHECK_TTL_MS = 60_000
+const CARD_CALLBACK_RECHECK_TIMEOUT_MS = 2_000
+const MAX_AUTO_CALLBACK_SYNC_APP_IDS = 200
 const RAW_FEISHU_ID_RE = /^(?:ou|on|cli)_[a-zA-Z0-9_-]+$/
 
 function isReadableMemberLabel(name: string | undefined, openId?: string): boolean {
@@ -112,6 +120,11 @@ export class BotConnectionPool {
   private readonly botCreatorOpenIds = new Map<string, string>()
   private readonly handledBotAddedEvents = new Map<string, number>()
   private readonly recentBotAddedChats = new Map<string, number>()
+  private readonly autoCallbackSyncedAppIds = new Set<string>()
+  private readonly callbackRefreshInFlight = new Map<
+    string,
+    Promise<LarkCardCallbackStatus | undefined>
+  >()
   private readonly groupMemberSyncCache = new Map<
     string,
     {
@@ -183,9 +196,19 @@ export class BotConnectionPool {
 
   listBotStatuses(): LarkBotStatus[] {
     const bindings = this.host.store.listBindings()
+    const consoleOrigin = this.host.platform.getConsoleOrigin?.()
     return this.host.store.listBots().map((bot) => {
       const state = this.transports.get(bot.id)?.transport.state
       const avatarUrl = state?.avatarUrl || bot.avatarUrl || undefined
+      const rawCardCallback = state?.cardCallback
+      const cardCallback = rawCardCallback
+        ? {
+            ...rawCardCallback,
+            consoleUrl: consoleOrigin
+              ? buildOpenPlatformCallbackUrl(bot.larkAppId, consoleOrigin)
+              : rawCardCallback.consoleUrl,
+          }
+        : undefined
       return {
         botId: bot.id,
         larkAppId: bot.larkAppId,
@@ -197,9 +220,220 @@ export class BotConnectionPool {
         ...(state?.startedAtMs ? { startedAtMs: state.startedAtMs } : {}),
         ...(state?.lastEventAtMs ? { lastEventAtMs: state.lastEventAtMs } : {}),
         ...(state?.lastError ? { lastError: state.lastError } : {}),
+        ...(cardCallback ? { cardCallback } : {}),
         activeBindings: bindings.filter((b) => b.botId === bot.id).length,
       }
     })
+  }
+
+  getCardCallbackStatus(botId: string): LarkCardCallbackStatus | undefined {
+    const managed = this.transports.get(botId)
+    const status = managed?.transport.getCardCallbackStatus?.() ?? managed?.transport.state.cardCallback
+    if (!status || !managed) return status
+    const consoleOrigin = this.host.platform.getConsoleOrigin?.()
+    return consoleOrigin
+      ? { ...status, consoleUrl: buildOpenPlatformCallbackUrl(managed.config.larkAppId, consoleOrigin) }
+      : status
+  }
+
+  async ensureFreshCardCallbackStatus(botId: string): Promise<LarkCardCallbackStatus | undefined> {
+    const managed = this.transports.get(botId)
+    if (!managed) return undefined
+    const cached = this.getCardCallbackStatus(botId)
+    if (cached?.status === 'ready') return cached
+    if (
+      cached &&
+      cached.status === 'missing' &&
+      Date.now() - cached.checkedAtMs < CARD_CALLBACK_RECHECK_TTL_MS
+    ) {
+      return cached
+    }
+    const existingFlight = this.callbackRefreshInFlight.get(botId)
+    if (existingFlight) return await existingFlight
+
+    const refreshTask = (async (): Promise<LarkCardCallbackStatus | undefined> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeoutPromise = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), CARD_CALLBACK_RECHECK_TIMEOUT_MS)
+        timer.unref?.()
+      })
+      try {
+        await Promise.race([
+          managed.transport.fetchBotProfile().catch(() => undefined),
+          timeoutPromise,
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+      let latest = this.getCardCallbackStatus(botId)
+      if (!latest || latest.status === 'unknown') {
+        const consoleStatus = await this.host.platform
+          .inspectAppCallbackConfig?.(managed.config.larkAppId)
+          .catch(() => undefined)
+        if (consoleStatus) {
+          managed.transport.setCardCallbackStatus?.(consoleStatus)
+          latest = this.getCardCallbackStatus(botId) ?? consoleStatus
+        }
+      }
+      return latest
+    })()
+
+    this.callbackRefreshInFlight.set(botId, refreshTask)
+    try {
+      return await refreshTask
+    } finally {
+      if (this.callbackRefreshInFlight.get(botId) === refreshTask) {
+        this.callbackRefreshInFlight.delete(botId)
+      }
+    }
+  }
+
+  private rememberAutoCallbackSyncAttempt(larkAppId: string): void {
+    if (this.autoCallbackSyncedAppIds.size >= MAX_AUTO_CALLBACK_SYNC_APP_IDS) {
+      const oldest = this.autoCallbackSyncedAppIds.values().next().value
+      if (oldest !== undefined) this.autoCallbackSyncedAppIds.delete(oldest)
+    }
+    this.autoCallbackSyncedAppIds.add(larkAppId)
+  }
+
+  private async maybeAutoConfigureCardCallback(
+    botId: string,
+    options: { readonly forceRetry?: boolean } = {},
+  ): Promise<void> {
+    if (this.host.isDisposed()) return
+    const managed = this.transports.get(botId)
+    if (!managed || !managed.config.enabled) return
+    const { config: bot, transport } = managed
+
+    let current = this.getCardCallbackStatus(botId)
+    if (!current || current.status === 'unknown') {
+      const consoleStatus = await this.host.platform
+        .inspectAppCallbackConfig?.(bot.larkAppId)
+        .catch(() => undefined)
+      if (consoleStatus) {
+        transport.setCardCallbackStatus?.(consoleStatus)
+        current = this.getCardCallbackStatus(botId) ?? consoleStatus
+      }
+    }
+
+    if (!current || current.status !== 'missing') return
+    if (!options.forceRetry && this.autoCallbackSyncedAppIds.has(bot.larkAppId)) return
+
+    const opStatus = await this.host.platform
+      .inspectOpenPlatformSession?.()
+      .catch(() => ({ authenticated: false as const }))
+    if (!opStatus?.authenticated) {
+      return
+    }
+
+    this.rememberAutoCallbackSyncAttempt(bot.larkAppId)
+    const result = await this.host.platform
+      .syncAppBaselineEvents(bot.larkAppId, {
+        callbacksOnly: true,
+        skipCustomWebhookOverwrite: true,
+      })
+      .catch((err): LarkBaselineEventSyncResult => ({
+        synced: false,
+        addedEvents: [],
+        addedCallbacks: [],
+        callbackReady: false,
+        callbackError: err instanceof Error ? err.message : String(err),
+        consoleCallbackUrl: this.host.platform.buildCallbackConfigUrl?.(bot.larkAppId),
+      }))
+
+    if (result.synced && result.callbackReady) {
+      transport.setCardCallbackStatus?.(
+        createReadyCardCallbackStatus(
+          bot.larkAppId,
+          current,
+          this.host.platform.getConsoleOrigin?.(),
+        ),
+      )
+      if (!result.skipped) {
+        this.host.store.recordEvent({
+          botId: bot.id,
+          kind: 'lifecycle',
+          summary: `已自动补配卡片回传交互（card.action.trigger）长连接回调${result.version ? `并发布版本 ${result.version}` : ''}`,
+        })
+      }
+      return
+    }
+
+    const errorText = result.callbackError || result.message || '未能自动配置卡片回调'
+    transport.setCardCallbackStatus?.({
+      ...current,
+      status: 'missing',
+      checkedAtMs: Date.now(),
+      autoSyncAttempted: true,
+      autoSyncError: errorText,
+      consoleUrl: result.consoleCallbackUrl || current.consoleUrl,
+    })
+    this.host.store.recordEvent({
+      botId: bot.id,
+      kind: 'lifecycle',
+      summary: `卡片交互回调未就绪且自动补配未完成（${errorText}），请前往开放平台配置：${result.consoleCallbackUrl || current.consoleUrl}`,
+    })
+  }
+
+  async syncBotBaselineEvents(
+    botId: string,
+    options: LarkBaselineEventSyncOptions = {},
+  ): Promise<{
+    readonly bot: LarkBotConfig
+    readonly result: LarkBaselineEventSyncResult
+    readonly cardCallback?: LarkCardCallbackStatus
+  }> {
+    const bot = this.host.store.getBot(botId)
+    if (!bot) {
+      throw new Error(`bot_not_found:${botId}`)
+    }
+    const result = await this.host.platform.syncAppBaselineEvents(bot.larkAppId, options)
+    const managed = this.transports.get(botId)
+    const consoleOrigin = this.host.platform.getConsoleOrigin?.()
+    if (result.synced && result.callbackReady) {
+      this.autoCallbackSyncedAppIds.delete(bot.larkAppId)
+      const prev = this.getCardCallbackStatus(botId)
+      const readyStatus = createReadyCardCallbackStatus(bot.larkAppId, prev, consoleOrigin)
+      managed?.transport.setCardCallbackStatus?.(readyStatus)
+      if (!result.skipped) {
+        const addedParts: string[] = []
+        if (result.addedEvents.length > 0) addedParts.push(`新增事件 ${result.addedEvents.length} 项`)
+        if (result.addedCallbacks.length > 0 || result.callbackModeSwitched) {
+          addedParts.push('已开启卡片回传交互（card.action.trigger）')
+        }
+        this.host.store.recordEvent({
+          botId: bot.id,
+          kind: 'lifecycle',
+          summary: `已补齐飞书基线事件与卡片回调${addedParts.length > 0 ? `（${addedParts.join('，')}）` : ''}${result.version ? `并发布版本 ${result.version}` : ''}`,
+        })
+      }
+      return {
+        bot,
+        result,
+        cardCallback: this.getCardCallbackStatus(botId) ?? readyStatus,
+      }
+    }
+
+    const refreshed =
+      (await this.ensureFreshCardCallbackStatus(botId).catch(() => undefined)) ??
+      createUnknownCardCallbackStatus(bot.larkAppId, consoleOrigin)
+    const errText = result.callbackError || result.message
+    const updatedStatus: LarkCardCallbackStatus =
+      refreshed.status === 'ready'
+        ? refreshed
+        : {
+            ...refreshed,
+            checkedAtMs: Date.now(),
+            autoSyncAttempted: true,
+            ...(errText ? { autoSyncError: errText } : {}),
+            consoleUrl: result.consoleCallbackUrl || refreshed.consoleUrl,
+          }
+    managed?.transport.setCardCallbackStatus?.(updatedStatus)
+    return {
+      bot,
+      result,
+      cardCallback: updatedStatus,
+    }
   }
 
   async syncBot(
@@ -699,6 +933,9 @@ export class BotConnectionPool {
         })
         try {
           await this.syncBot(saved.id)
+          if (created.callbackConfigured === false) {
+            void this.maybeAutoConfigureCardCallback(saved.id, { forceRetry: true }).catch(() => {})
+          }
         } finally {
           if (initialCreatorOpenId) {
             const latest = this.host.store.getBot(saved.id) ?? saved
@@ -749,10 +986,6 @@ export class BotConnectionPool {
     const baseId = requestedId || slugifyBotId(name, larkAppId)
     const finalId = this.allocateUniqueBotId(baseId, creds.appId)
 
-    const eventSync = shouldSyncEvents
-      ? await this.host.platform.syncAppBaselineEvents(creds.appId)
-      : undefined
-
     const saved = this.host.store.upsertBot({
       ...buildDefaultNewBotSettings({
         availableRuntimeIds: defaults.availableRuntimeIds,
@@ -773,16 +1006,45 @@ export class BotConnectionPool {
       ...(defaults.model ? { model: defaults.model } : {}),
       ...(defaults.reasoningEffort ? { reasoningEffort: defaults.reasoningEffort } : {}),
     })
-    if (eventSync?.synced && !eventSync.skipped) {
-      this.host.store.recordEvent({
-        botId: saved.id,
-        kind: 'lifecycle',
-        summary: `接入时已补齐基线事件${eventSync.addedEvents.length > 0 ? `（新增 ${eventSync.addedEvents.length} 项）` : ''}${eventSync.version ? `并发布版本 ${eventSync.version}` : ''}`,
-      })
-    }
     const cachedIdentity = this.host.platform.getCachedIdentity?.()
+    let eventSync: LarkBaselineEventSyncResult | undefined
     try {
       await this.syncBot(saved.id)
+      if (shouldSyncEvents) {
+        eventSync = await this.host.platform.syncAppBaselineEvents(creds.appId)
+        if (eventSync.synced && eventSync.callbackReady) {
+          this.autoCallbackSyncedAppIds.delete(creds.appId)
+          this.transports
+            .get(saved.id)
+            ?.transport.setCardCallbackStatus?.(
+              createReadyCardCallbackStatus(
+                creds.appId,
+                this.getCardCallbackStatus(saved.id),
+                this.host.platform.getConsoleOrigin?.(),
+              ),
+            )
+        }
+        if (eventSync.synced && !eventSync.skipped) {
+          const detailParts: string[] = []
+          if (eventSync.addedEvents.length > 0) {
+            detailParts.push(`新增事件 ${eventSync.addedEvents.length} 项`)
+          }
+          if (eventSync.addedCallbacks.length > 0 || eventSync.callbackModeSwitched) {
+            detailParts.push('已开启卡片回传交互')
+          }
+          this.host.store.recordEvent({
+            botId: saved.id,
+            kind: 'lifecycle',
+            summary: `接入时已补齐基线事件${detailParts.length > 0 ? `（${detailParts.join('，')}）` : ''}${eventSync.version ? `并发布版本 ${eventSync.version}` : ''}`,
+          })
+        } else if (!eventSync.synced && (eventSync.callbackError || eventSync.message)) {
+          this.host.store.recordEvent({
+            botId: saved.id,
+            kind: 'lifecycle',
+            summary: `接入时基线事件/回调未完全补齐：${eventSync.callbackError || eventSync.message}`,
+          })
+        }
+      }
       if (!saved.description.trim() || !saved.avatarUrl.trim()) {
         await this.ensureBotProfileHydrated(saved.id)
       }
@@ -915,6 +1177,7 @@ export class BotConnectionPool {
     })
     await this.host.workspaces.syncBot(bot)
     void this.syncJoinedChats(bot.id)
+    void this.maybeAutoConfigureCardCallback(bot.id).catch(() => {})
     this.host.onBotReady(bot.id)
   }
 

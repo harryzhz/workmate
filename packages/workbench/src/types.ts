@@ -469,12 +469,14 @@ export interface LarkDiagnosticAlert {
     | 'storage_integrity'
     | 'wal_bloated'
     | 'bot_disconnected'
+    | 'card_callback_missing'
     | 'stale_lock_recovered'
   readonly severity: 'info' | 'warning' | 'error'
   readonly botId?: string
   readonly title: string
   readonly detail: string
   readonly suggestion: string
+  readonly actionUrl?: string
   readonly timestampMs: number
 }
 

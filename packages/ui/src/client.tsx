@@ -436,6 +436,22 @@ function WorkmateWorkbenchPage() {
               toggle: (bot) => void act(() => bridgeApi.toggleBot(bot.id)),
               reconnect: (bot) => void act(() => bridgeApi.reconnectBot(bot.id), '已重新连接'),
               syncProfile: (bot) => void act(() => bridgeApi.syncBotProfile(bot.id), '已同步渠道头像与签名'),
+              syncEvents: (bot) =>
+                void act(async () => {
+                  const res = await bridgeApi.syncBotEvents(bot.id)
+                  const r = res.result
+                  if (r.synced && r.skipped) {
+                    setToast({ text: `「${bot.name}」基线事件与卡片回调已齐全`, ok: true })
+                  } else if (r.synced && r.callbackReady !== false) {
+                    const ver = r.version ? `并发布 v${r.version}` : ''
+                    setToast({ text: `已补齐「${bot.name}」事件与卡片回调${ver}`, ok: true })
+                  } else {
+                    setToast({
+                      text: r.callbackError || r.message || `「${bot.name}」回调补配未完成，请前往开放平台手动配置`,
+                      ok: false,
+                    })
+                  }
+                }),
               syncChats: (bot) =>
                 void act(async () => setToast({ text: `已同步 ${await bridgeApi.syncBotChats(bot.id)} 个协作群`, ok: true })),
               remove: (bot) =>
@@ -526,17 +542,22 @@ function WorkmateWorkbenchPage() {
           let text = `数字伙伴「${botName}」已接入`
           if (eventSync) {
             if (eventSync.synced && eventSync.skipped) {
-              text = `数字伙伴「${botName}」已接入（基线事件已齐全）`
-            } else if (eventSync.synced) {
+              text = `数字伙伴「${botName}」已接入（基线事件与卡片回调已齐全）`
+            } else if (eventSync.synced && eventSync.callbackReady !== false) {
               const ver = eventSync.version ? `并发布 v${eventSync.version}` : ''
-              const added =
-                eventSync.addedEvents.length > 0 ? `新增 ${eventSync.addedEvents.length} 项事件` : '已同步长连接配置'
+              const parts: string[] = []
+              if (eventSync.addedEvents.length > 0) parts.push(`新增 ${eventSync.addedEvents.length} 项事件`)
+              if (eventSync.addedCallbacks.length > 0 || eventSync.callbackModeSwitched) {
+                parts.push('已开启卡片回调')
+              }
+              const added = parts.length > 0 ? parts.join('、') : '已同步长连接配置'
               text = `数字伙伴「${botName}」已接入，${added}${ver}`
             } else {
-              text = `数字伙伴「${botName}」已接入，但事件补齐未完成${eventSync.message ? `：${eventSync.message}` : ''}`
+              const reason = eventSync.callbackError || eventSync.message
+              text = `数字伙伴「${botName}」已接入，但事件/回调补齐未完成${reason ? `：${reason}` : ''}`
             }
           }
-          setToast({ text, ok: !eventSync || eventSync.synced })
+          setToast({ text, ok: !eventSync || (eventSync.synced && eventSync.callbackReady !== false) })
           await data.refresh()
         }}
         onRefresh={data.refresh}

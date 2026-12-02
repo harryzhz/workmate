@@ -84,6 +84,17 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
         if (req.path === '/questions/ask_1/answer' && req.method === 'POST') {
           return { ok: true, value: { ok: true, pending: [] } }
         }
+        if (req.path === '/bots/atlas/sync-events' && req.method === 'POST') {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              result: { synced: true, addedEvents: [], addedCallbacks: ['card.action.trigger'], callbackReady: true },
+              cardCallback: { status: 'ready', checkedAtMs: 1, consoleUrl: 'https://open.feishu.cn/app/cli_demo/event?tab=callback' },
+              bot: { id: 'atlas', name: 'Atlas' },
+            },
+          }
+        }
         return { ok: false, error: { code: 'workmate/error', message: 'not_found' } }
       },
     }
@@ -134,6 +145,10 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
     })
     expect(answered.pending).toEqual([])
 
+    const syncedEvents = await bridgeApi.syncBotEvents('atlas', { callbacksOnly: true })
+    expect(syncedEvents.result.callbackReady).toBe(true)
+    expect(syncedEvents.cardCallback?.status).toBe('ready')
+
     await expect(bridgeApi.deleteBot('missing')).rejects.toThrow('not_found')
 
     expect(fetchSpy).not.toHaveBeenCalled()
@@ -172,6 +187,15 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
           method: 'POST',
           path: '/questions/ask_1/answer',
           body: { answers: [{ id: 'q1', selected: ['A'] }] },
+        },
+      },
+      {
+        channel: '/api',
+        endpoint: 'workmate-rpc',
+        payload: {
+          method: 'POST',
+          path: '/bots/atlas/sync-events',
+          body: { callbacksOnly: true },
         },
       },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/bots/missing' } },

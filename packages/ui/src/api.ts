@@ -7,6 +7,7 @@ import type {
   BaselineEventSyncResult,
   BotConfig,
   BotRecord,
+  CardCallbackStatus,
   CatalogModelItem,
   ChatMemberItem,
   CockpitPayload,
@@ -266,8 +267,21 @@ export const bridgeApi = {
   reconnectBot: (id: string) => post(`/bots/${seg(id)}/reconnect`),
   syncBotProfile: (id: string) =>
     post<{
-      profile: { openId?: string; name?: string; avatarUrl?: string; description?: string; creatorOpenId?: string }
+      profile: {
+        openId?: string
+        name?: string
+        avatarUrl?: string
+        description?: string
+        creatorOpenId?: string
+        cardCallback?: CardCallbackStatus
+      }
     }>(`/bots/${seg(id)}/sync-profile`),
+  syncBotEvents: (id: string, input?: { callbacksOnly?: boolean }) =>
+    post<{
+      result: BaselineEventSyncResult
+      cardCallback?: CardCallbackStatus
+      bot: BotRecord
+    }>(`/bots/${seg(id)}/sync-events`, input ?? {}),
   uploadBotAvatar: (id: string, input: { dataBase64: string; fileName?: string }) =>
     post<{ avatarUrl: string; bot: BotConfig }>(`/bots/${seg(id)}/avatar`, input),
   deleteBot: (id: string) => del(`/bots/${seg(id)}`),

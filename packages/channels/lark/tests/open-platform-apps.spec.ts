@@ -452,6 +452,8 @@ describe('LarkPlatformManager Open Platform existing apps listing & credential i
       synced: true,
       addedEvents: ['im.message.recalled_v1'],
       addedCallbacks: [],
+      callbackReady: true,
+      consoleCallbackUrl: 'https://open.feishu.cn/app/cli_existing_1/event?tab=callback',
       version: '1.0.3',
     })
     const eventUpdate = postedBodies.find((p) => p.pathname === '/developers/v1/event/update/cli_existing_1')
@@ -472,6 +474,8 @@ describe('LarkPlatformManager Open Platform existing apps listing & credential i
       skipped: true,
       addedEvents: [],
       addedCallbacks: [],
+      callbackReady: true,
+      consoleCallbackUrl: 'https://open.feishu.cn/app/cli_existing_1/event?tab=callback',
     })
     expect(postedBodies.some((p) => p.pathname.includes('/event/update/'))).toBe(false)
     expect(postedBodies.some((p) => p.pathname.includes('/app_version/create/'))).toBe(false)
@@ -705,5 +709,136 @@ describe('LarkPlatformManager Open Platform existing apps listing & credential i
       avatar: 'https://example.com/new-avatar.png',
     })
     expect(publishedVersionId).toBe('ver_99')
+  })
+
+  it('switches callbackMode to long connection before adding card.action.trigger, preserves custom webhooks when requested, and surfaces callback errors', async () => {
+    const dir = makeTempDir()
+    writeFakeSession(dir)
+
+    const callOrder: string[] = []
+    let failSwitch = false
+    let currentCallbackMode = 1
+    let currentVerificationUrl = ''
+    let currentCallbacks: string[] = []
+
+    const fetcher = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname
+      if (init?.method === 'POST') callOrder.push(pathname)
+      if (pathname === '/app') {
+        return new Response(makeConsoleHtml(), { status: 200 })
+      }
+      if (pathname === '/developers/v1/callback/cli_cb_fix') {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              callbackMode: currentCallbackMode,
+              verificationUrl: currentVerificationUrl,
+              callbacks: currentCallbacks,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (pathname === '/developers/v1/callback/switch/cli_cb_fix') {
+        if (failSwitch) {
+          return new Response(JSON.stringify({ code: 10040, msg: '未检测到应用长连接' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        currentCallbackMode = 4
+        return new Response(JSON.stringify({ code: 0, data: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (pathname === '/developers/v1/callback/update/cli_cb_fix') {
+        currentCallbacks = ['card.action.trigger']
+        return new Response(JSON.stringify({ code: 0, data: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (pathname === '/developers/v1/visible/online/cli_cb_fix') {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: { whiteList: { departments: [], members: [{ id: 'u_demo_1' }], groups: [], isAll: 0 } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (pathname === '/developers/v1/app_version/list/cli_cb_fix') {
+        return new Response(
+          JSON.stringify({ code: 0, data: { versions: [{ appVersion: '1.0.0', versionStatus: 2 }] } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (pathname === '/developers/v1/app_version/create/cli_cb_fix') {
+        return new Response(JSON.stringify({ code: 0, data: { versionId: 'ver_cb_1' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (pathname === '/developers/v1/publish/commit/cli_cb_fix/ver_cb_1') {
+        return new Response(JSON.stringify({ code: 0, data: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const mgr = new LarkPlatformManager(dir, fetcher as unknown as typeof fetch)
+
+    // 1. Safe auto-sync refuses to overwrite an existing custom Webhook URL
+    currentVerificationUrl = 'https://custom-webhook.example.com/lark'
+    const skippedWebhook = await mgr.syncAppBaselineEvents('cli_cb_fix', {
+      callbacksOnly: true,
+      skipCustomWebhookOverwrite: true,
+    })
+    expect(skippedWebhook.synced).toBe(false)
+    expect(skippedWebhook.callbackReady).toBe(false)
+    expect(skippedWebhook.callbackError).toContain('Webhook')
+    expect(callOrder).not.toContain('/developers/v1/callback/switch/cli_cb_fix')
+
+    // 2. When switch fails (e.g. WS not live yet), surfaces error clearly without creating empty version
+    currentVerificationUrl = ''
+    failSwitch = true
+    callOrder.length = 0
+    const failed = await mgr.syncAppBaselineEvents('cli_cb_fix', { callbacksOnly: true })
+    expect(failed.synced).toBe(false)
+    expect(failed.callbackReady).toBe(false)
+    expect(failed.callbackError).toContain('未检测到应用长连接')
+    expect(failed.consoleCallbackUrl).toBe('https://open.feishu.cn/app/cli_cb_fix/event?tab=callback')
+    expect(callOrder).not.toContain('/developers/v1/app_version/create/cli_cb_fix')
+
+    // 3. Normal callbacksOnly sync calls switch BEFORE update and publishes patch version
+    failSwitch = false
+    callOrder.length = 0
+    const fixed = await mgr.syncAppBaselineEvents('cli_cb_fix', { callbacksOnly: true })
+    expect(fixed).toEqual({
+      synced: true,
+      addedEvents: [],
+      addedCallbacks: ['card.action.trigger'],
+      callbackReady: true,
+      callbackModeSwitched: true,
+      consoleCallbackUrl: 'https://open.feishu.cn/app/cli_cb_fix/event?tab=callback',
+      version: '1.0.1',
+    })
+    const switchIdx = callOrder.indexOf('/developers/v1/callback/switch/cli_cb_fix')
+    const updateIdx = callOrder.indexOf('/developers/v1/callback/update/cli_cb_fix')
+    expect(switchIdx).toBeGreaterThanOrEqual(0)
+    expect(updateIdx).toBeGreaterThan(switchIdx)
+
+    // 4. Read-only inspectAppCallbackConfig reflects ready state after sync
+    const inspected = await mgr.inspectAppCallbackConfig('cli_cb_fix')
+    expect(inspected?.status).toBe('ready')
+    expect(inspected?.callbackType).toBe('websocket')
+    expect(inspected?.subscribedCallbacks).toEqual(['card.action.trigger'])
   })
 })
