@@ -7,11 +7,12 @@ import type {
 } from '@workmate/channel-lark'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
-import type {
-  ActiveTurnRecord,
-  InboundPipelineHost,
-  QueuedWorkerTurnItem,
-  TurnStateRegistry,
+import {
+  canSilenceTurnByControl,
+  type ActiveTurnRecord,
+  type InboundPipelineHost,
+  type QueuedWorkerTurnItem,
+  type TurnStateRegistry,
 } from './turn-state-registry.js'
 
 export const STEER_ACK_REACTION_EMOJI = 'OK'
@@ -133,43 +134,19 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
 
   // Taint the live ExecutingTurnContext BEFORE injecting the steered message so there is
   // zero race window for a non-admin or bot `/steer` to piggyback on an admin's CLI privileges.
-  const prevExecTurn = registry.executingTurnBySession.get(sessionId)
-  let taintedExecTurn: typeof prevExecTurn
-  if (prevExecTurn) {
-    const steerSenderId = msg.senderOpenId?.trim() || ''
-    const existingSenders =
-      prevExecTurn.batchSenderOpenIds && prevExecTurn.batchSenderOpenIds.length > 0
-        ? prevExecTurn.batchSenderOpenIds
-        : prevExecTurn.senderOpenId?.trim()
-          ? [prevExecTurn.senderOpenId.trim()]
-          : []
-    const nextSenders = steerSenderId
-      ? [...new Set([...existingSenders, steerSenderId])]
-      : existingSenders
-    taintedExecTurn = {
-      ...prevExecTurn,
-      batchAllHuman:
-        prevExecTurn.batchAllHuman !== false &&
-        msg.senderType === 'user' &&
-        Boolean(steerSenderId),
-      batchSenderOpenIds: nextSenders,
-    }
-    registry.executingTurnBySession.set(sessionId, taintedExecTurn)
-  }
+  const rollbackExecTurn = registry.taintExecutingTurnForSteer(sessionId, msg)
 
   const outcome = await trySteerLiveAgent(acquired.agent, userMessage)
   if (outcome !== 'steered') {
-    if (
-      prevExecTurn &&
-      taintedExecTurn &&
-      registry.executingTurnBySession.get(sessionId) === taintedExecTurn
-    ) {
-      registry.executingTurnBySession.set(sessionId, prevExecTurn)
-    }
+    rollbackExecTurn()
     return false
   }
 
-  if (decision.steerMode === 'explicit' || !decision.allowSilentEmptyReply) {
+  // Any newly steered user input supersedes an earlier `workmate silence` call in this turn.
+  // Explicit `/steer` or non-silent triggers (e.g. `@mention`, P2P) also lock silence out for
+  // the remainder of the turn so the steered reply can never be dropped.
+  registry.clearSessionTurnSilent(sessionId)
+  if (decision.steerMode === 'explicit' || !canSilenceTurnByControl(decision)) {
     registry.markSessionTurnsNonSilent(sessionId)
   }
 

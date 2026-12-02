@@ -98,7 +98,12 @@ export class SessionActor {
       return { role: 'aborted', orphanedItems: [item] }
     }
 
-    if (options.coalesce && this.state === 'running' && this.waitingBatch) {
+    if (
+      options.coalesce &&
+      this.state === 'running' &&
+      this.waitingBatch &&
+      !this.waitingBatch.abortController.signal.aborted
+    ) {
       const batch = this.waitingBatch as WaitingBatch<T>
       const entry: WaitingBatchEntry<T> = {
         item,
@@ -156,6 +161,9 @@ export class SessionActor {
       if (batchController.signal.aborted) return
       const entries = ownedBatch ? ownedBatch.entries : [leaderEntry]
       if (!entries.some(isEntryAlive)) {
+        if (ownedBatch && this.waitingBatch === (ownedBatch as WaitingBatch<unknown>)) {
+          this.waitingBatch = null
+        }
         batchController.abort()
       }
     }
@@ -171,6 +179,9 @@ export class SessionActor {
     }
 
     const onGlobalAbort = () => {
+      if (ownedBatch && this.waitingBatch === (ownedBatch as WaitingBatch<unknown>)) {
+        this.waitingBatch = null
+      }
       if (!batchController.signal.aborted) batchController.abort()
     }
     const onLeaderItemAbort = () => {
@@ -274,7 +285,7 @@ export class SessionActor {
     const releaseOnce = () => {
       if (released) return
       released = true
-      if (this.state === 'running' && this.pendingCount <= 1) {
+      if (this.state === 'running' && this.pendingCount === 0) {
         this.state = 'idle'
       }
       release()

@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   buildReplyCard,
+  isLarkMessageRecalledError,
   isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
@@ -135,6 +136,7 @@ export async function runLiveTurnReattach(
     }
   })
   const latestItem = batchItems[batchItems.length - 1]!
+  const linkedCancel = registry.createBatchCancelBinding(bot.id, () => batchItems)
   const executingTurnCtx = buildExecutingTurnContext(
     bot,
     latestItem.msg,
@@ -143,11 +145,15 @@ export async function runLiveTurnReattach(
     latestItem.senderName,
     undefined,
     batchItems.map((bi) => bi.msg),
+    {
+      activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
+      cancelSignal: linkedCancel.signal,
+    },
   )
 
   // Synchronously reserve the session slot, active CLI context, and recall/disable tracking BEFORE any `await`.
   host.sessions.markTurnRegistered(sessionId)
-  registry.executingTurnBySession.set(sessionId, executingTurnCtx)
+  const unregisterExecCtx = registry.registerExecutingTurnContext(sessionId, executingTurnCtx)
   const untrackCallbacks = batchItems.map((bi) =>
     registry.trackInflightController(
       bot.id,
@@ -166,7 +172,6 @@ export async function runLiveTurnReattach(
   const untrackInflight = () => {
     for (const fn of untrackCallbacks) fn()
   }
-  const linkedCancel = registry.createBatchCancelBinding(bot.id, () => batchItems)
 
   let releaseTurnSlot: (() => void) | undefined
   let shouldDisposeEphemeral = false
@@ -337,6 +342,7 @@ export async function runLiveTurnReattach(
           transport,
           latestItem,
           decision: boundDecision,
+          sessionId,
           session: liveAgent.session,
           executingTurnCtx,
           isSuppressed: () => isSilenced() || isBatchCancelled(),
@@ -365,9 +371,7 @@ export async function runLiveTurnReattach(
         registry.activeTurns.delete(bi.activeTurn.id)
       }
       host.onActivityChange?.()
-      if (registry.executingTurnBySession.get(sessionId) === executingTurnCtx) {
-        registry.executingTurnBySession.delete(sessionId)
-      }
+      unregisterExecCtx()
       linkedCancel.dispose()
       host.sessions.markTurnFinished(sessionId)
       releaseTurnSlot()
@@ -458,9 +462,7 @@ export async function runLiveTurnReattach(
     shouldArchiveEphemeral = failure.archive
   } finally {
     if (!fellBackToReplay) {
-      if (registry.executingTurnBySession.get(sessionId) === executingTurnCtx) {
-        registry.executingTurnBySession.delete(sessionId)
-      }
+      unregisterExecCtx()
       linkedCancel.dispose()
       for (const bi of batchItems) {
         if (!bi.activeTurn.reactionRemoved && bi.activeTurn.reactionId) {
@@ -471,7 +473,11 @@ export async function runLiveTurnReattach(
         }
       }
       const otherTurnsInFlight = host.sessions.markTurnFinished(sessionId)
-      if (!otherTurnsInFlight && shouldDisposeEphemeral) {
+      if (
+        !otherTurnsInFlight &&
+        !registry.hasUnsettledTurnForSession(sessionId) &&
+        shouldDisposeEphemeral
+      ) {
         await host.sessions
           .disposeEphemeral(sessionId, trackedRouteKey, { archive: shouldArchiveEphemeral })
           .catch(() => {})
@@ -521,18 +527,19 @@ export async function deliverRecoveredCompletedTurn(
     peerTurns.reduce((sum, peer) => sum + (peer.intermediateSentCount ?? 0), 0)
   const allowSilentTurn = canSilenceTurnBatch([turn, ...peerTurns])
   const effectiveSilencedByTool = silencedByTool && allowSilentTurn
+  const effectiveCleanMissedReplies = effectiveSilencedByTool ? [] : cleanMissedReplies
   const interceptedSilentSentinel =
     !effectiveSilencedByTool &&
     !allowSilentTurn &&
-    cleanMissedReplies.length === 0 &&
+    effectiveCleanMissedReplies.length === 0 &&
     priorMidTurnCount === 0 &&
     isSilentReplySentinel(replyText)
   const normalized = effectiveSilencedByTool
     ? ''
     : normalizeReplyText(replyText, { allowSilentSentinel: true })
   const isSilent =
-    effectiveSilencedByTool ||
-    (allowSilentTurn && !normalized && cleanMissedReplies.length === 0 && priorMidTurnCount === 0)
+    (effectiveSilencedByTool && priorMidTurnCount === 0) ||
+    (allowSilentTurn && !normalized && effectiveCleanMissedReplies.length === 0 && priorMidTurnCount === 0)
   if (turn.reactionId) {
     await transport.removeReaction(turn.messageId, turn.reactionId).catch(() => {})
   }
@@ -589,10 +596,13 @@ export async function deliverRecoveredCompletedTurn(
   const useCard = bot ? resolveEffectiveUseCard(bot, effectiveGroupConfig) : false
   const cardBot = bot ? resolveEffectiveCardBot(bot, effectiveGroupConfig) : undefined
   let sentMissedIntermediates = 0
-  if (cleanMissedReplies.length > 0 && bot && cardBot) {
-    for (let i = 0; i < cleanMissedReplies.length; i += 1) {
-      const cleanPart = cleanMissedReplies[i]!
-      const isFinalDeliveredMessage = !normalized && i === cleanMissedReplies.length - 1
+  let finalSent = false
+  let sendError: unknown
+  let targetRecalled = false
+  if (effectiveCleanMissedReplies.length > 0 && bot && cardBot) {
+    for (let i = 0; i < effectiveCleanMissedReplies.length; i += 1) {
+      const cleanPart = effectiveCleanMissedReplies[i]!
+      const isFinalDeliveredMessage = !normalized && i === effectiveCleanMissedReplies.length - 1
       const card =
         useCard && turn.sessionId
           ? buildReplyCard({
@@ -603,28 +613,37 @@ export async function deliverRecoveredCompletedTurn(
               ...(isFinalDeliveredMessage ? { sessionUrl: host.sessionWebUrl(turn.sessionId) } : {}),
             })
           : undefined
-      await transport
-        .sendReply({
+      try {
+        await transport.sendReply({
           chatId: turn.chatId,
           replyToMessageId: turn.messageId,
           replyMode: turn.replyMode,
           ...(card ? { card } : { text: cleanPart }),
         })
-        .then(() => {
-          sentMissedIntermediates += 1
-        })
-        .catch(() => {})
+        sentMissedIntermediates += 1
+      } catch (err) {
+        if (isLarkMessageRecalledError(err)) {
+          targetRecalled = true
+          break
+        }
+        sendError = sendError ?? err
+        host.ctx.logger.warn(
+          `[workmate][bot=${turn.botId}][msg=${turn.messageId}] recovered mid-turn reply delivery failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
     }
   }
 
   const text =
-    normalized ||
-    (sentMissedIntermediates > 0 || priorMidTurnCount > 0
+    effectiveSilencedByTool
       ? ''
-      : interceptedSilentSentinel
-        ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
-        : '（已完成，无文本输出）')
-  if (text) {
+      : normalized ||
+        (sentMissedIntermediates > 0 || priorMidTurnCount > 0
+          ? ''
+          : interceptedSilentSentinel
+            ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
+            : '（已完成，无文本输出）')
+  if (!targetRecalled && text) {
     const card =
       useCard && bot && cardBot && turn.sessionId
         ? buildReplyCard({
@@ -633,14 +652,64 @@ export async function deliverRecoveredCompletedTurn(
             sessionUrl: host.sessionWebUrl(turn.sessionId),
           })
         : undefined
-    await transport
-      .sendReply({
+    try {
+      await transport.sendReply({
         chatId: turn.chatId,
         replyToMessageId: turn.messageId,
         replyMode: turn.replyMode,
         ...(card ? { card } : { text }),
       })
-      .catch(() => {})
+      finalSent = true
+    } catch (err) {
+      if (isLarkMessageRecalledError(err)) {
+        targetRecalled = true
+      } else {
+        sendError = sendError ?? err
+        host.ctx.logger.error(
+          `[workmate][bot=${turn.botId}][msg=${turn.messageId}] recovered final reply delivery failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+  }
+  if (targetRecalled && sentMissedIntermediates === 0 && !finalSent) {
+    host.store.recordEvent({
+      botId: turn.botId,
+      chatId: turn.chatId,
+      ...(turn.chatName ? { chatName: turn.chatName } : {}),
+      routeKey: turn.routeKey,
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+      ...(turn.traceId ? { traceId: turn.traceId } : {}),
+      durationMs: Date.now() - turn.startedAtMs,
+      kind: 'lifecycle',
+      summary: '目标消息已撤回（230006），已取消补发投递',
+    })
+    return
+  }
+  if (sendError && sentMissedIntermediates === 0 && !finalSent && priorMidTurnCount === 0) {
+    const errMsg = sendError instanceof Error ? sendError.message : String(sendError)
+    host.store.recordMetric({
+      botId: turn.botId,
+      chatId: turn.chatId,
+      ...(turn.inboundMsg?.chatType ? { chatType: turn.inboundMsg.chatType } : {}),
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+      trigger: turn.trigger,
+      ...recoveredSender,
+      ...(turn.chatName ? { chatName: turn.chatName } : {}),
+      kind: 'error',
+      latencyMs: Date.now() - turn.startedAtMs,
+    })
+    host.store.recordEvent({
+      botId: turn.botId,
+      chatId: turn.chatId,
+      ...(turn.chatName ? { chatName: turn.chatName } : {}),
+      routeKey: turn.routeKey,
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+      ...(turn.traceId ? { traceId: turn.traceId } : {}),
+      durationMs: Date.now() - turn.startedAtMs,
+      kind: 'error',
+      summary: `已补发回复投递失败：${errMsg}`,
+    })
+    return
   }
   host.store.markBindingReplied(turn.routeKey)
   host.store.recordMetric({

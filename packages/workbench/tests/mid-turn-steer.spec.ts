@@ -203,6 +203,7 @@ function createSteerHarness(options: {
 
   return {
     dir,
+    ctx,
     store,
     manager,
     submittedPrompts,
@@ -604,5 +605,170 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
     )
     expect(outcome).toBe('fallback')
     expect(steerSpy).not.toHaveBeenCalled()
+  })
+
+  it('clears ExecutingTurnContext cleanly after a steered turn completes (no stale context leak)', async () => {
+    const h = createSteerHarness()
+    const { transport } = makeFakeTransport()
+    h.store.upsertBot({
+      id: 'bot1',
+      name: 'Bot',
+      larkAppId: 'cli_test',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: h.dir,
+      groupAccessMode: 'all_joined',
+      useInteractiveCard: false,
+      cotEnabled: false,
+    })
+
+    const handleInbound = h.manager.inbound.handleInbound.bind(h.manager.inbound)
+    const t1Start = h.waitForNextTurnStart()
+    const p1 = handleInbound('bot1', transport, makeGroupMsg({ messageId: 'om_leak_root' }))
+    await t1Start
+
+    const sessionId = h.store.listBindings()[0]!.sessionId
+    expect(h.manager.inbound.getExecutingTurnContext(sessionId)).toBeDefined()
+
+    // Mid-turn steer taints the ExecutingTurnContext with a cloned record.
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_leak_steer',
+        rootId: 'om_leak_root',
+        threadId: 'omt_leak_1',
+        senderOpenId: 'ou_user_2',
+        mentions: [],
+        text: '/steer 补充一条排查条件',
+      }),
+    )
+    expect(h.steeredPrompts).toHaveLength(1)
+    expect(h.manager.inbound.getExecutingTurnContext(sessionId)?.batchSenderOpenIds).toEqual([
+      'ou_alex',
+      'ou_user_2',
+    ])
+
+    h.finishNextTurn('排查已完成')
+    await p1
+
+    // Even after cloning/tainting during steer, teardown MUST delete the executing context.
+    expect(h.manager.inbound.getExecutingTurnContext(sessionId)).toBeUndefined()
+    await h.manager.stop()
+    h.store.close()
+  })
+
+  it('forbids silencing an active-thread turn after explicit /steer and clears stale silence on auto-steer', async () => {
+    const h = createSteerHarness()
+    const { transport, sentReplies } = makeFakeTransport()
+    h.store.upsertBot({
+      id: 'bot1',
+      name: 'Bot',
+      larkAppId: 'cli_test',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: h.dir,
+      groupAccessMode: 'all_joined',
+      autoSteerRunningTurn: true,
+      useInteractiveCard: false,
+      cotEnabled: false,
+    })
+    h.store.upsertGroup({
+      botId: 'bot1',
+      chatId: 'oc_team',
+      chatName: '测试群',
+      enabled: true,
+    })
+
+    const handleInbound = h.manager.inbound.handleInbound.bind(h.manager.inbound)
+
+    // Seed active thread with initial mention.
+    const seedStart = h.waitForNextTurnStart()
+    const seedP = handleInbound('bot1', transport, makeGroupMsg({ messageId: 'om_st_root' }))
+    await seedStart
+    h.finishNextTurn('已开启话题')
+    await seedP
+
+    const sessionId = h.store.listBindings()[0]!.sessionId
+
+    // Case A: Active-thread turn receives explicit `/steer` -> subsequent `workmate silence` MUST be rejected
+    // and `<no_reply/>` MUST NOT silently drop the reply.
+    const tAStart = h.waitForNextTurnStart()
+    const tAP = handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_st_active_a',
+        rootId: 'om_st_root',
+        threadId: 'omt_st_1',
+        mentions: [],
+        text: '我看下日志',
+      }),
+    )
+    await tAStart
+
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_st_explicit_steer',
+        rootId: 'om_st_root',
+        threadId: 'omt_st_1',
+        mentions: [],
+        text: '/steer 顺便把结论直接发群里',
+      }),
+    )
+    const deniedAfterSteer = h.manager.agentSilenceTurn({
+      sessionId,
+      reason: '尝试静默被 /steer 补充的活跃话题轮次',
+    })
+    expect(deniedAfterSteer.silenced).toBe(false)
+
+    h.finishNextTurn('已整理结论并发送')
+    await tAP
+    expect(sentReplies.map((r) => r.text)).toEqual(['已开启话题', '已整理结论并发送'])
+
+    // Case B: Active-thread turn already called `workmate silence`, then receives a new auto-steered
+    // active-thread follow-up before `turn/end` -> stale silence MUST be cleared so the reply is delivered.
+    const tBStart = h.waitForNextTurnStart()
+    const tBP = handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_st_active_b',
+        rootId: 'om_st_root',
+        threadId: 'omt_st_1',
+        mentions: [],
+        text: '同事间旁白',
+      }),
+    )
+    await tBStart
+
+    const preSteerSilence = h.manager.agentSilenceTurn({
+      sessionId,
+      reason: '旁白无需回复',
+    })
+    expect(preSteerSilence.silenced).toBe(true)
+
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_st_auto_followup',
+        rootId: 'om_st_root',
+        threadId: 'omt_st_1',
+        mentions: [],
+        text: '改吧',
+      }),
+    )
+    h.finishNextTurn('已按新指令完成修改')
+    await tBP
+
+    expect(sentReplies.map((r) => r.text)).toEqual([
+      '已开启话题',
+      '已整理结论并发送',
+      '已按新指令完成修改',
+    ])
+
+    await h.manager.stop()
+    h.store.close()
   })
 })

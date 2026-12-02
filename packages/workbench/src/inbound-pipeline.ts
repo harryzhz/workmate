@@ -1293,8 +1293,15 @@ export class InboundPipeline {
           latestItem.senderName,
           originHuman,
           batchItems.map((bi) => bi.msg),
+          {
+            activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
+            cancelSignal: linkedCancel.signal,
+          },
         )
-        this.registry.executingTurnBySession.set(acquired.sessionId, executingTurnCtx)
+        const unregisterExecCtx = this.registry.registerExecutingTurnContext(
+          acquired.sessionId,
+          executingTurnCtx,
+        )
         const cotController = isEligibleForNativeCot(effectiveDecision)
           ? this.delivery.createTurnCotController({
               bot,
@@ -1371,6 +1378,7 @@ export class InboundPipeline {
                 transport,
                 latestItem,
                 decision: effectiveDecision,
+                sessionId: acquired.sessionId,
                 session: acquired.agent.session,
                 executingTurnCtx,
                 isSuppressed: () => isSilenced() || isBatchCancelled(),
@@ -1388,9 +1396,7 @@ export class InboundPipeline {
           })
           execMs = Math.max(0, Date.now() - execStartedMs)
         } finally {
-          if (this.registry.executingTurnBySession.get(acquired.sessionId) === executingTurnCtx) {
-            this.registry.executingTurnBySession.delete(acquired.sessionId)
-          }
+          unregisterExecCtx()
           linkedCancel.dispose()
           disposeBatchCancel = undefined
         }
@@ -1458,7 +1464,12 @@ export class InboundPipeline {
         if (trackedSessionId && leaderRegistered) {
           otherTurnsInFlight = this.host.sessions.markTurnFinished(trackedSessionId)
         }
-        if (trackedSessionId && !otherTurnsInFlight && shouldDisposeEphemeral) {
+        if (
+          trackedSessionId &&
+          !otherTurnsInFlight &&
+          !this.registry.hasUnsettledTurnForSession(trackedSessionId) &&
+          shouldDisposeEphemeral
+        ) {
           await this.host.sessions
             .disposeEphemeral(trackedSessionId, trackedRouteKey, {
               archive: shouldArchiveEphemeral,

@@ -76,13 +76,14 @@ export function disabledCancelSummary(scope: DisableCancelScope, suffix: string)
 }
 
 export function canSilenceTurnByControl(
-  turn: Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger'>,
+  turn: Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger' | 'silenceForbidden'>,
 ): boolean {
+  if (turn.silenceForbidden) return false
   return turn.allowSilentEmptyReply || turn.trigger === 'active-thread' || turn.trigger === 'peer-collab'
 }
 
 export function canSilenceTurnBatch(
-  turns: readonly Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger'>[],
+  turns: readonly Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger' | 'silenceForbidden'>[],
 ): boolean {
   return turns.length > 0 && turns.every((turn) => canSilenceTurnByControl(turn))
 }
@@ -145,6 +146,12 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 }
 
 export interface ExecutingTurnContext {
+  /** Unique token identifying this executing batch so mid-turn steer clones still clean up safely. */
+  readonly executionId?: string
+  /** Active turn IDs strictly belonging to the currently executing batch (never queued follow-ups). */
+  readonly activeTurnIds?: readonly string[]
+  /** Batch-scoped cancellation signal for the currently executing turn(s). */
+  readonly cancelSignal?: AbortSignal
   readonly botId: string
   readonly larkAppId: string
   readonly chatId: string
@@ -178,6 +185,11 @@ export function buildExecutingTurnContext(
   senderName?: string,
   originHuman?: PeerCollabOriginHuman,
   batchMsgs?: readonly Pick<InboundLarkMessage, 'senderType' | 'senderOpenId'>[],
+  execution?: {
+    readonly executionId?: string
+    readonly activeTurnIds?: readonly string[]
+    readonly cancelSignal?: AbortSignal
+  },
 ): ExecutingTurnContext {
   const chatType: 'p2p' | 'group' = msg.chatType === 'p2p' ? 'p2p' : 'group'
   const anchorMessageId = msg.replyAnchorMessageId || msg.messageId
@@ -204,7 +216,13 @@ export function buildExecutingTurnContext(
       .map((m) => m.senderOpenId?.trim() ?? '')
       .filter(Boolean),
   )]
+  const activeTurnIds = execution?.activeTurnIds
+    ? [...new Set(execution.activeTurnIds.map((id) => id.trim()).filter(Boolean))]
+    : undefined
   return {
+    executionId: execution?.executionId ?? randomUUID(),
+    ...(activeTurnIds && activeTurnIds.length > 0 ? { activeTurnIds } : {}),
+    ...(execution?.cancelSignal ? { cancelSignal: execution.cancelSignal } : {}),
     botId: bot.id,
     larkAppId: bot.larkAppId,
     chatId: msg.chatId,
@@ -241,6 +259,8 @@ export interface ActiveTurnRecord {
   readonly trigger: string
   readonly listenerName?: string
   allowSilentEmptyReply: boolean
+  /** Set when an explicit `/steer` or non-silent mid-turn supplement forbids silencing this turn. */
+  silenceForbidden?: boolean
   readonly reactionId?: string
   readonly startedAtMs: number
   readonly transport: LarkBotTransport
@@ -429,25 +449,145 @@ export class TurnStateRegistry {
     return sid ? this.executingTurnBySession.get(sid) : undefined
   }
 
-  registerEphemeralExecutingContext(
+  registerExecutingTurnContext(
     sessionId: string,
     ctx: ExecutingTurnContext,
   ): () => void {
     const sid = sessionId.trim()
     if (!sid) return () => {}
-    this.executingTurnBySession.set(sid, ctx)
+    const executionId = ctx.executionId ?? randomUUID()
+    const stored: ExecutingTurnContext =
+      ctx.executionId === executionId ? ctx : { ...ctx, executionId }
+    this.executingTurnBySession.set(sid, stored)
     return () => {
-      if (this.executingTurnBySession.get(sid) === ctx) {
+      if (this.executingTurnBySession.get(sid)?.executionId === executionId) {
         this.executingTurnBySession.delete(sid)
       }
     }
   }
 
+  registerEphemeralExecutingContext(
+    sessionId: string,
+    ctx: ExecutingTurnContext,
+  ): () => void {
+    return this.registerExecutingTurnContext(sessionId, ctx)
+  }
+
+  updateExecutingTurnRouting(
+    sessionId: string,
+    executionId: string | undefined,
+    patch: {
+      readonly routeKey?: string
+      readonly threadId?: string
+      readonly rootId?: string
+      readonly replyToMessageId?: string
+      readonly replyInThread?: boolean
+    },
+  ): void {
+    const sid = sessionId.trim()
+    if (!sid) return
+    const current = this.executingTurnBySession.get(sid)
+    if (!current) return
+    if (executionId && current.executionId !== executionId) return
+    if (patch.routeKey !== undefined) current.routeKey = patch.routeKey
+    if (patch.threadId !== undefined) current.threadId = patch.threadId
+    if (patch.rootId !== undefined) current.rootId = patch.rootId
+    if (patch.replyToMessageId !== undefined) current.replyToMessageId = patch.replyToMessageId
+    if (patch.replyInThread !== undefined) current.replyInThread = patch.replyInThread
+  }
+
+  /**
+   * Taints the live `ExecutingTurnContext` with a mid-turn steer sender before
+   * injection so a non-admin or bot steer cannot inherit admin CLI privileges,
+   * while preserving `executionId` so turn teardown still unregisters cleanly.
+   */
+  taintExecutingTurnForSteer(
+    sessionId: string,
+    msg: Pick<InboundLarkMessage, 'senderType' | 'senderOpenId'>,
+  ): () => void {
+    const sid = sessionId.trim()
+    if (!sid) return () => {}
+    const prev = this.executingTurnBySession.get(sid)
+    if (!prev) return () => {}
+
+    const prevBatchAllHuman = prev.batchAllHuman
+    const prevBatchSenderOpenIds = prev.batchSenderOpenIds
+    const steerSenderId = msg.senderOpenId?.trim() || ''
+    const existingSenders =
+      prevBatchSenderOpenIds && prevBatchSenderOpenIds.length > 0
+        ? prevBatchSenderOpenIds
+        : prev.senderOpenId?.trim()
+          ? [prev.senderOpenId.trim()]
+          : []
+    const nextSenders = steerSenderId
+      ? [...new Set([...existingSenders, steerSenderId])]
+      : existingSenders
+    const tainted: ExecutingTurnContext = {
+      ...prev,
+      batchAllHuman:
+        prevBatchAllHuman !== false &&
+        msg.senderType === 'user' &&
+        Boolean(steerSenderId),
+      batchSenderOpenIds: nextSenders,
+    }
+    this.executingTurnBySession.set(sid, tainted)
+    return () => {
+      const current = this.executingTurnBySession.get(sid)
+      if (current !== tainted) return
+      const restored: ExecutingTurnContext = {
+        ...current,
+        ...(prevBatchAllHuman !== undefined ? { batchAllHuman: prevBatchAllHuman } : {}),
+        ...(prevBatchSenderOpenIds !== undefined
+          ? { batchSenderOpenIds: prevBatchSenderOpenIds }
+          : {}),
+      }
+      if (prevBatchAllHuman === undefined) {
+        delete (restored as { batchAllHuman?: boolean }).batchAllHuman
+      }
+      if (prevBatchSenderOpenIds === undefined) {
+        delete (restored as { batchSenderOpenIds?: readonly string[] }).batchSenderOpenIds
+      }
+      this.executingTurnBySession.set(sid, restored)
+    }
+  }
+
+  hasUnsettledTurnForSession(sessionId: string): boolean {
+    const sid = sessionId.trim()
+    if (!sid) return false
+    for (const turn of this.activeTurns.values()) {
+      if (!turn.settled && turn.sessionId === sid) return true
+    }
+    return false
+  }
+
+  /**
+   * Resolves ONLY the unsettled `ActiveTurnRecord` entries belonging to the batch
+   * currently executing on `sessionId`, strictly excluding follow-up turns waiting
+   * behind the session slot lock.
+   */
+  private resolveExecutingActiveTurns(sessionId: string): ActiveTurnRecord[] {
+    const sid = sessionId.trim()
+    if (!sid) return []
+    const execCtx = this.executingTurnBySession.get(sid)
+    const ids = execCtx?.activeTurnIds
+    if (!ids || ids.length === 0) return []
+    const matched: ActiveTurnRecord[] = []
+    for (const id of ids) {
+      const turn = this.activeTurns.get(id)
+      if (!turn || turn.settled) continue
+      if (turn.sessionId && turn.sessionId !== sid) continue
+      matched.push(turn)
+    }
+    return matched
+  }
+
   getSessionCancelSignal(sessionId: string): AbortSignal | undefined {
     const sid = sessionId.trim()
     if (!sid) return undefined
-    for (const turn of this.activeTurns.values()) {
-      if (!turn.settled && turn.sessionId === sid && turn.cancelController) {
+    const execCtx = this.executingTurnBySession.get(sid)
+    if (execCtx?.cancelSignal) return execCtx.cancelSignal
+    for (const turn of this.resolveExecutingActiveTurns(sid)) {
+      if (turn.cancelController) {
         return turn.cancelController.signal
       }
     }
@@ -489,13 +629,7 @@ export class TurnStateRegistry {
     sessionId: string,
     reason?: string,
   ): { readonly matched: boolean; readonly turnId?: string; readonly allowSilent: boolean } {
-    const sid = sessionId.trim()
-    if (!sid) return { matched: false, allowSilent: false }
-    const matching: ActiveTurnRecord[] = []
-    for (const turn of this.activeTurns.values()) {
-      if (turn.settled || turn.sessionId !== sid) continue
-      matching.push(turn)
-    }
+    const matching = this.resolveExecutingActiveTurns(sessionId)
     if (matching.length === 0) return { matched: false, allowSilent: false }
     const first = matching[0]!
     if (matching.some((turn) => !canSilenceTurnByControl(turn))) {
@@ -511,11 +645,8 @@ export class TurnStateRegistry {
   }
 
   clearSessionTurnSilent(sessionId: string): boolean {
-    const sid = sessionId.trim()
-    if (!sid) return false
     let cleared = false
-    for (const turn of this.activeTurns.values()) {
-      if (turn.settled || turn.sessionId !== sid) continue
+    for (const turn of this.resolveExecutingActiveTurns(sessionId)) {
       if (clearTurnSilencedState(turn)) {
         cleared = true
       }
@@ -524,15 +655,13 @@ export class TurnStateRegistry {
   }
 
   /**
-   * Ensures an in-flight session turn cannot silently drop its reply after a non-silent
-   * mid-turn steering supplement (e.g. explicit `/steer`) arrives.
+   * Ensures an in-flight executing session turn cannot silently drop its reply after a
+   * non-silent mid-turn steering supplement (e.g. explicit `/steer` or `@mention`) arrives.
    */
   markSessionTurnsNonSilent(sessionId: string): void {
-    const sid = sessionId.trim()
-    if (!sid) return
-    for (const turn of this.activeTurns.values()) {
-      if (turn.settled || turn.sessionId !== sid) continue
+    for (const turn of this.resolveExecutingActiveTurns(sessionId)) {
       turn.allowSilentEmptyReply = false
+      turn.silenceForbidden = true
       clearTurnSilencedState(turn)
     }
   }
@@ -545,18 +674,12 @@ export class TurnStateRegistry {
     readonly finalRoundBlocked: boolean
     readonly turnId?: string
   } {
-    const sid = sessionId.trim()
-    if (!sid) return { matched: false, finalRoundBlocked: false }
-    const matching: ActiveTurnRecord[] = []
-    for (const turn of this.activeTurns.values()) {
-      if (turn.settled || turn.sessionId !== sid) continue
-      matching.push(turn)
-    }
+    const matching = this.resolveExecutingActiveTurns(sessionId)
     if (matching.length === 0) return { matched: false, finalRoundBlocked: false }
     if (matching.some((t) => t.peerCollabFinalRound)) {
       return { matched: true, finalRoundBlocked: true, turnId: matching[0]!.id }
     }
-    // Stage onto the latest active turn in this session; repeated calls replace the previous draft.
+    // Stage onto the latest active turn in the executing batch; repeated calls replace the previous draft.
     matching.sort((a, b) => a.startedAtMs - b.startedAtMs)
     const target = matching[matching.length - 1]!
     for (const turn of matching) {
@@ -567,10 +690,8 @@ export class TurnStateRegistry {
   }
 
   isSessionInFinalCollabRound(sessionId: string): boolean {
-    const sid = sessionId.trim()
-    if (!sid) return false
-    for (const turn of this.activeTurns.values()) {
-      if (!turn.settled && turn.sessionId === sid && turn.peerCollabFinalRound) {
+    for (const turn of this.resolveExecutingActiveTurns(sessionId)) {
+      if (turn.peerCollabFinalRound) {
         return true
       }
     }

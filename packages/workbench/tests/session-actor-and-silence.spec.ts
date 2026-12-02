@@ -776,4 +776,603 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
     await manager.stop()
     store.close()
   })
+
+  it('scopes `POST /agent/silence` strictly to the executing batch so queued active-thread follow-ups are never silenced', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const runtime = createMockRuntimeCtx()
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-queue-silence',
+      name: 'QueueBot',
+      larkAppId: 'cli_queue_silence',
+      larkAppSecret: 'mock-secret-value',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      useInteractiveCard: false,
+      receivedReactionEmoji: 'NONE',
+    })
+    store.upsertGroup({
+      botId: 'bot-queue-silence',
+      chatId: 'oc_queue_silence',
+      chatName: '研发话题群',
+      enabled: true,
+    })
+
+    const sentTexts: string[] = []
+    const sendReply = vi.fn().mockImplementation(async (opts: { text?: string }) => {
+      if (opts.text) sentTexts.push(opts.text)
+      return {
+        messageId: `om_reply_${sentTexts.length}`,
+        rootId: 'om_qs_root',
+        threadId: 'omt_qs_1',
+      }
+    })
+    const fakeTransport = {
+      state: { botOpenId: 'ou_bot_qs', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+    } as unknown as LarkBotTransport
+
+    let sessionId = ''
+    let nextTurnResolve: (() => void) | undefined
+    const waitNextTurn = () =>
+      new Promise<void>((resolve) => {
+        nextTurnResolve = resolve
+      })
+    runtime.setOnTurnStarted((sid) => {
+      sessionId = sid
+      nextTurnResolve?.()
+      nextTurnResolve = undefined
+    })
+
+    // Seed an active thread with an initial @mention turn.
+    const seedReady = waitNextTurn()
+    const seedP = manager.inbound.handleInbound('bot-queue-silence', fakeTransport, {
+      botId: 'bot-queue-silence',
+      larkAppId: 'cli_queue_silence',
+      botOpenId: 'ou_bot_qs',
+      messageId: 'om_qs_root',
+      chatId: 'oc_queue_silence',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@QueueBot 帮我看下方案',
+      rawContent: '{"text":"@QueueBot 帮我看下方案"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_qs', name: 'QueueBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await seedReady
+    runtime.finishCurrentTurn('方案已确认')
+    await seedP
+    expect(sentTexts).toEqual(['方案已确认'])
+
+    // Turn A (active-thread chatter) starts executing.
+    const turnAReady = waitNextTurn()
+    const turnAP = manager.inbound.handleInbound('bot-queue-silence', fakeTransport, {
+      botId: 'bot-queue-silence',
+      larkAppId: 'cli_queue_silence',
+      botOpenId: 'ou_bot_qs',
+      messageId: 'om_qs_turn_a',
+      rootId: 'om_qs_root',
+      threadId: 'omt_qs_1',
+      chatId: 'oc_queue_silence',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@_peer_1 帮我查下包注册方式',
+      rawContent: '{"text":"@_peer_1 帮我查下包注册方式"}',
+      mentions: [{ key: '@_peer_1', openId: 'ou_peer_1', name: 'Peer' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await turnAReady
+
+    // Turn B (active-thread follow-up) arrives and queues behind Turn A on the same sessionId.
+    const turnBReady = waitNextTurn()
+    const turnBP = manager.inbound.handleInbound('bot-queue-silence', fakeTransport, {
+      botId: 'bot-queue-silence',
+      larkAppId: 'cli_queue_silence',
+      botOpenId: 'ou_bot_qs',
+      messageId: 'om_qs_turn_b',
+      rootId: 'om_qs_root',
+      threadId: 'omt_qs_1',
+      chatId: 'oc_queue_silence',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '改吧',
+      rawContent: '{"text":"改吧"}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    // Wait until Turn B has registered its activeTurn with the shared sessionId and is queued.
+    await new Promise((r) => setTimeout(r, 30))
+    expect(manager.inbound.listActiveTurnSummaries().filter((t) => t.sessionId === sessionId)).toHaveLength(2)
+
+    // Turn A calls `workmate silence`: MUST silence ONLY Turn A, never tainting queued Turn B.
+    const silenceRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
+      method: 'POST',
+      path: '/api/workmate/agent/silence',
+      body: { sessionId, reason: '问的是另一位同事，无需回复' },
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+    })
+    expect(silenceRes.status).toBe(200)
+    expect((silenceRes.payload as { silenced: boolean }).silenced).toBe(true)
+
+    // Turn A completes silently -> Turn B takes the slot and MUST deliver its reply!
+    runtime.finishCurrentTurn('本轮已静默')
+    await turnAP
+    await turnBReady
+
+    runtime.finishCurrentTurn('修改已完成并验证通过')
+    await turnBP
+
+    expect(sentTexts).toEqual(['方案已确认', '修改已完成并验证通过'])
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('does not let a queued @mention turn reject `POST /agent/silence` called by the currently executing active-thread turn', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const runtime = createMockRuntimeCtx()
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-queue-mention',
+      name: 'QueueMentionBot',
+      larkAppId: 'cli_queue_mention',
+      larkAppSecret: 'mock-secret-value',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      useInteractiveCard: false,
+      receivedReactionEmoji: 'NONE',
+    })
+    store.upsertGroup({
+      botId: 'bot-queue-mention',
+      chatId: 'oc_queue_mention',
+      chatName: '研发话题群',
+      enabled: true,
+    })
+
+    const sentTexts: string[] = []
+    const sendReply = vi.fn().mockImplementation(async (opts: { text?: string }) => {
+      if (opts.text) sentTexts.push(opts.text)
+      return {
+        messageId: `om_qm_reply_${sentTexts.length}`,
+        rootId: 'om_qm_root',
+        threadId: 'omt_qm_1',
+      }
+    })
+    const fakeTransport = {
+      state: { botOpenId: 'ou_bot_qm', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+    } as unknown as LarkBotTransport
+
+    let sessionId = ''
+    let nextTurnResolve: (() => void) | undefined
+    const waitNextTurn = () =>
+      new Promise<void>((resolve) => {
+        nextTurnResolve = resolve
+      })
+    runtime.setOnTurnStarted((sid) => {
+      sessionId = sid
+      nextTurnResolve?.()
+      nextTurnResolve = undefined
+    })
+
+    const seedReady = waitNextTurn()
+    const seedP = manager.inbound.handleInbound('bot-queue-mention', fakeTransport, {
+      botId: 'bot-queue-mention',
+      larkAppId: 'cli_queue_mention',
+      botOpenId: 'ou_bot_qm',
+      messageId: 'om_qm_root',
+      chatId: 'oc_queue_mention',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@QueueMentionBot 初始化话题',
+      rawContent: '{"text":"@QueueMentionBot 初始化话题"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_qm', name: 'QueueMentionBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await seedReady
+    runtime.finishCurrentTurn('已初始化')
+    await seedP
+
+    // Turn X (active-thread, silenceable) starts running.
+    const turnXReady = waitNextTurn()
+    const turnXP = manager.inbound.handleInbound('bot-queue-mention', fakeTransport, {
+      botId: 'bot-queue-mention',
+      larkAppId: 'cli_queue_mention',
+      botOpenId: 'ou_bot_qm',
+      messageId: 'om_qm_turn_x',
+      rootId: 'om_qm_root',
+      threadId: 'omt_qm_1',
+      chatId: 'oc_queue_mention',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_2',
+      senderType: 'user',
+      text: '好的我先看一下',
+      rawContent: '{"text":"好的我先看一下"}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await turnXReady
+
+    // Turn Y (explicit @mention, non-silenceable) queues behind Turn X.
+    const turnYReady = waitNextTurn()
+    const turnYP = manager.inbound.handleInbound('bot-queue-mention', fakeTransport, {
+      botId: 'bot-queue-mention',
+      larkAppId: 'cli_queue_mention',
+      botOpenId: 'ou_bot_qm',
+      messageId: 'om_qm_turn_y',
+      rootId: 'om_qm_root',
+      threadId: 'omt_qm_1',
+      chatId: 'oc_queue_mention',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@QueueMentionBot 请输出最终结论',
+      rawContent: '{"text":"@QueueMentionBot 请输出最终结论"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_qm', name: 'QueueMentionBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(manager.inbound.listActiveTurnSummaries().filter((t) => t.sessionId === sessionId)).toHaveLength(2)
+
+    // Turn X calls `workmate silence`: MUST succeed even though Turn Y (@mention) is queued.
+    const turnXSilenceRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
+      method: 'POST',
+      path: '/api/workmate/agent/silence',
+      body: { sessionId, reason: '纯确认语，静默跳过' },
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+    })
+    expect(turnXSilenceRes.status).toBe(200)
+    expect((turnXSilenceRes.payload as { silenced: boolean }).silenced).toBe(true)
+
+    runtime.finishCurrentTurn('静默说明')
+    await turnXP
+    await turnYReady
+
+    // Now Turn Y (@mention) is actually executing: calling silence MUST be rejected.
+    const turnYSilenceRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
+      method: 'POST',
+      path: '/api/workmate/agent/silence',
+      body: { sessionId, reason: '尝试静默显式 @ 轮次' },
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+    })
+    expect(turnYSilenceRes.status).toBe(200)
+    expect((turnYSilenceRes.payload as { silenced: boolean }).silenced).toBe(false)
+
+    runtime.finishCurrentTurn('最终结论已输出')
+    await turnYP
+
+    expect(sentTexts).toEqual(['已初始化', '最终结论已输出'])
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('scopes stagePendingHandoff and isSessionInFinalCollabRound to the executing turn instead of queued follow-ups', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const runtime = createMockRuntimeCtx()
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-queue-handoff',
+      name: 'HandoffBot',
+      larkAppId: 'cli_queue_handoff',
+      larkAppSecret: 'mock-secret-value',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      useInteractiveCard: false,
+      receivedReactionEmoji: 'NONE',
+    })
+    store.upsertGroup({
+      botId: 'bot-queue-handoff',
+      chatId: 'oc_queue_handoff',
+      chatName: '协作话题群',
+      enabled: true,
+    })
+
+    const sendReply = vi.fn().mockResolvedValue({
+      messageId: 'om_qh_reply',
+      rootId: 'om_qh_root',
+      threadId: 'omt_qh_1',
+    })
+    const fakeTransport = {
+      state: { botOpenId: 'ou_bot_qh', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+    } as unknown as LarkBotTransport
+
+    let sessionId = ''
+    let nextTurnResolve: (() => void) | undefined
+    const waitNextTurn = () =>
+      new Promise<void>((resolve) => {
+        nextTurnResolve = resolve
+      })
+    runtime.setOnTurnStarted((sid) => {
+      sessionId = sid
+      nextTurnResolve?.()
+      nextTurnResolve = undefined
+    })
+
+    const turnAReady = waitNextTurn()
+    const turnAP = manager.inbound.handleInbound('bot-queue-handoff', fakeTransport, {
+      botId: 'bot-queue-handoff',
+      larkAppId: 'cli_queue_handoff',
+      botOpenId: 'ou_bot_qh',
+      messageId: 'om_qh_root',
+      chatId: 'oc_queue_handoff',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@HandoffBot 第一轮任务',
+      rawContent: '{"text":"@HandoffBot 第一轮任务"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_qh', name: 'HandoffBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await turnAReady
+
+    const turnBReady = waitNextTurn()
+    const turnBP = manager.inbound.handleInbound('bot-queue-handoff', fakeTransport, {
+      botId: 'bot-queue-handoff',
+      larkAppId: 'cli_queue_handoff',
+      botOpenId: 'ou_bot_qh',
+      messageId: 'om_qh_queued_b',
+      rootId: 'om_qh_root',
+      threadId: 'omt_qh_1',
+      chatId: 'oc_queue_handoff',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@HandoffBot 第二轮排队任务',
+      rawContent: '{"text":"@HandoffBot 第二轮排队任务"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_qh', name: 'HandoffBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now() + 100,
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Mark queued Turn B as final collab round to verify Turn A is NOT blocked or hijacked.
+    const activeMap = (
+      manager.inbound as unknown as {
+        activeTurns: Map<string, { id: string; messageId: string; peerCollabFinalRound?: boolean; pendingHandoff?: unknown }>
+      }
+    ).activeTurns
+    const turnARecord = [...activeMap.values()].find((t) => t.messageId === 'om_qh_root')!
+    const turnBRecord = [...activeMap.values()].find((t) => t.messageId === 'om_qh_queued_b')!
+    expect(turnARecord).toBeDefined()
+    expect(turnBRecord).toBeDefined()
+    turnBRecord.peerCollabFinalRound = true
+
+    expect(manager.inbound.isSessionInFinalCollabRound(sessionId)).toBe(false)
+    const staged = manager.inbound.stagePendingHandoff(sessionId, {
+      targetOpenId: 'ou_peer_target',
+      targetName: 'PeerTarget',
+      mode: 'feishu',
+      summary: '请接力核查',
+      artifacts: [],
+      files: [],
+      stagedAtMs: Date.now(),
+    })
+    expect(staged.matched).toBe(true)
+    expect(staged.finalRoundBlocked).toBe(false)
+    expect(staged.turnId).toBe(turnARecord.id)
+    expect(turnARecord.pendingHandoff).toBeDefined()
+    expect(turnBRecord.pendingHandoff).toBeUndefined()
+
+    runtime.finishCurrentTurn('第一轮回复')
+    await turnAP
+    await turnBReady
+
+    // Once Turn B is executing, isSessionInFinalCollabRound reflects Turn B accurately.
+    expect(manager.inbound.isSessionInFinalCollabRound(sessionId)).toBe(true)
+    runtime.finishCurrentTurn('第二轮回复')
+    await turnBP
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('does not swallow a healthy message enqueued in the microtask gap right after a queued leader is recalled', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const runtime = createMockRuntimeCtx()
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-recall-gap',
+      name: 'RecallGapBot',
+      larkAppId: 'cli_recall_gap',
+      larkAppSecret: 'mock-secret-value',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      useInteractiveCard: false,
+      receivedReactionEmoji: 'NONE',
+      router: {
+        enabled: true,
+        coalesceQueuedMessages: true,
+        bypass: { senderTypes: ['user', 'bot'] },
+      },
+    })
+    store.upsertGroup({
+      botId: 'bot-recall-gap',
+      chatId: 'oc_recall_gap',
+      chatName: '测试群',
+      enabled: true,
+    })
+
+    const sentTexts: string[] = []
+    const sendReply = vi.fn().mockImplementation(async (opts: { text?: string }) => {
+      if (opts.text) sentTexts.push(opts.text)
+      return {
+        messageId: `om_rg_reply_${sentTexts.length}`,
+        rootId: 'om_rg_root',
+        threadId: 'omt_rg_1',
+      }
+    })
+    const fakeTransport = {
+      state: { botOpenId: 'ou_bot_rg', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+    } as unknown as LarkBotTransport
+
+    let nextTurnResolve: (() => void) | undefined
+    const waitNextTurn = () =>
+      new Promise<void>((resolve) => {
+        nextTurnResolve = resolve
+      })
+    runtime.setOnTurnStarted(() => {
+      nextTurnResolve?.()
+      nextTurnResolve = undefined
+    })
+
+    // Turn A occupies the session slot.
+    const turnAReady = waitNextTurn()
+    const turnAP = manager.inbound.handleInbound('bot-recall-gap', fakeTransport, {
+      botId: 'bot-recall-gap',
+      larkAppId: 'cli_recall_gap',
+      botOpenId: 'ou_bot_rg',
+      messageId: 'om_rg_root',
+      chatId: 'oc_recall_gap',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@RecallGapBot 第一条',
+      rawContent: '{"text":"@RecallGapBot 第一条"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_rg', name: 'RecallGapBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await turnAReady
+
+    // Turn B queues as the coalescing batch leader behind Turn A.
+    const turnBP = manager.inbound.handleInbound('bot-recall-gap', fakeTransport, {
+      botId: 'bot-recall-gap',
+      larkAppId: 'cli_recall_gap',
+      botOpenId: 'ou_bot_rg',
+      messageId: 'om_rg_turn_b',
+      rootId: 'om_rg_root',
+      threadId: 'omt_rg_1',
+      chatId: 'oc_recall_gap',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@RecallGapBot 即将撤回的消息',
+      rawContent: '{"text":"@RecallGapBot 即将撤回的消息"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_rg', name: 'RecallGapBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Recall Turn B and IMMEDIATELY enqueue healthy Turn C in the same tick (before microtasks settle).
+    const turnCReady = waitNextTurn()
+    manager.inbound.handleMessageRecalled('bot-recall-gap', fakeTransport, {
+      messageId: 'om_rg_turn_b',
+      chatId: 'oc_recall_gap',
+    })
+    const turnCP = manager.inbound.handleInbound('bot-recall-gap', fakeTransport, {
+      botId: 'bot-recall-gap',
+      larkAppId: 'cli_recall_gap',
+      botOpenId: 'ou_bot_rg',
+      messageId: 'om_rg_turn_c',
+      rootId: 'om_rg_root',
+      threadId: 'omt_rg_1',
+      chatId: 'oc_recall_gap',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@RecallGapBot 健康的新追问不能丢',
+      rawContent: '{"text":"@RecallGapBot 健康的新追问不能丢"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_rg', name: 'RecallGapBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+
+    await turnBP
+    runtime.finishCurrentTurn('第一条回复')
+    await turnAP
+    await turnCReady
+
+    runtime.finishCurrentTurn('健康的新追问已回复')
+    await turnCP
+
+    expect(sentTexts).toEqual(['第一条回复', '健康的新追问已回复'])
+
+    await manager.stop()
+    store.close()
+  })
 })

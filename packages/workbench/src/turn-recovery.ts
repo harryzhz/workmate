@@ -182,6 +182,14 @@ export async function inspectPersistedTurnCompletion(
 
   for (let i = matchedStartIndex; i < events.length; i += 1) {
     const ev = events[i]!
+    if (i > matchedStartIndex && ev.type === 'turn/start' && ev.data.turn !== matchedTurn) {
+      return { state: 'incomplete' }
+    }
+    if (i > matchedStartIndex && ev.type === 'user/message') {
+      // Any mid-turn steered user message invalidates an earlier `workmate silence` call.
+      silenceTracker.invalidate()
+      continue
+    }
     if (
       (ev.type === 'assistant/message' || ev.type === 'tool/call') &&
       ev.data.turn === matchedTurn
