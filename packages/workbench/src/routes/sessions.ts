@@ -44,7 +44,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/sessions/:sessionId/preview',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ ctx, params, url }) => {
       const sessionId = params.sessionId?.trim() ?? ''
       if (!sessionId) {
@@ -61,7 +61,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/dream-sessions/:sessionId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const sessionId = params.sessionId!
       const target = manager.store.listDreamSessions?.().find((s) => s.sessionId === sessionId)
@@ -75,7 +75,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/triage-sessions',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, url }) => {
       const botId = url.searchParams.get('botId')?.trim() || undefined
       const deletedCount = manager.store.clearTriageSessions?.(botId) ?? 0
@@ -85,7 +85,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/triage-sessions/:sessionId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const deleted = manager.store.deleteTriageSession?.(params.sessionId!) ?? false
       return ok({ ok: deleted }, deleted ? 200 : 404)
@@ -94,7 +94,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/sessions/sweep',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager }) => {
       const archivedCount = await manager.sweepIdleBindings()
       return ok({ ok: true, archivedCount })
@@ -103,7 +103,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/bindings/*routeKey',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const deleted = await manager.unbindRoute(params.routeKey!, { archive: true })
       return ok({ ok: deleted }, deleted ? 200 : 404)

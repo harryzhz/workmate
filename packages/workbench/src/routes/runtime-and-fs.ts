@@ -29,11 +29,11 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
     },
   },
 
-  // ── Runtime Profiles (Owner Web/Desktop session strictly required) ───────
+  // ── Runtime Profiles (Console Admin) ───────────────────────────────────
   {
     method: 'GET',
     pattern: '/runtime-profiles',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, url }) => {
       const runtimeId = url.searchParams.get('runtimeId')?.trim() || undefined
       return ok({
@@ -46,7 +46,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/runtime-profiles',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, request }) => {
       const body = bodyRecord(request.body) as unknown as Partial<RuntimeProfileInput>
       if (typeof body.runtimeId !== 'string' || !body.runtimeId.trim()) {
@@ -66,7 +66,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'PUT',
     pattern: '/runtime-profiles/:runtimeId/:profileId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, request, params }) => {
       const runtimeId = params.runtimeId!
       const profileId = params.profileId!
@@ -88,7 +88,11 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/runtime-profiles/:runtimeId/:profileId',
-    policy: 'owner',
+    policy: 'console_admin_destructive',
+    destructiveApproval: ({ params }) => ({
+      toolName: 'console-admin:delete-runtime-profile',
+      reason: `删除外部运行时配置 ${params.runtimeId ?? ''}/${params.profileId ?? ''}`,
+    }),
     handler: async ({ manager, params }) => {
       const runtimeId = params.runtimeId!
       const profileId = params.profileId!
@@ -110,7 +114,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/runtime-profiles/:runtimeId/:profileId/probe',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const runtimeId = params.runtimeId!
       const profileId = params.profileId!
@@ -159,7 +163,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'PUT',
     pattern: '/runtimes/concurrency',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, request }) => {
       const body = bodyRecord(request.body)
       const runtimeId = typeof body.runtimeId === 'string' ? body.runtimeId.trim() : ''

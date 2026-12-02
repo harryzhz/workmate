@@ -74,7 +74,7 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/diagnostics/split-brain/:botId/clear',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const cleared = manager.clearSplitBrainAlert(params.botId!)
       return ok({ ok: true, cleared })
@@ -251,7 +251,11 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/viewer/rotate-secret',
-    policy: 'owner',
+    policy: 'console_admin_destructive',
+    destructiveApproval: () => ({
+      toolName: 'console-admin:rotate-viewer-secret',
+      reason: '轮换只读会话链接签名密钥（所有历史只读链接将立即失效）',
+    }),
     handler: ({ manager }) => {
       manager.store.rotateViewerTicketSecret()
       manager.sessionViewer?.invalidateAccess(true)
@@ -261,8 +265,11 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/console-login/issue',
-    policy: 'owner',
-    handler: ({ manager, request }) => {
+    policy: 'owner_or_operator',
+    handler: ({ manager, request, auth }) => {
+      if (!auth.isOwnerWebSession && !auth.isHostOperator) {
+        return ok({ ok: false, error: 'host_operator_required' }, 403)
+      }
       const body = bodyRecord(request.body)
       const botId = typeof body.botId === 'string' && body.botId.trim() ? body.botId.trim() : 'owner'
       const bot = manager.store.getBot(botId)

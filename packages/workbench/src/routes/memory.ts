@@ -476,7 +476,12 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/memory/:id',
-    policy: (url) => (url.searchParams.get('hard') === '1' ? 'owner' : 'owner_or_cli'),
+    policy: (url) =>
+      url.searchParams.get('hard') === '1' ? 'console_admin_destructive' : 'owner_or_cli',
+    destructiveApproval: ({ params }) => ({
+      toolName: 'console-admin:hard-delete-memory',
+      reason: `永久硬删除长期记忆条目 ${params.id ?? ''}`,
+    }),
     handler: ({ manager, url, params }) => {
       const memory = manager.memory
       const memoryId = params.id!

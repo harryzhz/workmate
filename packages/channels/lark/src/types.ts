@@ -646,6 +646,7 @@ export function buildDefaultNewBotSettings(
   readonly groupReplyMode: typeof DEFAULT_BOT_GROUP_REPLY_MODE
   readonly p2pEnabled: boolean
   readonly p2pSessionMode: 'chat'
+  readonly adminCliControlEnabled: boolean
   readonly receivedReactionEmoji: string
   readonly cotEnabled: boolean
   readonly cotToolResultEnabled: boolean
@@ -673,6 +674,7 @@ export function buildDefaultNewBotSettings(
     groupReplyMode: DEFAULT_BOT_GROUP_REPLY_MODE,
     p2pEnabled: true,
     p2pSessionMode: 'chat',
+    adminCliControlEnabled: false,
     receivedReactionEmoji: 'OnIt',
     cotEnabled: true,
     cotToolResultEnabled: true,
@@ -768,6 +770,8 @@ export const LarkBotConfigSchema = z.preprocess(
     allowedUserProfiles: z.array(SubstituteTargetSchema).default([]),
     adminUsers: z.array(z.string()).default([]),
     adminUserProfiles: z.array(SubstituteTargetSchema).default([]),
+    /** Opt-in per-bot switch allowing human `adminUsers` to invoke console-admin CLI from interactive sessions. */
+    adminCliControlEnabled: z.boolean().default(false),
 
     // Card, signature & feedback
     cotEnabled: z.boolean().default(false),

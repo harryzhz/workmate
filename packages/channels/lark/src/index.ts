@@ -119,7 +119,11 @@ export {
   type LarkQrJobView,
   type LarkUserAuthView,
 } from './open-platform.js'
-export { generateDefaultBotIconPng, renderQrSvgDataUrl } from './qr-svg.js'
+export {
+  generateDefaultBotIconPng,
+  renderQrPngFromSvgDataUrl,
+  renderQrSvgDataUrl,
+} from './qr-svg.js'
 export {
   detectImageMediaType,
   extensionForImageMediaType,

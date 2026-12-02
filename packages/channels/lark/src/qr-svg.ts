@@ -44,6 +44,68 @@ export function renderQrSvgDataUrl(payload: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
 }
 
+/**
+ * Rasterizes a crisp QR SVG data URI (produced by `renderQrSvgDataUrl`) into an
+ * RGBA PNG buffer in pure Node.js so CLI & Feishu flows can save/send scannable PNGs.
+ */
+export function renderQrPngFromSvgDataUrl(dataUrl: string, targetPx = 320): Buffer {
+  const prefix = 'data:image/svg+xml;utf8,'
+  const svg = dataUrl.startsWith(prefix) ? decodeURIComponent(dataUrl.slice(prefix.length)) : dataUrl
+  const viewBoxMatch = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)
+  if (!viewBoxMatch) {
+    throw new Error('无效的二维码 SVG 数据：缺少 viewBox')
+  }
+  const gridSize = Number(viewBoxMatch[1])
+  if (!Number.isInteger(gridSize) || gridSize <= 0 || gridSize > 256) {
+    throw new Error(`无效的二维码尺寸：${gridSize}`)
+  }
+  const scale = Math.max(4, Math.floor(targetPx / gridSize))
+  const width = gridSize * scale
+  const height = width
+  const dark = new Uint8Array(gridSize * gridSize)
+  const cellRegex = /M(\d+),(\d+)h1v1h-1z/g
+  let match: RegExpExecArray | null
+  while ((match = cellRegex.exec(svg)) !== null) {
+    const col = Number(match[1])
+    const row = Number(match[2])
+    if (col >= 0 && col < gridSize && row >= 0 && row < gridSize) {
+      dark[row * gridSize + col] = 1
+    }
+  }
+
+  const stride = width * 4 + 1
+  const raw = Buffer.alloc(stride * height)
+  for (let y = 0; y < height; y += 1) {
+    const rowOffset = y * stride
+    raw[rowOffset] = 0
+    const gy = Math.floor(y / scale)
+    const gridRowOffset = gy * gridSize
+    for (let x = 0; x < width; x += 1) {
+      const gx = Math.floor(x / scale)
+      const isDark = dark[gridRowOffset + gx] === 1
+      const px = rowOffset + 1 + x * 4
+      raw[px] = isDark ? 17 : 255
+      raw[px + 1] = isDark ? 24 : 255
+      raw[px + 2] = isDark ? 39 : 255
+      raw[px + 3] = 255
+    }
+  }
+
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  const compressed = deflateSync(raw, { level: 6 })
+  const magic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  return Buffer.concat([
+    magic,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', compressed),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
 function crc32Png(buf: Uint8Array): number {
   let crc = 0xffffffff
   for (let i = 0; i < buf.length; i += 1) {

@@ -11,12 +11,17 @@ WorkMate 是运行在用户本地宿主机的独立数字伙伴工作台（基�
   - 全局状态与敏感凭据统一存储在 `$WORKMATE_HOME/workmate/`（默认 `~/.workmate/workmate/`），包括 `workmate.db`（SQLite WAL 主库）、`config.snapshot.json`、`bridge.lock`、`operator-token`、`open-platform-session.json`、`user-oauth-tokens.json`、`cli-endpoint.json`，以及宿主根目录下 `.credentials.yaml`、`workmate-daemon.json`。
   - 数据目录以 `0o700` 创建，凭据与状态文件均以 `0o600` 权限原子写入（POSIX 平台）。
   - 工作区级附件下载与临时文件隔离写入 `<workingDir>/.workmate/`，主动代码修改隔离在 `<workingDir>/.worktrees/`，均自动加入目标仓库 `.gitignore`。
-- **密钥隔离边界**：
-  - 面向前端控制台返回的视图经 `toPublicBotView()` 脱敏，不回传 `larkAppSecret` 明文。
-  - 面向 Agent 会话注入的 `workmate` CLI 仅持有本地受限 Bearer Token（`timingSafeEqual` 校验），严禁访问 `/api/workmate/auth/*`、`bots` 写接口、`/api/workmate/lifecycle/drain|resume-intake` 运维排空接口及任何渠道应用密钥或用户 OAuth Token；运维排空接口严格限定 Owner 会话或独立 `0o600` `operator-token`。
+- **密钥与控制台管理 CLI 分层隔离边界**：
+  - 面向前端控制台返回的视图经 `toPublicBotView()` 脱敏，不回传 `larkAppSecret` 明文，且从不向 CLI 输出渠道应用密钥或用户 OAuth Token 明文。
+  - **本机宿主机终端**：仅持有本机 `0o600` `operator-token` 且**不携带**任何 Agent 会话头时，被判定为宿主机操作者，拥有完整控制台管理权限与运维排空权限（`/api/workmate/lifecycle/drain|resume-intake`、`/api/workmate/console-login/issue` 等）。
+  - **飞书 Agent 会话内 CLI（`console_admin` / `console_admin_destructive`）**：默认 fail-closed 拒绝全部控制台管理写操作；仅当目标数字伙伴由 Owner 显式开启「允许管理员通过 CLI 管理控制台」（`adminCliControlEnabled`，默认关闭）且后端 `ExecutingTurnContext` 核验当轮满足以下全部条件时放行：
+    1. 触发来源必须为人类直接交互（`p2p` / `mention` / `active-thread`），严禁旁听监听（`listener`）、代答（`substitute`）、多智能体协作（`peer-collab` / `peer-ask`）或后台定时/提醒任务触发；
+    2. 当轮及合批合并队列内**所有**消息发起人均为人类用户且全部属于该数字伙伴的 `adminUsers`（防合批搭便车）；
+    3. 严禁自助提权：会话内 CLI 禁止修改 `adminCliControlEnabled`、`adminUsers` 与 `adminUserProfiles`；
+    4. **破坏性操作强制审批**：`DELETE /bots/:botId`、`DELETE /runtime-profiles/:runtimeId/:profileId`、`DELETE /memory/:id?hard=1` 与 `POST /viewer/rotate-secret` 在会话内调用时，后端强制向管理员发出飞书交互审批卡片（仅 `allowed-once` 放行，拒绝或超时返回 `403`）。
 - **鉴权与会话接管边界**：
-  - `/api/workmate/*` 与 `/api/workmate-rpc` 默认 fail-closed，必须通过宿主 `ctx.connection.admit(req)` 或本地 CLI Bearer Token 鉴权，写操作额外执行同源（Origin/Host）校验。
-  - 宿主机本地目录浏览接口（`/api/workmate/fs/dirs`）、只读链接密钥重置接口（`/api/workmate/viewer/rotate-secret`）与桌面端会话打开通道（`/api/workmate/desktop/*`）严格限定为 Owner 会话访问。
+  - `/api/workmate/*` 与 `/api/workmate-rpc` 默认 fail-closed，必须通过宿主 `ctx.connection.admit(req)` 或本地受限 CLI / Operator Bearer Token 鉴权，写操作额外执行同源（Origin/Host）校验。
+  - 宿主机本地目录浏览接口（`/api/workmate/fs/dirs`）、审批与提问裁决接口（`/api/workmate/approvals/:id/decide`、`/api/workmate/questions/:id/answer`、`/api/workmate/reminders/:id/approve`）与桌面端会话打开通道（`/api/workmate/desktop/*`）永远严格限定为 Owner 会话访问；控制台一次性登录签发接口（`/api/workmate/console-login/issue`）限定 Owner 会话或纯宿主机终端，严禁向 Agent 会话签发。
   - **纯 loopback（本机访问）**：`/api/workmate/open` 使用进程级 32 字节随机密钥签发的 HMAC-SHA256 票据完成同源 Owner 跳转，绝不向群聊消息泄露主 `launchToken`。
   - **非 loopback（局域网 / 服务器 / 反向代理）**：`/api/workmate/open` 绝不签发 `launchToken`。已认证的 Owner 点击后直接跳转进入完整会话；未登录的群成员仅在持有对应会话的有效 HMAC 票据且开启「允许群成员只读查看」时，通过只读隔离策略进入单会话只读视图，管理员可随时在控制台一键重置签名密钥令历史链接立即失效。
   - **群内指令与卡片按钮权限收紧**：群聊内禁止执行会修改全局/群运行时配置的 `/agent` 指令；群内提醒事项卡片的确认/取消按钮默认 fail-closed，仅允许数字伙伴配置的 `adminUsers` 点击。

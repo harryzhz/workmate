@@ -139,6 +139,9 @@ export async function runLiveTurnReattach(
     latestItem.msg,
     boundDecision,
     resolvedChatName,
+    latestItem.senderName,
+    undefined,
+    batchItems.map((bi) => bi.msg),
   )
 
   // Synchronously reserve the session slot, active CLI context, and recall/disable tracking BEFORE any `await`.

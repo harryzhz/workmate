@@ -54,18 +54,29 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
   workmate cutover [--from ~/.dsh] [--to ~/.workmate] [--host <IP>] [--port <端口>] [--old-label <label>] [--new-label <label>] [--cleanup-global|--no-cleanup-global] [--json]
   workmate home [--home <目录>]
 
+控制台全量管理 CLI（支持本机终端及经授权的管理员交互会话）：
+  workmate bot <list|get|auto-create|import|create|update|enable|disable|toggle|reconnect|sync-profile|sync-chats|dream|delete>
+  workmate group <list|get|sync|update|reset|collab>
+  workmate auth <status|open-platform|user|job>
+  workmate runtime <list|models|concurrency|profile>
+  workmate session <list|preview|unbind|sweep|dream|triage>
+  workmate template <list|reset>
+  workmate prompt generate --kind <role|listener> --desc "<描述>"
+  workmate ops <cockpit|events|observability|peer-collab|checkpoint|diagnostics|clear-split-brain|viewer|console-login>
+
 数字伙伴协作与运维命令：
   workmate context | bots | chats | members | users | send | silence | history | message
+  workmate peer <list|status|handoff|ask|stop>
   workmate approval <request|list>
   workmate ask --question <问题> [--option <选项> ...] [--multi-select] | list
-  workmate memory <list|search|get|upsert|supersede|verify|forget>
-  workmate reminder <list|create|update|cancel|run>
-  workmate schedule <list|create|update|delete|bind|run>
+  workmate memory <list|search|get|facets|upsert|update|supersede|verify|forget|delete>
+  workmate reminder <list|create|update|cancel|run|delete>
+  workmate schedule <list|create|update|delete|bind|unbind|run|history|clear-ended>
   workmate worktree <create|list>
   workmate workday [YYYY-MM-DD] [--next]
   workmate db <status|migrate|verify|backup|export|rollback|compact>
   workmate lifecycle <status|drain|resume-intake>
-  workmate plugin <status|check|update>
+  workmate plugin <status|check|update|force-drain>
   workmate doctor [--json]
 
 提示：运行 \`workmate --help-all\` 查看完整辅助子命令参数。`

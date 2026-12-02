@@ -10,6 +10,7 @@ import type {
   LarkScheduleNotifyOn,
   LarkScheduleTarget,
 } from '../types.js'
+import { evaluateAdminCliAccess } from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const automationRoutes: readonly LarkRouteDefinition[] = [
@@ -26,7 +27,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/schedules',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, request }) => {
       const body = bodyRecord(request.body) as {
         title?: unknown
@@ -89,7 +90,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/schedules/clear-ended',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager }) => {
       const res = await manager.schedules.deleteInactive()
       return ok(res, res.ok ? 200 : 400)
@@ -101,7 +102,14 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
       const body = bodyRecord(request.body)
-      if (auth.isCliAuthenticated && typeof manager.assertCliScheduleScope === 'function') {
+      const isPrivilegedCli =
+        auth.isHostOperator ||
+        (auth.isCliAuthenticated && evaluateAdminCliAccess(manager, request).ok)
+      if (
+        auth.isCliAuthenticated &&
+        !isPrivilegedCli &&
+        typeof manager.assertCliScheduleScope === 'function'
+      ) {
         const rawSessionId =
           url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
         const rawTargets: LarkScheduleTarget[] = Array.isArray(body.targets)
@@ -130,7 +138,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/schedules/:scheduleId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const deleted = manager.store.deleteScheduleBinding(params.scheduleId!)
       return ok({ ok: true, deleted })
@@ -139,7 +147,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'PATCH',
     pattern: '/schedules/:scheduleId/rule',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, request, params }) => {
       const body = bodyRecord(request.body) as {
         title?: unknown
@@ -187,7 +195,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/schedules/:scheduleId/task',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const deleted = await manager.schedules.deleteSchedule(params.scheduleId!)
       if (!deleted.ok) {
@@ -226,7 +234,14 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/schedules/:scheduleId/run',
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
-      if (auth.isCliAuthenticated && typeof manager.assertCliScheduleScope === 'function') {
+      const isPrivilegedCli =
+        auth.isHostOperator ||
+        (auth.isCliAuthenticated && evaluateAdminCliAccess(manager, request).ok)
+      if (
+        auth.isCliAuthenticated &&
+        !isPrivilegedCli &&
+        typeof manager.assertCliScheduleScope === 'function'
+      ) {
         const rawSessionId =
           url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
         await manager.assertCliScheduleScope(params.scheduleId!, {
@@ -357,7 +372,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         url.searchParams.get('sessionId')?.trim() ||
         request.sessionId?.trim() ||
         undefined
-      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+      if (
+        auth.isCliAuthenticated &&
+        !auth.isHostOperator &&
+        typeof manager.assertCliReminderScope === 'function'
+      ) {
         manager.assertCliReminderScope(params.reminderId!, {
           ...(rawSessionId ? { sessionId: rawSessionId } : {}),
           ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
@@ -390,7 +409,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/reminders/:reminderId/cancel',
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
-      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+      if (
+        auth.isCliAuthenticated &&
+        !auth.isHostOperator &&
+        typeof manager.assertCliReminderScope === 'function'
+      ) {
         const rawSessionId =
           url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
         manager.assertCliReminderScope(params.reminderId!, {
@@ -408,7 +431,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
       const reminderId = params.reminderId!
-      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+      if (
+        auth.isCliAuthenticated &&
+        !auth.isHostOperator &&
+        typeof manager.assertCliReminderScope === 'function'
+      ) {
         const rawSessionId =
           url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
         manager.assertCliReminderScope(reminderId, {
@@ -429,7 +456,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/reminders/:reminderId',
     policy: 'owner_or_cli',
     handler: ({ manager, request, params, auth, url }) => {
-      if (auth.isCliAuthenticated && typeof manager.assertCliReminderScope === 'function') {
+      if (
+        auth.isCliAuthenticated &&
+        !auth.isHostOperator &&
+        typeof manager.assertCliReminderScope === 'function'
+      ) {
         const rawSessionId =
           url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
         manager.assertCliReminderScope(params.reminderId!, {

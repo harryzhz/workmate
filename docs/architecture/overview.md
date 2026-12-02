@@ -25,7 +25,7 @@ flowchart LR
 | `packages/channels/lark` | 纯 TS 飞书多智能体长连接、SDK 脱敏日志与错误码翻译（`lark-logger`）、开放平台与 OAuth 认证、群路由、`<system_reminder>` / `<user_message>` 合成、监听规则、代答协作、卡片与实验性 Dreaming / 主动工作协议层（**零 DSH 依赖**） |
 | `packages/workbench` | 薄 DSH Host 插件：模块化编排（`LarkBridgeManager` 协调 `BotConnectionPool` / `SessionCoordinator` & `SessionActor` / `InboundPipeline` / `AgentToolFacade` / `FeishuApprovalService` / `FeishuAskUserService` / `SessionTitleGuard` / `InstanceLock` / `SplitBrainDetector` / `Diagnostics`）、基于 Node/Electron 原生 `node:sqlite` WAL 的分层仓储与自动迁移引擎（`storage/*`）、Dreaming 离线记忆整理、一次性智能提醒、飞书交互式高危操作审批与 AskUser 提问闭环、本地目录浏览、运行时目录聚合、工作区与过期会话归档、定时任务群通知、斜杠命令及 Web / Desktop RPC / CLI 鉴权 API |
 | `packages/ui` | DSH Client 插件：基于 `@deepseek-ai/dsh-client-ui-primitives` 原生组件构建的概览、智能体、群聊、自动化（定时任务 + 提醒事项）与会话管理界面及悬浮配置窗 |
-| `packages/cli` | 统一对外 CLI（`workmate`）：服务生命周期管理（`start/stop/restart/status/logs/open`）、旧版数据迁移与切换（`migrate/cutover`）及全部数字伙伴协作与运维命令 |
+| `packages/cli` | 统一对外 CLI（`workmate`）：服务生命周期管理（`start/stop/restart/status/logs/open`）、旧版数据迁移与切换（`migrate/cutover`）、全量控制台管理命令（`bot`/`group`/`auth`/`runtime`/`session`/`template`/`prompt`/`ops` 及完整 `memory`/`schedule`/`reminder` 子命令）与全部数字伙伴协作/运维命令 |
 | 根包 `@harryzhz/workmate` | `package.json` + `cordis.patch.yml` + `scripts/prepare-root.mjs`，面向 DSH Desktop / Web「添加插件」发布的零侵入独立双端 Bundle（整合 Host + Client UI + `workmate` CLI + Skill，支持 GitHub 仓库直装 / Release `.tgz` / 本地目录安装） |
 | `skills/workmate` | 配套 `workmate` Agent 技能（`SKILL.md`），自动同步至 `~/.agents/skills/workmate/` |
 
@@ -49,7 +49,7 @@ flowchart LR
 - **统一鉴权与载体无关通道**：
   - 面向 `@deepseek-ai/dsh@0.2.2-rc.5` 与 `0.2.3-alpha.2+` 的自定义 HTTP 路由（`/api/workmate/*`）在注册时显式声明 `auth: 'anonymous'`（保留外层 Host/Origin 防重绑定校验，避免 `0.2.3-alpha.2+` 默认 `required` 策略拦截 CLI Bearer / Operator Token），并在插件内显式执行受限 CLI / Operator Bearer Token 或 `ctx.connection.admit(req)` 的 fail-closed 鉴权；跨站顶层导航（`/open`、`/console-login` 的 `GET/HEAD`）同步挂载于 `webserver/request`，认证入口 URL 兼容 `connection.authenticatedUrl` 与 `webserver/entry-url` 事件。
   - Web 与 Electron Desktop 客户端统一走 `ctx.connection.fetch.register('/api/workmate-rpc')` + `ctx.connection.rpc.call('/api', 'workmate-rpc', ...)` 载体无关通道（兼容 Desktop `file://` 渲染进程与 `__DSH_TRANSPORT__`）。
-  - 宿主机本地目录浏览接口（`/api/workmate/fs/dirs`）、只读链接密钥重置接口与桌面端会话打开通道严格限定 Owner 会话访问；优雅排空与恢复入站接口（`/api/workmate/lifecycle/drain|resume-intake`）限定 Owner 会话或独立 `0o600` `operator-token`，普通 Agent CLI Token 禁止访问。
+  - 宿主机本地目录浏览接口（`/api/workmate/fs/dirs`）、审批与提问裁决接口与桌面端会话打开通道严格限定 Owner 会话访问；控制台管理接口采用分层 fail-closed 策略（`console_admin` / `console_admin_destructive`）：Owner 会话与纯宿主机 `0o600` `operator-token` 终端直接放行，Agent 会话内默认拒绝，仅当数字伙伴由 Owner 开启 `adminCliControlEnabled` 且当轮全部发起人为 `adminUsers` 人类直接触发时放行非提权写操作，破坏性操作额外强制触发飞书管理员审批卡片；优雅排空与恢复入站接口（`/api/workmate/lifecycle/drain|resume-intake`）及一次性登录链接签发接口（`/api/workmate/console-login/issue`）限定 Owner 会话或纯宿主机 `operator-token`。
 - **Electron Desktop 适配**：
   - `cli-endpoint.json` 由 `bridge-manager.ts` 在 `webServer` 就绪后以 `webServer.getOrigin()` 动态回填，以适配 OS 随机端口。
   - `cli-support.ts` 生成的 `workmate` 包装脚本自动注入 `ELECTRON_RUN_AS_NODE=1` 并支持 Windows `.cmd`。

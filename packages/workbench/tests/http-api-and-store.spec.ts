@@ -965,22 +965,14 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       ).status,
     ).toBe(200)
 
-    // 2. Pure operator token is blocked fail-closed from business and owner-only endpoints
+    // 2. Pure operator token is blocked fail-closed from strictly owner-only and business CLI endpoints
     const operatorBlockedCases: Array<{ method: string; url: string; body?: unknown }> = [
       { method: 'GET', url: '/api/workmate/fs/dirs' },
       { method: 'POST', url: '/api/workmate/fs/dirs', body: { parentPath: validDir, name: 'x' } },
-      { method: 'GET', url: '/api/workmate/auth/status' },
-      { method: 'POST', url: '/api/workmate/bots', body: { name: 'X', larkAppId: 'cli_x', larkAppSecret: 's', defaultWorkingDir: validDir } },
-      { method: 'POST', url: '/api/workmate/bots/auto-create', body: {} },
-      { method: 'POST', url: '/api/workmate/bots/import-existing', body: {} },
-      { method: 'PUT', url: '/api/workmate/bots/bot-sec', body: { name: 'Hacked' } },
-      { method: 'DELETE', url: '/api/workmate/bots/bot-sec' },
-      { method: 'POST', url: '/api/workmate/bots/bot-sec/dream', body: {} },
-      { method: 'DELETE', url: '/api/workmate/triage-sessions' },
-      { method: 'DELETE', url: '/api/workmate/triage-sessions/sess-1' },
       { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
-      { method: 'POST', url: '/api/workmate/console-login/issue', body: {} },
-      { method: 'DELETE', url: `/api/workmate/memory/${encodeURIComponent(mem.entry.id)}?hard=1` },
+      { method: 'POST', url: '/api/workmate/approvals/app-1/decide', body: { decision: 'allow_once' } },
+      { method: 'POST', url: '/api/workmate/questions/q-1/answer', body: { skip: true } },
+      { method: 'POST', url: '/api/workmate/desktop/open-ack', body: {} },
       { method: 'GET', url: '/api/workmate/bots' },
       { method: 'POST', url: '/api/workmate/agent/send', body: { text: 'blocked' } },
     ]
@@ -990,10 +982,27 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       expect(res.json.error).toBe('operator_scope_forbidden')
     }
 
-    // 3. Non-owner web principal (`viewer`) and CLI+operator dual headers are blocked on all owner-only endpoints
-    const ownerOnlyCases: Array<{ method: string; url: string; body?: unknown; expectedError?: string }> = [
+    // 3. Strictly owner-only endpoints block viewer AND CLI+operator dual headers
+    const strictOwnerOnlyCases: Array<{ method: string; url: string; body?: unknown; expectedError?: string }> = [
       { method: 'GET', url: '/api/workmate/fs/dirs' },
       { method: 'POST', url: '/api/workmate/fs/dirs', body: { parentPath: validDir, name: 'x' } },
+      { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
+      { method: 'POST', url: '/api/workmate/approvals/app-1/decide', body: { decision: 'allow_once' }, expectedError: '仅控制台 Owner 可在网页端直接审批高危操作' },
+      { method: 'POST', url: '/api/workmate/questions/q-1/answer', body: { skip: true }, expectedError: '仅控制台 Owner 可在网页端直接回复交互提问' },
+      { method: 'POST', url: '/api/workmate/desktop/open-ack', body: {}, expectedError: 'owner_session_required' },
+    ]
+    for (const c of strictOwnerOnlyCases) {
+      const viewerRes = await invokeHandler(handler, c)
+      expect(viewerRes.status, `viewer ${c.method} ${c.url}`).toBe(403)
+      expect(viewerRes.json.error).toBe(c.expectedError ?? 'owner_web_session_required')
+
+      const dualRes = await invokeHandler(handler, { ...c, headers: cliAndOpHeaders })
+      expect(dualRes.status, `cli+op ${c.method} ${c.url}`).toBe(403)
+      expect(dualRes.json.error).toBe(c.expectedError ?? 'owner_web_session_required')
+    }
+
+    // 4. Console-admin endpoints block viewer and unbound CLI bearer tokens fail-closed
+    const consoleAdminCases: Array<{ method: string; url: string; body?: unknown }> = [
       { method: 'GET', url: '/api/workmate/auth/status' },
       { method: 'POST', url: '/api/workmate/bots', body: { name: 'X', larkAppId: 'cli_x', larkAppSecret: 's', defaultWorkingDir: validDir } },
       { method: 'POST', url: '/api/workmate/bots/auto-create', body: {} },
@@ -1003,22 +1012,20 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       { method: 'POST', url: '/api/workmate/bots/bot-sec/dream', body: {} },
       { method: 'DELETE', url: '/api/workmate/triage-sessions' },
       { method: 'DELETE', url: '/api/workmate/triage-sessions/sess-1' },
-      { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
-      { method: 'POST', url: '/api/workmate/console-login/issue', body: {} },
       { method: 'POST', url: '/api/workmate/viewer/rotate-secret' },
       { method: 'GET', url: '/api/workmate/runtime-profiles' },
       { method: 'POST', url: '/api/workmate/diagnostics/split-brain/bot-sec/clear' },
-      { method: 'POST', url: '/api/workmate/desktop/open-ack', body: {}, expectedError: 'owner_session_required' },
       { method: 'DELETE', url: `/api/workmate/memory/${encodeURIComponent(mem.entry.id)}?hard=1` },
     ]
-    for (const c of ownerOnlyCases) {
+    const cliOnlyHeaders = { authorization: `Bearer ${manager.cliAuth.token}` }
+    for (const c of consoleAdminCases) {
       const viewerRes = await invokeHandler(handler, c)
       expect(viewerRes.status, `viewer ${c.method} ${c.url}`).toBe(403)
-      expect(viewerRes.json.error).toBe(c.expectedError ?? 'owner_web_session_required')
+      expect(viewerRes.json.error).toBe('owner_web_session_required')
 
-      const dualRes = await invokeHandler(handler, { ...c, headers: cliAndOpHeaders })
-      expect(dualRes.status, `cli+op ${c.method} ${c.url}`).toBe(403)
-      expect(dualRes.json.error).toBe(c.expectedError ?? 'owner_web_session_required')
+      const cliRes = await invokeHandler(handler, { ...c, headers: cliOnlyHeaders })
+      expect(cliRes.status, `cli ${c.method} ${c.url}`).toBe(403)
+      expect(cliRes.json.code).toBe('admin_cli_session_required')
     }
 
     // Memory entry must still exist intact after blocked hard-delete attempts
@@ -1580,7 +1587,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     for (const req of ownerOnlyMutations) {
       const res = await invokeHandler(handler, { ...req, headers: cliHeaders })
       expect(res.status, `${req.method} ${req.url}`).toBe(403)
-      expect(res.json.error, `${req.method} ${req.url}`).toBe('owner_web_session_required')
+      expect(res.json.code, `${req.method} ${req.url}`).toBe('admin_cli_session_required')
     }
 
     // State and side effects remain completely untouched

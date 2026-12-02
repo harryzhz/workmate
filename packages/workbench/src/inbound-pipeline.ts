@@ -1292,6 +1292,7 @@ export class InboundPipeline {
           resolvedChatName,
           latestItem.senderName,
           originHuman,
+          batchItems.map((bi) => bi.msg),
         )
         this.registry.executingTurnBySession.set(acquired.sessionId, executingTurnCtx)
         const cotController = isEligibleForNativeCot(effectiveDecision)
