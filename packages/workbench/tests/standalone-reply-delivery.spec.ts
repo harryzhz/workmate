@@ -306,9 +306,9 @@ function createHostFixture() {
   return { makeCtx, turns, liveAgents }
 }
 
-describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)', () => {
-  it('delivers standalone replies as plain text (not cards) when group replyFormat is text even if bot uses cards and sendIntermediateMessages is false', async () => {
-    const dir = makeTempDir('wm-text-mode-')
+describe('Mid-turn standalone reply gating, CoT mirroring, and text vs card parity', () => {
+  it('suppresses mid-turn standalone wait messages when sendIntermediateMessages is false, mirrors them live into CoT, and delivers only the clean terminal reply', async () => {
+    const dir = makeTempDir('wm-no-midturn-spam-')
     const fixture = createHostFixture()
     const store = new LarkBridgeStore(dir)
     store.upsertBot({
@@ -321,6 +321,83 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
       agentPreset: 'agy',
       useInteractiveCard: true,
       sendIntermediateMessages: false,
+      cotEnabled: true,
+    })
+    store.upsertGroup({
+      botId: 'bot-demo',
+      chatId: 'oc_demo_group',
+      chatName: '默认关闭过程消息群',
+      enabled: true,
+      replyMode: 'new-topic',
+      replyFormat: 'text',
+    })
+
+    const { transport, sentReplies } = makeMockTransport()
+    const mgr = new LarkBridgeManager(
+      fixture.makeCtx(),
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+    mgr.connections.transports.set('bot-demo', { config: store.getBot('bot-demo')!, transport })
+
+    const p = mgr.inbound.handleInbound('bot-demo', transport, makeMsg())
+    await waitUntil(() => fixture.turns.length === 1)
+    const turn = fixture.turns[0]!
+
+    // Background bash #1 stays open while agent emits a reactive-wakeup waiting message
+    turn.emitToolCommentary('', 'call_build_1', 'bash')
+    turn.emitStandaloneReply('Waiting for build, typecheck, unit tests, and privacy check.')
+    // Background bash #2 also emits a waiting message
+    turn.emitToolResult('call_build_1', 'ok')
+    turn.emitToolCommentary('', 'call_e2e_2', 'bash')
+    turn.emitStandaloneReply('Isolated E2E verification is running; waiting for completion.')
+    await waitUntil(() => (transport.appendCotEvents as ReturnType<typeof vi.fn>).mock.calls.length > 0)
+
+    // ZERO mid-turn Feishu cards/messages may be sent while sendIntermediateMessages is false
+    expect(sentReplies).toHaveLength(0)
+
+    turn.emitToolResult('call_e2e_2', 'ok')
+    turn.complete('全部构建、单测与 E2E 验收通过，PR 已提交。')
+    await p
+
+    // Exactly ONE clean terminal reply (honoring group replyFormat='text'), never polluted by wait text
+    expect(sentReplies).toHaveLength(1)
+    expect(sentReplies[0]!.card).toBeUndefined()
+    expect(sentReplies[0]!.text).toBe('全部构建、单测与 E2E 验收通过，PR 已提交。')
+
+    // Both mid-turn waiting messages were mirrored into the native CoT bubble
+    const appendedCotPayload = JSON.stringify(
+      (transport.appendCotEvents as ReturnType<typeof vi.fn>).mock.calls,
+    )
+    expect(appendedCotPayload).toContain('Waiting for build, typecheck, unit tests, and privacy check.')
+    expect(appendedCotPayload).toContain('Isolated E2E verification is running; waiting for completion.')
+    expect(appendedCotPayload).not.toContain('全部构建、单测与 E2E 验收通过，PR 已提交。')
+
+    await mgr.stop()
+    store.close()
+  })
+
+  it('delivers standalone replies as plain text (not cards) when group replyFormat is text and sendIntermediateMessages is enabled', async () => {
+    const dir = makeTempDir('wm-text-mode-')
+    const fixture = createHostFixture()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'bot-demo',
+      name: 'DemoBot',
+      enabled: true,
+      larkAppId: 'cli_demo_1',
+      larkAppSecret: 'sec_demo',
+      defaultWorkingDir: dir,
+      agentPreset: 'agy',
+      useInteractiveCard: true,
+      sendIntermediateMessages: true,
       cotEnabled: false,
     })
     store.upsertGroup({
@@ -351,13 +428,15 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     await waitUntil(() => fixture.turns.length === 1)
     const turn = fixture.turns[0]!
 
-    // Tool-accompanied commentary must NOT be sent when sendIntermediateMessages is false
+    // Tool-accompanied commentary + standalone stage report while schedule stays open -> both sent as PLAIN TEXT
     turn.emitToolCommentary('先核对仓库与定时任务状态。', 'call_sched_1', 'schedule')
-    // Standalone stage report emitted while schedule is still open -> sent immediately as PLAIN TEXT
     turn.emitStandaloneReply('阶段 1 完整报告：已完成修复与全量门禁校验。')
-    await waitUntil(() => sentReplies.length === 1)
-    expect(sentReplies[0]!.card).toBeUndefined()
-    expect(sentReplies[0]!.text).toBe('阶段 1 完整报告：已完成修复与全量门禁校验。')
+    await waitUntil(() => sentReplies.length === 2)
+    expect(sentReplies.every((r) => r.card === undefined)).toBe(true)
+    expect(sentReplies.map((r) => r.text)).toEqual([
+      '先核对仓库与定时任务状态。',
+      '阶段 1 完整报告：已完成修复与全量门禁校验。',
+    ])
 
     // Schedule wakes up, cleanup tool runs, short final tail arrives -> also sent as PLAIN TEXT
     turn.emitToolResult('call_sched_1', 'completed')
@@ -366,10 +445,12 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     turn.complete('远端分支也已清理完毕。')
     await p
 
-    expect(sentReplies).toHaveLength(2)
+    expect(sentReplies).toHaveLength(4)
     expect(sentReplies.every((r) => r.card === undefined)).toBe(true)
     expect(sentReplies.map((r) => r.text)).toEqual([
+      '先核对仓库与定时任务状态。',
       '阶段 1 完整报告：已完成修复与全量门禁校验。',
+      '清理远端分支。',
       '远端分支也已清理完毕。',
     ])
 
@@ -425,12 +506,13 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     turn.emitStandaloneReply('主报告：所有验证均已通过。')
     // Background wakeup triggers a trailing cleanup tool, then ends silently with NO extra text
     turn.emitToolCommentary('', 'call_clean_1', 'bash')
-    await waitUntil(() => sentReplies.length === 1)
+    // With sendIntermediateMessages=false, nothing is pushed prematurely mid-turn
+    expect(sentReplies).toHaveLength(0)
     turn.emitToolResult('call_clean_1', 'ok')
     turn.complete()
     await p
 
-    // Exactly 1 card sent (no bogus "（已完成，无文本输出）" fallback!)
+    // Exactly 1 card sent at turn completion (prior substantive report preserved, no empty placeholder!)
     expect(sentReplies).toHaveLength(1)
     expect(sentReplies[0]!.text).toBeUndefined()
     expect(JSON.stringify(sentReplies[0]!.card)).toContain('主报告：所有验证均已通过。')
@@ -439,7 +521,7 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     store.close()
   })
 
-  it('recovers missed standalone replies completed during hot reload without duplicating already-sent ones and respects group text format override', async () => {
+  it('recovers missed mid-turn replies completed during hot reload without duplicating already-sent ones when sendIntermediateMessages is enabled and respects group text format override', async () => {
     const dir = makeTempDir('wm-hot-standalone-')
     const fixture = createHostFixture()
     const storeV1 = new LarkBridgeStore(dir)
@@ -452,7 +534,7 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
       defaultWorkingDir: dir,
       agentPreset: 'agy',
       useInteractiveCard: true,
-      sendIntermediateMessages: false,
+      sendIntermediateMessages: true,
       cotEnabled: false,
     })
     storeV1.upsertGroup({
@@ -486,12 +568,12 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     await waitUntil(() => fixture.turns.length === 1)
     const turn = fixture.turns[0]!
 
-    // Tool commentary (filtered) + Stage 1 standalone reply (sent before reload!)
-    turn.emitToolCommentary('工具旁白不应计数', 'call_sched', 'schedule')
+    // Tool commentary + Stage 1 standalone reply (both sent before reload!)
+    turn.emitToolCommentary('开始调度阶段 1', 'call_sched', 'schedule')
     turn.emitStandaloneReply('阶段 1 汇报（热更前已发）')
-    await waitUntil(() => tV1.sentReplies.length === 1)
-    expect(tV1.sentReplies[0]!.card).toBeUndefined()
-    expect(tV1.sentReplies[0]!.text).toBe('阶段 1 汇报（热更前已发）')
+    await waitUntil(() => tV1.sentReplies.length === 2)
+    expect(tV1.sentReplies.every((r) => r.card === undefined)).toBe(true)
+    expect(tV1.sentReplies.map((r) => r.text)).toEqual(['开始调度阶段 1', '阶段 1 汇报（热更前已发）'])
 
     // Trigger lossless hot-reload swap while the turn is still running
     markBridgeHotReloadSwap(dir)
@@ -539,6 +621,99 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     storeV2.close()
   })
 
+  it('does not retroactively spam mid-turn wait messages during hot-reload recovery when sendIntermediateMessages is false', async () => {
+    const dir = makeTempDir('wm-hot-no-spam-')
+    const fixture = createHostFixture()
+    const storeV1 = new LarkBridgeStore(dir)
+    storeV1.upsertBot({
+      id: 'bot-demo',
+      name: 'DemoBot',
+      enabled: true,
+      larkAppId: 'cli_demo_1',
+      larkAppSecret: 'sec_demo',
+      defaultWorkingDir: dir,
+      agentPreset: 'agy',
+      useInteractiveCard: true,
+      sendIntermediateMessages: false,
+      cotEnabled: false,
+    })
+    storeV1.upsertGroup({
+      botId: 'bot-demo',
+      chatId: 'oc_demo_group',
+      chatName: '热更免打扰群',
+      enabled: true,
+      replyMode: 'new-topic',
+      replyFormat: 'text',
+    })
+
+    const tV1 = makeMockTransport()
+    const mgrV1 = new LarkBridgeManager(
+      fixture.makeCtx(),
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3980',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV1,
+    )
+    mgrV1.connections.transports.set('bot-demo', {
+      config: storeV1.getBot('bot-demo')!,
+      transport: tV1.transport,
+    })
+
+    const p1 = mgrV1.inbound.handleInbound('bot-demo', tV1.transport, makeMsg())
+    await waitUntil(() => fixture.turns.length === 1)
+    const turn = fixture.turns[0]!
+
+    turn.emitToolCommentary('', 'call_build_hot', 'bash')
+    turn.emitStandaloneReply('Waiting for build in worktree...')
+    expect(tV1.sentReplies).toHaveLength(0)
+
+    markBridgeHotReloadSwap(dir)
+    await mgrV1.stop()
+    await p1.catch(() => {})
+    storeV1.close()
+
+    // While reloading, another waiting note fires and then the turn finishes with the final answer
+    turn.emitToolResult('call_build_hot', 'ok')
+    turn.emitToolCommentary('', 'call_e2e_hot', 'bash')
+    turn.emitStandaloneReply('Waiting for isolated E2E...')
+    turn.emitToolResult('call_e2e_hot', 'ok')
+    turn.complete('热更期间后台任务全部完成。')
+
+    const storeV2 = new LarkBridgeStore(dir)
+    const tV2 = makeMockTransport()
+    const mgrV2 = new LarkBridgeManager(
+      fixture.makeCtx(),
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3980',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV2,
+    )
+    mgrV2.connections.transports.set('bot-demo', {
+      config: storeV2.getBot('bot-demo')!,
+      transport: tV2.transport,
+    })
+
+    await mgrV2.inbound.recoverStalePendingTurns()
+    await mgrV2.inbound.waitForRecoveries()
+
+    expect(tV2.sentReplies).toHaveLength(1)
+    expect(tV2.sentReplies[0]!.card).toBeUndefined()
+    expect(tV2.sentReplies[0]!.text).toBe('热更期间后台任务全部完成。')
+
+    await mgrV2.stop()
+    storeV2.close()
+  })
+
   it('respects bot plain-text config in P2P chats and group card override during recovery', async () => {
     const dir = makeTempDir('wm-p2p-text-group-card-')
     const fixture = createHostFixture()
@@ -553,7 +728,7 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
       groupAccessMode: 'all_joined',
       agentPreset: 'agy',
       useInteractiveCard: false,
-      sendIntermediateMessages: false,
+      sendIntermediateMessages: true,
       cotEnabled: false,
     })
 
@@ -586,7 +761,7 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     await waitUntil(() => fixture.turns.length === 1)
     const turn = fixture.turns[0]!
 
-    turn.emitToolCommentary('开始调度定时检查。', 'call_p2p_sched', 'schedule')
+    turn.emitToolCommentary('', 'call_p2p_sched', 'schedule')
     turn.emitStandaloneReply('私聊阶段 1 汇报')
     await waitUntil(() => sentReplies.length === 1)
     turn.emitToolResult('call_p2p_sched', 'completed')
@@ -615,7 +790,7 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
       groupAccessMode: 'all_joined',
       agentPreset: 'agy',
       useInteractiveCard: false,
-      sendIntermediateMessages: false,
+      sendIntermediateMessages: true,
       cotEnabled: false,
     })
 
@@ -648,7 +823,7 @@ describe('Standalone multi-stage reply delivery (Scheme A, text vs card parity)'
     await waitUntil(() => fixture.turns.length === 1)
     const turn = fixture.turns[0]!
 
-    turn.emitToolCommentary('启动后台任务', 'call_bg_retry', 'schedule')
+    turn.emitToolCommentary('', 'call_bg_retry', 'schedule')
     turn.emitStandaloneReply('这是重要阶段汇报，绝不能因单次超时蒸发')
     await waitUntil(() => (transport.sendReply as ReturnType<typeof vi.fn>).mock.calls.length === 1)
     turn.emitToolResult('call_bg_retry', 'completed')

@@ -956,30 +956,32 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
     expect(tracker.result()).toBe('### 阶段 2 汇报\n全部完成。')
   })
 
-  it('preserves multiple standalone non-tool replies in result() for single-string callers without onStandaloneReply', () => {
-    const tracker = new TurnFinalReplyTracker()
+  it('supersedes mid-turn standalone wait text with the terminal reply (mirroring to CoT) while preserving the last standalone reply if trailing cleanup emits no new text', () => {
+    const cotMirrored: string[] = []
+    const tracker = new TurnFinalReplyTracker({
+      onMidTurnStandalone: (text) => cotMirrored.push(text),
+    })
 
-    tracker.onEvent({
-      type: 'assistant/message',
-      data: {
-        turn: 1,
-        step: 1,
-        message: {
-          content: [
-            { type: 'text', text: '先读日志。' },
-            { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
-          ],
-        },
-      },
-    } as unknown as SessionEvent)
+    // Background command stays open while model emits a waiting note
     tracker.onEvent({
       type: 'tool/call',
       data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{}' },
     } as unknown as SessionEvent)
     tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'Waiting for build and unit tests.' }] },
+      },
+    } as unknown as SessionEvent)
+    expect(cotMirrored).toEqual(['Waiting for build and unit tests.'])
+    tracker.onEvent({
       type: 'tool/result',
       data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } },
     } as unknown as SessionEvent)
+
+    // Substantive standalone reply emitted, followed by trailing silent cleanup tool
     tracker.onEvent({
       type: 'assistant/message',
       data: {
@@ -996,16 +998,57 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
       type: 'tool/result',
       data: { turn: 1, step: 3, message: { toolCallId: 'c2', content: [{ type: 'text', text: 'ok' }] } },
     } as unknown as SessionEvent)
+
+    // Trailing cleanup emitted no new text -> substantive report is preserved, wait text is NOT prepended
+    expect(tracker.result()).toBe('主报告内容。')
+    expect(cotMirrored).toEqual(['Waiting for build and unit tests.'])
+
+    // If a newer standalone reply arrives later, it supersedes cleanly and mirrors the prior one to CoT
     tracker.onEvent({
       type: 'assistant/message',
       data: {
         turn: 1,
         step: 4,
-        message: { content: [{ type: 'text', text: '收尾补充。' }] },
+        message: { content: [{ type: 'text', text: '最终完整结论。' }] },
+      },
+    } as unknown as SessionEvent)
+    expect(tracker.result()).toBe('最终完整结论。')
+    expect(cotMirrored).toEqual(['Waiting for build and unit tests.', '主报告内容。'])
+  })
+
+  it('does not leak earlier mid-turn standalone wait text when the turn terminates with a silent sentinel', () => {
+    const cotMirrored: string[] = []
+    const tracker = new TurnFinalReplyTracker({
+      onMidTurnStandalone: (text) => cotMirrored.push(text),
+    })
+
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{}' },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'Waiting for background command...' }] },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: '<no_reply/>' }] },
       },
     } as unknown as SessionEvent)
 
-    expect(tracker.result()).toBe('主报告内容。\n\n收尾补充。')
+    expect(tracker.result()).toBe('<no_reply/>')
+    expect(cotMirrored).toEqual(['Waiting for background command...'])
   })
 
   it('never leaks silent sentinels via onStandaloneReply and aligns skipFirstIntermediates with enabled handlers only', async () => {

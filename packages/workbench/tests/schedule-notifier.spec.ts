@@ -694,6 +694,126 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
     expect(sendScheduleMessage).not.toHaveBeenCalled()
     expect(archiveSession).toHaveBeenCalledWith('sess-zwsp')
     expect(archiveSession).toHaveBeenCalledWith('sess-sentinel')
+
+    // 4. When sendIntermediateMessages is false, mid-turn standalone waiting text during an open
+    // background tool must NOT spam Feishu, while still falling back if trailing cleanup has no text
+    // and staying silent if the turn terminates with <no_reply/>.
+    store.upsertScheduleBinding({
+      scheduleId: entry.id,
+      enabled: true,
+      targets: [{ botId: 'dsh-bot', chatId: 'oc_team' }],
+      deliveryMode: 'thread',
+      notifyOn: 'non_empty',
+      sendIntermediateMessages: false,
+    })
+
+    // 4a. Background wait note followed by final report -> ONLY 1 clean final report
+    const sWaitFinal = { id: 'sess-wait-final', header: { cwd: '/repo' } } as unknown as Session
+    ;(entry as { lastDelivery?: unknown }).lastDelivery = {
+      scheduledAt: '2026-11-23T09:10:00.000Z',
+      deliveredAt: '2026-11-23T09:10:01.000Z',
+      messageId: 'm-wait-final',
+      targetSessionId: 'sess-wait-final',
+    }
+    emit('session/event', sWaitFinal, { type: 'turn/start', data: { turn: 1 } })
+    emit('session/event', sWaitFinal, {
+      type: 'user/message',
+      data: { id: 'm-wait-final', source: { kind: 'schedule' } },
+    })
+    emit('session/event', sWaitFinal, {
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'bg_1', name: 'bash', arguments: '{}' },
+    })
+    emit('session/event', sWaitFinal, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Waiting for checks...' }] } },
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    expect(sendScheduleMessage).not.toHaveBeenCalled()
+    emit('session/event', sWaitFinal, {
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'bg_1', content: [{ type: 'text', text: 'ok' }] } },
+    })
+    emit('session/event', sWaitFinal, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 2, message: { content: [{ type: 'text', text: '巡检最终结论：正常' }] } },
+    })
+    emit('session/event', sWaitFinal, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await vi.waitFor(() => {
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(1)
+    })
+    expect(sendScheduleMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ markdown: '巡检最终结论：正常' }),
+    )
+
+    // 4b. Substantive report followed by silent trailing cleanup tool -> report still delivered
+    sendScheduleMessage.mockClear()
+    const sCleanup = { id: 'sess-wait-cleanup', header: { cwd: '/repo' } } as unknown as Session
+    ;(entry as { lastDelivery?: unknown }).lastDelivery = {
+      scheduledAt: '2026-11-23T09:20:00.000Z',
+      deliveredAt: '2026-11-23T09:20:01.000Z',
+      messageId: 'm-wait-cleanup',
+      targetSessionId: 'sess-wait-cleanup',
+    }
+    emit('session/event', sCleanup, { type: 'turn/start', data: { turn: 1 } })
+    emit('session/event', sCleanup, {
+      type: 'user/message',
+      data: { id: 'm-wait-cleanup', source: { kind: 'schedule' } },
+    })
+    emit('session/event', sCleanup, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '巡检主报告：发现 1 项待处理' }] } },
+    })
+    emit('session/event', sCleanup, {
+      type: 'tool/call',
+      data: { turn: 1, step: 2, callId: 'clean_1', name: 'bash', arguments: '{}' },
+    })
+    emit('session/event', sCleanup, {
+      type: 'tool/result',
+      data: { turn: 1, step: 2, message: { toolCallId: 'clean_1', content: [{ type: 'text', text: 'ok' }] } },
+    })
+    emit('session/event', sCleanup, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await vi.waitFor(() => {
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(1)
+    })
+    expect(sendScheduleMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ markdown: '巡检主报告：发现 1 项待处理' }),
+    )
+
+    // 4c. Background wait note followed by <no_reply/> -> silently skipped without leaking wait text
+    sendScheduleMessage.mockClear()
+    const sWaitSilent = { id: 'sess-wait-silent', header: { cwd: '/repo' } } as unknown as Session
+    ;(entry as { lastDelivery?: unknown }).lastDelivery = {
+      scheduledAt: '2026-11-23T09:30:00.000Z',
+      deliveredAt: '2026-11-23T09:30:01.000Z',
+      messageId: 'm-wait-silent',
+      targetSessionId: 'sess-wait-silent',
+    }
+    emit('session/event', sWaitSilent, { type: 'turn/start', data: { turn: 1 } })
+    emit('session/event', sWaitSilent, {
+      type: 'user/message',
+      data: { id: 'm-wait-silent', source: { kind: 'schedule' } },
+    })
+    emit('session/event', sWaitSilent, {
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'bg_s', name: 'bash', arguments: '{}' },
+    })
+    emit('session/event', sWaitSilent, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Waiting for patrol check...' }] } },
+    })
+    emit('session/event', sWaitSilent, {
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'bg_s', content: [{ type: 'text', text: 'ok' }] } },
+    })
+    emit('session/event', sWaitSilent, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 2, message: { content: [{ type: 'text', text: '<no_reply/>' }] } },
+    })
+    emit('session/event', sWaitSilent, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(sendScheduleMessage).not.toHaveBeenCalled()
+
     notifier.stop()
   })
 

@@ -19,6 +19,7 @@ import {
   expandWorkingDir,
   inspectWorkday,
   isNonWorkday,
+  isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveAgentRuntime,
   resolveEffectiveWorkingDir,
@@ -185,6 +186,7 @@ interface ActiveScheduleTurn {
   readonly replyTracker: TurnFinalReplyTracker
   readonly startedMs: number
   sentMidTurnCount: number
+  fallbackStandaloneText?: string
 }
 
 const WEEKDAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
@@ -1282,9 +1284,16 @@ export class ScheduleNotifier {
     const entry = await this.findMatchingSchedule(turn.messageId, session.id)
     if (!entry) return
     const explicit = this.host.store.getScheduleBinding(entry.id)
-    if (kind === 'intermediate') {
-      if (!explicit?.enabled || !explicit.sendIntermediateMessages) return
-    } else if (explicit && !explicit.enabled) {
+    if (explicit && !explicit.enabled) return
+    if (!explicit?.sendIntermediateMessages) {
+      if (kind === 'standalone') {
+        const cleanFallback = normalizeReplyText(stepText, {
+          allowSilentSentinel: true,
+        })
+        if (cleanFallback) {
+          turn.fallbackStandaloneText = cleanFallback
+        }
+      }
       return
     }
     if (explicit?.notifyOn === 'error_only') return
@@ -1371,9 +1380,15 @@ export class ScheduleNotifier {
     await this.attachScheduledSessionWorkspace(session, primaryTarget, inferredOrigin)
     this.maybeTitleScheduleSession(session, entry.title)
 
-    const replyText = normalizeReplyText(turn.replyTracker.result(), {
+    const rawTerminal = turn.replyTracker.result()
+    const terminalText = normalizeReplyText(rawTerminal, {
       allowSilentSentinel: true,
     })
+    const replyText =
+      terminalText ||
+      (turn.sentMidTurnCount === 0 && !isSilentReplySentinel(rawTerminal)
+        ? (turn.fallbackStandaloneText ?? '')
+        : '')
     const isError = Boolean(errorMessage)
     const latencyMs = Date.now() - turn.startedMs
 
