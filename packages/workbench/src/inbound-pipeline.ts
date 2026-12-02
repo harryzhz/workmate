@@ -1365,22 +1365,26 @@ export class InboundPipeline {
                 )
               }
             },
-            ...(effectiveDecision.sendIntermediateMessages
-              ? {
-                  onIntermediate: this.delivery.createIntermediateDeliveryHandler({
-                    bot,
-                    transport,
-                    latestItem,
-                    decision: effectiveDecision,
-                    session: acquired.agent.session,
-                    executingTurnCtx,
-                    isSuppressed: () => isSilenced() || isBatchCancelled(),
-                    onRoutePromoted: (nextRouteKey) => {
-                      trackedRouteKey = nextRouteKey
-                    },
-                  }),
-                }
-              : {}),
+            ...(() => {
+              const midTurnHandler = this.delivery.createIntermediateDeliveryHandler({
+                bot,
+                transport,
+                latestItem,
+                decision: effectiveDecision,
+                session: acquired.agent.session,
+                executingTurnCtx,
+                isSuppressed: () => isSilenced() || isBatchCancelled(),
+                onRoutePromoted: (nextRouteKey) => {
+                  trackedRouteKey = nextRouteKey
+                },
+              })
+              return {
+                onStandaloneReply: midTurnHandler,
+                ...(effectiveDecision.sendIntermediateMessages
+                  ? { onIntermediate: midTurnHandler }
+                  : {}),
+              }
+            })(),
           })
           execMs = Math.max(0, Date.now() - execStartedMs)
         } finally {

@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
-import { hasVisibleText, trimInvisibleText } from '@workmate/channel-lark'
+import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import { TurnSilenceTracker, isSilenceCliToolCallEvent } from './turn-silence.js'
 
@@ -228,39 +228,72 @@ function subscribeAssistantStreamForCot(
   )
 }
 
+export type TurnDispatchedReplyKind = 'intermediate' | 'standalone'
+
 export interface TurnReplyTrackerOptions {
   /**
    * Invoked immediately whenever an intermediate progress/commentary message is
-   * committed (e.g. alongside a tool call or superseded by a later step). Calls
-   * are serialized in arrival order and `flush()` settles before the final reply.
+   * committed (e.g. alongside a tool call or earlier block inside the same message).
+   * Controlled by `sendIntermediateMessages`.
    */
   readonly onIntermediate?: (text: string) => void | Promise<void>
   /**
-   * Suppress the first N committed intermediate messages (used when replaying an
+   * Invoked immediately whenever a standalone non-tool assistant reply is committed
+   * mid-turn (while background tools such as `schedule`/subagents remain open, or
+   * before a subsequent continuation/wakeup step). Calls are serialized in arrival
+   * order with `onIntermediate` and `flush()` settles before the terminal reply.
+   */
+  readonly onStandaloneReply?: (text: string) => void | Promise<void>
+  /**
+   * Suppress the first N dispatch-eligible mid-turn messages (used when replaying an
    * append-only session log during seamless hot-reload reattach so already-delivered
-   * progress updates are never duplicated in Feishu).
+   * progress/stage updates are never duplicated in Feishu).
    */
   readonly skipFirstIntermediates?: number
 }
 
+function extractToolCallIdFromEvent(event: SessionEvent): string {
+  if (event.type === 'tool/call') {
+    const raw = (event.data as { callId?: unknown }).callId
+    return typeof raw === 'string' ? raw.trim() : ''
+  }
+  if (event.type === 'tool/result') {
+    const msg = (
+      event.data as {
+        message?: { toolCallId?: unknown; source?: { callId?: unknown } }
+      }
+    ).message
+    const raw = msg?.toolCallId ?? msg?.source?.callId
+    return typeof raw === 'string' ? raw.trim() : ''
+  }
+  return ''
+}
+
 /**
- * Separates intermediate progress commentary from a turn's terminal response:
- * - When `onIntermediate` is omitted, intermediate messages are discarded and
- *   `result()` returns only the final response.
- * - When `onIntermediate` is provided, each intermediate message is dispatched
- *   immediately as soon as its step commits it, and `result()` still returns
- *   only the standalone final response (never concatenated).
+ * Separates tool-accompanied commentary from standalone non-tool replies and a
+ * turn's terminal response:
+ * - Tool-accompanied commentary (`hasToolCall === true` or leading in-message blocks)
+ *   is dispatched only when `onIntermediate` is supplied, and otherwise discarded.
+ * - Standalone non-tool replies emitted mid-turn (e.g. stage reports while async
+ *   tools remain open, or complete replies before a background-task wakeup) are
+ *   dispatched immediately via `onStandaloneReply` when supplied, or preserved into
+ *   `result()` for single-string callers so substantive answers are never silently lost.
  */
 export class TurnFinalReplyTracker {
   private pendingFinalText = ''
   private seenIntermediates = 0
   private sentCount = 0
+  private sentStandaloneCount = 0
   private queue: Promise<void> = Promise.resolve()
+  private readonly openToolCallIds = new Set<string>()
+  private readonly preservedStandaloneTexts: string[] = []
   private readonly onIntermediate?: (text: string) => void | Promise<void>
+  private readonly onStandaloneReply?: (text: string) => void | Promise<void>
   private readonly skipFirstIntermediates: number
 
   constructor(options: TurnReplyTrackerOptions = {}) {
     this.onIntermediate = options.onIntermediate
+    this.onStandaloneReply = options.onStandaloneReply
     this.skipFirstIntermediates = Math.max(0, Math.floor(options.skipFirstIntermediates ?? 0))
   }
 
@@ -268,31 +301,57 @@ export class TurnFinalReplyTracker {
     return this.sentCount
   }
 
+  get standaloneCount(): number {
+    return this.sentStandaloneCount
+  }
+
   get totalIntermediateCount(): number {
     return this.seenIntermediates
   }
 
-  private enqueueIntermediate(text: string): void {
+  private enqueueDispatched(kind: TurnDispatchedReplyKind, text: string): void {
     const trimmed = trimInvisibleText(text)
     if (!trimmed) return
+    if (kind === 'standalone' && isSilentReplySentinel(trimmed)) return
+
+    const cb = kind === 'standalone' ? this.onStandaloneReply : this.onIntermediate
+    if (!cb) {
+      if (kind === 'standalone') {
+        this.preservedStandaloneTexts.push(trimmed)
+      }
+      return
+    }
+
     this.seenIntermediates += 1
     if (this.seenIntermediates <= this.skipFirstIntermediates) return
-    if (!this.onIntermediate) return
     this.sentCount += 1
-    const cb = this.onIntermediate
+    if (kind === 'standalone') {
+      this.sentStandaloneCount += 1
+    }
     this.queue = this.queue
       .then(async () => {
         await cb(trimmed)
       })
       .catch(() => {
-        // Isolate intermediate delivery errors so the turn itself continues cleanly.
+        // Isolate mid-turn delivery errors so the turn itself continues cleanly.
       })
   }
 
   onEvent(event: SessionEvent): void {
+    if (event.type === 'tool/result') {
+      const callId = extractToolCallIdFromEvent(event)
+      if (callId) {
+        this.openToolCallIds.delete(callId)
+      }
+      return
+    }
     if (event.type === 'tool/call') {
+      const callId = extractToolCallIdFromEvent(event)
+      if (callId) {
+        this.openToolCallIds.add(callId)
+      }
       if (this.pendingFinalText) {
-        this.enqueueIntermediate(this.pendingFinalText)
+        this.enqueueDispatched('standalone', this.pendingFinalText)
         this.pendingFinalText = ''
       }
       return
@@ -315,23 +374,32 @@ export class TurnFinalReplyTracker {
       return
     }
 
-    // If an earlier non-tool assistant message existed in this turn, it is now superseded.
+    // If an earlier standalone non-tool assistant reply existed in this turn, flush/preserve
+    // it before the continuation step starts so substantive output is never dropped.
     if (this.pendingFinalText) {
-      this.enqueueIntermediate(this.pendingFinalText)
+      this.enqueueDispatched('standalone', this.pendingFinalText)
       this.pendingFinalText = ''
     }
 
     if (hasToolCall) {
       for (const part of nonEmptyTexts) {
-        this.enqueueIntermediate(part)
+        this.enqueueDispatched('intermediate', part)
       }
       return
     }
 
     for (let i = 0; i < nonEmptyTexts.length - 1; i += 1) {
-      this.enqueueIntermediate(nonEmptyTexts[i]!)
+      this.enqueueDispatched('intermediate', nonEmptyTexts[i]!)
     }
-    this.pendingFinalText = nonEmptyTexts[nonEmptyTexts.length - 1]!
+    const standaloneText = nonEmptyTexts[nonEmptyTexts.length - 1]!
+    if (this.openToolCallIds.size > 0 && !isSilentReplySentinel(standaloneText)) {
+      // A background tool (e.g. `schedule`, async command, subagent) is still open in this
+      // turn, so this standalone reply is a completed stage message rather than the final turn
+      // output; dispatch immediately instead of holding it until background tasks finish.
+      this.enqueueDispatched('standalone', standaloneText)
+      return
+    }
+    this.pendingFinalText = standaloneText
   }
 
   flush(): Promise<void> {
@@ -339,7 +407,13 @@ export class TurnFinalReplyTracker {
   }
 
   result(): string {
-    return this.pendingFinalText
+    if (this.preservedStandaloneTexts.length === 0) {
+      return this.pendingFinalText
+    }
+    if (this.pendingFinalText && !isSilentReplySentinel(this.pendingFinalText)) {
+      return [...this.preservedStandaloneTexts, this.pendingFinalText].join('\n\n')
+    }
+    return this.preservedStandaloneTexts.join('\n\n')
   }
 }
 
@@ -377,6 +451,7 @@ function releaseSessionTurn(sessionId: string, turn: number | undefined): void {
 
 export interface RunTurnOptions {
   readonly onIntermediate?: (text: string) => void | Promise<void>
+  readonly onStandaloneReply?: (text: string) => void | Promise<void>
   readonly onCotEvent?: (event: TurnCotInputEvent) => void
   readonly onActivity?: (timestampMs: number) => void
   readonly onUserMessageSubmitted?: (userMessageId: string) => void
@@ -465,9 +540,18 @@ export function runTurnAndCollectReply(
           return options.onIntermediate!(text)
         }
       : undefined
-    let tracker = new TurnFinalReplyTracker({
-      ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
-    })
+    const guardedOnStandaloneReply = options.onStandaloneReply
+      ? (text: string) => {
+          if (cancelError || options.cancelSignal?.aborted) return
+          return options.onStandaloneReply!(text)
+        }
+      : undefined
+    const createTracker = () =>
+      new TurnFinalReplyTracker({
+        ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
+        ...(guardedOnStandaloneReply ? { onStandaloneReply: guardedOnStandaloneReply } : {}),
+      })
+    let tracker = createTracker()
     let silenceTracker = new TurnSilenceTracker()
     let targetTurn: number | undefined
     let targetTurnConfirmed = false
@@ -619,9 +703,7 @@ export function runTurnAndCollectReply(
               targetTurn = undefined
               lastStepEndAtMs = undefined
               lastAssistantMessageAtMs = undefined
-              tracker = new TurnFinalReplyTracker({
-                ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
-              })
+              tracker = createTracker()
               silenceTracker = new TurnSilenceTracker()
               return
             }
@@ -662,6 +744,7 @@ export function runTurnAndCollectReply(
               if (observed.scheduleWokeUp) {
                 options.onSilenceInvalidated?.('schedule_wakeup')
               }
+              tracker.onEvent(event)
             }
             options.onActivity?.(Date.now())
             if (event.type === 'tool/result' && !cancelError && !options.cancelSignal?.aborted) {
@@ -833,12 +916,21 @@ export function reattachTurnAndCollectReply(
           return options.onIntermediate!(text)
         }
       : undefined
-    let tracker = new TurnFinalReplyTracker({
-      ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
-      ...(options.skipFirstIntermediates !== undefined
-        ? { skipFirstIntermediates: options.skipFirstIntermediates }
-        : {}),
-    })
+    const guardedOnStandaloneReply = options.onStandaloneReply
+      ? (text: string) => {
+          if (cancelError || options.cancelSignal?.aborted) return
+          return options.onStandaloneReply!(text)
+        }
+      : undefined
+    const createTracker = () =>
+      new TurnFinalReplyTracker({
+        ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
+        ...(guardedOnStandaloneReply ? { onStandaloneReply: guardedOnStandaloneReply } : {}),
+        ...(options.skipFirstIntermediates !== undefined
+          ? { skipFirstIntermediates: options.skipFirstIntermediates }
+          : {}),
+      })
+    let tracker = createTracker()
 
     let targetTurn: number | undefined
     let targetTurnConfirmed = false
@@ -1018,12 +1110,7 @@ export function reattachTurnAndCollectReply(
         // Belongs to another turn; release and continue waiting.
         releaseSessionTurn(sessionId, targetTurn)
         targetTurn = undefined
-        tracker = new TurnFinalReplyTracker({
-          ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
-          ...(options.skipFirstIntermediates !== undefined
-            ? { skipFirstIntermediates: options.skipFirstIntermediates }
-            : {}),
-        })
+        tracker = createTracker()
         silenceTracker = new TurnSilenceTracker()
         return
       }
@@ -1068,6 +1155,7 @@ export function reattachTurnAndCollectReply(
           } else if (observed.scheduleWokeUp) {
             options.onSilenceInvalidated?.('schedule_wakeup')
           }
+          tracker.onEvent(event)
         }
         if (!fromSnapshot) {
           options.onActivity?.(Date.now())

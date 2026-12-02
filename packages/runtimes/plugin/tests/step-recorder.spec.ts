@@ -505,4 +505,235 @@ describe('ExternalStepRecorder', () => {
     expect(trailing.data.usage).toEqual({ inputTokens: 50_000, outputTokens: 0, totalTokens: 50_000 })
     expect((trailing.data.message as { content: unknown[] }).content).toEqual([])
   })
+
+  it('commits a completed standalone text reply before a wakeup reasoning+tool step instead of gluing them', () => {
+    const { session, events } = createFakeSession()
+    let attemptSeq = 0
+    let rev = 0
+
+    const recorder = new ExternalStepRecorder({
+      agentId: 'a_wakeup_split',
+      session,
+      emitter: { emitStream: () => {} },
+      turn: 1,
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+      nextAttemptId: () => brandString<LlmAttemptId>(`att_${++attemptSeq}`),
+      nextFrameRevision: () => ++rev,
+      postUsageSettleMs: 0,
+      postUsageIdleSettleMs: 0,
+    })
+
+    recorder.startInitialStep()
+    recorder.handleEvent({ type: 'reasoning-delta', text: 'First pass complete' })
+    recorder.handleEvent({ type: 'text-delta', text: '完整修复报告：已完成并合入主干。' })
+    // Background task wakes up the same ACP turn with new reasoning + cleanup tool call
+    recorder.handleEvent({ type: 'reasoning-delta', text: 'Remote branch deletion timed out; clean up now' })
+    recorder.handleEvent({
+      type: 'tool-start',
+      callId: 'tc_cleanup',
+      name: 'bash',
+      arguments: '{"command":"git push origin --delete feat/demo"}',
+    })
+    recorder.handleEvent({
+      type: 'tool-complete',
+      callId: 'tc_cleanup',
+      name: 'bash',
+      output: 'deleted',
+      isError: false,
+    })
+    recorder.handleEvent({ type: 'text-delta', text: '远端分支也已清理完毕。' })
+    recorder.finish(false)
+
+    const assistantMsgs = events.filter((e) => e.type === 'assistant/message')
+    expect(assistantMsgs).toHaveLength(3)
+
+    const msg1Blocks = (assistantMsgs[0]!.data.message as { content: Array<{ type: string; text?: string }> }).content
+    expect(msg1Blocks).toEqual([
+      { type: 'reasoning', text: 'First pass complete' },
+      { type: 'text', text: '完整修复报告：已完成并合入主干。' },
+    ])
+
+    const msg2Blocks = (assistantMsgs[1]!.data.message as { content: Array<{ type: string; text?: string; name?: string }> }).content
+    expect(msg2Blocks.map((b) => b.type)).toEqual(['reasoning', 'tool-call'])
+
+    const msg3Blocks = (assistantMsgs[2]!.data.message as { content: Array<{ type: string; text?: string }> }).content
+    expect(msg3Blocks).toEqual([{ type: 'text', text: '远端分支也已清理完毕。' }])
+  })
+
+  it('flushes standalone stage reports after context-usage settle while background tools stay open, without splitting same-step text+tool calls', async () => {
+    const { session, events } = createFakeSession()
+    let attemptSeq = 0
+    let rev = 0
+
+    const recorder = new ExternalStepRecorder({
+      agentId: 'a_schedule_stage',
+      session,
+      emitter: { emitStream: () => {} },
+      turn: 1,
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+      nextAttemptId: () => brandString<LlmAttemptId>(`att_${++attemptSeq}`),
+      nextFrameRevision: () => ++rev,
+      postUsageSettleMs: 25,
+      postUsageIdleSettleMs: 80,
+    })
+
+    recorder.startInitialStep()
+    // Step 1: same-step commentary text + usage_update + immediate tool-start (must stay glued!)
+    recorder.handleEvent({ type: 'text-delta', text: '先启动定时等待。' })
+    recorder.handleEvent({ type: 'context-usage', used: 1000, size: 100000 })
+    recorder.handleEvent({
+      type: 'tool-start',
+      callId: 'tc_sched',
+      name: 'schedule',
+      arguments: '{"DurationSeconds":120,"Prompt":"check"}',
+    })
+
+    // Step 2: standalone stage report emitted while schedule remains open in openTools
+    recorder.handleEvent({ type: 'text-delta', text: '### 阶段 1 汇报\n首批变更已下发。' })
+    recorder.handleEvent({ type: 'context-usage', used: 1200, size: 100000 })
+
+    // Wait for postUsageSettleMs to fire while schedule is still open
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    // Standalone report MUST already be committed as a non-tool assistant/message!
+    const midAssistantMsgs = events.filter((e) => e.type === 'assistant/message')
+    expect(midAssistantMsgs).toHaveLength(2)
+    expect(
+      (midAssistantMsgs[0]!.data.message as { content: Array<{ type: string }> }).content.map(
+        (b) => b.type,
+      ),
+    ).toEqual(['text', 'tool-call'])
+    expect(
+      (midAssistantMsgs[1]!.data.message as { content: Array<{ type: string; text?: string }> })
+        .content,
+    ).toEqual([{ type: 'text', text: '### 阶段 1 汇报\n首批变更已下发。' }])
+
+    // Schedule later completes and final report finishes normally
+    recorder.handleEvent({
+      type: 'tool-complete',
+      callId: 'tc_sched',
+      name: 'schedule',
+      output: 'completed',
+      isError: false,
+    })
+    recorder.handleEvent({ type: 'text-delta', text: '### 阶段 2 汇报\n全部完成。' })
+    recorder.handleEvent({ type: 'context-usage', used: 1500, size: 100000 })
+    recorder.finish(false)
+
+    const allAssistantMsgs = events.filter((e) => e.type === 'assistant/message')
+    expect(allAssistantMsgs).toHaveLength(3)
+    expect(
+      (allAssistantMsgs[2]!.data.message as { content: Array<{ type: string; text?: string }> })
+        .content,
+    ).toEqual([{ type: 'text', text: '### 阶段 2 汇报\n全部完成。' }])
+  })
+
+  it('commits a usage-settled standalone reply cleanly before an arriving tool-complete closes the step', () => {
+    const { session, events } = createFakeSession()
+    let attemptSeq = 0
+    let rev = 0
+
+    const recorder = new ExternalStepRecorder({
+      agentId: 'a_usage_before_tool_complete',
+      session,
+      emitter: { emitStream: () => {} },
+      turn: 1,
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+      nextAttemptId: () => brandString<LlmAttemptId>(`att_${++attemptSeq}`),
+      nextFrameRevision: () => ++rev,
+      postUsageSettleMs: 500,
+      postUsageIdleSettleMs: 1000,
+    })
+
+    recorder.startInitialStep()
+    recorder.handleEvent({
+      type: 'tool-start',
+      callId: 'tc_sched_fast',
+      name: 'schedule',
+      arguments: '{"DurationSeconds":5}',
+    })
+    recorder.handleEvent({ type: 'text-delta', text: 'STAGE_1_DONE' })
+    recorder.handleEvent({ type: 'context-usage', used: 19379, size: 1048576 })
+    // Tool completes before 500ms timer fires
+    recorder.handleEvent({
+      type: 'tool-complete',
+      callId: 'tc_sched_fast',
+      name: 'schedule',
+      output: 'completed',
+      isError: false,
+    })
+    recorder.handleEvent({ type: 'text-delta', text: 'ALL_DONE' })
+    recorder.finish(false)
+
+    expect(events.map((e) => e.type)).toEqual([
+      'step/start',
+      'assistant/message',
+      'tool/call',
+      'assistant/message',
+      'tool/result',
+      'step/end',
+      'step/start',
+      'assistant/message',
+      'step/end',
+    ])
+    expect(
+      (events[3]!.data.message as { content: Array<{ type: string; text?: string }> }).content,
+    ).toEqual([{ type: 'text', text: 'STAGE_1_DONE' }])
+    expect(
+      (events[7]!.data.message as { content: Array<{ type: string; text?: string }> }).content,
+    ).toEqual([{ type: 'text', text: 'ALL_DONE' }])
+  })
+
+  it('keeps Codex commentary-phase text attached to subsequent reasoning and tool-call without splitting', () => {
+    const { session, events } = createFakeSession()
+    let attemptSeq = 0
+    let rev = 0
+
+    const recorder = new ExternalStepRecorder({
+      agentId: 'a_codex_commentary',
+      session,
+      emitter: { emitStream: () => {} },
+      turn: 1,
+      provider: 'codex-cli',
+      model: 'gpt-6.1-sol',
+      nextAttemptId: () => brandString<LlmAttemptId>(`att_${++attemptSeq}`),
+      nextFrameRevision: () => ++rev,
+    })
+
+    recorder.startInitialStep()
+    recorder.handleEvent({ type: 'message-start', itemId: 'msg_c1', phase: 'commentary' })
+    recorder.handleEvent({ type: 'text-delta', text: '先检查告警状态。' })
+    recorder.handleEvent({ type: 'reasoning-delta', text: 'checking metrics...' })
+    recorder.handleEvent({
+      type: 'tool-start',
+      callId: 'tc_check',
+      name: 'bash',
+      arguments: '{"cmd":"check"}',
+    })
+    recorder.handleEvent({
+      type: 'tool-complete',
+      callId: 'tc_check',
+      name: 'bash',
+      output: 'healthy',
+      isError: false,
+    })
+    recorder.handleEvent({ type: 'message-start', itemId: 'msg_f1', phase: 'final_answer' })
+    recorder.handleEvent({ type: 'text-delta', text: '服务健康。' })
+    recorder.finish(false)
+
+    const assistantMsgs = events.filter((e) => e.type === 'assistant/message')
+    expect(assistantMsgs).toHaveLength(2)
+    expect(
+      (assistantMsgs[0]!.data.message as { content: Array<{ type: string }> }).content.map(
+        (b) => b.type,
+      ),
+    ).toEqual(['text', 'reasoning', 'tool-call'])
+    expect(
+      (assistantMsgs[1]!.data.message as { content: Array<{ type: string; text?: string }> })
+        .content,
+    ).toEqual([{ type: 'text', text: '服务健康。' }])
+  })
 })

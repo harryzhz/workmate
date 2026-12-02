@@ -315,6 +315,15 @@ export class TurnRecoveryCoordinator {
     const { bot, transport, item, peerItems, survivingMembers, groupConfig, totalSentIntermediates } =
       input
     if (!item.sessionId) return false
+    const effectiveGroupConfig = item.inboundMsg?.chatType === 'group' ? groupConfig : undefined
+    const sendIntermediateEnabled = Boolean(
+      bot &&
+        (effectiveGroupConfig?.intermediateMessages === 'on'
+          ? true
+          : effectiveGroupConfig?.intermediateMessages === 'off'
+            ? false
+            : bot.sendIntermediateMessages),
+    )
     const inspection = await inspectPersistedTurnCompletion(
       this.host.ctx,
       item.sessionId,
@@ -323,6 +332,7 @@ export class TurnRecoveryCoordinator {
         ...(item.targetTurn !== undefined ? { targetTurn: item.targetTurn } : {}),
         ...(item.userMessageId ? { userMessageId: item.userMessageId } : {}),
         skipFirstIntermediates: totalSentIntermediates,
+        includeIntermediate: sendIntermediateEnabled,
       },
     )
     if (inspection.state !== 'completed') return false

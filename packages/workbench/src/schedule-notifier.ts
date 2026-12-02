@@ -184,6 +184,7 @@ interface ActiveScheduleTurn {
   readonly messageId: string
   readonly replyTracker: TurnFinalReplyTracker
   readonly startedMs: number
+  sentMidTurnCount: number
 }
 
 const WEEKDAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
@@ -1217,22 +1218,32 @@ export class ScheduleNotifier {
       const messageId = (event.data as { id?: string }).id
       const turn = this.currentTurnBySession.get(sid)
       if (source?.kind === 'schedule' && messageId && turn !== undefined) {
-        this.activeTurns.set(`${sid}:${turn}`, {
+        const activeTurn: ActiveScheduleTurn = {
           sessionId: sid,
           turn,
           messageId,
           replyTracker: new TurnFinalReplyTracker({
             onIntermediate: (stepText) =>
-              this.deliverIntermediateScheduledStep(session, messageId, stepText),
+              this.deliverIntermediateScheduledStep(session, activeTurn, stepText, 'intermediate'),
+            onStandaloneReply: (stepText) =>
+              this.deliverIntermediateScheduledStep(session, activeTurn, stepText, 'standalone'),
           }),
           startedMs: Date.now(),
-        })
+          sentMidTurnCount: 0,
+        }
+        this.activeTurns.set(`${sid}:${turn}`, activeTurn)
         void this.attachScheduledSessionEarly(session, messageId).catch(() => {})
       }
       return
     }
-    if (event.type === 'assistant/message' || event.type === 'tool/call') {
-      const active = this.activeTurns.get(`${sid}:${event.data.turn}`)
+    if (
+      event.type === 'assistant/message' ||
+      event.type === 'tool/call' ||
+      event.type === 'tool/result'
+    ) {
+      const turnNum = (event.data as { turn?: number }).turn
+      if (turnNum === undefined) return
+      const active = this.activeTurns.get(`${sid}:${turnNum}`)
       if (!active) return
       active.replyTracker.onEvent(event)
       return
@@ -1264,14 +1275,20 @@ export class ScheduleNotifier {
 
   private async deliverIntermediateScheduledStep(
     session: Session,
-    messageId: string,
+    turn: ActiveScheduleTurn,
     stepText: string,
+    kind: 'intermediate' | 'standalone',
   ): Promise<void> {
-    const entry = await this.findMatchingSchedule(messageId, session.id)
+    const entry = await this.findMatchingSchedule(turn.messageId, session.id)
     if (!entry) return
     const explicit = this.host.store.getScheduleBinding(entry.id)
-    if (!explicit?.enabled || !explicit.sendIntermediateMessages) return
-    if (explicit.skipNonWorkdays && isNonWorkday(new Date())) return
+    if (kind === 'intermediate') {
+      if (!explicit?.enabled || !explicit.sendIntermediateMessages) return
+    } else if (explicit && !explicit.enabled) {
+      return
+    }
+    if (explicit?.notifyOn === 'error_only') return
+    if (explicit?.skipNonWorkdays && isNonWorkday(new Date())) return
     const cleanStep = normalizeReplyText(stepText, {
       allowSilentSentinel: true,
     })
@@ -1279,14 +1296,15 @@ export class ScheduleNotifier {
 
     const inferredOrigin = await this.resolveInferredOrigin(entry)
     const targets: readonly LarkScheduleTarget[] =
-      explicit.targets.length > 0
+      explicit && explicit.targets.length > 0
         ? explicit.targets
         : inferredOrigin
           ? [{ botId: inferredOrigin.botId, chatId: inferredOrigin.chatId }]
           : []
     if (targets.length === 0) return
 
-    const deliveryMode: LarkScheduleDeliveryMode = explicit.deliveryMode
+    const deliveryMode: LarkScheduleDeliveryMode =
+      explicit?.deliveryMode ?? (entry.kind === 'after' || entry.kind === 'at' ? 'thread' : 'chat')
     for (const target of targets) {
       const replyToMessageId =
         deliveryMode === 'thread' &&
@@ -1306,6 +1324,7 @@ export class ScheduleNotifier {
           isIntermediate: true,
           sessionId: session.id,
         })
+        turn.sentMidTurnCount += 1
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         this.host.ctx.logger.warn(
@@ -1383,7 +1402,7 @@ export class ScheduleNotifier {
         }
       }
       if (notifyOn === 'error_only') return
-      if (replyText.length === 0 && turn.replyTracker.intermediateCount > 0) {
+      if (replyText.length === 0 && turn.sentMidTurnCount > 0) {
         return
       }
       if (notifyOn === 'non_empty' && replyText.length === 0) {

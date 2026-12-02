@@ -39,6 +39,13 @@ export interface InspectPersistedTurnOptions {
   readonly targetTurn?: number
   readonly userMessageId?: string
   readonly skipFirstIntermediates?: number
+  /**
+   * Whether tool-accompanied intermediate commentary should be included in
+   * `missedIntermediates` alongside standalone mid-turn replies. Defaults to `true`
+   * for backward compatibility; callers with `sendIntermediateMessages === false`
+   * pass `false` so skip counts match `pending_turns.intermediate_sent_count` 1-to-1.
+   */
+  readonly includeIntermediate?: boolean
 }
 
 function extractUserMessageText(event: SessionEvent): string {
@@ -161,13 +168,15 @@ export async function inspectPersistedTurnCompletion(
   }
 
   const missedIntermediates: string[] = []
+  const collectMissed = (text: string) => {
+    missedIntermediates.push(text)
+  }
   const tracker = new TurnFinalReplyTracker({
     ...(options.skipFirstIntermediates !== undefined
       ? { skipFirstIntermediates: options.skipFirstIntermediates }
       : {}),
-    onIntermediate: (text) => {
-      missedIntermediates.push(text)
-    },
+    ...(options.includeIntermediate !== false ? { onIntermediate: collectMissed } : {}),
+    onStandaloneReply: collectMissed,
   })
   const silenceTracker = new TurnSilenceTracker()
 
@@ -183,6 +192,7 @@ export async function inspectPersistedTurnCompletion(
       tracker.onEvent(ev)
     } else if (ev.type === 'tool/result' && (ev.data as { turn?: number }).turn === matchedTurn) {
       silenceTracker.observeToolResult(ev)
+      tracker.onEvent(ev)
     } else if (ev.type === 'turn/end' && ev.data.turn === matchedTurn) {
       if (ev.data.reason.kind === 'completed') {
         await tracker.flush()

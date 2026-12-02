@@ -598,9 +598,10 @@ export class TurnReplyDelivery {
           : []),
       ]
       const batchSuffix = replyTags.length > 0 ? `（${replyTags.join('；')}）` : ''
+      const midTurnLabel = effectiveDecision.sendIntermediateMessages ? '过程消息' : '阶段回复'
       const replySummary =
         intermediateSentCount > 0
-          ? `已发送 ${intermediateSentCount} 条过程消息${hasFinalText ? ` + 最终回复 ${normalizedReply.length} 字` : ''}`
+          ? `已发送 ${intermediateSentCount} 条${midTurnLabel}${hasFinalText ? ` + 最终回复 ${normalizedReply.length} 字` : ''}`
           : interceptedSilentSentinel
             ? `已拦截非静默轮次的 <no_reply/> 并回退兜底回复（${UNEXPECTED_SILENT_SENTINEL_FALLBACK.length} 字）`
             : `已回复 ${normalizedReply.length} 字`

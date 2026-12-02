@@ -474,6 +474,7 @@ export {
   resolveEffectiveAgentRuntime,
   resolveEffectiveAutoSteer,
   resolveEffectiveCardBot,
+  resolveEffectiveUseCard,
   resolveEffectiveCotConfig,
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
