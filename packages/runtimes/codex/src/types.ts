@@ -30,6 +30,16 @@ export interface CodexTurnInput {
   readonly sandbox?: CodexSandboxMode
 }
 
+export interface CodexSteerInput {
+  readonly text: string
+  readonly images?: readonly { readonly url?: string; readonly path?: string }[]
+}
+
+export interface CodexSteerResult {
+  readonly status: 'steered' | 'not-running' | 'unsupported'
+  readonly turnId?: string
+}
+
 export type CodexTurnEvent =
   | { readonly type: 'message-start'; readonly itemId?: string; readonly phase?: string }
   | { readonly type: 'text-delta'; readonly text: string; readonly phase?: string }

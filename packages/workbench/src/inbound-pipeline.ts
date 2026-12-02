@@ -32,6 +32,7 @@ import {
   cancelTurnsByUserRequest,
   createUserCancelAbortError,
 } from './inbound/turn-cancel.js'
+import { attemptMidTurnSteer } from './inbound/turn-steer.js'
 import {
   TurnStateRegistry,
   buildExecutingTurnContext,
@@ -1080,6 +1081,25 @@ export class InboundPipeline {
 
         if (activeTurn.settled || this.host.isDisposed()) {
           shouldDisposeEphemeral = acquired.disposeAfter
+          return
+        }
+
+        const steered = await attemptMidTurnSteer({
+          host: this.host,
+          registry: this.registry,
+          hydrator: this.hydrator,
+          bot,
+          transport,
+          msg,
+          decision: boundDecision,
+          acquired,
+          selfItem,
+          activeTurn,
+          ...(resolvedChatName ? { resolvedChatName } : {}),
+          isRecovery: Boolean(recovery),
+        })
+        if (steered) {
+          batchItems = []
           return
         }
 

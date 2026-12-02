@@ -9,6 +9,7 @@ import {
   type StreamChunk,
   type TokenUsage,
   type ToolCallId,
+  type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { MarkdownFileLinkNormalizer } from './markdown-file-links.js'
@@ -91,6 +92,7 @@ export class ExternalStepRecorder {
   private latestUsage?: TokenUsage
   private pendingUsage?: TokenUsage
   private readonly openTools = new Map<string, PendingTool>()
+  private readonly deferredSteeredMessages: UserMessage[] = []
 
   constructor(private readonly opts: StepRecorderOptions) {}
 
@@ -153,26 +155,66 @@ export class ExternalStepRecorder {
   }
 
   /**
+   * Records mid-turn steered user messages into the session log while strictly preserving
+   * DSH v4 step and tool-pairing invariants (never interleaving `user/message` between an
+   * assistant `tool-call` and its `tool/result`).
+   */
+  recordSteeredUserMessages(messages: readonly UserMessage[]): void {
+    if (messages.length === 0) return
+    if (this.openTools.size > 0) {
+      this.deferredSteeredMessages.push(...messages)
+      return
+    }
+    this.appendSteeredNow(messages)
+  }
+
+  /**
    * Finalize any pending assistant content, close any dangling tool lifecycles
    * (synthesizing error results if interrupted), and close the open step.
    */
   finish(interrupted: boolean, fallbackErrorMessage?: string): void {
-    if (!this.stepOpen) return
-
-    if (this.attempt) {
-      this.commitAttempt(interrupted ? 'abort' : 'stop', interrupted)
-    }
-
-    if (this.openTools.size > 0) {
-      const reason = fallbackErrorMessage ?? (interrupted ? 'Tool interrupted' : 'Tool did not return a result')
-      for (const tool of [...this.openTools.values()]) {
-        this.appendToolResult(tool.callId, reason, true)
+    if (this.stepOpen) {
+      if (this.attempt) {
+        this.commitAttempt(interrupted ? 'abort' : 'stop', interrupted)
       }
-      this.openTools.clear()
+
+      if (this.openTools.size > 0) {
+        const reason = fallbackErrorMessage ?? (interrupted ? 'Tool interrupted' : 'Tool did not return a result')
+        for (const tool of [...this.openTools.values()]) {
+          this.appendToolResult(tool.callId, reason, true)
+        }
+        this.openTools.clear()
+      }
+
+      this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
+      this.stepOpen = false
     }
 
-    this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
-    this.stepOpen = false
+    if (this.deferredSteeredMessages.length > 0) {
+      const deferred = this.deferredSteeredMessages.splice(0, this.deferredSteeredMessages.length)
+      this.startInitialStep()
+      for (const msg of deferred) {
+        this.opts.session.append('user/message', msg, { surfaceOp: 'append' })
+      }
+      this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
+      this.stepOpen = false
+    }
+  }
+
+  private appendSteeredNow(messages: readonly UserMessage[]): void {
+    if (this.attempt) {
+      this.commitAttempt('stop', false)
+      if (this.stepOpen) {
+        this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
+        this.stepOpen = false
+      }
+    }
+    if (!this.stepOpen) {
+      this.startInitialStep()
+    }
+    for (const msg of messages) {
+      this.opts.session.append('user/message', msg, { surfaceOp: 'append' })
+    }
   }
 
   private ensureOpenStep(): void {
@@ -323,6 +365,10 @@ export class ExternalStepRecorder {
     if (this.openTools.size === 0 && !this.attempt) {
       this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
       this.stepOpen = false
+      if (this.deferredSteeredMessages.length > 0) {
+        const deferred = this.deferredSteeredMessages.splice(0, this.deferredSteeredMessages.length)
+        this.appendSteeredNow(deferred)
+      }
     }
   }
 

@@ -215,6 +215,10 @@ export interface ExternalTurnRunResult {
   readonly errorMessage?: string
 }
 
+export interface ExternalSteerResult {
+  readonly status: 'steered' | 'not-running' | 'unsupported'
+}
+
 export interface ExternalTurnRequest {
   readonly messages: readonly UserMessage[]
   readonly model: string
@@ -231,5 +235,9 @@ export interface ExternalRuntimeDriver {
     onEvent: (event: ExternalTurnEvent) => void,
     signal: AbortSignal,
   ): Promise<ExternalTurnRunResult>
+  steerTurn?(
+    messages: readonly UserMessage[],
+    signal?: AbortSignal,
+  ): Promise<ExternalSteerResult>
   close(): Promise<void>
 }

@@ -474,6 +474,7 @@ export interface BotConfig {
   groupReplyMode: GroupReplyMode
   groupSessionMode: GroupSessionMode
   mentionTriggerMode: MentionTriggerMode
+  autoSteerRunningTurn?: boolean
   groupAccessMode: 'configured_only' | 'all_joined'
   autoEnableNewGroup?: boolean
   newGroupGreetingEnabled?: boolean
@@ -675,6 +676,7 @@ export interface GroupConfig {
   replyMode: Inheritable<GroupReplyMode>
   sessionMode: Inheritable<GroupSessionMode>
   mentionTriggerMode: Inheritable<MentionTriggerMode>
+  autoSteerRunningTurn?: Inheritable<'on' | 'off'>
   idleCloseMinutes?: number | null
   receivedReactionEmoji: string
   intermediateMessages: Inheritable<'on' | 'off'>

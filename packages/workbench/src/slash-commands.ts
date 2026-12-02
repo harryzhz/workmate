@@ -64,6 +64,7 @@ const P2P_HELP_TEXT = [
   '/console - 获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
+  '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
   '/cancel（或 /stop） - 中断执行中的任务',
   '/agent <运行时 ID> [启动配置 ID] - 切换数字伙伴默认运行时或启动配置',
   '/model [模型 ID] [思考强度] - 查看可用模型列表或切换当前会话模型',
@@ -77,6 +78,7 @@ const GROUP_HELP_TEXT = [
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
+  '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
   '/cancel（或 /stop） [伙伴名] - 中断当前任务，或在多智能体协作群精准停止指定单个伙伴',
   '（安全限制：运行时 /agent 配置仅允许在 WorkMate 控制台或私聊中修改）',
 ].join('\n')
@@ -104,6 +106,11 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
   switch (command.name) {
     case 'help':
       await reply(isGroupChat ? GROUP_HELP_TEXT : P2P_HELP_TEXT)
+      return
+    case 'steer':
+      await reply(
+        '用法：/steer <补充内容>（任务执行中可立即将补充信息发给当前轮次，不中断本轮；也可附带图片或引用消息后发 /steer）',
+      )
       return
     case 'new':
     case 'close': {

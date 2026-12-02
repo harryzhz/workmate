@@ -241,6 +241,7 @@ export function newBotConfig(
     groupReplyMode: 'reply',
     groupSessionMode: 'thread',
     mentionTriggerMode: 'mention_and_active_thread',
+    autoSteerRunningTurn: false,
     groupAccessMode: 'configured_only',
     autoEnableNewGroup: true,
     newGroupGreetingEnabled: true,
@@ -306,6 +307,7 @@ function toBotConfig(record: BotRecord): BotConfig {
     larkAppSecret: '',
     adminUsers: cloned.adminUsers ?? [],
     adminUserProfiles: cloned.adminUserProfiles ?? [],
+    autoSteerRunningTurn: cloned.autoSteerRunningTurn ?? false,
     cotEnabled: cloned.cotEnabled ?? false,
     cotToolResultEnabled: cloned.cotToolResultEnabled ?? true,
     sessionLinkGuestReadOnly: cloned.sessionLinkGuestReadOnly ?? true,
@@ -1505,6 +1507,16 @@ function BotConversationAndMessageSection({
       </SettingRow>
       <SettingRow title="会话策略">
         <SelectMenu value={draft.groupSessionMode} options={SESSION_MODES} onChange={(groupSessionMode) => patch({ groupSessionMode })} />
+      </SettingRow>
+      <SettingRow
+        title="运行中自动补充"
+        desc="开启后，私聊或活跃话题执行中发来的新消息直接注入当前轮次；关闭时排队等待本轮结束，随时可用 /steer 补充"
+      >
+        <Switch
+          label="运行中自动补充"
+          checked={Boolean(draft.autoSteerRunningTurn)}
+          onChange={(autoSteerRunningTurn) => patch({ autoSteerRunningTurn })}
+        />
       </SettingRow>
       <SettingRow title="空闲自动归档" desc="0 表示不自动归档">
         <NumberField value={draft.idleCloseMinutes} onChange={(idleCloseMinutes) => patch({ idleCloseMinutes })} suffix="分钟" />

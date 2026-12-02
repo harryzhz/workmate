@@ -20,6 +20,8 @@ import type {
   AcpRuntimeOptions,
   AcpSessionHandle,
   AcpStartOptions,
+  AcpSteerResult,
+  AcpSteeringMode,
   AcpTransportFactoryOptions,
   AcpTurnHandlers,
   AcpTurnResult,
@@ -145,6 +147,10 @@ export class AcpRuntimeClient {
     return Boolean(this.dispatcher.activeTransport && this.initResult && !this.closed)
   }
 
+  get steeringMode(): AcpSteeringMode {
+    return this.initResult?.agentCapabilities.steering ?? 'none'
+  }
+
   /** Number of currently open multiplexed sessions on this connection. */
   get activeSessionCount(): number {
     return this.sessions.size
@@ -250,6 +256,16 @@ export class AcpRuntimeClient {
       throw new Error('AcpRuntimeClient.runTurn called before startOrResume()')
     }
     return await this.runTurnForSession(this.defaultSessionId, prompt, handlers, signal)
+  }
+
+  async steerTurn(
+    prompt: readonly AcpPromptBlock[],
+    signal?: AbortSignal,
+  ): Promise<AcpSteerResult> {
+    if (!this.defaultSessionId) {
+      return { status: 'not-running' }
+    }
+    return await this.steerTurnForSession(this.defaultSessionId, prompt, signal)
   }
 
   async close(): Promise<void> {
@@ -397,10 +413,14 @@ export class AcpRuntimeClient {
       get catalog(): AcpCatalogSnapshot | undefined {
         return client.sessions.get(sessionId)?.catalogSnapshot ?? client.lastCatalogSnapshot
       },
+      get steeringMode(): AcpSteeringMode {
+        return client.steeringMode
+      },
       setModel: (modelId: string) => this.setModelForSession(sessionId, modelId),
       setThoughtLevel: (thoughtLevel: string) => this.setThoughtLevelForSession(sessionId, thoughtLevel),
       setMode: (modeId: string) => this.setModeForSession(sessionId, modeId),
       runTurn: (prompt, handlers, signal) => this.runTurnForSession(sessionId, prompt, handlers, signal),
+      steerTurn: (prompt, signal) => this.steerTurnForSession(sessionId, prompt, signal),
       close: async () => {
         if (handleClosed) return
         handleClosed = true
@@ -503,6 +523,21 @@ export class AcpRuntimeClient {
         }
       }
     })
+  }
+
+  private async steerTurnForSession(
+    sessionId: string,
+    prompt: readonly AcpPromptBlock[],
+    signal?: AbortSignal,
+  ): Promise<AcpSteerResult> {
+    const state = this.sessions.get(sessionId)
+    return await this.turnRunner.steerTurn(
+      sessionId,
+      state?.activeTurn,
+      this.steeringMode,
+      prompt,
+      signal,
+    )
   }
 
   private async newSession(

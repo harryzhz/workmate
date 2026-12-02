@@ -1,4 +1,5 @@
 import type { JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
+import { isMethodNotFound } from './errors.js'
 import {
   extractAcpPromptUsage,
   extractAcpSessionUpdateMeta,
@@ -9,6 +10,8 @@ import {
 import type {
   AcpActiveToolCall,
   AcpPromptBlock,
+  AcpSteerResult,
+  AcpSteeringMode,
   AcpTokenUsage,
   AcpTurnHandlers,
   AcpTurnResult,
@@ -19,10 +22,12 @@ export interface ActiveTurnContext {
   readonly startedAtMs: number
   text: string
   usage?: AcpTokenUsage
+  supersededUsage?: AcpTokenUsage
   lastContextUsage?: { readonly used: number; readonly size?: number }
   cancelPending: boolean
   updateCount: number
   lastUpdateKind?: string
+  promptGeneration: number
   readonly activeTools: Map<string, AcpActiveToolCall>
   readonly handlers: AcpTurnHandlers
   readonly abortController: AbortController
@@ -30,6 +35,8 @@ export interface ActiveTurnContext {
   pauseIdleTimer?: () => void
   resumeIdleTimer?: () => void
   beginCancelGrace?: () => void
+  clearActivePromptTimers?: () => void
+  supersedePrompt?: (nextPromise: Promise<unknown>, nextGeneration: number) => void
 }
 
 export interface AcpTurnRunnerHost {
@@ -68,6 +75,7 @@ export class AcpTurnRunner {
       text: '',
       cancelPending: false,
       updateCount: 0,
+      promptGeneration: 1,
       activeTools: new Map(),
       handlers,
       abortController,
@@ -83,11 +91,60 @@ export class AcpTurnRunner {
     signal?.addEventListener('abort', onExternalAbort, { once: true })
 
     try {
-      const res = (await this.sendPromptRequest(sessionId, prompt, turn)) as {
-        stopReason?: string
-        usage?: unknown
+      let currentGeneration = 1
+      let currentPrompt = this.sendPromptRequest(sessionId, prompt, turn, currentGeneration)
+      let notifySuperseded: (() => void) | undefined
+
+      turn.supersedePrompt = (nextPromise, nextGen) => {
+        const prevPrompt = currentPrompt
+        void prevPrompt.then(
+          (prevRes) => {
+            const prevUsage = extractAcpPromptUsage(
+              (prevRes as { usage?: unknown } | undefined)?.usage,
+            )
+            if (prevUsage && !turn.supersededUsage) {
+              turn.supersededUsage = prevUsage
+            }
+          },
+          () => {
+            // Ignore superseded prompt rejection; the superseding prompt owns settlement.
+          },
+        )
+        currentGeneration = nextGen
+        currentPrompt = nextPromise
+        const wake = notifySuperseded
+        notifySuperseded = undefined
+        wake?.()
       }
-      const promptUsage = extractAcpPromptUsage(res?.usage)
+
+      let res: { stopReason?: string; usage?: unknown } | undefined
+      while (true) {
+        const awaitedGen = currentGeneration
+        const awaitedPrompt = currentPrompt
+        const superseded = new Promise<'superseded'>((resolve) => {
+          notifySuperseded = () => resolve('superseded')
+        })
+        const outcome = await Promise.race([
+          awaitedPrompt.then((value) => ({ kind: 'settled' as const, value })),
+          superseded.then(() => ({ kind: 'superseded' as const })),
+        ])
+        notifySuperseded = undefined
+        if (outcome.kind === 'superseded' || currentGeneration !== awaitedGen) {
+          if (outcome.kind === 'settled') {
+            const prevUsage = extractAcpPromptUsage(
+              (outcome.value as { usage?: unknown } | undefined)?.usage,
+            )
+            if (prevUsage && !turn.supersededUsage) {
+              turn.supersededUsage = prevUsage
+            }
+          }
+          continue
+        }
+        res = outcome.value as { stopReason?: string; usage?: unknown } | undefined
+        break
+      }
+
+      const promptUsage = extractAcpPromptUsage(res?.usage) ?? turn.supersededUsage
       const fallbackUsage: AcpTokenUsage | undefined =
         !promptUsage && !turn.usage && turn.lastContextUsage
           ? {
@@ -114,8 +171,85 @@ export class AcpTurnRunner {
       }
     } finally {
       signal?.removeEventListener('abort', onExternalAbort)
+      turn.supersedePrompt = undefined
+      turn.clearActivePromptTimers = undefined
       abortController.abort()
       unbind()
+    }
+  }
+
+  /**
+   * Injects supplemental input into an actively running ACP turn according to the
+   * server's negotiated steering protocol (`extension` = `_session/steering`,
+   * `concurrent_prompt` = overlapping `session/prompt` takeover).
+   */
+  async steerTurn(
+    sessionId: string,
+    turn: ActiveTurnContext | undefined,
+    mode: AcpSteeringMode,
+    prompt: readonly AcpPromptBlock[],
+    signal?: AbortSignal,
+  ): Promise<AcpSteerResult> {
+    if (mode === 'none') {
+      return { status: 'unsupported' }
+    }
+    if (!turn || turn.cancelPending || this.host.isClosed() || signal?.aborted) {
+      return { status: 'not-running' }
+    }
+    if (mode === 'extension') {
+      return await this.steerWithExtension(sessionId, turn, prompt)
+    }
+    return this.steerWithConcurrentPrompt(sessionId, turn, prompt)
+  }
+
+  private async steerWithExtension(
+    sessionId: string,
+    turn: ActiveTurnContext,
+    prompt: readonly AcpPromptBlock[],
+  ): Promise<AcpSteerResult> {
+    try {
+      const raw = (await this.host.dispatcher.request('_session/steering', {
+        sessionId,
+        prompt,
+        _meta: { steering: { idleBehavior: 'promptRequired' } },
+      })) as { outcome?: unknown } | undefined
+      const outcome = typeof raw?.outcome === 'string' ? raw.outcome : ''
+      if (outcome === 'promptRequired') {
+        return { status: 'not-running' }
+      }
+      turn.touchActivity?.()
+      return { status: 'steered' }
+    } catch (err) {
+      if (isMethodNotFound(err)) {
+        return { status: 'unsupported' }
+      }
+      this.host.logger(
+        `${this.host.label} _session/steering fallback to queue: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return { status: 'not-running' }
+    }
+  }
+
+  private steerWithConcurrentPrompt(
+    sessionId: string,
+    turn: ActiveTurnContext,
+    prompt: readonly AcpPromptBlock[],
+  ): AcpSteerResult {
+    if (!turn.supersedePrompt || turn.cancelPending || this.host.isClosed()) {
+      return { status: 'not-running' }
+    }
+    const nextGen = turn.promptGeneration + 1
+    turn.clearActivePromptTimers?.()
+    turn.promptGeneration = nextGen
+    try {
+      const nextPrompt = this.sendPromptRequest(sessionId, prompt, turn, nextGen)
+      turn.supersedePrompt(nextPrompt, nextGen)
+      return { status: 'steered' }
+    } catch (err) {
+      this.host.logger(
+        `${this.host.label} concurrent session/prompt steer failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return { status: 'not-running' }
     }
   }
 
@@ -196,6 +330,7 @@ export class AcpTurnRunner {
     sessionId: string,
     prompt: readonly AcpPromptBlock[],
     turn: ActiveTurnContext,
+    generation: number,
   ): Promise<unknown> {
     if (this.host.isClosed()) {
       return Promise.reject(
@@ -204,14 +339,22 @@ export class AcpTurnRunner {
     }
     const idleTimeoutMs = this.host.promptIdleTimeoutMs
     let pendingPermissions = 0
+    const isCurrentGen = () => turn.promptGeneration === generation
 
     return this.host.dispatcher.sendManagedRequest('session/prompt', { sessionId, prompt }, (ctx) => {
       const armIdleTimer = () => {
         ctx.clearTimer()
-        if (turn.cancelPending || idleTimeoutMs <= 0 || pendingPermissions > 0 || !ctx.isPending()) {
+        if (
+          !isCurrentGen() ||
+          turn.cancelPending ||
+          idleTimeoutMs <= 0 ||
+          pendingPermissions > 0 ||
+          !ctx.isPending()
+        ) {
           return
         }
         const timer = setTimeout(() => {
+          if (!isCurrentGen()) return
           const elapsedSec = Math.max(0, Math.round((Date.now() - turn.startedAtMs) / 1000))
           const diag = `session=${sessionId}, elapsed=${elapsedSec}s, updates=${turn.updateCount}, lastUpdate=${turn.lastUpdateKind ?? 'none'}, textChars=${turn.text.length}, openTools=${turn.activeTools.size}`
           const err = new Error(
@@ -227,23 +370,29 @@ export class AcpTurnRunner {
         ctx.setTimer(timer)
       }
 
+      turn.clearActivePromptTimers = () => {
+        ctx.clearTimer()
+      }
       turn.touchActivity = () => {
-        if (turn.cancelPending) return
+        if (!isCurrentGen() || turn.cancelPending) return
         armIdleTimer()
       }
       turn.pauseIdleTimer = () => {
+        if (!isCurrentGen()) return
         pendingPermissions += 1
         ctx.clearTimer()
       }
       turn.resumeIdleTimer = () => {
+        if (!isCurrentGen()) return
         pendingPermissions = Math.max(0, pendingPermissions - 1)
         if (turn.cancelPending) return
         armIdleTimer()
       }
       turn.beginCancelGrace = () => {
         ctx.clearTimer()
-        if (!ctx.isPending()) return
+        if (!isCurrentGen() || !ctx.isPending()) return
         const timer = setTimeout(() => {
+          if (!isCurrentGen()) return
           ctx.fail(
             new Error(
               `${this.host.label} RPC "session/prompt" cancel timed out after ${this.host.cancelGraceTimeoutMs}ms`,

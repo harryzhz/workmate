@@ -43,10 +43,13 @@ import {
   normalizeReplyText,
   parseLarkMessageContent,
   renderQrSvgDataUrl,
+  resolveEffectiveAutoSteer,
   resolveEffectiveCardBot,
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
+  resolveEffectiveRouterConfig,
   resolveEffectiveWorkspaceName,
+  shouldRunTriage,
   trimInvisibleText,
   type InboundLarkMessage,
 } from '../src/index.js'
@@ -2916,5 +2919,172 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
         activeSubRuntime,
       ),
     ).toEqual({ action: 'ignore', reason: 'no_matching_rule' })
+  })
+
+  it('routes /steer commands (explicit mid-turn steer vs bare usage) and scopes autoSteerRunningTurn to P2P and group thread mode', () => {
+    const defaultBot = createBot()
+    expect(defaultBot.autoSteerRunningTurn).toBe(false)
+    expect(buildDefaultNewBotSettings().autoSteerRunningTurn).toBe(false)
+
+    // 1. Bare /steer with no text/image/quote stays a slash command (usage reply)
+    const bareP2p = decideLarkRouting(
+      defaultBot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_1',
+        senderOpenId: 'ou_owner',
+        text: '/steer   ',
+      }),
+      { hasActiveSessionForRoute: () => false },
+    )
+    expect(bareP2p).toMatchObject({ action: 'command', command: { name: 'steer', args: '' } })
+
+    // 2. Non-empty /steer in P2P routes as explicit steer agent decision and bypasses triage
+    const explicitP2p = decideLarkRouting(
+      defaultBot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_1',
+        senderOpenId: 'ou_owner',
+        text: '/steer 顺便把单测也补上',
+      }),
+      { hasActiveSessionForRoute: () => true },
+    )
+    expect(explicitP2p).toMatchObject({
+      action: 'agent',
+      trigger: 'p2p',
+      steerMode: 'explicit',
+      userText: '顺便把单测也补上',
+      allowSilentEmptyReply: false,
+    })
+
+    // 3. /steer in group active-thread (without @Bot) routes as explicit steer and skips triage
+    const routerEnabledBot = createBot({
+      router: { enabled: true, scope: 'all_group', provider: 'deepseek', model: 'deepseek-chat' },
+    })
+    const activeThreadSteer = decideLarkRouting(
+      routerEnabledBot,
+      createMessage({
+        chatId: 'oc_group_1',
+        rootId: 'om_root_1',
+        threadId: 'omt_1',
+        text: '/steer 再补充一条边界条件',
+      }),
+      { hasActiveSessionForRoute: (k) => k === 'cli_dsh_app:oc_group_1:om_root_1' },
+    )
+    expect(activeThreadSteer).toMatchObject({
+      action: 'agent',
+      trigger: 'active-thread',
+      routeKey: 'cli_dsh_app:oc_group_1:om_root_1',
+      steerMode: 'explicit',
+      userText: '再补充一条边界条件',
+      allowSilentEmptyReply: false,
+    })
+    if (activeThreadSteer.action === 'agent') {
+      const effRouter = resolveEffectiveRouterConfig(routerEnabledBot)
+      expect(shouldRunTriage(activeThreadSteer, effRouter, { hasActiveWorker: true })).toBe(false)
+    }
+
+    // 4. autoSteerRunningTurn: default off -> no steerMode on regular messages
+    const regularDefault = decideLarkRouting(
+      defaultBot,
+      createMessage({
+        chatId: 'oc_group_1',
+        rootId: 'om_root_1',
+        threadId: 'omt_1',
+        text: '补充一下',
+      }),
+      { hasActiveSessionForRoute: (k) => k === 'cli_dsh_app:oc_group_1:om_root_1' },
+    )
+    expect(regularDefault).toMatchObject({ action: 'agent', trigger: 'active-thread' })
+    expect(regularDefault.action === 'agent' ? regularDefault.steerMode : undefined).toBeUndefined()
+
+    // 5. autoSteerRunningTurn: enabled -> auto steer in P2P and group thread, NOT in group shared `chat` mode
+    const autoSteerBot = createBot({ autoSteerRunningTurn: true })
+    const p2pAuto = decideLarkRouting(
+      autoSteerBot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_1',
+        senderOpenId: 'ou_owner',
+        text: '顺便看下日志',
+      }),
+      { hasActiveSessionForRoute: () => true },
+    )
+    expect(p2pAuto).toMatchObject({ action: 'agent', steerMode: 'auto' })
+
+    const threadAuto = decideLarkRouting(
+      autoSteerBot,
+      createMessage({
+        chatId: 'oc_group_1',
+        rootId: 'om_root_1',
+        threadId: 'omt_1',
+        text: '顺便看下日志',
+      }),
+      { hasActiveSessionForRoute: (k) => k === 'cli_dsh_app:oc_group_1:om_root_1' },
+    )
+    expect(threadAuto).toMatchObject({ action: 'agent', steerMode: 'auto' })
+
+    const sharedChatGroup = LarkGroupConfigSchema.parse({
+      key: 'dsh-bot:oc_shared',
+      botId: 'dsh-bot',
+      chatId: 'oc_shared',
+      enabled: true,
+      sessionMode: 'chat',
+      autoSteerRunningTurn: 'on',
+    })
+    expect(resolveEffectiveAutoSteer(defaultBot, sharedChatGroup)).toBe(true)
+    const sharedChatRegular = decideLarkRouting(
+      autoSteerBot,
+      createMessage({
+        chatId: 'oc_shared',
+        text: '@DSH-Bot 顺便也查一下这个',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'DSH-Bot' }],
+      }),
+      { groupConfig: sharedChatGroup, hasActiveSessionForRoute: () => true },
+    )
+    expect(sharedChatRegular).toMatchObject({ action: 'agent', sessionMode: 'chat' })
+    expect(sharedChatRegular.action === 'agent' ? sharedChatRegular.steerMode : undefined).toBeUndefined()
+
+    // Explicit `/steer` still works in shared `chat` mode when intentionally invoked
+    const sharedChatExplicit = decideLarkRouting(
+      defaultBot,
+      createMessage({
+        chatId: 'oc_shared',
+        text: '@DSH-Bot /steer 强制补充当前轮次',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'DSH-Bot' }],
+      }),
+      { groupConfig: sharedChatGroup, hasActiveSessionForRoute: () => true },
+    )
+    expect(sharedChatExplicit).toMatchObject({
+      action: 'agent',
+      sessionMode: 'chat',
+      routeKey: 'cli_dsh_app:oc_shared:chat',
+      steerMode: 'explicit',
+    })
+
+    // 6. Group tri-state override `off` overrides bot default `true`
+    const groupOff = LarkGroupConfigSchema.parse({
+      key: 'dsh-bot:oc_off',
+      botId: 'dsh-bot',
+      chatId: 'oc_off',
+      enabled: true,
+      autoSteerRunningTurn: 'off',
+    })
+    expect(resolveEffectiveAutoSteer(autoSteerBot, groupOff)).toBe(false)
+    const groupOffDecision = decideLarkRouting(
+      autoSteerBot,
+      createMessage({
+        chatId: 'oc_off',
+        rootId: 'om_root_off',
+        threadId: 'omt_off',
+        text: '别自动插话',
+      }),
+      {
+        groupConfig: groupOff,
+        hasActiveSessionForRoute: (k) => k === 'cli_dsh_app:oc_off:om_root_off',
+      },
+    )
+    expect(groupOffDecision.action === 'agent' ? groupOffDecision.steerMode : undefined).toBeUndefined()
   })
 })

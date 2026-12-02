@@ -1,0 +1,531 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { InboundLarkMessage, LarkBotTransport } from '@workmate/channel-lark'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LarkBridgeManager } from '../src/bridge-manager.js'
+import { STEER_ACK_REACTION_EMOJI } from '../src/inbound/turn-steer.js'
+import { LarkBridgeStore } from '../src/store.js'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'workmate-steer-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function extractText(msg: UserMessage): string {
+  return msg.content
+    .map((b) => (b.type === 'text' ? b.text : ''))
+    .filter(Boolean)
+    .join('\n')
+}
+
+function createSteerHarness(options: {
+  readonly agentMode?: 'external' | 'native'
+  readonly steerResult?: 'steered' | 'fallback'
+} = {}) {
+  const dir = makeTempDir()
+  const store = new LarkBridgeStore(dir)
+  const listeners = new Set<(session: Session, event: SessionEvent) => void>()
+  const submittedPrompts: string[] = []
+  const steeredPrompts: string[] = []
+  const pendingTurnResolvers: Array<(replyText: string) => void> = []
+  let turnSeq = 0
+  let onTurnStarted: (() => void) | undefined
+
+  const emit = (session: Session, event: SessionEvent) => {
+    for (const fn of [...listeners]) fn(session, event)
+  }
+
+  const agents = new Map<string, Record<string, unknown>>()
+
+  const ctx = {
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    get: (key: string) => {
+      if (key === 'workspaceRegistry') {
+        return {
+          list: () => [],
+          archivedSessionIds: [] as string[],
+          create: async (_cwd: string, title?: string) => ({
+            id: 'ws-1',
+            title: title ?? 'demo',
+            cwd: dir,
+            sessionIds: [] as string[],
+            setTitle: vi.fn(),
+            attachSession: vi.fn(),
+          }),
+          archiveSession: vi.fn().mockReturnValue(true),
+        }
+      }
+      if (key === 'externalRuntimes') {
+        return {
+          list: () => [
+            {
+              id: 'codex',
+              displayName: 'Codex',
+              description: 'Codex',
+              providerId: 'codex-cli',
+              defaultModel: 'gpt-6.1-sol',
+            },
+          ],
+          get: (id: string) =>
+            id === 'codex'
+              ? {
+                  id: 'codex',
+                  displayName: 'Codex',
+                  description: 'Codex',
+                  providerId: 'codex-cli',
+                  defaultModel: 'gpt-6.1-sol',
+                }
+              : undefined,
+          listModelsForProvider: async () => [{ id: 'gpt-6.1-sol', name: 'GPT-6.1' }],
+        }
+      }
+      return undefined
+    },
+    inject: vi.fn(),
+    effect: () => () => {},
+    on: (name: string, fn: (session: Session, event: SessionEvent) => void) => {
+      if (name === 'session/event') listeners.add(fn)
+      return () => {
+        listeners.delete(fn)
+      }
+    },
+    sessions: {
+      get: (id: string) => (agents.get(id) as { session?: Session } | undefined)?.session,
+    },
+    agents: {
+      get: (id: string) => agents.get(id),
+      create: async (opts: { sessionId: string; meta: { cwd: string; agentPreset: string } }) => {
+        const session = {
+          id: opts.sessionId,
+          header: { cwd: opts.meta.cwd, agentPreset: opts.meta.agentPreset },
+          snapshotEvents: () => [],
+        } as unknown as Session
+        const nextStep: UserMessage[] = []
+        const agent: Record<string, unknown> = {
+          id: opts.sessionId,
+          session,
+          status: 'idle',
+          model: { current: () => undefined, select: vi.fn() },
+          inbox: {
+            get nextStep() {
+              return nextStep
+            },
+            remove: (id: string) => {
+              const idx = nextStep.findIndex((m) => m.id === id)
+              if (idx >= 0) {
+                nextStep.splice(idx, 1)
+                return true
+              }
+              return false
+            },
+          },
+          followup: (userMsg: UserMessage) => {
+            const turn = ++turnSeq
+            agent.status = 'running'
+            submittedPrompts.push(extractText(userMsg))
+            emit(session, { type: 'turn/start', data: { turn } } as unknown as SessionEvent)
+            emit(session, {
+              type: 'user/message',
+              data: { id: userMsg.id, turn },
+            } as unknown as SessionEvent)
+            onTurnStarted?.()
+            pendingTurnResolvers.push((replyText: string) => {
+              agent.status = 'idle'
+              emit(session, {
+                type: 'assistant/message',
+                data: {
+                  turn,
+                  message: { role: 'assistant', content: [{ type: 'text', text: replyText }] },
+                },
+              } as unknown as SessionEvent)
+              emit(session, {
+                type: 'turn/end',
+                data: { turn, reason: { kind: 'completed' } },
+              } as unknown as SessionEvent)
+            })
+          },
+          steer: (userMsg: UserMessage) => {
+            nextStep.push(userMsg)
+            steeredPrompts.push(extractText(userMsg))
+          },
+          ...(options.agentMode !== 'native'
+            ? {
+                trySteerActiveTurn: async (userMsg: UserMessage) => {
+                  const res = options.steerResult ?? 'steered'
+                  if (res === 'steered') {
+                    steeredPrompts.push(extractText(userMsg))
+                  }
+                  return res
+                },
+              }
+            : {}),
+        }
+        agents.set(opts.sessionId, agent)
+        return {
+          agent,
+          dispose: async () => {
+            agents.delete(opts.sessionId)
+          },
+        }
+      },
+      resume: async () => {
+        throw new Error('resume not expected')
+      },
+    },
+  } as unknown as Context
+
+  const manager = new LarkBridgeManager(
+    ctx,
+    {
+      dataDir: dir,
+      publicBaseUrl: 'http://127.0.0.1:3880',
+      idleSweepIntervalMs: 0,
+      maxAuditEvents: 200,
+      autoInstallCliAndSkill: false,
+      enableInstanceLock: false,
+    },
+    store,
+  )
+
+  return {
+    dir,
+    store,
+    manager,
+    submittedPrompts,
+    steeredPrompts,
+    waitForNextTurnStart: () =>
+      new Promise<void>((resolve) => {
+        onTurnStarted = () => {
+          onTurnStarted = undefined
+          resolve()
+        }
+      }),
+    finishNextTurn: (replyText: string) => {
+      const fn = pendingTurnResolvers.shift()
+      if (!fn) throw new Error('no pending turn')
+      fn(replyText)
+    },
+  }
+}
+
+function makeFakeTransport() {
+  let replySeq = 0
+  let reactionSeq = 0
+  const sentReplies: Array<Record<string, unknown>> = []
+  const addedReactions: Array<{ messageId: string; emoji: string; reactionId: string }> = []
+  const removedReactions: Array<{ messageId: string; reactionId: string }> = []
+
+  const transport = {
+    state: { botOpenId: 'ou_bot', connected: true },
+    resolveUserSummary: vi.fn().mockResolvedValue({ openId: 'ou_alex', name: 'Alex' }),
+    addReaction: vi.fn().mockImplementation(async (messageId: string, emoji: string) => {
+      const reactionId = `rx_${++reactionSeq}`
+      addedReactions.push({ messageId, emoji, reactionId })
+      return reactionId
+    }),
+    removeReaction: vi.fn().mockImplementation(async (messageId: string, reactionId: string) => {
+      removedReactions.push({ messageId, reactionId })
+    }),
+    sendReply: vi.fn().mockImplementation(async (opts: Record<string, unknown>) => {
+      sentReplies.push(opts)
+      return {
+        messageId: `om_reply_${++replySeq}`,
+        rootId: opts.replyToMessageId,
+        threadId: 'omt_1',
+      }
+    }),
+    downloadMessageImage: vi.fn(),
+  } as unknown as LarkBotTransport
+
+  return { transport, sentReplies, addedReactions, removedReactions }
+}
+
+function makeGroupMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkMessage {
+  return {
+    messageId: 'om_1',
+    chatId: 'oc_team',
+    chatType: 'group',
+    msgType: 'text',
+    rawContent: '{}',
+    text: '@Bot 第一条任务',
+    imageKeys: [],
+    mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'Bot' }],
+    botOpenId: 'ou_bot',
+    senderOpenId: 'ou_alex',
+    senderType: 'user',
+    createTimeMs: Date.now(),
+    ...overrides,
+  }
+}
+
+describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
+  it('steers an actively running turn immediately via /steer without queuing, acknowledges with OK reaction, and settles cleanly', async () => {
+    const h = createSteerHarness()
+    const { transport, sentReplies, addedReactions, removedReactions } = makeFakeTransport()
+
+    h.store.upsertBot({
+      id: 'bot1',
+      name: 'Bot',
+      larkAppId: 'cli_test',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: h.dir,
+      groupAccessMode: 'all_joined',
+      autoSteerRunningTurn: false,
+      useInteractiveCard: false,
+      cotEnabled: false,
+    })
+    const handleInbound = h.manager.inbound.handleInbound.bind(h.manager.inbound)
+
+    const turn1Started = h.waitForNextTurnStart()
+    const p1 = handleInbound('bot1', transport, makeGroupMsg({ messageId: 'om_root_1' }))
+    await turn1Started
+
+    // While turn 1 is still running, send explicit /steer in the active thread
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_steer_1',
+        rootId: 'om_root_1',
+        threadId: 'omt_1',
+        mentions: [],
+        text: '/steer 顺便附带回归单测结果',
+      }),
+    )
+
+    // Steered immediately into turn 1 (not queued as turn 2!)
+    expect(h.submittedPrompts).toHaveLength(1)
+    expect(h.steeredPrompts).toHaveLength(1)
+    expect(h.steeredPrompts[0]).toContain('mid_turn_steer="true"')
+    expect(h.steeredPrompts[0]).toContain('顺便附带回归单测结果')
+
+    // OnIt reaction on om_steer_1 was swapped to OK ack immediately, and no orphan pending turn remains for om_steer_1
+    expect(addedReactions.some((r) => r.messageId === 'om_steer_1' && r.emoji === STEER_ACK_REACTION_EMOJI)).toBe(true)
+    expect(removedReactions.some((r) => r.messageId === 'om_steer_1')).toBe(true)
+    expect(h.store.listPendingTurns().some((p) => p.messageId === 'om_steer_1')).toBe(false)
+
+    // Finish turn 1 -> single combined reply delivered
+    h.finishNextTurn('已完成任务并附带回归单测结果')
+    await p1
+
+    expect(sentReplies).toHaveLength(1)
+    expect(sentReplies[0]!.text).toContain('已完成任务并附带回归单测结果')
+    expect(
+      h.store.listEvents().some((ev) => ev.kind === 'inbound' && ev.summary.includes('中途补充（/steer）')),
+    ).toBe(true)
+  })
+
+  it('queues regular follow-up by default (autoSteerRunningTurn=false), steers when enabled in thread mode, and keeps shared chat mode queued', async () => {
+    const h = createSteerHarness()
+    const { transport } = makeFakeTransport()
+
+    h.store.upsertBot({
+      id: 'bot1',
+      name: 'Bot',
+      larkAppId: 'cli_test',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: h.dir,
+      groupAccessMode: 'all_joined',
+      autoSteerRunningTurn: false,
+      useInteractiveCard: false,
+      cotEnabled: false,
+    })
+    const handleInbound = h.manager.inbound.handleInbound.bind(h.manager.inbound)
+
+    // 1. Default off -> regular message waits in queue until turn 1 ends
+    const t1Start = h.waitForNextTurnStart()
+    const p1 = handleInbound('bot1', transport, makeGroupMsg({ messageId: 'om_q_root' }))
+    await t1Start
+
+    const t2Start = h.waitForNextTurnStart()
+    const p2 = handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_q_follow',
+        rootId: 'om_q_root',
+        threadId: 'omt_q',
+        mentions: [],
+        text: '普通追问先排队',
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    expect(h.steeredPrompts).toHaveLength(0)
+    expect(h.submittedPrompts).toHaveLength(1)
+
+    h.finishNextTurn('第一轮完成')
+    await p1
+    await t2Start
+    expect(h.submittedPrompts).toHaveLength(2)
+    h.finishNextTurn('第二轮完成')
+    await p2
+
+    // 2. Enable autoSteerRunningTurn on bot -> regular follow-up in thread auto-steers
+    h.store.upsertBot({
+      ...h.store.getBot('bot1')!,
+      autoSteerRunningTurn: true,
+    })
+    const t3Start = h.waitForNextTurnStart()
+    const p3 = handleInbound('bot1', transport, makeGroupMsg({ messageId: 'om_auto_root' }))
+    await t3Start
+
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_auto_follow',
+        rootId: 'om_auto_root',
+        threadId: 'omt_auto',
+        mentions: [],
+        text: '开启自动补充后立刻注入',
+      }),
+    )
+    expect(h.steeredPrompts).toHaveLength(1)
+    expect(h.steeredPrompts[0]).toContain('开启自动补充后立刻注入')
+    h.finishNextTurn('自动补充已完成')
+    await p3
+
+    // 3. Group shared `chat` mode MUST stay queued even with autoSteerRunningTurn enabled
+    h.store.upsertGroup({
+      key: 'bot1:oc_shared_chat',
+      botId: 'bot1',
+      chatId: 'oc_shared_chat',
+      enabled: true,
+      sessionMode: 'chat',
+      autoSteerRunningTurn: 'on',
+    })
+    const t4Start = h.waitForNextTurnStart()
+    const p4 = handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({ chatId: 'oc_shared_chat', messageId: 'om_sh_1', text: '@Bot 任务A' }),
+    )
+    await t4Start
+
+    const t5Start = h.waitForNextTurnStart()
+    const p5 = handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({ chatId: 'oc_shared_chat', messageId: 'om_sh_2', text: '@Bot 任务B' }),
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    expect(h.steeredPrompts).toHaveLength(1) // unchanged!
+
+    h.finishNextTurn('任务A完成')
+    await p4
+    await t5Start
+    h.finishNextTurn('任务B完成')
+    await p5
+  })
+
+  it('falls back cleanly to a normal queued turn when driver steer returns fallback or session is idle, and prints usage for bare /steer', async () => {
+    const h = createSteerHarness({ steerResult: 'fallback' })
+    const { transport, sentReplies } = makeFakeTransport()
+
+    h.store.upsertBot({
+      id: 'bot1',
+      name: 'Bot',
+      larkAppId: 'cli_test',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: h.dir,
+      groupAccessMode: 'all_joined',
+      useInteractiveCard: false,
+      cotEnabled: false,
+    })
+    const handleInbound = h.manager.inbound.handleInbound.bind(h.manager.inbound)
+
+    // 1. Bare /steer shows usage hint
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({ messageId: 'om_bare', text: '@Bot /steer' }),
+    )
+    expect(sentReplies).toHaveLength(1)
+    expect(String(sentReplies[0]!.text)).toContain('用法：/steer')
+
+    // 2. /steer when idle executes normally without losing content
+    const tIdleStart = h.waitForNextTurnStart()
+    const pIdle = handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({ messageId: 'om_idle_steer', text: '@Bot /steer 空闲时直接跑' }),
+    )
+    await tIdleStart
+    expect(h.submittedPrompts[0]).toContain('空闲时直接跑')
+
+    // 3. While running, driver returns 'fallback' -> message queues cleanly as turn 2
+    const tFallbackStart = h.waitForNextTurnStart()
+    const pFallback = handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_fb_steer',
+        rootId: 'om_idle_steer',
+        threadId: 'omt_1',
+        mentions: [],
+        text: '/steer 降级排队不丢消息',
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    h.finishNextTurn('第一轮完成')
+    await pIdle
+
+    await tFallbackStart
+    expect(h.submittedPrompts[1]).toContain('降级排队不丢消息')
+    h.finishNextTurn('降级轮次完成')
+    await pFallback
+    expect(sentReplies).toHaveLength(3)
+  })
+
+  it('steers native DSH ReactLoopAgent via agent.steer() while running', async () => {
+    const h = createSteerHarness({ agentMode: 'native' })
+    const { transport } = makeFakeTransport()
+
+    h.store.upsertBot({
+      id: 'bot1',
+      name: 'Bot',
+      larkAppId: 'cli_test',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: h.dir,
+      groupAccessMode: 'all_joined',
+      useInteractiveCard: false,
+      cotEnabled: false,
+    })
+    const handleInbound = h.manager.inbound.handleInbound.bind(h.manager.inbound)
+
+    const t1Start = h.waitForNextTurnStart()
+    const p1 = handleInbound('bot1', transport, makeGroupMsg({ messageId: 'om_nat_1' }))
+    await t1Start
+
+    await handleInbound(
+      'bot1',
+      transport,
+      makeGroupMsg({
+        messageId: 'om_nat_steer',
+        rootId: 'om_nat_1',
+        threadId: 'omt_nat',
+        mentions: [],
+        text: '/steer 原生引擎补充',
+      }),
+    )
+    expect(h.steeredPrompts).toHaveLength(1)
+    expect(h.steeredPrompts[0]).toContain('原生引擎补充')
+
+    h.finishNextTurn('原生引擎已完成')
+    await p1
+  })
+})

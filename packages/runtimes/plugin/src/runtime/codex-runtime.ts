@@ -15,6 +15,7 @@ import type { ExternalAgent } from '../external-agent.js'
 import type {
   ExternalRuntimeDriver,
   ExternalRuntimeProfile,
+  ExternalSteerResult,
   ExternalTurnEvent,
   ExternalTurnRequest,
   ExternalTurnRunResult,
@@ -190,6 +191,23 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
       ...(res.usage ? { usage: res.usage } : {}),
       ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
     }
+  }
+
+  async steerTurn(
+    messages: readonly UserMessage[],
+    signal?: AbortSignal,
+  ): Promise<ExternalSteerResult> {
+    const effectiveSignal = signal ?? new AbortController().signal
+    const text = extractTextFromMessages(messages)
+    const images = await extractCodexImages(this.ctx, messages, effectiveSignal)
+    const res = await this.client.steerTurn(
+      {
+        text,
+        ...(images.length > 0 ? { images } : {}),
+      },
+      signal,
+    )
+    return { status: res.status }
   }
 
   async close(): Promise<void> {

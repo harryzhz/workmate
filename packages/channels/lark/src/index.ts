@@ -446,6 +446,7 @@ export {
   leafDirectoryName,
   normalizeHHMM,
   resolveEffectiveAgentRuntime,
+  resolveEffectiveAutoSteer,
   resolveEffectiveCardBot,
   resolveEffectiveCotConfig,
   resolveEffectiveGuestReadOnly,

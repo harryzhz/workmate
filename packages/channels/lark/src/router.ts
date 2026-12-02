@@ -21,6 +21,7 @@ import {
 import { SILENT_REPLY_SENTINEL } from './reply-text.js'
 import {
   resolveEffectiveAgentRuntime,
+  resolveEffectiveAutoSteer,
   resolveEffectiveCotConfig,
   resolveEffectiveReactionEmoji,
   resolveEffectiveWorkingDir,
@@ -294,6 +295,8 @@ export interface LarkConversationContextInput {
    * must not be repeated.
    */
   readonly quoteAlreadyInSession?: boolean
+  /** True when injected mid-turn as a live steering supplement to an already-running turn. */
+  readonly isMidTurnSteer?: boolean
 }
 
 export function composeLarkContextReminder(input: LarkConversationContextInput): string {
@@ -308,6 +311,7 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
     `chat_id="${escapeXmlAttr(msg.chatId)}"`,
     ...(input.chatName ? [`chat_name="${escapeXmlAttr(input.chatName)}"`] : []),
     ...(input.trigger ? [`trigger="${escapeXmlAttr(input.trigger)}"`] : []),
+    ...(input.isMidTurnSteer ? ['mid_turn_steer="true"'] : []),
     `message_id="${escapeXmlAttr(msg.messageId)}"`,
     ...(msg.rootId || msg.threadId
       ? [`thread_id="${escapeXmlAttr((msg.rootId || msg.threadId)!)}"`]
@@ -384,7 +388,16 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
   if (recentContextImagesBlock) {
     bodyLines.push(recentContextImagesBlock)
   }
-  if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
+  if (input.isMidTurnSteer) {
+    bodyLines.push(
+      input.allowSilentEmptyReply === false
+        ? '补充说明：这是用户在当前轮次执行中途发来的实时补充信息，请结合你当前已推进的工作立即纳入处理并在本轮最终回复中一并回应，无需重复已完成的前序步骤（本轮禁止静默跳过）。'
+        : '补充说明：这是用户在当前轮次执行中途发来的实时补充信息，请结合你当前已推进的工作立即纳入处理并在本轮最终回复中一并回应，无需重复已完成的前序步骤。',
+    )
+  }
+  if (input.isMidTurnSteer && input.allowSilentEmptyReply === false) {
+    // Explicit/non-silent mid-turn supplement already declares the no-silence rule above.
+  } else if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
     bodyLines.push(
       `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`,
     )
@@ -875,6 +888,7 @@ interface ResolvedRoutingDefaults {
   readonly cotEnabled: boolean
   readonly cotToolResultEnabled: boolean
   readonly sendIntermediateMessages: boolean
+  readonly autoSteerEnabled: boolean
   readonly receivedReactionEmoji?: string
   readonly idleCloseMs?: number
   readonly roleReminder?: string
@@ -955,6 +969,7 @@ function resolveRoutingDefaults(
   const useCard = resolveUseCard(bot, group)
   const effectiveCot = resolveEffectiveCotConfig(bot, group)
   const sendIntermediateMessages = resolveSendIntermediateMessages(bot, group)
+  const autoSteerEnabled = resolveEffectiveAutoSteer(bot, group)
   const receivedReactionEmoji = resolveEffectiveReactionEmoji(bot, group)
   const idleCloseMs = resolveIdleCloseMs(bot, group)
   const roleReminder = composeRoleReminder(bot, group)
@@ -970,10 +985,27 @@ function resolveRoutingDefaults(
     cotEnabled: effectiveCot.enabled,
     cotToolResultEnabled: effectiveCot.toolResultEnabled,
     sendIntermediateMessages,
+    autoSteerEnabled,
     ...(receivedReactionEmoji ? { receivedReactionEmoji } : {}),
     ...(idleCloseMs ? { idleCloseMs } : {}),
     ...(roleReminder ? { roleReminder } : {}),
   }
+}
+
+function hasExplicitSteerPayload(args: string, msg: InboundLarkMessage): boolean {
+  return Boolean(args.trim() || msg.imageKeys.length > 0 || msg.parentId)
+}
+
+function resolveAutoSteerMode(
+  autoSteerEnabled: boolean,
+  msg: InboundLarkMessage,
+  sessionMode: 'thread' | 'per_message' | 'chat',
+): 'auto' | undefined {
+  if (!autoSteerEnabled) return undefined
+  if (msg.senderType !== 'user') return undefined
+  if (sessionMode === 'per_message') return undefined
+  if (msg.chatType === 'group' && sessionMode === 'chat') return undefined
+  return 'auto'
 }
 
 function buildAgentDecision(
@@ -1029,7 +1061,8 @@ function routeP2pMessage(
   const p2pScope = bot.p2pSessionMode === 'per_message' ? `msg:${msg.messageId}` : 'p2p'
   const routeKey = buildRouteKey(bot.larkAppId, msg.chatId, p2pScope)
   const cmd = parseSlashCommand(clean)
-  if (cmd) {
+  const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
+  if (cmd && !isExplicitSteer) {
     return {
       action: 'command',
       command: cmd,
@@ -1040,10 +1073,16 @@ function routeP2pMessage(
     }
   }
   const p2pReaction = resolveEffectiveReactionEmoji(bot)
-  const userText = clean || (msg.imageKeys.length > 0 ? '[图片消息]' : '')
+  const rawBody = isExplicitSteer ? cmd!.args : clean
+  const userText = rawBody || (msg.imageKeys.length > 0 ? '[图片消息]' : isExplicitSteer ? '[引用补充]' : '')
+  const steerMode = isExplicitSteer
+    ? 'explicit'
+    : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, bot.p2pSessionMode)
   return buildAgentDecision(defaults, {
     trigger: 'p2p',
-    routeKey,
+    routeKey: isExplicitSteer && bot.p2pSessionMode !== 'per_message'
+      ? buildRouteKey(bot.larkAppId, msg.chatId, 'p2p')
+      : routeKey,
     sessionMode: bot.p2pSessionMode,
     replyMode: 'chat',
     useCard: bot.useInteractiveCard,
@@ -1056,6 +1095,7 @@ function routeP2pMessage(
     autoCloseAfterCompletion: bot.p2pSessionMode === 'per_message',
     turnReminders: [],
     userText,
+    ...(steerMode ? { steerMode } : {}),
   })
 }
 
@@ -1150,7 +1190,8 @@ function routeDirectMention(
       }
     }
   }
-  if (cmd) {
+  const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
+  if (cmd && !isExplicitSteer) {
     const cmdRouteKey =
       groupCtx.groupSessionMode === 'chat' ? groupCtx.chatRouteKey : groupCtx.threadRouteKey
     if (cmd.name === 'stop' || cmd.name === 'cancel') {
@@ -1184,11 +1225,17 @@ function routeDirectMention(
       replyMode: groupCtx.effectiveGroupReplyMode,
     }
   }
-  const userText = clean || (msg.imageKeys.length > 0 ? '[图片消息]' : '')
+  const rawBody = isExplicitSteer ? cmd!.args : clean
+  const userText = rawBody || (msg.imageKeys.length > 0 ? '[图片消息]' : isExplicitSteer ? '[引用补充]' : '')
+  const explicitSteerRouteKey =
+    groupCtx.groupSessionMode === 'chat' ? groupCtx.chatRouteKey : groupCtx.threadRouteKey
+  const steerMode = isExplicitSteer
+    ? 'explicit'
+    : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, groupCtx.groupSessionMode)
   return buildAgentDecision(defaults, {
     trigger: 'mention',
-    routeKey: resolvedRoute.routeKey,
-    ...(resolvedRoute.ephemeralHandoffRouteKey
+    routeKey: isExplicitSteer ? explicitSteerRouteKey : resolvedRoute.routeKey,
+    ...(!isExplicitSteer && resolvedRoute.ephemeralHandoffRouteKey
       ? { ephemeralHandoffRouteKey: resolvedRoute.ephemeralHandoffRouteKey }
       : {}),
     sessionMode: groupCtx.groupSessionMode,
@@ -1197,6 +1244,7 @@ function routeDirectMention(
     autoCloseAfterCompletion: groupCtx.groupSessionMode === 'per_message',
     turnReminders: [],
     userText,
+    ...(steerMode ? { steerMode } : {}),
   })
 }
 
@@ -1300,7 +1348,8 @@ function routeActiveThreadFollowup(
     : state.existingThreadTrigger === 'listener' && groupCtx.group?.listener
       ? groupCtx.group.listener.replyMode
       : groupCtx.groupReplyMode
-  if (cmd) {
+  const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
+  if (cmd && !isExplicitSteer) {
     return {
       action: 'command',
       command: cmd,
@@ -1310,14 +1359,17 @@ function routeActiveThreadFollowup(
       replyMode: activeThreadReplyMode,
     }
   }
-  const userText = clean || (msg.imageKeys.length > 0 ? '[图片消息]' : '')
-  const allowSilentEmptyReply =
-    state.existingThreadTrigger === 'listener'
+  const rawBody = isExplicitSteer ? cmd!.args : clean
+  const userText = rawBody || (msg.imageKeys.length > 0 ? '[图片消息]' : isExplicitSteer ? '[引用补充]' : '')
+  const allowSilentEmptyReply = isExplicitSteer
+    ? false
+    : state.existingThreadTrigger === 'listener'
       ? (groupCtx.group?.listener?.allowSilentEmptyReply ?? true)
       : false
   const mentionFlags = classifyListenerMentions(msg)
   const mentionsOtherPeers = mentionFlags.hasPeerMention || mentionFlags.hasAllMention
   const forksEphemeralToNewTopic =
+    !isExplicitSteer &&
     !msg.threadId &&
     Boolean(msg.rootId) &&
     activeThreadReplyMode === 'new-topic' &&
@@ -1326,6 +1378,9 @@ function routeActiveThreadFollowup(
   const activeRouteKey = forksEphemeralToNewTopic
     ? buildRouteKey(bot.larkAppId, msg.chatId, msg.messageId)
     : groupCtx.threadRouteKey
+  const steerMode = isExplicitSteer
+    ? 'explicit'
+    : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, 'thread')
   return buildAgentDecision(defaults, {
     trigger: 'active-thread',
     routeKey: activeRouteKey,
@@ -1337,6 +1392,7 @@ function routeActiveThreadFollowup(
     autoCloseAfterCompletion: false,
     turnReminders: [],
     userText,
+    ...(steerMode ? { steerMode } : {}),
   })
 }
 
@@ -1366,6 +1422,7 @@ function routeSubstituteMode(
   )
   const userText = replaceMentionKeysWithNames(msg.text, msg.mentions) || `[${msg.msgType}]`
   const turnReminders = [buildSubstituteReminder(matchedTarget.name, sub.disclosure, msg)]
+  const steerMode = resolveAutoSteerMode(defaults.autoSteerEnabled, msg, effectiveSubSessionMode)
   return buildAgentDecision(defaults, {
     trigger: 'substitute',
     routeKey: resolvedSubRoute.routeKey,
@@ -1379,6 +1436,7 @@ function routeSubstituteMode(
       !sub.activeThreadFollowup || effectiveSubSessionMode === 'per_message',
     turnReminders,
     userText,
+    ...(steerMode ? { steerMode } : {}),
   })
 }
 
@@ -1408,6 +1466,7 @@ function routePassiveListener(
   )
   const userText = replaceMentionKeysWithNames(msg.text, msg.mentions) || `[${msg.msgType}]`
   const turnReminders = [buildListenerReminder(listener, msg)]
+  const steerMode = resolveAutoSteerMode(defaults.autoSteerEnabled, msg, listener.sessionMode)
   return {
     decision: buildAgentDecision(defaults, {
       trigger: 'listener',
@@ -1427,6 +1486,7 @@ function routePassiveListener(
       ...(!msg.threadId && listener.debounceSeconds > 0
         ? { listenerDebounceMs: listener.debounceSeconds * 1000 }
         : {}),
+      ...(steerMode ? { steerMode } : {}),
     }),
   }
 }

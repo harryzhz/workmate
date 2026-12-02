@@ -1,5 +1,5 @@
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { LlmAttemptId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { describe, expect, it } from 'vitest'
 import { ExternalStepRecorder } from '../src/step-recorder.js'
@@ -355,5 +355,45 @@ describe('ExternalStepRecorder', () => {
     expect(assistantMsgs[1]!.data.usage).toBeUndefined()
     expect(assistantMsgs[2]!.data.usage).toBeUndefined()
     expect(assistantMsgs[3]!.data.usage).toBeUndefined()
+  })
+
+  it('defers steered user/message while tools are open so assistant tool-call and tool/result remain paired', () => {
+    const { session, events } = createFakeSession()
+    let attemptSeq = 0
+    let rev = 0
+
+    const recorder = new ExternalStepRecorder({
+      agentId: 'a_steer',
+      session,
+      emitter: { emitStream: () => {} },
+      turn: 1,
+      provider: 'codex-cli',
+      model: 'gpt-6.1-sol',
+      nextAttemptId: () => brandString<LlmAttemptId>(`att_${++attemptSeq}`),
+      nextFrameRevision: () => ++rev,
+    })
+
+    recorder.startInitialStep()
+    recorder.handleEvent({ type: 'tool-start', callId: 'c1', name: 'bash', arguments: '{"cmd":"sleep 2"}' })
+    // Mid-turn steer while tool c1 is still executing
+    recorder.recordSteeredUserMessages([
+      createUserMessage({ content: [{ type: 'text', text: 'supplement during tool' }] }),
+    ])
+    // Must not interleave user/message before tool/result
+    expect(events.some((e) => e.type === 'user/message')).toBe(false)
+
+    recorder.handleEvent({ type: 'tool-complete', callId: 'c1', name: 'bash', output: 'done', isError: false })
+    recorder.handleEvent({ type: 'text-delta', text: 'Final answer with supplement' })
+    recorder.finish(false)
+
+    const types = events.map((e) => e.type)
+    const toolResultIdx = types.indexOf('tool/result')
+    const stepEndAfterToolIdx = types.indexOf('step/end', toolResultIdx)
+    const steeredUserIdx = types.indexOf('user/message')
+    const finalAssistantIdx = types.lastIndexOf('assistant/message')
+    expect(toolResultIdx).toBeGreaterThan(-1)
+    expect(stepEndAfterToolIdx).toBeGreaterThan(toolResultIdx)
+    expect(steeredUserIdx).toBeGreaterThan(stepEndAfterToolIdx)
+    expect(finalAssistantIdx).toBeGreaterThan(steeredUserIdx)
   })
 })

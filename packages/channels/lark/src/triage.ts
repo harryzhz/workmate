@@ -393,6 +393,7 @@ export function shouldRunTriage(
   routerConfig: EffectiveRouterConfig,
   options?: { readonly hasActiveWorker?: boolean },
 ): boolean {
+  if (decision.steerMode === 'explicit') return false
   if (!routerConfig.enabled) return false
   if (decision.trigger === 'p2p') return false
   if (decision.trigger === 'peer-collab') return true

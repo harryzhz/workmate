@@ -14,6 +14,8 @@ export type {
   CodexRuntimeOptions,
   CodexSandboxMode,
   CodexStartOptions,
+  CodexSteerInput,
+  CodexSteerResult,
   CodexTokenUsage,
   CodexTransportFactoryOptions,
   CodexTurnEvent,

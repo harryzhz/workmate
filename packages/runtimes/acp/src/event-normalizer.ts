@@ -19,6 +19,7 @@ import type {
   AcpModelInfo,
   AcpPermissionOption,
   AcpPermissionRequest,
+  AcpSteeringMode,
   AcpThoughtLevelInfo,
   AcpTokenUsage,
   AcpTurnEvent,
@@ -76,6 +77,16 @@ export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
 
   const info = asRecord(root.agentInfo)
   const protocolVersion = asNumber(root.protocolVersion)
+  const rootMeta = asRecord(root._meta)
+  const steeringMeta = asRecord(rootMeta?.steering)
+  const capsMeta = asRecord(caps._meta)
+  const steering: AcpSteeringMode =
+    steeringMeta?.supported === true
+      ? 'extension'
+      : asRecord(capsMeta?.antigravity)
+        ? 'concurrent_prompt'
+        : 'none'
+
   return {
     ...(protocolVersion !== undefined ? { protocolVersion } : {}),
     agentCapabilities: {
@@ -83,6 +94,7 @@ export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
       resume,
       promptImage: promptCaps?.image === true,
       ...(closeSession ? { closeSession: true } : {}),
+      ...(steering !== 'none' ? { steering } : {}),
     },
     authMethods,
     ...(info ? { agentInfo: { name: asString(info.name), version: asString(info.version) } } : {}),

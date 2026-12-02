@@ -2000,4 +2000,166 @@ describe('AcpRuntimeClient prompt idle timeout', () => {
     })
     await client.close()
   })
+
+  it('steers an active turn via _session/steering when agent advertises steering extension and handles promptRequired fallback', async () => {
+    const steerRequests: Array<Record<string, unknown>> = []
+    let finishPrompt: (() => void) | undefined
+    let steerResponse: Record<string, unknown> = { outcome: 'injected' }
+
+    const transport = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true },
+            _meta: { steering: { supported: true } },
+          },
+        })
+      } else if (msg.method === 'session/new') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_ext_steer' } })
+      } else if (msg.method === 'session/prompt') {
+        const promptId = msg.id
+        finishPrompt = () => {
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp_ext_steer',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done with steer' } },
+            },
+          })
+          t.emit({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } })
+        }
+      } else if (msg.method === '_session/steering') {
+        steerRequests.push((msg.params ?? {}) as Record<string, unknown>)
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: steerResponse })
+      }
+    })
+
+    const client = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'claude-agent-acp',
+      args: [],
+      transportFactory: () => transport,
+    })
+    await client.startOrResume()
+    expect(client.steeringMode).toBe('extension')
+
+    const runPromise = client.runTurn([{ type: 'text', text: 'first prompt' }])
+    await Promise.resolve()
+
+    const steered = await client.steerTurn([{ type: 'text', text: 'mid-turn supplement' }])
+    expect(steered).toEqual({ status: 'steered' })
+    expect(steerRequests).toEqual([
+      {
+        sessionId: 'acp_ext_steer',
+        prompt: [{ type: 'text', text: 'mid-turn supplement' }],
+        _meta: { steering: { idleBehavior: 'promptRequired' } },
+      },
+    ])
+
+    steerResponse = { outcome: 'promptRequired', reason: 'noRunningTurn' }
+    expect(await client.steerTurn([{ type: 'text', text: 'late race' }])).toEqual({
+      status: 'not-running',
+    })
+
+    finishPrompt?.()
+    const res = await runPromise
+    expect(res.text).toBe('Done with steer')
+    expect(res.stopReason).toBe('end_turn')
+    await client.close()
+  })
+
+  it('steers an active turn via overlapping session/prompt takeover (Antigravity ACP) without prematurely settling the superseded prompt', async () => {
+    const promptIds: Array<number | string> = []
+    let finishSecondPrompt: (() => void) | undefined
+
+    const transport = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: {
+              loadSession: true,
+              _meta: { antigravity: { tier: true } },
+            },
+          },
+        })
+      } else if (msg.method === 'session/new') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_agy_steer' } })
+      } else if (msg.method === 'session/prompt') {
+        promptIds.push(msg.id!)
+        if (promptIds.length === 1) {
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp_agy_steer',
+              update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking...' } },
+            },
+          })
+        } else if (promptIds.length === 2) {
+          // Antigravity ACP immediately resolves superseded prompt #1 with bare end_turn
+          // and keeps streaming under prompt #2 until final completion.
+          t.emit({ jsonrpc: '2.0', id: promptIds[0], result: { stopReason: 'end_turn' } })
+          const secondId = msg.id
+          finishSecondPrompt = () => {
+            t.emit({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'acp_agy_steer',
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: 'Combined result + STEER_TOKEN' },
+                },
+              },
+            })
+            t.emit({
+              jsonrpc: '2.0',
+              id: secondId,
+              result: {
+                stopReason: 'end_turn',
+                usage: { inputTokens: 1000, outputTokens: 200 },
+              },
+            })
+          }
+        }
+      }
+    })
+
+    const client = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agy',
+      args: [],
+      transportFactory: () => transport,
+    })
+    const handle = await client.openSession()
+    expect(handle.steeringMode).toBe('concurrent_prompt')
+
+    let turnSettled = false
+    const runPromise = handle.runTurn([{ type: 'text', text: 'run task' }]).then((r) => {
+      turnSettled = true
+      return r
+    })
+    await Promise.resolve()
+
+    const steerRes = await handle.steerTurn([{ type: 'text', text: 'add STEER_TOKEN' }])
+    expect(steerRes).toEqual({ status: 'steered' })
+    // Prompt #1 already returned end_turn, yet runPromise MUST remain open waiting on prompt #2.
+    await new Promise((r) => setTimeout(r, 10))
+    expect(turnSettled).toBe(false)
+
+    finishSecondPrompt?.()
+    const res = await runPromise
+    expect(turnSettled).toBe(true)
+    expect(res.text).toBe('Combined result + STEER_TOKEN')
+    expect(res.usage).toEqual({ inputTokens: 1000, outputTokens: 200 })
+    await handle.close()
+    await client.close()
+  })
 })
