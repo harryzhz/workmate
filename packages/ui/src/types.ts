@@ -445,6 +445,20 @@ export interface DirectoryBrowseResult {
   truncated: boolean
 }
 
+export type CardCallbackReadiness = 'ready' | 'missing' | 'unknown'
+
+export interface CardCallbackStatus {
+  status: CardCallbackReadiness
+  callbackType?: 'websocket' | 'webhook' | 'none'
+  subscribedCallbacks?: string[]
+  hasCustomWebhookUrl?: boolean
+  createSource?: string
+  checkedAtMs: number
+  autoSyncAttempted?: boolean
+  autoSyncError?: string
+  consoleUrl: string
+}
+
 export interface BotStatusView {
   botId: string
   botOpenId?: string
@@ -453,6 +467,7 @@ export interface BotStatusView {
   enabled: boolean
   lastEventAtMs?: number
   lastError?: string
+  cardCallback?: CardCallbackStatus
   activeBindings: number
 }
 
@@ -775,6 +790,10 @@ export interface BaselineEventSyncResult {
   skipped?: boolean
   addedEvents: string[]
   addedCallbacks: string[]
+  callbackReady?: boolean
+  callbackModeSwitched?: boolean
+  callbackError?: string
+  consoleCallbackUrl?: string
   version?: string
   message?: string
 }
@@ -872,12 +891,14 @@ export interface DiagnosticAlert {
     | 'storage_integrity'
     | 'wal_bloated'
     | 'bot_disconnected'
+    | 'card_callback_missing'
     | 'stale_lock_recovered'
   severity: 'info' | 'warning' | 'error'
   botId?: string
   title: string
   detail: string
   suggestion: string
+  actionUrl?: string
   timestampMs: number
 }
 

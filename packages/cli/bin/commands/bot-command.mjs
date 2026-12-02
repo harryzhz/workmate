@@ -25,6 +25,7 @@ const BOT_HELP = `用法：workmate bot <子命令> [选项]
   toggle <botId>                          切换数字伙伴启用状态
   reconnect <botId>                       重连数字伙伴飞书长连接
   sync-profile <botId>                    从飞书同步头像与名片简介
+  sync-events <botId> [--callbacks-only]  检测并自动补齐长连接基线事件与卡片回调（card.action.trigger）
   sync-chats <botId>                      同步该伙伴已加入的飞书群聊
   dream <botId> [--no-force]              立即触发一次 Auto-Dream 记忆整理
   delete <botId>                          删除数字伙伴（会话内调用需管理员审批确认）
@@ -459,6 +460,23 @@ export async function handleBotCommand({
       { retryOnReload: false },
     )
     printJson(toggled)
+    return
+  }
+
+  if (sub === 'sync-events') {
+    const botId = String(positionals[2] || flags.bot || '').trim()
+    if (!botId) throw new Error('用法：workmate bot sync-events <botId> [--callbacks-only]')
+    const callbacksOnly = Boolean(flags['callbacks-only'])
+    printJson(
+      await apiRequest(
+        endpoint,
+        'POST',
+        `/bots/${encodeURIComponent(botId)}/sync-events`,
+        { ...(callbacksOnly ? { callbacksOnly: true } : {}) },
+        adminHeaders(),
+        { retryOnReload: false },
+      ),
+    )
     return
   }
 

@@ -3,15 +3,18 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import {
+  attachCardCallbackGuideIfNeeded,
   buildLarkPostPayload,
   buildReplyCard,
   buildRouteKey,
   expandWorkingDir,
   formatReminderOutputWithMentions,
+  hasInteractiveCallbackElements,
   resolveEffectiveAgentRuntime,
   resolveEffectiveCardBot,
   resolveEffectiveWorkingDir,
   trimInvisibleText,
+  type LarkBotConfig,
   type LarkBotStatus,
   type LarkHistoryMessage,
   type LarkMessageDetail,
@@ -548,12 +551,13 @@ export class AgentToolFacade {
     }
 
     if (input.card) {
+      const preparedCard = await this.prepareInteractiveCardForBot(bot, input.card)
       const sent = await transport.sendProactiveMessage({
         receiveIdType,
         ...(receiveId ? { receiveId } : {}),
         ...(replyToMessageId ? { replyToMessageId, replyInThread } : {}),
         msgType: 'interactive',
-        content: JSON.stringify(input.card),
+        content: JSON.stringify(preparedCard),
       })
       syncImplicitThreadAlias(sent)
       if (sent.messageId) messageIds.push(sent.messageId)
@@ -1055,19 +1059,39 @@ export class AgentToolFacade {
     }
   }
 
+  private async prepareInteractiveCardForBot(
+    bot: LarkBotConfig,
+    card: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (!hasInteractiveCallbackElements(card)) {
+      return card
+    }
+    const callbackStatus =
+      (await this.host.connections.ensureFreshCardCallbackStatus?.(bot.id).catch(() => undefined)) ??
+      this.host.connections.getCardCallbackStatus?.(bot.id)
+    if (!callbackStatus || callbackStatus.status !== 'missing') {
+      return card
+    }
+    return attachCardCallbackGuideIfNeeded(card, {
+      larkAppId: bot.larkAppId,
+      callbackStatus,
+    })
+  }
+
   async sendOriginCard(
     origin: LarkReminderOrigin,
     card: Record<string, unknown>,
   ): Promise<{ readonly messageId?: string }> {
     const bot = this.host.store.getBot(origin.botId)
     if (!bot) return {}
+    const preparedCard = await this.prepareInteractiveCardForBot(bot, card)
     const transport = this.host.connections.transportFor(bot)
     if (origin.chatType === 'p2p' && origin.userOpenId) {
       const sent = await transport.sendProactiveMessage({
         receiveIdType: 'open_id',
         receiveId: origin.userOpenId,
         msgType: 'interactive',
-        content: JSON.stringify(card),
+        content: JSON.stringify(preparedCard),
       })
       return { ...(sent.messageId ? { messageId: sent.messageId } : {}) }
     }
@@ -1078,7 +1102,7 @@ export class AgentToolFacade {
       ...(inThread
         ? { replyToMessageId: origin.replyToMessageId!, replyMode: 'new-topic' as const }
         : { replyMode: 'chat' as const }),
-      card,
+      card: preparedCard,
     })
     return { ...(sent.messageId ? { messageId: sent.messageId } : {}) }
   }

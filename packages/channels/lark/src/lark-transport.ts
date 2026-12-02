@@ -2,6 +2,12 @@ import { extname } from 'node:path'
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
 import {
+  createReadyCardCallbackStatus,
+  createUnknownCardCallbackStatus,
+  evaluateCardCallbackFromAppInfo,
+  type LarkCardCallbackStatus,
+} from './card-callback-guide.js'
+import {
   COT_MAX_EVENTS_PER_BATCH,
   COT_REQUEST_TIMEOUT_MS,
   isCotAlreadyTerminalResponse,
@@ -52,6 +58,7 @@ export interface LarkBotProfile {
   readonly avatarUrl?: string
   readonly description?: string
   readonly creatorOpenId?: string
+  readonly cardCallback?: LarkCardCallbackStatus
 }
 
 export interface ListChatMembersOptions {
@@ -300,6 +307,8 @@ export class LarkBotTransport {
   private botDescription?: string
   private botCreatorOpenId?: string
   private remoteBotName?: string
+  private cardCallbackStatus?: LarkCardCallbackStatus
+  private cardCallbackObservedLive = false
   private connected = false
   private startedAtMs?: number
   private lastEventAtMs?: number
@@ -403,6 +412,25 @@ export class LarkBotTransport {
     })
   }
 
+  getCardCallbackStatus(): LarkCardCallbackStatus | undefined {
+    return this.cardCallbackStatus
+  }
+
+  setCardCallbackStatus(status: LarkCardCallbackStatus): void {
+    const next =
+      this.cardCallbackObservedLive && status.status !== 'ready'
+        ? createReadyCardCallbackStatus(this.bot.larkAppId, status)
+        : status
+    const changed =
+      this.cardCallbackStatus?.status !== next.status ||
+      this.cardCallbackStatus?.autoSyncError !== next.autoSyncError ||
+      this.cardCallbackStatus?.consoleUrl !== next.consoleUrl
+    this.cardCallbackStatus = next
+    if (changed) {
+      this.callbacks.onStatusChange?.()
+    }
+  }
+
   get state() {
     return {
       botId: this.bot.id,
@@ -412,6 +440,7 @@ export class LarkBotTransport {
       ...(this.botDescription ? { description: this.botDescription } : {}),
       ...(this.botCreatorOpenId ? { creatorOpenId: this.botCreatorOpenId } : {}),
       ...(this.remoteBotName ? { remoteBotName: this.remoteBotName } : {}),
+      ...(this.cardCallbackStatus ? { cardCallback: this.cardCallbackStatus } : {}),
       enabled: this.bot.enabled,
       connected: this.connected,
       botOpenId: this.botOpenId,
@@ -516,6 +545,12 @@ export class LarkBotTransport {
       'card.action.trigger': async (data: unknown) => {
         if (!ensureActiveOrCloseWs()) return {}
         this.lastEventAtMs = Date.now()
+        this.cardCallbackObservedLive = true
+        if (this.cardCallbackStatus?.status !== 'ready') {
+          this.setCardCallbackStatus(
+            createReadyCardCallbackStatus(this.bot.larkAppId, this.cardCallbackStatus),
+          )
+        }
         try {
           const event = this.normalizeCardAction(data)
           if (!event || !this.callbacks.onCardAction) return {}
@@ -768,6 +803,7 @@ export class LarkBotTransport {
     let avatarUrl = info?.avatar_url?.trim() || undefined
     let description: string | undefined
     let creatorOpenId: string | undefined
+    let cardCallback: LarkCardCallbackStatus | undefined
 
     try {
       const appRes = (await this.client.request({
@@ -780,6 +816,12 @@ export class LarkBotTransport {
           avatar_url?: string
           description?: string
           creator_id?: string
+          create_source?: string
+          callback_info?: {
+            callback_type?: string
+            request_url?: string
+            subscribed_callbacks?: string[]
+          }
           owner?: { type?: number; owner_id?: string }
           i18n?: Array<{ i18n_key?: string; name?: string; description?: string }>
         }
@@ -789,6 +831,12 @@ export class LarkBotTransport {
             avatar_url?: string
             description?: string
             creator_id?: string
+            create_source?: string
+            callback_info?: {
+              callback_type?: string
+              request_url?: string
+              subscribed_callbacks?: string[]
+            }
             owner?: { type?: number; owner_id?: string }
             i18n?: Array<{ i18n_key?: string; name?: string; description?: string }>
           }
@@ -818,9 +866,32 @@ export class LarkBotTransport {
         if (candidateCreator && candidateCreator.startsWith('ou_')) {
           creatorOpenId = candidateCreator
         }
+        const evaluated = evaluateCardCallbackFromAppInfo({
+          larkAppId: this.bot.larkAppId,
+          ...(app.callback_info ? { callbackInfo: app.callback_info } : {}),
+          ...(app.create_source ? { createSource: app.create_source } : {}),
+        })
+        cardCallback =
+          this.cardCallbackObservedLive && evaluated.status !== 'ready'
+            ? createReadyCardCallbackStatus(this.bot.larkAppId, evaluated)
+            : evaluated.status === 'missing' && this.cardCallbackStatus?.autoSyncAttempted
+              ? {
+                  ...evaluated,
+                  autoSyncAttempted: true,
+                  ...(this.cardCallbackStatus.autoSyncError
+                    ? { autoSyncError: this.cardCallbackStatus.autoSyncError }
+                    : {}),
+                  ...(this.cardCallbackStatus.consoleUrl
+                    ? { consoleUrl: this.cardCallbackStatus.consoleUrl }
+                    : {}),
+                }
+              : evaluated
       }
     } catch {
       // Optional scope (application:application:self_manage); degrade gracefully.
+      if (!this.cardCallbackStatus) {
+        cardCallback = createUnknownCardCallbackStatus(this.bot.larkAppId)
+      }
     }
 
     if (openId) this.botOpenId = openId
@@ -828,14 +899,16 @@ export class LarkBotTransport {
     if (avatarUrl) this.botAvatarUrl = avatarUrl
     if (description) this.botDescription = description
     if (creatorOpenId) this.botCreatorOpenId = creatorOpenId
+    if (cardCallback) this.cardCallbackStatus = cardCallback
     const profile: LarkBotProfile = {
       ...(openId ? { openId } : {}),
       ...(name ? { name } : {}),
       ...(avatarUrl ? { avatarUrl } : {}),
       ...(description ? { description } : {}),
       ...(creatorOpenId ? { creatorOpenId } : {}),
+      ...(cardCallback ? { cardCallback } : {}),
     }
-    if (openId || avatarUrl || name || description || creatorOpenId) {
+    if (openId || avatarUrl || name || description || creatorOpenId || cardCallback) {
       this.callbacks.onBotProfile?.(profile)
     }
     return profile

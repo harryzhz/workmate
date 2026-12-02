@@ -55,6 +55,7 @@ import type {
   TriageDefaultsPayload,
 } from '../types.js'
 import { AgentRuntimeFields } from './AgentRuntimeFields.js'
+import { BotCardCallbackSetting } from './BotCardCallbackSetting.js'
 import { ChatSearchPicker } from './ChatSearchPicker.js'
 import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
@@ -537,7 +538,7 @@ function CreateBotDialog({
   const [createMode, setCreateMode] = useState<'auto' | 'existing'>('auto')
   const [autoProtocol, setAutoProtocol] = useState<'open_platform' | 'device_flow'>('open_platform')
   const [existingSource, setExistingSource] = useState<'open_platform' | 'manual'>('open_platform')
-  const [syncBaselineEvents, setSyncBaselineEvents] = useState(false)
+  const [syncBaselineEvents, setSyncBaselineEvents] = useState(true)
   const [draft, setDraft] = useState<BotConfig>(() =>
     newBotConfig(runtimes.find((r) => r.isDefault) ?? runtimes[0], models, runtimes),
   )
@@ -915,11 +916,11 @@ function CreateBotDialog({
                 />
                 {isOpAuthenticated ? (
                   <SettingRow
-                    title="补齐基线事件订阅"
-                    desc="导入时自动补订收发与撤回消息等长连接事件并发布新版本"
+                    title="补齐基线事件与卡片回调"
+                    desc="导入时自动开启长连接消息事件与卡片回传交互（card.action.trigger）并发布版本"
                   >
                     <Switch
-                      label="补齐基线事件订阅"
+                      label="补齐基线事件与卡片回调"
                       checked={syncBaselineEvents}
                       onChange={setSyncBaselineEvents}
                     />
@@ -1325,6 +1326,14 @@ function EditBotDialog({
           <SettingRow title="App Secret" desc="留空保持原密钥不变">
             <TextField value={draft.larkAppSecret ?? ''} onChange={(larkAppSecret) => patch({ larkAppSecret })} placeholder="••••••••" secret mono />
           </SettingRow>
+          <BotCardCallbackSetting
+            botId={existingId}
+            larkAppId={draft.larkAppId}
+            status={target.status?.cardCallback}
+            openPlatformAuthenticated={Boolean(auth?.openPlatform.authenticated)}
+            onSynced={onSynced}
+            onError={setError}
+          />
           <SettingRow title="工作目录">
             <DirectoryField
               value={draft.defaultWorkingDir}

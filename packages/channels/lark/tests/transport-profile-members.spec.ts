@@ -58,14 +58,55 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
     })
 
     const profile = await transport.fetchBotProfile()
-    expect(profile).toEqual({
+    expect(profile).toMatchObject({
       openId: 'ou_bot_self',
       name: 'AlphaBot',
       avatarUrl: 'https://cdn.example.com/bot-alpha.png',
       description: '24 小时在线研发协作分身',
+      cardCallback: {
+        status: 'missing',
+        callbackType: 'none',
+        subscribedCallbacks: [],
+        consoleUrl: 'https://open.feishu.cn/app/cli_alpha_001/event?tab=callback',
+      },
     })
     expect(observedProfiles).toHaveLength(1)
     expect(transport.state.description).toBe('24 小时在线研发协作分身')
+    expect(transport.state.cardCallback?.status).toBe('missing')
+  })
+
+  it('marks cardCallback ready when application/v6 reports websocket card.action.trigger', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const client = (transport as unknown as { client: { request: ReturnType<typeof vi.fn> } }).client
+    client.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return { bot: { open_id: 'ou_bot_self', app_name: 'AlphaBot' } }
+      }
+      if (req.url.startsWith('/open-apis/application/v6/applications/')) {
+        return {
+          data: {
+            app: {
+              app_name: 'AlphaBot',
+              create_source: 'developer_console',
+              callback_info: {
+                callback_type: 'websocket',
+                subscribed_callbacks: ['card.action.trigger'],
+              },
+            },
+          },
+        }
+      }
+      return {}
+    })
+
+    const profile = await transport.fetchBotProfile()
+    expect(profile.cardCallback).toMatchObject({
+      status: 'ready',
+      callbackType: 'websocket',
+      subscribedCallbacks: ['card.action.trigger'],
+      createSource: 'developer_console',
+    })
+    expect(transport.getCardCallbackStatus()?.status).toBe('ready')
   })
 
   it('classifies is_agent=true as bot, enriches 41050 human avatars via directory lookup, and resolves peer bot avatars', async () => {

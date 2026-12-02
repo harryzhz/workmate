@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { basename, join, parse, resolve } from 'node:path'
 import { z } from 'zod'
+import type { LarkCardCallbackStatus } from './card-callback-guide.js'
 import {
   DEFAULT_GROUP_COLLAB_CONFIG,
   GroupCollabConfigSchema,
@@ -1322,6 +1323,7 @@ export interface LarkBotStatus {
   readonly lastEventAtMs?: number
   readonly lastError?: string
   readonly activeBindings: number
+  readonly cardCallback?: LarkCardCallbackStatus
 }
 
 export {
