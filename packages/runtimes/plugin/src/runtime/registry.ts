@@ -59,6 +59,8 @@ function profileCacheKey(runtimeId: string, profileId?: string): string {
   return profileId ? `${runtimeId}:${profileId}` : runtimeId
 }
 
+const MAX_EXTERNAL_SESSION_INDEX_ENTRIES = 2000
+
 /**
  * Enabled external runtimes keyed by id (= agent preset id), plus managed launch profiles
  * and optional dynamically exposed profile presets (`<runtimeId>:<profileId>`).
@@ -306,7 +308,15 @@ export class ExternalRuntimeRegistry {
     const ext = externalId.trim()
     const sid = sessionId.trim()
     if (!ext || !sid) return
+    if (this.externalSessionIndex.has(ext)) {
+      this.externalSessionIndex.delete(ext)
+    }
     this.externalSessionIndex.set(ext, sid)
+    while (this.externalSessionIndex.size > MAX_EXTERNAL_SESSION_INDEX_ENTRIES) {
+      const oldest = this.externalSessionIndex.keys().next().value
+      if (oldest === undefined) break
+      this.externalSessionIndex.delete(oldest)
+    }
   }
 
   resolveSessionIdByExternalId(externalId: string): string | undefined {
@@ -317,6 +327,9 @@ export class ExternalRuntimeRegistry {
 
   async dispose(options: ExternalRuntimeRegistryDisposeOptions = {}): Promise<void> {
     const preserve = Boolean(options.preserveForHotReload && options.handoffScopeKey)
+    if (!preserve) {
+      this.externalSessionIndex.clear()
+    }
     await Promise.all(
       [...this.runtimes.values()].map(async (def) => {
         if (preserve && def.disposeForHotReload) {

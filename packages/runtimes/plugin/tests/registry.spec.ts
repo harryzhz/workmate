@@ -217,4 +217,24 @@ describe('Config schema + registry', () => {
       createExternalRuntimeRegistry([{ id: 'claude-2', command: 'claude-acp', providerId: 'claude-code-cli' }]),
     ).toThrow(/share provider id "claude-code-cli"/)
   })
+
+  it('bounds externalSessionIndex and clears it on non-hot-reload dispose', async () => {
+    const registry = createExternalRuntimeRegistry([], { enableDiscovery: false })
+    for (let i = 0; i < 2005; i += 1) {
+      registry.registerExternalSession(`ext-${i}`, `session-${i}`)
+    }
+    expect(registry.resolveSessionIdByExternalId('ext-0')).toBeUndefined()
+    expect(registry.resolveSessionIdByExternalId('ext-4')).toBeUndefined()
+    expect(registry.resolveSessionIdByExternalId('ext-5')).toBe('session-5')
+    expect(registry.resolveSessionIdByExternalId('ext-2004')).toBe('session-2004')
+
+    // Re-registering an existing key refreshes its recency before evicting older entries.
+    registry.registerExternalSession('ext-5', 'session-5-updated')
+    registry.registerExternalSession('ext-2005', 'session-2005')
+    expect(registry.resolveSessionIdByExternalId('ext-5')).toBe('session-5-updated')
+    expect(registry.resolveSessionIdByExternalId('ext-6')).toBeUndefined()
+
+    await registry.dispose()
+    expect(registry.resolveSessionIdByExternalId('ext-2005')).toBeUndefined()
+  })
 })
