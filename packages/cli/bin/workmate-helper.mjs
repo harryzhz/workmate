@@ -421,22 +421,33 @@ async function apiRequest(endpoint, method, path, body, extraHeaders, options = 
   }
 }
 
-function loadOperatorToken(flags, endpoint) {
+function resolveOperatorTokenPath(flags, endpoint) {
+  const explicitDir = flags['data-dir'] ? resolveDataDir(flags['data-dir']) : undefined
+  const dataDir = explicitDir || endpoint?.dataDir || resolveDataDir()
+  return join(dataDir, 'operator-token')
+}
+
+function tryLoadOperatorToken(flags, endpoint) {
   const envToken = process.env.WORKMATE_OPERATOR_TOKEN?.trim()
   if (envToken && envToken.length >= 32) {
     return envToken
   }
-  const explicitDir = flags['data-dir'] ? resolveDataDir(flags['data-dir']) : undefined
-  const dataDir = explicitDir || endpoint?.dataDir || resolveDataDir()
-  const tokenFile = join(dataDir, 'operator-token')
+  const tokenFile = resolveOperatorTokenPath(flags, endpoint)
+  if (!existsSync(tokenFile)) {
+    return undefined
+  }
+  const token = readFileSync(tokenFile, 'utf8').trim()
+  return token.length >= 32 ? token : undefined
+}
+
+function loadOperatorToken(flags, endpoint) {
+  const token = tryLoadOperatorToken(flags, endpoint)
+  if (token) return token
+  const tokenFile = resolveOperatorTokenPath(flags, endpoint)
   if (!existsSync(tokenFile)) {
     throw new Error(`未找到本机运维凭证 (${tokenFile})，请确认 WorkMate 服务已启动。`)
   }
-  const token = readFileSync(tokenFile, 'utf8').trim()
-  if (token.length < 32) {
-    throw new Error(`本机运维凭证无效：${tokenFile}`)
-  }
-  return token
+  throw new Error(`本机运维凭证无效：${tokenFile}`)
 }
 
 async function readPipedStdin() {
@@ -981,7 +992,13 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId, admi
   )
 }
 
-async function handleReminderCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal) {
+async function handleReminderCommand(
+  endpoint,
+  positionals,
+  flags,
+  sessionId,
+  optionalOperatorHeaders,
+) {
   const sub = positionals[1] ?? 'list'
   if (sub === 'list') {
     const status = String(flags.status || 'active').trim()
@@ -1050,15 +1067,21 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId, ad
         : undefined
     const mentions = flags.mention !== undefined ? parseMentions(flags.mention) : undefined
     const ccMentions = flags.cc !== undefined ? parseMentions(flags.cc) : undefined
-    const data = await apiRequest(endpoint, 'PUT', `/reminders/${encodeURIComponent(reminderId)}`, {
-      ...(sessionId ? { sessionId } : {}),
-      ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
-      ...(flags.at !== undefined ? { at: String(flags.at) } : {}),
-      ...(flags.reason !== undefined ? { reason: String(flags.reason) } : {}),
-      ...(prompt !== undefined ? { prompt } : {}),
-      ...(mentions !== undefined ? { mentions } : {}),
-      ...(ccMentions !== undefined ? { ccMentions } : {}),
-    })
+    const data = await apiRequest(
+      endpoint,
+      'PUT',
+      `/reminders/${encodeURIComponent(reminderId)}`,
+      {
+        ...(sessionId ? { sessionId } : {}),
+        ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
+        ...(flags.at !== undefined ? { at: String(flags.at) } : {}),
+        ...(flags.reason !== undefined ? { reason: String(flags.reason) } : {}),
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(mentions !== undefined ? { mentions } : {}),
+        ...(ccMentions !== undefined ? { ccMentions } : {}),
+      },
+      optionalOperatorHeaders(),
+    )
     printJson(data)
     return
   }
@@ -1071,7 +1094,7 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId, ad
       'POST',
       `/reminders/${encodeURIComponent(reminderId)}/${sub}`,
       undefined,
-      isHostTerminal ? adminHeaders() : undefined,
+      optionalOperatorHeaders(),
     )
     printJson(data)
     return
@@ -1086,7 +1109,7 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId, ad
         'DELETE',
         `/reminders/${encodeURIComponent(reminderId)}`,
         undefined,
-        isHostTerminal ? adminHeaders() : undefined,
+        optionalOperatorHeaders(),
         { retryOnReload: false },
       ),
     )
@@ -1096,9 +1119,17 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId, ad
   throw new Error(`未知的 reminder 子命令 "${sub}"（支持 list | create | update | cancel | run | delete）`)
 }
 
-async function handleScheduleCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal) {
+async function handleScheduleCommand(
+  endpoint,
+  positionals,
+  flags,
+  sessionId,
+  adminHeaders,
+  optionalOperatorHeaders,
+  hasHostOperatorToken,
+) {
   const sub = positionals[1] ?? 'list'
-  const useConsoleAdmin = isHostTerminal || Boolean(flags.admin)
+  const useConsoleAdmin = Boolean(flags.admin) || hasHostOperatorToken
   if (sub === 'list') {
     printJson(await apiRequest(endpoint, 'GET', '/schedules'))
     return
@@ -1282,7 +1313,7 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId, ad
         ...(flags.intermediate ? { sendIntermediateMessages: true } : {}),
         ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
       },
-      isHostTerminal ? adminHeaders() : undefined,
+      optionalOperatorHeaders(),
     )
     printJson(data)
     return
@@ -1296,7 +1327,7 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId, ad
         'POST',
         `/schedules/${encodeURIComponent(scheduleId)}/run`,
         undefined,
-        isHostTerminal ? adminHeaders() : undefined,
+        optionalOperatorHeaders(),
       ),
     )
     return
@@ -1430,6 +1461,12 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   )
   const isHostTerminal = !inAgentSession && !sessionId
   const loadOperatorHeaders = () => ({ 'x-workmate-operator': loadOperatorToken(flags, endpoint) })
+  const optionalOperatorHeaders = () => {
+    if (!isHostTerminal) return undefined
+    const token = tryLoadOperatorToken(flags, endpoint)
+    return token ? { 'x-workmate-operator': token } : undefined
+  }
+  const hasHostOperatorToken = isHostTerminal && Boolean(tryLoadOperatorToken(flags, endpoint))
   const adminHeaders = () => (isHostTerminal ? loadOperatorHeaders() : undefined)
 
   if (cmd === 'bot') {
@@ -1926,12 +1963,20 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   }
 
   if (cmd === 'reminder') {
-    await handleReminderCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal)
+    await handleReminderCommand(endpoint, positionals, flags, sessionId, optionalOperatorHeaders)
     return
   }
 
   if (cmd === 'schedule') {
-    await handleScheduleCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal)
+    await handleScheduleCommand(
+      endpoint,
+      positionals,
+      flags,
+      sessionId,
+      adminHeaders,
+      optionalOperatorHeaders,
+      hasHostOperatorToken,
+    )
     return
   }
 
