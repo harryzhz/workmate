@@ -295,8 +295,6 @@ export interface LarkConversationContextInput {
    * must not be repeated.
    */
   readonly quoteAlreadyInSession?: boolean
-  /** True when injected mid-turn as a live steering supplement to an already-running turn. */
-  readonly isMidTurnSteer?: boolean
 }
 
 export function composeLarkContextReminder(input: LarkConversationContextInput): string {
@@ -311,7 +309,6 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
     `chat_id="${escapeXmlAttr(msg.chatId)}"`,
     ...(input.chatName ? [`chat_name="${escapeXmlAttr(input.chatName)}"`] : []),
     ...(input.trigger ? [`trigger="${escapeXmlAttr(input.trigger)}"`] : []),
-    ...(input.isMidTurnSteer ? ['mid_turn_steer="true"'] : []),
     `message_id="${escapeXmlAttr(msg.messageId)}"`,
     ...(msg.rootId || msg.threadId
       ? [`thread_id="${escapeXmlAttr((msg.rootId || msg.threadId)!)}"`]
@@ -388,16 +385,7 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
   if (recentContextImagesBlock) {
     bodyLines.push(recentContextImagesBlock)
   }
-  if (input.isMidTurnSteer) {
-    bodyLines.push(
-      input.allowSilentEmptyReply === false
-        ? '补充说明：这是用户在当前轮次执行中途发来的实时补充信息，请结合你当前已推进的工作立即纳入处理并在本轮最终回复中一并回应，无需重复已完成的前序步骤（本轮禁止静默跳过）。'
-        : '补充说明：这是用户在当前轮次执行中途发来的实时补充信息，请结合你当前已推进的工作立即纳入处理并在本轮最终回复中一并回应，无需重复已完成的前序步骤。',
-    )
-  }
-  if (input.isMidTurnSteer && input.allowSilentEmptyReply === false) {
-    // Explicit/non-silent mid-turn supplement already declares the no-silence rule above.
-  } else if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
+  if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
     bodyLines.push(
       `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`,
     )

@@ -118,16 +118,11 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
   if (!registry.executingTurnBySession.has(sessionId)) return false
   if (acquired.agent.status !== 'running') return false
 
-  const content = await hydrator.buildBatchPrompt(
-    bot,
+  const content = await hydrator.buildMidTurnSteerContent(
     transport,
-    [selfItem],
-    decision,
-    false,
-    resolvedChatName,
+    selfItem,
     sessionId,
     acquired.agent.session,
-    { isMidTurnSteer: true },
   )
   if (activeTurn.settled || host.isDisposed()) return false
   if (!registry.executingTurnBySession.has(sessionId) || acquired.agent.status !== 'running') {
@@ -176,6 +171,10 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
 
   if (decision.steerMode === 'explicit' || !decision.allowSilentEmptyReply) {
     registry.markSessionTurnsNonSilent(sessionId)
+  }
+
+  if (!msg.localBusSynthetic && msg.messageId) {
+    hydrator.recordSentLarkMessage(sessionId, acquired.agent.session, msg.messageId)
   }
 
   registry.claimActiveTurn(activeTurn, 'completed')
