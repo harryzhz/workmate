@@ -57,6 +57,7 @@ export interface ExternalRuntimeSummary {
   readonly recommendedTierRouting?: Readonly<
     Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   >
+  readonly skillDirs?: readonly string[]
 }
 
 export interface ExternalModelMeta {
@@ -149,6 +150,7 @@ interface RawExposedPresetRow {
 interface ExternalRuntimeDirectory {
   list(): readonly ExternalRuntimeSummary[]
   get(id: string): ExternalRuntimeSummary | undefined
+  listSkillDirs?(): readonly string[]
   listModelsForProvider?(providerId: string): Promise<readonly ExternalModelMeta[] | undefined>
   listExposedPresets?(): readonly RawExposedPresetRow[]
   getProfileCapabilities?(runtimeId: string): RuntimeProfileCapabilities | undefined
@@ -231,6 +233,7 @@ export interface RuntimeOption {
   readonly recommendedTierRouting?: Readonly<
     Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   >
+  readonly skillDirs?: readonly string[]
   readonly isDefault: boolean
   readonly broken?: string
 }
@@ -791,6 +794,7 @@ export class RuntimeCatalog {
         ...(ext.recommendedTierRouting
           ? { recommendedTierRouting: ext.recommendedTierRouting }
           : {}),
+        ...(ext.skillDirs?.length ? { skillDirs: ext.skillDirs } : {}),
       }
       if (!profileSupport) {
         return {
@@ -864,6 +868,29 @@ export class RuntimeCatalog {
       }
     }
     return [...keys]
+  }
+
+  /**
+   * Extra agent-specific global skills root directories advertised by enabled external
+   * runtimes that do not discover skills from `$AGENTS_HOME/skills` (e.g. Claude Code).
+   */
+  listSkillDirs(): readonly string[] {
+    const dir = this.directory()
+    if (!dir) return []
+    const dirs = new Set<string>()
+    const add = (raw: string): void => {
+      const clean = raw.trim()
+      if (clean) dirs.add(clean)
+    }
+    if (typeof dir.listSkillDirs === 'function') {
+      for (const p of dir.listSkillDirs()) add(p)
+      return [...dirs]
+    }
+    const list = typeof dir.list === 'function' ? dir.list() : []
+    for (const ext of list) {
+      for (const p of ext.skillDirs ?? []) add(p)
+    }
+    return [...dirs]
   }
 
   resolveSessionIdByExternalId(externalId: string): string | undefined {

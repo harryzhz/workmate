@@ -1159,6 +1159,7 @@ export interface RuntimeOption {
   autoAuthMethodByEnv?: Record<string, string>
   preferredForNewBot?: RuntimeNewBotPreference
   recommendedTierRouting?: Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
+  skillDirs?: string[]
   isDefault: boolean
   broken?: string
 }

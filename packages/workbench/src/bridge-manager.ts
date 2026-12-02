@@ -570,18 +570,38 @@ export class LarkBridgeManager {
     }
   }
 
+  syncLocalCliAndSkill(): void {
+    if (this.config.autoInstallCliAndSkill === false) return
+    installLocalCliAndSkill(this.config.dataDir, this.cliAuth.endpointFile, {
+      logger: this.ctx.logger,
+      extraSkillDirs: this.runtimes.listSkillDirs(),
+      ...(this.config.syncGlobalCliAndSkill !== undefined
+        ? { syncGlobalPaths: this.config.syncGlobalCliAndSkill }
+        : {}),
+    })
+  }
+
   async start(): Promise<void> {
     this.phase = 'starting'
     await this.acquireInstanceLock()
     this.persistCliEndpointIfReady()
 
     this.sessionViewer.attachToHost()
-    if (this.config.autoInstallCliAndSkill !== false) {
-      installLocalCliAndSkill(this.config.dataDir, this.cliAuth.endpointFile, {
-        logger: this.ctx.logger,
-        ...(this.config.syncGlobalCliAndSkill !== undefined
-          ? { syncGlobalPaths: this.config.syncGlobalCliAndSkill }
-          : {}),
+    this.syncLocalCliAndSkill()
+    if (typeof this.ctx.inject === 'function') {
+      let runtimeSyncDisposed = false
+      const runtimeFork = this.ctx.inject(['externalRuntimes' as never], () => {
+        if (runtimeSyncDisposed || this.disposed) return
+        this.persistCliEndpointIfReady()
+        this.syncLocalCliAndSkill()
+      })
+      this.disposers.push(() => {
+        runtimeSyncDisposed = true
+        try {
+          ;(runtimeFork as { dispose?: () => void } | undefined)?.dispose?.()
+        } catch {
+          // Ignore fork dispose errors during shutdown.
+        }
       })
     }
 

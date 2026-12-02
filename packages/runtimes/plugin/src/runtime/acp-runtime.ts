@@ -38,6 +38,7 @@ import {
 import {
   contextWindowFor,
   expandRuntimeCwd,
+  resolveRuntimeSkillDirs,
   type ExternalRuntimeSpec,
 } from './config.js'
 import { toRuntimeSummary, type ExternalRuntimeDefinition } from './definition.js'
@@ -393,6 +394,7 @@ export function createAcpRuntime(
     getLiveAuthMethods: () => cachedAuthMethods,
     getProfileCapabilities: () => resolveProfileCapabilities(spec, cachedAuthMethods),
     resolveProfileDefaults: (profile) => resolveProfileDefaults(spec, profile),
+    resolveSkillDirs: (profiles, opts) => resolveRuntimeSkillDirs(spec, profiles, opts),
     async probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]> {
       const plan = resolveRuntimeLaunchPlan(spec, profile)
       const snapshot = pool

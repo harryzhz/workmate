@@ -59,10 +59,24 @@ export interface ExternalRuntimeSpec extends ExternalRuntimeConfig {
   /** Declarative launch profile UI/resolver capabilities. */
   readonly profileCapabilitiesSpec?: RuntimeProfileCapabilitiesSpec
   /**
+   * Declarative global skills root locations for runtimes that do not discover
+   * skills from the standard `~/.agents/skills` path (e.g. Claude Code).
+   */
+  readonly skillLocations?: readonly RuntimeSkillLocation[]
+  /**
    * Share a single multiplexed ACP child process per `(instance, runtime, profile)`
    * with isolated data directory storage (used for Antigravity `agy acp`).
    */
   readonly poolProcesses?: boolean
+}
+
+export interface RuntimeSkillLocation {
+  /** Default skills root directory when no env override is active (supports `~`), e.g. `~/.claude/skills`. */
+  readonly defaultDir: string
+  /** Optional env var holding this runtime's config/home root (e.g. `CLAUDE_CONFIG_DIR`). */
+  readonly envHomeKey?: string
+  /** Subdirectory under `envHomeKey` (defaults to `'skills'`). */
+  readonly envSubdir?: string
 }
 
 const CODEX_FALLBACK_MODELS: readonly CatalogModelEntry[] = [
@@ -248,6 +262,9 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     defaultReasoningEffort: '',
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: CLAUDE_CODE_FALLBACK_MODELS,
+    skillLocations: [
+      { defaultDir: '~/.claude/skills', envHomeKey: 'CLAUDE_CONFIG_DIR', envSubdir: 'skills' },
+    ],
     profileCapabilitiesSpec: {
       supportsCliProfile: false,
       supportsConfigFile: true,
@@ -335,8 +352,70 @@ function mergeRuntime(base: ExternalRuntimeSpec, override: ExternalRuntimeOverri
       : base.profiles
         ? { profiles: base.profiles }
         : {}),
+    ...(override.skillDirs && override.skillDirs.length > 0
+      ? { skillDirs: [...override.skillDirs] }
+      : base.skillDirs
+        ? { skillDirs: base.skillDirs }
+        : {}),
     fallbackModels: base.fallbackModels,
   }
+}
+
+function expandPathForHome(rawPath: string, homeDir: string): string {
+  const trimmed = rawPath.trim()
+  if (!trimmed) return ''
+  if (trimmed === '~') return homeDir
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homeDir, trimmed.slice(2))
+  }
+  return resolve(trimmed)
+}
+
+/**
+ * Resolve all extra agent-specific global skills root directories for a runtime,
+ * combining built-in `skillLocations` (with runtime/host/profile env overrides such
+ * as `CLAUDE_CONFIG_DIR`) and any user-configured `skillDirs`.
+ */
+export function resolveRuntimeSkillDirs(
+  spec: Pick<ExternalRuntimeSpec, 'env' | 'skillLocations' | 'skillDirs'>,
+  profiles: readonly { readonly env?: Readonly<Record<string, string>> }[] = [],
+  options: { readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv } = {},
+): string[] {
+  const homeDir = options.homeDir ?? homedir()
+  const hostEnv = options.env ?? process.env
+  const dirs = new Set<string>()
+
+  const addDir = (raw?: string): void => {
+    const expanded = raw ? expandPathForHome(raw, homeDir) : ''
+    if (expanded) dirs.add(expanded)
+  }
+
+  for (const loc of spec.skillLocations ?? []) {
+    const subdir = loc.envSubdir?.trim() || 'skills'
+    const baseEnvHome = loc.envHomeKey
+      ? spec.env[loc.envHomeKey]?.trim() || hostEnv[loc.envHomeKey]?.trim()
+      : undefined
+    if (baseEnvHome) {
+      addDir(join(expandPathForHome(baseEnvHome, homeDir), subdir))
+    } else {
+      addDir(loc.defaultDir)
+    }
+
+    if (loc.envHomeKey) {
+      for (const profile of profiles) {
+        const profileEnvHome = profile.env?.[loc.envHomeKey]?.trim()
+        if (profileEnvHome) {
+          addDir(join(expandPathForHome(profileEnvHome, homeDir), subdir))
+        }
+      }
+    }
+  }
+
+  for (const raw of spec.skillDirs ?? []) {
+    addDir(raw)
+  }
+
+  return [...dirs]
 }
 
 /** Merge user runtime entries over the built-ins by id; new ids add ACP (or codex) runtimes. */

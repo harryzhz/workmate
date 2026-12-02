@@ -28,6 +28,7 @@ export interface ExternalRuntimeSummary {
   readonly recommendedTierRouting?: Readonly<
     Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   >
+  readonly skillDirs?: readonly string[]
 }
 
 /** Public summary for a profile dynamically exposed as a top-level DSH preset. */
@@ -58,6 +59,10 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
   resolveProfileDefaults?(
     profile: ExternalRuntimeProfile,
   ): { readonly defaultModel?: string; readonly defaultReasoningEffort?: string }
+  resolveSkillDirs?(
+    profiles?: readonly ExternalRuntimeProfile[],
+    options?: { readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  ): readonly string[]
   probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]>
   createDriver(host: ExternalRuntimeHost): ExternalRuntimeDriver
   invalidateProfile?(profileId?: string): Promise<void>
@@ -94,5 +99,6 @@ export function toRuntimeSummary(source: ExternalRuntimeSummary): ExternalRuntim
           },
         }
       : {}),
+    ...(source.skillDirs?.length ? { skillDirs: [...source.skillDirs] } : {}),
   }
 }
