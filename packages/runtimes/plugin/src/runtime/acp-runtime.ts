@@ -30,6 +30,7 @@ import {
   stashAcpPoolForHotReload,
 } from '../runtime-handoff.js'
 import {
+  ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
   detectAcpExecutorError,
   resolveDefaultInstanceScopeKey,
@@ -53,6 +54,7 @@ export interface CreateAcpRuntimeOptions {
   readonly onWarn?: (message: string) => void
   readonly pool?: AcpRuntimePool
   readonly handoffScopeKey?: string
+  readonly knownProfileIds?: readonly string[]
 }
 
 async function extractAcpPromptBlocks(
@@ -184,6 +186,9 @@ async function executeAcpHandleSteer(
   messages: readonly UserMessage[],
   signal?: AbortSignal,
 ): Promise<ExternalSteerResult> {
+  if (typeof handle.steerTurn !== 'function') {
+    return { status: 'unsupported' }
+  }
   const effectiveSignal = signal ?? new AbortController().signal
   const promptBlocks = await extractAcpPromptBlocks(ctx, messages, effectiveSignal)
   const res = await handle.steerTurn(promptBlocks, signal)
@@ -342,28 +347,49 @@ export function createAcpRuntime(
     !options.pool && spec.poolProcesses && options.handoffScopeKey
       ? claimAcpPoolFromHotReload(options.handoffScopeKey, spec.id)
       : undefined
-  if (reclaimedPool) {
-    reclaimedPool.rebindConfig({
+  const reclaimedProtocolVersion = (reclaimedPool as { readonly protocolVersion?: number } | undefined)
+    ?.protocolVersion
+  const compatibleReclaimedPool =
+    reclaimedPool && reclaimedProtocolVersion === ACP_POOL_PROTOCOL_VERSION
+      ? reclaimedPool
+      : undefined
+  const legacyPredecessorPool =
+    reclaimedPool && !compatibleReclaimedPool ? reclaimedPool : undefined
+
+  if (compatibleReclaimedPool) {
+    compatibleReclaimedPool.rebindConfig({
       spec,
       ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
       ...(options.onWarn ? { logger: options.onWarn } : {}),
+      clientFactory: (opts) => new AcpRuntimeClient(opts),
+      probeCatalogFn: (opts) => AcpRuntimeClient.probeCatalog(opts),
     })
+  } else if (legacyPredecessorPool) {
+    options.onWarn?.(
+      `[workmate-runtimes] retiring legacy ACP pool "${spec.id}" across hot-reload upgrade (v${
+        reclaimedProtocolVersion ?? 1
+      } -> v${ACP_POOL_PROTOCOL_VERSION})`,
+    )
   }
+
   const pool =
     options.pool ??
-    reclaimedPool ??
+    compatibleReclaimedPool ??
     (spec.poolProcesses
       ? new AcpRuntimePool({
           spec,
           instanceScopeKey: resolveDefaultInstanceScopeKey(options.dataDir),
           ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
           ...(options.onWarn ? { logger: options.onWarn } : {}),
+          ...(legacyPredecessorPool ? { predecessorPool: legacyPredecessorPool } : {}),
+          ...(options.knownProfileIds?.length ? { knownProfileIds: options.knownProfileIds } : {}),
         })
       : undefined)
 
   return {
     ...toRuntimeSummary(spec),
     fallbackModels: spec.fallbackModels,
+    ...(legacyPredecessorPool ? { upgradedPoolAcrossHotReload: true } : {}),
     getLiveAuthMethods: () => cachedAuthMethods,
     getProfileCapabilities: () => resolveProfileCapabilities(spec, cachedAuthMethods),
     resolveProfileDefaults: (profile) => resolveProfileDefaults(spec, profile),

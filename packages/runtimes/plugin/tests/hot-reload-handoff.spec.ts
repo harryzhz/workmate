@@ -464,4 +464,233 @@ describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience'
     await router.dispose()
     await registry.dispose()
   })
+
+  it('gracefully retires a legacy pre-steer AcpRuntimePool across hot-reload without interrupting active turns, then recycles the adopted agent so subsequent sessions spawn the new pool', async () => {
+    const host = createRealCordisHost()
+    const scopeKey = '/tmp/workmate-legacy-pool-upgrade-test'
+    const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
+
+    let turn1Started!: () => void
+    const turn1StartedPromise = new Promise<void>((r) => {
+      turn1Started = r
+    })
+    let finishTurn1!: () => void
+    const turn1DonePromise = new Promise<AcpTurnResult>((resolve) => {
+      finishTurn1 = () => resolve({ text: 'legacy turn completed', stopReason: 'end_turn' })
+    })
+
+    let legacyClientClosed = false
+    const legacyPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: scopeKey,
+      idleEvictMs: 15 * 60_000,
+      clientFactory: () => {
+        const base = createFakePooledClient(async (_sid, prompt, handlers) => {
+          const text = prompt.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+          if (text.includes('legacy-turn-1')) {
+            turn1Started()
+            const res = await turn1DonePromise
+            handlers.onEvent({ type: 'text-delta', text: res.text })
+            return res
+          }
+          handlers.onEvent({ type: 'text-delta', text: 'ok' })
+          return { text: 'ok', stopReason: 'end_turn' }
+        })
+        return {
+          get isConnected() {
+            return base.client.isConnected
+          },
+          get activeSessionCount() {
+            return base.client.activeSessionCount
+          },
+          get inFlightTurnCount() {
+            return base.client.inFlightTurnCount
+          },
+          get cachedCatalog() {
+            return base.client.cachedCatalog
+          },
+          openSession: async (opts) => {
+            const h = await base.client.openSession(opts)
+            // Simulate a <= v0.1.44 AcpSessionHandle that has no `steerTurn` method.
+            return {
+              sessionId: h.sessionId,
+              get isOpen() {
+                return h.isOpen
+              },
+              setModel: h.setModel,
+              setThoughtLevel: h.setThoughtLevel,
+              runTurn: h.runTurn,
+              close: h.close,
+            } as unknown as AcpSessionHandle
+          },
+          close: async () => {
+            legacyClientClosed = true
+            await base.client.close()
+          },
+        }
+      },
+    })
+    // Simulate a <= v0.1.44 pool instance that predates `protocolVersion`.
+    delete (legacyPool as { protocolVersion?: number }).protocolVersion
+
+    const registryV1 = new ExternalRuntimeRegistry()
+    registryV1.register(createAcpRuntime(agySpec, { pool: legacyPool }))
+    const routerV1 = createExternalAgentRouter(host.rootCtx, {
+      registry: registryV1,
+      captured: host.captured,
+      idleEvictMs: 0,
+      handoffScopeKey: scopeKey,
+    })
+
+    const sid = brandString<SessionId>('session-legacy-upgrade-1')
+    const handleV1 = await routerV1.createAgent(host.rootCtx, {
+      sessionId: sid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+
+    handleV1.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'legacy-turn-1' }] }))
+    await turn1StartedPromise
+    expect(legacyClientClosed).toBe(false)
+
+    // Hot-reload unload v1 (stashes legacy pool & running agent)
+    await routerV1.dispose({ preserveRunning: true, handoffScopeKey: scopeKey })
+    await registryV1.dispose({ preserveForHotReload: true, handoffScopeKey: scopeKey })
+
+    // Mount v2 -> must detect incompatible legacy pool, warn, keep Turn 1 running, and NOT close legacy client yet
+    const warnMessages: string[] = []
+    const registryV2 = new ExternalRuntimeRegistry()
+    const runtimeV2 = createAcpRuntime(agySpec, {
+      handoffScopeKey: scopeKey,
+      onWarn: (msg) => warnMessages.push(msg),
+    })
+    expect(runtimeV2.upgradedPoolAcrossHotReload).toBe(true)
+    expect(warnMessages.some((m) => m.includes('retiring legacy ACP pool'))).toBe(true)
+    registryV2.register(runtimeV2)
+
+    const routerV2 = createExternalAgentRouter(host.rootCtx, {
+      registry: registryV2,
+      captured: host.captured,
+      idleEvictMs: 0,
+      handoffScopeKey: scopeKey,
+    })
+
+    expect(legacyClientClosed).toBe(false)
+    expect(host.liveAgents.has(sid)).toBe(true)
+
+    // Complete Turn 1 -> adopted agent automatically recycles on idle and legacy pool drains & closes!
+    finishTurn1()
+    await handleV1.agent.whenIdle()
+
+    const deadline = Date.now() + 3_000
+    while ((host.liveAgents.has(sid) || !legacyClientClosed) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    expect(host.liveAgents.has(sid)).toBe(false)
+    expect(legacyClientClosed).toBe(true)
+    expect(legacyPool.isDisposed).toBe(true)
+
+    await routerV2.dispose()
+    await registryV2.dispose()
+  })
+
+  it('AcpRuntimePool waits for a draining predecessor pool before spawning a replacement client and supports steerTurn on the upgraded handle', async () => {
+    const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
+    let legacyClosed = false
+    let spawnedWhileLegacyAlive = false
+    const steeredPrompts: string[] = []
+
+    const legacyPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/workmate-predecessor-drain-test',
+      idleEvictMs: 15 * 60_000,
+      clientFactory: () => {
+        const base = createFakePooledClient(async () => ({ text: 'ok', stopReason: 'end_turn' }))
+        return {
+          get isConnected() {
+            return base.client.isConnected
+          },
+          get activeSessionCount() {
+            return base.client.activeSessionCount
+          },
+          get inFlightTurnCount() {
+            return base.client.inFlightTurnCount
+          },
+          get cachedCatalog() {
+            return base.client.cachedCatalog
+          },
+          openSession: (opts) => base.client.openSession(opts),
+          close: async () => {
+            legacyClosed = true
+            await base.client.close()
+          },
+        }
+      },
+    })
+    delete (legacyPool as { protocolVersion?: number }).protocolVersion
+    // Simulate a legacy pool holding one active session
+    const legacyOpened = await legacyPool.openSession(undefined, { cwd: '/tmp' })
+    expect(legacyPool.hasActiveWork()).toBe(true)
+
+    const upgradedPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/workmate-predecessor-drain-test',
+      idleEvictMs: 0,
+      predecessorPool: legacyPool,
+      clientFactory: () => {
+        if (!legacyClosed) spawnedWhileLegacyAlive = true
+        const base = createFakePooledClient(async () => ({ text: 'ok', stopReason: 'end_turn' }))
+        return {
+          get isConnected() {
+            return base.client.isConnected
+          },
+          get activeSessionCount() {
+            return base.client.activeSessionCount
+          },
+          get inFlightTurnCount() {
+            return base.client.inFlightTurnCount
+          },
+          get cachedCatalog() {
+            return base.client.cachedCatalog
+          },
+          openSession: async (opts) => {
+            const h = await base.client.openSession(opts)
+            return {
+              sessionId: h.sessionId,
+              get isOpen() {
+                return h.isOpen
+              },
+              setModel: h.setModel,
+              setThoughtLevel: h.setThoughtLevel,
+              runTurn: h.runTurn,
+              close: h.close,
+              steerTurn: async (blocks) => {
+                steeredPrompts.push(blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n'))
+                return { status: 'steered' as const }
+              },
+            }
+          },
+          close: () => base.client.close(),
+        }
+      },
+    })
+
+    // Attempt to open a session on the upgraded pool while the legacy session is still active -> must wait until legacy drains!
+    const nextOpenPromise = upgradedPool.openSession(undefined, { cwd: '/tmp', sessionId: 'ext-conv-1' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(legacyClosed).toBe(false)
+
+    // Release the legacy session -> legacy pool closes first, then upgraded pool spawns the new client!
+    await legacyOpened.release()
+    const nextOpened = await nextOpenPromise
+    expect(legacyClosed).toBe(true)
+    expect(spawnedWhileLegacyAlive).toBe(false)
+
+    const steerRes = await nextOpened.handle.steerTurn([{ type: 'text', text: 'mid-turn-supplement' }])
+    expect(steerRes).toEqual({ status: 'steered' })
+    expect(steeredPrompts).toEqual(['mid-turn-supplement'])
+
+    await nextOpened.release()
+    await upgradedPool.disposeAll()
+  })
 })

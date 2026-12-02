@@ -290,6 +290,7 @@ export { ExternalCatalogLlmAdapter, type CatalogModelEntry } from './catalog-ada
 export { ExternalAgentInbox } from './inbox.js'
 export { ExternalStepRecorder } from './step-recorder.js'
 export {
+  ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
   buildAgyIsolatedAppDataDirName,
   detectAcpExecutorError,

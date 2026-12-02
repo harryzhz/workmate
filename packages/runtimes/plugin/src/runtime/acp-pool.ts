@@ -27,9 +27,18 @@ import type { ExternalRuntimeSpec } from './config.js'
 import { resolveRuntimeLaunchPlan, type ResolvedRuntimeLaunchPlan } from './profile-resolver.js'
 
 const DEFAULT_POOL_IDLE_EVICT_MS = 15 * 60_000
+const LEGACY_PREDECESSOR_POLL_MS = 100
 const AGY_DATA_DIR_FLAGS = new Set(['--app-data-dir', '--app_data_dir', '--gemini-dir', '--gemini_dir'])
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
 const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+/**
+ * Capability generation of `AcpRuntimePool` / `AcpSessionHandle` handed off across
+ * lossless hot-reloads. Bump whenever `AcpRuntimeClient` or `AcpSessionHandle` gains
+ * new required methods (e.g. v2 added `steerTurn()` + mutable factory rebind +
+ * `retireAllEntries()`) so older pools drain gracefully instead of pinning stale code.
+ */
+export const ACP_POOL_PROTOCOL_VERSION = 2
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain
@@ -266,6 +275,14 @@ export interface AcpRuntimePoolOptions {
   readonly logger?: (message: string) => void
   readonly clientFactory?: (options: AcpRuntimeOptions) => AcpPoolClientLike
   readonly probeCatalogFn?: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
+  /**
+   * Optional older-generation pool reclaimed across a hot-reload protocol upgrade.
+   * Drained gracefully (without interrupting active turns) before spawning replacement
+   * child processes on the same isolated `--app-data-dir`.
+   */
+  readonly predecessorPool?: AcpRuntimePool
+  /** Configured profile IDs to proactively retire on a legacy predecessor pool. */
+  readonly knownProfileIds?: readonly string[]
 }
 
 interface AgyIsolationTarget {
@@ -292,14 +309,21 @@ interface PoolEntry {
  * races while multiplexing concurrent DSH sessions over one stdio server.
  */
 export class AcpRuntimePool {
+  readonly protocolVersion = ACP_POOL_PROTOCOL_VERSION
   private spec: ExternalRuntimeSpec
   private readonly instanceScopeKey: string
   private idleEvictMs: number
   private logger: (message: string) => void
-  private readonly clientFactory: (options: AcpRuntimeOptions) => AcpPoolClientLike
-  private readonly probeCatalogFn: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
+  private readonly usesDefaultClientFactory: boolean
+  private readonly usesDefaultProbeCatalogFn: boolean
+  private clientFactory: (options: AcpRuntimeOptions) => AcpPoolClientLike
+  private probeCatalogFn: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
   private readonly entries = new Map<string, PoolEntry>()
   private readonly retiring = new Map<string, Promise<void>>()
+  private predecessorPool?: AcpRuntimePool
+  private predecessorDrain?: Promise<void>
+  private predecessorPollTimer?: ReturnType<typeof setTimeout>
+  private wakePredecessorPoll?: () => void
   private disposed = false
 
   constructor(options: AcpRuntimePoolOptions) {
@@ -307,8 +331,17 @@ export class AcpRuntimePool {
     this.instanceScopeKey = options.instanceScopeKey
     this.idleEvictMs = options.idleEvictMs ?? DEFAULT_POOL_IDLE_EVICT_MS
     this.logger = options.logger ?? (() => {})
+    this.usesDefaultClientFactory = !options.clientFactory
+    this.usesDefaultProbeCatalogFn = !options.probeCatalogFn
     this.clientFactory = options.clientFactory ?? ((opts) => new AcpRuntimeClient(opts))
     this.probeCatalogFn = options.probeCatalogFn ?? ((opts) => AcpRuntimeClient.probeCatalog(opts))
+    if (options.predecessorPool && !options.predecessorPool.isDisposed) {
+      this.predecessorPool = options.predecessorPool
+      this.predecessorDrain = this.drainPredecessorPool(
+        options.predecessorPool,
+        options.knownProfileIds ?? [],
+      )
+    }
   }
 
   get isDisposed(): boolean {
@@ -316,6 +349,9 @@ export class AcpRuntimePool {
   }
 
   hasActiveWork(): boolean {
+    if (this.predecessorPool && !this.predecessorPool.isDisposed && this.predecessorPool.hasActiveWork()) {
+      return true
+    }
     for (const entry of this.entries.values()) {
       if (entry.client.activeSessionCount > 0 || entry.client.inFlightTurnCount > 0) {
         return true
@@ -325,13 +361,16 @@ export class AcpRuntimePool {
   }
 
   /**
-   * Rebinds spec/logger/idle timeout after a pool is reclaimed across a
-   * `workmate-runtimes` hot-reload swap without interrupting live child processes.
+   * Rebinds spec/logger/idle timeout (and default client factories) after a compatible
+   * pool is reclaimed across a `workmate-runtimes` hot-reload swap without interrupting
+   * live child processes.
    */
   rebindConfig(options: {
     readonly spec: ExternalRuntimeSpec
     readonly idleEvictMs?: number
     readonly logger?: (message: string) => void
+    readonly clientFactory?: (options: AcpRuntimeOptions) => AcpPoolClientLike
+    readonly probeCatalogFn?: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
   }): void {
     this.spec = options.spec
     if (options.idleEvictMs !== undefined) {
@@ -339,6 +378,12 @@ export class AcpRuntimePool {
     }
     if (options.logger) {
       this.logger = options.logger
+    }
+    if (options.clientFactory && this.usesDefaultClientFactory) {
+      this.clientFactory = options.clientFactory
+    }
+    if (options.probeCatalogFn && this.usesDefaultProbeCatalogFn) {
+      this.probeCatalogFn = options.probeCatalogFn
     }
   }
 
@@ -439,17 +484,89 @@ export class AcpRuntimePool {
     }
   }
 
+  /**
+   * Gracefully retire all currently live entries without interrupting active turns.
+   * Idle entries close immediately; busy entries close as soon as their last session releases.
+   */
+  async retireAllEntries(): Promise<void> {
+    const drainTasks: Promise<void>[] = []
+    for (const entry of [...this.entries.values()]) {
+      entry.retired = true
+      this.clearIdleTimer(entry)
+      if (entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0) {
+        drainTasks.push(this.closeEntry(entry))
+      } else {
+        drainTasks.push(this.ensureDrainPromise(entry))
+      }
+    }
+    await Promise.all(drainTasks)
+  }
+
   async disposeAll(): Promise<void> {
     this.disposed = true
+    if (this.predecessorPollTimer) {
+      clearTimeout(this.predecessorPollTimer)
+      this.predecessorPollTimer = undefined
+    }
+    this.wakePredecessorPoll?.()
+    this.wakePredecessorPoll = undefined
+    const predecessor = this.predecessorPool
+    this.predecessorPool = undefined
     const current = [...this.entries.values()]
     this.entries.clear()
-    await Promise.all(
-      current.map((entry) => {
+    await Promise.all([
+      ...current.map((entry) => {
         entry.retired = true
         this.clearIdleTimer(entry)
         return this.closeEntry(entry)
       }),
-    )
+      ...(predecessor && !predecessor.isDisposed
+        ? [predecessor.disposeAll().catch(() => {})]
+        : []),
+    ])
+  }
+
+  private async drainPredecessorPool(
+    predecessor: AcpRuntimePool,
+    knownProfileIds: readonly string[],
+  ): Promise<void> {
+    try {
+      if (predecessor.isDisposed) return
+      if (!predecessor.hasActiveWork()) {
+        await predecessor.disposeAll().catch(() => {})
+        return
+      }
+      const upgradeable = predecessor as { retireAllEntries?: () => Promise<void> }
+      if (typeof upgradeable.retireAllEntries === 'function') {
+        await upgradeable.retireAllEntries().catch(() => {})
+      } else {
+        // Legacy (<= v0.1.44) pool: retire default and all configured profile entries
+        // gracefully via `invalidateProfile`, then wait until all surviving turns settle.
+        const profileTargets: Array<string | undefined> = [undefined, ...knownProfileIds]
+        await Promise.all(
+          profileTargets.map((pid) => predecessor.invalidateProfile(pid).catch(() => {})),
+        )
+        while (!this.disposed && !predecessor.isDisposed && predecessor.hasActiveWork()) {
+          await new Promise<void>((resolve) => {
+            this.wakePredecessorPoll = resolve
+            this.predecessorPollTimer = setTimeout(() => {
+              this.predecessorPollTimer = undefined
+              this.wakePredecessorPoll = undefined
+              resolve()
+            }, LEGACY_PREDECESSOR_POLL_MS)
+            this.predecessorPollTimer.unref?.()
+          })
+        }
+      }
+      if (!predecessor.isDisposed) {
+        await predecessor.disposeAll().catch(() => {})
+      }
+    } finally {
+      if (this.predecessorPool === predecessor) {
+        this.predecessorPool = undefined
+      }
+      this.predecessorDrain = undefined
+    }
   }
 
   private ensureDrainPromise(entry: PoolEntry): Promise<void> {
@@ -469,6 +586,10 @@ export class AcpRuntimePool {
     while (true) {
       if (this.disposed) {
         throw new Error(`ACP pool for "${this.spec.id}" has been disposed`)
+      }
+      if (this.predecessorDrain) {
+        await this.predecessorDrain.catch(() => {})
+        continue
       }
       const retiringTask = this.retiring.get(key)
       if (retiringTask) {

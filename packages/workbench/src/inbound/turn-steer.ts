@@ -24,6 +24,14 @@ function hasLiveSteerMethod(agent: Agent): agent is Agent & LiveSteerableAgent {
   return typeof (agent as Partial<LiveSteerableAgent>).trySteerActiveTurn === 'function'
 }
 
+function isExternalAgentInstance(agent: Agent): boolean {
+  const candidate = agent as {
+    readonly isExternalAgent?: unknown
+    readonly disposeExternal?: unknown
+  }
+  return candidate.isExternalAgent === true || typeof candidate.disposeExternal === 'function'
+}
+
 /**
  * Attempts to inject a supplemental user message directly into an actively running Agent turn
  * without leaving an orphaned inbox entry if the turn has already settled.
@@ -34,6 +42,13 @@ export async function trySteerLiveAgent(
 ): Promise<'steered' | 'fallback'> {
   if (hasLiveSteerMethod(agent)) {
     return await agent.trySteerActiveTurn(userMessage)
+  }
+
+  // Legacy external agents surviving a hot-reload from pre-steer bundles lack `trySteerActiveTurn`;
+  // never fall through to native `agent.steer()`, which would only enqueue in `inbox['next-step']`
+  // without live mid-turn injection and could orphan the next turn's reply.
+  if (isExternalAgentInstance(agent)) {
+    return 'fallback'
   }
 
   if (agent.status !== 'running' || typeof agent.steer !== 'function') {

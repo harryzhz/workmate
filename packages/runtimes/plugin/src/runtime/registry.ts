@@ -395,6 +395,7 @@ export class ExternalRuntimeRegistry {
 function createRuntimeDefinition(
   spec: ExternalRuntimeSpec,
   options: ExternalRuntimeRegistryOptions = {},
+  knownProfileIds?: readonly string[],
 ): ExternalRuntimeDefinition {
   switch (spec.kind) {
     case 'codex-app-server':
@@ -405,6 +406,7 @@ function createRuntimeDefinition(
         ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
         ...(options.onWarn ? { onWarn: options.onWarn } : {}),
         ...(options.handoffScopeKey ? { handoffScopeKey: options.handoffScopeKey } : {}),
+        ...(knownProfileIds?.length ? { knownProfileIds } : {}),
       })
   }
 }
@@ -415,16 +417,18 @@ export function createExternalRuntimeRegistry(
   options: ExternalRuntimeRegistryOptions = {},
 ): ExternalRuntimeRegistry {
   const specs = resolveRuntimeSpecs(overrides)
-  const registry = new ExternalRuntimeRegistry()
-  for (const spec of specs) {
-    if (spec.enabled) registry.register(createRuntimeDefinition(spec, options))
-  }
   const store = new RuntimeProfileStore({
     specs,
     ...(options.dataDir ? { dataDir: options.dataDir } : {}),
     ...(options.enableDiscovery !== undefined ? { enableDiscovery: options.enableDiscovery } : {}),
     ...(options.processEnv ? { processEnv: options.processEnv } : {}),
   })
+  const registry = new ExternalRuntimeRegistry()
+  for (const spec of specs) {
+    if (!spec.enabled) continue
+    const profileIds = store.list(spec.id).map((p) => p.id)
+    registry.register(createRuntimeDefinition(spec, options, profileIds))
+  }
   registry.attachProfileStore(store, {
     ...(options.catalogTtlMs !== undefined ? { catalogTtlMs: options.catalogTtlMs } : {}),
     ...(options.onWarn ? { onWarn: options.onWarn } : {}),
