@@ -167,6 +167,7 @@ export async function inspectPersistedTurnCompletion(
     return { state: 'incomplete' }
   }
 
+  const includeIntermediate = options.includeIntermediate !== false
   const missedIntermediates: string[] = []
   const collectMissed = (text: string) => {
     missedIntermediates.push(text)
@@ -175,8 +176,9 @@ export async function inspectPersistedTurnCompletion(
     ...(options.skipFirstIntermediates !== undefined
       ? { skipFirstIntermediates: options.skipFirstIntermediates }
       : {}),
-    ...(options.includeIntermediate !== false ? { onIntermediate: collectMissed } : {}),
-    onStandaloneReply: collectMissed,
+    ...(includeIntermediate
+      ? { onIntermediate: collectMissed, onStandaloneReply: collectMissed }
+      : {}),
   })
   const silenceTracker = new TurnSilenceTracker()
 

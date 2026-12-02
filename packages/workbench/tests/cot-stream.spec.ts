@@ -23,7 +23,7 @@ import {
 } from '../src/cot-stream-controller.js'
 import { handleSlashCommand } from '../src/slash-commands.js'
 import { LarkBridgeStore } from '../src/store.js'
-import { runTurnAndCollectReply } from '../src/turn-runner.js'
+import { reattachTurnAndCollectReply, runTurnAndCollectReply } from '../src/turn-runner.js'
 
 const tempDirs: string[] = []
 
@@ -598,6 +598,170 @@ describe('/cot slash command, SQLite v12 migration, and turn-runner event forwar
         (e) => e.type === 'tool-result' && e.callId === 'tc-1' && e.output === 'export const x = 1',
       ),
     ).toBe(true)
+  })
+
+  it('mirrors mid-turn standalone wait text into onCotEvent without duplicating the terminal reply when onStandaloneReply is omitted', async () => {
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const emitEvent = (name: string, ...args: unknown[]) => {
+      for (const fn of [...(listeners.get(name) ?? [])]) fn(...args)
+    }
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let set = listeners.get(name)
+        if (!set) {
+          set = new Set()
+          listeners.set(name, set)
+        }
+        set.add(fn)
+        return () => set.delete(fn)
+      },
+    } as unknown as Context
+
+    const session = { id: 'sess-cot-standalone' } as unknown as Session
+    const received: TurnCotInputEvent[] = []
+    const agent = {
+      session,
+      followup() {
+        emitEvent('session/event', session, { type: 'turn/start', data: { turn: 1 } })
+        emitEvent('session/event', session, {
+          type: 'tool/call',
+          data: { turn: 1, step: 1, callId: 'bg-1', name: 'bash', arguments: '{"command":"pnpm test"}' },
+        })
+        // Standalone wait text emitted while background tool is still open
+        emitEvent('session/event', session, {
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { content: [{ type: 'text', text: 'Waiting for tests to finish.' }] },
+          },
+        })
+        emitEvent('session/event', session, {
+          type: 'tool/result',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { toolCallId: 'bg-1', content: [{ type: 'text', text: 'all passed' }] },
+          },
+        })
+        // Terminal standalone reply
+        emitEvent('session/event', session, {
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 2,
+            message: { content: [{ type: 'text', text: '最终结果：所有测试均通过。' }] },
+          },
+        })
+        emitEvent('session/event', session, {
+          type: 'turn/end',
+          data: { turn: 1, reason: { kind: 'completed' } },
+        })
+      },
+    } as unknown as Agent
+
+    const reply = await runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '跑测试' }], {
+      onCotEvent: (ev) => received.push(ev),
+    })
+
+    expect(reply).toBe('最终结果：所有测试均通过。')
+    expect(
+      received.filter((e) => e.type === 'commentary-text').map((e) => e.text),
+    ).toEqual(['Waiting for tests to finish.'])
+  })
+
+  it('suppresses pre-reload snapshot standalone text from CoT while mirroring post-reattach live standalone wait text', async () => {
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const emitEvent = (name: string, ...args: unknown[]) => {
+      for (const fn of [...(listeners.get(name) ?? [])]) fn(...args)
+    }
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let set = listeners.get(name)
+        if (!set) {
+          set = new Set()
+          listeners.set(name, set)
+        }
+        set.add(fn)
+        return () => set.delete(fn)
+      },
+    } as unknown as Context
+
+    const snapshot: SessionEvent[] = [
+      { type: 'turn/start', seq: 1, data: { turn: 1 } } as unknown as SessionEvent,
+      {
+        type: 'user/message',
+        seq: 2,
+        data: { id: 'u-reattach-1', content: [{ type: 'text', text: 'om_reattach_cot' }] },
+      } as unknown as SessionEvent,
+      {
+        type: 'tool/call',
+        seq: 3,
+        data: { turn: 1, step: 1, callId: 'bg-pre', name: 'bash', arguments: '{}' },
+      } as unknown as SessionEvent,
+      {
+        type: 'assistant/message',
+        seq: 4,
+        data: {
+          turn: 1,
+          step: 1,
+          message: { content: [{ type: 'text', text: 'Waiting before reload (must not duplicate).' }] },
+        },
+      } as unknown as SessionEvent,
+    ]
+    const session = {
+      id: 'sess-cot-reattach-standalone',
+      snapshotEvents: () => snapshot,
+    } as unknown as Session
+    const agent = { session, status: 'running' } as unknown as Agent
+
+    const received: TurnCotInputEvent[] = []
+    const promise = reattachTurnAndCollectReply(ctx, agent, {
+      targetTurn: 1,
+      expectedUserMessageId: 'u-reattach-1',
+      onCotEvent: (ev) => received.push(ev),
+    })
+
+    // Live events arriving AFTER reattach
+    emitEvent('session/event', session, {
+      type: 'assistant/message',
+      seq: 5,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'Waiting after reload (live CoT).' }] },
+      },
+    })
+    emitEvent('session/event', session, {
+      type: 'tool/result',
+      seq: 6,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { toolCallId: 'bg-pre', content: [{ type: 'text', text: 'ok' }] },
+      },
+    })
+    emitEvent('session/event', session, {
+      type: 'assistant/message',
+      seq: 7,
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: '热更后最终结果。' }] },
+      },
+    })
+    emitEvent('session/event', session, {
+      type: 'turn/end',
+      seq: 8,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    })
+
+    const res = await promise
+    expect(res.outcome).toBe('completed')
+    expect(res.replyText).toBe('热更后最终结果。')
+    expect(
+      received.filter((e) => e.type === 'commentary-text').map((e) => e.text),
+    ).toEqual(['Waiting after reload (live CoT).'])
   })
 })
 

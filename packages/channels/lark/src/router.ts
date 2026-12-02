@@ -410,7 +410,7 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
   }
   if (input.includeFullGuide !== false) {
     bodyLines.push(
-      '飞书工具：发送本地图片/文件/卡片、读取群或话题历史、查询本群成员 `open_id`（`<at id="ou_xxx">姓名</at>`）及管理提醒/定时任务，使用 `workmate` CLI（见 `workmate` 技能）。',
+      '飞书工具：发送本地图片/文件/卡片、长等待（如 `schedule`）前中途阶段播报、读取群或话题历史、查询本群成员 `open_id`（`<at id="ou_xxx">姓名</at>`）及管理提醒/定时任务，使用 `workmate` CLI（见 `workmate` 技能）；未开启过程消息时，默认仅将本轮最终回复发往飞书，请确保最终回复自包含完整结论。',
       FEISHU_PII_COMPLIANCE_NOTE,
     )
   }

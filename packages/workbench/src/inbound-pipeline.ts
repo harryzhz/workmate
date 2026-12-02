@@ -1372,27 +1372,27 @@ export class InboundPipeline {
                 )
               }
             },
-            ...(() => {
-              const midTurnHandler = this.delivery.createIntermediateDeliveryHandler({
-                bot,
-                transport,
-                latestItem,
-                decision: effectiveDecision,
-                sessionId: acquired.sessionId,
-                session: acquired.agent.session,
-                executingTurnCtx,
-                isSuppressed: () => isSilenced() || isBatchCancelled(),
-                onRoutePromoted: (nextRouteKey) => {
-                  trackedRouteKey = nextRouteKey
-                },
-              })
-              return {
-                onStandaloneReply: midTurnHandler,
-                ...(effectiveDecision.sendIntermediateMessages
-                  ? { onIntermediate: midTurnHandler }
-                  : {}),
-              }
-            })(),
+            ...(effectiveDecision.sendIntermediateMessages
+              ? (() => {
+                  const midTurnHandler = this.delivery.createIntermediateDeliveryHandler({
+                    bot,
+                    transport,
+                    latestItem,
+                    decision: effectiveDecision,
+                    sessionId: acquired.sessionId,
+                    session: acquired.agent.session,
+                    executingTurnCtx,
+                    isSuppressed: () => isSilenced() || isBatchCancelled(),
+                    onRoutePromoted: (nextRouteKey) => {
+                      trackedRouteKey = nextRouteKey
+                    },
+                  })
+                  return {
+                    onIntermediate: midTurnHandler,
+                    onStandaloneReply: midTurnHandler,
+                  }
+                })()
+              : {}),
           })
           execMs = Math.max(0, Date.now() - execStartedMs)
         } finally {

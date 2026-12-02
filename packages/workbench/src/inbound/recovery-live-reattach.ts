@@ -336,25 +336,27 @@ export async function runLiveTurnReattach(
           )
         }
       },
-      ...(() => {
-        const midTurnHandler = delivery.createIntermediateDeliveryHandler({
-          bot,
-          transport,
-          latestItem,
-          decision: boundDecision,
-          sessionId,
-          session: liveAgent.session,
-          executingTurnCtx,
-          isSuppressed: () => isSilenced() || isBatchCancelled(),
-          onRoutePromoted: (nextRouteKey) => {
-            trackedRouteKey = nextRouteKey
-          },
-        })
-        return {
-          onStandaloneReply: midTurnHandler,
-          ...(boundDecision.sendIntermediateMessages ? { onIntermediate: midTurnHandler } : {}),
-        }
-      })(),
+      ...(boundDecision.sendIntermediateMessages
+        ? (() => {
+            const midTurnHandler = delivery.createIntermediateDeliveryHandler({
+              bot,
+              transport,
+              latestItem,
+              decision: boundDecision,
+              sessionId,
+              session: liveAgent.session,
+              executingTurnCtx,
+              isSuppressed: () => isSilenced() || isBatchCancelled(),
+              onRoutePromoted: (nextRouteKey) => {
+                trackedRouteKey = nextRouteKey
+              },
+            })
+            return {
+              onIntermediate: midTurnHandler,
+              onStandaloneReply: midTurnHandler,
+            }
+          })()
+        : {}),
     })
 
     if (result.outcome === 'not_found') {
