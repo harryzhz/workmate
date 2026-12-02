@@ -25,7 +25,7 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/groups/:botId/:chatId/collab/candidates',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       try {
         const candidates = await manager.peerCollab.listGroupCollabCandidates(

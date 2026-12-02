@@ -373,14 +373,14 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     const botList = botsRes.json.bots as Array<{ id: string; activeMemoryCount?: number }>
     expect(botList.find((b) => b.id === 'cli-bot')?.activeMemoryCount).toBe(1)
 
-    // 2. CLI Bearer is FORBIDDEN from physical hard delete (?hard=1)
+    // 2. Unbound CLI Bearer is FORBIDDEN from physical hard delete (?hard=1)
     const cliHardDel = await invokeHandler(handler, {
       method: 'DELETE',
       url: `/api/workmate/memory/${encodeURIComponent(createdId)}?hard=1`,
       headers: { authorization: `Bearer ${cliAuth.token}` },
     })
     expect(cliHardDel.status).toBe(403)
-    expect(cliHardDel.json.error).toBe('owner_web_session_required')
+    expect(cliHardDel.json.code).toBe('admin_cli_session_required')
 
     // 3. Spin up real ephemeral loopback HTTP server & exercise real `lark-bridge memory` CLI commands
     const server = createServer((req, res) => {

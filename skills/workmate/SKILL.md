@@ -1,6 +1,6 @@
 ---
 name: workmate
-description: WorkMate 数字伙伴控制台辅助技能与 CLI。用于在协作会话或自动化任务中查询当前绑定的数字伙伴与群上下文、获取应用级真实群成员 OpenID（用于 @ 提及）、主动发送图片/文件附件/自定义飞书卡片/进度播报、读取群聊或话题历史消息与被引用消息附件、读写跨运行时团队长期记忆（memory）、管理一次性智能跟进提醒事项（reminder）、创建隔离 Git Worktree 分支（worktree），以及管理周期性定时任务（schedule）。
+description: WorkMate 数字伙伴控制台辅助技能与全量 CLI。用于查询/配置控制台全部对象（数字伙伴、群聊路由与多智能体协作、开放平台/OAuth 认证、运行时与 Profile、会话、定时任务、提醒、记忆、模板与观测运维），以及在协作会话中发送富媒体/卡片、读取历史消息、创建隔离 Git Worktree 分支与触发审批/提问卡片。
 ---
 
 # WorkMate CLI 技能
@@ -160,10 +160,11 @@ workmate reminder create \
   --cc "<A_open_id>:<发起人A>" \
   --prompt '同时运行 workmate history --limit 20 与 workmate history --thread none --limit 20 检查进展：已闭环则调 workmate silence 静默；若 B 已回应（如“收到/在看”）但尚未给出结果则顺延复查并静默；仍无进展则直接 @ B 询问当前进展或是否需要协助，并 cc A。'
 
-# 改期/更新已有提醒，或立即手动触发，或提前闭环取消
+# 改期/更新已有提醒，或立即手动触发，或提前闭环取消/删除
 workmate reminder update <reminderId> [--at "<YYYY-MM-DD HH:mm>"|--after 1800] [--title "..."] [--prompt "..."]
 workmate reminder run <reminderId>
 workmate reminder cancel <reminderId>
+workmate reminder delete <reminderId>
 
 # 在 <workingDir>/.worktrees/<slug> 创建隔离 Git Worktree 分支
 workmate worktree create <slug> --prefix agent/
@@ -187,7 +188,10 @@ workmate schedule update <scheduleId> --daily 07:00 --tz Asia/Shanghai
 workmate schedule update <scheduleId> --pause | --resume
 workmate schedule delete <scheduleId>
 workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> --mode chat --notify non_empty [--skip-non-workdays]
+workmate schedule unbind <scheduleId>
 workmate schedule run <scheduleId>
+workmate schedule history <scheduleId> [--limit 20]
+workmate schedule clear-ended [--bot <botId>]
 ```
 
 ### 9. 跨运行时团队长期记忆（`memory`）
@@ -198,12 +202,15 @@ Memory 为所有原生与外部运行时提供统一的长期记忆库（四类�
 workmate memory list [--bot <botId>] [--scope bot|chat|workspace] [--type feedback|user|project|reference] [--status active|superseded|archived|all]
 workmate memory search "<关键词>" [--bot <botId>] [--limit 20]
 workmate memory get <memoryId>
+workmate memory facets [--bot <botId>]
 
 workmate memory upsert \
   --type feedback \
   --title "发布前必须核对灰度指标" \
   --content "团队要求每次发版先看核心接口 P95 与错误率 10 分钟再推进全量。" \
   [--scope bot|chat|workspace] [--scope-id <id>] [--tags "release,ops"] [--pin]
+
+workmate memory update <memoryId> [--title "..."] [--content "..."] [--tags "a,b"] [--pin|--unpin]
 
 workmate memory supersede <oldMemoryId> \
   --reason "已迁移至统一网关鉴权" \
@@ -213,9 +220,85 @@ workmate memory supersede <oldMemoryId> \
 workmate memory verify <memoryId1> [<memoryId2> ...] [--bot <botId>]
 
 workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
+workmate memory delete <memoryId> [--hard]   # --hard 在 Agent 会话内需管理员审批卡片
 ```
 
-### 10. 高危操作审批、结构化静默与运维自检
+### 10. 控制台全量管理 CLI（`bot` / `group` / `auth` / `runtime` / `session` / `ops`）
+
+控制台可配置的全部资源均可通过 CLI 管理。权限采用分层 fail-closed 策略：
+- **本机宿主机终端**（持有本机 `0600` `operator-token` 且无会话上下文）：完整管理权限。
+- **飞书 Agent 会话内**：仅当目标数字伙伴开启「允许管理员通过 CLI 管理控制台」（`adminCliControlEnabled`，默认关闭）且当轮（及合批全部消息）由 `bot.adminUsers` 中的人类通过私聊 / `@提及` / 活跃话题发起时才允许写入；**禁止自助提权**（不能改 `adminCliControlEnabled` 或 `adminUsers`）；删除数字伙伴 / 删除运行时配置 / 永久删除记忆 / 重置只读链接密钥等破坏性操作会**强制向管理员发送飞书审批卡片**确认。
+
+所有配置写入命令支持高频 flags + `--patch-json` / `--patch-file`（与当前配置深度合并，不丢未传字段和密钥）+ `--dry-run` 预览；运行 `workmate <domain> --help` 查看完整选项：
+
+```bash
+# 1) 数字伙伴管理（bot）
+workmate bot list
+workmate bot get <botId>
+workmate bot auto-create --name "项目统筹" [--desc "..."] [--cwd /Users/demo/project] \
+  [--wait --qr-out ./.workmate/tmp/qr.png] [--role-name "Leader" --role-prompt "..."]
+workmate bot import --app-id cli_xxx [--name "..."] [--cwd /Users/demo/project]
+workmate bot create --name "自定义伙伴" --app-id cli_xxx --secret-env LARK_APP_SECRET [--cwd /Users/demo/project]
+workmate bot update <botId> [--cwd <dir>] [--runtime <preset>] [--profile <id>] [--model <m>] [--effort <lvl>] \
+  [--role-name "..."] [--role-prompt-file <path>] [--reply-mode new-topic|reply|chat] \
+  [--session-mode thread|per_message|chat] [--trigger-mode mention_and_active_thread|mention_only] \
+  [--patch-json '{...}'] [--dry-run]
+workmate bot enable|disable|toggle|reconnect|sync-profile|sync-chats|dream <botId>
+workmate bot delete <botId>   # 破坏性操作：Agent 会话内自动触发管理员审批卡片
+
+# 2) 群聊配置与多智能体协作（group）
+workmate group list [--bot <botId>]
+workmate group get <botId> <chatId>
+workmate group sync [botId]
+workmate group update <botId> <chatId> [--enable|--disable] [--cwd <dir>] \
+  [--reply-mode inherit|new-topic|reply|chat] [--session-mode inherit|thread|per_message|chat] \
+  [--trigger-mode inherit|mention_and_active_thread|mention_only] \
+  [--role-mode inherit|append|override] [--role-name "..."] [--role-prompt "..."] \
+  [--listener-on|--listener-off] [--listener-scope all|top_level] [--listener-mention-filter exclude_peer|any|none] [--listener-prompt "..."] \
+  [--collab-on|--collab-off] [--collab-peer <openId|botId|名称[::分工]>] [--collab-coordinator <botId|名称|self>] [--sync-local-peers] \
+  [--patch-json '{...}'] [--dry-run]
+workmate group reset <botId> <chatId>
+workmate group collab candidates <botId> <chatId>
+
+# 3) 渠道开放平台与用户 OAuth 认证（auth）
+workmate auth status [--refresh]
+workmate auth open-platform login [--wait] [--qr-out ./.workmate/tmp/open-qr.png]
+workmate auth open-platform logout | apps
+workmate auth user login <botId> [--wait] [--qr-out ./.workmate/tmp/user-qr.png]
+workmate auth user revoke <botId>
+workmate auth job <jobId> [--wait] [--qr-out <path.png>]
+
+# 4) 运行时、并发上限与自定义 Profile（runtime）
+workmate runtime list
+workmate runtime models [--runtime <id>] [--profile <id>] [--refresh]
+workmate runtime concurrency set --runtime <id> [--profile <id>] --max <0-32|default>
+workmate runtime profile list [--runtime <id>]
+workmate runtime profile create --runtime <id> --name "..." [--env KEY=VAL] [--patch-json '{...}']
+workmate runtime profile update <runtimeId> <profileId> [--name "..."] [--patch-json '{...}']
+workmate runtime profile probe <runtimeId> [profileId]
+workmate runtime profile delete <runtimeId> <profileId>
+
+# 5) 会话、模板与 Prompt 生成（session / template / prompt）
+workmate session list [--bot <botId>]
+workmate session preview <sessionId> [--max-events <n>]
+workmate session unbind <routeKey>
+workmate session sweep
+workmate session dream list [--bot <botId>] | delete <sessionId>
+workmate session triage list [--bot <botId>] | delete <sessionId> | clear [--bot <botId>]
+workmate template list | reset
+workmate prompt generate --kind role|listener --desc "<需求描述>" [--bot <botId>] [--chat <chatId>]
+
+# 6) 观测枢与运维诊断（ops）
+workmate ops cockpit | diagnostics | checkpoint
+workmate ops events [--limit <n>] [--trace <traceId>]
+workmate ops observability [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--refresh-storage]
+workmate ops peer-collab [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--limit <n>]
+workmate ops clear-split-brain <botId>
+workmate ops viewer rotate-secret
+workmate ops console-login [--bot <botId>] [--name <标签>]   # 仅宿主机终端可用，不向 Agent 会话签发
+```
+
+### 11. 高危操作审批、结构化静默与运维自检
 
 ```bash
 # 向当前飞书群/私聊发送高危操作交互审批卡片并阻塞等待（批准返回退出码 0，拒绝/超时返回退出码 2）
@@ -229,5 +312,5 @@ workmate ask list
 workmate silence --reason "常规确认消息，无需介入"
 workmate db status | backup | verify | compact
 workmate doctor
-workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached]
+workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached] | force-drain
 ```

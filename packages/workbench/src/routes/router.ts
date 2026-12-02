@@ -1,6 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { LarkBridgeManager } from '../bridge-manager.js'
 import type { LarkApiRequest, LarkApiResponse } from '../http-api.js'
+import {
+  evaluateAdminCliAccess,
+  requireDestructiveAdminCliApproval,
+  type AdminCliPrincipal,
+  type DestructiveApprovalDescriptor,
+} from './admin-cli-guard.js'
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
@@ -13,6 +19,18 @@ export type RouteAuthPolicy =
   | 'owner'
   /** Owner Web/Desktop session OR local operator maintenance token (including dual CLI+operator). */
   | 'owner_or_operator'
+  /**
+   * Full console administration:
+   * - Owner Web/Desktop session, OR
+   * - Host terminal operator (`x-workmate-operator` without Agent session context), OR
+   * - Authorized Admin CLI Agent session (`bot.adminCliControlEnabled` + active human admin turn).
+   */
+  | 'console_admin'
+  /**
+   * Destructive / irreversible console administration:
+   * same as `console_admin`, except Agent CLI sessions MUST pass live Feishu human-admin approval.
+   */
+  | 'console_admin_destructive'
   /** Read/check ops endpoints accessible to Owner Web, CLI Bearer, and Operator tokens. */
   | 'ops_read'
   /** Owner Web/Desktop session OR CLI Bearer token (rejects pure Operator and non-owner Web principals). */
@@ -26,6 +44,9 @@ export interface ResolvedCallerAuth {
   readonly isOperatorAuthenticated: boolean
   readonly isOwnerWebSession: boolean
   readonly isPureOperatorSession: boolean
+  readonly isHostOperator: boolean
+  readonly isAdminCliSession: boolean
+  readonly adminCli?: AdminCliPrincipal
   readonly isValidCaller: boolean
 }
 
@@ -48,6 +69,8 @@ export interface LarkRouteDefinition {
   readonly policy: RouteAuthPolicy | ((url: URL) => RouteAuthPolicy)
   /** Optional custom error code when `'owner'` policy rejects a non-operator caller. */
   readonly deniedError?: string
+  /** Required for `'console_admin_destructive'` routes when called from an Admin CLI Agent session. */
+  readonly destructiveApproval?: (context: LarkRouteContext) => DestructiveApprovalDescriptor
   /** Optional HTTP body byte limit override for direct HTTP callers. */
   readonly maxBodyBytes?: number
   readonly handler: (context: LarkRouteContext) => Promise<LarkApiResponse> | LarkApiResponse
@@ -80,16 +103,20 @@ export function bodyRecord(body: unknown): Record<string, unknown> {
     : {}
 }
 
-export function resolveCallerAuth(request: Pick<
-  LarkApiRequest,
-  'principalKind' | 'isCliAuthenticated' | 'isOperatorAuthenticated'
->): ResolvedCallerAuth {
+export function resolveCallerAuth(
+  request: Pick<
+    LarkApiRequest,
+    'principalKind' | 'isCliAuthenticated' | 'isOperatorAuthenticated' | 'sessionId' | 'externalSessionId'
+  >,
+): ResolvedCallerAuth {
   const isCliAuthenticated = Boolean(request.isCliAuthenticated)
   const isOperatorAuthenticated = Boolean(request.isOperatorAuthenticated)
   const principalKind = request.principalKind
+  const hasSessionContext = Boolean(request.sessionId?.trim() || request.externalSessionId?.trim())
   const isOwnerWebSession =
     principalKind === 'owner' && !isCliAuthenticated && !isOperatorAuthenticated
   const isPureOperatorSession = isOperatorAuthenticated && !isCliAuthenticated
+  const isHostOperator = isOperatorAuthenticated && !hasSessionContext
   const isValidCaller = isOwnerWebSession || isCliAuthenticated || isOperatorAuthenticated
   return {
     principalKind,
@@ -97,6 +124,8 @@ export function resolveCallerAuth(request: Pick<
     isOperatorAuthenticated,
     isOwnerWebSession,
     isPureOperatorSession,
+    isHostOperator,
+    isAdminCliSession: false,
     isValidCaller,
   }
 }
@@ -122,6 +151,13 @@ export function evaluateRoutePolicy(
         return undefined
       }
       return ok({ ok: false, error: 'owner_or_operator_required' }, 403)
+
+    case 'console_admin':
+    case 'console_admin_destructive':
+      if (auth.isOwnerWebSession || auth.isHostOperator || auth.isAdminCliSession) {
+        return undefined
+      }
+      return ok({ ok: false, error: deniedError ?? 'owner_web_session_required' }, 403)
 
     case 'owner':
       if (auth.isPureOperatorSession) {
@@ -348,7 +384,7 @@ export class LarkDeclarativeRouter {
       readonly segments: readonly string[]
     },
   ): Promise<LarkApiResponse> {
-    const auth = resolveCallerAuth(request)
+    let auth = resolveCallerAuth(request)
     const matched = this.match(parsed.method, parsed.segments)
     if (!matched) {
       return ok({ ok: false, error: 'not_found' }, 404)
@@ -358,13 +394,68 @@ export class LarkDeclarativeRouter {
       typeof matched.definition.policy === 'function'
         ? matched.definition.policy(parsed.url)
         : matched.definition.policy
-    const denied = evaluateRoutePolicy(
-      resolvedPolicy,
-      auth,
-      matched.definition.deniedError,
-    )
-    if (denied) {
-      return denied
+
+    if (
+      (resolvedPolicy === 'console_admin' || resolvedPolicy === 'console_admin_destructive') &&
+      !auth.isOwnerWebSession &&
+      !auth.isHostOperator
+    ) {
+      if (!auth.isCliAuthenticated) {
+        return ok(
+          { ok: false, error: matched.definition.deniedError ?? 'owner_web_session_required' },
+          403,
+        )
+      }
+      const adminOutcome = evaluateAdminCliAccess(manager, request)
+      if (!adminOutcome.ok) {
+        return adminOutcome.response
+      }
+      auth = {
+        ...auth,
+        isAdminCliSession: true,
+        adminCli: adminOutcome.principal,
+      }
+      if (resolvedPolicy === 'console_admin_destructive') {
+        if (!matched.definition.destructiveApproval) {
+          return ok(
+            {
+              ok: false,
+              code: 'admin_cli_approval_unavailable',
+              error: '该高危控制台操作未配置审批策略，已拒绝在会话内执行',
+            },
+            403,
+          )
+        }
+        const descriptor = matched.definition.destructiveApproval({
+          ctx,
+          manager,
+          request,
+          method: parsed.method,
+          url: parsed.url,
+          pathname: parsed.pathname,
+          segments: parsed.segments,
+          params: matched.params,
+          auth,
+        })
+        const approvalDenied = await requireDestructiveAdminCliApproval(
+          manager,
+          adminOutcome.principal,
+          descriptor,
+          request.signal,
+        )
+        if (approvalDenied) {
+          return approvalDenied
+        }
+      }
+    } else {
+      const denied = evaluateRoutePolicy(
+        resolvedPolicy,
+        auth,
+        matched.definition.deniedError,
+      )
+      if (denied) {
+        return denied
+      }
     }
 
     return await matched.definition.handler({

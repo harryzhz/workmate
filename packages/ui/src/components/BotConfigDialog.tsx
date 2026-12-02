@@ -252,6 +252,7 @@ export function newBotConfig(
     allowedUserProfiles: [],
     adminUsers: [],
     adminUserProfiles: [],
+    adminCliControlEnabled: false,
     sendIntermediateMessages: false,
     cotEnabled: true,
     cotToolResultEnabled: true,
@@ -308,6 +309,7 @@ function toBotConfig(record: BotRecord): BotConfig {
     adminUsers: cloned.adminUsers ?? [],
     adminUserProfiles: cloned.adminUserProfiles ?? [],
     autoSteerRunningTurn: cloned.autoSteerRunningTurn ?? false,
+    adminCliControlEnabled: Boolean(cloned.adminCliControlEnabled),
     cotEnabled: cloned.cotEnabled ?? false,
     cotToolResultEnabled: cloned.cotToolResultEnabled ?? true,
     sessionLinkGuestReadOnly: cloned.sessionLinkGuestReadOnly ?? true,
@@ -1728,6 +1730,16 @@ function AccessSection({
             })
           }
           placeholder="输入姓名、邮箱或 ou_xxx 搜索添加管理员…"
+        />
+      </SettingRow>
+      <SettingRow
+        title="允许管理员通过 CLI 管理控制台"
+        desc="仅建议为主力运维伙伴开启；开启后，上述管理员在直接 @、私聊或活跃话题中可授权本伙伴执行控制台配置 CLI（删除等高危操作仍需飞书审批确认）"
+      >
+        <Switch
+          label="允许管理员通过 CLI 管理控制台"
+          checked={Boolean(draft.adminCliControlEnabled)}
+          onChange={(adminCliControlEnabled) => patch({ adminCliControlEnabled })}
         />
       </SettingRow>
 

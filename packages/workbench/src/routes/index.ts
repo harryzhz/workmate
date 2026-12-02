@@ -13,6 +13,15 @@ import { runtimeAndFsRoutes } from './runtime-and-fs.js'
 import { sessionRoutes } from './sessions.js'
 
 export {
+  checkAdminCliBotPrivilegeEscalation,
+  evaluateAdminCliAccess,
+  requireDestructiveAdminCliApproval,
+  type AdminCliAccessOutcome,
+  type AdminCliErrorCode,
+  type AdminCliPrincipal,
+  type DestructiveApprovalDescriptor,
+} from './admin-cli-guard.js'
+export {
   DEFAULT_MAX_BODY_BYTES,
   LarkDeclarativeRouter,
   UPLOAD_MAX_BODY_BYTES,

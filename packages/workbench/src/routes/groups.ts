@@ -13,9 +13,23 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
     },
   },
   {
+    method: 'GET',
+    pattern: '/groups/:botId/:chatId',
+    policy: 'owner_or_cli',
+    handler: ({ manager, params }) => {
+      const botId = params.botId!
+      const chatId = params.chatId!
+      const group = manager.store.listGroupViews(botId).find((g) => g.chatId === chatId)
+      if (!group) {
+        return ok({ ok: false, error: 'group_not_found' }, 404)
+      }
+      return ok({ ok: true, group })
+    },
+  },
+  {
     method: 'POST',
     pattern: '/sync-chats',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager }) => {
       const chats = await manager.syncJoinedChats()
       const groups = manager.store.listGroupViews()
@@ -49,7 +63,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'PUT',
     pattern: '/groups/:botId/:chatId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, request, params }) => {
       const botId = params.botId!
       const chatId = params.chatId!
@@ -90,7 +104,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/groups/:botId/:chatId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const botId = params.botId!
       const chatId = params.chatId!

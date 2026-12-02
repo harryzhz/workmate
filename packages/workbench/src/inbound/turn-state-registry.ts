@@ -150,9 +150,14 @@ export interface ExecutingTurnContext {
   readonly chatId: string
   readonly chatType: 'p2p' | 'group'
   readonly chatName?: string
+  readonly trigger?: AgentDecision['trigger'] | 'peer-ask'
   readonly senderOpenId?: string
   readonly senderType?: 'user' | 'bot'
   readonly senderName?: string
+  /** True only when every message in a coalesced executing batch came from a human user. */
+  readonly batchAllHuman?: boolean
+  /** Distinct human sender openIds across all messages in the executing batch. */
+  readonly batchSenderOpenIds?: readonly string[]
   readonly originHumanOpenId?: string
   readonly originHumanName?: string
   readonly workingDir?: string
@@ -172,6 +177,7 @@ export function buildExecutingTurnContext(
   chatName?: string,
   senderName?: string,
   originHuman?: PeerCollabOriginHuman,
+  batchMsgs?: readonly Pick<InboundLarkMessage, 'senderType' | 'senderOpenId'>[],
 ): ExecutingTurnContext {
   const chatType: 'p2p' | 'group' = msg.chatType === 'p2p' ? 'p2p' : 'group'
   const anchorMessageId = msg.replyAnchorMessageId || msg.messageId
@@ -189,15 +195,27 @@ export function buildExecutingTurnContext(
       replyInThread = false
     }
   }
+  const sourceMsgs = batchMsgs && batchMsgs.length > 0 ? batchMsgs : [msg]
+  const batchAllHuman = sourceMsgs.every(
+    (m) => m.senderType === 'user' && Boolean(m.senderOpenId?.trim()),
+  )
+  const batchSenderOpenIds = [...new Set(
+    sourceMsgs
+      .map((m) => m.senderOpenId?.trim() ?? '')
+      .filter(Boolean),
+  )]
   return {
     botId: bot.id,
     larkAppId: bot.larkAppId,
     chatId: msg.chatId,
     chatType,
     ...(chatName ? { chatName } : {}),
+    trigger: decision.trigger,
     ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
     senderType: msg.senderType,
     ...(senderName ? { senderName } : {}),
+    batchAllHuman,
+    ...(batchSenderOpenIds.length > 0 ? { batchSenderOpenIds } : {}),
     ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
     ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),

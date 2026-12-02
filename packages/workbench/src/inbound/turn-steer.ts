@@ -120,8 +120,42 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
   }
 
   const userMessage = createUserMessage({ content, source: { kind: 'user' } })
+
+  // Taint the live ExecutingTurnContext BEFORE injecting the steered message so there is
+  // zero race window for a non-admin or bot `/steer` to piggyback on an admin's CLI privileges.
+  const prevExecTurn = registry.executingTurnBySession.get(sessionId)
+  let taintedExecTurn: typeof prevExecTurn
+  if (prevExecTurn) {
+    const steerSenderId = msg.senderOpenId?.trim() || ''
+    const existingSenders =
+      prevExecTurn.batchSenderOpenIds && prevExecTurn.batchSenderOpenIds.length > 0
+        ? prevExecTurn.batchSenderOpenIds
+        : prevExecTurn.senderOpenId?.trim()
+          ? [prevExecTurn.senderOpenId.trim()]
+          : []
+    const nextSenders = steerSenderId
+      ? [...new Set([...existingSenders, steerSenderId])]
+      : existingSenders
+    taintedExecTurn = {
+      ...prevExecTurn,
+      batchAllHuman:
+        prevExecTurn.batchAllHuman !== false &&
+        msg.senderType === 'user' &&
+        Boolean(steerSenderId),
+      batchSenderOpenIds: nextSenders,
+    }
+    registry.executingTurnBySession.set(sessionId, taintedExecTurn)
+  }
+
   const outcome = await trySteerLiveAgent(acquired.agent, userMessage)
   if (outcome !== 'steered') {
+    if (
+      prevExecTurn &&
+      taintedExecTurn &&
+      registry.executingTurnBySession.get(sessionId) === taintedExecTurn
+    ) {
+      registry.executingTurnBySession.set(sessionId, prevExecTurn)
+    }
     return false
   }
 

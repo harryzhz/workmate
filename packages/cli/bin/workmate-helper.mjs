@@ -11,11 +11,29 @@ import {
   nextWorkday,
 } from '@workmate/channel-lark'
 import { handlePeerCommand } from './peer-command.mjs'
+import { handleAuthCommand } from './commands/auth-command.mjs'
+import { handleBotCommand } from './commands/bot-command.mjs'
+import { handleGroupCommand } from './commands/group-command.mjs'
+import {
+  handleOpsCommand,
+  handlePromptCommand,
+  handleTemplateCommand,
+} from './commands/ops-command.mjs'
+import { handleRuntimeCommand } from './commands/runtime-command.mjs'
+import { handleSessionCommand } from './commands/session-command.mjs'
 
-const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，自动感知当前会话上下文）
+const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密钥暴露，自动感知当前会话上下文）
 
 用法:
   workmate context [--session <id>]
+  workmate bot <list|get|auto-create|import|create|update|enable|disable|toggle|reconnect|sync-profile|sync-chats|dream|delete|help>
+  workmate group <list|get|sync|update|reset|collab|help>
+  workmate auth <status|open-platform|user|job|help>
+  workmate runtime <list|models|concurrency|profile|help>
+  workmate session <list|preview|unbind|sweep|dream|triage|help>
+  workmate template <list|reset|help>
+  workmate prompt generate --kind <role|listener> --desc "<描述>" [选项]
+  workmate ops <cockpit|events|observability|peer-collab|checkpoint|diagnostics|clear-split-brain|viewer|console-login|help>
   workmate bots
   workmate chats [--bot <botId>]
   workmate members [--bot <botId>] [--chat <chatId>] [--query <关键词>]
@@ -34,41 +52,18 @@ const HELP = `workmate — WorkMate 数字伙伴辅助 CLI（零密钥暴露，�
   workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
-  workmate memory list [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
-  workmate memory search <query> [--bot <botId>] [--scope bot|chat|workspace] [--type feedback|user|project|reference] [--status active|superseded|archived|all] [--limit <n>]
-  workmate memory get <memoryId>
-  workmate memory upsert --type <feedback|user|project|reference> --title <标题> (--content <正文> | --content-file <路径>) [--bot <botId>] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--confidence high|medium] [--supersedes <oldId>] [--reason <原因>] [--pin]
-  workmate memory supersede <memoryId> --reason <原因> [--type <type>] [--title <标题> (--content <正文> | --content-file <路径>)] [--scope bot|chat|workspace] [--scope-id <id>] [--tags a,b] [--pin]
-  workmate memory verify <memoryId> [<memoryId2> ...] [--bot <botId>]
-  workmate memory forget <memoryId> [--reason <原因>]
+  workmate memory <list|search|get|facets|upsert|update|supersede|verify|forget|delete> [选项]
   workmate workday [YYYY-MM-DD] [--next]
-  workmate reminder list [--status active|archived|all]
-  workmate reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm|ISO>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>) [--kind general|delegation] [--reason <原因>] [--urgency normal|high] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>] [--bot <botId>] [--chat <chatId>] [--user <openId>] [--reply-to <messageId>] [--mode thread|chat|p2p] [--cwd <目录>] [--worktree <路径> --branch <分支> [--pr <链接>]]
-  workmate reminder update <reminderId> [--title <标题>] [--at "<YYYY-MM-DD HH:mm|ISO>"] [--prompt <文本> | --prompt-file <路径>] [--reason <原因>] [--mention <openId[:姓名]>] [--cc <openId[:姓名]>]
-  workmate reminder cancel <reminderId>
-  workmate reminder run <reminderId>
+  workmate reminder <list|create|update|cancel|run|delete> [选项]
   workmate worktree create <slug> [--prefix agent/] [--base HEAD] [--cwd <仓库目录>]
   workmate worktree list [--cwd <仓库目录>]
-  workmate schedule list
-  workmate schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) (--cron <表达式> | --daily <HH:MM> | --weekly <1,2..@HH:MM> | --every <秒> | --after <秒>) [--tz Asia/Shanghai] [--bot <botId> --chat <chatId>] [--mode chat|thread] [--notify non_empty|always|error_only] [--skip-non-workdays] [--cwd <目录>] [--preset <id>]
-  workmate schedule update <scheduleId> [--title <标题>] [--prompt <文本> | --prompt-file <路径>] [--cron <表达式> | --daily <HH:MM> | --weekly <1,2..@HH:MM> | --every <秒> | --after <秒>] [--tz Asia/Shanghai] [--cwd <目录>] [--preset <id>] [--pause | --resume]
-  workmate schedule delete <scheduleId>
-  workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> [--mode chat|thread] [--notify non_empty|always|error_only] [--skip-non-workdays]
-  workmate schedule run <scheduleId>
-  workmate db status [--data-dir <目录>]
-  workmate db migrate [--data-dir <目录>] [--from <state.json>] [--dry-run] [--force]
-  workmate db verify [--data-dir <目录>] [--against <backup.json>]
-  workmate db backup [--data-dir <目录>] [--out <输出路径>]
-  workmate db export [--data-dir <目录>] [--out <输出路径>] [--redact]
-  workmate db rollback --from <backup.json> [--to-json] [--data-dir <目录>] [--force]
-  workmate db compact [--data-dir <目录>] [--force]
-  workmate lifecycle status
-  workmate lifecycle drain [--wait] [--timeout <秒>] [--reason <原因>]
-  workmate lifecycle resume-intake
-  workmate plugin status [--check] [--force]
-  workmate plugin check [--force]
-  workmate plugin update [workmate|all] [--version <vX.Y.Z>] [--timeout <秒>] [--force] [--no-wait] [--detached [--delay <秒>] [--notify-bot <botId> --notify-chat <chatId>]]
+  workmate schedule <list|create|update|delete|bind|unbind|run|history|clear-ended> [选项]
+  workmate db <status|migrate|verify|backup|export|rollback|compact> [--data-dir <目录>]
+  workmate lifecycle <status|drain|resume-intake> [选项]
+  workmate plugin <status|check|update|force-drain> [选项]
   workmate doctor [--data-dir <目录>] [--json]
+
+提示：运行 \`workmate <bot|group|auth|runtime|session|template|prompt|ops> --help\` 查看对应领域的完整选项说明。
 
 send 选项:
   --bot <botId>             指定发送智能体（默认使用当前会话绑定的智能体）
@@ -88,7 +83,31 @@ send 选项:
   --mention <openId[:姓名]>  在消息开头 @ 指定成员（可重复传参，open_id 须为当前智能体应用视角）
 `
 
-const MULTI_FLAGS = new Set(['image', 'file', 'mention', 'cc', 'option', 'doc', 'pr', 'branch', 'issue', 'ref'])
+const SUBCOMMAND_HELP_DOMAINS = new Set([
+  'bot',
+  'group',
+  'auth',
+  'runtime',
+  'session',
+  'template',
+  'prompt',
+  'ops',
+])
+
+const MULTI_FLAGS = new Set([
+  'image',
+  'file',
+  'mention',
+  'cc',
+  'option',
+  'doc',
+  'pr',
+  'branch',
+  'issue',
+  'ref',
+  'collab-peer',
+  'env',
+])
 const BOOL_FLAGS = new Set([
   'help',
   'h',
@@ -99,10 +118,12 @@ const BOOL_FLAGS = new Set([
   'raw',
   'dry-run',
   'force',
+  'no-force',
   'redact',
   'to-json',
   'json',
   'pin',
+  'unpin',
   'wait',
   'no-wait',
   'detached',
@@ -116,6 +137,64 @@ const BOOL_FLAGS = new Set([
   'skip-non-workdays',
   'multi-select',
   'immediate',
+  'enable',
+  'disable',
+  'refresh',
+  'refresh-storage',
+  'hard',
+  'admin',
+  'once',
+  'secret-stdin',
+  'sync-events',
+  'no-sync-events',
+  'auto-enable-new-group',
+  'no-auto-enable-new-group',
+  'greeting',
+  'no-greeting',
+  'card',
+  'no-card',
+  'cot',
+  'no-cot',
+  'cot-tool-result',
+  'no-cot-tool-result',
+  'intermediate',
+  'no-intermediate',
+  'session-link',
+  'no-session-link',
+  'guest-readonly',
+  'no-guest-readonly',
+  'footer-model',
+  'no-footer-model',
+  'p2p',
+  'no-p2p',
+  'auto-steer',
+  'no-auto-steer',
+  'admin-cli',
+  'no-admin-cli',
+  'role-on',
+  'role-off',
+  'triage-on',
+  'triage-off',
+  'dream-on',
+  'dream-off',
+  'rule-reflection',
+  'no-rule-reflection',
+  'proactive-reminders',
+  'no-proactive-reminders',
+  'proactive-auto-code',
+  'no-proactive-auto-code',
+  'listener-on',
+  'listener-off',
+  'listener-silent-empty',
+  'no-listener-silent-empty',
+  'listener-auto-close',
+  'no-listener-auto-close',
+  'collab-on',
+  'collab-off',
+  'sync-local-peers',
+  'no-sync-local-peers',
+  'expose-preset',
+  'no-expose-preset',
 ])
 
 function parseCliArgs(argv) {
@@ -342,8 +421,13 @@ async function apiRequest(endpoint, method, path, body, extraHeaders, options = 
   }
 }
 
-function loadOperatorToken(flags) {
-  const dataDir = resolveDataDir(flags['data-dir'])
+function loadOperatorToken(flags, endpoint) {
+  const envToken = process.env.WORKMATE_OPERATOR_TOKEN?.trim()
+  if (envToken && envToken.length >= 32) {
+    return envToken
+  }
+  const explicitDir = flags['data-dir'] ? resolveDataDir(flags['data-dir']) : undefined
+  const dataDir = explicitDir || endpoint?.dataDir || resolveDataDir()
   const tokenFile = join(dataDir, 'operator-token')
   if (!existsSync(tokenFile)) {
     throw new Error(`未找到本机运维凭证 (${tokenFile})，请确认 WorkMate 服务已启动。`)
@@ -568,7 +652,7 @@ async function handlePluginCommand(endpoint, positionals, flags) {
       )
     }
 
-    const operatorToken = loadOperatorToken(flags)
+    const operatorToken = loadOperatorToken(flags, endpoint)
     const headers = { 'x-workmate-operator': operatorToken }
     const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 90
     const drainTimeoutMs = Number.isFinite(timeoutSec) ? Math.max(0, timeoutSec * 1000) : 90_000
@@ -634,8 +718,24 @@ async function handlePluginCommand(endpoint, positionals, flags) {
     return
   }
 
+  if (sub === 'force-drain') {
+    const operatorToken = loadOperatorToken(flags, endpoint)
+    const operationId = String(positionals[2] || flags['operation-id'] || '').trim()
+    printJson(
+      await apiRequest(
+        endpoint,
+        'POST',
+        '/plugins/update/force',
+        operationId ? { operationId } : {},
+        { 'x-workmate-operator': operatorToken },
+        { retryOnReload: false },
+      ),
+    )
+    return
+  }
+
   throw new Error(
-    '用法：workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached]',
+    '用法：workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached] | force-drain [operationId]',
   )
 }
 
@@ -706,8 +806,17 @@ function handleWorktreeCommand(positionals, flags) {
   throw new Error(`未知的 worktree 子命令 "${sub}"（支持 create | list）`)
 }
 
-async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
+async function handleMemoryCommand(endpoint, positionals, flags, sessionId, adminHeaders) {
   const sub = positionals[1] ?? 'list'
+
+  if (sub === 'facets') {
+    const params = new URLSearchParams()
+    if (sessionId) params.set('sessionId', sessionId)
+    if (flags.bot) params.set('botId', String(flags.bot))
+    const qs = params.toString()
+    printJson(await apiRequest(endpoint, 'GET', `/memory/facets${qs ? `?${qs}` : ''}`))
+    return
+  }
 
   if (sub === 'list' || sub === 'search') {
     const params = new URLSearchParams()
@@ -816,28 +925,63 @@ async function handleMemoryCommand(endpoint, positionals, flags, sessionId) {
     return
   }
 
-  if (sub === 'forget' || sub === 'archive') {
+  if (sub === 'update') {
     const memoryId = positionals[2]
-    if (!memoryId) throw new Error('用法：workmate memory forget <memoryId> [--reason <原因>]')
+    if (!memoryId) {
+      throw new Error(
+        '用法：workmate memory update <memoryId> [--title <标题>] [--content <正文> | --content-file <路径>] [--type ...] [--scope ...] [--tags a,b] [--confidence high|medium] [--status ...] [--pin|--unpin]',
+      )
+    }
+    const content = flags['content-file']
+      ? readFileSync(resolve(String(flags['content-file'])), 'utf8').trim()
+      : flags.content !== undefined
+        ? String(flags.content).trim()
+        : undefined
+    const payload = {
+      ...(flags.scope !== undefined ? { scope: String(flags.scope) } : {}),
+      ...(flags['scope-id'] !== undefined ? { scopeId: String(flags['scope-id']) } : {}),
+      ...(flags.type !== undefined ? { type: String(flags.type) } : {}),
+      ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(flags.tags !== undefined ? { tags: String(flags.tags) } : {}),
+      ...(flags.confidence !== undefined ? { confidence: String(flags.confidence) } : {}),
+      ...(flags.status !== undefined ? { status: String(flags.status) } : {}),
+      ...(flags.pin ? { pinned: true } : flags.unpin ? { pinned: false } : {}),
+    }
+    if (Object.keys(payload).length === 0) {
+      throw new Error('请至少提供一个要修改的字段')
+    }
+    printJson(await apiRequest(endpoint, 'PUT', `/memory/${encodeURIComponent(memoryId)}`, payload))
+    return
+  }
+
+  if (sub === 'forget' || sub === 'archive' || sub === 'delete') {
+    const memoryId = positionals[2]
+    if (!memoryId) throw new Error('用法：workmate memory forget|delete <memoryId> [--reason <原因>] [--hard]')
+    const hard = sub === 'delete' && Boolean(flags.hard)
     const params = new URLSearchParams()
-    if (flags.reason) params.set('reason', String(flags.reason))
+    if (hard) params.set('hard', '1')
+    else if (flags.reason) params.set('reason', String(flags.reason))
     const qs = params.toString()
     printJson(
       await apiRequest(
         endpoint,
         'DELETE',
         `/memory/${encodeURIComponent(memoryId)}${qs ? `?${qs}` : ''}`,
+        undefined,
+        hard ? adminHeaders() : undefined,
+        { retryOnReload: false },
       ),
     )
     return
   }
 
   throw new Error(
-    `未知的 memory 子命令 "${sub}"（支持 list | search | get | upsert | supersede | verify | forget）`,
+    `未知的 memory 子命令 "${sub}"（支持 list | search | get | facets | upsert | update | supersede | verify | forget | delete）`,
   )
 }
 
-async function handleReminderCommand(endpoint, positionals, flags, sessionId) {
+async function handleReminderCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal) {
   const sub = positionals[1] ?? 'list'
   if (sub === 'list') {
     const status = String(flags.status || 'active').trim()
@@ -926,18 +1070,76 @@ async function handleReminderCommand(endpoint, positionals, flags, sessionId) {
       endpoint,
       'POST',
       `/reminders/${encodeURIComponent(reminderId)}/${sub}`,
+      undefined,
+      isHostTerminal ? adminHeaders() : undefined,
     )
     printJson(data)
     return
   }
 
-  throw new Error(`未知的 reminder 子命令 "${sub}"`)
+  if (sub === 'delete') {
+    const reminderId = positionals[2]
+    if (!reminderId) throw new Error('用法：workmate reminder delete <reminderId>')
+    printJson(
+      await apiRequest(
+        endpoint,
+        'DELETE',
+        `/reminders/${encodeURIComponent(reminderId)}`,
+        undefined,
+        isHostTerminal ? adminHeaders() : undefined,
+        { retryOnReload: false },
+      ),
+    )
+    return
+  }
+
+  throw new Error(`未知的 reminder 子命令 "${sub}"（支持 list | create | update | cancel | run | delete）`)
 }
 
-async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
+async function handleScheduleCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal) {
   const sub = positionals[1] ?? 'list'
+  const useConsoleAdmin = isHostTerminal || Boolean(flags.admin)
   if (sub === 'list') {
     printJson(await apiRequest(endpoint, 'GET', '/schedules'))
+    return
+  }
+  if (sub === 'history') {
+    const scheduleId = positionals[2]
+    if (!scheduleId) throw new Error('用法：workmate schedule history <scheduleId> [--limit <n>] [--before <cursor>]')
+    const params = new URLSearchParams()
+    if (flags.limit) params.set('limit', String(flags.limit))
+    if (flags.before) params.set('before', String(flags.before))
+    const qs = params.toString()
+    printJson(
+      await apiRequest(
+        endpoint,
+        'GET',
+        `/schedules/${encodeURIComponent(scheduleId)}/history${qs ? `?${qs}` : ''}`,
+      ),
+    )
+    return
+  }
+  if (sub === 'clear-ended') {
+    printJson(
+      await apiRequest(endpoint, 'POST', '/schedules/clear-ended', undefined, adminHeaders(), {
+        retryOnReload: false,
+      }),
+    )
+    return
+  }
+  if (sub === 'unbind') {
+    const scheduleId = positionals[2]
+    if (!scheduleId) throw new Error('用法：workmate schedule unbind <scheduleId>')
+    printJson(
+      await apiRequest(
+        endpoint,
+        'DELETE',
+        `/schedules/${encodeURIComponent(scheduleId)}`,
+        undefined,
+        adminHeaders(),
+        { retryOnReload: false },
+      ),
+    )
     return
   }
   if (sub === 'create') {
@@ -949,6 +1151,39 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
       throw new Error('用法：workmate schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) ...')
     }
     const timing = buildScheduleTiming(flags)
+    if (useConsoleAdmin) {
+      const botId = flags.bot ? String(flags.bot).trim() : ''
+      const chatId = flags.chat ? String(flags.chat).trim() : ''
+      const binding =
+        botId && chatId
+          ? {
+              enabled: true,
+              targets: [{ botId, chatId }],
+              deliveryMode: String(flags.mode || 'chat'),
+              notifyOn: String(flags.notify || 'non_empty'),
+              ...(flags.intermediate ? { sendIntermediateMessages: true } : {}),
+              ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
+            }
+          : undefined
+      const data = await apiRequest(
+        endpoint,
+        'POST',
+        '/schedules',
+        {
+          title,
+          prompt,
+          timing,
+          ...(flags.once ? { targetKind: 'new_once' } : {}),
+          ...(flags.cwd ? { cwd: String(flags.cwd) } : {}),
+          ...(flags.preset ? { agentPreset: String(flags.preset) } : {}),
+          ...(binding ? { binding } : {}),
+        },
+        adminHeaders(),
+        { retryOnReload: false },
+      )
+      printJson(data)
+      return
+    }
     const data = await apiRequest(endpoint, 'POST', '/agent/schedules', {
       ...(sessionId ? { sessionId } : {}),
       title,
@@ -993,12 +1228,21 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
     if (Object.keys(payload).length === 0) {
       throw new Error('请至少指定一个要更新的字段（--title、--prompt、--daily/--weekly/--cron、--cwd、--preset、--pause 或 --resume）')
     }
-    const data = await apiRequest(
-      endpoint,
-      'PATCH',
-      `/agent/schedules/${encodeURIComponent(scheduleId)}`,
-      payload,
-    )
+    const data = useConsoleAdmin
+      ? await apiRequest(
+          endpoint,
+          'PATCH',
+          `/schedules/${encodeURIComponent(scheduleId)}/rule`,
+          payload,
+          adminHeaders(),
+          { retryOnReload: false },
+        )
+      : await apiRequest(
+          endpoint,
+          'PATCH',
+          `/agent/schedules/${encodeURIComponent(scheduleId)}`,
+          payload,
+        )
     printJson(data)
     return
   }
@@ -1006,7 +1250,16 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
     const scheduleId = positionals[2]
     if (!scheduleId) throw new Error('用法：workmate schedule delete <scheduleId>')
     printJson(
-      await apiRequest(endpoint, 'DELETE', `/agent/schedules/${encodeURIComponent(scheduleId)}`),
+      useConsoleAdmin
+        ? await apiRequest(
+            endpoint,
+            'DELETE',
+            `/schedules/${encodeURIComponent(scheduleId)}/task`,
+            undefined,
+            adminHeaders(),
+            { retryOnReload: false },
+          )
+        : await apiRequest(endpoint, 'DELETE', `/agent/schedules/${encodeURIComponent(scheduleId)}`),
     )
     return
   }
@@ -1026,8 +1279,10 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
         targets: [{ botId, chatId }],
         deliveryMode: String(flags.mode || 'chat'),
         notifyOn: String(flags.notify || 'non_empty'),
+        ...(flags.intermediate ? { sendIntermediateMessages: true } : {}),
         ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
       },
+      isHostTerminal ? adminHeaders() : undefined,
     )
     printJson(data)
     return
@@ -1035,18 +1290,51 @@ async function handleScheduleCommand(endpoint, positionals, flags, sessionId) {
   if (sub === 'run') {
     const scheduleId = positionals[2]
     if (!scheduleId) throw new Error('用法：workmate schedule run <scheduleId>')
-    printJson(await apiRequest(endpoint, 'POST', `/schedules/${encodeURIComponent(scheduleId)}/run`))
+    printJson(
+      await apiRequest(
+        endpoint,
+        'POST',
+        `/schedules/${encodeURIComponent(scheduleId)}/run`,
+        undefined,
+        isHostTerminal ? adminHeaders() : undefined,
+      ),
+    )
     return
   }
-  throw new Error(`未知的 schedule 子命令 "${sub}"（支持 list | create | update | delete | bind | run）`)
+  throw new Error(
+    `未知的 schedule 子命令 "${sub}"（支持 list | create | update | delete | bind | unbind | run | history | clear-ended）`,
+  )
 }
 
 export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   const { positionals, flags } = parseCliArgs(rawArgv)
   const cmd = positionals[0]
-  if (!cmd || flags.help || cmd === 'help') {
+  if (!cmd || cmd === 'help' || (flags.help && !SUBCOMMAND_HELP_DOMAINS.has(cmd))) {
     process.stdout.write(HELP)
     return
+  }
+
+  // Domain help works offline without requiring a running WorkMate instance.
+  if (SUBCOMMAND_HELP_DOMAINS.has(cmd) && (flags.help || positionals[1] === 'help')) {
+    const helpArgs = {
+      endpoint: null,
+      positionals: [cmd, 'help'],
+      flags: { ...flags, help: true },
+      inAgentSession: false,
+      apiRequest,
+      adminHeaders: () => undefined,
+      loadOperatorHeaders: () => ({}),
+      printJson,
+      readPipedStdin,
+    }
+    if (cmd === 'bot') return handleBotCommand(helpArgs)
+    if (cmd === 'group') return handleGroupCommand(helpArgs)
+    if (cmd === 'auth') return handleAuthCommand(helpArgs)
+    if (cmd === 'runtime') return handleRuntimeCommand(helpArgs)
+    if (cmd === 'session') return handleSessionCommand(helpArgs)
+    if (cmd === 'ops') return handleOpsCommand(helpArgs)
+    if (cmd === 'template') return handleTemplateCommand(helpArgs)
+    if (cmd === 'prompt') return handlePromptCommand(helpArgs)
   }
 
   if (cmd === 'workday') {
@@ -1140,6 +1428,111 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       process.env.DSH_IN_AGENT_SESSION ||
       envExternalSessionId,
   )
+  const isHostTerminal = !inAgentSession && !sessionId
+  const loadOperatorHeaders = () => ({ 'x-workmate-operator': loadOperatorToken(flags, endpoint) })
+  const adminHeaders = () => (isHostTerminal ? loadOperatorHeaders() : undefined)
+
+  if (cmd === 'bot') {
+    await handleBotCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+      readPipedStdin,
+    })
+    return
+  }
+
+  if (cmd === 'group') {
+    await handleGroupCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+      readPipedStdin,
+    })
+    return
+  }
+
+  if (cmd === 'auth') {
+    await handleAuthCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+    })
+    return
+  }
+
+  if (cmd === 'runtime') {
+    await handleRuntimeCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+      readPipedStdin,
+    })
+    return
+  }
+
+  if (cmd === 'session') {
+    await handleSessionCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+    })
+    return
+  }
+
+  if (cmd === 'ops') {
+    await handleOpsCommand({
+      endpoint,
+      positionals,
+      flags,
+      inAgentSession,
+      apiRequest,
+      adminHeaders,
+      loadOperatorHeaders,
+      printJson,
+    })
+    return
+  }
+
+  if (cmd === 'template') {
+    await handleTemplateCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+    })
+    return
+  }
+
+  if (cmd === 'prompt') {
+    await handlePromptCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+      readPipedStdin,
+    })
+    return
+  }
 
   if (cmd === 'lifecycle') {
     const sub = positionals[1] || 'status'
@@ -1153,7 +1546,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
           '拒绝在 Agent 会话内直接变更桥接排空状态；请在宿主机运维终端执行（或在明确需要时传 --allow-in-session）。',
         )
       }
-      const operatorToken = loadOperatorToken(flags)
+      const operatorToken = loadOperatorToken(flags, endpoint)
       const headers = { 'x-workmate-operator': operatorToken }
       if (sub === 'drain') {
         const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 120
@@ -1528,17 +1921,17 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   }
 
   if (cmd === 'memory') {
-    await handleMemoryCommand(endpoint, positionals, flags, sessionId)
+    await handleMemoryCommand(endpoint, positionals, flags, sessionId, adminHeaders)
     return
   }
 
   if (cmd === 'reminder') {
-    await handleReminderCommand(endpoint, positionals, flags, sessionId)
+    await handleReminderCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal)
     return
   }
 
   if (cmd === 'schedule') {
-    await handleScheduleCommand(endpoint, positionals, flags, sessionId)
+    await handleScheduleCommand(endpoint, positionals, flags, sessionId, adminHeaders, isHostTerminal)
     return
   }
 

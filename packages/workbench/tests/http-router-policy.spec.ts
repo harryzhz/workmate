@@ -36,18 +36,31 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
     const validPolicies = new Set<RouteAuthPolicy>([
       'owner',
       'owner_or_operator',
+      'console_admin',
+      'console_admin_destructive',
       'ops_read',
       'owner_or_cli',
       'owner_or_cli_no_operator',
     ])
     expect(ALL_LARK_ROUTES.length).toBeGreaterThanOrEqual(80)
     for (const def of ALL_LARK_ROUTES) {
-      const resolved =
-        typeof def.policy === 'function'
-          ? def.policy(new URL(`http://127.0.0.1${samplePathForPattern(def.pattern)}`))
-          : def.policy
+      const sampleUrl = new URL(`http://127.0.0.1${samplePathForPattern(def.pattern)}`)
+      const resolved = typeof def.policy === 'function' ? def.policy(sampleUrl) : def.policy
       expect(validPolicies.has(resolved)).toBe(true)
       expect(typeof def.handler).toBe('function')
+      if (resolved === 'console_admin_destructive') {
+        expect(typeof def.destructiveApproval, `${def.pattern} must declare destructiveApproval`).toBe(
+          'function',
+        )
+      }
+      if (typeof def.policy === 'function') {
+        const hardUrl = new URL(`${sampleUrl.toString()}?hard=1`)
+        const hardPolicy = def.policy(hardUrl)
+        expect(validPolicies.has(hardPolicy)).toBe(true)
+        if (hardPolicy === 'console_admin_destructive') {
+          expect(typeof def.destructiveApproval).toBe('function')
+        }
+      }
     }
     expect(() => new LarkDeclarativeRouter(ALL_LARK_ROUTES)).not.toThrow()
   })
@@ -137,15 +150,30 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
     const { manager } = makeStubManager()
     const ctx = {} as Context
 
-    // Pure operator hitting non-ops route -> operator_scope_forbidden
-    const opOnBots = await dispatchLarkApiRequest(ctx, manager, {
+    // Pure operator hitting strictly owner-only route (approvals/fs/dirs) -> operator_scope_forbidden
+    const opOnOwnerOnly = await dispatchLarkApiRequest(ctx, manager, {
       method: 'POST',
-      path: '/bots',
+      path: '/approvals/app-1/decide',
+      body: { decision: 'allow_once' },
       isCliAuthenticated: false,
       isOperatorAuthenticated: true,
       principalKind: 'operator',
     })
-    expect(opOnBots).toEqual({
+    expect(opOnOwnerOnly).toEqual({
+      status: 403,
+      payload: { ok: false, error: 'operator_scope_forbidden' },
+    })
+
+    // Pure operator hitting owner_or_cli business route -> operator_scope_forbidden
+    const opOnAgentSend = await dispatchLarkApiRequest(ctx, manager, {
+      method: 'POST',
+      path: '/agent/send',
+      body: { text: 'blocked' },
+      isCliAuthenticated: false,
+      isOperatorAuthenticated: true,
+      principalKind: 'operator',
+    })
+    expect(opOnAgentSend).toEqual({
       status: 403,
       payload: { ok: false, error: 'operator_scope_forbidden' },
     })

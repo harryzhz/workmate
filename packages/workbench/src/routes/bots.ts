@@ -2,10 +2,71 @@ import {
   buildDefaultNewBotSettings,
   resolveEffectiveWorkspaceName,
   toPublicBotView,
+  type LarkBotConfig,
+  type LarkBotStatus,
 } from '@workmate/channel-lark'
+import type { LarkBridgeManager } from '../bridge-manager.js'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import type { GeneratePromptInput, PromptGenerationTarget } from '../prompt-generator-service.js'
+import { checkAdminCliBotPrivilegeEscalation } from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
+
+async function buildBotRecordView(
+  manager: LarkBridgeManager,
+  bot: LarkBotConfig,
+  statuses: ReadonlyMap<string, LarkBotStatus>,
+  memoryCounts: ReadonlyMap<string, number>,
+) {
+  const allowedUserProfiles =
+    typeof manager.hydrateAllowedUserProfiles === 'function'
+      ? await manager.hydrateAllowedUserProfiles(bot)
+      : bot.allowedUserProfiles
+  const adminUserProfiles =
+    typeof manager.hydrateAdminUserProfiles === 'function'
+      ? await manager.hydrateAdminUserProfiles(bot)
+      : bot.adminUserProfiles
+  const substituteSenderProfiles =
+    typeof manager.hydrateSubstituteSenderProfiles === 'function'
+      ? await manager.hydrateSubstituteSenderProfiles(bot)
+      : bot.substituteMode.senderProfiles
+  const refreshed = manager.store.getBot(bot.id) ?? bot
+  const rawDreamState = manager.store.getDreamState?.(refreshed.id)
+  const lastDreamSession = rawDreamState?.lastSessionId
+    ? manager.store
+        .listDreamSessions?.()
+        .find((s) => s.sessionId === rawDreamState.lastSessionId)
+    : undefined
+  const dreamState = rawDreamState
+    ? {
+        ...rawDreamState,
+        ...(lastDreamSession?.proactiveStats
+          ? {
+              proactiveStats: lastDreamSession.proactiveStats,
+              backlogRemaining: lastDreamSession.proactiveStats.backlogRemaining,
+            }
+          : {}),
+      }
+    : undefined
+  const publicBot = toPublicBotView(refreshed)
+  return {
+    ...publicBot,
+    allowedUserProfiles,
+    adminUserProfiles,
+    substituteMode: {
+      ...publicBot.substituteMode,
+      senderProfiles: substituteSenderProfiles,
+    },
+    avatarUrl: statuses.get(refreshed.id)?.avatarUrl || refreshed.avatarUrl || '',
+    effectiveWorkspaceName:
+      typeof manager.store.resolveBotWorkspaceName === 'function'
+        ? manager.store.resolveBotWorkspaceName(refreshed)
+        : resolveEffectiveWorkspaceName(refreshed),
+    configuredGroupCount: manager.store.listGroups(refreshed.id).length,
+    activeMemoryCount: memoryCounts.get(refreshed.id) ?? 0,
+    status: statuses.get(refreshed.id),
+    ...(dreamState ? { dreamState } : {}),
+  }
+}
 
 export const botRoutes: readonly LarkRouteDefinition[] = [
   // ── Listener Templates ─────────────────────────────────────────────────
@@ -18,7 +79,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/listener-templates',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager }) => ok({ ok: true, templates: manager.store.resetListenerTemplates() }),
   },
 
@@ -26,7 +87,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/generate-prompt',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, request }) => {
       if (typeof manager.generatePrompt !== 'function') {
         return ok({ ok: false, error: 'prompt_generator_unavailable' }, 503)
@@ -141,67 +202,40 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
       const statuses = new Map(manager.listBotStatuses().map((s) => [s.botId, s]))
       const memoryCounts = manager.memory?.countActiveByBot?.() ?? new Map<string, number>()
       const bots = await Promise.all(
-        manager.store.listBots().map(async (bot) => {
-          const allowedUserProfiles =
-            typeof manager.hydrateAllowedUserProfiles === 'function'
-              ? await manager.hydrateAllowedUserProfiles(bot)
-              : bot.allowedUserProfiles
-          const adminUserProfiles =
-            typeof manager.hydrateAdminUserProfiles === 'function'
-              ? await manager.hydrateAdminUserProfiles(bot)
-              : bot.adminUserProfiles
-          const substituteSenderProfiles =
-            typeof manager.hydrateSubstituteSenderProfiles === 'function'
-              ? await manager.hydrateSubstituteSenderProfiles(bot)
-              : bot.substituteMode.senderProfiles
-          const refreshed = manager.store.getBot(bot.id) ?? bot
-          const rawDreamState = manager.store.getDreamState?.(refreshed.id)
-          const lastDreamSession = rawDreamState?.lastSessionId
-            ? manager.store
-                .listDreamSessions?.()
-                .find((s) => s.sessionId === rawDreamState.lastSessionId)
-            : undefined
-          const dreamState = rawDreamState
-            ? {
-                ...rawDreamState,
-                ...(lastDreamSession?.proactiveStats
-                  ? {
-                      proactiveStats: lastDreamSession.proactiveStats,
-                      backlogRemaining: lastDreamSession.proactiveStats.backlogRemaining,
-                    }
-                  : {}),
-              }
-            : undefined
-          const publicBot = toPublicBotView(refreshed)
-          return {
-            ...publicBot,
-            allowedUserProfiles,
-            adminUserProfiles,
-            substituteMode: {
-              ...publicBot.substituteMode,
-              senderProfiles: substituteSenderProfiles,
-            },
-            avatarUrl: statuses.get(refreshed.id)?.avatarUrl || refreshed.avatarUrl || '',
-            effectiveWorkspaceName:
-              typeof manager.store.resolveBotWorkspaceName === 'function'
-                ? manager.store.resolveBotWorkspaceName(refreshed)
-                : resolveEffectiveWorkspaceName(refreshed),
-            configuredGroupCount: manager.store.listGroups(refreshed.id).length,
-            activeMemoryCount: memoryCounts.get(refreshed.id) ?? 0,
-            status: statuses.get(refreshed.id),
-            ...(dreamState ? { dreamState } : {}),
-          }
-        }),
+        manager.store.listBots().map((bot) => buildBotRecordView(manager, bot, statuses, memoryCounts)),
       )
       return ok({ ok: true, bots })
     },
   },
   {
+    method: 'GET',
+    pattern: '/bots/:botId',
+    policy: 'owner_or_cli',
+    handler: async ({ manager, params }) => {
+      const botId = params.botId!
+      const existing = manager.store.getBot(botId)
+      if (!existing) {
+        return ok({ ok: false, error: 'bot_not_found' }, 404)
+      }
+      if (existing.enabled && (!existing.avatarUrl.trim() || !existing.description.trim())) {
+        await manager.ensureBotProfileHydrated?.(existing.id)
+      }
+      const statuses = new Map(manager.listBotStatuses().map((s) => [s.botId, s]))
+      const memoryCounts = manager.memory?.countActiveByBot?.() ?? new Map<string, number>()
+      const bot = await buildBotRecordView(manager, existing, statuses, memoryCounts)
+      return ok({ ok: true, bot })
+    },
+  },
+  {
     method: 'POST',
     pattern: '/bots/auto-create',
-    policy: 'owner',
-    handler: async ({ manager, request }) => {
+    policy: 'console_admin',
+    handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body)
+      if (auth.isAdminCliSession) {
+        const denied = checkAdminCliBotPrivilegeEscalation(undefined, body)
+        if (denied) return denied
+      }
       const job = await manager.startAutoCreateBot(body)
       return ok({ ok: true, job })
     },
@@ -209,9 +243,13 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/bots/import-existing',
-    policy: 'owner',
-    handler: async ({ manager, request }) => {
+    policy: 'console_admin',
+    handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body)
+      if (auth.isAdminCliSession) {
+        const denied = checkAdminCliBotPrivilegeEscalation(undefined, body)
+        if (denied) return denied
+      }
       const { bot: saved, eventSync } = await manager.importExistingOpenPlatformBot(body)
       return ok({ ok: true, bot: toPublicBotView(saved), ...(eventSync ? { eventSync } : {}) }, 201)
     },
@@ -219,14 +257,19 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/bots',
-    policy: 'owner',
-    handler: async ({ manager, request }) => {
+    policy: 'console_admin',
+    handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body)
+      const requestedId = typeof body.id === 'string' ? body.id.trim() : ''
+      const prev = requestedId ? manager.store.getBot(requestedId) : undefined
+      if (auth.isAdminCliSession) {
+        const denied = checkAdminCliBotPrivilegeEscalation(prev, body)
+        if (denied) return denied
+      }
       assertExistingWorkingDirectory(
         typeof body.defaultWorkingDir === 'string' ? body.defaultWorkingDir : '',
       )
-      const requestedId = typeof body.id === 'string' ? body.id.trim() : ''
-      const existedBefore = Boolean(requestedId && manager.store.getBot(requestedId))
+      const existedBefore = Boolean(prev)
       let createPayload: Record<string, unknown> = body
       if (!existedBefore) {
         const availableRuntimes = await manager.runtimes.list().catch(() => [])
@@ -325,11 +368,15 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'PUT',
     pattern: '/bots/:botId',
-    policy: 'owner',
-    handler: async ({ manager, request, params }) => {
+    policy: 'console_admin',
+    handler: async ({ manager, request, params, auth }) => {
       const botId = params.botId!
       const prev = manager.store.getBot(botId)
       const body = bodyRecord(request.body)
+      if (auth.isAdminCliSession) {
+        const denied = checkAdminCliBotPrivilegeEscalation(prev, body)
+        if (denied) return denied
+      }
       const nextDefaultDir =
         typeof body.defaultWorkingDir === 'string'
           ? body.defaultWorkingDir
@@ -360,7 +407,17 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/bots/:botId',
-    policy: 'owner',
+    policy: 'console_admin_destructive',
+    destructiveApproval: ({ manager, params }) => {
+      const botId = params.botId ?? ''
+      const target = manager.store?.getBot?.(botId)
+      return {
+        toolName: 'console-admin:delete-bot',
+        reason: target
+          ? `删除数字伙伴「${target.name}」（${botId}）及其关联配置`
+          : `删除数字伙伴「${botId}」及其关联配置`,
+      }
+    },
     handler: async ({ manager, params }) => {
       const botId = params.botId!
       const existed = manager.store.deleteBot(botId)
@@ -372,7 +429,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/bots/:botId/toggle',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const botId = params.botId!
       const bot = manager.store.getBot(botId)
@@ -391,7 +448,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/bots/:botId/reconnect',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const botId = params.botId!
       const bot = manager.store.getBot(botId)
@@ -408,7 +465,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/bots/:botId/sync-profile',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const profile = await manager.syncBotProfile(params.botId!)
       if (!profile) {
@@ -420,7 +477,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/bots/:botId/sync-chats',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const chats = await manager.syncJoinedChats(params.botId!)
       return ok({ ok: true, count: chats.length })
@@ -429,7 +486,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/bots/:botId/dream',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, request, params }) => {
       const botId = params.botId!
       const bot = manager.store.getBot(botId)

@@ -4,7 +4,7 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/auth/status',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, url }) => {
       const force =
         url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
@@ -18,7 +18,7 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/auth/open-platform/login',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager }) => {
       const job = manager.platform.startOpenPlatformQrLogin()
       return ok({ ok: true, job })
@@ -27,7 +27,7 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/auth/open-platform/logout',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager }) => {
       manager.platform.logoutOpenPlatform()
       return ok({ ok: true })
@@ -36,7 +36,7 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/auth/open-platform/apps',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager }) => {
       const result = await manager.platform.listOpenPlatformApps()
       const byAppId = new Map(manager.store.listBots().map((b) => [b.larkAppId, b]))
@@ -59,7 +59,7 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/auth/user/:botId/login',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const bot = manager.store.getBot(params.botId!)
       if (!bot) {
@@ -72,7 +72,7 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'DELETE',
     pattern: '/auth/user/:botId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const deleted = manager.platform.revokeUserOAuth(params.botId!)
       return ok({ ok: true, deleted })
@@ -81,7 +81,7 @@ export const authRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/auth/jobs/:jobId',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const job = manager.platform.getJob(params.jobId!)
       if (!job) {

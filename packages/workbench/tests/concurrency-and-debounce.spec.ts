@@ -243,7 +243,7 @@ describe('RuntimeConcurrencyLimiter', () => {
       maxConcurrentTurnsPerRuntime: 3,
     })
 
-    // Non-owner CLI / operator requests must be rejected with 403
+    // Unbound CLI and non-owner viewer requests must be rejected with 403
     const cliDenied = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'PUT',
       path: '/runtimes/concurrency',
@@ -253,7 +253,18 @@ describe('RuntimeConcurrencyLimiter', () => {
     })
     expect(cliDenied.status).toBe(403)
 
-    const operatorDenied = await dispatchLarkApiRequest(h.ctx, h.manager, {
+    const viewerDenied = await dispatchLarkApiRequest(h.ctx, h.manager, {
+      method: 'PUT',
+      path: '/runtimes/concurrency',
+      body: { runtimeId: 'codex', maxConcurrent: 5 },
+      isCliAuthenticated: false,
+      isOperatorAuthenticated: false,
+      principalKind: 'viewer',
+    })
+    expect(viewerDenied.status).toBe(403)
+
+    // Host terminal operator (without session headers) is authorized via console_admin
+    const operatorAllowed = await dispatchLarkApiRequest(h.ctx, h.manager, {
       method: 'PUT',
       path: '/runtimes/concurrency',
       body: { runtimeId: 'codex', maxConcurrent: 5 },
@@ -261,7 +272,15 @@ describe('RuntimeConcurrencyLimiter', () => {
       isOperatorAuthenticated: true,
       principalKind: 'operator',
     })
-    expect(operatorDenied.status).toBe(403)
+    expect(operatorAllowed.status).toBe(200)
+    // Reset back to default so subsequent assertions keep exact initial baseline
+    await dispatchLarkApiRequest(h.ctx, h.manager, {
+      method: 'PUT',
+      path: '/runtimes/concurrency',
+      body: { runtimeId: 'codex', maxConcurrent: null },
+      isCliAuthenticated: false,
+      principalKind: 'owner',
+    })
 
     // Bounds & input validation
     const invalidOutOfRange = await dispatchLarkApiRequest(h.ctx, h.manager, {
