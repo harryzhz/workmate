@@ -11,6 +11,7 @@ import {
 } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import {
+  buildRouteKey,
   composeRoleReminder,
   composeScheduleContextReminder,
   composeSystemReminder,
@@ -494,6 +495,7 @@ export class ScheduleNotifier {
     const scheduleIds = extractScheduleIdsFromFraming(rawText)
     if (session && scheduleIds.length > 0) {
       this.maybeAttachLaunchProfileRecord(session, scheduleIds)
+      this.maybeAttachScheduleOriginRecord(session, scheduleIds)
     }
     const identityBlocks = this.buildFirstTurnIdentityRemindersSync(
       sessionId,
@@ -625,6 +627,103 @@ export class ScheduleNotifier {
         })
         return
       }
+    }
+  }
+
+  /**
+   * Attaches `LARK_ORIGIN_RECORD_TYPE` and registers `managed_sessions` before
+   * Turn 1 executes so live observability captures Turn 1 token usage immediately
+   * instead of dropping it until post-turn card delivery.
+   */
+  private maybeAttachScheduleOriginRecord(session: Session, scheduleIds: readonly string[]): void {
+    for (const scheduleId of scheduleIds) {
+      const entry = this.catalogById.get(scheduleId)
+      if (entry?.target.kind === 'session') return
+      const explicit = this.host.store.getScheduleBinding(scheduleId)
+      const inferred = this.inferredOriginById.get(scheduleId)
+      const enabled = explicit ? explicit.enabled : Boolean(inferred)
+      if (!enabled) continue
+      const primaryTarget: LarkScheduleTarget | undefined =
+        explicit && explicit.targets.length > 0
+          ? explicit.targets[0]
+          : inferred
+            ? { botId: inferred.botId, chatId: inferred.chatId }
+            : undefined
+      if (!primaryTarget) continue
+      this.ensureScheduledSessionAttribution(session, primaryTarget, inferred)
+      return
+    }
+  }
+
+  private ensureScheduledSessionAttribution(
+    session: Session,
+    primaryTarget: LarkScheduleTarget,
+    inferredOrigin?: LarkScheduleOriginHint,
+    workspaceNameHint?: string,
+  ): void {
+    if (this.host.store.getBindingBySessionId?.(session.id)) return
+    const bot = this.host.store.getBot(primaryTarget.botId)
+    if (!bot) return
+
+    const group = this.host.store.getGroup(bot.id, primaryTarget.chatId)
+    const resolved = this.resolveTargetDisplay(primaryTarget)
+    const isP2p = resolved.chatType === 'p2p'
+    const chatName =
+      resolved.chatName ||
+      (inferredOrigin?.chatId === primaryTarget.chatId ? inferredOrigin.chatName : undefined)
+    const routeKey = buildRouteKey(bot.larkAppId, primaryTarget.chatId, `schedule:${session.id}`)
+    const existingOrigin =
+      typeof session.snapshotEvents === 'function'
+        ? this.scanEventsForOrigin(session.snapshotEvents())
+        : undefined
+    if (!existingOrigin && typeof session.append === 'function') {
+      const sessionDir =
+        expandWorkingDir(session.header?.cwd ?? '') || session.header?.cwd || ''
+      const workspaceName =
+        workspaceNameHint ??
+        this.host.store.resolveGroupWorkspaceName?.(
+          bot,
+          group ??
+            ({
+              key: `${bot.id}:${primaryTarget.chatId}`,
+              botId: bot.id,
+              chatId: primaryTarget.chatId,
+              chatName: chatName ?? '',
+              enabled: true,
+              workingDir: sessionDir,
+              workspaceName: '',
+            } as never),
+          chatName,
+        ) ??
+        ''
+      appendPluginRecord(session, LARK_ORIGIN_RECORD_TYPE, {
+        botId: bot.id,
+        botName: bot.name,
+        larkAppId: bot.larkAppId,
+        chatType: isP2p ? 'p2p' : 'group',
+        chatId: primaryTarget.chatId,
+        ...(chatName ? { chatName } : {}),
+        ...(isP2p && resolved.userOpenId ? { userOpenId: resolved.userOpenId } : {}),
+        ...(isP2p && resolved.userName ? { userName: resolved.userName } : {}),
+        workspaceName,
+        routeKey,
+        trigger: 'schedule',
+      })
+    }
+
+    if (!this.host.store.getManagedSession?.(session.id)) {
+      const now = Date.now()
+      const idleMinutes = group?.idleCloseMinutes ?? bot.idleCloseMinutes
+      this.host.store.upsertManagedSession?.({
+        sessionId: session.id,
+        botId: bot.id,
+        chatId: primaryTarget.chatId,
+        routeKey,
+        trigger: 'schedule',
+        createdAtMs: now,
+        lastActivityMs: now,
+        ...(idleMinutes > 0 ? { idleCloseMs: idleMinutes * 60_000 } : {}),
+      })
     }
   }
 
@@ -1604,6 +1703,7 @@ export class ScheduleNotifier {
       syntheticGroup,
       chatName,
     )
+    this.ensureScheduledSessionAttribution(session, primaryTarget, inferredOrigin, workspaceName)
     await this.host.workspaces.attachSession(session.header.cwd, workspaceName, session.id)
   }
 

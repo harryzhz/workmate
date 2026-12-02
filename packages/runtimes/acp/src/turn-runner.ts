@@ -1,6 +1,7 @@
 import type { JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
 import { isMethodNotFound } from './errors.js'
 import {
+  addAcpTokenUsage,
   extractAcpPromptUsage,
   extractAcpSessionUpdateMeta,
   normalizeAcpPermissionRequest,
@@ -90,26 +91,62 @@ export class AcpTurnRunner {
     }
     signal?.addEventListener('abort', onExternalAbort, { once: true })
 
+    const buildContextFallbackUsage = (): AcpTokenUsage | undefined =>
+      turn.lastContextUsage
+        ? {
+            inputTokens: turn.lastContextUsage.used,
+            outputTokens: 0,
+            contextUsed: turn.lastContextUsage.used,
+            ...(turn.lastContextUsage.size !== undefined
+              ? { contextSize: turn.lastContextUsage.size }
+              : {}),
+          }
+        : undefined
+
+    const recordedSupersededPrompts = new WeakSet<Promise<unknown>>()
+    const pendingSupersededSettlements: Promise<void>[] = []
+    const trackSupersededPrompt = (prevPrompt: Promise<unknown>) => {
+      if (recordedSupersededPrompts.has(prevPrompt)) return
+      recordedSupersededPrompts.add(prevPrompt)
+      const settled = prevPrompt.then(
+        (prevRes) => {
+          const prevUsage = extractAcpPromptUsage(
+            (prevRes as { usage?: unknown } | undefined)?.usage,
+          )
+          if (prevUsage) {
+            turn.supersededUsage = addAcpTokenUsage(turn.supersededUsage, prevUsage)
+          }
+        },
+        () => {
+          // Ignore superseded prompt rejection; the superseding prompt owns settlement.
+        },
+      )
+      pendingSupersededSettlements.push(settled)
+    }
+
+    const flushSupersededSettlements = async (): Promise<void> => {
+      if (pendingSupersededSettlements.length === 0) return
+      let settleTimer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.allSettled(pendingSupersededSettlements),
+          new Promise<void>((resolve) => {
+            settleTimer = setTimeout(resolve, 25)
+            settleTimer.unref?.()
+          }),
+        ])
+      } finally {
+        if (settleTimer) clearTimeout(settleTimer)
+      }
+    }
+
     try {
       let currentGeneration = 1
       let currentPrompt = this.sendPromptRequest(sessionId, prompt, turn, currentGeneration)
       let notifySuperseded: (() => void) | undefined
 
       turn.supersedePrompt = (nextPromise, nextGen) => {
-        const prevPrompt = currentPrompt
-        void prevPrompt.then(
-          (prevRes) => {
-            const prevUsage = extractAcpPromptUsage(
-              (prevRes as { usage?: unknown } | undefined)?.usage,
-            )
-            if (prevUsage && !turn.supersededUsage) {
-              turn.supersededUsage = prevUsage
-            }
-          },
-          () => {
-            // Ignore superseded prompt rejection; the superseding prompt owns settlement.
-          },
-        )
+        trackSupersededPrompt(currentPrompt)
         currentGeneration = nextGen
         currentPrompt = nextPromise
         const wake = notifySuperseded
@@ -131,12 +168,7 @@ export class AcpTurnRunner {
         notifySuperseded = undefined
         if (outcome.kind === 'superseded' || currentGeneration !== awaitedGen) {
           if (outcome.kind === 'settled') {
-            const prevUsage = extractAcpPromptUsage(
-              (outcome.value as { usage?: unknown } | undefined)?.usage,
-            )
-            if (prevUsage && !turn.supersededUsage) {
-              turn.supersededUsage = prevUsage
-            }
+            trackSupersededPrompt(awaitedPrompt)
           }
           continue
         }
@@ -144,22 +176,15 @@ export class AcpTurnRunner {
         break
       }
 
-      const promptUsage = extractAcpPromptUsage(res?.usage) ?? turn.supersededUsage
-      const fallbackUsage: AcpTokenUsage | undefined =
-        !promptUsage && !turn.usage && turn.lastContextUsage
-          ? {
-              inputTokens: turn.lastContextUsage.used,
-              outputTokens: 0,
-              contextUsed: turn.lastContextUsage.used,
-              ...(turn.lastContextUsage.size !== undefined
-                ? { contextSize: turn.lastContextUsage.size }
-                : {}),
-            }
-          : undefined
-      const usage = promptUsage ?? turn.usage ?? fallbackUsage
-      if (usage) {
+      await flushSupersededSettlements()
+      const finalPromptUsage = extractAcpPromptUsage(res?.usage)
+      const promptUsage = addAcpTokenUsage(turn.supersededUsage, finalPromptUsage)
+      const fallbackUsage = !promptUsage && !turn.usage ? buildContextFallbackUsage() : undefined
+      const usageToEmit = promptUsage ?? fallbackUsage
+      const usage = usageToEmit ?? turn.usage
+      if (usageToEmit) {
         try {
-          handlers.onEvent?.({ type: 'usage', usage })
+          handlers.onEvent?.({ type: 'usage', usage: usageToEmit })
         } catch {
           // Isolate callback errors.
         }
@@ -169,6 +194,18 @@ export class AcpTurnRunner {
         stopReason: res?.stopReason ?? 'end_turn',
         ...(usage ? { usage } : {}),
       }
+    } catch (err) {
+      await flushSupersededSettlements()
+      const errUsage =
+        turn.supersededUsage ?? (!turn.usage ? buildContextFallbackUsage() : undefined)
+      if (errUsage) {
+        try {
+          handlers.onEvent?.({ type: 'usage', usage: errUsage })
+        } catch {
+          // Isolate callback errors.
+        }
+      }
+      throw err
     } finally {
       signal?.removeEventListener('abort', onExternalAbort)
       turn.supersedePrompt = undefined

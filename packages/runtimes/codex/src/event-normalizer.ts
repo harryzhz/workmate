@@ -18,10 +18,7 @@ import type {
   CodexUserInputRequest,
 } from './types.js'
 
-export function extractCodexTokenUsage(params: unknown): CodexTokenUsage | undefined {
-  const root = asRecord(params)
-  const tokenUsage = asRecord(root?.tokenUsage)
-  const bucket = asRecord(tokenUsage?.last) ?? asRecord(tokenUsage?.total) ?? tokenUsage
+function parseCodexTokenUsageBucket(bucket: JsonRecord | undefined): CodexTokenUsage | undefined {
   if (!bucket) return undefined
 
   const inputTokens = asNumber(bucket.inputTokens)
@@ -36,6 +33,106 @@ export function extractCodexTokenUsage(params: unknown): CodexTokenUsage | undef
   return {
     inputTokens,
     outputTokens,
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  }
+}
+
+export function extractCodexTokenUsage(params: unknown): CodexTokenUsage | undefined {
+  const root = asRecord(params)
+  const tokenUsage = asRecord(root?.tokenUsage)
+  const bucket = asRecord(tokenUsage?.last) ?? asRecord(tokenUsage?.total) ?? tokenUsage
+  return parseCodexTokenUsageBucket(bucket)
+}
+
+export function extractCodexCumulativeTokenUsage(params: unknown): CodexTokenUsage | undefined {
+  const root = asRecord(params)
+  const tokenUsage = asRecord(root?.tokenUsage)
+  return parseCodexTokenUsageBucket(asRecord(tokenUsage?.total))
+}
+
+export function isZeroCodexTokenUsage(usage: CodexTokenUsage): boolean {
+  return (
+    usage.inputTokens === 0 &&
+    usage.outputTokens === 0 &&
+    (usage.totalTokens ?? 0) === 0 &&
+    (usage.cacheReadTokens ?? 0) === 0 &&
+    (usage.cacheWriteTokens ?? 0) === 0 &&
+    (usage.reasoningTokens ?? 0) === 0
+  )
+}
+
+export function subtractCodexTokenUsage(
+  curr: CodexTokenUsage,
+  prev: CodexTokenUsage,
+): CodexTokenUsage | undefined {
+  const inputTokens = curr.inputTokens - prev.inputTokens
+  const outputTokens = curr.outputTokens - prev.outputTokens
+  if (inputTokens < 0 || outputTokens < 0) return undefined
+
+  const hasTotal = curr.totalTokens !== undefined || prev.totalTokens !== undefined
+  const totalTokens = hasTotal
+    ? (curr.totalTokens ?? curr.inputTokens + curr.outputTokens) -
+      (prev.totalTokens ?? prev.inputTokens + prev.outputTokens)
+    : undefined
+  const hasCacheRead = curr.cacheReadTokens !== undefined || prev.cacheReadTokens !== undefined
+  const cacheReadTokens = hasCacheRead
+    ? (curr.cacheReadTokens ?? 0) - (prev.cacheReadTokens ?? 0)
+    : undefined
+  const hasCacheWrite = curr.cacheWriteTokens !== undefined || prev.cacheWriteTokens !== undefined
+  const cacheWriteTokens = hasCacheWrite
+    ? (curr.cacheWriteTokens ?? 0) - (prev.cacheWriteTokens ?? 0)
+    : undefined
+  const hasReasoning = curr.reasoningTokens !== undefined || prev.reasoningTokens !== undefined
+  const reasoningTokens = hasReasoning
+    ? (curr.reasoningTokens ?? 0) - (prev.reasoningTokens ?? 0)
+    : undefined
+
+  if (
+    (totalTokens !== undefined && totalTokens < 0) ||
+    (cacheReadTokens !== undefined && cacheReadTokens < 0) ||
+    (cacheWriteTokens !== undefined && cacheWriteTokens < 0) ||
+    (reasoningTokens !== undefined && reasoningTokens < 0)
+  ) {
+    return undefined
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  }
+}
+
+export function addCodexTokenUsage(
+  a: CodexTokenUsage | undefined,
+  b: CodexTokenUsage | undefined,
+): CodexTokenUsage | undefined {
+  if (!a) return b
+  if (!b) return a
+
+  const hasTotal = a.totalTokens !== undefined || b.totalTokens !== undefined
+  const totalTokens = hasTotal
+    ? (a.totalTokens ?? a.inputTokens + a.outputTokens) +
+      (b.totalTokens ?? b.inputTokens + b.outputTokens)
+    : undefined
+  const hasCacheRead = a.cacheReadTokens !== undefined || b.cacheReadTokens !== undefined
+  const cacheReadTokens = hasCacheRead ? (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0) : undefined
+  const hasCacheWrite = a.cacheWriteTokens !== undefined || b.cacheWriteTokens !== undefined
+  const cacheWriteTokens = hasCacheWrite
+    ? (a.cacheWriteTokens ?? 0) + (b.cacheWriteTokens ?? 0)
+    : undefined
+  const hasReasoning = a.reasoningTokens !== undefined || b.reasoningTokens !== undefined
+  const reasoningTokens = hasReasoning ? (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0) : undefined
+
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),

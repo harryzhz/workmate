@@ -3,14 +3,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { InboundLarkMessage, LarkBotTransport, LarkChatMember } from '@workmate/channel-lark'
 import { BotConnectionPool } from '../src/bot-connection-pool.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
 import { InboundPipeline } from '../src/inbound-pipeline.js'
 import { ObservabilityService } from '../src/observability-service.js'
+import { ScheduleNotifier } from '../src/schedule-notifier.js'
 import { P2P_CHAT_FILTER_VALUE } from '../src/storage/observability-repo.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { LARK_ORIGIN_RECORD_TYPE } from '../src/types.js'
 
 const tempDirs: string[] = []
 
@@ -2043,6 +2047,259 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     expect(agg30dAll.previous.latencies).toEqual(agg30dSender.previous.latencies)
     expect(agg30dAll.previous.sessions).toEqual(agg30dSender.previous.sessions)
 
+    store.close()
+  })
+
+  it('captures scheduled Turn 1 usage immediately via plugin/record origin, catches up late-attributed live turns, and idempotently repairs watermark-skipped historical gaps', async () => {
+    const baseDir = makeTempDir('lark-obs-schedule-gap-')
+    const dataDir = join(baseDir, 'workmate')
+    mkdirSync(dataDir, { recursive: true })
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.UTC(2026, 11, 2, 10, 0, 0)
+
+    store.upsertBot({
+      id: 'bot-sched',
+      name: 'SchedBot',
+      larkAppId: 'cli_sched',
+      larkAppSecret: 'sec_sched',
+      defaultWorkingDir: dataDir,
+      agentPreset: 'agy',
+      model: 'gemini-4-neon',
+    })
+    store.upsertGroup({
+      botId: 'bot-sched',
+      chatId: 'oc_sched_room',
+      chatName: 'Ops Room',
+      enabled: true,
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-daily',
+      enabled: true,
+      targets: [{ botId: 'bot-sched', chatId: 'oc_sched_room' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+
+    // 1) ScheduleNotifier enriches Turn 1 BEFORE execution and attaches LARK_ORIGIN_RECORD_TYPE + managed_session
+    let liveListener: ((session: Session, event: SessionEvent) => void) | undefined
+    const persistedLogs = new Map<string, SessionEvent[]>()
+    const fakePersistence = {
+      open: async (sid: SessionId) => {
+        const list = persistedLogs.get(String(sid))
+        if (!list) throw new Error('not found')
+        return {
+          header: { agentPreset: 'agy' },
+          read: async (offset: number, limit: number) => ({
+            events: list.slice(offset, offset + limit),
+          }),
+          close: async () => {},
+        }
+      },
+    }
+    const fakeCtx = {
+      on: (name: string, fn: (...args: unknown[]) => void) => {
+        if (name === 'session/event') liveListener = fn as (session: Session, event: SessionEvent) => void
+        return () => {}
+      },
+      get: (name: string) => (name === 'sessionPersistence' ? fakePersistence : undefined),
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    } as unknown as Context
+
+    const obs = new ObservabilityService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 60_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        persistedPendingTurns: 0,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 1,
+    })
+    const uninstall = obs.install()
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: { attachSession: async () => {}, archiveSession: async () => {} } as never,
+      sendScheduleMessage: async () => {},
+    })
+
+    // Fresh scheduled session (not yet in bindings or managed_sessions)
+    const schedSid = brandString<SessionId>('session-sched-early')
+    const schedSession = Session.create(schedSid, undefined, {
+      version: 4,
+      id: schedSid,
+      createdAt: nowMs - 30_000,
+      cwd: dataDir,
+      agentPreset: 'agy',
+      isSeeded: false,
+      delegationDepth: 0,
+    })
+    notifier.enrichScheduleUserMessage(
+      String(schedSession.id),
+      {
+        id: 'um_sched_1',
+        role: 'user',
+        source: { kind: 'schedule' },
+        content: [{ type: 'text', text: 'schedule_id_json: "sched-daily"\nRun morning check' }],
+      } as never,
+      schedSession,
+    )
+    expect(store.getManagedSession('session-sched-early')?.trigger).toBe('schedule')
+
+    // Even if managed_sessions were absent, DSH plugin/record origin event must attribute live Turn 1 usage
+    const originSid = brandString<SessionId>('session-origin-only')
+    const originOnlySession = Session.create(originSid, undefined, {
+      version: 4,
+      id: originSid,
+      createdAt: nowMs - 25_000,
+      cwd: dataDir,
+      agentPreset: 'agy',
+      isSeeded: false,
+      delegationDepth: 0,
+    })
+    appendPluginRecord(originOnlySession, LARK_ORIGIN_RECORD_TYPE, {
+      botId: 'bot-sched',
+      botName: 'SchedBot',
+      larkAppId: 'cli_sched',
+      chatType: 'group',
+      chatId: 'oc_sched_room',
+      workspaceName: 'Ops',
+      routeKey: 'cli_sched:oc_sched_room:schedule:session-origin-only',
+      trigger: 'schedule',
+    })
+    const originStepEv = {
+      seq: 8,
+      time: nowMs - 20_000,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        usage: { inputTokens: 1_000, cacheReadTokens: 9_000, outputTokens: 200, totalTokens: 10_200 },
+        message: { content: [{ type: 'text', text: 'done' }], source: { provider: 'agy-cli', model: 'gemini-4-neon' } },
+      },
+    } as unknown as SessionEvent
+    liveListener?.(originOnlySession, originStepEv)
+
+    // 2) Late-attributed live session: Turn 1 runs BEFORE managed_session exists, then Turn 2 fires live.
+    // catchUpEarlierLiveSessionSteps must recover Turn 1 before advancing the watermark.
+    const lateEvents: SessionEvent[] = [
+      { seq: 1, time: nowMs - 15_000, type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent,
+      {
+        seq: 10,
+        time: nowMs - 14_000,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          usage: { inputTokens: 2_000, cacheReadTokens: 18_000, outputTokens: 500, totalTokens: 20_500 },
+          message: { content: [{ type: 'text', text: 'turn 1 done' }], source: { provider: 'agy-cli', model: 'gemini-4-neon' } },
+        },
+      } as unknown as SessionEvent,
+      { seq: 12, time: nowMs - 5_000, type: 'turn/start', data: { turn: 2 } } as unknown as SessionEvent,
+      {
+        seq: 20,
+        time: nowMs - 4_000,
+        type: 'assistant/message',
+        data: {
+          turn: 2,
+          usage: { inputTokens: 500, cacheReadTokens: 5_000, outputTokens: 100, totalTokens: 5_600 },
+          message: { content: [{ type: 'text', text: 'turn 2 done' }], source: { provider: 'agy-cli', model: 'gemini-4-neon' } },
+        },
+      } as unknown as SessionEvent,
+    ]
+    const lateSession = {
+      id: brandString<SessionId>('session-late-attr'),
+      header: { agentPreset: 'agy' },
+      snapshotEvents: () => lateEvents,
+    } as unknown as Session
+    // Turn 1 fires before managed_session exists -> ignored at the time
+    liveListener?.(lateSession, lateEvents[1]!)
+    // Session gets registered after Turn 1 completes
+    store.upsertManagedSession({
+      sessionId: 'session-late-attr',
+      botId: 'bot-sched',
+      chatId: 'oc_sched_room',
+      routeKey: 'cli_sched:oc_sched_room:schedule:session-late-attr',
+      trigger: 'schedule',
+      createdAtMs: nowMs - 10_000,
+      lastActivityMs: nowMs - 4_000,
+    })
+    // Turn 2 fires live -> must catch up Turn 1 (20_500) + record Turn 2 (5_600)
+    liveListener?.(lateSession, lateEvents[3]!)
+
+    // 3) Historical session already watermarked past a skipped Turn 1 (simulates pre-fix DB state)
+    store.upsertManagedSession({
+      sessionId: 'session-hist-gap',
+      botId: 'bot-sched',
+      chatId: 'oc_sched_room',
+      routeKey: 'cli_sched:oc_sched_room:schedule:session-hist-gap',
+      trigger: 'schedule',
+      createdAtMs: nowMs - 30_000,
+      lastActivityMs: nowMs - 2_000,
+    })
+    store.recordUsageEvent({
+      id: 'step:session-hist-gap:2000',
+      timestampMs: nowMs - 2_000,
+      recordKind: 'llm_step',
+      botId: 'bot-sched',
+      chatId: 'oc_sched_room',
+      chatType: 'group',
+      sessionId: 'session-hist-gap',
+      trigger: 'schedule',
+      agentPreset: 'agy',
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+      outcome: 'completed',
+      inputTokens: 1_000,
+      cacheReadTokens: 4_000,
+      outputTokens: 200,
+      totalTokens: 5_200,
+    })
+    store.observabilityRepo.setSessionWatermark('session-hist-gap', 2000, nowMs - 2_000)
+    persistedLogs.set('session-hist-gap', [
+      {
+        seq: 436,
+        time: nowMs - 25_000,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          usage: { inputTokens: 3_000, cacheReadTokens: 37_000, outputTokens: 800, totalTokens: 40_800 },
+          message: { content: [{ type: 'text', text: 'hist turn 1' }], source: { provider: 'agy-cli', model: 'gemini-4-neon' } },
+        },
+      } as unknown as SessionEvent,
+      {
+        seq: 2000,
+        time: nowMs - 2_000,
+        type: 'assistant/message',
+        data: {
+          turn: 2,
+          usage: { inputTokens: 1_000, cacheReadTokens: 4_000, outputTokens: 200, totalTokens: 5_200 },
+          message: { content: [{ type: 'text', text: 'hist turn 2' }], source: { provider: 'agy-cli', model: 'gemini-4-neon' } },
+        },
+      } as unknown as SessionEvent,
+    ])
+
+    await obs.triggerBackfill()
+    // Second backfill must remain strictly idempotent (zero double-counting)
+    await obs.triggerBackfill()
+
+    const agg = store.queryObservabilityAggregate({ window: '24h', botId: 'bot-sched', nowMs })
+    // 10_200 (origin-only) + 20_500 + 5_600 (late-attr) + 40_800 + 5_200 (hist-gap) = 82_300
+    expect(agg.current.totalTokens).toBe(82_300)
+    expect(store.db.getMeta('observability_usage_gap_repair_v1')).toBe('1')
+
+    uninstall()
     store.close()
   })
 })

@@ -45,6 +45,49 @@ export function extractAcpPromptUsage(usageRaw: unknown): AcpTokenUsage | undefi
   }
 }
 
+function estimateAcpUsageTotal(u: AcpTokenUsage): number {
+  return (
+    Math.max(0, u.inputTokens) +
+    Math.max(0, u.outputTokens) +
+    Math.max(0, u.cacheReadTokens ?? 0) +
+    Math.max(0, u.cacheWriteTokens ?? 0)
+  )
+}
+
+export function addAcpTokenUsage(
+  a: AcpTokenUsage | undefined,
+  b: AcpTokenUsage | undefined,
+): AcpTokenUsage | undefined {
+  if (!a) return b
+  if (!b) return a
+
+  const hasTotal = a.totalTokens !== undefined || b.totalTokens !== undefined
+  const totalTokens = hasTotal
+    ? (a.totalTokens ?? estimateAcpUsageTotal(a)) + (b.totalTokens ?? estimateAcpUsageTotal(b))
+    : undefined
+  const hasCacheRead = a.cacheReadTokens !== undefined || b.cacheReadTokens !== undefined
+  const cacheReadTokens = hasCacheRead ? (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0) : undefined
+  const hasCacheWrite = a.cacheWriteTokens !== undefined || b.cacheWriteTokens !== undefined
+  const cacheWriteTokens = hasCacheWrite
+    ? (a.cacheWriteTokens ?? 0) + (b.cacheWriteTokens ?? 0)
+    : undefined
+  const hasReasoning = a.reasoningTokens !== undefined || b.reasoningTokens !== undefined
+  const reasoningTokens = hasReasoning ? (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0) : undefined
+  const contextUsed = b.contextUsed ?? a.contextUsed
+  const contextSize = b.contextSize ?? a.contextSize
+
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(contextUsed !== undefined ? { contextUsed } : {}),
+    ...(contextSize !== undefined ? { contextSize } : {}),
+  }
+}
+
 export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
   const root = asRecord(result) ?? {}
   const caps = asRecord(root.agentCapabilities) ?? {}
