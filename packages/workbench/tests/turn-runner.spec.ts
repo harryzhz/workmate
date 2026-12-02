@@ -818,4 +818,270 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
     expect(reply).toBe('构建与评测全部完成')
     expect(invalidated).toEqual(['schedule_wakeup'])
   })
+
+  it('dispatches standalone non-tool replies via onStandaloneReply even when onIntermediate is omitted, while still filtering tool commentary', async () => {
+    const standaloneSent: string[] = []
+    const tracker = new TurnFinalReplyTracker({
+      onStandaloneReply: (text) => {
+        standaloneSent.push(text)
+      },
+    })
+
+    // Step 1: tool-accompanied commentary -> MUST stay filtered when onIntermediate is omitted
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '先检查分支状态。' },
+            { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{}' },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } },
+    } as unknown as SessionEvent)
+
+    // Step 2: complete standalone non-tool report (before background wakeup)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: {
+          content: [{ type: 'text', text: '完整修复报告：根因、改动与验收结果汇总。' }],
+        },
+      },
+    } as unknown as SessionEvent)
+    // Not yet dispatched because no open tools and no continuation yet
+    await tracker.flush()
+    expect(standaloneSent).toEqual([])
+
+    // Step 3: background task wakes up the turn and runs a cleanup tool, followed by a short tail
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 3,
+        message: {
+          content: [{ type: 'tool-call', id: 'c2', name: 'bash', arguments: '{}' }],
+        },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 3, callId: 'c2', name: 'bash', arguments: '{}' },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 3, message: { toolCallId: 'c2', content: [{ type: 'text', text: 'deleted' }] } },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 4,
+        message: {
+          content: [{ type: 'text', text: '远端分支也已清理完毕。' }],
+        },
+      },
+    } as unknown as SessionEvent)
+
+    await tracker.flush()
+    expect(standaloneSent).toEqual(['完整修复报告：根因、改动与验收结果汇总。'])
+    expect(tracker.result()).toBe('远端分支也已清理完毕。')
+    expect(tracker.standaloneCount).toBe(1)
+  })
+
+  it('immediately dispatches standalone stage replies while background tools remain open', async () => {
+    const timeline: string[] = []
+    const tracker = new TurnFinalReplyTracker({
+      onStandaloneReply: (text) => {
+        timeline.push(`standalone:${text}`)
+      },
+    })
+
+    // Open a background schedule timer tool
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'tool-call', id: 'sched_1', name: 'schedule', arguments: '{}' }] },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'sched_1', name: 'schedule', arguments: '{}' },
+    } as unknown as SessionEvent)
+
+    // Emit stage 1 standalone report BEFORE sched_1 completes
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: '### 阶段 1 汇报\n首批变更已下发。' }] },
+      },
+    } as unknown as SessionEvent)
+
+    await tracker.flush()
+    // Dispatched immediately without waiting for sched_1 to complete!
+    expect(timeline).toEqual(['standalone:### 阶段 1 汇报\n首批变更已下发。'])
+
+    // Timer completes and final stage finishes
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'sched_1', content: [{ type: 'text', text: 'completed' }] } },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: '### 阶段 2 汇报\n全部完成。' }] },
+      },
+    } as unknown as SessionEvent)
+
+    await tracker.flush()
+    expect(timeline).toEqual(['standalone:### 阶段 1 汇报\n首批变更已下发。'])
+    expect(tracker.result()).toBe('### 阶段 2 汇报\n全部完成。')
+  })
+
+  it('preserves multiple standalone non-tool replies in result() for single-string callers without onStandaloneReply', () => {
+    const tracker = new TurnFinalReplyTracker()
+
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '先读日志。' },
+            { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{}' },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: '主报告内容。' }] },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 3, callId: 'c2', name: 'bash', arguments: '{}' },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 3, message: { toolCallId: 'c2', content: [{ type: 'text', text: 'ok' }] } },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 4,
+        message: { content: [{ type: 'text', text: '收尾补充。' }] },
+      },
+    } as unknown as SessionEvent)
+
+    expect(tracker.result()).toBe('主报告内容。\n\n收尾补充。')
+  })
+
+  it('never leaks silent sentinels via onStandaloneReply and aligns skipFirstIntermediates with enabled handlers only', async () => {
+    const sent: string[] = []
+    const tracker = new TurnFinalReplyTracker({
+      // onIntermediate omitted (sendIntermediateMessages: false)
+      onStandaloneReply: (text) => {
+        sent.push(text)
+      },
+      skipFirstIntermediates: 1,
+    })
+
+    // Commentary #1 (disabled -> MUST NOT consume skipFirstIntermediates budget!)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '工具前旁白' },
+            { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{}' },
+    } as unknown as SessionEvent)
+
+    // Standalone #1 (already sent before hot-reload -> skipped by skipFirstIntermediates=1)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: '阶段 1（重载前已发）' }] },
+      },
+    } as unknown as SessionEvent)
+
+    // Silent sentinel while tool open -> never dispatched
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: '<no_reply/>' }] },
+      },
+    } as unknown as SessionEvent)
+
+    // Standalone #2 (emitted during reload gap -> MUST be delivered!)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: '阶段 2（重载窗口内新产生）' }] },
+      },
+    } as unknown as SessionEvent)
+
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: '最终总结' }] },
+      },
+    } as unknown as SessionEvent)
+
+    await tracker.flush()
+    expect(sent).toEqual(['阶段 2（重载窗口内新产生）'])
+    expect(tracker.result()).toBe('最终总结')
+  })
 })

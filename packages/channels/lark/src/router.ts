@@ -24,6 +24,7 @@ import {
   resolveEffectiveAutoSteer,
   resolveEffectiveCotConfig,
   resolveEffectiveReactionEmoji,
+  resolveEffectiveUseCard,
   resolveEffectiveWorkingDir,
   resolveEffectiveWorkspaceName,
   type GroupListenerRule,
@@ -176,12 +177,6 @@ function resolveMentionTriggerMode(
 ): MentionTriggerMode {
   if (group && group.mentionTriggerMode !== 'inherit') return group.mentionTriggerMode
   return bot.mentionTriggerMode
-}
-
-function resolveUseCard(bot: LarkBotConfig, group?: LarkGroupConfig): boolean {
-  if (group?.replyFormat === 'card') return true
-  if (group?.replyFormat === 'text') return false
-  return bot.useInteractiveCard
 }
 
 function resolveSendIntermediateMessages(bot: LarkBotConfig, group?: LarkGroupConfig): boolean {
@@ -962,7 +957,7 @@ function resolveRoutingDefaults(
     bot,
     group,
   )
-  const useCard = resolveUseCard(bot, group)
+  const useCard = resolveEffectiveUseCard(bot, group)
   const effectiveCot = resolveEffectiveCotConfig(bot, group)
   const sendIntermediateMessages = resolveSendIntermediateMessages(bot, group)
   const autoSteerEnabled = resolveEffectiveAutoSteer(bot, group)

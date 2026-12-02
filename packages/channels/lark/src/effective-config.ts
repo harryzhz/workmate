@@ -126,6 +126,15 @@ export function resolveEffectiveReactionEmoji(
   return raw && raw !== 'NONE' ? raw : undefined
 }
 
+export function resolveEffectiveUseCard(
+  bot: Pick<LarkBotConfig, 'useInteractiveCard'>,
+  group?: Pick<LarkGroupConfig, 'replyFormat'>,
+): boolean {
+  if (group?.replyFormat === 'card') return true
+  if (group?.replyFormat === 'text') return false
+  return bot.useInteractiveCard
+}
+
 export function resolveEffectiveCardBot(
   bot: LarkBotConfig,
   group?: Pick<

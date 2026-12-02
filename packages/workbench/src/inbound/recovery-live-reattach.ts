@@ -4,6 +4,7 @@ import {
   isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
+  resolveEffectiveUseCard,
   type LarkBotConfig,
   type LarkBotTransport,
   type LarkGroupConfig,
@@ -330,22 +331,24 @@ export async function runLiveTurnReattach(
           )
         }
       },
-      ...(boundDecision.sendIntermediateMessages
-        ? {
-            onIntermediate: delivery.createIntermediateDeliveryHandler({
-              bot,
-              transport,
-              latestItem,
-              decision: boundDecision,
-              session: liveAgent.session,
-              executingTurnCtx,
-              isSuppressed: () => isSilenced() || isBatchCancelled(),
-              onRoutePromoted: (nextRouteKey) => {
-                trackedRouteKey = nextRouteKey
-              },
-            }),
-          }
-        : {}),
+      ...(() => {
+        const midTurnHandler = delivery.createIntermediateDeliveryHandler({
+          bot,
+          transport,
+          latestItem,
+          decision: boundDecision,
+          session: liveAgent.session,
+          executingTurnCtx,
+          isSuppressed: () => isSilenced() || isBatchCancelled(),
+          onRoutePromoted: (nextRouteKey) => {
+            trackedRouteKey = nextRouteKey
+          },
+        })
+        return {
+          onStandaloneReply: midTurnHandler,
+          ...(boundDecision.sendIntermediateMessages ? { onIntermediate: midTurnHandler } : {}),
+        }
+      })(),
     })
 
     if (result.outcome === 'not_found') {
@@ -507,14 +510,29 @@ export async function deliverRecoveredCompletedTurn(
     silenceReason,
     fromHotReload = false,
   } = input
+  const effectiveGroupConfig = turn.inboundMsg?.chatType === 'group' ? groupConfig : undefined
+  const cleanMissedReplies = bot
+    ? missedIntermediates
+        .map((part) => normalizeReplyText(part, { allowSilentSentinel: true }))
+        .filter((part) => part.length > 0)
+    : []
+  const priorMidTurnCount =
+    (turn.intermediateSentCount ?? 0) +
+    peerTurns.reduce((sum, peer) => sum + (peer.intermediateSentCount ?? 0), 0)
   const allowSilentTurn = canSilenceTurnBatch([turn, ...peerTurns])
   const effectiveSilencedByTool = silencedByTool && allowSilentTurn
   const interceptedSilentSentinel =
-    !effectiveSilencedByTool && !allowSilentTurn && isSilentReplySentinel(replyText)
+    !effectiveSilencedByTool &&
+    !allowSilentTurn &&
+    cleanMissedReplies.length === 0 &&
+    priorMidTurnCount === 0 &&
+    isSilentReplySentinel(replyText)
   const normalized = effectiveSilencedByTool
     ? ''
     : normalizeReplyText(replyText, { allowSilentSentinel: true })
-  const isSilent = effectiveSilencedByTool || (allowSilentTurn && !normalized)
+  const isSilent =
+    effectiveSilencedByTool ||
+    (allowSilentTurn && !normalized && cleanMissedReplies.length === 0 && priorMidTurnCount === 0)
   if (turn.reactionId) {
     await transport.removeReaction(turn.messageId, turn.reactionId).catch(() => {})
   }
@@ -562,24 +580,27 @@ export async function deliverRecoveredCompletedTurn(
 
   const sendIntermediateEnabled = Boolean(
     bot &&
-      (groupConfig?.intermediateMessages === 'on'
+      (effectiveGroupConfig?.intermediateMessages === 'on'
         ? true
-        : groupConfig?.intermediateMessages === 'off'
+        : effectiveGroupConfig?.intermediateMessages === 'off'
           ? false
           : bot.sendIntermediateMessages),
   )
+  const useCard = bot ? resolveEffectiveUseCard(bot, effectiveGroupConfig) : false
+  const cardBot = bot ? resolveEffectiveCardBot(bot, effectiveGroupConfig) : undefined
   let sentMissedIntermediates = 0
-  if (sendIntermediateEnabled && missedIntermediates.length > 0 && bot) {
-    const cardBot = resolveEffectiveCardBot(bot, groupConfig)
-    for (const part of missedIntermediates) {
-      const cleanPart = normalizeReplyText(part, { allowSilentSentinel: true })
-      if (!cleanPart) continue
+  if (cleanMissedReplies.length > 0 && bot && cardBot) {
+    for (let i = 0; i < cleanMissedReplies.length; i += 1) {
+      const cleanPart = cleanMissedReplies[i]!
+      const isFinalDeliveredMessage = !normalized && i === cleanMissedReplies.length - 1
       const card =
-        cardBot.useInteractiveCard && turn.sessionId
+        useCard && turn.sessionId
           ? buildReplyCard({
               markdown: cleanPart,
-              bot: cardBot,
-              sessionUrl: host.sessionWebUrl(turn.sessionId),
+              bot: isFinalDeliveredMessage
+                ? cardBot
+                : { ...cardBot, dshSessionLinkInCard: false, replyFooterEnabled: false },
+              ...(isFinalDeliveredMessage ? { sessionUrl: host.sessionWebUrl(turn.sessionId) } : {}),
             })
           : undefined
       await transport
@@ -598,20 +619,17 @@ export async function deliverRecoveredCompletedTurn(
 
   const text =
     normalized ||
-    (sentMissedIntermediates > 0
+    (sentMissedIntermediates > 0 || priorMidTurnCount > 0
       ? ''
       : interceptedSilentSentinel
         ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
         : '（已完成，无文本输出）')
   if (text) {
-    const useCard = bot
-      ? resolveEffectiveCardBot(bot, groupConfig).useInteractiveCard
-      : false
     const card =
-      useCard && bot && turn.sessionId
+      useCard && bot && cardBot && turn.sessionId
         ? buildReplyCard({
             markdown: text,
-            bot: resolveEffectiveCardBot(bot, groupConfig),
+            bot: cardBot,
             sessionUrl: host.sessionWebUrl(turn.sessionId),
           })
         : undefined
@@ -639,6 +657,7 @@ export async function deliverRecoveredCompletedTurn(
   const prefix = fromHotReload
     ? '热更新期间后台会话已完成，已无损续传补发'
     : '服务重启后检测到原回合已完成，已补发回复'
+  const midTurnLabel = sendIntermediateEnabled ? '过程消息' : '阶段回复'
   host.store.recordEvent({
     botId: turn.botId,
     chatId: turn.chatId,
@@ -650,9 +669,11 @@ export async function deliverRecoveredCompletedTurn(
     kind: 'reply',
     summary:
       sentMissedIntermediates > 0
-        ? `${prefix}（${sentMissedIntermediates} 条过程消息${text ? ` + 最终回复 ${text.length} 字` : ''}）`
+        ? `${prefix}（${sentMissedIntermediates} 条${midTurnLabel}${text ? ` + 最终回复 ${text.length} 字` : ''}）`
         : interceptedSilentSentinel
           ? `${prefix}，已拦截非静默轮次的 <no_reply/> 并回退兜底回复（${text.length} 字）`
-          : `${prefix}（${text.length} 字）`,
+          : text
+            ? `${prefix}（${text.length} 字）`
+            : `${prefix}（阶段回复已发送）`,
   })
 }
