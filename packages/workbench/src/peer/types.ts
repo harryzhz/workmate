@@ -89,6 +89,53 @@ export interface PeerAskResult {
   readonly answer: string
 }
 
+export type PeerStopScope = 'all' | 'ask' | 'turn'
+
+export interface ActivePeerAskSummary {
+  readonly askId: string
+  readonly fromBotId: string
+  readonly toBotId: string
+  readonly toBotName: string
+  readonly toOpenId?: string
+  readonly chatId: string
+  readonly threadAnchor?: string
+  readonly parentSessionId?: string
+  readonly depth: number
+  readonly startedAtMs: number
+  readonly elapsedMs: number
+  readonly questionPreview: string
+}
+
+export interface PeerStopRequestInput {
+  readonly sessionId?: string
+  readonly externalSessionId?: string
+  readonly botId?: string
+  readonly chatId?: string
+  readonly to?: string
+  readonly askId?: string
+  readonly scope?: PeerStopScope
+  readonly threadId?: string
+  readonly rootId?: string
+  readonly senderOpenId?: string
+  readonly enforceCliScope?: boolean
+}
+
+export interface PeerStopResult {
+  readonly stopped: boolean
+  readonly botId: string
+  readonly chatId: string
+  readonly scope: PeerStopScope
+  readonly target: {
+    readonly botId?: string
+    readonly openId?: string
+    readonly name: string
+  }
+  readonly cancelledAsks: number
+  readonly cancelledAskIds: readonly string[]
+  readonly cancelledTurns: number
+  readonly message: string
+}
+
 export interface PeerCollabPipelineBridge {
   resolveInboundCollabSnapshot(
     bot: LarkBotConfig,
@@ -113,4 +160,5 @@ export interface PeerCollabPipelineBridge {
     readonly rootId?: string
     readonly senderOpenId?: string
   }): Promise<number>
+  stopSinglePeer?(input: PeerStopRequestInput): Promise<PeerStopResult>
 }

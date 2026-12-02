@@ -10,6 +10,9 @@ import {
   formatFeishuHandoffMessageText,
   isBareCollabCancelMessage,
   isPurePoliteClosingText,
+  matchesSingleAgentStopTarget,
+  parseBareCollabCancelCommand,
+  resolveMentionedStopCommand,
   resolveMultiMentionCoordinator,
   type InboundLarkMessage,
 } from '../src/index.js'
@@ -267,5 +270,89 @@ describe('peer-collab protocol helpers', () => {
         artifacts: [{ kind: 'branch', value: 'feat/cache' }],
       }),
     ).toContain('<peer_ask')
+  })
+
+  it('supports targeted single-agent stop via bare /stop <target>, /stop @Bot, and @Lead /stop @Worker without double replies', () => {
+    const botAlpha = makeBot()
+    const botBeta = LarkBotConfigSchema.parse({
+      id: 'bot-b',
+      name: 'Beta',
+      larkAppId: 'cli_b',
+      larkAppSecret: 'sec_b',
+      defaultWorkingDir: '/tmp/demo',
+      groupAccessMode: 'all_joined',
+    })
+    const collabGroup = makeGroup(true)
+    const runtimeBase = { hasActiveSessionForRoute: () => false }
+
+    // 1. Bare /stop and /cancel parse cleanly
+    expect(parseBareCollabCancelCommand(makeMsg({ text: '/stop' }))).toEqual({ mode: 'all' })
+    expect(parseBareCollabCancelCommand(makeMsg({ text: '/stop Beta' }))).toEqual({
+      mode: 'target',
+      target: 'Beta',
+    })
+    expect(
+      matchesSingleAgentStopTarget('beta', { botId: 'bot-b', botName: 'Beta', botOpenId: 'ou_beta' }),
+    ).toBe(true)
+    expect(
+      matchesSingleAgentStopTarget('Alpha', { botId: 'bot-b', botName: 'Beta', botOpenId: 'ou_beta' }),
+    ).toBe(false)
+
+    // 2. Bare `/stop Alpha` stops only Alpha (non-cascade) and ignores Beta
+    const alphaSelf = decideLarkRouting(botAlpha, makeMsg({ text: '/stop Alpha' }), {
+      ...runtimeBase,
+      groupConfig: collabGroup,
+    })
+    expect(alphaSelf.action).toBe('command')
+    if (alphaSelf.action === 'command') {
+      expect(alphaSelf.command).toEqual({ name: 'stop', args: '' })
+      expect(alphaSelf.silentIfIdle).toBeUndefined()
+    }
+    const betaIgnored = decideLarkRouting(
+      botBeta,
+      makeMsg({ botId: 'bot-b', larkAppId: 'cli_b', botOpenId: 'ou_beta', text: '/stop Alpha' }),
+      { ...runtimeBase, groupConfig: { ...collabGroup, botId: 'bot-b', key: 'bot-b:oc_team' } },
+    )
+    expect(betaIgnored).toEqual({ action: 'ignore', reason: 'bare_stop_other_target' })
+
+    // 3. `@Alpha /stop @Beta`: Alpha delegates target `ou_beta`, Beta ignores duplicate delivery
+    const multiStopMentions = [
+      { key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' },
+      { key: '@_user_2', openId: 'ou_beta', name: 'Beta' },
+    ]
+    const alphaDelegate = decideLarkRouting(
+      botAlpha,
+      makeMsg({ text: '@_user_1 /stop @_user_2', mentions: multiStopMentions }),
+      { ...runtimeBase, groupConfig: collabGroup },
+    )
+    expect(alphaDelegate.action).toBe('command')
+    if (alphaDelegate.action === 'command') {
+      expect(alphaDelegate.command).toEqual({ name: 'stop', args: 'ou_beta' })
+    }
+    const betaDedup = decideLarkRouting(
+      botBeta,
+      makeMsg({
+        botId: 'bot-b',
+        larkAppId: 'cli_b',
+        botOpenId: 'ou_beta',
+        text: '@_user_1 /stop @_user_2',
+        mentions: multiStopMentions,
+      }),
+      { ...runtimeBase, groupConfig: { ...collabGroup, botId: 'bot-b', key: 'bot-b:oc_team' } },
+    )
+    expect(betaDedup).toEqual({ action: 'ignore', reason: 'peer_targeted_stop_delegated' })
+
+    // 4. `/stop @Beta` (single mention) stops Beta directly without touching Alpha
+    expect(
+      resolveMentionedStopCommand({
+        msg: makeMsg({
+          botOpenId: 'ou_beta',
+          text: '/stop @_user_1',
+          mentions: [{ key: '@_user_1', openId: 'ou_beta', name: 'Beta' }],
+        }),
+        commandArgs: '',
+        selfBotOpenId: 'ou_beta',
+      }),
+    ).toEqual({ role: 'self' })
   })
 })

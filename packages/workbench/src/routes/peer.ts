@@ -219,4 +219,121 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
       }
     },
   },
+  {
+    method: 'GET',
+    pattern: '/agent/peer/active',
+    policy: 'owner_or_cli_no_operator',
+    handler: ({ manager, url, request, auth }) => {
+      try {
+        const extSessionId = request.externalSessionId?.trim() || undefined
+        const headerSessionId = request.sessionId?.trim() || undefined
+        const querySessionId = url.searchParams.get('sessionId')?.trim() || undefined
+        if (
+          auth.isCliAuthenticated &&
+          querySessionId &&
+          headerSessionId &&
+          querySessionId !== headerSessionId
+        ) {
+          return ok(
+            {
+              ok: false,
+              code: 'peer_cross_session_forbidden',
+              error: '禁止跨会话查询活跃协作伙伴状态',
+            },
+            403,
+          )
+        }
+        const sessionId = auth.isCliAuthenticated
+          ? headerSessionId || querySessionId
+          : querySessionId || headerSessionId
+        const botId = url.searchParams.get('botId')?.trim() || undefined
+        const chatId = url.searchParams.get('chatId')?.trim() || undefined
+        const result = manager.peerCollab.listActivePeers({
+          ...(sessionId ? { sessionId } : {}),
+          ...(extSessionId ? { externalSessionId: extSessionId } : {}),
+          ...(botId ? { botId } : {}),
+          ...(chatId ? { chatId } : {}),
+          enforceCliScope: auth.isCliAuthenticated,
+        })
+        return ok({ ok: true, ...result })
+      } catch (err) {
+        return peerErrorResponse(err)
+      }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/agent/peer/stop',
+    policy: 'owner_or_cli_no_operator',
+    handler: async ({ manager, request, auth }) => {
+      try {
+        const extSessionId = request.externalSessionId?.trim() || undefined
+        const headerSessionId = request.sessionId?.trim() || undefined
+        const body = bodyRecord(request.body) as {
+          sessionId?: unknown
+          botId?: unknown
+          chatId?: unknown
+          to?: unknown
+          askId?: unknown
+          scope?: unknown
+          threadId?: unknown
+          rootId?: unknown
+        }
+        const bodySessionId =
+          typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined
+        if (
+          auth.isCliAuthenticated &&
+          bodySessionId &&
+          headerSessionId &&
+          bodySessionId !== headerSessionId
+        ) {
+          return ok(
+            {
+              ok: false,
+              code: 'peer_cross_session_forbidden',
+              error: '禁止跨会话精准停止协作伙伴',
+            },
+            403,
+          )
+        }
+        const sessionId = auth.isCliAuthenticated
+          ? headerSessionId || bodySessionId
+          : bodySessionId || headerSessionId
+        const rawScope = typeof body.scope === 'string' ? body.scope.trim() : undefined
+        const scope =
+          rawScope === 'ask' || rawScope === 'turn' || rawScope === 'all' ? rawScope : undefined
+        if (rawScope && !scope) {
+          return ok(
+            { ok: false, code: 'invalid_scope', error: '--scope 仅支持 ask | turn | all' },
+            400,
+          )
+        }
+        const result = await manager.peerCollab.stopSinglePeer({
+          ...(sessionId ? { sessionId } : {}),
+          ...(extSessionId ? { externalSessionId: extSessionId } : {}),
+          ...(typeof body.botId === 'string' && body.botId.trim()
+            ? { botId: body.botId.trim() }
+            : {}),
+          ...(typeof body.chatId === 'string' && body.chatId.trim()
+            ? { chatId: body.chatId.trim() }
+            : {}),
+          ...(typeof body.to === 'string' && body.to.trim() ? { to: body.to.trim() } : {}),
+          ...(typeof body.askId === 'string' && body.askId.trim()
+            ? { askId: body.askId.trim() }
+            : {}),
+          ...(scope ? { scope } : {}),
+          ...(typeof body.threadId === 'string' && body.threadId.trim()
+            ? { threadId: body.threadId.trim() }
+            : {}),
+          ...(typeof body.rootId === 'string' && body.rootId.trim()
+            ? { rootId: body.rootId.trim() }
+            : {}),
+          enforceCliScope: auth.isCliAuthenticated,
+        })
+        return ok({ ok: true, ...result })
+      } catch (err) {
+        return peerErrorResponse(err)
+      }
+    },
+  },
 ]

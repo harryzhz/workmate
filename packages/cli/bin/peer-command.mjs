@@ -48,8 +48,10 @@ export async function handlePeerCommand({
       [
         '用法：',
         '  workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]',
+        '  workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer handoff --to <伙伴名|botId|openId> --summary "<结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--file <路径>] [--immediate]',
         '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒>]',
+        '  workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]',
       ].join('\n'),
     )
   }
@@ -61,6 +63,16 @@ export async function handlePeerCommand({
     if (flags.chat) params.set('chatId', String(flags.chat))
     const qs = params.toString()
     printJson(await apiRequest(endpoint, 'GET', `/agent/peer/list${qs ? `?${qs}` : ''}`))
+    return
+  }
+
+  if (sub === 'status' || sub === 'active') {
+    const params = new URLSearchParams()
+    if (sessionId) params.set('sessionId', sessionId)
+    if (flags.bot) params.set('botId', String(flags.bot))
+    if (flags.chat) params.set('chatId', String(flags.chat))
+    const qs = params.toString()
+    printJson(await apiRequest(endpoint, 'GET', `/agent/peer/active${qs ? `?${qs}` : ''}`))
     return
   }
 
@@ -178,5 +190,36 @@ export async function handlePeerCommand({
     return
   }
 
-  throw new Error(`未知 peer 子命令 "${sub}"，支持：list | handoff | ask`)
+  if (sub === 'stop' || sub === 'cancel') {
+    const to = String(flags.to ?? positionals[2] ?? '').trim()
+    const askId = String(flags['ask-id'] ?? flags.askId ?? '').trim()
+    if (!to && !askId) {
+      throw new Error(
+        '用法：workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all]',
+      )
+    }
+    const scope = flags.scope !== undefined ? String(flags.scope).trim() : undefined
+    const payload = {
+      ...(sessionId ? { sessionId } : {}),
+      ...(flags.bot ? { botId: String(flags.bot) } : {}),
+      ...(flags.chat ? { chatId: String(flags.chat) } : {}),
+      ...(to ? { to } : {}),
+      ...(askId ? { askId } : {}),
+      ...(scope ? { scope } : {}),
+      ...(flags.thread ? { threadId: String(flags.thread) } : {}),
+      ...(flags.root ? { rootId: String(flags.root) } : {}),
+    }
+    const data = await apiRequest(
+      endpoint,
+      'POST',
+      '/agent/peer/stop',
+      payload,
+      undefined,
+      { retryOnReload: false },
+    )
+    printJson(data)
+    return
+  }
+
+  throw new Error(`未知 peer 子命令 "${sub}"，支持：list | status | handoff | ask | stop`)
 }

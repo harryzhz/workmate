@@ -423,6 +423,9 @@ export class InboundPipeline {
         unbindRoute: (key, opts) => this.host.sessions.unbindRoute(key, opts),
         cancelRouteTurns: (req) =>
           cancelTurnsByUserRequest(this.host, this.registry, this.delivery, req),
+        ...(this.host.peerCollab?.stopSinglePeer
+          ? { stopTargetPeer: (req) => this.host.peerCollab!.stopSinglePeer!(req) }
+          : {}),
         sessionWebUrl: (sid) => this.host.sessionWebUrl(sid),
         ...(this.host.issueConsoleLoginLink
           ? { issueConsoleLoginLink: (req) => this.host.issueConsoleLoginLink!(req) }

@@ -58,7 +58,9 @@ flowchart TB
 
 - **严格限定同机**：跨机伙伴显式报错（`peer_ask_local_only`），引导改用 `workmate peer handoff`；禁止跨群、跨伙伴越权调用（fail-closed CLI 会话作用域校验）。
 - **隔离临时会话与防死锁**：在目标伙伴侧创建一次性临时会话执行（结束后自动释放并归档），通过 `RuntimeConcurrencyLimiter` 的 `bypassConcurrencyLimit` 避免父回合持槽等子回合导致自死锁。
-- **确定性护栏**：调用链环路检测（A→B→A 立即拒）、最大嵌套深度 ≤ 2、全局并发上限 ≤ 4、超时控制（默认 120s，范围 5–300s），并与父会话及话题级裸 `/cancel` 绑定级联取消。
+- **确定性护栏与精准单点停止**：调用链环路检测（A→B→A 立即拒）、最大嵌套深度 ≤ 2、全局并发上限 ≤ 4、超时控制（默认 120s，范围 5–300s），并与父会话及话题级裸 `/cancel`（或裸 `/stop`）绑定级联取消；同时支持按单智能体或 `askId` 精准停止，不中断主控或其他并行伙伴：
+  - **飞书群聊**：`@某伙伴 /stop`、`/stop @某伙伴`、裸 `/stop <伙伴名>` 或 `@主控 /stop <伙伴名|@伙伴|askId>` 均只停止目标单智能体；仅无 `@` 且无参数的裸 `/cancel` / `/stop` 触发全员急停。
+  - **CLI / 控制面**：`workmate peer status`（`GET /agent/peer/active`）查看活跃伙伴与在途 `peer ask`；`workmate peer stop --to <伙伴> | --ask-id <askId>`（`POST /agent/peer/stop`）精准终止目标并写入 `peer_collab_events(kind='cancel')` 审计。
 - **跨应用人类审批回溯**：解析话题内最近人类发起人的 `union_id` 并通过目标伙伴应用映射为目标应用视角下的 `open_id`，确保后台 `peer ask` 触发的 `workmate approval` / `workmate ask` 仍只接受真实人类审批。
 
 ## 4. 多 `@` 并发仲裁（同机确定性 + 跨机退让兜底）

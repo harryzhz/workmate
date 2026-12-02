@@ -149,17 +149,105 @@ export function formatFeishuHandoffMessageText(input: {
   return lines.join('\n')
 }
 
+export type BareCollabCancelCommand =
+  | { readonly mode: 'all' }
+  | { readonly mode: 'target'; readonly target: string }
+
 /**
- * True when a human sends a bare `/cancel` inside a group thread (no `@mention`),
- * used as an emergency all-stop broadcast for collaboration threads.
+ * Parses a bare `/cancel` or `/stop` command sent by a human inside a group
+ * thread (no `@mention`):
+ * - `/cancel` or `/stop` (no args) -> `{ mode: 'all' }` (emergency all-stop broadcast)
+ * - `/cancel <target>` or `/stop <target>` -> `{ mode: 'target', target }` (single-agent stop)
+ */
+export function parseBareCollabCancelCommand(
+  msg: Pick<InboundLarkMessage, 'chatType' | 'senderType' | 'mentions' | 'text' | 'rootId' | 'threadId'>,
+): BareCollabCancelCommand | undefined {
+  if (msg.chatType !== 'group' || msg.senderType !== 'user') return undefined
+  if (!msg.rootId && !msg.threadId) return undefined
+  if (msg.mentions.length > 0) return undefined
+  const trimmed = msg.text.trim()
+  const match = /^\/(?:cancel|stop)(?:\s+(.+))?$/i.exec(trimmed)
+  if (!match) return undefined
+  const target = match[1]?.trim() || ''
+  if (!target) return { mode: 'all' }
+  return { mode: 'target', target }
+}
+
+/**
+ * True when a human sends a bare `/cancel` or `/stop` inside a group thread
+ * (no `@mention`, no target argument), used as an emergency all-stop broadcast
+ * for collaboration threads.
  */
 export function isBareCollabCancelMessage(
   msg: Pick<InboundLarkMessage, 'chatType' | 'senderType' | 'mentions' | 'text' | 'rootId' | 'threadId'>,
 ): boolean {
-  if (msg.chatType !== 'group' || msg.senderType !== 'user') return false
-  if (!msg.rootId && !msg.threadId) return false
-  if (msg.mentions.length > 0) return false
-  return /^\/cancel$/i.test(msg.text.trim())
+  return parseBareCollabCancelCommand(msg)?.mode === 'all'
+}
+
+/**
+ * Checks whether a single-agent stop target string matches the given bot
+ * identity (bot id, display name, or bot OpenID, case-insensitive for id/name).
+ */
+export function matchesSingleAgentStopTarget(
+  target: string,
+  self: { readonly botId: string; readonly botName: string; readonly botOpenId?: string },
+): boolean {
+  const q = target.trim().replace(/^@/, '')
+  if (!q) return false
+  if (self.botOpenId && q === self.botOpenId.trim()) return true
+  const qLower = q.toLowerCase()
+  return qLower === self.botId.trim().toLowerCase() || qLower === self.botName.trim().toLowerCase()
+}
+
+export type MentionedStopResolution =
+  | { readonly role: 'self' }
+  | { readonly role: 'delegate'; readonly target: string }
+  | { readonly role: 'ignore_target_duplicate' }
+
+/**
+ * Resolves multi-mention `/stop` or `/cancel` messages such as `@Lead /stop @Worker`:
+ * - When only one bot is mentioned (e.g. `@Worker /stop` or `/stop @Worker`) with
+ *   no target argument, stops self.
+ * - When a leading `@Lead /stop @Worker` mentions another target after the slash
+ *   command, `@Lead` delegates targeted stop to `@Worker` while `@Worker` ignores
+ *   the duplicate delivery to avoid double replies.
+ */
+export function resolveMentionedStopCommand(input: {
+  readonly msg: Pick<InboundLarkMessage, 'text' | 'mentions' | 'botOpenId'>
+  readonly commandArgs: string
+  readonly selfBotOpenId?: string
+}): MentionedStopResolution {
+  const selfOpenId = (input.selfBotOpenId || input.msg.botOpenId || '').trim()
+  const rawArgs = input.commandArgs.trim()
+  if (!rawArgs) {
+    // Check if the slash command appeared after another mention and self is only in argument position.
+    const slashIdx = input.msg.text.search(/\/(?:cancel|stop)\b/i)
+    if (slashIdx > 0 && selfOpenId && input.msg.mentions.length > 1) {
+      const selfMention = input.msg.mentions.find((m) => m.openId === selfOpenId)
+      const selfIdx = selfMention ? input.msg.text.indexOf(selfMention.key) : -1
+      const hasLeadingMention = input.msg.mentions.some(
+        (m) => m.openId !== selfOpenId && input.msg.text.indexOf(m.key) >= 0 && input.msg.text.indexOf(m.key) < slashIdx,
+      )
+      if (selfIdx > slashIdx && hasLeadingMention) {
+        return { role: 'ignore_target_duplicate' }
+      }
+    }
+    return { role: 'self' }
+  }
+
+  // If rawArgs is a Feishu mention key like `@_user_2`, resolve it to the mentioned peer's openId or name.
+  const matchedMention = input.msg.mentions.find(
+    (m) => m.key === rawArgs || rawArgs.includes(m.key),
+  )
+  if (matchedMention) {
+    if (selfOpenId && matchedMention.openId === selfOpenId) {
+      return { role: 'self' }
+    }
+    const target = matchedMention.openId?.trim() || matchedMention.name?.trim() || rawArgs
+    return { role: 'delegate', target }
+  }
+
+  return { role: 'delegate', target: rawArgs }
 }
 
 export interface MultiMentionCoordinatorElection {

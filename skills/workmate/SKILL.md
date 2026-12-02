@@ -110,10 +110,17 @@ workmate peer ask \
   --question "请核查订单服务在并发重试下的幂等键实现是否有竞态" \
   --branch "feat/order-retry" \
   --timeout 120
+
+# 查看当前群内活跃协作伙伴与在途 peer ask
+workmate peer status
+
+# 精准停止单个协作伙伴或单条后台问询（不中断主控与其他并行伙伴）
+workmate peer stop --to "<同机伙伴名称或 botId>" [--scope ask|turn|all]
+workmate peer stop --ask-id "<askId>"
 ```
 
 - 收到 `<peer_collab final_round="true">` 时为收尾轮，系统会硬拒绝继续 `handoff`，请汇总结论与分歧并 `@发起人` 由人类拍板。
-- 若对方仅回复「收到/同意/辛苦了」等纯客套话，系统会自动静默跳过；人类在协作话题发送裸 `/cancel` 可级联停止所有运行中的协作伙伴及后台 `peer ask`。
+- 若对方仅回复「收到/同意/辛苦了」等纯客套话，系统会自动静默跳过；人类在协作话题发送裸 `/cancel`（或 `/stop`）可级联停止全员，发送 `@伙伴 /stop`、`/stop <伙伴名>` 或 `@主控 /stop <伙伴名>` 可精准停止单个智能体而不打断其他并发伙伴。
 
 ### 6. 读取历史消息与被引用消息（含附件下载）
 

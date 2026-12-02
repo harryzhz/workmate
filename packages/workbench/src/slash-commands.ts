@@ -12,6 +12,7 @@ import {
 } from '@workmate/channel-lark'
 import type { IssuedConsoleLoginLink } from './console-login.js'
 import type { UserCancelTurnRequest, UserCancelTurnResult } from './inbound/turn-cancel.js'
+import type { PeerStopRequestInput, PeerStopResult } from './peer/types.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
 import type { LarkBridgeStore } from './store.js'
 
@@ -22,6 +23,7 @@ export interface SlashCommandHost {
   readonly runtimes: RuntimeCatalog
   unbindRoute(routeKey: string, options?: { archive?: boolean }): Promise<boolean>
   cancelRouteTurns?(input: UserCancelTurnRequest): Promise<UserCancelTurnResult>
+  stopTargetPeer?(input: PeerStopRequestInput): Promise<PeerStopResult>
   sessionWebUrl(sessionId: string): string
   issueConsoleLoginLink?(input: {
     readonly botId: string
@@ -71,7 +73,7 @@ const GROUP_HELP_TEXT = [
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
-  '/cancel（或 /stop） - 中断执行中的任务',
+  '/cancel（或 /stop） [伙伴名] - 中断当前任务，或在多智能体协作群精准停止指定单个伙伴',
   '（安全限制：运行时 /agent 配置仅允许在 WorkMate 控制台或私聊中修改）',
 ].join('\n')
 
@@ -137,6 +139,23 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
     }
     case 'cancel':
     case 'stop': {
+      const targetArg = command.args.trim()
+      if (targetArg && isGroupChat && input.chatId && host.stopTargetPeer) {
+        try {
+          const stopRes = await host.stopTargetPeer({
+            botId: bot.id,
+            chatId: input.chatId,
+            to: targetArg,
+            ...(input.threadId ? { threadId: input.threadId } : {}),
+            ...(input.rootId ? { rootId: input.rootId } : {}),
+            ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+          })
+          await reply(stopRes.message)
+        } catch (err) {
+          await reply(err instanceof Error ? err.message : String(err))
+        }
+        return
+      }
       if (host.cancelRouteTurns) {
         const res = await host.cancelRouteTurns({
           botId: bot.id,
