@@ -33,8 +33,12 @@ import {
   type ManagedLiveExternalAgentEntry,
 } from './runtime-handoff.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
+import { profileProviderId } from './runtime/profile-store.js'
 import type { ExternalRuntimeRegistry } from './runtime/registry.js'
-import { effectivePresetOfSession } from './runtime/session-runtime-state.js'
+import {
+  effectivePresetOfSession,
+  readPersistedLaunchProfileId,
+} from './runtime/session-runtime-state.js'
 
 export { effectivePresetOfSession }
 
@@ -204,15 +208,30 @@ export async function syncBlankSessionModelToPreset(
 
   const ext = registry.resolve(presetId)
   if (ext) {
+    const baseRuntimeId = ext.parentRuntimeId ?? ext.id
+    const persistedProfileId = ext.profileId
+      ? undefined
+      : readPersistedLaunchProfileId(initialAgent.session, baseRuntimeId)
+    const activeProfile = persistedProfileId
+      ? registry.getProfile(baseRuntimeId, persistedProfileId)
+      : undefined
+    const expectedProvider =
+      activeProfile && !ext.profileId
+        ? profileProviderId(baseRuntimeId, activeProfile.id)
+        : ext.providerId
     const current = initialAgent.model.current()
-    if (current?.provider === ext.providerId) return
-    if (current === undefined && initialAgent.options.provider === ext.providerId && initialAgent.options.model) {
+    if (current?.provider === expectedProvider) return
+    if (
+      current === undefined &&
+      initialAgent.options.provider === expectedProvider &&
+      initialAgent.options.model
+    ) {
       return
     }
-    const selection = await registry.resolveDefaultSelection(ext.id)
+    const selection = await registry.resolveDefaultSelection(ext.id, activeProfile?.id)
     if (!selection) return
     const liveAgent = ctx.agents.get(sessionId)
-    if (!isBlankOnPreset(liveAgent) || liveAgent.model.current()?.provider === ext.providerId) return
+    if (!isBlankOnPreset(liveAgent) || liveAgent.model.current()?.provider === expectedProvider) return
     liveAgent.model.select({
       provider: selection.provider,
       model: selection.model,
@@ -228,6 +247,7 @@ export async function syncBlankSessionModelToPreset(
   const externalProviders = new Set([
     ...registry.list().map((r) => r.providerId),
     ...registry.listExposedPresets().map((r) => r.providerId),
+    ...registry.listProfiles().flatMap((p) => (p.providerId ? [p.providerId] : [])),
   ])
   const current = initialAgent.model.current()
   const inheritedProvider = current?.provider ?? initialAgent.options.provider

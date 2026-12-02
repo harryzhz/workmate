@@ -3,6 +3,7 @@ import {
   enhanceDirectory,
   filterModelDirectoryState,
   type DshModelDirectoryState,
+  type PresetRuntimeTarget,
 } from '../src/host-compat/session-model-filter.js'
 
 const ALL_GROUPS_STATE: DshModelDirectoryState = {
@@ -166,5 +167,206 @@ describe('filterModelDirectoryState', () => {
 
     restore()
     expect(store.getSnapshot().groups.length).toBe(4)
+  })
+
+  it('scopes profile-bound sessions to their profile provider catalog and remaps legacy base-provider selections', () => {
+    const targets = new Map<string, PresetRuntimeTarget>([
+      [
+        'claude-code',
+        {
+          kind: 'external',
+          providerId: 'claude-code-cli',
+          defaultModel: 'default',
+          profileProviders: { 'demo-proxy': 'claude-code--demo-proxy-cli' },
+          profileDefaultModels: { 'demo-proxy': 'gpt-6.1-sol' },
+        },
+      ],
+      [
+        'codex',
+        {
+          kind: 'external',
+          providerId: 'codex-cli',
+          defaultModel: 'gpt-6.1-sol',
+          profileProviders: { 'demo-proxy': 'codex--demo-proxy-cli' },
+        },
+      ],
+      ['standard', { kind: 'native' }],
+    ])
+
+    const multiProfileState: DshModelDirectoryState = {
+      current: { provider: 'claude-code-cli', model: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+      retainedEffort: 'xhigh',
+      routable: false,
+      status: 'ready',
+      pending: null,
+      error: null,
+      failures: [],
+      groups: [
+        {
+          id: 'claude-code-cli',
+          name: 'ClaudeCode',
+          models: [
+            { id: 'default', name: 'Default (recommended)' },
+            { id: 'glm-5.3', name: 'GLM-5.3' },
+          ],
+        },
+        {
+          id: 'claude-code--demo-proxy-cli',
+          name: 'ClaudeCode · demo-proxy',
+          models: [
+            { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol' },
+            {
+              id: 'gemini-4-neon',
+              name: 'Gemini 4 Neon',
+              reasoning: {
+                efforts: [
+                  { id: 'high', name: 'high' },
+                  { id: 'xhigh', name: 'xhigh' },
+                ],
+                defaultEffort: 'high',
+              },
+            },
+          ],
+        },
+        {
+          id: 'codex-cli',
+          name: 'Codex',
+          models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol' }],
+        },
+        {
+          id: 'codex--demo-proxy-cli',
+          name: 'Codex · demo-proxy',
+          models: [{ id: 'gpt-6-astra', name: 'GPT-6-Astra' }],
+        },
+        {
+          id: 'deepseek-account',
+          name: 'DeepSeek',
+          models: [{ id: 'deepseek-chat', name: 'DeepSeek V4' }],
+        },
+      ],
+    }
+
+    // 1. Legacy session with `externalLaunch` projection + old base provider (`claude-code-cli`)
+    const withLaunchHint = filterModelDirectoryState(multiProfileState, 'claude-code', targets, {
+      runtimeId: 'claude-code',
+      profileId: 'demo-proxy',
+    })
+    expect(withLaunchHint.groups.map((g) => g.id)).toEqual(['claude-code--demo-proxy-cli'])
+    expect(withLaunchHint.current).toEqual({
+      provider: 'claude-code--demo-proxy-cli',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    })
+    expect(withLaunchHint.routable).toBe(true)
+
+    // 2. Legacy session even WITHOUT `externalLaunch` hint falls back to matching child profile group
+    const withoutLaunchHint = filterModelDirectoryState(multiProfileState, 'claude-code', targets)
+    expect(withoutLaunchHint.groups.map((g) => g.id)).toEqual(['claude-code--demo-proxy-cli'])
+    expect(withoutLaunchHint.current?.provider).toBe('claude-code--demo-proxy-cli')
+    expect(withoutLaunchHint.routable).toBe(true)
+
+    // 3. New session already carrying non-exposed profile provider (`codex--demo-proxy-cli`)
+    const codexProfile = filterModelDirectoryState(
+      {
+        ...multiProfileState,
+        current: { provider: 'codex--demo-proxy-cli', model: 'gpt-6-astra' },
+      },
+      'codex',
+      targets,
+    )
+    expect(codexProfile.groups.map((g) => g.id)).toEqual(['codex--demo-proxy-cli'])
+    expect(codexProfile.current).toEqual({
+      provider: 'codex--demo-proxy-cli',
+      model: 'gpt-6-astra',
+    })
+    expect(codexProfile.routable).toBe(true)
+
+    // 4. Uncataloged / removed model on active provider stays visible in trigger instead of "请选择模型"
+    const removedModel = filterModelDirectoryState(
+      {
+        ...multiProfileState,
+        current: { provider: 'claude-code--demo-proxy-cli', model: 'gemini-4-carbon' },
+      },
+      'claude-code',
+      targets,
+      { runtimeId: 'claude-code', profileId: 'demo-proxy' },
+    )
+    expect(removedModel.routable).toBe(false)
+    expect(removedModel.groups[0]?.models.map((m) => [m.id, m.name])).toContainEqual([
+      'gemini-4-carbon',
+      'Gemini 4 Carbon',
+    ])
+
+    // 5. Native preset still hides all base and profile external providers
+    const nativeFiltered = filterModelDirectoryState(multiProfileState, 'standard', targets)
+    expect(nativeFiltered.groups.map((g) => g.id)).toEqual(['deepseek-account'])
+  })
+
+  it('reactively updates when externalLaunch projection changes on an active session', () => {
+    let rawState: DshModelDirectoryState = {
+      current: { provider: 'claude-code-cli', model: 'gemini-4-neon' },
+      routable: false,
+      status: 'ready',
+      pending: null,
+      error: null,
+      failures: [],
+      groups: [
+        { id: 'claude-code-cli', name: 'ClaudeCode', models: [{ id: 'default', name: 'Default' }] },
+        {
+          id: 'claude-code--demo-proxy-cli',
+          name: 'ClaudeCode · demo-proxy',
+          models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+        },
+      ],
+    }
+    const storeListeners = new Set<() => void>()
+    const store = {
+      getSnapshot: () => rawState,
+      set: (next: DshModelDirectoryState) => {
+        rawState = next
+        for (const fn of storeListeners) fn()
+      },
+      subscribe: (fn: () => void) => {
+        storeListeners.add(fn)
+        return () => storeListeners.delete(fn)
+      },
+    }
+
+    let launchState: { runtimeId: string; profileId: string } | null = null
+    const launchListeners = new Set<() => void>()
+    const presetFace = { getSnapshot: () => 'claude-code', subscribe: () => () => {} }
+    const launchFace = {
+      getSnapshot: () => launchState,
+      subscribe: (fn: () => void) => {
+        launchListeners.add(fn)
+        return () => launchListeners.delete(fn)
+      },
+    }
+
+    const restore = enhanceDirectory(
+      { sessionId: 's-prof', store, load: async () => store.getSnapshot() },
+      's-prof',
+      {
+        binding: () => ({
+          session: {
+            projections: {
+              faceOf: (key: string) =>
+                key === 'agentPreset' ? presetFace : key === 'externalLaunch' ? launchFace : undefined,
+            },
+          },
+        }),
+      },
+    )
+
+    launchState = { runtimeId: 'claude-code', profileId: 'demo-proxy' }
+    for (const fn of launchListeners) fn()
+    expect(store.getSnapshot().groups.map((g) => g.id)).toEqual(['claude-code--demo-proxy-cli'])
+    expect(store.getSnapshot().current).toEqual({
+      provider: 'claude-code--demo-proxy-cli',
+      model: 'gemini-4-neon',
+    })
+    expect(store.getSnapshot().routable).toBe(true)
+
+    restore()
   })
 })

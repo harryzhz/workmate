@@ -670,4 +670,75 @@ describe('ExternalAgent model persistence and profile fallback on cold resume', 
     const userMsgs = mem.events.filter((e) => e.type === 'user/message')
     expect(userMsgs).toHaveLength(3)
   })
+
+  it('persists profile providerId on profile-bound sessions and migrates legacy base provider selections without losing model/effort', async () => {
+    const profile: ExternalRuntimeProfile = {
+      id: 'demo-proxy',
+      runtimeId: 'claude-code',
+      name: 'Demo Proxy',
+      source: 'user',
+      defaultModel: 'gpt-6.1-sol',
+    }
+    const resolveProfile = vi.fn((runtimeId: string, profileId: string) =>
+      runtimeId === 'claude-code' && profileId === 'demo-proxy' ? profile : undefined,
+    )
+    const runtime: ExternalRuntimeDefinition = {
+      id: 'claude-code',
+      displayName: 'ClaudeCode',
+      description: 'Test',
+      providerId: 'claude-code-cli',
+      defaultModel: 'default',
+      fallbackModels: [{ id: 'default', name: 'Default (recommended)' }],
+      probeModels: async () => [],
+      createDriver: () => ({
+        kind: 'claude-code',
+        async ensureConnected() {
+          return 'ext-claude-1'
+        },
+        async runTurn(_request, onEvent) {
+          onEvent({ type: 'text-delta', text: 'ok' })
+          return { status: 'completed' }
+        },
+        async close() {},
+      }),
+    }
+
+    const seed = [
+      {
+        type: EXTERNAL_LAUNCH_RECORD_TYPE,
+        seq: 0,
+        time: Date.now(),
+        data: { runtimeId: 'claude-code', profileId: 'demo-proxy' },
+        ignorable: true,
+      },
+    ] as unknown as SessionEvent[]
+    const mem = createMemorySession('session-profile-migrate', 'claude-code', seed)
+    const agent = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: mem.session.id,
+      runtime,
+      resolveProfile,
+      idleEvictMs: 0,
+      options: {},
+      session: mem.session,
+      projections: mem.projections,
+      lastTurn: 0,
+    })
+
+    // Simulate legacy persisted selection under base `claude-code-cli` with profile-only model
+    agent.model.select({
+      provider: 'claude-code-cli',
+      model: 'gemini-4-neon',
+      reasoningEffort: brandString<ReasoningEffortId>('xhigh'),
+    })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }] }))
+    await agent.whenIdle()
+
+    // Persisted model selection upgrades provider to profile providerId while preserving model & effort
+    expect(agent.model.current()).toEqual({
+      provider: 'claude-code--demo-proxy-cli',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    })
+  })
 })

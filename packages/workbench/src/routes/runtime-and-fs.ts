@@ -122,7 +122,12 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
       const profileId = params.profileId!
       const targetProfileId = profileId === '_default' ? undefined : profileId
       const models = await manager.runtimes.probeProfileModels(runtimeId, targetProfileId)
-      const providerId = manager.runtimes.providerFor(runtimeId) ?? ''
+      const providerId =
+        (targetProfileId
+          ? manager.runtimes.providerForProfile?.(runtimeId, targetProfileId)
+          : undefined) ??
+        manager.runtimes.providerFor(runtimeId) ??
+        ''
       return ok({
         ok: true,
         runtimeId,
@@ -209,7 +214,10 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
         const refresh = url.searchParams.get('refresh') === '1'
         const meta =
           (await manager.runtimes.modelsForRuntime(runtimeId, profileId, { force: refresh })) ?? []
-        const providerId = manager.runtimes.providerFor(runtimeId) ?? ''
+        const providerId =
+          (profileId ? manager.runtimes.providerForProfile?.(runtimeId, profileId) : undefined) ??
+          manager.runtimes.providerFor(runtimeId) ??
+          ''
         return ok({
           ok: true,
           runtimeId,

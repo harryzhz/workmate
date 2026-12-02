@@ -18,6 +18,11 @@ import {
 } from '../src/runtime/profile-store.js'
 import { createExternalRuntimeRegistry } from '../src/runtime/registry.js'
 import {
+  EXTERNAL_LAUNCH_PROJECTION_KEY,
+  externalLaunchProjectionDefinition,
+} from '../src/runtime/session-runtime-state.js'
+import { EXTERNAL_LAUNCH_RECORD_TYPE } from '../src/types.js'
+import {
   flattenTomlToCodexConfigArgs,
   parseTomlDocument,
 } from '../src/runtime/toml-subset.js'
@@ -610,7 +615,7 @@ describe('ExternalRuntimeRegistry dynamic exposed profile presets', () => {
     ])
 
     await expect(registry.resolveDefaultSelection('agy', 'demo-proxy')).resolves.toEqual({
-      provider: 'agy-cli',
+      provider: 'agy--demo-proxy-cli',
       model: 'gemini-4-carbon',
       reasoningEffort: 'medium',
     })
@@ -619,6 +624,82 @@ describe('ExternalRuntimeRegistry dynamic exposed profile presets', () => {
       model: 'gemini-4-carbon',
       reasoningEffort: 'medium',
     })
+  })
+
+  it('registers profile LLM catalogs independently of exposeAsPreset and projects externalLaunch cleanly', async () => {
+    const dir = makeTempDir('registry-profile-catalog-sync-')
+    const registry = createExternalRuntimeRegistry([], {
+      dataDir: dir,
+      enableDiscovery: false,
+    })
+
+    const syncedCatalogs = new Map<string, boolean>()
+    const syncedPresets = new Map<string, string>()
+    registry.attachPresetSyncHandler({
+      syncProfileCatalog(providerId, catalog) {
+        if (catalog) syncedCatalogs.set(providerId, true)
+        else syncedCatalogs.delete(providerId)
+      },
+      async syncProfilePreset(derived, presetId, providerId) {
+        if (derived) syncedPresets.set(presetId, providerId)
+        else syncedPresets.delete(presetId)
+      },
+    })
+
+    // Non-exposed profile still receives a dedicated providerId & LLM catalog registration
+    const created = await registry.upsertProfile({
+      id: 'proxy-only',
+      runtimeId: 'claude-code',
+      name: 'Proxy Only',
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' },
+      exposeAsPreset: false,
+    })
+    expect(created.providerId).toBe('claude-code--proxy-only-cli')
+    expect(created.presetId).toBeUndefined()
+    expect(syncedCatalogs.has('claude-code--proxy-only-cli')).toBe(true)
+    expect(syncedPresets.has('claude-code:proxy-only')).toBe(false)
+
+    // Enabling then disabling exposeAsPreset unmounts the preset while keeping the LLM catalog live
+    await registry.upsertProfile({
+      id: 'proxy-only',
+      runtimeId: 'claude-code',
+      name: 'Proxy Only',
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' },
+      exposeAsPreset: true,
+    })
+    expect(syncedPresets.get('claude-code:proxy-only')).toBe('claude-code--proxy-only-cli')
+
+    await registry.upsertProfile({
+      id: 'proxy-only',
+      runtimeId: 'claude-code',
+      name: 'Proxy Only',
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' },
+      exposeAsPreset: false,
+    })
+    expect(syncedPresets.has('claude-code:proxy-only')).toBe(false)
+    expect(syncedCatalogs.has('claude-code--proxy-only-cli')).toBe(true)
+
+    // Deleting the profile cleans up its LLM catalog registration
+    expect(await registry.deleteProfile('claude-code', 'proxy-only')).toBe(true)
+    expect(syncedCatalogs.has('claude-code--proxy-only-cli')).toBe(false)
+
+    // Verify externalLaunch projection folds plugin:external-agent/launch with Object.is stability
+    expect(externalLaunchProjectionDefinition.key).toBe(EXTERNAL_LAUNCH_PROJECTION_KEY)
+    const initState = externalLaunchProjectionDefinition.init()
+    expect(initState).toBeNull()
+    const unrelated = { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } } as never
+    expect(externalLaunchProjectionDefinition.apply(initState, unrelated)).toBe(initState)
+    const launchEv = {
+      type: EXTERNAL_LAUNCH_RECORD_TYPE,
+      seq: 1,
+      time: 2,
+      data: { runtimeId: 'claude-code', profileId: 'demo-proxy' },
+      ignorable: true,
+    } as never
+    const folded = externalLaunchProjectionDefinition.apply(initState, launchEv)
+    expect(folded).toEqual({ runtimeId: 'claude-code', profileId: 'demo-proxy' })
+    expect(externalLaunchProjectionDefinition.apply(folded, launchEv)).toBe(folded)
+    expect(externalLaunchProjectionDefinition.wire.viewSchema.parse(folded)).toEqual(folded)
   })
 
   it('prioritizes explicit profile env over host default agy settings.json and caches local profile discovery within TTL', () => {

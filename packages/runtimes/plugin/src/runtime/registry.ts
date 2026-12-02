@@ -1,4 +1,8 @@
-import { ExternalCatalogLlmAdapter, type CatalogModelEntry } from '../catalog-adapter.js'
+import {
+  ExternalCatalogLlmAdapter,
+  normalizeCatalogModels,
+  type CatalogModelEntry,
+} from '../catalog-adapter.js'
 import type {
   ExternalRuntimeOverride,
   ExternalRuntimeProfile,
@@ -29,6 +33,11 @@ export interface ProfilePresetSyncHandler {
     providerId: string,
     catalog?: ExternalCatalogLlmAdapter,
   ): Promise<void>
+  /** Optional independent LLM catalog registration hook for every profile (regardless of `exposeAsPreset`). */
+  syncProfileCatalog?(
+    providerId: string,
+    catalog?: ExternalCatalogLlmAdapter,
+  ): Promise<void> | void
 }
 
 export interface ExternalRuntimeRegistryOptions {
@@ -60,6 +69,7 @@ export class ExternalRuntimeRegistry {
   private readonly exposedPresets = new Map<string, ExternalRuntimeDefinition>()
   private readonly catalogLoaders = new Map<string, () => Promise<readonly CatalogModelEntry[]>>()
   private readonly profileCatalogs = new Map<string, ExternalCatalogLlmAdapter>()
+  private readonly mountedCatalogProviders = new Set<string>()
   private readonly externalSessionIndex = new Map<string, string>()
   private profileStore?: RuntimeProfileStore
   private presetSyncHandler?: ProfilePresetSyncHandler
@@ -109,8 +119,8 @@ export class ExternalRuntimeRegistry {
 
     if (!cleanProfile && !def.boundProfile) {
       if (options.force) {
-        const fresh = await def.probeModels()
-        return fresh.length > 0 ? fresh : def.fallbackModels
+        const fresh = normalizeCatalogModels(await def.probeModels())
+        return fresh.length > 0 ? fresh : normalizeCatalogModels(def.fallbackModels)
       }
       return await this.listModelsForProvider(def.providerId)
     }
@@ -126,15 +136,11 @@ export class ExternalRuntimeRegistry {
       return await this.listModelsForProvider(baseDef.providerId)
     }
 
-    const adapter = this.ensureProfileCatalog(baseDef, profile)
+    const adapter = this.ensureRegisteredProfileCatalog(baseDef, profile)
     if (options.force) {
-      const fresh = await baseDef.probeModels(profile)
-      if (fresh.length > 0) {
-        // Refresh cache adapter cleanly by re-creating it with the new entries on next normal load.
-        this.profileCatalogs.delete(profileCacheKey(baseId, profile.id))
-        return fresh
-      }
-      return baseDef.fallbackModels
+      adapter.invalidate()
+      const fresh = await adapter.listCatalogEntries()
+      return fresh.length > 0 ? fresh : normalizeCatalogModels(baseDef.fallbackModels)
     }
     return await adapter.listCatalogEntries()
   }
@@ -149,16 +155,17 @@ export class ExternalRuntimeRegistry {
     }
     const cleanProfile = profileId?.trim() || undefined
     if (!cleanProfile) {
-      const models = await baseDef.probeModels()
-      return models.length > 0 ? models : baseDef.fallbackModels
+      const models = normalizeCatalogModels(await baseDef.probeModels())
+      return models.length > 0 ? models : normalizeCatalogModels(baseDef.fallbackModels)
     }
     const profile = this.profileStore?.get(runtimeId, cleanProfile)
     if (!profile) {
       throw new Error(`未找到运行时 "${runtimeId}" 的启动配置 "${cleanProfile}"`)
     }
-    this.profileCatalogs.delete(profileCacheKey(runtimeId, cleanProfile))
-    const models = await baseDef.probeModels(profile)
-    return models.length > 0 ? models : baseDef.fallbackModels
+    const adapter = this.ensureRegisteredProfileCatalog(baseDef, profile)
+    adapter.invalidate()
+    const models = await adapter.listCatalogEntries()
+    return models.length > 0 ? models : normalizeCatalogModels(baseDef.fallbackModels)
   }
 
   async resolveDefaultSelection(
@@ -180,8 +187,12 @@ export class ExternalRuntimeRegistry {
             : {}),
         }
       : undefined
+    const effectiveProvider =
+      resolvedProfile && !def.profileId
+        ? profileProviderId(baseId, resolvedProfile.id)
+        : def.providerId
     return resolveRuntimeModelSelection({
-      provider: def.providerId,
+      provider: effectiveProvider,
       runtimeDefaultModel: baseDef.defaultModel,
       ...(baseDef.defaultReasoningEffort
         ? { runtimeDefaultReasoningEffort: baseDef.defaultReasoningEffort }
@@ -286,7 +297,9 @@ export class ExternalRuntimeRegistry {
   }
 
   listProfiles(runtimeId?: string): ExternalRuntimeProfilePublicView[] {
-    return this.profileStore?.listPublic(runtimeId) ?? []
+    const list = this.profileStore?.listPublic(runtimeId) ?? []
+    this.syncDiscoveredProfileCatalogs(runtimeId)
+    return list
   }
 
   registerExternalSession(externalId: string, sessionId: string): void {
@@ -336,14 +349,30 @@ export class ExternalRuntimeRegistry {
     return true
   }
 
-  /** Sync all currently exposed profiles into the attached host preset/LLM sync handler. */
+  /** Sync all profile LLM catalogs and dynamically exposed DSH presets into the attached host handler. */
   async syncAllExposedPresets(): Promise<void> {
     if (!this.profileStore) return
     this.rebuildExposedPresetDefinitions()
-    for (const profile of this.profileStore.list()) {
+    const profiles = this.profileStore.list()
+    const activeProviders = new Set<string>()
+    for (const profile of profiles) {
+      const base = this.runtimes.get(profile.runtimeId)
+      if (!base) continue
+      const providerId = profileProviderId(base.id, profile.id)
+      const catalog = this.ensureProfileCatalog(base, profile)
+      activeProviders.add(providerId)
+      this.catalogLoaders.set(providerId, () => catalog.listCatalogEntries())
+      this.mountedCatalogProviders.add(providerId)
+      await this.presetSyncHandler?.syncProfileCatalog?.(providerId, catalog)
       if (profile.exposeAsPreset) {
         await this.syncExposedProfile(profile.runtimeId, profile.id)
       }
+    }
+    for (const staleProviderId of [...this.mountedCatalogProviders]) {
+      if (activeProviders.has(staleProviderId)) continue
+      this.mountedCatalogProviders.delete(staleProviderId)
+      this.catalogLoaders.delete(staleProviderId)
+      await this.presetSyncHandler?.syncProfileCatalog?.(staleProviderId, undefined)
     }
   }
 
@@ -353,17 +382,28 @@ export class ExternalRuntimeRegistry {
     const base = this.runtimes.get(runtimeId)
     const effective = this.profileStore?.get(runtimeId, profileId)
 
-    if (!base || !effective?.exposeAsPreset) {
+    if (!base || !effective) {
       this.exposedPresets.delete(presetId)
       this.catalogLoaders.delete(providerId)
+      this.mountedCatalogProviders.delete(providerId)
+      await this.presetSyncHandler?.syncProfileCatalog?.(providerId, undefined)
+      await this.presetSyncHandler?.syncProfilePreset(undefined, presetId, providerId)
+      return
+    }
+
+    const catalog = this.ensureProfileCatalog(base, effective)
+    this.catalogLoaders.set(providerId, () => catalog.listCatalogEntries())
+    this.mountedCatalogProviders.add(providerId)
+    await this.presetSyncHandler?.syncProfileCatalog?.(providerId, catalog)
+
+    if (!effective.exposeAsPreset) {
+      this.exposedPresets.delete(presetId)
       await this.presetSyncHandler?.syncProfilePreset(undefined, presetId, providerId)
       return
     }
 
     const derived = this.buildDerivedPresetDefinition(base, effective)
-    const catalog = this.ensureProfileCatalog(base, effective)
     this.exposedPresets.set(presetId, derived)
-    this.catalogLoaders.set(providerId, () => catalog.listCatalogEntries())
     await this.presetSyncHandler?.syncProfilePreset(derived, presetId, providerId, catalog)
   }
 
@@ -371,13 +411,39 @@ export class ExternalRuntimeRegistry {
     this.exposedPresets.clear()
     if (!this.profileStore) return
     for (const profile of this.profileStore.list()) {
-      if (!profile.exposeAsPreset) continue
       const base = this.runtimes.get(profile.runtimeId)
       if (!base) continue
-      const derived = this.buildDerivedPresetDefinition(base, profile)
+      const providerId = profileProviderId(base.id, profile.id)
       const catalog = this.ensureProfileCatalog(base, profile)
+      this.catalogLoaders.set(providerId, () => catalog.listCatalogEntries())
+      if (!profile.exposeAsPreset) continue
+      const derived = this.buildDerivedPresetDefinition(base, profile)
       this.exposedPresets.set(derived.id, derived)
-      this.catalogLoaders.set(derived.providerId, () => catalog.listCatalogEntries())
+    }
+  }
+
+  private ensureRegisteredProfileCatalog(
+    base: ExternalRuntimeDefinition,
+    profile: ExternalRuntimeProfile,
+  ): ExternalCatalogLlmAdapter {
+    const providerId = profileProviderId(base.id, profile.id)
+    const catalog = this.ensureProfileCatalog(base, profile)
+    this.catalogLoaders.set(providerId, () => catalog.listCatalogEntries())
+    if (!this.mountedCatalogProviders.has(providerId)) {
+      this.mountedCatalogProviders.add(providerId)
+      void Promise.resolve(this.presetSyncHandler?.syncProfileCatalog?.(providerId, catalog)).catch(
+        () => {},
+      )
+    }
+    return catalog
+  }
+
+  private syncDiscoveredProfileCatalogs(runtimeId?: string): void {
+    if (!this.profileStore) return
+    for (const profile of this.profileStore.list(runtimeId)) {
+      const base = this.runtimes.get(profile.runtimeId)
+      if (!base) continue
+      this.ensureRegisteredProfileCatalog(base, profile)
     }
   }
 

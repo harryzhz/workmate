@@ -280,6 +280,17 @@ export class RuntimeCatalog {
     return this.directory()?.get(presetId)?.providerId
   }
 
+  /** Provider id for `(runtimeId, profileId)`, preferring the profile's dedicated LLM catalog provider. */
+  providerForProfile(runtimeId: string, profileId?: string): string | undefined {
+    const cleanRuntime = runtimeId.trim()
+    const cleanProfile = profileId?.trim() || undefined
+    if (cleanRuntime && cleanProfile) {
+      const profileMeta = this.getProfile(cleanRuntime, cleanProfile)
+      if (profileMeta?.providerId) return profileMeta.providerId
+    }
+    return cleanRuntime ? this.providerFor(cleanRuntime) : undefined
+  }
+
   /**
    * Resolve the canonical concurrency pool key for `(agentPreset, runtimeProfileId)`.
    * Exposed external presets (e.g. a profile synced as a standalone DSH preset) map
@@ -300,13 +311,18 @@ export class RuntimeCatalog {
     return buildRuntimeConcurrencyKey(cleanPreset)
   }
 
+  private listExternalProviderIds(): ReadonlySet<string> {
+    return new Set([
+      ...(this.directory()?.list() ?? []).map((r) => r.providerId),
+      ...this.listExposedPresets().map((p) => p.providerId),
+      ...this.listProfiles().flatMap((p) => (p.providerId ? [p.providerId] : [])),
+    ])
+  }
+
   /** Whether a provider id belongs to an external CLI runtime rather than a native DSH LLM adapter. */
   isExternalProvider(providerId: string | undefined): boolean {
     if (!providerId) return true
-    const externalProviders = new Set([
-      ...(this.directory()?.list() ?? []).map((r) => r.providerId),
-      ...this.listExposedPresets().map((p) => p.providerId),
-    ])
+    const externalProviders = this.listExternalProviderIds()
     if (externalProviders.has(providerId)) return true
     const configurableProviders = this.listConfigurableProviderIds()
     if (configurableProviders.has(providerId)) return false
@@ -322,10 +338,7 @@ export class RuntimeCatalog {
     readonly model?: string
   } = {}): Promise<{ readonly provider: string; readonly model: string } | undefined> {
     if (!this.ctx.llm) return undefined
-    const externalProviders = new Set([
-      ...(this.directory()?.list() ?? []).map((r) => r.providerId),
-      ...this.listExposedPresets().map((p) => p.providerId),
-    ])
+    const externalProviders = this.listExternalProviderIds()
     const isExt = (id: string | undefined): boolean => this.isExternalProvider(id)
 
     const explicitProvider = input.provider?.trim() || undefined
@@ -475,17 +488,17 @@ export class RuntimeCatalog {
         () => undefined,
       )
       const list = live ?? []
+      const effectiveProvider =
+        (cleanProfile ? this.providerForProfile(cleanPreset, cleanProfile) : undefined) ??
+        ext.providerId
       return {
         isExternal: true,
-        provider: ext.providerId,
-        models: list.map((m) => ({ ...m, provider: ext.providerId })),
+        provider: effectiveProvider,
+        models: list.map((m) => ({ ...m, provider: effectiveProvider })),
       }
     }
 
-    const externalProviders = new Set([
-      ...(this.directory()?.list() ?? []).map((r) => r.providerId),
-      ...this.listExposedPresets().map((p) => p.providerId),
-    ])
+    const externalProviders = this.listExternalProviderIds()
     const nativeProviders = this.listNativeProviderIds(externalProviders)
     const collected: Array<ExternalModelMeta & { readonly provider?: string }> = []
     for (const providerId of nativeProviders) {
@@ -570,20 +583,18 @@ export class RuntimeCatalog {
       const profileMeta = runtimeProfileId ? this.getProfile(presetId, runtimeProfileId) : undefined
       const effectiveModel = explicitModel || profileMeta?.defaultModel
       const effectiveEffort = explicitEffort || profileMeta?.defaultReasoningEffort
+      const effectiveProvider = profileMeta?.providerId || ext.providerId
       return {
         isExternal: true,
         ...(runtimeProfileId ? { runtimeProfileId } : {}),
-        provider: ext.providerId,
+        provider: effectiveProvider,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effectiveEffort ? { reasoningEffort: brandString<ReasoningEffortId>(effectiveEffort) } : {}),
         mountPreset,
       }
     }
 
-    const externalProviders = new Set([
-      ...(this.directory()?.list() ?? []).map((r) => r.providerId),
-      ...this.listExposedPresets().map((p) => p.providerId),
-    ])
+    const externalProviders = this.listExternalProviderIds()
     const isExternalProvider = (id: string | undefined): boolean =>
       !id || externalProviders.has(id) || id.endsWith('-cli')
 

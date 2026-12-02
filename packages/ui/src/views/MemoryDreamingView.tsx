@@ -56,7 +56,13 @@ function DreamRunBlock({
   const botDisplayName = bot?.name || run.botName || run.botId
   const startClock = formatLocalClockTime(run.createdAtMs || run.lastActivityMs)
   const runtimeLabel = resolveRuntimeDisplayName(run.agentPreset, runtimes, run.runtimeProfileId)
-  const modelLabel = resolveModelDisplayName(run.agentPreset, run.model, runtimes, models)
+  const modelLabel = resolveModelDisplayName(
+    run.agentPreset,
+    run.model,
+    runtimes,
+    models,
+    run.runtimeProfileId,
+  )
   const ps = run.proactiveStats
 
   const processedText =
