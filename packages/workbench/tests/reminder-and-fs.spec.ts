@@ -24,6 +24,7 @@ import { MemoryService } from '../src/memory-service.js'
 import { ProactiveReminderService } from '../src/reminder-service.js'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { TurnAbortedError } from '../src/turn-runner.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
@@ -1638,6 +1639,152 @@ describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {
     expect(store.getReminder(item.id)).toMatchObject({
       status: 'scheduled',
       retryCount: 1,
+    })
+  })
+
+  it('keeps in-flight reminder running for startup recovery when Cordis LIFO disposal rejects runTurn with TurnAbortedError(disposed) before prepareShutdown/abort', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const shutdownController = new AbortController()
+
+    store.upsertBot({
+      id: 'ops-lifo-bot',
+      name: 'OpsLifoBot',
+      enabled: true,
+      larkAppId: 'app_lifo',
+      larkAppSecret: 'sec_lifo',
+      defaultWorkingDir: workDir,
+    })
+    store.upsertGroup({
+      botId: 'ops-lifo-bot',
+      chatId: 'chat_ops_lifo_demo',
+      chatName: '值班告警测试群',
+      enabled: true,
+    })
+
+    let turnStarted!: () => void
+    const turnStartedPromise = new Promise<void>((resolve) => {
+      turnStarted = resolve
+    })
+    let triggerLifoDispose!: () => void
+
+    const fakeSession = { id: 'session-rem-lifo', header: { title: 'rem' }, events: () => [] }
+    const fakeHandle = {
+      agent: { session: fakeSession, followup: vi.fn() },
+      dispose: vi.fn(async () => {}),
+    }
+    const fakeCtx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      agents: { create: vi.fn(async () => fakeHandle) },
+      sessions: { get: vi.fn(() => fakeSession) },
+      get: vi.fn(() => undefined),
+    } as unknown as Context
+
+    const runtimes = {
+      resolveAgentLaunch: vi.fn(async () => ({
+        provider: 'codex-cli',
+        model: 'gpt-6.1-sol',
+        mountPreset: vi.fn(async () => {}),
+      })),
+    } as unknown as RuntimeCatalog
+
+    const workspaces = {
+      resolveBotWorkspaceName: () => 'OpsLifoBot',
+      resolveGroupWorkspaceName: () => 'OpsLifoBot / 值班告警测试群',
+      attachSession: vi.fn(async () => {}),
+    } as unknown as WorkspaceGrouping
+
+    const reminders = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      runtimes,
+      workspaces,
+      shutdownSignal: shutdownController.signal,
+      resolveMemberName: async () => undefined,
+      runTurn: () =>
+        new Promise<string>((_resolve, reject) => {
+          triggerLifoDispose = () =>
+            reject(new TurnAbortedError('disposed', '本轮执行因服务重载或停机已中断'))
+          turnStarted()
+        }),
+      sendOriginCard: vi.fn(async () => ({ messageId: 'msg_card_lifo_demo' })),
+      patchOriginCard: vi.fn(async () => {}),
+      deliverReminderOutput: vi.fn(async () => ({ messageId: 'msg_out_lifo_demo' })),
+    })
+
+    const item = await reminders.create({
+      botId: 'ops-lifo-bot',
+      chatId: 'chat_ops_lifo_demo',
+      title: '热更新 LIFO 卸载竞态复查',
+      prompt: '检查服务状态',
+      mentions: [{ openId: 'user_ops_lifo_1', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+
+    const runPromise = reminders.runNow(item.id)
+    await turnStartedPromise
+    expect(store.getReminder(item.id)?.status).toBe('running')
+
+    // Simulate Cordis LIFO disposal: turn-runner effect rejects BEFORE manager.stop()
+    // invokes `reminders.prepareShutdown()` or `shutdownController.abort()`.
+    triggerLifoDispose()
+    await runPromise
+    reminders.prepareShutdown()
+    shutdownController.abort()
+    await reminders.stop()
+
+    expect(store.getReminder(item.id)?.status).toBe('running')
+    expect(store.getReminder(item.id)?.resolution).toBeUndefined()
+    expect(
+      store.listEvents(20).some((e) => e.kind === 'error' && e.summary.includes('热更新 LIFO 卸载竞态复查')),
+    ).toBe(false)
+
+    // Restarted instance recovers and requeues the interrupted reminder automatically.
+    const restarted = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      runtimes,
+      workspaces,
+      resolveMemberName: async () => undefined,
+      runTurn: async () => REMINDER_SILENT_SENTINEL,
+      sendOriginCard: vi.fn(async () => ({ messageId: 'msg_card_lifo_demo' })),
+      patchOriginCard: vi.fn(async () => {}),
+      deliverReminderOutput: vi.fn(async () => ({ messageId: 'msg_out_lifo_demo' })),
+    })
+    const recovered = await restarted.recoverStaleRunningReminders()
+    expect(recovered).toBe(1)
+    expect(store.getReminder(item.id)).toMatchObject({
+      status: 'scheduled',
+      retryCount: 1,
+    })
+
+    // Non-disposed aborts (e.g. manual/user cancel) must still archive as error.
+    const nonDisposedService = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      runtimes,
+      workspaces,
+      resolveMemberName: async () => undefined,
+      runTurn: async () => {
+        throw new TurnAbortedError('user', '本轮执行已被手动停止')
+      },
+      sendOriginCard: vi.fn(async () => ({ messageId: 'msg_card_lifo_demo2' })),
+      patchOriginCard: vi.fn(async () => {}),
+      deliverReminderOutput: vi.fn(async () => ({ messageId: 'msg_out_lifo_demo2' })),
+    })
+    const failedItem = await nonDisposedService.create({
+      botId: 'ops-lifo-bot',
+      chatId: 'chat_ops_lifo_demo',
+      title: '非停机中断仍需归档错误',
+      prompt: '检查状态',
+      mentions: [{ openId: 'user_ops_lifo_1', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    await nonDisposedService.runNow(failedItem.id)
+    expect(store.getReminder(failedItem.id)).toMatchObject({
+      status: 'archived',
+      resolution: 'error',
     })
   })
 
