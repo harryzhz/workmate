@@ -44,13 +44,13 @@ flowchart TB
   - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，通知 Agent 汇总共识/分歧并 `@发起人` 拍板，同时后端硬拒绝该轮再次调用 `handoff`。
 - 收到对方纯客套收尾（如「收到」「好的，辛苦了」「LGTM」）且无图片附件时，在 `InboundPipeline` 以零 LLM 成本快速静默跳过。
 
-### Turn-End Dispatch（回合末统一交棒）
+### Turn-End Dispatch（回合末统一交棒）与协作名录注入
 
-`workmate peer handoff` 默认将交棒请求暂存在当前活跃回合（`TurnStateRegistry.stagePendingHandoff`），等待本轮主回复成功投递飞书后再触发投递：
-
-- 若本轮被静默（`workmate silence`）、撤回、禁用、裸 `/cancel` 取消或异常失败，暂存交棒自动清空，避免产生幽灵交棒。
-- 若目标伙伴在同机且在线，`LocalPeerBus.dispatchLocalHandoff` 直接将上下文与本轮回复正文合成进程内交棒回合直唤目标伙伴，群聊内不出现冗余的「`@BotB` 传话尾巴」。
-- 若目标伙伴跨机或同机未连接，自动降级为向原飞书话题发送标准 `text` 消息（飞书仅对 `text` / `post` 消息触发原生 `@` 推送，不发交互卡片）并附带精简摘要与外部产物链接。
+- **协作名录自动注入（`<collab_peers>` + 续轮锚点）**：只要群聊开启 `collab.enabled` 且配置了协作伙伴，无论由 `listener`、单 `@` 还是多 `@` 触发，新会话首轮均由 `InboundPayloadHydrator` 自动注入 `<collab_peers>` 名录（包含伙伴名称、职责分工 `roleSummary`、路由模式 `local`/`feishu` 与主控身份）；长会话后续续轮（非末轮）则在 `<lark_context>` 内注入单行轻量协作锚点，防止长上下文稀释队友分工意识。
+- **回合末统一交棒**：`workmate peer handoff` 默认将交棒请求暂存在当前活跃回合（`TurnStateRegistry.stagePendingHandoff`），等待本轮主回复成功投递飞书后再触发投递：
+  - 若本轮被静默（`workmate silence`）、撤回、禁用、裸 `/cancel` 取消或异常失败，暂存交棒自动清空，避免产生幽灵交棒。
+  - 若目标伙伴在同机且在线，`LocalPeerBus.dispatchLocalHandoff` 直接将上下文与本轮回复正文合成进程内交棒回合直唤目标伙伴，群聊内不出现冗余的「`@BotB` 传话尾巴」；同机交棒支持通过 `--context-file <[标签::]路径>` 传递本地共享调研/快照路径引用（不刷屏群聊）。
+  - 若目标伙伴跨机、同机未连接或显式传 `--immediate`，自动降级/直发原生飞书 `text @` 消息（飞书仅对 `text` / `post` 消息触发原生 `@` 推送，不发交互卡片）并附带精简摘要与外部产物链接；服务端与协议层双层拦截/剔除 `context_file` 本地路径，避免宿主机路径泄露到公开群聊。
 
 ## 3. 同机静默问询（`workmate peer ask`）
 

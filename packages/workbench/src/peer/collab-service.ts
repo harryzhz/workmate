@@ -6,6 +6,8 @@ import {
   formatFeishuHandoffMessageText,
   resolvePeerCollabThreadAnchor,
   type CollabPeerEntry,
+  type CollabPeerRosterEntry,
+  type CollabPeerRosterSnapshot,
   type GroupCollabCandidate,
   type GroupCollabConfig,
   type InboundLarkMessage,
@@ -563,15 +565,11 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     }
   }
 
-  listGroupPeers(input: {
-    readonly sessionId?: string
-    readonly externalSessionId?: string
-    readonly botId?: string
-    readonly chatId?: string
-    readonly enforceCliScope?: boolean
-  }): ListGroupPeersResult {
-    const scope = this.resolveScopedTarget(input)
-    const group = this.host.store.getGroup(scope.botId, scope.chatId)
+  private resolveGroupPeersSnapshot(botId: string, chatId: string): {
+    readonly collab: GroupCollabConfig
+    readonly peers: readonly ResolvedCollabPeer[]
+  } {
+    const group = this.host.store.getGroup(botId, chatId)
     const collab = group?.collab ?? DEFAULT_GROUP_COLLAB_CONFIG
     const statuses = this.host.connections.listBotStatuses()
     const bots = this.host.store.listBots()
@@ -596,6 +594,67 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
         mode: localReady && this.localHandoffHandler ? 'local' : 'feishu',
       }
     })
+
+    return { collab, peers }
+  }
+
+  resolvePromptCollabRoster(input: {
+    readonly botId: string
+    readonly chatId: string
+    readonly selfBotOpenId?: string
+  }): CollabPeerRosterSnapshot | undefined {
+    const { collab, peers } = this.resolveGroupPeersSnapshot(input.botId, input.chatId)
+    if (!collab.enabled || peers.length === 0) return undefined
+
+    const selfBot = this.host.store.getBot(input.botId)
+    const selfStatus = this.host.connections
+      .listBotStatuses()
+      .find((s) => s.botId === input.botId)
+    const selfOpenId = (input.selfBotOpenId || selfStatus?.botOpenId || '').trim()
+    const selfAppId = selfBot?.larkAppId?.trim() || ''
+
+    const filteredPeers = peers.filter(
+      (p) =>
+        p.localBotId !== input.botId &&
+        (!selfOpenId || p.openId !== selfOpenId) &&
+        (!selfAppId || p.larkAppId !== selfAppId),
+    )
+    if (filteredPeers.length === 0) return undefined
+
+    const coordOpenId = collab.coordinatorOpenId?.trim() || ''
+    const isSelfCoordinator = Boolean(coordOpenId && selfOpenId && coordOpenId === selfOpenId)
+    const coordPeer =
+      coordOpenId && !isSelfCoordinator
+        ? filteredPeers.find((p) => p.openId === coordOpenId)
+        : undefined
+    const rosterEntries: CollabPeerRosterEntry[] = filteredPeers.map((p) => ({
+      name: p.name,
+      openId: p.openId,
+      ...(p.localBotId ? { localBotId: p.localBotId } : {}),
+      ...(p.roleSummary ? { roleSummary: p.roleSummary } : {}),
+      mode: p.mode,
+      allowHandoff: p.allowHandoff,
+      allowAsk: p.allowAsk,
+      ...(coordOpenId && p.openId === coordOpenId ? { isCoordinator: true } : {}),
+    }))
+
+    return {
+      peers: rosterEntries,
+      selfRole: isSelfCoordinator ? 'coordinator' : 'member',
+      ...(coordPeer ? { coordinatorName: coordPeer.name } : {}),
+      maxHops: collab.maxHops,
+    }
+  }
+
+  listGroupPeers(input: {
+    readonly sessionId?: string
+    readonly externalSessionId?: string
+    readonly botId?: string
+    readonly chatId?: string
+    readonly enforceCliScope?: boolean
+  }): ListGroupPeersResult {
+    const scope = this.resolveScopedTarget(input)
+    const { collab, peers } = this.resolveGroupPeersSnapshot(scope.botId, scope.chatId)
 
     return {
       botId: scope.botId,
@@ -909,6 +968,16 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     }
 
     const artifacts = normalizePeerArtifacts(input.artifacts, MAX_PEER_ARTIFACTS)
+    const hasContextFileRef = artifacts.some((a) => a.kind === 'context_file')
+    if (hasContextFileRef && (target.mode !== 'local' || input.immediate === true)) {
+      throw new PeerCollabError(
+        'context_file_local_only',
+        target.mode !== 'local'
+          ? `目标伙伴「${target.name}」不在本机或当前未连接，--context-file 仅支持同机共享路径引用；跨机交棒请改用 --file 上传附件或 --doc 飞书文档`
+          : '--immediate 会直接向飞书发送公开交棒消息，禁止携带 --context-file 本地路径引用；请去掉 --immediate 走同机直通，或改用 --file 上传附件',
+        400,
+      )
+    }
     const files = normalizeFiles(input.files)
     const pending: PendingPeerHandoff = {
       targetOpenId: target.openId,

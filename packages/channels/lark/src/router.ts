@@ -295,6 +295,11 @@ export interface LarkConversationContextInput {
    * must not be repeated.
    */
   readonly quoteAlreadyInSession?: boolean
+  /**
+   * Compact single-line collaboration peer anchor injected on follow-up turns of
+   * a collab-enabled group session so long conversations retain teammate awareness.
+   */
+  readonly collabFollowupNote?: string
 }
 
 export function composeLarkContextReminder(input: LarkConversationContextInput): string {
@@ -404,6 +409,9 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
     bodyLines.push(
       `回复约束：本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围或暂无法处理，请用一句话简短直接说明原因。`,
     )
+  }
+  if (input.collabFollowupNote?.trim()) {
+    bodyLines.push(input.collabFollowupNote.trim())
   }
   if (input.includeFullGuide !== false) {
     bodyLines.push(

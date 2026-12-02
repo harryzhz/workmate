@@ -90,7 +90,7 @@ workmate send --card-file ./.workmate/tmp/card.json
 
 仅当本群在「实验性 → 多智能体协作」中开启并配置白名单伙伴后可用。底层自动根据目标伙伴是否同机选择**同机 LocalBus 直通**或**跨机飞书原话题**：
 
-- **公开交棒（`workmate peer handoff`）**：采用**回合末自动投递（Turn-End Dispatch）**，在本轮主回复发出后自动投递（同机零群聊尾巴直唤，跨机发送标准飞书 `text @` 消息并附带外部文档/PR 链接；严禁在正文里手写多个 `@Bot` 触发并发，也严禁在话题贴大段代码/日志）。
+- **公开交棒（`workmate peer handoff`）**：采用**回合末自动投递（Turn-End Dispatch）**，在本轮主回复发出后自动投递（同机零群聊尾巴直唤，支持 `--context-file <[标签::]路径>` 传递同机共享调研/快照文件引用；跨机发送标准飞书 `text @` 消息并附带外部文档/PR 链接，严禁跨机或 `--immediate` 携带 `--context-file`；严禁在正文里手写多个 `@Bot` 触发并发，也严禁在话题贴大段代码/日志）。
 - **同机静默咨询（`workmate peer ask`）**：仅限 `mode="local"` 的同机白名单伙伴，在后台隔离临时会话中同步执行并直接返回结论，**不刷屏群聊**（跨机伙伴会显式报错提示改用 `handoff`；如触发高危审批会自动回流本群话题由人类发起人确认）。
 
 ```bash
@@ -102,7 +102,8 @@ workmate peer handoff \
   --to "<伙伴名称或 openId>" \
   --summary "已完成方案评审，请接力核查实现细节与边界测试" \
   --pr "https://github.com/org/repo/pull/123" \
-  --doc "https://example.feishu.cn/docx/xxx"
+  --doc "https://example.feishu.cn/docx/xxx" \
+  --context-file "调研快照::./.workmate/tmp/plan.md"
 
 # 同机后台静默咨询（不刷屏群聊，最大嵌套 2 层，默认 120s 超时）
 workmate peer ask \

@@ -2,12 +2,17 @@ import { describe, expect, it } from 'vitest'
 import {
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
+  composeCollabPeersFollowupNote,
+  composeCollabPeersReminder,
+  composeLarkContextReminder,
   composeMultiMentionCoordinatorReminder,
   composePeerAskPrompt,
   countPriorPeerCollabHops,
   decideLarkRouting,
   findLastHumanSenderInHistory,
   formatFeishuHandoffMessageText,
+  formatPeerArtifactLine,
+  hasInjectedPromptMarkup,
   isBareCollabCancelMessage,
   isPurePoliteClosingText,
   matchesSingleAgentStopTarget,
@@ -354,5 +359,113 @@ describe('peer-collab protocol helpers', () => {
         selfBotOpenId: 'ou_beta',
       }),
     ).toEqual({ role: 'self' })
+  })
+
+  it('composes first-turn <collab_peers> roster, follow-up anchor, and redacts context_file from Feishu handoff text', () => {
+    const roster = {
+      selfRole: 'coordinator' as const,
+      maxHops: 8,
+      peers: [
+        {
+          name: 'Builder',
+          openId: 'ou_beta',
+          localBotId: 'bot-b',
+          roleSummary: '负责编码实现、单测自测、分支与MR交付及缺陷修复',
+          mode: 'local' as const,
+          allowHandoff: true,
+          allowAsk: true,
+        },
+        {
+          name: 'RemoteQA',
+          openId: 'ou_gamma',
+          roleSummary: '负责跨机回归测试与发布验收',
+          mode: 'feishu' as const,
+          allowHandoff: true,
+          allowAsk: true,
+        },
+      ],
+    }
+
+    const firstTurn = composeCollabPeersReminder(roster)
+    expect(firstTurn).toContain('<collab_peers role="coordinator" max_hops="8">')
+    expect(firstTurn).toContain('你是本群统筹主控；单话题最多自动接力 8 轮')
+    expect(firstTurn).toContain('- Builder（同机在线，支持 handoff / ask）：负责编码实现')
+    expect(firstTurn).toContain('- RemoteQA（跨机飞书，支持 handoff）：负责跨机回归测试')
+    expect(firstTurn).toContain('--context-file <路径>')
+    expect(firstTurn).toContain('workmate peer ask')
+
+    // Member role cites coordinator and omits handoff instruction on finalRound
+    const memberFinal = composeCollabPeersReminder({
+      selfRole: 'member',
+      coordinatorName: 'Leader',
+      maxHops: 4,
+      finalRound: true,
+      peers: [
+        {
+          name: 'Leader',
+          openId: 'ou_alpha',
+          mode: 'local',
+          allowHandoff: true,
+          allowAsk: true,
+          isCoordinator: true,
+          roleSummary: '统筹规划',
+        },
+      ],
+    })
+    expect(memberFinal).toContain('<collab_peers role="member" max_hops="4" coordinator="Leader">')
+    expect(memberFinal).toContain('主控：Leader')
+    expect(memberFinal).not.toContain('协作指引：')
+
+    // Empty peers returns empty string
+    expect(composeCollabPeersReminder({ selfRole: 'member', maxHops: 4, peers: [] })).toBe('')
+
+    // Follow-up note is single-line, compact, and renders inside <lark_context>
+    const followup = composeCollabPeersFollowupNote(roster)
+    expect(followup).toContain('协作伙伴：Builder（')
+    expect(followup).toContain('RemoteQA（负责跨机回归测试与发布验收）')
+    expect(followup).toContain('workmate peer handoff / ask')
+    expect(followup.includes('\n')).toBe(false)
+
+    const ctxBlock = composeLarkContextReminder({
+      bot: makeBot(),
+      botOpenId: 'ou_alpha',
+      msg: makeMsg({ text: '按方案 B 执行' }),
+      trigger: 'active-thread',
+      includeFullGuide: false,
+      collabFollowupNote: followup,
+    })
+    expect(ctxBlock).toContain(followup)
+
+    // Title guard recognizes new collaboration XML tags
+    expect(hasInjectedPromptMarkup('<collab_peers role="coordinator">')).toBe(true)
+    expect(hasInjectedPromptMarkup('<peer_collab_coordinator>')).toBe(true)
+    expect(hasInjectedPromptMarkup('<peer_ask from="Alpha">')).toBe(true)
+
+    // context_file formats locally but is stripped from public Feishu handoff messages
+    expect(
+      formatPeerArtifactLine({
+        kind: 'context_file',
+        label: '排查快照',
+        value: '/tmp/demo/report.md',
+      }),
+    ).toBe('• 排查快照：/tmp/demo/report.md')
+    expect(
+      formatPeerArtifactLine({
+        kind: 'context_file',
+        value: '/tmp/demo/report.md',
+      }),
+    ).toBe('• 本地上下文：/tmp/demo/report.md')
+
+    const feishuText = formatFeishuHandoffMessageText({
+      targetOpenId: 'ou_gamma',
+      targetName: 'RemoteQA',
+      summary: '请复核',
+      artifacts: [
+        { kind: 'context_file', value: '/tmp/demo/secret-host-path.md' },
+        { kind: 'doc', value: 'https://example.com/doc/1' },
+      ],
+    })
+    expect(feishuText).not.toContain('/tmp/demo/secret-host-path.md')
+    expect(feishuText).toContain('• 文档：https://example.com/doc/1')
   })
 })
