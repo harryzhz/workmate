@@ -2162,4 +2162,141 @@ describe('AcpRuntimeClient prompt idle timeout', () => {
     await handle.close()
     await client.close()
   })
+
+  it('sums usage across superseded and final concurrent_prompt segments instead of discarding prior steered segments', async () => {
+    const promptIds: Array<number | string> = []
+    let finishThirdPrompt: (() => void) | undefined
+
+    const transport = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true, _meta: { antigravity: { tier: true } } },
+          },
+        })
+      } else if (msg.method === 'session/new') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_agy_steer_sum' } })
+      } else if (msg.method === 'session/prompt') {
+        promptIds.push(msg.id!)
+        if (promptIds.length === 2) {
+          // Superseded prompt #1 resolves with its own authoritative usage
+          t.emit({
+            jsonrpc: '2.0',
+            id: promptIds[0],
+            result: {
+              stopReason: 'end_turn',
+              usage: { inputTokens: 500, outputTokens: 100, cachedReadTokens: 2_000, totalTokens: 2_600 },
+            },
+          })
+        } else if (promptIds.length === 3) {
+          // Superseded prompt #2 resolves with its own authoritative usage
+          t.emit({
+            jsonrpc: '2.0',
+            id: promptIds[1],
+            result: {
+              stopReason: 'end_turn',
+              usage: { inputTokens: 300, outputTokens: 50, cachedReadTokens: 1_500, totalTokens: 1_850 },
+            },
+          })
+          const thirdId = msg.id
+          finishThirdPrompt = () => {
+            t.emit({
+              jsonrpc: '2.0',
+              id: thirdId,
+              result: {
+                stopReason: 'end_turn',
+                usage: { inputTokens: 400, outputTokens: 80, cachedReadTokens: 3_000, totalTokens: 3_480 },
+              },
+            })
+          }
+        }
+      }
+    })
+
+    const client = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agy',
+      args: [],
+      transportFactory: () => transport,
+    })
+    const handle = await client.openSession()
+    const emittedUsages: Array<{ inputTokens: number; outputTokens: number; cacheReadTokens?: number; totalTokens?: number }> = []
+    const runPromise = handle.runTurn(
+      [{ type: 'text', text: 'first' }],
+      {
+        onEvent: (ev) => {
+          if (ev.type === 'usage') emittedUsages.push(ev.usage)
+        },
+      },
+    )
+    await Promise.resolve()
+
+    expect(await handle.steerTurn([{ type: 'text', text: 'steer 1' }])).toEqual({ status: 'steered' })
+    expect(await handle.steerTurn([{ type: 'text', text: 'steer 2' }])).toEqual({ status: 'steered' })
+    finishThirdPrompt?.()
+
+    const res = await runPromise
+    expect(res.usage).toEqual({
+      inputTokens: 1_200,
+      outputTokens: 230,
+      cacheReadTokens: 6_500,
+      totalTokens: 7_930,
+    })
+    expect(emittedUsages).toEqual([res.usage])
+    await handle.close()
+    await client.close()
+  })
+
+  it('emits fallback context-usage when session/prompt rejects on idle timeout after usage_update snapshots', async () => {
+    const transport = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+      } else if (msg.method === 'session/new') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_timeout_usage' } })
+      } else if (msg.method === 'session/prompt') {
+        t.emit({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'acp_timeout_usage',
+            update: { sessionUpdate: 'usage_update', used: 84_500, size: 1_048_576 },
+          },
+        })
+      }
+    })
+
+    const client = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agy',
+      args: [],
+      promptIdleTimeoutMs: 40,
+      transportFactory: () => transport,
+    })
+    await client.startOrResume()
+
+    const emittedUsages: unknown[] = []
+    await expect(
+      client.runTurn(
+        [{ type: 'text', text: 'stall' }],
+        {
+          onEvent: (ev) => {
+            if (ev.type === 'usage') emittedUsages.push(ev.usage)
+          },
+        },
+      ),
+    ).rejects.toThrow(/idle timed out/)
+
+    expect(emittedUsages).toEqual([
+      {
+        inputTokens: 84_500,
+        outputTokens: 0,
+        contextUsed: 84_500,
+        contextSize: 1_048_576,
+      },
+    ])
+    await client.close()
+  })
 })

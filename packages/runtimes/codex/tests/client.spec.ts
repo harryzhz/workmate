@@ -933,4 +933,93 @@ describe('CodexRuntimeClient', () => {
     expect(await client.steerTurn({ text: 'too late' })).toEqual({ status: 'not-running' })
     await client.close()
   })
+
+  it('accumulates multi-step tokenUsage deltas, deduplicates identical cumulative snapshots, emits final turn/completed delta, and avoids double-counting resumed history', async () => {
+    let turnCount = 0
+    const transport = new MockTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex' } } })
+      } else if (msg.method === 'thread/resume') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_resumed_usage' } } })
+      } else if (msg.method === 'turn/start') {
+        turnCount += 1
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: `turn_u_${turnCount}` } } })
+        queueMicrotask(() => {
+          // Step 1 on resumed thread: cumulative total already includes 500k historical tokens,
+          // so client must emit only `last` (10_000) rather than counting historical total.
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId: 'thr_resumed_usage',
+              tokenUsage: {
+                total: { inputTokens: 509_800, outputTokens: 200, totalTokens: 510_000, cachedInputTokens: 500_000 },
+                last: { inputTokens: 9_800, outputTokens: 200, totalTokens: 10_000, cachedInputTokens: 9_000 },
+              },
+            },
+          })
+          // Exact duplicate snapshot (same cumulative total) must be ignored
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId: 'thr_resumed_usage',
+              tokenUsage: {
+                total: { inputTokens: 509_800, outputTokens: 200, totalTokens: 510_000, cachedInputTokens: 500_000 },
+                last: { inputTokens: 9_800, outputTokens: 200, totalTokens: 10_000, cachedInputTokens: 9_000 },
+              },
+            },
+          })
+          // Step 2: real increment (+12_000 total)
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId: 'thr_resumed_usage',
+              tokenUsage: {
+                total: { inputTokens: 521_500, outputTokens: 500, totalTokens: 522_000, cachedInputTokens: 511_000 },
+                last: { inputTokens: 11_700, outputTokens: 300, totalTokens: 12_000, cachedInputTokens: 11_000 },
+              },
+            },
+          })
+          t.emit({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'All good.' } })
+          // turn/completed carries one final unseen delta (+5_000 total)
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: {
+              threadId: 'thr_resumed_usage',
+              turn: { id: `turn_u_${turnCount}`, status: 'completed' },
+              tokenUsage: {
+                total: { inputTokens: 526_400, outputTokens: 600, totalTokens: 527_000, cachedInputTokens: 515_500 },
+                last: { inputTokens: 4_900, outputTokens: 100, totalTokens: 5_000, cachedInputTokens: 4_500 },
+              },
+            },
+          })
+        })
+      }
+    })
+
+    const client = new CodexRuntimeClient({ cwd: '/tmp', transportFactory: () => transport })
+    await client.startOrResume({ threadId: 'thr_resumed_usage' })
+
+    const emittedUsages: Array<CodexTurnEvent & { type: 'usage' }> = []
+    const res = await client.runTurn(
+      { text: 'check usage' },
+      {
+        onEvent: (ev) => {
+          if (ev.type === 'usage') emittedUsages.push(ev)
+        },
+      },
+    )
+
+    expect(emittedUsages.map((e) => e.usage.totalTokens)).toEqual([10_000, 12_000, 5_000])
+    expect(res.usage).toEqual({
+      inputTokens: 26_400,
+      outputTokens: 600,
+      totalTokens: 27_000,
+      cacheReadTokens: 24_500,
+    })
+    await client.close()
+  })
 })

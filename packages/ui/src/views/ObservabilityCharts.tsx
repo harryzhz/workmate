@@ -480,7 +480,9 @@ export function ProductTimeSeriesChart({
               <strong className="fb-mono">{hovered.fullLabel}</strong>
               <span>总计 {formatTokens(hovered.totalTokens)}</span>
               <span>缓存命中 {formatTokens(hovered.cacheReadTokens)}</span>
-              <span>非缓存输入 {formatTokens(hovered.inputTokens)}</span>
+              <span>
+                非缓存输入 {formatTokens(hovered.inputTokens + hovered.cacheWriteTokens)}
+              </span>
               <span>输出 {formatTokens(hovered.outputTokens)}</span>
               {hovered.reasoningTokens > 0 && (
                 <span>思考 {formatTokens(hovered.reasoningTokens)}</span>

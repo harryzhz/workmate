@@ -1,10 +1,14 @@
 import { basename } from 'node:path'
 import { JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
 import {
+  addCodexTokenUsage,
+  extractCodexCumulativeTokenUsage,
   extractCodexTokenUsage,
+  isZeroCodexTokenUsage,
   normalizeCodexApprovalRequest,
   normalizeCodexNotification,
   normalizeCodexUserInputRequest,
+  subtractCodexTokenUsage,
 } from './event-normalizer.js'
 import {
   extractCodexNotificationThreadId,
@@ -114,6 +118,7 @@ export class CodexRuntimeClient {
   private initialized = false
   private closed = false
   private currentThreadId?: string
+  private lastObservedTotalUsage?: CodexTokenUsage
   private pendingTurnSelection?: { readonly model?: string; readonly reasoningEffort?: string }
   private activeTurn?: ActiveTurnState
 
@@ -199,7 +204,11 @@ export class CodexRuntimeClient {
           model?: string
           reasoningEffort?: string
         }
-        this.currentThreadId = res?.thread?.id || options.threadId
+        const nextThreadId = res?.thread?.id || options.threadId
+        if (nextThreadId !== this.currentThreadId) {
+          this.lastObservedTotalUsage = undefined
+        }
+        this.currentThreadId = nextThreadId
         if (!options.forceModelOverride) {
           const resumedModel =
             typeof res?.model === 'string' && res.model
@@ -248,6 +257,7 @@ export class CodexRuntimeClient {
 
     const threadId = res?.thread?.id
     if (!threadId) throw new Error(`${this.label} thread/start returned no thread.id`)
+    this.lastObservedTotalUsage = undefined
     this.currentThreadId = threadId
     return threadId
   }
@@ -446,6 +456,7 @@ export class CodexRuntimeClient {
     this.closed = true
     const transport = this.dispatcher.detach()
     this.initialized = false
+    this.lastObservedTotalUsage = undefined
     this.pendingTurnSelection = undefined
     this.failInflight(new Error(`${this.label} runtime closed`))
     if (transport) {
@@ -560,6 +571,19 @@ export class CodexRuntimeClient {
       return
     }
 
+    if (method === 'thread/tokenUsage/updated') {
+      const delta = this.resolveIncrementalUsage(params)
+      if (delta) {
+        turn.usage = addCodexTokenUsage(turn.usage, delta)
+        try {
+          turn.handlers.onEvent?.({ type: 'usage', usage: delta })
+        } catch (err) {
+          this.logger(`codex event handler threw: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      return
+    }
+
     const events = normalizeCodexNotification(method, params)
     for (const event of events) {
       if (event.type === 'message-start') {
@@ -572,7 +596,7 @@ export class CodexRuntimeClient {
         turn.text += event.text
         turn.currentItemStreamed = true
       } else if (event.type === 'usage') {
-        turn.usage = event.usage
+        turn.usage = addCodexTokenUsage(turn.usage, event.usage)
       }
       try {
         turn.handlers.onEvent?.(event)
@@ -620,7 +644,16 @@ export class CodexRuntimeClient {
     if (method === 'turn/completed') {
       const payload = (params as { turn?: Record<string, unknown> } | undefined)?.turn ?? {}
       const rawStatus = String(payload.status ?? 'completed').toLowerCase()
-      const usage = extractCodexTokenUsage(params) ?? turn.usage
+      const finalDelta = this.resolveIncrementalUsage(params)
+      if (finalDelta) {
+        turn.usage = addCodexTokenUsage(turn.usage, finalDelta)
+        try {
+          turn.handlers.onEvent?.({ type: 'usage', usage: finalDelta })
+        } catch (err) {
+          this.logger(`codex event handler threw: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      const usage = turn.usage
       const interrupted = ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(rawStatus)
       const failed = Boolean(payload.error) || ['failed', 'error'].includes(rawStatus)
       const errorMessage = payload.error
@@ -657,9 +690,26 @@ export class CodexRuntimeClient {
     }
   }
 
+  private resolveIncrementalUsage(params: unknown): CodexTokenUsage | undefined {
+    const cumulative = extractCodexCumulativeTokenUsage(params)
+    const last = extractCodexTokenUsage(params)
+    if (cumulative) {
+      const prev = this.lastObservedTotalUsage
+      this.lastObservedTotalUsage = cumulative
+      if (prev) {
+        const delta = subtractCodexTokenUsage(cumulative, prev)
+        if (delta) {
+          return isZeroCodexTokenUsage(delta) ? undefined : delta
+        }
+      }
+    }
+    return last && !isZeroCodexTokenUsage(last) ? last : undefined
+  }
+
   private handleTransportClosed(closedTransport: JsonRpcTransport, error?: Error): void {
     if (!this.dispatcher.detach(closedTransport)) return
     this.initialized = false
+    this.lastObservedTotalUsage = undefined
     this.pendingTurnSelection = undefined
     this.failInflight(error ?? new Error('codex app-server transport closed'))
   }

@@ -464,6 +464,9 @@ export class ExternalAgent implements Agent {
         // clear tracked state so the next turn re-applies the requested model even when switching back.
         this.appliedSelectionKey = undefined
       }
+      if (runResult.usage && !recorder.usage) {
+        recorder.handleEvent({ type: 'usage', usage: runResult.usage })
+      }
       recorder.finish(interrupted, runResult.errorMessage)
 
       if (!interrupted && runResult.status === 'completed') {

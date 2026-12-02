@@ -80,6 +80,60 @@ function normalizeDisjointTokenUsage(usage: TokenUsage): TokenUsage {
   return usage
 }
 
+function hasPositiveTokenUsage(usage: TokenUsage): boolean {
+  return (
+    usage.inputTokens > 0 ||
+    usage.outputTokens > 0 ||
+    (usage.cacheReadTokens ?? 0) > 0 ||
+    (usage.cacheWriteTokens ?? 0) > 0 ||
+    (usage.reasoningTokens ?? 0) > 0 ||
+    (usage.totalTokens ?? 0) > 0
+  )
+}
+
+function disjointTokenTotal(usage: TokenUsage): number {
+  return (
+    Math.max(0, usage.inputTokens) +
+    Math.max(0, usage.outputTokens) +
+    Math.max(0, usage.cacheReadTokens ?? 0) +
+    Math.max(0, usage.cacheWriteTokens ?? 0)
+  )
+}
+
+/**
+ * Sums two already-normalized disjoint `TokenUsage` snapshots so multiple model
+ * steps reporting usage between `assistant/message` commits never overwrite and
+ * drop earlier steps' token accounting.
+ */
+function mergeTokenUsage(prev: TokenUsage, next: TokenUsage): TokenUsage {
+  const inputTokens = prev.inputTokens + next.inputTokens
+  const outputTokens = prev.outputTokens + next.outputTokens
+  const hasCacheRead = prev.cacheReadTokens !== undefined || next.cacheReadTokens !== undefined
+  const hasCacheWrite = prev.cacheWriteTokens !== undefined || next.cacheWriteTokens !== undefined
+  const hasReasoning = prev.reasoningTokens !== undefined || next.reasoningTokens !== undefined
+  const hasTotal = prev.totalTokens !== undefined || next.totalTokens !== undefined
+  return {
+    inputTokens,
+    outputTokens,
+    ...(hasCacheRead
+      ? { cacheReadTokens: (prev.cacheReadTokens ?? 0) + (next.cacheReadTokens ?? 0) }
+      : {}),
+    ...(hasCacheWrite
+      ? { cacheWriteTokens: (prev.cacheWriteTokens ?? 0) + (next.cacheWriteTokens ?? 0) }
+      : {}),
+    ...(hasReasoning
+      ? { reasoningTokens: (prev.reasoningTokens ?? 0) + (next.reasoningTokens ?? 0) }
+      : {}),
+    ...(hasTotal
+      ? {
+          totalTokens:
+            (prev.totalTokens ?? disjointTokenTotal(prev)) +
+            (next.totalTokens ?? disjointTokenTotal(next)),
+        }
+      : {}),
+  }
+}
+
 /**
  * Translates an external agent's event stream into a strictly valid DSH v4
  * step/assistant/tool event sequence so persisted logs always pass cold-resume
@@ -115,8 +169,10 @@ export class ExternalStepRecorder {
   handleEvent(event: ExternalTurnEvent): void {
     if (event.type === 'usage') {
       const normalized = normalizeDisjointTokenUsage(event.usage)
-      this.latestUsage = normalized
-      this.pendingUsage = normalized
+      this.latestUsage = this.latestUsage ? mergeTokenUsage(this.latestUsage, normalized) : normalized
+      this.pendingUsage = this.pendingUsage
+        ? mergeTokenUsage(this.pendingUsage, normalized)
+        : normalized
       return
     }
     if (event.type === 'context-usage') {
@@ -178,7 +234,8 @@ export class ExternalStepRecorder {
         this.commitAttempt(interrupted ? 'abort' : 'stop', interrupted)
       }
 
-      if (this.openTools.size > 0) {
+      const hadOpenTools = this.openTools.size > 0
+      if (hadOpenTools) {
         const reason = fallbackErrorMessage ?? (interrupted ? 'Tool interrupted' : 'Tool did not return a result')
         for (const tool of [...this.openTools.values()]) {
           this.appendToolResult(tool.callId, reason, true)
@@ -186,6 +243,17 @@ export class ExternalStepRecorder {
         this.openTools.clear()
       }
 
+      if (!hadOpenTools && this.pendingUsage && hasPositiveTokenUsage(this.pendingUsage)) {
+        this.appendTrailingUsageMessage()
+      }
+
+      this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
+      this.stepOpen = false
+    }
+
+    if (this.pendingUsage && hasPositiveTokenUsage(this.pendingUsage)) {
+      this.startInitialStep()
+      this.appendTrailingUsageMessage()
       this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
       this.stepOpen = false
     }
@@ -199,6 +267,40 @@ export class ExternalStepRecorder {
       this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
       this.stepOpen = false
     }
+  }
+
+  /**
+   * Persists trailing turn/step usage when no open textual/tool attempt remains to carry it
+   * (e.g. tool-only turns or usage arriving after the final tool-start commit). Per DSH v4
+   * surface derivation rules, an empty-content `assistant/message` hosts token accounting
+   * without injecting a visible bubble or transcript turn.
+   */
+  private appendTrailingUsageMessage(): void {
+    const usage = this.pendingUsage
+    this.pendingUsage = undefined
+    if (!usage || !hasPositiveTokenUsage(usage)) return
+    const now = Date.now()
+    const accumulator = new AssistantStreamAccumulator()
+    accumulator.push({ time: now, chunk: { type: 'usage', usage } })
+    accumulator.push({ time: now, chunk: { type: 'finish', reason: { kind: 'stop' } } })
+    const message = createAssistantMessage({
+      content: [],
+      source: {
+        provider: this.opts.provider,
+        model: this.opts.model,
+      },
+    })
+    this.opts.session.append(
+      'assistant/message',
+      {
+        turn: this.opts.turn,
+        step: this.step,
+        message,
+        usage,
+        stream: [...accumulator.snapshot()],
+      },
+      { surfaceOp: 'append' },
+    )
   }
 
   private appendSteeredNow(messages: readonly UserMessage[]): void {

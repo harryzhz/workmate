@@ -14,6 +14,19 @@ import {
   type TransportDiagnosticsSnapshot,
 } from '@workmate/channel-lark'
 import { assessWalBloat } from './diagnostics.js'
+import {
+  extractMessageSource,
+  extractModelSelectionFromEvent,
+  extractOriginFromSessionEvent,
+  extractSenderFromUserMessageEvent,
+  formatClockLabel,
+  inferErrorCodeFromSummary,
+  normalizeTokenUsage,
+  readHeaderAgentPreset,
+  SessionStepReplayCollector,
+  type ExtractedTurnSender,
+  type SessionStepAttribution,
+} from './observability-event-parsers.js'
 import type {
   ObservabilityBotRow,
   ObservabilityListenerReflection,
@@ -31,12 +44,9 @@ import {
 } from './storage/observability-repo.js'
 import { DB_FILENAME } from './storage/database.js'
 import type { LarkBridgeStore } from './store.js'
-import {
-  isOriginPluginRecordType,
-  type BridgeLifecycleStatus,
-  type LarkDiagnosticAlert,
-  type LarkOriginRecord,
-} from './types.js'
+import type { BridgeLifecycleStatus, LarkDiagnosticAlert } from './types.js'
+
+export { extractSenderFromUserMessageEvent }
 
 const STORAGE_SCAN_CACHE_TTL_MS = 60_000
 const STORAGE_MAX_DEPTH = 6
@@ -45,18 +55,11 @@ const VITALS_SAMPLE_INTERVAL_MS = 60_000
 const VITALS_MAX_POINTS = 60
 const MAX_MODEL_CACHE_SESSIONS = 1000
 const MAX_BACKFILL_SESSIONS = 400
-const MAX_EVENTS_PER_BACKFILL_SESSION = 1500
+const MAX_EVENTS_PER_BACKFILL_SESSION = 10_000
 const READ_EVENTS_PAGE_SIZE = 300
 const BACKFILL_YIELD_BATCH = 10
 
-interface SessionAttribution {
-  readonly botId: string
-  readonly chatId: string
-  readonly chatType: 'group' | 'p2p' | 'internal' | ''
-  readonly trigger: string
-  readonly agentPreset: string
-  readonly model?: string
-}
+type SessionAttribution = SessionStepAttribution
 
 interface SessionModelState {
   provider: string
@@ -96,65 +99,6 @@ export interface ObservabilityServiceHost {
   readonly getConcurrencyStats: () => { readonly activeActors: number; readonly queuedTurns: number }
   readonly getDiagnosticAlerts: () => readonly LarkDiagnosticAlert[]
   readonly getConfiguredScheduleCount: () => number
-}
-
-function normalizeTokenUsage(usage?: TokenUsage): {
-  readonly inputTokens: number
-  readonly outputTokens: number
-  readonly cacheReadTokens: number
-  readonly cacheWriteTokens: number
-  readonly reasoningTokens: number
-  readonly totalTokens: number
-} {
-  if (!usage) {
-    return {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      reasoningTokens: 0,
-      totalTokens: 0,
-    }
-  }
-  const inputTokens = Math.max(0, Math.round(usage.inputTokens || 0))
-  const outputTokens = Math.max(0, Math.round(usage.outputTokens || 0))
-  const cacheReadTokens = Math.max(0, Math.round(usage.cacheReadTokens || 0))
-  const cacheWriteTokens = Math.max(0, Math.round(usage.cacheWriteTokens || 0))
-  const reasoningTokens = Math.max(0, Math.round(usage.reasoningTokens || 0))
-  const disjointSum = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
-  const reportedTotal =
-    typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)
-      ? Math.round(usage.totalTokens)
-      : 0
-  const totalTokens = Math.max(disjointSum, reportedTotal)
-  return {
-    inputTokens,
-    outputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    reasoningTokens,
-    totalTokens,
-  }
-}
-
-function inferErrorCodeFromSummary(summary: string): string {
-  const s = summary.toLowerCase()
-  if (/timeout|timed?\s*out|超时/.test(s)) return 'timeout'
-  if (/429|rate[\s_-]?limit|限流|频控|quota/.test(s)) return 'rate_limited'
-  if (/401|403|auth|权限|鉴权|token/.test(s)) return 'auth_error'
-  if (/5\d\d|unavailable|overloaded|网关/.test(s)) return 'upstream_5xx'
-  if (/econn|enotfound|network|socket|fetch failed|连接|网络/.test(s)) return 'network_error'
-  if (/230006|撤回|recall/.test(s)) return 'message_recalled'
-  if (/中断|abort|取消|停止/.test(s)) return 'turn_aborted'
-  if (/分流|triage/.test(s)) return 'triage_fallback'
-  return 'turn_error'
-}
-
-function formatClockLabel(ms: number): string {
-  const d = new Date(ms)
-  const hh = String(d.getHours()).padStart(2, '0')
-  const mm = String(d.getMinutes()).padStart(2, '0')
-  return `${hh}:${mm}`
 }
 
 async function measureDirectoryAsync(
@@ -217,121 +161,11 @@ async function safeFileSizeAsync(filePath: string): Promise<number> {
   }
 }
 
-function readHeaderAgentPreset(header: unknown): string {
-  const raw = (header as { agentPreset?: unknown } | undefined)?.agentPreset
-  return typeof raw === 'string' ? raw.trim() : ''
-}
-
-function extractMessageSource(data: unknown): { readonly provider: string; readonly model: string } {
-  const src = (
-    data as {
-      message?: {
-        source?: { kind?: unknown; provider?: unknown; model?: unknown }
-      }
-    } | undefined
-  )?.message?.source
-  if (!src || typeof src !== 'object') return { provider: '', model: '' }
-  return {
-    provider: typeof src.provider === 'string' ? src.provider.trim() : '',
-    model: typeof src.model === 'string' ? src.model.trim() : '',
-  }
-}
-
-function extractModelSelectionFromEvent(event: SessionEvent): {
-  readonly provider?: string
-  readonly model?: string
-  readonly agentPreset?: string
-} | null {
-  const eventType = String(event.type)
-  if (eventType === 'agent-preset/selected') {
-    const raw = (event.data as { agentPreset?: unknown } | undefined)?.agentPreset
-    const agentPreset = typeof raw === 'string' ? raw.trim() : ''
-    return agentPreset ? { agentPreset } : null
-  }
-  if (eventType === 'model/selection') {
-    const data = event.data as { provider?: unknown; model?: unknown } | undefined
-    const provider = typeof data?.provider === 'string' ? data.provider.trim() : ''
-    const model = typeof data?.model === 'string' ? data.model.trim() : ''
-    return provider || model ? { ...(provider ? { provider } : {}), ...(model ? { model } : {}) } : null
-  }
-  if (eventType === 'request/header') {
-    const cfg = (
-      event.data as { header?: { config?: { provider?: unknown; model?: unknown } } } | undefined
-    )?.header?.config
-    const provider = typeof cfg?.provider === 'string' ? cfg.provider.trim() : ''
-    const model = typeof cfg?.model === 'string' ? cfg.model.trim() : ''
-    return provider || model ? { ...(provider ? { provider } : {}), ...(model ? { model } : {}) } : null
-  }
-  return null
-}
-
-interface ExtractedTurnSender {
-  readonly openId: string
-  readonly unionId: string
-  readonly senderId: string
-  readonly senderName: string
-  readonly senderType: 'user' | 'bot'
-}
-
 interface SessionSenderState {
   currentTurn?: number
   latest: ExtractedTurnSender | null
   hasObservedUserMessage: boolean
   readonly byTurn: Map<number, ExtractedTurnSender | null>
-}
-
-function unescapeXmlAttr(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-}
-
-function extractUserMessageTextFromEvent(event: SessionEvent): string {
-  if (event.type !== 'user/message') return ''
-  const data = event.data as {
-    content?: ReadonlyArray<{ type?: unknown; text?: unknown }>
-    message?: { content?: ReadonlyArray<{ type?: unknown; text?: unknown }> }
-  }
-  const blocks = data?.content ?? data?.message?.content ?? []
-  const parts: string[] = []
-  for (const b of blocks) {
-    if (b && b.type === 'text' && typeof b.text === 'string') {
-      parts.push(b.text)
-    }
-  }
-  return parts.join('\n')
-}
-
-function extractXmlAttrValue(attrBlock: string, attrName: string): string {
-  const re = new RegExp(`\\b${attrName}="([^"]*)"`)
-  const m = re.exec(attrBlock)
-  return m?.[1] ? unescapeXmlAttr(m[1]).trim() : ''
-}
-
-export function extractSenderFromUserMessageEvent(
-  event: SessionEvent,
-): ExtractedTurnSender | null {
-  const text = extractUserMessageTextFromEvent(event)
-  if (!text) return null
-  const ctxMatch = /<lark_context\s+([^>]+?)\s*\/?>/.exec(text)
-  if (!ctxMatch?.[1]) return null
-  const attrs = ctxMatch[1]
-  const openId = extractXmlAttrValue(attrs, 'sender_open_id')
-  const unionId = extractXmlAttrValue(attrs, 'sender_union_id')
-  const senderName = extractXmlAttrValue(attrs, 'sender_name')
-  const rawType = extractXmlAttrValue(attrs, 'sender_type')
-  const senderId = unionId || openId
-  if (!senderId && !senderName) return null
-  return {
-    openId,
-    unionId,
-    senderId,
-    senderName,
-    senderType: rawType === 'bot' || rawType === 'app' ? 'bot' : 'user',
-  }
 }
 
 /**
@@ -343,6 +177,7 @@ export class ObservabilityService {
   private readonly sessionPresets = new Map<string, string>()
   private readonly sessionSenders = new Map<string, SessionSenderState>()
   private readonly sessionAttrCache = new Map<string, SessionAttribution | null>()
+  private readonly liveCatchupChecked = new Set<string>()
   private readonly vitals: ProcessVitalPoint[] = []
   private eventLoopMonitor?: IntervalHistogram
   private vitalsTimer: ReturnType<typeof setInterval> | null = null
@@ -1074,6 +909,7 @@ export class ObservabilityService {
       const resolvedSender = this.resolveLiveSessionSender(sid, attr.botId, data.turn, session)
       const seq = Number(event.seq ?? 0)
       const ts = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now()
+      this.catchUpEarlierLiveSessionSteps(sid, session, attr, seq)
       this.host.store.recordUsageEvent({
         id: `step:${sid}:${seq}`,
         timestampMs: ts,
@@ -1108,6 +944,7 @@ export class ObservabilityService {
       const resolvedSender = this.resolveLiveSessionSender(sid, attr.botId, data.turn, session)
       const seq = Number(event.seq ?? 0)
       const ts = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : Date.now()
+      this.catchUpEarlierLiveSessionSteps(sid, session, attr, seq)
       this.host.store.recordUsageEvent({
         id: `toolerr:${sid}:${seq}`,
         timestampMs: ts,
@@ -1342,31 +1179,34 @@ export class ObservabilityService {
     }
 
     if (!found && liveSession && typeof liveSession.snapshotEvents === 'function') {
-      const originEvent = liveSession
-        .snapshotEvents()
-        .find((e) => isOriginPluginRecordType((e as { type?: string }).type))
-      if (originEvent) {
-        const origin = (originEvent as unknown as { data?: LarkOriginRecord }).data
-        if (origin?.botId) {
-          const bot = this.host.store.getBot(origin.botId)
-          const group =
-            bot && origin.chatId && origin.chatType !== 'p2p'
-              ? this.host.store.getGroup(bot.id, origin.chatId)
-              : undefined
-          const effective = bot ? resolveEffectiveAgentRuntime(bot, group) : undefined
-          found = {
-            botId: origin.botId,
-            chatId: origin.chatId ?? '',
-            chatType:
-              origin.chatType === 'p2p' || origin.trigger === 'p2p' ? 'p2p' : 'group',
-            trigger: origin.trigger || 'mention',
-            agentPreset: headerPreset || effective?.agentPreset || bot?.agentPreset || '',
-            ...(effective?.model
-              ? { model: effective.model }
-              : bot?.model
-                ? { model: bot.model }
-                : {}),
-          }
+      let origin = null
+      for (const ev of liveSession.snapshotEvents()) {
+        origin = extractOriginFromSessionEvent(ev)
+        if (origin) break
+      }
+      if (origin?.botId) {
+        const bot = this.host.store.getBot(origin.botId)
+        const group =
+          bot && origin.chatId && origin.chatType !== 'p2p' && !origin.chatId.startsWith('dream:')
+            ? this.host.store.getGroup(bot.id, origin.chatId)
+            : undefined
+        const effective = bot ? resolveEffectiveAgentRuntime(bot, group) : undefined
+        found = {
+          botId: origin.botId,
+          chatId: origin.chatId ?? '',
+          chatType:
+            origin.chatType === 'p2p' || origin.trigger === 'p2p'
+              ? 'p2p'
+              : origin.chatId?.startsWith('dream:')
+                ? 'internal'
+                : 'group',
+          trigger: origin.trigger || 'mention',
+          agentPreset: headerPreset || effective?.agentPreset || bot?.agentPreset || '',
+          ...(effective?.model
+            ? { model: effective.model }
+            : bot?.model
+              ? { model: bot.model }
+              : {}),
         }
       }
     }
@@ -1375,6 +1215,48 @@ export class ObservabilityService {
       this.cacheSessionAttr(sessionId, found)
     }
     return found
+  }
+
+  /**
+   * Guards against permanently losing earlier turns when a session only receives
+   * attribution mid-lifecycle (e.g. scheduled/proactive turns registered after Turn 1):
+   * before advancing the watermark on the first observed live step, catch up any
+   * unrecorded earlier steps already present in the live session log.
+   */
+  private catchUpEarlierLiveSessionSteps(
+    sessionId: string,
+    liveSession: Session,
+    attr: SessionAttribution,
+    currentSeq: number,
+  ): void {
+    if (this.liveCatchupChecked.has(sessionId)) return
+    this.liveCatchupChecked.add(sessionId)
+    while (this.liveCatchupChecked.size > MAX_MODEL_CACHE_SESSIONS) {
+      const oldest = this.liveCatchupChecked.values().next().value
+      if (!oldest) break
+      this.liveCatchupChecked.delete(oldest)
+    }
+    if (currentSeq <= 0 || typeof liveSession.snapshotEvents !== 'function') return
+    const prevWatermark = this.host.store.observabilityRepo.getSessionWatermark(sessionId)
+    if (prevWatermark >= currentSeq - 1) return
+
+    const events = liveSession.snapshotEvents()
+    const collector = new SessionStepReplayCollector({
+      sessionId,
+      attr,
+      headerAgentPreset: readHeaderAgentPreset(liveSession.header),
+      minExclusiveSeq: prevWatermark,
+      maxExclusiveSeq: currentSeq,
+      onObservedSender: (sender, timeMs) =>
+        this.persistExtractedSenderProfile(attr.botId, sender, timeMs),
+      enrichSender: (sender) => this.enrichExtractedSender(attr.botId, sender),
+    })
+    for (let i = 0; i < events.length; i += 1) {
+      if (!collector.feed(events[i]!, i)) break
+    }
+    if (collector.batch.length > 0) {
+      this.host.store.recordUsageEventsBatch(collector.batch)
+    }
   }
 
   private cacheSessionAttr(sessionId: string, attr: SessionAttribution | null): void {
@@ -1560,6 +1442,10 @@ export class ObservabilityService {
       }
 
       if (!this.disposed) {
+        await this.repairHistoricalUsageGapsOnce(persistence, candidates, watermarks)
+      }
+
+      if (!this.disposed) {
         await this.repairHistoricalModelAttributionOnce(persistence)
       }
 
@@ -1680,134 +1566,68 @@ export class ObservabilityService {
       return
     }
     try {
-      const batch: TelemetryUsageEventInput[] = []
-      let agentPreset = readHeaderAgentPreset(handle.header) || item.attr.agentPreset
-      let provider = ''
-      let model = item.attr.model ?? ''
-      let currentTurn: number | undefined
-      let currentSender: ExtractedTurnSender | null = null
-      const senderByTurn = new Map<number, ExtractedTurnSender | null>()
+      const collector = new SessionStepReplayCollector({
+        sessionId: item.sessionId,
+        attr: item.attr,
+        headerAgentPreset: readHeaderAgentPreset(handle.header),
+        minExclusiveSeq: prevSeq,
+        onObservedSender: (sender, timeMs) =>
+          this.persistExtractedSenderProfile(item.attr.botId, sender, timeMs),
+      })
       let offset = 0
-      let maxSeenSeq = prevSeq
       let totalRead = 0
 
       while (!this.disposed && totalRead < MAX_EVENTS_PER_BACKFILL_SESSION) {
         const res = await handle.read(offset, READ_EVENTS_PAGE_SIZE)
         if (!res.events || res.events.length === 0) break
-        for (const ev of res.events) {
-          const seq = Number(ev.seq ?? offset)
-          if (ev.type === 'turn/start') {
-            const t = Number((ev.data as { turn?: unknown } | undefined)?.turn)
-            if (Number.isFinite(t)) currentTurn = t
-          } else if (ev.type === 'user/message') {
-            currentSender = extractSenderFromUserMessageEvent(ev)
-            const rawTurn = (ev.data as { turn?: unknown } | undefined)?.turn
-            const turn =
-              typeof rawTurn === 'number' && Number.isFinite(rawTurn) ? rawTurn : currentTurn
-            if (turn !== undefined) {
-              senderByTurn.set(turn, currentSender)
-            }
-            if (currentSender?.openId) {
-              this.persistExtractedSenderProfile(item.attr.botId, currentSender, ev.time)
-            }
-          }
-          const metaUpdate = extractModelSelectionFromEvent(ev)
-          if (metaUpdate) {
-            if (metaUpdate.agentPreset) agentPreset = metaUpdate.agentPreset
-            if (metaUpdate.provider) provider = metaUpdate.provider
-            if (metaUpdate.model) model = metaUpdate.model
-          }
-          if (ev.type === 'assistant/message') {
-            const msgSource = extractMessageSource(ev.data)
-            if (msgSource.provider) provider = msgSource.provider
-            if (msgSource.model) model = msgSource.model
-          }
-          if (seq <= prevSeq) continue
-          if (seq > maxSeenSeq) maxSeenSeq = seq
-
-          if (ev.type === 'assistant/message') {
-            const data = ev.data as {
-              turn?: number
-              usage?: TokenUsage
-              message?: {
-                content?: readonly { type?: string }[]
-                source?: { provider?: unknown; model?: unknown }
-              }
-            }
-            const toolCalls = (data.message?.content ?? []).filter(
-              (b) => b?.type === 'tool-call',
-            ).length
-            const tokens = normalizeTokenUsage(data.usage)
-            if (tokens.totalTokens === 0 && toolCalls === 0) continue
-            const msgSource = extractMessageSource(data)
-            const stepSender =
-              data.turn !== undefined && senderByTurn.has(data.turn)
-                ? senderByTurn.get(data.turn) ?? null
-                : currentSender
-            const ts = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : Date.now()
-            batch.push({
-              id: `step:${item.sessionId}:${seq}`,
-              timestampMs: ts,
-              recordKind: 'llm_step',
-              botId: item.attr.botId,
-              chatId: item.attr.chatId,
-              chatType: item.attr.chatType,
-              sessionId: item.sessionId,
-              ...(stepSender?.senderId ? { senderId: stepSender.senderId } : {}),
-              ...(stepSender?.senderName ? { senderName: stepSender.senderName } : {}),
-              ...(stepSender ? { senderType: stepSender.senderType } : {}),
-              trigger: item.attr.trigger,
-              agentPreset,
-              provider: msgSource.provider || provider,
-              model: msgSource.model || model,
-              outcome: 'completed',
-              ...tokens,
-              toolCalls,
-            })
-          } else if (ev.type === 'tool/result') {
-            const data = ev.data as { turn?: number; isError?: boolean }
-            if (!data?.isError) continue
-            const stepSender =
-              data.turn !== undefined && senderByTurn.has(data.turn)
-                ? senderByTurn.get(data.turn) ?? null
-                : currentSender
-            const ts = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : Date.now()
-            batch.push({
-              id: `toolerr:${item.sessionId}:${seq}`,
-              timestampMs: ts,
-              recordKind: 'llm_step',
-              botId: item.attr.botId,
-              chatId: item.attr.chatId,
-              chatType: item.attr.chatType,
-              sessionId: item.sessionId,
-              ...(stepSender?.senderId ? { senderId: stepSender.senderId } : {}),
-              ...(stepSender?.senderName ? { senderName: stepSender.senderName } : {}),
-              ...(stepSender ? { senderType: stepSender.senderType } : {}),
-              trigger: item.attr.trigger,
-              agentPreset,
-              provider,
-              model,
-              outcome: 'completed',
-              errorCode: 'tool_error',
-              toolErrors: 1,
-            })
-          }
+        for (let idx = 0; idx < res.events.length; idx += 1) {
+          collector.feed(res.events[idx]!, offset + idx)
         }
         totalRead += res.events.length
         offset += res.events.length
         if (res.events.length < READ_EVENTS_PAGE_SIZE) break
       }
 
-      if (batch.length > 0) {
-        this.host.store.recordUsageEventsBatch(batch)
+      if (collector.batch.length > 0) {
+        this.host.store.recordUsageEventsBatch(collector.batch)
       }
-      if (maxSeenSeq > prevSeq) {
-        this.host.store.observabilityRepo.setSessionWatermark(item.sessionId, maxSeenSeq)
+      if (collector.maxSeenSeq > prevSeq) {
+        this.host.store.observabilityRepo.setSessionWatermark(item.sessionId, collector.maxSeenSeq)
       }
     } catch {
       // Ignore corrupted or concurrently truncated session log.
     } finally {
       await handle.close().catch(() => {})
+    }
+  }
+
+  /**
+   * One-time idempotent rescan of previously watermarked sessions to recover
+   * earlier steps skipped before late-attributed (e.g. scheduled) sessions were
+   * registered or steps beyond the legacy 1,500-event backfill cap. Underlying
+   * `INSERT OR IGNORE` semantics guarantee zero double-counting.
+   */
+  private async repairHistoricalUsageGapsOnce(
+    persistence: SessionPersistence,
+    candidates: ReadonlyArray<{ readonly sessionId: string; readonly attr: SessionAttribution }>,
+    watermarks: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    if (this.host.store.db.getMeta('observability_usage_gap_repair_v1') === '1') return
+    let rescanned = 0
+    for (const item of candidates) {
+      if (this.disposed) return
+      const prevSeq = watermarks.get(item.sessionId)
+      if (prevSeq === undefined || prevSeq < 0 || prevSeq >= Number.MAX_SAFE_INTEGER - 1) {
+        continue
+      }
+      await this.scanSinglePersistedSession(persistence, item, -1)
+      rescanned += 1
+      if (rescanned % BACKFILL_YIELD_BATCH === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      }
+    }
+    if (!this.disposed) {
+      this.host.store.db.setMeta('observability_usage_gap_repair_v1', '1')
     }
   }
 

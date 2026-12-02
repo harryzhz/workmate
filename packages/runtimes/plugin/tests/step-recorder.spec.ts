@@ -396,4 +396,113 @@ describe('ExternalStepRecorder', () => {
     expect(steeredUserIdx).toBeGreaterThan(stepEndAfterToolIdx)
     expect(finalAssistantIdx).toBeGreaterThan(steeredUserIdx)
   })
+
+  it('accumulates consecutive usage events between commits without overwriting and flushes trailing usage on tool-only turns', () => {
+    const { session, events } = createFakeSession()
+    let attemptSeq = 0
+    let rev = 0
+
+    const recorder = new ExternalStepRecorder({
+      agentId: 'a_usage_acc',
+      session,
+      emitter: { emitStream: () => {} },
+      turn: 1,
+      provider: 'codex-cli',
+      model: 'gpt-6.1-sol',
+      nextAttemptId: () => brandString<LlmAttemptId>(`att_${++attemptSeq}`),
+      nextFrameRevision: () => ++rev,
+    })
+
+    recorder.startInitialStep()
+    // Tool-call step 1 commits before usage arrives (matches real Codex app-server timing)
+    recorder.handleEvent({ type: 'tool-start', callId: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' })
+    recorder.handleEvent({ type: 'tool-complete', callId: 'c1', name: 'bash', output: 'ok', isError: false })
+    // Two consecutive model-step usage updates arrive before the next tool-start
+    recorder.handleEvent({
+      type: 'usage',
+      usage: { inputTokens: 10_000, outputTokens: 200, cacheReadTokens: 8_000, cacheWriteTokens: 1_900, totalTokens: 10_200 },
+    })
+    recorder.handleEvent({
+      type: 'usage',
+      usage: { inputTokens: 12_000, outputTokens: 300, cacheReadTokens: 10_000, cacheWriteTokens: 1_800, totalTokens: 12_300 },
+    })
+    // Tool-call step 2 consumes the merged usage of both earlier steps
+    recorder.handleEvent({ type: 'tool-start', callId: 'c2', name: 'bash', arguments: '{"cmd":"pwd"}' })
+    recorder.handleEvent({ type: 'tool-complete', callId: 'c2', name: 'bash', output: '/repo', isError: false })
+    // Final usage arrives AFTER the last tool settled and turn ends without trailing text
+    recorder.handleEvent({
+      type: 'usage',
+      usage: { inputTokens: 15_000, outputTokens: 100, cacheReadTokens: 14_000, cacheWriteTokens: 900, totalTokens: 15_100 },
+    })
+    recorder.finish(false)
+
+    const assistantMsgs = events.filter((e) => e.type === 'assistant/message')
+    expect(assistantMsgs).toHaveLength(3)
+    expect(assistantMsgs[0]!.data.usage).toBeUndefined()
+    // Merged normalized disjoint usage: (100 + 200) input, (200 + 300) output, (8k + 10k) cacheRead, (1.9k + 1.8k) cacheWrite
+    expect(assistantMsgs[1]!.data.usage).toEqual({
+      inputTokens: 300,
+      outputTokens: 500,
+      cacheReadTokens: 18_000,
+      cacheWriteTokens: 3_700,
+      totalTokens: 22_500,
+    })
+    // Trailing usage flushed as empty-content DSH v4 usage carrier (no phantom visible text)
+    const trailing = assistantMsgs[2]!
+    expect((trailing.data.message as { content: unknown[] }).content).toEqual([])
+    expect(trailing.data.interrupted).toBeUndefined()
+    expect(trailing.data.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 100,
+      cacheReadTokens: 14_000,
+      cacheWriteTokens: 900,
+      totalTokens: 15_100,
+    })
+    expect(recorder.usage).toEqual({
+      inputTokens: 400,
+      outputTokens: 600,
+      cacheReadTokens: 32_000,
+      cacheWriteTokens: 4_600,
+      totalTokens: 37_600,
+    })
+  })
+
+  it('closes dangling tools before opening a clean step to persist trailing usage on interruption', () => {
+    const { session, events } = createFakeSession()
+    let attemptSeq = 0
+    let rev = 0
+
+    const recorder = new ExternalStepRecorder({
+      agentId: 'a_interrupt_usage',
+      session,
+      emitter: { emitStream: () => {} },
+      turn: 1,
+      provider: 'agy-cli',
+      model: 'gemini-4-neon',
+      nextAttemptId: () => brandString<LlmAttemptId>(`att_${++attemptSeq}`),
+      nextFrameRevision: () => ++rev,
+    })
+
+    recorder.startInitialStep()
+    recorder.handleEvent({ type: 'tool-start', callId: 'tc_1', name: 'bash', arguments: '{"cmd":"sleep 9"}' })
+    recorder.handleEvent({
+      type: 'usage',
+      usage: { inputTokens: 50_000, outputTokens: 0, totalTokens: 50_000 },
+    })
+    recorder.finish(true, 'User cancelled')
+
+    expect(events.map((e) => e.type)).toEqual([
+      'step/start',
+      'assistant/message',
+      'tool/call',
+      'tool/result',
+      'step/end',
+      'step/start',
+      'assistant/message',
+      'step/end',
+    ])
+    const trailing = events[6]!
+    expect(trailing.data.usage).toEqual({ inputTokens: 50_000, outputTokens: 0, totalTokens: 50_000 })
+    expect((trailing.data.message as { content: unknown[] }).content).toEqual([])
+  })
 })
