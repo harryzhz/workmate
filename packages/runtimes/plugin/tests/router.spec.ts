@@ -44,12 +44,14 @@ vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
 import {
   createExternalAgentRouter,
   effectivePresetOfSession,
+  syncBlankSessionModelToPreset,
   type CapturedAgentLoop,
 } from '../src/agent-loop-bridge.js'
 import { AcpRuntimePool, type AcpPoolClientLike } from '../src/runtime/acp-pool.js'
 import { createAcpRuntime } from '../src/runtime/acp-runtime.js'
 import { resolveRuntimeSpecs } from '../src/runtime/config.js'
 import { ExternalRuntimeRegistry, createExternalRuntimeRegistry } from '../src/runtime/registry.js'
+import { EXTERNAL_LAUNCH_RECORD_TYPE } from '../src/types.js'
 
 interface FakeSessionRecord {
   readonly session: Session
@@ -72,6 +74,16 @@ function createFakeSessionRecord(
   const inboxState: FakeSessionRecord['inboxState'] = { 'next-turn': [], 'next-step': [] }
 
   const fold = (ev: { type?: string; data?: Record<string, unknown> }) => {
+    if (ev.type === 'model/selection' && ev.data) {
+      modelState.pending = {
+        provider: String(ev.data.provider ?? ''),
+        model: String(ev.data.model ?? ''),
+        ...(ev.data.reasoningEffort
+          ? { reasoningEffort: ev.data.reasoningEffort as NonNullable<ModelSelectionProjectionState['pending']>['reasoningEffort'] }
+          : {}),
+      }
+      return
+    }
     if (ev.type === 'agent/inbox/spliced' && ev.data) {
       const target = ev.data.target as 'next-turn' | 'next-step'
       const start = Number(ev.data.start ?? 0)
@@ -657,6 +669,97 @@ describe('createExternalAgentRouter HMR lifecycle ownership', () => {
     expect(turnEnds[0]!.data.reason.kind).toBe('completed')
 
     await gen.registry.dispose()
+    await ownerFork.dispose()
+  })
+
+  it('preserves explicit profile-bound model selection and resolves profile defaults during blank-session sync', async () => {
+    const host = createFakeHostEnv()
+    const ownerFork = host.rootCtx.plugin({ name: 'owner-profile-sync', apply() {} })
+    await ownerFork.await()
+
+    const registry = createExternalRuntimeRegistry(
+      [
+        {
+          id: 'claude-code',
+          profiles: [
+            {
+              id: 'demo-proxy',
+              name: 'Demo Proxy',
+              defaultModel: 'gpt-6.1-sol',
+              exposeAsPreset: false,
+            },
+          ],
+        },
+      ],
+      { idleEvictMs: 0, enableDiscovery: false },
+    )
+    vi.spyOn(registry.resolve('claude-code')!, 'probeModels').mockResolvedValue([
+      { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', isDefault: true },
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    ])
+    const router = createExternalAgentRouter(host.rootCtx, {
+      registry,
+      captured: host.captured,
+      idleEvictMs: 0,
+    })
+
+    // Case 1: explicit profile provider + model + effort must NOT be overwritten to base default
+    const sidExplicit = brandString<SessionId>('session-profile-sync-explicit')
+    const explicitHandle = await router.createAgent(ownerFork.ctx, {
+      sessionId: sidExplicit,
+      meta: { cwd: '/tmp', agentPreset: 'claude-code' },
+      agentOptions: {
+        provider: 'claude-code--demo-proxy-cli',
+        model: 'gemini-4-neon',
+        reasoningEffort: 'xhigh' as never,
+      },
+      setup: async (_ctx, agent) => {
+        ;(
+          agent.session as unknown as {
+            append: (t: string, d: unknown, opts?: { ignorable?: boolean }) => unknown
+          }
+        ).append(
+          EXTERNAL_LAUNCH_RECORD_TYPE,
+          { runtimeId: 'claude-code', profileId: 'demo-proxy' },
+          { ignorable: true },
+        )
+      },
+    })
+    await syncBlankSessionModelToPreset(host.rootCtx, registry, sidExplicit, 'claude-code')
+    expect(explicitHandle.agent.model.current()).toEqual({
+      provider: 'claude-code--demo-proxy-cli',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    })
+    expect(
+      host.sessionRecords.get(sidExplicit)!.events.filter((e) => e.type === 'model/selection'),
+    ).toHaveLength(0)
+
+    // Case 2: blank profile-bound session with no initial model syncs to the profile's default
+    const sidDefault = brandString<SessionId>('session-profile-sync-default')
+    const defaultHandle = await router.createAgent(ownerFork.ctx, {
+      sessionId: sidDefault,
+      meta: { cwd: '/tmp', agentPreset: 'claude-code' },
+      setup: async (_ctx, agent) => {
+        ;(
+          agent.session as unknown as {
+            append: (t: string, d: unknown, opts?: { ignorable?: boolean }) => unknown
+          }
+        ).append(
+          EXTERNAL_LAUNCH_RECORD_TYPE,
+          { runtimeId: 'claude-code', profileId: 'demo-proxy' },
+          { ignorable: true },
+        )
+      },
+    })
+    await syncBlankSessionModelToPreset(host.rootCtx, registry, sidDefault, 'claude-code')
+    expect(defaultHandle.agent.model.current()).toEqual({
+      provider: 'claude-code--demo-proxy-cli',
+      model: 'gpt-6.1-sol',
+    })
+
+    await router.dispose()
+    await registry.dispose()
     await ownerFork.dispose()
   })
 })

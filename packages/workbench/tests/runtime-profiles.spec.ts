@@ -605,7 +605,7 @@ describe('RuntimeCatalog, HTTP API, Slash Commands & ScheduleNotifier profile su
       {
         resumeSessionId: 'session-ext-resume-1',
         agentOptions: {
-          provider: 'agy-cli',
+          provider: 'agy--demo-proxy-cli',
           model: 'gemini-4-carbon',
           reasoningEffort: 'medium',
         },
@@ -613,16 +613,28 @@ describe('RuntimeCatalog, HTTP API, Slash Commands & ScheduleNotifier profile su
     ])
     expect(selectMock).toHaveBeenCalledTimes(1)
     expect(selectMock).toHaveBeenCalledWith({
-      provider: 'agy-cli',
+      provider: 'agy--demo-proxy-cli',
       model: 'gemini-4-carbon',
       reasoningEffort: 'medium',
     })
 
-    // 2. Subsequent turn after user manually switched model via /model (same provider, config unchanged)
+    // 2. Subsequent turn after user manually switched model via /model (same profile provider, config unchanged)
     //    must NOT clobber the user's live session override.
+    selectMock.mockClear()
+    currentSel = { provider: 'agy--demo-proxy-cli', model: 'gpt-6.1-sol', reasoningEffort: 'high' }
+    await coordinator.acquireAgent(bot, msg, decision)
+    expect(selectMock).not.toHaveBeenCalled()
+
+    // 3. Legacy session that recorded base provider (`agy-cli`) + manual `/model` override migrates
+    //    ONLY its provider to `agy--demo-proxy-cli` without clobbering the user's chosen model/effort.
     selectMock.mockClear()
     currentSel = { provider: 'agy-cli', model: 'gpt-6.1-sol', reasoningEffort: 'high' }
     await coordinator.acquireAgent(bot, msg, decision)
-    expect(selectMock).not.toHaveBeenCalled()
+    expect(selectMock).toHaveBeenCalledTimes(1)
+    expect(selectMock).toHaveBeenCalledWith({
+      provider: 'agy--demo-proxy-cli',
+      model: 'gpt-6.1-sol',
+      reasoningEffort: 'high',
+    })
   })
 })

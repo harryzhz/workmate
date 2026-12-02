@@ -401,7 +401,13 @@ export function OverviewView({
                   <div className="fb-item-meta">
                     {resolveRuntimeDisplayName(b.agentPreset, runtimes, b.runtimeProfileId)}
                     {(() => {
-                      const label = resolveModelDisplayName(b.agentPreset, b.model, runtimes, models)
+                      const label = resolveModelDisplayName(
+                        b.agentPreset,
+                        b.model,
+                        runtimes,
+                        models,
+                        b.runtimeProfileId,
+                      )
                       return label ? ` · ${label}` : ''
                     })()}{' '}
                     · 工作区 {b.workspaceName} · 收到 {b.inboundTotal} · 均耗 {formatLatencyMs(b.avgLatencyMs)}

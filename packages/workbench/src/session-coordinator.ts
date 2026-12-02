@@ -663,10 +663,20 @@ export class SessionCoordinator {
     const modelChanged = (binding.model ?? '') !== (decision.model ?? '')
     const effortChanged = (binding.reasoningEffort ?? '') !== (decision.reasoningEffort ?? '')
     const currentSel = agent.model?.current?.()
+    const baseRuntimeProvider = this.host.runtimes.providerFor(decision.agentPreset)
     const expectedProvider =
       launch.provider ??
-      this.host.runtimes.providerFor(decision.agentPreset) ??
+      baseRuntimeProvider ??
       bot.provider
+    const legacyBaseProviderMigration = Boolean(
+      !modelChanged &&
+        !effortChanged &&
+        currentSel?.model &&
+        baseRuntimeProvider &&
+        expectedProvider &&
+        expectedProvider !== baseRuntimeProvider &&
+        currentSel.provider === baseRuntimeProvider,
+    )
     const selectionMissingOrMismatched =
       !currentSel || Boolean(expectedProvider && currentSel.provider !== expectedProvider)
 
@@ -674,8 +684,12 @@ export class SessionCoordinator {
       const provider =
         (selectionMissingOrMismatched ? expectedProvider : currentSel?.provider) ??
         expectedProvider
-      const targetModel = decision.model ?? launch.model ?? currentSel?.model
-      const targetEffort = decision.reasoningEffort ?? launch.reasoningEffort
+      const targetModel = legacyBaseProviderMigration
+        ? currentSel!.model
+        : (decision.model ?? launch.model ?? currentSel?.model)
+      const targetEffort = legacyBaseProviderMigration
+        ? (currentSel!.reasoningEffort ? String(currentSel!.reasoningEffort) : undefined)
+        : (decision.reasoningEffort ?? launch.reasoningEffort)
       if (provider && targetModel) {
         try {
           agent.model.select({

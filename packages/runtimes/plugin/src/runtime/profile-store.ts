@@ -267,11 +267,11 @@ export function toPublicProfileView(
     ...(profile.authMethodId ? { authMethodId: profile.authMethodId } : {}),
     ...(profile.defaultModel ? { defaultModel: profile.defaultModel } : {}),
     ...(profile.defaultReasoningEffort ? { defaultReasoningEffort: profile.defaultReasoningEffort } : {}),
+    providerId: profileProviderId(profile.runtimeId, profile.id),
     ...(exposed
       ? {
           exposeAsPreset: true,
           presetId: profilePresetId(profile.runtimeId, profile.id),
-          providerId: profileProviderId(profile.runtimeId, profile.id),
         }
       : { exposeAsPreset: false }),
   }

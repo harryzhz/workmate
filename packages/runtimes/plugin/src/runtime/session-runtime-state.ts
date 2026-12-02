@@ -1,4 +1,4 @@
-import { pluginRecordOf, type Session } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { CatalogModelEntry } from '../catalog-adapter.js'
 import {
   EXTERNAL_BINDING_RECORD_TYPE,
@@ -10,6 +10,55 @@ import {
 } from '../types.js'
 import type { ExternalRuntimeDefinition } from './definition.js'
 import { resolveRuntimeModelSelection } from './profile-resolver.js'
+import { profileProviderId } from './profile-store.js'
+
+export const EXTERNAL_LAUNCH_PROJECTION_KEY = 'externalLaunch' as const
+
+function parseExternalLaunchState(value: unknown): ExternalLaunchRecord | null {
+  if (value === null) return null
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('externalLaunch projection expects { runtimeId, profileId } or null')
+  }
+  const rec = value as Record<string, unknown>
+  const runtimeId = typeof rec.runtimeId === 'string' ? rec.runtimeId.trim() : ''
+  const profileId = typeof rec.profileId === 'string' ? rec.profileId.trim() : ''
+  if (!runtimeId || !profileId) {
+    throw new TypeError('externalLaunch projection requires non-empty runtimeId and profileId')
+  }
+  return { runtimeId, profileId }
+}
+
+const externalLaunchSchema = { parse: parseExternalLaunchState }
+
+/**
+ * Lightweight DSH session projection exposing a session's bound external launch profile
+ * (`plugin:external-agent/launch`) to both live session views and summary lists so the web
+ * composer scopes its model picker to the active profile's provider catalog.
+ */
+export const externalLaunchProjectionDefinition = {
+  key: EXTERNAL_LAUNCH_PROJECTION_KEY,
+  stateSchema: externalLaunchSchema,
+  init: (): ExternalLaunchRecord | null => null,
+  apply: (
+    state: ExternalLaunchRecord | null,
+    event: SessionEvent,
+  ): ExternalLaunchRecord | null => {
+    const rec = pluginRecordOf(event)
+    if (rec?.type !== EXTERNAL_LAUNCH_RECORD_TYPE) return state
+    const data = rec.data as Partial<ExternalLaunchRecord> | undefined
+    const runtimeId = typeof data?.runtimeId === 'string' ? data.runtimeId.trim() : ''
+    const profileId = typeof data?.profileId === 'string' ? data.profileId.trim() : ''
+    if (!runtimeId || !profileId) return state
+    if (state?.runtimeId === runtimeId && state.profileId === profileId) return state
+    return { runtimeId, profileId }
+  },
+  wire: {
+    viewSchema: externalLaunchSchema,
+    view: (state: ExternalLaunchRecord | null): ExternalLaunchRecord | null => state,
+    summary: true,
+  },
+  stateVersion: 1,
+} as const
 
 /**
  * Reconstruct the effective `agentPreset` of a session from its persisted event log,
@@ -120,9 +169,16 @@ export async function resolveSessionRuntimeSelection(
     }
   }
 
-  const provider = activeRuntime.providerId
+  const baseProvider = activeRuntime.providerId
+  const provider =
+    activeProfile && !activeRuntime.profileId
+      ? profileProviderId(baseRuntimeId, activeProfile.id)
+      : baseProvider
   const matched =
-    currentModelSelection?.provider === provider ? currentModelSelection : undefined
+    currentModelSelection?.provider === provider ||
+    currentModelSelection?.provider === baseProvider
+      ? currentModelSelection
+      : undefined
   const catalog = matched?.model
     ? undefined
     : await resolveCatalogModels

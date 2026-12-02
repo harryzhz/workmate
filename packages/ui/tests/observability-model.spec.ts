@@ -167,6 +167,15 @@ describe('observability-model pure helpers', () => {
         defaultModel: 'gpt-6.1-sol',
         supportsReasoningEffort: true,
         isDefault: false,
+        profiles: [
+          {
+            id: 'demo-proxy',
+            runtimeId: 'codex',
+            name: 'Demo Proxy',
+            source: 'user' as const,
+            providerId: 'codex--demo-proxy-cli',
+          },
+        ],
       },
     ]
     const models = [
@@ -181,10 +190,19 @@ describe('observability-model pure helpers', () => {
         provider: 'codex-cli',
         models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol' }],
       },
+      {
+        provider: 'codex--demo-proxy-cli',
+        models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol (Proxy)' }],
+      },
     ]
 
     expect(resolveObservabilityAgentLabel('agy', runtimes)).toBe('Antigravity')
     expect(resolveObservabilityAgentLabel('codex-cli', runtimes)).toBe('Codex')
+    expect(resolveObservabilityAgentLabel('codex--demo-proxy-cli', runtimes)).toBe('Codex (Demo Proxy)')
+    expect(resolveModelDisplayName('codex', 'gpt-6.1-sol', runtimes, models, 'demo-proxy')).toBe(
+      'GPT-6.1-Sol (Proxy)',
+    )
+    expect(resolveModelDisplayName('claude-code', 'gemini-4-neon', runtimes, [])).toBe('Gemini 4 Neon')
     expect(resolveObservabilityAgentLabel('standard', runtimes)).toBe('标准模式')
     expect(resolveObservabilityAgentLabel(TRIAGE_AGENT_KEY, runtimes)).toBe('智能分流')
     expect(resolveObservabilityAgentLabel(UNATTRIBUTED_AGENT_KEY, runtimes)).toBe('其他运行时')

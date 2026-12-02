@@ -11,6 +11,7 @@ import { ExternalCatalogLlmAdapter } from './catalog-adapter.js'
 import { resolveDefaultInstanceScopeKey } from './runtime/acp-pool.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import { createExternalRuntimeRegistry } from './runtime/registry.js'
+import { externalLaunchProjectionDefinition } from './runtime/session-runtime-state.js'
 import type {
   ExternalAgentsConfig,
   ExternalRuntimeOverride,
@@ -91,7 +92,6 @@ export const Config: z<Partial<ExternalAgentsConfig>, ExternalAgentsConfig> = z.
 }) as z<Partial<ExternalAgentsConfig>, ExternalAgentsConfig>
 
 interface MountedProfilePreset {
-  disposeLlm?: () => void
   unregisterPreset?: () => Promise<void>
 }
 
@@ -154,6 +154,28 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
   )
   const captured = await mountWrappedAgentLoop(ctx, config.maxParallelToolCalls)
 
+  // Expose bound external launch profiles (`plugin:external-agent/launch`) via a lightweight
+  // DSH session projection so the web composer scopes models to the session's active profile.
+  if (typeof ctx.sessionProjections?.register === 'function') {
+    try {
+      const launchProjectionHandle = await ctx.sessionProjections.register(
+        externalLaunchProjectionDefinition as never,
+      )
+      ctx.effect(
+        () => () => {
+          void launchProjectionHandle.dispose().catch(() => {})
+        },
+        'workmate-runtimes.external-launch-projection',
+      )
+    } catch (err) {
+      ctx.logger.warn(
+        `[workmate-runtimes] externalLaunch session projection registration skipped: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      )
+    }
+  }
+
   for (const runtime of registry.definitions()) {
     const catalog = new ExternalCatalogLlmAdapter({
       displayName: runtime.displayName,
@@ -169,20 +191,36 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
     )
   }
 
+  const mountedProfileCatalogs = new Map<string, () => void>()
   const mountedProfilePresets = new Map<string, MountedProfilePreset>()
   let liveAgentPresets = ctx.get('agentPresets' as never) as DynamicAgentPresetsService | undefined
   let disposed = false
   let orderCounter = 0
 
+  const unmountOneProfileCatalog = (providerId: string): void => {
+    const disposeLlm = mountedProfileCatalogs.get(providerId)
+    if (!disposeLlm) return
+    mountedProfileCatalogs.delete(providerId)
+    try {
+      disposeLlm()
+    } catch {
+      // Ignore adapter cleanup errors during unload.
+    }
+  }
+
+  const syncOneProfileCatalog = (
+    providerId: string,
+    catalog?: ExternalCatalogLlmAdapter,
+  ): void => {
+    unmountOneProfileCatalog(providerId)
+    if (disposed || !catalog) return
+    mountedProfileCatalogs.set(providerId, ctx.llm.registerAdapter([providerId], catalog))
+  }
+
   const unmountOneProfilePreset = async (presetId: string): Promise<void> => {
     const existing = mountedProfilePresets.get(presetId)
     if (!existing) return
     mountedProfilePresets.delete(presetId)
-    try {
-      existing.disposeLlm?.()
-    } catch {
-      // Ignore adapter cleanup errors during unload.
-    }
     if (existing.unregisterPreset) {
       await existing.unregisterPreset().catch(() => {})
     }
@@ -191,16 +229,12 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
   const syncOneProfilePreset = async (
     derived: ExternalRuntimeDefinition | undefined,
     presetId: string,
-    providerId: string,
-    catalog?: ExternalCatalogLlmAdapter,
+    _providerId: string,
   ): Promise<void> => {
     await unmountOneProfilePreset(presetId)
     if (disposed || !derived) return
 
     const handle: MountedProfilePreset = {}
-    if (catalog) {
-      handle.disposeLlm = ctx.llm.registerAdapter([providerId], catalog)
-    }
     const presetSvc =
       liveAgentPresets ??
       (ctx.get('agentPresets' as never) as DynamicAgentPresetsService | undefined)
@@ -225,6 +259,7 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
   }
 
   registry.attachPresetSyncHandler({
+    syncProfileCatalog: syncOneProfileCatalog,
     syncProfilePreset: syncOneProfilePreset,
   })
 
@@ -232,9 +267,13 @@ export async function apply(ctx: Context, config: ExternalAgentsConfig): Promise
     () => async () => {
       disposed = true
       registry.attachPresetSyncHandler(undefined)
-      const ids = [...mountedProfilePresets.keys()]
-      for (const id of ids) {
+      const presetIds = [...mountedProfilePresets.keys()]
+      for (const id of presetIds) {
         await unmountOneProfilePreset(id)
+      }
+      const catalogIds = [...mountedProfileCatalogs.keys()]
+      for (const providerId of catalogIds) {
+        unmountOneProfileCatalog(providerId)
       }
     },
     'workmate-runtimes.dynamic-profile-presets',
@@ -289,7 +328,16 @@ export {
   stashAcpPoolForHotReload,
   stashExternalAgentForHotReload,
 } from './runtime-handoff.js'
-export { ExternalCatalogLlmAdapter, type CatalogModelEntry } from './catalog-adapter.js'
+export {
+  ExternalCatalogLlmAdapter,
+  formatCatalogModelName,
+  normalizeCatalogModels,
+  type CatalogModelEntry,
+} from './catalog-adapter.js'
+export {
+  EXTERNAL_LAUNCH_PROJECTION_KEY,
+  externalLaunchProjectionDefinition,
+} from './runtime/session-runtime-state.js'
 export { ExternalAgentInbox } from './inbox.js'
 export { ExternalStepRecorder } from './step-recorder.js'
 export {

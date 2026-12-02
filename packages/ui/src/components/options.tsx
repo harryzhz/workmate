@@ -3,7 +3,36 @@ import { REACTION_EMOJIS, REACTION_NONE, REASONING_EFFORTS } from '../presets.js
 import type { CatalogModelItem, ModelGroup, RuntimeOption } from '../types.js'
 import type { SelectOption } from './fields.js'
 
-const UPPERCASE_MODEL_TOKENS = new Set(['gpt', 'oss', 'o1', 'o3', 'o4', 'ai', 'vl'])
+const MODEL_BRAND_TOKENS: Readonly<Record<string, string>> = {
+  gpt: 'GPT',
+  glm: 'GLM',
+  deepseek: 'DeepSeek',
+  doubao: 'Doubao',
+  gemini: 'Gemini',
+  claude: 'Claude',
+  kimi: 'Kimi',
+  qwen: 'Qwen',
+  minimax: 'MiniMax',
+  o1: 'O1',
+  o3: 'O3',
+  o4: 'O4',
+  ai: 'AI',
+  vl: 'VL',
+  oss: 'OSS',
+}
+const SPACE_JOINED_MODEL_FAMILIES = new Set(['gemini', 'claude'])
+const HYPHEN_JOINED_MODEL_FAMILIES = new Set([
+  'gpt',
+  'glm',
+  'deepseek',
+  'doubao',
+  'kimi',
+  'qwen',
+  'minimax',
+  'o1',
+  'o3',
+  'o4',
+])
 const DEFAULT_EFFORT_VALUES: readonly string[] = ['low', 'medium', 'high', 'xhigh']
 
 export function effortDisplayLabel(effort: string): string {
@@ -22,19 +51,60 @@ export function leafDirectoryLabel(rawPath: string): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed
 }
 
-function formatModelSlugFallback(rawModelId: string): string {
-  const trimmed = rawModelId.trim()
+function formatModelSlugToken(part: string): string {
+  const lower = part.toLowerCase()
+  const mapped = MODEL_BRAND_TOKENS[lower]
+  if (mapped) return mapped
+  if (/^[a-z]\d+(?:\.\d+)?$/i.test(part)) {
+    return part.charAt(0).toUpperCase() + part.slice(1)
+  }
+  if (/^\d+(?:\.\d+)?$/.test(part)) {
+    return part
+  }
+  return part.charAt(0).toUpperCase() + part.slice(1)
+}
+
+function formatKnownModelSlug(slug: string): string {
+  const trimmed = slug.trim()
   if (!trimmed || /[A-Z\s()]/.test(trimmed)) return trimmed
-  if (trimmed.startsWith('gpt-')) {
-    return trimmed
-      .split('-')
-      .map((part) => {
-        const lower = part.toLowerCase()
-        if (UPPERCASE_MODEL_TOKENS.has(lower)) return lower.toUpperCase()
-        if (/^\d+(\.\d+)?[a-z]?$/i.test(part)) return part.toUpperCase()
-        return part.charAt(0).toUpperCase() + part.slice(1)
-      })
-      .join('-')
+  const parts = trimmed.split('-').filter(Boolean)
+  if (parts.length < 2) return trimmed
+  const family = parts[0]!.toLowerCase()
+  if (SPACE_JOINED_MODEL_FAMILIES.has(family)) {
+    const out: string[] = []
+    for (let i = 0; i < parts.length; i += 1) {
+      if (
+        family === 'claude' &&
+        i + 1 < parts.length &&
+        /^\d{1,2}$/.test(parts[i]!) &&
+        /^\d{1,2}$/.test(parts[i + 1]!)
+      ) {
+        out.push(`${parts[i]}.${parts[i + 1]}`)
+        i += 1
+        continue
+      }
+      out.push(formatModelSlugToken(parts[i]!))
+    }
+    return out.join(' ')
+  }
+  if (HYPHEN_JOINED_MODEL_FAMILIES.has(family)) {
+    return parts.map(formatModelSlugToken).join('-')
+  }
+  return trimmed
+}
+
+export function formatModelSlugFallback(rawModelId: string): string {
+  const trimmed = rawModelId.trim()
+  if (!trimmed) return trimmed
+  if (!/[A-Z\s()]/.test(trimmed)) {
+    return formatKnownModelSlug(trimmed)
+  }
+  const aliasMatch = /^([a-z0-9][a-z0-9._-]*)\s+\((opus|sonnet|haiku|fable)\)$/.exec(trimmed)
+  if (aliasMatch) {
+    const formatted = formatKnownModelSlug(aliasMatch[1]!)
+    if (formatted !== aliasMatch[1]) {
+      return `${formatted} (${aliasMatch[2]})`
+    }
   }
   return trimmed
 }
@@ -137,20 +207,30 @@ export function resolveModelDisplayName(
   explicitModel: string | undefined,
   runtimes: readonly RuntimeOption[],
   models: readonly ModelGroup[],
+  runtimeProfileId?: string,
 ): string {
   const runtime = runtimes.find((r) => r.id === agentPreset)
+  const cleanProfile = runtimeProfileId?.trim() ?? ''
+  const profileProviderId = cleanProfile
+    ? runtime?.profiles?.find((p) => p.id === cleanProfile)?.providerId
+    : undefined
   const normalized = normalizeModelAndEffort(runtime, models, explicitModel, undefined)
   const modelId = normalized.model || effectiveDefaultModel(runtime, models)
   if (!modelId) return ''
 
+  if (profileProviderId) {
+    const profileGroup = models.find((g) => g.provider === profileProviderId)
+    const exact = profileGroup?.models.find((m) => m.id === modelId)
+    if (exact?.name) return formatModelSlugFallback(exact.name)
+  }
   if (runtime?.providerId) {
     const providerGroup = models.find((g) => g.provider === runtime.providerId)
     const exact = providerGroup?.models.find((m) => m.id === modelId)
-    if (exact?.name) return exact.name
+    if (exact?.name) return formatModelSlugFallback(exact.name)
   }
   for (const group of models) {
     const found = group.models.find((m) => m.id === modelId)
-    if (found?.name) return found.name
+    if (found?.name) return formatModelSlugFallback(found.name)
   }
   return formatModelSlugFallback(modelId)
 }
@@ -169,7 +249,13 @@ export function formatRuntimeSummary(
     ? { model: model?.trim() ?? '', reasoningEffort: reasoningEffort?.trim() ?? '' }
     : normalizeModelAndEffort(runtime, models, model, reasoningEffort)
   const runtimeLabel = resolveRuntimeDisplayName(agentPreset, runtimes, runtimeProfileId)
-  const modelLabel = resolveModelDisplayName(agentPreset, normalized.model, runtimes, models)
+  const modelLabel = resolveModelDisplayName(
+    agentPreset,
+    normalized.model,
+    runtimes,
+    models,
+    runtimeProfileId,
+  )
   const effortLabel = effortDisplayLabel(normalized.reasoningEffort)
   return [runtimeLabel, modelLabel, effortLabel].filter(Boolean).join(' · ')
 }
@@ -181,7 +267,7 @@ export function modelOptions(
   current: string,
 ): SelectOption<string>[] {
   const catalog = catalogModelsForRuntime(runtime, models)
-  const options = catalog.map((m) => ({ value: m.id, label: m.name || m.id }))
+  const options = catalog.map((m) => ({ value: m.id, label: formatModelSlugFallback(m.name || m.id) }))
   if (current && !options.some((o) => o.value === current)) {
     options.unshift({ value: current, label: formatModelSlugFallback(current) })
   }

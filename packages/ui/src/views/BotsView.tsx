@@ -32,7 +32,13 @@ export function BotsView({
       {bots.map((bot) => {
         const connected = Boolean(bot.status?.connected)
         const runtime = resolveRuntimeDisplayName(bot.agentPreset, runtimes, bot.runtimeProfileId)
-        const modelLabel = resolveModelDisplayName(bot.agentPreset, bot.model, runtimes, models)
+        const modelLabel = resolveModelDisplayName(
+          bot.agentPreset,
+          bot.model,
+          runtimes,
+          models,
+          bot.runtimeProfileId,
+        )
         const avatarUrl = bot.avatarUrl || bot.status?.avatarUrl
         const dreamEnabled = Boolean(bot.experimental?.dreaming?.enabled)
         const proactiveEnabled = Boolean(

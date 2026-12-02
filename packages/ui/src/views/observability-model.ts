@@ -107,6 +107,12 @@ export function resolveObservabilityAgentLabel(
   if (BUILTIN_AGENT_LABELS[clean]) return BUILTIN_AGENT_LABELS[clean]!
   const match = runtimes.find((r) => r.id === clean || r.providerId === clean)
   if (match?.name) return match.name
+  for (const runtime of runtimes) {
+    const profile = runtime.profiles?.find(
+      (p) => p.providerId === clean || p.presetId === clean,
+    )
+    if (profile) return `${runtime.name} (${profile.name})`
+  }
   return clean
 }
 

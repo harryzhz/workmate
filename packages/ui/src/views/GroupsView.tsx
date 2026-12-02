@@ -209,7 +209,13 @@ export function GroupsView({
             ? resolveRuntimeDisplayName(effectivePreset, runtimes, effectiveProfileId)
             : ''
           const modelLabel = effectivePreset
-            ? resolveModelDisplayName(effectivePreset, effectiveModel, runtimes, models)
+            ? resolveModelDisplayName(
+                effectivePreset,
+                effectiveModel,
+                runtimes,
+                models,
+                effectiveProfileId,
+              )
             : ''
           const reply =
             !g.configured || cfg.replyMode === 'inherit' ? null : choiceLabel(REPLY_MODES, cfg.replyMode)
