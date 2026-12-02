@@ -766,7 +766,7 @@ export class LarkBridgeStore {
     const botNameById = new Map(bots.map((b) => [b.id, b.name]))
     const groups = this.configRepo.listGroups()
     const peerNameByOpenId = new Map<string, string>()
-    let enabledGroupCount = 0
+    const enabledChatIds = new Set<string>()
     for (const g of groups) {
       for (const peer of g.collab?.peers ?? []) {
         const oid = peer.openId.trim()
@@ -778,8 +778,9 @@ export class LarkBridgeStore {
       if (!g.collab?.enabled) continue
       if (options.botId?.trim() && g.botId !== options.botId.trim()) continue
       if (options.chatId?.trim() && g.chatId !== options.chatId.trim()) continue
-      enabledGroupCount += 1
+      enabledChatIds.add(g.chatId)
     }
+    const enabledGroupCount = enabledChatIds.size
 
     const recent = summary.recent.map((ev) => {
       const fromBotName = botNameById.get(ev.fromBotId)

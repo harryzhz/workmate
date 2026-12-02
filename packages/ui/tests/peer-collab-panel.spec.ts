@@ -4,6 +4,7 @@ import {
   filterPeerCollabEvents,
   formatPeerCollabRouteLabel,
   formatPeerCollabSubhead,
+  resolvePeerCollabStatusMeta,
 } from '../src/views/PeerCollabPanel.js'
 import { resolveTableLabel, resolveTriggerLabel } from '../src/views/observability-model.js'
 
@@ -92,6 +93,7 @@ describe('PeerCollabPanel helpers & observability labels', () => {
         feishu: 0,
         ok: 0,
         silenced: 0,
+        timeout: 0,
         error: 0,
         cancelled: 0,
         avgAskDurationMs: null,
@@ -113,17 +115,29 @@ describe('PeerCollabPanel helpers & observability labels', () => {
         feishu: 2,
         ok: 2,
         silenced: 1,
+        timeout: 1,
         cancelled: 1,
         error: 1,
         avgAskDurationMs: 1_850,
       },
       recent: SAMPLE_EVENTS,
     }
-    expect(formatPeerCollabSubhead(activePayload)).toBe('4 EVENTS · LOCAL 50% · ASK AVG 1.85s · 1 ERR')
+    expect(formatPeerCollabSubhead(activePayload)).toBe(
+      '4 EVENTS · LOCAL 50% · ASK AVG 1.85s · 1 TIMEOUT · 1 ERR',
+    )
 
     expect(formatPeerCollabRouteLabel(SAMPLE_EVENTS[0]!)).toBe('Alpha → Beta')
     expect(formatPeerCollabRouteLabel(SAMPLE_EVENTS[2]!)).toBe('Alpha → RemoteLead')
     expect(formatPeerCollabRouteLabel(SAMPLE_EVENTS[3]!)).toBe('Alpha')
+  })
+
+  it('resolves timeout and unknown statuses safely without throwing', () => {
+    expect(resolvePeerCollabStatusMeta('timeout')).toEqual({ label: '超时', tone: 'warning' })
+    expect(resolvePeerCollabStatusMeta('ok')).toEqual({ label: '完成', tone: 'success' })
+    expect(resolvePeerCollabStatusMeta('future_status')).toEqual({
+      label: 'future_status',
+      tone: 'neutral',
+    })
   })
 
   it('registers peer-collab trigger and table labels in observability-model', () => {

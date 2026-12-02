@@ -36,8 +36,20 @@ export const PEER_COLLAB_STATUS_META: Readonly<
 > = {
   ok: { label: '完成', tone: 'success' },
   silenced: { label: '已静默', tone: 'neutral' },
+  timeout: { label: '超时', tone: 'warning' },
   cancelled: { label: '已取消', tone: 'warning' },
   error: { label: '异常', tone: 'danger' },
+}
+
+export function resolvePeerCollabStatusMeta(
+  status: string,
+): { readonly label: string; readonly tone: 'neutral' | 'success' | 'warning' | 'danger' } {
+  return (
+    PEER_COLLAB_STATUS_META[status as PeerCollabEventStatus] ?? {
+      label: status || '未知',
+      tone: 'neutral',
+    }
+  )
 }
 
 export function filterPeerCollabEvents(
@@ -59,6 +71,9 @@ export function formatPeerCollabSubhead(payload: PeerCollabObservabilityPayload)
   const parts = [`${formatCompactNumber(totals.total)} EVENTS`, `LOCAL ${localPct}%`]
   if (totals.avgAskDurationMs !== null) {
     parts.push(`ASK AVG ${formatLatencyMs(totals.avgAskDurationMs)}`)
+  }
+  if ((totals.timeout ?? 0) > 0) {
+    parts.push(`${totals.timeout} TIMEOUT`)
   }
   if (totals.error > 0) {
     parts.push(`${totals.error} ERR`)
@@ -216,7 +231,7 @@ export function PeerCollabPanel({
                   </thead>
                   <tbody>
                     {visibleRows.map((ev) => {
-                      const statusMeta = PEER_COLLAB_STATUS_META[ev.status]
+                      const statusMeta = resolvePeerCollabStatusMeta(ev.status)
                       const routeText = formatPeerCollabRouteLabel(ev)
                       const hopOrDur =
                         ev.durationMs !== undefined

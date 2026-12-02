@@ -38,6 +38,7 @@ export interface PeerCollabSummaryTotals {
   readonly feishu: number
   readonly ok: number
   readonly silenced: number
+  readonly timeout: number
   readonly error: number
   readonly cancelled: number
   readonly avgAskDurationMs: number | null
@@ -249,6 +250,7 @@ export class PeerCollabRepo {
     let feishu = 0
     let ok = 0
     let silenced = 0
+    let timeout = 0
     let error = 0
     let cancelled = 0
     let askDurSum = 0
@@ -268,6 +270,7 @@ export class PeerCollabRepo {
 
       if (row.status === 'ok') ok += cnt
       else if (row.status === 'silenced') silenced += cnt
+      else if (row.status === 'timeout') timeout += cnt
       else if (row.status === 'error') error += cnt
       else if (row.status === 'cancelled') cancelled += cnt
 
@@ -298,6 +301,7 @@ export class PeerCollabRepo {
         feishu,
         ok,
         silenced,
+        timeout,
         error,
         cancelled,
         avgAskDurationMs: askDurCnt > 0 ? Math.round(askDurSum / askDurCnt) : null,
