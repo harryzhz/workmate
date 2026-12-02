@@ -13,6 +13,7 @@ import {
   type InboundLarkMessage,
   type LarkBotConfig,
   type LarkBotTransport,
+  type LarkChatMember,
   type LarkGroupConfig,
   type PeerArtifactRef,
 } from '@workmate/channel-lark'
@@ -119,6 +120,83 @@ function summarizeBotRole(bot: LarkBotConfig): string {
   const desc = bot.description.trim().replace(/\s+/g, ' ')
   if (desc) return desc.slice(0, 80)
   return ''
+}
+
+function findMatchingPeerEntry(
+  peers: readonly CollabPeerEntry[],
+  query: {
+    readonly openId?: string
+    readonly localBotId?: string
+    readonly larkAppId?: string
+  },
+): CollabPeerEntry | undefined {
+  const cleanOpenId = query.openId?.trim() || ''
+  if (cleanOpenId) {
+    const byOpenId = peers.find((p) => p.openId.trim() === cleanOpenId)
+    if (byOpenId) return byOpenId
+  }
+  const cleanLocalBotId = query.localBotId?.trim() || ''
+  if (cleanLocalBotId) {
+    const byLocalBot = peers.find((p) => p.localBotId?.trim() === cleanLocalBotId)
+    if (byLocalBot) return byLocalBot
+  }
+  const cleanAppId = query.larkAppId?.trim() || ''
+  if (cleanAppId) {
+    const byAppId = peers.find((p) => p.larkAppId?.trim() === cleanAppId)
+    if (byAppId) return byAppId
+  }
+  return undefined
+}
+
+function resolvePeerOpenIdInTargetApp(
+  participant: {
+    readonly sourceOpenId: string
+    readonly name: string
+    readonly localBotId?: string
+    readonly larkAppId?: string
+  },
+  targetBotMembers: readonly LarkChatMember[],
+  existingTargetPeers: readonly CollabPeerEntry[],
+): string {
+  const cleanAppId = participant.larkAppId?.trim() || ''
+  if (cleanAppId) {
+    const byApp = targetBotMembers.find(
+      (m) => m.larkAppId?.trim() === cleanAppId && m.openId.trim(),
+    )
+    if (byApp) return byApp.openId.trim()
+  }
+
+  const cleanName = participant.name.trim()
+  if (cleanName) {
+    const sameNameMembers = targetBotMembers.filter(
+      (m) =>
+        m.name.trim() === cleanName &&
+        m.openId.trim() &&
+        (!cleanAppId || !m.larkAppId?.trim()),
+    )
+    if (sameNameMembers.length === 1) {
+      return sameNameMembers[0]!.openId.trim()
+    }
+  }
+
+  const cleanSourceOpenId = participant.sourceOpenId.trim()
+  if (cleanSourceOpenId) {
+    const byOpenId = targetBotMembers.find((m) => m.openId.trim() === cleanSourceOpenId)
+    if (byOpenId) return byOpenId.openId.trim()
+  }
+
+  // Prefer target bot's existing app-scoped openId by stable cross-app identity
+  // (localBotId / larkAppId) before falling back to sourceOpenId.
+  const existing = findMatchingPeerEntry(existingTargetPeers, {
+    ...(participant.localBotId ? { localBotId: participant.localBotId } : {}),
+    ...(cleanAppId ? { larkAppId: cleanAppId } : {}),
+    ...(cleanSourceOpenId ? { openId: cleanSourceOpenId } : {}),
+  })
+  if (existing?.openId.trim()) {
+    return existing.openId.trim()
+  }
+
+  return cleanSourceOpenId
 }
 
 function normalizeFiles(
@@ -678,102 +756,208 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     const selfOpenId = selfStatus?.botOpenId?.trim() || ''
     const selfAppId = selfBot.larkAppId.trim()
     const existingGroup = this.host.store.getGroup(botId, chatId)
-    const existingPeersByOpenId = new Map(
-      (existingGroup?.collab?.peers ?? []).map((p) => [p.openId.trim(), p]),
-    )
+    const existingPeers = existingGroup?.collab?.peers ?? []
 
     const members = await this.host.connections
       .listGroupMembers(botId, chatId, { includeAvatars: true })
       .catch(() => [])
 
+    const discovered = this.host.store.configRepo.getDiscoveredChats()
+    const localBotsInChat = bots.filter(
+      (otherBot) =>
+        otherBot.id !== botId &&
+        (Boolean(this.host.store.getGroup(otherBot.id, chatId)) ||
+          discovered.has(`${otherBot.id}:${chatId}`)),
+    )
+    const localBotNameCounts = new Map<string, number>()
+    for (const otherBot of localBotsInChat) {
+      const otherStatus = statuses.find((s) => s.botId === otherBot.id)
+      const names = new Set(
+        [otherBot.name.trim(), otherStatus?.name?.trim() || ''].filter(Boolean),
+      )
+      for (const n of names) {
+        localBotNameCounts.set(n, (localBotNameCounts.get(n) ?? 0) + 1)
+      }
+    }
+
     const candidates = new Map<string, GroupCollabCandidate>()
 
-    const upsertCandidate = (raw: {
-      readonly openId: string
-      readonly name: string
-      readonly larkAppId?: string
-      readonly avatarUrl?: string
-      readonly roleSummary?: string
-    }) => {
+    // Feishu bot open_ids are strictly app-scoped: the same local bot has a different
+    // open_id in `botId`'s member list vs its own `botStatus.botOpenId`. Deduplicate by
+    // canonical bot identity (openId -> localBotId -> larkAppId) while always keeping
+    // the current bot's app-scoped openId from `listGroupMembers` as primary.
+    const findExistingCandidateKey = (
+      query: {
+        readonly openId: string
+        readonly localBotId?: string
+        readonly larkAppId?: string
+        readonly matchNames?: readonly string[]
+      },
+      source: 'member' | 'existing_peer' | 'local_fallback',
+    ): string | undefined => {
+      if (candidates.has(query.openId)) return query.openId
+      if (query.localBotId) {
+        for (const [key, cand] of candidates) {
+          if (cand.localBotId === query.localBotId) return key
+        }
+      }
+      if (query.larkAppId) {
+        for (const [key, cand] of candidates) {
+          if (cand.larkAppId === query.larkAppId) return key
+        }
+      }
+      // When `/members/list` fails and falls back to `/members/bots`, Feishu omits `app_id`;
+      // safely match an unidentified bot candidate only on a strict 1-to-1 unique name match.
+      if (source === 'local_fallback' && query.matchNames && query.matchNames.length > 0) {
+        for (const name of query.matchNames) {
+          if (localBotNameCounts.get(name) !== 1) continue
+          const unidentifiedMatches = [...candidates.entries()].filter(
+            ([, cand]) => !cand.localBotId && !cand.larkAppId && cand.name.trim() === name,
+          )
+          if (unidentifiedMatches.length === 1) {
+            return unidentifiedMatches[0]![0]
+          }
+        }
+      }
+      return undefined
+    }
+
+    const upsertCandidate = (
+      raw: {
+        readonly openId: string
+        readonly name: string
+        readonly larkAppId?: string
+        readonly localBotId?: string
+        readonly avatarUrl?: string
+        readonly roleSummary?: string
+        readonly matchNames?: readonly string[]
+      },
+      source: 'member' | 'existing_peer' | 'local_fallback',
+    ) => {
       const openId = raw.openId.trim()
       if (!openId) return
       if (selfOpenId && openId === selfOpenId) return
       if (raw.larkAppId && selfAppId && raw.larkAppId.trim() === selfAppId) return
+      if (raw.localBotId && raw.localBotId.trim() === botId) return
 
       const local = findLocalBotByPeer(
-        { openId, ...(raw.larkAppId ? { larkAppId: raw.larkAppId } : {}) },
+        {
+          ...(raw.localBotId ? { localBotId: raw.localBotId } : {}),
+          openId,
+          ...(raw.larkAppId ? { larkAppId: raw.larkAppId } : {}),
+        },
         statuses,
         bots,
       )
       if (local?.bot.id === botId) return
 
-      const prev = candidates.get(openId)
-      const existingPeer = existingPeersByOpenId.get(openId)
-      const resolvedAppId = raw.larkAppId?.trim() || local?.bot.larkAppId || prev?.larkAppId
+      const resolvedLocalBotId = local?.bot.id || raw.localBotId?.trim() || undefined
+      const initialAppId = raw.larkAppId?.trim() || local?.bot.larkAppId || undefined
+      const matchedKey = findExistingCandidateKey(
+        {
+          openId,
+          ...(resolvedLocalBotId ? { localBotId: resolvedLocalBotId } : {}),
+          ...(initialAppId ? { larkAppId: initialAppId } : {}),
+          ...(raw.matchNames ? { matchNames: raw.matchNames } : {}),
+        },
+        source,
+      )
+      const canonicalOpenId = matchedKey ?? openId
+      const prev = matchedKey ? candidates.get(matchedKey) : undefined
+      const finalLocalBotId = local?.bot.id || prev?.localBotId || raw.localBotId?.trim() || undefined
+      const resolvedAppId = initialAppId || prev?.larkAppId
+      const existingPeer = findMatchingPeerEntry(existingPeers, {
+        openId: canonicalOpenId,
+        ...(finalLocalBotId ? { localBotId: finalLocalBotId } : {}),
+        ...(resolvedAppId ? { larkAppId: resolvedAppId } : {}),
+      })
       const resolvedAvatar =
+        prev?.avatarUrl ||
         raw.avatarUrl?.trim() ||
         local?.status?.avatarUrl ||
-        local?.bot.avatarUrl?.trim() ||
-        prev?.avatarUrl
+        local?.bot.avatarUrl?.trim()
       const defaultRoleSummary =
         existingPeer?.roleSummary?.trim() ||
+        (source === 'existing_peer' ? raw.roleSummary?.trim() : '') ||
+        prev?.defaultRoleSummary ||
         raw.roleSummary?.trim() ||
         (local ? summarizeBotRole(local.bot) : '') ||
-        prev?.defaultRoleSummary ||
         ''
+      const prevHasReadableName = Boolean(prev?.name && prev.name !== prev.openId)
+      const resolvedName =
+        source === 'member'
+          ? raw.name.trim() || local?.bot.name || prev?.name || canonicalOpenId
+          : (prevHasReadableName ? prev!.name : '') ||
+            raw.name.trim() ||
+            local?.bot.name ||
+            canonicalOpenId
+      const isLocal = Boolean(local || prev?.isLocal)
+      const connected = local ? Boolean(local.status?.connected) : prev?.connected
 
-      candidates.set(openId, {
-        openId,
-        name: raw.name.trim() || local?.bot.name || prev?.name || openId,
+      candidates.set(canonicalOpenId, {
+        openId: canonicalOpenId,
+        name: resolvedName,
         ...(resolvedAppId ? { larkAppId: resolvedAppId } : {}),
         ...(resolvedAvatar ? { avatarUrl: resolvedAvatar } : {}),
-        isLocal: Boolean(local),
-        ...(local ? { localBotId: local.bot.id } : {}),
-        ...(local ? { connected: Boolean(local.status?.connected) } : {}),
+        isLocal,
+        ...(finalLocalBotId ? { localBotId: finalLocalBotId } : {}),
+        ...(isLocal && connected !== undefined ? { connected } : {}),
         ...(defaultRoleSummary ? { defaultRoleSummary } : {}),
       })
     }
 
     for (const member of members) {
       if (member.memberType !== 'bot') continue
-      upsertCandidate({
-        openId: member.openId,
-        name: member.name,
-        ...(member.larkAppId ? { larkAppId: member.larkAppId } : {}),
-        ...(member.avatarUrl ? { avatarUrl: member.avatarUrl } : {}),
-      })
+      upsertCandidate(
+        {
+          openId: member.openId,
+          name: member.name,
+          ...(member.larkAppId ? { larkAppId: member.larkAppId } : {}),
+          ...(member.avatarUrl ? { avatarUrl: member.avatarUrl } : {}),
+        },
+        'member',
+      )
     }
 
     // Preserve already-saved peers even if transient member discovery omitted them.
-    for (const peer of existingGroup?.collab?.peers ?? []) {
-      upsertCandidate({
-        openId: peer.openId,
-        name: peer.name,
-        ...(peer.larkAppId ? { larkAppId: peer.larkAppId } : {}),
-        ...(peer.roleSummary ? { roleSummary: peer.roleSummary } : {}),
-      })
+    for (const peer of existingPeers) {
+      upsertCandidate(
+        {
+          openId: peer.openId,
+          name: peer.name,
+          ...(peer.larkAppId ? { larkAppId: peer.larkAppId } : {}),
+          ...(peer.localBotId ? { localBotId: peer.localBotId } : {}),
+          ...(peer.roleSummary ? { roleSummary: peer.roleSummary } : {}),
+        },
+        'existing_peer',
+      )
     }
 
-    // Include other local WorkMate bots known to be in the same chat when their openId is known.
-    const discovered = this.host.store.configRepo.getDiscoveredChats()
-    for (const otherBot of bots) {
-      if (otherBot.id === botId) continue
-      const inSameChat =
-        Boolean(this.host.store.getGroup(otherBot.id, chatId)) ||
-        discovered.has(`${otherBot.id}:${chatId}`)
-      if (!inSameChat) continue
+    // Include other local WorkMate bots known to be in the same chat as a fallback
+    // when member discovery failed or omitted them (never duplicating matched bots).
+    for (const otherBot of localBotsInChat) {
       const otherStatus = statuses.find((s) => s.botId === otherBot.id)
       const otherOpenId = otherStatus?.botOpenId?.trim()
       if (!otherOpenId) continue
-      upsertCandidate({
-        openId: otherOpenId,
-        name: otherBot.name,
-        larkAppId: otherBot.larkAppId,
-        ...(otherStatus?.avatarUrl || otherBot.avatarUrl
-          ? { avatarUrl: otherStatus?.avatarUrl || otherBot.avatarUrl }
-          : {}),
-        roleSummary: summarizeBotRole(otherBot),
-      })
+      const matchNames = [
+        ...new Set(
+          [otherBot.name.trim(), otherStatus?.name?.trim() || ''].filter(Boolean),
+        ),
+      ]
+      upsertCandidate(
+        {
+          openId: otherOpenId,
+          name: otherBot.name,
+          larkAppId: otherBot.larkAppId,
+          localBotId: otherBot.id,
+          ...(otherStatus?.avatarUrl || otherBot.avatarUrl
+            ? { avatarUrl: otherStatus?.avatarUrl || otherBot.avatarUrl }
+            : {}),
+          roleSummary: summarizeBotRole(otherBot),
+          matchNames,
+        },
+        'local_fallback',
+      )
     }
 
     return [...candidates.values()].sort((a, b) => {
@@ -794,58 +978,196 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
     const bots = this.host.store.listBots()
 
     let sourceOpenId = statuses.find((s) => s.botId === sourceBotId)?.botOpenId?.trim() || ''
-    if (!sourceOpenId) {
+    if (!sourceOpenId && typeof this.host.connections.transportFor === 'function') {
       const profile = await withTimeout(
-        this.host.connections.transportFor(sourceBot).fetchBotProfile().catch(() => undefined),
+        this.host.connections
+          .transportFor(sourceBot)
+          ?.fetchBotProfile?.()
+          .catch(() => undefined) ?? Promise.resolve(undefined),
         PROFILE_FETCH_TIMEOUT_MS,
       )
       sourceOpenId = profile?.openId?.trim() || ''
     }
 
-    const participants = new Map<string, CollabPeerEntry>()
+    interface SyncParticipant {
+      readonly sourceOpenId: string
+      readonly isSourceBot: boolean
+      readonly entry: CollabPeerEntry
+      readonly localBotId?: string
+      readonly larkAppId?: string
+    }
+
+    const participants: SyncParticipant[] = []
+    const hasParticipant = (query: {
+      readonly openId?: string
+      readonly localBotId?: string
+      readonly larkAppId?: string
+    }): boolean =>
+      participants.some(
+        (p) =>
+          (query.openId && p.sourceOpenId === query.openId) ||
+          (query.localBotId && p.localBotId === query.localBotId) ||
+          (query.larkAppId && p.larkAppId === query.larkAppId),
+      )
+
     for (const peer of sourceCollab.peers) {
       const id = peer.openId.trim()
       if (!id) continue
-      participants.set(id, { ...peer, openId: id })
-    }
-    if (sourceOpenId && !participants.has(sourceOpenId)) {
-      participants.set(sourceOpenId, {
-        openId: sourceOpenId,
-        name: sourceBot.name,
-        larkAppId: sourceBot.larkAppId,
-        localBotId: sourceBot.id,
-        roleSummary: summarizeBotRole(sourceBot),
-        allowHandoff: true,
-        allowAsk: true,
+      const local = findLocalBotByPeer(peer, statuses, bots)
+      if (local?.bot.id === sourceBotId) continue
+      const localBotId = local?.bot.id || peer.localBotId?.trim() || undefined
+      const larkAppId = peer.larkAppId?.trim() || local?.bot.larkAppId || undefined
+      if (
+        hasParticipant({
+          openId: id,
+          ...(localBotId ? { localBotId } : {}),
+          ...(larkAppId ? { larkAppId } : {}),
+        })
+      ) {
+        continue
+      }
+      participants.push({
+        sourceOpenId: id,
+        isSourceBot: false,
+        entry: {
+          ...peer,
+          openId: id,
+          ...(larkAppId ? { larkAppId } : {}),
+          ...(localBotId ? { localBotId } : {}),
+        },
+        ...(localBotId ? { localBotId } : {}),
+        ...(larkAppId ? { larkAppId } : {}),
       })
     }
 
+    if (
+      !hasParticipant({
+        ...(sourceOpenId ? { openId: sourceOpenId } : {}),
+        localBotId: sourceBot.id,
+        larkAppId: sourceBot.larkAppId,
+      })
+    ) {
+      participants.push({
+        sourceOpenId,
+        isSourceBot: true,
+        entry: {
+          openId: sourceOpenId,
+          name: sourceBot.name,
+          larkAppId: sourceBot.larkAppId,
+          localBotId: sourceBot.id,
+          roleSummary: summarizeBotRole(sourceBot),
+          allowHandoff: true,
+          allowAsk: true,
+        },
+        localBotId: sourceBot.id,
+        larkAppId: sourceBot.larkAppId,
+      })
+    }
+
+    const rawCoordOpenId = sourceCollab.coordinatorOpenId?.trim() || ''
+    const coordParticipant = rawCoordOpenId
+      ? (sourceOpenId && rawCoordOpenId === sourceOpenId
+          ? participants.find((p) => p.isSourceBot)
+          : participants.find((p) => p.sourceOpenId === rawCoordOpenId))
+      : undefined
+
     const syncedBotIds: string[] = []
+    const seenTargetBotIds = new Set<string>()
     for (const peer of sourceCollab.peers) {
       const local = findLocalBotByPeer(peer, statuses, bots)
-      if (!local || local.bot.id === sourceBotId) continue
+      if (!local || local.bot.id === sourceBotId || seenTargetBotIds.has(local.bot.id)) continue
+      seenTargetBotIds.add(local.bot.id)
 
       const targetBot = local.bot
-      const targetOpenId = local.status?.botOpenId?.trim() || peer.openId.trim()
+      let targetOpenId = local.status?.botOpenId?.trim() || ''
+      if (!targetOpenId && typeof this.host.connections.transportFor === 'function') {
+        const profile = await withTimeout(
+          this.host.connections
+            .transportFor(targetBot)
+            ?.fetchBotProfile?.()
+            .catch(() => undefined) ?? Promise.resolve(undefined),
+          PROFILE_FETCH_TIMEOUT_MS,
+        )
+        targetOpenId = profile?.openId?.trim() || ''
+      }
+
       const existingTarget = this.host.store.getGroup(targetBot.id, chatId)
-      const existingRoleByOpenId = new Map(
-        (existingTarget?.collab?.peers ?? []).map((p) => [p.openId.trim(), p.roleSummary]),
-      )
+      const existingTargetPeers = existingTarget?.collab?.peers ?? []
+      const targetMembers =
+        typeof this.host.connections.listGroupMembers === 'function'
+          ? (await withTimeout(
+              this.host.connections
+                .listGroupMembers(targetBot.id, chatId, { includeAvatars: false })
+                .catch(() => []),
+              PROFILE_FETCH_TIMEOUT_MS,
+            )) ?? []
+          : []
+      const targetBotMembers = targetMembers.filter((m) => m.memberType === 'bot')
 
       const mirroredPeers: CollabPeerEntry[] = []
-      for (const entry of participants.values()) {
-        if (entry.openId === targetOpenId) continue
-        if (entry.larkAppId && entry.larkAppId === targetBot.larkAppId) continue
-        const preservedRole = existingRoleByOpenId.get(entry.openId)?.trim() || ''
-        mirroredPeers.push({
-          ...entry,
-          roleSummary: entry.roleSummary.trim() || preservedRole,
+      const resolvedOpenIdByParticipant = new Map<SyncParticipant, string>()
+      const seenMirroredOpenIds = new Set<string>()
+
+      for (const participant of participants) {
+        const isSelfTarget =
+          participant.localBotId === targetBot.id ||
+          (participant.larkAppId && participant.larkAppId === targetBot.larkAppId) ||
+          (targetOpenId && participant.sourceOpenId === targetOpenId)
+        if (isSelfTarget) continue
+
+        const resolvedOpenId = resolvePeerOpenIdInTargetApp(
+          {
+            sourceOpenId: participant.sourceOpenId,
+            name: participant.entry.name,
+            ...(participant.localBotId ? { localBotId: participant.localBotId } : {}),
+            ...(participant.larkAppId ? { larkAppId: participant.larkAppId } : {}),
+          },
+          targetBotMembers,
+          existingTargetPeers,
+        )
+        if (!resolvedOpenId || seenMirroredOpenIds.has(resolvedOpenId)) continue
+        seenMirroredOpenIds.add(resolvedOpenId)
+        resolvedOpenIdByParticipant.set(participant, resolvedOpenId)
+
+        const existingTargetPeer = findMatchingPeerEntry(existingTargetPeers, {
+          openId: resolvedOpenId,
+          ...(participant.localBotId ? { localBotId: participant.localBotId } : {}),
+          ...(participant.larkAppId ? { larkAppId: participant.larkAppId } : {}),
         })
+        const preservedRole = existingTargetPeer?.roleSummary?.trim() || ''
+        // Preserve target's custom role description for sourceBot (since sourceBot's
+        // own peer list does not edit its own roleSummary), while propagating edits
+        // for all other peers.
+        const roleSummary = participant.isSourceBot
+          ? preservedRole || participant.entry.roleSummary.trim()
+          : participant.entry.roleSummary.trim() || preservedRole
+
+        mirroredPeers.push({
+          ...participant.entry,
+          openId: resolvedOpenId,
+          roleSummary,
+        })
+      }
+
+      let mirroredCoordinatorOpenId = ''
+      if (rawCoordOpenId) {
+        if (
+          coordParticipant &&
+          (coordParticipant.localBotId === targetBot.id ||
+            (coordParticipant.larkAppId && coordParticipant.larkAppId === targetBot.larkAppId))
+        ) {
+          mirroredCoordinatorOpenId = targetOpenId || rawCoordOpenId
+        } else if (coordParticipant) {
+          mirroredCoordinatorOpenId =
+            resolvedOpenIdByParticipant.get(coordParticipant) || rawCoordOpenId
+        } else {
+          mirroredCoordinatorOpenId = rawCoordOpenId
+        }
       }
 
       const mirroredCollab: GroupCollabConfig = {
         enabled: sourceCollab.enabled,
-        coordinatorOpenId: sourceCollab.coordinatorOpenId || '',
+        coordinatorOpenId: mirroredCoordinatorOpenId,
         maxHops: sourceCollab.maxHops,
         multiMentionWaitSec: sourceCollab.multiMentionWaitSec,
         peers: mirroredPeers,

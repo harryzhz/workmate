@@ -651,6 +651,7 @@ export interface CollabPeerEntry {
   openId: string
   name: string
   larkAppId?: string
+  localBotId?: string
   roleSummary: string
   allowHandoff: boolean
   allowAsk: boolean

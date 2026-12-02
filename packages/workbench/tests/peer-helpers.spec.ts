@@ -43,6 +43,7 @@ describe('peer/helpers', () => {
     ] as unknown as LarkBotStatus[]
 
     expect(findLocalBotByPeer({ botId: 'bot-b' }, statuses, bots)?.bot.id).toBe('bot-b')
+    expect(findLocalBotByPeer({ localBotId: 'bot-a' }, statuses, bots)?.bot.id).toBe('bot-a')
     expect(findLocalBotByPeer({ openId: 'ou_alpha' }, statuses, bots)?.bot.id).toBe('bot-a')
     expect(findLocalBotByPeer({ larkAppId: 'cli_beta' }, statuses, bots)?.bot.id).toBe('bot-b')
     expect(findLocalBotByPeer({ openId: 'ou_missing' }, statuses, bots)).toBeUndefined()

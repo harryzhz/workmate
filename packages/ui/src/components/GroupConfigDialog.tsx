@@ -41,7 +41,11 @@ import type {
 import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
-import { GroupCollabSection } from './GroupCollabSection.js'
+import {
+  GroupCollabSection,
+  matchesCollabPeerCandidate,
+  reconcileGroupCollabWithCandidates,
+} from './GroupCollabSection.js'
 import {
   Avatar,
   ChipToggles,
@@ -284,14 +288,21 @@ export function GroupConfigDialog({
           await onProfilesChanged?.()
         }
       }
+      const finalDraft =
+        savedDraft.collab && collabCandidates.length > 0
+          ? {
+              ...savedDraft,
+              collab: reconcileGroupCollabWithCandidates(savedDraft.collab, collabCandidates),
+            }
+          : savedDraft
       const shouldSyncLocalPeers = Boolean(
         syncLocalPeers &&
-          savedDraft.collab?.enabled &&
-          savedDraft.collab.peers.some((p) =>
-            collabCandidates.some((c) => c.openId === p.openId && c.isLocal),
+          finalDraft.collab?.enabled &&
+          finalDraft.collab.peers.some((p) =>
+            collabCandidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal),
           ),
       )
-      await onSave(savedDraft, shouldSyncLocalPeers ? { syncLocalPeers: true } : undefined)
+      await onSave(finalDraft, shouldSyncLocalPeers ? { syncLocalPeers: true } : undefined)
       onClose()
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
