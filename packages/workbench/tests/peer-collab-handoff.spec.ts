@@ -240,6 +240,303 @@ describe('PeerCollabService — candidates, local sync, staging, Turn-End Dispat
     }
   })
 
+  it('deduplicates local bots across app-scoped Feishu openIds and preserves current-app openId & saved roleSummary', async () => {
+    const store = createTempStore()
+    try {
+      const botA = store.upsertBot(makeBot('bot-a', 'Alpha', 'cli_a'))
+      const botB = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+      const botC = store.upsertBot(makeBot('bot-c', 'Charlie', 'cli_c'))
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          coordinatorOpenId: 'ou_b_in_a',
+          maxHops: 6,
+          peers: [
+            {
+              openId: 'ou_b_in_a',
+              larkAppId: 'cli_b',
+              localBotId: 'bot-b',
+              name: 'Beta',
+              roleSummary: '负责需求拆解与架构规划',
+            },
+            {
+              // Simulate a previously polluted cross-app openId saved in config
+              openId: 'ou_c_self',
+              larkAppId: 'cli_c',
+              localBotId: 'bot-c',
+              name: 'Charlie',
+              roleSummary: '负责独立评审与端到端验证',
+            },
+          ],
+        },
+      })
+      store.upsertGroup({ botId: botB.id, chatId: 'oc_team', chatName: '研发协作群', enabled: true })
+      store.upsertGroup({ botId: botC.id, chatId: 'oc_team', chatName: '研发协作群', enabled: true })
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          {
+            botId: 'bot-a',
+            larkAppId: 'cli_a',
+            name: 'Alpha',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_a_self',
+            activeBindings: 0,
+          },
+          {
+            botId: 'bot-b',
+            larkAppId: 'cli_b',
+            name: 'Beta',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_b_self',
+            activeBindings: 0,
+          },
+          {
+            botId: 'bot-c',
+            larkAppId: 'cli_c',
+            name: 'Charlie',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_c_self',
+            activeBindings: 0,
+          },
+        ]),
+        listGroupMembers: vi.fn(async () => [
+          { openId: 'ou_human_in_a', name: 'Alex Chen', memberType: 'user' as const },
+          // Feishu returns app-scoped openIds under bot-a's app, different from bot-b/bot-c self openIds
+          { openId: 'ou_b_in_a', name: 'Beta', memberType: 'bot' as const, larkAppId: 'cli_b' },
+          { openId: 'ou_c_in_a', name: 'Charlie', memberType: 'bot' as const, larkAppId: 'cli_c' },
+        ]),
+        transportFor: vi.fn(),
+      }
+
+      const svc = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => ({}) as never,
+        getInbound: () => ({}) as never,
+      })
+
+      const candidates = await svc.listGroupCollabCandidates('bot-a', 'oc_team')
+      expect(candidates).toHaveLength(2)
+      expect(candidates[0]).toMatchObject({
+        openId: 'ou_b_in_a',
+        larkAppId: 'cli_b',
+        localBotId: 'bot-b',
+        isLocal: true,
+        connected: true,
+        defaultRoleSummary: '负责需求拆解与架构规划',
+      })
+      expect(candidates[1]).toMatchObject({
+        openId: 'ou_c_in_a',
+        larkAppId: 'cli_c',
+        localBotId: 'bot-c',
+        isLocal: true,
+        connected: true,
+        defaultRoleSummary: '负责独立评审与端到端验证',
+      })
+
+      // Also verify fallback deduplication when /members/bots omits larkAppId on a brand-new group
+      store.upsertGroup({ botId: botA.id, chatId: 'oc_fresh', chatName: '新群', enabled: true })
+      store.upsertGroup({ botId: botB.id, chatId: 'oc_fresh', chatName: '新群', enabled: true })
+      connections.listGroupMembers.mockResolvedValueOnce([
+        { openId: 'ou_b_in_a_fresh', name: 'Beta', memberType: 'bot' as const },
+      ])
+      const freshCandidates = await svc.listGroupCollabCandidates('bot-a', 'oc_fresh')
+      expect(freshCandidates).toHaveLength(1)
+      expect(freshCandidates[0]).toMatchObject({
+        openId: 'ou_b_in_a_fresh',
+        larkAppId: 'cli_b',
+        localBotId: 'bot-b',
+        isLocal: true,
+      })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('syncLocalPeerGroupConfigs translates peer openIds and coordinatorOpenId into each target local bot app scope', async () => {
+    const store = createTempStore()
+    try {
+      const botA = store.upsertBot(makeBot('bot-a', 'Alpha', 'cli_a'))
+      const botB = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+      const botC = store.upsertBot(makeBot('bot-c', 'Charlie', 'cli_c'))
+
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        enabled: true,
+      })
+      store.upsertGroup({
+        botId: botB.id,
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          coordinatorOpenId: 'ou_b_self',
+          maxHops: 6,
+          peers: [
+            {
+              openId: 'ou_a_in_b',
+              larkAppId: 'cli_a',
+              localBotId: 'bot-a',
+              name: 'Alpha',
+              roleSummary: '负责编码实现与单测交付',
+            },
+          ],
+        },
+      })
+      store.upsertGroup({
+        botId: botC.id,
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        enabled: true,
+      })
+
+      const membersByBot: Record<string, Array<{ openId: string; name: string; memberType: 'bot'; larkAppId: string }>> = {
+        'bot-a': [
+          { openId: 'ou_b_in_a', name: 'Beta', memberType: 'bot', larkAppId: 'cli_b' },
+          { openId: 'ou_c_in_a', name: 'Charlie', memberType: 'bot', larkAppId: 'cli_c' },
+          { openId: 'ou_g_in_a', name: 'Gamma', memberType: 'bot', larkAppId: 'cli_g' },
+        ],
+        'bot-b': [
+          { openId: 'ou_a_in_b', name: 'Alpha', memberType: 'bot', larkAppId: 'cli_a' },
+          { openId: 'ou_c_in_b', name: 'Charlie', memberType: 'bot', larkAppId: 'cli_c' },
+          { openId: 'ou_g_in_b', name: 'Gamma', memberType: 'bot', larkAppId: 'cli_g' },
+        ],
+        'bot-c': [
+          { openId: 'ou_a_in_c', name: 'Alpha', memberType: 'bot', larkAppId: 'cli_a' },
+          { openId: 'ou_b_in_c', name: 'Beta', memberType: 'bot', larkAppId: 'cli_b' },
+          { openId: 'ou_g_in_c', name: 'Gamma', memberType: 'bot', larkAppId: 'cli_g' },
+        ],
+      }
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          {
+            botId: 'bot-a',
+            larkAppId: 'cli_a',
+            name: 'Alpha',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_a_self',
+            activeBindings: 0,
+          },
+          {
+            botId: 'bot-b',
+            larkAppId: 'cli_b',
+            name: 'Beta',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_b_self',
+            activeBindings: 0,
+          },
+          {
+            botId: 'bot-c',
+            larkAppId: 'cli_c',
+            name: 'Charlie',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_c_self',
+            activeBindings: 0,
+          },
+        ]),
+        listGroupMembers: vi.fn(async (targetBotId: string) => membersByBot[targetBotId] ?? []),
+        transportFor: vi.fn(),
+      }
+
+      const svc = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => ({}) as never,
+        getInbound: () => ({}) as never,
+      })
+
+      const synced = await svc.syncLocalPeerGroupConfigs('bot-a', 'oc_team', {
+        enabled: true,
+        coordinatorOpenId: 'ou_b_in_a',
+        maxHops: 8,
+        multiMentionWaitSec: 8,
+        peers: [
+          {
+            openId: 'ou_b_in_a',
+            larkAppId: 'cli_b',
+            localBotId: 'bot-b',
+            name: 'Beta',
+            roleSummary: '负责需求拆解与统筹',
+            allowHandoff: true,
+            allowAsk: true,
+          },
+          {
+            openId: 'ou_c_in_a',
+            larkAppId: 'cli_c',
+            localBotId: 'bot-c',
+            name: 'Charlie',
+            roleSummary: '负责独立验收',
+            allowHandoff: true,
+            allowAsk: true,
+          },
+          {
+            openId: 'ou_g_in_a',
+            larkAppId: 'cli_g',
+            localBotId: '',
+            name: 'Gamma',
+            roleSummary: '跨机安全审查',
+            allowHandoff: true,
+            allowAsk: true,
+          },
+        ],
+      })
+
+      expect(synced).toEqual(['bot-b', 'bot-c'])
+
+      const syncedB = store.getGroup(botB.id, 'oc_team')
+      expect(syncedB?.collab?.coordinatorOpenId).toBe('ou_b_self')
+      expect(syncedB?.collab?.peers).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            openId: 'ou_a_in_b',
+            larkAppId: 'cli_a',
+            localBotId: 'bot-a',
+            roleSummary: '负责编码实现与单测交付',
+          }),
+          expect.objectContaining({
+            openId: 'ou_c_in_b',
+            larkAppId: 'cli_c',
+            localBotId: 'bot-c',
+            roleSummary: '负责独立验收',
+          }),
+          expect.objectContaining({
+            openId: 'ou_g_in_b',
+            larkAppId: 'cli_g',
+            roleSummary: '跨机安全审查',
+          }),
+        ]),
+      )
+      expect(syncedB?.collab?.peers).toHaveLength(3)
+
+      const syncedC = store.getGroup(botC.id, 'oc_team')
+      expect(syncedC?.collab?.coordinatorOpenId).toBe('ou_b_in_c')
+      expect(syncedC?.collab?.peers.map((p) => p.openId).sort()).toEqual([
+        'ou_a_in_c',
+        'ou_b_in_c',
+        'ou_g_in_c',
+      ])
+    } finally {
+      store.close()
+    }
+  })
+
   it('stages handoff on active turn (last call wins), blocks final_round, and dispatches native text @ at turn end', async () => {
     const store = createTempStore()
     try {

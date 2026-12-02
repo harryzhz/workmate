@@ -33,16 +33,93 @@ export function normalizeGroupCollabConfig(
   }
 }
 
+export function matchesCollabPeerCandidate(
+  peer: Pick<CollabPeerEntry, 'openId' | 'larkAppId' | 'localBotId'>,
+  candidate: Pick<GroupCollabCandidate, 'openId' | 'larkAppId' | 'localBotId'>,
+): boolean {
+  if (peer.openId === candidate.openId) return true
+  if (peer.localBotId && candidate.localBotId && peer.localBotId === candidate.localBotId) {
+    return true
+  }
+  if (peer.larkAppId && candidate.larkAppId && peer.larkAppId === candidate.larkAppId) {
+    return true
+  }
+  return false
+}
+
+export function reconcileGroupCollabWithCandidates(
+  config: GroupCollabConfig,
+  candidates: readonly GroupCollabCandidate[],
+): GroupCollabConfig {
+  if (candidates.length === 0 || config.peers.length === 0) return config
+  let coordinatorOpenId = config.coordinatorOpenId
+  const seenOpenIds = new Set<string>()
+  const nextPeers: CollabPeerEntry[] = []
+
+  for (const peer of config.peers) {
+    const matched = candidates.find((c) => matchesCollabPeerCandidate(peer, c))
+    const nextOpenId = matched?.openId ?? peer.openId
+    if (coordinatorOpenId && peer.openId === coordinatorOpenId && nextOpenId !== peer.openId) {
+      coordinatorOpenId = nextOpenId
+    }
+    if (seenOpenIds.has(nextOpenId)) continue
+    seenOpenIds.add(nextOpenId)
+    nextPeers.push({
+      ...peer,
+      openId: nextOpenId,
+      name: matched?.name || peer.name,
+      ...(matched?.larkAppId || peer.larkAppId
+        ? { larkAppId: matched?.larkAppId || peer.larkAppId }
+        : {}),
+      ...(matched?.localBotId || peer.localBotId
+        ? { localBotId: matched?.localBotId || peer.localBotId }
+        : {}),
+    })
+  }
+
+  return {
+    ...config,
+    ...(coordinatorOpenId ? { coordinatorOpenId } : { coordinatorOpenId: undefined }),
+    peers: nextPeers,
+  }
+}
+
 export function toggleCollabPeerCandidate(
   config: GroupCollabConfig,
   candidate: GroupCollabCandidate,
   checked: boolean,
 ): GroupCollabConfig {
-  const existingIdx = config.peers.findIndex((p) => p.openId === candidate.openId)
+  const matchedPeers = config.peers.filter((p) => matchesCollabPeerCandidate(p, candidate))
   let nextPeers: CollabPeerEntry[]
+  let nextCoordinatorOpenId = config.coordinatorOpenId
+
   if (checked) {
-    if (existingIdx >= 0) {
-      nextPeers = config.peers
+    if (matchedPeers.length > 0) {
+      const primary = matchedPeers[0]!
+      if (nextCoordinatorOpenId && matchedPeers.some((p) => p.openId === nextCoordinatorOpenId)) {
+        nextCoordinatorOpenId = candidate.openId
+      }
+      let replaced = false
+      nextPeers = []
+      for (const peer of config.peers) {
+        if (!matchesCollabPeerCandidate(peer, candidate)) {
+          nextPeers.push(peer)
+          continue
+        }
+        if (replaced) continue
+        replaced = true
+        nextPeers.push({
+          ...primary,
+          openId: candidate.openId,
+          name: candidate.name || primary.name,
+          ...(candidate.larkAppId || primary.larkAppId
+            ? { larkAppId: candidate.larkAppId || primary.larkAppId }
+            : {}),
+          ...(candidate.localBotId || primary.localBotId
+            ? { localBotId: candidate.localBotId || primary.localBotId }
+            : {}),
+        })
+      }
     } else {
       nextPeers = [
         ...config.peers,
@@ -50,6 +127,7 @@ export function toggleCollabPeerCandidate(
           openId: candidate.openId,
           name: candidate.name,
           ...(candidate.larkAppId ? { larkAppId: candidate.larkAppId } : {}),
+          ...(candidate.localBotId ? { localBotId: candidate.localBotId } : {}),
           roleSummary: candidate.defaultRoleSummary?.trim() ?? '',
           allowHandoff: true,
           allowAsk: true,
@@ -57,17 +135,20 @@ export function toggleCollabPeerCandidate(
       ]
     }
   } else {
-    nextPeers = config.peers.filter((p) => p.openId !== candidate.openId)
+    nextPeers = config.peers.filter((p) => !matchesCollabPeerCandidate(p, candidate))
+    if (
+      nextCoordinatorOpenId &&
+      (nextCoordinatorOpenId === candidate.openId ||
+        matchedPeers.some((p) => p.openId === nextCoordinatorOpenId))
+    ) {
+      nextCoordinatorOpenId = undefined
+    }
   }
 
-  const keepCoordinator =
-    !config.coordinatorOpenId ||
-    config.coordinatorOpenId !== candidate.openId ||
-    checked
   return {
     ...config,
-    ...(keepCoordinator && config.coordinatorOpenId
-      ? { coordinatorOpenId: config.coordinatorOpenId }
+    ...(nextCoordinatorOpenId
+      ? { coordinatorOpenId: nextCoordinatorOpenId }
       : { coordinatorOpenId: undefined }),
     peers: nextPeers,
   }
@@ -93,33 +174,62 @@ export function GroupCollabSection({
   onChange: (next: GroupCollabConfig) => void
 }) {
   const collab = useMemo(() => normalizeGroupCollabConfig(value), [value])
-  const selectedByOpenId = useMemo(
-    () => new Map(collab.peers.map((p) => [p.openId, p])),
-    [collab.peers],
-  )
-  const candidateByOpenId = useMemo(
-    () => new Map(candidates.map((c) => [c.openId, c])),
-    [candidates],
-  )
 
   const patchCollab = (p: Partial<GroupCollabConfig>) =>
     onChange({ ...collab, ...p })
 
-  const updatePeerRole = (openId: string, roleSummary: string) => {
+  const findSelectedPeer = (cand: GroupCollabCandidate) =>
+    collab.peers.find((p) => matchesCollabPeerCandidate(p, cand))
+
+  const updatePeerRole = (cand: GroupCollabCandidate, roleSummary: string) => {
+    let nextCoordinatorOpenId = collab.coordinatorOpenId
+    const nextPeers: CollabPeerEntry[] = []
+    let updated = false
+    for (const p of collab.peers) {
+      if (!matchesCollabPeerCandidate(p, cand)) {
+        nextPeers.push(p)
+        continue
+      }
+      if (nextCoordinatorOpenId && p.openId === nextCoordinatorOpenId) {
+        nextCoordinatorOpenId = cand.openId
+      }
+      if (updated) continue
+      updated = true
+      nextPeers.push({
+        ...p,
+        openId: cand.openId,
+        ...(cand.larkAppId || p.larkAppId ? { larkAppId: cand.larkAppId || p.larkAppId } : {}),
+        ...(cand.localBotId || p.localBotId
+          ? { localBotId: cand.localBotId || p.localBotId }
+          : {}),
+        roleSummary,
+      })
+    }
     patchCollab({
-      peers: collab.peers.map((p) =>
-        p.openId === openId ? { ...p, roleSummary } : p,
-      ),
+      ...(nextCoordinatorOpenId
+        ? { coordinatorOpenId: nextCoordinatorOpenId }
+        : { coordinatorOpenId: undefined }),
+      peers: nextPeers,
     })
   }
 
+  const selectedCandidateCount = useMemo(
+    () => candidates.filter((c) => collab.peers.some((p) => matchesCollabPeerCandidate(p, c))).length,
+    [candidates, collab.peers],
+  )
   const selectedHasLocalPeer = useMemo(
-    () => collab.peers.some((p) => candidateByOpenId.get(p.openId)?.isLocal === true),
-    [collab.peers, candidateByOpenId],
+    () =>
+      collab.peers.some((p) =>
+        candidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal === true),
+      ),
+    [collab.peers, candidates],
   )
   const selectedHasCrossHostPeer = useMemo(
-    () => collab.peers.some((p) => candidateByOpenId.get(p.openId)?.isLocal === false),
-    [collab.peers, candidateByOpenId],
+    () =>
+      collab.peers.some((p) =>
+        candidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal === false),
+      ),
+    [collab.peers, candidates],
   )
 
   const coordinatorOptions = useMemo(() => {
@@ -132,6 +242,7 @@ export function GroupCollabSection({
     }
     for (const peer of collab.peers) {
       if (peer.openId === selfOpenId) continue
+      if (opts.some((o) => o.value === peer.openId)) continue
       opts.push({ value: peer.openId, label: peer.name || peer.openId })
     }
     if (
@@ -174,7 +285,7 @@ export function GroupCollabSection({
               loadingCandidates
                 ? '正在读取群内机器人…'
                 : candidates.length > 0
-                  ? `已选 ${collab.peers.length} / ${candidates.length} 个群内伙伴，可选填简短分工便于自动协作`
+                  ? `已选 ${selectedCandidateCount} / ${candidates.length} 个群内伙伴，可选填简短分工便于自动协作`
                   : '勾选本群允许互相交棒与 @ 协作的伙伴'
             }
             stack
@@ -194,7 +305,7 @@ export function GroupCollabSection({
               {candidates.length > 0 ? (
                 <div className="fb-collab-peer-list">
                   {candidates.map((cand) => {
-                    const selected = selectedByOpenId.get(cand.openId)
+                    const selected = findSelectedPeer(cand)
                     return (
                       <div key={cand.openId} className="fb-collab-peer-item">
                         <div className="fb-collab-peer-row">
@@ -232,7 +343,7 @@ export function GroupCollabSection({
                               maxLength={120}
                               autoComplete="off"
                               spellCheck={false}
-                              onChange={(e) => updatePeerRole(cand.openId, e.target.value)}
+                              onChange={(e) => updatePeerRole(cand, e.target.value)}
                               placeholder="分工简述（可选，例如：后端开发 / 方案评审 / 质量验收）"
                             />
                           </div>

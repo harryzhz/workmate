@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  matchesCollabPeerCandidate,
   normalizeGroupCollabConfig,
+  reconcileGroupCollabWithCandidates,
   toggleCollabPeerCandidate,
 } from '../src/components/GroupCollabSection.js'
 
@@ -51,6 +53,7 @@ describe('GroupCollabSection helpers', () => {
       openId: 'ou_beta',
       name: 'Beta',
       larkAppId: 'cli_beta',
+      localBotId: 'bot-beta',
       roleSummary: '后端开发',
       allowHandoff: true,
       allowAsk: true,
@@ -63,5 +66,61 @@ describe('GroupCollabSection helpers', () => {
     )
     expect(removed.peers).toHaveLength(0)
     expect(removed.coordinatorOpenId).toBeUndefined()
+  })
+
+  it('matches and heals stale cross-app peer openIds and remaps coordinatorOpenId against canonical candidates', () => {
+    const candidate = {
+      openId: 'ou_beta_in_alpha',
+      name: 'Beta',
+      larkAppId: 'cli_beta',
+      isLocal: true,
+      localBotId: 'bot-beta',
+      defaultRoleSummary: '架构规划',
+      connected: true,
+    }
+    const stalePeer = {
+      openId: 'ou_beta_self',
+      name: 'Beta',
+      larkAppId: 'cli_beta',
+      localBotId: 'bot-beta',
+      roleSummary: '负责需求拆解',
+      allowHandoff: true,
+      allowAsk: true,
+    }
+
+    expect(matchesCollabPeerCandidate(stalePeer, candidate)).toBe(true)
+
+    const reconciled = reconcileGroupCollabWithCandidates(
+      {
+        enabled: true,
+        coordinatorOpenId: 'ou_beta_self',
+        maxHops: 8,
+        multiMentionWaitSec: 8,
+        peers: [stalePeer, { ...stalePeer, openId: 'ou_beta_in_alpha' }],
+      },
+      [candidate],
+    )
+    expect(reconciled.coordinatorOpenId).toBe('ou_beta_in_alpha')
+    expect(reconciled.peers).toHaveLength(1)
+    expect(reconciled.peers[0]).toMatchObject({
+      openId: 'ou_beta_in_alpha',
+      larkAppId: 'cli_beta',
+      localBotId: 'bot-beta',
+      roleSummary: '负责需求拆解',
+    })
+
+    const unchecked = toggleCollabPeerCandidate(
+      {
+        enabled: true,
+        coordinatorOpenId: 'ou_beta_self',
+        maxHops: 8,
+        multiMentionWaitSec: 8,
+        peers: [stalePeer],
+      },
+      candidate,
+      false,
+    )
+    expect(unchecked.peers).toHaveLength(0)
+    expect(unchecked.coordinatorOpenId).toBeUndefined()
   })
 })

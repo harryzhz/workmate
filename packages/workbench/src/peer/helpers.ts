@@ -63,11 +63,16 @@ export function normalizePeerArtifacts(
 }
 
 export function findLocalBotByPeer(
-  query: { readonly botId?: string; readonly openId?: string; readonly larkAppId?: string },
+  query: {
+    readonly botId?: string
+    readonly localBotId?: string
+    readonly openId?: string
+    readonly larkAppId?: string
+  },
   statuses: readonly LarkBotStatus[],
   bots: readonly LarkBotConfig[],
 ): { readonly bot: LarkBotConfig; readonly status?: LarkBotStatus } | undefined {
-  const cleanBotId = query.botId?.trim()
+  const cleanBotId = query.botId?.trim() || query.localBotId?.trim()
   if (cleanBotId) {
     const bot = bots.find((b) => b.id === cleanBotId)
     if (bot) {
