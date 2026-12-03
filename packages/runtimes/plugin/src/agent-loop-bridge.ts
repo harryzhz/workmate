@@ -32,6 +32,7 @@ import {
   type ExternalAgentTeardownReason,
   type ManagedLiveExternalAgentEntry,
 } from './runtime-handoff.js'
+import { RUNTIME_ENV_GENERATION } from './runtime/config.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import { profileProviderId } from './runtime/profile-store.js'
 import type { ExternalRuntimeRegistry } from './runtime/registry.js'
@@ -303,7 +304,10 @@ export function createExternalAgentRouter(
       const sessionRuntime = routerHostBridge.resolveRuntime(reclaimed.agent.session)
       const needsUpgradeRecycle =
         typeof (reclaimed.agent as { trySteerActiveTurn?: unknown }).trySteerActiveTurn !==
-          'function' || Boolean(sessionRuntime?.upgradedPoolAcrossHotReload)
+          'function' ||
+        (reclaimed.agent as { readonly envGeneration?: number }).envGeneration !==
+          RUNTIME_ENV_GENERATION ||
+        Boolean(sessionRuntime?.upgradedPoolAcrossHotReload)
       if (needsUpgradeRecycle) {
         // Let the surviving in-flight turn finish cleanly, then evict the legacy agent once idle
         // so its stale handle closes, the legacy ACP pool drains, and subsequent turns use the new runtime.

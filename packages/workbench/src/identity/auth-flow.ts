@@ -224,6 +224,12 @@ function parseAccountLabelFromStatus(stdout: string): string | undefined {
       const label = readStringField(userIdentity, ['userName', 'user_name', 'name', 'openId', 'open_id'])
       if (label) return label
     }
+    const bytecloudAuth = readNestedObject(nested, 'bytecloud_auth')
+    const bytecloudIdentity = bytecloudAuth ? readNestedObject(bytecloudAuth, 'identity') : undefined
+    if (bytecloudIdentity) {
+      const label = readStringField(bytecloudIdentity, ['username', 'name', 'email'])
+      if (label) return label
+    }
     const direct = readStringField(nested, [
       'userName',
       'user_name',

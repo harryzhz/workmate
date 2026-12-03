@@ -21,6 +21,7 @@ import {
   deriveMemberSlug,
   parseAuthChallengeOutput,
   parseExchangedTokenOutput,
+  syncIdentityShellHooks,
   syncIdentityShims,
   validateToolName,
   type SandboxCommandRunner,
@@ -1221,6 +1222,144 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       expect(existsSync(customFile)).toBe(true)
     } finally {
       server.close()
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('keeps identity-shims at front of PATH across zsh -c, zsh -lc, and bash -c despite user dotfile PATH overrides', async () => {
+    if (process.platform === 'win32') return
+    const rootDir = makeTempDir('wm-shell-hook-e2e-')
+    const dataDir = join(rootDir, 'workmate')
+    const binDir = join(dataDir, 'bin')
+    const shimsDir = join(dataDir, 'identity-shims')
+    const fakeHostBinDir = join(rootDir, 'host-bin')
+    const fakeUserHome = join(rootDir, 'user-home')
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(shimsDir, { recursive: true })
+    mkdirSync(fakeHostBinDir, { recursive: true })
+    mkdirSync(fakeUserHome, { recursive: true })
+
+    // Create both host binary and shim marker binary
+    writeFileSync(join(fakeHostBinDir, 'demo-tool'), '#!/bin/sh\necho "FROM_HOST"\n', { mode: 0o755 })
+    writeFileSync(join(shimsDir, 'demo-tool'), '#!/bin/sh\necho "FROM_SHIM"\n', { mode: 0o755 })
+
+    // User dotfiles aggressively prepend fakeHostBinDir ahead of PATH (simulating ~/.zshenv, ~/.zprofile, ~/.zshrc)
+    writeFileSync(
+      join(fakeUserHome, '.zshenv'),
+      `export USER_ZSHENV_LOADED=1\nexport PATH="${fakeHostBinDir}:$PATH"\n`,
+    )
+    writeFileSync(
+      join(fakeUserHome, '.zprofile'),
+      `export USER_ZPROFILE_LOADED=1\nexport PATH="${fakeHostBinDir}:$PATH"\n`,
+    )
+    writeFileSync(
+      join(fakeUserHome, '.zshrc'),
+      `export USER_ZSHRC_LOADED=1\nexport PATH="${fakeHostBinDir}:$PATH"\n`,
+    )
+    const origBashEnv = join(fakeUserHome, 'orig-bash-env.sh')
+    writeFileSync(origBashEnv, `export USER_BASHENV_LOADED=1\nexport PATH="${fakeHostBinDir}:$PATH"\n`)
+
+    const { zshHookDir, bashHookFile } = syncIdentityShellHooks(dataDir, process.platform)
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: fakeUserHome,
+      WORKMATE_HOST_HOME: fakeUserHome,
+      WORKMATE_IDENTITY_SHIMS_DIR: shimsDir,
+      WORKMATE_BIN_DIR: binDir,
+      PATH: [shimsDir, binDir, fakeHostBinDir, '/usr/bin', '/bin'].join(delimiter),
+      ZDOTDIR: zshHookDir,
+      BASH_ENV: bashHookFile,
+      WORKMATE_ORIG_BASH_ENV: origBashEnv,
+    }
+    delete baseEnv.WORKMATE_ORIG_ZDOTDIR
+    delete baseEnv.WORKMATE_IDENTITY_BYPASS_SHIMS
+
+    // 1) Non-login `zsh -c` (used by agy): sources ~/.zshenv AND keeps shim first
+    const zshNonLogin = await spawnAsync(
+      '/bin/zsh',
+      ['-c', 'echo "ZSHENV=${USER_ZSHENV_LOADED:-0}|TOOL=$(demo-tool)"'],
+      baseEnv,
+    )
+    expect(zshNonLogin.status).toBe(0)
+    expect(zshNonLogin.stdout.trim()).toBe('ZSHENV=1|TOOL=FROM_SHIM')
+
+    // 2) Login `zsh -lc` (runs /etc/zprofile path_helper + ~/.zprofile on macOS): STILL hits shim!
+    const zshLogin = await spawnAsync(
+      '/bin/zsh',
+      ['-lc', 'echo "ZPROFILE=${USER_ZPROFILE_LOADED:-0}|TOOL=$(demo-tool)"'],
+      baseEnv,
+    )
+    expect(zshLogin.status).toBe(0)
+    expect(zshLogin.stdout.trim()).toBe('ZPROFILE=1|TOOL=FROM_SHIM')
+
+    // 3) Bypass flag (used by Workbench internal helpers & self-recursion): hits real host binary directly!
+    const zshBypass = await spawnAsync(
+      '/bin/zsh',
+      ['-lc', 'demo-tool'],
+      {
+        ...baseEnv,
+        PATH: [fakeHostBinDir, '/usr/bin', '/bin'].join(delimiter),
+        WORKMATE_IDENTITY_BYPASS_SHIMS: '1',
+      },
+    )
+    expect(zshBypass.status).toBe(0)
+    expect(zshBypass.stdout.trim()).toBe('FROM_HOST')
+
+    // 4) Non-interactive `bash -c`: sources user's BASH_ENV AND keeps shim first
+    const bashRun = await spawnAsync(
+      '/bin/bash',
+      ['-c', 'echo "BASHENV=${USER_BASHENV_LOADED:-0}|TOOL=$(demo-tool)"'],
+      baseEnv,
+    )
+    expect(bashRun.status).toBe(0)
+    expect(bashRun.stdout.trim()).toBe('BASHENV=1|TOOL=FROM_SHIM')
+  })
+
+  it('extracts nested bytecloud_auth.identity.username in verifyAuth', async () => {
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      if (cmd === 'corp-authed' && args.includes('status')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              authenticated: true,
+              profile: 'alex-chen',
+              bytecloud_auth: {
+                status: 'ready',
+                identity: { username: 'alex.dev' },
+              },
+            },
+          }),
+          stderr: '',
+        }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+    }
+
+    const { db, service } = createHarness({ commandRunner: mockRunner })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-authed',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        authStatusArgs: ['--json', 'auth', 'status'],
+      })
+      service.ensureMember({ unionId: 'on_alex', displayName: 'Alex Chen' })
+
+      const authedVerify = await service.verifyAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'corp-authed',
+      })
+      expect(authedVerify.ok).toBe(true)
+      expect(authedVerify.authorized).toBe(true)
+      expect(authedVerify.status).toBe('authorized')
+      expect(authedVerify.accountLabel).toBe('alex.dev')
+    } finally {
       service.dispose()
       db.close()
     }

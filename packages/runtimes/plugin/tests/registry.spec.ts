@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -238,21 +238,66 @@ describe('Config schema + registry', () => {
     expect(registry.resolveSessionIdByExternalId('ext-2005')).toBeUndefined()
   })
 
-  it('prepends identity-shims ahead of workmate bin in buildRuntimeEnv PATH', async () => {
+  it('prepends identity-shims ahead of workmate bin in buildRuntimeEnv PATH even with profile/spec PATH overrides and injects shell hooks when present', async () => {
     const { buildRuntimeEnv } = await import('../src/runtime/config.js')
     const prevHome = process.env.WORKMATE_HOME
+    const prevZdotdir = process.env.ZDOTDIR
+    const prevBashEnv = process.env.BASH_ENV
+    const prevBypass = process.env.WORKMATE_IDENTITY_BYPASS_SHIMS
+    const fakeWorkmateHome = mkdtempSync(join(tmpdir(), 'wm-identity-path-check-'))
     try {
-      process.env.WORKMATE_HOME = '/tmp/wm-identity-path-check'
-      const [spec] = resolveRuntimeSpecs([])
-      const env = buildRuntimeEnv(spec!)
-      const parts = String(env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':')
-      const shimsIdx = parts.findIndex((p) => p.endsWith('/workmate/identity-shims') || p.endsWith('\\workmate\\identity-shims'))
-      const binIdx = parts.findIndex((p) => p.endsWith('/workmate/bin') || p.endsWith('\\workmate\\bin'))
+      process.env.WORKMATE_HOME = fakeWorkmateHome
+      process.env.ZDOTDIR = '/custom/user-zdotdir'
+      process.env.BASH_ENV = '/custom/user-bash-env.sh'
+      process.env.WORKMATE_IDENTITY_BYPASS_SHIMS = '1'
+
+      const [baseSpec] = resolveRuntimeSpecs([{ id: 'codex', env: { PATH: '/spec/bin:/usr/bin' } }])
+      const envWithoutHooks = buildRuntimeEnv(baseSpec!, { PATH: '/profile/bin:/opt/bin' })
+      const sep = process.platform === 'win32' ? ';' : ':'
+      const parts = String(envWithoutHooks.PATH ?? '').split(sep)
+      const shimsIdx = parts.findIndex(
+        (p) => p.endsWith('/workmate/identity-shims') || p.endsWith('\\workmate\\identity-shims'),
+      )
+      const binIdx = parts.findIndex(
+        (p) => p.endsWith('/workmate/bin') || p.endsWith('\\workmate\\bin'),
+      )
+      const profileIdx = parts.indexOf('/profile/bin')
+      const specIdx = parts.indexOf('/spec/bin')
       expect(shimsIdx).toBe(0)
       expect(binIdx).toBe(1)
+      expect(profileIdx).toBeGreaterThan(binIdx)
+      expect(specIdx).toBeGreaterThan(profileIdx)
+      expect(envWithoutHooks.WORKMATE_IDENTITY_BYPASS_SHIMS).toBeUndefined()
+      expect(envWithoutHooks.ZDOTDIR).toBe('/custom/user-zdotdir')
+      expect(envWithoutHooks.BASH_ENV).toBe('/custom/user-bash-env.sh')
+
+      if (process.platform !== 'win32') {
+        const zshHookDir = join(fakeWorkmateHome, 'workmate', 'identity-shell', 'zsh')
+        const bashHookFile = join(fakeWorkmateHome, 'workmate', 'identity-shell', 'bash-env.sh')
+        mkdirSync(zshHookDir, { recursive: true })
+        writeFileSync(join(zshHookDir, '.zshenv'), '# workmate-identity-shell-hook\n')
+        writeFileSync(bashHookFile, '# workmate-identity-shell-hook\n')
+
+        const envWithHooks = buildRuntimeEnv(baseSpec!)
+        expect(envWithHooks.ZDOTDIR).toBe(zshHookDir)
+        expect(envWithHooks.WORKMATE_ORIG_ZDOTDIR).toBe('/custom/user-zdotdir')
+        expect(envWithHooks.BASH_ENV).toBe(bashHookFile)
+        expect(envWithHooks.WORKMATE_ORIG_BASH_ENV).toBe('/custom/user-bash-env.sh')
+        expect(envWithHooks.WORKMATE_IDENTITY_SHIMS_DIR).toBe(
+          join(fakeWorkmateHome, 'workmate', 'identity-shims'),
+        )
+        expect(envWithHooks.WORKMATE_BIN_DIR).toBe(join(fakeWorkmateHome, 'workmate', 'bin'))
+      }
     } finally {
       if (prevHome === undefined) delete process.env.WORKMATE_HOME
       else process.env.WORKMATE_HOME = prevHome
+      if (prevZdotdir === undefined) delete process.env.ZDOTDIR
+      else process.env.ZDOTDIR = prevZdotdir
+      if (prevBashEnv === undefined) delete process.env.BASH_ENV
+      else process.env.BASH_ENV = prevBashEnv
+      if (prevBypass === undefined) delete process.env.WORKMATE_IDENTITY_BYPASS_SHIMS
+      else process.env.WORKMATE_IDENTITY_BYPASS_SHIMS = prevBypass
+      rmSync(fakeWorkmateHome, { recursive: true, force: true })
     }
   })
 })

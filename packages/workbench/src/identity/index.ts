@@ -25,9 +25,14 @@ export {
   writePrivateFileAtomic,
 } from './sandbox-fs.js'
 export {
+  IDENTITY_SHELL_DIRNAME,
   IDENTITY_SHIMS_DIRNAME,
   buildIdentityShimContent,
+  resolveIdentityBashHookFile,
+  resolveIdentityShellDir,
   resolveIdentityShimsDir,
+  resolveIdentityZshHookDir,
+  syncIdentityShellHooks,
   syncIdentityShims,
   type BuildIdentityShimOptions,
   type SyncIdentityShimsOptions,

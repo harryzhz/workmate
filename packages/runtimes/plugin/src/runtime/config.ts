@@ -1,4 +1,4 @@
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { stripSshSessionEnv } from '@workmate/runtime-acp'
@@ -433,6 +433,14 @@ export function resolveRuntimeSpecs(overrides: readonly ExternalRuntimeOverride[
   return [...resolved.values()]
 }
 
+/**
+ * Monotonic generation of the WorkMate runtime environment contract injected by
+ * `buildRuntimeEnv`. Bump whenever critical runtime env invariants change (e.g. v2
+ * enforces `identity-shims` PATH priority plus `ZDOTDIR`/`BASH_ENV` subshell guards)
+ * so adopted agents from older generations recycle cleanly once their active turn finishes.
+ */
+export const RUNTIME_ENV_GENERATION = 2
+
 const INHERITED_SESSION_ENV_KEYS = [
   'DSH_SESSION_ID',
   'DSH_IN_AGENT_SESSION',
@@ -440,7 +448,21 @@ const INHERITED_SESSION_ENV_KEYS = [
   'ANTIGRAVITY_TRAJECTORY_ID',
 ] as const
 
-/** Child environment for a runtime process: host env (stripped of inherited session IDs) + bridge CLI PATH + configured env, optionally SSH-stripped. */
+export function computeRuntimeEnvFingerprint(env: NodeJS.ProcessEnv): string {
+  const pathParts = String(env.PATH ?? '')
+    .split(delimiter)
+    .filter(Boolean)
+    .slice(0, 2)
+  return JSON.stringify([
+    pathParts,
+    env.WORKMATE_IDENTITY_SHIMS_DIR ?? '',
+    env.WORKMATE_BIN_DIR ?? '',
+    env.ZDOTDIR ?? '',
+    env.BASH_ENV ?? '',
+  ])
+}
+
+/** Child environment for a runtime process: host env (stripped of inherited session IDs) + identity shims / bridge CLI PATH + shell PATH guards + configured env, optionally SSH-stripped. */
 export function buildRuntimeEnv(
   spec: ExternalRuntimeConfig,
   extraEnv?: Readonly<Record<string, string>>,
@@ -449,17 +471,27 @@ export function buildRuntimeEnv(
     process.env.WORKMATE_HOME?.trim() ||
     process.env.DSH_HOME?.trim() ||
     join(homedir(), '.workmate')
-  const workmateIdentityShimsDir = join(workmateHome, 'workmate', 'identity-shims')
-  const workmateBinDir = join(workmateHome, 'workmate', 'bin')
+  const workmateDataDir = join(workmateHome, 'workmate')
+  const workmateIdentityShimsDir = join(workmateDataDir, 'identity-shims')
+  const workmateBinDir = join(workmateDataDir, 'bin')
+  const identityShellDir = join(workmateDataDir, 'identity-shell')
+  const zshHookDir = join(identityShellDir, 'zsh')
+  const bashHookFile = join(identityShellDir, 'bash-env.sh')
   const userLocalBinDir = join(homedir(), '.local', 'bin')
   const traeBinDir = join(homedir(), '.trae', 'bin')
-  const currentPath = process.env.PATH ?? ''
+
+  // Always keep WorkMate's identity-shims and bin ahead of any spec/profile/host PATH entries.
+  const rawPathSources = [
+    extraEnv?.PATH,
+    spec.env.PATH,
+    userLocalBinDir,
+    traeBinDir,
+    process.env.PATH,
+  ]
   const pathParts = [
     workmateIdentityShimsDir,
     workmateBinDir,
-    userLocalBinDir,
-    traeBinDir,
-    ...currentPath.split(delimiter).filter(Boolean),
+    ...rawPathSources.flatMap((src) => (src ? src.split(delimiter).filter(Boolean) : [])),
   ]
   const dedupedPath = [...new Set(pathParts)].join(delimiter)
 
@@ -469,13 +501,45 @@ export function buildRuntimeEnv(
   for (const key of INHERITED_SESSION_ENV_KEYS) {
     delete sanitizedHostEnv[key]
   }
+  delete sanitizedHostEnv.WORKMATE_IDENTITY_BYPASS_SHIMS
 
   const merged: NodeJS.ProcessEnv = {
     ...sanitizedHostEnv,
-    PATH: dedupedPath,
     ...spec.env,
     ...(extraEnv ?? {}),
+    PATH: dedupedPath,
+    WORKMATE_IDENTITY_SHIMS_DIR: workmateIdentityShimsDir,
+    WORKMATE_BIN_DIR: workmateBinDir,
+    WORKMATE_HOST_HOME: sanitizedHostEnv.WORKMATE_HOST_HOME?.trim() || homedir(),
   }
+
+  // On POSIX, route login/interactive subshells (e.g. macOS `zsh -lc` running `/etc/zprofile`
+  // path_helper or `~/.zprofile`/`~/.zshrc` PATH overrides) through WorkMate's shell hooks so
+  // `identity-shims` stays at the front of PATH while preserving the user's own dotfiles.
+  if (process.platform !== 'win32') {
+    const hasExplicitZdotdir =
+      Object.prototype.hasOwnProperty.call(spec.env, 'ZDOTDIR') ||
+      (extraEnv !== undefined && Object.prototype.hasOwnProperty.call(extraEnv, 'ZDOTDIR'))
+    if (!hasExplicitZdotdir && existsSync(join(zshHookDir, '.zshenv'))) {
+      const prevZdotdir = merged.ZDOTDIR?.trim()
+      if (prevZdotdir && resolve(prevZdotdir) !== resolve(zshHookDir)) {
+        merged.WORKMATE_ORIG_ZDOTDIR = prevZdotdir
+      }
+      merged.ZDOTDIR = zshHookDir
+    }
+
+    const hasExplicitBashEnv =
+      Object.prototype.hasOwnProperty.call(spec.env, 'BASH_ENV') ||
+      (extraEnv !== undefined && Object.prototype.hasOwnProperty.call(extraEnv, 'BASH_ENV'))
+    if (!hasExplicitBashEnv && existsSync(bashHookFile)) {
+      const prevBashEnv = merged.BASH_ENV?.trim()
+      if (prevBashEnv && resolve(prevBashEnv) !== resolve(bashHookFile)) {
+        merged.WORKMATE_ORIG_BASH_ENV = prevBashEnv
+      }
+      merged.BASH_ENV = bashHookFile
+    }
+  }
+
   return spec.stripSshEnv ? stripSshSessionEnv(merged) : merged
 }
 
