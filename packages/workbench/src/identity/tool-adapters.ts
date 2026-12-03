@@ -1,0 +1,463 @@
+import { execFile } from 'node:child_process'
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { delimiter, join, resolve } from 'node:path'
+import { writePrivateFileAtomic } from './sandbox-fs.js'
+import type {
+  IdentitySandboxConfig,
+  IdentityToolConfig,
+  MemberIdentityRecord,
+  SandboxPaths,
+} from './types.js'
+
+const MAX_TOKEN_CACHE_ENTRIES = 256
+const DEFAULT_TOKEN_CACHE_TTL_SEC = 600
+const DEFAULT_SUBPROCESS_TIMEOUT_MS = 20_000
+const MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
+
+export interface SandboxExecResult {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
+export type SandboxCommandRunner = (
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly env: NodeJS.ProcessEnv
+    readonly timeoutMs?: number
+    readonly signal?: AbortSignal
+  },
+) => Promise<SandboxExecResult>
+
+export interface ResolvedAdapterEnv {
+  readonly envSet: Record<string, string>
+  readonly envUnset: string[]
+  readonly prependArgs: string[]
+}
+
+interface CachedTokenEntry {
+  readonly token: string
+  readonly expiresAtMs: number
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return realpathSync(targetPath)
+  } catch {
+    // Non-existent path before first shim sync.
+    return resolve(targetPath)
+  }
+}
+
+/**
+ * Strip `identityShimsDir` from PATH so helper commands (token-exchange / auth-flow)
+ * always invoke the real host binary and never recurse through a WorkMate shim.
+ */
+export function stripShimsDirFromPath(rawPath: string | undefined, shimsDir: string): string {
+  if (!rawPath) return ''
+  const targetReal = safeRealpath(shimsDir)
+  const targetAbs = resolve(shimsDir)
+  return rawPath
+    .split(delimiter)
+    .filter((segment) => {
+      const clean = segment.trim()
+      if (!clean) return false
+      const abs = resolve(clean)
+      if (abs === targetAbs) return false
+      return safeRealpath(clean) !== targetReal
+    })
+    .join(delimiter)
+}
+
+export const defaultSandboxCommandRunner: SandboxCommandRunner = (command, args, options) =>
+  new Promise<SandboxExecResult>((resolvePromise, rejectPromise) => {
+    execFile(
+      command,
+      [...args],
+      {
+        env: options.env,
+        timeout: options.timeoutMs ?? DEFAULT_SUBPROCESS_TIMEOUT_MS,
+        maxBuffer: MAX_SUBPROCESS_OUTPUT_BYTES,
+        encoding: 'utf8',
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolvePromise({ exitCode: 0, stdout: stdout ?? '', stderr: stderr ?? '' })
+          return
+        }
+        const code = (err as NodeJS.ErrnoException & { code?: number | string }).code
+        if (code === 'ENOENT') {
+          rejectPromise(new Error(`Command "${command}" was not found on PATH`))
+          return
+        }
+        if (err.name === 'AbortError' || code === 'ABORT_ERR') {
+          rejectPromise(new Error(`Command "${command}" aborted`))
+          return
+        }
+        const numericCode = typeof code === 'number' ? code : 1
+        resolvePromise({
+          exitCode: numericCode,
+          stdout: stdout ?? '',
+          stderr: stderr || err.message || '',
+        })
+      },
+    )
+  })
+
+export function expandSandboxPlaceholders(
+  template: string,
+  member: MemberIdentityRecord,
+  paths: SandboxPaths,
+): string {
+  return template
+    .replaceAll('${SANDBOX_DIR}', paths.rootDir)
+    .replaceAll('${SANDBOX_HOME}', paths.homeDir)
+    .replaceAll('${SANDBOX_CONFIG}', paths.xdgConfigDir)
+    .replaceAll('${SANDBOX_DATA}', paths.xdgDataDir)
+    .replaceAll('${SANDBOX_CACHE}', paths.xdgCacheDir)
+    .replaceAll('${MEMBER_SLUG}', member.slug)
+    .replaceAll('${MEMBER_UNION_ID}', member.unionId)
+    .replaceAll('${MEMBER_NAME}', member.displayName || member.slug)
+}
+
+export function extractJsonPath(payload: unknown, dotPath: string): string | undefined {
+  const parts = dotPath
+    .split('.')
+    .map((p) => p.trim())
+    .filter(Boolean)
+  let current: unknown = payload
+  for (const part of parts) {
+    if (!current || typeof current !== 'object' || Array.isArray(current)) return undefined
+    current = (current as Record<string, unknown>)[part]
+  }
+  if (typeof current === 'string') {
+    const trimmed = current.trim()
+    return trimmed || undefined
+  }
+  if (typeof current === 'number' || typeof current === 'boolean') {
+    return String(current)
+  }
+  return undefined
+}
+
+function escapeGitConfigValue(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ').trim()
+}
+
+export function syncSandboxGitConfig(
+  member: MemberIdentityRecord,
+  paths: SandboxPaths,
+  tool: IdentityToolConfig,
+): string {
+  const lines: string[] = [
+    '# Managed by WorkMate member identity sandbox — do not edit manually.',
+  ]
+  const authorName = member.gitName?.trim() || member.displayName?.trim()
+  const authorEmail = member.gitEmail?.trim()
+  if (authorName || authorEmail) {
+    lines.push('[user]')
+    if (authorName) lines.push(`\tname = "${escapeGitConfigValue(authorName)}"`)
+    if (authorEmail) lines.push(`\temail = "${escapeGitConfigValue(authorEmail)}"`)
+  }
+  if (tool.credentialHelperCommand?.trim()) {
+    const expandedHelper = expandSandboxPlaceholders(
+      tool.credentialHelperCommand.trim(),
+      member,
+      paths,
+    )
+    lines.push('[credential]')
+    lines.push('\thelper =')
+    lines.push(`\thelper = "${escapeGitConfigValue(expandedHelper)}"`)
+  }
+  lines.push('')
+  writePrivateFileAtomic(paths.gitConfigPath, lines.join('\n'), 0o600)
+  return paths.gitConfigPath
+}
+
+function shouldIsolateHome(tool: IdentityToolConfig): boolean {
+  if (tool.isolateHome !== undefined) return tool.isolateHome
+  return tool.mode === 'isolated-home' || tool.mode === 'lark-cli'
+}
+
+export function isToolAuthRequired(tool: IdentityToolConfig): boolean {
+  if (tool.requireAuth !== undefined) return tool.requireAuth
+  return tool.mode !== 'git'
+}
+
+/**
+ * Resolve relative subpaths under a member's sandbox root to remove on single-tool reset.
+ * Returns `undefined` when the tool shares the sandbox `home/` root with other tools,
+ * letting the caller wipe only known tool-specific directories safely.
+ */
+export function resolveToolResetSubpaths(tool: IdentityToolConfig): readonly string[] | undefined {
+  switch (tool.mode) {
+    case 'lark-cli':
+      return ['home/.lark-cli', 'home/Library/Application Support/lark-cli', 'xdg-config/lark-cli']
+    case 'gh':
+      return ['xdg-config/gh']
+    case 'git':
+      return ['git']
+    default:
+      return undefined
+  }
+}
+
+export class ToolAdapterEngine {
+  private readonly tokenCache = new Map<string, CachedTokenEntry>()
+
+  constructor(
+    private readonly shimsDir: string,
+    private readonly runner: SandboxCommandRunner = defaultSandboxCommandRunner,
+    private readonly baseEnv: NodeJS.ProcessEnv = process.env,
+  ) {}
+
+  clearTokenCache(): void {
+    this.tokenCache.clear()
+  }
+
+  invalidateMemberTokens(unionId: string, toolName?: string): void {
+    const prefix = toolName ? `${unionId}\0${toolName}` : `${unionId}\0`
+    for (const key of this.tokenCache.keys()) {
+      if (toolName ? key === prefix : key.startsWith(prefix)) {
+        this.tokenCache.delete(key)
+      }
+    }
+  }
+
+  private getCachedToken(key: string): string | undefined {
+    const entry = this.tokenCache.get(key)
+    if (!entry) return undefined
+    if (Date.now() >= entry.expiresAtMs) {
+      this.tokenCache.delete(key)
+      return undefined
+    }
+    // Refresh LRU order.
+    this.tokenCache.delete(key)
+    this.tokenCache.set(key, entry)
+    return entry.token
+  }
+
+  private putCachedToken(key: string, token: string, ttlSec: number): void {
+    if (this.tokenCache.has(key)) {
+      this.tokenCache.delete(key)
+    } else if (this.tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+      const oldestKey = this.tokenCache.keys().next().value
+      if (oldestKey !== undefined) this.tokenCache.delete(oldestKey)
+    }
+    this.tokenCache.set(key, {
+      token,
+      expiresAtMs: Date.now() + ttlSec * 1000,
+    })
+  }
+
+  /**
+   * Build the full child `process.env` used by internal Workbench helpers (auth-flow
+   * and token-exchange) — strips `identity-shims` from PATH and applies adapter overrides.
+   */
+  buildHelperProcessEnv(resolved: ResolvedAdapterEnv): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...this.baseEnv }
+    for (const key of resolved.envUnset) {
+      delete env[key]
+    }
+    Object.assign(env, resolved.envSet)
+    env.PATH = stripShimsDirFromPath(env.PATH, this.shimsDir)
+    return env
+  }
+
+  async resolveToolEnv(options: {
+    readonly config: IdentitySandboxConfig
+    readonly tool: IdentityToolConfig
+    readonly member: MemberIdentityRecord
+    readonly paths: SandboxPaths
+    readonly signal?: AbortSignal
+    readonly visited?: ReadonlySet<string>
+  }): Promise<ResolvedAdapterEnv> {
+    const { config, tool, member, paths, signal } = options
+    const visited = options.visited ?? new Set<string>()
+    if (visited.has(tool.name)) {
+      throw new Error(`Circular identity tool dependency detected at "${tool.name}"`)
+    }
+    const nextVisited = new Set(visited)
+    nextVisited.add(tool.name)
+
+    const envSet: Record<string, string> = {}
+    const envUnset = new Set<string>(tool.stripEnvKeys ?? [])
+    const prependArgs = [...(tool.prependArgs ?? [])]
+
+    if (shouldIsolateHome(tool)) {
+      envSet.HOME = paths.homeDir
+      envSet.XDG_CONFIG_HOME = paths.xdgConfigDir
+      envSet.XDG_DATA_HOME = paths.xdgDataDir
+      envSet.XDG_CACHE_HOME = paths.xdgCacheDir
+    }
+
+    switch (tool.mode) {
+      case 'isolated-home':
+        break
+
+      case 'lark-cli': {
+        // Ensure macOS Application Support directory inside isolated HOME exists for file-backed key storage.
+        const macLarkSupportDir = join(paths.homeDir, 'Library', 'Application Support', 'lark-cli')
+        if (!existsSync(macLarkSupportDir)) {
+          mkdirSync(macLarkSupportDir, { recursive: true, mode: 0o700 })
+        }
+        break
+      }
+
+      case 'gh': {
+        const ghConfigDir = join(paths.xdgConfigDir, 'gh')
+        if (!existsSync(ghConfigDir)) {
+          mkdirSync(ghConfigDir, { recursive: true, mode: 0o700 })
+        }
+        envSet.GH_CONFIG_DIR = ghConfigDir
+        envSet.GH_PROMPT_DISABLED = '1'
+        break
+      }
+
+      case 'git': {
+        const gitConfigPath = syncSandboxGitConfig(member, paths, tool)
+        envSet.GIT_CONFIG_GLOBAL = gitConfigPath
+        envSet.GIT_TERMINAL_PROMPT = '0'
+        const authorName = member.gitName?.trim() || member.displayName?.trim()
+        if (authorName) {
+          envSet.GIT_AUTHOR_NAME = authorName
+          envSet.GIT_COMMITTER_NAME = authorName
+        }
+        if (member.gitEmail?.trim()) {
+          envSet.GIT_AUTHOR_EMAIL = member.gitEmail.trim()
+          envSet.GIT_COMMITTER_EMAIL = member.gitEmail.trim()
+        }
+        break
+      }
+
+      case 'profile-env': {
+        const key = tool.profileEnvKey!
+        const prefix = tool.profilePrefix ?? ''
+        envSet[key] = `${prefix}${member.slug}`
+        break
+      }
+
+      case 'token-exchange': {
+        const token = await this.resolveExchangedToken({
+          config,
+          tool,
+          member,
+          paths,
+          baseResolved: { envSet, envUnset: [...envUnset], prependArgs },
+          ...(signal ? { signal } : {}),
+          visited: nextVisited,
+        })
+        envSet[tool.targetEnvKey!] = token
+        break
+      }
+    }
+
+    if (tool.extraEnv) {
+      for (const [k, v] of Object.entries(tool.extraEnv)) {
+        envSet[k] = expandSandboxPlaceholders(v, member, paths)
+      }
+    }
+
+    // Remove any key from envUnset that we explicitly populated in envSet.
+    for (const k of Object.keys(envSet)) {
+      envUnset.delete(k)
+    }
+
+    return {
+      envSet,
+      envUnset: [...envUnset],
+      prependArgs,
+    }
+  }
+
+  private async resolveExchangedToken(options: {
+    readonly config: IdentitySandboxConfig
+    readonly tool: IdentityToolConfig
+    readonly member: MemberIdentityRecord
+    readonly paths: SandboxPaths
+    readonly baseResolved: ResolvedAdapterEnv
+    readonly signal?: AbortSignal
+    readonly visited: ReadonlySet<string>
+  }): Promise<string> {
+    const { config, tool, member, paths, signal, visited } = options
+    const cacheKey = `${member.unionId}\0${tool.name}`
+    const cached = this.getCachedToken(cacheKey)
+    if (cached) return cached
+
+    let sourceEnv: ResolvedAdapterEnv = options.baseResolved
+    if (tool.exchangeSourceTool) {
+      const sourceTool = config.tools.find((t) => t.name === tool.exchangeSourceTool)
+      if (!sourceTool) {
+        throw new Error(
+          `Token exchange source tool "${tool.exchangeSourceTool}" is not configured`,
+        )
+      }
+      sourceEnv = await this.resolveToolEnv({
+        config,
+        tool: sourceTool,
+        member,
+        paths,
+        ...(signal ? { signal } : {}),
+        visited,
+      })
+    }
+
+    const command = tool.exchangeCommand?.trim() || tool.exchangeSourceTool?.trim() || ''
+    const args = (tool.exchangeArgs ?? []).map((arg) =>
+      expandSandboxPlaceholders(arg, member, paths),
+    )
+    const childEnv = this.buildHelperProcessEnv(sourceEnv)
+    const res = await this.runner(command, args, {
+      env: childEnv,
+      timeoutMs: DEFAULT_SUBPROCESS_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
+    })
+    if (res.exitCode !== 0) {
+      const detail = (res.stderr || res.stdout).trim().slice(0, 300)
+      throw new Error(
+        `Token exchange failed for "${tool.name}" (exit ${res.exitCode})${detail ? `: ${detail}` : ''}`,
+      )
+    }
+
+    const token = parseExchangedTokenOutput(res.stdout, tool.exchangeJsonPath)
+    if (!token) {
+      throw new Error(`Token exchange for "${tool.name}" returned an empty token`)
+    }
+    const ttlSec = tool.exchangeCacheTtlSec ?? DEFAULT_TOKEN_CACHE_TTL_SEC
+    this.putCachedToken(cacheKey, token, ttlSec)
+    return token
+  }
+}
+
+export function parseExchangedTokenOutput(
+  stdout: string,
+  jsonPath?: string,
+): string | undefined {
+  const trimmed = stdout.trim()
+  if (!trimmed) return undefined
+  if (jsonPath) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return undefined
+    }
+    return extractJsonPath(parsed, jsonPath)
+  }
+  // If stdout is JSON with a common token field, extract it gracefully; otherwise treat single line as raw token.
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      for (const candidate of ['token', 'jwt', 'access_token', 'data.token', 'data.jwt']) {
+        const hit = extractJsonPath(parsed, candidate)
+        if (hit) return hit
+      }
+    } catch {
+      // Fall through to plain-text parsing.
+    }
+  }
+  const firstLine = trimmed.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim()
+  return firstLine || undefined
+}

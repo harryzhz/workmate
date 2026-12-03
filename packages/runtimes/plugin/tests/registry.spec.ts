@@ -237,4 +237,22 @@ describe('Config schema + registry', () => {
     await registry.dispose()
     expect(registry.resolveSessionIdByExternalId('ext-2005')).toBeUndefined()
   })
+
+  it('prepends identity-shims ahead of workmate bin in buildRuntimeEnv PATH', async () => {
+    const { buildRuntimeEnv } = await import('../src/runtime/config.js')
+    const prevHome = process.env.WORKMATE_HOME
+    try {
+      process.env.WORKMATE_HOME = '/tmp/wm-identity-path-check'
+      const [spec] = resolveRuntimeSpecs([])
+      const env = buildRuntimeEnv(spec!)
+      const parts = String(env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':')
+      const shimsIdx = parts.findIndex((p) => p.endsWith('/workmate/identity-shims') || p.endsWith('\\workmate\\identity-shims'))
+      const binIdx = parts.findIndex((p) => p.endsWith('/workmate/bin') || p.endsWith('\\workmate\\bin'))
+      expect(shimsIdx).toBe(0)
+      expect(binIdx).toBe(1)
+    } finally {
+      if (prevHome === undefined) delete process.env.WORKMATE_HOME
+      else process.env.WORKMATE_HOME = prevHome
+    }
+  })
 })

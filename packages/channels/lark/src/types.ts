@@ -1242,6 +1242,7 @@ export interface ParsedSlashCommand {
     | 'status'
     | 'model'
     | 'agent'
+    | 'auth'
     | 'console'
     | 'cot'
     | 'help'

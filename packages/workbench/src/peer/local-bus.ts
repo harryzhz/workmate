@@ -678,6 +678,7 @@ export class LocalPeerBus {
         batchAllHuman: false,
         senderName: sourceBot.name,
         ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
+        ...(originHuman?.unionId ? { originHumanUnionId: originHuman.unionId } : {}),
         ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
         workingDir,
         routeKey,

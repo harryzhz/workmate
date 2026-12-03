@@ -11,6 +11,8 @@ import {
   type ParsedSlashCommand,
 } from '@workmate/channel-lark'
 import type { IssuedConsoleLoginLink } from './console-login.js'
+import type { MemberIdentityService } from './identity/identity-service.js'
+import { handleIdentitySlashAuth } from './identity/slash-auth.js'
 import type { UserCancelTurnRequest, UserCancelTurnResult } from './inbound/turn-cancel.js'
 import type { PeerStopRequestInput, PeerStopResult } from './peer/types.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
@@ -21,6 +23,7 @@ export interface SlashCommandHost {
   readonly ctx: Context
   readonly store: LarkBridgeStore
   readonly runtimes: RuntimeCatalog
+  readonly identity?: MemberIdentityService
   unbindRoute(routeKey: string, options?: { archive?: boolean }): Promise<boolean>
   cancelRouteTurns?(input: UserCancelTurnRequest): Promise<UserCancelTurnResult>
   stopTargetPeer?(input: PeerStopRequestInput): Promise<PeerStopResult>
@@ -44,6 +47,8 @@ export interface SlashCommandInput {
   readonly rootId?: string
   readonly parentId?: string
   readonly senderOpenId?: string
+  readonly senderUnionId?: string
+  readonly senderName?: string
   readonly senderType?: 'user' | 'bot'
   readonly command: ParsedSlashCommand
   readonly routeKey: string
@@ -62,6 +67,7 @@ const P2P_HELP_TEXT = [
   '/status - 查看当前会话、工作区与接管链接',
   '/cot [on|off|status] - 查看或开关原生思考过程展示',
   '/console - 获取 WorkMate 控制台一次性登录链接（仅限管理员）',
+  '/auth [status|<工具名>|complete|verify|git|reset] - 查看或完成本人成员身份沙箱授权',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
@@ -76,6 +82,7 @@ const GROUP_HELP_TEXT = [
   '/model [模型 ID] [思考强度] - 查看当前会话可用模型，或仅切换当前会话模型（不改群默认配置）',
   '/cot [on|off|inherit|status] - 查看或开关本群思考过程展示（修改仅限管理员）',
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
+  '/auth [status|<工具名>|complete|verify|git|reset] - 查看或完成本人成员身份沙箱授权（链接仅私聊发送）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
@@ -205,6 +212,19 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       await reply('已停止当前任务。')
       return
     }
+    case 'auth':
+      await handleIdentitySlashAuth(host.identity, {
+        bot,
+        isGroupChat,
+        ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+        ...(input.senderUnionId ? { senderUnionId: input.senderUnionId } : {}),
+        ...(input.senderName ? { senderName: input.senderName } : {}),
+        ...(input.senderType ? { senderType: input.senderType } : {}),
+        args: command.args,
+        reply,
+        ...(input.sendDirectMessage ? { sendDirectMessage: input.sendDirectMessage } : {}),
+      })
+      return
     case 'console':
       await handleConsoleCommand(host, input, isGroupChat)
       return

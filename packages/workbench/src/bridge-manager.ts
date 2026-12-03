@@ -52,6 +52,7 @@ import {
   markBridgeHotReloadSwap,
   sweepUnclaimedDetachedHandles,
 } from './hot-reload-handoff.js'
+import { MemberIdentityService } from './identity/identity-service.js'
 import { InboundPipeline } from './inbound-pipeline.js'
 import { InstanceLock } from './instance-lock.js'
 import { MemoryService } from './memory-service.js'
@@ -140,6 +141,7 @@ export class LarkBridgeManager {
   readonly runtimes: RuntimeCatalog
   readonly schedules: ScheduleNotifier
   readonly memory: MemoryService
+  readonly identity: MemberIdentityService
   readonly dreaming: DreamingService
   readonly reminders: ProactiveReminderService
   readonly approvals: FeishuApprovalService
@@ -326,6 +328,16 @@ export class LarkBridgeManager {
       syncGroupWorkspace: (botId, chatId) => this.syncGroupWorkspace(botId, chatId),
     })
 
+    this.identity = new MemberIdentityService({
+      dataDir: config.dataDir,
+      endpointFile: this.cliAuth.endpointFile,
+      db: store.db,
+      logger: ctx.logger,
+      resolveCliSessionIdentity: (rawSessionId, extSessionId) =>
+        this.facade.resolveCliSessionIdentity(rawSessionId, extSessionId),
+      getExecutingTurnContext: (sessionId) => this.inbound.getExecutingTurnContext(sessionId),
+    })
+
     this.inbound = new InboundPipeline({
       ctx,
       dataDir: config.dataDir,
@@ -339,6 +351,7 @@ export class LarkBridgeManager {
         ? { listenerDebounceOverrideMs: config.listenerDebounceOverrideMs }
         : {}),
       memory: this.memory,
+      identity: this.identity,
       triage: this.triage,
       peerCollab: this.peerCollab,
       titleGuard: this.titleGuard,
@@ -588,6 +601,7 @@ export class LarkBridgeManager {
         ? { syncGlobalPaths: this.config.syncGlobalCliAndSkill }
         : {}),
     })
+    this.identity.syncShims()
   }
 
   async start(): Promise<void> {
@@ -797,6 +811,7 @@ export class LarkBridgeManager {
   async stop(): Promise<void> {
     this.phase = 'stopping'
     this.disposed = true
+    this.identity.dispose()
     const preserveLiveAgents = isBridgeHotReloadSwapping(this.config.dataDir)
     // 1. Snapshot recoverable in-flight turns to SQLite BEFORE aborting handles so
     //    no turn is prematurely failed or stripped of its Feishu reaction. During a

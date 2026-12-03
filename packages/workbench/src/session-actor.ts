@@ -24,6 +24,7 @@ interface WaitingBatch<T> {
   readonly followerResolvers: Array<(outcome: 'follower' | 'aborted') => void>
   readonly abortController: AbortController
   readonly checkEmpty: () => void
+  readonly coalesceGroupKey?: string
 }
 
 /**
@@ -73,6 +74,12 @@ export class SessionActor {
     item: T,
     options: {
       readonly coalesce: boolean
+      /**
+       * Optional isolation key (e.g. sender union/open ID). Only queued items with the
+       * exact same key coalesce into the same batch; a different key seals the waiting
+       * batch and queues sequentially behind it.
+       */
+      readonly coalesceGroupKey?: string
       readonly signal: AbortSignal
       readonly itemSignal?: AbortSignal
       readonly isAborted: () => boolean
@@ -104,48 +111,58 @@ export class SessionActor {
       this.waitingBatch &&
       !this.waitingBatch.abortController.signal.aborted
     ) {
-      const batch = this.waitingBatch as WaitingBatch<T>
-      const entry: WaitingBatchEntry<T> = {
-        item,
-        ...(options.itemSignal ? { itemSignal: options.itemSignal } : {}),
-        isAborted: options.isAborted,
+      const canJoinBatch =
+        options.coalesceGroupKey === undefined &&
+        this.waitingBatch.coalesceGroupKey === undefined
+          ? true
+          : this.waitingBatch.coalesceGroupKey === options.coalesceGroupKey
+      if (canJoinBatch) {
+        const batch = this.waitingBatch as WaitingBatch<T>
+        const entry: WaitingBatchEntry<T> = {
+          item,
+          ...(options.itemSignal ? { itemSignal: options.itemSignal } : {}),
+          isAborted: options.isAborted,
+        }
+        batch.entries.push(entry)
+        const outcome = await new Promise<'follower' | 'aborted'>((resolve) => {
+          let settled = false
+          const done = (result: 'follower' | 'aborted') => {
+            if (settled) return
+            settled = true
+            options.signal.removeEventListener('abort', onGlobalAbort)
+            options.itemSignal?.removeEventListener('abort', onItemAbort)
+            resolve(result)
+          }
+          const onGlobalAbort = () => {
+            entry.removed = true
+            batch.checkEmpty()
+            done('follower')
+          }
+          const onItemAbort = () => {
+            entry.removed = true
+            batch.checkEmpty()
+            done('aborted')
+          }
+          if (options.itemSignal?.aborted || options.isAborted()) {
+            onItemAbort()
+            return
+          }
+          if (options.signal.aborted || this.isTerminated) {
+            onGlobalAbort()
+            return
+          }
+          options.signal.addEventListener('abort', onGlobalAbort, { once: true })
+          options.itemSignal?.addEventListener('abort', onItemAbort, { once: true })
+          batch.followerResolvers.push(done)
+        })
+        if (outcome === 'aborted') {
+          return { role: 'aborted', orphanedItems: [item] }
+        }
+        return { role: 'follower' }
       }
-      batch.entries.push(entry)
-      const outcome = await new Promise<'follower' | 'aborted'>((resolve) => {
-        let settled = false
-        const done = (result: 'follower' | 'aborted') => {
-          if (settled) return
-          settled = true
-          options.signal.removeEventListener('abort', onGlobalAbort)
-          options.itemSignal?.removeEventListener('abort', onItemAbort)
-          resolve(result)
-        }
-        const onGlobalAbort = () => {
-          entry.removed = true
-          batch.checkEmpty()
-          done('follower')
-        }
-        const onItemAbort = () => {
-          entry.removed = true
-          batch.checkEmpty()
-          done('aborted')
-        }
-        if (options.itemSignal?.aborted || options.isAborted()) {
-          onItemAbort()
-          return
-        }
-        if (options.signal.aborted || this.isTerminated) {
-          onGlobalAbort()
-          return
-        }
-        options.signal.addEventListener('abort', onGlobalAbort, { once: true })
-        options.itemSignal?.addEventListener('abort', onItemAbort, { once: true })
-        batch.followerResolvers.push(done)
-      })
-      if (outcome === 'aborted') {
-        return { role: 'aborted', orphanedItems: [item] }
-      }
-      return { role: 'follower' }
+      // Different coalesceGroupKey arrived: seal previous batch so subsequent messages
+      // from the new sender coalesce into their own FIFO batch instead of mixing senders.
+      this.waitingBatch = null
     }
 
     const leaderEntry: WaitingBatchEntry<T> = {
@@ -174,6 +191,9 @@ export class SessionActor {
         followerResolvers: [],
         abortController: batchController,
         checkEmpty: checkBatchEmpty,
+        ...(options.coalesceGroupKey !== undefined
+          ? { coalesceGroupKey: options.coalesceGroupKey }
+          : {}),
       }
       this.waitingBatch = ownedBatch as WaitingBatch<unknown>
     }

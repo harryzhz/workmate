@@ -262,13 +262,18 @@ workmate group update <botId> <chatId> [--enable|--disable] [--cwd <dir>] \
 workmate group reset <botId> <chatId>
 workmate group collab candidates <botId> <chatId>
 
-# 3) 渠道开放平台与用户 OAuth 认证（auth）
+# 3) 渠道开放平台与用户 OAuth 认证（auth）及成员身份沙箱（identity）
 workmate auth status [--refresh]
 workmate auth open-platform login [--wait] [--qr-out ./.workmate/tmp/open-qr.png]
 workmate auth open-platform logout | apps
 workmate auth user login <botId> [--wait] [--qr-out ./.workmate/tmp/user-qr.png]
 workmate auth user revoke <botId>
 workmate auth job <jobId> [--wait] [--qr-out <path.png>]
+workmate identity status | enable | disable | me
+workmate identity tool list | upsert --name <cmd> --mode <isolated-home|profile-env|token-exchange|lark-cli|git|gh> | remove <cmd>
+workmate identity member list | upsert --union-id <unionId> | reset <unionId|slug> [--tool <cmd>]
+workmate identity auth <begin|complete|verify|grant> --member <unionId|slug> --tool <cmd>
+workmate identity audit [--member <unionId>] [--tool <cmd>] [--limit <n>]
 
 # 4) 运行时、并发上限与自定义 Profile（runtime）
 workmate runtime list

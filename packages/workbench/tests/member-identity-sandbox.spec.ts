@@ -1,0 +1,858 @@
+import { spawn } from 'node:child_process'
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { delimiter, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, describe, expect, it } from 'vitest'
+import { parseSlashCommand, type LarkBotConfig } from '@workmate/channel-lark'
+import { SessionIdentityError } from '../src/agent-tool-facade.js'
+import {
+  MemberIdentityService,
+  buildIdentityShimContent,
+  deriveMemberSlug,
+  parseAuthChallengeOutput,
+  parseExchangedTokenOutput,
+  syncIdentityShims,
+  validateToolName,
+  type SandboxCommandRunner,
+} from '../src/identity/index.js'
+import { handleIdentitySlashAuth } from '../src/identity/slash-auth.js'
+import {
+  TurnStateRegistry,
+  buildExecutingTurnContext,
+  type ExecutingTurnContext,
+} from '../src/inbound/turn-state-registry.js'
+import { LARK_API_ROUTER } from '../src/routes/index.js'
+import { SessionActor } from '../src/session-actor.js'
+import { BridgeDatabase } from '../src/storage/database.js'
+
+function spawnAsync(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(command, [...args], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk)
+    })
+    child.on('error', rejectPromise)
+    child.on('close', (code) => {
+      resolvePromise({ status: code, stdout, stderr })
+    })
+  })
+}
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'wm-identity-test-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function makeTestBot(overrides: Partial<LarkBotConfig> = {}): LarkBotConfig {
+  return {
+    id: 'bot-alpha',
+    name: 'Alpha',
+    enabled: true,
+    larkAppId: 'cli_test_alpha',
+    larkAppSecret: 'test-secret-value',
+    workingDir: '/Users/demo/project',
+    agentPreset: 'codex',
+    dmPolicy: 'open',
+    groupPolicy: 'open',
+    allowedUsers: [],
+    allowedUserProfiles: [],
+    adminUsers: ['ou_admin_1'],
+    adminUserProfiles: [],
+    cotEnabled: false,
+    cotToolResultEnabled: false,
+    ...overrides,
+  } as LarkBotConfig
+}
+
+function createHarness(options?: {
+  readonly commandRunner?: SandboxCommandRunner
+  readonly executingTurns?: Map<string, ExecutingTurnContext>
+  readonly externalToCanonical?: Map<string, string>
+}) {
+  const workmateHome = makeTempDir()
+  const dataDir = join(workmateHome, 'workmate')
+  const endpointFile = join(dataDir, 'cli-endpoint.json')
+  const db = new BridgeDatabase(join(dataDir, 'workmate.db'))
+  const executingTurns = options?.executingTurns ?? new Map<string, ExecutingTurnContext>()
+  const externalToCanonical = options?.externalToCanonical ?? new Map<string, string>()
+
+  const service = new MemberIdentityService({
+    dataDir,
+    endpointFile,
+    db,
+    ...(options?.commandRunner ? { commandRunner: options.commandRunner } : {}),
+    resolveCliSessionIdentity: (rawSessionId, extSessionId) => {
+      const trimmedRaw = rawSessionId?.trim() || undefined
+      const trimmedExt = extSessionId?.trim() || undefined
+      if (!trimmedRaw && !trimmedExt) {
+        return { provided: false, unresolved: false }
+      }
+      const primary = trimmedRaw?.startsWith('ext:')
+        ? externalToCanonical.get(trimmedRaw.slice(4))
+        : trimmedRaw
+      const extCanonical = trimmedExt ? externalToCanonical.get(trimmedExt) : undefined
+      if (primary && extCanonical && primary !== extCanonical) {
+        throw new SessionIdentityError(
+          'session_identity_mismatch',
+          'session identity conflict',
+          409,
+        )
+      }
+      const canonical = primary ?? extCanonical
+      return {
+        ...(canonical ? { canonicalSessionId: canonical } : {}),
+        provided: true,
+        unresolved: !canonical,
+        rawSessionId: trimmedRaw ?? `ext:${trimmedExt}`,
+        ...(trimmedExt ? { externalSessionId: trimmedExt } : {}),
+      }
+    },
+    getExecutingTurnContext: (sid) => executingTurns.get(sid),
+  })
+
+  return { workmateHome, dataDir, endpointFile, db, service, executingTurns, externalToCanonical }
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('member identity sandbox — schema, validation & adapters', () => {
+  it('validates tool names and blocks reserved commands and path traversal', () => {
+    expect(validateToolName('lark-cli')).toBe('lark-cli')
+    expect(validateToolName('custom_cli.v2')).toBe('custom_cli.v2')
+    expect(() => validateToolName('workmate')).toThrow(/reserved/i)
+    expect(() => validateToolName('sh')).toThrow(/reserved/i)
+    expect(() => validateToolName('node')).toThrow(/reserved/i)
+    expect(() => validateToolName('../evil')).toThrow(/Invalid/)
+    expect(() => validateToolName('bin/tool')).toThrow(/Invalid/)
+  })
+
+  it('derives deterministic collision-safe member slugs', () => {
+    const first = deriveMemberSlug('on_alice', 'Alex Chen')
+    expect(first).toBe('alex-chen')
+    const second = deriveMemberSlug('on_alice_2', 'Alex Chen', new Set([first]))
+    expect(second).not.toBe(first)
+    expect(second.startsWith('alex-chen-')).toBe(true)
+    const nonAscii = deriveMemberSlug('on_lin', '林晓')
+    expect(nonAscii).toMatch(/^u-[a-f0-9]{8}$/)
+  })
+
+  it('enforces fail-closed resolution for disabled/unauthenticated/non-human/ambiguous turns', async () => {
+    const { db, service, executingTurns } = createHarness()
+    try {
+      // Disabled by default -> passthrough
+      const disabledRes = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        sessionId: 'sess-1',
+      })
+      expect(disabledRes).toEqual({
+        allowed: true,
+        passthrough: true,
+        toolName: 'lark-cli',
+      })
+
+      service.updateConfig({ enabled: true })
+
+      // Host operator without session -> passthrough
+      const hostRes = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        isHostOperator: true,
+      })
+      expect(hostRes.allowed).toBe(true)
+      expect(hostRes.passthrough).toBe(true)
+
+      // Missing session from non-host caller -> denied fail-closed
+      const noSessionRes = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        isHostOperator: false,
+      })
+      expect(noSessionRes.allowed).toBe(false)
+      expect(noSessionRes.code).toBe('missing_session_context')
+
+      // Non-human turn (schedule/reminder with no active human turn) -> denied
+      const nonHumanRes = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        sessionId: 'sess-schedule',
+      })
+      expect(nonHumanRes.allowed).toBe(false)
+      expect(nonHumanRes.code).toBe('non_human_turn_denied')
+
+      // Mixed-sender batch -> denied as ambiguous
+      executingTurns.set('sess-mixed', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_alice', 'ou_bob'],
+        batchSenderUnionIds: ['on_alice', 'on_bob'],
+        routeKey: 'r1',
+        messageId: 'om_1',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      const mixedRes = await service.resolveForExecution({
+        toolName: 'git',
+        sessionId: 'sess-mixed',
+      })
+      expect(mixedRes.allowed).toBe(false)
+      expect(mixedRes.code).toBe('ambiguous_batch_sender')
+
+      // Single human without lark-cli grant -> auth_required
+      executingTurns.set('sess-alice', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderName: 'Alex Chen',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_alice'],
+        batchSenderUnionIds: ['on_alice'],
+        routeKey: 'r2',
+        messageId: 'om_2',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      const unauthRes = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        sessionId: 'sess-alice',
+      })
+      expect(unauthRes.allowed).toBe(false)
+      expect(unauthRes.code).toBe('auth_required')
+      expect(unauthRes.authHint).toBe('/auth lark-cli')
+
+      // Grant lark-cli -> allowed with isolated HOME & stripped host app env
+      service.markGrantAuthorized({
+        unionIdOrSlug: 'on_alice',
+        toolName: 'lark-cli',
+        accountLabel: 'Alex Chen',
+      })
+      const okRes = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        sessionId: 'sess-alice',
+      })
+      expect(okRes.allowed).toBe(true)
+      expect(okRes.member?.slug).toBe('alex-chen')
+      expect(okRes.envSet?.HOME).toContain(join('identities', 'alex-chen', 'home'))
+      expect(okRes.envUnset).toContain('FEISHU_APP_SECRET')
+
+      // Audit log captured all outcomes
+      const audits = service.listAuditEvents({ limit: 20 })
+      expect(audits.some((e) => e.outcome === 'auth_required' && e.toolName === 'lark-cli')).toBe(
+        true,
+      )
+      expect(audits.some((e) => e.outcome === 'allowed' && e.toolName === 'lark-cli')).toBe(true)
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('propagates canonical union_id across bots and peer-ask delegations', async () => {
+    const { db, service, executingTurns } = createHarness()
+    try {
+      service.updateConfig({ enabled: true })
+      // Seed telemetry_sender_profiles mapping two different bot-scoped open_ids to the same union_id
+      db.prepare(
+        `INSERT INTO telemetry_sender_profiles (bot_id, open_id, union_id, name, sender_type, updated_at_ms)
+         VALUES (?, ?, ?, ?, 'user', ?)`,
+      ).run('bot-a', 'ou_botA_sam', 'on_sam_canonical', 'Sam', Date.now())
+      db.prepare(
+        `INSERT INTO telemetry_sender_profiles (bot_id, open_id, union_id, name, sender_type, updated_at_ms)
+         VALUES (?, ?, ?, ?, 'user', ?)`,
+      ).run('bot-b', 'ou_botB_sam', 'on_sam_canonical', 'Sam', Date.now())
+
+      service.ensureMember({
+        unionId: 'on_sam_canonical',
+        displayName: 'Sam',
+        gitName: 'Sam Dev',
+        gitEmail: 'sam@example.com',
+      })
+
+      // Peer-ask turn on bot-b triggered by bot-a on behalf of Sam
+      executingTurns.set('sess-peer', {
+        botId: 'bot-b',
+        larkAppId: 'cli_test_b',
+        chatId: 'oc_team',
+        chatType: 'group',
+        trigger: 'peer-ask',
+        senderOpenId: 'ou_botA',
+        senderType: 'bot',
+        batchAllHuman: false,
+        originHumanOpenId: 'ou_botB_sam',
+        originHumanUnionId: 'on_sam_canonical',
+        originHumanName: 'Sam',
+        routeKey: 'r-peer',
+        messageId: 'ask_1',
+        replyMode: 'new-topic',
+        replyInThread: true,
+      })
+
+      const gitRes = await service.resolveForExecution({
+        toolName: 'git',
+        sessionId: 'sess-peer',
+      })
+      expect(gitRes.allowed).toBe(true)
+      expect(gitRes.member?.unionId).toBe('on_sam_canonical')
+      expect(gitRes.envSet?.GIT_AUTHOR_NAME).toBe('Sam Dev')
+      expect(gitRes.envSet?.GIT_AUTHOR_EMAIL).toBe('sam@example.com')
+      expect(gitRes.envSet?.GIT_CONFIG_GLOBAL).toContain(join('identities', 'sam', 'git', 'gitconfig'))
+      const gitConfigContent = readFileSync(gitRes.envSet!.GIT_CONFIG_GLOBAL!, 'utf8')
+      expect(gitConfigContent).toContain('name = "Sam Dev"')
+      expect(gitConfigContent).toContain('email = "sam@example.com"')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('supports profile-env + chained token-exchange with bounded TTL caching and invalidation', async () => {
+    let exchangeCalls = 0
+    const mockRunner: SandboxCommandRunner = async (command, args, opts) => {
+      exchangeCalls += 1
+      expect(command).toBe('corp-cli')
+      expect(args).toEqual(['auth', 'get-repo-token'])
+      expect(opts.env.CORP_CLI_PROFILE).toBe('lin-xiao')
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ data: { token: `ephemeral-token-${exchangeCalls}` } }),
+        stderr: '',
+      }
+    }
+
+    const { db, service, executingTurns } = createHarness({ commandRunner: mockRunner })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_CLI_PROFILE',
+        isolateHome: true,
+        requireAuth: true,
+        authBeginArgs: ['--json', 'auth', 'login', '--begin'],
+        authCompleteArgs: ['--json', 'auth', 'login', '--complete', '${TOKEN}'],
+        authStatusArgs: ['--json', 'auth', 'status'],
+      })
+      service.upsertTool({
+        name: 'repo-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        targetEnvKey: 'REPO_CLI_USER_TOKEN',
+        exchangeSourceTool: 'corp-cli',
+        exchangeArgs: ['auth', 'get-repo-token'],
+        exchangeJsonPath: 'data.token',
+        exchangeCacheTtlSec: 300,
+        isolateHome: true,
+        requireAuth: true,
+      })
+
+      service.ensureMember({ unionId: 'on_lin', slug: 'lin-xiao', displayName: 'Lin Xiao' })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_lin', toolName: 'corp-cli' })
+
+      executingTurns.set('sess-lin', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_lin',
+        senderUnionId: 'on_lin',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_lin'],
+        batchSenderUnionIds: ['on_lin'],
+        routeKey: 'r-lin',
+        messageId: 'om_lin',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+
+      // First resolve executes exchange helper; second hits cache
+      const first = await service.resolveForExecution({
+        toolName: 'repo-cli',
+        sessionId: 'sess-lin',
+      })
+      const second = await service.resolveForExecution({
+        toolName: 'repo-cli',
+        sessionId: 'sess-lin',
+      })
+      expect(first.allowed).toBe(true)
+      expect(first.envSet?.REPO_CLI_USER_TOKEN).toBe('ephemeral-token-1')
+      expect(second.envSet?.REPO_CLI_USER_TOKEN).toBe('ephemeral-token-1')
+      expect(exchangeCalls).toBe(1)
+
+      // Reset clears cache and revokes grant
+      service.resetMember('on_lin', 'repo-cli')
+      const third = await service.resolveForExecution({
+        toolName: 'repo-cli',
+        sessionId: 'sess-lin',
+      })
+      // Still authorized via exchangeSourceTool (`corp-cli`), refreshes token!
+      expect(third.allowed).toBe(true)
+      expect(third.envSet?.REPO_CLI_USER_TOKEN).toBe('ephemeral-token-2')
+      expect(exchangeCalls).toBe(2)
+
+      // Non-human service override works when explicitly enabled
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_CLI_PROFILE',
+        serviceIdentityOverride: { CORP_AUTH_AS: 'app' },
+      })
+      service.updateConfig({ allowNonHumanServiceIdentity: true })
+      const serviceRes = await service.resolveForExecution({
+        toolName: 'corp-cli',
+        sessionId: 'sess-cron',
+      })
+      expect(serviceRes.allowed).toBe(true)
+      expect(serviceRes.envSet?.CORP_AUTH_AS).toBe('app')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('parses auth challenges and runs remote begin/complete/verify + /auth DM-only delivery', async () => {
+    expect(
+      parseAuthChallengeOutput(
+        JSON.stringify({
+          verification_uri_complete: 'https://auth.example.com/device?code=ABCD-1234',
+          user_code: 'ABCD-1234',
+          device_code: 'dev-code-xyz',
+          expires_in: 300,
+        }),
+      ),
+    ).toMatchObject({
+      verificationUrl: 'https://auth.example.com/device?code=ABCD-1234',
+      userCode: 'ABCD-1234',
+      deviceCode: 'dev-code-xyz',
+    })
+    expect(parseExchangedTokenOutput('  raw-token-value\n')).toBe('raw-token-value')
+    expect(parseSlashCommand('/auth lark-cli')).toEqual({ name: 'auth', args: 'lark-cli' })
+
+    const calls: Array<{ cmd: string; args: readonly string[] }> = []
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      calls.push({ cmd, args })
+      if (args.includes('--no-wait')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_uri_complete: 'https://auth.example.com/verify?c=9999',
+            user_code: '9999',
+            device_code: 'dev-9999',
+          }),
+          stderr: '',
+        }
+      }
+      if (args.includes('--device-code')) {
+        expect(args).toContain('dev-9999')
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ name: 'Alex Chen' }),
+          stderr: '',
+        }
+      }
+      if (args[0] === 'whoami') {
+        return { exitCode: 0, stdout: JSON.stringify({ name: 'Alex Chen' }), stderr: '' }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+    }
+
+    const { db, service } = createHarness({ commandRunner: mockRunner })
+    try {
+      service.updateConfig({ enabled: true })
+      const bot = makeTestBot()
+      const groupReplies: string[] = []
+      const dms: Array<{ openId: string; text: string }> = []
+
+      // Trigger `/auth lark-cli` from a group chat -> link MUST go to DM, NEVER group reply
+      await handleIdentitySlashAuth(service, {
+        bot,
+        isGroupChat: true,
+        senderOpenId: 'ou_alex',
+        senderUnionId: 'on_alex',
+        senderName: 'Alex Chen',
+        senderType: 'user',
+        args: 'lark-cli',
+        reply: async (t) => {
+          groupReplies.push(t)
+        },
+        sendDirectMessage: async (openId, text) => {
+          dms.push({ openId, text })
+        },
+      })
+
+      expect(dms).toHaveLength(1)
+      expect(dms[0]!.openId).toBe('ou_alex')
+      expect(dms[0]!.text).toContain('https://auth.example.com/verify?c=9999')
+      expect(groupReplies[0]).not.toContain('https://auth.example.com')
+      expect(groupReplies[0]).toContain('私聊')
+
+      // Complete & verify in DM
+      const dmReplies: string[] = []
+      await handleIdentitySlashAuth(service, {
+        bot,
+        isGroupChat: false,
+        senderOpenId: 'ou_alex',
+        senderUnionId: 'on_alex',
+        senderType: 'user',
+        args: 'complete lark-cli',
+        reply: async (t) => {
+          dmReplies.push(t)
+        },
+      })
+      expect(dmReplies[0]).toContain('已完成')
+
+      await handleIdentitySlashAuth(service, {
+        bot,
+        isGroupChat: false,
+        senderOpenId: 'ou_alex',
+        senderUnionId: 'on_alex',
+        senderType: 'user',
+        args: 'status',
+        reply: async (t) => {
+          dmReplies.push(t)
+        },
+      })
+      expect(dmReplies[1]).toContain('lark-cli')
+      expect(dmReplies[1]).toContain('已授权')
+      expect(calls.length).toBeGreaterThanOrEqual(2)
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+})
+
+describe('cross-sender batch splitting & steer union_id tainting', () => {
+  it('splits queued batches by coalesceGroupKey while still coalescing same-sender follow-ups', async () => {
+    const actor = new SessionActor('sess-group')
+    actor.state = 'running'
+    const ac = new AbortController()
+
+    // Occupy the active slot first
+    const holdRelease = await actor.acquireTurnSlot(ac.signal, () => false)
+    expect(holdRelease).toBeDefined()
+
+    const alice1Promise = actor.acquireCoalescedTurnSlot('alice-1', {
+      coalesce: true,
+      coalesceGroupKey: 'on_alice',
+      signal: ac.signal,
+      isAborted: () => false,
+    })
+    const alice2Promise = actor.acquireCoalescedTurnSlot('alice-2', {
+      coalesce: true,
+      coalesceGroupKey: 'on_alice',
+      signal: ac.signal,
+      isAborted: () => false,
+    })
+    // Bob arrives with a different key -> must NOT join Alice's batch!
+    const bob1Promise = actor.acquireCoalescedTurnSlot('bob-1', {
+      coalesce: true,
+      coalesceGroupKey: 'on_bob',
+      signal: ac.signal,
+      isAborted: () => false,
+    })
+    const bob2Promise = actor.acquireCoalescedTurnSlot('bob-2', {
+      coalesce: true,
+      coalesceGroupKey: 'on_bob',
+      signal: ac.signal,
+      isAborted: () => false,
+    })
+
+    // Release active turn -> Alice's batch acquires slot first
+    holdRelease!()
+    const aliceSlot = await alice1Promise
+    expect(aliceSlot.role).toBe('leader')
+    if (aliceSlot.role === 'leader') {
+      expect(aliceSlot.items).toEqual(['alice-1', 'alice-2'])
+      aliceSlot.finishBatch()
+      aliceSlot.release()
+    }
+    expect((await alice2Promise).role).toBe('follower')
+
+    // Bob's batch acquires slot second with both of Bob's messages coalesced
+    const bobSlot = await bob1Promise
+    expect(bobSlot.role).toBe('leader')
+    if (bobSlot.role === 'leader') {
+      expect(bobSlot.items).toEqual(['bob-1', 'bob-2'])
+      bobSlot.finishBatch()
+      bobSlot.release()
+    }
+    expect((await bob2Promise).role).toBe('follower')
+  })
+
+  it('tracks batchSenderUnionIds in ExecutingTurnContext and taints/rolls back on steer', () => {
+    const bot = makeTestBot()
+    const ctx = buildExecutingTurnContext(
+      bot,
+      {
+        messageId: 'om_1',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderType: 'user',
+        text: 'hello',
+        mentions: [],
+        imageKeys: [],
+        fileKeys: [],
+        receivedAtMs: Date.now(),
+      } as never,
+      {
+        action: 'agent',
+        trigger: 'mention',
+        routeKey: 'r1',
+        workingDir: '/Users/demo/project',
+        workspaceName: 'demo',
+        agentPreset: 'codex',
+        replyMode: 'reply',
+        sessionMode: 'thread',
+        allowSilentEmptyReply: false,
+        autoCloseAfterCompletion: false,
+      } as never,
+    )
+    expect(ctx.senderUnionId).toBe('on_alice')
+    expect(ctx.batchSenderUnionIds).toEqual(['on_alice'])
+
+    const registry = new TurnStateRegistry()
+    registry.executingTurnBySession.set('sess-1', ctx)
+    const rollback = registry.taintExecutingTurnForSteer('sess-1', {
+      senderType: 'user',
+      senderOpenId: 'ou_bob',
+      senderUnionId: 'on_bob',
+    })
+    expect(registry.executingTurnBySession.get('sess-1')?.batchSenderUnionIds).toEqual([
+      'on_alice',
+      'on_bob',
+    ])
+    rollback()
+    expect(registry.executingTurnBySession.get('sess-1')?.batchSenderUnionIds).toEqual(['on_alice'])
+  })
+})
+
+describe('real subprocess identity shim E2E & route policy registration', () => {
+  it('registers all identity routes with explicit fail-closed auth policies', () => {
+    const matchedResolve = LARK_API_ROUTER.match('POST', ['agent', 'identity', 'resolve'])
+    expect(matchedResolve?.definition.policy).toBe('owner_or_cli')
+    const matchedConfig = LARK_API_ROUTER.match('PUT', ['identity', 'config'])
+    expect(matchedConfig?.definition.policy).toBe('console_admin')
+    const matchedDeleteTool = LARK_API_ROUTER.match('DELETE', ['identity', 'tools', 'demo-cli'])
+    expect(matchedDeleteTool?.definition.policy).toBe('console_admin_destructive')
+    const matchedReset = LARK_API_ROUTER.match('POST', ['identity', 'members', 'on_alice', 'reset'])
+    expect(matchedReset?.definition.policy).toBe('console_admin_destructive')
+  })
+
+  it('executes real shim binary -> HTTP resolve -> isolated env & fail-closed rejection', async () => {
+    const rootDir = makeTempDir('wm-shim-e2e-')
+    const dataDir = join(rootDir, 'workmate')
+    const fakeHostBinDir = join(rootDir, 'host-bin')
+    const cliEntry = resolve(
+      fileURLToPath(import.meta.url),
+      '../../../../dist/workmate.mjs',
+    )
+    expect(existsSync(cliEntry)).toBe(true)
+
+    // Create a fake host CLI binary that prints its effective HOME & MY_PROFILE
+    const fakeToolPath = join(fakeHostBinDir, 'demo-tool')
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(fakeHostBinDir, { recursive: true })
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(
+      fakeToolPath,
+      [
+        '#!/bin/sh',
+        'echo "REAL_HOME=$HOME|PROFILE=${DEMO_PROFILE:-unset}|HOST_SECRET=${HOST_SECRET:-unset}|ARGS=$*"',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+    chmodSync(fakeToolPath, 0o755)
+
+    // Start local workbench mock HTTP server backed by real MemberIdentityService
+    const db = new BridgeDatabase(join(dataDir, 'workmate.db'))
+    const executingTurns = new Map<string, ExecutingTurnContext>()
+    const endpointFile = join(dataDir, 'cli-endpoint.json')
+    const token = 'test-cli-bearer-token-0123456789abcdef'
+
+    const service = new MemberIdentityService({
+      dataDir,
+      endpointFile,
+      db,
+      cliEntry,
+      resolveCliSessionIdentity: (raw) =>
+        raw ? { canonicalSessionId: raw, provided: true, unresolved: false, rawSessionId: raw } : { provided: false, unresolved: false },
+      getExecutingTurnContext: (sid) => executingTurns.get(sid),
+    })
+
+    service.updateConfig({ enabled: true })
+    service.upsertTool({
+      name: 'demo-tool',
+      enabled: true,
+      mode: 'profile-env',
+      profileEnvKey: 'DEMO_PROFILE',
+      isolateHome: true,
+      requireAuth: true,
+      stripEnvKeys: ['HOST_SECRET'],
+    })
+    service.ensureMember({ unionId: 'on_alice', slug: 'alice', displayName: 'Alice' })
+    service.markGrantAuthorized({ unionIdOrSlug: 'on_alice', toolName: 'demo-tool' })
+
+    const server = createServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${token}`) {
+        res.statusCode = 401
+        res.end(JSON.stringify({ ok: false, allowed: false }))
+        return
+      }
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(c as Buffer))
+      req.on('end', () => {
+        void (async () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+            toolName?: string
+            sessionId?: string
+          }
+          const result = await service.resolveForExecution({
+            toolName: body.toolName ?? '',
+            sessionId: (req.headers['x-workmate-session-id'] as string) || body.sessionId,
+            externalSessionId: req.headers['x-workmate-external-session-id'] as string | undefined,
+          })
+          res.setHeader('content-type', 'application/json')
+          res.statusCode = result.allowed ? 200 : 403
+          res.end(JSON.stringify({ ok: result.allowed, ...result }))
+        })()
+      })
+    })
+
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    try {
+      const port = (server.address() as AddressInfo).port
+      writeFileSync(
+        endpointFile,
+        JSON.stringify({
+          apiBaseUrl: `http://127.0.0.1:${port}/api/workmate`,
+          publicBaseUrl: `http://127.0.0.1:${port}`,
+          token,
+        }),
+        'utf8',
+      )
+
+      const shimsReport = service.syncShims()
+      expect(shimsReport.installed).toContain('demo-tool')
+
+      // Check shim content generation helper directly
+      const shimFile = buildIdentityShimContent({
+        toolName: 'demo-tool',
+        endpointFile,
+        cliEntry,
+        shimsDir: shimsReport.shimsDir,
+        platform: 'darwin',
+      })
+      expect(shimFile.content).toContain('_identity-shim "demo-tool"')
+
+      // 1) Authorized member Alice runs `demo-tool hello` via PATH shim
+      executingTurns.set('sess-alice', {
+        botId: 'bot-1',
+        larkAppId: 'cli_test',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_alice'],
+        batchSenderUnionIds: ['on_alice'],
+        routeKey: 'r1',
+        messageId: 'om_1',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+
+      const okRun = await spawnAsync('demo-tool', ['hello', 'world'], {
+        ...process.env,
+        PATH: [shimsReport.shimsDir, fakeHostBinDir, process.env.PATH ?? ''].join(delimiter),
+        DSH_SESSION_ID: 'sess-alice',
+        HOST_SECRET: 'host-owner-secret-must-be-stripped',
+      })
+      expect(okRun.status).toBe(0)
+      expect(okRun.stdout).toContain(`REAL_HOME=${join(rootDir, 'identities', 'alice', 'home')}`)
+      expect(okRun.stdout).toContain('PROFILE=alice')
+      expect(okRun.stdout).toContain('HOST_SECRET=unset')
+      expect(okRun.stdout).toContain('ARGS=hello world')
+
+      // 2) Unauthorized member Bob is blocked fail-closed (exit 77, real binary never runs)
+      executingTurns.set('sess-bob', {
+        botId: 'bot-1',
+        larkAppId: 'cli_test',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_bob',
+        senderUnionId: 'on_bob',
+        senderName: 'Bob',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_bob'],
+        batchSenderUnionIds: ['on_bob'],
+        routeKey: 'r2',
+        messageId: 'om_2',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+
+      const blockedRun = await spawnAsync('demo-tool', ['secret-op'], {
+        ...process.env,
+        PATH: [shimsReport.shimsDir, fakeHostBinDir, process.env.PATH ?? ''].join(delimiter),
+        DSH_SESSION_ID: 'sess-bob',
+      })
+      expect(blockedRun.status).toBe(77)
+      expect(blockedRun.stdout).toBe('')
+      expect(blockedRun.stderr).toContain('auth_required')
+      expect(blockedRun.stderr).toContain('/auth demo-tool')
+
+      // 3) Disabling sandbox removes managed shims while preserving unrelated files
+      const customFile = join(shimsReport.shimsDir, 'unrelated-keep')
+      writeFileSync(customFile, '#!/bin/sh\necho keep\n', { mode: 0o755 })
+      const disabledReport = service.updateConfig({ enabled: false }).shims
+      expect(disabledReport.removed).toContain('demo-tool')
+      expect(existsSync(join(shimsReport.shimsDir, 'demo-tool'))).toBe(false)
+      expect(existsSync(customFile)).toBe(true)
+    } finally {
+      server.close()
+      service.dispose()
+      db.close()
+    }
+  })
+})

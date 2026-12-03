@@ -16,6 +16,7 @@ import { handlePeerCommand } from './peer-command.mjs'
 import { handleAuthCommand } from './commands/auth-command.mjs'
 import { handleBotCommand } from './commands/bot-command.mjs'
 import { handleGroupCommand } from './commands/group-command.mjs'
+import { handleIdentityCommand } from './commands/identity-command.mjs'
 import {
   handleOpsCommand,
   handlePromptCommand,
@@ -31,6 +32,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate bot <list|get|auto-create|import|create|update|set-avatar|enable|disable|toggle|reconnect|sync-profile|sync-chats|dream|delete|help>
   workmate group <list|get|sync|update|reset|collab|help>
   workmate auth <status|open-platform|user|job|help>
+  workmate identity <status|enable|disable|config|me|tool|member|auth|audit|help>
   workmate runtime <list|models|concurrency|profile|help>
   workmate session <list|preview|unbind|sweep|dream|triage|help>
   workmate template <list|reset|help>
@@ -90,6 +92,7 @@ const SUBCOMMAND_HELP_DOMAINS = new Set([
   'bot',
   'group',
   'auth',
+  'identity',
   'runtime',
   'session',
   'template',
@@ -1447,6 +1450,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
     if (cmd === 'bot') return handleBotCommand(helpArgs)
     if (cmd === 'group') return handleGroupCommand(helpArgs)
     if (cmd === 'auth') return handleAuthCommand(helpArgs)
+    if (cmd === 'identity') return handleIdentityCommand(helpArgs)
     if (cmd === 'runtime') return handleRuntimeCommand(helpArgs)
     if (cmd === 'session') return handleSessionCommand(helpArgs)
     if (cmd === 'ops') return handleOpsCommand(helpArgs)
@@ -1583,6 +1587,18 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
 
   if (cmd === 'auth') {
     await handleAuthCommand({
+      endpoint,
+      positionals,
+      flags,
+      apiRequest,
+      adminHeaders,
+      printJson,
+    })
+    return
+  }
+
+  if (cmd === 'identity') {
+    await handleIdentityCommand({
       endpoint,
       positionals,
       flags,

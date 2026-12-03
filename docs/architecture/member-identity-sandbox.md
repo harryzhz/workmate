@@ -1,0 +1,72 @@
+# 成员身份沙箱架构（Member Identity Sandbox）
+
+成员身份沙箱用于在**共享一台团队开发机、共享 Agent 运行时/进程池、共享记忆库与共享本地代码仓**的前提下，将每次外部 CLI 工具调用自动路由到**当前飞书触发成员本人**的隔离凭证目录，避免所有成员共用宿主机主人的高权限账号。
+
+## 1. 总体链路与边界
+
+```mermaid
+flowchart LR
+    Msg["飞书群聊 / 私聊消息\n携带 union_id / open_id"] --> Batch["SessionActor 按发送人拆批\ncoalesceGroupKey = union_id"]
+    Batch --> Turn["ExecutingTurnContext\n记录 senderUnionId / originHumanUnionId"]
+    Turn --> Runtime["共享 Agent 运行时\nPATH 前置 identity-shims/"]
+    Runtime -->|"调用 CLI"| Shim["workmate _identity-shim <tool>"]
+    Shim -->|"POST /agent/identity/resolve\n会话防串路双校验"| IdSvc["MemberIdentityService\nFail-Closed 判定 + 适配器"]
+    IdSvc -->|"未授权 / 混批 / 非真人"| Block["exit 77 拦截\n引导私聊 /auth <tool>"]
+    IdSvc -->|"已授权"| Exec["注入成员沙箱 env\n执行宿主机真实二进制"]
+```
+
+### 核心不变量
+
+1. **跨机器人全局唯一主键**：成员沙箱以企业内跨飞书应用唯一的 `union_id` 为主键（仅在租户未返回 `union_id` 时退化为 `open:<open_id>`）。同一成员在小队内任意机器人处完成一次授权即可全小队共享。
+2. **多智能体委派身份继承**：当主控通过 `workmate peer ask` 或同机 `handoff` 委派子伙伴执行时，`ExecutingTurnContext` 自动透传 `originHumanUnionId`，子伙伴调用受控 CLI 仍归属源头人类发起人。
+3. **默认 Fail-Closed**：
+   - 未授权成员调用需认证工具 → 返回 `auth_required` 并引导私聊 `/auth <工具名>`，**绝不回退宿主机默认凭证**。
+   - 定时任务 / 提醒等非真人触发轮次 → 默认返回 `non_human_turn_denied`，仅在显式开启 `allowNonHumanServiceIdentity` 并配置工具级 `serviceIdentityOverride` 或全局 `serviceIdentityUnionId` 时放行。
+   - 同批混入多位发送人（或跨发送人 `/steer`）→ 入站队列默认按 `senderUnionId` 自动拆批；若仍检测到多发送人，返回 `ambiguous_batch_sender` 硬拦截。
+4. **私聊隔离授权链接**：在群聊触发 `/auth <工具名>` 时，成员专属验证链接与设备码仅通过私聊发给发起人本人，绝不回显在公开群聊。
+5. **共享开发机最佳实践**：推荐在团队共享 macOS/Linux 开发机上用干净的专用系统账号运行 WorkMate（账号内不存任何个人默认凭证），所有成员平等通过 `$WORKMATE_HOME/identities/<slug>/` 沙箱授权。
+
+## 2. 目录与存储模型
+
+- **SQLite Migration v18**：
+  - `member_identities`：成员档案（`union_id`、`slug`、`display_name`、`git_name`、`git_email`、`status`）。
+  - `member_tool_grants`：成员×工具授权状态与非敏感挑战元数据（绝不落盘原始 Token）。
+  - `identity_audit_events`：有界审计日志（`MAX(seq)` `O(log N)` 裁剪，上限 5,000 条）。
+  - `meta['identity_sandbox_config_json']`：全局开关、拆批策略、服务身份策略与工具适配器清单。
+- **沙箱目录布局**（POSIX `0o700`，按 `$WORKMATE_HOME` 隔离）：
+  - `$WORKMATE_HOME/workmate/identity-shims/`：受控工具可执行 shim（由 `buildRuntimeEnv` 置于运行时 `PATH` 最前；关闭沙箱时自动清空）。
+  - `$WORKMATE_HOME/identities/<slug>/{home,xdg-config,xdg-data,xdg-cache,git,browser}/`：成员个人隔离凭证与配置目录。
+
+## 3. 内置与声明式可插拔适配器
+
+| 模式 (`mode`) | 适用工具 | 隔离机制 |
+| --- | --- | --- |
+| `lark-cli` | `@larksuite/cli` | 隔离 `HOME`/`XDG_*`、预建 macOS `Library/Application Support/lark-cli`、剥离宿主 `FEISHU_APP_*`，内置 `--no-wait` / `--device-code` 远程 Device Flow |
+| `git` | Git 提交与推拉 | 写成员私有 `gitconfig`（`0o600`），注入 `GIT_CONFIG_GLOBAL`、`GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`GIT_TERMINAL_PROMPT=0`；配合 `workmate worktree` 防多人互踩工作树 |
+| `gh` | GitHub CLI | 注入独立 `GH_CONFIG_DIR` 与 `GH_PROMPT_DISABLED=1`，剥离宿主 `GH_TOKEN`/`GITHUB_TOKEN` |
+| `isolated-home` | 任意通用 CLI | 子进程隔离 `HOME` 与 `XDG_*`，支持自定义 `extraEnv`/`stripEnvKeys`/`authBeginArgs`/`authCompleteArgs`/`authStatusArgs` |
+| `profile-env` | 支持多 Profile 环境变量的 CLI | 注入 `<profileEnvKey>=<prefix><slug>`（可选叠加 `isolateHome`）与声明式远程授权参数 |
+| `token-exchange` | 需上游 CLI 动态换票的 CLI | 在上游工具（`exchangeSourceTool`）的成员沙箱环境中执行换票命令并注入 `targetEnvKey`，内置有界 LRU+TTL 内存缓存 |
+
+## 4. 常用命令速查
+
+```bash
+# 管理员开启并查看状态
+workmate identity enable
+workmate identity status
+
+# 新增自定义 profile-env CLI 或 token-exchange CLI（零代码改造）
+workmate identity tool upsert --name my-cli --mode profile-env --profile-env MY_CLI_PROFILE \
+  --isolate-home on --auth-begin-args "--json,auth,login,--begin" \
+  --auth-complete-args "--json,auth,login,--complete,\${TOKEN}" \
+  --auth-status-args "--json,auth,status"
+
+workmate identity tool upsert --name repo-cli --mode token-exchange --target-env REPO_CLI_JWT \
+  --exchange-source-tool my-cli --exchange-args "auth,get-token" --isolate-home on
+
+# 查看成员与审计记录
+workmate identity member list
+workmate identity audit --limit 50
+```
+
+飞书内成员自助命令：`/auth`（查看状态）、`/auth <工具名>`（私聊收授权链接）、`/auth complete <工具名>`、`/auth verify <工具名>`、`/auth git <姓名> <邮箱>`、`/auth reset [工具名]`。

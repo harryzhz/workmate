@@ -278,6 +278,7 @@ export {
   type OperatorAuthToken,
 } from './cli-support.js'
 export { DreamingService, type DreamingHost } from './dreaming-service.js'
+export * from './identity/index.js'
 export { MemoryService, type MemoryMutationTracker } from './memory-service.js'
 export {
   MANAGED_PLUGINS,

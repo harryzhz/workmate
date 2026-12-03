@@ -18,6 +18,7 @@ import { closeOrphanCotBubble, type TurnCotController } from '../cot-stream-cont
 import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { ListenerDebounceBuffer } from '../listener-debounce.js'
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
+import type { MemberIdentityService } from '../identity/identity-service.js'
 import type { MemoryService } from '../memory-service.js'
 import type {
   PeerCollabOriginHuman,
@@ -159,13 +160,17 @@ export interface ExecutingTurnContext {
   readonly chatName?: string
   readonly trigger?: AgentDecision['trigger'] | 'peer-ask'
   readonly senderOpenId?: string
+  readonly senderUnionId?: string
   readonly senderType?: 'user' | 'bot'
   readonly senderName?: string
   /** True only when every message in a coalesced executing batch came from a human user. */
   readonly batchAllHuman?: boolean
   /** Distinct human sender openIds across all messages in the executing batch. */
   readonly batchSenderOpenIds?: readonly string[]
+  /** Distinct human sender unionIds across all messages in the executing batch. */
+  readonly batchSenderUnionIds?: readonly string[]
   readonly originHumanOpenId?: string
+  readonly originHumanUnionId?: string
   readonly originHumanName?: string
   readonly workingDir?: string
   routeKey: string
@@ -184,7 +189,7 @@ export function buildExecutingTurnContext(
   chatName?: string,
   senderName?: string,
   originHuman?: PeerCollabOriginHuman,
-  batchMsgs?: readonly Pick<InboundLarkMessage, 'senderType' | 'senderOpenId'>[],
+  batchMsgs?: readonly Pick<InboundLarkMessage, 'senderType' | 'senderOpenId' | 'senderUnionId'>[],
   execution?: {
     readonly executionId?: string
     readonly activeTurnIds?: readonly string[]
@@ -216,6 +221,11 @@ export function buildExecutingTurnContext(
       .map((m) => m.senderOpenId?.trim() ?? '')
       .filter(Boolean),
   )]
+  const batchSenderUnionIds = [...new Set(
+    sourceMsgs
+      .map((m) => m.senderUnionId?.trim() ?? '')
+      .filter(Boolean),
+  )]
   const activeTurnIds = execution?.activeTurnIds
     ? [...new Set(execution.activeTurnIds.map((id) => id.trim()).filter(Boolean))]
     : undefined
@@ -230,11 +240,14 @@ export function buildExecutingTurnContext(
     ...(chatName ? { chatName } : {}),
     trigger: decision.trigger,
     ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+    ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
     senderType: msg.senderType,
     ...(senderName ? { senderName } : {}),
     batchAllHuman,
     ...(batchSenderOpenIds.length > 0 ? { batchSenderOpenIds } : {}),
+    ...(batchSenderUnionIds.length > 0 ? { batchSenderUnionIds } : {}),
     ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
+    ...(originHuman?.unionId ? { originHumanUnionId: originHuman.unionId } : {}),
     ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
     routeKey: decision.routeKey,
@@ -307,6 +320,7 @@ export interface InboundPipelineHost {
   readonly listenerDebounceEnabled?: boolean
   readonly listenerDebounceOverrideMs?: number
   readonly memory?: MemoryService
+  readonly identity?: MemberIdentityService
   readonly triage?: LlmTriageService
   readonly peerCollab?: PeerCollabPipelineBridge
   readonly titleGuard: SessionTitleGuard
@@ -503,7 +517,7 @@ export class TurnStateRegistry {
    */
   taintExecutingTurnForSteer(
     sessionId: string,
-    msg: Pick<InboundLarkMessage, 'senderType' | 'senderOpenId'>,
+    msg: Pick<InboundLarkMessage, 'senderType' | 'senderOpenId' | 'senderUnionId'>,
   ): () => void {
     const sid = sessionId.trim()
     if (!sid) return () => {}
@@ -512,7 +526,9 @@ export class TurnStateRegistry {
 
     const prevBatchAllHuman = prev.batchAllHuman
     const prevBatchSenderOpenIds = prev.batchSenderOpenIds
+    const prevBatchSenderUnionIds = prev.batchSenderUnionIds
     const steerSenderId = msg.senderOpenId?.trim() || ''
+    const steerUnionId = msg.senderUnionId?.trim() || ''
     const existingSenders =
       prevBatchSenderOpenIds && prevBatchSenderOpenIds.length > 0
         ? prevBatchSenderOpenIds
@@ -522,6 +538,15 @@ export class TurnStateRegistry {
     const nextSenders = steerSenderId
       ? [...new Set([...existingSenders, steerSenderId])]
       : existingSenders
+    const existingUnionIds =
+      prevBatchSenderUnionIds && prevBatchSenderUnionIds.length > 0
+        ? prevBatchSenderUnionIds
+        : prev.senderUnionId?.trim()
+          ? [prev.senderUnionId.trim()]
+          : []
+    const nextUnionIds = steerUnionId
+      ? [...new Set([...existingUnionIds, steerUnionId])]
+      : existingUnionIds
     const tainted: ExecutingTurnContext = {
       ...prev,
       batchAllHuman:
@@ -529,6 +554,7 @@ export class TurnStateRegistry {
         msg.senderType === 'user' &&
         Boolean(steerSenderId),
       batchSenderOpenIds: nextSenders,
+      ...(nextUnionIds.length > 0 ? { batchSenderUnionIds: nextUnionIds } : {}),
     }
     this.executingTurnBySession.set(sid, tainted)
     return () => {
@@ -540,12 +566,18 @@ export class TurnStateRegistry {
         ...(prevBatchSenderOpenIds !== undefined
           ? { batchSenderOpenIds: prevBatchSenderOpenIds }
           : {}),
+        ...(prevBatchSenderUnionIds !== undefined
+          ? { batchSenderUnionIds: prevBatchSenderUnionIds }
+          : {}),
       }
       if (prevBatchAllHuman === undefined) {
         delete (restored as { batchAllHuman?: boolean }).batchAllHuman
       }
       if (prevBatchSenderOpenIds === undefined) {
         delete (restored as { batchSenderOpenIds?: readonly string[] }).batchSenderOpenIds
+      }
+      if (prevBatchSenderUnionIds === undefined) {
+        delete (restored as { batchSenderUnionIds?: readonly string[] }).batchSenderUnionIds
       }
       this.executingTurnBySession.set(sid, restored)
     }

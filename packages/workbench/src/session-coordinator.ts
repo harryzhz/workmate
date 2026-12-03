@@ -140,6 +140,7 @@ export class SessionCoordinator {
     item: T,
     options: {
       readonly coalesce: boolean
+      readonly coalesceGroupKey?: string
       readonly signal: AbortSignal
       readonly itemSignal?: AbortSignal
       readonly isAborted: () => boolean
