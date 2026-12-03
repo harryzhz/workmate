@@ -1,4 +1,4 @@
-import type { LarkBotConfig } from '@workmate/channel-lark'
+import { describeLarkApiError, type LarkBotConfig } from '@workmate/channel-lark'
 import type { MemberIdentityService } from './identity-service.js'
 import type {
   BatchToolAuthBeginResult,
@@ -53,8 +53,20 @@ async function deliverPrivateAuthMessage(
     await input.sendDirectMessage(senderOpenId, dmBody)
     await input.reply(groupNotice)
   } catch (err) {
+    const detail = describeLarkApiError(err)
+    if (detail.code === '230013') {
+      await input.reply(
+        `无法通过私聊向你发送专属授权链接（飞书错误 230013）：你当前不在「${input.bot.name}」飞书应用的可用范围内。请联系管理员在飞书开发者后台将你或所在部门加入该应用的「可用范围」并发布版本，或在已对你开放可用范围的其他机器人中完成 /auth all。`,
+      )
+      return
+    }
+    if (detail.hint) {
+      await input.reply(`无法通过私聊发送专属授权链接：${detail.hint}`)
+      return
+    }
+    const codePrefix = detail.code ? `飞书错误 ${detail.code}：` : ''
     await input.reply(
-      `无法通过私聊发送专属授权链接（${err instanceof Error ? err.message : String(err)}），请先与「${input.bot.name}」建立私聊后再发送 /auth。`,
+      `无法通过私聊发送专属授权链接（${codePrefix}${detail.message}），请确认你在「${input.bot.name}」应用可用范围内并尝试打开与「${input.bot.name}」的私聊后重试 /auth。`,
     )
   }
 }

@@ -7,6 +7,7 @@ import {
   LarkBotConfigSchema,
   LarkBotTransport,
   createLarkSdkLogger,
+  describeLarkApiError,
   explainLarkErrorCode,
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -114,6 +115,22 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
     expect(codes[0]?.code).toBe('41050')
     expect(explainLarkErrorCode('99992402')).toContain('application:application:self_manage')
     expect(explainLarkErrorCode('230002')).toContain('机器人不在目标群聊')
+    expect(explainLarkErrorCode('230013')).toContain('可用范围')
+
+    const axiosErr = Object.assign(new Error('Request failed with status code 400'), {
+      response: { data: { code: 230013, msg: 'Bot has NO availability to this user.' } },
+    })
+    const described = describeLarkApiError(axiosErr)
+    expect(described.code).toBe('230013')
+    expect(described.message).toBe('Bot has NO availability to this user.')
+    expect(described.hint).toContain('可用范围')
+
+    const tupleDescribed = describeLarkApiError([
+      new Error('Request failed with status code 400'),
+      { code: 230013, msg: 'Bot has NO availability to this user.' },
+    ])
+    expect(tupleDescribed.code).toBe('230013')
+    expect(tupleDescribed.message).toBe('Bot has NO availability to this user.')
 
     expect(logs[1]?.message).not.toContain(fakeToken)
     expect(logs[1]?.message).not.toContain(fakeSecret)

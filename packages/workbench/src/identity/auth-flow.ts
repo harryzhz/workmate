@@ -175,26 +175,191 @@ function defaultStatusArgs(tool: IdentityToolConfig): readonly string[] | undefi
   return undefined
 }
 
+const GENERIC_IDENTITY_ROLES = new Set(['user', 'bot', 'auto', 'tenant', 'app'])
+
+const UNAUTHENTICATED_STATUS_VALUES = new Set([
+  'missing',
+  'unauthenticated',
+  'unauthorized',
+  'expired',
+  'invalid',
+  'revoked',
+  'none',
+  'unavailable',
+  'logged_out',
+  'not_logged_in',
+])
+
+function readNestedObject(
+  obj: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const val = obj[key]
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined
+}
+
+function readStringArrayLength(obj: Record<string, unknown>, keys: readonly string[]): number {
+  let total = 0
+  for (const key of keys) {
+    const val = obj[key]
+    if (Array.isArray(val)) total += val.length
+  }
+  return total
+}
+
 function parseAccountLabelFromStatus(stdout: string): string | undefined {
   const json = tryParseJsonPayload(stdout)
   if (json) {
-    const nested =
-      json.data && typeof json.data === 'object' && !Array.isArray(json.data)
-        ? (json.data as Record<string, unknown>)
-        : json
-    return readStringField(nested, [
-      'name',
+    const nested = readNestedObject(json, 'data') ?? json
+    const onBehalfOf = readNestedObject(nested, 'onBehalfOf')
+    if (onBehalfOf) {
+      const label = readStringField(onBehalfOf, ['userName', 'user_name', 'name', 'openId', 'open_id'])
+      if (label) return label
+    }
+    const identities = readNestedObject(nested, 'identities')
+    const userIdentity = identities ? readNestedObject(identities, 'user') : undefined
+    if (userIdentity) {
+      const label = readStringField(userIdentity, ['userName', 'user_name', 'name', 'openId', 'open_id'])
+      if (label) return label
+    }
+    const direct = readStringField(nested, [
+      'userName',
       'user_name',
+      'name',
       'username',
       'user',
+      'email',
       'open_id',
-      'identity',
+      'openId',
       'account',
     ])
+    if (direct) return direct
+    const identityField = readStringField(nested, ['identity'])
+    if (identityField && !GENERIC_IDENTITY_ROLES.has(identityField.toLowerCase())) {
+      return identityField
+    }
+    return undefined
   }
   const ghMatch = /Logged in to [^\s]+ account ([^\s(]+)/i.exec(stdout)
   if (ghMatch?.[1]) return ghMatch[1]
   return undefined
+}
+
+interface ParsedCompleteOutput {
+  readonly completed: boolean
+  readonly explicitlyFailed: boolean
+  readonly needsVerifyFallback: boolean
+  readonly grantedCount: number
+  readonly ungrantedCount: number
+  readonly accountLabel?: string
+}
+
+function parseCompleteAuthOutput(stdout: string, stderr: string): ParsedCompleteOutput {
+  const combined = `${stdout}\n${stderr}`.trim()
+  const json = tryParseJsonPayload(stdout) ?? tryParseJsonPayload(combined)
+  if (!json) {
+    return {
+      completed: false,
+      explicitlyFailed: false,
+      needsVerifyFallback: false,
+      grantedCount: 0,
+      ungrantedCount: 0,
+    }
+  }
+  const nested = readNestedObject(json, 'data') ?? json
+  const event = readStringField(nested, ['event', 'type'])?.toLowerCase()
+  const grantedCount = readStringArrayLength(nested, ['granted', 'already_granted', 'alreadyGranted'])
+  const ungrantedCount = readStringArrayLength(nested, [
+    'missing',
+    'denied',
+    'ungranted',
+    'not_granted',
+    'notGranted',
+    'skipped',
+    'failed_scopes',
+    'failedScopes',
+  ])
+  const accountLabel = parseAccountLabelFromStatus(stdout) ?? parseAccountLabelFromStatus(combined)
+  const explicitlyFailed =
+    nested.authenticated === false ||
+    nested.authorized === false ||
+    nested.ok === false ||
+    nested.success === false
+  const isEventComplete = event === 'authorization_complete' || event === 'authorized'
+  const completed =
+    !explicitlyFailed &&
+    (nested.authenticated === true ||
+      nested.authorized === true ||
+      (isEventComplete && grantedCount > 0))
+  const needsVerifyFallback = !completed && !explicitlyFailed && isEventComplete
+  return {
+    completed,
+    explicitlyFailed,
+    needsVerifyFallback,
+    grantedCount,
+    ungrantedCount,
+    ...(accountLabel ? { accountLabel } : {}),
+  }
+}
+
+interface EvaluatedStatusOutput {
+  readonly authorized: boolean
+  readonly accountLabel?: string
+  readonly detail?: string
+}
+
+function evaluateStatusCommandOutput(
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+): EvaluatedStatusOutput {
+  if (exitCode !== 0) {
+    return {
+      authorized: false,
+      detail: `${stderr || stdout}`.trim().slice(0, 240),
+    }
+  }
+  const json = tryParseJsonPayload(stdout)
+  if (json) {
+    const nested = readNestedObject(json, 'data') ?? json
+    const identities = readNestedObject(nested, 'identities')
+    const userIdentity = identities ? readNestedObject(identities, 'user') : undefined
+    const tokenStatus = readStringField(nested, ['tokenStatus', 'token_status'])?.toLowerCase()
+    const statusStr = readStringField(nested, ['status', 'state'])?.toLowerCase()
+    const userStatus = userIdentity
+      ? readStringField(userIdentity, ['status', 'tokenStatus', 'token_status'])?.toLowerCase()
+      : undefined
+
+    const unauthorized =
+      nested.authenticated === false ||
+      nested.authorized === false ||
+      nested.available === false ||
+      nested.loggedIn === false ||
+      nested.logged_in === false ||
+      (tokenStatus !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(tokenStatus)) ||
+      (statusStr !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(statusStr)) ||
+      (userIdentity !== undefined &&
+        (userIdentity.available === false ||
+          (userStatus !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(userStatus))))
+
+    if (unauthorized) {
+      const reason =
+        readStringField(nested, ['message', 'hint', 'tokenStatus', 'status']) ??
+        (userIdentity ? readStringField(userIdentity, ['message', 'hint', 'status']) : undefined) ??
+        'not authenticated'
+      return {
+        authorized: false,
+        detail: reason.slice(0, 240),
+      }
+    }
+  }
+  const accountLabel = parseAccountLabelFromStatus(stdout)
+  return {
+    authorized: true,
+    ...(accountLabel ? { accountLabel } : {}),
+  }
 }
 
 function substituteAuthTokenPlaceholders(
@@ -365,7 +530,26 @@ export class IdentityAuthFlow {
     })
 
     const combined = `${execRes.stdout}\n${execRes.stderr}`.trim()
-    if (execRes.exitCode !== 0) {
+    const parsedComplete = parseCompleteAuthOutput(execRes.stdout, execRes.stderr)
+    let isAuthorized =
+      (execRes.exitCode === 0 && !parsedComplete.explicitlyFailed) || parsedComplete.completed
+    let verifiedAccountLabel = parsedComplete.accountLabel
+
+    if (!isAuthorized && parsedComplete.needsVerifyFallback) {
+      const verified = await this.verifyAuth({
+        config,
+        tool,
+        member,
+        paths,
+        ...(signal ? { signal } : {}),
+      })
+      if (verified.result.authorized) {
+        isAuthorized = true
+        verifiedAccountLabel = verified.result.accountLabel ?? verifiedAccountLabel
+      }
+    }
+
+    if (!isAuthorized) {
       const msg = `完成 "${tool.name}" 授权失败（exit ${execRes.exitCode}）：${combined.slice(0, 240)}`
       return {
         result: {
@@ -387,9 +571,14 @@ export class IdentityAuthFlow {
     // Clear stale cached exchanged tokens for this member so downstream tools refresh immediately.
     this.adapters.invalidateMemberTokens(member.unionId)
 
-    const accountLabel =
-      parseAccountLabelFromStatus(execRes.stdout) ?? existingGrant?.authMeta?.accountLabel
-    const message = `工具 "${tool.name}" 授权已完成${accountLabel ? `（${accountLabel}）` : ''}。`
+    const accountLabel = verifiedAccountLabel ?? existingGrant?.authMeta?.accountLabel
+    const partialSuffix =
+      parsedComplete.ungrantedCount > 0
+        ? `（已跳过 ${parsedComplete.ungrantedCount} 项未开通的可选权限）`
+        : execRes.exitCode !== 0
+          ? '（部分可选权限未开通，核心授权已生效）'
+          : ''
+    const message = `工具 "${tool.name}" 授权已完成${accountLabel ? `（${accountLabel}）` : ''}${partialSuffix}。`
     return {
       result: {
         ok: true,
@@ -511,8 +700,9 @@ export class IdentityAuthFlow {
       timeoutMs: AUTH_COMMAND_TIMEOUT_MS,
       ...(signal ? { signal } : {}),
     })
-    if (execRes.exitCode === 0) {
-      const accountLabel = parseAccountLabelFromStatus(execRes.stdout)
+    const evaluated = evaluateStatusCommandOutput(execRes.stdout, execRes.stderr, execRes.exitCode)
+    if (evaluated.authorized) {
+      const accountLabel = evaluated.accountLabel
       const msg = `工具 "${tool.name}" 授权有效${accountLabel ? `（${accountLabel}）` : ''}。`
       return {
         result: {
@@ -532,7 +722,7 @@ export class IdentityAuthFlow {
       }
     }
 
-    const detail = `${execRes.stderr || execRes.stdout}`.trim().slice(0, 240)
+    const detail = evaluated.detail ?? ''
     const msg = `工具 "${tool.name}" 未登录或凭证已失效${detail ? `：${detail}` : ''}。`
     return {
       result: {

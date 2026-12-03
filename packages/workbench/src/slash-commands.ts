@@ -4,6 +4,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import {
+  describeLarkApiError,
   resolveEffectiveAgentRuntime,
   resolveEffectiveCotConfig,
   type LarkBotConfig,
@@ -430,7 +431,10 @@ async function handleConsoleCommand(
       `已通过私聊向你发送一次性管理面登录链接（${issued.expiresInSec} 秒有效，单次使用），请前往与「${bot.name}」的私聊查看。`,
     )
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err)
+    const detail = describeLarkApiError(err)
+    const reason = detail.hint
+      ? detail.hint
+      : `${detail.code ? `飞书错误 ${detail.code}：` : ''}${detail.message}`
     host.store.recordEvent({
       botId: bot.id,
       routeKey: input.routeKey,
@@ -438,7 +442,9 @@ async function handleConsoleCommand(
       summary: `/console 私聊投递失败：${reason}`,
     })
     await reply(
-      `安全限制：管理面登录链接不可发送到群聊，且私聊发送失败（${reason}）。请直接打开与「${bot.name}」的私聊发送 /console 获取。`,
+      detail.code === '230013'
+        ? `安全限制：管理面登录链接不可发送到群聊，且私聊发送失败（${reason}）。`
+        : `安全限制：管理面登录链接不可发送到群聊，且私聊发送失败（${reason}）。请直接打开与「${bot.name}」的私聊发送 /console 获取。`,
     )
   }
 }
