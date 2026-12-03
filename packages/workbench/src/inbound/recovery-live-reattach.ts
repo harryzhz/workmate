@@ -20,6 +20,7 @@ import {
   UNEXPECTED_SILENT_SENTINEL_FALLBACK,
   type TurnReplyDelivery,
 } from './reply-delivery.js'
+import { createTurnExecutionHooks } from './turn-execution-hooks.js'
 import {
   buildExecutingTurnContext,
   canSilenceTurnBatch,
@@ -287,41 +288,35 @@ export async function runLiveTurnReattach(
     }
 
     const execStartedMs = Date.now()
+    const turnHooks = createTurnExecutionHooks({
+      host,
+      registry,
+      delivery,
+      bot,
+      transport,
+      decision: boundDecision,
+      sessionId,
+      session: liveAgent.session,
+      batchItems,
+      latestItem,
+      executingTurnCtx,
+      cancelSignal: linkedCancel.signal,
+      ...(cotController ? { cotController } : {}),
+      traceId,
+      silenceLogLabel: 'reattached',
+      isSilenced,
+      isBatchCancelled,
+      onRoutePromoted: (nextRouteKey) => {
+        trackedRouteKey = nextRouteKey
+      },
+      onTurnBound: () => notifySlotOnce(),
+    })
     const result = await reattachTurnAndCollectReply(host.ctx, liveAgent, {
+      ...turnHooks,
       ...(lead.targetTurn !== undefined ? { targetTurn: lead.targetTurn } : {}),
       ...(lead.userMessageId ? { expectedUserMessageId: lead.userMessageId } : {}),
       expectedFeishuMessageId: lead.messageId,
       skipFirstIntermediates,
-      signal: host.shutdownSignal,
-      cancelSignal: linkedCancel.signal,
-      ...(cotController ? { onCotEvent: (ev) => cotController.push(ev) } : {}),
-      onActivity: (timestampMs) => {
-        for (const bi of batchItems) {
-          registry.touchActiveTurnActivity(bi.activeTurn, timestampMs)
-        }
-      },
-      onTurnBound: ({ turn, userMessageId }) => {
-        notifySlotOnce()
-        for (const bi of batchItems) {
-          let changed = false
-          if (bi.activeTurn.targetTurn !== turn) {
-            bi.activeTurn.targetTurn = turn
-            changed = true
-          }
-          if (userMessageId && bi.activeTurn.userMessageId !== userMessageId) {
-            bi.activeTurn.userMessageId = userMessageId
-            changed = true
-          }
-          if (changed) registry.persistActiveTurn(bi.activeTurn)
-        }
-      },
-      onEventSeq: (seq) => {
-        for (const bi of batchItems) {
-          if (bi.activeTurn.lastEventSeq === undefined || seq > bi.activeTurn.lastEventSeq) {
-            bi.activeTurn.lastEventSeq = seq
-          }
-        }
-      },
       onSilencedByTool: (reason) => {
         if (canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))) {
           transitionTurnLifecycle(latestItem.activeTurn, 'silenced', {
@@ -329,34 +324,6 @@ export async function runLiveTurnReattach(
           })
         }
       },
-      onSilenceInvalidated: (cause) => {
-        if (registry.clearSessionTurnSilent(sessionId)) {
-          host.ctx.logger.info(
-            `[workmate][trace=${traceId}][bot=${bot.id}][session=${sessionId}] cleared stale reattached silence flag (${cause})`,
-          )
-        }
-      },
-      ...(boundDecision.sendIntermediateMessages
-        ? (() => {
-            const midTurnHandler = delivery.createIntermediateDeliveryHandler({
-              bot,
-              transport,
-              latestItem,
-              decision: boundDecision,
-              sessionId,
-              session: liveAgent.session,
-              executingTurnCtx,
-              isSuppressed: () => isSilenced() || isBatchCancelled(),
-              onRoutePromoted: (nextRouteKey) => {
-                trackedRouteKey = nextRouteKey
-              },
-            })
-            return {
-              onIntermediate: midTurnHandler,
-              onStandaloneReply: midTurnHandler,
-            }
-          })()
-        : {}),
     })
 
     if (result.outcome === 'not_found') {

@@ -32,6 +32,7 @@ import {
   cancelTurnsByUserRequest,
   createUserCancelAbortError,
 } from './inbound/turn-cancel.js'
+import { createTurnExecutionHooks } from './inbound/turn-execution-hooks.js'
 import { attemptMidTurnSteer } from './inbound/turn-steer.js'
 import {
   TurnStateRegistry,
@@ -1324,10 +1325,25 @@ export class InboundPipeline {
         let replyText: string
         let execMs = 0
         try {
-          replyText = await runTurnAndCollectReply(this.host.ctx, acquired.agent, content, {
-            signal: this.host.shutdownSignal,
+          const turnHooks = createTurnExecutionHooks({
+            host: this.host,
+            registry: this.registry,
+            delivery: this.delivery,
+            bot,
+            transport,
+            decision: effectiveDecision,
+            sessionId: acquired.sessionId,
+            session: acquired.agent.session,
+            batchItems,
+            latestItem,
+            executingTurnCtx,
             cancelSignal: linkedCancel.signal,
-            ...(cotController ? { onCotEvent: (ev) => cotController.push(ev) } : {}),
+            ...(cotController ? { cotController } : {}),
+            isSilenced,
+            isBatchCancelled,
+            onRoutePromoted: (nextRouteKey) => {
+              trackedRouteKey = nextRouteKey
+            },
             onUserMessageSubmitted: (userMessageId) => {
               for (const item of batchItems) {
                 item.activeTurn.sessionId = acquired.sessionId
@@ -1335,65 +1351,13 @@ export class InboundPipeline {
                 this.registry.persistActiveTurn(item.activeTurn)
               }
             },
-            onTurnBound: ({ turn, userMessageId }) => {
-              for (const item of batchItems) {
-                let changed = false
-                if (item.activeTurn.sessionId !== acquired.sessionId) {
-                  item.activeTurn.sessionId = acquired.sessionId
-                  changed = true
-                }
-                if (item.activeTurn.targetTurn !== turn) {
-                  item.activeTurn.targetTurn = turn
-                  changed = true
-                }
-                if (userMessageId && item.activeTurn.userMessageId !== userMessageId) {
-                  item.activeTurn.userMessageId = userMessageId
-                  changed = true
-                }
-                if (changed) this.registry.persistActiveTurn(item.activeTurn)
-              }
-            },
-            onEventSeq: (seq) => {
-              for (const item of batchItems) {
-                if (item.activeTurn.lastEventSeq === undefined || seq > item.activeTurn.lastEventSeq) {
-                  item.activeTurn.lastEventSeq = seq
-                }
-              }
-            },
-            onActivity: (timestampMs) => {
-              for (const item of batchItems) {
-                this.registry.touchActiveTurnActivity(item.activeTurn, timestampMs)
-              }
-            },
-            onSilenceInvalidated: (cause) => {
-              if (this.registry.clearSessionTurnSilent(acquired.sessionId)) {
-                this.host.ctx.logger.info(
-                  `[workmate][trace=${latestItem.traceId}][bot=${bot.id}][session=${acquired.sessionId}] cleared stale turn silence flag (${cause})`,
-                )
-              }
-            },
-            ...(effectiveDecision.sendIntermediateMessages
-              ? (() => {
-                  const midTurnHandler = this.delivery.createIntermediateDeliveryHandler({
-                    bot,
-                    transport,
-                    latestItem,
-                    decision: effectiveDecision,
-                    sessionId: acquired.sessionId,
-                    session: acquired.agent.session,
-                    executingTurnCtx,
-                    isSuppressed: () => isSilenced() || isBatchCancelled(),
-                    onRoutePromoted: (nextRouteKey) => {
-                      trackedRouteKey = nextRouteKey
-                    },
-                  })
-                  return {
-                    onIntermediate: midTurnHandler,
-                    onStandaloneReply: midTurnHandler,
-                  }
-                })()
-              : {}),
           })
+          replyText = await runTurnAndCollectReply(
+            this.host.ctx,
+            acquired.agent,
+            content,
+            turnHooks,
+          )
           execMs = Math.max(0, Date.now() - execStartedMs)
         } finally {
           unregisterExecCtx()
