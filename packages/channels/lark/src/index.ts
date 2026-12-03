@@ -1,4 +1,16 @@
 export {
+  DEFAULT_COLLAB_TEAM_TEMPLATES,
+  applyCollabTemplateToGroupConfig,
+  formatTeamMemberName,
+  getCollabTeamTemplate,
+  listCollabTeamTemplates,
+  type ApplyCollabTemplateResult,
+  type CollabTeamCategory,
+  type CollabTeamRoleTemplate,
+  type CollabTeamTemplate,
+  type CollabTemplateCandidateLike,
+} from './collab-templates.js'
+export {
   CARD_ACTION_TRIGGER_CALLBACK,
   DEFAULT_OPEN_PLATFORM_ORIGIN,
   attachCardCallbackGuideIfNeeded,

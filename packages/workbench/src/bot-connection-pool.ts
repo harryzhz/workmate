@@ -899,6 +899,19 @@ export class BotConnectionPool {
     const name = typeof rawBody.name === 'string' ? rawBody.name.trim() : ''
     const description = typeof rawBody.description === 'string' ? rawBody.description.trim() : ''
     const requestedId = typeof rawBody.id === 'string' ? rawBody.id.trim() : ''
+    const rawRole =
+      rawBody.role && typeof rawBody.role === 'object' && !Array.isArray(rawBody.role)
+        ? (rawBody.role as { enabled?: unknown; name?: unknown; systemPrompt?: unknown })
+        : undefined
+    const initialRole =
+      rawRole &&
+      (typeof rawRole.name === 'string' || typeof rawRole.systemPrompt === 'string')
+        ? {
+            enabled: rawRole.enabled !== false,
+            name: typeof rawRole.name === 'string' ? rawRole.name.trim() : '',
+            systemPrompt: typeof rawRole.systemPrompt === 'string' ? rawRole.systemPrompt.trim() : '',
+          }
+        : undefined
     const defaults = await this.resolveNewBotRuntimeDefaults(rawBody)
 
     return this.host.platform.startAutoCreateBot(
@@ -930,6 +943,7 @@ export class BotConnectionPool {
           ...(defaults.runtimeProfileId ? { runtimeProfileId: defaults.runtimeProfileId } : {}),
           ...(defaults.model ? { model: defaults.model } : {}),
           ...(defaults.reasoningEffort ? { reasoningEffort: defaults.reasoningEffort } : {}),
+          ...(initialRole ? { role: initialRole } : {}),
         })
         try {
           await this.syncBot(saved.id)

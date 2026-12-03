@@ -1,6 +1,10 @@
+import { listCollabTeamTemplates } from '@workmate/channel-lark'
 import { SessionIdentityError } from '../agent-tool-facade.js'
+import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import { PeerCollabError } from '../peer/collab-service.js'
+import type { CreateCollabTeamInput, CreateCollabTeamMemberInput } from '../peer/team-builder.js'
 import type { PendingPeerHandoffFile } from '../peer/types.js'
+import { checkAdminCliBotPrivilegeEscalation } from './admin-cli-guard.js'
 import {
   UPLOAD_MAX_BODY_BYTES,
   bodyRecord,
@@ -22,6 +26,108 @@ function peerErrorResponse(err: unknown) {
 }
 
 export const peerRoutes: readonly LarkRouteDefinition[] = [
+  {
+    method: 'GET',
+    pattern: '/collab-templates',
+    policy: 'owner_or_cli',
+    handler: ({ manager }) =>
+      ok({
+        ok: true,
+        templates: manager.collabTeams?.listTemplates?.() ?? listCollabTeamTemplates(),
+      }),
+  },
+  {
+    method: 'POST',
+    pattern: '/collab-teams/create',
+    policy: 'console_admin',
+    handler: async ({ manager, request, auth }) => {
+      try {
+        const body = bodyRecord(request.body)
+        if (auth.isAdminCliSession) {
+          const denied = checkAdminCliBotPrivilegeEscalation(undefined, body)
+          if (denied) return denied
+        }
+        const defaultWorkingDir =
+          typeof body.defaultWorkingDir === 'string' ? body.defaultWorkingDir.trim() : ''
+        if (defaultWorkingDir) {
+          assertExistingWorkingDirectory(defaultWorkingDir, '协作小队共享工作目录')
+        }
+        const rawMembers = Array.isArray(body.members) ? body.members : []
+        const members: CreateCollabTeamMemberInput[] = rawMembers
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((m) => ({
+            roleKey: typeof m.roleKey === 'string' ? m.roleKey : '',
+            mode: m.mode === 'existing' ? 'existing' : 'auto_create',
+            ...(typeof m.existingBotId === 'string' && m.existingBotId.trim()
+              ? { existingBotId: m.existingBotId.trim() }
+              : {}),
+            name: typeof m.name === 'string' ? m.name : '',
+            ...(typeof m.description === 'string' ? { description: m.description } : {}),
+            ...(typeof m.roleName === 'string' ? { roleName: m.roleName } : {}),
+            roleSummary: typeof m.roleSummary === 'string' ? m.roleSummary : '',
+            ...(typeof m.systemPrompt === 'string' ? { systemPrompt: m.systemPrompt } : {}),
+            ...(m.isCoordinator === true ? { isCoordinator: true } : {}),
+            ...(m.applyRoleToExisting === false ? { applyRoleToExisting: false } : {}),
+            ...(typeof m.agentPreset === 'string' && m.agentPreset.trim()
+              ? { agentPreset: m.agentPreset.trim() }
+              : {}),
+            ...(typeof m.runtimeProfileId === 'string' && m.runtimeProfileId.trim()
+              ? { runtimeProfileId: m.runtimeProfileId.trim() }
+              : {}),
+            ...(typeof m.model === 'string' && m.model.trim() ? { model: m.model.trim() } : {}),
+            ...(typeof m.reasoningEffort === 'string' && m.reasoningEffort.trim()
+              ? { reasoningEffort: m.reasoningEffort.trim() }
+              : {}),
+          }))
+
+        const input: CreateCollabTeamInput = {
+          ...(typeof body.templateId === 'string' && body.templateId.trim()
+            ? { templateId: body.templateId.trim() }
+            : {}),
+          teamName: typeof body.teamName === 'string' ? body.teamName : '',
+          ...(defaultWorkingDir ? { defaultWorkingDir } : {}),
+          ...(typeof body.workspaceName === 'string' && body.workspaceName.trim()
+            ? { workspaceName: body.workspaceName.trim() }
+            : {}),
+          ...(typeof body.agentPreset === 'string' && body.agentPreset.trim()
+            ? { agentPreset: body.agentPreset.trim() }
+            : {}),
+          ...(typeof body.runtimeProfileId === 'string' && body.runtimeProfileId.trim()
+            ? { runtimeProfileId: body.runtimeProfileId.trim() }
+            : {}),
+          ...(typeof body.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {}),
+          ...(typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()
+            ? { reasoningEffort: body.reasoningEffort.trim() }
+            : {}),
+          ...(typeof body.maxHops === 'number' ? { maxHops: body.maxHops } : {}),
+          ...(typeof body.multiMentionWaitSec === 'number'
+            ? { multiMentionWaitSec: body.multiMentionWaitSec }
+            : {}),
+          ...(typeof body.bindChatId === 'string' && body.bindChatId.trim()
+            ? { bindChatId: body.bindChatId.trim() }
+            : {}),
+          members,
+        }
+
+        const job = await manager.collabTeams.startCreateTeam(input)
+        return ok({ ok: true, job })
+      } catch (err) {
+        return peerErrorResponse(err)
+      }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: '/collab-teams/jobs/:jobId',
+    policy: 'owner_or_cli',
+    handler: ({ manager, params }) => {
+      const job = manager.collabTeams?.getJob(params.jobId!)
+      if (!job) {
+        return ok({ ok: false, error: 'team_job_not_found' }, 404)
+      }
+      return ok({ ok: true, job })
+    },
+  },
   {
     method: 'GET',
     pattern: '/groups/:botId/:chatId/collab/candidates',

@@ -1975,3 +1975,92 @@ export interface PeerCollabObservabilityPayload {
   totals: PeerCollabObservabilityTotals
   recent: PeerCollabEventView[]
 }
+
+export type CollabTeamCategory = 'engineering' | 'operations' | 'research'
+
+export interface CollabTeamRoleTemplate {
+  key: string
+  nameSuffix: string
+  roleName: string
+  roleSummary: string
+  description: string
+  systemPrompt: string
+  matchKeywords: string[]
+  isCoordinator?: boolean
+}
+
+export interface CollabTeamTemplate {
+  id: string
+  name: string
+  summary: string
+  category: CollabTeamCategory
+  defaultMaxHops: number
+  defaultMultiMentionWaitSec: number
+  roles: CollabTeamRoleTemplate[]
+}
+
+export type CollabTeamMemberMode = 'auto_create' | 'existing'
+
+export interface CreateCollabTeamMemberInput {
+  roleKey: string
+  mode: CollabTeamMemberMode
+  existingBotId?: string
+  name: string
+  description?: string
+  roleName?: string
+  roleSummary: string
+  systemPrompt?: string
+  isCoordinator?: boolean
+  applyRoleToExisting?: boolean
+  agentPreset?: string
+  runtimeProfileId?: string
+  model?: string
+  reasoningEffort?: string
+}
+
+export interface CreateCollabTeamInput {
+  templateId?: string
+  teamName: string
+  defaultWorkingDir?: string
+  workspaceName?: string
+  agentPreset?: string
+  runtimeProfileId?: string
+  model?: string
+  reasoningEffort?: string
+  maxHops?: number
+  multiMentionWaitSec?: number
+  bindChatId?: string
+  members: CreateCollabTeamMemberInput[]
+}
+
+export type CollabTeamMemberJobStatus = 'pending' | 'creating' | 'ready' | 'failed'
+
+export interface CollabTeamMemberJobView {
+  roleKey: string
+  mode: CollabTeamMemberMode
+  name: string
+  roleName: string
+  roleSummary: string
+  isCoordinator: boolean
+  status: CollabTeamMemberJobStatus
+  stepMessage: string
+  botId?: string
+  larkAppId?: string
+  qrJobId?: string
+  error?: string
+}
+
+export interface CollabTeamJobView {
+  jobId: string
+  templateId?: string
+  teamName: string
+  status: 'running' | 'succeeded' | 'partial_failed' | 'failed'
+  stepMessage: string
+  bindChatId?: string
+  collabConfigured: boolean
+  syncedBotIds: string[]
+  members: CollabTeamMemberJobView[]
+  createdAtMs: number
+  updatedAtMs: number
+  error?: string
+}

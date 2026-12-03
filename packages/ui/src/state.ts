@@ -8,6 +8,7 @@ import type {
   AuthStatusPayload,
   BotRecord,
   CockpitPayload,
+  CollabTeamTemplate,
   DreamSession,
   GroupView,
   ListenerTemplate,
@@ -38,6 +39,7 @@ export interface BridgeData {
   runtimeConcurrency: RuntimeConcurrencyConfig
   models: ModelGroup[]
   listenerTemplates: ListenerTemplate[]
+  collabTemplates: CollabTeamTemplate[]
   triageDefaults: TriageDefaultsPayload
   auth: AuthStatusPayload | null
   pluginUpdates: PluginUpdatesOverview | null
@@ -67,6 +69,7 @@ const EMPTY: BridgeData = {
   runtimeConcurrency: { defaultLimit: 3, maxLimit: 32, limits: {} },
   models: [],
   listenerTemplates: [...FALLBACK_LISTENER_TEMPLATES],
+  collabTemplates: [],
   triageDefaults: FALLBACK_TRIAGE_DEFAULTS,
   auth: null,
   pluginUpdates: null,
@@ -309,6 +312,21 @@ async function fetchBridgeListenerTemplates(force = false): Promise<void> {
   }
 }
 
+async function fetchBridgeCollabTemplates(force = false): Promise<void> {
+  if (!force && isFresh('collabTemplates', LISTENER_TEMPLATES_TTL_MS)) return
+  try {
+    await runDedup('collabTemplates', async () => {
+      const collabTemplates = await bridgeApi.collabTemplates()
+      markFetched('collabTemplates')
+      if (collabTemplates.length) {
+        patchStore((prev) => ({ ...prev, collabTemplates }))
+      }
+    })
+  } catch {
+    // Non-fatal.
+  }
+}
+
 export async function fetchBridgePluginUpdates(
   options: { check?: boolean; force?: boolean } = {},
 ): Promise<PluginUpdatesOverview | null> {
@@ -411,6 +429,7 @@ export function prefetchScopeDependencies(
     if (scope === 'workbench' && workbenchTab === 'groups') {
       void fetchBridgeListenerTemplates(false)
     }
+    void fetchBridgeCollabTemplates(false)
   }
 }
 
