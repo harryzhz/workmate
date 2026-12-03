@@ -1,4 +1,4 @@
-import type { JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
+import { asRecord, type JsonRecord, type JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
 import { isMethodNotFound } from './errors.js'
 import {
   addAcpTokenUsage,
@@ -40,9 +40,126 @@ export interface ActiveTurnContext {
   supersedePrompt?: (nextPromise: Promise<unknown>, nextGeneration: number) => void
 }
 
+/** Default idle timeout (ms) while one or more tool calls remain open without updates. */
+export const DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS = 2 * 60 * 60_000
+/** Hard upper bound (ms) for idle timeout extension inferred from tool wait/timeout parameters. */
+export const MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS = 24 * 60 * 60_000
+
+const MAX_DIAGNOSTIC_TOOL_NAMES = 8
+
+const TOOL_WAIT_SECONDS_KEYS = [
+  'DurationSeconds',
+  'durationSeconds',
+  'duration_seconds',
+  'TimeoutSeconds',
+  'timeoutSeconds',
+  'timeout_seconds',
+  'timeoutSec',
+  'timeout_sec',
+] as const
+
+const TOOL_WAIT_MS_KEYS = [
+  'TimeoutMs',
+  'timeoutMs',
+  'timeout_ms',
+  'DurationMs',
+  'durationMs',
+  'duration_ms',
+] as const
+
+function parsePositiveFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : undefined
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    const parsed = Number(trimmed)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+  }
+  return undefined
+}
+
+function parseRawInputRecord(rawInput: unknown): JsonRecord | undefined {
+  const direct = asRecord(rawInput)
+  if (direct) return direct
+  if (typeof rawInput !== 'string') return undefined
+  const trimmed = rawInput.trim()
+  if (!trimmed.startsWith('{')) return undefined
+  try {
+    return asRecord(JSON.parse(trimmed))
+  } catch {
+    return undefined
+  }
+}
+
+function extractToolDeclaredWaitMs(rawInput: unknown): number | undefined {
+  const record = parseRawInputRecord(rawInput)
+  if (!record) return undefined
+  let maxMs = 0
+  for (const key of TOOL_WAIT_SECONDS_KEYS) {
+    const sec = parsePositiveFiniteNumber(record[key])
+    if (sec !== undefined) {
+      maxMs = Math.max(maxMs, sec * 1_000)
+    }
+  }
+  for (const key of TOOL_WAIT_MS_KEYS) {
+    const ms = parsePositiveFiniteNumber(record[key])
+    if (ms !== undefined) {
+      maxMs = Math.max(maxMs, ms)
+    }
+  }
+  return maxMs > 0 ? maxMs : undefined
+}
+
+function formatActiveToolNames(activeTools: ReadonlyMap<string, AcpActiveToolCall>): string {
+  if (activeTools.size === 0) return ''
+  const names: string[] = []
+  for (const tool of activeTools.values()) {
+    names.push(tool.emittedName ?? tool.rawName ?? tool.title ?? tool.kind ?? 'unknown')
+    if (names.length >= MAX_DIAGNOSTIC_TOOL_NAMES) break
+  }
+  const extra = activeTools.size - names.length
+  return extra > 0 ? `${names.join(',')}+${extra}` : names.join(',')
+}
+
+/**
+ * Computes the effective idle timeout for an in-flight ACP turn.
+ * - `baseIdleMs <= 0` disables idle timeout (`0`).
+ * - With no open tool calls (`activeTools.size === 0`), returns `baseIdleMs`.
+ * - With open tool calls, widens the idle window to at least `activeToolIdleMs`
+ *   and extends further (capped at `MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS`) when any
+ *   open tool declares an explicit wait/timeout duration (e.g. `schedule.DurationSeconds`).
+ */
+export function computeEffectiveIdleTimeoutMs(
+  baseIdleMs: number,
+  activeToolIdleMs: number,
+  activeTools: ReadonlyMap<string, AcpActiveToolCall>,
+): number {
+  if (!Number.isFinite(baseIdleMs) || baseIdleMs <= 0) {
+    return 0
+  }
+  if (activeTools.size === 0) {
+    return baseIdleMs
+  }
+  const normalizedActiveToolIdleMs =
+    Number.isFinite(activeToolIdleMs) && activeToolIdleMs > 0 ? activeToolIdleMs : 0
+  let maxDeclaredTimeoutMs = 0
+  for (const tool of activeTools.values()) {
+    const declaredWaitMs = extractToolDeclaredWaitMs(tool.rawInput)
+    if (declaredWaitMs === undefined) continue
+    const bounded = Math.min(MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS, declaredWaitMs + baseIdleMs)
+    if (bounded > maxDeclaredTimeoutMs) {
+      maxDeclaredTimeoutMs = bounded
+    }
+  }
+  return Math.max(baseIdleMs, normalizedActiveToolIdleMs, maxDeclaredTimeoutMs)
+}
+
 export interface AcpTurnRunnerHost {
   readonly label: string
   readonly promptIdleTimeoutMs: number
+  readonly activeToolIdleTimeoutMs: number
   readonly cancelGraceTimeoutMs: number
   readonly dispatcher: JsonRpcDispatcher
   readonly logger: (message: string) => void
@@ -340,8 +457,8 @@ export class AcpTurnRunner {
     if (meta.updateKind) {
       turn.lastUpdateKind = meta.updateKind
     }
-    turn.touchActivity?.()
     const events = normalizeAcpSessionUpdate(params, turn.activeTools)
+    turn.touchActivity?.()
     for (const event of events) {
       if (event.type === 'text-delta') {
         turn.text += event.text
@@ -374,7 +491,8 @@ export class AcpTurnRunner {
         new Error(`cannot send ${this.host.label} RPC "session/prompt": transport closed`),
       )
     }
-    const idleTimeoutMs = this.host.promptIdleTimeoutMs
+    const baseIdleTimeoutMs = this.host.promptIdleTimeoutMs
+    const activeToolIdleTimeoutMs = this.host.activeToolIdleTimeoutMs
     let pendingPermissions = 0
     const isCurrentGen = () => turn.promptGeneration === generation
 
@@ -384,25 +502,34 @@ export class AcpTurnRunner {
         if (
           !isCurrentGen() ||
           turn.cancelPending ||
-          idleTimeoutMs <= 0 ||
+          baseIdleTimeoutMs <= 0 ||
           pendingPermissions > 0 ||
           !ctx.isPending()
         ) {
           return
         }
+        const effectiveIdleTimeoutMs = computeEffectiveIdleTimeoutMs(
+          baseIdleTimeoutMs,
+          activeToolIdleTimeoutMs,
+          turn.activeTools,
+        )
+        if (effectiveIdleTimeoutMs <= 0) {
+          return
+        }
         const timer = setTimeout(() => {
           if (!isCurrentGen()) return
           const elapsedSec = Math.max(0, Math.round((Date.now() - turn.startedAtMs) / 1000))
-          const diag = `session=${sessionId}, elapsed=${elapsedSec}s, updates=${turn.updateCount}, lastUpdate=${turn.lastUpdateKind ?? 'none'}, textChars=${turn.text.length}, openTools=${turn.activeTools.size}`
+          const activeToolNames = formatActiveToolNames(turn.activeTools)
+          const diag = `session=${sessionId}, elapsed=${elapsedSec}s, updates=${turn.updateCount}, lastUpdate=${turn.lastUpdateKind ?? 'none'}, textChars=${turn.text.length}, openTools=${turn.activeTools.size}${activeToolNames ? `, activeTools=${activeToolNames}` : ''}`
           const err = new Error(
-            `${this.host.label} RPC "session/prompt" idle timed out after ${idleTimeoutMs}ms without updates (${diag})`,
+            `${this.host.label} RPC "session/prompt" idle timed out after ${effectiveIdleTimeoutMs}ms without updates (${diag})`,
           )
           if (!ctx.fail(err)) return
           this.host.logger(err.message)
           turn.cancelPending = true
           turn.abortController.abort(err)
           this.host.dispatcher.notify('session/cancel', { sessionId })
-        }, idleTimeoutMs)
+        }, effectiveIdleTimeoutMs)
         timer.unref?.()
         ctx.setTimer(timer)
       }
