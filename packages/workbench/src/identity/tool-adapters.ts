@@ -25,6 +25,7 @@ export type SandboxCommandRunner = (
   args: readonly string[],
   options: {
     readonly env: NodeJS.ProcessEnv
+    readonly stdin?: string
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
   },
@@ -72,7 +73,7 @@ export function stripShimsDirFromPath(rawPath: string | undefined, shimsDir: str
 
 export const defaultSandboxCommandRunner: SandboxCommandRunner = (command, args, options) =>
   new Promise<SandboxExecResult>((resolvePromise, rejectPromise) => {
-    execFile(
+    const child = execFile(
       command,
       [...args],
       {
@@ -104,6 +105,9 @@ export const defaultSandboxCommandRunner: SandboxCommandRunner = (command, args,
         })
       },
     )
+    if (options.stdin !== undefined && child.stdin) {
+      child.stdin.end(options.stdin)
+    }
   })
 
 export function expandSandboxPlaceholders(
@@ -161,19 +165,29 @@ export function syncSandboxGitConfig(
     if (authorName) lines.push(`\tname = "${escapeGitConfigValue(authorName)}"`)
     if (authorEmail) lines.push(`\temail = "${escapeGitConfigValue(authorEmail)}"`)
   }
+  // Always clear inherited credential helpers first (e.g. macOS system `osxkeychain`
+  // or host global helpers) so sandboxed git never falls back to host owner credentials.
+  lines.push('[credential]')
+  lines.push('\thelper =')
   if (tool.credentialHelperCommand?.trim()) {
     const expandedHelper = expandSandboxPlaceholders(
       tool.credentialHelperCommand.trim(),
       member,
       paths,
     )
-    lines.push('[credential]')
-    lines.push('\thelper =')
     lines.push(`\thelper = "${escapeGitConfigValue(expandedHelper)}"`)
   }
   lines.push('')
   writePrivateFileAtomic(paths.gitConfigPath, lines.join('\n'), 0o600)
   return paths.gitConfigPath
+}
+
+function buildSandboxedGitSshCommand(sshDir: string): string {
+  const candidates = [join(sshDir, 'id_ed25519'), join(sshDir, 'id_rsa')]
+  const memberKey = candidates.find((p) => existsSync(p))
+  const identityPath = memberKey ?? (process.platform === 'win32' ? 'NUL' : '/dev/null')
+  const quotedKey = identityPath.includes(' ') ? `"${identityPath.replace(/"/g, '\\"')}"` : identityPath
+  return `ssh -i ${quotedKey} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes`
 }
 
 function shouldIsolateHome(tool: IdentityToolConfig): boolean {
@@ -319,7 +333,10 @@ export class ToolAdapterEngine {
       case 'git': {
         const gitConfigPath = syncSandboxGitConfig(member, paths, tool)
         envSet.GIT_CONFIG_GLOBAL = gitConfigPath
+        envSet.GIT_CONFIG_NOSYSTEM = '1'
         envSet.GIT_TERMINAL_PROMPT = '0'
+        envSet.GIT_SSH_COMMAND = buildSandboxedGitSshCommand(paths.sshDir)
+        envUnset.add('SSH_AUTH_SOCK')
         const authorName = member.gitName?.trim() || member.displayName?.trim()
         if (authorName) {
           envSet.GIT_AUTHOR_NAME = authorName

@@ -71,6 +71,7 @@ export function getMemberSandboxPaths(dataDir: string, slug: string): SandboxPat
   const xdgCacheDir = join(rootDir, 'xdg-cache')
   const gitDir = join(rootDir, 'git')
   const gitConfigPath = join(gitDir, 'gitconfig')
+  const sshDir = join(rootDir, 'ssh')
   const browserDir = join(rootDir, 'browser')
   return {
     rootDir,
@@ -80,6 +81,7 @@ export function getMemberSandboxPaths(dataDir: string, slug: string): SandboxPat
     xdgCacheDir,
     gitDir,
     gitConfigPath,
+    sshDir,
     browserDir,
   }
 }
@@ -106,6 +108,7 @@ export function ensureMemberSandboxDirs(dataDir: string, slug: string): SandboxP
     paths.xdgDataDir,
     paths.xdgCacheDir,
     paths.gitDir,
+    paths.sshDir,
     paths.browserDir,
   ]) {
     ensurePrivateDir(dir)

@@ -41,8 +41,8 @@ flowchart LR
 
 | 模式 (`mode`) | 适用工具 | 隔离机制 |
 | --- | --- | --- |
-| `lark-cli` | `@larksuite/cli` | 隔离 `HOME`/`XDG_*`、预建 macOS `Library/Application Support/lark-cli`、剥离宿主 `FEISHU_APP_*`，内置 `--no-wait` / `--device-code` 远程 Device Flow |
-| `git` | Git 提交与推拉 | 写成员私有 `gitconfig`（`0o600`），注入 `GIT_CONFIG_GLOBAL`、`GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`GIT_TERMINAL_PROMPT=0`；配合 `workmate worktree` 防多人互踩工作树 |
+| `lark-cli` | `@larksuite/cli` | 隔离 `HOME`/`XDG_*`、首次 `/auth` 自动用触发机器人凭据通过 `--app-secret-stdin` 初始化应用配置与独立 `master.key.file`、剥离宿主 `FEISHU_APP_*`/`OPENCLAW_HOME`/`HERMES_HOME`，内置 `--no-wait` / `--device-code` 远程 Device Flow |
+| `git` | Git 提交与推拉 | 写成员私有 `gitconfig`（`0o600`，显式清空继承的 `credential.helper`）、注入 `GIT_CONFIG_NOSYSTEM=1` 阻断 macOS 系统级 `osxkeychain`、`GIT_SSH_COMMAND` 隔离宿主机 `~/.ssh` 并剥离 `SSH_AUTH_SOCK`，同时注入 `GIT_AUTHOR_*`/`GIT_COMMITTER_*`；配合 `workmate worktree` 防多人互踩工作树 |
 | `gh` | GitHub CLI | 注入独立 `GH_CONFIG_DIR` 与 `GH_PROMPT_DISABLED=1`，剥离宿主 `GH_TOKEN`/`GITHUB_TOKEN` |
 | `isolated-home` | 任意通用 CLI | 子进程隔离 `HOME` 与 `XDG_*`，支持自定义 `extraEnv`/`stripEnvKeys`/`authBeginArgs`/`authCompleteArgs`/`authStatusArgs` |
 | `profile-env` | 支持多 Profile 环境变量的 CLI | 注入 `<profileEnvKey>=<prefix><slug>`（可选叠加 `isolateHome`）与声明式远程授权参数 |

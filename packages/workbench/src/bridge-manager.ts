@@ -336,6 +336,18 @@ export class LarkBridgeManager {
       resolveCliSessionIdentity: (rawSessionId, extSessionId) =>
         this.facade.resolveCliSessionIdentity(rawSessionId, extSessionId),
       getExecutingTurnContext: (sessionId) => this.inbound.getExecutingTurnContext(sessionId),
+      resolveLarkAppCredentials: (botId) => {
+        const bot =
+          (botId ? this.store.getBot(botId) : undefined) ??
+          this.store.listBots().find((b) => b.enabled && b.larkAppId && b.larkAppSecret) ??
+          this.store.listBots().find((b) => b.larkAppId && b.larkAppSecret)
+        if (!bot?.larkAppId || !bot?.larkAppSecret) return undefined
+        return {
+          appId: bot.larkAppId,
+          appSecret: bot.larkAppSecret,
+          brand: 'feishu',
+        }
+      },
     })
 
     this.inbound = new InboundPipeline({

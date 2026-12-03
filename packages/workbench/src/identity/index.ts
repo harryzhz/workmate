@@ -1,4 +1,9 @@
-export { IdentityAuthFlow, parseAuthChallengeOutput, type ParsedAuthChallenge } from './auth-flow.js'
+export {
+  IdentityAuthFlow,
+  parseAuthChallengeOutput,
+  type LarkAppBootstrapCredentials,
+  type ParsedAuthChallenge,
+} from './auth-flow.js'
 export {
   IdentityRepo,
   MAX_IDENTITY_AUDIT_EVENTS,

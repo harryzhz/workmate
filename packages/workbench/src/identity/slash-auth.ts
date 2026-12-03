@@ -216,6 +216,7 @@ export async function handleIdentitySlashAuth(
       unionIdOrSlug: member.unionId,
       toolName,
       displayName: member.displayName,
+      botId: input.bot.id,
     })
     if (res.status === 'authorized') {
       await input.reply(res.message)
