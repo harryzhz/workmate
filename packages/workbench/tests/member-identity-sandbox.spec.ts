@@ -1276,45 +1276,58 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
     delete baseEnv.WORKMATE_ORIG_ZDOTDIR
     delete baseEnv.WORKMATE_IDENTITY_BYPASS_SHIMS
 
-    // 1) Non-login `zsh -c` (used by agy): sources ~/.zshenv AND keeps shim first
-    const zshNonLogin = await spawnAsync(
-      '/bin/zsh',
-      ['-c', 'echo "ZSHENV=${USER_ZSHENV_LOADED:-0}|TOOL=$(demo-tool)"'],
-      baseEnv,
-    )
-    expect(zshNonLogin.status).toBe(0)
-    expect(zshNonLogin.stdout.trim()).toBe('ZSHENV=1|TOOL=FROM_SHIM')
+    // 1) When zsh is available on the host (macOS / zsh-equipped Linux), verify both
+    //    non-login (`zsh -c`) and login (`zsh -lc`, which runs `/etc/zprofile` path_helper on macOS)
+    //    preserve user dotfiles while keeping `identity-shims` at the front of PATH.
+    const zshBin = ['/bin/zsh', '/usr/bin/zsh'].find((p) => existsSync(p))
+    if (zshBin) {
+      const zshNonLogin = await spawnAsync(
+        zshBin,
+        ['-c', 'echo "ZSHENV=${USER_ZSHENV_LOADED:-0}|TOOL=$(demo-tool)"'],
+        baseEnv,
+      )
+      expect(zshNonLogin.status).toBe(0)
+      expect(zshNonLogin.stdout.trim()).toBe('ZSHENV=1|TOOL=FROM_SHIM')
 
-    // 2) Login `zsh -lc` (runs /etc/zprofile path_helper + ~/.zprofile on macOS): STILL hits shim!
-    const zshLogin = await spawnAsync(
-      '/bin/zsh',
-      ['-lc', 'echo "ZPROFILE=${USER_ZPROFILE_LOADED:-0}|TOOL=$(demo-tool)"'],
-      baseEnv,
-    )
-    expect(zshLogin.status).toBe(0)
-    expect(zshLogin.stdout.trim()).toBe('ZPROFILE=1|TOOL=FROM_SHIM')
+      const zshLogin = await spawnAsync(
+        zshBin,
+        ['-lc', 'echo "ZPROFILE=${USER_ZPROFILE_LOADED:-0}|TOOL=$(demo-tool)"'],
+        baseEnv,
+      )
+      expect(zshLogin.status).toBe(0)
+      expect(zshLogin.stdout.trim()).toBe('ZPROFILE=1|TOOL=FROM_SHIM')
 
-    // 3) Bypass flag (used by Workbench internal helpers & self-recursion): hits real host binary directly!
-    const zshBypass = await spawnAsync(
-      '/bin/zsh',
-      ['-lc', 'demo-tool'],
-      {
+      const zshBypass = await spawnAsync(zshBin, ['-lc', 'demo-tool'], {
         ...baseEnv,
         PATH: [fakeHostBinDir, '/usr/bin', '/bin'].join(delimiter),
         WORKMATE_IDENTITY_BYPASS_SHIMS: '1',
-      },
-    )
-    expect(zshBypass.status).toBe(0)
-    expect(zshBypass.stdout.trim()).toBe('FROM_HOST')
+      })
+      expect(zshBypass.status).toBe(0)
+      expect(zshBypass.stdout.trim()).toBe('FROM_HOST')
+    } else {
+      expect(existsSync(join(zshHookDir, '.zshenv'))).toBe(true)
+      expect(existsSync(join(zshHookDir, '.zprofile'))).toBe(true)
+      expect(existsSync(join(zshHookDir, '.zshrc'))).toBe(true)
+    }
 
-    // 4) Non-interactive `bash -c`: sources user's BASH_ENV AND keeps shim first
+    // 2) Non-interactive `bash -c` (available on both Linux CI and macOS): sources user's BASH_ENV,
+    //    keeps shim first by default, and respects `WORKMATE_IDENTITY_BYPASS_SHIMS=1`.
+    const bashBin = ['/bin/bash', '/usr/bin/bash'].find((p) => existsSync(p)) ?? 'bash'
     const bashRun = await spawnAsync(
-      '/bin/bash',
+      bashBin,
       ['-c', 'echo "BASHENV=${USER_BASHENV_LOADED:-0}|TOOL=$(demo-tool)"'],
       baseEnv,
     )
     expect(bashRun.status).toBe(0)
     expect(bashRun.stdout.trim()).toBe('BASHENV=1|TOOL=FROM_SHIM')
+
+    const bashBypass = await spawnAsync(bashBin, ['-c', 'demo-tool'], {
+      ...baseEnv,
+      PATH: [fakeHostBinDir, '/usr/bin', '/bin'].join(delimiter),
+      WORKMATE_IDENTITY_BYPASS_SHIMS: '1',
+    })
+    expect(bashBypass.status).toBe(0)
+    expect(bashBypass.stdout.trim()).toBe('FROM_HOST')
   })
 
   it('extracts nested bytecloud_auth.identity.username in verifyAuth', async () => {
