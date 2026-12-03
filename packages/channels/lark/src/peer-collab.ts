@@ -439,16 +439,20 @@ export function composeCollabPeersReminder(
     const actions: string[] = []
     if (hasHandoff) {
       actions.push(
-        `在回复前调用 \`workmate peer handoff --to "<伙伴>" --summary "<摘要>"\`${hasLocalHandoff ? '（同机可附 `--context-file <路径>` 传本地调研文件）' : ''} 公开交棒`,
+        `在回复前调用 \`workmate peer handoff --to "<伙伴>" --summary "<摘要>"\`${hasLocalHandoff ? '（同机可附 `--context-file <路径>` 传本地调研文件）' : ''} 异步公开交棒`,
       )
     }
     if (hasLocalAsk) {
       actions.push(
-        '调用 `workmate peer ask --to "<同机伙伴>" --question "<问题>"` 后台静默咨询/复核',
+        '调用 `workmate peer ask --to "<同机伙伴>" --question "<问题>"` 后台静默咨询（仅适用于单次快速口径确认/轻量查核，同步等待默认最长 10 分钟）',
       )
     }
+    const routingHint =
+      hasHandoff && hasLocalAsk
+        ? '多步复核、长耗时排查或需对方修改代码/独立验收的任务请直接使用 `workmate peer handoff` 异步交棒，不要用 `peer ask` 同步久等；'
+        : ''
     lines.push(
-      `协作指引：涉及伙伴职责范围的执行、审查或复核时，按需${actions.join('，或')}；禁止在正文手写多个 @ 触发并发。`,
+      `协作指引：涉及伙伴职责范围的执行、审查或复核时，按需${actions.join('，或')}；${routingHint}禁止在正文手写多个 @ 触发并发。`,
     )
   }
 
@@ -473,5 +477,9 @@ export function composeCollabPeersFollowupNote(input: CollabPeerRosterSnapshot):
   const cmds: string[] = []
   if (actionable.some((p) => p.allowHandoff)) cmds.push('handoff')
   if (actionable.some((p) => p.mode === 'local' && p.allowAsk)) cmds.push('ask')
-  return `协作伙伴：${roster}；涉及伙伴职责落地或独立复核时，请用 \`workmate peer ${cmds.join(' / ')}\` 协同（勿独自包办或在正文手写多个 @）。`
+  const actionNote =
+    cmds.includes('handoff') && cmds.includes('ask')
+      ? '请用 `workmate peer handoff / ask` 协同（快速口径确认用 `ask`，多步复核/改代码/长排查直接用 `handoff`，勿独自包办或在正文手写多个 @）'
+      : `请用 \`workmate peer ${cmds.join(' / ')}\` 协同（勿独自包办或在正文手写多个 @）`
+  return `协作伙伴：${roster}；涉及伙伴职责落地或独立复核时，${actionNote}。`
 }

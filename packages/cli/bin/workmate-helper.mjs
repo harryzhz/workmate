@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { resolveDataDir, runDbCliCommand, runOfflineDoctor } from '@workmate/workbench/db-cli'
@@ -48,7 +50,8 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate peer handoff --to <伙伴名|botId|openId> --summary "<核心结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--context-file <[标签::]路径>] [--file <路径>] [--immediate]
-  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒>]
+  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认600，上限600>]
+    （peer ask 仅用于单次快速口径确认/轻量查核，同步等待默认最长 10 分钟；多步复核、长耗时排查或需对方改代码/独立验收请直接使用 workmate peer handoff 异步交棒）
   workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
@@ -356,25 +359,107 @@ function isTransientReloadResponse(status, isJson, parsedJson, rawText, dataDir)
   return status === 404 || status === 502 || status === 503 || status === 504
 }
 
-async function apiRequest(endpoint, method, path, body, extraHeaders, options = {}) {
+/**
+ * Uses `node:http(s)` instead of global `fetch()` when a request explicitly
+ * requires a custom long timeout (e.g. `workmate peer ask`, up to 600s + 30s
+ * buffer). Node's built-in `fetch` (undici) enforces a default 300s
+ * `headersTimeout` that would prematurely sever long synchronous calls.
+ */
+function requestHttpWithTimeout(urlStr, { method, headers, bodyText, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(urlStr)
+    const transport = parsedUrl.protocol === 'https:' ? httpsRequest : httpRequest
+    const bodyBuf = bodyText !== undefined ? Buffer.from(bodyText, 'utf8') : undefined
+    const reqHeaders = {
+      ...headers,
+      ...(bodyBuf !== undefined ? { 'content-length': String(bodyBuf.length) } : {}),
+    }
+
+    let settled = false
+    let req
+    const finish = (err, res) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(res)
+    }
+
+    const timer = setTimeout(() => {
+      const timeoutErr = new Error(`本机桥接请求超时（${Math.round(timeoutMs / 1000)}s）`)
+      req?.destroy(timeoutErr)
+      finish(timeoutErr)
+    }, timeoutMs)
+
+    req = transport(
+      parsedUrl,
+      {
+        method,
+        headers: reqHeaders,
+      },
+      (res) => {
+        const chunks = []
+        res.on('data', (chunk) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+        })
+        res.on('error', (err) => finish(err))
+        res.on('end', () => {
+          const status = res.statusCode ?? 0
+          const rawText = Buffer.concat(chunks).toString('utf8')
+          finish(null, {
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => rawText,
+          })
+        })
+      },
+    )
+
+    // Disable socket idle timeout so long synchronous waits rely on `timer`.
+    req.setTimeout(0)
+    req.on('error', (err) => finish(err))
+    if (bodyBuf !== undefined) {
+      req.end(bodyBuf)
+    } else {
+      req.end()
+    }
+  })
+}
+
+export async function apiRequest(endpoint, method, path, body, extraHeaders, options = {}) {
   const allowRetry = options.retryOnReload !== false
   const retryBudgetMs = allowRetry ? parseCliRetryBudgetMs() : 0
   const deadline = Date.now() + retryBudgetMs
+  const requestTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.round(options.timeoutMs)
+      : undefined
 
   for (let attempt = 0; ; attempt += 1) {
     let res
     try {
-      res = await fetch(`${endpoint.apiBaseUrl}${path}`, {
-        method,
-        headers: {
-          authorization: `Bearer ${endpoint.token}`,
-          accept: 'application/json',
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-          ...(defaultRequestHeaders || {}),
-          ...(extraHeaders || {}),
-        },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      })
+      const url = `${endpoint.apiBaseUrl}${path}`
+      const headers = {
+        authorization: `Bearer ${endpoint.token}`,
+        accept: 'application/json',
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(defaultRequestHeaders || {}),
+        ...(extraHeaders || {}),
+      }
+      const bodyText = body !== undefined ? JSON.stringify(body) : undefined
+      res =
+        requestTimeoutMs !== undefined
+          ? await requestHttpWithTimeout(url, {
+              method,
+              headers,
+              bodyText,
+              timeoutMs: requestTimeoutMs,
+            })
+          : await fetch(url, {
+              method,
+              headers,
+              ...(bodyText !== undefined ? { body: bodyText } : {}),
+            })
     } catch (err) {
       if (allowRetry && Date.now() < deadline && attempt < RELOAD_RETRY_DELAYS_MS.length) {
         const delayMs = Math.min(RELOAD_RETRY_DELAYS_MS[attempt], Math.max(50, deadline - Date.now()))

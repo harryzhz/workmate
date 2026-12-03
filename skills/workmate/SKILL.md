@@ -91,7 +91,7 @@ workmate send --card-file ./.workmate/tmp/card.json
 仅当本群在「实验性 → 多智能体协作」中开启并配置白名单伙伴后可用。底层自动根据目标伙伴是否同机选择**同机 LocalBus 直通**或**跨机飞书原话题**：
 
 - **公开交棒（`workmate peer handoff`）**：采用**回合末自动投递（Turn-End Dispatch）**，在本轮主回复发出后自动投递（同机零群聊尾巴直唤，支持 `--context-file <[标签::]路径>` 传递同机共享调研/快照文件引用；跨机发送标准飞书 `text @` 消息并附带外部文档/PR 链接，严禁跨机或 `--immediate` 携带 `--context-file`；严禁在正文里手写多个 `@Bot` 触发并发，也严禁在话题贴大段代码/日志）。
-- **同机静默咨询（`workmate peer ask`）**：仅限 `mode="local"` 的同机白名单伙伴，在后台隔离临时会话中同步执行并直接返回结论，**不刷屏群聊**（跨机伙伴会显式报错提示改用 `handoff`；如触发高危审批会自动回流本群话题由人类发起人确认）。
+- **同机静默咨询（`workmate peer ask`）**：仅限 `mode="local"` 的同机白名单伙伴，适用于**单次快速口径确认/轻量查核**（同步等待，默认最长 10 分钟 / 600s，上限 600s），在后台隔离临时会话中执行并直接返回结论，**不刷屏群聊**；**多步复核、长耗时排查或需对方修改代码/独立验收的任务请直接使用 `workmate peer handoff` 异步交棒**（跨机伙伴会显式报错提示改用 `handoff`；如触发高危审批会自动回流本群话题由人类发起人确认）。
 
 ```bash
 # 查看本群已授权协作伙伴与路由模式（local / feishu）
@@ -105,12 +105,12 @@ workmate peer handoff \
   --doc "https://example.feishu.cn/docx/xxx" \
   --context-file "调研快照::./.workmate/tmp/plan.md"
 
-# 同机后台静默咨询（不刷屏群聊，最大嵌套 2 层，默认 120s 超时）
+# 同机后台静默咨询（仅用于单次快速口径确认/轻量查核，不刷屏群聊，最大嵌套 2 层，默认 600s 超时，上限 600s；多步复核/长排查请改用 peer handoff）
 workmate peer ask \
   --to "<同机伙伴名称或 botId>" \
   --question "请核查订单服务在并发重试下的幂等键实现是否有竞态" \
   --branch "feat/order-retry" \
-  --timeout 120
+  --timeout 600
 
 # 查看当前群内活跃协作伙伴与在途 peer ask
 workmate peer status

@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -9,7 +10,13 @@ import {
   type LarkBotTransport,
   type LarkHistoryMessage,
 } from '@workmate/channel-lark'
-import { handlePeerCommand } from '../../cli/bin/peer-command.mjs'
+import {
+  DEFAULT_PEER_ASK_TIMEOUT_SEC,
+  MAX_PEER_ASK_TIMEOUT_SEC,
+  PEER_ASK_HTTP_TIMEOUT_BUFFER_MS,
+  handlePeerCommand,
+} from '../../cli/bin/peer-command.mjs'
+import { apiRequest } from '../../cli/bin/workmate-helper.mjs'
 import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
 import { InboundPipeline } from '../src/inbound-pipeline.js'
 import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
@@ -1264,6 +1271,134 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
       ).rejects.toMatchObject({ code: 'context_file_local_only', status: 400 })
     } finally {
       store.close()
+    }
+  })
+
+  it('configures CLI peer ask HTTP timeout buffer (+30s up to 600s) and documents handoff guidance', async () => {
+    expect(DEFAULT_PEER_ASK_TIMEOUT_SEC).toBe(600)
+    expect(MAX_PEER_ASK_TIMEOUT_SEC).toBe(600)
+    expect(PEER_ASK_HTTP_TIMEOUT_BUFFER_MS).toBe(30_000)
+
+    // 1. CLI help and usage error include 10-minute default and multi-step handoff guidance
+    await expect(
+      handlePeerCommand({
+        endpoint: { apiBaseUrl: 'http://127.0.0.1:1', token: 'tok' },
+        positionals: ['peer', 'help'],
+        flags: {},
+        sessionId: 'sess_a',
+        apiRequest: vi.fn(),
+        printJson: vi.fn(),
+        readPipedStdin: async () => '',
+      }),
+    ).rejects.toThrow(/10 分钟[\s\S]*多步复核[\s\S]*workmate peer handoff/)
+
+    await expect(
+      handlePeerCommand({
+        endpoint: { apiBaseUrl: 'http://127.0.0.1:1', token: 'tok' },
+        positionals: ['peer', 'ask'],
+        flags: {},
+        sessionId: 'sess_a',
+        apiRequest: vi.fn(),
+        printJson: vi.fn(),
+        readPipedStdin: async () => '',
+      }),
+    ).rejects.toThrow(/默认600，上限600[\s\S]*workmate peer handoff/)
+
+    // 2. Default ask passes 630s HTTP client timeout (600s + 30s buffer)
+    const capturedOptions: Array<{ body: Record<string, unknown>; options: Record<string, unknown> }> = []
+    const mockApiRequest = vi.fn(async (_ep, _method, _path, body, _headers, options) => {
+      capturedOptions.push({
+        body: body as Record<string, unknown>,
+        options: (options ?? {}) as Record<string, unknown>,
+      })
+      return { ok: true, answer: 'ok' }
+    })
+
+    await handlePeerCommand({
+      endpoint: { apiBaseUrl: 'http://127.0.0.1:1', token: 'tok' },
+      positionals: ['peer', 'ask'],
+      flags: { to: 'Beta', question: '快速口径确认' },
+      sessionId: 'sess_a',
+      apiRequest: mockApiRequest,
+      printJson: vi.fn(),
+      readPipedStdin: async () => '',
+    })
+
+    // 3. Explicit --timeout 600 and over-cap --timeout 900 both get 630s HTTP timeout
+    await handlePeerCommand({
+      endpoint: { apiBaseUrl: 'http://127.0.0.1:1', token: 'tok' },
+      positionals: ['peer', 'ask'],
+      flags: { to: 'Beta', question: '满额 600s 测试', timeout: '600' },
+      sessionId: 'sess_a',
+      apiRequest: mockApiRequest,
+      printJson: vi.fn(),
+      readPipedStdin: async () => '',
+    })
+
+    await handlePeerCommand({
+      endpoint: { apiBaseUrl: 'http://127.0.0.1:1', token: 'tok' },
+      positionals: ['peer', 'ask'],
+      flags: { to: 'Beta', question: '超上限测试', timeout: '900' },
+      sessionId: 'sess_a',
+      apiRequest: mockApiRequest,
+      printJson: vi.fn(),
+      readPipedStdin: async () => '',
+    })
+
+    expect(capturedOptions[0]?.body.timeoutMs).toBeUndefined()
+    expect(capturedOptions[0]?.options).toEqual({ retryOnReload: false, timeoutMs: 630_000 })
+    expect(capturedOptions[1]?.body.timeoutMs).toBe(600_000)
+    expect(capturedOptions[1]?.options).toEqual({ retryOnReload: false, timeoutMs: 630_000 })
+    expect(capturedOptions[2]?.body.timeoutMs).toBe(900_000)
+    expect(capturedOptions[2]?.options).toEqual({ retryOnReload: false, timeoutMs: 630_000 })
+
+    // 4. Real apiRequest with explicit timeoutMs uses node:http transport and enforces client timeout
+    const timers: Array<ReturnType<typeof setTimeout>> = []
+    const srv = createServer((req, res) => {
+      if (req.url === '/ok') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, answer: 'fast' }))
+        return
+      }
+      // Deliberately hold response open to verify client timeout enforcement
+      timers.push(
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: true }))
+          }
+        }, 5_000),
+      )
+    })
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    try {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      const endpoint = { apiBaseUrl: `http://127.0.0.1:${port}`, token: 'test-token' }
+
+      const okRes = await apiRequest(
+        endpoint,
+        'POST',
+        '/ok',
+        { hello: 'world' },
+        undefined,
+        { retryOnReload: false, timeoutMs: 5_000 },
+      )
+      expect(okRes).toEqual({ ok: true, answer: 'fast' })
+
+      await expect(
+        apiRequest(
+          endpoint,
+          'POST',
+          '/slow',
+          { hello: 'slow' },
+          undefined,
+          { retryOnReload: false, timeoutMs: 80 },
+        ),
+      ).rejects.toThrow('本机桥接请求超时')
+    } finally {
+      for (const t of timers) clearTimeout(t)
+      srv.close()
     }
   })
 })

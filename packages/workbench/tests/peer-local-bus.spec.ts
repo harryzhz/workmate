@@ -9,7 +9,11 @@ import {
 } from '@workmate/channel-lark'
 import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
 import { PeerCollabService } from '../src/peer/collab-service.js'
-import { LocalPeerBus } from '../src/peer/local-bus.js'
+import {
+  DEFAULT_PEER_ASK_TIMEOUT_MS,
+  LocalPeerBus,
+  MAX_PEER_ASK_TIMEOUT_MS,
+} from '../src/peer/local-bus.js'
 import { handleSlashCommand } from '../src/slash-commands.js'
 import { LarkBridgeStore } from '../src/store.js'
 
@@ -651,6 +655,149 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       )
       expect(replies[0]).toContain('Beta')
     } finally {
+      store.close()
+    }
+  })
+
+  it('defaults peer ask timeout to 600s, caps at 600s, and guides timed-out callers to handoff', async () => {
+    expect(DEFAULT_PEER_ASK_TIMEOUT_MS).toBe(600_000)
+    expect(MAX_PEER_ASK_TIMEOUT_MS).toBe(600_000)
+
+    const store = createTempStore()
+    vi.useFakeTimers()
+    try {
+      seedTwoLocalBots(store)
+      const transportA = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+      const transportB = { state: { botOpenId: 'ou_beta' } } as unknown as LarkBotTransport
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) => (id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : undefined)),
+        transportFor: vi.fn((b: { id: string }) => (b.id === 'bot-b' ? transportB : transportA)),
+      }
+
+      const facade = {
+        resolveCliSessionIdentity: vi.fn((sid?: string) => ({
+          provided: Boolean(sid),
+          canonicalSessionId: sid,
+        })),
+        resolveAgentContext: vi.fn(() => ({
+          bound: true,
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          replyToMessageId: 'om_root_1',
+          replyInThread: true,
+          threadId: 'omt_1',
+        })),
+      }
+
+      const inbound = {
+        getExecutingTurnContext: vi.fn(() => ({
+          botId: 'bot-a',
+          larkAppId: 'cli_a',
+          chatId: 'oc_team',
+          chatType: 'group',
+          senderOpenId: 'ou_harry_in_a',
+          senderType: 'user',
+          routeKey: 'cli_a:oc_team:om_root_1',
+          messageId: 'om_root_1',
+          rootId: 'om_root_1',
+          threadId: 'omt_1',
+          replyMode: 'new-topic',
+          replyToMessageId: 'om_root_1',
+          replyInThread: true,
+        })),
+        registerEphemeralExecutingContext: vi.fn(() => () => {}),
+        getSessionCancelSignal: vi.fn(() => undefined),
+      }
+
+      const sessions = {
+        acquireAgent: vi.fn(async () => ({
+          sessionId: 'eph_timeout',
+          agent: { session: { id: 'eph_timeout' } },
+        })),
+        disposeEphemeral: vi.fn(async () => {}),
+      }
+
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: sessions as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+        runTurn: (_agent, _content, opts) =>
+          new Promise<string>((_resolve, reject) => {
+            opts.cancelSignal.addEventListener(
+              'abort',
+              () => reject(opts.cancelSignal.reason ?? new Error('aborted')),
+              { once: true },
+            )
+          }),
+      })
+      collabService.attachLocalBus(bus)
+
+      // 1. Default timeout is 600s (10 minutes): still running at 599s, times out at 600s with handoff guidance
+      const defaultAsk = bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '长耗时复核测试',
+        enforceCliScope: true,
+      })
+      // Attach catch early to prevent unhandled rejection when timer fires
+      const defaultAskResult = defaultAsk.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      )
+      await vi.advanceTimersByTimeAsync(599_000)
+      expect(bus.activeAskCount).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(1_000)
+      const outcome1 = await defaultAskResult
+      expect(outcome1.ok).toBe(false)
+      if (!outcome1.ok) {
+        expect(outcome1.err).toMatchObject({ code: 'peer_ask_timeout', status: 504 })
+        expect((outcome1.err as Error).message).toContain('600s')
+        expect((outcome1.err as Error).message).toContain('workmate peer handoff')
+      }
+      expect(bus.activeAskCount).toBe(0)
+
+      // 2. Requested timeout above 600s is clamped to MAX_PEER_ASK_TIMEOUT_MS (600s)
+      const cappedAsk = bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '超上限超时测试',
+        timeoutMs: 900_000,
+        enforceCliScope: true,
+      })
+      const cappedAskResult = cappedAsk.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      )
+      await vi.advanceTimersByTimeAsync(600_000)
+      const outcome2 = await cappedAskResult
+      expect(outcome2.ok).toBe(false)
+      if (!outcome2.ok) {
+        expect(outcome2.err).toMatchObject({ code: 'peer_ask_timeout', status: 504 })
+        expect((outcome2.err as Error).message).toContain('600s')
+        expect((outcome2.err as Error).message).toContain('workmate peer handoff')
+      }
+      expect(bus.activeAskCount).toBe(0)
+    } finally {
+      vi.useRealTimers()
       store.close()
     }
   })
