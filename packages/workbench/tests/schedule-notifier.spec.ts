@@ -2166,4 +2166,67 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
     reminders.stop()
     store.close()
   })
+
+  it('bounds activeSessionContexts beyond capacity and clears cached state on stop()', () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'sched-bound-bot',
+      name: 'SchedBoundBot',
+      larkAppId: 'app_bound',
+      larkAppSecret: 'sec_bound',
+      defaultWorkingDir: '~',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-bound-1',
+      enabled: true,
+      targets: [{ botId: 'sched-bound-bot', chatId: 'chat_bound_1' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      sessions: { get: () => undefined },
+      on: () => () => {},
+      get: () => undefined,
+    } as unknown as Context
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: {
+        resolveBotWorkspaceName: () => 'SchedBoundBot',
+        resolveGroupWorkspaceName: () => 'SchedBoundBot / BoundGroup',
+        attachSession: vi.fn(async () => {}),
+      } as unknown as WorkspaceGrouping,
+      sendScheduleMessage: vi.fn(async () => undefined),
+    })
+
+    for (let i = 0; i < 505; i += 1) {
+      const fakeAgent = {
+        session: { id: `session-bound-${i}`, header: {}, snapshotEvents: () => [] },
+        followup: vi.fn(),
+      }
+      notifier.instrumentAgent(fakeAgent as never)
+      fakeAgent.followup({
+        source: { kind: 'schedule' },
+        content: [
+          {
+            type: 'text',
+            text: '[SCHEDULE REMINDER]\nschedule_id_json: "sched-bound-1"\nreminder_prompt_json: "ping"',
+          },
+        ],
+      })
+    }
+
+    expect(notifier.getActiveSessionContext('session-bound-0')).toBeUndefined()
+    expect(notifier.getActiveSessionContext('session-bound-4')).toBeUndefined()
+    expect(notifier.getActiveSessionContext('session-bound-5')?.scheduleId).toBe('sched-bound-1')
+    expect(notifier.getActiveSessionContext('session-bound-504')?.scheduleId).toBe('sched-bound-1')
+
+    notifier.stop()
+    expect(notifier.getActiveSessionContext('session-bound-504')).toBeUndefined()
+    store.close()
+  })
 })

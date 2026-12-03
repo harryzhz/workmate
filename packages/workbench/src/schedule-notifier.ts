@@ -364,6 +364,20 @@ function extractSchedulePromptTextsFromFraming(text: string): string[] {
 }
 
 const MAX_IDENTITY_INJECTED_SESSIONS = 2000
+const MAX_ACTIVE_SESSION_CONTEXTS = 500
+const MAX_ORIGIN_CACHE_ENTRIES = 1000
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key)
+  }
+  map.set(key, value)
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
 
 /**
  * Bridges DSH's `schedule` service to Lark notification groups:
@@ -435,6 +449,7 @@ export class ScheduleNotifier {
     this.activeTurns.clear()
     this.currentTurnBySession.clear()
     this.activeSessionContexts.clear()
+    this.originCache.clear()
     this.identityInjectedSessions.clear()
   }
 
@@ -780,14 +795,19 @@ export class ScheduleNotifier {
           : []
 
     if (enabled && rawTargets.length > 0) {
-      this.activeSessionContexts.set(sessionId, {
-        scheduleId,
-        title,
-        deliveryMode,
-        notifyOn,
-        sendIntermediateMessages: Boolean(explicit?.sendIntermediateMessages),
-        targets: rawTargets,
-      })
+      setBoundedMapEntry(
+        this.activeSessionContexts,
+        sessionId,
+        {
+          scheduleId,
+          title,
+          deliveryMode,
+          notifyOn,
+          sendIntermediateMessages: Boolean(explicit?.sendIntermediateMessages),
+          targets: rawTargets,
+        },
+        MAX_ACTIVE_SESSION_CONTEXTS,
+      )
     }
 
     const richTargets: ScheduleTargetContextItem[] = []
@@ -1643,7 +1663,7 @@ export class ScheduleNotifier {
         routeKey: fromBinding.routeKey,
         trigger: fromBinding.trigger,
       }
-      this.originCache.set(sessionId, rec)
+      setBoundedMapEntry(this.originCache, sessionId, rec, MAX_ORIGIN_CACHE_ENTRIES)
       return rec
     }
 
@@ -1655,7 +1675,7 @@ export class ScheduleNotifier {
     if (liveSession) {
       const found = this.scanEventsForOrigin(liveSession.snapshotEvents())
       if (found) {
-        this.originCache.set(sessionId, found)
+        setBoundedMapEntry(this.originCache, sessionId, found, MAX_ORIGIN_CACHE_ENTRIES)
         return found
       }
     }
@@ -1667,7 +1687,7 @@ export class ScheduleNotifier {
         try {
           const cold = await handle.read(0, 30)
           const found = this.scanEventsForOrigin(cold.events)
-          this.originCache.set(sessionId, found ?? null)
+          setBoundedMapEntry(this.originCache, sessionId, found ?? null, MAX_ORIGIN_CACHE_ENTRIES)
           return found
         } finally {
           await handle.close().catch(() => {})

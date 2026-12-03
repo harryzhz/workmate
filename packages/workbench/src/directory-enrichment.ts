@@ -11,6 +11,8 @@ import type {
 const DIRECTORY_CACHE_TTL_MS = 6 * 60 * 60_000
 const CLI_MISS_COOLDOWN_MS = 5 * 60_000
 const MAX_CONCURRENCY = 4
+const MAX_QUERY_CACHE_ENTRIES = 500
+const MAX_APP_AVATAR_CACHE_ENTRIES = 256
 
 interface CachedDirectoryEntry {
   readonly hits: readonly LarkDirectoryUserHit[]
@@ -165,7 +167,7 @@ export class LarkDirectoryEnricher {
     }
     const info = await this.platform.fetchBotAppProfile(appId)
     const avatarUrl = info?.avatarUrl?.trim() || null
-    this.appAvatarCache.set(appId, avatarUrl)
+    this.setAppAvatarCache(appId, avatarUrl)
     return avatarUrl ?? undefined
   }
 
@@ -175,8 +177,11 @@ export class LarkDirectoryEnricher {
   ): Promise<readonly LarkDirectoryUserHit[]> {
     const now = Date.now()
     const cached = this.queryCache.get(query)
-    if (cached && now - cached.cachedAtMs < DIRECTORY_CACHE_TTL_MS) {
-      return cached.hits
+    if (cached) {
+      if (now - cached.cachedAtMs < DIRECTORY_CACHE_TTL_MS) {
+        return cached.hits
+      }
+      this.queryCache.delete(query)
     }
     const existing = this.inFlight.get(query)
     if (existing) return existing
@@ -196,7 +201,7 @@ export class LarkDirectoryEnricher {
     if (oauth) {
       const hits = await queryViaHttpToken(query, oauth.accessToken).catch(() => [])
       if (hits.length > 0) {
-        this.queryCache.set(query, { hits, cachedAtMs: Date.now() })
+        this.setQueryCache(query, hits, Date.now())
         return hits
       }
     }
@@ -209,13 +214,47 @@ export class LarkDirectoryEnricher {
         if (cliHits === null) {
           this.cliUnavailableUntilMs = Date.now() + CLI_MISS_COOLDOWN_MS
         } else {
-          this.queryCache.set(query, { hits: cliHits, cachedAtMs: Date.now() })
+          this.setQueryCache(query, cliHits, Date.now())
           return cliHits
         }
       }
     }
 
     return []
+  }
+
+  private setQueryCache(
+    query: string,
+    hits: readonly LarkDirectoryUserHit[],
+    nowMs: number,
+  ): void {
+    if (this.queryCache.has(query)) {
+      this.queryCache.delete(query)
+    }
+    this.queryCache.set(query, { hits, cachedAtMs: nowMs })
+    if (this.queryCache.size <= MAX_QUERY_CACHE_ENTRIES) return
+    for (const [key, entry] of this.queryCache) {
+      if (nowMs - entry.cachedAtMs >= DIRECTORY_CACHE_TTL_MS) {
+        this.queryCache.delete(key)
+      }
+    }
+    while (this.queryCache.size > MAX_QUERY_CACHE_ENTRIES) {
+      const oldest = this.queryCache.keys().next().value
+      if (oldest === undefined) break
+      this.queryCache.delete(oldest)
+    }
+  }
+
+  private setAppAvatarCache(appId: string, avatarUrl: string | null): void {
+    if (this.appAvatarCache.has(appId)) {
+      this.appAvatarCache.delete(appId)
+    }
+    this.appAvatarCache.set(appId, avatarUrl)
+    while (this.appAvatarCache.size > MAX_APP_AVATAR_CACHE_ENTRIES) {
+      const oldest = this.appAvatarCache.keys().next().value
+      if (oldest === undefined) break
+      this.appAvatarCache.delete(oldest)
+    }
   }
 
   private getCliBin(now: number): string | null {
