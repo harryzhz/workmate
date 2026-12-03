@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
-import { delimiter, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { writePrivateFileAtomic } from './sandbox-fs.js'
 import type {
   IdentitySandboxConfig,
@@ -268,7 +268,8 @@ export class ToolAdapterEngine {
 
   /**
    * Build the full child `process.env` used by internal Workbench helpers (auth-flow
-   * and token-exchange) — strips `identity-shims` from PATH and applies adapter overrides.
+   * and token-exchange) — strips `identity-shims` from PATH, disables shell hook
+   * re-prepending, and applies adapter overrides.
    */
   buildHelperProcessEnv(resolved: ResolvedAdapterEnv): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...this.baseEnv }
@@ -277,6 +278,23 @@ export class ToolAdapterEngine {
     }
     Object.assign(env, resolved.envSet)
     env.PATH = stripShimsDirFromPath(env.PATH, this.shimsDir)
+    env.WORKMATE_IDENTITY_BYPASS_SHIMS = '1'
+    const identityZshDir = resolve(dirname(this.shimsDir), 'identity-shell', 'zsh')
+    const identityBashFile = resolve(dirname(this.shimsDir), 'identity-shell', 'bash-env.sh')
+    if (env.ZDOTDIR && resolve(env.ZDOTDIR) === identityZshDir) {
+      if (env.WORKMATE_ORIG_ZDOTDIR?.trim()) {
+        env.ZDOTDIR = env.WORKMATE_ORIG_ZDOTDIR.trim()
+      } else {
+        delete env.ZDOTDIR
+      }
+    }
+    if (env.BASH_ENV && resolve(env.BASH_ENV) === identityBashFile) {
+      if (env.WORKMATE_ORIG_BASH_ENV?.trim()) {
+        env.BASH_ENV = env.WORKMATE_ORIG_BASH_ENV.trim()
+      } else {
+        delete env.BASH_ENV
+      }
+    }
     return env
   }
 

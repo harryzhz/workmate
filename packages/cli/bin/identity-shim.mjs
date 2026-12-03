@@ -183,6 +183,7 @@ export async function runIdentityShim(toolName, toolArgs = []) {
     const cleanedEnv = {
       ...process.env,
       PATH: stripShimsDirFromPath(process.env.PATH, shimsDir).join(delimiter),
+      WORKMATE_IDENTITY_BYPASS_SHIMS: '1',
     }
     return execRealBinary(realBin, toolArgs, cleanedEnv)
   }

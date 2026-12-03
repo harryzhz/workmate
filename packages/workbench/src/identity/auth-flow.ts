@@ -224,6 +224,12 @@ function parseAccountLabelFromStatus(stdout: string): string | undefined {
       const label = readStringField(userIdentity, ['userName', 'user_name', 'name', 'openId', 'open_id'])
       if (label) return label
     }
+    const providerAuth = readNestedObject(nested, 'provider_auth')
+    const providerIdentity = providerAuth ? readNestedObject(providerAuth, 'identity') : undefined
+    if (providerIdentity) {
+      const label = readStringField(providerIdentity, ['username', 'name', 'email'])
+      if (label) return label
+    }
     const direct = readStringField(nested, [
       'userName',
       'user_name',
