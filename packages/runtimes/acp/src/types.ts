@@ -221,9 +221,15 @@ export interface AcpRuntimeOptions {
   readonly requestTimeoutMs?: number
   /**
    * Idle timeout (ms) for an in-flight `session/prompt` turn when no `session/update`
-   * or permission activity arrives. Defaults to 30 minutes; set `0` to disable.
+   * or permission activity arrives and no tool call is open. Defaults to 30 minutes; set `0` to disable.
    */
   readonly promptIdleTimeoutMs?: number
+  /**
+   * Idle timeout (ms) while one or more tool calls remain open (`openTools > 0`)
+   * without intermediate `session/update` notifications. Defaults to 2 hours;
+   * automatically extended (capped at 24 hours) when an open tool declares a longer wait/timeout.
+   */
+  readonly activeToolIdleTimeoutMs?: number
   /**
    * Grace timeout (ms) after an external abort sends `session/cancel` before forcibly
    * settling the pending `session/prompt` request. Defaults to 5 seconds.

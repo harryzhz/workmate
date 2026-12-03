@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   AcpRpcError,
   AcpRuntimeClient,
+  DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS,
+  DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
+  MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS,
+  computeEffectiveIdleTimeoutMs,
   normalizeAcpPermissionRequest,
   normalizeAcpSessionUpdate,
   parseAcpCatalog,
@@ -2355,5 +2359,294 @@ describe('AcpRuntimeClient prompt idle timeout', () => {
       value: 'proxy-only-model',
     })
     await permissiveClient.close()
+  })
+
+  it('computes effective idle timeout from active tools, declared wait parameters, and hard ceiling', () => {
+    const empty = new Map<string, AcpActiveToolCall>()
+    const makeTool = (rawName: string, rawInput?: unknown): AcpActiveToolCall => ({
+      rawName,
+      rawInput,
+      locations: [],
+      diffs: [],
+      started: true,
+      emittedName: rawName,
+    })
+
+    // Disabled when baseIdleMs <= 0
+    expect(
+      computeEffectiveIdleTimeoutMs(0, DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS, new Map([['t1', makeTool('bash')]])),
+    ).toBe(0)
+    expect(computeEffectiveIdleTimeoutMs(-10, 5_000, empty)).toBe(0)
+
+    // No open tools -> exact baseIdleMs
+    expect(computeEffectiveIdleTimeoutMs(1_000, 10_000, empty)).toBe(1_000)
+
+    // Open tool without declared duration -> widens to activeToolIdleMs (at least baseIdleMs)
+    expect(
+      computeEffectiveIdleTimeoutMs(
+        DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
+        DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS,
+        new Map([['t1', makeTool('bash', { command: 'pytest' })]]),
+      ),
+    ).toBe(DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS)
+    expect(
+      computeEffectiveIdleTimeoutMs(5_000, 1_000, new Map([['t1', makeTool('bash')]])),
+    ).toBe(5_000)
+
+    // Explicit wait parameters (object and JSON string, seconds and ms) extend by declared + baseIdleMs
+    expect(
+      computeEffectiveIdleTimeoutMs(
+        100,
+        500,
+        new Map([['t_sched', makeTool('schedule', { DurationSeconds: 2 })]]),
+      ),
+    ).toBe(2_100)
+    expect(
+      computeEffectiveIdleTimeoutMs(
+        100,
+        500,
+        new Map([['t_json', makeTool('schedule', JSON.stringify({ duration_seconds: 3 }))]]),
+      ),
+    ).toBe(3_100)
+    expect(
+      computeEffectiveIdleTimeoutMs(
+        100,
+        500,
+        new Map([
+          ['t_sec', makeTool('run', { timeoutSec: 1 })],
+          ['t_ms', makeTool('wait', { timeout_ms: 4_500 })],
+          ['t_bad', makeTool('broken', '{invalid-json')],
+          ['t_neg', makeTool('neg', { timeoutSeconds: -50 })],
+        ]),
+      ),
+    ).toBe(4_600)
+
+    // Extreme declared wait is strictly capped at MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS (24h)
+    expect(
+      computeEffectiveIdleTimeoutMs(
+        DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
+        DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS,
+        new Map([['t_huge', makeTool('schedule', { DurationSeconds: 48 * 3_600 })]]),
+      ),
+    ).toBe(MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS)
+  })
+
+  it('widens idle timeout while tools are open and restores promptIdleTimeoutMs once all tools close', async () => {
+    vi.useFakeTimers()
+    try {
+      const transport = new MockAcpTransport((msg, t) => {
+        if (msg.method === 'initialize') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+        } else if (msg.method === 'session/new') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_tool_window' } })
+        }
+      })
+
+      const client = new AcpRuntimeClient({
+        cwd: '/repo',
+        command: 'agy',
+        args: [],
+        promptIdleTimeoutMs: 100,
+        activeToolIdleTimeoutMs: 500,
+        transportFactory: () => transport,
+      })
+      await client.startOrResume()
+
+      const turnPromise = client.runTurn([{ type: 'text', text: 'run slow build' }])
+
+      // Open a tool before base promptIdleTimeoutMs elapses
+      await vi.advanceTimersByTimeAsync(50)
+      transport.emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp_tool_window',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc_slow',
+            name: 'run_command',
+            rawInput: { CommandLine: 'make all' },
+          },
+        },
+      })
+
+      // Stay silent for 350ms (> promptIdleTimeoutMs=100ms, < activeToolIdleTimeoutMs=500ms) -> must NOT timeout
+      await vi.advanceTimersByTimeAsync(350)
+      expect(transport.sent.some((m) => m.method === 'session/cancel')).toBe(false)
+
+      // Close the tool -> activeTools returns to 0 and idle timer immediately re-arms with promptIdleTimeoutMs (100ms)
+      transport.emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp_tool_window',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc_slow',
+            status: 'completed',
+            rawOutput: 'ok',
+          },
+        },
+      })
+
+      const expectation = expect(turnPromise).rejects.toThrow(
+        /idle timed out after 100ms without updates \(session=acp_tool_window, elapsed=\d+s, updates=2, lastUpdate=tool_call_update, textChars=0, openTools=0\)/,
+      )
+      await vi.advanceTimersByTimeAsync(110)
+      await expectation
+      await client.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports effective activeToolIdleTimeoutMs and activeTools when a stuck open tool exceeds the widened window', async () => {
+    vi.useFakeTimers()
+    try {
+      const transport = new MockAcpTransport((msg, t) => {
+        if (msg.method === 'initialize') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+        } else if (msg.method === 'session/new') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_stuck_tool' } })
+        } else if (msg.method === 'session/prompt') {
+          t.emit({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'acp_stuck_tool',
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc_hang',
+                name: 'run_command',
+                rawInput: { CommandLine: 'sleep 9999' },
+              },
+            },
+          })
+        }
+      })
+
+      const client = new AcpRuntimeClient({
+        cwd: '/repo',
+        command: 'agy',
+        args: [],
+        promptIdleTimeoutMs: 100,
+        activeToolIdleTimeoutMs: 400,
+        transportFactory: () => transport,
+      })
+      await client.startOrResume()
+
+      const turnPromise = client.runTurn([{ type: 'text', text: 'hang in tool' }])
+      const expectation = expect(turnPromise).rejects.toThrow(
+        /idle timed out after 400ms without updates \(session=acp_stuck_tool, elapsed=\d+s, updates=1, lastUpdate=tool_call, textChars=0, openTools=1, activeTools=bash\)/,
+      )
+
+      await vi.advanceTimersByTimeAsync(300)
+      expect(transport.sent.some((m) => m.method === 'session/cancel')).toBe(false)
+      await vi.advanceTimersByTimeAsync(110)
+      await expectation
+      await client.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('extends idle timeout for declared schedule DurationSeconds and caps extreme values at 24h', async () => {
+    vi.useFakeTimers()
+    try {
+      let promptMsgId: number | string | undefined
+      const transport = new MockAcpTransport((msg, t) => {
+        if (msg.method === 'initialize') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+        } else if (msg.method === 'session/new') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_schedule' } })
+        } else if (msg.method === 'session/prompt') {
+          promptMsgId = msg.id
+        }
+      })
+
+      const client = new AcpRuntimeClient({
+        cwd: '/repo',
+        command: 'agy',
+        args: [],
+        promptIdleTimeoutMs: 1_000,
+        activeToolIdleTimeoutMs: 2_000,
+        transportFactory: () => transport,
+      })
+      await client.startOrResume()
+
+      // 1. schedule with DurationSeconds: 5 -> effective timeout = 5000 + 1000 = 6000ms (> activeToolIdleTimeoutMs=2000ms)
+      const turn1 = client.runTurn([{ type: 'text', text: 'wait 5s then finish' }])
+      transport.emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp_schedule',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc_sched_1',
+            name: 'schedule',
+            rawInput: { DurationSeconds: 5, Prompt: 'check background job' },
+          },
+        },
+      })
+
+      // Advance 5500ms (> 2000ms activeToolIdleTimeoutMs, < 6000ms declared+buffer) -> must survive
+      await vi.advanceTimersByTimeAsync(5_500)
+      expect(transport.sent.some((m) => m.method === 'session/cancel')).toBe(false)
+
+      transport.emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp_schedule',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc_sched_1',
+            status: 'completed',
+            rawOutput: 'timer fired',
+          },
+        },
+      })
+      transport.emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp_schedule',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Experiment complete' } },
+        },
+      })
+      transport.emit({ jsonrpc: '2.0', id: promptMsgId, result: { stopReason: 'end_turn' } })
+      const res1 = await turn1
+      expect(res1.text).toBe('Experiment complete')
+
+      // 2. Extreme DurationSeconds (48h) is capped at MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS (24h)
+      const turn2 = client.runTurn([{ type: 'text', text: 'wait 48h' }])
+      transport.emit({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp_schedule',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc_sched_cap',
+            name: 'schedule',
+            rawInput: { DurationSeconds: 48 * 3_600 },
+          },
+        },
+      })
+      const capExpectation = expect(turn2).rejects.toThrow(
+        new RegExp(
+          `idle timed out after ${MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS}ms without updates \\(session=acp_schedule, .*openTools=1, activeTools=schedule\\)`,
+        ),
+      )
+      await vi.advanceTimersByTimeAsync(MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS - 1_000)
+      expect(transport.sent.some((m) => m.method === 'session/cancel')).toBe(false)
+      await vi.advanceTimersByTimeAsync(1_100)
+      await capExpectation
+
+      await client.close()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

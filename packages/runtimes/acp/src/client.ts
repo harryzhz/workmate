@@ -9,7 +9,12 @@ import {
 } from './errors.js'
 import { parseAcpCatalog, parseAcpInitializeResult } from './event-normalizer.js'
 import { AcpStdioTransport } from './stdio-transport.js'
-import { AcpTurnRunner, type ActiveTurnContext } from './turn-runner.js'
+import {
+  AcpTurnRunner,
+  DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS,
+  MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS,
+  type ActiveTurnContext,
+} from './turn-runner.js'
 import type {
   AcpAgentCapabilities,
   AcpCatalogSnapshot,
@@ -38,6 +43,7 @@ const CLOSE_SESSION_TIMEOUT_MS = 3_000
  * runs are never terminated mid-progress.
  */
 export const DEFAULT_PROMPT_IDLE_TIMEOUT_MS = 30 * 60_000
+export { DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS, MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS }
 export const DEFAULT_CANCEL_GRACE_TIMEOUT_MS = 5_000
 
 interface AcpSessionState {
@@ -100,6 +106,11 @@ export class AcpRuntimeClient {
       options.promptIdleTimeoutMs !== undefined && Number.isFinite(options.promptIdleTimeoutMs)
         ? Math.max(0, options.promptIdleTimeoutMs)
         : DEFAULT_PROMPT_IDLE_TIMEOUT_MS
+    const activeToolIdleTimeoutMs =
+      options.activeToolIdleTimeoutMs !== undefined &&
+      Number.isFinite(options.activeToolIdleTimeoutMs)
+        ? Math.max(0, options.activeToolIdleTimeoutMs)
+        : DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS
     const cancelGraceTimeoutMs =
       options.cancelGraceTimeoutMs !== undefined && Number.isFinite(options.cancelGraceTimeoutMs)
         ? Math.max(10, options.cancelGraceTimeoutMs)
@@ -116,6 +127,7 @@ export class AcpRuntimeClient {
     this.turnRunner = new AcpTurnRunner({
       label: this.label,
       promptIdleTimeoutMs,
+      activeToolIdleTimeoutMs,
       cancelGraceTimeoutMs,
       dispatcher: this.dispatcher,
       logger: this.logger,
