@@ -27,7 +27,7 @@ export interface PendingPeerHandoff {
 }
 
 export interface PeerCollabOriginHuman {
-  readonly openId: string
+  readonly openId?: string
   readonly name?: string
   readonly unionId?: string
 }

@@ -18,18 +18,18 @@ flowchart LR
 ### 核心不变量
 
 1. **跨机器人全局唯一主键**：成员沙箱以企业内跨飞书应用唯一的 `union_id` 为主键（仅在租户未返回 `union_id` 时退化为 `open:<open_id>`）。同一成员在小队内任意机器人处完成一次授权即可全小队共享。
-2. **多智能体委派身份继承**：当主控通过 `workmate peer ask` 或同机 `handoff` 委派子伙伴执行时，`ExecutingTurnContext` 自动透传 `originHumanUnionId`，子伙伴调用受控 CLI 仍归属源头人类发起人。
+2. **多智能体委派身份继承**：当主控通过 `workmate peer ask` 或同机 `handoff` 委派子伙伴执行时，`ExecutingTurnContext` 自动透传 `originHumanUnionId`（即便目标机器人此前从未记录过该成员的应用级 `open_id` 也能完整保留），子伙伴调用受控 CLI 仍归属源头人类发起人。
 3. **默认 Fail-Closed**：
    - 未授权成员调用需认证工具 → 返回 `auth_required` 并引导私聊 `/auth <工具名>`，**绝不回退宿主机默认凭证**。
    - 定时任务 / 提醒等非真人触发轮次 → 默认返回 `non_human_turn_denied`，仅在显式开启 `allowNonHumanServiceIdentity` 并配置工具级 `serviceIdentityOverride` 或全局 `serviceIdentityUnionId` 时放行。
-   - 同批混入多位发送人（或跨发送人 `/steer`）→ 入站队列默认按 `senderUnionId` 自动拆批；若仍检测到多发送人，返回 `ambiguous_batch_sender` 硬拦截。
-4. **私聊隔离授权链接**：在群聊触发 `/auth <工具名>` 时，成员专属验证链接与设备码仅通过私聊发给发起人本人，绝不回显在公开群聊。
+   - 同批混入多位发送人（或跨发送人中途插话）→ 当 `splitBatchBySender` 开启时，排队阶段按 `senderUnionId` 自动拆批，且异人中途 `steer` 自动退回按人排队而不污染在途轮次；若仍检测到多发送人，返回 `ambiguous_batch_sender` 硬拦截。
+4. **私聊隔离授权链接与后台自动收尾**：在群聊触发 `/auth all` 或 `/auth <工具名>` 时，成员专属验证链接与设备码仅通过私聊发给发起人本人，绝不回显在公开群聊；同时后台启动单飞、有界自动监听（上限 10 分钟），用户浏览器确认后自动落库、联动校验换票工具并私聊回执（无需手动回复 `/auth complete`，仍保留手动命令兜底）。
 5. **共享开发机最佳实践**：推荐在团队共享 macOS/Linux 开发机上用干净的专用系统账号运行 WorkMate（账号内不存任何个人默认凭证），所有成员平等通过 `$WORKMATE_HOME/identities/<slug>/` 沙箱授权。
 
 ## 2. 目录与存储模型
 
-- **SQLite Migration v18**：
-  - `member_identities`：成员档案（`union_id`、`slug`、`display_name`、`git_name`、`git_email`、`status`）。
+- **SQLite Migration v18 / v19**：
+  - `member_identities`：成员档案（`union_id`、`slug`、`display_name`、`git_name`、`git_email`、`git_rules_json`、`status`）。
   - `member_tool_grants`：成员×工具授权状态与非敏感挑战元数据（绝不落盘原始 Token）。
   - `identity_audit_events`：有界审计日志（`MAX(seq)` `O(log N)` 裁剪，上限 5,000 条）。
   - `meta['identity_sandbox_config_json']`：全局开关、拆批策略、服务身份策略与工具适配器清单。
@@ -42,7 +42,7 @@ flowchart LR
 | 模式 (`mode`) | 适用工具 | 隔离机制 |
 | --- | --- | --- |
 | `lark-cli` | `@larksuite/cli` | 隔离 `HOME`/`XDG_*`、首次 `/auth` 自动用触发机器人凭据通过 `--app-secret-stdin` 初始化应用配置与独立 `master.key.file`、剥离宿主 `FEISHU_APP_*`/`OPENCLAW_HOME`/`HERMES_HOME`，内置 `--no-wait` / `--device-code` 远程 Device Flow |
-| `git` | Git 提交与推拉 | 写成员私有 `gitconfig`（`0o600`，显式清空继承的 `credential.helper`）、注入 `GIT_CONFIG_NOSYSTEM=1` 阻断 macOS 系统级 `osxkeychain`、`GIT_SSH_COMMAND` 隔离宿主机 `~/.ssh` 并剥离 `SSH_AUTH_SOCK`，同时注入 `GIT_AUTHOR_*`/`GIT_COMMITTER_*`；配合 `workmate worktree` 防多人互踩工作树 |
+| `git` | Git 提交与推拉 | 写成员私有 `gitconfig`（`0o600`，显式清空继承的 `credential.helper`，并支持按目录 `gitdir` / 按远程 URL `hasconfig:remote.*.url` 的 `[includeIf]` 规则片段）、注入 `GIT_CONFIG_NOSYSTEM=1` 阻断 macOS 系统级 `osxkeychain`、`GIT_SSH_COMMAND` 隔离宿主机 `~/.ssh` 并剥离 `SSH_AUTH_SOCK` 及宿主机残留 `GIT_AUTHOR_*`/`GIT_COMMITTER_*`（恢复 Git 原生优先级：仓库本地 `.git/config` > 成员沙箱 `includeIf` 规则 > 成员默认身份）；配合 `workmate worktree` 防多人互踩工作树 |
 | `gh` | GitHub CLI | 注入独立 `GH_CONFIG_DIR` 与 `GH_PROMPT_DISABLED=1`，剥离宿主 `GH_TOKEN`/`GITHUB_TOKEN` |
 | `isolated-home` | 任意通用 CLI | 子进程隔离 `HOME` 与 `XDG_*`，支持自定义 `extraEnv`/`stripEnvKeys`/`authBeginArgs`/`authCompleteArgs`/`authStatusArgs` |
 | `profile-env` | 支持多 Profile 环境变量的 CLI | 注入 `<profileEnvKey>=<prefix><slug>`（可选叠加 `isolateHome`）与声明式远程授权参数 |
@@ -64,9 +64,16 @@ workmate identity tool upsert --name my-cli --mode profile-env --profile-env MY_
 workmate identity tool upsert --name repo-cli --mode token-exchange --target-env REPO_CLI_JWT \
   --exchange-source-tool my-cli --exchange-args "auth,get-token" --isolate-home on
 
+# 按仓库目录或远程 URL 为成员配置独立 Git 身份规则（多成员共用目录零串人）
+workmate identity member git-rule set --member <unionId|slug> --id oss \
+  --dir /Users/demo/oss-repo --git-name "Demo OSS" --git-email "demo-oss@example.com"
+workmate identity member git-rule set --member <unionId|slug> --id github \
+  --remote "https://github.com/**" --git-name "Demo GH" --git-email "demo-gh@example.com"
+workmate identity member git-rule list --member <unionId|slug>
+
 # 查看成员与审计记录
 workmate identity member list
 workmate identity audit --limit 50
 ```
 
-飞书内成员自助命令：`/auth all`（一键发起全部待授权工具并汇总私聊发链接）、`/auth complete`（一键完成全部挂起授权并自动校验联动换票工具）、`/auth verify`（一键校验全部工具）、`/auth`（查看状态）、`/auth <工具名>`、`/auth git <姓名> <邮箱>`、`/auth reset [工具名]`。
+飞书内成员自助命令：`/auth all`（一键发起全部待授权工具并汇总私聊发链接，确认后自动生效并私聊通知）、`/auth complete`（手动立即完成挂起授权并校验联动换票工具）、`/auth verify`（一键校验全部工具）、`/auth`（查看状态）、`/auth <工具名>`、`/auth git <姓名> <邮箱>`、`/auth git list|set|rm`（按仓库/远程域名覆盖 Git 身份）、`/auth reset [工具名]`。

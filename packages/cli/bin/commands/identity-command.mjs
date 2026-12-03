@@ -34,6 +34,11 @@ const IDENTITY_HELP = `用法：workmate identity <子命令> [选项]
   member list                                          列出所有已建档成员及其沙箱与工具授权状态
   member upsert --union-id <unionId> [--slug <slug>] [--name <姓名>] [--git-name <名>] [--git-email <邮箱>] [--status active|disabled]
                                                        创建或更新成员身份沙箱档案
+  member git-rule list --member <unionId|slug>         查看成员的按仓库/远程 Git 身份覆盖规则
+  member git-rule set --member <unionId|slug> --id <规则名> (--dir <目录> | --remote <URL模式>) [--git-name <名>] [--git-email <邮箱>] [--credential-helper <命令>]
+                                                       新增或更新成员的按仓库/远程 Git 身份覆盖规则
+  member git-rule remove --member <unionId|slug> --id <规则名>
+                                                       删除成员的指定 Git 覆盖规则
   member reset <unionId|slug> [--tool <工具名>]        清空成员全部或单个工具的沙箱凭证与授权记录
   auth begin --member <unionId|slug> [--tool <工具名>|--all] [--bot <botId>] [--force]
                                                        为指定成员发起单个或全部非阻塞远程授权
@@ -259,6 +264,84 @@ export async function handleIdentityCommand({
         ),
       )
       return
+    }
+    if (action === 'git-rule') {
+      const ruleAction = positionals[3] || 'list'
+      const member = String(flags.member || positionals[4] || '').trim()
+      if (!member) {
+        throw new Error(
+          '用法：workmate identity member git-rule <list|set|remove> --member <unionId|slug> ...',
+        )
+      }
+      if (ruleAction === 'list') {
+        const res = await apiRequest(endpoint, 'GET', '/identity/members', undefined, adminHeaders())
+        const found = (res.members || []).find((m) => m.unionId === member || m.slug === member)
+        if (!found) throw new Error(`未找到成员 "${member}"`)
+        printJson({
+          ok: true,
+          unionId: found.unionId,
+          slug: found.slug,
+          gitName: found.gitName || null,
+          gitEmail: found.gitEmail || null,
+          gitRules: found.gitRules || [],
+        })
+        return
+      }
+      if (ruleAction === 'set') {
+        const id = String(flags.id || '').trim()
+        const dir = typeof flags.dir === 'string' ? flags.dir.trim() : ''
+        const remote = typeof flags.remote === 'string' ? flags.remote.trim() : ''
+        if (!id || (!dir && !remote) || (dir && remote)) {
+          throw new Error(
+            '用法：workmate identity member git-rule set --member <unionId|slug> --id <规则名> (--dir <目录> | --remote <URL模式>) [--git-name <名>] [--git-email <邮箱>] [--credential-helper <命令>]',
+          )
+        }
+        const body = {
+          id,
+          matchType: dir ? 'gitdir' : 'remote',
+          pattern: dir || remote,
+          ...(typeof flags['git-name'] === 'string' && flags['git-name'].trim()
+            ? { gitName: flags['git-name'].trim() }
+            : {}),
+          ...(typeof flags['git-email'] === 'string' && flags['git-email'].trim()
+            ? { gitEmail: flags['git-email'].trim() }
+            : {}),
+          ...(typeof flags['credential-helper'] === 'string' && flags['credential-helper'].trim()
+            ? { credentialHelperCommand: flags['credential-helper'].trim() }
+            : {}),
+        }
+        printJson(
+          await apiRequest(
+            endpoint,
+            'PUT',
+            `/identity/members/${encodeURIComponent(member)}/git-rules`,
+            body,
+            adminHeaders(),
+            { retryOnReload: false },
+          ),
+        )
+        return
+      }
+      if (ruleAction === 'remove' || ruleAction === 'rm' || ruleAction === 'delete') {
+        const id = String(flags.id || positionals[4] || '').trim()
+        if (!id) {
+          throw new Error(
+            '用法：workmate identity member git-rule remove --member <unionId|slug> --id <规则名>',
+          )
+        }
+        printJson(
+          await apiRequest(
+            endpoint,
+            'DELETE',
+            `/identity/members/${encodeURIComponent(member)}/git-rules/${encodeURIComponent(id)}`,
+            undefined,
+            adminHeaders(),
+            { retryOnReload: false },
+          ),
+        )
+        return
+      }
+      throw new Error(`未知 git-rule 子命令 "${ruleAction}"（支持 list | set | remove）`)
     }
     if (action === 'reset') {
       const target = String(positionals[3] || flags.member || '').trim()

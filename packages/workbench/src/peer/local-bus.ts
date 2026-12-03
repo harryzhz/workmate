@@ -273,8 +273,37 @@ export class LocalPeerBus {
     }
 
     const inbound = this.host.getInbound()
+    const sourceExecCtx = inbound.getExecutingTurnContext?.(input.sessionId)
+    const sourceHumanOpenId =
+      sourceExecCtx?.senderType === 'bot'
+        ? sourceExecCtx.originHumanOpenId
+        : sourceExecCtx?.senderOpenId ?? (msg.senderType === 'user' ? msg.senderOpenId : undefined)
+    const sourceHumanUnionId =
+      sourceExecCtx?.senderType === 'bot'
+        ? sourceExecCtx.originHumanUnionId
+        : sourceExecCtx?.senderUnionId ?? (msg.senderType === 'user' ? msg.senderUnionId : undefined)
+    const sourceHumanName =
+      sourceExecCtx?.senderType === 'bot'
+        ? sourceExecCtx.originHumanName
+        : sourceExecCtx?.senderName
+    const handoffThreadRef =
+      sentReply?.threadId || msg.threadId || rootOrExisting || sentReply?.messageId
+    const originHuman = await this.resolveOriginHumanForTargetBot({
+      sourceBotId: sourceBot.id,
+      targetBot: targetReady.bot,
+      chatId: msg.chatId,
+      ...(handoffThreadRef ? { threadRef: handoffThreadRef } : {}),
+      ...(sourceHumanOpenId ? { sourceHumanOpenId } : {}),
+      ...(sourceHumanUnionId ? { sourceHumanUnionId } : {}),
+      ...(sourceHumanName ? { sourceHumanName } : {}),
+    })
     const task = inbound
-      .handleInbound(targetReady.bot.id, targetTransport, syntheticMsg)
+      .handleInbound(
+        targetReady.bot.id,
+        targetTransport,
+        syntheticMsg,
+        originHuman ? { localHandoffOriginHuman: originHuman } : undefined,
+      )
       .catch((err) => {
         this.host.ctx.logger.warn(
           `[workmate][local-bus] synthetic handoff ${syntheticId} (${sourceBot.id} -> ${targetReady.bot.id}) failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -300,8 +329,9 @@ export class LocalPeerBus {
 
   /**
    * Resolves a human initiator's `open_id` in `targetBot`'s own Feishu app scope
-   * so high-risk approval / ask-user cards triggered inside `peer ask` can be
-   * confirmed by the original human user in the business group thread.
+   * (for approval/ask-user cards) while always preserving tenant-global `union_id`
+   * (for cross-bot member identity sandbox propagation even when `targetBot` has
+   * never previously observed this member's app-scoped `open_id`).
    */
   private async resolveOriginHumanForTargetBot(input: {
     readonly sourceBotId: string
@@ -310,21 +340,24 @@ export class LocalPeerBus {
     readonly threadRef?: string
     readonly sourceHumanOpenId?: string
     readonly sourceHumanUnionId?: string
+    readonly sourceHumanName?: string
   }): Promise<PeerCollabOriginHuman | undefined> {
     let unionId = input.sourceHumanUnionId?.trim() || ''
+    let resolvedName = input.sourceHumanName?.trim() || ''
 
-    // 1. If we only have source bot's human open_id, look up its union_id in telemetry_sender_profiles.
-    if (!unionId && input.sourceHumanOpenId?.trim()) {
+    // 1. If we lack union_id (or display name), look up source bot's sender profile.
+    if ((!unionId || !resolvedName) && input.sourceHumanOpenId?.trim()) {
       try {
         const row = this.host.store.db
           .prepare(
-            `SELECT union_id FROM telemetry_sender_profiles
-             WHERE bot_id = ? AND open_id = ? AND union_id != '' LIMIT 1`,
+            `SELECT union_id, name FROM telemetry_sender_profiles
+             WHERE bot_id = ? AND open_id = ? LIMIT 1`,
           )
           .get(input.sourceBotId, input.sourceHumanOpenId.trim()) as
-          | { union_id?: string }
+          | { union_id?: string; name?: string }
           | undefined
-        if (row?.union_id?.trim()) unionId = row.union_id.trim()
+        if (!unionId && row?.union_id?.trim()) unionId = row.union_id.trim()
+        if (!resolvedName && row?.name?.trim()) resolvedName = row.name.trim()
       } catch {
         // Ignore lookup errors and fall back to thread history below.
       }
@@ -341,9 +374,10 @@ export class LocalPeerBus {
           )
           .get(input.targetBot.id, unionId) as { open_id?: string; name?: string } | undefined
         if (mapped?.open_id?.trim()) {
+          const name = mapped.name?.trim() || resolvedName
           return {
             openId: mapped.open_id.trim(),
-            ...(mapped.name?.trim() ? { name: mapped.name.trim() } : {}),
+            ...(name ? { name } : {}),
             unionId,
           }
         }
@@ -365,9 +399,23 @@ export class LocalPeerBus {
         if (history && history.length > 0) {
           const found = findLastHumanSenderInHistory(history)
           if (found) {
-            return { ...found, ...(unionId ? { unionId } : {}) }
+            const name = found.name || resolvedName
+            return {
+              openId: found.openId,
+              ...(name ? { name } : {}),
+              ...(unionId ? { unionId } : {}),
+            }
           }
         }
+      }
+    }
+
+    // 4. Even if targetBot has never seen this member's app-scoped open_id, preserve
+    // tenant-global union_id so member identity sandbox resolution still succeeds.
+    if (unionId) {
+      return {
+        unionId,
+        ...(resolvedName ? { name: resolvedName } : {}),
       }
     }
 
@@ -544,13 +592,23 @@ export class LocalPeerBus {
       parentExecCtx?.senderType === 'bot'
         ? parentExecCtx.originHumanOpenId
         : parentExecCtx?.senderOpenId
+    const sourceHumanUnionId =
+      parentAsk?.originHumanUnionId ??
+      (parentExecCtx?.senderType === 'bot'
+        ? parentExecCtx.originHumanUnionId
+        : parentExecCtx?.senderUnionId)
+    const sourceHumanName =
+      parentExecCtx?.senderType === 'bot'
+        ? parentExecCtx.originHumanName
+        : parentExecCtx?.senderName
     const originHuman = await this.resolveOriginHumanForTargetBot({
       sourceBotId,
       targetBot,
       chatId,
       ...(threadAnchor ? { threadRef: threadAnchor } : {}),
       ...(sourceHumanOpenId ? { sourceHumanOpenId } : {}),
-      ...(parentAsk?.originHumanUnionId ? { sourceHumanUnionId: parentAsk.originHumanUnionId } : {}),
+      ...(sourceHumanUnionId ? { sourceHumanUnionId } : {}),
+      ...(sourceHumanName ? { sourceHumanName } : {}),
     })
 
     const askId = `ask_${randomUUID().slice(0, 12)}`
