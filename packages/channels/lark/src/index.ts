@@ -98,9 +98,11 @@ export {
 } from './reply-text.js'
 export {
   createLarkSdkLogger,
+  describeLarkApiError,
   explainLarkErrorCode,
   formatSdkLogArgs,
   isLarkMessageRecalledError,
+  type LarkApiErrorDetail,
   type LarkSdkErrorRecord,
   type LarkSdkLoggerAdapter,
 } from './lark-logger.js'

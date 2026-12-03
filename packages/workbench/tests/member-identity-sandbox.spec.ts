@@ -755,6 +755,176 @@ describe('member identity sandbox — schema, validation & adapters', () => {
       db.close()
     }
   })
+
+  it('accepts lark-cli partial-scope exit 3 authorization_complete and rejects exit-0 unauthenticated status payloads', async () => {
+    let larkLoggedIn = false
+    const runner: SandboxCommandRunner = async (command, args) => {
+      if (command === 'lark-cli' && args[0] === 'config' && args[1] === 'init') {
+        return { exitCode: 0, stdout: 'ok', stderr: '' }
+      }
+      if (command === 'lark-cli' && args[0] === 'auth' && args.includes('--no-wait')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_uri_complete: 'https://open.example.test/oauth/device?code=PARTIAL-1',
+            user_code: 'PARTIAL-1',
+            device_code: 'dev-partial-1',
+            expires_in: 600,
+          }),
+          stderr: '',
+        }
+      }
+      if (command === 'lark-cli' && args[0] === 'auth' && args.includes('--device-code')) {
+        larkLoggedIn = true
+        return {
+          exitCode: 3,
+          stdout: JSON.stringify({
+            already_granted: [],
+            event: 'authorization_complete',
+            granted: ['docs:document.content:read', 'wiki:node:read'],
+            missing: ['mail:user_mailbox.rule:write', 'mail:user_mailbox.folder:read'],
+          }),
+          stderr: '',
+        }
+      }
+      if (command === 'lark-cli' && args[0] === 'whoami') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            larkLoggedIn
+              ? {
+                  identity: 'user',
+                  available: true,
+                  tokenStatus: 'ready',
+                  onBehalfOf: { userName: 'Alex Chen', openId: 'ou_alex' },
+                }
+              : {
+                  identity: 'user',
+                  available: false,
+                  tokenStatus: 'missing',
+                  hint: 'run: lark-cli auth login --help',
+                },
+          ),
+          stderr: '',
+        }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+    }
+
+    const { db, service } = createHarness({
+      commandRunner: runner,
+      resolveLarkAppCredentials: () => ({
+        appId: 'cli_test_partial',
+        appSecret: 'sec_test_partial',
+        brand: 'feishu',
+      }),
+    })
+
+    try {
+      service.updateConfig({ enabled: true })
+      service.ensureMember({ unionId: 'on_alex', displayName: 'Alex Chen' })
+
+      // Before login, lark-cli whoami exits 0 with available:false -> must NOT be treated as authorized
+      const beforeVerify = await service.verifyAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'lark-cli',
+      })
+      expect(beforeVerify.authorized).toBe(false)
+      expect(beforeVerify.status).toBe('expired')
+
+      // Begin + partial-scope complete (exit 3, event=authorization_complete, granted non-empty)
+      await service.beginAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'lark-cli',
+        botId: 'bot-1',
+      })
+      const completed = await service.completeAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'lark-cli',
+      })
+      expect(completed.ok).toBe(true)
+      expect(completed.authorized).toBe(true)
+      expect(completed.status).toBe('authorized')
+      expect(completed.message).toContain('跳过 2 项未开通的可选权限')
+
+      // After login, verify extracts real userName from onBehalfOf (not generic "user")
+      const afterVerify = await service.verifyAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'lark-cli',
+      })
+      expect(afterVerify.authorized).toBe(true)
+      expect(afterVerify.accountLabel).toBe('Alex Chen')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('surfaces Feishu 230013 app availability guidance instead of raw axios 400 when DM delivery fails', async () => {
+    const runner: SandboxCommandRunner = async (command, args) => {
+      if (command === 'lark-cli' && args[0] === 'config' && args[1] === 'init') {
+        return { exitCode: 0, stdout: 'ok', stderr: '' }
+      }
+      if (command === 'lark-cli' && args[0] === 'auth' && args.includes('--no-wait')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_uri_complete: 'https://open.example.test/oauth/device?code=AVAIL-1',
+            user_code: 'AVAIL-1',
+            device_code: 'dev-avail-1',
+          }),
+          stderr: '',
+        }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+    }
+
+    const { db, service } = createHarness({
+      commandRunner: runner,
+      resolveLarkAppCredentials: () => ({
+        appId: 'cli_test_avail',
+        appSecret: 'sec_test_avail',
+        brand: 'feishu',
+      }),
+    })
+
+    try {
+      service.updateConfig({ enabled: true })
+      const bot = makeTestBot()
+      const groupReplies: string[] = []
+      const axiosLike400 = Object.assign(new Error('Request failed with status code 400'), {
+        response: {
+          status: 400,
+          data: { code: 230013, msg: 'Bot has NO availability to this user.' },
+        },
+      })
+
+      await handleIdentitySlashAuth(service, {
+        bot,
+        isGroupChat: true,
+        senderOpenId: 'ou_outsider',
+        senderUnionId: 'on_outsider',
+        senderName: 'Sam',
+        senderType: 'user',
+        args: 'all',
+        reply: async (t) => {
+          groupReplies.push(t)
+        },
+        sendDirectMessage: async () => {
+          throw axiosLike400
+        },
+      })
+
+      expect(groupReplies).toHaveLength(1)
+      expect(groupReplies[0]).toContain('230013')
+      expect(groupReplies[0]).toContain('可用范围')
+      expect(groupReplies[0]).not.toContain('Request failed with status code 400')
+      expect(groupReplies[0]).not.toContain('AVAIL-1')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
 })
 
 describe('cross-sender batch splitting & steer union_id tainting', () => {

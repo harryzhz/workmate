@@ -38,6 +38,19 @@ import type {
   RecalledLarkMessageEvent,
 } from './types.js'
 
+function assertLarkApiResponseOk(res: unknown, action: string): void {
+  if (!res || typeof res !== 'object') return
+  const rec = res as { code?: unknown; msg?: unknown }
+  if (typeof rec.code === 'number' && rec.code !== 0) {
+    const msg =
+      typeof rec.msg === 'string' && rec.msg.trim() ? rec.msg.trim() : `${action} failed`
+    const err = new Error(msg) as Error & { code?: number; msg?: string }
+    err.code = rec.code
+    err.msg = msg
+    throw err
+  }
+}
+
 export interface CardActionEvent {
   readonly botId: string
   readonly larkAppId: string
@@ -1147,6 +1160,7 @@ export class LarkBotTransport {
           reply_in_thread: Boolean(options.replyInThread),
         },
       })
+      assertLarkApiResponseOk(res, 'im.message.reply')
       const data = (res as { data?: { message_id?: string; root_id?: string; thread_id?: string } })?.data
       this.recordSentMessageId(data?.message_id)
       return {
@@ -1166,6 +1180,7 @@ export class LarkBotTransport {
         content: options.content,
       },
     })
+    assertLarkApiResponseOk(res, 'im.message.create')
     const data = (res as { data?: { message_id?: string; root_id?: string; thread_id?: string } })?.data
     this.recordSentMessageId(data?.message_id)
     return {

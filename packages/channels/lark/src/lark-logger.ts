@@ -14,6 +14,8 @@ const KNOWN_ERROR_HINTS: Readonly<Record<string, string>> = {
     '机器人不在目标群聊中（230002）：请确认机器人已被邀请进该群且未被移出。',
   '230006':
     '目标消息不存在或已撤回（230006）：无法对该消息执行引用回复或表情回应。',
+  '230013':
+    '成员不在该机器人应用的可用范围内（230013）：请联系管理员在飞书开发者后台「版本管理与发布 → 可用范围」中加入该成员或所在部门并发布版本。',
   '99991663':
     '租户凭证无效或已过期（99991663）：请检查 App ID / App Secret 是否正确及应用是否已发布。',
   '99991664':
@@ -69,6 +71,60 @@ function extractErrorMeta(arg: unknown): { readonly code?: string; readonly summ
   return {
     ...(code ? { code } : {}),
     ...(summary ? { summary } : {}),
+  }
+}
+
+export interface LarkApiErrorDetail {
+  readonly code?: string
+  readonly message: string
+  readonly hint?: string
+}
+
+export function describeLarkApiError(err: unknown): LarkApiErrorDetail {
+  const items = Array.isArray(err) ? err : [err]
+  let code: string | undefined
+  let apiMessage: string | undefined
+  let fallbackMessage: string | undefined
+
+  for (const item of items) {
+    if (item === undefined || item === null) continue
+    if (typeof item === 'string') {
+      const trimmed = item.trim()
+      if (!trimmed) continue
+      const match = /\bcode["':=\s]+(\d{4,10})\b/i.exec(trimmed)
+      if (!code && match?.[1]) code = match[1]
+      if (!fallbackMessage) fallbackMessage = trimmed
+      continue
+    }
+    if (typeof item === 'object') {
+      const meta = extractErrorMeta(item)
+      if (!code && meta.code) code = meta.code
+      if (!code && item instanceof Error) {
+        const match = /\bcode["':=\s]+(\d{4,10})\b/i.exec(item.message)
+        if (match?.[1]) code = match[1]
+      }
+      if (meta.summary) {
+        const isGenericAxios = /^Request failed with status code \d+$/i.test(meta.summary)
+        if (!isGenericAxios && !apiMessage) {
+          apiMessage = meta.summary
+        } else if (!fallbackMessage) {
+          fallbackMessage = meta.summary
+        }
+      }
+      if (item instanceof Error && item.message.trim() && !fallbackMessage) {
+        fallbackMessage = item.message.trim()
+      }
+      continue
+    }
+    if (!fallbackMessage) fallbackMessage = String(item)
+  }
+
+  const message = sanitizeText(apiMessage ?? fallbackMessage ?? 'unknown error')
+  const hint = explainLarkErrorCode(code)
+  return {
+    ...(code ? { code } : {}),
+    message,
+    ...(hint ? { hint } : {}),
   }
 }
 
