@@ -49,6 +49,7 @@ import {
   type RuntimeConcurrencyLimiter,
 } from './runtime-concurrency.js'
 import type { LarkBridgeStore } from './store.js'
+import { TurnAbortedError } from './turn-runner.js'
 import { isOriginPluginRecordType, LARK_ORIGIN_RECORD_TYPE, type LarkOriginRecord } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
@@ -1028,9 +1029,9 @@ export class ProactiveReminderService {
       if (createdSession) {
         await this.disposeSessionHandle(sessionId)
       }
-      // During graceful service shutdown, leave the reminder in `running` so the restarted
-      // process can recover and retry it automatically via `recoverStaleRunningReminders()`.
-      if (this.disposed || this.host.shutdownSignal?.aborted) {
+      // During graceful service shutdown or Cordis LIFO hot-reload disposal, leave the reminder
+      // in `running` so the restarted instance recovers and retries it automatically.
+      if (this.isShutdownInterruption(err)) {
         return {
           runningItem: this.host.store.getReminder(item.id) ?? item,
           completion: Promise.resolve(this.host.store.getReminder(item.id) ?? item),
@@ -1166,9 +1167,11 @@ export class ProactiveReminderService {
       })
       return archived
     } catch (err) {
-      // During graceful service shutdown, leave the reminder in `running` so the restarted
-      // process can recover and retry it automatically via `recoverStaleRunningReminders()`.
-      if (this.disposed || this.host.shutdownSignal?.aborted) {
+      // During graceful service shutdown or Cordis LIFO hot-reload disposal (where turn-runner's
+      // `ctx.effect` cleanup rejects with `TurnAbortedError('disposed')` before `manager.stop()`
+      // calls `prepareShutdown()`), leave the reminder in `running` so the restarted instance
+      // recovers and retries it automatically via `recoverStaleRunningReminders()`.
+      if (this.isShutdownInterruption(err)) {
         return this.host.store.getReminder(item.id) ?? item
       }
       const msg = err instanceof Error ? err.message : String(err)
@@ -1196,6 +1199,14 @@ export class ProactiveReminderService {
       this.runningIds.delete(item.id)
       this.host.onActivityChange?.()
     }
+  }
+
+  private isShutdownInterruption(err: unknown): boolean {
+    return (
+      this.disposed ||
+      Boolean(this.host.shutdownSignal?.aborted) ||
+      (err instanceof TurnAbortedError && err.kind === 'disposed')
+    )
   }
 
   private validateReminderChainAndDedup(input: {
