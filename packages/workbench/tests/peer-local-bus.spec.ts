@@ -8,6 +8,7 @@ import {
   type LarkBotTransport,
 } from '@workmate/channel-lark'
 import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
+import { MemberIdentityService } from '../src/identity/identity-service.js'
 import { PeerCollabService } from '../src/peer/collab-service.js'
 import {
   DEFAULT_PEER_ASK_TIMEOUT_MS,
@@ -798,6 +799,291 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       expect(bus.activeAskCount).toBe(0)
     } finally {
       vi.useRealTimers()
+      store.close()
+    }
+  })
+
+  it('preserves originHuman unionId in peer ask & local handoff even when target bot has never seen member openId', async () => {
+    const store = createTempStore()
+    const sandboxDataDir = mkdtempSync(join(tmpdir(), 'workmate-peer-id-'))
+    tempDirs.push(sandboxDataDir)
+    try {
+      const { botA } = seedTwoLocalBots(store)
+      const transportA = {
+        state: { botOpenId: 'ou_alpha' },
+        sendProactiveMessage: vi.fn(),
+        listMessages: vi.fn(async () => []),
+      } as unknown as LarkBotTransport
+      const transportB = {
+        state: { botOpenId: 'ou_beta' },
+        sendProactiveMessage: vi.fn(),
+        // Simulate target bot thread history returning empty (e.g. non-thread / first interaction)
+        listMessages: vi.fn(async () => []),
+      } as unknown as LarkBotTransport
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) => (id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : undefined)),
+        transportFor: vi.fn((b: { id: string }) => (b.id === 'bot-b' ? transportB : transportA)),
+      }
+
+      const facade = {
+        resolveCliSessionIdentity: vi.fn((sid?: string) => ({
+          provided: Boolean(sid),
+          canonicalSessionId: sid,
+        })),
+        resolveAgentContext: vi.fn(() => ({
+          bound: true,
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          replyToMessageId: 'om_root_new',
+          replyInThread: true,
+          threadId: 'omt_new',
+        })),
+      }
+
+      const liveExecCtxs = new Map<string, Record<string, unknown>>()
+      liveExecCtxs.set('sess_parent', {
+        botId: 'bot-a',
+        larkAppId: 'cli_a',
+        chatId: 'oc_team',
+        chatType: 'group',
+        trigger: 'mention',
+        senderOpenId: 'ou_alex_in_a',
+        senderUnionId: 'on_alex_canonical',
+        senderType: 'user',
+        senderName: 'Alex Chen',
+        routeKey: 'cli_a:oc_team:om_root_new',
+        messageId: 'om_root_new',
+        rootId: 'om_root_new',
+        threadId: 'omt_new',
+        replyMode: 'new-topic',
+        replyToMessageId: 'om_root_new',
+        replyInThread: true,
+      })
+
+      const handoffCalls: Array<{ botId: string; options?: { localHandoffOriginHuman?: unknown } }> = []
+      const inbound = {
+        getExecutingTurnContext: vi.fn((sid: string) => liveExecCtxs.get(sid)),
+        registerEphemeralExecutingContext: vi.fn((sid: string, ctx: Record<string, unknown>) => {
+          liveExecCtxs.set(sid, ctx)
+          return () => {
+            liveExecCtxs.delete(sid)
+          }
+        }),
+        getSessionCancelSignal: vi.fn(() => undefined),
+        handleInbound: vi.fn(
+          async (botId: string, _t: unknown, _m: unknown, options?: { localHandoffOriginHuman?: unknown }) => {
+            handoffCalls.push({ botId, ...(options ? { options } : {}) })
+          },
+        ),
+      }
+
+      const identityService = new MemberIdentityService({
+        dataDir: sandboxDataDir,
+        endpointFile: join(sandboxDataDir, 'cli-endpoint.json'),
+        db: store.db,
+        resolveCliSessionIdentity: (sid?: string) => ({
+          provided: Boolean(sid),
+          canonicalSessionId: sid,
+          unresolved: false,
+        }),
+        getExecutingTurnContext: (sid: string) => liveExecCtxs.get(sid) as never,
+      })
+      identityService.updateConfig({
+        enabled: true,
+        tools: [
+          {
+            name: 'demo-cli',
+            enabled: true,
+            mode: 'profile-env',
+            profileEnvKey: 'DEMO_PROFILE',
+            requireAuth: true,
+          },
+        ],
+      })
+      const member = identityService.ensureMember({
+        unionId: 'on_alex_canonical',
+        displayName: 'Alex Chen',
+      })
+      identityService.markGrantAuthorized({
+        unionIdOrSlug: member.unionId,
+        toolName: 'demo-cli',
+        accountLabel: 'alex',
+      })
+
+      let resolvedDuringPeerAsk: Awaited<ReturnType<MemberIdentityService['resolveForExecution']>> | undefined
+      let approvalOriginDuringPeerAsk: ReturnType<typeof resolveFeishuApprovalOrigin> | undefined
+
+      const sessions = {
+        acquireAgent: vi.fn(async () => ({
+          sessionId: 'eph_beta_1',
+          agent: { session: { id: 'eph_beta_1' } },
+        })),
+        disposeEphemeral: vi.fn(async () => {}),
+      }
+
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: sessions as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+        runTurn: async () => {
+          resolvedDuringPeerAsk = await identityService.resolveForExecution({
+            toolName: 'demo-cli',
+            sessionId: 'eph_beta_1',
+          })
+          approvalOriginDuringPeerAsk = resolveFeishuApprovalOrigin(
+            {
+              store,
+              getExecutingTurnContext: (sid: string) => liveExecCtxs.get(sid) as never,
+            },
+            'eph_beta_1',
+          )
+          return 'ok from beta'
+        },
+      })
+      collabService.attachLocalBus(bus)
+
+      // 1. Peer ask: target bot (bot-b) has NEVER seen Alex's open_id, yet identity sandbox resolves via unionId
+      const askResult = await bus.executePeerAsk({
+        sessionId: 'sess_parent',
+        to: 'Beta',
+        question: '核查配置',
+        enforceCliScope: true,
+      })
+      expect(askResult.answer).toBe('ok from beta')
+      expect(resolvedDuringPeerAsk).toMatchObject({
+        allowed: true,
+        toolName: 'demo-cli',
+        member: {
+          unionId: 'on_alex_canonical',
+          slug: member.slug,
+        },
+        envSet: {
+          DEMO_PROFILE: member.slug,
+        },
+      })
+      expect(approvalOriginDuringPeerAsk?.requesterOpenId).toBeUndefined()
+      expect(approvalOriginDuringPeerAsk?.requesterName).toBe('Alex Chen')
+
+      // 1b. Peer ask when parentExecCtx lacks senderUnionId directly and resolves it via source bot sender profile
+      store.db
+        .prepare(
+          `INSERT INTO telemetry_sender_profiles (bot_id, open_id, union_id, name, sender_type, updated_at_ms)
+           VALUES (?, ?, ?, ?, 'user', ?)`,
+        )
+        .run('bot-a', 'ou_alex_in_a', 'on_alex_canonical', 'Alex Chen', Date.now())
+      liveExecCtxs.set('sess_parent_no_union', {
+        botId: 'bot-a',
+        larkAppId: 'cli_a',
+        chatId: 'oc_team',
+        chatType: 'group',
+        trigger: 'mention',
+        senderOpenId: 'ou_alex_in_a',
+        senderType: 'user',
+        routeKey: 'cli_a:oc_team:om_root_new',
+        messageId: 'om_root_new',
+        rootId: 'om_root_new',
+        threadId: 'omt_new',
+        replyMode: 'new-topic',
+        replyToMessageId: 'om_root_new',
+        replyInThread: true,
+      })
+      resolvedDuringPeerAsk = undefined
+      await bus.executePeerAsk({
+        sessionId: 'sess_parent_no_union',
+        to: 'Beta',
+        question: '核查配置（profile 反查）',
+        enforceCliScope: true,
+      })
+      expect(resolvedDuringPeerAsk).toMatchObject({
+        allowed: true,
+        member: { unionId: 'on_alex_canonical', slug: member.slug },
+      })
+
+      // 2. Local handoff: forwards localHandoffOriginHuman with unionId to target bot's handleInbound
+      const handoffRes = await bus.dispatchLocalHandoff({
+        bot: botA,
+        transport: transportA,
+        msg: {
+          botId: botA.id,
+          larkAppId: botA.larkAppId,
+          botOpenId: 'ou_alpha',
+          messageId: 'om_root_new',
+          chatId: 'oc_team',
+          chatType: 'group',
+          msgType: 'text',
+          senderOpenId: 'ou_alex_in_a',
+          senderUnionId: 'on_alex_canonical',
+          senderType: 'user',
+          text: '请交给 Beta',
+          rawContent: '{}',
+          mentions: [],
+          imageKeys: [],
+          createTimeMs: Date.now(),
+        },
+        decision: {
+          action: 'agent',
+          trigger: 'mention',
+          routeKey: 'cli_a:oc_team:om_root_new',
+          replyMode: 'new-topic',
+          sessionMode: 'thread',
+          workingDir: tmpdir(),
+          workspaceName: 'demo',
+          agentPreset: 'agy',
+          turnReminders: [],
+          userText: '请交给 Beta',
+          promptText: '请交给 Beta',
+          useCard: false,
+          sendIntermediateMessages: false,
+          allowSilentEmptyReply: false,
+          autoCloseAfterCompletion: false,
+        },
+        pending: {
+          targetOpenId: 'ou_beta',
+          targetName: 'Beta',
+          targetLocalBotId: 'bot-b',
+          targetAppId: 'cli_b',
+          mode: 'local',
+          summary: '请接力处理',
+          artifacts: [],
+          files: [],
+          stagedAtMs: Date.now(),
+        },
+        traceId: 'trace_handoff_1',
+        sessionId: 'sess_parent',
+        deliveredRouteKey: 'cli_a:oc_team:om_root_new',
+        replyText: '已交棒',
+        hopIndex: 1,
+      })
+      expect(handoffRes.delivered).toBe(true)
+      expect(handoffCalls).toHaveLength(1)
+      expect(handoffCalls[0]).toMatchObject({
+        botId: 'bot-b',
+        options: {
+          localHandoffOriginHuman: {
+            unionId: 'on_alex_canonical',
+            name: 'Alex Chen',
+          },
+        },
+      })
+    } finally {
       store.close()
     }
   })

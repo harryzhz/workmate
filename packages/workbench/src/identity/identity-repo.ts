@@ -3,10 +3,12 @@ import type { BridgeDatabase } from '../storage/database.js'
 import {
   DEFAULT_IDENTITY_SANDBOX_CONFIG,
   IdentitySandboxConfigSchema,
+  MemberGitRulesArraySchema,
   type IdentityAuditAction,
   type IdentityAuditEventRecord,
   type IdentityAuditOutcome,
   type IdentitySandboxConfig,
+  type MemberGitRule,
   type MemberIdentityRecord,
   type MemberIdentityStatus,
   type MemberToolAuthMeta,
@@ -24,6 +26,7 @@ interface MemberRow {
   display_name: string
   git_name: string | null
   git_email: string | null
+  git_rules_json: string | null
   status: string
   created_at_ms: number
   updated_at_ms: number
@@ -53,14 +56,27 @@ interface AuditRow {
   created_at_ms: number
 }
 
+function parseGitRules(raw: string | null | undefined): MemberGitRule[] | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed = MemberGitRulesArraySchema.safeParse(JSON.parse(raw))
+    return parsed.success && parsed.data.length > 0 ? parsed.data : undefined
+  } catch {
+    // Ignore malformed git rules JSON defensively.
+    return undefined
+  }
+}
+
 function rowToMember(row: MemberRow): MemberIdentityRecord {
   const status: MemberIdentityStatus = row.status === 'disabled' ? 'disabled' : 'active'
+  const gitRules = parseGitRules(row.git_rules_json)
   return {
     unionId: row.union_id,
     slug: row.slug,
     displayName: row.display_name,
     ...(row.git_name ? { gitName: row.git_name } : {}),
     ...(row.git_email ? { gitEmail: row.git_email } : {}),
+    ...(gitRules ? { gitRules } : {}),
     status,
     createdAtMs: row.created_at_ms,
     updatedAtMs: row.updated_at_ms,
@@ -197,6 +213,7 @@ export class IdentityRepo {
     readonly displayName: string
     readonly gitName?: string
     readonly gitEmail?: string
+    readonly gitRules?: readonly MemberGitRule[]
     readonly status?: MemberIdentityStatus
   }): MemberIdentityRecord {
     const now = Date.now()
@@ -206,23 +223,37 @@ export class IdentityRepo {
     const gitName = input.gitName !== undefined ? input.gitName.trim() || null : existing?.gitName ?? null
     const gitEmail =
       input.gitEmail !== undefined ? input.gitEmail.trim() || null : existing?.gitEmail ?? null
+    const validatedRules =
+      input.gitRules !== undefined ? MemberGitRulesArraySchema.parse(input.gitRules) : existing?.gitRules
+    const gitRulesJson =
+      validatedRules && validatedRules.length > 0 ? JSON.stringify(validatedRules) : null
 
     if (existing) {
       this.db
         .prepare(
           `UPDATE member_identities
-             SET slug = ?, display_name = ?, git_name = ?, git_email = ?, status = ?, updated_at_ms = ?
+             SET slug = ?, display_name = ?, git_name = ?, git_email = ?, git_rules_json = ?, status = ?, updated_at_ms = ?
            WHERE union_id = ?`,
         )
-        .run(input.slug, displayName, gitName, gitEmail, status, now, input.unionId)
+        .run(input.slug, displayName, gitName, gitEmail, gitRulesJson, status, now, input.unionId)
     } else {
       this.db
         .prepare(
           `INSERT INTO member_identities
-             (union_id, slug, display_name, git_name, git_email, status, created_at_ms, updated_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             (union_id, slug, display_name, git_name, git_email, git_rules_json, status, created_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(input.unionId, input.slug, displayName, gitName, gitEmail, status, now, now)
+        .run(
+          input.unionId,
+          input.slug,
+          displayName,
+          gitName,
+          gitEmail,
+          gitRulesJson,
+          status,
+          now,
+          now,
+        )
     }
     return this.getMember(input.unionId)!
   }

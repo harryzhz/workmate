@@ -273,12 +273,52 @@ export type IdentitySandboxConfig = z.infer<typeof IdentitySandboxConfigSchema>
 export const DEFAULT_IDENTITY_SANDBOX_CONFIG: IdentitySandboxConfig =
   IdentitySandboxConfigSchema.parse({})
 
+export const MEMBER_GIT_RULE_MATCH_TYPES = ['gitdir', 'remote'] as const
+export type MemberGitRuleMatchType = (typeof MEMBER_GIT_RULE_MATCH_TYPES)[number]
+
+export const GIT_RULE_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
+
+export const MemberGitRuleSchema = z
+  .object({
+    /** Unique rule identifier within this member's sandbox (e.g. "workmate", "github"). */
+    id: z
+      .string()
+      .trim()
+      .regex(GIT_RULE_ID_REGEX, 'Git rule id must be alphanumeric/._- (1..64 chars)'),
+    /** Match by repository directory prefix (`gitdir`) or remote URL glob (`remote`). */
+    matchType: z.enum(MEMBER_GIT_RULE_MATCH_TYPES),
+    /** Directory path (`gitdir`) or remote URL pattern (`remote`, e.g. `https://github.com/**`). */
+    pattern: z.string().trim().min(1).max(512),
+    gitName: z.string().trim().min(1).max(128).optional(),
+    gitEmail: z.string().trim().min(1).max(256).optional(),
+    credentialHelperCommand: z.string().trim().min(1).max(512).optional(),
+  })
+  .superRefine((rule, ctx) => {
+    if (!rule.gitName && !rule.gitEmail && !rule.credentialHelperCommand) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'At least one override field (gitName, gitEmail, or credentialHelperCommand) is required',
+      })
+    }
+    if (/[\r\n]/.test(rule.pattern)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['pattern'],
+        message: 'pattern cannot contain newline characters',
+      })
+    }
+  })
+
+export type MemberGitRule = z.infer<typeof MemberGitRuleSchema>
+export const MemberGitRulesArraySchema = z.array(MemberGitRuleSchema).max(32)
+
 export interface MemberIdentityRecord {
   readonly unionId: string
   readonly slug: string
   readonly displayName: string
   readonly gitName?: string
   readonly gitEmail?: string
+  readonly gitRules?: readonly MemberGitRule[]
   readonly status: MemberIdentityStatus
   readonly createdAtMs: number
   readonly updatedAtMs: number

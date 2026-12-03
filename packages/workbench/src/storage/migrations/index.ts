@@ -20,6 +20,7 @@ import { SCHEDULE_SKIP_NON_WORKDAYS_MIGRATION } from './015-schedule-skip-non-wo
 import { MEMORY_SCALABILITY_MIGRATION } from './016-memory-scalability.js'
 import { PEER_COLLAB_MIGRATION } from './017-peer-collab.js'
 import { MEMBER_IDENTITY_SANDBOX_MIGRATION } from './018-member-identity-sandbox.js'
+import { MEMBER_GIT_RULES_MIGRATION } from './019-member-git-rules.js'
 
 export type { SqlMigration }
 export {
@@ -41,6 +42,7 @@ export {
   MEMORY_SCALABILITY_MIGRATION,
   PEER_COLLAB_MIGRATION,
   MEMBER_IDENTITY_SANDBOX_MIGRATION,
+  MEMBER_GIT_RULES_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -62,6 +64,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   MEMORY_SCALABILITY_MIGRATION,
   PEER_COLLAB_MIGRATION,
   MEMBER_IDENTITY_SANDBOX_MIGRATION,
+  MEMBER_GIT_RULES_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

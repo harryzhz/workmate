@@ -37,38 +37,49 @@ async function deliverPrivateAuthMessage(
   input: SlashAuthInput,
   dmBody: string,
   groupNotice: string,
-): Promise<void> {
+): Promise<boolean> {
   if (!input.isGroupChat) {
     await input.reply(dmBody)
-    return
+    return true
   }
   const senderOpenId = input.senderOpenId?.trim() || ''
   if (!input.sendDirectMessage || !senderOpenId) {
     await input.reply(
       `安全限制：个人授权链接不会发送到群聊，请打开与「${input.bot.name}」的私聊重试 /auth。`,
     )
-    return
+    return false
   }
   try {
     await input.sendDirectMessage(senderOpenId, dmBody)
     await input.reply(groupNotice)
+    return true
   } catch (err) {
     const detail = describeLarkApiError(err)
     if (detail.code === '230013') {
       await input.reply(
         `无法通过私聊向你发送专属授权链接（飞书错误 230013）：你当前不在「${input.bot.name}」飞书应用的可用范围内。请联系管理员在飞书开发者后台将你或所在部门加入该应用的「可用范围」并发布版本，或在已对你开放可用范围的其他机器人中完成 /auth all。`,
       )
-      return
+      return false
     }
     if (detail.hint) {
       await input.reply(`无法通过私聊发送专属授权链接：${detail.hint}`)
-      return
+      return false
     }
     const codePrefix = detail.code ? `飞书错误 ${detail.code}：` : ''
     await input.reply(
       `无法通过私聊发送专属授权链接（${codePrefix}${detail.message}），请确认你在「${input.bot.name}」应用可用范围内并尝试打开与「${input.bot.name}」的私聊后重试 /auth。`,
     )
+    return false
   }
+}
+
+function createPrivateNotifier(input: SlashAuthInput): (text: string) => Promise<void> {
+  if (input.isGroupChat && input.sendDirectMessage && input.senderOpenId?.trim()) {
+    const openId = input.senderOpenId.trim()
+    const sendDm = input.sendDirectMessage
+    return (text) => sendDm(openId, text)
+  }
+  return input.reply
 }
 
 function formatBatchBeginDm(res: BatchToolAuthBeginResult): string {
@@ -88,7 +99,10 @@ function formatBatchBeginDm(res: BatchToolAuthBeginResult): string {
       if (item.userCode) lines.push(`  验证码：${item.userCode}`)
       if (!item.verificationUrl) lines.push(`  说明：${item.message}`)
     }
-    lines.push('', '全部点击确认后，直接发送一条 `/auth complete` 即可一键完成全部收尾！')
+    lines.push(
+      '',
+      '全部在浏览器确认后将自动检测生效并私聊通知你（无需手动操作；如长时间未收到回执，可在本私聊回复 `/auth complete` 立即收尾）。',
+    )
   }
 
   if (linked.length > 0) {
@@ -149,11 +163,21 @@ async function handleBatchBegin(
     await input.reply(body)
     return
   }
-  await deliverPrivateAuthMessage(
+  const startedToolNames = res.items
+    .filter((i) => i.kind === 'started')
+    .map((i) => i.toolName)
+  const delivered = await deliverPrivateAuthMessage(
     input,
     body,
-    `已通过私聊向你一次性发送 ${res.startedCount} 项待授权工具的专属链接，请前往与「${input.bot.name}」的私聊依次点完后发送 /auth complete 即可一键完成。`,
+    `已通过私聊向你一次性发送 ${res.startedCount} 项待授权工具的专属链接，请前往与「${input.bot.name}」的私聊依次打开确认，完成后将自动生效并私聊通知你（无需回群手动回复 /auth complete）。`,
   )
+  if (delivered && startedToolNames.length > 0) {
+    identity.watchPendingAuth({
+      unionId: member.unionId,
+      toolNames: startedToolNames,
+      notify: createPrivateNotifier(input),
+    })
+  }
 }
 
 export async function handleIdentitySlashAuth(
@@ -209,7 +233,8 @@ export async function handleIdentitySlashAuth(
         '/auth verify [工具名|all] - 一键校验全部或单个工具授权有效性',
         '/auth 或 /auth status - 查看本人各工具授权状态',
         '/auth <工具名> - 单独发起指定工具的本人专属授权',
-        '/auth git <作者名> <邮箱> - 配置本人沙箱 Git 提交者信息',
+        '/auth git <作者名> <邮箱> - 配置本人默认 Git 提交身份',
+        '/auth git list | set <规则名> <目录或远程URL模式> <作者名> <邮箱> | rm <规则名> - 按仓库/远程域名单独覆盖 Git 身份',
         '/auth reset [工具名] - 清空本人全部或单个工具的沙箱凭证',
       ].join('\n'),
     )
@@ -222,11 +247,15 @@ export async function handleIdentitySlashAuth(
       .filter((t) => t.enabled)
       .map((tool) => {
         const grant = grantMap.get(tool.name)
+        const ruleSuffix =
+          tool.mode === 'git' && member.gitRules && member.gitRules.length > 0
+            ? `，另含 ${member.gitRules.length} 条仓库覆盖规则`
+            : ''
         const extra =
           tool.mode === 'git'
             ? member.gitName
-              ? `（作者：${member.gitName}）`
-              : '（未配置作者，发 /auth git <姓名> <邮箱>）'
+              ? `（作者：${member.gitName}${ruleSuffix}）`
+              : `（未配置默认作者，发 /auth git <姓名> <邮箱>${ruleSuffix}）`
             : grant?.authMeta?.accountLabel
               ? `（${grant.authMeta.accountLabel}）`
               : ''
@@ -250,14 +279,84 @@ export async function handleIdentitySlashAuth(
   }
 
   if (action === 'git') {
+    const sub = (tokens[1] ?? '').trim().toLowerCase()
+    if (!sub || sub === 'list' || sub === 'status') {
+      const rules = member.gitRules ?? []
+      const defaultSummary = member.gitName
+        ? `${member.gitName}${member.gitEmail ? '（已配置邮箱）' : '（未配置邮箱）'}`
+        : '未配置（私有仓库仍会尊重本地 .git/config）'
+      const lines = [
+        `本人 Git 沙箱配置（${member.slug}）：`,
+        `- 默认身份：${defaultSummary}`,
+        ...(rules.length > 0
+          ? [
+              '- 仓库/远程覆盖规则：',
+              ...rules.map(
+                (r) =>
+                  `  • ${r.id} [${r.matchType}: ${r.pattern}] → ${r.gitName ?? '(沿用默认)'}${r.gitEmail ? '（已配置邮箱）' : ''}`,
+              ),
+            ]
+          : ['- 仓库/远程覆盖规则：无']),
+        '',
+        '用法：',
+        '• /auth git <默认姓名> <默认邮箱>',
+        '• /auth git set <规则名> <仓库目录或远程URL模式> <姓名> <邮箱>',
+        '• /auth git rm <规则名>',
+      ]
+      await input.reply(lines.join('\n'))
+      return
+    }
+    if (sub === 'set' || sub === 'add') {
+      const ruleId = tokens[2]?.trim() ?? ''
+      const pattern = tokens[3]?.trim() ?? ''
+      const gitName = tokens[4]?.trim() ?? ''
+      const gitEmail = tokens[5]?.trim() ?? ''
+      if (!ruleId || !pattern || !gitName || !gitEmail) {
+        await input.reply(
+          '用法：/auth git set <规则名> <仓库目录或远程URL模式> <提交者姓名> <提交者邮箱>',
+        )
+        return
+      }
+      const matchType =
+        /^(https?:\/\/|ssh:\/\/|\*)/i.test(pattern) ? 'remote' : 'gitdir'
+      try {
+        const { rule } = identity.upsertMemberGitRule(member.unionId, {
+          id: ruleId,
+          matchType,
+          pattern,
+          gitName,
+          gitEmail,
+        })
+        await input.reply(
+          `已保存本人 Git 覆盖规则「${rule.id}」[${rule.matchType}: ${rule.pattern}]（作者：${rule.gitName}）。`,
+        )
+      } catch (err) {
+        await input.reply(`保存 Git 规则失败：${err instanceof Error ? err.message : String(err)}`)
+      }
+      return
+    }
+    if (sub === 'rm' || sub === 'remove' || sub === 'del' || sub === 'delete') {
+      const ruleId = tokens[2]?.trim() ?? ''
+      if (!ruleId) {
+        await input.reply('用法：/auth git rm <规则名>')
+        return
+      }
+      const { removed } = identity.removeMemberGitRule(member.unionId, ruleId)
+      await input.reply(
+        removed ? `已删除本人 Git 覆盖规则「${ruleId}」。` : `未找到名为「${ruleId}」的 Git 覆盖规则。`,
+      )
+      return
+    }
     const gitName = tokens[1]?.trim() ?? ''
     const gitEmail = tokens[2]?.trim() ?? ''
     if (!gitName || !gitEmail) {
-      await input.reply('用法：/auth git <提交者姓名> <提交者邮箱>')
+      await input.reply(
+        '用法：/auth git <提交者姓名> <提交者邮箱>（或 /auth git list | set | rm）',
+      )
       return
     }
     identity.ensureMember({ unionId: member.unionId, gitName, gitEmail })
-    await input.reply(`已更新你本人沙箱的 Git 提交身份（作者：${gitName}）。`)
+    await input.reply(`已更新你本人沙箱的默认 Git 提交身份（作者：${gitName}）。`)
     return
   }
 
@@ -342,13 +441,21 @@ export async function handleIdentitySlashAuth(
       ...(res.userCode ? [`验证码：${res.userCode}`] : []),
       '',
       res.message,
+      '确认授权后将自动检测生效并私聊通知你（无需手动操作；如长时间未刷新可在本私聊回复 /auth complete）。',
       '提示：该授权链接仅限你本人使用，请勿转发给他人。',
     ]
-    await deliverPrivateAuthMessage(
+    const delivered = await deliverPrivateAuthMessage(
       input,
       dmLines.join('\n'),
-      `已通过私聊向你发送「${toolName}」的本人专属授权链接，请前往与「${input.bot.name}」的私聊完成授权。`,
+      `已通过私聊向你发送「${toolName}」的本人专属授权链接，请前往与「${input.bot.name}」的私聊打开确认，完成后将自动生效并私聊通知你。`,
     )
+    if (delivered && res.status === 'pending') {
+      identity.watchPendingAuth({
+        unionId: member.unionId,
+        toolNames: [toolName],
+        notify: createPrivateNotifier(input),
+      })
+    }
   } catch (err) {
     await input.reply(`发起 "${toolName}" 授权失败：${err instanceof Error ? err.message : String(err)}`)
   }

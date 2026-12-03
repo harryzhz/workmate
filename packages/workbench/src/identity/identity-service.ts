@@ -1,6 +1,11 @@
 import { SessionIdentityError, type ResolvedCliSessionIdentity } from '../agent-tool-facade.js'
 import type { ExecutingTurnContext } from '../inbound/turn-state-registry.js'
 import type { BridgeDatabase } from '../storage/database.js'
+import {
+  AuthAutoCompleter,
+  type AuthAutoCompleterOptions,
+  type WatchPendingAuthInput,
+} from './auth-auto-completer.js'
 import { IdentityAuthFlow, type LarkAppBootstrapCredentials } from './auth-flow.js'
 import { IdentityRepo, type ListIdentityAuditOptions } from './identity-repo.js'
 import {
@@ -26,6 +31,7 @@ import {
 import {
   IdentitySandboxConfigSchema,
   IdentityToolConfigSchema,
+  MemberGitRuleSchema,
   validateMemberSlug,
   validateToolName,
   type BatchToolAuthBeginItem,
@@ -36,6 +42,7 @@ import {
   type IdentityResolveResult,
   type IdentitySandboxConfig,
   type IdentityToolConfig,
+  type MemberGitRule,
   type MemberIdentityRecord,
   type MemberIdentityStatus,
   type MemberIdentityView,
@@ -51,6 +58,7 @@ export interface MemberIdentityServiceHost {
   readonly cliEntry?: string
   readonly commandRunner?: SandboxCommandRunner
   readonly baseEnv?: NodeJS.ProcessEnv
+  readonly autoComplete?: AuthAutoCompleterOptions
   readonly logger?: { info?: (msg: string) => void; warn?: (msg: string) => void }
   resolveCliSessionIdentity(
     rawSessionId?: string,
@@ -74,6 +82,7 @@ export interface UpsertMemberIdentityInput {
   readonly displayName?: string
   readonly gitName?: string
   readonly gitEmail?: string
+  readonly gitRules?: readonly MemberGitRule[]
   readonly status?: MemberIdentityStatus
 }
 
@@ -83,6 +92,7 @@ export class MemberIdentityService {
   readonly identitiesRoot: string
   private readonly adapters: ToolAdapterEngine
   private readonly authFlow: IdentityAuthFlow
+  private readonly autoCompleter: AuthAutoCompleter
 
   constructor(private readonly host: MemberIdentityServiceHost) {
     this.repo = new IdentityRepo(host.db)
@@ -91,6 +101,36 @@ export class MemberIdentityService {
     const runner = host.commandRunner ?? defaultSandboxCommandRunner
     this.adapters = new ToolAdapterEngine(this.shimsDir, runner, host.baseEnv ?? process.env)
     this.authFlow = new IdentityAuthFlow(this.adapters, runner)
+    this.autoCompleter = new AuthAutoCompleter(
+      {
+        getToolConfig: (toolName) => this.getConfig().tools.find((t) => t.name === toolName),
+        getMemberSlug: (unionId) => this.repo.getMember(unionId)?.slug,
+        getGrant: (unionId, toolName) => this.repo.getGrant(unionId, toolName),
+        probeComplete: ({ unionId, toolName, signal, commandTimeoutMs }) =>
+          this.completeAuth({
+            unionIdOrSlug: unionId,
+            toolName,
+            signal,
+            commandTimeoutMs,
+            silentPending: true,
+          }),
+        verifyLinkedTools: async (unionId, sourceToolName, signal) => {
+          const member = this.repo.getMember(unionId)
+          if (!member) return []
+          return this.verifyLinkedTokenExchangeTools(member, signal, sourceToolName)
+        },
+        ...(host.logger ? { logger: host.logger } : {}),
+      },
+      host.autoComplete,
+    )
+  }
+
+  get activeAutoCompleteCount(): number {
+    return this.autoCompleter.activeCount
+  }
+
+  watchPendingAuth(input: WatchPendingAuthInput): void {
+    this.autoCompleter.watch(input)
   }
 
   getConfig(): IdentitySandboxConfig {
@@ -180,17 +220,63 @@ export class MemberIdentityService {
       displayName: input.displayName?.trim() || existing?.displayName || slug,
       ...(input.gitName !== undefined ? { gitName: input.gitName } : {}),
       ...(input.gitEmail !== undefined ? { gitEmail: input.gitEmail } : {}),
+      ...(input.gitRules !== undefined ? { gitRules: input.gitRules } : {}),
       ...(input.status !== undefined ? { status: input.status } : {}),
     })
     const paths = ensureMemberSandboxDirs(this.host.dataDir, record.slug)
 
-    // Keep sandbox gitconfig synchronized whenever git author info changes.
+    // Keep sandbox gitconfig synchronized whenever git author info or repo rules change.
     const gitTool = this.getConfig().tools.find((t) => t.mode === 'git')
-    if (gitTool && (input.gitName !== undefined || input.gitEmail !== undefined)) {
+    if (
+      gitTool &&
+      (input.gitName !== undefined ||
+        input.gitEmail !== undefined ||
+        input.gitRules !== undefined)
+    ) {
       syncSandboxGitConfig(record, paths, gitTool)
     }
 
     return this.toMemberView(record)
+  }
+
+  upsertMemberGitRule(
+    unionIdOrSlug: string,
+    rawRule: unknown,
+  ): { readonly member: MemberIdentityView; readonly rule: MemberGitRule } {
+    const member = this.findMember(unionIdOrSlug)
+    if (!member) {
+      throw new Error(`Member identity "${unionIdOrSlug}" not found`)
+    }
+    const rule = MemberGitRuleSchema.parse(rawRule)
+    const nextRules = (member.gitRules ?? []).filter((r) => r.id !== rule.id)
+    nextRules.push(rule)
+    const updated = this.ensureMember({
+      unionId: member.unionId,
+      gitRules: nextRules,
+    })
+    return { member: updated, rule }
+  }
+
+  removeMemberGitRule(
+    unionIdOrSlug: string,
+    rawRuleId: string,
+  ): { readonly member: MemberIdentityView; readonly removed: boolean } {
+    const member = this.findMember(unionIdOrSlug)
+    if (!member) {
+      throw new Error(`Member identity "${unionIdOrSlug}" not found`)
+    }
+    const ruleId = rawRuleId.trim()
+    if (!ruleId) {
+      throw new Error('Git rule id is required')
+    }
+    const current = member.gitRules ?? []
+    const nextRules = current.filter((r) => r.id !== ruleId)
+    const removed = nextRules.length !== current.length
+    const updated = this.ensureMember({
+      unionId: member.unionId,
+      gitRules: nextRules,
+    })
+    return { member: updated, removed }
   }
 
   listMembers(): MemberIdentityView[] {
@@ -223,6 +309,7 @@ export class MemberIdentityService {
       throw new Error(`Member identity "${unionIdOrSlug}" not found`)
     }
     const cleanTool = toolName?.trim() || undefined
+    this.autoCompleter.cancelMember(member.unionId)
     if (cleanTool) {
       const tool = this.getConfig().tools.find((t) => t.name === cleanTool)
       const subpaths = tool ? resolveToolResetSubpaths(tool) : undefined
@@ -427,6 +514,8 @@ export class MemberIdentityService {
     readonly unionIdOrSlug: string
     readonly toolName: string
     readonly token?: string
+    readonly commandTimeoutMs?: number
+    readonly silentPending?: boolean
     readonly signal?: AbortSignal
   }): Promise<ToolAuthVerifyResult> {
     const config = this.getConfig()
@@ -438,6 +527,9 @@ export class MemberIdentityService {
     if (!member) {
       throw new Error(`Member identity "${input.unionIdOrSlug}" not found`)
     }
+    if (!input.silentPending) {
+      this.autoCompleter.cancelMember(member.unionId)
+    }
     const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
     const existingGrant = this.repo.getGrant(member.unionId, tool.name)
     const { result, authMeta } = await this.authFlow.completeAuth({
@@ -447,8 +539,12 @@ export class MemberIdentityService {
       paths,
       ...(existingGrant ? { existingGrant } : {}),
       ...(input.token ? { token: input.token } : {}),
+      ...(input.commandTimeoutMs !== undefined ? { commandTimeoutMs: input.commandTimeoutMs } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     })
+    if (input.silentPending && !result.authorized) {
+      return result
+    }
     this.repo.upsertGrant({
       unionId: member.unionId,
       toolName: tool.name,
@@ -606,6 +702,7 @@ export class MemberIdentityService {
     if (!member) {
       throw new Error(`Member identity "${input.unionIdOrSlug}" not found`)
     }
+    this.autoCompleter.cancelMember(member.unionId)
     const grantMap = new Map(
       this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
     )
@@ -626,6 +723,17 @@ export class MemberIdentityService {
     )
 
     // Auto-verify downstream token-exchange tools whose source tool is now authorized.
+    const linkedResults = await this.verifyLinkedTokenExchangeTools(member, input.signal)
+
+    return this.summarizeVerifyBatch(member, [...primaryResults, ...linkedResults], true)
+  }
+
+  private async verifyLinkedTokenExchangeTools(
+    member: MemberIdentityRecord,
+    signal?: AbortSignal,
+    onlySourceToolName?: string,
+  ): Promise<ToolAuthVerifyResult[]> {
+    const enabledTools = this.getConfig().tools.filter((t) => t.enabled)
     const refreshedGrants = new Map(
       this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
     )
@@ -633,18 +741,17 @@ export class MemberIdentityService {
       (tool) =>
         tool.mode === 'token-exchange' &&
         Boolean(tool.exchangeSourceTool) &&
+        (!onlySourceToolName || tool.exchangeSourceTool === onlySourceToolName) &&
         refreshedGrants.get(tool.name)?.status !== 'authorized' &&
         refreshedGrants.get(tool.exchangeSourceTool!)?.status === 'authorized',
     )
-    const linkedResults = await this.settleVerifyBatch(member, linkedToVerify, (tool) =>
+    return this.settleVerifyBatch(member, linkedToVerify, (tool) =>
       this.verifyAuth({
         unionIdOrSlug: member.unionId,
         toolName: tool.name,
-        ...(input.signal ? { signal: input.signal } : {}),
+        ...(signal ? { signal } : {}),
       }),
     )
-
-    return this.summarizeVerifyBatch(member, [...primaryResults, ...linkedResults], true)
   }
 
   async verifyAuthAll(input: {
@@ -805,6 +912,7 @@ export class MemberIdentityService {
   }
 
   dispose(): void {
+    this.autoCompleter.dispose()
     this.adapters.clearTokenCache()
   }
 

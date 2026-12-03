@@ -10,6 +10,7 @@ import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import {
   canSilenceTurnByControl,
   type ActiveTurnRecord,
+  type ExecutingTurnContext,
   type InboundPipelineHost,
   type QueuedWorkerTurnItem,
   type TurnStateRegistry,
@@ -94,6 +95,63 @@ export interface AttemptMidTurnSteerInput {
  * turn state and acknowledging the message in Feishu); returns `false` when the caller must
  * continue down the regular turn/queue path so no message is ever dropped.
  */
+function resolveCanonicalSteerActorKey(
+  host: InboundPipelineHost,
+  botId: string,
+  turn: ExecutingTurnContext,
+): string | undefined {
+  const isPeerDelegated =
+    (turn.trigger === 'peer-ask' || turn.trigger === 'peer-collab') &&
+    Boolean(turn.originHumanUnionId?.trim() || turn.originHumanOpenId?.trim())
+
+  if (!isPeerDelegated && (turn.batchAllHuman === false || (turn.senderType && turn.senderType !== 'user'))) {
+    return undefined
+  }
+  const distinctUnionIds = new Set(
+    (turn.batchSenderUnionIds ?? []).map((id) => id.trim()).filter(Boolean),
+  )
+  const distinctOpenIds = new Set(
+    (turn.batchSenderOpenIds ?? []).map((id) => id.trim()).filter(Boolean),
+  )
+  if (distinctUnionIds.size > 1 || distinctOpenIds.size > 1) return undefined
+
+  const rawUnion = isPeerDelegated ? turn.originHumanUnionId : turn.senderUnionId
+  const rawOpen = isPeerDelegated ? turn.originHumanOpenId : turn.senderOpenId
+  const canonical = host.identity?.resolveCanonicalMemberId({
+    botId,
+    ...(rawUnion ? { unionId: rawUnion } : {}),
+    ...(rawOpen ? { openId: rawOpen } : {}),
+  })
+  return canonical?.unionId?.trim() || rawUnion?.trim() || rawOpen?.trim() || undefined
+}
+
+function shouldDeferCrossSenderSteer(
+  host: InboundPipelineHost,
+  botId: string,
+  executingTurn: ExecutingTurnContext,
+  msg: InboundLarkMessage,
+): boolean {
+  const identityConfig = host.identity?.getConfig()
+  if (!identityConfig?.enabled || !identityConfig.splitBatchBySender) return false
+  if (msg.senderType !== 'user') return true
+
+  const activeActorKey = resolveCanonicalSteerActorKey(host, botId, executingTurn)
+  if (!activeActorKey) return true
+
+  const incomingCanonical = host.identity?.resolveCanonicalMemberId({
+    botId,
+    ...(msg.senderUnionId ? { unionId: msg.senderUnionId } : {}),
+    ...(msg.senderOpenId ? { openId: msg.senderOpenId } : {}),
+  })
+  const incomingActorKey =
+    incomingCanonical?.unionId?.trim() ||
+    msg.senderUnionId?.trim() ||
+    msg.senderOpenId?.trim() ||
+    ''
+  if (!incomingActorKey) return true
+  return incomingActorKey !== activeActorKey
+}
+
 export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Promise<boolean> {
   const {
     host,
@@ -116,8 +174,10 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
   const sessionId = acquired.sessionId
   const actor = host.sessions.getActor(sessionId)
   if (!actor || actor.state !== 'running') return false
-  if (!registry.executingTurnBySession.has(sessionId)) return false
+  const initialExecTurn = registry.executingTurnBySession.get(sessionId)
+  if (!initialExecTurn) return false
   if (acquired.agent.status !== 'running') return false
+  if (shouldDeferCrossSenderSteer(host, bot.id, initialExecTurn, msg)) return false
 
   const content = await hydrator.buildMidTurnSteerContent(
     transport,
@@ -126,7 +186,11 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
     acquired.agent.session,
   )
   if (activeTurn.settled || host.isDisposed()) return false
-  if (!registry.executingTurnBySession.has(sessionId) || acquired.agent.status !== 'running') {
+  const liveExecTurn = registry.executingTurnBySession.get(sessionId)
+  if (!liveExecTurn || acquired.agent.status !== 'running') {
+    return false
+  }
+  if (shouldDeferCrossSenderSteer(host, bot.id, liveExecTurn, msg)) {
     return false
   }
 

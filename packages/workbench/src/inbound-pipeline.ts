@@ -72,6 +72,21 @@ import type { ActiveTurnSummary } from './types.js'
 
 export type { ActiveTurnRecord, ExecutingTurnContext, InboundPipelineHost }
 
+function mergeOriginHuman(
+  primary?: PeerCollabOriginHuman,
+  fallback?: PeerCollabOriginHuman,
+): PeerCollabOriginHuman | undefined {
+  const openId = primary?.openId?.trim() || fallback?.openId?.trim()
+  const unionId = primary?.unionId?.trim() || fallback?.unionId?.trim()
+  const name = primary?.name?.trim() || fallback?.name?.trim()
+  if (!openId && !unionId) return undefined
+  return {
+    ...(openId ? { openId } : {}),
+    ...(unionId ? { unionId } : {}),
+    ...(name ? { name } : {}),
+  }
+}
+
 /**
  * Top-level orchestrator for Feishu inbound message handling.
  * Delegates orthogonal concerns to cohesive collaborators under `./inbound/`:
@@ -242,6 +257,7 @@ export class InboundPipeline {
     botId: string,
     transport: LarkBotTransport,
     msg: InboundLarkMessage,
+    options?: { readonly localHandoffOriginHuman?: PeerCollabOriginHuman },
   ): Promise<void> {
     if (this.host.isDisposed() || this.host.isDraining?.()) return
     if (!this.host.connections.isActiveTransport(botId, transport)) return
@@ -332,6 +348,10 @@ export class InboundPipeline {
       await pending
       return
     }
+    const mergedOriginHuman = mergeOriginHuman(
+      collabSnapshot?.originHuman,
+      options?.localHandoffOriginHuman,
+    )
     await this.runAgentTurn(
       bot,
       transport,
@@ -341,7 +361,7 @@ export class InboundPipeline {
       traceId,
       undefined,
       undefined,
-      collabSnapshot?.originHuman,
+      mergedOriginHuman,
     )
   }
 

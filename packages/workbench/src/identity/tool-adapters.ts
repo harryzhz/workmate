@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { writePrivateFileAtomic } from './sandbox-fs.js'
 import type {
   IdentitySandboxConfig,
   IdentityToolConfig,
+  MemberGitRule,
   MemberIdentityRecord,
   SandboxPaths,
 } from './types.js'
@@ -150,11 +152,35 @@ function escapeGitConfigValue(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ').trim()
 }
 
+function normalizeGitDirPattern(rawPattern: string, hostHome: string): string {
+  const trimmed = rawPattern.trim()
+  const expanded =
+    trimmed === '~'
+      ? hostHome
+      : trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+        ? join(hostHome, trimmed.slice(2))
+        : trimmed
+  const canonical = existsSync(expanded) ? safeRealpath(expanded) : expanded
+  const posix = canonical.replace(/\\/g, '/')
+  return posix.endsWith('/') ? posix : `${posix}/`
+}
+
+function buildIncludeIfCondition(rule: MemberGitRule, hostHome: string): string {
+  if (rule.matchType === 'gitdir') {
+    const dirPattern = normalizeGitDirPattern(rule.pattern, hostHome)
+    return `gitdir:${escapeGitConfigValue(dirPattern)}`
+  }
+  return `hasconfig:remote.*.url:${escapeGitConfigValue(rule.pattern)}`
+}
+
 export function syncSandboxGitConfig(
   member: MemberIdentityRecord,
   paths: SandboxPaths,
   tool: IdentityToolConfig,
+  hostHomeOverride?: string,
 ): string {
+  const hostHome =
+    hostHomeOverride?.trim() || process.env.WORKMATE_HOST_HOME?.trim() || homedir()
   const lines: string[] = [
     '# Managed by WorkMate member identity sandbox — do not edit manually.',
   ]
@@ -177,6 +203,51 @@ export function syncSandboxGitConfig(
     )
     lines.push(`\thelper = "${escapeGitConfigValue(expandedHelper)}"`)
   }
+
+  // Synchronize per-member conditional Git override rules (`[includeIf ...]`)
+  const rulesDir = join(paths.gitDir, 'rules')
+  const rules = member.gitRules ?? []
+  const keepRuleFiles = new Set<string>()
+  for (const rule of rules) {
+    const fileName = `${rule.id}.gitconfig`
+    keepRuleFiles.add(fileName)
+    const ruleFilePath = join(rulesDir, fileName)
+    const ruleLines: string[] = [
+      `# Managed by WorkMate member identity sandbox (rule: ${rule.id})`,
+    ]
+    if (rule.gitName?.trim() || rule.gitEmail?.trim()) {
+      ruleLines.push('[user]')
+      if (rule.gitName?.trim()) ruleLines.push(`\tname = "${escapeGitConfigValue(rule.gitName)}"`)
+      if (rule.gitEmail?.trim()) ruleLines.push(`\temail = "${escapeGitConfigValue(rule.gitEmail)}"`)
+    }
+    if (rule.credentialHelperCommand?.trim()) {
+      const expandedRuleHelper = expandSandboxPlaceholders(
+        rule.credentialHelperCommand.trim(),
+        member,
+        paths,
+      )
+      ruleLines.push('[credential]')
+      ruleLines.push('\thelper =')
+      ruleLines.push(`\thelper = "${escapeGitConfigValue(expandedRuleHelper)}"`)
+    }
+    ruleLines.push('')
+    writePrivateFileAtomic(ruleFilePath, ruleLines.join('\n'), 0o600)
+
+    const condition = buildIncludeIfCondition(rule, hostHome)
+    const includePath = ruleFilePath.replace(/\\/g, '/')
+    lines.push(`[includeIf "${condition}"]`)
+    lines.push(`\tpath = "${escapeGitConfigValue(includePath)}"`)
+  }
+
+  // Prune stale rule config files when rules are removed.
+  if (existsSync(rulesDir)) {
+    for (const entry of readdirSync(rulesDir)) {
+      if (entry.endsWith('.gitconfig') && !keepRuleFiles.has(entry)) {
+        rmSync(join(rulesDir, entry), { force: true })
+      }
+    }
+  }
+
   lines.push('')
   writePrivateFileAtomic(paths.gitConfigPath, lines.join('\n'), 0o600)
   return paths.gitConfigPath
@@ -355,15 +426,13 @@ export class ToolAdapterEngine {
         envSet.GIT_TERMINAL_PROMPT = '0'
         envSet.GIT_SSH_COMMAND = buildSandboxedGitSshCommand(paths.sshDir)
         envUnset.add('SSH_AUTH_SOCK')
-        const authorName = member.gitName?.trim() || member.displayName?.trim()
-        if (authorName) {
-          envSet.GIT_AUTHOR_NAME = authorName
-          envSet.GIT_COMMITTER_NAME = authorName
-        }
-        if (member.gitEmail?.trim()) {
-          envSet.GIT_AUTHOR_EMAIL = member.gitEmail.trim()
-          envSet.GIT_COMMITTER_EMAIL = member.gitEmail.trim()
-        }
+        // Unset inherited author/committer env vars rather than forcing them so Git follows
+        // native precedence: repo-local `.git/config` > member sandbox `[includeIf ...]` rules
+        // > member sandbox default `[user]` in `GIT_CONFIG_GLOBAL`.
+        envUnset.add('GIT_AUTHOR_NAME')
+        envUnset.add('GIT_AUTHOR_EMAIL')
+        envUnset.add('GIT_COMMITTER_NAME')
+        envUnset.add('GIT_COMMITTER_EMAIL')
         break
       }
 
