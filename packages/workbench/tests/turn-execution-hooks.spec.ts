@@ -456,5 +456,14 @@ describe('createTurnExecutionHooks', () => {
     for (const item of fx.batchItems) {
       expect(item.activeTurn.lastEventSeq).toBe(15)
     }
+
+    hooks.onUnsentSubstantiveChange!('已产出待投递正文')
+    for (const item of fx.batchItems) {
+      expect(item.activeTurn.unsentSubstantiveReply).toBe('已产出待投递正文')
+    }
+    hooks.onUnsentSubstantiveChange!(undefined)
+    for (const item of fx.batchItems) {
+      expect(item.activeTurn.unsentSubstantiveReply).toBeUndefined()
+    }
   })
 })

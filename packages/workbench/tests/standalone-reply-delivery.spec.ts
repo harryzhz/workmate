@@ -904,6 +904,97 @@ describe('Mid-turn standalone reply gating, CoT mirroring, and text vs card pari
     }
   })
 
+  it('preserves unsent substantive reply in inspectPersistedTurnCompletion when a rejected silence call and trailing <no_reply/> follow', async () => {
+    const sessionId = 'session-recovery-unsent-guard'
+    const events: SessionEvent[] = [
+      { type: 'turn/start', data: { turn: 4 } } as unknown as SessionEvent,
+      {
+        type: 'user/message',
+        data: {
+          id: 'u-init-4',
+          content: [{ type: 'text', text: '<lark_context message_id="om_in_unsent_4" />\n好了' }],
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'tool/call',
+        data: { turn: 4, step: 1, callId: 'c_check', name: 'bash', arguments: '{"command":"check-mr"}' },
+      } as unknown as SessionEvent,
+      {
+        type: 'tool/result',
+        data: {
+          turn: 4,
+          step: 1,
+          message: { role: 'tool', toolCallId: 'c_check', content: [{ type: 'text', text: 'all_passed' }] },
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'assistant/message',
+        data: {
+          turn: 4,
+          step: 2,
+          message: { role: 'assistant', content: [{ type: 'text', text: 'PR #9 检查全部通过，可以合入。' }] },
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'tool/call',
+        data: {
+          turn: 4,
+          step: 3,
+          callId: 'c_sil',
+          name: 'bash',
+          arguments: '{"command":"workmate silence --reason \\"duplicate wakeup\\""}',
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'tool/result',
+        data: {
+          turn: 4,
+          step: 3,
+          message: {
+            role: 'tool',
+            toolCallId: 'c_sil',
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  output: '{"ok":true,"silenced":false,"code":"pending_reply_not_delivered"}',
+                  exit_code: 0,
+                }),
+              },
+            ],
+          },
+        },
+      } as unknown as SessionEvent,
+      {
+        type: 'assistant/message',
+        data: {
+          turn: 4,
+          step: 4,
+          message: { role: 'assistant', content: [{ type: 'text', text: '<no_reply/>' }] },
+        },
+      } as unknown as SessionEvent,
+      { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } } as unknown as SessionEvent,
+    ]
+    const mockCtx = {
+      sessions: {
+        get: (id: string) =>
+          id === sessionId ? ({ snapshotEvents: () => events } as unknown as Session) : undefined,
+      },
+      get: () => undefined,
+    } as unknown as Context
+
+    const inspection = await inspectPersistedTurnCompletion(mockCtx, sessionId, 'om_in_unsent_4', {
+      targetTurn: 4,
+      userMessageId: 'u-init-4',
+      includeIntermediate: false,
+    })
+    expect(inspection.state).toBe('completed')
+    if (inspection.state === 'completed') {
+      expect(inspection.silencedByTool).toBe(false)
+      expect(inspection.replyText).toBe('PR #9 检查全部通过，可以合入。')
+    }
+  })
+
   it('records an error event instead of false replied when recovered turn redelivery fails to send', async () => {
     const dir = makeTempDir('wm-recovered-send-fail-')
     const fixture = createHostFixture()

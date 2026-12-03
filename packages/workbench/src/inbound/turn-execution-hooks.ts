@@ -167,6 +167,11 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
         )
       }
     },
+    onUnsentSubstantiveChange: (text) => {
+      for (const item of batchItems) {
+        item.activeTurn.unsentSubstantiveReply = text
+      }
+    },
     ...intermediateHooks,
   }
 }

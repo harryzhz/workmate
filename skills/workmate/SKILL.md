@@ -16,7 +16,7 @@ description: WorkMate 数字伙伴控制台辅助技能与全量 CLI。用于查
    - 常规文字/Markdown 回复直接作为当轮最终响应输出即可（默认仅发送本轮最终完整回复，中途等待文案会收进思考气泡而不会刷屏），不要再用 `workmate send` 重复发送同一份正文。
    - **飞书合规红线**：飞书渠道返回消息严禁包含手机号或邮箱地址，否则会被飞书安全策略拦截导致对方收不到消息（如需提及请用文字代称或脱敏表述）。
    - 仅在发送本地图片/文件附件、原始飞书 Schema 2.0 卡片 JSON、长等待（如 `schedule` 定时器）前需先同步用户的中途阶段播报、或跨群/跨人推送时调用 `workmate send`；未单独播报时请确保最终回复自包含完整结论。
-   - 仅在旁听监听（`<listener>`）、活跃话题免 @ 续聊或主动提醒/定时巡检轮次判断**整轮无需向飞书发送任何消息、准备立即结束本轮**时，才运行 `workmate silence --reason "<简要原因>"`（整轮终结型静默控制面，会丢弃本轮最终飞书回复；**严禁在长任务中途或等待内置 `schedule` 定时器/后台子任务期间调用**），纯文本环境可输出 `<no_reply/>` 或 `<no_reminder_needed/>` 兜底；当用户显式 `@` 提及（`trigger="mention"`）或私聊时禁止静默或输出 `<no_reply/>`，若问题超出角色职责范围请简短礼貌说明职责边界并拒答。
+   - 仅在旁听监听（`<listener>`）、活跃话题免 @ 续聊或主动提醒/定时巡检轮次判断**整轮无需向飞书发送任何消息、准备立即结束本轮**时，才运行 `workmate silence --reason "<简要原因>"`（整轮终结型静默控制面，会丢弃本轮最终飞书回复；**未开启过程消息时，同轮前面步骤输出的正文尚未发往飞书**，因此在长任务中途、等待内置 `schedule` 定时器期间、或收到后台命令/子任务完成通知被二次唤醒时严禁误以为已回复而调用 `workmate silence` 或输出 `<no_reply/>`，仅确认需丢弃前面未发送正文并整轮静默时才显式追加 `--force`），纯文本环境可输出 `<no_reply/>` 或 `<no_reminder_needed/>` 兜底；当用户显式 `@` 提及（`trigger="mention"`）或私聊时禁止静默或输出 `<no_reply/>`，若问题超出角色职责范围请简短礼貌说明职责边界并拒答。
 
 ## 二、常用命令速查
 
@@ -316,7 +316,7 @@ workmate approval list
 workmate ask --question "请选择发布策略" --option "灰度发布 (Recommended)::先放 10% 流量" --option "全量发布" [--multi-select] [--timeout 300]
 workmate ask list
 
-workmate silence --reason "常规确认消息，无需介入"
+workmate silence --reason "常规确认消息，无需介入" [--force]
 workmate db status | backup | verify | compact
 workmate doctor
 workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached] | force-drain

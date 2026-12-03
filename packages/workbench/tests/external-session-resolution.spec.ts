@@ -139,6 +139,51 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
       /sessionId is required/,
     )
 
+    // 2b. Reminder silence also guards against unsent substantive replies unless force: true
+    const reminderMarkSilent = vi.fn(() => true)
+    const reminderFacade = new AgentToolFacade({
+      ctx: fakeCtx,
+      store,
+      connections: {
+        listBotStatuses: () => [],
+        transportFor: () => undefined,
+      } as never,
+      inbound: {
+        getActiveTurn: () => undefined,
+        markSessionTurnSilent: () => ({ matched: false, allowSilent: false }),
+        listActiveTurns: () => [],
+      } as never,
+      getSchedules: () => ({}) as never,
+      getReminders: () =>
+        ({
+          getSessionUnsentSubstantiveReply: (sid: string) =>
+            sid === 'session-reminder-1' ? '提醒核查发现 1 项待处理。' : undefined,
+          markSessionSilent: reminderMarkSilent,
+        }) as never,
+      sessionWebUrl: (sid: string) => `http://127.0.0.1:3880/#session=${sid}`,
+    })
+    const blockedReminderSilence = reminderFacade.agentSilenceTurn({
+      sessionId: 'session-reminder-1',
+      reason: 'duplicate task wakeup',
+    })
+    expect(blockedReminderSilence).toMatchObject({
+      silenced: false,
+      code: 'pending_reply_not_delivered',
+      source: 'reminder',
+    })
+    expect(reminderMarkSilent).not.toHaveBeenCalled()
+
+    const forcedReminderSilence = reminderFacade.agentSilenceTurn({
+      sessionId: 'session-reminder-1',
+      reason: 'explicitly discard reminder draft',
+      force: true,
+    })
+    expect(forcedReminderSilence.silenced).toBe(true)
+    expect(reminderMarkSilent).toHaveBeenCalledWith(
+      'session-reminder-1',
+      'explicitly discard reminder draft',
+    )
+
     // 3. agentSend embeds canonical sessionUrl (never ext:...) and writes audit trail
     const sendOutcome = await facade.agentSend({ sessionId: 'ext:ext-conv-alpha', text: 'hello pooled' })
     expect(sendProactiveMessage).toHaveBeenCalledTimes(1)
