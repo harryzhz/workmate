@@ -1,7 +1,7 @@
 import { SessionIdentityError, type ResolvedCliSessionIdentity } from '../agent-tool-facade.js'
 import type { ExecutingTurnContext } from '../inbound/turn-state-registry.js'
 import type { BridgeDatabase } from '../storage/database.js'
-import { IdentityAuthFlow } from './auth-flow.js'
+import { IdentityAuthFlow, type LarkAppBootstrapCredentials } from './auth-flow.js'
 import { IdentityRepo, type ListIdentityAuditOptions } from './identity-repo.js'
 import {
   deriveMemberSlug,
@@ -54,6 +54,7 @@ export interface MemberIdentityServiceHost {
     externalSessionId?: string,
   ): ResolvedCliSessionIdentity
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined
+  resolveLarkAppCredentials?(botId?: string): LarkAppBootstrapCredentials | undefined
 }
 
 export interface ResolveExecutionIdentityInput {
@@ -376,6 +377,7 @@ export class MemberIdentityService {
     readonly unionIdOrSlug: string
     readonly toolName: string
     readonly displayName?: string
+    readonly botId?: string
     readonly signal?: AbortSignal
   }): Promise<ToolAuthBeginResult> {
     const config = this.getConfig()
@@ -396,6 +398,9 @@ export class MemberIdentityService {
       tool,
       member,
       paths,
+      ...(this.host.resolveLarkAppCredentials
+        ? { resolveLarkApp: () => this.host.resolveLarkAppCredentials!(input.botId) }
+        : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     })
     this.repo.upsertGrant({

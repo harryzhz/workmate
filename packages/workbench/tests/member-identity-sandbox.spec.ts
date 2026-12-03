@@ -90,6 +90,11 @@ function createHarness(options?: {
   readonly commandRunner?: SandboxCommandRunner
   readonly executingTurns?: Map<string, ExecutingTurnContext>
   readonly externalToCanonical?: Map<string, string>
+  readonly resolveLarkAppCredentials?: (botId?: string) => {
+    readonly appId: string
+    readonly appSecret: string
+    readonly brand?: 'feishu' | 'lark'
+  } | undefined
 }) {
   const workmateHome = makeTempDir()
   const dataDir = join(workmateHome, 'workmate')
@@ -103,6 +108,9 @@ function createHarness(options?: {
     endpointFile,
     db,
     ...(options?.commandRunner ? { commandRunner: options.commandRunner } : {}),
+    ...(options?.resolveLarkAppCredentials
+      ? { resolveLarkAppCredentials: options.resolveLarkAppCredentials }
+      : {}),
     resolveCliSessionIdentity: (rawSessionId, extSessionId) => {
       const trimmedRaw = rawSessionId?.trim() || undefined
       const trimmedExt = extSessionId?.trim() || undefined
@@ -328,10 +336,26 @@ describe('member identity sandbox — schema, validation & adapters', () => {
       expect(gitRes.member?.unionId).toBe('on_sam_canonical')
       expect(gitRes.envSet?.GIT_AUTHOR_NAME).toBe('Sam Dev')
       expect(gitRes.envSet?.GIT_AUTHOR_EMAIL).toBe('sam@example.com')
+      expect(gitRes.envSet?.GIT_CONFIG_NOSYSTEM).toBe('1')
+      expect(gitRes.envSet?.GIT_SSH_COMMAND).toContain('IdentitiesOnly=yes')
+      expect(gitRes.envSet?.GIT_SSH_COMMAND).toContain('IdentityAgent=none')
+      expect(gitRes.envSet?.GIT_SSH_COMMAND).toContain(process.platform === 'win32' ? 'NUL' : '/dev/null')
+      expect(gitRes.envUnset).toContain('SSH_AUTH_SOCK')
       expect(gitRes.envSet?.GIT_CONFIG_GLOBAL).toContain(join('identities', 'sam', 'git', 'gitconfig'))
       const gitConfigContent = readFileSync(gitRes.envSet!.GIT_CONFIG_GLOBAL!, 'utf8')
       expect(gitConfigContent).toContain('name = "Sam Dev"')
       expect(gitConfigContent).toContain('email = "sam@example.com"')
+      expect(gitConfigContent).toContain('[credential]\n\thelper =')
+
+      // If the member places a sandboxed SSH key, GIT_SSH_COMMAND switches to that key exclusively
+      const memberSshKey = join(service.identitiesRoot, 'sam', 'ssh', 'id_ed25519')
+      writeFileSync(memberSshKey, 'mock-member-key\n', { mode: 0o600 })
+      const gitWithKeyRes = await service.resolveForExecution({
+        toolName: 'git',
+        sessionId: 'sess-peer',
+      })
+      expect(gitWithKeyRes.envSet?.GIT_SSH_COMMAND).toContain(memberSshKey)
+      expect(gitWithKeyRes.envSet?.GIT_SSH_COMMAND).toContain('IdentitiesOnly=yes')
     } finally {
       service.dispose()
       db.close()
@@ -463,9 +487,17 @@ describe('member identity sandbox — schema, validation & adapters', () => {
     expect(parseExchangedTokenOutput('  raw-token-value\n')).toBe('raw-token-value')
     expect(parseSlashCommand('/auth lark-cli')).toEqual({ name: 'auth', args: 'lark-cli' })
 
-    const calls: Array<{ cmd: string; args: readonly string[] }> = []
-    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
-      calls.push({ cmd, args })
+    const calls: Array<{ cmd: string; args: readonly string[]; stdin?: string }> = []
+    const mockRunner: SandboxCommandRunner = async (cmd, args, opts) => {
+      calls.push({ cmd, args, ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) })
+      if (args[0] === 'config' && args[1] === 'init') {
+        // Simulate lark-cli writing config.json inside the isolated HOME
+        const cfgDir = join(opts.env.HOME ?? '', '.lark-cli')
+        const { mkdirSync } = await import('node:fs')
+        mkdirSync(cfgDir, { recursive: true })
+        writeFileSync(join(cfgDir, 'config.json'), JSON.stringify({ appId: 'cli_test_alpha' }))
+        return { exitCode: 0, stdout: 'OK: Configuration saved', stderr: '' }
+      }
       if (args.includes('--no-wait')) {
         return {
           exitCode: 0,
@@ -491,7 +523,13 @@ describe('member identity sandbox — schema, validation & adapters', () => {
       return { exitCode: 1, stdout: '', stderr: 'unexpected' }
     }
 
-    const { db, service } = createHarness({ commandRunner: mockRunner })
+    const { db, service } = createHarness({
+      commandRunner: mockRunner,
+      resolveLarkAppCredentials: (botId) =>
+        botId === 'bot-alpha'
+          ? { appId: 'cli_test_alpha', appSecret: 'test-secret-value', brand: 'feishu' }
+          : undefined,
+    })
     try {
       service.updateConfig({ enabled: true })
       const bot = makeTestBot()
@@ -520,6 +558,22 @@ describe('member identity sandbox — schema, validation & adapters', () => {
       expect(dms[0]!.text).toContain('https://auth.example.com/verify?c=9999')
       expect(groupReplies[0]).not.toContain('https://auth.example.com')
       expect(groupReplies[0]).toContain('私聊')
+
+      // Verify lark-cli config init ran automatically once with appSecret strictly via stdin
+      const initCalls = calls.filter((c) => c.args[0] === 'config' && c.args[1] === 'init')
+      expect(initCalls).toHaveLength(1)
+      expect(initCalls[0]!.args).toContain('--app-secret-stdin')
+      expect(initCalls[0]!.args).toContain('--force-init')
+      expect(initCalls[0]!.args.join(' ')).not.toContain('test-secret-value')
+      expect(initCalls[0]!.stdin).toBe('test-secret-value\n')
+
+      // Second beginAuth skips config init because config.json already exists in sandbox
+      await service.beginAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'lark-cli',
+        botId: 'bot-alpha',
+      })
+      expect(calls.filter((c) => c.args[0] === 'config' && c.args[1] === 'init')).toHaveLength(1)
 
       // Complete & verify in DM
       const dmReplies: string[] = []

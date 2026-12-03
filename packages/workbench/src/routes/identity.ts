@@ -255,6 +255,9 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
           unionIdOrSlug,
           toolName,
           ...(typeof body.displayName === 'string' ? { displayName: body.displayName } : {}),
+          ...(typeof body.botId === 'string' && body.botId.trim()
+            ? { botId: body.botId.trim() }
+            : {}),
           ...(request.signal ? { signal: request.signal } : {}),
         })
         return ok(result)

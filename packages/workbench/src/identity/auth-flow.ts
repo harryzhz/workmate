@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   defaultSandboxCommandRunner,
   expandSandboxPlaceholders,
@@ -17,6 +19,12 @@ import type {
 
 const AUTH_COMMAND_TIMEOUT_MS = 30_000
 const MAX_STORED_RAW_OUTPUT_CHARS = 1_200
+
+export interface LarkAppBootstrapCredentials {
+  readonly appId: string
+  readonly appSecret: string
+  readonly brand?: 'feishu' | 'lark'
+}
 
 export interface ParsedAuthChallenge {
   readonly verificationUrl?: string
@@ -213,6 +221,7 @@ export class IdentityAuthFlow {
     readonly tool: IdentityToolConfig
     readonly member: MemberIdentityRecord
     readonly paths: SandboxPaths
+    readonly resolveLarkApp?: () => LarkAppBootstrapCredentials | undefined
     readonly signal?: AbortSignal
   }): Promise<{ readonly result: ToolAuthBeginResult; readonly authMeta: MemberToolAuthMeta }> {
     const { config, tool, member, paths, signal } = options
@@ -248,6 +257,17 @@ export class IdentityAuthFlow {
       ...(signal ? { signal } : {}),
     })
     const env = this.adapters.buildHelperProcessEnv(resolved)
+
+    if (tool.mode === 'lark-cli') {
+      await this.ensureLarkCliInitialized({
+        toolName: tool.name,
+        paths,
+        env,
+        ...(options.resolveLarkApp ? { resolveLarkApp: options.resolveLarkApp } : {}),
+        ...(signal ? { signal } : {}),
+      })
+    }
+
     const expandedArgs = beginArgs.map((arg) => expandSandboxPlaceholders(arg, member, paths))
     const execRes = await this.runner(tool.name, expandedArgs, {
       env,
@@ -525,6 +545,57 @@ export class IdentityAuthFlow {
         message: msg,
       },
       authMeta: { lastMessage: msg },
+    }
+  }
+
+  /**
+   * Auto-bootstrap the member sandbox's `.lark-cli/config.json` on first auth using the
+   * triggering WorkMate bot's Feishu App ID/Secret piped strictly over stdin so an
+   * empty per-member sandbox never fails with `lark-cli: not configured`.
+   */
+  private async ensureLarkCliInitialized(options: {
+    readonly toolName: string
+    readonly paths: SandboxPaths
+    readonly env: NodeJS.ProcessEnv
+    readonly resolveLarkApp?: () => LarkAppBootstrapCredentials | undefined
+    readonly signal?: AbortSignal
+  }): Promise<void> {
+    const configPath = join(options.paths.homeDir, '.lark-cli', 'config.json')
+    if (existsSync(configPath)) return
+
+    const creds = options.resolveLarkApp?.()
+    if (!creds?.appId?.trim() || !creds?.appSecret?.trim()) {
+      throw new Error(
+        `Sandbox "${options.toolName}" is not initialized and no enabled Feishu bot app credentials are available`,
+      )
+    }
+    const brand = creds.brand === 'lark' ? 'lark' : 'feishu'
+    const initRes = await this.runner(
+      options.toolName,
+      [
+        'config',
+        'init',
+        '--app-id',
+        creds.appId.trim(),
+        '--app-secret-stdin',
+        '--brand',
+        brand,
+        '--force-init',
+      ],
+      {
+        env: options.env,
+        stdin: `${creds.appSecret.trim()}\n`,
+        timeoutMs: AUTH_COMMAND_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    )
+    if (initRes.exitCode !== 0) {
+      const detail = `${initRes.stderr || initRes.stdout}`.trim().slice(0, 240)
+      throw new Error(
+        `Failed to initialize "${options.toolName}" sandbox app config (exit ${initRes.exitCode})${
+          detail ? `: ${detail}` : ''
+        }`,
+      )
     }
   }
 }

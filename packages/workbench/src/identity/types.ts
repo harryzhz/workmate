@@ -232,7 +232,13 @@ export const BUILTIN_IDENTITY_TOOLS: readonly IdentityToolConfig[] = [
     description: 'Lark/Feishu CLI with per-member isolated HOME and Device Flow OAuth',
     requireAuth: true,
     isolateHome: true,
-    stripEnvKeys: ['FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'LARK_CHANNEL'],
+    stripEnvKeys: [
+      'FEISHU_APP_ID',
+      'FEISHU_APP_SECRET',
+      'LARK_CHANNEL',
+      'OPENCLAW_HOME',
+      'HERMES_HOME',
+    ],
   },
   {
     name: 'git',
@@ -380,5 +386,6 @@ export interface SandboxPaths {
   readonly xdgCacheDir: string
   readonly gitDir: string
   readonly gitConfigPath: string
+  readonly sshDir: string
   readonly browserDir: string
 }
