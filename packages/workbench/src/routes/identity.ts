@@ -208,9 +208,45 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
           ...(typeof body.displayName === 'string' ? { displayName: body.displayName } : {}),
           ...(typeof body.gitName === 'string' ? { gitName: body.gitName } : {}),
           ...(typeof body.gitEmail === 'string' ? { gitEmail: body.gitEmail } : {}),
+          ...(Array.isArray(body.gitRules) ? { gitRules: body.gitRules as never } : {}),
           ...(status ? { status } : {}),
         })
         return ok({ ok: true, member })
+      } catch (err) {
+        return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
+      }
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: '/identity/members/:unionId/git-rules',
+    policy: 'console_admin',
+    handler: ({ manager, params, request }) => {
+      const unionIdOrSlug = decodeURIComponent(params.unionId ?? '').trim()
+      if (!unionIdOrSlug) {
+        return ok({ ok: false, error: 'unionId or slug is required' }, 400)
+      }
+      try {
+        const result = manager.identity.upsertMemberGitRule(unionIdOrSlug, bodyRecord(request.body))
+        return ok({ ok: true, ...result })
+      } catch (err) {
+        return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
+      }
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: '/identity/members/:unionId/git-rules/:ruleId',
+    policy: 'console_admin',
+    handler: ({ manager, params }) => {
+      const unionIdOrSlug = decodeURIComponent(params.unionId ?? '').trim()
+      const ruleId = decodeURIComponent(params.ruleId ?? '').trim()
+      if (!unionIdOrSlug || !ruleId) {
+        return ok({ ok: false, error: 'unionId and ruleId are required' }, 400)
+      }
+      try {
+        const result = manager.identity.removeMemberGitRule(unionIdOrSlug, ruleId)
+        return ok({ ok: true, ...result })
       } catch (err) {
         return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
       }

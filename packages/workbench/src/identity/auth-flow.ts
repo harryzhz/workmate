@@ -498,6 +498,7 @@ export class IdentityAuthFlow {
     readonly paths: SandboxPaths
     readonly existingGrant?: MemberToolGrantRecord
     readonly token?: string
+    readonly commandTimeoutMs?: number
     readonly signal?: AbortSignal
   }): Promise<{ readonly result: ToolAuthVerifyResult; readonly authMeta: MemberToolAuthMeta }> {
     const { config, tool, member, paths, existingGrant, signal } = options
@@ -531,7 +532,7 @@ export class IdentityAuthFlow {
     const args = substituteAuthTokenPlaceholders(completeArgs, tokenValue, member, paths)
     const execRes = await this.runner(tool.name, args, {
       env,
-      timeoutMs: AUTH_COMMAND_TIMEOUT_MS,
+      timeoutMs: options.commandTimeoutMs ?? AUTH_COMMAND_TIMEOUT_MS,
       ...(signal ? { signal } : {}),
     })
 

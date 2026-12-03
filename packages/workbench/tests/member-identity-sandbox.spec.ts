@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -12,8 +13,8 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
-import { parseSlashCommand, type LarkBotConfig } from '@workmate/channel-lark'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { parseSlashCommand, type InboundLarkMessage, type LarkBotConfig } from '@workmate/channel-lark'
 import { SessionIdentityError } from '../src/agent-tool-facade.js'
 import {
   MemberIdentityService,
@@ -21,12 +22,15 @@ import {
   deriveMemberSlug,
   parseAuthChallengeOutput,
   parseExchangedTokenOutput,
+  stripShimsDirFromPath,
   syncIdentityShellHooks,
   syncIdentityShims,
   validateToolName,
+  type AuthAutoCompleterOptions,
   type SandboxCommandRunner,
 } from '../src/identity/index.js'
 import { handleIdentitySlashAuth } from '../src/identity/slash-auth.js'
+import { attemptMidTurnSteer } from '../src/inbound/turn-steer.js'
 import {
   TurnStateRegistry,
   buildExecutingTurnContext,
@@ -91,6 +95,7 @@ function createHarness(options?: {
   readonly commandRunner?: SandboxCommandRunner
   readonly executingTurns?: Map<string, ExecutingTurnContext>
   readonly externalToCanonical?: Map<string, string>
+  readonly autoComplete?: AuthAutoCompleterOptions
   readonly resolveLarkAppCredentials?: (botId?: string) => {
     readonly appId: string
     readonly appSecret: string
@@ -109,6 +114,7 @@ function createHarness(options?: {
     endpointFile,
     db,
     ...(options?.commandRunner ? { commandRunner: options.commandRunner } : {}),
+    ...(options?.autoComplete ? { autoComplete: options.autoComplete } : {}),
     ...(options?.resolveLarkAppCredentials
       ? { resolveLarkAppCredentials: options.resolveLarkAppCredentials }
       : {}),
@@ -335,8 +341,12 @@ describe('member identity sandbox — schema, validation & adapters', () => {
       })
       expect(gitRes.allowed).toBe(true)
       expect(gitRes.member?.unionId).toBe('on_sam_canonical')
-      expect(gitRes.envSet?.GIT_AUTHOR_NAME).toBe('Sam Dev')
-      expect(gitRes.envSet?.GIT_AUTHOR_EMAIL).toBe('sam@example.com')
+      expect(gitRes.envSet?.GIT_AUTHOR_NAME).toBeUndefined()
+      expect(gitRes.envSet?.GIT_AUTHOR_EMAIL).toBeUndefined()
+      expect(gitRes.envUnset).toContain('GIT_AUTHOR_NAME')
+      expect(gitRes.envUnset).toContain('GIT_AUTHOR_EMAIL')
+      expect(gitRes.envUnset).toContain('GIT_COMMITTER_NAME')
+      expect(gitRes.envUnset).toContain('GIT_COMMITTER_EMAIL')
       expect(gitRes.envSet?.GIT_CONFIG_NOSYSTEM).toBe('1')
       expect(gitRes.envSet?.GIT_SSH_COMMAND).toContain('IdentitiesOnly=yes')
       expect(gitRes.envSet?.GIT_SSH_COMMAND).toContain('IdentityAgent=none')
@@ -1372,6 +1382,471 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       expect(authedVerify.authorized).toBe(true)
       expect(authedVerify.status).toBe('authorized')
       expect(authedVerify.accountLabel).toBe('alex.dev')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('defers cross-sender mid-turn steer to the per-sender queue instead of tainting active member turns', async () => {
+    const { db, service } = createHarness()
+    try {
+      service.updateConfig({ enabled: true, splitBatchBySender: true })
+      service.ensureMember({ unionId: 'on_alice', displayName: 'Alice' })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_alice', toolName: 'lark-cli', accountLabel: 'Alice' })
+
+      const registry = new TurnStateRegistry({
+        store: {
+          recordEvent: vi.fn(),
+          upsertPendingTurn: vi.fn(),
+          deletePendingTurn: vi.fn(),
+        } as never,
+      })
+
+      const bot = makeTestBot()
+      const aliceMsg: InboundLarkMessage = {
+        botId: bot.id,
+        larkAppId: bot.larkAppId,
+        chatId: 'oc_team',
+        chatType: 'group',
+        messageId: 'om_alice_1',
+        msgType: 'text',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderType: 'user',
+        text: '请查文档',
+        rawContent: '{}',
+        mentions: [],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      }
+      const bobMsg: InboundLarkMessage = {
+        ...aliceMsg,
+        messageId: 'om_bob_1',
+        senderOpenId: 'ou_bob',
+        senderUnionId: 'on_bob',
+        text: '我也顺便问一句',
+      }
+      const aliceFollowupMsg: InboundLarkMessage = {
+        ...aliceMsg,
+        messageId: 'om_alice_2',
+        text: '补充一下要看近7天',
+      }
+
+      const aliceTurnCtx = buildExecutingTurnContext(
+        bot,
+        aliceMsg,
+        {
+          action: 'agent',
+          trigger: 'mention',
+          routeKey: 'cli_test_alpha:oc_team:om_alice_1',
+          replyMode: 'new-topic',
+          sessionMode: 'thread',
+          workingDir: '/Users/demo/project',
+          workspaceName: 'project',
+          agentPreset: 'codex',
+          turnReminders: [],
+          userText: aliceMsg.text,
+          promptText: aliceMsg.text,
+          useCard: false,
+          sendIntermediateMessages: false,
+          allowSilentEmptyReply: false,
+          autoCloseAfterCompletion: false,
+        },
+        '研发群',
+        'Alice',
+      )
+      registry.registerExecutingTurnContext('sess-steer-1', aliceTurnCtx)
+
+      const trySteerActiveTurn = vi.fn(async () => 'steered' as const)
+      const host = {
+        identity: service,
+        sessions: { getActor: vi.fn(() => ({ state: 'running' })) },
+        store: { recordEvent: vi.fn() },
+        isDisposed: () => false,
+      } as never
+      const hydrator = {
+        buildMidTurnSteerContent: vi.fn(async () => [{ type: 'text', text: 'steer payload' }]),
+        recordSentLarkMessage: vi.fn(),
+      } as never
+      const transport = {
+        addReaction: vi.fn(async () => undefined),
+        removeReaction: vi.fn(async () => undefined),
+      } as never
+      const baseDecision = {
+        action: 'agent' as const,
+        trigger: 'active-thread' as const,
+        routeKey: 'cli_test_alpha:oc_team:om_alice_1',
+        replyMode: 'new-topic' as const,
+        sessionMode: 'thread' as const,
+        workingDir: '/Users/demo/project',
+        workspaceName: 'project',
+        agentPreset: 'codex',
+        turnReminders: [],
+        userText: '补充',
+        promptText: '补充',
+        useCard: false,
+        sendIntermediateMessages: false,
+        allowSilentEmptyReply: false,
+        autoCloseAfterCompletion: false,
+        steerMode: 'auto' as const,
+      }
+
+      // 1. Different sender (Bob) is deferred (returns false) without invoking steer or tainting Alice's turn
+      const bobSteered = await attemptMidTurnSteer({
+        host,
+        registry,
+        hydrator,
+        bot,
+        transport,
+        msg: bobMsg,
+        decision: { ...baseDecision, steerMode: 'explicit' },
+        acquired: {
+          sessionId: 'sess-steer-1',
+          isNew: false,
+          agent: { status: 'running', session: { id: 'sess-steer-1' }, trySteerActiveTurn },
+        } as never,
+        selfItem: { traceId: 't-bob', msg: bobMsg, decision: baseDecision } as never,
+        activeTurn: { settled: false, reactionRemoved: false } as never,
+        isRecovery: false,
+      })
+      expect(bobSteered).toBe(false)
+      expect(trySteerActiveTurn).not.toHaveBeenCalled()
+      expect(registry.getExecutingTurnContext('sess-steer-1')?.batchSenderUnionIds).toEqual(['on_alice'])
+
+      // 2. Same sender (Alice) succeeds with mid-turn steer and remains a single untainted actor
+      const aliceSteered = await attemptMidTurnSteer({
+        host,
+        registry,
+        hydrator,
+        bot,
+        transport,
+        msg: aliceFollowupMsg,
+        decision: baseDecision,
+        acquired: {
+          sessionId: 'sess-steer-1',
+          isNew: false,
+          agent: { status: 'running', session: { id: 'sess-steer-1' }, trySteerActiveTurn },
+        } as never,
+        selfItem: { traceId: 't-alice-2', msg: aliceFollowupMsg, decision: baseDecision } as never,
+        activeTurn: { settled: false, reactionRemoved: false } as never,
+        isRecovery: false,
+      })
+      expect(aliceSteered).toBe(true)
+      expect(trySteerActiveTurn).toHaveBeenCalledTimes(1)
+      expect(registry.getExecutingTurnContext('sess-steer-1')?.batchSenderUnionIds).toEqual(['on_alice'])
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('auto-completes pending remote auth in background without manual /auth complete and notifies via DM', async () => {
+    let larkProbeCount = 0
+    let corpProbeCount = 0
+    const runner: SandboxCommandRunner = async (command, args) => {
+      if (command === 'lark-cli' && args[0] === 'config' && args[1] === 'init') {
+        return { exitCode: 0, stdout: 'ok', stderr: '' }
+      }
+      if (command === 'lark-cli' && args.includes('--no-wait')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_uri_complete: 'https://lark.example.com/auth?c=AUTO1',
+            user_code: 'AUTO-1',
+            device_code: 'dev-auto-1',
+            expires_in: 600,
+          }),
+          stderr: '',
+        }
+      }
+      if (command === 'lark-cli' && args.includes('--device-code')) {
+        larkProbeCount += 1
+        if (larkProbeCount < 2) {
+          return { exitCode: 1, stdout: '', stderr: 'authorization_pending' }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ authenticated: true, name: 'Alex Chen' }),
+          stderr: '',
+        }
+      }
+      if (command === 'corp-cli' && args.includes('--begin')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_url: 'https://corp.example.com/auth?c=AUTO2',
+            complete_token: 'tok-auto-2',
+            expires_in: 600,
+          }),
+          stderr: '',
+        }
+      }
+      if (command === 'corp-cli' && args.includes('--complete')) {
+        corpProbeCount += 1
+        if (corpProbeCount < 2) {
+          return { exitCode: 1, stdout: '', stderr: 'authorization_pending' }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ authenticated: true, username: 'alex.dev' }),
+          stderr: '',
+        }
+      }
+      if (command === 'corp-cli' && args.includes('get-repo-jwt')) {
+        return { exitCode: 0, stdout: 'jwt-auto-ok', stderr: '' }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+    }
+
+    const { db, service } = createHarness({
+      commandRunner: runner,
+      resolveLarkAppCredentials: () => ({ appId: 'cli_auto', appSecret: 'sec_auto', brand: 'feishu' }),
+      autoComplete: {
+        initialDelayMs: 15,
+        pollIntervalMs: 15,
+        maxDurationMs: 2_000,
+      },
+    })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        authBeginArgs: ['--json', 'auth', 'login', '--begin'],
+        authCompleteArgs: ['--json', 'auth', 'login', '--complete', '${TOKEN}'],
+      })
+      service.upsertTool({
+        name: 'repo-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        targetEnvKey: 'REPO_JWT',
+        exchangeSourceTool: 'corp-cli',
+        exchangeArgs: ['auth', 'get-repo-jwt'],
+      })
+
+      const dms: Array<{ openId: string; text: string }> = []
+      const groupReplies: string[] = []
+      await handleIdentitySlashAuth(service, {
+        bot: makeTestBot(),
+        isGroupChat: true,
+        senderOpenId: 'ou_alex',
+        senderUnionId: 'on_alex',
+        senderName: 'Alex Chen',
+        senderType: 'user',
+        args: 'all',
+        reply: async (t) => {
+          groupReplies.push(t)
+        },
+        sendDirectMessage: async (openId, text) => {
+          dms.push({ openId, text })
+        },
+      })
+
+      // 1st DM carries the auth links; background watcher is now active
+      expect(dms).toHaveLength(1)
+      expect(groupReplies[0]).toContain('无需回群手动回复')
+
+      // Wait for background auto-completer to finish both tools + linked repo-cli without any manual /auth complete
+      await vi.waitFor(
+        () => {
+          expect(dms).toHaveLength(2)
+        },
+        { timeout: 2_000 },
+      )
+
+      expect(dms[1]!.text).toContain('授权已自动生效')
+      expect(dms[1]!.text).toContain('lark-cli')
+      expect(dms[1]!.text).toContain('corp-cli')
+      expect(dms[1]!.text).toContain('repo-cli')
+      expect(service.activeAutoCompleteCount).toBe(0)
+
+      const memberView = service.getMemberView('on_alex')
+      const statusOf = (name: string) => memberView?.grants.find((g) => g.toolName === name)?.status
+      expect(statusOf('lark-cli')).toBe('authorized')
+      expect(statusOf('corp-cli')).toBe('authorized')
+      expect(statusOf('repo-cli')).toBe('authorized')
+
+      // Pending background probes must NOT spam identity_audit_events (only 1 auth_complete per completed tool)
+      const completeAudits = service
+        .listAuditEvents({ unionId: 'on_alex', limit: 50 })
+        .filter((e) => e.action === 'auth_complete')
+      expect(completeAudits).toHaveLength(2)
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('supports per-member gitdir/remote override rules and respects repo-local .git/config via real git', async () => {
+    const { db, service, executingTurns } = createHarness()
+    try {
+      service.updateConfig({ enabled: true })
+      service.ensureMember({
+        unionId: 'on_alice',
+        slug: 'alice',
+        displayName: 'Alice',
+        gitName: 'Alice Corp',
+        gitEmail: 'alice-work@example.com',
+      })
+      service.ensureMember({
+        unionId: 'on_bob',
+        slug: 'bob',
+        displayName: 'Bob',
+        gitName: 'Bob Corp',
+        gitEmail: 'bob-work@example.com',
+      })
+
+      // Create 4 real temporary git repositories to verify actual Git precedence
+      const hostGitEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: stripShimsDirFromPath(process.env.PATH, process.env.WORKMATE_IDENTITY_SHIMS_DIR ?? ''),
+      }
+      const baseDir = makeTempDir('wm-git-rules-')
+      const corpRepo = join(baseDir, 'corp-service')
+      const ossRepo = join(baseDir, 'workmate-oss')
+      const remoteRepo = join(baseDir, 'remote-github-repo')
+      const localOverrideRepo = join(baseDir, 'private-local-config')
+      for (const dir of [corpRepo, ossRepo, remoteRepo, localOverrideRepo]) {
+        mkdirSync(dir, { recursive: true })
+        const initRes = await spawnAsync('git', ['-C', dir, 'init', '-b', 'main'], hostGitEnv)
+        expect(initRes.status).toBe(0)
+      }
+      // Configure remote URL on remoteRepo
+      expect(
+        (
+          await spawnAsync(
+            'git',
+            ['-C', remoteRepo, 'remote', 'add', 'origin', 'https://github.com/demo/app.git'],
+            hostGitEnv,
+          )
+        ).status,
+      ).toBe(0)
+      // Configure repo-local user.name/email on localOverrideRepo
+      expect(
+        (
+          await spawnAsync(
+            'git',
+            ['-C', localOverrideRepo, 'config', '--local', 'user.name', 'Private Local'],
+            hostGitEnv,
+          )
+        ).status,
+      ).toBe(0)
+      expect(
+        (
+          await spawnAsync(
+            'git',
+            ['-C', localOverrideRepo, 'config', '--local', 'user.email', 'private.local@example.com'],
+            hostGitEnv,
+          )
+        ).status,
+      ).toBe(0)
+
+      // Add per-member Git rules via Feishu `/auth git set` for Alice (directory rule + remote rule)
+      const slashReplies: string[] = []
+      const runSlash = async (args: string) => {
+        slashReplies.length = 0
+        await handleIdentitySlashAuth(service, {
+          bot: makeTestBot(),
+          isGroupChat: false,
+          senderOpenId: 'ou_alice',
+          senderUnionId: 'on_alice',
+          senderName: 'Alice',
+          senderType: 'user',
+          args,
+          reply: async (t) => {
+            slashReplies.push(t)
+          },
+        })
+      }
+
+      await runSlash(`git set oss-dir ${ossRepo} AliceOSS alice.oss@example.com`)
+      expect(slashReplies[0]).toContain('oss-dir')
+      await runSlash('git set gh-remote https://github.com/** AliceGH alice.gh@example.com')
+      expect(slashReplies[0]).toContain('gh-remote')
+
+      // `/auth git list` lists rules without echoing raw email addresses into Feishu chat
+      await runSlash('git list')
+      expect(slashReplies[0]).toContain('Alice Corp')
+      expect(slashReplies[0]).toContain('oss-dir')
+      expect(slashReplies[0]).toContain('gh-remote')
+      expect(slashReplies[0]).not.toContain('alice-work@example.com')
+      expect(slashReplies[0]).not.toContain('alice.oss@example.com')
+
+      const makeGitEnv = async (sessionId: string, unionId: string, openId: string) => {
+        executingTurns.set(sessionId, {
+          botId: 'bot-alpha',
+          larkAppId: 'cli_test_alpha',
+          chatId: 'oc_team',
+          chatType: 'group',
+          trigger: 'mention',
+          senderOpenId: openId,
+          senderUnionId: unionId,
+          senderType: 'user',
+          routeKey: `r-${sessionId}`,
+          messageId: `m-${sessionId}`,
+          replyMode: 'new-topic',
+          replyInThread: true,
+        })
+        const resolved = await service.resolveForExecution({ toolName: 'git', sessionId })
+        expect(resolved.allowed).toBe(true)
+        const env: NodeJS.ProcessEnv = {
+          ...hostGitEnv,
+          // Inject stale host author env vars to prove `envUnset` strips them
+          GIT_AUTHOR_NAME: 'Host Owner',
+          GIT_AUTHOR_EMAIL: 'host@example.com',
+        }
+        for (const k of resolved.envUnset ?? []) delete env[k]
+        Object.assign(env, resolved.envSet ?? {})
+        return env
+      }
+
+      const aliceEnv = await makeGitEnv('sess-git-alice', 'on_alice', 'ou_alice')
+      const bobEnv = await makeGitEnv('sess-git-bob', 'on_bob', 'ou_bob')
+
+      // 1. Default corp repo -> Alice's default corp identity
+      const corpIdent = await spawnAsync('git', ['-C', corpRepo, 'var', 'GIT_AUTHOR_IDENT'], aliceEnv)
+      expect(corpIdent.status).toBe(0)
+      expect(corpIdent.stdout).toContain('Alice Corp <alice-work@example.com>')
+
+      // 2. Directory-matched ossRepo -> Alice gets AliceOSS, while Bob in the EXACT same repo gets Bob Corp (zero leakage!)
+      const ossAliceIdent = await spawnAsync('git', ['-C', ossRepo, 'var', 'GIT_AUTHOR_IDENT'], aliceEnv)
+      expect(ossAliceIdent.status).toBe(0)
+      expect(ossAliceIdent.stdout).toContain('AliceOSS <alice.oss@example.com>')
+
+      const ossBobIdent = await spawnAsync('git', ['-C', ossRepo, 'var', 'GIT_AUTHOR_IDENT'], bobEnv)
+      expect(ossBobIdent.status).toBe(0)
+      expect(ossBobIdent.stdout).toContain('Bob Corp <bob-work@example.com>')
+
+      // 3. Linked worktree under ossRepo/.worktrees/feat-1 ALSO matches Alice's `gitdir` rule!
+      writeFileSync(join(ossRepo, 'README.md'), 'hello\n')
+      expect((await spawnAsync('git', ['-C', ossRepo, 'add', '.'], aliceEnv)).status).toBe(0)
+      expect((await spawnAsync('git', ['-C', ossRepo, 'commit', '-m', 'init'], aliceEnv)).status).toBe(0)
+      const wtDir = join(ossRepo, '.worktrees', 'feat-1')
+      expect((await spawnAsync('git', ['-C', ossRepo, 'worktree', 'add', wtDir, '-b', 'feat-1'], aliceEnv)).status).toBe(0)
+      const wtIdent = await spawnAsync('git', ['-C', wtDir, 'var', 'GIT_AUTHOR_IDENT'], aliceEnv)
+      expect(wtIdent.status).toBe(0)
+      expect(wtIdent.stdout).toContain('AliceOSS <alice.oss@example.com>')
+
+      // 4. Remote-matched repo -> Alice gets AliceGH
+      const remoteIdent = await spawnAsync('git', ['-C', remoteRepo, 'var', 'GIT_AUTHOR_IDENT'], aliceEnv)
+      expect(remoteIdent.status).toBe(0)
+      expect(remoteIdent.stdout).toContain('AliceGH <alice.gh@example.com>')
+
+      // 5. Repo with local `.git/config` -> Git respects local config instead of forcing env overrides
+      const localIdent = await spawnAsync('git', ['-C', localOverrideRepo, 'var', 'GIT_AUTHOR_IDENT'], aliceEnv)
+      expect(localIdent.status).toBe(0)
+      expect(localIdent.stdout).toContain('Private Local <private.local@example.com>')
+
+      // 6. Removing rule via `/auth git rm` prunes rule file and restores default corp identity
+      await runSlash('git rm oss-dir')
+      expect(slashReplies[0]).toContain('已删除')
+      const afterRemoveEnv = await makeGitEnv('sess-git-alice-2', 'on_alice', 'ou_alice')
+      const afterRemoveIdent = await spawnAsync('git', ['-C', ossRepo, 'var', 'GIT_AUTHOR_IDENT'], afterRemoveEnv)
+      expect(afterRemoveIdent.status).toBe(0)
+      expect(afterRemoveIdent.stdout).toContain('Alice Corp <alice-work@example.com>')
     } finally {
       service.dispose()
       db.close()
