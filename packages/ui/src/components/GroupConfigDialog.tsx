@@ -28,6 +28,7 @@ import {
 import type {
   BotRecord,
   ChatMemberItem,
+  CollabTeamTemplate,
   GroupCollabCandidate,
   GroupConfig,
   GroupListenerRule,
@@ -93,10 +94,12 @@ export function GroupConfigDialog({
   runtimeConcurrency,
   models,
   listenerTemplates,
+  collabTemplates = [],
   triageDefaults,
   onClose,
   onSave,
   onProfilesChanged,
+  onOpenCreateTeam,
 }: {
   target: GroupView | null
   bots: readonly BotRecord[]
@@ -104,10 +107,12 @@ export function GroupConfigDialog({
   runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
   listenerTemplates: readonly ListenerTemplate[]
+  collabTemplates?: readonly CollabTeamTemplate[]
   triageDefaults?: TriageDefaultsPayload
   onClose: () => void
   onSave: (config: GroupConfig, options?: { syncLocalPeers?: boolean }) => Promise<void>
   onProfilesChanged?: () => Promise<void>
+  onOpenCreateTeam?: (chatId: string) => void
 }) {
   const [section, setSection] = useState<Section>('basic')
   const [draft, setDraft] = useState<GroupConfig | null>(null)
@@ -463,10 +468,19 @@ export function GroupConfigDialog({
           bot={bot}
           value={draft.collab}
           candidates={collabCandidates}
+          templates={collabTemplates}
           loadingCandidates={loadingCollabCandidates}
           syncLocalPeers={syncLocalPeers}
           onSyncLocalPeersChange={setSyncLocalPeers}
           onRefreshCandidates={() => setCollabReloadTick((v) => v + 1)}
+          onOpenCreateTeam={
+            onOpenCreateTeam
+              ? () => {
+                  onClose()
+                  onOpenCreateTeam(draft.chatId)
+                }
+              : undefined
+          }
           onChange={(collab) => patch({ collab })}
         />
       )}

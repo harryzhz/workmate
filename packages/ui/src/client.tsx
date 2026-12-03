@@ -14,6 +14,7 @@ import { applyWorkmateBrandClient } from '@workmate/brand/client'
 import { bridgeApi, configureBridgeTransport, type BridgeConnectionRpcLike } from './api.js'
 import { BotConfigDialog } from './components/BotConfigDialog.js'
 import { ConfirmDialog, type ConfirmRequest } from './components/ConfirmDialog.js'
+import { CreateTeamDialog } from './components/CreateTeamDialog.js'
 import { resolveEffectiveBotId } from './components/fields.js'
 import { GroupConfigDialog } from './components/GroupConfigDialog.js'
 import { LarkAuthDialog } from './components/LarkAuthDialog.js'
@@ -285,6 +286,8 @@ function WorkmateWorkbenchPage() {
   const data = useBridgeData({ scope: 'workbench', workbenchTab: tab })
   const [editingBot, setEditingBot] = useState<BotRecord | 'new' | null>(null)
   const [editingGroup, setEditingGroup] = useState<GroupView | null>(null)
+  const [teamDialogOpen, setTeamDialogOpen] = useState(false)
+  const [teamBindChatId, setTeamBindChatId] = useState<string | undefined>(undefined)
   const [authOpen, setAuthOpen] = useState(false)
   const [updateOpen, setUpdateOpen] = useState(false)
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null)
@@ -392,9 +395,20 @@ function WorkmateWorkbenchPage() {
               {opIdentity ? `已认证 · ${opIdentity.userName}` : '渠道认证'}
             </Button>
             {tab === 'bots' && (
-              <Button variant="primary" icon={<IconPlusOutlineRegular size={16} />} onClick={() => setEditingBot('new')}>
-                新增数字伙伴
-              </Button>
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setTeamBindChatId(undefined)
+                    setTeamDialogOpen(true)
+                  }}
+                >
+                  创建协作小队
+                </Button>
+                <Button variant="primary" icon={<IconPlusOutlineRegular size={16} />} onClick={() => setEditingBot('new')}>
+                  新增数字伙伴
+                </Button>
+              </>
             )}
             {tab === 'groups' && (
               <Button
@@ -573,9 +587,14 @@ function WorkmateWorkbenchPage() {
         runtimeConcurrency={data.runtimeConcurrency}
         models={data.models}
         listenerTemplates={data.listenerTemplates}
+        collabTemplates={data.collabTemplates}
         triageDefaults={data.triageDefaults}
         onClose={() => setEditingGroup(null)}
         onProfilesChanged={data.refreshRuntimes}
+        onOpenCreateTeam={(chatId) => {
+          setTeamBindChatId(chatId)
+          setTeamDialogOpen(true)
+        }}
         onSave={async (config, opts) => {
           const res = await bridgeApi.saveGroup(config, opts)
           const synced = res.syncedLocalBotIds?.length ?? 0
@@ -583,6 +602,29 @@ function WorkmateWorkbenchPage() {
             text: synced > 0 ? `已保存，并同步 ${synced} 个本机同群伙伴` : '已保存',
             ok: true,
           })
+          await data.refresh()
+        }}
+      />
+      <CreateTeamDialog
+        open={teamDialogOpen}
+        templates={data.collabTemplates}
+        bots={data.bots}
+        groups={data.groups}
+        runtimes={data.runtimes}
+        models={data.models}
+        auth={data.auth}
+        initialBindChatId={teamBindChatId}
+        onClose={() => {
+          setTeamDialogOpen(false)
+          setTeamBindChatId(undefined)
+        }}
+        onOpenAuth={() => {
+          void data.refreshAuth(true)
+          setAuthOpen(true)
+        }}
+        onProfilesChanged={data.refreshRuntimes}
+        onCreated={async (message) => {
+          setToast({ text: message, ok: true })
           await data.refresh()
         }}
       />

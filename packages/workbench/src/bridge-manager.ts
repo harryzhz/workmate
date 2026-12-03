@@ -60,6 +60,7 @@ import type { ObservabilityPayload, ObservabilityWindow } from './observability-
 import { CrossHostBackoffCoordinator } from './peer/backoff-coordinator.js'
 import { PeerCollabService } from './peer/collab-service.js'
 import { LocalPeerBus } from './peer/local-bus.js'
+import { CollabTeamBuilderService } from './peer/team-builder.js'
 import { PluginUpdateService } from './plugin-updater.js'
 import {
   PromptGeneratorService,
@@ -155,6 +156,7 @@ export class LarkBridgeManager {
   readonly triage: LlmTriageService
   readonly peerCollab: PeerCollabService
   readonly localPeerBus: LocalPeerBus
+  readonly collabTeams: CollabTeamBuilderService
   readonly backoffCoordinator = new CrossHostBackoffCoordinator()
   readonly inbound: InboundPipeline
   readonly facade: AgentToolFacade
@@ -316,6 +318,13 @@ export class LarkBridgeManager {
     })
     this.peerCollab.attachLocalBus(this.localPeerBus)
     this.peerCollab.attachBackoffCoordinator(this.backoffCoordinator)
+    this.collabTeams = new CollabTeamBuilderService({
+      store,
+      platform: this.platform,
+      connections: this.connections,
+      peerCollab: this.peerCollab,
+      syncGroupWorkspace: (botId, chatId) => this.syncGroupWorkspace(botId, chatId),
+    })
 
     this.inbound = new InboundPipeline({
       ctx,
@@ -798,6 +807,7 @@ export class LarkBridgeManager {
     // so in-flight reminders interrupted by the abort stay `running` for startup recovery
     // instead of racing into `archived/error` before `reminders.stop()` runs.
     this.reminders.prepareShutdown()
+    this.collabTeams.dispose()
     this.localPeerBus.dispose()
     this.backoffCoordinator.dispose()
     this.approvals.dispose()

@@ -297,5 +297,69 @@ body > [role='presentation']:has(> [role='dialog'][aria-modal='true'])
   font-size: 12.5px;
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.fb-inline-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--dsw-alias-accent-primary);
+  cursor: pointer;
+}
+.fb-inline-link:hover {
+  text-decoration: underline;
+}
+
+.fb-team-member-fields {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.8fr) minmax(0, 1.4fr);
+  gap: 8px;
+  width: 100%;
+}
+.fb-team-member-source {
+  display: flex;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+.fb-team-progress-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  margin-top: 6px;
+}
+.fb-team-progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-team-progress-row:last-child {
+  border-bottom: none;
+}
+.fb-team-progress-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.fb-team-progress-sub {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-team-progress-err {
+  color: var(--dsw-alias-status-danger);
 }
 `

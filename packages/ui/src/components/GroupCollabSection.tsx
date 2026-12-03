@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Button,
   IconRefreshOutlineRegular,
@@ -8,9 +8,11 @@ import {
 import type {
   BotRecord,
   CollabPeerEntry,
+  CollabTeamTemplate,
   GroupCollabCandidate,
   GroupCollabConfig,
 } from '../types.js'
+import { applyCollabTeamTemplateToDraft } from './collab-team-model.js'
 import { Avatar, GroupTitle, NumberField, SelectMenu, SettingRow } from './fields.js'
 
 export const DEFAULT_GROUP_COLLAB: GroupCollabConfig = {
@@ -158,25 +160,72 @@ export function GroupCollabSection({
   bot,
   value,
   candidates,
+  templates = [],
   loadingCandidates,
   syncLocalPeers,
   onSyncLocalPeersChange,
   onRefreshCandidates,
+  onOpenCreateTeam,
   onChange,
 }: {
   bot: BotRecord | undefined
   value: GroupCollabConfig | undefined
   candidates: readonly GroupCollabCandidate[]
+  templates?: readonly CollabTeamTemplate[]
   loadingCandidates: boolean
   syncLocalPeers: boolean
   onSyncLocalPeersChange: (next: boolean) => void
   onRefreshCandidates: () => void
+  onOpenCreateTeam?: () => void
   onChange: (next: GroupCollabConfig) => void
 }) {
   const collab = useMemo(() => normalizeGroupCollabConfig(value), [value])
+  const [selectedTemplateId, setSelectedTemplateId] = useState('')
+  const [templateNotice, setTemplateNotice] = useState('')
 
   const patchCollab = (p: Partial<GroupCollabConfig>) =>
     onChange({ ...collab, ...p })
+
+  const templateOptions = useMemo(
+    () => [
+      { value: '', label: '选择协作模板快速套用…' },
+      ...templates.map((t) => ({
+        value: t.id,
+        label: t.name,
+        desc: t.summary,
+      })),
+    ],
+    [templates],
+  )
+
+  const handleApplyTemplate = (templateId: string) => {
+    setSelectedTemplateId(templateId)
+    if (!templateId) {
+      setTemplateNotice('')
+      return
+    }
+    const tpl = templates.find((t) => t.id === templateId)
+    if (!tpl) return
+    const result = applyCollabTeamTemplateToDraft({
+      template: tpl,
+      currentConfig: collab,
+      ...(bot
+        ? {
+            selfBot: {
+              name: bot.name,
+              ...(bot.status?.botOpenId ? { openId: bot.status.botOpenId } : {}),
+            },
+          }
+        : {}),
+      candidates,
+    })
+    onChange(result.config)
+    setTemplateNotice(
+      result.matchedCount > 0
+        ? `已套用「${tpl.name}」：自动匹配 ${result.matchedCount}/${result.totalOtherRoles} 位伙伴分工，上限 ${tpl.defaultMaxHops} 轮${result.coordinatorName ? `，主控为 ${result.coordinatorName}` : ''}。`
+        : `已套用「${tpl.name}」协作上限（${tpl.defaultMaxHops} 轮）；本群暂未发现可匹配的其他伙伴。`,
+    )
+  }
 
   const findSelectedPeer = (cand: GroupCollabCandidate) =>
     collab.peers.find((p) => matchesCollabPeerCandidate(p, cand))
@@ -279,6 +328,19 @@ export function GroupCollabSection({
 
       {collab.enabled && (
         <>
+          {templates.length > 0 && (
+            <SettingRow
+              title="协作模板"
+              desc={templateNotice || '选择内置协作编队模板，一键填充伙伴分工、默认主控与连续协作上限'}
+            >
+              <SelectMenu
+                value={selectedTemplateId}
+                options={templateOptions}
+                onChange={handleApplyTemplate}
+              />
+            </SettingRow>
+          )}
+
           <SettingRow
             title="协作伙伴白名单"
             desc={
@@ -355,7 +417,16 @@ export function GroupCollabSection({
               ) : (
                 !loadingCandidates && (
                   <div className="fb-collab-empty">
-                    将其他数字伙伴拉入本群后，点击右上角「刷新」即可勾选加入白名单。
+                    <span>将其他数字伙伴拉入本群后，点击右上角「刷新」即可勾选加入白名单。</span>
+                    {onOpenCreateTeam && (
+                      <button
+                        type="button"
+                        className="fb-inline-link"
+                        onClick={onOpenCreateTeam}
+                      >
+                        一键创建协作小队
+                      </button>
+                    )}
                   </div>
                 )
               )}

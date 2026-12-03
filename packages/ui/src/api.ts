@@ -11,6 +11,9 @@ import type {
   CatalogModelItem,
   ChatMemberItem,
   CockpitPayload,
+  CollabTeamJobView,
+  CollabTeamTemplate,
+  CreateCollabTeamInput,
   DirectoryBrowseResult,
   DreamRunState,
   DreamSession,
@@ -548,4 +551,11 @@ export const bridgeApi = {
         `/plugins/update-status${operationId ? `?operationId=${seg(operationId)}` : ''}`,
       )
     ).operation,
+
+  collabTemplates: async () =>
+    (await request<{ templates: CollabTeamTemplate[] }>('/collab-templates')).templates,
+  createCollabTeam: async (input: CreateCollabTeamInput) =>
+    (await post<{ job: CollabTeamJobView }>('/collab-teams/create', input)).job,
+  collabTeamJob: async (jobId: string) =>
+    (await request<{ job: CollabTeamJobView }>(`/collab-teams/jobs/${seg(jobId)}`)).job,
 }
