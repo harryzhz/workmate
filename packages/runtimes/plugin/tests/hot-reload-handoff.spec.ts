@@ -693,4 +693,197 @@ describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience'
     await nextOpened.release()
     await upgradedPool.disposeAll()
   })
+
+  it('retires v2 pre-shim ACP pools on v3 upgrade including exposed profile presets and retires stale-env entries on rebindConfig', async () => {
+    const scopeKey = '/tmp/workmate-v2-to-v3-profile-upgrade'
+    const host = createRealCordisHost()
+    const agySpec = resolveRuntimeSpecs([
+      {
+        id: 'agy',
+        profiles: [
+          {
+            id: 'proxy',
+            name: 'Proxy',
+            exposeAsPreset: true,
+          },
+        ],
+      },
+    ]).find((s) => s.id === 'agy')!
+
+    let finishTurn1!: () => void
+    let turn1Started!: () => void
+    const turn1StartedPromise = new Promise<void>((resolve) => {
+      turn1Started = resolve
+    })
+    let v2ClientClosed = false
+
+    const v2Pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: scopeKey,
+      idleEvictMs: 15 * 60_000,
+      probeCatalogFn: async () => ({
+        models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      }),
+      clientFactory: () => {
+        const base = createFakePooledClient(async () => {
+          turn1Started()
+          await new Promise<void>((resolve) => {
+            finishTurn1 = resolve
+          })
+          return { text: 'v2-profile-turn-done', stopReason: 'end_turn' }
+        })
+        return {
+          get isConnected() {
+            return base.client.isConnected
+          },
+          get activeSessionCount() {
+            return base.client.activeSessionCount
+          },
+          get inFlightTurnCount() {
+            return base.client.inFlightTurnCount
+          },
+          get cachedCatalog() {
+            return base.client.cachedCatalog
+          },
+          openSession: (opts) => base.client.openSession(opts),
+          close: async () => {
+            v2ClientClosed = true
+            await base.client.close()
+          },
+        }
+      },
+    })
+    // Simulate a v0.1.56–v0.1.61 protocolVersion=2 pool spawned before v3 identity-shims env enforcement.
+    ;(v2Pool as { protocolVersion: number }).protocolVersion = 2
+
+    const { RuntimeProfileStore } = await import('../src/runtime/profile-store.js')
+    const storeV2 = new RuntimeProfileStore({
+      dataDir: '/tmp/workmate-v2-to-v3-profile-store',
+      specs: [agySpec],
+      enableDiscovery: false,
+    })
+    const registryV2 = new ExternalRuntimeRegistry()
+    registryV2.register(createAcpRuntime(agySpec, { pool: v2Pool }))
+    registryV2.attachProfileStore(storeV2)
+
+    const routerV2 = createExternalAgentRouter(host.rootCtx, {
+      registry: registryV2,
+      captured: host.captured,
+      idleEvictMs: 0,
+      handoffScopeKey: scopeKey,
+    })
+
+    const sid = brandString<SessionId>('session-v2-profile-upgrade')
+    const handleV2 = await routerV2.createAgent(host.rootCtx, {
+      sessionId: sid,
+      meta: { cwd: '/tmp', agentPreset: 'agy:proxy' },
+      agentOptions: { provider: 'agy-cli:proxy', model: 'gemini-4-neon' },
+    })
+
+    handleV2.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn-1' }] }))
+    await turn1StartedPromise
+    expect(v2ClientClosed).toBe(false)
+
+    // Hot-reload unload v2 (stashes v2 pool & active agent on exposed profile preset `agy:proxy`)
+    await routerV2.dispose({ preserveRunning: true, handoffScopeKey: scopeKey })
+    await registryV2.dispose({ preserveForHotReload: true, handoffScopeKey: scopeKey })
+
+    // Mount v3 -> derived preset `agy:proxy` must inherit `upgradedPoolAcrossHotReload: true`
+    const storeV3 = new RuntimeProfileStore({
+      dataDir: '/tmp/workmate-v2-to-v3-profile-store',
+      specs: [agySpec],
+      enableDiscovery: false,
+    })
+    const registryV3 = new ExternalRuntimeRegistry()
+    const runtimeV3 = createAcpRuntime(agySpec, { handoffScopeKey: scopeKey })
+    expect(runtimeV3.upgradedPoolAcrossHotReload).toBe(true)
+    registryV3.register(runtimeV3)
+    registryV3.attachProfileStore(storeV3)
+    expect(registryV3.resolve('agy:proxy')?.upgradedPoolAcrossHotReload).toBe(true)
+
+    const routerV3 = createExternalAgentRouter(host.rootCtx, {
+      registry: registryV3,
+      captured: host.captured,
+      idleEvictMs: 0,
+      handoffScopeKey: scopeKey,
+    })
+
+    // Surviving turn keeps running uninterrupted, then recycles automatically on idle
+    expect(v2ClientClosed).toBe(false)
+    finishTurn1()
+    await handleV2.agent.whenIdle()
+
+    const deadline = Date.now() + 3_000
+    while ((host.liveAgents.has(sid) || !v2ClientClosed) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    expect(host.liveAgents.has(sid)).toBe(false)
+    expect(v2ClientClosed).toBe(true)
+    expect(v2Pool.isDisposed).toBe(true)
+
+    await routerV3.dispose()
+    await registryV3.dispose()
+
+    // Also verify compatible v3 rebindConfig retires entries whose runtime env fingerprint drifted
+    let envVersion = 1
+    const closedClients: number[] = []
+    let clientSeq = 0
+    const v3Pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/workmate-v3-rebind-env-drift',
+      idleEvictMs: 15 * 60_000,
+      clientFactory: () => {
+        const idx = ++clientSeq
+        const base = createFakePooledClient(async () => ({ text: 'ok', stopReason: 'end_turn' }))
+        return {
+          get isConnected() {
+            return base.client.isConnected
+          },
+          get activeSessionCount() {
+            return base.client.activeSessionCount
+          },
+          get inFlightTurnCount() {
+            return base.client.inFlightTurnCount
+          },
+          get cachedCatalog() {
+            return base.client.cachedCatalog
+          },
+          openSession: (opts) => base.client.openSession(opts),
+          close: async () => {
+            closedClients.push(idx)
+            await base.client.close()
+          },
+        }
+      },
+      launchPlanResolver: () => ({
+        command: 'agy',
+        args: ['acp', '--stdio'],
+        env: {
+          PATH: envVersion === 1 ? '/old/shims:/old/bin' : '/new/shims:/new/bin',
+          WORKMATE_IDENTITY_SHIMS_DIR: envVersion === 1 ? '/old/shims' : '/new/shims',
+          WORKMATE_BIN_DIR: envVersion === 1 ? '/old/bin' : '/new/bin',
+          ZDOTDIR: envVersion === 1 ? '/old/zsh' : '/new/zsh',
+        },
+      }),
+    })
+
+    const opened1 = await v3Pool.openSession(undefined, { cwd: '/tmp' })
+    await opened1.release()
+    expect(closedClients).toEqual([])
+
+    // Same fingerprint -> rebindConfig keeps warm entry alive
+    v3Pool.rebindConfig({ spec: agySpec })
+    expect(closedClients).toEqual([])
+
+    // Drifted fingerprint -> rebindConfig retires the idle stale entry immediately
+    envVersion = 2
+    v3Pool.rebindConfig({ spec: agySpec })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(closedClients).toEqual([1])
+
+    const opened2 = await v3Pool.openSession(undefined, { cwd: '/tmp' })
+    expect(clientSeq).toBe(2)
+    await opened2.release()
+    await v3Pool.disposeAll()
+  })
 })

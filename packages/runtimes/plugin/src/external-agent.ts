@@ -20,6 +20,7 @@ import {
 } from '@deepseek-ai/dsh-session'
 import type { CatalogModelEntry } from './catalog-adapter.js'
 import { ExternalAgentInbox, type CompatibleInboxProjectionState } from './inbox.js'
+import { RUNTIME_ENV_GENERATION } from './runtime/config.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import {
   readPersistedExternalId,
@@ -63,6 +64,7 @@ export class ExternalAgent implements Agent {
   readonly options: AgentOptions
   readonly session: Session
   readonly isExternalAgent = true
+  readonly envGeneration = RUNTIME_ENV_GENERATION
   readonly scope: Scope
   readonly ctx: Context
   readonly model: AgentModel

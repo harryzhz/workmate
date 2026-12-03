@@ -359,6 +359,8 @@ export {
 } from './runtime/registry.js'
 export {
   BUILTIN_RUNTIMES,
+  RUNTIME_ENV_GENERATION,
+  computeRuntimeEnvFingerprint,
   resolveRuntimeCommand,
   resolveRuntimeSkillDirs,
   resolveRuntimeSpecs,

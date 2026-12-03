@@ -23,7 +23,7 @@ import {
   type AcpStartOptions,
 } from '@workmate/runtime-acp'
 import type { ExternalRuntimeProfile } from '../types.js'
-import type { ExternalRuntimeSpec } from './config.js'
+import { computeRuntimeEnvFingerprint, type ExternalRuntimeSpec } from './config.js'
 import { resolveRuntimeLaunchPlan, type ResolvedRuntimeLaunchPlan } from './profile-resolver.js'
 
 const DEFAULT_POOL_IDLE_EVICT_MS = 15 * 60_000
@@ -34,11 +34,13 @@ const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 /**
  * Capability generation of `AcpRuntimePool` / `AcpSessionHandle` handed off across
- * lossless hot-reloads. Bump whenever `AcpRuntimeClient` or `AcpSessionHandle` gains
- * new required methods (e.g. v2 added `steerTurn()` + mutable factory rebind +
- * `retireAllEntries()`) so older pools drain gracefully instead of pinning stale code.
+ * lossless hot-reloads. Bump whenever `AcpRuntimeClient`, `AcpSessionHandle`, or
+ * critical child launch environment invariants change (v2 added `steerTurn()` +
+ * mutable factory rebind + `retireAllEntries()`; v3 enforces identity-shims PATH,
+ * shell PATH hooks, mutable launch-plan rebind, and stale-env entry retirement) so
+ * older pools drain gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 2
+export const ACP_POOL_PROTOCOL_VERSION = 3
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain
@@ -275,6 +277,7 @@ export interface AcpRuntimePoolOptions {
   readonly logger?: (message: string) => void
   readonly clientFactory?: (options: AcpRuntimeOptions) => AcpPoolClientLike
   readonly probeCatalogFn?: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
+  readonly launchPlanResolver?: typeof resolveRuntimeLaunchPlan
   /**
    * Optional older-generation pool reclaimed across a hot-reload protocol upgrade.
    * Drained gracefully (without interrupting active turns) before spawning replacement
@@ -292,6 +295,8 @@ interface AgyIsolationTarget {
 
 interface PoolEntry {
   readonly key: string
+  readonly profile?: ExternalRuntimeProfile
+  readonly envFingerprint: string
   client: AcpPoolClientLike
   readonly agyIsolation?: AgyIsolationTarget
   idleTimer?: ReturnType<typeof setTimeout>
@@ -316,8 +321,10 @@ export class AcpRuntimePool {
   private logger: (message: string) => void
   private readonly usesDefaultClientFactory: boolean
   private readonly usesDefaultProbeCatalogFn: boolean
+  private readonly usesDefaultLaunchPlanResolver: boolean
   private clientFactory: (options: AcpRuntimeOptions) => AcpPoolClientLike
   private probeCatalogFn: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
+  private launchPlanResolver: typeof resolveRuntimeLaunchPlan
   private readonly entries = new Map<string, PoolEntry>()
   private readonly retiring = new Map<string, Promise<void>>()
   private predecessorPool?: AcpRuntimePool
@@ -333,8 +340,10 @@ export class AcpRuntimePool {
     this.logger = options.logger ?? (() => {})
     this.usesDefaultClientFactory = !options.clientFactory
     this.usesDefaultProbeCatalogFn = !options.probeCatalogFn
+    this.usesDefaultLaunchPlanResolver = !options.launchPlanResolver
     this.clientFactory = options.clientFactory ?? ((opts) => new AcpRuntimeClient(opts))
     this.probeCatalogFn = options.probeCatalogFn ?? ((opts) => AcpRuntimeClient.probeCatalog(opts))
+    this.launchPlanResolver = options.launchPlanResolver ?? resolveRuntimeLaunchPlan
     if (options.predecessorPool && !options.predecessorPool.isDisposed) {
       this.predecessorPool = options.predecessorPool
       this.predecessorDrain = this.drainPredecessorPool(
@@ -361,9 +370,10 @@ export class AcpRuntimePool {
   }
 
   /**
-   * Rebinds spec/logger/idle timeout (and default client factories) after a compatible
-   * pool is reclaimed across a `workmate-runtimes` hot-reload swap without interrupting
-   * live child processes.
+   * Rebinds spec/logger/idle timeout (and default client/launch factories) after a
+   * compatible pool is reclaimed across a `workmate-runtimes` hot-reload swap without
+   * interrupting live child processes. Any existing entry whose WorkMate runtime env
+   * fingerprint drifted (e.g. new shims PATH or shell hook) is gracefully retired on idle.
    */
   rebindConfig(options: {
     readonly spec: ExternalRuntimeSpec
@@ -371,6 +381,7 @@ export class AcpRuntimePool {
     readonly logger?: (message: string) => void
     readonly clientFactory?: (options: AcpRuntimeOptions) => AcpPoolClientLike
     readonly probeCatalogFn?: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
+    readonly launchPlanResolver?: typeof resolveRuntimeLaunchPlan
   }): void {
     this.spec = options.spec
     if (options.idleEvictMs !== undefined) {
@@ -385,6 +396,36 @@ export class AcpRuntimePool {
     if (options.probeCatalogFn && this.usesDefaultProbeCatalogFn) {
       this.probeCatalogFn = options.probeCatalogFn
     }
+    if (options.launchPlanResolver && this.usesDefaultLaunchPlanResolver) {
+      this.launchPlanResolver = options.launchPlanResolver
+    }
+    this.retireStaleEnvEntries()
+  }
+
+  /**
+   * Retire live pool entries whose launch environment fingerprint no longer matches
+   * the current runtime env contract (idle entries close immediately; busy entries
+   * drain gracefully once their last active session releases).
+   */
+  retireStaleEnvEntries(): number {
+    let retiredCount = 0
+    for (const entry of [...this.entries.values()]) {
+      if (entry.retired || entry.closing) continue
+      const currentPlan = this.launchPlanResolver(this.spec, entry.profile, {
+        DSH_IN_AGENT_SESSION: '1',
+      })
+      const expectedFingerprint = computeRuntimeEnvFingerprint(currentPlan.env)
+      if (entry.envFingerprint === expectedFingerprint) continue
+      entry.retired = true
+      retiredCount += 1
+      this.clearIdleTimer(entry)
+      if (entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0) {
+        void this.closeEntry(entry)
+      } else {
+        this.ensureDrainPromise(entry)
+      }
+    }
+    return retiredCount
   }
 
   /**
@@ -624,6 +665,8 @@ export class AcpRuntimePool {
     const client = this.clientFactory(runtimeOptions)
     const entry: PoolEntry = {
       key,
+      ...(profile ? { profile } : {}),
+      envFingerprint: computeRuntimeEnvFingerprint(runtimeOptions.env ?? {}),
       client,
       ...(agyIsolation ? { agyIsolation } : {}),
       retired: false,
@@ -645,7 +688,7 @@ export class AcpRuntimePool {
     readonly agyIsolation?: AgyIsolationTarget
   } {
     const extraEnv: Record<string, string> = opts.isProbe ? {} : { DSH_IN_AGENT_SESSION: '1' }
-    const plan: ResolvedRuntimeLaunchPlan = resolveRuntimeLaunchPlan(this.spec, profile, extraEnv)
+    const plan: ResolvedRuntimeLaunchPlan = this.launchPlanResolver(this.spec, profile, extraEnv)
     // Never leak a host/parent DSH_SESSION_ID or ANTIGRAVITY_CONVERSATION_ID into a shared
     // multiplexed pool process; each session's own tools receive ANTIGRAVITY_CONVERSATION_ID
     // per conversation from the ACP server and resolve back via externalRuntimes.

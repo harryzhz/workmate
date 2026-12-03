@@ -377,6 +377,7 @@ export function createAcpRuntime(
       ...(options.onWarn ? { logger: options.onWarn } : {}),
       clientFactory: (opts) => new AcpRuntimeClient(opts),
       probeCatalogFn: (opts) => AcpRuntimeClient.probeCatalog(opts),
+      launchPlanResolver: resolveRuntimeLaunchPlan,
     })
   } else if (legacyPredecessorPool) {
     options.onWarn?.(

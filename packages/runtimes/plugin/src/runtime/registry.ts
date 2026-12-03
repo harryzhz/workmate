@@ -489,6 +489,7 @@ export class ExternalRuntimeRegistry {
       parentRuntimeId: base.id,
       profileId: profile.id,
       boundProfile: profile,
+      ...(base.upgradedPoolAcrossHotReload ? { upgradedPoolAcrossHotReload: true } : {}),
       ...(base.resolveProfileDefaults
         ? { resolveProfileDefaults: (p) => base.resolveProfileDefaults!(p) }
         : {}),
