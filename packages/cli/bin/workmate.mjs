@@ -35,6 +35,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { migrateFromDshHome, runDbCliCommand } from '@workmate/workbench/db-cli'
 import { runWorkmateCutover } from './cutover.mjs'
+import { runIdentityShim } from './identity-shim.mjs'
 import { runWorkmateHelperCli } from './workmate-helper.mjs'
 
 const WORKMATE_PACKAGE_NAME = '@harryzhz/workmate'
@@ -58,6 +59,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
   workmate bot <list|get|auto-create|import|create|update|enable|disable|toggle|reconnect|sync-profile|sync-chats|dream|delete>
   workmate group <list|get|sync|update|reset|collab>
   workmate auth <status|open-platform|user|job>
+  workmate identity <status|enable|disable|config|me|tool|member|auth|audit>
   workmate runtime <list|models|concurrency|profile>
   workmate session <list|preview|unbind|sweep|dream|triage>
   workmate template <list|reset>
@@ -974,6 +976,12 @@ async function runCutover(args) {
 async function main() {
   const argv = process.argv.slice(2)
   const cmd = argv[0]
+
+  if (cmd === '_identity-shim') {
+    const code = await runIdentityShim(argv[1], argv.slice(2))
+    process.exitCode = code
+    return
+  }
 
   if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
     console.log(TOP_HELP)

@@ -429,6 +429,7 @@ export class InboundPipeline {
           ? { stopTargetPeer: (req) => this.host.peerCollab!.stopSinglePeer!(req) }
           : {}),
         sessionWebUrl: (sid) => this.host.sessionWebUrl(sid),
+        ...(this.host.identity ? { identity: this.host.identity } : {}),
         ...(this.host.issueConsoleLoginLink
           ? { issueConsoleLoginLink: (req) => this.host.issueConsoleLoginLink!(req) }
           : {}),
@@ -446,6 +447,7 @@ export class InboundPipeline {
         ...(msg.rootId ? { rootId: msg.rootId } : {}),
         ...(msg.parentId ? { parentId: msg.parentId } : {}),
         ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+        ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
         senderType: msg.senderType,
         command: decision.command,
         routeKey: decision.routeKey,
@@ -1124,9 +1126,21 @@ export class InboundPipeline {
 
         const allowCoalesce =
           routerConfig.coalesceQueuedMessages && boundDecision.sessionMode !== 'per_message'
+        const identityConfig = this.host.identity?.getConfig()
+        const coalesceGroupKey =
+          allowCoalesce && identityConfig?.enabled && identityConfig.splitBatchBySender
+            ? msg.senderUnionId?.trim() ||
+              this.host.identity?.resolveCanonicalMemberId({
+                botId: bot.id,
+                ...(msg.senderOpenId ? { openId: msg.senderOpenId } : {}),
+              }).unionId ||
+              msg.senderOpenId?.trim() ||
+              `type:${msg.senderType}`
+            : undefined
         const sessionSlotWaitStartMs = Date.now()
         const slot = await this.host.sessions.acquireCoalescedTurnSlot(trackedSessionId, selfItem, {
           coalesce: allowCoalesce,
+          ...(coalesceGroupKey !== undefined ? { coalesceGroupKey } : {}),
           signal: this.host.shutdownSignal,
           itemSignal: msgCancelController.signal,
           isAborted: () =>

@@ -11,6 +11,7 @@ const SLASH_COMMANDS = new Set([
   'status',
   'model',
   'agent',
+  'auth',
   'console',
   'cot',
   'help',

@@ -449,11 +449,13 @@ export function buildRuntimeEnv(
     process.env.WORKMATE_HOME?.trim() ||
     process.env.DSH_HOME?.trim() ||
     join(homedir(), '.workmate')
+  const workmateIdentityShimsDir = join(workmateHome, 'workmate', 'identity-shims')
   const workmateBinDir = join(workmateHome, 'workmate', 'bin')
   const userLocalBinDir = join(homedir(), '.local', 'bin')
   const traeBinDir = join(homedir(), '.trae', 'bin')
   const currentPath = process.env.PATH ?? ''
   const pathParts = [
+    workmateIdentityShimsDir,
     workmateBinDir,
     userLocalBinDir,
     traeBinDir,
