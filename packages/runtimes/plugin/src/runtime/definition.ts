@@ -6,6 +6,7 @@ import type {
   ExternalRuntimeDriver,
   ExternalRuntimeProfile,
   ExternalRuntimeProfileCapabilities,
+  ExternalUsageLedgerSnapshot,
 } from '../types.js'
 
 import type {
@@ -65,6 +66,14 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
   ): readonly string[]
   probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]>
   createDriver(host: ExternalRuntimeHost): ExternalRuntimeDriver
+  /**
+   * Optional authoritative local usage ledger reader (e.g. Agy SQLite steps + subagents,
+   * Codex rollout JSONL) used to backfill usage gaps without hard-coding engines upstream.
+   */
+  readExternalUsageLedger?(
+    externalId: string,
+    options?: { readonly sinceMs?: number; readonly untilMs?: number },
+  ): ExternalUsageLedgerSnapshot | undefined
   invalidateProfile?(profileId?: string): Promise<void>
   /** Park stateful pooled processes for in-place handoff across `workmate-runtimes` hot-reload. */
   disposeForHotReload?(handoffScopeKey: string): void

@@ -4,23 +4,21 @@ import { basename, dirname, join } from 'node:path'
 import { monitorEventLoopDelay, type IntervalHistogram } from 'node:perf_hooks'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import { brandString } from '@deepseek-ai/dsh-brand'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   resolveEffectiveAgentRuntime,
   type LarkBotStatus,
   type TransportDiagnosticsSnapshot,
 } from '@workmate/channel-lark'
 import { assessWalBloat } from './diagnostics.js'
+import { ObservabilityBackfillRunner } from './observability-backfill.js'
 import {
   extractMessageSource,
   extractModelSelectionFromEvent,
   extractOriginFromSessionEvent,
   extractSenderFromUserMessageEvent,
   formatClockLabel,
-  inferErrorCodeFromSummary,
   normalizeTokenUsage,
   readHeaderAgentPreset,
   SessionStepReplayCollector,
@@ -34,8 +32,8 @@ import type {
   ObservabilityWindow,
   ProcessVitalPoint,
   StorageCategoryEntry,
-  TelemetryUsageEventInput,
 } from './observability-types.js'
+import type { ExternalUsageLedgerSnapshot } from './runtime-catalog.js'
 import type { SplitBrainAlert } from './split-brain-detector.js'
 import {
   calcDeltaPct,
@@ -54,10 +52,6 @@ const STORAGE_MAX_ENTRIES_PER_ROOT = 12_000
 const VITALS_SAMPLE_INTERVAL_MS = 60_000
 const VITALS_MAX_POINTS = 60
 const MAX_MODEL_CACHE_SESSIONS = 1000
-const MAX_BACKFILL_SESSIONS = 400
-const MAX_EVENTS_PER_BACKFILL_SESSION = 10_000
-const READ_EVENTS_PAGE_SIZE = 300
-const BACKFILL_YIELD_BATCH = 10
 
 type SessionAttribution = SessionStepAttribution
 
@@ -99,6 +93,11 @@ export interface ObservabilityServiceHost {
   readonly getConcurrencyStats: () => { readonly activeActors: number; readonly queuedTurns: number }
   readonly getDiagnosticAlerts: () => readonly LarkDiagnosticAlert[]
   readonly getConfiguredScheduleCount: () => number
+  readonly readExternalUsageLedger?: (
+    runtimeId: string,
+    externalId: string,
+    options?: { readonly sinceMs?: number; readonly untilMs?: number },
+  ) => ExternalUsageLedgerSnapshot | undefined
 }
 
 async function measureDirectoryAsync(
@@ -187,20 +186,29 @@ export class ObservabilityService {
 
   private storageCache: StorageScanSnapshot | null = null
   private storageScanInFlight: Promise<StorageScanSnapshot> | null = null
-
-  private backfillRunning = false
-  private backfillCompleted = false
-  private backfillScanned = 0
-  private backfillTotal = 0
-  private backfillLastCompletedAtMs?: number
-  private backfillPromise: Promise<void> | null = null
+  private readonly backfillRunner: ObservabilityBackfillRunner
 
   private readonly apiRouteTimings = new Map<
     string,
     { count: number; totalMs: number; maxMs: number; lastAtMs: number; ring: number[]; cursor: number }
   >()
 
-  constructor(private readonly host: ObservabilityServiceHost) {}
+  constructor(private readonly host: ObservabilityServiceHost) {
+    this.backfillRunner = new ObservabilityBackfillRunner({
+      ctx: host.ctx,
+      store: host.store,
+      isDisposed: () => this.disposed,
+      resolveSessionAttribution: (sessionId) => this.resolveSessionAttribution(sessionId),
+      persistExtractedSenderProfile: (botId, sender, ts) =>
+        this.persistExtractedSenderProfile(botId, sender, ts),
+      hydrateSenderProfilesForChats: (chats, opts) =>
+        this.hydrateSenderProfilesForChats(chats, opts),
+      getLifecycleStatus: () => host.getLifecycleStatus(),
+      ...(host.readExternalUsageLedger
+        ? { readExternalUsageLedger: host.readExternalUsageLedger }
+        : {}),
+    })
+  }
 
   recordApiTiming(route: string, durationMs: number): void {
     const key = route.trim()
@@ -396,11 +404,7 @@ export class ObservabilityService {
 
   /** Triggers an idempotent asynchronous backfill of historical audit & session token usage. */
   triggerBackfill(): Promise<void> {
-    if (this.backfillPromise) return this.backfillPromise
-    this.backfillPromise = this.runBackfillInternal().finally(() => {
-      this.backfillPromise = null
-    })
-    return this.backfillPromise
+    return this.backfillRunner.trigger()
   }
 
   async getPayload(options: {
@@ -417,7 +421,7 @@ export class ObservabilityService {
     const senderId = options.senderId?.trim() || ''
 
     // Ensure fast SQLite-only historical backfill (audit_events + triage_sessions) has run at least once.
-    this.backfillSqliteTablesOnce()
+    this.backfillRunner.backfillSqliteTablesOnce()
 
     let agg = this.host.store.queryObservabilityAggregate({
       ...(options.window ? { window: options.window } : {}),
@@ -649,15 +653,7 @@ export class ObservabilityService {
         chats: agg.chatFilterOptions,
         senders: agg.senderFilterOptions,
       },
-      backfill: {
-        running: this.backfillRunning,
-        completed: this.backfillCompleted,
-        scannedSessions: this.backfillScanned,
-        totalSessions: this.backfillTotal,
-        ...(this.backfillLastCompletedAtMs
-          ? { lastCompletedAtMs: this.backfillLastCompletedAtMs }
-          : {}),
-      },
+      backfill: this.backfillRunner.getProgress(),
       product: {
         tokens: {
           total: cur.totalTokens,
@@ -1266,628 +1262,6 @@ export class ObservabilityService {
       const oldest = this.sessionAttrCache.keys().next().value
       if (!oldest) break
       this.sessionAttrCache.delete(oldest)
-    }
-  }
-
-  // ── Historical Backfill (SQLite Audit/Triage + DSH SessionPersistence) ───
-
-  private backfillSqliteTablesOnce(): void {
-    const doneFlag = this.host.store.db.getMeta('observability_sqlite_backfill_v1')
-    if (doneFlag === '1') return
-
-    const installedAtMs = this.host.store.getObservabilityInstalledAtMs()
-    const batch: TelemetryUsageEventInput[] = []
-    const triggerBySession = new Map<string, string>()
-    for (const ms of this.host.store.listAllManagedSessions()) {
-      if (ms.trigger) triggerBySession.set(ms.sessionId, ms.trigger)
-    }
-    for (const b of this.host.store.listBindings()) {
-      if (b.trigger && !triggerBySession.has(b.sessionId)) {
-        triggerBySession.set(b.sessionId, b.trigger)
-      }
-    }
-
-    // 1. Historical audit_events strictly before v7 live recording started (zero double-counting).
-    const audits = this.host.store.listEvents(2000)
-    for (const ev of audits) {
-      if (ev.timestampMs >= installedAtMs) continue
-      if (ev.botId === 'system') continue
-      const sessionTrigger = ev.sessionId ? triggerBySession.get(ev.sessionId) : undefined
-      if (ev.kind === 'inbound') {
-        batch.push({
-          id: `audit:${ev.id}`,
-          timestampMs: ev.timestampMs,
-          recordKind: 'inbound',
-          botId: ev.botId,
-          ...(ev.chatId ? { chatId: ev.chatId } : {}),
-          ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
-          ...(sessionTrigger ? { trigger: sessionTrigger } : {}),
-          outcome: 'received',
-        })
-      } else if (ev.kind === 'reply') {
-        const trigger =
-          sessionTrigger ||
-          (ev.summary.includes('定时') || ev.summary.includes('自动化')
-            ? 'schedule'
-            : ev.summary.includes('提醒')
-              ? 'reminder'
-              : ev.summary.includes('分流快回')
-                ? 'triage'
-                : 'mention')
-        batch.push({
-          id: `audit:${ev.id}`,
-          timestampMs: ev.timestampMs,
-          recordKind: trigger === 'schedule' || trigger === 'reminder' ? 'proactive' : 'turn',
-          botId: ev.botId,
-          ...(ev.chatId ? { chatId: ev.chatId } : {}),
-          ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
-          trigger,
-          outcome: 'replied',
-          ...(ev.durationMs !== undefined ? { latencyMs: ev.durationMs } : {}),
-        })
-      } else if (ev.kind === 'silent_skip') {
-        batch.push({
-          id: `audit:${ev.id}`,
-          timestampMs: ev.timestampMs,
-          recordKind: 'turn',
-          botId: ev.botId,
-          ...(ev.chatId ? { chatId: ev.chatId } : {}),
-          ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
-          outcome: 'silent_skip',
-          ...(ev.durationMs !== undefined ? { latencyMs: ev.durationMs } : {}),
-        })
-      } else if (ev.kind === 'ignored') {
-        batch.push({
-          id: `audit:${ev.id}`,
-          timestampMs: ev.timestampMs,
-          recordKind: 'inbound',
-          botId: ev.botId,
-          ...(ev.chatId ? { chatId: ev.chatId } : {}),
-          outcome: 'ignored',
-        })
-      } else if (ev.kind === 'error') {
-        batch.push({
-          id: `audit:${ev.id}`,
-          timestampMs: ev.timestampMs,
-          recordKind: 'turn',
-          botId: ev.botId,
-          ...(ev.chatId ? { chatId: ev.chatId } : {}),
-          ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
-          outcome: 'error',
-          errorCode: inferErrorCodeFromSummary(ev.summary),
-          ...(ev.durationMs !== undefined ? { latencyMs: ev.durationMs } : {}),
-        })
-      }
-    }
-
-    // 2. Historical triage_sessions strictly before v7 live recording
-    for (const ts of this.host.store.listTriageSessions()) {
-      if (ts.createdAtMs >= installedAtMs) continue
-      batch.push({
-        id: `triage:${ts.sessionId}`,
-        timestampMs: ts.createdAtMs,
-        recordKind: 'triage',
-        botId: ts.botId,
-        chatId: ts.chatId,
-        chatType: 'group',
-        sessionId: ts.sessionId,
-        ...(ts.senderName ? { senderName: ts.senderName, senderType: 'user' as const } : {}),
-        trigger: 'triage',
-        ...(ts.provider ? { provider: ts.provider } : {}),
-        ...(ts.model ? { model: ts.model } : {}),
-        outcome: ts.fallback ? 'fallback' : ts.action,
-        ...(ts.errorCode ? { errorCode: ts.errorCode } : {}),
-        latencyMs: ts.durationMs,
-      })
-    }
-
-    // 3. Historical dream_sessions strictly before v7 live recording
-    for (const ds of this.host.store.listDreamSessions()) {
-      if (ds.createdAtMs >= installedAtMs) continue
-      batch.push({
-        id: `dream:${ds.sessionId}`,
-        timestampMs: ds.createdAtMs,
-        recordKind: 'proactive',
-        botId: ds.botId,
-        chatId: 'dream:internal',
-        chatType: 'internal',
-        sessionId: ds.sessionId,
-        trigger: 'dreaming',
-        agentPreset: ds.agentPreset,
-        ...(ds.model ? { model: ds.model } : {}),
-        outcome: ds.status === 'failed' ? 'error' : 'completed',
-        ...(ds.durationMs !== undefined ? { latencyMs: ds.durationMs } : {}),
-      })
-    }
-
-    if (batch.length > 0) {
-      this.host.store.recordUsageEventsBatch(batch)
-    }
-    this.host.store.db.setMeta('observability_sqlite_backfill_v1', '1')
-  }
-
-  private async runBackfillInternal(): Promise<void> {
-    if (this.disposed) return
-    this.backfillRunning = true
-    try {
-      this.backfillSqliteTablesOnce()
-
-      const persistence = this.host.ctx.get('sessionPersistence' as never) as
-        | SessionPersistence
-        | undefined
-      if (!persistence || typeof persistence.open !== 'function') {
-        this.backfillCompleted = true
-        this.backfillLastCompletedAtMs = Date.now()
-        return
-      }
-
-      const candidates = this.collectBackfillSessionCandidates()
-      const watermarks = this.host.store.observabilityRepo.listSessionWatermarks()
-      this.backfillTotal = candidates.length
-      this.backfillScanned = 0
-
-      for (let i = 0; i < candidates.length; i += 1) {
-        if (this.disposed) break
-        const item = candidates[i]!
-        const prevSeq = watermarks.get(item.sessionId) ?? -1
-        if (prevSeq >= Number.MAX_SAFE_INTEGER - 1) {
-          this.backfillScanned += 1
-          continue
-        }
-        await this.scanSinglePersistedSession(persistence, item, prevSeq)
-        this.backfillScanned += 1
-        if ((i + 1) % BACKFILL_YIELD_BATCH === 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0))
-        }
-      }
-
-      if (!this.disposed) {
-        await this.repairHistoricalUsageGapsOnce(persistence, candidates, watermarks)
-      }
-
-      if (!this.disposed) {
-        await this.repairHistoricalModelAttributionOnce(persistence)
-      }
-
-      if (!this.disposed) {
-        await this.repairHistoricalSenderAttributionOnce(persistence)
-      }
-
-      if (!this.disposed && this.host.syncGroupMemberProfiles) {
-        const pendingChats = this.host.store.observabilityRepo.listChatsWithUnnamedSenders(20)
-        await this.hydrateSenderProfilesForChats(pendingChats, { maxChats: 20 })
-      }
-
-      if (!this.disposed) {
-        this.backfillCompleted = true
-        this.backfillLastCompletedAtMs = Date.now()
-      }
-    } catch {
-      // Non-fatal; observability still serves live and SQLite data cleanly.
-    } finally {
-      this.backfillRunning = false
-    }
-  }
-
-  private collectBackfillSessionCandidates(): Array<{
-    readonly sessionId: string
-    readonly attr: SessionAttribution
-    readonly lastActivityMs: number
-  }> {
-    const byId = new Map<
-      string,
-      { readonly sessionId: string; readonly attr: SessionAttribution; readonly lastActivityMs: number }
-    >()
-    const botsById = new Map(this.host.store.listBots().map((b) => [b.id, b]))
-
-    for (const b of this.host.store.listBindings()) {
-      byId.set(b.sessionId, {
-        sessionId: b.sessionId,
-        lastActivityMs: b.lastActivityMs,
-        attr: {
-          botId: b.botId,
-          chatId: b.chatId,
-          chatType: b.chatType === 'p2p' || b.trigger === 'p2p' ? 'p2p' : 'group',
-          trigger: b.trigger || 'mention',
-          agentPreset: b.agentPreset || '',
-          ...(b.model ? { model: b.model } : {}),
-        },
-      })
-    }
-
-    for (const ms of this.host.store.listAllManagedSessions()) {
-      if (byId.has(ms.sessionId)) continue
-      const bot = botsById.get(ms.botId)
-      byId.set(ms.sessionId, {
-        sessionId: ms.sessionId,
-        lastActivityMs: ms.lastActivityMs,
-        attr: {
-          botId: ms.botId,
-          chatId: ms.chatId,
-          chatType:
-            ms.trigger === 'p2p'
-              ? 'p2p'
-              : ms.chatId.startsWith('dream:')
-                ? 'internal'
-                : 'group',
-          trigger: ms.trigger || 'mention',
-          agentPreset: bot?.agentPreset ?? '',
-          ...(bot?.model ? { model: bot.model } : {}),
-        },
-      })
-    }
-
-    for (const ds of this.host.store.listDreamSessions()) {
-      if (byId.has(ds.sessionId)) continue
-      byId.set(ds.sessionId, {
-        sessionId: ds.sessionId,
-        lastActivityMs: ds.lastActivityMs,
-        attr: {
-          botId: ds.botId,
-          chatId: 'dream:internal',
-          chatType: 'internal',
-          trigger: 'dreaming',
-          agentPreset: ds.agentPreset,
-          ...(ds.model ? { model: ds.model } : {}),
-        },
-      })
-    }
-
-    for (const ts of this.host.store.listTriageSessions()) {
-      if (byId.has(ts.sessionId)) continue
-      byId.set(ts.sessionId, {
-        sessionId: ts.sessionId,
-        lastActivityMs: ts.lastActivityMs,
-        attr: {
-          botId: ts.botId,
-          chatId: ts.chatId,
-          chatType: 'group',
-          trigger: 'triage',
-          agentPreset: '',
-          ...(ts.model ? { model: ts.model } : {}),
-        },
-      })
-    }
-
-    return [...byId.values()]
-      .sort((a, b) => b.lastActivityMs - a.lastActivityMs)
-      .slice(0, MAX_BACKFILL_SESSIONS)
-  }
-
-  private async scanSinglePersistedSession(
-    persistence: SessionPersistence,
-    item: { readonly sessionId: string; readonly attr: SessionAttribution },
-    prevSeq: number,
-  ): Promise<void> {
-    let handle
-    try {
-      handle = await persistence.open(brandString<SessionId>(item.sessionId), 'read')
-    } catch {
-      return
-    }
-    try {
-      const collector = new SessionStepReplayCollector({
-        sessionId: item.sessionId,
-        attr: item.attr,
-        headerAgentPreset: readHeaderAgentPreset(handle.header),
-        minExclusiveSeq: prevSeq,
-        onObservedSender: (sender, timeMs) =>
-          this.persistExtractedSenderProfile(item.attr.botId, sender, timeMs),
-      })
-      let offset = 0
-      let totalRead = 0
-
-      while (!this.disposed && totalRead < MAX_EVENTS_PER_BACKFILL_SESSION) {
-        const res = await handle.read(offset, READ_EVENTS_PAGE_SIZE)
-        if (!res.events || res.events.length === 0) break
-        for (let idx = 0; idx < res.events.length; idx += 1) {
-          collector.feed(res.events[idx]!, offset + idx)
-        }
-        totalRead += res.events.length
-        offset += res.events.length
-        if (res.events.length < READ_EVENTS_PAGE_SIZE) break
-      }
-
-      if (collector.batch.length > 0) {
-        this.host.store.recordUsageEventsBatch(collector.batch)
-      }
-      if (collector.maxSeenSeq > prevSeq) {
-        this.host.store.observabilityRepo.setSessionWatermark(item.sessionId, collector.maxSeenSeq)
-      }
-    } catch {
-      // Ignore corrupted or concurrently truncated session log.
-    } finally {
-      await handle.close().catch(() => {})
-    }
-  }
-
-  /**
-   * One-time idempotent rescan of previously watermarked sessions to recover
-   * earlier steps skipped before late-attributed (e.g. scheduled) sessions were
-   * registered or steps beyond the legacy 1,500-event backfill cap. Underlying
-   * `INSERT OR IGNORE` semantics guarantee zero double-counting.
-   */
-  private async repairHistoricalUsageGapsOnce(
-    persistence: SessionPersistence,
-    candidates: ReadonlyArray<{ readonly sessionId: string; readonly attr: SessionAttribution }>,
-    watermarks: ReadonlyMap<string, number>,
-  ): Promise<void> {
-    if (this.host.store.db.getMeta('observability_usage_gap_repair_v1') === '1') return
-    let rescanned = 0
-    for (const item of candidates) {
-      if (this.disposed) return
-      const prevSeq = watermarks.get(item.sessionId)
-      if (prevSeq === undefined || prevSeq < 0 || prevSeq >= Number.MAX_SAFE_INTEGER - 1) {
-        continue
-      }
-      await this.scanSinglePersistedSession(persistence, item, -1)
-      rescanned += 1
-      if (rescanned % BACKFILL_YIELD_BATCH === 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      }
-    }
-    if (!this.disposed) {
-      this.host.store.db.setMeta('observability_usage_gap_repair_v1', '1')
-    }
-  }
-
-  /**
-   * One-time idempotent repair for historical `llm_step` rows recorded before
-   * `assistant/message.data.message.source` & `model/selection` capture existed.
-   */
-  private async repairHistoricalModelAttributionOnce(
-    persistence: SessionPersistence,
-  ): Promise<void> {
-    if (this.host.store.db.getMeta('observability_model_source_repair_v1') === '1') return
-    const sessionIds = this.host.store.observabilityRepo.listSessionsNeedingAttributionRepair(
-      MAX_BACKFILL_SESSIONS,
-    )
-    for (let i = 0; i < sessionIds.length; i += 1) {
-      if (this.disposed) return
-      await this.repairSinglePersistedSessionAttribution(persistence, sessionIds[i]!)
-      if ((i + 1) % BACKFILL_YIELD_BATCH === 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      }
-    }
-    if (!this.disposed) {
-      this.host.store.db.setMeta('observability_model_source_repair_v1', '1')
-    }
-  }
-
-  private async repairSinglePersistedSessionAttribution(
-    persistence: SessionPersistence,
-    sessionId: string,
-  ): Promise<void> {
-    let handle
-    try {
-      handle = await persistence.open(brandString<SessionId>(sessionId), 'read')
-    } catch {
-      return
-    }
-    try {
-      let agentPreset = readHeaderAgentPreset(handle.header)
-      let provider = ''
-      let model = ''
-      let offset = 0
-      let totalRead = 0
-      const updates: Array<{
-        readonly id: string
-        readonly agentPreset?: string
-        readonly provider?: string
-        readonly model?: string
-      }> = []
-
-      while (!this.disposed && totalRead < MAX_EVENTS_PER_BACKFILL_SESSION) {
-        const res = await handle.read(offset, READ_EVENTS_PAGE_SIZE)
-        if (!res.events || res.events.length === 0) break
-        for (const ev of res.events) {
-          const seq = Number(ev.seq ?? offset)
-          const metaUpdate = extractModelSelectionFromEvent(ev)
-          if (metaUpdate) {
-            if (metaUpdate.agentPreset) agentPreset = metaUpdate.agentPreset
-            if (metaUpdate.provider) provider = metaUpdate.provider
-            if (metaUpdate.model) model = metaUpdate.model
-          }
-          if (ev.type === 'assistant/message') {
-            const msgSource = extractMessageSource(ev.data)
-            if (msgSource.provider) provider = msgSource.provider
-            if (msgSource.model) model = msgSource.model
-            const stepProvider = msgSource.provider || provider
-            const stepModel = msgSource.model || model
-            if (agentPreset || stepProvider || stepModel) {
-              updates.push({
-                id: `step:${sessionId}:${seq}`,
-                ...(agentPreset ? { agentPreset } : {}),
-                ...(stepProvider ? { provider: stepProvider } : {}),
-                ...(stepModel ? { model: stepModel } : {}),
-              })
-            }
-          } else if (ev.type === 'tool/result') {
-            const data = ev.data as { isError?: boolean }
-            if (data?.isError && (agentPreset || provider || model)) {
-              updates.push({
-                id: `toolerr:${sessionId}:${seq}`,
-                ...(agentPreset ? { agentPreset } : {}),
-                ...(provider ? { provider } : {}),
-                ...(model ? { model } : {}),
-              })
-            }
-          }
-        }
-        totalRead += res.events.length
-        offset += res.events.length
-        if (res.events.length < READ_EVENTS_PAGE_SIZE) break
-      }
-
-      if (updates.length > 0) {
-        this.host.store.observabilityRepo.repairUsageEventAttribution(updates)
-      }
-    } catch {
-      // Ignore unreadable or truncated session logs.
-    } finally {
-      await handle.close().catch(() => {})
-    }
-  }
-
-  /**
-   * One-time idempotent repair populating `sender_id` / `sender_name` / `sender_type`
-   * on historical telemetry rows by replaying `<lark_context>` blocks from persisted
-   * sessions and `triage_sessions` metadata.
-   */
-  private async repairHistoricalSenderAttributionOnce(
-    persistence: SessionPersistence,
-  ): Promise<void> {
-    if (this.host.store.db.getMeta('observability_sender_attribution_repair_v2') === '1') return
-
-    // 1. Backfill triage rows directly from SQLite `triage_sessions.senderName`
-    const triageUpdates: Array<{
-      readonly id: string
-      readonly senderName: string
-      readonly senderType: 'user'
-    }> = []
-    for (const ts of this.host.store.listTriageSessions()) {
-      const cleanName = ts.senderName?.trim()
-      if (!cleanName) continue
-      triageUpdates.push({
-        id: `triage:${ts.sessionId}`,
-        senderName: cleanName,
-        senderType: 'user',
-      })
-    }
-    if (triageUpdates.length > 0) {
-      this.host.store.observabilityRepo.repairUsageEventSenders(triageUpdates)
-    }
-
-    // 2. Backfill step / toolerr / inbound / turn events from persisted DSH sessions
-    const candidateSet = new Set<string>(
-      this.host.store.observabilityRepo.listSessionsNeedingSenderRepair(MAX_BACKFILL_SESSIONS),
-    )
-    if (this.host.store.db.getMeta('observability_sender_attribution_repair_v1') === '1') {
-      for (const item of this.collectBackfillSessionCandidates()) {
-        if (candidateSet.size >= MAX_BACKFILL_SESSIONS) break
-        candidateSet.add(item.sessionId)
-      }
-    }
-    const sessionIds = [...candidateSet]
-    for (let i = 0; i < sessionIds.length; i += 1) {
-      if (this.disposed) return
-      await this.repairSinglePersistedSessionSenders(persistence, sessionIds[i]!)
-      if ((i + 1) % BACKFILL_YIELD_BATCH === 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      }
-    }
-
-    if (!this.disposed) {
-      this.host.store.db.setMeta('observability_sender_attribution_repair_v2', '1')
-    }
-  }
-
-  private async repairSinglePersistedSessionSenders(
-    persistence: SessionPersistence,
-    sessionId: string,
-  ): Promise<void> {
-    let handle
-    try {
-      handle = await persistence.open(brandString<SessionId>(sessionId), 'read')
-    } catch {
-      return
-    }
-    try {
-      const attr = this.resolveSessionAttribution(sessionId)
-      const botId = attr?.botId ?? ''
-      let currentTurn: number | undefined
-      let currentSender: ExtractedTurnSender | null = null
-      const senderByTurn = new Map<number, ExtractedTurnSender | null>()
-      const turnWindows: Array<{
-        readonly startMs: number
-        readonly senderId: string
-        readonly senderName: string
-        readonly senderType: 'user' | 'bot' | ''
-      }> = []
-      const updates: Array<{
-        readonly id: string
-        readonly senderId?: string
-        readonly senderName?: string
-        readonly senderType?: 'user' | 'bot' | ''
-      }> = []
-      let offset = 0
-      let totalRead = 0
-
-      while (!this.disposed && totalRead < MAX_EVENTS_PER_BACKFILL_SESSION) {
-        const res = await handle.read(offset, READ_EVENTS_PAGE_SIZE)
-        if (!res.events || res.events.length === 0) break
-        for (const ev of res.events) {
-          const seq = Number(ev.seq ?? offset)
-          if (ev.type === 'turn/start') {
-            const t = Number((ev.data as { turn?: unknown } | undefined)?.turn)
-            if (Number.isFinite(t)) currentTurn = t
-          } else if (ev.type === 'user/message') {
-            currentSender = extractSenderFromUserMessageEvent(ev)
-            const rawTurn = (ev.data as { turn?: unknown } | undefined)?.turn
-            const turn =
-              typeof rawTurn === 'number' && Number.isFinite(rawTurn) ? rawTurn : currentTurn
-            if (turn !== undefined) {
-              senderByTurn.set(turn, currentSender)
-            }
-            const evTime = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : 0
-            turnWindows.push({
-              startMs: evTime,
-              senderId: currentSender?.senderId ?? '',
-              senderName: currentSender?.senderName ?? '',
-              senderType: currentSender?.senderType ?? '',
-            })
-            if (botId && currentSender?.openId) {
-              this.persistExtractedSenderProfile(botId, currentSender, ev.time)
-            }
-          } else if (ev.type === 'assistant/message') {
-            const data = ev.data as { turn?: number }
-            const stepSender =
-              data.turn !== undefined && senderByTurn.has(data.turn)
-                ? senderByTurn.get(data.turn) ?? null
-                : currentSender
-            if (stepSender && (stepSender.senderId || stepSender.senderName)) {
-              updates.push({
-                id: `step:${sessionId}:${seq}`,
-                ...(stepSender.senderId ? { senderId: stepSender.senderId } : {}),
-                ...(stepSender.senderName ? { senderName: stepSender.senderName } : {}),
-                senderType: stepSender.senderType,
-              })
-            }
-          } else if (ev.type === 'tool/result') {
-            const data = ev.data as { turn?: number; isError?: boolean }
-            const stepSender =
-              data.turn !== undefined && senderByTurn.has(data.turn)
-                ? senderByTurn.get(data.turn) ?? null
-                : currentSender
-            if (data?.isError && stepSender && (stepSender.senderId || stepSender.senderName)) {
-              updates.push({
-                id: `toolerr:${sessionId}:${seq}`,
-                ...(stepSender.senderId ? { senderId: stepSender.senderId } : {}),
-                ...(stepSender.senderName ? { senderName: stepSender.senderName } : {}),
-                senderType: stepSender.senderType,
-              })
-            }
-          }
-        }
-        totalRead += res.events.length
-        offset += res.events.length
-        if (res.events.length < READ_EVENTS_PAGE_SIZE) break
-      }
-
-      if (updates.length > 0) {
-        this.host.store.observabilityRepo.repairUsageEventSenders(updates)
-      }
-      if (turnWindows.length > 0) {
-        this.host.store.observabilityRepo.repairSessionNonStepEventSenders(
-          sessionId,
-          turnWindows,
-          attr?.botId && attr?.chatId ? { botId: attr.botId, chatId: attr.chatId } : undefined,
-        )
-      }
-    } catch {
-      // Ignore unreadable or truncated session logs.
-    } finally {
-      await handle.close().catch(() => {})
     }
   }
 

@@ -220,6 +220,19 @@ export interface ExternalTurnRunResult {
   readonly errorMessage?: string
 }
 
+export interface ExternalUsageLedgerEntry {
+  readonly timestampMs: number
+  readonly usage: TokenUsage
+  readonly isSubagent?: boolean
+  readonly model?: string
+}
+
+export interface ExternalUsageLedgerSnapshot {
+  readonly externalId: string
+  readonly totalUsage: TokenUsage
+  readonly entries: readonly ExternalUsageLedgerEntry[]
+}
+
 export interface ExternalSteerResult {
   readonly status: 'steered' | 'not-running' | 'unsupported'
 }

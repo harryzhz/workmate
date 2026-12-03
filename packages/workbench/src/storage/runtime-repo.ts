@@ -1411,6 +1411,53 @@ export class RuntimeRepo {
     return Boolean(row?.found)
   }
 
+  listExternalSessionLinks(options: {
+    readonly sinceMs?: number
+    readonly limit?: number
+  } = {}): Array<{
+    readonly externalId: string
+    readonly sessionId: string
+    readonly driver: string
+    readonly updatedAtMs: number
+  }> {
+    const bounded = Math.max(1, Math.min(Math.floor(options.limit ?? 2_000), MAX_EXTERNAL_SESSION_LINKS))
+    const rows =
+      options.sinceMs !== undefined
+        ? (this.db
+            .prepare(
+              `SELECT external_id, session_id, driver, updated_at_ms
+               FROM external_session_links
+               WHERE updated_at_ms >= ?
+               ORDER BY updated_at_ms DESC
+               LIMIT ?`,
+            )
+            .all(Math.floor(options.sinceMs), bounded) as Array<{
+            external_id: string
+            session_id: string
+            driver: string
+            updated_at_ms: number
+          }>)
+        : (this.db
+            .prepare(
+              `SELECT external_id, session_id, driver, updated_at_ms
+               FROM external_session_links
+               ORDER BY updated_at_ms DESC
+               LIMIT ?`,
+            )
+            .all(bounded) as Array<{
+            external_id: string
+            session_id: string
+            driver: string
+            updated_at_ms: number
+          }>)
+    return rows.map((r) => ({
+      externalId: r.external_id,
+      sessionId: r.session_id,
+      driver: r.driver,
+      updatedAtMs: Number(r.updated_at_ms),
+    }))
+  }
+
   private pruneExternalSessionLinks(): void {
     const countRow = this.db
       .prepare('SELECT COUNT(*) AS cnt FROM external_session_links')

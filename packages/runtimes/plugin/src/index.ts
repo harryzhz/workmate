@@ -341,6 +341,32 @@ export {
 export { ExternalAgentInbox } from './inbox.js'
 export { ExternalStepRecorder } from './step-recorder.js'
 export {
+  AgyLiveUsageReconciler,
+  decodeProtobufFields,
+  findAgyDescendantConversationIds,
+  locateAgyConversationAppDataDir,
+  parseAgyStepMetadataUsage,
+  readAgyUsageLedger,
+  type AgyLiveUsageReconcilerOptions,
+  type AgyUsageLedgerReadOptions,
+} from './runtime/agy-usage-ledger.js'
+export {
+  locateCodexRolloutFile,
+  readCodexUsageLedger,
+  resolveCodexSessionsDir,
+  type CodexUsageLedgerReadOptions,
+} from './runtime/codex-usage-ledger.js'
+export {
+  ZERO_TOKEN_USAGE,
+  disjointTokenTotal,
+  effectiveTokenTotal,
+  hasPositiveTokenUsage,
+  maxTokenUsageWatermark,
+  mergeTokenUsage,
+  normalizeDisjointTokenUsage,
+  subtractDisjointTokenUsage,
+} from './runtime/usage-math.js'
+export {
   ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
   buildAgyIsolatedAppDataDirName,
@@ -418,6 +444,8 @@ export {
   type ExternalTurnEvent,
   type ExternalTurnRequest,
   type ExternalTurnRunResult,
+  type ExternalUsageLedgerEntry,
+  type ExternalUsageLedgerSnapshot,
   type RuntimeArgsMode,
   type RuntimeProfileSource,
 } from './types.js'

@@ -21,6 +21,7 @@ import type {
   ExternalTurnRunResult,
   WorkmateApprovalScopeService,
 } from '../types.js'
+import { readCodexUsageLedger } from './codex-usage-ledger.js'
 import {
   contextWindowFor,
   expandRuntimeCwd,
@@ -296,5 +297,10 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
       }
     },
     createDriver: ({ ctx, agent, profile }) => new CodexDriverAdapter(ctx, agent, spec, profile),
+    readExternalUsageLedger: (externalId, opts) =>
+      readCodexUsageLedger(externalId, {
+        ...(opts?.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
+        ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
+      }),
   }
 }
