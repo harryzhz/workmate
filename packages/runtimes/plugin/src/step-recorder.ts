@@ -13,6 +13,11 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { MarkdownFileLinkNormalizer } from './markdown-file-links.js'
+import {
+  hasPositiveTokenUsage,
+  mergeTokenUsage,
+  normalizeDisjointTokenUsage,
+} from './runtime/usage-math.js'
 import type { ExternalTurnEvent } from './types.js'
 
 export interface StreamEmitter {
@@ -66,90 +71,6 @@ export interface StepRecorderOptions {
    * while still flushing before an async wakeup starts a follow-up step.
    */
   readonly postUsageIdleSettleMs?: number
-}
-
-/**
- * DSH `TokenUsage` counts are strictly disjoint (`inputTokens` = uncached input only;
- * billed prompt = `inputTokens + cacheReadTokens + cacheWriteTokens`). Providers whose
- * wire payloads fold cache tokens into `inputTokens` (such that `inputTokens + outputTokens
- * === totalTokens` while cache counts are non-zero) are normalized by subtracting cached
- * prompt tokens out of `inputTokens` so totals are never double-counted.
- */
-function normalizeDisjointTokenUsage(usage: TokenUsage): TokenUsage {
-  const input = Math.max(0, usage.inputTokens)
-  const output = Math.max(0, usage.outputTokens)
-  const cacheRead = Math.max(0, usage.cacheReadTokens ?? 0)
-  const cacheWrite = Math.max(0, usage.cacheWriteTokens ?? 0)
-  const cached = cacheRead + cacheWrite
-  const total = usage.totalTokens
-  if (
-    cached > 0 &&
-    typeof total === 'number' &&
-    Number.isFinite(total) &&
-    input >= cached &&
-    input + output === total &&
-    input + cached + output > total
-  ) {
-    return {
-      ...usage,
-      inputTokens: input - cached,
-    }
-  }
-  return usage
-}
-
-function hasPositiveTokenUsage(usage: TokenUsage): boolean {
-  return (
-    usage.inputTokens > 0 ||
-    usage.outputTokens > 0 ||
-    (usage.cacheReadTokens ?? 0) > 0 ||
-    (usage.cacheWriteTokens ?? 0) > 0 ||
-    (usage.reasoningTokens ?? 0) > 0 ||
-    (usage.totalTokens ?? 0) > 0
-  )
-}
-
-function disjointTokenTotal(usage: TokenUsage): number {
-  return (
-    Math.max(0, usage.inputTokens) +
-    Math.max(0, usage.outputTokens) +
-    Math.max(0, usage.cacheReadTokens ?? 0) +
-    Math.max(0, usage.cacheWriteTokens ?? 0)
-  )
-}
-
-/**
- * Sums two already-normalized disjoint `TokenUsage` snapshots so multiple model
- * steps reporting usage between `assistant/message` commits never overwrite and
- * drop earlier steps' token accounting.
- */
-function mergeTokenUsage(prev: TokenUsage, next: TokenUsage): TokenUsage {
-  const inputTokens = prev.inputTokens + next.inputTokens
-  const outputTokens = prev.outputTokens + next.outputTokens
-  const hasCacheRead = prev.cacheReadTokens !== undefined || next.cacheReadTokens !== undefined
-  const hasCacheWrite = prev.cacheWriteTokens !== undefined || next.cacheWriteTokens !== undefined
-  const hasReasoning = prev.reasoningTokens !== undefined || next.reasoningTokens !== undefined
-  const hasTotal = prev.totalTokens !== undefined || next.totalTokens !== undefined
-  return {
-    inputTokens,
-    outputTokens,
-    ...(hasCacheRead
-      ? { cacheReadTokens: (prev.cacheReadTokens ?? 0) + (next.cacheReadTokens ?? 0) }
-      : {}),
-    ...(hasCacheWrite
-      ? { cacheWriteTokens: (prev.cacheWriteTokens ?? 0) + (next.cacheWriteTokens ?? 0) }
-      : {}),
-    ...(hasReasoning
-      ? { reasoningTokens: (prev.reasoningTokens ?? 0) + (next.reasoningTokens ?? 0) }
-      : {}),
-    ...(hasTotal
-      ? {
-          totalTokens:
-            (prev.totalTokens ?? disjointTokenTotal(prev)) +
-            (next.totalTokens ?? disjointTokenTotal(next)),
-        }
-      : {}),
-  }
 }
 
 /**

@@ -128,6 +128,36 @@ ON CONFLICT(day_key, bot_id, chat_id, model, trigger) DO UPDATE SET
   latency_count = latency_count + excluded.latency_count,
   latency_max_ms = MAX(latency_max_ms, excluded.latency_max_ms)`
 
+export interface SessionRecordedUsageTotals {
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly reasoningTokens: number
+  readonly totalTokens: number
+}
+
+export interface SessionRecordedAttributionSeed {
+  readonly botId: string
+  readonly chatId: string
+  readonly chatType: 'group' | 'p2p' | 'internal' | ''
+  readonly senderId: string
+  readonly senderName: string
+  readonly senderType: 'user' | 'bot' | ''
+  readonly trigger: string
+  readonly agentPreset: string
+  readonly provider: string
+  readonly model: string
+}
+
+export interface SessionRecordedUsageSummary {
+  readonly allTime: SessionRecordedUsageTotals
+  readonly window: SessionRecordedUsageTotals
+  readonly recordedByHourBucket: ReadonlyMap<number, number>
+  readonly recordedByDayKey: ReadonlyMap<string, number>
+  readonly latestAttribution?: SessionRecordedAttributionSeed
+}
+
 export interface ObservabilityRepoAggregate {
   readonly window: ObservabilityWindow
   readonly fromMs: number
@@ -758,6 +788,162 @@ export class ObservabilityRepo {
     }
 
     return this.repairUsageEventSenders(updates)
+  }
+
+  /**
+   * Summarizes already-recorded `llm_step` token usage for one `session_id`
+   * (all-time, within `[sinceMs, untilMs)`, and per-day / per-hour buckets) plus
+   * its most recent attribution metadata, using the `idx_tel_events_session` index.
+   */
+  getSessionRecordedUsageSummary(
+    sessionId: string,
+    sinceMs?: number,
+    untilMs?: number,
+  ): SessionRecordedUsageSummary {
+    const rows = this.db
+      .prepare(
+        `SELECT timestamp_ms, record_kind, bot_id, chat_id, chat_type,
+                sender_id, sender_name, sender_type, trigger,
+                agent_preset, provider, model,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                reasoning_tokens, total_tokens
+         FROM telemetry_usage_events
+         WHERE session_id = ?
+         ORDER BY timestamp_ms ASC`,
+      )
+      .all(sessionId) as Array<{
+      timestamp_ms: number
+      record_kind: string
+      bot_id: string
+      chat_id: string
+      chat_type: string
+      sender_id: string
+      sender_name: string
+      sender_type: string
+      trigger: string
+      agent_preset: string
+      provider: string
+      model: string
+      input_tokens: number
+      output_tokens: number
+      cache_read_tokens: number
+      cache_write_tokens: number
+      reasoning_tokens: number
+      total_tokens: number
+    }>
+
+    let allInp = 0
+    let allOut = 0
+    let allCr = 0
+    let allCw = 0
+    let allReas = 0
+    let allTot = 0
+
+    let winInp = 0
+    let winOut = 0
+    let winCr = 0
+    let winCw = 0
+    let winReas = 0
+    let winTot = 0
+
+    const recordedByHourBucket = new Map<number, number>()
+    const recordedByDayKey = new Map<string, number>()
+
+    let latestBotId = ''
+    let latestChatId = ''
+    let latestChatType: 'group' | 'p2p' | 'internal' | '' = ''
+    let latestSenderId = ''
+    let latestSenderName = ''
+    let latestSenderType: 'user' | 'bot' | '' = ''
+    let latestTrigger = ''
+    let latestPreset = ''
+    let latestProvider = ''
+    let latestModel = ''
+
+    for (const r of rows) {
+      if (r.bot_id) latestBotId = r.bot_id
+      if (r.chat_id) latestChatId = r.chat_id
+      if (r.chat_type === 'group' || r.chat_type === 'p2p' || r.chat_type === 'internal') {
+        latestChatType = r.chat_type
+      }
+      if (r.sender_id) latestSenderId = r.sender_id
+      if (r.sender_name) latestSenderName = r.sender_name
+      if (r.sender_type === 'user' || r.sender_type === 'bot') latestSenderType = r.sender_type
+      if (r.trigger) latestTrigger = r.trigger
+      if (r.agent_preset) latestPreset = r.agent_preset
+      if (r.provider) latestProvider = r.provider
+      if (r.model) latestModel = r.model
+
+      if (r.record_kind !== 'llm_step') continue
+      const inp = Number(r.input_tokens) || 0
+      const out = Number(r.output_tokens) || 0
+      const cr = Number(r.cache_read_tokens) || 0
+      const cw = Number(r.cache_write_tokens) || 0
+      const reas = Number(r.reasoning_tokens) || 0
+      const tot = Number(r.total_tokens) || inp + out + cr + cw
+
+      allInp += inp
+      allOut += out
+      allCr += cr
+      allCw += cw
+      allReas += reas
+      allTot += tot
+
+      const ts = Number(r.timestamp_ms) || 0
+      if (sinceMs !== undefined && ts < sinceMs) continue
+      if (untilMs !== undefined && ts >= untilMs) continue
+
+      winInp += inp
+      winOut += out
+      winCr += cr
+      winCw += cw
+      winReas += reas
+      winTot += tot
+
+      if (tot > 0) {
+        const hourMs = Math.floor(ts / 3_600_000) * 3_600_000
+        recordedByHourBucket.set(hourMs, (recordedByHourBucket.get(hourMs) ?? 0) + tot)
+        const dayKey = formatDayKey(ts)
+        recordedByDayKey.set(dayKey, (recordedByDayKey.get(dayKey) ?? 0) + tot)
+      }
+    }
+
+    return {
+      allTime: {
+        inputTokens: allInp,
+        outputTokens: allOut,
+        cacheReadTokens: allCr,
+        cacheWriteTokens: allCw,
+        reasoningTokens: allReas,
+        totalTokens: allTot,
+      },
+      window: {
+        inputTokens: winInp,
+        outputTokens: winOut,
+        cacheReadTokens: winCr,
+        cacheWriteTokens: winCw,
+        reasoningTokens: winReas,
+        totalTokens: winTot,
+      },
+      recordedByHourBucket,
+      recordedByDayKey,
+      ...(latestBotId
+        ? {
+            latestAttribution: {
+              botId: latestBotId,
+              chatId: latestChatId,
+              chatType: latestChatType,
+              senderId: latestSenderId,
+              senderName: latestSenderName,
+              senderType: latestSenderType,
+              trigger: latestTrigger,
+              agentPreset: latestPreset,
+              provider: latestProvider,
+              model: latestModel,
+            },
+          }
+        : {}),
+    }
   }
 
   prune(nowMs = Date.now()): void {

@@ -331,6 +331,15 @@ export class LarkBridgeStore {
     return this.runtimeRepo.hasExternalSessionLinkForSession(sessionId)
   }
 
+  listExternalSessionLinks(options?: { readonly sinceMs?: number; readonly limit?: number }): Array<{
+    readonly externalId: string
+    readonly sessionId: string
+    readonly driver: string
+    readonly updatedAtMs: number
+  }> {
+    return this.runtimeRepo.listExternalSessionLinks(options)
+  }
+
   upsertBinding(binding: LarkSessionBinding): void {
     this.runtimeRepo.upsertBinding(binding)
   }

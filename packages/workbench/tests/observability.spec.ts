@@ -2297,9 +2297,316 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     const agg = store.queryObservabilityAggregate({ window: '24h', botId: 'bot-sched', nowMs })
     // 10_200 (origin-only) + 20_500 + 5_600 (late-attr) + 40_800 + 5_200 (hist-gap) = 82_300
     expect(agg.current.totalTokens).toBe(82_300)
-    expect(store.db.getMeta('observability_usage_gap_repair_v1')).toBe('1')
+    expect(store.db.getMeta('observability_usage_gap_repair_v2')).toBe('1')
 
     uninstall()
+    store.close()
+  })
+
+  it('backfills beyond the legacy 400-session cap and reconciles 7-day external usage gaps idempotently', async () => {
+    const dataDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = new Date('2026-12-03T15:00:00+08:00').getTime()
+    const hourMs = 3_600_000
+
+    store.upsertBot({
+      id: 'bot-main',
+      name: 'MainBot',
+      enabled: true,
+      larkAppId: 'cli_main',
+      larkAppSecret: 'sec_main',
+      defaultWorkingDir: '/tmp/work',
+      agentPreset: 'agy',
+      model: 'gemini-4-neon',
+    })
+
+    // Seed 420 newer empty managed sessions + 1 older session (#421) with persisted tokens
+    // to prove the legacy 400-session backfill cap is completely removed.
+    for (let i = 0; i < 420; i += 1) {
+      store.upsertManagedSession({
+        sessionId: `session-filler-${i}`,
+        botId: 'bot-main',
+        chatId: 'oc_group_1',
+        routeKey: `cli_main:oc_group_1:filler:${i}`,
+        trigger: 'mention',
+        createdAtMs: nowMs - 60_000 + i,
+        lastActivityMs: nowMs - 60_000 + i,
+      })
+    }
+    const oldSid = 'session-old-421'
+    store.upsertManagedSession({
+      sessionId: oldSid,
+      botId: 'bot-main',
+      chatId: 'oc_group_1',
+      routeKey: 'cli_main:oc_group_1:schedule:old-421',
+      trigger: 'schedule',
+      createdAtMs: nowMs - 3 * 24 * hourMs,
+      lastActivityMs: nowMs - 3 * 24 * hourMs,
+    })
+
+    const persistedLogs = new Map<string, SessionEvent[]>([
+      [
+        oldSid,
+        [
+          {
+            seq: 12,
+            time: nowMs - 3 * 24 * hourMs + 10_000,
+            type: 'assistant/message',
+            data: {
+              turn: 1,
+              usage: {
+                inputTokens: 100_000,
+                cacheReadTokens: 900_000,
+                outputTokens: 5_000,
+                totalTokens: 1_005_000,
+              },
+              message: {
+                content: [{ type: 'text', text: 'old turn 1' }],
+                source: { provider: 'agy-cli', model: 'gemini-4-neon' },
+              },
+            },
+          } as unknown as SessionEvent,
+        ],
+      ],
+    ])
+
+    // Session A: Agy turn steered across midnight + subagents -> missing 42M on Dec 3,
+    // while Turn 1 (8M) on Dec 2 was recorded cleanly.
+    const steeredSid = 'session-steered-agy'
+    store.upsertManagedSession({
+      sessionId: steeredSid,
+      botId: 'bot-main',
+      chatId: 'oc_group_1',
+      routeKey: 'cli_main:oc_group_1:steered',
+      trigger: 'mention',
+      createdAtMs: nowMs - 20 * hourMs,
+      lastActivityMs: nowMs - 10 * hourMs,
+    })
+    store.upsertExternalSessionLink('agy-ext-steered', steeredSid, 'agy', nowMs - 10 * hourMs)
+    const dec2Ts = new Date('2026-12-02T23:50:00+08:00').getTime()
+    const dec3Hr0Ts = new Date('2026-12-03T00:30:00+08:00').getTime()
+    const dec3Hr1Ts = new Date('2026-12-03T01:15:00+08:00').getTime()
+    store.recordUsageEventsBatch([
+      {
+        id: `step:${steeredSid}:10`,
+        timestampMs: dec2Ts,
+        recordKind: 'llm_step',
+        botId: 'bot-main',
+        chatId: 'oc_group_1',
+        chatType: 'group',
+        sessionId: steeredSid,
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'agy',
+        provider: 'agy-cli',
+        model: 'gemini-4-neon',
+        outcome: 'completed',
+        inputTokens: 200_000,
+        cacheReadTokens: 7_750_000,
+        outputTokens: 50_000,
+        totalTokens: 8_000_000,
+      },
+      {
+        id: `step:${steeredSid}:20`,
+        timestampMs: dec3Hr1Ts,
+        recordKind: 'llm_step',
+        botId: 'bot-main',
+        chatId: 'oc_group_1',
+        chatType: 'group',
+        sessionId: steeredSid,
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'agy',
+        provider: 'agy-cli',
+        model: 'gemini-4-neon',
+        outcome: 'completed',
+        inputTokens: 20_000,
+        cacheReadTokens: 975_000,
+        outputTokens: 5_000,
+        totalTokens: 1_000_000,
+      },
+    ])
+
+    // Session B: Active in-flight turn started at nowMs - 5m; must reconcile prior missed
+    // turn (2M at nowMs - 2h) while NOT reconciling the currently active turn (5M at nowMs - 2m)!
+    const activeSid = 'session-active-inflight'
+    store.upsertManagedSession({
+      sessionId: activeSid,
+      botId: 'bot-main',
+      chatId: 'oc_group_1',
+      routeKey: 'cli_main:oc_group_1:active',
+      trigger: 'mention',
+      createdAtMs: nowMs - 3 * hourMs,
+      lastActivityMs: nowMs - 2 * 60_000,
+    })
+    store.upsertExternalSessionLink('agy-ext-active', activeSid, 'agy', nowMs - 2 * 60_000)
+
+    const fakePersistence = {
+      open: async (id: string) => {
+        const events = persistedLogs.get(id)
+        if (!events) throw new Error('ENOENT')
+        return {
+          header: { agentPreset: 'agy' },
+          read: async (offset = 0, len = 300) => ({ events: events.slice(offset, offset + len) }),
+          close: async () => {},
+        }
+      },
+    }
+
+    const fakeCtx = {
+      on: () => () => {},
+      get: (name: string) => (name === 'sessionPersistence' ? fakePersistence : undefined),
+    } as unknown as Context
+
+    const svc = new ObservabilityService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      startedAtMs: nowMs - 24 * hourMs,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        drained: false,
+        activeTurns: [
+          {
+            id: 'turn-live-1',
+            botId: 'bot-main',
+            chatId: 'oc_group_1',
+            sessionId: activeSid,
+            trigger: 'mention',
+            startedAtMs: nowMs - 5 * 60_000,
+          },
+        ],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        totalInFlight: 1,
+        persistedPendingTurns: 0,
+        pid: process.pid,
+        startedAtMs: nowMs - 24 * hourMs,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 1, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 0,
+      readExternalUsageLedger: (runtimeId, externalId, opts) => {
+        if (runtimeId !== 'agy') return undefined
+        if (externalId === 'agy-ext-steered') {
+          const all = [
+            {
+              timestampMs: dec2Ts,
+              usage: {
+                inputTokens: 200_000,
+                cacheReadTokens: 7_750_000,
+                outputTokens: 50_000,
+                totalTokens: 8_000_000,
+              },
+            },
+            {
+              timestampMs: dec3Hr0Ts,
+              usage: {
+                inputTokens: 500_000,
+                cacheReadTokens: 29_400_000,
+                outputTokens: 100_000,
+                reasoningTokens: 40_000,
+                totalTokens: 30_000_000,
+              },
+            },
+            {
+              timestampMs: dec3Hr1Ts,
+              usage: {
+                inputTokens: 220_000,
+                cacheReadTokens: 12_725_000,
+                outputTokens: 55_000,
+                reasoningTokens: 20_000,
+                totalTokens: 13_000_000,
+              },
+            },
+          ].filter((e) => (opts?.untilMs === undefined ? true : e.timestampMs < opts.untilMs))
+          return {
+            externalId,
+            entries: all,
+            totalUsage: all.reduce(
+              (acc, e) => ({
+                inputTokens: acc.inputTokens + e.usage.inputTokens,
+                outputTokens: acc.outputTokens + e.usage.outputTokens,
+                cacheReadTokens: (acc.cacheReadTokens ?? 0) + (e.usage.cacheReadTokens ?? 0),
+                reasoningTokens: (acc.reasoningTokens ?? 0) + (e.usage.reasoningTokens ?? 0),
+                totalTokens: (acc.totalTokens ?? 0) + (e.usage.totalTokens ?? 0),
+              }),
+              { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, totalTokens: 0 },
+            ),
+          }
+        }
+        if (externalId === 'agy-ext-active') {
+          const all = [
+            {
+              timestampMs: nowMs - 2 * hourMs,
+              usage: {
+                inputTokens: 50_000,
+                cacheReadTokens: 1_940_000,
+                outputTokens: 10_000,
+                totalTokens: 2_000_000,
+              },
+            },
+            {
+              timestampMs: nowMs - 2 * 60_000,
+              usage: {
+                inputTokens: 100_000,
+                cacheReadTokens: 4_880_000,
+                outputTokens: 20_000,
+                totalTokens: 5_000_000,
+              },
+            },
+          ].filter((e) => (opts?.untilMs === undefined ? true : e.timestampMs < opts.untilMs))
+          return {
+            externalId,
+            entries: all,
+            totalUsage: all.reduce(
+              (acc, e) => ({
+                inputTokens: acc.inputTokens + e.usage.inputTokens,
+                outputTokens: acc.outputTokens + e.usage.outputTokens,
+                cacheReadTokens: (acc.cacheReadTokens ?? 0) + (e.usage.cacheReadTokens ?? 0),
+                totalTokens: (acc.totalTokens ?? 0) + (e.usage.totalTokens ?? 0),
+              }),
+              { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 },
+            ),
+          }
+        }
+        return undefined
+      },
+    })
+
+    await svc.triggerBackfill()
+    // Re-run with meta flag reset to verify strict INSERT OR IGNORE idempotency
+    store.db.setMeta('observability_external_usage_reconcile_7d_v1', '0')
+    await svc.triggerBackfill()
+
+    const agg7d = store.queryObservabilityAggregate({ window: '7d', botId: 'bot-main', nowMs })
+    // Expected:
+    //  - oldSid (#421 beyond legacy 400 cap): 1_005_000
+    //  - steeredSid: 8_000_000 (Dec 2) + 1_000_000 (recorded Dec 3) + 42_000_000 (reconciled Dec 3) = 51_000_000
+    //  - activeSid: 2_000_000 (prior turn only; 5_000_000 live turn excluded via untilMs cap!)
+    expect(agg7d.current.totalTokens).toBe(54_005_000)
+
+    // Verify daily rollups match telemetry_usage_events 100%
+    const rollupSum = store.db
+      .prepare('SELECT SUM(total_tokens) AS tot FROM telemetry_daily_rollups')
+      .get() as { tot: number }
+    expect(Number(rollupSum.tot)).toBe(54_005_000)
+
+    // Verify sender attribution preserved on reconciled rows
+    const aliceRow = agg7d.senderRanking.find((s) => s.senderName === 'Alice')
+    expect(aliceRow?.totalTokens).toBe(51_000_000)
+    expect(store.db.getMeta('observability_external_usage_reconcile_7d_v1')).toBe('1')
+
     store.close()
   })
 })

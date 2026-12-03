@@ -1,6 +1,7 @@
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { TokenUsage, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import {
   AcpRuntimeClient,
@@ -32,9 +33,13 @@ import {
 import {
   ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
+  buildAgyIsolatedAppDataDirName,
   detectAcpExecutorError,
+  resolveAgyGeminiDir,
   resolveDefaultInstanceScopeKey,
 } from './acp-pool.js'
+import { AgyLiveUsageReconciler, readAgyUsageLedger } from './agy-usage-ledger.js'
+import { mergeTokenUsage, normalizeDisjointTokenUsage } from './usage-math.js'
 import {
   contextWindowFor,
   expandRuntimeCwd,
@@ -146,13 +151,20 @@ function launchOptions(
   }
 }
 
-async function executeAcpHandleTurn(
+export interface TurnUsageReconcileContext {
+  readonly reconciler: AgyLiveUsageReconciler
+  readonly appDataDir: string
+  readonly externalId: string
+}
+
+export async function executeAcpHandleTurn(
   ctx: Context,
   agent: ExternalAgent,
   handle: Pick<AcpSessionHandle, 'setModel' | 'setThoughtLevel' | 'runTurn'>,
   request: ExternalTurnRequest,
   onEvent: (event: ExternalTurnEvent) => void,
   signal: AbortSignal,
+  reconcile?: TurnUsageReconcileContext,
 ): Promise<ExternalTurnRunResult> {
   if (request.modelChangedSinceStart) {
     if (request.model) {
@@ -161,22 +173,64 @@ async function executeAcpHandleTurn(
     await handle.setThoughtLevel(request.reasoningEffort ?? '')
   }
   const promptBlocks = await extractAcpPromptBlocks(ctx, request.messages, signal)
+  const baseline = reconcile
+    ? reconcile.reconciler.beginTurn(reconcile.appDataDir, reconcile.externalId)
+    : undefined
+  let acpEmittedUsage: TokenUsage | undefined
   let lastStepText = ''
-  const res = await handle.runTurn(
-    promptBlocks,
-    {
-      onEvent: (event) => {
-        if (event.type === 'tool-start' || event.type === 'tool-complete') {
-          lastStepText = ''
-        } else if (event.type === 'text-delta') {
-          lastStepText += event.text
-        }
-        onEvent(event)
+  let res: Awaited<ReturnType<typeof handle.runTurn>>
+  try {
+    res = await handle.runTurn(
+      promptBlocks,
+      {
+        onEvent: (event) => {
+          if (event.type === 'tool-start' || event.type === 'tool-complete') {
+            lastStepText = ''
+          } else if (event.type === 'text-delta') {
+            lastStepText += event.text
+          } else if (reconcile && event.type === 'usage') {
+            const normalized = normalizeDisjointTokenUsage(event.usage)
+            acpEmittedUsage = acpEmittedUsage
+              ? mergeTokenUsage(acpEmittedUsage, normalized)
+              : normalized
+            return
+          }
+          onEvent(event)
+        },
+        onPermission: (req, sig) => bridgeAcpPermission(ctx, agent, req, sig),
       },
-      onPermission: (req, sig) => bridgeAcpPermission(ctx, agent, req, sig),
-    },
-    signal,
-  )
+      signal,
+    )
+  } catch (err) {
+    if (reconcile && baseline) {
+      const reconciled = reconcile.reconciler.reconcileTurnEnd(
+        reconcile.appDataDir,
+        reconcile.externalId,
+        baseline,
+        acpEmittedUsage,
+      )
+      if (reconciled) {
+        onEvent({ type: 'usage', usage: reconciled })
+      }
+    }
+    throw err
+  }
+
+  let effectiveUsage = res.usage
+  if (reconcile && baseline) {
+    const rawAcpUsage = acpEmittedUsage ?? res.usage
+    const reconciled = reconcile.reconciler.reconcileTurnEnd(
+      reconcile.appDataDir,
+      reconcile.externalId,
+      baseline,
+      rawAcpUsage,
+    )
+    effectiveUsage = reconciled
+    if (reconciled) {
+      onEvent({ type: 'usage', usage: reconciled })
+    }
+  }
+
   const interrupted = res.stopReason === 'cancelled' || signal.aborted
   if (!interrupted) {
     const executorError = detectAcpExecutorError(lastStepText)
@@ -184,13 +238,13 @@ async function executeAcpHandleTurn(
       return {
         status: 'failed',
         errorMessage: executorError,
-        ...(res.usage ? { usage: res.usage } : {}),
+        ...(effectiveUsage ? { usage: effectiveUsage } : {}),
       }
     }
   }
   return {
     status: interrupted ? 'interrupted' : 'completed',
-    ...(res.usage ? { usage: res.usage } : {}),
+    ...(effectiveUsage ? { usage: effectiveUsage } : {}),
   }
 }
 
@@ -269,6 +323,7 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
 class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
   readonly kind: string
   private sessionHandle?: AcpSessionHandle
+  private appDataDir?: string
   private releaseHandle?: () => Promise<void>
 
   constructor(
@@ -277,6 +332,8 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     private readonly pool: AcpRuntimePool,
     spec: ExternalRuntimeSpec,
     private readonly profile?: ExternalRuntimeProfile,
+    private readonly agyReconciler?: AgyLiveUsageReconciler,
+    private readonly instanceScopeKey?: string,
   ) {
     this.kind = spec.id
   }
@@ -296,6 +353,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     if (this.releaseHandle) {
       await this.releaseHandle().catch(() => {})
       this.sessionHandle = undefined
+      this.appDataDir = undefined
       this.releaseHandle = undefined
     }
     const opened = await this.pool.openSession(
@@ -309,6 +367,14 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       (msg) => this.ctx.logger.warn(msg),
     )
     this.sessionHandle = opened.handle
+    this.appDataDir =
+      opened.appDataDir ??
+      (this.kind === 'agy' && this.instanceScopeKey
+        ? join(
+            resolveAgyGeminiDir(),
+            buildAgyIsolatedAppDataDirName(this.instanceScopeKey, this.profile?.id),
+          )
+        : undefined)
     this.releaseHandle = opened.release
     return opened.handle.sessionId
   }
@@ -321,6 +387,14 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     if (!this.sessionHandle) {
       throw new Error(`Pooled ACP driver for "${this.kind}" called runTurn before ensureConnected()`)
     }
+    const reconcile =
+      this.agyReconciler && this.appDataDir && this.sessionHandle.sessionId
+        ? {
+            reconciler: this.agyReconciler,
+            appDataDir: this.appDataDir,
+            externalId: this.sessionHandle.sessionId,
+          }
+        : undefined
     return await executeAcpHandleTurn(
       this.ctx,
       this.agent,
@@ -328,6 +402,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       request,
       onEvent,
       signal,
+      reconcile,
     )
   }
 
@@ -387,13 +462,16 @@ export function createAcpRuntime(
     )
   }
 
+  const instanceScopeKey = resolveDefaultInstanceScopeKey(options.dataDir)
+  const agyReconciler = spec.id === 'agy' ? new AgyLiveUsageReconciler() : undefined
+
   const pool =
     options.pool ??
     compatibleReclaimedPool ??
     (spec.poolProcesses
       ? new AcpRuntimePool({
           spec,
-          instanceScopeKey: resolveDefaultInstanceScopeKey(options.dataDir),
+          instanceScopeKey,
           ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
           ...(options.onWarn ? { logger: options.onWarn } : {}),
           ...(legacyPredecessorPool ? { predecessorPool: legacyPredecessorPool } : {}),
@@ -475,14 +553,35 @@ export function createAcpRuntime(
     },
     createDriver: ({ ctx, agent, profile }) =>
       pool
-        ? new PooledAcpDriverAdapter(ctx, agent, pool, spec, profile)
+        ? new PooledAcpDriverAdapter(
+            ctx,
+            agent,
+            pool,
+            spec,
+            profile,
+            agyReconciler,
+            instanceScopeKey,
+          )
         : new DedicatedAcpDriverAdapter(ctx, agent, spec, profile),
+    ...(spec.id === 'agy'
+      ? {
+          readExternalUsageLedger: (externalId: string, opts?: { readonly sinceMs?: number; readonly untilMs?: number }) =>
+            readAgyUsageLedger(externalId, {
+              scopeKey: instanceScopeKey,
+              ...(opts?.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
+              ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
+            }),
+        }
+      : {}),
     ...(pool
       ? {
           invalidateProfile: (profileId?: string) => pool.invalidateProfile(profileId),
           disposeForHotReload: (scopeKey: string) =>
             stashAcpPoolForHotReload(scopeKey, spec.id, pool),
-          dispose: () => pool.disposeAll(),
+          dispose: async () => {
+            agyReconciler?.clear()
+            await pool.disposeAll()
+          },
         }
       : {}),
   }

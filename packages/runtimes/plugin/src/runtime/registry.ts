@@ -9,6 +9,7 @@ import type {
   ExternalRuntimeProfileCapabilities,
   ExternalRuntimeProfileInput,
   ExternalRuntimeProfilePublicView,
+  ExternalUsageLedgerSnapshot,
 } from '../types.js'
 import { createAcpRuntime } from './acp-runtime.js'
 import { createCodexRuntime } from './codex-runtime.js'
@@ -325,6 +326,20 @@ export class ExternalRuntimeRegistry {
     return this.externalSessionIndex.get(ext)
   }
 
+  readExternalUsageLedger(
+    runtimeId: string,
+    externalId: string,
+    options?: { readonly sinceMs?: number; readonly untilMs?: number },
+  ): ExternalUsageLedgerSnapshot | undefined {
+    const cleanRuntime = runtimeId.trim()
+    const cleanExternalId = externalId.trim()
+    if (!cleanRuntime || !cleanExternalId) return undefined
+    const def = this.resolve(cleanRuntime)
+    if (!def) return undefined
+    const baseDef = (def.parentRuntimeId ? this.runtimes.get(def.parentRuntimeId) : undefined) ?? def
+    return baseDef.readExternalUsageLedger?.(cleanExternalId, options)
+  }
+
   async dispose(options: ExternalRuntimeRegistryDisposeOptions = {}): Promise<void> {
     const preserve = Boolean(options.preserveForHotReload && options.handoffScopeKey)
     if (!preserve) {
@@ -492,6 +507,14 @@ export class ExternalRuntimeRegistry {
       ...(base.upgradedPoolAcrossHotReload ? { upgradedPoolAcrossHotReload: true } : {}),
       ...(base.resolveProfileDefaults
         ? { resolveProfileDefaults: (p) => base.resolveProfileDefaults!(p) }
+        : {}),
+      ...(base.readExternalUsageLedger
+        ? {
+            readExternalUsageLedger: (
+              externalId: string,
+              opts?: { readonly sinceMs?: number; readonly untilMs?: number },
+            ) => base.readExternalUsageLedger!(externalId, opts),
+          }
         : {}),
       probeModels: () => base.probeModels(profile),
       createDriver: (host) => base.createDriver({ ...host, profile: host.profile ?? profile }),
