@@ -563,6 +563,8 @@ export class LarkBridgeManager {
       getDiagnosticAlerts: () => this.getDiagnostics().alerts,
       getConfiguredScheduleCount: () =>
         this.store.listScheduleBindings().filter((s) => s.enabled).length,
+      readExternalUsageLedger: (runtimeId, externalId, opts) =>
+        this.runtimes.readExternalUsageLedger(runtimeId, externalId, opts),
     })
   }
 

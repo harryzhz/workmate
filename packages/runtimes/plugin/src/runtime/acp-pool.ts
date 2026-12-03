@@ -437,7 +437,11 @@ export class AcpRuntimePool {
     profile: ExternalRuntimeProfile | undefined,
     startOptions: AcpStartOptions,
     logger?: (message: string) => void,
-  ): Promise<{ readonly handle: AcpSessionHandle; readonly release: () => Promise<void> }> {
+  ): Promise<{
+    readonly handle: AcpSessionHandle
+    readonly appDataDir?: string
+    readonly release: () => Promise<void>
+  }> {
     if (this.disposed) {
       throw new Error(`ACP pool for "${this.spec.id}" has been disposed`)
     }
@@ -454,6 +458,10 @@ export class AcpRuntimePool {
       )
     }
 
+    const appDataDir = entry.agyIsolation
+      ? join(entry.agyIsolation.geminiDir, entry.agyIsolation.appDataDirName)
+      : undefined
+
     try {
       const handle = await entry.client.openSession(startOptions)
       if (this.disposed) {
@@ -464,6 +472,7 @@ export class AcpRuntimePool {
       let released = false
       return {
         handle,
+        ...(appDataDir ? { appDataDir } : {}),
         release: async () => {
           if (released) return
           released = true

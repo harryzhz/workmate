@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { ReasoningEffortId, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import { resolveHostAgentPresets } from './hot-reload-handoff.js'
 import { buildRuntimeConcurrencyKey } from './runtime-concurrency.js'
@@ -147,6 +147,19 @@ interface RawExposedPresetRow {
   readonly defaultReasoningEffort?: string
 }
 
+export interface ExternalUsageLedgerEntry {
+  readonly timestampMs: number
+  readonly usage: TokenUsage
+  readonly isSubagent?: boolean
+  readonly model?: string
+}
+
+export interface ExternalUsageLedgerSnapshot {
+  readonly externalId: string
+  readonly totalUsage: TokenUsage
+  readonly entries: readonly ExternalUsageLedgerEntry[]
+}
+
 interface ExternalRuntimeDirectory {
   list(): readonly ExternalRuntimeSummary[]
   get(id: string): ExternalRuntimeSummary | undefined
@@ -169,6 +182,11 @@ interface ExternalRuntimeDirectory {
     profileId?: string,
   ): Promise<readonly ExternalModelMeta[]>
   resolveSessionIdByExternalId?(externalId: string): string | undefined
+  readExternalUsageLedger?(
+    runtimeId: string,
+    externalId: string,
+    options?: { readonly sinceMs?: number; readonly untilMs?: number },
+  ): ExternalUsageLedgerSnapshot | undefined
 }
 
 interface AgentPresetRow {
@@ -908,6 +926,17 @@ export class RuntimeCatalog {
     const clean = externalId.trim()
     if (!clean) return undefined
     return this.directory()?.resolveSessionIdByExternalId?.(clean)
+  }
+
+  readExternalUsageLedger(
+    runtimeId: string,
+    externalId: string,
+    options?: { readonly sinceMs?: number; readonly untilMs?: number },
+  ): ExternalUsageLedgerSnapshot | undefined {
+    const cleanRuntime = runtimeId.trim()
+    const cleanExternal = externalId.trim()
+    if (!cleanRuntime || !cleanExternal) return undefined
+    return this.directory()?.readExternalUsageLedger?.(cleanRuntime, cleanExternal, options)
   }
 
   private directory(): ExternalRuntimeDirectory | undefined {
