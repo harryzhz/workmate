@@ -32,6 +32,7 @@ function createMockRuntimeCtx() {
   const disposedSessions: string[] = []
   const archivedSessions: string[] = []
   let releaseTurn: ((replyText: string) => void) | undefined
+  let emitInCurrentTurn: ((event: SessionEvent) => void) | undefined
   let onTurnStarted: ((sessionId: string) => void) | undefined
 
   const emit = (session: Session, event: SessionEvent) => {
@@ -90,7 +91,15 @@ function createMockRuntimeCtx() {
               data: { id: userMsg.id, turn },
             } as unknown as SessionEvent)
             onTurnStarted?.(opts.sessionId)
+            emitInCurrentTurn = (event: SessionEvent) => {
+              const data = (event.data ?? {}) as Record<string, unknown>
+              emit(session, {
+                ...event,
+                data: { turn, ...data },
+              } as unknown as SessionEvent)
+            }
             releaseTurn = (replyText: string) => {
+              emitInCurrentTurn = undefined
               emit(session, {
                 type: 'assistant/message',
                 data: {
@@ -126,6 +135,10 @@ function createMockRuntimeCtx() {
     archivedSessions,
     setOnTurnStarted: (cb: (sessionId: string) => void) => {
       onTurnStarted = cb
+    },
+    emitCurrentTurnEvent: (event: SessionEvent) => {
+      if (!emitInCurrentTurn) throw new Error('no active turn to emit event into')
+      emitInCurrentTurn(event)
     },
     finishCurrentTurn: (replyText: string) => {
       const fn = releaseTurn
@@ -1371,6 +1384,263 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
     await turnCP
 
     expect(sentTexts).toEqual(['第一条回复', '健康的新追问已回复'])
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('blocks accidental silence after an unsent substantive reply on active-thread wakeup, delivers the buffered reply on trailing <no_reply/>, and honors explicit --force', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const runtime = createMockRuntimeCtx()
+    const manager = new LarkBridgeManager(
+      runtime.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: 'http://127.0.0.1:3880',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+      },
+      store,
+    )
+
+    store.upsertBot({
+      id: 'bot-unsent-guard',
+      name: 'GuardBot',
+      larkAppId: 'cli_unsent_guard',
+      larkAppSecret: 'mock-secret-value',
+      defaultWorkingDir: dir,
+      agentPreset: 'standard',
+      useInteractiveCard: false,
+      sendIntermediateMessages: false,
+      receivedReactionEmoji: 'NONE',
+    })
+    store.upsertGroup({
+      botId: 'bot-unsent-guard',
+      chatId: 'oc_unsent_guard',
+      chatName: '测试协作群',
+      enabled: true,
+    })
+
+    const sentTexts: string[] = []
+    const sendReply = vi.fn().mockImplementation(async (params: { text?: string }) => {
+      sentTexts.push(params.text ?? '')
+      return {
+        messageId: `om_ug_reply_${sentTexts.length}`,
+        rootId: 'om_ug_root',
+        threadId: 'omt_ug_1',
+      }
+    })
+    const fakeTransport = {
+      state: { botOpenId: 'ou_bot_ug', connected: true },
+      addReaction: vi.fn().mockResolvedValue(undefined),
+      removeReaction: vi.fn().mockResolvedValue(undefined),
+      sendReply,
+    } as unknown as LarkBotTransport
+
+    let sessionId = ''
+    let nextTurnResolve: (() => void) | undefined
+    const waitNextTurn = () =>
+      new Promise<void>((resolve) => {
+        nextTurnResolve = resolve
+      })
+    runtime.setOnTurnStarted((sid) => {
+      sessionId = sid
+      nextTurnResolve?.()
+      nextTurnResolve = undefined
+    })
+
+    // Seed active thread with an initial @mention turn
+    const seedReady = waitNextTurn()
+    const seedP = manager.inbound.handleInbound('bot-unsent-guard', fakeTransport, {
+      botId: 'bot-unsent-guard',
+      larkAppId: 'cli_unsent_guard',
+      botOpenId: 'ou_bot_ug',
+      messageId: 'om_ug_root',
+      chatId: 'oc_unsent_guard',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '@GuardBot 准备发布',
+      rawContent: '{"text":"@GuardBot 准备发布"}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_ug', name: 'GuardBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await seedReady
+    runtime.finishCurrentTurn('准备就绪')
+    await seedP
+
+    // 1. Active-thread turn emits substantive report, then background wakeup calls silence without --force + outputs <no_reply/>
+    const turn1Ready = waitNextTurn()
+    const turn1P = manager.inbound.handleInbound('bot-unsent-guard', fakeTransport, {
+      botId: 'bot-unsent-guard',
+      larkAppId: 'cli_unsent_guard',
+      botOpenId: 'ou_bot_ug',
+      messageId: 'om_ug_followup_1',
+      rootId: 'om_ug_root',
+      threadId: 'omt_ug_1',
+      chatId: 'oc_unsent_guard',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '好了',
+      rawContent: '{"text":"好了"}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await turn1Ready
+
+    runtime.emitCurrentTurnEvent({
+      type: 'tool/call',
+      data: { step: 1, callId: 'bg_done', name: 'bash', arguments: '{"command":"check-ci"}' },
+    } as unknown as SessionEvent)
+    runtime.emitCurrentTurnEvent({
+      type: 'tool/result',
+      data: {
+        step: 1,
+        message: { role: 'tool', toolCallId: 'bg_done', content: [{ type: 'text', text: 'all_passed' }] },
+      },
+    } as unknown as SessionEvent)
+    runtime.emitCurrentTurnEvent({
+      type: 'assistant/message',
+      data: {
+        step: 2,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: '推送和提 PR 已搞定：4 项检查全部通过。' }],
+        },
+      },
+    } as unknown as SessionEvent)
+
+    const blockedRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
+      method: 'POST',
+      path: '/api/workmate/agent/silence',
+      body: { sessionId, reason: '后台任务通知与刚才汇报一致，无需重复发送' },
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+    })
+    expect(blockedRes.status).toBe(200)
+    expect(blockedRes.payload).toMatchObject({
+      ok: true,
+      silenced: false,
+      code: 'pending_reply_not_delivered',
+      source: 'interactive',
+      pendingReplyChars: '推送和提 PR 已搞定：4 项检查全部通过。'.length,
+    })
+
+    // Even if the model still emits `<no_reply/>` afterward, the unsent substantive report is delivered!
+    runtime.finishCurrentTurn('<no_reply/>')
+    await turn1P
+    expect(sentTexts).toEqual(['准备就绪', '推送和提 PR 已搞定：4 项检查全部通过。'])
+
+    // 2. Explicit `force: true` overrides the guard and cleanly silences the turn
+    const turn2Ready = waitNextTurn()
+    const turn2P = manager.inbound.handleInbound('bot-unsent-guard', fakeTransport, {
+      botId: 'bot-unsent-guard',
+      larkAppId: 'cli_unsent_guard',
+      botOpenId: 'ou_bot_ug',
+      messageId: 'om_ug_followup_2',
+      rootId: 'om_ug_root',
+      threadId: 'omt_ug_1',
+      chatId: 'oc_unsent_guard',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '再帮我看一下',
+      rawContent: '{"text":"再帮我看一下"}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await turn2Ready
+
+    runtime.emitCurrentTurnEvent({
+      type: 'assistant/message',
+      data: {
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '草稿结论，后经复核无需发送。' }] },
+      },
+    } as unknown as SessionEvent)
+
+    const forcedRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
+      method: 'POST',
+      path: '/api/workmate/agent/silence',
+      body: { sessionId, reason: '显式确认整轮静默丢弃', force: true },
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+    })
+    expect(forcedRes.status).toBe(200)
+    expect((forcedRes.payload as { silenced: boolean }).silenced).toBe(true)
+
+    runtime.finishCurrentTurn('<no_reply/>')
+    await turn2P
+    expect(sentTexts).toEqual(['准备就绪', '推送和提 PR 已搞定：4 项检查全部通过。'])
+
+    // 3. Provisional wait text emitted right after a built-in `schedule` timer is NOT blocked by the guard
+    const turn3Ready = waitNextTurn()
+    const turn3P = manager.inbound.handleInbound('bot-unsent-guard', fakeTransport, {
+      botId: 'bot-unsent-guard',
+      larkAppId: 'cli_unsent_guard',
+      botOpenId: 'ou_bot_ug',
+      messageId: 'om_ug_followup_3',
+      rootId: 'om_ug_root',
+      threadId: 'omt_ug_1',
+      chatId: 'oc_unsent_guard',
+      chatType: 'group',
+      msgType: 'text',
+      senderOpenId: 'ou_user_1',
+      senderType: 'user',
+      text: '先盯着，没问题就不用回我',
+      rawContent: '{"text":"先盯着，没问题就不用回我"}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    })
+    await turn3Ready
+
+    runtime.emitCurrentTurnEvent({
+      type: 'tool/call',
+      data: {
+        step: 1,
+        callId: 'sched_wait',
+        name: 'schedule',
+        arguments: JSON.stringify({ DurationSeconds: 60, Prompt: 'Check pipeline' }),
+      },
+    } as unknown as SessionEvent)
+    runtime.emitCurrentTurnEvent({
+      type: 'tool/result',
+      data: {
+        step: 1,
+        message: { role: 'tool', toolCallId: 'sched_wait', content: [{ type: 'text', text: 'scheduled' }] },
+      },
+    } as unknown as SessionEvent)
+    runtime.emitCurrentTurnEvent({
+      type: 'assistant/message',
+      data: {
+        step: 2,
+        message: { role: 'assistant', content: [{ type: 'text', text: '已设置 1 分钟后复查，请稍候。' }] },
+      },
+    } as unknown as SessionEvent)
+
+    const waitSilenceRes = await dispatchLarkApiRequest(runtime.ctx, manager, {
+      method: 'POST',
+      path: '/api/workmate/agent/silence',
+      body: { sessionId, reason: '复查无异常，静默结束' },
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+    })
+    expect(waitSilenceRes.status).toBe(200)
+    expect((waitSilenceRes.payload as { silenced: boolean }).silenced).toBe(true)
+
+    runtime.finishCurrentTurn('<no_reply/>')
+    await turn3P
+    expect(sentTexts).toEqual(['准备就绪', '推送和提 PR 已搞定：4 项检查全部通过。'])
 
     await manager.stop()
     store.close()

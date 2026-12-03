@@ -43,7 +43,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate members [--bot <botId>] [--chat <chatId>] [--query <关键词>]
   workmate users search <query> [--bot <botId>]
   workmate send [text] [选项]
-  workmate silence [--reason <原因>] [--session <id>]
+  workmate silence [--reason <原因>] [--force] [--session <id>]
   workmate approval request --tool <名称> [--reason <说明>] [--timeout <秒>] [--session <id>]
   workmate approval list
   workmate ask --question <问题> [--header <标题>] [--detail <说明>] [--option <选项>] [--multi-select] [--timeout <秒>] [--session <id>]
@@ -1810,10 +1810,12 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
 
   if (cmd === 'silence') {
     const reason = String(flags.reason ?? positionals.slice(1).join(' ')).trim() || undefined
+    const force = Boolean(flags.force)
     printJson(
       await apiRequest(endpoint, 'POST', '/agent/silence', {
         ...(sessionId ? { sessionId } : {}),
         ...(reason ? { reason } : {}),
+        ...(force ? { force: true } : {}),
       }),
     )
     return

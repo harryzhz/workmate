@@ -1127,4 +1127,119 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
     expect(sent).toEqual(['阶段 2（重载窗口内新产生）'])
     expect(tracker.result()).toBe('最终总结')
   })
+
+  it('preserves an earlier unsent substantive reply when a trailing bare <no_reply/> arrives after a closed tool wakeup', () => {
+    const unsentHistory: Array<string | undefined> = []
+    const tracker = new TurnFinalReplyTracker({
+      preserveSubstantiveOnTrailingSentinel: true,
+      onUnsentSubstantiveChange: (text) => unsentHistory.push(text),
+    })
+
+    // Step 1: command completes cleanly before model summarizes
+    tracker.onEvent({
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'bash', arguments: '{"command":"git status"}' },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } },
+    } as unknown as SessionEvent)
+
+    // Step 2: model emits full substantive report with no open tools
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: 'PR #42 已创建，4 项检查全部通过。' }] },
+      },
+    } as unknown as SessionEvent)
+    expect(tracker.unsentSubstantiveReply).toBe('PR #42 已创建，4 项检查全部通过。')
+    expect(unsentHistory).toEqual(['PR #42 已创建，4 项检查全部通过。'])
+
+    // Step 3: async completion notification wakes the same turn; agent mistakenly invokes silence and outputs <no_reply/>
+    tracker.onEvent({
+      type: 'tool/call',
+      data: {
+        turn: 1,
+        step: 3,
+        callId: 'c2',
+        name: 'bash',
+        arguments: '{"command":"workmate silence --reason \\"duplicate task notice\\""}',
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 3,
+        message: { toolCallId: 'c2', content: [{ type: 'text', text: '{"ok":true,"silenced":false}' }] },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 4,
+        message: { content: [{ type: 'text', text: '\n\n<no_reply/>' }] },
+      },
+    } as unknown as SessionEvent)
+
+    expect(tracker.unsentSubstantiveReply).toBe('PR #42 已创建，4 项检查全部通过。')
+    expect(tracker.result()).toBe('PR #42 已创建，4 项检查全部通过。')
+  })
+
+  it('still clears provisional wait text emitted right after a built-in schedule timer when a later step emits <no_reply/>', () => {
+    const cotMirrored: string[] = []
+    const unsentHistory: Array<string | undefined> = []
+    const tracker = new TurnFinalReplyTracker({
+      preserveSubstantiveOnTrailingSentinel: true,
+      onMidTurnStandalone: (text) => cotMirrored.push(text),
+      onUnsentSubstantiveChange: (text) => unsentHistory.push(text),
+    })
+
+    // Built-in schedule tool returns immediately in ACP runtimes, followed by a waiting note
+    tracker.onEvent({
+      type: 'tool/call',
+      data: {
+        turn: 1,
+        step: 1,
+        callId: 'sched_1',
+        name: 'schedule',
+        arguments: JSON.stringify({ DurationSeconds: 120, Prompt: 'Re-check CI' }),
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { toolCallId: 'sched_1', content: [{ type: 'text', text: 'Timer scheduled' }] },
+      },
+    } as unknown as SessionEvent)
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: '已设 2 分钟后复查，请稍候。' }] },
+      },
+    } as unknown as SessionEvent)
+
+    expect(tracker.unsentSubstantiveReply).toBeUndefined()
+    expect(unsentHistory).toEqual([])
+    expect(cotMirrored).toEqual(['已设 2 分钟后复查，请稍候。'])
+
+    // Timer wakes the turn and decides silence is appropriate -> wait note must NOT leak
+    tracker.onEvent({
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 3,
+        message: { content: [{ type: 'text', text: '<no_reply/>' }] },
+      },
+    } as unknown as SessionEvent)
+
+    expect(tracker.result()).toBe('<no_reply/>')
+  })
 })

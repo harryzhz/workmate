@@ -179,6 +179,7 @@ export async function inspectPersistedTurnCompletion(
     ...(includeIntermediate
       ? { onIntermediate: collectMissed, onStandaloneReply: collectMissed }
       : {}),
+    preserveSubstantiveOnTrailingSentinel: true,
   })
   const silenceTracker = new TurnSilenceTracker()
 

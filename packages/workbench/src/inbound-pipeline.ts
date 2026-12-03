@@ -207,8 +207,17 @@ export class InboundPipeline {
   markSessionTurnSilent(
     sessionId: string,
     reason?: string,
-  ): { readonly matched: boolean; readonly turnId?: string; readonly allowSilent: boolean } {
-    return this.registry.markSessionTurnSilent(sessionId, reason)
+    options?: { readonly force?: boolean },
+  ): {
+    readonly matched: boolean
+    readonly turnId?: string
+    readonly allowSilent: boolean
+    readonly blockedByUnsentReply?: boolean
+    readonly unsentReplyText?: string
+  } {
+    return options
+      ? this.registry.markSessionTurnSilent(sessionId, reason, options)
+      : this.registry.markSessionTurnSilent(sessionId, reason)
   }
 
   stagePendingHandoff(

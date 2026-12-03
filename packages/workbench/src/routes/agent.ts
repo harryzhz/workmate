@@ -41,11 +41,16 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: ({ manager, request }) => {
       const extSessionId = request.externalSessionId?.trim() || undefined
-      const body = bodyRecord(request.body) as { sessionId?: string; reason?: string }
+      const body = bodyRecord(request.body) as {
+        sessionId?: string
+        reason?: string
+        force?: unknown
+      }
       const result = manager.agentSilenceTurn({
         ...(body.sessionId ? { sessionId: body.sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
         ...(body.reason ? { reason: body.reason } : {}),
+        ...(body.force === true ? { force: true } : {}),
       })
       return ok({ ok: true, ...result })
     },

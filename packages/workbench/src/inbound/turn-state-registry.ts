@@ -288,6 +288,11 @@ export interface ActiveTurnRecord {
   cotId?: string
   cotMessageId?: string
   cotController?: TurnCotController
+  /**
+   * Unsent substantive standalone reply buffered in this executing turn while mid-turn
+   * Feishu delivery (`sendIntermediateMessages`) is disabled.
+   */
+  unsentSubstantiveReply?: string
   intermediateSentCount: number
   recoveryAttempts: number
   gracefulRecoveryAttempts: number
@@ -660,12 +665,34 @@ export class TurnStateRegistry {
   markSessionTurnSilent(
     sessionId: string,
     reason?: string,
-  ): { readonly matched: boolean; readonly turnId?: string; readonly allowSilent: boolean } {
+    options?: { readonly force?: boolean },
+  ): {
+    readonly matched: boolean
+    readonly turnId?: string
+    readonly allowSilent: boolean
+    readonly blockedByUnsentReply?: boolean
+    readonly unsentReplyText?: string
+  } {
     const matching = this.resolveExecutingActiveTurns(sessionId)
     if (matching.length === 0) return { matched: false, allowSilent: false }
     const first = matching[0]!
     if (matching.some((turn) => !canSilenceTurnByControl(turn))) {
       return { matched: true, turnId: first.id, allowSilent: false }
+    }
+    if (!options?.force) {
+      const totalIntermediateSent = matching.reduce((sum, turn) => sum + turn.intermediateSentCount, 0)
+      const unsentReplyText = matching
+        .find((turn) => Boolean(turn.unsentSubstantiveReply?.trim()))
+        ?.unsentSubstantiveReply?.trim()
+      if (totalIntermediateSent === 0 && unsentReplyText) {
+        return {
+          matched: true,
+          turnId: first.id,
+          allowSilent: true,
+          blockedByUnsentReply: true,
+          unsentReplyText,
+        }
+      }
     }
     const trimmedReason = reason?.trim()
     for (const turn of matching) {
