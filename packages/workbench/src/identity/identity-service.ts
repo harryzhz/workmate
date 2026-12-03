@@ -28,6 +28,9 @@ import {
   IdentityToolConfigSchema,
   validateMemberSlug,
   validateToolName,
+  type BatchToolAuthBeginItem,
+  type BatchToolAuthBeginResult,
+  type BatchToolAuthVerifyResult,
   type IdentityAuditEventRecord,
   type IdentityResolutionErrorCode,
   type IdentityResolveResult,
@@ -500,6 +503,276 @@ export class MemberIdentityService {
       reason: result.message.slice(0, 160),
     })
     return result
+  }
+
+  async beginAuthAll(input: {
+    readonly unionIdOrSlug: string
+    readonly displayName?: string
+    readonly botId?: string
+    readonly force?: boolean
+    readonly signal?: AbortSignal
+  }): Promise<BatchToolAuthBeginResult> {
+    const config = this.getConfig()
+    const member =
+      this.findMember(input.unionIdOrSlug) ??
+      this.ensureMember({
+        unionId: input.unionIdOrSlug,
+        ...(input.displayName ? { displayName: input.displayName } : {}),
+      })
+    const grantMap = new Map(
+      this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
+    )
+    const enabledTools = config.tools.filter((t) => t.enabled)
+    const items: BatchToolAuthBeginItem[] = []
+    const toStart: IdentityToolConfig[] = []
+
+    for (const tool of enabledTools) {
+      const classified = this.classifyToolForBatchBegin(
+        tool,
+        member,
+        grantMap,
+        Boolean(input.force),
+      )
+      if (classified) items.push(classified)
+      else toStart.push(tool)
+    }
+
+    const settled = await Promise.allSettled(
+      toStart.map((tool) =>
+        this.beginAuth({
+          unionIdOrSlug: member.unionId,
+          toolName: tool.name,
+          displayName: member.displayName,
+          ...(input.botId ? { botId: input.botId } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        }),
+      ),
+    )
+
+    for (let i = 0; i < toStart.length; i += 1) {
+      const tool = toStart[i]!
+      const outcome = settled[i]!
+      if (outcome.status === 'fulfilled') {
+        const res = outcome.value
+        items.push({
+          kind: res.status === 'authorized' ? 'already_authorized' : 'started',
+          toolName: tool.name,
+          mode: tool.mode,
+          ...(res.verificationUrl ? { verificationUrl: res.verificationUrl } : {}),
+          ...(res.userCode ? { userCode: res.userCode } : {}),
+          ...(res.deviceCode ? { deviceCode: res.deviceCode } : {}),
+          ...(res.completeToken ? { completeToken: res.completeToken } : {}),
+          ...(res.expiresAtMs !== undefined ? { expiresAtMs: res.expiresAtMs } : {}),
+          message: res.message,
+        })
+      } else {
+        items.push({
+          kind: 'failed',
+          toolName: tool.name,
+          mode: tool.mode,
+          message: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+        })
+      }
+    }
+
+    const order = new Map(enabledTools.map((t, idx) => [t.name, idx]))
+    items.sort((a, b) => (order.get(a.toolName) ?? 999) - (order.get(b.toolName) ?? 999))
+
+    const startedCount = items.filter((i) => i.kind === 'started').length
+    const alreadyAuthorizedCount = items.filter((i) => i.kind === 'already_authorized').length
+    const linkedCount = items.filter((i) => i.kind === 'linked').length
+    const manualCount = items.filter((i) => i.kind === 'manual').length
+    const failedCount = items.filter((i) => i.kind === 'failed').length
+
+    return {
+      ok: failedCount === 0 || startedCount > 0,
+      unionId: member.unionId,
+      memberSlug: member.slug,
+      items,
+      startedCount,
+      alreadyAuthorizedCount,
+      linkedCount,
+      manualCount,
+      failedCount,
+    }
+  }
+
+  async completeAuthAll(input: {
+    readonly unionIdOrSlug: string
+    readonly signal?: AbortSignal
+  }): Promise<BatchToolAuthVerifyResult> {
+    const config = this.getConfig()
+    const member = this.findMember(input.unionIdOrSlug)
+    if (!member) {
+      throw new Error(`Member identity "${input.unionIdOrSlug}" not found`)
+    }
+    const grantMap = new Map(
+      this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
+    )
+    const enabledTools = config.tools.filter((t) => t.enabled)
+
+    const pendingPrimary = enabledTools.filter(
+      (tool) =>
+        tool.mode !== 'token-exchange' &&
+        tool.mode !== 'git' &&
+        grantMap.get(tool.name)?.status === 'pending',
+    )
+    const primaryResults = await this.settleVerifyBatch(member, pendingPrimary, (tool) =>
+      this.completeAuth({
+        unionIdOrSlug: member.unionId,
+        toolName: tool.name,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }),
+    )
+
+    // Auto-verify downstream token-exchange tools whose source tool is now authorized.
+    const refreshedGrants = new Map(
+      this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
+    )
+    const linkedToVerify = enabledTools.filter(
+      (tool) =>
+        tool.mode === 'token-exchange' &&
+        Boolean(tool.exchangeSourceTool) &&
+        refreshedGrants.get(tool.name)?.status !== 'authorized' &&
+        refreshedGrants.get(tool.exchangeSourceTool!)?.status === 'authorized',
+    )
+    const linkedResults = await this.settleVerifyBatch(member, linkedToVerify, (tool) =>
+      this.verifyAuth({
+        unionIdOrSlug: member.unionId,
+        toolName: tool.name,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }),
+    )
+
+    return this.summarizeVerifyBatch(member, [...primaryResults, ...linkedResults], true)
+  }
+
+  async verifyAuthAll(input: {
+    readonly unionIdOrSlug: string
+    readonly signal?: AbortSignal
+  }): Promise<BatchToolAuthVerifyResult> {
+    const config = this.getConfig()
+    const member = this.findMember(input.unionIdOrSlug)
+    if (!member) {
+      throw new Error(`Member identity "${input.unionIdOrSlug}" not found`)
+    }
+    const enabledTools = config.tools.filter((t) => t.enabled)
+    const primaryTools = enabledTools.filter((t) => t.mode !== 'token-exchange')
+    const exchangeTools = enabledTools.filter((t) => t.mode === 'token-exchange')
+
+    const primaryResults = await this.settleVerifyBatch(member, primaryTools, (tool) =>
+      this.verifyAuth({
+        unionIdOrSlug: member.unionId,
+        toolName: tool.name,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }),
+    )
+    const exchangeResults = await this.settleVerifyBatch(member, exchangeTools, (tool) =>
+      this.verifyAuth({
+        unionIdOrSlug: member.unionId,
+        toolName: tool.name,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }),
+    )
+    return this.summarizeVerifyBatch(member, [...primaryResults, ...exchangeResults], false)
+  }
+
+  private classifyToolForBatchBegin(
+    tool: IdentityToolConfig,
+    member: MemberIdentityRecord,
+    grantMap: ReadonlyMap<string, MemberToolGrantRecord>,
+    force: boolean,
+  ): BatchToolAuthBeginItem | undefined {
+    const grant = grantMap.get(tool.name)
+    if (tool.mode === 'git') {
+      const hasAuthor = Boolean(member.gitName?.trim() && member.gitEmail?.trim())
+      return hasAuthor
+        ? {
+            kind: 'already_authorized',
+            toolName: tool.name,
+            mode: tool.mode,
+            ...(member.gitName ? { accountLabel: member.gitName } : {}),
+            message: `已配置 Git 提交身份（${member.gitName}）`,
+          }
+        : {
+            kind: 'manual',
+            toolName: tool.name,
+            mode: tool.mode,
+            message: '发送 /auth git <提交者姓名> <提交者邮箱> 配置提交身份',
+          }
+    }
+    if (tool.mode === 'token-exchange' && tool.exchangeSourceTool) {
+      const sourceAuthorized = grantMap.get(tool.exchangeSourceTool)?.status === 'authorized'
+      return {
+        kind: !force && (grant?.status === 'authorized' || sourceAuthorized)
+          ? 'already_authorized'
+          : 'linked',
+        toolName: tool.name,
+        mode: tool.mode,
+        sourceTool: tool.exchangeSourceTool,
+        message: `随 "${tool.exchangeSourceTool}" 授权自动联动换票生效`,
+      }
+    }
+    if (!force && grant?.status === 'authorized') {
+      return {
+        kind: 'already_authorized',
+        toolName: tool.name,
+        mode: tool.mode,
+        ...(grant.authMeta?.accountLabel ? { accountLabel: grant.authMeta.accountLabel } : {}),
+        message: '已授权，无需重复操作',
+      }
+    }
+    const supportsRemoteBegin =
+      tool.mode === 'lark-cli' || Boolean(tool.authBeginArgs && tool.authBeginArgs.length > 0)
+    if (!supportsRemoteBegin) {
+      return {
+        kind: 'manual',
+        toolName: tool.name,
+        mode: tool.mode,
+        message: `暂不支持一键远程扫码，在沙箱完成登录后发 /auth verify ${tool.name}`,
+      }
+    }
+    return undefined
+  }
+
+  private async settleVerifyBatch(
+    member: MemberIdentityRecord,
+    tools: readonly IdentityToolConfig[],
+    run: (tool: IdentityToolConfig) => Promise<ToolAuthVerifyResult>,
+  ): Promise<ToolAuthVerifyResult[]> {
+    const settled = await Promise.allSettled(tools.map((tool) => run(tool)))
+    return tools.map((tool, idx) => {
+      const outcome = settled[idx]!
+      if (outcome.status === 'fulfilled') return outcome.value
+      return {
+        ok: false,
+        authorized: false,
+        unionId: member.unionId,
+        memberSlug: member.slug,
+        toolName: tool.name,
+        status: 'pending',
+        message: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+      }
+    })
+  }
+
+  private summarizeVerifyBatch(
+    member: MemberIdentityRecord,
+    items: readonly ToolAuthVerifyResult[],
+    emptyIsOk: boolean,
+  ): BatchToolAuthVerifyResult {
+    const authorizedCount = items.filter((r) => r.authorized).length
+    const pendingCount = items.filter((r) => !r.authorized && r.status === 'pending').length
+    const failedCount = items.filter((r) => !r.authorized && r.status !== 'pending').length
+    return {
+      ok: items.length === 0 ? emptyIsOk : failedCount === 0 && pendingCount === 0,
+      unionId: member.unionId,
+      memberSlug: member.slug,
+      items,
+      authorizedCount,
+      pendingCount,
+      failedCount,
+    }
   }
 
   /**

@@ -69,4 +69,4 @@ workmate identity member list
 workmate identity audit --limit 50
 ```
 
-飞书内成员自助命令：`/auth`（查看状态）、`/auth <工具名>`（私聊收授权链接）、`/auth complete <工具名>`、`/auth verify <工具名>`、`/auth git <姓名> <邮箱>`、`/auth reset [工具名]`。
+飞书内成员自助命令：`/auth all`（一键发起全部待授权工具并汇总私聊发链接）、`/auth complete`（一键完成全部挂起授权并自动校验联动换票工具）、`/auth verify`（一键校验全部工具）、`/auth`（查看状态）、`/auth <工具名>`、`/auth git <姓名> <邮箱>`、`/auth reset [工具名]`。

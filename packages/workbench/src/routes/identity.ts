@@ -249,8 +249,20 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
       const unionIdOrSlug = decodeURIComponent(params.unionId ?? '').trim()
       const body = bodyRecord(request.body)
       const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : ''
-      if (!toolName) return ok({ ok: false, error: 'toolName is required' }, 400)
+      const isBatch = body.all === true || !toolName || toolName.toLowerCase() === 'all'
       try {
+        if (isBatch) {
+          const result = await manager.identity.beginAuthAll({
+            unionIdOrSlug,
+            ...(typeof body.displayName === 'string' ? { displayName: body.displayName } : {}),
+            ...(typeof body.botId === 'string' && body.botId.trim()
+              ? { botId: body.botId.trim() }
+              : {}),
+            ...(body.force === true ? { force: true } : {}),
+            ...(request.signal ? { signal: request.signal } : {}),
+          })
+          return ok(result)
+        }
         const result = await manager.identity.beginAuth({
           unionIdOrSlug,
           toolName,
@@ -274,8 +286,15 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
       const unionIdOrSlug = decodeURIComponent(params.unionId ?? '').trim()
       const body = bodyRecord(request.body)
       const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : ''
-      if (!toolName) return ok({ ok: false, error: 'toolName is required' }, 400)
+      const isBatch = body.all === true || !toolName || toolName.toLowerCase() === 'all'
       try {
+        if (isBatch) {
+          const result = await manager.identity.completeAuthAll({
+            unionIdOrSlug,
+            ...(request.signal ? { signal: request.signal } : {}),
+          })
+          return ok(result, result.ok ? 200 : 400)
+        }
         const result = await manager.identity.completeAuth({
           unionIdOrSlug,
           toolName,
@@ -296,8 +315,15 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
       const unionIdOrSlug = decodeURIComponent(params.unionId ?? '').trim()
       const body = bodyRecord(request.body)
       const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : ''
-      if (!toolName) return ok({ ok: false, error: 'toolName is required' }, 400)
+      const isBatch = body.all === true || !toolName || toolName.toLowerCase() === 'all'
       try {
+        if (isBatch) {
+          const result = await manager.identity.verifyAuthAll({
+            unionIdOrSlug,
+            ...(request.signal ? { signal: request.signal } : {}),
+          })
+          return ok(result)
+        }
         const result = await manager.identity.verifyAuth({
           unionIdOrSlug,
           toolName,
