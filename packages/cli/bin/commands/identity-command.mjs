@@ -35,10 +35,12 @@ const IDENTITY_HELP = `用法：workmate identity <子命令> [选项]
   member upsert --union-id <unionId> [--slug <slug>] [--name <姓名>] [--git-name <名>] [--git-email <邮箱>] [--status active|disabled]
                                                        创建或更新成员身份沙箱档案
   member reset <unionId|slug> [--tool <工具名>]        清空成员全部或单个工具的沙箱凭证与授权记录
-  auth begin --member <unionId|slug> --tool <工具名>   为指定成员发起非阻塞远程授权
-  auth complete --member <unionId|slug> --tool <工具名> [--token <codeOrToken>]
-                                                       完成指定成员的挂起授权
-  auth verify --member <unionId|slug> --tool <工具名>  在线校验成员工具授权有效性
+  auth begin --member <unionId|slug> [--tool <工具名>|--all] [--bot <botId>] [--force]
+                                                       为指定成员发起单个或全部非阻塞远程授权
+  auth complete --member <unionId|slug> [--tool <工具名>|--all] [--token <codeOrToken>]
+                                                       完成指定成员单个或全部挂起授权（自动校验联动工具）
+  auth verify --member <unionId|slug> [--tool <工具名>|--all]
+                                                       在线校验成员单个或全部工具授权有效性
   auth grant --member <unionId|slug> --tool <工具名> [--account <标识>]
                                                        管理员手动标记该工具已授权
   audit [--member <unionId>] [--tool <工具名>] [--outcome <allowed|denied|auth_required|error>] [--limit 50]
@@ -281,9 +283,10 @@ export async function handleIdentityCommand({
     const action = positionals[2]
     const member = String(flags.member || positionals[3] || '').trim()
     const toolName = String(flags.tool || positionals[4] || '').trim()
-    if (!action || !member || !toolName) {
+    const isAll = Boolean(flags.all) || !toolName || toolName.toLowerCase() === 'all'
+    if (!action || !member) {
       throw new Error(
-        '用法：workmate identity auth <begin|complete|verify|grant> --member <unionId|slug> --tool <工具名>',
+        '用法：workmate identity auth <begin|complete|verify|grant> --member <unionId|slug> [--tool <工具名>|--all]',
       )
     }
     const basePath = `/identity/members/${encodeURIComponent(member)}/auth`
@@ -293,7 +296,12 @@ export async function handleIdentityCommand({
           endpoint,
           'POST',
           `${basePath}/begin`,
-          { toolName, ...(typeof flags.name === 'string' ? { displayName: flags.name } : {}) },
+          {
+            ...(isAll ? { all: true } : { toolName }),
+            ...(typeof flags.name === 'string' ? { displayName: flags.name } : {}),
+            ...(typeof flags.bot === 'string' ? { botId: flags.bot.trim() } : {}),
+            ...(flags.force ? { force: true } : {}),
+          },
           adminHeaders(),
           { retryOnReload: false },
         ),
@@ -306,7 +314,10 @@ export async function handleIdentityCommand({
           endpoint,
           'POST',
           `${basePath}/complete`,
-          { toolName, ...(typeof flags.token === 'string' ? { token: flags.token } : {}) },
+          {
+            ...(isAll ? { all: true } : { toolName }),
+            ...(typeof flags.token === 'string' ? { token: flags.token } : {}),
+          },
           adminHeaders(),
           { retryOnReload: false },
         ),
@@ -319,7 +330,7 @@ export async function handleIdentityCommand({
           endpoint,
           'POST',
           `${basePath}/verify`,
-          { toolName },
+          isAll ? { all: true } : { toolName },
           adminHeaders(),
           { retryOnReload: false },
         ),
@@ -327,6 +338,9 @@ export async function handleIdentityCommand({
       return
     }
     if (action === 'grant') {
+      if (!toolName || toolName.toLowerCase() === 'all') {
+        throw new Error('用法：workmate identity auth grant --member <unionId|slug> --tool <工具名> [--account <标识>]')
+      }
       printJson(
         await apiRequest(
           endpoint,

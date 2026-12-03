@@ -1,6 +1,10 @@
 import type { LarkBotConfig } from '@workmate/channel-lark'
 import type { MemberIdentityService } from './identity-service.js'
-import type { MemberToolGrantStatus } from './types.js'
+import type {
+  BatchToolAuthBeginResult,
+  BatchToolAuthVerifyResult,
+  MemberToolGrantStatus,
+} from './types.js'
 
 export interface SlashAuthInput {
   readonly bot: LarkBotConfig
@@ -55,6 +59,91 @@ async function deliverPrivateAuthMessage(
   }
 }
 
+function formatBatchBeginDm(res: BatchToolAuthBeginResult): string {
+  const started = res.items.filter((i) => i.kind === 'started')
+  const linked = res.items.filter((i) => i.kind === 'linked')
+  const already = res.items.filter((i) => i.kind === 'already_authorized')
+  const manual = res.items.filter((i) => i.kind === 'manual')
+  const failed = res.items.filter((i) => i.kind === 'failed')
+
+  const lines: string[] = [`你的成员身份沙箱一键授权指引（沙箱：${res.memberSlug}）：`]
+
+  if (started.length > 0) {
+    lines.push('', `请依次打开以下 ${started.length} 个本人专属链接完成授权：`)
+    for (const item of started) {
+      lines.push(`• ${item.toolName}`)
+      if (item.verificationUrl) lines.push(`  链接：${item.verificationUrl}`)
+      if (item.userCode) lines.push(`  验证码：${item.userCode}`)
+      if (!item.verificationUrl) lines.push(`  说明：${item.message}`)
+    }
+    lines.push('', '全部点击确认后，直接发送一条 `/auth complete` 即可一键完成全部收尾！')
+  }
+
+  if (linked.length > 0) {
+    lines.push(
+      '',
+      '自动联动工具（无需单独授权）：',
+      ...linked.map((i) => `• ${i.toolName}：${i.message}`),
+    )
+  }
+
+  if (already.length > 0) {
+    lines.push(
+      '',
+      `已就绪（${already.length} 项）：${already.map((i) => i.toolName).join('、')}`,
+    )
+  }
+
+  if (manual.length > 0) {
+    lines.push('', '其他可选补充：', ...manual.map((i) => `• ${i.toolName}：${i.message}`))
+  }
+
+  if (failed.length > 0) {
+    lines.push('', '发起失败项：', ...failed.map((i) => `• ${i.toolName}：${i.message}`))
+  }
+
+  lines.push('', '提示：以上授权链接仅限你本人使用，请勿转发给他人。')
+  return lines.join('\n')
+}
+
+function formatBatchVerifySummary(
+  title: string,
+  res: BatchToolAuthVerifyResult,
+  emptyMessage: string,
+): string {
+  if (res.items.length === 0) return emptyMessage
+  const lines = [
+    `${title}（沙箱：${res.memberSlug} · 成功 ${res.authorizedCount} / 待确认 ${res.pendingCount} / 失败 ${res.failedCount}）：`,
+    ...res.items.map((item) => `- ${item.toolName}: ${statusBadge(item.status)} ${item.message}`),
+  ]
+  return lines.join('\n')
+}
+
+async function handleBatchBegin(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: { readonly unionId: string; readonly displayName: string },
+  force: boolean,
+): Promise<void> {
+  const res = await identity.beginAuthAll({
+    unionIdOrSlug: member.unionId,
+    displayName: member.displayName,
+    botId: input.bot.id,
+    force,
+  })
+  const hasPrivateLinks = res.items.some((i) => i.kind === 'started' && Boolean(i.verificationUrl))
+  const body = formatBatchBeginDm(res)
+  if (!hasPrivateLinks) {
+    await input.reply(body)
+    return
+  }
+  await deliverPrivateAuthMessage(
+    input,
+    body,
+    `已通过私聊向你一次性发送 ${res.startedCount} 项待授权工具的专属链接，请前往与「${input.bot.name}」的私聊依次点完后发送 /auth complete 即可一键完成。`,
+  )
+}
+
 export async function handleIdentitySlashAuth(
   identity: MemberIdentityService | undefined,
   input: SlashAuthInput,
@@ -103,10 +192,11 @@ export async function handleIdentitySlashAuth(
     await input.reply(
       [
         '成员身份沙箱自助命令（仅操作本人沙箱）：',
+        '/auth all（或 /auth start） - 一键发起所有待授权工具（链接汇总私聊发送）',
+        '/auth complete [工具名|all] - 一键完成全部挂起授权（含联动工具校验），或完成单个工具',
+        '/auth verify [工具名|all] - 一键校验全部或单个工具授权有效性',
         '/auth 或 /auth status - 查看本人各工具授权状态',
-        '/auth <工具名> - 私聊获取该工具的本人专属授权链接',
-        '/auth complete <工具名> [验证码/令牌] - 完成挂起的工具授权',
-        '/auth verify <工具名> - 重新校验该工具授权是否有效',
+        '/auth <工具名> - 单独发起指定工具的本人专属授权',
         '/auth git <作者名> <邮箱> - 配置本人沙箱 Git 提交者信息',
         '/auth reset [工具名] - 清空本人全部或单个工具的沙箱凭证',
       ].join('\n'),
@@ -135,9 +225,15 @@ export async function handleIdentitySlashAuth(
         `你的成员身份沙箱：${member.slug}`,
         ...(toolLines.length > 0 ? toolLines : ['（当前未配置任何隔离工具）']),
         '',
-        '常用操作：/auth <工具名> 发起授权｜/auth complete <工具名> 完成授权｜/auth verify <工具名> 校验状态',
+        '推荐流程：发送 `/auth all` 一键获取全部授权链接 → 点完后发送 `/auth complete` 一次性完成。',
       ].join('\n'),
     )
+    return
+  }
+
+  if (action === 'all' || action === 'start') {
+    const force = tokens.includes('--force') || tokens.includes('force')
+    await handleBatchBegin(identity, input, member, force)
     return
   }
 
@@ -148,11 +244,7 @@ export async function handleIdentitySlashAuth(
       await input.reply('用法：/auth git <提交者姓名> <提交者邮箱>')
       return
     }
-    identity.ensureMember({
-      unionId: member.unionId,
-      gitName,
-      gitEmail,
-    })
+    identity.ensureMember({ unionId: member.unionId, gitName, gitEmail })
     await input.reply(`已更新你本人沙箱的 Git 提交身份（作者：${gitName}）。`)
     return
   }
@@ -169,16 +261,23 @@ export async function handleIdentitySlashAuth(
   }
 
   if (action === 'complete') {
-    const toolName = tokens[1]?.trim() ?? ''
-    const tokenArg = tokens[2]?.trim() || undefined
-    if (!toolName) {
-      await input.reply('用法：/auth complete <工具名> [token]')
+    const toolArg = tokens[1]?.trim() ?? ''
+    if (!toolArg || toolArg.toLowerCase() === 'all') {
+      const res = await identity.completeAuthAll({ unionIdOrSlug: member.unionId })
+      await input.reply(
+        formatBatchVerifySummary(
+          '一键完成授权结果',
+          res,
+          '当前没有待完成（pending）的工具授权。如需开始，请先发送 `/auth all`。',
+        ),
+      )
       return
     }
+    const tokenArg = tokens[2]?.trim() || undefined
     try {
       const res = await identity.completeAuth({
         unionIdOrSlug: member.unionId,
-        toolName,
+        toolName: toolArg,
         ...(tokenArg ? { token: tokenArg } : {}),
       })
       await input.reply(res.message)
@@ -189,15 +288,18 @@ export async function handleIdentitySlashAuth(
   }
 
   if (action === 'verify') {
-    const toolName = tokens[1]?.trim() ?? ''
-    if (!toolName) {
-      await input.reply('用法：/auth verify <工具名>')
+    const toolArg = tokens[1]?.trim() ?? ''
+    if (!toolArg || toolArg.toLowerCase() === 'all') {
+      const res = await identity.verifyAuthAll({ unionIdOrSlug: member.unionId })
+      await input.reply(
+        formatBatchVerifySummary('全部工具授权校验结果', res, '当前未配置任何隔离工具。'),
+      )
       return
     }
     try {
       const res = await identity.verifyAuth({
         unionIdOrSlug: member.unionId,
-        toolName,
+        toolName: toolArg,
       })
       await input.reply(res.message)
     } catch (err) {
@@ -207,8 +309,8 @@ export async function handleIdentitySlashAuth(
   }
 
   const toolName = action === 'begin' ? tokens[1]?.trim() ?? '' : tokens[0]?.trim() ?? ''
-  if (!toolName) {
-    await input.reply('用法：/auth <工具名>（可先发 /auth status 查看已配置工具列表）')
+  if (!toolName || toolName.toLowerCase() === 'all') {
+    await handleBatchBegin(identity, input, member, false)
     return
   }
   try {

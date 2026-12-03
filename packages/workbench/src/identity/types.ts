@@ -378,6 +378,49 @@ export interface ToolAuthVerifyResult {
   readonly message: string
 }
 
+export type BatchToolAuthBeginItemKind =
+  | 'started'
+  | 'already_authorized'
+  | 'linked'
+  | 'manual'
+  | 'failed'
+
+export interface BatchToolAuthBeginItem {
+  readonly kind: BatchToolAuthBeginItemKind
+  readonly toolName: string
+  readonly mode: IdentityToolMode
+  readonly sourceTool?: string
+  readonly verificationUrl?: string
+  readonly userCode?: string
+  readonly deviceCode?: string
+  readonly completeToken?: string
+  readonly expiresAtMs?: number
+  readonly accountLabel?: string
+  readonly message: string
+}
+
+export interface BatchToolAuthBeginResult {
+  readonly ok: boolean
+  readonly unionId: string
+  readonly memberSlug: string
+  readonly items: readonly BatchToolAuthBeginItem[]
+  readonly startedCount: number
+  readonly alreadyAuthorizedCount: number
+  readonly linkedCount: number
+  readonly manualCount: number
+  readonly failedCount: number
+}
+
+export interface BatchToolAuthVerifyResult {
+  readonly ok: boolean
+  readonly unionId: string
+  readonly memberSlug: string
+  readonly items: readonly ToolAuthVerifyResult[]
+  readonly authorizedCount: number
+  readonly pendingCount: number
+  readonly failedCount: number
+}
+
 export interface SandboxPaths {
   readonly rootDir: string
   readonly homeDir: string

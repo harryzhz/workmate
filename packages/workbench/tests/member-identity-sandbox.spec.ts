@@ -609,6 +609,152 @@ describe('member identity sandbox — schema, validation & adapters', () => {
       db.close()
     }
   })
+
+  it('supports one-command /auth all -> DM bundle -> /auth complete with linked token-exchange auto-verify', async () => {
+    const mockRunner: SandboxCommandRunner = async (cmd, args, opts) => {
+      if (cmd === 'lark-cli' && args[0] === 'config' && args[1] === 'init') {
+        const cfgDir = join(opts.env.HOME ?? '', '.lark-cli')
+        const { mkdirSync } = await import('node:fs')
+        mkdirSync(cfgDir, { recursive: true })
+        writeFileSync(join(cfgDir, 'config.json'), JSON.stringify({ appId: 'cli_test_alpha' }))
+        return { exitCode: 0, stdout: 'OK', stderr: '' }
+      }
+      if (cmd === 'lark-cli' && args.includes('--no-wait')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_uri_complete: 'https://lark.example.com/auth?c=LARK1',
+            user_code: 'LARK1',
+            device_code: 'dev-lark-1',
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'lark-cli' && args.includes('--device-code')) {
+        return { exitCode: 0, stdout: JSON.stringify({ name: 'Alex Chen' }), stderr: '' }
+      }
+      if (cmd === 'corp-cli' && args.includes('--begin')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_url: 'https://corp.example.com/device?c=CORP1',
+            user_code: 'CORP1',
+            complete_token: 'tok-corp-1',
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'corp-cli' && args.includes('--complete')) {
+        expect(args).toContain('tok-corp-1')
+        return { exitCode: 0, stdout: JSON.stringify({ user: 'alex.chen' }), stderr: '' }
+      }
+      if (cmd === 'corp-cli' && args.includes('get-repo-token')) {
+        return { exitCode: 0, stdout: JSON.stringify({ token: 'repo-jwt-ok' }), stderr: '' }
+      }
+      if (cmd === 'broken-cli' && args.includes('--begin')) {
+        return { exitCode: 1, stdout: '', stderr: 'upstream timeout' }
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+
+    const { db, service } = createHarness({
+      commandRunner: mockRunner,
+      resolveLarkAppCredentials: () => ({
+        appId: 'cli_test_alpha',
+        appSecret: 'test-secret-value',
+        brand: 'feishu',
+      }),
+    })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        isolateHome: false,
+        authBeginArgs: ['--json', 'auth', 'login', '--begin'],
+        authCompleteArgs: ['--json', 'auth', 'login', '--complete', '${TOKEN}'],
+        authStatusArgs: ['--json', 'auth', 'status'],
+      })
+      service.upsertTool({
+        name: 'repo-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        targetEnvKey: 'REPO_JWT',
+        exchangeSourceTool: 'corp-cli',
+        exchangeArgs: ['auth', 'get-repo-token'],
+        isolateHome: true,
+      })
+      service.upsertTool({
+        name: 'broken-cli',
+        enabled: true,
+        mode: 'isolated-home',
+        authBeginArgs: ['auth', 'login', '--begin'],
+      })
+
+      const bot = makeTestBot()
+      const groupReplies: string[] = []
+      const dms: Array<{ openId: string; text: string }> = []
+
+      // Single `/auth all` in group chat triggers all remote-begin tools in parallel,
+      // isolates failure of broken-cli, and sends all links in ONE DM without leaking to group.
+      await handleIdentitySlashAuth(service, {
+        bot,
+        isGroupChat: true,
+        senderOpenId: 'ou_alex',
+        senderUnionId: 'on_alex',
+        senderName: 'Alex Chen',
+        senderType: 'user',
+        args: 'all',
+        reply: async (t) => {
+          groupReplies.push(t)
+        },
+        sendDirectMessage: async (openId, text) => {
+          dms.push({ openId, text })
+        },
+      })
+
+      expect(dms).toHaveLength(1)
+      expect(dms[0]!.text).toContain('https://lark.example.com/auth?c=LARK1')
+      expect(dms[0]!.text).toContain('https://corp.example.com/device?c=CORP1')
+      expect(dms[0]!.text).toContain('repo-cli')
+      expect(dms[0]!.text).toContain('broken-cli')
+      expect(dms[0]!.text).toContain('/auth complete')
+      expect(groupReplies[0]).not.toContain('https://lark.example.com')
+      expect(groupReplies[0]).not.toContain('https://corp.example.com')
+      expect(groupReplies[0]).toContain('2 项待授权工具')
+
+      // Single `/auth complete` finishes both pending tools AND auto-verifies linked `repo-cli`!
+      const completeReplies: string[] = []
+      await handleIdentitySlashAuth(service, {
+        bot,
+        isGroupChat: false,
+        senderOpenId: 'ou_alex',
+        senderUnionId: 'on_alex',
+        senderType: 'user',
+        args: 'complete',
+        reply: async (t) => {
+          completeReplies.push(t)
+        },
+      })
+
+      expect(completeReplies[0]).toContain('成功 3')
+      expect(completeReplies[0]).toContain('lark-cli')
+      expect(completeReplies[0]).toContain('corp-cli')
+      expect(completeReplies[0]).toContain('repo-cli')
+
+      // Grants persisted as authorized for all 3 tools
+      const memberView = service.getMemberView('on_alex')
+      const statusOf = (name: string) => memberView?.grants.find((g) => g.toolName === name)?.status
+      expect(statusOf('lark-cli')).toBe('authorized')
+      expect(statusOf('corp-cli')).toBe('authorized')
+      expect(statusOf('repo-cli')).toBe('authorized')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
 })
 
 describe('cross-sender batch splitting & steer union_id tainting', () => {

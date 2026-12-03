@@ -272,7 +272,7 @@ workmate auth job <jobId> [--wait] [--qr-out <path.png>]
 workmate identity status | enable | disable | me
 workmate identity tool list | upsert --name <cmd> --mode <isolated-home|profile-env|token-exchange|lark-cli|git|gh> | remove <cmd>
 workmate identity member list | upsert --union-id <unionId> | reset <unionId|slug> [--tool <cmd>]
-workmate identity auth <begin|complete|verify|grant> --member <unionId|slug> --tool <cmd>
+workmate identity auth <begin|complete|verify|grant> --member <unionId|slug> [--tool <cmd>|--all]
 workmate identity audit [--member <unionId>] [--tool <cmd>] [--limit <n>]
 
 # 4) 运行时、并发上限与自定义 Profile（runtime）
