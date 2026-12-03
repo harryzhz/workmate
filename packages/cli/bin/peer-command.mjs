@@ -1,6 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 
+export const DEFAULT_PEER_ASK_TIMEOUT_SEC = 600
+export const MIN_PEER_ASK_TIMEOUT_SEC = 5
+export const MAX_PEER_ASK_TIMEOUT_SEC = 600
+export const PEER_ASK_HTTP_TIMEOUT_BUFFER_MS = 30_000
+
+const PEER_ASK_USAGE_NOTE =
+  '说明：peer ask 适用于单次快速口径确认/轻量查核（同步等待，默认最长 10 分钟）；多步复核、长耗时排查或需对方修改代码/独立验收的任务请直接使用 workmate peer handoff 异步交棒。'
+
 function toArray(value) {
   if (value === undefined || value === null) return []
   return Array.isArray(value) ? value : [value]
@@ -72,8 +80,10 @@ export async function handlePeerCommand({
         '  workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer handoff --to <伙伴名|botId|openId> --summary "<结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--context-file <[标签::]路径>] [--file <路径>] [--immediate]',
-        '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒>]',
+        '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认600，上限600>]',
         '  workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]',
+        '',
+        PEER_ASK_USAGE_NOTE,
       ].join('\n'),
     )
   }
@@ -155,7 +165,10 @@ export async function handlePeerCommand({
     const to = String(flags.to ?? positionals[2] ?? '').trim()
     if (!to) {
       throw new Error(
-        '用法：workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<上下文>"] [--doc <URL>] [--pr <URL>] [--timeout <秒>]',
+        [
+          '用法：workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<上下文>"] [--doc <URL>] [--pr <URL>] [--timeout <秒，默认600，上限600>]',
+          PEER_ASK_USAGE_NOTE,
+        ].join('\n'),
       )
     }
     let question = ''
@@ -204,13 +217,19 @@ export async function handlePeerCommand({
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     }
 
+    const effectiveAskTimeoutMs = Math.min(
+      MAX_PEER_ASK_TIMEOUT_SEC * 1000,
+      Math.max(MIN_PEER_ASK_TIMEOUT_SEC * 1000, timeoutMs ?? DEFAULT_PEER_ASK_TIMEOUT_SEC * 1000),
+    )
+    const requestTimeoutMs = effectiveAskTimeoutMs + PEER_ASK_HTTP_TIMEOUT_BUFFER_MS
+
     const data = await apiRequest(
       endpoint,
       'POST',
       '/agent/peer/ask',
       payload,
       undefined,
-      { retryOnReload: false },
+      { retryOnReload: false, timeoutMs: requestTimeoutMs },
     )
     printJson(data)
     return

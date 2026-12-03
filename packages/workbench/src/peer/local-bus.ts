@@ -42,9 +42,9 @@ import type {
   PeerHandoffDispatchInput,
 } from './types.js'
 
-export const DEFAULT_PEER_ASK_TIMEOUT_MS = 120_000
+export const DEFAULT_PEER_ASK_TIMEOUT_MS = 600_000
 export const MIN_PEER_ASK_TIMEOUT_MS = 5_000
-export const MAX_PEER_ASK_TIMEOUT_MS = 300_000
+export const MAX_PEER_ASK_TIMEOUT_MS = 600_000
 export const MAX_PEER_ASK_DEPTH = 2
 export const MAX_CONCURRENT_PEER_ASKS = 4
 const MAX_PEER_ASK_QUESTION_CHARS = 4_000
@@ -742,7 +742,7 @@ export class LocalPeerBus {
           ? 'cancelled'
           : 'error'
       const errMsg = timedOut
-        ? `向「${targetBot.name}」的同机静默委派已超时（${Math.round(timeoutMs / 1000)}s）`
+        ? `向「${targetBot.name}」的同机静默委派已超时（${Math.round(timeoutMs / 1000)}s）；多步复核、长耗时排查或需对方修改代码/独立验收的任务请改用 workmate peer handoff 异步交棒`
         : isCancelled
           ? `向「${targetBot.name}」的同机静默委派已取消`
           : err instanceof Error
