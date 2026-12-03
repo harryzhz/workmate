@@ -456,6 +456,36 @@ export class AgentToolFacade {
     return effective ? expandWorkingDir(effective) || effective : undefined
   }
 
+  private buildPendingReplySilenceBlockedResult(input: {
+    readonly source: 'interactive' | 'reminder'
+    readonly turnId?: string
+    readonly unsentReplyText: string
+  }): {
+    readonly silenced: false
+    readonly code: 'pending_reply_not_delivered'
+    readonly source: 'interactive' | 'reminder'
+    readonly turnId?: string
+    readonly pendingReplyChars: number
+    readonly pendingReplyPreview: string
+    readonly message: string
+  } {
+    const compact = input.unsentReplyText.replace(/\s+/g, ' ').trim()
+    const preview = compact.length > 80 ? `${compact.slice(0, 80)}…` : compact
+    const chars = input.unsentReplyText.length
+    return {
+      silenced: false,
+      code: 'pending_reply_not_delivered',
+      source: input.source,
+      ...(input.turnId ? { turnId: input.turnId } : {}),
+      pendingReplyChars: chars,
+      pendingReplyPreview: preview,
+      message:
+        `已阻止误静默：你在本轮前面输出的 ${chars} 字正文尚未发往飞书（未开启过程消息时仅在整轮结束发送最终回复）。` +
+        '如果这是后台命令/子任务完成通知唤醒且前面的汇报仍有效，请直接输出完整最终答复（切勿再输出 <no_reply/>）；' +
+        '仅当你确认前面正文无需发出、确实要整轮静默丢弃时，才显式追加 --force 重新运行 `workmate silence --force`。',
+    }
+  }
+
   /**
    * Structured control-plane silence command (`workmate silence --reason ...`).
    * Decouples control decision from assistant prose so silent listener/reminder turns
@@ -465,11 +495,15 @@ export class AgentToolFacade {
     readonly sessionId?: string
     readonly externalSessionId?: string
     readonly reason?: string
+    readonly force?: boolean
   }): {
     readonly silenced: boolean
+    readonly code?: 'pending_reply_not_delivered'
     readonly source?: 'interactive' | 'reminder'
     readonly turnId?: string
     readonly reason?: string
+    readonly pendingReplyChars?: number
+    readonly pendingReplyPreview?: string
     readonly message: string
   } {
     const identity = this.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
@@ -478,7 +512,10 @@ export class AgentToolFacade {
       throw new Error('sessionId is required (--session <id> or run inside an active DSH session)')
     }
     const reason = input.reason?.trim() || undefined
-    const interactive = this.host.inbound.markSessionTurnSilent(sid, reason)
+    const force = input.force === true
+    const interactive = force
+      ? this.host.inbound.markSessionTurnSilent(sid, reason, { force: true })
+      : this.host.inbound.markSessionTurnSilent(sid, reason)
     if (interactive.matched) {
       if (!interactive.allowSilent) {
         return {
@@ -487,6 +524,13 @@ export class AgentToolFacade {
           ...(interactive.turnId ? { turnId: interactive.turnId } : {}),
           message: '当前轮次不允许静默跳过（非旁听/静默模式）',
         }
+      }
+      if (interactive.blockedByUnsentReply && interactive.unsentReplyText) {
+        return this.buildPendingReplySilenceBlockedResult({
+          source: 'interactive',
+          ...(interactive.turnId ? { turnId: interactive.turnId } : {}),
+          unsentReplyText: interactive.unsentReplyText,
+        })
       }
       return {
         silenced: true,
@@ -497,7 +541,16 @@ export class AgentToolFacade {
       }
     }
 
-    const reminderMarked = this.host.getReminders().markSessionSilent?.(sid, reason) ?? false
+    const reminders = this.host.getReminders()
+    const unsentReminderReply = force ? undefined : reminders.getSessionUnsentSubstantiveReply?.(sid)
+    if (unsentReminderReply) {
+      return this.buildPendingReplySilenceBlockedResult({
+        source: 'reminder',
+        unsentReplyText: unsentReminderReply,
+      })
+    }
+
+    const reminderMarked = reminders.markSessionSilent?.(sid, reason) ?? false
     if (reminderMarked) {
       return {
         silenced: true,

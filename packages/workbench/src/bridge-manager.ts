@@ -437,6 +437,9 @@ export class LarkBridgeManager {
           onSilenceInvalidated: () => {
             this.reminders.clearSessionSilent(String(agent.session.id))
           },
+          onUnsentSubstantiveChange: (text) => {
+            this.reminders.setSessionUnsentSubstantiveReply(String(agent.session.id), text)
+          },
         }),
       sendOriginCard: (origin, card) => this.facade.sendOriginCard(origin, card),
       patchOriginCard: (botId, messageId, card) =>
@@ -1408,6 +1411,7 @@ export class LarkBridgeManager {
     readonly sessionId?: string
     readonly externalSessionId?: string
     readonly reason?: string
+    readonly force?: boolean
   }) {
     return this.facade.agentSilenceTurn(input)
   }

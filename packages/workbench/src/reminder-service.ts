@@ -214,7 +214,7 @@ export class ProactiveReminderService {
   private readonly sessionHandles = new Map<string, AgentHandle>()
   private readonly activeReminderSessions = new Map<
     string,
-    { reminderId: string; silenced: boolean; reason?: string }
+    { reminderId: string; silenced: boolean; reason?: string; unsentSubstantiveReply?: string }
   >()
   private readonly dreamingTrackersBySession = new Map<string, InternalDreamingReminderTracker>()
   private disposed = false
@@ -359,6 +359,16 @@ export class ProactiveReminderService {
     state.silenced = false
     state.reason = undefined
     return true
+  }
+
+  setSessionUnsentSubstantiveReply(sessionId: string, text: string | undefined): void {
+    const state = this.activeReminderSessions.get(sessionId)
+    if (!state) return
+    state.unsentSubstantiveReply = text?.trim() || undefined
+  }
+
+  getSessionUnsentSubstantiveReply(sessionId: string): string | undefined {
+    return this.activeReminderSessions.get(sessionId)?.unsentSubstantiveReply
   }
 
   /**

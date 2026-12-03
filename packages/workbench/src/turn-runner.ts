@@ -4,7 +4,11 @@ import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
-import { TurnSilenceTracker, isSilenceCliToolCallEvent } from './turn-silence.js'
+import {
+  TurnSilenceTracker,
+  isSilenceCliToolCallEvent,
+  isWaitScheduleToolCallEvent,
+} from './turn-silence.js'
 
 export { isSilenceCliToolCallEvent } from './turn-silence.js'
 
@@ -262,6 +266,20 @@ export interface TurnReplyTrackerOptions {
   readonly skipFirstIntermediates?: number
   /** Optional observer notified when a mid-turn dispatch callback rejects. */
   readonly onDispatchError?: (kind: TurnDispatchedReplyKind, err: unknown) => void
+  /**
+   * When true, a trailing bare silent sentinel (`<no_reply/>`) emitted in a later
+   * continuation/wakeup step will not overwrite an earlier unsent substantive reply
+   * (emitted with no open tools and outside a `schedule` wait). Provisional waiting
+   * notes (`openToolCallIds > 0` or right after a `schedule` wait call) remain
+   * safely clearable by `<no_reply/>`.
+   */
+  readonly preserveSubstantiveOnTrailingSentinel?: boolean
+  /**
+   * Synchronous observer notified whenever the unsent substantive terminal reply
+   * buffer changes (used by live silence control to prevent background task wakeups
+   * from accidentally swallowing an already-composed but undelivered reply).
+   */
+  readonly onUnsentSubstantiveChange?: (text: string | undefined) => void
 }
 
 function extractToolCallIdFromEvent(event: SessionEvent): string {
@@ -297,17 +315,22 @@ function extractToolCallIdFromEvent(event: SessionEvent): string {
  */
 export class TurnFinalReplyTracker {
   private pendingFinalText = ''
+  private pendingFinalKind: 'none' | 'substantive' | 'wait' = 'none'
   private pendingFinalMirroredToCot = false
   private seenIntermediates = 0
   private sentCount = 0
   private sentStandaloneCount = 0
   private queue: Promise<void> = Promise.resolve()
   private readonly openToolCallIds = new Set<string>()
+  private readonly scheduleCallIds = new Set<string>()
+  private awaitingScheduleWait = false
   private readonly failedStandaloneTexts: string[] = []
   private readonly onIntermediate?: (text: string) => void | Promise<void>
   private readonly onStandaloneReply?: (text: string) => void | Promise<void>
   private readonly onMidTurnStandalone?: (text: string) => void
   private readonly onDispatchError?: (kind: TurnDispatchedReplyKind, err: unknown) => void
+  private readonly preserveSubstantiveOnTrailingSentinel: boolean
+  private readonly onUnsentSubstantiveChange?: (text: string | undefined) => void
   private readonly skipFirstIntermediates: number
 
   constructor(options: TurnReplyTrackerOptions = {}) {
@@ -315,6 +338,10 @@ export class TurnFinalReplyTracker {
     this.onStandaloneReply = options.onStandaloneReply
     this.onMidTurnStandalone = options.onMidTurnStandalone
     this.onDispatchError = options.onDispatchError
+    this.preserveSubstantiveOnTrailingSentinel = Boolean(
+      options.preserveSubstantiveOnTrailingSentinel,
+    )
+    this.onUnsentSubstantiveChange = options.onUnsentSubstantiveChange
     this.skipFirstIntermediates = Math.max(0, Math.floor(options.skipFirstIntermediates ?? 0))
   }
 
@@ -328,6 +355,27 @@ export class TurnFinalReplyTracker {
 
   get totalIntermediateCount(): number {
     return this.seenIntermediates
+  }
+
+  get unsentSubstantiveReply(): string | undefined {
+    if (this.onStandaloneReply) return undefined
+    if (this.pendingFinalKind !== 'substantive') return undefined
+    return this.pendingFinalText || undefined
+  }
+
+  private setPendingFinal(
+    text: string,
+    kind: 'none' | 'substantive' | 'wait',
+    mirrored: boolean,
+  ): void {
+    const prevUnsent = this.unsentSubstantiveReply
+    this.pendingFinalText = text
+    this.pendingFinalKind = kind
+    this.pendingFinalMirroredToCot = mirrored
+    const nextUnsent = this.unsentSubstantiveReply
+    if (prevUnsent !== nextUnsent) {
+      this.onUnsentSubstantiveChange?.(nextUnsent)
+    }
   }
 
   private mirrorMidTurnStandalone(text: string): void {
@@ -371,6 +419,12 @@ export class TurnFinalReplyTracker {
       const callId = extractToolCallIdFromEvent(event)
       if (callId) {
         this.openToolCallIds.delete(callId)
+        if (this.scheduleCallIds.delete(callId)) {
+          const data = event.data as { error?: unknown; message?: { isError?: unknown } }
+          if (data.error || data.message?.isError) {
+            this.awaitingScheduleWait = false
+          }
+        }
       }
       return
     }
@@ -379,14 +433,19 @@ export class TurnFinalReplyTracker {
       if (callId) {
         this.openToolCallIds.add(callId)
       }
+      if (isWaitScheduleToolCallEvent(event)) {
+        this.awaitingScheduleWait = true
+        if (callId) this.scheduleCallIds.add(callId)
+      } else if (this.scheduleCallIds.size === 0) {
+        this.awaitingScheduleWait = false
+      }
       if (
         this.pendingFinalText &&
         this.onStandaloneReply &&
         !isSilentReplySentinel(this.pendingFinalText)
       ) {
         this.enqueueDispatched('standalone', this.pendingFinalText)
-        this.pendingFinalText = ''
-        this.pendingFinalMirroredToCot = false
+        this.setPendingFinal('', 'none', false)
       }
       return
     }
@@ -415,12 +474,28 @@ export class TurnFinalReplyTracker {
         !isSilentReplySentinel(this.pendingFinalText)
       ) {
         this.enqueueDispatched('standalone', this.pendingFinalText)
-        this.pendingFinalText = ''
-        this.pendingFinalMirroredToCot = false
+        this.setPendingFinal('', 'none', false)
       }
       for (const part of nonEmptyTexts) {
         this.enqueueDispatched('intermediate', part)
       }
+      return
+    }
+
+    const standaloneText = nonEmptyTexts[nonEmptyTexts.length - 1]!
+    const isSentinel = isSilentReplySentinel(standaloneText)
+
+    // Guard against background-task completion wakeups inside the same turn where the model
+    // mistakenly assumes its earlier substantive reply was already delivered to Feishu and
+    // emits a bare `<no_reply/>` to avoid repeating itself. Provisional waiting notes
+    // (`pendingFinalKind === 'wait'`) remain cleanly clearable by `<no_reply/>`.
+    if (
+      isSentinel &&
+      this.preserveSubstantiveOnTrailingSentinel &&
+      !this.onStandaloneReply &&
+      this.pendingFinalKind === 'substantive' &&
+      this.pendingFinalText
+    ) {
       return
     }
 
@@ -432,30 +507,35 @@ export class TurnFinalReplyTracker {
       } else if (!this.pendingFinalMirroredToCot) {
         this.mirrorMidTurnStandalone(this.pendingFinalText)
       }
-      this.pendingFinalText = ''
-      this.pendingFinalMirroredToCot = false
+      this.setPendingFinal('', 'none', false)
     }
 
     for (let i = 0; i < nonEmptyTexts.length - 1; i += 1) {
       this.enqueueDispatched('intermediate', nonEmptyTexts[i]!)
     }
-    const standaloneText = nonEmptyTexts[nonEmptyTexts.length - 1]!
-    if (this.openToolCallIds.size > 0 && !isSilentReplySentinel(standaloneText)) {
-      if (this.onStandaloneReply) {
-        // Mid-turn standalone delivery explicitly enabled (`sendIntermediateMessages: true`).
-        this.enqueueDispatched('standalone', standaloneText)
-        return
-      }
-      // Background tools are still running while mid-turn Feishu pushing is off:
-      // mirror progress into CoT immediately, and retain as terminal fallback only
-      // if no newer standalone text (or silent sentinel) arrives before `turn/end`.
-      this.mirrorMidTurnStandalone(standaloneText)
-      this.pendingFinalText = standaloneText
-      this.pendingFinalMirroredToCot = true
+    if (isSentinel) {
+      this.setPendingFinal(standaloneText, 'none', false)
       return
     }
-    this.pendingFinalText = standaloneText
-    this.pendingFinalMirroredToCot = false
+
+    const isOpenToolWait = this.openToolCallIds.size > 0
+    const isScheduleWait = this.awaitingScheduleWait
+    this.awaitingScheduleWait = false
+
+    if (isOpenToolWait && this.onStandaloneReply) {
+      // Mid-turn standalone delivery explicitly enabled (`sendIntermediateMessages: true`).
+      this.enqueueDispatched('standalone', standaloneText)
+      return
+    }
+    if ((isOpenToolWait || isScheduleWait) && !this.onStandaloneReply) {
+      // Background tools or a built-in `schedule` wait are active while mid-turn Feishu
+      // pushing is off: mirror progress into CoT immediately, and mark as provisional wait
+      // text so a later `<no_reply/>` cleanly silences without leaking the waiting note.
+      this.mirrorMidTurnStandalone(standaloneText)
+      this.setPendingFinal(standaloneText, 'wait', true)
+      return
+    }
+    this.setPendingFinal(standaloneText, this.onStandaloneReply ? 'none' : 'substantive', false)
   }
 
   flush(): Promise<void> {
@@ -522,6 +602,11 @@ export interface RunTurnOptions {
   readonly onSilenceInvalidated?: (
     cause: 'schedule_wakeup' | 'silence_rejected' | 'mid_turn_steer',
   ) => void
+  /**
+   * Synchronous observer notified whenever this turn's unsent substantive standalone
+   * reply changes (only when mid-turn standalone delivery is disabled).
+   */
+  readonly onUnsentSubstantiveChange?: (text: string | undefined) => void
   readonly signal?: AbortSignal
   /**
    * Optional per-turn cancellation signal (e.g. inbound message recalled).
@@ -617,6 +702,10 @@ export function runTurnAndCollectReply(
         ...(guardedOnIntermediate ? { onIntermediate: guardedOnIntermediate } : {}),
         ...(guardedOnStandaloneReply ? { onStandaloneReply: guardedOnStandaloneReply } : {}),
         ...(guardedOnMidTurnStandalone ? { onMidTurnStandalone: guardedOnMidTurnStandalone } : {}),
+        preserveSubstantiveOnTrailingSentinel: true,
+        ...(options.onUnsentSubstantiveChange
+          ? { onUnsentSubstantiveChange: options.onUnsentSubstantiveChange }
+          : {}),
       })
     let tracker = createTracker()
     let silenceTracker = new TurnSilenceTracker()
@@ -773,6 +862,7 @@ export function runTurnAndCollectReply(
                 lastAssistantMessageAtMs = undefined
                 tracker = createTracker()
                 silenceTracker = new TurnSilenceTracker()
+                options.onUnsentSubstantiveChange?.(undefined)
                 return
               }
               targetTurnConfirmed = true
@@ -1013,6 +1103,10 @@ export function reattachTurnAndCollectReply(
         ...(options.skipFirstIntermediates !== undefined
           ? { skipFirstIntermediates: options.skipFirstIntermediates }
           : {}),
+        preserveSubstantiveOnTrailingSentinel: true,
+        ...(options.onUnsentSubstantiveChange
+          ? { onUnsentSubstantiveChange: options.onUnsentSubstantiveChange }
+          : {}),
       })
     let tracker = createTracker()
 
@@ -1197,6 +1291,7 @@ export function reattachTurnAndCollectReply(
           targetTurn = undefined
           tracker = createTracker()
           silenceTracker = new TurnSilenceTracker()
+          options.onUnsentSubstantiveChange?.(undefined)
           return
         }
         if (seq !== undefined) options.onEventSeq?.(seq)
