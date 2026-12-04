@@ -430,6 +430,34 @@ export class LocalPeerBus {
    */
   async executePeerAsk(input: PeerAskRequestInput): Promise<PeerAskResult> {
     const startedMs = Date.now()
+    const validated = this.validatePeerAskRequest(input)
+    const callCtx = await this.resolvePeerAskCallContext(input, validated)
+    const spec = this.buildPeerAskExecutionSpec({
+      startedMs,
+      validated,
+      callCtx,
+      artifacts: normalizePeerArtifacts(input.artifacts),
+      timeoutMs: clampAskTimeout(input.timeoutMs),
+    })
+    return this.runEphemeralPeerAskSession({
+      inputSignal: input.signal,
+      startedMs,
+      validated,
+      callCtx,
+      spec,
+    })
+  }
+
+  private validatePeerAskRequest(input: PeerAskRequestInput): {
+    readonly question: string
+    readonly contextText: string
+    readonly chatId: string
+    readonly sourceBot: LarkBotConfig
+    readonly sourceOpenId: string
+    readonly targetBot: LarkBotConfig
+    readonly targetGroup: LarkGroupConfig | undefined
+    readonly targetOpenId: string
+  } {
     const question = input.question?.trim() ?? ''
     if (!question) {
       throw new PeerCollabError('missing_question', '咨询问题（--question）不能为空', 400)
@@ -467,7 +495,6 @@ export class LocalPeerBus {
     }
 
     const target = resolveTargetCollabPeer(listed.peers, input.to)
-
     if (!target) {
       throw new PeerCollabError(
         'peer_not_whitelisted',
@@ -489,7 +516,6 @@ export class LocalPeerBus {
     if (!sourceBot) {
       throw new PeerCollabError('bot_not_found', `未找到来源数字伙伴 "${sourceBotId}"`, 404)
     }
-
     if (!target.isLocal || !target.localBotId || !target.connected) {
       throw new PeerCollabError(
         'peer_ask_local_only',
@@ -517,7 +543,7 @@ export class LocalPeerBus {
         403,
       )
     }
-    // Check reciprocal allowAsk opt-out if target explicitly disabled caller
+
     const sourceOpenId =
       this.host.connections.getTransport(sourceBotId)?.state?.botOpenId?.trim() || ''
     const reciprocal = findReciprocalPeerEntry(targetGroup?.collab?.peers, {
@@ -533,16 +559,42 @@ export class LocalPeerBus {
       )
     }
 
+    return {
+      question,
+      contextText,
+      chatId,
+      sourceBot,
+      sourceOpenId,
+      targetBot,
+      targetGroup,
+      targetOpenId: target.openId,
+    }
+  }
+
+  private async resolvePeerAskCallContext(
+    input: PeerAskRequestInput,
+    validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>,
+  ): Promise<{
+    readonly parentSessionId?: string
+    readonly callChain: readonly string[]
+    readonly depth: number
+    readonly parentCancelSignal?: AbortSignal
+    readonly originReplyToMessageId?: string
+    readonly originReplyInThread: boolean
+    readonly threadAnchor?: string
+    readonly originHuman?: PeerCollabOriginHuman
+  }> {
+    const { sourceBot, targetBot, chatId } = validated
     const facade = this.host.getFacade()
     const identity = facade.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
     const parentSessionId = identity.canonicalSessionId
     const parentAsk = parentSessionId ? this.activeAsksBySession.get(parentSessionId) : undefined
     const callChain = parentAsk
       ? [...parentAsk.callChain, targetBot.id]
-      : [sourceBotId, targetBot.id]
+      : [sourceBot.id, targetBot.id]
     const depth = parentAsk ? parentAsk.depth + 1 : 1
 
-    if ((parentAsk?.callChain ?? [sourceBotId]).includes(targetBot.id)) {
+    if ((parentAsk?.callChain ?? [sourceBot.id]).includes(targetBot.id)) {
       throw new PeerCollabError(
         'peer_ask_cycle_detected',
         `检测到循环委派调用链（${callChain.join(' -> ')}），已拦截`,
@@ -564,8 +616,6 @@ export class LocalPeerBus {
       )
     }
 
-    const artifacts = normalizePeerArtifacts(input.artifacts)
-    const timeoutMs = clampAskTimeout(input.timeoutMs)
     const inbound = this.host.getInbound()
     const parentExecCtx = parentSessionId
       ? inbound.getExecutingTurnContext(parentSessionId)
@@ -602,7 +652,7 @@ export class LocalPeerBus {
         ? parentExecCtx.originHumanName
         : parentExecCtx?.senderName
     const originHuman = await this.resolveOriginHumanForTargetBot({
-      sourceBotId,
+      sourceBotId: sourceBot.id,
       targetBot,
       chatId,
       ...(threadAnchor ? { threadRef: threadAnchor } : {}),
@@ -611,48 +661,42 @@ export class LocalPeerBus {
       ...(sourceHumanName ? { sourceHumanName } : {}),
     })
 
-    const askId = `ask_${randomUUID().slice(0, 12)}`
-    const askController = new AbortController()
-    const askState: ActivePeerAskState = {
-      askId,
-      fromBotId: sourceBotId,
-      toBotId: targetBot.id,
-      toBotName: targetBot.name,
-      ...(target.openId ? { toOpenId: target.openId } : {}),
-      startedAtMs: startedMs,
-      questionPreview: question.slice(0, 80),
+    return {
       ...(parentSessionId ? { parentSessionId } : {}),
-      chatId,
-      ...(threadAnchor ? { threadAnchor } : {}),
       callChain,
       depth,
+      ...(parentCancelSignal ? { parentCancelSignal } : {}),
       ...(originReplyToMessageId ? { originReplyToMessageId } : {}),
       originReplyInThread,
-      ...(originHuman?.unionId ? { originHumanUnionId: originHuman.unionId } : {}),
-      controller: askController,
+      ...(threadAnchor ? { threadAnchor } : {}),
+      ...(originHuman ? { originHuman } : {}),
     }
-    this.activeAsksById.set(askId, askState)
+  }
 
-    let timedOut = false
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true
-      if (!askController.signal.aborted) {
-        askController.abort(new TurnAbortedError('user', `同机委派超时（${Math.round(timeoutMs / 1000)}s）`))
-      }
-    }, timeoutMs)
-    timeoutTimer.unref?.()
-
-    const linked = linkAbortSignals([
-      this.host.shutdownSignal,
-      input.signal,
-      parentCancelSignal,
-      askController.signal,
-    ])
-
+  private buildPeerAskExecutionSpec(options: {
+    readonly startedMs: number
+    readonly validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>
+    readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
+    readonly artifacts: readonly PeerArtifactRef[]
+    readonly timeoutMs: number
+  }): {
+    readonly askId: string
+    readonly routeKey: string
+    readonly timeoutMs: number
+    readonly artifacts: readonly PeerArtifactRef[]
+    readonly promptText: string
+    readonly syntheticMsg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly execCtx: ExecutingTurnContext
+  } {
+    const { startedMs, validated, callCtx, artifacts, timeoutMs } = options
+    const { sourceBot, sourceOpenId, targetBot, targetGroup, targetOpenId, chatId, question, contextText } =
+      validated
+    const askId = `ask_${randomUUID().slice(0, 12)}`
     const routeKey = `peer-ask:${targetBot.larkAppId}:${chatId}:${askId}`
     const chatName =
       this.host.store.resolveChatName(targetBot.id, chatId) ??
-      this.host.store.resolveChatName(sourceBotId, chatId)
+      this.host.store.resolveChatName(sourceBot.id, chatId)
     const runtime = resolveEffectiveAgentRuntime(targetBot, targetGroup)
     const workingDir = resolveEffectiveWorkingDir(targetBot, targetGroup)
     const workspaceName = this.host.store.resolveGroupWorkspaceName(targetBot, targetGroup, chatName)
@@ -671,13 +715,13 @@ export class LocalPeerBus {
     const syntheticMsg: InboundLarkMessage = {
       botId: targetBot.id,
       larkAppId: targetBot.larkAppId,
-      ...(target.openId ? { botOpenId: target.openId } : {}),
+      ...(targetOpenId ? { botOpenId: targetOpenId } : {}),
       messageId: askId,
-      ...(originReplyToMessageId ? { replyAnchorMessageId: originReplyToMessageId } : {}),
+      ...(callCtx.originReplyToMessageId ? { replyAnchorMessageId: callCtx.originReplyToMessageId } : {}),
       localBusSynthetic: true,
       chatId,
       chatType: 'group',
-      ...(threadAnchor ? { rootId: threadAnchor } : {}),
+      ...(callCtx.threadAnchor ? { rootId: callCtx.threadAnchor } : {}),
       msgType: 'text',
       ...(sourceOpenId ? { senderOpenId: sourceOpenId } : {}),
       senderType: 'bot',
@@ -710,6 +754,83 @@ export class LocalPeerBus {
       autoCloseAfterCompletion: true,
     }
 
+    // Register executing turn context so approval / ask-user cards surface
+    // directly in the original Feishu group thread for the human initiator.
+    const execCtx: ExecutingTurnContext = {
+      botId: targetBot.id,
+      larkAppId: targetBot.larkAppId,
+      chatId,
+      chatType: 'group',
+      ...(chatName ? { chatName } : {}),
+      trigger: 'peer-ask',
+      ...(sourceOpenId ? { senderOpenId: sourceOpenId } : {}),
+      senderType: 'bot',
+      batchAllHuman: false,
+      senderName: sourceBot.name,
+      ...(callCtx.originHuman?.openId ? { originHumanOpenId: callCtx.originHuman.openId } : {}),
+      ...(callCtx.originHuman?.unionId ? { originHumanUnionId: callCtx.originHuman.unionId } : {}),
+      ...(callCtx.originHuman?.name ? { originHumanName: callCtx.originHuman.name } : {}),
+      workingDir,
+      routeKey,
+      messageId: askId,
+      ...(callCtx.threadAnchor ? { rootId: callCtx.threadAnchor } : {}),
+      replyMode: 'new-topic',
+      ...(callCtx.originReplyToMessageId ? { replyToMessageId: callCtx.originReplyToMessageId } : {}),
+      replyInThread: callCtx.originReplyInThread,
+    }
+
+    return { askId, routeKey, timeoutMs, artifacts, promptText, syntheticMsg, decision, execCtx }
+  }
+
+  private async runEphemeralPeerAskSession(options: {
+    readonly inputSignal?: AbortSignal
+    readonly startedMs: number
+    readonly validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>
+    readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
+    readonly spec: ReturnType<LocalPeerBus['buildPeerAskExecutionSpec']>
+  }): Promise<PeerAskResult> {
+    const { inputSignal, startedMs, validated, callCtx, spec } = options
+    const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
+    const { askId, routeKey, timeoutMs, artifacts, promptText, syntheticMsg, decision, execCtx } = spec
+    const inbound = this.host.getInbound()
+
+    const askController = new AbortController()
+    const askState: ActivePeerAskState = {
+      askId,
+      fromBotId: sourceBot.id,
+      toBotId: targetBot.id,
+      toBotName: targetBot.name,
+      ...(targetOpenId ? { toOpenId: targetOpenId } : {}),
+      startedAtMs: startedMs,
+      questionPreview: question.slice(0, 80),
+      ...(callCtx.parentSessionId ? { parentSessionId: callCtx.parentSessionId } : {}),
+      chatId,
+      ...(callCtx.threadAnchor ? { threadAnchor: callCtx.threadAnchor } : {}),
+      callChain: callCtx.callChain,
+      depth: callCtx.depth,
+      ...(callCtx.originReplyToMessageId ? { originReplyToMessageId: callCtx.originReplyToMessageId } : {}),
+      originReplyInThread: callCtx.originReplyInThread,
+      ...(callCtx.originHuman?.unionId ? { originHumanUnionId: callCtx.originHuman.unionId } : {}),
+      controller: askController,
+    }
+    this.activeAsksById.set(askId, askState)
+
+    let timedOut = false
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true
+      if (!askController.signal.aborted) {
+        askController.abort(new TurnAbortedError('user', `同机委派超时（${Math.round(timeoutMs / 1000)}s）`))
+      }
+    }, timeoutMs)
+    timeoutTimer.unref?.()
+
+    const linked = linkAbortSignals([
+      this.host.shutdownSignal,
+      inputSignal,
+      callCtx.parentCancelSignal,
+      askController.signal,
+    ])
+
     let ephemeralSessionId: string | undefined
     let unregisterExecCtx: (() => void) | undefined
     try {
@@ -722,31 +843,6 @@ export class LocalPeerBus {
         ...askState,
         ephemeralSessionId,
       })
-
-      // Register executing turn context so approval / ask-user cards surface
-      // directly in the original Feishu group thread for the human initiator.
-      const execCtx: ExecutingTurnContext = {
-        botId: targetBot.id,
-        larkAppId: targetBot.larkAppId,
-        chatId,
-        chatType: 'group',
-        ...(chatName ? { chatName } : {}),
-        trigger: 'peer-ask',
-        ...(sourceOpenId ? { senderOpenId: sourceOpenId } : {}),
-        senderType: 'bot',
-        batchAllHuman: false,
-        senderName: sourceBot.name,
-        ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
-        ...(originHuman?.unionId ? { originHumanUnionId: originHuman.unionId } : {}),
-        ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
-        workingDir,
-        routeKey,
-        messageId: askId,
-        ...(threadAnchor ? { rootId: threadAnchor } : {}),
-        replyMode: 'new-topic',
-        ...(originReplyToMessageId ? { replyToMessageId: originReplyToMessageId } : {}),
-        replyInThread: originReplyInThread,
-      }
       unregisterExecCtx = inbound.registerEphemeralExecutingContext?.(ephemeralSessionId, execCtx)
 
       const runner =
@@ -768,12 +864,12 @@ export class LocalPeerBus {
         kind: 'ask',
         mode: 'local',
         chatId,
-        ...(threadAnchor ? { threadAnchor } : {}),
-        fromBotId: sourceBotId,
+        ...(callCtx.threadAnchor ? { threadAnchor: callCtx.threadAnchor } : {}),
+        fromBotId: sourceBot.id,
         ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
         toBotId: targetBot.id,
-        toOpenId: target.openId,
-        hopCount: depth,
+        toOpenId: targetOpenId,
+        hopCount: callCtx.depth,
         maxHops: MAX_PEER_ASK_DEPTH,
         status: 'ok',
         summary: question.slice(0, 120),
@@ -783,19 +879,17 @@ export class LocalPeerBus {
 
       return {
         mode: 'local',
-        fromBotId: sourceBotId,
+        fromBotId: sourceBot.id,
         toBotId: targetBot.id,
         toBotName: targetBot.name,
         chatId,
-        depth,
+        depth: callCtx.depth,
         durationMs,
         answer,
       }
     } catch (err) {
       const durationMs = Math.max(0, Date.now() - startedMs)
-      const isCancelled =
-        !timedOut &&
-        (linked.signal.aborted || err instanceof TurnAbortedError)
+      const isCancelled = !timedOut && (linked.signal.aborted || err instanceof TurnAbortedError)
       const status: 'timeout' | 'cancelled' | 'error' = timedOut
         ? 'timeout'
         : isCancelled
@@ -813,12 +907,12 @@ export class LocalPeerBus {
         kind: 'ask',
         mode: 'local',
         chatId,
-        ...(threadAnchor ? { threadAnchor } : {}),
-        fromBotId: sourceBotId,
+        ...(callCtx.threadAnchor ? { threadAnchor: callCtx.threadAnchor } : {}),
+        fromBotId: sourceBot.id,
         ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
         toBotId: targetBot.id,
-        toOpenId: target.openId,
-        hopCount: depth,
+        toOpenId: targetOpenId,
+        hopCount: callCtx.depth,
         maxHops: MAX_PEER_ASK_DEPTH,
         status,
         summary: `${question.slice(0, 80)}（${errMsg}）`,
