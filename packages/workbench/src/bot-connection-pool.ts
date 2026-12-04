@@ -1150,6 +1150,32 @@ export class BotConnectionPool {
           })
         }
       },
+      onConnectionEvent: (event) => {
+        if (!this.isActiveTransport(bot.id, transport)) return
+        if (event.type === 'reconnecting') {
+          this.host.store.recordEvent({
+            botId: bot.id,
+            kind: 'lifecycle',
+            summary: `长连接中断，正在自动重连（${bot.larkAppId}）`,
+          })
+          return
+        }
+        if (event.type === 'reconnected') {
+          this.host.store.recordEvent({
+            botId: bot.id,
+            kind: 'lifecycle',
+            summary: `长连接已自动恢复（${bot.larkAppId}）`,
+          })
+          return
+        }
+        if (event.type === 'error') {
+          this.host.store.recordEvent({
+            botId: bot.id,
+            kind: 'error',
+            summary: `长连接异常终止（${bot.larkAppId}）：${event.error}`,
+          })
+        }
+      },
       onBotProfile: (profile) => {
         this.hydratedProfileBots.add(bot.id)
         this.profileAttemptedBots.add(bot.id)
@@ -1184,11 +1210,13 @@ export class BotConnectionPool {
       return
     }
 
-    this.host.store.recordEvent({
-      botId: bot.id,
-      kind: 'lifecycle',
-      summary: `长连接已就绪（${bot.larkAppId}）`,
-    })
+    if (transport.state.connected) {
+      this.host.store.recordEvent({
+        botId: bot.id,
+        kind: 'lifecycle',
+        summary: `长连接已就绪（${bot.larkAppId}）`,
+      })
+    }
     await this.host.workspaces.syncBot(bot)
     void this.syncJoinedChats(bot.id)
     void this.maybeAutoConfigureCardCallback(bot.id).catch(() => {})
