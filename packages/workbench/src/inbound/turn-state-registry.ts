@@ -90,10 +90,7 @@ export function canSilenceTurnBatch(
 }
 
 export function isEligibleForNativeCot(decision: AgentDecision): boolean {
-  return (
-    Boolean(decision.cotEnabled) &&
-    !decision.allowSilentEmptyReply
-  )
+  return Boolean(decision.cotEnabled)
 }
 
 export interface InflightCancelEntry {
