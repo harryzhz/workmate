@@ -87,6 +87,28 @@ function mergeOriginHuman(
   }
 }
 
+function buildEffectiveBatchDecision(
+  items: readonly QueuedWorkerTurnItem[],
+  fallbackItem: QueuedWorkerTurnItem,
+): AgentDecision {
+  const tail = items[items.length - 1] ?? fallbackItem
+  if (items.length === 1) return tail.decision
+  // Preserve non-silent trigger semantics when a trailing active-thread follow-up
+  // coalesces behind an explicit @mention (or other non-silent trigger) in the same batch.
+  const nonSilentItem =
+    items.find((i) => i.decision.trigger === 'mention') ??
+    items.find((i) => !canSilenceTurnByControl(i.decision))
+  return {
+    ...tail.decision,
+    ...(nonSilentItem && canSilenceTurnByControl(tail.decision)
+      ? { trigger: nonSilentItem.decision.trigger }
+      : {}),
+    allowSilentEmptyReply: items.every((i) => i.decision.allowSilentEmptyReply),
+    autoCloseAfterCompletion: items.every((i) => i.decision.autoCloseAfterCompletion),
+    cotEnabled: items.some((i) => i.decision.cotEnabled),
+  }
+}
+
 /**
  * Top-level orchestrator for Feishu inbound message handling.
  * Delegates orthogonal concerns to cohesive collaborators under `./inbound/`:
@@ -730,6 +752,687 @@ export class InboundPipeline {
     )
   }
 
+  private recordInitialTurnInboundMetric(
+    bot: LarkBotConfig,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    decision: AgentDecision,
+    resolvedChatName: string | undefined,
+    startedMs: number,
+  ): void {
+    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
+    const inboundSender = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
+    this.host.store.recordMetric({
+      botId: bot.id,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      trigger: decision.trigger,
+      ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
+      ...inboundSender,
+      ...chatName,
+      kind: 'inbound',
+      now: startedMs,
+    })
+    if (decision.trigger === 'listener') {
+      this.host.store.recordMetric({
+        botId: bot.id,
+        chatId: msg.chatId,
+        kind: 'listener',
+        now: startedMs,
+      })
+    }
+  }
+
+  private createPreTurnCancelGuard(options: {
+    readonly bot: LarkBotConfig
+    readonly transport: LarkBotTransport
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly resolvedChatName?: string
+    readonly traceId: string
+    readonly msgCancelController: AbortController
+    readonly recovery?: RecoveryRunContext
+  }) {
+    const { bot, transport, msg, decision, resolvedChatName, traceId, msgCancelController, recovery } =
+      options
+    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
+    const getSelfDisabledScope = (): DisableCancelScope | undefined =>
+      this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)
+    const isSelfUserCancelled = () =>
+      this.registry.isSignalUserCancelled(msgCancelController.signal)
+    const isSelfRecalled = () =>
+      this.registry.isMessageRecalled(bot.id, msg.messageId) ||
+      (msgCancelController.signal.aborted &&
+        !this.registry.isSignalDisabled(msgCancelController.signal) &&
+        !this.registry.isSignalUserCancelled(msgCancelController.signal))
+
+    const abortPreTurnIfCancelled = async (addedReactionId?: string): Promise<boolean> => {
+      const outcome = resolveTurnCancelOutcome({
+        disabledScope: getSelfDisabledScope(),
+        userCancelled: isSelfUserCancelled(),
+        recalled: isSelfRecalled(),
+      })
+      if (!outcome) return false
+      if (outcome.kind !== 'recalled') {
+        const reactionToRemove =
+          addedReactionId && !recovery ? addedReactionId : recovery?.existingReactionId
+        if (reactionToRemove) {
+          await transport.removeReaction(msg.messageId, reactionToRemove).catch(() => {})
+        }
+      }
+      const summary =
+        outcome.kind === 'disabled'
+          ? disabledCancelSummary(outcome.scope, '已取消当前轮次并停止执行')
+          : outcome.kind === 'user'
+            ? '用户手动停止，已取消当前轮次并停止执行'
+            : '原消息已撤回，已取消当前轮次并停止执行'
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: msg.chatId,
+        ...chatName,
+        routeKey: decision.routeKey,
+        traceId,
+        kind: 'lifecycle',
+        summary,
+      })
+      return true
+    }
+
+    return { getSelfDisabledScope, isSelfUserCancelled, isSelfRecalled, abortPreTurnIfCancelled }
+  }
+
+  private async runPreAcquireTriageStage(options: {
+    readonly bot: LarkBotConfig
+    readonly transport: LarkBotTransport
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly groupConfig: LarkGroupConfig | undefined
+    readonly routerConfig: ReturnType<typeof resolveEffectiveRouterConfig>
+    readonly mediaCache: InboundMediaCache
+    readonly resolvedChatName?: string
+    readonly traceId: string
+    readonly startedMs: number
+    readonly cancelSignal: AbortSignal
+    readonly recovery?: RecoveryRunContext
+    readonly debounced?: DebouncedTurnRunOptions
+    readonly abortPreTurnIfCancelled: () => Promise<boolean>
+  }): Promise<
+    | { readonly abortedOrHandled: true }
+    | {
+        readonly abortedOrHandled: false
+        readonly senderName?: string
+        readonly prefetchedQuote?: Awaited<ReturnType<InboundMediaCache['prefetchQuotedMessage']>>
+        readonly triageNote?: string
+        readonly triageSessionId?: string
+        readonly recentContextImages?: readonly RecentContextImageRef[]
+        readonly routedDecision: AgentDecision
+      }
+  > {
+    const {
+      bot,
+      transport,
+      msg,
+      decision,
+      groupConfig,
+      routerConfig,
+      mediaCache,
+      resolvedChatName,
+      traceId,
+      startedMs,
+      cancelSignal,
+      recovery,
+      debounced,
+      abortPreTurnIfCancelled,
+    } = options
+    const hasExistingBindingForTriage = Boolean(this.host.store.getBinding(decision.routeKey))
+    const needsTriage =
+      !recovery &&
+      Boolean(this.host.triage) &&
+      shouldRunTriage(decision, routerConfig, { hasActiveWorker: hasExistingBindingForTriage })
+    const skipQuotePrefetch = Boolean(
+      msg.parentId &&
+        !needsTriage &&
+        this.hydrator.isMessageAlreadyInRouteSession(decision.routeKey, msg.parentId),
+    )
+
+    const [senderName, prefetchedQuote] = await Promise.all([
+      this.hydrator.resolveSenderName(bot.id, transport, msg),
+      msg.parentId && !skipQuotePrefetch
+        ? mediaCache.prefetchQuotedMessage(transport, msg.parentId, { signal: cancelSignal })
+        : Promise.resolve(undefined),
+    ])
+    if (await abortPreTurnIfCancelled()) return { abortedOrHandled: true }
+
+    const chatScopeKey = `chat:${bot.id}:${msg.chatId}`
+    let triageNote: string | undefined
+    let triageSessionId: string | undefined
+    let recentContextImages: readonly RecentContextImageRef[] | undefined
+    let routedDecision: AgentDecision = decision
+
+    if (
+      !recovery &&
+      this.host.triage &&
+      shouldRunTriage(decision, routerConfig, {
+        hasActiveWorker: Boolean(this.host.store.getBinding(decision.routeKey)),
+      })
+    ) {
+      const triageOutcome = await this.routing.evaluateAndHandleTriage({
+        bot,
+        transport,
+        msg,
+        decision,
+        groupConfig,
+        routerConfig,
+        mediaCache,
+        ...(debounced?.extraImageTargets?.length
+          ? { extraImageTargets: debounced.extraImageTargets }
+          : {}),
+        ...(prefetchedQuote ? { prefetchedQuote } : {}),
+        ...(senderName ? { senderName } : {}),
+        ...(resolvedChatName ? { resolvedChatName } : {}),
+        chatScopeKey,
+        traceId,
+        startedMs,
+        cancelSignal,
+      })
+      if (triageOutcome.handled || this.host.isDisposed()) return { abortedOrHandled: true }
+      if (await abortPreTurnIfCancelled()) return { abortedOrHandled: true }
+      triageNote = triageOutcome.triageNote
+      triageSessionId = triageOutcome.triageSessionId
+      recentContextImages = triageOutcome.recentContextImages
+      if (triageOutcome.routedRuntime) {
+        const rt = triageOutcome.routedRuntime
+        routedDecision = {
+          ...decision,
+          agentPreset: rt.agentPreset,
+          ...(rt.runtimeProfileId
+            ? { runtimeProfileId: rt.runtimeProfileId }
+            : { runtimeProfileId: undefined }),
+          ...(rt.model ? { model: rt.model } : { model: undefined }),
+          ...(rt.reasoningEffort
+            ? { reasoningEffort: rt.reasoningEffort }
+            : { reasoningEffort: undefined }),
+          runtimePinned: true,
+          routedTier: rt.tier,
+        }
+      }
+    } else if (!recovery && this.host.triage && msg.chatType === 'group') {
+      const excludeIds = this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
+      const picked = this.routing.selectRecentContextImagesForTurn({
+        msg,
+        decision,
+        routerConfig,
+        chatScopeKey,
+        nowMs: startedMs,
+        ...(senderName ? { senderName } : {}),
+        ...(debounced?.extraImageTargets?.length
+          ? { extraImageTargets: debounced.extraImageTargets }
+          : {}),
+        ...(prefetchedQuote ? { prefetchedQuote } : {}),
+        ...(excludeIds.size > 0 ? { excludeMessageIds: excludeIds } : {}),
+      })
+      if (picked.length > 0) recentContextImages = picked
+      const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
+      this.host.triage.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
+        role: 'user',
+        ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+        ...(senderName ? { senderName } : {}),
+        text: decision.userText,
+        timestampMs: startedMs,
+        messageId: msg.messageId,
+        ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
+      })
+    }
+
+    if (await abortPreTurnIfCancelled()) return { abortedOrHandled: true }
+    return {
+      abortedOrHandled: false,
+      ...(senderName ? { senderName } : {}),
+      ...(prefetchedQuote ? { prefetchedQuote } : {}),
+      ...(triageNote ? { triageNote } : {}),
+      ...(triageSessionId ? { triageSessionId } : {}),
+      ...(recentContextImages ? { recentContextImages } : {}),
+      routedDecision,
+    }
+  }
+
+  private resolveCoalesceGroupKey(
+    botId: string,
+    msg: InboundLarkMessage,
+    allowCoalesce: boolean,
+  ): string | undefined {
+    const identityConfig = this.host.identity?.getConfig()
+    if (!allowCoalesce || !identityConfig?.enabled || !identityConfig.splitBatchBySender) {
+      return undefined
+    }
+    return (
+      msg.senderUnionId?.trim() ||
+      this.host.identity?.resolveCanonicalMemberId({
+        botId,
+        ...(msg.senderOpenId ? { openId: msg.senderOpenId } : {}),
+      }).unionId ||
+      msg.senderOpenId?.trim() ||
+      `type:${msg.senderType}`
+    )
+  }
+
+  private async acquireRuntimeConcurrencyLease(options: {
+    readonly effectiveDecision: AgentDecision
+    readonly batchCancelSignal: AbortSignal
+    readonly isBatchCancelled: () => boolean
+    readonly assertBatchNotCancelled: (pruneRecalled?: boolean) => void
+  }): Promise<ConcurrencyLease | undefined> {
+    if (!this.host.runtimeLimiter) return undefined
+    const { effectiveDecision, batchCancelSignal, isBatchCancelled, assertBatchNotCancelled } = options
+    const limiterSignal = linkAbortSignals([this.host.shutdownSignal, batchCancelSignal])
+    let lease: ConcurrencyLease | undefined
+    try {
+      const concurrencyKey =
+        typeof this.host.runtimes.resolveConcurrencyKey === 'function'
+          ? this.host.runtimes.resolveConcurrencyKey(
+              effectiveDecision.agentPreset,
+              effectiveDecision.runtimeProfileId,
+            )
+          : buildRuntimeConcurrencyKey(
+              effectiveDecision.agentPreset,
+              effectiveDecision.runtimeProfileId,
+            )
+      lease = await this.host.runtimeLimiter.acquire({
+        runtimeKey: concurrencyKey,
+        priority: effectiveDecision.trigger === 'listener' ? 'background' : 'interactive',
+        signal: limiterSignal.signal,
+        isAborted: () => isBatchCancelled() || this.host.isDisposed(),
+      })
+    } finally {
+      limiterSignal.dispose()
+    }
+    if (!lease) {
+      assertBatchNotCancelled(false)
+      throw new TurnAbortedError('disposed', '服务正在关闭，已取消排队轮次')
+    }
+    return lease
+  }
+
+  private prepareBoundSessionItem(options: {
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly routedDecision: AgentDecision
+    readonly acquired: AcquiredAgent
+    readonly activeTurn: ActiveTurnRecord
+    readonly msgCancelController: AbortController
+    readonly mediaCache: InboundMediaCache
+    readonly traceId: string
+    readonly senderName?: string
+    readonly prefetchedQuote?: Awaited<ReturnType<InboundMediaCache['prefetchQuotedMessage']>>
+    readonly recentContextImages?: readonly RecentContextImageRef[]
+    readonly triageNote?: string
+    readonly triageSessionId?: string
+    readonly recovery?: RecoveryRunContext
+    readonly debounced?: DebouncedTurnRunOptions
+    readonly cancelGuard: ReturnType<InboundPipeline['createPreTurnCancelGuard']>
+  }):
+    | {
+        readonly cancelled: true
+        readonly boundDecision: AgentDecision
+        readonly trackedRouteKey: string
+        readonly disposeEphemeral: boolean
+      }
+    | {
+        readonly cancelled: false
+        readonly boundDecision: AgentDecision
+        readonly trackedRouteKey: string
+        readonly selfItem: QueuedWorkerTurnItem
+      } {
+    const {
+      msg,
+      decision,
+      routedDecision,
+      acquired,
+      activeTurn,
+      msgCancelController,
+      mediaCache,
+      traceId,
+      senderName,
+      prefetchedQuote,
+      recentContextImages,
+      triageNote,
+      triageSessionId,
+      recovery,
+      debounced,
+      cancelGuard,
+    } = options
+    activeTurn.sessionId = acquired.sessionId
+    const activeBinding = this.host.store.getBinding(acquired.routeKey)
+    const boundDecision = applyPinnedBindingRuntime(routedDecision, acquired.routeKey, activeBinding)
+    const trackedRouteKey = boundDecision !== routedDecision ? acquired.routeKey : routedDecision.routeKey
+    if (boundDecision !== routedDecision) {
+      activeTurn.routeKey = acquired.routeKey
+    }
+
+    const postAcquireCancel = resolveTurnCancelOutcome({
+      disabledScope: activeTurn.cancelledByDisable ?? cancelGuard.getSelfDisabledScope(),
+      userCancelled: activeTurn.cancelledByUser || cancelGuard.isSelfUserCancelled(),
+      recalled: cancelGuard.isSelfRecalled() || activeTurn.cancelledByRecall,
+    })
+    if (postAcquireCancel) {
+      if (postAcquireCancel.kind === 'disabled') {
+        this.registry.settleDisabledTurn(
+          activeTurn,
+          postAcquireCancel.scope,
+          disabledCancelSummary(postAcquireCancel.scope, '已取消当前轮次并停止执行'),
+        )
+      } else if (postAcquireCancel.kind === 'user') {
+        this.registry.settleUserCancelledTurn(activeTurn, '用户手动停止，已取消当前轮次并停止执行')
+      } else {
+        this.registry.settleRecalledTurn(activeTurn, '原消息已撤回，已取消当前轮次并停止执行')
+      }
+      return {
+        cancelled: true,
+        boundDecision,
+        trackedRouteKey,
+        disposeEphemeral: Boolean(acquired.disposeAfter || acquired.isNew),
+      }
+    }
+
+    const peekedHandoff = boundDecision.ephemeralHandoffRouteKey
+      ? this.host.triage?.context.peekEphemeralHandoff(boundDecision.ephemeralHandoffRouteKey)
+      : undefined
+    const consumedHandoff = !boundDecision.ephemeralHandoffRouteKey
+      ? this.host.triage?.context.consumeEphemeralHandoff(boundDecision.routeKey)
+      : undefined
+    if (
+      consumedHandoff &&
+      boundDecision.sessionMode === 'thread' &&
+      boundDecision.routeKey === decision.routeKey
+    ) {
+      for (const aliasKey of consumedHandoff.aliasRouteKeys) {
+        this.host.store.bindRouteAlias(boundDecision.routeKey, aliasKey)
+      }
+    }
+    const handoff = peekedHandoff ?? consumedHandoff
+    const effectiveHandoffTurns = handoff?.turns.length ? handoff.turns : recovery?.handoffTurns
+    if (effectiveHandoffTurns && effectiveHandoffTurns.length > 0) {
+      activeTurn.handoffTurns = effectiveHandoffTurns
+    }
+    this.registry.persistActiveTurn(activeTurn)
+    if (triageSessionId) {
+      this.host.store.linkTriageHandoffSession?.(triageSessionId, acquired.sessionId)
+    }
+
+    const recoveryReminder =
+      recovery &&
+      recovery.previousSessionId &&
+      acquired.sessionId === recovery.previousSessionId &&
+      !acquired.isNew
+        ? composeRestartRecoveryReminder({
+            attempt: recovery.totalRecoveryAttempts,
+            intermediateSentCount: recovery.previousIntermediateSentCount,
+          })
+        : undefined
+
+    const selfItem: QueuedWorkerTurnItem = {
+      msg,
+      decision: boundDecision,
+      activeTurn,
+      cancelController: msgCancelController,
+      mediaCache,
+      ...(debounced?.extraImageTargets?.length
+        ? { extraImageTargets: debounced.extraImageTargets }
+        : {}),
+      ...(recentContextImages?.length ? { recentContextImages } : {}),
+      ...(prefetchedQuote ? { prefetchedQuote } : {}),
+      traceId,
+      ...(senderName ? { senderName } : {}),
+      ...(effectiveHandoffTurns?.length ? { handoffTurns: effectiveHandoffTurns } : {}),
+      ...(triageNote ? { triageNote } : {}),
+      ...(recoveryReminder ? { recoveryReminder } : {}),
+    }
+
+    return { cancelled: false, boundDecision, trackedRouteKey, selfItem }
+  }
+
+  private async executeBatchAndDeliver(options: {
+    readonly bot: LarkBotConfig
+    readonly transport: LarkBotTransport
+    readonly msg: InboundLarkMessage
+    readonly groupConfig: LarkGroupConfig | undefined
+    readonly resolvedChatName?: string
+    readonly acquired: AcquiredAgent
+    readonly getBatchItems: () => readonly QueuedWorkerTurnItem[]
+    readonly selfItem: QueuedWorkerTurnItem
+    readonly batchSize: number
+    readonly linkedCancel: ReturnType<TurnStateRegistry['createBatchCancelBinding']>
+    readonly clearBatchCancelDispose: () => void
+    readonly isSilenced: () => boolean
+    readonly isBatchCancelled: () => boolean
+    readonly assertBatchNotCancelled: (pruneRecalled?: boolean) => void
+    readonly onRoutePromoted: (nextRouteKey: string) => void
+    readonly runtimeLease?: ConcurrencyLease
+    readonly recovery?: RecoveryRunContext
+    readonly debounced?: DebouncedTurnRunOptions
+    readonly triageNote?: string
+    readonly originHuman?: PeerCollabOriginHuman
+    readonly startedMs: number
+    readonly queueWaitMs: number
+  }): Promise<{ readonly dispose: boolean; readonly archive: boolean }> {
+    const {
+      bot,
+      transport,
+      msg,
+      groupConfig,
+      resolvedChatName,
+      acquired,
+      getBatchItems,
+      selfItem,
+      batchSize,
+      linkedCancel,
+      clearBatchCancelDispose,
+      isSilenced,
+      isBatchCancelled,
+      assertBatchNotCancelled,
+      onRoutePromoted,
+      runtimeLease,
+      recovery,
+      debounced,
+      triageNote,
+      originHuman,
+      startedMs,
+      queueWaitMs,
+    } = options
+    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
+    let batchItems = getBatchItems()
+    let latestItem = batchItems[batchItems.length - 1] ?? selfItem
+    let effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
+
+    this.host.titleGuard.ensureCleanSessionTitle(
+      acquired.agent.session,
+      latestItem.msg,
+      latestItem.decision.userText,
+      acquired.isNew,
+    )
+
+    const inboundBaseSummary = `${effectiveDecision.listenerName ? `监听「${effectiveDecision.listenerName}」` : effectiveDecision.trigger} → ${effectiveDecision.agentPreset} · ${effectiveDecision.workspaceName}`
+    const inboundTags = [
+      ...(recovery ? [`重启自动恢复 #${recovery.totalRecoveryAttempts}`] : []),
+      ...(debounced?.debouncedCount && debounced.debouncedCount > 1
+        ? [`防抖合并 ${debounced.debouncedCount} 条消息`]
+        : []),
+      ...(triageNote ? [triageNote] : []),
+      ...(batchSize > 1 ? [`合并 ${batchSize} 条排队消息`] : []),
+      ...(runtimeLease && runtimeLease.waitMs >= 1_000
+        ? [`并发排队 ${Math.round(runtimeLease.waitMs / 1000)}s`]
+        : []),
+    ]
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: msg.chatId,
+      ...chatName,
+      routeKey: effectiveDecision.routeKey,
+      sessionId: acquired.sessionId,
+      traceId: latestItem.traceId,
+      kind: 'inbound',
+      summary:
+        inboundTags.length > 0
+          ? `${inboundBaseSummary}（${inboundTags.join('；')}）`
+          : inboundBaseSummary,
+    })
+
+    const content = await this.hydrator.buildBatchPrompt(
+      bot,
+      transport,
+      batchItems,
+      effectiveDecision,
+      acquired.isNew,
+      resolvedChatName,
+      acquired.sessionId,
+      acquired.agent.session,
+    )
+    assertBatchNotCancelled(true)
+    batchItems = getBatchItems()
+    latestItem = batchItems[batchItems.length - 1] ?? latestItem
+    effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
+    if (batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
+      return { dispose: acquired.disposeAfter, archive: false }
+    }
+
+    const executingTurnCtx = buildExecutingTurnContext(
+      bot,
+      latestItem.msg,
+      effectiveDecision,
+      resolvedChatName,
+      latestItem.senderName,
+      originHuman,
+      batchItems.map((bi) => bi.msg),
+      {
+        activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
+        cancelSignal: linkedCancel.signal,
+      },
+    )
+    const unregisterExecCtx = this.registry.registerExecutingTurnContext(
+      acquired.sessionId,
+      executingTurnCtx,
+    )
+    const cotController = isEligibleForNativeCot(effectiveDecision)
+      ? this.delivery.createTurnCotController({
+          bot,
+          transport,
+          msg: latestItem.msg,
+          decision: effectiveDecision,
+          activeTurn: latestItem.activeTurn,
+          sessionId: acquired.sessionId,
+          session: acquired.agent.session,
+          canPublish: () => !isSilenced() && !isBatchCancelled() && !this.host.isDisposed(),
+        })
+      : undefined
+    if (cotController) {
+      latestItem.activeTurn.cotController = cotController
+    }
+
+    const execStartedMs = Date.now()
+    let replyText: string
+    let execMs = 0
+    try {
+      const turnHooks = createTurnExecutionHooks({
+        host: this.host,
+        registry: this.registry,
+        delivery: this.delivery,
+        bot,
+        transport,
+        decision: effectiveDecision,
+        sessionId: acquired.sessionId,
+        session: acquired.agent.session,
+        batchItems,
+        latestItem,
+        executingTurnCtx,
+        cancelSignal: linkedCancel.signal,
+        ...(cotController ? { cotController } : {}),
+        isSilenced,
+        isBatchCancelled,
+        onRoutePromoted,
+        onUserMessageSubmitted: (userMessageId) => {
+          for (const item of batchItems) {
+            item.activeTurn.sessionId = acquired.sessionId
+            item.activeTurn.userMessageId = userMessageId
+            this.registry.persistActiveTurn(item.activeTurn)
+          }
+        },
+      })
+      replyText = await runTurnAndCollectReply(this.host.ctx, acquired.agent, content, turnHooks)
+      execMs = Math.max(0, Date.now() - execStartedMs)
+    } finally {
+      unregisterExecCtx()
+      linkedCancel.dispose()
+      clearBatchCancelDispose()
+    }
+
+    const willSilentSkip =
+      canSilenceTurnBatch(batchItems.map((i) => i.activeTurn)) &&
+      !normalizeReplyText(replyText, { allowSilentSentinel: true }) &&
+      batchItems.every((i) => i.activeTurn.intermediateSentCount === 0)
+    await this.delivery.closeBatchCot(
+      batchItems,
+      isBatchCancelled() ? 'interrupted' : isSilenced() || willSilentSkip ? 'silent' : 'done',
+      isBatchCancelled() ? { notice: '执行已取消' } : {},
+    )
+
+    return this.delivery.settleBatchReply({
+      bot,
+      transport,
+      groupConfig,
+      ...(resolvedChatName ? { resolvedChatName } : {}),
+      acquired,
+      batchItems,
+      effectiveDecision,
+      replyText,
+      startedMs,
+      queueWaitMs,
+      execMs,
+    })
+  }
+
+  private async cleanupBatchTurnResources(options: {
+    readonly transport: LarkBotTransport
+    readonly disposeBatchCancel?: () => void
+    readonly runtimeLease?: ConcurrencyLease
+    readonly batchItems: readonly QueuedWorkerTurnItem[]
+    readonly finishBatch?: () => void
+    readonly trackedSessionId?: string
+    readonly trackedRouteKey: string
+    readonly leaderRegistered: boolean
+    readonly shouldDisposeEphemeral: boolean
+    readonly shouldArchiveEphemeral: boolean
+    readonly releaseTurnSlot?: () => void
+  }): Promise<void> {
+    options.disposeBatchCancel?.()
+    options.runtimeLease?.release()
+    for (const item of options.batchItems) {
+      if (!item.activeTurn.reactionRemoved && item.activeTurn.reactionId) {
+        item.activeTurn.reactionRemoved = true
+        await options.transport
+          .removeReaction(item.msg.messageId, item.activeTurn.reactionId)
+          .catch(() => {})
+      }
+    }
+    options.finishBatch?.()
+    let otherTurnsInFlight = false
+    if (options.trackedSessionId && options.leaderRegistered) {
+      otherTurnsInFlight = this.host.sessions.markTurnFinished(options.trackedSessionId)
+    }
+    if (
+      options.trackedSessionId &&
+      !otherTurnsInFlight &&
+      !this.registry.hasUnsettledTurnForSession(options.trackedSessionId) &&
+      options.shouldDisposeEphemeral
+    ) {
+      await this.host.sessions
+        .disposeEphemeral(options.trackedSessionId, options.trackedRouteKey, {
+          archive: options.shouldArchiveEphemeral,
+        })
+        .catch(() => {})
+    }
+    options.releaseTurnSlot?.()
+  }
+
   private async runAgentTurn(
     bot: LarkBotConfig,
     transport: LarkBotTransport,
@@ -744,28 +1447,8 @@ export class InboundPipeline {
     const startedMs = recovery?.startedAtMs ?? debounced?.startedAtMs ?? Date.now()
     const resolvedChatName =
       decision.chatName || this.host.store.resolveChatName(bot.id, msg.chatId)
-    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
     if (!recovery) {
-      const inboundSender = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
-      this.host.store.recordMetric({
-        botId: bot.id,
-        chatId: msg.chatId,
-        chatType: msg.chatType,
-        trigger: decision.trigger,
-        ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
-        ...inboundSender,
-        ...chatName,
-        kind: 'inbound',
-        now: startedMs,
-      })
-      if (decision.trigger === 'listener') {
-        this.host.store.recordMetric({
-          botId: bot.id,
-          chatId: msg.chatId,
-          kind: 'listener',
-          now: startedMs,
-        })
-      }
+      this.recordInitialTurnInboundMetric(bot, transport, msg, decision, resolvedChatName, startedMs)
     }
 
     const routerConfig = resolveEffectiveRouterConfig(bot, groupConfig)
@@ -784,161 +1467,46 @@ export class InboundPipeline {
         ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
       },
     )
-    const getSelfDisabledScope = (): DisableCancelScope | undefined =>
-      this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)
-    const isSelfUserCancelled = () =>
-      this.registry.isSignalUserCancelled(msgCancelController.signal)
-    const isSelfRecalled = () =>
-      this.registry.isMessageRecalled(bot.id, msg.messageId) ||
-      (msgCancelController.signal.aborted &&
-        !this.registry.isSignalDisabled(msgCancelController.signal) &&
-        !this.registry.isSignalUserCancelled(msgCancelController.signal))
-    const recordPreTurnCancel = (summary: string) => {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        traceId,
-        kind: 'lifecycle',
-        summary,
-      })
-    }
-    const cleanupRecoveryReactionIfNeeded = async () => {
-      if (recovery?.existingReactionId) {
-        await transport.removeReaction(msg.messageId, recovery.existingReactionId).catch(() => {})
-      }
-    }
-    const abortPreTurnIfCancelled = async (addedReactionId?: string): Promise<boolean> => {
-      const outcome = resolveTurnCancelOutcome({
-        disabledScope: getSelfDisabledScope(),
-        userCancelled: isSelfUserCancelled(),
-        recalled: isSelfRecalled(),
-      })
-      if (!outcome) return false
-      if (outcome.kind !== 'recalled') {
-        if (addedReactionId && !recovery) {
-          await transport.removeReaction(msg.messageId, addedReactionId).catch(() => {})
-        } else {
-          await cleanupRecoveryReactionIfNeeded()
-        }
-      }
-      const summary =
-        outcome.kind === 'disabled'
-          ? disabledCancelSummary(outcome.scope, '已取消当前轮次并停止执行')
-          : outcome.kind === 'user'
-            ? '用户手动停止，已取消当前轮次并停止执行'
-            : '原消息已撤回，已取消当前轮次并停止执行'
-      recordPreTurnCancel(summary)
-      return true
-    }
+    const cancelGuard = this.createPreTurnCancelGuard({
+      bot,
+      transport,
+      msg,
+      decision,
+      ...(resolvedChatName ? { resolvedChatName } : {}),
+      traceId,
+      msgCancelController,
+      ...(recovery ? { recovery } : {}),
+    })
 
     try {
-      if (await abortPreTurnIfCancelled()) return
+      if (await cancelGuard.abortPreTurnIfCancelled()) return
 
-      const hasExistingBindingForTriage = Boolean(this.host.store.getBinding(decision.routeKey))
-      const needsTriage =
-        !recovery &&
-        Boolean(this.host.triage) &&
-        shouldRunTriage(decision, routerConfig, { hasActiveWorker: hasExistingBindingForTriage })
-      const skipQuotePrefetch = Boolean(
-        msg.parentId &&
-          !needsTriage &&
-          this.hydrator.isMessageAlreadyInRouteSession(decision.routeKey, msg.parentId),
-      )
+      const preStage = await this.runPreAcquireTriageStage({
+        bot,
+        transport,
+        msg,
+        decision,
+        groupConfig,
+        routerConfig,
+        mediaCache,
+        ...(resolvedChatName ? { resolvedChatName } : {}),
+        traceId,
+        startedMs,
+        cancelSignal: msgCancelController.signal,
+        ...(recovery ? { recovery } : {}),
+        ...(debounced ? { debounced } : {}),
+        abortPreTurnIfCancelled: () => cancelGuard.abortPreTurnIfCancelled(),
+      })
+      if (preStage.abortedOrHandled) return
 
-      const [senderName, prefetchedQuote] = await Promise.all([
-        this.hydrator.resolveSenderName(bot.id, transport, msg),
-        msg.parentId && !skipQuotePrefetch
-          ? mediaCache.prefetchQuotedMessage(transport, msg.parentId, {
-              signal: msgCancelController.signal,
-            })
-          : Promise.resolve(undefined),
-      ])
-      if (await abortPreTurnIfCancelled()) return
-
-      const chatScopeKey = `chat:${bot.id}:${msg.chatId}`
-      let triageNote: string | undefined
-      let triageSessionId: string | undefined
-      let recentContextImages: readonly RecentContextImageRef[] | undefined
-      let routedDecision: AgentDecision = decision
-
-      if (
-        !recovery &&
-        this.host.triage &&
-        shouldRunTriage(decision, routerConfig, {
-          hasActiveWorker: Boolean(this.host.store.getBinding(decision.routeKey)),
-        })
-      ) {
-        const triageOutcome = await this.routing.evaluateAndHandleTriage({
-          bot,
-          transport,
-          msg,
-          decision,
-          groupConfig,
-          routerConfig,
-          mediaCache,
-          ...(debounced?.extraImageTargets?.length
-            ? { extraImageTargets: debounced.extraImageTargets }
-            : {}),
-          ...(prefetchedQuote ? { prefetchedQuote } : {}),
-          ...(senderName ? { senderName } : {}),
-          ...(resolvedChatName ? { resolvedChatName } : {}),
-          chatScopeKey,
-          traceId,
-          startedMs,
-          cancelSignal: msgCancelController.signal,
-        })
-        if (triageOutcome.handled || this.host.isDisposed()) return
-        if (await abortPreTurnIfCancelled()) return
-        triageNote = triageOutcome.triageNote
-        triageSessionId = triageOutcome.triageSessionId
-        recentContextImages = triageOutcome.recentContextImages
-        if (triageOutcome.routedRuntime) {
-          const rt = triageOutcome.routedRuntime
-          routedDecision = {
-            ...decision,
-            agentPreset: rt.agentPreset,
-            ...(rt.runtimeProfileId
-              ? { runtimeProfileId: rt.runtimeProfileId }
-              : { runtimeProfileId: undefined }),
-            ...(rt.model ? { model: rt.model } : { model: undefined }),
-            ...(rt.reasoningEffort
-              ? { reasoningEffort: rt.reasoningEffort }
-              : { reasoningEffort: undefined }),
-            runtimePinned: true,
-            routedTier: rt.tier,
-          }
-        }
-      } else if (!recovery && this.host.triage && msg.chatType === 'group') {
-        const excludeIds = this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
-        const picked = this.routing.selectRecentContextImagesForTurn({
-          msg,
-          decision,
-          routerConfig,
-          chatScopeKey,
-          nowMs: startedMs,
-          ...(senderName ? { senderName } : {}),
-          ...(debounced?.extraImageTargets?.length
-            ? { extraImageTargets: debounced.extraImageTargets }
-            : {}),
-          ...(prefetchedQuote ? { prefetchedQuote } : {}),
-          ...(excludeIds.size > 0 ? { excludeMessageIds: excludeIds } : {}),
-        })
-        if (picked.length > 0) recentContextImages = picked
-        const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
-        this.host.triage.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
-          role: 'user',
-          ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
-          ...(senderName ? { senderName } : {}),
-          text: decision.userText,
-          timestampMs: startedMs,
-          messageId: msg.messageId,
-          ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
-        })
-      }
-
-      if (await abortPreTurnIfCancelled()) return
+      const {
+        senderName,
+        prefetchedQuote,
+        triageNote,
+        triageSessionId,
+        recentContextImages,
+        routedDecision,
+      } = preStage
 
       const reaction = msg.localBusSynthetic ? undefined : decision.receivedReactionEmoji
       const reactionId = recovery?.existingReactionId
@@ -950,7 +1518,7 @@ export class InboundPipeline {
         if (!recovery && reactionId) await transport.removeReaction(msg.messageId, reactionId)
         return
       }
-      if (await abortPreTurnIfCancelled(reactionId)) return
+      if (await cancelGuard.abortPreTurnIfCancelled(reactionId)) return
 
       const activeTurn = this.registry.registerActiveTurn({
         ...(recovery ? { id: recovery.pendingTurnId } : {}),
@@ -1025,90 +1593,33 @@ export class InboundPipeline {
         })
         acquiredRef = acquired
         trackedSessionId = acquired.sessionId
-        activeTurn.sessionId = trackedSessionId
-        const activeBinding = this.host.store.getBinding(acquired.routeKey)
-        boundDecision = applyPinnedBindingRuntime(routedDecision, acquired.routeKey, activeBinding)
-        if (boundDecision !== routedDecision) {
-          trackedRouteKey = acquired.routeKey
-          activeTurn.routeKey = acquired.routeKey
-        }
 
-        const postAcquireCancel = resolveTurnCancelOutcome({
-          disabledScope: activeTurn.cancelledByDisable ?? getSelfDisabledScope(),
-          userCancelled: activeTurn.cancelledByUser || isSelfUserCancelled(),
-          recalled: isSelfRecalled() || activeTurn.cancelledByRecall,
-        })
-        if (postAcquireCancel) {
-          if (postAcquireCancel.kind === 'disabled') {
-            this.registry.settleDisabledTurn(
-              activeTurn,
-              postAcquireCancel.scope,
-              disabledCancelSummary(postAcquireCancel.scope, '已取消当前轮次并停止执行'),
-            )
-          } else if (postAcquireCancel.kind === 'user') {
-            this.registry.settleUserCancelledTurn(activeTurn, '用户手动停止，已取消当前轮次并停止执行')
-          } else {
-            this.registry.settleRecalledTurn(activeTurn, '原消息已撤回，已取消当前轮次并停止执行')
-          }
-          shouldDisposeEphemeral = Boolean(acquired.disposeAfter || acquired.isNew)
-          shouldArchiveEphemeral = shouldDisposeEphemeral
-          return
-        }
-
-        const peekedHandoff = boundDecision.ephemeralHandoffRouteKey
-          ? this.host.triage?.context.peekEphemeralHandoff(boundDecision.ephemeralHandoffRouteKey)
-          : undefined
-        const consumedHandoff = !boundDecision.ephemeralHandoffRouteKey
-          ? this.host.triage?.context.consumeEphemeralHandoff(boundDecision.routeKey)
-          : undefined
-        if (
-          consumedHandoff &&
-          boundDecision.sessionMode === 'thread' &&
-          boundDecision.routeKey === decision.routeKey
-        ) {
-          for (const aliasKey of consumedHandoff.aliasRouteKeys) {
-            this.host.store.bindRouteAlias(boundDecision.routeKey, aliasKey)
-          }
-        }
-        const handoff = peekedHandoff ?? consumedHandoff
-        const effectiveHandoffTurns =
-          handoff?.turns.length ? handoff.turns : recovery?.handoffTurns
-        if (effectiveHandoffTurns && effectiveHandoffTurns.length > 0) {
-          activeTurn.handoffTurns = effectiveHandoffTurns
-        }
-        this.registry.persistActiveTurn(activeTurn)
-        if (triageSessionId) {
-          this.host.store.linkTriageHandoffSession?.(triageSessionId, acquired.sessionId)
-        }
-
-        const recoveryReminder =
-          recovery &&
-          recovery.previousSessionId &&
-          acquired.sessionId === recovery.previousSessionId &&
-          !acquired.isNew
-            ? composeRestartRecoveryReminder({
-                attempt: recovery.totalRecoveryAttempts,
-                intermediateSentCount: recovery.previousIntermediateSentCount,
-              })
-            : undefined
-
-        const selfItem: QueuedWorkerTurnItem = {
+        const prepared = this.prepareBoundSessionItem({
           msg,
-          decision: boundDecision,
+          decision,
+          routedDecision,
+          acquired,
           activeTurn,
-          cancelController: msgCancelController,
+          msgCancelController,
           mediaCache,
-          ...(debounced?.extraImageTargets?.length
-            ? { extraImageTargets: debounced.extraImageTargets }
-            : {}),
-          ...(recentContextImages?.length ? { recentContextImages } : {}),
-          ...(prefetchedQuote ? { prefetchedQuote } : {}),
           traceId,
           ...(senderName ? { senderName } : {}),
-          ...(effectiveHandoffTurns?.length ? { handoffTurns: effectiveHandoffTurns } : {}),
+          ...(prefetchedQuote ? { prefetchedQuote } : {}),
+          ...(recentContextImages ? { recentContextImages } : {}),
           ...(triageNote ? { triageNote } : {}),
-          ...(recoveryReminder ? { recoveryReminder } : {}),
+          ...(triageSessionId ? { triageSessionId } : {}),
+          ...(recovery ? { recovery } : {}),
+          ...(debounced ? { debounced } : {}),
+          cancelGuard,
+        })
+        boundDecision = prepared.boundDecision
+        trackedRouteKey = prepared.trackedRouteKey
+        if (prepared.cancelled) {
+          shouldDisposeEphemeral = prepared.disposeEphemeral
+          shouldArchiveEphemeral = prepared.disposeEphemeral
+          return
         }
+        const { selfItem } = prepared
         batchItems = [selfItem]
 
         if (activeTurn.settled || this.host.isDisposed()) {
@@ -1135,38 +1646,9 @@ export class InboundPipeline {
           return
         }
 
-        const buildEffectiveDecision = (items: readonly QueuedWorkerTurnItem[]): AgentDecision => {
-          const tail = items[items.length - 1] ?? selfItem
-          if (items.length === 1) return tail.decision
-          // Preserve non-silent trigger semantics when a trailing active-thread follow-up
-          // coalesces behind an explicit @mention (or other non-silent trigger) in the same batch.
-          const nonSilentItem =
-            items.find((i) => i.decision.trigger === 'mention') ??
-            items.find((i) => !canSilenceTurnByControl(i.decision))
-          return {
-            ...tail.decision,
-            ...(nonSilentItem && canSilenceTurnByControl(tail.decision)
-              ? { trigger: nonSilentItem.decision.trigger }
-              : {}),
-            allowSilentEmptyReply: items.every((i) => i.decision.allowSilentEmptyReply),
-            autoCloseAfterCompletion: items.every((i) => i.decision.autoCloseAfterCompletion),
-            cotEnabled: items.some((i) => i.decision.cotEnabled),
-          }
-        }
-
         const allowCoalesce =
           routerConfig.coalesceQueuedMessages && boundDecision.sessionMode !== 'per_message'
-        const identityConfig = this.host.identity?.getConfig()
-        const coalesceGroupKey =
-          allowCoalesce && identityConfig?.enabled && identityConfig.splitBatchBySender
-            ? msg.senderUnionId?.trim() ||
-              this.host.identity?.resolveCanonicalMemberId({
-                botId: bot.id,
-                ...(msg.senderOpenId ? { openId: msg.senderOpenId } : {}),
-              }).unionId ||
-              msg.senderOpenId?.trim() ||
-              `type:${msg.senderType}`
-            : undefined
+        const coalesceGroupKey = this.resolveCoalesceGroupKey(bot.id, msg, allowCoalesce)
         const sessionSlotWaitStartMs = Date.now()
         const slot = await this.host.sessions.acquireCoalescedTurnSlot(trackedSessionId, selfItem, {
           coalesce: allowCoalesce,
@@ -1178,9 +1660,9 @@ export class InboundPipeline {
             activeTurn.cancelledByRecall ||
             activeTurn.cancelledByUser ||
             Boolean(activeTurn.cancelledByDisable) ||
-            Boolean(getSelfDisabledScope()) ||
-            isSelfUserCancelled() ||
-            isSelfRecalled() ||
+            Boolean(cancelGuard.getSelfDisabledScope()) ||
+            cancelGuard.isSelfUserCancelled() ||
+            cancelGuard.isSelfRecalled() ||
             this.host.isDisposed(),
           onLeaderRegistered: () => {
             leaderRegistered = true
@@ -1207,7 +1689,6 @@ export class InboundPipeline {
           shouldArchiveEphemeral = Boolean(anyCancelled && shouldDisposeEphemeral)
           return
         }
-
         if (slot.abandonedItems && slot.abandonedItems.length > 0) {
           this.registry.settleAbandonedQueueItems(bot.id, slot.abandonedItems, 'abandoned')
         }
@@ -1226,13 +1707,9 @@ export class InboundPipeline {
           if (check.abortedError) throw check.abortedError
           batchItems = check.surviving
         }
-
         assertBatchNotCancelled(true)
 
-        let latestItem = batchItems[batchItems.length - 1] ?? selfItem
         const batchSize = batchItems.length
-        let effectiveDecision: AgentDecision = buildEffectiveDecision(batchItems)
-
         const linkedCancel = this.registry.createBatchCancelBinding(bot.id, () => batchItems)
         disposeBatchCancel = linkedCancel.dispose
         const isSilenced = () => batchItems.some((i) => i.activeTurn.silencedByControl)
@@ -1245,192 +1722,41 @@ export class InboundPipeline {
             }).abortedError,
           )
 
-        if (this.host.runtimeLimiter) {
-          const limiterSignal = linkAbortSignals([this.host.shutdownSignal, linkedCancel.signal])
-          try {
-            const concurrencyKey =
-              typeof this.host.runtimes.resolveConcurrencyKey === 'function'
-                ? this.host.runtimes.resolveConcurrencyKey(
-                    effectiveDecision.agentPreset,
-                    effectiveDecision.runtimeProfileId,
-                  )
-                : buildRuntimeConcurrencyKey(
-                    effectiveDecision.agentPreset,
-                    effectiveDecision.runtimeProfileId,
-                  )
-            runtimeLease = await this.host.runtimeLimiter.acquire({
-              runtimeKey: concurrencyKey,
-              priority: effectiveDecision.trigger === 'listener' ? 'background' : 'interactive',
-              signal: limiterSignal.signal,
-              isAborted: () => isBatchCancelled() || this.host.isDisposed(),
-            })
-          } finally {
-            limiterSignal.dispose()
-          }
-          if (!runtimeLease) {
-            assertBatchNotCancelled(false)
-            throw new TurnAbortedError('disposed', '服务正在关闭，已取消排队轮次')
-          }
-        }
-
-        assertBatchNotCancelled(true)
-        latestItem = batchItems[batchItems.length - 1] ?? latestItem
-        effectiveDecision = buildEffectiveDecision(batchItems)
-
-        const queueWaitMs = Math.max(0, Math.round(sessionWaitMs + (runtimeLease?.waitMs ?? 0)))
-
-        this.host.titleGuard.ensureCleanSessionTitle(
-          acquired.agent.session,
-          latestItem.msg,
-          latestItem.decision.userText,
-          acquired.isNew,
-        )
-
-        const inboundBaseSummary = `${effectiveDecision.listenerName ? `监听「${effectiveDecision.listenerName}」` : effectiveDecision.trigger} → ${effectiveDecision.agentPreset} · ${effectiveDecision.workspaceName}`
-        const inboundTags = [
-          ...(recovery ? [`重启自动恢复 #${recovery.totalRecoveryAttempts}`] : []),
-          ...(debounced?.debouncedCount && debounced.debouncedCount > 1
-            ? [`防抖合并 ${debounced.debouncedCount} 条消息`]
-            : []),
-          ...(triageNote ? [triageNote] : []),
-          ...(batchSize > 1 ? [`合并 ${batchSize} 条排队消息`] : []),
-          ...(runtimeLease && runtimeLease.waitMs >= 1_000
-            ? [`并发排队 ${Math.round(runtimeLease.waitMs / 1000)}s`]
-            : []),
-        ]
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: msg.chatId,
-          ...chatName,
-          routeKey: effectiveDecision.routeKey,
-          sessionId: acquired.sessionId,
-          traceId: latestItem.traceId,
-          kind: 'inbound',
-          summary:
-            inboundTags.length > 0
-              ? `${inboundBaseSummary}（${inboundTags.join('；')}）`
-              : inboundBaseSummary,
+        runtimeLease = await this.acquireRuntimeConcurrencyLease({
+          effectiveDecision: buildEffectiveBatchDecision(batchItems, selfItem),
+          batchCancelSignal: linkedCancel.signal,
+          isBatchCancelled,
+          assertBatchNotCancelled,
         })
-
-        const content = await this.hydrator.buildBatchPrompt(
-          bot,
-          transport,
-          batchItems,
-          effectiveDecision,
-          acquired.isNew,
-          resolvedChatName,
-          acquired.sessionId,
-          acquired.agent.session,
-        )
         assertBatchNotCancelled(true)
-        latestItem = batchItems[batchItems.length - 1] ?? latestItem
-        effectiveDecision = buildEffectiveDecision(batchItems)
-        if (batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
-          shouldDisposeEphemeral = acquired.disposeAfter
-          return
-        }
 
-        const executingTurnCtx = buildExecutingTurnContext(
-          bot,
-          latestItem.msg,
-          effectiveDecision,
-          resolvedChatName,
-          latestItem.senderName,
-          originHuman,
-          batchItems.map((bi) => bi.msg),
-          {
-            activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
-            cancelSignal: linkedCancel.signal,
-          },
-        )
-        const unregisterExecCtx = this.registry.registerExecutingTurnContext(
-          acquired.sessionId,
-          executingTurnCtx,
-        )
-        const cotController = isEligibleForNativeCot(effectiveDecision)
-          ? this.delivery.createTurnCotController({
-              bot,
-              transport,
-              msg: latestItem.msg,
-              decision: effectiveDecision,
-              activeTurn: latestItem.activeTurn,
-              sessionId: acquired.sessionId,
-              session: acquired.agent.session,
-              canPublish: () =>
-                !isSilenced() &&
-                !isBatchCancelled() &&
-                !this.host.isDisposed(),
-            })
-          : undefined
-        if (cotController) {
-          latestItem.activeTurn.cotController = cotController
-        }
-        const execStartedMs = Date.now()
-        let replyText: string
-        let execMs = 0
-        try {
-          const turnHooks = createTurnExecutionHooks({
-            host: this.host,
-            registry: this.registry,
-            delivery: this.delivery,
-            bot,
-            transport,
-            decision: effectiveDecision,
-            sessionId: acquired.sessionId,
-            session: acquired.agent.session,
-            batchItems,
-            latestItem,
-            executingTurnCtx,
-            cancelSignal: linkedCancel.signal,
-            ...(cotController ? { cotController } : {}),
-            isSilenced,
-            isBatchCancelled,
-            onRoutePromoted: (nextRouteKey) => {
-              trackedRouteKey = nextRouteKey
-            },
-            onUserMessageSubmitted: (userMessageId) => {
-              for (const item of batchItems) {
-                item.activeTurn.sessionId = acquired.sessionId
-                item.activeTurn.userMessageId = userMessageId
-                this.registry.persistActiveTurn(item.activeTurn)
-              }
-            },
-          })
-          replyText = await runTurnAndCollectReply(
-            this.host.ctx,
-            acquired.agent,
-            content,
-            turnHooks,
-          )
-          execMs = Math.max(0, Date.now() - execStartedMs)
-        } finally {
-          unregisterExecCtx()
-          linkedCancel.dispose()
-          disposeBatchCancel = undefined
-        }
-
-        const willSilentSkip =
-          canSilenceTurnBatch(batchItems.map((i) => i.activeTurn)) &&
-          !normalizeReplyText(replyText, { allowSilentSentinel: true }) &&
-          batchItems.every((i) => i.activeTurn.intermediateSentCount === 0)
-        await this.delivery.closeBatchCot(
-          batchItems,
-          isBatchCancelled() ? 'interrupted' : isSilenced() || willSilentSkip ? 'silent' : 'done',
-          isBatchCancelled() ? { notice: '执行已取消' } : {},
-        )
-
-        const settlement = await this.delivery.settleBatchReply({
+        const settlement = await this.executeBatchAndDeliver({
           bot,
           transport,
+          msg,
           groupConfig,
           ...(resolvedChatName ? { resolvedChatName } : {}),
           acquired,
-          batchItems,
-          effectiveDecision,
-          replyText,
+          getBatchItems: () => batchItems,
+          selfItem,
+          batchSize,
+          linkedCancel,
+          clearBatchCancelDispose: () => {
+            disposeBatchCancel = undefined
+          },
+          isSilenced,
+          isBatchCancelled,
+          assertBatchNotCancelled,
+          onRoutePromoted: (nextRouteKey) => {
+            trackedRouteKey = nextRouteKey
+          },
+          ...(runtimeLease ? { runtimeLease } : {}),
+          ...(recovery ? { recovery } : {}),
+          ...(debounced ? { debounced } : {}),
+          ...(triageNote ? { triageNote } : {}),
+          ...(originHuman ? { originHuman } : {}),
           startedMs,
-          queueWaitMs,
-          execMs,
+          queueWaitMs: Math.max(0, Math.round(sessionWaitMs + (runtimeLease?.waitMs ?? 0))),
         })
         shouldDisposeEphemeral = settlement.dispose
         shouldArchiveEphemeral = settlement.archive
@@ -1457,34 +1783,19 @@ export class InboundPipeline {
         shouldDisposeEphemeral = failure.dispose
         shouldArchiveEphemeral = failure.archive
       } finally {
-        disposeBatchCancel?.()
-        runtimeLease?.release()
-        for (const item of batchItems) {
-          if (!item.activeTurn.reactionRemoved && item.activeTurn.reactionId) {
-            item.activeTurn.reactionRemoved = true
-            await transport
-              .removeReaction(item.msg.messageId, item.activeTurn.reactionId)
-              .catch(() => {})
-          }
-        }
-        finishBatch?.()
-        let otherTurnsInFlight = false
-        if (trackedSessionId && leaderRegistered) {
-          otherTurnsInFlight = this.host.sessions.markTurnFinished(trackedSessionId)
-        }
-        if (
-          trackedSessionId &&
-          !otherTurnsInFlight &&
-          !this.registry.hasUnsettledTurnForSession(trackedSessionId) &&
-          shouldDisposeEphemeral
-        ) {
-          await this.host.sessions
-            .disposeEphemeral(trackedSessionId, trackedRouteKey, {
-              archive: shouldArchiveEphemeral,
-            })
-            .catch(() => {})
-        }
-        releaseTurnSlot?.()
+        await this.cleanupBatchTurnResources({
+          transport,
+          ...(disposeBatchCancel ? { disposeBatchCancel } : {}),
+          ...(runtimeLease ? { runtimeLease } : {}),
+          batchItems,
+          ...(finishBatch ? { finishBatch } : {}),
+          ...(trackedSessionId ? { trackedSessionId } : {}),
+          trackedRouteKey,
+          leaderRegistered,
+          shouldDisposeEphemeral,
+          shouldArchiveEphemeral,
+          ...(releaseTurnSlot ? { releaseTurnSlot } : {}),
+        })
       }
     } finally {
       untrackInflight()
