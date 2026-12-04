@@ -344,7 +344,8 @@ describe('CoT toggle resolution, routing propagation, and /cot slash command par
       expect(overrideOnDecision.cotEnabled).toBe(true)
     }
 
-    // Passive listener with allowSilentEmptyReply suppresses CoT so silent turns never leak a bubble
+    // Passive listener with allowSilentEmptyReply still inherits bot/group CoT so active
+    // investigations display progress; turning CoT off at group/bot level still disables it.
     const listenerDecision = decideLarkRouting(
       bot,
       createMessage({ text: '系统告警：延迟飙升', mentions: [] }),
@@ -352,8 +353,65 @@ describe('CoT toggle resolution, routing propagation, and /cot slash command par
     )
     expect(listenerDecision.action).toBe('agent')
     if (listenerDecision.action === 'agent') {
+      expect(listenerDecision.trigger).toBe('listener')
       expect(listenerDecision.allowSilentEmptyReply).toBe(true)
-      expect(listenerDecision.cotEnabled).toBe(false)
+      expect(listenerDecision.cotEnabled).toBe(true)
+    }
+
+    const listenerGroupCotOff = LarkGroupConfigSchema.parse({
+      ...group,
+      cotEnabled: 'off',
+    })
+    const listenerCotOffDecision = decideLarkRouting(
+      bot,
+      createMessage({ text: '系统告警：延迟飙升', mentions: [] }),
+      { ...runtime, groupConfig: listenerGroupCotOff },
+    )
+    expect(listenerCotOffDecision.action).toBe('agent')
+    if (listenerCotOffDecision.action === 'agent') {
+      expect(listenerCotOffDecision.trigger).toBe('listener')
+      expect(listenerCotOffDecision.cotEnabled).toBe(false)
+    }
+
+    // Active-thread follow-up from a listener thread also preserves CoT for normal follow-ups
+    // while still suppressing CoT when explicitly @mentioning another peer.
+    const listenerActiveThreadRuntime = {
+      groupConfig: group,
+      hasActiveSessionForRoute: () => true,
+      getRouteTrigger: () => 'listener' as const,
+      hasRouteReplied: () => true,
+    }
+    const listenerFollowupDecision = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '帮忙继续看下这个发布依赖',
+        rootId: 'om_root_listener',
+        threadId: 'omt_thread_listener',
+        mentions: [],
+      }),
+      listenerActiveThreadRuntime,
+    )
+    expect(listenerFollowupDecision.action).toBe('agent')
+    if (listenerFollowupDecision.action === 'agent') {
+      expect(listenerFollowupDecision.trigger).toBe('active-thread')
+      expect(listenerFollowupDecision.allowSilentEmptyReply).toBe(true)
+      expect(listenerFollowupDecision.cotEnabled).toBe(true)
+    }
+
+    const listenerFollowupPeerMention = decideLarkRouting(
+      bot,
+      createMessage({
+        text: '@_user_2 这个你确认一下',
+        rootId: 'om_root_listener',
+        threadId: 'omt_thread_listener',
+        mentions: [{ key: '@_user_2', openId: 'ou_peer_1', name: 'Alex' }],
+      }),
+      listenerActiveThreadRuntime,
+    )
+    expect(listenerFollowupPeerMention.action).toBe('agent')
+    if (listenerFollowupPeerMention.action === 'agent') {
+      expect(listenerFollowupPeerMention.trigger).toBe('active-thread')
+      expect(listenerFollowupPeerMention.cotEnabled).toBe(false)
     }
 
     // Active-thread follow-up from a mention thread keeps CoT for normal follow-ups,

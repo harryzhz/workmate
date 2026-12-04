@@ -7,7 +7,6 @@ import {
   isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
-  type CotFinishStatus,
   type CreateCotMessageResult,
   type InboundLarkMessage,
   type LarkBotConfig,
@@ -15,7 +14,11 @@ import {
   type LarkGroupConfig,
   type SendLarkReplyResult,
 } from '@workmate/channel-lark'
-import { TurnCotController, closeOrphanCotBubble } from '../cot-stream-controller.js'
+import {
+  TurnCotController,
+  closeOrphanCotBubble,
+  type TurnCotFinishStatus,
+} from '../cot-stream-controller.js'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { TurnAbortedError } from '../turn-runner.js'
@@ -103,7 +106,7 @@ export class TurnReplyDelivery {
 
   async closeTurnCot(
     record: ActiveTurnRecord,
-    status: CotFinishStatus,
+    status: TurnCotFinishStatus,
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
   ): Promise<boolean> {
     if (record.cotController) {
@@ -124,7 +127,7 @@ export class TurnReplyDelivery {
       const closed = await closeOrphanCotBubble(record.transport, {
         cotId,
         messageId,
-        reason: status === 'done' ? 'done' : 'error',
+        reason: status === 'done' || status === 'silent' ? 'done' : 'error',
         ...(options.notice ? { notice: options.notice } : {}),
       })
       record.cotId = undefined
@@ -148,7 +151,7 @@ export class TurnReplyDelivery {
 
   async closeBatchCot(
     items: readonly QueuedWorkerTurnItem[],
-    status: CotFinishStatus | 'silent',
+    status: TurnCotFinishStatus,
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
   ): Promise<void> {
     const withCot = items.filter(
@@ -157,16 +160,19 @@ export class TurnReplyDelivery {
         Boolean(item.activeTurn.cotId && item.activeTurn.cotMessageId),
     )
     if (withCot.length === 0) return
+    const batchSilenceReason =
+      status === 'silent'
+        ? items.find((item) => item.activeTurn.silenceReason?.trim())?.activeTurn.silenceReason?.trim()
+        : undefined
+    const silentNotice =
+      status === 'silent' && !options.notice
+        ? batchSilenceReason
+          ? `已核查，无需回复（${batchSilenceReason}）`
+          : '已核查，无需回复'
+        : undefined
+    const effectiveOptions = silentNotice ? { ...options, notice: silentNotice } : options
     await Promise.all(
-      withCot.map((item) => {
-        const effectiveStatus: CotFinishStatus =
-          status === 'silent'
-            ? item.activeTurn.cotId || item.activeTurn.cotController?.entity
-              ? 'done'
-              : 'interrupted'
-            : status
-        return this.closeTurnCot(item.activeTurn, effectiveStatus, options)
-      }),
+      withCot.map((item) => this.closeTurnCot(item.activeTurn, status, effectiveOptions)),
     )
   }
 

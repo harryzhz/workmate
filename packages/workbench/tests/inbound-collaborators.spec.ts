@@ -226,11 +226,16 @@ describe('InboundPipeline extracted collaborators', () => {
     const uncreatedFinish = vi.fn().mockResolvedValue(undefined)
     const createdFinish = vi.fn().mockResolvedValue(undefined)
 
-    const makeItem = (cotId: string | undefined, finishFn: ReturnType<typeof vi.fn>) =>
+    const makeItem = (
+      cotId: string | undefined,
+      finishFn: ReturnType<typeof vi.fn>,
+      silenceReason?: string,
+    ) =>
       ({
         activeTurn: {
           cotId,
           cotMessageId: cotId ? 'om_cot_1' : undefined,
+          ...(silenceReason ? { silenceReason } : {}),
           cotController: {
             entity: cotId ? { cotId, messageId: 'om_cot_1' } : undefined,
             isSettled: true,
@@ -244,7 +249,16 @@ describe('InboundPipeline extracted collaborators', () => {
       'silent',
     )
 
-    expect(uncreatedFinish).toHaveBeenCalledWith('interrupted', {})
-    expect(createdFinish).toHaveBeenCalledWith('done', {})
+    expect(uncreatedFinish).toHaveBeenCalledWith('silent', { notice: '已核查，无需回复' })
+    expect(createdFinish).toHaveBeenCalledWith('silent', { notice: '已核查，无需回复' })
+
+    const reasonedFinish = vi.fn().mockResolvedValue(undefined)
+    await delivery.closeBatchCot(
+      [makeItem('cot_visible_2', reasonedFinish, '中间阶段无异常')],
+      'silent',
+    )
+    expect(reasonedFinish).toHaveBeenCalledWith('silent', {
+      notice: '已核查，无需回复（中间阶段无异常）',
+    })
   })
 })
