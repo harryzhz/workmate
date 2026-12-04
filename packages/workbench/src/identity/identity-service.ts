@@ -55,6 +55,25 @@ import {
   type ToolAuthVerifyResult,
 } from './types.js'
 
+const DEFAULT_LINKED_VERIFY_RETRY_DELAY_MS = 2_000
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  if (ms <= 0) return Promise.resolve(true)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export interface MemberIdentityServiceHost {
   readonly dataDir: string
   readonly endpointFile: string
@@ -63,6 +82,8 @@ export interface MemberIdentityServiceHost {
   readonly commandRunner?: SandboxCommandRunner
   readonly baseEnv?: NodeJS.ProcessEnv
   readonly autoComplete?: AuthAutoCompleterOptions
+  /** Delay before retrying a newly-authorized source tool's linked token-exchange verify (default 2000ms). */
+  readonly linkedVerifyRetryDelayMs?: number
   readonly logger?: { info?: (msg: string) => void; warn?: (msg: string) => void }
   resolveCliSessionIdentity(
     rawSessionId?: string,
@@ -936,13 +957,29 @@ export class MemberIdentityService {
         refreshedGrants.get(tool.name)?.status !== 'authorized' &&
         refreshedGrants.get(tool.exchangeSourceTool!)?.status === 'authorized',
     )
-    return this.settleVerifyBatch(member, linkedToVerify, (tool) =>
-      this.verifyAuth({
+    const retryDelayMs =
+      this.host.linkedVerifyRetryDelayMs ?? DEFAULT_LINKED_VERIFY_RETRY_DELAY_MS
+    return this.settleVerifyBatch(member, linkedToVerify, async (tool) => {
+      const first = await this.verifyAuth({
         unionIdOrSlug: member.unionId,
         toolName: tool.name,
         ...(signal ? { signal } : {}),
-      }),
-    )
+      })
+      if (first.authorized || signal?.aborted) {
+        return first
+      }
+      // Freshly completed source credentials (e.g. profile-env CLI logins) can lag briefly
+      // before downstream token-exchange endpoints accept them; retry once after a short backoff.
+      const waited = await sleepAbortable(retryDelayMs, signal)
+      if (!waited || signal?.aborted) {
+        return first
+      }
+      return this.verifyAuth({
+        unionIdOrSlug: member.unionId,
+        toolName: tool.name,
+        ...(signal ? { signal } : {}),
+      })
+    })
   }
 
   async verifyAuthAll(input: {
@@ -1545,6 +1582,19 @@ export class MemberIdentityService {
         paths,
         ...(signal ? { signal } : {}),
       })
+      // Self-heal stale non-authorized grant records (e.g. transient `expired` from initial linked verify)
+      // once runtime token exchange actually succeeds.
+      if (tool.mode === 'token-exchange' && grant?.status !== 'authorized') {
+        this.repo.upsertGrant({
+          unionId: member.unionId,
+          toolName: tool.name,
+          status: 'authorized',
+          authMeta: {
+            ...(grant?.authMeta?.accountLabel ? { accountLabel: grant.authMeta.accountLabel } : {}),
+            lastMessage: `工具 "${tool.name}" 凭证换票成功，已自动恢复授权状态。`,
+          },
+        })
+      }
       this.repo.recordAudit({
         unionId: member.unionId,
         memberSlug: member.slug,

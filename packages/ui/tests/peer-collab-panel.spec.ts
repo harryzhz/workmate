@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { PeerCollabEventView, PeerCollabObservabilityPayload } from '../src/types.js'
 import {
+  computePeerAskTimeoutRate,
   filterPeerCollabEvents,
   formatPeerCollabRouteLabel,
   formatPeerCollabSubhead,
+  isHighPeerAskTimeoutRate,
   resolvePeerCollabStatusMeta,
 } from '../src/views/PeerCollabPanel.js'
 import { resolveTableLabel, resolveTriggerLabel } from '../src/views/observability-model.js'
@@ -124,6 +126,24 @@ describe('PeerCollabPanel helpers & observability labels', () => {
     }
     expect(formatPeerCollabSubhead(activePayload)).toBe(
       '4 EVENTS · LOCAL 50% · ASK AVG 1.85s · 1 TIMEOUT · 1 ERR',
+    )
+
+    const highTimeoutPayload: PeerCollabObservabilityPayload = {
+      ...activePayload,
+      totals: {
+        ...activePayload.totals,
+        total: 10,
+        ask: 7,
+        handoff: 3,
+        timeout: 6,
+        error: 0,
+      },
+    }
+    expect(computePeerAskTimeoutRate(highTimeoutPayload.totals)).toBeCloseTo(6 / 7)
+    expect(isHighPeerAskTimeoutRate(highTimeoutPayload.totals)).toBe(true)
+    expect(isHighPeerAskTimeoutRate(activePayload.totals)).toBe(false)
+    expect(formatPeerCollabSubhead(highTimeoutPayload)).toBe(
+      '10 EVENTS · LOCAL 20% · ASK AVG 1.85s · 6 TIMEOUT (86%)',
     )
 
     expect(formatPeerCollabRouteLabel(SAMPLE_EVENTS[0]!)).toBe('Alpha → Beta')
