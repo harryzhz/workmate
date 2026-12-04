@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { resolveDataDir, runDbCliCommand, runOfflineDoctor } from '@workmate/workbench/db-cli'
 import {
   describeWorkdayReason,
@@ -17,12 +17,24 @@ import { handleAuthCommand } from './commands/auth-command.mjs'
 import { handleBotCommand } from './commands/bot-command.mjs'
 import { handleGroupCommand } from './commands/group-command.mjs'
 import { handleIdentityCommand } from './commands/identity-command.mjs'
+import { handleMemoryCommand } from './commands/memory-command.mjs'
+import {
+  handleApprovalCommand,
+  handleAskCommand,
+  handleDirectoryCommand,
+  handleLifecycleCommand,
+  handleMessageCommand,
+  handleSendCommand,
+} from './commands/messaging-command.mjs'
 import {
   handleOpsCommand,
   handlePromptCommand,
   handleTemplateCommand,
 } from './commands/ops-command.mjs'
+import { handlePluginCommand } from './commands/plugin-command.mjs'
+import { handleReminderCommand } from './commands/reminder-command.mjs'
 import { handleRuntimeCommand } from './commands/runtime-command.mjs'
+import { handleScheduleCommand } from './commands/schedule-command.mjs'
 import { handleSessionCommand } from './commands/session-command.mjs'
 
 const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密钥暴露，自动感知当前会话上下文）
@@ -548,295 +560,12 @@ async function readPipedStdin() {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-function printJson(value) {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`)
-}
-
-function normalizeTimeHHMMSS(raw) {
-  const trimmed = String(raw).trim()
-  if (/^\d{1,2}:\d{2}$/.test(trimmed)) {
-    const [h, m] = trimmed.split(':')
-    return `${h.padStart(2, '0')}:${m}:00`
-  }
-  if (/^\d{1,2}:\d{2}:\d{2}$/.test(trimmed)) {
-    const [h, m, s] = trimmed.split(':')
-    return `${h.padStart(2, '0')}:${m}:${s}`
-  }
-  throw new Error(`无效的时间格式 "${raw}"，请使用 HH:MM（例如 09:30）`)
-}
-
-function buildScheduleTiming(flags, options = {}) {
-  const { optional = false } = options
-  const selectors = ['cron', 'daily', 'weekly', 'every', 'after'].filter((k) => flags[k] !== undefined)
-  if (selectors.length > 1) {
-    throw new Error('请仅指定一种定时规则（--cron、--daily、--weekly、--every 或 --after 不能同时使用）')
-  }
-  if (selectors.length === 0) {
-    if (optional) {
-      if (flags.tz !== undefined) {
-        throw new Error('仅指定 --tz 无法更新定时规则，请同时指定 --cron、--daily 或 --weekly')
-      }
-      return undefined
-    }
-    throw new Error('请指定一种定时规则：--cron、--daily、--weekly、--every 或 --after')
-  }
-  const tz = String(flags.tz || 'Asia/Shanghai')
-  if (flags.cron) {
-    return { kind: 'cron', cron: { expression: String(flags.cron).trim(), time_zone: tz } }
-  }
-  if (flags.daily) {
-    return { kind: 'daily', daily: { time: normalizeTimeHHMMSS(flags.daily), time_zone: tz } }
-  }
-  if (flags.weekly) {
-    const raw = String(flags.weekly).trim()
-    const [daysPart, timePart] = raw.split('@')
-    if (!daysPart || !timePart) {
-      throw new Error('--weekly 格式应为 "<星期列表>@<HH:MM>"，例如 "1,2,3,4,5@09:30"')
-    }
-    const weekdays = daysPart
-      .split(',')
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 7)
-    if (weekdays.length === 0) throw new Error('--weekly 星期列表须为 1..7（1=周一, 7=周日）')
-    return {
-      kind: 'weekly',
-      weekly: { time: normalizeTimeHHMMSS(timePart), time_zone: tz, weekdays },
-    }
-  }
-  if (flags.every) {
-    const sec = Number(flags.every)
-    if (!Number.isFinite(sec) || sec <= 0) throw new Error('--every 须为正秒数')
-    return { kind: 'every', every_seconds: Math.round(sec) }
-  }
-  if (flags.after) {
-    const sec = Number(flags.after)
-    if (!Number.isFinite(sec) || sec <= 0) throw new Error('--after 须为正秒数')
-    return { kind: 'after', after_seconds: Math.round(sec) }
-  }
-  return undefined
-}
-
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function pollPluginUpdateOperation(endpoint, operationId, headers, maxWaitMs) {
-  const terminalStates = new Set(['succeeded', 'failed', 'rolled_back'])
-  const deadline = Date.now() + Math.max(30_000, maxWaitMs)
-  let lastStage = ''
-  let lastOp = null
-  let consecutiveErrors = 0
-
-  while (Date.now() < deadline) {
-    try {
-      const res = await apiRequest(
-        endpoint,
-        'GET',
-        `/plugins/update-status?operationId=${encodeURIComponent(operationId)}`,
-        undefined,
-        headers,
-        { retryOnReload: false },
-      )
-      consecutiveErrors = 0
-      const op = res.operation
-      if (op) {
-        lastOp = op
-        const stageKey = `${op.status}:${op.message}`
-        if (stageKey !== lastStage) {
-          lastStage = stageKey
-          process.stderr.write(`[workmate plugin] ${op.status}: ${op.message}\n`)
-        }
-        if (terminalStates.has(op.status)) {
-          return op
-        }
-      }
-    } catch {
-      consecutiveErrors += 1
-      if (consecutiveErrors === 1) {
-        process.stderr.write('[workmate plugin] 插件正在热重载，等待服务恢复连接…\n')
-      }
-    }
-    await sleepMs(1500)
-  }
-
-  return (
-    lastOp || {
-      operationId,
-      status: 'failed',
-      message: '等待插件热更新完成超时',
-      error: 'poll_timeout',
-      hotReloaded: false,
-      restartRequired: false,
-      items: [],
-    }
-  )
-}
-
-async function handlePluginCommand(endpoint, positionals, flags) {
-  const sub = (positionals[1] || 'status').toLowerCase()
-
-  if (sub === 'status') {
-    const qs = new URLSearchParams()
-    if (flags.check) qs.set('check', '1')
-    if (flags.force) qs.set('force', '1')
-    const suffix = qs.toString()
-    printJson(await apiRequest(endpoint, 'GET', `/plugins/updates${suffix ? `?${suffix}` : ''}`))
-    return
-  }
-
-  if (sub === 'check') {
-    const force = flags.force !== undefined ? Boolean(flags.force) : true
-    printJson(await apiRequest(endpoint, 'POST', '/plugins/check', { force }))
-    return
-  }
-
-  if (sub === 'update') {
-    const target = String(positionals[2] || flags.target || 'all').trim()
-    const delaySecEnv = Number(process.env.WORKMATE_DETACHED_DELAY_SEC || 0)
-    if (Number.isFinite(delaySecEnv) && delaySecEnv > 0) {
-      await sleepMs(delaySecEnv * 1000)
-    }
-
-    if (flags.detached) {
-      const dataDir = resolveDataDir(flags['data-dir'])
-      const logDir = join(dataDir, 'logs')
-      mkdirSync(logDir, { recursive: true })
-      const logPath = join(logDir, `plugin-update-${Date.now()}.log`)
-      const delaySec = flags.delay !== undefined ? Math.max(1, Number(flags.delay) || 6) : 6
-      const forwarded = ['plugin', 'update', target, '--allow-in-session']
-      if (flags.version) forwarded.push('--version', String(flags.version))
-      if (flags.timeout !== undefined) forwarded.push('--timeout', String(flags.timeout))
-      if (flags.force) forwarded.push('--force')
-      if (flags['allow-migrate-local']) forwarded.push('--allow-migrate-local')
-      if (flags['allow-restart-required']) forwarded.push('--allow-restart-required')
-      if (flags['data-dir']) forwarded.push('--data-dir', String(flags['data-dir']))
-      if (flags['notify-bot']) forwarded.push('--notify-bot', String(flags['notify-bot']))
-      if (flags['notify-chat']) forwarded.push('--notify-chat', String(flags['notify-chat']))
-
-      const childEnv = { ...process.env, WORKMATE_DETACHED_DELAY_SEC: String(delaySec) }
-      delete childEnv.DSH_SESSION_ID
-      delete childEnv.DSH_IN_AGENT_SESSION
-      delete childEnv.ANTIGRAVITY_CONVERSATION_ID
-      const outFd = openSync(logPath, 'a')
-      const child = spawn(process.execPath, [process.argv[1], ...forwarded], {
-        detached: true,
-        stdio: ['ignore', outFd, outFd],
-        env: childEnv,
-      })
-      child.unref()
-      printJson({
-        ok: true,
-        detached: true,
-        pid: child.pid,
-        target,
-        delaySec,
-        logPath,
-        message: `已派发后台免重启热更新进程（延迟 ${delaySec}s 启动）`,
-      })
-      return
-    }
-
-    const inAgentSession = Boolean(
-      process.env.DSH_SESSION_ID ||
-        process.env.DSH_IN_AGENT_SESSION ||
-        process.env.ANTIGRAVITY_CONVERSATION_ID,
-    )
-    const normalizedTarget = target.toLowerCase()
-    const isSeamlessTarget =
-      normalizedTarget === 'workmate' ||
-      normalizedTarget === '@harryzhz/workmate' ||
-      normalizedTarget === 'bridge'
-    if (inAgentSession && !flags['allow-in-session'] && !isSeamlessTarget) {
-      throw new Error(
-        '拒绝在活跃 Agent 会话内直接热更新插件；请使用 --detached 派发后台热更新，或明确指定 `workmate plugin update workmate`（支持无损热更新）。',
-      )
-    }
-
-    const operatorToken = loadOperatorToken(flags, endpoint)
-    const headers = { 'x-workmate-operator': operatorToken }
-    const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 90
-    const drainTimeoutMs = Number.isFinite(timeoutSec) ? Math.max(0, timeoutSec * 1000) : 90_000
-
-    const accepted = await apiRequest(
-      endpoint,
-      'POST',
-      '/plugins/update',
-      {
-        target,
-        ...(flags.version ? { version: String(flags.version).trim() } : {}),
-        drainTimeoutMs,
-        force: Boolean(flags.force),
-        allowMigrateLocal: Boolean(flags['allow-migrate-local']),
-        allowRestartRequired: Boolean(flags['allow-restart-required']),
-      },
-      headers,
-    )
-
-    if (flags['no-wait']) {
-      printJson(accepted)
-      return
-    }
-
-    const op = await pollPluginUpdateOperation(
-      endpoint,
-      accepted.operation.operationId,
-      headers,
-      drainTimeoutMs + 180_000,
-    )
-    const ok = op.status === 'succeeded'
-
-    const notifyBot = flags['notify-bot'] ? String(flags['notify-bot']).trim() : ''
-    const notifyChat = flags['notify-chat'] ? String(flags['notify-chat']).trim() : ''
-    if (notifyBot && notifyChat) {
-      const itemsText = (op.items || [])
-        .map(
-          (item) =>
-            `- **${item.displayName}** (\`${item.packageName}\`)：${item.fromVersion ? `v${item.fromVersion}` : '未安装'} → v${item.toVersion}（${item.status === 'succeeded' ? (item.hotReloaded ? '已免重启热重载' : '需重启生效') : item.status === 'rolled_back' ? '安装失败已自动回滚' : '失败'}）`,
-        )
-        .join('\n')
-      const text = [
-        ok ? '✅ **WorkMate 热更新完成**' : '⚠️ **WorkMate 热更新未完成**',
-        '',
-        op.message || '',
-        itemsText ? `\n${itemsText}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n')
-      await apiRequest(endpoint, 'POST', '/agent/send', {
-        botId: notifyBot,
-        chatId: notifyChat,
-        replyInThread: false,
-        title: ok ? 'WorkMate 热更新完成' : 'WorkMate 热更新告警',
-        text,
-      }).catch(() => {})
-    }
-
-    printJson({ ok, operation: op })
-    if (!ok) {
-      process.exitCode = 1
-    }
-    return
-  }
-
-  if (sub === 'force-drain') {
-    const operatorToken = loadOperatorToken(flags, endpoint)
-    const operationId = String(positionals[2] || flags['operation-id'] || '').trim()
-    printJson(
-      await apiRequest(
-        endpoint,
-        'POST',
-        '/plugins/update/force',
-        operationId ? { operationId } : {},
-        { 'x-workmate-operator': operatorToken },
-        { retryOnReload: false },
-      ),
-    )
-    return
-  }
-
-  throw new Error(
-    '用法：workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached] | force-drain [operationId]',
-  )
+function printJson(value) {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`)
 }
 
 function handleWorktreeCommand(positionals, flags) {
@@ -906,564 +635,37 @@ function handleWorktreeCommand(positionals, flags) {
   throw new Error(`未知的 worktree 子命令 "${sub}"（支持 create | list）`)
 }
 
-async function handleMemoryCommand(endpoint, positionals, flags, sessionId, adminHeaders) {
-  const sub = positionals[1] ?? 'list'
-
-  if (sub === 'facets') {
-    const params = new URLSearchParams()
-    if (sessionId) params.set('sessionId', sessionId)
-    if (flags.bot) params.set('botId', String(flags.bot))
-    const qs = params.toString()
-    printJson(await apiRequest(endpoint, 'GET', `/memory/facets${qs ? `?${qs}` : ''}`))
-    return
-  }
-
-  if (sub === 'list' || sub === 'search') {
-    const params = new URLSearchParams()
-    if (sessionId) params.set('sessionId', sessionId)
-    if (flags.bot) params.set('botId', String(flags.bot))
-    if (flags.scope) params.set('scope', String(flags.scope))
-    if (flags['scope-id']) params.set('scopeId', String(flags['scope-id']))
-    if (flags.type) params.set('type', String(flags.type))
-    if (flags.status) params.set('status', String(flags.status))
-    if (flags.limit) params.set('limit', String(flags.limit))
-    if (sub === 'search') {
-      const q = positionals.slice(2).join(' ').trim() || String(flags.query || flags.q || '').trim()
-      if (!q) throw new Error('用法：workmate memory search "<关键词>" [--bot <botId>]')
-      params.set('q', q)
-    } else if (flags.query || flags.q) {
-      params.set('q', String(flags.query || flags.q).trim())
-    }
-    printJson(await apiRequest(endpoint, 'GET', `/memory?${params.toString()}`))
-    return
-  }
-
-  if (sub === 'get') {
-    const memoryId = positionals[2]
-    if (!memoryId) throw new Error('用法：workmate memory get <memoryId>')
-    printJson(await apiRequest(endpoint, 'GET', `/memory/${encodeURIComponent(memoryId)}`))
-    return
-  }
-
-  if (sub === 'upsert') {
-    const type = String(flags.type || '').trim()
-    const title = String(flags.title || '').trim()
-    const content = flags['content-file']
-      ? readFileSync(resolve(String(flags['content-file'])), 'utf8').trim()
-      : flags.content
-        ? String(flags.content).trim()
-        : (await readPipedStdin()).trim()
-    if (!type || !title || !content) {
-      throw new Error(
-        '用法：workmate memory upsert --type <feedback|user|project|reference> --title <标题> (--content <正文> | --content-file <路径>)',
-      )
-    }
-    const payload = {
-      ...(sessionId ? { sessionId } : {}),
-      ...(flags.bot ? { botId: String(flags.bot) } : {}),
-      ...(flags.scope ? { scope: String(flags.scope) } : {}),
-      ...(flags['scope-id'] ? { scopeId: String(flags['scope-id']) } : {}),
-      ...(flags.tags ? { tags: String(flags.tags) } : {}),
-      ...(flags.confidence ? { confidence: String(flags.confidence) } : {}),
-      ...(flags.supersedes ? { supersedesId: String(flags.supersedes) } : {}),
-      ...(flags.reason ? { supersedeReason: String(flags.reason) } : {}),
-      ...(flags.pin ? { pinned: true } : {}),
-      type,
-      title,
-      content,
-    }
-    printJson(await apiRequest(endpoint, 'POST', '/memory', payload))
-    return
-  }
-
-  if (sub === 'supersede') {
-    const memoryId = positionals[2]
-    const reason = String(flags.reason || '').trim()
-    if (!memoryId || !reason) {
-      throw new Error(
-        '用法：workmate memory supersede <memoryId> --reason <原因> [--type <type> --title <标题> --content <正文>]',
-      )
-    }
-    const content = flags['content-file']
-      ? readFileSync(resolve(String(flags['content-file'])), 'utf8').trim()
-      : flags.content
-        ? String(flags.content).trim()
-        : undefined
-    const payload = {
-      ...(sessionId ? { sessionId } : {}),
-      reason,
-      ...(flags.type ? { type: String(flags.type) } : {}),
-      ...(flags.title ? { title: String(flags.title) } : {}),
-      ...(content ? { content } : {}),
-      ...(flags.scope ? { scope: String(flags.scope) } : {}),
-      ...(flags['scope-id'] ? { scopeId: String(flags['scope-id']) } : {}),
-      ...(flags.tags ? { tags: String(flags.tags) } : {}),
-      ...(flags.confidence ? { confidence: String(flags.confidence) } : {}),
-      ...(flags.pin ? { pinned: true } : {}),
-    }
-    printJson(
-      await apiRequest(endpoint, 'POST', `/memory/${encodeURIComponent(memoryId)}/supersede`, payload),
-    )
-    return
-  }
-
-  if (sub === 'verify') {
-    const ids = positionals
-      .slice(2)
-      .flatMap((token) => String(token).split(','))
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (ids.length === 0) {
-      throw new Error('用法：workmate memory verify <memoryId> [<memoryId2> ...] [--bot <botId>]')
-    }
-    const payload = {
-      ...(sessionId ? { sessionId } : {}),
-      ...(flags.bot ? { botId: String(flags.bot) } : {}),
-      ids,
-    }
-    printJson(await apiRequest(endpoint, 'POST', '/memory/verify', payload))
-    return
-  }
-
-  if (sub === 'update') {
-    const memoryId = positionals[2]
-    if (!memoryId) {
-      throw new Error(
-        '用法：workmate memory update <memoryId> [--title <标题>] [--content <正文> | --content-file <路径>] [--type ...] [--scope ...] [--tags a,b] [--confidence high|medium] [--status ...] [--pin|--unpin]',
-      )
-    }
-    const content = flags['content-file']
-      ? readFileSync(resolve(String(flags['content-file'])), 'utf8').trim()
-      : flags.content !== undefined
-        ? String(flags.content).trim()
-        : undefined
-    const payload = {
-      ...(flags.scope !== undefined ? { scope: String(flags.scope) } : {}),
-      ...(flags['scope-id'] !== undefined ? { scopeId: String(flags['scope-id']) } : {}),
-      ...(flags.type !== undefined ? { type: String(flags.type) } : {}),
-      ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
-      ...(content !== undefined ? { content } : {}),
-      ...(flags.tags !== undefined ? { tags: String(flags.tags) } : {}),
-      ...(flags.confidence !== undefined ? { confidence: String(flags.confidence) } : {}),
-      ...(flags.status !== undefined ? { status: String(flags.status) } : {}),
-      ...(flags.pin ? { pinned: true } : flags.unpin ? { pinned: false } : {}),
-    }
-    if (Object.keys(payload).length === 0) {
-      throw new Error('请至少提供一个要修改的字段')
-    }
-    printJson(await apiRequest(endpoint, 'PUT', `/memory/${encodeURIComponent(memoryId)}`, payload))
-    return
-  }
-
-  if (sub === 'forget' || sub === 'archive' || sub === 'delete') {
-    const memoryId = positionals[2]
-    if (!memoryId) throw new Error('用法：workmate memory forget|delete <memoryId> [--reason <原因>] [--hard]')
-    const hard = sub === 'delete' && Boolean(flags.hard)
-    const params = new URLSearchParams()
-    if (hard) params.set('hard', '1')
-    else if (flags.reason) params.set('reason', String(flags.reason))
-    const qs = params.toString()
-    printJson(
-      await apiRequest(
-        endpoint,
-        'DELETE',
-        `/memory/${encodeURIComponent(memoryId)}${qs ? `?${qs}` : ''}`,
-        undefined,
-        hard ? adminHeaders() : undefined,
-        { retryOnReload: false },
-      ),
-    )
-    return
-  }
-
-  throw new Error(
-    `未知的 memory 子命令 "${sub}"（支持 list | search | get | facets | upsert | update | supersede | verify | forget | delete）`,
-  )
+const DOMAIN_COMMAND_HANDLERS = {
+  bot: handleBotCommand,
+  group: handleGroupCommand,
+  auth: handleAuthCommand,
+  identity: handleIdentityCommand,
+  runtime: handleRuntimeCommand,
+  session: handleSessionCommand,
+  ops: handleOpsCommand,
+  template: handleTemplateCommand,
+  prompt: handlePromptCommand,
 }
 
-async function handleReminderCommand(
-  endpoint,
-  positionals,
-  flags,
-  sessionId,
-  optionalOperatorHeaders,
-) {
-  const sub = positionals[1] ?? 'list'
-  if (sub === 'list') {
-    const status = String(flags.status || 'active').trim()
-    const data = await apiRequest(
-      endpoint,
-      'GET',
-      `/reminders?status=${encodeURIComponent(status)}`,
-    )
-    printJson(data)
-    return
-  }
+const DIRECTORY_COMMANDS = new Set(['context', 'bots', 'chats', 'members', 'users'])
 
-  if (sub === 'create') {
-    const title = String(flags.title || '').trim()
-    const prompt = flags['prompt-file']
-      ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8').trim()
-      : flags.prompt
-        ? String(flags.prompt).trim()
-        : (await readPipedStdin()).trim()
-    if (!title || !prompt) {
-      throw new Error(
-        '用法：workmate reminder create --title <标题> (--at "<YYYY-MM-DD HH:mm>" | --after <秒>) (--prompt <文本> | --prompt-file <路径>)',
-      )
-    }
-    const mentions = parseMentions(flags.mention)
-    const ccMentions = parseMentions(flags.cc)
-    const worktree =
-      flags.worktree && flags.branch
-        ? {
-            worktreePath: resolve(String(flags.worktree)),
-            branch: String(flags.branch).trim(),
-            ...(flags.pr ? { prUrl: String(flags.pr).trim() } : {}),
-          }
-        : undefined
-    const payload = {
-      ...(sessionId ? { sessionId } : {}),
-      ...(flags.bot ? { botId: String(flags.bot) } : {}),
-      ...(flags.chat ? { chatId: String(flags.chat) } : {}),
-      ...(flags.user ? { userOpenId: String(flags.user) } : {}),
-      ...(flags['reply-to'] ? { replyToMessageId: String(flags['reply-to']) } : {}),
-      ...(flags.mode ? { deliveryMode: String(flags.mode) } : {}),
-      ...(flags.kind ? { kind: String(flags.kind).trim() } : {}),
-      ...(flags.cwd ? { workingDir: resolve(String(flags.cwd)) } : {}),
-      ...(flags.reason ? { reason: String(flags.reason).trim() } : {}),
-      ...(flags.urgency ? { urgency: String(flags.urgency).trim() } : {}),
-      ...(flags.at ? { at: String(flags.at).trim() } : {}),
-      ...(flags.after !== undefined ? { afterSeconds: Number(flags.after) } : {}),
-      ...(mentions.length > 0 ? { mentions } : {}),
-      ...(ccMentions.length > 0 ? { ccMentions } : {}),
-      ...(worktree ? { worktree } : {}),
-      title,
-      prompt,
-    }
-    const data = await apiRequest(endpoint, 'POST', '/reminders', payload)
-    printJson(data)
-    return
-  }
-
-  if (sub === 'update') {
-    const reminderId = positionals[2]
-    if (!reminderId) throw new Error('用法：workmate reminder update <reminderId> [--title ...] [--at ...] [--prompt ...] [--mention ...] [--cc ...]')
-    const prompt = flags['prompt-file']
-      ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8').trim()
-      : flags.prompt !== undefined
-        ? String(flags.prompt).trim()
-        : undefined
-    const mentions = flags.mention !== undefined ? parseMentions(flags.mention) : undefined
-    const ccMentions = flags.cc !== undefined ? parseMentions(flags.cc) : undefined
-    const data = await apiRequest(
-      endpoint,
-      'PUT',
-      `/reminders/${encodeURIComponent(reminderId)}`,
-      {
-        ...(sessionId ? { sessionId } : {}),
-        ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
-        ...(flags.at !== undefined ? { at: String(flags.at) } : {}),
-        ...(flags.reason !== undefined ? { reason: String(flags.reason) } : {}),
-        ...(prompt !== undefined ? { prompt } : {}),
-        ...(mentions !== undefined ? { mentions } : {}),
-        ...(ccMentions !== undefined ? { ccMentions } : {}),
-      },
-      optionalOperatorHeaders(),
-    )
-    printJson(data)
-    return
-  }
-
-  if (sub === 'cancel' || sub === 'run') {
-    const reminderId = positionals[2]
-    if (!reminderId) throw new Error(`用法：workmate reminder ${sub} <reminderId>`)
-    const data = await apiRequest(
-      endpoint,
-      'POST',
-      `/reminders/${encodeURIComponent(reminderId)}/${sub}`,
-      undefined,
-      optionalOperatorHeaders(),
-    )
-    printJson(data)
-    return
-  }
-
-  if (sub === 'delete') {
-    const reminderId = positionals[2]
-    if (!reminderId) throw new Error('用法：workmate reminder delete <reminderId>')
-    printJson(
-      await apiRequest(
-        endpoint,
-        'DELETE',
-        `/reminders/${encodeURIComponent(reminderId)}`,
-        undefined,
-        optionalOperatorHeaders(),
-        { retryOnReload: false },
-      ),
-    )
-    return
-  }
-
-  throw new Error(`未知的 reminder 子命令 "${sub}"（支持 list | create | update | cancel | run | delete）`)
-}
-
-async function handleScheduleCommand(
-  endpoint,
-  positionals,
-  flags,
-  sessionId,
-  adminHeaders,
-  optionalOperatorHeaders,
-  hasHostOperatorToken,
-) {
-  const sub = positionals[1] ?? 'list'
-  const useConsoleAdmin = Boolean(flags.admin) || hasHostOperatorToken
-  if (sub === 'list') {
-    printJson(await apiRequest(endpoint, 'GET', '/schedules'))
-    return
-  }
-  if (sub === 'history') {
-    const scheduleId = positionals[2]
-    if (!scheduleId) throw new Error('用法：workmate schedule history <scheduleId> [--limit <n>] [--before <cursor>]')
-    const params = new URLSearchParams()
-    if (flags.limit) params.set('limit', String(flags.limit))
-    if (flags.before) params.set('before', String(flags.before))
-    const qs = params.toString()
-    printJson(
-      await apiRequest(
-        endpoint,
-        'GET',
-        `/schedules/${encodeURIComponent(scheduleId)}/history${qs ? `?${qs}` : ''}`,
-      ),
-    )
-    return
-  }
-  if (sub === 'clear-ended') {
-    printJson(
-      await apiRequest(endpoint, 'POST', '/schedules/clear-ended', undefined, adminHeaders(), {
-        retryOnReload: false,
-      }),
-    )
-    return
-  }
-  if (sub === 'unbind') {
-    const scheduleId = positionals[2]
-    if (!scheduleId) throw new Error('用法：workmate schedule unbind <scheduleId>')
-    printJson(
-      await apiRequest(
-        endpoint,
-        'DELETE',
-        `/schedules/${encodeURIComponent(scheduleId)}`,
-        undefined,
-        adminHeaders(),
-        { retryOnReload: false },
-      ),
-    )
-    return
-  }
-  if (sub === 'create') {
-    const title = String(flags.title || '').trim()
-    const prompt = flags['prompt-file']
-      ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8')
-      : String(flags.prompt || '').trim()
-    if (!title || !prompt) {
-      throw new Error('用法：workmate schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) ...')
-    }
-    const timing = buildScheduleTiming(flags)
-    const runAs = typeof flags['run-as'] === 'string' ? flags['run-as'].trim() : ''
-    if (useConsoleAdmin) {
-      const botId = flags.bot ? String(flags.bot).trim() : ''
-      const chatId = flags.chat ? String(flags.chat).trim() : ''
-      const hasTargets = Boolean(botId && chatId)
-      const binding =
-        hasTargets || runAs
-          ? {
-              enabled: hasTargets,
-              targets: hasTargets ? [{ botId, chatId }] : [],
-              deliveryMode: String(flags.mode || 'chat'),
-              notifyOn: String(flags.notify || 'non_empty'),
-              ...(flags.intermediate ? { sendIntermediateMessages: true } : {}),
-              ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
-              ...(runAs ? { runAsUnionId: runAs } : {}),
-            }
-          : undefined
-      const data = await apiRequest(
-        endpoint,
-        'POST',
-        '/schedules',
-        {
-          title,
-          prompt,
-          timing,
-          ...(flags.once ? { targetKind: 'new_once' } : {}),
-          ...(flags.cwd ? { cwd: String(flags.cwd) } : {}),
-          ...(flags.preset ? { agentPreset: String(flags.preset) } : {}),
-          ...(binding ? { binding } : {}),
-        },
-        adminHeaders(),
-        { retryOnReload: false },
-      )
-      printJson(data)
-      return
-    }
-    const data = await apiRequest(endpoint, 'POST', '/agent/schedules', {
-      ...(sessionId ? { sessionId } : {}),
-      title,
-      prompt,
-      timing,
-      ...(flags.cwd ? { cwd: String(flags.cwd) } : {}),
-      ...(flags.preset ? { agentPreset: String(flags.preset) } : {}),
-      ...(flags.bot ? { botId: String(flags.bot) } : {}),
-      ...(flags.chat ? { chatId: String(flags.chat) } : {}),
-      ...(flags.mode ? { deliveryMode: String(flags.mode) } : {}),
-      ...(flags.notify ? { notifyOn: String(flags.notify) } : {}),
-      ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
-      ...(runAs ? { runAsUnionId: runAs } : {}),
-    })
-    printJson(data)
-    return
-  }
-  if (sub === 'update') {
-    const scheduleId = positionals[2]
-    if (!scheduleId) {
-      throw new Error(
-        '用法：workmate schedule update <scheduleId> [--title <标题>] [--prompt <文本> | --prompt-file <路径>] [--daily <HH:MM> | --weekly <1,2..@HH:MM> | --cron <表达式> | --every <秒> | --after <秒>] [--tz Asia/Shanghai] [--cwd <目录>] [--preset <id>] [--pause | --resume]',
-      )
-    }
-    if (flags.pause && flags.resume) {
-      throw new Error('--pause 与 --resume 不能同时使用')
-    }
-    const prompt = flags['prompt-file']
-      ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8')
-      : flags.prompt !== undefined
-        ? String(flags.prompt)
-        : undefined
-    const timing = buildScheduleTiming(flags, { optional: true })
-    const payload = {
-      ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
-      ...(prompt !== undefined ? { prompt } : {}),
-      ...(timing !== undefined ? { timing } : {}),
-      ...(flags.cwd !== undefined ? { cwd: String(flags.cwd) } : {}),
-      ...(flags.preset !== undefined ? { agentPreset: String(flags.preset) } : {}),
-      ...(flags.pause ? { active: false } : {}),
-      ...(flags.resume ? { active: true } : {}),
-    }
-    if (Object.keys(payload).length === 0) {
-      throw new Error('请至少指定一个要更新的字段（--title、--prompt、--daily/--weekly/--cron、--cwd、--preset、--pause 或 --resume）')
-    }
-    const data = useConsoleAdmin
-      ? await apiRequest(
-          endpoint,
-          'PATCH',
-          `/schedules/${encodeURIComponent(scheduleId)}/rule`,
-          payload,
-          adminHeaders(),
-          { retryOnReload: false },
-        )
-      : await apiRequest(
-          endpoint,
-          'PATCH',
-          `/agent/schedules/${encodeURIComponent(scheduleId)}`,
-          payload,
-        )
-    printJson(data)
-    return
-  }
-  if (sub === 'delete') {
-    const scheduleId = positionals[2]
-    if (!scheduleId) throw new Error('用法：workmate schedule delete <scheduleId>')
-    printJson(
-      useConsoleAdmin
-        ? await apiRequest(
-            endpoint,
-            'DELETE',
-            `/schedules/${encodeURIComponent(scheduleId)}/task`,
-            undefined,
-            adminHeaders(),
-            { retryOnReload: false },
-          )
-        : await apiRequest(endpoint, 'DELETE', `/agent/schedules/${encodeURIComponent(scheduleId)}`),
-    )
-    return
-  }
-  if (sub === 'bind') {
-    const scheduleId = positionals[2]
-    const botId = String(flags.bot || '').trim()
-    const chatId = String(flags.chat || '').trim()
-    const runAs = typeof flags['run-as'] === 'string' ? flags['run-as'].trim() : undefined
-    if (!scheduleId || !botId || !chatId) {
-      throw new Error(
-        '用法：workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> [--run-as <unionId|slug|auto>]',
-      )
-    }
-    const data = await apiRequest(
-      endpoint,
-      'PUT',
-      `/schedules/${encodeURIComponent(scheduleId)}`,
-      {
-        enabled: true,
-        targets: [{ botId, chatId }],
-        deliveryMode: String(flags.mode || 'chat'),
-        notifyOn: String(flags.notify || 'non_empty'),
-        ...(flags.intermediate ? { sendIntermediateMessages: true } : {}),
-        ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
-        ...(runAs !== undefined ? { runAsUnionId: runAs } : {}),
-      },
-      optionalOperatorHeaders(),
-    )
-    printJson(data)
-    return
-  }
-  if (sub === 'run') {
-    const scheduleId = positionals[2]
-    if (!scheduleId) throw new Error('用法：workmate schedule run <scheduleId>')
-    printJson(
-      await apiRequest(
-        endpoint,
-        'POST',
-        `/schedules/${encodeURIComponent(scheduleId)}/run`,
-        undefined,
-        optionalOperatorHeaders(),
-      ),
-    )
-    return
-  }
-  throw new Error(
-    `未知的 schedule 子命令 "${sub}"（支持 list | create | update | delete | bind | unbind | run | history | clear-ended）`,
-  )
-}
-
-export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
-  const { positionals, flags } = parseCliArgs(rawArgv)
-  const cmd = positionals[0]
-  if (!cmd || cmd === 'help' || (flags.help && !SUBCOMMAND_HELP_DOMAINS.has(cmd))) {
-    process.stdout.write(HELP)
-    return
-  }
-
-  // Domain help works offline without requiring a running WorkMate instance.
+async function dispatchOfflineCommand(cmd, positionals, flags) {
   if (SUBCOMMAND_HELP_DOMAINS.has(cmd) && (flags.help || positionals[1] === 'help')) {
-    const helpArgs = {
-      endpoint: null,
-      positionals: [cmd, 'help'],
-      flags: { ...flags, help: true },
-      inAgentSession: false,
-      apiRequest,
-      adminHeaders: () => undefined,
-      loadOperatorHeaders: () => ({}),
-      printJson,
-      readPipedStdin,
+    const handler = DOMAIN_COMMAND_HANDLERS[cmd]
+    if (handler) {
+      await handler({
+        endpoint: null,
+        positionals: [cmd, 'help'],
+        flags: { ...flags, help: true },
+        inAgentSession: false,
+        apiRequest,
+        adminHeaders: () => undefined,
+        loadOperatorHeaders: () => ({}),
+        printJson,
+        readPipedStdin,
+      })
+      return true
     }
-    if (cmd === 'bot') return handleBotCommand(helpArgs)
-    if (cmd === 'group') return handleGroupCommand(helpArgs)
-    if (cmd === 'auth') return handleAuthCommand(helpArgs)
-    if (cmd === 'identity') return handleIdentityCommand(helpArgs)
-    if (cmd === 'runtime') return handleRuntimeCommand(helpArgs)
-    if (cmd === 'session') return handleSessionCommand(helpArgs)
-    if (cmd === 'ops') return handleOpsCommand(helpArgs)
-    if (cmd === 'template') return handleTemplateCommand(helpArgs)
-    if (cmd === 'prompt') return handlePromptCommand(helpArgs)
   }
 
   if (cmd === 'workday') {
@@ -1476,28 +678,23 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       ...info,
       description: describeWorkdayReason(info),
       nextWorkday: formatLocalDateKey(nextDate),
-      nextWorkdayInfo: {
-        ...nextInfo,
-        description: describeWorkdayReason(nextInfo),
-      },
+      nextWorkdayInfo: { ...nextInfo, description: describeWorkdayReason(nextInfo) },
       ...(flags.next ? { targetWorkday: info.isWorkday ? info.date : formatLocalDateKey(nextDate) } : {}),
     })
-    return
+    return true
   }
 
   if (cmd === 'worktree') {
     handleWorktreeCommand(positionals, flags)
-    return
+    return true
   }
 
   if (cmd === 'db') {
     const sub = positionals[1] ?? 'status'
     const result = runDbCliCommand(sub, flags)
     printJson(result)
-    if (!result.ok) {
-      process.exitCode = 1
-    }
-    return
+    if (!result.ok) process.exitCode = 1
+    return true
   }
 
   if (cmd === 'doctor') {
@@ -1512,18 +709,15 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       liveError = err instanceof Error ? err.message : String(err)
     }
     const overallOk = offline.ok && (live ? Boolean(live.ok) : true)
-    printJson({
-      ok: overallOk,
-      offline,
-      ...(live ? { live } : { liveUnavailableReason: liveError }),
-    })
-    if (!overallOk) {
-      process.exitCode = 1
-    }
-    return
+    printJson({ ok: overallOk, offline, ...(live ? { live } : { liveUnavailableReason: liveError }) })
+    if (!overallOk) process.exitCode = 1
+    return true
   }
 
-  const endpoint = loadEndpointConfig()
+  return false
+}
+
+function resolveCliSessionContext(endpoint, flags) {
   const explicitFlagSessionId = flags.session ? String(flags.session).trim() : ''
   const envDshSessionId = String(process.env.DSH_SESSION_ID || '').trim()
   const ambientEnvKeys =
@@ -1542,22 +736,43 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
     explicitFlagSessionId ||
     envDshSessionId ||
     (envExternalSessionId ? `ext:${envExternalSessionId}` : undefined)
-  // Forward canonical/ext session ID and ambient external conversation ID on every CLI HTTP
-  // call so server-side scope checks and hijack detection apply uniformly across all subcommands.
   const reqHeaders = {
     ...(sessionId ? { 'x-workmate-session-id': sessionId } : {}),
     ...(!explicitFlagSessionId && envExternalSessionId
       ? { 'x-workmate-external-session-id': envExternalSessionId }
       : {}),
   }
-  defaultRequestHeaders = Object.keys(reqHeaders).length > 0 ? reqHeaders : undefined
-  const qSession = sessionId ? `sessionId=${encodeURIComponent(sessionId)}` : ''
   const inAgentSession = Boolean(
-    process.env.DSH_SESSION_ID ||
-      process.env.DSH_IN_AGENT_SESSION ||
-      envExternalSessionId,
+    process.env.DSH_SESSION_ID || process.env.DSH_IN_AGENT_SESSION || envExternalSessionId,
   )
-  const isHostTerminal = !inAgentSession && !sessionId
+  return {
+    sessionId,
+    qSession: sessionId ? `sessionId=${encodeURIComponent(sessionId)}` : '',
+    reqHeaders: Object.keys(reqHeaders).length > 0 ? reqHeaders : undefined,
+    inAgentSession,
+    isHostTerminal: !inAgentSession && !sessionId,
+  }
+}
+
+export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
+  const { positionals, flags } = parseCliArgs(rawArgv)
+  const cmd = positionals[0]
+  if (!cmd || cmd === 'help' || (flags.help && !SUBCOMMAND_HELP_DOMAINS.has(cmd))) {
+    process.stdout.write(HELP)
+    return
+  }
+
+  if (await dispatchOfflineCommand(cmd, positionals, flags)) {
+    return
+  }
+
+  const endpoint = loadEndpointConfig()
+  const { sessionId, qSession, reqHeaders, inAgentSession, isHostTerminal } =
+    resolveCliSessionContext(endpoint, flags)
+  // Forward canonical/ext session ID and ambient external conversation ID on every CLI HTTP
+  // call so server-side scope checks and hijack detection apply uniformly across all subcommands.
+  defaultRequestHeaders = reqHeaders
+
   const loadOperatorHeaders = () => ({ 'x-workmate-operator': loadOperatorToken(flags, endpoint) })
   const optionalOperatorHeaders = () => {
     if (!isHostTerminal) return undefined
@@ -1567,83 +782,9 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   const hasHostOperatorToken = isHostTerminal && Boolean(tryLoadOperatorToken(flags, endpoint))
   const adminHeaders = () => (isHostTerminal ? loadOperatorHeaders() : undefined)
 
-  if (cmd === 'bot') {
-    await handleBotCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
-      readPipedStdin,
-    })
-    return
-  }
-
-  if (cmd === 'group') {
-    await handleGroupCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
-      readPipedStdin,
-    })
-    return
-  }
-
-  if (cmd === 'auth') {
-    await handleAuthCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
-    })
-    return
-  }
-
-  if (cmd === 'identity') {
-    await handleIdentityCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
-    })
-    return
-  }
-
-  if (cmd === 'runtime') {
-    await handleRuntimeCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
-      readPipedStdin,
-    })
-    return
-  }
-
-  if (cmd === 'session') {
-    await handleSessionCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
-    })
-    return
-  }
-
-  if (cmd === 'ops') {
-    await handleOpsCommand({
+  const domainHandler = DOMAIN_COMMAND_HANDLERS[cmd]
+  if (domainHandler) {
+    await domainHandler({
       endpoint,
       positionals,
       flags,
@@ -1652,167 +793,40 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       adminHeaders,
       loadOperatorHeaders,
       printJson,
-    })
-    return
-  }
-
-  if (cmd === 'template') {
-    await handleTemplateCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
-    })
-    return
-  }
-
-  if (cmd === 'prompt') {
-    await handlePromptCommand({
-      endpoint,
-      positionals,
-      flags,
-      apiRequest,
-      adminHeaders,
-      printJson,
       readPipedStdin,
     })
     return
   }
 
   if (cmd === 'lifecycle') {
-    const sub = positionals[1] || 'status'
-    if (sub === 'status') {
-      printJson(await apiRequest(endpoint, 'GET', '/lifecycle/status'))
-      return
-    }
-    if (sub === 'drain' || sub === 'resume-intake') {
-      if (inAgentSession && !flags['allow-in-session']) {
-        throw new Error(
-          '拒绝在 Agent 会话内直接变更桥接排空状态；请在宿主机运维终端执行（或在明确需要时传 --allow-in-session）。',
-        )
-      }
-      const operatorToken = loadOperatorToken(flags, endpoint)
-      const headers = { 'x-workmate-operator': operatorToken }
-      if (sub === 'drain') {
-        const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 120
-        const timeoutMs = Number.isFinite(timeoutSec) ? Math.max(0, timeoutSec * 1000) : 120_000
-        const result = await apiRequest(
-          endpoint,
-          'POST',
-          '/lifecycle/drain',
-          {
-            wait: Boolean(flags.wait),
-            timeoutMs,
-            ...(flags.reason ? { reason: String(flags.reason) } : {}),
-          },
-          headers,
-        )
-        printJson(result)
-        if (flags.wait && !result.drained) {
-          process.exitCode = 2
-        }
-        return
-      }
-      printJson(await apiRequest(endpoint, 'POST', '/lifecycle/resume-intake', {}, headers))
-      return
-    }
-    throw new Error(
-      '用法：workmate lifecycle status | drain [--wait] [--timeout <秒>] [--reason <原因>] | resume-intake',
-    )
-  }
-
-  if (cmd === 'plugin') {
-    await handlePluginCommand(endpoint, positionals, flags)
-    return
-  }
-
-  if (cmd === 'context') {
-    printJson(await apiRequest(endpoint, 'GET', `/agent/context${qSession ? `?${qSession}` : ''}`))
-    return
-  }
-
-  if (cmd === 'bots') {
-    const ctxData = await apiRequest(endpoint, 'GET', '/agent/context')
-    printJson({ ok: true, bots: ctxData.bots })
-    return
-  }
-
-  if (cmd === 'chats') {
-    const q = flags.bot ? `?botId=${encodeURIComponent(String(flags.bot))}` : ''
-    const data = await apiRequest(endpoint, 'GET', `/groups${q}`)
-    printJson({
-      ok: true,
-      chats: (data.groups || []).map((g) => ({
-        botId: g.botId,
-        botName: g.botName,
-        chatId: g.chatId,
-        chatName: g.chatName,
-        workspaceName: g.effectiveWorkspaceName,
-        workingDir: g.effectiveWorkingDir,
-        listenerEnabled: Boolean(g.config?.listener?.enabled),
-      })),
+    await handleLifecycleCommand({
+      endpoint,
+      positionals,
+      flags,
+      inAgentSession,
+      apiRequest,
+      loadOperatorToken,
+      printJson,
     })
     return
   }
 
-  if (cmd === 'members') {
-    let botId = flags.bot ? String(flags.bot).trim() : ''
-    let chatId = flags.chat ? String(flags.chat).trim() : ''
-    const query = String(flags.query ?? positionals.slice(1).join(' ')).trim()
-    if (!botId || !chatId) {
-      const ctxData = await apiRequest(
-        endpoint,
-        'GET',
-        `/agent/context${qSession ? `?${qSession}` : ''}`,
-      )
-      botId = botId || ctxData.botId || ''
-      chatId = chatId || ctxData.chatId || ''
-    }
-    if (!botId || !chatId) {
-      throw new Error('请通过 --bot <botId> --chat <chatId> 指定目标群，或在已绑定飞书会话内运行')
-    }
-    const params = new URLSearchParams({ includeAvatars: '0' })
-    if (query) params.set('q', query)
-    const data = await apiRequest(
+  if (cmd === 'plugin') {
+    await handlePluginCommand({
       endpoint,
-      'GET',
-      `/groups/${encodeURIComponent(botId)}/${encodeURIComponent(chatId)}/members?${params.toString()}`,
-    )
-    const members = (data.members || []).map((m) => ({
-      openId: m.openId,
-      name: m.name,
-      memberType: m.memberType,
-      ...(m.email ? { email: m.email } : {}),
-      ...(m.larkAppId ? { larkAppId: m.larkAppId } : {}),
-    }))
-    printJson({ ok: true, botId, chatId, ...(query ? { query } : {}), members })
+      positionals,
+      flags,
+      apiRequest,
+      loadOperatorToken,
+      resolveDataDir,
+      sleepMs,
+      printJson,
+    })
     return
   }
 
-  if (cmd === 'users') {
-    const sub = positionals[1]
-    const query = positionals.slice(2).join(' ').trim()
-    if (sub !== 'search') {
-      throw new Error('用法：workmate users search <关键词> [--bot <botId>]')
-    }
-    let botId = flags.bot ? String(flags.bot).trim() : ''
-    if (!botId) {
-      const ctxData = await apiRequest(
-        endpoint,
-        'GET',
-        `/agent/context${qSession ? `?${qSession}` : ''}`,
-      )
-      botId = ctxData.botId || ''
-    }
-    if (!botId) throw new Error('未找到可用智能体，请使用 --bot <botId> 指定')
-    const data = await apiRequest(
-      endpoint,
-      'GET',
-      `/bots/${encodeURIComponent(botId)}/users/search?q=${encodeURIComponent(query)}`,
-    )
-    printJson({ ok: true, botId, users: data.users })
+  if (DIRECTORY_COMMANDS.has(cmd)) {
+    await handleDirectoryCommand({ cmd, endpoint, positionals, flags, qSession, apiRequest, printJson })
     return
   }
 
@@ -1830,185 +844,27 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   }
 
   if (cmd === 'approval') {
-    const sub = positionals[1] || 'list'
-    if (sub === 'list') {
-      printJson(await apiRequest(endpoint, 'GET', '/approvals'))
-      return
-    }
-    if (sub === 'request') {
-      const toolName = String(flags.tool ?? positionals[2] ?? '').trim()
-      if (!toolName) {
-        throw new Error(
-          '用法：workmate approval request --tool <工具或操作名> [--reason <说明>] [--timeout <秒>] [--session <id>]',
-        )
-      }
-      const reason = String(flags.reason ?? positionals.slice(3).join(' ')).trim() || undefined
-      let timeoutMs
-      if (flags.timeout !== undefined) {
-        const secs = Number(flags.timeout)
-        if (!Number.isFinite(secs) || secs <= 0) {
-          throw new Error('--timeout 必须是大于 0 的秒数')
-        }
-        timeoutMs = Math.round(secs * 1000)
-      }
-      const data = await apiRequest(
-        endpoint,
-        'POST',
-        '/agent/approval/request',
-        {
-          ...(sessionId ? { sessionId } : {}),
-          toolName,
-          ...(reason ? { reason } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        },
-        undefined,
-        { retryOnReload: false },
-      )
-      printJson(data)
-      if (!data.approved) {
-        process.exitCode = 2
-      }
-      return
-    }
-    throw new Error('用法：workmate approval <request|list>')
+    await handleApprovalCommand({ endpoint, positionals, flags, sessionId, apiRequest, printJson })
+    return
   }
 
   if (cmd === 'ask') {
-    const sub = positionals[1]
-    if (sub === 'list') {
-      printJson(await apiRequest(endpoint, 'GET', '/questions'))
-      return
-    }
-    let questions
-    if (flags['questions-file']) {
-      questions = JSON.parse(readFileSync(resolve(String(flags['questions-file'])), 'utf8'))
-    } else if (flags['questions-json']) {
-      questions = JSON.parse(String(flags['questions-json']))
-    } else {
-      const qText = String(flags.question ?? positionals.slice(1).join(' ')).trim()
-      if (!qText) {
-        throw new Error(
-          '用法：workmate ask --question <问题> [--option <选项> ...] [--multi-select] [--timeout <秒>] 或 workmate ask --questions-json <JSON>',
-        )
-      }
-      const rawOpts = Array.isArray(flags.option) ? flags.option : []
-      const options = rawOpts
-        .map((raw) => {
-          const str = String(raw).trim()
-          if (!str) return null
-          const sep = str.indexOf('::')
-          if (sep >= 0) {
-            const label = str.slice(0, sep).trim()
-            const description = str.slice(sep + 2).trim()
-            return label ? { label, ...(description ? { description } : {}) } : null
-          }
-          return { label: str }
-        })
-        .filter(Boolean)
-      questions = [
-        {
-          id: 'q1',
-          question: qText,
-          ...(flags.header ? { header: String(flags.header).trim() } : {}),
-          ...(flags.detail ? { detail: String(flags.detail).trim() } : {}),
-          ...(options.length > 0 ? { options } : {}),
-          ...(flags['multi-select'] ? { multiSelect: true } : {}),
-        },
-      ]
-    }
-    let timeoutMs
-    if (flags.timeout !== undefined) {
-      const secs = Number(flags.timeout)
-      if (!Number.isFinite(secs) || secs <= 0) {
-        throw new Error('--timeout 必须是大于 0 的秒数')
-      }
-      timeoutMs = Math.round(secs * 1000)
-    }
-    const data = await apiRequest(
-      endpoint,
-      'POST',
-      '/agent/ask-user',
-      {
-        ...(sessionId ? { sessionId } : {}),
-        questions,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      },
-      undefined,
-      { retryOnReload: false },
-    )
-    printJson(data)
-    if (data.status !== 'answered' && data.status !== 'skipped') {
-      process.exitCode = 2
-    }
+    await handleAskCommand({ endpoint, positionals, flags, sessionId, apiRequest, printJson })
     return
   }
 
   if (cmd === 'send') {
-    let text = ''
-    if (flags['content-file']) {
-      text = readFileSync(resolve(String(flags['content-file'])), 'utf8')
-    } else if (positionals.length > 1) {
-      text = positionals.slice(1).join(' ')
-    } else {
-      text = await readPipedStdin()
-    }
-
-    let card
-    if (flags['card-file']) {
-      card = JSON.parse(readFileSync(resolve(String(flags['card-file'])), 'utf8'))
-    } else if (flags['card-json']) {
-      card = JSON.parse(String(flags['card-json']))
-    }
-    if (card && typeof card === 'object' && card.card && typeof card.card === 'object') {
-      card = card.card
-    }
-
-    const imageMode = flags['image-mode'] ? String(flags['image-mode']) : undefined
-    const images = (flags.image || []).map((p) => {
-      const abs = resolve(String(p))
-      return {
-        fileName: basename(abs),
-        dataBase64: readFileSync(abs).toString('base64'),
-        ...(imageMode ? { mode: imageMode } : {}),
-      }
+    await handleSendCommand({
+      endpoint,
+      positionals,
+      flags,
+      sessionId,
+      qSession,
+      apiRequest,
+      parseMentions,
+      printJson,
+      readPipedStdin,
     })
-
-    const files = (flags.file || []).map((p) => {
-      const abs = resolve(String(p))
-      return {
-        fileName: basename(abs),
-        dataBase64: readFileSync(abs).toString('base64'),
-      }
-    })
-
-    const mentions = parseMentions(flags.mention)
-    const topLevel = Boolean(flags['top-level'])
-    const payload = {
-      ...(sessionId && !topLevel ? { sessionId } : {}),
-      ...(flags.bot ? { botId: String(flags.bot) } : {}),
-      ...(flags.chat ? { chatId: String(flags.chat) } : {}),
-      ...(flags.user ? { userOpenId: String(flags.user) } : {}),
-      ...(flags['reply-to'] ? { replyToMessageId: String(flags['reply-to']) } : {}),
-      ...(flags.thread ? { replyInThread: true } : topLevel ? { replyInThread: false } : {}),
-      ...(flags.title ? { title: String(flags.title) } : {}),
-      ...(text ? { text } : {}),
-      ...(flags['text-only'] ? { textOnly: true } : {}),
-      ...(card ? { card } : {}),
-      ...(mentions.length > 0 ? { mentions } : {}),
-      ...(images.length > 0 ? { images } : {}),
-      ...(files.length > 0 ? { files } : {}),
-    }
-
-    if (topLevel && (!payload.chatId || !payload.botId) && sessionId) {
-      const ctxData = await apiRequest(endpoint, 'GET', `/agent/context?${qSession}`)
-      if (ctxData.bound === false && !payload.botId && !payload.chatId) {
-        throw new Error(`无法解析当前会话上下文（${sessionId}），请显式指定 --bot 与 --chat`)
-      }
-      if (ctxData.botId && !payload.botId) payload.botId = ctxData.botId
-      if (ctxData.chatId && !payload.chatId) payload.chatId = ctxData.chatId
-    }
-
-    printJson(await apiRequest(endpoint, 'POST', '/agent/send', payload))
     return
   }
 
@@ -2024,71 +880,64 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   }
 
   if (cmd === 'message') {
-    const messageId = positionals[1]
-    if (!messageId) throw new Error('用法：workmate message <messageId> [--download-dir <dir>] [--raw]')
-    const shouldDownload = !flags['no-download']
-    const params = new URLSearchParams()
-    if (sessionId) params.set('sessionId', sessionId)
-    if (flags.bot) params.set('botId', String(flags.bot))
-    if (shouldDownload) params.set('download', '1')
-    if (flags.raw) params.set('raw', '1')
-
-    const data = await apiRequest(
-      endpoint,
-      'GET',
-      `/agent/messages/${encodeURIComponent(messageId)}?${params.toString()}`,
-    )
-    const msg = { ...data.message }
-    if (Array.isArray(msg.downloaded) && msg.downloaded.length > 0) {
-      const outDir = flags['download-dir']
-        ? resolve(String(flags['download-dir']))
-        : ensureWorkspaceArtifactDir(process.cwd(), 'attachments', messageId)
-      mkdirSync(outDir, { recursive: true })
-      msg.attachments = msg.downloaded.map((item) => {
-        const safeName = basename(item.fileName || item.key)
-        const fullPath = join(outDir, safeName)
-        writeFileSync(fullPath, Buffer.from(item.dataBase64, 'base64'))
-        return { type: item.type, key: item.key, path: fullPath }
-      })
-      delete msg.downloaded
-    }
-    printJson({ ok: true, message: msg })
-    return
-  }
-
-  if (cmd === 'peer') {
-    await handlePeerCommand({
+    await handleMessageCommand({
       endpoint,
       positionals,
       flags,
       sessionId,
       apiRequest,
+      ensureWorkspaceArtifactDir,
+      printJson,
+    })
+    return
+  }
+
+  if (cmd === 'peer') {
+    await handlePeerCommand({ endpoint, positionals, flags, sessionId, apiRequest, printJson, readPipedStdin })
+    return
+  }
+
+  if (cmd === 'memory') {
+    await handleMemoryCommand({
+      endpoint,
+      positionals,
+      flags,
+      sessionId,
+      apiRequest,
+      adminHeaders,
       printJson,
       readPipedStdin,
     })
     return
   }
 
-  if (cmd === 'memory') {
-    await handleMemoryCommand(endpoint, positionals, flags, sessionId, adminHeaders)
-    return
-  }
-
   if (cmd === 'reminder') {
-    await handleReminderCommand(endpoint, positionals, flags, sessionId, optionalOperatorHeaders)
-    return
-  }
-
-  if (cmd === 'schedule') {
-    await handleScheduleCommand(
+    await handleReminderCommand({
       endpoint,
       positionals,
       flags,
       sessionId,
+      apiRequest,
+      optionalOperatorHeaders,
+      parseMentions,
+      printJson,
+      readPipedStdin,
+    })
+    return
+  }
+
+  if (cmd === 'schedule') {
+    await handleScheduleCommand({
+      endpoint,
+      positionals,
+      flags,
+      sessionId,
+      apiRequest,
       adminHeaders,
       optionalOperatorHeaders,
       hasHostOperatorToken,
-    )
+      printJson,
+    })
     return
   }
 
