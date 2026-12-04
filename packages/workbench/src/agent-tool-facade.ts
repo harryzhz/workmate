@@ -23,6 +23,7 @@ import {
   type ReplyCardImage,
 } from '@workmate/channel-lark'
 import type { BotConnectionPool } from './bot-connection-pool.js'
+import { classifyExecutingTurnActor } from './identity/turn-actor.js'
 import type { InboundPipeline } from './inbound-pipeline.js'
 import type { ProactiveReminderService } from './reminder-service.js'
 import type { ScheduleCreateInputLike, ScheduleNotifier } from './schedule-notifier.js'
@@ -40,6 +41,7 @@ export type SessionIdentityErrorCode =
   | 'unresolved_session_context'
   | 'cross_scope_schedule_forbidden'
   | 'cross_scope_reminder_forbidden'
+  | 'run_as_override_forbidden'
   | 'approval_missing_session'
   | 'approval_cross_session_forbidden'
   | 'approval_unbound_session'
@@ -103,6 +105,13 @@ export interface AgentToolFacadeHost {
   readonly getReminders: () => ProactiveReminderService
   readonly sessionWebUrl: (sessionId: string) => string
   readonly resolveExternalSessionId?: (externalId: string) => string | undefined
+  readonly resolveCanonicalMemberId?: (input: {
+    readonly botId?: string
+    readonly openId?: string
+    readonly unionId?: string
+    readonly displayName?: string
+  }) => { readonly unionId?: string; readonly displayName?: string }
+  readonly resolveMemberUnionId?: (unionIdOrSlug: string) => string | undefined
 }
 
 function extractMessageScope(routeKey: string): string | undefined {
@@ -825,6 +834,8 @@ export class AgentToolFacade {
     readonly deliveryMode?: LarkScheduleDeliveryMode
     readonly notifyOn?: LarkScheduleNotifyOn
     readonly skipNonWorkdays?: boolean
+    readonly runAsUnionId?: string
+    readonly allowExplicitRunAs?: boolean
   }) {
     const identity = this.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
     const ctxInfo = this.resolveAgentContext(input.sessionId, input.externalSessionId)
@@ -874,6 +885,22 @@ export class AgentToolFacade {
     const executingTurn = canonicalSessionId
       ? this.host.inbound.getExecutingTurnContext?.(canonicalSessionId)
       : undefined
+    const creator = this.extractScheduleCreatorFromTurn(executingTurn, botId)
+    const explicitRunAs = input.runAsUnionId?.trim() || undefined
+    if (explicitRunAs && !input.allowExplicitRunAs) {
+      const normalizedSelf = creator.createdByUnionId
+      const resolvedExplicit = this.host.resolveMemberUnionId?.(explicitRunAs) ?? explicitRunAs
+      if (!normalizedSelf || resolvedExplicit !== normalizedSelf) {
+        throw new SessionIdentityError(
+          'run_as_override_forbidden',
+          '普通会话中禁止冒用他人身份设置定时任务执行身份（--run-as）；请使用默认创建人身份或由管理员配置',
+          403,
+        )
+      }
+    }
+    const normalizedRunAs = explicitRunAs
+      ? this.host.resolveMemberUnionId?.(explicitRunAs) ?? explicitRunAs
+      : undefined
     const targetHints =
       botId && chatId
         ? {
@@ -911,7 +938,41 @@ export class AgentToolFacade {
       ...(input.deliveryMode ? { deliveryMode: input.deliveryMode } : {}),
       ...(input.notifyOn ? { notifyOn: input.notifyOn } : {}),
       ...(input.skipNonWorkdays !== undefined ? { skipNonWorkdays: input.skipNonWorkdays } : {}),
+      ...(creator.createdByUnionId ? { createdByUnionId: creator.createdByUnionId } : {}),
+      ...(creator.createdByName ? { createdByName: creator.createdByName } : {}),
+      ...(normalizedRunAs ? { runAsUnionId: normalizedRunAs } : {}),
     })
+  }
+
+  private extractScheduleCreatorFromTurn(
+    executingTurn:
+      | ReturnType<NonNullable<AgentToolFacadeHost['inbound']['getExecutingTurnContext']>>
+      | undefined,
+    fallbackBotId?: string,
+  ): { readonly createdByUnionId?: string; readonly createdByName?: string } {
+    if (!executingTurn) return {}
+    const classified = classifyExecutingTurnActor(executingTurn)
+    if (classified.kind !== 'human') return {}
+    const sourceUnionId = classified.unionId
+    const sourceOpenId = classified.openId
+    const sourceName = classified.displayName
+
+    if (!sourceUnionId && !sourceOpenId) return {}
+
+    const canonical = this.host.resolveCanonicalMemberId?.({
+      botId: executingTurn.botId || fallbackBotId,
+      ...(sourceUnionId ? { unionId: sourceUnionId } : {}),
+      ...(sourceOpenId ? { openId: sourceOpenId } : {}),
+      ...(sourceName ? { displayName: sourceName } : {}),
+    })
+    return {
+      ...(canonical?.unionId || sourceUnionId
+        ? { createdByUnionId: canonical?.unionId ?? sourceUnionId }
+        : {}),
+      ...(canonical?.displayName || sourceName
+        ? { createdByName: canonical?.displayName ?? sourceName }
+        : {}),
+    }
   }
 
   async assertCliScheduleScope(

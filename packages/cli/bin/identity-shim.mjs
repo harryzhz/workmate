@@ -214,11 +214,15 @@ export async function runIdentityShim(toolName, toolArgs = []) {
 
   let resolved
   try {
+    const forwardedArgs = Array.isArray(toolArgs)
+      ? toolArgs.slice(0, 64).map((a) => String(a).slice(0, 512))
+      : []
     const res = await postJson(
       `${String(endpoint.apiBaseUrl).replace(/\/+$/, '')}/agent/identity/resolve`,
       headers,
       {
         toolName: cleanTool,
+        ...(forwardedArgs.length > 0 ? { args: forwardedArgs } : {}),
         ...(sessionId ? { sessionId } : {}),
       },
     )

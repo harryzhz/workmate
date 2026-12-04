@@ -14,6 +14,7 @@ import { formatIsoTime } from '../state.js'
 import type {
   BotRecord,
   GroupView,
+  IdentityMemberSummary,
   ScheduleBinding,
   ScheduleHistoryPage,
   ScheduleTarget,
@@ -96,7 +97,8 @@ function bindingEquals(
     a.deliveryMode !== b.deliveryMode ||
     a.notifyOn !== b.notifyOn ||
     Boolean(a.sendIntermediateMessages) !== Boolean(b.sendIntermediateMessages) ||
-    Boolean(a.skipNonWorkdays) !== Boolean(b.skipNonWorkdays)
+    Boolean(a.skipNonWorkdays) !== Boolean(b.skipNonWorkdays) ||
+    (a.runAsUnionId ?? '') !== (b.runAsUnionId ?? '')
   ) {
     return false
   }
@@ -149,8 +151,11 @@ export function ScheduleEditorDialog({
     notifyOn: 'non_empty',
     sendIntermediateMessages: false,
     skipNonWorkdays: false,
+    runAsUnionId: '',
   })
   const [initialBinding, setInitialBinding] = useState<Omit<ScheduleBinding, 'scheduleId'>>(bindingDraft)
+  const [identityEnabled, setIdentityEnabled] = useState(false)
+  const [identityMembers, setIdentityMembers] = useState<readonly IdentityMemberSummary[]>([])
   const [browsingDir, setBrowsingDir] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -175,6 +180,7 @@ export function ScheduleEditorDialog({
         notifyOn: 'non_empty',
         sendIntermediateMessages: false,
         skipNonWorkdays: false,
+        runAsUnionId: '',
       }
       setBindingDraft(initial)
       setInitialBinding(initial)
@@ -189,11 +195,40 @@ export function ScheduleEditorDialog({
         notifyOn: s.binding.notifyOn,
         sendIntermediateMessages: Boolean(s.binding.sendIntermediateMessages),
         skipNonWorkdays: Boolean(s.binding.skipNonWorkdays),
+        runAsUnionId: s.binding.runAsUnionId ?? '',
       }
       setBindingDraft(initial)
       setInitialBinding(initial)
     }
   }, [requestKey, defaultBotCwd])
+
+  useEffect(() => {
+    if (!request) return
+    let active = true
+    void Promise.all([
+      bridgeApi.identityConfig().catch(() => null),
+      bridgeApi.identityMembers().catch(() => [] as IdentityMemberSummary[]),
+    ]).then(([cfgRes, members]) => {
+      if (!active) return
+      setIdentityEnabled(Boolean(cfgRes?.config?.enabled))
+      setIdentityMembers(members.filter((m) => m.status === 'active'))
+    })
+    return () => {
+      active = false
+    }
+  }, [requestKey])
+
+  const identityChoices = useMemo<Choice<string>[]>(() => {
+    const items: Choice<string>[] = [{ value: '', label: '自动（创建人 / 管理员）' }]
+    for (const m of identityMembers) {
+      items.push({ value: m.unionId, label: m.displayName || m.slug })
+    }
+    const currentRunAs = bindingDraft.runAsUnionId?.trim() || ''
+    if (currentRunAs && !items.some((item) => item.value === currentRunAs)) {
+      items.push({ value: currentRunAs, label: currentRunAs })
+    }
+    return items
+  }, [identityMembers, bindingDraft.runAsUnionId])
 
   const timeZoneChoices = useMemo<Choice<string>[]>(() => {
     const items: Choice<string>[] = COMMON_TIME_ZONES.map((z) => ({ value: z.value, label: z.label }))
@@ -312,13 +347,14 @@ export function ScheduleEditorDialog({
     try {
       if (request.mode === 'create') {
         const timing = buildTimingFromDraft(ruleDraft)
+        const shouldSendBinding = bindingDraft.enabled || Boolean(bindingDraft.runAsUnionId?.trim())
         await onCreate({
           title: ruleDraft.title.trim(),
           prompt: ruleDraft.prompt.trim(),
           timing,
           targetKind: ruleDraft.targetKind === 'new_once' ? 'new_once' : 'new',
           ...(ruleDraft.cwd.trim() ? { cwd: ruleDraft.cwd.trim() } : {}),
-          ...(bindingDraft.enabled ? { binding: bindingDraft } : {}),
+          ...(shouldSendBinding ? { binding: bindingDraft } : {}),
         })
       } else {
         const s = request.schedule
@@ -327,7 +363,9 @@ export function ScheduleEditorDialog({
         if (rulePatch || bindingChanged) {
           await onSaveEdit(s.id, {
             rulePatch,
-            binding: bindingChanged ? bindingDraft : null,
+            binding: bindingChanged
+              ? { ...bindingDraft, runAsUnionId: bindingDraft.runAsUnionId ?? '' }
+              : null,
           })
         }
       }
@@ -554,6 +592,25 @@ export function ScheduleEditorDialog({
                 placeholder="使用默认工作区"
                 browseSeed={ruleDraft.cwd || defaultBotCwd || '~'}
                 onBrowse={(initialPath) => setBrowsingDir(initialPath)}
+              />
+            </SettingRow>
+          )}
+
+          {(identityEnabled || Boolean(bindingDraft.runAsUnionId?.trim())) && (
+            <SettingRow
+              title="执行身份"
+              desc={
+                editSchedule?.binding.createdByName
+                  ? `创建人：${editSchedule.binding.createdByName}；自动模式优先使用创建人身份，否则使用智能体管理员`
+                  : '自动模式优先使用创建人身份，无创建人时使用智能体管理员'
+              }
+            >
+              <SelectMenu
+                value={bindingDraft.runAsUnionId ?? ''}
+                options={identityChoices}
+                onChange={(runAsUnionId) =>
+                  setBindingDraft((prev) => ({ ...prev, runAsUnionId }))
+                }
               />
             </SettingRow>
           )}

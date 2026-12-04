@@ -19,19 +19,23 @@ flowchart LR
 
 1. **跨机器人全局唯一主键**：成员沙箱以企业内跨飞书应用唯一的 `union_id` 为主键（仅在租户未返回 `union_id` 时退化为 `open:<open_id>`）。同一成员在小队内任意机器人处完成一次授权即可全小队共享。
 2. **多智能体委派身份继承**：当主控通过 `workmate peer ask` 或同机 `handoff` 委派子伙伴执行时，`ExecutingTurnContext` 自动透传 `originHumanUnionId`（即便目标机器人此前从未记录过该成员的应用级 `open_id` 也能完整保留），子伙伴调用受控 CLI 仍归属源头人类发起人。
-3. **默认 Fail-Closed**：
+3. **默认 Fail-Closed 与自动化身份归属**：
    - 未授权成员调用需认证工具 → 返回 `auth_required` 并引导私聊 `/auth <工具名>`，**绝不回退宿主机默认凭证**。
-   - 定时任务 / 提醒等非真人触发轮次 → 默认返回 `non_human_turn_denied`，仅在显式开启 `allowNonHumanServiceIdentity` 并配置工具级 `serviceIdentityOverride` 或全局 `serviceIdentityUnionId` 时放行。
+   - **定时任务（Schedule）**：创建时持久化记录创建人 `created_by_union_id`；执行时按 `显式指定 runAsUnionId → 创建人身份 → 私聊对象身份 → 目标智能体管理员（bot.adminUsers） → 全局服务身份` 依次解析，未命中仍 fail-closed。普通会话禁止通过 `--run-as` 冒用他人身份。
+   - **一次性提醒（Reminder）**：创建时持久化记录创建人 `createdByUnionId`（链式续查自动继承）；到期执行时按 `创建人身份 → 所属智能体管理员 → 全局服务身份` 解析，未命中仍 fail-closed。
+   - **纯机器人触发监听（Bot Listener）与夜间整理（Dreaming）**：无真人混批的纯机器人监听（如告警机器人触发排查）与夜间 Dreaming 自动解析为所属智能体的管理员身份（`bot.adminUsers`，缺失缓存 `union_id` 时自动实时补查并落库）；若智能体未配置管理员则回退全局服务身份或 fail-closed。
+   - **纯本地只读 `git` 零凭证放行**：当缺少成员身份上下文（如外部运行时启动探测仓库状态）或未配置自动化身份时，对严格白名单内的纯本地只读 `git` 命令（`status`/`log`/`diff`/`rev-parse`/`check-ignore` 等，严禁网络、写操作及 `-c` 配置注入）在强制阻断宿主机 `gitconfig`/系统钥匙串/SSH 的零凭证环境下放行。
    - 同批混入多位发送人（或跨发送人中途插话）→ 当 `splitBatchBySender` 开启时，排队阶段按 `senderUnionId` 自动拆批，且异人中途 `steer` 自动退回按人排队而不污染在途轮次；若仍检测到多发送人，返回 `ambiguous_batch_sender` 硬拦截。
 4. **私聊隔离授权链接与后台自动收尾**：在群聊触发 `/auth all` 或 `/auth <工具名>` 时，成员专属验证链接与设备码仅通过私聊发给发起人本人，绝不回显在公开群聊；同时后台启动单飞、有界自动监听（上限 10 分钟），用户浏览器确认后自动落库、联动校验换票工具并私聊回执（无需手动回复 `/auth complete`，仍保留手动命令兜底）。
 5. **共享开发机最佳实践**：推荐在团队共享 macOS/Linux 开发机上用干净的专用系统账号运行 WorkMate（账号内不存任何个人默认凭证），所有成员平等通过 `$WORKMATE_HOME/identities/<slug>/` 沙箱授权。
 
 ## 2. 目录与存储模型
 
-- **SQLite Migration v18 / v19**：
+- **SQLite Migration v18 / v19 / v20**：
   - `member_identities`：成员档案（`union_id`、`slug`、`display_name`、`git_name`、`git_email`、`git_rules_json`、`status`）。
   - `member_tool_grants`：成员×工具授权状态与非敏感挑战元数据（绝不落盘原始 Token）。
   - `identity_audit_events`：有界审计日志（`MAX(seq)` `O(log N)` 裁剪，上限 5,000 条）。
+  - `schedule_bindings`：额外持久化 `created_by_union_id`、`created_by_name`、`run_as_union_id` 用于定时任务创建人与显式执行身份绑定。
   - `meta['identity_sandbox_config_json']`：全局开关、拆批策略、服务身份策略与工具适配器清单。
 - **沙箱目录布局**（POSIX `0o700`，按 `$WORKMATE_HOME` 隔离）：
   - `$WORKMATE_HOME/workmate/identity-shims/`：受控工具可执行 shim（由 `buildRuntimeEnv` 置于运行时 `PATH` 最前；关闭沙箱时自动清空）。

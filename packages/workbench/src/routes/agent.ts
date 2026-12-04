@@ -1,5 +1,6 @@
 import type { AgentCliSendInput } from '../bridge-manager.js'
 import type { ScheduleCreateInputLike } from '../schedule-notifier.js'
+import { evaluateAdminCliAccess } from './admin-cli-guard.js'
 import type { LarkScheduleDeliveryMode, LarkScheduleNotifyOn } from '../types.js'
 import {
   UPLOAD_MAX_BODY_BYTES,
@@ -259,7 +260,7 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/agent/schedules',
     policy: 'owner_or_cli',
-    handler: async ({ manager, request }) => {
+    handler: async ({ manager, request, auth }) => {
       const extSessionId = request.externalSessionId?.trim() || undefined
       const body = bodyRecord(request.body) as {
         sessionId?: string
@@ -273,11 +274,16 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         deliveryMode?: LarkScheduleDeliveryMode
         notifyOn?: LarkScheduleNotifyOn
         skipNonWorkdays?: boolean
+        runAsUnionId?: string
       }
       if (!body.title?.trim() || !body.prompt?.trim() || !body.timing) {
         return ok({ ok: false, error: 'title, prompt and timing are required' }, 400)
       }
       const sessionId = body.sessionId?.trim() || request.sessionId?.trim() || undefined
+      const allowExplicitRunAs =
+        auth.isOwnerWebSession ||
+        auth.isHostOperator ||
+        (auth.isCliAuthenticated && evaluateAdminCliAccess(manager, request).ok)
       const created = await manager.agentCreateSchedule({
         ...(sessionId ? { sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
@@ -292,6 +298,9 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         ...(body.notifyOn ? { notifyOn: body.notifyOn } : {}),
         ...(typeof body.skipNonWorkdays === 'boolean'
           ? { skipNonWorkdays: body.skipNonWorkdays }
+          : {}),
+        ...(typeof body.runAsUnionId === 'string' && body.runAsUnionId.trim()
+          ? { runAsUnionId: body.runAsUnionId.trim(), allowExplicitRunAs }
           : {}),
       })
       return ok({ ok: true, ...created }, 201)

@@ -23,6 +23,7 @@ import type {
   GroupCollabCandidate,
   GroupConfig,
   GroupView,
+  IdentityMemberSummary,
   ImportExistingBotInput,
   ListenerTemplate,
   MemoryConfidence,
@@ -451,6 +452,13 @@ export const bridgeApi = {
   saveSchedule: (id: string, binding: Omit<ScheduleBinding, 'scheduleId'>) => put(`/schedules/${seg(id)}`, binding),
   resetSchedule: (id: string) => del(`/schedules/${seg(id)}`),
   runSchedule: (id: string) => post(`/schedules/${seg(id)}/run`),
+
+  identityConfig: () =>
+    request<{ config: { enabled: boolean; allowNonHumanServiceIdentity: boolean; serviceIdentityUnionId?: string } }>(
+      '/identity/config',
+    ),
+  identityMembers: async () =>
+    (await request<{ members: IdentityMemberSummary[] }>('/identity/members')).members,
 
   reminders: async (status: 'active' | 'archived' | 'all' = 'all') =>
     (await request<{ reminders: ReminderItem[] }>(`/reminders?status=${seg(status)}`)).reminders,

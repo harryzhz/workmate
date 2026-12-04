@@ -165,6 +165,8 @@ export interface ExecutingTurnContext {
   readonly senderName?: string
   /** True only when every message in a coalesced executing batch came from a human user. */
   readonly batchAllHuman?: boolean
+  /** True only when every message in a coalesced executing batch came from a bot sender (no human mixed in). */
+  readonly batchAllBot?: boolean
   /** Distinct human sender openIds across all messages in the executing batch. */
   readonly batchSenderOpenIds?: readonly string[]
   /** Distinct human sender unionIds across all messages in the executing batch. */
@@ -216,6 +218,7 @@ export function buildExecutingTurnContext(
   const batchAllHuman = sourceMsgs.every(
     (m) => m.senderType === 'user' && Boolean(m.senderOpenId?.trim()),
   )
+  const batchAllBot = sourceMsgs.length > 0 && sourceMsgs.every((m) => m.senderType === 'bot')
   const batchSenderOpenIds = [...new Set(
     sourceMsgs
       .map((m) => m.senderOpenId?.trim() ?? '')
@@ -244,6 +247,7 @@ export function buildExecutingTurnContext(
     senderType: msg.senderType,
     ...(senderName ? { senderName } : {}),
     batchAllHuman,
+    batchAllBot,
     ...(batchSenderOpenIds.length > 0 ? { batchSenderOpenIds } : {}),
     ...(batchSenderUnionIds.length > 0 ? { batchSenderUnionIds } : {}),
     ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
@@ -530,6 +534,7 @@ export class TurnStateRegistry {
     if (!prev) return () => {}
 
     const prevBatchAllHuman = prev.batchAllHuman
+    const prevBatchAllBot = prev.batchAllBot
     const prevBatchSenderOpenIds = prev.batchSenderOpenIds
     const prevBatchSenderUnionIds = prev.batchSenderUnionIds
     const steerSenderId = msg.senderOpenId?.trim() || ''
@@ -558,6 +563,9 @@ export class TurnStateRegistry {
         prevBatchAllHuman !== false &&
         msg.senderType === 'user' &&
         Boolean(steerSenderId),
+      batchAllBot:
+        (prevBatchAllBot ?? prev.senderType === 'bot') === true &&
+        msg.senderType === 'bot',
       batchSenderOpenIds: nextSenders,
       ...(nextUnionIds.length > 0 ? { batchSenderUnionIds: nextUnionIds } : {}),
     }
@@ -568,6 +576,7 @@ export class TurnStateRegistry {
       const restored: ExecutingTurnContext = {
         ...current,
         ...(prevBatchAllHuman !== undefined ? { batchAllHuman: prevBatchAllHuman } : {}),
+        ...(prevBatchAllBot !== undefined ? { batchAllBot: prevBatchAllBot } : {}),
         ...(prevBatchSenderOpenIds !== undefined
           ? { batchSenderOpenIds: prevBatchSenderOpenIds }
           : {}),
@@ -577,6 +586,9 @@ export class TurnStateRegistry {
       }
       if (prevBatchAllHuman === undefined) {
         delete (restored as { batchAllHuman?: boolean }).batchAllHuman
+      }
+      if (prevBatchAllBot === undefined) {
+        delete (restored as { batchAllBot?: boolean }).batchAllBot
       }
       if (prevBatchSenderOpenIds === undefined) {
         delete (restored as { batchSenderOpenIds?: readonly string[] }).batchSenderOpenIds
