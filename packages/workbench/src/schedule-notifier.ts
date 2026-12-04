@@ -390,6 +390,7 @@ export class ScheduleNotifier {
   private readonly activeTurns = new Map<string, ActiveScheduleTurn>()
   private readonly currentTurnBySession = new Map<string, number>()
   private readonly activeSessionContexts = new Map<string, ActiveScheduleSessionContext>()
+  private readonly sessionScheduleIds = new Map<string, string>()
   private readonly catalogById = new Map<string, ScheduleEntryLike>()
   private readonly inferredOriginById = new Map<string, LarkScheduleOriginHint>()
   private refreshContextEpoch = 0
@@ -449,6 +450,7 @@ export class ScheduleNotifier {
     this.activeTurns.clear()
     this.currentTurnBySession.clear()
     this.activeSessionContexts.clear()
+    this.sessionScheduleIds.clear()
     this.originCache.clear()
     this.identityInjectedSessions.clear()
   }
@@ -459,6 +461,89 @@ export class ScheduleNotifier {
 
   getActiveSessionContext(sessionId: string): ActiveScheduleSessionContext | undefined {
     return this.activeSessionContexts.get(sessionId)
+  }
+
+  /**
+   * Resolves automation identity attribution for an executing scheduled session
+   * so tool shims run under the explicit `runAsUnionId`, creator's `createdByUnionId`,
+   * P2P owner, or target bot admin identity.
+   */
+  getScheduleIdentityContext(sessionId: string):
+    | {
+        readonly kind: 'schedule'
+        readonly scheduleId?: string
+        readonly botId?: string
+        readonly chatId?: string
+        readonly runAsUnionId?: string
+        readonly creatorUnionId?: string
+        readonly creatorOpenId?: string
+        readonly creatorName?: string
+        readonly label?: string
+      }
+    | undefined {
+    const sid = sessionId.trim()
+    if (!sid) return undefined
+
+    let scheduleId = this.sessionScheduleIds.get(sid) ?? this.activeSessionContexts.get(sid)?.scheduleId
+    if (!scheduleId) {
+      for (const entry of this.catalogById.values()) {
+        if (
+          entry.lastDelivery?.targetSessionId === sid ||
+          entry.involvedSessionIds.includes(sid)
+        ) {
+          scheduleId = entry.id
+          break
+        }
+      }
+    }
+
+    if (!scheduleId) {
+      const managed = this.host.store.getManagedSession?.(sid)
+      if (managed?.trigger === 'schedule') {
+        return {
+          kind: 'schedule',
+          ...(managed.botId ? { botId: managed.botId } : {}),
+          ...(managed.chatId ? { chatId: managed.chatId } : {}),
+        }
+      }
+      return undefined
+    }
+
+    const entry = this.catalogById.get(scheduleId)
+    const explicit = this.host.store.getScheduleBinding(scheduleId)
+    const inferred = this.inferredOriginById.get(scheduleId)
+    const primaryTarget =
+      explicit?.targets[0] ??
+      (inferred
+        ? {
+            botId: inferred.botId,
+            chatId: inferred.chatId,
+            ...(inferred.chatType ? { chatType: inferred.chatType } : {}),
+            ...(inferred.userOpenId ? { userOpenId: inferred.userOpenId } : {}),
+            ...(inferred.userName ? { userName: inferred.userName } : {}),
+          }
+        : undefined)
+    const managedFallback = !primaryTarget ? this.host.store.getManagedSession?.(sid) : undefined
+    const botId = primaryTarget?.botId ?? managedFallback?.botId
+    const chatId = primaryTarget?.chatId ?? managedFallback?.chatId
+    const p2pCreatorOpenId =
+      primaryTarget?.chatType === 'p2p' ? primaryTarget.userOpenId?.trim() || undefined : undefined
+    const p2pCreatorName =
+      primaryTarget?.chatType === 'p2p' ? primaryTarget.userName?.trim() || undefined : undefined
+
+    return {
+      kind: 'schedule',
+      scheduleId,
+      ...(botId ? { botId } : {}),
+      ...(chatId ? { chatId } : {}),
+      ...(explicit?.runAsUnionId ? { runAsUnionId: explicit.runAsUnionId } : {}),
+      ...(explicit?.createdByUnionId ? { creatorUnionId: explicit.createdByUnionId } : {}),
+      ...(p2pCreatorOpenId ? { creatorOpenId: p2pCreatorOpenId } : {}),
+      ...(explicit?.createdByName || p2pCreatorName
+        ? { creatorName: explicit?.createdByName ?? p2pCreatorName }
+        : {}),
+      ...(entry?.title ? { label: entry.title } : {}),
+    }
   }
 
   async prepareAgentForScheduleDelivery(_sessionId: string, agent: Agent): Promise<void> {
@@ -511,6 +596,14 @@ export class ScheduleNotifier {
     }
 
     const scheduleIds = extractScheduleIdsFromFraming(rawText)
+    if (scheduleIds.length > 0) {
+      setBoundedMapEntry(
+        this.sessionScheduleIds,
+        sessionId,
+        scheduleIds[0]!,
+        MAX_ACTIVE_SESSION_CONTEXTS,
+      )
+    }
     if (session && scheduleIds.length > 0) {
       this.maybeAttachLaunchProfileRecord(session, scheduleIds)
       this.maybeAttachScheduleOriginRecord(session, scheduleIds)
@@ -942,6 +1035,9 @@ export class ScheduleNotifier {
     readonly sendIntermediateMessages?: boolean
     readonly skipNonWorkdays?: boolean
     readonly bindingEnabled?: boolean
+    readonly createdByUnionId?: string
+    readonly createdByName?: string
+    readonly runAsUnionId?: string
   }): Promise<{ readonly entry: ScheduleEntryLike; readonly binding?: LarkScheduleBinding }> {
     const service = this.service()
     if (!service?.create) {
@@ -983,15 +1079,20 @@ export class ScheduleNotifier {
     const shouldBind =
       input.bindingEnabled === true ||
       (input.bindingEnabled !== false && Boolean(input.targets && input.targets.length > 0))
-    if (shouldBind && input.targets && input.targets.length > 0) {
+    const hasNotifyTargets = shouldBind && Boolean(input.targets && input.targets.length > 0)
+    const hasIdentityMeta = Boolean(input.createdByUnionId?.trim() || input.runAsUnionId?.trim())
+    if (hasNotifyTargets || hasIdentityMeta) {
       binding = this.host.store.upsertScheduleBinding({
         scheduleId: entry.id,
-        enabled: true,
-        targets: input.targets,
+        enabled: hasNotifyTargets,
+        targets: hasNotifyTargets ? input.targets! : [],
         deliveryMode: input.deliveryMode ?? 'chat',
         notifyOn: input.notifyOn ?? 'non_empty',
         ...(input.sendIntermediateMessages ? { sendIntermediateMessages: true } : {}),
         ...(input.skipNonWorkdays ? { skipNonWorkdays: true } : {}),
+        ...(input.createdByUnionId?.trim() ? { createdByUnionId: input.createdByUnionId.trim() } : {}),
+        ...(input.createdByName?.trim() ? { createdByName: input.createdByName.trim() } : {}),
+        ...(input.runAsUnionId?.trim() ? { runAsUnionId: input.runAsUnionId.trim() } : {}),
       })
       void this.refreshScheduleContextCache()
     }
@@ -1716,6 +1817,12 @@ export class ScheduleNotifier {
       await this.host.workspaces.attachSession(session.header.cwd, '', session.id)
       return
     }
+    setBoundedMapEntry(
+      this.sessionScheduleIds,
+      session.id,
+      entry.id,
+      MAX_ACTIVE_SESSION_CONTEXTS,
+    )
     const inferredOrigin = await this.resolveInferredOrigin(entry)
     const explicit = this.host.store.getScheduleBinding(entry.id)
     const targets: readonly LarkScheduleTarget[] =

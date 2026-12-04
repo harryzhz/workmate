@@ -375,9 +375,35 @@ export type IdentityResolutionErrorCode =
   | 'token_exchange_failed'
   | 'tool_not_configured'
 
+export type IdentityResolutionSource =
+  | 'human_turn'
+  | 'peer_delegated'
+  | 'bot_listener_admin'
+  | 'schedule_run_as'
+  | 'schedule_creator'
+  | 'schedule_bot_admin'
+  | 'reminder_creator'
+  | 'reminder_bot_admin'
+  | 'dreaming_bot_admin'
+  | 'service_identity'
+  | 'git_local_readonly'
+
+export interface AutomationSessionIdentityContext {
+  readonly kind: 'schedule' | 'reminder' | 'dreaming'
+  readonly scheduleId?: string
+  readonly botId?: string
+  readonly chatId?: string
+  readonly runAsUnionId?: string
+  readonly creatorUnionId?: string
+  readonly creatorOpenId?: string
+  readonly creatorName?: string
+  readonly label?: string
+}
+
 export interface IdentityResolveResult {
   readonly allowed: boolean
   readonly passthrough?: boolean
+  readonly source?: IdentityResolutionSource
   readonly code?: IdentityResolutionErrorCode
   readonly message?: string
   readonly toolName: string

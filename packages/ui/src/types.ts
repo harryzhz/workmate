@@ -384,6 +384,9 @@ export interface ReminderOrigin {
   userOpenId?: string
   userName?: string
   sourceSessionId?: string
+  createdByUnionId?: string
+  createdByOpenId?: string
+  createdByName?: string
 }
 
 export interface ReminderMention {
@@ -1200,6 +1203,16 @@ export interface ScheduleBinding {
   notifyOn: ScheduleNotifyOn
   sendIntermediateMessages?: boolean
   skipNonWorkdays?: boolean
+  createdByUnionId?: string
+  createdByName?: string
+  runAsUnionId?: string
+}
+
+export interface IdentityMemberSummary {
+  unionId: string
+  slug: string
+  displayName: string
+  status: 'active' | 'disabled'
 }
 
 export interface ScheduleOriginHint {

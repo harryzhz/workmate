@@ -728,7 +728,13 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(19)
+      expect(store.getStorageStats().schemaVersion).toBe(20)
+      const scheduleBindingCols = (
+        store.db.prepare('PRAGMA table_info(schedule_bindings)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      expect(scheduleBindingCols).toContain('created_by_union_id')
+      expect(scheduleBindingCols).toContain('created_by_name')
+      expect(scheduleBindingCols).toContain('run_as_union_id')
       const identityCols = (
         store.db.prepare('PRAGMA table_info(member_identities)').all() as Array<{ name: string }>
       ).map((c) => c.name)

@@ -5,7 +5,7 @@ const IDENTITY_HELP = `用法：workmate identity <子命令> [选项]
 子命令：
   status                                               查看成员身份沙箱开关、shims 目录与工具清单
   enable | disable                                     开启或关闭成员身份沙箱（自动同步 shims）
-  config [--split-batch on|off] [--allow-service on|off] [--service-union-id <unionId>]
+  config [--split-batch on|off] [--allow-service on|off] [--service-union-id <unionId|slug|none>]
                                                        修改全局沙箱策略
   me                                                   查看当前执行会话解析到的成员身份（Agent 会话内）
   tool list                                            列出已配置的身份隔离工具
@@ -139,8 +139,9 @@ export async function handleIdentityCommand({
     if (splitBatch !== undefined) body.splitBatchBySender = splitBatch
     const allowService = parseBoolFlag(flags['allow-service'], 'allow-service')
     if (allowService !== undefined) body.allowNonHumanServiceIdentity = allowService
-    if (typeof flags['service-union-id'] === 'string' && flags['service-union-id'].trim()) {
-      body.serviceIdentityUnionId = flags['service-union-id'].trim()
+    if (flags['service-union-id'] !== undefined) {
+      const raw = typeof flags['service-union-id'] === 'string' ? flags['service-union-id'].trim() : ''
+      body.serviceIdentityUnionId = !raw || raw.toLowerCase() === 'none' ? '' : raw
     }
     const enabled = parseBoolFlag(flags.enabled, 'enabled')
     if (enabled !== undefined) body.enabled = enabled

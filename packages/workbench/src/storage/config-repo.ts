@@ -79,6 +79,18 @@ export function parseScheduleBinding(raw: unknown): LarkScheduleBinding {
     obj.notifyOn === 'always' || obj.notifyOn === 'error_only' ? obj.notifyOn : 'non_empty'
   const sendIntermediateMessages = obj.sendIntermediateMessages === true
   const skipNonWorkdays = obj.skipNonWorkdays === true
+  const createdByUnionId =
+    typeof obj.createdByUnionId === 'string' && obj.createdByUnionId.trim()
+      ? obj.createdByUnionId.trim()
+      : undefined
+  const createdByName =
+    typeof obj.createdByName === 'string' && obj.createdByName.trim()
+      ? obj.createdByName.trim()
+      : undefined
+  const runAsUnionId =
+    typeof obj.runAsUnionId === 'string' && obj.runAsUnionId.trim()
+      ? obj.runAsUnionId.trim()
+      : undefined
   return {
     scheduleId,
     enabled,
@@ -87,6 +99,9 @@ export function parseScheduleBinding(raw: unknown): LarkScheduleBinding {
     notifyOn,
     sendIntermediateMessages,
     ...(skipNonWorkdays ? { skipNonWorkdays: true } : {}),
+    ...(createdByUnionId ? { createdByUnionId } : {}),
+    ...(createdByName ? { createdByName } : {}),
+    ...(runAsUnionId ? { runAsUnionId } : {}),
   }
 }
 
@@ -505,7 +520,10 @@ export class ConfigRepo {
   listScheduleBindings(): LarkScheduleBinding[] {
     const rows = this.db
       .prepare(
-        'SELECT schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json FROM schedule_bindings ORDER BY rowid ASC',
+        `SELECT schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json,
+                created_by_union_id, created_by_name, run_as_union_id
+           FROM schedule_bindings
+          ORDER BY rowid ASC`,
       )
       .all() as Array<{
       schedule_id: string
@@ -515,6 +533,9 @@ export class ConfigRepo {
       send_intermediate: number
       skip_non_workdays: number
       targets_json: string
+      created_by_union_id?: string | null
+      created_by_name?: string | null
+      run_as_union_id?: string | null
     }>
     return rows.map((row) => this.hydrateScheduleBinding(row))
   }
@@ -522,7 +543,10 @@ export class ConfigRepo {
   getScheduleBinding(scheduleId: string): LarkScheduleBinding | undefined {
     const row = this.db
       .prepare(
-        'SELECT schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json FROM schedule_bindings WHERE schedule_id = ?',
+        `SELECT schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json,
+                created_by_union_id, created_by_name, run_as_union_id
+           FROM schedule_bindings
+          WHERE schedule_id = ?`,
       )
       .get(scheduleId) as
       | {
@@ -533,17 +557,47 @@ export class ConfigRepo {
           send_intermediate: number
           skip_non_workdays: number
           targets_json: string
+          created_by_union_id?: string | null
+          created_by_name?: string | null
+          run_as_union_id?: string | null
         }
       | undefined
     return row ? this.hydrateScheduleBinding(row) : undefined
   }
 
   upsertScheduleBinding(raw: unknown): LarkScheduleBinding {
-    const normalized = parseScheduleBinding(raw)
+    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+    const parsed = parseScheduleBinding(raw)
+    const existing = this.getScheduleBinding(parsed.scheduleId)
+    const hasCreatedByUnionId = Object.prototype.hasOwnProperty.call(obj, 'createdByUnionId')
+    const hasCreatedByName = Object.prototype.hasOwnProperty.call(obj, 'createdByName')
+    const hasRunAsUnionId = Object.prototype.hasOwnProperty.call(obj, 'runAsUnionId')
+
+    const createdByUnionId = hasCreatedByUnionId
+      ? parsed.createdByUnionId
+      : existing?.createdByUnionId
+    const createdByName = hasCreatedByName ? parsed.createdByName : existing?.createdByName
+    const runAsUnionId = hasRunAsUnionId ? parsed.runAsUnionId : existing?.runAsUnionId
+
+    const normalized: LarkScheduleBinding = {
+      scheduleId: parsed.scheduleId,
+      enabled: parsed.enabled,
+      targets: parsed.targets,
+      deliveryMode: parsed.deliveryMode,
+      notifyOn: parsed.notifyOn,
+      sendIntermediateMessages: parsed.sendIntermediateMessages,
+      ...(parsed.skipNonWorkdays ? { skipNonWorkdays: true } : {}),
+      ...(createdByUnionId ? { createdByUnionId } : {}),
+      ...(createdByName ? { createdByName } : {}),
+      ...(runAsUnionId ? { runAsUnionId } : {}),
+    }
     this.db
       .prepare(
-        `INSERT INTO schedule_bindings (schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO schedule_bindings (
+           schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json,
+           created_by_union_id, created_by_name, run_as_union_id, updated_at_ms
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(schedule_id) DO UPDATE SET
            enabled = excluded.enabled,
            delivery_mode = excluded.delivery_mode,
@@ -551,6 +605,9 @@ export class ConfigRepo {
            send_intermediate = excluded.send_intermediate,
            skip_non_workdays = excluded.skip_non_workdays,
            targets_json = excluded.targets_json,
+           created_by_union_id = excluded.created_by_union_id,
+           created_by_name = excluded.created_by_name,
+           run_as_union_id = excluded.run_as_union_id,
            updated_at_ms = excluded.updated_at_ms`,
       )
       .run(
@@ -561,6 +618,9 @@ export class ConfigRepo {
         normalized.sendIntermediateMessages ? 1 : 0,
         normalized.skipNonWorkdays ? 1 : 0,
         JSON.stringify(normalized.targets),
+        normalized.createdByUnionId ?? null,
+        normalized.createdByName ?? null,
+        normalized.runAsUnionId ?? null,
         Date.now(),
       )
     this.scheduleConfigSnapshot()
@@ -679,6 +739,9 @@ export class ConfigRepo {
     send_intermediate: number
     skip_non_workdays?: number
     targets_json: string
+    created_by_union_id?: string | null
+    created_by_name?: string | null
+    run_as_union_id?: string | null
   }): LarkScheduleBinding {
     let targets: LarkScheduleTarget[] = []
     try {
@@ -687,6 +750,9 @@ export class ConfigRepo {
     } catch {
       targets = []
     }
+    const createdByUnionId = row.created_by_union_id?.trim() || undefined
+    const createdByName = row.created_by_name?.trim() || undefined
+    const runAsUnionId = row.run_as_union_id?.trim() || undefined
     return {
       scheduleId: row.schedule_id,
       enabled: row.enabled === 1,
@@ -698,6 +764,9 @@ export class ConfigRepo {
           : 'non_empty',
       sendIntermediateMessages: row.send_intermediate === 1,
       ...(row.skip_non_workdays === 1 ? { skipNonWorkdays: true } : {}),
+      ...(createdByUnionId ? { createdByUnionId } : {}),
+      ...(createdByName ? { createdByName } : {}),
+      ...(runAsUnionId ? { runAsUnionId } : {}),
     }
   }
 }

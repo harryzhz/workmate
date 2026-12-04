@@ -336,6 +336,50 @@ export class LarkBridgeManager {
       resolveCliSessionIdentity: (rawSessionId, extSessionId) =>
         this.facade.resolveCliSessionIdentity(rawSessionId, extSessionId),
       getExecutingTurnContext: (sessionId) => this.inbound.getExecutingTurnContext(sessionId),
+      resolveAutomationSessionContext: (sessionId) =>
+        this.reminders?.getReminderIdentityContext(sessionId) ??
+        this.schedules?.getScheduleIdentityContext(sessionId) ??
+        this.dreaming?.getDreamingIdentityContext(sessionId),
+      getBotAdminUsers: (botId) => {
+        const bot = this.store.getBot(botId)
+        return bot ? { botName: bot.name, adminUsers: bot.adminUsers } : undefined
+      },
+      resolveUserUnionId: async (botId, openId) => {
+        const bot = this.store.getBot(botId)
+        if (!bot) return undefined
+        const transport = this.connections.getTransport(bot.id) ?? this.connections.transportFor(bot)
+        const cached = transport.getCachedUserProfile?.(openId)
+        if (cached?.unionId?.trim()) {
+          this.store.upsertSenderProfile?.({
+            botId: bot.id,
+            openId,
+            unionId: cached.unionId.trim(),
+            ...(cached.name?.trim() ? { name: cached.name.trim() } : {}),
+            ...(cached.avatarUrl ? { avatarUrl: cached.avatarUrl } : {}),
+            senderType: 'user',
+          })
+          return {
+            unionId: cached.unionId.trim(),
+            ...(cached.name?.trim() ? { displayName: cached.name.trim() } : {}),
+          }
+        }
+        const summary = await transport.resolveUserSummary?.(openId).catch(() => undefined)
+        if (summary?.unionId?.trim()) {
+          this.store.upsertSenderProfile?.({
+            botId: bot.id,
+            openId,
+            unionId: summary.unionId.trim(),
+            ...(summary.name?.trim() ? { name: summary.name.trim() } : {}),
+            ...(summary.avatarUrl ? { avatarUrl: summary.avatarUrl } : {}),
+            senderType: 'user',
+          })
+          return {
+            unionId: summary.unionId.trim(),
+            ...(summary.name?.trim() ? { displayName: summary.name.trim() } : {}),
+          }
+        }
+        return undefined
+      },
       resolveLarkAppCredentials: (botId) => {
         const bot =
           (botId ? this.store.getBot(botId) : undefined) ??
@@ -387,6 +431,8 @@ export class LarkBridgeManager {
       getReminders: () => this.reminders,
       sessionWebUrl: (sid) => this.sessionWebUrl(sid),
       resolveExternalSessionId: (extId) => this.resolveExternalSessionId(extId),
+      resolveCanonicalMemberId: (input) => this.identity.resolveCanonicalMemberId(input),
+      resolveMemberUnionId: (unionIdOrSlug) => this.identity.findMember(unionIdOrSlug)?.unionId,
     })
 
     this.schedules = new ScheduleNotifier({
@@ -429,6 +475,7 @@ export class LarkBridgeManager {
         config.reminderDispatchStaggerMs ?? (config.idleSweepIntervalMs > 0 ? 3_000 : 0),
       onActivityChange: notifyActivityChange,
       getExecutingTurnContext: (sessionId) => this.inbound.getExecutingTurnContext(sessionId),
+      resolveCanonicalMemberId: (input) => this.identity.resolveCanonicalMemberId(input),
       resolveMemberName: (botId, chatId, openId) =>
         this.facade.resolveMemberName(botId, chatId, openId),
       runTurn: (agent, content) =>
@@ -1574,6 +1621,8 @@ export class LarkBridgeManager {
     readonly deliveryMode?: LarkScheduleDeliveryMode
     readonly notifyOn?: LarkScheduleNotifyOn
     readonly skipNonWorkdays?: boolean
+    readonly runAsUnionId?: string
+    readonly allowExplicitRunAs?: boolean
   }) {
     return this.facade.agentCreateSchedule(input)
   }

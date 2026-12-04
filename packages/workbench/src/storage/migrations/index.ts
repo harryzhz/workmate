@@ -21,6 +21,7 @@ import { MEMORY_SCALABILITY_MIGRATION } from './016-memory-scalability.js'
 import { PEER_COLLAB_MIGRATION } from './017-peer-collab.js'
 import { MEMBER_IDENTITY_SANDBOX_MIGRATION } from './018-member-identity-sandbox.js'
 import { MEMBER_GIT_RULES_MIGRATION } from './019-member-git-rules.js'
+import { SCHEDULE_IDENTITY_MIGRATION } from './020-schedule-identity.js'
 
 export type { SqlMigration }
 export {
@@ -43,6 +44,7 @@ export {
   PEER_COLLAB_MIGRATION,
   MEMBER_IDENTITY_SANDBOX_MIGRATION,
   MEMBER_GIT_RULES_MIGRATION,
+  SCHEDULE_IDENTITY_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -65,6 +67,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   PEER_COLLAB_MIGRATION,
   MEMBER_IDENTITY_SANDBOX_MIGRATION,
   MEMBER_GIT_RULES_MIGRATION,
+  SCHEDULE_IDENTITY_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

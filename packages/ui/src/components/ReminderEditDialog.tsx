@@ -90,6 +90,7 @@ export function ReminderEditDialog({
           <div className="fb-schedule-dialog-sub">
             {[
               `投递目标：${originLabel}`,
+              target.origin.createdByName ? `创建人：${target.origin.createdByName}` : null,
               stakeholderSummary || null,
               '仅触发一次，触发后自动归档',
             ]
