@@ -341,6 +341,75 @@ describe('TurnCotController & closeOrphanCotBubble', () => {
       { cotId: 'cot_graceful', messageId: 'om_cot_graceful', reason: 'done' },
     ])
   })
+
+  it('skips creating a CoT bubble when finished silently before creation, and closes cleanly as done if creation was already in flight', async () => {
+    // 1. Finished silently with no events / before creation -> zero API calls
+    const idleMock = createMockCotTransport()
+    const idleController = new TurnCotController({
+      transport: idleMock.transport,
+      chatId: 'oc_chat_1',
+      chatType: 'group',
+      replyMode: 'reply',
+      messageId: 'om_msg_silent_idle',
+      threadKey: 'sess-silent-idle',
+      runId: 'run-silent-idle',
+      toolResultEnabled: true,
+    })
+    await idleController.finish('silent', { notice: '已核查，无需回复' })
+    expect(idleMock.created).toHaveLength(0)
+    expect(idleMock.appended).toHaveLength(0)
+    expect(idleMock.completed).toHaveLength(0)
+    expect(idleController.isSettled).toBe(true)
+
+    // 2. Finish('silent') arrives while createCotMessage is already in flight -> closes as done (never error)
+    let resolveCreate!: (res: { cotId: string; messageId: string }) => void
+    const appended: Array<{ cotId: string; messageId: string; events: readonly CotEventPayload[] }> = []
+    const completed: Array<{ cotId: string; messageId: string; reason: 'done' | 'error' }> = []
+    const raceTransport: CotTransportLike = {
+      createCotMessage: vi.fn(
+        () =>
+          new Promise<{ cotId: string; messageId: string }>((resolve) => {
+            resolveCreate = resolve
+          }),
+      ),
+      appendCotEvents: vi.fn(async (cotId, messageId, events) => {
+        appended.push({ cotId, messageId, events })
+        return { alreadyTerminal: false }
+      }),
+      completeCotMessage: vi.fn(async (cotId, messageId, reason) => {
+        completed.push({ cotId, messageId, reason })
+        return { alreadyTerminal: false }
+      }),
+    }
+    const raceController = new TurnCotController({
+      transport: raceTransport,
+      chatId: 'oc_chat_1',
+      chatType: 'group',
+      replyMode: 'reply',
+      messageId: 'om_msg_silent_race',
+      threadKey: 'sess-silent-race',
+      runId: 'run-silent-race',
+      toolResultEnabled: true,
+    })
+
+    raceController.push({ type: 'reasoning-message', text: '正在核对发布状态' })
+    const finishPromise = raceController.finish('silent', { notice: '已核查，无需回复（中间阶段无异常）' })
+    resolveCreate({ cotId: 'cot_race_1', messageId: 'om_cot_race_1' })
+    await finishPromise
+
+    expect(completed).toHaveLength(0)
+    const allEvents = appended.flatMap((b) => b.events)
+    const finishEvent = allEvents.find((e) => e.event_type === 'RUN_FINISHED')
+    expect(finishEvent).toBeDefined()
+    expect(JSON.parse(finishEvent!.content)).toMatchObject({ status: 'done' })
+    const noticeEvent = allEvents.find(
+      (e) =>
+        e.event_type === 'REASONING_MESSAGE_CONTENT' &&
+        e.content.includes('已核查，无需回复（中间阶段无异常）'),
+    )
+    expect(noticeEvent).toBeDefined()
+    expect(raceController.isSettled).toBe(true)
+  })
 })
 
 describe('/cot slash command, SQLite v12 migration, and turn-runner event forwarding', () => {
@@ -766,7 +835,11 @@ describe('/cot slash command, SQLite v12 migration, and turn-runner event forwar
 })
 
 describe('InboundPipeline native CoT end-to-end lifecycle & orphan recovery', () => {
-  function createPipelineHarness(cotEnabled: boolean) {
+  function createPipelineHarness(
+    cotEnabled: boolean,
+    options: { readonly finalReplyText?: string } = {},
+  ) {
+    const finalReplyText = options.finalReplyText ?? '全部测试已通过。'
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
     const eventListeners = new Map<string, Set<(...args: unknown[]) => void>>()
@@ -901,7 +974,7 @@ describe('InboundPipeline native CoT end-to-end lifecycle & orphan recovery', ()
                     step: 2,
                     message: {
                       role: 'assistant',
-                      content: [{ type: 'text', text: '全部测试已通过。' }],
+                      content: [{ type: 'text', text: finalReplyText }],
                     },
                   },
                 })
@@ -1043,6 +1116,135 @@ describe('InboundPipeline native CoT end-to-end lifecycle & orphan recovery', ()
       expect(h.cotMock.created).toHaveLength(0)
       expect(h.sentReplies).toHaveLength(1)
       expect(h.sentReplies[0]!.text).toBe('全部测试已通过。')
+    } finally {
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+
+  it('streams native CoT bubble for active listener turns even when allowSilentEmptyReply is enabled', async () => {
+    const h = createPipelineHarness(true)
+    try {
+      h.store.upsertGroup(
+        LarkGroupConfigSchema.parse({
+          key: `${h.bot.id}:oc_group_listener`,
+          botId: h.bot.id,
+          chatId: 'oc_group_listener',
+          chatName: '发布观察群',
+          enabled: true,
+          cotEnabled: 'inherit',
+          listener: {
+            enabled: true,
+            name: '变更观察',
+            prompt: '检查发布依赖与监控',
+            replyMode: 'reply',
+            sessionMode: 'thread',
+            allowSilentEmptyReply: true,
+            autoCloseAfterCompletion: false,
+            scope: 'all',
+            mentionFilter: 'all',
+            msgTypes: ['text', 'interactive'],
+            senderTypes: ['user', 'bot'],
+            debounceSeconds: 0,
+          },
+        }),
+      )
+
+      const msg: InboundLarkMessage = {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_e2e',
+        messageId: 'om_listener_reply_1',
+        chatId: 'oc_group_listener',
+        chatType: 'group',
+        msgType: 'interactive',
+        senderOpenId: 'ou_pipeline_bot',
+        senderType: 'bot',
+        text: '[Pipeline] 开始-线上发布',
+        rawContent: '{"title":"[Pipeline] 开始-线上发布"}',
+        mentions: [],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      }
+
+      await h.manager.handleInbound(h.bot.id, h.fakeTransport, msg)
+
+      expect(h.cotMock.created).toHaveLength(1)
+      expect(h.cotMock.created[0]).toMatchObject({
+        chatId: 'oc_group_listener',
+        originMessageId: 'om_listener_reply_1',
+      })
+      expect(h.cotMock.allEventTypes()).toContain('TOOL_CALL_START')
+      expect(h.cotMock.allEventTypes().slice(-2)).toEqual(['REASONING_END', 'RUN_FINISHED'])
+      expect(h.cotMock.completed).toHaveLength(0)
+      expect(h.sentReplies).toHaveLength(1)
+      expect(h.sentReplies[0]!.text).toBe('全部测试已通过。')
+    } finally {
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+
+  it('closes an already-opened listener CoT bubble cleanly as done with a silent notice when the turn ends with <no_reply/>', async () => {
+    const h = createPipelineHarness(true, { finalReplyText: '<no_reply/>' })
+    try {
+      h.store.upsertGroup(
+        LarkGroupConfigSchema.parse({
+          key: `${h.bot.id}:oc_group_listener_silent`,
+          botId: h.bot.id,
+          chatId: 'oc_group_listener_silent',
+          chatName: '发布观察群',
+          enabled: true,
+          cotEnabled: 'inherit',
+          listener: {
+            enabled: true,
+            name: '变更观察',
+            prompt: '检查发布依赖与监控',
+            replyMode: 'reply',
+            sessionMode: 'thread',
+            allowSilentEmptyReply: true,
+            autoCloseAfterCompletion: false,
+            scope: 'all',
+            mentionFilter: 'all',
+            msgTypes: ['text', 'interactive'],
+            senderTypes: ['user', 'bot'],
+            debounceSeconds: 0,
+          },
+        }),
+      )
+
+      const msg: InboundLarkMessage = {
+        botId: h.bot.id,
+        larkAppId: h.bot.larkAppId,
+        botOpenId: 'ou_bot_e2e',
+        messageId: 'om_listener_silent_1',
+        chatId: 'oc_group_listener_silent',
+        chatType: 'group',
+        msgType: 'interactive',
+        senderOpenId: 'ou_pipeline_bot',
+        senderType: 'bot',
+        text: '[Pipeline] 运行中-线上发布',
+        rawContent: '{"title":"[Pipeline] 运行中-线上发布"}',
+        mentions: [],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      }
+
+      await h.manager.handleInbound(h.bot.id, h.fakeTransport, msg)
+
+      expect(h.cotMock.created).toHaveLength(1)
+      expect(h.cotMock.completed).toHaveLength(0)
+      const allEvents = h.cotMock.appended.flatMap((b) => b.events)
+      const finishEvent = allEvents.find((e) => e.event_type === 'RUN_FINISHED')
+      expect(finishEvent).toBeDefined()
+      expect(JSON.parse(finishEvent!.content)).toMatchObject({ status: 'done' })
+      expect(
+        allEvents.some(
+          (e) => e.event_type === 'REASONING_MESSAGE_CONTENT' && e.content.includes('已核查，无需回复'),
+        ),
+      ).toBe(true)
+      expect(h.sentReplies).toHaveLength(0)
+      expect(h.store.listEvents(20).some((e) => e.kind === 'silent_skip')).toBe(true)
     } finally {
       await h.manager.stop()
       h.store.close()

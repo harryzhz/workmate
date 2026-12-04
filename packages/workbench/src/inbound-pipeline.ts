@@ -1150,6 +1150,7 @@ export class InboundPipeline {
               : {}),
             allowSilentEmptyReply: items.every((i) => i.decision.allowSilentEmptyReply),
             autoCloseAfterCompletion: items.every((i) => i.decision.autoCloseAfterCompletion),
+            cotEnabled: items.some((i) => i.decision.cotEnabled),
           }
         }
 

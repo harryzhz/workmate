@@ -1378,7 +1378,7 @@ function routeActiveThreadFollowup(
     ...(forksEphemeralToNewTopic ? { ephemeralHandoffRouteKey: groupCtx.threadRouteKey } : {}),
     sessionMode: 'thread',
     replyMode: activeThreadReplyMode,
-    cotEnabled: !allowSilentEmptyReply && !mentionsOtherPeers && defaults.cotEnabled,
+    cotEnabled: !mentionsOtherPeers && defaults.cotEnabled,
     allowSilentEmptyReply,
     autoCloseAfterCompletion: false,
     turnReminders: [],
@@ -1467,7 +1467,7 @@ function routePassiveListener(
         : {}),
       sessionMode: listener.sessionMode,
       replyMode: effectiveListenerReplyMode,
-      cotEnabled: !listener.allowSilentEmptyReply && defaults.cotEnabled,
+      cotEnabled: defaults.cotEnabled,
       allowSilentEmptyReply: listener.allowSilentEmptyReply,
       autoCloseAfterCompletion:
         listener.autoCloseAfterCompletion || listener.sessionMode === 'per_message',

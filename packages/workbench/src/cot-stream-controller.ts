@@ -30,6 +30,8 @@ export interface CotTransportLike {
   ): Promise<{ readonly alreadyTerminal: boolean }>
 }
 
+export type TurnCotFinishStatus = CotFinishStatus | 'silent'
+
 export type TurnCotInputEvent =
   | {
       readonly type: 'reasoning-delta'
@@ -136,7 +138,7 @@ export class TurnCotController {
   private disabled = false
   private settled = false
   private closedRemote = false
-  private finishRequested?: { readonly status: CotFinishStatus; readonly notice?: string }
+  private finishRequested?: { readonly status: TurnCotFinishStatus; readonly notice?: string }
   private finishPromise?: Promise<void>
   private pumpDonePromise?: Promise<void>
   private resolvePumpDone?: () => void
@@ -202,7 +204,7 @@ export class TurnCotController {
   }
 
   finish(
-    status: CotFinishStatus,
+    status: TurnCotFinishStatus,
     options: { readonly notice?: string; readonly timeoutMs?: number } = {},
   ): Promise<void> {
     if (this.finishPromise) return this.finishPromise
@@ -529,7 +531,7 @@ export class TurnCotController {
     }
   }
 
-  private async runFinishWork(status: CotFinishStatus, notice?: string): Promise<void> {
+  private async runFinishWork(status: TurnCotFinishStatus, notice?: string): Promise<void> {
     try {
       if (this.pumpDonePromise) {
         await this.pumpDonePromise
@@ -540,6 +542,7 @@ export class TurnCotController {
         return
       }
 
+      const remoteStatus: CotFinishStatus = status === 'silent' ? 'done' : status
       if (!this.disabled) {
         try {
           if (this.queuedEvents.length > 0) {
@@ -550,7 +553,7 @@ export class TurnCotController {
             threadId: this.opts.threadKey,
             runId: this.opts.runId,
             lastReasoningId: this.lastReasoningId ?? this.firstReasoningId,
-            status,
+            status: remoteStatus,
             ...(notice ? { interruptedNotice: notice } : {}),
           })
           const appendRes = await this.opts.transport.appendCotEvents(
@@ -558,7 +561,7 @@ export class TurnCotController {
             this.cotMessageId,
             finishEvents,
           )
-          if (status !== 'done' && !appendRes.alreadyTerminal) {
+          if (remoteStatus !== 'done' && !appendRes.alreadyTerminal) {
             await this.opts.transport.completeCotMessage(this.cotId, this.cotMessageId, 'error')
           }
           this.closedRemote = true
@@ -583,7 +586,7 @@ export class TurnCotController {
         await this.opts.transport.completeCotMessage(
           this.cotId,
           this.cotMessageId,
-          status === 'done' ? 'done' : 'error',
+          remoteStatus === 'done' ? 'done' : 'error',
         )
         this.closedRemote = true
         this.opts.log?.(
