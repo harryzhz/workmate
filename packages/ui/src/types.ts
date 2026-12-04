@@ -1824,6 +1824,7 @@ export interface ObservabilityPayload {
     triggers: ObservabilityTriggerBreakdown[]
     listeners?: ObservabilityListenerSummary
     heatmap: {
+      window?: ObservabilityWindow
       maxCount: number
       cells: ObservabilityHeatmapCell[]
     }
