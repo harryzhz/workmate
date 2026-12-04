@@ -457,6 +457,7 @@ export interface ObservabilityPayload {
     readonly triggers: readonly ObservabilityTriggerBreakdown[]
     readonly listeners: ObservabilityListenerSummary
     readonly heatmap: {
+      readonly window: ObservabilityWindow
       readonly maxCount: number
       readonly cells: readonly ObservabilityHeatmapCell[]
     }

@@ -258,6 +258,21 @@ export function resolveHeatmapLevel(count: number, maxCount: number): 0 | 1 | 2 
   return 1
 }
 
+export function resolveHeatmapWindow(
+  heatmapWindow: ObservabilityWindow | undefined,
+  selectedWindow: ObservabilityWindow,
+): ObservabilityWindow {
+  if (heatmapWindow) return heatmapWindow
+  return selectedWindow === '24h' ? '7d' : selectedWindow
+}
+
+export function formatHeatmapWindowLabel(window: ObservabilityWindow): string {
+  if (window === '30d') return '近 30 天'
+  if (window === '90d') return '近 90 天'
+  if (window === '24h') return '近 24 小时'
+  return '近 7 天'
+}
+
 export function buildSparklineGeometry(
   values: readonly number[],
   width: number,

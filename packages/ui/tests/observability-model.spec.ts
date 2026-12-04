@@ -7,6 +7,7 @@ import {
   formatAgentModelsSummary,
   formatBytes,
   formatDeltaBadge,
+  formatHeatmapWindowLabel,
   formatLatencyMs,
   formatSenderRankMeta,
   formatSubMs,
@@ -16,6 +17,7 @@ import {
   resolveDbQueryTone,
   resolveErrorCodeLabel,
   resolveHeatmapLevel,
+  resolveHeatmapWindow,
   resolveObservabilityAgentLabel,
   resolveObservabilityModelLabel,
   resolveTableLabel,
@@ -85,6 +87,16 @@ describe('observability-model pure helpers', () => {
     expect(resolveHeatmapLevel(3, 10)).toBe(2)
     expect(resolveHeatmapLevel(6, 10)).toBe(3)
     expect(resolveHeatmapLevel(9, 10)).toBe(4)
+
+    expect(resolveHeatmapWindow(undefined, '24h')).toBe('7d')
+    expect(resolveHeatmapWindow(undefined, '7d')).toBe('7d')
+    expect(resolveHeatmapWindow(undefined, '30d')).toBe('30d')
+    expect(resolveHeatmapWindow('90d', '90d')).toBe('90d')
+    expect(resolveHeatmapWindow('7d', '24h')).toBe('7d')
+    expect(formatHeatmapWindowLabel('24h')).toBe('近 24 小时')
+    expect(formatHeatmapWindowLabel('7d')).toBe('近 7 天')
+    expect(formatHeatmapWindowLabel('30d')).toBe('近 30 天')
+    expect(formatHeatmapWindowLabel('90d')).toBe('近 90 天')
 
     expect(computeNiceAxisMax(0)).toBe(1)
     expect(computeNiceAxisMax(14)).toBe(20)

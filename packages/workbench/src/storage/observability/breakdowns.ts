@@ -13,6 +13,7 @@ import type {
   ObservabilitySenderFilterOption,
   ObservabilitySenderRow,
   ObservabilityTriggerBreakdown,
+  ObservabilityWindow,
 } from '../../observability-types.js'
 import type { ConfigRepo } from '../config-repo.js'
 import {
@@ -685,40 +686,39 @@ export function buildErrorBreakdown(
     }))
 }
 
-export function buildHeatmap(rows: readonly RawUsageEventRow[]): {
+export interface HeatmapQuarterHourBucket {
+  readonly quarterHourKey: number
+  readonly count: number
+  readonly tokens: number
+}
+
+export interface ObservabilityHeatmapResult {
+  readonly window: ObservabilityWindow
   readonly maxCount: number
   readonly cells: readonly ObservabilityHeatmapCell[]
-} {
-  // Flat 7x24 array (168 slots) + 15-minute slot timezone memoization to avoid per-row `new Date(ts)`.
-  const counts = new Int32Array(168)
-  const tokens = new Float64Array(168)
-  const slotToCellIdx = new Map<number, number>()
-  let maxCount = 0
+}
 
-  for (const row of rows) {
-    if (row.record_kind === 'inbound' && row.outcome === 'ignored') continue
-    const ts = row.timestamp_ms
-    const quarterHourKey = Math.floor(ts / 900_000)
-    let cellIdx = slotToCellIdx.get(quarterHourKey)
-    if (cellIdx === undefined) {
-      const d = new Date(quarterHourKey * 900_000)
-      const dow = (d.getDay() + 6) % 7 // Mon=0 .. Sun=6
-      const hour = d.getHours()
-      cellIdx = dow * 24 + hour
-      slotToCellIdx.set(quarterHourKey, cellIdx)
-    }
-    if (
-      row.record_kind === 'inbound' ||
-      row.record_kind === 'turn' ||
-      row.record_kind === 'proactive'
-    ) {
-      const next = (counts[cellIdx] ?? 0) + 1
-      counts[cellIdx] = next
-      if (next > maxCount) maxCount = next
-    }
-    tokens[cellIdx] = (tokens[cellIdx] ?? 0) + (row.total_tokens || 0)
+function resolveHeatmapCellIndex(
+  quarterHourKey: number,
+  slotToCellIdx: Map<number, number>,
+): number {
+  let cellIdx = slotToCellIdx.get(quarterHourKey)
+  if (cellIdx === undefined) {
+    const d = new Date(quarterHourKey * 900_000)
+    const dow = (d.getDay() + 6) % 7 // Mon=0 .. Sun=6
+    const hour = d.getHours()
+    cellIdx = dow * 24 + hour
+    slotToCellIdx.set(quarterHourKey, cellIdx)
   }
+  return cellIdx
+}
 
+function materializeHeatmapResult(
+  window: ObservabilityWindow,
+  counts: Int32Array,
+  tokens: Float64Array,
+  maxCount: number,
+): ObservabilityHeatmapResult {
   const cells: ObservabilityHeatmapCell[] = []
   for (let dow = 0; dow < 7; dow += 1) {
     for (let hour = 0; hour < 24; hour += 1) {
@@ -731,7 +731,59 @@ export function buildHeatmap(rows: readonly RawUsageEventRow[]): {
       })
     }
   }
-  return { maxCount, cells }
+  return { window, maxCount, cells }
+}
+
+export function buildHeatmap(
+  rows: readonly RawUsageEventRow[],
+  window: ObservabilityWindow = '7d',
+): ObservabilityHeatmapResult {
+  // Flat 7x24 array (168 slots) + 15-minute slot timezone memoization to avoid per-row `new Date(ts)`.
+  const counts = new Int32Array(168)
+  const tokens = new Float64Array(168)
+  const slotToCellIdx = new Map<number, number>()
+  let maxCount = 0
+
+  for (const row of rows) {
+    if (row.record_kind === 'inbound' && row.outcome === 'ignored') continue
+    const cellIdx = resolveHeatmapCellIndex(Math.floor(row.timestamp_ms / 900_000), slotToCellIdx)
+    if (
+      row.record_kind === 'inbound' ||
+      row.record_kind === 'turn' ||
+      row.record_kind === 'proactive'
+    ) {
+      const next = (counts[cellIdx] ?? 0) + 1
+      counts[cellIdx] = next
+      if (next > maxCount) maxCount = next
+    }
+    tokens[cellIdx] = (tokens[cellIdx] ?? 0) + (row.total_tokens || 0)
+  }
+
+  return materializeHeatmapResult(window, counts, tokens, maxCount)
+}
+
+export function buildHeatmapFromBuckets(
+  buckets: readonly HeatmapQuarterHourBucket[],
+  window: ObservabilityWindow = '7d',
+): ObservabilityHeatmapResult {
+  const counts = new Int32Array(168)
+  const tokens = new Float64Array(168)
+  const slotToCellIdx = new Map<number, number>()
+  let maxCount = 0
+
+  for (const bucket of buckets) {
+    const cellIdx = resolveHeatmapCellIndex(bucket.quarterHourKey, slotToCellIdx)
+    if (bucket.count > 0) {
+      const next = (counts[cellIdx] ?? 0) + bucket.count
+      counts[cellIdx] = next
+      if (next > maxCount) maxCount = next
+    }
+    if (bucket.tokens > 0) {
+      tokens[cellIdx] = (tokens[cellIdx] ?? 0) + bucket.tokens
+    }
+  }
+
+  return materializeHeatmapResult(window, counts, tokens, maxCount)
 }
 
 export function buildBotStatsMap(rows: readonly RawUsageEventRow[]) {
