@@ -2609,4 +2609,179 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     store.close()
   })
+
+  it('floors 24h heatmap aggregation to 7d with exact SQLite pushdown parity across bot, chat, and sender filters', () => {
+    const baseDir = makeTempDir('lark-obs-heatmap-floor-')
+    const dataDir = join(baseDir, 'workmate')
+    mkdirSync(dataDir, { recursive: true })
+    const store = new LarkBridgeStore(dataDir)
+    const nowMs = Date.UTC(2026, 11, 4, 11, 20, 0) // 2026-12-04 19:20 CST
+    const dayMs = 24 * 3_600_000
+
+    store.upsertBot({
+      id: 'bot-hm',
+      name: 'Heatmap Bot',
+      larkAppId: 'cli_hm_001',
+      larkAppSecret: 'sec_hm_001',
+      defaultWorkingDir: '/tmp/hm',
+      agentPreset: 'codex',
+      model: 'gpt-6.1-sol',
+    })
+    store.upsertSenderProfile({
+      botId: 'bot-hm',
+      openId: 'ou_hm_alice',
+      unionId: 'on_hm_alice',
+      name: 'Alice',
+      senderType: 'user',
+    })
+
+    // Inside 24h window (today)
+    const tsToday = nowMs - 2 * 3_600_000
+    store.recordUsageEvent({
+      id: 'hm:today:in',
+      timestampMs: tsToday,
+      recordKind: 'inbound',
+      botId: 'bot-hm',
+      chatId: 'oc_hm_group',
+      chatType: 'group',
+      sessionId: 'sess-hm-1',
+      senderId: 'ou_hm_alice',
+      senderName: 'Alice',
+      senderType: 'user',
+      trigger: 'mention',
+      outcome: 'received',
+    })
+    store.recordUsageEvent({
+      id: 'hm:today:step',
+      timestampMs: tsToday + 1_000,
+      recordKind: 'llm_step',
+      botId: 'bot-hm',
+      chatId: 'oc_hm_group',
+      chatType: 'group',
+      sessionId: 'sess-hm-1',
+      senderId: 'ou_hm_alice',
+      senderName: 'Alice',
+      senderType: 'user',
+      trigger: 'mention',
+      outcome: 'completed',
+      totalTokens: 1_200,
+    })
+
+    // 3 days ago (outside 24h, inside 7d) - Alice group + Bob p2p + ignored inbound
+    const ts3d = nowMs - 3 * dayMs
+    store.recordUsageEvent({
+      id: 'hm:3d:alice:turn',
+      timestampMs: ts3d,
+      recordKind: 'turn',
+      botId: 'bot-hm',
+      chatId: 'oc_hm_group',
+      chatType: 'group',
+      sessionId: 'sess-hm-2',
+      senderId: 'ou_hm_alice',
+      senderName: 'Alice',
+      senderType: 'user',
+      trigger: 'mention',
+      outcome: 'replied',
+      totalTokens: 3_500,
+    })
+    store.recordUsageEvent({
+      id: 'hm:3d:ignored:in',
+      timestampMs: ts3d + 5_000,
+      recordKind: 'inbound',
+      botId: 'bot-hm',
+      chatId: 'oc_hm_group',
+      chatType: 'group',
+      sessionId: 'sess-hm-2',
+      senderId: 'ou_hm_alice',
+      senderName: 'Alice',
+      senderType: 'user',
+      trigger: 'listener',
+      outcome: 'ignored',
+      totalTokens: 9_999,
+    })
+    store.recordUsageEvent({
+      id: 'hm:3d:bob:p2p',
+      timestampMs: ts3d + 3_600_000,
+      recordKind: 'proactive',
+      botId: 'bot-hm',
+      chatId: 'oc_hm_p2p',
+      chatType: 'p2p',
+      sessionId: 'sess-hm-3',
+      senderId: 'ou_hm_bob',
+      senderName: 'Bob',
+      senderType: 'user',
+      trigger: 'reminder',
+      outcome: 'completed',
+      totalTokens: 800,
+    })
+
+    // 10 days ago (outside 7d, inside 30d)
+    const ts10d = nowMs - 10 * dayMs
+    store.recordUsageEvent({
+      id: 'hm:10d:turn',
+      timestampMs: ts10d,
+      recordKind: 'turn',
+      botId: 'bot-hm',
+      chatId: 'oc_hm_group',
+      chatType: 'group',
+      sessionId: 'sess-hm-4',
+      senderId: 'ou_hm_alice',
+      senderName: 'Alice',
+      senderType: 'user',
+      trigger: 'mention',
+      outcome: 'replied',
+      totalTokens: 6_000,
+    })
+
+    const agg24h = store.observabilityRepo.queryAggregate({ window: '24h', botId: 'bot-hm', nowMs })
+    const agg7d = store.observabilityRepo.queryAggregate({ window: '7d', botId: 'bot-hm', nowMs })
+    const agg30d = store.observabilityRepo.queryAggregate({ window: '30d', botId: 'bot-hm', nowMs })
+
+    // 24h KPIs remain strictly scoped to the last 24h while heatmap floors to 7d with exact parity
+    expect(agg24h.current.totalTokens).toBe(1_200)
+    expect(agg24h.current.inbound).toBe(1)
+    expect(agg24h.heatmap.window).toBe('7d')
+    expect(agg24h.heatmap).toEqual(agg7d.heatmap)
+    expect(agg24h.heatmap.cells.reduce((sum, c) => sum + c.count, 0)).toBe(3)
+    expect(agg24h.heatmap.cells.reduce((sum, c) => sum + c.tokens, 0)).toBe(5_500)
+
+    // 30d heatmap follows the wider 30d window and includes the 10-day-old turn
+    expect(agg30d.heatmap.window).toBe('30d')
+    expect(agg30d.heatmap.cells.reduce((sum, c) => sum + c.count, 0)).toBe(4)
+    expect(agg30d.heatmap.cells.reduce((sum, c) => sum + c.tokens, 0)).toBe(11_500)
+
+    // Chat (including __p2p__) and canonical senderId filters keep exact 24h vs 7d heatmap parity
+    const p2p24h = store.observabilityRepo.queryAggregate({
+      window: '24h',
+      botId: 'bot-hm',
+      chatId: '__p2p__',
+      nowMs,
+    })
+    const p2p7d = store.observabilityRepo.queryAggregate({
+      window: '7d',
+      botId: 'bot-hm',
+      chatId: '__p2p__',
+      nowMs,
+    })
+    expect(p2p24h.heatmap).toEqual(p2p7d.heatmap)
+    expect(p2p24h.heatmap.cells.reduce((sum, c) => sum + c.count, 0)).toBe(1)
+
+    const alice24h = store.observabilityRepo.queryAggregate({
+      window: '24h',
+      botId: 'bot-hm',
+      senderId: 'on_hm_alice',
+      nowMs,
+    })
+    const alice7d = store.observabilityRepo.queryAggregate({
+      window: '7d',
+      botId: 'bot-hm',
+      senderId: 'on_hm_alice',
+      nowMs,
+    })
+    expect(alice24h.heatmap).toEqual(alice7d.heatmap)
+    expect(alice24h.heatmap.cells.reduce((sum, c) => sum + c.count, 0)).toBe(2)
+    expect(alice24h.heatmap.cells.reduce((sum, c) => sum + c.tokens, 0)).toBe(4_700)
+
+    store.close()
+  })
 })

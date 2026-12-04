@@ -1,6 +1,9 @@
 import type { BridgeDatabase } from '../database.js'
+import type { HeatmapQuarterHourBucket } from './breakdowns.js'
 import type { SenderRowSeed } from './sender-identity.js'
 import { P2P_CHAT_FILTER_VALUE, type WindowTotals } from './window-totals.js'
+
+export interface HeatmapSenderQuarterHourBucket extends HeatmapQuarterHourBucket, SenderRowSeed {}
 
 /**
  * O(log N) upper-bound estimate of row count via SQLite B-tree `MIN(rowid)` / `MAX(rowid)` endpoints.
@@ -60,6 +63,84 @@ export function fetchDistinctSenderSeedsInRange(
        GROUP BY bot_id, sender_id, sender_name, sender_type`,
     )
     .all(...params) as unknown as SenderRowSeed[]
+}
+
+/**
+ * Pushes down 15-minute heatmap aggregation to SQLite for `[fromMs, toMs)`.
+ * Returns at most `7 * 24 * 4 = 672` buckets for a 7d floor window while preserving
+ * exact parity with `buildHeatmap` (including DST and non-whole-hour local timezones).
+ */
+export function fetchHeatmapQuarterHourBuckets(
+  db: BridgeDatabase,
+  fromMs: number,
+  toMs: number,
+  botId: string,
+  chatId: string,
+): HeatmapQuarterHourBucket[] {
+  if (fromMs >= toMs) return []
+  const { whereSql, params } = buildScopeClauses(fromMs, toMs, botId, chatId)
+  const rows = db
+    .prepare(
+      `SELECT
+         CAST(timestamp_ms / 900000 AS INTEGER) AS qh,
+         SUM(CASE WHEN record_kind IN ('inbound', 'turn', 'proactive') THEN 1 ELSE 0 END) AS cnt,
+         COALESCE(SUM(COALESCE(total_tokens, 0)), 0) AS tok
+       FROM telemetry_usage_events
+       WHERE ${whereSql}
+         AND NOT (record_kind = 'inbound' AND outcome = 'ignored')
+       GROUP BY qh`,
+    )
+    .all(...params) as Array<{ qh: number; cnt: number | null; tok: number | null }>
+  return rows.map((row) => ({
+    quarterHourKey: Number(row.qh) || 0,
+    count: Number(row.cnt) || 0,
+    tokens: Number(row.tok) || 0,
+  }))
+}
+
+export function fetchHeatmapSenderQuarterHourBuckets(
+  db: BridgeDatabase,
+  fromMs: number,
+  toMs: number,
+  botId: string,
+  chatId: string,
+): HeatmapSenderQuarterHourBucket[] {
+  if (fromMs >= toMs) return []
+  const { whereSql, params } = buildScopeClauses(fromMs, toMs, botId, chatId)
+  const rows = db
+    .prepare(
+      `SELECT
+         CAST(timestamp_ms / 900000 AS INTEGER) AS qh,
+         bot_id,
+         sender_id,
+         sender_name,
+         sender_type,
+         SUM(CASE WHEN record_kind IN ('inbound', 'turn', 'proactive') THEN 1 ELSE 0 END) AS cnt,
+         COALESCE(SUM(COALESCE(total_tokens, 0)), 0) AS tok
+       FROM telemetry_usage_events
+       WHERE ${whereSql}
+         AND NOT (record_kind = 'inbound' AND outcome = 'ignored')
+         AND (sender_id != '' OR sender_name != '')
+       GROUP BY qh, bot_id, sender_id, sender_name, sender_type`,
+    )
+    .all(...params) as Array<{
+    qh: number
+    bot_id: string
+    sender_id: string
+    sender_name: string
+    sender_type: string
+    cnt: number | null
+    tok: number | null
+  }>
+  return rows.map((row) => ({
+    quarterHourKey: Number(row.qh) || 0,
+    bot_id: row.bot_id ?? '',
+    sender_id: row.sender_id ?? '',
+    sender_name: row.sender_name ?? '',
+    sender_type: row.sender_type ?? '',
+    count: Number(row.cnt) || 0,
+    tokens: Number(row.tok) || 0,
+  }))
 }
 
 /**

@@ -4,7 +4,6 @@ import type {
   ObservabilityChatFilterOption,
   ObservabilityChatRow,
   ObservabilityErrorBreakdown,
-  ObservabilityHeatmapCell,
   ObservabilityLatencyBucket,
   ObservabilityListenerSummary,
   ObservabilityModelBreakdown,
@@ -28,22 +27,27 @@ import {
   buildChatRanking,
   buildErrorBreakdown,
   buildHeatmap,
+  buildHeatmapFromBuckets,
   buildListenerSummary,
   buildModelBreakdown,
   buildSenderFilterOptions,
   buildSenderRanking,
   buildTriggerBreakdown,
+  type ObservabilityHeatmapResult,
 } from './observability/breakdowns.js'
 import {
   createSenderIdentityResolver,
   isReadableSenderName,
   type ResolvedSenderIdentity,
+  type SenderIdentityResolver,
 } from './observability/sender-identity.js'
 import {
   accumulateDailyRollupsIntoTotals,
   accumulateUsageRangeSqlIntoTotals,
   estimateTableRowSpan,
   fetchDistinctSenderSeedsInRange,
+  fetchHeatmapQuarterHourBuckets,
+  fetchHeatmapSenderQuarterHourBuckets,
 } from './observability/sql-pushdown.js'
 import {
   accumulateRow,
@@ -175,7 +179,7 @@ export interface ObservabilityRepoAggregate {
   readonly triggers: readonly ObservabilityTriggerBreakdown[]
   readonly listeners: ObservabilityListenerSummary
   readonly errors: readonly ObservabilityErrorBreakdown[]
-  readonly heatmap: { readonly maxCount: number; readonly cells: readonly ObservabilityHeatmapCell[] }
+  readonly heatmap: ObservabilityHeatmapResult
   readonly botStats: ReadonlyMap<
     string,
     {
@@ -1192,7 +1196,15 @@ export class ObservabilityRepo {
     const triggers = buildTriggerBreakdown(currentRows)
     const listeners = buildListenerSummary(this.config, currentRows, { botId, chatId, senderId })
     const errors = buildErrorBreakdown(currentRows)
-    const heatmap = buildHeatmap(currentRows)
+    const heatmap = this.resolveHeatmap({
+      spec,
+      nowMs,
+      botId,
+      chatId,
+      senderId,
+      currentRows,
+      senderResolver,
+    })
     const botStats = buildBotStatsMap(currentRows)
     const chatRanking = buildChatRanking(this.config, currentRows)
     const senderRanking = buildSenderRanking(this.config, currentRows, senderResolver)
@@ -1244,6 +1256,44 @@ export class ObservabilityRepo {
       })
     }
     return result
+  }
+
+  private resolveHeatmap(params: {
+    readonly spec: WindowSpec
+    readonly nowMs: number
+    readonly botId: string
+    readonly chatId: string
+    readonly senderId: string
+    readonly currentRows: readonly RawUsageEventRow[]
+    readonly senderResolver: SenderIdentityResolver
+  }): ObservabilityHeatmapResult {
+    if (params.spec.window !== '24h') {
+      return buildHeatmap(params.currentRows, params.spec.window)
+    }
+    const heatmapSpec = resolveWindowSpec('7d')
+    const heatmapToMs = alignWindowEnd(params.nowMs, heatmapSpec)
+    const heatmapFromMs = heatmapToMs - heatmapSpec.spanMs
+    if (!params.senderId) {
+      const buckets = fetchHeatmapQuarterHourBuckets(
+        this.db,
+        heatmapFromMs,
+        heatmapToMs,
+        params.botId,
+        params.chatId,
+      )
+      return buildHeatmapFromBuckets(buckets, '7d')
+    }
+    const senderBuckets = fetchHeatmapSenderQuarterHourBuckets(
+      this.db,
+      heatmapFromMs,
+      heatmapToMs,
+      params.botId,
+      params.chatId,
+    )
+    const matched = senderBuckets.filter(
+      (bucket) => params.senderResolver.resolve(bucket)?.senderId === params.senderId,
+    )
+    return buildHeatmapFromBuckets(matched, '7d')
   }
 
   private fetchUsageEvents(

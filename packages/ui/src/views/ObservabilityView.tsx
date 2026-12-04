@@ -40,6 +40,7 @@ import {
   formatBytes,
   formatCompactNumber,
   formatDeltaBadge,
+  formatHeatmapWindowLabel,
   formatLatencyMs,
   formatSenderRankMeta,
   formatSubMs,
@@ -48,6 +49,7 @@ import {
   OBSERVABILITY_WINDOWS,
   P2P_CHAT_FILTER,
   resolveErrorCodeLabel,
+  resolveHeatmapWindow,
   resolveObservabilityAgentLabel,
   resolveObservabilityModelLabel,
   resolveTableLabel,
@@ -135,6 +137,7 @@ function InsightsPane({
   }, [tokens])
 
   const proactiveTotal = proactive.scheduleRuns + proactive.reminderRuns + proactive.dreamRuns
+  const heatmapWindow = resolveHeatmapWindow(product.heatmap.window, windowKey)
   const maxTriggerTokens = Math.max(0, ...product.triggers.map((t) => t.totalTokens))
   const maxTriggerCount = Math.max(1, ...product.triggers.map((t) => t.count))
   const visibleChatRanking = product.chatRanking.slice(0, 7)
@@ -914,7 +917,9 @@ function InsightsPane({
         <div className="fb-obs-panel-head">
           <div className="fb-obs-panel-title-wrap">
             <h2 className="fb-obs-panel-title">活跃节律与主动协作</h2>
-            <span className="fb-obs-panel-sub fb-mono">7×24H MATRIX</span>
+            <span className="fb-obs-panel-sub fb-mono">
+              7×24H MATRIX · {formatHeatmapWindowLabel(heatmapWindow)}
+            </span>
           </div>
         </div>
 
@@ -923,6 +928,8 @@ function InsightsPane({
             <ActivityHeatmap
               cells={product.heatmap.cells}
               maxCount={product.heatmap.maxCount}
+              heatmapWindow={heatmapWindow}
+              selectedWindow={windowKey}
             />
           </div>
           <div className="fb-obs-proactive-pane">

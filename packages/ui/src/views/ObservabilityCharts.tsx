@@ -5,6 +5,7 @@ import type {
   ObservabilityHeatmapCell,
   ObservabilityLatencyBucket,
   ObservabilitySeriesPoint,
+  ObservabilityWindow,
   ProcessVitalPoint,
 } from '../types.js'
 import {
@@ -13,6 +14,7 @@ import {
   computeNiceDurationAxisMax,
   formatBytes,
   formatCompactNumber,
+  formatHeatmapWindowLabel,
   formatLatencyMs,
   formatSubMs,
   formatTokens,
@@ -1412,15 +1414,23 @@ export function LatencyHistogram({
 export function ActivityHeatmap({
   cells,
   maxCount,
+  heatmapWindow,
+  selectedWindow,
 }: {
   readonly cells: readonly ObservabilityHeatmapCell[]
   readonly maxCount: number
+  readonly heatmapWindow?: ObservabilityWindow
+  readonly selectedWindow?: ObservabilityWindow
 }) {
   const [hovered, setHovered] = useState<ObservabilityHeatmapCell | null>(null)
   const byKey = new Map<string, ObservabilityHeatmapCell>()
   for (const c of cells) {
     byKey.set(`${c.dayOfWeek}:${c.hour}`, c)
   }
+  const idleHint =
+    selectedWindow === '24h' && heatmapWindow && heatmapWindow !== '24h'
+      ? `24h 视图默认展示${formatHeatmapWindowLabel(heatmapWindow)}节律 · 悬停单元格查看时段热度与 Token 强度`
+      : '7 × 24h 活跃节律矩阵 · 悬停单元格查看时段热度与 Token 强度'
 
   return (
     <div className="fb-obs-heat-wrap">
@@ -1435,7 +1445,7 @@ export function ActivityHeatmap({
             {hovered.tokens > 0 ? ` · ${formatTokens(hovered.tokens)} tok` : ''}
           </span>
         ) : (
-          <span>7 × 24h 活跃节律矩阵 · 悬停单元格查看时段热度与 Token 强度</span>
+          <span>{idleHint}</span>
         )}
       </div>
 
