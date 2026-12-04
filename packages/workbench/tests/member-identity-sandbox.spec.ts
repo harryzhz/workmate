@@ -93,6 +93,7 @@ function makeTestBot(overrides: Partial<LarkBotConfig> = {}): LarkBotConfig {
 
 function createHarness(options?: {
   readonly commandRunner?: SandboxCommandRunner
+  readonly baseEnv?: NodeJS.ProcessEnv
   readonly executingTurns?: Map<string, ExecutingTurnContext>
   readonly externalToCanonical?: Map<string, string>
   readonly autoComplete?: AuthAutoCompleterOptions
@@ -115,6 +116,7 @@ function createHarness(options?: {
     endpointFile,
     db,
     ...(options?.commandRunner ? { commandRunner: options.commandRunner } : {}),
+    ...(options?.baseEnv ? { baseEnv: options.baseEnv } : {}),
     ...(options?.autoComplete ? { autoComplete: options.autoComplete } : {}),
     ...(options?.linkedVerifyRetryDelayMs !== undefined
       ? { linkedVerifyRetryDelayMs: options.linkedVerifyRetryDelayMs }
@@ -1986,6 +1988,355 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       expect(batch.ok).toBe(true)
       expect(exchangeCalls).toBe(2)
       expect(service.repo.getGrant('on_sam_retry', 'code-cli')?.status).toBe('authorized')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('does not falsely authorize exit-0 pending auth complete payloads and keeps auto-completer polling until success', async () => {
+    let completePolls = 0
+    let exchangeCalls = 0
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      if (cmd === 'corp-cli' && args.includes('--begin')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              message: 'Login challenge created',
+              login_status: 'pending',
+              complete_token: 'tok-pending-1',
+              verification_uri_complete: 'https://auth.example.com/approve?c=1',
+            },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'corp-cli' && args.includes('--complete')) {
+        completePolls += 1
+        if (completePolls <= 2) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              status: 'success',
+              data: {
+                status: 'pending',
+                login_status: 'pending',
+                already_completed: false,
+              },
+            }),
+            stderr: '',
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              status: 'success',
+              login_status: 'success',
+              already_completed: false,
+              authStatus: {
+                authenticated: true,
+                identity: { username: 'alex.dev' },
+              },
+            },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'corp-cli' && args.includes('get-jwt')) {
+        exchangeCalls += 1
+        return { exitCode: 0, stdout: 'exchanged-jwt-after-real-approval\n', stderr: '' }
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+
+    const { db, service } = createHarness({
+      commandRunner: mockRunner,
+      autoComplete: { initialDelayMs: 5, pollIntervalMs: 5, maxDurationMs: 5_000 },
+    })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        isolateHome: false,
+        authBeginArgs: ['--json', 'auth', 'login', '--begin'],
+        authCompleteArgs: ['--json', 'auth', 'login', '--complete', '${TOKEN}'],
+        authStatusArgs: ['--json', 'auth', 'status'],
+      })
+      service.upsertTool({
+        name: 'code-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        exchangeSourceTool: 'corp-cli',
+        targetEnvKey: 'CODE_JWT',
+        exchangeArgs: ['get-jwt'],
+      })
+
+      service.ensureMember({ unionId: 'on_alex_pending', displayName: 'Alex Pending' })
+      const began = await service.beginAuth({
+        unionIdOrSlug: 'on_alex_pending',
+        toolName: 'corp-cli',
+      })
+      expect(began.status).toBe('pending')
+
+      // Manual complete while still pending must NOT mark authorized
+      const firstManual = await service.completeAuth({
+        unionIdOrSlug: 'on_alex_pending',
+        toolName: 'corp-cli',
+      })
+      expect(firstManual.authorized).toBe(false)
+      expect(firstManual.status).toBe('pending')
+      expect(service.repo.getGrant('on_alex_pending', 'corp-cli')?.status).toBe('pending')
+      expect(exchangeCalls).toBe(0)
+
+      // Background auto-completer polls through remaining pending response and finishes on poll #3
+      const notifications: string[] = []
+      service.watchPendingAuth({
+        unionId: 'on_alex_pending',
+        toolNames: ['corp-cli'],
+        notify: async (text) => {
+          notifications.push(text)
+        },
+      })
+
+      await vi.waitFor(
+        () => {
+          expect(notifications).toHaveLength(1)
+        },
+        { timeout: 3_000 },
+      )
+      expect(completePolls).toBe(3)
+      expect(exchangeCalls).toBe(1)
+      const corpGrant = service.repo.getGrant('on_alex_pending', 'corp-cli')
+      expect(corpGrant?.status).toBe('authorized')
+      expect(corpGrant?.authMeta?.accountLabel).toBe('alex.dev')
+      expect(service.repo.getGrant('on_alex_pending', 'code-cli')?.status).toBe('authorized')
+      expect(notifications[0]).toContain('已自动生效')
+      expect(notifications[0]).toContain('alex.dev')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('stops auto-completer immediately on exit-0 terminal auth failure (expired/denied) and recognizes already_authenticated on begin', async () => {
+    let completePolls = 0
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      if (cmd === 'corp-cli' && args.includes('--begin')) {
+        if (completePolls === 0) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              status: 'success',
+              data: {
+                login_status: 'pending',
+                complete_token: 'tok-exp-1',
+                verification_uri_complete: 'https://auth.example.com/exp',
+              },
+            }),
+            stderr: '',
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              status: 'ready',
+              login_status: 'success',
+              already_authenticated: true,
+              identity: { username: 'sam.ready' },
+            },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'corp-cli' && args.includes('--complete')) {
+        completePolls += 1
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              status: 'expired',
+              login_status: 'expired',
+              already_completed: false,
+            },
+          }),
+          stderr: '',
+        }
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+
+    const { db, service } = createHarness({
+      commandRunner: mockRunner,
+      autoComplete: { initialDelayMs: 5, pollIntervalMs: 5, maxDurationMs: 5_000 },
+    })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        isolateHome: false,
+        authBeginArgs: ['--json', 'auth', 'login', '--begin'],
+        authCompleteArgs: ['--json', 'auth', 'login', '--complete', '${TOKEN}'],
+      })
+
+      service.ensureMember({ unionId: 'on_sam_exp', displayName: 'Sam Exp' })
+      await service.beginAuth({ unionIdOrSlug: 'on_sam_exp', toolName: 'corp-cli' })
+
+      const notifications: string[] = []
+      service.watchPendingAuth({
+        unionId: 'on_sam_exp',
+        toolNames: ['corp-cli'],
+        notify: async (text) => {
+          notifications.push(text)
+        },
+      })
+
+      await vi.waitFor(
+        () => {
+          expect(notifications).toHaveLength(1)
+        },
+        { timeout: 3_000 },
+      )
+      expect(completePolls).toBe(1)
+      expect(notifications[0]).toContain('授权未完成')
+      expect(service.repo.getGrant('on_sam_exp', 'corp-cli')?.status).not.toBe('authorized')
+
+      // Subsequent beginAuth returning already_authenticated=true resolves as authorized immediately
+      const reBegin = await service.beginAuth({ unionIdOrSlug: 'on_sam_exp', toolName: 'corp-cli' })
+      expect(reBegin.status).toBe('authorized')
+      expect(service.repo.getGrant('on_sam_exp', 'corp-cli')?.status).toBe('authorized')
+      expect(service.repo.getGrant('on_sam_exp', 'corp-cli')?.authMeta?.accountLabel).toBe('sam.ready')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('applies zero-credential Git/SSH isolation to helper subprocesses and cascades source reset/expiry to token-exchange tools', async () => {
+    const capturedEnvs: NodeJS.ProcessEnv[] = []
+    let sourceValid = true
+    const mockRunner: SandboxCommandRunner = async (cmd, args, opts) => {
+      capturedEnvs.push({ ...opts.env })
+      if (cmd === 'corp-cli' && args.includes('status')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              authenticated: sourceValid,
+              ...(sourceValid ? { username: 'lin.dev' } : {}),
+              provider_auth: { site: 'cn', status: sourceValid ? 'ready' : 'need_login' },
+            },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'corp-cli' && args.includes('get-repo-jwt')) {
+        return { exitCode: 0, stdout: 'member-scoped-repo-jwt\n', stderr: '' }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
+    const { db, service, executingTurns } = createHarness({
+      commandRunner: mockRunner,
+      baseEnv: {
+        ...process.env,
+        SSH_AUTH_SOCK: '/tmp/host-operator-ssh-agent.sock',
+        GIT_AUTHOR_NAME: 'Host Operator',
+        GIT_AUTHOR_EMAIL: 'host@example.com',
+      },
+    })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        isolateHome: false,
+        authStatusArgs: ['--json', 'auth', 'status'],
+      })
+      service.upsertTool({
+        name: 'repo-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        exchangeSourceTool: 'corp-cli',
+        targetEnvKey: 'REPO_JWT',
+        exchangeArgs: ['auth', 'get-repo-jwt'],
+        isolateHome: true,
+      })
+
+      service.ensureMember({ unionId: 'on_lin_iso', slug: 'u-liniso', displayName: 'Lin Iso' })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_lin_iso', toolName: 'corp-cli' })
+
+      executingTurns.set('sess-lin-iso', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_lin_iso',
+        senderUnionId: 'on_lin_iso',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_lin_iso'],
+        batchSenderUnionIds: ['on_lin_iso'],
+        routeKey: 'r-lin-iso',
+        messageId: 'om_lin_iso',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+
+      const verified = await service.verifyAuth({ unionIdOrSlug: 'on_lin_iso', toolName: 'repo-cli' })
+      expect(verified.authorized).toBe(true)
+      expect(capturedEnvs).toHaveLength(1)
+      const helperEnv = capturedEnvs[0]!
+      expect(helperEnv.CORP_PROFILE).toBe('u-liniso')
+      expect(helperEnv.SSH_AUTH_SOCK).toBeUndefined()
+      expect(helperEnv.GIT_AUTHOR_NAME).toBeUndefined()
+      expect(helperEnv.GIT_AUTHOR_EMAIL).toBeUndefined()
+      expect(helperEnv.GIT_CONFIG_NOSYSTEM).toBe('1')
+      expect(helperEnv.GIT_TERMINAL_PROMPT).toBe('0')
+      expect(helperEnv.GIT_CONFIG_GLOBAL).toBe(process.platform === 'win32' ? 'NUL' : '/dev/null')
+      expect(helperEnv.GIT_SSH_COMMAND).toContain('IdentitiesOnly=yes')
+      expect(helperEnv.GIT_SSH_COMMAND).toContain('IdentityAgent=none')
+      expect(helperEnv.GIT_SSH_COMMAND).toContain('BatchMode=yes')
+
+      // If source tool fails verification (becomes expired), downstream token-exchange tool is denied fail-closed
+      sourceValid = false
+      const failedSource = await service.verifyAuth({
+        unionIdOrSlug: 'on_lin_iso',
+        toolName: 'corp-cli',
+      })
+      expect(failedSource.authorized).toBe(false)
+      expect(service.repo.getGrant('on_lin_iso', 'corp-cli')?.status).toBe('expired')
+
+      const deniedDownstream = await service.resolveForExecution({
+        toolName: 'repo-cli',
+        sessionId: 'sess-lin-iso',
+      })
+      expect(deniedDownstream.allowed).toBe(false)
+      expect(deniedDownstream.code).toBe('auth_required')
+      expect(deniedDownstream.authHint).toBe('/auth corp-cli')
+
+      // Re-authorize both and verify resetting source tool also clears downstream token-exchange grant
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_lin_iso', toolName: 'corp-cli' })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_lin_iso', toolName: 'repo-cli' })
+      const resetRes = service.resetMember('on_lin_iso', 'corp-cli')
+      expect(resetRes.clearedGrants).toBe(2)
+      expect(service.repo.getGrant('on_lin_iso', 'corp-cli')).toBeUndefined()
+      expect(service.repo.getGrant('on_lin_iso', 'repo-cli')).toBeUndefined()
     } finally {
       service.dispose()
       db.close()

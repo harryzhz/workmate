@@ -285,15 +285,17 @@ export function isSafeLocalReadOnlyGitArgs(args: readonly string[] | undefined):
   return false
 }
 
+export interface ZeroCredentialGitEnvDefaults {
+  readonly envSet: Readonly<Record<string, string>>
+  readonly envUnset: readonly string[]
+}
+
 /**
- * Builds a strict zero-credential Git environment that blocks macOS system
- * keychain (`GIT_CONFIG_NOSYSTEM=1`), host `~/.gitconfig`, and host SSH keys.
+ * Shared zero-credential Git/SSH environment defaults that block macOS system
+ * keychain (`GIT_CONFIG_NOSYSTEM=1`), host `~/.gitconfig`, host `~/.ssh` keys,
+ * and `ssh-agent` (`SSH_AUTH_SOCK`).
  */
-export function buildZeroCredentialGitEnv(tool: IdentityToolConfig): {
-  readonly envSet: Record<string, string>
-  readonly envUnset: string[]
-  readonly prependArgs: string[]
-} {
+export function buildZeroCredentialGitEnvDefaults(): ZeroCredentialGitEnvDefaults {
   const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null'
   return {
     envSet: {
@@ -303,13 +305,28 @@ export function buildZeroCredentialGitEnv(tool: IdentityToolConfig): {
       GIT_SSH_COMMAND: `ssh -i ${nullDev} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes`,
     },
     envUnset: [
-      ...(tool.stripEnvKeys ?? []),
       'SSH_AUTH_SOCK',
       'GIT_AUTHOR_NAME',
       'GIT_AUTHOR_EMAIL',
       'GIT_COMMITTER_NAME',
       'GIT_COMMITTER_EMAIL',
     ],
+  }
+}
+
+/**
+ * Builds a strict zero-credential Git environment that blocks macOS system
+ * keychain (`GIT_CONFIG_NOSYSTEM=1`), host `~/.gitconfig`, and host SSH keys.
+ */
+export function buildZeroCredentialGitEnv(tool: IdentityToolConfig): {
+  readonly envSet: Record<string, string>
+  readonly envUnset: string[]
+  readonly prependArgs: string[]
+} {
+  const defaults = buildZeroCredentialGitEnvDefaults()
+  return {
+    envSet: { ...defaults.envSet },
+    envUnset: [...(tool.stripEnvKeys ?? []), ...defaults.envUnset],
     prependArgs: [...(tool.prependArgs ?? [])],
   }
 }

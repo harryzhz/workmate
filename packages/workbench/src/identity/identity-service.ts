@@ -369,13 +369,20 @@ export class MemberIdentityService {
     const cleanTool = toolName?.trim() || undefined
     this.autoCompleter.cancelMember(member.unionId)
     if (cleanTool) {
-      const tool = this.getConfig().tools.find((t) => t.name === cleanTool)
+      const config = this.getConfig()
+      const tool = config.tools.find((t) => t.name === cleanTool)
       const subpaths = tool ? resolveToolResetSubpaths(tool) : undefined
       if (subpaths) {
         resetMemberSandboxFiles(this.host.dataDir, member.slug, subpaths)
       }
       this.adapters.invalidateMemberTokens(member.unionId, cleanTool)
-      const clearedGrants = this.repo.deleteGrants(member.unionId, cleanTool)
+      let clearedGrants = this.repo.deleteGrants(member.unionId, cleanTool)
+      for (const dep of config.tools) {
+        if (dep.mode === 'token-exchange' && dep.exchangeSourceTool === cleanTool) {
+          this.adapters.invalidateMemberTokens(member.unionId, dep.name)
+          clearedGrants += this.repo.deleteGrants(member.unionId, dep.name)
+        }
+      }
       this.repo.recordAudit({
         unionId: member.unionId,
         memberSlug: member.slug,
@@ -796,6 +803,9 @@ export class MemberIdentityService {
       paths,
       ...(input.signal ? { signal: input.signal } : {}),
     })
+    if (!result.authorized) {
+      this.adapters.invalidateMemberTokens(member.unionId)
+    }
     this.repo.upsertGrant({
       unionId: member.unionId,
       toolName: tool.name,
@@ -1204,15 +1214,19 @@ export class MemberIdentityService {
     return sync
   }
 
-  private isMemberToolGrantSatisfied(unionId: string, tool: IdentityToolConfig): boolean {
+  private isMemberToolGrantSatisfied(
+    unionId: string,
+    tool: IdentityToolConfig,
+    config: IdentitySandboxConfig = this.getConfig(),
+  ): boolean {
     if (!isToolAuthRequired(tool)) return true
-    const grant = this.repo.getGrant(unionId, tool.name)
-    if (grant?.status === 'authorized') return true
     if (tool.mode === 'token-exchange' && tool.exchangeSourceTool) {
-      const sourceGrant = this.repo.getGrant(unionId, tool.exchangeSourceTool)
-      if (sourceGrant?.status === 'authorized') return true
+      const sourceTool = config.tools.find((t) => t.name === tool.exchangeSourceTool)
+      if (!sourceTool || isToolAuthRequired(sourceTool)) {
+        return this.repo.getGrant(unionId, tool.exchangeSourceTool)?.status === 'authorized'
+      }
     }
-    return false
+    return this.repo.getGrant(unionId, tool.name)?.status === 'authorized'
   }
 
   private async pickBotAdminCandidate(
@@ -1534,14 +1548,9 @@ export class MemberIdentityService {
     }
 
     const grant = this.repo.getGrant(member.unionId, tool.name)
-    const sourceGrant =
-      tool.mode === 'token-exchange' && tool.exchangeSourceTool
-        ? this.repo.getGrant(member.unionId, tool.exchangeSourceTool)
-        : undefined
-    const grantSatisfied =
-      grant?.status === 'authorized' || sourceGrant?.status === 'authorized'
+    const grantSatisfied = this.isMemberToolGrantSatisfied(member.unionId, tool, config)
 
-    if (isToolAuthRequired(tool) && !grantSatisfied) {
+    if (!grantSatisfied) {
       const authTarget =
         tool.mode === 'token-exchange' && tool.exchangeSourceTool
           ? tool.exchangeSourceTool

@@ -112,20 +112,31 @@ export function parseAuthChallengeOutput(stdout: string, stderr = ''): ParsedAut
           ? Date.now() + expiresInSec * 1000
           : undefined
     const statusStr = readStringField(nested, ['status', 'state'])?.toLowerCase()
+    const loginStatusStr = readStringField(nested, ['login_status', 'loginStatus'])?.toLowerCase()
+    const authStatusObj =
+      readNestedObject(nested, 'authStatus') ?? readNestedObject(nested, 'auth_status')
+    const hasPendingStatus =
+      (loginStatusStr !== undefined && PENDING_AUTH_STATUS_VALUES.has(loginStatusStr)) ||
+      (statusStr !== undefined && PENDING_AUTH_STATUS_VALUES.has(statusStr))
+    const hasChallengePayload = Boolean(verificationUrl || deviceCode || completeToken)
     const alreadyAuthorized =
-      nested.authenticated === true ||
-      nested.authorized === true ||
-      statusStr === 'authenticated' ||
-      statusStr === 'authorized' ||
-      statusStr === 'completed'
-    const accountLabel = readStringField(nested, [
-      'user',
-      'username',
-      'name',
-      'email',
-      'account',
-      'identity',
-    ])
+      !hasPendingStatus &&
+      !hasChallengePayload &&
+      (nested.authenticated === true ||
+        nested.authorized === true ||
+        nested.already_authenticated === true ||
+        nested.alreadyAuthenticated === true ||
+        nested.already_completed === true ||
+        nested.alreadyCompleted === true ||
+        authStatusObj?.authenticated === true ||
+        (statusStr !== undefined &&
+          statusStr !== 'ok' &&
+          statusStr !== 'success' &&
+          AUTHORIZED_AUTH_STATUS_VALUES.has(statusStr)) ||
+        (loginStatusStr !== undefined && AUTHORIZED_AUTH_STATUS_VALUES.has(loginStatusStr)))
+    const accountLabel =
+      parseAccountLabelFromStatus(stdout) ??
+      readStringField(nested, ['user', 'username', 'name', 'email', 'account', 'identity'])
     return {
       ...(verificationUrl ? { verificationUrl } : {}),
       ...(userCode ? { userCode } : {}),
@@ -177,17 +188,60 @@ function defaultStatusArgs(tool: IdentityToolConfig): readonly string[] | undefi
 
 const GENERIC_IDENTITY_ROLES = new Set(['user', 'bot', 'auto', 'tenant', 'app'])
 
+const PENDING_AUTH_STATUS_VALUES = new Set([
+  'pending',
+  'waiting',
+  'in_progress',
+  'authorization_pending',
+  'slow_down',
+  'need_login',
+  'need_init',
+  'next_stage_required',
+])
+
+const TERMINAL_FAILURE_AUTH_STATUS_VALUES = new Set([
+  'denied',
+  'access_denied',
+  'expired',
+  'expired_token',
+  'invalid_ticket',
+  'invalid_grant',
+  'cancelled',
+  'canceled',
+  'revoked',
+])
+
 const UNAUTHENTICATED_STATUS_VALUES = new Set([
+  ...PENDING_AUTH_STATUS_VALUES,
+  ...TERMINAL_FAILURE_AUTH_STATUS_VALUES,
   'missing',
   'unauthenticated',
   'unauthorized',
-  'expired',
   'invalid',
-  'revoked',
-  'none',
   'unavailable',
   'logged_out',
   'not_logged_in',
+  'none',
+  'timeout',
+  'timed_out',
+  'server_error',
+  'runtime_error',
+  'failed',
+  'error',
+])
+
+const AUTHORIZED_AUTH_STATUS_VALUES = new Set([
+  'ok',
+  'success',
+  'succeeded',
+  'ready',
+  'authenticated',
+  'authorized',
+  'completed',
+  'already_authenticated',
+  'already_authorized',
+  'already_completed',
+  'not_required',
 ])
 
 function readNestedObject(
@@ -230,6 +284,20 @@ function parseAccountLabelFromStatus(stdout: string): string | undefined {
       const label = readStringField(providerIdentity, ['username', 'name', 'email'])
       if (label) return label
     }
+    const authStatusObj =
+      readNestedObject(nested, 'authStatus') ?? readNestedObject(nested, 'auth_status')
+    const authStatusIdentity = authStatusObj
+      ? readNestedObject(authStatusObj, 'identity')
+      : undefined
+    if (authStatusIdentity) {
+      const label = readStringField(authStatusIdentity, ['username', 'name', 'email'])
+      if (label) return label
+    }
+    const identityObj = readNestedObject(nested, 'identity')
+    if (identityObj) {
+      const label = readStringField(identityObj, ['username', 'name', 'email'])
+      if (label) return label
+    }
     const direct = readStringField(nested, [
       'userName',
       'user_name',
@@ -255,8 +323,11 @@ function parseAccountLabelFromStatus(stdout: string): string | undefined {
 
 interface ParsedCompleteOutput {
   readonly completed: boolean
+  readonly pending: boolean
+  readonly terminalFailure: boolean
   readonly explicitlyFailed: boolean
   readonly needsVerifyFallback: boolean
+  readonly statusDetail?: string
   readonly grantedCount: number
   readonly ungrantedCount: number
   readonly accountLabel?: string
@@ -268,14 +339,31 @@ function parseCompleteAuthOutput(stdout: string, stderr: string): ParsedComplete
   if (!json) {
     return {
       completed: false,
+      pending: false,
+      terminalFailure: false,
       explicitlyFailed: false,
       needsVerifyFallback: false,
       grantedCount: 0,
       ungrantedCount: 0,
     }
   }
+  const topStatus = readStringField(json, ['status', 'state'])?.toLowerCase()
+  const topLevelFailed =
+    json.ok === false || json.success === false || topStatus === 'error' || topStatus === 'failed'
   const nested = readNestedObject(json, 'data') ?? json
   const event = readStringField(nested, ['event', 'type'])?.toLowerCase()
+  const loginStatus = readStringField(nested, ['login_status', 'loginStatus'])?.toLowerCase()
+  const nestedStatus = readStringField(nested, ['status', 'state'])?.toLowerCase()
+  const authStatusObj =
+    readNestedObject(nested, 'authStatus') ?? readNestedObject(nested, 'auth_status')
+  const providerAuth = readNestedObject(nested, 'provider_auth')
+  const providerStatus = providerAuth
+    ? readStringField(providerAuth, ['status', 'state'])?.toLowerCase()
+    : undefined
+  const statuses = [loginStatus, nestedStatus, providerStatus].filter(
+    (s): s is string => s !== undefined,
+  )
+
   const grantedCount = readStringArrayLength(nested, ['granted', 'already_granted', 'alreadyGranted'])
   const ungrantedCount = readStringArrayLength(nested, [
     'missing',
@@ -288,22 +376,44 @@ function parseCompleteAuthOutput(stdout: string, stderr: string): ParsedComplete
     'failedScopes',
   ])
   const accountLabel = parseAccountLabelFromStatus(stdout) ?? parseAccountLabelFromStatus(combined)
+  const pending = statuses.some((s) => PENDING_AUTH_STATUS_VALUES.has(s))
+  const terminalFailure =
+    !pending && statuses.some((s) => TERMINAL_FAILURE_AUTH_STATUS_VALUES.has(s))
+  const unauthenticatedStatus =
+    statuses.some((s) => UNAUTHENTICATED_STATUS_VALUES.has(s)) ||
+    (loginStatus !== undefined && !AUTHORIZED_AUTH_STATUS_VALUES.has(loginStatus))
   const explicitlyFailed =
+    topLevelFailed ||
     nested.authenticated === false ||
     nested.authorized === false ||
     nested.ok === false ||
-    nested.success === false
+    nested.success === false ||
+    authStatusObj?.authenticated === false ||
+    pending ||
+    unauthenticatedStatus
   const isEventComplete = event === 'authorization_complete' || event === 'authorized'
   const completed =
     !explicitlyFailed &&
     (nested.authenticated === true ||
       nested.authorized === true ||
+      nested.already_authenticated === true ||
+      nested.alreadyAuthenticated === true ||
+      nested.already_completed === true ||
+      nested.alreadyCompleted === true ||
+      authStatusObj?.authenticated === true ||
+      (loginStatus !== undefined && AUTHORIZED_AUTH_STATUS_VALUES.has(loginStatus)) ||
+      (nestedStatus !== undefined && AUTHORIZED_AUTH_STATUS_VALUES.has(nestedStatus)) ||
       (isEventComplete && grantedCount > 0))
   const needsVerifyFallback = !completed && !explicitlyFailed && isEventComplete
+  const statusDetail =
+    readStringField(nested, ['message', 'hint']) ?? loginStatus ?? nestedStatus ?? providerStatus
   return {
     completed,
+    pending,
+    terminalFailure,
     explicitlyFailed,
     needsVerifyFallback,
+    ...(statusDetail ? { statusDetail } : {}),
     grantedCount,
     ungrantedCount,
     ...(accountLabel ? { accountLabel } : {}),
@@ -332,6 +442,10 @@ function evaluateStatusCommandOutput(
     const nested = readNestedObject(json, 'data') ?? json
     const identities = readNestedObject(nested, 'identities')
     const userIdentity = identities ? readNestedObject(identities, 'user') : undefined
+    const providerAuth = readNestedObject(nested, 'provider_auth')
+    const providerStatus = providerAuth
+      ? readStringField(providerAuth, ['status', 'state'])?.toLowerCase()
+      : undefined
     const tokenStatus = readStringField(nested, ['tokenStatus', 'token_status'])?.toLowerCase()
     const statusStr = readStringField(nested, ['status', 'state'])?.toLowerCase()
     const userStatus = userIdentity
@@ -346,6 +460,9 @@ function evaluateStatusCommandOutput(
       nested.logged_in === false ||
       (tokenStatus !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(tokenStatus)) ||
       (statusStr !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(statusStr)) ||
+      (nested.authenticated !== true &&
+        providerStatus !== undefined &&
+        UNAUTHENTICATED_STATUS_VALUES.has(providerStatus)) ||
       (userIdentity !== undefined &&
         (userIdentity.available === false ||
           (userStatus !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(userStatus))))
@@ -353,6 +470,7 @@ function evaluateStatusCommandOutput(
     if (unauthorized) {
       const reason =
         readStringField(nested, ['message', 'hint', 'tokenStatus', 'status']) ??
+        (providerAuth ? readStringField(providerAuth, ['message', 'hint', 'status']) : undefined) ??
         (userIdentity ? readStringField(userIdentity, ['message', 'hint', 'status']) : undefined) ??
         'not authenticated'
       return {
@@ -557,7 +675,12 @@ export class IdentityAuthFlow {
     }
 
     if (!isAuthorized) {
-      const msg = `完成 "${tool.name}" 授权失败（exit ${execRes.exitCode}）：${combined.slice(0, 240)}`
+      const status = parsedComplete.terminalFailure ? 'expired' : 'pending'
+      const msg = parsedComplete.pending
+        ? `工具 "${tool.name}" 仍在等待浏览器确认授权，请先完成批准后重试。`
+        : parsedComplete.terminalFailure
+          ? `工具 "${tool.name}" 授权链接已失效或被拒绝（${parsedComplete.statusDetail ?? 'expired'}），请重新发起 /auth ${tool.name}。`
+          : `完成 "${tool.name}" 授权失败（exit ${execRes.exitCode}）：${combined.slice(0, 240)}`
       return {
         result: {
           ok: false,
@@ -565,7 +688,7 @@ export class IdentityAuthFlow {
           unionId: member.unionId,
           memberSlug: member.slug,
           toolName: tool.name,
-          status: 'pending',
+          status,
           message: msg,
         },
         authMeta: {
