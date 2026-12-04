@@ -10,7 +10,10 @@ import {
   describeLarkApiError,
   explainLarkErrorCode,
 } from '@workmate/channel-lark'
+import * as lark from '@larksuiteoapi/node-sdk'
+import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BotConnectionPool } from '../src/bot-connection-pool.js'
 import {
   assessWalBloat,
   buildBridgeDiagnostics,
@@ -454,5 +457,118 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
     expect(recommended.ok).toBe(true)
     expect(recommended.runtime.engineRecommended).toBe(true)
     expect(recommended.warnings).toHaveLength(0)
+  })
+
+  it('records audit events and toggles bot_disconnected diagnostic alerts across WS reconnect and terminal errors', async () => {
+    const dir = makeTempDir('dsh-lark-ws-reconnect-')
+    const store = new LarkBridgeStore(dir)
+    const bot = store.upsertBot({
+      id: 'bot-ws-reconnect',
+      name: 'ReconnectBot',
+      enabled: true,
+      larkAppId: 'cli_demo_reconnect',
+      larkAppSecret: 'mock_secret',
+      defaultWorkingDir: dir,
+    })
+
+    const pool = new BotConnectionPool({
+      ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as unknown as Context,
+      store,
+      runtimes: {} as unknown as ConstructorParameters<typeof BotConnectionPool>[0]['runtimes'],
+      workspaces: {
+        syncBot: vi.fn(async () => {}),
+        reconcileBindings: vi.fn(async () => {}),
+      } as unknown as ConstructorParameters<typeof BotConnectionPool>[0]['workspaces'],
+      platform: {
+        getConsoleOrigin: () => 'https://open.larkoffice.com',
+        inspectOpenPlatformSession: async () => ({ authenticated: false as const }),
+      } as unknown as ConstructorParameters<typeof BotConnectionPool>[0]['platform'],
+      directoryEnricher: {} as unknown as ConstructorParameters<
+        typeof BotConnectionPool
+      >[0]['directoryEnricher'],
+      isDisposed: () => false,
+      onInboundMessage: async () => {},
+      onCardAction: async () => undefined,
+      onBotReady: vi.fn(),
+    })
+
+    let capturedWs: lark.WSClient | undefined
+    const wsStartSpy = vi
+      .spyOn(lark.WSClient.prototype, 'start')
+      .mockImplementation(async function (this: lark.WSClient) {
+        capturedWs = this
+      })
+    const wsCloseSpy = vi.spyOn(lark.WSClient.prototype, 'close').mockImplementation(() => {})
+    const fetchProfileSpy = vi
+      .spyOn(LarkBotTransport.prototype, 'fetchBotProfile')
+      .mockResolvedValue({ openId: 'ou_bot_reconnect', name: bot.name })
+    const listChatsSpy = vi
+      .spyOn(LarkBotTransport.prototype, 'listJoinedChats')
+      .mockResolvedValue([])
+
+    try {
+      await pool.startAllEnabled()
+      expect(capturedWs).toBeDefined()
+
+      const hooks = capturedWs as unknown as {
+        onReconnecting?: () => void
+        onReconnected?: () => void
+        onError?: (err: Error) => void
+      }
+
+      // Initially connected: no bot_disconnected alert.
+      expect(pool.listBotStatuses()[0]?.connected).toBe(true)
+      expect(
+        buildDiagnosticAlerts({
+          integrity: { ok: true, messages: ['ok'], foreignKeyErrors: 0 },
+          splitBrainAlerts: [],
+          botStatuses: pool.listBotStatuses(),
+        }).some((a) => a.code === 'bot_disconnected'),
+      ).toBe(false)
+
+      // Enter reconnect loop -> connected flips false, bot_disconnected alert fires, audit recorded.
+      hooks.onReconnecting?.()
+      const reconnectingStatus = pool.listBotStatuses()[0]
+      expect(reconnectingStatus?.connected).toBe(false)
+      expect(reconnectingStatus?.lastError).toContain('自动重连')
+      expect(
+        buildDiagnosticAlerts({
+          integrity: { ok: true, messages: ['ok'], foreignKeyErrors: 0 },
+          splitBrainAlerts: [],
+          botStatuses: pool.listBotStatuses(),
+        }).some((a) => a.code === 'bot_disconnected' && a.botId === bot.id),
+      ).toBe(true)
+
+      // Reconnect succeeds -> connected flips back true, alert clears, audit recorded.
+      hooks.onReconnected?.()
+      const recoveredStatus = pool.listBotStatuses()[0]
+      expect(recoveredStatus?.connected).toBe(true)
+      expect(recoveredStatus?.lastError).toBeUndefined()
+      expect(
+        buildDiagnosticAlerts({
+          integrity: { ok: true, messages: ['ok'], foreignKeyErrors: 0 },
+          splitBrainAlerts: [],
+          botStatuses: pool.listBotStatuses(),
+        }).some((a) => a.code === 'bot_disconnected'),
+      ).toBe(false)
+
+      // Terminal error -> disconnected with error audit event and alert detail.
+      hooks.onError?.(new Error('credential invalid'))
+      const failedStatus = pool.listBotStatuses()[0]
+      expect(failedStatus?.connected).toBe(false)
+      expect(failedStatus?.lastError).toBe('credential invalid')
+
+      const events = store.listEvents(20).filter((e) => e.botId === bot.id)
+      expect(events.some((e) => e.kind === 'lifecycle' && e.summary.includes('长连接中断，正在自动重连'))).toBe(true)
+      expect(events.some((e) => e.kind === 'lifecycle' && e.summary.includes('长连接已自动恢复'))).toBe(true)
+      expect(events.some((e) => e.kind === 'error' && e.summary.includes('长连接异常终止') && e.summary.includes('credential invalid'))).toBe(true)
+    } finally {
+      await pool.stopAll()
+      wsStartSpy.mockRestore()
+      wsCloseSpy.mockRestore()
+      fetchProfileSpy.mockRestore()
+      listChatsSpy.mockRestore()
+      store.close()
+    }
   })
 })
