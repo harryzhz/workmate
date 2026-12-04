@@ -96,6 +96,7 @@ function createHarness(options?: {
   readonly executingTurns?: Map<string, ExecutingTurnContext>
   readonly externalToCanonical?: Map<string, string>
   readonly autoComplete?: AuthAutoCompleterOptions
+  readonly linkedVerifyRetryDelayMs?: number
   readonly resolveLarkAppCredentials?: (botId?: string) => {
     readonly appId: string
     readonly appSecret: string
@@ -115,6 +116,9 @@ function createHarness(options?: {
     db,
     ...(options?.commandRunner ? { commandRunner: options.commandRunner } : {}),
     ...(options?.autoComplete ? { autoComplete: options.autoComplete } : {}),
+    ...(options?.linkedVerifyRetryDelayMs !== undefined
+      ? { linkedVerifyRetryDelayMs: options.linkedVerifyRetryDelayMs }
+      : {}),
     ...(options?.resolveLarkAppCredentials
       ? { resolveLarkAppCredentials: options.resolveLarkAppCredentials }
       : {}),
@@ -1847,6 +1851,141 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       const afterRemoveIdent = await spawnAsync('git', ['-C', ossRepo, 'var', 'GIT_AUTHOR_IDENT'], afterRemoveEnv)
       expect(afterRemoveIdent.status).toBe(0)
       expect(afterRemoveIdent.stdout).toContain('Alice Corp <alice-work@example.com>')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('self-heals stale expired token-exchange grants once runtime exchange succeeds', async () => {
+    let exchangeAttempts = 0
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      if (cmd === 'corp-cli' && args.includes('get-jwt')) {
+        exchangeAttempts += 1
+        if (exchangeAttempts === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'Not authenticated' }
+        }
+        return { exitCode: 0, stdout: 'jwt_self_healed_token\n', stderr: '' }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ authenticated: true }), stderr: '' }
+    }
+
+    const { db, service, executingTurns } = createHarness({ commandRunner: mockRunner })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+      })
+      service.upsertTool({
+        name: 'code-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        exchangeSourceTool: 'corp-cli',
+        targetEnvKey: 'CODE_JWT',
+        exchangeArgs: ['get-jwt'],
+      })
+      service.ensureMember({ unionId: 'on_sam', displayName: 'Sam' })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_sam', toolName: 'corp-cli' })
+
+      // 1. First verify fails transiently and records `expired`
+      const initialVerify = await service.verifyAuth({
+        unionIdOrSlug: 'on_sam',
+        toolName: 'code-cli',
+      })
+      expect(initialVerify.authorized).toBe(false)
+      expect(initialVerify.status).toBe('expired')
+      expect(service.repo.getGrant('on_sam', 'code-cli')?.status).toBe('expired')
+
+      // 2. Subsequent runtime resolve succeeds via authorized source tool and auto-heals grant back to `authorized`
+      executingTurns.set('sess-self-heal', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        trigger: 'mention',
+        senderOpenId: 'ou_sam',
+        senderUnionId: 'on_sam',
+        senderType: 'user',
+        routeKey: 'r-self-heal',
+        messageId: 'm-self-heal',
+        replyMode: 'new-topic',
+        replyInThread: true,
+      })
+
+      const resolved = await service.resolveForExecution({
+        toolName: 'code-cli',
+        sessionId: 'sess-self-heal',
+      })
+      expect(resolved.allowed).toBe(true)
+      expect(resolved.envSet?.CODE_JWT).toBe('jwt_self_healed_token')
+
+      const healedGrant = service.repo.getGrant('on_sam', 'code-cli')
+      expect(healedGrant?.status).toBe('authorized')
+      expect(healedGrant?.authMeta?.lastMessage).toContain('自动恢复授权状态')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('retries linked token-exchange verification once after short backoff when source auth just completed', async () => {
+    let exchangeCalls = 0
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      if (cmd === 'corp-cli' && args.includes('--complete')) {
+        return { exitCode: 0, stdout: JSON.stringify({ authenticated: true, user: 'sam.dev' }), stderr: '' }
+      }
+      if (cmd === 'corp-cli' && args.includes('get-jwt')) {
+        exchangeCalls += 1
+        if (exchangeCalls === 1) {
+          return { exitCode: 1, stdout: '', stderr: 'Not authenticated' }
+        }
+        return { exitCode: 0, stdout: 'jwt_after_retry\n', stderr: '' }
+      }
+      if (cmd === 'corp-cli' && args.includes('--begin')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            verification_url: 'https://example.com/auth',
+            complete_token: 'tok_retry_1',
+          }),
+          stderr: '',
+        }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
+    const { db, service } = createHarness({
+      commandRunner: mockRunner,
+      linkedVerifyRetryDelayMs: 5,
+    })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        authBeginArgs: ['--json', 'auth', 'login', '--begin'],
+        authCompleteArgs: ['--json', 'auth', 'login', '--complete', '${TOKEN}'],
+      })
+      service.upsertTool({
+        name: 'code-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        exchangeSourceTool: 'corp-cli',
+        targetEnvKey: 'CODE_JWT',
+        exchangeArgs: ['get-jwt'],
+      })
+      service.ensureMember({ unionId: 'on_sam_retry', displayName: 'Sam Retry' })
+      await service.beginAuth({ unionIdOrSlug: 'on_sam_retry', toolName: 'corp-cli' })
+
+      const batch = await service.completeAuthAll({ unionIdOrSlug: 'on_sam_retry' })
+      expect(batch.ok).toBe(true)
+      expect(exchangeCalls).toBe(2)
+      expect(service.repo.getGrant('on_sam_retry', 'code-cli')?.status).toBe('authorized')
     } finally {
       service.dispose()
       db.close()

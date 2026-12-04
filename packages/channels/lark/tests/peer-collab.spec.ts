@@ -393,9 +393,9 @@ describe('peer-collab protocol helpers', () => {
     expect(firstTurn).toContain('- RemoteQA（跨机飞书，支持 handoff）：负责跨机回归测试')
     expect(firstTurn).toContain('--context-file <路径>')
     expect(firstTurn).toContain('workmate peer ask')
-    expect(firstTurn).toContain('单次快速口径确认/轻量查核')
-    expect(firstTurn).toContain('10 分钟')
-    expect(firstTurn).toContain('多步复核')
+    expect(firstTurn).toContain('单点口径确认/轻量只读查核')
+    expect(firstTurn).toContain('120s')
+    expect(firstTurn).toContain('多步线上复核/独立验收')
     expect(firstTurn).toContain('workmate peer handoff')
 
     // Member role cites coordinator and omits handoff instruction on finalRound

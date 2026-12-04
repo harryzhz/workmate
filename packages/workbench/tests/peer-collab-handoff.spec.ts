@@ -1274,12 +1274,12 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
     }
   })
 
-  it('configures CLI peer ask HTTP timeout buffer (+30s up to 600s) and documents handoff guidance', async () => {
-    expect(DEFAULT_PEER_ASK_TIMEOUT_SEC).toBe(600)
+  it('configures CLI peer ask HTTP timeout buffer (+30s, default 120s up to 600s) and documents handoff guidance', async () => {
+    expect(DEFAULT_PEER_ASK_TIMEOUT_SEC).toBe(120)
     expect(MAX_PEER_ASK_TIMEOUT_SEC).toBe(600)
     expect(PEER_ASK_HTTP_TIMEOUT_BUFFER_MS).toBe(30_000)
 
-    // 1. CLI help and usage error include 10-minute default and multi-step handoff guidance
+    // 1. CLI help and usage error include 120s default and multi-step handoff guidance
     await expect(
       handlePeerCommand({
         endpoint: { apiBaseUrl: 'http://127.0.0.1:1', token: 'tok' },
@@ -1290,7 +1290,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         printJson: vi.fn(),
         readPipedStdin: async () => '',
       }),
-    ).rejects.toThrow(/10 分钟[\s\S]*多步复核[\s\S]*workmate peer handoff/)
+    ).rejects.toThrow(/120s[\s\S]*多步复核[\s\S]*workmate peer handoff/)
 
     await expect(
       handlePeerCommand({
@@ -1302,9 +1302,9 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         printJson: vi.fn(),
         readPipedStdin: async () => '',
       }),
-    ).rejects.toThrow(/默认600，上限600[\s\S]*workmate peer handoff/)
+    ).rejects.toThrow(/默认120，上限600[\s\S]*workmate peer handoff/)
 
-    // 2. Default ask passes 630s HTTP client timeout (600s + 30s buffer)
+    // 2. Default ask passes 150s HTTP client timeout (120s + 30s buffer)
     const capturedOptions: Array<{ body: Record<string, unknown>; options: Record<string, unknown> }> = []
     const mockApiRequest = vi.fn(async (_ep, _method, _path, body, _headers, options) => {
       capturedOptions.push({
@@ -1346,7 +1346,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
     })
 
     expect(capturedOptions[0]?.body.timeoutMs).toBeUndefined()
-    expect(capturedOptions[0]?.options).toEqual({ retryOnReload: false, timeoutMs: 630_000 })
+    expect(capturedOptions[0]?.options).toEqual({ retryOnReload: false, timeoutMs: 150_000 })
     expect(capturedOptions[1]?.body.timeoutMs).toBe(600_000)
     expect(capturedOptions[1]?.options).toEqual({ retryOnReload: false, timeoutMs: 630_000 })
     expect(capturedOptions[2]?.body.timeoutMs).toBe(900_000)

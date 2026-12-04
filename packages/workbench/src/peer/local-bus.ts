@@ -42,7 +42,7 @@ import type {
   PeerHandoffDispatchInput,
 } from './types.js'
 
-export const DEFAULT_PEER_ASK_TIMEOUT_MS = 600_000
+export const DEFAULT_PEER_ASK_TIMEOUT_MS = 120_000
 export const MIN_PEER_ASK_TIMEOUT_MS = 5_000
 export const MAX_PEER_ASK_TIMEOUT_MS = 600_000
 export const MAX_PEER_ASK_DEPTH = 2
@@ -665,6 +665,7 @@ export class LocalPeerBus {
       question,
       ...(contextText ? { context: contextText } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
+      timeoutSec: Math.round(timeoutMs / 1000),
     })
 
     const syntheticMsg: InboundLarkMessage = {

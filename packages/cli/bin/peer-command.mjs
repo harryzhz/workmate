@@ -1,13 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 
-export const DEFAULT_PEER_ASK_TIMEOUT_SEC = 600
+export const DEFAULT_PEER_ASK_TIMEOUT_SEC = 120
 export const MIN_PEER_ASK_TIMEOUT_SEC = 5
 export const MAX_PEER_ASK_TIMEOUT_SEC = 600
 export const PEER_ASK_HTTP_TIMEOUT_BUFFER_MS = 30_000
 
 const PEER_ASK_USAGE_NOTE =
-  '说明：peer ask 适用于单次快速口径确认/轻量查核（同步等待，默认最长 10 分钟）；多步复核、长耗时排查或需对方修改代码/独立验收的任务请直接使用 workmate peer handoff 异步交棒。'
+  '说明：peer ask 仅适用于 1–2 分钟内可返回的单点口径确认/轻量只读查核（同步等待，默认 120s，上限 600s）；多步复核、长耗时排查或需对方修改代码/独立验收的任务必须直接使用 workmate peer handoff 异步交棒，勿先 peer ask 超时再交棒。'
 
 function toArray(value) {
   if (value === undefined || value === null) return []
@@ -80,7 +80,7 @@ export async function handlePeerCommand({
         '  workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer handoff --to <伙伴名|botId|openId> --summary "<结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--context-file <[标签::]路径>] [--file <路径>] [--immediate]',
-        '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认600，上限600>]',
+        '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认120，上限600>]',
         '  workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '',
         PEER_ASK_USAGE_NOTE,
@@ -166,7 +166,7 @@ export async function handlePeerCommand({
     if (!to) {
       throw new Error(
         [
-          '用法：workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<上下文>"] [--doc <URL>] [--pr <URL>] [--timeout <秒，默认600，上限600>]',
+          '用法：workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<上下文>"] [--doc <URL>] [--pr <URL>] [--timeout <秒，默认120，上限600>]',
           PEER_ASK_USAGE_NOTE,
         ].join('\n'),
       )

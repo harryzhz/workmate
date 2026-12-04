@@ -349,11 +349,21 @@ export function composePeerAskPrompt(input: {
   readonly question: string
   readonly context?: string
   readonly artifacts?: readonly PeerArtifactRef[]
+  readonly timeoutSec?: number
 }): string {
+  const timeoutSec =
+    input.timeoutSec !== undefined && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
+      ? Math.round(input.timeoutSec)
+      : undefined
+  const timeoutAttr = timeoutSec ? ` timeout_sec="${timeoutSec}"` : ''
+  const budgetLine = timeoutSec
+    ? `本次同步等待超时预算为 ${timeoutSec} 秒：仅适合单点口径确认或轻量只读查核；若问题涉及多步线上独立验收、修改代码或明显无法在预算内完成，请立即简短回复范围评估并建议发起伙伴改用 \`workmate peer handoff\` 异步交棒，切勿长跑至超时被强杀。`
+    : '本次为轻量同步快问：若涉及多步独立验收、修改代码或长耗时排查，请立即简短说明并建议发起伙伴改用 `workmate peer handoff` 异步交棒，切勿长跑至超时。'
   const lines = [
-    `<peer_ask from="${input.fromBotName.replace(/"/g, '&quot;')}"${input.chatName ? ` chat="${input.chatName.replace(/"/g, '&quot;')}"` : ''}>`,
+    `<peer_ask from="${input.fromBotName.replace(/"/g, '&quot;')}"${input.chatName ? ` chat="${input.chatName.replace(/"/g, '&quot;')}"` : ''}${timeoutAttr}>`,
     `同机协作伙伴「${input.fromBotName}」${input.fromRoleSummary ? `（${input.fromRoleSummary}）` : ''}在后台向你发起同步静默咨询。`,
     '请直接给出准确、精炼的结论或所需数据（你的最终回复会直接返回给发起伙伴，不会公开发到群聊，切勿主动调用 `workmate send` 刷屏群聊）。',
+    budgetLine,
     '若执行过程中涉及高危操作需人类确认，可直接调用 `workmate approval request` 或 `workmate ask`，审批卡会自动回到原业务群话题由人类发起人确认。',
     '</peer_ask>',
     '',
@@ -444,12 +454,12 @@ export function composeCollabPeersReminder(
     }
     if (hasLocalAsk) {
       actions.push(
-        '调用 `workmate peer ask --to "<同机伙伴>" --question "<问题>"` 后台静默咨询（仅适用于单次快速口径确认/轻量查核，同步等待默认最长 10 分钟）',
+        '调用 `workmate peer ask --to "<同机伙伴>" --question "<问题>"` 后台静默快问（仅适用于 1–2 分钟内的单点口径确认/轻量只读查核，默认超时 120s，显式 `--timeout` 上限 600s）',
       )
     }
     const routingHint =
       hasHandoff && hasLocalAsk
-        ? '多步复核、长耗时排查或需对方修改代码/独立验收的任务请直接使用 `workmate peer handoff` 异步交棒，不要用 `peer ask` 同步久等；'
+        ? '凡预计超过 2 分钟、涉及多步线上复核/独立验收、改代码或长耗时排查的任务，必须直接使用 `workmate peer handoff` 异步交棒，严禁先用 `peer ask` 同步久等超时再补交棒；'
         : ''
     lines.push(
       `协作指引：涉及伙伴职责范围的执行、审查或复核时，按需${actions.join('，或')}；${routingHint}禁止在正文手写多个 @ 触发并发。`,
@@ -479,7 +489,7 @@ export function composeCollabPeersFollowupNote(input: CollabPeerRosterSnapshot):
   if (actionable.some((p) => p.mode === 'local' && p.allowAsk)) cmds.push('ask')
   const actionNote =
     cmds.includes('handoff') && cmds.includes('ask')
-      ? '请用 `workmate peer handoff / ask` 协同（快速口径确认用 `ask`，多步复核/改代码/长排查直接用 `handoff`，勿独自包办或在正文手写多个 @）'
+      ? '请用 `workmate peer handoff / ask` 协同（仅 1–2 分钟内单点快问用 `ask`，多步复核/独立验收/改代码/长排查直接用 `handoff`，严禁先 `ask` 超时再交棒，也勿独自包办或在正文手写多个 @）'
       : `请用 \`workmate peer ${cmds.join(' / ')}\` 协同（勿独自包办或在正文手写多个 @）`
   return `协作伙伴：${roster}；涉及伙伴职责落地或独立复核时，${actionNote}。`
 }
