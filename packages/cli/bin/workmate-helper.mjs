@@ -1271,18 +1271,21 @@ async function handleScheduleCommand(
       throw new Error('用法：workmate schedule create --title <标题> (--prompt <文本> | --prompt-file <路径>) ...')
     }
     const timing = buildScheduleTiming(flags)
+    const runAs = typeof flags['run-as'] === 'string' ? flags['run-as'].trim() : ''
     if (useConsoleAdmin) {
       const botId = flags.bot ? String(flags.bot).trim() : ''
       const chatId = flags.chat ? String(flags.chat).trim() : ''
+      const hasTargets = Boolean(botId && chatId)
       const binding =
-        botId && chatId
+        hasTargets || runAs
           ? {
-              enabled: true,
-              targets: [{ botId, chatId }],
+              enabled: hasTargets,
+              targets: hasTargets ? [{ botId, chatId }] : [],
               deliveryMode: String(flags.mode || 'chat'),
               notifyOn: String(flags.notify || 'non_empty'),
               ...(flags.intermediate ? { sendIntermediateMessages: true } : {}),
               ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
+              ...(runAs ? { runAsUnionId: runAs } : {}),
             }
           : undefined
       const data = await apiRequest(
@@ -1316,6 +1319,7 @@ async function handleScheduleCommand(
       ...(flags.mode ? { deliveryMode: String(flags.mode) } : {}),
       ...(flags.notify ? { notifyOn: String(flags.notify) } : {}),
       ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
+      ...(runAs ? { runAsUnionId: runAs } : {}),
     })
     printJson(data)
     return
@@ -1387,8 +1391,11 @@ async function handleScheduleCommand(
     const scheduleId = positionals[2]
     const botId = String(flags.bot || '').trim()
     const chatId = String(flags.chat || '').trim()
+    const runAs = typeof flags['run-as'] === 'string' ? flags['run-as'].trim() : undefined
     if (!scheduleId || !botId || !chatId) {
-      throw new Error('用法：workmate schedule bind <scheduleId> --bot <botId> --chat <chatId>')
+      throw new Error(
+        '用法：workmate schedule bind <scheduleId> --bot <botId> --chat <chatId> [--run-as <unionId|slug|auto>]',
+      )
     }
     const data = await apiRequest(
       endpoint,
@@ -1401,6 +1408,7 @@ async function handleScheduleCommand(
         notifyOn: String(flags.notify || 'non_empty'),
         ...(flags.intermediate ? { sendIntermediateMessages: true } : {}),
         ...(flags['skip-non-workdays'] ? { skipNonWorkdays: true } : {}),
+        ...(runAs !== undefined ? { runAsUnionId: runAs } : {}),
       },
       optionalOperatorHeaders(),
     )

@@ -43,6 +43,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           notifyOn?: unknown
           sendIntermediateMessages?: unknown
           skipNonWorkdays?: unknown
+          runAsUnionId?: unknown
         }
       }
       const title = typeof body.title === 'string' ? body.title.trim() : ''
@@ -57,6 +58,12 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
             .map((item) => normalizeScheduleTarget(item))
             .filter((item): item is LarkScheduleTarget => Boolean(item))
         : []
+      const rawRunAs =
+        typeof rawBinding?.runAsUnionId === 'string' ? rawBinding.runAsUnionId.trim() : ''
+      const normalizedRunAs =
+        rawRunAs && rawRunAs.toLowerCase() !== 'auto' && rawRunAs.toLowerCase() !== 'none'
+          ? manager.identity?.findMember(rawRunAs)?.unionId ?? rawRunAs
+          : undefined
       const bindingEnabled = rawBinding?.enabled === true
       const created = await manager.schedules.createAndBind({
         title,
@@ -83,6 +90,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         ...(typeof rawBinding?.skipNonWorkdays === 'boolean'
           ? { skipNonWorkdays: rawBinding.skipNonWorkdays }
           : {}),
+        ...(normalizedRunAs ? { runAsUnionId: normalizedRunAs } : {}),
       })
       return ok({ ok: true, ...created }, 201)
     },
@@ -130,7 +138,34 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           nextTargets: rawTargets,
         })
       }
-      const saved = manager.store.upsertScheduleBinding({ ...body, scheduleId: params.scheduleId! })
+      const nextPayload: Record<string, unknown> = { ...body, scheduleId: params.scheduleId! }
+      if (auth.isCliAuthenticated && !isPrivilegedCli) {
+        if (
+          Object.prototype.hasOwnProperty.call(body, 'runAsUnionId') &&
+          typeof body.runAsUnionId === 'string' &&
+          body.runAsUnionId.trim()
+        ) {
+          return ok(
+            {
+              ok: false,
+              code: 'run_as_override_forbidden',
+              error: '普通会话中禁止修改定时任务的执行身份（--run-as）；请由管理员或在控制台修改',
+            },
+            403,
+          )
+        }
+        delete nextPayload.createdByUnionId
+        delete nextPayload.createdByName
+        delete nextPayload.runAsUnionId
+      } else if (Object.prototype.hasOwnProperty.call(body, 'runAsUnionId')) {
+        const rawRunAs = typeof body.runAsUnionId === 'string' ? body.runAsUnionId.trim() : ''
+        if (!rawRunAs || rawRunAs.toLowerCase() === 'auto' || rawRunAs.toLowerCase() === 'none') {
+          nextPayload.runAsUnionId = ''
+        } else {
+          nextPayload.runAsUnionId = manager.identity?.findMember(rawRunAs)?.unionId ?? rawRunAs
+        }
+      }
+      const saved = manager.store.upsertScheduleBinding(nextPayload)
       void manager.schedules.refreshScheduleContextCache()
       return ok({ ok: true, binding: saved })
     },
@@ -276,7 +311,14 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
       const rawBody = bodyRecord(request.body) as unknown as CreateReminderInput & {
         sessionId?: string
       }
-      const { sessionId: rawSessionId, creationMode: rawCreationMode, ...restBody } = rawBody
+      const {
+        sessionId: rawSessionId,
+        creationMode: rawCreationMode,
+        createdByUnionId: rawCreatedByUnionId,
+        createdByOpenId: rawCreatedByOpenId,
+        createdByName: rawCreatedByName,
+        ...restBody
+      } = rawBody
       const effectiveRawSessionId =
         (typeof rawSessionId === 'string' && rawSessionId.trim()) ||
         request.sessionId?.trim() ||
@@ -346,11 +388,24 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           }
         }
       }
-      // CLI callers must never override the bot's configured creationMode (e.g. bypassing `confirm`).
+      // CLI callers must never override the bot's configured creationMode or forge creator identity.
+      const allowExplicitCreator = auth.isHostOperator || auth.isOwnerWebSession
+      const normalizedCreatorUnion =
+        allowExplicitCreator && typeof rawCreatedByUnionId === 'string' && rawCreatedByUnionId.trim()
+          ? manager.identity?.findMember(rawCreatedByUnionId.trim())?.unionId ??
+            rawCreatedByUnionId.trim()
+          : undefined
       const body: CreateReminderInput = {
         ...restBody,
         ...(!auth.isCliAuthenticated && rawCreationMode !== undefined
           ? { creationMode: rawCreationMode }
+          : {}),
+        ...(normalizedCreatorUnion ? { createdByUnionId: normalizedCreatorUnion } : {}),
+        ...(allowExplicitCreator && typeof rawCreatedByOpenId === 'string' && rawCreatedByOpenId.trim()
+          ? { createdByOpenId: rawCreatedByOpenId.trim() }
+          : {}),
+        ...(allowExplicitCreator && typeof rawCreatedByName === 'string' && rawCreatedByName.trim()
+          ? { createdByName: rawCreatedByName.trim() }
           : {}),
         ...(identity.canonicalSessionId ? { sessionId: identity.canonicalSessionId } : {}),
       }

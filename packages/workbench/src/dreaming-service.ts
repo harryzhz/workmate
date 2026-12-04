@@ -815,6 +815,7 @@ async function collectReposRemoteDiffs(
 export class DreamingService {
   private timer: ReturnType<typeof setInterval> | null = null
   private readonly runningBots = new Set<string>()
+  private readonly activeDreamingSessions = new Map<string, string>()
   private disposed = false
   private dispatchPaused = false
 
@@ -822,6 +823,22 @@ export class DreamingService {
 
   getActiveCount(): number {
     return this.runningBots.size
+  }
+
+  getDreamingIdentityContext(sessionId: string):
+    | { readonly kind: 'dreaming'; readonly botId: string }
+    | undefined {
+    const sid = sessionId.trim()
+    if (!sid) return undefined
+    const activeBotId = this.activeDreamingSessions.get(sid)
+    if (activeBotId) {
+      return { kind: 'dreaming', botId: activeBotId }
+    }
+    const managed = this.host.store.getManagedSession?.(sid)
+    if (managed?.trigger === 'dreaming' && managed.botId) {
+      return { kind: 'dreaming', botId: managed.botId }
+    }
+    return undefined
   }
 
   pauseDispatch(): void {
@@ -843,6 +860,7 @@ export class DreamingService {
 
   stop(): void {
     this.disposed = true
+    this.activeDreamingSessions.clear()
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = null
@@ -1048,6 +1066,8 @@ export class DreamingService {
       }
 
       const runControlledTurn = async (agent: Agent, promptText: string): Promise<string> => {
+        const sid = String(agent.session.id)
+        this.activeDreamingSessions.set(sid, bot.id)
         let lease: ConcurrencyLease | undefined
         try {
           if (this.host.runtimeLimiter) {
@@ -1063,6 +1083,7 @@ export class DreamingService {
           }
           return await this.host.runTurn(agent, [{ type: 'text', text: promptText }])
         } finally {
+          this.activeDreamingSessions.delete(sid)
           lease?.release()
         }
       }

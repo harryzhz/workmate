@@ -155,6 +155,9 @@ export const LarkReminderOriginSchema = z.object({
   userOpenId: z.string().optional(),
   userName: z.string().optional(),
   sourceSessionId: z.string().optional(),
+  createdByUnionId: z.string().optional(),
+  createdByOpenId: z.string().optional(),
+  createdByName: z.string().optional(),
 })
 
 export const LarkReminderMentionSchema = z.object({

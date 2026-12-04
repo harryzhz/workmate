@@ -41,6 +41,7 @@ import {
   type ReminderUrgency,
 } from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from './fs-browser.js'
+import { classifyExecutingTurnActor } from './identity/turn-actor.js'
 import type { MemoryService } from './memory-service.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
 import {
@@ -76,6 +77,9 @@ export interface CreateReminderInput {
   readonly worktree?: LarkReminderWorktreeMeta
   readonly creationMode?: ReminderCreationMode
   readonly urgency?: ReminderUrgency
+  readonly createdByUnionId?: string
+  readonly createdByOpenId?: string
+  readonly createdByName?: string
 }
 
 export interface UpdateReminderInput {
@@ -105,12 +109,27 @@ export interface ReminderServiceHost {
         readonly chatType: 'p2p' | 'group'
         readonly chatId: string
         readonly chatName?: string
+        readonly trigger?: string
         readonly senderOpenId?: string
+        readonly senderUnionId?: string
+        readonly senderType?: 'user' | 'bot'
         readonly senderName?: string
+        readonly batchAllHuman?: boolean
+        readonly batchSenderOpenIds?: readonly string[]
+        readonly batchSenderUnionIds?: readonly string[]
+        readonly originHumanOpenId?: string
+        readonly originHumanUnionId?: string
+        readonly originHumanName?: string
         readonly routeKey: string
         readonly replyToMessageId?: string
       }
     | undefined
+  resolveCanonicalMemberId?(input: {
+    readonly botId?: string
+    readonly openId?: string
+    readonly unionId?: string
+    readonly displayName?: string
+  }): { readonly unionId?: string; readonly displayName?: string }
   resolveMemberName?(botId: string, chatId: string, openId: string): Promise<string | undefined>
   runTurn(agent: Agent, content: ContentBlock[]): Promise<string>
   sendOriginCard(
@@ -270,6 +289,53 @@ export class ProactiveReminderService {
     const clean = sessionId.trim()
     if (!clean) return undefined
     return this.dreamingTrackersBySession.get(clean)?.botId
+  }
+
+  /**
+   * Resolves automation identity attribution for an active or recently-executed
+   * reminder session so tool shims execute under the reminder creator's sandbox
+   * (or the owning bot's admin when created by a non-human flow).
+   */
+  getReminderIdentityContext(sessionId: string):
+    | {
+        readonly kind: 'reminder'
+        readonly botId: string
+        readonly chatId?: string
+        readonly creatorUnionId?: string
+        readonly creatorOpenId?: string
+        readonly creatorName?: string
+        readonly label?: string
+      }
+    | undefined {
+    const sid = sessionId.trim()
+    if (!sid) return undefined
+    let reminderId = this.activeReminderSessions.get(sid)?.reminderId
+    if (!reminderId) {
+      const managed = this.host.store.getManagedSession?.(sid)
+      const routeKey = managed?.routeKey ?? ''
+      if (managed?.trigger === 'reminder' && routeKey.startsWith('reminder:')) {
+        reminderId = routeKey.slice('reminder:'.length).trim() || undefined
+      }
+    }
+    if (!reminderId) return undefined
+    const item = this.host.store.getReminder(reminderId)
+    if (!item) return undefined
+    const creatorUnionId = item.origin.createdByUnionId?.trim() || undefined
+    const creatorOpenId =
+      item.origin.createdByOpenId?.trim() ||
+      (item.origin.chatType === 'p2p' ? item.origin.userOpenId?.trim() || undefined : undefined)
+    const creatorName =
+      item.origin.createdByName?.trim() ||
+      (item.origin.chatType === 'p2p' ? item.origin.userName?.trim() || undefined : undefined)
+    return {
+      kind: 'reminder',
+      botId: item.origin.botId,
+      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+      ...(creatorUnionId ? { creatorUnionId } : {}),
+      ...(creatorOpenId ? { creatorOpenId } : {}),
+      ...(creatorName ? { creatorName } : {}),
+      ...(item.title ? { label: item.title } : {}),
+    }
   }
 
   private clearStaggerTimers(): void {
@@ -444,7 +510,7 @@ export class ProactiveReminderService {
     }
 
     const rawScheduledAt = parseReminderTargetIso(input, nowMs)
-    const origin = await this.resolveOrigin(input)
+    let origin = await this.resolveOrigin(input)
     const bot = this.host.store.getBot(origin.botId)
     if (!bot) throw new Error(`未找到智能体 "${origin.botId}"`)
 
@@ -484,6 +550,20 @@ export class ProactiveReminderService {
       nowMs,
     })
     const { chainMeta, parent } = chainInfo
+
+    if (
+      parent &&
+      !origin.createdByUnionId &&
+      !origin.createdByOpenId &&
+      (parent.origin.createdByUnionId || parent.origin.createdByOpenId)
+    ) {
+      origin = {
+        ...origin,
+        ...(parent.origin.createdByUnionId ? { createdByUnionId: parent.origin.createdByUnionId } : {}),
+        ...(parent.origin.createdByOpenId ? { createdByOpenId: parent.origin.createdByOpenId } : {}),
+        ...(parent.origin.createdByName ? { createdByName: parent.origin.createdByName } : {}),
+      }
+    }
 
     const rawMentions =
       input.mentions && input.mentions.length > 0 ? input.mentions : parent?.mentions
@@ -1322,12 +1402,70 @@ export class ProactiveReminderService {
     }
   }
 
+  private resolveCreatorIdentityFromTurn(
+    botId: string,
+    input: CreateReminderInput,
+    executingTurn:
+      | NonNullable<ReturnType<NonNullable<ReminderServiceHost['getExecutingTurnContext']>>>
+      | undefined,
+  ): {
+    readonly createdByUnionId?: string
+    readonly createdByOpenId?: string
+    readonly createdByName?: string
+  } {
+    const explicitUnion = input.createdByUnionId?.trim() || undefined
+    const explicitOpen = input.createdByOpenId?.trim() || undefined
+    const explicitName = input.createdByName?.trim() || undefined
+    if (explicitUnion || explicitOpen) {
+      const canonical = this.host.resolveCanonicalMemberId?.({
+        botId,
+        ...(explicitUnion ? { unionId: explicitUnion } : {}),
+        ...(explicitOpen ? { openId: explicitOpen } : {}),
+        ...(explicitName ? { displayName: explicitName } : {}),
+      })
+      return {
+        ...(canonical?.unionId || explicitUnion
+          ? { createdByUnionId: canonical?.unionId ?? explicitUnion }
+          : {}),
+        ...(explicitOpen ? { createdByOpenId: explicitOpen } : {}),
+        ...(canonical?.displayName || explicitName
+          ? { createdByName: canonical?.displayName ?? explicitName }
+          : {}),
+      }
+    }
+
+    if (!executingTurn) return {}
+    const classified = classifyExecutingTurnActor(executingTurn)
+    if (classified.kind !== 'human') return {}
+    const sourceUnionId = classified.unionId
+    const sourceOpenId = classified.openId
+    const sourceName = classified.displayName
+
+    if (!sourceUnionId && !sourceOpenId) return {}
+
+    const canonical = this.host.resolveCanonicalMemberId?.({
+      botId: executingTurn.botId || botId,
+      ...(sourceUnionId ? { unionId: sourceUnionId } : {}),
+      ...(sourceOpenId ? { openId: sourceOpenId } : {}),
+      ...(sourceName ? { displayName: sourceName } : {}),
+    })
+    return {
+      ...(canonical?.unionId || sourceUnionId
+        ? { createdByUnionId: canonical?.unionId ?? sourceUnionId }
+        : {}),
+      ...(sourceOpenId ? { createdByOpenId: sourceOpenId } : {}),
+      ...(canonical?.displayName || sourceName
+        ? { createdByName: canonical?.displayName ?? sourceName }
+        : {}),
+    }
+  }
+
   private async resolveOrigin(input: CreateReminderInput): Promise<LarkReminderOrigin> {
     const sid = input.sessionId?.trim() || undefined
     let sessionOrigin: LarkOriginRecord | undefined
+    const executingTurn = sid ? this.host.getExecutingTurnContext?.(sid) : undefined
 
     if (sid) {
-      const executingTurn = this.host.getExecutingTurnContext?.(sid)
       const binding = this.host.store.listBindings().find((b) => b.sessionId === sid)
       if (executingTurn) {
         const bot = this.host.store.getBot(executingTurn.botId)
@@ -1443,6 +1581,18 @@ export class ProactiveReminderService {
         p2pBinding?.userName ||
         this.host.store.resolveSenderName?.(bot.id, userOpenId) ||
         (await this.host.resolveMemberName?.(bot.id, p2pChatId ?? '', userOpenId).catch(() => undefined))
+      const creator = this.resolveCreatorIdentityFromTurn(bot.id, input, executingTurn)
+      const p2pFallback =
+        !creator.createdByUnionId && !creator.createdByOpenId
+          ? this.host.resolveCanonicalMemberId?.({
+              botId: bot.id,
+              openId: userOpenId,
+              ...(userName ? { displayName: userName } : {}),
+            })
+          : undefined
+      const createdByUnionId = creator.createdByUnionId ?? p2pFallback?.unionId
+      const createdByOpenId = creator.createdByOpenId ?? userOpenId
+      const createdByName = creator.createdByName ?? p2pFallback?.displayName ?? userName
       return {
         botId: bot.id,
         botName: bot.name,
@@ -1453,6 +1603,9 @@ export class ProactiveReminderService {
         userOpenId,
         ...(userName ? { userName } : {}),
         ...(sid ? { sourceSessionId: sid } : {}),
+        ...(createdByUnionId ? { createdByUnionId } : {}),
+        ...(createdByOpenId ? { createdByOpenId } : {}),
+        ...(createdByName ? { createdByName } : {}),
       }
     }
 
@@ -1475,6 +1628,7 @@ export class ProactiveReminderService {
           : 'chat'
     const chatName =
       this.host.store.resolveChatName(bot.id, chatId) || sessionOrigin?.chatName || chatId
+    const creator = this.resolveCreatorIdentityFromTurn(bot.id, input, executingTurn)
 
     return {
       botId: bot.id,
@@ -1486,6 +1640,9 @@ export class ProactiveReminderService {
       ...(replyToMessageId ? { replyToMessageId } : {}),
       deliveryMode,
       ...(sid ? { sourceSessionId: sid } : {}),
+      ...(creator.createdByUnionId ? { createdByUnionId: creator.createdByUnionId } : {}),
+      ...(creator.createdByOpenId ? { createdByOpenId: creator.createdByOpenId } : {}),
+      ...(creator.createdByName ? { createdByName: creator.createdByName } : {}),
     }
   }
 

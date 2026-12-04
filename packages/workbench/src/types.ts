@@ -370,6 +370,12 @@ export interface LarkScheduleBinding {
   readonly notifyOn: LarkScheduleNotifyOn
   readonly sendIntermediateMessages?: boolean
   readonly skipNonWorkdays?: boolean
+  /** Canonical Feishu union_id of the human member who created this schedule. */
+  readonly createdByUnionId?: string
+  /** Display name snapshot of the human member who created this schedule. */
+  readonly createdByName?: string
+  /** Optional explicit member union_id override used when executing this schedule. */
+  readonly runAsUnionId?: string
 }
 
 export interface LarkScheduleOriginHint {

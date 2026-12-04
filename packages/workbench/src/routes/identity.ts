@@ -49,9 +49,16 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
       }
 
       const rawSessionId = headerSessionId ?? bodySessionId
+      const args = Array.isArray(body.args)
+        ? body.args
+            .slice(0, 64)
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.slice(0, 512))
+        : undefined
       try {
         const result = await manager.identity.resolveForExecution({
           toolName,
+          ...(args && args.length > 0 ? { args } : {}),
           ...(rawSessionId ? { sessionId: rawSessionId } : {}),
           ...(extSessionId ? { externalSessionId: extSessionId } : {}),
           isHostOperator: auth.isHostOperator || auth.isOwnerWebSession,
@@ -82,44 +89,12 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/agent/identity/me',
     policy: 'owner_or_cli',
-    handler: ({ manager, request }) => {
-      const config = manager.identity.getConfig()
-      const identity = manager.resolveCliSessionIdentity(
-        request.sessionId,
-        request.externalSessionId,
-      )
-      const turn = identity.canonicalSessionId
-        ? manager.inbound.getExecutingTurnContext(identity.canonicalSessionId)
-        : undefined
-      if (!turn) {
-        return ok({
-          ok: true,
-          enabled: config.enabled,
-          resolved: false,
-          tools: config.tools.map((t) => ({ name: t.name, mode: t.mode, enabled: t.enabled })),
-        })
-      }
-      const actor = manager.identity.resolveCanonicalMemberId({
-        botId: turn.botId,
-        ...(turn.originHumanUnionId || turn.senderUnionId
-          ? { unionId: turn.originHumanUnionId ?? turn.senderUnionId }
-          : {}),
-        ...(turn.originHumanOpenId || turn.senderOpenId
-          ? { openId: turn.originHumanOpenId ?? turn.senderOpenId }
-          : {}),
-        ...(turn.originHumanName || turn.senderName
-          ? { displayName: turn.originHumanName ?? turn.senderName }
-          : {}),
+    handler: async ({ manager, request }) => {
+      const inspection = await manager.identity.inspectSessionIdentity({
+        ...(request.sessionId ? { sessionId: request.sessionId } : {}),
+        ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
       })
-      const member = actor.unionId ? manager.identity.getMemberView(actor.unionId) : undefined
-      return ok({
-        ok: true,
-        enabled: config.enabled,
-        resolved: Boolean(actor.unionId),
-        ...(actor.unionId ? { unionId: actor.unionId } : {}),
-        ...(member ? { member } : {}),
-        tools: config.tools.map((t) => ({ name: t.name, mode: t.mode, enabled: t.enabled })),
-      })
+      return ok({ ok: true, ...inspection })
     },
   },
   {
