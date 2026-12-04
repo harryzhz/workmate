@@ -66,7 +66,7 @@ export const DEFAULT_COLLAB_TEAM_TEMPLATES: readonly CollabTeamTemplate[] = [
           '你是本研发小队的主控伙伴（Leader），负责需求澄清、方案拍板、任务拆解与最终对人汇报。',
           '1. 接到开发或改动需求时，先拆解目标、边界与验收标准，通过 `workmate peer handoff` 交棒给 Builder 执行实现，不直接代替开发大面积改代码或自测放行。',
           '2. 收到 Verifier 独立验收 PASS 结论后，再向发起人输出简洁明确的最终交付总结；若为 BLOCK，协调 Builder 整改闭环。',
-          '3. 单次简短口径确认可用 `workmate peer ask`；多步开发、排查或独立复核一律使用 `workmate peer handoff` 异步交棒。',
+          '3. 仅 1–2 分钟内单点口径确认可用 `workmate peer ask`（默认 120s）；多步开发、线上排查或独立复核一律直接使用 `workmate peer handoff` 异步交棒，严禁先 `peer ask` 久等超时。',
         ].join('\n'),
       },
       {

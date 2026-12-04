@@ -62,6 +62,28 @@ export function filterPeerCollabEvents(
   return events.filter((e) => e.kind === 'backoff' || e.kind === 'cancel' || e.kind === 'blocked')
 }
 
+const HIGH_ASK_TIMEOUT_MIN_COUNT = 2
+const HIGH_ASK_TIMEOUT_RATE_THRESHOLD = 0.3
+
+export function computePeerAskTimeoutRate(
+  totals: PeerCollabObservabilityPayload['totals'],
+): number | null {
+  const timeoutCount = totals.timeout ?? 0
+  if (totals.ask <= 0 || timeoutCount <= 0) return null
+  return Math.min(1, timeoutCount / totals.ask)
+}
+
+export function isHighPeerAskTimeoutRate(
+  totals: PeerCollabObservabilityPayload['totals'],
+): boolean {
+  const rate = computePeerAskTimeoutRate(totals)
+  return (
+    rate !== null &&
+    (totals.timeout ?? 0) >= HIGH_ASK_TIMEOUT_MIN_COUNT &&
+    rate >= HIGH_ASK_TIMEOUT_RATE_THRESHOLD
+  )
+}
+
 export function formatPeerCollabSubhead(payload: PeerCollabObservabilityPayload): string {
   const { totals, enabledGroupCount } = payload
   if (totals.total === 0) {
@@ -73,7 +95,12 @@ export function formatPeerCollabSubhead(payload: PeerCollabObservabilityPayload)
     parts.push(`ASK AVG ${formatLatencyMs(totals.avgAskDurationMs)}`)
   }
   if ((totals.timeout ?? 0) > 0) {
-    parts.push(`${totals.timeout} TIMEOUT`)
+    const rate = computePeerAskTimeoutRate(totals)
+    parts.push(
+      rate !== null && totals.ask >= 2
+        ? `${totals.timeout} TIMEOUT (${Math.round(rate * 100)}%)`
+        : `${totals.timeout} TIMEOUT`,
+    )
   }
   if (totals.error > 0) {
     parts.push(`${totals.error} ERR`)
@@ -174,6 +201,8 @@ export function PeerCollabPanel({
   }
 
   const guardCount = data.totals.backoff + data.totals.cancel + data.totals.blocked
+  const askTimeoutRate = computePeerAskTimeoutRate(data.totals)
+  const highAskTimeout = isHighPeerAskTimeoutRate(data.totals)
 
   return (
     <section className="fb-card fb-obs-panel" data-panel="peer-collab">
@@ -181,6 +210,13 @@ export function PeerCollabPanel({
         <div className="fb-obs-panel-title-wrap">
           <h2 className="fb-obs-panel-title">多智能体协作</h2>
           <span className="fb-obs-panel-sub fb-mono">{formatPeerCollabSubhead(data)}</span>
+          {highAskTimeout && askTimeoutRate !== null && (
+            <span
+              title={`同机问询超时 ${data.totals.timeout ?? 0}/${data.totals.ask}（${Math.round(askTimeoutRate * 100)}%），多步复核或长耗时任务请改用异步交棒`}
+            >
+              <Tag tone="warning">问询超时偏高</Tag>
+            </span>
+          )}
         </div>
         {data.totals.total > 0 && (
           <FilterTabs

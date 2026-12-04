@@ -660,8 +660,8 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
     }
   })
 
-  it('defaults peer ask timeout to 600s, caps at 600s, and guides timed-out callers to handoff', async () => {
-    expect(DEFAULT_PEER_ASK_TIMEOUT_MS).toBe(600_000)
+  it('defaults peer ask timeout to 120s, caps at 600s, injects budget prompt, and guides timed-out callers to handoff', async () => {
+    expect(DEFAULT_PEER_ASK_TIMEOUT_MS).toBe(120_000)
     expect(MAX_PEER_ASK_TIMEOUT_MS).toBe(600_000)
 
     const store = createTempStore()
@@ -731,6 +731,7 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
         getInbound: () => inbound as never,
       })
 
+      const capturedPrompts: string[] = []
       const bus = new LocalPeerBus({
         ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
         store,
@@ -740,18 +741,23 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
         getFacade: () => facade as never,
         getInbound: () => inbound as never,
         getCollabService: () => collabService,
-        runTurn: (_agent, _content, opts) =>
-          new Promise<string>((_resolve, reject) => {
+        runTurn: (_agent, content, opts) => {
+          const firstBlock = content[0]
+          if (firstBlock && firstBlock.type === 'text') {
+            capturedPrompts.push(firstBlock.text)
+          }
+          return new Promise<string>((_resolve, reject) => {
             opts.cancelSignal.addEventListener(
               'abort',
               () => reject(opts.cancelSignal.reason ?? new Error('aborted')),
               { once: true },
             )
-          }),
+          })
+        },
       })
       collabService.attachLocalBus(bus)
 
-      // 1. Default timeout is 600s (10 minutes): still running at 599s, times out at 600s with handoff guidance
+      // 1. Default timeout is 120s: still running at 119s, times out at 120s with handoff guidance & budget prompt
       const defaultAsk = bus.executePeerAsk({
         sessionId: 'sess_a',
         to: 'Beta',
@@ -763,7 +769,7 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
         () => ({ ok: true as const }),
         (err: unknown) => ({ ok: false as const, err }),
       )
-      await vi.advanceTimersByTimeAsync(599_000)
+      await vi.advanceTimersByTimeAsync(119_000)
       expect(bus.activeAskCount).toBe(1)
 
       await vi.advanceTimersByTimeAsync(1_000)
@@ -771,9 +777,12 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       expect(outcome1.ok).toBe(false)
       if (!outcome1.ok) {
         expect(outcome1.err).toMatchObject({ code: 'peer_ask_timeout', status: 504 })
-        expect((outcome1.err as Error).message).toContain('600s')
+        expect((outcome1.err as Error).message).toContain('120s')
         expect((outcome1.err as Error).message).toContain('workmate peer handoff')
       }
+      expect(capturedPrompts[0]).toContain('timeout_sec="120"')
+      expect(capturedPrompts[0]).toContain('120 秒')
+      expect(capturedPrompts[0]).toContain('workmate peer handoff')
       expect(bus.activeAskCount).toBe(0)
 
       // 2. Requested timeout above 600s is clamped to MAX_PEER_ASK_TIMEOUT_MS (600s)
