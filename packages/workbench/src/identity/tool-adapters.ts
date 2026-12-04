@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
+import { buildZeroCredentialGitEnvDefaults } from './git-readonly.js'
 import { writePrivateFileAtomic } from './sandbox-fs.js'
 import type {
   IdentitySandboxConfig,
@@ -340,10 +341,16 @@ export class ToolAdapterEngine {
   /**
    * Build the full child `process.env` used by internal Workbench helpers (auth-flow
    * and token-exchange) — strips `identity-shims` from PATH, disables shell hook
-   * re-prepending, and applies adapter overrides.
+   * re-prepending, applies zero-credential Git/SSH defaults so nested git/ssh fallbacks
+   * never silently authenticate with host operator keys, and then applies adapter overrides.
    */
   buildHelperProcessEnv(resolved: ResolvedAdapterEnv): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...this.baseEnv }
+    const gitGuard = buildZeroCredentialGitEnvDefaults()
+    for (const key of gitGuard.envUnset) {
+      delete env[key]
+    }
+    Object.assign(env, gitGuard.envSet)
     for (const key of resolved.envUnset) {
       delete env[key]
     }

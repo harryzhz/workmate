@@ -12,7 +12,7 @@ const DEFAULT_BLOCKING_TOOL_CHUNK_TIMEOUT_MS = 90_000
 const DEFAULT_NON_BLOCKING_TIMEOUT_MS = 25_000
 
 const TERMINAL_AUTH_FAILURE_PATTERN =
-  /expired_token|access_denied|invalid_grant|code\s*(?:has\s*)?expired|token\s*(?:has\s*)?expired|device_code.*expired|no pending device_code|已过期|已拒绝|用户拒绝/i
+  /expired_token|access_denied|invalid_grant|invalid_ticket|challenge not found|code\s*(?:has\s*)?expired|token\s*(?:has\s*)?expired|device_code.*expired|login.*(?:expired|denied)|no pending device_code|已过期|已失效|已拒绝|用户拒绝/i
 
 export interface AuthAutoCompleterOptions {
   readonly initialDelayMs?: number
@@ -303,7 +303,7 @@ export class AuthAutoCompleter {
         return { kind: 'authorized', result: res, linked }
       }
 
-      if (isTerminalAuthErrorMessage(res.message)) {
+      if (res.status === 'expired' || res.status === 'revoked' || isTerminalAuthErrorMessage(res.message)) {
         return { kind: 'failed', toolName, message: res.message }
       }
 
