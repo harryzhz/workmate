@@ -1,7 +1,16 @@
 import * as lark from '@larksuiteoapi/node-sdk'
-import { describe, expect, it, vi } from 'vitest'
-import { LarkBotConfigSchema, LarkBotTransport } from '../src/index.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  DEFAULT_LARK_WS_PING_TIMEOUT_SEC,
+  LarkBotConfigSchema,
+  LarkBotTransport,
+  type LarkConnectionLifecycleEvent,
+} from '../src/index.js'
 import { createGuardedLarkWsClient, forceCloseLarkWsClient } from '../src/ws-lifecycle.js'
+
+afterEach(() => {
+  vi.useRealTimers()
+})
 
 function createBot() {
   return LarkBotConfigSchema.parse({
@@ -34,9 +43,90 @@ describe('WSClient stale-epoch & zombie connection guard', () => {
     expect(closeSpy).toHaveBeenCalledWith({ force: true })
   })
 
+  it('enables SDK pong liveness watchdog by default and terminates blackhole sockets when pong times out', () => {
+    vi.useFakeTimers()
+    const logger = {
+      error: vi.fn(),
+      warn: vi.fn(),
+      info: vi.fn(),
+      debug: vi.fn(),
+      trace: vi.fn(),
+    }
+
+    const ws = createGuardedLarkWsClient({
+      appId: 'cli_demo_ws',
+      appSecret: 'sec_demo_guard',
+      logger,
+      isActive: () => true,
+    })
+
+    const internals = ws as unknown as {
+      pingTimeoutSec: number
+      wsConfig: {
+        setWSInstance: (sock: unknown) => void
+        updateWs: (patch: Record<string, unknown>) => void
+      }
+      pingLoop: () => void
+      clearLiveness: () => void
+    }
+    expect(internals.pingTimeoutSec).toBe(DEFAULT_LARK_WS_PING_TIMEOUT_SEC)
+
+    const fakeSocket = {
+      readyState: 1, // WebSocket.OPEN
+      send: vi.fn((_buf: unknown, cb?: (err?: Error) => void) => cb?.()),
+      terminate: vi.fn(),
+      removeAllListeners: vi.fn(),
+      close: vi.fn(),
+    }
+    internals.wsConfig.updateWs({ serviceId: '1', pingInterval: 90_000 })
+    internals.wsConfig.setWSInstance(fakeSocket)
+
+    // Healthy path: inbound frame clears liveness watchdog before pingTimeoutSec elapses.
+    internals.pingLoop()
+    expect(fakeSocket.send).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime((DEFAULT_LARK_WS_PING_TIMEOUT_SEC - 1) * 1000)
+    internals.clearLiveness()
+    vi.advanceTimersByTime(5_000)
+    expect(fakeSocket.terminate).not.toHaveBeenCalled()
+
+    // Blackhole path: next ping gets zero inbound response -> socket is terminated after pingTimeoutSec.
+    vi.advanceTimersByTime(90_000)
+    expect(fakeSocket.send).toHaveBeenCalledTimes(2)
+    expect(fakeSocket.terminate).toHaveBeenCalledTimes(1)
+    expect(
+      logger.warn.mock.calls.some((args) =>
+        args.join(' ').includes(`no pong/inbound within ${DEFAULT_LARK_WS_PING_TIMEOUT_SEC}s`),
+      ),
+    ).toBe(true)
+
+    forceCloseLarkWsClient(ws)
+
+    // Explicit opt-out (`pingTimeoutSec: 0`) leaves SDK watchdog disabled; custom values propagate.
+    const disabledWs = createGuardedLarkWsClient({
+      appId: 'cli_demo_ws',
+      appSecret: 'sec_demo_guard',
+      logger,
+      isActive: () => true,
+      pingTimeoutSec: 0,
+    })
+    expect((disabledWs as unknown as { pingTimeoutSec: number }).pingTimeoutSec).toBe(0)
+    forceCloseLarkWsClient(disabledWs)
+
+    const customWs = createGuardedLarkWsClient({
+      appId: 'cli_demo_ws',
+      appSecret: 'sec_demo_guard',
+      logger,
+      isActive: () => true,
+      pingTimeoutSec: 25,
+    })
+    expect((customWs as unknown as { pingTimeoutSec: number }).pingTimeoutSec).toBe(25)
+    forceCloseLarkWsClient(customWs)
+  })
+
   it('closes late-completing handshakes and reconnect loops when epoch is already stopped', () => {
     let active = true
     const stalePhases: string[] = []
+    const activePhases: string[] = []
     const ws = createGuardedLarkWsClient({
       appId: 'cli_demo_ws',
       appSecret: 'sec_demo_guard',
@@ -48,6 +138,10 @@ describe('WSClient stale-epoch & zombie connection guard', () => {
         trace: vi.fn(),
       },
       isActive: () => active,
+      onReady: () => activePhases.push('onReady'),
+      onReconnecting: () => activePhases.push('onReconnecting'),
+      onReconnected: () => activePhases.push('onReconnected'),
+      onError: (err) => activePhases.push(`onError:${err.message}`),
       onStaleClose: (phase) => stalePhases.push(phase),
     })
 
@@ -56,22 +150,143 @@ describe('WSClient stale-epoch & zombie connection guard', () => {
       onReady?: () => void
       onReconnecting?: () => void
       onReconnected?: () => void
+      onError?: (err: Error) => void
     }
 
-    // Active lifecycle transitions must NOT close the live client.
+    // Active lifecycle transitions forward to callbacks and must NOT close the live client.
     hooks.onReady?.()
     hooks.onReconnecting?.()
     hooks.onReconnected?.()
+    hooks.onError?.(new Error('auth failed'))
     expect(closeSpy).not.toHaveBeenCalled()
     expect(stalePhases).toEqual([])
+    expect(activePhases).toEqual([
+      'onReady',
+      'onReconnecting',
+      'onReconnected',
+      'onError:auth failed',
+    ])
 
-    // Once invalidated (e.g. stop() raced with in-flight reConnect(true)), late hooks force-close.
+    // Once invalidated (e.g. stop() raced with in-flight reConnect(true)), late hooks force-close and do not forward.
     active = false
     hooks.onReady?.()
     hooks.onReconnecting?.()
     hooks.onReconnected?.()
-    expect(closeSpy).toHaveBeenCalledTimes(3)
-    expect(stalePhases).toEqual(['onReady', 'onReconnecting', 'onReconnected'])
+    hooks.onError?.(new Error('late error'))
+    expect(closeSpy).toHaveBeenCalledTimes(4)
+    expect(stalePhases).toEqual(['onReady', 'onReconnecting', 'onReconnected', 'onError'])
+    expect(activePhases).toHaveLength(4)
+  })
+
+  it('syncs transport connected/lastError state and lifecycle events across reconnects and terminal errors', async () => {
+    const events: LarkConnectionLifecycleEvent[] = []
+    const onStatusChange = vi.fn()
+    const transport = new LarkBotTransport(createBot(), {
+      onMessage: vi.fn(),
+      onStatusChange,
+      onConnectionEvent: (ev) => events.push(ev),
+    })
+
+    const internalClient = (
+      transport as unknown as { client: { request: ReturnType<typeof vi.fn> } }
+    ).client
+    internalClient.request = vi.fn(async (req: { url: string }) => {
+      if (req.url === '/open-apis/bot/v3/info/') {
+        return { bot: { open_id: 'ou_bot_self', app_name: 'WsGuardBot' } }
+      }
+      return {}
+    })
+
+    let capturedWs: lark.WSClient | undefined
+    const wsStartSpy = vi
+      .spyOn(lark.WSClient.prototype, 'start')
+      .mockImplementation(async function (this: lark.WSClient) {
+        capturedWs = this
+      })
+    const wsCloseSpy = vi.spyOn(lark.WSClient.prototype, 'close').mockImplementation(() => {})
+
+    try {
+      await transport.start()
+      expect(transport.state.connected).toBe(true)
+      expect(transport.state.lastError).toBeUndefined()
+
+      const hooks = capturedWs as unknown as {
+        onReady?: () => void
+        onReconnecting?: () => void
+        onReconnected?: () => void
+        onError?: (err: Error) => void
+      }
+
+      // Disconnect enters reconnecting state and surfaces a clear lastError for diagnostics/UI.
+      hooks.onReconnecting?.()
+      expect(transport.state.connected).toBe(false)
+      expect(transport.state.lastError).toContain('自动重连')
+
+      // Reconnect restores connected=true and clears lastError.
+      hooks.onReconnected?.()
+      expect(transport.state.connected).toBe(true)
+      expect(transport.state.lastError).toBeUndefined()
+
+      // Terminal error marks disconnected and preserves the error message.
+      hooks.onError?.(new Error('pullConnectConfig failed: code=99991664'))
+      expect(transport.state.connected).toBe(false)
+      expect(transport.state.lastError).toBe('pullConnectConfig failed: code=99991664')
+
+      // Recovery via onReady clears lastError and marks connected again.
+      hooks.onReady?.()
+      expect(transport.state.connected).toBe(true)
+      expect(transport.state.lastError).toBeUndefined()
+
+      expect(events).toEqual([
+        { type: 'reconnecting' },
+        { type: 'reconnected' },
+        { type: 'error', error: 'pullConnectConfig failed: code=99991664' },
+        { type: 'ready' },
+      ])
+      expect(onStatusChange).toHaveBeenCalled()
+
+      // Stop ignores any subsequent late hooks from the torn-down WSClient.
+      await transport.stop()
+      const countBeforeLate = events.length
+      hooks.onReconnecting?.()
+      hooks.onReconnected?.()
+      hooks.onError?.(new Error('stale boom'))
+      expect(transport.state.connected).toBe(false)
+      expect(events).toHaveLength(countBeforeLate)
+    } finally {
+      wsStartSpy.mockRestore()
+      wsCloseSpy.mockRestore()
+    }
+  })
+
+  it('does not overwrite an immediate onError fired during start() with connected=true', async () => {
+    const transport = new LarkBotTransport(createBot(), {
+      onMessage: vi.fn(),
+    })
+    const internalClient = (
+      transport as unknown as { client: { request: ReturnType<typeof vi.fn> } }
+    ).client
+    internalClient.request = vi.fn(async () => ({
+      bot: { open_id: 'ou_bot_self', app_name: 'WsGuardBot' },
+    }))
+
+    const wsStartSpy = vi
+      .spyOn(lark.WSClient.prototype, 'start')
+      .mockImplementation(async function (this: lark.WSClient) {
+        const hooks = this as unknown as { onError?: (err: Error) => void }
+        hooks.onError?.(new Error('invalid app secret'))
+      })
+    const wsCloseSpy = vi.spyOn(lark.WSClient.prototype, 'close').mockImplementation(() => {})
+
+    try {
+      await transport.start()
+      expect(transport.state.connected).toBe(false)
+      expect(transport.state.lastError).toBe('invalid app secret')
+    } finally {
+      await transport.stop()
+      wsStartSpy.mockRestore()
+      wsCloseSpy.mockRestore()
+    }
   })
 
   it('terminates zombie WSClient on late onReady or stale inbound events after stop()', async () => {

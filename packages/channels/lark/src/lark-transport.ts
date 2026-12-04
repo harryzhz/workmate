@@ -109,6 +109,12 @@ export interface CardActionResult {
   readonly toastType?: 'info' | 'success' | 'warning' | 'error'
 }
 
+export type LarkConnectionLifecycleEvent =
+  | { readonly type: 'ready' }
+  | { readonly type: 'reconnecting' }
+  | { readonly type: 'reconnected' }
+  | { readonly type: 'error'; readonly error: string }
+
 export interface LarkTransportCallbacks {
   readonly onMessage: (message: InboundLarkMessage) => Promise<void> | void
   readonly onMessageRecalled?: (event: RecalledLarkMessageEvent) => Promise<void> | void
@@ -119,6 +125,7 @@ export interface LarkTransportCallbacks {
   readonly onChatMembershipChange?: () => Promise<void> | void
   readonly onBotAddedToChat?: (event: BotAddedToChatEvent) => Promise<void> | void
   readonly onExternalSelfMessage?: (event: ExternalSelfMessageEvent) => void
+  readonly onConnectionEvent?: (event: LarkConnectionLifecycleEvent) => void
   readonly onStatusChange?: () => void
   readonly onBotProfile?: (profile: LarkBotProfile) => void
   readonly logger?: (level: 'info' | 'warn' | 'error', message: string) => void
@@ -647,6 +654,9 @@ export class LarkBotTransport {
       },
     })
 
+    const wsLifecycle: { state: 'pending' | 'ready' | 'reconnecting' | 'error' } = {
+      state: 'pending',
+    }
     const ws = createGuardedLarkWsClient({
       appId: this.bot.larkAppId,
       appSecret: this.bot.larkAppSecret,
@@ -657,6 +667,50 @@ export class LarkBotTransport {
           'warn',
           `Closed stale Lark WSClient (${phase}) for bot "${this.bot.name}" (${this.bot.larkAppId})`,
         )
+      },
+      onReady: () => {
+        wsLifecycle.state = 'ready'
+        const changed = !this.connected || this.lastError !== undefined
+        this.connected = true
+        this.lastError = undefined
+        if (changed) {
+          this.callbacks.onStatusChange?.()
+        }
+        this.callbacks.onConnectionEvent?.({ type: 'ready' })
+      },
+      onReconnecting: () => {
+        wsLifecycle.state = 'reconnecting'
+        this.connected = false
+        this.lastError = '飞书长连接中断，正在自动重连…'
+        this.log(
+          'warn',
+          `Lark WSClient reconnecting for bot "${this.bot.name}" (${this.bot.larkAppId})`,
+        )
+        this.callbacks.onStatusChange?.()
+        this.callbacks.onConnectionEvent?.({ type: 'reconnecting' })
+      },
+      onReconnected: () => {
+        wsLifecycle.state = 'ready'
+        this.connected = true
+        this.lastError = undefined
+        this.log(
+          'info',
+          `Lark WSClient reconnected for bot "${this.bot.name}" (${this.bot.larkAppId})`,
+        )
+        this.callbacks.onStatusChange?.()
+        this.callbacks.onConnectionEvent?.({ type: 'reconnected' })
+      },
+      onError: (err) => {
+        wsLifecycle.state = 'error'
+        const message = err instanceof Error ? err.message.trim() : String(err).trim()
+        this.connected = false
+        this.lastError = message || '飞书长连接异常终止'
+        this.log(
+          'error',
+          `Lark WSClient error for bot "${this.bot.name}" (${this.bot.larkAppId}): ${this.lastError}`,
+        )
+        this.callbacks.onStatusChange?.()
+        this.callbacks.onConnectionEvent?.({ type: 'error', error: this.lastError })
       },
     })
     wsRef = ws
@@ -682,9 +736,11 @@ export class LarkBotTransport {
       return
     }
 
-    this.connected = true
-    this.callbacks.onStatusChange?.()
-    this.log('info', `Lark WSClient connected for bot "${this.bot.name}" (${this.bot.larkAppId})`)
+    if (wsLifecycle.state !== 'reconnecting' && wsLifecycle.state !== 'error') {
+      this.connected = true
+      this.callbacks.onStatusChange?.()
+      this.log('info', `Lark WSClient connected for bot "${this.bot.name}" (${this.bot.larkAppId})`)
+    }
   }
 
   async stop(): Promise<void> {

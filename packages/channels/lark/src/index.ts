@@ -112,6 +112,7 @@ export {
   type CardActionResult,
   type ExternalSelfMessageEvent,
   type LarkBotProfile,
+  type LarkConnectionLifecycleEvent,
   type LarkTransportCallbacks,
   type ListChatMembersOptions,
   type SendLarkProactiveOptions,
@@ -119,6 +120,14 @@ export {
   type SendLarkReplyResult,
   type TransportDiagnosticsSnapshot,
 } from './lark-transport.js'
+export {
+  DEFAULT_LARK_WS_HANDSHAKE_TIMEOUT_MS,
+  DEFAULT_LARK_WS_PING_TIMEOUT_SEC,
+  createGuardedLarkWsClient,
+  forceCloseLarkWsClient,
+  type CreateGuardedLarkWsClientOptions,
+  type StaleWsLifecyclePhase,
+} from './ws-lifecycle.js'
 export {
   buildLarkPostPayload,
   formatLarkEmotionToken,
