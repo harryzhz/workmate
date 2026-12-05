@@ -2,10 +2,8 @@ import { useEffect, useId, useState, type ReactNode } from 'react'
 import type {
   CockpitPayload,
   ObservabilityDatabasePerf,
-  ObservabilityHeatmapCell,
   ObservabilityLatencyBucket,
   ObservabilitySeriesPoint,
-  ObservabilityWindow,
   ProcessVitalPoint,
 } from '../types.js'
 import {
@@ -14,15 +12,12 @@ import {
   computeNiceDurationAxisMax,
   formatBytes,
   formatCompactNumber,
-  formatHeatmapWindowLabel,
   formatLatencyMs,
   formatSubMs,
   formatTokens,
   resolveApiRouteTone,
   resolveDbQueryTone,
-  resolveHeatmapLevel,
   splitTelemetryVerb,
-  WEEKDAY_LABELS,
 } from './observability-model.js'
 
 /**
@@ -176,38 +171,6 @@ export function MiniStorageMeter({
       </div>
       <span className="fb-obs-mini-meter-lbl fb-mono">
         DB {bridgePct}%
-      </span>
-    </div>
-  )
-}
-
-export function MiniRatioMeter({
-  online,
-  total,
-  healthy,
-}: {
-  readonly online: number
-  readonly total: number
-  readonly healthy: boolean
-}) {
-  const pct = total > 0 ? Math.round((online / total) * 100) : 0
-  return (
-    <div
-      className="fb-obs-mini-meter"
-      title={`在线率 ${pct}% (${online}/${total})`}
-      aria-hidden="true"
-    >
-      <div className="fb-obs-mini-meter-track">
-        {pct > 0 && (
-          <span
-            className="fb-obs-mini-meter-seg"
-            data-kind={healthy ? 'cache' : 'error'}
-            style={{ width: `${Math.max(6, pct)}%` }}
-          />
-        )}
-      </div>
-      <span className="fb-obs-mini-meter-lbl fb-mono">
-        {total > 0 ? `${pct}%` : '—'}
       </span>
     </div>
   )
@@ -1407,98 +1370,6 @@ export function LatencyHistogram({
           </div>
         )
       })}
-    </div>
-  )
-}
-
-export function ActivityHeatmap({
-  cells,
-  maxCount,
-  heatmapWindow,
-  selectedWindow,
-}: {
-  readonly cells: readonly ObservabilityHeatmapCell[]
-  readonly maxCount: number
-  readonly heatmapWindow?: ObservabilityWindow
-  readonly selectedWindow?: ObservabilityWindow
-}) {
-  const [hovered, setHovered] = useState<ObservabilityHeatmapCell | null>(null)
-  const byKey = new Map<string, ObservabilityHeatmapCell>()
-  for (const c of cells) {
-    byKey.set(`${c.dayOfWeek}:${c.hour}`, c)
-  }
-  const idleHint =
-    selectedWindow === '24h' && heatmapWindow && heatmapWindow !== '24h'
-      ? `24h 视图默认展示${formatHeatmapWindowLabel(heatmapWindow)}节律 · 悬停单元格查看时段热度与 Token 强度`
-      : '7 × 24h 活跃节律矩阵 · 悬停单元格查看时段热度与 Token 强度'
-
-  return (
-    <div className="fb-obs-heat-wrap">
-      <div className="fb-obs-heat-hud fb-num">
-        {hovered ? (
-          <span>
-            <strong>
-              {WEEKDAY_LABELS[hovered.dayOfWeek]} {String(hovered.hour).padStart(2, '0')}:00–
-              {String(hovered.hour).padStart(2, '0')}:59
-            </strong>
-            {` · ${hovered.count} 次交互`}
-            {hovered.tokens > 0 ? ` · ${formatTokens(hovered.tokens)} tok` : ''}
-          </span>
-        ) : (
-          <span>{idleHint}</span>
-        )}
-      </div>
-
-      <div className="fb-obs-heat-grid" onMouseLeave={() => setHovered(null)}>
-        <div className="fb-obs-heat-axis-row">
-          <span />
-          {Array.from({ length: 24 }, (_, h) => {
-            const show = h === 0 || h === 4 || h === 8 || h === 12 || h === 16 || h === 20 || h === 23
-            return (
-              <span
-                key={h}
-                className="fb-obs-heat-hour fb-mono"
-                data-end={h === 23 ? '' : undefined}
-              >
-                {show ? String(h).padStart(2, '0') : ''}
-              </span>
-            )
-          })}
-        </div>
-        {WEEKDAY_LABELS.map((dayLabel, dow) => (
-          <div key={dayLabel} className="fb-obs-heat-row">
-            <span className="fb-obs-heat-day">{dayLabel}</span>
-            {Array.from({ length: 24 }, (_, hour) => {
-              const cell = byKey.get(`${dow}:${hour}`) ?? {
-                dayOfWeek: dow,
-                hour,
-                count: 0,
-                tokens: 0,
-              }
-              const level = resolveHeatmapLevel(cell.count, maxCount)
-              return (
-                <button
-                  key={hour}
-                  type="button"
-                  className="fb-obs-heat-cell"
-                  data-level={level}
-                  aria-label={`${dayLabel} ${hour}点 ${cell.count}次`}
-                  onMouseEnter={() => setHovered(cell)}
-                  onFocus={() => setHovered(cell)}
-                />
-              )
-            })}
-          </div>
-        ))}
-      </div>
-
-      <div className="fb-obs-heat-foot">
-        <span className="fb-obs-muted">低频</span>
-        {[0, 1, 2, 3, 4].map((lv) => (
-          <i key={lv} className="fb-obs-heat-swatch" data-level={lv} />
-        ))}
-        <span className="fb-obs-muted">高峰</span>
-      </div>
     </div>
   )
 }

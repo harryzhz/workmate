@@ -22,6 +22,7 @@ import { PEER_COLLAB_MIGRATION } from './017-peer-collab.js'
 import { MEMBER_IDENTITY_SANDBOX_MIGRATION } from './018-member-identity-sandbox.js'
 import { MEMBER_GIT_RULES_MIGRATION } from './019-member-git-rules.js'
 import { SCHEDULE_IDENTITY_MIGRATION } from './020-schedule-identity.js'
+import { TELEMETRY_HOURLY_ROLLUPS_MIGRATION } from './021-telemetry-hourly-rollups.js'
 
 export type { SqlMigration }
 export {
@@ -45,6 +46,7 @@ export {
   MEMBER_IDENTITY_SANDBOX_MIGRATION,
   MEMBER_GIT_RULES_MIGRATION,
   SCHEDULE_IDENTITY_MIGRATION,
+  TELEMETRY_HOURLY_ROLLUPS_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -68,6 +70,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   MEMBER_IDENTITY_SANDBOX_MIGRATION,
   MEMBER_GIT_RULES_MIGRATION,
   SCHEDULE_IDENTITY_MIGRATION,
+  TELEMETRY_HOURLY_ROLLUPS_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -77,6 +80,7 @@ export const ENTITY_TABLE_NAMES = [
   'triage_context_scopes',
   'telemetry_usage_events',
   'telemetry_daily_rollups',
+  'telemetry_hourly_rollups',
   'telemetry_session_watermarks',
   'external_session_links',
   'telemetry_sender_profiles',

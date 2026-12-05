@@ -639,6 +639,14 @@ export class LarkBridgeStore {
     return this.observabilityRepo.queryAggregate(options)
   }
 
+  queryObservabilityActivityMatrix(options: {
+    readonly month?: string
+    readonly botId?: string
+    readonly nowMs?: number
+  } = {}) {
+    return this.observabilityRepo.queryActivityMatrix(options)
+  }
+
   queryWeeklyListenerComparison(botId: string, nowMs?: number) {
     return this.observabilityRepo.queryWeeklyListenerComparison(botId, nowMs)
   }

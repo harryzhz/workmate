@@ -1683,6 +1683,40 @@ export interface ObservabilityHeatmapCell {
   tokens: number
 }
 
+export interface ObservabilityActivityMonthSummary {
+  monthKey: string
+  year: number
+  month: number
+  count: number
+  tokens: number
+  activeDays: number
+}
+
+export interface ObservabilityActivityMatrixPayload {
+  generatedAtMs: number
+  scope: 'year' | 'month'
+  selectedMonth: string | null
+  rangeStartMonth: string
+  rangeEndMonth: string
+  summary: {
+    totalCount: number
+    totalTokens: number
+    activeDays: number
+    totalDays: number
+    currentStreakDays: number
+    longestStreakDays: number
+    peakCell: {
+      dayOfWeek: number
+      hour: number
+      count: number
+      tokens: number
+    } | null
+  }
+  months: ObservabilityActivityMonthSummary[]
+  maxCount: number
+  cells: ObservabilityHeatmapCell[]
+}
+
 export interface ProcessVitalPoint {
   timestampMs: number
   label: string
