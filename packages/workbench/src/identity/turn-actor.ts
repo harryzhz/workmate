@@ -19,6 +19,8 @@ export interface TurnActorLike {
   readonly originHumanOpenId?: string
   readonly originHumanUnionId?: string
   readonly originHumanName?: string
+  /** True when a coalesced batch or mid-turn steer introduced conflicting human origins. */
+  readonly originHumanAmbiguous?: boolean
 }
 
 export type ClassifiedTurnActor =
@@ -43,6 +45,10 @@ export type ClassifiedTurnActor =
     }
 
 export function classifyExecutingTurnActor(turn: TurnActorLike): ClassifiedTurnActor {
+  if (turn.originHumanAmbiguous) {
+    return { kind: 'ambiguous_batch' }
+  }
+
   const distinctUnionIds = new Set(
     (turn.batchSenderUnionIds ?? []).map((id) => id.trim()).filter(Boolean),
   )
