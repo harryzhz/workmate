@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { buildZeroCredentialGitEnvDefaults } from './git-readonly.js'
 import { writePrivateFileAtomic } from './sandbox-fs.js'
 import type {
@@ -153,6 +153,111 @@ function escapeGitConfigValue(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ').trim()
 }
 
+const VALID_GH_HOST_RE = /^[a-zA-Z0-9.-]+(?::\d+)?$/
+
+function quotePosixShellArg(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+function isExecutableFile(candidate: string): boolean {
+  if (!existsSync(candidate)) return false
+  if (process.platform === 'win32') return true
+  try {
+    accessSync(candidate, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve a host binary on `PATH` after stripping `shimsDir` so helper commands
+ * embedded into sandbox configs invoke the real CLI rather than recursing into a shim.
+ */
+export function resolveRealBinaryOnPath(
+  binary: string,
+  rawPath: string | undefined,
+  shimsDir: string,
+): string | undefined {
+  const cleanBinary = binary.trim()
+  if (!cleanBinary) return undefined
+  if (isAbsolute(cleanBinary) || cleanBinary.includes('/') || cleanBinary.includes('\\')) {
+    return isExecutableFile(cleanBinary) ? cleanBinary : undefined
+  }
+  const cleanPath = stripShimsDirFromPath(rawPath, shimsDir)
+  if (!cleanPath) return undefined
+  const suffixes =
+    process.platform === 'win32'
+      ? cleanBinary.includes('.')
+        ? ['']
+        : ['.exe', '.cmd', '.bat', '']
+      : ['']
+  for (const dir of cleanPath.split(delimiter)) {
+    const trimmedDir = dir.trim()
+    if (!trimmedDir) continue
+    for (const suffix of suffixes) {
+      const candidate = join(trimmedDir, `${cleanBinary}${suffix}`)
+      if (isExecutableFile(candidate)) return candidate
+    }
+  }
+  return undefined
+}
+
+/**
+ * Parse authenticated hostnames from a member sandbox's `gh/hosts.yml`.
+ * Returns HTTPS credential scope URLs (including `https://gist.github.com` for `github.com`).
+ */
+export function parseGhAuthenticatedCredentialUrls(ghConfigDir: string): string[] {
+  const hostsPath = join(ghConfigDir, 'hosts.yml')
+  if (!existsSync(hostsPath)) return []
+  let raw: string
+  try {
+    raw = readFileSync(hostsPath, 'utf8')
+  } catch {
+    return []
+  }
+  const urls: string[] = []
+  const seen = new Set<string>()
+  const addUrl = (url: string) => {
+    if (!seen.has(url)) {
+      seen.add(url)
+      urls.push(url)
+    }
+  }
+  for (const rawLine of raw.split(/\r?\n/)) {
+    if (!rawLine || /^\s/.test(rawLine)) continue
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---') continue
+    const colonIdx = trimmed.indexOf(':')
+    if (colonIdx <= 0) continue
+    const host = trimmed.slice(0, colonIdx).trim().replace(/^['"]|['"]$/g, '')
+    if (!VALID_GH_HOST_RE.test(host) || host.startsWith('.') || host.endsWith('.')) continue
+    addUrl(`https://${host}`)
+    if (host.toLowerCase() === 'github.com') {
+      addUrl('https://gist.github.com')
+    }
+  }
+  return urls
+}
+
+export interface GhGitCredentialBinding {
+  readonly ghConfigDir: string
+  readonly credentialUrls: readonly string[]
+  readonly helperCommand: string
+}
+
+export function buildGhGitCredentialHelperCommand(
+  ghBinaryPath: string,
+  ghConfigDir: string,
+): string {
+  return `!GH_CONFIG_DIR=${quotePosixShellArg(ghConfigDir)} GH_PROMPT_DISABLED=1 ${quotePosixShellArg(ghBinaryPath)} auth git-credential`
+}
+
+export interface SyncSandboxGitConfigOptions {
+  readonly hostHomeOverride?: string
+  readonly ghCredential?: GhGitCredentialBinding
+}
+
 function normalizeGitDirPattern(rawPattern: string, hostHome: string): string {
   const trimmed = rawPattern.trim()
   const expanded =
@@ -178,10 +283,14 @@ export function syncSandboxGitConfig(
   member: MemberIdentityRecord,
   paths: SandboxPaths,
   tool: IdentityToolConfig,
-  hostHomeOverride?: string,
+  optionsOrHostHome?: string | SyncSandboxGitConfigOptions,
 ): string {
+  const syncOptions: SyncSandboxGitConfigOptions =
+    typeof optionsOrHostHome === 'string'
+      ? { hostHomeOverride: optionsOrHostHome }
+      : (optionsOrHostHome ?? {})
   const hostHome =
-    hostHomeOverride?.trim() || process.env.WORKMATE_HOST_HOME?.trim() || homedir()
+    syncOptions.hostHomeOverride?.trim() || process.env.WORKMATE_HOST_HOME?.trim() || homedir()
   const lines: string[] = [
     '# Managed by WorkMate member identity sandbox — do not edit manually.',
   ]
@@ -203,6 +312,15 @@ export function syncSandboxGitConfig(
       paths,
     )
     lines.push(`\thelper = "${escapeGitConfigValue(expandedHelper)}"`)
+  }
+
+  const ghCredential = syncOptions.ghCredential
+  if (ghCredential && ghCredential.credentialUrls.length > 0 && ghCredential.helperCommand.trim()) {
+    for (const url of ghCredential.credentialUrls) {
+      lines.push(`[credential "${escapeGitConfigValue(url)}"]`)
+      lines.push('\thelper =')
+      lines.push(`\thelper = "${escapeGitConfigValue(ghCredential.helperCommand)}"`)
+    }
   }
 
   // Synchronize per-member conditional Git override rules (`[includeIf ...]`)
@@ -230,6 +348,13 @@ export function syncSandboxGitConfig(
       ruleLines.push('[credential]')
       ruleLines.push('\thelper =')
       ruleLines.push(`\thelper = "${escapeGitConfigValue(expandedRuleHelper)}"`)
+      if (ghCredential && ghCredential.credentialUrls.length > 0) {
+        for (const url of ghCredential.credentialUrls) {
+          ruleLines.push(`[credential "${escapeGitConfigValue(url)}"]`)
+          ruleLines.push('\thelper =')
+          ruleLines.push(`\thelper = "${escapeGitConfigValue(expandedRuleHelper)}"`)
+        }
+      }
     }
     ruleLines.push('')
     writePrivateFileAtomic(ruleFilePath, ruleLines.join('\n'), 0o600)
@@ -376,11 +501,41 @@ export class ToolAdapterEngine {
     return env
   }
 
+  /**
+   * Resolves a host-scoped Git credential binding backed strictly by this member's
+   * isolated `gh` sandbox directory when `gh` is enabled, authorized for the member,
+   * has logged-in hosts in `hosts.yml`, and a real host `gh` binary exists on PATH.
+   */
+  resolveGhGitCredentialBinding(
+    config: IdentitySandboxConfig,
+    paths: SandboxPaths,
+    ghAuthorized: boolean,
+  ): GhGitCredentialBinding | undefined {
+    if (!ghAuthorized) return undefined
+    const ghTool = config.tools.find((t) => t.mode === 'gh' && t.enabled)
+    if (!ghTool) return undefined
+    const ghConfigDir = join(paths.xdgConfigDir, 'gh')
+    const credentialUrls = parseGhAuthenticatedCredentialUrls(ghConfigDir)
+    if (credentialUrls.length === 0) return undefined
+    const ghBinaryPath = resolveRealBinaryOnPath(
+      ghTool.name,
+      this.baseEnv.PATH,
+      this.shimsDir,
+    )
+    if (!ghBinaryPath) return undefined
+    return {
+      ghConfigDir,
+      credentialUrls,
+      helperCommand: buildGhGitCredentialHelperCommand(ghBinaryPath, ghConfigDir),
+    }
+  }
+
   async resolveToolEnv(options: {
     readonly config: IdentitySandboxConfig
     readonly tool: IdentityToolConfig
     readonly member: MemberIdentityRecord
     readonly paths: SandboxPaths
+    readonly ghAuthorized?: boolean
     readonly signal?: AbortSignal
     readonly visited?: ReadonlySet<string>
   }): Promise<ResolvedAdapterEnv> {
@@ -427,11 +582,24 @@ export class ToolAdapterEngine {
       }
 
       case 'git': {
-        const gitConfigPath = syncSandboxGitConfig(member, paths, tool)
+        const ghCredential = this.resolveGhGitCredentialBinding(
+          config,
+          paths,
+          Boolean(options.ghAuthorized),
+        )
+        const gitConfigPath = syncSandboxGitConfig(member, paths, tool, {
+          ...(ghCredential ? { ghCredential } : {}),
+        })
         envSet.GIT_CONFIG_GLOBAL = gitConfigPath
         envSet.GIT_CONFIG_NOSYSTEM = '1'
         envSet.GIT_TERMINAL_PROMPT = '0'
         envSet.GIT_SSH_COMMAND = buildSandboxedGitSshCommand(paths.sshDir)
+        if (ghCredential) {
+          envSet.GH_CONFIG_DIR = ghCredential.ghConfigDir
+          envSet.GH_PROMPT_DISABLED = '1'
+        } else {
+          envUnset.add('GH_CONFIG_DIR')
+        }
         envUnset.add('SSH_AUTH_SOCK')
         // Unset inherited author/committer env vars rather than forcing them so Git follows
         // native precedence: repo-local `.git/config` > member sandbox `[includeIf ...]` rules
