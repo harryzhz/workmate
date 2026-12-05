@@ -633,15 +633,25 @@ export class ObservabilityService {
       })
       .slice(0, 12)
       .map((e) => {
-        if (!e.chatId) return e
-        if (isInternalChatId(e.chatId)) {
-          return { ...e, chatName: e.chatId.startsWith('dream:') ? 'Auto-Dream' : '系统任务' }
+        const bot = botsById.get(e.botId)
+        const botDisplay = e.botName?.trim() || bot?.name || e.botId
+        let nextChatName = e.chatName
+        if (e.chatId) {
+          if (isInternalChatId(e.chatId)) {
+            nextChatName = e.chatId.startsWith('dream:') ? 'Auto-Dream' : '系统任务'
+          } else if (!isReadableChatName(e.chatName, e.chatId)) {
+            const resolved = this.host.store.resolveChatTarget?.(e.botId, e.chatId)
+            nextChatName = resolved ? formatChatDisplayName(resolved) : '未命名群聊'
+          }
         }
-        if (isReadableChatName(e.chatName, e.chatId)) return e
-        const resolved = this.host.store.resolveChatTarget?.(e.botId, e.chatId)
+        const nextSummary = /\bcli_[a-zA-Z0-9_-]+\b/.test(e.summary)
+          ? e.summary.replace(/\bcli_[a-zA-Z0-9_-]+\b/g, botDisplay)
+          : e.summary
+        if (nextChatName === e.chatName && nextSummary === e.summary) return e
         return {
           ...e,
-          chatName: resolved ? formatChatDisplayName(resolved) : '未命名群聊',
+          ...(nextChatName ? { chatName: nextChatName } : {}),
+          summary: nextSummary,
         }
       })
 
