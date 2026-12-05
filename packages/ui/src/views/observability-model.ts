@@ -512,6 +512,16 @@ export function computeNiceAxisMax(rawMax: number): number {
   return nice * pow
 }
 
+/**
+ * Compute an even integer axis maximum for 3-tick count charts (`0`, `max / 2`, `max`)
+ * so small maxima (e.g. 1, 3, 5) never produce fractional or duplicated midpoint ticks.
+ */
+export function computeNiceCountAxisMax(rawMax: number): number {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 2
+  if (rawMax <= 10) return Math.ceil(rawMax / 2) * 2
+  return computeNiceAxisMax(rawMax)
+}
+
 const NICE_DURATION_MS_STEPS = [
   1_000,
   2_000,
