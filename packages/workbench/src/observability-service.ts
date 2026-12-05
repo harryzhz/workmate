@@ -29,7 +29,11 @@ import type {
   ObservabilityActivityMatrixPayload,
   ObservabilityBotRow,
   ObservabilityListenerReflection,
+  ObservabilityMemoryInsightDetail,
   ObservabilityPayload,
+  ObservabilityProactiveAutomationDetail,
+  ObservabilityRecentDreamItem,
+  ObservabilityTriggerBreakdown,
   ObservabilityWindow,
   ProcessVitalPoint,
   StorageCategoryEntry,
@@ -561,9 +565,24 @@ export class ObservabilityService {
         ? Math.round(((cur.triageSilent + cur.triageQuickReply) / cur.triageTotal) * 1000) / 10
         : 0
 
-    const memoryStats = this.host.store.getMemorySummaryStats(botId || undefined)
-    const reminders = this.host.store.listReminders('active').filter((r) => !botId || r.origin.botId === botId)
-    const pendingConfirmReminders = reminders.filter((r) => r.status === 'pending_confirm').length
+    const memoryDetailRaw = this.host.store.getMemoryObservabilityDetail({
+      ...(botId ? { botId } : {}),
+      fromMs: agg.fromMs,
+      toMs: agg.toMs,
+      topLimit: 6,
+    })
+    const allReminders = this.host.store
+      .listReminders('all')
+      .filter((r) => !botId || r.origin.botId === botId)
+    const activeReminders = allReminders.filter((r) => r.status !== 'archived' && !r.archivedAtMs)
+    const pendingConfirmReminders = activeReminders.filter((r) => r.status === 'pending_confirm').length
+    const delegationReminders = activeReminders.filter((r) => r.kind === 'delegation').length
+    const archivedRemindersInWindow = allReminders.filter(
+      (r) =>
+        typeof r.archivedAtMs === 'number' &&
+        r.archivedAtMs >= agg.fromMs &&
+        r.archivedAtMs < agg.toMs,
+    ).length
 
     // Technical metrics
     const curLat = calcPercentiles(cur.latencies)
@@ -650,6 +669,18 @@ export class ObservabilityService {
       ? { ...agg.listeners, latestReflection }
       : agg.listeners
 
+    const proactiveDetails = this.buildProactiveDetails({
+      botId,
+      fromMs: agg.fromMs,
+      toMs: agg.toMs,
+      botsById,
+      triggers: agg.triggers,
+      dreamSessions,
+      memoryDetailRaw,
+      delegationReminders,
+      archivedRemindersInWindow,
+    })
+
     return {
       generatedAtMs: nowMs,
       window: agg.window,
@@ -710,12 +741,14 @@ export class ObservabilityService {
           scheduleRuns: cur.scheduleRuns,
           reminderRuns: cur.reminderRuns,
           dreamRuns: cur.dreamRuns,
-          activeReminders: reminders.length,
+          activeReminders: activeReminders.length,
           pendingConfirmReminders,
           configuredSchedules: this.host.getConfiguredScheduleCount(),
-          activeMemories: memoryStats.activeCount,
-          pinnedMemories: memoryStats.pinnedCount,
-          totalMemoryRecalls: memoryStats.totalRecalls,
+          activeMemories: memoryDetailRaw.activeCount,
+          pinnedMemories: memoryDetailRaw.pinnedCount,
+          totalMemoryRecalls: memoryDetailRaw.totalRecalls,
+          memoryDetail: proactiveDetails.memoryDetail,
+          automationDetail: proactiveDetails.automationDetail,
         },
         models: agg.models,
         agents: agg.agents,
@@ -1305,6 +1338,132 @@ export class ObservabilityService {
   }
 
   // ── Process Vitals Sampler ────────────────────────────────────────────────
+
+  private buildProactiveDetails(params: {
+    readonly botId: string
+    readonly fromMs: number
+    readonly toMs: number
+    readonly botsById: ReadonlyMap<string, { readonly name: string }>
+    readonly triggers: readonly ObservabilityTriggerBreakdown[]
+    readonly dreamSessions: ReturnType<LarkBridgeStore['listDreamSessions']>
+    readonly memoryDetailRaw: ReturnType<LarkBridgeStore['getMemoryObservabilityDetail']>
+    readonly delegationReminders: number
+    readonly archivedRemindersInWindow: number
+  }): {
+    readonly memoryDetail: ObservabilityMemoryInsightDetail
+    readonly automationDetail: ObservabilityProactiveAutomationDetail
+  } {
+    const {
+      botId,
+      fromMs,
+      toMs,
+      botsById,
+      triggers,
+      dreamSessions,
+      memoryDetailRaw,
+      delegationReminders,
+      archivedRemindersInWindow,
+    } = params
+
+    const memoryDetail: ObservabilityMemoryInsightDetail = {
+      supersededCount: memoryDetailRaw.supersededCount,
+      archivedCount: memoryDetailRaw.archivedCount,
+      createdInWindow: memoryDetailRaw.createdInWindow,
+      updatedInWindow: memoryDetailRaw.updatedInWindow,
+      recalledEntriesCount: memoryDetailRaw.recalledEntriesCount,
+      recalledInWindowCount: memoryDetailRaw.recalledInWindowCount,
+      recallCoveragePct: memoryDetailRaw.recallCoveragePct,
+      byType: memoryDetailRaw.byType,
+      byScope: memoryDetailRaw.byScope,
+      topRecalled: memoryDetailRaw.topRecalled.map((item) => ({
+        ...item,
+        botName: botsById.get(item.botId)?.name ?? item.botId,
+      })),
+    }
+
+    const scheduleBindings = this.host.store.listScheduleBindings().filter((s) => {
+      if (!botId) return true
+      return s.targets.some((t) => t.botId === botId)
+    })
+    const activeSchedules = scheduleBindings.filter((s) => s.enabled).length
+    const pausedSchedules = scheduleBindings.length - activeSchedules
+
+    const triggerTokens = (name: string) =>
+      triggers.find((t) => t.trigger === name)?.totalTokens ?? 0
+
+    let dreamRuns = 0
+    let dreamSucceeded = 0
+    let dreamFailed = 0
+    let dreamMemoryUpdated = 0
+    let dreamNoChange = 0
+    let processedSessions = 0
+    let createdMemories = 0
+    let updatedMemories = 0
+    let supersededMemories = 0
+    let verifiedMemories = 0
+
+    const recentDreams: ObservabilityRecentDreamItem[] = []
+    for (const ds of dreamSessions) {
+      if (botId && ds.botId !== botId) continue
+      const ts = ds.lastActivityMs || ds.createdAtMs
+      if (ts >= fromMs && ts < toMs) {
+        dreamRuns += 1
+        if (ds.status === 'succeeded') dreamSucceeded += 1
+        else if (ds.status === 'failed') dreamFailed += 1
+        if (ds.outcome === 'memory_updated') dreamMemoryUpdated += 1
+        else if (ds.outcome === 'no_change') dreamNoChange += 1
+        processedSessions += ds.processedCount || 0
+        createdMemories += ds.memoryStats?.created ?? 0
+        updatedMemories += ds.memoryStats?.updated ?? 0
+        supersededMemories += ds.memoryStats?.superseded ?? 0
+        verifiedMemories += ds.memoryStats?.verified ?? 0
+      }
+      if (recentDreams.length < 6) {
+        recentDreams.push({
+          sessionId: ds.sessionId,
+          botId: ds.botId,
+          botName: ds.botName || botsById.get(ds.botId)?.name || ds.botId,
+          dateKey: ds.dateKey,
+          status: ds.status,
+          ...(ds.outcome ? { outcome: ds.outcome } : {}),
+          processedCount: ds.processedCount || 0,
+          ...(ds.durationMs !== undefined ? { durationMs: ds.durationMs } : {}),
+          createdMemories: ds.memoryStats?.created ?? 0,
+          updatedMemories: ds.memoryStats?.updated ?? 0,
+          supersededMemories: ds.memoryStats?.superseded ?? 0,
+          verifiedMemories: ds.memoryStats?.verified ?? 0,
+          ...(ds.summary?.trim() ? { summary: ds.summary.trim() } : {}),
+          lastActivityMs: ds.lastActivityMs,
+        })
+      }
+    }
+
+    return {
+      memoryDetail,
+      automationDetail: {
+        activeSchedules,
+        pausedSchedules,
+        scheduleTokens: triggerTokens('schedule'),
+        reminderTokens: triggerTokens('reminder'),
+        dreamTokens: triggerTokens('dreaming'),
+        delegationReminders,
+        archivedRemindersInWindow,
+        dreamInWindow: {
+          runs: dreamRuns,
+          succeeded: dreamSucceeded,
+          failed: dreamFailed,
+          memoryUpdated: dreamMemoryUpdated,
+          noChange: dreamNoChange,
+          processedSessions,
+          createdMemories,
+          updatedMemories,
+          supersededMemories,
+          verifiedMemories,
+        },
+        recentDreams,
+      },
+    }
+  }
 
   private sampleVitalsNow(): void {
     const nowMs = Date.now()

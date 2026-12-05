@@ -1,4 +1,5 @@
 import type {
+  ObservabilityActivityDayPoint,
   ObservabilityActivityMatrixPayload,
   ObservabilityActivityMonthSummary,
   ObservabilityHeatmapCell,
@@ -276,20 +277,32 @@ export function queryActivityMatrixData(
   const scope: 'year' | 'month' = selectedMonth ? 'month' : 'year'
 
   const todayParts = extractLocalHourParts(nowMs)
+  const todayDate = new Date(nowMs)
+  // Calendar heatmap starts on the Sunday 52 full weeks prior to today's week (53 columns x 7 rows)
+  const calStart = new Date(
+    todayDate.getFullYear(),
+    todayDate.getMonth(),
+    todayDate.getDate() - todayDate.getDay() - 52 * 7,
+  )
+  const calendarStartDay = `${calStart.getFullYear()}-${pad2(calStart.getMonth() + 1)}-${pad2(calStart.getDate())}`
+  const calendarStartMonth = calendarStartDay.slice(0, 7)
+  const queryStartMonth = calendarStartMonth < rangeStartMonth ? calendarStartMonth : rangeStartMonth
+  const queryStartDay = `${queryStartMonth}-01` < calendarStartDay ? `${queryStartMonth}-01` : calendarStartDay
+
   const botClause = botId ? ' AND bot_id = ?' : ''
   const botParams: Array<string> = botId ? [botId] : []
 
-  // 1. Per-day totals across the rolling 12-month range from hourly rollups
+  // 1. Per-day totals across the rolling 12-month / 53-week range from hourly rollups
   const hourlyDayRows = db
     .prepare(
       `SELECT day_key, month_key,
               COALESCE(SUM(activity_count), 0) AS cnt,
               COALESCE(SUM(total_tokens), 0) AS tok
        FROM telemetry_hourly_rollups
-       WHERE month_key >= ? AND month_key <= ?${botClause}
+       WHERE day_key >= ? AND day_key <= ?${botClause}
        GROUP BY day_key, month_key`,
     )
-    .all(rangeStartMonth, rangeEndMonth, ...botParams) as Array<{
+    .all(queryStartDay, todayParts.dayKey, ...botParams) as Array<{
     day_key: string
     month_key: string
     cnt: number | null
@@ -297,7 +310,6 @@ export function queryActivityMatrixData(
   }>
 
   // Merge historical >90d daily rollups for days not yet represented in hourly rollups
-  const rangeStartDay = `${rangeStartMonth}-01`
   const dailyFallbackRows = db
     .prepare(
       `SELECT day_key,
@@ -307,7 +319,7 @@ export function queryActivityMatrixData(
        WHERE day_key >= ? AND day_key <= ?${botClause}
        GROUP BY day_key`,
     )
-    .all(rangeStartDay, todayParts.dayKey, ...botParams) as Array<{
+    .all(queryStartDay, todayParts.dayKey, ...botParams) as Array<{
     day_key: string
     cnt: number | null
     tok: number | null
@@ -323,7 +335,6 @@ export function queryActivityMatrixData(
   for (const r of dailyFallbackRows) {
     if (dayTotals.has(r.day_key)) continue
     const monthKey = r.day_key.slice(0, 7)
-    if (!validMonths.has(monthKey)) continue
     const count = Number(r.cnt) || 0
     const tokens = Number(r.tok) || 0
     if (count <= 0 && tokens <= 0) continue
@@ -420,16 +431,29 @@ export function queryActivityMatrixData(
     }
   }
 
-  // 4. Scope summary (active days, streaks, totals)
+  // 4. Scope summary (active days, streaks, totals) & daily series for 53-week calendar grid
   const scopedActiveDays: string[] = []
   let scopedDayCount = 0
   let scopedDayTokens = 0
+  const days: ObservabilityActivityDayPoint[] = []
   for (const [dayKey, entry] of dayTotals.entries()) {
-    if (selectedMonth && entry.monthKey !== selectedMonth) continue
+    if (dayKey >= calendarStartDay && dayKey <= todayParts.dayKey) {
+      days.push({
+        dayKey,
+        count: entry.count,
+        tokens: entry.tokens,
+      })
+    }
+    if (selectedMonth) {
+      if (entry.monthKey !== selectedMonth) continue
+    } else if (!validMonths.has(entry.monthKey)) {
+      continue
+    }
     scopedActiveDays.push(dayKey)
     scopedDayCount += entry.count
     scopedDayTokens += entry.tokens
   }
+  days.sort((a, b) => (a.dayKey < b.dayKey ? -1 : a.dayKey > b.dayKey ? 1 : 0))
 
   const includeCurrentStreak = !selectedMonth || selectedMonth === rangeEndMonth
   const streaks = computeActivityStreaks(scopedActiveDays, todayParts.dayKey, includeCurrentStreak)
@@ -441,6 +465,8 @@ export function queryActivityMatrixData(
     selectedMonth,
     rangeStartMonth,
     rangeEndMonth,
+    rangeStartDay: calendarStartDay,
+    rangeEndDay: todayParts.dayKey,
     summary: {
       totalCount: Math.max(matrixTotalCount, scopedDayCount),
       totalTokens: Math.max(matrixTotalTokens, scopedDayTokens),
@@ -451,6 +477,7 @@ export function queryActivityMatrixData(
       peakCell,
     },
     months: monthSummaries,
+    days,
     maxCount,
     cells,
   }

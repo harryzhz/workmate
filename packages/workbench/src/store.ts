@@ -597,6 +597,15 @@ export class LarkBridgeStore {
     return this.memoryRepo.getSummaryStats(botId)
   }
 
+  getMemoryObservabilityDetail(options: {
+    readonly botId?: string
+    readonly fromMs: number
+    readonly toMs: number
+    readonly topLimit?: number
+  }) {
+    return this.memoryRepo.getObservabilityDetail(options)
+  }
+
   // ── Telemetry, Audit & View Projections ──────────────────────────────────
 
   getObservabilityInstalledAtMs(): number {
