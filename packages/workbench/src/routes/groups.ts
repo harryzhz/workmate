@@ -111,7 +111,10 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       const deleted = manager.store.deleteGroup(botId, chatId)
       manager.cancelDisabledTurns?.(botId, chatId)
       manager.sessionViewer?.invalidateAccess()
-      return ok({ ok: deleted }, deleted ? 200 : 404)
+      return ok(
+        deleted ? { ok: true } : { ok: false, error: 'group_not_found' },
+        deleted ? 200 : 404,
+      )
     },
   },
 ]
