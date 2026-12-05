@@ -366,7 +366,13 @@ function createPersistentHostFixture() {
 }
 
 function makeMockTransport() {
-  const sentReplies: Array<{ chatId: string; replyToMessageId?: string; text?: string; card?: unknown }> = []
+  const sentReplies: Array<{
+    chatId: string
+    replyToMessageId?: string
+    text?: string
+    post?: { zh_cn?: { content?: Array<Array<{ tag?: string; text?: string }>> } }
+    card?: unknown
+  }> = []
   const removedReactions: Array<{ messageId: string; reactionId: string }> = []
   const createdCots: Array<Record<string, unknown>> = []
   const appendedCots: Array<{ cotId: string; messageId: string; events: readonly { event_type: string; content: string }[] }> = []
@@ -377,10 +383,18 @@ function makeMockTransport() {
     removeReaction: vi.fn(async (messageId: string, reactionId: string) => {
       removedReactions.push({ messageId, reactionId })
     }),
-    sendReply: vi.fn(async (input: { chatId: string; replyToMessageId?: string; text?: string; card?: unknown }) => {
-      sentReplies.push(input)
-      return { messageId: `om_reply_${sentReplies.length}`, rootId: input.replyToMessageId }
-    }),
+    sendReply: vi.fn(
+      async (input: {
+        chatId: string
+        replyToMessageId?: string
+        text?: string
+        post?: { zh_cn?: { content?: Array<Array<{ tag?: string; text?: string }>> } }
+        card?: unknown
+      }) => {
+        sentReplies.push(input)
+        return { messageId: `om_reply_${sentReplies.length}`, rootId: input.replyToMessageId }
+      },
+    ),
     createCotMessage: vi.fn(async (opts: Record<string, unknown>) => {
       createdCots.push(opts)
       return { cotId: `cot_hot_${createdCots.length}`, messageId: `om_cot_hot_${createdCots.length}` }
@@ -707,6 +721,11 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       '进度 3：单测全部通过',
       '全部改造完成，结果正常！',
     ])
+    expect(tV2.sentReplies[0]?.post).toBeUndefined()
+    expect(tV2.sentReplies[1]?.post).toBeUndefined()
+    const recoveredFooterBlocks = tV2.sentReplies[2]?.post?.zh_cn?.content ?? []
+    expect(recoveredFooterBlocks[1]?.[0]).toEqual({ tag: 'hr' })
+    expect(recoveredFooterBlocks[2]?.[0]?.text).toMatch(/^> .*AI 可能出错/)
     expect(tV2.removedReactions).toEqual([{ messageId: 'om_hot_1', reactionId: 'rx_hot_1' }])
 
     // Now the queued second message executes cleanly as turn 2

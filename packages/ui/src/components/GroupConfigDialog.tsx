@@ -815,13 +815,6 @@ function GroupConversationAndMessageSection({
       ? `跟随数字伙伴（${bot.idleCloseMinutes} 分钟）`
       : '跟随数字伙伴（不自动归档）'
 
-  const effectiveFormat =
-    (draft.replyFormat ?? 'inherit') === 'inherit'
-      ? bot.useInteractiveCard
-        ? 'card'
-        : 'text'
-      : draft.replyFormat
-  const effectiveUseCard = effectiveFormat === 'card'
   const effectiveSessionLink =
     (draft.dshSessionLinkInCard ?? 'inherit') === 'inherit'
       ? bot.dshSessionLinkInCard
@@ -897,6 +890,13 @@ function GroupConversationAndMessageSection({
           onChange={(replyMode) => patch({ replyMode })}
         />
       </SettingRow>
+      <SettingRow title="回复格式">
+        <SelectMenu
+          value={draft.replyFormat ?? 'inherit'}
+          options={withInherit(REPLY_FORMATS, bot.useInteractiveCard ? 'card' : 'text')}
+          onChange={(replyFormat) => patch({ replyFormat })}
+        />
+      </SettingRow>
       <SettingRow title="收到消息时的表情">
         <SelectMenu
           value={draft.receivedReactionEmoji || 'inherit'}
@@ -936,83 +936,72 @@ function GroupConversationAndMessageSection({
         />
       </SettingRow>
 
-      <GroupTitle>消息卡片</GroupTitle>
-      <SettingRow title="使用消息卡片">
+      <GroupTitle>回复底栏</GroupTitle>
+      <SettingRow title="附带会话链接">
         <SelectMenu
-          value={draft.replyFormat ?? 'inherit'}
-          options={withInherit(REPLY_FORMATS, bot.useInteractiveCard ? 'card' : 'text')}
-          onChange={(replyFormat) => patch({ replyFormat })}
+          value={draft.dshSessionLinkInCard ?? 'inherit'}
+          options={withInherit(BINARY_SWITCH_MODES, bot.dshSessionLinkInCard ? 'on' : 'off')}
+          onChange={(dshSessionLinkInCard) => patch({ dshSessionLinkInCard })}
         />
       </SettingRow>
-      {effectiveUseCard && (
-        <>
-          <SettingRow title="附带会话链接">
+      {effectiveSessionLink && (
+        <NestedSettings>
+          <SettingRow title="允许群成员只读查看">
             <SelectMenu
-              value={draft.dshSessionLinkInCard ?? 'inherit'}
-              options={withInherit(BINARY_SWITCH_MODES, bot.dshSessionLinkInCard ? 'on' : 'off')}
-              onChange={(dshSessionLinkInCard) => patch({ dshSessionLinkInCard })}
-            />
-          </SettingRow>
-          {effectiveSessionLink && (
-            <NestedSettings>
-              <SettingRow title="允许群成员只读查看">
-                <SelectMenu
-                  value={draft.sessionLinkGuestReadOnly ?? 'inherit'}
-                  options={withInherit(
-                    BINARY_SWITCH_MODES,
-                    bot.sessionLinkGuestReadOnly ? 'on' : 'off',
-                  )}
-                  onChange={(sessionLinkGuestReadOnly) => patch({ sessionLinkGuestReadOnly })}
-                />
-              </SettingRow>
-            </NestedSettings>
-          )}
-          <SettingRow title="显示模型信息">
-            <SelectMenu
-              value={draft.replyFooterModel ?? 'inherit'}
+              value={draft.sessionLinkGuestReadOnly ?? 'inherit'}
               options={withInherit(
                 BINARY_SWITCH_MODES,
-                bot.replyFooterEnabled && bot.replyFooterModel ? 'on' : 'off',
+                bot.sessionLinkGuestReadOnly ? 'on' : 'off',
               )}
-              onChange={(replyFooterModel) => patch({ replyFooterModel })}
+              onChange={(sessionLinkGuestReadOnly) => patch({ sessionLinkGuestReadOnly })}
             />
           </SettingRow>
-          <SettingRow
-            title="卡片底部签名"
-            desc={signatureMode === 'inherit' && botSignature ? `当前继承：「${botSignature}」` : undefined}
-          >
-            <SelectMenu
-              value={signatureMode}
-              options={[
-                {
-                  value: 'inherit',
-                  label: botSignature ? '跟随数字伙伴（已设签名）' : '跟随数字伙伴（不展示）',
-                },
-                { value: 'custom', label: '自定义签名' },
-                { value: 'off', label: '不展示' },
-              ]}
-              onChange={(nextMode) =>
-                patch({
-                  signatureMode: nextMode,
-                  ...(nextMode === 'custom' && !(draft.signature ?? '').trim() && botSignature
-                    ? { signature: botSignature }
-                    : {}),
-                })
-              }
-            />
-          </SettingRow>
-          {signatureMode === 'custom' && (
-            <NestedSettings>
-              <SettingRow title="签名内容">
-                <TextField
-                  value={draft.signature ?? ''}
-                  onChange={(signature) => patch({ signature })}
-                  placeholder={bot.signature.trim() || '例如 AI 回复仅供参考'}
-                />
-              </SettingRow>
-            </NestedSettings>
+        </NestedSettings>
+      )}
+      <SettingRow title="显示模型信息">
+        <SelectMenu
+          value={draft.replyFooterModel ?? 'inherit'}
+          options={withInherit(
+            BINARY_SWITCH_MODES,
+            bot.replyFooterEnabled && bot.replyFooterModel ? 'on' : 'off',
           )}
-        </>
+          onChange={(replyFooterModel) => patch({ replyFooterModel })}
+        />
+      </SettingRow>
+      <SettingRow
+        title="底部签名"
+        desc={signatureMode === 'inherit' && botSignature ? `当前继承：「${botSignature}」` : undefined}
+      >
+        <SelectMenu
+          value={signatureMode}
+          options={[
+            {
+              value: 'inherit',
+              label: botSignature ? '跟随数字伙伴（已设签名）' : '跟随数字伙伴（不展示）',
+            },
+            { value: 'custom', label: '自定义签名' },
+            { value: 'off', label: '不展示' },
+          ]}
+          onChange={(nextMode) =>
+            patch({
+              signatureMode: nextMode,
+              ...(nextMode === 'custom' && !(draft.signature ?? '').trim() && botSignature
+                ? { signature: botSignature }
+                : {}),
+            })
+          }
+        />
+      </SettingRow>
+      {signatureMode === 'custom' && (
+        <NestedSettings>
+          <SettingRow title="签名内容">
+            <TextField
+              value={draft.signature ?? ''}
+              onChange={(signature) => patch({ signature })}
+              placeholder={bot.signature.trim() || '例如 AI 回复仅供参考'}
+            />
+          </SettingRow>
+        </NestedSettings>
       )}
     </>
   )

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildLarkPostPayload,
   buildReplyCard,
+  buildReplyPost,
   formatMarkdownForLarkCard,
   formatMarkdownForLarkPost,
   LarkBotConfigSchema,
@@ -179,5 +180,60 @@ describe('Feishu Markdown fenced code block and list normalization', () => {
     }
     expect(post.zh_cn.content[0]?.[0]?.text).toContain('\n    - 二级无序项 A\n')
     expect(post.zh_cn.content[0]?.[0]?.text).not.toContain('\n        - 二级无序项 A\n')
+  })
+
+  it('builds rich-text post replies with hr divider and muted blockquote footer matching card labels', () => {
+    const bot = createBot()
+    const post = buildReplyPost({
+      markdown: '已完成排查，核心结论如下。',
+      bot,
+      modelLabel: 'Codex (ark-proxy) · GPT-6.1-Sol (xhigh)',
+      sessionUrl: 'http://127.0.0.1:3980/#session=s1',
+    }) as {
+      zh_cn: { content: Array<Array<{ tag: string; text?: string; emoji_type?: string }>> }
+    }
+
+    expect(post.zh_cn.content).toEqual([
+      [{ tag: 'md', text: '已完成排查，核心结论如下。' }],
+      [{ tag: 'hr' }],
+      [
+        {
+          tag: 'md',
+          text: '> AI 可能出错，请谨慎判断结果~ · Codex (ark-proxy) · GPT-6.1-Sol (xhigh) · [在 WorkMate 接管会话](http://127.0.0.1:3980/#session=s1)',
+        },
+      ],
+    ])
+
+    // Preserves native emotion paragraphs when body uses Feishu bracket emojis
+    const emotionPost = buildReplyPost({
+      markdown: '收到，马上处理[敲键盘]',
+      bot: {
+        ...bot,
+        dshSessionLinkInCard: false,
+        signature: '第一行\n第二行',
+      },
+      modelLabel: 'DemoModel',
+    }) as {
+      zh_cn: { content: Array<Array<{ tag: string; text?: string; emoji_type?: string }>> }
+    }
+    expect(emotionPost.zh_cn.content).toEqual([
+      [
+        { tag: 'text', text: '收到，马上处理' },
+        { tag: 'emotion', emoji_type: 'Typing' },
+      ],
+      [{ tag: 'hr' }],
+      [{ tag: 'md', text: '> 第一行 第二行 · DemoModel' }],
+    ])
+
+    // Omits divider and footer when all footer items are disabled
+    const noFooterPost = buildReplyPost({
+      markdown: '纯正文内容',
+      bot: { ...bot, replyFooterEnabled: false, dshSessionLinkInCard: false },
+      modelLabel: 'DemoModel',
+      sessionUrl: 'http://127.0.0.1:3980/#session=s2',
+    }) as {
+      zh_cn: { content: Array<Array<{ tag: string; text?: string }>> }
+    }
+    expect(noFooterPost.zh_cn.content).toEqual([[{ tag: 'md', text: '纯正文内容' }]])
   })
 })

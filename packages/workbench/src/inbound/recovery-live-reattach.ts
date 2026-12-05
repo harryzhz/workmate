@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   buildReplyCard,
+  buildReplyPost,
   isLarkMessageRecalledError,
   isSilentReplySentinel,
   normalizeReplyText,
@@ -572,6 +573,9 @@ export async function deliverRecoveredCompletedTurn(
     for (let i = 0; i < effectiveCleanMissedReplies.length; i += 1) {
       const cleanPart = effectiveCleanMissedReplies[i]!
       const isFinalDeliveredMessage = !normalized && i === effectiveCleanMissedReplies.length - 1
+      const sessionUrl = isFinalDeliveredMessage && turn.sessionId
+        ? host.sessionWebUrl(turn.sessionId)
+        : undefined
       const card =
         useCard && turn.sessionId
           ? buildReplyCard({
@@ -579,7 +583,15 @@ export async function deliverRecoveredCompletedTurn(
               bot: isFinalDeliveredMessage
                 ? cardBot
                 : { ...cardBot, dshSessionLinkInCard: false, replyFooterEnabled: false },
-              ...(isFinalDeliveredMessage ? { sessionUrl: host.sessionWebUrl(turn.sessionId) } : {}),
+              ...(sessionUrl ? { sessionUrl } : {}),
+            })
+          : undefined
+      const post =
+        !useCard && isFinalDeliveredMessage && turn.sessionId
+          ? buildReplyPost({
+              markdown: cleanPart,
+              bot: cardBot,
+              ...(sessionUrl ? { sessionUrl } : {}),
             })
           : undefined
       try {
@@ -587,7 +599,7 @@ export async function deliverRecoveredCompletedTurn(
           chatId: turn.chatId,
           replyToMessageId: turn.messageId,
           replyMode: turn.replyMode,
-          ...(card ? { card } : { text: cleanPart }),
+          ...(card ? { card } : { text: cleanPart, ...(post ? { post } : {}) }),
         })
         sentMissedIntermediates += 1
       } catch (err) {
@@ -613,12 +625,21 @@ export async function deliverRecoveredCompletedTurn(
             ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
             : '（已完成，无文本输出）')
   if (!targetRecalled && text) {
+    const sessionUrl = turn.sessionId ? host.sessionWebUrl(turn.sessionId) : undefined
     const card =
       useCard && bot && cardBot && turn.sessionId
         ? buildReplyCard({
             markdown: text,
             bot: cardBot,
-            sessionUrl: host.sessionWebUrl(turn.sessionId),
+            ...(sessionUrl ? { sessionUrl } : {}),
+          })
+        : undefined
+    const post =
+      !useCard && bot && cardBot && turn.sessionId
+        ? buildReplyPost({
+            markdown: text,
+            bot: cardBot,
+            ...(sessionUrl ? { sessionUrl } : {}),
           })
         : undefined
     try {
@@ -626,7 +647,7 @@ export async function deliverRecoveredCompletedTurn(
         chatId: turn.chatId,
         replyToMessageId: turn.messageId,
         replyMode: turn.replyMode,
-        ...(card ? { card } : { text }),
+        ...(card ? { card } : { text, ...(post ? { post } : {}) }),
       })
       finalSent = true
     } catch (err) {

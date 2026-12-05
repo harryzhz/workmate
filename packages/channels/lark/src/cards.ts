@@ -1,5 +1,6 @@
 import { formatMarkdownForLarkCard } from './markdown.js'
 import type { LarkReminderItem } from './proactive.js'
+import { formatCardReplyFooterMarkdown, resolveReplyFooterParts } from './reply-footer.js'
 import { trimInvisibleText } from './reply-text.js'
 import type { LarkBotConfig } from './types.js'
 
@@ -90,25 +91,13 @@ export function buildReplyCard(options: ReplyCardOptions): Record<string, unknow
     options.images,
   )
 
-  const noteParts: string[] = []
-  if (options.bot.replyFooterEnabled) {
-    const signature = options.bot.signature?.trim()
-    if (options.bot.replyFooterSignature && signature) {
-      noteParts.push(signature)
-    }
-    if (options.bot.replyFooterModel && options.modelLabel) {
-      noteParts.push(options.modelLabel)
-    }
-  }
-  if (options.bot.dshSessionLinkInCard && options.sessionUrl) {
-    noteParts.push(`[在 WorkMate 接管会话](${options.sessionUrl})`)
-  }
-
-  if (noteParts.length > 0) {
+  const footerParts = resolveReplyFooterParts(options)
+  if (footerParts) {
     elements.push({ tag: 'hr' })
     elements.push({
       tag: 'markdown',
-      content: noteParts.join(' · '),
+      text_size: 'notation',
+      content: formatCardReplyFooterMarkdown(footerParts),
     })
   }
 

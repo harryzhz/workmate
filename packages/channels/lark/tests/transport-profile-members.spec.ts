@@ -1,6 +1,7 @@
 import * as lark from '@larksuiteoapi/node-sdk'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  buildReplyPost,
   LarkBotConfigSchema,
   LarkBotTransport,
   isLarkMessageRecalledError,
@@ -847,5 +848,40 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
     expect(await transport.resolveOpenIdByEmail('invalid@example.com')).toBeUndefined()
     expect(await transport.resolveOpenIdByEmail('blocked@example.com')).toBeUndefined()
     expect(await transport.resolveOpenIdByEmail('not-an-email')).toBeUndefined()
+  })
+
+  it('sends prebuilt rich-text post payloads with hr divider and muted footer via sendReply', async () => {
+    const bot = createBot()
+    const transport = new LarkBotTransport(bot, { onMessage: () => {} })
+    const replySpy = vi.fn(async () => ({ data: { message_id: 'om_post_footer_1' } }))
+    const client = (
+      transport as unknown as {
+        client: { im: { message: { reply: ReturnType<typeof vi.fn> } } }
+      }
+    ).client
+    client.im.message.reply = replySpy
+
+    const post = buildReplyPost({
+      markdown: '正文结论',
+      bot,
+      modelLabel: 'Codex · GPT-6.1-Sol',
+      sessionUrl: 'http://127.0.0.1:3980/#session=s_post',
+    })
+    const res = await transport.sendReply({
+      chatId: 'oc_team',
+      replyToMessageId: 'om_origin_1',
+      replyMode: 'new-topic',
+      text: '正文结论',
+      post,
+    })
+
+    expect(res.messageId).toBe('om_post_footer_1')
+    expect(replySpy).toHaveBeenCalledTimes(1)
+    const callArg = replySpy.mock.calls[0]?.[0] as {
+      data?: { msg_type?: string; content?: string; reply_in_thread?: boolean }
+    }
+    expect(callArg?.data?.msg_type).toBe('post')
+    expect(callArg?.data?.reply_in_thread).toBe(true)
+    expect(JSON.parse(callArg?.data?.content ?? '{}')).toEqual(post)
   })
 })
