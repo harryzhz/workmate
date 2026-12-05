@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { resolveModelDisplayName } from '../src/components/options.js'
 import {
+  buildActivityCalendarGrid,
   buildSparklineGeometry,
+  buildWeeklyAndCumulativeSeries,
   computeNiceAxisMax,
   computeNiceDurationAxisMax,
-  formatActivityMonthChipLabel,
-  formatActivityRangeLabel,
   formatAgentModelsSummary,
   formatBytes,
   formatDeltaBadge,
@@ -20,6 +20,7 @@ import {
   resolveHeatmapLevel,
   resolveObservabilityAgentLabel,
   resolveObservabilityModelLabel,
+  resolvePerceptualHeatmapLevel,
   resolveTableLabel,
   resolveTriggerLabel,
   splitTelemetryVerb,
@@ -88,24 +89,39 @@ describe('observability-model pure helpers', () => {
     expect(resolveHeatmapLevel(6, 10)).toBe(3)
     expect(resolveHeatmapLevel(9, 10)).toBe(4)
 
-    expect(formatActivityRangeLabel('year', null, '2026-01', '2026-12')).toBe('2026 全年')
-    expect(formatActivityRangeLabel('year', null, '2025-07', '2026-06')).toBe('2025.07 – 2026.06')
-    expect(formatActivityRangeLabel('month', '2026-06', '2025-07', '2026-06')).toBe('2026年6月')
+    expect(resolvePerceptualHeatmapLevel(0, 100)).toBe(0)
+    expect(resolvePerceptualHeatmapLevel(2, 100)).toBe(1)
+    expect(resolvePerceptualHeatmapLevel(10, 100)).toBe(2)
+    expect(resolvePerceptualHeatmapLevel(30, 100)).toBe(3)
+    expect(resolvePerceptualHeatmapLevel(60, 100)).toBe(4)
 
-    const sameYearMonths = Array.from({ length: 12 }, (_, idx) => ({ year: 2026, month: idx + 1 }))
-    expect(formatActivityMonthChipLabel(sameYearMonths[0]!, 0, sameYearMonths)).toBe('1月')
-    expect(formatActivityMonthChipLabel(sameYearMonths[11]!, 11, sameYearMonths)).toBe('12月')
+    const grid = buildActivityCalendarGrid(
+      [
+        { dayKey: '2026-12-03', count: 12, tokens: 500_000 },
+        { dayKey: '2026-12-05', count: 25, tokens: 1_200_000 },
+      ],
+      '2026-12-05',
+      53,
+    )
+    expect(grid.weeks).toHaveLength(53)
+    expect(grid.weeks.every((w) => w.days.length === 7)).toBe(true)
+    expect(grid.useTokenMetric).toBe(true)
+    expect(grid.totalCount).toBe(37)
+    expect(grid.totalTokens).toBe(1_700_000)
+    const lastWeek = grid.weeks[grid.weeks.length - 1]!
+    const todayCell = lastWeek.days.find((d) => d.dayKey === '2026-12-05')
+    expect(todayCell?.isToday).toBe(true)
+    expect(todayCell?.isFuture).toBe(false)
+    expect(grid.monthLabels.length).toBeGreaterThanOrEqual(11)
+    for (let i = 1; i < grid.monthLabels.length; i += 1) {
+      expect(grid.monthLabels[i]!.col - grid.monthLabels[i - 1]!.col).toBeGreaterThanOrEqual(3)
+    }
+    expect(grid.monthLabels.every((m) => m.col <= grid.weeks.length - 3)).toBe(true)
 
-    const crossYearMonths = [
-      { year: 2025, month: 7 },
-      { year: 2025, month: 12 },
-      { year: 2026, month: 1 },
-      { year: 2026, month: 6 },
-    ]
-    expect(formatActivityMonthChipLabel(crossYearMonths[0]!, 0, crossYearMonths)).toBe('25/7月')
-    expect(formatActivityMonthChipLabel(crossYearMonths[1]!, 1, crossYearMonths)).toBe('12月')
-    expect(formatActivityMonthChipLabel(crossYearMonths[2]!, 2, crossYearMonths)).toBe('26/1月')
-    expect(formatActivityMonthChipLabel(crossYearMonths[3]!, 3, crossYearMonths)).toBe('6月')
+    const weekly = buildWeeklyAndCumulativeSeries(grid.weeks)
+    expect(weekly).toHaveLength(53)
+    expect(weekly[weekly.length - 1]!.cumTokens).toBe(1_700_000)
+    expect(weekly[weekly.length - 1]!.cumCount).toBe(37)
 
     expect(computeNiceAxisMax(0)).toBe(1)
     expect(computeNiceAxisMax(14)).toBe(20)

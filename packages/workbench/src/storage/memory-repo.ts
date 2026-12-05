@@ -848,6 +848,148 @@ export class MemoryRepo {
     }
   }
 
+  getObservabilityDetail(options: {
+    readonly botId?: string
+    readonly fromMs: number
+    readonly toMs: number
+    readonly topLimit?: number
+  }): {
+    readonly activeCount: number
+    readonly pinnedCount: number
+    readonly totalRecalls: number
+    readonly supersededCount: number
+    readonly archivedCount: number
+    readonly createdInWindow: number
+    readonly updatedInWindow: number
+    readonly recalledEntriesCount: number
+    readonly recalledInWindowCount: number
+    readonly recallCoveragePct: number
+    readonly byType: {
+      readonly feedback: number
+      readonly project: number
+      readonly user: number
+      readonly reference: number
+    }
+    readonly byScope: {
+      readonly bot: number
+      readonly workspace: number
+      readonly chat: number
+    }
+    readonly topRecalled: ReadonlyArray<{
+      readonly id: string
+      readonly botId: string
+      readonly title: string
+      readonly type: 'feedback' | 'user' | 'project' | 'reference'
+      readonly scope: 'bot' | 'chat' | 'workspace'
+      readonly pinned: boolean
+      readonly recallCount: number
+      readonly lastRecalledMs?: number
+    }>
+  } {
+    const cleanBotId = options.botId?.trim() || ''
+    const whereClause = cleanBotId ? 'WHERE bot_id = ?' : ''
+    const params: Array<string | number> = [
+      options.fromMs,
+      options.toMs,
+      options.fromMs,
+      options.toMs,
+      options.fromMs,
+      options.toMs,
+      ...(cleanBotId ? [cleanBotId] : []),
+    ]
+    const agg = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_cnt,
+           SUM(CASE WHEN status = 'active' AND pinned = 1 THEN 1 ELSE 0 END) AS pinned_cnt,
+           SUM(recall_count) AS total_recalls,
+           SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded_cnt,
+           SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archived_cnt,
+           SUM(CASE WHEN created_at_ms >= ? AND created_at_ms < ? THEN 1 ELSE 0 END) AS created_in_win,
+           SUM(CASE WHEN updated_at_ms >= ? AND updated_at_ms < ? THEN 1 ELSE 0 END) AS updated_in_win,
+           SUM(CASE WHEN status = 'active' AND recall_count > 0 THEN 1 ELSE 0 END) AS recalled_entries,
+           SUM(CASE WHEN status = 'active' AND last_recalled_ms IS NOT NULL AND last_recalled_ms >= ? AND last_recalled_ms < ? THEN 1 ELSE 0 END) AS recalled_in_win,
+           SUM(CASE WHEN status = 'active' AND type = 'feedback' THEN 1 ELSE 0 END) AS type_feedback,
+           SUM(CASE WHEN status = 'active' AND type = 'project' THEN 1 ELSE 0 END) AS type_project,
+           SUM(CASE WHEN status = 'active' AND type = 'user' THEN 1 ELSE 0 END) AS type_user,
+           SUM(CASE WHEN status = 'active' AND type = 'reference' THEN 1 ELSE 0 END) AS type_reference,
+           SUM(CASE WHEN status = 'active' AND scope = 'bot' THEN 1 ELSE 0 END) AS scope_bot,
+           SUM(CASE WHEN status = 'active' AND scope = 'workspace' THEN 1 ELSE 0 END) AS scope_workspace,
+           SUM(CASE WHEN status = 'active' AND scope = 'chat' THEN 1 ELSE 0 END) AS scope_chat
+         FROM memory_entries
+         ${whereClause}`,
+      )
+      .get(...params) as Record<string, number | null | undefined> | undefined
+
+    const activeCount = Number(agg?.active_cnt ?? 0)
+    const recalledEntriesCount = Number(agg?.recalled_entries ?? 0)
+    const recallCoveragePct =
+      activeCount > 0 ? Math.round((recalledEntriesCount / activeCount) * 1000) / 10 : 0
+
+    const topLimit = Math.max(1, Math.min(20, Math.floor(options.topLimit ?? 6)))
+    const topWhere = cleanBotId
+      ? "WHERE bot_id = ? AND status = 'active' AND recall_count > 0"
+      : "WHERE status = 'active' AND recall_count > 0"
+    const topParams: Array<string | number> = cleanBotId ? [cleanBotId, topLimit] : [topLimit]
+    const topRows = this.db
+      .prepare(
+        `SELECT id, bot_id, title, type, scope, pinned, recall_count, last_recalled_ms
+         FROM memory_entries
+         ${topWhere}
+         ORDER BY recall_count DESC, COALESCE(last_recalled_ms, 0) DESC, pinned DESC
+         LIMIT ?`,
+      )
+      .all(...topParams) as Array<{
+      id: string
+      bot_id: string
+      title: string
+      type: string
+      scope: string
+      pinned: number
+      recall_count: number
+      last_recalled_ms: number | null
+    }>
+
+    return {
+      activeCount,
+      pinnedCount: Number(agg?.pinned_cnt ?? 0),
+      totalRecalls: Number(agg?.total_recalls ?? 0),
+      supersededCount: Number(agg?.superseded_cnt ?? 0),
+      archivedCount: Number(agg?.archived_cnt ?? 0),
+      createdInWindow: Number(agg?.created_in_win ?? 0),
+      updatedInWindow: Number(agg?.updated_in_win ?? 0),
+      recalledEntriesCount,
+      recalledInWindowCount: Number(agg?.recalled_in_win ?? 0),
+      recallCoveragePct,
+      byType: {
+        feedback: Number(agg?.type_feedback ?? 0),
+        project: Number(agg?.type_project ?? 0),
+        user: Number(agg?.type_user ?? 0),
+        reference: Number(agg?.type_reference ?? 0),
+      },
+      byScope: {
+        bot: Number(agg?.scope_bot ?? 0),
+        workspace: Number(agg?.scope_workspace ?? 0),
+        chat: Number(agg?.scope_chat ?? 0),
+      },
+      topRecalled: topRows.map((r) => ({
+        id: r.id,
+        botId: r.bot_id,
+        title: r.title,
+        type:
+          r.type === 'feedback' || r.type === 'user' || r.type === 'project' || r.type === 'reference'
+            ? r.type
+            : 'project',
+        scope: r.scope === 'chat' || r.scope === 'workspace' ? r.scope : 'bot',
+        pinned: Boolean(r.pinned),
+        recallCount: Number(r.recall_count ?? 0),
+        ...(r.last_recalled_ms !== null && Number(r.last_recalled_ms) > 0
+          ? { lastRecalledMs: Number(r.last_recalled_ms) }
+          : {}),
+      })),
+    }
+  }
+
   private syncFts(entry: LarkMemoryEntry): void {
     this.db.prepare('DELETE FROM memory_entries_fts WHERE entry_id = ?').run(entry.id)
     if (entry.status !== 'active') return

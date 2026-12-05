@@ -1,6 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
 import type {
-  CockpitPayload,
   ObservabilityDatabasePerf,
   ObservabilityLatencyBucket,
   ObservabilitySeriesPoint,
@@ -24,7 +23,7 @@ import {
  * Measure the real pixel width of a chart wrapper so SVG `viewBox` renders at
  * 1:1 CSS pixels across narrow laptops and ultrawide monitors (no bloated height or text).
  */
-function useChartWidth(defaultWidth = 760): readonly [(node: HTMLDivElement | null) => void, number] {
+export function useChartWidth(defaultWidth = 760): readonly [(node: HTMLDivElement | null) => void, number] {
   const [node, setNode] = useState<HTMLDivElement | null>(null)
   const [width, setWidth] = useState(defaultWidth)
 
@@ -176,211 +175,45 @@ export function MiniStorageMeter({
   )
 }
 
-export function OverviewHourlyChart({
-  hourlySeries,
-  inboundTotal,
-  repliedTotal,
-  silentTotal,
-  errorTotal,
-  peakCount,
+export function MiniMemoryMeter({
+  feedback,
+  project,
+  user,
+  reference,
+  coveragePct,
 }: {
-  readonly hourlySeries: CockpitPayload['hourlySeries']
-  readonly inboundTotal: number
-  readonly repliedTotal: number
-  readonly silentTotal: number
-  readonly errorTotal: number
-  readonly peakCount: number
+  readonly feedback: number
+  readonly project: number
+  readonly user: number
+  readonly reference: number
+  readonly coveragePct: number
 }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
-  const [wrapRef, W] = useChartWidth(760)
-  const H = 196
-  const padL = 42
-  const padR = 14
-  const padT = 14
-  const padB = 26
-  const plotW = W - padL - padR
-  const plotH = H - padT - padB
-
-  const rawMax = Math.max(
-    0,
-    ...hourlySeries.map((h) => Math.max(h.inbound, h.replied, h.errors)),
-  )
-  const yMax = computeNiceAxisMax(rawMax)
-  const yTicks = [0, yMax / 2, yMax]
-  const yFor = (val: number) => padT + plotH * (1 - Math.min(1, Math.max(0, val / yMax)))
-  const count = Math.max(1, hourlySeries.length)
-  const slotW = plotW / count
-  const barW = Math.max(4, Math.min(24, slotW * 0.62))
-  const halfW = Math.max(2.5, barW * 0.46)
-  const hovered = hoverIdx !== null ? hourlySeries[hoverIdx] : undefined
-  const firstHour = hourlySeries[0]?.label ?? ''
-  const lastHour = hourlySeries[hourlySeries.length - 1]?.label ?? ''
-
+  const total = Math.max(1, feedback + project + user + reference)
+  const segments = [
+    { key: 'feedback', val: feedback, kind: 'cache' as const },
+    { key: 'project', val: project, kind: 'primary' as const },
+    { key: 'user', val: user, kind: 'warn' as const },
+    { key: 'reference', val: reference, kind: 'muted' as const },
+  ].filter((s) => s.val > 0)
   return (
-    <div ref={wrapRef} className="fb-obs-chart-wrap">
-      <div className="fb-obs-hud fb-num">
-        {hovered ? (
-          <>
-            <strong className="fb-mono">
-              {hovered.label}–{hovered.label.slice(0, 2)}:59
-            </strong>
-            <span>收到 {hovered.inbound}</span>
-            <span>回复/推送 {hovered.replied}</span>
-            {(hovered.silentSkipped ?? 0) > 0 && <span>静默 {hovered.silentSkipped}</span>}
-            {hovered.errors > 0 && <span>异常 {hovered.errors}</span>}
-            {(hovered.avgLatencyMs ?? 0) > 0 && (
-              <span>均耗 {formatLatencyMs(hovered.avgLatencyMs!)}</span>
-            )}
-          </>
-        ) : rawMax === 0 ? (
-          <span>过去 24 小时暂无飞书消息或定时通知记录</span>
-        ) : (
-          <span>
-            统计窗口 <strong className="fb-mono">{firstHour}–{lastHour}</strong>（当前小时）· 小时峰值{' '}
-            <strong className="fb-mono">{peakCount}</strong> 条 · 移动光标至图内查看单小时明细
-          </span>
-        )}
+    <div
+      className="fb-obs-mini-meter"
+      title={`纠偏 ${feedback} · 项目 ${project} · 用户 ${user} · 指针 ${reference} · 召回覆盖 ${coveragePct}%`}
+      aria-hidden="true"
+    >
+      <div className="fb-obs-mini-meter-track">
+        {segments.map((seg) => (
+          <span
+            key={seg.key}
+            className="fb-obs-mini-meter-seg"
+            data-kind={seg.kind}
+            style={{ width: `${Math.max(5, Math.round((seg.val / total) * 100))}%` }}
+          />
+        ))}
       </div>
-
-      <svg
-        className="fb-obs-svg"
-        viewBox={`0 0 ${W} ${H}`}
-        role="img"
-        aria-label="近 24 小时消息与通知趋势图"
-        onMouseLeave={() => setHoverIdx(null)}
-      >
-        {yTicks.map((tick, i) => {
-          const y = yFor(tick)
-          return (
-            <g key={i}>
-              <line
-                x1={padL}
-                x2={W - padR}
-                y1={y}
-                y2={y}
-                className="fb-obs-grid-line"
-                strokeDasharray={i === 0 ? undefined : '2 3'}
-              />
-              <text x={padL - 8} y={y + 3.5} textAnchor="end" className="fb-obs-axis-text">
-                {formatCompactNumber(tick)}
-              </text>
-            </g>
-          )
-        })}
-
-        {hourlySeries.map((h, idx) => {
-          const cx = padL + slotW * (idx + 0.5)
-          const active = hoverIdx === idx
-          const isCurrent = idx === hourlySeries.length - 1
-          const inY = yFor(h.inbound)
-          const repY = yFor(h.replied)
-          const errH = h.errors > 0 ? Math.max(2.5, padT + plotH - yFor(h.errors)) : 0
-          return (
-            <g key={h.hourKey}>
-              {isCurrent && (
-                <rect
-                  x={padL + slotW * idx + 2}
-                  y={padT}
-                  width={Math.max(4, slotW - 4)}
-                  height={plotH}
-                  rx={4}
-                  className="fb-obs-current-band"
-                />
-              )}
-              {active && (
-                <line
-                  x1={cx}
-                  x2={cx}
-                  y1={padT}
-                  y2={padT + plotH}
-                  className="fb-obs-crosshair"
-                />
-              )}
-              {h.inbound > 0 && (
-                <rect
-                  x={cx - halfW - 0.5}
-                  y={inY}
-                  width={halfW}
-                  height={Math.max(1.5, padT + plotH - inY)}
-                  rx={1.5}
-                  className="fb-obs-fill-primary"
-                  data-active={active ? '' : undefined}
-                />
-              )}
-              {h.replied > 0 && (
-                <rect
-                  x={cx + 0.5}
-                  y={repY}
-                  width={halfW}
-                  height={Math.max(1.5, padT + plotH - repY)}
-                  rx={1.5}
-                  className="fb-obs-fill-success"
-                  data-active={active ? '' : undefined}
-                />
-              )}
-              {errH > 0 && (
-                <rect
-                  x={cx - halfW}
-                  y={padT + plotH - errH}
-                  width={halfW * 2}
-                  height={errH}
-                  rx={1.5}
-                  className="fb-obs-fill-error"
-                />
-              )}
-              <rect
-                x={padL + slotW * idx}
-                y={padT}
-                width={slotW}
-                height={plotH}
-                fill="transparent"
-                onMouseEnter={() => setHoverIdx(idx)}
-              />
-            </g>
-          )
-        })}
-
-        {hourlySeries.map((h, idx) => {
-          const isLast = idx === hourlySeries.length - 1
-          const showLabel = idx === 0 || idx % 4 === 0 || isLast
-          if (!showLabel || (!isLast && idx >= hourlySeries.length - 2)) return null
-          const cx = padL + slotW * (idx + 0.5)
-          return (
-            <text
-              key={`lbl-${h.hourKey}`}
-              x={isLast ? W - padR : cx}
-              y={H - 6}
-              textAnchor={idx === 0 ? 'start' : isLast ? 'end' : 'middle'}
-              className="fb-obs-axis-text"
-            >
-              {h.label}
-            </text>
-          )
-        })}
-      </svg>
-
-      <div className="fb-obs-legend fb-num">
-        <span className="fb-obs-legend-item">
-          <i className="fb-obs-dot" data-kind="primary" />
-          收到消息 {inboundTotal}
-        </span>
-        <span className="fb-obs-legend-item">
-          <i className="fb-obs-dot" data-kind="success" />
-          回复/推送 {repliedTotal}
-        </span>
-        {silentTotal > 0 && (
-          <span className="fb-obs-legend-item">
-            <i className="fb-obs-dot" data-kind="muted" />
-            静默跳过 {silentTotal}
-          </span>
-        )}
-        {errorTotal > 0 && (
-          <span className="fb-obs-legend-item">
-            <i className="fb-obs-dot" data-kind="error" />
-            异常 {errorTotal}
-          </span>
-        )}
-      </div>
+      <span className="fb-obs-mini-meter-lbl fb-mono">
+        激活 {Math.round(coveragePct)}%
+      </span>
     </div>
   )
 }

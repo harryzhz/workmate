@@ -2869,6 +2869,16 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     expect(yearMatrix.rangeEndMonth).toBe('2026-06')
     expect(yearMatrix.months).toHaveLength(12)
     expect(yearMatrix.cells).toHaveLength(168)
+    expect(yearMatrix.rangeEndDay).toBe('2026-06-15')
+    expect(yearMatrix.days.length).toBeGreaterThanOrEqual(9)
+    expect(yearMatrix.days.find((d) => d.dayKey === '2026-06-15')).toMatchObject({
+      count: 2,
+      tokens: 3_000,
+    })
+    expect(yearMatrix.days.find((d) => d.dayKey === '2025-10-10')).toMatchObject({
+      count: 8,
+      tokens: 8_000,
+    })
     expect(yearMatrix.summary.activeDays).toBe(9) // 3 in Jun + 5 in Mar + 1 in Oct 2025
     expect(yearMatrix.summary.currentStreakDays).toBe(3)
     expect(yearMatrix.summary.longestStreakDays).toBe(5)
@@ -2979,6 +2989,51 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     expect(res.status).toBe(200)
     expect((res.payload as { scope?: string; selectedMonth?: string }).scope).toBe('month')
     expect((res.payload as { selectedMonth?: string }).selectedMonth).toBe('2026-06')
+
+    // Memory & proactive detailed observability breakdown
+    const m1 = reopened.upsertMemoryEntry(
+      {
+        botId: 'bot-bf',
+        scope: 'bot',
+        type: 'feedback',
+        title: '发布前先跑隔离 E2E',
+        content: '每次合入前必须在隔离环境完成实测。',
+        pinned: true,
+      },
+      nowMs - 30 * 60_000,
+    )
+    reopened.upsertMemoryEntry(
+      {
+        botId: 'bot-bf',
+        scope: 'workspace',
+        scopeId: 'ws-demo',
+        type: 'project',
+        title: '观测枢采用 53 周日历热力图',
+        content: '概览页顶部 4 卡加全年日历网格。',
+      },
+      nowMs - 20 * 60_000,
+    )
+    reopened.recordMemoryRecalls([m1.entry.id], nowMs - 10 * 60_000)
+    reopened.recordMemoryRecalls([m1.entry.id], nowMs - 5 * 60_000)
+
+    const memDetail = reopened.getMemoryObservabilityDetail({
+      botId: 'bot-bf',
+      fromMs: nowMs - 24 * 3_600_000,
+      toMs: nowMs + 60_000,
+    })
+    expect(memDetail.activeCount).toBe(2)
+    expect(memDetail.pinnedCount).toBe(1)
+    expect(memDetail.createdInWindow).toBe(2)
+    expect(memDetail.recalledEntriesCount).toBe(1)
+    expect(memDetail.recallCoveragePct).toBe(50)
+    expect(memDetail.byType).toEqual({ feedback: 1, project: 1, user: 0, reference: 0 })
+    expect(memDetail.byScope).toEqual({ bot: 1, workspace: 1, chat: 0 })
+    expect(memDetail.topRecalled).toHaveLength(1)
+    expect(memDetail.topRecalled[0]).toMatchObject({
+      title: '发布前先跑隔离 E2E',
+      recallCount: 2,
+      pinned: true,
+    })
 
     reopened.close()
   })

@@ -56,6 +56,7 @@ import {
 import { OverviewView } from './OverviewView.js'
 import { ListenerRulesPanel } from './ListenerRulesPanel.js'
 import { PeerCollabPanel } from './PeerCollabPanel.js'
+import { ProactiveMemoryPanel } from './ProactiveMemoryPanel.js'
 
 export type CockpitPane = 'overview' | 'insights' | 'monitor'
 type ConsumptionTab = 'models' | 'agents'
@@ -141,7 +142,6 @@ function InsightsPane({
     ]
   }, [tokens])
 
-  const proactiveTotal = proactive.scheduleRuns + proactive.reminderRuns + proactive.dreamRuns
   const maxTriggerTokens = Math.max(0, ...product.triggers.map((t) => t.totalTokens))
   const maxTriggerCount = Math.max(1, ...product.triggers.map((t) => t.count))
   const visibleChatRanking = product.chatRanking.slice(0, 7)
@@ -879,44 +879,11 @@ function InsightsPane({
         />
       )}
 
-      <section className="fb-card fb-obs-panel" data-panel="proactive-memory">
-        <div className="fb-obs-panel-head">
-          <div className="fb-obs-panel-title-wrap">
-            <h2 className="fb-obs-panel-title">记忆与主动能力</h2>
-            <span className="fb-obs-panel-sub fb-mono">
-              周期主动执行 {formatCompactNumber(proactiveTotal)} 次 · 有效记忆{' '}
-              {formatCompactNumber(proactive.activeMemories)} 条
-            </span>
-          </div>
-        </div>
-
-        <div className="fb-obs-micro-grid fb-obs-proactive-grid fb-num">
-          <div className="fb-obs-micro-cell">
-            <span className="fb-obs-micro-lbl">有效记忆</span>
-            <strong className="fb-mono">{formatCompactNumber(proactive.activeMemories)}</strong>
-            <span className="fb-obs-muted">核心置顶 {proactive.pinnedMemories} 条</span>
-          </div>
-          <div className="fb-obs-micro-cell">
-            <span className="fb-obs-micro-lbl">记忆累计召回</span>
-            <strong className="fb-mono">{formatCompactNumber(proactive.totalMemoryRecalls)}</strong>
-            <span className="fb-obs-muted">本周期 Dream 整理 {proactive.dreamRuns} 次</span>
-          </div>
-          <div className="fb-obs-micro-cell">
-            <span className="fb-obs-micro-lbl">定时任务</span>
-            <strong className="fb-mono">{proactive.configuredSchedules}</strong>
-            <span className="fb-obs-muted">本周期执行 {proactive.scheduleRuns} 次</span>
-          </div>
-          <div className="fb-obs-micro-cell">
-            <span className="fb-obs-micro-lbl">待触发提醒</span>
-            <strong className="fb-mono">{proactive.activeReminders}</strong>
-            <span className="fb-obs-muted">
-              {proactive.pendingConfirmReminders > 0
-                ? `待确认 ${proactive.pendingConfirmReminders} · 已执行 ${proactive.reminderRuns}`
-                : `本周期执行 ${proactive.reminderRuns} 次`}
-            </span>
-          </div>
-        </div>
-      </section>
+      <ProactiveMemoryPanel
+        proactive={proactive}
+        showBotName={showBotName}
+        onOpenSession={onOpenSession}
+      />
     </div>
   )
 }
@@ -1334,10 +1301,8 @@ export function ObservabilityView({
   const [botId, setBotId] = useState('')
   const [chatId, setChatId] = useState('')
   const [senderId, setSenderId] = useState('')
-  const [activityMonth, setActivityMonth] = useState<string | null>(null)
   const effectiveBotId = resolveEffectiveBotId(botId, bots)
   const swrKey = `${windowKey}|${effectiveBotId}|${chatId}|${senderId}`
-  const activityKey = activityMonth ?? 'year'
   const [payload, setPayload] = useState<ObservabilityPayload | null>(
     () => OBSERVABILITY_SWR_CACHE.get(swrKey) ?? null,
   )
@@ -1345,10 +1310,10 @@ export function ObservabilityView({
     () => OBSERVABILITY_SWR_CACHE.get(OVERVIEW_24H_SWR_KEY) ?? null,
   )
   const [activityMatrix, setActivityMatrix] = useState<ObservabilityActivityMatrixPayload | null>(
-    () => ACTIVITY_MATRIX_SWR_CACHE.get(activityKey) ?? null,
+    () => ACTIVITY_MATRIX_SWR_CACHE.get('year') ?? null,
   )
   const [activityLoading, setActivityLoading] = useState(
-    () => !ACTIVITY_MATRIX_SWR_CACHE.has(activityKey),
+    () => !ACTIVITY_MATRIX_SWR_CACHE.has('year'),
   )
   const [loading, setLoading] = useState(() => !OBSERVABILITY_SWR_CACHE.has(swrKey))
   const [refreshing, setRefreshing] = useState(false)
@@ -1414,45 +1379,37 @@ export function ObservabilityView({
     }
   }, [])
 
-  const loadActivityMatrix = useCallback(
-    async (month: string | null, opts: { readonly silent?: boolean } = {}) => {
-      const key = month ?? 'year'
-      const seq = ++activitySeqRef.current
-      const cached = ACTIVITY_MATRIX_SWR_CACHE.get(key)
-      if (cached) {
-        setActivityMatrix(cached)
+  const loadActivityMatrix = useCallback(async (opts: { readonly silent?: boolean } = {}) => {
+    const seq = ++activitySeqRef.current
+    const cached = ACTIVITY_MATRIX_SWR_CACHE.get('year')
+    if (cached) {
+      setActivityMatrix(cached)
+      setActivityLoading(false)
+    } else if (!opts.silent) {
+      setActivityLoading(true)
+    }
+    try {
+      const res = await bridgeApi.observabilityActivityMatrix()
+      setBoundedCache(ACTIVITY_MATRIX_SWR_CACHE, 'year', res)
+      if (seq !== activitySeqRef.current) return
+      setActivityMatrix(res)
+    } catch {
+      // Keep last good activity matrix snapshot on transient poll errors.
+    } finally {
+      if (seq === activitySeqRef.current) {
         setActivityLoading(false)
-      } else if (!opts.silent) {
-        setActivityLoading(true)
       }
-      try {
-        const res = await bridgeApi.observabilityActivityMatrix(month ? { month } : {})
-        setBoundedCache(ACTIVITY_MATRIX_SWR_CACHE, key, res)
-        if (seq !== activitySeqRef.current) return
-        setActivityMatrix(res)
-      } catch {
-        // Keep last good activity matrix snapshot on transient poll errors.
-      } finally {
-        if (seq === activitySeqRef.current) {
-          setActivityLoading(false)
-        }
-      }
-    },
-    [],
-  )
+    }
+  }, [])
 
   useEffect(() => {
     if (pane === 'overview') {
       void loadOverview24h({ silent: OBSERVABILITY_SWR_CACHE.has(OVERVIEW_24H_SWR_KEY) })
+      void loadActivityMatrix({ silent: ACTIVITY_MATRIX_SWR_CACHE.has('year') })
       return
     }
     void loadData({ silent: OBSERVABILITY_SWR_CACHE.has(swrKey) })
-  }, [pane, loadData, loadOverview24h, swrKey])
-
-  useEffect(() => {
-    if (pane !== 'overview') return
-    void loadActivityMatrix(activityMonth, { silent: ACTIVITY_MATRIX_SWR_CACHE.has(activityKey) })
-  }, [pane, activityMonth, activityKey, loadActivityMatrix])
+  }, [pane, loadData, loadOverview24h, loadActivityMatrix, swrKey])
 
   const backfillRunning = Boolean(
     pane === 'overview' ? overview24h?.backfill.running : payload?.backfill.running,
@@ -1462,13 +1419,13 @@ export function ObservabilityView({
     const timer = window.setInterval(() => {
       if (pane === 'overview') {
         void loadOverview24h({ silent: true })
-        void loadActivityMatrix(activityMonth, { silent: true })
+        void loadActivityMatrix({ silent: true })
       } else {
         void loadData({ silent: true })
       }
     }, interval)
     return () => window.clearInterval(timer)
-  }, [pane, loadData, loadOverview24h, loadActivityMatrix, activityMonth, backfillRunning])
+  }, [pane, loadData, loadOverview24h, loadActivityMatrix, backfillRunning])
 
   const chatOptions = useMemo(() => {
     const chats = payload?.filters.chats ?? []
@@ -1531,10 +1488,7 @@ export function ObservabilityView({
   const handleManualRefresh = () => {
     void Promise.all([
       pane === 'overview'
-        ? Promise.all([
-            loadOverview24h(),
-            loadActivityMatrix(activityMonth),
-          ])
+        ? Promise.all([loadOverview24h(), loadActivityMatrix()])
         : loadData({ refreshStorage: true }),
       onRefreshOverview ? onRefreshOverview() : Promise.resolve(),
     ])
@@ -1650,12 +1604,9 @@ export function ObservabilityView({
           cockpit={cockpit}
           overview24h={overview24h}
           activityMatrix={activityMatrix}
-          activityMonth={activityMonth}
           activityLoading={activityLoading}
           runtimes={runtimes}
           models={models}
-          onSelectActivityMonth={setActivityMonth}
-          onOpenObservability={() => setPane('insights')}
           onOpenSession={onOpenSession}
           onRefreshOverview={onRefreshOverview}
           onToast={onToast}
