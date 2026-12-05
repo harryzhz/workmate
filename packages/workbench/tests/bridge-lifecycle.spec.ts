@@ -364,7 +364,60 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
     const sentReplyArg = fakeTransport.sendReply.mock.calls[0]?.[0] as { card?: Record<string, unknown> }
     const sentCardStr = JSON.stringify(sentReplyArg?.card ?? {})
     expect(sentCardStr).toContain('本群专属卡片签名')
-    expect(sentCardStr).not.toContain('在 DSH 接管会话')
+    expect(sentCardStr).toContain("text_size\":\"notation\"")
+    expect(sentCardStr).toContain("<font color='grey'>")
+    expect(sentCardStr).not.toContain('在 WorkMate 接管会话')
+
+    // 5b. Group text replyFormat also renders hr divider + muted grey blockquote footer with model & takeover link
+    store.upsertGroup({
+      ...store.getGroup('dsh-bot', 'oc_team')!,
+      replyFormat: 'text',
+      dshSessionLinkInCard: 'on',
+      replyFooterModel: 'on',
+      signatureMode: 'custom',
+      signature: '本群文本专属签名',
+    })
+    await manager.unbindRoute(store.listBindings()[0]!.routeKey, { archive: false })
+    fakeTransport.sendReply.mockClear()
+    nextReply = '文本格式回复正文'
+
+    await (manager as unknown as { handleInbound: (b: string, t: unknown, m: unknown) => Promise<void> }).handleInbound(
+      'dsh-bot',
+      fakeTransport,
+      {
+        botId: 'dsh-bot',
+        larkAppId: 'cli_test',
+        botOpenId: 'ou_bot',
+        messageId: 'om_msg_4b',
+        chatId: 'oc_team',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_user_1',
+        senderType: 'user',
+        text: '@_user_1 验证文本格式底栏',
+        rawContent: '{}',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'DSH-Bot' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      },
+    )
+
+    const sentTextArg = fakeTransport.sendReply.mock.calls[0]?.[0] as {
+      text?: string
+      card?: Record<string, unknown>
+      post?: { zh_cn?: { content?: Array<Array<{ tag?: string; text?: string }>> } }
+    }
+    expect(sentTextArg?.card).toBeUndefined()
+    expect(sentTextArg?.text).toBe('文本格式回复正文')
+    const postBlocks = sentTextArg?.post?.zh_cn?.content ?? []
+    expect(postBlocks).toHaveLength(3)
+    expect(postBlocks[0]?.[0]).toEqual({ tag: 'md', text: '文本格式回复正文' })
+    expect(postBlocks[1]?.[0]).toEqual({ tag: 'hr' })
+    const footerBlockText = postBlocks[2]?.[0]?.text ?? ''
+    expect(footerBlockText.startsWith('> ')).toBe(true)
+    expect(footerBlockText).toContain('本群文本专属签名')
+    expect(footerBlockText).toContain('gemini-4-neon-high')
+    expect(footerBlockText).toContain('[在 WorkMate 接管会话](')
 
     // Verify idleCloseMinutes: 0 keeps session from expiring even when bot.idleCloseMinutes = 1
     const zeroIdleBinding = store.listBindings()[0]!

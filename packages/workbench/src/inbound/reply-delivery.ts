@@ -1,6 +1,7 @@
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildReplyCard,
+  buildReplyPost,
   buildRouteKey,
   extractRouteScope,
   isLarkMessageRecalledError,
@@ -1132,7 +1133,7 @@ export class TurnReplyDelivery {
       msg.chatType === 'group' ? groupConfig : undefined,
     )
     const modelLabel =
-      decision.useCard && cardBot.replyFooterEnabled && cardBot.replyFooterModel
+      cardBot.replyFooterEnabled && cardBot.replyFooterModel
         ? await this.formatReplyModelLabel(
             decision.agentPreset,
             decision.model,
@@ -1140,19 +1141,28 @@ export class TurnReplyDelivery {
             decision.reasoningEffort,
           )
         : ''
+    const sessionUrl = this.host.sessionWebUrl(sessionId)
     const card = decision.useCard
       ? buildReplyCard({
           markdown: text,
           bot: cardBot,
           modelLabel,
-          sessionUrl: this.host.sessionWebUrl(sessionId),
+          sessionUrl,
+        })
+      : undefined
+    const post = !decision.useCard
+      ? buildReplyPost({
+          markdown: text,
+          bot: cardBot,
+          modelLabel,
+          sessionUrl,
         })
       : undefined
     const sent = await transport.sendReply({
       chatId: msg.chatId,
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
-      ...(card ? { card } : { text }),
+      ...(card ? { card } : { text, ...(post ? { post } : {}) }),
     })
     this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
     const routeKey = this.syncReplyRouteAliases(bot, msg, decision, sent)

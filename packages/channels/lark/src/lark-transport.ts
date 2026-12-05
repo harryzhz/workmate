@@ -121,6 +121,7 @@ export interface SendLarkReplyOptions {
   readonly replyToMessageId?: string
   readonly replyMode: 'new-topic' | 'reply' | 'chat'
   readonly text?: string
+  readonly post?: Record<string, unknown>
   readonly card?: Record<string, unknown>
 }
 
@@ -1174,7 +1175,7 @@ export class LarkBotTransport {
   }
 
   async sendReply(options: SendLarkReplyOptions): Promise<SendLarkReplyResult> {
-    if (!options.card && !hasVisibleText(options.text ?? '')) {
+    if (!options.card && !options.post && !hasVisibleText(options.text ?? '')) {
       this.log(
         'warn',
         `Refused to send blank reply to chat ${options.chatId} (replyTo=${options.replyToMessageId ?? '-'})`,
@@ -1185,7 +1186,7 @@ export class LarkBotTransport {
     const msgType = options.card ? 'interactive' : 'post'
     const content = options.card
       ? JSON.stringify(options.card)
-      : JSON.stringify(buildLarkPostPayload(options.text ?? ''))
+      : JSON.stringify(options.post ?? buildLarkPostPayload(options.text ?? ''))
 
     if (options.replyToMessageId && options.replyMode !== 'chat') {
       const res = await this.client.im.message.reply({

@@ -3,6 +3,11 @@ import {
   splitMarkdownSegments,
   stripLeadingColumns,
 } from './markdown-fence.js'
+import {
+  formatPostReplyFooterMarkdown,
+  resolveReplyFooterParts,
+  type ReplyFooterOptions,
+} from './reply-footer.js'
 import { trimInvisibleText } from './reply-text.js'
 
 const LEADING_PUNCT_RE = /^[“‘「『（【《〈〔〖(\[{"']/
@@ -12,6 +17,12 @@ const NON_SPACE_NON_PUNCT_AFTER_RE = /^[\p{L}\p{N}]/u
 
 export interface LarkPostPayloadOptions {
   readonly title?: string
+  readonly footer?: ReplyFooterOptions
+}
+
+export interface ReplyPostOptions extends ReplyFooterOptions {
+  readonly title?: string
+  readonly markdown: string
 }
 
 const LARK_EMOJI_ZH_LABEL_TO_TYPE: Readonly<Record<string, string>> = {
@@ -373,19 +384,27 @@ export function buildLarkPostPayload(
   const title = trimInvisibleText(options.title ?? '')
   const normalized = trimInvisibleText(normalizeLineEndings(markdown))
   const emotionParagraphs = buildEmotionAwarePostParagraphs(normalized)
-  if (emotionParagraphs) {
-    return {
-      zh_cn: {
-        ...(title ? { title } : {}),
-        content: emotionParagraphs,
-      },
-    }
+  const content: Array<Array<Record<string, unknown>>> = emotionParagraphs
+    ? emotionParagraphs.map((paragraph) => paragraph.map((node) => ({ ...node })))
+    : [[{ tag: 'md', text: formatMarkdownForLarkPost(markdown) || trimInvisibleText(markdown) || ' ' }]]
+
+  const footerParts = options.footer ? resolveReplyFooterParts(options.footer) : undefined
+  if (footerParts) {
+    content.push([{ tag: 'hr' }])
+    content.push([{ tag: 'md', text: formatPostReplyFooterMarkdown(footerParts) }])
   }
-  const formatted = formatMarkdownForLarkPost(markdown)
+
   return {
     zh_cn: {
       ...(title ? { title } : {}),
-      content: [[{ tag: 'md', text: formatted || trimInvisibleText(markdown) || ' ' }]],
+      content,
     },
   }
+}
+
+export function buildReplyPost(options: ReplyPostOptions): Record<string, unknown> {
+  return buildLarkPostPayload(options.markdown, {
+    ...(options.title ? { title: options.title } : {}),
+    footer: options,
+  })
 }

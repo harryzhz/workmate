@@ -1594,6 +1594,9 @@ function BotConversationAndMessageSection({
       <SettingRow title="回复方式">
         <SelectMenu value={draft.groupReplyMode} options={REPLY_MODES} onChange={(groupReplyMode) => patch({ groupReplyMode })} />
       </SettingRow>
+      <SettingRow title="使用消息卡片" desc="关闭后以文本格式发送回复">
+        <Switch label="使用消息卡片" checked={draft.useInteractiveCard} onChange={(useInteractiveCard) => patch({ useInteractiveCard })} />
+      </SettingRow>
       <SettingRow title="收到消息时的表情" desc="处理期间贴在原消息上，回复完成后自动移除">
         <SelectMenu value={draft.receivedReactionEmoji} options={reactionOptions()} onChange={(receivedReactionEmoji) => patch({ receivedReactionEmoji })} />
       </SettingRow>
@@ -1629,45 +1632,38 @@ function BotConversationAndMessageSection({
         />
       </SettingRow>
 
-      <GroupTitle>消息卡片</GroupTitle>
-      <SettingRow title="使用消息卡片" desc="关闭后以纯文本发送回复">
-        <Switch label="使用消息卡片" checked={draft.useInteractiveCard} onChange={(useInteractiveCard) => patch({ useInteractiveCard })} />
+      <GroupTitle>回复底栏</GroupTitle>
+      <SettingRow title="附带会话链接" desc="回复底部提供跳转 WorkMate 接管会话的入口">
+        <Switch label="附带会话链接" checked={draft.dshSessionLinkInCard} onChange={(dshSessionLinkInCard) => patch({ dshSessionLinkInCard })} />
       </SettingRow>
-      {draft.useInteractiveCard && (
-        <>
-          <SettingRow title="附带会话链接" desc="卡片底部提供跳转 WorkMate 接管会话的入口">
-            <Switch label="附带会话链接" checked={draft.dshSessionLinkInCard} onChange={(dshSessionLinkInCard) => patch({ dshSessionLinkInCard })} />
-          </SettingRow>
-          {draft.dshSessionLinkInCard && (
-            <NestedSettings>
-              <SettingRow
-                title="允许群成员只读查看"
-                desc="未登录 DSH 的群成员点击卡片链接可只读观看该会话，无权发消息或改配置"
-              >
-                <Switch
-                  label="允许群成员只读查看"
-                  checked={draft.sessionLinkGuestReadOnly}
-                  onChange={(sessionLinkGuestReadOnly) => patch({ sessionLinkGuestReadOnly })}
-                />
-              </SettingRow>
-            </NestedSettings>
-          )}
-          <SettingRow title="显示模型信息">
+      {draft.dshSessionLinkInCard && (
+        <NestedSettings>
+          <SettingRow
+            title="允许群成员只读查看"
+            desc="未登录 WorkMate 的群成员点击会话链接可只读观看该会话，无权发消息或改配置"
+          >
             <Switch
-              label="显示模型信息"
-              checked={draft.replyFooterEnabled && draft.replyFooterModel}
-              onChange={(on) => patch({ replyFooterEnabled: on || Boolean(draft.signature.trim()), replyFooterModel: on })}
+              label="允许群成员只读查看"
+              checked={draft.sessionLinkGuestReadOnly}
+              onChange={(sessionLinkGuestReadOnly) => patch({ sessionLinkGuestReadOnly })}
             />
           </SettingRow>
-          <SettingRow title="卡片底部签名">
-            <TextField
-              value={draft.signature}
-              onChange={(signature) => patch({ signature, replyFooterEnabled: true, replyFooterSignature: true })}
-              placeholder="留空不展示，例如 AI 回复仅供参考"
-            />
-          </SettingRow>
-        </>
+        </NestedSettings>
       )}
+      <SettingRow title="显示模型信息">
+        <Switch
+          label="显示模型信息"
+          checked={draft.replyFooterEnabled && draft.replyFooterModel}
+          onChange={(on) => patch({ replyFooterEnabled: on || Boolean(draft.signature.trim()), replyFooterModel: on })}
+        />
+      </SettingRow>
+      <SettingRow title="底部签名">
+        <TextField
+          value={draft.signature}
+          onChange={(signature) => patch({ signature, replyFooterEnabled: true, replyFooterSignature: true })}
+          placeholder="留空不展示，例如 AI 回复仅供参考"
+        />
+      </SettingRow>
     </>
   )
 }

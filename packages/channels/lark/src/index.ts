@@ -130,12 +130,22 @@ export {
 } from './ws-lifecycle.js'
 export {
   buildLarkPostPayload,
+  buildReplyPost,
   formatLarkEmotionToken,
   formatMarkdownForLarkCard,
   formatMarkdownForLarkPost,
   resolveLarkEmojiType,
   type LarkPostPayloadOptions,
+  type ReplyPostOptions,
 } from './markdown.js'
+export {
+  formatCardReplyFooterMarkdown,
+  formatPostReplyFooterMarkdown,
+  resolveReplyFooterParts,
+  type ReplyFooterBotConfig,
+  type ReplyFooterOptions,
+  type ReplyFooterParts,
+} from './reply-footer.js'
 export {
   extractPureUserIntent,
   hasInjectedPromptMarkup,
