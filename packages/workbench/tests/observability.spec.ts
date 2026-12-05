@@ -3037,4 +3037,202 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     reopened.close()
   })
+
+  it('eliminates raw Feishu IDs and internal synthetic chats across topGroups, chatRanking, recentEvents, and peerCollab', () => {
+    const dir = makeTempDir('workmate-obs-raw-ids-')
+    const store = new LarkBridgeStore(dir)
+    const nowMs = Date.now()
+
+    store.upsertBot({
+      id: 'bot-alpha',
+      name: 'Alpha',
+      larkAppId: 'cli_test_alpha',
+      larkAppSecret: 'sec_test_alpha',
+      defaultWorkingDir: '/tmp/alpha',
+    })
+    store.upsertBot({
+      id: 'bot-beta',
+      name: 'Beta',
+      larkAppId: 'cli_test_beta',
+      larkAppSecret: 'sec_test_beta',
+      defaultWorkingDir: '/tmp/beta',
+    })
+    // Only Bot Beta has the group configured with a readable name; Bot Alpha does not.
+    store.upsertGroup({
+      key: 'bot-beta:oc_shared_demo',
+      botId: 'bot-beta',
+      chatId: 'oc_shared_demo',
+      chatName: '研发交付群',
+    })
+
+    // 1. Internal dream:internal must be blocked from group_traffic and filtered from topGroups even if legacy row exists
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'dream:internal',
+      kind: 'replied',
+    })
+    store.db
+      .prepare(
+        `INSERT OR REPLACE INTO group_traffic (key, bot_id, chat_id, chat_name, inbound_total, replied_total, last_active_ms)
+         VALUES (?, ?, ?, ?, 0, 1, ?)`,
+      )
+      .run('bot-alpha:dream:internal', 'bot-alpha', 'dream:internal', 'dream:internal', nowMs)
+
+    // 2. P2P chat with raw oc_ stored in group_traffic + human sender in telemetry_usage_events
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'oc_p2p_demo_001',
+      kind: 'inbound',
+    })
+    store.recordUsageEvent({
+      id: 'ev-p2p-1',
+      timestampMs: nowMs - 10_000,
+      recordKind: 'inbound',
+      botId: 'bot-alpha',
+      chatId: 'oc_p2p_demo_001',
+      chatType: 'p2p',
+      sessionId: 'sess-p2p-1',
+      senderId: 'ou_user_demo_001',
+      senderName: '林晓',
+      senderType: 'user',
+      trigger: 'p2p',
+    })
+    // Simulate a mixed legacy row on the same P2P chat with blank/group chat_type
+    store.recordUsageEvent({
+      id: 'ev-p2p-2',
+      timestampMs: nowMs - 9_000,
+      recordKind: 'llm_step',
+      botId: 'bot-alpha',
+      chatId: 'oc_p2p_demo_001',
+      chatType: 'group',
+      sessionId: 'sess-p2p-1',
+      senderId: 'ou_user_demo_001',
+      senderName: '',
+      senderType: 'user',
+      trigger: 'p2p',
+      totalTokens: 12_000,
+    })
+
+    // 3. Cross-bot group name fallback for Bot Alpha
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'oc_shared_demo',
+      kind: 'inbound',
+    })
+    store.recordUsageEvent({
+      id: 'ev-grp-shared',
+      timestampMs: nowMs - 8_000,
+      recordKind: 'inbound',
+      botId: 'bot-alpha',
+      chatId: 'oc_shared_demo',
+      chatType: 'group',
+      sessionId: 'sess-shared-1',
+      totalTokens: 5_000,
+    })
+
+    // 4. Completely unknown group must fall back to 未命名群聊, never raw oc_
+    store.recordMetric({
+      botId: 'bot-alpha',
+      chatId: 'oc_unknown_demo_999',
+      kind: 'inbound',
+    })
+    store.recordUsageEvent({
+      id: 'ev-grp-unk',
+      timestampMs: nowMs - 7_000,
+      recordKind: 'inbound',
+      botId: 'bot-alpha',
+      chatId: 'oc_unknown_demo_999',
+      chatType: 'group',
+      sessionId: 'sess-unk-1',
+      totalTokens: 2_000,
+    })
+
+    // 5. Legacy lifecycle audit event with raw cli_* app ID
+    store.recordEvent({
+      botId: 'bot-alpha',
+      kind: 'lifecycle',
+      summary: '长连接已就绪（cli_test_alpha）',
+    })
+
+    const cockpit = store.buildCockpit(
+      [
+        {
+          botId: 'bot-alpha',
+          name: 'Alpha',
+          larkAppId: 'cli_test_alpha',
+          enabled: true,
+          connected: true,
+          reconnecting: false,
+        },
+        {
+          botId: 'bot-beta',
+          name: 'Beta',
+          larkAppId: 'cli_test_beta',
+          enabled: true,
+          connected: true,
+          reconnecting: false,
+        },
+      ],
+      (sid) => `/s/${sid}`,
+      nowMs,
+    )
+
+    expect(cockpit.topGroups.some((g) => g.chatId === 'dream:internal')).toBe(false)
+    expect(cockpit.topGroups.every((g) => !/^oc_/.test(g.chatName))).toBe(true)
+    const p2pGroup = cockpit.topGroups.find((g) => g.chatId === 'oc_p2p_demo_001')
+    expect(p2pGroup).toMatchObject({ chatType: 'p2p', chatName: '私聊 · 林晓' })
+    const sharedGroup = cockpit.topGroups.find((g) => g.chatId === 'oc_shared_demo')
+    expect(sharedGroup).toMatchObject({ chatType: 'group', chatName: '研发交付群' })
+    const unknownGroup = cockpit.topGroups.find((g) => g.chatId === 'oc_unknown_demo_999')
+    expect(unknownGroup).toMatchObject({ chatType: 'group', chatName: '未命名群聊' })
+
+    const lifecycleEv = cockpit.recentEvents.find((e) => e.kind === 'lifecycle')
+    expect(lifecycleEv?.summary).toBe('长连接已就绪（Alpha）')
+
+    const agg = store.queryObservabilityAggregate({ window: '24h', nowMs })
+    expect(agg.chatRanking.every((c) => !/^oc_/.test(c.chatName) && !c.chatName.includes('demo_001'))).toBe(true)
+    const rankedP2p = agg.chatRanking.find((c) => c.chatId === 'oc_p2p_demo_001')
+    expect(rankedP2p).toMatchObject({ chatType: 'p2p', chatName: '私聊 · 林晓' })
+    const rankedShared = agg.chatRanking.find((c) => c.chatId === 'oc_shared_demo')
+    expect(rankedShared).toMatchObject({ chatType: 'group', chatName: '研发交付群' })
+    const rankedUnknown = agg.chatRanking.find((c) => c.chatId === 'oc_unknown_demo_999')
+    expect(rankedUnknown).toMatchObject({ chatType: 'group', chatName: '未命名群聊' })
+
+    // 6. Peer collab SQL-aggregated routes & readable chatName
+    store.recordPeerCollabEvent({
+      kind: 'handoff',
+      mode: 'local',
+      chatId: 'oc_shared_demo',
+      fromBotId: 'bot-alpha',
+      toBotId: 'bot-beta',
+      status: 'ok',
+      summary: '交棒执行',
+      createdAtMs: nowMs - 5_000,
+    })
+    store.recordPeerCollabEvent({
+      kind: 'ask',
+      mode: 'local',
+      chatId: 'oc_shared_demo',
+      fromBotId: 'bot-alpha',
+      toBotId: 'bot-beta',
+      status: 'timeout',
+      durationMs: 12_000,
+      summary: '同机问询超时',
+      createdAtMs: nowMs - 4_000,
+    })
+    const collab = store.summarizePeerCollab({ sinceMs: nowMs - 60_000 })
+    expect(collab.routes).toHaveLength(1)
+    expect(collab.routes[0]).toMatchObject({
+      fromBotName: 'Alpha',
+      toBotName: 'Beta',
+      total: 2,
+      handoff: 1,
+      ask: 1,
+      timeout: 1,
+      avgAskDurationMs: 12_000,
+    })
+    expect(collab.recent[0]?.chatName).toBe('研发交付群')
+
+    store.close()
+  })
 })

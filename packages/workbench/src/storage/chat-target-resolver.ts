@@ -4,6 +4,7 @@ import type { BridgeDatabase } from './database.js'
 import { isReadableSenderName } from './observability/sender-identity.js'
 
 const RAW_FEISHU_CHAT_OR_ENTITY_RE = /^(?:oc|ou|on|om|cli)_[a-zA-Z0-9_-]+$/
+const INTERNAL_CHAT_ID_RE = /^(?:dream|internal|schedule|system|cron):/i
 
 export interface ChatTargetHints {
   readonly chatType?: 'group' | 'p2p'
@@ -21,11 +22,46 @@ export interface ResolvedChatTarget {
   readonly userName?: string
 }
 
+export function isInternalChatId(chatId: string | undefined): boolean {
+  const clean = chatId?.trim() ?? ''
+  if (!clean) return false
+  return INTERNAL_CHAT_ID_RE.test(clean)
+}
+
 export function isReadableChatName(name: string | undefined, chatId?: string): boolean {
   const clean = name?.trim() ?? ''
   if (!clean) return false
+  if (isInternalChatId(clean)) return false
   if (chatId && clean === chatId.trim()) return false
   return !RAW_FEISHU_CHAT_OR_ENTITY_RE.test(clean)
+}
+
+export function formatChatDisplayName(
+  resolved: Pick<ResolvedChatTarget, 'chatType' | 'chatName' | 'userName'>,
+  fallbackGroup = '未命名群聊',
+): string {
+  if (resolved.chatType === 'p2p') {
+    const user = resolved.userName?.trim()
+    return user ? `私聊 · ${user}` : '私聊'
+  }
+  const group = resolved.chatName?.trim()
+  return group && isReadableChatName(group) ? group : fallbackGroup
+}
+
+export function resolveCrossBotGroupName(config: ConfigRepo, chatId: string): string | undefined {
+  const cleanChat = chatId.trim()
+  if (!cleanChat || isInternalChatId(cleanChat)) return undefined
+  for (const grp of config.listGroups()) {
+    if (grp.chatId === cleanChat && isReadableChatName(grp.chatName, cleanChat)) {
+      return grp.chatName.trim()
+    }
+  }
+  for (const disc of config.getDiscoveredChats().values()) {
+    if (disc.chatId === cleanChat && isReadableChatName(disc.name, cleanChat)) {
+      return disc.name.trim()
+    }
+  }
+  return undefined
 }
 
 /**
@@ -87,7 +123,7 @@ export class ChatTargetResolver {
   ): ResolvedChatTarget {
     const cleanBot = botId.trim()
     const cleanChat = chatId.trim()
-    if (!cleanBot || !cleanChat) {
+    if (!cleanBot || !cleanChat || isInternalChatId(cleanChat)) {
       return {
         botId: cleanBot,
         chatId: cleanChat,
@@ -95,8 +131,10 @@ export class ChatTargetResolver {
       }
     }
 
-    // 1. Fast O(1) in-memory path for configured/discovered Feishu group chats.
-    const knownGroupName = this.config.resolveChatName(cleanBot, cleanChat)
+    // 1. Fast O(1) in-memory path for configured/discovered Feishu group chats (including cross-bot).
+    const knownGroupName =
+      this.config.resolveChatName(cleanBot, cleanChat) ??
+      resolveCrossBotGroupName(this.config, cleanChat)
     if (isReadableChatName(knownGroupName, cleanChat)) {
       return {
         botId: cleanBot,

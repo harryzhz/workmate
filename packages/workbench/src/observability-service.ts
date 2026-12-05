@@ -12,6 +12,11 @@ import {
   type TransportDiagnosticsSnapshot,
 } from '@workmate/channel-lark'
 import { assessWalBloat } from './diagnostics.js'
+import {
+  formatChatDisplayName,
+  isInternalChatId,
+  isReadableChatName,
+} from './storage/chat-target-resolver.js'
 import { ObservabilityBackfillRunner } from './observability-backfill.js'
 import {
   extractMessageSource,
@@ -627,6 +632,18 @@ export class ObservabilityService {
         return true
       })
       .slice(0, 12)
+      .map((e) => {
+        if (!e.chatId) return e
+        if (isInternalChatId(e.chatId)) {
+          return { ...e, chatName: e.chatId.startsWith('dream:') ? 'Auto-Dream' : '系统任务' }
+        }
+        if (isReadableChatName(e.chatName, e.chatId)) return e
+        const resolved = this.host.store.resolveChatTarget?.(e.botId, e.chatId)
+        return {
+          ...e,
+          chatName: resolved ? formatChatDisplayName(resolved) : '未命名群聊',
+        }
+      })
 
     const interruptedRecoveries = this.host.store
       .listEvents(200)

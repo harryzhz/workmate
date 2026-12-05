@@ -15,6 +15,12 @@ import type {
   ObservabilityTriggerBreakdown,
   ObservabilityWindow,
 } from '../../observability-types.js'
+import {
+  formatChatDisplayName,
+  isInternalChatId,
+  isReadableChatName,
+  type ChatTargetResolver,
+} from '../chat-target-resolver.js'
 import type { ConfigRepo } from '../config-repo.js'
 import {
   isReadableSenderName,
@@ -315,10 +321,22 @@ export function buildListenerSummary(
   config: ConfigRepo,
   rows: readonly RawUsageEventRow[],
   filters: { readonly botId: string; readonly chatId: string; readonly senderId: string },
+  targetResolver?: ChatTargetResolver,
 ): ObservabilityListenerSummary {
   const botsById = new Map(config.listBots().map((b) => [b.id, b]))
   const groupsByKey = new Map(config.listGroups().map((g) => [g.key, g]))
   const discovered = config.getDiscoveredChats()
+  const groupNameByChatId = new Map<string, string>()
+  for (const grp of groupsByKey.values()) {
+    if (isReadableChatName(grp.chatName, grp.chatId) && !groupNameByChatId.has(grp.chatId)) {
+      groupNameByChatId.set(grp.chatId, grp.chatName.trim())
+    }
+  }
+  for (const disc of discovered.values()) {
+    if (isReadableChatName(disc.name, disc.chatId) && !groupNameByChatId.has(disc.chatId)) {
+      groupNameByChatId.set(disc.chatId, disc.name.trim())
+    }
+  }
 
   const triageSilentSessionIds = new Set<string>()
   const sessionRuleMap = new Map<string, string>()
@@ -553,11 +571,19 @@ export function buildListenerSummary(
     const groupKey = buildGroupKey(acc.botId, acc.chatId)
     const grp = groupsByKey.get(groupKey)
     const disc = discovered.get(groupKey)
+    const fastChatName =
+      (isReadableChatName(grp?.chatName, acc.chatId) ? grp!.chatName.trim() : undefined) ||
+      (isReadableChatName(disc?.name, acc.chatId) ? disc!.name.trim() : undefined) ||
+      (() => {
+        const direct = config.resolveChatName(acc.botId, acc.chatId)
+        return isReadableChatName(direct, acc.chatId) ? direct!.trim() : undefined
+      })() ||
+      groupNameByChatId.get(acc.chatId)
     const chatName =
-      grp?.chatName ||
-      disc?.name ||
-      config.resolveChatName(acc.botId, acc.chatId) ||
-      acc.chatId
+      fastChatName ||
+      (targetResolver
+        ? formatChatDisplayName(targetResolver.resolveChatTarget(acc.botId, acc.chatId))
+        : '未命名群聊')
 
     const pct = calcPercentiles(acc.allLatencies)
     const repPct = calcPercentiles(acc.repliedLatencies)
@@ -895,10 +921,23 @@ export function buildBotStatsMap(rows: readonly RawUsageEventRow[]) {
 export function buildChatRanking(
   config: ConfigRepo,
   rows: readonly RawUsageEventRow[],
+  senderResolver?: SenderIdentityResolver,
+  targetResolver?: ChatTargetResolver,
 ): ObservabilityChatRow[] {
   const botsById = new Map(config.listBots().map((b) => [b.id, b]))
   const groupsByKey = new Map(config.listGroups().map((g) => [g.key, g]))
   const discovered = config.getDiscoveredChats()
+  const groupNameByChatId = new Map<string, string>()
+  for (const grp of groupsByKey.values()) {
+    if (isReadableChatName(grp.chatName, grp.chatId) && !groupNameByChatId.has(grp.chatId)) {
+      groupNameByChatId.set(grp.chatId, grp.chatName.trim())
+    }
+  }
+  for (const disc of discovered.values()) {
+    if (isReadableChatName(disc.name, disc.chatId) && !groupNameByChatId.has(disc.chatId)) {
+      groupNameByChatId.set(disc.chatId, disc.name.trim())
+    }
+  }
 
   const map = new Map<
     string,
@@ -906,6 +945,7 @@ export function buildChatRanking(
       botId: string
       chatId: string
       chatType: 'group' | 'p2p' | 'internal'
+      peerName: string
       sessions: Set<string>
       inbound: number
       replied: number
@@ -926,16 +966,18 @@ export function buildChatRanking(
   for (const row of rows) {
     if (!row.chat_id || !row.bot_id || row.bot_id === 'system') continue
     const key = buildGroupKey(row.bot_id, row.chat_id)
+    const isKnownGroup = Boolean(groupsByKey.has(key) || groupNameByChatId.has(row.chat_id))
     const inferredType: 'group' | 'p2p' | 'internal' =
-      row.chat_type === 'p2p' || row.trigger === 'p2p'
-        ? 'p2p'
-        : row.chat_id.startsWith('dream:') || row.chat_type === 'internal'
-          ? 'internal'
+      isInternalChatId(row.chat_id) || row.chat_type === 'internal'
+        ? 'internal'
+        : !isKnownGroup && (row.chat_type === 'p2p' || row.trigger === 'p2p')
+          ? 'p2p'
           : 'group'
     const cur = map.get(key) ?? {
       botId: row.bot_id,
       chatId: row.chat_id,
       chatType: inferredType,
+      peerName: '',
       sessions: new Set<string>(),
       inbound: 0,
       replied: 0,
@@ -950,6 +992,19 @@ export function buildChatRanking(
       latencySum: 0,
       latencyCount: 0,
       lastActiveMs: 0,
+    }
+    if (inferredType === 'internal') {
+      cur.chatType = 'internal'
+    } else if (inferredType === 'p2p' && cur.chatType === 'group' && !isKnownGroup) {
+      cur.chatType = 'p2p'
+    }
+    if (cur.chatType === 'p2p' && !cur.peerName && row.sender_type !== 'bot') {
+      const resolvedSender = senderResolver?.resolve(row)
+      if (resolvedSender && resolvedSender.senderType === 'user' && resolvedSender.hasReadableName) {
+        cur.peerName = resolvedSender.senderName
+      } else if (isReadableSenderName(row.sender_name, row.sender_id)) {
+        cur.peerName = row.sender_name.trim()
+      }
     }
     if (row.session_id) cur.sessions.add(row.session_id)
     const inTok = row.input_tokens || 0
@@ -995,13 +1050,32 @@ export function buildChatRanking(
       const bot = botsById.get(v.botId)
       const grp = groupsByKey.get(key)
       const disc = discovered.get(key)
-      const resolvedName =
-        v.chatType === 'p2p'
-          ? `私聊 · ${v.chatId.slice(-6)}`
-          : grp?.chatName ||
-            disc?.name ||
-            config.resolveChatName(v.botId, v.chatId) ||
-            v.chatId
+      let resolvedType: 'group' | 'p2p' = v.chatType === 'p2p' ? 'p2p' : 'group'
+      let resolvedName: string
+      if (resolvedType === 'p2p') {
+        const peerName =
+          v.peerName ||
+          targetResolver?.resolveChatTarget(v.botId, v.chatId, { chatType: 'p2p' }).userName
+        resolvedName = peerName ? `私聊 · ${peerName}` : '私聊'
+      } else {
+        const directGroupName =
+          (isReadableChatName(grp?.chatName, v.chatId) ? grp!.chatName.trim() : undefined) ||
+          (isReadableChatName(disc?.name, v.chatId) ? disc!.name.trim() : undefined) ||
+          (() => {
+            const direct = config.resolveChatName(v.botId, v.chatId)
+            return isReadableChatName(direct, v.chatId) ? direct!.trim() : undefined
+          })() ||
+          groupNameByChatId.get(v.chatId)
+        if (directGroupName) {
+          resolvedName = directGroupName
+        } else if (targetResolver) {
+          const target = targetResolver.resolveChatTarget(v.botId, v.chatId)
+          resolvedType = target.chatType
+          resolvedName = formatChatDisplayName(target)
+        } else {
+          resolvedName = '未命名群聊'
+        }
+      }
       const cacheHitRate =
         v.promptTokens > 0 ? Math.round((v.cacheReadTokens / v.promptTokens) * 1000) / 10 : 0
       return {
@@ -1010,7 +1084,7 @@ export function buildChatRanking(
         botName: bot?.name ?? v.botId,
         chatId: v.chatId,
         chatName: resolvedName,
-        chatType: v.chatType,
+        chatType: resolvedType,
         sessions: v.sessions.size,
         activeBindings: 0,
         inbound: v.inbound,
@@ -1035,15 +1109,19 @@ export function buildChatFilterOptions(
 ): ObservabilityChatFilterOption[] {
   const byChatId = new Map<string, { name: string; bots: Set<string> }>()
   for (const grp of config.listGroups(filterBotId || undefined)) {
-    const cur = byChatId.get(grp.chatId) ?? { name: grp.chatName || grp.chatId, bots: new Set() }
-    if (grp.chatName && cur.name === grp.chatId) cur.name = grp.chatName
+    if (isInternalChatId(grp.chatId)) continue
+    const cleanName = isReadableChatName(grp.chatName, grp.chatId) ? grp.chatName.trim() : ''
+    const cur = byChatId.get(grp.chatId) ?? { name: cleanName, bots: new Set() }
+    if (cleanName && !cur.name) cur.name = cleanName
     cur.bots.add(grp.botId)
     byChatId.set(grp.chatId, cur)
   }
   for (const disc of config.getDiscoveredChats().values()) {
     if (filterBotId && disc.botId !== filterBotId) continue
-    const cur = byChatId.get(disc.chatId) ?? { name: disc.name || disc.chatId, bots: new Set() }
-    if (disc.name && cur.name === disc.chatId) cur.name = disc.name
+    if (isInternalChatId(disc.chatId)) continue
+    const cleanName = isReadableChatName(disc.name, disc.chatId) ? disc.name.trim() : ''
+    const cur = byChatId.get(disc.chatId) ?? { name: cleanName, bots: new Set() }
+    if (cleanName && !cur.name) cur.name = cleanName
     cur.bots.add(disc.botId)
     byChatId.set(disc.chatId, cur)
   }
@@ -1051,7 +1129,7 @@ export function buildChatFilterOptions(
   return [...byChatId.entries()]
     .map(([chatId, v]) => ({
       chatId,
-      chatName: v.name,
+      chatName: v.name || '未命名群聊',
       chatType: 'group' as const,
       botIds: [...v.bots],
     }))
