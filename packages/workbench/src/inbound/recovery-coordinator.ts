@@ -9,6 +9,7 @@ import {
   updateHotReloadRecoveryReport,
   type HotReloadRecoveryDelta,
 } from '../hot-reload-handoff.js'
+import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AgentDecision } from '../session-coordinator.js'
 import { resolveExistingBindingDecision } from '../session-resume-policy.js'
 import {
@@ -17,6 +18,11 @@ import {
 } from '../turn-recovery.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import {
+  normalizeOriginHuman,
+  resolveBatchOriginHuman,
+  type BatchOriginHumanResolution,
+} from './origin-human.js'
 import {
   buildSessionRecoveryPlans,
   type PendingTurnGroup,
@@ -50,6 +56,7 @@ export type ReplayTurnRunner = (
   groupConfig: LarkGroupConfig | undefined,
   traceId: string,
   recovery: RecoveryRunContext,
+  originHuman?: PeerCollabOriginHuman,
 ) => Promise<void>
 
 /**
@@ -360,6 +367,44 @@ export class TurnRecoveryCoordinator {
     return true
   }
 
+  private async resolveRecoveredOriginHuman(input: {
+    readonly bot: LarkBotConfig | undefined
+    readonly transport: LarkBotTransport
+    readonly members: readonly LarkPendingTurn[]
+    readonly lead: LarkPendingTurn
+    readonly groupConfig: LarkGroupConfig | undefined
+  }): Promise<BatchOriginHumanResolution> {
+    const { bot, transport, members, lead, groupConfig } = input
+    const botId = bot?.id ?? lead.botId
+    const persisted = resolveBatchOriginHuman(
+      members.map((m) => m.originHuman),
+      (origin) =>
+        this.host.identity?.resolveCanonicalMemberId({
+          botId,
+          ...(origin.openId ? { openId: origin.openId } : {}),
+          ...(origin.unionId ? { unionId: origin.unionId } : {}),
+        }).unionId,
+    )
+    if (persisted.originHuman || persisted.conflict) return persisted
+
+    // Compatibility fallback for peer-collab turns persisted prior to migration 022
+    // (e.g. a lossless hot-reload upgrading from an older bundle without `origin_human_json`).
+    if (
+      lead.trigger !== 'peer-collab' ||
+      !bot ||
+      !lead.inboundMsg ||
+      !groupConfig?.collab?.enabled ||
+      !this.host.peerCollab
+    ) {
+      return persisted
+    }
+    const snapshot = await this.host.peerCollab
+      .resolveInboundCollabSnapshot(bot, transport, lead.inboundMsg, groupConfig)
+      .catch(() => undefined)
+    const fallbackOrigin = normalizeOriginHuman(snapshot?.originHuman)
+    return fallbackOrigin ? { originHuman: fallbackOrigin, conflict: false } : persisted
+  }
+
   private tryLaunchLiveReattachGroup(input: {
     readonly bot: LarkBotConfig | undefined
     readonly transport: LarkBotTransport
@@ -369,6 +414,7 @@ export class TurnRecoveryCoordinator {
     readonly groupConfig: LarkGroupConfig | undefined
     readonly totalSentIntermediates: number
     readonly nowMs: number
+    readonly recoveredOrigin?: BatchOriginHumanResolution
     readonly releaseRecoveringIds: () => void
     readonly onSlotAcquired?: () => void
     readonly onSettledWithoutSlot?: () => void
@@ -382,6 +428,7 @@ export class TurnRecoveryCoordinator {
       groupConfig,
       totalSentIntermediates,
       nowMs,
+      recoveredOrigin,
       releaseRecoveringIds,
       onSlotAcquired,
       onSettledWithoutSlot,
@@ -455,6 +502,8 @@ export class TurnRecoveryCoordinator {
         ...(knownChatName ? { resolvedChatName: knownChatName } : {}),
         skipFirstIntermediates: totalSentIntermediates,
         nowMs,
+        ...(recoveredOrigin?.originHuman ? { recoveredOriginHuman: recoveredOrigin.originHuman } : {}),
+        ...(recoveredOrigin?.conflict ? { originHumanAmbiguous: true } : {}),
         onSlotAcquired: notifySlotOnce,
       },
     )
@@ -545,6 +594,13 @@ export class TurnRecoveryCoordinator {
         continue
       }
       if (bot?.enabled && canAutoResumePendingTurn(followup, nowMs, { phase: 'startup' })) {
+        const recoveredOrigin = await this.resolveRecoveredOriginHuman({
+          bot,
+          transport,
+          members: [followup],
+          lead: followup,
+          groupConfig,
+        })
         const started = this.launchReplayRecoveryTask({
           bot,
           transport,
@@ -553,6 +609,7 @@ export class TurnRecoveryCoordinator {
           nowMs,
           forceSessionId: sessionId ?? followup.sessionId,
           isQueuedFollowup: true,
+          recoveredOrigin,
           onDone: () => releaseFollowupId(followup.id),
         })
         if (started) {
@@ -651,6 +708,21 @@ export class TurnRecoveryCoordinator {
         return recalledCount + survivingMembers.length
       }
 
+      const willAttemptLiveOrReplay = Boolean(
+        bot?.enabled &&
+          item.inboundMsg &&
+          (liveAgent || canAutoResumePendingTurn(item, nowMs, { phase: 'startup' })),
+      )
+      const recoveredOrigin = willAttemptLiveOrReplay
+        ? await this.resolveRecoveredOriginHuman({
+            bot,
+            transport,
+            members: survivingMembers,
+            lead: item,
+            groupConfig,
+          })
+        : undefined
+
       // 2. Seamless live reattach to a surviving hot-reload agent.
       if (
         this.tryLaunchLiveReattachGroup({
@@ -662,6 +734,7 @@ export class TurnRecoveryCoordinator {
           groupConfig,
           totalSentIntermediates,
           nowMs,
+          ...(recoveredOrigin ? { recoveredOrigin } : {}),
           releaseRecoveringIds,
           ...(hooks.onPrimarySlotAcquired ? { onSlotAcquired: hooks.onPrimarySlotAcquired } : {}),
           ...(hooks.onPrimarySettled ? { onSettledWithoutSlot: hooks.onPrimarySettled } : {}),
@@ -681,6 +754,7 @@ export class TurnRecoveryCoordinator {
           groupConfig,
           nowMs,
           ...(item.sessionId ? { forceSessionId: item.sessionId } : {}),
+          ...(recoveredOrigin ? { recoveredOrigin } : {}),
           ...(hooks.onPrimarySlotAcquired ? { onTurnSlotAcquired: hooks.onPrimarySlotAcquired } : {}),
           onDone: () => {
             releaseRecoveringIds()
@@ -738,6 +812,7 @@ export class TurnRecoveryCoordinator {
     readonly nowMs: number
     readonly forceSessionId?: string
     readonly isQueuedFollowup?: boolean
+    readonly recoveredOrigin?: BatchOriginHumanResolution
     readonly onTurnSlotAcquired?: () => void
     readonly onDone?: () => void
   }): boolean {
@@ -750,6 +825,7 @@ export class TurnRecoveryCoordinator {
       nowMs,
       forceSessionId,
       isQueuedFollowup = false,
+      recoveredOrigin,
       onTurnSlotAcquired,
       onDone,
     } = input
@@ -800,9 +876,23 @@ export class TurnRecoveryCoordinator {
     if (item.cotId && item.cotMessageId) {
       void closePendingTurnOrphanCot(transport, item, 'done', '服务重启后正在自动恢复执行')
     }
+    const batchOrigin =
+      recoveredOrigin ??
+      resolveBatchOriginHuman(
+        [...peerItems, item].map((m) => m.originHuman),
+        (origin) =>
+          this.host.identity?.resolveCanonicalMemberId({
+            botId: bot.id,
+            ...(origin.openId ? { openId: origin.openId } : {}),
+            ...(origin.unionId ? { unionId: origin.unionId } : {}),
+          }).unionId,
+      )
+    const effectiveOriginHuman = batchOrigin.conflict ? undefined : batchOrigin.originHuman
+
     const { cotId: _staleCotId, cotMessageId: _staleCotMsgId, ...cleanItem } = item
     this.host.store.upsertPendingTurn({
       ...cleanItem,
+      ...(effectiveOriginHuman ? { originHuman: effectiveOriginHuman } : {}),
       status: 'recovering',
       recoveryAttempts: nextCrashAttempts,
       gracefulRecoveryAttempts: nextGracefulAttempts,
@@ -824,37 +914,46 @@ export class TurnRecoveryCoordinator {
 
     const isHotReloadPrimary = item.interruptKind === 'hot_reload' && !isQueuedFollowup
     let reportedAcquisition = false
-    const task = this.runReplayTurn(bot, transport, replayMsg, decision, groupConfig, traceId, {
-      pendingTurnId: item.id,
-      ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),
-      ...(targetSessionId ? { previousSessionId: targetSessionId } : {}),
-      ...(targetSessionId ? { forceResumeSessionId: targetSessionId } : {}),
-      recoveryAttempts: nextCrashAttempts,
-      gracefulRecoveryAttempts: nextGracefulAttempts,
-      totalRecoveryAttempts: totalAttempts,
-      previousIntermediateSentCount: item.intermediateSentCount ?? 0,
-      ...(item.handoffTurns ? { handoffTurns: item.handoffTurns } : {}),
-      startedAtMs: item.startedAtMs,
-      ...(onTurnSlotAcquired ? { onTurnSlotAcquired } : {}),
-      ...(isHotReloadPrimary
-        ? {
-            onSessionAcquired: ({ previousSessionId, acquiredSessionId, isNew }) => {
-              if (reportedAcquisition) return
-              reportedAcquisition = true
-              const stayedOnSameSession =
-                !isNew && (!previousSessionId || acquiredSessionId === previousSessionId)
-              if (stayedOnSameSession) {
-                this.recordHotReloadDelta({ resumedSameSessionCount: 1 })
-              } else {
-                this.recordHotReloadDelta({
-                  fallbackNewSessionCount: 1,
-                  detail: `原会话 ${previousSessionId ?? 'unknown'} 未能直接恢复，已降级新建 ${acquiredSessionId}`,
-                })
-              }
-            },
-          }
-        : {}),
-    })
+    const task = this.runReplayTurn(
+      bot,
+      transport,
+      replayMsg,
+      decision,
+      groupConfig,
+      traceId,
+      {
+        pendingTurnId: item.id,
+        ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),
+        ...(targetSessionId ? { previousSessionId: targetSessionId } : {}),
+        ...(targetSessionId ? { forceResumeSessionId: targetSessionId } : {}),
+        recoveryAttempts: nextCrashAttempts,
+        gracefulRecoveryAttempts: nextGracefulAttempts,
+        totalRecoveryAttempts: totalAttempts,
+        previousIntermediateSentCount: item.intermediateSentCount ?? 0,
+        ...(item.handoffTurns ? { handoffTurns: item.handoffTurns } : {}),
+        startedAtMs: item.startedAtMs,
+        ...(onTurnSlotAcquired ? { onTurnSlotAcquired } : {}),
+        ...(isHotReloadPrimary
+          ? {
+              onSessionAcquired: ({ previousSessionId, acquiredSessionId, isNew }) => {
+                if (reportedAcquisition) return
+                reportedAcquisition = true
+                const stayedOnSameSession =
+                  !isNew && (!previousSessionId || acquiredSessionId === previousSessionId)
+                if (stayedOnSameSession) {
+                  this.recordHotReloadDelta({ resumedSameSessionCount: 1 })
+                } else {
+                  this.recordHotReloadDelta({
+                    fallbackNewSessionCount: 1,
+                    detail: `原会话 ${previousSessionId ?? 'unknown'} 未能直接恢复，已降级新建 ${acquiredSessionId}`,
+                  })
+                }
+              },
+            }
+          : {}),
+      },
+      effectiveOriginHuman,
+    )
       .catch((err) => {
         if (isHotReloadPrimary && !reportedAcquisition) {
           reportedAcquisition = true

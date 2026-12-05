@@ -50,6 +50,7 @@ export const MAX_CONCURRENT_PEER_ASKS = 4
 const MAX_PEER_ASK_QUESTION_CHARS = 4_000
 const MAX_PEER_ASK_CONTEXT_CHARS = 8_000
 const THREAD_HISTORY_LOOKUP_TIMEOUT_MS = 1_500
+const THREAD_HISTORY_LOOKUP_LIMIT = 50
 
 interface ActivePeerAskState {
   readonly askId: string
@@ -80,6 +81,8 @@ export interface LocalPeerBusHost {
   readonly getFacade: () => AgentToolFacade
   readonly getInbound: () => InboundPipeline
   readonly getCollabService: () => PeerCollabService
+  /** Resolves explicit human attribution (creator / runAs) for an active schedule or reminder session. */
+  readonly resolveAutomationOriginHuman?: (sessionId: string) => PeerCollabOriginHuman | undefined
   readonly runTurn?: (
     agent: Parameters<typeof runTurnAndCollectReply>[1],
     content: ContentBlock[],
@@ -274,18 +277,22 @@ export class LocalPeerBus {
 
     const inbound = this.host.getInbound()
     const sourceExecCtx = inbound.getExecutingTurnContext?.(input.sessionId)
+    const automationOrigin =
+      !sourceExecCtx ? this.host.resolveAutomationOriginHuman?.(input.sessionId) : undefined
     const sourceHumanOpenId =
-      sourceExecCtx?.senderType === 'bot'
+      (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanOpenId
-        : sourceExecCtx?.senderOpenId ?? (msg.senderType === 'user' ? msg.senderOpenId : undefined)
+        : sourceExecCtx?.senderOpenId ?? (msg.senderType === 'user' ? msg.senderOpenId : undefined)) ??
+      automationOrigin?.openId
     const sourceHumanUnionId =
-      sourceExecCtx?.senderType === 'bot'
+      (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanUnionId
-        : sourceExecCtx?.senderUnionId ?? (msg.senderType === 'user' ? msg.senderUnionId : undefined)
+        : sourceExecCtx?.senderUnionId ?? (msg.senderType === 'user' ? msg.senderUnionId : undefined)) ??
+      automationOrigin?.unionId
     const sourceHumanName =
-      sourceExecCtx?.senderType === 'bot'
+      (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanName
-        : sourceExecCtx?.senderName
+        : sourceExecCtx?.senderName) ?? automationOrigin?.name
     const handoffThreadRef =
       sentReply?.threadId || msg.threadId || rootOrExisting || sentReply?.messageId
     const originHuman = await this.resolveOriginHumanForTargetBot({
@@ -392,7 +399,11 @@ export class LocalPeerBus {
       if (targetTransport && typeof targetTransport.listMessages === 'function') {
         const history = await withTimeout(
           targetTransport
-            .listMessages({ chatId: input.chatId, threadId: input.threadRef, limit: 20 })
+            .listMessages({
+              chatId: input.chatId,
+              threadId: input.threadRef,
+              limit: THREAD_HISTORY_LOOKUP_LIMIT,
+            })
             .catch(() => undefined),
           THREAD_HISTORY_LOOKUP_TIMEOUT_MS,
         )
@@ -638,19 +649,24 @@ export class LocalPeerBus {
       parentExecCtx?.rootId ??
       parentExecCtx?.messageId
 
+    const parentAutomationOrigin =
+      !parentExecCtx && parentSessionId
+        ? this.host.resolveAutomationOriginHuman?.(parentSessionId)
+        : undefined
     const sourceHumanOpenId =
-      parentExecCtx?.senderType === 'bot'
+      (parentExecCtx?.senderType === 'bot'
         ? parentExecCtx.originHumanOpenId
-        : parentExecCtx?.senderOpenId
+        : parentExecCtx?.senderOpenId) ?? parentAutomationOrigin?.openId
     const sourceHumanUnionId =
       parentAsk?.originHumanUnionId ??
       (parentExecCtx?.senderType === 'bot'
         ? parentExecCtx.originHumanUnionId
-        : parentExecCtx?.senderUnionId)
+        : parentExecCtx?.senderUnionId) ??
+      parentAutomationOrigin?.unionId
     const sourceHumanName =
-      parentExecCtx?.senderType === 'bot'
+      (parentExecCtx?.senderType === 'bot'
         ? parentExecCtx.originHumanName
-        : parentExecCtx?.senderName
+        : parentExecCtx?.senderName) ?? parentAutomationOrigin?.name
     const originHuman = await this.resolveOriginHumanForTargetBot({
       sourceBotId: sourceBot.id,
       targetBot,

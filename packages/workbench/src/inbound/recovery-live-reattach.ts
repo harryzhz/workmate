@@ -12,11 +12,13 @@ import {
   type LarkGroupConfig,
 } from '@workmate/channel-lark'
 import { InboundMediaCache } from '../media-intake.js'
+import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { reattachTurnAndCollectReply } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import { resolveBatchOriginHuman } from './origin-human.js'
 import {
   UNEXPECTED_SILENT_SENTINEL_FALLBACK,
   type TurnReplyDelivery,
@@ -65,6 +67,8 @@ export async function runLiveTurnReattach(
     readonly resolvedChatName?: string
     readonly skipFirstIntermediates: number
     readonly nowMs: number
+    readonly recoveredOriginHuman?: PeerCollabOriginHuman
+    readonly originHumanAmbiguous?: boolean
     readonly onSlotAcquired?: () => void
   },
 ): Promise<void> {
@@ -80,6 +84,8 @@ export async function runLiveTurnReattach(
     groupConfig,
     resolvedChatName,
     skipFirstIntermediates,
+    recoveredOriginHuman,
+    originHumanAmbiguous: precomputedOriginAmbiguous,
     onSlotAcquired,
   } = input
 
@@ -94,10 +100,27 @@ export async function runLiveTurnReattach(
     disposeAfter: boundDecision.sessionMode === 'per_message',
   }
 
+  const batchOrigin =
+    precomputedOriginAmbiguous !== undefined || recoveredOriginHuman !== undefined
+      ? {
+          originHuman: precomputedOriginAmbiguous ? undefined : recoveredOriginHuman,
+          conflict: Boolean(precomputedOriginAmbiguous),
+        }
+      : resolveBatchOriginHuman(
+          members.map((member) => member.originHuman),
+          (origin) =>
+            host.identity?.resolveCanonicalMemberId({
+              botId: bot.id,
+              ...(origin.openId ? { openId: origin.openId } : {}),
+              ...(origin.unionId ? { unionId: origin.unionId } : {}),
+            }).unionId,
+        )
+
   const batchItems: QueuedWorkerTurnItem[] = members.map((member) => {
     const mMsg = member.inboundMsg ?? leadMsg
     const mCancelController = new AbortController()
     const mDecision: AgentDecision = { ...boundDecision, routeKey: member.routeKey }
+    const memberOriginHuman = member.originHuman ?? batchOrigin.originHuman
     const mActiveTurn = registry.registerActiveTurn({
       id: member.id,
       traceId: member.traceId || traceId,
@@ -125,6 +148,11 @@ export async function runLiveTurnReattach(
       intermediateSentCount: member.intermediateSentCount ?? 0,
       recoveryAttempts: member.recoveryAttempts ?? 0,
       gracefulRecoveryAttempts: member.gracefulRecoveryAttempts ?? 0,
+      ...(boundDecision.peerCollab?.finalRound ? { peerCollabFinalRound: true } : {}),
+      ...(boundDecision.peerCollab?.hopCount !== undefined
+        ? { peerCollabHopIndex: boundDecision.peerCollab.hopCount }
+        : {}),
+      ...(memberOriginHuman ? { originHuman: memberOriginHuman } : {}),
     })
     return {
       msg: mMsg,
@@ -135,6 +163,7 @@ export async function runLiveTurnReattach(
       traceId: mActiveTurn.traceId,
       ...(member.senderName ? { senderName: member.senderName } : {}),
       ...(member.handoffTurns ? { handoffTurns: member.handoffTurns } : {}),
+      ...(memberOriginHuman ? { originHuman: memberOriginHuman } : {}),
     }
   })
   const latestItem = batchItems[batchItems.length - 1]!
@@ -145,11 +174,12 @@ export async function runLiveTurnReattach(
     boundDecision,
     resolvedChatName,
     latestItem.senderName,
-    undefined,
+    batchOrigin.conflict ? undefined : batchOrigin.originHuman,
     batchItems.map((bi) => bi.msg),
     {
       activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
       cancelSignal: linkedCancel.signal,
+      ...(batchOrigin.conflict ? { originHumanAmbiguous: true } : {}),
     },
   )
 
@@ -348,7 +378,11 @@ export async function runLiveTurnReattach(
       releaseTurnSlot = undefined
 
       if (canReplay) {
-        const { cotId: _closedCotId, cotMessageId: _closedCotMsgId, ...replayLead } = lead
+        const { cotId: _closedCotId, cotMessageId: _closedCotMsgId, ...replayLeadRaw } = lead
+        const replayLead: LarkPendingTurn =
+          !replayLeadRaw.originHuman && batchOrigin.originHuman && !batchOrigin.conflict
+            ? { ...replayLeadRaw, originHuman: batchOrigin.originHuman }
+            : replayLeadRaw
         const replayPeers = members.slice(0, -1).map(({ cotId: _c, cotMessageId: _m, ...rest }) => rest)
         deps.onReattachNotFoundReplay({
           bot,

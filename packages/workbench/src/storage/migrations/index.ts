@@ -23,6 +23,7 @@ import { MEMBER_IDENTITY_SANDBOX_MIGRATION } from './018-member-identity-sandbox
 import { MEMBER_GIT_RULES_MIGRATION } from './019-member-git-rules.js'
 import { SCHEDULE_IDENTITY_MIGRATION } from './020-schedule-identity.js'
 import { TELEMETRY_HOURLY_ROLLUPS_MIGRATION } from './021-telemetry-hourly-rollups.js'
+import { PENDING_TURN_ORIGIN_HUMAN_MIGRATION } from './022-pending-turn-origin-human.js'
 
 export type { SqlMigration }
 export {
@@ -47,6 +48,7 @@ export {
   MEMBER_GIT_RULES_MIGRATION,
   SCHEDULE_IDENTITY_MIGRATION,
   TELEMETRY_HOURLY_ROLLUPS_MIGRATION,
+  PENDING_TURN_ORIGIN_HUMAN_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -71,6 +73,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   MEMBER_GIT_RULES_MIGRATION,
   SCHEDULE_IDENTITY_MIGRATION,
   TELEMETRY_HOURLY_ROLLUPS_MIGRATION,
+  PENDING_TURN_ORIGIN_HUMAN_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

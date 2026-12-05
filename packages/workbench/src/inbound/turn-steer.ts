@@ -100,6 +100,7 @@ function resolveCanonicalSteerActorKey(
   botId: string,
   turn: ExecutingTurnContext,
 ): string | undefined {
+  if (turn.originHumanAmbiguous) return undefined
   const isPeerDelegated =
     (turn.trigger === 'peer-ask' || turn.trigger === 'peer-collab') &&
     Boolean(turn.originHumanUnionId?.trim() || turn.originHumanOpenId?.trim())
