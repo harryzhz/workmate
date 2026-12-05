@@ -8,6 +8,7 @@ import type {
 import {
   buildSparklineGeometry,
   computeNiceAxisMax,
+  computeNiceCountAxisMax,
   computeNiceDurationAxisMax,
   formatBytes,
   formatCompactNumber,
@@ -229,27 +230,32 @@ export function ProductTimeSeriesChart({
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const [wrapRef, W] = useChartWidth(760)
+  const isDualAxis = mode === 'sessions'
   const H = 196
   const padL = 52
-  const padR = 14
+  const padR = isDualAxis ? 52 : 14
   const padT = 14
   const padB = 26
   const plotW = W - padL - padR
   const plotH = H - padT - padB
 
-  const rawMax = Math.max(
-    0,
-    ...series.map((p) =>
-      mode === 'tokens'
-        ? p.totalTokens
-        : mode === 'traffic'
-          ? Math.max(p.inbound, p.replied + p.silentSkipped + p.errors)
-          : Math.max(p.sessions, p.llmSteps),
-    ),
-  )
-  const yMax = computeNiceAxisMax(rawMax)
-  const yTicks = [0, yMax / 2, yMax]
+  const rawSessionMax = isDualAxis ? Math.max(0, ...series.map((p) => p.sessions)) : 0
+  const rawStepMax = isDualAxis ? Math.max(0, ...series.map((p) => p.llmSteps)) : 0
+  const rawMax = isDualAxis
+    ? Math.max(rawSessionMax, rawStepMax)
+    : Math.max(
+        0,
+        ...series.map((p) =>
+          mode === 'tokens'
+            ? p.totalTokens
+            : Math.max(p.inbound, p.replied + p.silentSkipped + p.errors),
+        ),
+      )
+  const yMax = isDualAxis ? computeNiceCountAxisMax(rawSessionMax) : computeNiceAxisMax(rawMax)
+  const yRightMax = isDualAxis ? computeNiceCountAxisMax(rawStepMax) : 1
+  const yFractions = [0, 0.5, 1] as const
   const yFor = (val: number) => padT + plotH * (1 - Math.min(1, Math.max(0, val / yMax)))
+  const yRightFor = (val: number) => padT + plotH * (1 - Math.min(1, Math.max(0, val / yRightMax)))
   const count = Math.max(1, series.length)
   const slotW = plotW / count
   const barW = Math.max(4, Math.min(24, slotW * 0.62))
@@ -299,12 +305,17 @@ export function ProductTimeSeriesChart({
             <>
               <strong className="fb-mono">{hovered.fullLabel}</strong>
               <span>活跃会话 {hovered.sessions}</span>
-              <span>模型步数 {hovered.llmSteps}</span>
+              <span>LLM 步数 {hovered.llmSteps}</span>
               <span>工具调用 {hovered.toolCalls}</span>
             </>
           )
         ) : rawMax === 0 ? (
           <span>当前筛选周期内暂无数据，可尝试切换时间窗口或等待新会话写入</span>
+        ) : isDualAxis ? (
+          <span>
+            窗口峰值 活跃会话 <strong className="fb-mono">{formatCompactNumber(rawSessionMax)}</strong> · LLM 步数{' '}
+            <strong className="fb-mono">{formatCompactNumber(rawStepMax)}</strong> · 移动光标至图内查看各时段精密读数
+          </span>
         ) : (
           <span>
             窗口峰值 <strong className="fb-mono">{formatY(rawMax)}</strong> · 移动光标至图内查看各时段精密读数
@@ -320,8 +331,8 @@ export function ProductTimeSeriesChart({
         onMouseLeave={() => setHoverIdx(null)}
       >
         {/* Horizontal dashed reference grid */}
-        {yTicks.map((tick, i) => {
-          const y = yFor(tick)
+        {yFractions.map((frac, i) => {
+          const y = padT + plotH * (1 - frac)
           return (
             <g key={i}>
               <line
@@ -332,9 +343,24 @@ export function ProductTimeSeriesChart({
                 className="fb-obs-grid-line"
                 strokeDasharray={i === 0 ? undefined : '2 3'}
               />
-              <text x={padL - 8} y={y + 3.5} textAnchor="end" className="fb-obs-axis-text">
-                {formatY(tick)}
+              <text
+                x={padL - 8}
+                y={y + 3.5}
+                textAnchor="end"
+                className={isDualAxis ? 'fb-obs-axis-text fb-obs-axis-primary' : 'fb-obs-axis-text'}
+              >
+                {formatY(yMax * frac)}
               </text>
+              {isDualAxis && (
+                <text
+                  x={W - padR + 8}
+                  y={y + 3.5}
+                  textAnchor="start"
+                  className="fb-obs-axis-text fb-obs-axis-success"
+                >
+                  {formatCompactNumber(yRightMax * frac)}
+                </text>
+              )}
             </g>
           )
         })}
@@ -455,9 +481,10 @@ export function ProductTimeSeriesChart({
             )
           }
 
-          // mode === 'sessions'
-          const stepY = yFor(p.llmSteps)
+          // mode === 'sessions' (dual axis: active sessions left / LLM steps right)
+          const halfW = Math.max(2.5, barW * 0.46)
           const sessY = yFor(p.sessions)
+          const stepY = yRightFor(p.llmSteps)
           return (
             <g key={p.bucketStartMs}>
               {active && (
@@ -469,25 +496,25 @@ export function ProductTimeSeriesChart({
                   className="fb-obs-crosshair"
                 />
               )}
-              {p.llmSteps > 0 && (
+              {p.sessions > 0 && (
                 <rect
-                  x={bx}
-                  y={stepY}
-                  width={barW}
-                  height={Math.max(1.5, padT + plotH - stepY)}
-                  rx={2}
-                  className="fb-obs-fill-muted"
+                  x={cx - halfW - 0.5}
+                  y={sessY}
+                  width={halfW}
+                  height={Math.max(1.5, padT + plotH - sessY)}
+                  rx={1.5}
+                  className="fb-obs-fill-primary"
                   data-active={active ? '' : undefined}
                 />
               )}
-              {p.sessions > 0 && (
+              {p.llmSteps > 0 && (
                 <rect
-                  x={bx + barW * 0.18}
-                  y={sessY}
-                  width={Math.max(2, barW * 0.64)}
-                  height={Math.max(2, padT + plotH - sessY)}
-                  rx={2}
-                  className="fb-obs-fill-primary"
+                  x={cx + 0.5}
+                  y={stepY}
+                  width={halfW}
+                  height={Math.max(1.5, padT + plotH - stepY)}
+                  rx={1.5}
+                  className="fb-obs-fill-success"
                   data-active={active ? '' : undefined}
                 />
               )}
@@ -559,11 +586,11 @@ export function ProductTimeSeriesChart({
           <>
             <span className="fb-obs-legend-item">
               <i className="fb-obs-dot" data-kind="primary" />
-              活跃会话数
+              活跃会话数（左轴）
             </span>
             <span className="fb-obs-legend-item">
-              <i className="fb-obs-dot" data-kind="muted" />
-              LLM 步数
+              <i className="fb-obs-dot" data-kind="success" />
+              LLM 步数（右轴）
             </span>
           </>
         )}
