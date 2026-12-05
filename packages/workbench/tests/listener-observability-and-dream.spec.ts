@@ -366,7 +366,7 @@ describe('Listener rules observability & Auto-Dream weekly rule reflection', () 
     const reportPath = join(dataDir, 'dreaming', 'bot-reflect', 'listener-rules-weekly.md')
     expect(existsSync(reportPath)).toBe(true)
     const reportText = readFileSync(reportPath, 'utf8')
-    expect(reportText).toContain('Weekly Listener Rule Effectiveness Audit')
+    expect(reportText).toContain('Weekly Listener Rule Effectiveness Audit (2026-11-21 ~ 2026-11-28)')
     expect(reportText).toContain('Auto-Dream 反思与调优建议')
     expect(reportText).toContain('运行时空跑静默偏高')
 

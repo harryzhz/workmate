@@ -603,6 +603,9 @@ export class DreamingService {
     })
 
     const startedMs = Date.now()
+    const logicalStartMs = now.getTime()
+    const currentLogicalNowMs = (): number =>
+      options.now ? logicalStartMs + Math.max(0, Date.now() - startedMs) : Date.now()
     const deadlineMs = startedMs + maxDurationMs
     const workingDir = expandWorkingDir(bot.defaultWorkingDir) || bot.defaultWorkingDir
     const workspaceName =
@@ -863,7 +866,10 @@ export class DreamingService {
           const isLastBatch = idx === stage1Batches.length - 1
           const isPrimaryStage1 = !runDeepStage && isLastBatch
           lastDigestPath = this.writeTranscriptDigest(bot.id, dateKey, batchItems)
-          const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, Date.now())
+          const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(
+            bot.id,
+            currentLogicalNowMs(),
+          )
           const activeMemoryCount = this.host.memory?.countActiveForBot(bot.id) ?? 0
           const batchPrompt = composeDreamExecutionPrompt({
             botId: bot.id,
@@ -930,7 +936,7 @@ export class DreamingService {
       // capacity-aware consolidation & pruning, cold-memory curation, Layer 1 audit, SOP synthesis,
       // and weekly listener-rule effectiveness reflection).
       if (runDeepStage && Date.now() < deadlineMs) {
-        const refreshedNowMs = Date.now()
+        const refreshedNowMs = currentLogicalNowMs()
         const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, refreshedNowMs)
         const allActive =
           this.host.memory?.listAllActive(bot.id) ?? []
@@ -1006,7 +1012,7 @@ export class DreamingService {
         const snapshotPath = await this.writeOpenLoopsSnapshot({
           bot,
           dateKey,
-          nowMs: Date.now(),
+          nowMs: currentLogicalNowMs(),
           activeDirs,
           preparedItems: prepared.selected,
         })
