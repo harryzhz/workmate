@@ -5,6 +5,7 @@ import {
   buildSparklineGeometry,
   buildWeeklyAndCumulativeSeries,
   computeNiceAxisMax,
+  computeNiceCountAxisMax,
   computeNiceDurationAxisMax,
   formatAgentModelsSummary,
   formatBytes,
@@ -127,6 +128,18 @@ describe('observability-model pure helpers', () => {
     expect(computeNiceAxisMax(14)).toBe(20)
     expect(computeNiceAxisMax(42)).toBe(50)
     expect(computeNiceAxisMax(73)).toBe(100)
+    expect(computeNiceCountAxisMax(0)).toBe(2)
+    expect(computeNiceCountAxisMax(-4)).toBe(2)
+    expect(computeNiceCountAxisMax(Number.NaN)).toBe(2)
+    expect(computeNiceCountAxisMax(1)).toBe(2)
+    expect(computeNiceCountAxisMax(2)).toBe(2)
+    expect(computeNiceCountAxisMax(3)).toBe(4)
+    expect(computeNiceCountAxisMax(5)).toBe(6)
+    expect(computeNiceCountAxisMax(9)).toBe(10)
+    expect(computeNiceCountAxisMax(10)).toBe(10)
+    expect(computeNiceCountAxisMax(11)).toBe(20)
+    expect(computeNiceCountAxisMax(42)).toBe(50)
+    expect(computeNiceCountAxisMax(742)).toBe(1000)
     expect(computeNiceDurationAxisMax(1_800)).toBe(2_000)
     expect(computeNiceDurationAxisMax(75_000)).toBe(120_000)
     expect(computeNiceDurationAxisMax(5_100_000)).toBe(7_200_000)

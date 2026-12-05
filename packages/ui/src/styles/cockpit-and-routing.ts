@@ -493,6 +493,12 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   font-family: var(--ds-font-family-code);
   font-size: 10px;
 }
+.fb-obs-axis-primary {
+  fill: color-mix(in srgb, var(--dsw-alias-state-business-primary) 72%, var(--dsw-alias-label-tertiary));
+}
+.fb-obs-axis-success {
+  fill: color-mix(in srgb, var(--dsw-alias-state-success-primary) 72%, var(--dsw-alias-label-tertiary));
+}
 .fb-obs-fill-cache {
   fill: var(--dsw-alias-state-success-primary);
   opacity: 0.78;
@@ -511,20 +517,16 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 .fb-obs-fill-success {
   fill: var(--dsw-alias-state-success-primary);
   opacity: 0.78;
+  transition: opacity 100ms ease;
 }
 .fb-obs-fill-error {
   fill: var(--dsw-alias-state-error-primary);
   opacity: 0.85;
 }
-.fb-obs-fill-muted {
-  fill: var(--dsw-alias-label-tertiary);
-  opacity: 0.28;
-}
 .fb-obs-fill-cache[data-active],
 .fb-obs-fill-primary[data-active],
 .fb-obs-fill-output[data-active],
-.fb-obs-fill-success[data-active],
-.fb-obs-fill-muted[data-active] {
+.fb-obs-fill-success[data-active] {
   opacity: 1;
 }
 .fb-obs-line-primary {
