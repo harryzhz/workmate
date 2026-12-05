@@ -2342,4 +2342,267 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       db.close()
     }
   })
+
+  it('auto-binds sandboxed gh credential helper for authorized GitHub hosts without leaking across members', async () => {
+    const fakeBinDir = makeTempDir('wm-fake-gh-bin-')
+    const repoDir = makeTempDir('wm-gh-cred-repo-')
+    const fakeGhPath = join(fakeBinDir, 'gh')
+    const fakeGhScript = [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "if (process.argv[2] !== 'auth' || process.argv[3] !== 'git-credential' || process.argv[4] !== 'get') process.exit(2);",
+      'const cfgDir = process.env.GH_CONFIG_DIR;',
+      'if (!cfgDir) process.exit(3);',
+      "const hostsFile = path.join(cfgDir, 'hosts.yml');",
+      'if (!fs.existsSync(hostsFile)) process.exit(4);',
+      "const stdin = fs.readFileSync(0, 'utf8');",
+      "const hostMatch = /^host=(.+)$/m.exec(stdin);",
+      'const reqHost = hostMatch ? hostMatch[1].trim() : "";',
+      "const yaml = fs.readFileSync(hostsFile, 'utf8');",
+      'let cur = "";',
+      'const tokens = {};',
+      'for (const line of yaml.split(/\\r?\\n/)) {',
+      '  if (/^[^\\s#][^:]*:/.test(line)) { cur = line.split(":")[0].trim(); continue; }',
+      '  const m = /^\\s+oauth_token:\\s*(.+)$/.exec(line);',
+      '  if (m && cur) tokens[cur] = m[1].trim();',
+      '}',
+      'const lookupHost = reqHost === "gist.github.com" ? "github.com" : reqHost;',
+      'const tok = tokens[lookupHost];',
+      'if (!tok) process.exit(5);',
+      'process.stdout.write(`protocol=https\\nhost=${reqHost}\\nusername=x-access-token\\npassword=${tok}\\n`);',
+    ].join('\n')
+    writeFileSync(fakeGhPath, fakeGhScript, { mode: 0o755 })
+    chmodSync(fakeGhPath, 0o755)
+
+    const { dataDir, db, service, executingTurns } = createHarness()
+    service.dispose()
+    const shimsDir = join(dataDir, 'identity-shims')
+    mkdirSync(shimsDir, { recursive: true })
+    const fakeShimGh = join(shimsDir, 'gh')
+    writeFileSync(fakeShimGh, '#!/bin/sh\necho "SHIM_SHOULD_NOT_RUN" >&2\nexit 99\n', { mode: 0o755 })
+    chmodSync(fakeShimGh, 0o755)
+
+    const hostPath = stripShimsDirFromPath(
+      process.env.PATH,
+      process.env.WORKMATE_IDENTITY_SHIMS_DIR ?? '',
+    )
+    const scopedService = new MemberIdentityService({
+      dataDir,
+      endpointFile: join(dataDir, 'endpoint.json'),
+      db,
+      baseEnv: {
+        ...process.env,
+        PATH: `${shimsDir}${delimiter}${fakeBinDir}${delimiter}${hostPath}`,
+      },
+      resolveCliSessionIdentity: (raw) =>
+        raw
+          ? { provided: true, unresolved: false, canonicalSessionId: raw }
+          : { provided: false, unresolved: false },
+      getExecutingTurnContext: (sid) => executingTurns.get(sid),
+    })
+
+    const runGitCredFill = (
+      env: NodeJS.ProcessEnv,
+      host: string,
+      cwd = repoDir,
+    ): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn('git', ['-C', cwd, 'credential', 'fill'], {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (chunk) => {
+          stdout += String(chunk)
+        })
+        child.stderr.on('data', (chunk) => {
+          stderr += String(chunk)
+        })
+        child.on('error', rejectPromise)
+        child.on('close', (code) => resolvePromise({ status: code, stdout, stderr }))
+        child.stdin.end(`protocol=https\nhost=${host}\n\n`)
+      })
+
+    try {
+      scopedService.updateConfig({ enabled: true })
+      const alice = scopedService.ensureMember({
+        unionId: 'on_alice_gh',
+        slug: 'alice-gh',
+        displayName: 'Alice GH',
+      })
+      const bob = scopedService.ensureMember({
+        unionId: 'on_bob_gh',
+        slug: 'bob-gh',
+        displayName: 'Bob GH',
+      })
+
+      const aliceGhDir = join(alice.sandboxDir, 'xdg-config', 'gh')
+      mkdirSync(aliceGhDir, { recursive: true })
+      writeFileSync(
+        join(aliceGhDir, 'hosts.yml'),
+        [
+          'github.com:',
+          '    user: alice-dev',
+          '    oauth_token: demo_alice_github_cred_001',
+          '    git_protocol: https',
+          'ghe.example.com:',
+          '    user: alice-corp',
+          '    oauth_token: demo_alice_ghe_cred_002',
+          '',
+        ].join('\n'),
+        { mode: 0o600 },
+      )
+      scopedService.markGrantAuthorized({
+        unionIdOrSlug: 'on_alice_gh',
+        toolName: 'gh',
+        accountLabel: 'alice-dev',
+      })
+
+      // Bob has a stale hosts.yml on disk but is NOT authorized in member_tool_grants -> fail-closed
+      const bobGhDir = join(bob.sandboxDir, 'xdg-config', 'gh')
+      mkdirSync(bobGhDir, { recursive: true })
+      writeFileSync(
+        join(bobGhDir, 'hosts.yml'),
+        'github.com:\n    user: bob-dev\n    oauth_token: demo_bob_unauth_cred\n',
+        { mode: 0o600 },
+      )
+
+      executingTurns.set('sess-alice-gh', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice_gh',
+        senderUnionId: 'on_alice_gh',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_alice_gh'],
+        batchSenderUnionIds: ['on_alice_gh'],
+        routeKey: 'r-alice-gh',
+        messageId: 'om_alice_gh',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      executingTurns.set('sess-bob-gh', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_bob_gh',
+        senderUnionId: 'on_bob_gh',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderOpenIds: ['ou_bob_gh'],
+        batchSenderUnionIds: ['on_bob_gh'],
+        routeKey: 'r-bob-gh',
+        messageId: 'om_bob_gh',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+
+      const aliceGitRes = await scopedService.resolveForExecution({
+        toolName: 'git',
+        sessionId: 'sess-alice-gh',
+      })
+      expect(aliceGitRes.allowed).toBe(true)
+      expect(aliceGitRes.envSet?.GH_CONFIG_DIR).toBe(aliceGhDir)
+      expect(aliceGitRes.envSet?.GH_PROMPT_DISABLED).toBe('1')
+      const aliceGitConfig = readFileSync(aliceGitRes.envSet!.GIT_CONFIG_GLOBAL!, 'utf8')
+      expect(aliceGitConfig).toContain('[credential "https://github.com"]')
+      expect(aliceGitConfig).toContain('[credential "https://gist.github.com"]')
+      expect(aliceGitConfig).toContain('[credential "https://ghe.example.com"]')
+      expect(aliceGitConfig).toContain(fakeGhPath)
+      expect(aliceGitConfig).not.toContain(fakeShimGh)
+
+      const makeExecEnv = (res: Awaited<ReturnType<MemberIdentityService['resolveForExecution']>>) => {
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          PATH: `${fakeBinDir}${delimiter}${hostPath}`,
+          ...res.envSet,
+        }
+        for (const key of res.envUnset ?? []) {
+          delete env[key]
+        }
+        return env
+      }
+
+      // Initialize real git repo to exercise git credential fill
+      expect(
+        (
+          await spawnAsync('git', ['-C', repoDir, 'init', '-b', 'main'], {
+            ...process.env,
+            PATH: hostPath,
+          })
+        ).status,
+      ).toBe(0)
+
+      const aliceGitEnv = makeExecEnv(aliceGitRes)
+      const ghFill = await runGitCredFill(aliceGitEnv, 'github.com')
+      expect({ status: ghFill.status, stderr: ghFill.stderr, stdout: ghFill.stdout }).toEqual({
+        status: 0,
+        stderr: '',
+        stdout: expect.stringContaining('password=demo_alice_github_cred_001'),
+      })
+
+      const gistFill = await runGitCredFill(aliceGitEnv, 'gist.github.com')
+      expect(gistFill.status).toBe(0)
+      expect(gistFill.stdout).toContain('password=demo_alice_github_cred_001')
+
+      const gheFill = await runGitCredFill(aliceGitEnv, 'ghe.example.com')
+      expect(gheFill.status).toBe(0)
+      expect(gheFill.stdout).toContain('password=demo_alice_ghe_cred_002')
+
+      // Non-GitHub host must NOT receive gh credentials
+      const otherFill = await runGitCredFill(aliceGitEnv, 'code.other.example')
+      expect(otherFill.status).not.toBe(0)
+      expect(otherFill.stdout).not.toContain('demo_alice')
+
+      // Unauthorized member (Bob) gets NO gh credential helper even if hosts.yml exists on disk
+      const bobGitRes = await scopedService.resolveForExecution({
+        toolName: 'git',
+        sessionId: 'sess-bob-gh',
+      })
+      expect(bobGitRes.allowed).toBe(true)
+      expect(bobGitRes.envSet?.GH_CONFIG_DIR).toBeUndefined()
+      expect(bobGitRes.envUnset).toContain('GH_CONFIG_DIR')
+      const bobGitConfig = readFileSync(bobGitRes.envSet!.GIT_CONFIG_GLOBAL!, 'utf8')
+      expect(bobGitConfig).not.toContain('[credential "https://github.com"]')
+      const bobFill = await runGitCredFill(makeExecEnv(bobGitRes), 'github.com')
+      expect(bobFill.status).not.toBe(0)
+      expect(bobFill.stdout).not.toContain('demo_')
+
+      // Explicit per-member git rule credentialHelperCommand overrides auto-bound gh helper
+      scopedService.upsertMemberGitRule('on_alice_gh', {
+        id: 'override-repo',
+        matchType: 'gitdir',
+        pattern: repoDir,
+        credentialHelperCommand:
+          '!printf "username=override-user\\npassword=demo_override_rule_cred\\n"',
+      })
+      const aliceOverrideRes = await scopedService.resolveForExecution({
+        toolName: 'git',
+        sessionId: 'sess-alice-gh',
+      })
+      const overrideFill = await runGitCredFill(makeExecEnv(aliceOverrideRes), 'github.com')
+      expect(overrideFill.status).toBe(0)
+      expect(overrideFill.stdout).toContain('password=demo_override_rule_cred')
+
+      // Resetting `gh` immediately removes GitHub credential helper from sandbox gitconfig
+      scopedService.removeMemberGitRule('on_alice_gh', 'override-repo')
+      scopedService.resetMember('on_alice_gh', 'gh')
+      const resetGitConfig = readFileSync(aliceGitRes.envSet!.GIT_CONFIG_GLOBAL!, 'utf8')
+      expect(resetGitConfig).not.toContain('[credential "https://github.com"]')
+      const afterResetRes = await scopedService.resolveForExecution({
+        toolName: 'git',
+        sessionId: 'sess-alice-gh',
+      })
+      const afterResetFill = await runGitCredFill(makeExecEnv(afterResetRes), 'github.com')
+      expect(afterResetFill.status).not.toBe(0)
+    } finally {
+      scopedService.dispose()
+      db.close()
+    }
+  })
 })

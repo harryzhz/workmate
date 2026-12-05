@@ -284,14 +284,13 @@ export class MemberIdentityService {
     const paths = ensureMemberSandboxDirs(this.host.dataDir, record.slug)
 
     // Keep sandbox gitconfig synchronized whenever git author info or repo rules change.
-    const gitTool = this.getConfig().tools.find((t) => t.mode === 'git')
+    const config = this.getConfig()
     if (
-      gitTool &&
-      (input.gitName !== undefined ||
-        input.gitEmail !== undefined ||
-        input.gitRules !== undefined)
+      input.gitName !== undefined ||
+      input.gitEmail !== undefined ||
+      input.gitRules !== undefined
     ) {
-      syncSandboxGitConfig(record, paths, gitTool)
+      this.syncMemberGitConfig(record, paths, config)
     }
 
     return this.toMemberView(record)
@@ -391,6 +390,9 @@ export class MemberIdentityService {
         outcome: 'allowed',
         reason: 'single_tool_reset',
       })
+      if (tool?.mode === 'gh' || tool?.mode === 'git') {
+        this.syncMemberGitConfig(member, ensureMemberSandboxDirs(this.host.dataDir, member.slug), config)
+      }
       return { member: this.toMemberView(member), clearedGrants }
     }
 
@@ -718,6 +720,9 @@ export class MemberIdentityService {
       status: result.status,
       authMeta,
     })
+    if (tool.mode === 'gh' && result.status === 'authorized') {
+      this.syncMemberGitConfig(member, paths, config)
+    }
     this.repo.recordAudit({
       unionId: member.unionId,
       memberSlug: member.slug,
@@ -770,6 +775,9 @@ export class MemberIdentityService {
       status: result.status,
       authMeta,
     })
+    if (tool.mode === 'gh') {
+      this.syncMemberGitConfig(member, paths, config)
+    }
     this.repo.recordAudit({
       unionId: member.unionId,
       memberSlug: member.slug,
@@ -812,6 +820,9 @@ export class MemberIdentityService {
       status: result.status,
       authMeta,
     })
+    if (tool.mode === 'gh') {
+      this.syncMemberGitConfig(member, paths, config)
+    }
     this.repo.recordAudit({
       unionId: member.unionId,
       memberSlug: member.slug,
@@ -1134,7 +1145,7 @@ export class MemberIdentityService {
       throw new Error(`Member identity "${input.unionIdOrSlug}" not found`)
     }
     const cleanTool = validateToolName(input.toolName)
-    return this.repo.upsertGrant({
+    const grant = this.repo.upsertGrant({
       unionId: member.unionId,
       toolName: cleanTool,
       status: 'authorized',
@@ -1143,6 +1154,11 @@ export class MemberIdentityService {
         lastMessage: '管理员标记为已授权',
       },
     })
+    const config = this.getConfig()
+    if (config.tools.some((t) => t.name === cleanTool && t.mode === 'gh')) {
+      this.syncMemberGitConfig(member, ensureMemberSandboxDirs(this.host.dataDir, member.slug), config)
+    }
+    return grant
   }
 
   listAuditEvents(options?: ListIdentityAuditOptions): IdentityAuditEventRecord[] {
@@ -1212,6 +1228,29 @@ export class MemberIdentityService {
       }
     }
     return sync
+  }
+
+  private isGhToolAuthorized(unionId: string, config: IdentitySandboxConfig): boolean {
+    const ghTool = config.tools.find((t) => t.mode === 'gh' && t.enabled)
+    if (!ghTool) return false
+    return this.isMemberToolGrantSatisfied(unionId, ghTool, config)
+  }
+
+  private syncMemberGitConfig(
+    member: MemberIdentityRecord,
+    paths: ReturnType<typeof ensureMemberSandboxDirs>,
+    config: IdentitySandboxConfig,
+  ): void {
+    const gitTool = config.tools.find((t) => t.mode === 'git')
+    if (!gitTool) return
+    const ghCredential = this.adapters.resolveGhGitCredentialBinding(
+      config,
+      paths,
+      this.isGhToolAuthorized(member.unionId, config),
+    )
+    syncSandboxGitConfig(member, paths, gitTool, {
+      ...(ghCredential ? { ghCredential } : {}),
+    })
   }
 
   private isMemberToolGrantSatisfied(
@@ -1584,11 +1623,14 @@ export class MemberIdentityService {
 
     const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
     try {
+      const ghAuthorized =
+        tool.mode === 'git' ? this.isGhToolAuthorized(member.unionId, config) : undefined
       const resolved = await this.adapters.resolveToolEnv({
         config,
         tool,
         member,
         paths,
+        ...(ghAuthorized !== undefined ? { ghAuthorized } : {}),
         ...(signal ? { signal } : {}),
       })
       // Self-heal stale non-authorized grant records (e.g. transient `expired` from initial linked verify)
