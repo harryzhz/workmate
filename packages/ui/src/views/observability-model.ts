@@ -21,6 +21,7 @@ export const TRIAGE_AGENT_KEY = '__triage__'
 export const UNATTRIBUTED_AGENT_KEY = '__unknown__'
 
 export const WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'] as const
+export const CALENDAR_WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
 
 export const TRIGGER_LABELS: Readonly<Record<string, string>> = {
   mention: '@提及对话',
@@ -259,40 +260,219 @@ export function resolveHeatmapLevel(count: number, maxCount: number): 0 | 1 | 2 
   return 1
 }
 
-export function formatActivityRangeLabel(
-  scope: 'year' | 'month',
-  selectedMonth: string | null,
-  rangeStartMonth: string,
-  rangeEndMonth: string,
-): string {
-  if (scope === 'month' && selectedMonth) {
-    const [y, m] = selectedMonth.split('-')
-    if (y && m) return `${y}年${Number(m)}月`
-    return selectedMonth
-  }
-  const [sy, sm] = rangeStartMonth.split('-')
-  const [ey, em] = rangeEndMonth.split('-')
-  if (sy && ey && sy === ey) {
-    return `${ey} 全年`
-  }
-  if (sy && sm && ey && em) {
-    return `${sy}.${sm} – ${ey}.${em}`
-  }
-  return '近 12 个月'
+/**
+ * Perceptual square-root scale for daily calendar heatmaps so a single outlier spike day
+ * does not flatten regular active days into the lowest intensity bucket.
+ */
+export function resolvePerceptualHeatmapLevel(value: number, maxValue: number): 0 | 1 | 2 | 3 | 4 {
+  if (value <= 0 || maxValue <= 0) return 0
+  const norm = Math.sqrt(Math.min(1, value / maxValue))
+  if (norm >= 0.74) return 4
+  if (norm >= 0.48) return 3
+  if (norm >= 0.24) return 2
+  return 1
 }
 
-export function formatActivityMonthChipLabel(
-  slot: { readonly year: number; readonly month: number },
-  index: number,
-  allMonths: ReadonlyArray<{ readonly year: number; readonly month: number }>,
-): string {
-  const firstYear = allMonths[0]?.year
-  const lastYear = allMonths[allMonths.length - 1]?.year
-  const spansMultipleYears = firstYear !== undefined && lastYear !== undefined && firstYear !== lastYear
-  if (spansMultipleYears && (index === 0 || slot.month === 1)) {
-    return `${String(slot.year).slice(-2)}/${slot.month}月`
+export interface ActivityCalendarDayCell {
+  readonly dayKey: string
+  readonly year: number
+  readonly month: number
+  readonly day: number
+  readonly dayOfWeekSun0: number
+  readonly count: number
+  readonly tokens: number
+  readonly isToday: boolean
+  readonly isFuture: boolean
+}
+
+export interface ActivityCalendarWeekColumn {
+  readonly weekIndex: number
+  readonly startDayKey: string
+  readonly endDayKey: string
+  readonly rangeLabel: string
+  readonly totalCount: number
+  readonly totalTokens: number
+  readonly activeDays: number
+  readonly days: readonly ActivityCalendarDayCell[]
+}
+
+export interface ActivityCalendarGrid {
+  readonly weeks: readonly ActivityCalendarWeekColumn[]
+  readonly monthLabels: ReadonlyArray<{ readonly col: number; readonly label: string }>
+  readonly maxDayMetric: number
+  readonly useTokenMetric: boolean
+  readonly totalCount: number
+  readonly totalTokens: number
+}
+
+function pad2Num(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+function parseYmdUtc(dayKey: string): Date {
+  const parts = dayKey.split('-')
+  const y = Number(parts[0])
+  const m = Number(parts[1])
+  const d = Number(parts[2])
+  if (Number.isInteger(y) && Number.isInteger(m) && Number.isInteger(d)) {
+    return new Date(Date.UTC(y, m - 1, d))
   }
-  return `${slot.month}月`
+  const now = new Date()
+  return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()))
+}
+
+function formatUtcDayKey(d: Date): string {
+  return `${d.getUTCFullYear()}-${pad2Num(d.getUTCMonth() + 1)}-${pad2Num(d.getUTCDate())}`
+}
+
+/**
+ * Builds a GitHub / Codex-style 53-week x 7-day (Sun..Sat) calendar matrix ending at `endDayKey`.
+ */
+export function buildActivityCalendarGrid(
+  days: ReadonlyArray<{ readonly dayKey: string; readonly count: number; readonly tokens: number }>,
+  endDayKey: string,
+  weeksCount = 53,
+): ActivityCalendarGrid {
+  const endDate = parseYmdUtc(endDayKey)
+  const resolvedEndKey = formatUtcDayKey(endDate)
+  const endDowSun0 = endDate.getUTCDay()
+  const totalWeeks = Math.max(1, Math.min(54, Math.floor(weeksCount)))
+  // Start on the Sunday (totalWeeks - 1) full weeks before endDate's week
+  const startUtcMs = endDate.getTime() - (endDowSun0 + (totalWeeks - 1) * 7) * 86_400_000
+
+  const byDay = new Map<string, { readonly count: number; readonly tokens: number }>()
+  let anyTokens = false
+  for (const item of days) {
+    byDay.set(item.dayKey, item)
+    if (item.tokens > 0) anyTokens = true
+  }
+
+  const weeks: ActivityCalendarWeekColumn[] = []
+  const monthLabels: Array<{ readonly col: number; readonly label: string }> = []
+  let maxDayMetric = 0
+  let totalCount = 0
+  let totalTokens = 0
+  let lastLabeledMonthKey = ''
+  let lastLabelCol = -10
+
+  for (let w = 0; w < totalWeeks; w += 1) {
+    const colDays: ActivityCalendarDayCell[] = []
+    let weekCount = 0
+    let weekTokens = 0
+    let weekActiveDays = 0
+    let firstVisibleMonthKey = ''
+    let firstVisibleMonthNum = 0
+
+    for (let dow = 0; dow < 7; dow += 1) {
+      const cellDate = new Date(startUtcMs + (w * 7 + dow) * 86_400_000)
+      const dayKey = formatUtcDayKey(cellDate)
+      const year = cellDate.getUTCFullYear()
+      const month = cellDate.getUTCMonth() + 1
+      const day = cellDate.getUTCDate()
+      const isFuture = dayKey > resolvedEndKey
+      const isToday = dayKey === resolvedEndKey
+      const hit = isFuture ? undefined : byDay.get(dayKey)
+      const count = hit?.count ?? 0
+      const tokens = hit?.tokens ?? 0
+
+      if (!isFuture) {
+        if (!firstVisibleMonthKey) {
+          firstVisibleMonthKey = `${year}-${pad2Num(month)}`
+          firstVisibleMonthNum = month
+        }
+        if (day === 1) {
+          firstVisibleMonthKey = `${year}-${pad2Num(month)}`
+          firstVisibleMonthNum = month
+        }
+        weekCount += count
+        weekTokens += tokens
+        if (count > 0 || tokens > 0) weekActiveDays += 1
+        totalCount += count
+        totalTokens += tokens
+        const metric = anyTokens ? tokens : count
+        if (metric > maxDayMetric) maxDayMetric = metric
+      }
+
+      colDays.push({
+        dayKey,
+        year,
+        month,
+        day,
+        dayOfWeekSun0: dow,
+        count,
+        tokens,
+        isToday,
+        isFuture,
+      })
+    }
+
+    if (
+      firstVisibleMonthKey &&
+      firstVisibleMonthKey !== lastLabeledMonthKey &&
+      w - lastLabelCol >= 3 &&
+      (w === 0 || w <= totalWeeks - 3)
+    ) {
+      monthLabels.push({ col: w, label: `${firstVisibleMonthNum}月` })
+      lastLabeledMonthKey = firstVisibleMonthKey
+      lastLabelCol = w
+    }
+
+    const firstDay = colDays[0]!
+    const lastDay = [...colDays].reverse().find((d) => !d.isFuture) ?? colDays[6]!
+    weeks.push({
+      weekIndex: w,
+      startDayKey: firstDay.dayKey,
+      endDayKey: lastDay.dayKey,
+      rangeLabel: `${firstDay.month}/${firstDay.day}–${lastDay.month}/${lastDay.day}`,
+      totalCount: weekCount,
+      totalTokens: weekTokens,
+      activeDays: weekActiveDays,
+      days: colDays,
+    })
+  }
+
+  return {
+    weeks,
+    monthLabels,
+    maxDayMetric,
+    useTokenMetric: anyTokens,
+    totalCount,
+    totalTokens,
+  }
+}
+
+export interface ActivityWeeklySeriesPoint {
+  readonly weekIndex: number
+  readonly rangeLabel: string
+  readonly startDayKey: string
+  readonly endDayKey: string
+  readonly count: number
+  readonly tokens: number
+  readonly activeDays: number
+  readonly cumCount: number
+  readonly cumTokens: number
+}
+
+export function buildWeeklyAndCumulativeSeries(
+  weeks: readonly ActivityCalendarWeekColumn[],
+): ActivityWeeklySeriesPoint[] {
+  let cumCount = 0
+  let cumTokens = 0
+  return weeks.map((w) => {
+    cumCount += w.totalCount
+    cumTokens += w.totalTokens
+    return {
+      weekIndex: w.weekIndex,
+      rangeLabel: w.rangeLabel,
+      startDayKey: w.startDayKey,
+      endDayKey: w.endDayKey,
+      count: w.totalCount,
+      tokens: w.totalTokens,
+      activeDays: w.activeDays,
+      cumCount,
+      cumTokens,
+    }
+  })
 }
 
 export function buildSparklineGeometry(

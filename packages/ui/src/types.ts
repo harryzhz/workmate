@@ -1692,12 +1692,20 @@ export interface ObservabilityActivityMonthSummary {
   activeDays: number
 }
 
+export interface ObservabilityActivityDayPoint {
+  dayKey: string
+  count: number
+  tokens: number
+}
+
 export interface ObservabilityActivityMatrixPayload {
   generatedAtMs: number
   scope: 'year' | 'month'
   selectedMonth: string | null
   rangeStartMonth: string
   rangeEndMonth: string
+  rangeStartDay: string
+  rangeEndDay: string
   summary: {
     totalCount: number
     totalTokens: number
@@ -1713,8 +1721,83 @@ export interface ObservabilityActivityMatrixPayload {
     } | null
   }
   months: ObservabilityActivityMonthSummary[]
+  days: ObservabilityActivityDayPoint[]
   maxCount: number
   cells: ObservabilityHeatmapCell[]
+}
+
+export interface ObservabilityTopRecalledMemory {
+  id: string
+  botId: string
+  botName: string
+  title: string
+  type: 'feedback' | 'user' | 'project' | 'reference'
+  scope: 'bot' | 'chat' | 'workspace'
+  pinned: boolean
+  recallCount: number
+  lastRecalledMs?: number
+}
+
+export interface ObservabilityMemoryInsightDetail {
+  supersededCount: number
+  archivedCount: number
+  createdInWindow: number
+  updatedInWindow: number
+  recalledEntriesCount: number
+  recalledInWindowCount: number
+  recallCoveragePct: number
+  byType: {
+    feedback: number
+    project: number
+    user: number
+    reference: number
+  }
+  byScope: {
+    bot: number
+    workspace: number
+    chat: number
+  }
+  topRecalled: ObservabilityTopRecalledMemory[]
+}
+
+export interface ObservabilityRecentDreamItem {
+  sessionId: string
+  botId: string
+  botName: string
+  dateKey: string
+  status: 'running' | 'succeeded' | 'failed'
+  outcome?: 'memory_updated' | 'no_change' | 'failed'
+  processedCount: number
+  durationMs?: number
+  createdMemories: number
+  updatedMemories: number
+  supersededMemories: number
+  verifiedMemories: number
+  summary?: string
+  lastActivityMs: number
+}
+
+export interface ObservabilityProactiveAutomationDetail {
+  activeSchedules: number
+  pausedSchedules: number
+  scheduleTokens: number
+  reminderTokens: number
+  dreamTokens: number
+  delegationReminders: number
+  archivedRemindersInWindow: number
+  dreamInWindow: {
+    runs: number
+    succeeded: number
+    failed: number
+    memoryUpdated: number
+    noChange: number
+    processedSessions: number
+    createdMemories: number
+    updatedMemories: number
+    supersededMemories: number
+    verifiedMemories: number
+  }
+  recentDreams: ObservabilityRecentDreamItem[]
 }
 
 export interface ProcessVitalPoint {
@@ -1852,6 +1935,8 @@ export interface ObservabilityPayload {
       activeMemories: number
       pinnedMemories: number
       totalMemoryRecalls: number
+      memoryDetail?: ObservabilityMemoryInsightDetail
+      automationDetail?: ObservabilityProactiveAutomationDetail
     }
     models: ObservabilityModelBreakdown[]
     agents?: ObservabilityAgentBreakdown[]

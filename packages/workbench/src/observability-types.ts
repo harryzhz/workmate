@@ -325,12 +325,20 @@ export interface ObservabilityActivityMonthSummary {
   readonly activeDays: number
 }
 
+export interface ObservabilityActivityDayPoint {
+  readonly dayKey: string
+  readonly count: number
+  readonly tokens: number
+}
+
 export interface ObservabilityActivityMatrixPayload {
   readonly generatedAtMs: number
   readonly scope: 'year' | 'month'
   readonly selectedMonth: string | null
   readonly rangeStartMonth: string
   readonly rangeEndMonth: string
+  readonly rangeStartDay: string
+  readonly rangeEndDay: string
   readonly summary: {
     readonly totalCount: number
     readonly totalTokens: number
@@ -346,8 +354,83 @@ export interface ObservabilityActivityMatrixPayload {
     } | null
   }
   readonly months: readonly ObservabilityActivityMonthSummary[]
+  readonly days: readonly ObservabilityActivityDayPoint[]
   readonly maxCount: number
   readonly cells: readonly ObservabilityHeatmapCell[]
+}
+
+export interface ObservabilityTopRecalledMemory {
+  readonly id: string
+  readonly botId: string
+  readonly botName: string
+  readonly title: string
+  readonly type: 'feedback' | 'user' | 'project' | 'reference'
+  readonly scope: 'bot' | 'chat' | 'workspace'
+  readonly pinned: boolean
+  readonly recallCount: number
+  readonly lastRecalledMs?: number
+}
+
+export interface ObservabilityMemoryInsightDetail {
+  readonly supersededCount: number
+  readonly archivedCount: number
+  readonly createdInWindow: number
+  readonly updatedInWindow: number
+  readonly recalledEntriesCount: number
+  readonly recalledInWindowCount: number
+  readonly recallCoveragePct: number
+  readonly byType: {
+    readonly feedback: number
+    readonly project: number
+    readonly user: number
+    readonly reference: number
+  }
+  readonly byScope: {
+    readonly bot: number
+    readonly workspace: number
+    readonly chat: number
+  }
+  readonly topRecalled: readonly ObservabilityTopRecalledMemory[]
+}
+
+export interface ObservabilityRecentDreamItem {
+  readonly sessionId: string
+  readonly botId: string
+  readonly botName: string
+  readonly dateKey: string
+  readonly status: 'running' | 'succeeded' | 'failed'
+  readonly outcome?: 'memory_updated' | 'no_change' | 'failed'
+  readonly processedCount: number
+  readonly durationMs?: number
+  readonly createdMemories: number
+  readonly updatedMemories: number
+  readonly supersededMemories: number
+  readonly verifiedMemories: number
+  readonly summary?: string
+  readonly lastActivityMs: number
+}
+
+export interface ObservabilityProactiveAutomationDetail {
+  readonly activeSchedules: number
+  readonly pausedSchedules: number
+  readonly scheduleTokens: number
+  readonly reminderTokens: number
+  readonly dreamTokens: number
+  readonly delegationReminders: number
+  readonly archivedRemindersInWindow: number
+  readonly dreamInWindow: {
+    readonly runs: number
+    readonly succeeded: number
+    readonly failed: number
+    readonly memoryUpdated: number
+    readonly noChange: number
+    readonly processedSessions: number
+    readonly createdMemories: number
+    readonly updatedMemories: number
+    readonly supersededMemories: number
+    readonly verifiedMemories: number
+  }
+  readonly recentDreams: readonly ObservabilityRecentDreamItem[]
 }
 
 export interface ProcessVitalPoint {
@@ -485,6 +568,8 @@ export interface ObservabilityPayload {
       readonly activeMemories: number
       readonly pinnedMemories: number
       readonly totalMemoryRecalls: number
+      readonly memoryDetail?: ObservabilityMemoryInsightDetail
+      readonly automationDetail?: ObservabilityProactiveAutomationDetail
     }
     readonly models: readonly ObservabilityModelBreakdown[]
     readonly agents: readonly ObservabilityAgentBreakdown[]

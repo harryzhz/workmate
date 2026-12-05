@@ -17,7 +17,7 @@ import type {
   RuntimeOption,
 } from '../types.js'
 import { ActivityMatrixPanel } from './ActivityMatrixPanel.js'
-import { KpiCard, OverviewHourlyChart } from './ObservabilityCharts.js'
+import { KpiCard, MiniMemoryMeter } from './ObservabilityCharts.js'
 import {
   formatCompactNumber,
   formatDeltaBadge,
@@ -45,12 +45,9 @@ export function OverviewView({
   cockpit,
   overview24h,
   activityMatrix,
-  activityMonth,
   activityLoading,
   runtimes,
   models,
-  onSelectActivityMonth,
-  onOpenObservability,
   onOpenSession,
   onRefreshOverview,
   onToast,
@@ -58,12 +55,9 @@ export function OverviewView({
   cockpit: CockpitPayload | null
   overview24h: ObservabilityPayload | null
   activityMatrix: ObservabilityActivityMatrixPayload | null
-  activityMonth: string | null
   activityLoading?: boolean
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
-  onSelectActivityMonth: (month: string | null) => void
-  onOpenObservability?: () => void
   onOpenSession?: (sessionId: string) => void
   onRefreshOverview?: () => Promise<void> | void
   onToast?: (text: string, ok?: boolean) => void
@@ -73,32 +67,20 @@ export function OverviewView({
   const [settledApprovalIds, setSettledApprovalIds] = useState<Record<string, boolean>>({})
   const [syncingCallbackBotId, setSyncingCallbackBotId] = useState<string>('')
 
-  const alignedHourlySeries = useMemo<CockpitPayload['hourlySeries']>(() => {
-    if (overview24h && overview24h.series.length > 0) {
-      return overview24h.series.map((p) => ({
-        hourKey: String(p.bucketStartMs),
-        label: p.label,
-        inbound: p.inbound,
-        replied: p.replied,
-        silentSkipped: p.silentSkipped,
-        errors: p.errors,
-        avgLatencyMs: p.avgLatencyMs,
-      }))
-    }
-    return cockpit?.hourlySeries ?? []
-  }, [overview24h, cockpit?.hourlySeries])
-
   const tokenSpark = useMemo(
     () => (overview24h?.series ?? []).map((p) => p.totalTokens),
     [overview24h],
   )
   const inboundSpark = useMemo(
-    () => alignedHourlySeries.map((h) => h.inbound),
-    [alignedHourlySeries],
+    () =>
+      overview24h && overview24h.series.length > 0
+        ? overview24h.series.map((p) => p.inbound)
+        : (cockpit?.hourlySeries ?? []).map((h) => h.inbound),
+    [overview24h, cockpit?.hourlySeries],
   )
   const sessionSpark = useMemo(
     () =>
-      overview24h
+      overview24h && overview24h.series.length > 0
         ? overview24h.series.map((p) => p.sessions)
         : (cockpit?.hourlySeries ?? []).map((h) => h.replied),
     [overview24h, cockpit?.hourlySeries],
@@ -166,6 +148,8 @@ export function OverviewView({
   const obsTraffic = overview24h?.product.traffic
   const obsSessions = overview24h?.product.sessions
   const obsTriage = overview24h?.product.triage
+  const obsProactive = overview24h?.product.proactive
+  const obsMemoryDetail = obsProactive?.memoryDetail
   const obsSla = overview24h?.technical.sla
 
   const inbound24h = obsTraffic ? obsTraffic.inbound : summary.inbound24h
@@ -175,11 +159,6 @@ export function OverviewView({
   const errors24h = obsTraffic ? obsTraffic.errors : summary.errors24h
   const successRate24h = obsSla ? obsSla.successRate : summary.successRate24h
   const liveBindings = obsSessions ? obsSessions.liveBindings : summary.activeBindings
-
-  const slotTotals = alignedHourlySeries.map((h) => Math.max(h.inbound, h.replied) + h.errors)
-  const peakCount = Math.max(0, ...slotTotals)
-  const firstHour = alignedHourlySeries[0]?.label ?? ''
-  const lastHour = alignedHourlySeries[alignedHourlySeries.length - 1]?.label ?? ''
 
   const trafficFoot =
     obsTriage && obsTriage.total > 0 && obsTriage.deflectRate > 0
@@ -199,6 +178,21 @@ export function OverviewView({
         .filter(Boolean)
         .join(' · ')
     : `活跃群聊 ${topGroups.length} · 主动监听 ${summary.activeListeners} 群`
+
+  const memoryFoot = obsProactive
+    ? [
+        `累计召回 ${formatCompactNumber(obsProactive.totalMemoryRecalls)} 次`,
+        (obsMemoryDetail?.createdInWindow ?? 0) > 0
+          ? `24H 新增 +${obsMemoryDetail!.createdInWindow}`
+          : obsProactive.dreamRuns > 0
+            ? `24H Dream ${obsProactive.dreamRuns} 次`
+            : (obsMemoryDetail?.supersededCount ?? 0) > 0
+              ? `演进 ${obsMemoryDetail!.supersededCount} 条`
+              : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '正在同步长期记忆统计…'
 
   return (
     <div className="fb-obs-stack">
@@ -338,14 +332,7 @@ export function OverviewView({
         </div>
       )}
 
-      <ActivityMatrixPanel
-        data={activityMatrix}
-        selectedMonth={activityMonth}
-        {...(activityLoading ? { loading: true } : {})}
-        onSelectMonth={onSelectActivityMonth}
-      />
-
-      <div className="fb-obs-kpi-grid" data-cols="3">
+      <div className="fb-obs-kpi-grid">
         <KpiCard
           label="TOKEN 消耗 · 24H"
           value={obsTokens ? formatTokens(obsTokens.total) : '—'}
@@ -387,56 +374,44 @@ export function OverviewView({
           sparkTone="primary"
           foot={sessionsFoot}
         />
+        <KpiCard
+          label="长期记忆"
+          value={obsProactive ? formatCompactNumber(obsProactive.activeMemories) : '—'}
+          tag={obsProactive ? `置顶 ${obsProactive.pinnedMemories}` : 'MEMORY'}
+          visual={
+            obsMemoryDetail ? (
+              <MiniMemoryMeter
+                feedback={obsMemoryDetail.byType.feedback}
+                project={obsMemoryDetail.byType.project}
+                user={obsMemoryDetail.byType.user}
+                reference={obsMemoryDetail.byType.reference}
+                coveragePct={obsMemoryDetail.recallCoveragePct}
+              />
+            ) : undefined
+          }
+          foot={memoryFoot}
+        />
       </div>
 
-      <section className="fb-card fb-obs-panel">
-        <div className="fb-obs-panel-head">
-          <div className="fb-obs-panel-title-wrap">
-            <h2 className="fb-obs-panel-title">近 24 小时消息与通知趋势</h2>
-            <span className="fb-obs-panel-sub fb-mono">
-              {firstHour && lastHour ? `${firstHour}–${lastHour}` : '24H HOURLY'}
-              {peakCount > 0 ? ` · PEAK ${peakCount}/H` : ''}
-            </span>
-          </div>
-          {onOpenObservability && (
-            <button
-              type="button"
-              className="fb-inline-jump"
-              onClick={onOpenObservability}
-            >
-              <span>查看洞察</span>
-              <IconChevronRightOutlineRegular size={13} />
-            </button>
-          )}
-        </div>
-        <OverviewHourlyChart
-          hourlySeries={alignedHourlySeries}
-          inboundTotal={inbound24h}
-          repliedTotal={replied24h}
-          silentTotal={silent24h}
-          errorTotal={errors24h}
-          peakCount={peakCount}
-        />
-      </section>
+      <ActivityMatrixPanel
+        data={activityMatrix}
+        {...(activityLoading ? { loading: true } : {})}
+      />
 
-      <section className="fb-card fb-obs-panel">
-        <div className="fb-obs-panel-head">
-          <div className="fb-obs-panel-title-wrap">
-            <h2 className="fb-obs-panel-title">数字伙伴</h2>
-            <span className="fb-obs-panel-sub fb-mono">
-              {summary.onlineBots}/{summary.totalBots} 在线
-            </span>
+      <div className="fb-obs-grid-2">
+        <section className="fb-card fb-obs-panel">
+          <div className="fb-obs-panel-head">
+            <div className="fb-obs-panel-title-wrap">
+              <h2 className="fb-obs-panel-title">数字伙伴</h2>
+              <span className="fb-obs-panel-sub fb-mono">
+                {summary.onlineBots}/{summary.totalBots} 在线
+              </span>
+            </div>
           </div>
-        </div>
-        {botRows.length === 0 ? (
-          <div className="fb-obs-empty-inline">暂无数字伙伴</div>
-        ) : (
-          <div
-            className="fb-obs-entity-grid"
-            data-single={botRows.length === 1 ? '' : undefined}
-          >
+          <div className="fb-obs-list fb-obs-list-scroll">
+            {botRows.length === 0 && <div className="fb-obs-empty-inline">暂无数字伙伴</div>}
             {botRows.map((b) => (
-              <div key={b.botId} className="fb-obs-entity-item">
+              <div key={b.botId} className="fb-obs-list-item">
                 <Avatar src={b.avatarUrl} name={b.name} kind="bot" size="sm" />
                 <div className="fb-item-main">
                   <div className="fb-item-title">
@@ -461,27 +436,21 @@ export function OverviewView({
               </div>
             ))}
           </div>
-        )}
-      </section>
+        </section>
 
-      <section className="fb-card fb-obs-panel">
-        <div className="fb-obs-panel-head">
-          <div className="fb-obs-panel-title-wrap">
-            <h2 className="fb-obs-panel-title">活跃群聊</h2>
-            <span className="fb-obs-panel-sub fb-mono">
-              共 {topGroups.length} 个
-            </span>
+        <section className="fb-card fb-obs-panel">
+          <div className="fb-obs-panel-head">
+            <div className="fb-obs-panel-title-wrap">
+              <h2 className="fb-obs-panel-title">活跃群聊</h2>
+              <span className="fb-obs-panel-sub fb-mono">
+                共 {topGroups.length} 个
+              </span>
+            </div>
           </div>
-        </div>
-        {topGroups.length === 0 ? (
-          <div className="fb-obs-empty-inline">暂无群聊消息</div>
-        ) : (
-          <div
-            className="fb-obs-entity-grid"
-            data-single={topGroups.length === 1 ? '' : undefined}
-          >
+          <div className="fb-obs-list fb-obs-list-scroll">
+            {topGroups.length === 0 && <div className="fb-obs-empty-inline">暂无群聊消息</div>}
             {topGroups.map((g) => (
-              <div key={g.key} className="fb-obs-entity-item">
+              <div key={g.key} className="fb-obs-list-item">
                 <div className="fb-item-main">
                   <div className="fb-item-title">
                     <span title={g.chatName}>{g.chatName}</span>
@@ -494,8 +463,8 @@ export function OverviewView({
               </div>
             ))}
           </div>
-        )}
-      </section>
+        </section>
+      </div>
 
       <section className="fb-card fb-obs-panel">
         <div className="fb-obs-panel-head">
