@@ -47,6 +47,7 @@ import type {
 export { PeerCollabError }
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
+const THREAD_HISTORY_FETCH_LIMIT = 50
 const PROFILE_FETCH_TIMEOUT_MS = 2_000
 const MAX_HANDOFF_SUMMARY_CHARS = 2_000
 const MAX_HANDOFF_FILES = 5
@@ -1203,7 +1204,11 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
 
     const history = await withTimeout(
       transport
-        .listMessages({ chatId: msg.chatId, threadId: threadRef, limit: 20 })
+        .listMessages({
+          chatId: msg.chatId,
+          threadId: threadRef,
+          limit: THREAD_HISTORY_FETCH_LIMIT,
+        })
         .catch(() => undefined),
       THREAD_HISTORY_FETCH_TIMEOUT_MS,
     )

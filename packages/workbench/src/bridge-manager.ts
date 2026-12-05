@@ -54,6 +54,7 @@ import {
 } from './hot-reload-handoff.js'
 import { MemberIdentityService } from './identity/identity-service.js'
 import { InboundPipeline } from './inbound-pipeline.js'
+import { normalizeOriginHuman } from './inbound/origin-human.js'
 import { InstanceLock } from './instance-lock.js'
 import { MemoryService } from './memory-service.js'
 import { ObservabilityService } from './observability-service.js'
@@ -317,6 +318,33 @@ export class LarkBridgeManager {
       getFacade: () => this.facade,
       getInbound: () => this.inbound,
       getCollabService: () => this.peerCollab,
+      resolveAutomationOriginHuman: (sessionId) => {
+        const reminderCtx = this.reminders?.getReminderIdentityContext(sessionId)
+        if (reminderCtx) {
+          return normalizeOriginHuman({
+            ...(reminderCtx.creatorUnionId ? { unionId: reminderCtx.creatorUnionId } : {}),
+            ...(reminderCtx.creatorOpenId ? { openId: reminderCtx.creatorOpenId } : {}),
+            ...(reminderCtx.creatorName ? { name: reminderCtx.creatorName } : {}),
+          })
+        }
+        const scheduleCtx = this.schedules?.getScheduleIdentityContext(sessionId)
+        if (scheduleCtx) {
+          const explicitUnionId = scheduleCtx.runAsUnionId?.trim()
+          if (explicitUnionId) {
+            const member = this.identity?.getMemberView(explicitUnionId)
+            return normalizeOriginHuman({
+              unionId: member?.unionId ?? explicitUnionId,
+              ...(member?.displayName ? { name: member.displayName } : {}),
+            })
+          }
+          return normalizeOriginHuman({
+            ...(scheduleCtx.creatorUnionId ? { unionId: scheduleCtx.creatorUnionId } : {}),
+            ...(scheduleCtx.creatorOpenId ? { openId: scheduleCtx.creatorOpenId } : {}),
+            ...(scheduleCtx.creatorName ? { name: scheduleCtx.creatorName } : {}),
+          })
+        }
+        return undefined
+      },
     })
     this.peerCollab.attachLocalBus(this.localPeerBus)
     this.peerCollab.attachBackoffCoordinator(this.backoffCoordinator)

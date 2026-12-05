@@ -3,6 +3,10 @@ import {
   type LarkReminderItem,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
+import {
+  normalizeOriginHuman,
+  parseOriginHumanJson,
+} from '../inbound/origin-human.js'
 import type {
   LarkDreamRunState,
   LarkDreamSession,
@@ -984,6 +988,7 @@ export class RuntimeRepo {
       last_event_seq: number | null
       cot_id: string | null
       cot_message_id: string | null
+      origin_human_json?: string | null
     }>
     return rows.map((row) => {
       let inboundMsg: LarkPendingTurn['inboundMsg']
@@ -1013,6 +1018,7 @@ export class RuntimeRepo {
         row.interrupt_kind === 'hot_reload'
           ? row.interrupt_kind
           : undefined
+      const originHuman = parseOriginHumanJson(row.origin_human_json)
       return {
         id: row.id,
         botId: row.bot_id,
@@ -1052,12 +1058,14 @@ export class RuntimeRepo {
           : {}),
         ...(row.cot_id ? { cotId: row.cot_id } : {}),
         ...(row.cot_message_id ? { cotMessageId: row.cot_message_id } : {}),
+        ...(originHuman ? { originHuman } : {}),
       }
     })
   }
 
   upsertPendingTurn(turn: LarkPendingTurn): LarkPendingTurn {
     const updatedAtMs = turn.updatedAtMs ?? Date.now()
+    const normalizedOriginHuman = normalizeOriginHuman(turn.originHuman)
     this.db
       .prepare(
         `INSERT INTO pending_turns (
@@ -1066,8 +1074,8 @@ export class RuntimeRepo {
            status, inbound_msg_json, sender_name, intermediate_sent_count, recovery_attempts,
            graceful_recovery_attempts, handoff_turns_json, updated_at_ms, interrupted_at_ms,
            last_activity_at_ms, interrupt_kind, target_turn, user_message_id, last_event_seq,
-           cot_id, cot_message_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           cot_id, cot_message_id, origin_human_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            bot_id = excluded.bot_id,
            chat_id = excluded.chat_id,
@@ -1096,7 +1104,8 @@ export class RuntimeRepo {
            user_message_id = excluded.user_message_id,
            last_event_seq = excluded.last_event_seq,
            cot_id = excluded.cot_id,
-           cot_message_id = excluded.cot_message_id`,
+           cot_message_id = excluded.cot_message_id,
+           origin_human_json = excluded.origin_human_json`,
       )
       .run(
         turn.id,
@@ -1128,8 +1137,13 @@ export class RuntimeRepo {
         turn.lastEventSeq ?? null,
         turn.cotId ?? null,
         turn.cotMessageId ?? null,
+        normalizedOriginHuman ? JSON.stringify(normalizedOriginHuman) : null,
       )
-    return { ...turn, updatedAtMs }
+    return {
+      ...turn,
+      ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
+      updatedAtMs,
+    }
   }
 
   deletePendingTurn(id: string): boolean {

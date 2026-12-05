@@ -11,6 +11,7 @@ import type {
   TriagePromptVariable,
   TriageToolSchema,
 } from '@workmate/channel-lark'
+import type { PeerCollabOriginHuman } from './peer/types.js'
 
 export const LARK_ORIGIN_RECORD_TYPE = 'plugin:workmate/origin'
 export const LARK_SENT_MESSAGE_RECORD_TYPE = 'plugin:workmate/sent-message'
@@ -174,6 +175,8 @@ export interface LarkPendingTurn {
   readonly cotId?: string
   /** Feishu `message_id` backing `cotId`. */
   readonly cotMessageId?: string
+  /** Originating human actor propagated into a peer-collaboration turn for identity continuity across hot-reload/replay. */
+  readonly originHuman?: PeerCollabOriginHuman
 }
 
 export type BridgeLifecyclePhase = 'starting' | 'running' | 'draining' | 'stopping' | 'stopped'

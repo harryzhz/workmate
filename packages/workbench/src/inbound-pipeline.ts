@@ -22,6 +22,12 @@ import {
   shouldAuditIgnoredDecision,
   shouldRecordIgnoredGroupContext,
 } from './inbound/ignore-policy.js'
+import {
+  mergeOriginHuman,
+  normalizeOriginHuman,
+  resolveBatchOriginHuman,
+  resolveOriginHumanKey,
+} from './inbound/origin-human.js'
 import { TurnRecoveryCoordinator } from './inbound/recovery-coordinator.js'
 import { TurnReplyDelivery } from './inbound/reply-delivery.js'
 import {
@@ -71,21 +77,6 @@ import { TurnAbortedError, runTurnAndCollectReply } from './turn-runner.js'
 import type { ActiveTurnSummary } from './types.js'
 
 export type { ActiveTurnRecord, ExecutingTurnContext, InboundPipelineHost }
-
-function mergeOriginHuman(
-  primary?: PeerCollabOriginHuman,
-  fallback?: PeerCollabOriginHuman,
-): PeerCollabOriginHuman | undefined {
-  const openId = primary?.openId?.trim() || fallback?.openId?.trim()
-  const unionId = primary?.unionId?.trim() || fallback?.unionId?.trim()
-  const name = primary?.name?.trim() || fallback?.name?.trim()
-  if (!openId && !unionId) return undefined
-  return {
-    ...(openId ? { openId } : {}),
-    ...(unionId ? { unionId } : {}),
-    ...(name ? { name } : {}),
-  }
-}
 
 function buildEffectiveBatchDecision(
   items: readonly QueuedWorkerTurnItem[],
@@ -146,8 +137,18 @@ export class InboundPipeline {
       this.hydrator,
       this.delivery,
       this.routing,
-      (bot, transport, msg, decision, groupConfig, traceId, recoveryCtx) =>
-        this.runAgentTurn(bot, transport, msg, decision, groupConfig, traceId, recoveryCtx),
+      (bot, transport, msg, decision, groupConfig, traceId, recoveryCtx, originHuman) =>
+        this.runAgentTurn(
+          bot,
+          transport,
+          msg,
+          decision,
+          groupConfig,
+          traceId,
+          recoveryCtx,
+          undefined,
+          originHuman,
+        ),
     )
     this.listenerDebounce = new ListenerDebounceBuffer<DebouncedInboundItem>((entries) =>
       this.flushDebouncedListeners(entries),
@@ -999,11 +1000,23 @@ export class InboundPipeline {
   private resolveCoalesceGroupKey(
     botId: string,
     msg: InboundLarkMessage,
+    decision: Pick<AgentDecision, 'trigger'>,
+    originHuman: PeerCollabOriginHuman | undefined,
     allowCoalesce: boolean,
   ): string | undefined {
     const identityConfig = this.host.identity?.getConfig()
     if (!allowCoalesce || !identityConfig?.enabled || !identityConfig.splitBatchBySender) {
       return undefined
+    }
+    if (decision.trigger === 'peer-collab' || (msg.senderType === 'bot' && originHuman)) {
+      const originKey = resolveOriginHumanKey(originHuman, (origin) =>
+        this.host.identity?.resolveCanonicalMemberId({
+          botId,
+          ...(origin.openId ? { openId: origin.openId } : {}),
+          ...(origin.unionId ? { unionId: origin.unionId } : {}),
+        }).unionId,
+      )
+      return originKey ? `peer-collab:${originKey}` : `peer-collab:unknown:${msg.messageId}`
     }
     return (
       msg.senderUnionId?.trim() ||
@@ -1069,6 +1082,7 @@ export class InboundPipeline {
     readonly triageSessionId?: string
     readonly recovery?: RecoveryRunContext
     readonly debounced?: DebouncedTurnRunOptions
+    readonly originHuman?: PeerCollabOriginHuman
     readonly cancelGuard: ReturnType<InboundPipeline['createPreTurnCancelGuard']>
   }):
     | {
@@ -1099,6 +1113,7 @@ export class InboundPipeline {
       triageSessionId,
       recovery,
       debounced,
+      originHuman,
       cancelGuard,
     } = options
     activeTurn.sessionId = acquired.sessionId
@@ -1186,6 +1201,7 @@ export class InboundPipeline {
       ...(effectiveHandoffTurns?.length ? { handoffTurns: effectiveHandoffTurns } : {}),
       ...(triageNote ? { triageNote } : {}),
       ...(recoveryReminder ? { recoveryReminder } : {}),
+      ...(originHuman ? { originHuman } : {}),
     }
 
     return { cancelled: false, boundDecision, trackedRouteKey, selfItem }
@@ -1295,17 +1311,27 @@ export class InboundPipeline {
       return { dispose: acquired.disposeAfter, archive: false }
     }
 
+    const batchOrigin = resolveBatchOriginHuman(
+      batchItems.map((bi) => bi.originHuman ?? (bi === selfItem ? originHuman : undefined)),
+      (origin) =>
+        this.host.identity?.resolveCanonicalMemberId({
+          botId: bot.id,
+          ...(origin.openId ? { openId: origin.openId } : {}),
+          ...(origin.unionId ? { unionId: origin.unionId } : {}),
+        }).unionId,
+    )
     const executingTurnCtx = buildExecutingTurnContext(
       bot,
       latestItem.msg,
       effectiveDecision,
       resolvedChatName,
       latestItem.senderName,
-      originHuman,
+      batchOrigin.conflict ? undefined : batchOrigin.originHuman,
       batchItems.map((bi) => bi.msg),
       {
         activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
         cancelSignal: linkedCancel.signal,
+        ...(batchOrigin.conflict ? { originHumanAmbiguous: true } : {}),
       },
     )
     const unregisterExecCtx = this.registry.registerExecutingTurnContext(
@@ -1520,6 +1546,7 @@ export class InboundPipeline {
       }
       if (await cancelGuard.abortPreTurnIfCancelled(reactionId)) return
 
+      const normalizedOriginHuman = normalizeOriginHuman(originHuman)
       const activeTurn = this.registry.registerActiveTurn({
         ...(recovery ? { id: recovery.pendingTurnId } : {}),
         traceId,
@@ -1546,6 +1573,7 @@ export class InboundPipeline {
         ...(decision.peerCollab?.hopCount !== undefined
           ? { peerCollabHopIndex: decision.peerCollab.hopCount }
           : {}),
+        ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
       })
 
       let trackedSessionId: string | undefined
@@ -1575,6 +1603,7 @@ export class InboundPipeline {
           ...(senderName ? { senderName } : {}),
           ...(recovery?.handoffTurns ? { handoffTurns: recovery.handoffTurns } : {}),
           ...(triageNote ? { triageNote } : {}),
+          ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
         },
       ]
 
@@ -1610,6 +1639,7 @@ export class InboundPipeline {
           ...(triageSessionId ? { triageSessionId } : {}),
           ...(recovery ? { recovery } : {}),
           ...(debounced ? { debounced } : {}),
+          ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
           cancelGuard,
         })
         boundDecision = prepared.boundDecision
@@ -1648,7 +1678,13 @@ export class InboundPipeline {
 
         const allowCoalesce =
           routerConfig.coalesceQueuedMessages && boundDecision.sessionMode !== 'per_message'
-        const coalesceGroupKey = this.resolveCoalesceGroupKey(bot.id, msg, allowCoalesce)
+        const coalesceGroupKey = this.resolveCoalesceGroupKey(
+          bot.id,
+          msg,
+          boundDecision,
+          normalizedOriginHuman,
+          allowCoalesce,
+        )
         const sessionSlotWaitStartMs = Date.now()
         const slot = await this.host.sessions.acquireCoalescedTurnSlot(trackedSessionId, selfItem, {
           coalesce: allowCoalesce,
@@ -1754,7 +1790,7 @@ export class InboundPipeline {
           ...(recovery ? { recovery } : {}),
           ...(debounced ? { debounced } : {}),
           ...(triageNote ? { triageNote } : {}),
-          ...(originHuman ? { originHuman } : {}),
+          ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
           startedMs,
           queueWaitMs: Math.max(0, Math.round(sessionWaitMs + (runtimeLease?.waitMs ?? 0))),
         })

@@ -19,6 +19,7 @@ import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { ListenerDebounceBuffer } from '../listener-debounce.js'
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
 import type { MemberIdentityService } from '../identity/identity-service.js'
+import { classifyExecutingTurnActor } from '../identity/turn-actor.js'
 import type { MemoryService } from '../memory-service.js'
 import type {
   PeerCollabOriginHuman,
@@ -171,6 +172,8 @@ export interface ExecutingTurnContext {
   readonly originHumanOpenId?: string
   readonly originHumanUnionId?: string
   readonly originHumanName?: string
+  /** True when a coalesced batch or mid-turn steer mixed conflicting human origins. */
+  readonly originHumanAmbiguous?: boolean
   readonly workingDir?: string
   routeKey: string
   readonly messageId: string
@@ -193,6 +196,7 @@ export function buildExecutingTurnContext(
     readonly executionId?: string
     readonly activeTurnIds?: readonly string[]
     readonly cancelSignal?: AbortSignal
+    readonly originHumanAmbiguous?: boolean
   },
 ): ExecutingTurnContext {
   const chatType: 'p2p' | 'group' = msg.chatType === 'p2p' ? 'p2p' : 'group'
@@ -250,6 +254,7 @@ export function buildExecutingTurnContext(
     ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
     ...(originHuman?.unionId ? { originHumanUnionId: originHuman.unionId } : {}),
     ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
+    ...(execution?.originHumanAmbiguous ? { originHumanAmbiguous: true } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
     routeKey: decision.routeKey,
     messageId: msg.messageId,
@@ -310,6 +315,7 @@ export interface ActiveTurnRecord {
   cancelledByDisable?: DisableCancelScope
   peerCollabFinalRound?: boolean
   peerCollabHopIndex?: number
+  readonly originHuman?: PeerCollabOriginHuman
   pendingHandoff?: PendingPeerHandoff
   settled: boolean
   reactionRemoved: boolean
@@ -398,6 +404,7 @@ export interface QueuedWorkerTurnItem {
   readonly handoffTurns?: readonly RouterHandoffTurn[]
   readonly triageNote?: string
   readonly recoveryReminder?: string
+  readonly originHuman?: PeerCollabOriginHuman
 }
 
 export interface DebouncedInboundItem {
@@ -516,6 +523,41 @@ export class TurnStateRegistry {
     if (patch.replyInThread !== undefined) current.replyInThread = patch.replyInThread
   }
 
+  private isSameOriginHumanSteer(
+    prev: ExecutingTurnContext,
+    msg: Pick<InboundLarkMessage, 'senderType' | 'senderOpenId' | 'senderUnionId'>,
+  ): boolean {
+    if (msg.senderType !== 'user' || prev.originHumanAmbiguous) return false
+    const isPeerDelegated =
+      (prev.trigger === 'peer-collab' || prev.trigger === 'peer-ask') &&
+      Boolean(prev.originHumanUnionId?.trim() || prev.originHumanOpenId?.trim())
+    if (!isPeerDelegated || classifyExecutingTurnActor(prev).kind !== 'human') {
+      return false
+    }
+
+    const prevCanonical = this.host.identity?.resolveCanonicalMemberId({
+      botId: prev.botId,
+      ...(prev.originHumanUnionId ? { unionId: prev.originHumanUnionId } : {}),
+      ...(prev.originHumanOpenId ? { openId: prev.originHumanOpenId } : {}),
+    })
+    const prevKey =
+      prevCanonical?.unionId?.trim() ||
+      prev.originHumanUnionId?.trim() ||
+      (prev.originHumanOpenId?.trim() ? `open:${prev.originHumanOpenId.trim()}` : '')
+
+    const steerCanonical = this.host.identity?.resolveCanonicalMemberId({
+      botId: prev.botId,
+      ...(msg.senderUnionId ? { unionId: msg.senderUnionId } : {}),
+      ...(msg.senderOpenId ? { openId: msg.senderOpenId } : {}),
+    })
+    const steerKey =
+      steerCanonical?.unionId?.trim() ||
+      msg.senderUnionId?.trim() ||
+      (msg.senderOpenId?.trim() ? `open:${msg.senderOpenId.trim()}` : '')
+
+    return Boolean(prevKey && steerKey && prevKey === steerKey)
+  }
+
   /**
    * Taints the live `ExecutingTurnContext` with a mid-turn steer sender before
    * injection so a non-admin or bot steer cannot inherit admin CLI privileges,
@@ -534,26 +576,48 @@ export class TurnStateRegistry {
     const prevBatchAllBot = prev.batchAllBot
     const prevBatchSenderOpenIds = prev.batchSenderOpenIds
     const prevBatchSenderUnionIds = prev.batchSenderUnionIds
+    const prevOriginHumanAmbiguous = prev.originHumanAmbiguous
     const steerSenderId = msg.senderOpenId?.trim() || ''
     const steerUnionId = msg.senderUnionId?.trim() || ''
-    const existingSenders =
-      prevBatchSenderOpenIds && prevBatchSenderOpenIds.length > 0
-        ? prevBatchSenderOpenIds
-        : prev.senderOpenId?.trim()
-          ? [prev.senderOpenId.trim()]
-          : []
-    const nextSenders = steerSenderId
-      ? [...new Set([...existingSenders, steerSenderId])]
-      : existingSenders
-    const existingUnionIds =
-      prevBatchSenderUnionIds && prevBatchSenderUnionIds.length > 0
-        ? prevBatchSenderUnionIds
-        : prev.senderUnionId?.trim()
-          ? [prev.senderUnionId.trim()]
-          : []
-    const nextUnionIds = steerUnionId
-      ? [...new Set([...existingUnionIds, steerUnionId])]
-      : existingUnionIds
+    const sameOriginPeerSteer = this.isSameOriginHumanSteer(prev, msg)
+    const prevHasOriginHuman =
+      (prev.trigger === 'peer-collab' || prev.trigger === 'peer-ask') &&
+      Boolean(prev.originHumanUnionId?.trim() || prev.originHumanOpenId?.trim())
+
+    let nextSenders: readonly string[]
+    let nextUnionIds: readonly string[]
+    let nextOriginAmbiguous = prevOriginHumanAmbiguous
+    if (sameOriginPeerSteer) {
+      // Preserve single-human attribution when the originating human steers their own
+      // peer-collab turn instead of mixing the relay bot's open_id into `batchSenderOpenIds`.
+      const resolvedOpen = steerSenderId || prev.originHumanOpenId?.trim() || ''
+      const resolvedUnion = steerUnionId || prev.originHumanUnionId?.trim() || ''
+      nextSenders = resolvedOpen ? [resolvedOpen] : []
+      nextUnionIds = resolvedUnion ? [resolvedUnion] : []
+    } else {
+      const existingSenders =
+        prevBatchSenderOpenIds && prevBatchSenderOpenIds.length > 0
+          ? prevBatchSenderOpenIds
+          : prev.senderOpenId?.trim()
+            ? [prev.senderOpenId.trim()]
+            : []
+      nextSenders = steerSenderId
+        ? [...new Set([...existingSenders, steerSenderId])]
+        : existingSenders
+      const existingUnionIds =
+        prevBatchSenderUnionIds && prevBatchSenderUnionIds.length > 0
+          ? prevBatchSenderUnionIds
+          : prev.senderUnionId?.trim()
+            ? [prev.senderUnionId.trim()]
+            : []
+      nextUnionIds = steerUnionId
+        ? [...new Set([...existingUnionIds, steerUnionId])]
+        : existingUnionIds
+      if (prevHasOriginHuman) {
+        nextOriginAmbiguous = true
+      }
+    }
+
     const tainted: ExecutingTurnContext = {
       ...prev,
       batchAllHuman:
@@ -565,6 +629,7 @@ export class TurnStateRegistry {
         msg.senderType === 'bot',
       batchSenderOpenIds: nextSenders,
       ...(nextUnionIds.length > 0 ? { batchSenderUnionIds: nextUnionIds } : {}),
+      ...(nextOriginAmbiguous ? { originHumanAmbiguous: true } : {}),
     }
     this.executingTurnBySession.set(sid, tainted)
     return () => {
@@ -580,6 +645,9 @@ export class TurnStateRegistry {
         ...(prevBatchSenderUnionIds !== undefined
           ? { batchSenderUnionIds: prevBatchSenderUnionIds }
           : {}),
+        ...(prevOriginHumanAmbiguous !== undefined
+          ? { originHumanAmbiguous: prevOriginHumanAmbiguous }
+          : {}),
       }
       if (prevBatchAllHuman === undefined) {
         delete (restored as { batchAllHuman?: boolean }).batchAllHuman
@@ -592,6 +660,9 @@ export class TurnStateRegistry {
       }
       if (prevBatchSenderUnionIds === undefined) {
         delete (restored as { batchSenderUnionIds?: readonly string[] }).batchSenderUnionIds
+      }
+      if (prevOriginHumanAmbiguous === undefined) {
+        delete (restored as { originHumanAmbiguous?: boolean }).originHumanAmbiguous
       }
       this.executingTurnBySession.set(sid, restored)
     }
@@ -1316,6 +1387,7 @@ export class TurnStateRegistry {
       ...(record.lastEventSeq !== undefined ? { lastEventSeq: record.lastEventSeq } : {}),
       ...(record.cotId ? { cotId: record.cotId } : {}),
       ...(record.cotMessageId ? { cotMessageId: record.cotMessageId } : {}),
+      ...(record.originHuman ? { originHuman: record.originHuman } : {}),
       updatedAtMs: Date.now(),
     })
   }
