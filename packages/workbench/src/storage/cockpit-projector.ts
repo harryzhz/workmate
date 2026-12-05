@@ -22,6 +22,7 @@ import type {
   LarkTriageSession,
 } from '../types.js'
 import {
+  buildCrossBotGroupNameIndex,
   formatChatDisplayName,
   isInternalChatId,
   isReadableChatName,
@@ -331,17 +332,10 @@ export class CockpitProjector {
       count,
     }))
 
-    const groupNameByChatId = new Map<string, string>()
-    for (const grp of groupsByKey.values()) {
-      if (isReadableChatName(grp.chatName, grp.chatId) && !groupNameByChatId.has(grp.chatId)) {
-        groupNameByChatId.set(grp.chatId, grp.chatName.trim())
-      }
-    }
-    for (const disc of discovered.values()) {
-      if (isReadableChatName(disc.name, disc.chatId) && !groupNameByChatId.has(disc.chatId)) {
-        groupNameByChatId.set(disc.chatId, disc.name.trim())
-      }
-    }
+    const groupNameByChatId = buildCrossBotGroupNameIndex(
+      groupsByKey.values(),
+      discovered.values(),
+    )
 
     const resolveReadableChatDisplay = (
       botId: string,
