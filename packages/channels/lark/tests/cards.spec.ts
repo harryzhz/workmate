@@ -69,6 +69,64 @@ describe('Feishu Card JSON 2.0 width_mode configuration', () => {
     expect(card.config).not.toHaveProperty('wide_screen_mode')
   })
 
+  it('renders Card 2.0 footer with hr divider, notation text_size, grey font labels, and clickable link', () => {
+    const bot = createBot()
+    const card = buildReplyCard({
+      markdown: '正文内容',
+      bot,
+      modelLabel: 'Codex (ark-proxy) · GPT-6.1-Sol (xhigh)',
+      sessionUrl: 'http://127.0.0.1:3980/#session=s1',
+    }) as {
+      body: { elements: Array<{ tag: string; text_size?: string; content?: string }> }
+    }
+
+    expect(card.body.elements).toHaveLength(3)
+    expect(card.body.elements[1]).toEqual({ tag: 'hr' })
+    expect(card.body.elements[2]).toEqual({
+      tag: 'markdown',
+      text_size: 'notation',
+      content:
+        "<font color='grey'>AI 可能出错，请谨慎判断结果~ · Codex (ark-proxy) · GPT-6.1-Sol (xhigh) · </font>[在 WorkMate 接管会话](http://127.0.0.1:3980/#session=s1)",
+    })
+
+    // Labels only (no trailing separator) + escapes angle brackets & newlines safely
+    const labelsOnly = buildReplyCard({
+      markdown: '正文',
+      bot: {
+        ...bot,
+        dshSessionLinkInCard: false,
+        signature: '第一行\n第二行 </font>',
+      },
+      modelLabel: 'DemoModel',
+    }) as { body: { elements: Array<{ tag: string; text_size?: string; content?: string }> } }
+    expect(labelsOnly.body.elements[2]).toEqual({
+      tag: 'markdown',
+      text_size: 'notation',
+      content: "<font color='grey'>第一行 第二行 &lt;/font&gt; · DemoModel</font>",
+    })
+
+    // Link only (no empty <font> wrapper)
+    const linkOnly = buildReplyCard({
+      markdown: '正文',
+      bot: { ...bot, replyFooterEnabled: false, dshSessionLinkInCard: true },
+      sessionUrl: 'http://127.0.0.1:3980/#session=s2',
+    }) as { body: { elements: Array<{ tag: string; text_size?: string; content?: string }> } }
+    expect(linkOnly.body.elements[2]).toEqual({
+      tag: 'markdown',
+      text_size: 'notation',
+      content: '[在 WorkMate 接管会话](http://127.0.0.1:3980/#session=s2)',
+    })
+
+    // All footer items disabled -> no divider or footer element
+    const noFooter = buildReplyCard({
+      markdown: '正文',
+      bot: { ...bot, replyFooterEnabled: false, dshSessionLinkInCard: false },
+      modelLabel: 'DemoModel',
+      sessionUrl: 'http://127.0.0.1:3980/#session=s3',
+    }) as { body: { elements: Array<{ tag: string }> } }
+    expect(noFooter.body.elements).toHaveLength(1)
+  })
+
   it('keeps width_mode=default and update_multi=true on compact action and status cards', () => {
     const item = createReminderItem()
     const compactCards = [
