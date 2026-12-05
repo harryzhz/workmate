@@ -22,6 +22,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => {
 import { filterSelectOptions, resolveEffectiveBotId } from '../src/components/fields.js'
 import {
   buildGroupChatSelectOptions,
+  buildGroupMenuItems,
   collectGroupChatOptions,
   filterGroups,
   resolveEffectiveChatId,
@@ -150,6 +151,39 @@ describe('Unified list filter helpers (bots, automation, sessions, audit events)
     expect(filterGroups(groups, '', 'oc_dev', '评审').map((g) => g.key)).toEqual(['bot-b:oc_dev'])
     expect(filterGroups(groups, '', '', 'oc_ops').map((g) => g.key)).toEqual(['bot-a:oc_ops'])
     expect(filterGroups(groups, 'bot-a', 'oc_dup_1', '')).toEqual([])
+  })
+
+  it('builds group overflow menu items distinguishing in-chat reset from stale record removal', () => {
+    const copyChatId = vi.fn()
+    const reset = vi.fn()
+    const remove = vi.fn()
+    const handlers = { copyChatId, reset, remove }
+
+    const unconfiguredInChat = buildGroupMenuItems({ configured: false, inChat: true }, handlers)
+    expect(unconfiguredInChat.map((i) => i.id)).toEqual(['copy'])
+
+    const configuredInChat = buildGroupMenuItems({ configured: true, inChat: true }, handlers)
+    expect(configuredInChat).toMatchObject([
+      { id: 'copy', label: '复制 Chat ID' },
+      { type: 'separator', id: 'sep' },
+      { id: 'reset', label: '恢复默认配置', danger: true },
+    ])
+    configuredInChat[2]?.onSelect?.()
+    expect(reset).toHaveBeenCalledTimes(1)
+    expect(remove).not.toHaveBeenCalled()
+
+    const staleConfigured = buildGroupMenuItems({ configured: true, inChat: false }, handlers)
+    expect(staleConfigured).toMatchObject([
+      { id: 'copy', label: '复制 Chat ID' },
+      { type: 'separator', id: 'sep' },
+      { id: 'delete', label: '删除记录', danger: true },
+    ])
+    staleConfigured[2]?.onSelect?.()
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(reset).toHaveBeenCalledTimes(1)
+
+    const staleUnconfigured = buildGroupMenuItems({ configured: false, inChat: false }, handlers)
+    expect(staleUnconfigured.map((i) => i.id)).toEqual(['copy'])
   })
 
   it('filters schedules by bound bot targets, inferred origin, and keyword including group names', () => {

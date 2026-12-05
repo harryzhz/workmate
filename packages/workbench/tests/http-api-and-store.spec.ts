@@ -433,6 +433,51 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     expect(summary.inbound24h).toBe(1)
     expect(summary.silentSkipped24h).toBe(1)
     expect(summary.peakHourlyCount).toBe(1)
+
+    // 8. DELETE /groups resets an in-chat override, removes a stale not-in-chat record, and returns 404 group_not_found otherwise
+    const resetInChat = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: '/api/workmate/groups/dsh-bot/oc_team',
+    })
+    expect(resetInChat.status).toBe(200)
+    expect(resetInChat.json).toEqual({ ok: true })
+    const afterResetViews = await invokeHandler(handler, { url: '/api/workmate/groups' })
+    const resetView = (afterResetViews.json.groups as Array<Record<string, unknown>>).find(
+      (g) => g.chatId === 'oc_team',
+    )
+    expect(resetView?.configured).toBe(false)
+    expect(resetView?.inChat).toBe(true)
+
+    const reconfigured = await invokeHandler(handler, {
+      method: 'PUT',
+      url: '/api/workmate/groups/dsh-bot/oc_team',
+      body: { enabled: false, chatName: '核心研发协作群' },
+    })
+    expect(reconfigured.status).toBe(200)
+    // Simulate bot removed from chat on subsequent chat sync
+    store.mergeDiscoveredChats('dsh-bot', [])
+    const staleViews = await invokeHandler(handler, { url: '/api/workmate/groups' })
+    const staleView = (staleViews.json.groups as Array<Record<string, unknown>>).find(
+      (g) => g.chatId === 'oc_team',
+    )
+    expect(staleView?.configured).toBe(true)
+    expect(staleView?.inChat).toBe(false)
+
+    const deleteStale = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: '/api/workmate/groups/dsh-bot/oc_team',
+    })
+    expect(deleteStale.status).toBe(200)
+    expect(deleteStale.json).toEqual({ ok: true })
+    const afterDeleteViews = await invokeHandler(handler, { url: '/api/workmate/groups' })
+    expect(afterDeleteViews.json.groups).toEqual([])
+
+    const deleteMissing = await invokeHandler(handler, {
+      method: 'DELETE',
+      url: '/api/workmate/groups/dsh-bot/oc_team',
+    })
+    expect(deleteMissing.status).toBe(404)
+    expect(deleteMissing.json).toEqual({ ok: false, error: 'group_not_found' })
   })
 
   it('validates working directory existence before saving Bot, AutoCreateBot, or Group configs', async () => {

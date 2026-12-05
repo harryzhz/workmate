@@ -499,6 +499,13 @@ function WorkmateWorkbenchPage() {
                   run: () => act(() => bridgeApi.resetGroup(g.botId, g.chatId), '已恢复默认'),
                 })
               },
+              remove: (g) =>
+                setConfirm({
+                  title: `删除「${g.chatName}」记录？`,
+                  description: `将移除「${g.botName}」在此群的配置记录，已有会话与长期记忆保留；若数字伙伴仍在群内或后续重新入群，同步后会按默认配置重新出现。`,
+                  confirmLabel: '删除记录',
+                  run: () => act(() => bridgeApi.deleteGroup(g.botId, g.chatId), '已删除群聊记录'),
+                }),
             }}
           />
         )}

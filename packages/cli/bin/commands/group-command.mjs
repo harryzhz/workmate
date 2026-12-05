@@ -15,7 +15,7 @@ const GROUP_HELP = `用法：workmate group <子命令> [选项]
   get <botId> <chatId>                              查看指定群聊完整配置
   sync [botId]                                      同步已加入的飞书群聊（省略 botId 同步全部）
   update <botId> <chatId> [选项]                    读取并深度合并更新群配置（支持 --patch-json / --patch-file / --dry-run）
-  reset <botId> <chatId>                            重置/删除群独立配置
+  reset <botId> <chatId>                            重置/删除群独立配置（别名：delete）
   collab candidates <botId> <chatId>                查看群内可加入多智能体协作白名单的伙伴（标注本机/跨机）
 
 常用 update 选项：
@@ -352,7 +352,7 @@ export async function handleGroupCommand({
   if (sub === 'reset' || sub === 'delete') {
     const botId = String(positionals[2] || flags.bot || '').trim()
     const chatId = String(positionals[3] || flags.chat || '').trim()
-    if (!botId || !chatId) throw new Error('用法：workmate group reset <botId> <chatId>')
+    if (!botId || !chatId) throw new Error(`用法：workmate group ${sub} <botId> <chatId>`)
     printJson(
       await apiRequest(
         endpoint,

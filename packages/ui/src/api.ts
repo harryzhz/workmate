@@ -415,6 +415,7 @@ export const bridgeApi = {
       options?.syncLocalPeers ? { ...group, syncLocalPeers: true } : group,
     ),
   resetGroup: (botId: string, chatId: string) => del(`/groups/${seg(botId)}/${seg(chatId)}`),
+  deleteGroup: (botId: string, chatId: string) => del(`/groups/${seg(botId)}/${seg(chatId)}`),
 
   schedules: () => request<{ available: boolean; schedules: ScheduleView[] }>('/schedules'),
   createSchedule: (input: {
