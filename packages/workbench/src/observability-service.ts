@@ -26,6 +26,7 @@ import {
   type SessionStepAttribution,
 } from './observability-event-parsers.js'
 import type {
+  ObservabilityActivityMatrixPayload,
   ObservabilityBotRow,
   ObservabilityListenerReflection,
   ObservabilityPayload,
@@ -405,6 +406,15 @@ export class ObservabilityService {
   /** Triggers an idempotent asynchronous backfill of historical audit & session token usage. */
   triggerBackfill(): Promise<void> {
     return this.backfillRunner.trigger()
+  }
+
+  getActivityMatrix(options: {
+    readonly month?: string
+    readonly botId?: string
+    readonly nowMs?: number
+  } = {}): ObservabilityActivityMatrixPayload {
+    this.backfillRunner.backfillSqliteTablesOnce()
+    return this.host.store.queryObservabilityActivityMatrix(options)
   }
 
   async getPayload(options: {

@@ -108,6 +108,20 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   },
   {
     method: 'GET',
+    pattern: '/observability/activity-matrix',
+    policy: 'ops_read',
+    handler: ({ manager, url }) => {
+      const month = url.searchParams.get('month')?.trim() || undefined
+      const botId = url.searchParams.get('botId')?.trim() || undefined
+      const payload = manager.getObservabilityActivityMatrix({
+        ...(month ? { month } : {}),
+        ...(botId ? { botId } : {}),
+      })
+      return ok({ ok: true, ...payload })
+    },
+  },
+  {
+    method: 'GET',
     pattern: '/observability/peer-collab',
     policy: 'ops_read',
     handler: ({ manager, url }) => {

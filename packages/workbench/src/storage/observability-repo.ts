@@ -1,5 +1,6 @@
 import { buildGroupKey } from '@workmate/channel-lark'
 import type {
+  ObservabilityActivityMatrixPayload,
   ObservabilityAgentBreakdown,
   ObservabilityChatFilterOption,
   ObservabilityChatRow,
@@ -20,6 +21,16 @@ import type { ConfigRepo } from './config-repo.js'
 import type { BridgeDatabase } from './database.js'
 
 type PreparedStmt = ReturnType<BridgeDatabase['prepare']>
+import {
+  backfillHourlyRollupsFromEvents,
+  extractLocalHourParts,
+  HOURLY_ROLLUP_BACKFILL_META_KEY,
+  HOURLY_ROLLUP_RETENTION_DAYS,
+  isActivityCountedEvent,
+  isTokenCountedForHeatmap,
+  queryActivityMatrixData,
+  UPSERT_HOURLY_ROLLUP_SQL,
+} from './observability/activity-matrix.js'
 import {
   buildAgentBreakdown,
   buildBotStatsMap,
@@ -210,9 +221,15 @@ export class ObservabilityRepo {
   private insertCounter = 0
   private insertUsageStmt?: PreparedStmt
   private upsertRollupStmt?: PreparedStmt
+  private upsertHourlyRollupStmt?: PreparedStmt
+  private hourlyRollupsBackfilled = false
   private readonly aggregateCache = new Map<
     string,
     { readonly expiresAtMs: number; readonly result: ObservabilityRepoAggregate }
+  >()
+  private readonly activityMatrixCache = new Map<
+    string,
+    { readonly expiresAtMs: number; readonly result: ObservabilityActivityMatrixPayload }
   >()
   private readonly senderProfileMem = new Map<string, string>()
 
@@ -223,6 +240,7 @@ export class ObservabilityRepo {
 
   private invalidateAggregateCache(): void {
     if (this.aggregateCache.size > 0) this.aggregateCache.clear()
+    if (this.activityMatrixCache.size > 0) this.activityMatrixCache.clear()
   }
 
   private getInsertUsageStmt(): PreparedStmt {
@@ -233,6 +251,23 @@ export class ObservabilityRepo {
   private getUpsertRollupStmt(): PreparedStmt {
     this.upsertRollupStmt ??= this.db.prepare(UPSERT_DAILY_ROLLUP_SQL)
     return this.upsertRollupStmt
+  }
+
+  private getUpsertHourlyRollupStmt(): PreparedStmt {
+    this.upsertHourlyRollupStmt ??= this.db.prepare(UPSERT_HOURLY_ROLLUP_SQL)
+    return this.upsertHourlyRollupStmt
+  }
+
+  ensureHourlyRollupsBackfilled(): void {
+    if (this.hourlyRollupsBackfilled) return
+    if (this.db.getMeta(HOURLY_ROLLUP_BACKFILL_META_KEY) === '1') {
+      this.hourlyRollupsBackfilled = true
+      return
+    }
+    backfillHourlyRollupsFromEvents(this.db)
+    this.db.setMeta(HOURLY_ROLLUP_BACKFILL_META_KEY, '1')
+    this.hourlyRollupsBackfilled = true
+    this.activityMatrixCache.clear()
   }
 
   recordUsageEvent(input: TelemetryUsageEventInput): boolean {
@@ -281,6 +316,7 @@ export class ObservabilityRepo {
 
     const insertStmt = this.getInsertUsageStmt()
     const rollupStmt = this.getUpsertRollupStmt()
+    const hourlyRollupStmt = this.getUpsertHourlyRollupStmt()
 
     const inserted = this.db.transaction(() => {
       const res = insertStmt.run(
@@ -354,6 +390,21 @@ export class ObservabilityRepo {
         isLatencyCounted ? 1 : 0,
         isLatencyCounted ? latencyMs! : 0,
       )
+      const hourlyCount = isActivityCountedEvent(input.recordKind, outcome) ? 1 : 0
+      const hourlyTokens = isTokenCountedForHeatmap(input.recordKind, outcome) ? totTok : 0
+      if (hourlyCount > 0 || hourlyTokens > 0) {
+        const parts = extractLocalHourParts(ts)
+        hourlyRollupStmt.run(
+          parts.hourKey,
+          parts.monthKey,
+          parts.dayKey,
+          parts.dayOfWeek,
+          parts.hour,
+          botId,
+          hourlyCount,
+          hourlyTokens,
+        )
+      }
       return true
     })
 
@@ -974,6 +1025,11 @@ export class ObservabilityRepo {
       .prepare('DELETE FROM telemetry_daily_rollups WHERE day_key < ?')
       .run(rollupCutoffDay)
 
+    const hourlyRollupCutoffDay = formatDayKey(nowMs - HOURLY_ROLLUP_RETENTION_DAYS * 24 * 3_600_000)
+    this.db
+      .prepare('DELETE FROM telemetry_hourly_rollups WHERE day_key < ?')
+      .run(hourlyRollupCutoffDay)
+
     const orphanWatermarkCutoff = nowMs - ORPHAN_WATERMARK_RETENTION_MS
     this.db
       .prepare(
@@ -1251,6 +1307,41 @@ export class ObservabilityRepo {
         if (oldestKey !== undefined) this.aggregateCache.delete(oldestKey)
       }
       this.aggregateCache.set(cacheKey, {
+        expiresAtMs: wallNow + AGGREGATE_CACHE_TTL_MS,
+        result,
+      })
+    }
+    return result
+  }
+
+  queryActivityMatrix(options: {
+    readonly month?: string
+    readonly botId?: string
+    readonly nowMs?: number
+  } = {}): ObservabilityActivityMatrixPayload {
+    this.ensureHourlyRollupsBackfilled()
+    const month = options.month?.trim() || ''
+    const botId = options.botId?.trim() || ''
+    const isLiveNow = options.nowMs === undefined
+    const wallNow = Date.now()
+    const cacheKey = `${month}|${botId}`
+    if (isLiveNow) {
+      const hit = this.activityMatrixCache.get(cacheKey)
+      if (hit && wallNow < hit.expiresAtMs) {
+        return hit.result
+      }
+    }
+    const result = queryActivityMatrixData(this.db, {
+      ...(month ? { month } : {}),
+      ...(botId ? { botId } : {}),
+      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    })
+    if (isLiveNow) {
+      if (this.activityMatrixCache.size >= MAX_AGGREGATE_CACHE_ENTRIES) {
+        const oldestKey = this.activityMatrixCache.keys().next().value
+        if (oldestKey !== undefined) this.activityMatrixCache.delete(oldestKey)
+      }
+      this.activityMatrixCache.set(cacheKey, {
         expiresAtMs: wallNow + AGGREGATE_CACHE_TTL_MS,
         result,
       })

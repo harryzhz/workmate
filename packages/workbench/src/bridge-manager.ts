@@ -957,6 +957,14 @@ export class LarkBridgeManager {
     return this.observability.getPayload(options)
   }
 
+  getObservabilityActivityMatrix(options: {
+    readonly month?: string
+    readonly botId?: string
+    readonly nowMs?: number
+  } = {}) {
+    return this.observability.getActivityMatrix(options)
+  }
+
   getPeerCollabObservability(options: {
     readonly window?: ObservabilityWindow
     readonly botId?: string
