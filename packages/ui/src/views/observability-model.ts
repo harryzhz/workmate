@@ -58,6 +58,7 @@ export const ERROR_CODE_LABELS: Readonly<Record<string, string>> = {
 export const TABLE_LABELS: Readonly<Record<string, string>> = {
   telemetry_usage_events: '遥测明细事件',
   telemetry_daily_rollups: '按天聚合指标',
+  telemetry_hourly_rollups: '按小时活跃聚合',
   telemetry_session_watermarks: '会话索引水位',
   telemetry_sender_profiles: '触发人档案缓存',
   audit_events: '运行审计日志',
@@ -258,19 +259,40 @@ export function resolveHeatmapLevel(count: number, maxCount: number): 0 | 1 | 2 
   return 1
 }
 
-export function resolveHeatmapWindow(
-  heatmapWindow: ObservabilityWindow | undefined,
-  selectedWindow: ObservabilityWindow,
-): ObservabilityWindow {
-  if (heatmapWindow) return heatmapWindow
-  return selectedWindow === '24h' ? '7d' : selectedWindow
+export function formatActivityRangeLabel(
+  scope: 'year' | 'month',
+  selectedMonth: string | null,
+  rangeStartMonth: string,
+  rangeEndMonth: string,
+): string {
+  if (scope === 'month' && selectedMonth) {
+    const [y, m] = selectedMonth.split('-')
+    if (y && m) return `${y}年${Number(m)}月`
+    return selectedMonth
+  }
+  const [sy, sm] = rangeStartMonth.split('-')
+  const [ey, em] = rangeEndMonth.split('-')
+  if (sy && ey && sy === ey) {
+    return `${ey} 全年`
+  }
+  if (sy && sm && ey && em) {
+    return `${sy}.${sm} – ${ey}.${em}`
+  }
+  return '近 12 个月'
 }
 
-export function formatHeatmapWindowLabel(window: ObservabilityWindow): string {
-  if (window === '30d') return '近 30 天'
-  if (window === '90d') return '近 90 天'
-  if (window === '24h') return '近 24 小时'
-  return '近 7 天'
+export function formatActivityMonthChipLabel(
+  slot: { readonly year: number; readonly month: number },
+  index: number,
+  allMonths: ReadonlyArray<{ readonly year: number; readonly month: number }>,
+): string {
+  const firstYear = allMonths[0]?.year
+  const lastYear = allMonths[allMonths.length - 1]?.year
+  const spansMultipleYears = firstYear !== undefined && lastYear !== undefined && firstYear !== lastYear
+  if (spansMultipleYears && (index === 0 || slot.month === 1)) {
+    return `${String(slot.year).slice(-2)}/${slot.month}月`
+  }
+  return `${slot.month}月`
 }
 
 export function buildSparklineGeometry(

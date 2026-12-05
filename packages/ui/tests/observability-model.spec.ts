@@ -4,10 +4,11 @@ import {
   buildSparklineGeometry,
   computeNiceAxisMax,
   computeNiceDurationAxisMax,
+  formatActivityMonthChipLabel,
+  formatActivityRangeLabel,
   formatAgentModelsSummary,
   formatBytes,
   formatDeltaBadge,
-  formatHeatmapWindowLabel,
   formatLatencyMs,
   formatSenderRankMeta,
   formatSubMs,
@@ -17,7 +18,6 @@ import {
   resolveDbQueryTone,
   resolveErrorCodeLabel,
   resolveHeatmapLevel,
-  resolveHeatmapWindow,
   resolveObservabilityAgentLabel,
   resolveObservabilityModelLabel,
   resolveTableLabel,
@@ -88,15 +88,24 @@ describe('observability-model pure helpers', () => {
     expect(resolveHeatmapLevel(6, 10)).toBe(3)
     expect(resolveHeatmapLevel(9, 10)).toBe(4)
 
-    expect(resolveHeatmapWindow(undefined, '24h')).toBe('7d')
-    expect(resolveHeatmapWindow(undefined, '7d')).toBe('7d')
-    expect(resolveHeatmapWindow(undefined, '30d')).toBe('30d')
-    expect(resolveHeatmapWindow('90d', '90d')).toBe('90d')
-    expect(resolveHeatmapWindow('7d', '24h')).toBe('7d')
-    expect(formatHeatmapWindowLabel('24h')).toBe('近 24 小时')
-    expect(formatHeatmapWindowLabel('7d')).toBe('近 7 天')
-    expect(formatHeatmapWindowLabel('30d')).toBe('近 30 天')
-    expect(formatHeatmapWindowLabel('90d')).toBe('近 90 天')
+    expect(formatActivityRangeLabel('year', null, '2026-01', '2026-12')).toBe('2026 全年')
+    expect(formatActivityRangeLabel('year', null, '2025-07', '2026-06')).toBe('2025.07 – 2026.06')
+    expect(formatActivityRangeLabel('month', '2026-06', '2025-07', '2026-06')).toBe('2026年6月')
+
+    const sameYearMonths = Array.from({ length: 12 }, (_, idx) => ({ year: 2026, month: idx + 1 }))
+    expect(formatActivityMonthChipLabel(sameYearMonths[0]!, 0, sameYearMonths)).toBe('1月')
+    expect(formatActivityMonthChipLabel(sameYearMonths[11]!, 11, sameYearMonths)).toBe('12月')
+
+    const crossYearMonths = [
+      { year: 2025, month: 7 },
+      { year: 2025, month: 12 },
+      { year: 2026, month: 1 },
+      { year: 2026, month: 6 },
+    ]
+    expect(formatActivityMonthChipLabel(crossYearMonths[0]!, 0, crossYearMonths)).toBe('25/7月')
+    expect(formatActivityMonthChipLabel(crossYearMonths[1]!, 1, crossYearMonths)).toBe('12月')
+    expect(formatActivityMonthChipLabel(crossYearMonths[2]!, 2, crossYearMonths)).toBe('26/1月')
+    expect(formatActivityMonthChipLabel(crossYearMonths[3]!, 3, crossYearMonths)).toBe('6月')
 
     expect(computeNiceAxisMax(0)).toBe(1)
     expect(computeNiceAxisMax(14)).toBe(20)
@@ -110,6 +119,7 @@ describe('observability-model pure helpers', () => {
     expect(resolveTriggerLabel('substitute')).toBe('代答模式')
     expect(resolveErrorCodeLabel('rate_limited')).toBe('上游限流 / 429')
     expect(resolveTableLabel('telemetry_usage_events')).toBe('遥测明细事件')
+    expect(resolveTableLabel('telemetry_hourly_rollups')).toBe('按小时活跃聚合')
     expect(resolveTableLabel('telemetry_sender_profiles')).toBe('触发人档案缓存')
 
     expect(

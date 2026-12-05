@@ -11,11 +11,19 @@ import type {
   CockpitPayload,
   DiagnosticAlert,
   ModelGroup,
+  ObservabilityActivityMatrixPayload,
+  ObservabilityPayload,
   PendingToolApprovalView,
   RuntimeOption,
 } from '../types.js'
-import { KpiCard, MiniRatioMeter, OverviewHourlyChart } from './ObservabilityCharts.js'
-import { formatLatencyMs } from './observability-model.js'
+import { ActivityMatrixPanel } from './ActivityMatrixPanel.js'
+import { KpiCard, OverviewHourlyChart } from './ObservabilityCharts.js'
+import {
+  formatCompactNumber,
+  formatDeltaBadge,
+  formatLatencyMs,
+  formatTokens,
+} from './observability-model.js'
 
 const EVENT_TONE: Record<AuditEventKind, { label: string; tone: 'neutral' | 'success' | 'info' | 'warning' | 'danger' | 'quiet' }> = {
   inbound: { label: '收到', tone: 'info' },
@@ -35,16 +43,26 @@ export function eventTag(kind: AuditEventKind) {
 
 export function OverviewView({
   cockpit,
+  overview24h,
+  activityMatrix,
+  activityMonth,
+  activityLoading,
   runtimes,
   models,
+  onSelectActivityMonth,
   onOpenObservability,
   onOpenSession,
   onRefreshOverview,
   onToast,
 }: {
   cockpit: CockpitPayload | null
+  overview24h: ObservabilityPayload | null
+  activityMatrix: ObservabilityActivityMatrixPayload | null
+  activityMonth: string | null
+  activityLoading?: boolean
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
+  onSelectActivityMonth: (month: string | null) => void
   onOpenObservability?: () => void
   onOpenSession?: (sessionId: string) => void
   onRefreshOverview?: () => Promise<void> | void
@@ -55,27 +73,46 @@ export function OverviewView({
   const [settledApprovalIds, setSettledApprovalIds] = useState<Record<string, boolean>>({})
   const [syncingCallbackBotId, setSyncingCallbackBotId] = useState<string>('')
 
+  const alignedHourlySeries = useMemo<CockpitPayload['hourlySeries']>(() => {
+    if (overview24h && overview24h.series.length > 0) {
+      return overview24h.series.map((p) => ({
+        hourKey: String(p.bucketStartMs),
+        label: p.label,
+        inbound: p.inbound,
+        replied: p.replied,
+        silentSkipped: p.silentSkipped,
+        errors: p.errors,
+        avgLatencyMs: p.avgLatencyMs,
+      }))
+    }
+    return cockpit?.hourlySeries ?? []
+  }, [overview24h, cockpit?.hourlySeries])
+
+  const tokenSpark = useMemo(
+    () => (overview24h?.series ?? []).map((p) => p.totalTokens),
+    [overview24h],
+  )
   const inboundSpark = useMemo(
-    () => (cockpit?.hourlySeries ?? []).map((h) => h.inbound),
-    [cockpit],
+    () => alignedHourlySeries.map((h) => h.inbound),
+    [alignedHourlySeries],
   )
-  const repliedSpark = useMemo(
-    () => (cockpit?.hourlySeries ?? []).map((h) => h.replied),
-    [cockpit],
-  )
-  const latencySpark = useMemo(
-    () => (cockpit?.hourlySeries ?? []).map((h) => h.avgLatencyMs ?? 0),
-    [cockpit],
+  const sessionSpark = useMemo(
+    () =>
+      overview24h
+        ? overview24h.series.map((p) => p.sessions)
+        : (cockpit?.hourlySeries ?? []).map((h) => h.replied),
+    [overview24h, cockpit?.hourlySeries],
   )
 
   if (!cockpit) return <div className="fb-card fb-empty">加载中…</div>
-  const { summary, hourlySeries, botRows, topGroups, recentEvents } = cockpit
+  const { summary, botRows, topGroups, recentEvents } = cockpit
   const pendingApprovals = (cockpit.pendingApprovals ?? []).filter(
     (item) => !settledApprovalIds[item.id],
   )
   const visibleAlerts = (cockpit.alerts ?? []).filter(
     (a) => a.severity !== 'info' && !dismissedAlertIds[a.id],
   )
+
   const handleAckAlert = async (alert: DiagnosticAlert) => {
     setDismissedAlertIds((prev) => ({ ...prev, [alert.id]: true }))
     if (alert.code === 'split_brain' && alert.botId) {
@@ -124,11 +161,44 @@ export function OverviewView({
       setDecidingApprovalId('')
     }
   }
-  const slotTotals = hourlySeries.map((h) => Math.max(h.inbound, h.replied) + h.errors)
-  const silent24h = summary.silentSkipped24h ?? 0
-  const peakCount = summary.peakHourlyCount ?? Math.max(0, ...slotTotals)
-  const firstHour = hourlySeries[0]?.label ?? ''
-  const lastHour = hourlySeries[hourlySeries.length - 1]?.label ?? ''
+
+  const obsTokens = overview24h?.product.tokens
+  const obsTraffic = overview24h?.product.traffic
+  const obsSessions = overview24h?.product.sessions
+  const obsTriage = overview24h?.product.triage
+  const obsSla = overview24h?.technical.sla
+
+  const inbound24h = obsTraffic ? obsTraffic.inbound : summary.inbound24h
+  const replied24h = obsTraffic ? obsTraffic.replied : summary.replied24h
+  const silent24h = obsTraffic ? obsTraffic.silentSkipped : (summary.silentSkipped24h ?? 0)
+  const ignored24h = obsTraffic?.ignored ?? 0
+  const errors24h = obsTraffic ? obsTraffic.errors : summary.errors24h
+  const successRate24h = obsSla ? obsSla.successRate : summary.successRate24h
+  const liveBindings = obsSessions ? obsSessions.liveBindings : summary.activeBindings
+
+  const slotTotals = alignedHourlySeries.map((h) => Math.max(h.inbound, h.replied) + h.errors)
+  const peakCount = Math.max(0, ...slotTotals)
+  const firstHour = alignedHourlySeries[0]?.label ?? ''
+  const lastHour = alignedHourlySeries[alignedHourlySeries.length - 1]?.label ?? ''
+
+  const trafficFoot =
+    obsTriage && obsTriage.total > 0 && obsTriage.deflectRate > 0
+      ? `静默 ${silent24h} · 分流减负 ${obsTriage.deflectRate}% · 异常 ${errors24h}`
+      : ignored24h > 0
+        ? `静默 ${silent24h} · 过滤 ${ignored24h} · 异常 ${errors24h}`
+        : `静默 ${silent24h} · 异常 ${errors24h}`
+
+  const sessionsFoot = obsSessions
+    ? [
+        `新建 ${obsSessions.createdInWindow}`,
+        `归档 ${obsSessions.archivedInWindow}`,
+        (obsTraffic?.toolCalls ?? 0) > 0
+          ? `工具 ${formatCompactNumber(obsTraffic!.toolCalls)}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : `活跃群聊 ${topGroups.length} · 主动监听 ${summary.activeListeners} 群`
 
   return (
     <div className="fb-obs-stack">
@@ -268,83 +338,54 @@ export function OverviewView({
         </div>
       )}
 
-      <div className="fb-obs-kpi-grid">
+      <ActivityMatrixPanel
+        data={activityMatrix}
+        selectedMonth={activityMonth}
+        {...(activityLoading ? { loading: true } : {})}
+        onSelectMonth={onSelectActivityMonth}
+      />
+
+      <div className="fb-obs-kpi-grid" data-cols="3">
         <KpiCard
-          label="数字伙伴在线"
-          value={`${summary.onlineBots}`}
-          unit={`/ ${summary.totalBots}`}
-          delta={{
-            text: summary.serviceHealthy ? 'ONLINE' : 'DEGRADED',
-            tone: summary.serviceHealthy ? 'good' : 'bad',
-          }}
-          visual={
-            <MiniRatioMeter
-              online={summary.onlineBots}
-              total={summary.totalBots}
-              healthy={summary.serviceHealthy}
-            />
+          label="TOKEN 消耗 · 24H"
+          value={obsTokens ? formatTokens(obsTokens.total) : '—'}
+          {...(obsTokens ? { delta: formatDeltaBadge(obsTokens.deltaPct) } : { tag: '24H' })}
+          spark={tokenSpark}
+          sparkTone="primary"
+          foot={
+            obsTokens
+              ? `缓存命中 ${obsTokens.cacheHitRate}% · 单轮 ${formatTokens(obsTokens.avgPerReply)}`
+              : '正在同步近 24 小时用量…'
           }
-          foot={summary.serviceHealthy ? '飞书长连接运行正常' : '存在未连接数字伙伴'}
         />
         <KpiCard
-          label="24H 消息吞吐"
-          value={`${summary.inbound24h}`}
-          unit={`→ ${summary.replied24h}`}
+          label="消息与回复 · 24H"
+          value={formatCompactNumber(inbound24h)}
+          unit={`→ ${formatCompactNumber(replied24h)}`}
           delta={{
-            text: `${summary.successRate24h}%`,
+            text: `${successRate24h}%`,
             tone:
-              summary.successRate24h >= 98
+              successRate24h >= 98
                 ? 'good'
-                : summary.successRate24h >= 95
+                : successRate24h >= 95
                   ? 'neutral'
                   : 'bad',
           }}
           spark={inboundSpark}
-          sparkTone="primary"
-          foot={
-            silent24h > 0
-              ? `静默 ${silent24h} · 异常 ${summary.errors24h}`
-              : `回复 ${summary.replied24h} · 异常 ${summary.errors24h}`
-          }
-        />
-        <KpiCard
-          label="活跃会话"
-          value={`${summary.activeBindings}`}
-          tag={`监听 ${summary.activeListeners} 群`}
-          spark={repliedSpark}
           sparkTone="success"
-          foot={
-            topGroups.length > 0
-              ? `活跃渠道 ${topGroups.length} · 峰值 ${peakCount}/h`
-              : `主动监听 ${summary.activeListeners} 个群`
-          }
+          foot={trafficFoot}
         />
         <KpiCard
-          label="24H 对话响应"
-          value={formatLatencyMs(summary.avgLatencyMs)}
-          tag={summary.p95LatencyMs > 0 ? `P95 ${formatLatencyMs(summary.p95LatencyMs)}` : '24H'}
-          spark={latencySpark}
-          sparkTone="warn"
-          foot={(() => {
-            const interactiveSamples = summary.interactiveLatencySamples24h ?? 0
-            const queuedReplies = summary.queuedReplies24h ?? 0
-            const avgQueueWait = summary.avgQueueWaitMs24h ?? 0
-            const avgExec = summary.avgExecMs24h ?? 0
-            const proactiveSamples = summary.proactiveSamples24h ?? 0
-            const proactiveAvg = summary.proactiveAvgLatencyMs24h ?? 0
-            if (summary.avgLatencyMs <= 0 && summary.p95LatencyMs <= 0) {
-              return proactiveSamples > 0
-                ? `仅后台任务 ${proactiveSamples} 次（均耗 ${formatLatencyMs(proactiveAvg)}）`
-                : '近 24 小时暂无对话样本'
-            }
-            if (queuedReplies > 0 && avgQueueWait >= 500) {
-              return `含排队均 ${formatLatencyMs(avgQueueWait)} · 执行均 ${formatLatencyMs(avgExec)}`
-            }
-            if (proactiveSamples > 0) {
-              return `实时对话${interactiveSamples > 0 ? ` ${interactiveSamples} 次` : ''} · 后台均 ${formatLatencyMs(proactiveAvg)}`
-            }
-            return `实时对话${interactiveSamples > 0 ? ` ${interactiveSamples} 次` : ''} · 成功率 ${summary.successRate24h}%`
-          })()}
+          label="活跃会话 · 24H"
+          value={
+            obsSessions
+              ? formatCompactNumber(obsSessions.activeInWindow)
+              : formatCompactNumber(summary.activeBindings)
+          }
+          tag={`在线 ${liveBindings}`}
+          spark={sessionSpark}
+          sparkTone="primary"
+          foot={sessionsFoot}
         />
       </div>
 
@@ -369,29 +410,33 @@ export function OverviewView({
           )}
         </div>
         <OverviewHourlyChart
-          hourlySeries={hourlySeries}
-          inboundTotal={summary.inbound24h}
-          repliedTotal={summary.replied24h}
+          hourlySeries={alignedHourlySeries}
+          inboundTotal={inbound24h}
+          repliedTotal={replied24h}
           silentTotal={silent24h}
-          errorTotal={summary.errors24h}
+          errorTotal={errors24h}
           peakCount={peakCount}
         />
       </section>
 
-      <div className="fb-obs-grid-2">
-        <section className="fb-card fb-obs-panel">
-          <div className="fb-obs-panel-head">
-            <div className="fb-obs-panel-title-wrap">
-              <h2 className="fb-obs-panel-title">数字伙伴</h2>
-              <span className="fb-obs-panel-sub fb-mono">
-                {summary.onlineBots}/{summary.totalBots} ONLINE
-              </span>
-            </div>
+      <section className="fb-card fb-obs-panel">
+        <div className="fb-obs-panel-head">
+          <div className="fb-obs-panel-title-wrap">
+            <h2 className="fb-obs-panel-title">数字伙伴</h2>
+            <span className="fb-obs-panel-sub fb-mono">
+              {summary.onlineBots}/{summary.totalBots} 在线
+            </span>
           </div>
-          <div className="fb-obs-list">
-            {botRows.length === 0 && <div className="fb-obs-empty-inline">暂无数字伙伴</div>}
+        </div>
+        {botRows.length === 0 ? (
+          <div className="fb-obs-empty-inline">暂无数字伙伴</div>
+        ) : (
+          <div
+            className="fb-obs-entity-grid"
+            data-single={botRows.length === 1 ? '' : undefined}
+          >
             {botRows.map((b) => (
-              <div key={b.botId} className="fb-obs-list-item">
+              <div key={b.botId} className="fb-obs-entity-item">
                 <Avatar src={b.avatarUrl} name={b.name} kind="bot" size="sm" />
                 <div className="fb-item-main">
                   <div className="fb-item-title">
@@ -416,21 +461,27 @@ export function OverviewView({
               </div>
             ))}
           </div>
-        </section>
+        )}
+      </section>
 
-        <section className="fb-card fb-obs-panel">
-          <div className="fb-obs-panel-head">
-            <div className="fb-obs-panel-title-wrap">
-              <h2 className="fb-obs-panel-title">活跃群聊</h2>
-              <span className="fb-obs-panel-sub fb-mono">
-                TOP {Math.min(5, topGroups.length)}
-              </span>
-            </div>
+      <section className="fb-card fb-obs-panel">
+        <div className="fb-obs-panel-head">
+          <div className="fb-obs-panel-title-wrap">
+            <h2 className="fb-obs-panel-title">活跃群聊</h2>
+            <span className="fb-obs-panel-sub fb-mono">
+              共 {topGroups.length} 个
+            </span>
           </div>
-          <div className="fb-obs-list">
-            {topGroups.length === 0 && <div className="fb-obs-empty-inline">暂无群聊消息</div>}
-            {topGroups.slice(0, 5).map((g) => (
-              <div key={g.key} className="fb-obs-list-item">
+        </div>
+        {topGroups.length === 0 ? (
+          <div className="fb-obs-empty-inline">暂无群聊消息</div>
+        ) : (
+          <div
+            className="fb-obs-entity-grid"
+            data-single={topGroups.length === 1 ? '' : undefined}
+          >
+            {topGroups.map((g) => (
+              <div key={g.key} className="fb-obs-entity-item">
                 <div className="fb-item-main">
                   <div className="fb-item-title">
                     <span title={g.chatName}>{g.chatName}</span>
@@ -443,8 +494,8 @@ export function OverviewView({
               </div>
             ))}
           </div>
-        </section>
-      </div>
+        )}
+      </section>
 
       <section className="fb-card fb-obs-panel">
         <div className="fb-obs-panel-head">

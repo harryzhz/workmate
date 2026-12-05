@@ -225,6 +225,7 @@ export class CockpitProjector {
   ): LarkCockpitPayload {
     const botsById = new Map(this.config.listBots().map((b) => [b.id, b]))
     const groupsByKey = new Map(this.config.listGroups().map((g) => [g.key, g]))
+    const discovered = this.config.getDiscoveredChats()
     const hourlyBuckets = this.telemetry.listHourlyBucketsMap()
     const botMetrics = this.telemetry.listBotMetricsMap()
     const groupTraffic = this.telemetry.listGroupTrafficMap()
@@ -327,10 +328,10 @@ export class CockpitProjector {
 
     const topGroups = [...groupTraffic.values()]
       .sort((a, b) => b.inboundTotal - a.inboundTotal || b.lastActiveMs - a.lastActiveMs)
-      .slice(0, 8)
       .map((gt) => {
         const bot = botsById.get(gt.botId)
         const group = groupsByKey.get(gt.key)
+        const disc = discovered.get(gt.key)
         const activeSessions = bindings.filter(
           (b) => b.botId === gt.botId && b.chatId === gt.chatId,
         ).length
@@ -339,7 +340,7 @@ export class CockpitProjector {
           botId: gt.botId,
           botName: bot?.name ?? gt.botId,
           chatId: gt.chatId,
-          chatName: group?.chatName || gt.chatName || gt.chatId,
+          chatName: group?.chatName || disc?.name || gt.chatName || gt.chatId,
           workspaceName: bot ? this.resolveGroupWorkspaceName(bot, group, gt.chatName) : gt.botId,
           inboundTotal: gt.inboundTotal,
           repliedTotal: gt.repliedTotal,

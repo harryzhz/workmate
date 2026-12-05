@@ -506,6 +506,18 @@ export const bridgeApi = {
     const suffix = qs.toString()
     return request<ObservabilityPayload>(`/observability${suffix ? `?${suffix}` : ''}`)
   },
+  observabilityActivityMatrix: (params: {
+    month?: string
+    botId?: string
+  } = {}) => {
+    const qs = new URLSearchParams()
+    if (params.month?.trim()) qs.set('month', params.month.trim())
+    if (params.botId?.trim()) qs.set('botId', params.botId.trim())
+    const suffix = qs.toString()
+    return request<import('./types.js').ObservabilityActivityMatrixPayload>(
+      `/observability/activity-matrix${suffix ? `?${suffix}` : ''}`,
+    )
+  },
   observabilityPeerCollab: (params: {
     window?: ObservabilityWindow
     botId?: string

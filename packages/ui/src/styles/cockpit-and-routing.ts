@@ -89,6 +89,9 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
 }
+.fb-obs-kpi-grid[data-cols='3'] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
 .fb-obs-kpi {
   padding: 13px 15px;
   display: flex;
@@ -156,7 +159,7 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   text-overflow: ellipsis;
 }
 .fb-obs-kpi-unit {
-  margin-left: 3px;
+  margin-left: 4px;
   font-size: 12px;
   font-weight: 400;
   letter-spacing: 0;
@@ -222,6 +225,32 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 }
 .fb-obs-list-item:first-child { padding-top: 2px; }
 .fb-obs-list-item:last-child { padding-bottom: 0; border-bottom: none; }
+.fb-obs-entity-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 28px;
+}
+.fb-obs-entity-grid[data-single] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.fb-obs-entity-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  min-width: 0;
+  padding: 10px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-entity-item:nth-child(1),
+.fb-obs-entity-grid:not([data-single]) .fb-obs-entity-item:nth-child(2) {
+  padding-top: 2px;
+}
+.fb-obs-entity-item:last-child,
+.fb-obs-entity-grid:not([data-single]) .fb-obs-entity-item:nth-last-child(2):nth-child(odd) {
+  padding-bottom: 0;
+  border-bottom: none;
+}
 .fb-obs-current-band {
   fill: var(--dsw-alias-bg-module-platform);
   opacity: 0.72;
@@ -416,23 +445,6 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   align-items: stretch;
-}
-.fb-obs-heat-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
-}
-.fb-obs-heat-pane {
-  min-width: 0;
-}
-.fb-obs-proactive-pane {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-left: 20px;
-  border-left: 0.5px solid var(--dsw-alias-border-l2);
 }
 .fb-obs-divider {
   height: 0.5px;
@@ -1107,33 +1119,29 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* Activity Heatmap (7x24 matrix) */
-.fb-obs-heat-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.fb-obs-heat-hud {
-  min-height: 20px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-tertiary);
-}
-.fb-obs-heat-hud strong {
-  color: var(--dsw-alias-label-primary);
-  font-weight: 500;
+/* Activity Heatmap (7x24 matrix + rolling 12-month strip) */
+.fb-obs-heat-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 16px;
 }
 .fb-obs-heat-grid {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 3.5px;
+  transition: opacity 140ms ease;
+}
+.fb-obs-heat-grid[data-loading] {
+  opacity: 0.62;
 }
 .fb-obs-heat-axis-row,
 .fb-obs-heat-row {
   display: grid;
-  grid-template-columns: 30px repeat(24, minmax(0, 1fr));
+  grid-template-columns: 32px repeat(24, minmax(0, 1fr));
   align-items: center;
-  gap: 3px;
+  gap: 3.5px;
 }
 .fb-obs-heat-hour {
   font-size: 9.5px;
@@ -1150,12 +1158,12 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   color: var(--dsw-alias-label-tertiary);
 }
 .fb-obs-heat-cell {
-  height: clamp(12px, 1.35vw, 22px);
-  min-height: 11px;
+  height: clamp(16px, 1.45vw, 22px);
+  min-height: 14px;
   width: 100%;
   padding: 0;
   border: none;
-  border-radius: 2.5px;
+  border-radius: 3px;
   background: var(--dsw-alias-bg-module-platform);
   cursor: pointer;
   transition: transform 90ms ease, box-shadow 90ms ease;
@@ -1176,19 +1184,105 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 .fb-obs-heat-swatch[data-level='4'] {
   background: var(--dsw-alias-state-business-primary);
 }
-.fb-obs-heat-foot {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  font-size: 11px;
-}
 .fb-obs-heat-swatch {
   display: inline-block;
   width: 10px;
   height: 10px;
   border-radius: 2px;
   background: var(--dsw-alias-bg-module-platform);
+}
+.fb-obs-month-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-month-year {
+  flex: none;
+  height: 30px;
+  padding: 0 11px;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, color 110ms ease;
+}
+.fb-obs-month-year[aria-pressed='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+.fb-obs-month-sep {
+  flex: none;
+  width: 0.5px;
+  height: 18px;
+  background: var(--dsw-alias-border-l2);
+}
+.fb-obs-month-list {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 3px;
+}
+.fb-obs-month-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 3px 2px 4px;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  line-height: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, color 110ms ease;
+}
+.fb-obs-month-btn[data-empty]:not([aria-pressed='true']) {
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.7;
+}
+.fb-obs-month-btn[aria-pressed='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+.fb-obs-month-meter {
+  display: block;
+  width: 62%;
+  max-width: 28px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l2);
+  opacity: 0.45;
+}
+.fb-obs-month-meter[data-level='1'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, var(--dsw-alias-bg-module-platform));
+  opacity: 1;
+}
+.fb-obs-month-meter[data-level='2'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 54%, var(--dsw-alias-bg-module-platform));
+  opacity: 1;
+}
+.fb-obs-month-meter[data-level='3'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 78%, var(--dsw-alias-bg-module-platform));
+  opacity: 1;
+}
+.fb-obs-month-meter[data-level='4'] {
+  background: var(--dsw-alias-state-business-primary);
+  opacity: 1;
 }
 
 /* Micro KPIs, rankings, errors & storage table chips */
@@ -1199,6 +1293,18 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 }
 .fb-obs-micro-grid[data-cols='2'] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.fb-obs-proactive-grid {
+  gap: 10px;
+}
+.fb-obs-proactive-grid .fb-obs-micro-cell {
+  padding: 12px 14px;
+  gap: 4px;
+}
+.fb-obs-proactive-grid .fb-obs-micro-cell strong {
+  font-size: 19px;
+  line-height: 24px;
+  letter-spacing: -0.02em;
 }
 .fb-obs-micro-cell {
   padding: 9px 10px;
@@ -1435,20 +1541,28 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   font-weight: 500;
 }
 @media (hover: hover) {
-  .fb-obs-window-btn:hover:not([aria-pressed='true']) {
+  .fb-obs-window-btn:hover:not([aria-pressed='true']),
+  .fb-obs-month-year:hover:not([aria-pressed='true']),
+  .fb-obs-month-btn:hover:not([aria-pressed='true']) {
     color: var(--dsw-alias-label-primary);
+    background: color-mix(in srgb, var(--dsw-alias-interactive-bg-hover) 60%, transparent);
+  }
+  .fb-obs-window-btn:hover:not([aria-pressed='true']) {
+    background: transparent;
   }
   .fb-obs-rank-item:not([data-expanded]) .fb-obs-rank-row:hover {
     background: var(--dsw-alias-interactive-bg-hover);
   }
   .fb-obs-heat-cell:hover {
-    transform: scale(1.18);
+    transform: scale(1.16);
     box-shadow: 0 0 0 1px var(--dsw-alias-label-secondary);
   }
 }
 .fb-obs-window-btn:focus-visible,
 .fb-obs-rank-row:focus-visible,
-.fb-obs-heat-cell:focus-visible {
+.fb-obs-heat-cell:focus-visible,
+.fb-obs-month-year:focus-visible,
+.fb-obs-month-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
@@ -1478,18 +1592,30 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 
 @media (max-width: 960px) {
   .fb-obs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .fb-obs-grid-2,
-  .fb-obs-heat-split { grid-template-columns: 1fr; }
-  .fb-obs-proactive-pane {
-    padding-left: 0;
-    padding-top: 14px;
-    border-left: none;
-    border-top: 0.5px solid var(--dsw-alias-border-l2);
+  .fb-obs-kpi-grid[data-cols='3'] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .fb-obs-grid-2 { grid-template-columns: 1fr; }
+  .fb-obs-proactive-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 820px) {
+  .fb-obs-entity-grid { grid-template-columns: 1fr; }
+  .fb-obs-entity-grid:not([data-single]) .fb-obs-entity-item:nth-child(2) { padding-top: 10px; }
+  .fb-obs-entity-grid:not([data-single]) .fb-obs-entity-item:nth-last-child(2):nth-child(odd) {
+    padding-bottom: 10px;
+    border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   }
 }
 @media (max-width: 720px) {
-  .fb-obs-kpi-grid { grid-template-columns: 1fr; }
+  .fb-obs-kpi-grid,
+  .fb-obs-kpi-grid[data-cols='3'] { grid-template-columns: 1fr; }
   .fb-obs-micro-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fb-obs-segbar-legend,
   .fb-obs-segbar-legend[data-layout='row'] { grid-template-columns: 1fr; }
+  .fb-obs-month-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .fb-obs-month-year { align-self: flex-start; }
+  .fb-obs-month-sep { display: none; }
+  .fb-obs-month-list { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 }`

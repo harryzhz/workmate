@@ -316,6 +316,40 @@ export interface ObservabilityHeatmapCell {
   readonly tokens: number
 }
 
+export interface ObservabilityActivityMonthSummary {
+  readonly monthKey: string
+  readonly year: number
+  readonly month: number
+  readonly count: number
+  readonly tokens: number
+  readonly activeDays: number
+}
+
+export interface ObservabilityActivityMatrixPayload {
+  readonly generatedAtMs: number
+  readonly scope: 'year' | 'month'
+  readonly selectedMonth: string | null
+  readonly rangeStartMonth: string
+  readonly rangeEndMonth: string
+  readonly summary: {
+    readonly totalCount: number
+    readonly totalTokens: number
+    readonly activeDays: number
+    readonly totalDays: number
+    readonly currentStreakDays: number
+    readonly longestStreakDays: number
+    readonly peakCell: {
+      readonly dayOfWeek: number
+      readonly hour: number
+      readonly count: number
+      readonly tokens: number
+    } | null
+  }
+  readonly months: readonly ObservabilityActivityMonthSummary[]
+  readonly maxCount: number
+  readonly cells: readonly ObservabilityHeatmapCell[]
+}
+
 export interface ProcessVitalPoint {
   readonly timestampMs: number
   readonly label: string

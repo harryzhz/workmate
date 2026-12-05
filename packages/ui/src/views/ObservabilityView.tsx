@@ -19,12 +19,12 @@ import type {
   BotRecord,
   CockpitPayload,
   ModelGroup,
+  ObservabilityActivityMatrixPayload,
   ObservabilityPayload,
   ObservabilityWindow,
   RuntimeOption,
 } from '../types.js'
 import {
-  ActivityHeatmap,
   KpiCard,
   LatencyHistogram,
   MiniStorageMeter,
@@ -40,7 +40,6 @@ import {
   formatBytes,
   formatCompactNumber,
   formatDeltaBadge,
-  formatHeatmapWindowLabel,
   formatLatencyMs,
   formatSenderRankMeta,
   formatSubMs,
@@ -49,7 +48,6 @@ import {
   OBSERVABILITY_WINDOWS,
   P2P_CHAT_FILTER,
   resolveErrorCodeLabel,
-  resolveHeatmapWindow,
   resolveObservabilityAgentLabel,
   resolveObservabilityModelLabel,
   resolveTableLabel,
@@ -65,7 +63,19 @@ type RankingTab = 'bots' | 'chats' | 'senders'
 
 const POLL_IDLE_MS = 15_000
 const POLL_BACKFILL_MS = 3_000
+const MAX_SWR_CACHE_ENTRIES = 24
 const OBSERVABILITY_SWR_CACHE = new Map<string, ObservabilityPayload>()
+const ACTIVITY_MATRIX_SWR_CACHE = new Map<string, ObservabilityActivityMatrixPayload>()
+const OVERVIEW_24H_SWR_KEY = '24h|||'
+
+function setBoundedCache<T>(cache: Map<string, T>, key: string, value: T): void {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, value)
+  if (cache.size > MAX_SWR_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+}
 
 function InsightsPane({
   payload,
@@ -95,11 +105,6 @@ function InsightsPane({
   const { tokens, sessions, traffic, triage, proactive } = product
   const agentBreakdowns = product.agents ?? []
   const senderRanking = product.senderRanking ?? []
-
-  const tokenSpark = useMemo(() => series.map((p) => p.totalTokens), [series])
-  const sessionSpark = useMemo(() => series.map((p) => p.sessions), [series])
-  const trafficSpark = useMemo(() => series.map((p) => p.inbound), [series])
-  const replySpark = useMemo(() => series.map((p) => p.replied), [series])
 
   const tokenAnatomy = useMemo<SegmentedBarItem[]>(() => {
     const denom = Math.max(1, tokens.cacheRead + tokens.input + tokens.cacheWrite + tokens.output)
@@ -137,7 +142,6 @@ function InsightsPane({
   }, [tokens])
 
   const proactiveTotal = proactive.scheduleRuns + proactive.reminderRuns + proactive.dreamRuns
-  const heatmapWindow = resolveHeatmapWindow(product.heatmap.window, windowKey)
   const maxTriggerTokens = Math.max(0, ...product.triggers.map((t) => t.totalTokens))
   const maxTriggerCount = Math.max(1, ...product.triggers.map((t) => t.count))
   const visibleChatRanking = product.chatRanking.slice(0, 7)
@@ -158,56 +162,16 @@ function InsightsPane({
 
   return (
     <div className="fb-obs-stack">
-      <div className="fb-obs-kpi-grid">
-        <KpiCard
-          label="TOKEN 消耗"
-          value={formatTokens(tokens.total)}
-          delta={formatDeltaBadge(tokens.deltaPct)}
-          spark={tokenSpark}
-          sparkTone="primary"
-          foot={`缓存命中 ${tokens.cacheHitRate}% · 单轮 ${formatTokens(tokens.avgPerReply)}`}
-        />
-        <KpiCard
-          label="活跃会话"
-          value={formatCompactNumber(sessions.activeInWindow)}
-          delta={formatDeltaBadge(sessions.deltaPct)}
-          spark={sessionSpark}
-          sparkTone="primary"
-          foot={`新建 ${sessions.createdInWindow} · 在线 ${sessions.liveBindings} · 归档 ${sessions.archivedInWindow}`}
-        />
-        <KpiCard
-          label="消息与回复"
-          value={formatCompactNumber(traffic.inbound)}
-          unit={`→ ${formatCompactNumber(traffic.replied)}`}
-          delta={formatDeltaBadge(traffic.deltaPct)}
-          spark={trafficSpark}
-          sparkTone="success"
-          foot={`静默 ${traffic.silentSkipped} · 过滤 ${traffic.ignored} · 工具 ${formatCompactNumber(traffic.toolCalls)}`}
-        />
-        <KpiCard
-          label="分流减负率"
-          value={triage.total > 0 ? `${triage.deflectRate}%` : '—'}
-          tag={triage.total > 0 ? `${triage.total} 次分流` : '未触发'}
-          spark={replySpark}
-          sparkTone="success"
-          foot={
-            triage.total > 0
-              ? `静默 ${triage.silent} · 快回 ${triage.quickReply} · 均耗 ${formatLatencyMs(triage.avgLatencyMs)}`
-              : `主动执行 ${proactiveTotal} 次 · 记忆 ${proactive.activeMemories} 条`
-          }
-        />
-      </div>
-
       <section className="fb-card fb-obs-panel">
         <div className="fb-obs-panel-head">
           <div className="fb-obs-panel-title-wrap">
             <h2 className="fb-obs-panel-title">周期使用趋势</h2>
             <span className="fb-obs-panel-sub fb-mono">
               {chartMode === 'tokens'
-                ? `${formatTokens(tokens.total)} TOKENS`
+                ? `${formatTokens(tokens.total)} · 缓存 ${tokens.cacheHitRate}% · 单轮 ${formatTokens(tokens.avgPerReply)}`
                 : chartMode === 'traffic'
-                  ? `${traffic.inbound} IN / ${traffic.replied} OUT`
-                  : `${sessions.activeInWindow} SESSIONS / ${traffic.llmSteps} STEPS`}
+                  ? `收到 ${formatCompactNumber(traffic.inbound)} · 回复 ${formatCompactNumber(traffic.replied)} · 静默 ${formatCompactNumber(traffic.silentSkipped)}`
+                  : `活跃 ${formatCompactNumber(sessions.activeInWindow)} · 新建 ${formatCompactNumber(sessions.createdInWindow)} · ${formatCompactNumber(traffic.llmSteps)} 步`}
             </span>
           </div>
           <FilterTabs
@@ -424,7 +388,9 @@ function InsightsPane({
             <div className="fb-obs-panel-title-wrap">
               <h2 className="fb-obs-panel-title">分流漏斗与触发渠道</h2>
               <span className="fb-obs-panel-sub fb-mono">
-                {triage.total > 0 ? `${triage.total} TRIAGE` : 'ROUTING'}
+                {triage.total > 0
+                  ? `${triage.total} 次分流 · 减负 ${triage.deflectRate}% · 均耗 ${formatLatencyMs(triage.avgLatencyMs)}`
+                  : 'ROUTING'}
               </span>
             </div>
           </div>
@@ -913,53 +879,41 @@ function InsightsPane({
         />
       )}
 
-      <section className="fb-card fb-obs-panel">
+      <section className="fb-card fb-obs-panel" data-panel="proactive-memory">
         <div className="fb-obs-panel-head">
           <div className="fb-obs-panel-title-wrap">
-            <h2 className="fb-obs-panel-title">活跃节律与主动协作</h2>
+            <h2 className="fb-obs-panel-title">记忆与主动能力</h2>
             <span className="fb-obs-panel-sub fb-mono">
-              7×24H MATRIX · {formatHeatmapWindowLabel(heatmapWindow)}
+              周期主动执行 {formatCompactNumber(proactiveTotal)} 次 · 有效记忆{' '}
+              {formatCompactNumber(proactive.activeMemories)} 条
             </span>
           </div>
         </div>
 
-        <div className="fb-obs-heat-split">
-          <div className="fb-obs-heat-pane">
-            <ActivityHeatmap
-              cells={product.heatmap.cells}
-              maxCount={product.heatmap.maxCount}
-              heatmapWindow={heatmapWindow}
-              selectedWindow={windowKey}
-            />
+        <div className="fb-obs-micro-grid fb-obs-proactive-grid fb-num">
+          <div className="fb-obs-micro-cell">
+            <span className="fb-obs-micro-lbl">有效记忆</span>
+            <strong className="fb-mono">{formatCompactNumber(proactive.activeMemories)}</strong>
+            <span className="fb-obs-muted">核心置顶 {proactive.pinnedMemories} 条</span>
           </div>
-          <div className="fb-obs-proactive-pane">
-            <div className="fb-obs-subhead">记忆与主动能力</div>
-            <div className="fb-obs-micro-grid fb-num" data-cols="2">
-              <div className="fb-obs-micro-cell">
-                <span className="fb-obs-micro-lbl">有效记忆</span>
-                <strong className="fb-mono">{proactive.activeMemories}</strong>
-                <span className="fb-obs-muted">核心置顶 {proactive.pinnedMemories}</span>
-              </div>
-              <div className="fb-obs-micro-cell">
-                <span className="fb-obs-micro-lbl">记忆累计召回</span>
-                <strong className="fb-mono">{proactive.totalMemoryRecalls}</strong>
-                <span className="fb-obs-muted">Dream {proactive.dreamRuns} 次</span>
-              </div>
-              <div className="fb-obs-micro-cell">
-                <span className="fb-obs-micro-lbl">定时任务</span>
-                <strong className="fb-mono">{proactive.configuredSchedules}</strong>
-                <span className="fb-obs-muted">周期执行 {proactive.scheduleRuns}</span>
-              </div>
-              <div className="fb-obs-micro-cell">
-                <span className="fb-obs-micro-lbl">提醒事项</span>
-                <strong className="fb-mono">{proactive.activeReminders}</strong>
-                <span className="fb-obs-muted">
-                  {proactive.pendingConfirmReminders > 0
-                    ? `待确认 ${proactive.pendingConfirmReminders}`
-                    : `已执行 ${proactive.reminderRuns}`}
-                </span>
-              </div>
-            </div>
+          <div className="fb-obs-micro-cell">
+            <span className="fb-obs-micro-lbl">记忆累计召回</span>
+            <strong className="fb-mono">{formatCompactNumber(proactive.totalMemoryRecalls)}</strong>
+            <span className="fb-obs-muted">本周期 Dream 整理 {proactive.dreamRuns} 次</span>
+          </div>
+          <div className="fb-obs-micro-cell">
+            <span className="fb-obs-micro-lbl">定时任务</span>
+            <strong className="fb-mono">{proactive.configuredSchedules}</strong>
+            <span className="fb-obs-muted">本周期执行 {proactive.scheduleRuns} 次</span>
+          </div>
+          <div className="fb-obs-micro-cell">
+            <span className="fb-obs-micro-lbl">待触发提醒</span>
+            <strong className="fb-mono">{proactive.activeReminders}</strong>
+            <span className="fb-obs-muted">
+              {proactive.pendingConfirmReminders > 0
+                ? `待确认 ${proactive.pendingConfirmReminders} · 已执行 ${proactive.reminderRuns}`
+                : `本周期执行 ${proactive.reminderRuns} 次`}
+            </span>
           </div>
         </div>
       </section>
@@ -1380,16 +1334,29 @@ export function ObservabilityView({
   const [botId, setBotId] = useState('')
   const [chatId, setChatId] = useState('')
   const [senderId, setSenderId] = useState('')
+  const [activityMonth, setActivityMonth] = useState<string | null>(null)
   const effectiveBotId = resolveEffectiveBotId(botId, bots)
   const swrKey = `${windowKey}|${effectiveBotId}|${chatId}|${senderId}`
+  const activityKey = activityMonth ?? 'year'
   const [payload, setPayload] = useState<ObservabilityPayload | null>(
     () => OBSERVABILITY_SWR_CACHE.get(swrKey) ?? null,
+  )
+  const [overview24h, setOverview24h] = useState<ObservabilityPayload | null>(
+    () => OBSERVABILITY_SWR_CACHE.get(OVERVIEW_24H_SWR_KEY) ?? null,
+  )
+  const [activityMatrix, setActivityMatrix] = useState<ObservabilityActivityMatrixPayload | null>(
+    () => ACTIVITY_MATRIX_SWR_CACHE.get(activityKey) ?? null,
+  )
+  const [activityLoading, setActivityLoading] = useState(
+    () => !ACTIVITY_MATRIX_SWR_CACHE.has(activityKey),
   )
   const [loading, setLoading] = useState(() => !OBSERVABILITY_SWR_CACHE.has(swrKey))
   const [refreshing, setRefreshing] = useState(false)
   const [compacting, setCompacting] = useState(false)
   const [error, setError] = useState('')
   const reqSeqRef = useRef(0)
+  const overview24hSeqRef = useRef(0)
+  const activitySeqRef = useRef(0)
 
   const loadData = useCallback(
     async (opts: { readonly refreshStorage?: boolean; readonly silent?: boolean } = {}) => {
@@ -1408,7 +1375,10 @@ export function ObservabilityView({
           ...(senderId ? { senderId } : {}),
           ...(opts.refreshStorage ? { refreshStorage: true } : {}),
         })
-        OBSERVABILITY_SWR_CACHE.set(swrKey, res)
+        setBoundedCache(OBSERVABILITY_SWR_CACHE, swrKey, res)
+        if (swrKey === OVERVIEW_24H_SWR_KEY) {
+          setOverview24h(res)
+        }
         if (seq !== reqSeqRef.current) return
         setPayload(res)
         setError('')
@@ -1425,20 +1395,80 @@ export function ObservabilityView({
     [windowKey, effectiveBotId, chatId, senderId, swrKey],
   )
 
-  useEffect(() => {
-    if (pane === 'overview') return
-    void loadData({ silent: OBSERVABILITY_SWR_CACHE.has(swrKey) })
-  }, [pane, loadData, swrKey])
+  const loadOverview24h = useCallback(async (opts: { readonly silent?: boolean } = {}) => {
+    const seq = ++overview24hSeqRef.current
+    const cached = OBSERVABILITY_SWR_CACHE.get(OVERVIEW_24H_SWR_KEY)
+    if (cached) setOverview24h(cached)
+    if (!opts.silent) setRefreshing(true)
+    try {
+      const res = await bridgeApi.observability({ window: '24h' })
+      setBoundedCache(OBSERVABILITY_SWR_CACHE, OVERVIEW_24H_SWR_KEY, res)
+      if (seq !== overview24hSeqRef.current) return
+      setOverview24h(res)
+    } catch {
+      // Keep last good overview 24h snapshot on transient poll errors.
+    } finally {
+      if (!opts.silent && seq === overview24hSeqRef.current) {
+        setRefreshing(false)
+      }
+    }
+  }, [])
 
-  const backfillRunning = Boolean(payload?.backfill.running)
+  const loadActivityMatrix = useCallback(
+    async (month: string | null, opts: { readonly silent?: boolean } = {}) => {
+      const key = month ?? 'year'
+      const seq = ++activitySeqRef.current
+      const cached = ACTIVITY_MATRIX_SWR_CACHE.get(key)
+      if (cached) {
+        setActivityMatrix(cached)
+        setActivityLoading(false)
+      } else if (!opts.silent) {
+        setActivityLoading(true)
+      }
+      try {
+        const res = await bridgeApi.observabilityActivityMatrix(month ? { month } : {})
+        setBoundedCache(ACTIVITY_MATRIX_SWR_CACHE, key, res)
+        if (seq !== activitySeqRef.current) return
+        setActivityMatrix(res)
+      } catch {
+        // Keep last good activity matrix snapshot on transient poll errors.
+      } finally {
+        if (seq === activitySeqRef.current) {
+          setActivityLoading(false)
+        }
+      }
+    },
+    [],
+  )
+
   useEffect(() => {
-    if (pane === 'overview') return
+    if (pane === 'overview') {
+      void loadOverview24h({ silent: OBSERVABILITY_SWR_CACHE.has(OVERVIEW_24H_SWR_KEY) })
+      return
+    }
+    void loadData({ silent: OBSERVABILITY_SWR_CACHE.has(swrKey) })
+  }, [pane, loadData, loadOverview24h, swrKey])
+
+  useEffect(() => {
+    if (pane !== 'overview') return
+    void loadActivityMatrix(activityMonth, { silent: ACTIVITY_MATRIX_SWR_CACHE.has(activityKey) })
+  }, [pane, activityMonth, activityKey, loadActivityMatrix])
+
+  const backfillRunning = Boolean(
+    pane === 'overview' ? overview24h?.backfill.running : payload?.backfill.running,
+  )
+  useEffect(() => {
     const interval = backfillRunning ? POLL_BACKFILL_MS : POLL_IDLE_MS
     const timer = window.setInterval(() => {
-      void loadData({ silent: true })
+      if (pane === 'overview') {
+        void loadOverview24h({ silent: true })
+        void loadActivityMatrix(activityMonth, { silent: true })
+      } else {
+        void loadData({ silent: true })
+      }
     }, interval)
     return () => window.clearInterval(timer)
-  }, [pane, loadData, backfillRunning])
+  }, [pane, loadData, loadOverview24h, loadActivityMatrix, activityMonth, backfillRunning])
 
   const chatOptions = useMemo(() => {
     const chats = payload?.filters.chats ?? []
@@ -1500,12 +1530,20 @@ export function ObservabilityView({
 
   const handleManualRefresh = () => {
     void Promise.all([
-      pane !== 'overview' ? loadData({ refreshStorage: true }) : Promise.resolve(),
+      pane === 'overview'
+        ? Promise.all([
+            loadOverview24h(),
+            loadActivityMatrix(activityMonth),
+          ])
+        : loadData({ refreshStorage: true }),
       onRefreshOverview ? onRefreshOverview() : Promise.resolve(),
     ])
   }
 
-  const liveTimestampMs = pane === 'overview' ? cockpitUpdatedAtMs || payload?.generatedAtMs : payload?.generatedAtMs
+  const liveTimestampMs =
+    pane === 'overview'
+      ? Math.max(cockpitUpdatedAtMs || 0, overview24h?.generatedAtMs || 0) || undefined
+      : payload?.generatedAtMs
 
   return (
     <div className="fb-obs-root">
@@ -1610,8 +1648,13 @@ export function ObservabilityView({
       {pane === 'overview' && (
         <OverviewView
           cockpit={cockpit}
+          overview24h={overview24h}
+          activityMatrix={activityMatrix}
+          activityMonth={activityMonth}
+          activityLoading={activityLoading}
           runtimes={runtimes}
           models={models}
+          onSelectActivityMonth={setActivityMonth}
           onOpenObservability={() => setPane('insights')}
           onOpenSession={onOpenSession}
           onRefreshOverview={onRefreshOverview}

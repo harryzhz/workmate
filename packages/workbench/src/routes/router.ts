@@ -203,7 +203,10 @@ export function normalizeApiRouteLabel(method: string, segments: readonly string
   const [s0, s1] = segments
   if (s0 === 'cockpit' || s0 === 'overview') return `${method} /cockpit`
   if (s0 === 'observability') {
-    return s1 === 'checkpoint' ? `${method} /observability/checkpoint` : `${method} /observability`
+    if (s1 === 'checkpoint' || s1 === 'activity-matrix' || s1 === 'peer-collab') {
+      return `${method} /observability/${s1}`
+    }
+    return `${method} /observability`
   }
   if (s0 === 'memory') return `${method} /memory`
   if (

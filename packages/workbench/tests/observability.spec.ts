@@ -2784,4 +2784,202 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     store.close()
   })
+
+  it('aggregates rolling 12-month and per-month 7x24 activity matrix with streaks, peak cell, and daily-rollup fallback', () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+
+    // Anchor at 2026-06-15 15:30 local time (spans 2025-07 .. 2026-06)
+    const nowMs = new Date(2026, 5, 15, 15, 30, 0).getTime()
+    const mkTs = (year: number, month1: number, day: number, hour: number, min = 15) =>
+      new Date(year, month1 - 1, day, hour, min, 0).getTime()
+
+    // June 2026: 3-day active streak (13, 14, 15) + peak on 2026-06-15 14:xx (Monday)
+    store.recordUsageEvent({
+      id: 'am-jun-13',
+      timestampMs: mkTs(2026, 6, 13, 10),
+      recordKind: 'turn',
+      botId: 'bot-am',
+      outcome: 'replied',
+      totalTokens: 1_000,
+    })
+    store.recordUsageEvent({
+      id: 'am-jun-14',
+      timestampMs: mkTs(2026, 6, 14, 10),
+      recordKind: 'turn',
+      botId: 'bot-am',
+      outcome: 'replied',
+      totalTokens: 2_000,
+    })
+    store.recordUsageEvent({
+      id: 'am-jun-15-a',
+      timestampMs: mkTs(2026, 6, 15, 14, 10),
+      recordKind: 'inbound',
+      botId: 'bot-am',
+      outcome: 'received',
+    })
+    store.recordUsageEvent({
+      id: 'am-jun-15-b',
+      timestampMs: mkTs(2026, 6, 15, 14, 12),
+      recordKind: 'turn',
+      botId: 'bot-am',
+      outcome: 'replied',
+      totalTokens: 3_000,
+    })
+    // Ignored inbound must not affect activity count or tokens
+    store.recordUsageEvent({
+      id: 'am-jun-15-ignored',
+      timestampMs: mkTs(2026, 6, 15, 14, 20),
+      recordKind: 'inbound',
+      botId: 'bot-am',
+      outcome: 'ignored',
+      totalTokens: 9_999,
+    })
+
+    // March 2026: 5-day streak (1..5) to verify longestStreakDays > currentStreakDays
+    for (let day = 1; day <= 5; day += 1) {
+      store.recordUsageEvent({
+        id: `am-mar-${day}`,
+        timestampMs: mkTs(2026, 3, day, 9),
+        recordKind: 'turn',
+        botId: 'bot-am',
+        outcome: 'replied',
+        totalTokens: 500,
+      })
+    }
+
+    // Legacy >90d daily rollup without hourly rows (2025-10-10) should still surface in year/month totals
+    store.db
+      .prepare(
+        `INSERT INTO telemetry_daily_rollups (
+           day_key, bot_id, chat_id, model, trigger,
+           inbound_count, replied_count, silent_count, ignored_count, error_count,
+           triage_count, triage_quick_count, triage_handoff_count, triage_silent_count, triage_fallback_count,
+           llm_steps, tool_calls, tool_errors,
+           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens,
+           latency_sum_ms, latency_count, latency_max_ms
+         ) VALUES ('2025-10-10', 'bot-am', '', '', 'mention', 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8000, 0, 0, 0)`,
+      )
+      .run()
+
+    const yearMatrix = store.queryObservabilityActivityMatrix({ nowMs })
+    expect(yearMatrix.scope).toBe('year')
+    expect(yearMatrix.selectedMonth).toBeNull()
+    expect(yearMatrix.rangeStartMonth).toBe('2025-07')
+    expect(yearMatrix.rangeEndMonth).toBe('2026-06')
+    expect(yearMatrix.months).toHaveLength(12)
+    expect(yearMatrix.cells).toHaveLength(168)
+    expect(yearMatrix.summary.activeDays).toBe(9) // 3 in Jun + 5 in Mar + 1 in Oct 2025
+    expect(yearMatrix.summary.currentStreakDays).toBe(3)
+    expect(yearMatrix.summary.longestStreakDays).toBe(5)
+    expect(yearMatrix.summary.totalTokens).toBe(16_500)
+    // 2026-06-15 is Monday (dayOfWeek = 0), hour 14 has count 2
+    expect(yearMatrix.summary.peakCell).toEqual({
+      dayOfWeek: 0,
+      hour: 14,
+      count: 2,
+      tokens: 3_000,
+    })
+
+    const octMonth = yearMatrix.months.find((m) => m.monthKey === '2025-10')
+    expect(octMonth).toMatchObject({ activeDays: 1, count: 8, tokens: 8_000 })
+
+    // Per-month slice for March 2026
+    const marchMatrix = store.queryObservabilityActivityMatrix({ month: '2026-03', nowMs })
+    expect(marchMatrix.scope).toBe('month')
+    expect(marchMatrix.selectedMonth).toBe('2026-03')
+    expect(marchMatrix.summary.activeDays).toBe(5)
+    expect(marchMatrix.summary.totalDays).toBe(31)
+    expect(marchMatrix.summary.currentStreakDays).toBe(0)
+    expect(marchMatrix.summary.longestStreakDays).toBe(5)
+    expect(marchMatrix.summary.totalCount).toBe(5)
+    expect(marchMatrix.summary.totalTokens).toBe(2_500)
+
+    // Invalid or out-of-range month gracefully falls back to rolling year
+    const fallback = store.queryObservabilityActivityMatrix({ month: '2020-01', nowMs })
+    expect(fallback.scope).toBe('year')
+    expect(fallback.selectedMonth).toBeNull()
+
+    store.close()
+  })
+
+  it('backfills telemetry_hourly_rollups idempotently from pre-existing usage events and exposes all active groups in cockpit', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+
+    const nowMs = new Date(2026, 5, 15, 11, 0, 0).getTime()
+    // Simulate legacy database upgraded to v21: rows exist in telemetry_usage_events, hourly rollups empty
+    store.recordUsageEvent({
+      id: 'legacy-ev-1',
+      timestampMs: nowMs,
+      recordKind: 'turn',
+      botId: 'bot-bf',
+      outcome: 'replied',
+      totalTokens: 4_200,
+    })
+    store.db.prepare('DELETE FROM telemetry_hourly_rollups').run()
+    store.db.prepare("DELETE FROM kv_meta WHERE key = 'observability_hourly_rollup_backfill_v1'").run()
+    store.close()
+
+    // Reopen fresh store to verify idempotent one-shot backfill
+    const reopened = new LarkBridgeStore(dir)
+    const matrix = reopened.queryObservabilityActivityMatrix({ nowMs })
+    expect(matrix.summary.totalCount).toBe(1)
+    expect(matrix.summary.totalTokens).toBe(4_200)
+    expect(matrix.summary.activeDays).toBe(1)
+
+    // Cockpit topGroups must return ALL active groups without truncating at 8
+    reopened.upsertBot({
+      id: 'bot-bf',
+      name: 'Bot BF',
+      larkAppId: 'cli_test_bf',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: dir,
+      workspaceName: 'ws-demo',
+      agentPreset: 'codex',
+      enabled: true,
+    })
+    for (let i = 1; i <= 12; i += 1) {
+      reopened.recordMetric({
+        botId: 'bot-bf',
+        chatId: `oc_group_${i}`,
+        chatName: `测试群 ${i}`,
+        kind: 'inbound',
+        now: nowMs + i * 1_000,
+      })
+    }
+    const cockpit = reopened.buildCockpit(
+      [
+        {
+          botId: 'bot-bf',
+          name: 'Bot BF',
+          larkAppId: 'cli_test_bf',
+          enabled: true,
+          connected: true,
+          reconnecting: false,
+        },
+      ],
+      (sid) => `/s/${sid}`,
+      nowMs + 20_000,
+    )
+    expect(cockpit.topGroups).toHaveLength(12)
+
+    // Route handler GET /observability/activity-matrix returns expected payload under ops_read
+    const manager = {
+      getObservabilityActivityMatrix: (opts: { month?: string; botId?: string }) =>
+        reopened.queryObservabilityActivityMatrix({ ...opts, nowMs }),
+    }
+    const res = await dispatchLarkApiRequest({} as never, manager as never, {
+      method: 'GET',
+      path: '/observability/activity-matrix?month=2026-06',
+      principalKind: 'owner',
+      isCliAuthenticated: false,
+      isOperatorAuthenticated: false,
+    })
+    expect(res.status).toBe(200)
+    expect((res.payload as { scope?: string; selectedMonth?: string }).scope).toBe('month')
+    expect((res.payload as { selectedMonth?: string }).selectedMonth).toBe('2026-06')
+
+    reopened.close()
+  })
 })
