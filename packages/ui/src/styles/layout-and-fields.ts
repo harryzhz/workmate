@@ -761,7 +761,7 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
 }
 .fb-dream-status-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   min-width: 0;
@@ -804,6 +804,9 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
+}
+.fb-dream-status-note[data-warning] {
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
 }
 .fb-banner button,
 .fb-toolbar > button,

@@ -126,6 +126,8 @@ export const DEFAULT_DREAMING_SCHEDULE_TIME = '03:00'
 export const DEFAULT_DREAMING_MAX_SESSIONS_PER_RUN = 0
 export const DEFAULT_DREAMING_MAX_CHARS_PER_SESSION = 5000
 export const DEFAULT_DREAMING_MAX_REMINDERS_PER_RUN = 5
+export const MIN_DREAMING_MAX_DURATION_MINUTES = 5
+export const MAX_DREAMING_MAX_DURATION_MINUTES = 180
 export const DEFAULT_DREAMING_MAX_DURATION_MINUTES = 45
 export const DEFAULT_DREAMING_MEMORY_SOFT_LIMIT = 100
 
@@ -182,8 +184,8 @@ export const BotDreamingConfigSchema = z.preprocess(
     maxDurationMinutes: z
       .number()
       .int()
-      .min(5)
-      .max(180)
+      .min(MIN_DREAMING_MAX_DURATION_MINUTES)
+      .max(MAX_DREAMING_MAX_DURATION_MINUTES)
       .default(DEFAULT_DREAMING_MAX_DURATION_MINUTES),
     /** Enable Stage 2 deep memory audit (codebase verification, cold-memory pruning & SOP synthesis). */
     deepConsolidation: z.boolean().default(true),

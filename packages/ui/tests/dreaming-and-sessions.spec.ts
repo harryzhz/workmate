@@ -120,6 +120,43 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
     expect(multiBatch?.title).toContain('已整理 28 个会话（2 批） · 新增 3 · 提醒 +2')
     expect(multiBatch?.detail).toBe('已完成全库核验并创建白天提醒。')
 
+    const partialSkip = buildDreamStatusPresentation(
+      {
+        botId: 'bot-1',
+        status: 'succeeded',
+        lastDreamAtMs: Date.now(),
+        lastProcessedCount: 41,
+        lastSummary: '已整理 41 个会话（3 批）（新增 4 · 跳过阶段三） · 阶段二深度验真已完成。',
+        processedSessionIds: ['s1'],
+        proactiveStats: {
+          batchesRun: 3,
+          backlogRemaining: 0,
+          remindersCreated: 0,
+          worktreesCreated: 0,
+          deepConsolidated: true,
+          openLoopsAudited: false,
+          maxDurationMinutes: 45,
+          skippedStages: [
+            {
+              stage: 'proactive_audit',
+              label: '阶段三 · 前瞻盘点',
+              reason: 'duration_budget',
+              detail: '已达总时长上限 45m（已用 51m），跳过前瞻盘点',
+            },
+          ],
+        },
+      },
+      '',
+      false,
+    )
+    expect(partialSkip?.dot).toBe('warning')
+    expect(partialSkip?.title).toContain('跳过阶段三')
+    expect(partialSkip?.title.match(/跳过阶段三/g)).toHaveLength(1)
+    expect(partialSkip?.warningDetail).toBe(
+      '阶段三 · 前瞻盘点：已达总时长上限 45m（已用 51m），跳过前瞻盘点',
+    )
+    expect(partialSkip?.detail).toBe('阶段二深度验真已完成。')
+
     expect(
       cleanSummaryDetail('已核查 [open-loops-snapshot.md](/Users/demo/open-loops-snapshot.md) 与 **关键指标**'),
     ).toBe('已核查 open-loops-snapshot.md 与 关键指标')

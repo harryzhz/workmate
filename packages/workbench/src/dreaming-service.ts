@@ -24,11 +24,13 @@ import {
   composeDreamDeepConsolidationPrompt,
   composeDreamExecutionPrompt,
   composeDreamProactivePrompt,
+  computeDreamStageBudgetPlan,
   detectDreamingMemoryWriteFailure,
   expandWorkingDir,
   extractLarkContextMeta,
   extractPureUserIntent,
   findNextWorkday,
+  formatDreamSkippedBadge,
   isNonWorkday,
   normalizeReplyText,
   renderListenerRuleWeeklyReport,
@@ -39,6 +41,7 @@ import {
   truncateSessionTranscriptHeadTail,
   type LarkBotConfig,
   type LarkDreamProactiveStats,
+  type LarkDreamSkippedStage,
   type LarkDreamStageSession,
   type LarkMemoryEntry,
   type LarkMemoryMutationStats,
@@ -147,7 +150,56 @@ function formatProactiveStatsBadge(stats?: LarkDreamProactiveStats): string {
     parts.push(sug > 0 ? `规则反思 ${sug} 项建议` : '规则反思健康')
   }
   if (stats.backlogRemaining > 0) parts.push(`剩余积压 ${stats.backlogRemaining}`)
+  const skippedBadge = formatDreamSkippedBadge(stats.skippedStages)
+  if (skippedBadge) parts.push(skippedBadge)
   return parts.join(' · ')
+}
+
+function buildIngestCutoffSkip(input: {
+  readonly remainingBatches: number
+  readonly remainingSessions: number
+  readonly elapsedMs: number
+  readonly maxDurationMinutes: number
+  readonly hitTotalDeadline: boolean
+}): LarkDreamSkippedStage {
+  const { remainingBatches, remainingSessions, elapsedMs, maxDurationMinutes, hitTotalDeadline } =
+    input
+  const elapsed = formatStageDurationCompact(elapsedMs)
+  return {
+    stage: 'ingest',
+    label: `阶段一 · 增量提炼（剩余 ${remainingBatches} 批）`,
+    reason: hitTotalDeadline ? 'duration_budget' : 'reserved_for_next_stage',
+    detail: hitTotalDeadline
+      ? `已达总时长上限 ${maxDurationMinutes}m（已用 ${elapsed}），剩余 ${remainingBatches} 批（${remainingSessions} 个会话）延后至下次整理`
+      : `已用 ${elapsed} / ${maxDurationMinutes}m，为后续阶段预留窗口，剩余 ${remainingBatches} 批（${remainingSessions} 个会话）延后至下次整理`,
+  }
+}
+
+function buildStageCutoffSkip(input: {
+  readonly stage: 'deep_consolidate' | 'proactive_audit'
+  readonly elapsedMs: number
+  readonly maxDurationMinutes: number
+  readonly hitTotalDeadline: boolean
+  readonly proactiveReserveMinutes: number
+}): LarkDreamSkippedStage {
+  const { stage, elapsedMs, maxDurationMinutes, hitTotalDeadline, proactiveReserveMinutes } = input
+  const elapsed = formatStageDurationCompact(elapsedMs)
+  if (stage === 'deep_consolidate') {
+    return {
+      stage,
+      label: '阶段二 · 深度睡眠',
+      reason: hitTotalDeadline ? 'duration_budget' : 'reserved_for_next_stage',
+      detail: hitTotalDeadline
+        ? `已达总时长上限 ${maxDurationMinutes}m（已用 ${elapsed}），跳过深度睡眠`
+        : `剩余不足 ${proactiveReserveMinutes}m（已用 ${elapsed} / ${maxDurationMinutes}m），为阶段三预留窗口`,
+    }
+  }
+  return {
+    stage,
+    label: '阶段三 · 前瞻盘点',
+    reason: 'duration_budget',
+    detail: `已达总时长上限 ${maxDurationMinutes}m（已用 ${elapsed}），跳过前瞻盘点`,
+  }
 }
 
 function formatStageDurationCompact(ms: number): string {
@@ -550,8 +602,7 @@ export class DreamingService {
     const maxCharsPerSession = cfg.maxCharsPerSession ?? DEFAULT_DREAMING_MAX_CHARS_PER_SESSION
     const maxSessionsPerRun = cfg.maxSessionsPerRun ?? DEFAULT_DREAMING_MAX_SESSIONS_PER_RUN
     const maxRemindersPerRun = cfg.maxRemindersPerRun ?? DEFAULT_DREAMING_MAX_REMINDERS_PER_RUN
-    const maxDurationMs =
-      (cfg.maxDurationMinutes ?? DEFAULT_DREAMING_MAX_DURATION_MINUTES) * 60_000
+    const maxDurationMinutes = cfg.maxDurationMinutes ?? DEFAULT_DREAMING_MAX_DURATION_MINUTES
     const deepConsolidationEnabled = cfg.deepConsolidation !== false
     const weeklyRuleReflectionEnabled = cfg.weeklyRuleReflection !== false
 
@@ -606,7 +657,6 @@ export class DreamingService {
     const logicalStartMs = now.getTime()
     const currentLogicalNowMs = (): number =>
       options.now ? logicalStartMs + Math.max(0, Date.now() - startedMs) : Date.now()
-    const deadlineMs = startedMs + maxDurationMs
     const workingDir = expandWorkingDir(bot.defaultWorkingDir) || bot.defaultWorkingDir
     const workspaceName =
       typeof this.host.store.resolveBotWorkspaceName === 'function'
@@ -647,6 +697,14 @@ export class DreamingService {
     const runProactiveStage =
       (bot.experimental.proactive.remindersEnabled && maxRemindersPerRun > 0) ||
       bot.experimental.proactive.autoCodeEnabled
+    const budgetPlan = computeDreamStageBudgetPlan({
+      maxDurationMinutes,
+      hasDeepStage: runDeepStage,
+      hasProactiveStage: runProactiveStage,
+    })
+    const deadlineMs = startedMs + budgetPlan.totalBudgetMs
+    const stage1DeadlineMs = startedMs + budgetPlan.stage1CutoffMs
+    const deepDeadlineMs = startedMs + budgetPlan.deepStartCutoffMs
     const useStagedMode = runDeepStage || runProactiveStage
     const runStage1 =
       batches.length > 0 || (!ruleReflectionDue || Boolean(options.force))
@@ -662,6 +720,7 @@ export class DreamingService {
     const stageSummaries: string[] = []
     const stage1NotesSections: string[] = []
     const stageSessions: LarkDreamStageSession[] = []
+    const skippedStages: LarkDreamSkippedStage[] = []
     let lastDigestPath = ''
 
     try {
@@ -859,7 +918,18 @@ export class DreamingService {
       if (runStage1) {
         const stage1Batches: PreparedDigestItem[][] = batches.length > 0 ? batches : [[]]
         for (let idx = 0; idx < stage1Batches.length; idx += 1) {
-          if (idx > 0 && Date.now() >= deadlineMs) {
+          const checkNowMs = Date.now()
+          if (idx > 0 && checkNowMs >= stage1DeadlineMs) {
+            const remaining = stage1Batches.slice(idx)
+            skippedStages.push(
+              buildIngestCutoffSkip({
+                remainingBatches: remaining.length,
+                remainingSessions: remaining.reduce((sum, b) => sum + b.length, 0),
+                elapsedMs: Math.max(0, checkNowMs - startedMs),
+                maxDurationMinutes: budgetPlan.maxDurationMinutes,
+                hitTotalDeadline: checkNowMs >= deadlineMs,
+              }),
+            )
             break
           }
           const batchItems = stage1Batches[idx]!
@@ -935,7 +1005,18 @@ export class DreamingService {
       // Stage 2: Deep Sleep in its own clean isolated session (remote-diff codebase verification,
       // capacity-aware consolidation & pruning, cold-memory curation, Layer 1 audit, SOP synthesis,
       // and weekly listener-rule effectiveness reflection).
-      if (runDeepStage && Date.now() < deadlineMs) {
+      const deepCheckMs = runDeepStage ? Date.now() : 0
+      if (runDeepStage && deepCheckMs >= deepDeadlineMs) {
+        skippedStages.push(
+          buildStageCutoffSkip({
+            stage: 'deep_consolidate',
+            elapsedMs: Math.max(0, deepCheckMs - startedMs),
+            maxDurationMinutes: budgetPlan.maxDurationMinutes,
+            hitTotalDeadline: deepCheckMs >= deadlineMs,
+            proactiveReserveMinutes: budgetPlan.proactiveReserveMinutes,
+          }),
+        )
+      } else if (runDeepStage) {
         const refreshedNowMs = currentLogicalNowMs()
         const memoryMarkdownPath = this.host.memory?.ensureMarkdownMirror(bot.id, refreshedNowMs)
         const allActive =
@@ -963,6 +1044,7 @@ export class DreamingService {
               memorySoftLimit,
             })
           }
+          const deepGuidanceMinutes = Math.max(1, Math.floor((deepDeadlineMs - Date.now()) / 60_000))
           const deepPrompt = composeDreamDeepConsolidationPrompt({
             botId: bot.id,
             botName: bot.name,
@@ -982,6 +1064,10 @@ export class DreamingService {
                   listenerRulesEvaluated: ruleReport.rulesEvaluated,
                   listenerRuleDiagnosesCount: ruleReport.diagnoses.length,
                 }
+              : {}),
+            stageBudgetMinutes: deepGuidanceMinutes,
+            ...(budgetPlan.proactiveReserveMinutes > 0
+              ? { reservedForProactiveMinutes: budgetPlan.proactiveReserveMinutes }
               : {}),
             config: cfg,
           })
@@ -1008,7 +1094,18 @@ export class DreamingService {
 
       // Stage 3 & 4: Prospective Sleep in its own clean isolated session (open-loop audit,
       // updating/creating daytime reminders & optional isolated fixes).
-      if (runProactiveStage && Date.now() < deadlineMs) {
+      const proactiveCheckMs = runProactiveStage ? Date.now() : 0
+      if (runProactiveStage && proactiveCheckMs >= deadlineMs) {
+        skippedStages.push(
+          buildStageCutoffSkip({
+            stage: 'proactive_audit',
+            elapsedMs: Math.max(0, proactiveCheckMs - startedMs),
+            maxDurationMinutes: budgetPlan.maxDurationMinutes,
+            hitTotalDeadline: true,
+            proactiveReserveMinutes: budgetPlan.proactiveReserveMinutes,
+          }),
+        )
+      } else if (runProactiveStage) {
         const snapshotPath = await this.writeOpenLoopsSnapshot({
           bot,
           dateKey,
@@ -1091,7 +1188,9 @@ export class DreamingService {
               ...(ruleReflectionSummary ? { ruleReflectionSummary } : {}),
             }
           : {}),
+        maxDurationMinutes: budgetPlan.maxDurationMinutes,
         ...(stageSessions.length > 0 ? { stageSessions } : {}),
+        ...(skippedStages.length > 0 ? { skippedStages } : {}),
       }
 
       const uniqueSummaries = Array.from(
@@ -1226,7 +1325,9 @@ export class DreamingService {
         worktreesCreated: 0,
         deepConsolidated,
         openLoopsAudited,
+        maxDurationMinutes: budgetPlan.maxDurationMinutes,
         ...(stageSessions.length > 0 ? { stageSessions } : {}),
+        ...(skippedStages.length > 0 ? { skippedStages } : {}),
       }
 
       this.host.ctx.logger.error(`[workmate] dreaming failed for "${bot.name}": ${msg}`)
@@ -1730,6 +1831,13 @@ export class DreamingService {
           ? [
               `- 独立阶段会话：${input.proactiveStats.stageSessions
                 .map((s) => `${s.label} ${formatStageDurationCompact(s.durationMs)} (\`${s.sessionId}\`)`)
+                .join(' · ')}`,
+            ]
+          : []),
+        ...(input.proactiveStats.skippedStages && input.proactiveStats.skippedStages.length > 0
+          ? [
+              `- 跳过阶段：${input.proactiveStats.skippedStages
+                .map((s) => `${s.label}（${s.detail}）`)
                 .join(' · ')}`,
             ]
           : []),

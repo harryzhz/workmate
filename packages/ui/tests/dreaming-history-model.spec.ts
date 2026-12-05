@@ -13,14 +13,17 @@ import type { BotRecord, DreamSession, SessionPreviewItem } from '../src/types.j
 import {
   buildDreamingDateGroups,
   buildDreamOutputBadges,
+  buildDreamTimelineRows,
   collectDreamingBotFacets,
   collectDreamingDateFacets,
   filterDreamSessions,
   formatCompactStageLabel,
   formatCompactTokens,
   formatDreamDateHeading,
+  formatDreamSkippedBadgeText,
   groupPreviewTimeline,
   resolveDreamDateKey,
+  resolveDreamSkippedStages,
   resolveDreamStages,
   summarizeToolCallPreview,
 } from '../src/views/dreaming-history-model.js'
@@ -275,5 +278,79 @@ describe('MemoryDreamingView pure history model & preview timeline helpers', () 
     expect(unwrapShellToolOutput(JSON.stringify({ output: 'line 1\nline 2\n' }))).toBe('line 1\nline 2')
     expect(unwrapShellToolOutput(JSON.stringify({ stdout: 'ok', stderr: 'warn' }))).toBe('ok\nwarn')
     expect(unwrapShellToolOutput('plain stdout')).toBe('plain stdout')
+  })
+
+  it('surfaces skipped stages with warning badges and searchable reasons without inflating stageCount', () => {
+    const cutoffRun = makeDream({
+      sessionId: 'sess-cutoff-s2',
+      botId: 'bot-a',
+      botName: '研发助手',
+      dateKey: '2026-12-05',
+      durationMs: 51 * 60_000,
+      memoryStats: { created: 2, updated: 0, superseded: 1, archived: 0, verified: 5 },
+      proactiveStats: {
+        batchesRun: 3,
+        backlogRemaining: 0,
+        remindersCreated: 0,
+        worktreesCreated: 0,
+        deepConsolidated: true,
+        openLoopsAudited: false,
+        maxDurationMinutes: 45,
+        stageSessions: [
+          { stage: 'ingest', label: '阶段一 · 增量提炼', sessionId: 'sess-c-s1', durationMs: 19 * 60_000 },
+          { stage: 'deep_consolidate', label: '阶段二 · 深度睡眠', sessionId: 'sess-cutoff-s2', durationMs: 32 * 60_000 },
+        ],
+        skippedStages: [
+          {
+            stage: 'proactive_audit',
+            label: '阶段三 · 前瞻盘点',
+            reason: 'duration_budget',
+            detail: '已达总时长上限 45m（已用 51m），跳过前瞻盘点',
+          },
+        ],
+      },
+    })
+
+    expect(resolveDreamSkippedStages(cutoffRun)).toHaveLength(1)
+    expect(resolveDreamSkippedStages(sessions[0]!)).toEqual([])
+    expect(resolveDreamStages(cutoffRun)).toHaveLength(2)
+    expect(collectDreamingDateFacets([cutoffRun])).toEqual([
+      { dateKey: '2026-12-05', runCount: 1, stageCount: 2 },
+    ])
+
+    const badges = buildDreamOutputBadges(cutoffRun)
+    expect(badges).toContainEqual({ tone: 'warning', text: '跳过阶段三' })
+    expect(formatDreamSkippedBadgeText([{ stage: 'deep_consolidate' }])).toBe('跳过阶段二')
+    expect(formatDreamSkippedBadgeText([{ stage: 'ingest' }])).toBe('阶段一未排空')
+    expect(
+      formatDreamSkippedBadgeText([{ stage: 'deep_consolidate' }, { stage: 'proactive_audit' }]),
+    ).toBe('跳过 2 个阶段')
+
+    expect(filterDreamSessions([cutoffRun, sessions[0]!], { botId: '', query: '45m' })).toEqual([
+      cutoffRun,
+    ])
+    expect(filterDreamSessions([cutoffRun, sessions[0]!], { botId: '', query: '跳过前瞻盘点' })).toEqual([
+      cutoffRun,
+    ])
+
+    // Timeline interleaves skipped stages in logical stage order (ingest -> deep -> proactive)
+    const interleaved = buildDreamTimelineRows(
+      [
+        { stage: 'ingest', label: '阶段一 1/2', shortLabel: '阶段一 1/2', sessionId: 's1', durationMs: 60_000, isPrimary: false },
+        { stage: 'proactive_audit', label: '阶段三 · 前瞻盘点', shortLabel: '阶段三 · 盘点', sessionId: 's3', durationMs: 30_000, isPrimary: true },
+      ],
+      [
+        { stage: 'ingest', label: '阶段一（剩余 1 批）', reason: 'reserved_for_next_stage', detail: '延后' },
+        { stage: 'deep_consolidate', label: '阶段二 · 深度睡眠', reason: 'reserved_for_next_stage', detail: '预留' },
+      ],
+    )
+    expect(
+      interleaved.map((r) => (r.kind === 'executed' ? `exec:${r.stage.stage}` : `skip:${r.skipped.stage}`)),
+    ).toEqual([
+      'exec:ingest',
+      'skip:ingest',
+      'skip:deep_consolidate',
+      'exec:proactive_audit',
+    ])
   })
 })
