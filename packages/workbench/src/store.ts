@@ -20,6 +20,9 @@ import type {
 } from './observability-types.js'
 import {
   ChatTargetResolver,
+  formatChatDisplayName,
+  isInternalChatId,
+  isReadableChatName,
   type ChatTargetHints,
   type ResolvedChatTarget,
 } from './storage/chat-target-resolver.js'
@@ -56,6 +59,7 @@ import {
 import {
   PeerCollabRepo,
   type ListPeerCollabEventsOptions,
+  type PeerCollabRouteAgg,
   type PeerCollabSummaryTotals,
   type RecordPeerCollabEventInput,
   type SummarizePeerCollabOptions,
@@ -105,9 +109,9 @@ export class LarkBridgeStore {
     this.runtimeRepo = new RuntimeRepo(this.db)
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
-    this.observabilityRepo = new ObservabilityRepo(this.db, this.configRepo)
-    this.peerCollabRepo = new PeerCollabRepo(this.db)
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
+    this.observabilityRepo = new ObservabilityRepo(this.db, this.configRepo, this.targetResolver)
+    this.peerCollabRepo = new PeerCollabRepo(this.db)
     this.projector = new CockpitProjector(
       this.configRepo,
       this.runtimeRepo,
@@ -781,6 +785,10 @@ export class LarkBridgeStore {
   summarizePeerCollab(options: SummarizePeerCollabOptions = {}): {
     readonly totals: PeerCollabSummaryTotals
     readonly enabledGroupCount: number
+    readonly routes: readonly (PeerCollabRouteAgg & {
+      readonly fromBotName?: string
+      readonly toBotName?: string
+    })[]
     readonly recent: readonly (PeerCollabEventRecord & {
       readonly fromBotName?: string
       readonly toBotName?: string
@@ -808,13 +816,50 @@ export class LarkBridgeStore {
     }
     const enabledGroupCount = enabledChatIds.size
 
+    const resolveTargetBotName = (
+      fromBotId: string,
+      toBotId?: string,
+      toOpenId?: string,
+    ): string | undefined => {
+      if (toBotId) {
+        const byId = botNameById.get(toBotId)
+        if (byId) return byId
+      }
+      if (toOpenId) {
+        const byPeer = peerNameByOpenId.get(toOpenId)
+        if (byPeer) return byPeer
+        const profileName =
+          this.getSenderProfile(fromBotId, toOpenId)?.name ??
+          this.targetResolver.resolveSenderName(fromBotId, toOpenId)
+        if (profileName && isReadableChatName(profileName, toOpenId)) {
+          return profileName.trim()
+        }
+      }
+      return undefined
+    }
+
+    const resolveEventChatName = (botId: string, chatId: string): string | undefined => {
+      if (!chatId || isInternalChatId(chatId)) return undefined
+      const direct = this.resolveChatName(botId, chatId)
+      if (isReadableChatName(direct, chatId)) return direct!.trim()
+      const resolved = this.targetResolver.resolveChatTarget(botId, chatId)
+      return formatChatDisplayName(resolved)
+    }
+
+    const routes = summary.routes.map((r) => {
+      const fromBotName = botNameById.get(r.fromBotId)
+      const toBotName = resolveTargetBotName(r.fromBotId, r.toBotId, r.toOpenId)
+      return {
+        ...r,
+        ...(fromBotName ? { fromBotName } : {}),
+        ...(toBotName ? { toBotName } : {}),
+      }
+    })
+
     const recent = summary.recent.map((ev) => {
       const fromBotName = botNameById.get(ev.fromBotId)
-      const toBotName =
-        (ev.toBotId ? botNameById.get(ev.toBotId) : undefined) ??
-        (ev.toOpenId ? peerNameByOpenId.get(ev.toOpenId) : undefined) ??
-        (ev.toOpenId ? this.getSenderProfile(ev.fromBotId, ev.toOpenId)?.name : undefined)
-      const chatName = this.resolveChatName(ev.fromBotId, ev.chatId)
+      const toBotName = resolveTargetBotName(ev.fromBotId, ev.toBotId, ev.toOpenId)
+      const chatName = resolveEventChatName(ev.fromBotId, ev.chatId)
       return {
         ...ev,
         ...(fromBotName ? { fromBotName } : {}),
@@ -826,6 +871,7 @@ export class LarkBridgeStore {
     return {
       totals: summary.totals,
       enabledGroupCount,
+      routes,
       recent,
     }
   }

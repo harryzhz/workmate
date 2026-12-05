@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
 import { FilterTabs } from '../components/fields.js'
@@ -10,25 +10,28 @@ import type {
   PeerCollabEventStatus,
   PeerCollabEventView,
   PeerCollabObservabilityPayload,
+  PeerCollabRouteSummary,
 } from '../types.js'
 import { SegmentedBar, type SegmentedBarItem } from './ObservabilityCharts.js'
 import { formatCompactNumber, formatLatencyMs } from './observability-model.js'
 
 export type PeerCollabFilterTab = 'all' | 'handoff' | 'ask' | 'guard'
+type PeerCollabViewMode = 'overview' | 'events'
 
 const DEFAULT_VISIBLE_ROWS = 8
+const RAW_ENTITY_ID_RE = /^(?:oc|ou|on|om|cli)_[a-zA-Z0-9_-]+$/
 
 export const PEER_COLLAB_KIND_LABELS: Readonly<Record<PeerCollabEventKind, string>> = {
   handoff: '交棒',
-  ask: '静默问询',
-  backoff: '协同退让',
-  cancel: '全员取消',
-  blocked: '上限拦截',
+  ask: '问询',
+  backoff: '退让',
+  cancel: '取消',
+  blocked: '拦截',
 }
 
 export const PEER_COLLAB_MODE_LABELS: Readonly<Record<PeerCollabEventMode, string>> = {
-  local: '同机直通',
-  feishu: '飞书跨机',
+  local: '同机',
+  feishu: '跨机',
 }
 
 export const PEER_COLLAB_STATUS_META: Readonly<
@@ -87,32 +90,105 @@ export function isHighPeerAskTimeoutRate(
 export function formatPeerCollabSubhead(payload: PeerCollabObservabilityPayload): string {
   const { totals, enabledGroupCount } = payload
   if (totals.total === 0) {
-    return `${enabledGroupCount} GROUPS ENABLED · 0 EVENTS`
+    return `已启用 ${enabledGroupCount} 群`
   }
   const localPct = Math.round((totals.local / totals.total) * 100)
-  const parts = [`${formatCompactNumber(totals.total)} EVENTS`, `LOCAL ${localPct}%`]
+  const parts = [`${formatCompactNumber(totals.total)} 次`, `同机 ${localPct}%`]
   if (totals.avgAskDurationMs !== null) {
-    parts.push(`ASK AVG ${formatLatencyMs(totals.avgAskDurationMs)}`)
-  }
-  if ((totals.timeout ?? 0) > 0) {
-    const rate = computePeerAskTimeoutRate(totals)
-    parts.push(
-      rate !== null && totals.ask >= 2
-        ? `${totals.timeout} TIMEOUT (${Math.round(rate * 100)}%)`
-        : `${totals.timeout} TIMEOUT`,
-    )
+    parts.push(`问询均耗 ${formatLatencyMs(totals.avgAskDurationMs)}`)
   }
   if (totals.error > 0) {
-    parts.push(`${totals.error} ERR`)
+    parts.push(`异常 ${totals.error}`)
   }
   return parts.join(' · ')
 }
 
-export function formatPeerCollabRouteLabel(ev: PeerCollabEventView): string {
-  const from = ev.fromBotName?.trim() || ev.fromBotId
-  const to = ev.toBotName?.trim() || ev.toBotId || ev.toOpenId
+function sanitizePeerLabel(raw: string | undefined): string {
+  const clean = raw?.trim() ?? ''
+  if (!clean) return ''
+  if (RAW_ENTITY_ID_RE.test(clean)) return '外部伙伴'
+  return clean
+}
+
+export function formatPeerCollabRouteLabel(ev: {
+  readonly fromBotId: string
+  readonly fromBotName?: string
+  readonly toBotId?: string
+  readonly toBotName?: string
+  readonly toOpenId?: string
+}): string {
+  const from = sanitizePeerLabel(ev.fromBotName) || sanitizePeerLabel(ev.fromBotId) || '伙伴'
+  const to =
+    sanitizePeerLabel(ev.toBotName) ||
+    sanitizePeerLabel(ev.toBotId) ||
+    (ev.toOpenId ? '外部伙伴' : '')
   if (!to || to === from) return from
   return `${from} → ${to}`
+}
+
+function aggregateRoutesFromRecent(events: readonly PeerCollabEventView[]): PeerCollabRouteSummary[] {
+  const map = new Map<
+    string,
+    {
+      fromBotId: string
+      fromBotName?: string
+      toBotId?: string
+      toBotName?: string
+      toOpenId?: string
+      total: number
+      handoff: number
+      ask: number
+      timeout: number
+      error: number
+      durSum: number
+      durCnt: number
+    }
+  >()
+  for (const ev of events) {
+    const key = `${ev.fromBotId}->${ev.toBotId ?? ''}:${ev.toOpenId ?? ''}`
+    const cur = map.get(key) ?? {
+      fromBotId: ev.fromBotId,
+      ...(ev.fromBotName ? { fromBotName: ev.fromBotName } : {}),
+      ...(ev.toBotId ? { toBotId: ev.toBotId } : {}),
+      ...(ev.toBotName ? { toBotName: ev.toBotName } : {}),
+      ...(ev.toOpenId ? { toOpenId: ev.toOpenId } : {}),
+      total: 0,
+      handoff: 0,
+      ask: 0,
+      timeout: 0,
+      error: 0,
+      durSum: 0,
+      durCnt: 0,
+    }
+    cur.total += 1
+    if (ev.kind === 'handoff') cur.handoff += 1
+    if (ev.kind === 'ask') {
+      cur.ask += 1
+      if (ev.durationMs !== undefined) {
+        cur.durSum += ev.durationMs
+        cur.durCnt += 1
+      }
+    }
+    if (ev.status === 'timeout') cur.timeout += 1
+    if (ev.status === 'error') cur.error += 1
+    map.set(key, cur)
+  }
+  return [...map.values()]
+    .sort((a, b) => b.total - a.total)
+    .slice(0, 6)
+    .map((r) => ({
+      fromBotId: r.fromBotId,
+      ...(r.fromBotName ? { fromBotName: r.fromBotName } : {}),
+      ...(r.toBotId ? { toBotId: r.toBotId } : {}),
+      ...(r.toBotName ? { toBotName: r.toBotName } : {}),
+      ...(r.toOpenId ? { toOpenId: r.toOpenId } : {}),
+      total: r.total,
+      handoff: r.handoff,
+      ask: r.ask,
+      timeout: r.timeout,
+      error: r.error,
+      avgAskDurationMs: r.durCnt > 0 ? Math.round(r.durSum / r.durCnt) : null,
+    }))
 }
 
 export function PeerCollabPanel({
@@ -127,8 +203,10 @@ export function PeerCollabPanel({
   readonly refreshKey?: number
 }) {
   const [data, setData] = useState<PeerCollabObservabilityPayload | null>(null)
+  const [viewMode, setViewMode] = useState<PeerCollabViewMode>('overview')
   const [tab, setTab] = useState<PeerCollabFilterTab>('all')
   const [showAll, setShowAll] = useState(false)
+  const [expandedEventId, setExpandedEventId] = useState('')
 
   useEffect(() => {
     let active = true
@@ -158,21 +236,21 @@ export function PeerCollabPanel({
     const items: SegmentedBarItem[] = [
       {
         id: 'handoff',
-        label: '交棒接力',
+        label: '交棒',
         valueText: formatCompactNumber(t.handoff),
         sharePct: pct(t.handoff),
         kind: 'primary',
       },
       {
         id: 'ask',
-        label: '同机问询',
+        label: '问询',
         valueText: formatCompactNumber(t.ask),
         sharePct: pct(t.ask),
         kind: 'cache',
       },
       {
         id: 'backoff',
-        label: '协同退让',
+        label: '退让',
         valueText: formatCompactNumber(t.backoff),
         sharePct: pct(t.backoff),
         kind: 'muted',
@@ -181,13 +259,19 @@ export function PeerCollabPanel({
     if (guardCount > 0) {
       items.push({
         id: 'guard',
-        label: '取消 / 上限拦截',
+        label: '拦截',
         valueText: formatCompactNumber(guardCount),
         sharePct: pct(guardCount),
         kind: 'error',
       })
     }
     return items
+  }, [data])
+
+  const routes = useMemo(() => {
+    if (!data || data.totals.total === 0) return []
+    if (data.routes && data.routes.length > 0) return data.routes.slice(0, 6)
+    return aggregateRoutesFromRecent(data.recent)
   }, [data])
 
   const filtered = useMemo(
@@ -200,9 +284,12 @@ export function PeerCollabPanel({
     return null
   }
 
-  const guardCount = data.totals.backoff + data.totals.cancel + data.totals.blocked
-  const askTimeoutRate = computePeerAskTimeoutRate(data.totals)
-  const highAskTimeout = isHighPeerAskTimeoutRate(data.totals)
+  const t = data.totals
+  const guardCount = t.backoff + t.cancel + t.blocked
+  const askTimeoutRate = computePeerAskTimeoutRate(t)
+  const highAskTimeout = isHighPeerAskTimeoutRate(t)
+  const localPct = t.total > 0 ? Math.round((t.local / t.total) * 100) : 0
+  const maxRouteTotal = Math.max(1, ...routes.map((r) => r.total))
 
   return (
     <section className="fb-card fb-obs-panel" data-panel="peer-collab">
@@ -212,45 +299,171 @@ export function PeerCollabPanel({
           <span className="fb-obs-panel-sub fb-mono">{formatPeerCollabSubhead(data)}</span>
           {highAskTimeout && askTimeoutRate !== null && (
             <span
-              title={`同机问询超时 ${data.totals.timeout ?? 0}/${data.totals.ask}（${Math.round(askTimeoutRate * 100)}%），多步复核或长耗时任务请改用异步交棒`}
+              title={`同机问询超时 ${t.timeout ?? 0}/${t.ask}（${Math.round(askTimeoutRate * 100)}%），长耗时协作建议改用异步交棒`}
             >
-              <Tag tone="warning">问询超时偏高</Tag>
+              <Tag tone="warning">问询超时 {Math.round(askTimeoutRate * 100)}%</Tag>
             </span>
           )}
         </div>
-        {data.totals.total > 0 && (
+        {t.total > 0 && (
           <FilterTabs
-            label="多智能体协作事件筛选"
-            value={tab}
+            label="多智能体协作视角切换"
+            value={viewMode}
             options={[
-              { value: 'all' as const, label: '全部', count: data.totals.total },
-              { value: 'handoff' as const, label: '交棒', count: data.totals.handoff },
-              { value: 'ask' as const, label: '问询', count: data.totals.ask },
-              ...(guardCount > 0
-                ? [{ value: 'guard' as const, label: '退让与拦截', count: guardCount }]
-                : []),
+              { value: 'overview' as const, label: '概览' },
+              { value: 'events' as const, label: '记录', count: t.total },
             ]}
-            onChange={(next) => {
-              setTab(next)
-              setShowAll(false)
-            }}
+            onChange={setViewMode}
           />
         )}
       </div>
 
-      {data.totals.total === 0 ? (
-        <div className="fb-obs-empty-inline">
-          已在 {data.enabledGroupCount} 个群开启多智能体协作，当前周期暂无交棒或协同记录
-        </div>
-      ) : (
+      {t.total === 0 ? (
+        <div className="fb-obs-empty-inline">当前周期暂无协作记录</div>
+      ) : viewMode === 'overview' ? (
         <>
           <div className="fb-obs-listener-segbar">
             <SegmentedBar items={segments} layout="row" />
           </div>
+
           <div className="fb-obs-divider" />
 
+          <div className="fb-obs-db-split">
+            <div className="fb-obs-db-col">
+              <div className="fb-obs-proactive-col-head">
+                <span className="fb-obs-subhead">协作路径</span>
+                <span className="fb-obs-db-scale fb-mono">TOP {routes.length}</span>
+              </div>
+              {routes.length === 0 ? (
+                <div className="fb-obs-empty-inline">暂无路径数据</div>
+              ) : (
+                <div className="fb-obs-bars-list fb-num">
+                  {routes.map((r) => {
+                    const label = formatPeerCollabRouteLabel(r)
+                    const widthPct = Math.max(4, (r.total / maxRouteTotal) * 100)
+                    const breakdown = [
+                      r.handoff > 0 ? `交棒 ${r.handoff}` : '',
+                      r.ask > 0 ? `问询 ${r.ask}` : '',
+                      r.timeout > 0 ? `超时 ${r.timeout}` : '',
+                      r.error > 0 ? `异常 ${r.error}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                    const hasIssue = r.timeout > 0 || r.error > 0
+                    return (
+                      <div
+                        key={`${r.fromBotId}:${r.toBotId ?? ''}:${r.toOpenId ?? ''}`}
+                        className="fb-obs-hrow"
+                        title={
+                          breakdown
+                            ? `${label}（${breakdown}${r.avgAskDurationMs ? ` · 问询均耗 ${formatLatencyMs(r.avgAskDurationMs)}` : ''}）`
+                            : label
+                        }
+                      >
+                        <div className="fb-obs-hrow-top">
+                          <span className="fb-obs-cell-main">{label}</span>
+                          <span className="fb-mono fb-obs-muted">
+                            {hasIssue && (
+                              <span className="fb-obs-pill fb-mono" data-tone="warn">
+                                {r.timeout > 0 ? `超时 ${r.timeout}` : `异常 ${r.error}`}
+                              </span>
+                            )}{' '}
+                            <strong className="fb-obs-strong-val">
+                              {formatCompactNumber(r.total)}
+                            </strong>
+                          </span>
+                        </div>
+                        <div className="fb-obs-mini-track">
+                          <div
+                            className="fb-obs-mini-fill"
+                            data-kind={hasIssue ? 'warn' : undefined}
+                            style={{ width: `${widthPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="fb-obs-db-col" data-bordered="">
+              <div className="fb-obs-proactive-col-head">
+                <span className="fb-obs-subhead">通道与健康度</span>
+                <span className="fb-obs-db-scale fb-mono">{data.enabledGroupCount} 协作群</span>
+              </div>
+
+              <div className="fb-obs-hrow fb-num">
+                <div className="fb-obs-hrow-top">
+                  <span>同机直通</span>
+                  <span className="fb-mono fb-obs-muted">
+                    {localPct}%{t.feishu > 0 ? ` · 跨机 ${100 - localPct}%` : ''}
+                  </span>
+                </div>
+                <div className="fb-obs-mini-track">
+                  <div className="fb-obs-mini-fill" style={{ width: `${Math.max(2, localPct)}%` }} />
+                </div>
+              </div>
+
+              <div className="fb-obs-divider" />
+
+              <div className="fb-obs-kv-row fb-num">
+                <span className="fb-obs-muted">交棒接力</span>
+                <span className="fb-mono">{formatCompactNumber(t.handoff)} 次</span>
+              </div>
+              <div className="fb-obs-kv-row fb-num">
+                <span className="fb-obs-muted">同机问询</span>
+                <span className="fb-mono">
+                  {formatCompactNumber(t.ask)} 次
+                  {t.avgAskDurationMs !== null ? ` · 均 ${formatLatencyMs(t.avgAskDurationMs)}` : ''}
+                  {(t.timeout ?? 0) > 0 ? ` · 超时 ${t.timeout}` : ''}
+                </span>
+              </div>
+              <div className="fb-obs-kv-row fb-num">
+                <span className="fb-obs-muted">执行状态</span>
+                <span className="fb-mono">
+                  完成 {formatCompactNumber(t.ok)}
+                  {t.silenced > 0 ? ` · 静默 ${t.silenced}` : ''}
+                  {t.error > 0 ? ` · 异常 ${t.error}` : ''}
+                </span>
+              </div>
+              {guardCount > 0 && (
+                <div className="fb-obs-kv-row fb-num">
+                  <span className="fb-obs-muted">防循环防护</span>
+                  <span className="fb-mono">
+                    {t.backoff > 0 ? `退让 ${t.backoff}` : ''}
+                    {t.backoff > 0 && t.cancel + t.blocked > 0 ? ' · ' : ''}
+                    {t.cancel + t.blocked > 0 ? `取消/拦截 ${t.cancel + t.blocked}` : ''}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="fb-obs-peer-toolbar">
+            <FilterTabs
+              label="协作记录分类筛选"
+              value={tab}
+              options={[
+                { value: 'all' as const, label: '全部', count: t.total },
+                { value: 'handoff' as const, label: '交棒', count: t.handoff },
+                { value: 'ask' as const, label: '问询', count: t.ask },
+                ...(guardCount > 0
+                  ? [{ value: 'guard' as const, label: '防护', count: guardCount }]
+                  : []),
+              ]}
+              onChange={(next) => {
+                setTab(next)
+                setShowAll(false)
+                setExpandedEventId('')
+              }}
+            />
+          </div>
+
           {visibleRows.length === 0 ? (
-            <div className="fb-obs-empty-inline">当前分类暂无协作记录</div>
+            <div className="fb-obs-empty-inline">暂无对应协作记录</div>
           ) : (
             <>
               <div className="fb-obs-table-wrap">
@@ -258,9 +471,8 @@ export function PeerCollabPanel({
                   <thead>
                     <tr>
                       <th>时间</th>
-                      <th>类型 / 通道</th>
+                      <th>动作</th>
                       <th>协作路径</th>
-                      <th>摘要</th>
                       <th className="fb-obs-tr">轮次 / 耗时</th>
                       <th className="fb-obs-tr">状态</th>
                     </tr>
@@ -275,48 +487,59 @@ export function PeerCollabPanel({
                           : ev.hopCount !== undefined && ev.maxHops !== undefined
                             ? `${ev.hopCount}/${ev.maxHops}`
                             : '—'
+                      const expanded = expandedEventId === ev.id
+                      const hasDetail = Boolean(ev.summary || (ev.artifacts && ev.artifacts.length > 0))
                       return (
-                        <tr key={ev.id}>
-                          <td className="fb-mono fb-obs-muted">{formatTime(ev.createdAtMs)}</td>
-                          <td>
-                            <div className="fb-obs-cell-stack">
+                        <Fragment key={ev.id}>
+                          <tr
+                            className={hasDetail ? 'fb-obs-listener-row' : undefined}
+                            data-expanded={expanded ? '' : undefined}
+                            title={ev.summary || routeText}
+                            onClick={
+                              hasDetail
+                                ? () => setExpandedEventId((prev) => (prev === ev.id ? '' : ev.id))
+                                : undefined
+                            }
+                          >
+                            <td className="fb-mono fb-obs-muted">{formatTime(ev.createdAtMs)}</td>
+                            <td>
                               <span className="fb-obs-cell-main">
                                 {PEER_COLLAB_KIND_LABELS[ev.kind]}
                               </span>
-                              <span className="fb-obs-cell-sub">
-                                {PEER_COLLAB_MODE_LABELS[ev.mode]}
-                              </span>
-                            </div>
-                          </td>
-                          <td>
-                            <div className="fb-obs-cell-stack" data-wide="">
-                              <span className="fb-obs-cell-main" title={routeText}>
-                                {routeText}
-                              </span>
-                              {ev.chatName && (
-                                <span className="fb-obs-cell-sub" title={ev.chatName}>
-                                  {ev.chatName}
+                              <span className="fb-obs-muted"> · {PEER_COLLAB_MODE_LABELS[ev.mode]}</span>
+                            </td>
+                            <td>
+                              <div className="fb-obs-cell-stack">
+                                <span className="fb-obs-cell-main" title={routeText}>
+                                  {routeText}
                                 </span>
-                              )}
-                            </div>
-                          </td>
-                          <td>
-                            <div className="fb-obs-cell-stack" data-wide="">
-                              <span className="fb-obs-cell-main" title={ev.summary}>
-                                {ev.summary || '—'}
-                              </span>
-                              {ev.artifacts && ev.artifacts.length > 0 && (
-                                <span className="fb-obs-cell-sub fb-mono">
-                                  {ev.artifacts.length} 个产物引用
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="fb-obs-tr fb-mono">{hopOrDur}</td>
-                          <td className="fb-obs-tr">
-                            <Tag tone={statusMeta.tone}>{statusMeta.label}</Tag>
-                          </td>
-                        </tr>
+                                {ev.chatName && (
+                                  <span className="fb-obs-cell-sub" title={ev.chatName}>
+                                    {ev.chatName}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="fb-obs-tr fb-mono">{hopOrDur}</td>
+                            <td className="fb-obs-tr">
+                              <Tag tone={statusMeta.tone}>{statusMeta.label}</Tag>
+                            </td>
+                          </tr>
+                          {expanded && hasDetail && (
+                            <tr className="fb-obs-listener-detail-row">
+                              <td colSpan={5}>
+                                <div className="fb-obs-peer-peek">
+                                  <span>{ev.summary || '无摘要'}</span>
+                                  {ev.artifacts && ev.artifacts.length > 0 && (
+                                    <span className="fb-obs-muted fb-mono">
+                                      {ev.artifacts.length} 个产物
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       )
                     })}
                   </tbody>
@@ -329,7 +552,7 @@ export function PeerCollabPanel({
                   className="fb-obs-rank-more"
                   onClick={() => setShowAll((v) => !v)}
                 >
-                  {showAll ? '收起协作明细' : `查看全部 ${filtered.length} 条协作记录`}
+                  {showAll ? '收起' : `展开全部 ${filtered.length} 条记录`}
                 </button>
               )}
             </>

@@ -1045,6 +1045,7 @@ export interface CockpitPayload {
     botName: string
     chatId: string
     chatName: string
+    chatType?: 'group' | 'p2p'
     workspaceName: string
     inboundTotal: number
     repliedTotal: number
@@ -2100,12 +2101,27 @@ export interface PeerCollabObservabilityTotals {
   avgAskDurationMs: number | null
 }
 
+export interface PeerCollabRouteSummary {
+  fromBotId: string
+  fromBotName?: string
+  toBotId?: string
+  toBotName?: string
+  toOpenId?: string
+  total: number
+  handoff: number
+  ask: number
+  timeout: number
+  error: number
+  avgAskDurationMs: number | null
+}
+
 export interface PeerCollabObservabilityPayload {
   window: ObservabilityWindow
   sinceMs: number
   generatedAtMs: number
   enabledGroupCount: number
   totals: PeerCollabObservabilityTotals
+  routes?: PeerCollabRouteSummary[]
   recent: PeerCollabEventView[]
 }
 

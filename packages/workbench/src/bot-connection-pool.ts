@@ -1214,7 +1214,7 @@ export class BotConnectionPool {
       this.host.store.recordEvent({
         botId: bot.id,
         kind: 'lifecycle',
-        summary: `长连接已就绪（${bot.larkAppId}）`,
+        summary: `长连接已就绪（${bot.name}）`,
       })
     }
     await this.host.workspaces.syncBot(bot)

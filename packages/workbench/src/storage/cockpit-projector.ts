@@ -21,7 +21,12 @@ import type {
   LarkSessionBinding,
   LarkTriageSession,
 } from '../types.js'
-import type { ChatTargetResolver } from './chat-target-resolver.js'
+import {
+  formatChatDisplayName,
+  isInternalChatId,
+  isReadableChatName,
+  type ChatTargetResolver,
+} from './chat-target-resolver.js'
 import type { ConfigRepo } from './config-repo.js'
 import type { ObservabilityRepo } from './observability-repo.js'
 import type { RuntimeRepo } from './runtime-repo.js'
@@ -326,28 +331,105 @@ export class CockpitProjector {
       count,
     }))
 
+    const groupNameByChatId = new Map<string, string>()
+    for (const grp of groupsByKey.values()) {
+      if (isReadableChatName(grp.chatName, grp.chatId) && !groupNameByChatId.has(grp.chatId)) {
+        groupNameByChatId.set(grp.chatId, grp.chatName.trim())
+      }
+    }
+    for (const disc of discovered.values()) {
+      if (isReadableChatName(disc.name, disc.chatId) && !groupNameByChatId.has(disc.chatId)) {
+        groupNameByChatId.set(disc.chatId, disc.name.trim())
+      }
+    }
+
+    const resolveReadableChatDisplay = (
+      botId: string,
+      chatId: string,
+      rawChatName?: string,
+    ): { readonly chatType: 'group' | 'p2p'; readonly chatName: string } => {
+      const gKey = buildGroupKey(botId, chatId)
+      const group = groupsByKey.get(gKey)
+      const disc = discovered.get(gKey)
+      const fastGroupName =
+        (isReadableChatName(group?.chatName, chatId) ? group!.chatName.trim() : undefined) ??
+        (isReadableChatName(disc?.name, chatId) ? disc!.name.trim() : undefined) ??
+        groupNameByChatId.get(chatId) ??
+        (isReadableChatName(rawChatName, chatId) ? rawChatName!.trim() : undefined)
+      if (fastGroupName) {
+        return { chatType: 'group', chatName: fastGroupName }
+      }
+      if (this.targetResolver) {
+        const resolved = this.targetResolver.resolveChatTarget(botId, chatId)
+        return {
+          chatType: resolved.chatType,
+          chatName: formatChatDisplayName(resolved),
+        }
+      }
+      const matchingBinding = bindings.find((b) => b.botId === botId && b.chatId === chatId)
+      if (matchingBinding?.chatType === 'p2p' || matchingBinding?.trigger === 'p2p') {
+        return {
+          chatType: 'p2p',
+          chatName: matchingBinding.userName?.trim()
+            ? `私聊 · ${matchingBinding.userName.trim()}`
+            : '私聊',
+        }
+      }
+      return { chatType: 'group', chatName: '未命名群聊' }
+    }
+
     const topGroups = [...groupTraffic.values()]
+      .filter((gt) => gt.chatId && !isInternalChatId(gt.chatId))
       .sort((a, b) => b.inboundTotal - a.inboundTotal || b.lastActiveMs - a.lastActiveMs)
       .map((gt) => {
         const bot = botsById.get(gt.botId)
         const group = groupsByKey.get(gt.key)
-        const disc = discovered.get(gt.key)
         const activeSessions = bindings.filter(
           (b) => b.botId === gt.botId && b.chatId === gt.chatId,
         ).length
+        const resolved = resolveReadableChatDisplay(gt.botId, gt.chatId, gt.chatName)
+        const workspaceName = bot
+          ? resolved.chatType === 'p2p'
+            ? this.resolveBotWorkspaceName(bot)
+            : this.resolveGroupWorkspaceName(bot, group, resolved.chatName)
+          : gt.botId
         return {
           key: gt.key,
           botId: gt.botId,
           botName: bot?.name ?? gt.botId,
           chatId: gt.chatId,
-          chatName: group?.chatName || disc?.name || gt.chatName || gt.chatId,
-          workspaceName: bot ? this.resolveGroupWorkspaceName(bot, group, gt.chatName) : gt.botId,
+          chatName: resolved.chatName,
+          chatType: resolved.chatType,
+          workspaceName,
           inboundTotal: gt.inboundTotal,
           repliedTotal: gt.repliedTotal,
           activeSessions,
           lastActiveMs: gt.lastActiveMs,
         }
       })
+
+    const recentEvents = this.telemetry.listEvents(40).map((ev) => {
+      const bot = botsById.get(ev.botId)
+      const botDisplay = ev.botName?.trim() || bot?.name || ev.botId
+      let nextChatName = ev.chatName
+      if (ev.chatId) {
+        if (isInternalChatId(ev.chatId)) {
+          nextChatName = ev.chatId.startsWith('dream:') ? 'Auto-Dream' : '系统任务'
+        } else if (!isReadableChatName(ev.chatName, ev.chatId)) {
+          nextChatName = resolveReadableChatDisplay(ev.botId, ev.chatId, ev.chatName).chatName
+        }
+      }
+      let nextSummary = ev.summary
+      if (ev.kind === 'lifecycle' && /\bcli_[a-zA-Z0-9_-]+\b/.test(nextSummary)) {
+        nextSummary = nextSummary.replace(/\bcli_[a-zA-Z0-9_-]+\b/g, botDisplay)
+      }
+      if (nextChatName === ev.chatName && nextSummary === ev.summary) return ev
+      return {
+        ...ev,
+        ...(nextChatName ? { chatName: nextChatName } : {}),
+        summary: nextSummary,
+      }
+    })
 
     const configuredGroups = groupsByKey.size
     const activeListeners = [...groupsByKey.values()].filter(
@@ -388,7 +470,7 @@ export class CockpitProjector {
       engineDistribution,
       topGroups,
       bindings,
-      recentEvents: this.telemetry.listEvents(40),
+      recentEvents,
       listenerTemplates: this.config.listListenerTemplates(),
       triageDefaults: {
         defaultSystemPrompt: DEFAULT_TRIAGE_SYSTEM_PROMPT,

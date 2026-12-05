@@ -520,6 +520,7 @@ export interface LarkCockpitPayload {
     readonly botName: string
     readonly chatId: string
     readonly chatName: string
+    readonly chatType?: 'group' | 'p2p'
     readonly workspaceName: string
     readonly inboundTotal: number
     readonly repliedTotal: number

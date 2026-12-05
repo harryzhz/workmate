@@ -11,14 +11,14 @@ type ProactiveTab = 'structure' | 'recalls' | 'dreams'
 const MEMORY_TYPE_META: Readonly<
   Record<'feedback' | 'project' | 'user' | 'reference', { readonly label: string; readonly kind: SegmentedBarItem['kind'] }>
 > = {
-  feedback: { label: '纠偏规则', kind: 'cache' },
-  project: { label: '项目决策', kind: 'primary' },
-  user: { label: '用户偏好', kind: 'output' },
-  reference: { label: '外部指针', kind: 'muted' },
+  feedback: { label: '纠偏', kind: 'cache' },
+  project: { label: '决策', kind: 'primary' },
+  user: { label: '偏好', kind: 'output' },
+  reference: { label: '指针', kind: 'muted' },
 }
 
 const MEMORY_SCOPE_LABELS: Readonly<Record<'bot' | 'workspace' | 'chat', string>> = {
-  bot: '全局记忆',
+  bot: '全局',
   workspace: '工作区',
   chat: '群聊',
 }
@@ -37,7 +37,7 @@ function stripInlineMarkdown(text: string): string {
 function dreamStatusTag(status: 'running' | 'succeeded' | 'failed', outcome?: string) {
   if (status === 'failed' || outcome === 'failed') return <Tag tone="danger">失败</Tag>
   if (status === 'running') return <Tag tone="info">运行中</Tag>
-  if (outcome === 'memory_updated') return <Tag tone="success">已更新记忆</Tag>
+  if (outcome === 'memory_updated') return <Tag tone="success">已更新</Tag>
   return <Tag tone="neutral">无变更</Tag>
 }
 
@@ -56,14 +56,13 @@ export function ProactiveMemoryPanel({
   const auto = proactive.automationDetail
   const topRecalled = mem?.topRecalled ?? []
   const recentDreams = auto?.recentDreams ?? []
-  const proactiveRunsTotal = proactive.scheduleRuns + proactive.reminderRuns + proactive.dreamRuns
+  const dreamWindow = auto?.dreamInWindow
+  const dreamRuns = Math.max(proactive.dreamRuns, dreamWindow?.runs ?? 0)
+  const proactiveRunsTotal = proactive.scheduleRuns + proactive.reminderRuns + dreamRuns
 
   const typeSegments = useMemo<SegmentedBarItem[]>(() => {
     const byType = mem?.byType ?? { feedback: 0, project: 0, user: 0, reference: 0 }
-    const denom = Math.max(
-      1,
-      byType.feedback + byType.project + byType.user + byType.reference,
-    )
+    const denom = Math.max(1, byType.feedback + byType.project + byType.user + byType.reference)
     const pct = (n: number) => Math.round((n / denom) * 1000) / 10
     return (['feedback', 'project', 'user', 'reference'] as const).map((k) => ({
       id: k,
@@ -85,7 +84,6 @@ export function ProactiveMemoryPanel({
     }))
   }, [mem?.byScope])
 
-  const dreamWindow = auto?.dreamInWindow
   const dreamMutationsTotal =
     (dreamWindow?.createdMemories ?? 0) +
     (dreamWindow?.updatedMemories ?? 0) +
@@ -96,24 +94,46 @@ export function ProactiveMemoryPanel({
   const scheduleStatusText = auto
     ? auto.pausedSchedules > 0
       ? `启用 ${auto.activeSchedules} · 暂停 ${auto.pausedSchedules}`
-      : `启用 ${auto.activeSchedules} 项`
-    : `已配置 ${proactive.configuredSchedules} 项`
+      : `启用 ${auto.activeSchedules}`
+    : `配置 ${proactive.configuredSchedules}`
 
-  const reminderStatusParts = [
-    `待触发 ${proactive.activeReminders}`,
+  const reminderStatusText = [
+    `待触 ${proactive.activeReminders}`,
     (auto?.delegationReminders ?? 0) > 0 ? `委派 ${auto!.delegationReminders}` : '',
     proactive.pendingConfirmReminders > 0 ? `待确认 ${proactive.pendingConfirmReminders}` : '',
-  ].filter(Boolean)
+  ]
+    .filter(Boolean)
+    .join(' · ')
 
-  const dreamStatusParts = dreamWindow && dreamWindow.runs > 0
+  const dreamStatusText =
+    dreamWindow && dreamWindow.runs > 0
+      ? [
+          `处理 ${dreamWindow.processedSessions} 会话`,
+          dreamWindow.memoryUpdated > 0 ? `更新 ${dreamWindow.memoryUpdated}` : '',
+          dreamWindow.failed > 0 ? `失败 ${dreamWindow.failed}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : latestDream
+        ? `最近 ${latestDream.dateKey.slice(5)}`
+        : '待触发'
+
+  const memoryDeltaParts = mem
     ? [
-        `处理 ${dreamWindow.processedSessions} 会话`,
-        dreamWindow.memoryUpdated > 0 ? `更新 ${dreamWindow.memoryUpdated} 次` : '',
-        dreamWindow.failed > 0 ? `失败 ${dreamWindow.failed}` : '',
+        mem.createdInWindow > 0 ? `+${mem.createdInWindow} 建` : '',
+        mem.updatedInWindow > 0 ? `${mem.updatedInWindow} 改` : '',
+        mem.recalledInWindowCount > 0 ? `${mem.recalledInWindowCount} 召回` : '',
+        mem.supersededCount > 0 ? `演进 ${mem.supersededCount}` : '',
+        mem.archivedCount > 0 ? `归档 ${mem.archivedCount}` : '',
       ].filter(Boolean)
-    : recentDreams.length > 0
-      ? [`最近 ${recentDreams[0]!.dateKey}`]
-      : ['本周期未触发']
+    : []
+
+  const dreamFootSub =
+    dreamMutationsTotal > 0 && dreamWindow
+      ? `+${dreamWindow.createdMemories} 建 · ${dreamWindow.updatedMemories} 改`
+      : latestDream
+        ? `最近 ${latestDream.dateKey.slice(5)}`
+        : '周期无变更'
 
   return (
     <section className="fb-card fb-obs-panel" data-panel="proactive-memory">
@@ -126,7 +146,7 @@ export function ProactiveMemoryPanel({
           label="记忆与主动能力视角切换"
           value={tab}
           options={[
-            { value: 'structure' as const, label: '结构与执行' },
+            { value: 'structure' as const, label: '概览' },
             { value: 'recalls' as const, label: '高频召回', count: topRecalled.length },
             { value: 'dreams' as const, label: '整理记录', count: recentDreams.length },
           ]}
@@ -136,52 +156,61 @@ export function ProactiveMemoryPanel({
 
       {tab === 'structure' && (
         <>
-          <div className="fb-obs-hud fb-num">
-            <span>
-              有效记忆 <strong className="fb-mono">{formatCompactNumber(proactive.activeMemories)}</strong>
-              {proactive.pinnedMemories > 0 ? `（置顶 ${proactive.pinnedMemories}）` : ''}
-            </span>
-            <span>
-              累计召回 <strong className="fb-mono">{formatCompactNumber(proactive.totalMemoryRecalls)}</strong> 次
-              {mem ? `（覆盖 ${mem.recallCoveragePct}%）` : ''}
-            </span>
-            {mem && (mem.createdInWindow > 0 || mem.updatedInWindow > 0) && (
-              <span>
-                本周期新增 <strong className="fb-mono">+{mem.createdInWindow}</strong> · 更新{' '}
-                <strong className="fb-mono">{mem.updatedInWindow}</strong>
-              </span>
-            )}
-            <span>
-              定时任务 <strong className="fb-mono">{proactive.configuredSchedules}</strong>（周期{' '}
-              <strong className="fb-mono">{proactive.scheduleRuns}</strong> 次）
-            </span>
-            <span>
-              提醒 <strong className="fb-mono">{proactive.activeReminders}</strong>（周期{' '}
-              <strong className="fb-mono">{proactive.reminderRuns}</strong> 次）
-            </span>
+          <div className="fb-obs-stat-strip fb-num">
+            <div className="fb-obs-stat-cell">
+              <span className="fb-obs-stat-lbl">有效记忆</span>
+              <div className="fb-obs-stat-val-row">
+                <strong className="fb-mono">{formatCompactNumber(proactive.activeMemories)}</strong>
+                {proactive.pinnedMemories > 0 && (
+                  <span className="fb-obs-muted fb-mono">置顶 {proactive.pinnedMemories}</span>
+                )}
+              </div>
+            </div>
+            <div className="fb-obs-stat-cell">
+              <span className="fb-obs-stat-lbl">召回覆盖</span>
+              <div className="fb-obs-stat-val-row">
+                <strong className="fb-mono">{mem?.recallCoveragePct ?? 0}%</strong>
+                <span className="fb-obs-muted fb-mono">
+                  累计 {formatCompactNumber(proactive.totalMemoryRecalls)} 次
+                </span>
+              </div>
+            </div>
+            <div className="fb-obs-stat-cell">
+              <span className="fb-obs-stat-lbl">主动执行</span>
+              <div className="fb-obs-stat-val-row">
+                <strong className="fb-mono">{formatCompactNumber(proactiveRunsTotal)}</strong>
+                <span className="fb-obs-muted fb-mono">
+                  定时 {proactive.scheduleRuns} · 提醒 {proactive.reminderRuns}
+                </span>
+              </div>
+            </div>
+            <div className="fb-obs-stat-cell">
+              <span className="fb-obs-stat-lbl">Auto-Dream</span>
+              <div className="fb-obs-stat-val-row">
+                <strong className="fb-mono">{formatCompactNumber(dreamRuns)}</strong>
+                <span className="fb-obs-muted fb-mono">{dreamFootSub}</span>
+              </div>
+            </div>
           </div>
 
           <div className="fb-obs-db-split">
             <div className="fb-obs-db-col">
               <div className="fb-obs-proactive-col-head">
-                <span className="fb-obs-subhead">长期记忆分类结构</span>
-                <span className="fb-obs-db-scale fb-mono">
-                  {formatCompactNumber(proactive.activeMemories)} 条有效
-                </span>
+                <span className="fb-obs-subhead">长期记忆</span>
+                <span className="fb-obs-db-scale fb-mono">分类 · 层级</span>
               </div>
 
               <SegmentedBar items={typeSegments} layout="grid" />
 
               <div className="fb-obs-divider" />
 
-              <div className="fb-obs-subhead">作用域层级分布</div>
               <div className="fb-obs-bars-list fb-num">
                 {scopeRows.map((row) => (
                   <div key={row.key} className="fb-obs-hrow">
                     <div className="fb-obs-hrow-top">
                       <span>{row.label}</span>
                       <span className="fb-mono fb-obs-muted">
-                        {row.count} 条 · {row.pct.toFixed(1)}%
+                        {row.count} · {row.pct.toFixed(0)}%
                       </span>
                     </div>
                     <div className="fb-obs-mini-track">
@@ -194,40 +223,26 @@ export function ProactiveMemoryPanel({
                 ))}
               </div>
 
-              {mem && (
-                <>
-                  <div className="fb-obs-divider" />
-                  <div className="fb-obs-kv-row fb-num">
-                    <span className="fb-obs-muted">本周期记忆活跃</span>
-                    <span className="fb-mono">
-                      新建 +{mem.createdInWindow} · 更新 {mem.updatedInWindow} · 召回 {mem.recalledInWindowCount} 条
-                    </span>
-                  </div>
-                  <div className="fb-obs-kv-row fb-num">
-                    <span className="fb-obs-muted">历史演进留存</span>
-                    <span className="fb-mono">
-                      演进替代 {mem.supersededCount} · 已归档 {mem.archivedCount}
-                    </span>
-                  </div>
-                </>
+              {memoryDeltaParts.length > 0 && (
+                <div className="fb-obs-proactive-foot fb-mono fb-obs-muted">
+                  {memoryDeltaParts.join(' · ')}
+                </div>
               )}
             </div>
 
             <div className="fb-obs-db-col" data-bordered="">
               <div className="fb-obs-proactive-col-head">
-                <span className="fb-obs-subhead">主动能力执行明细</span>
-                <span className="fb-obs-db-scale fb-mono">
-                  周期 {formatCompactNumber(proactiveRunsTotal)} 次
-                </span>
+                <span className="fb-obs-subhead">主动执行</span>
+                <span className="fb-obs-db-scale fb-mono">引擎 · 消耗</span>
               </div>
 
               <div className="fb-obs-table-wrap">
                 <table className="fb-obs-table fb-num">
                   <thead>
                     <tr>
-                      <th>能力引擎</th>
-                      <th>当前规模 / 状态</th>
-                      <th className="fb-obs-tr">周期执行</th>
+                      <th>引擎</th>
+                      <th>状态</th>
+                      <th className="fb-obs-tr">执行</th>
                       <th className="fb-obs-tr">Token</th>
                     </tr>
                   </thead>
@@ -237,7 +252,7 @@ export function ProactiveMemoryPanel({
                         <span className="fb-obs-cell-main">定时任务</span>
                       </td>
                       <td className="fb-obs-muted">{scheduleStatusText}</td>
-                      <td className="fb-obs-tr fb-mono">{proactive.scheduleRuns} 次</td>
+                      <td className="fb-obs-tr fb-mono">{proactive.scheduleRuns}</td>
                       <td className="fb-obs-tr fb-mono">
                         {auto && auto.scheduleTokens > 0 ? formatTokens(auto.scheduleTokens) : '—'}
                       </td>
@@ -246,25 +261,18 @@ export function ProactiveMemoryPanel({
                       <td>
                         <span className="fb-obs-cell-main">主动提醒</span>
                       </td>
-                      <td className="fb-obs-muted">{reminderStatusParts.join(' · ')}</td>
-                      <td className="fb-obs-tr fb-mono">
-                        {proactive.reminderRuns} 次
-                        {auto && auto.archivedRemindersInWindow > 0 ? (
-                          <span className="fb-obs-muted"> · 归档 {auto.archivedRemindersInWindow}</span>
-                        ) : null}
-                      </td>
+                      <td className="fb-obs-muted">{reminderStatusText}</td>
+                      <td className="fb-obs-tr fb-mono">{proactive.reminderRuns}</td>
                       <td className="fb-obs-tr fb-mono">
                         {auto && auto.reminderTokens > 0 ? formatTokens(auto.reminderTokens) : '—'}
                       </td>
                     </tr>
                     <tr>
                       <td>
-                        <span className="fb-obs-cell-main">Auto-Dream 整理</span>
+                        <span className="fb-obs-cell-main">Auto-Dream</span>
                       </td>
-                      <td className="fb-obs-muted">{dreamStatusParts.join(' · ')}</td>
-                      <td className="fb-obs-tr fb-mono">
-                        {Math.max(proactive.dreamRuns, dreamWindow?.runs ?? 0)} 次
-                      </td>
+                      <td className="fb-obs-muted">{dreamStatusText}</td>
+                      <td className="fb-obs-tr fb-mono">{dreamRuns}</td>
                       <td className="fb-obs-tr fb-mono">
                         {auto && auto.dreamTokens > 0 ? formatTokens(auto.dreamTokens) : '—'}
                       </td>
@@ -273,37 +281,16 @@ export function ProactiveMemoryPanel({
                 </table>
               </div>
 
-              <div className="fb-obs-divider" />
-
-              <div className="fb-obs-kv-row fb-num">
-                <span className="fb-obs-muted">本周期 Dream 记忆产出</span>
-                <span className="fb-mono">
-                  {dreamMutationsTotal > 0 && dreamWindow
-                    ? `新增 +${dreamWindow.createdMemories} · 更新 ${dreamWindow.updatedMemories} · 演进 ${dreamWindow.supersededMemories} · 核验 ${dreamWindow.verifiedMemories}`
-                    : '本周期无记忆变更'}
-                </span>
-              </div>
-
               {latestDream && (
-                <div className="fb-obs-proactive-latest">
-                  <div className="fb-obs-proactive-latest-main">
-                    <div className="fb-obs-reflection-head">
-                      <span className="fb-obs-reflection-title">最近一次 Dream 整理</span>
-                      <span className="fb-obs-muted fb-mono">
-                        {latestDream.dateKey}
-                        {showBotName ? ` · ${latestDream.botName}` : ''}
-                        {latestDream.durationMs ? ` · ${formatLatencyMs(latestDream.durationMs)}` : ''}
-                      </span>
-                      {dreamStatusTag(latestDream.status, latestDream.outcome)}
-                    </div>
-                    {latestDream.summary && (
-                      <div
-                        className="fb-obs-cell-sub"
-                        title={stripInlineMarkdown(latestDream.summary)}
-                      >
-                        {stripInlineMarkdown(latestDream.summary)}
-                      </div>
-                    )}
+                <div className="fb-obs-proactive-foot">
+                  <div className="fb-obs-reflection-head">
+                    <span className="fb-obs-muted">最近整理</span>
+                    <span className="fb-mono fb-obs-muted">
+                      {latestDream.dateKey.slice(5)}
+                      {showBotName ? ` · ${latestDream.botName}` : ''}
+                      {latestDream.durationMs ? ` · ${formatLatencyMs(latestDream.durationMs)}` : ''}
+                    </span>
+                    {dreamStatusTag(latestDream.status, latestDream.outcome)}
                   </div>
                   {onOpenSession && (
                     <button
@@ -311,7 +298,7 @@ export function ProactiveMemoryPanel({
                       className="fb-inline-jump"
                       onClick={() => onOpenSession(latestDream.sessionId)}
                     >
-                      <span>查看会话</span>
+                      <span>会话</span>
                       <IconChevronRightOutlineRegular size={12} />
                     </button>
                   )}
@@ -324,17 +311,17 @@ export function ProactiveMemoryPanel({
 
       {tab === 'recalls' && (
         topRecalled.length === 0 ? (
-          <div className="fb-obs-empty-inline">暂无已被召回的有效记忆记录</div>
+          <div className="fb-obs-empty-inline">暂无已召回的有效记忆</div>
         ) : (
           <div className="fb-obs-table-wrap">
             <table className="fb-obs-table fb-num">
               <thead>
                 <tr>
-                  <th>记忆标题</th>
-                  <th>分类 / 层级</th>
-                  {showBotName && <th>数字伙伴</th>}
-                  <th className="fb-obs-tr">累计召回</th>
-                  <th className="fb-obs-tr">最近召回</th>
+                  <th>记忆</th>
+                  <th>分类 · 层级</th>
+                  {showBotName && <th>伙伴</th>}
+                  <th className="fb-obs-tr">召回</th>
+                  <th className="fb-obs-tr">最近</th>
                 </tr>
               </thead>
               <tbody>
@@ -368,19 +355,19 @@ export function ProactiveMemoryPanel({
 
       {tab === 'dreams' && (
         recentDreams.length === 0 ? (
-          <div className="fb-obs-empty-inline">暂无 Auto-Dream 整理会话记录</div>
+          <div className="fb-obs-empty-inline">暂无 Auto-Dream 整理记录</div>
         ) : (
           <div className="fb-obs-table-wrap">
             <table className="fb-obs-table fb-num">
               <thead>
                 <tr>
                   <th>日期</th>
-                  {showBotName && <th>数字伙伴</th>}
+                  {showBotName && <th>伙伴</th>}
                   <th>摘要</th>
-                  <th className="fb-obs-tr">会话 / 记忆变更</th>
+                  <th className="fb-obs-tr">会话 / 变更</th>
                   <th className="fb-obs-tr">耗时</th>
                   <th className="fb-obs-tr">状态</th>
-                  {onOpenSession && <th className="fb-obs-tr">会话</th>}
+                  {onOpenSession && <th className="fb-obs-tr" />}
                 </tr>
               </thead>
               <tbody>
@@ -391,22 +378,20 @@ export function ProactiveMemoryPanel({
                     ds.supersededMemories > 0 ? `替${ds.supersededMemories}` : '',
                     ds.verifiedMemories > 0 ? `验${ds.verifiedMemories}` : '',
                   ].filter(Boolean)
+                  const cleanSummary = stripInlineMarkdown(ds.summary || '')
                   return (
                     <tr key={ds.sessionId}>
-                      <td className="fb-mono fb-obs-muted">{ds.dateKey}</td>
+                      <td className="fb-mono fb-obs-muted">{ds.dateKey.slice(5)}</td>
                       {showBotName && <td className="fb-obs-muted">{ds.botName}</td>}
                       <td>
                         <div className="fb-obs-cell-stack" data-wide="">
-                          <span
-                            className="fb-obs-cell-main"
-                            title={stripInlineMarkdown(ds.summary || ds.dateKey)}
-                          >
-                            {stripInlineMarkdown(ds.summary || '') || '例行记忆整理'}
+                          <span className="fb-obs-cell-main" title={cleanSummary || ds.dateKey}>
+                            {cleanSummary || '例行记忆整理'}
                           </span>
                         </div>
                       </td>
                       <td className="fb-obs-tr fb-mono">
-                        {ds.processedCount} 会话
+                        {ds.processedCount}
                         {changeParts.length > 0 ? ` · ${changeParts.join(' ')}` : ''}
                       </td>
                       <td className="fb-obs-tr fb-mono fb-obs-muted">

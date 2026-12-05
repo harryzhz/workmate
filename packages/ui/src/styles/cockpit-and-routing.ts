@@ -851,8 +851,8 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 .fb-obs-listener-ratio {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 184px;
+  gap: 8px;
+  min-width: 144px;
 }
 .fb-obs-listener-bar {
   display: flex;
@@ -884,11 +884,6 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 .fb-obs-listener-seg[data-kind='error'] {
   background: var(--dsw-alias-state-error-primary);
   opacity: 0.88;
-}
-.fb-obs-listener-ratio-meta {
-  font-size: 11px;
-  color: var(--dsw-alias-label-secondary);
-  white-space: nowrap;
 }
 .fb-obs-listener-end {
   display: inline-flex;
@@ -999,28 +994,24 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
 }
-.fb-obs-reflection-summary {
+.fb-obs-inline-toggle {
   border: none;
   padding: 0;
   margin: 0;
   background: transparent;
-  text-align: left;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--dsw-alias-state-business-primary);
+  cursor: pointer;
+}
+.fb-obs-inline-toggle:hover {
+  text-decoration: underline;
+}
+.fb-obs-reflection-body {
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
-}
-.fb-obs-reflection-summary[data-expanded] {
-  white-space: normal;
-  overflow: visible;
-  text-overflow: unset;
-}
-.fb-obs-reflection-summary:hover {
-  color: var(--dsw-alias-label-primary);
+  padding-top: 2px;
 }
 @media (max-width: 900px) {
   .fb-obs-listener-detail-grid {
@@ -1278,19 +1269,58 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   justify-content: space-between;
   gap: 8px;
 }
-.fb-obs-proactive-latest {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding-top: 2px;
+.fb-obs-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-bottom: 12px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
 }
-.fb-obs-proactive-latest-main {
+.fb-obs-stat-cell {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  padding: 0 14px;
   min-width: 0;
-  flex: 1 1 auto;
+}
+.fb-obs-stat-cell:first-child {
+  padding-left: 0;
+}
+.fb-obs-stat-cell + .fb-obs-stat-cell {
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-stat-lbl {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.fb-obs-stat-val-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.fb-obs-stat-val-row strong {
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+.fb-obs-stat-val-row span {
+  font-size: 11px;
+  line-height: 16px;
+}
+.fb-obs-proactive-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-top: 8px;
+  margin-top: auto;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  font-size: 11.5px;
+  line-height: 16px;
 }
 .fb-obs-proactive-title-cell {
   display: flex;
@@ -1298,6 +1328,37 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   gap: 6px;
   min-width: 0;
   max-width: 440px;
+}
+.fb-obs-peer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+.fb-obs-peer-peek {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(in srgb, var(--dsw-alias-bg-module-platform) 62%, transparent);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.fb-obs-strong-val {
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+@media (max-width: 760px) {
+  .fb-obs-stat-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 12px;
+  }
+  .fb-obs-stat-cell:nth-child(odd) {
+    padding-left: 0;
+    border-left: none;
+  }
 }
 
 /* Micro KPIs, rankings, errors & storage table chips */
