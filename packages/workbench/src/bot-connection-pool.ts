@@ -1146,7 +1146,7 @@ export class BotConnectionPool {
             botId: bot.id,
             chatId: ev.chatId,
             kind: 'error',
-            summary: `检测到多实例冲突（${ev.larkAppId}）：群内观测到非本实例发出的自身消息（${ev.messageId}），请检查是否有另一台设备同时在线`,
+            summary: `检测到多实例冲突（${bot.name}）：群内观测到非本实例发出的自身消息（${ev.messageId}），请检查是否有另一台设备同时在线`,
           })
         }
       },
@@ -1156,7 +1156,7 @@ export class BotConnectionPool {
           this.host.store.recordEvent({
             botId: bot.id,
             kind: 'lifecycle',
-            summary: `长连接中断，正在自动重连（${bot.larkAppId}）`,
+            summary: `长连接中断，正在自动重连（${bot.name}）`,
           })
           return
         }
@@ -1164,7 +1164,7 @@ export class BotConnectionPool {
           this.host.store.recordEvent({
             botId: bot.id,
             kind: 'lifecycle',
-            summary: `长连接已自动恢复（${bot.larkAppId}）`,
+            summary: `长连接已自动恢复（${bot.name}）`,
           })
           return
         }
@@ -1172,7 +1172,7 @@ export class BotConnectionPool {
           this.host.store.recordEvent({
             botId: bot.id,
             kind: 'error',
-            summary: `长连接异常终止（${bot.larkAppId}）：${event.error}`,
+            summary: `长连接异常终止（${bot.name}）：${event.error}`,
           })
         }
       },

@@ -420,7 +420,10 @@ export class CockpitProjector {
         }
       }
       let nextSummary = ev.summary
-      if (ev.kind === 'lifecycle' && /\bcli_[a-zA-Z0-9_-]+\b/.test(nextSummary)) {
+      if (
+        (ev.kind === 'lifecycle' || ev.kind === 'error') &&
+        /\bcli_[a-zA-Z0-9_-]+\b/.test(nextSummary)
+      ) {
         nextSummary = nextSummary.replace(/\bcli_[a-zA-Z0-9_-]+\b/g, botDisplay)
       }
       if (nextChatName === ev.chatName && nextSummary === ev.summary) return ev
