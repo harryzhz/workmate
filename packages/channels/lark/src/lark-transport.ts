@@ -1,4 +1,3 @@
-import { extname } from 'node:path'
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
 import {
@@ -16,6 +15,20 @@ import {
   type CreateCotMessageResult,
 } from './cot.js'
 import { createLarkSdkLogger, type LarkSdkErrorRecord } from './lark-logger.js'
+import {
+  extractMessageResources,
+  inferLarkUploadFileType,
+  normalizeBotAddedEvent,
+  normalizeCardAction,
+  normalizeReactionCreatedEvent,
+  normalizeRecalledEvent,
+  normalizeReceiveEvent,
+  type CardActionEvent,
+  type CardActionResult,
+  type ExternalSelfMessageEvent,
+  type LarkConnectionLifecycleEvent,
+  type LarkEventScope,
+} from './lark-transport-events.js'
 import { buildLarkPostPayload } from './markdown.js'
 import { parseLarkMessageContent } from './message-parser.js'
 import { hasVisibleText } from './reply-text.js'
@@ -33,10 +46,16 @@ import type {
   LarkMessageDetail,
   LarkMessageReactionEvent,
   LarkMessageReactionItem,
-  LarkResourceRef,
   LarkUserSearchHit,
   RecalledLarkMessageEvent,
 } from './types.js'
+
+export type {
+  CardActionEvent,
+  CardActionResult,
+  ExternalSelfMessageEvent,
+  LarkConnectionLifecycleEvent,
+} from './lark-transport-events.js'
 
 function assertLarkApiResponseOk(res: unknown, action: string): void {
   if (!res || typeof res !== 'object') return
@@ -49,20 +68,6 @@ function assertLarkApiResponseOk(res: unknown, action: string): void {
     err.msg = msg
     throw err
   }
-}
-
-export interface CardActionEvent {
-  readonly botId: string
-  readonly larkAppId: string
-  readonly operatorOpenId?: string
-  readonly actionValue: Record<string, unknown>
-  readonly formValue?: Record<string, unknown>
-  readonly inputValue?: string
-  readonly option?: string
-  readonly options?: readonly string[]
-  readonly tag?: string
-  readonly name?: string
-  readonly messageId?: string
 }
 
 export interface LarkBotProfile {
@@ -87,15 +92,6 @@ export interface ListChatMembersOptions {
   }) => Promise<string | undefined> | string | undefined
 }
 
-export interface ExternalSelfMessageEvent {
-  readonly botId: string
-  readonly larkAppId: string
-  readonly botOpenId: string
-  readonly chatId: string
-  readonly messageId: string
-  readonly createTimeMs: number
-}
-
 export interface TransportDiagnosticsSnapshot {
   readonly ackP50Ms: number
   readonly ackP95Ms: number
@@ -103,17 +99,6 @@ export interface TransportDiagnosticsSnapshot {
   readonly sentCacheSize: number
   readonly sdkErrors: readonly LarkSdkErrorRecord[]
 }
-
-export interface CardActionResult {
-  readonly toast?: string
-  readonly toastType?: 'info' | 'success' | 'warning' | 'error'
-}
-
-export type LarkConnectionLifecycleEvent =
-  | { readonly type: 'ready' }
-  | { readonly type: 'reconnecting' }
-  | { readonly type: 'reconnected' }
-  | { readonly type: 'error'; readonly error: string }
 
 export interface LarkTransportCallbacks {
   readonly onMessage: (message: InboundLarkMessage) => Promise<void> | void
@@ -148,70 +133,6 @@ export interface SendLarkProactiveOptions {
   readonly content: string
 }
 
-function inferLarkUploadFileType(
-  fileName: string,
-): 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream' {
-  const ext = extname(fileName).toLowerCase()
-  if (ext === '.opus') return 'opus'
-  if (ext === '.mp4') return 'mp4'
-  if (ext === '.pdf') return 'pdf'
-  if (ext === '.doc' || ext === '.docx') return 'doc'
-  if (ext === '.xls' || ext === '.xlsx' || ext === '.csv') return 'xls'
-  if (ext === '.ppt' || ext === '.pptx') return 'ppt'
-  return 'stream'
-}
-
-function extractMessageResources(msgType: string, rawContent: string): LarkResourceRef[] {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawContent)
-  } catch {
-    return []
-  }
-  if (!parsed || typeof parsed !== 'object') return []
-  const rec = parsed as Record<string, unknown>
-  const out: LarkResourceRef[] = []
-
-  if (msgType === 'image' && typeof rec.image_key === 'string' && rec.image_key) {
-    out.push({ type: 'image', key: rec.image_key, name: `${rec.image_key}.png` })
-    return out
-  }
-  if (
-    (msgType === 'file' || msgType === 'media' || msgType === 'audio') &&
-    typeof rec.file_key === 'string' &&
-    rec.file_key
-  ) {
-    const fileName =
-      typeof rec.file_name === 'string' && rec.file_name.trim()
-        ? rec.file_name.trim()
-        : rec.file_key
-    out.push({ type: 'file', key: rec.file_key, name: fileName })
-    return out
-  }
-
-  const seen = new Set<string>()
-  const walk = (node: unknown) => {
-    if (!node || typeof node !== 'object') return
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item)
-      return
-    }
-    const obj = node as Record<string, unknown>
-    for (const k of ['image_key', 'img_key']) {
-      const val = obj[k]
-      if (typeof val === 'string' && val && !seen.has(val)) {
-        seen.add(val)
-        out.push({ type: 'image', key: val, name: `${val}.png` })
-      }
-    }
-    for (const v of Object.values(obj)) {
-      if (v && typeof v === 'object') walk(v)
-    }
-  }
-  walk(rec)
-  return out
-}
-
 export interface SendLarkReplyResult {
   readonly messageId?: string
   readonly rootId?: string
@@ -238,14 +159,28 @@ interface CachedMemberProfile {
 }
 
 const USER_DETAIL_TTL_MS = 30 * 60_000
+const MAX_USER_DETAIL_CACHE = 2_000
 const MEMBER_PROFILE_TTL_MS = 30 * 60_000
 const MAX_MEMBER_PROFILE_CACHE = 2_000
 const CONTACT_DENIED_TTL_MS = 5 * 60_000
+const MAX_CONTACT_DENIED_CACHE = 2_000
+const MAX_OBSERVED_BOT_CHATS = 500
+const MAX_OBSERVED_BOTS_PER_CHAT = 200
 const SENT_MESSAGE_TTL_MS = 10 * 60_000
 const MAX_SENT_MESSAGE_CACHE = 500
 const MAX_ACK_SAMPLES = 100
 const SPLIT_BRAIN_STARTUP_GRACE_MS = 5_000
 const RAW_FEISHU_ID_RE = /^(?:ou|on|cli)_[a-zA-Z0-9_-]+$/
+
+function setBoundedCacheEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
 
 function isReadableMemberName(name: string | undefined, openId?: string): boolean {
   const clean = name?.trim() ?? ''
@@ -486,81 +421,80 @@ export class LarkBotTransport {
     }
   }
 
-  private async startInternal(epoch: number): Promise<void> {
-    this.startedAtMs = Date.now()
-    this.lastError = undefined
+  private getEventScope(): LarkEventScope {
+    return {
+      botId: this.bot.id,
+      larkAppId: this.bot.larkAppId,
+      ...(this.botOpenId ? { botOpenId: this.botOpenId } : {}),
+    }
+  }
 
+  private rememberObservedChatBot(chatId: string, openId: string, label: string): void {
+    let botsInChat = this.observedChatBots.get(chatId)
+    if (!botsInChat) {
+      botsInChat = new Map()
+    }
+    setBoundedCacheEntry(this.observedChatBots, chatId, botsInChat, MAX_OBSERVED_BOT_CHATS)
+    if (!botsInChat.has(openId) || label !== openId) {
+      setBoundedCacheEntry(botsInChat, openId, label, MAX_OBSERVED_BOTS_PER_CHAT)
+    }
+  }
+
+  private handleReceiveMessageEvent(data: unknown): void {
+    const t0 = performance.now()
+    this.lastEventAtMs = Date.now()
     try {
-      await this.fetchBotProfile()
+      const parsed = normalizeReceiveEvent(data, this.getEventScope())
+      if (!parsed) return
+      if (parsed.senderType === 'bot' && parsed.senderOpenId) {
+        if (this.botOpenId && parsed.senderOpenId === this.botOpenId) {
+          const afterGrace =
+            !this.startedAtMs ||
+            parsed.createTimeMs >= this.startedAtMs + SPLIT_BRAIN_STARTUP_GRACE_MS
+          if (afterGrace && !this.wasSentByThisInstance(parsed.messageId)) {
+            this.callbacks.onExternalSelfMessage?.({
+              botId: this.bot.id,
+              larkAppId: this.bot.larkAppId,
+              botOpenId: this.botOpenId,
+              chatId: parsed.chatId,
+              messageId: parsed.messageId,
+              createTimeMs: parsed.createTimeMs,
+            })
+          }
+        } else if (parsed.senderOpenId !== this.botOpenId) {
+          const existing = this.observedChatBots.get(parsed.chatId)?.get(parsed.senderOpenId)
+          if (!existing) {
+            this.rememberObservedChatBot(parsed.chatId, parsed.senderOpenId, parsed.senderOpenId)
+          }
+        }
+      }
+      // Return immediately so WSClient ACKs Feishu well within the 3-second deadline
+      // instead of triggering duplicate server retries during long-running agent turns.
+      void Promise.resolve()
+        .then(() => this.callbacks.onMessage(parsed))
+        .catch((err) => {
+          this.lastError = err instanceof Error ? err.message : String(err)
+          this.log('error', `im.message.receive_v1 handler failed: ${this.lastError}`)
+        })
     } catch (err) {
-      this.log('warn', `fetch bot info failed for ${this.bot.name}: ${err instanceof Error ? err.message : String(err)}`)
+      this.lastError = err instanceof Error ? err.message : String(err)
+      this.log('error', `im.message.receive_v1 normalize failed: ${this.lastError}`)
+    } finally {
+      this.recordAckLatency(performance.now() - t0)
     }
+  }
 
-    if (epoch !== this.lifecycleEpoch) return
-
-    let wsRef: lark.WSClient | undefined
-    const isCurrentEpoch = (): boolean =>
-      epoch === this.lifecycleEpoch && (!wsRef || this.wsClient === wsRef)
-    const ensureActiveOrCloseWs = (): boolean => {
-      if (isCurrentEpoch()) return true
-      if (wsRef) forceCloseLarkWsClient(wsRef)
-      return false
-    }
+  private createEventDispatcher(ensureActiveOrCloseWs: () => boolean): lark.EventDispatcher {
     const onQuietEvent = (): void => {
       ensureActiveOrCloseWs()
     }
-
-    const dispatcher = new lark.EventDispatcher({
+    return new lark.EventDispatcher({
       loggerLevel: lark.LoggerLevel.warn,
       logger: this.sdkLogger,
     }).register({
       'im.message.receive_v1': (data: unknown) => {
         if (!ensureActiveOrCloseWs()) return
-        const t0 = performance.now()
-        this.lastEventAtMs = Date.now()
-        try {
-          const parsed = this.normalizeReceiveEvent(data)
-          if (!parsed) return
-          if (parsed.senderType === 'bot' && parsed.senderOpenId) {
-            if (this.botOpenId && parsed.senderOpenId === this.botOpenId) {
-              const afterGrace =
-                !this.startedAtMs ||
-                parsed.createTimeMs >= this.startedAtMs + SPLIT_BRAIN_STARTUP_GRACE_MS
-              if (afterGrace && !this.wasSentByThisInstance(parsed.messageId)) {
-                this.callbacks.onExternalSelfMessage?.({
-                  botId: this.bot.id,
-                  larkAppId: this.bot.larkAppId,
-                  botOpenId: this.botOpenId,
-                  chatId: parsed.chatId,
-                  messageId: parsed.messageId,
-                  createTimeMs: parsed.createTimeMs,
-                })
-              }
-            } else if (parsed.senderOpenId !== this.botOpenId) {
-              let botsInChat = this.observedChatBots.get(parsed.chatId)
-              if (!botsInChat) {
-                botsInChat = new Map()
-                this.observedChatBots.set(parsed.chatId, botsInChat)
-              }
-              if (!botsInChat.has(parsed.senderOpenId)) {
-                botsInChat.set(parsed.senderOpenId, parsed.senderOpenId)
-              }
-            }
-          }
-          // Return immediately so WSClient ACKs Feishu well within the 3-second deadline
-          // instead of triggering duplicate server retries during long-running agent turns.
-          void Promise.resolve()
-            .then(() => this.callbacks.onMessage(parsed))
-            .catch((err) => {
-              this.lastError = err instanceof Error ? err.message : String(err)
-              this.log('error', `im.message.receive_v1 handler failed: ${this.lastError}`)
-            })
-        } catch (err) {
-          this.lastError = err instanceof Error ? err.message : String(err)
-          this.log('error', `im.message.receive_v1 normalize failed: ${this.lastError}`)
-        } finally {
-          this.recordAckLatency(performance.now() - t0)
-        }
+        this.handleReceiveMessageEvent(data)
       },
       'card.action.trigger': async (data: unknown) => {
         if (!ensureActiveOrCloseWs()) return {}
@@ -572,7 +506,7 @@ export class LarkBotTransport {
           )
         }
         try {
-          const event = this.normalizeCardAction(data)
+          const event = normalizeCardAction(data, this.getEventScope())
           if (!event || !this.callbacks.onCardAction) return {}
           const result = await this.callbacks.onCardAction(event)
           if (result?.toast) {
@@ -590,7 +524,7 @@ export class LarkBotTransport {
         const t0 = performance.now()
         this.lastEventAtMs = Date.now()
         try {
-          const parsed = this.normalizeRecalledEvent(data)
+          const parsed = normalizeRecalledEvent(data, this.getEventScope())
           if (!parsed || !this.callbacks.onMessageRecalled) return
           void Promise.resolve()
             .then(() => this.callbacks.onMessageRecalled?.(parsed))
@@ -609,7 +543,7 @@ export class LarkBotTransport {
         if (!ensureActiveOrCloseWs()) return
         this.lastEventAtMs = Date.now()
         try {
-          const parsed = this.normalizeReactionCreatedEvent(data)
+          const parsed = normalizeReactionCreatedEvent(data, this.getEventScope())
           if (!parsed || !this.callbacks.onMessageReactionCreated) return
           void Promise.resolve()
             .then(() => this.callbacks.onMessageReactionCreated?.(parsed))
@@ -634,7 +568,7 @@ export class LarkBotTransport {
         this.lastEventAtMs = Date.now()
         void Promise.resolve(this.callbacks.onChatMembershipChange?.()).catch(() => {})
         try {
-          const parsed = this.normalizeBotAddedEvent(data)
+          const parsed = normalizeBotAddedEvent(data, this.getEventScope())
           if (!parsed || !this.callbacks.onBotAddedToChat) return
           void Promise.resolve()
             .then(() => this.callbacks.onBotAddedToChat?.(parsed))
@@ -653,11 +587,13 @@ export class LarkBotTransport {
         void Promise.resolve(this.callbacks.onChatMembershipChange?.()).catch(() => {})
       },
     })
+  }
 
-    const wsLifecycle: { state: 'pending' | 'ready' | 'reconnecting' | 'error' } = {
-      state: 'pending',
-    }
-    const ws = createGuardedLarkWsClient({
+  private createWsClient(
+    isCurrentEpoch: () => boolean,
+    wsLifecycle: { state: 'pending' | 'ready' | 'reconnecting' | 'error' },
+  ): lark.WSClient {
+    return createGuardedLarkWsClient({
       appId: this.bot.larkAppId,
       appSecret: this.bot.larkAppSecret,
       logger: this.sdkLogger,
@@ -713,6 +649,37 @@ export class LarkBotTransport {
         this.callbacks.onConnectionEvent?.({ type: 'error', error: this.lastError })
       },
     })
+  }
+
+  private async startInternal(epoch: number): Promise<void> {
+    this.startedAtMs = Date.now()
+    this.lastError = undefined
+
+    try {
+      await this.fetchBotProfile()
+    } catch (err) {
+      this.log(
+        'warn',
+        `fetch bot info failed for ${this.bot.name}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+
+    if (epoch !== this.lifecycleEpoch) return
+
+    let wsRef: lark.WSClient | undefined
+    const isCurrentEpoch = (): boolean =>
+      epoch === this.lifecycleEpoch && (!wsRef || this.wsClient === wsRef)
+    const ensureActiveOrCloseWs = (): boolean => {
+      if (isCurrentEpoch()) return true
+      if (wsRef) forceCloseLarkWsClient(wsRef)
+      return false
+    }
+
+    const dispatcher = this.createEventDispatcher(ensureActiveOrCloseWs)
+    const wsLifecycle: { state: 'pending' | 'ready' | 'reconnecting' | 'error' } = {
+      state: 'pending',
+    }
+    const ws = this.createWsClient(isCurrentEpoch, wsLifecycle)
     wsRef = ws
     if (epoch !== this.lifecycleEpoch) {
       forceCloseLarkWsClient(ws)
@@ -813,7 +780,6 @@ export class LarkBotTransport {
     members: readonly LarkChatMember[],
     now = Date.now(),
   ): void {
-    let botsInChat = this.observedChatBots.get(chatId)
     for (const m of members) {
       const openId = m.openId?.trim()
       if (!openId) continue
@@ -821,39 +787,34 @@ export class LarkBotTransport {
       const avatarUrl = m.avatarUrl?.trim() || undefined
       const prev = this.memberProfileCache.get(openId)
       if (readableName || avatarUrl) {
-        this.memberProfileCache.delete(openId)
-        this.memberProfileCache.set(openId, {
+        setBoundedCacheEntry(
+          this.memberProfileCache,
           openId,
-          ...(readableName
-            ? { name: readableName }
-            : prev?.name
-              ? { name: prev.name }
-              : {}),
-          ...(avatarUrl
-            ? { avatarUrl }
-            : prev?.avatarUrl
-              ? { avatarUrl: prev.avatarUrl }
-              : {}),
-          memberType: m.memberType,
-          ...(m.larkAppId
-            ? { larkAppId: m.larkAppId }
-            : prev?.larkAppId
-              ? { larkAppId: prev.larkAppId }
-              : {}),
-          cachedAtMs: now,
-        })
-        while (this.memberProfileCache.size > MAX_MEMBER_PROFILE_CACHE) {
-          const oldest = this.memberProfileCache.keys().next().value
-          if (oldest === undefined) break
-          this.memberProfileCache.delete(oldest)
-        }
+          {
+            openId,
+            ...(readableName
+              ? { name: readableName }
+              : prev?.name
+                ? { name: prev.name }
+                : {}),
+            ...(avatarUrl
+              ? { avatarUrl }
+              : prev?.avatarUrl
+                ? { avatarUrl: prev.avatarUrl }
+                : {}),
+            memberType: m.memberType,
+            ...(m.larkAppId
+              ? { larkAppId: m.larkAppId }
+              : prev?.larkAppId
+                ? { larkAppId: prev.larkAppId }
+                : {}),
+            cachedAtMs: now,
+          },
+          MAX_MEMBER_PROFILE_CACHE,
+        )
       }
       if (m.memberType === 'bot' && readableName) {
-        if (!botsInChat) {
-          botsInChat = new Map()
-          this.observedChatBots.set(chatId, botsInChat)
-        }
-        botsInChat.set(openId, readableName)
+        this.rememberObservedChatBot(chatId, openId, readableName)
       }
     }
   }
@@ -1064,40 +1025,6 @@ export class LarkBotTransport {
       })
     } catch {
       return []
-    }
-  }
-
-  private normalizeReactionCreatedEvent(raw: unknown): LarkMessageReactionEvent | null {
-    const rec = raw as {
-      message_id?: string
-      reaction_id?: string
-      reaction_type?: { emoji_type?: string }
-      operator_type?: string
-      user_id?: { open_id?: string }
-      app_id?: string
-      action_time?: string
-    }
-    const messageId = rec?.message_id?.trim()
-    if (!messageId) return null
-    const operatorType: 'user' | 'app' | 'unknown' =
-      rec.operator_type === 'user'
-        ? 'user'
-        : rec.operator_type === 'app'
-          ? 'app'
-          : 'unknown'
-    const parsedTime = rec.action_time ? Number(rec.action_time) : Date.now()
-    return {
-      botId: this.bot.id,
-      larkAppId: this.bot.larkAppId,
-      messageId,
-      ...(rec.reaction_id?.trim() ? { reactionId: rec.reaction_id.trim() } : {}),
-      ...(rec.reaction_type?.emoji_type?.trim()
-        ? { emojiType: rec.reaction_type.emoji_type.trim() }
-        : {}),
-      ...(rec.user_id?.open_id?.trim() ? { operatorOpenId: rec.user_id.open_id.trim() } : {}),
-      ...(rec.app_id?.trim() ? { operatorAppId: rec.app_id.trim() } : {}),
-      operatorType,
-      actionTimeMs: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
     }
   }
 
@@ -1661,7 +1588,7 @@ export class LarkBotTransport {
             avatarUrl: matched.avatarUrl,
             cachedAtMs: Date.now(),
           }
-          this.userCache.set(m.openId, enriched)
+          setBoundedCacheEntry(this.userCache, m.openId, enriched, MAX_USER_DETAIL_CACHE)
           members.set(m.openId, {
             ...m,
             ...(userId ? { userId } : {}),
@@ -2038,14 +1965,19 @@ export class LarkBotTransport {
             ...(avatarUrl ? { avatarUrl } : {}),
             cachedAtMs: now,
           }
-          this.userCache.set(openId, detail)
+          setBoundedCacheEntry(this.userCache, openId, detail, MAX_USER_DETAIL_CACHE)
           this.contactDeniedUntilMs.delete(openId)
           return detail
         }
       } catch {
         // App may lack Contact Scope authority (41050) for this colleague; backoff direct get
         // without poisoning `userCache`, so directory search enrichment can still fill avatarUrl.
-        this.contactDeniedUntilMs.set(openId, now + CONTACT_DENIED_TTL_MS)
+        setBoundedCacheEntry(
+          this.contactDeniedUntilMs,
+          openId,
+          now + CONTACT_DENIED_TTL_MS,
+          MAX_CONTACT_DENIED_CACHE,
+        )
       }
     }
     if (fallbackName) {
@@ -2056,150 +1988,6 @@ export class LarkBotTransport {
       }
     }
     return undefined
-  }
-
-  private normalizeReceiveEvent(raw: unknown): InboundLarkMessage | undefined {
-    const root = raw as Record<string, unknown>
-    const message = (root?.message ?? {}) as Record<string, unknown>
-    const sender = (root?.sender ?? {}) as Record<string, unknown>
-    const senderId = (sender?.sender_id ?? {}) as Record<string, unknown>
-
-    const messageId = typeof message.message_id === 'string' ? message.message_id : ''
-    const chatId = typeof message.chat_id === 'string' ? message.chat_id : ''
-    if (!messageId || !chatId) return undefined
-
-    const msgType = typeof message.message_type === 'string' ? message.message_type : 'text'
-    const rawContent = typeof message.content === 'string' ? message.content : ''
-    const parsedContent = parseLarkMessageContent(msgType, rawContent)
-
-    const rawMentions = Array.isArray(message.mentions) ? message.mentions : []
-    const mentions: LarkMention[] = rawMentions.map((m) => {
-      const rec = (m ?? {}) as Record<string, unknown>
-      const idRec = (rec.id ?? {}) as Record<string, unknown>
-      return {
-        key: typeof rec.key === 'string' ? rec.key : '',
-        ...(typeof idRec.open_id === 'string' ? { openId: idRec.open_id } : {}),
-        ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
-      }
-    })
-
-    const senderTypeRaw = typeof sender.sender_type === 'string' ? sender.sender_type : 'user'
-    const senderType: 'user' | 'bot' = senderTypeRaw === 'app' || senderTypeRaw === 'bot' ? 'bot' : 'user'
-    const createTimeRaw = Number(message.create_time)
-
-    return {
-      botId: this.bot.id,
-      larkAppId: this.bot.larkAppId,
-      ...(this.botOpenId ? { botOpenId: this.botOpenId } : {}),
-      messageId,
-      chatId,
-      chatType: typeof message.chat_type === 'string' ? message.chat_type : 'group',
-      ...(typeof message.root_id === 'string' && message.root_id ? { rootId: message.root_id } : {}),
-      ...(typeof message.parent_id === 'string' && message.parent_id ? { parentId: message.parent_id } : {}),
-      ...(typeof message.thread_id === 'string' && message.thread_id ? { threadId: message.thread_id } : {}),
-      msgType,
-      ...(typeof senderId.open_id === 'string' && senderId.open_id ? { senderOpenId: senderId.open_id } : {}),
-      ...(typeof senderId.union_id === 'string' && senderId.union_id ? { senderUnionId: senderId.union_id } : {}),
-      senderType,
-      text: parsedContent.text,
-      rawContent,
-      mentions,
-      imageKeys: parsedContent.imageKeys,
-      createTimeMs: Number.isFinite(createTimeRaw) && createTimeRaw > 0 ? createTimeRaw : Date.now(),
-    }
-  }
-
-  private normalizeRecalledEvent(raw: unknown): RecalledLarkMessageEvent | undefined {
-    const root = raw as Record<string, unknown>
-    const messageId = typeof root?.message_id === 'string' ? root.message_id.trim() : ''
-    const chatId = typeof root?.chat_id === 'string' ? root.chat_id.trim() : ''
-    if (!messageId || !chatId) return undefined
-
-    const eventId = typeof root.event_id === 'string' && root.event_id.trim() ? root.event_id.trim() : undefined
-    const recallType =
-      typeof root.recall_type === 'string' && root.recall_type.trim() ? root.recall_type.trim() : undefined
-    const rawRecallTime = Number(root.recall_time)
-    const recallTimeMs =
-      Number.isFinite(rawRecallTime) && rawRecallTime > 0
-        ? rawRecallTime < 1e12
-          ? Math.round(rawRecallTime * 1000)
-          : Math.round(rawRecallTime)
-        : undefined
-
-    return {
-      botId: this.bot.id,
-      larkAppId: this.bot.larkAppId,
-      ...(eventId ? { eventId } : {}),
-      messageId,
-      chatId,
-      ...(recallTimeMs ? { recallTimeMs } : {}),
-      ...(recallType ? { recallType } : {}),
-    }
-  }
-
-  private normalizeBotAddedEvent(raw: unknown): BotAddedToChatEvent | undefined {
-    const root = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
-    const chatId = typeof root.chat_id === 'string' ? root.chat_id.trim() : ''
-    if (!chatId) return undefined
-
-    const eventId =
-      typeof root.event_id === 'string' && root.event_id.trim() ? root.event_id.trim() : undefined
-    const i18n = (root.i18n_names && typeof root.i18n_names === 'object'
-      ? root.i18n_names
-      : {}) as Record<string, unknown>
-    const rawName =
-      (typeof root.name === 'string' && root.name.trim()) ||
-      (typeof i18n.zh_cn === 'string' && i18n.zh_cn.trim()) ||
-      (typeof i18n.en_us === 'string' && i18n.en_us.trim()) ||
-      undefined
-    const operator = (root.operator_id && typeof root.operator_id === 'object'
-      ? root.operator_id
-      : {}) as Record<string, unknown>
-    const operatorOpenId =
-      typeof operator.open_id === 'string' && operator.open_id.trim()
-        ? operator.open_id.trim()
-        : undefined
-    const external = typeof root.external === 'boolean' ? root.external : undefined
-
-    return {
-      botId: this.bot.id,
-      larkAppId: this.bot.larkAppId,
-      ...(eventId ? { eventId } : {}),
-      chatId,
-      ...(rawName ? { chatName: rawName } : {}),
-      ...(operatorOpenId ? { operatorOpenId } : {}),
-      ...(external !== undefined ? { external } : {}),
-    }
-  }
-
-  private normalizeCardAction(raw: unknown): CardActionEvent | undefined {
-    const root = raw as Record<string, unknown>
-    const operator = (root?.operator ?? {}) as Record<string, unknown>
-    const action = (root?.action ?? {}) as Record<string, unknown>
-    const context = (root?.context ?? {}) as Record<string, unknown>
-    const rawValue = action?.value
-    const hasValueObj = Boolean(rawValue && typeof rawValue === 'object' && !Array.isArray(rawValue))
-    const rawFormValue = action?.form_value
-    const hasFormObj = Boolean(
-      rawFormValue && typeof rawFormValue === 'object' && !Array.isArray(rawFormValue),
-    )
-    if (!hasValueObj && !hasFormObj) return undefined
-    const rawOptions = Array.isArray(action?.options)
-      ? action.options.filter((v): v is string => typeof v === 'string')
-      : undefined
-    return {
-      botId: this.bot.id,
-      larkAppId: this.bot.larkAppId,
-      ...(typeof operator.open_id === 'string' ? { operatorOpenId: operator.open_id } : {}),
-      actionValue: hasValueObj ? (rawValue as Record<string, unknown>) : {},
-      ...(hasFormObj ? { formValue: rawFormValue as Record<string, unknown> } : {}),
-      ...(typeof action?.input_value === 'string' ? { inputValue: action.input_value } : {}),
-      ...(typeof action?.option === 'string' ? { option: action.option } : {}),
-      ...(rawOptions && rawOptions.length > 0 ? { options: rawOptions } : {}),
-      ...(typeof action?.tag === 'string' ? { tag: action.tag } : {}),
-      ...(typeof action?.name === 'string' ? { name: action.name } : {}),
-      ...(typeof context.open_message_id === 'string' ? { messageId: context.open_message_id } : {}),
-    }
   }
 
   private log(level: 'info' | 'warn' | 'error', message: string): void {
