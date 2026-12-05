@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Button, Switch, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Switch, Tag, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   Avatar,
   ListFilterBar,
@@ -16,6 +16,34 @@ export interface GroupActions {
   edit: (group: GroupView) => void
   setEnabled: (group: GroupView, enabled: boolean) => void
   reset: (group: GroupView) => void
+  remove: (group: GroupView) => void
+}
+
+/**
+ * Build overflow menu entries for a group row.
+ * When the bot is still in the chat, deleting the override resets it to defaults;
+ * when the bot is no longer in the chat, deleting the override removes the stale record.
+ */
+export function buildGroupMenuItems(
+  group: Pick<GroupView, 'configured' | 'inChat'>,
+  handlers: {
+    readonly copyChatId: () => void
+    readonly reset: () => void
+    readonly remove: () => void
+  },
+): (MenuEntry & { onSelect?: () => void })[] {
+  const items: (MenuEntry & { onSelect?: () => void })[] = [
+    { id: 'copy', label: '复制 Chat ID', onSelect: handlers.copyChatId },
+  ]
+  if (group.configured) {
+    items.push(
+      { type: 'separator', id: 'sep' },
+      group.inChat
+        ? { id: 'reset', label: '恢复默认配置', danger: true, onSelect: handlers.reset }
+        : { id: 'delete', label: '删除记录', danger: true, onSelect: handlers.remove },
+    )
+  }
+  return items
 }
 
 export interface GroupChatFilterOption {
@@ -259,16 +287,19 @@ export function GroupsView({
                 </div>
               </div>
               <div className="fb-item-side">
-                <Switch label={`在 ${g.chatName} 响应`} checked={cfg.enabled} onChange={(on) => actions.setEnabled(g, on)} />
+                {g.inChat && (
+                  <Switch label={`在 ${g.chatName} 响应`} checked={cfg.enabled} onChange={(on) => actions.setEnabled(g, on)} />
+                )}
                 <Button size="sm" variant="outline" onClick={() => actions.edit(g)}>
                   配置
                 </Button>
                 <OverflowMenu
                   label={`${g.chatName} 更多操作`}
-                  items={[
-                    { id: 'copy', label: '复制 Chat ID', onSelect: () => void navigator.clipboard?.writeText(g.chatId) },
-                    ...(g.configured ? [{ id: 'reset', label: '恢复默认配置', danger: true, onSelect: () => actions.reset(g) }] : []),
-                  ]}
+                  items={buildGroupMenuItems(g, {
+                    copyChatId: () => void navigator.clipboard?.writeText(g.chatId),
+                    reset: () => actions.reset(g),
+                    remove: () => actions.remove(g),
+                  })}
                 />
               </div>
             </div>
