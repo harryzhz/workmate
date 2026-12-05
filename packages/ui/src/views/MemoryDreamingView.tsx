@@ -17,12 +17,14 @@ import type { BotRecord, DreamSession, ModelGroup, RuntimeOption } from '../type
 import {
   buildDreamingDateGroups,
   buildDreamOutputBadges,
+  buildDreamTimelineRows,
   collectDreamingBotFacets,
   collectDreamingDateFacets,
   filterDreamSessions,
   formatDreamDateHeading,
   formatLocalClockTime,
   resolveDreamDateKey,
+  resolveDreamSkippedStages,
   resolveDreamStages,
   type DreamStageEntry,
 } from './dreaming-history-model.js'
@@ -51,8 +53,20 @@ function DreamRunBlock({
   readonly onToast: (text: string, ok?: boolean) => void
 }) {
   const stages = useMemo(() => resolveDreamStages(run), [run])
+  const skippedStages = useMemo(() => resolveDreamSkippedStages(run), [run])
+  const timelineRows = useMemo(
+    () => buildDreamTimelineRows(stages, skippedStages),
+    [stages, skippedStages],
+  )
   const badges = useMemo(() => buildDreamOutputBadges(run), [run])
-  const dotState = run.status === 'running' ? 'ongoing' : run.status === 'failed' ? 'error' : 'done'
+  const dotState =
+    run.status === 'running'
+      ? 'ongoing'
+      : run.status === 'failed'
+        ? 'error'
+        : skippedStages.length > 0
+          ? 'warning'
+          : 'done'
   const botDisplayName = bot?.name || run.botName || run.botId
   const startClock = formatLocalClockTime(run.createdAtMs || run.lastActivityMs)
   const runtimeLabel = resolveRuntimeDisplayName(run.agentPreset, runtimes, run.runtimeProfileId)
@@ -154,7 +168,30 @@ function DreamRunBlock({
       )}
 
       <div className="fb-dream-stages" role="list" aria-label={`${botDisplayName} 多阶段会话`}>
-        {stages.map((st, idx) => {
+        {timelineRows.map((row, idx) => {
+          if (row.kind === 'skipped') {
+            const sk = row.skipped
+            return (
+              <div
+                key={`skipped-${sk.stage}-${idx}`}
+                role="listitem"
+                className="fb-dream-stage-row fb-dream-stage-row-skipped"
+                title={`${sk.label}：${sk.detail}`}
+              >
+                <span className="fb-dream-stage-left">
+                  <span
+                    className="fb-dream-stage-dot"
+                    data-stage={sk.stage}
+                    data-skipped=""
+                    aria-hidden="true"
+                  />
+                  <span className="fb-dream-stage-label">{sk.label}</span>
+                </span>
+                <span className="fb-dream-stage-skip-reason fb-num">{sk.detail}</span>
+              </div>
+            )
+          }
+          const st = row.stage
           const isActive = activeSessionId === st.sessionId
           return (
             <button

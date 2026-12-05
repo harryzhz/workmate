@@ -34,6 +34,17 @@ export const LarkDreamStageSessionSchema = z.object({
 })
 export type LarkDreamStageSession = z.infer<typeof LarkDreamStageSessionSchema>
 
+export const LarkDreamSkipReasonSchema = z.enum(['duration_budget', 'reserved_for_next_stage'])
+export type LarkDreamSkipReason = z.infer<typeof LarkDreamSkipReasonSchema>
+
+export const LarkDreamSkippedStageSchema = z.object({
+  stage: z.enum(['ingest', 'deep_consolidate', 'proactive_audit']),
+  label: z.string(),
+  reason: LarkDreamSkipReasonSchema,
+  detail: z.string(),
+})
+export type LarkDreamSkippedStage = z.infer<typeof LarkDreamSkippedStageSchema>
+
 export const LarkDreamProactiveStatsSchema = z.object({
   batchesRun: z.number().int().nonnegative().default(1),
   backlogRemaining: z.number().int().nonnegative().default(0),
@@ -46,9 +57,97 @@ export const LarkDreamProactiveStatsSchema = z.object({
   rulesEvaluated: z.number().int().nonnegative().optional(),
   ruleSuggestionsCount: z.number().int().nonnegative().optional(),
   ruleReflectionSummary: z.string().optional(),
+  maxDurationMinutes: z.number().int().positive().optional(),
   stageSessions: z.array(LarkDreamStageSessionSchema).optional(),
+  skippedStages: z.array(LarkDreamSkippedStageSchema).optional(),
 })
 export type LarkDreamProactiveStats = z.infer<typeof LarkDreamProactiveStatsSchema>
+
+export interface DreamStageBudgetPlan {
+  readonly maxDurationMinutes: number
+  readonly totalBudgetMs: number
+  /** Minutes reserved for Stage 3 (proactive audit) so earlier stages do not starve it. */
+  readonly proactiveReserveMinutes: number
+  /** Additional minutes reserved for Stage 2 (deep consolidation) when stopping extra Stage 1 batches. */
+  readonly deepReserveMinutes: number
+  /** Offset (ms from run start) after which Stage 1 stops starting extra batches (batch 1 always runs). */
+  readonly stage1CutoffMs: number
+  /** Offset (ms from run start) after which Stage 2 is skipped to protect Stage 3's reserved window. */
+  readonly deepStartCutoffMs: number
+}
+
+const MIN_BUDGET_FOR_STAGE_RESERVE_MINUTES = 15
+const MAX_PROACTIVE_RESERVE_MINUTES = 20
+const MAX_DEEP_RESERVE_MINUTES = 25
+const MIN_STAGE_RESERVE_MINUTES = 5
+
+/**
+ * Splits a single run's wall-clock budget across Stage 1 / 2 / 3 so multi-batch ingest
+ * or an overly long Stage 2 leaves a protected entry window for Stage 3 proactive audit.
+ * Budgets shorter than 15 minutes are left unsplit to avoid starving Stage 2 unconditionally.
+ */
+export function computeDreamStageBudgetPlan(input: {
+  readonly maxDurationMinutes: number
+  readonly hasDeepStage: boolean
+  readonly hasProactiveStage: boolean
+}): DreamStageBudgetPlan {
+  const maxDurationMinutes = Math.max(1, Math.floor(input.maxDurationMinutes))
+  const totalBudgetMs = maxDurationMinutes * 60_000
+  if (maxDurationMinutes < MIN_BUDGET_FOR_STAGE_RESERVE_MINUTES) {
+    return {
+      maxDurationMinutes,
+      totalBudgetMs,
+      proactiveReserveMinutes: 0,
+      deepReserveMinutes: 0,
+      stage1CutoffMs: totalBudgetMs,
+      deepStartCutoffMs: totalBudgetMs,
+    }
+  }
+
+  const proactiveReserveMinutes = input.hasProactiveStage
+    ? Math.min(
+        MAX_PROACTIVE_RESERVE_MINUTES,
+        Math.max(MIN_STAGE_RESERVE_MINUTES, Math.floor(maxDurationMinutes * 0.25)),
+      )
+    : 0
+  const rawDeepReserve = input.hasDeepStage
+    ? Math.min(
+        MAX_DEEP_RESERVE_MINUTES,
+        Math.max(MIN_STAGE_RESERVE_MINUTES, Math.floor(maxDurationMinutes * 0.3)),
+      )
+    : 0
+  // Keep at least 45% of total wall-clock budget available for multi-batch Stage 1 ingest.
+  const maxCombinedReserve = Math.floor(maxDurationMinutes * 0.55)
+  const deepReserveMinutes = Math.min(
+    rawDeepReserve,
+    Math.max(0, maxCombinedReserve - proactiveReserveMinutes),
+  )
+
+  return {
+    maxDurationMinutes,
+    totalBudgetMs,
+    proactiveReserveMinutes,
+    deepReserveMinutes,
+    stage1CutoffMs: (maxDurationMinutes - proactiveReserveMinutes - deepReserveMinutes) * 60_000,
+    deepStartCutoffMs: (maxDurationMinutes - proactiveReserveMinutes) * 60_000,
+  }
+}
+
+/**
+ * Formats a concise, parenthesis-free label summarizing skipped Dreaming stages.
+ */
+export function formatDreamSkippedBadge(
+  skippedStages?: readonly Pick<LarkDreamSkippedStage, 'stage'>[],
+): string {
+  if (!skippedStages || skippedStages.length === 0) return ''
+  if (skippedStages.length === 1) {
+    const only = skippedStages[0]!.stage
+    if (only === 'proactive_audit') return '跳过阶段三'
+    if (only === 'deep_consolidate') return '跳过阶段二'
+    return '阶段一未排空'
+  }
+  return `跳过 ${skippedStages.length} 个阶段`
+}
 
 export interface ExtractedLarkContextMeta {
   readonly chatType?: 'group' | 'p2p'
@@ -1200,6 +1299,8 @@ export interface DreamDeepConsolidationPromptInput {
   readonly listenerRuleReportPath?: string
   readonly listenerRulesEvaluated?: number
   readonly listenerRuleDiagnosesCount?: number
+  readonly stageBudgetMinutes?: number
+  readonly reservedForProactiveMinutes?: number
   readonly config: BotDreamingConfig
 }
 
@@ -1227,8 +1328,17 @@ export function composeDreamDeepConsolidationPrompt(
         ? '执行离线 **Auto-Dream 阶段二：周度主动监听规则效果反思与调优建议**：'
         : '执行离线 **Auto-Dream 阶段二：深度睡眠（独立会话 · 远端代码验真、容量压缩代谢与跨会话 SOP 提炼）**：'
 
+  const budgetMinutes =
+    input.stageBudgetMinutes !== undefined && input.stageBudgetMinutes > 0
+      ? Math.max(1, Math.floor(input.stageBudgetMinutes))
+      : undefined
+  const reservedProactiveMinutes =
+    input.reservedForProactiveMinutes !== undefined && input.reservedForProactiveMinutes > 0
+      ? Math.floor(input.reservedForProactiveMinutes)
+      : 0
+
   const sections: string[] = [
-    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" date="${escapeXmlAttr(input.currentDateIso)}" stage="deep_consolidate"${hasRuleReflection ? ' weekly_rule_reflection="true"' : ''}>`,
+    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" date="${escapeXmlAttr(input.currentDateIso)}" stage="deep_consolidate"${hasRuleReflection ? ' weekly_rule_reflection="true"' : ''}${budgetMinutes ? ` budget_minutes="${budgetMinutes}"` : ''}>`,
     headerDesc,
     '',
     '### 1. 读取索引、确定性体检报告与阶段一摘要',
@@ -1292,6 +1402,18 @@ export function composeDreamDeepConsolidationPrompt(
         input.botId +
         ' --type feedback --scope chat --scope-id <chatId> --title "监听规则周度优化建议：<规则名>" --content "<带本周量化数据的具体调优建议>" --tags "listener,rule-reflection"` 幂等更新（使用固定标题避免跨周重复堆积；全部规则健康则无需写入）；',
       '  - **红线约束**：本阶段仅输出量化反思与调优建议，**严禁擅自修改群聊配置或关闭监听开关**。',
+    )
+  }
+
+  if (budgetMinutes) {
+    const reserveHint =
+      reservedProactiveMinutes > 0
+        ? `（系统已为后续阶段三前瞻盘点预留约 ${reservedProactiveMinutes} 分钟）`
+        : ''
+    sections.push(
+      '',
+      '### 耗时预算与节奏控制',
+      `- 本阶段建议耗时控制在 **约 ${budgetMinutes} 分钟内**${reserveHint}：优先完成 \`memory-audit.md\` 中受近期远端变更影响的记忆验真、高相似对合并与容量超限压缩；禁止对无关仓库或非关键实现细节无边界深挖，接近预算时立即批量落盘并收尾。`,
     )
   }
 

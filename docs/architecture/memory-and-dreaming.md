@@ -291,6 +291,10 @@ flowchart TD
    - Dreaming 全程接入 `RuntimeConcurrencyLimiter` 的 `background` 低优先级队列，不抢占实时用户对话槽位；并支持配置独立夜间整理模型与推理强度（默认跟随智能体主配置）。
 3. **写失败诚信检测（`detectDreamingMemoryWriteFailure`）与逐批水位线**：
    - 单批产生 `totalMutations === 0` 且回复命中明确写失败信号时立即中止该批且绝不推进该批 `processedSessionIds`；多批排空时已成功完成的早先批次进度即时落盘，不重复消费。
+4. **分阶段时长预算与跳过显式可观测**：
+   - 控制台「实验性 → Dreaming 与长期记忆」提供 `单次时长上限`（`maxDurationMinutes`，默认 `45`，范围 `5~180` 分钟）软预算控制，仅在各阶段启动前检查、不强杀在途会话；
+   - `computeDreamStageBudgetPlan` 在预算 `≥ 15` 分钟时自动为阶段三前瞻盘点预留入口窗口（25%，`5~20` 分钟）并在阶段一多批循环中为阶段二预留窗口（30%，`5~25` 分钟，合计不超过总预算 55%）；同时向阶段二 Prompt 注入本阶段剩余建议耗时与收尾提醒，避免深度验真无边界深挖挤占阶段三；
+   - 任一阶段或阶段一余批因预算耗尽（`duration_budget`）或预留后续窗口（`reserved_for_next_stage`）被跳过时，显式写入 `proactiveStats.skippedStages`、`proactiveStats.maxDurationMinutes`、`DREAMS.md`（`- 跳过阶段：`），并在「Dreaming 记录」与配置页状态条以 `warning` 语义呈现具体原因（老记录无该字段时不猜测）。
 
 ---
 

@@ -172,6 +172,15 @@ export interface DreamStageSession {
   durationMs: number
 }
 
+export type DreamSkipReason = 'duration_budget' | 'reserved_for_next_stage'
+
+export interface DreamSkippedStage {
+  stage: 'ingest' | 'deep_consolidate' | 'proactive_audit'
+  label: string
+  reason: DreamSkipReason
+  detail: string
+}
+
 export interface DreamProactiveStats {
   batchesRun: number
   backlogRemaining: number
@@ -184,7 +193,9 @@ export interface DreamProactiveStats {
   rulesEvaluated?: number
   ruleSuggestionsCount?: number
   ruleReflectionSummary?: string
+  maxDurationMinutes?: number
   stageSessions?: DreamStageSession[]
+  skippedStages?: DreamSkippedStage[]
 }
 
 export interface DreamRunState {

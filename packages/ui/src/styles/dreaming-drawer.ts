@@ -202,6 +202,10 @@ export const DREAMING_DRAWER_CSS = `/* Dreaming History inside Memory Library + 
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 11%, transparent);
   color: var(--dsw-alias-state-business-primary);
 }
+.fb-dream-metric[data-tone='warning'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+}
 .fb-dream-metric[data-tone='neutral'] {
   background: var(--dsw-alias-bg-module-platform);
   color: var(--dsw-alias-label-secondary);
@@ -267,6 +271,10 @@ export const DREAMING_DRAWER_CSS = `/* Dreaming History inside Memory Library + 
   color: var(--dsw-alias-label-primary);
   font-weight: 500;
 }
+.fb-dream-stage-row-skipped {
+  cursor: default;
+  color: var(--dsw-alias-label-tertiary);
+}
 .fb-dream-stage-left {
   flex: 1;
   min-width: 0;
@@ -290,6 +298,10 @@ export const DREAMING_DRAWER_CSS = `/* Dreaming History inside Memory Library + 
 .fb-dream-stage-dot[data-stage='proactive_audit'] {
   background: var(--dsw-alias-state-success-primary);
 }
+.fb-dream-stage-dot[data-skipped] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--dsw-alias-state-warn-primary);
+}
 .fb-dream-stage-label {
   min-width: 0;
   overflow: hidden;
@@ -308,6 +320,17 @@ export const DREAMING_DRAWER_CSS = `/* Dreaming History inside Memory Library + 
 }
 .fb-dream-stage-chevron {
   opacity: 0.65;
+}
+.fb-dream-stage-skip-reason {
+  flex: 0 1 62%;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Right-side resizable Session Preview Drawer styled consistently with DSH Conversation ChatView */
@@ -786,7 +809,7 @@ export const DREAMING_DRAWER_CSS = `/* Dreaming History inside Memory Library + 
   .fb-mem-dream-tab:hover:not([aria-selected='true']) {
     color: var(--dsw-alias-label-primary);
   }
-  .fb-dream-stage-row:hover:not([data-active]),
+  .fb-dream-stage-row:hover:not([data-active]):not(.fb-dream-stage-row-skipped),
   .fb-sp-stage-pill:hover:not([aria-selected='true']),
   .fb-sp-toggle-all:hover {
     background: var(--dsw-alias-interactive-bg-hover);

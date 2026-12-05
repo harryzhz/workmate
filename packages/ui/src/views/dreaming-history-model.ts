@@ -1,6 +1,7 @@
 import type {
   BotRecord,
   DreamSession,
+  DreamSkippedStage,
   DreamStageSession,
   SessionPreviewItem,
   SessionPreviewToolCall,
@@ -46,7 +47,7 @@ export interface DreamDateFacet {
 }
 
 export interface DreamOutputBadge {
-  readonly tone: 'success' | 'info' | 'neutral' | 'danger'
+  readonly tone: 'success' | 'info' | 'warning' | 'neutral' | 'danger'
   readonly text: string
 }
 
@@ -138,6 +139,65 @@ export function resolveDreamStages(run: DreamSession): DreamStageEntry[] {
   ]
 }
 
+export type DreamTimelineRow =
+  | { readonly kind: 'executed'; readonly stage: DreamStageEntry }
+  | { readonly kind: 'skipped'; readonly skipped: DreamSkippedStage }
+
+const STAGE_ORDER: Record<DreamStageSession['stage'], number> = {
+  ingest: 0,
+  deep_consolidate: 1,
+  proactive_audit: 2,
+}
+
+/**
+ * Interleaves executed and skipped stages in chronological stage order
+ * (`ingest -> deep_consolidate -> proactive_audit`), placing executed entries before skipped ones within the same stage.
+ */
+export function buildDreamTimelineRows(
+  stages: readonly DreamStageEntry[],
+  skippedStages: readonly DreamSkippedStage[],
+): DreamTimelineRow[] {
+  if (skippedStages.length === 0) {
+    return stages.map((stage) => ({ kind: 'executed', stage }))
+  }
+  const tagged: Array<{ row: DreamTimelineRow; stageRank: number; kindRank: number; index: number }> = [
+    ...stages.map((stage, index) => ({
+      row: { kind: 'executed', stage } as const,
+      stageRank: STAGE_ORDER[stage.stage] ?? 9,
+      kindRank: 0,
+      index,
+    })),
+    ...skippedStages.map((skipped, index) => ({
+      row: { kind: 'skipped', skipped } as const,
+      stageRank: STAGE_ORDER[skipped.stage] ?? 9,
+      kindRank: 1,
+      index,
+    })),
+  ]
+  tagged.sort((a, b) => a.stageRank - b.stageRank || a.kindRank - b.kindRank || a.index - b.index)
+  return tagged.map((t) => t.row)
+}
+
+export function resolveDreamSkippedStages(
+  run: Pick<DreamSession, 'proactiveStats'>,
+): readonly DreamSkippedStage[] {
+  const skipped = run.proactiveStats?.skippedStages
+  return Array.isArray(skipped) && skipped.length > 0 ? skipped : []
+}
+
+export function formatDreamSkippedBadgeText(
+  skippedStages?: readonly Pick<DreamSkippedStage, 'stage'>[],
+): string {
+  if (!skippedStages || skippedStages.length === 0) return ''
+  if (skippedStages.length === 1) {
+    const only = skippedStages[0]!.stage
+    if (only === 'proactive_audit') return '跳过阶段三'
+    if (only === 'deep_consolidate') return '跳过阶段二'
+    return '阶段一未排空'
+  }
+  return `跳过 ${skippedStages.length} 个阶段`
+}
+
 export function buildDreamOutputBadges(run: DreamSession): DreamOutputBadge[] {
   if (run.status === 'running') {
     return [{ tone: 'info', text: '整理中' }]
@@ -174,6 +234,10 @@ export function buildDreamOutputBadges(run: DreamSession): DreamOutputBadge[] {
     if (proactiveParts.length > 0) {
       badges.push({ tone: 'info', text: proactiveParts.join(' · ') })
     }
+    const skippedBadge = formatDreamSkippedBadgeText(ps.skippedStages)
+    if (skippedBadge) {
+      badges.push({ tone: 'warning', text: skippedBadge })
+    }
   }
   if (badges.length === 0 && run.outcome === 'no_change') {
     badges.push({ tone: 'neutral', text: '无新增变更' })
@@ -198,6 +262,7 @@ export function filterDreamSessions(
     if (!q) return true
     const botName = (botsById?.get(run.botId)?.name ?? run.botName ?? '').toLowerCase()
     const stages = resolveDreamStages(run)
+    const skippedStages = resolveDreamSkippedStages(run)
     return (
       botName.includes(q) ||
       run.botId.toLowerCase().includes(q) ||
@@ -205,7 +270,10 @@ export function filterDreamSessions(
       (run.model ?? '').toLowerCase().includes(q) ||
       resolveDreamDateKey(run).includes(q) ||
       (run.summary ?? '').toLowerCase().includes(q) ||
-      stages.some((st) => st.label.toLowerCase().includes(q) || st.sessionId.toLowerCase().includes(q))
+      stages.some((st) => st.label.toLowerCase().includes(q) || st.sessionId.toLowerCase().includes(q)) ||
+      skippedStages.some(
+        (sk) => sk.label.toLowerCase().includes(q) || sk.detail.toLowerCase().includes(q),
+      )
     )
   })
 }
