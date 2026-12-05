@@ -1508,4 +1508,237 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     reminders.stop()
     store.close()
   })
+
+  it('records explicit skippedStages and DREAMS.md notes on duration cutoff, and reserves an entry window for Stage 3', async () => {
+    const setupBudgetHarness = (sessionCount: number, maxDurationMinutes: number) => {
+      const dataDir = makeTempDir()
+      const workDir = makeTempDir()
+      const store = new LarkBridgeStore(dataDir)
+      const memory = new MemoryService(dataDir, store)
+      const reminders = new ProactiveReminderService({
+        store,
+        sendToChat: vi.fn().mockResolvedValue(undefined),
+        sendToUser: vi.fn().mockResolvedValue(undefined),
+        runReminderTurn: vi.fn().mockResolvedValue('ok'),
+      })
+      store.upsertBot({
+        id: 'budget-bot',
+        name: '预算伙伴',
+        enabled: true,
+        larkAppId: 'cli_budget',
+        larkAppSecret: 'sec_budget',
+        defaultWorkingDir: workDir,
+        experimental: {
+          dreaming: {
+            enabled: true,
+            scheduleTime: '03:00',
+            minNewSessions: 1,
+            maxDurationMinutes,
+            deepConsolidation: true,
+            scopes: ['踩坑与排障经验'],
+            cleanupAndCorrect: true,
+          },
+          proactive: {
+            remindersEnabled: true,
+            reminderCreationMode: 'silent',
+            autoCodeEnabled: false,
+            branchPrefix: 'agent/',
+          },
+        },
+      })
+      memory.upsert({
+        botId: 'budget-bot',
+        type: 'feedback',
+        title: '已有核心规范',
+        content: '用于触发阶段二存量验真。',
+        scope: 'bot',
+      })
+      const sessionEventsMap = new Map<string, SessionEvent[]>()
+      for (let i = 0; i < sessionCount; i += 1) {
+        const sid = `sess-budget-${i}`
+        store.upsertManagedSession({
+          sessionId: sid,
+          botId: 'budget-bot',
+          chatId: 'oc_team',
+          routeKey: `budget-bot:oc_team:${sid}`,
+          trigger: 'mention',
+          createdAtMs: 1_700_000_000_000 + i * 1000,
+          lastActivityMs: 1_700_000_000_500 + i * 1000,
+        })
+        sessionEventsMap.set(sid, [
+          {
+            type: 'user/message',
+            time: 1_700_000_000_100 + i * 1000,
+            data: { content: [{ type: 'text', text: `<user_message>请排查第 ${i + 1} 个线上配置问题</user_message>` }] },
+          } as unknown as SessionEvent,
+          {
+            type: 'assistant/message',
+            time: 1_700_000_000_400 + i * 1000,
+            data: { message: { content: [{ type: 'text', text: `已完成第 ${i + 1} 项排查并给出结论。` }] } },
+          } as unknown as SessionEvent,
+        ])
+      }
+      const fakeCtx = {
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        sessions: {
+          get: (id: string) => {
+            const evs = sessionEventsMap.get(id)
+            return evs ? ({ id, snapshotEvents: () => evs } as unknown as Session) : undefined
+          },
+        },
+        agents: {
+          create: vi.fn(async ({ sessionId }: { sessionId: string }) => ({
+            agent: { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'standard' } } },
+            dispose: vi.fn().mockResolvedValue(undefined),
+          })),
+        },
+        get: vi.fn().mockReturnValue(undefined),
+      } as unknown as Context
+      const runtimes = {
+        resolveAgentLaunch: vi.fn().mockResolvedValue({
+          provider: 'mock',
+          model: 'mock-model',
+          mountPreset: vi.fn().mockResolvedValue(undefined),
+        }),
+      } as unknown as RuntimeCatalog
+      const workspaces = {
+        attachSession: vi.fn().mockResolvedValue(undefined),
+        archiveSession: vi.fn().mockResolvedValue(undefined),
+      } as unknown as WorkspaceGrouping
+      return { dataDir, store, memory, reminders, fakeCtx, runtimes, workspaces }
+    }
+
+    // Case 1: Stage 2 overruns 45m total budget -> Stage 3 skipped with explicit reason
+    let fakeNowMs = Date.parse('2026-12-05T03:00:00+08:00')
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNowMs)
+    const h1 = setupBudgetHarness(2, 45)
+    try {
+      const seenStagePrompts: Array<{ stage: string; prompt: string }> = []
+      const dreaming1 = new DreamingService({
+        ctx: h1.fakeCtx,
+        dataDir: h1.dataDir,
+        store: h1.store,
+        memory: h1.memory,
+        getReminders: () => h1.reminders,
+        runtimes: h1.runtimes,
+        workspaces: h1.workspaces,
+        runTurn: vi.fn(async (_agent, content) => {
+          const prompt = content.map((b) => ('text' in b ? b.text : '')).join('\n')
+          const stage = /stage="([^"]+)"/.exec(prompt)?.[1] ?? 'unknown'
+          seenStagePrompts.push({ stage, prompt })
+          if (stage === 'ingest') fakeNowMs += 19 * 60_000
+          if (stage === 'deep_consolidate') fakeNowMs += 32 * 60_000
+          return `${stage} 完成`
+        }),
+      })
+      const st1 = await dreaming1.runForBot('budget-bot', {
+        force: true,
+        now: new Date(fakeNowMs),
+      })
+      expect(seenStagePrompts.map((s) => s.stage)).toEqual(['ingest', 'deep_consolidate'])
+      expect(seenStagePrompts[1]!.prompt).toContain('budget_minutes="15"')
+      expect(seenStagePrompts[1]!.prompt).toContain('预留约 11 分钟')
+      expect(st1.status).toBe('succeeded')
+      expect(st1.proactiveStats?.deepConsolidated).toBe(true)
+      expect(st1.proactiveStats?.openLoopsAudited).toBe(false)
+      expect(st1.proactiveStats?.maxDurationMinutes).toBe(45)
+      expect(st1.proactiveStats?.skippedStages).toEqual([
+        expect.objectContaining({
+          stage: 'proactive_audit',
+          label: '阶段三 · 前瞻盘点',
+          reason: 'duration_budget',
+        }),
+      ])
+      expect(st1.lastSummary).toContain('跳过阶段三')
+      const journal1 = readFileSync(join(h1.dataDir, 'dreaming', 'budget-bot', 'DREAMS.md'), 'utf8')
+      expect(journal1).toContain('- 跳过阶段：阶段三 · 前瞻盘点（已达总时长上限 45m')
+    } finally {
+      h1.reminders.stop()
+      h1.store.close()
+    }
+
+    // Case 2: Stage 1 finishes inside Stage 3's reserved 11m window (35m / 45m) -> skips Stage 2 to preserve Stage 3
+    fakeNowMs = Date.parse('2026-12-05T03:00:00+08:00')
+    const h2 = setupBudgetHarness(2, 45)
+    try {
+      const stages2: string[] = []
+      const dreaming2 = new DreamingService({
+        ctx: h2.fakeCtx,
+        dataDir: h2.dataDir,
+        store: h2.store,
+        memory: h2.memory,
+        getReminders: () => h2.reminders,
+        runtimes: h2.runtimes,
+        workspaces: h2.workspaces,
+        runTurn: vi.fn(async (_agent, content) => {
+          const prompt = content.map((b) => ('text' in b ? b.text : '')).join('\n')
+          const stage = /stage="([^"]+)"/.exec(prompt)?.[1] ?? 'unknown'
+          stages2.push(stage)
+          if (stage === 'ingest') fakeNowMs += 35 * 60_000
+          if (stage === 'proactive_audit') fakeNowMs += 5 * 60_000
+          return `${stage} 完成`
+        }),
+      })
+      const st2 = await dreaming2.runForBot('budget-bot', {
+        force: true,
+        now: new Date(fakeNowMs),
+      })
+      expect(stages2).toEqual(['ingest', 'proactive_audit'])
+      expect(st2.proactiveStats?.deepConsolidated).toBe(false)
+      expect(st2.proactiveStats?.openLoopsAudited).toBe(true)
+      expect(st2.proactiveStats?.skippedStages).toEqual([
+        expect.objectContaining({
+          stage: 'deep_consolidate',
+          reason: 'reserved_for_next_stage',
+        }),
+      ])
+      expect(st2.lastSummary).toContain('跳过阶段二')
+    } finally {
+      h2.reminders.stop()
+      h2.store.close()
+    }
+
+    // Case 3: Multi-batch Stage 1 hits stage1CutoffMs (21m / 45m) -> defers batch 2 and runs Stage 2 + 3
+    fakeNowMs = Date.parse('2026-12-05T03:00:00+08:00')
+    const h3 = setupBudgetHarness(18, 45)
+    try {
+      const stages3: string[] = []
+      const dreaming3 = new DreamingService({
+        ctx: h3.fakeCtx,
+        dataDir: h3.dataDir,
+        store: h3.store,
+        memory: h3.memory,
+        getReminders: () => h3.reminders,
+        runtimes: h3.runtimes,
+        workspaces: h3.workspaces,
+        runTurn: vi.fn(async (_agent, content) => {
+          const prompt = content.map((b) => ('text' in b ? b.text : '')).join('\n')
+          const stage = /stage="([^"]+)"/.exec(prompt)?.[1] ?? 'unknown'
+          stages3.push(stage)
+          if (stage === 'ingest') fakeNowMs += 22 * 60_000
+          if (stage === 'deep_consolidate') fakeNowMs += 8 * 60_000
+          if (stage === 'proactive_audit') fakeNowMs += 4 * 60_000
+          return `${stage} 完成`
+        }),
+      })
+      const st3 = await dreaming3.runForBot('budget-bot', {
+        force: true,
+        now: new Date(fakeNowMs),
+      })
+      expect(stages3).toEqual(['ingest', 'deep_consolidate', 'proactive_audit'])
+      expect(st3.proactiveStats?.batchesRun).toBe(1)
+      expect(st3.proactiveStats?.backlogRemaining).toBe(3)
+      expect(st3.proactiveStats?.skippedStages).toEqual([
+        expect.objectContaining({
+          stage: 'ingest',
+          reason: 'reserved_for_next_stage',
+        }),
+      ])
+      expect(st3.lastSummary).toContain('阶段一未排空')
+    } finally {
+      h3.reminders.stop()
+      h3.store.close()
+      nowSpy.mockRestore()
+    }
+  })
 })

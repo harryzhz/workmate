@@ -10,6 +10,7 @@ import {
 import { bridgeApi } from '../api.js'
 import { DEFAULT_DREAMING_SCOPES, REMINDER_CREATION_MODES } from '../presets.js'
 import { formatTime } from '../state.js'
+import { formatDreamSkippedBadgeText } from '../views/dreaming-history-model.js'
 import type {
   BotDreamingConfig,
   BotExperimentalConfig,
@@ -42,6 +43,7 @@ export interface DreamStatusPresentation {
   readonly dot: StateDotState
   readonly title: string
   readonly detail?: string
+  readonly warningDetail?: string
   readonly isError?: boolean
 }
 
@@ -112,14 +114,23 @@ export function buildDreamStatusPresentation(
           ? `已整理 ${count} 个会话（${batchesRun} 批）`
           : `已整理 ${count} 个会话`
         : null
+    const skippedStages = dreamState.proactiveStats?.skippedStages ?? []
+    const skippedBadge = formatDreamSkippedBadgeText(skippedStages)
+    const missingSkipTag = Boolean(skippedBadge && !mutationTag.includes(skippedBadge))
+    const warningDetail =
+      skippedStages.length > 0
+        ? skippedStages.map((s) => `${s.label}：${s.detail}`).join('；')
+        : ''
     const titleParts = [
       timeLabel ? `最近整理 ${timeLabel}` : '最近整理已完成',
       countLabel,
       mutationTag || null,
+      missingSkipTag ? skippedBadge : null,
     ].filter(Boolean)
     return {
-      dot: 'done',
+      dot: skippedStages.length > 0 ? 'warning' : 'done',
       title: titleParts.join(' · '),
+      ...(warningDetail ? { warningDetail } : {}),
       ...(detail ? { detail } : {}),
     }
   }
@@ -284,6 +295,15 @@ export function ExperimentalSection({
                   </button>
                 )}
               </div>
+              {statusView.warningDetail && (
+                <div
+                  className="fb-dream-status-note"
+                  data-warning=""
+                  title={statusView.warningDetail}
+                >
+                  {statusView.warningDetail}
+                </div>
+              )}
               {statusView.detail && (
                 <div className="fb-dream-status-note" title={statusView.detail}>
                   {statusView.detail}
@@ -373,6 +393,23 @@ export function ExperimentalSection({
                 })
               }
               suffix="条"
+            />
+          </SettingRow>
+          <SettingRow
+            title="单次时长上限"
+            desc="软预算上限，达到后跳过尚未开始的阶段，并自动为阶段三预留执行窗口"
+          >
+            <NumberField
+              value={dreaming.maxDurationMinutes ?? 45}
+              min={5}
+              max={180}
+              step={15}
+              onChange={(maxDurationMinutes) =>
+                patchDreaming({
+                  maxDurationMinutes: Math.min(180, Math.max(5, Math.floor(maxDurationMinutes))),
+                })
+              }
+              suffix="分钟"
             />
           </SettingRow>
 

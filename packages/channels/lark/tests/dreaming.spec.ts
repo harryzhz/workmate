@@ -3,12 +3,17 @@ import {
   BotDreamingConfigSchema,
   DEFAULT_BOT_DREAMING_CONFIG,
   DEFAULT_BOT_PROACTIVE_CONFIG,
+  LarkDreamProactiveStatsSchema,
+  MAX_DREAMING_MAX_DURATION_MINUTES,
+  MIN_DREAMING_MAX_DURATION_MINUTES,
   composeDreamDeepConsolidationPrompt,
   composeDreamExecutionPrompt,
   composeDreamProactivePrompt,
+  computeDreamStageBudgetPlan,
   extractLarkContextMeta,
   extractMemoryFileRefs,
   findSimilarMemoryPairs,
+  formatDreamSkippedBadge,
   matchMemoriesToRepoDiffs,
   renderMemoryAuditReport,
   renderMemoryMarkdownProjection,
@@ -296,5 +301,126 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
     expect(md).toContain('## 项目决策 (`project` · 20)')
     expect(md).toContain('## 外部参考 (`reference` · 20)')
     expect(md).not.toContain('因展示预算截断')
+  })
+
+  it('splits wall-clock budget across stages, exposes skip badge formatting, and injects Stage 2 budget hint', () => {
+    expect(MIN_DREAMING_MAX_DURATION_MINUTES).toBe(5)
+    expect(MAX_DREAMING_MAX_DURATION_MINUTES).toBe(180)
+    expect(BotDreamingConfigSchema.parse({ maxDurationMinutes: 180 }).maxDurationMinutes).toBe(180)
+    expect(() => BotDreamingConfigSchema.parse({ maxDurationMinutes: 4 })).toThrow()
+    expect(() => BotDreamingConfigSchema.parse({ maxDurationMinutes: 181 })).toThrow()
+
+    // Short budget (<15m) stays unsplit
+    expect(
+      computeDreamStageBudgetPlan({
+        maxDurationMinutes: 10,
+        hasDeepStage: true,
+        hasProactiveStage: true,
+      }),
+    ).toEqual({
+      maxDurationMinutes: 10,
+      totalBudgetMs: 600_000,
+      proactiveReserveMinutes: 0,
+      deepReserveMinutes: 0,
+      stage1CutoffMs: 600_000,
+      deepStartCutoffMs: 600_000,
+    })
+
+    // 45m full 3-stage plan reserves 11m for Stage 3 and 13m for Stage 2
+    expect(
+      computeDreamStageBudgetPlan({
+        maxDurationMinutes: 45,
+        hasDeepStage: true,
+        hasProactiveStage: true,
+      }),
+    ).toEqual({
+      maxDurationMinutes: 45,
+      totalBudgetMs: 45 * 60_000,
+      proactiveReserveMinutes: 11,
+      deepReserveMinutes: 13,
+      stage1CutoffMs: 21 * 60_000,
+      deepStartCutoffMs: 34 * 60_000,
+    })
+
+    // 180m full 3-stage plan caps reserves at 20m (Stage 3) and 25m (Stage 2)
+    expect(
+      computeDreamStageBudgetPlan({
+        maxDurationMinutes: 180,
+        hasDeepStage: true,
+        hasProactiveStage: true,
+      }),
+    ).toEqual({
+      maxDurationMinutes: 180,
+      totalBudgetMs: 180 * 60_000,
+      proactiveReserveMinutes: 20,
+      deepReserveMinutes: 25,
+      stage1CutoffMs: 135 * 60_000,
+      deepStartCutoffMs: 160 * 60_000,
+    })
+
+    // When Stage 3 is disabled, Stage 2 gets full remainder up to totalBudgetMs
+    expect(
+      computeDreamStageBudgetPlan({
+        maxDurationMinutes: 45,
+        hasDeepStage: true,
+        hasProactiveStage: false,
+      }),
+    ).toMatchObject({
+      proactiveReserveMinutes: 0,
+      deepReserveMinutes: 13,
+      stage1CutoffMs: 32 * 60_000,
+      deepStartCutoffMs: 45 * 60_000,
+    })
+
+    expect(formatDreamSkippedBadge(undefined)).toBe('')
+    expect(formatDreamSkippedBadge([{ stage: 'proactive_audit' }])).toBe('跳过阶段三')
+    expect(formatDreamSkippedBadge([{ stage: 'deep_consolidate' }])).toBe('跳过阶段二')
+    expect(formatDreamSkippedBadge([{ stage: 'ingest' }])).toBe('阶段一未排空')
+    expect(
+      formatDreamSkippedBadge([{ stage: 'ingest' }, { stage: 'proactive_audit' }]),
+    ).toBe('跳过 2 个阶段')
+
+    // Backward-compatible schema parsing with optional maxDurationMinutes & skippedStages
+    const parsed = LarkDreamProactiveStatsSchema.parse({
+      batchesRun: 3,
+      backlogRemaining: 0,
+      remindersCreated: 0,
+      worktreesCreated: 0,
+      deepConsolidated: true,
+      openLoopsAudited: false,
+      maxDurationMinutes: 45,
+      skippedStages: [
+        {
+          stage: 'proactive_audit',
+          label: '阶段三 · 前瞻盘点',
+          reason: 'duration_budget',
+          detail: '已达总时长上限 45m（已用 51m 26s），跳过前瞻盘点',
+        },
+      ],
+    })
+    expect(parsed.maxDurationMinutes).toBe(45)
+    expect(parsed.skippedStages).toHaveLength(1)
+
+    const legacyParsed = LarkDreamProactiveStatsSchema.parse({
+      deepConsolidated: true,
+      openLoopsAudited: false,
+    })
+    expect(legacyParsed.skippedStages).toBeUndefined()
+
+    const budgetedPrompt = composeDreamDeepConsolidationPrompt({
+      botId: 'dev-bot',
+      botName: '研发助手',
+      workingDir: '/Users/demo/demo-service',
+      currentDateIso: '2026-12-05',
+      memoryMarkdownPath: '/Users/demo/.workmate/workmate/memory/dev-bot/MEMORY.md',
+      memoryAuditPath: '/Users/demo/.workmate/workmate/dreaming/dev-bot/memory-audit.md',
+      activeMemoryCount: 40,
+      stageBudgetMinutes: 15,
+      reservedForProactiveMinutes: 11,
+      config: { ...DEFAULT_BOT_DREAMING_CONFIG, enabled: true },
+    })
+    expect(budgetedPrompt).toContain('budget_minutes="15"')
+    expect(budgetedPrompt).toContain('约 15 分钟内')
+    expect(budgetedPrompt).toContain('预留约 11 分钟')
   })
 })
