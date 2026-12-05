@@ -6,6 +6,7 @@ import type {
   LarkGroupTraffic,
   LarkHourlyBucket,
 } from '../types.js'
+import { isInternalChatId, isReadableChatName } from './chat-target-resolver.js'
 import type { ConfigRepo } from './config-repo.js'
 import type { BridgeDatabase } from './database.js'
 
@@ -133,11 +134,19 @@ export class TelemetryRepo {
           JSON.stringify(latencies),
         )
 
-      // 3. Group traffic upsert
-      if (input.chatId && (input.kind === 'inbound' || input.kind === 'replied')) {
+      // 3. Group traffic upsert (exclude synthetic internal chats such as `dream:internal`)
+      if (
+        input.chatId &&
+        !isInternalChatId(input.chatId) &&
+        (input.kind === 'inbound' || input.kind === 'replied')
+      ) {
         const gKey = buildGroupKey(input.botId, input.chatId)
-        const knownName =
-          input.chatName || this.config.resolveChatName(input.botId, input.chatId) || input.chatId
+        const resolvedName =
+          (isReadableChatName(input.chatName, input.chatId) ? input.chatName!.trim() : undefined) ||
+          this.config.resolveChatName(input.botId, input.chatId)
+        const readableName =
+          resolvedName && isReadableChatName(resolvedName, input.chatId) ? resolvedName : ''
+        const initialName = readableName || input.chatId
         this.db
           .prepare(
             `INSERT INTO group_traffic (
@@ -153,12 +162,12 @@ export class TelemetryRepo {
             gKey,
             input.botId,
             input.chatId,
-            knownName,
+            initialName,
             input.kind === 'inbound' ? 1 : 0,
             input.kind === 'replied' ? 1 : 0,
             now,
-            input.chatName ?? '',
-            input.chatName ?? knownName,
+            readableName,
+            readableName || initialName,
           )
       }
     })

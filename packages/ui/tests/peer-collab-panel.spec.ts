@@ -102,7 +102,7 @@ describe('PeerCollabPanel helpers & observability labels', () => {
       },
       recent: [],
     }
-    expect(formatPeerCollabSubhead(emptyPayload)).toBe('2 GROUPS ENABLED · 0 EVENTS')
+    expect(formatPeerCollabSubhead(emptyPayload)).toBe('已启用 2 群')
 
     const activePayload: PeerCollabObservabilityPayload = {
       ...emptyPayload,
@@ -125,7 +125,7 @@ describe('PeerCollabPanel helpers & observability labels', () => {
       recent: SAMPLE_EVENTS,
     }
     expect(formatPeerCollabSubhead(activePayload)).toBe(
-      '4 EVENTS · LOCAL 50% · ASK AVG 1.85s · 1 TIMEOUT · 1 ERR',
+      '4 次 · 同机 50% · 问询均耗 1.85s · 异常 1',
     )
 
     const highTimeoutPayload: PeerCollabObservabilityPayload = {
@@ -143,12 +143,19 @@ describe('PeerCollabPanel helpers & observability labels', () => {
     expect(isHighPeerAskTimeoutRate(highTimeoutPayload.totals)).toBe(true)
     expect(isHighPeerAskTimeoutRate(activePayload.totals)).toBe(false)
     expect(formatPeerCollabSubhead(highTimeoutPayload)).toBe(
-      '10 EVENTS · LOCAL 20% · ASK AVG 1.85s · 6 TIMEOUT (86%)',
+      '10 次 · 同机 20% · 问询均耗 1.85s',
     )
 
     expect(formatPeerCollabRouteLabel(SAMPLE_EVENTS[0]!)).toBe('Alpha → Beta')
     expect(formatPeerCollabRouteLabel(SAMPLE_EVENTS[2]!)).toBe('Alpha → RemoteLead')
     expect(formatPeerCollabRouteLabel(SAMPLE_EVENTS[3]!)).toBe('Alpha')
+    expect(
+      formatPeerCollabRouteLabel({
+        fromBotId: 'bot-a',
+        fromBotName: 'Alpha',
+        toOpenId: 'ou_unknown_remote_001',
+      }),
+    ).toBe('Alpha → 外部伙伴')
   })
 
   it('resolves timeout and unknown statuses safely without throwing', () => {

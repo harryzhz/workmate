@@ -44,9 +44,35 @@ export interface PeerCollabSummaryTotals {
   readonly avgAskDurationMs: number | null
 }
 
+export interface PeerCollabRouteAgg {
+  readonly fromBotId: string
+  readonly toBotId?: string
+  readonly toOpenId?: string
+  readonly total: number
+  readonly handoff: number
+  readonly ask: number
+  readonly timeout: number
+  readonly error: number
+  readonly avgAskDurationMs: number | null
+}
+
 export interface PeerCollabSummaryResult {
   readonly totals: PeerCollabSummaryTotals
+  readonly routes: readonly PeerCollabRouteAgg[]
   readonly recent: readonly PeerCollabEventRecord[]
+}
+
+interface PeerCollabRouteRow {
+  readonly from_bot_id: string
+  readonly to_bot_id: string | null
+  readonly to_open_id: string | null
+  readonly cnt: number
+  readonly handoff_cnt: number
+  readonly ask_cnt: number
+  readonly timeout_cnt: number
+  readonly error_cnt: number
+  readonly sum_dur_ms: number | null
+  readonly dur_cnt: number
 }
 
 interface PeerCollabAggRow {
@@ -281,6 +307,41 @@ export class PeerCollabRepo {
       }
     }
 
+    const routeRows = this.db
+      .prepare(
+        `SELECT from_bot_id,
+                NULLIF(COALESCE(to_bot_id, ''), '') AS to_bot_id,
+                NULLIF(COALESCE(to_open_id, ''), '') AS to_open_id,
+                COUNT(*) AS cnt,
+                SUM(CASE WHEN kind = 'handoff' THEN 1 ELSE 0 END) AS handoff_cnt,
+                SUM(CASE WHEN kind = 'ask' THEN 1 ELSE 0 END) AS ask_cnt,
+                SUM(CASE WHEN status = 'timeout' THEN 1 ELSE 0 END) AS timeout_cnt,
+                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_cnt,
+                SUM(CASE WHEN kind = 'ask' AND duration_ms IS NOT NULL THEN duration_ms ELSE 0 END) AS sum_dur_ms,
+                SUM(CASE WHEN kind = 'ask' AND duration_ms IS NOT NULL THEN 1 ELSE 0 END) AS dur_cnt
+           FROM peer_collab_events
+           ${whereSql}
+           GROUP BY from_bot_id, COALESCE(to_bot_id, ''), COALESCE(to_open_id, '')
+           ORDER BY cnt DESC, from_bot_id ASC
+           LIMIT 8`,
+      )
+      .all(...params) as unknown as PeerCollabRouteRow[]
+
+    const routes: PeerCollabRouteAgg[] = routeRows.map((r) => {
+      const dCnt = Number(r.dur_cnt) || 0
+      return {
+        fromBotId: r.from_bot_id,
+        ...(r.to_bot_id ? { toBotId: r.to_bot_id } : {}),
+        ...(r.to_open_id ? { toOpenId: r.to_open_id } : {}),
+        total: Number(r.cnt) || 0,
+        handoff: Number(r.handoff_cnt) || 0,
+        ask: Number(r.ask_cnt) || 0,
+        timeout: Number(r.timeout_cnt) || 0,
+        error: Number(r.error_cnt) || 0,
+        avgAskDurationMs: dCnt > 0 ? Math.round((Number(r.sum_dur_ms) || 0) / dCnt) : null,
+      }
+    })
+
     const limit = Math.max(1, Math.min(Math.floor(options.limit ?? 30) || 30, 100))
     const recent = this.listEvents({
       ...(options.chatId ? { chatId: options.chatId } : {}),
@@ -306,6 +367,7 @@ export class PeerCollabRepo {
         cancelled,
         avgAskDurationMs: askDurCnt > 0 ? Math.round(askDurSum / askDurCnt) : null,
       },
+      routes,
       recent,
     }
   }

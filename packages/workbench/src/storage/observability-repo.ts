@@ -17,6 +17,7 @@ import type {
   TelemetrySenderProfileRecord,
   TelemetryUsageEventInput,
 } from '../observability-types.js'
+import type { ChatTargetResolver } from './chat-target-resolver.js'
 import type { ConfigRepo } from './config-repo.js'
 import type { BridgeDatabase } from './database.js'
 
@@ -236,6 +237,7 @@ export class ObservabilityRepo {
   constructor(
     private readonly db: BridgeDatabase,
     private readonly config: ConfigRepo,
+    private readonly targetResolver?: ChatTargetResolver,
   ) {}
 
   private invalidateAggregateCache(): void {
@@ -1250,7 +1252,12 @@ export class ObservabilityRepo {
     const models = buildModelBreakdown(currentRows, current.totalTokens)
     const agents = buildAgentBreakdown(currentRows, current.totalTokens)
     const triggers = buildTriggerBreakdown(currentRows)
-    const listeners = buildListenerSummary(this.config, currentRows, { botId, chatId, senderId })
+    const listeners = buildListenerSummary(
+      this.config,
+      currentRows,
+      { botId, chatId, senderId },
+      this.targetResolver,
+    )
     const errors = buildErrorBreakdown(currentRows)
     const heatmap = this.resolveHeatmap({
       spec,
@@ -1262,7 +1269,12 @@ export class ObservabilityRepo {
       senderResolver,
     })
     const botStats = buildBotStatsMap(currentRows)
-    const chatRanking = buildChatRanking(this.config, currentRows)
+    const chatRanking = buildChatRanking(
+      this.config,
+      currentRows,
+      senderResolver,
+      this.targetResolver,
+    )
     const senderRanking = buildSenderRanking(this.config, currentRows, senderResolver)
     const chatFilterOptions = buildChatFilterOptions(this.config, botId)
 
@@ -1552,8 +1564,18 @@ export class ObservabilityRepo {
     return {
       fromMs,
       toMs,
-      current: buildListenerSummary(this.config, currentRows, { botId, chatId: '', senderId: '' }),
-      previous: buildListenerSummary(this.config, previousRows, { botId, chatId: '', senderId: '' }),
+      current: buildListenerSummary(
+        this.config,
+        currentRows,
+        { botId, chatId: '', senderId: '' },
+        this.targetResolver,
+      ),
+      previous: buildListenerSummary(
+        this.config,
+        previousRows,
+        { botId, chatId: '', senderId: '' },
+        this.targetResolver,
+      ),
     }
   }
 
