@@ -578,3 +578,4 @@ export {
   type TierRoutingTarget,
   type TierRoutingTierConfig,
 } from './types.js'
+export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'

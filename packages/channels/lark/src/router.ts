@@ -41,10 +41,7 @@ import {
   type SubstituteTarget,
 } from './types.js'
 import { describeWorkdayReason, type WorkdayInfo } from './workday.js'
-
-function escapeXmlAttr(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
+import { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
 function unwrapSystemReminder(block: string): string {
   const trimmed = block.trim()
@@ -234,15 +231,6 @@ export interface PrefetchedQuotedMessageSummary {
   readonly imageCount: number
   readonly attachedImageCount: number
   readonly hasUnfetchedResources?: boolean
-}
-
-function unescapeXmlAttr(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
 }
 
 /**

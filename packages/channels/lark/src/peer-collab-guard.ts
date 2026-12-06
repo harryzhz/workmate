@@ -4,6 +4,7 @@ import {
   type GroupCollabConfig,
   type PeerCollabTurnMeta,
 } from './peer-collab-types.js'
+import { escapeXmlAttr } from './xml-attr.js'
 
 export interface BotMentionGuardGroupLike {
   readonly collab?: GroupCollabConfig
@@ -40,14 +41,6 @@ export type BotDirectMentionVerdict =
         | 'peer_collab_sender_not_allowed'
         | 'peer_collab_hop_limit'
     }
-
-function escapeXmlAttr(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-}
 
 /**
  * Canonical thread anchor used to scope peer-collaboration hop counting and
