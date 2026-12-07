@@ -30,7 +30,7 @@ import {
   type SandboxCommandRunner,
 } from '../src/identity/index.js'
 import { handleIdentitySlashAuth } from '../src/identity/slash-auth.js'
-import { attemptMidTurnSteer } from '../src/inbound/turn-steer.js'
+import { attemptMidTurnSteer, STEER_QUEUED_REACTION_EMOJI } from '../src/inbound/turn-steer.js'
 import {
   TurnStateRegistry,
   buildExecutingTurnContext,
@@ -1519,6 +1519,16 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       expect(bobSteered).toBe(false)
       expect(trySteerActiveTurn).not.toHaveBeenCalled()
       expect(registry.getExecutingTurnContext('sess-steer-1')?.batchSenderUnionIds).toEqual(['on_alice'])
+      expect((host as { store: { recordEvent: ReturnType<typeof vi.fn> } }).store.recordEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'lifecycle',
+          sessionId: 'sess-steer-1',
+          summary: expect.stringContaining('跨成员身份隔离'),
+        }),
+      )
+      expect(
+        (transport as { addReaction: ReturnType<typeof vi.fn> }).addReaction,
+      ).toHaveBeenCalledWith(bobMsg.messageId, STEER_QUEUED_REACTION_EMOJI)
 
       // 2. Same sender (Alice) succeeds with mid-turn steer and remains a single untainted actor
       const aliceSteered = await attemptMidTurnSteer({
