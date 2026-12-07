@@ -45,7 +45,12 @@ export async function handleMemoryCommand({
   if (sub === 'get') {
     const memoryId = positionals[2]
     if (!memoryId) throw new Error('用法：workmate memory get <memoryId>')
-    printJson(await apiRequest(endpoint, 'GET', `/memory/${encodeURIComponent(memoryId)}`))
+    const params = new URLSearchParams()
+    if (sessionId) params.set('sessionId', sessionId)
+    const qs = params.toString()
+    printJson(
+      await apiRequest(endpoint, 'GET', `/memory/${encodeURIComponent(memoryId)}${qs ? `?${qs}` : ''}`),
+    )
     return
   }
 

@@ -81,26 +81,67 @@ function resolveMemorySessionIdentity(
   }
 }
 
+interface SessionContextHints {
+  readonly bound: boolean
+  readonly source?: string
+  readonly botId?: string
+  readonly chatId?: string
+  readonly workingDir?: string
+}
+
+function resolveMemoryRawSessionId(
+  url: URL,
+  request: { readonly sessionId?: string },
+): string | undefined {
+  return url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+}
+
 function resolveSessionContextHints(
   manager: LarkBridgeManager,
   sessionId?: string,
   externalSessionId?: string,
-): { readonly bound: boolean; readonly botId?: string; readonly chatId?: string; readonly workingDir?: string } {
+): SessionContextHints {
   const cleanSid = sessionId?.trim()
   const cleanExt = externalSessionId?.trim()
   if (!cleanSid && !cleanExt) return { bound: false }
   const resolved = manager.resolveAgentContext(cleanSid, cleanExt) as {
     bound?: boolean
+    source?: string
     botId?: string
     chatId?: string
     workingDir?: string
   }
   return {
     bound: resolved.bound === true || (resolved.bound === undefined && Boolean(resolved.botId)),
+    ...(resolved.source ? { source: resolved.source } : {}),
     ...(resolved.botId ? { botId: resolved.botId } : {}),
     ...(resolved.chatId ? { chatId: resolved.chatId } : {}),
     ...(resolved.workingDir ? { workingDir: resolved.workingDir } : {}),
   }
+}
+
+function isDreamingMemoryCaller(
+  manager: LarkBridgeManager,
+  identity: ResolvedCliSessionIdentity,
+  hints?: SessionContextHints,
+): boolean {
+  if (hints?.source === 'dreaming_session') return true
+  const sid = identity.canonicalSessionId
+  if (!sid) return false
+  if (manager.dreaming?.getDreamingIdentityContext?.(sid)) return true
+  return manager.store.getManagedSession?.(sid)?.trigger === 'dreaming'
+}
+
+function shouldRecordMemoryRecall(input: {
+  readonly isCliAuthenticated: boolean
+  readonly url: URL
+  readonly manager: LarkBridgeManager
+  readonly identity: ResolvedCliSessionIdentity
+  readonly hints?: SessionContextHints
+}): boolean {
+  if (!input.isCliAuthenticated) return false
+  if (input.url.searchParams.get('recordRecall') === '0') return false
+  return !isDreamingMemoryCaller(input.manager, input.identity, input.hints)
 }
 
 function resolveEffectiveScopeId(
@@ -123,7 +164,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     handler: ({ manager, url, request, auth }) => {
       const memory = manager.memory
       const externalSessionId = request.externalSessionId
-      const rawSessionId = url.searchParams.get('sessionId')?.trim() || undefined
+      const rawSessionId = resolveMemoryRawSessionId(url, request)
       const identity = resolveMemorySessionIdentity(manager, rawSessionId, externalSessionId)
       const explicitBotId = url.searchParams.get('botId')?.trim() || undefined
       const hints = identity.provided
@@ -163,7 +204,14 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
           : undefined
 
       const recordRecall =
-        auth.isCliAuthenticated && Boolean(query) && url.searchParams.get('recordRecall') !== '0'
+        Boolean(query) &&
+        shouldRecordMemoryRecall({
+          isCliAuthenticated: auth.isCliAuthenticated,
+          url,
+          manager,
+          identity,
+          hints,
+        })
       const page = memory.listPage(
         {
           ...(botId ? { botId } : {}),
@@ -198,7 +246,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     handler: ({ manager, url, request }) => {
       const memory = manager.memory
       const externalSessionId = request.externalSessionId
-      const rawSessionId = url.searchParams.get('sessionId')?.trim() || undefined
+      const rawSessionId = resolveMemoryRawSessionId(url, request)
       const identity = resolveMemorySessionIdentity(manager, rawSessionId, externalSessionId)
       const explicitBotId = url.searchParams.get('botId')?.trim() || undefined
       const hints = identity.provided
@@ -279,8 +327,19 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/memory/:id',
     policy: 'owner_or_cli',
-    handler: ({ manager, url, params }) => {
-      const recordRecall = url.searchParams.get('recordRecall') !== '0'
+    handler: ({ manager, url, request, auth, params }) => {
+      const rawSessionId = resolveMemoryRawSessionId(url, request)
+      const identity = resolveMemorySessionIdentity(manager, rawSessionId, request.externalSessionId)
+      const hints = identity.provided
+        ? resolveSessionContextHints(manager, rawSessionId, request.externalSessionId)
+        : undefined
+      const recordRecall = shouldRecordMemoryRecall({
+        isCliAuthenticated: auth.isCliAuthenticated,
+        url,
+        manager,
+        identity,
+        hints,
+      })
       const includeLineage = url.searchParams.get('includeLineage') === '1'
       const entry = manager.memory.get(params.id!, { recordRecall })
       if (!entry) {

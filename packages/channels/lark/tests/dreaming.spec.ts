@@ -5,6 +5,7 @@ import {
   DEFAULT_BOT_PROACTIVE_CONFIG,
   LarkDreamProactiveStatsSchema,
   MAX_DREAMING_MAX_DURATION_MINUTES,
+  MEMORY_MARKDOWN_MAX_CHARS,
   MIN_DREAMING_MAX_DURATION_MINUTES,
   composeDreamDeepConsolidationPrompt,
   composeDreamExecutionPrompt,
@@ -14,7 +15,10 @@ import {
   extractMemoryFileRefs,
   findSimilarMemoryPairs,
   formatDreamSkippedBadge,
+  isFilesystemRootPath,
+  listWorkspaceAncestorPaths,
   matchMemoriesToRepoDiffs,
+  matchWorkspaceScope,
   renderMemoryAuditReport,
   renderMemoryMarkdownProjection,
   truncateSessionTranscriptHeadTail,
@@ -277,11 +281,14 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
     expect(stage2).toContain('git -C <repo> show <remoteRef>:<文件路径>')
     expect(stage2).toContain('容量超限强压缩（当前 105 / 100 条，超额 5 条）')
 
-    // Compact MEMORY.md index renders 80 entries across all 4 semantic categories without truncating later categories
+    // Compact MEMORY.md index renders 110 entries (including workspace-scoped paths) without truncating later categories
+    expect(MEMORY_MARKDOWN_MAX_CHARS).toBe(24_000)
     const types: Array<LarkMemoryEntry['type']> = ['feedback', 'user', 'project', 'reference']
-    const bulkEntries = Array.from({ length: 80 }, (_, idx) =>
+    const bulkEntries = Array.from({ length: 112 }, (_, idx) =>
       makeEntry({
         id: `mem-bulk-${String(idx).padStart(3, '0')}`,
+        scope: idx % 3 === 0 ? 'workspace' : 'bot',
+        scopeId: idx % 3 === 0 ? '/Users/demo/repos/service-a' : '',
         type: types[idx % types.length]!,
         title: `核心约定与决策索引条目 ${idx + 1}`,
         content: `详细背景正文：这是一段超过两百字的背景描述，用于验证索引化镜像仅保留简短一句话钩子而不会把整篇正文倾倒进索引文件导致后续大类被截断，编号 ${idx + 1}。`.repeat(
@@ -296,11 +303,36 @@ describe('Auto-Dream v2 protocol helpers & defaults', () => {
       entries: bulkEntries,
       generatedAtMs: nowMs,
     })
-    expect(md).toContain('## 纠偏与规范 (`feedback` · 20)')
-    expect(md).toContain('## 用户偏好 (`user` · 20)')
-    expect(md).toContain('## 项目决策 (`project` · 20)')
-    expect(md).toContain('## 外部参考 (`reference` · 20)')
+    expect(md).toContain('## 纠偏与规范 (`feedback` · 28)')
+    expect(md).toContain('## 用户偏好 (`user` · 28)')
+    expect(md).toContain('## 项目决策 (`project` · 28)')
+    expect(md).toContain('## 外部参考 (`reference` · 28)')
     expect(md).not.toContain('因展示预算截断')
+  })
+
+  it('matches workspace scopes across parent/child directories strictly on path-segment boundaries', () => {
+    expect(matchWorkspaceScope('/Users/demo/suite', '/Users/demo/suite/')).toBe('exact')
+    expect(matchWorkspaceScope('/Users/demo/suite/sub-repo', '/Users/demo/suite')).toBe('related')
+    expect(matchWorkspaceScope('/Users/demo/suite', '/Users/demo/suite/sub-repo/pkg')).toBe('related')
+    // Sibling / prefix-adjacent directories must stay isolated
+    expect(matchWorkspaceScope('/Users/demo/suite-v2', '/Users/demo/suite')).toBe('none')
+    expect(matchWorkspaceScope('/Users/demo/suite0', '/Users/demo/suite')).toBe('none')
+    expect(matchWorkspaceScope('/Users/demo/suite.git', '/Users/demo/suite')).toBe('none')
+    expect(matchWorkspaceScope('/Users/demo/suite/repo-a', '/Users/demo/suite/repo-b')).toBe('none')
+    // Filesystem roots only match themselves and never wildcard-expand
+    expect(isFilesystemRootPath('/')).toBe(true)
+    expect(isFilesystemRootPath('C:/')).toBe(true)
+    expect(isFilesystemRootPath('/Users/demo')).toBe(false)
+    expect(matchWorkspaceScope('/', '/')).toBe('exact')
+    expect(matchWorkspaceScope('/', '/Users/demo/suite')).toBe('none')
+    expect(matchWorkspaceScope('/Users/demo/suite', '/')).toBe('none')
+    expect(listWorkspaceAncestorPaths('/Users/demo/suite/sub-repo')).toEqual([
+      '/Users/demo/suite',
+      '/Users/demo',
+      '/Users',
+    ])
+    expect(listWorkspaceAncestorPaths('/repo')).toEqual([])
+    expect(listWorkspaceAncestorPaths('/')).toEqual([])
   })
 
   it('splits wall-clock budget across stages, exposes skip badge formatting, and injects Stage 2 budget hint', () => {

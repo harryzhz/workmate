@@ -6,6 +6,8 @@ import {
   LarkMemoryTypeSchema,
   MEMORY_MAX_CONTENT_CHARS,
   MEMORY_MAX_TITLE_CHARS,
+  isFilesystemRootPath,
+  listWorkspaceAncestorPaths,
   normalizeMemoryScopeId,
   normalizeMemoryTags,
   normalizeMemoryTitleKey,
@@ -217,8 +219,19 @@ export class MemoryRepo {
     if (context.workingDir) {
       const normalizedDir = normalizeMemoryScopeId('workspace', context.workingDir)
       if (normalizedDir) {
-        scopePredicates.push("(scope = 'workspace' AND scope_id = ?)")
+        const workspaceClauses: string[] = ['scope_id = ?']
         params.push(normalizedDir)
+        if (!isFilesystemRootPath(normalizedDir)) {
+          // Match proper descendants (`<dir>/...`) via case-sensitive B-tree range scan ('/' = 0x2F, '0' = 0x30).
+          workspaceClauses.push('(scope_id > ? AND scope_id < ?)')
+          params.push(`${normalizedDir}/`, `${normalizedDir}0`)
+          const ancestors = listWorkspaceAncestorPaths(normalizedDir)
+          if (ancestors.length > 0) {
+            workspaceClauses.push(`scope_id IN (${ancestors.map(() => '?').join(', ')})`)
+            params.push(...ancestors)
+          }
+        }
+        scopePredicates.push(`(scope = 'workspace' AND (${workspaceClauses.join(' OR ')}))`)
       }
     }
 

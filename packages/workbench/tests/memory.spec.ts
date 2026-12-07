@@ -985,4 +985,331 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
 
     store.close()
   })
+
+  it('exempts Dreaming sessions and non-CLI Owner views from recallCount while preserving interactive CLI recall tracking', async () => {
+    const dataDir = makeTempDir('lark-mem-dream-recall-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    store.upsertBot({
+      id: 'dream-bot',
+      name: '整理测试助手',
+      enabled: true,
+      larkAppId: 'cli_dream_test',
+      larkAppSecret: 'sec_dream_test',
+      defaultWorkingDir: dataDir,
+    })
+    store.upsertManagedSession({
+      sessionId: 'sess-dream-managed',
+      botId: 'dream-bot',
+      chatId: 'dream:internal',
+      routeKey: 'dream:dream-bot',
+      trigger: 'dreaming',
+      createdAtMs: 1000,
+      lastActivityMs: 1000,
+    })
+
+    const created = memory.upsert({
+      botId: 'dream-bot',
+      scope: 'bot',
+      type: 'feedback',
+      title: '夜间自刷召回防护基线',
+      content: 'Dreaming 离线验真读库时不得递增 recallCount。',
+      tags: ['dreaming', 'recall'],
+    })
+    const memId = created.entry.id
+
+    const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:1')
+    const manager = {
+      store,
+      memory,
+      cliAuth,
+      dreaming: {
+        getDreamingIdentityContext: (sid: string) =>
+          sid === 'sess-dream-stage2' ? { kind: 'dreaming' as const, botId: 'dream-bot' } : undefined,
+      },
+      resolveCliSessionIdentity: (raw?: string, ext?: string) => {
+        if (raw === 'ext:ext-dream-conv-1' || ext === 'ext-dream-conv-1') {
+          return {
+            canonicalSessionId: 'sess-dream-stage2',
+            provided: true,
+            unresolved: false,
+            rawSessionId: raw ?? 'ext:ext-dream-conv-1',
+            externalSessionId: 'ext-dream-conv-1',
+          }
+        }
+        const trimmed = raw?.trim()
+        if (!trimmed) return { provided: false, unresolved: false }
+        return {
+          canonicalSessionId: trimmed,
+          provided: true,
+          unresolved: false,
+          rawSessionId: trimmed,
+        }
+      },
+      resolveAgentContext: (sid?: string, ext?: string) => {
+        if (sid === 'sess-dream-source') {
+          return { bound: true, source: 'dreaming_session', botId: 'dream-bot' }
+        }
+        if (sid === 'sess-dream-stage2' || sid === 'ext:ext-dream-conv-1' || ext === 'ext-dream-conv-1') {
+          return { bound: true, botId: 'dream-bot' }
+        }
+        if (sid === 'sess-dream-managed') {
+          return { bound: true, botId: 'dream-bot' }
+        }
+        if (sid === 'sess-human-1') {
+          return { bound: true, source: 'session_binding', botId: 'dream-bot', chatId: 'oc_team' }
+        }
+        return { bound: false }
+      },
+    } as unknown as LarkBridgeManager
+
+    const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createLarkHttpHandler({} as Context, admitter, manager)
+    const cliHeaders = { authorization: `Bearer ${cliAuth.token}` }
+
+    // 1. Owner Web GET /memory/:id WITHOUT ?recordRecall=0 must NOT increment recallCount
+    const ownerGet = await invokeHandler(handler, {
+      url: `/api/workmate/memory/${encodeURIComponent(memId)}`,
+    })
+    expect(ownerGet.status).toBe(200)
+    expect((ownerGet.json.entry as { recallCount: number }).recallCount).toBe(0)
+
+    // 2. Dreaming caller via source='dreaming_session' (search + get, even with explicit --bot)
+    const dreamSearchSource = await invokeHandler(handler, {
+      url: `/api/workmate/memory?botId=dream-bot&sessionId=sess-dream-source&q=${encodeURIComponent('自刷召回')}`,
+      headers: cliHeaders,
+    })
+    expect(dreamSearchSource.status).toBe(200)
+    expect((dreamSearchSource.json.entries as Array<{ id: string }>).map((e) => e.id)).toEqual([memId])
+
+    const dreamGetSource = await invokeHandler(handler, {
+      url: `/api/workmate/memory/${encodeURIComponent(memId)}?sessionId=sess-dream-source`,
+      headers: cliHeaders,
+    })
+    expect(dreamGetSource.status).toBe(200)
+
+    // 3. Dreaming caller via header-only external session resolved to activeDreamingSessions (Stage 2)
+    const dreamSearchExt = await invokeHandler(handler, {
+      url: `/api/workmate/memory?q=${encodeURIComponent('自刷召回')}`,
+      headers: {
+        ...cliHeaders,
+        'x-workmate-external-session-id': 'ext-dream-conv-1',
+      },
+    })
+    expect(dreamSearchExt.status).toBe(200)
+
+    const dreamGetExt = await invokeHandler(handler, {
+      url: `/api/workmate/memory/${encodeURIComponent(memId)}`,
+      headers: {
+        ...cliHeaders,
+        'x-workmate-session-id': 'ext:ext-dream-conv-1',
+        'x-workmate-external-session-id': 'ext-dream-conv-1',
+      },
+    })
+    expect(dreamGetExt.status).toBe(200)
+
+    // 4. Dreaming caller via persisted managed_sessions.trigger === 'dreaming' (header-only)
+    const dreamGetManaged = await invokeHandler(handler, {
+      url: `/api/workmate/memory/${encodeURIComponent(memId)}`,
+      headers: {
+        ...cliHeaders,
+        'x-workmate-session-id': 'sess-dream-managed',
+      },
+    })
+    expect(dreamGetManaged.status).toBe(200)
+
+    const afterDream = memory.get(memId, { recordRecall: false })!
+    expect(afterDream.recallCount).toBe(0)
+    expect(afterDream.lastRecalledAtMs).toBeUndefined()
+
+    // 5. Real CLI `workmate memory get` passes sessionId cleanly: dreaming skips recall, human session increments
+    const server = createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', res))
+    try {
+      const addr = server.address() as { port: number }
+      const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
+      const runCliWithSession = async (sessionId: string, args: string[]) => {
+        const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
+          env: {
+            ...process.env,
+            WORKMATE_API_URL: apiBaseUrl,
+            WORKMATE_CLI_TOKEN: cliAuth.token,
+            DSH_SESSION_ID: sessionId,
+          },
+          encoding: 'utf8',
+        })
+        return JSON.parse(stdout) as Record<string, unknown>
+      }
+
+      const cliDreamGet = await runCliWithSession('sess-dream-source', ['memory', 'get', memId])
+      expect((cliDreamGet.entry as { recallCount: number }).recallCount).toBe(0)
+
+      const cliHumanSearch = await runCliWithSession('sess-human-1', ['memory', 'search', '自刷召回'])
+      expect((cliHumanSearch.entries as Array<{ id: string }>).map((e) => e.id)).toEqual([memId])
+      expect(memory.get(memId, { recordRecall: false })?.recallCount).toBe(1)
+
+      const cliHumanGet = await runCliWithSession('sess-human-1', ['memory', 'get', memId])
+      expect((cliHumanGet.entry as { recallCount: number }).recallCount).toBe(2)
+    } finally {
+      await new Promise<void>((res) => server.close(() => res()))
+      store.close()
+    }
+  })
+
+  it('pushes parent/child workspace scope matching to SQL without leaking sibling prefixes and ranks exact > related > bot', () => {
+    const dataDir = makeTempDir('lark-mem-ws-tree-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    const now = Date.now()
+
+    store.upsertBot({
+      id: 'ws-bot',
+      name: '工作区助手',
+      enabled: true,
+      larkAppId: 'cli_ws_test',
+      larkAppSecret: 'sec_ws_test',
+      defaultWorkingDir: '/Users/demo/suite',
+    })
+
+    const botGlobal = memory.upsert(
+      {
+        botId: 'ws-bot',
+        scope: 'bot',
+        type: 'feedback',
+        title: '全局通用规范',
+        content: '适用于所有仓库的默认约定。',
+      },
+      now + 30,
+    )
+    const parentRule = memory.upsert(
+      {
+        botId: 'ws-bot',
+        scope: 'workspace',
+        scopeId: '/Users/demo/suite',
+        type: 'feedback',
+        title: '父目录套件规范',
+        content: '适用于 suite 及其下所有子仓的协作规则。',
+      },
+      now + 20,
+    )
+    const subRule = memory.upsert(
+      {
+        botId: 'ws-bot',
+        scope: 'workspace',
+        scopeId: '/Users/demo/suite/service-a',
+        type: 'feedback',
+        title: '子仓 service-a 发布规范',
+        content: 'service-a 发布前必须验证 consul 缓存。',
+        tags: ['consul'],
+      },
+      now + 10,
+    )
+    const siblingSubRule = memory.upsert(
+      {
+        botId: 'ws-bot',
+        scope: 'workspace',
+        scopeId: '/Users/demo/suite/service-b',
+        type: 'feedback',
+        title: '兄弟子仓 service-b 规范',
+        content: '仅适用于 service-b。',
+      },
+      now + 40,
+    )
+    const prefixSiblingDash = memory.upsert(
+      {
+        botId: 'ws-bot',
+        scope: 'workspace',
+        scopeId: '/Users/demo/suite-v2',
+        type: 'feedback',
+        title: '同名连字符兄弟目录',
+        content: '绝不能被 /Users/demo/suite 误命中。',
+      },
+      now + 50,
+    )
+    const prefixSiblingZero = memory.upsert(
+      {
+        botId: 'ws-bot',
+        scope: 'workspace',
+        scopeId: '/Users/demo/suite0',
+        type: 'feedback',
+        title: 'ASCII 边界 suite0 目录',
+        content: '绝不能被范围扫描误命中。',
+      },
+      now + 60,
+    )
+    const rootRule = memory.upsert(
+      {
+        botId: 'ws-bot',
+        scope: 'workspace',
+        scopeId: '/',
+        type: 'feedback',
+        title: '根目录孤立条目',
+        content: '根目录不得通配展开到业务仓库。',
+      },
+      now + 70,
+    )
+
+    // 1. Umbrella parent session matches exact parent + descendant sub-repos + bot global, NEVER prefix siblings or `/`
+    const fromParent = store.listActiveMemoryForContext({
+      botId: 'ws-bot',
+      workingDir: '/Users/demo/suite',
+    })
+    const parentIds = new Set(fromParent.map((e) => e.id))
+    expect(parentIds).toEqual(
+      new Set([botGlobal.entry.id, parentRule.entry.id, subRule.entry.id, siblingSubRule.entry.id]),
+    )
+    expect(parentIds.has(prefixSiblingDash.entry.id)).toBe(false)
+    expect(parentIds.has(prefixSiblingZero.entry.id)).toBe(false)
+    expect(parentIds.has(rootRule.entry.id)).toBe(false)
+
+    // First-turn reminder in parent expands matching sub-repo rule and ranks exact parent > sub-repo > bot global
+    const parentReminder = memory.composeFirstTurnReminder(
+      { botId: 'ws-bot', workingDir: '/Users/demo/suite' },
+      { nowMs: now + 100 },
+    )!
+    expect(parentReminder.indexOf('父目录套件规范')).toBeLessThan(
+      parentReminder.indexOf('子仓 service-a 发布规范'),
+    )
+    expect(parentReminder.indexOf('子仓 service-a 发布规范')).toBeLessThan(
+      parentReminder.indexOf('全局通用规范'),
+    )
+
+    // 2. Sub-repo session matches exact sub-repo + ancestor parent + bot global, NEVER sibling sub-repo or `/`
+    const fromSub = store.listActiveMemoryForContext({
+      botId: 'ws-bot',
+      workingDir: '/Users/demo/suite/service-a',
+    })
+    expect(new Set(fromSub.map((e) => e.id))).toEqual(
+      new Set([botGlobal.entry.id, parentRule.entry.id, subRule.entry.id]),
+    )
+
+    const subReminder = memory.composeFirstTurnReminder(
+      { botId: 'ws-bot', workingDir: '/Users/demo/suite/service-a' },
+      { nowMs: now + 100 },
+    )!
+    expect(subReminder.indexOf('子仓 service-a 发布规范')).toBeLessThan(
+      subReminder.indexOf('父目录套件规范'),
+    )
+    expect(subReminder.indexOf('父目录套件规范')).toBeLessThan(
+      subReminder.indexOf('全局通用规范'),
+    )
+
+    // 3. Explicit UI/CLI workspace scope filter remains exact to match facets counts
+    const exactFiltered = memory.list({
+      botId: 'ws-bot',
+      scope: 'workspace',
+      scopeId: '/Users/demo/suite',
+    })
+    expect(exactFiltered.map((e) => e.id)).toEqual([parentRule.entry.id])
+
+    // 4. Root workingDir only matches `/` and bot global
+    const fromRoot = store.listActiveMemoryForContext({ botId: 'ws-bot', workingDir: '/' })
+    expect(new Set(fromRoot.map((e) => e.id))).toEqual(
+      new Set([botGlobal.entry.id, rootRule.entry.id]),
+    )
+
+    store.close()
+  })
 })
