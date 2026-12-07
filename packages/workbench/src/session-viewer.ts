@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { encodeBase64Url, singleHeader } from './http-navigation-guard.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveEffectiveGuestReadOnly } from '@workmate/channel-lark'
 import { LARK_SESSION_OPEN_PATH } from './session-handoff.js'
@@ -150,14 +151,6 @@ export const LARK_VIEWER_WORKSPACE_ROLE: ViewerRemoteAccessRole = {
   name: 'workmate:viewer-workspace',
   resource: 'workspace',
   actions: ['workspace/follow'],
-}
-
-function encodeBase64Url(buf: Buffer): string {
-  return buf.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
-}
-
-function singleHeader(value: string | string[] | undefined): string | undefined {
-  return typeof value === 'string' ? value.trim() : undefined
 }
 
 function isSameOriginViewerPost(req: IncomingMessage, advertisedOrigin?: string): boolean {

@@ -1,6 +1,16 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  encodeBase64Url,
+  isTopLevelDocumentNavigation,
+  matchesAnyAllowedAuthority,
+  sendHtml,
+  sendPlainText,
+  singleHeader,
+} from './http-navigation-guard.js'
 import { type LoopbackConnectionAuth, renderSessionBounceHtml } from './session-handoff.js'
+
+const CONSOLE_LOGIN_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
 
 export const LARK_CONSOLE_LOGIN_PATH = '/api/workmate/console-login'
 export const DEFAULT_CONSOLE_LOGIN_TTL_MS = 120_000
@@ -25,10 +35,6 @@ export interface IssuedConsoleLoginLink {
   readonly expiresAtMs: number
 }
 
-function encodeBase64Url(buf: Buffer): string {
-  return buf.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
-}
-
 function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -36,38 +42,6 @@ function escapeHtml(value: string): string {
     .replaceAll("'", '&#39;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-}
-
-function singleHeader(value: string | string[] | undefined): string | undefined {
-  return typeof value === 'string' ? value.trim() : undefined
-}
-
-function matchesAuthority(hostHeader: string | undefined, origin: string): boolean {
-  if (!hostHeader || !origin) return false
-  try {
-    const target = new URL(origin)
-    const reqUrl = new URL(`${target.protocol}//${hostHeader}`)
-    return reqUrl.host === target.host
-  } catch {
-    return false
-  }
-}
-
-function matchesAnyAllowedAuthority(
-  hostHeader: string | undefined,
-  origins: readonly string[],
-): boolean {
-  if (!hostHeader) return false
-  return origins.some((origin) => matchesAuthority(hostHeader, origin))
-}
-
-function isTopLevelDocumentNavigation(req: IncomingMessage): boolean {
-  if (singleHeader(req.headers.origin)) return false
-  const fetchMode = singleHeader(req.headers['sec-fetch-mode'])?.toLowerCase()
-  if (fetchMode && fetchMode !== 'navigate') return false
-  const fetchDest = singleHeader(req.headers['sec-fetch-dest'])?.toLowerCase()
-  if (fetchDest && fetchDest !== 'document') return false
-  return true
 }
 
 function isSameOriginPostForm(req: IncomingMessage): boolean {
@@ -107,38 +81,17 @@ async function readSmallTextBody(req: IncomingMessage, maxBytes = MAX_POST_BODY_
   return Buffer.concat(chunks).toString('utf8')
 }
 
-function sendPlainText(
-  res: ServerResponse,
-  status: number,
-  message: string,
-  extraHeaders?: Record<string, string>,
-): void {
-  res.writeHead(status, {
-    'content-type': 'text/plain; charset=utf-8',
-    'cache-control': 'no-store',
-    'referrer-policy': 'no-referrer',
-    'x-content-type-options': 'nosniff',
-    ...extraHeaders,
-  })
-  res.end(message)
-}
-
-function sendHtml(
+function sendConsoleHtml(
   res: ServerResponse,
   method: string,
   html: string,
   status = 200,
   referrerPolicy: 'no-referrer' | 'same-origin' = 'no-referrer',
 ): void {
-  res.writeHead(status, {
-    'content-type': 'text/html; charset=utf-8',
-    'cache-control': 'no-store',
-    'referrer-policy': referrerPolicy,
-    'x-frame-options': 'DENY',
-    'x-content-type-options': 'nosniff',
-    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+  sendHtml(res, method, html, status, {
+    referrerPolicy,
+    contentSecurityPolicy: CONSOLE_LOGIN_CSP,
   })
-  res.end(method === 'HEAD' ? undefined : html)
 }
 
 /**
@@ -379,13 +332,13 @@ export async function handleConsoleLogin(
       if (method === 'GET' && code) {
         handoff.consume(code, nowMs)
       }
-      sendHtml(res, method, renderSessionBounceHtml(consoleRoot), 200)
+      sendConsoleHtml(res, method, renderSessionBounceHtml(consoleRoot), 200)
       return
     }
 
     const ticket = handoff.peek(code, nowMs)
     if (!ticket) {
-      sendHtml(
+      sendConsoleHtml(
         res,
         method,
         renderConsoleLoginDeniedHtml('该管理面登录链接无效、已过期或已被使用，请在飞书重新发送 /console 获取。'),
@@ -396,7 +349,7 @@ export async function handleConsoleLogin(
 
     // Use `same-origin` Referrer-Policy on the confirmation form page: under `no-referrer`,
     // Chromium sends `Origin: null` even on same-origin `<form method="POST">` submissions.
-    sendHtml(
+    sendConsoleHtml(
       res,
       method,
       renderConsoleLoginConfirmHtml({
@@ -438,7 +391,7 @@ export async function handleConsoleLogin(
 
   const ticket = handoff.consume(code, nowMs)
   if (!ticket) {
-    sendHtml(
+    sendConsoleHtml(
       res,
       'POST',
       renderConsoleLoginDeniedHtml('该管理面登录链接无效、已过期或已被使用，请在飞书重新发送 /console 获取。'),
@@ -455,7 +408,7 @@ export async function handleConsoleLogin(
       ? connection.authenticatedUrl(rootUrl)
       : undefined)
   if (!resolvedAuthUrl) {
-    sendHtml(
+    sendConsoleHtml(
       res,
       'POST',
       renderConsoleLoginDeniedHtml('当前 WorkMate Web 服务暂不支持一次性登录态换取，请在宿主机查看启动链接。'),

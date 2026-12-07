@@ -1,6 +1,15 @@
 import { execFile } from 'node:child_process'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  encodeBase64Url,
+  isTopLevelDocumentNavigation,
+  matchesAnyAllowedAuthority,
+  matchesOriginAuthority,
+  sendHtml,
+  sendPlainText,
+  singleHeader,
+} from './http-navigation-guard.js'
 
 export const LARK_SESSION_OPEN_PATH = '/api/workmate/open'
 
@@ -40,10 +49,6 @@ const MAX_WAIT_TIMEOUT_MS = 30_000
 const ACTIVE_DESKTOP_ACK_TIMEOUT_MS = 1_500
 const WAKE_DESKTOP_ACK_TIMEOUT_MS = 3_500
 const PENDING_COMMAND_TTL_MS = 10_000
-
-function encodeBase64Url(buf: Buffer): string {
-  return buf.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
-}
 
 /**
  * Mirrors `@deepseek-ai/dsh-client-connection`'s loopback authority check:
@@ -362,46 +367,6 @@ export function renderDesktopOpenedHtml(webFallbackUrl: string): string {
   ].join('\n')
 }
 
-function singleHeader(value: string | string[] | undefined): string | undefined {
-  return typeof value === 'string' ? value.trim() : undefined
-}
-
-function matchesLiveOriginAuthority(hostHeader: string | undefined, liveOrigin: string): boolean {
-  if (!hostHeader) return false
-  try {
-    const liveUrl = new URL(liveOrigin)
-    const reqUrl = new URL(`${liveUrl.protocol}//${hostHeader}`)
-    return reqUrl.host === liveUrl.host
-  } catch {
-    return false
-  }
-}
-
-function sendPlainText(
-  res: ServerResponse,
-  status: number,
-  message: string,
-  extraHeaders?: Record<string, string>,
-): void {
-  res.writeHead(status, {
-    'content-type': 'text/plain; charset=utf-8',
-    'cache-control': 'no-store',
-    ...extraHeaders,
-  })
-  res.end(message)
-}
-
-function sendHtml(res: ServerResponse, method: string, html: string, status = 200): void {
-  res.writeHead(status, {
-    'content-type': 'text/html; charset=utf-8',
-    'cache-control': 'no-store',
-    'referrer-policy': 'no-referrer',
-    'x-frame-options': 'DENY',
-    'x-content-type-options': 'nosniff',
-  })
-  res.end(method === 'HEAD' ? undefined : html)
-}
-
 /**
  * Minimal error page for browser users when a read-only share link is invalid,
  * revoked, or disabled for the session's bot/group.
@@ -447,26 +412,6 @@ function sendViewerRefusal(req: IncomingMessage, res: ServerResponse, status: nu
     return
   }
   sendPlainText(res, status, `${message}\n`)
-}
-
-function isTopLevelDocumentNavigation(req: IncomingMessage): boolean {
-  if (singleHeader(req.headers.origin)) return false
-  const fetchMode = singleHeader(req.headers['sec-fetch-mode'])?.toLowerCase()
-  if (fetchMode && fetchMode !== 'navigate') return false
-  const fetchDest = singleHeader(req.headers['sec-fetch-dest'])?.toLowerCase()
-  if (fetchDest && fetchDest !== 'document') return false
-  return true
-}
-
-function matchesAnyAllowedAuthority(
-  hostHeader: string | undefined,
-  origins: readonly string[],
-): boolean {
-  if (!hostHeader) return false
-  for (const origin of origins) {
-    if (origin && matchesLiveOriginAuthority(hostHeader, origin)) return true
-  }
-  return false
 }
 
 /**
@@ -623,7 +568,7 @@ export async function handleLoopbackSessionOpen(
     return
   }
 
-  if (!matchesLiveOriginAuthority(singleHeader(req.headers.host), liveOrigin)) {
+  if (!matchesOriginAuthority(singleHeader(req.headers.host), liveOrigin)) {
     sendPlainText(res, 403, 'forbidden\n')
     return
   }
