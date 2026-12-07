@@ -1346,19 +1346,51 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
     expect(bashBypass.stdout.trim()).toBe('FROM_HOST')
   })
 
-  it('extracts nested provider_auth.identity.username in verifyAuth', async () => {
+  it('extracts nested *_auth / *Auth identity labels and detects unauthenticated status generically in verifyAuth', async () => {
+    let phase: 'ready' | 'camel' | 'need_login' = 'ready'
     const mockRunner: SandboxCommandRunner = async (cmd, args) => {
       if (cmd === 'corp-authed' && args.includes('status')) {
+        if (phase === 'ready') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              status: 'success',
+              data: {
+                authenticated: true,
+                profile: 'alex-chen',
+                cloud_auth: {
+                  status: 'ready',
+                  identity: { username: 'alex.dev' },
+                },
+              },
+            }),
+            stderr: '',
+          }
+        }
+        if (phase === 'camel') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              status: 'success',
+              data: {
+                authenticated: true,
+                workspaceAuth: {
+                  status: 'ready',
+                  identity: { username: 'alex.camel' },
+                },
+              },
+            }),
+            stderr: '',
+          }
+        }
         return {
           exitCode: 0,
           stdout: JSON.stringify({
             status: 'success',
             data: {
-              authenticated: true,
-              profile: 'alex-chen',
-              provider_auth: {
-                status: 'ready',
-                identity: { username: 'alex.dev' },
+              sso_auth: {
+                status: 'need_login',
+                hint: 'please sign in again',
               },
             },
           }),
@@ -1388,6 +1420,104 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       expect(authedVerify.authorized).toBe(true)
       expect(authedVerify.status).toBe('authorized')
       expect(authedVerify.accountLabel).toBe('alex.dev')
+
+      phase = 'camel'
+      const camelVerify = await service.verifyAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'corp-authed',
+      })
+      expect(camelVerify.authorized).toBe(true)
+      expect(camelVerify.accountLabel).toBe('alex.camel')
+
+      phase = 'need_login'
+      const unauthVerify = await service.verifyAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'corp-authed',
+      })
+      expect(unauthVerify.authorized).toBe(false)
+      expect(unauthVerify.status).toBe('expired')
+      expect(unauthVerify.message).toContain('please sign in again')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('does not falsely fail completeAuth when outer login_status is authorized alongside an optional unauthenticated *_auth section, while blocking envelope-only pending *_auth', async () => {
+    let mode: 'pending_nested' | 'outer_ok_optional_unauth' = 'pending_nested'
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      if (cmd === 'corp-multi' && args.includes('--begin')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              complete_token: 'tok-multi-1',
+              verification_uri_complete: 'https://auth.example.com/multi',
+            },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'corp-multi' && args.includes('--complete')) {
+        if (mode === 'pending_nested') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              status: 'success',
+              data: {
+                status: 'ok',
+                cloud_auth: { status: 'need_login' },
+              },
+            }),
+            stderr: '',
+          }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'success',
+            data: {
+              login_status: 'success',
+              cloud_auth: { status: 'ready', identity: { username: 'alex.multi' } },
+              optional_auth: { status: 'not_logged_in' },
+            },
+          }),
+          stderr: '',
+        }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+    }
+
+    const { db, service } = createHarness({ commandRunner: mockRunner })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-multi',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        authBeginArgs: ['--json', 'auth', 'login', '--begin'],
+        authCompleteArgs: ['--json', 'auth', 'login', '--complete', '${TOKEN}'],
+      })
+      service.ensureMember({ unionId: 'on_alex', displayName: 'Alex Chen' })
+      await service.beginAuth({ unionIdOrSlug: 'on_alex', toolName: 'corp-multi' })
+
+      const pendingRes = await service.completeAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'corp-multi',
+      })
+      expect(pendingRes.authorized).toBe(false)
+      expect(pendingRes.status).toBe('pending')
+
+      mode = 'outer_ok_optional_unauth'
+      const okRes = await service.completeAuth({
+        unionIdOrSlug: 'on_alex',
+        toolName: 'corp-multi',
+      })
+      expect(okRes.authorized).toBe(true)
+      expect(okRes.status).toBe('authorized')
+      expect(okRes.accountLabel).toBe('alex.multi')
     } finally {
       service.dispose()
       db.close()
