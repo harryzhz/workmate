@@ -16,6 +16,7 @@ import type {
   ObservabilityWindow,
 } from '../../observability-types.js'
 import {
+  buildCrossBotGroupNameIndex,
   formatChatDisplayName,
   isInternalChatId,
   isReadableChatName,
@@ -326,17 +327,10 @@ export function buildListenerSummary(
   const botsById = new Map(config.listBots().map((b) => [b.id, b]))
   const groupsByKey = new Map(config.listGroups().map((g) => [g.key, g]))
   const discovered = config.getDiscoveredChats()
-  const groupNameByChatId = new Map<string, string>()
-  for (const grp of groupsByKey.values()) {
-    if (isReadableChatName(grp.chatName, grp.chatId) && !groupNameByChatId.has(grp.chatId)) {
-      groupNameByChatId.set(grp.chatId, grp.chatName.trim())
-    }
-  }
-  for (const disc of discovered.values()) {
-    if (isReadableChatName(disc.name, disc.chatId) && !groupNameByChatId.has(disc.chatId)) {
-      groupNameByChatId.set(disc.chatId, disc.name.trim())
-    }
-  }
+  const groupNameByChatId = buildCrossBotGroupNameIndex(
+    groupsByKey.values(),
+    discovered.values(),
+  )
 
   const triageSilentSessionIds = new Set<string>()
   const sessionRuleMap = new Map<string, string>()
@@ -927,17 +921,10 @@ export function buildChatRanking(
   const botsById = new Map(config.listBots().map((b) => [b.id, b]))
   const groupsByKey = new Map(config.listGroups().map((g) => [g.key, g]))
   const discovered = config.getDiscoveredChats()
-  const groupNameByChatId = new Map<string, string>()
-  for (const grp of groupsByKey.values()) {
-    if (isReadableChatName(grp.chatName, grp.chatId) && !groupNameByChatId.has(grp.chatId)) {
-      groupNameByChatId.set(grp.chatId, grp.chatName.trim())
-    }
-  }
-  for (const disc of discovered.values()) {
-    if (isReadableChatName(disc.name, disc.chatId) && !groupNameByChatId.has(disc.chatId)) {
-      groupNameByChatId.set(disc.chatId, disc.name.trim())
-    }
-  }
+  const groupNameByChatId = buildCrossBotGroupNameIndex(
+    groupsByKey.values(),
+    discovered.values(),
+  )
 
   const map = new Map<
     string,
