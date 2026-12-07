@@ -5,6 +5,10 @@ import {
   type IdentitySandboxConfig,
   type MemberIdentityStatus,
 } from '../identity/types.js'
+import {
+  checkAdminCliIdentityPluginConfigPatch,
+  checkAdminCliIdentityPluginUpsert,
+} from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 function parseAuditOutcome(raw: string | null): IdentityAuditOutcome | undefined {
@@ -107,14 +111,22 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
         config: manager.identity.getConfig(),
         shimsDir: manager.identity.shimsDir,
         identitiesRoot: manager.identity.identitiesRoot,
+        pluginsDir: manager.identity.pluginsRoot,
       }),
   },
   {
     method: 'PUT',
     pattern: '/identity/config',
     policy: 'console_admin',
-    handler: ({ manager, request }) => {
+    handler: ({ manager, request, auth }) => {
       const body = bodyRecord(request.body) as Partial<IdentitySandboxConfig>
+      if (auth.isAdminCliSession) {
+        const escalation = checkAdminCliIdentityPluginConfigPatch(
+          manager.identity.getConfig().tools,
+          body.tools,
+        )
+        if (escalation) return escalation
+      }
       try {
         const result = manager.identity.updateConfig(body)
         return ok({ ok: true, ...result })
@@ -124,11 +136,68 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
     },
   },
   {
+    method: 'GET',
+    pattern: '/identity/plugins',
+    policy: 'console_admin',
+    handler: ({ manager }) =>
+      ok({
+        ok: true,
+        pluginsDir: manager.identity.pluginsRoot,
+        plugins: manager.identity.listPlugins(),
+      }),
+  },
+  {
+    method: 'POST',
+    pattern: '/identity/plugins/inspect',
+    policy: 'console_admin',
+    handler: async ({ manager, request }) => {
+      const body = bodyRecord(request.body)
+      const plugin = typeof body.plugin === 'string' ? body.plugin.trim() : ''
+      if (!plugin) {
+        return ok({ ok: false, error: 'plugin is required' }, 400)
+      }
+      const pluginArgs = Array.isArray(body.pluginArgs)
+        ? body.pluginArgs.filter((v): v is string => typeof v === 'string').slice(0, 16)
+        : undefined
+      const pluginConfig =
+        body.pluginConfig && typeof body.pluginConfig === 'object' && !Array.isArray(body.pluginConfig)
+          ? (body.pluginConfig as Record<string, unknown>)
+          : undefined
+      const pluginTimeoutMs =
+        typeof body.pluginTimeoutMs === 'number' && Number.isFinite(body.pluginTimeoutMs)
+          ? body.pluginTimeoutMs
+          : undefined
+      try {
+        const result = await manager.identity.inspectPlugin({
+          plugin,
+          ...(typeof body.toolName === 'string' && body.toolName.trim()
+            ? { toolName: body.toolName.trim() }
+            : {}),
+          ...(pluginArgs ? { pluginArgs } : {}),
+          ...(pluginConfig ? { pluginConfig } : {}),
+          ...(pluginTimeoutMs !== undefined ? { pluginTimeoutMs } : {}),
+          ...(request.signal ? { signal: request.signal } : {}),
+        })
+        return ok(result)
+      } catch (err) {
+        return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
+      }
+    },
+  },
+  {
     method: 'POST',
     pattern: '/identity/tools',
     policy: 'console_admin',
-    handler: ({ manager, request }) => {
+    handler: ({ manager, request, auth }) => {
       const body = bodyRecord(request.body)
+      if (auth.isAdminCliSession) {
+        const toolName = typeof body.name === 'string' ? body.name.trim() : ''
+        const prev = toolName
+          ? manager.identity.getConfig().tools.find((t) => t.name === toolName)
+          : undefined
+        const escalation = checkAdminCliIdentityPluginUpsert(prev, body)
+        if (escalation) return escalation
+      }
       try {
         const result = manager.identity.upsertTool(body)
         return ok({ ok: true, ...result })
@@ -239,13 +308,17 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
         reason: `清空成员 "${params.unionId ?? ''}" 的沙箱凭证（tool=${toolName}）`,
       }
     },
-    handler: ({ manager, params, request }) => {
+    handler: async ({ manager, params, request }) => {
       const unionIdOrSlug = decodeURIComponent(params.unionId ?? '').trim()
       const body = bodyRecord(request.body)
       const toolName =
         typeof body.toolName === 'string' ? body.toolName.trim() || undefined : undefined
       try {
-        const result = manager.identity.resetMember(unionIdOrSlug, toolName)
+        const result = await manager.identity.resetMemberAsync(
+          unionIdOrSlug,
+          toolName,
+          request.signal,
+        )
         return ok({ ok: true, ...result })
       } catch (err) {
         return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)

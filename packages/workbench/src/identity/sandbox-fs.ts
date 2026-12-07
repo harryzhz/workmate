@@ -11,6 +11,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { validateMemberSlug, type SandboxPaths } from './types.js'
 
 const IDENTITIES_DIRNAME = 'identities'
+export const IDENTITY_PLUGINS_DIRNAME = 'identity-plugins'
 
 /**
  * Returns `<workmateHome>/identities` (parent of `dataDir`, which is `<workmateHome>/workmate`).
@@ -19,6 +20,20 @@ const IDENTITIES_DIRNAME = 'identities'
  */
 export function resolveIdentitiesRoot(dataDir: string): string {
   return resolve(dirname(resolve(dataDir)), IDENTITIES_DIRNAME)
+}
+
+/**
+ * Returns `<workmateHome>/identity-plugins`, the trusted directory holding executable
+ * identity tool adapter plugins (isolated per `WORKMATE_HOME`).
+ */
+export function resolveIdentityPluginsRoot(dataDir: string): string {
+  return resolve(dirname(resolve(dataDir)), IDENTITY_PLUGINS_DIRNAME)
+}
+
+export function ensureIdentityPluginsDir(dataDir: string): string {
+  const pluginsRoot = resolveIdentityPluginsRoot(dataDir)
+  ensurePrivateDir(pluginsRoot)
+  return pluginsRoot
 }
 
 function assertInsideRoot(rootDir: string, candidate: string): string {

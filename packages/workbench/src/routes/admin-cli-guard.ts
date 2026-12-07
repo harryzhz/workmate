@@ -1,4 +1,5 @@
 import type { LarkBotConfig } from '@workmate/channel-lark'
+import type { IdentityToolConfig } from '../identity/types.js'
 import type { LarkBridgeManager } from '../bridge-manager.js'
 import type { LarkApiRequest, LarkApiResponse } from '../http-api.js'
 
@@ -302,5 +303,79 @@ export function checkAdminCliBotPrivilegeEscalation(
     }
   }
 
+  return undefined
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((v) => stableJson(v)).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`
+}
+
+function isPluginToolPayload(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const rec = raw as Record<string, unknown>
+  return (
+    rec.mode === 'plugin' ||
+    rec.plugin !== undefined ||
+    rec.pluginArgs !== undefined ||
+    rec.pluginTimeoutMs !== undefined ||
+    rec.pluginConfig !== undefined
+  )
+}
+
+/**
+ * Prevents an Admin CLI Agent session from registering or mutating executable
+ * `mode: "plugin"` identity tool adapters. Plugin executables must only be
+ * registered from an Owner Web/Desktop session or a local host terminal.
+ */
+export function checkAdminCliIdentityPluginUpsert(
+  prevTool: IdentityToolConfig | undefined,
+  candidate: Record<string, unknown>,
+): LarkApiResponse | undefined {
+  if (!isPluginToolPayload(candidate) && prevTool?.mode !== 'plugin') {
+    return undefined
+  }
+  if (
+    prevTool &&
+    prevTool.mode === 'plugin' &&
+    candidate.mode === 'plugin' &&
+    stableJson(prevTool) === stableJson(candidate)
+  ) {
+    return undefined
+  }
+  return deny(
+    'admin_cli_privilege_escalation_forbidden',
+    '禁止在 Agent 会话中注册或修改 mode="plugin" 可执行身份插件，请在控制台网页或宿主机本地终端操作',
+  )
+}
+
+export function checkAdminCliIdentityPluginConfigPatch(
+  prevTools: readonly IdentityToolConfig[],
+  rawNextTools: unknown,
+): LarkApiResponse | undefined {
+  if (!Array.isArray(rawNextTools)) return undefined
+  const prevMap = new Map(prevTools.map((t) => [t.name, t]))
+  const seenPrevPlugins = new Set<string>()
+  for (const item of rawNextTools) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    const prev = name ? prevMap.get(name) : undefined
+    if (prev?.mode === 'plugin') seenPrevPlugins.add(prev.name)
+    const denied = checkAdminCliIdentityPluginUpsert(prev, rec)
+    if (denied) return denied
+  }
+  for (const prev of prevTools) {
+    if (prev.mode === 'plugin' && !seenPrevPlugins.has(prev.name)) {
+      return deny(
+        'admin_cli_privilege_escalation_forbidden',
+        '禁止在 Agent 会话中移除 mode="plugin" 可执行身份插件，请在控制台网页或宿主机本地终端操作',
+      )
+    }
+  }
   return undefined
 }

@@ -1,20 +1,28 @@
 import { SessionIdentityError, type ResolvedCliSessionIdentity } from '../agent-tool-facade.js'
 import type { ExecutingTurnContext } from '../inbound/turn-state-registry.js'
 import type { BridgeDatabase } from '../storage/database.js'
+import { IdentityAdapterRegistry } from './adapter-registry.js'
 import {
   AuthAutoCompleter,
   type AuthAutoCompleterOptions,
   type WatchPendingAuthInput,
 } from './auth-auto-completer.js'
 import { IdentityAuthFlow, type LarkAppBootstrapCredentials } from './auth-flow.js'
-import { buildZeroCredentialGitEnv, isSafeLocalReadOnlyGitArgs } from './git-readonly.js'
 import { IdentityRepo, type ListIdentityAuditOptions } from './identity-repo.js'
+import {
+  PluginToolDriver,
+  listDiscoveredIdentityPlugins,
+  type DiscoveredIdentityPlugin,
+  type IdentityPluginManifest,
+  type PluginInspectionResult,
+} from './plugin-protocol.js'
 import {
   deriveMemberSlug,
   ensureMemberSandboxDirs,
   getMemberSandboxPaths,
   resetMemberSandboxFiles,
   resolveIdentitiesRoot,
+  resolveIdentityPluginsRoot,
 } from './sandbox-fs.js'
 import {
   resolveIdentityShimsDir,
@@ -24,8 +32,6 @@ import {
 import {
   ToolAdapterEngine,
   defaultSandboxCommandRunner,
-  isToolAuthRequired,
-  resolveToolResetSubpaths,
   syncSandboxGitConfig,
   type SandboxCommandRunner,
 } from './tool-adapters.js'
@@ -133,20 +139,35 @@ export class MemberIdentityService {
   readonly repo: IdentityRepo
   readonly shimsDir: string
   readonly identitiesRoot: string
+  readonly pluginsRoot: string
   private readonly adapters: ToolAdapterEngine
   private readonly authFlow: IdentityAuthFlow
+  private readonly plugins: PluginToolDriver
+  readonly registry: IdentityAdapterRegistry
   private readonly autoCompleter: AuthAutoCompleter
 
   constructor(private readonly host: MemberIdentityServiceHost) {
     this.repo = new IdentityRepo(host.db)
     this.shimsDir = resolveIdentityShimsDir(host.dataDir)
     this.identitiesRoot = resolveIdentitiesRoot(host.dataDir)
+    this.pluginsRoot = resolveIdentityPluginsRoot(host.dataDir)
     const runner = host.commandRunner ?? defaultSandboxCommandRunner
-    this.adapters = new ToolAdapterEngine(this.shimsDir, runner, host.baseEnv ?? process.env)
+    const baseEnv = host.baseEnv ?? process.env
+    this.adapters = new ToolAdapterEngine(this.shimsDir, runner, baseEnv)
     this.authFlow = new IdentityAuthFlow(this.adapters, runner)
+    this.plugins = new PluginToolDriver({
+      pluginsRoot: this.pluginsRoot,
+      shimsDir: this.shimsDir,
+      adapters: this.adapters,
+      runner,
+      baseEnv,
+    })
+    this.registry = new IdentityAdapterRegistry(this.adapters, this.authFlow, this.plugins)
     this.autoCompleter = new AuthAutoCompleter(
       {
         getToolConfig: (toolName) => this.getConfig().tools.find((t) => t.name === toolName),
+        getPollProfile: (tool, grant) =>
+          tool ? this.registry.getPollProfile(tool, grant) : { mode: 'poll' },
         getMemberSlug: (unionId) => this.repo.getMember(unionId)?.slug,
         getGrant: (unionId, toolName) => this.repo.getGrant(unionId, toolName),
         probeComplete: ({ unionId, toolName, signal, commandTimeoutMs }) =>
@@ -160,12 +181,27 @@ export class MemberIdentityService {
         verifyLinkedTools: async (unionId, sourceToolName, signal) => {
           const member = this.repo.getMember(unionId)
           if (!member) return []
-          return this.verifyLinkedTokenExchangeTools(member, signal, sourceToolName)
+          return this.verifyLinkedTools(member, signal, sourceToolName)
         },
         ...(host.logger ? { logger: host.logger } : {}),
       },
       host.autoComplete,
     )
+  }
+
+  listPlugins(): DiscoveredIdentityPlugin[] {
+    return listDiscoveredIdentityPlugins(this.pluginsRoot)
+  }
+
+  async inspectPlugin(input: {
+    readonly plugin: string
+    readonly toolName?: string
+    readonly pluginArgs?: readonly string[]
+    readonly pluginConfig?: Readonly<Record<string, unknown>>
+    readonly pluginTimeoutMs?: number
+    readonly signal?: AbortSignal
+  }): Promise<PluginInspectionResult> {
+    return this.plugins.inspectPlugin(input)
   }
 
   get activeAutoCompleteCount(): number {
@@ -215,8 +251,15 @@ export class MemberIdentityService {
       }
     }
     const next = IdentitySandboxConfigSchema.parse(merged)
+    if (patch.tools !== undefined) {
+      for (const tool of next.tools) {
+        if (tool.mode === 'plugin' && tool.enabled) {
+          this.plugins.validateToolExecutable(tool)
+        }
+      }
+    }
     const saved = this.repo.saveConfig(next)
-    this.adapters.clearTokenCache()
+    this.registry.clearAllCaches()
     const shims = this.syncShims()
     return { config: saved, shims }
   }
@@ -370,34 +413,12 @@ export class MemberIdentityService {
     if (cleanTool) {
       const config = this.getConfig()
       const tool = config.tools.find((t) => t.name === cleanTool)
-      const subpaths = tool ? resolveToolResetSubpaths(tool) : undefined
-      if (subpaths) {
-        resetMemberSandboxFiles(this.host.dataDir, member.slug, subpaths)
-      }
-      this.adapters.invalidateMemberTokens(member.unionId, cleanTool)
-      let clearedGrants = this.repo.deleteGrants(member.unionId, cleanTool)
-      for (const dep of config.tools) {
-        if (dep.mode === 'token-exchange' && dep.exchangeSourceTool === cleanTool) {
-          this.adapters.invalidateMemberTokens(member.unionId, dep.name)
-          clearedGrants += this.repo.deleteGrants(member.unionId, dep.name)
-        }
-      }
-      this.repo.recordAudit({
-        unionId: member.unionId,
-        memberSlug: member.slug,
-        toolName: cleanTool,
-        action: 'reset',
-        outcome: 'allowed',
-        reason: 'single_tool_reset',
-      })
-      if (tool?.mode === 'gh' || tool?.mode === 'git') {
-        this.syncMemberGitConfig(member, ensureMemberSandboxDirs(this.host.dataDir, member.slug), config)
-      }
-      return { member: this.toMemberView(member), clearedGrants }
+      const subpaths = tool ? this.registry.getStaticResetSubpaths(tool) : undefined
+      return this.finalizeSingleToolReset(member, config, cleanTool, tool, subpaths)
     }
 
     resetMemberSandboxFiles(this.host.dataDir, member.slug)
-    this.adapters.invalidateMemberTokens(member.unionId)
+    this.registry.invalidateMemberCaches(member.unionId)
     const clearedGrants = this.repo.deleteGrants(member.unionId)
     this.repo.recordAudit({
       unionId: member.unionId,
@@ -407,6 +428,79 @@ export class MemberIdentityService {
       outcome: 'allowed',
       reason: 'full_sandbox_reset',
     })
+    return { member: this.toMemberView(member), clearedGrants }
+  }
+
+  async resetMemberAsync(
+    unionIdOrSlug: string,
+    toolName?: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly member: MemberIdentityView; readonly clearedGrants: number }> {
+    const cleanTool = toolName?.trim() || undefined
+    if (!cleanTool) {
+      return this.resetMember(unionIdOrSlug)
+    }
+    const member = this.findMember(unionIdOrSlug)
+    if (!member) {
+      throw new Error(`Member identity "${unionIdOrSlug}" not found`)
+    }
+    this.autoCompleter.cancelMember(member.unionId)
+    const config = this.getConfig()
+    const tool = config.tools.find((t) => t.name === cleanTool)
+    let subpaths = tool ? this.registry.getStaticResetSubpaths(tool) : undefined
+    if (tool) {
+      const adapter = this.registry.get(tool.mode)
+      if (adapter.resetTool) {
+        const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
+        try {
+          subpaths = await adapter.resetTool({
+            config,
+            tool,
+            member,
+            paths,
+            ...(signal ? { signal } : {}),
+          })
+        } catch (err) {
+          this.host.logger?.warn?.(
+            `[workmate-identity] plugin reset hook failed for "${tool.name}": ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          )
+        }
+      }
+    }
+    return this.finalizeSingleToolReset(member, config, cleanTool, tool, subpaths)
+  }
+
+  private finalizeSingleToolReset(
+    member: MemberIdentityRecord,
+    config: IdentitySandboxConfig,
+    cleanTool: string,
+    tool: IdentityToolConfig | undefined,
+    subpaths: readonly string[] | undefined,
+  ): { readonly member: MemberIdentityView; readonly clearedGrants: number } {
+    if (subpaths && subpaths.length > 0) {
+      resetMemberSandboxFiles(this.host.dataDir, member.slug, subpaths)
+    }
+    this.registry.invalidateMemberCaches(member.unionId, cleanTool)
+    let clearedGrants = this.repo.deleteGrants(member.unionId, cleanTool)
+    for (const dep of config.tools) {
+      if (this.registry.getDependencies(dep).includes(cleanTool)) {
+        this.registry.invalidateMemberCaches(member.unionId, dep.name)
+        clearedGrants += this.repo.deleteGrants(member.unionId, dep.name)
+      }
+    }
+    this.repo.recordAudit({
+      unionId: member.unionId,
+      memberSlug: member.slug,
+      toolName: cleanTool,
+      action: 'reset',
+      outcome: 'allowed',
+      reason: 'single_tool_reset',
+    })
+    if (tool?.mode === 'gh' || tool?.mode === 'git') {
+      this.syncMemberGitConfig(member, ensureMemberSandboxDirs(this.host.dataDir, member.slug), config)
+    }
     return { member: this.toMemberView(member), clearedGrants }
   }
 
@@ -479,8 +573,8 @@ export class MemberIdentityService {
       if (input.isHostOperator) {
         return { allowed: true, passthrough: true, toolName: tool.name }
       }
-      const readOnlyGit = this.maybeAllowReadOnlyGit(tool, input.args)
-      if (readOnlyGit) return readOnlyGit
+      const anonymous = await this.maybeAllowAnonymousTool(tool, input.args, undefined, input.signal)
+      if (anonymous) return anonymous
       return this.denyAndAudit({
         toolName: tool.name,
         code: 'missing_session_context',
@@ -489,10 +583,13 @@ export class MemberIdentityService {
     }
 
     if (identity.unresolved || !identity.canonicalSessionId) {
-      const readOnlyGit = this.maybeAllowReadOnlyGit(tool, input.args, {
-        ...(identity.rawSessionId ? { sessionId: identity.rawSessionId } : {}),
-      })
-      if (readOnlyGit) return readOnlyGit
+      const anonymous = await this.maybeAllowAnonymousTool(
+        tool,
+        input.args,
+        { ...(identity.rawSessionId ? { sessionId: identity.rawSessionId } : {}) },
+        input.signal,
+      )
+      if (anonymous) return anonymous
       return this.denyAndAudit({
         toolName: tool.name,
         code: 'missing_session_context',
@@ -576,6 +673,7 @@ export class MemberIdentityService {
       sessionId,
       botId: executingTurn.botId,
       chatId: executingTurn.chatId,
+      ...(input.args ? { args: input.args } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     })
   }
@@ -704,7 +802,7 @@ export class MemberIdentityService {
         ...(input.displayName ? { displayName: input.displayName } : {}),
       })
     const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
-    const { result, authMeta } = await this.authFlow.beginAuth({
+    const { result, authMeta } = await this.registry.get(tool.mode).beginAuth({
       config,
       tool,
       member,
@@ -756,7 +854,7 @@ export class MemberIdentityService {
     }
     const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
     const existingGrant = this.repo.getGrant(member.unionId, tool.name)
-    const { result, authMeta } = await this.authFlow.completeAuth({
+    const { result, authMeta } = await this.registry.get(tool.mode).completeAuth({
       config,
       tool,
       member,
@@ -804,7 +902,7 @@ export class MemberIdentityService {
       throw new Error(`Member identity "${input.unionIdOrSlug}" not found`)
     }
     const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
-    const { result, authMeta } = await this.authFlow.verifyAuth({
+    const { result, authMeta } = await this.registry.get(tool.mode).verifyAuth({
       config,
       tool,
       member,
@@ -812,7 +910,7 @@ export class MemberIdentityService {
       ...(input.signal ? { signal: input.signal } : {}),
     })
     if (!result.authorized) {
-      this.adapters.invalidateMemberTokens(member.unionId)
+      this.registry.invalidateMemberCaches(member.unionId)
     }
     this.repo.upsertGrant({
       unionId: member.unionId,
@@ -852,16 +950,32 @@ export class MemberIdentityService {
       this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
     )
     const enabledTools = config.tools.filter((t) => t.enabled)
+    const { manifests, errors: manifestErrors } = await this.preloadPluginManifests(
+      enabledTools,
+      input.signal,
+    )
     const items: BatchToolAuthBeginItem[] = []
     const toStart: IdentityToolConfig[] = []
 
     for (const tool of enabledTools) {
-      const classified = this.classifyToolForBatchBegin(
+      const manifestErr = manifestErrors.get(tool.name)
+      if (manifestErr) {
+        items.push({
+          kind: 'failed',
+          toolName: tool.name,
+          mode: tool.mode,
+          message: manifestErr,
+        })
+        continue
+      }
+      const manifest = manifests.get(tool.name)
+      const classified = this.registry.get(tool.mode).classifyBatchBegin({
         tool,
         member,
         grantMap,
-        Boolean(input.force),
-      )
+        force: Boolean(input.force),
+        ...(manifest ? { manifest } : {}),
+      })
       if (classified) items.push(classified)
       else toStart.push(tool)
     }
@@ -883,10 +997,19 @@ export class MemberIdentityService {
       const outcome = settled[i]!
       if (outcome.status === 'fulfilled') {
         const res = outcome.value
+        const kind =
+          res.status === 'authorized'
+            ? 'already_authorized'
+            : res.sourceTool
+              ? 'linked'
+              : res.manual
+                ? 'manual'
+                : 'started'
         items.push({
-          kind: res.status === 'authorized' ? 'already_authorized' : 'started',
+          kind,
           toolName: tool.name,
           mode: tool.mode,
+          ...(res.sourceTool ? { sourceTool: res.sourceTool } : {}),
           ...(res.verificationUrl ? { verificationUrl: res.verificationUrl } : {}),
           ...(res.userCode ? { userCode: res.userCode } : {}),
           ...(res.deviceCode ? { deviceCode: res.deviceCode } : {}),
@@ -940,10 +1063,11 @@ export class MemberIdentityService {
       this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
     )
     const enabledTools = config.tools.filter((t) => t.enabled)
+    const { manifests } = await this.preloadPluginManifests(enabledTools, input.signal)
 
     const pendingPrimary = enabledTools.filter(
       (tool) =>
-        tool.mode !== 'token-exchange' &&
+        !this.registry.isLinkedOnlyTool(tool, manifests.get(tool.name)) &&
         tool.mode !== 'git' &&
         grantMap.get(tool.name)?.status === 'pending',
     )
@@ -955,29 +1079,60 @@ export class MemberIdentityService {
       }),
     )
 
-    // Auto-verify downstream token-exchange tools whose source tool is now authorized.
-    const linkedResults = await this.verifyLinkedTokenExchangeTools(member, input.signal)
+    // Auto-verify downstream linked tools (token-exchange or dependent plugins) whose upstream is authorized.
+    const linkedResults = await this.verifyLinkedTools(member, input.signal)
 
     return this.summarizeVerifyBatch(member, [...primaryResults, ...linkedResults], true)
   }
 
-  private async verifyLinkedTokenExchangeTools(
+  private async preloadPluginManifests(
+    tools: readonly IdentityToolConfig[],
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly manifests: Map<string, IdentityPluginManifest>
+    readonly errors: Map<string, string>
+  }> {
+    const manifests = new Map<string, IdentityPluginManifest>()
+    const errors = new Map<string, string>()
+    const pluginTools = tools.filter((t) => t.mode === 'plugin')
+    if (pluginTools.length === 0) return { manifests, errors }
+    const settled = await Promise.allSettled(
+      pluginTools.map((tool) => this.plugins.getManifest(tool, signal)),
+    )
+    for (let i = 0; i < pluginTools.length; i += 1) {
+      const tool = pluginTools[i]!
+      const outcome = settled[i]!
+      if (outcome.status === 'fulfilled') {
+        manifests.set(tool.name, outcome.value)
+      } else {
+        errors.set(
+          tool.name,
+          outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+        )
+      }
+    }
+    return { manifests, errors }
+  }
+
+  private async verifyLinkedTools(
     member: MemberIdentityRecord,
     signal?: AbortSignal,
     onlySourceToolName?: string,
   ): Promise<ToolAuthVerifyResult[]> {
     const enabledTools = this.getConfig().tools.filter((t) => t.enabled)
+    const { manifests } = await this.preloadPluginManifests(enabledTools, signal)
     const refreshedGrants = new Map(
       this.repo.listGrantsForMember(member.unionId).map((g) => [g.toolName, g]),
     )
-    const linkedToVerify = enabledTools.filter(
-      (tool) =>
-        tool.mode === 'token-exchange' &&
-        Boolean(tool.exchangeSourceTool) &&
-        (!onlySourceToolName || tool.exchangeSourceTool === onlySourceToolName) &&
-        refreshedGrants.get(tool.name)?.status !== 'authorized' &&
-        refreshedGrants.get(tool.exchangeSourceTool!)?.status === 'authorized',
-    )
+    const linkedToVerify = enabledTools.filter((tool) => {
+      const manifest = manifests.get(tool.name)
+      if (!this.registry.isLinkedOnlyTool(tool, manifest)) return false
+      const deps = this.registry.getDependencies(tool, manifest)
+      if (deps.length === 0) return false
+      if (onlySourceToolName && !deps.includes(onlySourceToolName)) return false
+      if (refreshedGrants.get(tool.name)?.status === 'authorized') return false
+      return deps.every((depName) => refreshedGrants.get(depName)?.status === 'authorized')
+    })
     const retryDelayMs =
       this.host.linkedVerifyRetryDelayMs ?? DEFAULT_LINKED_VERIFY_RETRY_DELAY_MS
     return this.settleVerifyBatch(member, linkedToVerify, async (tool) => {
@@ -990,7 +1145,7 @@ export class MemberIdentityService {
         return first
       }
       // Freshly completed source credentials (e.g. profile-env CLI logins) can lag briefly
-      // before downstream token-exchange endpoints accept them; retry once after a short backoff.
+      // before downstream token-exchange/plugin endpoints accept them; retry once after a short backoff.
       const waited = await sleepAbortable(retryDelayMs, signal)
       if (!waited || signal?.aborted) {
         return first
@@ -1013,8 +1168,13 @@ export class MemberIdentityService {
       throw new Error(`Member identity "${input.unionIdOrSlug}" not found`)
     }
     const enabledTools = config.tools.filter((t) => t.enabled)
-    const primaryTools = enabledTools.filter((t) => t.mode !== 'token-exchange')
-    const exchangeTools = enabledTools.filter((t) => t.mode === 'token-exchange')
+    const { manifests } = await this.preloadPluginManifests(enabledTools, input.signal)
+    const primaryTools = enabledTools.filter(
+      (t) => !this.registry.isLinkedOnlyTool(t, manifests.get(t.name)),
+    )
+    const linkedTools = enabledTools.filter((t) =>
+      this.registry.isLinkedOnlyTool(t, manifests.get(t.name)),
+    )
 
     const primaryResults = await this.settleVerifyBatch(member, primaryTools, (tool) =>
       this.verifyAuth({
@@ -1023,72 +1183,14 @@ export class MemberIdentityService {
         ...(input.signal ? { signal: input.signal } : {}),
       }),
     )
-    const exchangeResults = await this.settleVerifyBatch(member, exchangeTools, (tool) =>
+    const linkedResults = await this.settleVerifyBatch(member, linkedTools, (tool) =>
       this.verifyAuth({
         unionIdOrSlug: member.unionId,
         toolName: tool.name,
         ...(input.signal ? { signal: input.signal } : {}),
       }),
     )
-    return this.summarizeVerifyBatch(member, [...primaryResults, ...exchangeResults], false)
-  }
-
-  private classifyToolForBatchBegin(
-    tool: IdentityToolConfig,
-    member: MemberIdentityRecord,
-    grantMap: ReadonlyMap<string, MemberToolGrantRecord>,
-    force: boolean,
-  ): BatchToolAuthBeginItem | undefined {
-    const grant = grantMap.get(tool.name)
-    if (tool.mode === 'git') {
-      const hasAuthor = Boolean(member.gitName?.trim() && member.gitEmail?.trim())
-      return hasAuthor
-        ? {
-            kind: 'already_authorized',
-            toolName: tool.name,
-            mode: tool.mode,
-            ...(member.gitName ? { accountLabel: member.gitName } : {}),
-            message: `已配置 Git 提交身份（${member.gitName}）`,
-          }
-        : {
-            kind: 'manual',
-            toolName: tool.name,
-            mode: tool.mode,
-            message: '发送 /auth git <提交者姓名> <提交者邮箱> 配置提交身份',
-          }
-    }
-    if (tool.mode === 'token-exchange' && tool.exchangeSourceTool) {
-      const sourceAuthorized = grantMap.get(tool.exchangeSourceTool)?.status === 'authorized'
-      return {
-        kind: !force && (grant?.status === 'authorized' || sourceAuthorized)
-          ? 'already_authorized'
-          : 'linked',
-        toolName: tool.name,
-        mode: tool.mode,
-        sourceTool: tool.exchangeSourceTool,
-        message: `随 "${tool.exchangeSourceTool}" 授权自动联动换票生效`,
-      }
-    }
-    if (!force && grant?.status === 'authorized') {
-      return {
-        kind: 'already_authorized',
-        toolName: tool.name,
-        mode: tool.mode,
-        ...(grant.authMeta?.accountLabel ? { accountLabel: grant.authMeta.accountLabel } : {}),
-        message: '已授权，无需重复操作',
-      }
-    }
-    const supportsRemoteBegin =
-      tool.mode === 'lark-cli' || Boolean(tool.authBeginArgs && tool.authBeginArgs.length > 0)
-    if (!supportsRemoteBegin) {
-      return {
-        kind: 'manual',
-        toolName: tool.name,
-        mode: tool.mode,
-        message: `暂不支持一键远程扫码，在沙箱完成登录后发 /auth verify ${tool.name}`,
-      }
-    }
-    return undefined
+    return this.summarizeVerifyBatch(member, [...primaryResults, ...linkedResults], false)
   }
 
   private async settleVerifyBatch(
@@ -1167,7 +1269,7 @@ export class MemberIdentityService {
 
   dispose(): void {
     this.autoCompleter.dispose()
-    this.adapters.clearTokenCache()
+    this.registry.clearAllCaches()
   }
 
   private toMemberView(record: MemberIdentityRecord): MemberIdentityView {
@@ -1178,29 +1280,42 @@ export class MemberIdentityService {
     }
   }
 
-  private maybeAllowReadOnlyGit(
+  private async maybeAllowAnonymousTool(
     tool: IdentityToolConfig,
     args: readonly string[] | undefined,
     meta?: { readonly sessionId?: string; readonly botId?: string; readonly chatId?: string },
-  ): IdentityResolveResult | undefined {
-    if (tool.mode !== 'git' || !isSafeLocalReadOnlyGitArgs(args)) return undefined
-    const zeroCred = buildZeroCredentialGitEnv(tool)
+    signal?: AbortSignal,
+  ): Promise<IdentityResolveResult | undefined> {
+    const adapter = this.registry.get(tool.mode)
+    if (!adapter.resolveAnonymous) return undefined
+    let outcome
+    try {
+      outcome = await adapter.resolveAnonymous({
+        tool,
+        ...(args ? { args } : {}),
+        ...(signal ? { signal } : {}),
+      })
+    } catch {
+      // Fail closed whenever an anonymous adapter probe errors or times out.
+      return undefined
+    }
+    if (!outcome) return undefined
     this.repo.recordAudit({
       toolName: tool.name,
       action: 'resolve',
       outcome: 'allowed',
-      reason: 'git_local_readonly',
+      reason: outcome.reason,
       ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
       ...(meta?.botId ? { botId: meta.botId } : {}),
       ...(meta?.chatId ? { chatId: meta.chatId } : {}),
     })
     return {
       allowed: true,
-      source: 'git_local_readonly',
+      source: outcome.source,
       toolName: tool.name,
-      envSet: zeroCred.envSet,
-      envUnset: zeroCred.envUnset,
-      prependArgs: zeroCred.prependArgs,
+      envSet: outcome.env.envSet,
+      envUnset: outcome.env.envUnset,
+      prependArgs: outcome.env.prependArgs,
     }
   }
 
@@ -1257,13 +1372,18 @@ export class MemberIdentityService {
     unionId: string,
     tool: IdentityToolConfig,
     config: IdentitySandboxConfig = this.getConfig(),
+    manifest?: IdentityPluginManifest,
   ): boolean {
-    if (!isToolAuthRequired(tool)) return true
-    if (tool.mode === 'token-exchange' && tool.exchangeSourceTool) {
-      const sourceTool = config.tools.find((t) => t.name === tool.exchangeSourceTool)
-      if (!sourceTool || isToolAuthRequired(sourceTool)) {
-        return this.repo.getGrant(unionId, tool.exchangeSourceTool)?.status === 'authorized'
-      }
+    if (!this.registry.isAuthRequired(tool, manifest)) return true
+    if (this.registry.isLinkedOnlyTool(tool, manifest)) {
+      const deps = this.registry.getDependencies(tool, manifest)
+      return deps.every((depName) => {
+        const depTool = config.tools.find((t) => t.name === depName)
+        if (!depTool || this.registry.isAuthRequired(depTool)) {
+          return this.repo.getGrant(unionId, depName)?.status === 'authorized'
+        }
+        return true
+      })
     }
     return this.repo.getGrant(unionId, tool.name)?.status === 'authorized'
   }
@@ -1396,6 +1516,7 @@ export class MemberIdentityService {
           sessionId,
           ...(automation.botId ? { botId: automation.botId } : {}),
           ...(automation.chatId ? { chatId: automation.chatId } : {}),
+          ...(args ? { args } : {}),
           ...(signal ? { signal } : {}),
         })
       }
@@ -1444,6 +1565,7 @@ export class MemberIdentityService {
         sessionId,
         botId,
         ...(chatId ? { chatId } : {}),
+        ...(args ? { args } : {}),
         ...(signal ? { signal } : {}),
       })
     }
@@ -1488,12 +1610,17 @@ export class MemberIdentityService {
   }): Promise<IdentityResolveResult> {
     const { config, tool, sessionId, botId, chatId, args, signal, missingAdminHint } = options
     if (!config.allowNonHumanServiceIdentity) {
-      const readOnlyGit = this.maybeAllowReadOnlyGit(tool, args, {
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      })
-      if (readOnlyGit) return readOnlyGit
+      const anonymous = await this.maybeAllowAnonymousTool(
+        tool,
+        args,
+        {
+          sessionId,
+          ...(botId ? { botId } : {}),
+          ...(chatId ? { chatId } : {}),
+        },
+        signal,
+      )
+      if (anonymous) return anonymous
       return this.denyAndAudit({
         toolName: tool.name,
         code: 'non_human_turn_denied',
@@ -1535,15 +1662,21 @@ export class MemberIdentityService {
         sessionId,
         ...(botId ? { botId } : {}),
         ...(chatId ? { chatId } : {}),
+        ...(args ? { args } : {}),
         ...(signal ? { signal } : {}),
       })
     }
-    const readOnlyGit = this.maybeAllowReadOnlyGit(tool, args, {
-      sessionId,
-      ...(botId ? { botId } : {}),
-      ...(chatId ? { chatId } : {}),
-    })
-    if (readOnlyGit) return readOnlyGit
+    const anonymous = await this.maybeAllowAnonymousTool(
+      tool,
+      args,
+      {
+        sessionId,
+        ...(botId ? { botId } : {}),
+        ...(chatId ? { chatId } : {}),
+      },
+      signal,
+    )
+    if (anonymous) return anonymous
     return this.denyAndAudit({
       toolName: tool.name,
       code: 'non_human_turn_denied',
@@ -1565,9 +1698,11 @@ export class MemberIdentityService {
     readonly sessionId: string
     readonly botId?: string
     readonly chatId?: string
+    readonly args?: readonly string[]
     readonly signal?: AbortSignal
   }): Promise<IdentityResolveResult> {
-    const { config, tool, unionId, displayName, source, sessionId, botId, chatId, signal } = options
+    const { config, tool, unionId, displayName, source, sessionId, botId, chatId, args, signal } =
+      options
     const member = this.ensureMember({
       unionId,
       ...(displayName ? { displayName } : {}),
@@ -1586,14 +1721,48 @@ export class MemberIdentityService {
       })
     }
 
+    let manifest: IdentityPluginManifest | undefined
+    if (tool.mode === 'plugin') {
+      try {
+        manifest = await this.plugins.getManifest(tool, signal)
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err)
+        this.repo.recordAudit({
+          unionId: member.unionId,
+          memberSlug: member.slug,
+          toolName: tool.name,
+          action: 'resolve',
+          outcome: 'error',
+          reason: detail.slice(0, 200),
+          sessionId,
+          ...(botId ? { botId } : {}),
+          ...(chatId ? { chatId } : {}),
+        })
+        return {
+          allowed: false,
+          ...(source ? { source } : {}),
+          code: 'plugin_failed',
+          toolName: tool.name,
+          member: {
+            unionId: member.unionId,
+            slug: member.slug,
+            displayName: member.displayName,
+          },
+          message: detail,
+        }
+      }
+    }
+
     const grant = this.repo.getGrant(member.unionId, tool.name)
-    const grantSatisfied = this.isMemberToolGrantSatisfied(member.unionId, tool, config)
+    const isLinked = this.registry.isLinkedOnlyTool(tool, manifest)
+    const grantSatisfied = this.isMemberToolGrantSatisfied(member.unionId, tool, config, manifest)
 
     if (!grantSatisfied) {
-      const authTarget =
-        tool.mode === 'token-exchange' && tool.exchangeSourceTool
-          ? tool.exchangeSourceTool
-          : tool.name
+      const deps = this.registry.getDependencies(tool, manifest)
+      const missingDep = isLinked
+        ? deps.find((depName) => this.repo.getGrant(member.unionId, depName)?.status !== 'authorized')
+        : undefined
+      const authTarget = missingDep ?? tool.name
       const authHint = `/auth ${authTarget}`
       this.repo.recordAudit({
         unionId: member.unionId,
@@ -1625,17 +1794,18 @@ export class MemberIdentityService {
     try {
       const ghAuthorized =
         tool.mode === 'git' ? this.isGhToolAuthorized(member.unionId, config) : undefined
-      const resolved = await this.adapters.resolveToolEnv({
+      const resolved = await this.registry.get(tool.mode).resolveEnv({
         config,
         tool,
         member,
         paths,
+        ...(args ? { args } : {}),
         ...(ghAuthorized !== undefined ? { ghAuthorized } : {}),
         ...(signal ? { signal } : {}),
       })
       // Self-heal stale non-authorized grant records (e.g. transient `expired` from initial linked verify)
-      // once runtime token exchange actually succeeds.
-      if (tool.mode === 'token-exchange' && grant?.status !== 'authorized') {
+      // once runtime linked token exchange / dependent plugin resolution actually succeeds.
+      if (isLinked && grant?.status !== 'authorized') {
         this.repo.upsertGrant({
           unionId: member.unionId,
           toolName: tool.name,
@@ -1672,7 +1842,12 @@ export class MemberIdentityService {
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
-      const isExchange = tool.mode === 'token-exchange'
+      const errorCode: IdentityResolutionErrorCode =
+        tool.mode === 'plugin'
+          ? 'plugin_failed'
+          : tool.mode === 'token-exchange'
+            ? 'token_exchange_failed'
+            : 'auth_required'
       this.repo.recordAudit({
         unionId: member.unionId,
         memberSlug: member.slug,
@@ -1687,7 +1862,7 @@ export class MemberIdentityService {
       return {
         allowed: false,
         ...(source ? { source } : {}),
-        code: isExchange ? 'token_exchange_failed' : 'auth_required',
+        code: errorCode,
         toolName: tool.name,
         member: {
           unionId: member.unionId,

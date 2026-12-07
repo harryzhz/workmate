@@ -362,7 +362,7 @@ export async function handleIdentitySlashAuth(
 
   if (action === 'reset') {
     const targetTool = tokens[1]?.trim() || undefined
-    const res = identity.resetMember(member.unionId, targetTool)
+    const res = await identity.resetMemberAsync(member.unionId, targetTool)
     await input.reply(
       targetTool
         ? `已清空你本人沙箱中 "${targetTool}" 的凭证与授权记录（清理 ${res.clearedGrants} 条）。`
@@ -431,7 +431,7 @@ export async function handleIdentitySlashAuth(
       displayName: member.displayName,
       botId: input.bot.id,
     })
-    if (res.status === 'authorized') {
+    if (res.status === 'authorized' || res.manual || (res.sourceTool && !res.verificationUrl)) {
       await input.reply(res.message)
       return
     }
