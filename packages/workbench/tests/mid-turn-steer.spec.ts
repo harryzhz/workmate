@@ -7,7 +7,12 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { InboundLarkMessage, LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
-import { STEER_ACK_REACTION_EMOJI, trySteerLiveAgent } from '../src/inbound/turn-steer.js'
+import {
+  attemptMidTurnSteer,
+  STEER_ACK_REACTION_EMOJI,
+  STEER_QUEUED_REACTION_EMOJI,
+  trySteerLiveAgent,
+} from '../src/inbound/turn-steer.js'
 import { LarkBridgeStore } from '../src/store.js'
 
 const tempDirs: string[] = []
@@ -437,7 +442,7 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
 
   it('falls back cleanly to a normal queued turn when driver steer returns fallback or session is idle, and prints usage for bare /steer', async () => {
     const h = createSteerHarness({ steerResult: 'fallback' })
-    const { transport, sentReplies } = makeFakeTransport()
+    const { transport, sentReplies, addedReactions, removedReactions } = makeFakeTransport()
 
     h.store.upsertBot({
       id: 'bot1',
@@ -489,9 +494,32 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
 
     await tFallbackStart
     expect(h.submittedPrompts[1]).toContain('降级排队不丢消息')
+    const queuedReaction = addedReactions.find(
+      (r) => r.messageId === 'om_fb_steer' && r.emoji === STEER_QUEUED_REACTION_EMOJI,
+    )
+    expect(queuedReaction).toBeDefined()
+    expect(
+      h.store
+        .listEvents()
+        .filter((ev) => ev.kind === 'lifecycle' && ev.summary.includes('中途补充（/steer）已转排队')),
+    ).toHaveLength(1)
+    expect(
+      h.store
+        .listEvents()
+        .some(
+          (ev) =>
+            ev.kind === 'lifecycle' &&
+            ev.summary.includes('当前运行时不支持中途注入或本轮即将结束'),
+        ),
+    ).toBe(true)
     h.finishNextTurn('降级轮次完成')
     await pFallback
     expect(sentReplies).toHaveLength(3)
+    expect(
+      removedReactions.some(
+        (r) => r.messageId === 'om_fb_steer' && r.reactionId === queuedReaction!.reactionId,
+      ),
+    ).toBe(true)
   })
 
   it('steers native DSH ReactLoopAgent via agent.steer() while running', async () => {
@@ -770,5 +798,230 @@ describe('Mid-turn steering (/steer & autoSteerRunningTurn)', () => {
 
     await h.manager.stop()
     h.store.close()
+  })
+
+  it('records lifecycle audit, swaps reaction to OneSecond, and sends notice when explicit /steer is deferred by cross-sender isolation', async () => {
+    const recordEvent = vi.fn()
+    const persistActiveTurn = vi.fn()
+    const recordSentLarkMessage = vi.fn()
+    const trySteerActiveTurn = vi.fn(async () => 'steered' as const)
+    const { transport, sentReplies, addedReactions, removedReactions } = makeFakeTransport()
+
+    const executingTurnBySession = new Map([
+      [
+        'sess-iso-1',
+        {
+          executionId: 'exec-1',
+          botId: 'bot1',
+          chatId: 'oc_team',
+          trigger: 'mention',
+          senderOpenId: 'ou_alice',
+          senderUnionId: 'on_alice',
+          senderType: 'user' as const,
+          batchAllHuman: true,
+          batchSenderOpenIds: ['ou_alice'],
+          batchSenderUnionIds: ['on_alice'],
+        },
+      ],
+    ])
+    const activeTurn = {
+      id: 'pt-bob-1',
+      settled: false,
+      reactionRemoved: false,
+      reactionId: 'rx_initial_onit',
+    }
+    const registry = {
+      executingTurnBySession,
+      activeTurns: new Map([['pt-bob-1', activeTurn]]),
+      persistActiveTurn,
+    } as never
+    const host = {
+      identity: {
+        getConfig: () => ({ enabled: true, splitBatchBySender: true }),
+        resolveCanonicalMemberId: ({ unionId, openId }: { unionId?: string; openId?: string }) => ({
+          unionId: unionId ?? openId,
+        }),
+      },
+      sessions: { getActor: vi.fn(() => ({ state: 'running' })) },
+      store: { recordEvent },
+      isDisposed: () => false,
+    } as never
+    const hydrator = {
+      buildMidTurnSteerContent: vi.fn(),
+      recordSentLarkMessage,
+    } as never
+    const bot = { id: 'bot1', name: 'Bot', larkAppId: 'cli_test' } as never
+    const acquired = {
+      sessionId: 'sess-iso-1',
+      isNew: false,
+      agent: { status: 'running', session: { id: 'sess-iso-1' }, trySteerActiveTurn },
+    } as never
+    const baseDecision = {
+      action: 'agent' as const,
+      trigger: 'active-thread' as const,
+      routeKey: 'cli_test:oc_team:om_root',
+      replyMode: 'new-topic' as const,
+      sessionMode: 'thread' as const,
+      workingDir: '/Users/demo/project',
+      workspaceName: 'project',
+      agentPreset: 'agy',
+      receivedReactionEmoji: 'OnIt',
+      turnReminders: [],
+      userText: '补充一条核查条件',
+      promptText: '补充一条核查条件',
+      useCard: false,
+      sendIntermediateMessages: false,
+      allowSilentEmptyReply: false,
+      autoCloseAfterCompletion: false,
+    }
+
+    // 1. Explicit cross-sender /steer inside native thread -> lifecycle audit + OneSecond reaction + persisted reactionId + thread notice
+    const bobThreadMsg = makeGroupMsg({
+      messageId: 'om_bob_steer',
+      rootId: 'om_root',
+      threadId: 'omt_1',
+      senderOpenId: 'ou_bob',
+      senderUnionId: 'on_bob',
+      mentions: [],
+      text: '/steer 补充一条核查条件',
+    })
+    const steered = await attemptMidTurnSteer({
+      host,
+      registry,
+      hydrator,
+      bot,
+      transport,
+      msg: bobThreadMsg,
+      decision: { ...baseDecision, steerMode: 'explicit' },
+      acquired,
+      selfItem: { traceId: 'tr_bob', msg: bobThreadMsg, decision: baseDecision } as never,
+      activeTurn: activeTurn as never,
+      resolvedChatName: '示例群',
+      isRecovery: false,
+    })
+    expect(steered).toBe(false)
+    expect(trySteerActiveTurn).not.toHaveBeenCalled()
+    expect(recordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'lifecycle',
+        sessionId: 'sess-iso-1',
+        traceId: 'tr_bob',
+        summary: expect.stringContaining('中途补充（/steer）已转排队：跨成员身份隔离'),
+      }),
+    )
+    expect(removedReactions).toEqual([{ messageId: 'om_bob_steer', reactionId: 'rx_initial_onit' }])
+    expect(addedReactions).toEqual([
+      { messageId: 'om_bob_steer', emoji: STEER_QUEUED_REACTION_EMOJI, reactionId: 'rx_1' },
+    ])
+    expect(activeTurn.reactionId).toBe('rx_1')
+    expect(persistActiveTurn).toHaveBeenCalledWith(activeTurn)
+    expect(sentReplies).toHaveLength(1)
+    expect(sentReplies[0]).toMatchObject({
+      chatId: 'oc_team',
+      replyToMessageId: 'om_bob_steer',
+      replyMode: 'new-topic',
+      text: expect.stringContaining('/stop'),
+    })
+    expect(recordSentLarkMessage).toHaveBeenCalledWith('sess-iso-1', { id: 'sess-iso-1' }, 'om_reply_1')
+
+    // 2. Main-stream quote (no threadId) with new-topic replyMode -> downgrades notice to 'reply' to avoid forking an extra topic
+    const mainStreamMsg = makeGroupMsg({
+      messageId: 'om_bob_quote',
+      rootId: 'om_root',
+      senderOpenId: 'ou_bob',
+      senderUnionId: 'on_bob',
+      text: '@Bot /steer 补充一下',
+    })
+    await attemptMidTurnSteer({
+      host,
+      registry,
+      hydrator,
+      bot,
+      transport,
+      msg: mainStreamMsg,
+      decision: { ...baseDecision, steerMode: 'explicit' },
+      acquired,
+      selfItem: { traceId: 'tr_bob_q', msg: mainStreamMsg, decision: baseDecision } as never,
+      activeTurn: { id: 'pt-other', settled: false, reactionRemoved: false } as never,
+      isRecovery: false,
+    })
+    expect(sentReplies[1]?.replyMode).toBe('reply')
+
+    // 3. Auto-steer cross-sender deferral stays completely silent (no audit spam, no reaction swap, no reply)
+    recordEvent.mockClear()
+    const reactionsBeforeAuto = addedReactions.length
+    const repliesBeforeAuto = sentReplies.length
+    const autoSteered = await attemptMidTurnSteer({
+      host,
+      registry,
+      hydrator,
+      bot,
+      transport,
+      msg: bobThreadMsg,
+      decision: { ...baseDecision, steerMode: 'auto' },
+      acquired,
+      selfItem: { traceId: 'tr_bob_auto', msg: bobThreadMsg, decision: baseDecision } as never,
+      activeTurn: { id: 'pt-auto', settled: false, reactionRemoved: false } as never,
+      isRecovery: false,
+    })
+    expect(autoSteered).toBe(false)
+    expect(recordEvent).not.toHaveBeenCalled()
+    expect(addedReactions).toHaveLength(reactionsBeforeAuto)
+    expect(sentReplies).toHaveLength(repliesBeforeAuto)
+
+    // 4. Settled race while addReaction('OneSecond') is in flight -> immediately cleans up orphan reaction & skips notice
+    const raceTurn = { id: 'pt-race', settled: false, reactionRemoved: false, reactionId: 'rx_race_old' }
+    const raceRemoved: string[] = []
+    const raceSendReply = vi.fn()
+    const raceTransport = {
+      removeReaction: vi.fn(async (_msgId: string, rxId: string) => {
+        raceRemoved.push(rxId)
+      }),
+      addReaction: vi.fn(async () => {
+        raceTurn.settled = true
+        return 'rx_race_orphan'
+      }),
+      sendReply: raceSendReply,
+    } as unknown as LarkBotTransport
+    await attemptMidTurnSteer({
+      host,
+      registry,
+      hydrator,
+      bot,
+      transport: raceTransport,
+      msg: bobThreadMsg,
+      decision: { ...baseDecision, steerMode: 'explicit' },
+      acquired,
+      selfItem: { traceId: 'tr_race', msg: bobThreadMsg, decision: baseDecision } as never,
+      activeTurn: raceTurn as never,
+      isRecovery: false,
+    })
+    expect(raceRemoved).toEqual(['rx_race_old', 'rx_race_orphan'])
+    expect(raceSendReply).not.toHaveBeenCalled()
+
+    // 5. Running actor without ExecutingTurnContext -> records turn_not_steerable lifecycle event without text notice spam
+    recordEvent.mockClear()
+    const repliesBeforeNotSteerable = sentReplies.length
+    executingTurnBySession.clear()
+    await attemptMidTurnSteer({
+      host,
+      registry,
+      hydrator,
+      bot,
+      transport,
+      msg: bobThreadMsg,
+      decision: { ...baseDecision, steerMode: 'explicit' },
+      acquired,
+      selfItem: { traceId: 'tr_ns', msg: bobThreadMsg, decision: baseDecision } as never,
+      activeTurn: { id: 'pt-ns', settled: false, reactionRemoved: false } as never,
+      isRecovery: false,
+    })
+    expect(recordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'lifecycle',
+        summary: '中途补充（/steer）已转排队：当前轮次暂不可中途注入',
+      }),
+    )
+    expect(sentReplies).toHaveLength(repliesBeforeNotSteerable)
   })
 })

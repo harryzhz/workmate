@@ -17,6 +17,42 @@ import {
 } from './turn-state-registry.js'
 
 export const STEER_ACK_REACTION_EMOJI = 'OK'
+export const STEER_QUEUED_REACTION_EMOJI = 'OneSecond'
+
+export type ExplicitSteerDeferReason =
+  | 'cross_sender'
+  | 'ambiguous_actor'
+  | 'non_human_sender'
+  | 'turn_not_steerable'
+  | 'runtime_fallback'
+
+interface ExplicitSteerDeferMeta {
+  readonly auditDetail: string
+  readonly feishuNotice?: string
+}
+
+const EXPLICIT_STEER_DEFER_META: Readonly<Record<ExplicitSteerDeferReason, ExplicitSteerDeferMeta>> = {
+  cross_sender: {
+    auditDetail: '跨成员身份隔离（当前轮次由其他成员发起）',
+    feishuNotice:
+      '当前轮次由其他成员发起，因成员身份隔离暂不支持跨人中途补充，已转为排队等待本轮完成后执行（如需立即中止当前轮次，可发送 /stop）。',
+  },
+  ambiguous_actor: {
+    auditDetail: '成员身份隔离（当前或来信身份无法唯一归属）',
+    feishuNotice:
+      '当前轮次或消息发送人身份受成员身份隔离限制，暂不支持中途补充，已转为排队等待本轮完成后执行。',
+  },
+  non_human_sender: {
+    auditDetail: '成员身份隔离（非人类发送人）',
+    feishuNotice: '非人类发送人受成员身份隔离限制，暂不支持中途补充，已转为排队等待本轮完成后执行。',
+  },
+  turn_not_steerable: {
+    auditDetail: '当前轮次暂不可中途注入',
+  },
+  runtime_fallback: {
+    auditDetail: '当前运行时不支持中途注入或本轮即将结束',
+  },
+}
 
 interface LiveSteerableAgent {
   trySteerActiveTurn(message: UserMessage): Promise<'steered' | 'fallback'>
@@ -126,18 +162,18 @@ function resolveCanonicalSteerActorKey(
   return canonical?.unionId?.trim() || rawUnion?.trim() || rawOpen?.trim() || undefined
 }
 
-function shouldDeferCrossSenderSteer(
+function resolveCrossSenderSteerDeferReason(
   host: InboundPipelineHost,
   botId: string,
   executingTurn: ExecutingTurnContext,
   msg: InboundLarkMessage,
-): boolean {
+): 'cross_sender' | 'ambiguous_actor' | 'non_human_sender' | undefined {
   const identityConfig = host.identity?.getConfig()
-  if (!identityConfig?.enabled || !identityConfig.splitBatchBySender) return false
-  if (msg.senderType !== 'user') return true
+  if (!identityConfig?.enabled || !identityConfig.splitBatchBySender) return undefined
+  if (msg.senderType !== 'user') return 'non_human_sender'
 
   const activeActorKey = resolveCanonicalSteerActorKey(host, botId, executingTurn)
-  if (!activeActorKey) return true
+  if (!activeActorKey) return 'ambiguous_actor'
 
   const incomingCanonical = host.identity?.resolveCanonicalMemberId({
     botId,
@@ -149,8 +185,113 @@ function shouldDeferCrossSenderSteer(
     msg.senderUnionId?.trim() ||
     msg.senderOpenId?.trim() ||
     ''
-  if (!incomingActorKey) return true
-  return incomingActorKey !== activeActorKey
+  if (!incomingActorKey) return 'ambiguous_actor'
+  return incomingActorKey !== activeActorKey ? 'cross_sender' : undefined
+}
+
+async function swapActiveTurnQueuedReaction(input: AttemptMidTurnSteerInput): Promise<void> {
+  const { host, registry, transport, msg, decision, activeTurn } = input
+  const keepExistingQueued =
+    Boolean(activeTurn.reactionId) &&
+    !activeTurn.reactionRemoved &&
+    decision.receivedReactionEmoji === STEER_QUEUED_REACTION_EMOJI
+  if (keepExistingQueued) return
+
+  const prevReactionId = !activeTurn.reactionRemoved ? activeTurn.reactionId : undefined
+  if (prevReactionId) {
+    delete activeTurn.reactionId
+    // Non-critical reaction swap; ignore transient Feishu API errors so queuing proceeds.
+    await transport.removeReaction(msg.messageId, prevReactionId).catch(() => {})
+  }
+  if (activeTurn.settled || activeTurn.reactionRemoved || host.isDisposed()) {
+    if (prevReactionId && activeTurn.id && registry.activeTurns.has(activeTurn.id)) {
+      registry.persistActiveTurn(activeTurn)
+    }
+    return
+  }
+
+  // Non-critical reaction swap; ignore transient Feishu API errors so queuing proceeds.
+  const nextReactionId = await transport
+    .addReaction(msg.messageId, STEER_QUEUED_REACTION_EMOJI)
+    .catch(() => undefined)
+  if (nextReactionId) {
+    if (activeTurn.settled || activeTurn.reactionRemoved || host.isDisposed()) {
+      // Turn settled while addReaction was in flight; clean up to avoid leaving an orphan emoji.
+      await transport.removeReaction(msg.messageId, nextReactionId).catch(() => {})
+      return
+    }
+    activeTurn.reactionId = nextReactionId
+  }
+  if ((prevReactionId || nextReactionId) && activeTurn.id && registry.activeTurns.has(activeTurn.id)) {
+    registry.persistActiveTurn(activeTurn)
+  }
+}
+
+async function notifyDeferredExplicitSteer(
+  input: AttemptMidTurnSteerInput,
+  sessionId: string,
+  reason: ExplicitSteerDeferReason,
+): Promise<void> {
+  const { host, hydrator, bot, transport, msg, decision, acquired, selfItem, activeTurn, resolvedChatName } =
+    input
+  if (decision.steerMode !== 'explicit' || activeTurn.settled || host.isDisposed()) return
+
+  const meta = EXPLICIT_STEER_DEFER_META[reason]
+  host.store.recordEvent({
+    botId: bot.id,
+    chatId: msg.chatId,
+    ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+    routeKey: decision.routeKey,
+    sessionId,
+    traceId: selfItem.traceId,
+    kind: 'lifecycle',
+    summary: `中途补充（/steer）已转排队：${meta.auditDetail}`,
+  })
+
+  if (msg.localBusSynthetic || !msg.messageId) return
+  await swapActiveTurnQueuedReaction(input)
+
+  if (
+    !meta.feishuNotice ||
+    activeTurn.settled ||
+    host.isDisposed() ||
+    typeof transport.sendReply !== 'function'
+  ) {
+    return
+  }
+  const noticeReplyMode =
+    !msg.threadId && decision.replyMode === 'new-topic' ? 'reply' : decision.replyMode
+  // Non-critical user feedback; failure must not block queuing the deferred /steer turn.
+  const sent = await transport
+    .sendReply({
+      chatId: msg.chatId,
+      replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
+      replyMode: noticeReplyMode,
+      text: meta.feishuNotice,
+    })
+    .catch(() => undefined)
+  if (sent?.messageId) {
+    hydrator.recordSentLarkMessage(sessionId, acquired.agent.session, sent.messageId)
+  }
+}
+
+async function ackSteeredTurnReaction(input: AttemptMidTurnSteerInput): Promise<void> {
+  const { transport, msg, decision, activeTurn } = input
+  if (msg.localBusSynthetic || !msg.messageId) return
+  const keepExistingAck =
+    Boolean(activeTurn.reactionId) &&
+    decision.receivedReactionEmoji === STEER_ACK_REACTION_EMOJI
+  if (keepExistingAck) {
+    activeTurn.reactionRemoved = true
+    return
+  }
+  if (!activeTurn.reactionRemoved && activeTurn.reactionId) {
+    activeTurn.reactionRemoved = true
+    // Non-critical reaction cleanup; ignore transient Feishu API errors after steer succeeds.
+    await transport.removeReaction(msg.messageId, activeTurn.reactionId).catch(() => {})
+  }
+  // Non-critical ack reaction; ignore transient Feishu API errors after steer succeeds.
+  await transport.addReaction(msg.messageId, STEER_ACK_REACTION_EMOJI).catch(() => {})
 }
 
 export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Promise<boolean> {
@@ -176,9 +317,15 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
   const actor = host.sessions.getActor(sessionId)
   if (!actor || actor.state !== 'running') return false
   const initialExecTurn = registry.executingTurnBySession.get(sessionId)
-  if (!initialExecTurn) return false
-  if (acquired.agent.status !== 'running') return false
-  if (shouldDeferCrossSenderSteer(host, bot.id, initialExecTurn, msg)) return false
+  if (!initialExecTurn || acquired.agent.status !== 'running') {
+    await notifyDeferredExplicitSteer(input, sessionId, 'turn_not_steerable')
+    return false
+  }
+  const initialIdentityDefer = resolveCrossSenderSteerDeferReason(host, bot.id, initialExecTurn, msg)
+  if (initialIdentityDefer) {
+    await notifyDeferredExplicitSteer(input, sessionId, initialIdentityDefer)
+    return false
+  }
 
   const content = await hydrator.buildMidTurnSteerContent(
     transport,
@@ -189,9 +336,14 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
   if (activeTurn.settled || host.isDisposed()) return false
   const liveExecTurn = registry.executingTurnBySession.get(sessionId)
   if (!liveExecTurn || acquired.agent.status !== 'running') {
+    if (host.sessions.getActor(sessionId)?.state === 'running') {
+      await notifyDeferredExplicitSteer(input, sessionId, 'turn_not_steerable')
+    }
     return false
   }
-  if (shouldDeferCrossSenderSteer(host, bot.id, liveExecTurn, msg)) {
+  const liveIdentityDefer = resolveCrossSenderSteerDeferReason(host, bot.id, liveExecTurn, msg)
+  if (liveIdentityDefer) {
+    await notifyDeferredExplicitSteer(input, sessionId, liveIdentityDefer)
     return false
   }
 
@@ -204,6 +356,7 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
   const outcome = await trySteerLiveAgent(acquired.agent, userMessage)
   if (outcome !== 'steered') {
     rollbackExecTurn()
+    await notifyDeferredExplicitSteer(input, sessionId, 'runtime_fallback')
     return false
   }
 
@@ -221,20 +374,7 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
 
   registry.claimActiveTurn(activeTurn, 'completed')
 
-  if (!msg.localBusSynthetic && msg.messageId) {
-    const keepExistingAck =
-      Boolean(activeTurn.reactionId) &&
-      decision.receivedReactionEmoji === STEER_ACK_REACTION_EMOJI
-    if (keepExistingAck) {
-      activeTurn.reactionRemoved = true
-    } else {
-      if (!activeTurn.reactionRemoved && activeTurn.reactionId) {
-        activeTurn.reactionRemoved = true
-        await transport.removeReaction(msg.messageId, activeTurn.reactionId).catch(() => {})
-      }
-      await transport.addReaction(msg.messageId, STEER_ACK_REACTION_EMOJI).catch(() => {})
-    }
-  }
+  await ackSteeredTurnReaction(input)
 
   const label = decision.steerMode === 'explicit' ? '中途补充（/steer）' : '自动中途补充'
   host.store.recordEvent({

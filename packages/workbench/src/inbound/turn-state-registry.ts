@@ -159,7 +159,7 @@ export interface ActiveTurnRecord {
   allowSilentEmptyReply: boolean
   /** Set when an explicit `/steer` or non-silent mid-turn supplement forbids silencing this turn. */
   silenceForbidden?: boolean
-  readonly reactionId?: string
+  reactionId?: string
   readonly startedAtMs: number
   readonly transport: LarkBotTransport
   readonly inboundMsg?: InboundLarkMessage
