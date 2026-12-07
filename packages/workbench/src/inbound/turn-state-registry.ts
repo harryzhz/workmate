@@ -19,7 +19,6 @@ import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { ListenerDebounceBuffer } from '../listener-debounce.js'
 import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
 import type { MemberIdentityService } from '../identity/identity-service.js'
-import { classifyExecutingTurnActor } from '../identity/turn-actor.js'
 import type { MemoryService } from '../memory-service.js'
 import type {
   PeerCollabOriginHuman,
@@ -42,6 +41,16 @@ import type {
 } from '../types.js'
 
 import {
+  buildEffectiveBatchDecision,
+  buildExecutingTurnContext,
+  canSilenceTurnBatch,
+  canSilenceTurnByControl,
+  isEligibleForNativeCot,
+  taintExecutingTurnContextForSteer,
+  type ExecutingTurnContext,
+  type TurnExecutionEnvelope,
+} from './turn-execution-envelope.js'
+import {
   clearTurnSilencedState,
   resolveTurnCancelOutcome,
   transitionTurnLifecycle,
@@ -49,8 +58,17 @@ import {
   type TurnLifecycleState,
 } from './turn-lifecycle-state.js'
 
-export type { DisableCancelScope, TurnLifecycleState }
-export { clearTurnSilencedState, resolveTurnCancelOutcome, transitionTurnLifecycle }
+export type { DisableCancelScope, ExecutingTurnContext, TurnExecutionEnvelope, TurnLifecycleState }
+export {
+  buildEffectiveBatchDecision,
+  buildExecutingTurnContext,
+  canSilenceTurnBatch,
+  canSilenceTurnByControl,
+  clearTurnSilencedState,
+  isEligibleForNativeCot,
+  resolveTurnCancelOutcome,
+  transitionTurnLifecycle,
+}
 
 const ACTIVE_TURN_HEARTBEAT_PERSIST_INTERVAL_MS = 15_000
 const RECALLED_MESSAGE_TTL_MS = 10 * 60_000
@@ -75,23 +93,6 @@ export function createDisabledAbortError(scope: DisableCancelScope): TurnAborted
 
 export function disabledCancelSummary(scope: DisableCancelScope, suffix: string): string {
   return `${scope === 'bot' ? '智能体已停用' : '群聊响应开关已关闭'}，${suffix}`
-}
-
-export function canSilenceTurnByControl(
-  turn: Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger' | 'silenceForbidden'>,
-): boolean {
-  if (turn.silenceForbidden) return false
-  return turn.allowSilentEmptyReply || turn.trigger === 'active-thread' || turn.trigger === 'peer-collab'
-}
-
-export function canSilenceTurnBatch(
-  turns: readonly Pick<ActiveTurnRecord, 'allowSilentEmptyReply' | 'trigger' | 'silenceForbidden'>[],
-): boolean {
-  return turns.length > 0 && turns.every((turn) => canSilenceTurnByControl(turn))
-}
-
-export function isEligibleForNativeCot(decision: AgentDecision): boolean {
-  return Boolean(decision.cotEnabled)
 }
 
 export interface InflightCancelEntry {
@@ -141,128 +142,6 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
       }
       listeners.length = 0
     },
-  }
-}
-
-export interface ExecutingTurnContext {
-  /** Unique token identifying this executing batch so mid-turn steer clones still clean up safely. */
-  readonly executionId?: string
-  /** Active turn IDs strictly belonging to the currently executing batch (never queued follow-ups). */
-  readonly activeTurnIds?: readonly string[]
-  /** Batch-scoped cancellation signal for the currently executing turn(s). */
-  readonly cancelSignal?: AbortSignal
-  readonly botId: string
-  readonly larkAppId: string
-  readonly chatId: string
-  readonly chatType: 'p2p' | 'group'
-  readonly chatName?: string
-  readonly trigger?: AgentDecision['trigger'] | 'peer-ask'
-  readonly senderOpenId?: string
-  readonly senderUnionId?: string
-  readonly senderType?: 'user' | 'bot'
-  readonly senderName?: string
-  /** True only when every message in a coalesced executing batch came from a human user. */
-  readonly batchAllHuman?: boolean
-  /** True only when every message in a coalesced executing batch came from a bot sender (no human mixed in). */
-  readonly batchAllBot?: boolean
-  /** Distinct human sender openIds across all messages in the executing batch. */
-  readonly batchSenderOpenIds?: readonly string[]
-  /** Distinct human sender unionIds across all messages in the executing batch. */
-  readonly batchSenderUnionIds?: readonly string[]
-  readonly originHumanOpenId?: string
-  readonly originHumanUnionId?: string
-  readonly originHumanName?: string
-  /** True when a coalesced batch or mid-turn steer mixed conflicting human origins. */
-  readonly originHumanAmbiguous?: boolean
-  readonly workingDir?: string
-  routeKey: string
-  readonly messageId: string
-  rootId?: string
-  threadId?: string
-  readonly replyMode: GroupReplyMode
-  replyToMessageId?: string
-  replyInThread: boolean
-}
-
-export function buildExecutingTurnContext(
-  bot: LarkBotConfig,
-  msg: InboundLarkMessage,
-  decision: AgentDecision,
-  chatName?: string,
-  senderName?: string,
-  originHuman?: PeerCollabOriginHuman,
-  batchMsgs?: readonly Pick<InboundLarkMessage, 'senderType' | 'senderOpenId' | 'senderUnionId'>[],
-  execution?: {
-    readonly executionId?: string
-    readonly activeTurnIds?: readonly string[]
-    readonly cancelSignal?: AbortSignal
-    readonly originHumanAmbiguous?: boolean
-  },
-): ExecutingTurnContext {
-  const chatType: 'p2p' | 'group' = msg.chatType === 'p2p' ? 'p2p' : 'group'
-  const anchorMessageId = msg.replyAnchorMessageId || msg.messageId
-  let replyToMessageId: string | undefined
-  let replyInThread = false
-  if (chatType === 'group') {
-    if (msg.threadId) {
-      replyToMessageId = msg.rootId ?? anchorMessageId
-      replyInThread = true
-    } else if (decision.replyMode === 'new-topic') {
-      replyToMessageId = anchorMessageId
-      replyInThread = true
-    } else if (decision.replyMode === 'reply') {
-      replyToMessageId = anchorMessageId
-      replyInThread = false
-    }
-  }
-  const sourceMsgs = batchMsgs && batchMsgs.length > 0 ? batchMsgs : [msg]
-  const batchAllHuman = sourceMsgs.every(
-    (m) => m.senderType === 'user' && Boolean(m.senderOpenId?.trim()),
-  )
-  const batchAllBot = sourceMsgs.length > 0 && sourceMsgs.every((m) => m.senderType === 'bot')
-  const batchSenderOpenIds = [...new Set(
-    sourceMsgs
-      .map((m) => m.senderOpenId?.trim() ?? '')
-      .filter(Boolean),
-  )]
-  const batchSenderUnionIds = [...new Set(
-    sourceMsgs
-      .map((m) => m.senderUnionId?.trim() ?? '')
-      .filter(Boolean),
-  )]
-  const activeTurnIds = execution?.activeTurnIds
-    ? [...new Set(execution.activeTurnIds.map((id) => id.trim()).filter(Boolean))]
-    : undefined
-  return {
-    executionId: execution?.executionId ?? randomUUID(),
-    ...(activeTurnIds && activeTurnIds.length > 0 ? { activeTurnIds } : {}),
-    ...(execution?.cancelSignal ? { cancelSignal: execution.cancelSignal } : {}),
-    botId: bot.id,
-    larkAppId: bot.larkAppId,
-    chatId: msg.chatId,
-    chatType,
-    ...(chatName ? { chatName } : {}),
-    trigger: decision.trigger,
-    ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
-    ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
-    senderType: msg.senderType,
-    ...(senderName ? { senderName } : {}),
-    batchAllHuman,
-    batchAllBot,
-    ...(batchSenderOpenIds.length > 0 ? { batchSenderOpenIds } : {}),
-    ...(batchSenderUnionIds.length > 0 ? { batchSenderUnionIds } : {}),
-    ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
-    ...(originHuman?.unionId ? { originHumanUnionId: originHuman.unionId } : {}),
-    ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
-    ...(execution?.originHumanAmbiguous ? { originHumanAmbiguous: true } : {}),
-    ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
-    routeKey: decision.routeKey,
-    messageId: msg.messageId,
-    ...(msg.rootId ? { rootId: msg.rootId } : {}),
-    ...(msg.threadId ? { threadId: msg.threadId } : {}),
-    replyMode: decision.replyMode,
-    ...(replyToMessageId ? { replyToMessageId } : {}),
-    replyInThread,
   }
 }
 
@@ -523,41 +402,6 @@ export class TurnStateRegistry {
     if (patch.replyInThread !== undefined) current.replyInThread = patch.replyInThread
   }
 
-  private isSameOriginHumanSteer(
-    prev: ExecutingTurnContext,
-    msg: Pick<InboundLarkMessage, 'senderType' | 'senderOpenId' | 'senderUnionId'>,
-  ): boolean {
-    if (msg.senderType !== 'user' || prev.originHumanAmbiguous) return false
-    const isPeerDelegated =
-      (prev.trigger === 'peer-collab' || prev.trigger === 'peer-ask') &&
-      Boolean(prev.originHumanUnionId?.trim() || prev.originHumanOpenId?.trim())
-    if (!isPeerDelegated || classifyExecutingTurnActor(prev).kind !== 'human') {
-      return false
-    }
-
-    const prevCanonical = this.host.identity?.resolveCanonicalMemberId({
-      botId: prev.botId,
-      ...(prev.originHumanUnionId ? { unionId: prev.originHumanUnionId } : {}),
-      ...(prev.originHumanOpenId ? { openId: prev.originHumanOpenId } : {}),
-    })
-    const prevKey =
-      prevCanonical?.unionId?.trim() ||
-      prev.originHumanUnionId?.trim() ||
-      (prev.originHumanOpenId?.trim() ? `open:${prev.originHumanOpenId.trim()}` : '')
-
-    const steerCanonical = this.host.identity?.resolveCanonicalMemberId({
-      botId: prev.botId,
-      ...(msg.senderUnionId ? { unionId: msg.senderUnionId } : {}),
-      ...(msg.senderOpenId ? { openId: msg.senderOpenId } : {}),
-    })
-    const steerKey =
-      steerCanonical?.unionId?.trim() ||
-      msg.senderUnionId?.trim() ||
-      (msg.senderOpenId?.trim() ? `open:${msg.senderOpenId.trim()}` : '')
-
-    return Boolean(prevKey && steerKey && prevKey === steerKey)
-  }
-
   /**
    * Taints the live `ExecutingTurnContext` with a mid-turn steer sender before
    * injection so a non-admin or bot steer cannot inherit admin CLI privileges,
@@ -572,99 +416,14 @@ export class TurnStateRegistry {
     const prev = this.executingTurnBySession.get(sid)
     if (!prev) return () => {}
 
-    const prevBatchAllHuman = prev.batchAllHuman
-    const prevBatchAllBot = prev.batchAllBot
-    const prevBatchSenderOpenIds = prev.batchSenderOpenIds
-    const prevBatchSenderUnionIds = prev.batchSenderUnionIds
-    const prevOriginHumanAmbiguous = prev.originHumanAmbiguous
-    const steerSenderId = msg.senderOpenId?.trim() || ''
-    const steerUnionId = msg.senderUnionId?.trim() || ''
-    const sameOriginPeerSteer = this.isSameOriginHumanSteer(prev, msg)
-    const prevHasOriginHuman =
-      (prev.trigger === 'peer-collab' || prev.trigger === 'peer-ask') &&
-      Boolean(prev.originHumanUnionId?.trim() || prev.originHumanOpenId?.trim())
-
-    let nextSenders: readonly string[]
-    let nextUnionIds: readonly string[]
-    let nextOriginAmbiguous = prevOriginHumanAmbiguous
-    if (sameOriginPeerSteer) {
-      // Preserve single-human attribution when the originating human steers their own
-      // peer-collab turn instead of mixing the relay bot's open_id into `batchSenderOpenIds`.
-      const resolvedOpen = steerSenderId || prev.originHumanOpenId?.trim() || ''
-      const resolvedUnion = steerUnionId || prev.originHumanUnionId?.trim() || ''
-      nextSenders = resolvedOpen ? [resolvedOpen] : []
-      nextUnionIds = resolvedUnion ? [resolvedUnion] : []
-    } else {
-      const existingSenders =
-        prevBatchSenderOpenIds && prevBatchSenderOpenIds.length > 0
-          ? prevBatchSenderOpenIds
-          : prev.senderOpenId?.trim()
-            ? [prev.senderOpenId.trim()]
-            : []
-      nextSenders = steerSenderId
-        ? [...new Set([...existingSenders, steerSenderId])]
-        : existingSenders
-      const existingUnionIds =
-        prevBatchSenderUnionIds && prevBatchSenderUnionIds.length > 0
-          ? prevBatchSenderUnionIds
-          : prev.senderUnionId?.trim()
-            ? [prev.senderUnionId.trim()]
-            : []
-      nextUnionIds = steerUnionId
-        ? [...new Set([...existingUnionIds, steerUnionId])]
-        : existingUnionIds
-      if (prevHasOriginHuman) {
-        nextOriginAmbiguous = true
-      }
-    }
-
-    const tainted: ExecutingTurnContext = {
-      ...prev,
-      batchAllHuman:
-        prevBatchAllHuman !== false &&
-        msg.senderType === 'user' &&
-        Boolean(steerSenderId),
-      batchAllBot:
-        (prevBatchAllBot ?? prev.senderType === 'bot') === true &&
-        msg.senderType === 'bot',
-      batchSenderOpenIds: nextSenders,
-      ...(nextUnionIds.length > 0 ? { batchSenderUnionIds: nextUnionIds } : {}),
-      ...(nextOriginAmbiguous ? { originHumanAmbiguous: true } : {}),
-    }
+    const { tainted, restoreOn } = taintExecutingTurnContextForSteer(prev, msg, (query) =>
+      this.host.identity?.resolveCanonicalMemberId(query).unionId,
+    )
     this.executingTurnBySession.set(sid, tainted)
     return () => {
       const current = this.executingTurnBySession.get(sid)
       if (current !== tainted) return
-      const restored: ExecutingTurnContext = {
-        ...current,
-        ...(prevBatchAllHuman !== undefined ? { batchAllHuman: prevBatchAllHuman } : {}),
-        ...(prevBatchAllBot !== undefined ? { batchAllBot: prevBatchAllBot } : {}),
-        ...(prevBatchSenderOpenIds !== undefined
-          ? { batchSenderOpenIds: prevBatchSenderOpenIds }
-          : {}),
-        ...(prevBatchSenderUnionIds !== undefined
-          ? { batchSenderUnionIds: prevBatchSenderUnionIds }
-          : {}),
-        ...(prevOriginHumanAmbiguous !== undefined
-          ? { originHumanAmbiguous: prevOriginHumanAmbiguous }
-          : {}),
-      }
-      if (prevBatchAllHuman === undefined) {
-        delete (restored as { batchAllHuman?: boolean }).batchAllHuman
-      }
-      if (prevBatchAllBot === undefined) {
-        delete (restored as { batchAllBot?: boolean }).batchAllBot
-      }
-      if (prevBatchSenderOpenIds === undefined) {
-        delete (restored as { batchSenderOpenIds?: readonly string[] }).batchSenderOpenIds
-      }
-      if (prevBatchSenderUnionIds === undefined) {
-        delete (restored as { batchSenderUnionIds?: readonly string[] }).batchSenderUnionIds
-      }
-      if (prevOriginHumanAmbiguous === undefined) {
-        delete (restored as { originHumanAmbiguous?: boolean }).originHumanAmbiguous
-      }
-      this.executingTurnBySession.set(sid, restored)
+      this.executingTurnBySession.set(sid, restoreOn(current))
     }
   }
 
