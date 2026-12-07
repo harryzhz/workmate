@@ -3038,7 +3038,7 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     reopened.close()
   })
 
-  it('eliminates raw Feishu IDs and internal synthetic chats across topGroups, chatRanking, recentEvents, and peerCollab', () => {
+  it('eliminates raw Feishu IDs and internal synthetic chats across topGroups, chatRanking, recentEvents, and peerCollab', async () => {
     const dir = makeTempDir('workmate-obs-raw-ids-')
     const store = new LarkBridgeStore(dir)
     const nowMs = Date.now()
@@ -3147,11 +3147,16 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
       totalTokens: 2_000,
     })
 
-    // 5. Legacy lifecycle audit event with raw cli_* app ID
+    // 5. Legacy lifecycle & error audit events with raw cli_* app ID
     store.recordEvent({
       botId: 'bot-alpha',
       kind: 'lifecycle',
       summary: '长连接已就绪（cli_test_alpha）',
+    })
+    store.recordEvent({
+      botId: 'bot-alpha',
+      kind: 'error',
+      summary: '长连接异常终止（cli_test_alpha）：network reset',
     })
 
     const cockpit = store.buildCockpit(
@@ -3188,6 +3193,43 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     const lifecycleEv = cockpit.recentEvents.find((e) => e.kind === 'lifecycle')
     expect(lifecycleEv?.summary).toBe('长连接已就绪（Alpha）')
+    const errorEv = cockpit.recentEvents.find((e) => e.kind === 'error')
+    expect(errorEv?.summary).toBe('长连接异常终止（Alpha）：network reset')
+
+    const obsSvc = new ObservabilityService({
+      ctx: { on: () => () => {}, get: () => undefined } as unknown as Context,
+      dataDir: dir,
+      store,
+      startedAtMs: nowMs - 60_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        drained: true,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        totalInFlight: 0,
+        persistedPendingTurns: 0,
+        pid: process.pid,
+        startedAtMs: nowMs - 60_000,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 0,
+      listKnownRuntimePresets: () => [],
+    })
+    try {
+      const obsPayload = await obsSvc.getPayload({ window: '24h' })
+      const recentErrorEv = obsPayload.technical.errors.recent.find((e) => e.botId === 'bot-alpha')
+      expect(recentErrorEv?.summary).toBe('长连接异常终止（Alpha）：network reset')
+    } finally {
+      obsSvc.dispose()
+    }
 
     const agg = store.queryObservabilityAggregate({ window: '24h', nowMs })
     expect(agg.chatRanking.every((c) => !/^oc_/.test(c.chatName) && !c.chatName.includes('demo_001'))).toBe(true)
