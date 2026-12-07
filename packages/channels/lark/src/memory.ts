@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { expandWorkingDir } from './types.js'
+import { escapeXmlAttr } from './xml-attr.js'
 
 export const MEMORY_MAX_TITLE_CHARS = 100
 export const MEMORY_MAX_CONTENT_CHARS = 1200
@@ -224,10 +225,6 @@ export function rankMemoryEntriesForContext(
   return entries
     .filter((entry) => matchesMemoryContext(entry, context))
     .sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs))
-}
-
-function escapeXmlAttr(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
 function singleLineExcerpt(raw: string, maxChars: number): string {

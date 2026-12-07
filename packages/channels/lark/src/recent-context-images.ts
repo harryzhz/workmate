@@ -1,4 +1,5 @@
 import type { TriageHistoryEntry, TriagePromptInput } from './triage.js'
+import { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
 export const DEFAULT_RECENT_CONTEXT_IMAGE_WINDOW_MS = 2 * 60_000
 export const DEFAULT_MAX_RECENT_CONTEXT_IMAGES = 2
@@ -37,24 +38,6 @@ export interface SelectRecentContextImagesInput {
   readonly excludeMessageIds?: ReadonlySet<string>
   readonly maxImages?: number
   readonly windowMs?: number
-}
-
-function escapeXmlAttr(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-}
-
-function unescapeXmlAttr(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
 }
 
 /**
