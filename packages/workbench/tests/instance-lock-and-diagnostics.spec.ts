@@ -559,9 +559,16 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
       expect(failedStatus?.lastError).toBe('credential invalid')
 
       const events = store.listEvents(20).filter((e) => e.botId === bot.id)
-      expect(events.some((e) => e.kind === 'lifecycle' && e.summary.includes('长连接中断，正在自动重连'))).toBe(true)
-      expect(events.some((e) => e.kind === 'lifecycle' && e.summary.includes('长连接已自动恢复'))).toBe(true)
-      expect(events.some((e) => e.kind === 'error' && e.summary.includes('长连接异常终止') && e.summary.includes('credential invalid'))).toBe(true)
+      expect(events.some((e) => e.kind === 'lifecycle' && e.summary === `长连接中断，正在自动重连（${bot.name}）`)).toBe(true)
+      expect(events.some((e) => e.kind === 'lifecycle' && e.summary === `长连接已自动恢复（${bot.name}）`)).toBe(true)
+      expect(
+        events.some(
+          (e) =>
+            e.kind === 'error' &&
+            e.summary === `长连接异常终止（${bot.name}）：credential invalid`,
+        ),
+      ).toBe(true)
+      expect(events.every((e) => !e.summary.includes(bot.larkAppId))).toBe(true)
     } finally {
       await pool.stopAll()
       wsStartSpy.mockRestore()
