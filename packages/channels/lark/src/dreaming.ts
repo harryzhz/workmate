@@ -13,18 +13,7 @@ import {
   type BotDreamingConfig,
   type BotProactiveConfig,
 } from './types.js'
-
-function escapeXmlAttr(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-function unescapeXmlAttr(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-}
+import { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
 export const LarkDreamStageSessionSchema = z.object({
   stage: z.enum(['ingest', 'deep_consolidate', 'proactive_audit']),

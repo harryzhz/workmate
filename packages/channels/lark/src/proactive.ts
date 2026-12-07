@@ -10,6 +10,7 @@ import {
   isNonWorkday,
   type WorkdayCalendarOptions,
 } from './workday.js'
+import { escapeXmlAttr } from './xml-attr.js'
 
 export const REMINDER_SILENT_SENTINEL = '<no_reminder_needed/>'
 export const MAX_REMINDER_CHAIN_DEPTH = 3
@@ -207,10 +208,6 @@ export type LarkReminderOrigin = z.infer<typeof LarkReminderOriginSchema>
 export type LarkReminderMention = z.infer<typeof LarkReminderMentionSchema>
 export type LarkReminderWorktreeMeta = z.infer<typeof LarkReminderWorktreeMetaSchema>
 export type LarkReminderItem = z.infer<typeof LarkReminderItemSchema>
-
-function escapeXmlAttr(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

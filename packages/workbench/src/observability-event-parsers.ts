@@ -1,5 +1,6 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import { pluginRecordOf, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { unescapeXmlAttr } from '@workmate/channel-lark'
 import type { TelemetryUsageEventInput } from './observability-types.js'
 import { isOriginPluginRecordType, type LarkOriginRecord } from './types.js'
 
@@ -159,15 +160,6 @@ export function extractOriginFromSessionEvent(event: SessionEvent): LarkOriginRe
     }
   }
   return null
-}
-
-function unescapeXmlAttr(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
 }
 
 function extractUserMessageTextFromEvent(event: SessionEvent): string {
