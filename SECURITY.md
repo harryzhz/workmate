@@ -49,10 +49,12 @@ WorkMate 是运行在用户本地宿主机的独立数字伙伴工作台（基�
 仓库内置零依赖隐私与密钥扫描脚本，所有 PR 与 `main` 分支推送均由 CI 自动执行：
 
 ```bash
-pnpm run check:privacy
+pnpm run check:privacy          # 扫描工作区全部受跟踪及未忽略文件
+pnpm run check:privacy:staged   # 仅扫描 Git 暂存区（适合 pre-commit hook）
+pnpm run check:privacy:history  # 扫描全量 Git 历史 commit 文本与 blob（支持传 range）
 ```
 
-贡献者可在本地（已被 `.gitignore` 忽略）创建 `.local/privacy-denylist.txt`，每行填写需要额外拦截的个人姓名、组织内部域名或内部代号（支持 `#` 注释行与 `/regex/flags` 语法）。脚本会自动加载该本地文件进行叠加检查，从而在不向公开仓库暴露任何敏感词的前提下实现强拦截。
+贡献者可在主仓库本地（已被 `.gitignore` 忽略）创建 `.local/privacy-denylist.txt`，每行填写需要额外拦截的个人姓名、组织内部域名或内部代号（支持 `#` 注释行与 `/regex/flags` 语法）。脚本会自动加载该本地文件（在 `git worktree` 中会自动继承主仓库根目录下的 `.local/privacy-denylist.txt`），也可配合 `--require-denylist`（或 `PRIVACY_REQUIRE_DENYLIST=1`）在本地 Git Hook 中强制要求词表生效，从而在不向公开仓库暴露任何敏感词的前提下实现强拦截。
 
 ## 3. 安全漏洞与敏感信息披露
 

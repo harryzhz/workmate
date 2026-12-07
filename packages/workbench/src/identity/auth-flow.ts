@@ -113,11 +113,15 @@ export function parseAuthChallengeOutput(stdout: string, stderr = ''): ParsedAut
           : undefined
     const statusStr = readStringField(nested, ['status', 'state'])?.toLowerCase()
     const loginStatusStr = readStringField(nested, ['login_status', 'loginStatus'])?.toLowerCase()
-    const authStatusObj =
-      readNestedObject(nested, 'authStatus') ?? readNestedObject(nested, 'auth_status')
+    const nestedAuthObjs = collectNestedAuthObjects(nested)
     const hasPendingStatus =
       (loginStatusStr !== undefined && PENDING_AUTH_STATUS_VALUES.has(loginStatusStr)) ||
-      (statusStr !== undefined && PENDING_AUTH_STATUS_VALUES.has(statusStr))
+      (statusStr !== undefined && PENDING_AUTH_STATUS_VALUES.has(statusStr)) ||
+      (nested.authenticated !== true &&
+        nestedAuthObjs.some((obj) => {
+          const s = readStringField(obj, ['status', 'state'])?.toLowerCase()
+          return s !== undefined && PENDING_AUTH_STATUS_VALUES.has(s)
+        }))
     const hasChallengePayload = Boolean(verificationUrl || deviceCode || completeToken)
     const alreadyAuthorized =
       !hasPendingStatus &&
@@ -128,7 +132,7 @@ export function parseAuthChallengeOutput(stdout: string, stderr = ''): ParsedAut
         nested.alreadyAuthenticated === true ||
         nested.already_completed === true ||
         nested.alreadyCompleted === true ||
-        authStatusObj?.authenticated === true ||
+        nestedAuthObjs.some((obj) => obj.authenticated === true) ||
         (statusStr !== undefined &&
           statusStr !== 'ok' &&
           statusStr !== 'success' &&
@@ -244,6 +248,26 @@ const AUTHORIZED_AUTH_STATUS_VALUES = new Set([
   'not_required',
 ])
 
+const NESTED_AUTH_KEY_EXACT = new Set(['auth', 'auth_status', 'authStatus'])
+const NESTED_AUTH_KEY_SUFFIX_RE = /(?:_auth|Auth)$/
+
+/**
+ * Collect nested auth sub-objects (e.g. `auth`, `auth_status`, `authStatus`,
+ * or provider-scoped `*_auth` / `*Auth` sections) without hardcoding vendor names.
+ */
+function collectNestedAuthObjects(
+  obj: Record<string, unknown>,
+): readonly Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  for (const [key, val] of Object.entries(obj)) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue
+    if (NESTED_AUTH_KEY_EXACT.has(key) || NESTED_AUTH_KEY_SUFFIX_RE.test(key)) {
+      out.push(val as Record<string, unknown>)
+    }
+  }
+  return out
+}
+
 function readNestedObject(
   obj: Record<string, unknown>,
   key: string,
@@ -278,19 +302,10 @@ function parseAccountLabelFromStatus(stdout: string): string | undefined {
       const label = readStringField(userIdentity, ['userName', 'user_name', 'name', 'openId', 'open_id'])
       if (label) return label
     }
-    const providerAuth = readNestedObject(nested, 'provider_auth')
-    const providerIdentity = providerAuth ? readNestedObject(providerAuth, 'identity') : undefined
-    if (providerIdentity) {
-      const label = readStringField(providerIdentity, ['username', 'name', 'email'])
-      if (label) return label
-    }
-    const authStatusObj =
-      readNestedObject(nested, 'authStatus') ?? readNestedObject(nested, 'auth_status')
-    const authStatusIdentity = authStatusObj
-      ? readNestedObject(authStatusObj, 'identity')
-      : undefined
-    if (authStatusIdentity) {
-      const label = readStringField(authStatusIdentity, ['username', 'name', 'email'])
+    for (const authObj of collectNestedAuthObjects(nested)) {
+      const authIdentity = readNestedObject(authObj, 'identity')
+      if (!authIdentity) continue
+      const label = readStringField(authIdentity, ['username', 'name', 'email'])
       if (label) return label
     }
     const identityObj = readNestedObject(nested, 'identity')
@@ -356,11 +371,17 @@ function parseCompleteAuthOutput(stdout: string, stderr: string): ParsedComplete
   const nestedStatus = readStringField(nested, ['status', 'state'])?.toLowerCase()
   const authStatusObj =
     readNestedObject(nested, 'authStatus') ?? readNestedObject(nested, 'auth_status')
-  const providerAuth = readNestedObject(nested, 'provider_auth')
-  const providerStatus = providerAuth
-    ? readStringField(providerAuth, ['status', 'state'])?.toLowerCase()
-    : undefined
-  const statuses = [loginStatus, nestedStatus, providerStatus].filter(
+  const nestedAuthObjs = collectNestedAuthObjects(nested)
+  const hasExplicitOuterAuth =
+    nested.authenticated === true ||
+    nested.authorized === true ||
+    (loginStatus !== undefined && AUTHORIZED_AUTH_STATUS_VALUES.has(loginStatus))
+  const nestedAuthStatuses = hasExplicitOuterAuth
+    ? []
+    : nestedAuthObjs
+        .map((obj) => readStringField(obj, ['status', 'state'])?.toLowerCase())
+        .filter((s): s is string => s !== undefined)
+  const statuses = [loginStatus, nestedStatus, ...nestedAuthStatuses].filter(
     (s): s is string => s !== undefined,
   )
 
@@ -400,13 +421,16 @@ function parseCompleteAuthOutput(stdout: string, stderr: string): ParsedComplete
       nested.alreadyAuthenticated === true ||
       nested.already_completed === true ||
       nested.alreadyCompleted === true ||
-      authStatusObj?.authenticated === true ||
+      nestedAuthObjs.some((obj) => obj.authenticated === true) ||
       (loginStatus !== undefined && AUTHORIZED_AUTH_STATUS_VALUES.has(loginStatus)) ||
       (nestedStatus !== undefined && AUTHORIZED_AUTH_STATUS_VALUES.has(nestedStatus)) ||
       (isEventComplete && grantedCount > 0))
   const needsVerifyFallback = !completed && !explicitlyFailed && isEventComplete
   const statusDetail =
-    readStringField(nested, ['message', 'hint']) ?? loginStatus ?? nestedStatus ?? providerStatus
+    readStringField(nested, ['message', 'hint']) ??
+    loginStatus ??
+    nestedStatus ??
+    nestedAuthStatuses[0]
   return {
     completed,
     pending,
@@ -442,10 +466,12 @@ function evaluateStatusCommandOutput(
     const nested = readNestedObject(json, 'data') ?? json
     const identities = readNestedObject(nested, 'identities')
     const userIdentity = identities ? readNestedObject(identities, 'user') : undefined
-    const providerAuth = readNestedObject(nested, 'provider_auth')
-    const providerStatus = providerAuth
-      ? readStringField(providerAuth, ['status', 'state'])?.toLowerCase()
-      : undefined
+    const nestedAuthObjs = collectNestedAuthObjects(nested)
+    const unauthNestedAuth = nestedAuthObjs.find((obj) => {
+      if (obj.authenticated === false) return true
+      const st = readStringField(obj, ['status', 'state'])?.toLowerCase()
+      return st !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(st)
+    })
     const tokenStatus = readStringField(nested, ['tokenStatus', 'token_status'])?.toLowerCase()
     const statusStr = readStringField(nested, ['status', 'state'])?.toLowerCase()
     const userStatus = userIdentity
@@ -460,9 +486,7 @@ function evaluateStatusCommandOutput(
       nested.logged_in === false ||
       (tokenStatus !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(tokenStatus)) ||
       (statusStr !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(statusStr)) ||
-      (nested.authenticated !== true &&
-        providerStatus !== undefined &&
-        UNAUTHENTICATED_STATUS_VALUES.has(providerStatus)) ||
+      (nested.authenticated !== true && unauthNestedAuth !== undefined) ||
       (userIdentity !== undefined &&
         (userIdentity.available === false ||
           (userStatus !== undefined && UNAUTHENTICATED_STATUS_VALUES.has(userStatus))))
@@ -470,7 +494,9 @@ function evaluateStatusCommandOutput(
     if (unauthorized) {
       const reason =
         readStringField(nested, ['message', 'hint', 'tokenStatus', 'status']) ??
-        (providerAuth ? readStringField(providerAuth, ['message', 'hint', 'status']) : undefined) ??
+        (unauthNestedAuth
+          ? readStringField(unauthNestedAuth, ['message', 'hint', 'status', 'state'])
+          : undefined) ??
         (userIdentity ? readStringField(userIdentity, ['message', 'hint', 'status']) : undefined) ??
         'not authenticated'
       return {
