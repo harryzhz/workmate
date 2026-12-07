@@ -48,6 +48,24 @@ export function formatChatDisplayName(
   return group && isReadableChatName(group) ? group : fallbackGroup
 }
 
+export function buildCrossBotGroupNameIndex(
+  groups: Iterable<{ readonly chatId: string; readonly chatName?: string }>,
+  discovered: Iterable<{ readonly chatId: string; readonly name?: string }>,
+): Map<string, string> {
+  const index = new Map<string, string>()
+  for (const grp of groups) {
+    if (isReadableChatName(grp.chatName, grp.chatId) && !index.has(grp.chatId)) {
+      index.set(grp.chatId, grp.chatName!.trim())
+    }
+  }
+  for (const disc of discovered) {
+    if (isReadableChatName(disc.name, disc.chatId) && !index.has(disc.chatId)) {
+      index.set(disc.chatId, disc.name!.trim())
+    }
+  }
+  return index
+}
+
 export function resolveCrossBotGroupName(config: ConfigRepo, chatId: string): string | undefined {
   const cleanChat = chatId.trim()
   if (!cleanChat || isInternalChatId(cleanChat)) return undefined

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { ScheduleNotifier, type HostScheduleService, type ScheduleEntryLike } from '../src/schedule-notifier.js'
+import { buildCrossBotGroupNameIndex } from '../src/storage/chat-target-resolver.js'
 import { LarkBridgeStore } from '../src/store.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
 
@@ -373,5 +374,25 @@ describe('ChatTargetResolver, ScheduleNotifier & Reminder P2P target display', (
     } finally {
       store.close()
     }
+  })
+
+  it('buildCrossBotGroupNameIndex prefers configured readable names over discovered names and skips raw/internal IDs', () => {
+    const index = buildCrossBotGroupNameIndex(
+      [
+        { chatId: 'oc_group_a', chatName: '  核心研发群  ' },
+        { chatId: 'oc_group_a', chatName: '次选群名' },
+        { chatId: 'oc_group_b', chatName: 'oc_group_b' },
+        { chatId: 'dream:internal', chatName: 'dream:internal' },
+      ],
+      [
+        { chatId: 'oc_group_a', name: '发现群名A' },
+        { chatId: 'oc_group_b', name: '发现群名B' },
+        { chatId: 'oc_group_c', name: 'cli_raw_entity' },
+      ],
+    )
+    expect(index.get('oc_group_a')).toBe('核心研发群')
+    expect(index.get('oc_group_b')).toBe('发现群名B')
+    expect(index.has('oc_group_c')).toBe(false)
+    expect(index.has('dream:internal')).toBe(false)
   })
 })
