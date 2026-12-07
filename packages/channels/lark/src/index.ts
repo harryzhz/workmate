@@ -335,6 +335,9 @@ export {
   detectDreamingMemoryWriteFailure,
   extractMemoryQueryTerms,
   formatMemoryDateIso,
+  isFilesystemRootPath,
+  listWorkspaceAncestorPaths,
+  matchWorkspaceScope,
   matchesMemoryContext,
   normalizeMemoryScopeId,
   normalizeMemoryTags,
@@ -352,6 +355,7 @@ export {
   type MemoryQueryTerms,
   type MemoryRecallContext,
   type MemoryReminderResult,
+  type WorkspaceScopeMatch,
 } from './memory.js'
 export {
   LarkReminderItemSchema,
