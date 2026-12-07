@@ -21,6 +21,7 @@ export interface TurnLifecycleMutableRecord {
   lifecycleState: TurnLifecycleState
   silencedByControl: boolean
   silenceReason?: string
+  silenceForbidden?: boolean
   cancelledByRecall: boolean
   cancelledByUser: boolean
   cancelledByDisable?: DisableCancelScope
@@ -64,6 +65,10 @@ export function transitionTurnLifecycle(
   } = {},
 ): boolean {
   if (record.settled) return false
+
+  if (nextState === 'silenced' && record.silenceForbidden) {
+    return false
+  }
 
   const current = record.lifecycleState
   if (isTerminalTurnLifecycleState(current)) {
