@@ -7,9 +7,13 @@ export const IDENTITY_TOOL_MODES = [
   'lark-cli',
   'git',
   'gh',
+  'plugin',
 ] as const
 
 export type IdentityToolMode = (typeof IDENTITY_TOOL_MODES)[number]
+
+export const IDENTITY_AUTH_POLL_MODES = ['poll', 'blocking'] as const
+export type IdentityAuthPollMode = (typeof IDENTITY_AUTH_POLL_MODES)[number]
 
 export const MEMBER_IDENTITY_STATUSES = ['active', 'disabled'] as const
 export type MemberIdentityStatus = (typeof MEMBER_IDENTITY_STATUSES)[number]
@@ -184,6 +188,22 @@ export const IdentityToolConfigSchema = z
     /** Optional git credential helper command line written into sandbox gitconfig. */
     credentialHelperCommand: z.string().trim().max(512).optional(),
     /**
+     * Plugin executable name (relative to `<workmateHome>/identity-plugins/`) or
+     * absolute path strictly inside that trusted directory (for `plugin` mode).
+     */
+    plugin: z.string().trim().min(1).max(256).optional(),
+    /** Optional fixed arguments prepended before `<action>` when invoking a plugin executable. */
+    pluginArgs: z.array(z.string()).max(16).optional(),
+    /** Optional per-invocation timeout in milliseconds for plugin mode (1000..120000). */
+    pluginTimeoutMs: z.number().int().min(1_000).max(120_000).optional(),
+    /** Optional non-secret JSON config object forwarded to a plugin on every action. */
+    pluginConfig: z.record(z.string(), z.unknown()).optional(),
+    /**
+     * Upstream tool names this tool depends on (for linked grant checks,
+     * post-auth verification fan-out, reset invalidation, and `depEnvs` injection).
+     */
+    dependsOn: z.array(z.string().trim().min(1).max(64)).max(8).optional(),
+    /**
      * Explicit env overrides used when `allowNonHumanServiceIdentity` is enabled
      * and a non-human trigger (schedule/reminder) invokes this tool.
      */
@@ -219,6 +239,28 @@ export const IdentityToolConfigSchema = z
           message: 'exchangeArgs must be a non-empty array when mode is "token-exchange"',
         })
       }
+    }
+    if (tool.mode === 'plugin') {
+      if (!tool.plugin) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['plugin'],
+          message: 'plugin executable path or filename is required when mode is "plugin"',
+        })
+      } else if (/[\r\n\0]/.test(tool.plugin)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['plugin'],
+          message: 'plugin cannot contain control characters',
+        })
+      }
+    }
+    if (tool.dependsOn && tool.dependsOn.includes(tool.name)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['dependsOn'],
+        message: 'dependsOn cannot reference the tool itself',
+      })
     }
   })
 
@@ -330,6 +372,9 @@ export interface MemberToolAuthMeta {
   readonly userCode?: string
   readonly deviceCode?: string
   readonly completeToken?: string
+  readonly stateToken?: string
+  readonly pollMode?: IdentityAuthPollMode
+  readonly pollIntervalMs?: number
   readonly expiresAtMs?: number
   readonly qrAscii?: string
   readonly lastMessage?: string
@@ -373,6 +418,7 @@ export type IdentityResolutionErrorCode =
   | 'member_disabled'
   | 'auth_required'
   | 'token_exchange_failed'
+  | 'plugin_failed'
   | 'tool_not_configured'
 
 export type IdentityResolutionSource =
@@ -387,6 +433,7 @@ export type IdentityResolutionSource =
   | 'dreaming_bot_admin'
   | 'service_identity'
   | 'git_local_readonly'
+  | 'plugin_anonymous'
 
 export interface AutomationSessionIdentityContext {
   readonly kind: 'schedule' | 'reminder' | 'dreaming'
@@ -424,10 +471,15 @@ export interface ToolAuthBeginResult {
   readonly memberSlug: string
   readonly toolName: string
   readonly status: MemberToolGrantStatus
+  readonly manual?: boolean
+  readonly sourceTool?: string
   readonly verificationUrl?: string
   readonly userCode?: string
   readonly deviceCode?: string
   readonly completeToken?: string
+  readonly stateToken?: string
+  readonly pollMode?: IdentityAuthPollMode
+  readonly pollIntervalMs?: number
   readonly expiresAtMs?: number
   readonly message: string
   readonly rawOutput?: string

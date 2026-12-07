@@ -9,9 +9,14 @@ const IDENTITY_HELP = `用法：workmate identity <子命令> [选项]
                                                        修改全局沙箱策略
   me                                                   查看当前执行会话解析到的成员身份（Agent 会话内）
   tool list                                            列出已配置的身份隔离工具
-  tool upsert --name <命令名> --mode <isolated-home|profile-env|token-exchange|lark-cli|git|gh> [选项]
+  tool upsert --name <命令名> --mode <isolated-home|profile-env|token-exchange|lark-cli|git|gh|plugin> [选项]
                                                        新增或更新隔离工具适配器并立即同步 shims
     常用选项：
+      --plugin <文件名或路径>                            plugin 模式：位于 <workmateHome>/identity-plugins/ 内的可执行插件
+      --plugin-args <a,b,c>                              plugin 模式：固定前置参数（逗号分隔）
+      --plugin-timeout <毫秒>                            plugin 模式：单次调用超时（1000..120000，默认 25000）
+      --plugin-config <JSON>                             plugin 模式：透传给插件的非敏感 JSON 配置对象
+      --depends-on <tool1,tool2>                         声明上游依赖工具（逗号分隔，用于联动校验与 depEnvs 注入）
       --profile-env <ENV_KEY> [--profile-prefix <前缀>]  profile-env 模式：注入成员 profile 环境变量
       --target-env <ENV_KEY>                             token-exchange 模式：注入换票目标环境变量
       --exchange-source-tool <工具名>                    token-exchange 模式：复用另一工具的沙箱环境
@@ -31,6 +36,9 @@ const IDENTITY_HELP = `用法：workmate identity <子命令> [选项]
       --service-env KEY=VALUE                            非真人轮次显式服务身份环境变量覆盖（可重复传参）
       --disabled                                         保存为停用状态
   tool remove <工具名>                                 删除隔离工具配置并清理对应 shim
+  plugin list                                          列出 <workmateHome>/identity-plugins/ 中发现的插件与权限状态
+  plugin inspect <插件名或路径> [--tool <名>] [--plugin-args <a,b>] [--plugin-config <JSON>] [--plugin-timeout <ms>]
+                                                       校验插件安全性并调用 manifest 探测能力声明
   member list                                          列出所有已建档成员及其沙箱与工具授权状态
   member upsert --union-id <unionId> [--slug <slug>] [--name <姓名>] [--git-name <名>] [--git-email <邮箱>] [--status active|disabled]
                                                        创建或更新成员身份沙箱档案
@@ -180,7 +188,7 @@ export async function handleIdentityCommand({
       const mode = String(flags.mode || '').trim()
       if (!name || !mode) {
         throw new Error(
-          '用法：workmate identity tool upsert --name <命令名> --mode <isolated-home|profile-env|token-exchange|lark-cli|git|gh> [选项]',
+          '用法：workmate identity tool upsert --name <命令名> --mode <isolated-home|profile-env|token-exchange|lark-cli|git|gh|plugin> [选项]',
         )
       }
       const payload = {
@@ -224,6 +232,30 @@ export async function handleIdentityCommand({
       if (typeof flags['credential-helper'] === 'string') {
         payload.credentialHelperCommand = flags['credential-helper'].trim()
       }
+      if (typeof flags.plugin === 'string' && flags.plugin.trim()) {
+        payload.plugin = flags.plugin.trim()
+      }
+      const pluginArgs = parseCsvArray(flags['plugin-args'])
+      if (pluginArgs) payload.pluginArgs = pluginArgs
+      const pluginTimeoutMs = parseIntOption(flags['plugin-timeout'], 'plugin-timeout', {
+        min: 1_000,
+        max: 120_000,
+      })
+      if (pluginTimeoutMs !== undefined) payload.pluginTimeoutMs = pluginTimeoutMs
+      if (typeof flags['plugin-config'] === 'string' && flags['plugin-config'].trim()) {
+        let parsedConfig
+        try {
+          parsedConfig = JSON.parse(flags['plugin-config'])
+        } catch (err) {
+          throw new Error(`--plugin-config 不是合法 JSON：${err instanceof Error ? err.message : String(err)}`)
+        }
+        if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
+          throw new Error('--plugin-config 必须是 JSON 对象')
+        }
+        payload.pluginConfig = parsedConfig
+      }
+      const dependsOn = parseMultiString(flags['depends-on'])
+      if (dependsOn) payload.dependsOn = dependsOn
       const serviceEnv = parseKeyValuePairs(flags['service-env'], 'service-env')
       if (serviceEnv) payload.serviceIdentityOverride = serviceEnv
 
@@ -235,6 +267,46 @@ export async function handleIdentityCommand({
       return
     }
     throw new Error(`未知 identity tool 子命令 "${action}"（支持 list | upsert | remove）`)
+  }
+
+  if (sub === 'plugin') {
+    const action = positionals[2] || 'list'
+    if (action === 'list') {
+      printJson(await apiRequest(endpoint, 'GET', '/identity/plugins', undefined, adminHeaders()))
+      return
+    }
+    if (action === 'inspect') {
+      const plugin = String(positionals[3] || flags.plugin || '').trim()
+      if (!plugin) {
+        throw new Error('用法：workmate identity plugin inspect <插件名或路径> [--tool <名>]')
+      }
+      const body = { plugin }
+      if (typeof flags.tool === 'string' && flags.tool.trim()) body.toolName = flags.tool.trim()
+      const pluginArgs = parseCsvArray(flags['plugin-args'])
+      if (pluginArgs) body.pluginArgs = pluginArgs
+      const pluginTimeoutMs = parseIntOption(flags['plugin-timeout'], 'plugin-timeout', {
+        min: 1_000,
+        max: 120_000,
+      })
+      if (pluginTimeoutMs !== undefined) body.pluginTimeoutMs = pluginTimeoutMs
+      if (typeof flags['plugin-config'] === 'string' && flags['plugin-config'].trim()) {
+        let parsedConfig
+        try {
+          parsedConfig = JSON.parse(flags['plugin-config'])
+        } catch (err) {
+          throw new Error(`--plugin-config 不是合法 JSON：${err instanceof Error ? err.message : String(err)}`)
+        }
+        if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
+          throw new Error('--plugin-config 必须是 JSON 对象')
+        }
+        body.pluginConfig = parsedConfig
+      }
+      printJson(
+        await apiRequest(endpoint, 'POST', '/identity/plugins/inspect', body, adminHeaders()),
+      )
+      return
+    }
+    throw new Error(`未知 identity plugin 子命令 "${action}"（支持 list | inspect）`)
   }
 
   if (sub === 'member') {

@@ -39,9 +39,12 @@ flowchart LR
   - `meta['identity_sandbox_config_json']`：全局开关、拆批策略、服务身份策略与工具适配器清单。
 - **沙箱目录布局**（POSIX `0o700`，按 `$WORKMATE_HOME` 隔离）：
   - `$WORKMATE_HOME/workmate/identity-shims/`：受控工具可执行 shim（由 `buildRuntimeEnv` 置于运行时 `PATH` 最前；关闭沙箱时自动清空）。
-  - `$WORKMATE_HOME/identities/<slug>/{home,xdg-config,xdg-data,xdg-cache,git,browser}/`：成员个人隔离凭证与配置目录。
+  - `$WORKMATE_HOME/identities/<slug>/{home,xdg-config,xdg-data,xdg-cache,git,ssh,browser}/`：成员个人隔离凭证与配置目录。
+  - `$WORKMATE_HOME/identity-plugins/`：`plugin` 模式受控可信插件目录（仅接受该目录内、无软链逃逸、不可 group/world-writable 的普通可执行文件）。
 
-## 3. 内置与声明式可插拔适配器
+## 3. 统一适配器接口与可插拔插件协议
+
+所有工具模式均经由 `IdentityAdapterRegistry` 统一实现 `IdentityToolAdapter` 生命周期接口（内置 `lark-cli` / `git` / `gh`、声明式 `isolated-home` / `profile-env` / `token-exchange` 与外部可执行 `plugin`）：
 
 | 模式 (`mode`) | 适用工具 | 隔离机制 |
 | --- | --- | --- |
@@ -50,7 +53,22 @@ flowchart LR
 | `gh` | GitHub CLI | 注入独立 `GH_CONFIG_DIR` 与 `GH_PROMPT_DISABLED=1`，剥离宿主 `GH_TOKEN`/`GITHUB_TOKEN` |
 | `isolated-home` | 任意通用 CLI | 子进程隔离 `HOME` 与 `XDG_*`，支持自定义 `extraEnv`/`stripEnvKeys`/`authBeginArgs`/`authCompleteArgs`/`authStatusArgs` |
 | `profile-env` | 支持多 Profile 环境变量的 CLI | 注入 `<profileEnvKey>=<prefix><slug>`（可选叠加 `isolateHome`）与声明式远程授权参数 |
-| `token-exchange` | 需上游 CLI 动态换票的 CLI | 在上游工具（`exchangeSourceTool`）的成员沙箱环境中执行换票命令并注入 `targetEnvKey`，内置有界 LRU+TTL 内存缓存 |
+| `token-exchange` | 需上游 CLI 动态换票的 CLI | 在上游工具（`exchangeSourceTool`，支持指向 `plugin` 模式工具）的成员沙箱环境中执行换票命令并注入 `targetEnvKey`，内置有界 LRU+TTL 内存缓存 |
+| `plugin` | 任意自定义鉴权/多站点/按参数分流 CLI | 外部可执行适配器（**JSON-over-stdio v1 协议**）：调用 `<plugin> [...pluginArgs] <action>`，stdin 传入上下文 JSON，stdout 返回严格 Schema 校验的 JSON |
+
+### `plugin` 模式协议（v1）与安全约束
+
+- **6 个标准动作**：
+  - `manifest`：声明 `requireAuth`、`isolateHome`、`dependsOn`、`supportsBegin` / `supportsComplete` / `supportsVerify` / `supportsAnonymous` / `supportsReset`、`resetSubpaths`、`pollMode`（`poll` / `blocking`）、`pollIntervalMs`、`cacheKeyFlags`（按指定 CLI flag 分桶缓存 `resolve` 结果，如 `["--env"]`）。
+  - `resolve`：接收 `member`、`sandbox`、`toolArgs`、`depEnvs`（或匿名探测 `anonymous: true`）；返回 `{ allowed?, envSet?, envUnset?, prependArgs?, cacheTtlSec?, reason? }`。
+  - `begin`：发起授权，返回 `{ status: "authorized" | "pending" | "manual" | "linked" | "failed", verificationUrl?, userCode?, stateToken?, expiresInSec?, pollMode?, pollIntervalMs?, message? }`。
+  - `complete`：接收 `auth.stateToken` 与 `timeoutMs`，返回 `{ status: "authorized" | "pending" | "expired" | "revoked" | "failed", accountLabel?, message? }`。
+  - `verify`：在线验活，返回 `{ authorized, status?, accountLabel?, message? }`。
+  - `reset`：执行工具专属登出或返回待清理的相对 `subpaths`（严禁包含 `..` 或绝对路径）。
+- **安全红线**：
+  - 仅允许 **Owner 网页/桌面会话或宿主机本地终端**注册、修改或移除 `mode: "plugin"` 工具；Agent 交互会话调用将返回 `403 admin_cli_privilege_escalation_forbidden`。
+  - 插件必须位于 `$WORKMATE_HOME/identity-plugins/` 内（校验 `realpath` 防软链逃逸），POSIX 下禁止 group/world-writable（`mode & 0o022 === 0`）且须具备可执行权限。
+  - 插件子进程统一剥离 `identity-shims`（防递归）并施加零凭证 Git/SSH 防护；任何超时、非 0 退出码或非合法 JSON 输出均按 `plugin_failed` **fail-closed** 拦截。
 
 ## 4. 常用命令速查
 
@@ -58,6 +76,14 @@ flowchart LR
 # 管理员开启并查看状态
 workmate identity enable
 workmate identity status
+
+# 查看与探测可信目录中的插件适配器
+workmate identity plugin list
+workmate identity plugin inspect my-adapter --tool my-cli
+
+# 注册 plugin 模式工具（需在宿主机终端或 Owner 会话执行）
+workmate identity tool upsert --name my-cli --mode plugin --plugin my-adapter \
+  --plugin-config '{"defaultEnv":"cn"}' --depends-on upstream-cli
 
 # 新增自定义 profile-env CLI 或 token-exchange CLI（零代码改造）
 workmate identity tool upsert --name my-cli --mode profile-env --profile-env MY_CLI_PROFILE \

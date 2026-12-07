@@ -1,4 +1,5 @@
 import type {
+  IdentityAuthPollMode,
   IdentityToolConfig,
   MemberToolGrantRecord,
   ToolAuthVerifyResult,
@@ -23,6 +24,10 @@ export interface AuthAutoCompleterOptions {
 
 export interface AuthAutoCompleterHost {
   readonly getToolConfig: (toolName: string) => IdentityToolConfig | undefined
+  readonly getPollProfile?: (
+    tool: IdentityToolConfig | undefined,
+    grant: MemberToolGrantRecord | undefined,
+  ) => { readonly mode: IdentityAuthPollMode; readonly intervalMs?: number }
   readonly getMemberSlug: (unionId: string) => string | undefined
   readonly getGrant: (unionId: string, toolName: string) => MemberToolGrantRecord | undefined
   readonly probeComplete: (input: {
@@ -74,15 +79,29 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
 }
 
 function extractPendingToken(grant: MemberToolGrantRecord | undefined): string {
-  return grant?.authMeta?.completeToken?.trim() || grant?.authMeta?.deviceCode?.trim() || ''
+  return (
+    grant?.authMeta?.stateToken?.trim() ||
+    grant?.authMeta?.completeToken?.trim() ||
+    grant?.authMeta?.deviceCode?.trim() ||
+    ''
+  )
 }
 
 function isTerminalAuthErrorMessage(message: string): boolean {
   return TERMINAL_AUTH_FAILURE_PATTERN.test(message)
 }
 
-function isBlockingDeviceFlowTool(tool: IdentityToolConfig | undefined): boolean {
-  return tool?.mode === 'lark-cli'
+function resolveDefaultPollProfile(
+  tool: IdentityToolConfig | undefined,
+  grant: MemberToolGrantRecord | undefined,
+): { readonly mode: IdentityAuthPollMode; readonly intervalMs?: number } {
+  const mode: IdentityAuthPollMode =
+    grant?.authMeta?.pollMode ?? (tool?.mode === 'lark-cli' ? 'blocking' : 'poll')
+  const intervalMs = grant?.authMeta?.pollIntervalMs
+  return {
+    mode,
+    ...(intervalMs !== undefined ? { intervalMs } : {}),
+  }
 }
 
 function formatAutoCompleteNotification(
@@ -253,7 +272,11 @@ export class AuthAutoCompleter {
     const deadlineMs = Math.min(hardDeadlineMs, grantDeadlineMs)
 
     const toolConfig = this.host.getToolConfig(toolName)
-    const blocking = isBlockingDeviceFlowTool(toolConfig)
+    const pollProfile = this.host.getPollProfile
+      ? this.host.getPollProfile(toolConfig, initialGrant)
+      : resolveDefaultPollProfile(toolConfig, initialGrant)
+    const blocking = pollProfile.mode === 'blocking'
+    const effectivePollIntervalMs = pollProfile.intervalMs ?? this.pollIntervalMs
 
     while (!signal.aborted) {
       const latestGrant = this.host.getGrant(unionId, toolName)
@@ -289,7 +312,7 @@ export class AuthAutoCompleter {
           return { kind: 'failed', toolName, message: msg }
         }
         const okToContinue = await sleepAbortable(
-          Math.min(this.pollIntervalMs, Math.max(0, deadlineMs - Date.now())),
+          Math.min(effectivePollIntervalMs, Math.max(0, deadlineMs - Date.now())),
           signal,
         )
         if (!okToContinue) return { kind: 'already_settled' }
@@ -307,7 +330,7 @@ export class AuthAutoCompleter {
         return { kind: 'failed', toolName, message: res.message }
       }
 
-      const waitMs = Math.min(this.pollIntervalMs, Math.max(0, deadlineMs - Date.now()))
+      const waitMs = Math.min(effectivePollIntervalMs, Math.max(0, deadlineMs - Date.now()))
       if (waitMs <= 0) {
         return { kind: 'expired', toolName }
       }

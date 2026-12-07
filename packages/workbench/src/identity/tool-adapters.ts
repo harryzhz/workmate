@@ -415,14 +415,28 @@ export function resolveToolResetSubpaths(tool: IdentityToolConfig): readonly str
   }
 }
 
+export type PluginEnvResolver = (options: {
+  readonly config: IdentitySandboxConfig
+  readonly tool: IdentityToolConfig
+  readonly member: MemberIdentityRecord
+  readonly paths: SandboxPaths
+  readonly signal?: AbortSignal
+  readonly visited?: ReadonlySet<string>
+}) => Promise<ResolvedAdapterEnv>
+
 export class ToolAdapterEngine {
   private readonly tokenCache = new Map<string, CachedTokenEntry>()
+  private pluginEnvResolver: PluginEnvResolver | undefined
 
   constructor(
     private readonly shimsDir: string,
     private readonly runner: SandboxCommandRunner = defaultSandboxCommandRunner,
     private readonly baseEnv: NodeJS.ProcessEnv = process.env,
   ) {}
+
+  setPluginEnvResolver(resolver: PluginEnvResolver): void {
+    this.pluginEnvResolver = resolver
+  }
 
   clearTokenCache(): void {
     this.tokenCache.clear()
@@ -630,6 +644,22 @@ export class ToolAdapterEngine {
         })
         envSet[tool.targetEnvKey!] = token
         break
+      }
+
+      case 'plugin': {
+        if (!this.pluginEnvResolver) {
+          throw new Error(
+            `Identity tool "${tool.name}" uses "plugin" mode but no plugin driver is registered`,
+          )
+        }
+        return this.pluginEnvResolver({
+          config,
+          tool,
+          member,
+          paths,
+          ...(signal ? { signal } : {}),
+          visited: nextVisited,
+        })
       }
     }
 
