@@ -11,7 +11,7 @@ export const MEMORY_LAYER1_MAX_EXPANDED = 2
 export const MEMORY_LAYER1_EXPANDED_EXCERPT_CHARS = 180
 export const MEMORY_LAYER1_MIN_QUERY_SCORE = 4
 export const MEMORY_MARKDOWN_MAX_LINES = 200
-export const MEMORY_MARKDOWN_MAX_CHARS = 16_000
+export const MEMORY_MARKDOWN_MAX_CHARS = 24_000
 export const MEMORY_MARKDOWN_HOOK_CHARS = 60
 
 export const LarkMemoryTypeSchema = z.enum(['user', 'feedback', 'project', 'reference'])
@@ -113,6 +113,17 @@ export function computeMemoryUtilityScore(
   return (freshness + recallScore) * confidenceWeight
 }
 
+function resolveMemoryScopeSpecificity(
+  entry: Pick<LarkMemoryEntry, 'scope'> & { readonly scopeId?: string },
+  normalizedWorkingDir?: string,
+): number {
+  if (entry.scope === 'bot') return normalizedWorkingDir ? 2 : 1
+  if (entry.scope === 'workspace' && normalizedWorkingDir) {
+    return matchWorkspaceScope(entry.scopeId ?? '', normalizedWorkingDir) === 'exact' ? 0 : 1
+  }
+  return 0
+}
+
 /**
  * Single source of truth priority comparator for Layer 1 slots, MEMORY.md mirror, and Dreaming
  * golden-slot audits: pinned > semantic type > scope specificity > utility score > recency.
@@ -128,7 +139,7 @@ export function compareMemoryEntriesByPriority(
     | 'lastRecalledAtMs'
     | 'recallCount'
     | 'confidence'
-  >,
+  > & { readonly scopeId?: string },
   b: Pick<
     LarkMemoryEntry,
     | 'pinned'
@@ -139,14 +150,18 @@ export function compareMemoryEntriesByPriority(
     | 'lastRecalledAtMs'
     | 'recallCount'
     | 'confidence'
-  >,
+  > & { readonly scopeId?: string },
   nowMs = Date.now(),
+  context?: Pick<MemoryRecallContext, 'workingDir'>,
 ): number {
   if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
   const typeDiff = MEMORY_TYPE_PRIORITY[a.type] - MEMORY_TYPE_PRIORITY[b.type]
   if (typeDiff !== 0) return typeDiff
-  const specificityA = a.scope === 'bot' ? 1 : 0
-  const specificityB = b.scope === 'bot' ? 1 : 0
+  const normalizedWorkingDir = context?.workingDir
+    ? normalizeMemoryScopeId('workspace', context.workingDir)
+    : undefined
+  const specificityA = resolveMemoryScopeSpecificity(a, normalizedWorkingDir)
+  const specificityB = resolveMemoryScopeSpecificity(b, normalizedWorkingDir)
   if (specificityA !== specificityB) return specificityA - specificityB
   const utilityDiff = computeMemoryUtilityScore(b, nowMs) - computeMemoryUtilityScore(a, nowMs)
   if (Math.abs(utilityDiff) > UTILITY_SCORE_EPSILON) return utilityDiff
@@ -163,6 +178,53 @@ export function normalizeMemoryScopeId(scope: LarkMemoryScope, rawScopeId?: stri
     return expanded.replace(/\/+$/, '') || '/'
   }
   return trimmed
+}
+
+export type WorkspaceScopeMatch = 'none' | 'exact' | 'related'
+
+export function isFilesystemRootPath(normalizedDir: string): boolean {
+  return normalizedDir === '/' || /^[a-zA-Z]:[\\/]?$/.test(normalizedDir)
+}
+
+/**
+ * Lists proper ancestor directories of a normalized workspace path (nearest first),
+ * excluding filesystem roots so `/` or bare drive roots never wildcard-expand.
+ */
+export function listWorkspaceAncestorPaths(normalizedDir: string): string[] {
+  if (!normalizedDir || isFilesystemRootPath(normalizedDir)) return []
+  const ancestors: string[] = []
+  let current = normalizedDir
+  while (true) {
+    const slashIdx = current.lastIndexOf('/')
+    if (slashIdx <= 0) break
+    const parent = current.slice(0, slashIdx)
+    if (!parent || isFilesystemRootPath(parent)) break
+    ancestors.push(parent)
+    current = parent
+  }
+  return ancestors
+}
+
+/**
+ * Matches a workspace memory `scopeId` against a session `workingDir` on strict `/`
+ * path-segment boundaries:
+ * - `'exact'`: identical normalized directory
+ * - `'related'`: proper parent or child directory (never wildcard-expanding filesystem roots)
+ * - `'none'`: unrelated path or sibling prefix (e.g. `/a/repo` vs `/a/repo-v2`)
+ */
+export function matchWorkspaceScope(
+  rawEntryScopeId: string,
+  rawContextWorkingDir: string,
+): WorkspaceScopeMatch {
+  const entryDir = normalizeMemoryScopeId('workspace', rawEntryScopeId)
+  const contextDir = normalizeMemoryScopeId('workspace', rawContextWorkingDir)
+  if (!entryDir || !contextDir) return 'none'
+  if (entryDir === contextDir) return 'exact'
+  if (isFilesystemRootPath(entryDir) || isFilesystemRootPath(contextDir)) return 'none'
+  if (entryDir.startsWith(`${contextDir}/`) || contextDir.startsWith(`${entryDir}/`)) {
+    return 'related'
+  }
+  return 'none'
 }
 
 export function normalizeMemoryTitleKey(title: string): string {
@@ -211,8 +273,7 @@ export function matchesMemoryContext(
   }
   if (entry.scope === 'workspace') {
     if (!context.workingDir) return false
-    const normalizedDir = normalizeMemoryScopeId('workspace', context.workingDir)
-    return Boolean(normalizedDir && entry.scopeId === normalizedDir)
+    return matchWorkspaceScope(entry.scopeId, context.workingDir) !== 'none'
   }
   return false
 }
@@ -224,7 +285,7 @@ export function rankMemoryEntriesForContext(
 ): LarkMemoryEntry[] {
   return entries
     .filter((entry) => matchesMemoryContext(entry, context))
-    .sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs))
+    .sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs, context))
 }
 
 function singleLineExcerpt(raw: string, maxChars: number): string {

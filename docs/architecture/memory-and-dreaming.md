@@ -89,7 +89,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | `bot` | 固定为 `""` | 同 `botId` 下所有群聊与私聊可见 | 机器人通用汇报风格、全局工程规范 |
 | `chat` | 飞书 `chatId`（trim） | 仅当 `context.chatId === entry.scopeId` 命中 | 某个项目群专属发布审批流程或值班约定 |
-| `workspace` | `expandWorkingDir(dir)` 并去除尾斜杠 `/` | 仅当归一化后的会话 `workingDir === entry.scopeId` 命中 | 特定代码仓的构建坑点、架构迁移结论 |
+| `workspace` | `expandWorkingDir(dir)` 并去除尾斜杠 `/` | 归一化路径精确相等，或互为严格 `/` 边界的父/子目录（根目录 `/` 不通配展开，兄弟前缀如 `/a/repo` 与 `/a/repo-v2` 隔离） | 特定代码仓或伞状父目录下的构建坑点、架构迁移结论 |
 
 > **CLI 上下文自动推断**：Agent 通过 `workmate memory` 调用时若传入 `DSH_SESSION_ID`（CLI 自动注入），服务端会经 `resolveAgentContext(sessionId)` 自动反推 `botId`、`chatId` 与 `workingDir`；指定 `--scope chat` 或 `--scope workspace` 且省略 `--scope-id` 时自动填充当前群聊或工作目录。
 
@@ -141,7 +141,7 @@ Memory 严格遵守 `AGENTS.md` 与 [overview.md](./overview.md) 的产物目录
 ├── workmate.db-wal / -shm                    # SQLite WAL 事务日志与共享内存 (0o600)
 ├── memory/                                      # Memory 派生只读镜像目录
 │   └── <botId>/
-│       └── MEMORY.md                            # 人类/Agent 可直接审阅的 Markdown 投影 (0o600, ≤ 200 行 / 12 KB)
+│       └── MEMORY.md                            # 人类/Agent 可直接审阅的 Markdown 投影 (0o600, ≤ 200 行 / 24,000 字符)
 ├── dreaming/                                    # Auto-Dream 离线整理中间输入目录
 │   └── <botId>/
 │       └── recent-transcripts.md                # 去噪、折叠重复告警、优先排序后的增量会话摘要
@@ -159,7 +159,7 @@ Memory 严格遵守 `AGENTS.md` 与 [overview.md](./overview.md) 的产物目录
 | 产物 | 权威角色 | 写入方式与权限 | 预算与维护策略 |
 | --- | --- | --- | --- |
 | `workmate.db`（`memory_entries` + `memory_entries_fts`） | **唯一真相源（Single Source of Truth）** | SQLite `BEGIN IMMEDIATE` 事务，主表与 FTS5 同步更新，文件权限 `0o600` | Schema Migration v3（`003_memory`）自动无损升级 |
-| `memory/<botId>/MEMORY.md` | **精简索引镜像** | 每次记忆变更或核验后 `tmp + chmod 0o600 + renameSync` 原子替换；Auto-Dream 启动前也会刷新 | 严格 ≤ 200 行 / 16 KB，采用单行标题 + 元信息 + ≤ 60 字钩子索引格式，按 `feedback → user → project → reference` 分组，100 条规模仍可全量展示无截断 |
+| `memory/<botId>/MEMORY.md` | **精简索引镜像** | 每次记忆变更或核验后 `tmp + chmod 0o600 + renameSync` 原子替换；Auto-Dream 启动前也会刷新 | 严格 ≤ 200 行 / 24,000 字符，采用单行标题 + 元信息 + ≤ 60 字钩子索引格式，按 `feedback → user → project → reference` 分组，100–120 条规模仍可全量展示无截断 |
 | `dreaming/<botId>/recent-transcripts.md` | **单批增量摘要输入** | 每批执行前原子覆写（`0o600`） | 单会话预算默认 `5000` 字（可配 `1000~20000`），采用头尾保底采样（首 35% + 尾 58%），保留发言人 `open_id`、被提及成员、话题 `thread_reply_to` 与中断状态；按每批 ≤ 15 会话 / 75 KB 动态切批排空全部未处理会话（可配 `maxSessionsPerRun`，`0` = 全部） |
 | `dreaming/<botId>/memory-audit.md` | **存量记忆体检报告** | Stage 2 独立会话执行前零 LLM 预生成（`0o600`） | 自动对关联仓库执行只读 `git fetch` 并生成远端 Diff 与路径交集受影响条目、容量软上限水位（默认 100 条）、≥ 7 天待验真列表、7 天预警 / 21 天淘汰分层冷记忆、TF-IDF Top-10 高相似记忆对及 Layer 1 前 15 黄金位预览 |
 | `dreaming/<botId>/listener-rules-weekly.md` | **周度监听规则效果报告** | 满足 7 天节律时 Stage 2 前零 LLM 生成，反思后追加建议（`0o600`） | 汇总近 7 天及上周环比的各监听规则命中/回复/分流与运行时静默拆分/P50-P95 耗时/Token 与确定性诊断清单，供 LLM 输出调优建议（严禁自动修改群配置） |
@@ -237,13 +237,13 @@ sequenceDiagram
 - **排序优先级**（`compareMemoryEntriesByPriority` / `rankMemoryEntriesForContext`）：
   1. `pinned DESC`（置顶优先）
   2. 类型权重：`feedback (0) < user (1) < project (2) < reference (3)`
-  3. 作用域特异度：`chat` / `workspace`（`0`）优先于 `bot` 全局（`1`）
+  3. 作用域特异度：`chat` 与 `workspace` 精确匹配（`0`）优先于 `workspace` 父/子目录匹配（`1`），均优先于 `bot` 全局（`2`）
   4. **实用度综合分**（`computeMemoryUtilityScore`）：结合 14 天半衰期核验新鲜度、30 天半衰期对数召回强化（`ln(1 + recallCount)`）与置信度权重，防止常规 `verify` 刷新让零召回僵尸条目挤掉高频实用规则
   5. `lastVerifiedAtMs DESC` → `updatedAtMs DESC`
 - **预算上限与极简分层**：最多 **15 条**、总字符 **≤ 1000 字符**，尾部冗余 CLI 完整参数说明统一收口至 `skills/workmate/SKILL.md`，标签属性直接暴露 `file="<dataDir>/memory/<botId>/MEMORY.md"`：
   1. **Query-Aware 命中展开（最多 2 条）**：利用首条用户消息（含引用消息）做毫秒级本地词法/标签打分（短英文词采用词边界匹配防误伤），仅将高相关条目（分数 ≥ 4）展开至 ≤ 180 字要点，并为其预留索引保底预算，防止挤掉置顶/纠偏标题；
   2. **Title-Only 常驻目录**：其余活跃条目仅保留 `[id][置顶?] type: title` 单行锚点（约 35 字符/条），消除 Unknown Unknowns 且避免截断半截正文；超出预算在末尾提示调用 `workmate memory search`。
-- **真实召回计数校准**：被动进入 Title-Only 目录不再虚增 `recallCount`；仅当条目经首轮 Query-Aware 命中展开、或 Agent 通过 CLI 调用 `memory search` / `memory get` 时递增，Web 控制台搜索框键入不计入召回。
+- **真实召回计数校准**：被动进入 Title-Only 目录不再虚增 `recallCount`；仅当条目经首轮 Query-Aware 命中展开、或**非 Dreaming** Agent 会话通过 CLI 调用 `memory search` / `memory get` 时递增；夜间 Auto-Dream 会话（`dreaming_session` / `trigger='dreaming'`）及 Web/Desktop 控制台检索与详情查看均不计入召回。
 
 ### 5.2 Layer 2（HTTP API、CLI 与鉴权边界）
 
@@ -251,7 +251,7 @@ sequenceDiagram
 | --- | --- | --- | --- | --- |
 | 列表与分页检索 | `GET /memory?botId&sessionId&scope&scopeId&type&status&pinned&tag&sortBy&q&limit&offset` | `workmate memory list` / `search "<关键词>"` | 允许 | 允许（支持 `sessionId` 自动推断） |
 | 侧栏聚合统计 | `GET /memory/facets?botId&sessionId` | —（供控制台 UI 精确计数） | 允许 | 允许（支持 `sessionId` 自动推断） |
-| 查询详情与演进链 | `GET /memory/:id?includeLineage=1` | `workmate memory get <id>` | 允许 | 允许（自动递增 `recallCount`） |
+| 查询详情与演进链 | `GET /memory/:id?includeLineage=1` | `workmate memory get <id>` | 允许（不计入 `recallCount`） | 允许（非 Dreaming 会话递增 `recallCount`） |
 | 新增 / 幂等更新 | `POST /memory` | `workmate memory upsert --type ... --title ... --content ...` | 允许 | 允许（校验目标 `botId` 必须已配置） |
 | 编辑 / 置顶 / 恢复 | `PUT /memory/:id` | —（主要供控制台 UI 编辑） | 允许 | 允许 |
 | 双时态纠偏替代 | `POST /memory/:id/supersede` | `workmate memory supersede <id> --reason ... [--title ... --content ...]` | 允许 | 允许（原子替换旧条目） |
