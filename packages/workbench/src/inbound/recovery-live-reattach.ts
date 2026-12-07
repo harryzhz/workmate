@@ -23,9 +23,9 @@ import {
   UNEXPECTED_SILENT_SENTINEL_FALLBACK,
   type TurnReplyDelivery,
 } from './reply-delivery.js'
+import { assembleBatchExecutionEnvelope } from './turn-execution-envelope.js'
 import { createTurnExecutionHooks } from './turn-execution-hooks.js'
 import {
-  buildExecutingTurnContext,
   canSilenceTurnBatch,
   closePendingTurnOrphanCot,
   createTraceId,
@@ -168,20 +168,16 @@ export async function runLiveTurnReattach(
   })
   const latestItem = batchItems[batchItems.length - 1]!
   const linkedCancel = registry.createBatchCancelBinding(bot.id, () => batchItems)
-  const executingTurnCtx = buildExecutingTurnContext(
+  const envelope = assembleBatchExecutionEnvelope({
     bot,
-    latestItem.msg,
-    boundDecision,
-    resolvedChatName,
-    latestItem.senderName,
-    batchOrigin.conflict ? undefined : batchOrigin.originHuman,
-    batchItems.map((bi) => bi.msg),
-    {
-      activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
-      cancelSignal: linkedCancel.signal,
-      ...(batchOrigin.conflict ? { originHumanAmbiguous: true } : {}),
-    },
-  )
+    batchItems,
+    latestItem,
+    effectiveDecision: boundDecision,
+    ...(resolvedChatName ? { resolvedChatName } : {}),
+    cancelSignal: linkedCancel.signal,
+    precomputedOrigin: batchOrigin,
+  })
+  const { executingTurnCtx } = envelope
 
   // Synchronously reserve the session slot, active CLI context, and recall/disable tracking BEFORE any `await`.
   host.sessions.markTurnRegistered(sessionId)
@@ -243,7 +239,7 @@ export async function runLiveTurnReattach(
       summary: '热更新重载完成，已无损续接后台运行中的会话',
     })
 
-    const isSilenced = () => batchItems.some((i) => i.activeTurn.silencedByControl)
+    const isSilenced = envelope.isSilenced
     const isBatchCancelled = () =>
       linkedCancel.signal.aborted ||
       Boolean(registry.getBatchDisabledScope(bot.id, batchItems)) ||
@@ -415,21 +411,16 @@ export async function runLiveTurnReattach(
     }
 
     notifySlotOnce()
-    const allowSilentBatch = canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))
-    if (result.silencedByTool && allowSilentBatch) {
+    if (result.silencedByTool && canSilenceTurnBatch(batchItems.map((bi) => bi.activeTurn))) {
       transitionTurnLifecycle(latestItem.activeTurn, 'silenced', {
         ...(result.silenceReason && !latestItem.activeTurn.silenceReason
           ? { silenceReason: result.silenceReason }
           : {}),
       })
     }
-    const willSilentSkip =
-      allowSilentBatch &&
-      !normalizeReplyText(result.replyText, { allowSilentSentinel: true }) &&
-      batchItems.every((bi) => bi.activeTurn.intermediateSentCount === 0)
     await delivery.closeBatchCot(
       batchItems,
-      isBatchCancelled() ? 'interrupted' : isSilenced() || willSilentSkip ? 'silent' : 'done',
+      envelope.resolveCotCloseStatus(isBatchCancelled(), result.replyText),
       isBatchCancelled() ? { notice: '执行已取消' } : {},
     )
     const execMs = Math.max(0, Date.now() - execStartedMs)

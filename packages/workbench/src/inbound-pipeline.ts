@@ -25,7 +25,6 @@ import {
 import {
   mergeOriginHuman,
   normalizeOriginHuman,
-  resolveBatchOriginHuman,
   resolveOriginHumanKey,
 } from './inbound/origin-human.js'
 import { TurnRecoveryCoordinator } from './inbound/recovery-coordinator.js'
@@ -38,13 +37,14 @@ import {
   cancelTurnsByUserRequest,
   createUserCancelAbortError,
 } from './inbound/turn-cancel.js'
+import {
+  assembleBatchExecutionEnvelope,
+  buildEffectiveBatchDecision,
+} from './inbound/turn-execution-envelope.js'
 import { createTurnExecutionHooks } from './inbound/turn-execution-hooks.js'
 import { attemptMidTurnSteer } from './inbound/turn-steer.js'
 import {
   TurnStateRegistry,
-  buildExecutingTurnContext,
-  canSilenceTurnBatch,
-  canSilenceTurnByControl,
   createTraceId,
   disabledCancelSummary,
   isEligibleForNativeCot,
@@ -77,28 +77,6 @@ import { TurnAbortedError, runTurnAndCollectReply } from './turn-runner.js'
 import type { ActiveTurnSummary } from './types.js'
 
 export type { ActiveTurnRecord, ExecutingTurnContext, InboundPipelineHost }
-
-function buildEffectiveBatchDecision(
-  items: readonly QueuedWorkerTurnItem[],
-  fallbackItem: QueuedWorkerTurnItem,
-): AgentDecision {
-  const tail = items[items.length - 1] ?? fallbackItem
-  if (items.length === 1) return tail.decision
-  // Preserve non-silent trigger semantics when a trailing active-thread follow-up
-  // coalesces behind an explicit @mention (or other non-silent trigger) in the same batch.
-  const nonSilentItem =
-    items.find((i) => i.decision.trigger === 'mention') ??
-    items.find((i) => !canSilenceTurnByControl(i.decision))
-  return {
-    ...tail.decision,
-    ...(nonSilentItem && canSilenceTurnByControl(tail.decision)
-      ? { trigger: nonSilentItem.decision.trigger }
-      : {}),
-    allowSilentEmptyReply: items.every((i) => i.decision.allowSilentEmptyReply),
-    autoCloseAfterCompletion: items.every((i) => i.decision.autoCloseAfterCompletion),
-    cotEnabled: items.some((i) => i.decision.cotEnabled),
-  }
-}
 
 /**
  * Top-level orchestrator for Feishu inbound message handling.
@@ -1311,29 +1289,18 @@ export class InboundPipeline {
       return { dispose: acquired.disposeAfter, archive: false }
     }
 
-    const batchOrigin = resolveBatchOriginHuman(
-      batchItems.map((bi) => bi.originHuman ?? (bi === selfItem ? originHuman : undefined)),
-      (origin) =>
-        this.host.identity?.resolveCanonicalMemberId({
-          botId: bot.id,
-          ...(origin.openId ? { openId: origin.openId } : {}),
-          ...(origin.unionId ? { unionId: origin.unionId } : {}),
-        }).unionId,
-    )
-    const executingTurnCtx = buildExecutingTurnContext(
+    const envelope = assembleBatchExecutionEnvelope({
       bot,
-      latestItem.msg,
+      batchItems,
+      latestItem,
       effectiveDecision,
-      resolvedChatName,
-      latestItem.senderName,
-      batchOrigin.conflict ? undefined : batchOrigin.originHuman,
-      batchItems.map((bi) => bi.msg),
-      {
-        activeTurnIds: batchItems.map((bi) => bi.activeTurn.id),
-        cancelSignal: linkedCancel.signal,
-        ...(batchOrigin.conflict ? { originHumanAmbiguous: true } : {}),
-      },
-    )
+      ...(resolvedChatName ? { resolvedChatName } : {}),
+      cancelSignal: linkedCancel.signal,
+      fallbackOriginForItem: (bi) => (bi === selfItem ? originHuman : undefined),
+      resolveCanonicalUnionId: (query) =>
+        this.host.identity?.resolveCanonicalMemberId(query).unionId,
+    })
+    const { executingTurnCtx } = envelope
     const unregisterExecCtx = this.registry.registerExecutingTurnContext(
       acquired.sessionId,
       executingTurnCtx,
@@ -1391,13 +1358,9 @@ export class InboundPipeline {
       clearBatchCancelDispose()
     }
 
-    const willSilentSkip =
-      canSilenceTurnBatch(batchItems.map((i) => i.activeTurn)) &&
-      !normalizeReplyText(replyText, { allowSilentSentinel: true }) &&
-      batchItems.every((i) => i.activeTurn.intermediateSentCount === 0)
     await this.delivery.closeBatchCot(
       batchItems,
-      isBatchCancelled() ? 'interrupted' : isSilenced() || willSilentSkip ? 'silent' : 'done',
+      envelope.resolveCotCloseStatus(isBatchCancelled(), replyText),
       isBatchCancelled() ? { notice: '执行已取消' } : {},
     )
 
