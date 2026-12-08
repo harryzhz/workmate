@@ -1,5 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { atomicWritePrivateFile } from './atomic-fs.js'
 import {
   composeMemoryReminder,
   rankMemoryEntriesForContext,
@@ -31,20 +32,6 @@ export interface MemoryMutationTracker {
   snapshot(): LarkMemoryMutationStats
   totalMutations(): number
   dispose(): void
-}
-
-function atomicWritePrivate(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
-  if (process.platform !== 'win32') {
-    try {
-      chmodSync(tmpPath, 0o600)
-    } catch {
-      // Best-effort on non-POSIX filesystems.
-    }
-  }
-  renameSync(tmpPath, filePath)
 }
 
 /**
@@ -79,7 +66,7 @@ export class MemoryService {
       totalActiveCount,
       generatedAtMs: nowMs,
     })
-    atomicWritePrivate(filePath, markdown)
+    atomicWritePrivateFile(filePath, markdown)
     return filePath
   }
 

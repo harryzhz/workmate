@@ -6,14 +6,13 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   symlinkSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { atomicWriteTextFile } from './atomic-fs.js'
 
 export interface CliAuthEndpoint {
   readonly endpointFile: string
@@ -75,17 +74,7 @@ export function ensureOperatorAuth(dataDir: string): OperatorAuthToken {
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 function atomicWrite(filePath: string, content: string, mode?: number): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmpPath, content, { encoding: 'utf8', ...(mode ? { mode } : {}) })
-  if (mode && process.platform !== 'win32') {
-    try {
-      chmodSync(tmpPath, mode)
-    } catch {
-      // Ignore chmod error on unsupported filesystems.
-    }
-  }
-  renameSync(tmpPath, filePath)
+  atomicWriteTextFile(filePath, content, mode !== undefined ? { mode } : {})
 }
 
 function normalizeHttpOrigin(raw: string): string {
