@@ -42,6 +42,7 @@ import {
 } from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from './fs-browser.js'
 import { classifyExecutingTurnActor } from './identity/turn-actor.js'
+import { BackgroundTaskScope } from './lifecycle/background-task-scope.js'
 import type { MemoryService } from './memory-service.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
 import {
@@ -50,7 +51,6 @@ import {
   type RuntimeConcurrencyLimiter,
 } from './runtime-concurrency.js'
 import type { LarkBridgeStore } from './store.js'
-import { TurnAbortedError, isShutdownInterruption as checkShutdownInterruption } from './turn-runner.js'
 import { isOriginPluginRecordType, LARK_ORIGIN_RECORD_TYPE, type LarkOriginRecord } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
@@ -225,7 +225,7 @@ const DREAMING_FALLBACK_QUIET_HOURS = {
  *   and automatically archives every reminder upon completion.
  */
 export class ProactiveReminderService {
-  private sweepTimer: ReturnType<typeof setInterval> | null = null
+  private readonly scope: BackgroundTaskScope
   private nextDueTimer: ReturnType<typeof setTimeout> | null = null
   private readonly runningIds = new Set<string>()
   private readonly staggerPendingIds = new Set<string>()
@@ -236,10 +236,19 @@ export class ProactiveReminderService {
     { reminderId: string; silenced: boolean; reason?: string; unsentSubstantiveReply?: string }
   >()
   private readonly dreamingTrackersBySession = new Map<string, InternalDreamingReminderTracker>()
-  private disposed = false
   private dispatchPaused = false
 
-  constructor(private readonly host: ReminderServiceHost) {}
+  constructor(private readonly host: ReminderServiceHost) {
+    this.scope = new BackgroundTaskScope({
+      ...(host.shutdownSignal ? { shutdownSignal: host.shutdownSignal } : {}),
+      store: host.store,
+      onError: (taskLabel, err) => {
+        this.host.ctx.logger.error(
+          `[workmate] ${taskLabel} failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      },
+    })
+  }
 
   getActiveCount(): number {
     return this.runningIds.size
@@ -340,7 +349,7 @@ export class ProactiveReminderService {
 
   private clearStaggerTimers(): void {
     for (const timer of this.staggerTimers) {
-      clearTimeout(timer)
+      this.scope.clearTimeoutTimer(timer)
     }
     this.staggerTimers.clear()
     this.staggerPendingIds.clear()
@@ -348,36 +357,24 @@ export class ProactiveReminderService {
 
   pauseDispatch(): void {
     this.dispatchPaused = true
-    if (this.nextDueTimer) {
-      clearTimeout(this.nextDueTimer)
-      this.nextDueTimer = null
-    }
+    this.scope.clearTimeoutTimer(this.nextDueTimer)
+    this.nextDueTimer = null
     this.clearStaggerTimers()
   }
 
   resumeDispatch(): void {
-    if (this.disposed) return
+    if (this.scope.disposed) return
     this.dispatchPaused = false
     this.rearmNextDueTimer()
   }
 
   start(sweepMs = SWEEP_INTERVAL_MS): void {
     this.rearmNextDueTimer()
-    if (sweepMs > 0) {
-      this.sweepTimer = setInterval(() => {
-        this.runTickSafely()
-      }, sweepMs)
-      this.sweepTimer.unref?.()
-    }
+    this.scope.scheduleInterval(sweepMs, 'reminder tick', () => this.tick())
   }
 
   private runTickSafely(nowMs?: number): void {
-    void this.tick(nowMs).catch((err) => {
-      if (this.isShutdownInterruption(err)) return
-      this.host.ctx.logger.error(
-        `[workmate] reminder tick failed: ${err instanceof Error ? err.message : String(err)}`,
-      )
-    })
+    this.scope.runDetached('reminder tick', () => this.tick(nowMs))
   }
 
   /**
@@ -387,23 +384,20 @@ export class ProactiveReminderService {
    * instead of racing into `archived/error`.
    */
   prepareShutdown(): void {
-    this.disposed = true
-    this.clearStaggerTimers()
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer)
-      this.sweepTimer = null
-    }
-    if (this.nextDueTimer) {
-      clearTimeout(this.nextDueTimer)
-      this.nextDueTimer = null
-    }
+    this.scope.prepareShutdown()
+    this.nextDueTimer = null
+    this.staggerTimers.clear()
+    this.staggerPendingIds.clear()
   }
 
   async stop(): Promise<void> {
     this.prepareShutdown()
     const handles = [...this.sessionHandles.values()]
     this.sessionHandles.clear()
-    await Promise.all(handles.map((h) => h.dispose().catch(() => {})))
+    await Promise.all([
+      this.scope.stop(),
+      ...handles.map((h) => h.dispose().catch(() => {})),
+    ])
   }
 
   /**
@@ -859,7 +853,7 @@ export class ProactiveReminderService {
   }
 
   async tick(nowMs = Date.now()): Promise<void> {
-    if (this.disposed || this.dispatchPaused) return
+    if (this.scope.isShuttingDown() || this.dispatchPaused) return
     const due = this.host.store
       .listReminders('active')
       .filter(
@@ -879,13 +873,13 @@ export class ProactiveReminderService {
     const staggerMs = Math.max(0, this.host.dispatchStaggerMs ?? 0)
 
     const launchItem = async (item: LarkReminderItem, triggerNowMs: number) => {
-      if (this.disposed || this.dispatchPaused || this.runningIds.has(item.id)) return
+      if (this.scope.isShuttingDown() || this.dispatchPaused || this.runningIds.has(item.id)) return
       const fresh = this.host.store.getReminder(item.id)
       if (!fresh || fresh.status !== 'scheduled') return
       const { completion } = await this.startReminderExecution(fresh, triggerNowMs)
       void completion
         .finally(() => {
-          if (!this.disposed) {
+          if (!this.scope.isShuttingDown()) {
             this.runTickSafely(Math.max(Date.now(), triggerNowMs))
           }
         })
@@ -901,18 +895,16 @@ export class ProactiveReminderService {
         return
       }
       this.staggerPendingIds.add(item.id)
-      const timer = setTimeout(() => {
-        this.staggerTimers.delete(timer)
-        this.staggerPendingIds.delete(item.id)
-        void launchItem(item, Math.max(Date.now(), nowMs)).catch((err) => {
-          if (this.isShutdownInterruption(err)) return
-          this.host.ctx.logger.error(
-            `[workmate] staggered reminder launch failed: ${err instanceof Error ? err.message : String(err)}`,
-          )
-        })
-      }, idx * staggerMs)
-      timer.unref?.()
-      this.staggerTimers.add(timer)
+      const timer = this.scope.scheduleTimeout(
+        idx * staggerMs,
+        'staggered reminder launch',
+        async () => {
+          if (timer) this.staggerTimers.delete(timer)
+          this.staggerPendingIds.delete(item.id)
+          await launchItem(item, Math.max(Date.now(), nowMs))
+        },
+      )
+      if (timer) this.staggerTimers.add(timer)
     })
 
     await Promise.all(immediate.map((item) => launchItem(item, nowMs)))
@@ -1047,9 +1039,7 @@ export class ProactiveReminderService {
         ...(runtime.reasoningEffort ? { explicitReasoningEffort: runtime.reasoningEffort } : {}),
         requireNativeModel: true,
       })
-      if (this.isShutdownInterruption()) {
-        throw new TurnAbortedError('disposed', '提醒执行因服务重载或停机已中断')
-      }
+      this.scope.throwIfShuttingDown('提醒执行因服务重载或停机已中断')
       const handle = await this.host.ctx.agents.create({
         sessionId,
         meta: { cwd: workingDir, agentPreset: runtime.agentPreset },
@@ -1090,9 +1080,7 @@ export class ProactiveReminderService {
         // Ignore title errors.
       }
       await this.host.workspaces.attachSession(workingDir, workspaceName, sessionId)
-      if (this.isShutdownInterruption()) {
-        throw new TurnAbortedError('disposed', '提醒执行因服务重载或停机已中断')
-      }
+      this.scope.throwIfShuttingDown('提醒执行因服务重载或停机已中断')
 
       const runningItem = this.host.store.upsertReminder({
         ...item,
@@ -1194,7 +1182,7 @@ export class ProactiveReminderService {
           runtimeKey,
           priority: 'background',
           ...(this.host.shutdownSignal ? { signal: this.host.shutdownSignal } : {}),
-          isAborted: () => this.disposed,
+          isAborted: () => this.scope.isShuttingDown(),
         })
         if (!runtimeLease) {
           return this.readReminderForShutdown(item)
@@ -1321,12 +1309,7 @@ export class ProactiveReminderService {
   }
 
   private isShutdownInterruption(err?: unknown): boolean {
-    return checkShutdownInterruption({
-      disposed: this.disposed,
-      shutdownSignal: this.host.shutdownSignal,
-      store: this.host.store,
-      err,
-    })
+    return this.scope.isShuttingDown(err)
   }
 
   private readReminderForShutdown(fallback: LarkReminderItem): LarkReminderItem {
@@ -1737,11 +1720,9 @@ export class ProactiveReminderService {
   }
 
   private rearmNextDueTimer(nowMs = Date.now()): void {
-    if (this.nextDueTimer) {
-      clearTimeout(this.nextDueTimer)
-      this.nextDueTimer = null
-    }
-    if (this.disposed) return
+    this.scope.clearTimeoutTimer(this.nextDueTimer)
+    this.nextDueTimer = null
+    if (this.scope.isShuttingDown()) return
     const scheduled = this.host.store
       .listReminders('active')
       .filter((r) => r.status === 'scheduled')
@@ -1749,9 +1730,6 @@ export class ProactiveReminderService {
     const earliestMs = Math.min(...scheduled.map((r) => Date.parse(r.scheduledAt)))
     if (!Number.isFinite(earliestMs)) return
     const delay = Math.min(Math.max(50, earliestMs - nowMs), 60 * 60_000)
-    this.nextDueTimer = setTimeout(() => {
-      this.runTickSafely()
-    }, delay)
-    this.nextDueTimer.unref?.()
+    this.nextDueTimer = this.scope.scheduleTimeout(delay, 'reminder tick', () => this.tick())
   }
 }

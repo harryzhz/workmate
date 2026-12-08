@@ -494,6 +494,11 @@ export {
   type PersistedTurnInspection,
 } from './turn-recovery.js'
 export {
+  BackgroundTaskScope,
+  type BackgroundTaskScopeOptions,
+  type DisposableHandle,
+} from './lifecycle/background-task-scope.js'
+export {
   TurnAbortedError,
   TurnFinalReplyTracker,
   detectRuntimeExecutorErrorBanner,

@@ -26,6 +26,7 @@ import {
   type ScheduleTargetContextItem,
 } from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from './fs-browser.js'
+import { BackgroundTaskScope } from './lifecycle/background-task-scope.js'
 import type { MemoryService } from './memory-service.js'
 import { EXTERNAL_LAUNCH_RECORD_TYPE } from './runtime-catalog.js'
 import type { LarkBridgeStore } from './store.js'
@@ -399,25 +400,29 @@ export class ScheduleNotifier {
   private readonly instrumentedAgents = new WeakSet<object>()
   private readonly instrumentRestorers: Array<() => void> = []
   private readonly disposers: Array<() => void> = []
-  private disposed = false
+  private readonly scope: BackgroundTaskScope
 
-  constructor(private readonly host: ScheduleDeliveryHost) {}
-
-  private isStopped(): boolean {
-    return this.disposed || this.host.store.isOpen === false
-  }
-
-  private runBackground(label: string, task: () => Promise<void>): void {
-    void task().catch((err) => {
-      if (this.isStopped()) return
-      this.host.ctx.logger.warn(
-        `[workmate] ${label} warning: ${err instanceof Error ? err.message : String(err)}`,
-      )
+  constructor(private readonly host: ScheduleDeliveryHost) {
+    this.scope = new BackgroundTaskScope({
+      store: host.store,
+      onError: (taskLabel, err) => {
+        this.host.ctx.logger.warn(
+          `[workmate] ${taskLabel} warning: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      },
     })
   }
 
+  private isStopped(): boolean {
+    return this.scope.isShuttingDown()
+  }
+
+  private runBackground(label: string, task: () => Promise<void>): void {
+    this.scope.runDetached(label, task)
+  }
+
   start(): void {
-    this.disposed = false
+    this.scope.reset()
     const offEvent = this.host.ctx.on(
       'session/event',
       (session: Session, event: SessionEvent) => {
@@ -450,7 +455,7 @@ export class ScheduleNotifier {
   }
 
   stop(): void {
-    this.disposed = true
+    this.scope.prepareShutdown()
     this.refreshContextEpoch += 1
     while (this.disposers.length > 0) {
       this.disposers.pop()?.()
