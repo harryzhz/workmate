@@ -24,6 +24,7 @@ import { ProactiveReminderService } from '../src/reminder-service.js'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { RuntimeConcurrencyLimiter } from '../src/runtime-concurrency.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { TurnAbortedError } from '../src/turn-runner.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
 
 const tempDirs: string[] = []
@@ -1739,6 +1740,288 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
       h3.reminders.stop()
       h3.store.close()
       nowSpy.mockRestore()
+    }
+  })
+
+  it('exits cleanly without touching closed SQLite or leaking unhandledRejection when interrupted by reload/shutdown', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    const shutdownController = new AbortController()
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    const handleDispose = vi.fn(async () => {})
+
+    store.upsertBot({
+      id: 'dream-race-bot',
+      name: 'RaceBot',
+      enabled: true,
+      larkAppId: 'cli_race',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: workDir,
+      experimental: {
+        dreaming: {
+          enabled: true,
+          scheduleTime: '03:00',
+          minNewSessions: 1,
+          deepConsolidation: false,
+        },
+        proactive: {
+          remindersEnabled: false,
+          autoCodeEnabled: false,
+        },
+      },
+    })
+    store.upsertBot({
+      id: 'dream-second-bot',
+      name: 'SecondBot',
+      enabled: true,
+      larkAppId: 'cli_second',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: workDir,
+      experimental: {
+        dreaming: {
+          enabled: true,
+          scheduleTime: '03:00',
+          minNewSessions: 1,
+        },
+      },
+    })
+    store.upsertManagedSession({
+      sessionId: 'sess-race-1',
+      botId: 'dream-race-bot',
+      chatId: 'oc_race',
+      routeKey: 'dream-race-bot:oc_race',
+      trigger: 'mention',
+      createdAtMs: Date.now() - 60_000,
+      lastActivityMs: Date.now() - 30_000,
+    })
+
+    const fakeEvents: SessionEvent[] = [
+      {
+        seq: 1,
+        time: Date.now() - 50_000,
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '<user_message>请记录一条关键发布约定，确保重启期间不丢状态。</user_message>' }] },
+      } as unknown as SessionEvent,
+      {
+        seq: 2,
+        time: Date.now() - 40_000,
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '已确认并记录该约定。' }] } },
+      } as unknown as SessionEvent,
+    ]
+    const fakeCtx = {
+      logger,
+      sessions: {
+        get: (id: string) =>
+          id === 'sess-race-1'
+            ? ({ id, snapshotEvents: () => fakeEvents } as unknown as Session)
+            : undefined,
+      },
+      get: () => undefined,
+      agents: {
+        create: vi.fn(async ({ sessionId }: { sessionId: string }) => ({
+          agent: { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'standard' } } },
+          dispose: handleDispose,
+        })),
+      },
+    } as unknown as Context
+
+    let rejectTurn!: (err: Error) => void
+    let markTurnStarted!: () => void
+    const turnStarted = new Promise<void>((r) => {
+      markTurnStarted = r
+    })
+    const runTurn = vi.fn(
+      () =>
+        new Promise<string>((_resolve, reject) => {
+          rejectTurn = reject
+          markTurnStarted()
+        }),
+    )
+
+    const dreaming = new DreamingService({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      memory,
+      shutdownSignal: shutdownController.signal,
+      runtimes: {
+        resolveAgentLaunch: vi.fn().mockResolvedValue({
+          provider: 'mock',
+          model: 'mock-model',
+          mountPreset: vi.fn().mockResolvedValue(undefined),
+        }),
+      } as unknown as RuntimeCatalog,
+      workspaces: {
+        attachSession: vi.fn().mockResolvedValue(undefined),
+        archiveSession: vi.fn().mockResolvedValue(undefined),
+      } as unknown as WorkspaceGrouping,
+      runTurn,
+    })
+
+    const rejections: unknown[] = []
+    const onUnhandled = (err: unknown) => rejections.push(err)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const tickPromise = dreaming.tick(new Date(2026, 11, 8, 3, 5, 0))
+      await turnStarted
+      expect(dreaming.getActiveCount()).toBe(1)
+
+      // Exact plugin HMR unload order: prepareShutdown -> abort -> stop() -> store.close()
+      dreaming.prepareShutdown()
+      shutdownController.abort()
+      await dreaming.stop()
+      expect(handleDispose).toHaveBeenCalledTimes(1)
+      store.close()
+      expect(store.isOpen).toBe(false)
+
+      // Simulate delayed rejection from the aborted host turn after SQLite is already closed
+      rejectTurn(new TurnAbortedError('disposed', '本轮执行因服务重载或停机已中断'))
+      await expect(tickPromise).resolves.toBeUndefined()
+      await new Promise((r) => setTimeout(r, 20))
+
+      expect(dreaming.getActiveCount()).toBe(0)
+      expect(runTurn).toHaveBeenCalledTimes(1)
+      expect(rejections).toEqual([])
+      expect(logger.error).not.toHaveBeenCalled()
+
+      // Restarted store reconciles the interrupted `running` row cleanly
+      const reopened = new LarkBridgeStore(dataDir)
+      try {
+        const state = reopened.getDreamState('dream-race-bot')
+        expect(state?.status).toBe('failed')
+        expect(state?.lastSummary).toBe('执行因服务重启中断')
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      if (store.isOpen) store.close()
+    }
+  })
+
+  it('exits catch cleanup cleanly when store closes mid-archiveSession after a non-shutdown turn error', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    store.upsertBot({
+      id: 'dream-archive-race',
+      name: 'ArchiveRaceBot',
+      enabled: true,
+      larkAppId: 'cli_archive_race',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: workDir,
+      experimental: {
+        dreaming: { enabled: true, minNewSessions: 1, deepConsolidation: false },
+        proactive: { remindersEnabled: false, autoCodeEnabled: false },
+      },
+    })
+    store.upsertManagedSession({
+      sessionId: 'sess-archive-race-1',
+      botId: 'dream-archive-race',
+      chatId: 'oc_race',
+      routeKey: 'dream-archive-race:oc_race',
+      trigger: 'mention',
+      createdAtMs: Date.now() - 60_000,
+      lastActivityMs: Date.now() - 30_000,
+    })
+    const fakeEvents: SessionEvent[] = [
+      {
+        seq: 1,
+        time: Date.now() - 50_000,
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '<user_message>记录排查结论</user_message>' }] },
+      } as unknown as SessionEvent,
+      {
+        seq: 2,
+        time: Date.now() - 40_000,
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '已记录。' }] } },
+      } as unknown as SessionEvent,
+    ]
+    const dreaming = new DreamingService({
+      ctx: {
+        logger,
+        sessions: {
+          get: (id: string) =>
+            id === 'sess-archive-race-1'
+              ? ({ id, snapshotEvents: () => fakeEvents } as unknown as Session)
+              : undefined,
+        },
+        get: () => undefined,
+        agents: {
+          create: vi.fn(async ({ sessionId }: { sessionId: string }) => ({
+            agent: { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'standard' } } },
+            dispose: vi.fn(async () => {}),
+          })),
+        },
+      } as unknown as Context,
+      dataDir,
+      store,
+      memory,
+      runtimes: {
+        resolveAgentLaunch: vi.fn().mockResolvedValue({
+          provider: 'mock',
+          model: 'mock-model',
+          mountPreset: vi.fn().mockResolvedValue(undefined),
+        }),
+      } as unknown as RuntimeCatalog,
+      workspaces: {
+        attachSession: vi.fn().mockResolvedValue(undefined),
+        archiveSession: vi.fn(async () => {
+          // Simulate host closing SQLite while catch block awaits `archiveSession`.
+          store.close()
+        }),
+      } as unknown as WorkspaceGrouping,
+      runTurn: vi.fn(async () => {
+        throw new Error('upstream timeout')
+      }),
+    })
+
+    try {
+      const state = await dreaming.runForBot('dream-archive-race', { force: true })
+      expect(state.status).toBe('running')
+      expect(dreaming.getActiveCount()).toBe(0)
+    } finally {
+      if (store.isOpen) store.close()
+    }
+  })
+
+  it('catches non-shutdown errors thrown from interval tick and logs without unhandledRejection', async () => {
+    const dataDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    const dreaming = new DreamingService({
+      ctx: { logger, sessions: { get: () => undefined }, get: () => undefined } as unknown as Context,
+      dataDir,
+      store,
+      runtimes: {} as RuntimeCatalog,
+      workspaces: {} as WorkspaceGrouping,
+      runTurn: vi.fn(),
+    })
+    vi.spyOn(store, 'listBots').mockImplementation(() => {
+      throw new Error('simulated listBots failure')
+    })
+
+    const rejections: unknown[] = []
+    const onUnhandled = (err: unknown) => rejections.push(err)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      dreaming.start(15)
+      await new Promise((r) => setTimeout(r, 60))
+      await dreaming.stop()
+      expect(rejections).toEqual([])
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.stringContaining('simulated listBots failure'),
+      )
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      await dreaming.stop()
+      store.close()
     }
   })
 })

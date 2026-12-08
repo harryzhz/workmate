@@ -166,7 +166,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         }
       }
       const saved = manager.store.upsertScheduleBinding(nextPayload)
-      void manager.schedules.refreshScheduleContextCache()
+      void manager.schedules.refreshScheduleContextCache().catch(() => {})
       return ok({ ok: true, binding: saved })
     },
   },

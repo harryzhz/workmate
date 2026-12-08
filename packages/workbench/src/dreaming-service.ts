@@ -14,6 +14,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import { TurnAbortedError, isShutdownInterruption as checkShutdownInterruption } from './turn-runner.js'
 import { TurnSilenceTracker } from './turn-silence.js'
 import {
   DEFAULT_DREAMING_MAX_CHARS_PER_SESSION,
@@ -512,6 +513,7 @@ export class DreamingService {
   private timer: ReturnType<typeof setInterval> | null = null
   private readonly runningBots = new Set<string>()
   private readonly activeDreamingSessions = new Map<string, string>()
+  private readonly activeHandles = new Set<{ dispose(): Promise<void> }>()
   private disposed = false
   private dispatchPaused = false
 
@@ -549,12 +551,18 @@ export class DreamingService {
   start(intervalMs = TICK_INTERVAL_MS): void {
     if (intervalMs <= 0) return
     this.timer = setInterval(() => {
-      void this.tick()
+      void this.tick().catch((err) => {
+        if (this.isShutdownInterruption(err)) return
+        this.host.ctx.logger.error(
+          `[workmate] dreaming tick failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      })
     }, intervalMs)
     this.timer.unref?.()
   }
 
-  stop(): void {
+  /** Marks shutting down before `shutdownController.abort()` so interrupted runs skip closed-DB writes. */
+  prepareShutdown(): void {
     this.disposed = true
     this.activeDreamingSessions.clear()
     if (this.timer) {
@@ -563,12 +571,24 @@ export class DreamingService {
     }
   }
 
+  async stop(): Promise<void> {
+    this.prepareShutdown()
+    const handles = [...this.activeHandles]
+    this.activeHandles.clear()
+    await Promise.all(handles.map((h) => h.dispose().catch(() => {})))
+  }
+
+  private isShutdownInterruption(err?: unknown): boolean {
+    return checkShutdownInterruption({ disposed: this.disposed, shutdownSignal: this.host.shutdownSignal, store: this.host.store, err })
+  }
+
   async tick(now = new Date()): Promise<void> {
-    if (this.disposed || this.dispatchPaused) return
+    if (this.isShutdownInterruption() || this.dispatchPaused) return
     const dateKey = formatDateKey(now)
     const curMins = now.getHours() * 60 + now.getMinutes()
 
     for (const bot of this.host.store.listBots()) {
+      if (this.isShutdownInterruption() || this.dispatchPaused) return
       if (!bot.enabled || !bot.experimental.dreaming.enabled) continue
       if (this.runningBots.has(bot.id)) continue
 
@@ -620,6 +640,7 @@ export class DreamingService {
       maxSessionsPerRun,
       maxCharsPerSession,
     )
+    if (this.isShutdownInterruption()) return prev
     const ruleReflectionDue =
       deepConsolidationEnabled &&
       weeklyRuleReflectionEnabled &&
@@ -678,8 +699,6 @@ export class DreamingService {
 
     const activeDirs =
       prepared.activeWorkingDirs.length > 0 ? prepared.activeWorkingDirs : [workingDir]
-    const initialWorktrees = await inspectAllActiveWorktrees(activeDirs)
-    const initialWorktreePaths = new Set(initialWorktrees.map((w) => w.worktreePath))
 
     // Track watermark incrementally so completed batches survive later errors or budget cutoffs.
     const processedIdsSoFar = new Set(prev.processedSessionIds)
@@ -723,7 +742,25 @@ export class DreamingService {
     const skippedStages: LarkDreamSkippedStage[] = []
     let lastDigestPath = ''
 
+    const buildShutdownState = (): LarkDreamRunState => ({
+      ...prev,
+      status: 'running',
+      lastCheckedDateKey: dateKey,
+      ...(createdMainSession ? { lastSessionId: primarySessionId } : {}),
+      lastProcessedCount: sessionsProcessedCount,
+      processedSessionIds: [...processedIdsSoFar],
+    })
+    const abortIfShuttingDown = (): void => {
+      if (this.isShutdownInterruption()) {
+        throw new TurnAbortedError('disposed', 'Dreaming 因服务重载或停机已中断')
+      }
+    }
+
     try {
+      const initialWorktrees = await inspectAllActiveWorktrees(activeDirs)
+      abortIfShuttingDown()
+      const initialWorktreePaths = new Set(initialWorktrees.map((w) => w.worktreePath))
+
       const launch = await this.host.runtimes.resolveAgentLaunch({
         agentPreset: bot.agentPreset,
         ...(bot.runtimeProfileId ? { runtimeProfileId: bot.runtimeProfileId } : {}),
@@ -732,6 +769,7 @@ export class DreamingService {
         ...(effectiveReasoningEffort ? { explicitReasoningEffort: effectiveReasoningEffort } : {}),
         requireNativeModel: true,
       })
+      abortIfShuttingDown()
       const resolvedModelLabel = launch.model ?? effectiveModel
       const concurrencyKey =
         typeof this.host.runtimes.resolveConcurrencyKey === 'function'
@@ -798,6 +836,7 @@ export class DreamingService {
         primarySessionId = sid
         createdMainSession = true
         await this.host.workspaces.attachSession(workingDir, workspaceName, sid)
+        abortIfShuttingDown()
         this.host.store.upsertManagedSession?.({
           sessionId: sid,
           botId: bot.id,
@@ -853,27 +892,31 @@ export class DreamingService {
         reminderTracker?.bindSessionId(sid)
         const stageStartMs = Date.now()
         const handle = await createDreamAgentHandle(sid, params.sessionTitle)
-        if (params.isPrimary) {
-          await registerPrimarySession(sid, params.runningSummary)
-        } else {
-          this.host.store.upsertDreamState({
-            ...prev,
-            status: 'running',
-            lastCheckedDateKey: dateKey,
-            ...(createdMainSession ? { lastSessionId: primarySessionId } : {}),
-            lastProcessedCount: sessionsProcessedCount,
-            lastSummary: params.runningSummary,
-            processedSessionIds: [...processedIdsSoFar],
-          })
-        }
-
+        this.activeHandles.add(handle)
         let reply = ''
         try {
+          abortIfShuttingDown()
+          if (params.isPrimary) {
+            await registerPrimarySession(sid, params.runningSummary)
+          } else {
+            this.host.store.upsertDreamState({
+              ...prev,
+              status: 'running',
+              lastCheckedDateKey: dateKey,
+              ...(createdMainSession ? { lastSessionId: primarySessionId } : {}),
+              lastProcessedCount: sessionsProcessedCount,
+              lastSummary: params.runningSummary,
+              processedSessionIds: [...processedIdsSoFar],
+            })
+          }
           reply = await runControlledTurn(handle.agent, params.prompt)
         } finally {
+          this.activeHandles.delete(handle)
           await handle.dispose().catch(() => {})
         }
+        abortIfShuttingDown()
         await this.host.workspaces.archiveSession(sid).catch(() => {})
+        abortIfShuttingDown()
         if (params.isPrimary) {
           this.host.store.markSessionArchived?.(sid)
         }
@@ -1039,6 +1082,7 @@ export class DreamingService {
                 ? Math.max(defaultLookbackMs, Math.min(prev.lastDreamAtMs, refreshedNowMs - 24 * 60 * 60_000))
                 : defaultLookbackMs
             const repoDiffs = await collectReposRemoteDiffs(auditRepos, sinceMs)
+            abortIfShuttingDown()
             auditPath = this.writeMemoryAudit(bot, allActive, refreshedNowMs, {
               repoDiffs,
               memorySoftLimit,
@@ -1113,6 +1157,7 @@ export class DreamingService {
           activeDirs,
           preparedItems: prepared.selected,
         })
+        abortIfShuttingDown()
         const nextMorningIso = computeNextWorkdayMorning(
           now,
           bot.experimental.proactive.quietHoursEnd,
@@ -1155,6 +1200,7 @@ export class DreamingService {
       }
 
       const finalWorktrees = await inspectAllActiveWorktrees(activeDirs)
+      abortIfShuttingDown()
       const worktreesCreated = finalWorktrees.filter(
         (w) => !initialWorktreePaths.has(w.worktreePath),
       ).length
@@ -1311,6 +1357,11 @@ export class DreamingService {
       })
       return updated
     } catch (err) {
+      // Leave in-flight state as `running` during host reload/shutdown so startup
+      // `recoverInterruptedDreamSessions()` reconciles it without writing to a closed DB.
+      if (this.isShutdownInterruption(err)) {
+        return buildShutdownState()
+      }
       const msg = err instanceof Error ? err.message : String(err)
       const finishedMs = Date.now()
       const memoryStats = mutationTracker?.snapshot()
@@ -1333,6 +1384,9 @@ export class DreamingService {
       this.host.ctx.logger.error(`[workmate] dreaming failed for "${bot.name}": ${msg}`)
       if (createdMainSession) {
         await this.host.workspaces.archiveSession(primarySessionId).catch(() => {})
+        if (this.isShutdownInterruption()) {
+          return buildShutdownState()
+        }
         this.host.store.markSessionArchived?.(primarySessionId)
         this.host.store.upsertDreamSession?.({
           sessionId: primarySessionId,

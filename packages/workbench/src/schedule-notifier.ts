@@ -399,10 +399,25 @@ export class ScheduleNotifier {
   private readonly instrumentedAgents = new WeakSet<object>()
   private readonly instrumentRestorers: Array<() => void> = []
   private readonly disposers: Array<() => void> = []
+  private disposed = false
 
   constructor(private readonly host: ScheduleDeliveryHost) {}
 
+  private isStopped(): boolean {
+    return this.disposed || this.host.store.isOpen === false
+  }
+
+  private runBackground(label: string, task: () => Promise<void>): void {
+    void task().catch((err) => {
+      if (this.isStopped()) return
+      this.host.ctx.logger.warn(
+        `[workmate] ${label} warning: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
+  }
+
   start(): void {
+    this.disposed = false
     const offEvent = this.host.ctx.on(
       'session/event',
       (session: Session, event: SessionEvent) => {
@@ -413,8 +428,8 @@ export class ScheduleNotifier {
     const offChanged = this.host.ctx.on(
       'schedule/changed' as never,
       (() => {
-        void this.refreshScheduleContextCache()
-        void this.pruneDeletedBindings()
+        this.runBackground('schedule context cache refresh', () => this.refreshScheduleContextCache())
+        this.runBackground('schedule binding prune', () => this.pruneDeletedBindings())
       }) as never,
       { global: true },
     )
@@ -422,7 +437,7 @@ export class ScheduleNotifier {
       'schedule/resolve-agent' as never,
       (async (sessionId: string, next: () => Promise<Agent>) => {
         const agent = await next()
-        if (agent) {
+        if (agent && !this.isStopped()) {
           await this.prepareAgentForScheduleDelivery(sessionId, agent)
         }
         return agent
@@ -431,10 +446,12 @@ export class ScheduleNotifier {
     )
     this.disposers.push(offEvent, offChanged, offResolve)
 
-    void this.refreshScheduleContextCache()
+    this.runBackground('schedule context cache refresh', () => this.refreshScheduleContextCache())
   }
 
   stop(): void {
+    this.disposed = true
+    this.refreshContextEpoch += 1
     while (this.disposers.length > 0) {
       this.disposers.pop()?.()
     }
@@ -839,6 +856,7 @@ export class ScheduleNotifier {
   }
 
   async refreshScheduleContextCache(): Promise<void> {
+    if (this.isStopped()) return
     const service = this.service()
     if (!service) return
     const epoch = ++this.refreshContextEpoch
@@ -848,14 +866,15 @@ export class ScheduleNotifier {
     } catch {
       return
     }
-    if (this.refreshContextEpoch !== epoch) return
+    if (this.refreshContextEpoch !== epoch || this.isStopped()) return
 
     const nextCatalog = new Map<string, ScheduleEntryLike>()
     const nextInferred = new Map<string, LarkScheduleOriginHint>()
     for (const entry of entries) {
+      if (this.refreshContextEpoch !== epoch || this.isStopped()) return
       nextCatalog.set(entry.id, entry)
       const inferred = await this.resolveInferredOrigin(entry)
-      if (this.refreshContextEpoch !== epoch) return
+      if (this.refreshContextEpoch !== epoch || this.isStopped()) return
       if (inferred) nextInferred.set(entry.id, inferred)
     }
 
@@ -1094,7 +1113,7 @@ export class ScheduleNotifier {
         ...(input.createdByName?.trim() ? { createdByName: input.createdByName.trim() } : {}),
         ...(input.runAsUnionId?.trim() ? { runAsUnionId: input.runAsUnionId.trim() } : {}),
       })
-      void this.refreshScheduleContextCache()
+      this.runBackground('schedule context cache refresh', () => this.refreshScheduleContextCache())
     }
     return { entry, ...(binding ? { binding } : {}) }
   }
@@ -1212,7 +1231,7 @@ export class ScheduleNotifier {
       throw new Error('意外的删除响应')
     }
     this.catalogById.set(res.id, res)
-    void this.refreshScheduleContextCache()
+    this.runBackground('schedule context cache refresh', () => this.refreshScheduleContextCache())
     const binding = this.host.store.getScheduleBinding(res.id)
     return {
       ok: true,
@@ -1261,7 +1280,7 @@ export class ScheduleNotifier {
     }
     const res = await service.deleteInactive()
     await this.pruneDeletedBindings().catch(() => {})
-    void this.refreshScheduleContextCache()
+    this.runBackground('schedule context cache refresh', () => this.refreshScheduleContextCache())
     return { ok: true, deleted: res.deleted }
   }
 
@@ -1392,7 +1411,9 @@ export class ScheduleNotifier {
         reasonKind === 'error'
           ? event.data.reason.error.message || '自动化任务执行失败'
           : undefined
-      void this.finalizeScheduledTurn(session, active, errorMessage)
+      this.runBackground('schedule turn finalization', () =>
+        this.finalizeScheduledTurn(session, active, errorMessage),
+      )
     }
   }
 
@@ -1402,8 +1423,9 @@ export class ScheduleNotifier {
     stepText: string,
     kind: 'intermediate' | 'standalone',
   ): Promise<void> {
+    if (this.isStopped()) return
     const entry = await this.findMatchingSchedule(turn.messageId, session.id)
-    if (!entry) return
+    if (!entry || this.isStopped()) return
     const explicit = this.host.store.getScheduleBinding(entry.id)
     if (explicit && !explicit.enabled) return
     if (!explicit?.sendIntermediateMessages) {
@@ -1476,12 +1498,15 @@ export class ScheduleNotifier {
     turn: ActiveScheduleTurn,
     errorMessage?: string,
   ): Promise<void> {
+    if (this.isStopped()) return
     await turn.replyTracker.flush()
+    if (this.isStopped()) return
 
     const entry = await this.findMatchingSchedule(turn.messageId, turn.sessionId)
-    if (!entry) return
+    if (!entry || this.isStopped()) return
 
     const inferredOrigin = await this.resolveInferredOrigin(entry)
+    if (this.isStopped()) return
     const explicit = this.host.store.getScheduleBinding(entry.id)
     if (explicit && !explicit.enabled) return
 
@@ -1499,6 +1524,7 @@ export class ScheduleNotifier {
 
     const primaryTarget = targets[0]!
     await this.attachScheduledSessionWorkspace(session, primaryTarget, inferredOrigin)
+    if (this.isStopped()) return
     this.maybeTitleScheduleSession(session, entry.title)
 
     const rawTerminal = turn.replyTracker.result()
@@ -1893,11 +1919,14 @@ export class ScheduleNotifier {
   }
 
   private async pruneDeletedBindings(): Promise<void> {
+    if (this.isStopped()) return
     const service = this.service()
     if (!service) return
     for (const binding of this.host.store.listScheduleBindings()) {
+      if (this.isStopped()) return
       try {
         const res = await service.view({ id: binding.scheduleId })
+        if (this.isStopped()) return
         if ('code' in res && res.code === 'schedule_not_found') {
           this.host.store.deleteScheduleBinding(binding.scheduleId)
         }

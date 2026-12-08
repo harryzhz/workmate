@@ -2229,4 +2229,64 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
     expect(notifier.getActiveSessionContext('session-bound-504')).toBeUndefined()
     store.close()
   })
+
+  it('aborts in-flight schedule cache refresh and turn finalization cleanly after stop and store.close()', async () => {
+    const dataDir = makeTempDir('sched-stop-')
+    const store = new LarkBridgeStore(dataDir)
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    let resolveCatalog!: (entries: unknown[]) => void
+    const catalogPromise = new Promise<unknown[]>((r) => {
+      resolveCatalog = r
+    })
+    const listeners = new Map<string, (...args: unknown[]) => void>()
+    const fakeCtx = {
+      logger,
+      on: (event: string, fn: (...args: unknown[]) => void) => {
+        listeners.set(event, fn)
+        return () => listeners.delete(event)
+      },
+      get: (name: string) =>
+        name === 'schedule'
+          ? {
+              catalog: () => catalogPromise,
+              view: async () => ({ code: 'schedule_not_found' }),
+            }
+          : undefined,
+      sessions: { get: () => undefined },
+    } as unknown as Context
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: { attachSession: vi.fn(async () => {}) } as unknown as WorkspaceGrouping,
+      sendScheduleMessage: vi.fn(async () => undefined),
+    })
+
+    const rejections: unknown[] = []
+    const onUnhandled = (err: unknown) => rejections.push(err)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      notifier.start()
+      const refreshPromise = notifier.refreshScheduleContextCache()
+      notifier.stop()
+      store.close()
+
+      resolveCatalog([
+        {
+          id: 'sched-race-1',
+          title: 'Race Schedule',
+          kind: 'cron',
+          target: { kind: 'session', sessionId: 'sess-sched-1' },
+          involvedSessionIds: ['sess-sched-1'],
+        },
+      ])
+      await expect(refreshPromise).resolves.toBeUndefined()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(rejections).toEqual([])
+      expect(logger.warn).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      if (store.isOpen) store.close()
+    }
+  })
 })

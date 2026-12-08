@@ -127,6 +127,10 @@ export class LarkBridgeStore {
 
   // ── Lifecycle, Backup & Introspection ────────────────────────────────────
 
+  get isOpen(): boolean {
+    return this.db.isOpen
+  }
+
   close(): void {
     this.configRepo.dispose()
     this.db.close({ checkpoint: true })
