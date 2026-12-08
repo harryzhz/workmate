@@ -423,9 +423,15 @@ export class PluginToolDriver {
     return resolveTrustedPluginExecutable(this.options.pluginsRoot, tool.plugin, this.platform)
   }
 
+  private buildExecutableCacheScope(
+    trusted: TrustedPluginExecutable,
+    pluginArgs?: readonly string[],
+  ): string {
+    return `${trusted.realPath}\0${trusted.mtimeMs}\0${(pluginArgs ?? []).join('\u0001')}`
+  }
+
   private getCachedManifestSync(trusted: TrustedPluginExecutable, pluginArgs?: readonly string[]): IdentityPluginManifest | undefined {
-    const key = `${trusted.realPath}\0${trusted.mtimeMs}\0${(pluginArgs ?? []).join('\u0001')}`
-    return this.manifestCache.get(key)
+    return this.manifestCache.get(this.buildExecutableCacheScope(trusted, pluginArgs))
   }
 
   getCachedManifestForTool(tool: IdentityToolConfig): IdentityPluginManifest | undefined {
@@ -441,7 +447,7 @@ export class PluginToolDriver {
 
   async getManifest(tool: IdentityToolConfig, signal?: AbortSignal): Promise<IdentityPluginManifest> {
     const trusted = this.validateToolExecutable(tool)
-    const cacheKey = `${trusted.realPath}\0${trusted.mtimeMs}\0${(tool.pluginArgs ?? []).join('\u0001')}`
+    const cacheKey = this.buildExecutableCacheScope(trusted, tool.pluginArgs)
     const cached = this.manifestCache.get(cacheKey)
     if (cached) {
       setLruEntry(this.manifestCache, cacheKey, cached, MAX_MANIFEST_CACHE_ENTRIES)
@@ -510,9 +516,13 @@ export class PluginToolDriver {
   }): Promise<ResolvedAdapterEnv> {
     const { tool, member, paths, toolArgs, depEnvs, signal } = input
     const trusted = this.validateToolExecutable(tool)
-    const manifest = input.manifest ?? this.getCachedManifestSync(trusted, tool.pluginArgs)
-    const flagKey = extractFlagCacheKey(toolArgs, manifest?.cacheKeyFlags)
-    const cacheKey = `${member.unionId}\0${tool.name}\0${flagKey}`
+    const execScope = this.buildExecutableCacheScope(trusted, tool.pluginArgs)
+    const manifest =
+      input.manifest ??
+      this.getCachedManifestSync(trusted, tool.pluginArgs) ??
+      (await this.getManifest(tool, signal))
+    const flagKey = extractFlagCacheKey(toolArgs, manifest.cacheKeyFlags)
+    const cacheKey = `${member.unionId}\0${tool.name}\0${execScope}\0${flagKey}`
 
     if (!input.bypassCache) {
       const hit = this.resolveCache.get(cacheKey)
