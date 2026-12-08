@@ -33,6 +33,20 @@ export class TurnAbortedError extends Error {
   }
 }
 
+export function isShutdownInterruption(params: {
+  readonly disposed: boolean
+  readonly shutdownSignal?: AbortSignal
+  readonly store?: { readonly isOpen?: boolean }
+  readonly err?: unknown
+}): boolean {
+  return (
+    params.disposed ||
+    Boolean(params.shutdownSignal?.aborted) ||
+    params.store?.isOpen === false ||
+    (params.err instanceof TurnAbortedError && params.err.kind === 'disposed')
+  )
+}
+
 function createTurnAbortedError(reason: TurnEndReason): TurnAbortedError | undefined {
   if (reason.kind === 'aborted') {
     const cause = reason.reason

@@ -28,6 +28,7 @@ import {
   MANAGED_PLUGINS,
   RUNNING_BRIDGE_VERSION,
   UPDATE_STATUS_FILENAME,
+  atomicWriteJson,
   classifySourceSpec,
   compareSemver,
   getGlobalUpdateState,
@@ -125,12 +126,41 @@ export class PluginUpdateService {
       ...(this.runningBridgeVersion ? { runningBridgeVersion: this.runningBridgeVersion } : {}),
     })
 
-    // Restore last completed operation after a process restart or hot reload.
+    // Restore last operation after a process restart or hot reload. If no active
+    // in-process pipeline owns a persisted non-terminal status, the previous host
+    // process exited mid-update — reconcile it to `failed` so UI/CLI never stay stuck.
     const state = getGlobalUpdateState()
     if (!state.active && !state.last) {
       const persisted = readPersistedOperation(this.statusFile)
       if (persisted) {
-        state.last = persisted
+        const terminal =
+          persisted.status === 'succeeded' ||
+          persisted.status === 'failed' ||
+          persisted.status === 'rolled_back'
+        if (terminal) {
+          state.last = persisted
+        } else {
+          const now = Date.now()
+          const error = '在线更新因服务重启或异常退出而中断'
+          const reconciled: PluginUpdateOperation = {
+            ...persisted,
+            status: 'failed',
+            failureCode: 'unknown',
+            error,
+            message: `更新中断：${error}`,
+            updatedAtMs: now,
+            finishedAtMs: now,
+            hotReloaded: false,
+            restartRequired: false,
+            items: persisted.items.map((item) =>
+              item.status === 'running' || item.status === 'pending'
+                ? { ...item, status: 'failed', error }
+                : item,
+            ),
+          }
+          state.last = reconciled
+          atomicWriteJson(this.statusFile, reconciled)
+        }
       }
     }
   }

@@ -753,7 +753,12 @@ export class LarkBridgeManager {
     clearBridgeHotReloadSwap(this.config.dataDir)
     void sweepUnclaimedDetachedHandles(this.config.dataDir).catch(() => {})
 
-    void this.schedules.refreshScheduleContextCache()
+    void this.schedules.refreshScheduleContextCache().catch((err) => {
+      if (this.disposed || this.store.isOpen === false) return
+      this.ctx.logger.warn(
+        `[workmate] schedule context cache refresh warning: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
     void this.backfillExternalSessionLinks().catch((err) => {
       this.ctx.logger.warn(
         `[workmate] external session link backfill warning: ${err instanceof Error ? err.message : String(err)}`,
@@ -772,12 +777,20 @@ export class LarkBridgeManager {
           void this.sweepIdleBindings()
             .then(() =>
               this.workspaces.reconcileBindings().catch((err) => {
+                if (this.disposed || this.store.isOpen === false) return
                 this.ctx.logger.warn(
                   `[workmate] periodic workspace reconciliation warning: ${err instanceof Error ? err.message : String(err)}`,
                 )
               }),
             )
+            .catch((err) => {
+              if (this.disposed || this.store.isOpen === false) return
+              this.ctx.logger.warn(
+                `[workmate] idle binding sweep warning: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            })
             .finally(() => {
+              if (this.disposed || this.store.isOpen === false) return
               try {
                 this.store.pruneOldPeerCollabEvents?.(
                   Date.now() - DEFAULT_PEER_COLLAB_RETENTION_MS,
@@ -803,9 +816,11 @@ export class LarkBridgeManager {
     const totalInFlight =
       activeTurnsCount + activeTriageCount + activeRemindersCount + activeDreamingCount
     const persistedPendingTurns =
-      typeof this.store.countPendingTurns === 'function'
-        ? this.store.countPendingTurns()
-        : this.store.listPendingTurns().length
+      this.store.isOpen === false
+        ? 0
+        : typeof this.store.countPendingTurns === 'function'
+          ? this.store.countPendingTurns()
+          : this.store.listPendingTurns().length
     return {
       phase: this.phase,
       draining: this.phase === 'draining',
@@ -914,12 +929,12 @@ export class LarkBridgeManager {
     // so in-flight reminders interrupted by the abort stay `running` for startup recovery
     // instead of racing into `archived/error` before `reminders.stop()` runs.
     this.reminders.prepareShutdown()
+    this.dreaming.prepareShutdown()
     this.collabTeams.dispose()
     this.localPeerBus.dispose()
     this.backoffCoordinator.dispose()
     this.approvals.dispose()
     this.questions.dispose()
-    this.dreaming.stop()
     this.runtimeLimiter.dispose()
     this.shutdownController.abort()
     this.sessionHandoff.dispose()
@@ -941,6 +956,7 @@ export class LarkBridgeManager {
         this.connections.stopAll(),
         this.sessions.disposeAll({ preserveActiveForHotReload: preserveLiveAgents }),
         this.reminders.stop(),
+        this.dreaming.stop(),
       ]),
       SHUTDOWN_DISPOSE_BUDGET_MS,
     )
@@ -955,6 +971,7 @@ export class LarkBridgeManager {
 
   private notifyDrainWaitersIfQuiescent(force = false): void {
     if (this.drainWaiters.size === 0) return
+    if (!force && (this.disposed || this.store.isOpen === false)) return
     if (force || this.getLifecycleStatus().drained) {
       for (const wake of [...this.drainWaiters]) {
         wake()

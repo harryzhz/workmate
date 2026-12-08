@@ -50,7 +50,7 @@ import {
   type RuntimeConcurrencyLimiter,
 } from './runtime-concurrency.js'
 import type { LarkBridgeStore } from './store.js'
-import { TurnAbortedError } from './turn-runner.js'
+import { TurnAbortedError, isShutdownInterruption as checkShutdownInterruption } from './turn-runner.js'
 import { isOriginPluginRecordType, LARK_ORIGIN_RECORD_TYPE, type LarkOriginRecord } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
@@ -365,10 +365,19 @@ export class ProactiveReminderService {
     this.rearmNextDueTimer()
     if (sweepMs > 0) {
       this.sweepTimer = setInterval(() => {
-        void this.tick()
+        this.runTickSafely()
       }, sweepMs)
       this.sweepTimer.unref?.()
     }
+  }
+
+  private runTickSafely(nowMs?: number): void {
+    void this.tick(nowMs).catch((err) => {
+      if (this.isShutdownInterruption(err)) return
+      this.host.ctx.logger.error(
+        `[workmate] reminder tick failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
   }
 
   /**
@@ -874,11 +883,13 @@ export class ProactiveReminderService {
       const fresh = this.host.store.getReminder(item.id)
       if (!fresh || fresh.status !== 'scheduled') return
       const { completion } = await this.startReminderExecution(fresh, triggerNowMs)
-      void completion.finally(() => {
-        if (!this.disposed) {
-          void this.tick(Math.max(Date.now(), triggerNowMs))
-        }
-      })
+      void completion
+        .finally(() => {
+          if (!this.disposed) {
+            this.runTickSafely(Math.max(Date.now(), triggerNowMs))
+          }
+        })
+        .catch(() => {})
     }
 
     // Launch the first due reminder immediately and stagger simultaneous siblings so a
@@ -893,7 +904,12 @@ export class ProactiveReminderService {
       const timer = setTimeout(() => {
         this.staggerTimers.delete(timer)
         this.staggerPendingIds.delete(item.id)
-        void launchItem(item, Math.max(Date.now(), nowMs))
+        void launchItem(item, Math.max(Date.now(), nowMs)).catch((err) => {
+          if (this.isShutdownInterruption(err)) return
+          this.host.ctx.logger.error(
+            `[workmate] staggered reminder launch failed: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        })
       }, idx * staggerMs)
       timer.unref?.()
       this.staggerTimers.add(timer)
@@ -1031,6 +1047,9 @@ export class ProactiveReminderService {
         ...(runtime.reasoningEffort ? { explicitReasoningEffort: runtime.reasoningEffort } : {}),
         requireNativeModel: true,
       })
+      if (this.isShutdownInterruption()) {
+        throw new TurnAbortedError('disposed', '提醒执行因服务重载或停机已中断')
+      }
       const handle = await this.host.ctx.agents.create({
         sessionId,
         meta: { cwd: workingDir, agentPreset: runtime.agentPreset },
@@ -1071,6 +1090,9 @@ export class ProactiveReminderService {
         // Ignore title errors.
       }
       await this.host.workspaces.attachSession(workingDir, workspaceName, sessionId)
+      if (this.isShutdownInterruption()) {
+        throw new TurnAbortedError('disposed', '提醒执行因服务重载或停机已中断')
+      }
 
       const runningItem = this.host.store.upsertReminder({
         ...item,
@@ -1122,9 +1144,10 @@ export class ProactiveReminderService {
       // During graceful service shutdown or Cordis LIFO hot-reload disposal, leave the reminder
       // in `running` so the restarted instance recovers and retries it automatically.
       if (this.isShutdownInterruption(err)) {
+        const snapshot = this.readReminderForShutdown(item)
         return {
-          runningItem: this.host.store.getReminder(item.id) ?? item,
-          completion: Promise.resolve(this.host.store.getReminder(item.id) ?? item),
+          runningItem: snapshot,
+          completion: Promise.resolve(snapshot),
         }
       }
       const msg = err instanceof Error ? err.message : String(err)
@@ -1174,11 +1197,14 @@ export class ProactiveReminderService {
           isAborted: () => this.disposed,
         })
         if (!runtimeLease) {
-          return this.host.store.getReminder(item.id) ?? item
+          return this.readReminderForShutdown(item)
         }
       }
       const execStartedMs = Date.now()
       const replyText = await this.host.runTurn(handle.agent, [{ type: 'text', text: prompt }])
+      if (this.isShutdownInterruption()) {
+        return this.readReminderForShutdown(item)
+      }
       const finishedMs = Date.now()
       const durationMs = finishedMs - startedMs
       const execMs = Math.max(0, finishedMs - execStartedMs)
@@ -1226,6 +1252,9 @@ export class ProactiveReminderService {
         markdown: output,
         isError: false,
       })
+      if (this.isShutdownInterruption()) {
+        return this.readReminderForShutdown(item)
+      }
 
       const archived = this.host.store.upsertReminder({
         ...item,
@@ -1262,7 +1291,7 @@ export class ProactiveReminderService {
       // calls `prepareShutdown()`), leave the reminder in `running` so the restarted instance
       // recovers and retries it automatically via `recoverStaleRunningReminders()`.
       if (this.isShutdownInterruption(err)) {
-        return this.host.store.getReminder(item.id) ?? item
+        return this.readReminderForShutdown(item)
       }
       const msg = err instanceof Error ? err.message : String(err)
       const finishedMs = Date.now()
@@ -1291,12 +1320,23 @@ export class ProactiveReminderService {
     }
   }
 
-  private isShutdownInterruption(err: unknown): boolean {
-    return (
-      this.disposed ||
-      Boolean(this.host.shutdownSignal?.aborted) ||
-      (err instanceof TurnAbortedError && err.kind === 'disposed')
-    )
+  private isShutdownInterruption(err?: unknown): boolean {
+    return checkShutdownInterruption({
+      disposed: this.disposed,
+      shutdownSignal: this.host.shutdownSignal,
+      store: this.host.store,
+      err,
+    })
+  }
+
+  private readReminderForShutdown(fallback: LarkReminderItem): LarkReminderItem {
+    if (this.host.store.isOpen === false) return fallback
+    try {
+      return this.host.store.getReminder(fallback.id) ?? fallback
+    } catch {
+      // Store may close concurrently during host plugin disposal.
+      return fallback
+    }
   }
 
   private validateReminderChainAndDedup(input: {
@@ -1710,7 +1750,7 @@ export class ProactiveReminderService {
     if (!Number.isFinite(earliestMs)) return
     const delay = Math.min(Math.max(50, earliestMs - nowMs), 60 * 60_000)
     this.nextDueTimer = setTimeout(() => {
-      void this.tick()
+      this.runTickSafely()
     }, delay)
     this.nextDueTimer.unref?.()
   }

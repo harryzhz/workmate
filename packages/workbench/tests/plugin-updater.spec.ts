@@ -33,6 +33,7 @@ import {
   type HostPluginManagerLike,
   type PluginUpdateLifecycleHost,
 } from '../src/index.js'
+import { getGlobalUpdateState } from '../src/updater/types.js'
 
 const tempDirs: string[] = []
 
@@ -1427,5 +1428,65 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
 
     await service.getOverview({ force: true })
     expect(listBundles).toHaveBeenCalledTimes(2)
+  })
+
+  it('reconciles stale non-terminal persisted update status to failed on cold restart without disturbing active HMR swap', () => {
+    const dataDir = makeTempDir('dsh-stale-upd-')
+    const statusFile = join(dataDir, 'plugin-update-status.json')
+    const staleOp = {
+      operationId: 'upd_crashed_mid_swap',
+      status: 'removing',
+      message: '正在准备切换 WorkMate v0.1.88 → v0.1.90…',
+      startedAtMs: Date.now() - 60_000,
+      updatedAtMs: Date.now() - 55_000,
+      targetSelector: 'workmate',
+      currentTarget: 'workmate',
+      items: [
+        {
+          id: 'workmate',
+          displayName: 'WorkMate',
+          packageName: '@harryzhz/workmate',
+          fromVersion: '0.1.88',
+          toVersion: '0.1.90',
+          status: 'running',
+          hotReloaded: false,
+          restartRequired: false,
+        },
+      ],
+      hotReloaded: false,
+      restartRequired: false,
+      seamlessBridgeSwap: true,
+    }
+    writeFileSync(statusFile, JSON.stringify(staleOp, null, 2), 'utf8')
+
+    // Case 1: Cold restart (`globalThis` has no active pipeline) -> reconcile to `failed` and persist
+    resetGlobalPluginUpdateStateForTest()
+    const coldService = new PluginUpdateService({
+      ctx: makeFakeContext({}),
+      dataDir,
+      lifecycle: makeFakeLifecycle(),
+      runningBridgeVersion: '0.1.88',
+    })
+    const reconciled = coldService.getOperation('upd_crashed_mid_swap')
+    expect(reconciled?.status).toBe('failed')
+    expect(reconciled?.failureCode).toBe('unknown')
+    expect(reconciled?.finishedAtMs).toBeTypeOf('number')
+    expect(reconciled?.items[0]?.status).toBe('failed')
+    const persisted = JSON.parse(readFileSync(statusFile, 'utf8'))
+    expect(persisted.status).toBe('failed')
+
+    // Case 2: Same-process HMR reload (`state.active` is owned by the live pipeline) -> preserve status
+    writeFileSync(statusFile, JSON.stringify(staleOp, null, 2), 'utf8')
+    const globalState = getGlobalUpdateState()
+    globalState.active = staleOp as never
+    globalState.last = staleOp as never
+    const hotService = new PluginUpdateService({
+      ctx: makeFakeContext({}),
+      dataDir,
+      lifecycle: makeFakeLifecycle(),
+      runningBridgeVersion: '0.1.90',
+    })
+    expect(hotService.getOperation('upd_crashed_mid_swap')?.status).toBe('removing')
+    expect(JSON.parse(readFileSync(statusFile, 'utf8')).status).toBe('removing')
   })
 })

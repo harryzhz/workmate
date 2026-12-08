@@ -2181,4 +2181,97 @@ describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {
 
     await reminders.stop()
   })
+
+  it('returns fallback reminder without throwing when interrupted after SQLite store is closed', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const shutdownController = new AbortController()
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    store.upsertBot({
+      id: 'rem-close-bot',
+      name: 'RemCloseBot',
+      enabled: true,
+      larkAppId: 'cli_rem_close',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: workDir,
+      experimental: {
+        proactive: { remindersEnabled: true, reminderCreationMode: 'silent' },
+      },
+    })
+
+    let rejectTurn!: (err: Error) => void
+    let markStarted!: () => void
+    const started = new Promise<void>((r) => {
+      markStarted = r
+    })
+    const reminders = new ProactiveReminderService({
+      ctx: {
+        logger,
+        get: () => undefined,
+        agents: {
+          create: vi.fn(async ({ sessionId }: { sessionId: string }) => ({
+            agent: { session: { id: sessionId } },
+            dispose: vi.fn(async () => {}),
+          })),
+        },
+      } as unknown as Context,
+      store,
+      shutdownSignal: shutdownController.signal,
+      runtimes: {
+        resolveAgentLaunch: vi.fn().mockResolvedValue({
+          provider: 'mock',
+          model: 'mock-model',
+          mountPreset: vi.fn().mockResolvedValue(undefined),
+        }),
+      } as unknown as RuntimeCatalog,
+      workspaces: {
+        attachSession: vi.fn().mockResolvedValue(undefined),
+        archiveSession: vi.fn().mockResolvedValue(undefined),
+      } as unknown as WorkspaceGrouping,
+      runTurn: vi.fn(
+        () =>
+          new Promise<string>((_resolve, reject) => {
+            rejectTurn = reject
+            markStarted()
+          }),
+      ),
+      sendOriginCard: vi.fn().mockResolvedValue({}),
+      patchOriginCard: vi.fn().mockResolvedValue(undefined),
+      deliverReminderOutput: vi.fn().mockResolvedValue({ messageId: 'om_rem_out' }),
+    })
+
+    const created = await reminders.create({
+      botId: 'rem-close-bot',
+      chatId: 'oc_rem_close',
+      mentions: [{ openId: 'ou_owner', name: 'Alex' }],
+      title: '关闭竞态测试',
+      prompt: '检查状态',
+      afterSeconds: 1,
+    })
+
+    const rejections: unknown[] = []
+    const onUnhandled = (err: unknown) => rejections.push(err)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const runPromise = reminders.runNow(created.id)
+      await started
+      reminders.prepareShutdown()
+      shutdownController.abort()
+      await reminders.stop()
+      store.close()
+
+      rejectTurn(new TurnAbortedError('disposed', '本轮执行因服务重载或停机已中断'))
+      const result = await runPromise
+      await new Promise((r) => setTimeout(r, 20))
+
+      expect(result.id).toBe(created.id)
+      expect(result.status).toBe('running')
+      expect(rejections).toEqual([])
+      expect(logger.error).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      if (store.isOpen) store.close()
+    }
+  })
 })

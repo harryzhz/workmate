@@ -250,6 +250,7 @@ export class SessionCoordinator {
       const unbound = await this.unbindRoute(binding.routeKey, { archive: true })
       if (!unbound) continue
       archivedCount += 1
+      if (this.host.store.isOpen === false) return archivedCount
       this.host.store.recordEvent({
         botId: binding.botId,
         chatId: binding.chatId,
@@ -269,6 +270,7 @@ export class SessionCoordinator {
       const didArchive = await this.archiveManagedSession(ms.sessionId)
       if (didArchive) {
         archivedCount += 1
+        if (this.host.store.isOpen === false) return archivedCount
         this.host.store.recordEvent({
           botId: ms.botId,
           chatId: ms.chatId,
