@@ -1,13 +1,17 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   BridgeDatabase,
   MemberIdentityService,
+  PluginToolDriver,
+  ToolAdapterEngine,
+  ensureMemberSandboxDirs,
   extractFlagCacheKey,
   listDiscoveredIdentityPlugins,
   resolveTrustedPluginExecutable,
+  defaultSandboxCommandRunner,
 } from '../src/index.js'
 import { handleIdentitySlashAuth } from '../src/identity/slash-auth.js'
 import {
@@ -606,6 +610,111 @@ if (action === 'manifest') {
       expect(notified).toContain('auto-down')
       expect(service.repo.getGrant('on_auto', 'auto-up')?.status).toBe('authorized')
       expect(service.repo.getGrant('on_auto', 'auto-down')?.status).toBe('authorized')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('invalidates cached plugin resolve output when executable mtime changes and respects cold-manifest cacheKeyFlags', async () => {
+    const { dataDir, pluginsDir, endpointFile } = makeTempHome()
+    const pluginScript = (version: string) => `
+const fs = require('node:fs');
+const action = process.argv[2];
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+function getRegion(args) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--env' && args[i + 1]) return args[i + 1];
+    if (args[i].startsWith('--env=')) return args[i].slice(6);
+  }
+  return 'cn';
+}
+if (action === 'manifest') {
+  console.log(JSON.stringify({
+    protocolVersion: 1,
+    requireAuth: false,
+    isolateHome: true,
+    cacheKeyFlags: ['--env'],
+  }));
+} else if (action === 'resolve') {
+  const site = getRegion(input.toolArgs || []);
+  console.log(JSON.stringify({
+    envSet: { PLUGIN_VER_TOKEN: ${JSON.stringify(version)} + '_' + site },
+    cacheTtlSec: 3600,
+  }));
+}
+`
+    const pluginPath = writeNodePlugin(pluginsDir, 'hot-plugin', pluginScript('v1'))
+
+    // 1. Direct PluginToolDriver.resolveEnv without pre-warmed manifest still shards by cacheKeyFlags
+    const shimsDir = join(dataDir, 'identity-shims')
+    mkdirSync(shimsDir, { recursive: true, mode: 0o700 })
+    const driver = new PluginToolDriver({
+      pluginsRoot: pluginsDir,
+      shimsDir,
+      adapters: new ToolAdapterEngine(shimsDir),
+      runner: defaultSandboxCommandRunner,
+    })
+    const toolConfig = {
+      name: 'hot-cli',
+      enabled: true,
+      mode: 'plugin' as const,
+      plugin: 'hot-plugin',
+    }
+    const member = {
+      unionId: 'on_cache',
+      slug: 'cache-user',
+      displayName: 'Cache User',
+      status: 'active' as const,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    }
+    const paths = ensureMemberSandboxDirs(dataDir, member.slug)
+    const directCn = await driver.resolveEnv({
+      tool: toolConfig,
+      member,
+      paths,
+      toolArgs: ['--env', 'cn'],
+    })
+    const directSg = await driver.resolveEnv({
+      tool: toolConfig,
+      member,
+      paths,
+      toolArgs: ['--env', 'sg'],
+    })
+    expect(directCn.envSet.PLUGIN_VER_TOKEN).toBe('v1_cn')
+    expect(directCn.envSet.HOME).toBe(paths.homeDir)
+    expect(directSg.envSet.PLUGIN_VER_TOKEN).toBe('v1_sg')
+
+    // 2. Replacing the plugin executable in-place invalidates resolveCache immediately on mtime change
+    const { db, service } = createTestService({
+      dataDir,
+      endpointFile,
+      activeUnionId: 'on_cache',
+    })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({ name: 'hot-cli', mode: 'plugin', plugin: 'hot-plugin' })
+
+      const before = await service.resolveForExecution({
+        toolName: 'hot-cli',
+        args: ['--env', 'cn'],
+        sessionId: 'sess_human',
+      })
+      expect(before.allowed).toBe(true)
+      expect(before.envSet?.PLUGIN_VER_TOKEN).toBe('v1_cn')
+
+      writeNodePlugin(pluginsDir, 'hot-plugin', pluginScript('v2'))
+      const futureSec = Math.floor(Date.now() / 1000) + 10
+      utimesSync(pluginPath, futureSec, futureSec)
+
+      const after = await service.resolveForExecution({
+        toolName: 'hot-cli',
+        args: ['--env', 'cn'],
+        sessionId: 'sess_human',
+      })
+      expect(after.allowed).toBe(true)
+      expect(after.envSet?.PLUGIN_VER_TOKEN).toBe('v2_cn')
     } finally {
       service.dispose()
       db.close()
