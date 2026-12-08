@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
+import { atomicWriteTextFile } from '../atomic-fs.js'
 import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { BridgeLifecycleStatus } from '../types.js'
 
@@ -416,17 +417,7 @@ export function parseSha256Sums(content: string): Map<string, string> {
 }
 
 export function atomicWriteText(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
-  if (process.platform !== 'win32') {
-    try {
-      chmodSync(tmp, 0o600)
-    } catch {
-      // Ignore chmod failure on restricted filesystems.
-    }
-  }
-  renameSync(tmp, filePath)
+  atomicWriteTextFile(filePath, content, { mode: 0o600 })
 }
 
 export function atomicWriteJson(filePath: string, value: unknown): void {

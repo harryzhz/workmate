@@ -494,6 +494,11 @@ export {
   type PersistedTurnInspection,
 } from './turn-recovery.js'
 export {
+  atomicWritePrivateFile,
+  atomicWriteTextFile,
+  type AtomicWriteOptions,
+} from './atomic-fs.js'
+export {
   BackgroundTaskScope,
   type BackgroundTaskScopeOptions,
   type DisposableHandle,

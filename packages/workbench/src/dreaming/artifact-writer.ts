@@ -1,5 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { atomicWritePrivateFile } from '../atomic-fs.js'
 import {
   findNextWorkday,
   formatDreamSkippedBadge,
@@ -25,18 +26,7 @@ const RECENT_LOOP_WINDOW_MS = 48 * 60 * 60_000
 const MAX_RULE_REFLECTION_SUMMARY_CHARS = 280
 
 function atomicWritePrivate(filePath: string, content: string): void {
-  const dir = join(filePath, '..')
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
-  if (process.platform !== 'win32') {
-    try {
-      chmodSync(tmpPath, 0o600)
-    } catch {
-      // Best-effort on non-POSIX filesystems.
-    }
-  }
-  renameSync(tmpPath, filePath)
+  atomicWritePrivateFile(filePath, content)
 }
 
 export function stripMarkdownForSummary(raw: string): string {

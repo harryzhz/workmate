@@ -3,11 +3,10 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  renameSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
+import { atomicWriteTextFile } from '../atomic-fs.js'
 import { validateMemberSlug, type SandboxPaths } from './types.js'
 
 const IDENTITIES_DIRNAME = 'identities'
@@ -133,16 +132,7 @@ export function ensureMemberSandboxDirs(dataDir: string, slug: string): SandboxP
 
 export function writePrivateFileAtomic(filePath: string, content: string, mode = 0o600): void {
   ensurePrivateDir(dirname(filePath))
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmpPath, content, { encoding: 'utf8', mode })
-  if (process.platform !== 'win32') {
-    try {
-      chmodSync(tmpPath, mode)
-    } catch {
-      // Ignore chmod failure on unsupported filesystems.
-    }
-  }
-  renameSync(tmpPath, filePath)
+  atomicWriteTextFile(filePath, content, { mode, dirMode: 0o700 })
 }
 
 /**

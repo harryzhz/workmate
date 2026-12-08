@@ -1,14 +1,12 @@
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { atomicWriteTextFile } from '../atomic-fs.js'
 import { resolveBundledAssetPaths } from '../cli-support.js'
 import { validateToolName, type IdentitySandboxConfig } from './types.js'
 
@@ -141,14 +139,7 @@ function buildBashEnvHookContent(options: {
 
 function writeHookFileIfChanged(filePath: string, content: string): void {
   if (existsSync(filePath) && readFileSync(filePath, 'utf8') === content) return
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o644 })
-  try {
-    chmodSync(tmpPath, 0o644)
-  } catch {
-    // Ignore chmod error on unsupported filesystems.
-  }
-  renameSync(tmpPath, filePath)
+  atomicWriteTextFile(filePath, content, { mode: 0o644, dirMode: 0o755 })
 }
 
 /**
@@ -247,16 +238,7 @@ function isManagedShimFile(filePath: string): boolean {
 }
 
 function atomicWriteShim(filePath: string, content: string, platform: NodeJS.Platform): void {
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o755 })
-  if (platform !== 'win32') {
-    try {
-      chmodSync(tmpPath, 0o755)
-    } catch {
-      // Ignore chmod error on unsupported filesystems.
-    }
-  }
-  renameSync(tmpPath, filePath)
+  atomicWriteTextFile(filePath, content, { mode: 0o755, platform })
 }
 
 export interface SyncIdentityShimsOptions {
