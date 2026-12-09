@@ -344,10 +344,13 @@ export {
 export {
   LARK_BRIDGE_RPC_ENDPOINT,
   LARK_BRIDGE_RPC_PATH,
+  MIN_HTTP_HEADERS_TIMEOUT_MS,
+  MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS,
   createLarkConnectionRpcHandler,
   createLarkHttpHandler,
   createLarkNavigationRequestHandler,
   dispatchLarkApiRequest,
+  ensureHttpServerKeepAlive,
   type ConnectionAdmitter,
   type LarkApiRequest,
   type LarkApiResponse,

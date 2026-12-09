@@ -9,8 +9,10 @@ import {
   fetchBridgeCockpit,
   fetchBridgeGroups,
   fetchBridgePluginUpdates,
+  getBridgeStoreErrorForTests,
   getBridgeStoreSnapshotForTests,
   prefetchScopeDependencies,
+  refreshBridgeScopeForTests,
   resetBridgeStoreForTests,
 } from '../src/state.js'
 
@@ -242,5 +244,83 @@ describe('shared bridge SWR store', () => {
     expect(calledPaths).toContain('/auth/status')
     expect(calledPaths).toContain('/plugins/updates')
     expect(calledPaths).toContain('/plugins/updates?check=1')
+  })
+
+  it('prevents error banner flashing when one sibling request fails transiently while another succeeds', async () => {
+    const rpc: BridgeConnectionRpcLike = {
+      call: vi.fn(async (_channel, _endpoint, payload) => {
+        const req = payload as { path: string }
+        if (req.path === '/bots') {
+          // Business failure avoids GET transport retry so we exercise store-level allSettled directly
+          return { ok: false, error: { code: 'workmate/error', message: 'transient_sibling_err' } }
+        }
+        if (req.path === '/groups') {
+          await new Promise((r) => setTimeout(r, 25))
+          return { ok: true, value: { ok: true, groups: [] } }
+        }
+        return { ok: true, value: { ok: true } }
+      }),
+    }
+
+    configureBridgeTransport(rpc)
+    // Seed initial data so store mirrors steady-state Console polling
+    await fetchBridgeGroups(true)
+    expect(getBridgeStoreErrorForTests()).toBe('')
+
+    // Even when /bots rejects 25ms before /groups resolves, store error must never flash mid-flight
+    const refreshPromise = refreshBridgeScopeForTests('workbench', 'bots', true)
+    await new Promise((r) => setTimeout(r, 8))
+    expect(getBridgeStoreErrorForTests()).toBe('')
+    await refreshPromise
+    expect(getBridgeStoreErrorForTests()).toBe('')
+  })
+
+  it('debounces a single full refresh failure when cached data exists, surfaces persistent outages, and fails fast on cold start', async () => {
+    let failAll = true
+    const rpc: BridgeConnectionRpcLike = {
+      call: vi.fn(async (_channel, _endpoint, payload) => {
+        const req = payload as { path: string }
+        if (failAll) {
+          return { ok: false, error: { code: 'workmate/error', message: 'service_unreachable' } }
+        }
+        if (req.path === '/bots') {
+          return { ok: true, value: { ok: true, bots: [{ id: 'bot-1', name: 'DemoBot' }] } }
+        }
+        if (req.path === '/groups') {
+          return { ok: true, value: { ok: true, groups: [] } }
+        }
+        return { ok: true, value: { ok: true } }
+      }),
+    }
+
+    configureBridgeTransport(rpc)
+
+    // Cold start (no cached data yet): first failure surfaces immediately
+    await refreshBridgeScopeForTests('workbench', 'bots', false)
+    expect(getBridgeStoreErrorForTests()).toBe('service_unreachable')
+
+    // Service recovers: error clears immediately
+    failAll = false
+    await refreshBridgeScopeForTests('workbench', 'bots', true)
+    expect(getBridgeStoreErrorForTests()).toBe('')
+    expect(getBridgeStoreSnapshotForTests().bots).toHaveLength(1)
+
+    // With cached data already displayed, a single full-batch transient failure does NOT flash error
+    failAll = true
+    await refreshBridgeScopeForTests('workbench', 'bots', true)
+    expect(getBridgeStoreErrorForTests()).toBe('')
+
+    // Second consecutive full-batch failure confirms outage and surfaces error
+    await refreshBridgeScopeForTests('workbench', 'bots', true)
+    expect(getBridgeStoreErrorForTests()).toBe('service_unreachable')
+
+    // Recovery resets failure counter so a later single glitch stays silent
+    failAll = false
+    await refreshBridgeScopeForTests('workbench', 'bots', true)
+    expect(getBridgeStoreErrorForTests()).toBe('')
+
+    failAll = true
+    await refreshBridgeScopeForTests('workbench', 'bots', true)
+    expect(getBridgeStoreErrorForTests()).toBe('')
   })
 })

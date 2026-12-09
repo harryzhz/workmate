@@ -12,9 +12,13 @@ import {
   LARK_CONSOLE_LOGIN_PATH,
   LARK_SESSION_OPEN_PATH,
   LarkBridgeManager,
+  MIN_HTTP_HEADERS_TIMEOUT_MS,
+  MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS,
   apply,
   createLarkHttpHandler,
+  createLarkNavigationRequestHandler,
   ensureCliAuthEndpoint,
+  ensureHttpServerKeepAlive,
   type ConnectionAdmitter,
 } from '../src/index.js'
 import { InstanceLock, InstanceLockConflictError } from '../src/instance-lock.js'
@@ -623,6 +627,68 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
       expect(stderr).toContain('cli-endpoint.json')
     } finally {
       await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
+    }
+  })
+
+  it('raises Node.js HTTP keepAliveTimeout above reverse-proxy/poll intervals without lowering higher custom settings', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const host = createSimulatedDsh023Host({
+      origin: 'http://127.0.0.1:52569',
+      launchToken: 'keepalive-test-token',
+    })
+    const manager = new LarkBridgeManager(
+      host.ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 50,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+    const navHandler = createLarkNavigationRequestHandler(host.connection, manager)
+
+    const server = createServer((req, res) => {
+      void navHandler(req, res, async () => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"ok":true}')
+      })
+    })
+    expect(server.keepAliveTimeout).toBeLessThan(MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS)
+
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise))
+    const addr = server.address() as { port: number }
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${addr.port}/api/workmate-rpc`, {
+        method: 'POST',
+        body: '{}',
+      })
+      expect(r1.status).toBe(200)
+      expect(server.keepAliveTimeout).toBe(MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS)
+      expect(server.headersTimeout).toBeGreaterThanOrEqual(MIN_HTTP_HEADERS_TIMEOUT_MS)
+      expect(server.headersTimeout).toBeGreaterThan(server.keepAliveTimeout)
+
+      const r2 = await fetch(`http://127.0.0.1:${addr.port}/api/workmate-rpc`, {
+        method: 'POST',
+        body: '{}',
+      })
+      expect(r2.status).toBe(200)
+      expect(r2.headers.get('keep-alive')).toBe(
+        `timeout=${Math.floor(MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS / 1000)}`,
+      )
+
+      // Custom server with higher keepAliveTimeout must remain untouched
+      const customServer = { keepAliveTimeout: 120_000, headersTimeout: 125_000 }
+      const fakeReq = { socket: { server: customServer } } as unknown as IncomingMessage
+      expect(ensureHttpServerKeepAlive(fakeReq)).toBe(false)
+      expect(customServer.keepAliveTimeout).toBe(120_000)
+      expect(customServer.headersTimeout).toBe(125_000)
+    } finally {
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
+      store.close()
     }
   })
 })
