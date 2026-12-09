@@ -9,8 +9,10 @@ export { computeEffectiveIdleTimeoutMs } from './turn-runner.js'
 export {
   ACP_AUTH_REQUIRED,
   ACP_RESOURCE_NOT_FOUND,
+  AcpAuthError,
   AcpRpcError,
   JSON_RPC_METHOD_NOT_FOUND,
+  isAcpAuthError,
   isAuthRequired,
   isMethodNotFound,
   isResourceNotFound,

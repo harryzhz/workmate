@@ -33,6 +33,29 @@ export function isAuthRequired(error: unknown): boolean {
   )
 }
 
+/**
+ * Raised when ACP `authenticate` fails or times out (for example, a headless
+ * server opening an interactive browser OAuth flow with no user present).
+ */
+export class AcpAuthError extends Error {
+  readonly methodId: string
+  readonly timedOut: boolean
+
+  constructor(
+    message: string,
+    options: { readonly methodId: string; readonly timedOut?: boolean; readonly cause?: unknown },
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined)
+    this.name = 'AcpAuthError'
+    this.methodId = options.methodId
+    this.timedOut = options.timedOut === true
+  }
+}
+
+export function isAcpAuthError(error: unknown): error is AcpAuthError {
+  return error instanceof AcpAuthError
+}
+
 /** ACP "resource not found", e.g. resuming a session the agent never persisted. */
 export const ACP_RESOURCE_NOT_FOUND = -32002
 
