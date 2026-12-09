@@ -247,7 +247,18 @@ export interface ExternalTurnRequest {
 export interface ExternalRuntimeDriver {
   readonly kind: ExternalDriverKind
   readonly externalId: string | undefined
-  ensureConnected(existingExternalId?: string, model?: string, reasoningEffort?: string): Promise<string>
+  /**
+   * True when the driver temporarily borrowed a soft-retiring pooled process and
+   * should be released as soon as the current turn completes instead of staying
+   * pinned for `idleEvictMs`.
+   */
+  readonly releaseOnIdle?: boolean
+  ensureConnected(
+    existingExternalId?: string,
+    model?: string,
+    reasoningEffort?: string,
+    signal?: AbortSignal,
+  ): Promise<string>
   runTurn(
     request: ExternalTurnRequest,
     onEvent: (event: ExternalTurnEvent) => void,

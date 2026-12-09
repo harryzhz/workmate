@@ -289,7 +289,13 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
     existingExternalId?: string,
     model?: string,
     reasoningEffort?: string,
+    signal?: AbortSignal,
   ): Promise<string> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error(`ACP connection for "${this.kind}" was aborted`)
+    }
     if (this.client.isConnected && this.client.sessionId) {
       return this.client.sessionId
     }
@@ -325,6 +331,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
   private sessionHandle?: AcpSessionHandle
   private appDataDir?: string
   private releaseHandle?: () => Promise<void>
+  private borrowedFromRetiring = false
 
   constructor(
     private readonly ctx: Context,
@@ -342,10 +349,15 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     return this.sessionHandle?.sessionId
   }
 
+  get releaseOnIdle(): boolean {
+    return this.borrowedFromRetiring
+  }
+
   async ensureConnected(
     existingExternalId?: string,
     model?: string,
     reasoningEffort?: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     if (this.sessionHandle?.isOpen) {
       return this.sessionHandle.sessionId
@@ -355,6 +367,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       this.sessionHandle = undefined
       this.appDataDir = undefined
       this.releaseHandle = undefined
+      this.borrowedFromRetiring = false
     }
     const opened = await this.pool.openSession(
       this.profile,
@@ -365,8 +378,10 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
         ...(reasoningEffort ? { thoughtLevel: reasoningEffort } : {}),
       },
       (msg) => this.ctx.logger.warn(msg),
+      signal,
     )
     this.sessionHandle = opened.handle
+    this.borrowedFromRetiring = Boolean(opened.borrowedFromRetiring)
     this.appDataDir =
       opened.appDataDir ??
       (this.kind === 'agy' && this.instanceScopeKey
@@ -420,6 +435,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     const release = this.releaseHandle
     this.sessionHandle = undefined
     this.releaseHandle = undefined
+    this.borrowedFromRetiring = false
     if (release) {
       await release()
     }

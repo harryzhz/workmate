@@ -157,7 +157,13 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
     existingExternalId?: string,
     model?: string,
     reasoningEffort?: string,
+    signal?: AbortSignal,
   ): Promise<string> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error(`Codex connection for "${this.kind}" was aborted`)
+    }
     if (this.client.isConnected && this.client.threadId) {
       return this.client.threadId
     }

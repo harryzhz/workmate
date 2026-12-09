@@ -801,4 +801,272 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     await proxySession.release()
     await pool.disposeAll()
   })
+
+  it('isolates predecessor draining per profile key and soft-borrows healthy busy processes past softDrainGraceMs without spawning duplicate clients', async () => {
+    const fakeHome = makeTempDir('agy-per-key-drain-home-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const profileA: ExternalRuntimeProfile = {
+      id: 'proxy-a',
+      runtimeId: 'agy',
+      name: 'Proxy A',
+      source: 'user',
+      authMethodId: 'gemini-api-key',
+      env: { HOME: fakeHome, GEMINI_API_KEY: 'demo-key-a' },
+    }
+    const profileB: ExternalRuntimeProfile = {
+      id: 'proxy-b',
+      runtimeId: 'agy',
+      name: 'Proxy B',
+      source: 'user',
+      authMethodId: 'gemini-api-key',
+      env: { HOME: fakeHome, GEMINI_API_KEY: 'demo-key-b' },
+    }
+
+    const oldClients: FakePoolClient[] = []
+    const newClients: FakePoolClient[] = []
+    const warnings: string[] = []
+
+    const oldPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-per-key-drain/external-agents',
+      idleEvictMs: 15 * 60_000,
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        oldClients.push(c)
+        return c
+      },
+    })
+
+    // Long-running session active on profile-a; default profile was never opened.
+    const longTask = await oldPool.openSession(profileA, { cwd: '/workspace/a' })
+    expect(oldClients).toHaveLength(1)
+
+    const upgradedPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-per-key-drain/external-agents',
+      idleEvictMs: 15 * 60_000,
+      softDrainGraceMs: 25,
+      predecessorPool: oldPool,
+      logger: (msg) => warnings.push(msg),
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        newClients.push(c)
+        return c
+      },
+    })
+
+    // 1. Unrelated profiles (default & profile-b) MUST NOT wait on profile-a at all.
+    const defaultSess = await upgradedPool.openSession(undefined, { cwd: '/workspace/default' })
+    const bSess = await upgradedPool.openSession(profileB, { cwd: '/workspace/b' })
+    expect(defaultSess.borrowedFromRetiring).toBeUndefined()
+    expect(bSess.borrowedFromRetiring).toBeUndefined()
+    expect(newClients).toHaveLength(2)
+    expect(oldClients[0]!.closed).toBe(false)
+
+    // 2. Same profile (profile-a) waits softDrainGraceMs, then temporarily borrows the healthy
+    // retiring client instead of starving or spawning a conflicting second process on its data dir.
+    const borrowedA = await upgradedPool.openSession(profileA, { cwd: '/workspace/a2' })
+    expect(borrowedA.borrowedFromRetiring).toBe(true)
+    expect(newClients).toHaveLength(2)
+    expect(oldClients[0]!.activeSessionCount).toBe(2)
+    expect(warnings.some((m) => m.includes('agy#proxy-a') && m.includes('temporarily reusing healthy retiring process'))).toBe(true)
+
+    // 3. Once borrowed short session and long task both finish, old client closes and next open uses new pool.
+    await borrowedA.release()
+    expect(oldClients[0]!.closed).toBe(false)
+    await longTask.release()
+
+    const deadline = Date.now() + 2_000
+    while (!oldPool.isDisposed && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(oldClients[0]!.closed).toBe(true)
+    expect(oldPool.isDisposed).toBe(true)
+
+    const freshA = await upgradedPool.openSession(profileA, { cwd: '/workspace/a3' })
+    expect(freshA.borrowedFromRetiring).toBeUndefined()
+    expect(newClients).toHaveLength(3)
+
+    await defaultSess.release()
+    await bSess.release()
+    await freshA.release()
+    await upgradedPool.disposeAll()
+  })
+
+  it('waits cleanly inside softDrainGraceMs when a short predecessor task finishes promptly without borrowing', async () => {
+    const fakeHome = makeTempDir('agy-short-grace-home-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const oldClients: FakePoolClient[] = []
+    const newClients: FakePoolClient[] = []
+
+    const oldPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-short-grace/external-agents',
+      idleEvictMs: 15 * 60_000,
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        oldClients.push(c)
+        return c
+      },
+    })
+
+    const shortTask = await oldPool.openSession(undefined, { cwd: '/workspace/a' })
+    const upgradedPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-short-grace/external-agents',
+      idleEvictMs: 0,
+      softDrainGraceMs: 500,
+      predecessorPool: oldPool,
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        newClients.push(c)
+        return c
+      },
+    })
+
+    const nextOpen = upgradedPool.openSession(undefined, { cwd: '/workspace/b' })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(newClients).toHaveLength(0)
+
+    await shortTask.release()
+    const opened = await nextOpen
+    expect(opened.borrowedFromRetiring).toBeUndefined()
+    expect(oldClients[0]!.closed).toBe(true)
+    expect(newClients).toHaveLength(1)
+
+    await opened.release()
+    await upgradedPool.disposeAll()
+  })
+
+  it('supports AbortSignal, emits slow-wait diagnostics, times out hard drains, and never downgrades hard retirement to soft', async () => {
+    const fakeHome = makeTempDir('agy-hard-drain-home-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const warnings: string[] = []
+    const clients: FakePoolClient[] = []
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-hard-drain/external-agents',
+      idleEvictMs: 15 * 60_000,
+      softDrainGraceMs: 15,
+      drainWarnAfterMs: 20,
+      hardDrainTimeoutMs: 90,
+      logger: (msg) => warnings.push(msg),
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        clients.push(c)
+        return c
+      },
+    })
+
+    const active = await pool.openSession(undefined, { cwd: '/workspace/a' })
+    // Explicit profile invalidation is a HARD retirement (e.g. credentials/settings changed).
+    await pool.invalidateProfile(undefined)
+    // A subsequent soft retire must NEVER downgrade the hard retirement back to soft.
+    pool.retireAllEntriesByKey('soft')
+
+    // 1. Caller AbortSignal aborts wait immediately instead of hanging.
+    const abortCtrl = new AbortController()
+    const abortedOpen = pool.openSession(undefined, { cwd: '/workspace/b' }, undefined, abortCtrl.signal)
+    await new Promise((r) => setTimeout(r, 15))
+    abortCtrl.abort(new Error('user-cancelled-wait'))
+    await expect(abortedOpen).rejects.toThrow(/user-cancelled-wait/)
+    expect(clients[0]!.activeSessionCount).toBe(1)
+
+    // 2. Without abort, hard drain emits slow-wait warning and fails fast at hardDrainTimeoutMs
+    // without ever borrowing the invalidated process.
+    await expect(pool.openSession(undefined, { cwd: '/workspace/c' })).rejects.toThrow(
+      /Timed out after 90ms waiting for ACP pool "agy" \(profile invalidation drain\) to drain/,
+    )
+    expect(clients[0]!.activeSessionCount).toBe(1)
+    expect(warnings.some((m) => m.includes('still waiting for profile invalidation drain') && m.includes('activeSessions=1'))).toBe(true)
+
+    await active.release()
+    expect(clients[0]!.closed).toBe(true)
+    await pool.disposeAll()
+  })
+
+  it('soft-borrows busy stale-env entries after softDrainGraceMs and keeps chained hot-reloads isolated', async () => {
+    const fakeHome = makeTempDir('agy-env-and-chain-home-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const profileA: ExternalRuntimeProfile = {
+      id: 'proxy-a',
+      runtimeId: 'agy',
+      name: 'Proxy A',
+      source: 'user',
+      authMethodId: 'gemini-api-key',
+      env: { HOME: fakeHome, GEMINI_API_KEY: 'demo-key-a' },
+    }
+    let envVer = 1
+    const v1Clients: FakePoolClient[] = []
+    const v3Clients: FakePoolClient[] = []
+
+    const poolV1 = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-env-chain/external-agents',
+      idleEvictMs: 15 * 60_000,
+      softDrainGraceMs: 20,
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        v1Clients.push(c)
+        return c
+      },
+      launchPlanResolver: () => ({
+        command: 'agy',
+        args: ['acp', '--stdio'],
+        env: { PATH: envVer === 1 ? '/v1/shims' : '/v2/shims', HOME: fakeHome },
+      }),
+    })
+
+    const longSession = await poolV1.openSession(profileA, { cwd: '/workspace/a' })
+    // Env drift during long task -> soft-retires entry; new session borrows past grace instead of hanging.
+    envVer = 2
+    expect(poolV1.retireStaleEnvEntries()).toBe(1)
+    const borrowedEnv = await poolV1.openSession(profileA, { cwd: '/workspace/a2' })
+    expect(borrowedEnv.borrowedFromRetiring).toBe(true)
+    await borrowedEnv.release()
+    expect(v1Clients[0]!.closed).toBe(false)
+
+    // Chained hot-reloads: V1 -> V2 -> V3 while longSession is still running on profileA.
+    const poolV2 = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-env-chain/external-agents',
+      softDrainGraceMs: 20,
+      predecessorPool: poolV1,
+      clientFactory: (opts) => new FakePoolClient(opts),
+    })
+    const poolV3 = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-env-chain/external-agents',
+      softDrainGraceMs: 20,
+      predecessorPool: poolV2,
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        v3Clients.push(c)
+        return c
+      },
+    })
+
+    // Default profile spawns immediately on V3 while profileA safely borrows V1 across the chain.
+    const defaultOnV3 = await poolV3.openSession(undefined, { cwd: '/workspace/default' })
+    expect(defaultOnV3.borrowedFromRetiring).toBeUndefined()
+    expect(v3Clients).toHaveLength(1)
+
+    const borrowedAcrossChain = await poolV3.openSession(profileA, { cwd: '/workspace/a3' })
+    expect(borrowedAcrossChain.borrowedFromRetiring).toBe(true)
+    expect(v3Clients).toHaveLength(1)
+    await borrowedAcrossChain.release()
+
+    await longSession.release()
+    const deadline = Date.now() + 2_000
+    while ((!poolV1.isDisposed || !poolV2.isDisposed) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(v1Clients[0]!.closed).toBe(true)
+    expect(poolV1.isDisposed).toBe(true)
+    expect(poolV2.isDisposed).toBe(true)
+
+    await defaultOnV3.release()
+    await poolV3.disposeAll()
+  })
 })

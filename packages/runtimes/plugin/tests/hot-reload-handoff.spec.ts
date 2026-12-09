@@ -886,4 +886,163 @@ describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience'
     await opened2.release()
     await v3Pool.disposeAll()
   })
+
+  it('releases borrowed retiring ACP handles immediately after a turn completes and supports aborting blocked ensureDriver waits', async () => {
+    const scopeKey = '/tmp/workmate-borrow-eager-release-test'
+    const host = createRealCordisHost()
+    const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
+
+    let finishLongTurn!: () => void
+    let longTurnStarted!: () => void
+    const longTurnStartedPromise = new Promise<void>((resolve) => {
+      longTurnStarted = resolve
+    })
+    let oldClosed = false
+    let newClientCount = 0
+
+    const oldPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: scopeKey,
+      idleEvictMs: 15 * 60_000,
+      clientFactory: () => {
+        const base = createFakePooledClient(async (_sid, prompt, handlers) => {
+          const text = prompt.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+          if (text.includes('long-task')) {
+            longTurnStarted()
+            await new Promise<void>((resolve) => {
+              finishLongTurn = resolve
+            })
+            handlers.onEvent({ type: 'text-delta', text: 'long-done' })
+            return { text: 'long-done', stopReason: 'end_turn' }
+          }
+          handlers.onEvent({ type: 'text-delta', text: 'short-done' })
+          return { text: 'short-done', stopReason: 'end_turn' }
+        })
+        return {
+          get isConnected() {
+            return base.client.isConnected
+          },
+          get activeSessionCount() {
+            return base.client.activeSessionCount
+          },
+          get inFlightTurnCount() {
+            return base.client.inFlightTurnCount
+          },
+          get cachedCatalog() {
+            return base.client.cachedCatalog
+          },
+          openSession: (opts) => base.client.openSession(opts),
+          close: async () => {
+            oldClosed = true
+            await base.client.close()
+          },
+        }
+      },
+    })
+
+    const registryV1 = new ExternalRuntimeRegistry()
+    registryV1.register(createAcpRuntime(agySpec, { pool: oldPool }))
+    const routerV1 = createExternalAgentRouter(host.rootCtx, {
+      registry: registryV1,
+      captured: host.captured,
+      idleEvictMs: 15 * 60_000,
+      handoffScopeKey: scopeKey,
+    })
+
+    const longSid = brandString<SessionId>('session-long-blocker')
+    const longHandle = await routerV1.createAgent(host.rootCtx, {
+      sessionId: longSid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+    longHandle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'long-task' }] }))
+    await longTurnStartedPromise
+
+    // Hot-reload to upgraded pool with short softDrainGraceMs while long-task is still running.
+    await routerV1.dispose({ preserveRunning: true, handoffScopeKey: scopeKey })
+    await registryV1.dispose({ preserveForHotReload: true, handoffScopeKey: scopeKey })
+
+    const newPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: scopeKey,
+      idleEvictMs: 15 * 60_000,
+      softDrainGraceMs: 20,
+      predecessorPool: oldPool,
+      clientFactory: () => {
+        newClientCount += 1
+        const base = createFakePooledClient(async (_sid, _prompt, handlers) => {
+          handlers.onEvent({ type: 'text-delta', text: 'new-pool-done' })
+          return { text: 'new-pool-done', stopReason: 'end_turn' }
+        })
+        return base.client
+      },
+    })
+    const registryV2 = new ExternalRuntimeRegistry()
+    registryV2.register(createAcpRuntime(agySpec, { pool: newPool }))
+    // Mark upgradedPoolAcrossHotReload to exercise adopted-agent recycle on idle alongside borrowed release.
+    const runtimeV2 = registryV2.resolve('agy')!
+    Object.assign(runtimeV2, { upgradedPoolAcrossHotReload: true })
+
+    const routerV2 = createExternalAgentRouter(host.rootCtx, {
+      registry: registryV2,
+      captured: host.captured,
+      idleEvictMs: 15 * 60_000,
+      handoffScopeKey: scopeKey,
+    })
+
+    // A new session on the same profile borrows oldPool, completes immediately, and MUST eagerly
+    // release its handle despite idleEvictMs = 15 minutes so oldPool can close once long-task ends!
+    const shortSid = brandString<SessionId>('session-short-borrow')
+    const shortHandle = await routerV2.createAgent(host.rootCtx, {
+      sessionId: shortSid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+    shortHandle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'short-task' }] }))
+    await shortHandle.agent.whenIdle()
+    expect(newClientCount).toBe(0)
+    expect(oldClosed).toBe(false)
+
+    // Finish long-task -> both handles are now released (no 15-minute idle pin from shortHandle!),
+    // so oldPool closes immediately!
+    finishLongTurn()
+    await longHandle.agent.whenIdle()
+
+    const deadline = Date.now() + 3_000
+    while (!oldClosed && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(oldClosed).toBe(true)
+    expect(oldPool.isDisposed).toBe(true)
+
+    // Subsequent turn on shortHandle seamlessly reconnects onto newPool!
+    shortHandle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'post-drain-turn' }] }))
+    await shortHandle.agent.whenIdle()
+    expect(newClientCount).toBe(1)
+
+    // Verify ExternalAgent.cancel() aborts an in-progress hard drain wait in ensureDriver().
+    const hardSid = brandString<SessionId>('session-hard-wait-cancel')
+    const activeNewSess = await newPool.openSession(undefined, { cwd: '/tmp' })
+    await newPool.invalidateProfile(undefined)
+
+    const cancelHandle = await routerV2.createAgent(host.rootCtx, {
+      sessionId: hardSid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+    cancelHandle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'blocked-turn' }] }))
+    await new Promise((r) => setTimeout(r, 30))
+    cancelHandle.agent.cancel({ kind: 'user' })
+    await cancelHandle.agent.whenIdle()
+
+    const cancelEnds = host.sessionRecords.get(hardSid)!.events.filter((e) => e.type === 'turn/end') as Array<{
+      data: { reason: { kind: string } }
+    }>
+    expect(cancelEnds).toHaveLength(1)
+    expect(cancelEnds[0]!.data.reason.kind).toBe('aborted')
+
+    await activeNewSess.release()
+    await routerV2.dispose()
+    await registryV2.dispose()
+  })
 })
