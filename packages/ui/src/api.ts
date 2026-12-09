@@ -92,22 +92,73 @@ export function configureBridgeTransport(
   activeConnectionRpc = rpc
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const method = (init?.method ?? 'GET').toUpperCase()
-  const parsedBody =
-    typeof init?.body === 'string' && init.body.length > 0 ? (JSON.parse(init.body) as unknown) : undefined
+const READ_RETRY_DELAY_MS = 120
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504])
+const TRANSIENT_RPC_HTTP_RE = /\bHTTP\s+(502|503|504)\b/i
+const TRANSIENT_TRANSPORT_ERROR_RE =
+  /failed to fetch|networkerror|load failed|fetch failed|connection reset|econnreset|socket hang up|err_network/i
 
+class TransientTransportError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TransientTransportError'
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError'
+}
+
+function isTransientTransportError(err: unknown): boolean {
+  if (err instanceof TransientTransportError) return true
+  if (isAbortError(err)) return false
+  if (!(err instanceof Error)) return false
+  return (
+    TRANSIENT_RPC_HTTP_RE.test(err.message) ||
+    TRANSIENT_TRANSPORT_ERROR_RE.test(err.message)
+  )
+}
+
+function waitForRetryDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function sendOnce<T>(
+  method: string,
+  path: string,
+  parsedBody: unknown,
+  init?: RequestInit,
+): Promise<T> {
   if (activeConnectionRpc) {
-    const rpcResult = await activeConnectionRpc.call(
-      RPC_CHANNEL,
-      RPC_ENDPOINT,
-      {
-        method,
-        path,
-        ...(parsedBody !== undefined ? { body: parsedBody } : {}),
-      },
-      init?.signal ?? undefined,
-    )
+    let rpcResult: Awaited<ReturnType<BridgeConnectionRpcLike['call']>>
+    try {
+      rpcResult = await activeConnectionRpc.call(
+        RPC_CHANNEL,
+        RPC_ENDPOINT,
+        {
+          method,
+          path,
+          ...(parsedBody !== undefined ? { body: parsedBody } : {}),
+        },
+        init?.signal ?? undefined,
+      )
+    } catch (err) {
+      if (isTransientTransportError(err)) {
+        throw new TransientTransportError(err instanceof Error ? err.message : String(err))
+      }
+      throw err
+    }
     if (!rpcResult.ok) {
       throw new Error(rpcResult.error?.message || rpcResult.error?.code || 'RPC request failed')
     }
@@ -118,13 +169,56 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     return data
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
-  })
-  const data = (await res.json()) as T & { ok?: boolean; error?: string }
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    })
+  } catch (err) {
+    if (isTransientTransportError(err)) {
+      throw new TransientTransportError(err instanceof Error ? err.message : String(err))
+    }
+    throw err
+  }
+  if (TRANSIENT_HTTP_STATUSES.has(res.status)) {
+    throw new TransientTransportError(`HTTP ${res.status}`)
+  }
+  let data: (T & { ok?: boolean; error?: string }) | undefined
+  try {
+    data = (await res.json()) as T & { ok?: boolean; error?: string }
+  } catch (err) {
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    throw err
+  }
   if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`)
   return data
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const parsedBody =
+    typeof init?.body === 'string' && init.body.length > 0 ? (JSON.parse(init.body) as unknown) : undefined
+  // WorkMate RPC tunnels GET reads over HTTP POST, so reverse proxies will not
+  // automatically retry a stale keep-alive reset (HTTP 502). Retry idempotent
+  // reads once transparently before surfacing a transient transport error.
+  const maxAttempts = method === 'GET' || method === 'HEAD' ? 2 : 1
+  const signal = init?.signal ?? undefined
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await sendOnce<T>(method, path, parsedBody, init)
+    } catch (err) {
+      const canRetry =
+        attempt + 1 < maxAttempts &&
+        err instanceof TransientTransportError &&
+        !signal?.aborted
+      if (!canRetry) throw err
+      const slept = await waitForRetryDelay(READ_RETRY_DELAY_MS, signal)
+      if (!slept) throw err
+    }
+  }
+  throw new Error('Request failed')
 }
 
 const post = <T>(path: string, body?: unknown) =>

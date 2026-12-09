@@ -83,10 +83,13 @@ const RUNTIMES_TTL_MS = 60_000
 const LISTENER_TEMPLATES_TTL_MS = 300_000
 const PLUGIN_UPDATES_TTL_MS = 30_000
 const PLUGIN_UPDATES_REMOTE_CHECK_TTL_MS = 10 * 60_000
+const CONSECUTIVE_REFRESH_ERRORS_FOR_BANNER = 2
 
 interface SharedBridgeStore {
   data: BridgeData
   error: string
+  consecutiveRefreshFailures: number
+  networkSuccessSeq: number
   readonly listeners: Set<() => void>
   readonly inFlight: Map<string, Promise<unknown>>
   readonly fetchedAt: Map<string, number>
@@ -96,6 +99,8 @@ interface SharedBridgeStore {
 const sharedStore: SharedBridgeStore = {
   data: EMPTY,
   error: '',
+  consecutiveRefreshFailures: 0,
+  networkSuccessSeq: 0,
   listeners: new Set(),
   inFlight: new Map(),
   fetchedAt: new Map(),
@@ -117,6 +122,15 @@ function setStoreError(nextError: string): void {
   if (sharedStore.error === nextError) return
   sharedStore.error = nextError
   emitStoreChange()
+}
+
+function markConnectivitySuccess(notify = true): void {
+  sharedStore.networkSuccessSeq += 1
+  sharedStore.consecutiveRefreshFailures = 0
+  if (sharedStore.error !== '') {
+    sharedStore.error = ''
+    if (notify) emitStoreChange()
+  }
 }
 
 function isFresh(key: string, ttlMs: number): boolean {
@@ -155,10 +169,17 @@ export function getBridgeStoreSnapshotForTests(): BridgeData {
   return sharedStore.data
 }
 
+/** Read current shared store connectivity error (unit tests only). */
+export function getBridgeStoreErrorForTests(): string {
+  return sharedStore.error
+}
+
 /** Reset the shared module-level bridge store (unit tests only). */
 export function resetBridgeStoreForTests(): void {
   sharedStore.data = EMPTY
   sharedStore.error = ''
+  sharedStore.consecutiveRefreshFailures = 0
+  sharedStore.networkSuccessSeq = 0
   sharedStore.inFlight.clear()
   sharedStore.fetchedAt.clear()
   sharedStore.requestEpoch.clear()
@@ -171,6 +192,7 @@ export async function fetchBridgeCockpit(force = false): Promise<void> {
     const cockpit = await bridgeApi.cockpit()
     const now = Date.now()
     markFetched('cockpit')
+    markConnectivitySuccess(false)
     patchStore((prev) => ({
       ...prev,
       cockpit,
@@ -180,7 +202,6 @@ export async function fetchBridgeCockpit(force = false): Promise<void> {
         : prev.listenerTemplates,
       triageDefaults: cockpit.triageDefaults ?? prev.triageDefaults,
     }))
-    setStoreError('')
   })
 }
 
@@ -191,8 +212,8 @@ export async function fetchBridgeBots(force = false): Promise<BotRecord[]> {
   return runDedup('bots', async () => {
     const bots = await bridgeApi.bots()
     markFetched('bots')
+    markConnectivitySuccess(false)
     patchStore((prev) => ({ ...prev, bots }))
-    setStoreError('')
     return bots
   })
 }
@@ -204,8 +225,8 @@ export async function fetchBridgeGroups(force = false): Promise<GroupView[]> {
   return runDedup('groups', async () => {
     const groups = await bridgeApi.groups()
     markFetched('groups')
+    markConnectivitySuccess(false)
     patchStore((prev) => ({ ...prev, groups }))
-    setStoreError('')
     return groups
   })
 }
@@ -218,6 +239,7 @@ export async function fetchBridgeSchedulesAndReminders(force = false): Promise<v
       bridgeApi.reminders('all'),
     ])
     markFetched('schedules')
+    markConnectivitySuccess(false)
     patchStore((prev) => ({
       ...prev,
       schedules: schedulePayload.schedules,
@@ -234,6 +256,7 @@ export async function fetchBridgeDreamSessions(force = false): Promise<DreamSess
   return runDedup('dreamSessions', async () => {
     const dreamSessions = await bridgeApi.dreamSessions()
     markFetched('dreamSessions')
+    markConnectivitySuccess(false)
     patchStore((prev) => ({ ...prev, dreamSessions }))
     return dreamSessions
   })
@@ -248,6 +271,7 @@ async function fetchBridgeSessionsAndEvents(force = false): Promise<void> {
     ])
     markFetched('sessions')
     markFetched('dreamSessions')
+    markConnectivitySuccess(false)
     patchStore((prev) => ({
       ...prev,
       bindings: sessionOverview.bindings,
@@ -361,52 +385,80 @@ export async function fetchBridgePluginUpdates(
   }
 }
 
+function buildScopeRefreshTasks(
+  scope: BridgeDataScope,
+  workbenchTab: WorkbenchTabScope,
+  force: boolean,
+): Promise<unknown>[] {
+  if (scope === 'cockpit') {
+    return [fetchBridgeCockpit(force), fetchBridgeBots(force)]
+  }
+  if (scope === 'memory') {
+    return [
+      fetchBridgeBots(force),
+      fetchBridgeGroups(force),
+      fetchBridgeDreamSessions(force),
+    ]
+  }
+  if (scope === 'automation') {
+    return [
+      fetchBridgeBots(force),
+      fetchBridgeGroups(force),
+      fetchBridgeSchedulesAndReminders(force),
+    ]
+  }
+  if (scope === 'workbench') {
+    const tasks: Promise<unknown>[] = [fetchBridgeBots(force), fetchBridgeGroups(force)]
+    if (workbenchTab === 'sessions') {
+      tasks.push(fetchBridgeSessionsAndEvents(force))
+    }
+    return tasks
+  }
+  return [
+    fetchBridgeCockpit(force),
+    fetchBridgeBots(force),
+    fetchBridgeGroups(force),
+    fetchBridgeSchedulesAndReminders(force),
+    fetchBridgeSessionsAndEvents(force),
+  ]
+}
+
 async function refreshScope(
   scope: BridgeDataScope,
   workbenchTab: WorkbenchTabScope,
   force: boolean,
 ): Promise<void> {
-  try {
-    if (scope === 'cockpit') {
-      await Promise.all([fetchBridgeCockpit(force), fetchBridgeBots(force)])
-      return
-    }
-    if (scope === 'memory') {
-      await Promise.all([
-        fetchBridgeBots(force),
-        fetchBridgeGroups(force),
-        fetchBridgeDreamSessions(force),
-      ])
-      return
-    }
-    if (scope === 'automation') {
-      await Promise.all([
-        fetchBridgeBots(force),
-        fetchBridgeGroups(force),
-        fetchBridgeSchedulesAndReminders(force),
-      ])
-      return
-    }
-    if (scope === 'workbench') {
-      const tasks: Promise<unknown>[] = [fetchBridgeBots(force), fetchBridgeGroups(force)]
-      if (workbenchTab === 'sessions') {
-        tasks.push(fetchBridgeSessionsAndEvents(force))
-      }
-      await Promise.all(tasks)
-      return
-    }
-    await Promise.all([
-      fetchBridgeCockpit(force),
-      fetchBridgeBots(force),
-      fetchBridgeGroups(force),
-      fetchBridgeSchedulesAndReminders(force),
-      fetchBridgeSessionsAndEvents(force),
-    ])
-  } catch (err) {
-    if (!hasActivePendingSelfReload()) {
-      setStoreError(err instanceof Error ? err.message : String(err))
-    }
+  const successSeqBefore = sharedStore.networkSuccessSeq
+  const results = await Promise.allSettled(buildScopeRefreshTasks(scope, workbenchTab, force))
+  const firstRejection = results.find(
+    (entry): entry is PromiseRejectedResult => entry.status === 'rejected',
+  )
+  if (!firstRejection) return
+  // If any peer request in this refresh cycle reached the service, keep the UI
+  // steady instead of flashing a transient connectivity banner before clearing it.
+  if (sharedStore.networkSuccessSeq > successSeqBefore) return
+  if (hasActivePendingSelfReload()) return
+
+  sharedStore.consecutiveRefreshFailures += 1
+  const hasCachedData = sharedStore.fetchedAt.size > 0
+  if (
+    hasCachedData &&
+    sharedStore.consecutiveRefreshFailures < CONSECUTIVE_REFRESH_ERRORS_FOR_BANNER
+  ) {
+    return
   }
+
+  const err = firstRejection.reason
+  setStoreError(err instanceof Error ? err.message : String(err))
+}
+
+/** Trigger one scoped refresh cycle (unit tests only). */
+export function refreshBridgeScopeForTests(
+  scope: BridgeDataScope,
+  workbenchTab: WorkbenchTabScope = 'bots',
+  force = true,
+): Promise<void> {
+  return refreshScope(scope, workbenchTab, force)
 }
 
 export function prefetchScopeDependencies(

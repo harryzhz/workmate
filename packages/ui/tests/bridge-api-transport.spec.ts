@@ -219,4 +219,101 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
     expect(freshRpc.call).toHaveBeenCalledTimes(1)
     expect(staleRpc.call).not.toHaveBeenCalled()
   })
+
+  it('retries idempotent GET RPC requests once on transient HTTP 502 or network resets without retrying mutations or business errors', async () => {
+    let botsAttempts = 0
+    let groupsAttempts = 0
+    let deleteAttempts = 0
+    let authErrAttempts = 0
+
+    const rpc: BridgeConnectionRpcLike = {
+      call: vi.fn(async (_channel, _endpoint, payload) => {
+        const req = payload as { method: string; path: string }
+        if (req.path === '/bots' && req.method === 'GET') {
+          botsAttempts += 1
+          if (botsAttempts === 1) {
+            throw new Error('transport failure for /api/workmate-rpc: HTTP 502')
+          }
+          return { ok: true, value: { ok: true, bots: [{ id: 'atlas', name: 'Atlas' }] } }
+        }
+        if (req.path === '/groups' && req.method === 'GET') {
+          groupsAttempts += 1
+          if (groupsAttempts === 1) {
+            throw new TypeError('Failed to fetch')
+          }
+          return { ok: true, value: { ok: true, groups: [] } }
+        }
+        if (req.path === '/bots/atlas' && req.method === 'DELETE') {
+          deleteAttempts += 1
+          throw new Error('transport failure for /api/workmate-rpc: HTTP 502')
+        }
+        if (req.path === '/events?limit=120' && req.method === 'GET') {
+          authErrAttempts += 1
+          return { ok: false, error: { code: 'workmate/error', message: 'unauthorized' } }
+        }
+        return { ok: true, value: { ok: true } }
+      }),
+    }
+
+    configureBridgeTransport(rpc)
+
+    const bots = await bridgeApi.bots()
+    expect(bots).toHaveLength(1)
+    expect(botsAttempts).toBe(2)
+
+    const groups = await bridgeApi.groups()
+    expect(groups).toEqual([])
+    expect(groupsAttempts).toBe(2)
+
+    // Mutations must never auto-retry on transient transport failures
+    await expect(bridgeApi.deleteBot('atlas')).rejects.toThrow('HTTP 502')
+    expect(deleteAttempts).toBe(1)
+
+    // Application/business RPC errors must never auto-retry
+    await expect(bridgeApi.events()).rejects.toThrow('unauthorized')
+    expect(authErrAttempts).toBe(1)
+  })
+
+  it('retries direct HTTP GET requests once on proxy HTML 502 responses and throws clean HTTP status if still failing', async () => {
+    let attempts = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      attempts += 1
+      if (attempts === 1) {
+        return new Response('<html>502 Bad Gateway</html>', {
+          status: 502,
+          headers: { 'content-type': 'text/html' },
+        })
+      }
+      return new Response(JSON.stringify({ ok: true, bots: [{ id: 'recovered' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const bots = await bridgeApi.bots()
+    expect(bots).toEqual([{ id: 'recovered' }])
+    expect(attempts).toBe(2)
+
+    // Persistent 502 surfaces clean HTTP 502 instead of HTML JSON parse error
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response('<html>502 Bad Gateway</html>', {
+        status: 502,
+        headers: { 'content-type': 'text/html' },
+      }),
+    )
+    await expect(bridgeApi.bots()).rejects.toThrow('HTTP 502')
+
+    // Aborted GET must not retry after transient transport failure
+    const abortCtrl = new AbortController()
+    let abortedAttempts = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      abortedAttempts += 1
+      abortCtrl.abort()
+      return new Response('<html>502 Bad Gateway</html>', { status: 502 })
+    })
+    await expect(
+      bridgeApi.sessionPreview('sess-abort', { signal: abortCtrl.signal }),
+    ).rejects.toThrow('HTTP 502')
+    expect(abortedAttempts).toBe(1)
+  })
 })

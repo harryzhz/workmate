@@ -171,6 +171,52 @@ async function handlePublicNavigationEndpoint(
 }
 
 /**
+ * Floor for Node.js `http.Server.keepAliveTimeout` (default 5s).
+ * Keeping idle sockets alive longer than common reverse-proxy pools (e.g. 60s)
+ * and the Console's 6s polling cadence prevents half-closed socket races
+ * (HTTP 502) on non-idempotent `POST /api/workmate-rpc` requests.
+ */
+export const MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS = 65_000
+export const MIN_HTTP_HEADERS_TIMEOUT_MS = 66_000
+
+const tunedHttpServers = new WeakSet<object>()
+
+/**
+ * Raises the underlying Node.js `http.Server` keep-alive timeout when reachable
+ * via `req.socket.server` and currently below {@link MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS}.
+ * Safe no-op for synthetic/in-process requests without a Node HTTP server.
+ */
+export function ensureHttpServerKeepAlive(req: IncomingMessage): boolean {
+  const socket = req.socket as { server?: unknown } | undefined
+  const server = socket?.server as
+    | { keepAliveTimeout?: number; headersTimeout?: number }
+    | undefined
+  if (!server || typeof server !== 'object' || tunedHttpServers.has(server)) {
+    return false
+  }
+  tunedHttpServers.add(server)
+  if (
+    typeof server.keepAliveTimeout === 'number' &&
+    server.keepAliveTimeout < MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS
+  ) {
+    server.keepAliveTimeout = MIN_HTTP_KEEP_ALIVE_TIMEOUT_MS
+    // Node.js requires `headersTimeout > keepAliveTimeout` to avoid premature header aborts.
+    if (
+      typeof server.headersTimeout === 'number' &&
+      server.headersTimeout > 0 &&
+      server.headersTimeout <= server.keepAliveTimeout
+    ) {
+      server.headersTimeout = Math.max(
+        MIN_HTTP_HEADERS_TIMEOUT_MS,
+        server.keepAliveTimeout + 1_000,
+      )
+    }
+    return true
+  }
+  return false
+}
+
+/**
  * Pre-authorization `webserver/request` waterfall handler for DSH 0.2.3-alpha.2+.
  * Handles `GET`/`HEAD` top-level browser navigations to `/api/workmate/open`
  * and `/api/workmate/console-login` before outer `webserver/authorize` rejects
@@ -188,6 +234,7 @@ export function createLarkNavigationRequestHandler(
 ) => Promise<void> {
   return async (req, res, next) => {
     if (req.socket?.destroyed || res.destroyed) return
+    ensureHttpServerKeepAlive(req)
     const method = (req.method ?? 'GET').toUpperCase()
     if (method !== 'GET' && method !== 'HEAD') {
       await next()
@@ -217,6 +264,7 @@ export function createLarkHttpHandler(
   manager: LarkBridgeManager,
 ): WebRoute['handler'] {
   return async (req: IncomingMessage, res: ServerResponse) => {
+    ensureHttpServerKeepAlive(req)
     let requestPath: string
     try {
       requestPath = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
