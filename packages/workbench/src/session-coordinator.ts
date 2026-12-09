@@ -74,6 +74,8 @@ export interface SessionCoordinatorHost {
 export class SessionCoordinator {
   private readonly actors = new Map<string, SessionActor>()
   private readonly pendingAcquires = new Map<string, Promise<AcquiredAgent>>()
+  /** Agents observed as registered in host `agents.get(sessionId)` so eviction can be detected accurately. */
+  private readonly registryTrackedAgents = new WeakSet<Agent>()
   /** Live in-flight (queued + active) turn counts per sessionId. */
   readonly inFlightTurns = new Map<string, number>()
 
@@ -319,16 +321,37 @@ export class SessionCoordinator {
   }
 
   /**
+   * Returns false when an agent previously registered in the host `agents` registry
+   * has since been detached/evicted (e.g. by a post-hot-reload upgrade recycle while
+   * a follow-up turn was waiting on a session slot or concurrency lease).
+   */
+  isAgentLive(sessionId: string, agent: Agent): boolean {
+    if (!this.registryTrackedAgents.has(agent)) return true
+    const sid = brandString<SessionId>(sessionId)
+    const hostAgents = resolveHostAgents(this.host.ctx)
+    const live = hostAgents.get?.(sid) ?? this.host.ctx.agents?.get?.(sid)
+    return live === agent
+  }
+
+  private trackIfRegistered(sessionId: string, agent: Agent): void {
+    const sid = brandString<SessionId>(sessionId)
+    const hostAgents = resolveHostAgents(this.host.ctx)
+    const live = hostAgents.get?.(sid) ?? this.host.ctx.agents?.get?.(sid)
+    if (live === agent) {
+      this.registryTrackedAgents.add(agent)
+    }
+  }
+
+  /**
    * Reclaim a live host agent (and its stashed `AgentHandle`, if any) after a seamless
    * `workmate` hot-reload without creating or restarting the agent.
    */
   reclaimLiveAgent(sessionId: string): Agent | undefined {
     const dataDirKey = this.host.dataDir ?? ''
     const stashed = claimDetachedAgentHandle(dataDirKey, sessionId)
-    const live =
-      stashed?.agent ??
-      resolveHostAgents(this.host.ctx).get(brandString<SessionId>(sessionId)) ??
-      this.host.ctx.agents.get(brandString<SessionId>(sessionId))
+    const sid = brandString<SessionId>(sessionId)
+    const hostAgents = resolveHostAgents(this.host.ctx)
+    const live = hostAgents.get?.(sid) ?? this.host.ctx.agents?.get?.(sid)
     if (!live) {
       if (stashed) {
         void stashed.dispose().catch(() => {})
@@ -336,9 +359,14 @@ export class SessionCoordinator {
       return undefined
     }
     const actor = this.ensureActor(sessionId, 'idle')
-    if (stashed && !actor.handle) {
-      actor.handle = stashed
+    if (stashed) {
+      if (stashed.agent === live && !actor.handle) {
+        actor.handle = stashed
+      } else if (stashed.agent !== live) {
+        void stashed.dispose().catch(() => {})
+      }
     }
+    this.registryTrackedAgents.add(live)
     this.host.instrumentAgent(live)
     return live
   }
@@ -498,6 +526,7 @@ export class SessionCoordinator {
         },
       })
       this.host.instrumentAgent(handle.agent)
+      this.trackIfRegistered(sessionId, handle.agent)
       await this.host.workspaces.attachSession(resolvedCwd, decision.workspaceName, sessionId)
       actor.handle = handle
       actor.state = 'idle'
@@ -559,20 +588,27 @@ export class SessionCoordinator {
       const reclaimedHandle = !actor.handle
         ? claimDetachedAgentHandle(this.host.dataDir ?? '', binding.sessionId)
         : undefined
+      const live = hostAgents.get?.(sessionId) ?? this.host.ctx.agents?.get?.(sessionId)
       if (reclaimedHandle) {
-        actor.handle = reclaimedHandle
+        if (live && reclaimedHandle.agent === live) {
+          actor.handle = reclaimedHandle
+        } else {
+          // Stashed handle's backing agent was already evicted (e.g. post-reload upgrade
+          // recycle); discard the stale handle so cold resume creates a fresh session.
+          void reclaimedHandle.dispose().catch(() => {})
+        }
       }
-      const live =
-        reclaimedHandle?.agent ?? hostAgents.get(sessionId) ?? this.host.ctx.agents.get(sessionId)
       if (!live && actor.handle) {
         // Handle's backing agent was evicted from host registry; clear stale ref so cold resume runs.
         actor.handle = undefined
       }
+      if (live) {
+        this.registryTrackedAgents.add(live)
+      }
       return live
     }
 
-    let agent = lookupLiveAgent()
-    if (!agent) {
+    const coldResumeAgent = async (): Promise<Agent | undefined> => {
       if (typeof hostAgents.resume !== 'function') {
         actor.state = 'archived'
         this.actors.delete(binding.sessionId)
@@ -621,7 +657,8 @@ export class SessionCoordinator {
           actor.handle = resumedOrLive.handle
         }
         actor.state = 'idle'
-        agent = resumedOrLive.agent
+        this.trackIfRegistered(binding.sessionId, resumedOrLive.agent)
+        return resumedOrLive.agent
       } catch (err) {
         const errorKind = classifyResumeError(err)
         const errMsg = err instanceof Error ? err.message : String(err)
@@ -658,6 +695,13 @@ export class SessionCoordinator {
         )
         throw err
       }
+    }
+
+    let agent = lookupLiveAgent()
+    const reusedInitiallyLive = Boolean(agent)
+    if (!agent) {
+      agent = await coldResumeAgent()
+      if (!agent) return undefined
     }
     if (options.syntheticBinding && options.restoreBindingOnSuccess) {
       this.host.store.upsertBinding(binding)
@@ -723,6 +767,13 @@ export class SessionCoordinator {
       decision.workspaceName,
       binding.sessionId,
     )
+    if (reusedInitiallyLive && !this.isAgentLive(binding.sessionId, agent)) {
+      actor.handle = undefined
+      const recovered = await coldResumeAgent()
+      if (!recovered) return undefined
+      agent = recovered
+      this.host.instrumentAgent(agent)
+    }
     return {
       agent,
       sessionId: binding.sessionId,

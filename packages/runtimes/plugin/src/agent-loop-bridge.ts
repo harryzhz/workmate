@@ -387,8 +387,26 @@ export function createExternalAgentRouter(
     let disposing: Promise<void> | undefined
     let untrack: () => void = () => {}
 
+    const detachAgentOnce = () => {
+      const release = detachAgent
+      detachAgent = undefined
+      if (!release) return
+      try {
+        release()
+      } catch {
+        // Ignore agent detach errors during teardown.
+      }
+    }
+
     const teardown = (reason: ExternalAgentTeardownReason): Promise<void> => {
       teardownRequested = true
+      // For an already-idle, announced agent (e.g. `hot-reload-upgrade` recycling once the
+      // surviving turn completes), unregister from `hostAgents` synchronously before any
+      // async teardown work so concurrent callers cannot grab a dying agent whose
+      // `SessionStore` attachment is about to be detached.
+      if (setupDone && agent.status !== 'running') {
+        detachAgentOnce()
+      }
       return (disposing ??= (async () => {
         await setupSettled
         if (agent.status === 'running') {
@@ -403,6 +421,10 @@ export function createExternalAgentRouter(
         } catch {
           // Best-effort cancellation drain; always continue cleanup.
         }
+        // Detach before closing the external driver / persistence handle so any turn
+        // arriving during teardown falls through to `resume()` (with ownership-conflict
+        // retry) instead of appending onto a session being detached from SessionStore.
+        detachAgentOnce()
         try {
           await agent.disposeExternal()
         } catch {
@@ -424,11 +446,6 @@ export function createExternalAgentRouter(
           await stored?.handle.close()
         } catch {
           // Ignore persistence handle close errors during teardown.
-        }
-        try {
-          detachAgent?.()
-        } catch {
-          // Ignore agent detach errors during teardown.
         }
         try {
           detachSession()

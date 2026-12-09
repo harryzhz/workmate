@@ -459,13 +459,32 @@ export class InboundTurnExecutor {
       })
       assertBatchNotCancelled(true)
 
+      let activeAcquired = acquired
+      if (
+        typeof this.host.sessions.isAgentLive === 'function' &&
+        !this.host.sessions.isAgentLive(trackedSessionId, activeAcquired.agent)
+      ) {
+        activeAcquired = await this.host.sessions.acquireAgent(bot, msg, boundDecision, {
+          forceResumeSessionId: trackedSessionId,
+          ...(senderName ? { senderName } : {}),
+          signal: this.host.shutdownSignal,
+        })
+        acquiredRef = activeAcquired
+        if (activeAcquired.sessionId !== trackedSessionId) {
+          for (const item of batchItems) {
+            item.activeTurn.sessionId = activeAcquired.sessionId
+            this.registry.persistActiveTurn(item.activeTurn)
+          }
+        }
+      }
+
       const settlement = await this.executeBatchAndDeliver({
         bot,
         transport,
         msg,
         groupConfig,
         ...(resolvedChatName ? { resolvedChatName } : {}),
-        acquired,
+        acquired: activeAcquired,
         getBatchItems: () => batchItems,
         selfItem,
         batchSize,
