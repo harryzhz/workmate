@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -6,14 +15,15 @@ import type { InboxState, ModelSelectionProjectionState } from '@deepseek-ai/dsh
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import type {
-  AcpCatalogSnapshot,
-  AcpPromptBlock,
-  AcpRuntimeOptions,
-  AcpSessionHandle,
-  AcpStartOptions,
-  AcpTurnHandlers,
-  AcpTurnResult,
+import {
+  AcpAuthError,
+  type AcpCatalogSnapshot,
+  type AcpPromptBlock,
+  type AcpRuntimeOptions,
+  type AcpSessionHandle,
+  type AcpStartOptions,
+  type AcpTurnHandlers,
+  type AcpTurnResult,
 } from '@workmate/runtime-acp'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -38,6 +48,7 @@ import {
   hasAgyDataDirFlag,
   migrateLegacyAgySession,
   syncAgyBaseSettings,
+  syncAgyOAuthToken,
   type AcpPoolClientLike,
 } from '../src/runtime/acp-pool.js'
 import { createAcpRuntime } from '../src/runtime/acp-runtime.js'
@@ -220,6 +231,58 @@ describe('agy isolation helpers & executor error detection', () => {
     expect(existsSync(targetPath)).toBe(true)
     expect(readFileSync(targetPath, 'utf8')).toBe(content)
     expect(readFileSync(join(hostDir, 'settings.json'), 'utf8')).toBe(content)
+  })
+
+  it('syncs host antigravity-oauth-token atomically with 0600 mode without clobbering newer isolated refreshes', () => {
+    const fakeGemini = makeTempDir('fake-gemini-oauth-')
+    const hostDir = join(fakeGemini, 'antigravity-cli')
+    const targetName = 'dsh-agy-12345678-default'
+    const hostTokenPath = join(hostDir, 'antigravity-oauth-token')
+    const targetTokenPath = join(fakeGemini, targetName, 'antigravity-oauth-token')
+
+    // No host token -> no-op
+    expect(syncAgyOAuthToken(fakeGemini, targetName)).toBe(false)
+    expect(existsSync(targetTokenPath)).toBe(false)
+
+    // Initial copy from host
+    mkdirSync(hostDir, { recursive: true })
+    const hostTokenV1 = JSON.stringify({ fixture: 'host-v1' })
+    writeFileSync(hostTokenPath, hostTokenV1, { mode: 0o600 })
+    const t1 = new Date('2026-01-01T10:00:00Z')
+    utimesSync(hostTokenPath, t1, t1)
+
+    expect(syncAgyOAuthToken(fakeGemini, targetName)).toBe(true)
+    expect(readFileSync(targetTokenPath, 'utf8')).toBe(hostTokenV1)
+    expect(statSync(targetTokenPath).mode & 0o777).toBe(0o600)
+
+    // Identical content -> idempotent no-op
+    expect(syncAgyOAuthToken(fakeGemini, targetName)).toBe(false)
+
+    // Newer isolated token (refreshed by pool itself) must NOT be clobbered by older host token
+    const isolatedTokenV2 = JSON.stringify({ fixture: 'isolated-v2' })
+    writeFileSync(targetTokenPath, isolatedTokenV2, { mode: 0o600 })
+    const t2 = new Date('2026-01-01T11:00:00Z')
+    utimesSync(targetTokenPath, t2, t2)
+    expect(syncAgyOAuthToken(fakeGemini, targetName)).toBe(false)
+    expect(readFileSync(targetTokenPath, 'utf8')).toBe(isolatedTokenV2)
+
+    // Newer host token (user re-authenticated in CLI) replaces older isolated token
+    const hostTokenV3 = JSON.stringify({ fixture: 'host-v3' })
+    writeFileSync(hostTokenPath, hostTokenV3, { mode: 0o600 })
+    const t3 = new Date('2026-01-01T12:00:00Z')
+    utimesSync(hostTokenPath, t3, t3)
+    expect(syncAgyOAuthToken(fakeGemini, targetName)).toBe(true)
+    expect(readFileSync(targetTokenPath, 'utf8')).toBe(hostTokenV3)
+
+    // Empty/corrupt isolated token is always repaired from host even if target mtime is newer
+    writeFileSync(targetTokenPath, '', { mode: 0o600 })
+    const t4 = new Date('2026-01-01T13:00:00Z')
+    utimesSync(targetTokenPath, t4, t4)
+    expect(syncAgyOAuthToken(fakeGemini, targetName)).toBe(true)
+    expect(readFileSync(targetTokenPath, 'utf8')).toBe(hostTokenV3)
+
+    // Guard against syncing onto host dir itself
+    expect(syncAgyOAuthToken(fakeGemini, 'antigravity-cli')).toBe(false)
   })
 
   it('migrates legacy agy session artifacts on demand, preserves host originals, skips WAL-locked DBs, and rejects unsafe IDs', () => {
@@ -651,5 +714,91 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
         HOME: '/Users/demo',
       }),
     ).toBe('/Users/demo/.workmate/external-agents')
+  })
+
+  it('syncs host agy OAuth token only for OAuth pools/probes and evicts failed cold auth entries immediately', async () => {
+    const fakeHome = makeTempDir('agy-oauth-pool-home-')
+    const hostDir = join(fakeHome, '.gemini', 'antigravity-cli')
+    const fakeProxySettings = join(fakeHome, 'proxy-settings.json')
+    writeFileSync(fakeProxySettings, JSON.stringify({ modelProvider: 'gemini', model: 'Gemini 4 Carbon (Medium)' }))
+
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const createdClients: FakePoolClient[] = []
+    let failFirstAuth = true
+    let probeSawToken = false
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-oauth-evict/external-agents',
+      idleEvictMs: 60_000,
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        const origOpen = c.openSession.bind(c)
+        c.openSession = async (startOpts = {}) => {
+          if (failFirstAuth) {
+            failFirstAuth = false
+            throw new AcpAuthError('acp(agy) authentication ("oauth-personal") timed out after 15000ms', {
+              methodId: 'oauth-personal',
+              timedOut: true,
+            })
+          }
+          return await origOpen(startOpts)
+        }
+        createdClients.push(c)
+        return c
+      },
+      probeCatalogFn: async (opts) => {
+        const dirName = opts.args[opts.args.indexOf('--app-data-dir') + 1]!
+        probeSawToken = existsSync(join(fakeHome, '.gemini', dirName, 'antigravity-oauth-token'))
+        return { models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }], modes: [] }
+      },
+    })
+
+    // 1. Cold open fails with AcpAuthError -> failed entry MUST be closed & evicted immediately (no zombie)
+    await expect(pool.openSession(undefined, { cwd: '/workspace/a' })).rejects.toThrow(/timed out/)
+    expect(createdClients).toHaveLength(1)
+    expect(createdClients[0]!.closed).toBe(true)
+
+    // 2. User restores host OAuth token -> next cold probe & openSession spawn fresh client and sync token
+    mkdirSync(hostDir, { recursive: true })
+    const hostToken = JSON.stringify({ fixture: 'restored-v1' })
+    writeFileSync(join(hostDir, 'antigravity-oauth-token'), hostToken, { mode: 0o600 })
+
+    await pool.probeCatalog()
+    expect(probeSawToken).toBe(true)
+
+    const recovered = await pool.openSession(undefined, { cwd: '/workspace/a' })
+    expect(createdClients).toHaveLength(2)
+    expect(createdClients[1]!.closed).toBe(false)
+    const defaultDirName = createdClients[1]!.options.args.at(-1)!
+    expect(readFileSync(join(fakeHome, '.gemini', defaultDirName, 'antigravity-oauth-token'), 'utf8')).toBe(hostToken)
+
+    // 3. API-key profile MUST NOT receive host personal OAuth token
+    const apiKeyProfile: ExternalRuntimeProfile = {
+      id: 'api-proxy',
+      runtimeId: 'agy',
+      name: 'API Proxy',
+      source: 'user',
+      configFile: fakeProxySettings,
+      env: { HOME: fakeHome, GOOGLE_GEMINI_BASE_URL: 'http://127.0.0.1:8787', GEMINI_API_KEY: 'demo-key' },
+      authMethodId: 'gemini-api-key',
+    }
+    const proxySession = await pool.openSession(apiKeyProfile, { cwd: '/workspace/b' })
+    const proxyDirName = createdClients[2]!.options.args.at(-1)!
+    expect(existsSync(join(fakeHome, '.gemini', proxyDirName, 'antigravity-oauth-token'))).toBe(false)
+
+    // 4. Error on a secondary openSession while another session is active must NOT close the shared healthy client
+    const healthyClient = createdClients[1]!
+    const origHealthyOpen = healthyClient.openSession.bind(healthyClient)
+    healthyClient.openSession = async () => {
+      throw new Error('transient session load error')
+    }
+    await expect(pool.openSession(undefined, { cwd: '/workspace/c' })).rejects.toThrow(/transient session load error/)
+    expect(healthyClient.closed).toBe(false)
+    healthyClient.openSession = origHealthyOpen
+
+    await recovered.release()
+    await proxySession.release()
+    await pool.disposeAll()
   })
 })

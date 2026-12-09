@@ -11,12 +11,15 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
   AcpRuntimeClient,
+  isAcpAuthError,
+  isAuthRequired,
   type AcpCatalogSnapshot,
   type AcpRuntimeOptions,
   type AcpSessionHandle,
@@ -29,6 +32,8 @@ import { resolveRuntimeLaunchPlan, type ResolvedRuntimeLaunchPlan } from './prof
 const DEFAULT_POOL_IDLE_EVICT_MS = 15 * 60_000
 const LEGACY_PREDECESSOR_POLL_MS = 100
 const AGY_DATA_DIR_FLAGS = new Set(['--app-data-dir', '--app_data_dir', '--gemini-dir', '--gemini_dir'])
+const AGY_OAUTH_TOKEN_FILENAME = 'antigravity-oauth-token'
+const AGY_OAUTH_METHOD_RE = /^oauth(?:[-_]|$)/i
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
 const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -37,10 +42,12 @@ const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
  * lossless hot-reloads. Bump whenever `AcpRuntimeClient`, `AcpSessionHandle`, or
  * critical child launch environment invariants change (v2 added `steerTurn()` +
  * mutable factory rebind + `retireAllEntries()`; v3 enforces identity-shims PATH,
- * shell PATH hooks, mutable launch-plan rebind, and stale-env entry retirement) so
- * older pools drain gracefully instead of pinning stale code or stale PATH.
+ * shell PATH hooks, mutable launch-plan rebind, and stale-env entry retirement;
+ * v4 mirrors host file-based OAuth credentials into isolated `agy` directories and
+ * immediately evicts unauthenticated/failed cold pool entries) so older pools drain
+ * gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 3
+export const ACP_POOL_PROTOCOL_VERSION = 4
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain
@@ -121,6 +128,62 @@ export function syncAgyBaseSettings(geminiDir: string, appDataDirName: string): 
     writeFileSync(targetPath, sourceContent, { mode: 0o600 })
   } catch {
     // Non-fatal: Antigravity falls back to defaults if settings cannot be mirrored.
+  }
+}
+
+function shouldSyncAgyOAuthToken(authMethodId?: string): boolean {
+  const clean = authMethodId?.trim()
+  return !clean || AGY_OAUTH_METHOD_RE.test(clean)
+}
+
+/**
+ * Atomically mirror host `~/.gemini/antigravity-cli/antigravity-oauth-token` into
+ * an isolated OAuth `agy` app-data-dir when the isolated copy is missing, empty, or
+ * older than the host token. Preserves the source `mtime` so newer tokens refreshed
+ * inside the isolated pool are never overwritten by an older host copy.
+ */
+export function syncAgyOAuthToken(geminiDir: string, appDataDirName: string): boolean {
+  if (!appDataDirName || appDataDirName === 'antigravity-cli') return false
+  const hostTokenPath = join(geminiDir, 'antigravity-cli', AGY_OAUTH_TOKEN_FILENAME)
+  if (!isRegularFile(hostTokenPath)) return false
+
+  let tmpPath: string | undefined
+  try {
+    const sourceStat = statSync(hostTokenPath)
+    if (sourceStat.size === 0) return false
+    const sourceBuf = readFileSync(hostTokenPath)
+    if (sourceBuf.length === 0) return false
+
+    const targetDir = join(geminiDir, appDataDirName)
+    const targetPath = join(targetDir, AGY_OAUTH_TOKEN_FILENAME)
+    if (isRegularFile(targetPath)) {
+      const targetStat = statSync(targetPath)
+      const targetBuf = readFileSync(targetPath)
+      if (targetBuf.equals(sourceBuf)) return false
+      if (targetBuf.length > 0 && targetStat.mtimeMs >= sourceStat.mtimeMs) return false
+    }
+
+    mkdirSync(targetDir, { recursive: true })
+    tmpPath = join(
+      targetDir,
+      `.${AGY_OAUTH_TOKEN_FILENAME}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`,
+    )
+    writeFileSync(tmpPath, sourceBuf, { mode: 0o600 })
+    chmodSync(tmpPath, 0o600)
+    try {
+      utimesSync(tmpPath, sourceStat.atime, sourceStat.mtime)
+    } catch {
+      // Non-fatal: keep file synced even on filesystems that reject utimes.
+    }
+    renameSync(tmpPath, targetPath)
+    tmpPath = undefined
+    return true
+  } catch {
+    // Non-fatal: Antigravity falls back to OS keyring or reports auth_required.
+    if (tmpPath) {
+      rmSync(tmpPath, { force: true })
+    }
+    return false
   }
 }
 
@@ -481,7 +544,20 @@ export class AcpRuntimePool {
         },
       }
     } catch (err) {
-      this.onSessionReleased(entry)
+      const isEmptyEntry =
+        entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0
+      const shouldEvictEntry =
+        isEmptyEntry &&
+        (!entry.client.isConnected ||
+          !entry.client.cachedCatalog ||
+          isAcpAuthError(err) ||
+          isAuthRequired(err))
+      if (shouldEvictEntry) {
+        entry.retired = true
+        await this.closeEntry(entry)
+      } else {
+        this.onSessionReleased(entry)
+      }
       throw err
     }
   }
@@ -717,6 +793,9 @@ export class AcpRuntimePool {
       )
       const geminiDir = resolveAgyGeminiDir(env)
       syncAgyBaseSettings(geminiDir, appDataDirName)
+      if (shouldSyncAgyOAuthToken(plan.authMethodId)) {
+        syncAgyOAuthToken(geminiDir, appDataDirName)
+      }
       args = [...args, '--app-data-dir', appDataDirName]
       if (opts.ephemeralTag) {
         cleanupDir = join(geminiDir, appDataDirName)

@@ -1,6 +1,7 @@
 import { JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
 import { mergeConfigOptionsSnapshot, normalizeModelAndThought } from './catalog-state.js'
 import {
+  AcpAuthError,
   AcpRpcError,
   isAuthRequired,
   isMethodNotFound,
@@ -36,6 +37,13 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 /** `initialize` also covers process cold start (e.g. `npx` fetching the agent package). */
 const STARTUP_TIMEOUT_MS = 5 * 60_000
 const CLOSE_SESSION_TIMEOUT_MS = 3_000
+/**
+ * Cap for implicit fallback `authenticate` calls on interactive OAuth methods
+ * (e.g. `oauth-personal`). Silent local credential loads finish within seconds;
+ * hanging beyond this indicates a browser OAuth prompt that cannot finish headlessly.
+ */
+const AUTO_OAUTH_FALLBACK_TIMEOUT_MS = 15_000
+const INTERACTIVE_OAUTH_METHOD_RE = /^oauth(?:[-_]|$)/i
 /**
  * Default inactivity timeout for an in-flight `session/prompt` turn.
  * Unlike a fixed wall-clock deadline, this timer resets on every `session/update`
@@ -193,13 +201,17 @@ export class AcpRuntimeClient {
   }
 
   async authenticate(methodId: string): Promise<void> {
+    await this.authenticateInternal(methodId)
+  }
+
+  private async authenticateInternal(methodId: string, timeoutMs?: number): Promise<void> {
     const clean = methodId.trim()
     if (!clean) return
     while (this.authPromise) {
       await this.authPromise.catch(() => {})
     }
     if (this.authenticatedMethodId === clean && this.isConnected) return
-    const pendingAuth = this.performAuthenticate(clean).finally(() => {
+    const pendingAuth = this.performAuthenticate(clean, timeoutMs).finally(() => {
       if (this.authPromise === pendingAuth) {
         this.authPromise = undefined
       }
@@ -347,13 +359,30 @@ export class AcpRuntimeClient {
     }
   }
 
-  private async performAuthenticate(clean: string): Promise<void> {
+  private async performAuthenticate(clean: string, timeoutMs?: number): Promise<void> {
     const init = await this.initialize()
     if (init.authMethods.length > 0 && !init.authMethods.some((m) => m.id === clean)) {
       const supported = init.authMethods.map((m) => m.id).join(', ')
       throw new Error(`${this.label} unsupported authMethod "${clean}" (available: ${supported})`)
     }
-    await this.request('authenticate', { methodId: clean })
+    const effectiveTimeoutMs = timeoutMs ?? this.requestTimeoutMs
+    try {
+      await this.request('authenticate', { methodId: clean }, effectiveTimeoutMs)
+    } catch (err) {
+      if (this.closed) throw err
+      const rawMessage = err instanceof Error ? err.message : String(err)
+      const timedOut = /RPC "authenticate" timed out/i.test(rawMessage)
+      if (timedOut) {
+        throw new AcpAuthError(
+          `${this.label} authentication ("${clean}") timed out after ${effectiveTimeoutMs}ms: headless runtime appears signed out (complete local sign-in for "${this.command}" or configure an API key profile)`,
+          { methodId: clean, timedOut: true, cause: err },
+        )
+      }
+      throw new AcpAuthError(
+        `${this.label} authentication ("${clean}") failed: ${rawMessage}`,
+        { methodId: clean, timedOut: false, cause: err },
+      )
+    }
     this.authenticatedMethodId = clean
   }
 
@@ -361,7 +390,7 @@ export class AcpRuntimeClient {
     const init = await this.initialize()
     const targetAuthMethod = options.authMethodId?.trim() || this.defaultAuthMethodId
     if (targetAuthMethod && this.authenticatedMethodId !== targetAuthMethod) {
-      await this.authenticate(targetAuthMethod)
+      await this.authenticateInternal(targetAuthMethod)
     }
     const sessionCwd = options.cwd?.trim() || this.cwd
     const sessionMeta =
@@ -385,7 +414,10 @@ export class AcpRuntimeClient {
       this.logger(
         `${this.label} session open requires authentication; retrying with default authMethod "${fallbackAuthMethod}"`,
       )
-      await this.authenticate(fallbackAuthMethod)
+      const fallbackTimeoutMs = INTERACTIVE_OAUTH_METHOD_RE.test(fallbackAuthMethod)
+        ? Math.min(this.requestTimeoutMs, AUTO_OAUTH_FALLBACK_TIMEOUT_MS)
+        : undefined
+      await this.authenticateInternal(fallbackAuthMethod, fallbackTimeoutMs)
       opened = await open()
     }
 

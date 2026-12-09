@@ -374,6 +374,7 @@ export {
   hasAgyDataDirFlag,
   resolveDefaultInstanceScopeKey,
   syncAgyBaseSettings,
+  syncAgyOAuthToken,
   type AcpPoolClientLike,
   type AcpRuntimePoolOptions,
 } from './runtime/acp-pool.js'

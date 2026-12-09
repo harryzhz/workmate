@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  AcpAuthError,
   AcpRpcError,
   AcpRuntimeClient,
   DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS,
   DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
   MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS,
   computeEffectiveIdleTimeoutMs,
+  isAcpAuthError,
   normalizeAcpPermissionRequest,
   normalizeAcpSessionUpdate,
   parseAcpCatalog,
@@ -1177,6 +1179,82 @@ describe('AcpRuntimeClient model config options', () => {
     await expect(explicitClient.startOrResume()).rejects.toMatchObject({ code: -32000 })
     expect(explicitTransport.sent.map((m) => m.method)).toEqual(['initialize', 'authenticate', 'session/new'])
     await explicitClient.close()
+  })
+
+  it('fails fast with AcpAuthError when auto-fallback interactive OAuth authenticate hangs or errors', async () => {
+    vi.useFakeTimers()
+    try {
+      const hangingTransport = new MockAcpTransport((msg, t) => {
+        if (msg.method === 'initialize') {
+          t.emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+            },
+          })
+        } else if (msg.method === 'session/new') {
+          t.emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32000, message: 'Authentication required' },
+          })
+        }
+        // Intentionally never respond to `authenticate` (simulating headless browser OAuth wait)
+      })
+
+      const client = new AcpRuntimeClient({
+        cwd: '/repo',
+        command: 'agy',
+        args: ['acp', '--stdio'],
+        transportFactory: () => hangingTransport,
+      })
+
+      const pending = client.startOrResume().catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(15_000)
+      const err = await pending
+      expect(isAcpAuthError(err)).toBe(true)
+      expect(err).toBeInstanceOf(AcpAuthError)
+      if (isAcpAuthError(err)) {
+        expect(err.methodId).toBe('oauth-personal')
+        expect(err.timedOut).toBe(true)
+        expect(err.message).toMatch(/authentication \("oauth-personal"\) timed out after 15000ms/)
+        expect(err.message).toMatch(/signed out/i)
+      }
+      await client.close()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // Explicit RPC error during authenticate also wraps into AcpAuthError (timedOut=false)
+    const failingTransport = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }] },
+        })
+      } else if (msg.method === 'session/new') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } })
+      } else if (msg.method === 'authenticate') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'Sign-in timed out.' } })
+      }
+    })
+    const failingClient = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agy',
+      args: ['acp', '--stdio'],
+      transportFactory: () => failingTransport,
+    })
+    const rpcErr = await failingClient.startOrResume().catch((e: unknown) => e)
+    expect(isAcpAuthError(rpcErr)).toBe(true)
+    if (isAcpAuthError(rpcErr)) {
+      expect(rpcErr.methodId).toBe('oauth-personal')
+      expect(rpcErr.timedOut).toBe(false)
+      expect(rpcErr.message).toContain('Sign-in timed out.')
+    }
+    await failingClient.close()
   })
 
   it('forwards sessionMeta as _meta on session/new, session/resume, and session/load', async () => {
