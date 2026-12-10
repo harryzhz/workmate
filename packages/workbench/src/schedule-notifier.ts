@@ -15,6 +15,8 @@ import {
   composeSystemReminder,
   expandWorkingDir,
   inspectWorkday,
+  isSilentReplySentinel,
+  normalizeReplyText,
   resolveEffectiveAgentRuntime,
   resolveEffectiveWorkingDir,
   type ScheduleTargetContextItem,
@@ -170,6 +172,30 @@ export interface SentScheduleMessageRef {
   readonly rootId?: string
 }
 
+export type ScheduleStagePendingHandoffResult =
+  | { readonly status: 'not_active' }
+  | { readonly status: 'staged'; readonly replacedPrevious?: boolean }
+  | {
+      readonly status: 'rejected'
+      readonly code:
+        | 'schedule_handoff_disabled'
+        | 'schedule_handoff_target_mismatch'
+        | 'schedule_handoff_p2p_forbidden'
+        | 'schedule_turn_silenced'
+      readonly reason: string
+      readonly httpStatus: 400 | 403 | 409
+    }
+
+export type ScheduleSilenceTurnResult =
+  | { readonly matched: false }
+  | {
+      readonly matched: true
+      readonly silenced: false
+      readonly blockedByUnsentReply: true
+      readonly unsentReplyText: string
+    }
+  | { readonly matched: true; readonly silenced: true }
+
 export interface ScheduleDeliveryHost {
   readonly ctx: Context
   readonly store: LarkBridgeStore
@@ -307,7 +333,67 @@ export class ScheduleNotifier {
   }
 
   getActiveSessionContext(sessionId: string): ActiveScheduleSessionContext | undefined {
-    return this.activeSessionContexts.get(sessionId)
+    const ctx = this.activeSessionContexts.get(sessionId)
+    if (!ctx) return undefined
+    const explicit = this.host.store.getScheduleBinding(ctx.scheduleId)
+    if (explicit && !explicit.enabled) return undefined
+    if (explicit && explicit.targets.length > 0 && explicit.targets !== ctx.targets) {
+      return {
+        ...ctx,
+        deliveryMode: explicit.deliveryMode,
+        notifyOn: explicit.notifyOn,
+        sendIntermediateMessages: Boolean(explicit.sendIntermediateMessages),
+        targets: explicit.targets,
+      }
+    }
+    return ctx
+  }
+
+  hasActiveTurn(sessionId: string): boolean {
+    if (this.isStopped()) return false
+    const sid = sessionId.trim()
+    if (!sid) return false
+    return Boolean(this.findActiveTurnForSession(sid))
+  }
+
+  isSessionTurnSilenced(sessionId: string): boolean {
+    if (this.isStopped()) return false
+    const sid = sessionId.trim()
+    if (!sid) return false
+    return Boolean(this.findActiveTurnForSession(sid)?.silencedByControl)
+  }
+
+  markSessionTurnSilent(
+    sessionId: string,
+    reason?: string,
+    options?: { readonly force?: boolean },
+  ): ScheduleSilenceTurnResult {
+    if (this.isStopped()) return { matched: false }
+    const sid = sessionId.trim()
+    if (!sid) return { matched: false }
+    const activeTurn = this.findActiveTurnForSession(sid)
+    if (!activeTurn) return { matched: false }
+
+    if (!options?.force && activeTurn.sentMidTurnCount === 0) {
+      const terminalText = normalizeReplyText(activeTurn.replyTracker.result(), {
+        allowSilentSentinel: true,
+      })
+      const unsentReplyText = terminalText || activeTurn.fallbackStandaloneText?.trim() || ''
+      if (unsentReplyText) {
+        return {
+          matched: true,
+          silenced: false,
+          blockedByUnsentReply: true,
+          unsentReplyText,
+        }
+      }
+    }
+
+    activeTurn.silencedByControl = true
+    const trimmedReason = reason?.trim()
+    activeTurn.silenceReason = trimmedReason || undefined
+    activeTurn.pendingHandoff = undefined
+    return { matched: true, silenced: true }
   }
 
   stagePendingHandoff(
@@ -317,19 +403,24 @@ export class ScheduleNotifier {
       readonly chatId: string
       readonly handoff: PendingPeerHandoff
     },
-  ): {
-    readonly matched: boolean
-    readonly replacedPrevious?: boolean
-  } {
-    if (this.isStopped()) return { matched: false }
+  ): ScheduleStagePendingHandoffResult {
+    if (this.isStopped()) return { status: 'not_active' }
     const sid = sessionId.trim()
-    if (!sid) return { matched: false }
+    if (!sid) return { status: 'not_active' }
 
     const activeTurn = this.findActiveTurnForSession(sid)
-    if (!activeTurn) return { matched: false }
-    if (!this.isValidHandoffTargetForSession(sid, input.botId, input.chatId)) {
-      return { matched: false }
+    if (!activeTurn) return { status: 'not_active' }
+    if (activeTurn.silencedByControl) {
+      return {
+        status: 'rejected',
+        code: 'schedule_turn_silenced',
+        reason: '当前定时任务轮次已通过 workmate silence 标记静默，禁止再暂存交棒',
+        httpStatus: 409,
+      }
     }
+
+    const rejection = this.validateHandoffTargetForSession(sid, input.botId, input.chatId)
+    if (rejection) return rejection
 
     const hadPrevious = Boolean(activeTurn.pendingHandoff)
     activeTurn.pendingHandoff = {
@@ -338,7 +429,7 @@ export class ScheduleNotifier {
       pending: input.handoff,
     }
     return {
-      matched: true,
+      status: 'staged',
       ...(hadPrevious ? { replacedPrevious: true } : {}),
     }
   }
@@ -363,30 +454,51 @@ export class ScheduleNotifier {
     return latest
   }
 
-  private isValidHandoffTargetForSession(
+  private validateHandoffTargetForSession(
     sessionId: string,
     botId: string,
     chatId: string,
-  ): boolean {
+  ): Extract<ScheduleStagePendingHandoffResult, { readonly status: 'rejected' }> | undefined {
     const cleanBotId = botId.trim()
     const cleanChatId = chatId.trim()
-    if (!cleanBotId || !cleanChatId) return false
+    if (!cleanBotId || !cleanChatId) {
+      return {
+        status: 'rejected',
+        code: 'schedule_handoff_target_mismatch',
+        reason: '缺少有效的定时任务目标 botId 或 chatId，已拒绝暂存交棒',
+        httpStatus: 403,
+      }
+    }
 
-    const sessionCtx = this.activeSessionContexts.get(sessionId)
-    if (sessionCtx) {
-      const matched = sessionCtx.targets.find(
-        (t) => t.botId === cleanBotId && t.chatId === cleanChatId,
-      )
-      if (!matched) return false
-      return !this.isTargetP2p(matched)
+    const rawSessionCtx = this.activeSessionContexts.get(sessionId)
+    if (rawSessionCtx) {
+      const liveExplicit = this.host.store.getScheduleBinding(rawSessionCtx.scheduleId)
+      if (liveExplicit && !liveExplicit.enabled) {
+        return {
+          status: 'rejected',
+          code: 'schedule_handoff_disabled',
+          reason: '当前定时任务的飞书通知绑定已关闭，禁止暂存交棒',
+          httpStatus: 403,
+        }
+      }
+      const effectiveTargets =
+        liveExplicit && liveExplicit.targets.length > 0 ? liveExplicit.targets : rawSessionCtx.targets
+      return this.matchAllowedHandoffTarget(effectiveTargets, cleanBotId, cleanChatId)
     }
 
     const scheduleId = this.sessionScheduleIds.get(sessionId)
     if (scheduleId) {
       const explicit = this.host.store.getScheduleBinding(scheduleId)
-      if (explicit && !explicit.enabled) return false
+      if (explicit && !explicit.enabled) {
+        return {
+          status: 'rejected',
+          code: 'schedule_handoff_disabled',
+          reason: '当前定时任务的飞书通知绑定已关闭，禁止暂存交棒',
+          httpStatus: 403,
+        }
+      }
       const inferred = this.inferredOriginById.get(scheduleId)
-      const knownTargets: readonly LarkScheduleTarget[] | undefined =
+      const knownTargets: readonly LarkScheduleTarget[] =
         explicit && explicit.targets.length > 0
           ? explicit.targets
           : inferred
@@ -397,17 +509,49 @@ export class ScheduleNotifier {
                   ...(inferred.chatType ? { chatType: inferred.chatType } : {}),
                 },
               ]
-            : undefined
-      if (knownTargets) {
-        const matched = knownTargets.find(
-          (t) => t.botId === cleanBotId && t.chatId === cleanChatId,
-        )
-        if (!matched) return false
-        return !this.isTargetP2p(matched)
+            : []
+      if (knownTargets.length === 0) {
+        return {
+          status: 'rejected',
+          code: 'schedule_handoff_disabled',
+          reason: '当前定时任务未绑定有效的飞书群聊通知目标，禁止暂存交棒',
+          httpStatus: 403,
+        }
       }
+      return this.matchAllowedHandoffTarget(knownTargets, cleanBotId, cleanChatId)
     }
 
-    return !this.isTargetP2p({ botId: cleanBotId, chatId: cleanChatId })
+    return {
+      status: 'rejected',
+      code: 'schedule_handoff_target_mismatch',
+      reason: '无法确认当前定时任务的绑定群聊归属，已按 fail-closed 原则拒绝暂存交棒',
+      httpStatus: 403,
+    }
+  }
+
+  private matchAllowedHandoffTarget(
+    targets: readonly LarkScheduleTarget[],
+    botId: string,
+    chatId: string,
+  ): Extract<ScheduleStagePendingHandoffResult, { readonly status: 'rejected' }> | undefined {
+    const matched = targets.find((t) => t.botId === botId && t.chatId === chatId)
+    if (!matched) {
+      return {
+        status: 'rejected',
+        code: 'schedule_handoff_target_mismatch',
+        reason: '目标群聊或智能体不属于当前定时任务的绑定范围，已拒绝暂存交棒',
+        httpStatus: 403,
+      }
+    }
+    if (this.isTargetP2p(matched)) {
+      return {
+        status: 'rejected',
+        code: 'schedule_handoff_p2p_forbidden',
+        reason: '私聊（P2P）定时任务不支持多智能体协作交棒',
+        httpStatus: 400,
+      }
+    }
+    return undefined
   }
 
   private isTargetP2p(target: LarkScheduleTarget): boolean {
@@ -580,6 +724,9 @@ export class ScheduleNotifier {
       session,
     )
     const reminderBlocks: string[] = []
+    if (scheduleIds.length > 0) {
+      this.activeSessionContexts.delete(sessionId)
+    }
     for (const scheduleId of scheduleIds) {
       const built = this.buildScheduleReminderSync(sessionId, scheduleId)
       if (built) reminderBlocks.push(built)
@@ -1374,7 +1521,21 @@ export class ScheduleNotifier {
       if (turnNum === undefined) return
       const active = this.activeTurns.get(`${sid}:${turnNum}`)
       if (!active) return
+      const prevTerminal = normalizeReplyText(active.replyTracker.result(), {
+        allowSilentSentinel: true,
+      })
       active.replyTracker.onEvent(event)
+      const nextRaw = active.replyTracker.result()
+      const nextTerminal = normalizeReplyText(nextRaw, { allowSilentSentinel: true })
+      if (
+        prevTerminal &&
+        !nextTerminal &&
+        !isSilentReplySentinel(nextRaw) &&
+        active.sentMidTurnCount === 0 &&
+        !this.getActiveSessionContext(sid)?.sendIntermediateMessages
+      ) {
+        active.fallbackStandaloneText = prevTerminal
+      }
       return
     }
     if (event.type === 'turn/end') {

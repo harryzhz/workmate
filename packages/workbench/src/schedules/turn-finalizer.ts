@@ -36,6 +36,8 @@ export interface ActiveScheduleTurn {
   sentMidTurnCount: number
   fallbackStandaloneText?: string
   pendingHandoff?: StagedSchedulePeerHandoff
+  silencedByControl?: boolean
+  silenceReason?: string
 }
 
 export interface ScheduleTurnDeliveryContext {
@@ -91,9 +93,9 @@ export async function deliverIntermediateScheduledStep(
   stepText: string,
   kind: 'intermediate' | 'standalone',
 ): Promise<void> {
-  if (ctx.isStopped()) return
+  if (ctx.isStopped() || turn.silencedByControl) return
   const entry = await ctx.findMatchingSchedule(turn.messageId, session.id)
-  if (!entry || ctx.isStopped()) return
+  if (!entry || ctx.isStopped() || turn.silencedByControl) return
   const explicit = ctx.host.store.getScheduleBinding(entry.id)
   if (explicit && !explicit.enabled) return
   if (!explicit?.sendIntermediateMessages) {
@@ -157,6 +159,8 @@ async function shouldSkipNonErrorDelivery(input: {
   readonly replyText: string
   readonly sentMidTurnCount: number
   readonly latencyMs: number
+  readonly silencedByControl?: boolean
+  readonly silenceReason?: string
 }): Promise<boolean> {
   const {
     ctx,
@@ -169,7 +173,36 @@ async function shouldSkipNonErrorDelivery(input: {
     replyText,
     sentMidTurnCount,
     latencyMs,
+    silencedByControl,
+    silenceReason,
   } = input
+
+  if (silencedByControl) {
+    ctx.host.store.recordMetric({
+      botId: primaryTarget.botId,
+      chatId: primaryTarget.chatId,
+      sessionId: session.id,
+      trigger: 'schedule',
+      ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
+      silenceSource: 'control',
+      kind: 'silent_skip',
+      latencyMs,
+    })
+    ctx.host.store.recordEvent({
+      botId: primaryTarget.botId,
+      chatId: primaryTarget.chatId,
+      sessionId: session.id,
+      durationMs: latencyMs,
+      kind: 'silent_skip',
+      summary: silenceReason
+        ? `自动化任务「${entry.title}」工具显式静默：${silenceReason}`
+        : `自动化任务「${entry.title}」工具显式静默，已跳过通知`,
+    })
+    if (entry.target.kind === 'new') {
+      await ctx.host.workspaces.archiveSession(session.id)
+    }
+    return true
+  }
 
   if (explicit?.skipNonWorkdays) {
     const dayInfo = inspectWorkday(new Date())
@@ -413,6 +446,8 @@ export async function finalizeScheduledTurn(
       replyText,
       sentMidTurnCount: turn.sentMidTurnCount,
       latencyMs,
+      ...(turn.silencedByControl ? { silencedByControl: true } : {}),
+      ...(turn.silenceReason ? { silenceReason: turn.silenceReason } : {}),
     }))
   ) {
     return

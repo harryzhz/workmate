@@ -292,6 +292,7 @@ function createCollabHarness(options?: {
   const bus = createFakeEventBus(entries)
   const inbound = {
     getExecutingTurnContext: vi.fn(() => undefined),
+    markSessionTurnSilent: vi.fn(() => ({ matched: false, allowSilent: false })),
     stagePendingHandoff: vi.fn(() => ({ matched: false, finalRoundBlocked: false })),
     isSessionInFinalCollabRound: vi.fn(() => false),
     handleInbound: vi.fn(
@@ -377,6 +378,7 @@ function createCollabHarness(options?: {
     peerCollab,
     localBus,
     inbound,
+    workspaces,
     connections,
     transportA,
     transportB,
@@ -861,7 +863,7 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
           stagedAtMs: Date.now(),
         },
       })
-      expect(stagedDirect).toEqual({ matched: true })
+      expect(stagedDirect).toEqual({ status: 'staged' })
 
       h.emit('session/event', session, {
         type: 'assistant/message',
@@ -1083,7 +1085,7 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
           chatId: 'oc_team',
           handoff: pending,
         }),
-      ).toEqual({ matched: true })
+      ).toEqual({ status: 'staged' })
 
       if (scenario.assistantText !== undefined) {
         bus.emit('session/event', session, {
@@ -1305,7 +1307,7 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
     }
   })
 
-  it('fails closed in ScheduleNotifier.stagePendingHandoff on mismatched target, p2p target, missing active turn, or stopped notifier', async () => {
+  it('fails closed in ScheduleNotifier.stagePendingHandoff and never falls back to Feishu on rejected active schedule turns', async () => {
     const h = createCollabHarness()
     try {
       h.store.upsertScheduleBinding({
@@ -1327,14 +1329,15 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
         stagedAtMs: Date.now(),
       }
 
-      // No active turn yet
+      // No active turn yet -> not_active
+      expect(h.notifier.hasActiveTurn('sess-fc')).toBe(false)
       expect(
         h.notifier.stagePendingHandoff('sess-fc', {
           botId: 'bot-a',
           chatId: 'oc_team',
           handoff: pending,
         }),
-      ).toEqual({ matched: false })
+      ).toEqual({ status: 'not_active' })
 
       const session = { id: 'sess-fc', header: { cwd: h.dir } } as unknown as Session
       h.notifier.enrichScheduleUserMessage('sess-fc', makeScheduleFramingMessage('sched-collab'), session)
@@ -1343,26 +1346,68 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
         type: 'user/message',
         data: { id: 'msg-fc-1', source: { kind: 'schedule' } },
       } as unknown as SessionEvent)
+      expect(h.notifier.hasActiveTurn('sess-fc')).toBe(true)
 
-      // Mismatched chatId
+      // Mismatched chatId -> rejected (403) and PeerCollabService must throw instead of falling back to Feishu
       expect(
         h.notifier.stagePendingHandoff('sess-fc', {
           botId: 'bot-a',
-          chatId: 'oc_other',
+          chatId: 'oc_ops',
           handoff: pending,
         }),
-      ).toEqual({ matched: false })
+      ).toMatchObject({
+        status: 'rejected',
+        code: 'schedule_handoff_target_mismatch',
+        httpStatus: 403,
+      })
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-fc',
+          botId: 'bot-a',
+          chatId: 'oc_ops',
+          to: 'Beta',
+          summary: '越界尝试不应降级发飞书',
+          enforceCliScope: false,
+        }),
+      ).rejects.toMatchObject({
+        code: 'schedule_handoff_target_mismatch',
+        status: 403,
+      })
+      expect(h.sentProactive).toHaveLength(0)
 
-      // Mismatched botId
+      // Mismatched botId -> rejected (403)
       expect(
         h.notifier.stagePendingHandoff('sess-fc', {
           botId: 'bot-b',
           chatId: 'oc_team',
           handoff: pending,
         }),
-      ).toEqual({ matched: false })
+      ).toMatchObject({
+        status: 'rejected',
+        code: 'schedule_handoff_target_mismatch',
+        httpStatus: 403,
+      })
 
-      // P2P schedule target rejected fail-closed
+      // Active schedule turn with neither activeSessionContexts nor sessionScheduleIds -> strict fail-closed
+      const orphanSession = { id: 'sess-orphan-sched', header: { cwd: h.dir } } as unknown as Session
+      h.emit('session/event', orphanSession, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+      h.emit('session/event', orphanSession, {
+        type: 'user/message',
+        data: { id: 'msg-orphan-1', source: { kind: 'schedule' } },
+      } as unknown as SessionEvent)
+      expect(
+        h.notifier.stagePendingHandoff('sess-orphan-sched', {
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          handoff: pending,
+        }),
+      ).toMatchObject({
+        status: 'rejected',
+        code: 'schedule_handoff_target_mismatch',
+        httpStatus: 403,
+      })
+
+      // P2P schedule target rejected fail-closed (400)
       h.store.upsertScheduleBinding({
         scheduleId: 'sched-p2p-fc',
         enabled: true,
@@ -1387,25 +1432,578 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
           chatId: 'oc_p2p_fc',
           handoff: pending,
         }),
-      ).toEqual({ matched: false })
+      ).toMatchObject({
+        status: 'rejected',
+        code: 'schedule_handoff_p2p_forbidden',
+        httpStatus: 400,
+      })
 
-      // Matching target succeeds while running, then fails closed after stop()
+      // Matching target succeeds while running, then returns not_active after stop()
       expect(
         h.notifier.stagePendingHandoff('sess-fc', {
           botId: 'bot-a',
           chatId: 'oc_team',
           handoff: pending,
         }),
-      ).toEqual({ matched: true })
+      ).toEqual({ status: 'staged' })
 
       h.notifier.stop()
+      expect(h.notifier.hasActiveTurn('sess-fc')).toBe(false)
       expect(
         h.notifier.stagePendingHandoff('sess-fc', {
           botId: 'bot-a',
           chatId: 'oc_team',
           handoff: pending,
         }),
-      ).toEqual({ matched: false })
+      ).toEqual({ status: 'not_active' })
+    } finally {
+      h.notifier.stop()
+      h.store.close()
+    }
+  })
+
+  it('prioritizes active scheduled turns over historical route_bindings in resolveAgentContext and fails closed when schedule binding is disabled', async () => {
+    const h = createCollabHarness({
+      sendReplyResult: { messageId: 'om_turn2_card' },
+    })
+    try {
+      // Historical route_binding from Turn 1 (old card om_turn1_card in oc_team)
+      h.store.upsertBinding({
+        routeKey: 'cli_a:oc_team:om_turn1_card',
+        botId: 'bot-a',
+        botName: 'Alpha',
+        larkAppId: 'cli_a',
+        chatType: 'group',
+        chatId: 'oc_team',
+        chatName: '研发协作群',
+        workspaceName: 'Alpha',
+        sessionId: 'sess-reused-sched',
+        agentPreset: 'codex',
+        workingDir: h.dir,
+        trigger: 'schedule',
+        createdAtMs: 1000,
+        lastActivityMs: 1000,
+      })
+
+      // Turn 2 of this schedule now targets oc_ops (different from Turn 1's historical binding)
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_ops' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      await h.notifier.refreshScheduleContextCache()
+
+      const session = { id: 'sess-reused-sched', header: { cwd: h.dir } } as unknown as Session
+      ;(h.entries[0] as { lastDelivery?: unknown }).lastDelivery = {
+        scheduledAt: '2026-11-24T01:00:00.000Z',
+        deliveredAt: '2026-11-24T01:00:01.000Z',
+        messageId: 'msg-reused-turn2',
+        targetSessionId: 'sess-reused-sched',
+      }
+      h.notifier.enrichScheduleUserMessage(
+        'sess-reused-sched',
+        makeScheduleFramingMessage('sched-collab'),
+        session,
+      )
+      h.emit('session/event', session, { type: 'turn/start', data: { turn: 2 } } as unknown as SessionEvent)
+      h.emit('session/event', session, {
+        type: 'user/message',
+        data: { id: 'msg-reused-turn2', source: { kind: 'schedule' } },
+      } as unknown as SessionEvent)
+
+      // 1. During active Turn 2, resolveAgentContext MUST return schedule_session (not stale route_bindings)
+      const activeCtx = h.facade.resolveAgentContext('sess-reused-sched')
+      expect(activeCtx).toMatchObject({
+        bound: true,
+        source: 'schedule_session',
+        botId: 'bot-a',
+        chatId: 'oc_ops',
+      })
+      expect(activeCtx.replyToMessageId).toBeUndefined()
+      expect(activeCtx.scheduleContext?.scheduleId).toBe('sched-collab')
+
+      // 2. If schedule binding is disabled mid-turn, resolveAgentContext MUST fail closed (NOT fall back to historical route_bindings),
+      //    and direct stageOrDispatchHandoff must also reject fail-closed without sending Feishu messages.
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: false,
+        targets: [{ botId: 'bot-a', chatId: 'oc_ops' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      const disabledCtx = h.facade.resolveAgentContext('sess-reused-sched')
+      expect(disabledCtx.bound).toBe(false)
+      expect(disabledCtx.source).toBeUndefined()
+
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-reused-sched',
+          to: 'Beta',
+          summary: '绑定关闭不应走旧路由',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_missing_session', status: 400 })
+
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-reused-sched',
+          botId: 'bot-a',
+          chatId: 'oc_ops',
+          to: 'Beta',
+          summary: '绑定关闭不应降级发飞书',
+          enforceCliScope: false,
+        }),
+      ).rejects.toMatchObject({ code: 'schedule_handoff_disabled', status: 403 })
+      expect(h.sentProactive).toHaveLength(0)
+
+      // Re-enable binding, stage handoff, finish Turn 2 -> after Turn 2 ends, route_bindings resumes normally
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_ops' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      const staged = await h.peerCollab.stageOrDispatchHandoff({
+        sessionId: 'sess-reused-sched',
+        to: 'Beta',
+        summary: '第2轮交棒到 oc_ops',
+        enforceCliScope: true,
+      })
+      expect(staged).toMatchObject({ staged: true, chatId: 'oc_ops' })
+
+      h.emit('session/event', session, {
+        type: 'assistant/message',
+        data: { turn: 2, step: 1, message: { content: [{ type: 'text', text: '第2轮巡检完成。' }] } },
+      } as unknown as SessionEvent)
+      h.emit('session/event', session, {
+        type: 'turn/end',
+        data: { turn: 2, reason: { kind: 'complete' } },
+      } as unknown as SessionEvent)
+
+      await vi.waitFor(() => {
+        expect(h.sentReplies).toHaveLength(1)
+      })
+      expect(h.notifier.hasActiveTurn('sess-reused-sched')).toBe(false)
+
+      // Post-turn: follow-up conversation resolves from route_bindings normally
+      const postTurnCtx = h.facade.resolveAgentContext('sess-reused-sched')
+      expect(postTurnCtx).toMatchObject({
+        bound: true,
+        source: 'session_binding',
+      })
+    } finally {
+      h.notifier.stop()
+      h.store.close()
+    }
+  })
+
+  it('routes multi-target broadcast schedules under enforceCliScope with explicit target disambiguation and fail-closed ambiguity/out-of-scope rejection', async () => {
+    const h = createCollabHarness()
+    // Return distinct card IDs per chatId
+    ;(h.transportA.sendReply as ReturnType<typeof vi.fn>).mockImplementation(
+      async (opts: SendLarkReplyOptions): Promise<SendLarkReplyResult> => {
+        h.sentReplies.push(opts)
+        return { messageId: `om_card_${opts.chatId}` }
+      },
+    )
+    // Enable bot-b on oc_ops too for local handoff verification
+    h.store.upsertGroup({
+      botId: 'bot-b',
+      chatId: 'oc_ops',
+      chatName: '值班广播群',
+      enabled: true,
+      collab: {
+        enabled: true,
+        coordinatorOpenId: 'ou_alpha',
+        maxHops: 6,
+        peers: [
+          {
+            openId: 'ou_alpha',
+            larkAppId: 'cli_a',
+            localBotId: 'bot-a',
+            name: 'Alpha',
+            roleSummary: '巡检统筹',
+            allowHandoff: true,
+            allowAsk: true,
+          },
+        ],
+      },
+    })
+
+    try {
+      // Multi-chat broadcast: oc_team + oc_ops (plus duplicate entry to verify dedup)
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: true,
+        targets: [
+          { botId: 'bot-a', chatId: 'oc_team' },
+          { botId: 'bot-a', chatId: 'oc_ops' },
+          { botId: 'bot-a', chatId: 'oc_ops' },
+        ],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      await h.notifier.refreshScheduleContextCache()
+
+      const session = { id: 'sess-broadcast-cli', header: { cwd: h.dir } } as unknown as Session
+      ;(h.entries[0] as { lastDelivery?: unknown }).lastDelivery = {
+        scheduledAt: '2026-11-24T01:00:00.000Z',
+        deliveredAt: '2026-11-24T01:00:01.000Z',
+        messageId: 'msg-broadcast-1',
+        targetSessionId: 'sess-broadcast-cli',
+      }
+      h.notifier.enrichScheduleUserMessage(
+        'sess-broadcast-cli',
+        makeScheduleFramingMessage('sched-collab'),
+        session,
+      )
+      h.emit('session/event', session, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+      h.emit('session/event', session, {
+        type: 'user/message',
+        data: { id: 'msg-broadcast-1', source: { kind: 'schedule' } },
+      } as unknown as SessionEvent)
+
+      // 1. Omitting --chat on a multi-chat broadcast MUST fail closed with 400 (never silently pick targets[0])
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-broadcast-cli',
+          to: 'Beta',
+          summary: '未指定目标群',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({
+        code: 'peer_ambiguous_schedule_target',
+        status: 400,
+      })
+
+      // 2. Passing an unbound group MUST fail closed with 403
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-broadcast-cli',
+          chatId: 'oc_plain',
+          to: 'Beta',
+          summary: '越界群',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({
+        code: 'peer_cross_scope_forbidden',
+        status: 403,
+      })
+
+      // 3. Explicitly passing the 2nd bound group (--chat oc_ops) succeeds and dispatches ONLY to oc_ops at Turn-End
+      const staged = await h.peerCollab.stageOrDispatchHandoff({
+        sessionId: 'sess-broadcast-cli',
+        chatId: 'oc_ops',
+        to: 'Beta',
+        summary: '请在值班群跟进告警',
+        enforceCliScope: true,
+      })
+      expect(staged).toMatchObject({
+        staged: true,
+        dispatched: false,
+        botId: 'bot-a',
+        chatId: 'oc_ops',
+      })
+
+      h.emit('session/event', session, {
+        type: 'assistant/message',
+        data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '广播巡检完成。' }] } },
+      } as unknown as SessionEvent)
+      h.emit('session/event', session, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'complete' } },
+      } as unknown as SessionEvent)
+
+      await vi.waitFor(() => {
+        expect(h.localInboundCalls).toHaveLength(1)
+      })
+      expect(h.localInboundCalls[0]!.msg).toMatchObject({
+        chatId: 'oc_ops',
+        rootId: 'om_card_oc_ops',
+        replyAnchorMessageId: 'om_card_oc_ops',
+      })
+
+      // 4. Same-chat multi-bot broadcast requires --bot disambiguation
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: true,
+        targets: [
+          { botId: 'bot-a', chatId: 'oc_team' },
+          { botId: 'bot-b', chatId: 'oc_team' },
+        ],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      const multiBotSession = { id: 'sess-multibot-cli', header: { cwd: h.dir } } as unknown as Session
+      h.notifier.enrichScheduleUserMessage(
+        'sess-multibot-cli',
+        makeScheduleFramingMessage('sched-collab'),
+        multiBotSession,
+      )
+      h.emit('session/event', multiBotSession, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+      h.emit('session/event', multiBotSession, {
+        type: 'user/message',
+        data: { id: 'msg-multibot-1', source: { kind: 'schedule' } },
+      } as unknown as SessionEvent)
+
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-multibot-cli',
+          chatId: 'oc_team',
+          to: 'Beta',
+          summary: '双 bot 未传 --bot',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({
+        code: 'peer_ambiguous_schedule_target',
+        status: 400,
+      })
+
+      const disambiguated = await h.peerCollab.stageOrDispatchHandoff({
+        sessionId: 'sess-multibot-cli',
+        botId: 'bot-a',
+        chatId: 'oc_team',
+        to: 'Beta',
+        summary: '明确指定 bot-a 与 oc_team',
+        enforceCliScope: true,
+      })
+      expect(disambiguated).toMatchObject({
+        staged: true,
+        botId: 'bot-a',
+        chatId: 'oc_team',
+      })
+    } finally {
+      h.notifier.stop()
+      h.store.close()
+    }
+  })
+
+  it('integrates workmate silence control plane for active scheduled turns with unsent reply protection, pendingHandoff clearing, and notifyOn=always suppression', async () => {
+    const h = createCollabHarness()
+    try {
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'always',
+      })
+      await h.notifier.refreshScheduleContextCache()
+
+      // Case 1: Direct silence without prior substantive output -> succeeds, blocks later handoff, skips card & archives new session
+      const s1 = { id: 'sess-silence-direct', header: { cwd: h.dir } } as unknown as Session
+      ;(h.entries[0] as { lastDelivery?: unknown }).lastDelivery = {
+        scheduledAt: '2026-11-24T01:00:00.000Z',
+        deliveredAt: '2026-11-24T01:00:01.000Z',
+        messageId: 'msg-sil-1',
+        targetSessionId: 'sess-silence-direct',
+      }
+      h.notifier.enrichScheduleUserMessage('sess-silence-direct', makeScheduleFramingMessage('sched-collab'), s1)
+      h.emit('session/event', s1, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+      h.emit('session/event', s1, {
+        type: 'user/message',
+        data: { id: 'msg-sil-1', source: { kind: 'schedule' } },
+      } as unknown as SessionEvent)
+
+      // Stage a handoff first, then silence -> staged handoff must be cleared immediately
+      const preSilenceStage = await h.peerCollab.stageOrDispatchHandoff({
+        sessionId: 'sess-silence-direct',
+        to: 'Beta',
+        summary: '静默前暂存的交棒应被清空',
+        enforceCliScope: true,
+      })
+      expect(preSilenceStage.staged).toBe(true)
+
+      const sil1 = h.facade.agentSilenceTurn({
+        sessionId: 'sess-silence-direct',
+        reason: '核查无异常',
+      })
+      expect(sil1).toMatchObject({
+        silenced: true,
+        source: 'schedule',
+        reason: '核查无异常',
+      })
+
+      // Attempting to stage or --immediate handoff after silence MUST fail closed (409)
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-silence-direct',
+          to: 'Beta',
+          summary: '静默后再交棒',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'schedule_turn_silenced', status: 409 })
+      await expect(
+        h.peerCollab.stageOrDispatchHandoff({
+          sessionId: 'sess-silence-direct',
+          to: 'Beta',
+          summary: '静默后再立即交棒',
+          immediate: true,
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'schedule_turn_silenced', status: 409 })
+
+      // Even with trailing explanation text and notifyOn='always', turn/end skips card & handoff
+      h.emit('session/event', s1, {
+        type: 'assistant/message',
+        data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '已静默，无须通知。' }] } },
+      } as unknown as SessionEvent)
+      h.emit('session/event', s1, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'complete' } },
+      } as unknown as SessionEvent)
+
+      await new Promise((r) => setTimeout(r, 40))
+      expect(h.sentReplies).toHaveLength(0)
+      expect(h.sentProactive).toHaveLength(0)
+      expect(h.localInboundCalls).toHaveLength(0)
+      const events1 = h.store.listEvents(10).filter((e) => e.sessionId === 'sess-silence-direct')
+      expect(events1.some((e) => e.kind === 'silent_skip' && e.summary.includes('核查无异常'))).toBe(true)
+      expect(h.workspaces.archiveSession).toHaveBeenCalledWith('sess-silence-direct')
+
+      // Case 1b: Intermediate step delivery (sendIntermediateMessages: true) is also suppressed after silence
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'always',
+        sendIntermediateMessages: true,
+      })
+      const sMid = { id: 'sess-silence-mid', header: { cwd: h.dir } } as unknown as Session
+      ;(h.entries[0] as { lastDelivery?: unknown }).lastDelivery = {
+        scheduledAt: '2026-11-24T01:30:00.000Z',
+        deliveredAt: '2026-11-24T01:30:01.000Z',
+        messageId: 'msg-sil-mid',
+        targetSessionId: 'sess-silence-mid',
+      }
+      h.notifier.enrichScheduleUserMessage('sess-silence-mid', makeScheduleFramingMessage('sched-collab'), sMid)
+      h.emit('session/event', sMid, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+      h.emit('session/event', sMid, {
+        type: 'user/message',
+        data: { id: 'msg-sil-mid', source: { kind: 'schedule' } },
+      } as unknown as SessionEvent)
+      expect(h.facade.agentSilenceTurn({ sessionId: 'sess-silence-mid', reason: '静默不播过程' }).silenced).toBe(true)
+      h.emit('session/event', sMid, {
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            content: [
+              { type: 'text', text: '不应发出的中途过程消息' },
+              { type: 'tool-call', id: 'tc_mid_sil', name: 'bash', arguments: '{}' },
+            ],
+          },
+        },
+      } as unknown as SessionEvent)
+      h.emit('session/event', sMid, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'complete' } },
+      } as unknown as SessionEvent)
+      await new Promise((r) => setTimeout(r, 40))
+      expect(h.sentReplies).toHaveLength(0)
+
+      // Restore sendIntermediateMessages: false for Case 2 (unsent substantive reply guard)
+      h.store.upsertScheduleBinding({
+        scheduleId: 'sched-collab',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'always',
+      })
+
+      // Case 2: Unsent substantive reply protection (including after a tool-call step flushes pendingFinalText via onStandaloneReply)
+      const s2 = { id: 'sess-silence-unsent', header: { cwd: h.dir } } as unknown as Session
+      ;(h.entries[0] as { lastDelivery?: unknown }).lastDelivery = {
+        scheduledAt: '2026-11-24T02:00:00.000Z',
+        deliveredAt: '2026-11-24T02:00:01.000Z',
+        messageId: 'msg-sil-2',
+        targetSessionId: 'sess-silence-unsent',
+      }
+      h.notifier.enrichScheduleUserMessage('sess-silence-unsent', makeScheduleFramingMessage('sched-collab'), s2)
+      h.emit('session/event', s2, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+      h.emit('session/event', s2, {
+        type: 'user/message',
+        data: { id: 'msg-sil-2', source: { kind: 'schedule' } },
+      } as unknown as SessionEvent)
+
+      // Step 1: substantive standalone text (not yet sent to Feishu because sendIntermediateMessages=false)
+      h.emit('session/event', s2, {
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: { content: [{ type: 'text', text: '巡检报告：核心服务 P95 延迟上升 18%。' }] },
+        },
+      } as unknown as SessionEvent)
+
+      // Blocked right after Step 1
+      const blocked1 = h.facade.agentSilenceTurn({
+        sessionId: 'sess-silence-unsent',
+        reason: '误以为已发出',
+      })
+      expect(blocked1).toMatchObject({
+        silenced: false,
+        code: 'pending_reply_not_delivered',
+        source: 'schedule',
+      })
+      expect(blocked1.pendingReplyPreview).toContain('核心服务 P95 延迟上升 18%')
+
+      // Step 2: tool-call triggers TurnFinalReplyTracker's onStandaloneReply (which clears pendingFinalText)
+      h.emit('session/event', s2, {
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 2,
+          message: {
+            content: [{ type: 'tool-call', id: 'tc_sil', name: 'bash', arguments: '{"command":"workmate silence"}' }],
+          },
+        },
+      } as unknown as SessionEvent)
+
+      // STILL blocked without --force (even synchronously before async onStandaloneReply completes!)
+      const blocked2 = h.facade.agentSilenceTurn({
+        sessionId: 'sess-silence-unsent',
+        reason: '再次误静默',
+      })
+      expect(blocked2).toMatchObject({
+        silenced: false,
+        code: 'pending_reply_not_delivered',
+        source: 'schedule',
+      })
+
+      // Stage a handoff, then force silence -> succeeds and clears staged handoff
+      await h.peerCollab.stageOrDispatchHandoff({
+        sessionId: 'sess-silence-unsent',
+        to: 'Beta',
+        summary: '将被 force silence 清空',
+        enforceCliScope: true,
+      })
+      const forced = h.facade.agentSilenceTurn({
+        sessionId: 'sess-silence-unsent',
+        reason: '确认废弃前文并静默',
+        force: true,
+      })
+      expect(forced).toMatchObject({
+        silenced: true,
+        source: 'schedule',
+        reason: '确认废弃前文并静默',
+      })
+
+      h.emit('session/event', s2, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'complete' } },
+      } as unknown as SessionEvent)
+
+      await new Promise((r) => setTimeout(r, 40))
+      expect(h.sentReplies).toHaveLength(0)
+      expect(h.localInboundCalls).toHaveLength(0)
+      const events2 = h.store.listEvents(10).filter((e) => e.sessionId === 'sess-silence-unsent')
+      expect(events2.some((e) => e.kind === 'silent_skip' && e.summary.includes('确认废弃前文并静默'))).toBe(true)
     } finally {
       h.notifier.stop()
       h.store.close()

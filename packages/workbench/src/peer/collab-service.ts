@@ -607,6 +607,26 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
           400,
         )
       }
+      if (
+        ctxInfo.source === 'schedule_session' &&
+        ctxInfo.scheduleContext &&
+        ctxInfo.scheduleContext.targets.length > 0
+      ) {
+        const selected = this.resolveScopedScheduleTarget(
+          ctxInfo.scheduleContext.targets,
+          explicitBotId,
+          explicitChatId,
+        )
+        return {
+          ...(identity.canonicalSessionId ? { canonicalSessionId: identity.canonicalSessionId } : {}),
+          botId: selected.botId,
+          chatId: selected.chatId,
+          ...(ctxInfo.replyToMessageId ? { replyToMessageId: ctxInfo.replyToMessageId } : {}),
+          ...(ctxInfo.replyInThread !== undefined ? { replyInThread: ctxInfo.replyInThread } : {}),
+          ...(ctxInfo.threadId ? { threadId: ctxInfo.threadId } : {}),
+          ...(ctxInfo.routeKey ? { routeKey: ctxInfo.routeKey } : {}),
+        }
+      }
       if (explicitBotId && explicitBotId !== ctxInfo.botId) {
         throw new PeerCollabError(
           'peer_cross_scope_forbidden',
@@ -650,6 +670,44 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
       ...(ctxInfo.threadId ? { threadId: ctxInfo.threadId } : {}),
       ...(ctxInfo.routeKey ? { routeKey: ctxInfo.routeKey } : {}),
     }
+  }
+
+  private resolveScopedScheduleTarget(
+    targets: readonly { readonly botId: string; readonly chatId: string }[],
+    explicitBotId?: string,
+    explicitChatId?: string,
+  ): { readonly botId: string; readonly chatId: string } {
+    const seen = new Set<string>()
+    const boundTargets: Array<{ readonly botId: string; readonly chatId: string }> = []
+    for (const target of targets) {
+      const botId = target.botId.trim()
+      const chatId = target.chatId.trim()
+      if (!botId || !chatId) continue
+      const key = `${botId}:${chatId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      boundTargets.push({ botId, chatId })
+    }
+    const matched = boundTargets.filter(
+      (t) =>
+        (!explicitBotId || t.botId === explicitBotId) &&
+        (!explicitChatId || t.chatId === explicitChatId),
+    )
+    if (matched.length === 0) {
+      throw new PeerCollabError(
+        'peer_cross_scope_forbidden',
+        '禁止跨出当前定时任务绑定目标范围调用多智能体协作命令',
+        403,
+      )
+    }
+    if (matched.length > 1) {
+      throw new PeerCollabError(
+        'peer_ambiguous_schedule_target',
+        '当前定时任务绑定了多个目标，请显式传入 --chat（及必要时的 --bot）指定要协作的目标群聊',
+        400,
+      )
+    }
+    return matched[0]!
   }
 
   private resolveGroupPeersSnapshot(botId: string, chatId: string): {
@@ -1385,11 +1443,19 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     if (!canonicalSessionId) return undefined
 
     const inbound = this.host.getInbound()
+    const schedules = this.host.getSchedules?.()
     if (immediate) {
       if (inbound.isSessionInFinalCollabRound(canonicalSessionId)) {
         throw new PeerCollabError(
           'peer_collab_final_round',
           '当前为多智能体协作收尾轮（final_round），禁止继续交棒，请汇总结论并 @发起人 拍板',
+          409,
+        )
+      }
+      if (schedules?.isSessionTurnSilenced?.(canonicalSessionId)) {
+        throw new PeerCollabError(
+          'schedule_turn_silenced',
+          '当前定时任务轮次已通过 workmate silence 标记静默，禁止继续交棒',
           409,
         )
       }
@@ -1420,12 +1486,15 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
       }
     }
 
-    const schedStaged = this.host.getSchedules?.()?.stagePendingHandoff?.(canonicalSessionId, {
+    const schedStaged = schedules?.stagePendingHandoff?.(canonicalSessionId, {
       botId,
       chatId,
       handoff: pending,
     })
-    if (schedStaged?.matched) {
+    if (schedStaged?.status === 'rejected') {
+      throw new PeerCollabError(schedStaged.code, schedStaged.reason, schedStaged.httpStatus)
+    }
+    if (schedStaged?.status === 'staged') {
       return {
         staged: true,
         dispatched: false,
