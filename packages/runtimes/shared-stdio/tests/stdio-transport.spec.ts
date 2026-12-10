@@ -5,10 +5,13 @@ import { describe, expect, it } from 'vitest'
 import {
   JsonRpcDispatcher,
   StdioJsonRpcTransport,
+  StdioProcessExitError,
+  isStdioProcessExitError,
   resolveSafeCwd,
   stripSshSessionEnv,
   type JsonRpcMessage,
   type JsonRpcTransport,
+  type StdioExitDiagnosticContext,
 } from '../src/index.js'
 
 class InMemoryTransport implements JsonRpcTransport {
@@ -124,12 +127,80 @@ describe('StdioJsonRpcTransport', () => {
     child.stdin.emit('error', epipe)
 
     expect(closedErr?.message).toContain('epipe-test stdin error: write EPIPE')
+    expect(isStdioProcessExitError(closedErr)).toBe(true)
 
     const deadline = Date.now() + 3000
     while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 20))
     }
     expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
+  })
+
+  it('invokes readExitDiagnostics fallback when child exits unexpectedly with empty stderr', async () => {
+    const observedCtx: StdioExitDiagnosticContext[] = []
+    const transport = new StdioJsonRpcTransport({
+      command: process.execPath,
+      args: ['-e', 'process.exit(1)'],
+      cwd: process.cwd(),
+      env: process.env,
+      label: 'acp(agy)',
+      readExitDiagnostics: (ctx) => {
+        observedCtx.push(ctx)
+        return `[acp-server-demo-${ctx.pid}.log]\nError: read /dev/stdin: bad file descriptor`
+      },
+    })
+
+    const closedErr = await new Promise<Error | undefined>((resolve) => {
+      transport.onClose((err) => resolve(err))
+    })
+
+    expect(closedErr).toBeInstanceOf(StdioProcessExitError)
+    expect(isStdioProcessExitError(closedErr)).toBe(true)
+    expect(observedCtx).toHaveLength(1)
+    expect(observedCtx[0]?.code).toBe(1)
+    expect(observedCtx[0]?.signal).toBeNull()
+    expect(observedCtx[0]?.reason).toBe('exit')
+    expect(typeof observedCtx[0]?.pid).toBe('number')
+    expect(closedErr?.message).toContain('acp(agy) exited unexpectedly (code=1, signal=null)')
+    expect(closedErr?.message).toContain('Error: read /dev/stdin: bad file descriptor')
+    expect((closedErr as StdioProcessExitError).diagnostics).toContain('bad file descriptor')
+  })
+
+  it('prefers captured stderrTail over readExitDiagnostics and isolates fallback exceptions', async () => {
+    let fallbackCalled = false
+    const withStderr = new StdioJsonRpcTransport({
+      command: process.execPath,
+      args: ['-e', 'process.stderr.write("direct stderr boom\\n"); process.exit(2)'],
+      cwd: process.cwd(),
+      env: process.env,
+      label: 'stderr-child',
+      readExitDiagnostics: () => {
+        fallbackCalled = true
+        return 'should-not-be-used'
+      },
+    })
+    const err1 = await new Promise<Error | undefined>((resolve) => {
+      withStderr.onClose((err) => resolve(err))
+    })
+    expect(err1?.message).toContain('direct stderr boom')
+    expect(err1?.message).not.toContain('should-not-be-used')
+    expect(fallbackCalled).toBe(false)
+
+    const throwingFallback = new StdioJsonRpcTransport({
+      command: process.execPath,
+      args: ['-e', 'process.exit(3)'],
+      cwd: process.cwd(),
+      env: process.env,
+      label: 'throwing-diag',
+      readExitDiagnostics: () => {
+        throw new Error('disk read failure')
+      },
+    })
+    const err2 = await new Promise<Error | undefined>((resolve) => {
+      throwingFallback.onClose((err) => resolve(err))
+    })
+    expect(isStdioProcessExitError(err2)).toBe(true)
+    expect(err2?.message).toBe('throwing-diag exited unexpectedly (code=3, signal=null)')
   })
 })
 

@@ -15,10 +15,16 @@ export {
   type ManagedRpcRequestContext,
   type PendingRpcRequest,
 } from './rpc-dispatcher.js'
-export { StdioJsonRpcTransport } from './stdio-transport.js'
+export {
+  StdioJsonRpcTransport,
+  StdioProcessExitError,
+  isStdioProcessExitError,
+} from './stdio-transport.js'
 export type {
   JsonRpcError,
   JsonRpcMessage,
   JsonRpcTransport,
+  StdioExitDiagnosticContext,
+  StdioProcessExitInfo,
   StdioTransportOptions,
 } from './types.js'

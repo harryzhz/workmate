@@ -20,6 +20,22 @@ export interface JsonRpcTransport {
   close(): Promise<void>
 }
 
+export interface StdioExitDiagnosticContext {
+  readonly pid?: number
+  readonly code: number | null
+  readonly signal: NodeJS.Signals | null
+  readonly reason: 'exit' | 'stdin_error'
+}
+
+export interface StdioProcessExitInfo {
+  readonly label: string
+  readonly pid?: number
+  readonly code: number | null
+  readonly signal: NodeJS.Signals | null
+  readonly reason: 'exit' | 'stdin_error'
+  readonly diagnostics?: string
+}
+
 export interface StdioTransportOptions {
   readonly command: string
   readonly args: readonly string[]
@@ -29,4 +45,9 @@ export interface StdioTransportOptions {
   readonly label?: string
   /** Resolve symlinks in `cwd` via `realpathSync` before spawning (default: false). */
   readonly resolveCwd?: boolean
+  /**
+   * Optional fallback diagnostic reader invoked when the child exits unexpectedly
+   * (or encounters a stdin pipe error) and captured `stderrTail` is empty.
+   */
+  readonly readExitDiagnostics?: (ctx: StdioExitDiagnosticContext) => string | undefined
 }

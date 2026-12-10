@@ -11,15 +11,17 @@ import {
   type ModelSelectionProjectionState,
 } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { LlmAttemptId, ReasoningEffortId, UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type LlmAttemptId, type ReasoningEffortId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { createScope, scopeTarget, type Scope } from '@deepseek-ai/dsh-scope'
 import {
   appendPluginRecord,
   type Session,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
+import { isStdioProcessExitError } from '@workmate/runtime-acp'
 import type { CatalogModelEntry } from './catalog-adapter.js'
 import { ExternalAgentInbox, type CompatibleInboxProjectionState } from './inbox.js'
+import { composeRuntimeCrashRecoveryPrompt } from './runtime/agy-crash-diagnostics.js'
 import { RUNTIME_ENV_GENERATION } from './runtime/config.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import {
@@ -58,6 +60,8 @@ export interface ExternalAgentDeps {
   ) => Promise<readonly CatalogModelEntry[] | undefined>
   readonly onExternalBinding?: (externalId: string, sessionId: SessionId) => void
 }
+
+const MAX_CRASH_RECOVERY_ATTEMPTS = 1
 
 export class ExternalAgent implements Agent {
   readonly id: SessionId
@@ -406,58 +410,16 @@ export class ExternalAgent implements Agent {
     let turnEnded = false
 
     try {
-      const { driver, freshlyConnected } = await this.ensureDriver(
+      const { runResult, modelChangedSinceStart } = await this.executeDriverTurnWithRecovery({
+        turn,
+        claimed,
         activeRuntime,
         activeProfile,
-        selection.model,
-        selection.reasoningEffort,
-        abort.signal,
-      )
-      const modelChangedSinceStart =
-        !freshlyConnected && this.appliedSelectionKey !== selectionKey
-      if (freshlyConnected) {
-        this.appliedSelectionKey = selectionKey
-      }
-
-      const activeTurn: NonNullable<ExternalAgent['activeTurn']> = {
-        turn,
-        driver,
+        selection,
+        selectionKey,
         recorder,
         abort,
-        active: true,
-        steerUnsupported: false,
-        steerQueue: Promise.resolve(),
-      }
-      this.activeTurn = activeTurn
-      if (this.inbox.nextStep.length > 0) {
-        this.scheduleInboxSteerDrain(activeTurn)
-      }
-
-      let runResult: Awaited<ReturnType<ExternalRuntimeDriver['runTurn']>>
-      try {
-        runResult = await driver.runTurn(
-          {
-            messages: claimed,
-            model: selection.model,
-            ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
-            modelChangedSinceStart,
-          },
-          (event) => {
-            if (event.type === 'title') {
-              this.maybeSetSessionTitle(event.title)
-              return
-            }
-            recorder.handleEvent(event)
-          },
-          abort.signal,
-        )
-      } finally {
-        activeTurn.active = false
-        if (this.activeTurn === activeTurn) {
-          this.activeTurn = null
-        }
-        await activeTurn.steerQueue.catch(() => {})
-      }
+      })
 
       const interrupted = abort.signal.aborted || runResult.status === 'interrupted'
       if (!interrupted && runResult.status === 'completed') {
@@ -520,6 +482,225 @@ export class ExternalAgent implements Agent {
     } finally {
       if (this.activeAbort === abort) {
         this.activeAbort = null
+      }
+    }
+  }
+
+  private buildCrashRecoveryMessages(input: {
+    readonly attempt: number
+    readonly claimed: readonly UserMessage[]
+    readonly hadPriorEvents: boolean
+    readonly sameExternalSession: boolean
+  }): readonly UserMessage[] {
+    const reminderText = composeRuntimeCrashRecoveryPrompt({
+      attempt: input.attempt,
+      hadPriorEvents: input.hadPriorEvents,
+      sameExternalSession: input.sameExternalSession,
+    })
+    const reminderMessage = createUserMessage({
+      content: [{ type: 'text', text: reminderText }],
+      source: { kind: 'user' },
+    })
+    return input.hadPriorEvents && input.sameExternalSession
+      ? [reminderMessage]
+      : [reminderMessage, ...input.claimed]
+  }
+
+  private async executeSingleDriverAttempt(input: {
+    readonly turn: number
+    readonly driver: ExternalRuntimeDriver
+    readonly messages: readonly UserMessage[]
+    readonly selection: {
+      readonly model: string
+      readonly reasoningEffort?: string
+    }
+    readonly modelChangedSinceStart: boolean
+    readonly recorder: ExternalStepRecorder
+    readonly abort: AbortController
+    readonly onSubstantiveEvent: () => void
+  }): Promise<Awaited<ReturnType<ExternalRuntimeDriver['runTurn']>>> {
+    const {
+      turn,
+      driver,
+      messages,
+      selection,
+      modelChangedSinceStart,
+      recorder,
+      abort,
+      onSubstantiveEvent,
+    } = input
+    const activeTurn: NonNullable<ExternalAgent['activeTurn']> = {
+      turn,
+      driver,
+      recorder,
+      abort,
+      active: true,
+      steerUnsupported: false,
+      steerQueue: Promise.resolve(),
+    }
+    this.activeTurn = activeTurn
+    if (this.inbox.nextStep.length > 0) {
+      this.scheduleInboxSteerDrain(activeTurn)
+    }
+
+    try {
+      return await driver.runTurn(
+        {
+          messages,
+          model: selection.model,
+          ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+          modelChangedSinceStart,
+        },
+        (event) => {
+          if (event.type === 'title') {
+            this.maybeSetSessionTitle(event.title)
+            return
+          }
+          if (
+            event.type === 'text-delta' ||
+            event.type === 'reasoning-delta' ||
+            event.type === 'tool-start' ||
+            event.type === 'tool-complete'
+          ) {
+            onSubstantiveEvent()
+          }
+          recorder.handleEvent(event)
+        },
+        abort.signal,
+      )
+    } finally {
+      activeTurn.active = false
+      if (this.activeTurn === activeTurn) {
+        this.activeTurn = null
+      }
+      await activeTurn.steerQueue.catch(() => {})
+    }
+  }
+
+  private async executeDriverTurnWithRecovery(input: {
+    readonly turn: number
+    readonly claimed: readonly UserMessage[]
+    readonly activeRuntime: ExternalRuntimeDefinition
+    readonly activeProfile: ExternalRuntimeProfile | undefined
+    readonly selection: {
+      readonly provider: string
+      readonly model: string
+      readonly reasoningEffort?: string
+    }
+    readonly selectionKey: string
+    readonly recorder: ExternalStepRecorder
+    readonly abort: AbortController
+  }): Promise<{
+    readonly runResult: Awaited<ReturnType<ExternalRuntimeDriver['runTurn']>>
+    readonly modelChangedSinceStart: boolean
+  }> {
+    const {
+      turn,
+      claimed,
+      activeRuntime,
+      activeProfile,
+      selection,
+      selectionKey,
+      recorder,
+      abort,
+    } = input
+    let messagesToRun: readonly UserMessage[] = claimed
+    let recoveryFrom:
+      | {
+          readonly driver: ExternalRuntimeDriver
+          readonly externalId: string
+          readonly hadPriorEvents: boolean
+        }
+      | undefined
+
+    for (let recoveryAttempt = 0; ; recoveryAttempt += 1) {
+      let connected: { readonly driver: ExternalRuntimeDriver; readonly freshlyConnected: boolean }
+      try {
+        connected = await this.ensureDriver(
+          activeRuntime,
+          activeProfile,
+          selection.model,
+          selection.reasoningEffort,
+          abort.signal,
+        )
+      } catch (err) {
+        if (recoveryFrom) {
+          recoveryFrom.driver.markCrashRecoveryAbandoned?.(
+            recoveryFrom.externalId,
+            this.session.header.cwd,
+          )
+        }
+        throw err
+      }
+
+      const { driver, freshlyConnected } = connected
+      const modelChangedSinceStart =
+        !freshlyConnected && this.appliedSelectionKey !== selectionKey
+      if (freshlyConnected) {
+        this.appliedSelectionKey = selectionKey
+      }
+      if (recoveryFrom) {
+        messagesToRun = this.buildCrashRecoveryMessages({
+          attempt: recoveryAttempt,
+          claimed,
+          hadPriorEvents: recoveryFrom.hadPriorEvents,
+          sameExternalSession: Boolean(
+            driver.externalId && driver.externalId === recoveryFrom.externalId,
+          ),
+        })
+        recoveryFrom = undefined
+      }
+
+      let attemptEventCount = 0
+      try {
+        const runResult = await this.executeSingleDriverAttempt({
+          turn,
+          driver,
+          messages: messagesToRun,
+          selection,
+          modelChangedSinceStart,
+          recorder,
+          abort,
+          onSubstantiveEvent: () => {
+            attemptEventCount += 1
+          },
+        })
+        if (recoveryAttempt > 0) {
+          this.rootCtx.logger?.info?.(
+            `[workmate-runtimes] session "${this.id}" recovered from unexpected runtime exit on attempt ${recoveryAttempt}/${MAX_CRASH_RECOVERY_ATTEMPTS} (status=${runResult.status})`,
+          )
+        }
+        return { runResult, modelChangedSinceStart }
+      } catch (err) {
+        if (!isStdioProcessExitError(err)) throw err
+        const crashedExternalId = driver.externalId
+        const canRecover = Boolean(
+          driver.supportsCrashRecovery &&
+            crashedExternalId &&
+            recoveryAttempt < MAX_CRASH_RECOVERY_ATTEMPTS &&
+            !abort.signal.aborted &&
+            !this.disposed,
+        )
+        if (!canRecover) {
+          if (crashedExternalId) {
+            driver.markCrashRecoveryAbandoned?.(crashedExternalId, this.session.header.cwd)
+          }
+          throw err
+        }
+        this.rootCtx.logger?.warn?.(
+          `[workmate-runtimes] session "${this.id}" (external=${crashedExternalId}) runtime exited unexpectedly mid-turn; attempting controlled recovery (${recoveryAttempt + 1}/${MAX_CRASH_RECOVERY_ATTEMPTS}): ${err.message}`,
+        )
+        recorder.recoverFromInterruptedStep('底层运行时进程意外退出，正在自动续接恢复执行')
+        await this.evictDriver()
+        if (abort.signal.aborted || this.disposed) {
+          driver.markCrashRecoveryAbandoned?.(crashedExternalId!, this.session.header.cwd)
+          throw err
+        }
+        recoveryFrom = {
+          driver,
+          externalId: crashedExternalId!,
+          hadPriorEvents: attemptEventCount > 0,
+        }
       }
     }
   }

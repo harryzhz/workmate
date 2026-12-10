@@ -6,6 +6,7 @@ import {
   DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS,
   DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
   MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS,
+  StdioProcessExitError,
   computeEffectiveIdleTimeoutMs,
   isAcpAuthError,
   normalizeAcpPermissionRequest,
@@ -16,6 +17,7 @@ import {
   type AcpJsonRpcMessage,
   type AcpJsonRpcTransport,
   type AcpTurnEvent,
+  type AcpUnexpectedExitEvent,
 } from '../src/index.js'
 
 class MockAcpTransport implements AcpJsonRpcTransport {
@@ -2726,5 +2728,155 @@ describe('AcpRuntimeClient prompt idle timeout', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('AcpRuntimeClient crash telemetry and background session cancellation', () => {
+  it('reports active and in-flight sessions to onUnexpectedExit on StdioProcessExitError and stays silent on explicit close', async () => {
+    const transport = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+          },
+        })
+      } else if (msg.method === 'session/new') {
+        const cwd = (msg.params as { cwd?: string } | undefined)?.cwd
+        const id = cwd === '/repo/a' ? 'sess_a' : 'sess_b'
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: id } })
+      }
+    })
+
+    const exitEvents: AcpUnexpectedExitEvent[] = []
+    const client = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agy',
+      args: ['acp', '--stdio'],
+      transportFactory: () => transport,
+      onUnexpectedExit: (ev) => exitEvents.push(ev),
+    })
+
+    const handleA = await client.openSession({ cwd: '/repo/a' })
+    const handleB = await client.openSession({ cwd: '/repo/b' })
+    const runningTurn = handleA.runTurn([{ type: 'text', text: 'do work' }])
+
+    const crashErr = new StdioProcessExitError('acp(agy) exited unexpectedly (code=1, signal=null)', {
+      label: 'acp(agy)',
+      pid: 4242,
+      code: 1,
+      signal: null,
+      reason: 'exit',
+      diagnostics: '[acp-server-20261209_180000-4242.log]\nError: read /dev/stdin: bad file descriptor',
+    })
+    transport.emitClose(crashErr)
+
+    await expect(runningTurn).rejects.toBe(crashErr)
+    expect(exitEvents).toHaveLength(1)
+    expect(exitEvents[0]?.activeSessionIds).toEqual(['sess_a', 'sess_b'])
+    expect(exitEvents[0]?.inFlightSessions).toEqual([{ sessionId: 'sess_a', cwd: '/repo/a' }])
+    expect(handleA.isOpen).toBe(false)
+    expect(handleB.isOpen).toBe(false)
+
+    // Explicit close on a fresh client must NOT trigger onUnexpectedExit.
+    const cleanEvents: AcpUnexpectedExitEvent[] = []
+    const transport2 = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+      } else if (msg.method === 'session/new') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_clean' } })
+      }
+    })
+    const client2 = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agy',
+      args: ['acp', '--stdio'],
+      transportFactory: () => transport2,
+      onUnexpectedExit: (ev) => cleanEvents.push(ev),
+    })
+    await client2.openSession()
+    await client2.close()
+    expect(cleanEvents).toHaveLength(0)
+  })
+
+  it('cancels background sessions via resume -> cancel -> close without touching open handles and serializes concurrent openSession', async () => {
+    let releaseCloseRpc: (() => void) | undefined
+    const transport = new MockAcpTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+          },
+        })
+      } else if (msg.method === 'session/new') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess_live' } })
+      } else if (msg.method === 'session/resume') {
+        const sid = (msg.params as { sessionId?: string } | undefined)?.sessionId
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } })
+      } else if (msg.method === 'session/close') {
+        const sid = (msg.params as { sessionId?: string } | undefined)?.sessionId
+        if (sid === 'sess_race') {
+          releaseCloseRpc = () => t.emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+        }
+      }
+    })
+
+    const client = new AcpRuntimeClient({
+      cwd: '/repo',
+      command: 'agy',
+      args: ['acp', '--stdio'],
+      transportFactory: () => transport,
+    })
+
+    const live = await client.openSession()
+    expect(client.activeSessionCount).toBe(1)
+
+    // Already-open session is skipped cleanly.
+    await client.cancelBackgroundSession(live.sessionId, '/repo')
+    expect(transport.sent.filter((m) => m.method === 'session/cancel')).toHaveLength(0)
+
+    // Unopened background session gets resume -> cancel -> close and does not leak into activeSessionCount.
+    await client.cancelBackgroundSession('sess_ghost', '/repo/ghost')
+    expect(client.activeSessionCount).toBe(1)
+    expect(
+      transport.sent
+        .filter((m) => (m.params as { sessionId?: string } | undefined)?.sessionId === 'sess_ghost')
+        .map((m) => m.method),
+    ).toEqual(['session/resume', 'session/cancel', 'session/close'])
+
+    // Concurrent openSession waits for in-flight cancelBackgroundSession on the same sessionId.
+    const cancelPromise = client.cancelBackgroundSession('sess_race', '/repo/race')
+    while (!releaseCloseRpc) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    const openPromise = client.openSession({ sessionId: 'sess_race', cwd: '/repo/race' })
+    await new Promise((r) => setTimeout(r, 15))
+    // Second session/resume must not have been sent yet while session/close is still pending.
+    expect(
+      transport.sent.filter(
+        (m) =>
+          m.method === 'session/resume' &&
+          (m.params as { sessionId?: string } | undefined)?.sessionId === 'sess_race',
+      ),
+    ).toHaveLength(1)
+
+    releaseCloseRpc()
+    await cancelPromise
+    const racedHandle = await openPromise
+    expect(racedHandle.isOpen).toBe(true)
+    expect(
+      transport.sent
+        .filter((m) => (m.params as { sessionId?: string } | undefined)?.sessionId === 'sess_race')
+        .map((m) => m.method),
+    ).toEqual(['session/resume', 'session/cancel', 'session/close', 'session/resume'])
+
+    await client.close()
   })
 })

@@ -20,6 +20,7 @@ vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
       ).append(type, data, { ignorable: true }),
   }
 })
+import { StdioProcessExitError } from '@workmate/runtime-acp'
 import { ExternalAgent } from '../src/external-agent.js'
 import { resolveRuntimeSpecs } from '../src/runtime/config.js'
 import type { ExternalRuntimeDefinition } from '../src/runtime/definition.js'
@@ -740,5 +741,341 @@ describe('ExternalAgent model persistence and profile fallback on cold resume', 
       model: 'gemini-4-neon',
       reasoningEffort: 'xhigh',
     })
+  })
+})
+
+describe('ExternalAgent controlled single-attempt runtime crash recovery (Scheme A)', () => {
+  function makeCrashError(detail = '[acp-server-20261209-1234.log]\nError: read /dev/stdin: bad file descriptor') {
+    return new StdioProcessExitError(
+      `acp(agy) exited unexpectedly (code=1, signal=null)\n${detail}`,
+      {
+        label: 'acp(agy)',
+        pid: 1234,
+        code: 1,
+        signal: null,
+        reason: 'exit',
+        diagnostics: detail,
+      },
+    )
+  }
+
+  it('recovers once in-place within the same turn, closes dangling tool calls and partial fragments, and completes cleanly', async () => {
+    const receivedPrompts: string[][] = []
+    const resumedIds: Array<string | undefined> = []
+    const abandonedIds: string[] = []
+    let attempt = 0
+
+    const runtime: ExternalRuntimeDefinition = {
+      id: 'agy',
+      displayName: 'Antigravity',
+      description: 'Test',
+      providerId: 'agy-cli',
+      defaultModel: 'gemini-4-neon',
+      fallbackModels: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      probeModels: async () => [],
+      createDriver: () => {
+        let extId: string | undefined
+        return {
+          kind: 'agy',
+          get externalId() {
+            return extId
+          },
+          supportsCrashRecovery: true,
+          markCrashRecoveryAbandoned: (id) => {
+            abandonedIds.push(id)
+          },
+          async ensureConnected(existingId) {
+            resumedIds.push(existingId)
+            extId = existingId ?? 'ext-crash-1'
+            return extId
+          },
+          async runTurn(request, onEvent) {
+            attempt += 1
+            receivedPrompts.push(
+              request.messages.map((m) =>
+                m.content
+                  .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+                  .map((b) => b.text)
+                  .join(''),
+              ),
+            )
+            if (attempt === 1) {
+              onEvent({ type: 'text-delta', text: 'partial broken text before crash' })
+              onEvent({ type: 'tool-start', callId: 'tc_crashed_1', name: 'run_command', arguments: '{"cmd":"test"}' })
+              throw makeCrashError()
+            }
+            onEvent({ type: 'text-delta', text: 'final recovered answer' })
+            return { status: 'completed' }
+          },
+          async close() {},
+        }
+      },
+    }
+
+    const mem = createMemorySession('session-crash-recover-ok', 'agy')
+    const agent = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: mem.session.id,
+      runtime,
+      idleEvictMs: 0,
+      options: { provider: 'agy-cli', model: 'gemini-4-neon' },
+      session: mem.session,
+      projections: mem.projections,
+      lastTurn: 0,
+    })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'finish my task' }] }))
+    await agent.whenIdle()
+
+    expect(attempt).toBe(2)
+    expect(resumedIds).toEqual([undefined, 'ext-crash-1'])
+    expect(abandonedIds).toEqual([])
+    // Attempt 1 received original user prompt; attempt 2 received concise crash recovery prompt only.
+    expect(receivedPrompts[0]).toEqual(['finish my task'])
+    expect(receivedPrompts[1]).toHaveLength(1)
+    expect(receivedPrompts[1]![0]).toContain('<runtime_crash_recovery attempt="1">')
+
+    // DSH session log stays inside a single turn, closes dangling tool call, and never appends a synthetic user message.
+    expect(mem.events.filter((e) => e.type === 'turn/start')).toHaveLength(1)
+    expect(mem.events.filter((e) => e.type === 'user/message')).toHaveLength(1)
+    const toolResults = mem.events.filter((e) => e.type === 'tool/result')
+    expect(toolResults).toHaveLength(1)
+    expect(
+      (toolResults[0] as unknown as { data: { message: { toolCallId: string; isError: boolean } } })
+        .data.message,
+    ).toMatchObject({ toolCallId: 'tc_crashed_1', isError: true })
+
+    const assistantMsgs = mem.events.filter((e) => e.type === 'assistant/message')
+    const finalMsg = assistantMsgs[assistantMsgs.length - 1] as unknown as {
+      data: { interrupted?: boolean; message: { content: Array<{ type: string; text?: string }> } }
+    }
+    expect(finalMsg.data.interrupted).toBeUndefined()
+    expect(finalMsg.data.message.content).toEqual([{ type: 'text', text: 'final recovered answer' }])
+
+    const turnEnds = mem.events.filter((e) => e.type === 'turn/end')
+    expect(turnEnds).toHaveLength(1)
+    expect((turnEnds[0] as unknown as { data: { reason: { kind: string } } }).data.reason).toEqual({
+      kind: 'completed',
+    })
+  })
+
+  it('includes original user prompt when crash happens with zero prior events', async () => {
+    const receivedPrompts: string[][] = []
+    let attempt = 0
+
+    const runtime: ExternalRuntimeDefinition = {
+      id: 'agy',
+      displayName: 'Antigravity',
+      description: 'Test',
+      providerId: 'agy-cli',
+      defaultModel: 'gemini-4-neon',
+      fallbackModels: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      probeModels: async () => [],
+      createDriver: () => {
+        let extId: string | undefined
+        return {
+          kind: 'agy',
+          get externalId() {
+            return extId
+          },
+          supportsCrashRecovery: true,
+          async ensureConnected(existingId) {
+            extId = existingId ?? 'ext-zero-ev'
+            return extId
+          },
+          async runTurn(request, onEvent) {
+            attempt += 1
+            receivedPrompts.push(
+              request.messages.map((m) =>
+                m.content
+                  .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+                  .map((b) => b.text)
+                  .join(''),
+              ),
+            )
+            if (attempt === 1) {
+              throw makeCrashError()
+            }
+            onEvent({ type: 'text-delta', text: 'done after zero-event crash' })
+            return { status: 'completed' }
+          },
+          async close() {},
+        }
+      },
+    }
+
+    const mem = createMemorySession('session-crash-zero-ev', 'agy')
+    const agent = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: mem.session.id,
+      runtime,
+      idleEvictMs: 0,
+      options: { provider: 'agy-cli', model: 'gemini-4-neon' },
+      session: mem.session,
+      projections: mem.projections,
+      lastTurn: 0,
+    })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'original ask' }] }))
+    await agent.whenIdle()
+
+    expect(attempt).toBe(2)
+    expect(receivedPrompts[1]).toHaveLength(2)
+    expect(receivedPrompts[1]![0]).toContain('<runtime_crash_recovery attempt="1">')
+    expect(receivedPrompts[1]![1]).toBe('original ask')
+  })
+
+  it('caps recovery at 1 attempt, marks abandoned session for background cancellation, and surfaces PID log diagnostics on second crash', async () => {
+    const abandonedIds: string[] = []
+    let attempt = 0
+
+    const runtime: ExternalRuntimeDefinition = {
+      id: 'agy',
+      displayName: 'Antigravity',
+      description: 'Test',
+      providerId: 'agy-cli',
+      defaultModel: 'gemini-4-neon',
+      fallbackModels: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      probeModels: async () => [],
+      createDriver: () => {
+        let extId: string | undefined
+        return {
+          kind: 'agy',
+          get externalId() {
+            return extId
+          },
+          supportsCrashRecovery: true,
+          markCrashRecoveryAbandoned: (id) => {
+            abandonedIds.push(id)
+          },
+          async ensureConnected(existingId) {
+            extId = existingId ?? 'ext-double-crash'
+            return extId
+          },
+          async runTurn() {
+            attempt += 1
+            throw makeCrashError(`[acp-server-20261209-${attempt}.log]\nError: crash #${attempt}`)
+          },
+          async close() {},
+        }
+      },
+    }
+
+    const mem = createMemorySession('session-crash-cap', 'agy')
+    const agent = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: mem.session.id,
+      runtime,
+      idleEvictMs: 0,
+      options: { provider: 'agy-cli', model: 'gemini-4-neon' },
+      session: mem.session,
+      projections: mem.projections,
+      lastTurn: 0,
+    })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'trigger double crash' }] }))
+    await agent.whenIdle()
+
+    expect(attempt).toBe(2)
+    expect(abandonedIds).toEqual(['ext-double-crash'])
+    const turnEnd = mem.events.find((e) => e.type === 'turn/end') as unknown as {
+      data: { reason: { kind: string; error?: { message: string } } }
+    }
+    expect(turnEnd.data.reason.kind).toBe('error')
+    expect(turnEnd.data.reason.error?.message).toContain('[acp-server-20261209-2.log]')
+    expect(turnEnd.data.reason.error?.message).toContain('Error: crash #2')
+  })
+
+  it('does not retry on user abort, non-exit errors, or drivers without supportsCrashRecovery', async () => {
+    const abandonedIds: string[] = []
+    let abortedAttempts = 0
+    const abortableRuntime: ExternalRuntimeDefinition = {
+      id: 'agy',
+      displayName: 'Antigravity',
+      description: 'Test',
+      providerId: 'agy-cli',
+      defaultModel: 'gemini-4-neon',
+      fallbackModels: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      probeModels: async () => [],
+      createDriver: () => ({
+        kind: 'agy',
+        externalId: 'ext-abort-crash',
+        supportsCrashRecovery: true,
+        markCrashRecoveryAbandoned: (id) => abandonedIds.push(id),
+        async ensureConnected() {
+          return 'ext-abort-crash'
+        },
+        async runTurn(_req, _onEvent, signal) {
+          abortedAttempts += 1
+          await new Promise<void>((resolve) => {
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          throw makeCrashError()
+        },
+        async close() {},
+      }),
+    }
+
+    const memAbort = createMemorySession('session-crash-aborted', 'agy')
+    const agentAbort = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: memAbort.session.id,
+      runtime: abortableRuntime,
+      idleEvictMs: 0,
+      options: { provider: 'agy-cli', model: 'gemini-4-neon' },
+      session: memAbort.session,
+      projections: memAbort.projections,
+      lastTurn: 0,
+    })
+    agentAbort.followup(createUserMessage({ content: [{ type: 'text', text: 'stop me' }] }))
+    while (abortedAttempts === 0) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    agentAbort.cancel({ kind: 'user' })
+    await agentAbort.whenIdle()
+    expect(abortedAttempts).toBe(1)
+    expect(abandonedIds).toEqual(['ext-abort-crash'])
+    const abortEnd = memAbort.events.find((e) => e.type === 'turn/end') as unknown as {
+      data: { reason: { kind: string } }
+    }
+    expect(abortEnd.data.reason.kind).toBe('aborted')
+
+    // Driver without supportsCrashRecovery must never retry even on StdioProcessExitError.
+    let nonRecoverAttempts = 0
+    const nonRecoverRuntime: ExternalRuntimeDefinition = {
+      id: 'claude-code',
+      displayName: 'ClaudeCode',
+      description: 'Test',
+      providerId: 'claude-code-cli',
+      defaultModel: 'default',
+      fallbackModels: [{ id: 'default', name: 'Default' }],
+      probeModels: async () => [],
+      createDriver: () => ({
+        kind: 'claude-code',
+        externalId: 'ext-cc-1',
+        async ensureConnected() {
+          return 'ext-cc-1'
+        },
+        async runTurn() {
+          nonRecoverAttempts += 1
+          throw makeCrashError()
+        },
+        async close() {},
+      }),
+    }
+    const memNonRecover = createMemorySession('session-no-recover', 'claude-code')
+    const agentNonRecover = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: memNonRecover.session.id,
+      runtime: nonRecoverRuntime,
+      idleEvictMs: 0,
+      options: { provider: 'claude-code-cli', model: 'default' },
+      session: memNonRecover.session,
+      projections: memNonRecover.projections,
+      lastTurn: 0,
+    })
+    agentNonRecover.followup(createUserMessage({ content: [{ type: 'text', text: 'fail once' }] }))
+    await agentNonRecover.whenIdle()
+    expect(nonRecoverAttempts).toBe(1)
   })
 })

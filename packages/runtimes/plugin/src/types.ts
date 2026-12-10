@@ -253,6 +253,18 @@ export interface ExternalRuntimeDriver {
    * pinned for `idleEvictMs`.
    */
   readonly releaseOnIdle?: boolean
+  /**
+   * True when the driver is backed by a stateful external runtime (e.g. pooled ACP)
+   * whose unexpected child process crash mid-turn can be recovered once in-place
+   * within the same WorkMate turn by reconnecting to the persisted `externalId`.
+   */
+  readonly supportsCrashRecovery?: boolean
+  /**
+   * Notifies the underlying pool/driver that a crashed external session will NOT be
+   * recovered by this turn (e.g. recovery budget exhausted or turn aborted), so the
+   * next replacement process can explicitly cancel any server-side background resume.
+   */
+  markCrashRecoveryAbandoned?(externalId: string, cwd?: string): void
   ensureConnected(
     existingExternalId?: string,
     model?: string,

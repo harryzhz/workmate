@@ -1,4 +1,8 @@
-import { JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
+import {
+  JsonRpcDispatcher,
+  isStdioProcessExitError,
+  type StdioExitDiagnosticContext,
+} from '@workmate/runtime-shared-stdio'
 import { mergeConfigOptionsSnapshot, normalizeModelAndThought } from './catalog-state.js'
 import {
   AcpAuthError,
@@ -31,6 +35,7 @@ import type {
   AcpTransportFactoryOptions,
   AcpTurnHandlers,
   AcpTurnResult,
+  AcpUnexpectedExitEvent,
 } from './types.js'
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
@@ -84,6 +89,8 @@ export class AcpRuntimeClient {
   private readonly clientName: string
   private readonly clientVersion: string
   private readonly logger: (message: string) => void
+  private readonly readExitDiagnostics?: (ctx: StdioExitDiagnosticContext) => string | undefined
+  private readonly onUnexpectedExit?: (event: AcpUnexpectedExitEvent) => void
   private readonly transportFactory: (options: AcpTransportFactoryOptions) => AcpJsonRpcTransport
   private readonly dispatcher: JsonRpcDispatcher
   private readonly turnRunner: AcpTurnRunner
@@ -96,6 +103,7 @@ export class AcpRuntimeClient {
   private defaultSessionId?: string
   private lastCatalogSnapshot?: AcpCatalogSnapshot
   private readonly sessions = new Map<string, AcpSessionState>()
+  private readonly inFlightCancellations = new Map<string, Promise<void>>()
 
   constructor(options: AcpRuntimeOptions) {
     this.cwd = options.cwd
@@ -126,6 +134,8 @@ export class AcpRuntimeClient {
     this.clientName = options.clientName ?? 'workmate'
     this.clientVersion = options.clientVersion ?? '0.1.0'
     this.logger = options.logger ?? (() => {})
+    this.readExitDiagnostics = options.readExitDiagnostics
+    this.onUnexpectedExit = options.onUnexpectedExit
     this.transportFactory = options.transportFactory ?? ((opts) => new AcpStdioTransport(opts))
     this.dispatcher = new JsonRpcDispatcher({
       label: this.label,
@@ -258,6 +268,65 @@ export class AcpRuntimeClient {
     }
   }
 
+  /**
+   * Explicitly cancels and closes a persisted session that may have been auto-resumed
+   * in the background by an ACP server (e.g. after a previous server crash) without
+   * opening a managed handle on this client. No-ops if the session is already open.
+   */
+  async cancelBackgroundSession(sessionId: string, cwd?: string): Promise<void> {
+    const cleanId = sessionId.trim()
+    if (!cleanId || this.closed || !this.isConnected || this.sessions.has(cleanId)) return
+    const existing = this.inFlightCancellations.get(cleanId)
+    if (existing) {
+      await existing
+      return
+    }
+    const task = this.performBackgroundSessionCancel(cleanId, cwd).finally(() => {
+      if (this.inFlightCancellations.get(cleanId) === task) {
+        this.inFlightCancellations.delete(cleanId)
+      }
+    })
+    this.inFlightCancellations.set(cleanId, task)
+    await task
+  }
+
+  private async performBackgroundSessionCancel(sessionId: string, cwd?: string): Promise<void> {
+    const init = this.initResult
+    if (!init || this.closed || !this.isConnected || this.sessions.has(sessionId)) return
+    const effectiveCwd = cwd?.trim() || this.cwd
+    if (init.agentCapabilities.resume !== 'unsupported') {
+      try {
+        await this.request(
+          'session/resume',
+          {
+            sessionId,
+            cwd: effectiveCwd,
+            mcpServers: [],
+            ...(this.defaultSessionMeta ? { _meta: this.defaultSessionMeta } : {}),
+          },
+          CLOSE_SESSION_TIMEOUT_MS,
+        )
+      } catch (err) {
+        if (isResourceNotFound(err) || isMethodNotFound(err) || isAuthRequired(err) || !this.isConnected) {
+          return
+        }
+        // Non-fatal: still attempt best-effort session/cancel below if server resumed it internally.
+        this.logger(
+          `${this.label} background cancel resume for ${sessionId} failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        )
+      }
+    }
+    if (this.closed || !this.isConnected || this.sessions.has(sessionId)) return
+    this.dispatcher.notify('session/cancel', { sessionId })
+    if (this.isConnected && this.initResult?.agentCapabilities.closeSession) {
+      await this.request('session/close', { sessionId }, CLOSE_SESSION_TIMEOUT_MS).catch(() => {
+        // Non-fatal: server may already have closed or dropped an idle/cancelled session.
+      })
+    }
+  }
+
   async setModel(modelId: string): Promise<void> {
     if (!this.defaultSessionId) return
     await this.setModelForSession(this.defaultSessionId, modelId)
@@ -305,6 +374,7 @@ export class AcpRuntimeClient {
     this.defaultSessionId = undefined
     this.abortAllActiveTurns()
     this.sessions.clear()
+    this.inFlightCancellations.clear()
     this.dispatcher.failAll(new Error(`${this.label} runtime closed`))
     if (transport) {
       await transport.close()
@@ -329,6 +399,7 @@ export class AcpRuntimeClient {
       args: this.args,
       cwd: this.cwd,
       env: this.env,
+      ...(this.readExitDiagnostics ? { readExitDiagnostics: this.readExitDiagnostics } : {}),
     })
     this.dispatcher.attach(transport)
     transport.onMessage((msg) => this.handleMessage(msg))
@@ -387,6 +458,12 @@ export class AcpRuntimeClient {
   }
 
   private async openSessionState(options: AcpStartOptions): Promise<AcpSessionState> {
+    if (options.sessionId) {
+      const pendingCancel = this.inFlightCancellations.get(options.sessionId)
+      if (pendingCancel) {
+        await pendingCancel.catch(() => {})
+      }
+    }
     const init = await this.initialize()
     const targetAuthMethod = options.authMethodId?.trim() || this.defaultAuthMethodId
     if (targetAuthMethod && this.authenticatedMethodId !== targetAuthMethod) {
@@ -724,6 +801,10 @@ export class AcpRuntimeClient {
 
   private handleTransportClosed(closedTransport: AcpJsonRpcTransport, error?: Error): void {
     if (!this.dispatcher.detach(closedTransport)) return
+    const activeSessionIds = [...this.sessions.keys()]
+    const inFlightSessions = [...this.sessions.values()]
+      .filter((s) => Boolean(s.activeTurn))
+      .map((s) => ({ sessionId: s.sessionId, cwd: s.cwd }))
     this.initResult = undefined
     this.initPromise = undefined
     this.authenticatedMethodId = undefined
@@ -731,6 +812,19 @@ export class AcpRuntimeClient {
     this.defaultSessionId = undefined
     this.abortAllActiveTurns()
     this.sessions.clear()
-    this.dispatcher.failAll(error ?? new Error(`${this.label} transport closed`))
+    this.inFlightCancellations.clear()
+    const exitError = error ?? new Error(`${this.label} transport closed`)
+    this.dispatcher.failAll(exitError)
+    if (!this.closed && isStdioProcessExitError(exitError)) {
+      try {
+        this.onUnexpectedExit?.({
+          error: exitError,
+          activeSessionIds,
+          inFlightSessions,
+        })
+      } catch {
+        // Isolate crash observer failures from transport teardown.
+      }
+    }
   }
 }
