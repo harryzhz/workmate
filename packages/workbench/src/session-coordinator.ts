@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, type SessionId } from '@deepseek-ai/dsh-session'
@@ -318,6 +318,21 @@ export class SessionCoordinator {
       }),
     )
     return preservedCount
+  }
+
+  /**
+   * Adopts an existing host-owned `AgentHandle` (for example, a proactive reminder
+   * session that was bound to a Feishu group thread after card delivery) so hot-reload
+   * preservation and idle archival manage its lifecycle from one authoritative place.
+   */
+  adoptSessionHandle(sessionId: string, handle: AgentHandle): void {
+    const actor = this.ensureActor(sessionId, 'idle')
+    if (actor.handle && actor.handle !== handle) {
+      return
+    }
+    actor.handle = handle
+    this.trackIfRegistered(sessionId, handle.agent)
+    this.host.instrumentAgent(handle.agent)
   }
 
   /**

@@ -3,19 +3,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { appendPluginRecord, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import {
-  appendPluginRecord,
-  pluginRecordOf,
-  type Session,
-  type SessionId,
-} from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
-import {
-  MAX_REMINDER_CHAIN_DEPTH,
-  MAX_REMINDER_CHAIN_WINDOW_MS,
   MAX_REMINDER_PROMPT_CHARS,
   MAX_REMINDER_RESTART_RETRIES,
-  MIN_CHAINED_REMINDER_BACKOFF_SECONDS,
   RESTART_RETRY_DELAY_MS,
   STALE_REMINDER_RETRY_WINDOW_MS,
   applyQuietHoursDeferral,
@@ -41,9 +32,18 @@ import {
   type ReminderUrgency,
 } from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from './fs-browser.js'
-import { classifyExecutingTurnActor } from './identity/turn-actor.js'
+import { resolveHostAgents } from './hot-reload-handoff.js'
 import { BackgroundTaskScope } from './lifecycle/background-task-scope.js'
 import type { MemoryService } from './memory-service.js'
+import {
+  formatFriendlyLocalTime,
+  parseReminderTargetIso,
+  validateReminderChainAndDedup,
+} from './reminders/chain-validator.js'
+import {
+  findSessionIdForReminder,
+  resolveReminderOrigin,
+} from './reminders/origin-resolver.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
 import {
   buildRuntimeConcurrencyKey,
@@ -51,8 +51,10 @@ import {
   type RuntimeConcurrencyLimiter,
 } from './runtime-concurrency.js'
 import type { LarkBridgeStore } from './store.js'
-import { isOriginPluginRecordType, LARK_ORIGIN_RECORD_TYPE, type LarkOriginRecord } from './types.js'
+import { LARK_ORIGIN_RECORD_TYPE } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
+
+export { parseReminderTargetIso }
 
 const SWEEP_INTERVAL_MS = 30_000
 const MAX_CONCURRENT_REMINDERS = 3
@@ -143,55 +145,6 @@ export interface ReminderServiceHost {
     readonly markdown: string
     readonly isError: boolean
   }): Promise<{ readonly messageId?: string; readonly deliveredMarkdown?: string }>
-}
-
-export function parseReminderTargetIso(
-  input: { readonly at?: string; readonly afterSeconds?: number },
-  nowMs = Date.now(),
-): string {
-  if (input.afterSeconds !== undefined) {
-    if (!Number.isFinite(input.afterSeconds) || input.afterSeconds <= 0) {
-      throw new Error('afterSeconds 必须为正数')
-    }
-    return new Date(nowMs + Math.round(input.afterSeconds * 1000)).toISOString()
-  }
-  const raw = input.at?.trim() ?? ''
-  if (!raw) throw new Error('必须提供触发时间（at 或 afterSeconds）')
-  // Support "YYYY-MM-DD HH:mm" in local timezone as well as full ISO strings
-  const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}(:\d{2})?$/.test(raw)
-    ? raw.replace(/\s+/, 'T')
-    : raw
-  const parsedMs = Date.parse(normalized)
-  if (!Number.isFinite(parsedMs)) {
-    throw new Error(`无法解析触发时间 "${raw}"，请使用 YYYY-MM-DD HH:mm 或 ISO 格式`)
-  }
-  if (parsedMs <= nowMs - 5_000) {
-    throw new Error('提醒触发时间必须在当前时间之后')
-  }
-  return new Date(parsedMs).toISOString()
-}
-
-function formatFriendlyLocalTime(iso: string): string {
-  const d = new Date(iso)
-  if (!Number.isFinite(d.getTime())) return iso
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
-function extractThreadReplyId(
-  routeKey: string,
-  aliasRouteKeys?: readonly string[],
-): string | undefined {
-  if (aliasRouteKeys) {
-    for (let i = aliasRouteKeys.length - 1; i >= 0; i -= 1) {
-      const parts = aliasRouteKeys[i]!.split(':')
-      const scope = parts.slice(2).join(':')
-      if (scope.startsWith('om_')) return scope
-    }
-  }
-  const parts = routeKey.split(':')
-  const scope = parts.slice(2).join(':')
-  return scope.startsWith('om_') ? scope : undefined
 }
 
 export interface DreamingReminderBudgetTracker {
@@ -412,6 +365,18 @@ export class ProactiveReminderService {
   }
 
   /**
+   * Transfers ownership of a retained reminder session handle to `SessionCoordinator`
+   * without disposing it (used once a delivered reminder card binds a group route so
+   * follow-up turns are managed under a single lifecycle authority across hot-reloads).
+   */
+  releaseSessionHandle(sessionId: string): AgentHandle | undefined {
+    const handle = this.sessionHandles.get(sessionId)
+    if (!handle) return undefined
+    this.sessionHandles.delete(sessionId)
+    return handle
+  }
+
+  /**
    * Structured control-plane silence hook (`workmate silence`) for active reminder sessions.
    */
   markSessionSilent(sessionId: string, reason?: string): boolean {
@@ -454,7 +419,7 @@ export class ProactiveReminderService {
     if (stale.length === 0) return 0
 
     for (const item of stale) {
-      const sessionId = item.lastSessionId || (await this.findSessionIdForReminder(item.id))
+      const sessionId = item.lastSessionId || (await findSessionIdForReminder(this.host, item.id))
       const priorRetries = item.retryCount ?? 0
       const scheduledMs = Date.parse(item.scheduledAt)
       const withinWindow =
@@ -513,46 +478,40 @@ export class ProactiveReminderService {
     }
 
     const rawScheduledAt = parseReminderTargetIso(input, nowMs)
-    let origin = await this.resolveOrigin(input)
+    const inputSid = input.sessionId?.trim() || undefined
+    let origin = await resolveReminderOrigin({
+      host: this.host,
+      createInput: input,
+      ...(inputSid ? { dreamingBotId: this.dreamingTrackersBySession.get(inputSid)?.botId } : {}),
+    })
     const bot = this.host.store.getBot(origin.botId)
     if (!bot) throw new Error(`未找到智能体 "${origin.botId}"`)
 
-    const sourceSid = input.sessionId?.trim() || origin.sourceSessionId?.trim() || ''
+    const sourceSid = inputSid || origin.sourceSessionId?.trim() || ''
     const dreamingTracker = sourceSid ? this.dreamingTrackersBySession.get(sourceSid) : undefined
-    if (dreamingTracker) {
-      if (dreamingTracker.maxPerRun <= 0) {
-        throw new Error('已关闭 Dreaming 期间自动创建提醒（单次提醒上限为 0）')
-      }
-      if (dreamingTracker.items.length >= dreamingTracker.maxPerRun) {
-        throw new Error(
-          `本次 Dreaming 已达到单次提醒创建上限（${dreamingTracker.maxPerRun} 条），请优先保留最高优先级未闭环事项`,
-        )
-      }
-    }
+    this.assertDreamingReminderBudget(dreamingTracker)
 
     const urgency: ReminderUrgency = input.urgency === 'high' ? 'high' : 'normal'
-    const quietConfig =
+    const quietAdjusted = applyQuietHoursDeferral(
+      rawScheduledAt,
       dreamingTracker && !bot.experimental.proactive.quietHoursEnabled
         ? {
             ...DREAMING_FALLBACK_QUIET_HOURS,
             skipNonWorkdays: bot.experimental.proactive.skipNonWorkdays,
           }
-        : bot.experimental.proactive
-    const quietAdjusted = applyQuietHoursDeferral(
-      rawScheduledAt,
-      quietConfig,
+        : bot.experimental.proactive,
       urgency,
     )
     const scheduledAt = quietAdjusted.scheduledAt
-
-    const chainInfo = this.validateReminderChainAndDedup({
-      sourceSessionId: input.sessionId?.trim() || undefined,
+    const { chainMeta, parent } = validateReminderChainAndDedup({
+      store: this.host.store,
+      ...(inputSid ? { activeReminderIdForSession: this.activeReminderSessions.get(inputSid)?.reminderId } : {}),
+      ...(inputSid ? { sourceSessionId: inputSid } : {}),
       origin,
       rawScheduledAt,
       scheduledAt,
       nowMs,
     })
-    const { chainMeta, parent } = chainInfo
 
     if (
       parent &&
@@ -568,6 +527,58 @@ export class ProactiveReminderService {
       }
     }
 
+    const { mentions: hydratedMentions, ccMentions: hydratedCcMentions } =
+      await this.resolveAndHydrateReminderMentions(origin, input, parent)
+
+    const mode: ReminderCreationMode =
+      input.creationMode ?? bot.experimental.proactive.reminderCreationMode ?? 'silent'
+    const validatedWorkingDir = input.workingDir?.trim()
+      ? assertExistingWorkingDirectory(input.workingDir)
+      : undefined
+    let item: LarkReminderItem = this.host.store.upsertReminder({
+      id: `rem-${randomUUID().slice(0, 12)}`,
+      title,
+      prompt,
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      scheduledAt,
+      status: mode === 'confirm' ? 'pending_confirm' : 'scheduled',
+      origin,
+      ...(validatedWorkingDir ? { workingDir: validatedWorkingDir } : {}),
+      mentions: hydratedMentions,
+      ccMentions: hydratedCcMentions,
+      ...(input.worktree ? { worktree: input.worktree } : {}),
+      ...(urgency === 'high' ? { urgency } : {}),
+      ...(quietAdjusted.deferredFrom ? { deferredFromScheduledAt: quietAdjusted.deferredFrom } : {}),
+      ...(quietAdjusted.deferredReason ? { deferredReason: quietAdjusted.deferredReason } : {}),
+      ...(chainMeta ? { ...chainMeta } : {}),
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    })
+
+    const timeStr = formatFriendlyLocalTime(scheduledAt)
+    item = await this.dispatchCreationCardIfNeeded(item, mode, timeStr)
+    if (dreamingTracker) dreamingTracker.items.push(item)
+    this.recordReminderCreatedEvent(bot.id, origin, mode, title, timeStr, quietAdjusted)
+    return item
+  }
+
+  private assertDreamingReminderBudget(tracker: InternalDreamingReminderTracker | undefined): void {
+    if (!tracker) return
+    if (tracker.maxPerRun <= 0) {
+      throw new Error('已关闭 Dreaming 期间自动创建提醒（单次提醒上限为 0）')
+    }
+    if (tracker.items.length >= tracker.maxPerRun) {
+      throw new Error(
+        `本次 Dreaming 已达到单次提醒创建上限（${tracker.maxPerRun} 条），请优先保留最高优先级未闭环事项`,
+      )
+    }
+  }
+
+  private async resolveAndHydrateReminderMentions(
+    origin: LarkReminderOrigin,
+    input: CreateReminderInput,
+    parent: LarkReminderItem | undefined,
+  ): Promise<{ readonly mentions: LarkReminderMention[]; readonly ccMentions: LarkReminderMention[] }> {
     const rawMentions =
       input.mentions && input.mentions.length > 0 ? input.mentions : parent?.mentions
     const rawCcMentions =
@@ -582,9 +593,7 @@ export class ProactiveReminderService {
       )
     }
 
-    const hydrateMentionNames = async (
-      list: readonly LarkReminderMention[],
-    ): Promise<LarkReminderMention[]> => {
+    const hydrate = async (list: readonly LarkReminderMention[]): Promise<LarkReminderMention[]> => {
       if (origin.chatType !== 'group' || !origin.chatId || !this.host.resolveMemberName) {
         return [...list]
       }
@@ -598,68 +607,46 @@ export class ProactiveReminderService {
         }),
       )
     }
-    const hydratedMentions = await hydrateMentionNames(normalizedMentions)
-    const hydratedCcMentions = await hydrateMentionNames(normalizedCcMentions)
+    return {
+      mentions: await hydrate(normalizedMentions),
+      ccMentions: await hydrate(normalizedCcMentions),
+    }
+  }
 
-    const mode: ReminderCreationMode =
-      input.creationMode ?? bot.experimental.proactive.reminderCreationMode ?? 'silent'
-    const id = `rem-${randomUUID().slice(0, 12)}`
-    const initialStatus = mode === 'confirm' ? 'pending_confirm' : 'scheduled'
-    const validatedWorkingDir = input.workingDir?.trim()
-      ? assertExistingWorkingDirectory(input.workingDir)
-      : undefined
-
-    let item: LarkReminderItem = this.host.store.upsertReminder({
-      id,
-      title,
-      prompt,
-      ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
-      scheduledAt,
-      status: initialStatus,
-      origin,
-      ...(validatedWorkingDir ? { workingDir: validatedWorkingDir } : {}),
-      mentions: hydratedMentions,
-      ccMentions: hydratedCcMentions,
-      ...(input.worktree ? { worktree: input.worktree } : {}),
-      ...(urgency === 'high' ? { urgency } : {}),
-      ...(quietAdjusted.deferredFrom ? { deferredFromScheduledAt: quietAdjusted.deferredFrom } : {}),
-      ...(quietAdjusted.deferredReason ? { deferredReason: quietAdjusted.deferredReason } : {}),
-      ...(chainMeta
-        ? {
-            rootReminderId: chainMeta.rootReminderId,
-            parentReminderId: chainMeta.parentReminderId,
-            chainDepth: chainMeta.chainDepth,
-            chainStartedAtMs: chainMeta.chainStartedAtMs,
-          }
-        : {}),
-      createdAtMs: nowMs,
-      updatedAtMs: nowMs,
-    })
-
-    const timeStr = formatFriendlyLocalTime(scheduledAt)
+  private async dispatchCreationCardIfNeeded(
+    item: LarkReminderItem,
+    mode: ReminderCreationMode,
+    timeStr: string,
+  ): Promise<LarkReminderItem> {
     if (mode === 'confirm') {
       const sent = await this.host
-        .sendOriginCard(origin, buildReminderConfirmCard(item, timeStr))
+        .sendOriginCard(item.origin, buildReminderConfirmCard(item, timeStr))
+        .catch(() => ({ messageId: undefined }))
+      return sent.messageId
+        ? this.host.store.upsertReminder({ ...item, confirmMessageId: sent.messageId })
+        : item
+    }
+    let next = item
+    if (mode === 'notify') {
+      const sent = await this.host
+        .sendOriginCard(item.origin, buildReminderNoticeCard(item, timeStr))
         .catch(() => ({ messageId: undefined }))
       if (sent.messageId) {
-        item = this.host.store.upsertReminder({ ...item, confirmMessageId: sent.messageId })
+        next = this.host.store.upsertReminder({ ...item, confirmMessageId: sent.messageId })
       }
-    } else {
-      if (mode === 'notify') {
-        const sent = await this.host
-          .sendOriginCard(origin, buildReminderNoticeCard(item, timeStr))
-          .catch(() => ({ messageId: undefined }))
-        if (sent.messageId) {
-          item = this.host.store.upsertReminder({ ...item, confirmMessageId: sent.messageId })
-        }
-      }
-      this.rearmNextDueTimer()
     }
+    this.rearmNextDueTimer()
+    return next
+  }
 
-    if (dreamingTracker) {
-      dreamingTracker.items.push(item)
-    }
-
+  private recordReminderCreatedEvent(
+    botId: string,
+    origin: LarkReminderOrigin,
+    mode: ReminderCreationMode,
+    title: string,
+    timeStr: string,
+    quietAdjusted: ReturnType<typeof applyQuietHoursDeferral>,
+  ): void {
     const deferLabel =
       quietAdjusted.deferredReason === 'non_workday' || quietAdjusted.deferredReason === 'weekend'
         ? '避开非工作日顺延自'
@@ -671,12 +658,11 @@ export class ProactiveReminderService {
       ? `，${deferLabel} ${formatFriendlyLocalTime(quietAdjusted.deferredFrom)}`
       : ''
     this.host.store.recordEvent({
-      botId: bot.id,
+      botId,
       ...(origin.chatId ? { chatId: origin.chatId } : {}),
       kind: 'lifecycle',
       summary: `${mode === 'confirm' ? '待确认提醒事项' : '创建提醒事项'}「${title}」（${timeStr}${deferSuffix}）`,
     })
-    return item
   }
 
   update(id: string, patch: UpdateReminderInput, nowMs = Date.now()): LarkReminderItem {
@@ -938,28 +924,11 @@ export class ProactiveReminderService {
     return completion
   }
 
-  private async startReminderExecution(
+  private resolveReminderExecutionContext(
     item: LarkReminderItem,
-    nowMs = Date.now(),
-  ): Promise<{ readonly runningItem: LarkReminderItem; readonly completion: Promise<LarkReminderItem> }> {
-    const bot = this.host.store.getBot(item.origin.botId)
-    if (!bot) {
-      const missingBot = this.host.store.upsertReminder({
-        ...item,
-        status: 'archived',
-        resolution: 'error',
-        resultSummary: `所属智能体 ${item.origin.botId} 不存在`,
-        updatedAtMs: nowMs,
-        archivedAtMs: nowMs,
-      })
-      return { runningItem: missingBot, completion: Promise.resolve(missingBot) }
-    }
-
-    this.runningIds.add(item.id)
-    this.host.onActivityChange?.()
-    this.host.store.upsertReminder({ ...item, status: 'running', updatedAtMs: nowMs })
-
-    const startedMs = Date.now()
+    bot: LarkBotConfig,
+    nowMs: number,
+  ) {
     const group =
       item.origin.chatType === 'group' && item.origin.chatId
         ? this.host.store.getGroup(bot.id, item.origin.chatId)
@@ -983,54 +952,80 @@ export class ProactiveReminderService {
         : typeof this.host.store.resolveBotWorkspaceName === 'function'
           ? this.host.store.resolveBotWorkspaceName(bot)
           : resolveEffectiveWorkspaceName(bot)
+
+    const siblingActiveReminders = this.host.store
+      .listReminders('active')
+      .filter(
+        (r) =>
+          r.id !== item.id &&
+          r.status === 'scheduled' &&
+          r.origin.botId === item.origin.botId &&
+          (item.origin.chatType === 'p2p'
+            ? r.origin.userOpenId === item.origin.userOpenId
+            : r.origin.chatId === item.origin.chatId),
+      )
+      .map((r) => ({
+        id: r.id,
+        title: r.title,
+        scheduledAt: formatFriendlyLocalTime(r.scheduledAt),
+      }))
+
+    const roleReminder = composeRoleReminder(bot, group)
+    const memoryQueryText =
+      [item.title, item.prompt, item.reason]
+        .map((s) => s?.trim() ?? '')
+        .filter(Boolean)
+        .join('\n') || undefined
+    const memoryReminder = this.host.memory?.composeFirstTurnReminder(
+      {
+        botId: bot.id,
+        ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+        workingDir,
+      },
+      {
+        includeWhenEmpty: false,
+        ...(memoryQueryText ? { queryText: memoryQueryText } : {}),
+        nowMs,
+      },
+    )
+    const prompt = composeReminderTriggerPrompt({
+      item,
+      currentLocalTimeStr: formatFriendlyLocalTime(new Date(nowMs).toISOString()),
+      ...(siblingActiveReminders.length > 0 ? { siblingActiveReminders } : {}),
+      ...(roleReminder ? { roleReminder } : {}),
+      ...(memoryReminder ? { memoryReminder } : {}),
+    })
+    return { group, runtime, workingDir, workspaceName, prompt }
+  }
+
+  private async startReminderExecution(
+    item: LarkReminderItem,
+    nowMs = Date.now(),
+  ): Promise<{ readonly runningItem: LarkReminderItem; readonly completion: Promise<LarkReminderItem> }> {
+    const bot = this.host.store.getBot(item.origin.botId)
+    if (!bot) {
+      const missingBot = this.host.store.upsertReminder({
+        ...item,
+        status: 'archived',
+        resolution: 'error',
+        resultSummary: `所属智能体 ${item.origin.botId} 不存在`,
+        updatedAtMs: nowMs,
+        archivedAtMs: nowMs,
+      })
+      return { runningItem: missingBot, completion: Promise.resolve(missingBot) }
+    }
+
+    this.runningIds.add(item.id)
+    this.host.onActivityChange?.()
+    this.host.store.upsertReminder({ ...item, status: 'running', updatedAtMs: nowMs })
+
+    const startedMs = Date.now()
+    const { group, runtime, workingDir, workspaceName, prompt } =
+      this.resolveReminderExecutionContext(item, bot, nowMs)
     const sessionId = brandString<SessionId>(`session-${randomUUID()}`)
     let createdSession = false
 
     try {
-      const siblingActiveReminders = this.host.store
-        .listReminders('active')
-        .filter(
-          (r) =>
-            r.id !== item.id &&
-            r.status === 'scheduled' &&
-            r.origin.botId === item.origin.botId &&
-            (item.origin.chatType === 'p2p'
-              ? r.origin.userOpenId === item.origin.userOpenId
-              : r.origin.chatId === item.origin.chatId),
-        )
-        .map((r) => ({
-          id: r.id,
-          title: r.title,
-          scheduledAt: formatFriendlyLocalTime(r.scheduledAt),
-        }))
-
-      const roleReminder = composeRoleReminder(bot, group)
-      const memoryQueryText =
-        [item.title, item.prompt, item.reason]
-          .map((s) => s?.trim() ?? '')
-          .filter(Boolean)
-          .join('\n') || undefined
-      const memoryReminder = this.host.memory?.composeFirstTurnReminder(
-        {
-          botId: bot.id,
-          ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
-          workingDir,
-        },
-        {
-          includeWhenEmpty: false,
-          ...(memoryQueryText ? { queryText: memoryQueryText } : {}),
-          nowMs,
-        },
-      )
-
-      const prompt = composeReminderTriggerPrompt({
-        item,
-        currentLocalTimeStr: formatFriendlyLocalTime(new Date(nowMs).toISOString()),
-        ...(siblingActiveReminders.length > 0 ? { siblingActiveReminders } : {}),
-        ...(roleReminder ? { roleReminder } : {}),
-        ...(memoryReminder ? { memoryReminder } : {}),
-      })
-
       const launch = await this.host.runtimes.resolveAgentLaunch({
         agentPreset: runtime.agentPreset,
         ...(runtime.runtimeProfileId ? { runtimeProfileId: runtime.runtimeProfileId } : {}),
@@ -1040,7 +1035,9 @@ export class ProactiveReminderService {
         requireNativeModel: true,
       })
       this.scope.throwIfShuttingDown('提醒执行因服务重载或停机已中断')
-      const handle = await this.host.ctx.agents.create({
+      // Create reminder sessions on the host root `agents` service so cards bound into
+      // group threads survive hot-reload seamlessly once adopted by `SessionCoordinator`.
+      const handle = await resolveHostAgents(this.host.ctx).create({
         sessionId,
         meta: { cwd: workingDir, agentPreset: runtime.agentPreset },
         agentOptions: {
@@ -1124,40 +1121,89 @@ export class ProactiveReminderService {
       completion.catch(() => {})
       return { runningItem, completion }
     } catch (err) {
-      this.runningIds.delete(item.id)
-      this.host.onActivityChange?.()
-      if (createdSession) {
-        await this.disposeSessionHandle(sessionId)
-      }
-      // During graceful service shutdown or Cordis LIFO hot-reload disposal, leave the reminder
-      // in `running` so the restarted instance recovers and retries it automatically.
-      if (this.isShutdownInterruption(err)) {
-        const snapshot = this.readReminderForShutdown(item)
-        return {
-          runningItem: snapshot,
-          completion: Promise.resolve(snapshot),
-        }
-      }
-      const msg = err instanceof Error ? err.message : String(err)
-      const finishedMs = Date.now()
-      const failed = this.host.store.upsertReminder({
-        ...item,
-        status: 'archived',
-        resolution: 'error',
-        ...(createdSession ? { lastSessionId: sessionId } : {}),
-        resultSummary: `执行异常：${msg}`,
-        updatedAtMs: finishedMs,
-        archivedAtMs: finishedMs,
-      })
-      this.host.store.recordEvent({
-        botId: bot.id,
-        ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
-        ...(createdSession ? { sessionId } : {}),
-        kind: 'error',
-        summary: `提醒事项「${item.title}」失败：${msg}`,
-      })
-      return { runningItem: failed, completion: Promise.resolve(failed) }
+      return this.handleReminderStartFailure(item, bot.id, sessionId, createdSession, err)
     }
+  }
+
+  private async handleReminderStartFailure(
+    item: LarkReminderItem,
+    botId: string,
+    sessionId: string,
+    createdSession: boolean,
+    err: unknown,
+  ): Promise<{ readonly runningItem: LarkReminderItem; readonly completion: Promise<LarkReminderItem> }> {
+    this.runningIds.delete(item.id)
+    this.host.onActivityChange?.()
+    if (createdSession) {
+      await this.disposeSessionHandle(sessionId)
+    }
+    // During graceful service shutdown or Cordis LIFO hot-reload disposal, leave the reminder
+    // in `running` so the restarted instance recovers and retries it automatically.
+    if (this.isShutdownInterruption(err)) {
+      const snapshot = this.readReminderForShutdown(item)
+      return { runningItem: snapshot, completion: Promise.resolve(snapshot) }
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    const finishedMs = Date.now()
+    const failed = this.host.store.upsertReminder({
+      ...item,
+      status: 'archived',
+      resolution: 'error',
+      ...(createdSession ? { lastSessionId: sessionId } : {}),
+      resultSummary: `执行异常：${msg}`,
+      updatedAtMs: finishedMs,
+      archivedAtMs: finishedMs,
+    })
+    this.host.store.recordEvent({
+      botId,
+      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+      ...(createdSession ? { sessionId } : {}),
+      kind: 'error',
+      summary: `提醒事项「${item.title}」失败：${msg}`,
+    })
+    return { runningItem: failed, completion: Promise.resolve(failed) }
+  }
+
+  private archiveSilentReminder(input: {
+    readonly item: LarkReminderItem
+    readonly botId: string
+    readonly sessionId: string
+    readonly finishedMs: number
+    readonly durationMs: number
+    readonly controlState: { readonly silenced: boolean; readonly reason?: string }
+  }): LarkReminderItem {
+    const { item, botId, sessionId, finishedMs, durationMs, controlState } = input
+    const silentReason = controlState.silenced
+      ? controlState.reason
+        ? `工具显式静默：${controlState.reason}`
+        : '工具显式静默，已归档'
+      : '无需打扰，已静默归档'
+    const silentArchived = this.host.store.upsertReminder({
+      ...item,
+      status: 'archived',
+      resolution: 'silent_ok',
+      lastSessionId: sessionId,
+      resultSummary: silentReason,
+      updatedAtMs: finishedMs,
+      archivedAtMs: finishedMs,
+    })
+    this.host.store.recordMetric({
+      botId,
+      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+      chatType: item.origin.chatType,
+      sessionId,
+      trigger: 'reminder',
+      kind: 'silent_skip',
+    })
+    this.host.store.recordEvent({
+      botId,
+      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+      sessionId,
+      durationMs,
+      kind: 'silent_skip',
+      summary: `提醒事项「${item.title}」${silentReason}`,
+    })
+    return silentArchived
   }
 
   private async finishReminderExecution(input: {
@@ -1201,37 +1247,14 @@ export class ProactiveReminderService {
 
       const output = controlState.silenced ? undefined : extractReminderTriggerOutput(replyText)
       if (!output) {
-        const silentReason = controlState.silenced
-          ? controlState.reason
-            ? `工具显式静默：${controlState.reason}`
-            : '工具显式静默，已归档'
-          : '无需打扰，已静默归档'
-        const silentArchived = this.host.store.upsertReminder({
-          ...item,
-          status: 'archived',
-          resolution: 'silent_ok',
-          lastSessionId: sessionId,
-          resultSummary: silentReason,
-          updatedAtMs: finishedMs,
-          archivedAtMs: finishedMs,
-        })
-        this.host.store.recordMetric({
+        return this.archiveSilentReminder({
+          item,
           botId: bot.id,
-          ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
-          chatType: item.origin.chatType,
           sessionId,
-          trigger: 'reminder',
-          kind: 'silent_skip',
-        })
-        this.host.store.recordEvent({
-          botId: bot.id,
-          ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
-          sessionId,
+          finishedMs,
           durationMs,
-          kind: 'silent_skip',
-          summary: `提醒事项「${item.title}」${silentReason}`,
+          controlState,
         })
-        return silentArchived
       }
 
       const delivered = await this.host.deliverReminderOutput({
@@ -1274,10 +1297,8 @@ export class ProactiveReminderService {
       })
       return archived
     } catch (err) {
-      // During graceful service shutdown or Cordis LIFO hot-reload disposal (where turn-runner's
-      // `ctx.effect` cleanup rejects with `TurnAbortedError('disposed')` before `manager.stop()`
-      // calls `prepareShutdown()`), leave the reminder in `running` so the restarted instance
-      // recovers and retries it automatically via `recoverStaleRunningReminders()`.
+      // During graceful service shutdown or Cordis LIFO hot-reload disposal, leave the
+      // reminder in `running` so the restarted instance recovers and retries it automatically.
       if (this.isShutdownInterruption(err)) {
         return this.readReminderForShutdown(item)
       }
@@ -1320,403 +1341,6 @@ export class ProactiveReminderService {
       // Store may close concurrently during host plugin disposal.
       return fallback
     }
-  }
-
-  private validateReminderChainAndDedup(input: {
-    readonly sourceSessionId?: string
-    readonly origin: LarkReminderOrigin
-    readonly rawScheduledAt: string
-    readonly scheduledAt: string
-    readonly nowMs: number
-  }): {
-    readonly parent?: LarkReminderItem
-    readonly chainMeta?: {
-      readonly rootReminderId: string
-      readonly parentReminderId: string
-      readonly chainDepth: number
-      readonly chainStartedAtMs: number
-    }
-  } {
-    const { sourceSessionId, origin, rawScheduledAt, scheduledAt, nowMs } = input
-    let parent: LarkReminderItem | undefined
-    if (sourceSessionId) {
-      const activeId = this.activeReminderSessions.get(sourceSessionId)?.reminderId
-      parent = activeId
-        ? this.host.store.getReminder(activeId)
-        : this.host.store.listReminders('all').find((r) => r.lastSessionId === sourceSessionId)
-    }
-
-    let chainMeta:
-      | {
-          readonly rootReminderId: string
-          readonly parentReminderId: string
-          readonly chainDepth: number
-          readonly chainStartedAtMs: number
-        }
-      | undefined
-
-    if (parent) {
-      const nextDepth = (parent.chainDepth ?? 0) + 1
-      const rootReminderId = parent.rootReminderId ?? parent.id
-      // Anchor chain window at first trigger time (not early creation time) so reminders
-      // scheduled days/weeks ahead (e.g. "next week") can still be deferred once they fire.
-      const parentScheduledMs = Date.parse(parent.scheduledAt)
-      const chainStartedAtMs =
-        parent.chainStartedAtMs ??
-        (Number.isFinite(parentScheduledMs)
-          ? Math.max(parent.createdAtMs, parentScheduledMs)
-          : parent.createdAtMs)
-
-      if (nextDepth > MAX_REMINDER_CHAIN_DEPTH) {
-        throw new Error(
-          `已达到单次提醒链式续查上限（最多 ${MAX_REMINDER_CHAIN_DEPTH} 次续查），禁止继续自动轮询；若事项仍未闭环请直接提醒负责人处理，或改用周期性任务（workmate schedule）`,
-        )
-      }
-
-      const maxWindowMs = MAX_REMINDER_CHAIN_WINDOW_MS
-      const rawScheduledMs = Date.parse(rawScheduledAt)
-      const scheduledMs = Date.parse(scheduledAt)
-      if (rawScheduledMs - chainStartedAtMs > maxWindowMs) {
-        const days = Math.round(maxWindowMs / (24 * 3_600_000))
-        throw new Error(
-          `该提醒链已超过最长自动续查窗口（${days} 天），禁止继续自动续查；请直接向负责人同步现状并由人工决定后续动作`,
-        )
-      }
-
-      const backoffSchedule = MIN_CHAINED_REMINDER_BACKOFF_SECONDS
-      const minBackoffSec =
-        backoffSchedule[Math.min(nextDepth - 1, backoffSchedule.length - 1)] ?? 600
-      if (scheduledMs - nowMs < minBackoffSec * 1000 - 5_000) {
-        const minMins = Math.round(minBackoffSec / 60)
-        throw new Error(
-          `第 ${nextDepth} 次链式续查间隔不得短于 ${minMins} 分钟（指数退避保护），请拉大复查间隔或直接向负责人汇报`,
-        )
-      }
-
-      chainMeta = {
-        rootReminderId,
-        parentReminderId: parent.id,
-        chainDepth: nextDepth,
-        chainStartedAtMs,
-      }
-    }
-
-    if (origin.chatType === 'group' && origin.chatId && origin.replyToMessageId) {
-      const duplicate = this.host.store
-        .listReminders('active')
-        .find(
-          (r) =>
-            (r.status === 'scheduled' || r.status === 'pending_confirm') &&
-            r.id !== parent?.id &&
-            r.origin.botId === origin.botId &&
-            r.origin.chatId === origin.chatId &&
-            r.origin.replyToMessageId === origin.replyToMessageId,
-        )
-      if (duplicate) {
-        throw new Error(
-          `当前话题已存在待触发提醒 ${duplicate.id}「${duplicate.title}」（${formatFriendlyLocalTime(duplicate.scheduledAt)}），请使用 workmate reminder update ${duplicate.id} 更新或先取消原提醒，禁止重复创建`,
-        )
-      }
-    }
-
-    return {
-      ...(parent ? { parent } : {}),
-      ...(chainMeta ? { chainMeta } : {}),
-    }
-  }
-
-  private resolveCreatorIdentityFromTurn(
-    botId: string,
-    input: CreateReminderInput,
-    executingTurn:
-      | NonNullable<ReturnType<NonNullable<ReminderServiceHost['getExecutingTurnContext']>>>
-      | undefined,
-  ): {
-    readonly createdByUnionId?: string
-    readonly createdByOpenId?: string
-    readonly createdByName?: string
-  } {
-    const explicitUnion = input.createdByUnionId?.trim() || undefined
-    const explicitOpen = input.createdByOpenId?.trim() || undefined
-    const explicitName = input.createdByName?.trim() || undefined
-    if (explicitUnion || explicitOpen) {
-      const canonical = this.host.resolveCanonicalMemberId?.({
-        botId,
-        ...(explicitUnion ? { unionId: explicitUnion } : {}),
-        ...(explicitOpen ? { openId: explicitOpen } : {}),
-        ...(explicitName ? { displayName: explicitName } : {}),
-      })
-      return {
-        ...(canonical?.unionId || explicitUnion
-          ? { createdByUnionId: canonical?.unionId ?? explicitUnion }
-          : {}),
-        ...(explicitOpen ? { createdByOpenId: explicitOpen } : {}),
-        ...(canonical?.displayName || explicitName
-          ? { createdByName: canonical?.displayName ?? explicitName }
-          : {}),
-      }
-    }
-
-    if (!executingTurn) return {}
-    const classified = classifyExecutingTurnActor(executingTurn)
-    if (classified.kind !== 'human') return {}
-    const sourceUnionId = classified.unionId
-    const sourceOpenId = classified.openId
-    const sourceName = classified.displayName
-
-    if (!sourceUnionId && !sourceOpenId) return {}
-
-    const canonical = this.host.resolveCanonicalMemberId?.({
-      botId: executingTurn.botId || botId,
-      ...(sourceUnionId ? { unionId: sourceUnionId } : {}),
-      ...(sourceOpenId ? { openId: sourceOpenId } : {}),
-      ...(sourceName ? { displayName: sourceName } : {}),
-    })
-    return {
-      ...(canonical?.unionId || sourceUnionId
-        ? { createdByUnionId: canonical?.unionId ?? sourceUnionId }
-        : {}),
-      ...(sourceOpenId ? { createdByOpenId: sourceOpenId } : {}),
-      ...(canonical?.displayName || sourceName
-        ? { createdByName: canonical?.displayName ?? sourceName }
-        : {}),
-    }
-  }
-
-  private async resolveOrigin(input: CreateReminderInput): Promise<LarkReminderOrigin> {
-    const sid = input.sessionId?.trim() || undefined
-    let sessionOrigin: LarkOriginRecord | undefined
-    const executingTurn = sid ? this.host.getExecutingTurnContext?.(sid) : undefined
-
-    if (sid) {
-      const binding = this.host.store.listBindings().find((b) => b.sessionId === sid)
-      if (executingTurn) {
-        const bot = this.host.store.getBot(executingTurn.botId)
-        const isP2p = executingTurn.chatType === 'p2p'
-        sessionOrigin = {
-          botId: executingTurn.botId,
-          botName: bot?.name ?? binding?.botName ?? executingTurn.botId,
-          larkAppId: bot?.larkAppId ?? executingTurn.larkAppId,
-          chatType: isP2p ? 'p2p' : 'group',
-          chatId: executingTurn.chatId,
-          ...(executingTurn.chatName
-            ? { chatName: executingTurn.chatName }
-            : binding?.chatName
-              ? { chatName: binding.chatName }
-              : {}),
-          ...(executingTurn.replyToMessageId
-            ? { replyToMessageId: executingTurn.replyToMessageId }
-            : {}),
-          ...(binding?.userOpenId
-            ? { userOpenId: binding.userOpenId }
-            : isP2p && executingTurn.senderOpenId
-              ? { userOpenId: executingTurn.senderOpenId }
-              : {}),
-          ...(binding?.userName
-            ? { userName: binding.userName }
-            : isP2p && executingTurn.senderName
-              ? { userName: executingTurn.senderName }
-              : {}),
-          workspaceName: binding?.workspaceName ?? '',
-          routeKey: executingTurn.routeKey,
-          trigger: binding?.trigger ?? 'mention',
-        }
-      } else if (binding) {
-        const isP2p = binding.chatType === 'p2p' || binding.trigger === 'p2p'
-        const threadReply = extractThreadReplyId(binding.routeKey, binding.aliasRouteKeys)
-        sessionOrigin = {
-          botId: binding.botId,
-          botName: binding.botName ?? binding.botId,
-          larkAppId: binding.larkAppId,
-          chatType: isP2p ? 'p2p' : 'group',
-          chatId: binding.chatId,
-          ...(binding.chatName ? { chatName: binding.chatName } : {}),
-          ...(threadReply ? { replyToMessageId: threadReply } : {}),
-          ...(binding.userOpenId ? { userOpenId: binding.userOpenId } : {}),
-          ...(binding.userName ? { userName: binding.userName } : {}),
-          workspaceName: binding.workspaceName,
-          routeKey: binding.routeKey,
-          trigger: binding.trigger,
-        }
-      } else {
-        sessionOrigin = await this.readPersistedOrigin(sid)
-      }
-    }
-
-    const dreamingBotId = sid ? this.dreamingTrackersBySession.get(sid)?.botId : undefined
-    if (dreamingBotId && input.botId?.trim() && input.botId.trim() !== dreamingBotId) {
-      throw new Error(
-        `当前 Dreaming 会话归属智能体 "${dreamingBotId}"，禁止跨智能体创建归属 "${input.botId.trim()}" 的提醒事项`,
-      )
-    }
-
-    if (sid && !sessionOrigin && !dreamingBotId && !input.botId?.trim()) {
-      throw new Error(
-        `无法解析会话 "${sid}" 对应的飞书来源上下文，已拒绝回退到默认智能体以防止串路；请显式指定 --bot 与 --chat/--user`,
-      )
-    }
-
-    const botId =
-      input.botId?.trim() ||
-      dreamingBotId ||
-      sessionOrigin?.botId ||
-      this.host.store.listBots().find((b) => b.enabled)?.id ||
-      this.host.store.listBots()[0]?.id
-    if (!botId) throw new Error('未找到可用智能体（请指定 botId）')
-    const bot = this.host.store.getBot(botId)
-    if (!bot) throw new Error(`未找到智能体 "${botId}"`)
-
-    const explicitUser = input.userOpenId?.trim()
-    const explicitChat =
-      input.chatId?.trim() && input.chatId.trim() !== 'dream:internal'
-        ? input.chatId.trim()
-        : undefined
-
-    if (
-      explicitUser ||
-      (!explicitChat && sessionOrigin?.chatType === 'p2p' && sessionOrigin.userOpenId)
-    ) {
-      const userOpenId = explicitUser || sessionOrigin!.userOpenId!
-      const sameP2pSession =
-        sessionOrigin?.chatType === 'p2p' && sessionOrigin.userOpenId === userOpenId
-      const p2pBinding =
-        typeof this.host.store.listBindings === 'function'
-          ? this.host.store
-              .listBindings()
-              .find(
-                (b) =>
-                  b.botId === bot.id &&
-                  (b.chatType === 'p2p' || b.trigger === 'p2p') &&
-                  b.userOpenId === userOpenId &&
-                  b.chatId &&
-                  b.chatId !== 'dream:internal',
-              )
-          : undefined
-      const p2pChatId =
-        explicitChat ||
-        (sameP2pSession && sessionOrigin?.chatId && sessionOrigin.chatId !== 'dream:internal'
-          ? sessionOrigin.chatId
-          : undefined) ||
-        p2pBinding?.chatId
-      const userName =
-        input.userName?.trim() ||
-        (sameP2pSession ? sessionOrigin?.userName : undefined) ||
-        p2pBinding?.userName ||
-        this.host.store.resolveSenderName?.(bot.id, userOpenId) ||
-        (await this.host.resolveMemberName?.(bot.id, p2pChatId ?? '', userOpenId).catch(() => undefined))
-      const creator = this.resolveCreatorIdentityFromTurn(bot.id, input, executingTurn)
-      const p2pFallback =
-        !creator.createdByUnionId && !creator.createdByOpenId
-          ? this.host.resolveCanonicalMemberId?.({
-              botId: bot.id,
-              openId: userOpenId,
-              ...(userName ? { displayName: userName } : {}),
-            })
-          : undefined
-      const createdByUnionId = creator.createdByUnionId ?? p2pFallback?.unionId
-      const createdByOpenId = creator.createdByOpenId ?? userOpenId
-      const createdByName = creator.createdByName ?? p2pFallback?.displayName ?? userName
-      return {
-        botId: bot.id,
-        botName: bot.name,
-        larkAppId: bot.larkAppId,
-        chatType: 'p2p',
-        ...(p2pChatId ? { chatId: p2pChatId } : {}),
-        deliveryMode: 'p2p',
-        userOpenId,
-        ...(userName ? { userName } : {}),
-        ...(sid ? { sourceSessionId: sid } : {}),
-        ...(createdByUnionId ? { createdByUnionId } : {}),
-        ...(createdByOpenId ? { createdByOpenId } : {}),
-        ...(createdByName ? { createdByName } : {}),
-      }
-    }
-
-    const chatId =
-      explicitChat ||
-      (sessionOrigin?.chatId && sessionOrigin.chatId !== 'dream:internal'
-        ? sessionOrigin.chatId
-        : undefined)
-    if (!chatId) {
-      throw new Error('请指定目标群聊（--chat oc_xxx）或私聊成员（--user ou_xxx），或在飞书会话内创建')
-    }
-    const replyToMessageId =
-      input.replyToMessageId?.trim() ||
-      (!explicitChat ? sessionOrigin?.replyToMessageId : undefined)
-    const deliveryMode: 'thread' | 'chat' =
-      input.deliveryMode === 'chat'
-        ? 'chat'
-        : input.deliveryMode === 'thread' || replyToMessageId
-          ? 'thread'
-          : 'chat'
-    const chatName =
-      this.host.store.resolveChatName(bot.id, chatId) || sessionOrigin?.chatName || chatId
-    const creator = this.resolveCreatorIdentityFromTurn(bot.id, input, executingTurn)
-
-    return {
-      botId: bot.id,
-      botName: bot.name,
-      larkAppId: bot.larkAppId,
-      chatType: 'group',
-      chatId,
-      chatName,
-      ...(replyToMessageId ? { replyToMessageId } : {}),
-      deliveryMode,
-      ...(sid ? { sourceSessionId: sid } : {}),
-      ...(creator.createdByUnionId ? { createdByUnionId: creator.createdByUnionId } : {}),
-      ...(creator.createdByOpenId ? { createdByOpenId: creator.createdByOpenId } : {}),
-      ...(creator.createdByName ? { createdByName: creator.createdByName } : {}),
-    }
-  }
-
-  private async readPersistedOrigin(sessionId: string): Promise<LarkOriginRecord | undefined> {
-    const extractOrigin = (ev: unknown): LarkOriginRecord | undefined => {
-      const rec = pluginRecordOf(ev as never) as
-        | { type?: string; data?: unknown; payload?: unknown }
-        | undefined
-      if (rec && isOriginPluginRecordType(rec.type)) {
-        const value = rec.data ?? rec.payload
-        if (value && typeof value === 'object') return value as LarkOriginRecord
-      }
-      return undefined
-    }
-
-    const live = (
-      this.host.ctx.sessions as unknown as { get?: (id: SessionId) => Session | undefined }
-    )?.get?.(brandString<SessionId>(sessionId))
-    if (live && typeof live.snapshotEvents === 'function') {
-      for (const ev of live.snapshotEvents()) {
-        const origin = extractOrigin(ev)
-        if (origin) return origin
-      }
-    }
-    const persistence = this.host.ctx.get('sessionPersistence') as SessionPersistence | undefined
-    if (!persistence) return undefined
-    try {
-      const handle = await persistence.open(brandString<SessionId>(sessionId), 'read')
-      try {
-        const res = await handle.read(0, 30)
-        for (const ev of res.events) {
-          const origin = extractOrigin(ev)
-          if (origin) return origin
-        }
-      } finally {
-        await handle.close().catch(() => {})
-      }
-    } catch {
-      // Ignore unreadable session.
-    }
-    return undefined
-  }
-
-  private async findSessionIdForReminder(reminderId: string): Promise<string | undefined> {
-    const targetRoute = `reminder:${reminderId}`
-    const candidateIds = this.host.workspaces.listWorkspaceSessionIds?.() ?? []
-    for (const sid of candidateIds) {
-      const origin = await this.readPersistedOrigin(sid)
-      if (origin?.routeKey === targetRoute) return sid
-    }
-    return undefined
   }
 
   private rearmNextDueTimer(nowMs = Date.now()): void {

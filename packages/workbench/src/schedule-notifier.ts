@@ -1,26 +1,19 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   appendPluginRecord,
   pluginRecordOf,
   type Session,
   type SessionEvent,
-  type SessionId,
 } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import {
   buildRouteKey,
   composeRoleReminder,
   composeScheduleContextReminder,
   composeSystemReminder,
-  describeWorkdayReason,
   expandWorkingDir,
   inspectWorkday,
-  isNonWorkday,
-  isSilentReplySentinel,
-  normalizeReplyText,
   resolveEffectiveAgentRuntime,
   resolveEffectiveWorkingDir,
   type ScheduleTargetContextItem,
@@ -29,10 +22,26 @@ import { assertExistingWorkingDirectory } from './fs-browser.js'
 import { BackgroundTaskScope } from './lifecycle/background-task-scope.js'
 import type { MemoryService } from './memory-service.js'
 import { EXTERNAL_LAUNCH_RECORD_TYPE } from './runtime-catalog.js'
+import {
+  extractScheduleIdsFromFraming,
+  extractSchedulePromptTextsFromFraming,
+  formatScheduleRuleSummary,
+  setBoundedMapEntry,
+} from './schedules/rule-format.js'
+import {
+  deliverIntermediateScheduledStep,
+  finalizeScheduledTurn,
+  type ActiveScheduleTurn,
+  type ScheduleTurnDeliveryContext,
+} from './schedules/turn-finalizer.js'
+import {
+  extractThreadReplyMessageId,
+  readPersistedLarkOrigin,
+  scanSessionEventsForOrigin,
+} from './session-origin.js'
 import type { LarkBridgeStore } from './store.js'
 import { TurnFinalReplyTracker } from './turn-runner.js'
 import {
-  isOriginPluginRecordType,
   LARK_ORIGIN_RECORD_TYPE,
   type LarkOriginRecord,
   type LarkScheduleBinding,
@@ -45,6 +54,8 @@ import {
   type LarkScheduleView,
 } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
+
+export { formatScheduleRuleSummary }
 
 /** Minimal structural contract of `@deepseek-ai/dsh-schedule`'s `ctx.schedule`. */
 export interface ScheduleEntryLike {
@@ -180,205 +191,9 @@ export interface ActiveScheduleSessionContext {
   readonly targets: readonly LarkScheduleTarget[]
 }
 
-interface ActiveScheduleTurn {
-  readonly sessionId: string
-  readonly turn: number
-  readonly messageId: string
-  readonly replyTracker: TurnFinalReplyTracker
-  readonly startedMs: number
-  sentMidTurnCount: number
-  fallbackStandaloneText?: string
-}
-
-const WEEKDAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
-const RRULE_WEEKDAY_MAP: Record<string, number> = {
-  MO: 1,
-  TU: 2,
-  WE: 3,
-  TH: 4,
-  FR: 5,
-  SA: 6,
-  SU: 7,
-}
-
-function formatClockShort(hhmmss?: string): string {
-  return hhmmss ? hhmmss.slice(0, 5) : ''
-}
-
-function formatRRuleSummary(rrule?: string): string {
-  if (!rrule) return '自定义日历规则'
-  const startMatch = /^DTSTART(?:;TZID=([^:]+))?:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?/m.exec(rrule)
-  const rruleLine = rrule
-    .split(/\r?\n/)
-    .find((line) => line.startsWith('RRULE:'))
-    ?.slice('RRULE:'.length)
-  if (!rruleLine) return '自定义日历规则'
-  const fields = new Map<string, string>()
-  for (const part of rruleLine.split(';')) {
-    const idx = part.indexOf('=')
-    if (idx > 0) fields.set(part.slice(0, idx).toUpperCase(), part.slice(idx + 1))
-  }
-  const freq = fields.get('FREQ')?.toUpperCase()
-  const interval = Math.max(1, Number.parseInt(fields.get('INTERVAL') ?? '1', 10) || 1)
-  const count = fields.get('COUNT')
-  if (count === '1') return '单次定时'
-  const hour = (fields.get('BYHOUR') ?? startMatch?.[5] ?? '00').padStart(2, '0')
-  const minute = (fields.get('BYMINUTE') ?? startMatch?.[6] ?? '00').padStart(2, '0')
-  const clock = `${hour}:${minute}`
-  switch (freq) {
-    case 'MINUTELY':
-      return interval === 1 ? '每分钟' : `每 ${interval} 分钟`
-    case 'HOURLY':
-      return interval === 1 ? '每小时' : `每 ${interval} 小时`
-    case 'DAILY':
-      return interval === 1 ? `每天 ${clock}` : `每 ${interval} 天 ${clock}`
-    case 'WEEKLY': {
-      const wd = (fields.get('BYDAY') ?? '')
-        .split(',')
-        .map((code) => RRULE_WEEKDAY_MAP[code.trim().toUpperCase()])
-        .filter((n): n is number => typeof n === 'number')
-        .sort((a, b) => a - b)
-      if (interval === 1 && wd.length === 5 && wd[0] === 1 && wd[4] === 5) {
-        return `每周一至周五 ${clock}`
-      }
-      const prefix = interval === 1 ? '每' : `每 ${interval} 周`
-      const days = wd.length > 0 ? wd.map((d) => WEEKDAY_NAMES[d] ?? String(d)).join('、') : ''
-      return days ? `${prefix}${days} ${clock}` : `${prefix}周 ${clock}`
-    }
-    case 'MONTHLY': {
-      const rawDay = fields.get('BYMONTHDAY')?.split(',')[0]
-      const day = Number.parseInt(rawDay ?? startMatch?.[4] ?? '1', 10) || 1
-      const prefix = interval === 1 ? '每月' : `每 ${interval} 月`
-      return `${prefix} ${day} 日 ${clock}`
-    }
-    default:
-      return '自定义日历规则'
-  }
-}
-
-export function formatScheduleRuleSummary(entry: ScheduleEntryLike): string {
-  switch (entry.kind) {
-    case 'daily':
-      return `每天 ${formatClockShort(entry.time)}`
-    case 'weekly': {
-      const wd = entry.weekdays ?? []
-      if (wd.length === 5 && wd[0] === 1 && wd[4] === 5) {
-        return `每周一至周五 ${formatClockShort(entry.time)}`
-      }
-      const days = wd.map((d) => WEEKDAY_NAMES[d] ?? String(d)).join('、')
-      return `每${days} ${formatClockShort(entry.time)}`
-    }
-    case 'every': {
-      const sec = entry.everySeconds ?? 0
-      if (sec % 3600 === 0 && sec >= 3600) return `每 ${sec / 3600} 小时`
-      if (sec % 60 === 0 && sec >= 60) return `每 ${sec / 60} 分钟`
-      return `每 ${sec} 秒`
-    }
-    case 'cron':
-      return `Cron ${entry.expression ?? ''}`.trim()
-    case 'rrule':
-      return formatRRuleSummary(entry.rrule)
-    case 'after':
-    case 'at':
-      return '单次定时'
-    default:
-      return entry.kind
-  }
-}
-
-function extractReplyToMessageId(
-  routeKey: string,
-  aliasRouteKeys?: readonly string[],
-): string | undefined {
-  if (aliasRouteKeys) {
-    for (let i = aliasRouteKeys.length - 1; i >= 0; i -= 1) {
-      const candidate = extractReplyToMessageId(aliasRouteKeys[i]!)
-      if (candidate) return candidate
-    }
-  }
-  const idx = routeKey.indexOf(':')
-  if (idx < 0) return undefined
-  const secondIdx = routeKey.indexOf(':', idx + 1)
-  if (secondIdx < 0) return undefined
-  const scope = routeKey.slice(secondIdx + 1)
-  return scope.startsWith('om_') ? scope : undefined
-}
-
-function extractScheduleIdsFromFraming(text: string): string[] {
-  if (!text || text.startsWith('[SCHEDULE CHANGE]')) return []
-  const ids: string[] = []
-  const singleMatch = /schedule_id_json:\s*("(?:\\.|[^"\\])*")/.exec(text)
-  if (singleMatch?.[1]) {
-    try {
-      const parsed = JSON.parse(singleMatch[1])
-      if (typeof parsed === 'string' && parsed) ids.push(parsed)
-    } catch {
-      // Ignore malformed id.
-    }
-  }
-  const batchMatch = /reminders_json:\s*(\[[\s\S]*\])\s*$/.exec(text)
-  if (batchMatch?.[1]) {
-    try {
-      const arr = JSON.parse(batchMatch[1]) as Array<{ schedule_id?: unknown }>
-      if (Array.isArray(arr)) {
-        for (const item of arr) {
-          if (typeof item?.schedule_id === 'string' && item.schedule_id && !ids.includes(item.schedule_id)) {
-            ids.push(item.schedule_id)
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed batch payload.
-    }
-  }
-  return ids
-}
-
-function extractSchedulePromptTextsFromFraming(text: string): string[] {
-  if (!text || text.startsWith('[SCHEDULE CHANGE]')) return []
-  const prompts: string[] = []
-  const singleMatch = /reminder_prompt_json:\s*("(?:\\.|[^"\\])*")/.exec(text)
-  if (singleMatch?.[1]) {
-    try {
-      const parsed = JSON.parse(singleMatch[1])
-      if (typeof parsed === 'string' && parsed.trim()) prompts.push(parsed.trim())
-    } catch {
-      // Ignore malformed prompt.
-    }
-  }
-  const batchMatch = /reminders_json:\s*(\[[\s\S]*\])\s*$/.exec(text)
-  if (batchMatch?.[1]) {
-    try {
-      const arr = JSON.parse(batchMatch[1]) as Array<{ reminder_prompt?: unknown }>
-      if (Array.isArray(arr)) {
-        for (const item of arr) {
-          if (typeof item?.reminder_prompt === 'string' && item.reminder_prompt.trim()) {
-            prompts.push(item.reminder_prompt.trim())
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed batch payload.
-    }
-  }
-  return prompts
-}
-
 const MAX_IDENTITY_INJECTED_SESSIONS = 2000
 const MAX_ACTIVE_SESSION_CONTEXTS = 500
 const MAX_ORIGIN_CACHE_ENTRIES = 1000
-
-function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
-  if (map.has(key)) {
-    map.delete(key)
-  }
-  map.set(key, value)
-  while (map.size > maxEntries) {
-    const oldest = map.keys().next().value
-    if (oldest === undefined) break
-    map.delete(oldest)
-  }
-}
 
 /**
  * Bridges DSH's `schedule` service to Lark notification groups:
@@ -807,7 +622,7 @@ export class ScheduleNotifier {
     const routeKey = buildRouteKey(bot.larkAppId, primaryTarget.chatId, `schedule:${session.id}`)
     const existingOrigin =
       typeof session.snapshotEvents === 'function'
-        ? this.scanEventsForOrigin(session.snapshotEvents())
+        ? scanSessionEventsForOrigin(session.snapshotEvents())
         : undefined
     if (!existingOrigin && typeof session.append === 'function') {
       const sessionDir =
@@ -1123,6 +938,62 @@ export class ScheduleNotifier {
     return { entry, ...(binding ? { binding } : {}) }
   }
 
+  private async resolveUpdatedScheduleTarget(
+    service: HostScheduleService,
+    id: string,
+    input: {
+      readonly targetKind?: 'new' | 'new_once' | 'session'
+      readonly sessionId?: string
+      readonly cwd?: string
+      readonly agentPreset?: string
+    },
+  ): Promise<
+    | { readonly ok: true; readonly target: ScheduleUpdatePatchLike['target'] }
+    | { readonly ok: false; readonly code: string; readonly error: string }
+  > {
+    const current = await service.view({ id })
+    if ('code' in current) {
+      return {
+        ok: false,
+        code: current.code,
+        error: current.code === 'schedule_not_found' ? '未找到该自动化任务' : current.code,
+      }
+    }
+    const nextKind = input.targetKind ?? current.target.kind
+    if (nextKind === 'session') {
+      const sid =
+        input.sessionId?.trim() || (current.target.kind === 'session' ? current.target.sessionId : '')
+      if (!sid) {
+        throw new Error('复用已有会话的自动化任务不支持直接修改 cwd 或 agentPreset')
+      }
+      if (input.targetKind === undefined && (input.cwd !== undefined || input.agentPreset !== undefined)) {
+        throw new Error('复用已有会话的自动化任务不支持直接修改 cwd 或 agentPreset')
+      }
+      return { ok: true, target: { kind: 'session', sessionId: sid } }
+    }
+    const prevCreate = current.target.kind === 'session' ? undefined : current.target.create
+    const nextCwd =
+      input.cwd !== undefined
+        ? input.cwd.trim()
+          ? assertExistingWorkingDirectory(input.cwd)
+          : undefined
+        : prevCreate?.cwd
+    const nextPreset =
+      input.agentPreset !== undefined
+        ? input.agentPreset.trim() || undefined
+        : prevCreate?.agentPreset
+    return {
+      ok: true,
+      target: {
+        kind: nextKind,
+        create: {
+          ...(nextCwd ? { cwd: nextCwd } : {}),
+          ...(nextPreset ? { agentPreset: nextPreset } : {}),
+        },
+      },
+    }
+  }
+
   async updateSchedule(
     scheduleId: string,
     input: {
@@ -1166,44 +1037,9 @@ export class ScheduleNotifier {
 
     let target: ScheduleUpdatePatchLike['target']
     if (input.targetKind !== undefined || input.cwd !== undefined || input.agentPreset !== undefined) {
-      const current = await service.view({ id })
-      if ('code' in current) {
-        return {
-          ok: false,
-          code: current.code,
-          error: current.code === 'schedule_not_found' ? '未找到该自动化任务' : current.code,
-        }
-      }
-      const nextKind = input.targetKind ?? current.target.kind
-      if (nextKind === 'session') {
-        const sid = input.sessionId?.trim() || (current.target.kind === 'session' ? current.target.sessionId : '')
-        if (!sid) {
-          throw new Error('复用已有会话的自动化任务不支持直接修改 cwd 或 agentPreset')
-        }
-        if (input.targetKind === undefined && (input.cwd !== undefined || input.agentPreset !== undefined)) {
-          throw new Error('复用已有会话的自动化任务不支持直接修改 cwd 或 agentPreset')
-        }
-        target = { kind: 'session', sessionId: sid }
-      } else {
-        const prevCreate = current.target.kind === 'session' ? undefined : current.target.create
-        const nextCwd =
-          input.cwd !== undefined
-            ? input.cwd.trim()
-              ? assertExistingWorkingDirectory(input.cwd)
-              : undefined
-            : prevCreate?.cwd
-        const nextPreset =
-          input.agentPreset !== undefined
-            ? input.agentPreset.trim() || undefined
-            : prevCreate?.agentPreset
-        target = {
-          kind: nextKind,
-          create: {
-            ...(nextCwd ? { cwd: nextCwd } : {}),
-            ...(nextPreset ? { agentPreset: nextPreset } : {}),
-          },
-        }
-      }
+      const targetResult = await this.resolveUpdatedScheduleTarget(service, id, input)
+      if (!targetResult.ok) return targetResult
+      target = targetResult.target
     }
 
     const patch: ScheduleUpdatePatchLike = {
@@ -1422,80 +1258,31 @@ export class ScheduleNotifier {
     }
   }
 
+  private createTurnDeliveryContext(): ScheduleTurnDeliveryContext {
+    return {
+      host: this.host,
+      isStopped: () => this.isStopped(),
+      findMatchingSchedule: (messageId, sessionId) => this.findMatchingSchedule(messageId, sessionId),
+      resolveInferredOrigin: (entry) => this.resolveInferredOrigin(entry),
+      attachScheduledSessionWorkspace: (session, primaryTarget, inferredOrigin) =>
+        this.attachScheduledSessionWorkspace(session, primaryTarget, inferredOrigin),
+      maybeTitleScheduleSession: (session, title) => this.maybeTitleScheduleSession(session, title),
+    }
+  }
+
   private async deliverIntermediateScheduledStep(
     session: Session,
     turn: ActiveScheduleTurn,
     stepText: string,
     kind: 'intermediate' | 'standalone',
   ): Promise<void> {
-    if (this.isStopped()) return
-    const entry = await this.findMatchingSchedule(turn.messageId, session.id)
-    if (!entry || this.isStopped()) return
-    const explicit = this.host.store.getScheduleBinding(entry.id)
-    if (explicit && !explicit.enabled) return
-    if (!explicit?.sendIntermediateMessages) {
-      if (kind === 'standalone') {
-        const cleanFallback = normalizeReplyText(stepText, {
-          allowSilentSentinel: true,
-        })
-        if (cleanFallback) {
-          turn.fallbackStandaloneText = cleanFallback
-        }
-      }
-      return
-    }
-    if (explicit?.notifyOn === 'error_only') return
-    if (explicit?.skipNonWorkdays && isNonWorkday(new Date())) return
-    const cleanStep = normalizeReplyText(stepText, {
-      allowSilentSentinel: true,
-    })
-    if (!cleanStep) return
-
-    const inferredOrigin = await this.resolveInferredOrigin(entry)
-    const targets: readonly LarkScheduleTarget[] =
-      explicit && explicit.targets.length > 0
-        ? explicit.targets
-        : inferredOrigin
-          ? [{ botId: inferredOrigin.botId, chatId: inferredOrigin.chatId }]
-          : []
-    if (targets.length === 0) return
-
-    const deliveryMode: LarkScheduleDeliveryMode =
-      explicit?.deliveryMode ?? (entry.kind === 'after' || entry.kind === 'at' ? 'thread' : 'chat')
-    let deliveredCount = 0
-    let lastError: unknown
-    for (const target of targets) {
-      const replyToMessageId =
-        deliveryMode === 'thread' &&
-        inferredOrigin?.botId === target.botId &&
-        inferredOrigin.chatId === target.chatId
-          ? inferredOrigin.replyToMessageId
-          : undefined
-      try {
-        await this.host.sendScheduleMessage({
-          botId: target.botId,
-          chatId: target.chatId,
-          deliveryMode,
-          ...(replyToMessageId ? { replyToMessageId } : {}),
-          scheduleTitle: entry.title,
-          markdown: cleanStep,
-          isError: false,
-          isIntermediate: true,
-          sessionId: session.id,
-        })
-        turn.sentMidTurnCount += 1
-        deliveredCount += 1
-      } catch (err) {
-        lastError = err
-        const msg = err instanceof Error ? err.message : String(err)
-        this.host.ctx.logger.warn(
-          `[workmate] intermediate schedule step notify failed (${entry.title}): ${msg}`,
-        )
-      }
-    }
-    if (kind === 'standalone' && deliveredCount === 0 && lastError) {
-      throw lastError
-    }
+    await deliverIntermediateScheduledStep(
+      this.createTurnDeliveryContext(),
+      session,
+      turn,
+      stepText,
+      kind,
+    )
   }
 
   private async finalizeScheduledTurn(
@@ -1503,157 +1290,7 @@ export class ScheduleNotifier {
     turn: ActiveScheduleTurn,
     errorMessage?: string,
   ): Promise<void> {
-    if (this.isStopped()) return
-    await turn.replyTracker.flush()
-    if (this.isStopped()) return
-
-    const entry = await this.findMatchingSchedule(turn.messageId, turn.sessionId)
-    if (!entry || this.isStopped()) return
-
-    const inferredOrigin = await this.resolveInferredOrigin(entry)
-    if (this.isStopped()) return
-    const explicit = this.host.store.getScheduleBinding(entry.id)
-    if (explicit && !explicit.enabled) return
-
-    const targets: readonly LarkScheduleTarget[] =
-      explicit && explicit.targets.length > 0
-        ? explicit.targets
-        : inferredOrigin
-          ? [{ botId: inferredOrigin.botId, chatId: inferredOrigin.chatId }]
-          : []
-    if (targets.length === 0) return
-
-    const deliveryMode: LarkScheduleDeliveryMode =
-      explicit?.deliveryMode ?? (entry.kind === 'after' || entry.kind === 'at' ? 'thread' : 'chat')
-    const notifyOn = explicit?.notifyOn ?? 'non_empty'
-
-    const primaryTarget = targets[0]!
-    await this.attachScheduledSessionWorkspace(session, primaryTarget, inferredOrigin)
-    if (this.isStopped()) return
-    this.maybeTitleScheduleSession(session, entry.title)
-
-    const rawTerminal = turn.replyTracker.result()
-    const terminalText = normalizeReplyText(rawTerminal, {
-      allowSilentSentinel: true,
-    })
-    const replyText =
-      terminalText ||
-      (turn.sentMidTurnCount === 0 && !isSilentReplySentinel(rawTerminal)
-        ? (turn.fallbackStandaloneText ?? '')
-        : '')
-    const isError = Boolean(errorMessage)
-    const latencyMs = Date.now() - turn.startedMs
-
-    const schedulePreset =
-      (entry.target.kind !== 'session' ? entry.target.create?.agentPreset : undefined) ||
-      session.header?.agentPreset ||
-      undefined
-
-    if (!isError) {
-      if (explicit?.skipNonWorkdays) {
-        const dayInfo = inspectWorkday(new Date())
-        if (dayInfo.isNonWorkday) {
-          this.host.store.recordMetric({
-            botId: primaryTarget.botId,
-            chatId: primaryTarget.chatId,
-            sessionId: session.id,
-            trigger: 'schedule',
-            ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
-            kind: 'silent_skip',
-          })
-          this.host.store.recordEvent({
-            botId: primaryTarget.botId,
-            chatId: primaryTarget.chatId,
-            sessionId: session.id,
-            durationMs: latencyMs,
-            kind: 'silent_skip',
-            summary: `自动化任务「${entry.title}」命中非工作日免打扰（${describeWorkdayReason(dayInfo)}），已静默跳过通知`,
-          })
-          if (entry.target.kind === 'new') {
-            await this.host.workspaces.archiveSession(session.id)
-          }
-          return
-        }
-      }
-      if (notifyOn === 'error_only') return
-      if (replyText.length === 0 && turn.sentMidTurnCount > 0) {
-        return
-      }
-      if (notifyOn === 'non_empty' && replyText.length === 0) {
-        this.host.store.recordMetric({
-          botId: primaryTarget.botId,
-          chatId: primaryTarget.chatId,
-          sessionId: session.id,
-          trigger: 'schedule',
-          ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
-          kind: 'silent_skip',
-        })
-        this.host.store.recordEvent({
-          botId: primaryTarget.botId,
-          chatId: primaryTarget.chatId,
-          sessionId: session.id,
-          durationMs: latencyMs,
-          kind: 'silent_skip',
-          summary: `自动化任务「${entry.title}」输出为空，已静默`,
-        })
-        if (entry.target.kind === 'new') {
-          await this.host.workspaces.archiveSession(session.id)
-        }
-        return
-      }
-    }
-
-    const markdown = isError
-      ? `**执行异常**：${errorMessage}${replyText ? `\n\n${replyText}` : ''}`
-      : replyText || '（已完成执行，无文本输出）'
-
-    for (const target of targets) {
-      const replyToMessageId =
-        deliveryMode === 'thread' &&
-        inferredOrigin?.botId === target.botId &&
-        inferredOrigin.chatId === target.chatId
-          ? inferredOrigin.replyToMessageId
-          : undefined
-      try {
-        await this.host.sendScheduleMessage({
-          botId: target.botId,
-          chatId: target.chatId,
-          deliveryMode,
-          ...(replyToMessageId ? { replyToMessageId } : {}),
-          scheduleTitle: entry.title,
-          markdown,
-          isError,
-          sessionId: session.id,
-        })
-        this.host.store.recordMetric({
-          botId: target.botId,
-          chatId: target.chatId,
-          sessionId: session.id,
-          trigger: 'schedule',
-          ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
-          kind: isError ? 'error' : 'replied',
-          latencyMs,
-        })
-        this.host.store.recordEvent({
-          botId: target.botId,
-          chatId: target.chatId,
-          sessionId: session.id,
-          durationMs: latencyMs,
-          kind: isError ? 'error' : 'reply',
-          summary: `自动化任务「${entry.title}」已推送通知`,
-        })
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        this.host.ctx.logger.error(`[workmate] schedule notify failed (${entry.title}): ${msg}`)
-        this.host.store.recordEvent({
-          botId: target.botId,
-          chatId: target.chatId,
-          sessionId: session.id,
-          kind: 'error',
-          summary: `自动化任务「${entry.title}」推送失败：${msg}`,
-        })
-      }
-    }
+    await finalizeScheduledTurn(this.createTurnDeliveryContext(), session, turn, errorMessage)
   }
 
   private async findMatchingSchedule(
@@ -1754,7 +1391,7 @@ export class ScheduleNotifier {
           : '飞书私聊'
         : resolved.chatName || origin.chatName || origin.chatId
       const replyToMessageId =
-        origin.replyToMessageId || extractReplyToMessageId(origin.routeKey)
+        origin.replyToMessageId || extractThreadReplyMessageId(origin.routeKey)
       return {
         botId: origin.botId,
         botName: bot.name,
@@ -1777,7 +1414,7 @@ export class ScheduleNotifier {
     const fromBinding = this.host.store.listBindings().find((b) => b.sessionId === sessionId)
     if (fromBinding) {
       const isP2p = fromBinding.chatType === 'p2p' || fromBinding.trigger === 'p2p'
-      const replyToMessageId = extractReplyToMessageId(
+      const replyToMessageId = extractThreadReplyMessageId(
         fromBinding.routeKey,
         fromBinding.aliasRouteKeys,
       )
@@ -1799,44 +1436,13 @@ export class ScheduleNotifier {
       return rec
     }
 
-    const liveSession = (
-      this.host.ctx.sessions as unknown as
-        | { get?: (id: SessionId) => Session | undefined }
-        | undefined
-    )?.get?.(brandString<SessionId>(sessionId))
-    if (liveSession) {
-      const found = this.scanEventsForOrigin(liveSession.snapshotEvents())
-      if (found) {
-        setBoundedMapEntry(this.originCache, sessionId, found, MAX_ORIGIN_CACHE_ENTRIES)
-        return found
-      }
+    const found = await readPersistedLarkOrigin(this.host.ctx, sessionId)
+    if (found) {
+      setBoundedMapEntry(this.originCache, sessionId, found, MAX_ORIGIN_CACHE_ENTRIES)
+      return found
     }
-
-    const persistence = this.host.ctx.get('sessionPersistence') as SessionPersistence | undefined
-    if (persistence) {
-      try {
-        const handle = await persistence.open(brandString<SessionId>(sessionId), 'read')
-        try {
-          const cold = await handle.read(0, 30)
-          const found = this.scanEventsForOrigin(cold.events)
-          setBoundedMapEntry(this.originCache, sessionId, found ?? null, MAX_ORIGIN_CACHE_ENTRIES)
-          return found
-        } finally {
-          await handle.close().catch(() => {})
-        }
-      } catch {
-        // Session log unavailable or not yet created.
-      }
-    }
-    return undefined
-  }
-
-  private scanEventsForOrigin(events: readonly SessionEvent[]): LarkOriginRecord | undefined {
-    for (const ev of events) {
-      const rec = pluginRecordOf(ev as never) as { type?: string; data?: Record<string, unknown> } | undefined
-      if (rec && isOriginPluginRecordType(rec.type) && rec.data) {
-        return rec.data as unknown as LarkOriginRecord
-      }
+    if (this.host.ctx.get('sessionPersistence')) {
+      setBoundedMapEntry(this.originCache, sessionId, null, MAX_ORIGIN_CACHE_ENTRIES)
     }
     return undefined
   }

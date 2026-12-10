@@ -2289,4 +2289,118 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
       if (store.isOpen) store.close()
     }
   })
+
+  it('records an explicit failure summary with error reason in audit events when a scheduled turn ends in error', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'DSH-Bot',
+      larkAppId: 'cli_err_1',
+      larkAppSecret: 'sec',
+      defaultWorkingDir: '~',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-err-1',
+      enabled: true,
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+      targets: [{ botId: 'dsh-bot', chatId: 'oc_ops' }],
+      updatedAtMs: Date.now(),
+    })
+
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const fn of listeners.get(event) ?? []) fn(...args)
+    }
+
+    const catalogEntries: ScheduleEntryLike[] = [
+      {
+        id: 'sched-err-1',
+        title: '每日巡检任务',
+        kind: 'cron',
+        target: { kind: 'new', create: { cwd: '/repo', agentPreset: 'agy' } },
+        involvedSessionIds: ['session-sched-err-1'],
+        lastDelivery: { messageId: 'msg-sched-err-1' },
+      },
+    ]
+
+    const sendScheduleMessage = vi.fn(async () => undefined)
+    const notifier = new ScheduleNotifier({
+      ctx: {
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        on: (event: string, fn: (...args: unknown[]) => void) => {
+          const list = listeners.get(event) ?? []
+          list.push(fn)
+          listeners.set(event, list)
+          return () => {}
+        },
+        get: (name: string) =>
+          name === 'schedule'
+            ? {
+                catalog: async () => catalogEntries,
+                view: async () => ({ code: 'schedule_not_found' }),
+              }
+            : undefined,
+        sessions: { get: () => undefined },
+      } as unknown as Context,
+      store,
+      workspaces: {
+        attachSession: vi.fn(async () => {}),
+      } as unknown as WorkspaceGrouping,
+      sendScheduleMessage,
+    })
+
+    notifier.start()
+    const session = {
+      id: 'session-sched-err-1',
+      header: { cwd: '/repo', agentPreset: 'agy' },
+      snapshotEvents: () => [],
+    } as unknown as Session
+
+    emit('session/event', session, {
+      type: 'turn/start',
+      seq: 0,
+      time: Date.now(),
+      data: { turn: 1 },
+    } as unknown as SessionEvent)
+
+    emit('session/event', session, {
+      type: 'user/message',
+      seq: 1,
+      time: Date.now(),
+      data: {
+        id: 'msg-sched-err-1',
+        source: { kind: 'schedule' },
+        content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nschedule_id_json: "sched-err-1"' }],
+      },
+    } as unknown as SessionEvent)
+
+    emit('session/event', session, {
+      type: 'turn/end',
+      seq: 2,
+      time: Date.now(),
+      data: {
+        turn: 1,
+        reason: {
+          kind: 'error',
+          error: { message: 'acp(agy) RPC "authenticate" timed out after 120000ms\ncheck sign-in' },
+        },
+      },
+    } as unknown as SessionEvent)
+
+    await vi.waitFor(() => {
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(1)
+    })
+
+    const errorEvents = store.listEvents(10).filter((e) => e.kind === 'error')
+    expect(errorEvents).toHaveLength(1)
+    expect(errorEvents[0]?.summary).toContain('自动化任务「每日巡检任务」执行异常（已推送异常通知）')
+    expect(errorEvents[0]?.summary).toContain(
+      'acp(agy) RPC "authenticate" timed out after 120000ms check sign-in',
+    )
+
+    notifier.stop()
+    store.close()
+  })
 })

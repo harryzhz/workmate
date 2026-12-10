@@ -2274,4 +2274,113 @@ describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {
       if (store.isOpen) store.close()
     }
   })
+
+  it('creates reminder sessions on host root agents and hands off bound handle ownership to SessionCoordinator without double-disposal on reminders.stop()', async () => {
+    const dataDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    store.upsertBot({
+      id: 'handoff-bot',
+      name: 'HandoffBot',
+      larkAppId: 'cli_handoff',
+      larkAppSecret: 'sec_handoff',
+      defaultWorkingDir: dataDir,
+    })
+
+    const disposeSpy = vi.fn(async () => {})
+    const pluginCreateSpy = vi.fn()
+    const liveAgents = new Map<string, Agent>()
+    const rootCreateSpy = vi.fn(async (opts: { sessionId: string }) => {
+      const agent = {
+        id: opts.sessionId,
+        status: 'idle',
+        session: { id: opts.sessionId, header: {}, snapshotEvents: () => [] },
+        whenIdle: async () => {},
+      } as unknown as Agent
+      liveAgents.set(opts.sessionId, agent)
+      return { agent, dispose: disposeSpy }
+    })
+    const rootAgents = {
+      get: (id: string) => liveAgents.get(String(id)),
+      create: rootCreateSpy,
+    }
+    const fakeCtx = {
+      root: {
+        get: (name: string) => (name === 'agents' ? rootAgents : undefined),
+      },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => undefined,
+      agents: {
+        get: (id: string) => liveAgents.get(String(id)),
+        create: pluginCreateSpy,
+      },
+    } as unknown as Context
+
+    const runtimes = {
+      resolveAgentLaunch: vi.fn().mockResolvedValue({
+        provider: 'mock',
+        model: 'mock-model',
+        mountPreset: vi.fn().mockResolvedValue(undefined),
+      }),
+    } as unknown as RuntimeCatalog
+    const workspaces = {
+      attachSession: vi.fn().mockResolvedValue(undefined),
+      archiveSession: vi.fn().mockResolvedValue(undefined),
+    } as unknown as WorkspaceGrouping
+
+    const { SessionCoordinator } = await import('../src/session-coordinator.js')
+    const sessions = new SessionCoordinator({
+      ctx: fakeCtx,
+      dataDir,
+      store,
+      runtimes,
+      workspaces,
+      instrumentAgent: vi.fn(),
+      disposeReminderHandle: vi.fn(async () => {}),
+    })
+
+    let adoptedSessionId = ''
+    const reminders = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      runtimes,
+      workspaces,
+      runTurn: vi.fn(async () => '请负责人复核当前变更状态'),
+      sendOriginCard: vi.fn().mockResolvedValue({}),
+      patchOriginCard: vi.fn().mockResolvedValue(undefined),
+      deliverReminderOutput: vi.fn(async ({ sessionId }) => {
+        adoptedSessionId = sessionId
+        const released = reminders.releaseSessionHandle(sessionId)
+        if (released) {
+          sessions.adoptSessionHandle(sessionId, released)
+        }
+        return { messageId: 'om_bound_card', deliveredMarkdown: '请负责人复核当前变更状态' }
+      }),
+    })
+
+    const created = await reminders.create({
+      botId: 'handoff-bot',
+      chatId: 'oc_handoff_chat',
+      mentions: [{ openId: 'ou_owner', name: 'Alex' }],
+      title: '提醒句柄移交测试',
+      prompt: '检查状态',
+      afterSeconds: 1,
+    })
+
+    const result = await reminders.runNow(created.id)
+    expect(result.resolution).toBe('reminded')
+    expect(adoptedSessionId).toBeTruthy()
+    expect(rootCreateSpy).toHaveBeenCalledTimes(1)
+    expect(pluginCreateSpy).not.toHaveBeenCalled()
+
+    // Stopping ReminderService must NOT dispose the handle already adopted by SessionCoordinator.
+    await reminders.stop()
+    expect(disposeSpy).not.toHaveBeenCalled()
+    expect(sessions.getActor(adoptedSessionId)?.handle).toBeDefined()
+
+    // SessionCoordinator now owns disposal cleanly.
+    await sessions.disposeAll({ preserveActiveForHotReload: false })
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
+
+    store.close()
+  })
 })
