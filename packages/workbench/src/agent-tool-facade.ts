@@ -1398,6 +1398,12 @@ export class AgentToolFacade {
           buildRouteKey(bot.larkAppId, chatId, sent.threadId),
         )
       }
+      // Hand off ownership of the host-rooted reminder session handle to SessionCoordinator
+      // so follow-up replies on this card survive hot-reload without racing `reminders.stop()`.
+      const reminderHandle = this.host.getReminders().releaseSessionHandle?.(sessionId)
+      if (reminderHandle) {
+        this.host.sessions.adoptSessionHandle?.(sessionId, reminderHandle)
+      }
     }
     return { ...(sent.messageId ? { messageId: sent.messageId } : {}), deliveredMarkdown: markdown }
   }
