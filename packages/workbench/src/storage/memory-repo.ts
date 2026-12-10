@@ -93,6 +93,18 @@ export interface MemoryFacets {
   readonly topTags: ReadonlyArray<{ readonly tag: string; readonly count: number }>
 }
 
+export class MemoryStateError extends Error {
+  readonly code: string
+  readonly status: number
+
+  constructor(code: string, message: string, status = 409) {
+    super(message)
+    this.name = 'MemoryStateError'
+    this.code = code
+    this.status = status
+  }
+}
+
 export interface MemoryUpsertInput {
   readonly id?: string
   readonly botId: string
@@ -528,16 +540,32 @@ export class MemoryRepo {
       const existing = explicitExisting ?? (sameTitleRow ? this.hydrate(sameTitleRow) : undefined)
 
       if (existing) {
+        const restoringToActive = existing.status !== 'active'
+        const conflict = this.findActiveTitleConflict(botId, scope, scopeId, titleKey, existing.id)
+        if (conflict) {
+          throw new MemoryStateError(
+            'memory_active_title_conflict',
+            `同一作用域下已存在同标题有效记忆（${conflict}），请先归档/纠偏原条目或修改标题`,
+            409,
+          )
+        }
         const pinned = input.pinned !== undefined ? input.pinned : existing.pinned
         const mergedTags = input.tags !== undefined ? tags : existing.tags
         const sourceSessionId = input.sourceSessionId?.trim() || existing.sourceSessionId
         this.db
           .prepare(
-            `UPDATE memory_entries
-             SET scope = ?, scope_id = ?, type = ?, title = ?, title_key = ?, content = ?,
-                 tags_json = ?, confidence = ?, pinned = ?, status = 'active',
-                 source_session_id = ?, updated_at_ms = ?, last_verified_ms = ?
-             WHERE id = ?`,
+            restoringToActive
+              ? `UPDATE memory_entries
+                 SET scope = ?, scope_id = ?, type = ?, title = ?, title_key = ?, content = ?,
+                     tags_json = ?, confidence = ?, pinned = ?, status = 'active',
+                     superseded_by = NULL, superseded_at_ms = NULL, supersede_reason = NULL,
+                     source_session_id = ?, updated_at_ms = ?, last_verified_ms = ?
+                 WHERE id = ?`
+              : `UPDATE memory_entries
+                 SET scope = ?, scope_id = ?, type = ?, title = ?, title_key = ?, content = ?,
+                     tags_json = ?, confidence = ?, pinned = ?, status = 'active',
+                     source_session_id = ?, updated_at_ms = ?, last_verified_ms = ?
+                 WHERE id = ?`,
           )
           .run(
             scope,
@@ -641,16 +669,40 @@ export class MemoryRepo {
         : existing.confidence
       const nextPinned = patch.pinned !== undefined ? patch.pinned : existing.pinned
       const nextStatus = patch.status ? LarkMemoryStatusSchema.parse(patch.status) : existing.status
+      const restoringToActive = existing.status !== 'active' && nextStatus === 'active'
+      if (nextStatus === 'active') {
+        const conflict = this.findActiveTitleConflict(
+          existing.botId,
+          nextScope,
+          nextScopeId,
+          nextTitleKey,
+          existing.id,
+        )
+        if (conflict) {
+          throw new MemoryStateError(
+            'memory_active_title_conflict',
+            `同一作用域下已存在同标题有效记忆（${conflict}），请先归档/纠偏原条目或修改标题后再激活`,
+            409,
+          )
+        }
+      }
       const nextVerifiedMs =
         patch.verified === false ? existing.lastVerifiedAtMs : nowMs
 
       this.db
         .prepare(
-          `UPDATE memory_entries
-           SET scope = ?, scope_id = ?, type = ?, title = ?, title_key = ?, content = ?,
-               tags_json = ?, confidence = ?, pinned = ?, status = ?,
-               updated_at_ms = ?, last_verified_ms = ?
-           WHERE id = ?`,
+          restoringToActive
+            ? `UPDATE memory_entries
+               SET scope = ?, scope_id = ?, type = ?, title = ?, title_key = ?, content = ?,
+                   tags_json = ?, confidence = ?, pinned = ?, status = ?,
+                   superseded_by = NULL, superseded_at_ms = NULL, supersede_reason = NULL,
+                   updated_at_ms = ?, last_verified_ms = ?
+               WHERE id = ?`
+            : `UPDATE memory_entries
+               SET scope = ?, scope_id = ?, type = ?, title = ?, title_key = ?, content = ?,
+                   tags_json = ?, confidence = ?, pinned = ?, status = ?,
+                   updated_at_ms = ?, last_verified_ms = ?
+               WHERE id = ?`,
         )
         .run(
           nextScope,
@@ -687,18 +739,43 @@ export class MemoryRepo {
     return this.db.transaction(() => {
       const existing = this.get(oldId)
       if (!existing) return undefined
+      if (existing.status !== 'active') {
+        throw new MemoryStateError(
+          'memory_not_active',
+          `记忆条目 "${existing.id}" 当前状态为 "${existing.status}"，仅支持对有效（active）记忆发起纠偏或替代`,
+          409,
+        )
+      }
 
       let replacementEntry: LarkMemoryEntry | undefined
       if (input.replacement) {
+        const repScope = LarkMemoryScopeSchema.parse(input.replacement.scope ?? existing.scope)
+        const repScopeId =
+          repScope === 'bot'
+            ? ''
+            : normalizeMemoryScopeId(repScope, input.replacement.scopeId ?? existing.scopeId)
+        const repTitle = sanitizeTitle(input.replacement.title)
+        const repTitleKey = normalizeMemoryTitleKey(repTitle)
+        const conflict = this.findActiveTitleConflict(
+          existing.botId,
+          repScope,
+          repScopeId,
+          repTitleKey,
+          existing.id,
+        )
+        if (conflict) {
+          throw new MemoryStateError(
+            'memory_active_title_conflict',
+            `目标作用域下已存在同标题有效记忆（${conflict}），请更换替代标题或直接更新该条目`,
+            409,
+          )
+        }
         const upserted = this.upsert(
           {
             ...input.replacement,
             botId: existing.botId,
-            scope: input.replacement.scope ?? existing.scope,
-            scopeId:
-              input.replacement.scope === 'bot'
-                ? ''
-                : input.replacement.scopeId ?? existing.scopeId,
+            scope: repScope,
+            scopeId: repScopeId,
             supersedesId: existing.id,
             supersedeReason: reason,
           },
@@ -810,6 +887,24 @@ export class MemoryRepo {
     })
   }
 
+  private findActiveTitleConflict(
+    botId: string,
+    scope: LarkMemoryScope,
+    scopeId: string,
+    titleKey: string,
+    excludeId: string,
+  ): string | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT id FROM memory_entries
+         WHERE bot_id = ? AND scope = ? AND scope_id = ? AND title_key = ?
+           AND status = 'active' AND id != ?
+         LIMIT 1`,
+      )
+      .get(botId, scope, scopeId, titleKey, excludeId) as { id?: string } | undefined
+    return row?.id?.trim() || undefined
+  }
+
   private applySupersedeTarget(
     botId: string,
     replacementId: string,
@@ -820,7 +915,21 @@ export class MemoryRepo {
     const targetId = rawSupersedesId?.trim()
     if (!targetId) return undefined
     const old = this.get(targetId)
-    if (!old || old.botId !== botId || old.id === replacementId) return undefined
+    if (!old || old.id === replacementId) return undefined
+    if (old.botId !== botId) {
+      throw new MemoryStateError(
+        'memory_cross_bot_forbidden',
+        `记忆条目 "${old.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
+        403,
+      )
+    }
+    if (old.status !== 'active') {
+      throw new MemoryStateError(
+        'memory_not_active',
+        `记忆条目 "${old.id}" 当前状态为 "${old.status}"，仅支持对有效（active）记忆发起纠偏或替代`,
+        409,
+      )
+    }
     this.db
       .prepare(
         `UPDATE memory_entries

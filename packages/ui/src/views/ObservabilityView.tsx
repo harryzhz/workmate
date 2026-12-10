@@ -15,6 +15,7 @@ import {
 } from '../components/fields.js'
 import { resolveModelDisplayName } from '../components/options.js'
 import { formatTime } from '../state.js'
+import { startVisibilityAwarePolling } from '../visibility-poll.js'
 import type {
   BotRecord,
   CockpitPayload,
@@ -1416,15 +1417,17 @@ export function ObservabilityView({
   )
   useEffect(() => {
     const interval = backfillRunning ? POLL_BACKFILL_MS : POLL_IDLE_MS
-    const timer = window.setInterval(() => {
-      if (pane === 'overview') {
-        void loadOverview24h({ silent: true })
-        void loadActivityMatrix({ silent: true })
-      } else {
-        void loadData({ silent: true })
-      }
-    }, interval)
-    return () => window.clearInterval(timer)
+    return startVisibilityAwarePolling({
+      intervalMs: interval,
+      onTick: () => {
+        if (pane === 'overview') {
+          void loadOverview24h({ silent: true })
+          void loadActivityMatrix({ silent: true })
+        } else {
+          void loadData({ silent: true })
+        }
+      },
+    })
   }, [pane, loadData, loadOverview24h, loadActivityMatrix, backfillRunning])
 
   const chatOptions = useMemo(() => {

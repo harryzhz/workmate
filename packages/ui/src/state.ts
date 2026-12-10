@@ -3,6 +3,7 @@ import { bridgeApi } from './api.js'
 import { hasActivePendingSelfReload } from './components/PluginUpdateDialog.js'
 import { FALLBACK_LISTENER_TEMPLATES, FALLBACK_TRIAGE_DEFAULTS } from './presets.js'
 import { updateSessionFilterRuntimes } from './host-compat/index.js'
+import { startVisibilityAwarePolling } from './visibility-poll.js'
 import type {
   AuditEvent,
   AuthStatusPayload,
@@ -526,10 +527,12 @@ export function useBridgeData(options: UseBridgeDataOptions = {}): BridgeData & 
     prefetchScopeDependencies(scope, workbenchTab)
 
     const pollInterval = scope === 'memory' ? MEMORY_POLL_MS : POLL_MS
-    const timer = window.setInterval(() => {
-      void refreshScope(scope, workbenchTab, true)
-    }, pollInterval)
-    return () => window.clearInterval(timer)
+    return startVisibilityAwarePolling({
+      intervalMs: pollInterval,
+      onTick: () => {
+        void refreshScope(scope, workbenchTab, true)
+      },
+    })
   }, [scope, workbenchTab])
 
   return {

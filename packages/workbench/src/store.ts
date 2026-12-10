@@ -155,6 +155,10 @@ export class LarkBridgeStore {
     return this.db.getPerfSnapshot()
   }
 
+  getCachedIntegrityCheck(): IntegrityCheckResult | undefined {
+    return this.db.getCachedIntegrityCheck()
+  }
+
   runIntegrityCheck(options?: { readonly force?: boolean; readonly maxAgeMs?: number }): IntegrityCheckResult {
     return this.db.integrityCheck(options)
   }

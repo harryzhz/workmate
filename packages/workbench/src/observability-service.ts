@@ -50,7 +50,7 @@ import {
   calcPercentiles,
   P2P_CHAT_FILTER_VALUE,
 } from './storage/observability-repo.js'
-import { DB_FILENAME } from './storage/database.js'
+import { DB_FILENAME, type StorageStats } from './storage/database.js'
 import type { LarkBridgeStore } from './store.js'
 import type { BridgeLifecycleStatus, LarkDiagnosticAlert } from './types.js'
 
@@ -196,6 +196,8 @@ export class ObservabilityService {
 
   private storageCache: StorageScanSnapshot | null = null
   private storageScanInFlight: Promise<StorageScanSnapshot> | null = null
+  private storageStatsCache: { readonly stats: StorageStats; readonly fetchedAtMs: number } | null =
+    null
   private readonly backfillRunner: ObservabilityBackfillRunner
 
   private readonly apiRouteTimings = new Map<
@@ -333,6 +335,7 @@ export class ObservabilityService {
       }
       this.eventLoopMonitor = undefined
     }
+    this.storageStatsCache = null
   }
 
   /**
@@ -466,9 +469,16 @@ export class ObservabilityService {
       }
     }
 
-    const storageScan = await this.getStorageScan(Boolean(options.refreshStorage))
-    const storageStats = this.host.store.getStorageStats()
-    const integrity = this.host.store.runIntegrityCheck()
+    const refreshStorage = Boolean(options.refreshStorage)
+    const storageStats = this.getCachedStorageStats(refreshStorage)
+    const storageScan = await this.getStorageScan(refreshStorage, storageStats)
+    const integrity = refreshStorage
+      ? this.host.store.runIntegrityCheck({ force: true })
+      : (this.host.store.getCachedIntegrityCheck?.() ?? {
+          ok: true,
+          messages: [],
+          foreignKeyErrors: 0,
+        })
     const walCheck = assessWalBloat(storageStats)
 
     const bots = this.host.store.listBots()
@@ -1522,7 +1532,24 @@ export class ObservabilityService {
 
   // ── Async Storage Telemetry Scanner ───────────────────────────────────────
 
-  private async getStorageScan(forceRefresh: boolean): Promise<StorageScanSnapshot> {
+  private getCachedStorageStats(forceRefresh: boolean): StorageStats {
+    const now = Date.now()
+    if (
+      !forceRefresh &&
+      this.storageStatsCache &&
+      now - this.storageStatsCache.fetchedAtMs < STORAGE_SCAN_CACHE_TTL_MS
+    ) {
+      return this.storageStatsCache.stats
+    }
+    const stats = this.host.store.getStorageStats()
+    this.storageStatsCache = { stats, fetchedAtMs: now }
+    return stats
+  }
+
+  private async getStorageScan(
+    forceRefresh: boolean,
+    preloadedStats?: StorageStats,
+  ): Promise<StorageScanSnapshot> {
     const now = Date.now()
     if (
       !forceRefresh &&
@@ -1532,7 +1559,7 @@ export class ObservabilityService {
       return this.storageCache
     }
     if (this.storageScanInFlight) return this.storageScanInFlight
-    this.storageScanInFlight = this.scanStorageNow()
+    this.storageScanInFlight = this.scanStorageNow(preloadedStats)
       .then((snap) => {
         this.storageCache = snap
         return snap
@@ -1543,9 +1570,9 @@ export class ObservabilityService {
     return this.storageScanInFlight
   }
 
-  private async scanStorageNow(): Promise<StorageScanSnapshot> {
+  private async scanStorageNow(preloadedStats?: StorageStats): Promise<StorageScanSnapshot> {
     const dataDir = this.host.dataDir
-    const stats = this.host.store.getStorageStats()
+    const stats = preloadedStats ?? this.getCachedStorageStats(false)
     const dbBytes = stats.dbBytes
     const walShmBytes = stats.walBytes + stats.shmBytes
 

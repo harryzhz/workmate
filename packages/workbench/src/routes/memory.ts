@@ -4,6 +4,7 @@ import {
   LarkMemoryStatusSchema,
   LarkMemoryTypeSchema,
   type LarkMemoryConfidence,
+  type LarkMemoryEntry,
   type LarkMemoryScope,
   type LarkMemoryStatus,
   type LarkMemoryType,
@@ -13,8 +14,15 @@ import {
   type LarkBridgeManager,
   type ResolvedCliSessionIdentity,
 } from '../bridge-manager.js'
+import type { LarkApiResponse } from '../http-api.js'
+import { MemoryStateError } from '../storage/memory-repo.js'
 import type { MemorySortBy } from '../storage/memory-search.js'
-import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
+import {
+  bodyRecord,
+  ok,
+  type LarkRouteDefinition,
+  type ResolvedCallerAuth,
+} from './router.js'
 
 function parseOptionalBooleanParam(raw: string | null): boolean | undefined {
   if (!raw) return undefined
@@ -92,8 +100,11 @@ interface SessionContextHints {
 function resolveMemoryRawSessionId(
   url: URL,
   request: { readonly sessionId?: string },
+  body?: Record<string, unknown>,
 ): string | undefined {
-  return url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+  const bodySessionId =
+    body && typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined
+  return bodySessionId || url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
 }
 
 function resolveSessionContextHints(
@@ -118,6 +129,132 @@ function resolveSessionContextHints(
     ...(resolved.chatId ? { chatId: resolved.chatId } : {}),
     ...(resolved.workingDir ? { workingDir: resolved.workingDir } : {}),
   }
+}
+
+interface ResolvedMemoryCallerScope {
+  readonly identity: ResolvedCliSessionIdentity
+  readonly hints: SessionContextHints
+  /** Non-empty only for session-scoped Agent CLI callers (`isCliAuthenticated && !isHostOperator`). */
+  readonly enforcedBotId?: string
+  readonly effectiveBotId?: string
+}
+
+/**
+ * Unified fail-closed caller scope enforcement across all `/memory*` endpoints:
+ * - Web Owner (`isOwnerWebSession`) and Host Terminal Operator (`isHostOperator`) may inspect
+ *   or manage any bot's memory freely.
+ * - Agent-session CLI (`isCliAuthenticated && !isHostOperator`) MUST resolve to a bound bot
+ *   session and is strictly confined to that single bot (missing/unbound session or cross-bot
+ *   `botId` / entry ownership returns HTTP 403).
+ */
+function resolveAndAssertMemoryCallerScope(input: {
+  readonly manager: LarkBridgeManager
+  readonly auth: ResolvedCallerAuth
+  readonly rawSessionId?: string
+  readonly externalSessionId?: string
+  readonly explicitBotId?: string
+  readonly actionLabel: string
+}): { readonly ok: true; readonly scope: ResolvedMemoryCallerScope } | { readonly ok: false; readonly response: LarkApiResponse } {
+  const identity = resolveMemorySessionIdentity(
+    input.manager,
+    input.rawSessionId,
+    input.externalSessionId,
+  )
+  const hints = identity.provided
+    ? resolveSessionContextHints(input.manager, input.rawSessionId, input.externalSessionId)
+    : { bound: false }
+  const explicitBotId = input.explicitBotId?.trim() || undefined
+
+  if (input.auth.isCliAuthenticated && !input.auth.isHostOperator) {
+    const callerBotId = hints.bound ? hints.botId?.trim() || undefined : undefined
+    if (!callerBotId) {
+      const code = identity.provided ? 'unresolved_session_context' : 'memory_session_required'
+      return {
+        ok: false,
+        response: ok(
+          {
+            ok: false,
+            code,
+            error: identity.provided
+              ? `无法解析当前智能体会话上下文（${identity.rawSessionId}），已拒绝未绑定会话${input.actionLabel}`
+              : `智能体会话调用记忆接口必须携带已绑定的会话上下文，已拒绝无会话${input.actionLabel}`,
+          },
+          403,
+        ),
+      }
+    }
+    if (explicitBotId && explicitBotId !== callerBotId) {
+      return {
+        ok: false,
+        response: ok(
+          {
+            ok: false,
+            code: 'memory_cross_bot_forbidden',
+            error: `禁止跨智能体${input.actionLabel}（当前会话归属 "${callerBotId}"，拒绝访问 "${explicitBotId}"）`,
+          },
+          403,
+        ),
+      }
+    }
+    return {
+      ok: true,
+      scope: {
+        identity,
+        hints,
+        enforcedBotId: callerBotId,
+        effectiveBotId: callerBotId,
+      },
+    }
+  }
+
+  if (identity.provided && !hints.bound && !explicitBotId) {
+    throw new SessionIdentityError(
+      'unresolved_session_context',
+      `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝回退到默认智能体${input.actionLabel}；请显式指定 --bot`,
+      400,
+    )
+  }
+
+  return {
+    ok: true,
+    scope: {
+      identity,
+      hints,
+      effectiveBotId: explicitBotId || hints.botId,
+    },
+  }
+}
+
+function assertMemoryEntryOwnership(
+  entry: Pick<LarkMemoryEntry, 'id' | 'botId'>,
+  enforcedBotId: string | undefined,
+  actionLabel: string,
+): LarkApiResponse | undefined {
+  if (enforcedBotId && entry.botId !== enforcedBotId) {
+    return ok(
+      {
+        ok: false,
+        code: 'memory_cross_bot_forbidden',
+        error: `记忆条目 "${entry.id}" 属于其他智能体，禁止跨智能体${actionLabel}`,
+      },
+      403,
+    )
+  }
+  return undefined
+}
+
+function memoryErrorResponse(err: unknown): LarkApiResponse {
+  if (err instanceof MemoryStateError) {
+    return ok({ ok: false, code: err.code, error: err.message }, err.status)
+  }
+  if (err instanceof SessionIdentityError) {
+    return ok({ ok: false, code: err.code, error: err.message }, err.status)
+  }
+  const msg = err instanceof Error ? err.message : String(err)
+  if (msg.includes('禁止跨智能体')) {
+    return ok({ ok: false, code: 'memory_cross_bot_forbidden', error: msg }, 403)
+  }
+  return ok({ ok: false, error: msg }, 400)
 }
 
 function isDreamingMemoryCaller(
@@ -163,21 +300,17 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: ({ manager, url, request, auth }) => {
       const memory = manager.memory
-      const externalSessionId = request.externalSessionId
-      const rawSessionId = resolveMemoryRawSessionId(url, request)
-      const identity = resolveMemorySessionIdentity(manager, rawSessionId, externalSessionId)
-      const explicitBotId = url.searchParams.get('botId')?.trim() || undefined
-      const hints = identity.provided
-        ? resolveSessionContextHints(manager, rawSessionId, externalSessionId)
-        : { bound: false }
-      if (identity.provided && !hints.bound && !explicitBotId) {
-        throw new SessionIdentityError(
-          'unresolved_session_context',
-          `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝回退到默认智能体读取记忆；请显式指定 --bot`,
-          400,
-        )
-      }
-      const botId = explicitBotId || hints.botId
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: url.searchParams.get('botId') ?? undefined,
+        actionLabel: '读取记忆',
+      })
+      if (!caller.ok) return caller.response
+      const { identity, hints, effectiveBotId: botId } = caller.scope
+
       const scope = parseOptionalEnum(url.searchParams.get('scope'), (v) =>
         LarkMemoryScopeSchema.parse(v),
       )
@@ -243,23 +376,18 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/memory/facets',
     policy: 'owner_or_cli',
-    handler: ({ manager, url, request }) => {
+    handler: ({ manager, url, request, auth }) => {
       const memory = manager.memory
-      const externalSessionId = request.externalSessionId
-      const rawSessionId = resolveMemoryRawSessionId(url, request)
-      const identity = resolveMemorySessionIdentity(manager, rawSessionId, externalSessionId)
-      const explicitBotId = url.searchParams.get('botId')?.trim() || undefined
-      const hints = identity.provided
-        ? resolveSessionContextHints(manager, rawSessionId, externalSessionId)
-        : { bound: false }
-      if (identity.provided && !hints.bound && !explicitBotId) {
-        throw new SessionIdentityError(
-          'unresolved_session_context',
-          `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝回退到默认智能体读取记忆统计；请显式指定 --bot`,
-          400,
-        )
-      }
-      const botId = explicitBotId || hints.botId
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: url.searchParams.get('botId') ?? undefined,
+        actionLabel: '读取记忆统计',
+      })
+      if (!caller.ok) return caller.response
+      const botId = caller.scope.effectiveBotId
       const facets = memory.getFacets(botId)
       return ok({
         ok: true,
@@ -272,23 +400,19 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/memory/verify',
     policy: 'owner_or_cli',
-    handler: ({ manager, request, auth }) => {
+    handler: ({ manager, url, request, auth }) => {
       const memory = manager.memory
       const body = bodyRecord(request.body)
-      const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : undefined
-      const identity = resolveMemorySessionIdentity(manager, rawSessionId, request.externalSessionId)
-      const explicitBotId = typeof body.botId === 'string' ? body.botId.trim() || undefined : undefined
-      const hints = identity.provided
-        ? resolveSessionContextHints(manager, rawSessionId, request.externalSessionId)
-        : { bound: false }
-      if (identity.provided && !hints.bound && !explicitBotId) {
-        throw new SessionIdentityError(
-          'unresolved_session_context',
-          `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝回退到默认智能体核验记忆；请显式指定 --bot`,
-          400,
-        )
-      }
-      const botId = explicitBotId || hints.botId
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
+        actionLabel: '核验记忆',
+      })
+      if (!caller.ok) return caller.response
+      const botId = caller.scope.effectiveBotId
       if (auth.isCliAuthenticated && !botId) {
         return ok({ ok: false, error: 'botId is required' }, 400)
       }
@@ -317,9 +441,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
           ...(botId ? { botId, markdownPath: memory.memoryMarkdownPath(botId) } : {}),
         })
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        const status = msg.includes('禁止跨智能体') ? 403 : 400
-        return ok({ ok: false, error: msg }, status)
+        return memoryErrorResponse(err)
       }
     },
   },
@@ -328,11 +450,26 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/memory/:id',
     policy: 'owner_or_cli',
     handler: ({ manager, url, request, auth, params }) => {
-      const rawSessionId = resolveMemoryRawSessionId(url, request)
-      const identity = resolveMemorySessionIdentity(manager, rawSessionId, request.externalSessionId)
-      const hints = identity.provided
-        ? resolveSessionContextHints(manager, rawSessionId, request.externalSessionId)
-        : undefined
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: url.searchParams.get('botId') ?? undefined,
+        actionLabel: '读取记忆',
+      })
+      if (!caller.ok) return caller.response
+      const { identity, hints, enforcedBotId } = caller.scope
+
+      // Inspect entry ownership before recording recall so unauthorized cross-bot lookups
+      // can neither read content nor mutate target recall telemetry.
+      const peek = manager.memory.get(params.id!, { recordRecall: false })
+      if (!peek) {
+        return ok({ ok: false, error: 'memory_not_found' }, 404)
+      }
+      const denied = assertMemoryEntryOwnership(peek, enforcedBotId, '读取记忆')
+      if (denied) return denied
+
       const recordRecall = shouldRecordMemoryRecall({
         isCliAuthenticated: auth.isCliAuthenticated,
         url,
@@ -340,11 +477,10 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         identity,
         hints,
       })
+      const entry = recordRecall
+        ? (manager.memory.get(params.id!, { recordRecall: true }) ?? peek)
+        : peek
       const includeLineage = url.searchParams.get('includeLineage') === '1'
-      const entry = manager.memory.get(params.id!, { recordRecall })
-      if (!entry) {
-        return ok({ ok: false, error: 'memory_not_found' }, 404)
-      }
       if (!includeLineage) {
         return ok({ ok: true, entry })
       }
@@ -364,24 +500,21 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/memory',
     policy: 'owner_or_cli',
-    handler: ({ manager, request }) => {
+    handler: ({ manager, url, request, auth }) => {
       const memory = manager.memory
       const body = bodyRecord(request.body)
-      const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : undefined
-      const identity = resolveMemorySessionIdentity(manager, rawSessionId, request.externalSessionId)
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
+        actionLabel: '写入记忆',
+      })
+      if (!caller.ok) return caller.response
+      const { identity, hints, effectiveBotId } = caller.scope
       const sessionId = identity.canonicalSessionId
-      const explicitBotId = typeof body.botId === 'string' ? body.botId.trim() || undefined : undefined
-      const hints = identity.provided
-        ? resolveSessionContextHints(manager, rawSessionId, request.externalSessionId)
-        : { bound: false }
-      if (identity.provided && !hints.bound && !explicitBotId) {
-        throw new SessionIdentityError(
-          'unresolved_session_context',
-          `无法解析当前会话上下文（${identity.rawSessionId}），已拒绝回退到默认智能体写入记忆；请显式指定 --bot`,
-          400,
-        )
-      }
-      const botId = explicitBotId || hints.botId || ''
+      const botId = effectiveBotId || ''
       if (!botId) {
         return ok({ ok: false, error: 'botId is required' }, 400)
       }
@@ -413,39 +546,60 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
           ? body.supersedeReason.trim()
           : undefined
 
-      const outcome = memory.upsert({
-        ...(typeof body.id === 'string' && body.id.trim() ? { id: body.id.trim() } : {}),
-        botId,
-        scope,
-        ...(scopeId !== undefined ? { scopeId } : {}),
-        type,
-        title,
-        content,
-        ...(tags !== undefined ? { tags } : {}),
-        ...(confidence ? { confidence } : {}),
-        ...(pinned !== undefined ? { pinned } : {}),
-        ...(sessionId ? { sourceSessionId: sessionId } : {}),
-        ...(supersedesId ? { supersedesId } : {}),
-        ...(supersedeReason ? { supersedeReason } : {}),
-      })
-      return ok(
-        {
-          ok: true,
-          action: outcome.action,
-          entry: outcome.entry,
-          ...(outcome.supersededEntry ? { supersededEntry: outcome.supersededEntry } : {}),
-          markdownPath: memory.memoryMarkdownPath(botId),
-        },
-        outcome.action === 'created' ? 201 : 200,
-      )
+      try {
+        const outcome = memory.upsert({
+          ...(typeof body.id === 'string' && body.id.trim() ? { id: body.id.trim() } : {}),
+          botId,
+          scope,
+          ...(scopeId !== undefined ? { scopeId } : {}),
+          type,
+          title,
+          content,
+          ...(tags !== undefined ? { tags } : {}),
+          ...(confidence ? { confidence } : {}),
+          ...(pinned !== undefined ? { pinned } : {}),
+          ...(sessionId ? { sourceSessionId: sessionId } : {}),
+          ...(supersedesId ? { supersedesId } : {}),
+          ...(supersedeReason ? { supersedeReason } : {}),
+        })
+        return ok(
+          {
+            ok: true,
+            action: outcome.action,
+            entry: outcome.entry,
+            ...(outcome.supersededEntry ? { supersededEntry: outcome.supersededEntry } : {}),
+            markdownPath: memory.memoryMarkdownPath(botId),
+          },
+          outcome.action === 'created' ? 201 : 200,
+        )
+      } catch (err) {
+        return memoryErrorResponse(err)
+      }
     },
   },
   {
     method: 'PUT',
     pattern: '/memory/:id',
     policy: 'owner_or_cli',
-    handler: ({ manager, request, params }) => {
+    handler: ({ manager, url, request, auth, params }) => {
       const body = bodyRecord(request.body)
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
+        actionLabel: '修改记忆',
+      })
+      if (!caller.ok) return caller.response
+
+      const existing = manager.memory.get(params.id!, { recordRecall: false })
+      if (!existing) {
+        return ok({ ok: false, error: 'memory_not_found' }, 404)
+      }
+      const denied = assertMemoryEntryOwnership(existing, caller.scope.enforcedBotId, '修改记忆')
+      if (denied) return denied
+
       const scope = parseOptionalEnum(body.scope, (v) => LarkMemoryScopeSchema.parse(v))
       const type = parseOptionalEnum(body.type, (v) => LarkMemoryTypeSchema.parse(v))
       const confidence = parseOptionalEnum(body.confidence, (v) =>
@@ -454,32 +608,46 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const status = parseOptionalEnum(body.status, (v) => LarkMemoryStatusSchema.parse(v))
       const tags = parseTagsInput(body.tags)
 
-      const updated = manager.memory.update(params.id!, {
-        ...(scope ? { scope } : {}),
-        ...(typeof body.scopeId === 'string' ? { scopeId: body.scopeId } : {}),
-        ...(type ? { type } : {}),
-        ...(typeof body.title === 'string' ? { title: body.title } : {}),
-        ...(typeof body.content === 'string' ? { content: body.content } : {}),
-        ...(tags !== undefined ? { tags } : {}),
-        ...(confidence ? { confidence } : {}),
-        ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
-        ...(status ? { status } : {}),
-        ...(typeof body.verified === 'boolean' ? { verified: body.verified } : {}),
-      })
-      if (!updated) {
-        return ok({ ok: false, error: 'memory_not_found' }, 404)
+      try {
+        const updated = manager.memory.update(params.id!, {
+          ...(scope ? { scope } : {}),
+          ...(typeof body.scopeId === 'string' ? { scopeId: body.scopeId } : {}),
+          ...(type ? { type } : {}),
+          ...(typeof body.title === 'string' ? { title: body.title } : {}),
+          ...(typeof body.content === 'string' ? { content: body.content } : {}),
+          ...(tags !== undefined ? { tags } : {}),
+          ...(confidence ? { confidence } : {}),
+          ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+          ...(status ? { status } : {}),
+          ...(typeof body.verified === 'boolean' ? { verified: body.verified } : {}),
+        })
+        if (!updated) {
+          return ok({ ok: false, error: 'memory_not_found' }, 404)
+        }
+        return ok({ ok: true, entry: updated })
+      } catch (err) {
+        return memoryErrorResponse(err)
       }
-      return ok({ ok: true, entry: updated })
     },
   },
   {
     method: 'POST',
     pattern: '/memory/:id/supersede',
     policy: 'owner_or_cli',
-    handler: ({ manager, request, params }) => {
+    handler: ({ manager, url, request, auth, params }) => {
       const memory = manager.memory
       const memoryId = params.id!
       const body = bodyRecord(request.body)
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
+        actionLabel: '纠偏记忆',
+      })
+      if (!caller.ok) return caller.response
+
       const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
       if (!reason) {
         return ok({ ok: false, error: 'reason is required' }, 400)
@@ -488,48 +656,67 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       if (!existing) {
         return ok({ ok: false, error: 'memory_not_found' }, 404)
       }
-      const hasReplacement =
-        typeof body.title === 'string' &&
-        body.title.trim().length > 0 &&
-        typeof body.content === 'string' &&
-        body.content.trim().length > 0
-      const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : undefined
-      const identity = resolveMemorySessionIdentity(manager, rawSessionId, request.externalSessionId)
-      const sessionId = identity.canonicalSessionId
+      const denied = assertMemoryEntryOwnership(existing, caller.scope.enforcedBotId, '纠偏记忆')
+      if (denied) return denied
+
+      const titleProvided = typeof body.title === 'string' && body.title.trim().length > 0
+      const contentProvided = typeof body.content === 'string' && body.content.trim().length > 0
+      const rawTitleSupplied = body.title !== undefined
+      const rawContentSupplied = body.content !== undefined
+      if (
+        titleProvided !== contentProvided ||
+        (rawTitleSupplied && !titleProvided) ||
+        (rawContentSupplied && !contentProvided)
+      ) {
+        return ok(
+          {
+            ok: false,
+            code: 'incomplete_replacement',
+            error: '提供替代记忆时必须同时传入非空的 title 与 content（禁止仅传其一）',
+          },
+          400,
+        )
+      }
+      const hasReplacement = titleProvided && contentProvided
+      const sessionId = caller.scope.identity.canonicalSessionId
       const tags = parseTagsInput(body.tags)
       const scope = parseOptionalEnum(body.scope, (v) => LarkMemoryScopeSchema.parse(v))
       const confidence = parseOptionalEnum(body.confidence, (v) =>
         LarkMemoryConfidenceSchema.parse(v),
       )
 
-      const outcome = memory.supersede(memoryId, {
-        reason,
-        ...(hasReplacement
-          ? {
-              replacement: {
-                type:
-                  parseOptionalEnum(body.type, (v) => LarkMemoryTypeSchema.parse(v)) ??
-                  existing.type,
-                title: String(body.title),
-                content: String(body.content),
-                ...(scope ? { scope } : {}),
-                ...(typeof body.scopeId === 'string' ? { scopeId: body.scopeId } : {}),
-                ...(tags !== undefined ? { tags } : {}),
-                ...(confidence ? { confidence } : {}),
-                ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
-                ...(sessionId ? { sourceSessionId: sessionId } : {}),
-              },
-            }
-          : {}),
-      })
-      if (!outcome) {
-        return ok({ ok: false, error: 'memory_not_found' }, 404)
+      try {
+        const outcome = memory.supersede(memoryId, {
+          reason,
+          ...(hasReplacement
+            ? {
+                replacement: {
+                  type:
+                    parseOptionalEnum(body.type, (v) => LarkMemoryTypeSchema.parse(v)) ??
+                    existing.type,
+                  title: String(body.title),
+                  content: String(body.content),
+                  ...(scope ? { scope } : {}),
+                  ...(typeof body.scopeId === 'string' ? { scopeId: body.scopeId } : {}),
+                  ...(tags !== undefined ? { tags } : {}),
+                  ...(confidence ? { confidence } : {}),
+                  ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+                  ...(sessionId ? { sourceSessionId: sessionId } : {}),
+                },
+              }
+            : {}),
+        })
+        if (!outcome) {
+          return ok({ ok: false, error: 'memory_not_found' }, 404)
+        }
+        return ok({
+          ok: true,
+          oldEntry: outcome.oldEntry,
+          ...(outcome.replacementEntry ? { replacementEntry: outcome.replacementEntry } : {}),
+        })
+      } catch (err) {
+        return memoryErrorResponse(err)
       }
-      return ok({
-        ok: true,
-        oldEntry: outcome.oldEntry,
-        ...(outcome.replacementEntry ? { replacementEntry: outcome.replacementEntry } : {}),
-      })
     },
   },
   {
@@ -541,9 +728,26 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       toolName: 'console-admin:hard-delete-memory',
       reason: `永久硬删除长期记忆条目 ${params.id ?? ''}`,
     }),
-    handler: ({ manager, url, params }) => {
+    handler: ({ manager, url, request, auth, params }) => {
       const memory = manager.memory
       const memoryId = params.id!
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        rawSessionId: resolveMemoryRawSessionId(url, request),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: url.searchParams.get('botId') ?? undefined,
+        actionLabel: '删除或归档记忆',
+      })
+      if (!caller.ok) return caller.response
+
+      const existing = memory.get(memoryId, { recordRecall: false })
+      if (!existing) {
+        return ok({ ok: false, error: 'memory_not_found' }, 404)
+      }
+      const denied = assertMemoryEntryOwnership(existing, caller.scope.enforcedBotId, '删除或归档记忆')
+      if (denied) return denied
+
       const hard = url.searchParams.get('hard') === '1'
       if (hard) {
         const deleted = memory.deleteHard(memoryId)

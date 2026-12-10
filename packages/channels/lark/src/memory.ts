@@ -6,7 +6,7 @@ export const MEMORY_MAX_TITLE_CHARS = 100
 export const MEMORY_MAX_CONTENT_CHARS = 1200
 export const MEMORY_MAX_TAGS = 8
 export const MEMORY_LAYER1_MAX_ENTRIES = 15
-export const MEMORY_LAYER1_MAX_CHARS = 1000
+export const MEMORY_LAYER1_MAX_CHARS = 1600
 export const MEMORY_LAYER1_MAX_EXPANDED = 2
 export const MEMORY_LAYER1_EXPANDED_EXCERPT_CHARS = 180
 export const MEMORY_LAYER1_MIN_QUERY_SCORE = 4
@@ -113,20 +113,54 @@ export function computeMemoryUtilityScore(
   return (freshness + recallScore) * confidenceWeight
 }
 
-function resolveMemoryScopeSpecificity(
+const MEMORY_TYPE_SOFT_BONUS: Readonly<Record<LarkMemoryType, number>> = {
+  feedback: 0.9,
+  user: 0.6,
+  project: 0.3,
+  reference: 0,
+}
+
+function resolveMemoryScopeBonus(
   entry: Pick<LarkMemoryEntry, 'scope'> & { readonly scopeId?: string },
   normalizedWorkingDir?: string,
 ): number {
-  if (entry.scope === 'bot') return normalizedWorkingDir ? 2 : 1
-  if (entry.scope === 'workspace' && normalizedWorkingDir) {
-    return matchWorkspaceScope(entry.scopeId ?? '', normalizedWorkingDir) === 'exact' ? 0 : 1
+  if (entry.scope === 'chat') return 1.2
+  if (entry.scope === 'workspace') {
+    if (!normalizedWorkingDir) return 0.6
+    return matchWorkspaceScope(entry.scopeId ?? '', normalizedWorkingDir) === 'exact' ? 1.2 : 0.6
   }
   return 0
 }
 
+function computeMemoryCompositePriority(
+  entry: Pick<
+    LarkMemoryEntry,
+    | 'type'
+    | 'scope'
+    | 'lastVerifiedAtMs'
+    | 'updatedAtMs'
+    | 'lastRecalledAtMs'
+    | 'recallCount'
+    | 'confidence'
+  > & { readonly scopeId?: string },
+  nowMs: number,
+  normalizedWorkingDir?: string,
+): number {
+  return (
+    resolveMemoryScopeBonus(entry, normalizedWorkingDir) +
+    MEMORY_TYPE_SOFT_BONUS[entry.type] +
+    computeMemoryUtilityScore(entry, nowMs)
+  )
+}
+
 /**
  * Single source of truth priority comparator for Layer 1 slots, MEMORY.md mirror, and Dreaming
- * golden-slot audits: pinned > semantic type > scope specificity > utility score > recency.
+ * golden-slot audits:
+ * - `pinned` entries always come first (hard guarantee).
+ * - Unpinned entries rank by a soft composite score combining context scope specificity,
+ *   gentle semantic type preference, and utility score (freshness + recall reinforcement) so
+ *   exact `workspace`/`chat` `project`/`reference` memories are never permanently starved by
+ *   large volumes of zero-recall global `feedback` entries.
  */
 export function compareMemoryEntriesByPriority(
   a: Pick<
@@ -155,16 +189,15 @@ export function compareMemoryEntriesByPriority(
   context?: Pick<MemoryRecallContext, 'workingDir'>,
 ): number {
   if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-  const typeDiff = MEMORY_TYPE_PRIORITY[a.type] - MEMORY_TYPE_PRIORITY[b.type]
-  if (typeDiff !== 0) return typeDiff
   const normalizedWorkingDir = context?.workingDir
     ? normalizeMemoryScopeId('workspace', context.workingDir)
     : undefined
-  const specificityA = resolveMemoryScopeSpecificity(a, normalizedWorkingDir)
-  const specificityB = resolveMemoryScopeSpecificity(b, normalizedWorkingDir)
-  if (specificityA !== specificityB) return specificityA - specificityB
-  const utilityDiff = computeMemoryUtilityScore(b, nowMs) - computeMemoryUtilityScore(a, nowMs)
-  if (Math.abs(utilityDiff) > UTILITY_SCORE_EPSILON) return utilityDiff
+  const compositeDiff =
+    computeMemoryCompositePriority(b, nowMs, normalizedWorkingDir) -
+    computeMemoryCompositePriority(a, nowMs, normalizedWorkingDir)
+  if (Math.abs(compositeDiff) > UTILITY_SCORE_EPSILON) return compositeDiff
+  const typeDiff = MEMORY_TYPE_PRIORITY[a.type] - MEMORY_TYPE_PRIORITY[b.type]
+  if (typeDiff !== 0) return typeDiff
   if (b.lastVerifiedAtMs !== a.lastVerifiedAtMs) return b.lastVerifiedAtMs - a.lastVerifiedAtMs
   return b.updatedAtMs - a.updatedAtMs
 }
@@ -310,11 +343,33 @@ const ASCII_QUERY_STOPWORDS: ReadonlySet<string> = new Set([
 const CJK_QUERY_STOP_PHRASES_RE =
   /请问|麻烦|帮我|帮忙|看一下|看下|看看|查一下|查下|问一下|问下|为什么|怎么样|怎么|如何|什么|哪些|哪里|是否|能否|能不能|可以|需要|应该|必须|现在|目前|今天|昨天|明天|已经|还没|没有|不是|还是|或者|以及|关于|针对|进行|处理|问题|情况|东西|时候|如果|因为|所以|但是|然后|就是|一个|一下|一些|这个|那个|这些|那些|我们|你们|他们|自己|大家|觉得|确认|好的|谢谢/g
 
-const CJK_QUERY_STOP_CHARS_RE =
-  /[的了吗呢啊吧呀哦嗯嘛么着过在是有和与或也都就再很太真把被给让对向从到为以之不没会要能可请看问说做用来去上下中里这那我你他她它]/g
+// Only strip pure modal particles / personal pronouns before bigram slicing so
+// high-frequency technical roots (上/下/中/用/会/对/去/要/能/可/看/说/来/为/有/在/不/没)
+// stay intact for words like 上下文/会话/对话/上线/下线/用户/应用/调用/复用/性能/可用性/去重/命中/中断/重要.
+const CJK_QUERY_STOP_CHARS_RE = /[的了吗呢啊吧呀哦嗯嘛么着啦呗哇哈哪我你他她它]/g
+
+const CJK_QUERY_STOP_BIGRAMS: ReadonlySet<string> = new Set([
+  '的是', '的话', '也是', '都是', '还是', '不是', '就是', '是在', '都在', '也在',
+  '都有', '也有', '会有', '要有', '能有', '不会', '不能', '不要', '不用', '没有',
+  '还没', '可以', '可能', '能够', '需要', '想要', '应该', '必须', '一定', '直接',
+  '已经', '正在', '怎么', '如何', '哪里', '哪些', '多少', '什么', '是否', '能否',
+  '一下', '一点', '一起', '一直', '一般', '一个', '一些', '非常', '比较', '其实',
+  '不过', '虽然', '或者', '而且', '并且', '因为', '所以', '如果', '只要', '只有',
+  '为了', '通过', '使用', '按照', '根据', '相关', '主要', '具体', '目前', '现在',
+  '最近', '今天', '昨天', '明天', '之前', '之后', '以后', '以前', '这里', '那里',
+  '这边', '那边', '这个', '那个', '这些', '那些', '自己', '大家', '有人', '东西',
+  '请问', '麻烦', '帮我', '帮忙', '看下', '看看', '查下', '问下', '关于', '针对',
+  '进行', '处理', '问题', '情况', '时候', '但是', '然后', '觉得', '确认', '好的',
+  '谢谢', '以及',
+])
+
+const MEMORY_DF_MIN_CANDIDATES = 4
+const MEMORY_DF_SOFT_RATIO = 0.35
+const MEMORY_DF_HEAVY_RATIO = 0.6
 
 export interface MemoryQueryTerms {
   readonly asciiTokens: readonly string[]
+  readonly asciiTokenRegexes?: ReadonlyMap<string, RegExp>
   readonly cjkBigrams: readonly string[]
   readonly normalizedQuery: string
 }
@@ -323,28 +378,38 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function matchesAsciiTerm(haystackLower: string, tokenLower: string): boolean {
+function buildShortAsciiRegex(tokenLower: string): RegExp {
+  return new RegExp(`(?<![a-z0-9])${escapeRegExp(tokenLower)}(?![a-z0-9])`)
+}
+
+function matchesAsciiTerm(
+  haystackLower: string,
+  tokenLower: string,
+  precompiled?: RegExp,
+): boolean {
   if (!tokenLower) return false
   if (tokenLower.length >= 5) {
     return haystackLower.includes(tokenLower)
   }
-  const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(tokenLower)}(?![a-z0-9])`)
+  const re = precompiled ?? buildShortAsciiRegex(tokenLower)
   return re.test(haystackLower)
 }
 
 /**
- * Extracts normalized ASCII domain tokens and CJK bigrams from a natural-language
- * user turn for millisecond-level, zero-LLM query-aware memory relevance scoring.
+ * Extracts normalized ASCII domain tokens (with precompiled short-token regexes)
+ * and CJK bigrams from a natural-language user turn for millisecond-level,
+ * zero-LLM query-aware memory relevance scoring.
  */
 export function extractMemoryQueryTerms(rawQuery?: string): MemoryQueryTerms {
   const sample = (rawQuery ?? '').trim().slice(0, 400)
   if (!sample) {
-    return { asciiTokens: [], cjkBigrams: [], normalizedQuery: '' }
+    return { asciiTokens: [], asciiTokenRegexes: new Map(), cjkBigrams: [], normalizedQuery: '' }
   }
   const normalizedQuery = sample.toLowerCase()
 
   const asciiSeen = new Set<string>()
   const asciiTokens: string[] = []
+  const asciiTokenRegexes = new Map<string, RegExp>()
   const asciiMatches = normalizedQuery.match(/[a-z0-9]{2,32}/g) ?? []
   for (const clean of asciiMatches) {
     if (/^\d{1,2}$/.test(clean)) continue
@@ -352,6 +417,9 @@ export function extractMemoryQueryTerms(rawQuery?: string): MemoryQueryTerms {
     if (asciiSeen.has(clean)) continue
     asciiSeen.add(clean)
     asciiTokens.push(clean)
+    if (clean.length < 5) {
+      asciiTokenRegexes.set(clean, buildShortAsciiRegex(clean))
+    }
     if (asciiTokens.length >= 16) break
   }
 
@@ -364,6 +432,7 @@ export function extractMemoryQueryTerms(rawQuery?: string): MemoryQueryTerms {
   for (const run of cjkRuns) {
     for (let i = 0; i <= run.length - 2; i += 1) {
       const gram = run.slice(i, i + 2)
+      if (CJK_QUERY_STOP_BIGRAMS.has(gram)) continue
       if (cjkSeen.has(gram)) continue
       cjkSeen.add(gram)
       cjkBigrams.push(gram)
@@ -372,17 +441,91 @@ export function extractMemoryQueryTerms(rawQuery?: string): MemoryQueryTerms {
     if (cjkBigrams.length >= 24) break
   }
 
-  return { asciiTokens, cjkBigrams, normalizedQuery }
+  return { asciiTokens, asciiTokenRegexes, cjkBigrams, normalizedQuery }
+}
+
+function dfWeightForCount(docFreq: number, totalDocs: number): number {
+  if (totalDocs < MEMORY_DF_MIN_CANDIDATES || docFreq <= 2) return 1
+  const ratio = docFreq / totalDocs
+  if (ratio > MEMORY_DF_HEAVY_RATIO) return 0.25
+  if (ratio > MEMORY_DF_SOFT_RATIO) return 0.6
+  return 1
+}
+
+function computeQueryTermWeights(
+  entries: readonly Pick<LarkMemoryEntry, 'title' | 'content' | 'tags'>[],
+  terms: MemoryQueryTerms,
+): {
+  readonly asciiWeights: ReadonlyMap<string, number>
+  readonly cjkWeights: ReadonlyMap<string, number>
+  readonly tagWeights: ReadonlyMap<string, number>
+} {
+  const total = entries.length
+  const asciiWeights = new Map<string, number>()
+  const cjkWeights = new Map<string, number>()
+  const tagWeights = new Map<string, number>()
+  if (total < MEMORY_DF_MIN_CANDIDATES) {
+    return { asciiWeights, cjkWeights, tagWeights }
+  }
+
+  const entryLowers = entries.map((e) => ({
+    title: e.title.toLowerCase(),
+    content: e.content.toLowerCase(),
+    tags: new Set(e.tags.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 2)),
+  }))
+
+  for (const token of terms.asciiTokens) {
+    const precompiled = terms.asciiTokenRegexes?.get(token)
+    let df = 0
+    for (const item of entryLowers) {
+      if (
+        matchesAsciiTerm(item.title, token, precompiled) ||
+        matchesAsciiTerm(item.content, token, precompiled)
+      ) {
+        df += 1
+      }
+    }
+    asciiWeights.set(token, dfWeightForCount(df, total))
+  }
+
+  for (const gram of terms.cjkBigrams) {
+    let df = 0
+    for (const item of entryLowers) {
+      if (item.title.includes(gram) || item.content.includes(gram)) {
+        df += 1
+      }
+    }
+    cjkWeights.set(gram, dfWeightForCount(df, total))
+  }
+
+  const tagDocCounts = new Map<string, number>()
+  for (const item of entryLowers) {
+    for (const tag of item.tags) {
+      tagDocCounts.set(tag, (tagDocCounts.get(tag) ?? 0) + 1)
+    }
+  }
+  for (const [tag, df] of tagDocCounts) {
+    tagWeights.set(tag, dfWeightForCount(df, total))
+  }
+
+  return { asciiWeights, cjkWeights, tagWeights }
 }
 
 /**
  * Computes a lightweight lexical + tag relevance score for an active memory entry
  * against the user's first-turn message. Short ASCII tokens use identifier-boundary
- * matching to avoid false positives (e.g. `pr` vs `prompt`, `ui` vs `build`).
+ * matching (reusing precompiled regexes) to avoid false positives (e.g. `pr` vs `prompt`),
+ * while CJK title hits align with ASCII title weights (`+4`) so core 2-char Chinese domain
+ * terms (e.g. `限流`, `发版`, `会话`, `上线`, `去重`) reliably trigger Layer 1 expansion.
  */
 export function scoreMemoryEntryForQuery(
   entry: Pick<LarkMemoryEntry, 'title' | 'content' | 'tags'>,
   terms: MemoryQueryTerms,
+  options?: {
+    readonly asciiWeights?: ReadonlyMap<string, number>
+    readonly cjkWeights?: ReadonlyMap<string, number>
+    readonly tagWeights?: ReadonlyMap<string, number>
+  },
 ): number {
   if (terms.asciiTokens.length === 0 && terms.cjkBigrams.length === 0) return 0
 
@@ -396,23 +539,29 @@ export function scoreMemoryEntryForQuery(
     const hasCjk = /[\u4e00-\u9fff]/.test(tag)
     const matched = hasCjk
       ? terms.normalizedQuery.includes(tag)
-      : matchesAsciiTerm(terms.normalizedQuery, tag)
-    if (matched) score += 5
+      : matchesAsciiTerm(terms.normalizedQuery, tag, terms.asciiTokenRegexes?.get(tag))
+    if (matched) {
+      const weight = options?.tagWeights?.get(tag) ?? 1
+      score += 5 * weight
+    }
   }
 
   for (const token of terms.asciiTokens) {
-    if (matchesAsciiTerm(titleLower, token)) {
-      score += 4
-    } else if (matchesAsciiTerm(contentLower, token)) {
-      score += 2
+    const precompiled = terms.asciiTokenRegexes?.get(token)
+    const weight = options?.asciiWeights?.get(token) ?? 1
+    if (matchesAsciiTerm(titleLower, token, precompiled)) {
+      score += 4 * weight
+    } else if (matchesAsciiTerm(contentLower, token, precompiled)) {
+      score += 2 * weight
     }
   }
 
   for (const gram of terms.cjkBigrams) {
+    const weight = options?.cjkWeights?.get(gram) ?? 1
     if (titleLower.includes(gram)) {
-      score += 2
+      score += 4 * weight
     } else if (contentLower.includes(gram)) {
-      score += 1
+      score += 1.5 * weight
     }
   }
 
@@ -421,7 +570,8 @@ export function scoreMemoryEntryForQuery(
 
 /**
  * Selects top query-relevant memories above `minScore` from an already scope-filtered
- * and priority-ranked candidate list, preserving priority order on score ties.
+ * and priority-ranked candidate list, applying corpus DF damping so ubiquitous brand/domain
+ * words never drown out specific technical terms, and preserving priority order on score ties.
  */
 export function selectQueryMatchedMemories(
   entries: readonly LarkMemoryEntry[],
@@ -433,11 +583,12 @@ export function selectQueryMatchedMemories(
   const terms = extractMemoryQueryTerms(queryText)
   if (terms.asciiTokens.length === 0 && terms.cjkBigrams.length === 0) return []
 
+  const dfWeights = computeQueryTermWeights(entries, terms)
   const minScore = options.minScore ?? MEMORY_LAYER1_MIN_QUERY_SCORE
   const scored: Array<{ readonly entry: LarkMemoryEntry; readonly score: number; readonly rank: number }> = []
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!
-    const score = scoreMemoryEntryForQuery(entry, terms)
+    const score = scoreMemoryEntryForQuery(entry, terms, dfWeights)
     if (score >= minScore) {
       scored.push({ entry, score, rank: i })
     }
@@ -514,19 +665,28 @@ export function composeMemoryReminder(input: {
 
   const hasExpandedCandidates = expandedCandidates.length > 0
   const hasIndexCandidates = indexCandidates.length > 0
-  const staticOverhead =
+  const worstCaseOmittedLine =
+    totalActive > 0 ? `（另有 ${totalActive} 条，按需 \`workmate memory search\` 查询）` : ''
+  const leadOverhead = hasExpandedCandidates
+    ? Math.max(
+        indexOnlyLead.length + 1,
+        expandedLead.length +
+          1 +
+          (hasIndexCandidates ? remainingLead.length + 1 : allExpandedFooter.length + 1),
+      )
+    : indexOnlyLead.length + 1
+  const exactOverhead =
     header.length +
-    '</memory>'.length +
-    (hasExpandedCandidates
-      ? expandedLead.length + (hasIndexCandidates ? remainingLead.length : allExpandedFooter.length)
-      : indexOnlyLead.length) +
-    64
-  let remainingChars = Math.max(160, maxChars - staticOverhead)
+    1 +
+    leadOverhead +
+    (worstCaseOmittedLine ? worstCaseOmittedLine.length + 1 : 0) +
+    '</memory>'.length
+  let remainingChars = Math.max(0, maxChars - exactOverhead)
 
   // Reserve a modest floor for high-priority title anchors so expanded hits never crowd out
   // pinned / feedback rules when other entries exist.
   const indexReserveChars = hasExpandedCandidates && hasIndexCandidates
-    ? Math.min(240, Math.floor(remainingChars * 0.35))
+    ? Math.min(360, Math.floor(remainingChars * 0.35))
     : 0
   let expandedBudget = Math.max(0, remainingChars - indexReserveChars)
 
@@ -546,7 +706,12 @@ export function composeMemoryReminder(input: {
     }
   }
 
-  const indexPool = [...demotedToIndex, ...indexCandidates]
+  // Keep pinned anchors strictly ahead of unpinned demoted entries so demotion never crowds out pinned items.
+  const pinnedDemoted = demotedToIndex.filter((e) => e.pinned)
+  const unpinnedDemoted = demotedToIndex.filter((e) => !e.pinned)
+  const pinnedIndex = indexCandidates.filter((e) => e.pinned)
+  const unpinnedIndex = indexCandidates.filter((e) => !e.pinned)
+  const indexPool = [...pinnedDemoted, ...pinnedIndex, ...unpinnedDemoted, ...unpinnedIndex]
   const indexLines: string[] = []
   const indexEntryIds: string[] = []
   const maxIndexSlots = Math.max(0, maxEntries - expandedEntryIds.length)
@@ -624,29 +789,31 @@ export function renderMemoryMarkdownProjection(input: {
   let charCount = lines.join('\n').length
   let truncatedCount = Math.max(0, totalActive - active.length)
 
-  for (const type of orderedTypes) {
-    const group = active.filter((e) => e.type === type)
-    if (group.length === 0) continue
-    const heading = `## ${MEMORY_TYPE_LABELS[type]} (\`${type}\` · ${group.length})`
+  const formatProjectionRow = (entry: LarkMemoryEntry, includeTypeLabel: boolean): string => {
+    const pinMark = entry.pinned ? ' [置顶]' : ''
+    const typePart = includeTypeLabel ? ` · ${MEMORY_TYPE_LABELS[entry.type]}` : ''
+    const scopeDesc =
+      entry.scope === 'bot'
+        ? '全局'
+        : `${MEMORY_SCOPE_LABELS[entry.scope]}:${entry.scopeId}`
+    const dateStr = formatMemoryDateIso(entry.lastVerifiedAtMs)
+    const recallPart = entry.recallCount > 0 ? ` · 召回 ${entry.recallCount}` : ''
+    const tagsSuffix = entry.tags.length > 0 ? ` · #${entry.tags.slice(0, 4).join(' #')}` : ''
+    const hook = singleLineExcerpt(entry.content, MEMORY_MARKDOWN_HOOK_CHARS)
+    return `- **${entry.title}** (\`${entry.id}\`${pinMark}${typePart} · ${scopeDesc} · ${dateStr}${recallPart}${tagsSuffix}) — ${hook}`
+  }
+
+  const appendSection = (heading: string, group: readonly LarkMemoryEntry[], includeTypeLabel: boolean): void => {
+    if (group.length === 0) return
     if (lines.length + 3 >= MEMORY_MARKDOWN_MAX_LINES || charCount + heading.length > MEMORY_MARKDOWN_MAX_CHARS) {
       truncatedCount += group.length
-      continue
+      return
     }
     lines.push(heading, '')
     charCount += heading.length + 2
 
     for (const entry of group) {
-      const pinMark = entry.pinned ? ' [置顶]' : ''
-      const scopeDesc =
-        entry.scope === 'bot'
-          ? '全局'
-          : `${MEMORY_SCOPE_LABELS[entry.scope]}:${entry.scopeId}`
-      const dateStr = formatMemoryDateIso(entry.lastVerifiedAtMs)
-      const recallPart = entry.recallCount > 0 ? ` · 召回 ${entry.recallCount}` : ''
-      const tagsSuffix = entry.tags.length > 0 ? ` · #${entry.tags.slice(0, 4).join(' #')}` : ''
-      const hook = singleLineExcerpt(entry.content, MEMORY_MARKDOWN_HOOK_CHARS)
-      const row = `- **${entry.title}** (\`${entry.id}\`${pinMark} · ${scopeDesc} · ${dateStr}${recallPart}${tagsSuffix}) — ${hook}`
-
+      const row = formatProjectionRow(entry, includeTypeLabel)
       if (
         lines.length + 3 >= MEMORY_MARKDOWN_MAX_LINES ||
         charCount + row.length + 1 > MEMORY_MARKDOWN_MAX_CHARS
@@ -658,6 +825,19 @@ export function renderMemoryMarkdownProjection(input: {
       charCount += row.length + 1
     }
     lines.push('')
+  }
+
+  // Render all pinned entries first across all categories so trailing project/reference
+  // pinned memories are never silently truncated behind high-volume feedback sections.
+  const pinnedEntries = active.filter((e) => e.pinned)
+  if (pinnedEntries.length > 0) {
+    appendSection(`## 核心置顶 (\`pinned\` · ${pinnedEntries.length})`, pinnedEntries, true)
+  }
+
+  const regularEntries = active.filter((e) => !e.pinned)
+  for (const type of orderedTypes) {
+    const group = regularEntries.filter((e) => e.type === type)
+    appendSection(`## ${MEMORY_TYPE_LABELS[type]} (\`${type}\` · ${group.length})`, group, false)
   }
 
   if (truncatedCount > 0) {

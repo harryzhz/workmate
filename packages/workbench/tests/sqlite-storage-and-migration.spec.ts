@@ -18,6 +18,7 @@ import {
   CONFIG_SNAPSHOT_FILENAME,
   DB_FILENAME,
   LEGACY_STATE_FILENAME,
+  MAX_PREPARED_STATEMENTS,
 } from '../src/storage/database.js'
 import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 import { runDbCliCommand } from '../src/storage/db-cli.js'
@@ -971,6 +972,37 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       expect(cleared?.peerCollabHopIndex).toBe(3)
     } finally {
       store.close()
+    }
+  })
+
+  it('bounds prepared statement cache via LRU at <= 128 entries under 300 dynamic SQL shapes', () => {
+    const dir = makeTempDir('workmate-db-lru-')
+    const db = new BridgeDatabase(join(dir, DB_FILENAME))
+    try {
+      expect(MAX_PREPARED_STATEMENTS).toBe(128)
+      const hotSql = 'SELECT 1 AS hot_probe'
+      const hotStmtFirst = db.prepare(hotSql)
+      expect(hotStmtFirst.get()).toEqual({ hot_probe: 1 })
+
+      // Execute 300 distinct dynamic IN (?, ...) SQL shapes; keep touching hotSql mid-way
+      for (let i = 1; i <= 300; i += 1) {
+        const placeholders = Array.from({ length: (i % 15) + 1 }, () => '?').join(', ')
+        const dynamicSql = `SELECT ${i} AS seq WHERE ${i} IN (${placeholders})`
+        const args = Array.from({ length: (i % 15) + 1 }, (_, idx) => (idx === 0 ? i : -idx))
+        const row = db.prepare(dynamicSql).get(...args) as { seq: number }
+        expect(row.seq).toBe(i)
+        if (i % 64 === 0) {
+          // Refresh LRU recency of hotSql so it survives eviction
+          expect(db.prepare(hotSql)).toBe(hotStmtFirst)
+        }
+        expect(db.preparedStatementCacheSize).toBeLessThanOrEqual(128)
+      }
+
+      expect(db.preparedStatementCacheSize).toBe(128)
+      // hotSql was refreshed within the last 128 operations so its cached StatementSync stays resident
+      expect(db.prepare(hotSql)).toBe(hotStmtFirst)
+    } finally {
+      db.close()
     }
   })
 })

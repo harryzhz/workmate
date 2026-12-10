@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { bridgeApi } from '../api.js'
 import type { MemoryEntry, MemoryFacets } from '../types.js'
+import { startVisibilityAwarePolling } from '../visibility-poll.js'
 import { GRAPH_MAX_ENTRIES, type MemoryViewMode } from './memory-graph-model.js'
 import type { MemoryHistoryFilter, MemoryNavNode, MemorySortBy } from './memory-model.js'
 
@@ -423,14 +424,15 @@ export function useMemoryData(input: {
     }
   }, [viewMode, loadListPage, revision, listCacheKey])
 
-  // Visibility-aware background refresh (skips wasted polling when browser tab is hidden)
+  // Visibility-aware background refresh (pauses while hidden and catches up on return to visible)
   useEffect(() => {
     if (viewMode === 'dreaming') return
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-      void refreshActiveView(true)
-    }, POLL_INTERVAL_MS)
-    return () => window.clearInterval(timer)
+    return startVisibilityAwarePolling({
+      intervalMs: POLL_INTERVAL_MS,
+      onTick: () => {
+        void refreshActiveView(true)
+      },
+    })
   }, [viewMode, refreshActiveView])
 
   // On-demand lineage fetch so cross-page predecessors/replacements always resolve cleanly

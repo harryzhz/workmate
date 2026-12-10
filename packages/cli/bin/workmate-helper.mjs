@@ -956,6 +956,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       sessionId,
       apiRequest,
       adminHeaders,
+      optionalOperatorHeaders,
       printJson,
       readPipedStdin,
     })
