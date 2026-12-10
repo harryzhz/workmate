@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_GROUP_COLLAB_CONFIG,
+  buildRouteKey,
   countPriorPeerCollabHops,
   findLastHumanSenderInHistory,
   formatFeishuHandoffMessageText,
@@ -16,10 +17,13 @@ import {
   type LarkChatMember,
   type LarkGroupConfig,
   type PeerArtifactRef,
+  type SendLarkReplyResult,
 } from '@workmate/channel-lark'
 import type { AgentToolFacade } from '../agent-tool-facade.js'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { InboundPipeline } from '../inbound-pipeline.js'
+import { createTraceId } from '../inbound/turn-state-registry.js'
+import type { ScheduleNotifier } from '../schedule-notifier.js'
 import type { LarkBridgeStore } from '../store.js'
 import type { CrossHostBackoffCoordinator } from './backoff-coordinator.js'
 import {
@@ -42,6 +46,8 @@ import type {
   PeerStopScope,
   PendingPeerHandoff,
   PendingPeerHandoffFile,
+  SchedulePeerCollabBridge,
+  ScheduledPeerHandoffDispatchInput,
 } from './types.js'
 
 export { PeerCollabError }
@@ -99,6 +105,7 @@ export interface StageOrDispatchHandoffResult {
     readonly name: string
     readonly localBotId?: string
   }
+  readonly replacedPrevious?: boolean
   readonly messageIds?: readonly string[]
   readonly message: string
 }
@@ -113,6 +120,7 @@ export interface PeerCollabServiceHost {
   readonly connections: BotConnectionPool
   readonly getFacade: () => AgentToolFacade
   readonly getInbound: () => InboundPipeline
+  readonly getSchedules?: () => ScheduleNotifier
 }
 
 function summarizeBotRole(bot: LarkBotConfig): string {
@@ -227,7 +235,7 @@ export type CrossHostMultiMentionHandler = (input: {
   readonly signal?: AbortSignal
 }) => Promise<MultiMentionArbitrationResult>
 
-export class PeerCollabService implements PeerCollabPipelineBridge {
+export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeerCollabBridge {
   private localHandoffHandler?: LocalPeerHandoffHandler
   private localBus?: LocalPeerBus
   private crossHostMultiMentionHandler?: CrossHostMultiMentionHandler
@@ -1318,39 +1326,16 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
       stagedAtMs: Date.now(),
     }
 
-    const inbound = this.host.getInbound()
-    if (scope.canonicalSessionId) {
-      if (!input.immediate) {
-        const staged = inbound.stagePendingHandoff(scope.canonicalSessionId, pending)
-        if (staged.finalRoundBlocked) {
-          throw new PeerCollabError(
-            'peer_collab_final_round',
-            '当前为多智能体协作收尾轮（final_round），禁止继续交棒，请汇总结论并 @发起人 拍板',
-            409,
-          )
-        }
-        if (staged.matched) {
-          return {
-            staged: true,
-            dispatched: false,
-            mode: pending.mode,
-            botId: scope.botId,
-            chatId: scope.chatId,
-            target: {
-              openId: target.openId,
-              name: target.name,
-              ...(target.localBotId ? { localBotId: target.localBotId } : {}),
-            },
-            message: `已暂存向「${target.name}」的交棒请求，将在本轮主回复发送后自动投递（请正常输出本轮总结，勿在正文中重复 @ 目标伙伴）`,
-          }
-        }
-      } else if (inbound.isSessionInFinalCollabRound(scope.canonicalSessionId)) {
-        throw new PeerCollabError(
-          'peer_collab_final_round',
-          '当前为多智能体协作收尾轮（final_round），禁止继续交棒，请汇总结论并 @发起人 拍板',
-          409,
-        )
-      }
+    const stagedResult = this.tryStageActiveTurnHandoff({
+      ...(scope.canonicalSessionId ? { canonicalSessionId: scope.canonicalSessionId } : {}),
+      botId: scope.botId,
+      chatId: scope.chatId,
+      target,
+      pending,
+      immediate: input.immediate === true,
+    })
+    if (stagedResult) {
+      return stagedResult
     }
 
     if (!selfBot) {
@@ -1386,6 +1371,143 @@ export class PeerCollabService implements PeerCollabPipelineBridge {
       messageIds: sentIds,
       message: `已立即向「${target.name}」发送飞书交棒消息`,
     }
+  }
+
+  private tryStageActiveTurnHandoff(input: {
+    readonly canonicalSessionId?: string
+    readonly botId: string
+    readonly chatId: string
+    readonly target: ResolvedCollabPeer
+    readonly pending: PendingPeerHandoff
+    readonly immediate: boolean
+  }): StageOrDispatchHandoffResult | undefined {
+    const { canonicalSessionId, botId, chatId, target, pending, immediate } = input
+    if (!canonicalSessionId) return undefined
+
+    const inbound = this.host.getInbound()
+    if (immediate) {
+      if (inbound.isSessionInFinalCollabRound(canonicalSessionId)) {
+        throw new PeerCollabError(
+          'peer_collab_final_round',
+          '当前为多智能体协作收尾轮（final_round），禁止继续交棒，请汇总结论并 @发起人 拍板',
+          409,
+        )
+      }
+      return undefined
+    }
+
+    const inboundStaged = inbound.stagePendingHandoff(canonicalSessionId, pending)
+    if (inboundStaged.finalRoundBlocked) {
+      throw new PeerCollabError(
+        'peer_collab_final_round',
+        '当前为多智能体协作收尾轮（final_round），禁止继续交棒，请汇总结论并 @发起人 拍板',
+        409,
+      )
+    }
+    if (inboundStaged.matched) {
+      return {
+        staged: true,
+        dispatched: false,
+        mode: pending.mode,
+        botId,
+        chatId,
+        target: {
+          openId: target.openId,
+          name: target.name,
+          ...(target.localBotId ? { localBotId: target.localBotId } : {}),
+        },
+        message: `已暂存向「${target.name}」的交棒请求，将在本轮主回复发送后自动投递（请正常输出本轮总结，勿在正文中重复 @ 目标伙伴）`,
+      }
+    }
+
+    const schedStaged = this.host.getSchedules?.()?.stagePendingHandoff?.(canonicalSessionId, {
+      botId,
+      chatId,
+      handoff: pending,
+    })
+    if (schedStaged?.matched) {
+      return {
+        staged: true,
+        dispatched: false,
+        mode: pending.mode,
+        botId,
+        chatId,
+        target: {
+          openId: target.openId,
+          name: target.name,
+          ...(target.localBotId ? { localBotId: target.localBotId } : {}),
+        },
+        ...(schedStaged.replacedPrevious ? { replacedPrevious: true } : {}),
+        message: schedStaged.replacedPrevious
+          ? `已替换本轮先前暂存的交棒请求，将在定时任务主卡片发送后自动向「${target.name}」在同话题投递（请正常输出本轮总结，勿在正文中重复 @ 目标伙伴）`
+          : `已暂存向「${target.name}」的交棒请求，将在定时任务主卡片发送后自动在同话题投递（请正常输出本轮总结，勿在正文中重复 @ 目标伙伴）`,
+      }
+    }
+
+    return undefined
+  }
+
+  async dispatchScheduledHandoff(input: ScheduledPeerHandoffDispatchInput): Promise<void> {
+    const bot = this.host.store.getBot(input.botId)
+    if (!bot) {
+      this.host.ctx.logger.warn(
+        `[workmate][schedule][bot=${input.botId}] skipped staged peer handoff: bot not found`,
+      )
+      return
+    }
+    const transport =
+      this.host.connections.getTransport(bot.id) ?? this.host.connections.transportFor(bot)
+    const inThread = Boolean(input.replyToMessageId && input.deliveryMode === 'thread')
+    const sentMessageId = input.sentReply?.messageId?.trim() || undefined
+    const sentThreadId = input.sentReply?.threadId?.trim() || undefined
+    const effectiveRootId =
+      input.sentReply?.rootId?.trim() || (inThread ? input.replyToMessageId?.trim() : undefined)
+    const sentReply: SendLarkReplyResult | undefined =
+      sentMessageId || effectiveRootId || sentThreadId
+        ? {
+            ...(sentMessageId ? { messageId: sentMessageId } : {}),
+            ...(effectiveRootId ? { rootId: effectiveRootId } : {}),
+            ...(sentThreadId ? { threadId: sentThreadId } : {}),
+          }
+        : undefined
+    const scopeId =
+      (inThread ? input.replyToMessageId?.trim() : undefined) ||
+      sentMessageId ||
+      `schedule:${input.sessionId}`
+    const deliveredRouteKey = buildRouteKey(bot.larkAppId, input.chatId, scopeId)
+    const selfBotOpenId = transport.state?.botOpenId?.trim() || undefined
+    const syntheticSourceMsg: InboundLarkMessage = {
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      ...(selfBotOpenId ? { botOpenId: selfBotOpenId } : {}),
+      messageId: sentMessageId || effectiveRootId || '',
+      chatId: input.chatId,
+      chatType: 'group',
+      ...(effectiveRootId ? { rootId: effectiveRootId } : {}),
+      ...(sentThreadId ? { threadId: sentThreadId } : {}),
+      msgType: 'interactive',
+      ...(selfBotOpenId ? { senderOpenId: selfBotOpenId } : {}),
+      senderType: 'bot',
+      text: '',
+      rawContent: '{}',
+      mentions: [],
+      imageKeys: [],
+      createTimeMs: Date.now(),
+    }
+
+    await this.dispatchStagedHandoff({
+      bot,
+      transport,
+      msg: syntheticSourceMsg,
+      decision: { replyMode: 'new-topic' },
+      pending: input.pending,
+      traceId: createTraceId(),
+      sessionId: input.sessionId,
+      deliveredRouteKey,
+      ...(sentReply ? { sentReply } : {}),
+      replyText: input.replyText,
+      hopIndex: 0,
+    })
   }
 
   async dispatchStagedHandoff(input: PeerHandoffDispatchInput): Promise<void> {

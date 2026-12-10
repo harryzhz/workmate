@@ -6,7 +6,12 @@ import {
   isSilentReplySentinel,
   normalizeReplyText,
 } from '@workmate/channel-lark'
-import type { ScheduleDeliveryHost, ScheduleEntryLike } from '../schedule-notifier.js'
+import type { PendingPeerHandoff } from '../peer/types.js'
+import type {
+  ScheduleDeliveryHost,
+  ScheduleEntryLike,
+  SentScheduleMessageRef,
+} from '../schedule-notifier.js'
 import type { TurnFinalReplyTracker } from '../turn-runner.js'
 import type {
   LarkScheduleBinding,
@@ -16,6 +21,12 @@ import type {
   LarkScheduleTarget,
 } from '../types.js'
 
+export interface StagedSchedulePeerHandoff {
+  readonly botId: string
+  readonly chatId: string
+  readonly pending: PendingPeerHandoff
+}
+
 export interface ActiveScheduleTurn {
   readonly sessionId: string
   readonly turn: number
@@ -24,6 +35,7 @@ export interface ActiveScheduleTurn {
   readonly startedMs: number
   sentMidTurnCount: number
   fallbackStandaloneText?: string
+  pendingHandoff?: StagedSchedulePeerHandoff
 }
 
 export interface ScheduleTurnDeliveryContext {
@@ -223,12 +235,135 @@ function buildFinalAuditSummary(
     : `自动化任务「${title}」执行异常（已推送异常通知）`
 }
 
+async function dispatchStagedScheduleHandoff(input: {
+  readonly ctx: ScheduleTurnDeliveryContext
+  readonly target: LarkScheduleTarget
+  readonly deliveryMode: LarkScheduleDeliveryMode
+  readonly replyToMessageId?: string
+  readonly sentRef?: SentScheduleMessageRef
+  readonly sessionId: string
+  readonly markdown: string
+  readonly scheduleTitle: string
+  readonly handoff: StagedSchedulePeerHandoff
+}): Promise<void> {
+  const { ctx, target, deliveryMode, replyToMessageId, sentRef, sessionId, markdown, scheduleTitle, handoff } =
+    input
+  if (ctx.isStopped() || !ctx.host.peerCollab?.dispatchScheduledHandoff) return
+  try {
+    await ctx.host.peerCollab.dispatchScheduledHandoff({
+      botId: target.botId,
+      chatId: target.chatId,
+      deliveryMode,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(sentRef ? { sentReply: sentRef } : {}),
+      sessionId,
+      replyText: markdown,
+      pending: handoff.pending,
+    })
+  } catch (err) {
+    // Handoff error is already recorded by PeerCollabService; never fail the settled schedule card delivery.
+    ctx.host.ctx.logger.warn(
+      `[workmate] schedule turn-end staged handoff failed (${scheduleTitle}): ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
+
+async function deliverFinalScheduleTarget(input: {
+  readonly ctx: ScheduleTurnDeliveryContext
+  readonly target: LarkScheduleTarget
+  readonly entry: ScheduleEntryLike
+  readonly deliveryMode: LarkScheduleDeliveryMode
+  readonly replyToMessageId?: string
+  readonly markdown: string
+  readonly isError: boolean
+  readonly sessionId: string
+  readonly schedulePreset?: string
+  readonly latencyMs: number
+  readonly auditSummary: string
+  readonly stagedHandoff?: StagedSchedulePeerHandoff
+}): Promise<boolean> {
+  const {
+    ctx,
+    target,
+    entry,
+    deliveryMode,
+    replyToMessageId,
+    markdown,
+    isError,
+    sessionId,
+    schedulePreset,
+    latencyMs,
+    auditSummary,
+    stagedHandoff,
+  } = input
+  let sentRef: SentScheduleMessageRef | undefined
+  try {
+    sentRef = (await ctx.host.sendScheduleMessage({
+      botId: target.botId,
+      chatId: target.chatId,
+      deliveryMode,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      scheduleTitle: entry.title,
+      markdown,
+      isError,
+      sessionId,
+    })) ?? undefined
+    ctx.host.store.recordMetric({
+      botId: target.botId,
+      chatId: target.chatId,
+      sessionId,
+      trigger: 'schedule',
+      ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
+      kind: isError ? 'error' : 'replied',
+      latencyMs,
+    })
+    ctx.host.store.recordEvent({
+      botId: target.botId,
+      chatId: target.chatId,
+      sessionId,
+      durationMs: latencyMs,
+      kind: isError ? 'error' : 'reply',
+      summary: auditSummary,
+    })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    ctx.host.ctx.logger.error(`[workmate] schedule notify failed (${entry.title}): ${msg}`)
+    ctx.host.store.recordEvent({
+      botId: target.botId,
+      chatId: target.chatId,
+      sessionId,
+      kind: 'error',
+      summary: `自动化任务「${entry.title}」推送失败：${msg}`,
+    })
+    return false
+  }
+
+  if (!isError && stagedHandoff) {
+    await dispatchStagedScheduleHandoff({
+      ctx,
+      target,
+      deliveryMode,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(sentRef ? { sentRef } : {}),
+      sessionId,
+      markdown,
+      scheduleTitle: entry.title,
+      handoff: stagedHandoff,
+    })
+    return true
+  }
+  return false
+}
+
 export async function finalizeScheduledTurn(
   ctx: ScheduleTurnDeliveryContext,
   session: Session,
   turn: ActiveScheduleTurn,
   errorMessage?: string,
 ): Promise<void> {
+  let stagedHandoff = turn.pendingHandoff
+  turn.pendingHandoff = undefined
+
   if (ctx.isStopped()) return
   await turn.replyTracker.flush()
   if (ctx.isStopped()) return
@@ -290,44 +425,29 @@ export async function finalizeScheduledTurn(
 
   for (const target of targets) {
     const replyToMessageId = resolveReplyAnchorForTarget(deliveryMode, inferredOrigin, target)
-    try {
-      await ctx.host.sendScheduleMessage({
-        botId: target.botId,
-        chatId: target.chatId,
-        deliveryMode,
-        ...(replyToMessageId ? { replyToMessageId } : {}),
-        scheduleTitle: entry.title,
-        markdown,
-        isError,
-        sessionId: session.id,
-      })
-      ctx.host.store.recordMetric({
-        botId: target.botId,
-        chatId: target.chatId,
-        sessionId: session.id,
-        trigger: 'schedule',
-        ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
-        kind: isError ? 'error' : 'replied',
-        latencyMs,
-      })
-      ctx.host.store.recordEvent({
-        botId: target.botId,
-        chatId: target.chatId,
-        sessionId: session.id,
-        durationMs: latencyMs,
-        kind: isError ? 'error' : 'reply',
-        summary: auditSummary,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      ctx.host.ctx.logger.error(`[workmate] schedule notify failed (${entry.title}): ${msg}`)
-      ctx.host.store.recordEvent({
-        botId: target.botId,
-        chatId: target.chatId,
-        sessionId: session.id,
-        kind: 'error',
-        summary: `自动化任务「${entry.title}」推送失败：${msg}`,
-      })
+    const matchedHandoff =
+      !isError &&
+      stagedHandoff &&
+      stagedHandoff.botId === target.botId &&
+      stagedHandoff.chatId === target.chatId
+        ? stagedHandoff
+        : undefined
+    const dispatched = await deliverFinalScheduleTarget({
+      ctx,
+      target,
+      entry,
+      deliveryMode,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      markdown,
+      isError,
+      sessionId: session.id,
+      ...(schedulePreset ? { schedulePreset } : {}),
+      latencyMs,
+      auditSummary,
+      ...(matchedHandoff ? { stagedHandoff: matchedHandoff } : {}),
+    })
+    if (dispatched) {
+      stagedHandoff = undefined
     }
   }
 }

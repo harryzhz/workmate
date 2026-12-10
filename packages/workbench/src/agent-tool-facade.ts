@@ -26,7 +26,11 @@ import type { BotConnectionPool } from './bot-connection-pool.js'
 import { classifyExecutingTurnActor } from './identity/turn-actor.js'
 import type { InboundPipeline } from './inbound-pipeline.js'
 import type { ProactiveReminderService } from './reminder-service.js'
-import type { ScheduleCreateInputLike, ScheduleNotifier } from './schedule-notifier.js'
+import type {
+  ScheduleCreateInputLike,
+  ScheduleNotifier,
+  SentScheduleMessageRef,
+} from './schedule-notifier.js'
 import type { SessionCoordinator } from './session-coordinator.js'
 import type { LarkBridgeStore } from './store.js'
 import type {
@@ -1109,7 +1113,7 @@ export class AgentToolFacade {
     readonly isError: boolean
     readonly isIntermediate?: boolean
     readonly sessionId: string
-  }): Promise<void> {
+  }): Promise<SentScheduleMessageRef | void> {
     const bot = this.host.store.getBot(input.botId)
     if (!bot) throw new Error(`bot "${input.botId}" not found`)
     const group = this.host.store.getGroup(bot.id, input.chatId)
@@ -1208,6 +1212,15 @@ export class AgentToolFacade {
           buildRouteKey(bot.larkAppId, input.chatId, sent.threadId),
         )
       }
+    }
+    return {
+      ...(sent.messageId ? { messageId: sent.messageId } : {}),
+      ...(sent.threadId ? { threadId: sent.threadId } : {}),
+      ...(sent.rootId
+        ? { rootId: sent.rootId }
+        : inThread && input.replyToMessageId
+          ? { rootId: input.replyToMessageId }
+          : {}),
     }
   }
 
