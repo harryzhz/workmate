@@ -2308,6 +2308,9 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     const store = new LarkBridgeStore(dataDir)
     const nowMs = new Date('2026-12-03T15:00:00+08:00').getTime()
     const hourMs = 3_600_000
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(nowMs)
+    try {
 
     store.upsertBot({
       id: 'bot-main',
@@ -2606,8 +2609,10 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
     const aliceRow = agg7d.senderRanking.find((s) => s.senderName === 'Alice')
     expect(aliceRow?.totalTokens).toBe(51_000_000)
     expect(store.db.getMeta('observability_external_usage_reconcile_7d_v1')).toBe('1')
-
-    store.close()
+    } finally {
+      vi.useRealTimers()
+      store.close()
+    }
   })
 
   it('floors 24h heatmap aggregation to 7d with exact SQLite pushdown parity across bot, chat, and sender filters', () => {
