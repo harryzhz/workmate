@@ -446,51 +446,32 @@ export async function handleIdentityCommand({
       )
     }
     const basePath = `/identity/members/${encodeURIComponent(member)}/auth`
+    const runAuthAction = async (suffix, body) => {
+      const data = await apiRequest(endpoint, 'POST', `${basePath}/${suffix}`, body, adminHeaders(), {
+        retryOnReload: false,
+        allowStructuredFailure: true,
+      })
+      printJson(data)
+      if (data.ok === false) process.exitCode = 1
+    }
     if (action === 'begin') {
-      printJson(
-        await apiRequest(
-          endpoint,
-          'POST',
-          `${basePath}/begin`,
-          {
-            ...(isAll ? { all: true } : { toolName }),
-            ...(typeof flags.name === 'string' ? { displayName: flags.name } : {}),
-            ...(typeof flags.bot === 'string' ? { botId: flags.bot.trim() } : {}),
-            ...(flags.force ? { force: true } : {}),
-          },
-          adminHeaders(),
-          { retryOnReload: false },
-        ),
-      )
+      await runAuthAction('begin', {
+        ...(isAll ? { all: true } : { toolName }),
+        ...(typeof flags.name === 'string' ? { displayName: flags.name } : {}),
+        ...(typeof flags.bot === 'string' ? { botId: flags.bot.trim() } : {}),
+        ...(flags.force ? { force: true } : {}),
+      })
       return
     }
     if (action === 'complete') {
-      printJson(
-        await apiRequest(
-          endpoint,
-          'POST',
-          `${basePath}/complete`,
-          {
-            ...(isAll ? { all: true } : { toolName }),
-            ...(typeof flags.token === 'string' ? { token: flags.token } : {}),
-          },
-          adminHeaders(),
-          { retryOnReload: false },
-        ),
-      )
+      await runAuthAction('complete', {
+        ...(isAll ? { all: true } : { toolName }),
+        ...(typeof flags.token === 'string' ? { token: flags.token } : {}),
+      })
       return
     }
     if (action === 'verify') {
-      printJson(
-        await apiRequest(
-          endpoint,
-          'POST',
-          `${basePath}/verify`,
-          isAll ? { all: true } : { toolName },
-          adminHeaders(),
-          { retryOnReload: false },
-        ),
-      )
+      await runAuthAction('verify', isAll ? { all: true } : { toolName })
       return
     }
     if (action === 'grant') {
