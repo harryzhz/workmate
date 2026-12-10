@@ -193,11 +193,23 @@ export interface AcpSessionHandle {
   close(): Promise<void>
 }
 
+export interface AcpUnexpectedExitSessionRef {
+  readonly sessionId: string
+  readonly cwd: string
+}
+
+export interface AcpUnexpectedExitEvent {
+  readonly error: Error
+  readonly activeSessionIds: readonly string[]
+  readonly inFlightSessions: readonly AcpUnexpectedExitSessionRef[]
+}
+
 export interface AcpTransportFactoryOptions {
   readonly command: string
   readonly args: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
+  readonly readExitDiagnostics?: (ctx: StdioExitDiagnosticContext) => string | undefined
 }
 
 export interface AcpRuntimeOptions {
@@ -238,6 +250,10 @@ export interface AcpRuntimeOptions {
   readonly clientName?: string
   readonly clientVersion?: string
   readonly logger?: (message: string) => void
+  /** Fallback diagnostic reader invoked when the child process exits unexpectedly with empty stderr. */
+  readonly readExitDiagnostics?: (ctx: StdioExitDiagnosticContext) => string | undefined
+  /** Invoked when the underlying transport exits unexpectedly while not explicitly closed. */
+  readonly onUnexpectedExit?: (event: AcpUnexpectedExitEvent) => void
   readonly transportFactory?: (options: AcpTransportFactoryOptions) => AcpJsonRpcTransport
 }
 
@@ -245,6 +261,7 @@ import type {
   JsonRpcError,
   JsonRpcMessage,
   JsonRpcTransport,
+  StdioExitDiagnosticContext,
 } from '@workmate/runtime-shared-stdio'
 
 export type AcpJsonRpcError = JsonRpcError

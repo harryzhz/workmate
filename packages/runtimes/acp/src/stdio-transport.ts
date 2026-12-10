@@ -14,6 +14,7 @@ export class AcpStdioTransport extends StdioJsonRpcTransport implements AcpJsonR
       cwd: options.cwd,
       env: options.env,
       label: `acp(${options.command})`,
+      ...(options.readExitDiagnostics ? { readExitDiagnostics: options.readExitDiagnostics } : {}),
     })
   }
 }

@@ -192,6 +192,29 @@ export class ExternalStepRecorder {
   }
 
   /**
+   * Closes an in-progress step interrupted by an unexpected runtime process crash
+   * before an in-turn controlled recovery attempt begins. Marks any partial assistant
+   * fragment as `interrupted: true`, synthesizes error `tool/result` records for any
+   * dangling `tool/call` entries so DSH v4 invariants and CoT/reply trackers stay
+   * consistent, and closes the step so recovery continues cleanly on `step + 1`.
+   */
+  recoverFromInterruptedStep(reason: string): void {
+    this.clearPostUsageTimer()
+    if (!this.stepOpen) return
+    if (this.attempt) {
+      this.commitAttempt('abort', true)
+    }
+    if (this.openTools.size > 0) {
+      for (const tool of [...this.openTools.values()]) {
+        this.appendToolResult(tool.callId, reason, true)
+      }
+      this.openTools.clear()
+    }
+    this.opts.session.append('step/end', { turn: this.opts.turn, step: this.step })
+    this.stepOpen = false
+  }
+
+  /**
    * Finalize any pending assistant content, close any dangling tool lifecycles
    * (synthesizing error results if interrupted), and close the open step.
    */

@@ -29,6 +29,12 @@ export {
   pickAllowOnceOptionId,
   pickDefaultAllowOptionId,
 } from './event-normalizer.js'
+export {
+  StdioProcessExitError,
+  isStdioProcessExitError,
+  type StdioExitDiagnosticContext,
+  type StdioProcessExitInfo,
+} from '@workmate/runtime-shared-stdio'
 export { AcpStdioTransport, stripSshSessionEnv } from './stdio-transport.js'
 export type {
   AcpActiveToolCall,
@@ -57,4 +63,6 @@ export type {
   AcpTurnEvent,
   AcpTurnHandlers,
   AcpTurnResult,
+  AcpUnexpectedExitEvent,
+  AcpUnexpectedExitSessionRef,
 } from './types.js'

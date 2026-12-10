@@ -24,8 +24,10 @@ import {
   type AcpRuntimeOptions,
   type AcpSessionHandle,
   type AcpStartOptions,
+  type AcpUnexpectedExitEvent,
 } from '@workmate/runtime-acp'
 import type { ExternalRuntimeProfile } from '../types.js'
+import { readAgyExitLogDiagnostics } from './agy-crash-diagnostics.js'
 import { computeRuntimeEnvFingerprint, type ExternalRuntimeSpec } from './config.js'
 import { resolveRuntimeLaunchPlan, type ResolvedRuntimeLaunchPlan } from './profile-resolver.js'
 
@@ -33,6 +35,9 @@ const DEFAULT_POOL_IDLE_EVICT_MS = 15 * 60_000
 const DEFAULT_SOFT_DRAIN_GRACE_MS = 3_000
 const DEFAULT_HARD_DRAIN_TIMEOUT_MS = 60_000
 const DEFAULT_DRAIN_WARN_AFTER_MS = 5_000
+const DEFAULT_UNCLAIMED_CRASH_CANCEL_GRACE_MS = 400
+const MAX_UNCLAIMED_CRASH_SESSIONS_PER_KEY = 32
+const UNCLAIMED_CRASH_SESSION_TTL_MS = 30 * 60_000
 const LEGACY_PREDECESSOR_POLL_MS = 100
 const AGY_DATA_DIR_FLAGS = new Set(['--app-data-dir', '--app_data_dir', '--gemini-dir', '--gemini_dir'])
 const AGY_OAUTH_TOKEN_FILENAME = 'antigravity-oauth-token'
@@ -50,10 +55,12 @@ const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
  * immediately evicts unauthenticated/failed cold pool entries; v5 isolates
  * predecessor draining per profile key, borrows healthy soft-retiring processes
  * after a bounded grace window so long-running turns never starve new sessions,
- * and enforces abortable drain waits with timeout & diagnostics) so older pools
- * drain gracefully instead of pinning stale code or stale PATH.
+ * and enforces abortable drain waits with timeout & diagnostics; v6 retrieves
+ * per-PID `agy` server log tails on empty-stderr crashes, evicts crashed entries
+ * immediately, and tracks/cancels unclaimed crashed sessions on replacement boot)
+ * so older pools drain gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 5
+export const ACP_POOL_PROTOCOL_VERSION = 6
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain
@@ -351,6 +358,7 @@ export interface AcpPoolClientLike {
   readonly inFlightTurnCount: number
   readonly cachedCatalog: AcpCatalogSnapshot | undefined
   openSession(options?: AcpStartOptions): Promise<AcpSessionHandle>
+  cancelBackgroundSession?(sessionId: string, cwd?: string): Promise<void>
   close(): Promise<void>
 }
 
@@ -372,6 +380,12 @@ export interface AcpRuntimePoolOptions {
   readonly hardDrainTimeoutMs?: number
   /** Delay (ms) before emitting a slow-drain warning log while waiting on a retiring entry. */
   readonly drainWarnAfterMs?: number
+  /**
+   * Grace window (ms) after a replacement pooled process boots before explicitly
+   * cancelling any previously crashed in-flight sessions that were not reclaimed by
+   * controlled in-turn recovery. Defaults to 400ms.
+   */
+  readonly unclaimedCrashCancelGraceMs?: number
   readonly logger?: (message: string) => void
   readonly clientFactory?: (options: AcpRuntimeOptions) => AcpPoolClientLike
   readonly probeCatalogFn?: (options: AcpRuntimeOptions) => Promise<AcpCatalogSnapshot>
@@ -398,11 +412,18 @@ interface PoolEntry {
   client: AcpPoolClientLike
   readonly agyIsolation?: AgyIsolationTarget
   idleTimer?: ReturnType<typeof setTimeout>
+  crashCleanupTimer?: ReturnType<typeof setTimeout>
+  bootCleanupScheduled?: boolean
   retired: boolean
   retireMode?: EntryRetireMode
   closing?: Promise<void>
   drainPromise?: Promise<void>
   resolveDrain?: () => void
+}
+
+interface UnclaimedCrashSession {
+  readonly cwd: string
+  readonly crashedAtMs: number
 }
 
 type DrainWaitOutcome = 'settled' | 'timeout' | 'aborted' | 'disposed'
@@ -484,6 +505,7 @@ export class AcpRuntimePool {
   private readonly softDrainGraceMs: number
   private readonly hardDrainTimeoutMs: number
   private readonly drainWarnAfterMs: number
+  private readonly unclaimedCrashCancelGraceMs: number
   private logger: (message: string) => void
   private readonly usesDefaultClientFactory: boolean
   private readonly usesDefaultProbeCatalogFn: boolean
@@ -493,6 +515,8 @@ export class AcpRuntimePool {
   private launchPlanResolver: typeof resolveRuntimeLaunchPlan
   private readonly entries = new Map<string, PoolEntry>()
   private readonly retiring = new Map<string, Promise<void>>()
+  private readonly unclaimedCrashSessions = new Map<string, Map<string, UnclaimedCrashSession>>()
+  private readonly openingSessions = new Set<string>()
   private predecessorPool?: AcpRuntimePool
   private predecessorRetireMode: EntryRetireMode = 'hard'
   private readonly predecessorDrainsByKey = new Map<string, Promise<void>>()
@@ -509,6 +533,10 @@ export class AcpRuntimePool {
     this.softDrainGraceMs = Math.max(0, options.softDrainGraceMs ?? DEFAULT_SOFT_DRAIN_GRACE_MS)
     this.hardDrainTimeoutMs = options.hardDrainTimeoutMs ?? DEFAULT_HARD_DRAIN_TIMEOUT_MS
     this.drainWarnAfterMs = Math.max(0, options.drainWarnAfterMs ?? DEFAULT_DRAIN_WARN_AFTER_MS)
+    this.unclaimedCrashCancelGraceMs = Math.max(
+      0,
+      options.unclaimedCrashCancelGraceMs ?? DEFAULT_UNCLAIMED_CRASH_CANCEL_GRACE_MS,
+    )
     this.logger = options.logger ?? (() => {})
     this.usesDefaultClientFactory = !options.clientFactory
     this.usesDefaultProbeCatalogFn = !options.probeCatalogFn
@@ -756,6 +784,27 @@ export class AcpRuntimePool {
   }
 
   /**
+   * Marks a crashed external session as intentionally abandoned (e.g. recovery cap
+   * reached or turn aborted) so the replacement process cancels any server-side
+   * background auto-resume instead of letting it run unmanaged.
+   */
+  markCrashSessionAbandoned(
+    profile: ExternalRuntimeProfile | undefined,
+    sessionId: string,
+    cwd?: string,
+  ): void {
+    const cleanId = sessionId.trim()
+    if (!cleanId || this.disposed) return
+    const key = poolKeyFor(this.spec.id, profile?.id)
+    this.recordUnclaimedCrashSession(key, cleanId, cwd?.trim() || homedir())
+    const liveEntry = this.entries.get(key)
+    if (liveEntry && !liveEntry.closing && liveEntry.client.isConnected) {
+      if (liveEntry.crashCleanupTimer) return
+      void this.flushUnclaimedCrashSessionsOnEntry(liveEntry, this.logger)
+    }
+  }
+
+  /**
    * Retire the pool entry for a modified or deleted profile. Active turns finish
    * gracefully; once idle, the old process closes before any replacement spawns.
    */
@@ -823,6 +872,8 @@ export class AcpRuntimePool {
     this.predecessorPool = undefined
     this.predecessorDrainsByKey.clear()
     this.legacyPredecessorDrain = undefined
+    this.unclaimedCrashSessions.clear()
+    this.openingSessions.clear()
     const current = [...this.entries.values()]
     this.entries.clear()
     await Promise.all([
@@ -830,6 +881,7 @@ export class AcpRuntimePool {
         entry.retired = true
         entry.retireMode = 'hard'
         this.clearIdleTimer(entry)
+        this.clearCrashCleanupTimer(entry)
         return this.closeEntry(entry)
       }),
       ...(predecessor && !predecessor.isDisposed
@@ -1149,9 +1201,15 @@ export class AcpRuntimePool {
     profile: ExternalRuntimeProfile | undefined,
     logger: (message: string) => void,
   ): PoolEntry {
+    let entryRef: PoolEntry | undefined
     const { runtimeOptions, agyIsolation } = this.buildRuntimeOptions(profile, {
       isProbe: false,
       logger,
+      onUnexpectedExit: (event) => {
+        if (entryRef) {
+          this.handleEntryUnexpectedExit(entryRef, event, logger)
+        }
+      },
     })
     const client = this.clientFactory(runtimeOptions)
     const entry: PoolEntry = {
@@ -1162,6 +1220,7 @@ export class AcpRuntimePool {
       ...(agyIsolation ? { agyIsolation } : {}),
       retired: false,
     }
+    entryRef = entry
     this.entries.set(key, entry)
     return entry
   }
@@ -1174,6 +1233,11 @@ export class AcpRuntimePool {
     signal?: AbortSignal,
   ): Promise<OpenedPooledSession> {
     this.clearIdleTimer(entry)
+    this.claimCrashSession(entry.key, startOptions.sessionId)
+    const openingKey = startOptions.sessionId ? `${entry.key}\0${startOptions.sessionId}` : undefined
+    if (openingKey) {
+      this.openingSessions.add(openingKey)
+    }
 
     if (entry.agyIsolation && startOptions.sessionId) {
       migrateLegacyAgySession(
@@ -1190,6 +1254,7 @@ export class AcpRuntimePool {
 
     try {
       const handle = await entry.client.openSession(startOptions)
+      this.claimCrashSession(entry.key, handle.sessionId)
       if (this.disposed) {
         await handle.close().catch(() => {})
         this.onSessionReleased(entry)
@@ -1200,6 +1265,7 @@ export class AcpRuntimePool {
         this.onSessionReleased(entry)
         throw createAbortError(signal, `ACP session open for "${entry.key}" was aborted`)
       }
+      this.scheduleUnclaimedCrashCleanup(entry, logger)
       let released = false
       return {
         handle,
@@ -1229,6 +1295,10 @@ export class AcpRuntimePool {
         this.onSessionReleased(entry)
       }
       throw err
+    } finally {
+      if (openingKey) {
+        this.openingSessions.delete(openingKey)
+      }
     }
   }
 
@@ -1238,6 +1308,7 @@ export class AcpRuntimePool {
       readonly ephemeralTag?: string
       readonly isProbe: boolean
       readonly logger?: (message: string) => void
+      readonly onUnexpectedExit?: (event: AcpUnexpectedExitEvent) => void
     },
   ): {
     readonly runtimeOptions: AcpRuntimeOptions
@@ -1276,6 +1347,20 @@ export class AcpRuntimePool {
       }
     }
 
+    const explicitAppDataDir = agyIsolation
+      ? join(agyIsolation.geminiDir, agyIsolation.appDataDirName)
+      : cleanupDir
+    const readExitDiagnostics =
+      this.spec.id === 'agy'
+        ? (ctx: { readonly pid?: number }) =>
+            readAgyExitLogDiagnostics({
+              ...(ctx.pid !== undefined ? { pid: ctx.pid } : {}),
+              ...(explicitAppDataDir ? { appDataDir: explicitAppDataDir } : {}),
+              args,
+              env,
+            })
+        : undefined
+
     const runtimeOptions: AcpRuntimeOptions = {
       cwd: homedir(),
       command: plan.command,
@@ -1284,11 +1369,137 @@ export class AcpRuntimePool {
       ...(plan.authMethodId ? { authMethodId: plan.authMethodId } : {}),
       ...(plan.sessionMeta ? { sessionMeta: plan.sessionMeta } : {}),
       logger: opts.logger ?? this.logger,
+      ...(readExitDiagnostics ? { readExitDiagnostics } : {}),
+      ...(opts.onUnexpectedExit ? { onUnexpectedExit: opts.onUnexpectedExit } : {}),
     }
     return {
       runtimeOptions,
       ...(cleanupDir ? { cleanupDir } : {}),
       ...(agyIsolation ? { agyIsolation } : {}),
+    }
+  }
+
+  private pruneExpiredCrashSessions(
+    key: string,
+    nowMs = Date.now(),
+  ): Map<string, UnclaimedCrashSession> | undefined {
+    const bucket = this.unclaimedCrashSessions.get(key)
+    if (!bucket) return undefined
+    for (const [sid, info] of bucket.entries()) {
+      if (nowMs - info.crashedAtMs > UNCLAIMED_CRASH_SESSION_TTL_MS) {
+        bucket.delete(sid)
+      }
+    }
+    if (bucket.size === 0) {
+      this.unclaimedCrashSessions.delete(key)
+      return undefined
+    }
+    return bucket
+  }
+
+  private recordUnclaimedCrashSession(key: string, sessionId: string, cwd: string): void {
+    const nowMs = Date.now()
+    let bucket = this.pruneExpiredCrashSessions(key, nowMs)
+    if (!bucket) {
+      bucket = new Map<string, UnclaimedCrashSession>()
+      this.unclaimedCrashSessions.set(key, bucket)
+    }
+    bucket.delete(sessionId)
+    bucket.set(sessionId, { cwd, crashedAtMs: nowMs })
+    while (bucket.size > MAX_UNCLAIMED_CRASH_SESSIONS_PER_KEY) {
+      const oldest = bucket.keys().next().value
+      if (oldest === undefined) break
+      bucket.delete(oldest)
+    }
+  }
+
+  private claimCrashSession(key: string, sessionId: string | undefined): void {
+    const cleanId = sessionId?.trim()
+    if (!cleanId) return
+    const bucket = this.unclaimedCrashSessions.get(key)
+    if (!bucket) return
+    bucket.delete(cleanId)
+    if (bucket.size === 0) {
+      this.unclaimedCrashSessions.delete(key)
+    }
+  }
+
+  private handleEntryUnexpectedExit(
+    entry: PoolEntry,
+    event: AcpUnexpectedExitEvent,
+    logger: (message: string) => void,
+  ): void {
+    if (this.disposed) return
+    const inFlightIds = event.inFlightSessions.map((s) => s.sessionId)
+    logger(
+      `[workmate-runtimes] ACP pool "${entry.key}" child exited unexpectedly (inFlight=${inFlightIds.length}): ${event.error.message}`,
+    )
+    for (const ref of event.inFlightSessions) {
+      this.recordUnclaimedCrashSession(entry.key, ref.sessionId, ref.cwd)
+    }
+    if (!entry.closing) {
+      entry.retired = true
+      entry.retireMode = 'hard'
+      void this.closeEntry(entry)
+    }
+  }
+
+  private scheduleUnclaimedCrashCleanup(entry: PoolEntry, logger: (message: string) => void): void {
+    if (entry.bootCleanupScheduled || this.disposed || entry.closing) return
+    const bucket = this.pruneExpiredCrashSessions(entry.key)
+    if (!bucket || bucket.size === 0) return
+    entry.bootCleanupScheduled = true
+    const runFlush = () => {
+      entry.crashCleanupTimer = undefined
+      void this.flushUnclaimedCrashSessionsOnEntry(entry, logger)
+    }
+    if (this.unclaimedCrashCancelGraceMs <= 0) {
+      runFlush()
+      return
+    }
+    entry.crashCleanupTimer = setTimeout(runFlush, this.unclaimedCrashCancelGraceMs)
+    entry.crashCleanupTimer.unref?.()
+  }
+
+  private async flushUnclaimedCrashSessionsOnEntry(
+    entry: PoolEntry,
+    logger: (message: string) => void,
+  ): Promise<void> {
+    if (this.disposed || entry.closing || !entry.client.isConnected) return
+    if (typeof entry.client.cancelBackgroundSession !== 'function') return
+    const bucket = this.pruneExpiredCrashSessions(entry.key)
+    if (!bucket || bucket.size === 0) return
+    const toCancel = [...bucket.entries()]
+    bucket.clear()
+    this.unclaimedCrashSessions.delete(entry.key)
+    for (const [sessionId, info] of toCancel) {
+      if (this.openingSessions.has(`${entry.key}\0${sessionId}`)) {
+        continue
+      }
+      if (this.disposed || entry.closing || !entry.client.isConnected) {
+        this.recordUnclaimedCrashSession(entry.key, sessionId, info.cwd)
+        continue
+      }
+      try {
+        await entry.client.cancelBackgroundSession(sessionId, info.cwd)
+        logger(
+          `[workmate-runtimes] ACP pool "${entry.key}" cancelled unclaimed crashed session ${sessionId} on replacement process boot`,
+        )
+      } catch (err) {
+        // Non-fatal: background session may already be gone or idle on the replacement server.
+        logger(
+          `[workmate-runtimes] ACP pool "${entry.key}" failed to cancel unclaimed crashed session ${sessionId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        )
+      }
+    }
+  }
+
+  private clearCrashCleanupTimer(entry: PoolEntry): void {
+    if (entry.crashCleanupTimer) {
+      clearTimeout(entry.crashCleanupTimer)
+      entry.crashCleanupTimer = undefined
     }
   }
 
@@ -1327,6 +1538,7 @@ export class AcpRuntimePool {
   private closeEntry(entry: PoolEntry): Promise<void> {
     if (entry.closing) return entry.closing
     this.clearIdleTimer(entry)
+    this.clearCrashCleanupTimer(entry)
     if (this.entries.get(entry.key) === entry) {
       this.entries.delete(entry.key)
     }

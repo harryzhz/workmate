@@ -38,6 +38,7 @@ import {
   resolveAgyGeminiDir,
   resolveDefaultInstanceScopeKey,
 } from './acp-pool.js'
+import { readAgyExitLogDiagnostics } from './agy-crash-diagnostics.js'
 import { AgyLiveUsageReconciler, readAgyUsageLedger } from './agy-usage-ledger.js'
 import { mergeTokenUsage, normalizeDisjointTokenUsage } from './usage-math.js'
 import {
@@ -274,9 +275,20 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
     profile?: ExternalRuntimeProfile,
   ) {
     this.kind = spec.id
+    const launch = launchOptions(spec, profile, { DSH_SESSION_ID: agent.id })
+    const readExitDiagnostics =
+      spec.id === 'agy'
+        ? (diagCtx: { readonly pid?: number }) =>
+            readAgyExitLogDiagnostics({
+              ...(diagCtx.pid !== undefined ? { pid: diagCtx.pid } : {}),
+              args: launch.args,
+              ...(launch.env ? { env: launch.env } : {}),
+            })
+        : undefined
     this.client = new AcpRuntimeClient({
       cwd: expandRuntimeCwd(agent.session.header.cwd),
-      ...launchOptions(spec, profile, { DSH_SESSION_ID: agent.id }),
+      ...launch,
+      ...(readExitDiagnostics ? { readExitDiagnostics } : {}),
       logger: (msg) => ctx.logger.warn(msg),
     })
   }
@@ -351,6 +363,18 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
 
   get releaseOnIdle(): boolean {
     return this.borrowedFromRetiring
+  }
+
+  get supportsCrashRecovery(): boolean {
+    return true
+  }
+
+  markCrashRecoveryAbandoned(externalId: string, cwd?: string): void {
+    this.pool.markCrashSessionAbandoned(
+      this.profile,
+      externalId,
+      cwd ?? expandRuntimeCwd(this.agent.session.header.cwd),
+    )
   }
 
   async ensureConnected(

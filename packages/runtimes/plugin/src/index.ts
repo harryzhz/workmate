@@ -367,6 +367,15 @@ export {
   subtractDisjointTokenUsage,
 } from './runtime/usage-math.js'
 export {
+  composeRuntimeCrashRecoveryPrompt,
+  extractAgyFatalLogSummary,
+  findAgyPidLogFile,
+  readAgyExitLogDiagnostics,
+  resolveAgyLogLocation,
+  type AgyLogLocation,
+  type ReadAgyExitLogDiagnosticsOptions,
+} from './runtime/agy-crash-diagnostics.js'
+export {
   ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
   buildAgyIsolatedAppDataDirName,

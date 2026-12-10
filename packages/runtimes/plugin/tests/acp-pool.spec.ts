@@ -17,6 +17,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import {
   AcpAuthError,
+  StdioProcessExitError,
   type AcpCatalogSnapshot,
   type AcpPromptBlock,
   type AcpRuntimeOptions,
@@ -1068,5 +1069,105 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
 
     await defaultOnV3.release()
     await poolV3.disposeAll()
+  })
+
+  it('evicts crashed pool entries, keeps reclaimed recovery sessions alive, cancels unclaimed crashed sessions on replacement boot, and wires agy PID log diagnostics', async () => {
+    const fakeHome = makeTempDir('agy-pool-crash-')
+    const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
+    const createdOpts: AcpRuntimeOptions[] = []
+    const cancelledByReplacement: Array<{ sessionId: string; cwd?: string }> = []
+    const clients: Array<FakePoolClient & { cancelBackgroundSession: (sid: string, cwd?: string) => Promise<void> }> = []
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-crash-test/external-agents',
+      unclaimedCrashCancelGraceMs: 25,
+      clientFactory: (opts) => {
+        createdOpts.push(opts)
+        const client = Object.assign(new FakePoolClient(opts), {
+          cancelBackgroundSession: async (sessionId: string, cwd?: string) => {
+            cancelledByReplacement.push({ sessionId, ...(cwd ? { cwd } : {}) })
+          },
+        })
+        clients.push(client)
+        return client
+      },
+      launchPlanResolver: () => ({
+        command: 'agy',
+        args: ['acp', '--stdio'],
+        env: { HOME: fakeHome, PATH: '/usr/bin' },
+      }),
+    })
+
+    const s1 = await pool.openSession(undefined, { cwd: '/workspace/s1' })
+    const s2 = await pool.openSession(undefined, { cwd: '/workspace/s2' })
+    expect(clients).toHaveLength(1)
+
+    // Verify agy PID log tail reader is wired into AcpRuntimeOptions.
+    const appDataDirName = createdOpts[0]!.args[createdOpts[0]!.args.indexOf('--app-data-dir') + 1]!
+    const logDir = join(fakeHome, '.gemini', appDataDirName, 'log')
+    mkdirSync(logDir, { recursive: true })
+    writeFileSync(
+      join(logDir, 'acp-server-20261209_182700-7777.log'),
+      'E1209 18:27:16.726022 1 serve.go:53] ACP server run error: read /dev/stdin: bad file descriptor\nError: read /dev/stdin: bad file descriptor\n',
+    )
+    const extracted = createdOpts[0]!.readExitDiagnostics?.({
+      pid: 7777,
+      code: 1,
+      signal: null,
+      reason: 'exit',
+    })
+    expect(extracted).toContain('[acp-server-20261209_182700-7777.log]')
+    expect(extracted).toContain('bad file descriptor')
+
+    // Simulate child crash while both s1 and s2 are in flight.
+    clients[0]!.isConnected = false
+    const crashErr = new StdioProcessExitError('acp(agy) exited unexpectedly (code=1, signal=null)', {
+      label: 'acp(agy)',
+      pid: 7777,
+      code: 1,
+      signal: null,
+      reason: 'exit',
+    })
+    createdOpts[0]!.onUnexpectedExit?.({
+      error: crashErr,
+      activeSessionIds: [s1.handle.sessionId, s2.handle.sessionId],
+      inFlightSessions: [
+        { sessionId: s1.handle.sessionId, cwd: '/workspace/s1' },
+        { sessionId: s2.handle.sessionId, cwd: '/workspace/s2' },
+      ],
+    })
+    await Promise.all([s1.release(), s2.release()])
+    expect(clients[0]!.closed).toBe(true)
+
+    // s1 immediately reconnects (Scheme A controlled recovery), while s2 is abandoned.
+    const s1Recovered = await pool.openSession(undefined, {
+      sessionId: s1.handle.sessionId,
+      cwd: '/workspace/s1',
+    })
+    expect(clients).toHaveLength(2)
+
+    // After grace window, replacement process cancels ONLY unclaimed s2 — never reclaimed s1.
+    const deadline = Date.now() + 1_000
+    while (cancelledByReplacement.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(cancelledByReplacement).toEqual([
+      { sessionId: s2.handle.sessionId, cwd: '/workspace/s2' },
+    ])
+
+    // Explicitly marking another session abandoned on an already-live replacement cancels it immediately.
+    pool.markCrashSessionAbandoned(undefined, 'ext_abandoned_late', '/workspace/late')
+    const deadline2 = Date.now() + 1_000
+    while (cancelledByReplacement.length < 2 && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(cancelledByReplacement[1]).toEqual({
+      sessionId: 'ext_abandoned_late',
+      cwd: '/workspace/late',
+    })
+
+    await s1Recovered.release()
+    await pool.disposeAll()
   })
 })
