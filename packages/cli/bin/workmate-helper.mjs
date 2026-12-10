@@ -441,8 +441,55 @@ function requestHttpWithTimeout(urlStr, { method, headers, bodyText, timeoutMs }
   })
 }
 
+export function extractApiErrorDetail(data) {
+  if (!data || typeof data !== 'object') return ''
+  if (typeof data.error === 'string' && data.error.trim()) return data.error.trim()
+  if (
+    data.error &&
+    typeof data.error === 'object' &&
+    typeof data.error.message === 'string' &&
+    data.error.message.trim()
+  ) {
+    return data.error.message.trim()
+  }
+  if (typeof data.message === 'string' && data.message.trim()) return data.message.trim()
+  if (typeof data.reason === 'string' && data.reason.trim()) return data.reason.trim()
+  if (Array.isArray(data.items) && data.items.length > 0) {
+    const failed = data.items
+      .filter(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          (item.ok === false || item.authorized === false || item.kind === 'failed'),
+      )
+      .map((item) => {
+        const label =
+          typeof item.toolName === 'string' && item.toolName.trim() ? item.toolName.trim() : ''
+        const msg =
+          (typeof item.error === 'string' && item.error.trim()) ||
+          (typeof item.message === 'string' && item.message.trim()) ||
+          (typeof item.status === 'string' && item.status.trim()) ||
+          (typeof item.kind === 'string' && item.kind.trim()) ||
+          ''
+        if (label && msg) return `${label}: ${msg}`
+        return msg || label
+      })
+      .filter(Boolean)
+    if (failed.length > 0) return failed.join('；')
+  }
+  return ''
+}
+
+function isStructuredFailurePayload(resOk, status, isJson, data) {
+  if (!isJson || !data || typeof data !== 'object') return false
+  if (data.ok !== false || data.error) return false
+  if (!resOk && status !== 400) return false
+  return typeof data.message === 'string' || Array.isArray(data.items)
+}
+
 export async function apiRequest(endpoint, method, path, body, extraHeaders, options = {}) {
   const allowRetry = options.retryOnReload !== false
+  const allowStructuredFailure = options.allowStructuredFailure === true
   const retryBudgetMs = allowRetry ? parseCliRetryBudgetMs() : 0
   const deadline = Date.now() + retryBudgetMs
   const requestTimeoutMs =
@@ -510,13 +557,17 @@ export async function apiRequest(endpoint, method, path, body, extraHeaders, opt
         await sleepMs(delayMs)
         continue
       }
+      if (allowStructuredFailure && isStructuredFailurePayload(res.ok, res.status, isJson, data)) {
+        return data
+      }
+      const detail = extractApiErrorDetail(data)
       if (res.status === 401) {
-        const detail = data.error ? ` (${data.error})` : ''
+        const suffix = detail ? ` (${detail})` : ''
         throw new Error(
-          `本机桥接接口认证失败（HTTP 401${detail}，并非飞书用户未授权）：请检查 cli-endpoint.json 是否指向当前运行的 WorkMate 实例、是否存在多实例冲突，或升级 @harryzhz/workmate 至最新版本。`,
+          `本机桥接接口认证失败（HTTP 401${suffix}，并非飞书用户未授权）：请检查 cli-endpoint.json 是否指向当前运行的 WorkMate 实例、是否存在多实例冲突，或升级 @harryzhz/workmate 至最新版本。`,
         )
       }
-      throw new Error(data.error || `HTTP ${res.status}`)
+      throw new Error(detail || `HTTP ${res.status}`)
     }
     return data
   }
