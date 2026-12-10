@@ -377,6 +377,8 @@ export {
   syncAgyOAuthToken,
   type AcpPoolClientLike,
   type AcpRuntimePoolOptions,
+  type EntryRetireMode,
+  type OpenedPooledSession,
 } from './runtime/acp-pool.js'
 export {
   ExternalRuntimeRegistry,

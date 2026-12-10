@@ -411,6 +411,7 @@ export class ExternalAgent implements Agent {
         activeProfile,
         selection.model,
         selection.reasoningEffort,
+        abort.signal,
       )
       const modelChangedSinceStart =
         !freshlyConnected && this.appliedSelectionKey !== selectionKey
@@ -498,6 +499,9 @@ export class ExternalAgent implements Agent {
       }
       turnEnded = true
       await this.flushSessionBestEffort()
+      if (this.driver?.releaseOnIdle) {
+        await this.evictDriver()
+      }
     } catch (err) {
       if (!turnEnded) {
         const message = err instanceof Error ? err.message : String(err)
@@ -536,6 +540,7 @@ export class ExternalAgent implements Agent {
     activeProfile: ExternalRuntimeProfile | undefined,
     model: string,
     reasoningEffort?: string,
+    signal?: AbortSignal,
   ): Promise<{ readonly driver: ExternalRuntimeDriver; readonly freshlyConnected: boolean }> {
     const runtimeKey = activeProfile ? `${activeRuntime.id}#${activeProfile.id}` : activeRuntime.id
     let freshlyConnected = false
@@ -558,7 +563,12 @@ export class ExternalAgent implements Agent {
       (bindingDriverKey !== activeRuntime.id
         ? readPersistedExternalId(this.session, bindingDriverKey)
         : undefined)
-    const externalId = await this.driver.ensureConnected(persistedId, model, reasoningEffort)
+    const externalId = await this.driver.ensureConnected(
+      persistedId,
+      model,
+      reasoningEffort,
+      signal,
+    )
     if (externalId) {
       this.onExternalBinding?.(externalId, this.id)
     }
