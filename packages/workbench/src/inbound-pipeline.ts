@@ -262,7 +262,7 @@ export class InboundPipeline {
     const traceId = createTraceId()
 
     if (msg.chatType === 'group' && msg.senderType === 'user') {
-      this.peerHops.recordHumanMessage(bot.id, msg.chatId, msg)
+      this.peerHops.recordHumanMessage(msg.chatId, msg)
     } else if (msg.chatType === 'group' && msg.senderType === 'bot') {
       this.host.peerCollab?.observeInboundBotMessage?.(msg)
     }
@@ -274,6 +274,7 @@ export class InboundPipeline {
     const collabSnapshot =
       msg.chatType === 'group' &&
       msg.senderType === 'bot' &&
+      !msg.localBusSynthetic &&
       groupConfig?.collab?.enabled &&
       isCollabPeerSender(groupConfig.collab, msg.senderOpenId) &&
       this.host.peerCollab
@@ -465,17 +466,26 @@ export class InboundPipeline {
         ...(decision.silentIfIdle ? { silentIfIdle: true } : {}),
         ...(decision.silentIfIdle
           ? {
-              onCancelResult: (res) => {
-                void this.host.peerCollab
-                  ?.cancelThreadCollabCascade?.({
-                    excludeBotId: bot.id,
-                    chatId: msg.chatId,
-                    ...(msg.threadId ? { threadId: msg.threadId } : {}),
-                    ...(msg.rootId ? { rootId: msg.rootId } : {}),
-                    ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
-                  })
-                  .catch(() => {})
-                if (res.cancelledTurns <= 0 && !res.cancelledAgent) return
+              onCancelResult: async (res) => {
+                const cascadeCancelled =
+                  (await this.host.peerCollab
+                    ?.cancelThreadCollabCascade?.({
+                      excludeBotId: bot.id,
+                      chatId: msg.chatId,
+                      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+                      ...(msg.rootId ? { rootId: msg.rootId } : {}),
+                      ...(msg.parentId ? { replyToMessageId: msg.parentId } : {}),
+                      ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+                      ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
+                    })
+                    .catch(() => 0)) ?? 0
+                const selfAsks = res.cancelledAsks ?? 0
+                const selfCancelled =
+                  res.cancelledTurns +
+                  selfAsks +
+                  (res.cancelledAgent && res.cancelledTurns === 0 && selfAsks === 0 ? 1 : 0)
+                const totalCancelled = selfCancelled + cascadeCancelled
+                if (totalCancelled <= 0) return { cascadeCancelled: 0 }
                 this.host.store.recordEvent({
                   botId: bot.id,
                   chatId: msg.chatId,
@@ -493,8 +503,9 @@ export class InboundPipeline {
                   threadAnchor: resolvePeerCollabThreadAnchor(msg),
                   traceId,
                   status: 'cancelled',
-                  summary: `裸 /cancel 停止 ${Math.max(1, res.cancelledTurns)} 个协作轮次`,
+                  summary: `裸 /cancel 停止 ${totalCancelled} 个协作轮次`,
                 })
+                return { cascadeCancelled }
               },
             }
           : {}),
@@ -632,7 +643,6 @@ export class InboundPipeline {
         return { kind: 'stop' }
       }
       this.peerHops.recordPeerHop(
-        bot.id,
         msg.chatId,
         resolvePeerCollabThreadAnchor(msg),
         Date.now(),

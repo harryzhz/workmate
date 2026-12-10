@@ -12,13 +12,17 @@ import {
   findLastHumanSenderInHistory,
   formatFeishuHandoffMessageText,
   formatPeerArtifactLine,
+  formatTopLevelPeerCollabAnchor,
   hasInjectedPromptMarkup,
   isBareCollabCancelMessage,
+  isPeerAskIdTarget,
   isPurePoliteClosingText,
+  isTopLevelPeerCollabAnchor,
   matchesSingleAgentStopTarget,
   parseBareCollabCancelCommand,
   resolveMentionedStopCommand,
   resolveMultiMentionCoordinator,
+  resolvePeerCollabThreadAnchor,
   type InboundLarkMessage,
 } from '../src/index.js'
 
@@ -135,6 +139,58 @@ describe('peer-collab protocol helpers', () => {
         selfBotOpenId: 'ou_alpha',
       }),
     ).toBe(0)
+  })
+
+  it('normalizes Feishu im.message.list cli_* app_ids with ou_* open_ids and avoids off-by-one on localBusSynthetic', () => {
+    const canonicalById = new Map<string, string>([
+      ['ou_alpha', 'bot:bot-a'],
+      ['cli_a', 'bot:bot-a'],
+      ['ou_beta', 'bot:bot-b'],
+      ['cli_b', 'bot:bot-b'],
+      ['ou_gamma', 'bot:bot-c'],
+      ['cli_c', 'bot:bot-c'],
+    ])
+    const historyWithAppIds = [
+      { messageId: 'om_h1', senderType: 'user' as const, senderOpenId: 'ou_human', msgType: 'text' },
+      { messageId: 'om_a1', senderType: 'bot' as const, senderOpenId: 'cli_a', msgType: 'interactive' },
+      { messageId: 'om_b1', senderType: 'bot' as const, senderOpenId: 'cli_b', msgType: 'interactive' },
+      { messageId: 'om_c1', senderType: 'bot' as const, senderOpenId: 'cli_c', msgType: 'text' },
+    ]
+
+    // Feishu cross-host handoff from Gamma (`ou_gamma` in WS event, `cli_c` in im.message.list):
+    // Alpha -> Beta -> Gamma => 3 runs => 2 prior hops.
+    expect(
+      countPriorPeerCollabHops(historyWithAppIds, {
+        currentMessageId: 'om_c1',
+        currentSenderOpenId: 'ou_gamma',
+        allowedPeerOpenIds: new Set(['ou_beta', 'ou_gamma']),
+        selfBotOpenId: 'ou_alpha',
+        participantCanonicalKeyById: canonicalById,
+      }),
+    ).toBe(2)
+
+    // localBusSynthetic message ID is absent from Feishu history, while sender's card (`cli_a`) IS present:
+    // must collapse `ou_alpha` with `cli_a` and return 0 (NOT 1 off-by-one!).
+    expect(
+      countPriorPeerCollabHops(historyWithAppIds.slice(0, 2), {
+        currentMessageId: 'local_handoff_abc',
+        currentSenderOpenId: 'ou_alpha',
+        allowedPeerOpenIds: new Set(['ou_alpha', 'ou_gamma']),
+        selfBotOpenId: 'ou_beta',
+        participantCanonicalKeyById: canonicalById,
+      }),
+    ).toBe(0)
+
+    // Second hop synthetic handoff from Beta (`ou_beta`, card `cli_b` already in history): returns 1 (NOT 2).
+    expect(
+      countPriorPeerCollabHops(historyWithAppIds.slice(0, 3), {
+        currentMessageId: 'local_handoff_def',
+        currentSenderOpenId: 'ou_beta',
+        allowedPeerOpenIds: new Set(['ou_alpha', 'ou_beta']),
+        selfBotOpenId: 'ou_gamma',
+        participantCanonicalKeyById: canonicalById,
+      }),
+    ).toBe(1)
   })
 
   it('finds the most recent human sender from thread history', () => {
@@ -359,6 +415,102 @@ describe('peer-collab protocol helpers', () => {
         selfBotOpenId: 'ou_beta',
       }),
     ).toEqual({ role: 'self' })
+
+    // 5. Double-leading `@Alpha @Beta /stop` stops both Alpha and Beta instead of falling through to LLM
+    const alphaBothStop = decideLarkRouting(
+      botAlpha,
+      makeMsg({ text: '@_user_1 @_user_2 /stop', mentions: multiStopMentions }),
+      { ...runtimeBase, groupConfig: collabGroup },
+    )
+    expect(alphaBothStop.action).toBe('command')
+    if (alphaBothStop.action === 'command') {
+      expect(alphaBothStop.command).toEqual({ name: 'stop', args: '' })
+    }
+    const betaBothStop = decideLarkRouting(
+      botBeta,
+      makeMsg({
+        botId: 'bot-b',
+        larkAppId: 'cli_b',
+        botOpenId: 'ou_beta',
+        text: '@_user_1 @_user_2 /stop',
+        mentions: multiStopMentions,
+      }),
+      { ...runtimeBase, groupConfig: { ...collabGroup, botId: 'bot-b', key: 'bot-b:oc_team' } },
+    )
+    expect(betaBothStop.action).toBe('command')
+    if (betaBothStop.action === 'command') {
+      expect(betaBothStop.command).toEqual({ name: 'stop', args: '' })
+    }
+
+    // 6. Double-leading targeted `@Alpha @Beta /stop @Gamma`: Alpha delegates to Gamma, Beta & Gamma ignore duplicates
+    const tripleMentions = [
+      { key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' },
+      { key: '@_user_2', openId: 'ou_beta', name: 'Beta' },
+      { key: '@_user_3', openId: 'ou_gamma', name: 'Gamma' },
+    ]
+    const alphaTriple = decideLarkRouting(
+      botAlpha,
+      makeMsg({ text: '@_user_1 @_user_2 /stop @_user_3', mentions: tripleMentions }),
+      { ...runtimeBase, groupConfig: collabGroup },
+    )
+    expect(alphaTriple.action).toBe('command')
+    if (alphaTriple.action === 'command') {
+      expect(alphaTriple.command).toEqual({ name: 'stop', args: 'ou_gamma' })
+    }
+    const betaTripleGroup = {
+      ...collabGroup,
+      botId: 'bot-b',
+      key: 'bot-b:oc_team',
+      collab: {
+        ...collabGroup.collab!,
+        peers: [
+          { openId: 'ou_alpha', name: 'Alpha', roleSummary: '主控', allowHandoff: true, allowAsk: true },
+          { openId: 'ou_gamma', name: 'Gamma', roleSummary: '测试', allowHandoff: true, allowAsk: true },
+        ],
+      },
+    }
+    const betaTriple = decideLarkRouting(
+      botBeta,
+      makeMsg({
+        botId: 'bot-b',
+        larkAppId: 'cli_b',
+        botOpenId: 'ou_beta',
+        text: '@_user_1 @_user_2 /stop @_user_3',
+        mentions: tripleMentions,
+      }),
+      { ...runtimeBase, groupConfig: betaTripleGroup },
+    )
+    expect(betaTriple).toEqual({ action: 'ignore', reason: 'peer_targeted_stop_delegated' })
+
+    // 7. Bare `/stop ask_xxx` routes as targeted stop with silentIfIdle instead of bare_stop_other_target
+    expect(isPeerAskIdTarget('ask_abc12345')).toBe(true)
+    expect(isPeerAskIdTarget('Beta')).toBe(false)
+    const bareAskStop = decideLarkRouting(
+      botAlpha,
+      makeMsg({ text: '/stop ask_abc12345', mentions: [] }),
+      { ...runtimeBase, groupConfig: collabGroup },
+    )
+    expect(bareAskStop.action).toBe('command')
+    if (bareAskStop.action === 'command') {
+      expect(bareAskStop.command).toEqual({ name: 'stop', args: 'ask_abc12345' })
+      expect(bareAskStop.silentIfIdle).toBe(true)
+    }
+
+    // 8. Top-level non-thread bot mention falls back to chat:<chatId>:top anchor
+    const topAnchor = resolvePeerCollabThreadAnchor({
+      messageId: 'om_top_1',
+      chatId: 'oc_team',
+    })
+    expect(topAnchor).toBe(formatTopLevelPeerCollabAnchor('oc_team'))
+    expect(isTopLevelPeerCollabAnchor(topAnchor)).toBe(true)
+    expect(
+      resolvePeerCollabThreadAnchor({
+        messageId: 'om_msg_2',
+        rootId: 'om_root_1',
+        threadId: 'omt_1',
+        chatId: 'oc_team',
+      }),
+    ).toBe('om_root_1')
   })
 
   it('composes first-turn <collab_peers> roster, follow-up anchor, and redacts context_file from Feishu handoff text', () => {

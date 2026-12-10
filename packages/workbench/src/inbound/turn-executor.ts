@@ -28,6 +28,7 @@ import { createUserCancelAbortError } from './turn-cancel.js'
 import {
   assembleBatchExecutionEnvelope,
   buildEffectiveBatchDecision,
+  extractOriginHumanFromExecutingContext,
 } from './turn-execution-envelope.js'
 import { createTurnExecutionHooks } from './turn-execution-hooks.js'
 import { attemptMidTurnSteer } from './turn-steer.js'
@@ -801,6 +802,7 @@ export class InboundTurnExecutor {
     const hasExistingBindingForTriage = Boolean(this.host.store.getBinding(decision.routeKey))
     const needsTriage =
       !recovery &&
+      !msg.localBusSynthetic &&
       Boolean(this.host.triage) &&
       shouldRunTriage(decision, routerConfig, { hasActiveWorker: hasExistingBindingForTriage })
     const skipQuotePrefetch = Boolean(
@@ -825,6 +827,7 @@ export class InboundTurnExecutor {
 
     if (
       !recovery &&
+      !msg.localBusSynthetic &&
       this.host.triage &&
       shouldRunTriage(decision, routerConfig, {
         hasActiveWorker: Boolean(this.host.store.getBinding(decision.routeKey)),
@@ -1327,63 +1330,71 @@ export class InboundTurnExecutor {
     let replyText: string
     let execMs = 0
     try {
-      const turnHooks = createTurnExecutionHooks({
-        host: this.host,
-        registry: this.registry,
-        delivery: this.delivery,
+      try {
+        const turnHooks = createTurnExecutionHooks({
+          host: this.host,
+          registry: this.registry,
+          delivery: this.delivery,
+          bot,
+          transport,
+          decision: effectiveDecision,
+          sessionId: activeAcquired.sessionId,
+          session: activeAcquired.agent.session,
+          batchItems,
+          latestItem,
+          executingTurnCtx,
+          cancelSignal: linkedCancel.signal,
+          ...(cotController ? { cotController } : {}),
+          isSilenced,
+          isBatchCancelled,
+          onRoutePromoted,
+          onUserMessageSubmitted: (userMessageId) => {
+            for (const item of batchItems) {
+              item.activeTurn.sessionId = activeAcquired.sessionId
+              item.activeTurn.userMessageId = userMessageId
+              this.registry.persistActiveTurn(item.activeTurn)
+            }
+          },
+        })
+        replyText = await runTurnAndCollectReply(
+          this.host.ctx,
+          activeAcquired.agent,
+          content,
+          turnHooks,
+        )
+        execMs = Math.max(0, Date.now() - execStartedMs)
+      } finally {
+        linkedCancel.dispose()
+        clearBatchCancelDispose()
+      }
+
+      await this.delivery.closeBatchCot(
+        batchItems,
+        envelope.resolveCotCloseStatus(isBatchCancelled(), replyText),
+        isBatchCancelled() ? { notice: '执行已取消' } : {},
+      )
+
+      const liveExecCtx =
+        this.registry.getExecutingTurnContext(activeAcquired.sessionId) ?? executingTurnCtx
+      const handoffOriginHuman = extractOriginHumanFromExecutingContext(liveExecCtx)
+
+      return await this.delivery.settleBatchReply({
         bot,
         transport,
-        decision: effectiveDecision,
-        sessionId: activeAcquired.sessionId,
-        session: activeAcquired.agent.session,
+        groupConfig,
+        ...(resolvedChatName ? { resolvedChatName } : {}),
+        acquired: activeAcquired,
         batchItems,
-        latestItem,
-        executingTurnCtx,
-        cancelSignal: linkedCancel.signal,
-        ...(cotController ? { cotController } : {}),
-        isSilenced,
-        isBatchCancelled,
-        onRoutePromoted,
-        onUserMessageSubmitted: (userMessageId) => {
-          for (const item of batchItems) {
-            item.activeTurn.sessionId = activeAcquired.sessionId
-            item.activeTurn.userMessageId = userMessageId
-            this.registry.persistActiveTurn(item.activeTurn)
-          }
-        },
+        effectiveDecision,
+        replyText,
+        startedMs,
+        queueWaitMs,
+        execMs,
+        ...(handoffOriginHuman ? { originHuman: handoffOriginHuman } : {}),
       })
-      replyText = await runTurnAndCollectReply(
-        this.host.ctx,
-        activeAcquired.agent,
-        content,
-        turnHooks,
-      )
-      execMs = Math.max(0, Date.now() - execStartedMs)
     } finally {
       unregisterExecCtx()
-      linkedCancel.dispose()
-      clearBatchCancelDispose()
     }
-
-    await this.delivery.closeBatchCot(
-      batchItems,
-      envelope.resolveCotCloseStatus(isBatchCancelled(), replyText),
-      isBatchCancelled() ? { notice: '执行已取消' } : {},
-    )
-
-    return this.delivery.settleBatchReply({
-      bot,
-      transport,
-      groupConfig,
-      ...(resolvedChatName ? { resolvedChatName } : {}),
-      acquired: activeAcquired,
-      batchItems,
-      effectiveDecision,
-      replyText,
-      startedMs,
-      queueWaitMs,
-      execMs,
-    })
   }
 
   private async cleanupBatchTurnResources(options: {

@@ -17,6 +17,7 @@ import {
   stripBotMentions,
 } from './message-parser.js'
 import {
+  isPeerAskIdTarget,
   matchesSingleAgentStopTarget,
   parseBareCollabCancelCommand,
   resolveMentionedStopCommand,
@@ -832,36 +833,59 @@ function routeDirectMentionSlashCommand(
   defaults: ResolvedRoutingDefaults,
   groupCtx: ResolvedGroupRoutingContext,
 ): RoutingDecision | undefined {
+  const cmdRouteKey =
+    groupCtx.groupSessionMode === 'chat' ? groupCtx.chatRouteKey : groupCtx.threadRouteKey
+  const collabPeerOpenIds = groupCtx.group?.collab?.enabled
+    ? new Set(groupCtx.group.collab.peers.map((p) => p.openId.trim()).filter(Boolean))
+    : undefined
+
   if (!cmd) {
     if (msg.mentions.length <= 1) return undefined
-    // Handle `@Lead /stop @Worker` on the `@Worker` side: stripping only self leaves
-    // `@Lead /stop`, so check the all-mentions-stripped command to avoid routing it to the LLM.
-    const allStrippedCmd = parseSlashCommand(stripBotMentions(msg.text, msg.mentions))
-    if (!allStrippedCmd || (allStrippedCmd.name !== 'stop' && allStrippedCmd.name !== 'cancel')) {
+    // Handle multi-mention stop/cancel forms such as `@Alpha @Beta /stop`,
+    // `@Alpha @Beta /stop @Gamma`, and `@Lead /stop @Worker` on non-first mentions:
+    // stripping only self leaves another leading mention before `/stop`, so inspect
+    // the raw command when everything preceding `/stop` or `/cancel` is pure @mentions.
+    const slashMatch = /\/(cancel|stop)\b(.*)$/i.exec(msg.text)
+    if (!slashMatch) return undefined
+    const prefix = msg.text.slice(0, slashMatch.index)
+    if (stripBotMentions(prefix, msg.mentions).trim().length > 0) {
       return undefined
     }
+    const cmdName = slashMatch[1]!.toLowerCase() as 'cancel' | 'stop'
+    const rawTrailingArgs = slashMatch[2]?.trim() ?? ''
     const stopRes = resolveMentionedStopCommand({
       msg,
-      commandArgs: allStrippedCmd.args,
+      commandArgs: rawTrailingArgs,
       ...(msg.botOpenId ? { selfBotOpenId: msg.botOpenId } : {}),
+      ...(collabPeerOpenIds ? { collabPeerOpenIds } : {}),
     })
-    return stopRes.role === 'ignore_target_duplicate'
-      ? { action: 'ignore', reason: 'peer_targeted_stop_delegated' }
-      : undefined
+    if (stopRes.role === 'ignore_target_duplicate') {
+      return { action: 'ignore', reason: 'peer_targeted_stop_delegated' }
+    }
+    return {
+      action: 'command',
+      command:
+        stopRes.role === 'delegate'
+          ? { name: cmdName, args: stopRes.target }
+          : { name: cmdName, args: '' },
+      routeKey: cmdRouteKey,
+      workingDir: defaults.workingDir,
+      workspaceName: defaults.workspaceName,
+      replyMode: groupCtx.effectiveGroupReplyMode,
+    }
   }
 
   if (cmd.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)) {
     return undefined
   }
 
-  const cmdRouteKey =
-    groupCtx.groupSessionMode === 'chat' ? groupCtx.chatRouteKey : groupCtx.threadRouteKey
   let effectiveCmd = cmd
   if (cmd.name === 'stop' || cmd.name === 'cancel') {
     const stopRes = resolveMentionedStopCommand({
       msg,
       commandArgs: cmd.args,
       ...(msg.botOpenId ? { selfBotOpenId: msg.botOpenId } : {}),
+      ...(collabPeerOpenIds ? { collabPeerOpenIds } : {}),
     })
     if (stopRes.role === 'ignore_target_duplicate') {
       return { action: 'ignore', reason: 'peer_targeted_stop_delegated' }
@@ -1219,6 +1243,17 @@ export function decideLarkRouting(
       }
     }
     if (bareCancel?.mode === 'target') {
+      if (isPeerAskIdTarget(bareCancel.target)) {
+        return {
+          action: 'command',
+          command: { name: 'stop', args: bareCancel.target },
+          routeKey: groupCtx.threadRouteKey,
+          workingDir: defaults.workingDir,
+          workspaceName: defaults.workspaceName,
+          replyMode: groupCtx.effectiveGroupReplyMode,
+          silentIfIdle: true,
+        }
+      }
       const matchedSelf = matchesSingleAgentStopTarget(bareCancel.target, {
         botId: bot.id,
         botName: bot.name,

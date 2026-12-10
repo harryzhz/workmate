@@ -24,7 +24,10 @@ import {
   UNEXPECTED_SILENT_SENTINEL_FALLBACK,
   type TurnReplyDelivery,
 } from './reply-delivery.js'
-import { assembleBatchExecutionEnvelope } from './turn-execution-envelope.js'
+import {
+  assembleBatchExecutionEnvelope,
+  extractOriginHumanFromExecutingContext,
+} from './turn-execution-envelope.js'
 import { createTurnExecutionHooks } from './turn-execution-hooks.js'
 import {
   canSilenceTurnBatch,
@@ -428,6 +431,8 @@ export async function runLiveTurnReattach(
       isBatchCancelled() ? { notice: '执行已取消' } : {},
     )
     const execMs = Math.max(0, Date.now() - execStartedMs)
+    const liveExecCtx = registry.getExecutingTurnContext(sessionId) ?? executingTurnCtx
+    const handoffOriginHuman = extractOriginHumanFromExecutingContext(liveExecCtx)
     const settlement = await delivery.settleBatchReply({
       bot,
       transport,
@@ -441,6 +446,7 @@ export async function runLiveTurnReattach(
       queueWaitMs: 0,
       execMs,
       reattachedFromHotReload: true,
+      ...(handoffOriginHuman ? { originHuman: handoffOriginHuman } : {}),
     })
     shouldDisposeEphemeral = settlement.dispose
     shouldArchiveEphemeral = settlement.archive

@@ -1,0 +1,599 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { LarkBotTransport } from '@workmate/channel-lark'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
+import { LarkBridgeManager, LarkBridgeStore } from '../src/index.js'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'wm-collab-guards-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
+}
+
+interface ControllableLiveTurn {
+  readonly sessionId: string
+  readonly turn: number
+  readonly complete: (finalText: string) => void
+}
+
+function createBridgeTestHost() {
+  const listeners = new Set<(session: Session, event: SessionEvent) => void>()
+  const liveAgents = new Map<
+    string,
+    {
+      agent: Agent & { status: string; followup: (msg: unknown) => void }
+      events: SessionEvent[]
+      disposeSpy: ReturnType<typeof vi.fn>
+    }
+  >()
+  const liveTurns: ControllableLiveTurn[] = []
+  let seqCounter = 0
+
+  const emitEvent = (session: Session, event: SessionEvent) => {
+    const entry = liveAgents.get(String(session.id))
+    if (entry) entry.events.push(event)
+    for (const fn of [...listeners]) fn(session, event)
+  }
+
+  const createAgentRecord = (sessionId: string, cwd: string, agentPreset: string): AgentHandle => {
+    const events: SessionEvent[] = []
+    let turnCounter = 0
+    const session = {
+      id: sessionId,
+      header: { cwd, agentPreset },
+      snapshotEvents: () => [...events],
+    } as unknown as Session
+
+    const disposeSpy = vi.fn(async () => {
+      liveAgents.delete(sessionId)
+    })
+
+    const record = {
+      agent: undefined as unknown as Agent & { status: string; followup: (msg: unknown) => void },
+      events,
+      disposeSpy,
+    }
+
+    record.agent = {
+      id: sessionId,
+      session,
+      status: 'idle',
+      inbox: { hasPending: false },
+      followup: (rawMsg: unknown) => {
+        const userMsg = rawMsg as { id?: string; content?: Array<{ type: string; text?: string }> }
+        record.agent.status = 'running'
+        const turn = ++turnCounter
+        emitEvent(session, {
+          type: 'turn/start',
+          seq: ++seqCounter,
+          time: Date.now(),
+          data: { turn },
+        } as unknown as SessionEvent)
+        emitEvent(session, {
+          type: 'user/message',
+          seq: ++seqCounter,
+          time: Date.now(),
+          data: { id: userMsg.id, turn, content: userMsg.content ?? [] },
+        } as unknown as SessionEvent)
+        liveTurns.push({
+          sessionId,
+          turn,
+          complete: (finalText: string) => {
+            emitEvent(session, {
+              type: 'assistant/message',
+              seq: ++seqCounter,
+              time: Date.now(),
+              data: {
+                turn,
+                message: {
+                  role: 'assistant',
+                  content: [{ type: 'text', text: finalText }],
+                },
+              },
+            } as unknown as SessionEvent)
+            record.agent.status = 'idle'
+            emitEvent(session, {
+              type: 'turn/end',
+              seq: ++seqCounter,
+              time: Date.now(),
+              data: { turn, reason: { kind: 'completed' } },
+            } as unknown as SessionEvent)
+          },
+        })
+      },
+      cancel: vi.fn(),
+      whenIdle: async () => {},
+    } as unknown as Agent & { status: string; followup: (msg: unknown) => void }
+
+    liveAgents.set(sessionId, record)
+    return { agent: record.agent, dispose: disposeSpy }
+  }
+
+  const agentsApi = {
+    get: (id: string) => liveAgents.get(String(id))?.agent,
+    list: () => [...liveAgents.values()].map((e) => e.agent),
+    create: async (opts: { sessionId: string; meta: { cwd: string; agentPreset: string } }) =>
+      createAgentRecord(String(opts.sessionId), opts.meta.cwd, opts.meta.agentPreset),
+    resume: async (opts: { resumeSessionId: string }) => {
+      const existing = liveAgents.get(String(opts.resumeSessionId))
+      if (existing) return { agent: existing.agent, dispose: existing.disposeSpy }
+      return createAgentRecord(String(opts.resumeSessionId), '/Users/demo/project', 'standard')
+    },
+  }
+
+  const ctx = {
+    root: { get: (key: string) => (key === 'agents' ? agentsApi : undefined) },
+    agents: agentsApi,
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    get: (key: string) => {
+      if (key === 'workspaceRegistry') {
+        return {
+          list: () => [],
+          archivedSessionIds: [] as string[],
+          create: async (cwd: string, title?: string) => ({
+            id: 'ws-collab',
+            title: title ?? 'demo',
+            cwd,
+            sessionIds: [] as string[],
+            setTitle: vi.fn(),
+            attachSession: vi.fn(),
+          }),
+          archiveSession: vi.fn().mockReturnValue(true),
+        }
+      }
+      return undefined
+    },
+    inject: vi.fn(),
+    effect: (fn: () => void | (() => void)) => {
+      fn()
+      return () => {}
+    },
+    on: (name: string, fn: (session: Session, event: SessionEvent) => void) => {
+      if (name === 'session/event') listeners.add(fn)
+      return () => {
+        listeners.delete(fn)
+      }
+    },
+  } as unknown as Context
+
+  return { ctx, liveTurns }
+}
+
+function makeMockTransport(botOpenId: string) {
+  const sentReplies: Array<{ readonly text?: string }> = []
+  const transport = {
+    state: { connected: true, botOpenId },
+    addReaction: vi.fn(async () => 'rx_1'),
+    removeReaction: vi.fn(async () => {}),
+    sendReply: vi.fn(async (input: { readonly text?: string }) => {
+      sentReplies.push({ ...(input.text ? { text: input.text } : {}) })
+      return {
+        messageId: `om_reply_${botOpenId}_${sentReplies.length}`,
+        rootId: 'om_root_0',
+        threadId: 'omt_thread_0',
+      }
+    }),
+    getCachedUserName: vi.fn(() => undefined),
+    getCachedUserProfile: vi.fn(() => undefined),
+    resolveUserName: vi.fn(async () => undefined),
+    resolveUserSummary: vi.fn(async () => undefined),
+    listMessages: vi.fn(async () => []),
+  } as unknown as LarkBotTransport
+  return { transport, sentReplies }
+}
+
+describe('PR-1B end-to-end protocol guards (multi-hop originHuman, synthetic hot-path, mixed-anchor cancel/stop)', () => {
+  it('preserves hop-0 originHuman.unionId through hop 3 approval, enforces 4-bot maxHops, and skips listMessages & Smart Triage on localBusSynthetic', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir('wm-cwd-')
+    const { ctx, liveTurns } = createBridgeTestHost()
+    const store = new LarkBridgeStore(dataDir)
+    const manager = new LarkBridgeManager(
+      ctx,
+      {
+        dataDir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+
+    try {
+      const botDefs = [
+        { id: 'bot-a', name: 'Alpha', appId: 'cli_a', openId: 'ou_a' },
+        { id: 'bot-b', name: 'Beta', appId: 'cli_b', openId: 'ou_b' },
+        { id: 'bot-c', name: 'Gamma', appId: 'cli_c', openId: 'ou_c' },
+        { id: 'bot-d', name: 'Delta', appId: 'cli_d', openId: 'ou_d' },
+      ]
+
+      const transports = new Map<string, ReturnType<typeof makeMockTransport>>()
+      for (const def of botDefs) {
+        store.upsertBot({
+          id: def.id,
+          name: def.name,
+          larkAppId: def.appId,
+          larkAppSecret: `sec_${def.id}`,
+          defaultWorkingDir: workDir,
+          groupAccessMode: 'all_joined',
+          // Enable Smart Triage router on every bot to verify localBusSynthetic short-circuits it!
+          router: { enabled: true },
+        })
+        store.upsertGroup({
+          botId: def.id,
+          chatId: 'oc_team',
+          chatName: '协作研发群',
+          enabled: true,
+          collab: {
+            enabled: true,
+            maxHops: 4,
+            peers: botDefs
+              .filter((other) => other.id !== def.id)
+              .map((other) => ({
+                openId: other.openId,
+                name: other.name,
+                larkAppId: other.appId,
+                localBotId: other.id,
+                allowHandoff: true,
+                allowAsk: true,
+              })),
+          },
+        })
+        const mockT = makeMockTransport(def.openId)
+        transports.set(def.id, mockT)
+        manager.connections.transports.set(def.id, {
+          config: store.getBot(def.id)!,
+          transport: mockT.transport,
+        })
+      }
+
+      // Seed cross-app sender profiles on Bot C & Bot D, while leaving Bot B WITHOUT
+      // a profile for Alex so hop 1 -> hop 2 MUST carry tenant-global `unionId`!
+      store.upsertSenderProfile({
+        botId: 'bot-c',
+        openId: 'ou_alex_in_c',
+        unionId: 'on_alex_u0',
+        name: 'Alex',
+        senderType: 'user',
+      })
+      store.upsertSenderProfile({
+        botId: 'bot-d',
+        openId: 'ou_alex_in_d',
+        unionId: 'on_alex_u0',
+        name: 'Alex',
+        senderType: 'user',
+      })
+
+      // Spy on triage.evaluate to verify localBusSynthetic bypasses Smart Triage
+      const triageEvaluateSpy = vi.spyOn(
+        (manager as unknown as { triage: { evaluate: (...args: unknown[]) => Promise<unknown> } }).triage,
+        'evaluate',
+      )
+
+      // Hop 0: Human Alex triggers Bot A
+      const hop0Promise = manager.inbound.handleInbound('bot-a', transports.get('bot-a')!.transport, {
+        botId: 'bot-a',
+        larkAppId: 'cli_a',
+        botOpenId: 'ou_a',
+        messageId: 'om_root_0',
+        chatId: 'oc_team',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_alex_in_a',
+        senderUnionId: 'on_alex_u0',
+        senderType: 'user',
+        text: '@_user_1 启动 4-Bot 协作流水线',
+        rawContent: '{}',
+        mentions: [{ key: '@_user_1', openId: 'ou_a', name: 'Alpha' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      await waitUntil(() => liveTurns.length === 1)
+      const turnA = liveTurns[0]!
+      await manager.peerCollab.stageOrDispatchHandoff({
+        sessionId: turnA.sessionId,
+        to: 'Beta',
+        summary: '交棒给 Beta（Hop 1）',
+        enforceCliScope: true,
+      })
+      turnA.complete('Alpha 完成架构拆解')
+      await hop0Promise
+
+      // Hop 1: Bot B receives localBusSynthetic handoff from Bot A
+      await waitUntil(() => liveTurns.length === 2)
+      const turnB = liveTurns[1]!
+      const execCtxB = manager.inbound.getExecutingTurnContext(turnB.sessionId)
+      expect(execCtxB?.originHumanUnionId).toBe('on_alex_u0')
+
+      await manager.peerCollab.stageOrDispatchHandoff({
+        sessionId: turnB.sessionId,
+        to: 'Gamma',
+        summary: '交棒给 Gamma（Hop 2）',
+        enforceCliScope: true,
+      })
+      turnB.complete('Beta 完成开发实现')
+
+      // Hop 2: Bot C receives localBusSynthetic handoff from Bot B -> MUST retain originHuman.unionId!
+      await waitUntil(() => liveTurns.length === 3)
+      const turnC = liveTurns[2]!
+      const execCtxC = manager.inbound.getExecutingTurnContext(turnC.sessionId)
+      expect(execCtxC?.originHumanUnionId).toBe('on_alex_u0')
+      expect(execCtxC?.originHumanOpenId).toBe('ou_alex_in_c')
+
+      // Hop 2 -> Hop 3: Bot C hands off to Bot D
+      await manager.peerCollab.stageOrDispatchHandoff({
+        sessionId: turnC.sessionId,
+        to: 'Delta',
+        summary: '交棒给 Delta（Hop 3）',
+        enforceCliScope: true,
+      })
+      turnC.complete('Gamma 完成对抗审查')
+
+      // Hop 3: Bot D triggers approval backtrace & member identity -> MUST retain hop-0 originHuman!
+      await waitUntil(() => liveTurns.length === 4)
+      const turnD = liveTurns[3]!
+      const execCtxD = manager.inbound.getExecutingTurnContext(turnD.sessionId)
+      expect(execCtxD?.originHumanUnionId).toBe('on_alex_u0')
+      expect(execCtxD?.originHumanOpenId).toBe('ou_alex_in_d')
+      const idHop3 = await manager.identity.inspectSessionIdentity({ sessionId: turnD.sessionId })
+      expect(idHop3).toMatchObject({
+        resolved: true,
+        source: 'peer_delegated',
+        unionId: 'on_alex_u0',
+      })
+      const approvalOriginHop3 = resolveFeishuApprovalOrigin(
+        {
+          store,
+          getExecutingTurnContext: (sid) => manager.inbound.getExecutingTurnContext(sid),
+        },
+        turnD.sessionId,
+      )
+      expect(approvalOriginHop3).not.toBeNull()
+      expect(approvalOriginHop3?.origin.chatId).toBe('oc_team')
+      expect(approvalOriginHop3?.requesterOpenId).toBe('ou_alex_in_d')
+      expect(approvalOriginHop3?.requesterName).toBe('Alex')
+
+      // Hop 3 -> Hop 4 (final round, maxHops = 4): Bot D hands off back to Bot A
+      await manager.peerCollab.stageOrDispatchHandoff({
+        sessionId: turnD.sessionId,
+        to: 'Alpha',
+        summary: '交棒回 Alpha 收口（Hop 4）',
+        enforceCliScope: true,
+      })
+      turnD.complete('Delta 完成最终验证')
+
+      // Hop 4: Bot A is on finalRound=true -> attempting Hop 5 handoff MUST be rejected (409)!
+      await waitUntil(() => liveTurns.length === 5)
+      const turnA2 = liveTurns[4]!
+      await expect(
+        manager.peerCollab.stageOrDispatchHandoff({
+          sessionId: turnA2.sessionId,
+          to: 'Beta',
+          summary: '超限第 5 跳',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_collab_final_round', status: 409 })
+      turnA2.complete('Alpha 收口交付人类拍板')
+
+      await waitUntil(() => manager.inbound.getActiveCount() === 0)
+
+      // Verify localBusSynthetic hot-path speedup:
+      // 1. ZERO transport.listMessages calls on synthetic hops (Bot C resolved from DB; Bot B/D had unionId)
+      //    Wait: Bot B/D had no DB profile for openId so resolveOriginHumanForTargetBot may check target history
+      //    only during dispatchLocalHandoff, whereas inbound pipeline MUST make 0 resolveInboundCollabSnapshot calls.
+      //    For Bot C (which has sender profile), listMessages must be 0!
+      expect(transports.get('bot-c')!.transport.listMessages).not.toHaveBeenCalled()
+      expect(transports.get('bot-d')!.transport.listMessages).not.toHaveBeenCalled()
+      // 2. Smart Triage MUST NOT have been invoked for any of the 4 synthetic peer-collab turns!
+      expect(triageEvaluateSpy).not.toHaveBeenCalled()
+    } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
+
+  it('kills in-flight peer ask under mixed omt_/om_ anchors via idle-bot bare /cancel (await + audit) and via @target /stop', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir('wm-cancel-cwd-')
+    const { ctx } = createBridgeTestHost()
+    const store = new LarkBridgeStore(dataDir)
+    const manager = new LarkBridgeManager(
+      ctx,
+      {
+        dataDir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 200,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+
+    try {
+      const botDefs = [
+        { id: 'bot-a', name: 'Alpha', appId: 'cli_a', openId: 'ou_a' },
+        { id: 'bot-b', name: 'Beta', appId: 'cli_b', openId: 'ou_b' },
+        { id: 'bot-c', name: 'Gamma', appId: 'cli_c', openId: 'ou_c' },
+      ]
+      const transports = new Map<string, ReturnType<typeof makeMockTransport>>()
+      for (const def of botDefs) {
+        store.upsertBot({
+          id: def.id,
+          name: def.name,
+          larkAppId: def.appId,
+          larkAppSecret: `sec_${def.id}`,
+          defaultWorkingDir: workDir,
+          groupAccessMode: 'all_joined',
+        })
+        store.upsertGroup({
+          botId: def.id,
+          chatId: 'oc_team',
+          chatName: '协作群',
+          enabled: true,
+          collab: {
+            enabled: true,
+            maxHops: 4,
+            peers: botDefs
+              .filter((other) => other.id !== def.id)
+              .map((other) => ({
+                openId: other.openId,
+                name: other.name,
+                larkAppId: other.appId,
+                localBotId: other.id,
+                allowHandoff: true,
+                allowAsk: true,
+              })),
+          },
+        })
+        const mockT = makeMockTransport(def.openId)
+        transports.set(def.id, mockT)
+        manager.connections.transports.set(def.id, {
+          config: store.getBot(def.id)!,
+          transport: mockT.transport,
+        })
+      }
+
+      // Register an active executing context on Bot A in thread (rootId='om_root_mix', threadId='omt_mix')
+      const unregisterA = manager.inbound.registerEphemeralExecutingContext('sess_alpha_live', {
+        botId: 'bot-a',
+        larkAppId: 'cli_a',
+        chatId: 'oc_team',
+        chatType: 'group',
+        trigger: 'mention',
+        senderOpenId: 'ou_alex_in_a',
+        senderUnionId: 'on_alex_u1',
+        senderType: 'user',
+        routeKey: 'cli_a:oc_team:om_root_mix',
+        messageId: 'om_root_mix',
+        rootId: 'om_root_mix',
+        threadId: 'omt_mix',
+        replyMode: 'new-topic',
+        replyToMessageId: 'om_root_mix',
+        replyInThread: true,
+      })
+
+      // Stub localPeerBus.host.runTurn to hang until cancelSignal aborts
+      ;(
+        manager.localPeerBus as unknown as {
+          host: {
+            runTurn?: (
+              agent: unknown,
+              content: unknown,
+              opts: { cancelSignal: AbortSignal },
+            ) => Promise<string>
+          }
+        }
+      ).host.runTurn = (_agent, _content, opts) =>
+        new Promise<string>((_resolve, reject) => {
+          if (opts.cancelSignal.aborted) {
+            reject(opts.cancelSignal.reason ?? new Error('aborted'))
+            return
+          }
+          opts.cancelSignal.addEventListener(
+            'abort',
+            () => reject(opts.cancelSignal.reason ?? new Error('aborted')),
+            { once: true },
+          )
+        })
+
+      // 1. Alpha launches peer ask targeting Beta; idle Gamma receives bare `/cancel` with ONLY rootId='om_root_mix'
+      const ask1 = manager.localPeerBus.executePeerAsk({
+        sessionId: 'sess_alpha_live',
+        to: 'Beta',
+        question: '长耗时核查 1',
+        enforceCliScope: true,
+      })
+      await waitUntil(() => manager.localPeerBus.activeAskCount === 1)
+
+      await manager.inbound.handleInbound('bot-c', transports.get('bot-c')!.transport, {
+        botId: 'bot-c',
+        larkAppId: 'cli_c',
+        botOpenId: 'ou_c',
+        messageId: 'om_bare_cancel_1',
+        rootId: 'om_root_mix',
+        chatId: 'oc_team',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_alex_in_c',
+        senderUnionId: 'on_alex_u1',
+        senderType: 'user',
+        text: '/cancel',
+        rawContent: '{"text":"/cancel"}',
+        mentions: [],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      await expect(ask1).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
+      // Idle first-receiver Gamma MUST have awaited cascade cancel, audited it, and replied (NOT stayed silent!)
+      expect(transports.get('bot-c')!.sentReplies.some((r) => r.text?.includes('已停止'))).toBe(true)
+      const cancelEvents = store.listPeerCollabEvents({ chatId: 'oc_team', kind: 'cancel' })
+      expect(cancelEvents.some((e) => e.fromBotId === 'bot-c' && e.summary?.includes('1'))).toBe(true)
+
+      // 2. Alpha launches peer ask targeting Beta; human sends `@Beta /stop` with ONLY threadId='omt_mix'
+      const ask2 = manager.localPeerBus.executePeerAsk({
+        sessionId: 'sess_alpha_live',
+        to: 'Beta',
+        question: '长耗时核查 2',
+        enforceCliScope: true,
+      })
+      await waitUntil(() => manager.localPeerBus.activeAskCount === 1)
+
+      await manager.inbound.handleInbound('bot-b', transports.get('bot-b')!.transport, {
+        botId: 'bot-b',
+        larkAppId: 'cli_b',
+        botOpenId: 'ou_b',
+        messageId: 'om_stop_beta_1',
+        threadId: 'omt_mix',
+        chatId: 'oc_team',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_alex_in_b',
+        senderUnionId: 'on_alex_u1',
+        senderType: 'user',
+        text: '@_user_1 /stop',
+        rawContent: '{"text":"@_user_1 /stop"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_b', name: 'Beta' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      })
+
+      await expect(ask2).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
+      expect(
+        transports.get('bot-b')!.sentReplies.some((r) => r.text?.includes('后台问询')),
+      ).toBe(true)
+
+      unregisterA()
+    } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
+})

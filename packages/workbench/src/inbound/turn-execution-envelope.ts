@@ -8,7 +8,11 @@ import {
 import { classifyExecutingTurnActor } from '../identity/turn-actor.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AgentDecision } from '../session-coordinator.js'
-import { resolveBatchOriginHuman, type BatchOriginHumanResolution } from './origin-human.js'
+import {
+  normalizeOriginHuman,
+  resolveBatchOriginHuman,
+  type BatchOriginHumanResolution,
+} from './origin-human.js'
 
 export interface ExecutingTurnContext {
   /** Unique token identifying this executing batch so mid-turn steer clones still clean up safely. */
@@ -81,6 +85,30 @@ export function canSilenceTurnByControl(turn: SilenceEligibleTurnLike): boolean 
 
 export function canSilenceTurnBatch(turns: readonly SilenceEligibleTurnLike[]): boolean {
   return turns.length > 0 && turns.every((turn) => canSilenceTurnByControl(turn))
+}
+
+export function extractOriginHumanFromExecutingContext(
+  ctx: ExecutingTurnContext | undefined,
+): PeerCollabOriginHuman | undefined {
+  if (!ctx || ctx.originHumanAmbiguous) return undefined
+  if (ctx.senderType === 'bot') {
+    return normalizeOriginHuman({
+      ...(ctx.originHumanOpenId ? { openId: ctx.originHumanOpenId } : {}),
+      ...(ctx.originHumanUnionId ? { unionId: ctx.originHumanUnionId } : {}),
+      ...(ctx.originHumanName ? { name: ctx.originHumanName } : {}),
+    })
+  }
+  if (ctx.senderType === 'user') {
+    if (ctx.batchAllHuman === false) return undefined
+    if (ctx.batchSenderUnionIds && ctx.batchSenderUnionIds.length > 1) return undefined
+    if (ctx.batchSenderOpenIds && ctx.batchSenderOpenIds.length > 1) return undefined
+    return normalizeOriginHuman({
+      ...(ctx.senderOpenId ? { openId: ctx.senderOpenId } : {}),
+      ...(ctx.senderUnionId ? { unionId: ctx.senderUnionId } : {}),
+      ...(ctx.senderName ? { name: ctx.senderName } : {}),
+    })
+  }
+  return undefined
 }
 
 export function isEligibleForNativeCot(decision: Pick<AgentDecision, 'cotEnabled'>): boolean {

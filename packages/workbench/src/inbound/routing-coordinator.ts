@@ -126,7 +126,7 @@ export class TurnRoutingCoordinator {
         ? {
             getPeerCollabHopCount: (threadAnchor: string) =>
               Math.max(
-                this.peerHops?.getHopCount(bot.id, msg.chatId, threadAnchor) ?? 0,
+                this.peerHops?.getHopCount(msg.chatId, threadAnchor) ?? 0,
                 options?.remotePriorHops ?? 0,
               ),
           }

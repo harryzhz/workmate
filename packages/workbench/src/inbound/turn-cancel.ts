@@ -33,6 +33,8 @@ export interface UserCancelTurnRequest {
 export interface UserCancelTurnResult {
   readonly cancelledTurns: number
   readonly cancelledAgent: boolean
+  /** Number of in-flight same-host `peer ask` tasks cancelled (originated by or targeting this bot). */
+  readonly cancelledAsks?: number
   /** Number of visible native Feishu CoT bubbles confirmed closed as interrupted. */
   readonly closedCotBubbles?: number
 }
@@ -303,8 +305,9 @@ export async function cancelTurnsByUserRequest(
   }
 
   let cancelledAgent = false
+  let cancelledAsks = 0
   for (const sessionId of targetSessionIds) {
-    host.peerCollab?.cancelSessionLocalAsks?.(sessionId)
+    cancelledAsks += host.peerCollab?.cancelSessionLocalAsks?.(sessionId) ?? 0
     const liveAgent =
       host.sessions.getActor(sessionId)?.handle?.agent ??
       host.ctx.agents.get(brandString<SessionId>(sessionId))
@@ -322,15 +325,38 @@ export async function cancelTurnsByUserRequest(
     }
   }
 
+  if (
+    request.chatType === 'group' &&
+    request.chatId &&
+    host.peerCollab?.cancelTargetBotLocalAsks
+  ) {
+    const threadAnchors = [request.rootId, request.threadId, request.parentId]
+      .map((v) => v?.trim() ?? '')
+      .filter(Boolean)
+    const targetOpenId = transport?.state?.botOpenId?.trim() || undefined
+    cancelledAsks += host.peerCollab.cancelTargetBotLocalAsks({
+      chatId: request.chatId,
+      targetBotId: request.botId,
+      ...(targetOpenId ? { targetOpenId } : {}),
+      ...(threadAnchors.length > 0 ? { threadAnchors } : {}),
+      reason: '单点 /stop 停止该伙伴正在执行的后台问询',
+    })
+  }
+
   if (cotCloseTasks.length > 0) {
     await Promise.all(cotCloseTasks)
   }
 
-  if (cancelledTurns > 0 || cancelledAgent) {
+  if (cancelledTurns > 0 || cancelledAgent || cancelledAsks > 0) {
     host.ctx.logger.info(
-      `[workmate][bot=${request.botId}][route=${request.routeKey}] user requested stop; cancelled ${cancelledTurns} turn(s)${cancelledAgent ? ' (live agent signalled)' : ''}`,
+      `[workmate][bot=${request.botId}][route=${request.routeKey}] user requested stop; cancelled ${cancelledTurns} turn(s)${cancelledAsks > 0 ? `, ${cancelledAsks} peer ask(s)` : ''}${cancelledAgent ? ' (live agent signalled)' : ''}`,
     )
   }
 
-  return { cancelledTurns, cancelledAgent, closedCotBubbles }
+  return {
+    cancelledTurns,
+    cancelledAgent,
+    ...(cancelledAsks > 0 ? { cancelledAsks } : {}),
+    closedCotBubbles,
+  }
 }

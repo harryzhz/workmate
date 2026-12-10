@@ -227,6 +227,7 @@ export {
   formatFeishuHandoffMessageText,
   formatPeerArtifactLine,
   isBareCollabCancelMessage,
+  isPeerAskIdTarget,
   isPurePoliteClosingText,
   matchesSingleAgentStopTarget,
   parseBareCollabCancelCommand,
@@ -237,11 +238,15 @@ export {
   type MultiMentionCoordinatorElection,
 } from './peer-collab.js'
 export {
+  TOP_LEVEL_PEER_COLLAB_ANCHOR_PREFIX,
+  TOP_LEVEL_PEER_COLLAB_ANCHOR_SUFFIX,
   composePeerCollabTurnReminder,
   evaluateBotDirectMention,
   findAllowedCollabHandoffPeer,
   findCollabPeer,
+  formatTopLevelPeerCollabAnchor,
   isCollabPeerSender,
+  isTopLevelPeerCollabAnchor,
   resolvePeerCollabThreadAnchor,
   type BotDirectMentionVerdict,
   type BotMentionGuardGroupLike,

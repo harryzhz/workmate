@@ -56,7 +56,9 @@ export interface SlashCommandInput {
   readonly workingDir: string
   readonly workspaceName: string
   readonly silentIfIdle?: boolean
-  readonly onCancelResult?: (result: UserCancelTurnResult) => void
+  readonly onCancelResult?: (
+    result: UserCancelTurnResult,
+  ) => Promise<{ readonly cascadeCancelled?: number } | void> | { readonly cascadeCancelled?: number } | void
   readonly reply: (text: string) => Promise<void>
   /** Add a lightweight confirmation reaction to the command message; returns true if accepted. */
   readonly react?: (emojiType: string) => Promise<boolean>
@@ -159,7 +161,15 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
     case 'cancel':
     case 'stop': {
       const targetArg = command.args.trim()
-      if (targetArg && isGroupChat && input.chatId && host.stopTargetPeer) {
+      const effectiveGroup =
+        input.group ?? (isGroupChat && input.chatId ? host.store.getGroup(bot.id, input.chatId) : undefined)
+      if (
+        targetArg &&
+        isGroupChat &&
+        input.chatId &&
+        Boolean(effectiveGroup?.collab?.enabled) &&
+        host.stopTargetPeer
+      ) {
         try {
           const stopRes = await host.stopTargetPeer({
             botId: bot.id,
@@ -167,10 +177,16 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
             to: targetArg,
             ...(input.threadId ? { threadId: input.threadId } : {}),
             ...(input.rootId ? { rootId: input.rootId } : {}),
+            ...(input.parentId ? { replyToMessageId: input.parentId } : {}),
             ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+            ...(input.senderUnionId ? { senderUnionId: input.senderUnionId } : {}),
           })
+          if (!stopRes.stopped && input.silentIfIdle) {
+            return
+          }
           await reply(stopRes.message)
         } catch (err) {
+          if (input.silentIfIdle) return
           await reply(err instanceof Error ? err.message : String(err))
         }
         return
@@ -187,8 +203,11 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
           ...(input.parentId ? { parentId: input.parentId } : {}),
           ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
         })
-        input.onCancelResult?.(res)
-        const stopped = res.cancelledTurns > 0 || res.cancelledAgent
+        const hookRes = await input.onCancelResult?.(res)
+        const cancelledAsks = res.cancelledAsks ?? 0
+        const cascadeCancelled = hookRes?.cascadeCancelled ?? 0
+        const stopped =
+          res.cancelledTurns > 0 || res.cancelledAgent || cancelledAsks > 0 || cascadeCancelled > 0
         if (!stopped && input.silentIfIdle) {
           return
         }
@@ -200,6 +219,10 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
             return
           }
         }
+        if (stopped && cancelledAsks > 0 && res.cancelledTurns === 0 && !res.cancelledAgent && cascadeCancelled === 0) {
+          await reply(`已停止当前任务（取消 ${cancelledAsks} 个后台问询）。`)
+          return
+        }
         await reply(stopped ? '已停止当前任务。' : '当前没有运行中的任务。')
         return
       }
@@ -209,7 +232,7 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
         return
       }
       liveAgent.cancel({ kind: 'user' })
-      input.onCancelResult?.({ cancelledTurns: 0, cancelledAgent: true })
+      await input.onCancelResult?.({ cancelledTurns: 0, cancelledAgent: true })
       await reply('已停止当前任务。')
       return
     }

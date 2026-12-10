@@ -75,12 +75,17 @@ describe('CollabTeamBuilderService', () => {
       getJob: (id: string) => qrJobs.get(id),
     }
 
+    const listGroupMembers = vi.fn(async () => [
+      { openId: 'ou_in_leader_app_builder', name: 'Core · Builder', memberType: 'bot', larkAppId: 'app_auto_2' },
+      { openId: 'ou_in_leader_app_verifier', name: 'Core · Verifier', memberType: 'bot', larkAppId: 'app_existing_ver' },
+    ])
     const connections = {
       startAutoCreateBot,
+      listGroupMembers,
       listBotStatuses: () => [
         { botId: 'auto-bot-1', botOpenId: 'user_open_leader', connected: true },
-        { botId: 'auto-bot-2', botOpenId: 'user_open_builder', connected: true },
-        { botId: 'existing-verifier', botOpenId: 'user_open_verifier', connected: true },
+        { botId: 'auto-bot-2', botOpenId: 'user_open_builder_other_app', connected: true },
+        { botId: 'existing-verifier', botOpenId: 'user_open_verifier_other_app', connected: true },
       ],
     } as unknown as BotConnectionPool
 
@@ -127,10 +132,126 @@ describe('CollabTeamBuilderService', () => {
     expect(store.getBot('existing-verifier')?.role.enabled).toBe(true)
     expect(store.getGroup('auto-bot-1', 'chat_team_demo')?.collab?.enabled).toBe(true)
     expect(store.getGroup('auto-bot-1', 'chat_team_demo')?.collab?.maxHops).toBe(6)
+    expect(listGroupMembers).toHaveBeenCalledWith('auto-bot-1', 'chat_team_demo', {
+      includeAvatars: false,
+    })
+    const savedPeers = store.getGroup('auto-bot-1', 'chat_team_demo')?.collab?.peers ?? []
+    expect(savedPeers.map((p) => ({ botId: p.localBotId, openId: p.openId }))).toEqual([
+      { botId: 'auto-bot-2', openId: 'ou_in_leader_app_builder' },
+      { botId: 'existing-verifier', openId: 'ou_in_leader_app_verifier' },
+    ])
     expect(syncLocalPeerGroupConfigs).toHaveBeenCalledTimes(1)
 
     builder.dispose()
     store.close()
+  })
+
+  it('degrades to partial_failed (never succeeded) when group member open_ids cannot be resolved in primary app scope, and aborts polling immediately on dispose()', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    try {
+      store.upsertBot({
+        id: 'bot-a',
+        name: 'Team · Lead',
+        larkAppId: 'app_a',
+        larkAppSecret: 'sec_a',
+        defaultWorkingDir: workDir,
+      })
+      store.upsertBot({
+        id: 'bot-b',
+        name: 'Team · Worker',
+        larkAppId: 'app_b',
+        larkAppSecret: 'sec_b',
+        defaultWorkingDir: workDir,
+      })
+
+      // Case 1: listGroupMembers returns empty (members not yet invited to target chat)
+      // -> must NOT write cross-app botOpenId or `local:` placeholder, and must degrade to `partial_failed`.
+      const syncLocalPeerGroupConfigs = vi.fn(async () => [])
+      const builder1 = new CollabTeamBuilderService({
+        store,
+        platform: {
+          inspectOpenPlatformSession: vi.fn(async () => ({ authenticated: true })),
+          getJob: () => undefined,
+        },
+        connections: {
+          listBotStatuses: () => [
+            { botId: 'bot-a', botOpenId: 'ou_a_self', connected: true },
+            { botId: 'bot-b', botOpenId: 'ou_b_other_app', connected: true },
+          ],
+          listGroupMembers: vi.fn(async () => []),
+        } as unknown as BotConnectionPool,
+        peerCollab: { syncLocalPeerGroupConfigs } as unknown as PeerCollabService,
+        syncGroupWorkspace: vi.fn(async () => {}),
+      })
+
+      const job1 = await builder1.startCreateTeam({
+        teamName: 'Team',
+        bindChatId: 'oc_unbound',
+        members: [
+          { roleKey: 'lead', mode: 'existing', existingBotId: 'bot-a', name: 'Team · Lead', roleSummary: '主控', isCoordinator: true },
+          { roleKey: 'worker', mode: 'existing', existingBotId: 'bot-b', name: 'Team · Worker', roleSummary: '执行' },
+        ],
+      })
+      let latest1 = builder1.getJob(job1.jobId)
+      for (let i = 0; i < 40 && latest1?.status === 'running'; i += 1) {
+        await new Promise((r) => setTimeout(r, 10))
+        latest1 = builder1.getJob(job1.jobId)
+      }
+      expect(latest1?.status).toBe('partial_failed')
+      expect(latest1?.collabConfigured).toBe(false)
+      expect(latest1?.error).toContain('open_id')
+      expect(store.getGroup('bot-a', 'oc_unbound')).toBeUndefined()
+      expect(syncLocalPeerGroupConfigs).not.toHaveBeenCalled()
+      builder1.dispose()
+
+      // Case 2: dispose() aborts long polling sleep immediately without writing DB
+      const upsertSpy = vi.spyOn(store, 'upsertGroup')
+      const builder2 = new CollabTeamBuilderService({
+        store,
+        platform: {
+          inspectOpenPlatformSession: vi.fn(async () => ({ authenticated: true })),
+          getJob: () => ({
+            jobId: 'qr_slow',
+            status: 'creating_app',
+            stepMessage: '等待开放平台响应…',
+          }),
+        },
+        connections: {
+          startAutoCreateBot: vi.fn(async () => ({
+            jobId: 'qr_slow',
+            status: 'creating_app',
+            stepMessage: '创建中…',
+          })),
+          listBotStatuses: () => [],
+          listGroupMembers: vi.fn(async () => []),
+        } as unknown as BotConnectionPool,
+        peerCollab: { syncLocalPeerGroupConfigs } as unknown as PeerCollabService,
+        syncGroupWorkspace: vi.fn(async () => {}),
+        pollIntervalMs: 30_000,
+        memberTimeoutMs: 60_000,
+      })
+
+      const job2 = await builder2.startCreateTeam({
+        teamName: 'SlowTeam',
+        bindChatId: 'oc_slow',
+        members: [
+          { roleKey: 'lead', mode: 'auto_create', name: 'Slow · Lead', roleSummary: '主控', isCoordinator: true },
+          { roleKey: 'worker', mode: 'existing', existingBotId: 'bot-b', name: 'Slow · Worker', roleSummary: '执行' },
+        ],
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      const disposeStart = Date.now()
+      builder2.dispose()
+      await new Promise((r) => setTimeout(r, 30))
+      expect(Date.now() - disposeStart).toBeLessThan(1_000)
+      // Must NOT have mutated DB or marked job succeeded/failed after dispose
+      expect(upsertSpy).not.toHaveBeenCalled()
+      expect(builder2.getJob(job2.jobId)?.status).toBe('running')
+    } finally {
+      store.close()
+    }
   })
 
   it('rejects auto-create team when open platform is unauthenticated', async () => {

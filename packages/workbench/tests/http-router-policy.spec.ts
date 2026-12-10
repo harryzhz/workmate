@@ -228,6 +228,39 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
     })
   })
 
+  it('tightens GET /collab-teams/jobs/:jobId to console_admin (rejects regular CLI sessions with 403)', async () => {
+    const matched = LARK_API_ROUTER.match('GET', ['collab-teams', 'jobs', 'team-123'])
+    expect(matched?.definition.policy).toBe('console_admin')
+
+    const getJob = vi.fn(() => ({ jobId: 'team-123', status: 'running' }))
+    const manager = {
+      recordApiTiming: vi.fn(),
+      collabTeams: { getJob },
+    } as unknown as LarkBridgeManager
+    const ctx = {} as Context
+
+    // Non-admin CLI session must be rejected with 403
+    const cliDenied = await dispatchLarkApiRequest(ctx, manager, {
+      method: 'GET',
+      path: '/collab-teams/jobs/team-123',
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+      sessionId: 'sess-normal-worker',
+    })
+    expect(cliDenied.status).toBe(403)
+    expect(getJob).not.toHaveBeenCalled()
+
+    // Owner web console is allowed
+    const ownerOk = await dispatchLarkApiRequest(ctx, manager, {
+      method: 'GET',
+      path: '/collab-teams/jobs/team-123',
+      isCliAuthenticated: false,
+      principalKind: 'owner',
+    })
+    expect(ownerOk.status).toBe(200)
+    expect(getJob).toHaveBeenCalledWith('team-123')
+  })
+
   it('returns 400 and records invalid route label on malformed percent-encoding', async () => {
     const { manager, timings } = makeStubManager()
     const ctx = {} as Context

@@ -245,6 +245,7 @@ export class AgentToolFacade {
     readonly replyToMessageId?: string
     readonly replyInThread?: boolean
     readonly threadId?: string
+    readonly rootId?: string
     readonly scheduleContext?: ReturnType<ScheduleNotifier['getActiveSessionContext']>
     readonly bots: readonly LarkBotStatus[]
     readonly groups: ReturnType<LarkBridgeStore['listGroupViews']>
@@ -286,6 +287,7 @@ export class AgentToolFacade {
             : {}),
           replyInThread: executingTurn.replyInThread,
           ...(executingTurn.threadId ? { threadId: executingTurn.threadId } : {}),
+          ...(executingTurn.rootId ? { rootId: executingTurn.rootId } : {}),
           bots,
           groups,
         }
@@ -332,6 +334,7 @@ export class AgentToolFacade {
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(replyToMessageId ? { replyInThread: true } : {}),
           ...(threadAlias ? { threadId: threadAlias } : {}),
+          ...(replyToMessageId ? { rootId: replyToMessageId } : {}),
           bots,
           groups,
         }
