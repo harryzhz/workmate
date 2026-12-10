@@ -1045,4 +1045,93 @@ describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience'
     await routerV2.dispose()
     await registryV2.dispose()
   })
+
+  it('detaches an idle external agent from host registry synchronously before async teardown closes driver and SessionStore', async () => {
+    const host = createRealCordisHost()
+    const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
+
+    let markDriverCloseEntered!: () => void
+    const driverCloseEntered = new Promise<void>((r) => {
+      markDriverCloseEntered = r
+    })
+    let releaseDriverClose!: () => void
+    const driverCloseBarrier = new Promise<void>((r) => {
+      releaseDriverClose = r
+    })
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/workmate-teardown-detach-order',
+      idleEvictMs: 0,
+      clientFactory: () => {
+        const base = createFakePooledClient(async (_sid, _prompt, handlers) => {
+          handlers.onEvent({ type: 'text-delta', text: 'turn-1-ok' })
+          return { text: 'turn-1-ok', stopReason: 'end_turn' }
+        })
+        return {
+          get isConnected() {
+            return base.client.isConnected
+          },
+          get activeSessionCount() {
+            return base.client.activeSessionCount
+          },
+          get inFlightTurnCount() {
+            return base.client.inFlightTurnCount
+          },
+          get cachedCatalog() {
+            return base.client.cachedCatalog
+          },
+          async openSession(opts) {
+            const handle = await base.client.openSession(opts)
+            return {
+              ...handle,
+              async close() {
+                markDriverCloseEntered()
+                await driverCloseBarrier
+                await handle.close()
+              },
+            }
+          },
+          close: () => base.client.close(),
+        }
+      },
+    })
+
+    const registry = new ExternalRuntimeRegistry()
+    registry.register(createAcpRuntime(agySpec, { pool }))
+    const router = createExternalAgentRouter(host.rootCtx, {
+      registry,
+      captured: host.captured,
+      idleEvictMs: 0,
+    })
+
+    const sid = brandString<SessionId>('session-sync-detach-on-teardown')
+    const handle = await router.createAgent(host.rootCtx, {
+      sessionId: sid,
+      meta: { cwd: '/tmp', agentPreset: 'agy' },
+      agentOptions: { provider: 'agy-cli', model: 'gemini-4-neon' },
+    })
+
+    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }] }))
+    await handle.agent.whenIdle()
+    expect(handle.agent.status).toBe('idle')
+    expect(host.liveAgents.has(sid)).toBe(true)
+
+    // Initiate teardown while the agent is idle: host registry lookup MUST immediately
+    // stop returning this dying agent even before driver/session async close completes.
+    const disposePromise = handle.dispose()
+    expect(host.liveAgents.has(sid)).toBe(false)
+    expect(host.liveSessions.has(sid)).toBe(true)
+
+    await driverCloseEntered
+    expect(host.liveAgents.has(sid)).toBe(false)
+
+    releaseDriverClose()
+    await disposePromise
+    expect(host.liveSessions.has(sid)).toBe(false)
+
+    await router.dispose()
+    await registry.dispose()
+    await pool.disposeAll()
+  })
 })

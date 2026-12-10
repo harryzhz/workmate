@@ -809,4 +809,77 @@ describe('Hot-reload continuity, session binding lock & recovery grouping', () =
     expect(persisted.recoveryReport).toEqual(report)
     expect(persisted.message).toBe(op?.message)
   })
+
+  it('re-acquires via cold resume instead of appending to a detached agent evicted while a follow-up turn waited for its session slot', async () => {
+    const dir = makeTempDir('workmate-evict-race-')
+    const host = createHostFixture()
+    const t = makeMockTransport()
+
+    const store = new LarkBridgeStore(dir)
+    seedBot(store, dir)
+
+    const manager = new LarkBridgeManager(
+      host.makePluginCtx(),
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+    manager.connections.transports.set('bot-cont', {
+      config: store.getBot('bot-cont')!,
+      transport: t.transport,
+    })
+
+    // Turn 1 starts on session S1
+    const msg1 = makeMsg({
+      messageId: 'om_race_1',
+      threadId: 'omt_race_thread',
+      rootId: 'om_race_1',
+      text: '@_bot first long turn',
+    })
+    const p1 = manager.inbound.handleInbound('bot-cont', t.transport, msg1)
+    await waitUntil(() => host.turns.length === 1)
+    const turn1 = host.turns[0]!
+    const sid = turn1.sessionId
+    const staleEntry = host.liveAgents.get(sid)!
+
+    // Turn 2 arrives on the same thread while Turn 1 is still running: it acquires the
+    // existing live agent and waits on the per-session turn slot.
+    const msg2 = makeMsg({
+      messageId: 'om_race_2',
+      threadId: 'omt_race_thread',
+      rootId: 'om_race_1',
+      text: '@_bot immediate follow-up after hot-reload recycle',
+    })
+    const p2 = manager.inbound.handleInbound('bot-cont', t.transport, msg2)
+    await waitUntil(() => (manager.sessions.inFlightTurns.get(sid) ?? 0) >= 2)
+
+    // Simulate post-hot-reload upgrade recycle detaching the old agent right as Turn 1 finishes:
+    // any subsequent `followup()` on the stale agent throws DSH's exact SessionStore error.
+    staleEntry.agent.followup = () => {
+      throw new Error(`session "${sid}" cannot append outside a SessionStore`)
+    }
+    const origComplete = turn1.complete
+    origComplete('turn-1-done')
+    host.liveAgents.delete(sid)
+
+    await p1
+    await waitUntil(() => host.turns.length === 2)
+    expect(host.resumedSessions.some((r) => r.sessionId === sid)).toBe(true)
+    expect(host.turns[1]!.sessionId).toBe(sid)
+    host.turns[1]!.complete('turn-2-recovered-cleanly')
+    await p2
+
+    expect(t.sentReplies.some((r) => (r.text ?? '').includes('turn-2-recovered-cleanly'))).toBe(true)
+    const errorEvents = store.listEvents(20).filter((e) => e.kind === 'error')
+    expect(errorEvents).toHaveLength(0)
+
+    await manager.stop()
+    store.close()
+  })
 })
