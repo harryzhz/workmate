@@ -283,16 +283,20 @@ export class LocalPeerBus {
       (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanOpenId
         : sourceExecCtx?.senderOpenId ?? (msg.senderType === 'user' ? msg.senderOpenId : undefined)) ??
+      input.originHuman?.openId ??
       automationOrigin?.openId
     const sourceHumanUnionId =
       (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanUnionId
         : sourceExecCtx?.senderUnionId ?? (msg.senderType === 'user' ? msg.senderUnionId : undefined)) ??
+      input.originHuman?.unionId ??
       automationOrigin?.unionId
     const sourceHumanName =
       (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanName
-        : sourceExecCtx?.senderName) ?? automationOrigin?.name
+        : sourceExecCtx?.senderName) ??
+      input.originHuman?.name ??
+      automationOrigin?.name
     const handoffThreadRef =
       sentReply?.threadId || msg.threadId || rootOrExisting || sentReply?.messageId
     const originHuman = await this.resolveOriginHumanForTargetBot({
@@ -850,7 +854,7 @@ export class LocalPeerBus {
     let ephemeralSessionId: string | undefined
     let unregisterExecCtx: (() => void) | undefined
     try {
-      const acquired = await this.host.sessions.acquireAgent(targetBot, syntheticMsg, decision, {
+      let acquired = await this.host.sessions.acquireAgent(targetBot, syntheticMsg, decision, {
         senderName: sourceBot.name,
         signal: linked.signal,
       })
@@ -860,6 +864,40 @@ export class LocalPeerBus {
         ephemeralSessionId,
       })
       unregisterExecCtx = inbound.registerEphemeralExecutingContext?.(ephemeralSessionId, execCtx)
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (linked.signal.aborted) {
+          throw new TurnAbortedError('user', '同机委派已取消')
+        }
+        if (
+          typeof this.host.sessions.isAgentLive !== 'function' ||
+          this.host.sessions.isAgentLive(acquired.sessionId, acquired.agent)
+        ) {
+          break
+        }
+        const prevSessionId = acquired.sessionId
+        acquired = await this.host.sessions.acquireAgent(targetBot, syntheticMsg, decision, {
+          forceResumeSessionId: prevSessionId,
+          senderName: sourceBot.name,
+          signal: linked.signal,
+        })
+        if (acquired.sessionId !== prevSessionId) {
+          this.activeAsksBySession.delete(prevSessionId)
+          unregisterExecCtx?.()
+          ephemeralSessionId = acquired.sessionId
+          this.activeAsksBySession.set(ephemeralSessionId, {
+            ...askState,
+            ephemeralSessionId,
+          })
+          unregisterExecCtx = inbound.registerEphemeralExecutingContext?.(
+            ephemeralSessionId,
+            execCtx,
+          )
+        }
+      }
+      if (linked.signal.aborted) {
+        throw new TurnAbortedError('user', '同机委派已取消')
+      }
 
       const runner =
         this.host.runTurn ??

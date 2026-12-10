@@ -11,7 +11,7 @@ import type {
   TriagePromptVariable,
   TriageToolSchema,
 } from '@workmate/channel-lark'
-import type { PeerCollabOriginHuman } from './peer/types.js'
+import type { PeerCollabOriginHuman, PendingPeerHandoff } from './peer/types.js'
 
 export const LARK_ORIGIN_RECORD_TYPE = 'plugin:workmate/origin'
 export const LARK_SENT_MESSAGE_RECORD_TYPE = 'plugin:workmate/sent-message'
@@ -177,6 +177,12 @@ export interface LarkPendingTurn {
   readonly cotMessageId?: string
   /** Originating human actor propagated into a peer-collaboration turn for identity continuity across hot-reload/replay. */
   readonly originHuman?: PeerCollabOriginHuman
+  /** Staged Turn-End peer-collaboration handoff persisted across hot-reload swaps. */
+  readonly pendingHandoff?: PendingPeerHandoff
+  /** Consecutive peer-collaboration hop index for hop-guard & audit continuity across hot-reload. */
+  readonly peerCollabHopIndex?: number
+  /** Whether this turn is the final allowed peer-collaboration round (`final_round="true"`). */
+  readonly peerCollabFinalRound?: boolean
 }
 
 export type BridgeLifecyclePhase = 'starting' | 'running' | 'draining' | 'stopping' | 'stopped'

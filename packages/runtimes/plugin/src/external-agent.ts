@@ -171,6 +171,9 @@ export class ExternalAgent implements Agent {
   }
 
   send(message: UserMessage, target: InboxTarget, wakeup: boolean): void {
+    if (this.disposed) {
+      throw new Error(`external agent "${this.id}" is disposed and cannot accept messages`)
+    }
     this.inbox.append(target, message)
     if (wakeup) this.wake()
   }

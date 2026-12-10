@@ -19,6 +19,7 @@ import {
   DB_FILENAME,
   LEGACY_STATE_FILENAME,
 } from '../src/storage/database.js'
+import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 import { runDbCliCommand } from '../src/storage/db-cli.js'
 import {
   exportDbToV3Json,
@@ -728,7 +729,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(22)
+      expect(store.getStorageStats().schemaVersion).toBe(23)
       const hourlyRollupCols = (
         store.db.prepare('PRAGMA table_info(telemetry_hourly_rollups)').all() as Array<{ name: string }>
       ).map((c) => c.name)
@@ -738,7 +739,14 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       const pendingTurnCols = (
         store.db.prepare('PRAGMA table_info(pending_turns)').all() as Array<{ name: string }>
       ).map((c) => c.name)
-      expect(pendingTurnCols).toContain('origin_human_json')
+      expect(pendingTurnCols).toEqual(
+        expect.arrayContaining([
+          'origin_human_json',
+          'pending_handoff_json',
+          'peer_collab_hop_index',
+          'peer_collab_final_round',
+        ]),
+      )
       const scheduleBindingCols = (
         store.db.prepare('PRAGMA table_info(schedule_bindings)').all() as Array<{ name: string }>
       ).map((c) => c.name)
@@ -852,6 +860,115 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       expect(existsSync(join(dir, DB_FILENAME))).toBe(true)
       expect(existsSync(legacyPath)).toBe(false)
       expect(store.getStorageStats().dbPath).toBe(join(dir, DB_FILENAME))
+    } finally {
+      store.close()
+    }
+  })
+
+  it('migrates v22 database cleanly to v23 while preserving legacy pending_turns and persisting collab handoff state', () => {
+    const dir = makeTempDir('workmate-mig-023-')
+    const dbPath = join(dir, DB_FILENAME)
+    const v22Migrations = ALL_MIGRATIONS.filter((m) => m.version <= 22)
+    expect(v22Migrations[v22Migrations.length - 1]?.version).toBe(22)
+
+    const legacyDb = new BridgeDatabase(dbPath, { migrations: v22Migrations })
+    try {
+      expect(legacyDb.getStats().schemaVersion).toBe(22)
+      legacyDb
+        .prepare(
+          `INSERT INTO pending_turns (
+             id, bot_id, chat_id, message_id, route_key, reply_mode, trigger,
+             allow_silent_empty_reply, session_id, started_at_ms, status, origin_human_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'pt-legacy-v22',
+          'bot-a',
+          'oc_team',
+          'om_legacy_1',
+          'cli_a:oc_team:om_legacy_1',
+          'new-topic',
+          'peer-collab',
+          0,
+          'sess-legacy-22',
+          1_700_000_000_000,
+          'interrupted',
+          JSON.stringify({ openId: 'ou_alex', unionId: 'on_alex', name: 'Alex Chen' }),
+        )
+    } finally {
+      legacyDb.close({ checkpoint: true })
+    }
+
+    const store = new LarkBridgeStore(dir)
+    try {
+      expect(store.getStorageStats().schemaVersion).toBe(23)
+      const afterUpgrade = store.listPendingTurns()
+      expect(afterUpgrade).toHaveLength(1)
+      expect(afterUpgrade[0]).toMatchObject({
+        id: 'pt-legacy-v22',
+        botId: 'bot-a',
+        sessionId: 'sess-legacy-22',
+        originHuman: { openId: 'ou_alex', unionId: 'on_alex', name: 'Alex Chen' },
+      })
+      expect(afterUpgrade[0]?.pendingHandoff).toBeUndefined()
+      expect(afterUpgrade[0]?.peerCollabHopIndex).toBeUndefined()
+      expect(afterUpgrade[0]?.peerCollabFinalRound).toBeUndefined()
+
+      // Upsert collab state with one small file and one oversized file (>256KB base64)
+      const smallFile = { fileName: 'notes.txt', dataBase64: Buffer.from('hello').toString('base64') }
+      const hugeFile = { fileName: 'huge.bin', dataBase64: 'A'.repeat(300 * 1024) }
+      store.upsertPendingTurn({
+        id: 'pt-collab-v23',
+        botId: 'bot-a',
+        chatId: 'oc_team',
+        messageId: 'om_v23_1',
+        routeKey: 'cli_a:oc_team:om_v23_1',
+        replyMode: 'new-topic',
+        trigger: 'peer-collab',
+        allowSilentEmptyReply: false,
+        sessionId: 'sess-v23',
+        startedAtMs: 1_700_000_001_000,
+        status: 'interrupted',
+        peerCollabHopIndex: 3,
+        peerCollabFinalRound: true,
+        pendingHandoff: {
+          targetOpenId: 'ou_peer_b',
+          targetName: 'PeerBeta',
+          targetLocalBotId: 'bot-b',
+          targetAppId: 'cli_b',
+          mode: 'local',
+          summary: '请复核边界条件与测试报告',
+          artifacts: [{ kind: 'branch', value: 'fix/demo' }],
+          files: [smallFile, hugeFile],
+          stagedAtMs: 1_700_000_002_000,
+        },
+      })
+
+      const persisted = store.listPendingTurns().find((t) => t.id === 'pt-collab-v23')
+      expect(persisted).toBeDefined()
+      expect(persisted?.peerCollabHopIndex).toBe(3)
+      expect(persisted?.peerCollabFinalRound).toBe(true)
+      expect(persisted?.pendingHandoff).toMatchObject({
+        targetOpenId: 'ou_peer_b',
+        targetName: 'PeerBeta',
+        targetLocalBotId: 'bot-b',
+        targetAppId: 'cli_b',
+        mode: 'local',
+        summary: '请复核边界条件与测试报告',
+        artifacts: [{ kind: 'branch', value: 'fix/demo' }],
+        files: [smallFile],
+        stagedAtMs: 1_700_000_002_000,
+      })
+
+      // Clearing pendingHandoff updates persisted column to NULL
+      store.upsertPendingTurn({
+        ...persisted!,
+        pendingHandoff: undefined,
+      })
+      const cleared = store.listPendingTurns().find((t) => t.id === 'pt-collab-v23')
+      expect(cleared?.pendingHandoff).toBeUndefined()
+      expect(cleared?.peerCollabFinalRound).toBe(true)
+      expect(cleared?.peerCollabHopIndex).toBe(3)
     } finally {
       store.close()
     }

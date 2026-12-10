@@ -1096,4 +1096,145 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       store.close()
     }
   })
+
+  it('re-acquires evicted or disposed peer-ask agent before running turn and exits cleanly if cancelled', async () => {
+    const store = createTempStore()
+    try {
+      seedTwoLocalBots(store)
+      const transportA = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+      const transportB = { state: { botOpenId: 'ou_beta' } } as unknown as LarkBotTransport
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) => (id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : undefined)),
+        transportFor: vi.fn((b: { id: string }) => (b.id === 'bot-b' ? transportB : transportA)),
+      }
+      const facade = {
+        resolveCliSessionIdentity: vi.fn((sid?: string) => ({
+          provided: Boolean(sid),
+          canonicalSessionId: sid,
+        })),
+        resolveAgentContext: vi.fn(() => ({
+          bound: true,
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          replyToMessageId: 'om_root_1',
+          replyInThread: true,
+          threadId: 'omt_1',
+        })),
+      }
+      const registeredSessions: string[] = []
+      const unregisteredSessions: string[] = []
+      const inbound = {
+        getExecutingTurnContext: vi.fn(() => ({
+          botId: 'bot-a',
+          larkAppId: 'cli_a',
+          chatId: 'oc_team',
+          chatType: 'group',
+          senderOpenId: 'ou_alex',
+          senderType: 'user',
+          routeKey: 'cli_a:oc_team:om_root_1',
+          messageId: 'om_root_1',
+          rootId: 'om_root_1',
+          threadId: 'omt_1',
+          replyMode: 'new-topic',
+          replyToMessageId: 'om_root_1',
+          replyInThread: true,
+        })),
+        registerEphemeralExecutingContext: vi.fn((sid: string) => {
+          registeredSessions.push(sid)
+          return () => {
+            unregisteredSessions.push(sid)
+          }
+        }),
+        getSessionCancelSignal: vi.fn(() => undefined),
+      }
+
+      const staleAgent = { id: 'eph_stale', disposed: true, session: { id: 'eph_stale' } }
+      const freshAgent = { id: 'eph_fresh', disposed: false, session: { id: 'eph_fresh' } }
+      let acquireCalls = 0
+      const sessions = {
+        acquireAgent: vi.fn(async () => {
+          acquireCalls += 1
+          if (acquireCalls === 1) {
+            return { sessionId: 'eph_stale', agent: staleAgent }
+          }
+          return { sessionId: 'eph_fresh', agent: freshAgent }
+        }),
+        isAgentLive: vi.fn((_sid: string, agent: { disposed?: boolean }) => agent.disposed !== true),
+        disposeEphemeral: vi.fn(async () => {}),
+      }
+
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+      const runTurn = vi.fn(async (agent: unknown) => {
+        if (agent === staleAgent) {
+          throw new Error('session "eph_stale" cannot append outside a SessionStore')
+        }
+        return 'fresh-agent-answer'
+      })
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: sessions as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+        runTurn,
+      })
+      collabService.attachLocalBus(bus)
+
+      const res = await bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '确认接口边界',
+        enforceCliScope: true,
+      })
+      expect(res.answer).toBe('fresh-agent-answer')
+      expect(sessions.acquireAgent).toHaveBeenCalledTimes(2)
+      expect(sessions.acquireAgent).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: 'bot-b' }),
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({ forceResumeSessionId: 'eph_stale' }),
+      )
+      expect(runTurn).toHaveBeenCalledTimes(1)
+      expect(runTurn.mock.calls[0]?.[0]).toBe(freshAgent)
+      expect(registeredSessions).toEqual(['eph_stale', 'eph_fresh'])
+      expect(unregisteredSessions).toEqual(['eph_stale', 'eph_fresh'])
+      expect(sessions.disposeEphemeral).toHaveBeenCalledWith(
+        'eph_fresh',
+        expect.any(String),
+        { archive: true },
+      )
+
+      // Cancelled before re-acquire exits cleanly without calling runner
+      const abortCtrl = new AbortController()
+      sessions.acquireAgent.mockImplementationOnce(async () => {
+        abortCtrl.abort()
+        return { sessionId: 'eph_aborted', agent: staleAgent }
+      })
+      await expect(
+        bus.executePeerAsk({
+          sessionId: 'sess_a',
+          to: 'Beta',
+          question: '取消前重获测试',
+          signal: abortCtrl.signal,
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
+      expect(runTurn).toHaveBeenCalledTimes(1)
+    } finally {
+      store.close()
+    }
+  })
 })

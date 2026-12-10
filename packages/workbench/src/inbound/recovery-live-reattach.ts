@@ -10,6 +10,7 @@ import {
   type LarkBotConfig,
   type LarkBotTransport,
   type LarkGroupConfig,
+  type SendLarkReplyResult,
 } from '@workmate/channel-lark'
 import { InboundMediaCache } from '../media-intake.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
@@ -121,6 +122,10 @@ export async function runLiveTurnReattach(
     const mCancelController = new AbortController()
     const mDecision: AgentDecision = { ...boundDecision, routeKey: member.routeKey }
     const memberOriginHuman = member.originHuman ?? batchOrigin.originHuman
+    const restoredFinalRound = Boolean(
+      member.peerCollabFinalRound || boundDecision.peerCollab?.finalRound,
+    )
+    const restoredHopIndex = member.peerCollabHopIndex ?? boundDecision.peerCollab?.hopCount
     const mActiveTurn = registry.registerActiveTurn({
       id: member.id,
       traceId: member.traceId || traceId,
@@ -148,10 +153,9 @@ export async function runLiveTurnReattach(
       intermediateSentCount: member.intermediateSentCount ?? 0,
       recoveryAttempts: member.recoveryAttempts ?? 0,
       gracefulRecoveryAttempts: member.gracefulRecoveryAttempts ?? 0,
-      ...(boundDecision.peerCollab?.finalRound ? { peerCollabFinalRound: true } : {}),
-      ...(boundDecision.peerCollab?.hopCount !== undefined
-        ? { peerCollabHopIndex: boundDecision.peerCollab.hopCount }
-        : {}),
+      ...(restoredFinalRound ? { peerCollabFinalRound: true } : {}),
+      ...(restoredHopIndex !== undefined ? { peerCollabHopIndex: restoredHopIndex } : {}),
+      ...(member.pendingHandoff ? { pendingHandoff: member.pendingHandoff } : {}),
       ...(memberOriginHuman ? { originHuman: memberOriginHuman } : {}),
     })
     return {
@@ -592,6 +596,7 @@ export async function deliverRecoveredCompletedTurn(
   const cardBot = bot ? resolveEffectiveCardBot(bot, effectiveGroupConfig) : undefined
   let sentMissedIntermediates = 0
   let finalSent = false
+  let sentReply: SendLarkReplyResult | undefined
   let sendError: unknown
   let targetRecalled = false
   if (effectiveCleanMissedReplies.length > 0 && bot && cardBot) {
@@ -620,12 +625,13 @@ export async function deliverRecoveredCompletedTurn(
             })
           : undefined
       try {
-        await transport.sendReply({
+        const res = await transport.sendReply({
           chatId: turn.chatId,
           replyToMessageId: turn.messageId,
           replyMode: turn.replyMode,
           ...(card ? { card } : { text: cleanPart, ...(post ? { post } : {}) }),
         })
+        if (res) sentReply = res
         sentMissedIntermediates += 1
       } catch (err) {
         if (isLarkMessageRecalledError(err)) {
@@ -668,12 +674,13 @@ export async function deliverRecoveredCompletedTurn(
           })
         : undefined
     try {
-      await transport.sendReply({
+      const res = await transport.sendReply({
         chatId: turn.chatId,
         replyToMessageId: turn.messageId,
         replyMode: turn.replyMode,
         ...(card ? { card } : { text, ...(post ? { post } : {}) }),
       })
+      if (res) sentReply = res
       finalSent = true
     } catch (err) {
       if (isLarkMessageRecalledError(err)) {
@@ -760,4 +767,47 @@ export async function deliverRecoveredCompletedTurn(
             ? `${prefix}（${text.length} 字）`
             : `${prefix}（阶段回复已发送）`,
   })
+
+  let stagedHandoff = turn.pendingHandoff
+  let stagedHopIndex = turn.peerCollabHopIndex ?? 0
+  for (const candidate of [...peerTurns, turn]) {
+    if (candidate.pendingHandoff) {
+      stagedHandoff = candidate.pendingHandoff
+      stagedHopIndex = candidate.peerCollabHopIndex ?? stagedHopIndex
+    }
+  }
+  if (stagedHandoff && bot && turn.inboundMsg && turn.sessionId && host.peerCollab) {
+    const recoveredBatchOrigin = resolveBatchOriginHuman(
+      [...peerTurns, turn].map((candidate) => candidate.originHuman),
+      (origin) =>
+        host.identity?.resolveCanonicalMemberId({
+          botId: bot.id,
+          ...(origin.openId ? { openId: origin.openId } : {}),
+          ...(origin.unionId ? { unionId: origin.unionId } : {}),
+        }).unionId,
+    )
+    const handoffOriginHuman = recoveredBatchOrigin.conflict
+      ? undefined
+      : recoveredBatchOrigin.originHuman
+    try {
+      await host.peerCollab.dispatchStagedHandoff({
+        bot,
+        transport,
+        msg: turn.inboundMsg,
+        decision: { replyMode: turn.replyMode },
+        pending: stagedHandoff,
+        traceId: turn.traceId || createTraceId(),
+        sessionId: turn.sessionId,
+        deliveredRouteKey: turn.routeKey,
+        ...(sentReply ? { sentReply } : {}),
+        replyText: text,
+        hopIndex: stagedHopIndex,
+        ...(handoffOriginHuman ? { originHuman: handoffOriginHuman } : {}),
+      })
+    } catch (err) {
+      host.ctx.logger.warn(
+        `[workmate][bot=${bot.id}][msg=${turn.messageId}] recovered completed turn staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
 }

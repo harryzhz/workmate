@@ -7,6 +7,11 @@ import {
   normalizeOriginHuman,
   parseOriginHumanJson,
 } from '../inbound/origin-human.js'
+import {
+  normalizePendingHandoffForPersistence,
+  parsePendingHandoffJson,
+  serializePendingHandoffForPersistence,
+} from '../peer/helpers.js'
 import type {
   LarkDreamRunState,
   LarkDreamSession,
@@ -989,6 +994,9 @@ export class RuntimeRepo {
       cot_id: string | null
       cot_message_id: string | null
       origin_human_json?: string | null
+      pending_handoff_json?: string | null
+      peer_collab_hop_index?: number | null
+      peer_collab_final_round?: number | null
     }>
     return rows.map((row) => {
       let inboundMsg: LarkPendingTurn['inboundMsg']
@@ -1019,6 +1027,12 @@ export class RuntimeRepo {
           ? row.interrupt_kind
           : undefined
       const originHuman = parseOriginHumanJson(row.origin_human_json)
+      const pendingHandoff = parsePendingHandoffJson(row.pending_handoff_json)
+      const peerCollabHopIndex =
+        row.peer_collab_hop_index !== null && row.peer_collab_hop_index !== undefined
+          ? Math.max(0, Math.floor(Number(row.peer_collab_hop_index)))
+          : undefined
+      const peerCollabFinalRound = Number(row.peer_collab_final_round ?? 0) === 1
       return {
         id: row.id,
         botId: row.bot_id,
@@ -1059,6 +1073,9 @@ export class RuntimeRepo {
         ...(row.cot_id ? { cotId: row.cot_id } : {}),
         ...(row.cot_message_id ? { cotMessageId: row.cot_message_id } : {}),
         ...(originHuman ? { originHuman } : {}),
+        ...(pendingHandoff ? { pendingHandoff } : {}),
+        ...(peerCollabHopIndex !== undefined ? { peerCollabHopIndex } : {}),
+        ...(peerCollabFinalRound ? { peerCollabFinalRound: true } : {}),
       }
     })
   }
@@ -1066,6 +1083,12 @@ export class RuntimeRepo {
   upsertPendingTurn(turn: LarkPendingTurn): LarkPendingTurn {
     const updatedAtMs = turn.updatedAtMs ?? Date.now()
     const normalizedOriginHuman = normalizeOriginHuman(turn.originHuman)
+    const normalizedPendingHandoff = normalizePendingHandoffForPersistence(turn.pendingHandoff)
+    const normalizedHopIndex =
+      turn.peerCollabHopIndex !== undefined && Number.isFinite(turn.peerCollabHopIndex)
+        ? Math.max(0, Math.floor(turn.peerCollabHopIndex))
+        : undefined
+    const normalizedFinalRound = Boolean(turn.peerCollabFinalRound)
     this.db
       .prepare(
         `INSERT INTO pending_turns (
@@ -1074,8 +1097,9 @@ export class RuntimeRepo {
            status, inbound_msg_json, sender_name, intermediate_sent_count, recovery_attempts,
            graceful_recovery_attempts, handoff_turns_json, updated_at_ms, interrupted_at_ms,
            last_activity_at_ms, interrupt_kind, target_turn, user_message_id, last_event_seq,
-           cot_id, cot_message_id, origin_human_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           cot_id, cot_message_id, origin_human_json, pending_handoff_json,
+           peer_collab_hop_index, peer_collab_final_round
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            bot_id = excluded.bot_id,
            chat_id = excluded.chat_id,
@@ -1105,7 +1129,10 @@ export class RuntimeRepo {
            last_event_seq = excluded.last_event_seq,
            cot_id = excluded.cot_id,
            cot_message_id = excluded.cot_message_id,
-           origin_human_json = excluded.origin_human_json`,
+           origin_human_json = excluded.origin_human_json,
+           pending_handoff_json = excluded.pending_handoff_json,
+           peer_collab_hop_index = excluded.peer_collab_hop_index,
+           peer_collab_final_round = excluded.peer_collab_final_round`,
       )
       .run(
         turn.id,
@@ -1138,10 +1165,16 @@ export class RuntimeRepo {
         turn.cotId ?? null,
         turn.cotMessageId ?? null,
         normalizedOriginHuman ? JSON.stringify(normalizedOriginHuman) : null,
+        serializePendingHandoffForPersistence(normalizedPendingHandoff),
+        normalizedHopIndex ?? null,
+        normalizedFinalRound ? 1 : 0,
       )
     return {
       ...turn,
       ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
+      ...(normalizedPendingHandoff ? { pendingHandoff: normalizedPendingHandoff } : {}),
+      ...(normalizedHopIndex !== undefined ? { peerCollabHopIndex: normalizedHopIndex } : {}),
+      ...(normalizedFinalRound ? { peerCollabFinalRound: true } : {}),
       updatedAtMs,
     }
   }

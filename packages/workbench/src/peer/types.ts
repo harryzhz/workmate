@@ -41,7 +41,7 @@ export interface PeerHandoffDispatchInput {
   readonly bot: LarkBotConfig
   readonly transport: LarkBotTransport
   readonly msg: InboundLarkMessage
-  readonly decision: AgentDecision
+  readonly decision: Pick<AgentDecision, 'replyMode'>
   readonly pending: PendingPeerHandoff
   readonly traceId: string
   readonly sessionId: string
@@ -49,6 +49,7 @@ export interface PeerHandoffDispatchInput {
   readonly sentReply?: SendLarkReplyResult
   readonly replyText: string
   readonly hopIndex: number
+  readonly originHuman?: PeerCollabOriginHuman
 }
 
 export type MultiMentionArbitrationResult =

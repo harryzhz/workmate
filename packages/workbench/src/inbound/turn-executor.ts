@@ -238,10 +238,14 @@ export class InboundTurnExecutor {
       intermediateSentCount: recovery?.previousIntermediateSentCount ?? 0,
       recoveryAttempts: recovery?.recoveryAttempts ?? 0,
       gracefulRecoveryAttempts: recovery?.gracefulRecoveryAttempts ?? 0,
-      ...(decision.peerCollab?.finalRound ? { peerCollabFinalRound: true } : {}),
-      ...(decision.peerCollab?.hopCount !== undefined
-        ? { peerCollabHopIndex: decision.peerCollab.hopCount }
+      ...(decision.peerCollab?.finalRound || recovery?.peerCollabFinalRound
+        ? { peerCollabFinalRound: true }
         : {}),
+      ...(recovery?.peerCollabHopIndex !== undefined
+        ? { peerCollabHopIndex: recovery.peerCollabHopIndex }
+        : decision.peerCollab?.hopCount !== undefined
+          ? { peerCollabHopIndex: decision.peerCollab.hopCount }
+          : {}),
       ...(originHuman ? { originHuman } : {}),
     })
   }
@@ -296,6 +300,7 @@ export class InboundTurnExecutor {
     } = options
 
     let trackedSessionId: string | undefined
+    let slotSessionId: string | undefined
     let trackedRouteKey = routedDecision.routeKey
     let boundDecision: AgentDecision = routedDecision
     let acquiredRef: AcquiredAgent | undefined
@@ -395,12 +400,13 @@ export class InboundTurnExecutor {
         return
       }
 
+      slotSessionId = trackedSessionId
       const slotOutcome = await this.acquireSessionBatchSlot({
         bot,
         msg,
         boundDecision,
         routerConfig,
-        trackedSessionId,
+        trackedSessionId: slotSessionId,
         trackedRouteKey,
         acquired,
         selfItem,
@@ -459,23 +465,25 @@ export class InboundTurnExecutor {
       })
       assertBatchNotCancelled(true)
 
+      const syncAcquired = (next: AcquiredAgent): void => {
+        acquiredRef = next
+        trackedSessionId = next.sessionId
+      }
+
       let activeAcquired = acquired
       if (
         typeof this.host.sessions.isAgentLive === 'function' &&
-        !this.host.sessions.isAgentLive(trackedSessionId, activeAcquired.agent)
+        !this.host.sessions.isAgentLive(activeAcquired.sessionId, activeAcquired.agent)
       ) {
-        activeAcquired = await this.host.sessions.acquireAgent(bot, msg, boundDecision, {
-          forceResumeSessionId: trackedSessionId,
+        activeAcquired = await this.reacquireEvictedAgent({
+          bot,
+          msg,
+          decision: boundDecision,
+          previous: activeAcquired,
+          batchItems,
           ...(senderName ? { senderName } : {}),
-          signal: this.host.shutdownSignal,
+          onAcquiredUpdated: syncAcquired,
         })
-        acquiredRef = activeAcquired
-        if (activeAcquired.sessionId !== trackedSessionId) {
-          for (const item of batchItems) {
-            item.activeTurn.sessionId = activeAcquired.sessionId
-            this.registry.persistActiveTurn(item.activeTurn)
-          }
-        }
       }
 
       const settlement = await this.executeBatchAndDeliver({
@@ -484,7 +492,9 @@ export class InboundTurnExecutor {
         msg,
         groupConfig,
         ...(resolvedChatName ? { resolvedChatName } : {}),
+        ...(senderName ? { senderName } : {}),
         acquired: activeAcquired,
+        onAcquiredUpdated: syncAcquired,
         getBatchItems: () => batchItems,
         selfItem,
         batchSize,
@@ -537,6 +547,7 @@ export class InboundTurnExecutor {
         ...(runtimeLease ? { runtimeLease } : {}),
         batchItems,
         ...(finishBatch ? { finishBatch } : {}),
+        ...(slotSessionId ? { slotSessionId } : {}),
         ...(trackedSessionId ? { trackedSessionId } : {}),
         trackedRouteKey,
         leaderRegistered,
@@ -1109,13 +1120,40 @@ export class InboundTurnExecutor {
     return { cancelled: false, boundDecision, trackedRouteKey, selfItem }
   }
 
+  private async reacquireEvictedAgent(options: {
+    readonly bot: LarkBotConfig
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly previous: AcquiredAgent
+    readonly batchItems: readonly QueuedWorkerTurnItem[]
+    readonly senderName?: string
+    readonly onAcquiredUpdated: (next: AcquiredAgent) => void
+  }): Promise<AcquiredAgent> {
+    const { bot, msg, decision, previous, batchItems, senderName, onAcquiredUpdated } = options
+    const nextAcquired = await this.host.sessions.acquireAgent(bot, msg, decision, {
+      forceResumeSessionId: previous.sessionId,
+      ...(senderName ? { senderName } : {}),
+      signal: this.host.shutdownSignal,
+    })
+    onAcquiredUpdated(nextAcquired)
+    if (nextAcquired.sessionId !== previous.sessionId) {
+      for (const item of batchItems) {
+        item.activeTurn.sessionId = nextAcquired.sessionId
+        this.registry.persistActiveTurn(item.activeTurn)
+      }
+    }
+    return nextAcquired
+  }
+
   private async executeBatchAndDeliver(options: {
     readonly bot: LarkBotConfig
     readonly transport: LarkBotTransport
     readonly msg: InboundLarkMessage
     readonly groupConfig: LarkGroupConfig | undefined
     readonly resolvedChatName?: string
+    readonly senderName?: string
     readonly acquired: AcquiredAgent
+    readonly onAcquiredUpdated: (next: AcquiredAgent) => void
     readonly getBatchItems: () => readonly QueuedWorkerTurnItem[]
     readonly selfItem: QueuedWorkerTurnItem
     readonly batchSize: number
@@ -1139,7 +1177,9 @@ export class InboundTurnExecutor {
       msg,
       groupConfig,
       resolvedChatName,
+      senderName,
       acquired,
+      onAcquiredUpdated,
       getBatchItems,
       selfItem,
       batchSize,
@@ -1158,15 +1198,16 @@ export class InboundTurnExecutor {
       queueWaitMs,
     } = options
     const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
+    let activeAcquired = acquired
     let batchItems = getBatchItems()
     let latestItem = batchItems[batchItems.length - 1] ?? selfItem
     let effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
 
     this.host.titleGuard.ensureCleanSessionTitle(
-      acquired.agent.session,
+      activeAcquired.agent.session,
       latestItem.msg,
       latestItem.decision.userText,
-      acquired.isNew,
+      activeAcquired.isNew,
     )
 
     const inboundBaseSummary = `${effectiveDecision.listenerName ? `监听「${effectiveDecision.listenerName}」` : effectiveDecision.trigger} → ${effectiveDecision.agentPreset} · ${effectiveDecision.workspaceName}`
@@ -1186,7 +1227,7 @@ export class InboundTurnExecutor {
       chatId: msg.chatId,
       ...chatName,
       routeKey: effectiveDecision.routeKey,
-      sessionId: acquired.sessionId,
+      sessionId: activeAcquired.sessionId,
       traceId: latestItem.traceId,
       kind: 'inbound',
       summary:
@@ -1200,17 +1241,54 @@ export class InboundTurnExecutor {
       transport,
       batchItems,
       effectiveDecision,
-      acquired.isNew,
+      activeAcquired.isNew,
       resolvedChatName,
-      acquired.sessionId,
-      acquired.agent.session,
+      activeAcquired.sessionId,
+      activeAcquired.agent.session,
     )
     assertBatchNotCancelled(true)
     batchItems = getBatchItems()
     latestItem = batchItems[batchItems.length - 1] ?? latestItem
     effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
     if (batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
-      return { dispose: acquired.disposeAfter, archive: false }
+      return { dispose: activeAcquired.disposeAfter, archive: false }
+    }
+
+    // Final synchronous live-agent guard right after async prompt hydration: if a
+    // hot-reload upgrade recycled or disposed the idle agent during `buildBatchPrompt`,
+    // re-acquire before synchronously invoking `agent.followup()` with zero `await` gap.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (
+        typeof this.host.sessions.isAgentLive !== 'function' ||
+        this.host.sessions.isAgentLive(activeAcquired.sessionId, activeAcquired.agent)
+      ) {
+        break
+      }
+      const prevSessionId = activeAcquired.sessionId
+      activeAcquired = await this.reacquireEvictedAgent({
+        bot,
+        msg: latestItem.msg,
+        decision: effectiveDecision,
+        previous: activeAcquired,
+        batchItems,
+        ...(senderName ? { senderName } : {}),
+        onAcquiredUpdated,
+      })
+      assertBatchNotCancelled(true)
+      batchItems = getBatchItems()
+      latestItem = batchItems[batchItems.length - 1] ?? latestItem
+      effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
+      if (batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
+        return { dispose: activeAcquired.disposeAfter, archive: false }
+      }
+      if (activeAcquired.sessionId !== prevSessionId) {
+        this.host.titleGuard.ensureCleanSessionTitle(
+          activeAcquired.agent.session,
+          latestItem.msg,
+          latestItem.decision.userText,
+          activeAcquired.isNew,
+        )
+      }
     }
 
     const envelope = assembleBatchExecutionEnvelope({
@@ -1226,7 +1304,7 @@ export class InboundTurnExecutor {
     })
     const { executingTurnCtx } = envelope
     const unregisterExecCtx = this.registry.registerExecutingTurnContext(
-      acquired.sessionId,
+      activeAcquired.sessionId,
       executingTurnCtx,
     )
     const cotController = isEligibleForNativeCot(effectiveDecision)
@@ -1236,8 +1314,8 @@ export class InboundTurnExecutor {
           msg: latestItem.msg,
           decision: effectiveDecision,
           activeTurn: latestItem.activeTurn,
-          sessionId: acquired.sessionId,
-          session: acquired.agent.session,
+          sessionId: activeAcquired.sessionId,
+          session: activeAcquired.agent.session,
           canPublish: () => !isSilenced() && !isBatchCancelled() && !this.host.isDisposed(),
         })
       : undefined
@@ -1256,8 +1334,8 @@ export class InboundTurnExecutor {
         bot,
         transport,
         decision: effectiveDecision,
-        sessionId: acquired.sessionId,
-        session: acquired.agent.session,
+        sessionId: activeAcquired.sessionId,
+        session: activeAcquired.agent.session,
         batchItems,
         latestItem,
         executingTurnCtx,
@@ -1268,13 +1346,18 @@ export class InboundTurnExecutor {
         onRoutePromoted,
         onUserMessageSubmitted: (userMessageId) => {
           for (const item of batchItems) {
-            item.activeTurn.sessionId = acquired.sessionId
+            item.activeTurn.sessionId = activeAcquired.sessionId
             item.activeTurn.userMessageId = userMessageId
             this.registry.persistActiveTurn(item.activeTurn)
           }
         },
       })
-      replyText = await runTurnAndCollectReply(this.host.ctx, acquired.agent, content, turnHooks)
+      replyText = await runTurnAndCollectReply(
+        this.host.ctx,
+        activeAcquired.agent,
+        content,
+        turnHooks,
+      )
       execMs = Math.max(0, Date.now() - execStartedMs)
     } finally {
       unregisterExecCtx()
@@ -1293,7 +1376,7 @@ export class InboundTurnExecutor {
       transport,
       groupConfig,
       ...(resolvedChatName ? { resolvedChatName } : {}),
-      acquired,
+      acquired: activeAcquired,
       batchItems,
       effectiveDecision,
       replyText,
@@ -1309,6 +1392,7 @@ export class InboundTurnExecutor {
     readonly runtimeLease?: ConcurrencyLease
     readonly batchItems: readonly QueuedWorkerTurnItem[]
     readonly finishBatch?: () => void
+    readonly slotSessionId?: string
     readonly trackedSessionId?: string
     readonly trackedRouteKey: string
     readonly leaderRegistered: boolean
@@ -1327,18 +1411,24 @@ export class InboundTurnExecutor {
       }
     }
     options.finishBatch?.()
+    const finishSessionId = options.slotSessionId ?? options.trackedSessionId
     let otherTurnsInFlight = false
-    if (options.trackedSessionId && options.leaderRegistered) {
-      otherTurnsInFlight = this.host.sessions.markTurnFinished(options.trackedSessionId)
+    if (finishSessionId && options.leaderRegistered) {
+      otherTurnsInFlight = this.host.sessions.markTurnFinished(finishSessionId)
     }
+    const disposeSessionId = options.trackedSessionId ?? options.slotSessionId
+    const disposeHasOtherInFlight =
+      disposeSessionId && disposeSessionId !== finishSessionId
+        ? (this.host.sessions.inFlightTurns.get(disposeSessionId) ?? 0) > 0
+        : otherTurnsInFlight
     if (
-      options.trackedSessionId &&
-      !otherTurnsInFlight &&
-      !this.registry.hasUnsettledTurnForSession(options.trackedSessionId) &&
+      disposeSessionId &&
+      !disposeHasOtherInFlight &&
+      !this.registry.hasUnsettledTurnForSession(disposeSessionId) &&
       options.shouldDisposeEphemeral
     ) {
       await this.host.sessions
-        .disposeEphemeral(options.trackedSessionId, options.trackedRouteKey, {
+        .disposeEphemeral(disposeSessionId, options.trackedRouteKey, {
           archive: options.shouldArchiveEphemeral,
         })
         .catch(() => {})

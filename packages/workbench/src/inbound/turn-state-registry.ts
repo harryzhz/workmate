@@ -258,6 +258,8 @@ export interface RecoveryRunContext {
   readonly totalRecoveryAttempts: number
   readonly previousIntermediateSentCount: number
   readonly handoffTurns?: readonly RouterHandoffTurn[]
+  readonly peerCollabFinalRound?: boolean
+  readonly peerCollabHopIndex?: number
   readonly startedAtMs: number
   /** Optional callback notifying recovery telemetry once `acquireAgent` resolves. */
   readonly onSessionAcquired?: (info: {
@@ -581,9 +583,14 @@ export class TurnStateRegistry {
     matching.sort((a, b) => a.startedAtMs - b.startedAtMs)
     const target = matching[matching.length - 1]!
     for (const turn of matching) {
+      const hadHandoff = Boolean(turn.pendingHandoff)
       turn.pendingHandoff = undefined
+      if (hadHandoff && turn !== target) {
+        this.persistActiveTurn(turn)
+      }
     }
     target.pendingHandoff = handoff
+    this.persistActiveTurn(target)
     return { matched: true, finalRoundBlocked: false, turnId: target.id }
   }
 
@@ -844,7 +851,11 @@ export class TurnStateRegistry {
       const chatType = turn.inboundMsg?.chatType ?? (turn.trigger === 'p2p' ? 'p2p' : 'group')
       const scope = this.getDisabledScope(turn.botId, chatType, turn.chatId)
       if (!scope) continue
+      const hadHandoff = Boolean(turn.pendingHandoff)
       transitionTurnLifecycle(turn, 'cancelled_disable', { disableScope: scope })
+      if (hadHandoff) {
+        this.persistActiveTurn(turn)
+      }
       cancelled += 1
       if (turn.cancelController && !turn.cancelController.signal.aborted) {
         abortedControllers.add(turn.cancelController)
@@ -937,7 +948,11 @@ export class TurnStateRegistry {
     for (const turn of this.activeTurns.values()) {
       if (turn.settled || turn.botId !== botId || turn.messageId !== messageId) continue
       matchedAny = true
+      const hadHandoff = Boolean(turn.pendingHandoff)
       transitionTurnLifecycle(turn, 'cancelled_recall')
+      if (hadHandoff) {
+        this.persistActiveTurn(turn)
+      }
       if (turn.cancelController && !turn.cancelController.signal.aborted) {
         turn.cancelController.abort(reason)
       }
@@ -1147,6 +1162,11 @@ export class TurnStateRegistry {
       ...(record.cotId ? { cotId: record.cotId } : {}),
       ...(record.cotMessageId ? { cotMessageId: record.cotMessageId } : {}),
       ...(record.originHuman ? { originHuman: record.originHuman } : {}),
+      ...(record.pendingHandoff ? { pendingHandoff: record.pendingHandoff } : {}),
+      ...(record.peerCollabHopIndex !== undefined
+        ? { peerCollabHopIndex: record.peerCollabHopIndex }
+        : {}),
+      ...(record.peerCollabFinalRound ? { peerCollabFinalRound: true } : {}),
       updatedAtMs: Date.now(),
     })
   }

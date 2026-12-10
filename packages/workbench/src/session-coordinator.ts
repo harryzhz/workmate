@@ -336,11 +336,14 @@ export class SessionCoordinator {
   }
 
   /**
-   * Returns false when an agent previously registered in the host `agents` registry
-   * has since been detached/evicted (e.g. by a post-hot-reload upgrade recycle while
-   * a follow-up turn was waiting on a session slot or concurrency lease).
+   * Returns false when an agent has been marked disposed (e.g. a legacy pre-reload
+   * bundle tearing down asynchronously before host registry detach) or was previously
+   * registered in the host `agents` registry and has since been detached/evicted.
    */
   isAgentLive(sessionId: string, agent: Agent): boolean {
+    if ((agent as { readonly disposed?: unknown }).disposed === true) {
+      return false
+    }
     if (!this.registryTrackedAgents.has(agent)) return true
     const sid = brandString<SessionId>(sessionId)
     const hostAgents = resolveHostAgents(this.host.ctx)
@@ -366,7 +369,11 @@ export class SessionCoordinator {
     const stashed = claimDetachedAgentHandle(dataDirKey, sessionId)
     const sid = brandString<SessionId>(sessionId)
     const hostAgents = resolveHostAgents(this.host.ctx)
-    const live = hostAgents.get?.(sid) ?? this.host.ctx.agents?.get?.(sid)
+    const rawLive = hostAgents.get?.(sid) ?? this.host.ctx.agents?.get?.(sid)
+    const live =
+      rawLive && (rawLive as { readonly disposed?: unknown }).disposed !== true
+        ? rawLive
+        : undefined
     if (!live) {
       if (stashed) {
         void stashed.dispose().catch(() => {})
@@ -603,7 +610,11 @@ export class SessionCoordinator {
       const reclaimedHandle = !actor.handle
         ? claimDetachedAgentHandle(this.host.dataDir ?? '', binding.sessionId)
         : undefined
-      const live = hostAgents.get?.(sessionId) ?? this.host.ctx.agents?.get?.(sessionId)
+      const rawLive = hostAgents.get?.(sessionId) ?? this.host.ctx.agents?.get?.(sessionId)
+      const live =
+        rawLive && (rawLive as { readonly disposed?: unknown }).disposed !== true
+          ? rawLive
+          : undefined
       if (reclaimedHandle) {
         if (live && reclaimedHandle.agent === live) {
           actor.handle = reclaimedHandle
