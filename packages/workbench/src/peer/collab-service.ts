@@ -293,27 +293,100 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     return this.localBus?.cancelSessionAsks(sessionId) ?? 0
   }
 
+  cancelTargetBotLocalAsks(input: {
+    readonly chatId: string
+    readonly targetBotId: string
+    readonly targetOpenId?: string
+    readonly threadAnchors?: readonly string[]
+    readonly reason?: string
+  }): number {
+    if (!this.localBus) return 0
+    return this.localBus.cancelTargetPeerAsks({
+      chatId: input.chatId,
+      targetBotId: input.targetBotId,
+      ...(input.targetOpenId ? { targetOpenId: input.targetOpenId } : {}),
+      ...(input.threadAnchors && input.threadAnchors.length > 0
+        ? { threadAnchors: input.threadAnchors }
+        : {}),
+      ...(input.reason ? { reason: input.reason } : {}),
+    }).cancelledCount
+  }
+
+  /**
+   * Maps a human sender's identity from `sourceBotId`'s Feishu app scope into
+   * `targetBotId`'s app scope via tenant-global `union_id`. Never leaks source
+   * bot's app-scoped `open_id` to a different bot app.
+   */
+  private resolveTargetBotSenderOpenId(
+    sourceBotId: string,
+    targetBotId: string,
+    senderOpenId?: string,
+    senderUnionId?: string,
+  ): string | undefined {
+    const cleanSourceOpenId = senderOpenId?.trim() || ''
+    if (sourceBotId === targetBotId) {
+      return cleanSourceOpenId || undefined
+    }
+    let unionId = senderUnionId?.trim() || ''
+    if (!unionId && cleanSourceOpenId) {
+      try {
+        const row = this.host.store.db
+          .prepare(
+            `SELECT union_id FROM telemetry_sender_profiles
+             WHERE bot_id = ? AND open_id = ? LIMIT 1`,
+          )
+          .get(sourceBotId, cleanSourceOpenId) as { union_id?: string } | undefined
+        if (row?.union_id?.trim()) unionId = row.union_id.trim()
+      } catch {
+        // Ignore lookup failure; fail-safe to undefined below.
+      }
+    }
+    if (!unionId) return undefined
+    try {
+      const mapped = this.host.store.db
+        .prepare(
+          `SELECT open_id FROM telemetry_sender_profiles
+           WHERE bot_id = ? AND union_id = ? AND sender_type != 'bot'
+           ORDER BY updated_at_ms DESC LIMIT 1`,
+        )
+        .get(targetBotId, unionId) as { open_id?: string } | undefined
+      return mapped?.open_id?.trim() || undefined
+    } catch {
+      return undefined
+    }
+  }
+
   async cancelThreadCollabCascade(input: {
     readonly excludeBotId: string
     readonly chatId: string
     readonly threadId?: string
     readonly rootId?: string
+    readonly replyToMessageId?: string
     readonly senderOpenId?: string
+    readonly senderUnionId?: string
   }): Promise<number> {
-    const anchor = input.rootId || input.threadId
-    let total = this.localBus?.cancelThreadAsks(input.chatId, anchor) ?? 0
+    const anchors = [input.rootId, input.threadId, input.replyToMessageId]
+      .map((v) => v?.trim() ?? '')
+      .filter(Boolean)
+    let total = this.localBus?.cancelThreadAsks(input.chatId, anchors) ?? 0
     const inbound = this.host.getInbound()
     if (typeof inbound.cancelThreadForBot === 'function') {
       for (const otherBot of this.host.store.listBots()) {
         if (otherBot.id === input.excludeBotId) continue
         const otherGroup = this.host.store.getGroup(otherBot.id, input.chatId)
         if (!otherGroup?.collab?.enabled) continue
+        const mappedSenderOpenId = this.resolveTargetBotSenderOpenId(
+          input.excludeBotId,
+          otherBot.id,
+          input.senderOpenId,
+          input.senderUnionId,
+        )
         const cancelled = await inbound.cancelThreadForBot({
           botId: otherBot.id,
           chatId: input.chatId,
           ...(input.threadId ? { threadId: input.threadId } : {}),
           ...(input.rootId ? { rootId: input.rootId } : {}),
-          ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+          ...(mappedSenderOpenId ? { senderOpenId: mappedSenderOpenId } : {}),
         })
         total += cancelled
       }
@@ -417,7 +490,23 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
 
     const effectiveScope: PeerStopScope =
       input.scope ?? (inferredAskId && !targetQuery ? 'ask' : 'all')
-    const threadAnchor = input.rootId || input.threadId || scopeInfo.threadId || scopeInfo.replyToMessageId
+    const threadAnchors = [
+      input.rootId,
+      input.threadId,
+      input.replyToMessageId,
+      scopeInfo.rootId,
+      scopeInfo.threadId,
+      scopeInfo.replyToMessageId,
+    ]
+      .map((v) => v?.trim() ?? '')
+      .filter(Boolean)
+    const threadAnchor =
+      input.rootId ||
+      input.threadId ||
+      input.replyToMessageId ||
+      scopeInfo.rootId ||
+      scopeInfo.threadId ||
+      scopeInfo.replyToMessageId
     const selfBot = this.host.store.getBot(scopeInfo.botId)
     const selfOpenId =
       this.host.connections.getTransport(scopeInfo.botId)?.state?.botOpenId?.trim() || undefined
@@ -515,7 +604,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
         ...(inferredAskId ? { askId: inferredAskId } : {}),
         ...(targetBotId ? { targetBotId } : {}),
         ...(targetOpenId ? { targetOpenId } : {}),
-        ...(threadAnchor ? { threadAnchor } : {}),
+        ...(threadAnchors.length > 0 ? { threadAnchors } : {}),
         reason: `精准停止单个协作伙伴「${targetName}」`,
       })
       cancelledAsks = askCancel.cancelledCount
@@ -526,12 +615,20 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     if ((effectiveScope === 'all' || effectiveScope === 'turn') && targetBotId) {
       const inbound = this.host.getInbound()
       if (typeof inbound.cancelThreadForBot === 'function') {
+        const mappedSenderOpenId = this.resolveTargetBotSenderOpenId(
+          scopeInfo.botId,
+          targetBotId,
+          input.senderOpenId,
+          input.senderUnionId,
+        )
+        const targetThreadId = input.threadId || scopeInfo.threadId
+        const targetRootId = input.rootId || scopeInfo.rootId || scopeInfo.replyToMessageId
         cancelledTurns = await inbound.cancelThreadForBot({
           botId: targetBotId,
           chatId: scopeInfo.chatId,
-          ...(input.threadId ? { threadId: input.threadId } : scopeInfo.threadId ? { threadId: scopeInfo.threadId } : {}),
-          ...(input.rootId ? { rootId: input.rootId } : {}),
-          ...(input.senderOpenId ? { senderOpenId: input.senderOpenId } : {}),
+          ...(targetThreadId ? { threadId: targetThreadId } : {}),
+          ...(targetRootId ? { rootId: targetRootId } : {}),
+          ...(mappedSenderOpenId ? { senderOpenId: mappedSenderOpenId } : {}),
         })
       }
     }
@@ -591,6 +688,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     readonly replyToMessageId?: string
     readonly replyInThread?: boolean
     readonly threadId?: string
+    readonly rootId?: string
     readonly routeKey?: string
   } {
     const facade = this.host.getFacade()
@@ -624,6 +722,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
           ...(ctxInfo.replyToMessageId ? { replyToMessageId: ctxInfo.replyToMessageId } : {}),
           ...(ctxInfo.replyInThread !== undefined ? { replyInThread: ctxInfo.replyInThread } : {}),
           ...(ctxInfo.threadId ? { threadId: ctxInfo.threadId } : {}),
+          ...(ctxInfo.rootId ? { rootId: ctxInfo.rootId } : {}),
           ...(ctxInfo.routeKey ? { routeKey: ctxInfo.routeKey } : {}),
         }
       }
@@ -648,6 +747,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
         ...(ctxInfo.replyToMessageId ? { replyToMessageId: ctxInfo.replyToMessageId } : {}),
         ...(ctxInfo.replyInThread !== undefined ? { replyInThread: ctxInfo.replyInThread } : {}),
         ...(ctxInfo.threadId ? { threadId: ctxInfo.threadId } : {}),
+        ...(ctxInfo.rootId ? { rootId: ctxInfo.rootId } : {}),
         ...(ctxInfo.routeKey ? { routeKey: ctxInfo.routeKey } : {}),
       }
     }
@@ -668,6 +768,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
       ...(ctxInfo.replyToMessageId ? { replyToMessageId: ctxInfo.replyToMessageId } : {}),
       ...(ctxInfo.replyInThread !== undefined ? { replyInThread: ctxInfo.replyInThread } : {}),
       ...(ctxInfo.threadId ? { threadId: ctxInfo.threadId } : {}),
+      ...(ctxInfo.rootId ? { rootId: ctxInfo.rootId } : {}),
       ...(ctxInfo.routeKey ? { routeKey: ctxInfo.routeKey } : {}),
     }
   }
@@ -1280,16 +1381,48 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     )
     if (!history || history.length === 0) return {}
 
-    const allowedPeerOpenIds = new Set(
-      group.collab.peers.map((p) => p.openId.trim()).filter(Boolean),
-    )
+    const allowedPeerOpenIds = new Set<string>()
+    const participantCanonicalKeyById = new Map<string, string>()
+    const statuses = this.host.connections.listBotStatuses()
+    const bots = this.host.store.listBots()
+
+    for (const peer of group.collab.peers) {
+      const peerOpenId = peer.openId.trim()
+      const local = findLocalBotByPeer(peer, statuses, bots)
+      const peerAppId = peer.larkAppId?.trim() || local?.bot.larkAppId?.trim() || ''
+      const peerLocalBotId = peer.localBotId?.trim() || local?.bot.id || ''
+      const canonicalKey = peerLocalBotId
+        ? `bot:${peerLocalBotId}`
+        : peerAppId
+          ? `app:${peerAppId}`
+          : peerOpenId
+            ? `open:${peerOpenId}`
+            : ''
+      if (!canonicalKey) continue
+      if (peerOpenId) {
+        allowedPeerOpenIds.add(peerOpenId)
+        participantCanonicalKeyById.set(peerOpenId, canonicalKey)
+      }
+      if (peerAppId) {
+        participantCanonicalKeyById.set(peerAppId, canonicalKey)
+      }
+    }
+
+    const selfBotOpenId = transport.state?.botOpenId?.trim() || msg.botOpenId?.trim() || ''
+    const selfCanonicalKey = `bot:${bot.id}`
+    if (selfBotOpenId) {
+      participantCanonicalKeyById.set(selfBotOpenId, selfCanonicalKey)
+    }
+    if (bot.larkAppId.trim()) {
+      participantCanonicalKeyById.set(bot.larkAppId.trim(), selfCanonicalKey)
+    }
+
     const remotePriorHops = countPriorPeerCollabHops(history, {
       currentMessageId: msg.messageId,
       ...(msg.senderOpenId ? { currentSenderOpenId: msg.senderOpenId } : {}),
       allowedPeerOpenIds,
-      ...(transport.state?.botOpenId || msg.botOpenId
-        ? { selfBotOpenId: transport.state?.botOpenId ?? msg.botOpenId }
-        : {}),
+      ...(selfBotOpenId ? { selfBotOpenId } : {}),
+      participantCanonicalKeyById,
     })
     const originHuman = findLastHumanSenderInHistory(history)
 
@@ -1582,6 +1715,24 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
   async dispatchStagedHandoff(input: PeerHandoffDispatchInput): Promise<void> {
     const { bot, transport, msg, decision, pending, traceId, sessionId, deliveredRouteKey, sentReply } =
       input
+    const sentThreadId = sentReply?.threadId?.trim() || undefined
+    const sentRootId = sentReply?.rootId?.trim() || undefined
+    const sentMessageId = sentReply?.messageId?.trim() || undefined
+    const msgRootId = msg.rootId?.trim() || undefined
+    const msgThreadId = msg.threadId?.trim() || undefined
+    const msgId = msg.messageId?.trim() || undefined
+    const rootOrExisting = sentRootId || msgRootId
+    const replyInThread = Boolean(
+      sentThreadId || msgThreadId || decision.replyMode === 'new-topic',
+    )
+    const replyToMessageId = rootOrExisting || sentMessageId || msgId
+    const threadAnchor =
+      sentThreadId ||
+      sentRootId ||
+      msgRootId ||
+      msgThreadId ||
+      (replyInThread ? sentMessageId || msgId : undefined) ||
+      resolvePeerCollabThreadAnchor(msg)
 
     if (pending.mode === 'local' && this.localHandoffHandler) {
       const startedMs = Date.now()
@@ -1596,8 +1747,7 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
             ...(pending.targetLocalBotId ? { toBotId: pending.targetLocalBotId } : {}),
             toOpenId: pending.targetOpenId,
             chatId: msg.chatId,
-            threadAnchor:
-              sentReply?.threadId || sentReply?.rootId || resolvePeerCollabThreadAnchor(msg),
+            threadAnchor,
             traceId,
             hopCount: input.hopIndex,
             status: 'ok',
@@ -1613,14 +1763,6 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
         )
       }
     }
-
-    const rootOrExisting = sentReply?.rootId || msg.rootId
-    const replyInThread = Boolean(
-      sentReply?.threadId || msg.threadId || decision.replyMode === 'new-topic',
-    )
-    const replyToMessageId = rootOrExisting || sentReply?.messageId || msg.messageId
-    const threadAnchor =
-      sentReply?.threadId || sentReply?.rootId || resolvePeerCollabThreadAnchor(msg)
 
     await this.dispatchFeishuHandoff({
       bot,

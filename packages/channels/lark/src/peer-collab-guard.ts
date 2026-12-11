@@ -42,14 +42,41 @@ export type BotDirectMentionVerdict =
         | 'peer_collab_hop_limit'
     }
 
+export const TOP_LEVEL_PEER_COLLAB_ANCHOR_PREFIX = 'chat:'
+export const TOP_LEVEL_PEER_COLLAB_ANCHOR_SUFFIX = ':top'
+
+export function formatTopLevelPeerCollabAnchor(chatId: string): string {
+  return `${TOP_LEVEL_PEER_COLLAB_ANCHOR_PREFIX}${chatId.trim()}${TOP_LEVEL_PEER_COLLAB_ANCHOR_SUFFIX}`
+}
+
+export function isTopLevelPeerCollabAnchor(anchor: string): boolean {
+  const clean = anchor.trim()
+  return (
+    clean.startsWith(TOP_LEVEL_PEER_COLLAB_ANCHOR_PREFIX) &&
+    clean.endsWith(TOP_LEVEL_PEER_COLLAB_ANCHOR_SUFFIX) &&
+    clean.length >
+      TOP_LEVEL_PEER_COLLAB_ANCHOR_PREFIX.length + TOP_LEVEL_PEER_COLLAB_ANCHOR_SUFFIX.length
+  )
+}
+
 /**
  * Canonical thread anchor used to scope peer-collaboration hop counting and
  * human-message resets within a group conversation.
+ *
+ * For non-thread top-level group bot mentions (no `rootId` and no `threadId`),
+ * falls back to a chat-wide top-level anchor (`chat:<chatId>:top`) so top-level
+ * bot-to-bot mentions cannot reset their own hop counter on every message ID.
  */
 export function resolvePeerCollabThreadAnchor(
-  msg: Pick<BotMentionGuardMessageLike, 'rootId' | 'threadId' | 'messageId'>,
+  msg: Pick<BotMentionGuardMessageLike, 'rootId' | 'threadId' | 'messageId'> & {
+    readonly chatId?: string
+  },
 ): string {
-  return msg.rootId?.trim() || msg.threadId?.trim() || msg.messageId.trim()
+  const threaded = msg.rootId?.trim() || msg.threadId?.trim()
+  if (threaded) return threaded
+  const chatId = msg.chatId?.trim()
+  if (chatId) return formatTopLevelPeerCollabAnchor(chatId)
+  return msg.messageId.trim()
 }
 
 export function findCollabPeer(

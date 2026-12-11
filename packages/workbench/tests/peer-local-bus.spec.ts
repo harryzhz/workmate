@@ -1237,4 +1237,400 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       store.close()
     }
   })
+
+  it('closes peer ask concurrency TOCTOU under 8 concurrent slow calls (4 allowed, 4 rejected with 429) and enforces fail-closed target validation (403)', async () => {
+    const store = createTempStore()
+    try {
+      const { botB } = seedTwoLocalBots(store)
+
+      const transportA = {
+        state: { botOpenId: 'ou_alpha' },
+        listMessages: vi.fn(async () => []),
+      } as unknown as LarkBotTransport
+      const transportB = {
+        state: { botOpenId: 'ou_beta' },
+        // Slow listMessages simulates slow resolveOriginHumanForTargetBot async window
+        listMessages: vi.fn(async () => {
+          await new Promise((r) => setTimeout(r, 50))
+          return []
+        }),
+      } as unknown as LarkBotTransport
+      const transportC = {
+        state: { botOpenId: 'ou_gamma' },
+        listMessages: vi.fn(async () => []),
+      } as unknown as LarkBotTransport
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+          { botId: 'bot-c', larkAppId: 'cli_c', name: 'Gamma', enabled: true, connected: true, botOpenId: 'ou_gamma', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) =>
+          id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : id === 'bot-c' ? transportC : undefined,
+        ),
+        transportFor: vi.fn((b: { id: string }) =>
+          b.id === 'bot-b' ? transportB : b.id === 'bot-c' ? transportC : transportA,
+        ),
+      }
+      const facade = {
+        resolveCliSessionIdentity: vi.fn((sid?: string) => ({
+          provided: Boolean(sid),
+          canonicalSessionId: sid,
+        })),
+        resolveAgentContext: vi.fn(() => ({
+          bound: true,
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          rootId: 'om_root_conc',
+          threadId: 'omt_conc',
+          replyToMessageId: 'om_root_conc',
+          replyInThread: true,
+        })),
+      }
+      const inbound = {
+        getExecutingTurnContext: vi.fn(() => ({
+          botId: 'bot-a',
+          larkAppId: 'cli_a',
+          chatId: 'oc_team',
+          chatType: 'group',
+          senderOpenId: 'ou_unknown_user',
+          senderType: 'user',
+          routeKey: 'cli_a:oc_team:om_root_conc',
+          messageId: 'om_root_conc',
+          rootId: 'om_root_conc',
+          threadId: 'omt_conc',
+          replyMode: 'new-topic',
+          replyToMessageId: 'om_root_conc',
+          replyInThread: true,
+        })),
+        registerEphemeralExecutingContext: vi.fn(() => () => {}),
+        getSessionCancelSignal: vi.fn(() => undefined),
+      }
+      let seq = 0
+      const sessions = {
+        acquireAgent: vi.fn(async () => {
+          seq += 1
+          return { sessionId: `eph_conc_${seq}`, agent: { session: { id: `eph_conc_${seq}` } } }
+        }),
+        disposeEphemeral: vi.fn(async () => {}),
+      }
+
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: sessions as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+        runTurn: async () => {
+          await new Promise((r) => setTimeout(r, 30))
+          return 'ok'
+        },
+      })
+      collabService.attachLocalBus(bus)
+
+      // 1. Fire 8 concurrent peer asks simultaneously while resolveOriginHumanForTargetBot awaits 50ms:
+      // strictly 4 succeed and 4 fail immediately with HTTP 429 peer_ask_concurrency_limit.
+      const settled = await Promise.allSettled(
+        Array.from({ length: 8 }, (_, idx) =>
+          bus.executePeerAsk({
+            sessionId: 'sess_a',
+            to: 'Beta',
+            question: `并发探测 #${idx + 1}`,
+            enforceCliScope: true,
+          }),
+        ),
+      )
+      const fulfilled = settled.filter((r) => r.status === 'fulfilled')
+      const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      expect(fulfilled).toHaveLength(4)
+      expect(rejected).toHaveLength(4)
+      for (const rej of rejected) {
+        expect(rej.reason).toMatchObject({ code: 'peer_ask_concurrency_limit', status: 429 })
+      }
+      expect(bus.activeAskCount).toBe(0)
+
+      // 2. Fail-closed target group / collab / reciprocal whitelist checks (all 403):
+      // 2a. Target bot has NO group config for chatId
+      store.deleteGroup(botB.id, 'oc_team')
+      await expect(
+        bus.executePeerAsk({
+          sessionId: 'sess_a',
+          to: 'Beta',
+          question: '未配置群测试',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_target_group_disabled', status: 403 })
+
+      // 2b. Target group exists but collab is disabled
+      store.upsertGroup({
+        botId: botB.id,
+        chatId: 'oc_team',
+        enabled: true,
+        collab: { enabled: false, maxHops: 4, peers: [] },
+      })
+      await expect(
+        bus.executePeerAsk({
+          sessionId: 'sess_a',
+          to: 'Beta',
+          question: '对端关协作测试',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_target_collab_disabled', status: 403 })
+
+      // 2c. Target group has collab enabled, but source bot is NOT in reciprocal peers whitelist
+      store.upsertGroup({
+        botId: botB.id,
+        chatId: 'oc_team',
+        enabled: true,
+        collab: {
+          enabled: true,
+          maxHops: 4,
+          peers: [{ openId: 'ou_gamma', larkAppId: 'cli_c', localBotId: 'bot-c', name: 'Gamma' }],
+        },
+      })
+      await expect(
+        bus.executePeerAsk({
+          sessionId: 'sess_a',
+          to: 'Beta',
+          question: '无互信白名单测试',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_not_whitelisted', status: 403 })
+
+      // 2d. Reciprocal peer exists with allowAsk: false
+      store.upsertGroup({
+        botId: botB.id,
+        chatId: 'oc_team',
+        enabled: true,
+        collab: {
+          enabled: true,
+          maxHops: 4,
+          peers: [
+            {
+              openId: 'ou_alpha',
+              larkAppId: 'cli_a',
+              localBotId: 'bot-a',
+              name: 'Alpha',
+              allowAsk: false,
+            },
+          ],
+        },
+      })
+      await expect(
+        bus.executePeerAsk({
+          sessionId: 'sess_a',
+          to: 'Beta',
+          question: '禁问测试',
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({ code: 'peer_ask_disabled', status: 403 })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('matches mixed omt_/om_ threadAnchors on cancel/stop, maps cross-bot senderOpenId via unionId, and avoids false collab errors in non-collab groups', async () => {
+    const store = createTempStore()
+    try {
+      const { botA, botB } = seedTwoLocalBots(store)
+      store.upsertSenderProfile({
+        botId: 'bot-a',
+        openId: 'ou_human_in_a',
+        unionId: 'on_human_u1',
+        name: 'Alex',
+        senderType: 'user',
+      })
+      store.upsertSenderProfile({
+        botId: 'bot-b',
+        openId: 'ou_human_in_b',
+        unionId: 'on_human_u1',
+        name: 'Alex',
+        senderType: 'user',
+      })
+      // Non-collab group for botA
+      const plainGroup = store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_plain',
+        chatName: '普通群',
+        enabled: true,
+        collab: { enabled: false, maxHops: 4, peers: [] },
+      })
+
+      const transportA = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+      const transportB = { state: { botOpenId: 'ou_beta' } } as unknown as LarkBotTransport
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: 'bot-a', larkAppId: 'cli_a', name: 'Alpha', enabled: true, connected: true, botOpenId: 'ou_alpha', activeBindings: 1 },
+          { botId: 'bot-b', larkAppId: 'cli_b', name: 'Beta', enabled: true, connected: true, botOpenId: 'ou_beta', activeBindings: 0 },
+        ]),
+        getTransport: vi.fn((id: string) => (id === 'bot-a' ? transportA : id === 'bot-b' ? transportB : undefined)),
+        transportFor: vi.fn((b: { id: string }) => (b.id === 'bot-b' ? transportB : transportA)),
+      }
+      const facade = {
+        resolveCliSessionIdentity: vi.fn((sid?: string) => ({
+          provided: Boolean(sid),
+          canonicalSessionId: sid,
+        })),
+        resolveAgentContext: vi.fn(() => ({
+          bound: true,
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          rootId: 'om_root_mix',
+          threadId: 'omt_mix',
+          replyToMessageId: 'om_root_mix',
+          replyInThread: true,
+        })),
+      }
+      const cancelThreadCalls: Array<Record<string, unknown>> = []
+      const inbound = {
+        getExecutingTurnContext: vi.fn(() => ({
+          botId: 'bot-a',
+          larkAppId: 'cli_a',
+          chatId: 'oc_team',
+          chatType: 'group',
+          senderOpenId: 'ou_human_in_a',
+          senderUnionId: 'on_human_u1',
+          senderType: 'user',
+          routeKey: 'cli_a:oc_team:om_root_mix',
+          messageId: 'om_root_mix',
+          rootId: 'om_root_mix',
+          threadId: 'omt_mix',
+          replyMode: 'new-topic',
+          replyToMessageId: 'om_root_mix',
+          replyInThread: true,
+        })),
+        registerEphemeralExecutingContext: vi.fn(() => () => {}),
+        getSessionCancelSignal: vi.fn(() => undefined),
+        cancelThreadForBot: vi.fn(async (req: Record<string, unknown>) => {
+          cancelThreadCalls.push(req)
+          return 0
+        }),
+      }
+      const sessions = {
+        acquireAgent: vi.fn(async () => ({
+          sessionId: 'eph_mix',
+          agent: { session: { id: 'eph_mix' } },
+        })),
+        disposeEphemeral: vi.fn(async () => {}),
+      }
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+      const bus = new LocalPeerBus({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        sessions: sessions as never,
+        shutdownSignal: new AbortController().signal,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+        getCollabService: () => collabService,
+        runTurn: (_agent, _content, opts) =>
+          new Promise<string>((_resolve, reject) => {
+            if (opts.cancelSignal.aborted) {
+              reject(opts.cancelSignal.reason ?? new Error('aborted'))
+              return
+            }
+            opts.cancelSignal.addEventListener(
+              'abort',
+              () => reject(opts.cancelSignal.reason ?? new Error('aborted')),
+              { once: true },
+            )
+          }),
+      })
+      collabService.attachLocalBus(bus)
+
+      // 1. Start ask with threadId='omt_mix', rootId='om_root_mix' -> cancel using ONLY rootId='om_root_mix'
+      const ask1 = bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '混合锚点测试 1',
+        enforceCliScope: true,
+      })
+      await vi.waitFor(() => expect(bus.activeAskCount).toBe(1))
+      // Cascade cancel passes ONLY rootId (while ask.threadAnchor is 'omt_mix') AND source senderOpenId
+      const cascaded = await collabService.cancelThreadCollabCascade({
+        excludeBotId: 'bot-a',
+        chatId: 'oc_team',
+        rootId: 'om_root_mix',
+        senderOpenId: 'ou_human_in_a',
+      })
+      expect(cascaded).toBe(1)
+      await expect(ask1).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
+      // Verify cross-bot cancel mapped senderOpenId to target bot's app scope (NOT leaking ou_human_in_a!)
+      const betaCall = cancelThreadCalls.find((c) => c.botId === 'bot-b')
+      expect(betaCall?.senderOpenId).toBe('ou_human_in_b')
+      // Gamma has no profile for on_human_u1 -> senderOpenId omitted (never leaked ou_human_in_a!)
+      const gammaCall = cancelThreadCalls.find((c) => c.botId === 'bot-c')
+      expect(gammaCall?.senderOpenId).toBeUndefined()
+
+      // 2. Start ask again -> stop target bot using ONLY rootId='om_root_mix' via cancelTargetBotLocalAsks
+      const ask2 = bus.executePeerAsk({
+        sessionId: 'sess_a',
+        to: 'Beta',
+        question: '混合锚点测试 2',
+        enforceCliScope: true,
+      })
+      await vi.waitFor(() => expect(bus.activeAskCount).toBe(1))
+      const stoppedTargetAsks = collabService.cancelTargetBotLocalAsks({
+        chatId: 'oc_team',
+        targetBotId: botB.id,
+        threadAnchors: ['om_root_mix'],
+      })
+      expect(stoppedTargetAsks).toBe(1)
+      await expect(ask2).rejects.toMatchObject({ code: 'peer_ask_cancelled' })
+
+      // 3. Non-collab group `@Alpha /stop 停一下` stops current turn instead of throwing collab_disabled!
+      const cancelRouteTurns = vi.fn(async () => ({ cancelledTurns: 1, cancelledAgent: false }))
+      const stopTargetPeer = vi.fn(async (req) => collabService.stopSinglePeer(req))
+      const plainReplies: string[] = []
+      await handleSlashCommand(
+        {
+          ctx: { agents: { get: () => undefined } } as never,
+          store,
+          runtimes: { list: vi.fn(async () => []) } as never,
+          unbindRoute: vi.fn(async () => false),
+          cancelRouteTurns,
+          stopTargetPeer,
+          sessionWebUrl: (sid) => `http://localhost/s/${sid}`,
+          runTurn: vi.fn(async () => ''),
+        },
+        {
+          bot: botA,
+          group: plainGroup,
+          chatId: 'oc_plain',
+          chatType: 'group',
+          senderOpenId: 'ou_human_in_a',
+          senderType: 'user',
+          command: { name: 'stop', args: '停一下' },
+          routeKey: 'cli_a:oc_plain:om_1',
+          workingDir: tmpdir(),
+          workspaceName: 'demo',
+          reply: async (text) => {
+            plainReplies.push(text)
+          },
+        },
+      )
+      expect(stopTargetPeer).not.toHaveBeenCalled()
+      expect(cancelRouteTurns).toHaveBeenCalledTimes(1)
+      expect(plainReplies).toEqual(['已停止当前任务。'])
+    } finally {
+      store.close()
+    }
+  })
 })

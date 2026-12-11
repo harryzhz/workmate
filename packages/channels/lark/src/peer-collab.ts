@@ -76,11 +76,25 @@ export function countPriorPeerCollabHops(
     readonly currentSenderOpenId?: string
     readonly allowedPeerOpenIds: ReadonlySet<string>
     readonly selfBotOpenId?: string
+    /**
+     * Maps participant ID aliases (e.g. app-scoped `open_id` `ou_*` and
+     * Feishu `im.message.list` bot `app_id` `cli_*`) to a single canonical
+     * participant key so history runs collapse accurately without off-by-one.
+     */
+    readonly participantCanonicalKeyById?: ReadonlyMap<string, string>
   },
 ): number {
   const participantIds = new Set<string>(options.allowedPeerOpenIds)
   if (options.selfBotOpenId?.trim()) participantIds.add(options.selfBotOpenId.trim())
   if (options.currentSenderOpenId?.trim()) participantIds.add(options.currentSenderOpenId.trim())
+
+  const resolveCanonical = (rawId: string | undefined): string | undefined => {
+    const clean = rawId?.trim()
+    if (!clean) return undefined
+    const mapped = options.participantCanonicalKeyById?.get(clean)
+    if (mapped) return mapped
+    return participantIds.has(clean) ? clean : undefined
+  }
 
   let lastHumanIdx = -1
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -102,17 +116,18 @@ export function countPriorPeerCollabHops(
     if (item.msgType === 'file' || item.msgType === 'image' || item.msgType === 'sticker') {
       continue
     }
-    const senderId = item.senderOpenId?.trim()
-    if (!senderId || !participantIds.has(senderId)) continue
-    if (speakerRuns[speakerRuns.length - 1] !== senderId) {
-      speakerRuns.push(senderId)
+    const canonical = resolveCanonical(item.senderOpenId)
+    if (!canonical) continue
+    if (speakerRuns[speakerRuns.length - 1] !== canonical) {
+      speakerRuns.push(canonical)
     }
   }
 
   if (!sawCurrent && options.currentSenderOpenId?.trim()) {
-    const curSender = options.currentSenderOpenId.trim()
-    if (speakerRuns[speakerRuns.length - 1] !== curSender) {
-      speakerRuns.push(curSender)
+    const curCanonical =
+      resolveCanonical(options.currentSenderOpenId) ?? options.currentSenderOpenId.trim()
+    if (speakerRuns[speakerRuns.length - 1] !== curCanonical) {
+      speakerRuns.push(curCanonical)
     }
   }
 
@@ -198,6 +213,10 @@ export function isBareCollabCancelMessage(
   return parseBareCollabCancelCommand(msg)?.mode === 'all'
 }
 
+export function isPeerAskIdTarget(target: string): boolean {
+  return /^ask_[a-z0-9-]+$/i.test(target.trim())
+}
+
 /**
  * Checks whether a single-agent stop target string matches the given bot
  * identity (bot id, display name, or bot OpenID, case-insensitive for id/name).
@@ -219,33 +238,47 @@ export type MentionedStopResolution =
   | { readonly role: 'ignore_target_duplicate' }
 
 /**
- * Resolves multi-mention `/stop` or `/cancel` messages such as `@Lead /stop @Worker`:
- * - When only one bot is mentioned (e.g. `@Worker /stop` or `/stop @Worker`) with
- *   no target argument, stops self.
+ * Resolves multi-mention `/stop` or `/cancel` messages such as `@Lead /stop @Worker`
+ * or `@Alpha @Beta /stop`:
+ * - When leading mention(s) precede `/stop` with no target argument (e.g. `@Worker /stop`
+ *   or `@Alpha @Beta /stop`), each leading mentioned bot stops itself (`self`).
  * - When a leading `@Lead /stop @Worker` mentions another target after the slash
- *   command, `@Lead` delegates targeted stop to `@Worker` while `@Worker` ignores
- *   the duplicate delivery to avoid double replies.
+ *   command, `@Lead` delegates targeted stop to `@Worker` while `@Worker` (and any
+ *   extra leading bot mentions) ignore the duplicate delivery to avoid double replies.
  */
 export function resolveMentionedStopCommand(input: {
   readonly msg: Pick<InboundLarkMessage, 'text' | 'mentions' | 'botOpenId'>
   readonly commandArgs: string
   readonly selfBotOpenId?: string
+  readonly collabPeerOpenIds?: ReadonlySet<string>
 }): MentionedStopResolution {
   const selfOpenId = (input.selfBotOpenId || input.msg.botOpenId || '').trim()
   const rawArgs = input.commandArgs.trim()
+  const slashIdx = input.msg.text.search(/\/(?:cancel|stop)\b/i)
+
+  const leadingMentions =
+    slashIdx > 0
+      ? input.msg.mentions
+          .map((m) => ({ mention: m, idx: input.msg.text.indexOf(m.key) }))
+          .filter((entry) => entry.idx >= 0 && entry.idx < slashIdx)
+          .sort((a, b) => a.idx - b.idx)
+      : []
+
+  const selfMention = selfOpenId
+    ? input.msg.mentions.find((m) => m.openId === selfOpenId)
+    : undefined
+  const selfIdx = selfMention ? input.msg.text.indexOf(selfMention.key) : -1
+  const selfIsTrailingOnly =
+    Boolean(selfOpenId) &&
+    slashIdx > 0 &&
+    selfIdx > slashIdx &&
+    leadingMentions.some((entry) => entry.mention.openId !== selfOpenId)
+
+  if (selfIsTrailingOnly) {
+    return { role: 'ignore_target_duplicate' }
+  }
+
   if (!rawArgs) {
-    // Check if the slash command appeared after another mention and self is only in argument position.
-    const slashIdx = input.msg.text.search(/\/(?:cancel|stop)\b/i)
-    if (slashIdx > 0 && selfOpenId && input.msg.mentions.length > 1) {
-      const selfMention = input.msg.mentions.find((m) => m.openId === selfOpenId)
-      const selfIdx = selfMention ? input.msg.text.indexOf(selfMention.key) : -1
-      const hasLeadingMention = input.msg.mentions.some(
-        (m) => m.openId !== selfOpenId && input.msg.text.indexOf(m.key) >= 0 && input.msg.text.indexOf(m.key) < slashIdx,
-      )
-      if (selfIdx > slashIdx && hasLeadingMention) {
-        return { role: 'ignore_target_duplicate' }
-      }
-    }
     return { role: 'self' }
   }
 
@@ -253,10 +286,28 @@ export function resolveMentionedStopCommand(input: {
   const matchedMention = input.msg.mentions.find(
     (m) => m.key === rawArgs || rawArgs.includes(m.key),
   )
+  if (matchedMention && selfOpenId && matchedMention.openId === selfOpenId) {
+    return { role: 'self' }
+  }
+
+  const delegatingLeadingMentions = input.collabPeerOpenIds
+    ? leadingMentions.filter(
+        (entry) =>
+          Boolean(entry.mention.openId) &&
+          (entry.mention.openId === selfOpenId || input.collabPeerOpenIds!.has(entry.mention.openId!)),
+      )
+    : leadingMentions
+
+  if (
+    selfOpenId &&
+    delegatingLeadingMentions.length > 1 &&
+    delegatingLeadingMentions[0]!.mention.openId &&
+    delegatingLeadingMentions[0]!.mention.openId !== selfOpenId
+  ) {
+    return { role: 'ignore_target_duplicate' }
+  }
+
   if (matchedMention) {
-    if (selfOpenId && matchedMention.openId === selfOpenId) {
-      return { role: 'self' }
-    }
     const target = matchedMention.openId?.trim() || matchedMention.name?.trim() || rawArgs
     return { role: 'delegate', target }
   }

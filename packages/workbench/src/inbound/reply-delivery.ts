@@ -20,11 +20,14 @@ import {
   closeOrphanCotBubble,
   type TurnCotFinishStatus,
 } from '../cot-stream-controller.js'
+import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
+import { normalizeOriginHuman, resolveBatchOriginHuman } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import { extractOriginHumanFromExecutingContext } from './turn-execution-envelope.js'
 import {
   canSilenceTurnBatch,
   disabledCancelSummary,
@@ -359,6 +362,7 @@ export class TurnReplyDelivery {
     readonly queueWaitMs?: number
     readonly execMs?: number
     readonly reattachedFromHotReload?: boolean
+    readonly originHuman?: PeerCollabOriginHuman
   }): Promise<{ readonly dispose: boolean; readonly archive: boolean }> {
     const {
       bot,
@@ -373,6 +377,7 @@ export class TurnReplyDelivery {
       queueWaitMs = 0,
       execMs = 0,
       reattachedFromHotReload = false,
+      originHuman: explicitOriginHuman,
     } = input
     const latestItem = batchItems[batchItems.length - 1]!
     const batchSize = batchItems.length
@@ -663,6 +668,25 @@ export class TurnReplyDelivery {
         item.activeTurn.pendingHandoff = undefined
       }
       if (stagedHandoff && this.host.peerCollab) {
+        const liveExecCtx = this.registry.getExecutingTurnContext(acquired.sessionId)
+        let resolvedHandoffOrigin = normalizeOriginHuman(explicitOriginHuman)
+        if (!resolvedHandoffOrigin && !liveExecCtx?.originHumanAmbiguous) {
+          resolvedHandoffOrigin = extractOriginHumanFromExecutingContext(liveExecCtx)
+          if (!resolvedHandoffOrigin) {
+            const batchOrigins = resolveBatchOriginHuman(
+              batchItems.map((bi) => bi.activeTurn.originHuman),
+              (origin) =>
+                this.host.identity?.resolveCanonicalMemberId({
+                  botId: bot.id,
+                  ...(origin.openId ? { openId: origin.openId } : {}),
+                  ...(origin.unionId ? { unionId: origin.unionId } : {}),
+                }).unionId,
+            )
+            if (!batchOrigins.conflict) {
+              resolvedHandoffOrigin = batchOrigins.originHuman
+            }
+          }
+        }
         try {
           await this.host.peerCollab.dispatchStagedHandoff({
             bot,
@@ -676,6 +700,7 @@ export class TurnReplyDelivery {
             ...(sentReply ? { sentReply } : {}),
             replyText: normalizedReply,
             hopIndex: stagedHopIndex,
+            ...(resolvedHandoffOrigin ? { originHuman: resolvedHandoffOrigin } : {}),
           })
         } catch (err) {
           // Handoff error is already recorded by PeerCollabService; never fail the settled main reply.

@@ -138,7 +138,9 @@ export interface PeerStopRequestInput {
   readonly scope?: PeerStopScope
   readonly threadId?: string
   readonly rootId?: string
+  readonly replyToMessageId?: string
   readonly senderOpenId?: string
+  readonly senderUnionId?: string
   readonly enforceCliScope?: boolean
 }
 
@@ -175,12 +177,21 @@ export interface PeerCollabPipelineBridge {
   ): Promise<MultiMentionArbitrationResult>
   observeInboundBotMessage?(msg: InboundLarkMessage): void
   cancelSessionLocalAsks?(sessionId: string): number
+  cancelTargetBotLocalAsks?(input: {
+    readonly chatId: string
+    readonly targetBotId: string
+    readonly targetOpenId?: string
+    readonly threadAnchors?: readonly string[]
+    readonly reason?: string
+  }): number
   cancelThreadCollabCascade?(input: {
     readonly excludeBotId: string
     readonly chatId: string
     readonly threadId?: string
     readonly rootId?: string
+    readonly replyToMessageId?: string
     readonly senderOpenId?: string
+    readonly senderUnionId?: string
   }): Promise<number>
   stopSinglePeer?(input: PeerStopRequestInput): Promise<PeerStopResult>
   resolvePromptCollabRoster?(input: {

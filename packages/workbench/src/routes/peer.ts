@@ -119,7 +119,7 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/collab-teams/jobs/:jobId',
-    policy: 'owner_or_cli',
+    policy: 'console_admin',
     handler: ({ manager, params }) => {
       const job = manager.collabTeams?.getJob(params.jobId!)
       if (!job) {

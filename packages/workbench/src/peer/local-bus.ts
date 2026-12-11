@@ -64,12 +64,39 @@ interface ActivePeerAskState {
   readonly ephemeralSessionId?: string
   readonly chatId: string
   readonly threadAnchor?: string
+  readonly threadAnchors: ReadonlySet<string>
   readonly callChain: readonly string[]
   readonly depth: number
   readonly originReplyToMessageId?: string
   readonly originReplyInThread: boolean
   readonly originHumanUnionId?: string
   readonly controller: AbortController
+}
+
+function collectThreadAnchors(
+  ...sources: readonly (string | ReadonlySet<string> | readonly (string | undefined)[] | undefined)[]
+): ReadonlySet<string> {
+  const out = new Set<string>()
+  for (const source of sources) {
+    if (!source) continue
+    if (typeof source === 'string') {
+      const clean = source.trim()
+      if (clean) out.add(clean)
+      continue
+    }
+    for (const item of source) {
+      const clean = item?.trim()
+      if (clean) out.add(clean)
+    }
+  }
+  return out
+}
+
+function threadAnchorsIntersect(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const anchor of b) {
+    if (a.has(anchor)) return true
+  }
+  return false
 }
 
 export interface LocalPeerBusHost {
@@ -276,26 +303,29 @@ export class LocalPeerBus {
     }
 
     const inbound = this.host.getInbound()
+    const explicitOrigin = input.originHuman
     const sourceExecCtx = inbound.getExecutingTurnContext?.(input.sessionId)
     const automationOrigin =
-      !sourceExecCtx ? this.host.resolveAutomationOriginHuman?.(input.sessionId) : undefined
+      !explicitOrigin && !sourceExecCtx
+        ? this.host.resolveAutomationOriginHuman?.(input.sessionId)
+        : undefined
     const sourceHumanOpenId =
+      explicitOrigin?.openId ??
       (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanOpenId
         : sourceExecCtx?.senderOpenId ?? (msg.senderType === 'user' ? msg.senderOpenId : undefined)) ??
-      input.originHuman?.openId ??
       automationOrigin?.openId
     const sourceHumanUnionId =
+      explicitOrigin?.unionId ??
       (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanUnionId
         : sourceExecCtx?.senderUnionId ?? (msg.senderType === 'user' ? msg.senderUnionId : undefined)) ??
-      input.originHuman?.unionId ??
       automationOrigin?.unionId
     const sourceHumanName =
+      explicitOrigin?.name ??
       (sourceExecCtx?.senderType === 'bot'
         ? sourceExecCtx.originHumanName
         : sourceExecCtx?.senderName) ??
-      input.originHuman?.name ??
       automationOrigin?.name
     const handoffThreadRef =
       sentReply?.threadId || msg.threadId || rootOrExisting || sentReply?.messageId
@@ -446,21 +476,36 @@ export class LocalPeerBus {
   async executePeerAsk(input: PeerAskRequestInput): Promise<PeerAskResult> {
     const startedMs = Date.now()
     const validated = this.validatePeerAskRequest(input)
-    const callCtx = await this.resolvePeerAskCallContext(input, validated)
-    const spec = this.buildPeerAskExecutionSpec({
-      startedMs,
-      validated,
-      callCtx,
-      artifacts: normalizePeerArtifacts(input.artifacts),
-      timeoutMs: clampAskTimeout(input.timeoutMs),
-    })
-    return this.runEphemeralPeerAskSession({
-      inputSignal: input.signal,
-      startedMs,
-      validated,
-      callCtx,
-      spec,
-    })
+    const artifacts = normalizePeerArtifacts(input.artifacts)
+    const timeoutMs = clampAskTimeout(input.timeoutMs)
+    // Reserve the concurrency slot synchronously BEFORE any `await` to eliminate TOCTOU races.
+    const reservation = this.reservePeerAskSlot(input, validated, startedMs)
+    let handedOffToRunner = false
+    try {
+      const callCtx = await this.resolvePeerAskCallContext(reservation, validated, input.signal, artifacts, startedMs)
+      const spec = this.buildPeerAskExecutionSpec({
+        askId: reservation.askId,
+        startedMs,
+        validated,
+        callCtx,
+        artifacts,
+        timeoutMs,
+      })
+      handedOffToRunner = true
+      return await this.runEphemeralPeerAskSession({
+        askId: reservation.askId,
+        askController: reservation.askController,
+        inputSignal: input.signal,
+        startedMs,
+        validated,
+        callCtx,
+        spec,
+      })
+    } finally {
+      if (!handedOffToRunner) {
+        this.activeAsksById.delete(reservation.askId)
+      }
+    }
   }
 
   private validatePeerAskRequest(input: PeerAskRequestInput): {
@@ -470,7 +515,7 @@ export class LocalPeerBus {
     readonly sourceBot: LarkBotConfig
     readonly sourceOpenId: string
     readonly targetBot: LarkBotConfig
-    readonly targetGroup: LarkGroupConfig | undefined
+    readonly targetGroup: LarkGroupConfig
     readonly targetOpenId: string
   } {
     const question = input.question?.trim() ?? ''
@@ -551,22 +596,36 @@ export class LocalPeerBus {
       )
     }
     const targetGroup = this.host.store.getGroup(targetBot.id, chatId)
-    if (targetGroup && !isGroupEnabled(targetBot, targetGroup)) {
+    if (!targetGroup || !isGroupEnabled(targetBot, targetGroup)) {
       throw new PeerCollabError(
         'peer_target_group_disabled',
-        `目标伙伴「${targetBot.name}」未启用本群响应`,
+        `目标伙伴「${targetBot.name}」未配置或未启用本群响应`,
+        403,
+      )
+    }
+    if (!targetGroup.collab?.enabled) {
+      throw new PeerCollabError(
+        'peer_target_collab_disabled',
+        `目标伙伴「${targetBot.name}」在本群未开启多智能体协作`,
         403,
       )
     }
 
     const sourceOpenId =
       this.host.connections.getTransport(sourceBotId)?.state?.botOpenId?.trim() || ''
-    const reciprocal = findReciprocalPeerEntry(targetGroup?.collab?.peers, {
+    const reciprocal = findReciprocalPeerEntry(targetGroup.collab.peers, {
       botId: sourceBotId,
       larkAppId: sourceBot.larkAppId,
       openId: sourceOpenId,
     })
-    if (reciprocal && reciprocal.allowAsk === false) {
+    if (!reciprocal) {
+      throw new PeerCollabError(
+        'peer_not_whitelisted',
+        `目标伙伴「${targetBot.name}」的本群协作白名单未授权来自「${sourceBot.name}」的静默咨询`,
+        403,
+      )
+    }
+    if (reciprocal.allowAsk === false) {
       throw new PeerCollabError(
         'peer_ask_disabled',
         `目标伙伴「${targetBot.name}」的本群配置禁止来自「${sourceBot.name}」的静默咨询`,
@@ -586,10 +645,14 @@ export class LocalPeerBus {
     }
   }
 
-  private async resolvePeerAskCallContext(
+  private reservePeerAskSlot(
     input: PeerAskRequestInput,
     validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>,
-  ): Promise<{
+    startedMs: number,
+  ): {
+    readonly askId: string
+    readonly askController: AbortController
+    readonly askState: ActivePeerAskState
     readonly parentSessionId?: string
     readonly callChain: readonly string[]
     readonly depth: number
@@ -597,9 +660,12 @@ export class LocalPeerBus {
     readonly originReplyToMessageId?: string
     readonly originReplyInThread: boolean
     readonly threadAnchor?: string
-    readonly originHuman?: PeerCollabOriginHuman
-  }> {
-    const { sourceBot, targetBot, chatId } = validated
+    readonly threadAnchors: ReadonlySet<string>
+    readonly sourceHumanOpenId?: string
+    readonly sourceHumanUnionId?: string
+    readonly sourceHumanName?: string
+  } {
+    const { sourceBot, targetBot, targetOpenId, chatId, question } = validated
     const facade = this.host.getFacade()
     const identity = facade.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
     const parentSessionId = identity.canonicalSessionId
@@ -652,6 +718,17 @@ export class LocalPeerBus {
       parentExecCtx?.threadId ??
       parentExecCtx?.rootId ??
       parentExecCtx?.messageId
+    const threadAnchors = collectThreadAnchors(
+      parentAsk?.threadAnchors,
+      parentAsk?.threadAnchor,
+      parentAsk?.originReplyToMessageId,
+      parentExecCtx?.threadId,
+      parentExecCtx?.rootId,
+      parentExecCtx?.replyToMessageId,
+      parentExecCtx?.messageId,
+      originReplyToMessageId,
+      threadAnchor,
+    )
 
     const parentAutomationOrigin =
       !parentExecCtx && parentSessionId
@@ -671,17 +748,34 @@ export class LocalPeerBus {
       (parentExecCtx?.senderType === 'bot'
         ? parentExecCtx.originHumanName
         : parentExecCtx?.senderName) ?? parentAutomationOrigin?.name
-    const originHuman = await this.resolveOriginHumanForTargetBot({
-      sourceBotId: sourceBot.id,
-      targetBot,
+
+    const askId = `ask_${randomUUID().slice(0, 12)}`
+    const askController = new AbortController()
+    const askState: ActivePeerAskState = {
+      askId,
+      fromBotId: sourceBot.id,
+      toBotId: targetBot.id,
+      toBotName: targetBot.name,
+      ...(targetOpenId ? { toOpenId: targetOpenId } : {}),
+      startedAtMs: startedMs,
+      questionPreview: question.slice(0, 80),
+      ...(parentSessionId ? { parentSessionId } : {}),
       chatId,
-      ...(threadAnchor ? { threadRef: threadAnchor } : {}),
-      ...(sourceHumanOpenId ? { sourceHumanOpenId } : {}),
-      ...(sourceHumanUnionId ? { sourceHumanUnionId } : {}),
-      ...(sourceHumanName ? { sourceHumanName } : {}),
-    })
+      ...(threadAnchor ? { threadAnchor } : {}),
+      threadAnchors,
+      callChain,
+      depth,
+      ...(originReplyToMessageId ? { originReplyToMessageId } : {}),
+      originReplyInThread,
+      ...(sourceHumanUnionId ? { originHumanUnionId: sourceHumanUnionId } : {}),
+      controller: askController,
+    }
+    this.activeAsksById.set(askId, askState)
 
     return {
+      askId,
+      askController,
+      askState,
       ...(parentSessionId ? { parentSessionId } : {}),
       callChain,
       depth,
@@ -689,11 +783,91 @@ export class LocalPeerBus {
       ...(originReplyToMessageId ? { originReplyToMessageId } : {}),
       originReplyInThread,
       ...(threadAnchor ? { threadAnchor } : {}),
+      threadAnchors,
+      ...(sourceHumanOpenId ? { sourceHumanOpenId } : {}),
+      ...(sourceHumanUnionId ? { sourceHumanUnionId } : {}),
+      ...(sourceHumanName ? { sourceHumanName } : {}),
+    }
+  }
+
+  private async resolvePeerAskCallContext(
+    reservation: ReturnType<LocalPeerBus['reservePeerAskSlot']>,
+    validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>,
+    inputSignal: AbortSignal | undefined,
+    artifacts: readonly PeerArtifactRef[],
+    startedMs: number,
+  ): Promise<{
+    readonly parentSessionId?: string
+    readonly callChain: readonly string[]
+    readonly depth: number
+    readonly parentCancelSignal?: AbortSignal
+    readonly originReplyToMessageId?: string
+    readonly originReplyInThread: boolean
+    readonly threadAnchor?: string
+    readonly threadAnchors: ReadonlySet<string>
+    readonly originHuman?: PeerCollabOriginHuman
+  }> {
+    const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
+    const originHuman = await this.resolveOriginHumanForTargetBot({
+      sourceBotId: sourceBot.id,
+      targetBot,
+      chatId,
+      ...(reservation.threadAnchor ? { threadRef: reservation.threadAnchor } : {}),
+      ...(reservation.sourceHumanOpenId ? { sourceHumanOpenId: reservation.sourceHumanOpenId } : {}),
+      ...(reservation.sourceHumanUnionId ? { sourceHumanUnionId: reservation.sourceHumanUnionId } : {}),
+      ...(reservation.sourceHumanName ? { sourceHumanName: reservation.sourceHumanName } : {}),
+    })
+
+    if (
+      reservation.askController.signal.aborted ||
+      inputSignal?.aborted ||
+      reservation.parentCancelSignal?.aborted ||
+      this.host.shutdownSignal.aborted
+    ) {
+      const errMsg = `向「${targetBot.name}」的同机静默委派已取消`
+      this.host.store.recordPeerCollabEvent({
+        kind: 'ask',
+        mode: 'local',
+        chatId,
+        ...(reservation.threadAnchor ? { threadAnchor: reservation.threadAnchor } : {}),
+        fromBotId: sourceBot.id,
+        ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
+        toBotId: targetBot.id,
+        toOpenId: targetOpenId,
+        hopCount: reservation.depth,
+        maxHops: MAX_PEER_ASK_DEPTH,
+        status: 'cancelled',
+        summary: `${question.slice(0, 80)}（${errMsg}）`,
+        ...(artifacts.length > 0 ? { artifacts } : {}),
+        durationMs: Math.max(0, Date.now() - startedMs),
+      })
+      throw new PeerCollabError('peer_ask_cancelled', errMsg, 499)
+    }
+
+    if (originHuman?.unionId && reservation.askState.originHumanUnionId !== originHuman.unionId) {
+      this.activeAsksById.set(reservation.askId, {
+        ...reservation.askState,
+        originHumanUnionId: originHuman.unionId,
+      })
+    }
+
+    return {
+      ...(reservation.parentSessionId ? { parentSessionId: reservation.parentSessionId } : {}),
+      callChain: reservation.callChain,
+      depth: reservation.depth,
+      ...(reservation.parentCancelSignal ? { parentCancelSignal: reservation.parentCancelSignal } : {}),
+      ...(reservation.originReplyToMessageId
+        ? { originReplyToMessageId: reservation.originReplyToMessageId }
+        : {}),
+      originReplyInThread: reservation.originReplyInThread,
+      ...(reservation.threadAnchor ? { threadAnchor: reservation.threadAnchor } : {}),
+      threadAnchors: reservation.threadAnchors,
       ...(originHuman ? { originHuman } : {}),
     }
   }
 
   private buildPeerAskExecutionSpec(options: {
+    readonly askId: string
     readonly startedMs: number
     readonly validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>
     readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
@@ -709,10 +883,9 @@ export class LocalPeerBus {
     readonly decision: AgentDecision
     readonly execCtx: ExecutingTurnContext
   } {
-    const { startedMs, validated, callCtx, artifacts, timeoutMs } = options
+    const { askId, startedMs, validated, callCtx, artifacts, timeoutMs } = options
     const { sourceBot, sourceOpenId, targetBot, targetGroup, targetOpenId, chatId, question, contextText } =
       validated
-    const askId = `ask_${randomUUID().slice(0, 12)}`
     const routeKey = `peer-ask:${targetBot.larkAppId}:${chatId}:${askId}`
     const chatName =
       this.host.store.resolveChatName(targetBot.id, chatId) ??
@@ -803,18 +976,19 @@ export class LocalPeerBus {
   }
 
   private async runEphemeralPeerAskSession(options: {
+    readonly askId: string
+    readonly askController: AbortController
     readonly inputSignal?: AbortSignal
     readonly startedMs: number
     readonly validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>
     readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
     readonly spec: ReturnType<LocalPeerBus['buildPeerAskExecutionSpec']>
   }): Promise<PeerAskResult> {
-    const { inputSignal, startedMs, validated, callCtx, spec } = options
+    const { askId, askController, inputSignal, startedMs, validated, callCtx, spec } = options
     const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
-    const { askId, routeKey, timeoutMs, artifacts, promptText, syntheticMsg, decision, execCtx } = spec
+    const { routeKey, timeoutMs, artifacts, promptText, syntheticMsg, decision, execCtx } = spec
     const inbound = this.host.getInbound()
 
-    const askController = new AbortController()
     const askState: ActivePeerAskState = {
       askId,
       fromBotId: sourceBot.id,
@@ -826,6 +1000,7 @@ export class LocalPeerBus {
       ...(callCtx.parentSessionId ? { parentSessionId: callCtx.parentSessionId } : {}),
       chatId,
       ...(callCtx.threadAnchor ? { threadAnchor: callCtx.threadAnchor } : {}),
+      threadAnchors: callCtx.threadAnchors,
       callChain: callCtx.callChain,
       depth: callCtx.depth,
       ...(callCtx.originReplyToMessageId ? { originReplyToMessageId: callCtx.originReplyToMessageId } : {}),
@@ -854,6 +1029,9 @@ export class LocalPeerBus {
     let ephemeralSessionId: string | undefined
     let unregisterExecCtx: (() => void) | undefined
     try {
+      if (linked.signal.aborted) {
+        throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
+      }
       let acquired = await this.host.sessions.acquireAgent(targetBot, syntheticMsg, decision, {
         senderName: sourceBot.name,
         signal: linked.signal,
@@ -867,7 +1045,7 @@ export class LocalPeerBus {
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (linked.signal.aborted) {
-          throw new TurnAbortedError('user', '同机委派已取消')
+          throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
         }
         if (
           typeof this.host.sessions.isAgentLive !== 'function' ||
@@ -896,7 +1074,7 @@ export class LocalPeerBus {
         }
       }
       if (linked.signal.aborted) {
-        throw new TurnAbortedError('user', '同机委派已取消')
+        throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
       }
 
       const runner =
@@ -999,18 +1177,24 @@ export class LocalPeerBus {
     filter: {
       readonly chatId?: string
       readonly threadAnchor?: string
+      readonly threadAnchors?: ReadonlySet<string> | readonly (string | undefined)[]
       readonly parentSessionId?: string
       readonly targetBotId?: string
       readonly nowMs?: number
     } = {},
   ): ActivePeerAskSummary[] {
     const now = filter.nowMs ?? Date.now()
+    const filterAnchors = collectThreadAnchors(filter.threadAnchor, filter.threadAnchors)
     const out: ActivePeerAskSummary[] = []
     for (const state of this.activeAsksById.values()) {
       if (state.controller.signal.aborted) continue
       if (filter.chatId && state.chatId !== filter.chatId) continue
       if (filter.parentSessionId && state.parentSessionId !== filter.parentSessionId) continue
-      if (filter.threadAnchor && state.threadAnchor && state.threadAnchor !== filter.threadAnchor) {
+      if (
+        filterAnchors.size > 0 &&
+        state.threadAnchors.size > 0 &&
+        !threadAnchorsIntersect(state.threadAnchors, filterAnchors)
+      ) {
         continue
       }
       if (filter.targetBotId && state.toBotId !== filter.targetBotId) continue
@@ -1044,6 +1228,7 @@ export class LocalPeerBus {
     readonly targetOpenId?: string
     readonly parentSessionId?: string
     readonly threadAnchor?: string
+    readonly threadAnchors?: ReadonlySet<string> | readonly (string | undefined)[]
     readonly reason?: string
   }): {
     readonly cancelledCount: number
@@ -1057,6 +1242,7 @@ export class LocalPeerBus {
       return { cancelledCount: 0, cancelledAskIds: [], matchedTargets: [] }
     }
 
+    const filterAnchors = collectThreadAnchors(filter.threadAnchor, filter.threadAnchors)
     const cancelledAskIds: string[] = []
     const matchedById = new Map<string, { readonly botId: string; readonly botName: string; readonly openId?: string }>()
     const abortReason = new TurnAbortedError(
@@ -1071,9 +1257,9 @@ export class LocalPeerBus {
       }
       if (
         !cleanAskId &&
-        filter.threadAnchor &&
-        state.threadAnchor &&
-        state.threadAnchor !== filter.threadAnchor
+        filterAnchors.size > 0 &&
+        state.threadAnchors.size > 0 &&
+        !threadAnchorsIntersect(state.threadAnchors, filterAnchors)
       ) {
         continue
       }
@@ -1117,11 +1303,21 @@ export class LocalPeerBus {
     return count
   }
 
-  cancelThreadAsks(chatId: string, threadAnchor?: string): number {
+  cancelThreadAsks(
+    chatId: string,
+    threadAnchor?: string | ReadonlySet<string> | readonly (string | undefined)[],
+  ): number {
+    const filterAnchors = collectThreadAnchors(threadAnchor)
     let count = 0
     for (const state of this.activeAsksById.values()) {
       if (state.chatId !== chatId) continue
-      if (threadAnchor && state.threadAnchor && state.threadAnchor !== threadAnchor) continue
+      if (
+        filterAnchors.size > 0 &&
+        state.threadAnchors.size > 0 &&
+        !threadAnchorsIntersect(state.threadAnchors, filterAnchors)
+      ) {
+        continue
+      }
       if (!state.controller.signal.aborted) {
         state.controller.abort(new TurnAbortedError('user', '话题 /cancel 级联停止同机后台委派'))
         count += 1
