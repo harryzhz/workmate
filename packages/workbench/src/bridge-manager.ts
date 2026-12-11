@@ -63,6 +63,7 @@ import { CrossHostBackoffCoordinator } from './peer/backoff-coordinator.js'
 import { PeerCollabService } from './peer/collab-service.js'
 import { LocalPeerBus } from './peer/local-bus.js'
 import { CollabTeamBuilderService } from './peer/team-builder.js'
+import { CollabTeamService } from './peer/team-service.js'
 import { PluginUpdateService } from './plugin-updater.js'
 import {
   PromptGeneratorService,
@@ -159,6 +160,7 @@ export class LarkBridgeManager {
   readonly triage: LlmTriageService
   readonly peerCollab: PeerCollabService
   readonly localPeerBus: LocalPeerBus
+  readonly collabTeamService: CollabTeamService
   readonly collabTeams: CollabTeamBuilderService
   readonly backoffCoordinator = new CrossHostBackoffCoordinator()
   readonly inbound: InboundPipeline
@@ -243,7 +245,16 @@ export class LarkBridgeManager {
           )
         })
       },
+      onChatsSynced: (_botId, chats) => {
+        if (this.disposed || chats.length === 0) return
+        void this.collabTeamService
+          ?.refreshBindingsForChats(chats.map((c) => c.chatId))
+          .catch(() => {})
+      },
     })
+    store.attachBotOpenIdProvider(
+      (botId) => this.connections.getTransport(botId)?.state?.botOpenId,
+    )
     this.splitBrain = this.connections.splitBrain
 
     this.sessions = new SessionCoordinator({
@@ -349,11 +360,18 @@ export class LarkBridgeManager {
     })
     this.peerCollab.attachLocalBus(this.localPeerBus)
     this.peerCollab.attachBackoffCoordinator(this.backoffCoordinator)
+    this.collabTeamService = new CollabTeamService({
+      store,
+      connections: this.connections,
+      syncGroupWorkspace: (botId, chatId) => this.syncGroupWorkspace(botId, chatId),
+      invalidateSessionViewer: () => this.sessionViewer?.invalidateAccess(),
+    })
     this.collabTeams = new CollabTeamBuilderService({
       store,
       platform: this.platform,
       connections: this.connections,
       peerCollab: this.peerCollab,
+      teamService: this.collabTeamService,
       syncGroupWorkspace: (botId, chatId) => this.syncGroupWorkspace(botId, chatId),
     })
 

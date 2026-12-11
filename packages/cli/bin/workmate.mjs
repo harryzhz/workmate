@@ -58,6 +58,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
 控制台全量管理 CLI（支持本机终端及经授权的管理员交互会话）：
   workmate bot <list|get|auto-create|import|create|update|enable|disable|toggle|reconnect|sync-profile|sync-chats|dream|delete>
   workmate group <list|get|sync|update|reset|collab>
+  workmate team <list|get|create|update|delete|bind|unbind|adopt-group|preview>
   workmate auth <status|open-platform|user|job>
   workmate identity <status|enable|disable|config|me|tool|member|auth|audit>
   workmate runtime <list|models|concurrency|profile>

@@ -572,8 +572,21 @@ export class BridgeDatabase {
   }
 
   getStats(): StorageStats {
+    const existingTables = new Set(
+      (
+        this.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+          name?: string
+        }>
+      )
+        .map((r) => r.name)
+        .filter((n): n is string => typeof n === 'string'),
+    )
     const tableCounts = {} as Record<EntityTableName, number>
     for (const table of ENTITY_TABLE_NAMES) {
+      if (!existingTables.has(table)) {
+        tableCounts[table] = 0
+        continue
+      }
       const row = this.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt?: number }
       tableCounts[table] = Number(row?.cnt ?? 0)
     }
@@ -642,24 +655,44 @@ export class BridgeDatabase {
         applied_at_ms INTEGER NOT NULL
       ) STRICT;
     `)
-    const applied = new Map<number, string>()
+    const applied = new Map<number, { readonly name: string; readonly checksum: string }>()
     const rows = this.db
-      .prepare('SELECT version, checksum FROM schema_migrations')
-      .all() as Array<{ version: number; checksum: string }>
+      .prepare('SELECT version, name, checksum FROM schema_migrations')
+      .all() as Array<{ version: number; name: string; checksum: string }>
     for (const row of rows) {
-      applied.set(Number(row.version), String(row.checksum))
+      applied.set(Number(row.version), {
+        name: String(row.name),
+        checksum: String(row.checksum),
+      })
     }
 
     const sorted = [...migrations].sort((a, b) => a.version - b.version)
     for (const mig of sorted) {
-      if (applied.has(mig.version)) continue
+      const existing = applied.get(mig.version)
+      if (existing) {
+        if (existing.name !== mig.name) {
+          throw new Error(
+            `SQLite migration version conflict at v${mig.version}: database already applied "${existing.name}", but current binary expects "${mig.name}"`,
+          )
+        }
+        continue
+      }
       const checksum = sha256(mig.sql)
       this.transaction(() => {
-        // Re-check inside BEGIN IMMEDIATE write lock so concurrent openers never re-run a migration.
-        const already = this.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(
-          mig.version,
-        )
-        if (already) return
+        // Re-check inside BEGIN IMMEDIATE write lock so concurrent openers never re-run
+        // or silently skip a conflicting migration with the same version number.
+        const already = this.prepare(
+          'SELECT name FROM schema_migrations WHERE version = ?',
+        ).get(mig.version) as { name?: string } | undefined
+        if (already) {
+          const appliedName = String(already.name ?? '')
+          if (appliedName !== mig.name) {
+            throw new Error(
+              `SQLite migration version conflict at v${mig.version}: database already applied "${appliedName}", but current binary expects "${mig.name}"`,
+            )
+          }
+          return
+        }
         this.db.exec(mig.sql)
         this.prepare(
           'INSERT INTO schema_migrations (version, name, checksum, applied_at_ms) VALUES (?, ?, ?, ?)',

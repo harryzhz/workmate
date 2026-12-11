@@ -261,6 +261,38 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
     expect(getJob).toHaveBeenCalledWith('team-123')
   })
 
+  it('declares explicit fail-closed policies and destructiveApproval across all /collab-teams control-plane routes', () => {
+    expect(LARK_API_ROUTER.match('GET', ['collab-teams'])?.definition.policy).toBe('owner_or_cli')
+    expect(LARK_API_ROUTER.match('GET', ['collab-teams', 'team_1'])?.definition.policy).toBe(
+      'owner_or_cli',
+    )
+    expect(LARK_API_ROUTER.match('POST', ['collab-teams'])?.definition.policy).toBe('console_admin')
+    expect(LARK_API_ROUTER.match('PUT', ['collab-teams', 'team_1'])?.definition.policy).toBe(
+      'console_admin',
+    )
+    const delMatch = LARK_API_ROUTER.match('DELETE', ['collab-teams', 'team_1'])
+    expect(delMatch?.definition.policy).toBe('console_admin_destructive')
+    expect(typeof delMatch?.definition.destructiveApproval).toBe('function')
+    expect(LARK_API_ROUTER.match('GET', ['collab-team-bindings'])?.definition.policy).toBe(
+      'owner_or_cli',
+    )
+    expect(
+      LARK_API_ROUTER.match('PUT', ['collab-teams', 'team_1', 'bindings', 'chat_1'])?.definition
+        .policy,
+    ).toBe('console_admin')
+    expect(
+      LARK_API_ROUTER.match('DELETE', ['collab-teams', 'team_1', 'bindings', 'chat_1'])?.definition
+        .policy,
+    ).toBe('console_admin')
+    expect(LARK_API_ROUTER.match('POST', ['collab-teams', 'adopt-group'])?.definition.policy).toBe(
+      'console_admin',
+    )
+    expect(
+      LARK_API_ROUTER.match('POST', ['collab-teams', 'team_1', 'bindings', 'chat_1', 'preview'])
+        ?.definition.policy,
+    ).toBe('owner_or_cli')
+  })
+
   it('returns 400 and records invalid route label on malformed percent-encoding', async () => {
     const { manager, timings } = makeStubManager()
     const ctx = {} as Context

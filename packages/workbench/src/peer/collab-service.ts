@@ -373,7 +373,10 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     if (typeof inbound.cancelThreadForBot === 'function') {
       for (const otherBot of this.host.store.listBots()) {
         if (otherBot.id === input.excludeBotId) continue
-        const otherGroup = this.host.store.getGroup(otherBot.id, input.chatId)
+        const otherGroup =
+          typeof this.host.store.getEffectiveGroup === 'function'
+            ? this.host.store.getEffectiveGroup(otherBot.id, input.chatId)
+            : this.host.store.getGroup(otherBot.id, input.chatId)
         if (!otherGroup?.collab?.enabled) continue
         const mappedSenderOpenId = this.resolveTargetBotSenderOpenId(
           input.excludeBotId,
@@ -815,7 +818,10 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     readonly collab: GroupCollabConfig
     readonly peers: readonly ResolvedCollabPeer[]
   } {
-    const group = this.host.store.getGroup(botId, chatId)
+    const group =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(botId, chatId)
+        : this.host.store.getGroup(botId, chatId)
     const collab = group?.collab ?? DEFAULT_GROUP_COLLAB_CONFIG
     const statuses = this.host.connections.listBotStatuses()
     const bots = this.host.store.listBots()
@@ -1139,6 +1145,15 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     chatId: string,
     sourceCollab: GroupCollabConfig,
   ): Promise<string[]> {
+    // When this group is managed by a persistent collaboration team, skip per-bot
+    // fan-out writes so the team binding remains the single source of truth.
+    const teamBinding = this.host.store.getCollabTeamBinding?.(chatId)
+    if (teamBinding?.enabled) {
+      const boundTeam = this.host.store.getCollabTeam?.(teamBinding.teamId)
+      if (boundTeam && boundTeam.members.some((m) => m.botId === sourceBotId)) {
+        return []
+      }
+    }
     const sourceBot = this.host.store.getBot(sourceBotId)
     if (!sourceBot) return []
     const sourceGroup = this.host.store.getGroup(sourceBotId, chatId)

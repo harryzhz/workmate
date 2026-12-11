@@ -1,10 +1,11 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { Button, IconCloseOutlineRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 
 export interface ConfigSection<K extends string> {
   readonly key: K
   readonly label: string
   readonly icon?: ReactNode
+  readonly count?: number
 }
 
 export interface ConfigDialogSubview {
@@ -12,6 +13,9 @@ export interface ConfigDialogSubview {
   readonly onBack: () => void
   readonly content: ReactNode
 }
+
+const ACTIVE_OVERLAY_SELECTOR =
+  '[data-menu-popup], [role="menu"], [role="listbox"], .fb-nested-modal'
 
 /**
  * Floating configuration panel shaped like DSH's settings dialog: a section
@@ -22,6 +26,7 @@ export interface ConfigDialogSubview {
 export function ConfigDialog<K extends string>({
   open,
   title,
+  titleBadge,
   sections,
   active,
   onSectionChange,
@@ -35,6 +40,7 @@ export function ConfigDialog<K extends string>({
 }: {
   open: boolean
   title: string
+  titleBadge?: ReactNode
   sections: readonly ConfigSection<K>[]
   active: K
   onSectionChange: (key: K) => void
@@ -46,6 +52,42 @@ export function ConfigDialog<K extends string>({
   subview?: ConfigDialogSubview | null
   children: ReactNode
 }) {
+  const onBackRef = useRef(subview?.onBack)
+  onBackRef.current = subview?.onBack
+  const hasSubview = Boolean(open && subview)
+
+  // Register a capture-phase Escape listener on window while a subview is active so
+  // pressing Escape steps back even when focus fell back to document.body after a trigger
+  // button unmounted, without leaking through to DSH Modal's document-level close listener.
+  useEffect(() => {
+    if (!hasSubview || typeof window === 'undefined') return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape' ||
+        event.repeat ||
+        event.isComposing ||
+        event.defaultPrevented ||
+        event.shiftKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey
+      ) {
+        return
+      }
+      if (event.target instanceof Element && event.target.closest('[data-fb-escape-local]')) {
+        return
+      }
+      if (typeof document !== 'undefined' && document.querySelector(ACTIVE_OVERLAY_SELECTOR)) {
+        return
+      }
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      onBackRef.current?.()
+    }
+    window.addEventListener('keydown', handleKeyDown, true)
+    return () => window.removeEventListener('keydown', handleKeyDown, true)
+  }, [hasSubview])
+
   return (
     <Modal
       open={open}
@@ -53,30 +95,17 @@ export function ConfigDialog<K extends string>({
       title={subview ? subview.title : title}
       headless
       className="fb-dialog"
-      onKeyDownCapture={
-        subview
-          ? (event) => {
-              if (
-                event.key === 'Escape' &&
-                !event.shiftKey &&
-                !event.defaultPrevented &&
-                !(event.target instanceof Element && event.target.closest('[data-fb-escape-local]'))
-              ) {
-                event.preventDefault()
-                event.stopPropagation()
-                subview.onBack()
-              }
-            }
-          : undefined
-      }
     >
       {subview ? (
         subview.content
       ) : (
         <>
           <div className="fb-dialog-header">
-            <div className="fb-dialog-title" title={title}>
-              {title}
+            <div className="fb-dialog-header-main">
+              <div className="fb-dialog-title" title={title}>
+                {title}
+              </div>
+              {titleBadge}
             </div>
             <button type="button" className="fb-icon-btn" aria-label="关闭" onClick={onClose}>
               <IconCloseOutlineRegular size={14} />
@@ -93,6 +122,7 @@ export function ConfigDialog<K extends string>({
               >
                 {s.icon && <span className="fb-nav-icon">{s.icon}</span>}
                 <span>{s.label}</span>
+                {s.count !== undefined && <span className="fb-tab-count">{s.count}</span>}
               </button>
             ))}
           </nav>

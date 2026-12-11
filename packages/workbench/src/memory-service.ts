@@ -249,6 +249,7 @@ export class MemoryService {
       readonly includeWhenEmpty?: boolean
       readonly queryText?: string
       readonly nowMs?: number
+      readonly inMultiTeamContext?: boolean
     } = {},
   ): string | undefined {
     const nowMs = options.nowMs ?? Date.now()
@@ -267,6 +268,7 @@ export class MemoryService {
       totalActiveCount: ranked.length,
       ...(options.queryText ? { queryText: options.queryText } : {}),
       markdownPath,
+      ...(options.inMultiTeamContext ? { inMultiTeamContext: true } : {}),
     })
     if (!composed) return undefined
     if (composed.expandedEntryIds.length > 0) {

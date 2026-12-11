@@ -4,6 +4,7 @@ import { questionRoutes } from './questions.js'
 import { authRoutes } from './auth.js'
 import { automationRoutes } from './automation.js'
 import { botRoutes } from './bots.js'
+import { collabTeamRoutes } from './collab-teams.js'
 import { groupRoutes } from './groups.js'
 import { identityRoutes } from './identity.js'
 import { memoryRoutes } from './memory.js'
@@ -43,6 +44,7 @@ export const ALL_LARK_ROUTES: readonly LarkRouteDefinition[] = [
   ...approvalRoutes,
   ...questionRoutes,
   ...peerRoutes,
+  ...collabTeamRoutes,
   ...agentRoutes,
   ...identityRoutes,
   ...authRoutes,

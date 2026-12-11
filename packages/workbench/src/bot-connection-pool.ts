@@ -104,6 +104,7 @@ export interface BotConnectionPoolHost {
   ) => Promise<void> | void
   readonly onCardAction: (action: CardActionEvent) => Promise<CardActionResult | void>
   readonly onBotReady: (botId: string) => void
+  readonly onChatsSynced?: (botId: string, chats: readonly DiscoveredLarkChat[]) => void
 }
 
 /**
@@ -884,6 +885,7 @@ export class BotConnectionPool {
       try {
         const chats = await entry.transport.listJoinedChats()
         this.host.store.mergeDiscoveredChats(entry.config.id, chats)
+        this.host.onChatsSynced?.(entry.config.id, chats)
         results.push(...chats)
       } catch (err) {
         this.host.ctx.logger.warn(

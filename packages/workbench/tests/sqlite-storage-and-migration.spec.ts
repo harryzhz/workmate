@@ -730,7 +730,19 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(23)
+      expect(store.getStorageStats().schemaVersion).toBe(26)
+      const teamCols = (
+        store.db.prepare('PRAGMA table_info(collab_teams)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      expect(teamCols).toEqual(expect.arrayContaining(['id', 'name', 'config_json']))
+      const teamBindingCols = (
+        store.db
+          .prepare('PRAGMA table_info(collab_team_group_bindings)')
+          .all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      expect(teamBindingCols).toEqual(
+        expect.arrayContaining(['chat_id', 'team_id', 'enabled', 'config_json']),
+      )
       const hourlyRollupCols = (
         store.db.prepare('PRAGMA table_info(telemetry_hourly_rollups)').all() as Array<{ name: string }>
       ).map((c) => c.name)
@@ -902,7 +914,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(23)
+      expect(store.getStorageStats().schemaVersion).toBe(26)
       const afterUpgrade = store.listPendingTurns()
       expect(afterUpgrade).toHaveLength(1)
       expect(afterUpgrade[0]).toMatchObject({
@@ -1003,6 +1015,76 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       expect(db.prepare(hotSql)).toBe(hotStmtFirst)
     } finally {
       db.close()
+    }
+  })
+
+  it('fails fast when a migration version conflicts with a differently named applied migration, and allows non-contiguous version gaps (026 before 024/025)', () => {
+    const dir = makeTempDir('workmate-mig-conflict-')
+    const dbPath = join(dir, DB_FILENAME)
+    const baseMigrations = ALL_MIGRATIONS.filter((m) => m.version <= 23)
+
+    // 1. Apply 001..023 + a conflicting v24 migration.
+    const conflictingV24 = {
+      version: 24,
+      name: '024_dream_session_watermarks',
+      sql: 'CREATE TABLE IF NOT EXISTS test_watermark_probe (id TEXT PRIMARY KEY);',
+    }
+    const db1 = new BridgeDatabase(dbPath, { migrations: [...baseMigrations, conflictingV24] })
+    db1.close({ checkpoint: true })
+
+    // 2. Opening with a different migration sharing version 24 MUST throw immediately (never silently skip DDL).
+    const collidingV24 = {
+      version: 24,
+      name: '024_wrong_duplicate_name',
+      sql: 'CREATE TABLE IF NOT EXISTS should_never_be_skipped (id TEXT PRIMARY KEY);',
+    }
+    expect(
+      () => new BridgeDatabase(dbPath, { migrations: [...baseMigrations, collidingV24] }),
+    ).toThrow(/migration version conflict at v24.*024_dream_session_watermarks.*024_wrong_duplicate_name/)
+
+    // 3. Skipping unmerged 024/025 and applying 026 on a fresh v23 DB, then later adding 024/025, works cleanly.
+    const gapDir = makeTempDir('workmate-mig-gap-')
+    const gapDbPath = join(gapDir, DB_FILENAME)
+    const with026Only = new BridgeDatabase(gapDbPath, {
+      migrations: ALL_MIGRATIONS,
+    })
+    try {
+      expect(with026Only.getStats().schemaVersion).toBe(26)
+      const tables = (
+        with026Only
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name)
+      expect(tables).toContain('collab_teams')
+      expect(tables).toContain('collab_team_group_bindings')
+    } finally {
+      with026Only.close({ checkpoint: true })
+    }
+
+    const backfilled024 = {
+      version: 24,
+      name: '024_dream_session_watermarks',
+      sql: 'CREATE TABLE IF NOT EXISTS test_backfill_024 (id TEXT PRIMARY KEY);',
+    }
+    const backfilled025 = {
+      version: 25,
+      name: '025_reserved_followup',
+      sql: 'CREATE TABLE IF NOT EXISTS test_backfill_025 (id TEXT PRIMARY KEY);',
+    }
+    const withBackfill = new BridgeDatabase(gapDbPath, {
+      migrations: [...ALL_MIGRATIONS, backfilled024, backfilled025],
+    })
+    try {
+      const tables = (
+        withBackfill
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name)
+      expect(tables).toEqual(
+        expect.arrayContaining(['collab_teams', 'test_backfill_024', 'test_backfill_025']),
+      )
+    } finally {
+      withBackfill.close({ checkpoint: true })
     }
   })
 })

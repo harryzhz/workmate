@@ -132,17 +132,38 @@ export class WorkspaceGrouping {
 
   async syncBot(bot: LarkBotConfig): Promise<void> {
     await this.open(bot.defaultWorkingDir, this.store.resolveBotWorkspaceName(bot))
+    const seenChatIds = new Set<string>()
     for (const group of this.store.listGroups(bot.id)) {
+      seenChatIds.add(group.chatId)
+      const effective =
+        typeof this.store.getEffectiveGroup === 'function'
+          ? (this.store.getEffectiveGroup(bot.id, group.chatId) ?? group)
+          : group
       await this.open(
-        group.workingDir.trim() || bot.defaultWorkingDir,
-        this.store.resolveGroupWorkspaceName(bot, group),
+        effective.workingDir.trim() || bot.defaultWorkingDir,
+        this.store.resolveGroupWorkspaceName(bot, effective),
       )
+    }
+    for (const team of this.store.listCollabTeamsForBot?.(bot.id) ?? []) {
+      for (const binding of this.store.listCollabTeamBindingsByTeam?.(team.id) ?? []) {
+        if (!binding.enabled || seenChatIds.has(binding.chatId)) continue
+        const effective = this.store.getEffectiveGroup?.(bot.id, binding.chatId)
+        if (!effective) continue
+        seenChatIds.add(binding.chatId)
+        await this.open(
+          effective.workingDir.trim() || bot.defaultWorkingDir,
+          this.store.resolveGroupWorkspaceName(bot, effective),
+        )
+      }
     }
   }
 
   async syncGroup(botId: string, chatId: string): Promise<void> {
     const bot = this.store.getBot(botId)
-    const group = this.store.getGroup(botId, chatId)
+    const group =
+      typeof this.store.getEffectiveGroup === 'function'
+        ? this.store.getEffectiveGroup(botId, chatId)
+        : this.store.getGroup(botId, chatId)
     if (!bot || !group) return
     await this.open(
       group.workingDir.trim() || bot.defaultWorkingDir,

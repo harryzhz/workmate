@@ -490,7 +490,11 @@ export class AgentToolFacade {
     if (!botId) return undefined
     const bot = this.host.store.getBot(botId)
     if (!bot) return undefined
-    const group = chatId ? this.host.store.getGroup(bot.id, chatId) : undefined
+    const group = chatId
+      ? (typeof this.host.store.getEffectiveGroup === 'function'
+          ? this.host.store.getEffectiveGroup(bot.id, chatId)
+          : this.host.store.getGroup(bot.id, chatId))
+      : undefined
     const effective = resolveEffectiveWorkingDir(bot, group).trim()
     return effective ? expandWorkingDir(effective) || effective : undefined
   }
@@ -734,7 +738,11 @@ export class AgentToolFacade {
         syncImplicitThreadAlias(sent)
         if (sent.messageId) messageIds.push(sent.messageId)
       } else {
-        const group = chatId ? this.host.store.getGroup(bot.id, chatId) : undefined
+        const group = chatId
+          ? (typeof this.host.store.getEffectiveGroup === 'function'
+              ? this.host.store.getEffectiveGroup(bot.id, chatId)
+              : this.host.store.getGroup(bot.id, chatId))
+          : undefined
         const card = buildReplyCard({
           ...(input.title ? { title: input.title } : {}),
           markdown: markdown || ' ',
@@ -921,7 +929,12 @@ export class AgentToolFacade {
     const botId = explicitBotId || ctxInfo.botId
     const chatId = explicitChatId || ctxInfo.chatId
     const bot = botId ? this.host.store.getBot(botId) : undefined
-    const group = bot && chatId ? this.host.store.getGroup(bot.id, chatId) : undefined
+    const group =
+      bot && chatId
+        ? (typeof this.host.store.getEffectiveGroup === 'function'
+            ? this.host.store.getEffectiveGroup(bot.id, chatId)
+            : this.host.store.getGroup(bot.id, chatId))
+        : undefined
     const canonicalSessionId = identity.canonicalSessionId
     const sessionBinding =
       !explicitBotId && !input.chatId?.trim() && canonicalSessionId
@@ -1163,7 +1176,10 @@ export class AgentToolFacade {
   }): Promise<SentScheduleMessageRef | void> {
     const bot = this.host.store.getBot(input.botId)
     if (!bot) throw new Error(`bot "${input.botId}" not found`)
-    const group = this.host.store.getGroup(bot.id, input.chatId)
+    const group =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(bot.id, input.chatId)
+        : this.host.store.getGroup(bot.id, input.chatId)
     const transport = this.host.connections.transportFor(bot)
     const cardTitle = input.isError
       ? `自动化任务异常 · ${input.scheduleTitle}`
@@ -1407,7 +1423,10 @@ export class AgentToolFacade {
 
     if (!item.origin.chatId) return {}
     const chatId = item.origin.chatId
-    const group = this.host.store.getGroup(bot.id, chatId)
+    const group =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(bot.id, chatId)
+        : this.host.store.getGroup(bot.id, chatId)
     const card = buildReplyCard({
       title: cardTitle,
       template: isError ? 'orange' : 'blue',

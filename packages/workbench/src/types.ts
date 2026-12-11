@@ -1,4 +1,5 @@
 import type {
+  ConfigValueSource,
   GroupReplyMode,
   InboundLarkMessage,
   LarkBotStatus,
@@ -10,6 +11,7 @@ import type {
   TriageAction,
   TriagePromptVariable,
   TriageToolSchema,
+  UnmanagedTeamReason,
 } from '@workmate/channel-lark'
 import type { PeerCollabOriginHuman, PendingPeerHandoff } from './peer/types.js'
 
@@ -336,6 +338,24 @@ export interface LarkGroupTraffic {
   lastActiveMs: number
 }
 
+export interface LarkGroupTeamMeta {
+  readonly teamId: string
+  readonly teamName: string
+  readonly bindingEnabled: boolean
+  readonly managed: boolean
+  readonly unmanagedReason?: UnmanagedTeamReason
+  readonly memberId?: string
+  readonly roleName?: string
+  readonly isCoordinator: boolean
+  readonly workingDirSource: ConfigValueSource
+  readonly runtimeSource: ConfigValueSource
+  readonly tierRoutingSuppressed: boolean
+  readonly roleOverriddenByBotGroup: boolean
+  readonly maxHops: number
+  readonly activePeerCount: number
+  readonly missingMemberCount: number
+}
+
 export interface LarkGroupView {
   readonly key: string
   readonly botId: string
@@ -357,6 +377,7 @@ export interface LarkGroupView {
   readonly activeSessionCount: number
   readonly inboundTotal: number
   readonly config: LarkGroupConfig
+  readonly teamMeta?: LarkGroupTeamMeta
 }
 
 export interface LarkScheduleTarget {

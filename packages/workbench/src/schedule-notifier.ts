@@ -802,7 +802,11 @@ export class ScheduleNotifier {
       singleChatTargets.length > 0 && !singleChatTargets.some((t) => this.isTargetP2p(t))
         ? singleChatTargets[0]
         : undefined
-    const singleGroup = singleChatId ? this.host.store.getGroup(bot.id, singleChatId) : undefined
+    const singleGroup = singleChatId
+      ? (typeof this.host.store.getEffectiveGroup === 'function'
+          ? this.host.store.getEffectiveGroup(bot.id, singleChatId)
+          : this.host.store.getGroup(bot.id, singleChatId))
+      : undefined
 
     const rawWorkingDir =
       session?.header?.cwd || entryCwd || resolveEffectiveWorkingDir(bot, singleGroup)
@@ -853,7 +857,10 @@ export class ScheduleNotifier {
       if (!primary) continue
       const bot = this.host.store.getBot(primary.botId)
       if (!bot) continue
-      const group = this.host.store.getGroup(bot.id, primary.chatId)
+      const group =
+        typeof this.host.store.getEffectiveGroup === 'function'
+          ? this.host.store.getEffectiveGroup(bot.id, primary.chatId)
+          : this.host.store.getGroup(bot.id, primary.chatId)
       const effective = resolveEffectiveAgentRuntime(bot, group)
       if (effective.runtimeProfileId && effective.agentPreset === sessionPreset) {
         appendPluginRecord(session, EXTERNAL_LAUNCH_RECORD_TYPE, {
@@ -900,7 +907,10 @@ export class ScheduleNotifier {
     const bot = this.host.store.getBot(primaryTarget.botId)
     if (!bot) return
 
-    const group = this.host.store.getGroup(bot.id, primaryTarget.chatId)
+    const group =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(bot.id, primaryTarget.chatId)
+        : this.host.store.getGroup(bot.id, primaryTarget.chatId)
     const resolved = this.resolveTargetDisplay(primaryTarget)
     const isP2p = resolved.chatType === 'p2p'
     const chatName =
@@ -1180,7 +1190,9 @@ export class ScheduleNotifier {
     const bot = resolvedBotId ? this.host.store.getBot(resolvedBotId) : undefined
     const group =
       bot && primaryTarget && primaryTarget.botId === bot.id
-        ? this.host.store.getGroup(bot.id, primaryTarget.chatId)
+        ? (typeof this.host.store.getEffectiveGroup === 'function'
+            ? this.host.store.getEffectiveGroup(bot.id, primaryTarget.chatId)
+            : this.host.store.getGroup(bot.id, primaryTarget.chatId))
         : undefined
     const rawCwd =
       input.cwd?.trim() || (bot ? resolveEffectiveWorkingDir(bot, group) : undefined)
@@ -1795,7 +1807,10 @@ export class ScheduleNotifier {
       await this.host.workspaces.attachSession(session.header.cwd, '', session.id)
       return
     }
-    const primaryGroup = this.host.store.getGroup(primaryTarget.botId, primaryTarget.chatId)
+    const primaryGroup =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(primaryTarget.botId, primaryTarget.chatId)
+        : this.host.store.getGroup(primaryTarget.botId, primaryTarget.chatId)
     const chatName =
       this.host.store.resolveChatName(primaryTarget.botId, primaryTarget.chatId) ||
       (inferredOrigin?.chatId === primaryTarget.chatId ? inferredOrigin.chatName : undefined)

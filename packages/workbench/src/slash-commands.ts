@@ -162,7 +162,12 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
     case 'stop': {
       const targetArg = command.args.trim()
       const effectiveGroup =
-        input.group ?? (isGroupChat && input.chatId ? host.store.getGroup(bot.id, input.chatId) : undefined)
+        input.group ??
+        (isGroupChat && input.chatId
+          ? (typeof host.store.getEffectiveGroup === 'function'
+              ? host.store.getEffectiveGroup(bot.id, input.chatId)
+              : host.store.getGroup(bot.id, input.chatId))
+          : undefined)
       if (
         targetArg &&
         isGroupChat &&
@@ -337,7 +342,7 @@ async function handleCotCommand(
       await reply('无法识别当前群聊 ID，请在 WorkMate 控制台修改思考过程开关。')
       return
     }
-    const existingGroup = host.store.getGroup(bot.id, targetChatId) ?? group
+    const existingGroup = host.store.getGroup(bot.id, targetChatId)
     host.store.upsertGroup({
       ...(existingGroup ?? { botId: bot.id, chatId: targetChatId, enabled: true }),
       cotEnabled: normalized,

@@ -630,7 +630,9 @@ export class LarkSessionViewerService {
     if (!bot) return false
     const group =
       ownership.chatId && !ownership.chatId.startsWith('p2p:')
-        ? this.store.getGroup(bot.id, ownership.chatId)
+        ? (typeof this.store.getEffectiveGroup === 'function'
+            ? this.store.getEffectiveGroup(bot.id, ownership.chatId)
+            : this.store.getGroup(bot.id, ownership.chatId))
         : undefined
     return resolveEffectiveGuestReadOnly(bot, group)
   }

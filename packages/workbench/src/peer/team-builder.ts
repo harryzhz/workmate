@@ -3,23 +3,18 @@ import {
   formatTeamMemberName,
   getCollabTeamTemplate,
   listCollabTeamTemplates,
-  type CollabPeerEntry,
   type CollabTeamTemplate,
-  type GroupCollabConfig,
-  type LarkBotConfig,
-  type LarkChatMember,
   type LarkPlatformManager,
   type LarkQrJobView,
 } from '@workmate/channel-lark'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { LarkBridgeStore } from '../store.js'
 import type { PeerCollabService } from './collab-service.js'
-import { withTimeout } from './helpers.js'
+import { CollabTeamService } from './team-service.js'
 
 const MAX_TEAM_JOBS = 50
 const MEMBER_JOB_POLL_INTERVAL_MS = 450
 const MEMBER_JOB_TIMEOUT_MS = 3 * 60_000
-const GROUP_MEMBERS_FETCH_TIMEOUT_MS = 2_000
 
 function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve()
@@ -35,50 +30,6 @@ function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
     timer.unref?.()
     signal.addEventListener('abort', onAbort, { once: true })
   })
-}
-
-function resolveMemberOpenIdInPrimaryApp(
-  bot: Pick<LarkBotConfig, 'id' | 'name' | 'larkAppId'>,
-  primaryBotMembers: readonly LarkChatMember[],
-  existingPrimaryPeers: readonly CollabPeerEntry[],
-): string | undefined {
-  const cleanAppId = bot.larkAppId.trim()
-  if (cleanAppId) {
-    const byApp = primaryBotMembers.find(
-      (m) =>
-        m.larkAppId?.trim() === cleanAppId &&
-        m.openId.trim() &&
-        !m.openId.trim().startsWith('local:'),
-    )
-    if (byApp) return byApp.openId.trim()
-  }
-
-  const cleanName = bot.name.trim()
-  if (cleanName) {
-    const sameNameMembers = primaryBotMembers.filter(
-      (m) =>
-        m.name.trim() === cleanName &&
-        m.openId.trim() &&
-        !m.openId.trim().startsWith('local:') &&
-        (!cleanAppId || !m.larkAppId?.trim()),
-    )
-    if (sameNameMembers.length === 1) {
-      return sameNameMembers[0]!.openId.trim()
-    }
-  }
-
-  const existing = existingPrimaryPeers.find(
-    (p) =>
-      ((p.localBotId?.trim() && p.localBotId.trim() === bot.id) ||
-        (cleanAppId && p.larkAppId?.trim() === cleanAppId)) &&
-      p.openId.trim() &&
-      !p.openId.trim().startsWith('local:'),
-  )
-  if (existing) {
-    return existing.openId.trim()
-  }
-
-  return undefined
 }
 
 export type CollabTeamMemberMode = 'auto_create' | 'existing'
@@ -134,6 +85,7 @@ export interface CollabTeamMemberJobView {
 
 export interface CollabTeamJobView {
   readonly jobId: string
+  readonly teamId?: string
   readonly templateId?: string
   readonly teamName: string
   readonly status: 'running' | 'succeeded' | 'partial_failed' | 'failed'
@@ -149,6 +101,7 @@ export interface CollabTeamJobView {
 
 interface InternalTeamJobState {
   readonly jobId: string
+  teamId?: string
   readonly templateId?: string
   readonly teamName: string
   status: 'running' | 'succeeded' | 'partial_failed' | 'failed'
@@ -167,6 +120,7 @@ export interface CollabTeamBuilderHost {
   readonly platform: Pick<LarkPlatformManager, 'inspectOpenPlatformSession' | 'getJob'>
   readonly connections: BotConnectionPool
   readonly peerCollab: PeerCollabService
+  readonly teamService?: CollabTeamService
   readonly syncGroupWorkspace: (botId: string, chatId: string) => Promise<void>
   readonly pollIntervalMs?: number
   readonly memberTimeoutMs?: number
@@ -180,6 +134,7 @@ function clampInt(val: number | undefined, min: number, max: number, fallback: n
 function toPublicView(state: InternalTeamJobState): CollabTeamJobView {
   return {
     jobId: state.jobId,
+    ...(state.teamId ? { teamId: state.teamId } : {}),
     ...(state.templateId ? { templateId: state.templateId } : {}),
     teamName: state.teamName,
     status: state.status,
@@ -319,7 +274,7 @@ export class CollabTeamBuilderService {
         roleSummary: (raw.roleSummary ?? tplRole?.roleSummary ?? '').trim().slice(0, 120),
         systemPrompt: (raw.systemPrompt ?? tplRole?.systemPrompt ?? '').trim(),
         isCoordinator,
-        applyRoleToExisting: raw.applyRoleToExisting !== false,
+        applyRoleToExisting: raw.applyRoleToExisting === true,
         ...(raw.agentPreset?.trim() ? { agentPreset: raw.agentPreset.trim() } : {}),
         ...(raw.runtimeProfileId?.trim() ? { runtimeProfileId: raw.runtimeProfileId.trim() } : {}),
         ...(raw.model?.trim() ? { model: raw.model.trim() } : {}),
@@ -361,13 +316,14 @@ export class CollabTeamBuilderService {
 
       if (m.mode === 'existing' && m.existingBotId) {
         try {
-          this.updateMember(state, i, { status: 'creating', stepMessage: '正在复用并更新角色设定…' })
+          this.updateMember(state, i, { status: 'creating', stepMessage: '正在复用已有伙伴…' })
           const existing = this.host.store.getBot(m.existingBotId)
           if (!existing) {
             throw new Error(`未找到已有伙伴 "${m.existingBotId}"`)
           }
           if (this.disposed) return
-          if (m.applyRoleToExisting !== false && (m.roleName || m.systemPrompt)) {
+          // Never overwrite existing bot's global `bot.role` unless explicitly requested.
+          if (m.applyRoleToExisting === true && (m.roleName || m.systemPrompt)) {
             this.host.store.upsertBot({
               ...existing,
               role: {
@@ -379,7 +335,7 @@ export class CollabTeamBuilderService {
           }
           this.updateMember(state, i, {
             status: 'ready',
-            stepMessage: '已复用现有伙伴',
+            stepMessage: '已复用现有伙伴（保留全局人设）',
             botId: existing.id,
             larkAppId: existing.larkAppId,
           })
@@ -425,24 +381,89 @@ export class CollabTeamBuilderService {
     const failedCount = state.members.filter((m) => m.status === 'failed').length
     const readyCount = state.members.filter((m) => m.status === 'ready').length
 
-    // Optionally bind mutual collab configuration on an existing group chat when requested.
-    if (state.bindChatId && readyBotIds.length >= 2) {
+    // Persist the collaboration team entity (SSOT) once >= 2 members are ready.
+    const teamService =
+      this.host.teamService ??
+      new CollabTeamService({
+        store: this.host.store,
+        connections: this.host.connections,
+        syncGroupWorkspace: this.host.syncGroupWorkspace,
+      })
+
+    if (readyBotIds.length >= 2) {
       try {
-        state.stepMessage = '正在写入小队互信协作配置…'
+        state.stepMessage = '正在保存持久化协作小队…'
         state.updatedAtMs = Date.now()
-        const synced = await this.applyTeamCollabToChat(
-          state.bindChatId,
-          readyBotIds,
-          memberByBotId,
-          clampInt(input.maxHops, 1, 10, template?.defaultMaxHops ?? 4),
-          clampInt(input.multiMentionWaitSec, 3, 20, template?.defaultMultiMentionWaitSec ?? 8),
+        const maxHops = clampInt(input.maxHops, 1, 10, template?.defaultMaxHops ?? 4)
+        const multiMentionWaitSec = clampInt(
+          input.multiMentionWaitSec,
+          3,
+          20,
+          template?.defaultMultiMentionWaitSec ?? 8,
         )
+        const coordinatorBotId =
+          readyBotIds.find((id) => memberByBotId.get(id)?.isCoordinator) ?? readyBotIds[0]!
+        let coordinatorMemberId = ''
+        const teamMembers = readyBotIds.map((botId, idx) => {
+          const m = memberByBotId.get(botId)
+          const bot = this.host.store.getBot(botId)
+          const memberId = `tm_${(m?.roleKey || `m${idx + 1}`).replace(/[^a-zA-Z0-9_-]+/g, '_')}_${idx + 1}`
+          if (botId === coordinatorBotId) coordinatorMemberId = memberId
+          const hasRuntimeOverride = Boolean(
+            m?.agentPreset || m?.runtimeProfileId || m?.model || m?.reasoningEffort,
+          )
+          return {
+            memberId,
+            botId,
+            roleName: m?.roleName?.trim() || bot?.name || botId,
+            roleSummary: m?.roleSummary?.trim() ?? '',
+            // Auto-created bots already receive the template prompt on `bot.role`; use `override`
+            // in the team slot so the prompt appears once cleanly under Team Role while remaining
+            // editable in the team control plane. Reused bots keep their global `bot.role` via `append`.
+            roleInheritanceMode: m?.mode === 'existing' ? ('append' as const) : ('override' as const),
+            rolePrompt: m?.systemPrompt ?? '',
+            runtimeOverride: hasRuntimeOverride
+              ? {
+                  ...(m?.agentPreset ? { agentPreset: m.agentPreset } : {}),
+                  ...(m?.runtimeProfileId ? { runtimeProfileId: m.runtimeProfileId } : {}),
+                  ...(m?.model ? { model: m.model } : {}),
+                  ...(m?.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
+                }
+              : null,
+            allowHandoff: true,
+            allowAsk: true,
+          }
+        })
+
+        const createdTeam = teamService.createTeam({
+          name: state.teamName,
+          description: template?.summary ?? '',
+          defaultWorkingDir: input.defaultWorkingDir?.trim() ?? '',
+          defaultWorkspaceName: input.workspaceName?.trim() ?? '',
+          sharedPrompt: '',
+          coordinatorMemberId,
+          maxHops,
+          multiMentionWaitSec,
+          members: teamMembers,
+        })
         if (this.disposed) return
-        state.collabConfigured = synced.length > 0
-        state.syncedBotIds = synced
+        state.teamId = createdTeam.id
+
+        if (state.bindChatId) {
+          state.stepMessage = '正在将协作小队绑定到目标群聊…'
+          state.updatedAtMs = Date.now()
+          await teamService.upsertGroupBinding(createdTeam.id, state.bindChatId, {
+            enabled: true,
+            maxHops,
+            multiMentionWaitSec,
+          })
+          if (this.disposed) return
+          state.collabConfigured = true
+          state.syncedBotIds = [...readyBotIds]
+        }
       } catch (err) {
         if (this.disposed) return
-        state.error = `成员已创建，但写入群协作配置失败：${err instanceof Error ? err.message : String(err)}`
+        state.error = `成员已就绪，但保存或绑定协作小队失败：${err instanceof Error ? err.message : String(err)}`
       }
     }
 
@@ -451,14 +472,14 @@ export class CollabTeamBuilderService {
     if (failedCount === 0 && !state.error) {
       state.status = 'succeeded'
       state.stepMessage = state.collabConfigured
-        ? `全部 ${readyCount} 位小队成员已就绪，并已写入本群多智能体协作配置`
-        : `全部 ${readyCount} 位小队成员已就绪，拉入同一飞书群并同步后即可启用协作`
+        ? `全部 ${readyCount} 位小队成员已就绪，已创建持久化协作小队并绑定本群`
+        : `全部 ${readyCount} 位小队成员已就绪并已保存为持久化协作小队，可随时绑定到任意群聊`
     } else if (readyCount > 0) {
       state.status = 'partial_failed'
       state.stepMessage =
         failedCount > 0
           ? `已完成 ${readyCount}/${members.length} 位成员，${failedCount} 位创建失败`
-          : `全部 ${readyCount} 位小队成员已创建，但群协作配置绑定失败`
+          : `全部 ${readyCount} 位小队成员已就绪，但小队保存或群绑定失败`
     } else {
       state.status = 'failed'
       state.stepMessage = '小队创建失败，请检查开放平台认证状态后重试'
@@ -535,101 +556,5 @@ export class CollabTeamBuilderService {
 
     if (this.disposed) return undefined
     throw new Error('创建单个飞书应用超时')
-  }
-
-  private async applyTeamCollabToChat(
-    chatId: string,
-    botIds: readonly string[],
-    memberByBotId: ReadonlyMap<string, CreateCollabTeamMemberInput>,
-    maxHops: number,
-    multiMentionWaitSec: number,
-  ): Promise<string[]> {
-    if (this.disposed) return []
-    const statuses = new Map(this.host.connections.listBotStatuses().map((s) => [s.botId, s]))
-    const coordinatorBotId =
-      botIds.find((id) => memberByBotId.get(id)?.isCoordinator) ?? botIds[0]!
-    const primaryBotId = coordinatorBotId
-    const primaryBot = this.host.store.getBot(primaryBotId)
-    if (!primaryBot) return []
-
-    const primaryStatus = statuses.get(primaryBotId)
-    const primaryOpenId = primaryStatus?.botOpenId?.trim() || ''
-
-    const primaryExistingGroup = this.host.store.getGroup(primaryBotId, chatId)
-    const primaryExistingPeers = primaryExistingGroup?.collab?.peers ?? []
-    const primaryMembers =
-      typeof this.host.connections.listGroupMembers === 'function'
-        ? (await withTimeout(
-            this.host.connections
-              .listGroupMembers(primaryBotId, chatId, { includeAvatars: false })
-              .catch(() => []),
-            GROUP_MEMBERS_FETCH_TIMEOUT_MS,
-          )) ?? []
-        : []
-    if (this.disposed) return []
-    const primaryBotMembers = primaryMembers.filter((m) => m.memberType === 'bot')
-
-    const peers: CollabPeerEntry[] = []
-    const unresolvedNames: string[] = []
-    for (const botId of botIds) {
-      if (botId === primaryBotId) continue
-      const bot = this.host.store.getBot(botId)
-      if (!bot) continue
-      const member = memberByBotId.get(botId)
-      const resolvedOpenId = resolveMemberOpenIdInPrimaryApp(
-        bot,
-        primaryBotMembers,
-        primaryExistingPeers,
-      )
-      if (!resolvedOpenId) {
-        unresolvedNames.push(bot.name)
-        continue
-      }
-      peers.push({
-        openId: resolvedOpenId,
-        name: bot.name,
-        larkAppId: bot.larkAppId,
-        localBotId: bot.id,
-        roleSummary: member?.roleSummary ?? '',
-        allowHandoff: true,
-        allowAsk: true,
-      })
-    }
-
-    if (unresolvedNames.length > 0) {
-      throw new Error(
-        `无法在主控应用视角下解析群成员 open_id（${unresolvedNames.join('、')}），请先将全部小队成员拉入目标飞书群后再同步协作`,
-      )
-    }
-    if (this.disposed) return []
-
-    const primaryCollab: GroupCollabConfig = {
-      enabled: true,
-      coordinatorOpenId: primaryOpenId,
-      maxHops,
-      multiMentionWaitSec,
-      peers,
-    }
-    this.host.store.upsertGroup({
-      ...(primaryExistingGroup ?? {}),
-      botId: primaryBotId,
-      chatId,
-      enabled: primaryExistingGroup?.enabled ?? true,
-      collab: primaryCollab,
-    })
-    await this.host.syncGroupWorkspace(primaryBotId, chatId).catch(() => {})
-    if (this.disposed) return []
-
-    const syncedPeers = await this.host.peerCollab.syncLocalPeerGroupConfigs(
-      primaryBotId,
-      chatId,
-      primaryCollab,
-    )
-    if (this.disposed) return []
-    for (const peerBotId of syncedPeers) {
-      if (this.disposed) return []
-      await this.host.syncGroupWorkspace(peerBotId, chatId).catch(() => {})
-    }
-    return [primaryBotId, ...syncedPeers]
   }
 }

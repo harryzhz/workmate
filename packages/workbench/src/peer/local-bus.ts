@@ -154,7 +154,10 @@ export class LocalPeerBus {
     const bots = this.host.store.listBots()
     const found = findLocalBotByPeer(identifier, statuses, bots)
     if (!found || !found.bot.enabled || !found.status?.connected) return undefined
-    const group = this.host.store.getGroup(found.bot.id, chatId)
+    const group =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(found.bot.id, chatId)
+        : this.host.store.getGroup(found.bot.id, chatId)
     if (!group || !isGroupEnabled(found.bot, group) || !group.collab?.enabled) return undefined
     return { bot: found.bot, status: found.status, group }
   }
@@ -595,7 +598,10 @@ export class LocalPeerBus {
         409,
       )
     }
-    const targetGroup = this.host.store.getGroup(targetBot.id, chatId)
+    const targetGroup =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(targetBot.id, chatId)
+        : this.host.store.getGroup(targetBot.id, chatId)
     if (!targetGroup || !isGroupEnabled(targetBot, targetGroup)) {
       throw new PeerCollabError(
         'peer_target_group_disabled',

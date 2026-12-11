@@ -1,4 +1,5 @@
 /** Core wire DTOs served by `/api/workmate/*`. Mirrors host payloads without importing them. */
+import type { GroupTeamMeta } from './collab-team.js'
 import type { BotDreamingConfig, BotProactiveConfig, DreamRunState } from './memory-and-dreaming.js'
 import type { GroupCollabConfig } from './peer-collab.js'
 
@@ -411,6 +412,7 @@ export interface GroupView {
   activeSessionCount: number
   inboundTotal: number
   config: GroupConfig
+  teamMeta?: GroupTeamMeta
 }
 
 export interface ChatMemberItem {

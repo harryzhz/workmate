@@ -32,6 +32,7 @@ import {
 } from './components/PluginUpdateDialog.js'
 import { ReminderEditDialog } from './components/ReminderEditDialog.js'
 import { ScheduleEditorDialog, type ScheduleEditorRequest } from './components/ScheduleEditorDialog.js'
+import { TeamConfigDialog, type TeamConfigDialogTarget } from './components/TeamConfigDialog.js'
 import {
   installDshHostCompat,
   installWorkspaceStreamGuard,
@@ -48,6 +49,7 @@ import {
 } from './session-navigation.js'
 import {
   fetchBridgeCockpit,
+  fetchBridgeCollabTeams,
   fetchBridgeDreamSessions,
   fetchBridgeGroups,
   fetchBridgeSchedulesAndReminders,
@@ -61,7 +63,7 @@ import type {
   PluginUpdateOperation,
   ReminderItem,
 } from './types.js'
-import { BotsView } from './views/BotsView.js'
+import { BotsView, type BotsSubView } from './views/BotsView.js'
 import { GroupsView } from './views/GroupsView.js'
 import { MemoryView, prefetchMemories } from './views/MemoryView.js'
 import { ObservabilityView } from './views/ObservabilityView.js'
@@ -232,6 +234,7 @@ function WorkmateCockpitPage() {
     warmedCachesRef.current = true
     const timer = window.setTimeout(() => {
       void fetchBridgeGroups(false).catch(() => {})
+      void fetchBridgeCollabTeams(false).catch(() => {})
       void fetchBridgeSchedulesAndReminders(false).catch(() => {})
       void fetchBridgeDreamSessions(false).catch(() => {})
       const singleBotId = data.bots.length === 1 ? data.bots[0]?.id : undefined
@@ -284,8 +287,10 @@ function WorkmateWorkbenchPage() {
     return restored ?? 'bots'
   })
   const data = useBridgeData({ scope: 'workbench', workbenchTab: tab })
+  const [botsSubView, setBotsSubView] = useState<BotsSubView>('bots')
   const [editingBot, setEditingBot] = useState<BotRecord | 'new' | null>(null)
   const [editingGroup, setEditingGroup] = useState<GroupView | null>(null)
+  const [editingTeam, setEditingTeam] = useState<TeamConfigDialogTarget | null>(null)
   const [teamDialogOpen, setTeamDialogOpen] = useState(false)
   const [teamBindChatId, setTeamBindChatId] = useState<string | undefined>(undefined)
   const [authOpen, setAuthOpen] = useState(false)
@@ -353,6 +358,62 @@ function WorkmateWorkbenchPage() {
     )
   }
 
+  const handleOpenTeamGroup = (teamId: string, chatId: string) => {
+    const team = data.collabTeams.find((t) => t.id === teamId)
+    if (!team) {
+      setToast({ text: '未找到对应的协作小队，请刷新后重试', ok: false })
+      return
+    }
+    setEditingTeam({ team, initialSection: 'groups', initialChatId: chatId })
+  }
+
+  const handleOpenTeamById = (teamId: string, section: 'basic' | 'members' | 'groups' = 'members') => {
+    const existing = data.collabTeams.find((t) => t.id === teamId)
+    if (existing) {
+      setEditingTeam({ team: existing, initialSection: section })
+      return
+    }
+    void bridgeApi
+      .getCollabTeam(teamId)
+      .then((res) => {
+        setEditingTeam({ team: res.team, initialSection: section })
+      })
+      .catch(() => {
+        setTab('bots')
+        setBotsSubView('teams')
+      })
+  }
+
+  const handleBindTeamToChat = (teamId: string, chatId: string, forceReplace = false) => {
+    const team = data.collabTeams.find((t) => t.id === teamId)
+    const chatName =
+      data.groups.find((g) => g.chatId === chatId && g.chatName.trim())?.chatName || chatId
+    const runBind = async () => {
+      await bridgeApi.upsertCollabTeamBinding(teamId, chatId, {
+        enabled: true,
+        ...(forceReplace ? { forceReplace: true } : {}),
+      })
+      await data.refresh()
+      setToast({
+        text: `已将「${team?.name || teamId}」绑定到「${chatName}」`,
+        ok: true,
+      })
+      if (team) {
+        setEditingTeam({ team, initialSection: 'groups', initialChatId: chatId })
+      }
+    }
+    if (forceReplace) {
+      setConfirm({
+        title: `切换「${chatName}」的协作小队？`,
+        description: `每个群至多绑定 1 个协作小队。切换后将改为由「${team?.name || teamId}」托管本群协作。`,
+        confirmLabel: '确认切换',
+        run: () => act(runBind),
+      })
+      return
+    }
+    void act(runBind)
+  }
+
   const handleOpenSession = (sessionId: string) => handleOpenSessionWithToast(sessionId, setToast)
 
   const opIdentity = data.auth?.openPlatform.authenticated ? data.auth.openPlatform.identity : undefined
@@ -394,7 +455,21 @@ function WorkmateWorkbenchPage() {
             >
               {opIdentity ? `已认证 · ${opIdentity.userName}` : '渠道认证'}
             </Button>
-            {tab === 'bots' && (
+            {tab === 'bots' && botsSubView === 'bots' && (
+              <>
+                <Button
+                  variant="outline"
+                  icon={<IconUsersOutlineRegular size={16} />}
+                  onClick={() => setBotsSubView('teams')}
+                >
+                  管理协作小队
+                </Button>
+                <Button variant="primary" icon={<IconPlusOutlineRegular size={16} />} onClick={() => setEditingBot('new')}>
+                  新增数字伙伴
+                </Button>
+              </>
+            )}
+            {tab === 'bots' && botsSubView === 'teams' && (
               <>
                 <Button
                   variant="outline"
@@ -403,10 +478,15 @@ function WorkmateWorkbenchPage() {
                     setTeamDialogOpen(true)
                   }}
                 >
-                  创建协作小队
+                  从模板批量建队
                 </Button>
-                <Button variant="primary" icon={<IconPlusOutlineRegular size={16} />} onClick={() => setEditingBot('new')}>
-                  新增数字伙伴
+                <Button
+                  variant="primary"
+                  icon={<IconPlusOutlineRegular size={16} />}
+                  disabled={data.bots.length < 2}
+                  onClick={() => setEditingTeam({ team: 'new', initialSection: 'basic' })}
+                >
+                  新建协作小队
                 </Button>
               </>
             )}
@@ -443,8 +523,32 @@ function WorkmateWorkbenchPage() {
         {tab === 'bots' && (
           <BotsView
             bots={data.bots}
+            groups={data.groups}
+            collabTeams={data.collabTeams}
+            collabTeamBindings={data.collabTeamBindings}
+            subView={botsSubView}
+            onSubViewChange={setBotsSubView}
             runtimes={data.runtimes}
             models={data.models}
+            teamActions={{
+              create: () => setEditingTeam({ team: 'new', initialSection: 'basic' }),
+              createFromTemplate: () => {
+                setTeamBindChatId(undefined)
+                setTeamDialogOpen(true)
+              },
+              edit: (team, initialSection = 'basic') =>
+                setEditingTeam({ team, initialSection }),
+              duplicate: (team) =>
+                setEditingTeam({ team: 'new', initialSection: 'basic', cloneFrom: team }),
+              remove: (team) =>
+                setConfirm({
+                  title: `解散「${team.name}」？`,
+                  description:
+                    '解散后将移除该协作小队及其全部群绑定，所有数字伙伴与原有单群配置都会完整保留。',
+                  confirmLabel: '解散小队',
+                  run: () => act(() => bridgeApi.deleteCollabTeam(team.id), '已解散协作小队'),
+                }),
+            }}
             actions={{
               edit: setEditingBot,
               toggle: (bot) => void act(() => bridgeApi.toggleBot(bot.id)),
@@ -482,11 +586,42 @@ function WorkmateWorkbenchPage() {
           <GroupsView
             groups={data.groups}
             bots={data.bots}
+            collabTeams={data.collabTeams}
+            collabTeamBindings={data.collabTeamBindings}
             runtimes={data.runtimes}
             models={data.models}
             actions={{
               edit: setEditingGroup,
               setEnabled: (g, enabled) => void act(() => bridgeApi.saveGroup({ ...g.config, enabled })),
+              openTeamGroup: handleOpenTeamGroup,
+              bindTeamToChat: handleBindTeamToChat,
+              unbindTeamFromChat: (teamId, chatId) => {
+                const teamName = data.collabTeams.find((t) => t.id === teamId)?.name || teamId
+                const chatName =
+                  data.groups.find((g) => g.chatId === chatId && g.chatName.trim())?.chatName ||
+                  chatId
+                setConfirm({
+                  title: `解除「${chatName}」与「${teamName}」的绑定？`,
+                  description: '解绑后各伙伴将恢复其原有单群配置与独立设置。',
+                  confirmLabel: '解除绑定',
+                  run: () =>
+                    act(
+                      () => bridgeApi.deleteCollabTeamBinding(teamId, chatId),
+                      '已解除小队绑定',
+                    ),
+                })
+              },
+              batchSetChatEnabled: (chatGroups, enabled) =>
+                void act(
+                  async () => {
+                    for (const g of chatGroups) {
+                      if (g.config.enabled !== enabled) {
+                        await bridgeApi.saveGroup({ ...g.config, enabled })
+                      }
+                    }
+                  },
+                  enabled ? '已启用群内全部伙伴响应' : '已停用群内全部伙伴响应',
+                ),
               reset: (g) => {
                 const bot = data.bots.find((b) => b.id === g.botId)
                 setConfirm({
@@ -590,6 +725,9 @@ function WorkmateWorkbenchPage() {
       <GroupConfigDialog
         target={editingGroup}
         bots={data.bots}
+        groups={data.groups}
+        collabTeams={data.collabTeams}
+        collabTeamBindings={data.collabTeamBindings}
         runtimes={data.runtimes}
         runtimeConcurrency={data.runtimeConcurrency}
         models={data.models}
@@ -598,6 +736,13 @@ function WorkmateWorkbenchPage() {
         triageDefaults={data.triageDefaults}
         onClose={() => setEditingGroup(null)}
         onProfilesChanged={data.refreshRuntimes}
+        onOpenTeamGroup={handleOpenTeamGroup}
+        onAdoptGroupAsTeam={async (botId, chatId) => {
+          const res = await bridgeApi.adoptGroupAsCollabTeam({ botId, chatId })
+          await data.refresh()
+          setToast({ text: `已转存为协作小队「${res.team.name}」并绑定本群`, ok: true })
+          setEditingTeam({ team: res.team, initialSection: 'groups', initialChatId: chatId })
+        }}
         onOpenCreateTeam={(chatId) => {
           setTeamBindChatId(chatId)
           setTeamDialogOpen(true)
@@ -609,6 +754,32 @@ function WorkmateWorkbenchPage() {
             text: synced > 0 ? `已保存，并同步 ${synced} 个本机同群伙伴` : '已保存',
             ok: true,
           })
+          await data.refresh()
+        }}
+      />
+      <TeamConfigDialog
+        target={editingTeam}
+        allTeams={data.collabTeams}
+        allBindings={data.collabTeamBindings}
+        bots={data.bots}
+        groups={data.groups}
+        runtimes={data.runtimes}
+        runtimeConcurrency={data.runtimeConcurrency}
+        models={data.models}
+        onClose={() => setEditingTeam(null)}
+        onProfilesChanged={data.refreshRuntimes}
+        onSaved={async (saved, isNew, opts) => {
+          setToast({
+            text: isNew ? `已创建协作小队「${saved.name}」` : `已保存协作小队「${saved.name}」`,
+            ok: true,
+          })
+          if (opts?.keepOpen) {
+            setEditingTeam({ team: saved, initialSection: 'groups' })
+          }
+          await data.refresh()
+        }}
+        onBindingsChanged={async (message) => {
+          if (message) setToast({ text: message, ok: true })
           await data.refresh()
         }}
       />
@@ -629,6 +800,7 @@ function WorkmateWorkbenchPage() {
           void data.refreshAuth(true)
           setAuthOpen(true)
         }}
+        onOpenTeam={(teamId) => handleOpenTeamById(teamId, 'members')}
         onProfilesChanged={data.refreshRuntimes}
         onCreated={async (message) => {
           setToast({ text: message, ok: true })
