@@ -1078,4 +1078,50 @@ describe('ExternalAgent controlled single-attempt runtime crash recovery (Scheme
     await agentNonRecover.whenIdle()
     expect(nonRecoverAttempts).toBe(1)
   })
+
+  it('fails closed in send/followup/steer/inject once disposed without writing to inbox', async () => {
+    const runtime: ExternalRuntimeDefinition = {
+      id: 'claude-code',
+      displayName: 'ClaudeCode',
+      description: 'Test',
+      providerId: 'claude-code-cli',
+      defaultModel: 'default',
+      fallbackModels: [{ id: 'default', name: 'Default' }],
+      probeModels: async () => [],
+      createDriver: () => ({
+        kind: 'claude-code',
+        async ensureConnected() {
+          return 'ext-disposed-1'
+        },
+        async runTurn() {
+          return { status: 'completed' }
+        },
+        async close() {},
+      }),
+    }
+
+    const mem = createMemorySession('session-disposed-send', 'claude-code')
+    const agent = new ExternalAgent({
+      rootCtx: createFakeRootCtx(),
+      id: mem.session.id,
+      runtime,
+      idleEvictMs: 0,
+      options: { provider: 'claude-code-cli', model: 'default' },
+      session: mem.session,
+      projections: mem.projections,
+      lastTurn: 0,
+    })
+
+    const eventsBefore = mem.events.length
+    agent.cancel({ kind: 'disposed' })
+    await agent.disposeExternal()
+
+    const msg = createUserMessage({ content: [{ type: 'text', text: 'late message' }] })
+    expect(() => agent.send(msg, 'next-turn', true)).toThrow(/disposed/i)
+    expect(() => agent.followup(msg)).toThrow(/disposed/i)
+    expect(() => agent.steer(msg)).toThrow(/disposed/i)
+    expect(() => agent.inject(msg)).toThrow(/disposed/i)
+    expect(agent.inbox.hasPending).toBe(false)
+    expect(mem.events.length).toBe(eventsBefore)
+  })
 })

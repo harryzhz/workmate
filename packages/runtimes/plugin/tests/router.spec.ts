@@ -434,8 +434,10 @@ describe('createExternalAgentRouter HMR lifecycle ownership', () => {
     expect(host.persisted.get(sid)?.closedCount).toBe(1)
     expect(gen1.closedExternalIds).toContain('gen1_ext_1')
 
-    // Calling followup on the old reference after factory teardown must be a no-op (never hits disposed pool).
-    handle1.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'stale followup' }] }))
+    // Calling followup on the old reference after factory teardown must fail closed (never appends to inbox or hits disposed pool).
+    expect(() =>
+      handle1.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'stale followup' }] })),
+    ).toThrow(/disposed/i)
     await handle1.agent.whenIdle()
 
     // Generation 2 of workmate-runtimes mounts with a fresh AcpRuntimePool.

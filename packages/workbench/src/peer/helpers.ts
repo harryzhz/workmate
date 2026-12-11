@@ -5,8 +5,11 @@ import {
   type LarkBotStatus,
   type PeerArtifactRef,
 } from '@workmate/channel-lark'
+import type { PendingPeerHandoff, PendingPeerHandoffFile } from './types.js'
 
 export const MAX_PEER_ARTIFACTS = 12
+/** Upper bound on total inline base64 file payload persisted in `pending_turns.pending_handoff_json`. */
+export const MAX_PERSISTED_HANDOFF_FILES_BASE64_CHARS = 256 * 1024
 
 export class PeerCollabError extends Error {
   readonly code: string
@@ -139,4 +142,92 @@ export function findReciprocalPeerEntry(
       (cleanAppId && p.larkAppId === cleanAppId) ||
       (p.localBotId && p.localBotId === source.botId),
   )
+}
+
+function sanitizePersistedHandoffArtifacts(raw: unknown): PeerArtifactRef[] {
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const out: PeerArtifactRef[] = []
+  for (const item of raw) {
+    if (out.length >= MAX_PEER_ARTIFACTS) break
+    const parsed = PeerArtifactRefSchema.safeParse(item)
+    if (!parsed.success) continue
+    const cleanValue = parsed.data.value.trim()
+    if (!cleanValue) continue
+    out.push({
+      kind: parsed.data.kind,
+      value: cleanValue,
+      ...(parsed.data.label?.trim() ? { label: parsed.data.label.trim() } : {}),
+    })
+  }
+  return out
+}
+
+function sanitizePersistedHandoffFiles(raw: unknown): PendingPeerHandoffFile[] {
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const out: PendingPeerHandoffFile[] = []
+  let totalChars = 0
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const candidate = item as { readonly fileName?: unknown; readonly dataBase64?: unknown }
+    const fileName = typeof candidate.fileName === 'string' ? candidate.fileName.trim() : ''
+    const dataBase64 = typeof candidate.dataBase64 === 'string' ? candidate.dataBase64.trim() : ''
+    if (!fileName || !dataBase64) continue
+    if (totalChars + dataBase64.length > MAX_PERSISTED_HANDOFF_FILES_BASE64_CHARS) {
+      // Omit oversized inline file payloads from SQLite while keeping handoff metadata & artifacts intact.
+      continue
+    }
+    totalChars += dataBase64.length
+    out.push({ fileName, dataBase64 })
+  }
+  return out
+}
+
+/**
+ * Normalizes a `PendingPeerHandoff` for SQLite persistence (`pending_turns.pending_handoff_json`),
+ * preserving all routing/summary/artifact metadata while stripping oversized inline file blobs.
+ */
+export function normalizePendingHandoffForPersistence(
+  input?: PendingPeerHandoff | null,
+): PendingPeerHandoff | undefined {
+  if (!input || typeof input !== 'object') return undefined
+  const targetOpenId = typeof input.targetOpenId === 'string' ? input.targetOpenId.trim() : ''
+  const targetName = typeof input.targetName === 'string' ? input.targetName.trim() : ''
+  const summary = typeof input.summary === 'string' ? input.summary.trim() : ''
+  const mode = input.mode === 'local' || input.mode === 'feishu' ? input.mode : undefined
+  if (!targetOpenId || !targetName || !summary || !mode) return undefined
+  const targetLocalBotId =
+    typeof input.targetLocalBotId === 'string' ? input.targetLocalBotId.trim() : ''
+  const targetAppId = typeof input.targetAppId === 'string' ? input.targetAppId.trim() : ''
+  const stagedAtMs =
+    typeof input.stagedAtMs === 'number' && Number.isFinite(input.stagedAtMs)
+      ? Math.max(0, Math.floor(input.stagedAtMs))
+      : Date.now()
+  return {
+    targetOpenId,
+    targetName,
+    ...(targetLocalBotId ? { targetLocalBotId } : {}),
+    ...(targetAppId ? { targetAppId } : {}),
+    mode,
+    summary,
+    artifacts: sanitizePersistedHandoffArtifacts(input.artifacts),
+    files: sanitizePersistedHandoffFiles(input.files),
+    stagedAtMs,
+  }
+}
+
+export function serializePendingHandoffForPersistence(
+  input?: PendingPeerHandoff | null,
+): string | null {
+  const normalized = normalizePendingHandoffForPersistence(input)
+  return normalized ? JSON.stringify(normalized) : null
+}
+
+export function parsePendingHandoffJson(raw: string | null | undefined): PendingPeerHandoff | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw) as PendingPeerHandoff
+    return normalizePendingHandoffForPersistence(parsed)
+  } catch {
+    return undefined
+  }
 }

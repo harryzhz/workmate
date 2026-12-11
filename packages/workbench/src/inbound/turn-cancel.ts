@@ -213,7 +213,11 @@ export async function cancelTurnsByUserRequest(
   let closedCotBubbles = 0
 
   for (const turn of matchedTurns) {
+    const hadHandoff = Boolean(turn.pendingHandoff)
     transitionTurnLifecycle(turn, 'cancelled_user')
+    if (hadHandoff) {
+      registry.persistActiveTurn(turn)
+    }
     cancelledTurns += 1
     if (turn.sessionId) {
       targetSessionIds.add(turn.sessionId)

@@ -889,7 +889,12 @@ export class TurnRecoveryCoordinator {
       )
     const effectiveOriginHuman = batchOrigin.conflict ? undefined : batchOrigin.originHuman
 
-    const { cotId: _staleCotId, cotMessageId: _staleCotMsgId, ...cleanItem } = item
+    const {
+      cotId: _staleCotId,
+      cotMessageId: _staleCotMsgId,
+      pendingHandoff: _staleHandoff,
+      ...cleanItem
+    } = item
     this.host.store.upsertPendingTurn({
       ...cleanItem,
       ...(effectiveOriginHuman ? { originHuman: effectiveOriginHuman } : {}),
@@ -931,6 +936,12 @@ export class TurnRecoveryCoordinator {
         totalRecoveryAttempts: totalAttempts,
         previousIntermediateSentCount: item.intermediateSentCount ?? 0,
         ...(item.handoffTurns ? { handoffTurns: item.handoffTurns } : {}),
+        ...(item.peerCollabFinalRound || peerItems.some((p) => p.peerCollabFinalRound)
+          ? { peerCollabFinalRound: true }
+          : {}),
+        ...(item.peerCollabHopIndex !== undefined
+          ? { peerCollabHopIndex: item.peerCollabHopIndex }
+          : {}),
         startedAtMs: item.startedAtMs,
         ...(onTurnSlotAcquired ? { onTurnSlotAcquired } : {}),
         ...(isHotReloadPrimary

@@ -220,7 +220,9 @@ function createHostFixture(options: {
       const nextErr = options.resumeErrorQueue?.shift()
       if (nextErr) throw nextErr
       const existing = liveAgents.get(String(opts.resumeSessionId))
-      if (existing) return { agent: existing.agent, dispose: existing.disposeSpy }
+      if (existing && (existing.agent as { disposed?: boolean }).disposed !== true) {
+        return { agent: existing.agent, dispose: existing.disposeSpy }
+      }
       return buildAgent(String(opts.resumeSessionId), '/Users/demo/project', 'agy')
     },
   }
@@ -881,5 +883,555 @@ describe('Hot-reload continuity, session binding lock & recovery grouping', () =
 
     await manager.stop()
     store.close()
+  })
+
+  it('detects legacy pre-reload disposed agent still registered in hostAgents during async buildBatchPrompt and re-acquires cleanly', async () => {
+    const dir = makeTempDir('wm-build-prompt-disposed-')
+    const store = new LarkBridgeStore(dir)
+    seedBot(store, dir)
+
+    const host = createHostFixture()
+    const ctx = host.makePluginCtx()
+    const t = makeMockTransport()
+
+    let releaseImageDownload!: () => void
+    let imageDownloadStarted = false
+    ;(t.transport as unknown as {
+      downloadResourceBuffer?: (msgId: string, key: string, type: string) => Promise<Buffer | undefined>
+    }).downloadResourceBuffer = vi.fn(async () => {
+      imageDownloadStarted = true
+      await new Promise<void>((resolve) => {
+        releaseImageDownload = resolve
+      })
+      return undefined
+    })
+
+    const manager = new LarkBridgeManager(
+      ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+    manager.connections.transports.set('bot-cont', {
+      config: store.getBot('bot-cont')!,
+      transport: t.transport,
+    })
+
+    // Turn 1 establishes the bound thread session
+    const msg1 = makeMsg({
+      messageId: 'om_gap_1',
+      threadId: 'omt_gap_thread',
+      rootId: 'om_gap_1',
+      text: '@_bot first turn',
+    })
+    const p1 = manager.inbound.handleInbound('bot-cont', t.transport, msg1)
+    await waitUntil(() => host.turns.length === 1)
+    const sid = host.turns[0]!.sessionId
+    const staleEntry = host.liveAgents.get(sid)!
+    host.turns[0]!.complete('turn-1-ok')
+    await p1
+
+    // Turn 2 enters `await hydrator.buildBatchPrompt(...)` via image download AFTER slot acquisition
+    const msg2 = makeMsg({
+      messageId: 'om_gap_2',
+      threadId: 'omt_gap_thread',
+      rootId: 'om_gap_1',
+      text: '@_bot inspect screenshot',
+      imageKeys: ['img_slow_1'],
+    })
+    const p2 = manager.inbound.handleInbound('bot-cont', t.transport, msg2)
+    await waitUntil(() => imageDownloadStarted)
+
+    // Simulate legacy v0.1.96 teardown: `disposed = true` set synchronously while agent
+    // is STILL present in `hostAgents` (not yet detached), and `followup()` throws SessionStore error.
+    ;(staleEntry.agent as unknown as { disposed?: boolean }).disposed = true
+    staleEntry.agent.followup = () => {
+      throw new Error(`session "${sid}" cannot append outside a SessionStore`)
+    }
+    expect(host.liveAgents.get(sid)?.agent).toBe(staleEntry.agent)
+    expect(manager.sessions.isAgentLive(sid, staleEntry.agent)).toBe(false)
+
+    releaseImageDownload()
+
+    await waitUntil(() => host.turns.length === 2)
+    expect(host.resumedSessions.some((r) => r.sessionId === sid)).toBe(true)
+    expect(host.turns[1]!.sessionId).toBe(sid)
+    host.turns[1]!.complete('turn-2-after-prompt-guard')
+    await p2
+
+    expect(t.sentReplies.some((r) => (r.text ?? '').includes('turn-2-after-prompt-guard'))).toBe(true)
+    expect(store.listEvents(20).filter((e) => e.kind === 'error')).toHaveLength(0)
+    expect(manager.sessions.inFlightTurns.size).toBe(0)
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('syncs outer acquiredRef and pairs slotSessionId unlock when post-buildBatchPrompt re-acquire falls back to a new sessionId', async () => {
+    const dir = makeTempDir('wm-slot-sync-fallback-')
+    const store = new LarkBridgeStore(dir)
+    seedBot(store, dir)
+
+    // First resume throws non-recoverable SessionPersistenceNotFoundError so acquireAgent creates a brand-new sessionId
+    const host = createHostFixture({
+      resumeErrorQueue: [
+        Object.assign(new Error('session persistence not found'), {
+          name: 'SessionPersistenceNotFoundError',
+        }),
+      ],
+    })
+    const ctx = host.makePluginCtx()
+    const t = makeMockTransport()
+
+    let releaseImageDownload!: () => void
+    let imageDownloadStarted = false
+    ;(t.transport as unknown as {
+      downloadResourceBuffer?: (msgId: string, key: string, type: string) => Promise<Buffer | undefined>
+    }).downloadResourceBuffer = vi.fn(async () => {
+      imageDownloadStarted = true
+      await new Promise<void>((resolve) => {
+        releaseImageDownload = resolve
+      })
+      return undefined
+    })
+
+    const manager = new LarkBridgeManager(
+      ctx,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      store,
+    )
+    manager.connections.transports.set('bot-cont', {
+      config: store.getBot('bot-cont')!,
+      transport: t.transport,
+    })
+
+    // Turn 1 creates oldSid
+    const msg1 = makeMsg({
+      messageId: 'om_fb_1',
+      threadId: 'omt_fb_thread',
+      rootId: 'om_fb_1',
+      text: '@_bot init thread',
+    })
+    const p1 = manager.inbound.handleInbound('bot-cont', t.transport, msg1)
+    await waitUntil(() => host.turns.length === 1)
+    const oldSid = host.turns[0]!.sessionId
+    const staleEntry = host.liveAgents.get(oldSid)!
+    host.turns[0]!.complete('init-done')
+    await p1
+
+    // Turn 2 suspends in buildBatchPrompt; old agent becomes disposed -> re-acquire falls back to newSid
+    const msg2 = makeMsg({
+      messageId: 'om_fb_2',
+      threadId: 'omt_fb_thread',
+      rootId: 'om_fb_1',
+      text: '@_bot follow-up with image',
+      imageKeys: ['img_slow_2'],
+    })
+    const p2 = manager.inbound.handleInbound('bot-cont', t.transport, msg2)
+    await waitUntil(() => imageDownloadStarted)
+    ;(staleEntry.agent as unknown as { disposed?: boolean }).disposed = true
+
+    releaseImageDownload()
+    await waitUntil(() => host.turns.length === 2)
+    const fallbackSid = host.turns[1]!.sessionId
+    expect(fallbackSid).not.toBe(oldSid)
+
+    // Verify activeTurn persisted the updated fallback sessionId while slot lock still tracks oldSid
+    const persisted = store.listPendingTurns().find((pt) => pt.messageId === 'om_fb_2')
+    expect(persisted?.sessionId).toBe(fallbackSid)
+
+    // Force an error on the fallback turn to verify outer `acquiredRef` & `trackedSessionId` synced into handleBatchFailure
+    host.turns[1]!.complete('⚠ agent executor error: simulated downstream failure')
+    await p2
+
+    const errorEvents = store.listEvents(20).filter((e) => e.kind === 'error')
+    expect(errorEvents.length).toBeGreaterThan(0)
+    expect(errorEvents[0]?.sessionId).toBe(fallbackSid)
+    // Critical invariant: markTurnFinished(slotSessionId=oldSid) paired with markTurnRegistered(oldSid)
+    expect(manager.sessions.inFlightTurns.get(oldSid)).toBeUndefined()
+    expect(manager.sessions.inFlightTurns.get(fallbackSid)).toBeUndefined()
+    expect(manager.sessions.inFlightTurns.size).toBe(0)
+
+    await manager.stop()
+    store.close()
+  })
+
+  it('persists staged pendingHandoff and finalRound guard across hot-reload live reattach', async () => {
+    const dir = makeTempDir('wm-handoff-reattach-')
+    const storeV1 = new LarkBridgeStore(dir)
+    seedBot(storeV1, dir)
+    storeV1.upsertGroup({
+      botId: 'bot-cont',
+      chatId: 'oc_cont_group',
+      chatName: '连续性测试群',
+      enabled: true,
+      replyMode: 'new-topic',
+      sessionMode: 'thread',
+      collab: {
+        enabled: true,
+        coordinatorOpenId: 'ou_bot_cont',
+        maxHops: 4,
+        multiMentionWaitSec: 8,
+        peers: [
+          {
+            openId: 'ou_peer_verifier',
+            name: 'PeerVerifier',
+            larkAppId: 'cli_peer_2',
+            localBotId: 'bot-verifier',
+            roleSummary: '独立验收',
+            allowHandoff: true,
+            allowAsk: true,
+          },
+        ],
+      },
+    })
+
+    const host = createHostFixture()
+    const ctxV1 = host.makePluginCtx()
+    const tV1 = makeMockTransport()
+    const mgrV1 = new LarkBridgeManager(
+      ctxV1,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV1,
+    )
+    mgrV1.connections.transports.set('bot-cont', {
+      config: storeV1.getBot('bot-cont')!,
+      transport: tV1.transport,
+    })
+
+    // Start a peer-collab turn on V1
+    const msg = makeMsg({
+      messageId: 'om_hr_handoff_1',
+      threadId: 'omt_hr_handoff',
+      rootId: 'om_hr_handoff_1',
+      senderOpenId: 'ou_peer_verifier',
+      senderType: 'bot',
+      text: '@_bot 请实现 PR-1A',
+    })
+    const p1 = mgrV1.inbound.handleInbound('bot-cont', tV1.transport, msg)
+    await waitUntil(() => host.turns.length === 1)
+    const sid = host.turns[0]!.sessionId
+
+    // Stage a Turn-End handoff mid-turn and simulate hop index = 2
+    const activeTurn = [...mgrV1.inbound.registry.activeTurns.values()].find((a) => a.sessionId === sid)!
+    activeTurn.peerCollabHopIndex = 2
+    const stageRes = mgrV1.inbound.registry.stagePendingHandoff(sid, {
+      targetOpenId: 'ou_peer_verifier',
+      targetName: 'PeerVerifier',
+      targetLocalBotId: 'bot-verifier',
+      targetAppId: 'cli_peer_2',
+      mode: 'local',
+      summary: 'PR-1A 已完成，请独立验收',
+      artifacts: [{ kind: 'branch', value: 'fix/wave1-1a-hotreload-live-guard' }],
+      files: [],
+      stagedAtMs: Date.now(),
+    })
+    expect(stageRes.matched).toBe(true)
+    expect(stageRes.finalRoundBlocked).toBe(false)
+
+    // Immediately persisted in SQLite before hot-reload
+    const persistedBefore = storeV1.listPendingTurns().find((pt) => pt.sessionId === sid)
+    expect(persistedBefore?.pendingHandoff?.summary).toBe('PR-1A 已完成，请独立验收')
+    expect(persistedBefore?.peerCollabHopIndex).toBe(2)
+
+    // Hot-reload swap V1 -> V2 while turn is still running
+    markBridgeHotReloadSwap(dir, 'op-handoff-reattach')
+    await mgrV1.stop()
+    ctxV1.disposePluginFiber()
+    await p1
+    storeV1.close()
+
+    const storeV2 = new LarkBridgeStore(dir)
+    const ctxV2 = host.makePluginCtx()
+    const tV2 = makeMockTransport()
+    const mgrV2 = new LarkBridgeManager(
+      ctxV2,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV2,
+    )
+    mgrV2.connections.transports.set('bot-cont', {
+      config: storeV2.getBot('bot-cont')!,
+      transport: tV2.transport,
+    })
+    const dispatchSpy = vi
+      .spyOn(mgrV2.peerCollab, 'dispatchStagedHandoff')
+      .mockResolvedValue(undefined)
+    await mgrV2.inbound.recoverStalePendingTurns()
+
+    await waitUntil(() =>
+      [...mgrV2.inbound.registry.activeTurns.values()].some((a) => a.sessionId === sid),
+    )
+
+    // Complete surviving turn on V2 -> restored handoff must dispatch with preserved hopIndex=2
+    host.turns[0]!.complete('PR-1A 实现交付摘要')
+    await waitUntil(() => dispatchSpy.mock.calls.length === 1)
+
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: sid,
+        hopIndex: 2,
+        replyText: 'PR-1A 实现交付摘要',
+        pending: expect.objectContaining({
+          targetOpenId: 'ou_peer_verifier',
+          summary: 'PR-1A 已完成，请独立验收',
+        }),
+      }),
+    )
+
+    await mgrV2.stop()
+    storeV2.close()
+
+    // Part B: Verify `peerCollabFinalRound = true` persists across hot-reload reattach and hard-blocks handoff
+    const dirFinal = makeTempDir('wm-final-round-reattach-')
+    const storeF1 = new LarkBridgeStore(dirFinal)
+    seedBot(storeF1, dirFinal)
+    const hostF = createHostFixture()
+    const ctxF1 = hostF.makePluginCtx()
+    const tF1 = makeMockTransport()
+    const mgrF1 = new LarkBridgeManager(
+      ctxF1,
+      {
+        dataDir: dirFinal,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeF1,
+    )
+    mgrF1.connections.transports.set('bot-cont', {
+      config: storeF1.getBot('bot-cont')!,
+      transport: tF1.transport,
+    })
+
+    const pF1 = mgrF1.inbound.handleInbound(
+      'bot-cont',
+      tF1.transport,
+      makeMsg({ messageId: 'om_final_1', threadId: 'omt_final', rootId: 'om_final_1' }),
+    )
+    await waitUntil(() => hostF.turns.length === 1)
+    const finalSid = hostF.turns[0]!.sessionId
+    const finalActive = [...mgrF1.inbound.registry.activeTurns.values()].find(
+      (a) => a.sessionId === finalSid,
+    )!
+    finalActive.peerCollabFinalRound = true
+    finalActive.peerCollabHopIndex = 4
+    mgrF1.inbound.registry.persistActiveTurn(finalActive)
+
+    markBridgeHotReloadSwap(dirFinal, 'op-final-round')
+    await mgrF1.stop()
+    ctxF1.disposePluginFiber()
+    await pF1
+    storeF1.close()
+
+    const storeF2 = new LarkBridgeStore(dirFinal)
+    const ctxF2 = hostF.makePluginCtx()
+    const tF2 = makeMockTransport()
+    const mgrF2 = new LarkBridgeManager(
+      ctxF2,
+      {
+        dataDir: dirFinal,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeF2,
+    )
+    mgrF2.connections.transports.set('bot-cont', {
+      config: storeF2.getBot('bot-cont')!,
+      transport: tF2.transport,
+    })
+    await mgrF2.inbound.recoverStalePendingTurns()
+
+    await waitUntil(() =>
+      [...mgrF2.inbound.registry.activeTurns.values()].some((a) => a.sessionId === finalSid),
+    )
+
+    const blocked = mgrF2.inbound.registry.stagePendingHandoff(finalSid, {
+      targetOpenId: 'ou_peer_verifier',
+      targetName: 'PeerVerifier',
+      mode: 'local',
+      summary: 'attempt after final round',
+      artifacts: [],
+      files: [],
+      stagedAtMs: Date.now(),
+    })
+    expect(blocked).toMatchObject({ matched: true, finalRoundBlocked: true })
+
+    hostF.turns[0]!.complete('final-round-summary')
+    await waitUntil(() => tF2.sentReplies.some((r) => (r.text ?? '').includes('final-round-summary')))
+    await mgrF2.stop()
+    storeF2.close()
+  })
+
+  it('dispatches persisted pendingHandoff after deliverRecoveredCompletedTurn when turn finished during hot-reload swap gap', async () => {
+    const dir = makeTempDir('wm-handoff-swap-gap-')
+    const storeV1 = new LarkBridgeStore(dir)
+    seedBot(storeV1, dir)
+    storeV1.upsertGroup({
+      botId: 'bot-cont',
+      chatId: 'oc_cont_group',
+      chatName: '连续性测试群',
+      enabled: true,
+      replyMode: 'new-topic',
+      sessionMode: 'thread',
+      collab: {
+        enabled: true,
+        coordinatorOpenId: 'ou_bot_cont',
+        maxHops: 4,
+        multiMentionWaitSec: 8,
+        peers: [
+          {
+            openId: 'ou_peer_verifier',
+            name: 'PeerVerifier',
+            larkAppId: 'cli_peer_2',
+            localBotId: 'bot-verifier',
+            roleSummary: '独立验收',
+            allowHandoff: true,
+            allowAsk: true,
+          },
+        ],
+      },
+    })
+
+    const host = createHostFixture()
+    const ctxV1 = host.makePluginCtx()
+    const tV1 = makeMockTransport()
+    const mgrV1 = new LarkBridgeManager(
+      ctxV1,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV1,
+    )
+    mgrV1.connections.transports.set('bot-cont', {
+      config: storeV1.getBot('bot-cont')!,
+      transport: tV1.transport,
+    })
+
+    const inboundMsg = makeMsg({
+      messageId: 'om_gap_done_1',
+      threadId: 'omt_gap_done',
+      rootId: 'om_gap_done_1',
+      senderOpenId: 'ou_peer_verifier',
+      senderType: 'bot',
+      text: '@_bot 执行并交棒',
+    })
+    const p1 = mgrV1.inbound.handleInbound('bot-cont', tV1.transport, inboundMsg, {
+      localHandoffOriginHuman: {
+        openId: 'ou_alex',
+        unionId: 'on_alex_canon',
+        name: 'Alex Chen',
+      },
+    })
+    await waitUntil(() => host.turns.length === 1)
+    const sid = host.turns[0]!.sessionId
+
+    const activeTurn = [...mgrV1.inbound.registry.activeTurns.values()].find((a) => a.sessionId === sid)!
+    activeTurn.peerCollabHopIndex = 1
+    mgrV1.inbound.registry.stagePendingHandoff(sid, {
+      targetOpenId: 'ou_peer_verifier',
+      targetName: 'PeerVerifier',
+      targetLocalBotId: 'bot-verifier',
+      targetAppId: 'cli_peer_2',
+      mode: 'local',
+      summary: '热更空隙内已完成，请验收',
+      artifacts: [{ kind: 'pr', value: 'https://example.com/org/repo/pull/101' }],
+      files: [],
+      stagedAtMs: Date.now(),
+    })
+
+    // Suspend for hot-reload, then complete the turn WHILE bridge is offline (swap gap)
+    markBridgeHotReloadSwap(dir, 'op-gap-done-handoff')
+    await mgrV1.stop()
+    ctxV1.disposePluginFiber()
+    await p1
+    storeV1.close()
+
+    host.turns[0]!.complete('热更空隙内完成的最终回复')
+
+    // Start V2 -> inspects persisted/live session events, sees completed turn, runs deliverRecoveredCompletedTurn
+    const storeV2 = new LarkBridgeStore(dir)
+    const ctxV2 = host.makePluginCtx()
+    const tV2 = makeMockTransport()
+    const mgrV2 = new LarkBridgeManager(
+      ctxV2,
+      {
+        dataDir: dir,
+        publicBaseUrl: '',
+        idleSweepIntervalMs: 0,
+        maxAuditEvents: 100,
+        autoInstallCliAndSkill: false,
+        enableInstanceLock: false,
+      },
+      storeV2,
+    )
+    mgrV2.connections.transports.set('bot-cont', {
+      config: storeV2.getBot('bot-cont')!,
+      transport: tV2.transport,
+    })
+    const dispatchSpy = vi
+      .spyOn(mgrV2.peerCollab, 'dispatchStagedHandoff')
+      .mockResolvedValue(undefined)
+    await mgrV2.inbound.recoverStalePendingTurns()
+
+    await waitUntil(() => dispatchSpy.mock.calls.length === 1)
+
+    expect(tV2.sentReplies.some((r) => (r.text ?? '').includes('热更空隙内完成的最终回复'))).toBe(true)
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: sid,
+        hopIndex: 1,
+        replyText: '热更空隙内完成的最终回复',
+        sentReply: expect.objectContaining({ messageId: 'om_reply_1' }),
+        originHuman: {
+          openId: 'ou_alex',
+          unionId: 'on_alex_canon',
+          name: 'Alex Chen',
+        },
+        pending: expect.objectContaining({
+          targetOpenId: 'ou_peer_verifier',
+          summary: '热更空隙内已完成，请验收',
+        }),
+      }),
+    )
+
+    await mgrV2.stop()
+    storeV2.close()
   })
 })
