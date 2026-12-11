@@ -303,6 +303,8 @@ workmate session list [--bot <botId>]
 workmate session preview <sessionId> [--max-events <n>]
 workmate session unbind <routeKey>
 workmate session sweep
+workmate session collab list [--team <teamId>] [--chat <chatId>] [--bot <botId>] [--status active|all] [--window 24h|7d|30d|90d] [--q <text>] [--limit <n>]
+workmate session collab show <taskKey>
 workmate session dream list [--bot <botId>] | delete <sessionId>
 workmate session triage list [--bot <botId>] | delete <sessionId> | clear [--bot <botId>]
 workmate template list | reset

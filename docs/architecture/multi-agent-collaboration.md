@@ -75,13 +75,21 @@ flowchart TB
   - 非主控在未检测到同机主控时，进入有界退让窗口（`multiMentionWaitSec`，默认 `6s`，范围 `3–20s`）：实时监听飞书 `im.message.reaction.created_v1`（应用反应）与群内主控机器人回复消息，并在窗口中点做 1 次轻量 `listMessageReactions` 兜底查询。
   - 一旦确认跨机主控已认领，立刻静默退让并记 `peer_collab_events(kind='backoff', mode='feishu')`；若超时仍无认领（主控离线），自动接管兜底执行，避免群聊无响应。
 
-## 5. 配置、持久化与观测
+## 5. 配置、持久化、任务聚合与观测
 
-- **配置入口**：群聊配置弹窗 **「实验性 → 多智能体协作」**（`GroupCollabSection.tsx`），支持自动发现群内机器人并标注「本机 / 跨机」，保存时可一键双向同步同机协作伙伴的群配置。
-- **存储模型**：SQLite schema v17 `peer_collab_events` 表（有界上限 5,000 条 + 90 天保留期清理），记录 `handoff` / `ask` / `backoff` / `cancel` / `blocked` 事件、`mode`（`local`/`feishu`）、轮次、耗时与状态。
-- **观测接口与面板**：
-  - `GET /api/workmate/observability/peer-collab?window=24h|7d|30d|90d&botId=&chatId=&limit=` 通过 SQLite SQL 分组聚合返回计数与最近明细。
-  - 观测枢 **「洞察」** 页签下嵌 `PeerCollabPanel`（未开启协作且无历史事件时自动隐藏，保持界面克制）。
+- **配置入口**：群聊配置弹窗 **「实验性 → 多智能体协作」**（`GroupCollabSection.tsx`）及「小队」视图，支持自动发现群内机器人并标注「本机 / 跨机」，保存时可一键双向同步同机协作伙伴的群配置。
+- **存储模型与任务级会话聚合（Schema v27）**：
+  - `peer_collab_events`（有界上限 5,000 条 + 90 天保留期）记录 `handoff` / `ask` / `backoff` / `cancel` / `blocked` 事件，v27 新增 `from_session_id` / `to_session_id` / `thread_id` / `trigger_message_id` 与 `(chat_id, to_bot_id, trigger_message_id)` 局部索引：
+    - 同机 `local handoff` 先同步落库 `peer_collab_events`（含唯一 `trigger_message_id`）再派发异步 `handleInbound`，待接收方 `acquireAgent` 拿到 `sessionId` 后按 `(chat_id, to_bot_id, trigger_message_id)` 精确回填 `to_session_id`（零竞态、多轮往返不串位）；
+    - `peer ask` 在 `LocalPeerBus` 一次写齐双方 `sessionId` 与 `collab_task_sessions(role_kind='peer_ask')`；跨机 `feishu handoff` 写入 `from_session_id` 与 `trigger_message_id = sent.messageId`。
+  - `collab_task_sessions`（`PRIMARY KEY (chat_id, task_anchor, session_id)`，有界上限 5,000 行 + 90 天留存）在**不合并底层 DSH 会话**的前提下，按规范任务锚点（`omt_*` 原生话题 ID 优先于 `om_*`）在读层聚合同一任务下的全部成员会话与 `peer_ask` 子会话：
+    - 仅在协作群/小队群或 `peer-collab`/`peer-ask` 触发时准入，排除私聊与未回复监听会话；
+    - 飞书首次创建话题返回 `omt_*` 时，通过 `promoteCollabTaskAnchor` 在单一 SQLite 事务内冲突安全合并 `om_* → omt_*` 并同步更新 `peer_collab_events`；
+    - `sessionMode: chat` 的长会话不覆盖其他话题标题，并在统计 Token/耗时时严格按单话题时间窗隔离；
+    - 列表聚合经 SQL 下推 `HAVING COUNT(DISTINCT bot_id) >= 2 OR has_collab_event = 1`（精准纳入同话题双 `@` 协作与跨机单本地成员交棒，过滤日常单人问答），Token 严格只聚 `telemetry_usage_events(record_kind='llm_step')` 防双计，执行耗时聚合 `turn`/`proactive` 的 `COALESCE(exec_ms, latency_ms)` 并叠加 `peer_collab_events(kind='ask').duration_ms`，实时叠加 `SessionCoordinator` / `LocalPeerBus.listActiveAsks` 运行态。
+- **观测、聚合接口与 CLI**：
+  - `GET /api/workmate/observability/peer-collab?window=24h|7d|30d|90d&botId=&chatId=&limit=` 通过 SQLite SQL 分组聚合返回计数与最近明细；观测枢 **「洞察」** 页签下嵌 `PeerCollabPanel`。
+  - `GET /api/workmate/collab/tasks`、`GET /api/workmate/collab/tasks/:taskKey`、`POST /api/workmate/sessions/batch-preview`（单次上限 12 个 `sessionId`）均严格要求 `policy: 'console_admin'`（禁止向 `lark-viewer` 访客开放）；对应 CLI 为 `workmate session collab list` 与 `workmate session collab show <taskKey>`。
 
 ## 6. 关键模块索引
 
@@ -92,6 +100,6 @@ flowchart TB
 | 协作服务与交棒调度 | `packages/workbench/src/peer/collab-service.ts` | 伙伴发现、同机同步、Turn-End 交棒路由与飞书降级 |
 | 同机协作总线 | `packages/workbench/src/peer/local-bus.ts` | 零尾巴直唤、同机多 `@` 仲裁、`peer ask` 与级联取消 |
 | 跨机退让协调器 | `packages/workbench/src/peer/backoff-coordinator.ts` | 反应/消息认领观测、有界等待窗口与离线兜底 |
-| 持久化与聚合查询 | `packages/workbench/src/storage/peer-collab-repo.ts` | `peer_collab_events` 写入、SQL 聚合与有界裁剪 |
-| CLI 入口 | `packages/cli/bin/peer-command.mjs` | `workmate peer list / handoff / ask` |
+| 协作事件与任务聚合仓储 | `packages/workbench/src/storage/peer-collab-repo.ts`、`packages/workbench/src/storage/collab-task-repo.ts`、`packages/workbench/src/storage/collab-task-query.ts` | `peer_collab_events` 与 `collab_task_sessions` 写入、锚点原子晋升、SQL 聚合与实时态叠加 |
+| CLI 入口 | `packages/cli/bin/peer-command.mjs`、`packages/cli/bin/commands/session-command.mjs` | `workmate peer list/handoff/ask` 与 `workmate session collab list/show` |
 | 配置与观测 UI | `packages/ui/src/components/GroupCollabSection.tsx`、`packages/ui/src/views/PeerCollabPanel.tsx` | 群「实验性 → 多智能体协作」配置与观测枢协作明细面板 |

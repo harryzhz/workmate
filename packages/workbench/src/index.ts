@@ -444,6 +444,35 @@ export {
 export { SplitBrainDetector, type SplitBrainAlert } from './split-brain-detector.js'
 export { LarkBridgeStore } from './store.js'
 export {
+  CollabTaskRepo,
+  DEFAULT_COLLAB_TASK_RETENTION_MS,
+  DEFAULT_MAX_COLLAB_TASK_SESSIONS,
+  buildCollabTaskKey,
+  deriveInitialCollabTaskTitle,
+  extractNativeThreadFromBinding,
+  parseCollabTaskKey,
+  resolveCanonicalTaskAnchor,
+  type CollabTaskRoleKind,
+  type CollabTaskSessionRecord,
+  type CollabTaskSessionScope,
+  type PromoteCollabTaskAnchorResult,
+  type UpsertCollabTaskSessionInput,
+} from './storage/collab-task-repo.js'
+export {
+  queryCollabTaskDetail,
+  queryCollabTasks,
+  windowToDurationMs,
+  type CollabTaskDetail,
+  type CollabTaskEventItem,
+  type CollabTaskParticipantSummary,
+  type CollabTaskQueryDeps,
+  type CollabTaskRuntimeSnapshot,
+  type CollabTaskStatus,
+  type CollabTaskSummary,
+  type ListCollabTasksOptions,
+  type ListCollabTasksResult,
+} from './storage/collab-task-query.js'
+export {
   BridgeDatabase,
   CONFIG_SNAPSHOT_FILENAME,
   DB_FILENAME,

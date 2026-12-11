@@ -32,6 +32,7 @@ import type {
   SentScheduleMessageRef,
 } from './schedule-notifier.js'
 import type { SessionCoordinator } from './session-coordinator.js'
+import { resolveCanonicalTaskAnchor } from './storage/collab-task-repo.js'
 import type { LarkBridgeStore } from './store.js'
 import type {
   LarkScheduleDeliveryMode,
@@ -1274,6 +1275,60 @@ export class AgentToolFacade {
           buildRouteKey(bot.larkAppId, input.chatId, scopeId),
           buildRouteKey(bot.larkAppId, input.chatId, sent.threadId),
         )
+      }
+      if (!isP2p) {
+        const sentThreadId = sent.threadId?.trim() || undefined
+        if (sentThreadId?.startsWith('omt_')) {
+          const oldCandidates = [
+            inThread ? input.replyToMessageId : undefined,
+            sent.rootId,
+            sent.messageId,
+          ]
+          for (const rawOld of oldCandidates) {
+            const cleanOld = rawOld?.trim()
+            if (cleanOld && cleanOld !== sentThreadId && !cleanOld.startsWith('omt_')) {
+              this.host.store.promoteCollabTaskAnchor?.(input.chatId, cleanOld, sentThreadId)
+            }
+          }
+        }
+        const resolved = resolveCanonicalTaskAnchor({
+          ...(sentThreadId ? { sentThreadId } : {}),
+          ...(sent.rootId ? { sentRootId: sent.rootId } : {}),
+          ...(inThread && input.replyToMessageId
+            ? { replyToMessageId: input.replyToMessageId }
+            : {}),
+          ...(sent.messageId ? { sentMessageId: sent.messageId } : {}),
+        })
+        if (
+          resolved &&
+          this.host.store.isCollabTaskSessionAdmitted?.({
+            chatId: input.chatId,
+            chatType: 'group',
+            taskAnchor: resolved.taskAnchor,
+            ...(group ? { groupConfig: group } : {}),
+            trigger: 'schedule',
+          })
+        ) {
+          this.host.store.upsertCollabTaskSession?.({
+            chatId: input.chatId,
+            taskAnchor: resolved.taskAnchor,
+            sessionId: input.sessionId,
+            botId: bot.id,
+            roleKind: 'schedule',
+            sessionScope: 'thread',
+            ...(sent.messageId || input.replyToMessageId
+              ? { triggerMessageId: sent.messageId || input.replyToMessageId }
+              : {}),
+            ...(resolved.threadId ? { threadId: resolved.threadId } : {}),
+            title: input.scheduleTitle.trim().slice(0, 60),
+            agentPreset: bindingPreset,
+            ...(effectiveRuntime.model && effectiveRuntime.agentPreset === bindingPreset
+              ? { model: effectiveRuntime.model }
+              : {}),
+            firstTurnAtMs: now,
+            lastActivityMs: now,
+          })
+        }
       }
     }
     return {

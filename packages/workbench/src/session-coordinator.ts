@@ -105,6 +105,17 @@ export class SessionCoordinator {
     return { activeActors, queuedTurns }
   }
 
+  listBusySessionIds(): Set<string> {
+    const busy = new Set<string>()
+    for (const [sessionId, count] of this.inFlightTurns.entries()) {
+      if (count > 0) busy.add(sessionId)
+    }
+    for (const actor of this.actors.values()) {
+      if (actor.isBusy) busy.add(actor.sessionId)
+    }
+    return busy
+  }
+
   markTurnRegistered(sessionId: string): void {
     const actor = this.ensureActor(sessionId, 'idle')
     actor.pendingCount += 1

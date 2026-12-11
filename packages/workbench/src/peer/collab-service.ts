@@ -101,7 +101,7 @@ export interface StageOrDispatchHandoffResult {
 
 export type LocalPeerHandoffHandler = (
   input: PeerHandoffDispatchInput,
-) => Promise<{ readonly delivered: boolean; readonly messageId?: string }>
+) => Promise<{ readonly delivered: boolean; readonly messageId?: string; readonly eventRecorded?: boolean }>
 
 export interface PeerCollabServiceHost {
   readonly ctx: Context
@@ -497,10 +497,12 @@ export class PeerCollabService
           mode: 'local',
           fromBotId: scopeInfo.botId,
           ...(selfOpenId ? { fromOpenId: selfOpenId } : {}),
+          ...(scopeInfo.canonicalSessionId ? { fromSessionId: scopeInfo.canonicalSessionId } : {}),
           ...(targetMeta?.botId ? { toBotId: targetMeta.botId } : {}),
           ...(targetMeta?.openId ? { toOpenId: targetMeta.openId } : {}),
           chatId: scopeInfo.chatId,
           ...(threadAnchor ? { threadAnchor } : {}),
+          ...(threadAnchor?.startsWith('omt_') ? { threadId: threadAnchor } : {}),
           status: 'cancelled',
           summary: `精准停止后台问询 ${inferredAskId}（目标：${targetName}）`,
         })
@@ -610,10 +612,12 @@ export class PeerCollabService
         mode: 'local',
         fromBotId: scopeInfo.botId,
         ...(selfOpenId ? { fromOpenId: selfOpenId } : {}),
+        ...(scopeInfo.canonicalSessionId ? { fromSessionId: scopeInfo.canonicalSessionId } : {}),
         ...(targetBotId ? { toBotId: targetBotId } : {}),
         ...(targetOpenId ? { toOpenId: targetOpenId } : {}),
         chatId: scopeInfo.chatId,
         ...(threadAnchor ? { threadAnchor } : {}),
+        ...(threadAnchor?.startsWith('omt_') ? { threadId: threadAnchor } : {}),
         status: 'cancelled',
         summary: `精准停止「${targetName}」（取消 ${parts.join('、')}）`,
       })
@@ -1718,22 +1722,30 @@ export class PeerCollabService
       try {
         const res = await this.localHandoffHandler(input)
         if (res.delivered) {
-          this.host.store.recordPeerCollabEvent({
-            kind: 'handoff',
-            mode: 'local',
-            fromBotId: bot.id,
-            ...(transport.state?.botOpenId ? { fromOpenId: transport.state.botOpenId } : {}),
-            ...(pending.targetLocalBotId ? { toBotId: pending.targetLocalBotId } : {}),
-            toOpenId: pending.targetOpenId,
-            chatId: msg.chatId,
-            threadAnchor,
-            traceId,
-            hopCount: input.hopIndex,
-            status: 'ok',
-            durationMs: Date.now() - startedMs,
-            summary: pending.summary,
-            ...(pending.artifacts.length > 0 ? { artifacts: pending.artifacts } : {}),
-          })
+          if (!res.eventRecorded) {
+            const canonicalThreadId =
+              (sentThreadId?.startsWith('omt_') ? sentThreadId : undefined) ??
+              (msgThreadId?.startsWith('omt_') ? msgThreadId : undefined)
+            this.host.store.recordPeerCollabEvent({
+              kind: 'handoff',
+              mode: 'local',
+              fromBotId: bot.id,
+              ...(transport.state?.botOpenId ? { fromOpenId: transport.state.botOpenId } : {}),
+              fromSessionId: sessionId,
+              ...(pending.targetLocalBotId ? { toBotId: pending.targetLocalBotId } : {}),
+              toOpenId: pending.targetOpenId,
+              chatId: msg.chatId,
+              threadAnchor,
+              ...(canonicalThreadId ? { threadId: canonicalThreadId } : {}),
+              ...(res.messageId ? { triggerMessageId: res.messageId } : {}),
+              traceId,
+              hopCount: input.hopIndex,
+              status: 'ok',
+              durationMs: Date.now() - startedMs,
+              summary: pending.summary,
+              ...(pending.artifacts.length > 0 ? { artifacts: pending.artifacts } : {}),
+            })
+          }
           return
         }
       } catch (err) {
@@ -1808,15 +1820,33 @@ export class PeerCollabService
       })
       if (sent.messageId) messageIds.push(sent.messageId)
 
+      const sentThreadId = sent.threadId?.trim() || undefined
+      const inputAnchor = input.threadAnchor?.trim() || undefined
+      if (
+        sentThreadId?.startsWith('omt_') &&
+        inputAnchor &&
+        inputAnchor !== sentThreadId &&
+        !inputAnchor.startsWith('omt_')
+      ) {
+        this.host.store.promoteCollabTaskAnchor?.(chatId, inputAnchor, sentThreadId)
+      }
+      const effectiveThreadId =
+        (sentThreadId?.startsWith('omt_') ? sentThreadId : undefined) ??
+        (inputAnchor?.startsWith('omt_') ? inputAnchor : undefined)
+      const effectiveThreadAnchor = effectiveThreadId || inputAnchor
+
       this.host.store.recordPeerCollabEvent({
         kind: 'handoff',
         mode: 'feishu',
         fromBotId: bot.id,
         ...(transport.state?.botOpenId ? { fromOpenId: transport.state.botOpenId } : {}),
+        ...(input.sessionId ? { fromSessionId: input.sessionId } : {}),
         ...(pending.targetLocalBotId ? { toBotId: pending.targetLocalBotId } : {}),
         toOpenId: pending.targetOpenId,
         chatId,
-        ...(input.threadAnchor ? { threadAnchor: input.threadAnchor } : {}),
+        ...(effectiveThreadAnchor ? { threadAnchor: effectiveThreadAnchor } : {}),
+        ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
+        ...(sent.messageId ? { triggerMessageId: sent.messageId } : {}),
         ...(input.traceId ? { traceId: input.traceId } : {}),
         hopCount: input.hopIndex,
         status: 'ok',
@@ -1844,10 +1874,12 @@ export class PeerCollabService
         mode: 'feishu',
         fromBotId: bot.id,
         ...(transport.state?.botOpenId ? { fromOpenId: transport.state.botOpenId } : {}),
+        ...(input.sessionId ? { fromSessionId: input.sessionId } : {}),
         ...(pending.targetLocalBotId ? { toBotId: pending.targetLocalBotId } : {}),
         toOpenId: pending.targetOpenId,
         chatId,
         ...(input.threadAnchor ? { threadAnchor: input.threadAnchor } : {}),
+        ...(input.threadAnchor?.startsWith('omt_') ? { threadId: input.threadAnchor } : {}),
         ...(input.traceId ? { traceId: input.traceId } : {}),
         hopCount: input.hopIndex,
         status: 'error',

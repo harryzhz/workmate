@@ -266,7 +266,10 @@ describe('session preview projection and HTTP routes', () => {
     expect(coldRes.found).toBe(true)
     expect(coldRes.live).toBe(false)
     expect(coldRes.truncated).toBe(true)
-    expect(coldRes.totalEvents).toBe(100)
+    expect(coldRes.totalEvents).toBe(120)
+    expect(coldRes.items).toHaveLength(100)
+    expect(coldRes.items[0]).toMatchObject({ kind: 'user', text: 'msg-20' })
+    expect(coldRes.items[99]).toMatchObject({ kind: 'user', text: 'msg-119' })
     expect(closeSpy).toHaveBeenCalledTimes(1)
 
     // Missing session returns found: false cleanly
@@ -355,5 +358,172 @@ describe('session preview projection and HTTP routes', () => {
       principalKind: 'cli',
     })
     expect(cliPreview.status).toBe(403)
+  })
+
+  it('preserves full turn skeleton and final turn across >1500 events while compacting early bulky tool results', async () => {
+    // Build 12 turns x ~140 events (~1,716 raw events total), exceeding default 1500 budget.
+    const longEvents: SessionEvent[] = []
+    let seq = 0
+    let time = 1_700_000_000_000
+    const totalTurns = 12
+    const toolsPerTurn = 68
+
+    for (let t = 0; t < totalTurns; t += 1) {
+      longEvents.push({
+        type: 'user/message',
+        seq: seq++,
+        time: (time += 50),
+        surfaceOp: 'append',
+        data: {
+          id: `u-turn-${t}`,
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: `Turn ${t} prompt` }],
+        },
+      } as unknown as SessionEvent)
+
+      for (let k = 0; k < toolsPerTurn; k += 1) {
+        const callId = `tc-${t}-${k}`
+        longEvents.push({
+          type: 'assistant/message',
+          seq: seq++,
+          time: (time += 10),
+          surfaceOp: 'append',
+          data: {
+            turn: t + 1,
+            step: k + 1,
+            message: {
+              role: 'assistant',
+              content: [
+                {
+                  type: 'tool-call',
+                  id: callId,
+                  name: 'run_command',
+                  arguments: JSON.stringify({ command: `echo step-${t}-${k} ${'x'.repeat(240)}` }),
+                },
+              ],
+            },
+          },
+        } as unknown as SessionEvent)
+        longEvents.push({
+          type: 'tool/result',
+          seq: seq++,
+          time: (time += 10),
+          surfaceOp: 'append',
+          data: {
+            turn: t + 1,
+            step: k + 1,
+            message: {
+              toolCallId: callId,
+              content: [{ type: 'text', text: `output-${t}-${k} ${'y'.repeat(800)}` }],
+            },
+          },
+        } as unknown as SessionEvent)
+      }
+
+      longEvents.push({
+        type: 'assistant/message',
+        seq: seq++,
+        time: (time += 50),
+        surfaceOp: 'append',
+        data: {
+          turn: t + 1,
+          step: toolsPerTurn + 1,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: `Final answer for turn ${t}` }],
+          },
+        },
+      } as unknown as SessionEvent)
+
+      longEvents.push({
+        type: 'turn/end',
+        seq: seq++,
+        time: (time += 20),
+        data: {
+          reason:
+            t === totalTurns - 1
+              ? { kind: 'max-tokens' }
+              : { kind: 'completed' },
+        },
+      } as unknown as SessionEvent)
+    }
+
+    expect(longEvents.length).toBeGreaterThan(1500)
+
+    // 1. Live session path
+    const liveCtx = {
+      sessions: {
+        get: vi.fn(() => ({
+          header: { createdAt: 1_700_000_000_000, cwd: '/Users/demo/long', agentPreset: 'codex' },
+          snapshotEvents: () => longEvents,
+        })),
+      },
+    } as unknown as Context
+
+    const liveRes = await readSessionPreview(liveCtx, 'sess-long-live', { maxEvents: 150 })
+    expect(liveRes.found).toBe(true)
+    expect(liveRes.live).toBe(true)
+    expect(liveRes.truncated).toBe(true)
+    expect(liveRes.totalEvents).toBe(longEvents.length)
+    expect(liveRes.items.length).toBeLessThanOrEqual(150)
+
+    // Every turn's user prompt and final assistant reply MUST be preserved
+    for (let t = 0; t < totalTurns; t += 1) {
+      expect(liveRes.items.some((it) => it.kind === 'user' && it.text === `Turn ${t} prompt`)).toBe(
+        true,
+      )
+      expect(
+        liveRes.items.some(
+          (it) => it.kind === 'assistant' && it.text === `Final answer for turn ${t}`,
+        ),
+      ).toBe(true)
+    }
+
+    // Latest turn (turn 11) must be intact at the tail including turn/end status notice
+    const lastItems = liveRes.items.slice(-3)
+    expect(lastItems.some((it) => it.kind === 'assistant' && it.text === 'Final answer for turn 11')).toBe(
+      true,
+    )
+    expect(lastItems[lastItems.length - 1]).toMatchObject({
+      kind: 'status',
+      statusTone: 'warning',
+    })
+
+    // 2. Cold persisted session path (paginated read)
+    const closeSpy = vi.fn(async () => {})
+    const coldCtx = {
+      get: vi.fn((key: string) => {
+        if (key !== 'sessionPersistence') return undefined
+        return {
+          open: vi.fn(async () => ({
+            header: { createdAt: 1_700_000_000_000, cwd: '/Users/demo/long', agentPreset: 'codex' },
+            read: vi.fn(async (offset: number, limit: number) => ({
+              events: longEvents.slice(offset, offset + limit),
+            })),
+            close: closeSpy,
+          })),
+        }
+      }),
+    } as unknown as Context
+
+    const coldRes = await readSessionPreview(coldCtx, 'sess-long-cold', { maxEvents: 150 })
+    expect(coldRes.found).toBe(true)
+    expect(coldRes.live).toBe(false)
+    expect(coldRes.truncated).toBe(true)
+    expect(coldRes.totalEvents).toBe(longEvents.length)
+    expect(coldRes.items.length).toBeLessThanOrEqual(150)
+    expect(coldRes.items.some((it) => it.kind === 'user' && it.text === 'Turn 0 prompt')).toBe(true)
+    expect(
+      coldRes.items.some((it) => it.kind === 'user' && it.text === 'Turn 11 prompt'),
+    ).toBe(true)
+    expect(
+      coldRes.items.some((it) => it.kind === 'assistant' && it.text === 'Final answer for turn 11'),
+    ).toBe(true)
+    expect(coldRes.items[coldRes.items.length - 1]).toMatchObject({
+      kind: 'status',
+      statusTone: 'warning',
+    })
+    expect(closeSpy).toHaveBeenCalledTimes(1)
   })
 })

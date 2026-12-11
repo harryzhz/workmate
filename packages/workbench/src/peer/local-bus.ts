@@ -26,6 +26,7 @@ import { linkAbortSignals, type ExecutingTurnContext } from '../inbound/turn-sta
 import type { MemoryService } from '../memory-service.js'
 import type { AgentDecision, SessionCoordinator } from '../session-coordinator.js'
 import type { LarkBridgeStore } from '../store.js'
+import { deriveInitialCollabTaskTitle } from '../storage/collab-task-repo.js'
 import type { LlmTriageService } from '../triage-service.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import type { LocalPeerBusPort, PeerCollabServicePort } from './contracts.js'
@@ -251,7 +252,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
    */
   async dispatchLocalHandoff(
     input: PeerHandoffDispatchInput,
-  ): Promise<{ readonly delivered: boolean; readonly messageId?: string }> {
+  ): Promise<{ readonly delivered: boolean; readonly messageId?: string; readonly eventRecorded?: boolean }> {
+    const startedMs = Date.now()
     const { bot: sourceBot, transport: sourceTransport, msg, decision, pending, sentReply } = input
     const targetReady = this.isSameHostCollabBotReady(
       {
@@ -373,6 +375,50 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(sourceHumanUnionId ? { sourceHumanUnionId } : {}),
       ...(sourceHumanName ? { sourceHumanName } : {}),
     })
+
+    // Synchronously persist `peer_collab_events` BEFORE dispatching async `inbound.handleInbound`
+    // so target bot's `acquireAgent` backfill by `(chat_id, to_bot_id, trigger_message_id)` is race-free.
+    const sentThreadId = sentReply?.threadId?.trim() || undefined
+    const msgThreadId = msg.threadId?.trim() || undefined
+    const existingSourceAnchor = this.host.store.findCollabTaskAnchorBySession?.(
+      input.sessionId,
+      msg.chatId,
+    )
+    const canonicalThreadId =
+      (sentThreadId?.startsWith('omt_') ? sentThreadId : undefined) ??
+      (msgThreadId?.startsWith('omt_') ? msgThreadId : undefined) ??
+      (existingSourceAnchor?.startsWith('omt_') ? existingSourceAnchor : undefined)
+    const eventThreadAnchor =
+      canonicalThreadId ||
+      sentReply?.rootId?.trim() ||
+      msg.rootId?.trim() ||
+      (replyInThread ? sentReply?.messageId?.trim() || msg.messageId?.trim() : undefined) ||
+      existingSourceAnchor ||
+      resolvePeerCollabThreadAnchor(msg)
+    let eventRecorded = false
+    if (typeof this.host.store.recordPeerCollabEvent === 'function') {
+      this.host.store.recordPeerCollabEvent({
+        kind: 'handoff',
+        mode: 'local',
+        fromBotId: sourceBot.id,
+        ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
+        fromSessionId: input.sessionId,
+        toBotId: targetReady.bot.id,
+        toOpenId: targetOpenId,
+        chatId: msg.chatId,
+        threadAnchor: eventThreadAnchor,
+        ...(canonicalThreadId ? { threadId: canonicalThreadId } : {}),
+        triggerMessageId: syntheticId,
+        traceId: input.traceId,
+        hopCount: input.hopIndex,
+        status: 'ok',
+        durationMs: Math.max(0, Date.now() - startedMs),
+        summary: pending.summary,
+        ...(effectiveArtifacts.length > 0 ? { artifacts: effectiveArtifacts } : {}),
+      })
+      eventRecorded = true
+    }
+
     const task = inbound
       .handleInbound(
         targetReady.bot.id,
@@ -400,7 +446,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       summary: `同机直通交棒 → ${targetReady.bot.name}（LocalBus，零群聊尾巴）`,
     })
 
-    return { delivered: true, messageId: syntheticId }
+    return { delivered: true, messageId: syntheticId, eventRecorded }
   }
 
   private async resolveOriginHumanForTargetBot(input: {
@@ -673,9 +719,16 @@ export class LocalPeerBus implements LocalPeerBusPort {
     const originReplyInThread =
       parentAsk?.originReplyInThread ??
       Boolean(parentExecCtx?.replyInThread || parentExecCtx?.threadId)
+    const parentTaskAnchor = parentSessionId
+      ? this.host.store.findCollabTaskAnchorBySession?.(parentSessionId, chatId)
+      : undefined
     const threadAnchor =
+      (parentAsk?.threadAnchor?.startsWith('omt_') ? parentAsk.threadAnchor : undefined) ??
+      (parentExecCtx?.threadId?.startsWith('omt_') ? parentExecCtx.threadId : undefined) ??
+      (parentTaskAnchor?.startsWith('omt_') ? parentTaskAnchor : undefined) ??
       parentAsk?.threadAnchor ??
       parentExecCtx?.threadId ??
+      parentTaskAnchor ??
       parentExecCtx?.rootId ??
       parentExecCtx?.messageId
     const threadAnchors = collectThreadAnchors(
@@ -686,6 +739,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       parentExecCtx?.rootId,
       parentExecCtx?.replyToMessageId,
       parentExecCtx?.messageId,
+      parentTaskAnchor,
       originReplyToMessageId,
       threadAnchor,
     )
@@ -790,10 +844,13 @@ export class LocalPeerBus implements LocalPeerBusPort {
         mode: 'local',
         chatId,
         ...(reservation.threadAnchor ? { threadAnchor: reservation.threadAnchor } : {}),
+        ...(reservation.threadAnchor?.startsWith('omt_') ? { threadId: reservation.threadAnchor } : {}),
         fromBotId: sourceBot.id,
         ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
+        ...(reservation.parentSessionId ? { fromSessionId: reservation.parentSessionId } : {}),
         toBotId: targetBot.id,
         toOpenId: targetOpenId,
+        triggerMessageId: reservation.askId,
         hopCount: reservation.depth,
         maxHops: MAX_PEER_ASK_DEPTH,
         status: 'cancelled',
@@ -1044,6 +1101,45 @@ export class LocalPeerBus implements LocalPeerBusPort {
       askController.signal,
     ])
 
+    const initialAskAnchor =
+      callCtx.threadAnchor ||
+      (callCtx.parentSessionId
+        ? this.host.store.findCollabTaskAnchorBySession?.(callCtx.parentSessionId, chatId)
+        : undefined) ||
+      askId
+    const recordAskCollabSession = (sid: string) => {
+      const liveAnchor =
+        (callCtx.parentSessionId
+          ? this.host.store.findCollabTaskAnchorBySession?.(callCtx.parentSessionId, chatId)
+          : undefined) ?? initialAskAnchor
+      const liveThreadId = liveAnchor.startsWith('omt_') ? liveAnchor : undefined
+      this.host.store.upsertCollabTaskSession?.({
+        chatId,
+        taskAnchor: liveAnchor,
+        sessionId: sid,
+        botId: targetBot.id,
+        roleKind: 'peer_ask',
+        sessionScope: 'per_message',
+        ...(callCtx.parentSessionId ? { parentSessionId: callCtx.parentSessionId } : {}),
+        triggerMessageId: askId,
+        ...(liveThreadId ? { threadId: liveThreadId } : {}),
+        title: deriveInitialCollabTaskTitle(question),
+        agentPreset: decision.agentPreset,
+        ...(decision.model ? { model: decision.model } : {}),
+        ...(callCtx.originHuman?.name ? { originSenderName: callCtx.originHuman.name } : {}),
+        firstTurnAtMs: startedMs,
+        lastActivityMs: Date.now(),
+      })
+    }
+    const resolveFinalAskAnchor = (): string =>
+      (ephemeralSessionId
+        ? this.host.store.findCollabTaskAnchorBySession?.(ephemeralSessionId, chatId)
+        : undefined) ??
+      (callCtx.parentSessionId
+        ? this.host.store.findCollabTaskAnchorBySession?.(callCtx.parentSessionId, chatId)
+        : undefined) ??
+      initialAskAnchor
+
     let ephemeralSessionId: string | undefined
     let unregisterExecCtx: (() => void) | undefined
     let budgetGuard: PeerAskBudgetGuard | undefined
@@ -1057,10 +1153,13 @@ export class LocalPeerBus implements LocalPeerBusPort {
         ephemeralUntracked: true,
       })
       ephemeralSessionId = acquired.sessionId
-      this.activeAsksBySession.set(ephemeralSessionId, {
+      const activeWithSession: ActivePeerAskState = {
         ...askState,
         ephemeralSessionId,
-      })
+      }
+      this.activeAsksById.set(askId, activeWithSession)
+      this.activeAsksBySession.set(ephemeralSessionId, activeWithSession)
+      recordAskCollabSession(ephemeralSessionId)
       unregisterExecCtx = inbound.registerEphemeralExecutingContext?.(ephemeralSessionId, execCtx)
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1084,10 +1183,13 @@ export class LocalPeerBus implements LocalPeerBusPort {
           this.activeAsksBySession.delete(prevSessionId)
           unregisterExecCtx?.()
           ephemeralSessionId = acquired.sessionId
-          this.activeAsksBySession.set(ephemeralSessionId, {
+          const reboundState: ActivePeerAskState = {
             ...askState,
             ephemeralSessionId,
-          })
+          }
+          this.activeAsksById.set(askId, reboundState)
+          this.activeAsksBySession.set(ephemeralSessionId, reboundState)
+          recordAskCollabSession(ephemeralSessionId)
           unregisterExecCtx = inbound.registerEphemeralExecutingContext?.(
             ephemeralSessionId,
             execCtx,
@@ -1123,15 +1225,21 @@ export class LocalPeerBus implements LocalPeerBusPort {
       const answer = normalizeReplyText(rawReply) || '（伙伴已完成检查，无文本输出）'
       const durationMs = Math.max(0, Date.now() - startedMs)
 
+      const finalAskAnchor = resolveFinalAskAnchor()
+      const finalAskThreadId = finalAskAnchor.startsWith('omt_') ? finalAskAnchor : undefined
       this.host.store.recordPeerCollabEvent({
         kind: 'ask',
         mode: 'local',
         chatId,
-        ...(callCtx.threadAnchor ? { threadAnchor: callCtx.threadAnchor } : {}),
+        threadAnchor: finalAskAnchor,
+        ...(finalAskThreadId ? { threadId: finalAskThreadId } : {}),
         fromBotId: sourceBot.id,
         ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
+        ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
         toBotId: targetBot.id,
         toOpenId: targetOpenId,
+        ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
+        triggerMessageId: askId,
         hopCount: callCtx.depth,
         maxHops: MAX_PEER_ASK_DEPTH,
         status: 'ok',
@@ -1171,15 +1279,21 @@ export class LocalPeerBus implements LocalPeerBusPort {
             : String(err)
       const eventSummaryReason = timedOut ? baseTimeoutMsg : errMsg
 
+      const finalAskAnchor = resolveFinalAskAnchor()
+      const finalAskThreadId = finalAskAnchor.startsWith('omt_') ? finalAskAnchor : undefined
       this.host.store.recordPeerCollabEvent({
         kind: 'ask',
         mode: 'local',
         chatId,
-        ...(callCtx.threadAnchor ? { threadAnchor: callCtx.threadAnchor } : {}),
+        threadAnchor: finalAskAnchor,
+        ...(finalAskThreadId ? { threadId: finalAskThreadId } : {}),
         fromBotId: sourceBot.id,
         ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
+        ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
         toBotId: targetBot.id,
         toOpenId: targetOpenId,
+        ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
+        triggerMessageId: askId,
         hopCount: callCtx.depth,
         maxHops: MAX_PEER_ASK_DEPTH,
         status,
@@ -1208,6 +1322,9 @@ export class LocalPeerBus implements LocalPeerBusPort {
       this.activeAsksById.delete(askId)
       if (ephemeralSessionId) {
         this.activeAsksBySession.delete(ephemeralSessionId)
+        const finishedMs = Date.now()
+        this.host.store.touchCollabTaskSessionActivity?.(ephemeralSessionId, finishedMs)
+        this.host.store.markCollabTaskSessionArchived?.(ephemeralSessionId, finishedMs)
         await this.host.sessions
           .disposeEphemeral(ephemeralSessionId, routeKey, { archive: false })
           .catch(() => {})
@@ -1249,6 +1366,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
         chatId: state.chatId,
         ...(state.threadAnchor ? { threadAnchor: state.threadAnchor } : {}),
         ...(state.parentSessionId ? { parentSessionId: state.parentSessionId } : {}),
+        ...(state.ephemeralSessionId ? { ephemeralSessionId: state.ephemeralSessionId } : {}),
         depth: state.depth,
         startedAtMs: state.startedAtMs,
         elapsedMs: Math.max(0, now - state.startedAtMs),

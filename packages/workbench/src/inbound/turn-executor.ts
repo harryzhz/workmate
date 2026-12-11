@@ -15,6 +15,11 @@ import {
   type ConcurrencyLease,
 } from '../runtime-concurrency.js'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
+import {
+  deriveInitialCollabTaskTitle,
+  extractNativeThreadFromBinding,
+  resolveCanonicalTaskAnchor,
+} from '../storage/collab-task-repo.js'
 import { composeRestartRecoveryReminder } from '../turn-recovery.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import { normalizeOriginHuman, resolveOriginHumanKey } from './origin-human.js'
@@ -374,6 +379,16 @@ export class InboundTurnExecutor {
         shouldArchiveEphemeral = prepared.disposeEphemeral
         return
       }
+      this.recordCollabTaskSessionOnAcquire({
+        bot,
+        msg,
+        decision: boundDecision,
+        groupConfig,
+        acquired,
+        startedMs,
+        ...(senderName ? { senderName } : {}),
+        ...(originHuman ? { originHuman } : {}),
+      })
       const { selfItem } = prepared
       batchItems = [selfItem]
 
@@ -480,9 +495,12 @@ export class InboundTurnExecutor {
           bot,
           msg,
           decision: boundDecision,
+          groupConfig,
           previous: activeAcquired,
           batchItems,
+          startedMs,
           ...(senderName ? { senderName } : {}),
+          ...(originHuman ? { originHuman } : {}),
           onAcquiredUpdated: syncAcquired,
         })
       }
@@ -1123,16 +1141,105 @@ export class InboundTurnExecutor {
     return { cancelled: false, boundDecision, trackedRouteKey, selfItem }
   }
 
+  private recordCollabTaskSessionOnAcquire(options: {
+    readonly bot: LarkBotConfig
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly groupConfig: LarkGroupConfig | undefined
+    readonly acquired: AcquiredAgent
+    readonly startedMs: number
+    readonly senderName?: string
+    readonly originHuman?: PeerCollabOriginHuman
+  }): void {
+    const { bot, msg, decision, groupConfig, acquired, startedMs, senderName, originHuman } = options
+    if (msg.chatType !== 'group') return
+
+    if (msg.messageId) {
+      this.host.store.backfillPeerCollabTargetSession?.({
+        chatId: msg.chatId,
+        toBotId: bot.id,
+        triggerMessageId: msg.messageId,
+        toSessionId: acquired.sessionId,
+        ...(msg.threadId?.startsWith('omt_') ? { threadId: msg.threadId } : {}),
+      })
+    }
+
+    const activeBinding =
+      this.host.store.getBinding(acquired.routeKey) ??
+      this.host.store.getBindingBySessionId?.(acquired.sessionId)
+    const isDeferredFirstTurnListener =
+      decision.trigger === 'listener' && (acquired.isNew || activeBinding?.hasReplied === false)
+    if (isDeferredFirstTurnListener) return
+
+    const existingAnchor =
+      extractNativeThreadFromBinding(activeBinding) ??
+      this.host.store.findCollabTaskAnchorBySession?.(acquired.sessionId, msg.chatId)
+    const resolved = resolveCanonicalTaskAnchor({
+      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+      ...(existingAnchor ? { existingAnchor } : {}),
+      ...(msg.rootId ? { rootId: msg.rootId } : {}),
+      ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
+      ...(msg.messageId ? { messageId: msg.messageId } : {}),
+    })
+    if (!resolved) return
+
+    const admitted = this.host.store.isCollabTaskSessionAdmitted?.({
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      taskAnchor: resolved.taskAnchor,
+      ...(groupConfig ? { groupConfig } : {}),
+      trigger: decision.trigger,
+    })
+    if (!admitted) return
+
+    const initialTitle = deriveInitialCollabTaskTitle(decision.userText || msg.text, {
+      hasImages: msg.imageKeys.length > 0,
+    })
+    const originSenderName =
+      msg.senderType === 'user' ? senderName?.trim() || undefined : originHuman?.name?.trim() || undefined
+
+    this.host.store.upsertCollabTaskSession?.({
+      chatId: msg.chatId,
+      taskAnchor: resolved.taskAnchor,
+      sessionId: acquired.sessionId,
+      botId: bot.id,
+      roleKind: 'member',
+      sessionScope: decision.sessionMode,
+      ...(msg.messageId ? { triggerMessageId: msg.messageId } : {}),
+      ...(resolved.threadId ? { threadId: resolved.threadId } : {}),
+      ...(initialTitle ? { title: initialTitle } : {}),
+      agentPreset: decision.agentPreset,
+      ...(decision.model ? { model: decision.model } : {}),
+      ...(originSenderName ? { originSenderName } : {}),
+      firstTurnAtMs: startedMs,
+      lastActivityMs: Date.now(),
+    })
+  }
+
   private async reacquireEvictedAgent(options: {
     readonly bot: LarkBotConfig
     readonly msg: InboundLarkMessage
     readonly decision: AgentDecision
+    readonly groupConfig?: LarkGroupConfig
     readonly previous: AcquiredAgent
     readonly batchItems: readonly QueuedWorkerTurnItem[]
+    readonly startedMs: number
     readonly senderName?: string
+    readonly originHuman?: PeerCollabOriginHuman
     readonly onAcquiredUpdated: (next: AcquiredAgent) => void
   }): Promise<AcquiredAgent> {
-    const { bot, msg, decision, previous, batchItems, senderName, onAcquiredUpdated } = options
+    const {
+      bot,
+      msg,
+      decision,
+      groupConfig,
+      previous,
+      batchItems,
+      startedMs,
+      senderName,
+      originHuman,
+      onAcquiredUpdated,
+    } = options
     const nextAcquired = await this.host.sessions.acquireAgent(bot, msg, decision, {
       forceResumeSessionId: previous.sessionId,
       ...(senderName ? { senderName } : {}),
@@ -1144,6 +1251,16 @@ export class InboundTurnExecutor {
         item.activeTurn.sessionId = nextAcquired.sessionId
         this.registry.persistActiveTurn(item.activeTurn)
       }
+      this.recordCollabTaskSessionOnAcquire({
+        bot,
+        msg,
+        decision,
+        groupConfig,
+        acquired: nextAcquired,
+        startedMs,
+        ...(senderName ? { senderName } : {}),
+        ...(originHuman ? { originHuman } : {}),
+      })
     }
     return nextAcquired
   }
@@ -1272,9 +1389,12 @@ export class InboundTurnExecutor {
         bot,
         msg: latestItem.msg,
         decision: effectiveDecision,
+        groupConfig,
         previous: activeAcquired,
         batchItems,
+        startedMs,
         ...(senderName ? { senderName } : {}),
+        ...(originHuman ? { originHuman } : {}),
         onAcquiredUpdated,
       })
       assertBatchNotCancelled(true)
