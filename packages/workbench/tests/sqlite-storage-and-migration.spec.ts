@@ -1155,4 +1155,86 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       withReal025Backfill.close({ checkpoint: true })
     }
   })
+
+  it('allows declared legacy migration alias 003_bridge_memory when upgrading a v22 DB to v26 without data loss, while still rejecting undeclared version conflicts', () => {
+    const dir = makeTempDir('workmate-legacy-v3-alias-')
+    const dbPath = join(dir, DB_FILENAME)
+    const now = Date.now()
+
+    // 1. Simulate a legacy v22 database whose v3 migration was historically named `003_bridge_memory`.
+    const v22Migrations = ALL_MIGRATIONS.filter((m) => m.version <= 22)
+    const legacyDb = new BridgeDatabase(dbPath, { migrations: v22Migrations })
+    try {
+      legacyDb
+        .prepare("UPDATE schema_migrations SET name = '003_bridge_memory' WHERE version = 3")
+        .run()
+      legacyDb
+        .prepare(
+          `INSERT INTO memory_entries (
+             id, bot_id, scope, scope_id, type, title, title_key, content,
+             tags_json, confidence, pinned, status, created_at_ms, updated_at_ms, last_verified_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'mem-legacy-v3',
+          'bot-alpha',
+          'bot',
+          '',
+          'project',
+          '历史记忆条目',
+          '历史记忆条目',
+          '从 v22 升级至 v26 后该条记忆必须完整保留',
+          '["upgrade"]',
+          'high',
+          1,
+          'active',
+          now - 10_000,
+          now - 5_000,
+          now - 5_000,
+        )
+    } finally {
+      legacyDb.close({ checkpoint: true })
+    }
+
+    // 2. Opening with full LarkBridgeStore (ALL_MIGRATIONS v1..v26) MUST succeed losslessly.
+    const upgradedStore = new LarkBridgeStore(dir)
+    try {
+      expect(upgradedStore.getStorageStats().schemaVersion).toBe(26)
+      const applied = upgradedStore.db.listAppliedMigrations()
+      expect(applied.some((m) => m.version === 3 && m.name === '003_bridge_memory')).toBe(true)
+      expect(applied.some((m) => m.version === 23 && m.name === '023_pending_turn_collab_state')).toBe(
+        true,
+      )
+      expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
+        true,
+      )
+      expect(applied.some((m) => m.version === 25 && m.name === '025_telemetry_index_slimming')).toBe(
+        true,
+      )
+      expect(applied.some((m) => m.version === 26 && m.name === '026_collab_teams')).toBe(true)
+
+      const preserved = upgradedStore.getMemoryEntry('mem-legacy-v3')
+      expect(preserved).toBeDefined()
+      expect(preserved?.title).toBe('历史记忆条目')
+      expect(preserved?.content).toBe('从 v22 升级至 v26 后该条记忆必须完整保留')
+      expect(preserved?.pinned).toBe(true)
+    } finally {
+      upgradedStore.close()
+    }
+
+    // 3. Re-check undeclared conflict at v3 STILL fails fast (never silently bypassed).
+    const conflictDir = makeTempDir('workmate-v3-illegal-conflict-')
+    const conflictDbPath = join(conflictDir, DB_FILENAME)
+    const badDb = new BridgeDatabase(conflictDbPath, { migrations: v22Migrations })
+    try {
+      badDb
+        .prepare("UPDATE schema_migrations SET name = '003_unexpected_conflict' WHERE version = 3")
+        .run()
+    } finally {
+      badDb.close({ checkpoint: true })
+    }
+    expect(() => new BridgeDatabase(conflictDbPath, { migrations: ALL_MIGRATIONS })).toThrow(
+      /SQLite migration version conflict at v3.*003_unexpected_conflict.*003_memory/,
+    )
+  })
 })
