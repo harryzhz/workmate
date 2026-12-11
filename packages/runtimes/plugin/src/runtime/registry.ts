@@ -26,6 +26,12 @@ import {
   RuntimeProfileStore,
 } from './profile-store.js'
 import { resolveRuntimeModelSelection } from './profile-resolver.js'
+import {
+  RuntimeSubscriptionQuotaService,
+  type RuntimeQuotaTarget,
+  type RuntimeSubscriptionQuotaQueryOptions,
+  type RuntimeSubscriptionQuotasPayload,
+} from './quota/index.js'
 
 export interface ProfilePresetSyncHandler {
   syncProfilePreset(
@@ -79,9 +85,13 @@ export class ExternalRuntimeRegistry {
   private catalogTtlMs = 5 * 60_000
   private onWarn?: (message: string) => void
   private readonly processEnv: NodeJS.ProcessEnv
+  private readonly quotaService: RuntimeSubscriptionQuotaService
 
   constructor(options: { readonly processEnv?: NodeJS.ProcessEnv } = {}) {
     this.processEnv = options.processEnv ?? process.env
+    this.quotaService = new RuntimeSubscriptionQuotaService({
+      getTargets: () => this.collectSubscriptionQuotaTargets(),
+    })
   }
 
   attachProfileStore(
@@ -340,7 +350,26 @@ export class ExternalRuntimeRegistry {
     return baseDef.readExternalUsageLedger?.(cleanExternalId, options)
   }
 
+  async listSubscriptionQuotas(
+    options: RuntimeSubscriptionQuotaQueryOptions = {},
+  ): Promise<RuntimeSubscriptionQuotasPayload> {
+    return await this.quotaService.list(options)
+  }
+
+  private collectSubscriptionQuotaTargets(): RuntimeQuotaTarget[] {
+    const targets: RuntimeQuotaTarget[] = []
+    for (const def of this.runtimes.values()) {
+      if (typeof def.probeSubscriptionQuota !== 'function') continue
+      targets.push({ runtime: def })
+      for (const profile of this.profileStore?.list(def.id) ?? []) {
+        targets.push({ runtime: def, profile })
+      }
+    }
+    return targets
+  }
+
   async dispose(options: ExternalRuntimeRegistryDisposeOptions = {}): Promise<void> {
+    this.quotaService.dispose()
     const preserve = Boolean(options.preserveForHotReload && options.handoffScopeKey)
     if (!preserve) {
       this.externalSessionIndex.clear()
@@ -362,6 +391,7 @@ export class ExternalRuntimeRegistry {
     }
     const saved = this.profileStore.upsert(input)
     this.profileCatalogs.delete(profileCacheKey(saved.runtimeId, saved.id))
+    this.quotaService.invalidate()
     await this.runtimes.get(saved.runtimeId)?.invalidateProfile?.(saved.id)
     await this.syncExposedProfile(saved.runtimeId, saved.id)
     return this.profileStore.getPublic(saved.runtimeId, saved.id)!
@@ -372,6 +402,7 @@ export class ExternalRuntimeRegistry {
     const existed = this.profileStore.delete(runtimeId, profileId)
     if (!existed) return false
     this.profileCatalogs.delete(profileCacheKey(runtimeId, profileId))
+    this.quotaService.invalidate()
     await this.runtimes.get(runtimeId)?.invalidateProfile?.(profileId)
     await this.syncExposedProfile(runtimeId, profileId)
     return true

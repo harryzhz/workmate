@@ -1022,4 +1022,96 @@ describe('CodexRuntimeClient', () => {
     })
     await client.close()
   })
+
+  it('probeAccountQuota reads ChatGPT rateLimits, TRAE internalUsage, skips API-key mode, and cancels on AbortSignal', async () => {
+    // 1. ChatGPT subscription account -> calls account/rateLimits/read and closes transport
+    const chatgptTransport = new MockTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex' } })
+      } else if (msg.method === 'account/read') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { account: { type: 'chatgpt', planType: 'pro' }, requiresOpenaiAuth: true },
+        })
+      } else if (msg.method === 'account/rateLimits/read') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { rateLimits: { limitId: 'codex', primary: { usedPercent: 12 } } },
+        })
+      }
+    })
+    const chatgptRes = await CodexRuntimeClient.probeAccountQuota({
+      cwd: '/tmp',
+      transportFactory: () => chatgptTransport,
+    })
+    expect(chatgptRes?.mode).toBe('chatgpt')
+    expect(chatgptRes?.rateLimits).toBeDefined()
+    expect(chatgptTransport.closed).toBe(true)
+
+    // 2. API-key / non-subscription account -> returns undefined without calling rateLimits
+    const apiTransport = new MockTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex' } })
+      } else if (msg.method === 'account/read') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { account: { type: 'apiKey' }, requiresOpenaiAuth: false },
+        })
+      }
+    })
+    const apiRes = await CodexRuntimeClient.probeAccountQuota({
+      cwd: '/tmp',
+      transportFactory: () => apiTransport,
+    })
+    expect(apiRes).toBeUndefined()
+    expect(apiTransport.sent.some((m) => m.method === 'account/rateLimits/read')).toBe(false)
+    expect(apiTransport.closed).toBe(true)
+
+    // 3. TRAE account -> calls model/internalUsage/read
+    const traeTransport = new MockTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'traecli' } })
+      } else if (msg.method === 'account/read') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { account: { type: 'trae' }, requiresOpenaiAuth: true },
+        })
+      } else if (msg.method === 'model/internalUsage/read') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { usage: { usage_percent: 25 } },
+        })
+      }
+    })
+    const traeRes = await CodexRuntimeClient.probeAccountQuota({
+      cwd: '/tmp',
+      transportFactory: () => traeTransport,
+    })
+    expect(traeRes?.mode).toBe('trae')
+    expect(traeRes?.internalUsage).toEqual({ usage: { usage_percent: 25 } })
+    expect(traeTransport.closed).toBe(true)
+
+    // 4. AbortSignal closes transport immediately and rejects
+    const slowTransport = new MockTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex' } })
+      }
+      // Deliberately hold account/read pending
+    })
+    const controller = new AbortController()
+    const pending = CodexRuntimeClient.probeAccountQuota({
+      cwd: '/tmp',
+      transportFactory: () => slowTransport,
+      signal: controller.signal,
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    controller.abort(new Error('probe cancelled'))
+    await expect(pending).rejects.toThrow(/probe cancelled/)
+    expect(slowTransport.closed).toBe(true)
+  })
 })

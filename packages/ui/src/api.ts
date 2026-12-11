@@ -636,6 +636,13 @@ export const bridgeApi = {
       `/observability/activity-matrix${suffix ? `?${suffix}` : ''}`,
     )
   },
+  observabilityRuntimeQuotas: (params: { refresh?: boolean; signal?: AbortSignal } = {}) => {
+    const suffix = params.refresh ? '?refresh=1' : ''
+    return request<import('./types.js').RuntimeSubscriptionQuotasPayload>(
+      `/observability/runtime-quotas${suffix}`,
+      params.signal ? { signal: params.signal } : undefined,
+    )
+  },
   observabilityPeerCollab: (params: {
     window?: ObservabilityWindow
     botId?: string

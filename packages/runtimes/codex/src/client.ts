@@ -18,6 +18,8 @@ import {
 } from './protocol-helpers.js'
 import { CodexStdioTransport, resolveSafeCwd } from './stdio-transport.js'
 import type {
+  CodexAccountQuotaProbeOptions,
+  CodexAccountQuotaProbeResult,
   CodexModelInfo,
   CodexRuntimeOptions,
   CodexStartOptions,
@@ -33,6 +35,7 @@ import type {
 } from './types.js'
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
+const DEFAULT_QUOTA_PROBE_TIMEOUT_MS = 12_000
 const DEFAULT_APP_SERVER_ARGS: readonly string[] = ['app-server', '--stdio']
 const MAX_MODEL_LIST_PAGES = 20
 const CODEX_RESOURCE_NOT_FOUND_CODE = -32002
@@ -471,6 +474,77 @@ export class CodexRuntimeClient {
     } finally {
       await client.close()
     }
+  }
+
+  /**
+   * Lightweight, ephemeral subscription-quota probe for Codex & TRAE app-servers.
+   * Performs `initialize` -> `account/read` and only queries quota endpoints when the
+   * server confirms a subscription account (`chatgpt` with `requiresOpenaiAuth: true`,
+   * or `trae`). Returns `undefined` immediately for API-key or unauthenticated modes.
+   */
+  static async probeAccountQuota(
+    options: CodexAccountQuotaProbeOptions,
+  ): Promise<CodexAccountQuotaProbeResult | undefined> {
+    const { signal, ...runtimeOptions } = options
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('Account quota probe aborted')
+    }
+    const timeoutMs = runtimeOptions.requestTimeoutMs ?? DEFAULT_QUOTA_PROBE_TIMEOUT_MS
+    const client = new CodexRuntimeClient({
+      ...runtimeOptions,
+      requestTimeoutMs: timeoutMs,
+    })
+    let timedOut = false
+    const onAbort = () => {
+      void client.close().catch(() => {})
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      timedOut = true
+      void client.close().catch(() => {})
+    }, timeoutMs)
+    timer.unref?.()
+    try {
+      return await client.readAccountQuota()
+    } catch (err) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error('Account quota probe aborted')
+      }
+      if (timedOut) {
+        throw new Error(`${client.label} account quota probe timed out after ${timeoutMs}ms`)
+      }
+      throw err
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      await client.close()
+    }
+  }
+
+  private async readAccountQuota(): Promise<CodexAccountQuotaProbeResult | undefined> {
+    await this.initialize()
+    const accountRead = await this.request('account/read', {})
+    const root =
+      accountRead && typeof accountRead === 'object' && !Array.isArray(accountRead)
+        ? (accountRead as Record<string, unknown>)
+        : undefined
+    const account =
+      root?.account && typeof root.account === 'object' && !Array.isArray(root.account)
+        ? (root.account as Record<string, unknown>)
+        : undefined
+    const accountType = typeof account?.type === 'string' ? account.type.trim().toLowerCase() : ''
+
+    if (accountType === 'chatgpt' && root?.requiresOpenaiAuth === true) {
+      const rateLimits = await this.request('account/rateLimits/read', {})
+      return { mode: 'chatgpt', accountRead, rateLimits }
+    }
+    if (accountType === 'trae') {
+      const internalUsage = await this.request('model/internalUsage/read', {})
+      return { mode: 'trae', accountRead, internalUsage }
+    }
+    return undefined
   }
 
   private request(method: string, params: unknown): Promise<unknown> {

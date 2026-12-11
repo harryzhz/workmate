@@ -122,6 +122,21 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   },
   {
     method: 'GET',
+    pattern: '/observability/runtime-quotas',
+    policy: 'ops_read',
+    handler: async ({ manager, url, request }) => {
+      const refresh =
+        url.searchParams.get('refresh') === '1' ||
+        url.searchParams.get('refresh') === 'true'
+      const payload = await manager.getRuntimeSubscriptionQuotas({
+        refresh,
+        ...(request.signal ? { signal: request.signal } : {}),
+      })
+      return ok({ ok: true, ...payload })
+    },
+  },
+  {
+    method: 'GET',
     pattern: '/observability/peer-collab',
     policy: 'ops_read',
     handler: ({ manager, url }) => {

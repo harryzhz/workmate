@@ -42,6 +42,7 @@ import {
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
 } from './profile-resolver.js'
+import { probeCodexFamilySubscriptionQuota } from './quota/codex-quota.js'
 
 async function extractCodexImages(
   ctx: Context,
@@ -308,5 +309,7 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
         ...(opts?.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
         ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
       }),
+    probeSubscriptionQuota: (profile, opts) =>
+      probeCodexFamilySubscriptionQuota(spec, profile, opts),
   }
 }

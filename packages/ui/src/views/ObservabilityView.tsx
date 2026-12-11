@@ -24,6 +24,7 @@ import type {
   ObservabilityPayload,
   ObservabilityWindow,
   RuntimeOption,
+  RuntimeSubscriptionQuotasPayload,
 } from '../types.js'
 import {
   KpiCard,
@@ -69,6 +70,7 @@ const MAX_SWR_CACHE_ENTRIES = 24
 const OBSERVABILITY_SWR_CACHE = new Map<string, ObservabilityPayload>()
 const ACTIVITY_MATRIX_SWR_CACHE = new Map<string, ObservabilityActivityMatrixPayload>()
 const OVERVIEW_24H_SWR_KEY = '24h|||'
+let runtimeQuotasSwrCache: RuntimeSubscriptionQuotasPayload | null = null
 
 function setBoundedCache<T>(cache: Map<string, T>, key: string, value: T): void {
   if (cache.has(key)) cache.delete(key)
@@ -1316,6 +1318,10 @@ export function ObservabilityView({
   const [activityLoading, setActivityLoading] = useState(
     () => !ACTIVITY_MATRIX_SWR_CACHE.has('year'),
   )
+  const [runtimeQuotas, setRuntimeQuotas] = useState<RuntimeSubscriptionQuotasPayload | null>(
+    () => runtimeQuotasSwrCache,
+  )
+  const [runtimeQuotasLoading, setRuntimeQuotasLoading] = useState(false)
   const [loading, setLoading] = useState(() => !OBSERVABILITY_SWR_CACHE.has(swrKey))
   const [refreshing, setRefreshing] = useState(false)
   const [compacting, setCompacting] = useState(false)
@@ -1323,6 +1329,7 @@ export function ObservabilityView({
   const reqSeqRef = useRef(0)
   const overview24hSeqRef = useRef(0)
   const activitySeqRef = useRef(0)
+  const runtimeQuotaSeqRef = useRef(0)
 
   const loadData = useCallback(
     async (opts: { readonly refreshStorage?: boolean; readonly silent?: boolean } = {}) => {
@@ -1403,14 +1410,42 @@ export function ObservabilityView({
     }
   }, [])
 
+  const loadRuntimeQuotas = useCallback(
+    async (opts: { readonly refresh?: boolean; readonly silent?: boolean } = {}) => {
+      const seq = ++runtimeQuotaSeqRef.current
+      if (runtimeQuotasSwrCache && !opts.refresh) {
+        setRuntimeQuotas(runtimeQuotasSwrCache)
+      }
+      if (!opts.silent) {
+        setRuntimeQuotasLoading(true)
+      }
+      try {
+        const res = await bridgeApi.observabilityRuntimeQuotas({
+          ...(opts.refresh ? { refresh: true } : {}),
+        })
+        runtimeQuotasSwrCache = res
+        if (seq !== runtimeQuotaSeqRef.current) return
+        setRuntimeQuotas(res)
+      } catch {
+        // Keep last good quota snapshot on transient fetch errors.
+      } finally {
+        if (seq === runtimeQuotaSeqRef.current) {
+          setRuntimeQuotasLoading(false)
+        }
+      }
+    },
+    [],
+  )
+
   useEffect(() => {
     if (pane === 'overview') {
       void loadOverview24h({ silent: OBSERVABILITY_SWR_CACHE.has(OVERVIEW_24H_SWR_KEY) })
       void loadActivityMatrix({ silent: ACTIVITY_MATRIX_SWR_CACHE.has('year') })
+      void loadRuntimeQuotas({ silent: Boolean(runtimeQuotasSwrCache) })
       return
     }
     void loadData({ silent: OBSERVABILITY_SWR_CACHE.has(swrKey) })
-  }, [pane, loadData, loadOverview24h, loadActivityMatrix, swrKey])
+  }, [pane, loadData, loadOverview24h, loadActivityMatrix, loadRuntimeQuotas, swrKey])
 
   const backfillRunning = Boolean(
     pane === 'overview' ? overview24h?.backfill.running : payload?.backfill.running,
@@ -1423,12 +1458,19 @@ export function ObservabilityView({
         if (pane === 'overview') {
           void loadOverview24h({ silent: true })
           void loadActivityMatrix({ silent: true })
+          // Only re-fetch subscription quotas in background after the server TTL expires.
+          if (
+            runtimeQuotasSwrCache &&
+            Date.now() >= runtimeQuotasSwrCache.generatedAtMs + runtimeQuotasSwrCache.ttlMs
+          ) {
+            void loadRuntimeQuotas({ silent: true })
+          }
         } else {
           void loadData({ silent: true })
         }
       },
     })
-  }, [pane, loadData, loadOverview24h, loadActivityMatrix, backfillRunning])
+  }, [pane, loadData, loadOverview24h, loadActivityMatrix, loadRuntimeQuotas, backfillRunning])
 
   const chatOptions = useMemo(() => {
     const chats = payload?.filters.chats ?? []
@@ -1491,7 +1533,11 @@ export function ObservabilityView({
   const handleManualRefresh = () => {
     void Promise.all([
       pane === 'overview'
-        ? Promise.all([loadOverview24h(), loadActivityMatrix()])
+        ? Promise.all([
+            loadOverview24h(),
+            loadActivityMatrix(),
+            loadRuntimeQuotas({ refresh: true }),
+          ])
         : loadData({ refreshStorage: true }),
       onRefreshOverview ? onRefreshOverview() : Promise.resolve(),
     ])
@@ -1608,6 +1654,11 @@ export function ObservabilityView({
           overview24h={overview24h}
           activityMatrix={activityMatrix}
           activityLoading={activityLoading}
+          runtimeQuotas={runtimeQuotas}
+          runtimeQuotasLoading={runtimeQuotasLoading}
+          onRefreshRuntimeQuotas={() => {
+            void loadRuntimeQuotas({ refresh: true })
+          }}
           runtimes={runtimes}
           models={models}
           onOpenSession={onOpenSession}

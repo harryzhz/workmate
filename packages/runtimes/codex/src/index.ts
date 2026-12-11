@@ -7,6 +7,8 @@ export {
 } from './event-normalizer.js'
 export { CodexStdioTransport, resolveSafeCwd } from './stdio-transport.js'
 export type {
+  CodexAccountQuotaProbeOptions,
+  CodexAccountQuotaProbeResult,
   CodexApprovalDecision,
   CodexApprovalPolicy,
   CodexApprovalRequest,

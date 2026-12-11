@@ -13,6 +13,7 @@ import type {
   RuntimeNewBotPreference,
   RuntimeTierTargetRecommendation,
 } from './config.js'
+import type { RuntimeQuotaProbeOutcome } from './quota/types.js'
 
 /** Public, serializable description of an external runtime. */
 export interface ExternalRuntimeSummary {
@@ -74,6 +75,14 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
     externalId: string,
     options?: { readonly sinceMs?: number; readonly untilMs?: number },
   ): ExternalUsageLedgerSnapshot | undefined
+  /**
+   * Optional subscription-quota probe for authenticated subscription accounts.
+   * API-key / proxy modes and unauthenticated setups MUST return `undefined`.
+   */
+  probeSubscriptionQuota?(
+    profile?: ExternalRuntimeProfile,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<RuntimeQuotaProbeOutcome | undefined>
   invalidateProfile?(profileId?: string): Promise<void>
   /** Park stateful pooled processes for in-place handoff across `workmate-runtimes` hot-reload. */
   disposeForHotReload?(handoffScopeKey: string): void

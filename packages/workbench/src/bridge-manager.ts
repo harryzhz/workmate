@@ -1034,6 +1034,13 @@ export class LarkBridgeManager {
     return this.observability.getActivityMatrix(options)
   }
 
+  getRuntimeSubscriptionQuotas(options?: {
+    readonly refresh?: boolean
+    readonly signal?: AbortSignal
+  }) {
+    return this.runtimes.listSubscriptionQuotas(options)
+  }
+
   getPeerCollabObservability(options: {
     readonly window?: ObservabilityWindow
     readonly botId?: string

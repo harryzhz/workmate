@@ -1650,9 +1650,238 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 .fb-tier-share { min-width: 34px; font-size: 12px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; text-align: right; }
 .fb-tier-remove { flex: 0 0 auto; }
 
+/* Runtime subscription quotas panel ("订阅额度") */
+.fb-obs-quota-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px 0;
+}
+.fb-obs-quota-grid[data-multi] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.fb-obs-quota-grid[data-multi] > .fb-obs-quota-runtime:nth-child(odd) {
+  padding-right: 20px;
+}
+.fb-obs-quota-grid[data-multi] > .fb-obs-quota-runtime:nth-child(even) {
+  padding-left: 20px;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-quota-grid[data-multi] > .fb-obs-quota-runtime:nth-child(n + 3) {
+  padding-top: 14px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-quota-runtime {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.fb-obs-quota-rt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 22px;
+  flex-wrap: wrap;
+}
+.fb-obs-quota-rt-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.fb-obs-quota-rt-name {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  white-space: nowrap;
+}
+.fb-obs-quota-profile {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-obs-quota-rt-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+.fb-obs-quota-credit {
+  color: var(--dsw-alias-label-secondary);
+}
+.fb-obs-quota-stale {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 13%, transparent);
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+}
+.fb-obs-quota-error {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  padding: 6px 0 2px;
+}
+.fb-obs-quota-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.fb-obs-quota-groups[data-split] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 0;
+  align-items: start;
+}
+.fb-obs-quota-groups[data-split] > .fb-obs-quota-group:nth-child(odd) {
+  padding-right: 20px;
+}
+.fb-obs-quota-groups[data-split] > .fb-obs-quota-group:nth-child(even) {
+  padding-left: 20px;
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-quota-groups[data-split] > .fb-obs-quota-group:nth-child(n + 3) {
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-quota-groups:not([data-split]) > .fb-obs-quota-group + .fb-obs-quota-group {
+  padding-top: 10px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+.fb-obs-quota-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.fb-obs-quota-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.fb-obs-quota-group-name {
+  flex: none;
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+.fb-obs-quota-group-desc {
+  min-width: 0;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-obs-quota-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.fb-obs-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.fb-obs-quota-row[data-disabled] {
+  opacity: 0.65;
+}
+.fb-obs-quota-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.fb-obs-quota-win-label {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--dsw-alias-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fb-obs-quota-win-meta {
+  flex: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+.fb-obs-quota-pct {
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+.fb-obs-quota-pct[data-tone='warn'] {
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+}
+.fb-obs-quota-pct[data-tone='bad'] {
+  color: var(--dsw-alias-state-error-primary);
+}
+.fb-obs-quota-reset {
+  color: var(--dsw-alias-label-tertiary);
+}
+.fb-obs-quota-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-module-platform);
+  overflow: hidden;
+}
+.fb-obs-quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 200ms ease;
+}
+.fb-obs-quota-fill[data-tone='good'] {
+  background: var(--dsw-alias-state-success-primary);
+  opacity: 0.88;
+}
+.fb-obs-quota-fill[data-tone='warn'] {
+  background: var(--dsw-alias-state-warn-primary);
+  opacity: 0.9;
+}
+.fb-obs-quota-fill[data-tone='bad'] {
+  background: var(--dsw-alias-state-error-primary);
+  opacity: 0.92;
+}
+
 @media (max-width: 960px) {
   .fb-obs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fb-obs-grid-2 { grid-template-columns: 1fr; }
+  .fb-obs-quota-grid[data-multi],
+  .fb-obs-quota-groups[data-split] {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .fb-obs-quota-grid[data-multi] > .fb-obs-quota-runtime:nth-child(odd),
+  .fb-obs-quota-grid[data-multi] > .fb-obs-quota-runtime:nth-child(even),
+  .fb-obs-quota-groups[data-split] > .fb-obs-quota-group:nth-child(odd),
+  .fb-obs-quota-groups[data-split] > .fb-obs-quota-group:nth-child(even) {
+    padding-left: 0;
+    padding-right: 0;
+    border-left: none;
+  }
+  .fb-obs-quota-grid[data-multi] > .fb-obs-quota-runtime + .fb-obs-quota-runtime,
+  .fb-obs-quota-groups[data-split] > .fb-obs-quota-group + .fb-obs-quota-group {
+    padding-top: 12px;
+    border-top: 0.5px solid var(--dsw-alias-border-l2);
+  }
 }
 @media (max-width: 720px) {
   .fb-obs-kpi-grid { grid-template-columns: 1fr; }
