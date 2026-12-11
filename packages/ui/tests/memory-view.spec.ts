@@ -461,7 +461,18 @@ describe('MemoryView three-column helpers & memory API transport', () => {
       }),
     ]
 
-    const graph = buildMemoryGraph(graphEntries, DEFAULT_MEMORY_GRAPH_SETTINGS)
+    const graph = buildMemoryGraph(graphEntries, {
+      ...DEFAULT_MEMORY_GRAPH_SETTINGS,
+      semanticEdges: [
+        {
+          source: 'mem-1',
+          target: 'mem-7',
+          weight: 0.62,
+          sharedTerms: ['灰度', 'p95', '放量'],
+          reason: '语义相近 · 灰度 / p95 / 放量',
+        },
+      ],
+    })
     expect(graph.memoryCount).toBe(7)
     // Only tags shared by >= 2 entries become hub nodes ("ops" is shared by mem-1, mem-2, mem-4)
     expect(graph.tagHubCount).toBe(1)
@@ -476,7 +487,7 @@ describe('MemoryView three-column helpers & memory API transport', () => {
       directed: true,
     })
 
-    // Untagged mem-7 connects to mem-1 via lexical TF-IDF semantic similarity
+    // Untagged mem-7 connects to mem-1 strictly via authoritative backend semanticEdges DTO
     expect(
       graph.edges.some(
         (e) =>
@@ -484,6 +495,10 @@ describe('MemoryView three-column helpers & memory API transport', () => {
           ((e.source === 'mem-1' && e.target === 'mem-7') || (e.source === 'mem-7' && e.target === 'mem-1')),
       ),
     ).toBe(true)
+
+    // Without backend semanticEdges DTO, UI must NOT compute duplicate local TF-IDF semantic links
+    const noDtoGraph = buildMemoryGraph(graphEntries, DEFAULT_MEMORY_GRAPH_SETTINGS)
+    expect(noDtoGraph.edges.some((e) => e.kind === 'semantic')).toBe(false)
 
     // Neighborhood of mem-1 includes 1-hop tag:ops + mem-7 and 2-hop sibling memories mem-2, mem-4 via tag:ops
     const nb = computeGraphNeighborhood('mem-1', graph.nodes, graph.edges)

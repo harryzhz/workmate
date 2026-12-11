@@ -45,7 +45,6 @@ import {
   collectMemoryLinkedItems,
   computeGraphNeighborhood,
   DEFAULT_MEMORY_GRAPH_SETTINGS,
-  extractLexicalTerms,
   GRAPH_GROUP_ORDER,
   matchGraphSearch,
   resolveMemoryViewMode,
@@ -82,7 +81,11 @@ import {
   type MemorySortBy,
   type MemoryTagStat,
 } from './memory-model.js'
-import { prefetchMemories, useMemoryData } from './use-memory-data.js'
+import {
+  prefetchMemories,
+  selectScopedGraphSnapshot,
+  useMemoryData,
+} from './use-memory-data.js'
 
 export {
   buildMemoryGraph,
@@ -94,7 +97,6 @@ export {
   countMemoriesByHistoryStatus,
   countMemoriesByType,
   DEFAULT_MEMORY_GRAPH_SETTINGS,
-  extractLexicalTerms,
   filterAndSortMemories,
   findSupersededPredecessors,
   GRAPH_GROUP_ORDER,
@@ -655,6 +657,9 @@ function MemoryListColumn({
               const scopeInfo = resolveMemoryScopeLabel(entry, groups)
               const active = entry.id === selectedId
               const botName = showBotName ? botsById.get(entry.botId)?.name : undefined
+              const sharedOwnerLabel = entry.isSharedFromPeer
+                ? `共享 · ${entry.ownerBotName || botsById.get(entry.botId)?.name || entry.ownerBotId || entry.botId}`
+                : undefined
               return (
                 <button
                   key={entry.id}
@@ -679,12 +684,19 @@ function MemoryListColumn({
                       <span className="fb-mem-note-scope" title={scopeInfo.fullTitle}>
                         {scopeInfo.shortLabel}
                       </span>
-                      {botName && (
+                      {sharedOwnerLabel ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="fb-mem-note-scope" title={sharedOwnerLabel}>
+                            {sharedOwnerLabel}
+                          </span>
+                        </>
+                      ) : botName ? (
                         <>
                           <span aria-hidden="true">·</span>
                           <span className="fb-mem-note-scope">{botName}</span>
                         </>
-                      )}
+                      ) : null}
                     </span>
                     <span className="fb-mem-note-time">
                       {entry.status === 'active' && entry.pinned && (
@@ -880,6 +892,11 @@ function MemoryReaderColumn({
                 <span className="fb-mem-type-dot" data-type={entry.type} aria-hidden="true" />
                 <span>{typeMeta.label}</span>
               </span>
+              {entry.isSharedFromPeer && (
+                <Tag tone="quiet">
+                  共享 · 来自 {entry.ownerBotName || bot?.name || entry.ownerBotId || entry.botId}
+                </Tag>
+              )}
               {entry.status === 'superseded' && <Tag tone="neutral">已纠偏</Tag>}
               {entry.status === 'archived' && <Tag tone="quiet">已归档</Tag>}
               {entry.confidence === 'medium' && <Tag tone="quiet">中置信度</Tag>}
@@ -1085,10 +1102,14 @@ export function MemoryView({
   const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
   const activeDetailId = viewMode === 'graph' ? graphSelectedId : selectedId
 
+  const targetGraphBotKey = singleScopedBotId || '__all__'
+
   const {
     facets,
     markdownPath,
+    graphBotKey,
     graphEntries,
+    graphSemanticEdges,
     graphLoading,
     listEntries,
     listTotal,
@@ -1111,18 +1132,26 @@ export function MemoryView({
     activeDetailId,
   })
 
+  const scopedGraph = useMemo(
+    () =>
+      selectScopedGraphSnapshot({
+        targetBotKey: targetGraphBotKey,
+        graphBotKey,
+        entries: graphEntries,
+        semanticEdges: graphSemanticEdges,
+      }),
+    [targetGraphBotKey, graphBotKey, graphEntries, graphSemanticEdges],
+  )
+  const scopedGraphEntries = scopedGraph.entries
+  const scopedGraphSemanticEdges = scopedGraph.semanticEdges
+
   const entriesById = useMemo(() => {
     const map = new Map<string, MemoryEntry>()
-    for (const e of graphEntries) map.set(e.id, e)
+    for (const e of scopedGraphEntries) map.set(e.id, e)
     for (const e of listEntries) map.set(e.id, e)
     if (pinnedDetailEntry) map.set(pinnedDetailEntry.id, pinnedDetailEntry)
     return map
-  }, [graphEntries, listEntries, pinnedDetailEntry])
-
-  const scopedGraphEntries = useMemo(
-    () => (effectiveBotId ? graphEntries.filter((e) => e.botId === effectiveBotId) : graphEntries),
-    [graphEntries, effectiveBotId],
-  )
+  }, [scopedGraphEntries, listEntries, pinnedDetailEntry])
   const scopedDreamSessions = useMemo(
     () => (effectiveBotId ? dreamSessions.filter((s) => s.botId === effectiveBotId) : dreamSessions),
     [dreamSessions, effectiveBotId],
@@ -1323,7 +1352,7 @@ export function MemoryView({
     const predecessors =
       fromServer !== null
         ? fromServer.predecessors
-        : findSupersededPredecessors(entry.id, [...graphEntries, ...listEntries])
+        : findSupersededPredecessors(entry.id, [...scopedGraphEntries, ...listEntries])
     const replacementEntry =
       fromServer?.replacementEntry ??
       (entry.supersededBy ? entriesById.get(entry.supersededBy) : undefined)
@@ -1415,7 +1444,9 @@ export function MemoryView({
       <div className="fb-mem-frame">
         {viewMode === 'graph' ? (
           <MemoryGraphView
+            key={targetGraphBotKey}
             entries={scopedGraphEntries}
+            semanticEdges={scopedGraphSemanticEdges}
             totalMemoryCount={totalMemoryCount}
             botsById={botsById}
             groups={groups}

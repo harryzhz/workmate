@@ -6,8 +6,8 @@ import {
   LarkMemoryTypeSchema,
   MEMORY_MAX_CONTENT_CHARS,
   MEMORY_MAX_TITLE_CHARS,
-  isFilesystemRootPath,
-  listWorkspaceAncestorPaths,
+  matchesMemoryContext,
+  matchesTrustedPeerMemoryEntry,
   normalizeMemoryScopeId,
   normalizeMemoryTags,
   normalizeMemoryTitleKey,
@@ -17,12 +17,17 @@ import {
   type LarkMemoryStatus,
   type LarkMemoryType,
   type MemoryRecallContext,
+  type TrustedMemoryPeerScope,
 } from '@workmate/channel-lark'
 import type { BridgeDatabase } from './database.js'
 import {
   appendMemoryFilterClauses,
   appendTokenLikeClauses,
+  buildCjkSubtermFallbackPlan,
   buildMemoryOrderBySql,
+  buildTrustedBotVisibilitySql,
+  buildWorkspaceScopePredicateSql,
+  escapeLikePattern,
   isActiveOnlyMemoryStatus,
   parseMemorySearchQuery,
   type MemoryFilterOptions,
@@ -119,6 +124,7 @@ export interface MemoryUpsertInput {
   readonly sourceSessionId?: string
   readonly supersedesId?: string
   readonly supersedeReason?: string
+  readonly trustedPeerScopes?: readonly TrustedMemoryPeerScope[]
 }
 
 export interface MemoryUpdateInput {
@@ -213,67 +219,70 @@ export class MemoryRepo {
 
   /**
    * SQL-pushed context query: fetches only active entries matching the session's
-   * `(bot | current chat | current workspace)` scopes directly via index so other
-   * chats/workspaces never crowd out relevant memories past a global row cap.
+   * `(bot | current chat | current workspace)` scopes (plus mutually trusted peer
+   * shared scopes) directly via index so other chats/workspaces never crowd out
+   * relevant memories past a global row cap.
    */
   listActiveForContext(context: MemoryRecallContext, maxRows = 2000): LarkMemoryEntry[] {
     const botId = context.botId.trim()
     if (!botId) return []
     const bounded = Math.min(5000, Math.max(1, Math.floor(maxRows)))
-    const scopePredicates: string[] = ["scope = 'bot'"]
-    const params: Array<string | number> = [botId]
+
+    const params: Array<string | number> = []
+    const visibilitySql = buildTrustedBotVisibilitySql(botId, context.trustedPeerScopes, params)
+
+    const contextPredicates: string[] = ["(scope = 'bot' AND bot_id = ?)"]
+    params.push(botId)
 
     const chatId = context.chatId?.trim()
     if (chatId) {
-      scopePredicates.push("(scope = 'chat' AND scope_id = ?)")
+      contextPredicates.push("(scope = 'chat' AND scope_id = ?)")
       params.push(chatId)
     }
     if (context.workingDir) {
       const normalizedDir = normalizeMemoryScopeId('workspace', context.workingDir)
       if (normalizedDir) {
-        const workspaceClauses: string[] = ['scope_id = ?']
-        params.push(normalizedDir)
-        if (!isFilesystemRootPath(normalizedDir)) {
-          // Match proper descendants (`<dir>/...`) via case-sensitive B-tree range scan ('/' = 0x2F, '0' = 0x30).
-          workspaceClauses.push('(scope_id > ? AND scope_id < ?)')
-          params.push(`${normalizedDir}/`, `${normalizedDir}0`)
-          const ancestors = listWorkspaceAncestorPaths(normalizedDir)
-          if (ancestors.length > 0) {
-            workspaceClauses.push(`scope_id IN (${ancestors.map(() => '?').join(', ')})`)
-            params.push(...ancestors)
-          }
-        }
-        scopePredicates.push(`(scope = 'workspace' AND (${workspaceClauses.join(' OR ')}))`)
+        const wsSql = buildWorkspaceScopePredicateSql(normalizedDir, params)
+        contextPredicates.push(`(scope = 'workspace' AND ${wsSql})`)
       }
     }
 
     const rows = this.db
       .prepare(
         `SELECT * FROM memory_entries
-         WHERE bot_id = ? AND status = 'active' AND (${scopePredicates.join(' OR ')})
+         WHERE status = 'active' AND ${visibilitySql} AND (${contextPredicates.join(' OR ')})
          ORDER BY pinned DESC, last_verified_ms DESC, updated_at_ms DESC
          LIMIT ?`,
       )
       .all(...params, bounded) as unknown as MemoryRow[]
-    return rows.map((r) => this.hydrate(r))
+    return rows
+      .map((r) => this.hydrate(r))
+      .filter((entry) => matchesMemoryContext(entry, context))
   }
 
   /**
-   * Fetches all active memories for a single bot (bounded by a generous safety ceiling)
-   * for Dreaming Stage 2 audits and `MEMORY.md` projection without silent 200/500 truncation.
+   * Fetches all active memories visible to a single bot (own memories + mutually trusted
+   * peer shared chat/workspace memories, bounded by a generous safety ceiling) for
+   * Dreaming Stage 2 audits and `MEMORY.md` projection without silent 200/500 truncation.
    */
-  listAllActiveForBot(botId: string, maxRows = 5000): LarkMemoryEntry[] {
+  listAllActiveForBot(
+    botId: string,
+    maxRows = 5000,
+    trustedPeerScopes?: readonly TrustedMemoryPeerScope[],
+  ): LarkMemoryEntry[] {
     const cleanBotId = botId.trim()
     if (!cleanBotId) return []
     const bounded = Math.min(10_000, Math.max(1, Math.floor(maxRows)))
+    const params: Array<string | number> = []
+    const visibilitySql = buildTrustedBotVisibilitySql(cleanBotId, trustedPeerScopes, params)
     const rows = this.db
       .prepare(
         `SELECT * FROM memory_entries
-         WHERE bot_id = ? AND status = 'active'
+         WHERE ${visibilitySql} AND status = 'active'
          ORDER BY pinned DESC, last_verified_ms DESC, updated_at_ms DESC
          LIMIT ?`,
       )
-      .all(cleanBotId, bounded) as unknown as MemoryRow[]
+      .all(...params, bounded) as unknown as MemoryRow[]
     return rows.map((r) => this.hydrate(r))
   }
 
@@ -388,6 +397,12 @@ export class MemoryRepo {
       .prepare(`SELECT COUNT(*) AS cnt FROM memory_entries WHERE ${whereSql}`)
       .get(...params) as { cnt?: number } | undefined
     const total = Number(countRow?.cnt ?? 0)
+    if (total === 0) {
+      const fallback = buildCjkSubtermFallbackPlan(query)
+      if (fallback) {
+        return this.searchPageBySubterms(fallback, options, limit, offset)
+      }
+    }
     const rows =
       offset < total
         ? (this.db
@@ -409,6 +424,64 @@ export class MemoryRepo {
     }
   }
 
+  private searchPageBySubterms(
+    plan: { readonly terms: readonly string[]; readonly minMatch: number },
+    options: MemoryQueryOptions,
+    limit: number,
+    offset: number,
+  ): MemoryPageResult {
+    const filterWhere: string[] = []
+    const filterParams: Array<string | number> = []
+    appendMemoryFilterClauses(filterWhere, filterParams, options)
+
+    const scoreParts: string[] = []
+    const scoreParams: Array<string | number> = []
+    for (const term of plan.terms) {
+      const pattern = `%${escapeLikePattern(term.toLowerCase())}%`
+      scoreParts.push(
+        `(CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(tags_json) LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`,
+      )
+      scoreParams.push(pattern, pattern, pattern)
+    }
+
+    const scoreExpr = scoreParts.join(' + ')
+    const whereClause = filterWhere.length > 0 ? `${filterWhere.join(' AND ')} AND ` : ''
+    const baseParams = [...filterParams, ...scoreParams, plan.minMatch]
+
+    const countRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM memory_entries
+         WHERE ${whereClause}(${scoreExpr}) >= ?`,
+      )
+      .get(...baseParams) as { cnt?: number } | undefined
+    const total = Number(countRow?.cnt ?? 0)
+    if (total === 0) {
+      return { entries: [], total: 0, offset, limit, hasMore: false }
+    }
+
+    const secondaryOrderSql = buildMemoryOrderBySql(options.sortBy)
+    const rows =
+      offset < total
+        ? (this.db
+            .prepare(
+              `SELECT *, (${scoreExpr}) AS _match_score
+               FROM memory_entries
+               WHERE ${whereClause}(${scoreExpr}) >= ?
+               ORDER BY _match_score DESC, ${secondaryOrderSql}
+               LIMIT ? OFFSET ?`,
+            )
+            .all(...scoreParams, ...baseParams, limit, offset) as unknown as MemoryRow[])
+        : []
+    const entries = rows.map((r) => this.hydrate(r))
+    return {
+      entries,
+      total,
+      offset,
+      limit,
+      hasMore: offset + entries.length < total,
+    }
+  }
+
   search(rawQuery: string, options: MemoryQueryOptions = {}): LarkMemoryEntry[] {
     return [...this.searchPage(rawQuery, options).entries]
   }
@@ -417,10 +490,17 @@ export class MemoryRepo {
    * Computes exact sidebar/filter counts via SQLite GROUP BY pushdown so counts stay
    * accurate past 500+ memories without hydrating full content bodies into JS.
    */
-  getFacets(botId?: string, topTagLimit = 12): MemoryFacets {
+  getFacets(
+    botId?: string,
+    topTagLimit = 12,
+    trustedPeerScopes?: readonly TrustedMemoryPeerScope[],
+  ): MemoryFacets {
     const cleanBotId = botId?.trim() || undefined
-    const botWhere = cleanBotId ? 'WHERE bot_id = ?' : ''
-    const botParams: string[] = cleanBotId ? [cleanBotId] : []
+    const botParams: Array<string | number> = []
+    const botPredicate = cleanBotId
+      ? buildTrustedBotVisibilitySql(cleanBotId, trustedPeerScopes, botParams)
+      : undefined
+    const botWhere = botPredicate ? `WHERE ${botPredicate}` : ''
 
     const overview = this.db
       .prepare(
@@ -442,7 +522,9 @@ export class MemoryRepo {
       | Record<string, number | null | undefined>
       | undefined
 
-    const activeWhere = cleanBotId ? "WHERE bot_id = ? AND status = 'active'" : "WHERE status = 'active'"
+    const activeWhere = botPredicate
+      ? `WHERE ${botPredicate} AND status = 'active'`
+      : "WHERE status = 'active'"
     const scopeRows = this.db
       .prepare(
         `SELECT scope, scope_id, COUNT(*) AS cnt
@@ -469,17 +551,21 @@ export class MemoryRepo {
     }
 
     const boundedTagLimit = Math.min(50, Math.max(1, Math.floor(topTagLimit)))
+    const tagParams: Array<string | number> = []
+    const tagBotPredicate = cleanBotId
+      ? buildTrustedBotVisibilitySql(cleanBotId, trustedPeerScopes, tagParams, 'm.')
+      : undefined
     const tagRows = this.db
       .prepare(
         `SELECT LOWER(TRIM(je.value)) AS tag_key, MIN(TRIM(je.value)) AS tag_label, COUNT(*) AS cnt
          FROM memory_entries m, json_each(m.tags_json) je
-         ${cleanBotId ? "WHERE m.bot_id = ? AND m.status = 'active'" : "WHERE m.status = 'active'"}
+         ${tagBotPredicate ? `WHERE ${tagBotPredicate} AND m.status = 'active'` : "WHERE m.status = 'active'"}
            AND TRIM(je.value) != ''
          GROUP BY tag_key
          ORDER BY cnt DESC, tag_label ASC
          LIMIT ?`,
       )
-      .all(...botParams, boundedTagLimit) as Array<{ tag_label: string; cnt: number }>
+      .all(...tagParams, boundedTagLimit) as Array<{ tag_label: string; cnt: number }>
 
     const superseded = Number(overview?.superseded_cnt ?? 0)
     const archived = Number(overview?.archived_cnt ?? 0)
@@ -524,10 +610,22 @@ export class MemoryRepo {
 
     return this.db.transaction(() => {
       const explicitExisting = input.id ? this.get(input.id) : undefined
-      if (explicitExisting && explicitExisting.botId !== botId) {
-        throw new Error(`记忆条目 "${explicitExisting.id}" 属于其他智能体，禁止跨智能体修改`)
+      if (
+        explicitExisting &&
+        explicitExisting.botId !== botId &&
+        (!matchesTrustedPeerMemoryEntry(explicitExisting, input.trustedPeerScopes) ||
+          !matchesTrustedPeerMemoryEntry(
+            { botId: explicitExisting.botId, scope, scopeId },
+            input.trustedPeerScopes,
+          ))
+      ) {
+        throw new MemoryStateError(
+          'memory_cross_bot_forbidden',
+          `记忆条目 "${explicitExisting.id}" 属于其他智能体，禁止跨智能体修改或迁移至非互信作用域`,
+          403,
+        )
       }
-      const sameTitleRow =
+      let sameTitleRow =
         !explicitExisting && !input.supersedesId
           ? (this.db
               .prepare(
@@ -537,11 +635,36 @@ export class MemoryRepo {
               )
               .get(botId, scope, scopeId, titleKey) as unknown as MemoryRow | undefined)
           : undefined
+      if (
+        !explicitExisting &&
+        !sameTitleRow &&
+        !input.supersedesId &&
+        scope !== 'bot' &&
+        input.trustedPeerScopes &&
+        input.trustedPeerScopes.length > 0
+      ) {
+        const peerParams: Array<string | number> = []
+        const visibilitySql = buildTrustedBotVisibilitySql(botId, input.trustedPeerScopes, peerParams)
+        sameTitleRow = this.db
+          .prepare(
+            `SELECT * FROM memory_entries
+             WHERE ${visibilitySql} AND scope = ? AND scope_id = ? AND title_key = ? AND status = 'active'
+             ORDER BY pinned DESC, last_verified_ms DESC, updated_at_ms DESC
+             LIMIT 1`,
+          )
+          .get(...peerParams, scope, scopeId, titleKey) as unknown as MemoryRow | undefined
+      }
       const existing = explicitExisting ?? (sameTitleRow ? this.hydrate(sameTitleRow) : undefined)
 
       if (existing) {
         const restoringToActive = existing.status !== 'active'
-        const conflict = this.findActiveTitleConflict(botId, scope, scopeId, titleKey, existing.id)
+        const conflict = this.findActiveTitleConflict(
+          existing.botId,
+          scope,
+          scopeId,
+          titleKey,
+          existing.id,
+        )
         if (conflict) {
           throw new MemoryStateError(
             'memory_active_title_conflict',
@@ -587,9 +710,12 @@ export class MemoryRepo {
         const supersededEntry = this.applySupersedeTarget(
           botId,
           updated.id,
+          updated.scope,
+          updated.scopeId,
           input.supersedesId,
           input.supersedeReason,
           nowMs,
+          input.trustedPeerScopes,
         )
         return {
           action: 'updated',
@@ -632,9 +758,12 @@ export class MemoryRepo {
       const supersededEntry = this.applySupersedeTarget(
         botId,
         created.id,
+        created.scope,
+        created.scopeId,
         input.supersedesId,
         input.supersedeReason,
         nowMs,
+        input.trustedPeerScopes,
       )
 
       return {
@@ -730,6 +859,8 @@ export class MemoryRepo {
     input: {
       readonly reason: string
       readonly replacement?: Omit<MemoryUpsertInput, 'botId' | 'supersedesId' | 'supersedeReason'>
+      readonly callerBotId?: string
+      readonly trustedPeerScopes?: readonly TrustedMemoryPeerScope[]
     },
     nowMs = Date.now(),
   ): MemorySupersedeOutcome | undefined {
@@ -739,6 +870,18 @@ export class MemoryRepo {
     return this.db.transaction(() => {
       const existing = this.get(oldId)
       if (!existing) return undefined
+      const callerBotId = input.callerBotId?.trim()
+      if (
+        callerBotId &&
+        existing.botId !== callerBotId &&
+        !matchesTrustedPeerMemoryEntry(existing, input.trustedPeerScopes)
+      ) {
+        throw new MemoryStateError(
+          'memory_cross_bot_forbidden',
+          `记忆条目 "${existing.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
+          403,
+        )
+      }
       if (existing.status !== 'active') {
         throw new MemoryStateError(
           'memory_not_active',
@@ -749,6 +892,7 @@ export class MemoryRepo {
 
       let replacementEntry: LarkMemoryEntry | undefined
       if (input.replacement) {
+        const repOwnerBotId = input.callerBotId?.trim() || existing.botId
         const repScope = LarkMemoryScopeSchema.parse(input.replacement.scope ?? existing.scope)
         const repScopeId =
           repScope === 'bot'
@@ -756,13 +900,23 @@ export class MemoryRepo {
             : normalizeMemoryScopeId(repScope, input.replacement.scopeId ?? existing.scopeId)
         const repTitle = sanitizeTitle(input.replacement.title)
         const repTitleKey = normalizeMemoryTitleKey(repTitle)
-        const conflict = this.findActiveTitleConflict(
-          existing.botId,
-          repScope,
-          repScopeId,
-          repTitleKey,
-          existing.id,
-        )
+        const conflict =
+          this.findActiveTitleConflict(
+            repOwnerBotId,
+            repScope,
+            repScopeId,
+            repTitleKey,
+            existing.id,
+          ) ??
+          (repOwnerBotId !== existing.botId
+            ? this.findActiveTitleConflict(
+                existing.botId,
+                repScope,
+                repScopeId,
+                repTitleKey,
+                existing.id,
+              )
+            : undefined)
         if (conflict) {
           throw new MemoryStateError(
             'memory_active_title_conflict',
@@ -773,11 +927,12 @@ export class MemoryRepo {
         const upserted = this.upsert(
           {
             ...input.replacement,
-            botId: existing.botId,
+            botId: repOwnerBotId,
             scope: repScope,
             scopeId: repScopeId,
             supersedesId: existing.id,
             supersedeReason: reason,
+            ...(input.trustedPeerScopes ? { trustedPeerScopes: input.trustedPeerScopes } : {}),
           },
           nowMs,
         )
@@ -847,7 +1002,10 @@ export class MemoryRepo {
    */
   verifyEntries(
     ids: readonly string[],
-    options: { readonly botId?: string } = {},
+    options: {
+      readonly botId?: string
+      readonly trustedPeerScopes?: readonly TrustedMemoryPeerScope[]
+    } = {},
     nowMs = Date.now(),
   ): {
     readonly verifiedIds: readonly string[]
@@ -872,7 +1030,11 @@ export class MemoryRepo {
           missingIds.push(id)
           continue
         }
-        if (expectedBotId && existing.botId !== expectedBotId) {
+        if (
+          expectedBotId &&
+          existing.botId !== expectedBotId &&
+          !matchesTrustedPeerMemoryEntry(existing, options.trustedPeerScopes)
+        ) {
           throw new Error(`记忆条目 "${existing.id}" 属于其他智能体，禁止跨智能体核验`)
         }
         updateStmt.run(nowMs, existing.id)
@@ -908,20 +1070,38 @@ export class MemoryRepo {
   private applySupersedeTarget(
     botId: string,
     replacementId: string,
+    replacementScope: LarkMemoryScope,
+    replacementScopeId: string,
     rawSupersedesId: string | undefined,
     rawReason: string | undefined,
     nowMs: number,
+    trustedPeerScopes?: readonly TrustedMemoryPeerScope[],
   ): LarkMemoryEntry | undefined {
     const targetId = rawSupersedesId?.trim()
     if (!targetId) return undefined
     const old = this.get(targetId)
     if (!old || old.id === replacementId) return undefined
     if (old.botId !== botId) {
-      throw new MemoryStateError(
-        'memory_cross_bot_forbidden',
-        `记忆条目 "${old.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
-        403,
-      )
+      if (!matchesTrustedPeerMemoryEntry(old, trustedPeerScopes)) {
+        throw new MemoryStateError(
+          'memory_cross_bot_forbidden',
+          `记忆条目 "${old.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
+          403,
+        )
+      }
+      if (
+        replacementScope === 'bot' ||
+        !matchesTrustedPeerMemoryEntry(
+          { botId: old.botId, scope: replacementScope, scopeId: replacementScopeId },
+          trustedPeerScopes,
+        )
+      ) {
+        throw new MemoryStateError(
+          'memory_cross_bot_forbidden',
+          `禁止将其他智能体的共享记忆纠偏至非互信作用域（${replacementScope}:${replacementScopeId}）`,
+          403,
+        )
+      }
     }
     if (old.status !== 'active') {
       throw new MemoryStateError(

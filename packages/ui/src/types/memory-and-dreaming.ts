@@ -87,6 +87,9 @@ export type MemoryConfidence = 'high' | 'medium'
 export interface MemoryEntry {
   id: string
   botId: string
+  ownerBotId?: string
+  ownerBotName?: string
+  isSharedFromPeer?: boolean
   scope: MemoryScope
   scopeId: string
   type: MemoryType
@@ -105,6 +108,14 @@ export interface MemoryEntry {
   lastVerifiedAtMs: number
   lastRecalledAtMs?: number
   recallCount: number
+}
+
+export interface MemorySemanticEdge {
+  source: string
+  target: string
+  weight: number
+  sharedTerms: string[]
+  reason: string
 }
 
 export interface MemoryMutationStats {

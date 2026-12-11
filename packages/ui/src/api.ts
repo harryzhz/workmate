@@ -419,6 +419,7 @@ export const bridgeApi = {
       q?: string
       limit?: number
       offset?: number
+      includeSemanticEdges?: boolean
     } = {},
   ) => {
     const qs = new URLSearchParams()
@@ -433,9 +434,11 @@ export const bridgeApi = {
     if (params.q?.trim()) qs.set('q', params.q.trim())
     if (params.limit) qs.set('limit', String(params.limit))
     if (params.offset && params.offset > 0) qs.set('offset', String(params.offset))
+    if (params.includeSemanticEdges) qs.set('includeSemanticEdges', '1')
     const suffix = qs.toString()
     return request<{
       entries: MemoryEntry[]
+      semanticEdges?: import('./types.js').MemorySemanticEdge[]
       total?: number
       offset?: number
       limit?: number

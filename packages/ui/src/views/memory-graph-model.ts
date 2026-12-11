@@ -1,4 +1,10 @@
-import type { BotRecord, GroupView, MemoryEntry, MemoryType } from '../types.js'
+import type {
+  BotRecord,
+  GroupView,
+  MemoryEntry,
+  MemorySemanticEdge,
+  MemoryType,
+} from '../types.js'
 import { matchesMemorySearch, MEMORY_TYPE_ORDER } from './memory-model.js'
 
 export type MemoryViewMode = 'graph' | 'columns' | 'dreaming'
@@ -79,58 +85,9 @@ export interface MemoryLinkedItem {
   readonly kind: MemoryGraphEdgeKind
 }
 
-const LEXICAL_STOP_WORDS = new Set([
-  '的',
-  '了',
-  '和',
-  '与',
-  '在',
-  '为',
-  '是',
-  '不',
-  '有',
-  '及',
-  '或',
-  '按',
-  '对',
-  '将',
-  '由',
-  '至',
-  'the',
-  'and',
-  'for',
-  'with',
-  'from',
-  'that',
-  'this',
-  'all',
-  'use',
-  'non',
-  'via',
-])
-
 export function resolveMemoryViewMode(raw?: string | null): MemoryViewMode {
   if (raw === 'columns' || raw === 'dreaming') return raw
   return 'graph'
-}
-
-export function extractLexicalTerms(entry: Pick<MemoryEntry, 'title' | 'content'>): Map<string, number> {
-  const text = `${entry.title} ${entry.title} ${entry.content}`.toLowerCase()
-  const terms = new Map<string, number>()
-  const add = (token: string, weight: number) => {
-    if (token.length < 2 || LEXICAL_STOP_WORDS.has(token)) return
-    terms.set(token, (terms.get(token) ?? 0) + weight)
-  }
-
-  for (const latin of text.match(/[a-z][a-z0-9_-]{2,}/g) ?? []) {
-    add(latin, 1.5)
-  }
-  for (const cjkRun of text.match(/[\u4e00-\u9fa5]{2,}/g) ?? []) {
-    for (let i = 0; i < cjkRun.length - 1; i++) {
-      add(cjkRun.slice(i, i + 2), 1)
-    }
-  }
-  return terms
 }
 
 function makeEdgeKey(source: string, target: string, kind: MemoryGraphEdgeKind, directed: boolean): string {
@@ -139,7 +96,6 @@ function makeEdgeKey(source: string, target: string, kind: MemoryGraphEdgeKind, 
 }
 
 export const GRAPH_MAX_ENTRIES = 300
-export const GRAPH_MAX_SEMANTIC_NODES = 200
 export const GRAPH_MAX_DIRECT_TAG_NODES = 200
 
 function appendTagHubsOrDirectEdges(
@@ -220,101 +176,11 @@ function appendTagHubsOrDirectEdges(
   return 0
 }
 
-function appendSemanticBridges(
-  entries: readonly MemoryEntry[],
-  pushEdge: (edge: Omit<MemoryGraphEdge, 'id'>) => void,
-): void {
-  const scoped = entries.slice(0, GRAPH_MAX_SEMANTIC_NODES)
-  const n = scoped.length
-  if (n < 2) return
-  const rawTerms = scoped.map(extractLexicalTerms)
-  const df = new Map<string, number>()
-  for (const tm of rawTerms) {
-    for (const term of tm.keys()) df.set(term, (df.get(term) ?? 0) + 1)
-  }
-  const maxDf = Math.min(60, Math.max(4, n * 0.55))
-  const vectors = rawTerms.map((tm) => {
-    const vec = new Map<string, number>()
-    let normSq = 0
-    for (const [term, tf] of tm.entries()) {
-      const docFreq = df.get(term) ?? 1
-      if (docFreq < 2 || docFreq > maxDf) continue
-      const score = tf * (Math.log((n + 1) / (docFreq + 0.5)) + 0.3)
-      vec.set(term, score)
-      normSq += score * score
-    }
-    return { vec, norm: Math.sqrt(normSq) || 1 }
-  })
-
-  // Inverted posting-list dot-product accumulation avoids O(N^2) empty pair scans.
-  const postings = new Map<string, Array<{ readonly idx: number; readonly weight: number }>>()
-  for (let i = 0; i < n; i++) {
-    for (const [term, weight] of vectors[i]!.vec.entries()) {
-      let bucket = postings.get(term)
-      if (!bucket) {
-        bucket = []
-        postings.set(term, bucket)
-      }
-      bucket.push({ idx: i, weight })
-    }
-  }
-
-  const pairDots = new Map<number, number>()
-  for (const bucket of postings.values()) {
-    for (let a = 0; a < bucket.length; a++) {
-      const left = bucket[a]!
-      const rowOffset = left.idx * n
-      for (let b = a + 1; b < bucket.length; b++) {
-        const right = bucket[b]!
-        const key = rowOffset + right.idx
-        pairDots.set(key, (pairDots.get(key) ?? 0) + left.weight * right.weight)
-      }
-    }
-  }
-
-  const candidates: Array<{ a: string; b: string; cos: number; top: string[] }> = []
-  for (const [key, dot] of pairDots.entries()) {
-    if (dot <= 0) continue
-    const i = Math.floor(key / n)
-    const j = key - i * n
-    const a = scoped[i]!
-    const b = scoped[j]!
-    if (a.supersededBy === b.id || b.supersededBy === a.id) continue
-    const va = vectors[i]!
-    const vb = vectors[j]!
-    const cos = dot / (va.norm * vb.norm)
-    if (cos < 0.24) continue
-
-    const terms: Array<[string, number]> = []
-    const [small, big] = va.vec.size <= vb.vec.size ? [va.vec, vb.vec] : [vb.vec, va.vec]
-    for (const [term, val] of small.entries()) {
-      const other = big.get(term)
-      if (other !== undefined) terms.push([term, val * other])
-    }
-    terms.sort((x, y) => y[1] - x[1])
-    candidates.push({ a: a.id, b: b.id, cos, top: terms.slice(0, 3).map((x) => x[0]) })
-  }
-
-  candidates.sort((x, y) => y.cos - x.cos)
-  const semDegree = new Map<string, number>()
-  for (const c of candidates) {
-    if ((semDegree.get(c.a) ?? 0) >= 2 || (semDegree.get(c.b) ?? 0) >= 2) continue
-    pushEdge({
-      source: c.a,
-      target: c.b,
-      kind: 'semantic',
-      directed: false,
-      weight: Math.min(0.85, 0.35 + c.cos),
-      reason: `语义关联 · ${c.top.join(' / ')}`,
-    })
-    semDegree.set(c.a, (semDegree.get(c.a) ?? 0) + 1)
-    semDegree.set(c.b, (semDegree.get(c.b) ?? 0) + 1)
-  }
-}
-
 export function buildMemoryGraph(
   entries: readonly MemoryEntry[],
-  options: Pick<MemoryGraphSettings, 'showTags' | 'showHistory' | 'showSemantic' | 'pinnedOnly'>,
+  options: Pick<MemoryGraphSettings, 'showTags' | 'showHistory' | 'showSemantic' | 'pinnedOnly'> & {
+    readonly semanticEdges?: readonly MemorySemanticEdge[]
+  },
 ): MemoryGraphData {
   const filtered = entries.filter((entry) => {
     if (!options.showHistory && entry.status !== 'active') return false
@@ -368,8 +234,27 @@ export function buildMemoryGraph(
   const tagHubCount = appendTagHubsOrDirectEdges(filtered, options.showTags, nodes, pushEdge)
   groupCounts.tag = tagHubCount
 
-  if (options.showSemantic) {
-    appendSemanticBridges(filtered, pushEdge)
+  if (options.showSemantic && options.semanticEdges && options.semanticEdges.length > 0) {
+    for (const edge of options.semanticEdges) {
+      if (edge.source === edge.target) continue
+      const a = byId.get(edge.source)
+      const b = byId.get(edge.target)
+      if (!a || !b) continue
+      if (a.supersededBy === b.id || b.supersededBy === a.id) continue
+      const numericWeight = Number.isFinite(edge.weight) ? edge.weight : 0.35
+      pushEdge({
+        source: edge.source,
+        target: edge.target,
+        kind: 'semantic',
+        directed: false,
+        weight: Math.min(0.85, Math.max(0.2, 0.35 + numericWeight)),
+        reason:
+          edge.reason?.trim() ||
+          (edge.sharedTerms?.length
+            ? `语义关联 · ${edge.sharedTerms.slice(0, 3).join(' / ')}`
+            : '语义关联'),
+      })
+    }
   }
 
   return {

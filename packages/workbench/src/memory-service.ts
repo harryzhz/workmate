@@ -3,12 +3,18 @@ import { join } from 'node:path'
 import { atomicWritePrivateFile } from './atomic-fs.js'
 import {
   composeMemoryReminder,
+  findSimilarMemoryPairs,
+  foldDuplicateSharedMemories,
   rankMemoryEntriesForContext,
   renderMemoryMarkdownProjection,
   type LarkMemoryEntry,
   type LarkMemoryMutationStats,
   type MemoryRecallContext,
 } from '@workmate/channel-lark'
+import {
+  listTrustedPeerBotIdsForEntry,
+  resolveTrustedMemoryScopes,
+} from './memory-trust.js'
 import type {
   MemoryFacets,
   MemoryPageResult,
@@ -19,6 +25,20 @@ import type {
   MemoryUpsertOutcome,
 } from './storage/memory-repo.js'
 import type { LarkBridgeStore } from './store.js'
+
+/** Upper bound on active search hits credited with `recall_count` per first-page query. */
+export const MAX_SEARCH_RECALL_RECORD_COUNT = 3
+const MAX_SEMANTIC_EDGE_INPUT_ENTRIES = 250
+const DEFAULT_SEMANTIC_EDGE_MIN_SCORE = 0.24
+const DEFAULT_SEMANTIC_EDGE_MAX_PER_NODE = 2
+
+export interface MemorySemanticEdgeDto {
+  readonly source: string
+  readonly target: string
+  readonly weight: number
+  readonly sharedTerms: readonly string[]
+  readonly reason: string
+}
 
 interface MutableStats {
   created: number
@@ -37,6 +57,7 @@ export interface MemoryMutationTracker {
 /**
  * Runtime-agnostic Memory service:
  * - Single source of truth in SQLite (`memory_entries` + FTS5 trigram index)
+ * - Strict `(botId, scope, scopeId)` 3-tuple mutual-trust sharing across local team peers
  * - Atomic human-auditable Markdown mirror at `<dataDir>/memory/<botId>/MEMORY.md`
  * - Progressive disclosure Layer 1 context injection + recall telemetry
  * - Scoped mutation trackers for honest Dreaming consolidation accounting
@@ -57,13 +78,16 @@ export class MemoryService {
   ensureMarkdownMirror(botId: string, nowMs = Date.now()): string {
     const filePath = this.memoryMarkdownPath(botId)
     const bot = this.store.getBot(botId)
-    const activeEntries = this.store.listAllActiveMemoryForBot(botId)
-    const totalActiveCount = this.store.countActiveMemoryForBot(botId)
+    const trustedPeerScopes = resolveTrustedMemoryScopes(this.store, botId)
+    const rawActive = this.store.listAllActiveMemoryForBot(botId, undefined, trustedPeerScopes)
+    const activeEntries = foldDuplicateSharedMemories(rawActive, botId)
+    const botNamesById = new Map(this.store.listBots().map((b) => [b.id, b.name]))
     const markdown = renderMemoryMarkdownProjection({
       botId,
       ...(bot?.name ? { botName: bot.name } : {}),
       entries: activeEntries,
-      totalActiveCount,
+      botNamesById,
+      totalActiveCount: activeEntries.length,
       generatedAtMs: nowMs,
     })
     atomicWritePrivateFile(filePath, markdown)
@@ -105,32 +129,95 @@ export class MemoryService {
   }
 
   listPage(
-    options: MemoryQueryOptions = {},
+    options: MemoryQueryOptions & { readonly includeTrustedPeers?: boolean } = {},
     telemetry: { readonly recordRecall?: boolean; readonly nowMs?: number } = {},
   ): MemoryPageResult {
-    const page = this.store.listMemoryEntriesPage(options)
-    if (telemetry.recordRecall && options.query?.trim() && page.entries.length > 0) {
-      const activeIds = page.entries.filter((e) => e.status === 'active').map((e) => e.id)
-      if (activeIds.length > 0) {
-        this.store.recordMemoryRecalls(activeIds, telemetry.nowMs ?? Date.now())
+    const effectiveOptions = this.attachTrustedPeerScopes(options)
+    const page = this.store.listMemoryEntriesPage(effectiveOptions)
+    if (
+      telemetry.recordRecall &&
+      options.query?.trim() &&
+      (options.offset ?? 0) === 0 &&
+      page.entries.length > 0
+    ) {
+      const topActiveIds = page.entries
+        .filter((e) => e.status === 'active')
+        .slice(0, MAX_SEARCH_RECALL_RECORD_COUNT)
+        .map((e) => e.id)
+      if (topActiveIds.length > 0) {
+        this.store.recordMemoryRecalls(topActiveIds, telemetry.nowMs ?? Date.now())
       }
     }
     return page
   }
 
   list(
-    options: MemoryQueryOptions = {},
+    options: MemoryQueryOptions & { readonly includeTrustedPeers?: boolean } = {},
     telemetry: { readonly recordRecall?: boolean; readonly nowMs?: number } = {},
   ): LarkMemoryEntry[] {
     return [...this.listPage(options, telemetry).entries]
   }
 
-  listAllActive(botId: string, maxRows?: number): LarkMemoryEntry[] {
-    return this.store.listAllActiveMemoryForBot(botId, maxRows)
+  listAllActive(
+    botId: string,
+    maxRows?: number,
+    options: { readonly includeTrustedPeers?: boolean } = {},
+  ): LarkMemoryEntry[] {
+    const trustedPeerScopes =
+      options.includeTrustedPeers === false
+        ? undefined
+        : resolveTrustedMemoryScopes(this.store, botId)
+    return this.store.listAllActiveMemoryForBot(botId, maxRows, trustedPeerScopes)
   }
 
   getFacets(botId?: string, topTagLimit?: number): MemoryFacets {
-    return this.store.getMemoryFacets(botId, topTagLimit)
+    const cleanBotId = botId?.trim() || undefined
+    const trustedPeerScopes = cleanBotId
+      ? resolveTrustedMemoryScopes(this.store, cleanBotId)
+      : undefined
+    return this.store.getMemoryFacets(cleanBotId, topTagLimit, trustedPeerScopes)
+  }
+
+  /**
+   * Computes authoritative TF-IDF semantic edges on the backend via `@workmate/channel-lark`
+   * so UI graph visualization never duplicates lexical NLP / TF-IDF scoring on the client.
+   */
+  computeSemanticEdges(
+    entries: readonly LarkMemoryEntry[],
+    options: {
+      readonly minScore?: number
+      readonly maxPerNode?: number
+      readonly limit?: number
+    } = {},
+  ): MemorySemanticEdgeDto[] {
+    const scoped = entries.slice(0, MAX_SEMANTIC_EDGE_INPUT_ENTRIES)
+    if (scoped.length < 2) return []
+
+    const minScore = options.minScore ?? DEFAULT_SEMANTIC_EDGE_MIN_SCORE
+    const maxPerNode = Math.max(1, options.maxPerNode ?? DEFAULT_SEMANTIC_EDGE_MAX_PER_NODE)
+    const maxPairs = options.limit ?? Math.min(400, Math.max(24, scoped.length * 3))
+    const pairs = findSimilarMemoryPairs(scoped, { limit: maxPairs, minScore })
+    if (pairs.length === 0) return []
+
+    const degree = new Map<string, number>()
+    const result: MemorySemanticEdgeDto[] = []
+    for (const pair of pairs) {
+      if (pair.a.supersededBy === pair.b.id || pair.b.supersededBy === pair.a.id) continue
+      const degA = degree.get(pair.a.id) ?? 0
+      const degB = degree.get(pair.b.id) ?? 0
+      if (degA >= maxPerNode || degB >= maxPerNode) continue
+      degree.set(pair.a.id, degA + 1)
+      degree.set(pair.b.id, degB + 1)
+      const sharedTerms = pair.sharedTerms.slice(0, 4)
+      result.push({
+        source: pair.a.id,
+        target: pair.b.id,
+        weight: pair.score,
+        sharedTerms,
+        reason: sharedTerms.length > 0 ? `语义相近 · ${sharedTerms.slice(0, 3).join(' / ')}` : '语义相近',
+      })
+    }
+    return result
   }
 
   listPredecessors(entryId: string): LarkMemoryEntry[] {
@@ -146,21 +233,47 @@ export class MemoryService {
     return entry
   }
 
-  upsert(input: MemoryUpsertInput, nowMs = Date.now()): MemoryUpsertOutcome {
-    const outcome = this.store.upsertMemoryEntry(input, nowMs)
-    this.recordMutation(outcome.entry.botId, outcome.action)
+  upsert(
+    input: MemoryUpsertInput & { readonly callerBotId?: string },
+    nowMs = Date.now(),
+  ): MemoryUpsertOutcome {
+    const callerBotId = input.callerBotId?.trim() || input.botId.trim()
+    const trustedPeerScopes =
+      input.trustedPeerScopes ??
+      (callerBotId ? resolveTrustedMemoryScopes(this.store, callerBotId) : undefined)
+    const before = input.id ? this.store.getMemoryEntry(input.id) : undefined
+    const outcome = this.store.upsertMemoryEntry(
+      {
+        ...input,
+        ...(trustedPeerScopes && trustedPeerScopes.length > 0 ? { trustedPeerScopes } : {}),
+      },
+      nowMs,
+    )
+    const trackerBotId = callerBotId || outcome.entry.botId
+    this.recordMutation(trackerBotId, outcome.action)
     if (outcome.supersededEntry) {
-      this.recordMutation(outcome.entry.botId, 'superseded')
+      this.recordMutation(trackerBotId, 'superseded')
     }
-    this.syncMirrorBestEffort(outcome.entry.botId, nowMs)
+    this.syncAffectedMirrorsBestEffort(
+      [before, outcome.entry, outcome.supersededEntry],
+      [callerBotId],
+      nowMs,
+    )
     return outcome
   }
 
-  update(id: string, patch: MemoryUpdateInput, nowMs = Date.now()): LarkMemoryEntry | undefined {
+  update(
+    id: string,
+    patch: MemoryUpdateInput,
+    nowMs = Date.now(),
+    options: { readonly callerBotId?: string } = {},
+  ): LarkMemoryEntry | undefined {
+    const before = this.store.getMemoryEntry(id)
     const updated = this.store.updateMemoryEntry(id, patch, nowMs)
     if (!updated) return undefined
-    this.recordMutation(updated.botId, 'updated')
-    this.syncMirrorBestEffort(updated.botId, nowMs)
+    const trackerBotId = options.callerBotId?.trim() || updated.botId
+    this.recordMutation(trackerBotId, 'updated')
+    this.syncAffectedMirrorsBestEffort([before, updated], [options.callerBotId], nowMs)
     return updated
   }
 
@@ -169,32 +282,63 @@ export class MemoryService {
     input: {
       readonly reason: string
       readonly replacement?: Omit<MemoryUpsertInput, 'botId' | 'supersedesId' | 'supersedeReason'>
+      readonly callerBotId?: string
     },
     nowMs = Date.now(),
   ): MemorySupersedeOutcome | undefined {
-    const outcome = this.store.supersedeMemoryEntry(oldId, input, nowMs)
+    const before = this.store.getMemoryEntry(oldId)
+    const callerBotId = input.callerBotId?.trim() || undefined
+    const trustedPeerScopes = callerBotId
+      ? resolveTrustedMemoryScopes(this.store, callerBotId)
+      : undefined
+    const outcome = this.store.supersedeMemoryEntry(
+      oldId,
+      {
+        ...input,
+        ...(callerBotId ? { callerBotId } : {}),
+        ...(trustedPeerScopes && trustedPeerScopes.length > 0 ? { trustedPeerScopes } : {}),
+      },
+      nowMs,
+    )
     if (!outcome) return undefined
-    this.recordMutation(outcome.oldEntry.botId, 'superseded')
+    const trackerBotId = callerBotId || outcome.oldEntry.botId
+    this.recordMutation(trackerBotId, 'superseded')
     if (outcome.replacementEntry) {
-      this.recordMutation(outcome.oldEntry.botId, 'created')
+      this.recordMutation(trackerBotId, 'created')
     }
-    this.syncMirrorBestEffort(outcome.oldEntry.botId, nowMs)
+    this.syncAffectedMirrorsBestEffort(
+      [before, outcome.oldEntry, outcome.replacementEntry],
+      [callerBotId],
+      nowMs,
+    )
     return outcome
   }
 
-  archive(id: string, reason?: string, nowMs = Date.now()): LarkMemoryEntry | undefined {
+  archive(
+    id: string,
+    reason?: string,
+    nowMs = Date.now(),
+    options: { readonly callerBotId?: string } = {},
+  ): LarkMemoryEntry | undefined {
+    const before = this.store.getMemoryEntry(id)
     const archived = this.store.archiveMemoryEntry(id, reason, nowMs)
     if (!archived) return undefined
-    this.recordMutation(archived.botId, 'archived')
-    this.syncMirrorBestEffort(archived.botId, nowMs)
+    const trackerBotId = options.callerBotId?.trim() || archived.botId
+    this.recordMutation(trackerBotId, 'archived')
+    this.syncAffectedMirrorsBestEffort([before, archived], [options.callerBotId], nowMs)
     return archived
   }
 
-  deleteHard(id: string, nowMs = Date.now()): LarkMemoryEntry | undefined {
+  deleteHard(
+    id: string,
+    nowMs = Date.now(),
+    options: { readonly callerBotId?: string } = {},
+  ): LarkMemoryEntry | undefined {
     const deleted = this.store.deleteMemoryEntryHard(id)
     if (!deleted) return undefined
-    this.recordMutation(deleted.botId, 'archived')
-    this.syncMirrorBestEffort(deleted.botId, nowMs)
+    const trackerBotId = options.callerBotId?.trim() || deleted.botId
+    this.recordMutation(trackerBotId, 'archived')
+    this.syncAffectedMirrorsBestEffort([deleted], [options.callerBotId], nowMs)
     return deleted
   }
 
@@ -204,17 +348,28 @@ export class MemoryService {
    */
   verify(
     ids: readonly string[],
-    options: { readonly botId?: string } = {},
+    options: { readonly botId?: string; readonly callerBotId?: string } = {},
     nowMs = Date.now(),
   ): {
     readonly verifiedIds: readonly string[]
     readonly missingIds: readonly string[]
     readonly verifiedAtMs: number
   } {
-    const result = this.store.verifyMemoryEntries(ids, options, nowMs)
+    const scopeBotId = options.callerBotId?.trim() || options.botId?.trim() || undefined
+    const trustedPeerScopes = scopeBotId
+      ? resolveTrustedMemoryScopes(this.store, scopeBotId)
+      : undefined
+    const result = this.store.verifyMemoryEntries(
+      ids,
+      {
+        ...(options.botId ? { botId: options.botId } : {}),
+        ...(trustedPeerScopes && trustedPeerScopes.length > 0 ? { trustedPeerScopes } : {}),
+      },
+      nowMs,
+    )
     if (result.verifiedIds.length > 0) {
-      if (options.botId?.trim()) {
-        this.recordMutationCount(options.botId.trim(), 'verified', result.verifiedIds.length)
+      if (scopeBotId) {
+        this.recordMutationCount(scopeBotId, 'verified', result.verifiedIds.length)
       } else {
         for (const bid of result.touchedBotIds) {
           const countForBot =
@@ -226,9 +381,14 @@ export class MemoryService {
           this.recordMutationCount(bid, 'verified', countForBot)
         }
       }
-      for (const bid of result.touchedBotIds) {
-        this.syncMirrorBestEffort(bid, nowMs)
-      }
+      const verifiedEntries = result.verifiedIds
+        .map((id) => this.store.getMemoryEntry(id))
+        .filter((e): e is LarkMemoryEntry => Boolean(e))
+      this.syncAffectedMirrorsBestEffort(
+        verifiedEntries,
+        [scopeBotId, ...result.touchedBotIds],
+        nowMs,
+      )
     }
     return {
       verifiedIds: result.verifiedIds,
@@ -239,6 +399,7 @@ export class MemoryService {
 
   /**
    * Builds Layer 1 progressive disclosure `<memory>` reminder for a new session:
+   * - Includes own + mutually trusted peer `(botId, scope, scopeId)` memories with title folding.
    * - Surfaces a compact Title-Only index plus the atomic `MEMORY.md` file path.
    * - Expands top query-matched entries inline when `options.queryText` hits active memories.
    * - Records genuine recalls only for query-expanded entries (avoiding passive index inflation).
@@ -253,8 +414,12 @@ export class MemoryService {
     } = {},
   ): string | undefined {
     const nowMs = options.nowMs ?? Date.now()
-    const scopedActive = this.store.listActiveMemoryForContext(context)
-    const ranked = rankMemoryEntriesForContext(scopedActive, context, nowMs)
+    const trustedPeerScopes =
+      context.trustedPeerScopes ?? resolveTrustedMemoryScopes(this.store, context.botId)
+    const enrichedContext: MemoryRecallContext =
+      trustedPeerScopes.length > 0 ? { ...context, trustedPeerScopes } : context
+    const scopedActive = this.store.listActiveMemoryForContext(enrichedContext)
+    const ranked = rankMemoryEntriesForContext(scopedActive, enrichedContext, nowMs)
     if (ranked.length === 0 && !options.includeWhenEmpty) {
       return undefined
     }
@@ -277,6 +442,17 @@ export class MemoryService {
     return composed.reminder
   }
 
+  private attachTrustedPeerScopes(
+    options: MemoryQueryOptions & { readonly includeTrustedPeers?: boolean },
+  ): MemoryQueryOptions {
+    const cleanBotId = options.botId?.trim()
+    if (!cleanBotId || options.includeTrustedPeers === false || options.trustedPeerScopes) {
+      return options
+    }
+    const trustedPeerScopes = resolveTrustedMemoryScopes(this.store, cleanBotId)
+    return trustedPeerScopes.length > 0 ? { ...options, trustedPeerScopes } : options
+  }
+
   private recordMutation(botId: string, kind: keyof MutableStats): void {
     this.recordMutationCount(botId, kind, 1)
   }
@@ -287,6 +463,30 @@ export class MemoryService {
     if (!trackers) return
     for (const t of trackers) {
       t[kind] += delta
+    }
+  }
+
+  private syncAffectedMirrorsBestEffort(
+    entries: readonly (LarkMemoryEntry | undefined)[],
+    extraBotIds: readonly (string | undefined)[],
+    nowMs: number,
+  ): void {
+    const botIds = new Set<string>()
+    for (const extra of extraBotIds) {
+      const clean = extra?.trim()
+      if (clean) botIds.add(clean)
+    }
+    for (const entry of entries) {
+      if (!entry) continue
+      botIds.add(entry.botId)
+      if (entry.scope !== 'bot') {
+        for (const peerId of listTrustedPeerBotIdsForEntry(this.store, entry)) {
+          botIds.add(peerId)
+        }
+      }
+    }
+    for (const bid of botIds) {
+      this.syncMirrorBestEffort(bid, nowMs)
     }
   }
 
