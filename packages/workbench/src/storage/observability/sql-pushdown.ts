@@ -5,6 +5,11 @@ import { P2P_CHAT_FILTER_VALUE, type WindowTotals } from './window-totals.js'
 
 export interface HeatmapSenderQuarterHourBucket extends HeatmapQuarterHourBucket, SenderRowSeed {}
 
+export type SqlSenderFilter =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'raw_ids'; readonly rawSenderIds: readonly string[] }
+  | { readonly kind: 'tuples'; readonly tuples: readonly SenderRowSeed[] }
+
 /**
  * O(log N) upper-bound estimate of row count via SQLite B-tree `MIN(rowid)` / `MAX(rowid)` endpoints.
  * Must issue two single-aggregate queries so SQLite's `minMaxQuery` planner (`OP_Last` / `OP_Rewind`)
@@ -25,13 +30,22 @@ export function estimateTableRowSpan(
   return Math.max(0, Number(maxRow.v) - Number(minRow.v) + 1)
 }
 
-function buildScopeClauses(
+export function buildUsageScopeClauses(
   fromMs: number,
   toMs: number,
   botId: string,
   chatId: string,
-): { readonly whereSql: string; readonly params: Array<string | number> } {
-  const clauses: string[] = ['timestamp_ms >= ?', 'timestamp_ms < ?']
+  senderFilter?: SqlSenderFilter,
+  options?: { readonly preferTableScan?: boolean },
+): { readonly whereSql: string; readonly params: Array<string | number>; readonly impossible: boolean } {
+  if (senderFilter?.kind === 'none') {
+    return { whereSql: '1 = 0', params: [], impossible: true }
+  }
+  const useTableScan = Boolean(
+    options?.preferTableScan && !botId && !chatId && !senderFilter,
+  )
+  const tsCol = useTableScan ? '+timestamp_ms' : 'timestamp_ms'
+  const clauses: string[] = [`${tsCol} >= ?`, `${tsCol} < ?`]
   const params: Array<string | number> = [fromMs, toMs]
   if (botId) {
     clauses.push('bot_id = ?')
@@ -43,7 +57,31 @@ function buildScopeClauses(
     clauses.push('chat_id = ?')
     params.push(chatId)
   }
-  return { whereSql: clauses.join(' AND '), params }
+  if (senderFilter?.kind === 'raw_ids') {
+    if (senderFilter.rawSenderIds.length === 0) {
+      return { whereSql: '1 = 0', params: [], impossible: true }
+    }
+    // Explicit `sender_id != ''` proves eligibility for partial index `idx_tel_events_sender_ts`.
+    clauses.push("sender_id != ''")
+    if (senderFilter.rawSenderIds.length === 1) {
+      clauses.push('sender_id = ?')
+      params.push(senderFilter.rawSenderIds[0]!)
+    } else {
+      clauses.push(`sender_id IN (${senderFilter.rawSenderIds.map(() => '?').join(', ')})`)
+      params.push(...senderFilter.rawSenderIds)
+    }
+  } else if (senderFilter?.kind === 'tuples') {
+    if (senderFilter.tuples.length === 0) {
+      return { whereSql: '1 = 0', params: [], impossible: true }
+    }
+    const tupleClauses: string[] = []
+    for (const t of senderFilter.tuples) {
+      tupleClauses.push('(bot_id = ? AND sender_id = ? AND sender_name = ? AND sender_type = ?)')
+      params.push(t.bot_id, t.sender_id, t.sender_name, t.sender_type)
+    }
+    clauses.push(`(${tupleClauses.join(' OR ')})`)
+  }
+  return { whereSql: clauses.join(' AND '), params, impossible: false }
 }
 
 export function fetchDistinctSenderSeedsInRange(
@@ -54,12 +92,12 @@ export function fetchDistinctSenderSeedsInRange(
   chatId: string,
 ): SenderRowSeed[] {
   if (fromMs >= toMs) return []
-  const { whereSql, params } = buildScopeClauses(fromMs, toMs, botId, chatId)
+  const { whereSql, params } = buildUsageScopeClauses(fromMs, toMs, botId, chatId)
   return db
     .prepare(
       `SELECT bot_id, sender_id, sender_name, sender_type
        FROM telemetry_usage_events
-       WHERE ${whereSql} AND sender_id != ''
+       WHERE ${whereSql} AND (sender_id != '' OR sender_name != '')
        GROUP BY bot_id, sender_id, sender_name, sender_type`,
     )
     .all(...params) as unknown as SenderRowSeed[]
@@ -76,9 +114,17 @@ export function fetchHeatmapQuarterHourBuckets(
   toMs: number,
   botId: string,
   chatId: string,
+  senderFilter?: SqlSenderFilter,
 ): HeatmapQuarterHourBucket[] {
   if (fromMs >= toMs) return []
-  const { whereSql, params } = buildScopeClauses(fromMs, toMs, botId, chatId)
+  const { whereSql, params, impossible } = buildUsageScopeClauses(
+    fromMs,
+    toMs,
+    botId,
+    chatId,
+    senderFilter,
+  )
+  if (impossible) return []
   const rows = db
     .prepare(
       `SELECT
@@ -104,9 +150,17 @@ export function fetchHeatmapSenderQuarterHourBuckets(
   toMs: number,
   botId: string,
   chatId: string,
+  senderFilter?: SqlSenderFilter,
 ): HeatmapSenderQuarterHourBucket[] {
   if (fromMs >= toMs) return []
-  const { whereSql, params } = buildScopeClauses(fromMs, toMs, botId, chatId)
+  const { whereSql, params, impossible } = buildUsageScopeClauses(
+    fromMs,
+    toMs,
+    botId,
+    chatId,
+    senderFilter,
+  )
+  if (impossible) return []
   const rows = db
     .prepare(
       `SELECT
@@ -144,9 +198,9 @@ export function fetchHeatmapSenderQuarterHourBuckets(
 }
 
 /**
- * Pushes down `WindowTotals` aggregation to SQLite for `[fromMs, toMs)` when `senderId` is unfiltered,
- * avoiding deserializing tens of thousands of 28-column previous-window rows into JS heap objects
- * while preserving 100% bit-for-bit parity with `accumulateRow`.
+ * Pushes down `WindowTotals` aggregation to SQLite for `[fromMs, toMs)` (with optional sender filter),
+ * avoiding deserializing tens of thousands of 29-column rows into JS heap objects while preserving
+ * 100% bit-for-bit parity with `accumulateRow` (including compacted `step_count` rows).
  */
 export function accumulateUsageRangeSqlIntoTotals(
   db: BridgeDatabase,
@@ -155,10 +209,17 @@ export function accumulateUsageRangeSqlIntoTotals(
   toMs: number,
   botId: string,
   chatId: string,
-  options?: { readonly skipScalarRollups?: boolean },
+  options?: { readonly skipScalarRollups?: boolean; readonly senderFilter?: SqlSenderFilter },
 ): void {
   if (fromMs >= toMs) return
-  const { whereSql, params } = buildScopeClauses(fromMs, toMs, botId, chatId)
+  const { whereSql, params, impossible } = buildUsageScopeClauses(
+    fromMs,
+    toMs,
+    botId,
+    chatId,
+    options?.senderFilter,
+  )
+  if (impossible) return
 
   if (!options?.skipScalarRollups) {
     const totExpr =
@@ -175,7 +236,7 @@ export function accumulateUsageRangeSqlIntoTotals(
            COALESCE(SUM(${totExpr}), 0) AS total_tokens,
            COALESCE(SUM(COALESCE(tool_calls, 0)), 0) AS tool_calls,
            COALESCE(SUM(COALESCE(tool_errors, 0)), 0) AS tool_errors,
-           COALESCE(SUM(CASE WHEN record_kind = 'llm_step' THEN 1 ELSE 0 END), 0) AS llm_steps,
+           COALESCE(SUM(CASE WHEN record_kind = 'llm_step' THEN COALESCE(step_count, 1) ELSE 0 END), 0) AS llm_steps,
            COALESCE(SUM(CASE WHEN record_kind = 'inbound' AND outcome != 'ignored' THEN 1 ELSE 0 END), 0) AS inbound,
            COALESCE(SUM(CASE WHEN (record_kind = 'inbound' AND outcome = 'ignored') OR (record_kind NOT IN ('llm_step', 'inbound', 'triage') AND outcome = 'ignored') THEN 1 ELSE 0 END), 0) AS ignored,
            COALESCE(SUM(CASE WHEN record_kind = 'triage' THEN 1 ELSE 0 END), 0) AS triage_total,
@@ -224,15 +285,15 @@ export function accumulateUsageRangeSqlIntoTotals(
     }
   }
 
-  // Leverage `idx_telemetry_usage_events_kind_ts (record_kind, timestamp_ms DESC)` for latencies!
+  // Leverage `idx_tel_events_kind_ts (record_kind, timestamp_ms DESC)` for latencies!
   const latRows = db
     .prepare(
       `SELECT record_kind, outcome, latency_ms, queue_wait_ms, exec_ms
        FROM telemetry_usage_events
        WHERE record_kind IN ('turn', 'proactive', 'triage')
+         AND (record_kind = 'triage' OR outcome IN ('replied', 'quick_reply', 'completed'))
          AND ${whereSql}
-         AND (latency_ms IS NOT NULL OR queue_wait_ms IS NOT NULL OR exec_ms IS NOT NULL)
-       ORDER BY timestamp_ms ASC`,
+         AND (latency_ms IS NOT NULL OR queue_wait_ms IS NOT NULL OR exec_ms IS NOT NULL)`,
     )
     .all(...params) as Array<{
     record_kind: string

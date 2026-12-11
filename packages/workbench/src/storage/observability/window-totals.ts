@@ -206,6 +206,7 @@ export interface RawUsageEventRow {
   total_tokens: number
   tool_calls: number
   tool_errors: number
+  step_count?: number
 }
 
 export interface WindowTotals {
@@ -303,7 +304,7 @@ export function accumulateRow(target: WindowTotals, row: RawUsageEventRow): void
   const outcome = row.outcome
 
   if (kind === 'llm_step') {
-    target.llmSteps += 1
+    target.llmSteps += row.step_count && row.step_count > 0 ? row.step_count : 1
     return
   }
 

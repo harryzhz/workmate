@@ -481,12 +481,36 @@ export class BridgeDatabase {
   compact(): { readonly beforeBytes: number; readonly afterBytes: number } {
     const beforeBytes = safeFileSize(this.dbPath) + safeFileSize(`${this.dbPath}-wal`)
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    if (!this.readOnly && this.dbPath !== ':memory:') {
+      this.db.exec('PRAGMA auto_vacuum = INCREMENTAL')
+    }
     this.db.exec('VACUUM')
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     this.integrityCache = null
     this.tightenPermissions()
     const afterBytes = safeFileSize(this.dbPath) + safeFileSize(`${this.dbPath}-wal`)
     return { beforeBytes, afterBytes }
+  }
+
+  /**
+   * Reclaims up to `pages` freelist pages incrementally without blocking concurrent readers/writers.
+   * No-op on read-only, in-memory, or legacy databases whose `auto_vacuum` is not `INCREMENTAL (2)`.
+   */
+  incrementalVacuum(pages = 200): void {
+    if (
+      this.readOnly ||
+      this.closed ||
+      !this.db.isOpen ||
+      this.db.isTransaction ||
+      this.dbPath === ':memory:'
+    ) {
+      return
+    }
+    const safePages = Math.max(1, Math.min(10_000, Math.floor(pages)))
+    const modeRow = this.prepare('PRAGMA auto_vacuum').get() as Record<string, unknown> | undefined
+    const autoVacuumMode = Number(Object.values(modeRow ?? {})[0] ?? 0)
+    if (autoVacuumMode !== 2) return
+    this.db.exec(`PRAGMA incremental_vacuum(${safePages})`)
   }
 
   /**
@@ -638,7 +662,15 @@ export class BridgeDatabase {
     this.db.exec('PRAGMA busy_timeout = 5000')
     this.db.exec('PRAGMA foreign_keys = ON')
     this.db.exec('PRAGMA temp_store = MEMORY')
+    this.db.exec('PRAGMA cache_size = -16000')
     if (!this.readOnly && this.dbPath !== ':memory:') {
+      const pageCountRow = this.db.prepare('PRAGMA page_count').get() as
+        | Record<string, unknown>
+        | undefined
+      const pageCount = Number(Object.values(pageCountRow ?? {})[0] ?? 0)
+      if (pageCount === 0) {
+        this.db.exec('PRAGMA auto_vacuum = INCREMENTAL')
+      }
       this.db.exec('PRAGMA journal_mode = WAL')
       this.db.exec('PRAGMA synchronous = NORMAL')
       this.db.exec('PRAGMA wal_autocheckpoint = 1000')

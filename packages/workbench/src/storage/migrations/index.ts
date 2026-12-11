@@ -26,6 +26,7 @@ import { TELEMETRY_HOURLY_ROLLUPS_MIGRATION } from './021-telemetry-hourly-rollu
 import { PENDING_TURN_ORIGIN_HUMAN_MIGRATION } from './022-pending-turn-origin-human.js'
 import { PENDING_TURN_COLLAB_STATE_MIGRATION } from './023-pending-turn-collab-state.js'
 import { DREAM_SESSION_WATERMARKS_MIGRATION } from './024-dream-session-watermarks.js'
+import { TELEMETRY_INDEX_SLIMMING_MIGRATION } from './025-telemetry-index-slimming.js'
 import { COLLAB_TEAMS_MIGRATION } from './026-collab-teams.js'
 
 export type { SqlMigration }
@@ -54,6 +55,7 @@ export {
   PENDING_TURN_ORIGIN_HUMAN_MIGRATION,
   PENDING_TURN_COLLAB_STATE_MIGRATION,
   DREAM_SESSION_WATERMARKS_MIGRATION,
+  TELEMETRY_INDEX_SLIMMING_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
 }
 
@@ -82,6 +84,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   PENDING_TURN_ORIGIN_HUMAN_MIGRATION,
   PENDING_TURN_COLLAB_STATE_MIGRATION,
   DREAM_SESSION_WATERMARKS_MIGRATION,
+  TELEMETRY_INDEX_SLIMMING_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
 ]
 

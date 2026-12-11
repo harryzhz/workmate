@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { ConfigRepo } from './config-repo.js'
 import {
   BridgeDatabase,
   CONFIG_SNAPSHOT_FILENAME,
@@ -16,6 +17,7 @@ import {
   verifyDbAgainstJson,
   type MigrationVerificationReport,
 } from './legacy-migrator.js'
+import { ObservabilityRepo } from './observability-repo.js'
 import { RuntimeRepo } from './runtime-repo.js'
 
 const LOCK_FILENAME = 'bridge.lock'
@@ -299,14 +301,19 @@ export function runDbCliCommand(
     }
     const db = new BridgeDatabase(writeDbPath)
     try {
+      const nowMs = Date.now()
       const runtime = new RuntimeRepo(db)
-      const prunedSeenMessages = runtime.pruneSeenMessages(Date.now())
+      const prunedSeenMessages = runtime.pruneSeenMessages(nowMs)
+      const config = new ConfigRepo(db, dataDir)
+      const observability = new ObservabilityRepo(db, config)
+      const observabilityPrune = observability.prune(nowMs)
       const compacted = db.compact()
       const integrity = db.integrityCheck()
       return {
         ok: integrity.ok,
         dbPath: writeDbPath,
         prunedSeenMessages,
+        observabilityPrune,
         beforeBytes: compacted.beforeBytes,
         afterBytes: compacted.afterBytes,
         integrity,
