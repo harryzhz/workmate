@@ -13,6 +13,7 @@ import {
   serializePendingHandoffForPersistence,
 } from '../peer/helpers.js'
 import type {
+  DreamSessionWatermark,
   LarkDreamRunState,
   LarkDreamSession,
   LarkManagedSession,
@@ -708,11 +709,11 @@ export class RuntimeRepo {
       botId
         ? this.db
             .prepare(
-              'SELECT payload_json FROM dream_sessions WHERE bot_id = ? ORDER BY last_activity_ms DESC',
+              'SELECT payload_json FROM dream_sessions WHERE bot_id = ? ORDER BY last_activity_ms DESC, rowid DESC',
             )
             .all(botId)
         : this.db
-            .prepare('SELECT payload_json FROM dream_sessions ORDER BY last_activity_ms DESC')
+            .prepare('SELECT payload_json FROM dream_sessions ORDER BY last_activity_ms DESC, rowid DESC')
             .all()
     ) as Array<{ payload_json: string }>
     const out: LarkDreamSession[] = []
@@ -765,6 +766,74 @@ export class RuntimeRepo {
   deleteDreamSession(sessionId: string): boolean {
     const res = this.db.prepare('DELETE FROM dream_sessions WHERE session_id = ?').run(sessionId)
     return Number(res.changes) > 0
+  }
+
+  // ── Dreaming Session Watermarks ─────────────────────────────────────────
+
+  listDreamSessionWatermarks(botId: string): DreamSessionWatermark[] {
+    const rows = this.db
+      .prepare(
+        `SELECT bot_id, session_id, last_activity_ms, last_event_seq, updated_at_ms
+         FROM dream_session_watermarks
+         WHERE bot_id = ?
+         ORDER BY updated_at_ms DESC`,
+      )
+      .all(botId) as Array<{
+      bot_id: string
+      session_id: string
+      last_activity_ms: number
+      last_event_seq: number
+      updated_at_ms: number
+    }>
+    return rows.map((row) => ({
+      botId: row.bot_id,
+      sessionId: row.session_id,
+      lastActivityMs: Number(row.last_activity_ms),
+      lastEventSeq: Number(row.last_event_seq),
+      updatedAtMs: Number(row.updated_at_ms),
+    }))
+  }
+
+  upsertDreamSessionWatermarks(entries: readonly DreamSessionWatermark[]): void {
+    if (entries.length === 0) return
+    this.db.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO dream_session_watermarks (
+           bot_id, session_id, last_activity_ms, last_event_seq, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(bot_id, session_id) DO UPDATE SET
+           last_activity_ms = MAX(dream_session_watermarks.last_activity_ms, excluded.last_activity_ms),
+           last_event_seq = CASE
+             WHEN excluded.last_event_seq >= 0
+             THEN MAX(dream_session_watermarks.last_event_seq, excluded.last_event_seq)
+             ELSE dream_session_watermarks.last_event_seq
+           END,
+           updated_at_ms = MAX(dream_session_watermarks.updated_at_ms, excluded.updated_at_ms)`,
+      )
+      const now = Date.now()
+      for (const entry of entries) {
+        const botId = entry.botId.trim()
+        const sessionId = entry.sessionId.trim()
+        if (!botId || !sessionId) continue
+        const lastActivityMs = Number.isFinite(entry.lastActivityMs)
+          ? Math.max(0, Math.trunc(entry.lastActivityMs))
+          : 0
+        const lastEventSeq = Number.isFinite(entry.lastEventSeq)
+          ? Math.max(-1, Math.trunc(entry.lastEventSeq))
+          : -1
+        const updatedAtMs = Number.isFinite(entry.updatedAtMs)
+          ? Math.max(0, Math.trunc(entry.updatedAtMs))
+          : now
+        stmt.run(botId, sessionId, lastActivityMs, lastEventSeq, updatedAtMs)
+      }
+    })
+  }
+
+  deleteDreamSessionWatermarksForBot(botId: string): number {
+    const res = this.db
+      .prepare('DELETE FROM dream_session_watermarks WHERE bot_id = ?')
+      .run(botId)
+    return Number(res.changes)
   }
 
   // ── Smart Triage Sessions ───────────────────────────────────────────────

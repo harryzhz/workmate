@@ -395,8 +395,17 @@ export const bridgeApi = {
     post<{ avatarUrl: string; bot: BotConfig }>(`/bots/${seg(id)}/avatar`, input),
   deleteBot: (id: string) => del(`/bots/${seg(id)}`),
   syncBotChats: async (id: string) => (await post<{ count: number }>(`/bots/${seg(id)}/sync-chats`)).count,
-  runBotDream: async (id: string, force = true) =>
-    (await post<{ dreamState: DreamRunState }>(`/bots/${seg(id)}/dream`, { force })).dreamState,
+  runBotDream: async (id: string, force = true, options?: { wait?: boolean }) =>
+    (
+      await post<{ accepted?: boolean; dreamState: DreamRunState }>(`/bots/${seg(id)}/dream`, {
+        force,
+        ...(options?.wait ? { wait: true } : {}),
+      })
+    ).dreamState,
+  cancelBotDream: (id: string) =>
+    post<{ ok: boolean; cancelled: boolean; dreamState?: DreamRunState }>(
+      `/bots/${seg(id)}/dream/cancel`,
+    ),
   memories: async (
     params: {
       botId?: string

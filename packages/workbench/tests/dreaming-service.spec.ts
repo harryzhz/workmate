@@ -233,9 +233,10 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     const webRes = await invokeHandler(handler, {
       method: 'POST',
       url: '/api/workmate/bots/dsh-agent/dream',
-      body: { force: true },
+      body: { force: true, wait: true },
     })
     expect(webRes.status).toBe(200)
+    expect(webRes.json.accepted).toBe(false)
     expect((webRes.json.dreamState as { status: string; lastSummary: string }).status).toBe('succeeded')
     expect((webRes.json.dreamState as { lastSummary: string }).lastSummary).toContain('已核查当前代码库')
     expect(archivedSessions.length).toBeGreaterThanOrEqual(2)

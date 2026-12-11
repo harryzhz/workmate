@@ -405,9 +405,11 @@ export function BotConfigDialog({
       />
     )
   }
+  const liveDreamState = bots.find((b) => b.id === target.id)?.dreamState
   return (
     <EditBotDialog
       target={target}
+      liveDreamState={liveDreamState}
       groups={groups}
       runtimes={runtimes}
       runtimeConcurrency={runtimeConcurrency}
@@ -1023,6 +1025,7 @@ function CreateBotDialog({
 
 function EditBotDialog({
   target,
+  liveDreamState,
   groups,
   runtimes,
   runtimeConcurrency,
@@ -1037,6 +1040,7 @@ function EditBotDialog({
   onOpenSession,
 }: {
   target: BotRecord
+  liveDreamState?: DreamRunState | undefined
   groups: readonly GroupView[]
   runtimes: readonly RuntimeOption[]
   runtimeConcurrency?: RuntimeConcurrencyConfig
@@ -1100,10 +1104,12 @@ function EditBotDialog({
   }, [target])
 
   useEffect(() => {
-    if (target.dreamState) {
+    if (liveDreamState) {
+      setLocalDreamState(liveDreamState)
+    } else if (target.dreamState) {
       setLocalDreamState(target.dreamState)
     }
-  }, [target])
+  }, [liveDreamState, target])
 
   const patch = (p: Partial<BotConfig>) => setDraft((prev) => ({ ...prev, ...p }))
   const runtime = runtimes.find((r) => r.id === draft.agentPreset)

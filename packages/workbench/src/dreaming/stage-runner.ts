@@ -18,6 +18,7 @@ import {
   type LarkDreamSkippedStage,
   type LarkDreamStageSession,
 } from '@workmate/channel-lark'
+import { linkAbortSignals } from '../inbound/turn-state-registry.js'
 import type { BackgroundTaskScope } from '../lifecycle/background-task-scope.js'
 import type { MemoryMutationTracker, MemoryService } from '../memory-service.js'
 import type { DreamingReminderBudgetTracker, ProactiveReminderService } from '../reminder-service.js'
@@ -28,7 +29,12 @@ import {
   type RuntimeConcurrencyLimiter,
 } from '../runtime-concurrency.js'
 import type { LarkBridgeStore } from '../store.js'
-import { LARK_ORIGIN_RECORD_TYPE, type LarkDreamRunState } from '../types.js'
+import { TurnAbortedError } from '../turn-runner.js'
+import {
+  LARK_ORIGIN_RECORD_TYPE,
+  type DreamSessionWatermark,
+  type LarkDreamRunState,
+} from '../types.js'
 import type { WorkspaceGrouping } from '../workspace-grouping.js'
 import {
   appendDreamJournalEntry,
@@ -69,13 +75,18 @@ export interface DreamStageRunnerHost {
   readonly workspaces: WorkspaceGrouping
   readonly runtimeLimiter?: RuntimeConcurrencyLimiter
   readonly shutdownSignal?: AbortSignal
-  runTurn(agent: Agent, content: ContentBlock[]): Promise<string>
+  runTurn(
+    agent: Agent,
+    content: ContentBlock[],
+    options?: { readonly cancelSignal?: AbortSignal },
+  ): Promise<string>
 }
 
 export interface DreamRunExecutionInput {
   readonly host: DreamStageRunnerHost
   readonly scope: BackgroundTaskScope
   readonly activeDreamingSessions: Map<string, string>
+  readonly cancelSignal?: AbortSignal
   readonly bot: LarkBotConfig
   readonly prev: LarkDreamRunState
   readonly now: Date
@@ -96,6 +107,7 @@ interface DreamStageRunContext {
   readonly host: DreamStageRunnerHost
   readonly scope: BackgroundTaskScope
   readonly activeDreamingSessions: Map<string, string>
+  readonly cancelSignal?: AbortSignal
   readonly bot: LarkBotConfig
   readonly prev: LarkDreamRunState
   readonly now: Date
@@ -125,8 +137,11 @@ interface DreamStageRunContext {
   readonly stage1NotesSections: string[]
   readonly stageSessions: LarkDreamStageSession[]
   readonly skippedStages: LarkDreamSkippedStage[]
+  readonly archivedStageSessionIds: Set<string>
   primarySessionId: SessionId
+  lastAttemptedStageSessionId?: SessionId
   createdMainSession: boolean
+  flushedSkippedWatermarks: boolean
   batchesCompleted: number
   sessionsProcessedCount: number
   deepConsolidated: boolean
@@ -138,8 +153,48 @@ interface DreamStageRunContext {
   lastDigestPath: string
 }
 
-function abortIfShuttingDown(scope: BackgroundTaskScope): void {
+function isManualDreamCancel(cancelSignal: AbortSignal | undefined, err?: unknown): boolean {
+  return Boolean(cancelSignal?.aborted) || (err instanceof TurnAbortedError && err.kind === 'user')
+}
+
+function abortIfStopped(scope: BackgroundTaskScope, cancelSignal?: AbortSignal): void {
   scope.throwIfShuttingDown('Dreaming 因服务重载或停机已中断')
+  if (cancelSignal?.aborted) {
+    throw new TurnAbortedError('user', 'Dreaming 已被手动取消')
+  }
+}
+
+function registerDreamManagedSession(
+  rc: DreamStageRunContext,
+  sid: SessionId,
+  startedAtMs: number,
+): void {
+  rc.host.store.upsertManagedSession?.({
+    sessionId: sid,
+    botId: rc.bot.id,
+    chatId: 'dream:internal',
+    routeKey: `dream:${rc.bot.id}`,
+    trigger: 'dreaming',
+    createdAtMs: startedAtMs,
+    lastActivityMs: Date.now(),
+  })
+}
+
+async function archiveStageSessionOnce(rc: DreamStageRunContext, sid: SessionId): Promise<void> {
+  if (rc.archivedStageSessionIds.has(sid)) return
+  rc.archivedStageSessionIds.add(sid)
+  await rc.host.workspaces.archiveSession(sid).catch(() => {})
+  if (!rc.scope.isShuttingDown()) {
+    rc.host.store.markSessionArchived?.(sid)
+  }
+}
+
+function flushSkippedWatermarksIfNeeded(rc: DreamStageRunContext): void {
+  if (rc.flushedSkippedWatermarks) return
+  rc.flushedSkippedWatermarks = true
+  if (rc.prepared.skippedWatermarkUpdates.length > 0) {
+    rc.host.store.upsertDreamSessionWatermarks?.(rc.prepared.skippedWatermarkUpdates)
+  }
 }
 
 function buildShutdownRunState(rc: DreamStageRunContext): LarkDreamRunState {
@@ -198,22 +253,40 @@ async function runControlledDreamTurn(
 ): Promise<string> {
   const sid = String(agent.session.id)
   rc.activeDreamingSessions.set(sid, rc.bot.id)
+  const linked = linkAbortSignals([rc.host.shutdownSignal, rc.cancelSignal])
+  const onCancel = () => {
+    try {
+      const cancelable = agent as unknown as { cancel?: (reason?: unknown) => unknown }
+      void Promise.resolve(cancelable.cancel?.({ kind: 'user' })).catch(() => {})
+    } catch {
+      // Best-effort agent cancel.
+    }
+  }
+  rc.cancelSignal?.addEventListener('abort', onCancel, { once: true })
   let lease: ConcurrencyLease | undefined
   try {
+    abortIfStopped(rc.scope, rc.cancelSignal)
     if (rc.host.runtimeLimiter) {
       lease = await rc.host.runtimeLimiter.acquire({
         runtimeKey: rc.concurrencyKey,
         priority: 'background',
-        ...(rc.host.shutdownSignal ? { signal: rc.host.shutdownSignal } : {}),
-        isAborted: () => rc.scope.isShuttingDown(),
+        signal: linked.signal,
+        isAborted: () => rc.scope.isShuttingDown() || Boolean(rc.cancelSignal?.aborted),
       })
       if (!lease) {
-        abortIfShuttingDown(rc.scope)
+        abortIfStopped(rc.scope, rc.cancelSignal)
         throw new Error('Dreaming 因服务停止或排空已取消')
       }
     }
-    return await rc.host.runTurn(agent, [{ type: 'text', text: promptText }])
+    abortIfStopped(rc.scope, rc.cancelSignal)
+    return await rc.host.runTurn(
+      agent,
+      [{ type: 'text', text: promptText }],
+      rc.cancelSignal ? { cancelSignal: rc.cancelSignal } : undefined,
+    )
   } finally {
+    rc.cancelSignal?.removeEventListener('abort', onCancel)
+    linked.dispose()
     rc.activeDreamingSessions.delete(sid)
     lease?.release()
   }
@@ -224,20 +297,12 @@ async function registerPrimaryDreamSession(
   sid: SessionId,
   runningSummary: string,
 ): Promise<void> {
-  abortIfShuttingDown(rc.scope)
+  abortIfStopped(rc.scope, rc.cancelSignal)
   rc.primarySessionId = sid
   rc.createdMainSession = true
   await rc.host.workspaces.attachSession(rc.workingDir, rc.workspaceName, sid)
-  abortIfShuttingDown(rc.scope)
-  rc.host.store.upsertManagedSession?.({
-    sessionId: sid,
-    botId: rc.bot.id,
-    chatId: 'dream:internal',
-    routeKey: `dream:${rc.bot.id}`,
-    trigger: 'dreaming',
-    createdAtMs: rc.startedMs,
-    lastActivityMs: Date.now(),
-  })
+  abortIfStopped(rc.scope, rc.cancelSignal)
+  registerDreamManagedSession(rc, sid, rc.startedMs)
   rc.host.store.upsertDreamSession?.({
     sessionId: sid,
     botId: rc.bot.id,
@@ -276,7 +341,7 @@ async function executeIsolatedStageTurn(
     readonly isPrimary: boolean
   },
 ): Promise<string> {
-  abortIfShuttingDown(rc.scope)
+  abortIfStopped(rc.scope, rc.cancelSignal)
   const sid = params.isPrimary
     ? rc.mainSessionId
     : brandString<SessionId>(`session-${randomUUID()}`)
@@ -284,9 +349,13 @@ async function executeIsolatedStageTurn(
   const stageStartMs = Date.now()
   const handle = await createDreamAgentHandle(rc, sid, params.sessionTitle)
   rc.scope.trackHandle(handle)
+  rc.lastAttemptedStageSessionId = sid
   let reply = ''
   try {
-    abortIfShuttingDown(rc.scope)
+    abortIfStopped(rc.scope, rc.cancelSignal)
+    // Register every stage session (Stage 1/2/3) in `managed_sessions` so observability
+    // attributes all Dreaming token usage to `trigger: 'dreaming'`.
+    registerDreamManagedSession(rc, sid, stageStartMs)
     if (params.isPrimary) {
       await registerPrimaryDreamSession(rc, sid, params.runningSummary)
     } else {
@@ -304,13 +373,11 @@ async function executeIsolatedStageTurn(
   } finally {
     rc.scope.untrackHandle(handle)
     await handle.dispose().catch(() => {})
+    if (!rc.scope.isShuttingDown()) {
+      await archiveStageSessionOnce(rc, sid)
+    }
   }
-  abortIfShuttingDown(rc.scope)
-  await rc.host.workspaces.archiveSession(sid).catch(() => {})
-  abortIfShuttingDown(rc.scope)
-  if (params.isPrimary) {
-    rc.host.store.markSessionArchived?.(sid)
-  }
+  abortIfStopped(rc.scope, rc.cancelSignal)
   rc.stageSessions.push({
     stage: params.stage,
     label: params.label,
@@ -324,11 +391,20 @@ function markStage1BatchConsumed(
   rc: DreamStageRunContext,
   batchItems: readonly PreparedDigestItem[],
 ): void {
-  abortIfShuttingDown(rc.scope)
+  abortIfStopped(rc.scope, rc.cancelSignal)
+  const batchWatermarks: DreamSessionWatermark[] = []
   for (const item of batchItems) {
     for (const sid of item.foldedSessionIds) {
       rc.processedIdsSoFar.add(sid)
     }
+    batchWatermarks.push(...item.watermarkUpdates)
+  }
+  if (!rc.flushedSkippedWatermarks) {
+    rc.flushedSkippedWatermarks = true
+    batchWatermarks.push(...rc.prepared.skippedWatermarkUpdates)
+  }
+  if (batchWatermarks.length > 0) {
+    rc.host.store.upsertDreamSessionWatermarks?.(batchWatermarks)
   }
   rc.host.store.upsertDreamState({
     ...rc.prev,
@@ -478,7 +554,7 @@ async function runStage2DeepConsolidation(
         ? Math.max(defaultLookbackMs, Math.min(rc.prev.lastDreamAtMs, refreshedNowMs - 24 * 60 * 60_000))
         : defaultLookbackMs
     const repoDiffs = await collectReposRemoteDiffs(auditRepos, sinceMs)
-    abortIfShuttingDown(rc.scope)
+    abortIfStopped(rc.scope, rc.cancelSignal)
     auditPath = writeDreamMemoryAudit(rc.host.dataDir, rc.bot, allActive, refreshedNowMs, {
       repoDiffs,
       memorySoftLimit: rc.memorySoftLimit,
@@ -557,7 +633,7 @@ async function runStage3ProactiveAudit(
     activeDirs: rc.activeDirs,
     preparedItems: rc.prepared.selected,
   })
-  abortIfShuttingDown(rc.scope)
+  abortIfStopped(rc.scope, rc.cancelSignal)
   const nextMorningIso = computeNextWorkdayMorning(
     rc.now,
     rc.bot.experimental.proactive.quietHoursEnd,
@@ -595,6 +671,8 @@ async function finalizeDreamRunSuccess(
   rc: DreamStageRunContext,
   initialWorktreePaths: ReadonlySet<string>,
 ): Promise<LarkDreamRunState> {
+  abortIfStopped(rc.scope, rc.cancelSignal)
+  flushSkippedWatermarksIfNeeded(rc)
   if (!rc.createdMainSession && rc.stageSessions.length > 0) {
     const fallbackSid = brandString<SessionId>(
       rc.stageSessions[rc.stageSessions.length - 1]!.sessionId,
@@ -604,7 +682,7 @@ async function finalizeDreamRunSuccess(
   }
 
   const finalWorktrees = await inspectAllActiveWorktrees(rc.activeDirs)
-  abortIfShuttingDown(rc.scope)
+  abortIfStopped(rc.scope, rc.cancelSignal)
   const worktreesCreated = finalWorktrees.filter(
     (w) => !initialWorktreePaths.has(w.worktreePath),
   ).length
@@ -773,7 +851,9 @@ async function handleDreamRunFailure(
     return buildShutdownRunState(rc)
   }
 
-  const msg = err instanceof Error ? err.message : String(err)
+  const cancelled = isManualDreamCancel(rc.cancelSignal, err)
+  const rawMsg = err instanceof Error ? err.message : String(err)
+  const msg = cancelled ? '已手动取消' : rawMsg
   const finishedMs = Date.now()
   const memoryStats = rc.mutationTracker?.snapshot()
   const remindersCreated = rc.reminderTracker?.createdCount() ?? 0
@@ -792,34 +872,54 @@ async function handleDreamRunFailure(
     ...(rc.skippedStages.length > 0 ? { skippedStages: rc.skippedStages } : {}),
   }
 
-  rc.host.ctx.logger.error(`[workmate] dreaming failed for "${rc.bot.name}": ${msg}`)
+  if (cancelled) {
+    rc.host.ctx.logger.info(`[workmate] dreaming cancelled for "${rc.bot.name}"`)
+  } else {
+    rc.host.ctx.logger.error(`[workmate] dreaming failed for "${rc.bot.name}": ${msg}`)
+  }
+
+  const recordSessionId: SessionId = rc.createdMainSession
+    ? rc.primarySessionId
+    : rc.lastAttemptedStageSessionId ??
+      (rc.stageSessions.length > 0
+        ? brandString<SessionId>(rc.stageSessions[rc.stageSessions.length - 1]!.sessionId)
+        : rc.primarySessionId)
+
   if (rc.createdMainSession) {
-    await rc.host.workspaces.archiveSession(rc.primarySessionId).catch(() => {})
+    await archiveStageSessionOnce(rc, rc.primarySessionId)
     if (rc.scope.isShuttingDown()) {
       return buildShutdownRunState(rc)
     }
-    rc.host.store.markSessionArchived?.(rc.primarySessionId)
-    rc.host.store.upsertDreamSession?.({
-      sessionId: rc.primarySessionId,
-      botId: rc.bot.id,
-      botName: rc.bot.name,
-      workspaceName: rc.workspaceName,
-      workingDir: rc.workingDir,
-      agentPreset: rc.bot.agentPreset,
-      ...(rc.bot.runtimeProfileId ? { runtimeProfileId: rc.bot.runtimeProfileId } : {}),
-      ...(rc.effectiveModel ? { model: rc.effectiveModel } : {}),
-      status: 'failed',
-      outcome: 'failed',
-      ...(memoryStats ? { memoryStats } : {}),
-      proactiveStats,
-      dateKey: rc.dateKey,
-      processedCount: rc.sessionsProcessedCount,
-      summary: msg,
-      createdAtMs: rc.startedMs,
-      lastActivityMs: finishedMs,
-      durationMs: finishedMs - rc.startedMs,
-    })
+  } else if (rc.lastAttemptedStageSessionId) {
+    await archiveStageSessionOnce(rc, rc.lastAttemptedStageSessionId)
+    if (rc.scope.isShuttingDown()) {
+      return buildShutdownRunState(rc)
+    }
   }
+
+  // Always record a failed `dream_sessions` entry for non-shutdown failures (including
+  // launch-time errors, Stage 1 errors before primary session registration, and manual cancel).
+  const modelLabel = rc.resolvedModelLabel ?? rc.effectiveModel
+  rc.host.store.upsertDreamSession?.({
+    sessionId: recordSessionId,
+    botId: rc.bot.id,
+    botName: rc.bot.name,
+    workspaceName: rc.workspaceName,
+    workingDir: rc.workingDir,
+    agentPreset: rc.bot.agentPreset,
+    ...(rc.bot.runtimeProfileId ? { runtimeProfileId: rc.bot.runtimeProfileId } : {}),
+    ...(modelLabel ? { model: modelLabel } : {}),
+    status: 'failed',
+    outcome: 'failed',
+    ...(memoryStats ? { memoryStats } : {}),
+    proactiveStats,
+    dateKey: rc.dateKey,
+    processedCount: rc.sessionsProcessedCount,
+    summary: msg,
+    createdAtMs: rc.startedMs,
+    lastActivityMs: finishedMs,
+    durationMs: finishedMs - rc.startedMs,
+  })
 
   const failedProcessedIds =
     rc.batchesCompleted > 0 ? [...rc.processedIdsSoFar] : rc.prev.processedSessionIds
@@ -827,32 +927,32 @@ async function handleDreamRunFailure(
     ...rc.prev,
     status: 'failed',
     lastCheckedDateKey: rc.dateKey,
-    ...(rc.createdMainSession ? { lastSessionId: rc.primarySessionId } : {}),
-    lastSummary: `整理失败：${msg}`,
+    lastSessionId: recordSessionId,
+    lastSummary: cancelled ? '整理已取消' : `整理失败：${msg}`,
     processedSessionIds: failedProcessedIds,
     proactiveStats,
     backlogRemaining: proactiveStats.backlogRemaining,
   })
   rc.host.store.recordUsageEvent?.({
-    id: `dream:${rc.createdMainSession ? rc.primarySessionId : `${rc.bot.id}:${rc.startedMs}`}`,
+    id: `dream:${recordSessionId}`,
     timestampMs: rc.startedMs,
     recordKind: 'proactive',
     botId: rc.bot.id,
     chatId: 'dream:internal',
     chatType: 'internal',
-    ...(rc.createdMainSession ? { sessionId: rc.primarySessionId } : {}),
+    sessionId: recordSessionId,
     trigger: 'dreaming',
     agentPreset: rc.bot.agentPreset,
-    ...(rc.effectiveModel ? { model: rc.effectiveModel } : {}),
-    outcome: 'error',
-    errorCode: 'dream_error',
+    ...(modelLabel ? { model: modelLabel } : {}),
+    outcome: cancelled ? 'cancelled' : 'error',
+    errorCode: cancelled ? 'dream_cancelled' : 'dream_error',
     latencyMs: finishedMs - rc.startedMs,
   })
   rc.host.store.recordEvent({
     botId: rc.bot.id,
-    ...(rc.createdMainSession ? { sessionId: rc.primarySessionId } : {}),
-    kind: 'error',
-    summary: `Dreaming 失败：${msg}`,
+    sessionId: recordSessionId,
+    kind: cancelled ? 'lifecycle' : 'error',
+    summary: cancelled ? 'Dreaming 已手动取消' : `Dreaming 失败：${msg}`,
   })
   return failed
 }
@@ -862,6 +962,7 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
     host,
     scope,
     activeDreamingSessions,
+    cancelSignal,
     bot,
     prev,
     now,
@@ -921,8 +1022,9 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
 
   let rc: DreamStageRunContext | undefined
   try {
+    abortIfStopped(scope, cancelSignal)
     const initialWorktrees = await inspectAllActiveWorktrees(activeDirs)
-    abortIfShuttingDown(scope)
+    abortIfStopped(scope, cancelSignal)
     const initialWorktreePaths = new Set(initialWorktrees.map((w) => w.worktreePath))
 
     const launch = await host.runtimes.resolveAgentLaunch({
@@ -933,7 +1035,7 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
       ...(effectiveReasoningEffort ? { explicitReasoningEffort: effectiveReasoningEffort } : {}),
       requireNativeModel: true,
     })
-    abortIfShuttingDown(scope)
+    abortIfStopped(scope, cancelSignal)
 
     const concurrencyKey =
       typeof host.runtimes.resolveConcurrencyKey === 'function'
@@ -944,6 +1046,7 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
       host,
       scope,
       activeDreamingSessions,
+      ...(cancelSignal ? { cancelSignal } : {}),
       bot,
       prev,
       now,
@@ -973,8 +1076,10 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
       stage1NotesSections: [],
       stageSessions: [],
       skippedStages: [],
+      archivedStageSessionIds: new Set<string>(),
       primarySessionId: mainSessionId,
       createdMainSession: false,
+      flushedSkippedWatermarks: false,
       batchesCompleted: 0,
       sessionsProcessedCount: 0,
       deepConsolidated: false,
@@ -1003,6 +1108,7 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
         host,
         scope,
         activeDreamingSessions,
+        ...(cancelSignal ? { cancelSignal } : {}),
         bot,
         prev,
         now,
@@ -1031,8 +1137,10 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
         stage1NotesSections: [],
         stageSessions: [],
         skippedStages: [],
+        archivedStageSessionIds: new Set<string>(),
         primarySessionId: mainSessionId,
         createdMainSession: false,
+        flushedSkippedWatermarks: false,
         batchesCompleted: 0,
         sessionsProcessedCount: 0,
         deepConsolidated: false,

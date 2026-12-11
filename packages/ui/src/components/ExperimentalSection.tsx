@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import {
   Button,
   IconChevronRightOutlineRegular,
+  IconCloseOutlineRegular,
   IconPlayOutlineRegular,
   StateDot,
   Switch,
@@ -67,10 +68,14 @@ export function buildDreamStatusPresentation(
     return { dot: 'error', title: '运行异常', detail: runError, isError: true }
   }
   if (isRunning) {
+    const runningNote =
+      dreamState?.status === 'running'
+        ? cleanSummaryDetail(dreamState.lastSummary?.trim() ?? '')
+        : ''
     return {
       dot: 'ongoing',
       title: '正在整理记忆…',
-      detail: '正在盘点增量会话与代码库并整理记忆…',
+      detail: runningNote || '正在盘点增量会话与代码库并整理记忆…',
     }
   }
   if (!dreamState) return null
@@ -79,6 +84,13 @@ export function buildDreamStatusPresentation(
   const rawSummary = dreamState.lastSummary?.trim() ?? ''
 
   if (dreamState.status === 'failed') {
+    if (rawSummary === '整理已取消' || rawSummary === '已手动取消') {
+      return {
+        dot: 'idle',
+        title: timeLabel ? `最近整理已取消 · ${timeLabel}` : '最近整理已取消',
+        detail: '本次整理已手动取消，可随时重新触发。',
+      }
+    }
     const detail = cleanSummaryDetail(rawSummary.replace(/^整理失败[：:]\s*/, ''))
     return {
       dot: 'error',
@@ -162,6 +174,7 @@ export function ExperimentalSection({
   onStateUpdated?: ((next: DreamRunState) => void) | undefined
 }) {
   const [runningNow, setRunningNow] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const [runError, setRunError] = useState('')
 
   const { dreaming, proactive } = experimental
@@ -181,6 +194,22 @@ export function ExperimentalSection({
       setRunError(err instanceof Error ? err.message : String(err))
     } finally {
       setRunningNow(false)
+    }
+  }
+
+  const cancelDreamNow = async () => {
+    if (!botId || cancelling) return
+    setCancelling(true)
+    setRunError('')
+    try {
+      const res = await bridgeApi.cancelBotDream(botId)
+      if (res.dreamState) {
+        onStateUpdated?.(res.dreamState)
+      }
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCancelling(false)
     }
   }
 
@@ -268,6 +297,17 @@ export function ExperimentalSection({
               >
                 {isRunning ? '整理中…' : '立即整理'}
               </Button>
+              {isRunning && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon={<IconCloseOutlineRegular size={14} />}
+                  disabled={cancelling}
+                  onClick={() => void cancelDreamNow()}
+                >
+                  {cancelling ? '取消中…' : '取消整理'}
+                </Button>
+              )}
             </div>
           )}
         </div>

@@ -297,6 +297,7 @@ export class ConfigRepo {
       this.db.prepare('DELETE FROM group_traffic WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM dream_states WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM dream_sessions WHERE bot_id = ?').run(id)
+      this.db.prepare('DELETE FROM dream_session_watermarks WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM reminders WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM pending_turns WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM memory_entries_fts WHERE bot_id = ?').run(id)

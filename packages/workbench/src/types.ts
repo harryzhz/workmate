@@ -220,6 +220,14 @@ export interface BridgeLifecycleStatus {
   readonly startedAtMs: number
 }
 
+export interface DreamSessionWatermark {
+  readonly botId: string
+  readonly sessionId: string
+  readonly lastActivityMs: number
+  readonly lastEventSeq: number
+  readonly updatedAtMs: number
+}
+
 export interface LarkDreamRunState {
   readonly botId: string
   readonly status: 'idle' | 'running' | 'succeeded' | 'skipped' | 'failed'

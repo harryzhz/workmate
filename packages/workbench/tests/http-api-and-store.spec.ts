@@ -1055,6 +1055,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       { method: 'PUT', url: '/api/workmate/bots/bot-sec', body: { name: 'Hacked' } },
       { method: 'DELETE', url: '/api/workmate/bots/bot-sec' },
       { method: 'POST', url: '/api/workmate/bots/bot-sec/dream', body: {} },
+      { method: 'POST', url: '/api/workmate/bots/bot-sec/dream/cancel', body: {} },
       { method: 'DELETE', url: '/api/workmate/triage-sessions' },
       { method: 'DELETE', url: '/api/workmate/triage-sessions/sess-1' },
       { method: 'POST', url: '/api/workmate/viewer/rotate-secret' },

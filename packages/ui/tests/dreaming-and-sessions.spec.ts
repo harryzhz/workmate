@@ -61,6 +61,40 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
     const running = buildDreamStatusPresentation(succeeded, '', true)
     expect(running?.dot).toBe('ongoing')
     expect(running?.title).toBe('正在整理记忆…')
+    expect(running?.detail).toBe('正在盘点增量会话与代码库并整理记忆…')
+
+    const runningWithLiveProgress = buildDreamStatusPresentation(
+      {
+        botId: 'bot-1',
+        status: 'running',
+        lastSummary: '正在执行 Dreaming 阶段一 · 增量提炼（3 个会话）…',
+        processedSessionIds: [],
+      },
+      '',
+      true,
+    )
+    expect(runningWithLiveProgress).toMatchObject({
+      dot: 'ongoing',
+      title: '正在整理记忆…',
+      detail: '正在执行 Dreaming 阶段一 · 增量提炼（3 个会话）…',
+    })
+
+    const cancelled = buildDreamStatusPresentation(
+      {
+        botId: 'bot-1',
+        status: 'failed',
+        lastSummary: '整理已取消',
+        processedSessionIds: [],
+      },
+      '',
+      false,
+    )
+    expect(cancelled).toMatchObject({
+      dot: 'idle',
+      title: '最近整理已取消',
+      detail: '本次整理已手动取消，可随时重新触发。',
+    })
+    expect(cancelled?.isError).toBeUndefined()
 
     const skipped = buildDreamStatusPresentation(
       {

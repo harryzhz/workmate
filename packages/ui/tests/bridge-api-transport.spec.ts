@@ -95,6 +95,26 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
             },
           }
         }
+        if (req.path === '/bots/atlas/dream' && req.method === 'POST') {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              accepted: true,
+              dreamState: { botId: 'atlas', status: 'running', processedSessionIds: [] },
+            },
+          }
+        }
+        if (req.path === '/bots/atlas/dream/cancel' && req.method === 'POST') {
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              cancelled: true,
+              dreamState: { botId: 'atlas', status: 'failed', lastSummary: '整理已取消', processedSessionIds: [] },
+            },
+          }
+        }
         return { ok: false, error: { code: 'workmate/error', message: 'not_found' } }
       },
     }
@@ -149,6 +169,15 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
     expect(syncedEvents.result.callbackReady).toBe(true)
     expect(syncedEvents.cardCallback?.status).toBe('ready')
 
+    const startedDream = await bridgeApi.runBotDream('atlas', true)
+    expect(startedDream).toMatchObject({ botId: 'atlas', status: 'running' })
+    const cancelledDream = await bridgeApi.cancelBotDream('atlas')
+    expect(cancelledDream).toMatchObject({
+      ok: true,
+      cancelled: true,
+      dreamState: { status: 'failed', lastSummary: '整理已取消' },
+    })
+
     await expect(bridgeApi.deleteBot('missing')).rejects.toThrow('not_found')
 
     expect(fetchSpy).not.toHaveBeenCalled()
@@ -196,6 +225,23 @@ describe('bridgeApi Desktop & Web Connection RPC transport', () => {
           method: 'POST',
           path: '/bots/atlas/sync-events',
           body: { callbacksOnly: true },
+        },
+      },
+      {
+        channel: '/api',
+        endpoint: 'workmate-rpc',
+        payload: {
+          method: 'POST',
+          path: '/bots/atlas/dream',
+          body: { force: true },
+        },
+      },
+      {
+        channel: '/api',
+        endpoint: 'workmate-rpc',
+        payload: {
+          method: 'POST',
+          path: '/bots/atlas/dream/cancel',
         },
       },
       { channel: '/api', endpoint: 'workmate-rpc', payload: { method: 'DELETE', path: '/bots/missing' } },

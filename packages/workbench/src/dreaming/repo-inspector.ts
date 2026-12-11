@@ -16,6 +16,55 @@ const GIT_FETCH_TIMEOUT_MS = 8_000
 const MAX_AUDIT_REPOS = 12
 const MAX_REMOTE_COMMITS_PER_REPO = 25
 const MAX_CHANGED_FILES_PER_REPO = 120
+export const REPO_DIFF_CACHE_TTL_MS = 30 * 60_000
+export const MAX_REPO_DIFF_CACHE_ENTRIES = 64
+
+interface RepoDiffCacheEntry {
+  readonly fetchedAtMs: number
+  readonly fetchStatus: 'ok' | 'offline_fallback'
+  readonly snapshotSinceMs: number
+  readonly snapshot: RepoRemoteDiffSnapshot
+}
+
+const repoDiffCache = new Map<string, RepoDiffCacheEntry>()
+
+export function clearRepoDiffCache(): void {
+  repoDiffCache.clear()
+}
+
+export function getRepoDiffCacheSize(): number {
+  return repoDiffCache.size
+}
+
+function normalizeCacheRepoDir(repoDir: string): string {
+  return (expandWorkingDir(repoDir) || repoDir.trim()).replace(/\/+$/, '')
+}
+
+function getFreshCachedRepoEntry(
+  cacheKey: string,
+  nowMs: number,
+): RepoDiffCacheEntry | undefined {
+  const entry = repoDiffCache.get(cacheKey)
+  if (!entry) return undefined
+  if (nowMs - entry.fetchedAtMs >= REPO_DIFF_CACHE_TTL_MS) {
+    repoDiffCache.delete(cacheKey)
+    return undefined
+  }
+  // Refresh LRU recency.
+  repoDiffCache.delete(cacheKey)
+  repoDiffCache.set(cacheKey, entry)
+  return entry
+}
+
+function setCachedRepoEntry(cacheKey: string, entry: RepoDiffCacheEntry): void {
+  repoDiffCache.delete(cacheKey)
+  repoDiffCache.set(cacheKey, entry)
+  while (repoDiffCache.size > MAX_REPO_DIFF_CACHE_ENTRIES) {
+    const oldestKey = repoDiffCache.keys().next().value as string | undefined
+    if (oldestKey === undefined) break
+    repoDiffCache.delete(oldestKey)
+  }
+}
 const REPO_SCAN_SKIP_DIRS = new Set([
   '.git',
   '.worktrees',
@@ -305,17 +354,27 @@ async function collectRepoChangedFiles(
 /**
  * Performs a strictly read-only remote sync (`git fetch --quiet origin`) and extracts
  * recent remote commits, changed files, and local-HEAD lag without mutating the working tree.
+ * Results (and remote fetch status) are cached per normalized repository directory for
+ * 30 minutes (`REPO_DIFF_CACHE_TTL_MS`) in a bounded LRU map (max 64 repos).
  */
 export async function inspectRepoRemoteDiff(
   repoDir: string,
   sinceMs: number,
+  options?: { readonly nowMs?: number; readonly bypassCache?: boolean },
 ): Promise<RepoRemoteDiffSnapshot | undefined> {
-  if (!repoDir || !existsSync(repoDir)) return undefined
+  const normalizedDir = normalizeCacheRepoDir(repoDir)
+  if (!normalizedDir || !existsSync(normalizedDir)) return undefined
+
+  const nowMs = options?.nowMs ?? Date.now()
+  const cached = options?.bypassCache ? undefined : getFreshCachedRepoEntry(normalizedDir, nowMs)
+  if (cached && cached.snapshotSinceMs <= sinceMs) {
+    return cached.snapshot
+  }
 
   let localHead = ''
   try {
     const res = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
-      cwd: repoDir,
+      cwd: normalizedDir,
       timeout: GIT_INSPECT_TIMEOUT_MS,
     })
     localHead = res.stdout.trim()
@@ -324,24 +383,33 @@ export async function inspectRepoRemoteDiff(
     return undefined
   }
 
-  let fetchStatus: 'ok' | 'offline_fallback' = 'offline_fallback'
-  try {
-    await execFileAsync('git', ['fetch', '--quiet', 'origin'], {
-      cwd: repoDir,
-      timeout: GIT_FETCH_TIMEOUT_MS,
-      maxBuffer: 128 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    })
-    fetchStatus = 'ok'
-  } catch {
-    // Offline, auth-less, or local-only repo: degrade cleanly without failing Dreaming.
+  let fetchStatus: 'ok' | 'offline_fallback'
+  let fetchedAtMs: number
+  if (cached) {
+    // Reuse fresh remote fetch within TTL when widening the local commit lookback window.
+    fetchStatus = cached.fetchStatus
+    fetchedAtMs = cached.fetchedAtMs
+  } else {
+    fetchStatus = 'offline_fallback'
+    fetchedAtMs = nowMs
+    try {
+      await execFileAsync('git', ['fetch', '--quiet', 'origin'], {
+        cwd: normalizedDir,
+        timeout: GIT_FETCH_TIMEOUT_MS,
+        maxBuffer: 128 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      })
+      fetchStatus = 'ok'
+    } catch {
+      // Offline, auth-less, or local-only repo: degrade cleanly without failing Dreaming.
+    }
   }
 
-  const remoteRef = await resolveRemoteDefaultRef(repoDir)
+  const remoteRef = await resolveRemoteDefaultRef(normalizedDir)
   let remoteHead = localHead
   try {
     const res = await execFileAsync('git', ['rev-parse', '--short', remoteRef], {
-      cwd: repoDir,
+      cwd: normalizedDir,
       timeout: GIT_INSPECT_TIMEOUT_MS,
     })
     remoteHead = res.stdout.trim() || localHead
@@ -353,7 +421,7 @@ export async function inspectRepoRemoteDiff(
   if (remoteRef !== 'HEAD') {
     try {
       const res = await execFileAsync('git', ['rev-list', '--count', `HEAD..${remoteRef}`], {
-        cwd: repoDir,
+        cwd: normalizedDir,
         timeout: GIT_INSPECT_TIMEOUT_MS,
       })
       behindCount = Math.max(0, Number.parseInt(res.stdout.trim(), 10) || 0)
@@ -364,13 +432,13 @@ export async function inspectRepoRemoteDiff(
 
   const sinceIso = new Date(sinceMs).toISOString()
   const [commits, changedFiles] = await Promise.all([
-    collectRepoRecentCommits(repoDir, remoteRef, sinceIso),
-    collectRepoChangedFiles(repoDir, remoteRef, sinceIso, behindCount),
+    collectRepoRecentCommits(normalizedDir, remoteRef, sinceIso),
+    collectRepoChangedFiles(normalizedDir, remoteRef, sinceIso, behindCount),
   ])
 
-  return {
-    repoDir,
-    repoName: basename(repoDir) || repoDir,
+  const snapshot: RepoRemoteDiffSnapshot = {
+    repoDir: normalizedDir,
+    repoName: basename(normalizedDir) || normalizedDir,
     remoteRef,
     localHead,
     remoteHead,
@@ -379,6 +447,13 @@ export async function inspectRepoRemoteDiff(
     commits,
     changedFiles,
   }
+  setCachedRepoEntry(normalizedDir, {
+    fetchedAtMs,
+    fetchStatus,
+    snapshotSinceMs: sinceMs,
+    snapshot,
+  })
+  return snapshot
 }
 
 export async function collectReposRemoteDiffs(
