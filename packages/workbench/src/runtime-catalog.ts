@@ -160,6 +160,52 @@ export interface ExternalUsageLedgerSnapshot {
   readonly entries: readonly ExternalUsageLedgerEntry[]
 }
 
+export type RuntimeQuotaWindowKind = 'five_hour' | 'weekly' | 'daily' | 'monthly' | 'other'
+
+export interface RuntimeQuotaWindow {
+  readonly id: string
+  readonly kind: RuntimeQuotaWindowKind
+  readonly label: string
+  readonly remainingPct?: number
+  readonly resetsAtMs?: number
+  readonly remainingAmount?: number
+  readonly limitAmount?: number
+  readonly disabled?: boolean
+}
+
+export interface RuntimeQuotaGroup {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly windows: readonly RuntimeQuotaWindow[]
+}
+
+export interface RuntimeSubscriptionQuotaItem {
+  readonly key: string
+  readonly runtimeId: string
+  readonly runtimeName: string
+  readonly profileId?: string
+  readonly profileName?: string
+  readonly planName?: string
+  readonly credits?: {
+    readonly balance?: string
+    readonly unlimited?: boolean
+  }
+  readonly status: 'ok' | 'error'
+  readonly stale?: boolean
+  readonly error?: string
+  readonly groups: readonly RuntimeQuotaGroup[]
+  readonly fetchedAtMs: number
+}
+
+export interface RuntimeSubscriptionQuotasPayload {
+  readonly generatedAtMs: number
+  readonly ttlMs: number
+  readonly items: readonly RuntimeSubscriptionQuotaItem[]
+}
+
+const DEFAULT_SUBSCRIPTION_QUOTA_TTL_MS = 5 * 60_000
+
 interface ExternalRuntimeDirectory {
   list(): readonly ExternalRuntimeSummary[]
   get(id: string): ExternalRuntimeSummary | undefined
@@ -187,6 +233,10 @@ interface ExternalRuntimeDirectory {
     externalId: string,
     options?: { readonly sinceMs?: number; readonly untilMs?: number },
   ): ExternalUsageLedgerSnapshot | undefined
+  listSubscriptionQuotas?(options?: {
+    readonly refresh?: boolean
+    readonly signal?: AbortSignal
+  }): Promise<RuntimeSubscriptionQuotasPayload>
 }
 
 interface AgentPresetRow {
@@ -1003,6 +1053,25 @@ export class RuntimeCatalog {
     const cleanExternal = externalId.trim()
     if (!cleanRuntime || !cleanExternal) return undefined
     return this.directory()?.readExternalUsageLedger?.(cleanRuntime, cleanExternal, options)
+  }
+
+  /**
+   * Delegate subscription-quota probing to `workmate-runtimes` without hard-coding
+   * any runtime branches in workbench. Gracefully returns an empty list when unavailable.
+   */
+  async listSubscriptionQuotas(options?: {
+    readonly refresh?: boolean
+    readonly signal?: AbortSignal
+  }): Promise<RuntimeSubscriptionQuotasPayload> {
+    const dir = this.directory()
+    if (typeof dir?.listSubscriptionQuotas === 'function') {
+      return await dir.listSubscriptionQuotas(options)
+    }
+    return {
+      generatedAtMs: Date.now(),
+      ttlMs: DEFAULT_SUBSCRIPTION_QUOTA_TTL_MS,
+      items: [],
+    }
   }
 
   private directory(): ExternalRuntimeDirectory | undefined {

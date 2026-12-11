@@ -61,6 +61,8 @@ import {
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
 } from './profile-resolver.js'
+import { probeAgySubscriptionQuota } from './quota/agy-quota.js'
+import { probeClaudeSubscriptionQuota } from './quota/claude-quota.js'
 
 export interface CreateAcpRuntimeOptions {
   readonly dataDir?: string
@@ -611,8 +613,19 @@ export function createAcpRuntime(
               ...(opts?.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
               ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
             }),
+          probeSubscriptionQuota: (
+            profile?: ExternalRuntimeProfile,
+            opts?: { readonly signal?: AbortSignal },
+          ) => probeAgySubscriptionQuota(spec, profile, opts),
         }
-      : {}),
+      : spec.id === 'claude-code'
+        ? {
+            probeSubscriptionQuota: (
+              profile?: ExternalRuntimeProfile,
+              opts?: { readonly signal?: AbortSignal },
+            ) => probeClaudeSubscriptionQuota(spec, profile, opts),
+          }
+        : {}),
     ...(pool
       ? {
           invalidateProfile: (profileId?: string) => pool.invalidateProfile(profileId),

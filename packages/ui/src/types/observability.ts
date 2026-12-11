@@ -643,3 +643,47 @@ export interface ObservabilityPayload {
   series: ObservabilitySeriesPoint[]
 }
 
+export type RuntimeQuotaWindowKind = 'five_hour' | 'weekly' | 'daily' | 'monthly' | 'other'
+
+export interface RuntimeQuotaWindow {
+  id: string
+  kind: RuntimeQuotaWindowKind
+  label: string
+  remainingPct?: number
+  resetsAtMs?: number
+  remainingAmount?: number
+  limitAmount?: number
+  disabled?: boolean
+}
+
+export interface RuntimeQuotaGroup {
+  id: string
+  name: string
+  description?: string
+  windows: RuntimeQuotaWindow[]
+}
+
+export interface RuntimeSubscriptionQuotaItem {
+  key: string
+  runtimeId: string
+  runtimeName: string
+  profileId?: string
+  profileName?: string
+  planName?: string
+  credits?: {
+    balance?: string
+    unlimited?: boolean
+  }
+  status: 'ok' | 'error'
+  stale?: boolean
+  error?: string
+  groups: RuntimeQuotaGroup[]
+  fetchedAtMs: number
+}
+
+export interface RuntimeSubscriptionQuotasPayload {
+  generatedAtMs: number
+  ttlMs: number
+  items: RuntimeSubscriptionQuotaItem[]
+}
+

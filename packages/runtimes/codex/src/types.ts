@@ -133,6 +133,17 @@ export interface CodexRuntimeOptions {
   readonly transportFactory?: (options: CodexTransportFactoryOptions) => JsonRpcTransport
 }
 
+export interface CodexAccountQuotaProbeOptions extends CodexRuntimeOptions {
+  readonly signal?: AbortSignal
+}
+
+export interface CodexAccountQuotaProbeResult {
+  readonly mode: 'chatgpt' | 'trae'
+  readonly accountRead: unknown
+  readonly rateLimits?: unknown
+  readonly internalUsage?: unknown
+}
+
 export interface CodexTransportFactoryOptions {
   readonly cliBin: string
   readonly args: readonly string[]

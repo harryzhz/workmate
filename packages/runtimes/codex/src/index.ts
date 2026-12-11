@@ -1,4 +1,9 @@
-export { CodexRpcError, CodexRuntimeClient, isThreadNotFoundError } from './client.js'
+export {
+  CodexQuotaProbeError,
+  CodexRpcError,
+  CodexRuntimeClient,
+  isThreadNotFoundError,
+} from './client.js'
 export {
   extractCodexTokenUsage,
   normalizeCodexApprovalRequest,
@@ -7,6 +12,8 @@ export {
 } from './event-normalizer.js'
 export { CodexStdioTransport, resolveSafeCwd } from './stdio-transport.js'
 export type {
+  CodexAccountQuotaProbeOptions,
+  CodexAccountQuotaProbeResult,
   CodexApprovalDecision,
   CodexApprovalPolicy,
   CodexApprovalRequest,

@@ -1044,6 +1044,13 @@ export class LarkBridgeManager {
     return this.observability.getActivityMatrix(options)
   }
 
+  getRuntimeSubscriptionQuotas(options?: {
+    readonly refresh?: boolean
+    readonly signal?: AbortSignal
+  }) {
+    return this.runtimes.listSubscriptionQuotas(options)
+  }
+
   private buildCollabTaskRuntimeSnapshot(): CollabTaskRuntimeSnapshot {
     const runningSessionIds = this.sessions.listBusySessionIds()
     for (const turn of this.inbound.listActiveTurnSummaries()) {

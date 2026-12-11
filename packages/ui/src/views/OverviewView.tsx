@@ -15,9 +15,11 @@ import type {
   ObservabilityPayload,
   PendingToolApprovalView,
   RuntimeOption,
+  RuntimeSubscriptionQuotasPayload,
 } from '../types.js'
 import { ActivityMatrixPanel } from './ActivityMatrixPanel.js'
 import { KpiCard, MiniMemoryMeter } from './ObservabilityCharts.js'
+import { RuntimeQuotaPanel } from './RuntimeQuotaPanel.js'
 import {
   formatCompactNumber,
   formatDeltaBadge,
@@ -46,6 +48,9 @@ export function OverviewView({
   overview24h,
   activityMatrix,
   activityLoading,
+  runtimeQuotas,
+  runtimeQuotasLoading,
+  onRefreshRuntimeQuotas,
   runtimes,
   models,
   onOpenSession,
@@ -56,6 +61,9 @@ export function OverviewView({
   overview24h: ObservabilityPayload | null
   activityMatrix: ObservabilityActivityMatrixPayload | null
   activityLoading?: boolean
+  runtimeQuotas?: RuntimeSubscriptionQuotasPayload | null
+  runtimeQuotasLoading?: boolean
+  onRefreshRuntimeQuotas?: () => void
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
   onOpenSession?: (sessionId: string) => void
@@ -465,6 +473,12 @@ export function OverviewView({
           </div>
         </section>
       </div>
+
+      <RuntimeQuotaPanel
+        data={runtimeQuotas ?? null}
+        {...(runtimeQuotasLoading ? { loading: true } : {})}
+        {...(onRefreshRuntimeQuotas ? { onRefresh: onRefreshRuntimeQuotas } : {})}
+      />
 
       <section className="fb-card fb-obs-panel">
         <div className="fb-obs-panel-head">
