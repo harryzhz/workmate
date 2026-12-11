@@ -710,6 +710,8 @@ export class MemoryRepo {
         const supersededEntry = this.applySupersedeTarget(
           botId,
           updated.id,
+          updated.scope,
+          updated.scopeId,
           input.supersedesId,
           input.supersedeReason,
           nowMs,
@@ -756,6 +758,8 @@ export class MemoryRepo {
       const supersededEntry = this.applySupersedeTarget(
         botId,
         created.id,
+        created.scope,
+        created.scopeId,
         input.supersedesId,
         input.supersedeReason,
         nowMs,
@@ -866,6 +870,18 @@ export class MemoryRepo {
     return this.db.transaction(() => {
       const existing = this.get(oldId)
       if (!existing) return undefined
+      const callerBotId = input.callerBotId?.trim()
+      if (
+        callerBotId &&
+        existing.botId !== callerBotId &&
+        !matchesTrustedPeerMemoryEntry(existing, input.trustedPeerScopes)
+      ) {
+        throw new MemoryStateError(
+          'memory_cross_bot_forbidden',
+          `记忆条目 "${existing.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
+          403,
+        )
+      }
       if (existing.status !== 'active') {
         throw new MemoryStateError(
           'memory_not_active',
@@ -1054,6 +1070,8 @@ export class MemoryRepo {
   private applySupersedeTarget(
     botId: string,
     replacementId: string,
+    replacementScope: LarkMemoryScope,
+    replacementScopeId: string,
     rawSupersedesId: string | undefined,
     rawReason: string | undefined,
     nowMs: number,
@@ -1063,12 +1081,27 @@ export class MemoryRepo {
     if (!targetId) return undefined
     const old = this.get(targetId)
     if (!old || old.id === replacementId) return undefined
-    if (old.botId !== botId && !matchesTrustedPeerMemoryEntry(old, trustedPeerScopes)) {
-      throw new MemoryStateError(
-        'memory_cross_bot_forbidden',
-        `记忆条目 "${old.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
-        403,
-      )
+    if (old.botId !== botId) {
+      if (!matchesTrustedPeerMemoryEntry(old, trustedPeerScopes)) {
+        throw new MemoryStateError(
+          'memory_cross_bot_forbidden',
+          `记忆条目 "${old.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
+          403,
+        )
+      }
+      if (
+        replacementScope === 'bot' ||
+        !matchesTrustedPeerMemoryEntry(
+          { botId: old.botId, scope: replacementScope, scopeId: replacementScopeId },
+          trustedPeerScopes,
+        )
+      ) {
+        throw new MemoryStateError(
+          'memory_cross_bot_forbidden',
+          `禁止将其他智能体的共享记忆纠偏至非互信作用域（${replacementScope}:${replacementScopeId}）`,
+          403,
+        )
+      }
     }
     if (old.status !== 'active') {
       throw new MemoryStateError(

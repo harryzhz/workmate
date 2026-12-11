@@ -39,6 +39,7 @@ import {
   MEMORY_LIST_PAGE_SIZE,
   prefetchMemories,
   resolveSilentListRefreshLimit,
+  selectScopedGraphSnapshot,
 } from '../src/views/use-memory-data.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -404,5 +405,81 @@ describe('PR-2B UI: authoritative semanticEdges DTO, polling stability, RAF slee
         timelapseActive: true,
       }),
     ).toBe(false)
+  })
+
+  it('prevents cross-bot transition-frame leakage of isSharedFromPeer entries and binds perspective key on MemoryGraphView', () => {
+    const botAEntries: MemoryEntry[] = [
+      makeEntry({ id: 'mem-a1', botId: 'bot-a', title: 'Bot A 自有规范' }),
+      makeEntry({
+        id: 'mem-b-shared',
+        botId: 'bot-b',
+        ownerBotId: 'bot-b',
+        ownerBotName: '霜月',
+        isSharedFromPeer: true,
+        title: 'Bot B 互信共享规范',
+      }),
+    ]
+    const botAEdges: MemorySemanticEdge[] = [
+      {
+        source: 'mem-a1',
+        target: 'mem-b-shared',
+        weight: 0.52,
+        sharedTerms: ['规范'],
+        reason: '语义相近 · 规范',
+      },
+    ]
+
+    // Matching perspective: exposes both own entries and mutually shared peer entries + semanticEdges
+    const activeA = selectScopedGraphSnapshot({
+      targetBotKey: 'bot-a',
+      graphBotKey: 'bot-a',
+      entries: botAEntries,
+      semanticEdges: botAEdges,
+    })
+    expect(activeA.entries.map((e) => e.id)).toEqual(['mem-a1', 'mem-b-shared'])
+    expect(activeA.semanticEdges).toHaveLength(1)
+
+    // Transition frame switching from bot-a -> unrelated bot-c before bot-c fetch completes:
+    // MUST return empty snapshot so bot-a's isSharedFromPeer entries NEVER flash in bot-c's graph
+    const switchingToC = selectScopedGraphSnapshot({
+      targetBotKey: 'bot-c',
+      graphBotKey: 'bot-a',
+      entries: botAEntries,
+      semanticEdges: botAEdges,
+    })
+    expect(switchingToC.entries).toEqual([])
+    expect(switchingToC.semanticEdges).toEqual([])
+
+    // Cleared loading state (graphBotKey === '') also stays empty
+    const loadingC = selectScopedGraphSnapshot({
+      targetBotKey: 'bot-c',
+      graphBotKey: '',
+      entries: botAEntries,
+      semanticEdges: botAEdges,
+    })
+    expect(loadingC.entries).toEqual([])
+    expect(loadingC.semanticEdges).toEqual([])
+
+    // Transition frame switching from bot-a -> __all__ stays empty until __all__ snapshot arrives
+    expect(
+      selectScopedGraphSnapshot({
+        targetBotKey: '__all__',
+        graphBotKey: 'bot-a',
+        entries: botAEntries,
+        semanticEdges: botAEdges,
+      }).entries,
+    ).toEqual([])
+    expect(
+      selectScopedGraphSnapshot({
+        targetBotKey: '__all__',
+        graphBotKey: '__all__',
+        entries: botAEntries,
+        semanticEdges: botAEdges,
+      }).entries.map((e) => e.id),
+    ).toEqual(['mem-a1', 'mem-b-shared'])
+
+    // Verify MemoryView binds perspective key on <MemoryGraphView> so switching bots cleanly re-runs warmup + fitGraphCamera
+    const memoryViewSrc = readFileSync(join(uiRootDir, 'src/views/MemoryView.tsx'), 'utf8')
+    expect(memoryViewSrc).toMatch(/<MemoryGraphView\s+key=\{targetGraphBotKey\}/)
   })
 })

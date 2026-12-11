@@ -589,6 +589,104 @@ describe('PR-2B Suite 2: shared idempotent upsert, callerBotId accounting, mirro
       expect(hijackViaUpsert.status).toBe(403)
       expect(hijackViaUpsert.json.code).toBe('memory_cross_bot_forbidden')
 
+      // 3c. Cross-peer POST /memory --supersedes with default scope='bot' or untrusted chat MUST roll back atomically (403, original stays active, 0 orphan rows)
+      const countBeforeUpsertSupersede = h.store.listMemoryEntries({ status: 'all', limit: 500 }).length
+
+      const supersedeDefaultBotScope = await invokeHandler(h.handler, {
+        method: 'POST',
+        url: '/api/workmate/memory',
+        headers: h.agentHeaders,
+        body: {
+          sessionId: 'sess-a',
+          type: 'feedback',
+          title: '尝试用私有全局记忆吞噬队友共享记忆',
+          content: '未显式传 scope 默认为 bot，必须在事务内被 403 拦截并回滚。',
+          supersedesId: original.id,
+          supersedeReason: '越权降级作用域',
+        },
+      })
+      expect(supersedeDefaultBotScope.status).toBe(403)
+      expect(supersedeDefaultBotScope.json.code).toBe('memory_cross_bot_forbidden')
+      expect(h.memory.get(original.id, { recordRecall: false })?.status).toBe('active')
+      expect(h.memory.get(original.id, { recordRecall: false })?.supersededBy).toBeUndefined()
+      expect(h.store.listMemoryEntries({ status: 'all', limit: 500 })).toHaveLength(
+        countBeforeUpsertSupersede,
+      )
+
+      const supersedeUntrustedChat = await invokeHandler(h.handler, {
+        method: 'POST',
+        url: '/api/workmate/memory',
+        headers: h.agentHeaders,
+        body: {
+          sessionId: 'sess-a',
+          scope: 'chat',
+          scopeId: 'oc_private_b',
+          type: 'feedback',
+          title: '尝试用非互信群记忆吞噬队友共享记忆',
+          content: '目标群不在互信三元组内，必须 403 原子回滚。',
+          supersedesId: original.id,
+          supersedeReason: '越权跨群替代',
+        },
+      })
+      expect(supersedeUntrustedChat.status).toBe(403)
+      expect(supersedeUntrustedChat.json.code).toBe('memory_cross_bot_forbidden')
+      expect(h.memory.get(original.id, { recordRecall: false })?.status).toBe('active')
+      expect(h.store.listMemoryEntries({ status: 'all', limit: 500 })).toHaveLength(
+        countBeforeUpsertSupersede,
+      )
+
+      // Direct service-layer supersede into scope='bot' is also blocked atomically by MemoryRepo.applySupersedeTarget
+      expect(() =>
+        h.memory.supersede(original.id, {
+          callerBotId: 'bot-a',
+          reason: '服务层越权降级',
+          replacement: {
+            scope: 'bot',
+            type: 'feedback',
+            title: '服务层私有替代',
+            content: '应被 Repo 事务层拦截。',
+          },
+        }),
+      ).toThrow(/非互信作用域/)
+      expect(h.memory.get(original.id, { recordRecall: false })?.status).toBe('active')
+      expect(h.store.listMemoryEntries({ status: 'all', limit: 500 })).toHaveLength(
+        countBeforeUpsertSupersede,
+      )
+
+      // Positive check: POST /memory with supersedesId in the SAME mutually trusted shared chat succeeds cleanly
+      const peerUpsertTarget = h.memory.upsert({
+        botId: 'bot-b',
+        scope: 'chat',
+        scopeId: 'oc_team_alpha',
+        type: 'project',
+        title: '临时共享草稿 v1',
+        content: '待通过 upsert --supersedes 替换。',
+      }).entry
+      const validUpsertSupersede = await invokeHandler(h.handler, {
+        method: 'POST',
+        url: '/api/workmate/memory',
+        headers: h.agentHeaders,
+        body: {
+          sessionId: 'sess-a',
+          scope: 'chat',
+          scopeId: 'oc_team_alpha',
+          type: 'project',
+          title: '共享正式定稿 v2',
+          content: '在同一互信群内合法纠偏替代。',
+          supersedesId: peerUpsertTarget.id,
+          supersedeReason: '同群定稿替换',
+        },
+      })
+      expect(validUpsertSupersede.status).toBe(201)
+      expect(h.memory.get(peerUpsertTarget.id, { recordRecall: false })?.status).toBe('superseded')
+      expect(h.memory.get(peerUpsertTarget.id, { recordRecall: false })?.supersededBy).toBe(
+        (validUpsertSupersede.json.entry as { id: string }).id,
+      )
+      // Failed rollbacks above did NOT inflate tracker; only validUpsertSupersede credited +1 created & +1 superseded
+      expect(trackerA.snapshot().superseded).toBe(1)
+      expect(trackerA.snapshot().created).toBe(1)
+      expect(trackerB.snapshot().superseded).toBe(0)
+
       // 4. Cross-peer DELETE (archive or hard=1) is strictly forbidden (owner-only)
       const archiveDel = await invokeHandler(h.handler, {
         method: 'DELETE',
@@ -618,8 +716,8 @@ describe('PR-2B Suite 2: shared idempotent upsert, callerBotId accounting, mirro
       expect(replacement.ownerBotId).toBe('bot-a')
       expect(replacement.scope).toBe('chat')
       expect(replacement.scopeId).toBe('oc_team_alpha')
-      expect(trackerA.snapshot().superseded).toBe(1)
-      expect(trackerA.snapshot().created).toBe(1)
+      expect(trackerA.snapshot().superseded).toBe(2)
+      expect(trackerA.snapshot().created).toBe(2)
       expect(trackerB.snapshot().superseded).toBe(0)
 
       // bot-b's MEMORY.md now reflects bot-a's replacement with `[共享 · 来自恒月]` and drops superseded old entry

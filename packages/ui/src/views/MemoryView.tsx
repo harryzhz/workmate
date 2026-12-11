@@ -81,7 +81,11 @@ import {
   type MemorySortBy,
   type MemoryTagStat,
 } from './memory-model.js'
-import { prefetchMemories, useMemoryData } from './use-memory-data.js'
+import {
+  prefetchMemories,
+  selectScopedGraphSnapshot,
+  useMemoryData,
+} from './use-memory-data.js'
 
 export {
   buildMemoryGraph,
@@ -1098,9 +1102,12 @@ export function MemoryView({
   const botsById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots])
   const activeDetailId = viewMode === 'graph' ? graphSelectedId : selectedId
 
+  const targetGraphBotKey = singleScopedBotId || '__all__'
+
   const {
     facets,
     markdownPath,
+    graphBotKey,
     graphEntries,
     graphSemanticEdges,
     graphLoading,
@@ -1125,21 +1132,26 @@ export function MemoryView({
     activeDetailId,
   })
 
+  const scopedGraph = useMemo(
+    () =>
+      selectScopedGraphSnapshot({
+        targetBotKey: targetGraphBotKey,
+        graphBotKey,
+        entries: graphEntries,
+        semanticEdges: graphSemanticEdges,
+      }),
+    [targetGraphBotKey, graphBotKey, graphEntries, graphSemanticEdges],
+  )
+  const scopedGraphEntries = scopedGraph.entries
+  const scopedGraphSemanticEdges = scopedGraph.semanticEdges
+
   const entriesById = useMemo(() => {
     const map = new Map<string, MemoryEntry>()
-    for (const e of graphEntries) map.set(e.id, e)
+    for (const e of scopedGraphEntries) map.set(e.id, e)
     for (const e of listEntries) map.set(e.id, e)
     if (pinnedDetailEntry) map.set(pinnedDetailEntry.id, pinnedDetailEntry)
     return map
-  }, [graphEntries, listEntries, pinnedDetailEntry])
-
-  const scopedGraphEntries = useMemo(
-    () =>
-      effectiveBotId
-        ? graphEntries.filter((e) => e.botId === effectiveBotId || e.isSharedFromPeer)
-        : graphEntries,
-    [graphEntries, effectiveBotId],
-  )
+  }, [scopedGraphEntries, listEntries, pinnedDetailEntry])
   const scopedDreamSessions = useMemo(
     () => (effectiveBotId ? dreamSessions.filter((s) => s.botId === effectiveBotId) : dreamSessions),
     [dreamSessions, effectiveBotId],
@@ -1340,7 +1352,7 @@ export function MemoryView({
     const predecessors =
       fromServer !== null
         ? fromServer.predecessors
-        : findSupersededPredecessors(entry.id, [...graphEntries, ...listEntries])
+        : findSupersededPredecessors(entry.id, [...scopedGraphEntries, ...listEntries])
     const replacementEntry =
       fromServer?.replacementEntry ??
       (entry.supersededBy ? entriesById.get(entry.supersededBy) : undefined)
@@ -1432,8 +1444,9 @@ export function MemoryView({
       <div className="fb-mem-frame">
         {viewMode === 'graph' ? (
           <MemoryGraphView
+            key={targetGraphBotKey}
             entries={scopedGraphEntries}
-            semanticEdges={graphSemanticEdges}
+            semanticEdges={scopedGraphSemanticEdges}
             totalMemoryCount={totalMemoryCount}
             botsById={botsById}
             groups={groups}

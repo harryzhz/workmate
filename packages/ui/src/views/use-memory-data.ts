@@ -91,6 +91,35 @@ export function computeMemoryListSnapshotSignature(
   return `${total}|${hasMore ? 1 : 0}\n${computeMemoryEntriesSignature(entries)}`
 }
 
+/**
+ * Selects the graph snapshot strictly for `targetBotKey`, returning an empty snapshot whenever
+ * the in-flight graph state still belongs to another bot perspective (`graphBotKey !== targetBotKey`).
+ * Prevents cross-bot transition-frame leakage of `isSharedFromPeer` entries when switching bots.
+ */
+export function selectScopedGraphSnapshot(input: {
+  readonly targetBotKey: string
+  readonly graphBotKey: string
+  readonly entries: readonly MemoryEntry[]
+  readonly semanticEdges: readonly MemorySemanticEdge[]
+}): {
+  readonly entries: readonly MemoryEntry[]
+  readonly semanticEdges: readonly MemorySemanticEdge[]
+} {
+  if (!input.graphBotKey || input.graphBotKey !== input.targetBotKey) {
+    return { entries: [], semanticEdges: [] }
+  }
+  if (input.targetBotKey === '__all__') {
+    return { entries: input.entries, semanticEdges: input.semanticEdges }
+  }
+  const filteredEntries = input.entries.filter(
+    (e) => e.botId === input.targetBotKey || e.isSharedFromPeer,
+  )
+  return {
+    entries: filteredEntries,
+    semanticEdges: input.semanticEdges,
+  }
+}
+
 function setBoundedCache<T>(cache: Map<string, T>, key: string, value: T, maxEntries: number): void {
   if (cache.has(key)) cache.delete(key)
   cache.set(key, value)
@@ -271,6 +300,7 @@ export function useMemoryData(input: {
   const [markdownPath, setMarkdownPath] = useState(
     () => initialFacets?.markdownPath ?? initialGraph?.markdownPath ?? '',
   )
+  const [graphBotKey, setGraphBotKey] = useState<string>(() => (initialGraph ? botKey : ''))
   const [graphEntries, setGraphEntries] = useState<MemoryEntry[]>(() => initialGraph?.entries ?? [])
   const [graphSemanticEdges, setGraphSemanticEdges] = useState<MemorySemanticEdge[]>(
     () => initialGraph?.semanticEdges ?? [],
@@ -289,6 +319,7 @@ export function useMemoryData(input: {
   const listSeqRef = useRef(0)
   const lineageSeqRef = useRef(0)
 
+  const activeFacetsBotKeyRef = useRef<string>(initialFacets ? botKey : '')
   const activeGraphBotKeyRef = useRef<string>(initialGraph ? botKey : '')
   const graphSnapshotSigRef = useRef<string>(initialGraph?.signature ?? '')
   const activeListKeyRef = useRef<string>(initialList ? listCacheKey : '')
@@ -298,11 +329,16 @@ export function useMemoryData(input: {
   const loadFacets = useCallback(
     async (silent = false) => {
       const seq = ++facetsSeqRef.current
+      const sameFacetsBotKey = activeFacetsBotKeyRef.current === botKey
       if (!silent) {
         const cached = FACETS_SWR_CACHE.get(botKey)
         if (cached) {
+          activeFacetsBotKeyRef.current = botKey
           setFacets(cached.facets)
           if (cached.markdownPath) setMarkdownPath(cached.markdownPath)
+        } else if (!sameFacetsBotKey) {
+          activeFacetsBotKeyRef.current = ''
+          setFacets(null)
         }
       }
       try {
@@ -317,6 +353,7 @@ export function useMemoryData(input: {
           },
           MAX_BOT_CACHE_ENTRIES,
         )
+        activeFacetsBotKeyRef.current = botKey
         setFacets(res.facets)
         if (res.markdownPath !== undefined) setMarkdownPath(res.markdownPath)
       } catch {
@@ -334,6 +371,7 @@ export function useMemoryData(input: {
         const cached = GRAPH_SWR_CACHE.get(botKey)
         if (cached) {
           if (!sameBotKey || cached.signature !== graphSnapshotSigRef.current) {
+            setGraphBotKey(botKey)
             setGraphEntries(cached.entries)
             setGraphSemanticEdges(cached.semanticEdges)
             activeGraphBotKeyRef.current = botKey
@@ -342,6 +380,14 @@ export function useMemoryData(input: {
           if (cached.markdownPath) setMarkdownPath(cached.markdownPath)
           setGraphLoading(false)
         } else {
+          if (!sameBotKey) {
+            // Clear stale previous-bot snapshot immediately so cross-bot shared entries never flash.
+            activeGraphBotKeyRef.current = ''
+            graphSnapshotSigRef.current = ''
+            setGraphBotKey('')
+            setGraphEntries([])
+            setGraphSemanticEdges([])
+          }
           setGraphLoading(true)
         }
       }
@@ -375,6 +421,7 @@ export function useMemoryData(input: {
         if (activeGraphBotKeyRef.current !== botKey || nextSig !== graphSnapshotSigRef.current) {
           activeGraphBotKeyRef.current = botKey
           graphSnapshotSigRef.current = nextSig
+          setGraphBotKey(botKey)
           setGraphEntries(entries)
           setGraphSemanticEdges(semanticEdges)
         }
@@ -593,6 +640,7 @@ export function useMemoryData(input: {
   return {
     facets,
     markdownPath,
+    graphBotKey,
     graphEntries,
     graphSemanticEdges,
     graphLoading,
