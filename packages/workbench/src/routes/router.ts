@@ -226,6 +226,14 @@ export function normalizeApiRouteLabel(method: string, segments: readonly string
   ) {
     return segments.length > 1 ? `${method} /${s0}/:id` : `${method} /${s0}`
   }
+  if (s0 === 'collab' && s1 === 'tasks') {
+    return segments.length > 2 ? `${method} /collab/tasks/:taskKey` : `${method} /collab/tasks`
+  }
+  if (s0 === 'sessions') {
+    if (s1 === 'batch-preview' || s1 === 'sweep') return `${method} /sessions/${s1}`
+    if (segments.length >= 3 && segments[2] === 'preview') return `${method} /sessions/:id/preview`
+    return segments.length > 1 ? `${method} /sessions/:id` : `${method} /sessions`
+  }
   if (s0 === 'generate-prompt') return `${method} /generate-prompt`
   if (s0 === 'plugins' && s1) return `${method} /plugins/${s1}`
   if (s0 === 'lifecycle' && s1) return `${method} /lifecycle/${s1}`

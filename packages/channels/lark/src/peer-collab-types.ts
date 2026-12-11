@@ -97,10 +97,14 @@ export interface PeerCollabEventRecord {
   readonly mode: 'local' | 'feishu'
   readonly chatId: string
   readonly threadAnchor?: string
+  readonly threadId?: string
   readonly fromBotId: string
   readonly fromOpenId?: string
+  readonly fromSessionId?: string
   readonly toBotId?: string
   readonly toOpenId?: string
+  readonly toSessionId?: string
+  readonly triggerMessageId?: string
   readonly hopCount?: number
   readonly maxHops?: number
   readonly status: 'ok' | 'silenced' | 'timeout' | 'cancelled' | 'error'

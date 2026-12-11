@@ -28,6 +28,7 @@ import { PENDING_TURN_COLLAB_STATE_MIGRATION } from './023-pending-turn-collab-s
 import { DREAM_SESSION_WATERMARKS_MIGRATION } from './024-dream-session-watermarks.js'
 import { TELEMETRY_INDEX_SLIMMING_MIGRATION } from './025-telemetry-index-slimming.js'
 import { COLLAB_TEAMS_MIGRATION } from './026-collab-teams.js'
+import { COLLAB_TASK_SESSIONS_MIGRATION } from './027-collab-task-sessions.js'
 
 export type { SqlMigration }
 export {
@@ -57,6 +58,7 @@ export {
   DREAM_SESSION_WATERMARKS_MIGRATION,
   TELEMETRY_INDEX_SLIMMING_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
+  COLLAB_TASK_SESSIONS_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -86,6 +88,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   DREAM_SESSION_WATERMARKS_MIGRATION,
   TELEMETRY_INDEX_SLIMMING_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
+  COLLAB_TASK_SESSIONS_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -106,6 +109,7 @@ export const ENTITY_TABLE_NAMES = [
   'dream_session_watermarks',
   'collab_teams',
   'collab_team_group_bindings',
+  'collab_task_sessions',
 ] as const
 
 export type EntityTableName = (typeof ENTITY_TABLE_NAMES)[number]

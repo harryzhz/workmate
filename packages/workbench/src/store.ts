@@ -33,6 +33,19 @@ import {
   type ResolvedChatTarget,
 } from './storage/chat-target-resolver.js'
 import { CockpitProjector } from './storage/cockpit-projector.js'
+import {
+  queryCollabTaskDetail,
+  queryCollabTasks,
+  type CollabTaskDetail,
+  type CollabTaskRuntimeSnapshot,
+  type ListCollabTasksOptions,
+  type ListCollabTasksResult,
+} from './storage/collab-task-query.js'
+import {
+  CollabTaskRepo,
+  type PromoteCollabTaskAnchorResult,
+  type UpsertCollabTaskSessionInput,
+} from './storage/collab-task-repo.js'
 import { CollabTeamRepo } from './storage/collab-team-repo.js'
 import { ConfigRepo } from './storage/config-repo.js'
 import {
@@ -101,6 +114,7 @@ export class LarkBridgeStore {
   readonly telemetryRepo: TelemetryRepo
   readonly observabilityRepo: ObservabilityRepo
   readonly peerCollabRepo: PeerCollabRepo
+  readonly collabTaskRepo: CollabTaskRepo
   readonly targetResolver: ChatTargetResolver
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
@@ -130,6 +144,7 @@ export class LarkBridgeStore {
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
     this.observabilityRepo = new ObservabilityRepo(this.db, this.configRepo, this.targetResolver)
     this.peerCollabRepo = new PeerCollabRepo(this.db)
+    this.collabTaskRepo = new CollabTaskRepo(this.db)
     this.projector = new CockpitProjector(
       this.configRepo,
       this.runtimeRepo,
@@ -526,10 +541,12 @@ export class LarkBridgeStore {
 
   touchManagedSession(sessionId: string, now = Date.now()): void {
     this.runtimeRepo.touchManagedSession(sessionId, now)
+    this.collabTaskRepo.touchSessionActivity(sessionId, now)
   }
 
   markSessionArchived(sessionId: string, now = Date.now()): void {
     this.runtimeRepo.markSessionArchived(sessionId, now)
+    this.collabTaskRepo.markSessionArchived(sessionId, now)
   }
 
   listActiveManagedSessions(): LarkManagedSession[] {
@@ -1071,6 +1088,101 @@ export class LarkBridgeStore {
 
   pruneOldPeerCollabEvents(cutoffMs: number): number {
     return this.peerCollabRepo.pruneOlderThan(cutoffMs)
+  }
+
+  backfillPeerCollabTargetSession(
+    input: Parameters<PeerCollabRepo['backfillTargetSessionId']>[0],
+  ): number {
+    return this.peerCollabRepo.backfillTargetSessionId(input)
+  }
+
+  isCollabTaskSessionAdmitted(input: {
+    readonly chatId: string
+    readonly chatType?: 'group' | 'p2p'
+    readonly taskAnchor?: string
+    readonly groupConfig?: LarkGroupConfig
+    readonly trigger?: string
+    readonly isNeverRepliedListener?: boolean
+  }): boolean {
+    if (input.chatType !== 'group' || input.isNeverRepliedListener) return false
+    const chatId = input.chatId.trim()
+    if (!chatId || isInternalChatId(chatId)) return false
+    if (input.trigger === 'peer-collab' || input.trigger === 'peer-ask') return true
+    if (input.groupConfig?.collab?.enabled) return true
+    const teamBinding = this.collabTeamRepo.getBindingByChatId(chatId)
+    if (teamBinding?.enabled) return true
+    if (input.taskAnchor?.trim() && this.peerCollabRepo.hasEventsForTask(chatId, input.taskAnchor)) {
+      return true
+    }
+    return false
+  }
+
+  upsertCollabTaskSession(input: UpsertCollabTaskSessionInput): boolean {
+    return this.collabTaskRepo.upsertSession(input)
+  }
+
+  promoteCollabTaskAnchor(
+    chatId: string,
+    oldAnchor: string,
+    newThreadId: string,
+  ): PromoteCollabTaskAnchorResult {
+    return this.collabTaskRepo.promoteAnchor(chatId, oldAnchor, newThreadId)
+  }
+
+  updateCollabTaskTitleBySessionId(sessionId: string, title: string): number {
+    return this.collabTaskRepo.updateTitleBySessionId(sessionId, title)
+  }
+
+  touchCollabTaskSessionActivity(sessionId: string, nowMs = Date.now(), taskAnchor?: string): number {
+    return this.collabTaskRepo.touchSessionActivity(sessionId, nowMs, taskAnchor)
+  }
+
+  markCollabTaskSessionArchived(sessionId: string, nowMs = Date.now()): number {
+    return this.collabTaskRepo.markSessionArchived(sessionId, nowMs)
+  }
+
+  findCollabTaskAnchorBySession(sessionId: string, chatId?: string): string | undefined {
+    return this.collabTaskRepo.findLatestAnchorBySessionId(sessionId, chatId)?.taskAnchor
+  }
+
+  pruneOldCollabTaskSessions(cutoffMs: number): number {
+    return this.collabTaskRepo.pruneOlderThan(cutoffMs)
+  }
+
+  listCollabTasks(
+    options: ListCollabTasksOptions = {},
+    runtime?: CollabTaskRuntimeSnapshot,
+  ): ListCollabTasksResult {
+    return queryCollabTasks(
+      {
+        db: this.db,
+        configRepo: this.configRepo,
+        collabTeamRepo: this.collabTeamRepo,
+        collabTaskRepo: this.collabTaskRepo,
+        peerCollabRepo: this.peerCollabRepo,
+        targetResolver: this.targetResolver,
+      },
+      options,
+      runtime,
+    )
+  }
+
+  getCollabTaskDetail(
+    taskKey: string,
+    runtime?: CollabTaskRuntimeSnapshot,
+  ): CollabTaskDetail | undefined {
+    return queryCollabTaskDetail(
+      {
+        db: this.db,
+        configRepo: this.configRepo,
+        collabTeamRepo: this.collabTeamRepo,
+        collabTaskRepo: this.collabTaskRepo,
+        peerCollabRepo: this.peerCollabRepo,
+        targetResolver: this.targetResolver,
+      },
+      taskKey,
+      runtime,
+    )
   }
 
   listGroupViews(filterBotId?: string): LarkGroupView[] {

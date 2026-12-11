@@ -48,7 +48,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate auth <status|open-platform|user|job|help>
   workmate identity <status|enable|disable|config|me|tool|member|auth|audit|help>
   workmate runtime <list|models|concurrency|profile|help>
-  workmate session <list|preview|unbind|sweep|dream|triage|help>
+  workmate session <list|preview|collab|unbind|sweep|dream|triage|help>
   workmate template <list|reset|help>
   workmate prompt generate --kind <role|listener> --desc "<描述>" [选项]
   workmate ops <cockpit|events|observability|peer-collab|checkpoint|diagnostics|clear-split-brain|viewer|console-login|help>
