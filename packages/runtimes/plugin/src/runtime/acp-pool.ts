@@ -57,10 +57,13 @@ const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
  * after a bounded grace window so long-running turns never starve new sessions,
  * and enforces abortable drain waits with timeout & diagnostics; v6 retrieves
  * per-PID `agy` server log tails on empty-stderr crashes, evicts crashed entries
- * immediately, and tracks/cancels unclaimed crashed sessions on replacement boot)
+ * immediately, and tracks/cancels unclaimed crashed sessions on replacement boot;
+ * v7 tracks `pendingOpenCount` across session handshakes, eliminates pre-open
+ * microtask windows in `openSession()` so cold/idle entries cannot be prematurely
+ * closed or orphaned mid-handshake, and unifies busy checks via `isEntryBusy()`)
  * so older pools drain gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 6
+export const ACP_POOL_PROTOCOL_VERSION = 7
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain
@@ -411,6 +414,7 @@ interface PoolEntry {
   readonly envFingerprint: string
   client: AcpPoolClientLike
   readonly agyIsolation?: AgyIsolationTarget
+  pendingOpenCount: number
   idleTimer?: ReturnType<typeof setTimeout>
   crashCleanupTimer?: ReturnType<typeof setTimeout>
   bootCleanupScheduled?: boolean
@@ -487,7 +491,8 @@ function waitForPromiseOrStop(
 
 function formatEntryActivity(entry?: PoolEntry): string {
   if (!entry) return ''
-  return ` (activeSessions=${entry.client.activeSessionCount}, inFlightTurns=${entry.client.inFlightTurnCount})`
+  const pendingSuffix = entry.pendingOpenCount > 0 ? `, pendingOpens=${entry.pendingOpenCount}` : ''
+  return ` (activeSessions=${entry.client.activeSessionCount}, inFlightTurns=${entry.client.inFlightTurnCount}${pendingSuffix})`
 }
 
 /**
@@ -553,6 +558,14 @@ export class AcpRuntimePool {
     return this.disposed
   }
 
+  private isEntryBusy(entry: PoolEntry): boolean {
+    return (
+      entry.pendingOpenCount > 0 ||
+      entry.client.activeSessionCount > 0 ||
+      entry.client.inFlightTurnCount > 0
+    )
+  }
+
   hasActiveWork(): boolean {
     if (this.predecessorDrainsByKey.size > 0 || this.legacyPredecessorDrain) {
       return true
@@ -561,7 +574,7 @@ export class AcpRuntimePool {
       return true
     }
     for (const entry of this.entries.values()) {
-      if (entry.client.activeSessionCount > 0 || entry.client.inFlightTurnCount > 0) {
+      if (this.isEntryBusy(entry)) {
         return true
       }
     }
@@ -573,7 +586,7 @@ export class AcpRuntimePool {
       return true
     }
     const entry = this.entries.get(key)
-    if (entry && (entry.client.activeSessionCount > 0 || entry.client.inFlightTurnCount > 0 || Boolean(entry.closing))) {
+    if (entry && (this.isEntryBusy(entry) || Boolean(entry.closing))) {
       return true
     }
     if (this.predecessorPool && !this.predecessorPool.isDisposed) {
@@ -661,15 +674,17 @@ export class AcpRuntimePool {
     while (true) {
       this.assertActiveAndNotAborted(key, signal)
 
-      const predStep = await this.waitOrBorrowPredecessor(
-        key,
-        profile,
-        startOptions,
-        effectiveLogger,
-        signal,
-      )
-      if (predStep.outcome === 'borrowed') return predStep.session
-      if (predStep.outcome === 'retry') continue
+      if (this.predecessorDrainsByKey.has(key) || this.legacyPredecessorDrain) {
+        const predStep = await this.waitOrBorrowPredecessor(
+          key,
+          profile,
+          startOptions,
+          effectiveLogger,
+          signal,
+        )
+        if (predStep.outcome === 'borrowed') return predStep.session
+        if (predStep.outcome === 'retry') continue
+      }
 
       const retiringTask = this.retiring.get(key)
       if (retiringTask) {
@@ -684,6 +699,9 @@ export class AcpRuntimePool {
 
       const existing = this.entries.get(key)
       if (existing) {
+        if (!existing.retired && !existing.closing) {
+          return await this.openOnEntry(existing, startOptions, effectiveLogger, false, signal)
+        }
         const entryStep = await this.waitOrBorrowExistingEntry(
           existing,
           startOptions,
@@ -691,8 +709,7 @@ export class AcpRuntimePool {
           signal,
         )
         if (entryStep.outcome === 'borrowed') return entryStep.session
-        if (entryStep.outcome === 'retry') continue
-        return await this.openOnEntry(entryStep.entry, startOptions, effectiveLogger, false, signal)
+        continue
       }
 
       this.assertActiveAndNotAborted(key, signal)
@@ -898,7 +915,7 @@ export class AcpRuntimePool {
     if (entry.closing) {
       return entry.closing
     }
-    if (entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0) {
+    if (!this.isEntryBusy(entry)) {
       return this.closeEntry(entry)
     }
     return this.ensureDrainPromise(entry)
@@ -1144,12 +1161,11 @@ export class AcpRuntimePool {
     logger: (message: string) => void,
     signal?: AbortSignal,
   ): Promise<
-    | { readonly outcome: 'use'; readonly entry: PoolEntry }
     | { readonly outcome: 'retry' }
     | { readonly outcome: 'borrowed'; readonly session: OpenedPooledSession }
   > {
     if (!entry.retired && !entry.closing) {
-      return { outcome: 'use', entry }
+      return { outcome: 'retry' }
     }
     if (entry.closing) {
       await this.waitForDrain(entry.closing, {
@@ -1161,7 +1177,7 @@ export class AcpRuntimePool {
       })
       return { outcome: 'retry' }
     }
-    if (entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0) {
+    if (!this.isEntryBusy(entry)) {
       await this.closeEntry(entry)
       return { outcome: 'retry' }
     }
@@ -1170,7 +1186,12 @@ export class AcpRuntimePool {
     if (entry.retireMode === 'soft' && entry.client.isConnected) {
       const grace = await this.waitForSoftDrainGrace(drainTask, entry.key, 'retiring pool entry', signal)
       if (grace === 'settled') return { outcome: 'retry' }
-      if (!entry.closing && entry.client.isConnected) {
+      if (
+        entry.retireMode === 'soft' &&
+        !entry.closing &&
+        entry.client.isConnected &&
+        this.entries.get(entry.key) === entry
+      ) {
         try {
           const session = await this.openOnEntry(entry, startOptions, logger, true, signal)
           logger(
@@ -1218,6 +1239,7 @@ export class AcpRuntimePool {
       envFingerprint: computeRuntimeEnvFingerprint(runtimeOptions.env ?? {}),
       client,
       ...(agyIsolation ? { agyIsolation } : {}),
+      pendingOpenCount: 0,
       retired: false,
     }
     entryRef = entry
@@ -1252,17 +1274,23 @@ export class AcpRuntimePool {
       ? join(entry.agyIsolation.geminiDir, entry.agyIsolation.appDataDirName)
       : undefined
 
+    entry.pendingOpenCount += 1
+    let pendingOpenTracked = true
+    const releasePendingOpen = () => {
+      if (!pendingOpenTracked) return
+      pendingOpenTracked = false
+      entry.pendingOpenCount = Math.max(0, entry.pendingOpenCount - 1)
+    }
+
     try {
       const handle = await entry.client.openSession(startOptions)
       this.claimCrashSession(entry.key, handle.sessionId)
       if (this.disposed) {
         await handle.close().catch(() => {})
-        this.onSessionReleased(entry)
         throw new Error(`ACP pool for "${this.spec.id}" has been disposed`)
       }
       if (signal?.aborted) {
         await handle.close().catch(() => {})
-        this.onSessionReleased(entry)
         throw createAbortError(signal, `ACP session open for "${entry.key}" was aborted`)
       }
       this.scheduleUnclaimedCrashCleanup(entry, logger)
@@ -1279,10 +1307,9 @@ export class AcpRuntimePool {
         },
       }
     } catch (err) {
-      const isEmptyEntry =
-        entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0
+      releasePendingOpen()
       const shouldEvictEntry =
-        isEmptyEntry &&
+        !this.isEntryBusy(entry) &&
         (!entry.client.isConnected ||
           !entry.client.cachedCatalog ||
           isAcpAuthError(err) ||
@@ -1296,6 +1323,7 @@ export class AcpRuntimePool {
       }
       throw err
     } finally {
+      releasePendingOpen()
       if (openingKey) {
         this.openingSessions.delete(openingKey)
       }
@@ -1506,12 +1534,12 @@ export class AcpRuntimePool {
   private onSessionReleased(entry: PoolEntry): void {
     if (entry.closing) return
     if (entry.retired) {
-      if (entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0) {
+      if (!this.isEntryBusy(entry)) {
         void this.closeEntry(entry)
       }
       return
     }
-    if (entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0) {
+    if (!this.isEntryBusy(entry)) {
       this.armIdleTimer(entry)
     }
   }
@@ -1521,7 +1549,7 @@ export class AcpRuntimePool {
     if (this.idleEvictMs <= 0 || this.disposed) return
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = undefined
-      if (entry.client.activeSessionCount === 0 && entry.client.inFlightTurnCount === 0) {
+      if (!this.isEntryBusy(entry)) {
         void this.closeEntry(entry)
       }
     }, this.idleEvictMs)

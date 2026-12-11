@@ -43,6 +43,11 @@ vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
 
 import { ExternalAgent } from '../src/external-agent.js'
 import {
+  resetGlobalRuntimeHandoffForTest,
+  stashAcpPoolForHotReload,
+} from '../src/runtime-handoff.js'
+import {
+  ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
   buildAgyIsolatedAppDataDirName,
   detectAcpExecutorError,
@@ -1169,5 +1174,540 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
 
     await s1Recovered.release()
     await pool.disposeAll()
+  })
+
+  it('keeps cold-starting entry alive during retireAllEntriesByKey(soft) and concurrent waits until handshake and session finish', async () => {
+    const fakeHome = makeTempDir('agy-pending-open-retire-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const createdClients: FakePoolClient[] = []
+    let releaseFirstHandshake!: () => void
+    const firstHandshakeGate = new Promise<void>((resolve) => {
+      releaseFirstHandshake = resolve
+    })
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pending-retire/external-agents',
+      idleEvictMs: 60_000,
+      softDrainGraceMs: 0,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        if (createdClients.length === 0) {
+          client.isConnected = false
+          client.cachedCatalog = undefined
+          const origOpen = client.openSession.bind(client)
+          client.openSession = async (startOpts = {}) => {
+            await firstHandshakeGate
+            client.isConnected = true
+            client.cachedCatalog = {
+              models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+              modes: [],
+              currentModelId: 'gemini-4-neon',
+            }
+            return await origOpen(startOpts)
+          }
+        }
+        createdClients.push(client)
+        return client
+      },
+    })
+
+    const firstOpen = pool.openSession(undefined, { cwd: '/workspace/a' })
+    // Zero pre-open microtask gap: synchronously visible on the exact calling tick.
+    expect(createdClients).toHaveLength(1)
+    expect(createdClients[0]!.activeSessionCount).toBe(0)
+    expect(pool.hasActiveWork()).toBe(true)
+    expect(pool.hasActiveWorkForKey('agy')).toBe(true)
+
+    let drainSettled = false
+    const drainPromise = pool.retireAllEntriesByKey('soft').get('agy')!.then(() => {
+      drainSettled = true
+    })
+    // A second concurrent openSession hits waitOrBorrowExistingEntry on the retired entry;
+    // it must NOT kill the cold handshake in progress.
+    let secondResolved = false
+    const secondOpen = pool.openSession(undefined, { cwd: '/workspace/b' }).then((sess) => {
+      secondResolved = true
+      return sess
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(createdClients[0]!.closed).toBe(false)
+    expect(drainSettled).toBe(false)
+    expect(secondResolved).toBe(false)
+    expect(createdClients).toHaveLength(1)
+
+    // Complete handshake -> first session succeeds cleanly without closing the client yet.
+    releaseFirstHandshake()
+    const firstSession = await firstOpen
+    expect(createdClients[0]!.closed).toBe(false)
+    expect(drainSettled).toBe(false)
+
+    // Once first session releases, the retired client drains and closes cleanly, and secondOpen spawns fresh client.
+    await firstSession.release()
+    await drainPromise
+    const secondSession = await secondOpen
+    expect(drainSettled).toBe(true)
+    expect(createdClients[0]!.closed).toBe(true)
+    expect(createdClients).toHaveLength(2)
+    expect(createdClients[1]!.closed).toBe(false)
+
+    await secondSession.release()
+    await pool.disposeAll()
+  })
+
+  it('prevents attachPredecessorPool from disposing an old pool whose only activity is a pending cold openSession', async () => {
+    const fakeHome = makeTempDir('agy-pending-open-predecessor-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const oldClients: FakePoolClient[] = []
+    let releaseHandshake!: () => void
+    const handshakeGate = new Promise<void>((resolve) => {
+      releaseHandshake = resolve
+    })
+    let markOldClosed!: () => void
+    const oldClosed = new Promise<void>((resolve) => {
+      markOldClosed = resolve
+    })
+
+    const oldPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pending-pred/external-agents',
+      idleEvictMs: 60_000,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        const origOpen = client.openSession.bind(client)
+        const origClose = client.close.bind(client)
+        client.openSession = async (startOpts = {}) => {
+          await handshakeGate
+          return await origOpen(startOpts)
+        }
+        client.close = async () => {
+          await origClose()
+          markOldClosed()
+        }
+        oldClients.push(client)
+        return client
+      },
+    })
+
+    let markOldDisposed!: () => void
+    const oldDisposed = new Promise<void>((resolve) => {
+      markOldDisposed = resolve
+    })
+    const origDisposeAll = oldPool.disposeAll.bind(oldPool)
+    oldPool.disposeAll = async () => {
+      await origDisposeAll()
+      markOldDisposed()
+    }
+
+    const pendingOpen = oldPool.openSession(undefined, { cwd: '/workspace/a' })
+    // Even on the exact synchronous tick (no microtask yield), oldPool already reports active work.
+    expect(oldClients).toHaveLength(1)
+    expect(oldClients[0]!.activeSessionCount).toBe(0)
+    expect(oldPool.hasActiveWork()).toBe(true)
+
+    const newPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pending-pred/external-agents',
+      idleEvictMs: 60_000,
+      predecessorPool: oldPool,
+      clientFactory: (opts) => new FakePoolClient(opts),
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(oldClients[0]!.closed).toBe(false)
+    expect(oldPool.isDisposed).toBe(false)
+    expect(newPool.hasActiveWork()).toBe(true)
+
+    releaseHandshake()
+    const opened = await pendingOpen
+    expect(oldClients[0]!.closed).toBe(false)
+    expect(oldPool.isDisposed).toBe(false)
+
+    await opened.release()
+    await Promise.all([oldClosed, oldDisposed])
+    expect(oldClients[0]!.closed).toBe(true)
+    expect(oldPool.isDisposed).toBe(true)
+
+    await newPool.disposeAll()
+  })
+
+  it('does not close a soft-retiring entry when the original session releases while a soft-borrowed openSession is still handshaking', async () => {
+    const fakeHome = makeTempDir('agy-pending-open-borrow-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const clients: FakePoolClient[] = []
+    let releaseBorrowHandshake!: () => void
+    const borrowHandshakeGate = new Promise<void>((resolve) => {
+      releaseBorrowHandshake = resolve
+    })
+    let openCalls = 0
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pending-borrow/external-agents',
+      idleEvictMs: 60_000,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        const origOpen = client.openSession.bind(client)
+        client.openSession = async (startOpts = {}) => {
+          openCalls += 1
+          if (openCalls === 2) {
+            await borrowHandshakeGate
+          }
+          return await origOpen(startOpts)
+        }
+        clients.push(client)
+        return client
+      },
+    })
+
+    const original = await pool.openSession(undefined, { cwd: '/workspace/orig' })
+    let drainSettled = false
+    const drainPromise = pool.retireAllEntriesByKey('soft').get('agy')!.then(() => {
+      drainSettled = true
+    })
+
+    // Start soft-borrow handshake while original session is still active.
+    const borrowPromise = pool.openSessionOnRetiringEntry(undefined, { cwd: '/workspace/borrow' })
+    await Promise.resolve()
+    expect(openCalls).toBe(2)
+
+    // Original session finishes and drops activeSessionCount to 0 mid-handshake.
+    await original.release()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(clients[0]!.activeSessionCount).toBe(0)
+    expect(clients[0]!.closed).toBe(false)
+    expect(drainSettled).toBe(false)
+
+    // Borrowed handshake finishes cleanly and keeps the retiring process alive until released.
+    releaseBorrowHandshake()
+    const borrowed = await borrowPromise
+    expect(borrowed).toBeDefined()
+    expect(borrowed!.borrowedFromRetiring).toBe(true)
+    expect(clients[0]!.closed).toBe(false)
+    expect(drainSettled).toBe(false)
+
+    await borrowed!.release()
+    await drainPromise
+    expect(drainSettled).toBe(true)
+    expect(clients[0]!.closed).toBe(true)
+
+    await pool.disposeAll()
+  })
+
+  it('does not evict a cold entry when one concurrent openSession fails while another is still handshaking, but evicts once the last fails', async () => {
+    const fakeHome = makeTempDir('agy-pending-open-concurrent-err-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const clients: FakePoolClient[] = []
+
+    const makeDeferred = () => {
+      let resolve!: () => void
+      let reject!: (err: Error) => void
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    const gates = [makeDeferred(), makeDeferred(), makeDeferred(), makeDeferred()]
+    let gateIdx = 0
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pending-concurrent-err/external-agents',
+      idleEvictMs: 60_000,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        client.cachedCatalog = undefined
+        const origOpen = client.openSession.bind(client)
+        client.openSession = async (startOpts = {}) => {
+          const gate = gates[gateIdx++]!
+          await gate.promise
+          client.cachedCatalog = {
+            models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+            modes: [],
+            currentModelId: 'gemini-4-neon',
+          }
+          return await origOpen(startOpts)
+        }
+        clients.push(client)
+        return client
+      },
+    })
+
+    // Case 1: Dual concurrent cold open on default profile — A fails while B is still handshaking.
+    const openA = pool.openSession(undefined, { cwd: '/workspace/a' })
+    const openB = pool.openSession(undefined, { cwd: '/workspace/b' })
+    await Promise.resolve()
+    expect(clients).toHaveLength(1)
+
+    gates[0]!.reject(
+      new AcpAuthError('acp(agy) auth failed for request A', { methodId: 'oauth-personal' }),
+    )
+    await expect(openA).rejects.toThrow(/auth failed for request A/)
+    expect(clients[0]!.closed).toBe(false)
+    expect(pool.hasActiveWorkForKey('agy')).toBe(true)
+
+    gates[1]!.resolve()
+    const sessionB = await openB
+    expect(clients[0]!.closed).toBe(false)
+    expect(clients[0]!.activeSessionCount).toBe(1)
+    await sessionB.release()
+
+    // Case 2: Dual concurrent cold open on a separate profile — both fail; last failure must evict.
+    const profileB: ExternalRuntimeProfile = {
+      id: 'cold-both-fail',
+      runtimeId: 'agy',
+      name: 'Cold Both Fail',
+      source: 'user',
+      authMethodId: 'gemini-api-key',
+      env: { HOME: fakeHome, GEMINI_API_KEY: 'demo-key' },
+    }
+    const openC = pool.openSession(profileB, { cwd: '/workspace/c' })
+    const openD = pool.openSession(profileB, { cwd: '/workspace/d' })
+    await Promise.resolve()
+    expect(clients).toHaveLength(2)
+
+    gates[2]!.reject(new Error('cold connect error C'))
+    await expect(openC).rejects.toThrow(/cold connect error C/)
+    expect(clients[1]!.closed).toBe(false)
+    expect(pool.hasActiveWorkForKey('agy#cold-both-fail')).toBe(true)
+
+    gates[3]!.reject(new Error('cold connect error D'))
+    await expect(openD).rejects.toThrow(/cold connect error D/)
+    expect(clients[1]!.closed).toBe(true)
+    expect(pool.hasActiveWorkForKey('agy#cold-both-fail')).toBe(false)
+
+    await pool.disposeAll()
+  })
+
+  it('keeps cold-handshaking entry alive across invalidateProfile and closes cleanly when openSession aborts after handshake', async () => {
+    const fakeHome = makeTempDir('agy-pending-open-abort-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const clients: FakePoolClient[] = []
+    let releaseHandshake!: () => void
+    const handshakeGate = new Promise<void>((resolve) => {
+      releaseHandshake = resolve
+    })
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pending-abort/external-agents',
+      idleEvictMs: 60_000,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        const origOpen = client.openSession.bind(client)
+        client.openSession = async (startOpts = {}) => {
+          await handshakeGate
+          return await origOpen(startOpts)
+        }
+        clients.push(client)
+        return client
+      },
+    })
+
+    const ctrl = new AbortController()
+    const opening = pool.openSession(undefined, { cwd: '/workspace/abort' }, undefined, ctrl.signal)
+    expect(pool.hasActiveWork()).toBe(true)
+
+    // Hard retirement via invalidateProfile must NOT close while handshake is pending.
+    await pool.invalidateProfile(undefined)
+    expect(clients[0]!.closed).toBe(false)
+    const drainPromise = pool.retireAllEntriesByKey('hard').get('agy')!
+
+    ctrl.abort(new Error('caller-aborted-during-handshake'))
+    releaseHandshake()
+    await expect(opening).rejects.toThrow(/caller-aborted-during-handshake/)
+
+    // Because pendingOpenCount was decremented before onSessionReleased, the retired entry closes and drains cleanly.
+    await drainPromise
+    expect(clients[0]!.closed).toBe(true)
+    expect(pool.hasActiveWork()).toBe(false)
+
+    await pool.disposeAll()
+  })
+
+  it('prevents premature close or orphan client revival when reusing an idle existing entry across 0-tick and 1-tick retirements', async () => {
+    const fakeHome = makeTempDir('agy-reuse-idle-race-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const clients: Array<{ client: FakePoolClient; closeCalls: number }> = []
+    let nextHandshakeGate: Promise<void> | undefined
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-reuse-idle-race/external-agents',
+      idleEvictMs: 60_000,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        const record = { client, closeCalls: 0 }
+        const origOpen = client.openSession.bind(client)
+        const origClose = client.close.bind(client)
+        client.openSession = async (startOpts = {}) => {
+          const gate = nextHandshakeGate
+          nextHandshakeGate = undefined
+          if (gate) await gate
+          return await origOpen(startOpts)
+        }
+        client.close = async () => {
+          record.closeCalls += 1
+          await origClose()
+        }
+        clients.push(record)
+        return client
+      },
+    })
+
+    // 1. Reuse idle existing entry with 0-tick retireAllEntriesByKey('soft').
+    const warm1 = await pool.openSession(undefined, { cwd: '/workspace/warm1' })
+    await warm1.release()
+    expect(clients).toHaveLength(1)
+    expect(clients[0]!.client.activeSessionCount).toBe(0)
+    expect(pool.hasActiveWork()).toBe(false)
+
+    let releaseZeroTick!: () => void
+    nextHandshakeGate = new Promise<void>((resolve) => {
+      releaseZeroTick = resolve
+    })
+    const reopenZeroTick = pool.openSession(undefined, { cwd: '/workspace/reopen-0tick' })
+    // Synchronously busy on tick 0 — no microtask window for retirement to detach & close the entry.
+    expect(pool.hasActiveWork()).toBe(true)
+    expect(pool.hasActiveWorkForKey('agy')).toBe(true)
+
+    let drain0Settled = false
+    const drain0 = pool.retireAllEntriesByKey('soft').get('agy')!.then(() => {
+      drain0Settled = true
+    })
+    expect(clients[0]!.closeCalls).toBe(0)
+    expect(clients[0]!.client.closed).toBe(false)
+
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(clients[0]!.closeCalls).toBe(0)
+    expect(drain0Settled).toBe(false)
+
+    releaseZeroTick()
+    const reused0 = await reopenZeroTick
+    expect(clients).toHaveLength(1)
+    expect(clients[0]!.closeCalls).toBe(0)
+    expect(clients[0]!.client.closed).toBe(false)
+
+    await reused0.release()
+    await drain0
+    expect(drain0Settled).toBe(true)
+    expect(clients[0]!.closeCalls).toBe(1)
+    expect(clients[0]!.client.closed).toBe(true)
+
+    // 2. Reuse idle existing entry with 1-tick invalidateProfile().
+    const warm2 = await pool.openSession(undefined, { cwd: '/workspace/warm2' })
+    await warm2.release()
+    expect(clients).toHaveLength(2)
+    expect(clients[1]!.client.activeSessionCount).toBe(0)
+
+    let releaseOneTick!: () => void
+    nextHandshakeGate = new Promise<void>((resolve) => {
+      releaseOneTick = resolve
+    })
+    const reopenOneTick = pool.openSession(undefined, { cwd: '/workspace/reopen-1tick' })
+    expect(pool.hasActiveWorkForKey('agy')).toBe(true)
+
+    await Promise.resolve()
+    await pool.invalidateProfile(undefined)
+    expect(clients[1]!.closeCalls).toBe(0)
+    expect(clients[1]!.client.closed).toBe(false)
+
+    releaseOneTick()
+    const reused1 = await reopenOneTick
+    expect(clients).toHaveLength(2)
+    expect(clients[1]!.closeCalls).toBe(0)
+    expect(clients[1]!.client.closed).toBe(false)
+
+    await reused1.release()
+    expect(clients[1]!.closeCalls).toBe(1)
+    expect(clients[1]!.client.closed).toBe(true)
+    expect(pool.hasActiveWork()).toBe(false)
+
+    await pool.disposeAll()
+  })
+
+  it('bumps ACP_POOL_PROTOCOL_VERSION to 7 and soft-drains reclaimed v6 pools across hot-reload', async () => {
+    expect(ACP_POOL_PROTOCOL_VERSION).toBe(7)
+    const fakeHome = makeTempDir('agy-v6-to-v7-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const v6Clients: FakePoolClient[] = []
+    const warnings: string[] = []
+    const handoffScopeKey = `scope-v6-to-v7-${Date.now()}`
+
+    let markV6Closed!: () => void
+    const v6Closed = new Promise<void>((resolve) => {
+      markV6Closed = resolve
+    })
+    const v6Pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-v6-to-v7/external-agents',
+      idleEvictMs: 60_000,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        const origClose = client.close.bind(client)
+        client.close = async () => {
+          await origClose()
+          markV6Closed()
+        }
+        v6Clients.push(client)
+        return client
+      },
+    })
+    // Simulate a live v6 pool from v0.1.101 being reclaimed by v7 during plugin hot-reload.
+    ;(v6Pool as { protocolVersion: number }).protocolVersion = 6
+
+    let markV6Disposed!: () => void
+    const v6Disposed = new Promise<void>((resolve) => {
+      markV6Disposed = resolve
+    })
+    const origDisposeAll = v6Pool.disposeAll.bind(v6Pool)
+    v6Pool.disposeAll = async () => {
+      await origDisposeAll()
+      markV6Disposed()
+    }
+
+    const activeV6 = await v6Pool.openSession(undefined, { cwd: '/workspace/v6' })
+    expect(v6Clients).toHaveLength(1)
+
+    // 1. Verify createAcpRuntime does NOT pin v6 in place; it upgrades v6 -> v7 and logs the transition.
+    stashAcpPoolForHotReload(handoffScopeKey, 'agy', v6Pool)
+    const runtimeV7 = createAcpRuntime(agySpec, {
+      dataDir: fakeHome,
+      handoffScopeKey,
+      onWarn: (msg) => warnings.push(msg),
+    })
+    try {
+      expect(runtimeV7.upgradedPoolAcrossHotReload).toBe(true)
+      expect(
+        warnings.some((m) => m.includes('retiring legacy ACP pool "agy" across hot-reload upgrade (v6 -> v7)')),
+      ).toBe(true)
+      expect(v6Clients[0]!.closed).toBe(false)
+      expect(v6Pool.isDisposed).toBe(false)
+
+      // 2. v6 satisfies predVersion >= 3, so it enters soft-retire mode and supports lossless soft-borrowing
+      // while the active v6 session finishes.
+      const borrowed = await v6Pool.openSessionOnRetiringEntry(undefined, { cwd: '/workspace/v6-borrow' })
+      expect(borrowed).toBeDefined()
+      expect(borrowed!.borrowedFromRetiring).toBe(true)
+      expect(v6Clients[0]!.activeSessionCount).toBe(2)
+
+      await borrowed!.release()
+      expect(v6Clients[0]!.closed).toBe(false)
+
+      await activeV6.release()
+      await Promise.all([v6Closed, v6Disposed])
+      expect(v6Clients[0]!.closed).toBe(true)
+      expect(v6Pool.isDisposed).toBe(true)
+    } finally {
+      await runtimeV7.dispose?.()
+      await resetGlobalRuntimeHandoffForTest()
+    }
   })
 })
