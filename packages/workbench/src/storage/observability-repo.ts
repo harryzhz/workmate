@@ -33,39 +33,25 @@ import {
   UPSERT_HOURLY_ROLLUP_SQL,
 } from './observability/activity-matrix.js'
 import {
-  buildAgentBreakdown,
-  buildBotStatsMap,
   buildChatFilterOptions,
-  buildChatRanking,
-  buildErrorBreakdown,
-  buildHeatmap,
-  buildHeatmapFromBuckets,
   buildListenerSummary,
-  buildModelBreakdown,
-  buildSenderFilterOptions,
-  buildSenderRanking,
-  buildTriggerBreakdown,
   type ObservabilityHeatmapResult,
 } from './observability/breakdowns.js'
+import { compactHistoricalLlmSteps } from './observability/compaction.js'
+import { queryCurrentWindowPushdown } from './observability/current-window-pushdown.js'
 import {
   createSenderIdentityResolver,
   isReadableSenderName,
   type ResolvedSenderIdentity,
-  type SenderIdentityResolver,
 } from './observability/sender-identity.js'
 import {
   accumulateDailyRollupsIntoTotals,
   accumulateUsageRangeSqlIntoTotals,
   estimateTableRowSpan,
-  fetchDistinctSenderSeedsInRange,
-  fetchHeatmapQuarterHourBuckets,
-  fetchHeatmapSenderQuarterHourBuckets,
 } from './observability/sql-pushdown.js'
 import {
-  accumulateRow,
   alignWindowEnd,
   buildLatencyHistogram,
-  buildTimeSeries,
   calcDeltaPct,
   calcPercentiles,
   emptyWindowTotals,
@@ -174,6 +160,12 @@ export interface SessionRecordedUsageSummary {
   readonly latestAttribution?: SessionRecordedAttributionSeed
 }
 
+export interface ObservabilityPruneResult {
+  readonly compactedGroups: number
+  readonly compactedRowsRemoved: number
+  readonly deletedOldEvents: number
+}
+
 export interface ObservabilityRepoAggregate {
   readonly window: ObservabilityWindow
   readonly fromMs: number
@@ -220,6 +212,7 @@ export interface ObservabilityRepoAggregate {
 
 export class ObservabilityRepo {
   private insertCounter = 0
+  private inBatchWrite = false
   private insertUsageStmt?: PreparedStmt
   private upsertRollupStmt?: PreparedStmt
   private upsertHourlyRollupStmt?: PreparedStmt
@@ -413,7 +406,7 @@ export class ObservabilityRepo {
     if (inserted) {
       this.invalidateAggregateCache()
       this.insertCounter += 1
-      if (this.insertCounter >= PRUNE_EVERY_INSERTS) {
+      if (!this.inBatchWrite && this.insertCounter >= PRUNE_EVERY_INSERTS) {
         this.insertCounter = 0
         this.prune(ts)
       }
@@ -424,13 +417,25 @@ export class ObservabilityRepo {
   recordUsageEventsBatch(events: readonly TelemetryUsageEventInput[]): number {
     if (events.length === 0) return 0
     let inserted = 0
-    this.db.transaction(() => {
-      for (const ev of events) {
-        if (this.recordUsageEvent(ev)) {
-          inserted += 1
+    let latestTs = 0
+    this.inBatchWrite = true
+    try {
+      this.db.transaction(() => {
+        for (const ev of events) {
+          if (this.recordUsageEvent(ev)) {
+            inserted += 1
+            const evTs = Number.isFinite(ev.timestampMs) ? Math.round(ev.timestampMs) : Date.now()
+            if (evTs > latestTs) latestTs = evTs
+          }
         }
-      }
-    })
+      })
+    } finally {
+      this.inBatchWrite = false
+    }
+    if (inserted > 0 && this.insertCounter >= PRUNE_EVERY_INSERTS) {
+      this.insertCounter = 0
+      this.prune(latestTs || Date.now())
+    }
     return inserted
   }
 
@@ -1003,22 +1008,29 @@ export class ObservabilityRepo {
     }
   }
 
-  prune(nowMs = Date.now()): void {
+  prune(nowMs = Date.now()): ObservabilityPruneResult {
     const detailCutoff = nowMs - DETAIL_RETENTION_MS
-    this.db.prepare('DELETE FROM telemetry_usage_events WHERE timestamp_ms < ?').run(detailCutoff)
+    const oldRes = this.db
+      .prepare('DELETE FROM telemetry_usage_events WHERE timestamp_ms < ?')
+      .run(detailCutoff)
+    let deletedOldEvents = Number(oldRes.changes) || 0
+
+    const { compactedGroups, compactedRowsRemoved } = compactHistoricalLlmSteps(this.db, nowMs)
+
     if (estimateTableRowSpan(this.db, 'telemetry_usage_events') > MAX_DETAIL_ROWS) {
       const countRow = this.db
         .prepare('SELECT COUNT(*) AS cnt FROM telemetry_usage_events')
         .get() as { cnt?: number }
       const excess = Number(countRow?.cnt ?? 0) - MAX_DETAIL_ROWS
       if (excess > 0) {
-        this.db
+        const excessRes = this.db
           .prepare(
             `DELETE FROM telemetry_usage_events WHERE id IN (
                SELECT id FROM telemetry_usage_events ORDER BY timestamp_ms ASC LIMIT ?
              )`,
           )
           .run(excess)
+        deletedOldEvents += Number(excessRes.changes) || 0
       }
     }
 
@@ -1078,6 +1090,17 @@ export class ObservabilityRepo {
           .run(wmExcess)
       }
     }
+
+    if (compactedRowsRemoved + deletedOldEvents > 0) {
+      this.db.incrementalVacuum(200)
+      this.invalidateAggregateCache()
+    }
+
+    return {
+      compactedGroups,
+      compactedRowsRemoved,
+      deletedOldEvents,
+    }
   }
 
   queryAggregate(options: {
@@ -1105,99 +1128,47 @@ export class ObservabilityRepo {
       }
     }
 
+    if (!chatId && !senderId) {
+      this.ensureHourlyRollupsBackfilled()
+    }
     const profiles = this.listSenderProfiles()
     const bots = this.config.listBots()
 
-    let unfilteredCurrentRows: RawUsageEventRow[]
-    let unfilteredPreviousRows: RawUsageEventRow[]
-    let senderResolver: ReturnType<typeof createSenderIdentityResolver>
-
-    if (senderId) {
-      const combinedRows = this.fetchUsageEvents(prevFromMs, alignedEndMs, botId, chatId)
-      senderResolver = createSenderIdentityResolver(profiles, bots, combinedRows)
-      unfilteredCurrentRows = []
-      unfilteredPreviousRows = []
-      for (const row of combinedRows) {
-        if (row.timestamp_ms >= fromMs) unfilteredCurrentRows.push(row)
-        else unfilteredPreviousRows.push(row)
-      }
-    } else {
-      // Push down previous-window totals to SQLite and only fetch current-window detail rows!
-      unfilteredCurrentRows = this.fetchUsageEvents(fromMs, alignedEndMs, botId, chatId)
-      unfilteredPreviousRows = []
-      const prevSenderSeeds = fetchDistinctSenderSeedsInRange(
-        this.db,
-        prevFromMs,
-        fromMs,
-        botId,
-        chatId,
-      )
-      senderResolver = createSenderIdentityResolver(
-        profiles,
-        bots,
-        prevSenderSeeds.length > 0
-          ? [...prevSenderSeeds, ...unfilteredCurrentRows]
-          : unfilteredCurrentRows,
-      )
-    }
-
-    const unresolvedChatSeen = new Set<string>()
-    const unresolvedSenderChats: Array<{ readonly botId: string; readonly chatId: string }> = []
-    for (const row of unfilteredCurrentRows) {
-      if (
-        unresolvedSenderChats.length < 16 &&
-        row.bot_id &&
-        row.bot_id !== 'system' &&
-        row.chat_id &&
-        row.chat_type !== 'p2p' &&
-        row.chat_type !== 'internal' &&
-        !row.chat_id.startsWith('dream:')
-      ) {
-        const chatKey = buildGroupKey(row.bot_id, row.chat_id)
-        if (!unresolvedChatSeen.has(chatKey)) {
-          const resolved = senderResolver.resolve(row)
-          if (resolved && !resolved.hasReadableName) {
-            unresolvedChatSeen.add(chatKey)
-            unresolvedSenderChats.push({ botId: row.bot_id, chatId: row.chat_id })
-          }
-        }
-      }
-    }
-
-    const senderFilterOptions = buildSenderFilterOptions(
-      unfilteredCurrentRows,
-      unfilteredPreviousRows,
-      senderResolver,
+    const pushdown = queryCurrentWindowPushdown({
+      db: this.db,
+      config: this.config,
+      targetResolver: this.targetResolver,
+      spec,
+      fromMs,
+      toMs: alignedEndMs,
+      prevFromMs,
+      nowMs,
+      botId,
+      chatId,
       senderId,
-    )
+      profiles,
+      bots,
+    })
 
-    const currentRows = senderId
-      ? unfilteredCurrentRows.filter((row) => senderResolver.resolve(row)?.senderId === senderId)
-      : unfilteredCurrentRows
-
-    const current = emptyWindowTotals()
-    for (const row of currentRows) accumulateRow(current, row)
+    const {
+      current,
+      series,
+      models,
+      agents,
+      triggers,
+      listeners,
+      errors,
+      heatmap,
+      botStats,
+      chatRanking,
+      senderRanking,
+      senderFilterOptions,
+      unresolvedSenderChats,
+    } = pushdown
 
     const previous = emptyWindowTotals()
-    if (senderId) {
-      for (const row of unfilteredPreviousRows) {
-        if (senderResolver.resolve(row)?.senderId === senderId) {
-          accumulateRow(previous, row)
-        }
-      }
-    } else if (prevFromMs < fromMs) {
-      const isMidnightAlignedWindow = spec.window === '30d' || spec.window === '90d'
-      if (isMidnightAlignedWindow) {
-        // For day-aligned 30d/90d windows, read scalar counts & token sums directly from `telemetry_daily_rollups`
-        // (~30–90 rollup rows instead of tens of thousands of raw detail rows) and only query detail latencies/sessions!
-        accumulateDailyRollupsIntoTotals(
-          this.db,
-          previous,
-          formatDayKey(prevFromMs),
-          formatDayKey(fromMs),
-          botId,
-          chatId,
-        )
+    if (prevFromMs < fromMs) {
+      if (senderId) {
         accumulateUsageRangeSqlIntoTotals(
           this.db,
           previous,
@@ -1205,77 +1176,79 @@ export class ObservabilityRepo {
           fromMs,
           botId,
           chatId,
-          { skipScalarRollups: true },
+          { senderFilter: pushdown.senderFilter },
         )
       } else {
-        let rawPrevCutoffMs = prevFromMs
-        const minTsRow = this.db
-          .prepare('SELECT MIN(timestamp_ms) AS min_ts FROM telemetry_usage_events')
-          .get() as { min_ts?: number | null } | undefined
-        const minTs =
-          minTsRow?.min_ts !== undefined && minTsRow.min_ts !== null
-            ? Number(minTsRow.min_ts)
-            : null
-        if (minTs === null) {
-          rawPrevCutoffMs = fromMs
-        } else if (minTs > prevFromMs) {
-          const d = new Date(minTs)
-          d.setHours(0, 0, 0, 0)
-          const nextMidnight = d.getTime() === minTs ? minTs : d.getTime() + 24 * 3_600_000
-          rawPrevCutoffMs = Math.min(fromMs, Math.max(prevFromMs, nextMidnight))
-        }
-        if (rawPrevCutoffMs > prevFromMs) {
+        // `telemetry_daily_rollups` lacks `chat_type` and only approximates P2P via `trigger = 'p2p'`,
+        // which would drop P2P `reminder` / `schedule` events; force `__p2p__` through the raw-detail
+        // branch so retained 90d data uses exact `chat_type = 'p2p'` matching `current`.
+        const isMidnightAlignedWindow =
+          (spec.window === '30d' || spec.window === '90d') && chatId !== P2P_CHAT_FILTER_VALUE
+        if (isMidnightAlignedWindow) {
           accumulateDailyRollupsIntoTotals(
             this.db,
             previous,
             formatDayKey(prevFromMs),
-            formatDayKey(rawPrevCutoffMs),
+            formatDayKey(fromMs),
             botId,
             chatId,
           )
-        }
-        if (rawPrevCutoffMs < fromMs) {
           accumulateUsageRangeSqlIntoTotals(
             this.db,
             previous,
-            rawPrevCutoffMs,
+            prevFromMs,
             fromMs,
             botId,
             chatId,
+            { skipScalarRollups: true },
           )
+        } else {
+          let rawPrevCutoffMs = prevFromMs
+          const minTsRow = this.db
+            .prepare('SELECT MIN(timestamp_ms) AS min_ts FROM telemetry_usage_events')
+            .get() as { min_ts?: number | null } | undefined
+          const minTs =
+            minTsRow?.min_ts !== undefined && minTsRow.min_ts !== null
+              ? Number(minTsRow.min_ts)
+              : null
+          if (minTs === null) {
+            rawPrevCutoffMs = fromMs
+          } else if (minTs > prevFromMs) {
+            const d = new Date(minTs)
+            d.setHours(0, 0, 0, 0)
+            // For `__p2p__`, keep `minTs`'s own day on raw `telemetry_usage_events` (`chat_type = 'p2p'`)
+            // so a younger DB's earliest day never loses non-`p2p`-trigger P2P events (e.g. reminders).
+            const boundary =
+              chatId === P2P_CHAT_FILTER_VALUE || d.getTime() === minTs
+                ? d.getTime()
+                : d.getTime() + 24 * 3_600_000
+            rawPrevCutoffMs = Math.min(fromMs, Math.max(prevFromMs, boundary))
+          }
+          if (rawPrevCutoffMs > prevFromMs) {
+            accumulateDailyRollupsIntoTotals(
+              this.db,
+              previous,
+              formatDayKey(prevFromMs),
+              formatDayKey(rawPrevCutoffMs),
+              botId,
+              chatId,
+            )
+          }
+          if (rawPrevCutoffMs < fromMs) {
+            accumulateUsageRangeSqlIntoTotals(
+              this.db,
+              previous,
+              rawPrevCutoffMs,
+              fromMs,
+              botId,
+              chatId,
+            )
+          }
         }
       }
     }
 
-    const series = buildTimeSeries(currentRows, fromMs, alignedEndMs, spec)
     const latencyHistogram = buildLatencyHistogram(current.latencies)
-    const models = buildModelBreakdown(currentRows, current.totalTokens)
-    const agents = buildAgentBreakdown(currentRows, current.totalTokens)
-    const triggers = buildTriggerBreakdown(currentRows)
-    const listeners = buildListenerSummary(
-      this.config,
-      currentRows,
-      { botId, chatId, senderId },
-      this.targetResolver,
-    )
-    const errors = buildErrorBreakdown(currentRows)
-    const heatmap = this.resolveHeatmap({
-      spec,
-      nowMs,
-      botId,
-      chatId,
-      senderId,
-      currentRows,
-      senderResolver,
-    })
-    const botStats = buildBotStatsMap(currentRows)
-    const chatRanking = buildChatRanking(
-      this.config,
-      currentRows,
-      senderResolver,
-      this.targetResolver,
-    )
-    const senderRanking = buildSenderRanking(this.config, currentRows, senderResolver)
     const chatFilterOptions = buildChatFilterOptions(this.config, botId)
 
     const sessionCounts = this.countManagedSessionsInRanges(
@@ -1361,44 +1334,6 @@ export class ObservabilityRepo {
     return result
   }
 
-  private resolveHeatmap(params: {
-    readonly spec: WindowSpec
-    readonly nowMs: number
-    readonly botId: string
-    readonly chatId: string
-    readonly senderId: string
-    readonly currentRows: readonly RawUsageEventRow[]
-    readonly senderResolver: SenderIdentityResolver
-  }): ObservabilityHeatmapResult {
-    if (params.spec.window !== '24h') {
-      return buildHeatmap(params.currentRows, params.spec.window)
-    }
-    const heatmapSpec = resolveWindowSpec('7d')
-    const heatmapToMs = alignWindowEnd(params.nowMs, heatmapSpec)
-    const heatmapFromMs = heatmapToMs - heatmapSpec.spanMs
-    if (!params.senderId) {
-      const buckets = fetchHeatmapQuarterHourBuckets(
-        this.db,
-        heatmapFromMs,
-        heatmapToMs,
-        params.botId,
-        params.chatId,
-      )
-      return buildHeatmapFromBuckets(buckets, '7d')
-    }
-    const senderBuckets = fetchHeatmapSenderQuarterHourBuckets(
-      this.db,
-      heatmapFromMs,
-      heatmapToMs,
-      params.botId,
-      params.chatId,
-    )
-    const matched = senderBuckets.filter(
-      (bucket) => params.senderResolver.resolve(bucket)?.senderId === params.senderId,
-    )
-    return buildHeatmapFromBuckets(matched, '7d')
-  }
-
   private fetchUsageEvents(
     fromMs: number,
     toMs: number,
@@ -1423,7 +1358,8 @@ export class ObservabilityRepo {
                         agent_preset, provider, model, outcome, error_code, latency_ms,
                         queue_wait_ms, exec_ms,
                         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                        reasoning_tokens, total_tokens, tool_calls, tool_errors
+                        reasoning_tokens, total_tokens, tool_calls, tool_errors,
+                        COALESCE(step_count, 1) AS step_count
                  FROM telemetry_usage_events
                  WHERE ${clauses.join(' AND ')}
                  ORDER BY timestamp_ms ASC`

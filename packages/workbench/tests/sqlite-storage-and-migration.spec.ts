@@ -1056,40 +1056,17 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       () => new BridgeDatabase(dbPath, { migrations: [...baseMigrations, collidingV24] }),
     ).toThrow(/migration version conflict at v24.*024_dream_session_watermarks.*024_wrong_duplicate_name/)
 
-    // 3. A DB that already applied 026 (without 024/025) cleanly backfills real 024 + future 025 with zero conflict.
+    // 3. A DB that already applied 024 + 026 (without 025) cleanly backfills real 025_telemetry_index_slimming with zero conflict.
     const gapDir = makeTempDir('workmate-mig-gap-')
     const gapDbPath = join(gapDir, DB_FILENAME)
-    const migrationsWithout024 = ALL_MIGRATIONS.filter((m) => m.version !== 24)
-    const with026Only = new BridgeDatabase(gapDbPath, {
-      migrations: migrationsWithout024,
+    const migrationsWithout025 = ALL_MIGRATIONS.filter((m) => m.version !== 25)
+    const with024And026Only = new BridgeDatabase(gapDbPath, {
+      migrations: migrationsWithout025,
     })
     try {
-      expect(with026Only.getStats().schemaVersion).toBe(26)
+      expect(with024And026Only.getStats().schemaVersion).toBe(26)
       const tables = (
-        with026Only
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-          .all() as Array<{ name: string }>
-      ).map((r) => r.name)
-      expect(tables).toContain('collab_teams')
-      expect(tables).toContain('collab_team_group_bindings')
-      expect(tables).not.toContain('dream_session_watermarks')
-    } finally {
-      with026Only.close({ checkpoint: true })
-    }
-
-    // Re-open the 026-applied DB with full ALL_MIGRATIONS (includes real 024_dream_session_watermarks)
-    const withReal024Backfill = new BridgeDatabase(gapDbPath, {
-      migrations: ALL_MIGRATIONS,
-    })
-    try {
-      expect(withReal024Backfill.getStats().schemaVersion).toBe(26)
-      const applied = withReal024Backfill.listAppliedMigrations()
-      expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
-        true,
-      )
-      expect(applied.some((m) => m.version === 26 && m.name === '026_collab_teams')).toBe(true)
-      const tables = (
-        withReal024Backfill
+        with024And026Only
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
           .all() as Array<{ name: string }>
       ).map((r) => r.name)
@@ -1100,29 +1077,82 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
           'dream_session_watermarks',
         ]),
       )
+      const colsBefore = (
+        with024And026Only.prepare('PRAGMA table_info(telemetry_usage_events)').all() as Array<{
+          name: string
+        }>
+      ).map((c) => c.name)
+      expect(colsBefore).not.toContain('step_count')
+      const idxBefore = (
+        with024And026Only
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'telemetry_usage_events'",
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name)
+      expect(idxBefore).toContain('idx_tel_events_bot_ts')
     } finally {
-      withReal024Backfill.close({ checkpoint: true })
+      with024And026Only.close({ checkpoint: true })
     }
 
-    const backfilled025 = {
-      version: 25,
-      name: '025_reserved_followup',
-      sql: 'CREATE TABLE IF NOT EXISTS test_backfill_025 (id TEXT PRIMARY KEY);',
-    }
-    const withBackfill025 = new BridgeDatabase(gapDbPath, {
-      migrations: [...ALL_MIGRATIONS, backfilled025],
+    // Re-open the 024+026 DB with full ALL_MIGRATIONS (includes real 025_telemetry_index_slimming)
+    const withReal025Backfill = new BridgeDatabase(gapDbPath, {
+      migrations: ALL_MIGRATIONS,
     })
     try {
+      expect(withReal025Backfill.getStats().schemaVersion).toBe(26)
+      const applied = withReal025Backfill.listAppliedMigrations()
+      expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
+        true,
+      )
+      expect(
+        applied.some((m) => m.version === 25 && m.name === '025_telemetry_index_slimming'),
+      ).toBe(true)
+      expect(applied.some((m) => m.version === 26 && m.name === '026_collab_teams')).toBe(true)
+
       const tables = (
-        withBackfill025
+        withReal025Backfill
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
           .all() as Array<{ name: string }>
       ).map((r) => r.name)
       expect(tables).toEqual(
-        expect.arrayContaining(['collab_teams', 'dream_session_watermarks', 'test_backfill_025']),
+        expect.arrayContaining([
+          'collab_teams',
+          'collab_team_group_bindings',
+          'dream_session_watermarks',
+        ]),
       )
+
+      const colsAfter = withReal025Backfill
+        .prepare('PRAGMA table_info(telemetry_usage_events)')
+        .all() as Array<{ name: string; dflt_value: string | null }>
+      const stepCountCol = colsAfter.find((c) => c.name === 'step_count')
+      expect(stepCountCol).toBeDefined()
+      expect(String(stepCountCol?.dflt_value ?? '')).toBe('1')
+
+      const indexDefs = new Map(
+        (
+          withReal025Backfill
+            .prepare(
+              "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'telemetry_usage_events'",
+            )
+            .all() as Array<{ name: string; sql: string | null }>
+        ).map((r) => [r.name, r.sql ?? '']),
+      )
+      expect(indexDefs.has('idx_tel_events_bot_ts')).toBe(false)
+      expect(indexDefs.get('idx_tel_events_sender_ts')).toContain("WHERE sender_id != ''")
+      expect(indexDefs.get('idx_tel_events_listener_ts')).toContain(
+        "WHERE record_kind != 'llm_step'",
+      )
+
+      // Fresh DB created with current code uses INCREMENTAL auto_vacuum (2)
+      const autoVacuumRow = withReal025Backfill.prepare('PRAGMA auto_vacuum').get() as Record<
+        string,
+        unknown
+      >
+      expect(Number(Object.values(autoVacuumRow)[0])).toBe(2)
     } finally {
-      withBackfill025.close({ checkpoint: true })
+      withReal025Backfill.close({ checkpoint: true })
     }
   })
 })

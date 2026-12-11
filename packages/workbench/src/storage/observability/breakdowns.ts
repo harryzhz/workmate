@@ -83,7 +83,8 @@ export function buildModelBreakdown(
     if (!cur.model && rawModel) {
       cur.model = rawModel
     }
-    const weight = Math.max(1, tot)
+    const stepDelta = row.record_kind === 'llm_step' ? (row.step_count && row.step_count > 0 ? row.step_count : 1) : 1
+    const weight = Math.max(stepDelta, tot)
     const provider = row.provider.trim()
     if (provider) {
       cur.providerWeights.set(provider, (cur.providerWeights.get(provider) ?? 0) + weight)
@@ -92,7 +93,7 @@ export function buildModelBreakdown(
     if (agentKey) {
       cur.agentWeights.set(agentKey, (cur.agentWeights.get(agentKey) ?? 0) + weight)
     }
-    if (isStep) cur.steps += 1
+    if (isStep) cur.steps += stepDelta
     cur.inputTokens += row.input_tokens || 0
     cur.cacheReadTokens += row.cache_read_tokens || 0
     cur.cacheWriteTokens += row.cache_write_tokens || 0
@@ -176,7 +177,14 @@ export function buildAgentBreakdown(
       modelTokens: new Map<string, { model: string; totalTokens: number }>(),
     }
     if (row.session_id) cur.sessions.add(row.session_id)
-    if (isStep) cur.steps += 1
+    if (isStep) {
+      cur.steps +=
+        row.record_kind === 'llm_step'
+          ? row.step_count && row.step_count > 0
+            ? row.step_count
+            : 1
+          : 1
+    }
     cur.inputTokens += row.input_tokens || 0
     cur.cacheReadTokens += row.cache_read_tokens || 0
     cur.cacheWriteTokens += row.cache_write_tokens || 0
@@ -1218,7 +1226,7 @@ export function buildSenderRanking(
     cur.lastActiveMs = Math.max(cur.lastActiveMs, row.timestamp_ms)
 
     if (row.record_kind === 'llm_step' && !isToolErrorMarkerRow(row)) {
-      cur.llmSteps += 1
+      cur.llmSteps += row.step_count && row.step_count > 0 ? row.step_count : 1
     } else if (row.record_kind === 'inbound' && row.outcome !== 'ignored') {
       cur.inbound += 1
     } else if (row.record_kind === 'turn' || row.record_kind === 'proactive') {
