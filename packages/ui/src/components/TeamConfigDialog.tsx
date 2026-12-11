@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button,
   IconChevronLeftOutlineRegular,
@@ -282,9 +282,10 @@ function TeamMemberEditorSubview({
           desc="注入队友的 <collab_peers> 名录，帮助其他成员判断何时向其交棒"
           stack
         >
-          <TextField
+          <TextArea
             value={member.roleSummary}
             onChange={(roleSummary) => patch({ roleSummary })}
+            rows={2}
             placeholder="例如：负责架构评审、编码实现与单测闭环"
           />
         </SettingRow>
@@ -412,7 +413,11 @@ export function TeamConfigDialog({
   runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
   onClose: () => void
-  onSaved: (team: CollabTeamConfig, isNew: boolean) => Promise<void> | void
+  onSaved: (
+    team: CollabTeamConfig,
+    isNew: boolean,
+    options?: { readonly keepOpen?: boolean },
+  ) => Promise<void> | void
   onBindingsChanged: (message?: string) => Promise<void> | void
   onProfilesChanged?: () => Promise<void>
 }) {
@@ -431,10 +436,22 @@ export function TeamConfigDialog({
   const [bindingBusy, setBindingBusy] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const groupSubviewBackRef = useRef<(() => boolean) | null>(null)
+  const promotedTeamIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (!target) {
       setDraft(null)
+      promotedTeamIdRef.current = null
+      return
+    }
+    if (
+      target.team !== 'new' &&
+      promotedTeamIdRef.current &&
+      target.team.id === promotedTeamIdRef.current
+    ) {
+      promotedTeamIdRef.current = null
+      setDraft(structuredClone(target.team))
       return
     }
     const nextDraft =
@@ -510,7 +527,7 @@ export function TeamConfigDialog({
     if (drillMemberId === memberId) setDrillMemberId(null)
   }
 
-  const handleSaveTeam = async () => {
+  const handleSaveTeam = async (options: { readonly keepOpen?: boolean } = {}) => {
     if (!draft.name.trim()) {
       setSection('basic')
       setError('请填写协作小队名称')
@@ -528,8 +545,14 @@ export function TeamConfigDialog({
       const saved = isNew
         ? await bridgeApi.createCollabTeamEntity(payload)
         : await bridgeApi.updateCollabTeam(draft.id, payload)
-      await onSaved(saved, isNew)
-      onClose()
+      if (options.keepOpen) {
+        promotedTeamIdRef.current = saved.id
+        setDraft(structuredClone(saved))
+        await onSaved(saved, isNew, { keepOpen: true })
+      } else {
+        await onSaved(saved, isNew)
+        onClose()
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (msg.includes('工作目录')) setSection('basic')
@@ -682,7 +705,10 @@ export function TeamConfigDialog({
     const chatLabel = chatNameById.get(drillChatId) || drillChatId
     subview = {
       title: `${chatLabel} · ${draft.name}`,
-      onBack: () => setDrillChatId(null),
+      onBack: () => {
+        if (groupSubviewBackRef.current?.()) return
+        setDrillChatId(null)
+      },
       content: (
         <TeamGroupBindingSubview
           team={draft}
@@ -692,7 +718,16 @@ export function TeamConfigDialog({
           bots={bots}
           groups={groups}
           runtimes={runtimes}
+          runtimeConcurrency={runtimeConcurrency}
           models={models}
+          profileRevision={profileRevision}
+          onProfilesChanged={async () => {
+            setProfileRevision((v) => v + 1)
+            await onProfilesChanged?.()
+          }}
+          registerBackHandler={(handler) => {
+            groupSubviewBackRef.current = handler
+          }}
           onBack={() => setDrillChatId(null)}
           onClose={onClose}
           onSaved={async () => {
@@ -733,7 +768,7 @@ export function TeamConfigDialog({
       title={isNew ? '新建协作小队' : draft.name || '协作小队'}
       sections={SECTIONS.map((s) =>
         s.key === 'groups' && !isNew
-          ? { ...s, label: `已绑定群 (${teamBindings.length})` }
+          ? { ...s, count: teamBindings.length }
           : s,
       )}
       active={section}
@@ -993,7 +1028,7 @@ export function TeamConfigDialog({
                     variant="outline"
                     icon={<IconPlusOutlineRegular size={14} />}
                     disabled={saving}
-                    onClick={() => void handleSaveTeam()}
+                    onClick={() => void handleSaveTeam({ keepOpen: true })}
                   >
                     先创建小队
                   </Button>

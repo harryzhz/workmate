@@ -1,14 +1,17 @@
 import type { SqlMigration } from './001-initial.js'
 
 /**
- * Migration 024:
+ * Migration 026:
  * Adds persistent multi-agent collaboration teams (`collab_teams`) and
  * 1-to-1 group bindings (`collab_team_group_bindings` keyed by `chat_id`)
  * as the single source of truth for team charters, roles, and per-group overrides.
+ *
+ * Version 026 intentionally reserves 024/025 for concurrent parallel PRs
+ * (`024_dream_session_watermarks`, `025_*`).
  */
 export const COLLAB_TEAMS_MIGRATION: SqlMigration = {
-  version: 24,
-  name: '024_collab_teams',
+  version: 26,
+  name: '026_collab_teams',
   sql: `
 CREATE TABLE IF NOT EXISTS collab_teams (
   id TEXT PRIMARY KEY,

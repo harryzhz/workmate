@@ -248,7 +248,9 @@ export class CockpitProjector {
         description,
         ...(disc?.avatar ? { avatar: disc.avatar } : {}),
         configured: Boolean(configured),
-        inChat: Boolean(disc),
+        inChat: this.config.hasSyncedChatsForBot(botId)
+          ? Boolean(disc)
+          : Boolean(disc || configured),
         effectiveWorkspaceName: this.resolveGroupWorkspaceName(bot, effectiveGroup, chatName),
         effectiveWorkingDir: resolveEffectiveWorkingDir(bot, effectiveGroup),
         runtimeSource: effectiveRuntime.source,

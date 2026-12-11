@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { LarkQrJobView } from '@workmate/channel-lark'
+import { isGroupEnabled, type LarkQrJobView } from '@workmate/channel-lark'
 import type { BotConnectionPool } from '../src/bot-connection-pool.js'
 import type { PeerCollabService } from '../src/peer/collab-service.js'
 import { CollabTeamBuilderService } from '../src/peer/team-builder.js'
@@ -122,7 +122,7 @@ describe('CollabTeamBuilderService', () => {
       platform,
       connections,
       peerCollab,
-      collabTeamService,
+      teamService: collabTeamService,
       syncGroupWorkspace: vi.fn(async () => {}),
       pollIntervalMs: 5,
     })
@@ -182,7 +182,19 @@ describe('CollabTeamBuilderService', () => {
     store.mergeDiscoveredChats('auto-bot-1', [{ chatId: 'chat_team_demo', name: 'Core 群' }])
     store.mergeDiscoveredChats('auto-bot-2', [{ chatId: 'chat_team_demo', name: 'Core 群' }])
     store.mergeDiscoveredChats('existing-verifier', [{ chatId: 'chat_team_demo', name: 'Core 群' }])
+    // Syncing joined chats triggers refreshBindingsForChats -> seeds configured_only members automatically.
+    await collabTeamService.refreshBindingsForChats(['chat_team_demo'])
     const effectiveLeader = store.getEffectiveGroup('auto-bot-1', 'chat_team_demo')
+    const leaderBot = store.getBot('auto-bot-1')!
+    const builderBot = store.getBot('auto-bot-2')!
+    const verifierBot = store.getBot('existing-verifier')!
+    expect(isGroupEnabled(leaderBot, effectiveLeader)).toBe(true)
+    expect(isGroupEnabled(builderBot, store.getEffectiveGroup('auto-bot-2', 'chat_team_demo'))).toBe(
+      true,
+    )
+    expect(
+      isGroupEnabled(verifierBot, store.getEffectiveGroup('existing-verifier', 'chat_team_demo')),
+    ).toBe(true)
     expect(effectiveLeader?.collab?.enabled).toBe(true)
     expect(effectiveLeader?.collab?.maxHops).toBe(6)
     expect(
@@ -242,7 +254,7 @@ describe('CollabTeamBuilderService', () => {
         },
         connections,
         peerCollab: { syncLocalPeerGroupConfigs } as unknown as PeerCollabService,
-        collabTeamService,
+        teamService: collabTeamService,
         syncGroupWorkspace: vi.fn(async () => {}),
       })
 
@@ -288,7 +300,7 @@ describe('CollabTeamBuilderService', () => {
           listGroupMembers: vi.fn(async () => []),
         } as unknown as BotConnectionPool,
         peerCollab: { syncLocalPeerGroupConfigs } as unknown as PeerCollabService,
-        collabTeamService,
+        teamService: collabTeamService,
         syncGroupWorkspace: vi.fn(async () => {}),
         pollIntervalMs: 30_000,
         memberTimeoutMs: 60_000,

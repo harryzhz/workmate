@@ -219,6 +219,19 @@ export class CollabTeamService {
     }
     const normalized = this.validateAndBuildTeam(cleanId, input, existing)
     const saved = this.host.store.upsertCollabTeam(normalized)
+    const enabledBindings = this.host.store
+      .listCollabTeamBindingsByTeam(saved.id)
+      .filter((b) => b.enabled)
+    for (const binding of enabledBindings) {
+      this.seedMinimalGroupsForBoundMembers(saved, binding)
+    }
+    if (enabledBindings.length > 0) {
+      await Promise.allSettled(
+        enabledBindings.map((binding) =>
+          this.refreshBindingPeerOpenIds(binding.chatId).catch(() => undefined),
+        ),
+      )
+    }
     await this.syncBoundWorkspacesForTeam(saved)
     this.host.invalidateSessionViewer?.()
     return saved
@@ -330,7 +343,7 @@ export class CollabTeamService {
     let saved = this.host.store.upsertCollabTeamBinding(nextBinding)
 
     // Auto-enable minimal per-group records for in-chat configured_only members without explicit group rows.
-    if (!sameTeam) {
+    if (saved.enabled) {
       this.seedMinimalGroupsForBoundMembers(team, saved)
     }
 
@@ -364,6 +377,10 @@ export class CollabTeamService {
     if (!binding) return undefined
     const team = this.host.store.getCollabTeam(binding.teamId)
     if (!team) return binding
+
+    if (binding.enabled) {
+      this.seedMinimalGroupsForBoundMembers(team, binding)
+    }
 
     const listGroupMembers = this.host.connections?.listGroupMembers
     const statuses = new Map(
@@ -819,6 +836,7 @@ export class CollabTeamService {
     team: CollabTeamConfig,
     binding: CollabTeamGroupBinding,
   ): void {
+    if (!binding.enabled) return
     const discovered = this.host.store.configRepo.getDiscoveredChats()
     for (const member of team.members) {
       if (binding.memberOverrides[member.memberId]?.enabled === false) continue

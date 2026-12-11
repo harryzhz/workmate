@@ -768,11 +768,14 @@ function WorkmateWorkbenchPage() {
         models={data.models}
         onClose={() => setEditingTeam(null)}
         onProfilesChanged={data.refreshRuntimes}
-        onSaved={async (saved, isNew) => {
+        onSaved={async (saved, isNew, opts) => {
           setToast({
             text: isNew ? `已创建协作小队「${saved.name}」` : `已保存协作小队「${saved.name}」`,
             ok: true,
           })
+          if (opts?.keepOpen) {
+            setEditingTeam({ team: saved, initialSection: 'groups' })
+          }
           await data.refresh()
         }}
         onBindingsChanged={async (message) => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button,
   IconChevronLeftOutlineRegular,
@@ -19,6 +19,7 @@ import type {
   CollabTeamSessionModeOverride,
   GroupView,
   ModelGroup,
+  RuntimeConcurrencyConfig,
   RuntimeOption,
   UpsertCollabTeamBindingPayload,
   UpsertCollabTeamPayload,
@@ -44,6 +45,7 @@ import {
   TextField,
 } from './fields.js'
 import { formatRuntimeSummary, leafDirectoryLabel } from './options.js'
+import { RuntimeProfilePanel } from './RuntimeProfileDialog.js'
 
 type BindingTab = 'settings' | 'members' | 'preview'
 
@@ -123,7 +125,11 @@ export function TeamGroupBindingSubview({
   bots,
   groups,
   runtimes,
+  runtimeConcurrency,
   models,
+  profileRevision = 0,
+  onProfilesChanged,
+  registerBackHandler,
   backLabel = '已绑定群',
   onBack,
   onClose,
@@ -136,7 +142,11 @@ export function TeamGroupBindingSubview({
   bots: readonly BotRecord[]
   groups: readonly GroupView[]
   runtimes: readonly RuntimeOption[]
+  runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
+  profileRevision?: number
+  onProfilesChanged?: () => Promise<void>
+  registerBackHandler?: (handler: (() => boolean) | null) => void
   backLabel?: string
   onBack: () => void
   onClose: () => void
@@ -153,14 +163,41 @@ export function TeamGroupBindingSubview({
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
+  const [profileView, setProfileView] = useState<{
+    memberId: string
+    runtimeId: string
+    initialProfileId?: string
+  } | null>(null)
+  const [localProfileRevision, setLocalProfileRevision] = useState(0)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
+  const latestBindingRef = useRef(binding)
+  latestBindingRef.current = binding
+
   useEffect(() => {
-    setDraft(binding ? structuredClone(binding) : buildEmptyBinding(team.id, chatId))
+    const initial = latestBindingRef.current
+    setDraft(initial ? structuredClone(initial) : buildEmptyBinding(team.id, chatId))
     setError('')
     setDirPickerOpen(false)
-  }, [team.id, chatId, binding])
+    setProfileView(null)
+  }, [team.id, chatId])
+
+  useEffect(() => {
+    if (!registerBackHandler) return
+    registerBackHandler(() => {
+      if (profileView) {
+        setProfileView(null)
+        return true
+      }
+      if (dirPickerOpen) {
+        setDirPickerOpen(false)
+        return true
+      }
+      return false
+    })
+    return () => registerBackHandler(null)
+  }, [registerBackHandler, profileView, dirPickerOpen])
 
   useEffect(() => {
     if (!team.members.some((m) => m.memberId === previewMemberId)) {
@@ -303,6 +340,43 @@ export function TeamGroupBindingSubview({
     } finally {
       setSaving(false)
     }
+  }
+
+  const profileViewRuntime = profileView
+    ? runtimes.find((r) => r.id === profileView.runtimeId)
+    : undefined
+
+  if (profileViewRuntime && profileView) {
+    const targetMemberId = profileView.memberId
+    return (
+      <RuntimeProfilePanel
+        runtime={profileViewRuntime}
+        initialProfileId={profileView.initialProfileId}
+        concurrency={runtimeConcurrency}
+        backLabel={`${chatName} · 成员微调`}
+        onBack={() => setProfileView(null)}
+        onClose={onClose}
+        onChanged={async (nextProfileId) => {
+          setLocalProfileRevision((v) => v + 1)
+          await onProfilesChanged?.()
+          if (nextProfileId !== undefined) {
+            updateMemberOverride(targetMemberId, (cur) => {
+              const curRt = cur.runtimeOverride
+              const changed = nextProfileId !== (curRt?.runtimeProfileId ?? '')
+              return {
+                ...cur,
+                runtimeOverride: {
+                  agentPreset: curRt?.agentPreset || profileViewRuntime.id,
+                  runtimeProfileId: nextProfileId,
+                  model: changed ? '' : curRt?.model ?? '',
+                  reasoningEffort: changed ? '' : curRt?.reasoningEffort ?? '',
+                },
+              }
+            })
+          }
+        }}
+      />
+    )
   }
 
   if (dirPickerOpen) {
@@ -586,6 +660,16 @@ export function TeamGroupBindingSubview({
                               }}
                               runtimes={runtimes}
                               models={models}
+                              concurrency={runtimeConcurrency}
+                              profileRevision={profileRevision + localProfileRevision}
+                              onProfilesChanged={onProfilesChanged}
+                              onManageProfiles={(rt, pid) =>
+                                setProfileView({
+                                  memberId: m.memberId,
+                                  runtimeId: rt.id,
+                                  ...(pid ? { initialProfileId: pid } : {}),
+                                })
+                              }
                               onChange={(next) =>
                                 updateMemberOverride(m.memberId, (cur) => ({
                                   ...cur,

@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
+import { isGroupEnabled } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BotConnectionPool } from '../src/bot-connection-pool.js'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
@@ -384,6 +385,124 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
       expect(previewed.preview.inspection.workingDir).toBe(workDir)
     } finally {
       await new Promise<void>((r) => server.close(() => r()))
+      store.close()
+    }
+  })
+
+  it('auto-seeds configured_only members across late join sync, updateTeam member additions, and binding re-enable without overwriting explicit enabled:false', async () => {
+    const dataDir = makeTempDir('wm-ct-seed-')
+    const workDir = makeTempDir('wm-ct-seed-ws-')
+    const store = new LarkBridgeStore(dataDir)
+    try {
+      seedThreeBots(store, workDir)
+      const connections = {
+        listBotStatuses: () => [
+          { botId: 'bot_nova', botOpenId: 'ou_self_bot_nova', connected: true },
+          { botId: 'bot_forge', botOpenId: 'ou_self_bot_forge', connected: true },
+          { botId: 'bot_iris', botOpenId: 'ou_self_bot_iris', connected: true },
+        ],
+        listGroupMembers: vi.fn(async (viewerBotId: string) => [
+          { openId: `ou_nova_in_${viewerBotId}`, name: 'Nova', memberType: 'bot', larkAppId: 'app_nova' },
+          { openId: `ou_forge_in_${viewerBotId}`, name: 'Forge', memberType: 'bot', larkAppId: 'app_forge' },
+          { openId: `ou_iris_in_${viewerBotId}`, name: 'Iris', memberType: 'bot', larkAppId: 'app_iris' },
+        ]),
+      } as unknown as BotConnectionPool
+      const service = new CollabTeamService({ store, connections })
+
+      // 1. Bind team BEFORE bots join chat_late (so discoveredChats has no entry yet).
+      const team = service.createTeam({
+        name: '渐进编队',
+        members: [
+          { memberId: 'm_nova', botId: 'bot_nova', roleName: 'Leader' },
+          { memberId: 'm_forge', botId: 'bot_forge', roleName: 'Builder' },
+        ],
+        coordinatorMemberId: 'm_nova',
+      })
+      await service.upsertGroupBinding(team.id, 'chat_late', { enabled: true })
+
+      // Explicitly disable bot_forge in chat_late (must NEVER be overwritten by later seeding).
+      store.upsertGroup({
+        botId: 'bot_forge',
+        chatId: 'chat_late',
+        chatName: '后入群测试',
+        enabled: false,
+      })
+
+      // 2. Bots join chat_late and sync completes -> refreshBindingsForChats auto-seeds bot_nova,
+      //    while preserving bot_forge's explicit enabled:false.
+      store.mergeDiscoveredChats('bot_nova', [{ chatId: 'chat_late', name: '后入群测试' }])
+      store.mergeDiscoveredChats('bot_forge', [{ chatId: 'chat_late', name: '后入群测试' }])
+      store.mergeDiscoveredChats('bot_iris', [{ chatId: 'chat_late', name: '后入群测试' }])
+      await service.refreshBindingsForChats(['chat_late'])
+
+      expect(
+        isGroupEnabled(store.getBot('bot_nova')!, store.getEffectiveGroup('bot_nova', 'chat_late')),
+      ).toBe(true)
+      expect(
+        isGroupEnabled(
+          store.getBot('bot_forge')!,
+          store.getEffectiveGroup('bot_forge', 'chat_late'),
+        ),
+      ).toBe(false)
+      expect(store.getCollabTeamBinding('chat_late')?.resolvedPeerOpenIds['bot_nova']).toMatchObject(
+        { bot_forge: 'ou_forge_in_bot_nova' },
+      )
+
+      // 3. updateTeam adds configured_only bot_iris to the already-bound team ->
+      //    auto-seeds bot_iris AND refreshes resolvedPeerOpenIds for all members!
+      await service.updateTeam(team.id, {
+        name: team.name,
+        coordinatorMemberId: 'm_nova',
+        members: [
+          ...team.members,
+          { memberId: 'm_iris', botId: 'bot_iris', roleName: 'Verifier' },
+        ],
+      })
+      expect(
+        isGroupEnabled(store.getBot('bot_iris')!, store.getEffectiveGroup('bot_iris', 'chat_late')),
+      ).toBe(true)
+      expect(store.getCollabTeamBinding('chat_late')?.resolvedPeerOpenIds['bot_nova']).toMatchObject(
+        {
+          bot_forge: 'ou_forge_in_bot_nova',
+          bot_iris: 'ou_iris_in_bot_nova',
+        },
+      )
+      expect(store.getCollabTeamBinding('chat_late')?.resolvedPeerOpenIds['bot_iris']).toMatchObject(
+        {
+          bot_nova: 'ou_nova_in_bot_iris',
+          bot_forge: 'ou_forge_in_bot_iris',
+        },
+      )
+      // Explicit enabled:false on bot_forge still preserved after updateTeam & same-team re-upsert.
+      await service.upsertGroupBinding(team.id, 'chat_late', { enabled: true })
+      expect(store.getGroup('bot_forge', 'chat_late')?.enabled).toBe(false)
+
+      // 4. Cold-start GroupView.inChat matches store.isBotInChat before syncJoinedChats completes.
+      const coldStore = new LarkBridgeStore(makeTempDir('wm-ct-cold-'))
+      try {
+        seedThreeBots(coldStore, workDir)
+        coldStore.upsertGroup({
+          botId: 'bot_nova',
+          chatId: 'chat_cold',
+          chatName: '冷启动群',
+          enabled: true,
+        })
+        expect(coldStore.isBotInChat('bot_nova', 'chat_cold')).toBe(true)
+        const coldViews = coldStore.listGroupViews()
+        expect(coldViews.find((v) => v.botId === 'bot_nova' && v.chatId === 'chat_cold')?.inChat).toBe(
+          true,
+        )
+        // Once sync runs and reports bot_nova is not in chat_cold, both drop to false consistently.
+        coldStore.mergeDiscoveredChats('bot_nova', [])
+        expect(coldStore.isBotInChat('bot_nova', 'chat_cold')).toBe(false)
+        const syncedViews = coldStore.listGroupViews()
+        expect(
+          syncedViews.find((v) => v.botId === 'bot_nova' && v.chatId === 'chat_cold')?.inChat,
+        ).toBe(false)
+      } finally {
+        coldStore.close()
+      }
+    } finally {
       store.close()
     }
   })
