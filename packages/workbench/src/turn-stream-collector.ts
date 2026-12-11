@@ -667,7 +667,7 @@ export interface TurnStreamCollectorOptions {
 export class TurnStreamCollector {
   private readonly options: TurnStreamCollectorOptions
   private readonly sessionId: string
-  private readonly processedRefs = new WeakSet<object>()
+  private processedRefs = new WeakSet<object>()
   private readonly bufferedLiveEvents: SessionEvent[] = []
 
   private phase: TurnStreamPhase = 'running'
@@ -945,16 +945,20 @@ export class TurnStreamCollector {
     if (!claimSessionTurn(this.sessionId, turn)) {
       return false
     }
+    this.resetProcessedState()
     this.targetTurn = turn
     this.targetTurnConfirmed = true
     this.notifyTurnBound(turn)
     for (let i = startIndex; i < snapshot.length && this.phase === 'running'; i += 1) {
       const ev = snapshot[i]!
-      if (ev.type === 'turn/start' && i === startIndex) {
-        this.markProcessed(ev)
-        const seq = eventSeqOf(ev)
-        if (seq !== undefined) this.options.onEventSeq?.(seq)
-        continue
+      if (ev.type === 'turn/start') {
+        if (i === startIndex) {
+          this.markProcessed(ev)
+          const seq = eventSeqOf(ev)
+          if (seq !== undefined) this.options.onEventSeq?.(seq)
+          continue
+        }
+        if (ev.data.turn !== turn) break
       }
       this.processEvent(ev, { fromSnapshot: true })
     }
@@ -992,6 +996,11 @@ export class TurnStreamCollector {
       onTimeout()
     }, delayMs)
     this.guardTimer.unref?.()
+  }
+
+  private resetProcessedState(): void {
+    this.processedRefs = new WeakSet<object>()
+    this.maxProcessedSeq = -1
   }
 
   private markProcessed(event: SessionEvent): boolean {
@@ -1040,7 +1049,6 @@ export class TurnStreamCollector {
 
   processEvent(event: SessionEvent, opts: { readonly fromSnapshot: boolean }): void {
     if (this.phase !== 'running') return
-    if (!this.markProcessed(event)) return
     const { fromSnapshot } = opts
     const seq = eventSeqOf(event)
 
@@ -1050,6 +1058,10 @@ export class TurnStreamCollector {
           return
         }
         if (!claimSessionTurn(this.sessionId, event.data.turn)) return
+        if (!this.markProcessed(event)) {
+          releaseSessionTurn(this.sessionId, event.data.turn)
+          return
+        }
         this.targetTurn = event.data.turn
         this.targetTurnConfirmed = this.options.targetTurn !== undefined
         this.lastStepEndAtMs = undefined
@@ -1060,6 +1072,13 @@ export class TurnStreamCollector {
       }
       return
     }
+
+    // Only deduplicate and advance seq watermarks for events belonging to the currently bound/candidate turn.
+    const belongsToTargetTurn =
+      event.type === 'user/message' ||
+      (event.data as { readonly turn?: number } | undefined)?.turn === this.targetTurn
+    if (!belongsToTargetTurn) return
+    if (!this.markProcessed(event)) return
 
     if (event.type === 'user/message') {
       if (!this.targetTurnConfirmed) {
@@ -1074,6 +1093,7 @@ export class TurnStreamCollector {
         this.targetTurn = undefined
         this.lastStepEndAtMs = undefined
         this.lastAssistantMessageAtMs = undefined
+        this.resetProcessedState()
         this.tracker = this.createTracker()
         this.silenceTracker = new TurnSilenceTracker()
         this.options.onUnsentSubstantiveChange?.(undefined)

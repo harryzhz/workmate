@@ -275,6 +275,16 @@ export function reattachTurnAndCollectReply(
 
       if (collector.currentPhase !== 'running') return
 
+      const armIdleGraceGuard = () => {
+        const graceMs = Math.max(50, options.idleGraceMs ?? DEFAULT_REATTACH_IDLE_GRACE_MS)
+        collector.armGuardTimer(graceMs, () => {
+          collector.replaySnapshotForBoundTurn(readSnapshot())
+          if (collector.currentPhase === 'running' && !isAgentAliveBusy(agent)) {
+            settleNotFound()
+          }
+        })
+      }
+
       // 4. Safeguards so reattach never hangs indefinitely if the turn never started or the agent already went idle.
       if (collector.boundTurn === undefined) {
         if (!isAgentAliveBusy(agent)) {
@@ -287,22 +297,26 @@ export function reattachTurnAndCollectReply(
           const latestSnap = readSnapshot()
           const retryLoc = locateTurnInSnapshot(latestSnap, snapshotCriteria)
           if (retryLoc) {
-            collector.bindAndReplaySnapshotTurn(retryLoc.turn, latestSnap, retryLoc.startIndex)
+            const claimed = collector.bindAndReplaySnapshotTurn(
+              retryLoc.turn,
+              latestSnap,
+              retryLoc.startIndex,
+            )
+            if (!claimed) {
+              settleNotFound()
+              return
+            }
             if (collector.currentPhase !== 'running') return
+            if (!isAgentAliveBusy(agent)) {
+              armIdleGraceGuard()
+            }
+            return
           }
-          if (collector.boundTurn === undefined) {
-            settleNotFound()
-          }
+          settleNotFound()
         })
       } else if (!isAgentAliveBusy(agent)) {
         // Turn started in snapshot without `turn/end`, yet agent reports idle — wait briefly for late flush.
-        const graceMs = Math.max(50, options.idleGraceMs ?? DEFAULT_REATTACH_IDLE_GRACE_MS)
-        collector.armGuardTimer(graceMs, () => {
-          collector.replaySnapshotForBoundTurn(readSnapshot())
-          if (collector.currentPhase === 'running' && !isAgentAliveBusy(agent)) {
-            settleNotFound()
-          }
-        })
+        armIdleGraceGuard()
       }
     } catch (err) {
       collector.fail(err instanceof Error ? err : new Error(String(err)))

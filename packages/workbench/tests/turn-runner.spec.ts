@@ -1649,4 +1649,240 @@ describe('TurnStreamCollector adversarial boundary tests', () => {
     expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
     unblockIntermediate()
   })
+
+  it('does not pollute dedupe watermarks before turn binding when snapshot initially only has turn/start and live user/assistant/turn/end arrive before unboundTimeoutMs', async () => {
+    const activeListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let bucket = activeListeners.get(name)
+        if (!bucket) {
+          bucket = new Set()
+          activeListeners.set(name, bucket)
+        }
+        bucket.add(fn)
+        return () => {
+          bucket!.delete(fn)
+        }
+      },
+    } as unknown as Context
+
+    const emitSession = (session: Session, ev: unknown) => {
+      for (const fn of [...(activeListeners.get('session/event') ?? [])]) {
+        fn(session, ev)
+      }
+    }
+
+    // Snapshot starts right after `turn/start` landed, BEFORE `user/message` was persisted.
+    const snapshot: unknown[] = [{ seq: 10, type: 'turn/start', data: { turn: 3 } }]
+    const session = {
+      id: 'sess-unbound-seq-pollute',
+      snapshotEvents: () => snapshot as unknown as SessionEvent[],
+    } as unknown as Session
+
+    const agent = {
+      session,
+      status: 'running',
+    } as unknown as Agent & { status: string }
+
+    const seenSeqs: number[] = []
+    const reattachPromise = reattachTurnAndCollectReply(ctx, agent, {
+      expectedUserMessageId: 'u-reattach-gap',
+      unboundTimeoutMs: 60,
+      idleGraceMs: 60,
+      onEventSeq: (seq) => seenSeqs.push(seq),
+    })
+
+    // Live events arrive (exact same object references appended to snapshot) while collector is still unbound.
+    // Neither `processedRefs` nor `maxProcessedSeq` may be polluted by these pre-bind events.
+    const userMsgEv = {
+      seq: 11,
+      type: 'user/message',
+      data: { id: 'u-reattach-gap', source: { kind: 'user' } },
+    }
+    const assistantEv = {
+      seq: 12,
+      type: 'assistant/message',
+      data: {
+        turn: 3,
+        step: 1,
+        message: { content: [{ type: 'text', text: '热更交界完整回复' }] },
+      },
+    }
+    const turnEndEv = {
+      seq: 13,
+      type: 'turn/end',
+      data: { turn: 3, reason: { kind: 'completed' } },
+    }
+    for (const ev of [userMsgEv, assistantEv, turnEndEv]) {
+      snapshot.push(ev)
+      emitSession(session, ev)
+    }
+    agent.status = 'idle'
+
+    const result = await reattachPromise
+    expect(result).toEqual({
+      outcome: 'completed',
+      replyText: '热更交界完整回复',
+      turn: 3,
+      silencedByTool: false,
+    })
+    expect(seenSeqs).toEqual([10, 11, 12, 13])
+    expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
+  })
+
+  it('arms idleGraceMs and settles not_found while releasing turn claim when unboundTimeoutMs binds an unfinished turn on an idle agent', async () => {
+    const activeListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let bucket = activeListeners.get(name)
+        if (!bucket) {
+          bucket = new Set()
+          activeListeners.set(name, bucket)
+        }
+        bucket.add(fn)
+        return () => {
+          bucket!.delete(fn)
+        }
+      },
+    } as unknown as Context
+
+    const emitSession = (session: Session, ev: unknown) => {
+      for (const fn of [...(activeListeners.get('session/event') ?? [])]) {
+        fn(session, ev)
+      }
+    }
+
+    const snapshot: unknown[] = [{ seq: 20, type: 'turn/start', data: { turn: 5 } }]
+    const session = {
+      id: 'sess-retry-loc-idle-grace',
+      snapshotEvents: () => snapshot as unknown as SessionEvent[],
+    } as unknown as Session
+
+    const agent = {
+      session,
+      status: 'running',
+    } as unknown as Agent & { status: string }
+
+    const reattachPromise = reattachTurnAndCollectReply(ctx, agent, {
+      expectedUserMessageId: 'u-retry-idle',
+      unboundTimeoutMs: 50,
+      idleGraceMs: 50,
+    })
+
+    // User + partial assistant land without `turn/end`, then agent becomes idle before secondary bind.
+    const userMsgEv = {
+      seq: 21,
+      type: 'user/message',
+      data: { id: 'u-retry-idle', source: { kind: 'user' } },
+    }
+    const partialAssistantEv = {
+      seq: 22,
+      type: 'assistant/message',
+      data: {
+        turn: 5,
+        step: 1,
+        message: { content: [{ type: 'text', text: '未完结半截内容' }] },
+      },
+    }
+    for (const ev of [userMsgEv, partialAssistantEv]) {
+      snapshot.push(ev)
+      emitSession(session, ev)
+    }
+    agent.status = 'idle'
+
+    // Must NOT hang; unboundTimeoutMs binds turn=5 -> sees idle -> arms idleGraceMs -> settles not_found.
+    const result = await reattachPromise
+    expect(result).toEqual({
+      outcome: 'not_found',
+      replyText: '',
+    })
+    expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
+
+    // Verify (sessionId, turn=5) claim was 100% released by immediately reattaching to turn=5 after turn/end lands.
+    snapshot.push({
+      seq: 23,
+      type: 'turn/end',
+      data: { turn: 5, reason: { kind: 'completed' } },
+    })
+    const reclaimed = await reattachTurnAndCollectReply(ctx, agent, {
+      targetTurn: 5,
+      expectedUserMessageId: 'u-retry-idle',
+    })
+    expect(reclaimed).toEqual({
+      outcome: 'completed',
+      replyText: '未完结半截内容',
+      turn: 5,
+      silencedByTool: false,
+    })
+    expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
+  })
+
+  it('resets processedRefs and maxProcessedSeq when releasing a mismatched foreign turn so subsequent snapshot recovery is never blocked', async () => {
+    const activeListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let bucket = activeListeners.get(name)
+        if (!bucket) {
+          bucket = new Set()
+          activeListeners.set(name, bucket)
+        }
+        bucket.add(fn)
+        return () => {
+          bucket!.delete(fn)
+        }
+      },
+    } as unknown as Context
+
+    const emitSession = (session: Session, ev: unknown) => {
+      for (const fn of [...(activeListeners.get('session/event') ?? [])]) {
+        fn(session, ev)
+      }
+    }
+
+    const snapshot: unknown[] = [{ seq: 10, type: 'turn/start', data: { turn: 3 } }]
+    const session = {
+      id: 'sess-foreign-release-reset',
+      snapshotEvents: () => snapshot as unknown as SessionEvent[],
+    } as unknown as Session
+
+    const agent = {
+      session,
+      status: 'running',
+    } as unknown as Agent & { status: string }
+
+    const reattachPromise = reattachTurnAndCollectReply(ctx, agent, {
+      expectedUserMessageId: 'u-ours',
+      unboundTimeoutMs: 60,
+      idleGraceMs: 60,
+    })
+
+    // A foreign turn (higher seq 30/31) temporarily claims then mismatches -> must reset dedupe state.
+    emitSession(session, { seq: 30, type: 'turn/start', data: { turn: 9 } })
+    emitSession(session, {
+      seq: 31,
+      type: 'user/message',
+      data: { id: 'u-foreign', source: { kind: 'user' } },
+    })
+
+    // Meanwhile our actual turn (seq 10..13 < 30!) finishes in snapshot before unboundTimeoutMs.
+    snapshot.push(
+      { seq: 11, type: 'user/message', data: { id: 'u-ours', source: { kind: 'user' } } },
+      {
+        seq: 12,
+        type: 'assistant/message',
+        data: { turn: 3, step: 1, message: { content: [{ type: 'text', text: '异回合释放后恢复成功' }] } },
+      },
+      { seq: 13, type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } },
+    )
+    agent.status = 'idle'
+
+    const result = await reattachPromise
+    expect(result).toEqual({
+      outcome: 'completed',
+      replyText: '异回合释放后恢复成功',
+      turn: 3,
+      silencedByTool: false,
+    })
+    expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
+  })
 })
