@@ -1,6 +1,13 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ExternalRuntimeProfile } from '../../types.js'
 import type { ExternalRuntimeSpec } from '../config.js'
@@ -26,14 +33,125 @@ import type {
   RuntimeQuotaGroup,
   RuntimeQuotaProbeOutcome,
   RuntimeQuotaWindow,
+  RuntimeSubscriptionQuotaCredits,
 } from './types.js'
 
-const AGY_QUOTA_TIMEOUT_MS = 15_000
+// Allow headroom for occasional 10s aicode -> CCPA fallback so `agy usage --json`
+// finishes (or reports Eligibility check failed for statusLine fallback) before timing out.
+const AGY_QUOTA_TIMEOUT_MS = 20_000
+const AGY_STATUSLINE_TIMEOUT_MS = 28_000
+const AGY_STATUSLINE_KILL_GRACE_MS = 2_500
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 const API_AUTH_METHODS = new Set(['gemini-api-key', 'agent-platform'])
 const API_MODEL_PROVIDERS = new Set(['gemini', 'vertex', 'agent-platform'])
 const UNAUTHENTICATED_RE =
   /not logged into|not logged in|please sign in|sign in|unauthenticated|login required|no oauth token|missing credentials/i
+const ELIGIBILITY_FAILED_RE =
+  /eligibility check failed|not currently available in your location/i
+
+const WINDOW_SUFFIX_RE =
+  /[-_\s]+(?:5h|5[-_]?hours?|five[-_]?hours?|weekly|week|7d|daily|day|24h|1d|monthly|month|30d)$/i
+
+const STATUSLINE_CAPTURE_PY = [
+  'import json, os, sys',
+  'out_path = sys.argv[1]',
+  'try:',
+  '    raw = sys.stdin.read()',
+  '    data = json.loads(raw) if raw.strip() else None',
+  'except Exception:',
+  '    data = None',
+  'if isinstance(data, dict) and isinstance(data.get("quota"), dict) and len(data["quota"]) > 0:',
+  '    tmp_path = out_path + ".tmp." + str(os.getpid())',
+  '    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)',
+  '    try:',
+  '        with os.fdopen(fd, "w", encoding="utf-8") as f:',
+  '            json.dump(data, f)',
+  '    except Exception:',
+  '        try:',
+  '            os.unlink(tmp_path)',
+  '        except OSError:',
+  '            pass',
+  '        raise',
+  '    os.replace(tmp_path, out_path)',
+  'sys.stdout.write("ok\\n")',
+  'sys.stdout.flush()',
+].join('\n')
+
+const STATUSLINE_PTY_LAUNCHER_PY = [
+  'import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time',
+  'agy_bin, settings_file, out_file, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])',
+  'stop_requested = False',
+  'def _handle_stop(_signum, _frame):',
+  '    global stop_requested',
+  '    stop_requested = True',
+  'signal.signal(signal.SIGTERM, _handle_stop)',
+  'signal.signal(signal.SIGINT, _handle_stop)',
+  'master_fd, slave_fd = pty.openpty()',
+  'proc = None',
+  'try:',
+  '    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))',
+  '    proc = subprocess.Popen(',
+  '        [agy_bin, "--settings", settings_file],',
+  '        stdin=slave_fd,',
+  '        stdout=slave_fd,',
+  '        stderr=slave_fd,',
+  '        cwd=os.path.dirname(out_file),',
+  '        start_new_session=True,',
+  '        close_fds=True,',
+  '    )',
+  '    os.close(slave_fd)',
+  '    slave_fd = -1',
+  '    deadline = time.monotonic() + timeout_s',
+  '    while not stop_requested and time.monotonic() < deadline:',
+  '        if os.path.exists(out_file):',
+  '            break',
+  '        if proc.poll() is not None:',
+  '            break',
+  '        try:',
+  '            ready, _, _ = select.select([master_fd], [], [], 0.1)',
+  '        except (InterruptedError, ValueError, OSError):',
+  '            break',
+  '        if ready:',
+  '            try:',
+  '                chunk = os.read(master_fd, 4096)',
+  '                if not chunk:',
+  '                    break',
+  '            except OSError:',
+  '                break',
+  'finally:',
+  '    if slave_fd >= 0:',
+  '        try:',
+  '            os.close(slave_fd)',
+  '        except OSError:',
+  '            pass',
+  '    if proc is not None and proc.poll() is None:',
+  '        try:',
+  '            os.killpg(proc.pid, signal.SIGTERM)',
+  '        except OSError:',
+  '            try:',
+  '                proc.terminate()',
+  '            except OSError:',
+  '                pass',
+  '        wait_end = time.monotonic() + 1.5',
+  '        while proc.poll() is None and time.monotonic() < wait_end:',
+  '            time.sleep(0.05)',
+  '        if proc.poll() is None:',
+  '            try:',
+  '                os.killpg(proc.pid, signal.SIGKILL)',
+  '            except OSError:',
+  '                try:',
+  '                    proc.kill()',
+  '                except OSError:',
+  '                    pass',
+  '        try:',
+  '            proc.wait(timeout=1.0)',
+  '        except Exception:',
+  '            pass',
+  '    try:',
+  '        os.close(master_fd)',
+  '    except OSError:',
+  '        pass',
+].join('\n')
 
 export interface AgyCommandResult {
   readonly exitCode: number | null
@@ -49,8 +167,22 @@ export type AgyCommandRunner = (options: {
   readonly signal?: AbortSignal
 }) => Promise<AgyCommandResult>
 
+export interface AgyStatusLineFallbackOptions {
+  readonly agyBinary: string
+  readonly env: NodeJS.ProcessEnv
+  readonly baseSettingsFile?: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly findBinary?: (command: string, env: NodeJS.ProcessEnv) => string | undefined
+}
+
+export type AgyStatusLineFallbackRunner = (
+  options: AgyStatusLineFallbackOptions,
+) => Promise<Record<string, unknown> | undefined>
+
 export interface AgyQuotaProbeDeps {
   readonly runCommand?: AgyCommandRunner
+  readonly runStatusLineFallback?: AgyStatusLineFallbackRunner
   readonly hasOAuthToken?: (env: NodeJS.ProcessEnv) => boolean
   readonly findBinary?: (command: string, env: NodeJS.ProcessEnv) => string | undefined
   readonly now?: () => number
@@ -76,6 +208,10 @@ function stripAntigravitySessionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     }
   }
   return sanitized
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 export function isAgyApiOrProxyMode(options: {
@@ -195,6 +331,194 @@ function runAgyUsageCommand(options: {
   })
 }
 
+function buildStatusLineSettings(
+  captureShPath: string,
+  baseSettingsFile?: string,
+): Record<string, unknown> {
+  let base: Record<string, unknown> = {}
+  if (baseSettingsFile && existsSync(baseSettingsFile)) {
+    try {
+      const parsed = asRecord(JSON.parse(readFileSync(baseSettingsFile, 'utf8')))
+      if (parsed) base = { ...parsed }
+    } catch {
+      // Fall back to minimal settings if profile settings file is unreadable.
+    }
+  }
+  return {
+    ...base,
+    statusLine: {
+      type: 'command',
+      command: captureShPath,
+    },
+  }
+}
+
+/**
+ * Fallback quota collector for environments where headless `agy usage --json` exits with
+ * `Eligibility check failed` while interactive `agy` still fetches full quota and emits it
+ * through its documented `--settings` + `statusLine` command callback.
+ */
+export async function runAgyStatusLineFallback(
+  options: AgyStatusLineFallbackOptions,
+): Promise<Record<string, unknown> | undefined> {
+  if (process.platform === 'win32') return undefined
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error
+      ? options.signal.reason
+      : new Error('Antigravity statusLine fallback aborted')
+  }
+
+  const findBinary = options.findBinary ?? findRunnableBinary
+  const python3Bin = findBinary('python3', options.env)
+  if (!python3Bin) return undefined
+
+  const timeoutMs = options.timeoutMs ?? AGY_STATUSLINE_TIMEOUT_MS
+  const innerTimeoutSec = Math.max(0.5, (timeoutMs - Math.min(2_000, timeoutMs * 0.2)) / 1000)
+  const tmpDir = mkdtempSync(join(tmpdir(), 'wm-agy-quota-'))
+  let removeScheduledOnClose = false
+
+  const removeTmpDirSafe = () => {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true })
+    } catch {
+      // Best-effort temp cleanup.
+    }
+  }
+
+  try {
+    chmodSync(tmpDir, 0o700)
+    const outFile = join(tmpDir, 'quota.json')
+    const capturePy = join(tmpDir, 'capture.py')
+    const captureSh = join(tmpDir, 'capture.sh')
+    const settingsFile = join(tmpDir, 'settings.json')
+
+    writeFileSync(capturePy, `${STATUSLINE_CAPTURE_PY}\n`, { encoding: 'utf8', mode: 0o600 })
+    const wrapperScript = `#!/bin/sh\nexec ${shellSingleQuote(python3Bin)} ${shellSingleQuote(capturePy)} ${shellSingleQuote(outFile)}\n`
+    writeFileSync(captureSh, wrapperScript, { encoding: 'utf8', mode: 0o700 })
+    chmodSync(captureSh, 0o700)
+
+    const mergedSettings = buildStatusLineSettings(captureSh, options.baseSettingsFile)
+    writeFileSync(settingsFile, `${JSON.stringify(mergedSettings, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...stripAntigravitySessionEnv(options.env),
+      TERM: 'xterm-256color',
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(
+          options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new Error('Antigravity statusLine fallback aborted'),
+        )
+        return
+      }
+      const child = spawn(
+        python3Bin,
+        [
+          '-c',
+          STATUSLINE_PTY_LAUNCHER_PY,
+          options.agyBinary,
+          settingsFile,
+          outFile,
+          String(innerTimeoutSec),
+        ],
+        {
+          cwd: tmpDir,
+          env: childEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+      removeScheduledOnClose = true
+
+      let settled = false
+      let killTimer: ReturnType<typeof setTimeout> | undefined
+
+      const terminate = () => {
+        if (child.exitCode !== null || child.signalCode !== null) return
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Process already exited.
+        }
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              // Process already exited.
+            }
+          }, AGY_STATUSLINE_KILL_GRACE_MS)
+          killTimer.unref?.()
+        }
+      }
+
+      const cleanup = () => {
+        clearTimeout(timeoutTimer)
+        options.signal?.removeEventListener('abort', onAbort)
+      }
+
+      const finish = (err?: Error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (err) reject(err)
+        else resolve()
+      }
+
+      const onAbort = () => {
+        terminate()
+        finish(
+          options.signal?.reason instanceof Error
+            ? options.signal.reason
+            : new Error('Antigravity statusLine fallback aborted'),
+        )
+      }
+      options.signal?.addEventListener('abort', onAbort, { once: true })
+
+      const timeoutTimer = setTimeout(() => {
+        terminate()
+      }, timeoutMs)
+      timeoutTimer.unref?.()
+
+      // Drain pipes continuously to prevent subprocess blocking on stdout/stderr writes.
+      child.stdout?.resume()
+      child.stderr?.resume()
+
+      child.on('error', () => {
+        removeScheduledOnClose = false
+        finish()
+      })
+      child.once('close', () => {
+        if (killTimer) {
+          clearTimeout(killTimer)
+          killTimer = undefined
+        }
+        if (settled) {
+          removeTmpDirSafe()
+          return
+        }
+        finish()
+      })
+    })
+
+    if (!existsSync(outFile)) return undefined
+    try {
+      return asRecord(JSON.parse(readFileSync(outFile, 'utf8')))
+    } catch {
+      return undefined
+    }
+  } finally {
+    if (!removeScheduledOnClose || !options.signal?.aborted) {
+      removeTmpDirSafe()
+    }
+  }
+}
+
 function parseJsonObjectFromStdout(rawStdout: string): Record<string, unknown> | undefined {
   const trimmed = rawStdout.trim()
   if (!trimmed) return undefined
@@ -279,6 +603,58 @@ function cleanAgyGroupDescription(raw: unknown): string | undefined {
   return stripped || undefined
 }
 
+function extractAgyPlanAndCredits(
+  root: Record<string, unknown>,
+  quotaObj?: Record<string, unknown>,
+): {
+  readonly planName?: string
+  readonly credits?: RuntimeSubscriptionQuotaCredits
+} {
+  const creditsRec = asRecord(root.credits) ?? asRecord(quotaObj?.credits)
+  const accountRec = asRecord(root.account) ?? asRecord(quotaObj?.account)
+  const planName =
+    normalizePlanName(creditsRec?.plan_name) ??
+    normalizePlanName(creditsRec?.planName) ??
+    normalizePlanName(accountRec?.plan_name) ??
+    normalizePlanName(accountRec?.planName) ??
+    normalizePlanName(accountRec?.plan) ??
+    normalizePlanName(root.plan_name) ??
+    normalizePlanName(root.planName)
+
+  const balance = formatCreditBalance(
+    creditsRec?.remaining_credits ?? creditsRec?.remainingCredits ?? creditsRec?.balance,
+  )
+  const unlimited = creditsRec?.unlimited === true
+  const credits =
+    balance !== undefined || unlimited
+      ? {
+          ...(balance !== undefined ? { balance } : {}),
+          ...(unlimited ? { unlimited: true } : {}),
+        }
+      : undefined
+
+  return {
+    ...(planName ? { planName } : {}),
+    ...(credits ? { credits } : {}),
+  }
+}
+
+function extractAgyAccountFingerprint(
+  root: Record<string, unknown>,
+  quotaObj: Record<string, unknown> | undefined,
+  fallbackAccountKey?: string,
+): string | undefined {
+  const accountRec = asRecord(root.account) ?? asRecord(quotaObj?.account)
+  const rawAccountKey =
+    asNonEmptyString(accountRec?.id) ??
+    asNonEmptyString(accountRec?.account_id) ??
+    asNonEmptyString(accountRec?.accountId) ??
+    asNonEmptyString(accountRec?.email) ??
+    asNonEmptyString(root.email) ??
+    fallbackAccountKey
+  return rawAccountKey ? computeAccountFingerprint('agy', rawAccountKey) : undefined
+}
+
 export function parseAgyQuotaJson(
   rawPayload: unknown,
   options: { readonly nowMs?: number; readonly fallbackAccountKey?: string } = {},
@@ -310,47 +686,131 @@ export function parseAgyQuotaJson(
     const cleanName = stripPiiText(rawName)
     const description = cleanAgyGroupDescription(groupRec.description)
     groups.push({
-      id: asNonEmptyString(groupRec.id) ?? (cleanName ? cleanName.toLowerCase().replace(/\s+/g, '-') : `group-${gIdx}`),
+      id:
+        asNonEmptyString(groupRec.id) ??
+        (cleanName ? cleanName.toLowerCase().replace(/\s+/g, '-') : `group-${gIdx}`),
       name: cleanName,
       ...(description ? { description } : {}),
       windows: sortQuotaWindows(windows),
     })
   }
 
-  const creditsRec = asRecord(root.credits) ?? asRecord(quotaObj.credits)
-  const accountRec = asRecord(root.account) ?? asRecord(quotaObj.account)
-  const planName =
-    normalizePlanName(creditsRec?.plan_name) ??
-    normalizePlanName(creditsRec?.planName) ??
-    normalizePlanName(accountRec?.plan_name) ??
-    normalizePlanName(accountRec?.planName) ??
-    normalizePlanName(accountRec?.plan) ??
-    normalizePlanName(root.plan_name) ??
-    normalizePlanName(root.planName)
-
-  const balance = formatCreditBalance(creditsRec?.remaining_credits ?? creditsRec?.remainingCredits ?? creditsRec?.balance)
-  const unlimited = creditsRec?.unlimited === true
-  const credits =
-    balance !== undefined || unlimited
-      ? {
-          ...(balance !== undefined ? { balance } : {}),
-          ...(unlimited ? { unlimited: true } : {}),
-        }
-      : undefined
-
+  const { planName, credits } = extractAgyPlanAndCredits(root, quotaObj)
   if (groups.length === 0 && !credits) {
     return undefined
   }
 
-  const rawAccountKey =
-    asNonEmptyString(accountRec?.id) ??
-    asNonEmptyString(accountRec?.account_id) ??
-    asNonEmptyString(accountRec?.accountId) ??
-    asNonEmptyString(accountRec?.email) ??
-    options.fallbackAccountKey
-  const accountFingerprint = rawAccountKey
-    ? computeAccountFingerprint('agy', rawAccountKey)
-    : undefined
+  const accountFingerprint = extractAgyAccountFingerprint(
+    root,
+    quotaObj,
+    options.fallbackAccountKey,
+  )
+
+  return {
+    status: 'ok',
+    ...(accountFingerprint ? { accountFingerprint } : {}),
+    ...(planName ? { planName } : {}),
+    ...(credits ? { credits } : {}),
+    groups,
+    fetchedAtMs: nowMs,
+  }
+}
+
+function classifyStatusLineBucketGroup(bucketKey: string): {
+  readonly id: string
+  readonly name: string
+  readonly rank: number
+} {
+  const trimmed = bucketKey.trim()
+  const prefix = trimmed.replace(WINDOW_SUFFIX_RE, '').trim() || trimmed
+  const lower = prefix.toLowerCase()
+
+  if (lower === 'gemini' || lower.startsWith('gemini-') || lower.startsWith('gemini_')) {
+    return { id: 'gemini', name: 'Gemini Models', rank: 0 }
+  }
+  if (
+    lower === '3p' ||
+    lower.startsWith('3p-') ||
+    lower.startsWith('3p_') ||
+    lower.startsWith('third') ||
+    lower.startsWith('claude') ||
+    lower.startsWith('gpt')
+  ) {
+    return { id: 'claude-and-gpt', name: 'Claude & GPT Models', rank: 1 }
+  }
+
+  const clean = stripPiiText(prefix).replace(/[-_]+/g, ' ').trim()
+  const displayName = clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : 'Models'
+  const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'other'
+  return { id: slug, name: displayName, rank: 2 }
+}
+
+/**
+ * Parse structured JSON pushed to Antigravity's `--settings` `statusLine` command callback,
+ * grouping bucket keys (`gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly`, ...) into
+ * normalized quota groups with zero PII leakage.
+ */
+export function parseAgyStatusLineJson(
+  rawPayload: unknown,
+  options: { readonly nowMs?: number; readonly fallbackAccountKey?: string } = {},
+): RuntimeQuotaProbeOutcome | undefined {
+  const nowMs = options.nowMs ?? Date.now()
+  const root = asRecord(rawPayload)
+  if (!root) return undefined
+
+  const quotaRec = asRecord(root.quota)
+  if (!quotaRec) return undefined
+  if (Array.isArray(quotaRec.groups)) {
+    return parseAgyQuotaJson(rawPayload, options)
+  }
+
+  const bucketsByGroup = new Map<
+    string,
+    { readonly id: string; readonly name: string; readonly rank: number; readonly windows: RuntimeQuotaWindow[] }
+  >()
+  let idx = 0
+  for (const [bucketKey, rawBucket] of Object.entries(quotaRec)) {
+    const bucketRec = asRecord(rawBucket)
+    if (!bucketRec) continue
+    const parsed = parseAgyBucket(
+      {
+        ...bucketRec,
+        id: asNonEmptyString(bucketRec.id) ?? bucketKey,
+        name: asNonEmptyString(bucketRec.name) ?? bucketKey,
+      },
+      idx,
+      nowMs,
+    )
+    idx += 1
+    if (!parsed) continue
+
+    const groupMeta = classifyStatusLineBucketGroup(bucketKey)
+    let entry = bucketsByGroup.get(groupMeta.id)
+    if (!entry) {
+      entry = { ...groupMeta, windows: [] }
+      bucketsByGroup.set(groupMeta.id, entry)
+    }
+    entry.windows.push(parsed)
+  }
+
+  const groups: RuntimeQuotaGroup[] = [...bucketsByGroup.values()]
+    .sort((a, b) => a.rank - b.rank)
+    .map((g) => ({
+      id: g.id,
+      name: g.name,
+      windows: sortQuotaWindows(g.windows),
+    }))
+
+  const { planName, credits } = extractAgyPlanAndCredits(root, quotaRec)
+  if (groups.length === 0 && !credits) {
+    return undefined
+  }
+
+  const accountFingerprint = extractAgyAccountFingerprint(
+    root,
+    quotaRec,
+    options.fallbackAccountKey,
+  )
 
   return {
     status: 'ok',
@@ -372,6 +832,7 @@ export async function probeAgySubscriptionQuota(
   const findBinary = deps.findBinary ?? findRunnableBinary
   const hasOAuthToken = deps.hasOAuthToken ?? defaultHasAgyOAuthToken
   const runCommand = deps.runCommand ?? runAgyUsageCommand
+  const runStatusLineFallback = deps.runStatusLineFallback ?? runAgyStatusLineFallback
 
   let plan: ReturnType<typeof resolveRuntimeLaunchPlan>
   try {
@@ -417,6 +878,25 @@ export async function probeAgySubscriptionQuota(
     if (res.exitCode !== 0) {
       if (UNAUTHENTICATED_RE.test(combinedErr) || !hasOAuthToken(plan.env)) {
         return undefined
+      }
+      if (ELIGIBILITY_FAILED_RE.test(combinedErr)) {
+        const fallbackJson = await runStatusLineFallback({
+          agyBinary: binary,
+          env: plan.env,
+          ...(expandedConfigFile ? { baseSettingsFile: expandedConfigFile } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          findBinary,
+        }).catch((fallbackErr) => {
+          if (options.signal?.aborted) throw fallbackErr
+          return undefined
+        })
+        if (fallbackJson) {
+          const parsedFallback = parseAgyStatusLineJson(fallbackJson, {
+            nowMs: now(),
+            fallbackAccountKey: oauthTokenPath,
+          })
+          if (parsedFallback) return parsedFallback
+        }
       }
       return {
         status: 'error',
