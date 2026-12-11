@@ -12,6 +12,9 @@ import type {
   PeerCollabObservabilityPayload,
   PeerCollabRouteSummary,
 } from '../types.js'
+import {
+  resolveCollabTaskKeyFromEvent,
+} from './collab-task-timeline-model.js'
 import { SegmentedBar, type SegmentedBarItem } from './ObservabilityCharts.js'
 import { formatCompactNumber, formatLatencyMs } from './observability-model.js'
 
@@ -223,11 +226,13 @@ export function PeerCollabPanel({
   botId,
   chatId,
   refreshKey,
+  onOpenCollabTask,
 }: {
   readonly windowKey: ObservabilityWindow
   readonly botId?: string
   readonly chatId?: string
   readonly refreshKey?: number
+  readonly onOpenCollabTask?: (taskKey: string) => void
 }) {
   const [data, setData] = useState<PeerCollabObservabilityPayload | null>(null)
   const [viewMode, setViewMode] = useState<PeerCollabViewMode>('overview')
@@ -502,6 +507,7 @@ export function PeerCollabPanel({
                       <th>协作路径</th>
                       <th className="fb-obs-tr">轮次 / 耗时</th>
                       <th className="fb-obs-tr">状态</th>
+                      {onOpenCollabTask && <th className="fb-obs-tr">任务</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -510,7 +516,10 @@ export function PeerCollabPanel({
                       const routeText = formatPeerCollabRouteLabel(ev)
                       const hopOrDur = formatPeerCollabHopAndDuration(ev)
                       const expanded = expandedEventId === ev.id
-                      const hasDetail = Boolean(ev.summary || (ev.artifacts && ev.artifacts.length > 0))
+                      const taskKey = onOpenCollabTask ? resolveCollabTaskKeyFromEvent(ev) : undefined
+                      const hasDetail = Boolean(
+                        ev.summary || (ev.artifacts && ev.artifacts.length > 0) || taskKey,
+                      )
                       return (
                         <Fragment key={ev.id}>
                           <tr
@@ -548,16 +557,46 @@ export function PeerCollabPanel({
                             <td className="fb-obs-tr">
                               <Tag tone={statusMeta.tone}>{statusMeta.label}</Tag>
                             </td>
+                            {onOpenCollabTask && (
+                              <td className="fb-obs-tr">
+                                {taskKey ? (
+                                  <button
+                                    type="button"
+                                    className="fb-ct-inline-link"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      onOpenCollabTask(taskKey)
+                                    }}
+                                  >
+                                    查看任务
+                                  </button>
+                                ) : (
+                                  <span className="fb-obs-muted">—</span>
+                                )}
+                              </td>
+                            )}
                           </tr>
                           {expanded && hasDetail && (
                             <tr className="fb-obs-listener-detail-row">
-                              <td colSpan={5}>
+                              <td colSpan={onOpenCollabTask ? 6 : 5}>
                                 <div className="fb-obs-peer-peek">
                                   <span>{ev.summary || '无摘要'}</span>
                                   {ev.artifacts && ev.artifacts.length > 0 && (
                                     <span className="fb-obs-muted fb-mono">
                                       {ev.artifacts.length} 个产物
                                     </span>
+                                  )}
+                                  {taskKey && onOpenCollabTask && (
+                                    <button
+                                      type="button"
+                                      className="fb-ct-inline-link fb-ct-peer-task-btn"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        onOpenCollabTask(taskKey)
+                                      }}
+                                    >
+                                      查看任务
+                                    </button>
                                   )}
                                 </div>
                               </td>

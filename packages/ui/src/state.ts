@@ -9,6 +9,7 @@ import type {
   AuthStatusPayload,
   BotRecord,
   CockpitPayload,
+  CollabTaskSummary,
   CollabTeamConfig,
   CollabTeamGroupBinding,
   CollabTeamTemplate,
@@ -37,6 +38,8 @@ export interface BridgeData {
   scheduleAvailable: boolean
   reminders: ReminderItem[]
   bindings: SessionBinding[]
+  collabTasks: CollabTaskSummary[]
+  collabTasksLoaded: boolean
   dreamSessions: DreamSession[]
   triageSessions: TriageSession[]
   events: AuditEvent[]
@@ -69,6 +72,8 @@ const EMPTY: BridgeData = {
   scheduleAvailable: true,
   reminders: [],
   bindings: [],
+  collabTasks: [],
+  collabTasksLoaded: false,
   dreamSessions: [],
   triageSessions: [],
   events: [],
@@ -291,19 +296,41 @@ export async function fetchBridgeDreamSessions(force = false): Promise<DreamSess
   })
 }
 
+export async function fetchBridgeCollabTasks(force = false): Promise<CollabTaskSummary[]> {
+  if (!force && isFresh('collabTasks', MOUNT_STALE_MS) && sharedStore.fetchedAt.has('collabTasks')) {
+    return sharedStore.data.collabTasks
+  }
+  return runDedup('collabTasks', async () => {
+    const res = await bridgeApi.collabTasks({ status: 'all', limit: 60 })
+    markFetched('collabTasks')
+    markConnectivitySuccess(false)
+    patchStore((prev) => ({
+      ...prev,
+      collabTasks: res.tasks,
+      collabTasksLoaded: true,
+    }))
+    return res.tasks
+  })
+}
+
 async function fetchBridgeSessionsAndEvents(force = false): Promise<void> {
   if (!force && isFresh('sessions', MOUNT_STALE_MS)) return
   await runDedup('sessions', async () => {
-    const [sessionOverview, events] = await Promise.all([
+    const [sessionOverview, events, collabTaskResult] = await Promise.all([
       bridgeApi.sessionsOverview(),
       bridgeApi.events(),
+      bridgeApi.collabTasks({ status: 'all', limit: 60 }).catch(() => null),
     ])
     markFetched('sessions')
     markFetched('dreamSessions')
+    if (collabTaskResult) markFetched('collabTasks')
     markConnectivitySuccess(false)
     patchStore((prev) => ({
       ...prev,
       bindings: sessionOverview.bindings,
+      ...(collabTaskResult
+        ? { collabTasks: collabTaskResult.tasks, collabTasksLoaded: true }
+        : {}),
       dreamSessions: sessionOverview.dreamSessions,
       triageSessions: sessionOverview.triageSessions,
       events,

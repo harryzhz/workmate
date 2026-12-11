@@ -42,17 +42,25 @@ export interface PeerCollabEventView {
   chatId: string
   chatName?: string
   threadAnchor?: string
+  threadId?: string
   fromBotId: string
   fromBotName?: string
   fromOpenId?: string
+  fromSessionId?: string
   toBotId?: string
   toBotName?: string
   toOpenId?: string
+  toSessionId?: string
+  triggerMessageId?: string
   hopCount?: number
   maxHops?: number
   status: PeerCollabEventStatus
   summary: string
-  artifacts?: { kind: 'doc' | 'pr' | 'branch' | 'file' | 'url' | 'issue'; value: string; label?: string }[]
+  artifacts?: {
+    kind: 'doc' | 'pr' | 'branch' | 'file' | 'url' | 'issue' | 'context_file'
+    value: string
+    label?: string
+  }[]
   durationMs?: number
   createdAtMs: number
 }

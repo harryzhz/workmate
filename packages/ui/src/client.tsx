@@ -68,7 +68,7 @@ import { GroupsView } from './views/GroupsView.js'
 import { MemoryView, prefetchMemories } from './views/MemoryView.js'
 import { ObservabilityView } from './views/ObservabilityView.js'
 import { SchedulesView, type AutomationKind } from './views/SchedulesView.js'
-import { SessionsView } from './views/SessionsView.js'
+import { SessionsView, type SessionsNavIntent } from './views/SessionsView.js'
 
 export const COCKPIT_PANEL_ID = 'workmate-cockpit'
 export const WORKBENCH_PANEL_ID = 'workmate-workbench'
@@ -288,6 +288,7 @@ function WorkmateWorkbenchPage() {
   })
   const data = useBridgeData({ scope: 'workbench', workbenchTab: tab })
   const [botsSubView, setBotsSubView] = useState<BotsSubView>('bots')
+  const [sessionsNavIntent, setSessionsNavIntent] = useState<SessionsNavIntent | null>(null)
   const [editingBot, setEditingBot] = useState<BotRecord | 'new' | null>(null)
   const [editingGroup, setEditingGroup] = useState<GroupView | null>(null)
   const [editingTeam, setEditingTeam] = useState<TeamConfigDialogTarget | null>(null)
@@ -510,7 +511,10 @@ function WorkmateWorkbenchPage() {
               type="button"
               className="fb-tab"
               aria-current={tab === t.key ? 'page' : undefined}
-              onClick={() => setTab(t.key)}
+              onClick={() => {
+                setSessionsNavIntent(null)
+                setTab(t.key)
+              }}
             >
               {t.icon}
               <span>{t.label}</span>
@@ -548,6 +552,14 @@ function WorkmateWorkbenchPage() {
                   confirmLabel: '解散小队',
                   run: () => act(() => bridgeApi.deleteCollabTeam(team.id), '已解散协作小队'),
                 }),
+              viewCollabTasks: (team) => {
+                setSessionsNavIntent((prev) => ({
+                  filter: 'collab',
+                  teamId: team.id,
+                  seq: (prev?.seq ?? 0) + 1,
+                }))
+                setTab('sessions')
+              },
             }}
             actions={{
               edit: setEditingBot,
@@ -647,12 +659,17 @@ function WorkmateWorkbenchPage() {
         {tab === 'sessions' && (
           <SessionsView
             bindings={data.bindings}
+            collabTasks={data.collabTasks}
+            collabTasksLoaded={data.collabTasksLoaded}
+            collabTeams={data.collabTeams}
             triageSessions={data.triageSessions}
             events={data.events}
             bots={data.bots}
             runtimes={data.runtimes}
             models={data.models}
+            navIntent={sessionsNavIntent}
             onOpen={handleOpenSession}
+            onToast={(text, ok = true) => setToast({ text, ok })}
             onUnbind={(b) => void act(() => bridgeApi.unbind(b.routeKey), '会话已归档')}
             onDeleteTriageSession={(s) =>
               void act(() => bridgeApi.deleteTriageSession(s.sessionId), '已移除记录')

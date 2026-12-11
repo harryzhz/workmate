@@ -1,5 +1,6 @@
 import { AUTOMATION_AND_UPDATES_CSS } from './styles/automation-and-updates.js'
 import { COCKPIT_AND_ROUTING_CSS } from './styles/cockpit-and-routing.js'
+import { COLLAB_TASK_DRAWER_CSS } from './styles/collab-task-drawer.js'
 import { COLLAB_TEAMS_CSS } from './styles/collab-teams.js'
 import { DIALOGS_BASE_CSS } from './styles/dialogs-base.js'
 import { DREAMING_DRAWER_CSS } from './styles/dreaming-drawer.js'
@@ -20,6 +21,7 @@ export const WORKMATE_UI_CSS = [
   DIALOGS_BASE_CSS,
   MEMORY_CSS,
   DREAMING_DRAWER_CSS,
+  COLLAB_TASK_DRAWER_CSS,
   AUTOMATION_AND_UPDATES_CSS,
   COCKPIT_AND_ROUTING_CSS,
   COLLAB_TEAMS_CSS,
