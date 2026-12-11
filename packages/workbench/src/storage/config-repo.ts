@@ -33,6 +33,39 @@ import {
 const SNAPSHOT_DEBOUNCE_MS = 500
 const RUNTIME_CONCURRENCY_LIMITS_META_KEY = 'runtime_concurrency_limits_json'
 
+const BOT_NAME_PRIMARY_COLLATOR = new Intl.Collator('zh-CN', {
+  numeric: true,
+  sensitivity: 'base',
+})
+const BOT_NAME_EXACT_COLLATOR = new Intl.Collator('zh-CN', {
+  numeric: true,
+})
+const BOT_ID_COLLATOR = new Intl.Collator('en')
+
+export interface BotNameSortable {
+  readonly name?: string | null
+  readonly id?: string | null
+  readonly botId?: string | null
+}
+
+/**
+ * Single source of truth for sorting bots by display name:
+ * 1. `zh-CN` natural collation (pinyin for Chinese, case-insensitive, natural numeric order);
+ * 2. Exact `zh-CN` natural tie-breaker (distinguishes case / width differences deterministically);
+ * 3. Lexicographical `id` / `botId` fallback for identical names.
+ */
+export function compareBotsByName(a: BotNameSortable, b: BotNameSortable): number {
+  const aName = (a.name ?? '').trim()
+  const bName = (b.name ?? '').trim()
+  const primary = BOT_NAME_PRIMARY_COLLATOR.compare(aName, bName)
+  if (primary !== 0) return primary
+  const exact = BOT_NAME_EXACT_COLLATOR.compare(aName, bName)
+  if (exact !== 0) return exact
+  const aId = a.id?.trim() || a.botId?.trim() || ''
+  const bId = b.id?.trim() || b.botId?.trim() || ''
+  return BOT_ID_COLLATOR.compare(aId, bId) || (aId < bId ? -1 : aId > bId ? 1 : 0)
+}
+
 export function normalizeScheduleTarget(raw: unknown): LarkScheduleTarget | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const rec = raw as Record<string, unknown>
@@ -150,6 +183,7 @@ export class ConfigRepo {
         // Skip corrupt row defensively.
       }
     }
+    list.sort(compareBotsByName)
     this.botsCache = { list, byId }
     return this.botsCache
   }
