@@ -109,6 +109,7 @@ const QUERY_PERF_RING_SIZE = 512
 const QUERY_SLOW_THRESHOLD_MS = 100
 const INTEGRITY_CHECK_CACHE_TTL_MS = 5 * 60_000
 const MAX_FINGERPRINT_ENTRIES = 64
+export const MAX_PREPARED_STATEMENTS = 128
 
 function fingerprintSql(sql: string): string {
   const clean = sql.replace(/\s+/g, ' ').trim()
@@ -238,33 +239,47 @@ export class BridgeDatabase {
     return !this.closed && this.db.isOpen
   }
 
+  get preparedStatementCacheSize(): number {
+    return this.statements.size
+  }
+
   prepare(sql: string): StatementSync {
-    let stmt = this.statements.get(sql)
-    if (!stmt) {
-      const raw = this.db.prepare(sql)
-      const fp = fingerprintSql(sql)
-      const record = (ms: number) => this.recordQueryTiming(fp, ms)
-      stmt = new Proxy(raw, {
-        get(target, prop, receiver) {
-          const val = Reflect.get(target, prop, target)
-          if (
-            (prop === 'get' || prop === 'all' || prop === 'run') &&
-            typeof val === 'function'
-          ) {
-            return (...args: unknown[]) => {
-              const t0 = performance.now()
-              try {
-                return (val as (...a: unknown[]) => unknown).apply(target, args)
-              } finally {
-                record(performance.now() - t0)
-              }
+    const existing = this.statements.get(sql)
+    if (existing) {
+      // Refresh LRU recency by moving hit entry to Map tail.
+      this.statements.delete(sql)
+      this.statements.set(sql, existing)
+      return existing
+    }
+    const raw = this.db.prepare(sql)
+    const fp = fingerprintSql(sql)
+    const record = (ms: number) => this.recordQueryTiming(fp, ms)
+    const stmt = new Proxy(raw, {
+      get(target, prop, receiver) {
+        const val = Reflect.get(target, prop, target)
+        if (
+          (prop === 'get' || prop === 'all' || prop === 'run') &&
+          typeof val === 'function'
+        ) {
+          return (...args: unknown[]) => {
+            const t0 = performance.now()
+            try {
+              return (val as (...a: unknown[]) => unknown).apply(target, args)
+            } finally {
+              record(performance.now() - t0)
             }
           }
-          return typeof val === 'function' ? val.bind(target) : Reflect.get(target, prop, receiver)
-        },
-      })
-      this.statements.set(sql, stmt)
+        }
+        return typeof val === 'function' ? val.bind(target) : Reflect.get(target, prop, receiver)
+      },
+    })
+    if (this.statements.size >= MAX_PREPARED_STATEMENTS) {
+      const oldestKey = this.statements.keys().next().value
+      if (oldestKey !== undefined) {
+        this.statements.delete(oldestKey)
+      }
     }
+    this.statements.set(sql, stmt)
     return stmt
   }
 
@@ -406,6 +421,10 @@ export class BridgeDatabase {
       checksum: String(r.checksum),
       appliedAtMs: Number(r.applied_at_ms),
     }))
+  }
+
+  getCachedIntegrityCheck(): IntegrityCheckResult | undefined {
+    return this.integrityCache?.result
   }
 
   integrityCheck(

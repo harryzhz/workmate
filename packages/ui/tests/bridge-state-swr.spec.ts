@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({}))
 
 import { configureBridgeTransport, type BridgeConnectionRpcLike } from '../src/api.js'
+import { startVisibilityAwarePolling } from '../src/visibility-poll.js'
 import {
   fetchBridgeAuth,
   fetchBridgeBots,
@@ -322,5 +323,66 @@ describe('shared bridge SWR store', () => {
     failAll = true
     await refreshBridgeScopeForTests('workbench', 'bots', true)
     expect(getBridgeStoreErrorForTests()).toBe('')
+  })
+})
+
+describe('startVisibilityAwarePolling', () => {
+  it('pauses interval ticks while document is hidden, refreshes immediately on return to visible, and cleans up on dispose', () => {
+    vi.useFakeTimers()
+    try {
+      let visibilityState: DocumentVisibilityState = 'hidden'
+      const listeners = new Set<() => void>()
+      const mockDoc = {
+        get visibilityState() {
+          return visibilityState
+        },
+        addEventListener: vi.fn((_type: 'visibilitychange', listener: () => void) => {
+          listeners.add(listener)
+        }),
+        removeEventListener: vi.fn((_type: 'visibilitychange', listener: () => void) => {
+          listeners.delete(listener)
+        }),
+      }
+      const mockWin = {
+        setInterval: (fn: () => void, ms?: number) => setInterval(fn, ms),
+        clearInterval: (id: ReturnType<typeof setInterval>) => clearInterval(id),
+      }
+      const onTick = vi.fn()
+
+      const dispose = startVisibilityAwarePolling({
+        intervalMs: 6_000,
+        onTick,
+        win: mockWin,
+        doc: mockDoc,
+      })
+
+      // Hidden tab: 5 intervals elapse with 0 polling calls
+      vi.advanceTimersByTime(30_000)
+      expect(onTick).toHaveBeenCalledTimes(0)
+
+      // Tab returns to visible: immediate catch-up tick fires once
+      visibilityState = 'visible'
+      for (const listener of listeners) listener()
+      expect(onTick).toHaveBeenCalledTimes(1)
+
+      // While visible, regular interval ticks proceed normally
+      vi.advanceTimersByTime(12_000)
+      expect(onTick).toHaveBeenCalledTimes(3)
+
+      // Tab hidden again: polling pauses immediately
+      visibilityState = 'hidden'
+      for (const listener of listeners) listener()
+      vi.advanceTimersByTime(24_000)
+      expect(onTick).toHaveBeenCalledTimes(3)
+
+      // Dispose clears interval & listener so returning to visible does nothing
+      dispose()
+      expect(listeners.size).toBe(0)
+      visibilityState = 'visible'
+      vi.advanceTimersByTime(18_000)
+      expect(onTick).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

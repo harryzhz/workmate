@@ -3282,4 +3282,54 @@ describe('ObservabilityRepo, ObservabilityService & HTTP endpoints', () => {
 
     store.close()
   })
+
+  it('caches storageStats across regular observability polls and skips PRAGMA integrity_check unless refreshStorage=true', async () => {
+    const dataDir = makeTempDir('lark-obs-hotpath-cache-')
+    const store = new LarkBridgeStore(dataDir)
+    const storageStatsSpy = vi.spyOn(store, 'getStorageStats')
+    const integritySpy = vi.spyOn(store, 'runIntegrityCheck')
+    const obsSvc = new ObservabilityService({
+      ctx: { on: () => () => {} } as unknown as Context,
+      dataDir,
+      store,
+      startedAtMs: Date.now() - 10_000,
+      enableBackgroundTimers: false,
+      listBotStatuses: () => [],
+      getTransportDiagnostics: () => undefined,
+      listSplitBrainAlerts: () => [],
+      getLifecycleStatus: () => ({
+        phase: 'running',
+        draining: false,
+        activeTurns: [],
+        activeTriageCount: 0,
+        activeRemindersCount: 0,
+        activeDreamingCount: 0,
+        persistedPendingTurns: 0,
+      }),
+      getConcurrencyStats: () => ({ activeActors: 0, queuedTurns: 0 }),
+      getDiagnosticAlerts: () => [],
+      getConfiguredScheduleCount: () => 0,
+    })
+
+    try {
+      // Three consecutive regular polls reuse cached storageStats (1 call total) and never invoke runIntegrityCheck
+      const p1 = await obsSvc.getPayload({ window: '24h' })
+      const p2 = await obsSvc.getPayload({ window: '24h' })
+      const p3 = await obsSvc.getPayload({ window: '24h' })
+      expect(p1.technical.storage.integrityOk).toBe(true)
+      expect(p2.technical.storage.schemaVersion).toBe(p1.technical.storage.schemaVersion)
+      expect(p3.technical.storage.dbBytes).toBe(p1.technical.storage.dbBytes)
+      expect(storageStatsSpy).toHaveBeenCalledTimes(1)
+      expect(integritySpy).toHaveBeenCalledTimes(0)
+
+      // Explicit refreshStorage=true bypasses cache and runs fresh integrity check once
+      const refreshed = await obsSvc.getPayload({ window: '24h', refreshStorage: true })
+      expect(refreshed.technical.storage.integrityOk).toBe(true)
+      expect(storageStatsSpy).toHaveBeenCalledTimes(2)
+      expect(integritySpy).toHaveBeenCalledTimes(1)
+    } finally {
+      obsSvc.dispose()
+      store.close()
+    }
+  })
 })

@@ -14,7 +14,7 @@ import {
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
-import { ensureCliAuthEndpoint } from '../src/cli-support.js'
+import { ensureCliAuthEndpoint, ensureOperatorAuth } from '../src/cli-support.js'
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
 import { MemoryService } from '../src/memory-service.js'
 import { LarkBridgeStore } from '../src/store.js'
@@ -679,6 +679,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
       url: '/api/workmate/memory/verify',
       headers: cliHeaders,
       body: {
+        sessionId: 'sess-exec-1',
         botId: 'bot-a',
         ids: [targetFact.entry.id, 'mem-nonexistent'],
       },
@@ -700,13 +701,14 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
       url: '/api/workmate/memory/verify',
       headers: cliHeaders,
       body: {
+        sessionId: 'sess-exec-1',
         botId: 'bot-b',
         ids: [targetFact.entry.id],
       },
     })
     expect(crossBotVerify.status).toBe(403)
 
-    // CLI verify with unresolved session and no --bot fails closed with 400
+    // Agent CLI verify with unresolved session fails closed with 403
     const unresolvedVerify = await invokeHandler(handler, {
       method: 'POST',
       url: '/api/workmate/memory/verify',
@@ -716,7 +718,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
         ids: [targetFact.entry.id],
       },
     })
-    expect(unresolvedVerify.status).toBe(400)
+    expect(unresolvedVerify.status).toBe(403)
 
     await manager.stop()
   })
@@ -745,10 +747,12 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
 
     let port = 0
     const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:1')
+    const operatorAuth = ensureOperatorAuth(dataDir)
     const manager = {
       store,
       memory,
       cliAuth,
+      operatorAuth,
       resolveAgentContext: () => ({ bound: false }),
     } as unknown as LarkBridgeManager
     const admitter: ConnectionAdmitter = { admit: () => null }
@@ -770,7 +774,13 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
             ...process.env,
             WORKMATE_API_URL: `http://127.0.0.1:${port}/api/workmate`,
             WORKMATE_CLI_TOKEN: cliAuth.token,
+            WORKMATE_OPERATOR_TOKEN: operatorAuth.token,
+            WORKMATE_DATA_DIR: dataDir,
             DSH_SESSION_ID: '',
+            DSH_IN_AGENT_SESSION: '',
+            ANTIGRAVITY_CONVERSATION_ID: '',
+            CLAUDE_SESSION_ID: '',
+            CODEX_THREAD_ID: '',
           },
           encoding: 'utf8',
         },
@@ -967,12 +977,13 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     expect(facets.scopes.chatTotal).toBe(222)
     expect(facets.topTags[0]).toEqual({ tag: 'bulk', count: 110 })
 
-    // Fail-closed session resolution on /memory/facets
+    // Fail-closed session resolution on /memory/facets for Agent CLI
     const badFacets = await invokeHandler(handler, {
       url: '/api/workmate/memory/facets?sessionId=sess-unknown',
       headers: { authorization: `Bearer ${cliAuth.token}` },
     })
-    expect(badFacets.status).toBe(400)
+    expect(badFacets.status).toBe(403)
+    expect(badFacets.json.code).toBe('unresolved_session_context')
 
     // On-demand lineage endpoint returns superseded predecessors even across pages
     const lineageRes = await invokeHandler(handler, {

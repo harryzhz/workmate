@@ -8,17 +8,21 @@ export async function handleMemoryCommand({
   sessionId,
   apiRequest,
   adminHeaders,
+  optionalOperatorHeaders,
   printJson,
   readPipedStdin,
 }) {
   const sub = positionals[1] ?? 'list'
+  const hostOpHeaders = () => optionalOperatorHeaders?.()
 
   if (sub === 'facets') {
     const params = new URLSearchParams()
     if (sessionId) params.set('sessionId', sessionId)
     if (flags.bot) params.set('botId', String(flags.bot))
     const qs = params.toString()
-    printJson(await apiRequest(endpoint, 'GET', `/memory/facets${qs ? `?${qs}` : ''}`))
+    printJson(
+      await apiRequest(endpoint, 'GET', `/memory/facets${qs ? `?${qs}` : ''}`, undefined, hostOpHeaders()),
+    )
     return
   }
 
@@ -38,7 +42,7 @@ export async function handleMemoryCommand({
     } else if (flags.query || flags.q) {
       params.set('q', String(flags.query || flags.q).trim())
     }
-    printJson(await apiRequest(endpoint, 'GET', `/memory?${params.toString()}`))
+    printJson(await apiRequest(endpoint, 'GET', `/memory?${params.toString()}`, undefined, hostOpHeaders()))
     return
   }
 
@@ -47,9 +51,16 @@ export async function handleMemoryCommand({
     if (!memoryId) throw new Error('用法：workmate memory get <memoryId>')
     const params = new URLSearchParams()
     if (sessionId) params.set('sessionId', sessionId)
+    if (flags.bot) params.set('botId', String(flags.bot))
     const qs = params.toString()
     printJson(
-      await apiRequest(endpoint, 'GET', `/memory/${encodeURIComponent(memoryId)}${qs ? `?${qs}` : ''}`),
+      await apiRequest(
+        endpoint,
+        'GET',
+        `/memory/${encodeURIComponent(memoryId)}${qs ? `?${qs}` : ''}`,
+        undefined,
+        hostOpHeaders(),
+      ),
     )
     return
   }
@@ -81,7 +92,7 @@ export async function handleMemoryCommand({
       title,
       content,
     }
-    printJson(await apiRequest(endpoint, 'POST', '/memory', payload))
+    printJson(await apiRequest(endpoint, 'POST', '/memory', payload, hostOpHeaders()))
     return
   }
 
@@ -100,6 +111,7 @@ export async function handleMemoryCommand({
         : undefined
     const payload = {
       ...(sessionId ? { sessionId } : {}),
+      ...(flags.bot ? { botId: String(flags.bot) } : {}),
       reason,
       ...(flags.type ? { type: String(flags.type) } : {}),
       ...(flags.title ? { title: String(flags.title) } : {}),
@@ -111,7 +123,13 @@ export async function handleMemoryCommand({
       ...(flags.pin ? { pinned: true } : {}),
     }
     printJson(
-      await apiRequest(endpoint, 'POST', `/memory/${encodeURIComponent(memoryId)}/supersede`, payload),
+      await apiRequest(
+        endpoint,
+        'POST',
+        `/memory/${encodeURIComponent(memoryId)}/supersede`,
+        payload,
+        hostOpHeaders(),
+      ),
     )
     return
   }
@@ -130,7 +148,7 @@ export async function handleMemoryCommand({
       ...(flags.bot ? { botId: String(flags.bot) } : {}),
       ids,
     }
-    printJson(await apiRequest(endpoint, 'POST', '/memory/verify', payload))
+    printJson(await apiRequest(endpoint, 'POST', '/memory/verify', payload, hostOpHeaders()))
     return
   }
 
@@ -146,7 +164,9 @@ export async function handleMemoryCommand({
       : flags.content !== undefined
         ? String(flags.content).trim()
         : undefined
-    const payload = {
+    // Validate business patch fields BEFORE attaching caller context (`sessionId`/`botId`)
+    // so empty `workmate memory update <id>` is never bypassed.
+    const patchFields = {
       ...(flags.scope !== undefined ? { scope: String(flags.scope) } : {}),
       ...(flags['scope-id'] !== undefined ? { scopeId: String(flags['scope-id']) } : {}),
       ...(flags.type !== undefined ? { type: String(flags.type) } : {}),
@@ -157,10 +177,23 @@ export async function handleMemoryCommand({
       ...(flags.status !== undefined ? { status: String(flags.status) } : {}),
       ...(flags.pin ? { pinned: true } : flags.unpin ? { pinned: false } : {}),
     }
-    if (Object.keys(payload).length === 0) {
+    if (Object.keys(patchFields).length === 0) {
       throw new Error('请至少提供一个要修改的字段')
     }
-    printJson(await apiRequest(endpoint, 'PUT', `/memory/${encodeURIComponent(memoryId)}`, payload))
+    const payload = {
+      ...patchFields,
+      ...(sessionId ? { sessionId } : {}),
+      ...(flags.bot ? { botId: String(flags.bot) } : {}),
+    }
+    printJson(
+      await apiRequest(
+        endpoint,
+        'PUT',
+        `/memory/${encodeURIComponent(memoryId)}`,
+        payload,
+        hostOpHeaders(),
+      ),
+    )
     return
   }
 
@@ -169,6 +202,8 @@ export async function handleMemoryCommand({
     if (!memoryId) throw new Error('用法：workmate memory forget|delete <memoryId> [--reason <原因>] [--hard]')
     const hard = sub === 'delete' && Boolean(flags.hard)
     const params = new URLSearchParams()
+    if (sessionId) params.set('sessionId', sessionId)
+    if (flags.bot) params.set('botId', String(flags.bot))
     if (hard) params.set('hard', '1')
     else if (flags.reason) params.set('reason', String(flags.reason))
     const qs = params.toString()
@@ -178,7 +213,7 @@ export async function handleMemoryCommand({
         'DELETE',
         `/memory/${encodeURIComponent(memoryId)}${qs ? `?${qs}` : ''}`,
         undefined,
-        hard ? adminHeaders() : undefined,
+        hard ? adminHeaders() : hostOpHeaders(),
         { retryOnReload: false },
       ),
     )

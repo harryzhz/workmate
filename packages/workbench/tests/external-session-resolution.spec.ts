@@ -288,7 +288,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
       principalKind: 'owner',
       isCliAuthenticated: true,
     })
-    expect(memUnresolvedPost.status).toBe(400)
+    expect(memUnresolvedPost.status).toBe(403)
     expect((memUnresolvedPost.payload as { code?: string }).code).toBe('unresolved_session_context')
 
     const memUnresolvedGet = await dispatchLarkApiRequest(fakeCtx, mockManager, {
@@ -297,7 +297,8 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
       principalKind: 'owner',
       isCliAuthenticated: true,
     })
-    expect(memUnresolvedGet.status).toBe(400)
+    expect(memUnresolvedGet.status).toBe(403)
+    expect((memUnresolvedGet.payload as { code?: string }).code).toBe('unresolved_session_context')
 
     const memCreateRes = await dispatchLarkApiRequest(fakeCtx, mockManager, {
       method: 'POST',
