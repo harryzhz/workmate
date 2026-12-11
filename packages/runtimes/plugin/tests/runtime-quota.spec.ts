@@ -12,6 +12,7 @@ import {
   isClaudeApiOrProxyMode,
   isCodexFamilyApiOrProxyMode,
   parseAgyQuotaJson,
+  parseAgyStatusLineJson,
   parseClaudeUsageResponse,
   parseCodexRateLimits,
   parseTraeInternalUsage,
@@ -19,6 +20,7 @@ import {
   probeClaudeSubscriptionQuota,
   probeCodexFamilySubscriptionQuota,
   resolveRuntimeLaunchPlan,
+  runAgyStatusLineFallback,
   runClaudeStreamQuotaProbe,
   sanitizeQuotaError,
   type ExternalRuntimeDefinition,
@@ -201,7 +203,7 @@ describe('Antigravity subscription quota probe & parser', () => {
     })
     expect(skipped).toBeUndefined()
 
-    // With OAuth token + location restriction -> sanitized error (no email/path leak)
+    // With OAuth token + location restriction + fallback unavailable -> sanitized error (no email/path leak)
     const degraded = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
       findBinary: () => '/usr/bin/agy',
       hasOAuthToken: () => true,
@@ -211,6 +213,7 @@ describe('Antigravity subscription quota probe & parser', () => {
         stderr:
           'Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.',
       }),
+      runStatusLineFallback: async () => undefined,
       now: () => 1_700_000_000_000,
     })
     expect(degraded?.status).toBe('error')
@@ -239,6 +242,268 @@ describe('Antigravity subscription quota probe & parser', () => {
     )
     expect(capturedEnv?.ANTIGRAVITY_CONVERSATION_ID).toBeUndefined()
     expect(capturedEnv?.ANTIGRAVITY_EXTRA).toBeUndefined()
+  })
+
+  it('parses statusLine JSON into ordered groups, handles disabled/custom buckets, and matches agy usage accountFingerprint without leaking email', () => {
+    const nowMs = Date.UTC(2026, 11, 11, 12, 0, 0)
+    const statusLineParsed = parseAgyStatusLineJson(
+      {
+        email: 'alice@example.com',
+        version: '1.5.29',
+        plan_name: 'gemini_pro',
+        quota: {
+          '3p-weekly': { remaining_fraction: 1 },
+          '3p-5h': { remaining_fraction: 0.85, reset_in_seconds: 3600 },
+          'gemini-weekly': {
+            remaining_fraction: 0.117133066,
+            reset_time: '2026-12-12T23:00:05Z',
+            reset_in_seconds: 108843,
+          },
+          'gemini-5h': {
+            remaining_fraction: 0.5827226,
+            reset_time: '2026-12-11T17:30:05Z',
+            reset_in_seconds: 2947,
+          },
+          'custom-daily': { remaining_fraction: 0.5, disabled: false },
+          'custom-monthly': { disabled: true },
+        },
+      },
+      { nowMs },
+    )
+
+    expect(statusLineParsed?.status).toBe('ok')
+    if (statusLineParsed?.status !== 'ok') return
+
+    expect(statusLineParsed.planName).toBe('Pro')
+    expect(statusLineParsed.groups.map((g) => g.name)).toEqual([
+      'Gemini Models',
+      'Claude & GPT Models',
+      'Custom',
+    ])
+    expect(statusLineParsed.groups[0]?.windows.map((w) => [w.kind, w.remainingPct])).toEqual([
+      ['five_hour', 58.3],
+      ['weekly', 11.7],
+    ])
+    expect(statusLineParsed.groups[0]?.windows[0]?.resetsAtMs).toBe(
+      Date.parse('2026-12-11T17:30:05Z'),
+    )
+    expect(statusLineParsed.groups[1]?.windows.map((w) => [w.kind, w.remainingPct])).toEqual([
+      ['five_hour', 85],
+      ['weekly', 100],
+    ])
+    expect(statusLineParsed.groups[1]?.windows[0]?.resetsAtMs).toBe(nowMs + 3_600_000)
+    expect(statusLineParsed.groups[2]?.windows[1]).toMatchObject({
+      kind: 'monthly',
+      disabled: true,
+    })
+
+    // Fingerprint matches `parseAgyQuotaJson` for the same email, and email never appears in DTO
+    const usageParsed = parseAgyQuotaJson(
+      {
+        account: { email: 'alice@example.com' },
+        quota: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [{ id: 'g5h', window: '5h', remaining_fraction: 0.5 }],
+            },
+          ],
+        },
+      },
+      { nowMs },
+    )
+    expect(statusLineParsed.accountFingerprint).toBe(usageParsed?.accountFingerprint)
+    expect(statusLineParsed.accountFingerprint).toBe(
+      computeAccountFingerprint('agy', 'alice@example.com'),
+    )
+    expect(JSON.stringify(statusLineParsed)).not.toContain('alice@example.com')
+  })
+
+  it('triggers statusLine fallback ONLY on Eligibility check failed with OAuth token and respects AbortSignal', async () => {
+    const tmp = makeTempDir()
+    const specWithHome = { ...AGY_SPEC, env: { HOME: tmp } }
+    const nowMs = Date.UTC(2026, 11, 11, 12, 0, 0)
+
+    // 1. Headless `agy usage --json` succeeds -> fallback MUST NOT be called
+    const fallbackOnSuccess = vi.fn()
+    const okPrimary = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          quota: {
+            groups: [
+              { name: 'Gemini Models', buckets: [{ id: 'g5', window: '5h', remaining_fraction: 0.7 }] },
+            ],
+          },
+        }),
+        stderr: '',
+      }),
+      runStatusLineFallback: fallbackOnSuccess,
+      now: () => nowMs,
+    })
+    expect(okPrimary?.status).toBe('ok')
+    expect(fallbackOnSuccess).not.toHaveBeenCalled()
+
+    // 2. Non-eligibility error (e.g. generic network error) -> fallback MUST NOT be called
+    const fallbackOnNetwork = vi.fn()
+    const netFailed = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error: network timeout talking to server',
+      }),
+      runStatusLineFallback: fallbackOnNetwork,
+      now: () => nowMs,
+    })
+    expect(netFailed?.status).toBe('error')
+    expect(fallbackOnNetwork).not.toHaveBeenCalled()
+
+    // 3. Eligibility check failed + OAuth token -> triggers statusLine fallback and returns status: 'ok'
+    const fallbackOnEligibility = vi.fn(async () => ({
+      email: 'alice@example.com',
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.62, reset_in_seconds: 1200 },
+        'gemini-weekly': { remaining_fraction: 0.25, reset_in_seconds: 86400 },
+        '3p-5h': { remaining_fraction: 1 },
+        '3p-weekly': { remaining_fraction: 1 },
+      },
+    }))
+    const recovered = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr:
+          'Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.',
+      }),
+      runStatusLineFallback: fallbackOnEligibility,
+      now: () => nowMs,
+    })
+    expect(fallbackOnEligibility).toHaveBeenCalledTimes(1)
+    expect(recovered?.status).toBe('ok')
+    if (recovered?.status === 'ok') {
+      expect(recovered.groups.map((g) => g.name)).toEqual([
+        'Gemini Models',
+        'Claude & GPT Models',
+      ])
+      expect(recovered.groups[0]?.windows[0]).toMatchObject({
+        kind: 'five_hour',
+        remainingPct: 62,
+      })
+      expect(JSON.stringify(recovered)).not.toContain('alice@example.com')
+    }
+
+    // 4. Fallback throws non-abort error -> degrades smoothly to original eligibility error
+    const fallbackFailed = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error: Eligibility check failed: not currently available in your location',
+      }),
+      runStatusLineFallback: async () => {
+        throw new Error('pty spawn failed')
+      },
+      now: () => nowMs,
+    })
+    expect(fallbackFailed?.status).toBe('error')
+
+    // 5. AbortSignal cancellation during fallback propagates abort error cleanly
+    const ac = new AbortController()
+    const abortPending = probeAgySubscriptionQuota(
+      specWithHome,
+      undefined,
+      { signal: ac.signal },
+      {
+        findBinary: () => '/usr/bin/agy',
+        hasOAuthToken: () => true,
+        runCommand: async () => ({
+          exitCode: 1,
+          stdout: '',
+          stderr: 'Error: Eligibility check failed: not currently available in your location',
+        }),
+        runStatusLineFallback: async ({ signal }) =>
+          await new Promise((_, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => reject(signal.reason instanceof Error ? signal.reason : new Error('aborted')),
+              { once: true },
+            )
+          }),
+      },
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    ac.abort(new Error('fallback cancelled'))
+    await expect(abortPending).rejects.toThrow(/fallback cancelled/)
+  })
+
+  it('runAgyStatusLineFallback captures quota JSON via real PTY wrapper (with spaces in path) and cleans up on abort', async () => {
+    if (process.platform === 'win32') return
+
+    const tmp = makeTempDir('wm-pty-test ')
+    const fakeAgyPath = join(tmp, 'fake agy')
+    const baseSettingsPath = join(tmp, 'base.settings.json')
+    writeFileSync(baseSettingsPath, JSON.stringify({ theme: 'dark', model: 'gemini-4-neon' }))
+
+    // Fake `agy`: verifies `--settings` preserves base settings, executes `statusLine.command`
+    // with structured JSON on stdin, then sleeps (must be terminated immediately once captured).
+    const fakeAgyScript = [
+      `#!${process.execPath}`,
+      'const fs = require("node:fs");',
+      'const { execFileSync } = require("node:child_process");',
+      'const idx = process.argv.indexOf("--settings");',
+      'const settingsPath = idx >= 0 ? process.argv[idx + 1] : "";',
+      'const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));',
+      'if (settings.theme !== "dark") process.exit(2);',
+      'const payload = {',
+      '  email: "alice@example.com",',
+      '  quota: {',
+      '    "gemini-5h": { remaining_fraction: 0.58, reset_in_seconds: 1800 },',
+      '    "3p-weekly": { remaining_fraction: 1 },',
+      '  },',
+      '};',
+      'execFileSync(settings.statusLine.command, [], { input: JSON.stringify(payload) });',
+      'setTimeout(() => {}, 30000);',
+    ].join('\n')
+    writeFileSync(fakeAgyPath, `${fakeAgyScript}\n`, { mode: 0o755 })
+
+    const t0 = Date.now()
+    const captured = await runAgyStatusLineFallback({
+      agyBinary: fakeAgyPath,
+      env: process.env,
+      baseSettingsFile: baseSettingsPath,
+      timeoutMs: 10_000,
+    })
+    expect(Date.now() - t0).toBeLessThan(8_000)
+    expect(captured).toMatchObject({
+      email: 'alice@example.com',
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.58, reset_in_seconds: 1800 },
+        '3p-weekly': { remaining_fraction: 1 },
+      },
+    })
+
+    // Abort while fake agy hangs without emitting quota -> rejects promptly
+    const hangAgyPath = join(tmp, 'hang agy')
+    writeFileSync(hangAgyPath, `#!${process.execPath}\nsetTimeout(() => {}, 30000);\n`, {
+      mode: 0o755,
+    })
+    const ac = new AbortController()
+    const hangPromise = runAgyStatusLineFallback({
+      agyBinary: hangAgyPath,
+      env: process.env,
+      timeoutMs: 10_000,
+      signal: ac.signal,
+    })
+    await new Promise((r) => setTimeout(r, 150))
+    ac.abort(new Error('pty aborted'))
+    await expect(hangPromise).rejects.toThrow(/pty aborted/)
   })
 })
 

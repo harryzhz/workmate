@@ -1,11 +1,15 @@
 export {
   isAgyApiOrProxyMode,
   parseAgyQuotaJson,
+  parseAgyStatusLineJson,
   probeAgySubscriptionQuota,
   resolveAgyOAuthTokenPath,
+  runAgyStatusLineFallback,
   type AgyCommandResult,
   type AgyCommandRunner,
   type AgyQuotaProbeDeps,
+  type AgyStatusLineFallbackOptions,
+  type AgyStatusLineFallbackRunner,
 } from './agy-quota.js'
 export {
   isCodexFamilyApiOrProxyMode,
