@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto'
-import { accessSync, constants, statSync } from 'node:fs'
-import { delimiter, isAbsolute, join } from 'node:path'
 import type {
   RuntimeQuotaWindow,
   RuntimeQuotaWindowKind,
 } from './types.js'
+export { findRunnableBinary } from '../config.js'
 
 const WINDOW_KIND_RANK: Readonly<Record<RuntimeQuotaWindowKind, number>> = {
   five_hour: 0,
@@ -215,49 +214,4 @@ export function sanitizeQuotaError(rawError: unknown): string {
     .slice(0, 120)
     .trim()
   return cleaned || '暂时无法获取订阅额度'
-}
-
-function isRunnableFile(filePath: string): boolean {
-  try {
-    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
-    return statSync(filePath).isFile()
-  } catch {
-    return false
-  }
-}
-
-function candidateFilenames(candidate: string, env: NodeJS.ProcessEnv): readonly string[] {
-  if (process.platform !== 'win32') return [candidate]
-  if (/\.[a-z0-9]+$/i.test(candidate)) return [candidate]
-  const rawExts = (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-  const exts = rawExts.length > 0 ? rawExts : ['.exe', '.cmd', '.bat']
-  return [
-    candidate,
-    ...exts.map((ext) => `${candidate}${ext.toLowerCase()}`),
-    ...exts.map((ext) => `${candidate}${ext}`),
-  ]
-}
-
-/** Return the full executable path if `command` exists and is runnable on `env.PATH`, else `undefined`. */
-export function findRunnableBinary(
-  command: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const trimmed = command.trim()
-  if (!trimmed) return undefined
-  const variants = candidateFilenames(trimmed, env)
-  if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) {
-    for (const variant of variants) {
-      if (isRunnableFile(variant)) return variant
-    }
-    return undefined
-  }
-  const searchDirs = (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)
-  for (const dir of searchDirs) {
-    for (const variant of variants) {
-      const fullPath = join(dir, variant)
-      if (isRunnableFile(fullPath)) return fullPath
-    }
-  }
-  return undefined
 }

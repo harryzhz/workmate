@@ -1658,7 +1658,6 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
 }
 .fb-obs-quota-grid[data-multi] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
 }
 .fb-obs-quota-grid[data-multi] > .fb-obs-quota-runtime:nth-child(odd) {
   padding-right: 20px;
@@ -1740,7 +1739,6 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px 0;
-  align-items: start;
 }
 .fb-obs-quota-groups[data-split] > .fb-obs-quota-group:nth-child(odd) {
   padding-right: 20px;

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  CodexQuotaProbeError,
   CodexRpcError,
   CodexRuntimeClient,
   type CodexAccountQuotaProbeOptions,
@@ -117,14 +118,52 @@ export function isCodexFamilyApiOrProxyMode(
     }
   }
 
+  const lower = activeProvider?.toLowerCase()
   if (isCustomProxyBaseUrl(plan.env.OPENAI_BASE_URL)) {
-    const lower = activeProvider?.toLowerCase()
-    if (!lower || (lower !== 'openai' && lower !== 'trae')) {
+    if ((!isTrae && (!lower || lower === 'openai')) || (isTrae && lower === 'openai')) {
       return true
     }
   }
+  // Only statically skip on an explicit profile-level OPENAI_API_KEY; host process.env.OPENAI_API_KEY
+  // must NOT skip default Codex because Codex still authenticates via ~/.codex/auth.json (ChatGPT).
+  if (!isTrae && profile?.env?.OPENAI_API_KEY?.trim() && (!lower || lower === 'openai')) {
+    return true
+  }
 
   return false
+}
+
+function extractCodexAccountFingerprint(
+  runtimeId: string,
+  accountRead: unknown,
+  rateLimitsPayload?: unknown,
+): string | undefined {
+  const acctRoot = asRecord(accountRead)
+  const acct = asRecord(acctRoot?.account)
+  const rlRoot = asRecord(rateLimitsPayload)
+  const wsRouting = asRecord(acctRoot?.workspaceRouting)
+  // Prefer stable identifiers from `account/read` first so ok responses and quota-stage
+  // timeout errors (which only carry `accountRead`) always produce the exact same hash.
+  const rawAccountKey =
+    asNonEmptyString(wsRouting?.chatgptAccountId) ??
+    asNonEmptyString(acctRoot?.userId) ??
+    asNonEmptyString(acct?.email) ??
+    asNonEmptyString(rlRoot?.accountId)
+  return rawAccountKey ? computeAccountFingerprint(runtimeId, rawAccountKey) : undefined
+}
+
+function extractTraeAccountFingerprint(
+  runtimeId: string,
+  accountRead: unknown,
+): string | undefined {
+  const acctRoot = asRecord(accountRead)
+  const acct = asRecord(acctRoot?.account)
+  const rawAccountKey =
+    asNonEmptyString(acct?.userId) ??
+    asNonEmptyString(acct?.id) ??
+    asNonEmptyString(acctRoot?.userId) ??
+    asNonEmptyString(acct?.email)
+  return rawAccountKey ? computeAccountFingerprint(runtimeId, rawAccountKey) : undefined
 }
 
 function parseCodexWindow(
@@ -231,15 +270,7 @@ export function parseCodexRateLimits(
     return undefined
   }
 
-  const wsRouting = asRecord(acctRoot?.workspaceRouting)
-  const rawAccountKey =
-    asNonEmptyString(rlRoot.accountId) ??
-    asNonEmptyString(wsRouting?.chatgptAccountId) ??
-    asNonEmptyString(acctRoot?.userId) ??
-    asNonEmptyString(acct?.email)
-  const accountFingerprint = rawAccountKey
-    ? computeAccountFingerprint(runtimeId, rawAccountKey)
-    : undefined
+  const accountFingerprint = extractCodexAccountFingerprint(runtimeId, accountRead, rateLimitsPayload)
 
   return {
     status: 'ok',
@@ -337,7 +368,9 @@ export function parseTraeInternalUsage(
     const entry = asRecord(rawDaily[i])
     if (!entry) continue
     const modelLabel = stripPiiText(
-      asNonEmptyString(entry.model_name) ??
+      asNonEmptyString(entry.quotaKey) ??
+        asNonEmptyString(entry.quota_key) ??
+        asNonEmptyString(entry.model_name) ??
         asNonEmptyString(entry.model) ??
         asNonEmptyString(entry.name) ??
         `模型 ${i + 1}`,
@@ -369,14 +402,7 @@ export function parseTraeInternalUsage(
     normalizePlanName(root.planType) ??
     normalizePlanName(acct?.planType)
 
-  const rawAccountKey =
-    asNonEmptyString(acct?.userId) ??
-    asNonEmptyString(acct?.id) ??
-    asNonEmptyString(acctRoot?.userId) ??
-    asNonEmptyString(acct?.email)
-  const accountFingerprint = rawAccountKey
-    ? computeAccountFingerprint(runtimeId, rawAccountKey)
-    : undefined
+  const accountFingerprint = extractTraeAccountFingerprint(runtimeId, accountRead)
 
   return {
     status: 'ok',
@@ -436,18 +462,26 @@ export async function probeCodexFamilySubscriptionQuota(
     if (AUTH_FAILURE_RE.test(message)) {
       return undefined
     }
-    // Only surface a degraded error tile if the server already confirmed a subscription
-    // account and failed on the quota RPC itself (avoids noise for uninstalled/unauthed CLIs).
+    // Only surface a degraded error tile after the server confirmed a subscription account
+    // and failed/timed out on the quota RPC itself (avoids noise for unauthenticated CLIs).
+    if (err instanceof CodexQuotaProbeError) {
+      const accountFingerprint =
+        err.mode === 'chatgpt'
+          ? extractCodexAccountFingerprint(spec.id, err.accountRead)
+          : extractTraeAccountFingerprint(spec.id, err.accountRead)
+      return {
+        status: 'error',
+        ...(accountFingerprint ? { accountFingerprint } : {}),
+        error: sanitizeQuotaError(err),
+        fetchedAtMs: now(),
+      }
+    }
     if (
       err instanceof CodexRpcError &&
       (err.method === 'account/rateLimits/read' || err.method === 'model/internalUsage/read')
     ) {
       return {
         status: 'error',
-        accountFingerprint: computeAccountFingerprint(
-          spec.id,
-          profile ? `profile:${profile.id}` : 'default',
-        ),
         error: sanitizeQuotaError(err),
         fetchedAtMs: now(),
       }

@@ -400,6 +400,7 @@ export {
   type ProfilePresetSyncHandler,
 } from './runtime/registry.js'
 export {
+  ClaudeQuotaProbeError,
   DEFAULT_QUOTA_MAX_CONCURRENCY,
   DEFAULT_QUOTA_STALE_MAX_AGE_MS,
   DEFAULT_QUOTA_TTL_MS,
@@ -423,6 +424,7 @@ export {
   probeClaudeSubscriptionQuota,
   probeCodexFamilySubscriptionQuota,
   resolveAgyOAuthTokenPath,
+  runClaudeStreamQuotaProbe,
   sanitizeQuotaError,
   sortQuotaWindows,
   stripPiiText,

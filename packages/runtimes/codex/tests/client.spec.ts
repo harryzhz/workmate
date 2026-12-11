@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  CodexQuotaProbeError,
   CodexRuntimeClient,
   normalizeCodexApprovalRequest,
   normalizeCodexNotification,
@@ -1113,5 +1114,42 @@ describe('CodexRuntimeClient', () => {
     controller.abort(new Error('probe cancelled'))
     await expect(pending).rejects.toThrow(/probe cancelled/)
     expect(slowTransport.closed).toBe(true)
+
+    // 5. Timeout AFTER account/read confirms subscription throws structured CodexQuotaProbeError with accountRead
+    const quotaTimeoutTransport = new MockTransport((msg, t) => {
+      if (msg.method === 'initialize') {
+        t.emit({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex' } })
+      } else if (msg.method === 'account/read') {
+        t.emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            account: { type: 'chatgpt', planType: 'pro' },
+            requiresOpenaiAuth: true,
+            workspaceRouting: { chatgptAccountId: 'ws_acct_777' },
+          },
+        })
+      }
+      // Deliberately stall account/rateLimits/read to trigger timeout
+    })
+    let quotaTimeoutErr: unknown
+    try {
+      await CodexRuntimeClient.probeAccountQuota({
+        cwd: '/tmp',
+        transportFactory: () => quotaTimeoutTransport,
+        requestTimeoutMs: 40,
+      })
+    } catch (err) {
+      quotaTimeoutErr = err
+    }
+    expect(quotaTimeoutErr).toBeInstanceOf(CodexQuotaProbeError)
+    const typedErr = quotaTimeoutErr as CodexQuotaProbeError
+    expect(typedErr.stage).toBe('quota')
+    expect(typedErr.mode).toBe('chatgpt')
+    expect(typedErr.method).toBe('account/rateLimits/read')
+    expect(typedErr.accountRead).toMatchObject({
+      workspaceRouting: { chatgptAccountId: 'ws_acct_777' },
+    })
+    expect(quotaTimeoutTransport.closed).toBe(true)
   })
 })

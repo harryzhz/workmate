@@ -1423,8 +1423,8 @@ export function ObservabilityView({
         const res = await bridgeApi.observabilityRuntimeQuotas({
           ...(opts.refresh ? { refresh: true } : {}),
         })
-        runtimeQuotasSwrCache = res
         if (seq !== runtimeQuotaSeqRef.current) return
+        runtimeQuotasSwrCache = res
         setRuntimeQuotas(res)
       } catch {
         // Keep last good quota snapshot on transient fetch errors.

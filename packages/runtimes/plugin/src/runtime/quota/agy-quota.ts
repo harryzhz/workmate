@@ -120,6 +120,7 @@ function runAgyUsageCommand(options: {
     let killTimer: ReturnType<typeof setTimeout> | undefined
 
     const terminate = () => {
+      if (child.exitCode !== null || child.signalCode !== null) return
       try {
         child.kill('SIGTERM')
       } catch {
@@ -139,9 +140,15 @@ function runAgyUsageCommand(options: {
 
     const cleanup = () => {
       clearTimeout(timeoutTimer)
-      if (killTimer) clearTimeout(killTimer)
       options.signal?.removeEventListener('abort', onAbort)
     }
+
+    child.once('close', () => {
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = undefined
+      }
+    })
 
     const finish = (err: Error | undefined, result?: AgyCommandResult) => {
       if (settled) return
@@ -393,7 +400,6 @@ export async function probeAgySubscriptionQuota(
   if (!binary) return undefined
 
   const oauthTokenPath = resolveAgyOAuthTokenPath(plan.env)
-  const fallbackFingerprint = computeAccountFingerprint('agy', oauthTokenPath)
   const cmdArgs =
     expandedConfigFile && profile?.argsMode !== 'replace'
       ? ['--settings', expandedConfigFile, 'usage', '--json']
@@ -414,7 +420,6 @@ export async function probeAgySubscriptionQuota(
       }
       return {
         status: 'error',
-        accountFingerprint: fallbackFingerprint,
         error: sanitizeQuotaError(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`),
         fetchedAtMs: now(),
       }
@@ -425,7 +430,6 @@ export async function probeAgySubscriptionQuota(
       if (!hasOAuthToken(plan.env)) return undefined
       return {
         status: 'error',
-        accountFingerprint: fallbackFingerprint,
         error: '无法解析订阅额度返回数据',
         fetchedAtMs: now(),
       }
@@ -443,7 +447,6 @@ export async function probeAgySubscriptionQuota(
     }
     return {
       status: 'error',
-      accountFingerprint: fallbackFingerprint,
       error: sanitizeQuotaError(err),
       fetchedAtMs: now(),
     }

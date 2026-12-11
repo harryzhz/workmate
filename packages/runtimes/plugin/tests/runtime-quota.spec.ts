@@ -2,9 +2,10 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { CodexRpcError } from '@workmate/runtime-codex'
+import { CodexQuotaProbeError, CodexRpcError } from '@workmate/runtime-codex'
 import {
   BUILTIN_RUNTIMES,
+  ClaudeQuotaProbeError,
   RuntimeSubscriptionQuotaService,
   computeAccountFingerprint,
   isAgyApiOrProxyMode,
@@ -18,6 +19,7 @@ import {
   probeClaudeSubscriptionQuota,
   probeCodexFamilySubscriptionQuota,
   resolveRuntimeLaunchPlan,
+  runClaudeStreamQuotaProbe,
   sanitizeQuotaError,
   type ExternalRuntimeDefinition,
   type ExternalRuntimeProfile,
@@ -284,6 +286,63 @@ describe('Codex & TRAE subscription quota probe & parser', () => {
     })
     expect(defaultRes).toBeUndefined()
     expect(probeSpy).not.toHaveBeenCalled()
+
+    // OPENAI_BASE_URL proxy on explicit `model_provider = "openai"` MUST skip Codex & TRAE
+    const openaiProxySpec = {
+      ...CODEX_SPEC,
+      env: { CODEX_HOME: codexHome, OPENAI_BASE_URL: 'https://gateway.example.com/v1' },
+    }
+    const openaiProxyPlan = resolveRuntimeLaunchPlan(openaiProxySpec, personalProfile)
+    expect(
+      isCodexFamilyApiOrProxyMode(openaiProxySpec, personalProfile, openaiProxyPlan, personalToml),
+    ).toBe(true)
+
+    // Host OPENAI_API_KEY must NOT skip Codex (Codex still prefers ChatGPT auth.json),
+    // while an explicit profile.env.OPENAI_API_KEY MUST skip statically.
+    const cleanHome = join(tmp, '.codex-clean')
+    mkdirSync(cleanHome, { recursive: true })
+    const hostKeySpec = {
+      ...CODEX_SPEC,
+      env: { CODEX_HOME: cleanHome, OPENAI_API_KEY: 'sk-host-ambient' },
+    }
+    const hostKeyPlan = resolveRuntimeLaunchPlan(hostKeySpec)
+    expect(isCodexFamilyApiOrProxyMode(hostKeySpec, undefined, hostKeyPlan, undefined)).toBe(false)
+
+    const apiKeyProfile: ExternalRuntimeProfile = {
+      id: 'api-only',
+      runtimeId: 'codex',
+      name: 'API Only',
+      source: 'user',
+      env: { OPENAI_API_KEY: 'sk-profile-explicit' },
+    }
+    const apiKeyPlan = resolveRuntimeLaunchPlan(
+      { ...CODEX_SPEC, env: { CODEX_HOME: cleanHome } },
+      apiKeyProfile,
+    )
+    expect(
+      isCodexFamilyApiOrProxyMode(
+        { ...CODEX_SPEC, env: { CODEX_HOME: cleanHome } },
+        apiKeyProfile,
+        apiKeyPlan,
+        undefined,
+      ),
+    ).toBe(true)
+
+    // TRAE default is NOT skipped by ambient OPENAI_BASE_URL unless provider is explicitly openai
+    const traeCleanHome = join(tmp, '.trae-clean')
+    mkdirSync(traeCleanHome, { recursive: true })
+    const traeAmbientProxySpec = {
+      ...TRAE_SPEC,
+      env: { TRAE_HOME: traeCleanHome, OPENAI_BASE_URL: 'https://gateway.example.com/v1' },
+    }
+    expect(
+      isCodexFamilyApiOrProxyMode(
+        traeAmbientProxySpec,
+        undefined,
+        resolveRuntimeLaunchPlan(traeAmbientProxySpec),
+        undefined,
+      ),
+    ).toBe(false)
   })
 
   it('parses Codex rate limits (5h/weekly/monthly, multi-limit, credits, zero PII)', () => {
@@ -315,7 +374,7 @@ describe('Codex & TRAE subscription quota probe & parser', () => {
     if (outcome?.status !== 'ok') return
     expect(outcome.planName).toBe('Pro')
     expect(outcome.credits).toEqual({ balance: '56868.07' })
-    expect(outcome.accountFingerprint).toBe(computeAccountFingerprint('codex', 'acct_secret_456'))
+    expect(outcome.accountFingerprint).toBe(computeAccountFingerprint('codex', 'user_secret_123'))
     expect(outcome.groups).toHaveLength(1)
     expect(outcome.groups[0]?.name).toBe('')
     expect(outcome.groups[0]?.windows).toEqual([
@@ -354,7 +413,7 @@ describe('Codex & TRAE subscription quota probe & parser', () => {
           plan_name: 'pro',
         },
         dailyUsage: [
-          { model: 'DeepSeek-V4-Pro', used_percent: 40, reset_time: '2026-12-12T00:00:00Z' },
+          { quotaKey: 'Doubao-Seed-2.0-Code', model: 'fallback-name', used_percent: 40, reset_time: '2026-12-12T00:00:00Z' },
         ],
       },
       1_700_000_000_000,
@@ -373,7 +432,7 @@ describe('Codex & TRAE subscription quota probe & parser', () => {
       })
       expect(parsed.groups[1]?.windows[0]).toMatchObject({
         kind: 'daily',
-        label: '日额度 · DeepSeek-V4-Pro',
+        label: '日额度 · Doubao-Seed-2.0-Code',
         remainingPct: 60,
       })
       expect(JSON.stringify(parsed)).not.toContain('trae_uid_001')
@@ -393,7 +452,35 @@ describe('Codex & TRAE subscription quota probe & parser', () => {
     })
     expect(unauth).toBeUndefined()
 
-    // Non-auth RPC error on quota endpoint -> returns degraded error outcome
+    // CodexQuotaProbeError (e.g. quota RPC timeout after account/read confirmed) preserves real accountFingerprint
+    const timeoutOutcome = await probeCodexFamilySubscriptionQuota(
+      { ...CODEX_SPEC, env: { CODEX_HOME: tmp } },
+      undefined,
+      {},
+      {
+        findBinary: () => '/usr/bin/codex',
+        probeAccountQuota: async () => {
+          throw new CodexQuotaProbeError('codex account quota probe timed out after 12000ms', {
+            mode: 'chatgpt',
+            method: 'account/rateLimits/read',
+            accountRead: {
+              account: { type: 'chatgpt', planType: 'pro' },
+              requiresOpenaiAuth: true,
+              workspaceRouting: { chatgptAccountId: 'ws_acct_real' },
+            },
+          })
+        },
+      },
+    )
+    expect(timeoutOutcome?.status).toBe('error')
+    if (timeoutOutcome?.status === 'error') {
+      expect(timeoutOutcome.accountFingerprint).toBe(
+        computeAccountFingerprint('codex', 'ws_acct_real'),
+      )
+      expect(timeoutOutcome.error).toContain('超时')
+    }
+
+    // Non-auth RPC error without accountRead -> returns error with undefined fingerprint (never fabricated)
     const netErr = await probeCodexFamilySubscriptionQuota(traeSpec, undefined, {}, {
       findBinary: () => '/usr/bin/traecli',
       probeAccountQuota: async () => {
@@ -404,6 +491,7 @@ describe('Codex & TRAE subscription quota probe & parser', () => {
       },
     })
     expect(netErr?.status).toBe('error')
+    expect(netErr?.accountFingerprint).toBeUndefined()
   })
 })
 
@@ -428,12 +516,20 @@ describe('Claude Code subscription quota probe & parser', () => {
       isClaudeApiOrProxyMode({ env: { ANTHROPIC_BASE_URL: 'https://proxy.example.com' } }),
     ).toBe(true)
     expect(isClaudeApiOrProxyMode({ env: { CLAUDE_CODE_USE_BEDROCK: '1' } })).toBe(true)
+    expect(isClaudeApiOrProxyMode({ env: {}, hasApiKeyHelper: true })).toBe(true)
     expect(
       isClaudeApiOrProxyMode({
         env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },
       }),
     ).toBe(false)
 
+    // settings.json with top-level apiKeyHelper skips with zero subprocesses
+    const helperDir = join(tmp, '.claude-helper')
+    mkdirSync(helperDir, { recursive: true })
+    writeFileSync(
+      join(helperDir, 'settings.json'),
+      JSON.stringify({ apiKeyHelper: '/usr/local/bin/get-anthropic-key' }),
+    )
     const probeStream = vi.fn()
     const res = await probeClaudeSubscriptionQuota(
       { ...CLAUDE_SPEC, env: { CLAUDE_CONFIG_DIR: claudeDir } },
@@ -441,8 +537,77 @@ describe('Claude Code subscription quota probe & parser', () => {
       {},
       { findBinary: () => '/usr/bin/claude', probeStream },
     )
+    const helperRes = await probeClaudeSubscriptionQuota(
+      { ...CLAUDE_SPEC, env: { CLAUDE_CONFIG_DIR: helperDir } },
+      undefined,
+      {},
+      { findBinary: () => '/usr/bin/claude', probeStream },
+    )
     expect(res).toBeUndefined()
+    expect(helperRes).toBeUndefined()
     expect(probeStream).not.toHaveBeenCalled()
+  })
+
+  it('handles real subprocess early-exit EPIPE, stderr draining, and stdout cap safely without crashing host', async () => {
+    // 1. Subprocess exits immediately before reading stdin -> EPIPE must NOT crash, returns undefined
+    const earlyExit = await runClaudeStreamQuotaProbe({
+      command: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+      env: process.env,
+      timeoutMs: 3_000,
+    })
+    expect(earlyExit).toBeUndefined()
+
+    // 2. Subprocess confirms OAuth initialize, floods >8KB stderr, then exits before get_usage response
+    const scriptAfterInit = [
+      'process.stdin.setEncoding("utf8");',
+      'let buf = "";',
+      'process.stdin.on("data", (d) => {',
+      '  buf += d;',
+      '  if (buf.includes("wm_init")) {',
+      '    process.stderr.write("x".repeat(12000) + " upstream down");',
+      '    process.stdout.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "wm_init", response: { account: { tokenSource: "oauth", apiProvider: "firstParty", organizationUuid: "org_real_99" } } } }) + "\\n");',
+      '    setTimeout(() => process.exit(1), 15);',
+      '  }',
+      '});',
+    ].join('')
+    let afterInitErr: unknown
+    try {
+      await runClaudeStreamQuotaProbe({
+        command: process.execPath,
+        args: ['-e', scriptAfterInit],
+        env: process.env,
+        timeoutMs: 3_000,
+      })
+    } catch (err) {
+      afterInitErr = err
+    }
+    expect(afterInitErr).toBeInstanceOf(ClaudeQuotaProbeError)
+    const typed = afterInitErr as ClaudeQuotaProbeError
+    expect(typed.stderrTail?.length ?? 0).toBeLessThanOrEqual(4096)
+    expect(typed.stderrTail).toContain('upstream down')
+
+    // 3. probeClaudeSubscriptionQuota converts ClaudeQuotaProbeError to error outcome with real fingerprint,
+    //    and skips generic pre-init errors
+    const cleanDir = makeTempDir('wm-claude-clean-')
+    const cleanSpec = { ...CLAUDE_SPEC, env: { CLAUDE_CONFIG_DIR: cleanDir } }
+    const degraded = await probeClaudeSubscriptionQuota(cleanSpec, undefined, {}, {
+      findBinary: () => '/usr/bin/claude',
+      probeStream: async () => {
+        throw typed
+      },
+    })
+    expect(degraded?.status).toBe('error')
+    expect(degraded?.accountFingerprint).toBe(
+      computeAccountFingerprint('claude-code', 'org_real_99'),
+    )
+    const preInitSkip = await probeClaudeSubscriptionQuota(cleanSpec, undefined, {}, {
+      findBinary: () => '/usr/bin/claude',
+      probeStream: async () => {
+        throw new Error('ENOENT spawn failure')
+      },
+    })
+    expect(preInitSkip).toBeUndefined()
   })
 
   it('parses Claude stream-json usage, rejects non-subscription tokenSource, and strips PII', () => {
@@ -478,6 +643,9 @@ describe('Claude Code subscription quota probe & parser', () => {
           five_hour: { utilization: 22.5, resets_at: '2026-12-11T15:00:00Z' },
           seven_day: { utilization: 61, resets_at: '2026-12-17T00:00:00Z' },
           seven_day_opus: { utilization: 15, resets_at: '2026-12-17T00:00:00Z' },
+          model_scoped: [
+            { display_name: 'Claude Sonnet 5.5', model_name: 'sonnet-raw', utilization: 35, resets_at: '2026-12-17T00:00:00Z' },
+          ],
         },
       },
       Date.UTC(2026, 11, 11, 12, 0, 0),
@@ -494,6 +662,10 @@ describe('Claude Code subscription quota probe & parser', () => {
     expect(parsed.groups[1]?.windows[0]).toMatchObject({
       label: '周额度 · Opus',
       remainingPct: 85,
+    })
+    expect(parsed.groups[1]?.windows[1]).toMatchObject({
+      label: '周额度 · Claude Sonnet 5.5',
+      remainingPct: 65,
     })
 
     const json = JSON.stringify(parsed)
@@ -772,5 +944,195 @@ describe('RuntimeSubscriptionQuotaService (cache, singleflight, dedup, stale, co
     expect(sanitized).not.toContain('alice@example.com')
     expect(sanitized).not.toContain('sk-1234567890abcdef')
     expect(sanitized).not.toContain('/Users/demo/secret.json')
+  })
+
+  it('matches 1h stale fallback and multi-profile dedup via lastFingerprintBySlot even when error omits fingerprint', async () => {
+    let clock = 100_000
+    let failPersonal = false
+    const personal: ExternalRuntimeProfile = {
+      id: 'personal',
+      runtimeId: 'agy',
+      name: 'Personal',
+      source: 'user',
+    }
+    const runtime = makeStubRuntime('agy', 'Antigravity', async (profile) => {
+      if (profile?.id === 'personal' && failPersonal) {
+        // Error omits remote accountFingerprint -> must resolve via lastFingerprintBySlot
+        return {
+          status: 'error',
+          error: '额度查询超时，请稍后刷新重试',
+          fetchedAtMs: clock,
+        }
+      }
+      return {
+        status: 'ok',
+        accountFingerprint: 'fp_real_account',
+        planName: 'Pro',
+        groups: [
+          {
+            id: 'gemini',
+            name: 'Gemini Models',
+            windows: [{ id: 'w5', kind: 'five_hour', label: '5 小时窗口', remainingPct: 72 }],
+          },
+        ],
+        fetchedAtMs: clock,
+      }
+    })
+
+    // Single slot: ok -> error without fingerprint -> hits stale: true
+    const singleSvc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime, profile: personal }],
+      now: () => clock,
+    })
+    const okRes = await singleSvc.list()
+    expect(okRes.items).toHaveLength(1)
+    expect(okRes.items[0]?.status).toBe('ok')
+
+    clock += 600_000
+    failPersonal = true
+    const staleRes = await singleSvc.list({ refresh: true })
+    expect(staleRes.items).toHaveLength(1)
+    expect(staleRes.items[0]?.status).toBe('ok')
+    expect(staleRes.items[0]?.stale).toBe(true)
+    expect(staleRes.items[0]?.groups[0]?.windows[0]?.remainingPct).toBe(72)
+    singleSvc.dispose()
+
+    // Multi-profile pointing to same account: both succeed once, then personal errors without fingerprint
+    // -> dedup resolves personal's error to the same account and suppresses duplicate error tile
+    failPersonal = false
+    const multiSvc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime }, { runtime, profile: personal }],
+      now: () => clock,
+    })
+    expect((await multiSvc.list()).items).toHaveLength(1)
+    failPersonal = true
+    const dedupRes = await multiSvc.list({ refresh: true })
+    expect(dedupRes.items).toHaveLength(1)
+    expect(dedupRes.items[0]?.status).toBe('ok')
+    expect(dedupRes.items[0]?.stale).toBeUndefined()
+    multiSvc.dispose()
+  })
+
+  it('prevents stale activeRun reuse after cancel and blocks cross-generation writeback after invalidate()', async () => {
+    let probeRun = 0
+    let releaseFirstRun!: () => void
+    const firstStarted = new Promise<void>((r) => {
+      releaseFirstRun = r
+    })
+    let unblockFirst!: () => void
+    const firstGate = new Promise<void>((r) => {
+      unblockFirst = r
+    })
+
+    const runtime = makeStubRuntime('codex', 'Codex', async (_profile, opts) => {
+      const current = ++probeRun
+      if (current === 1) {
+        releaseFirstRun()
+        await new Promise<void>((resolve) => {
+          opts?.signal?.addEventListener('abort', () => resolve(), { once: true })
+          void firstGate.then(resolve)
+        })
+        return {
+          status: 'ok',
+          accountFingerprint: 'fp_old',
+          planName: 'Free',
+          groups: [
+            {
+              id: 'g',
+              name: '',
+              windows: [{ id: 'w', kind: 'five_hour', label: '5 小时窗口', remainingPct: 10 }],
+            },
+          ],
+          fetchedAtMs: 1000,
+        }
+      }
+      return {
+        status: 'ok',
+        accountFingerprint: 'fp_new',
+        planName: 'Pro',
+        groups: [
+          {
+            id: 'g',
+            name: '',
+            windows: [{ id: 'w', kind: 'five_hour', label: '5 小时窗口', remainingPct: 90 }],
+          },
+        ],
+        fetchedAtMs: 2000,
+      }
+    })
+
+    const svc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime }],
+      ttlMs: 300_000,
+    })
+
+    // 1. Caller cancels immediately -> next caller must NOT reuse aborted run
+    const ac = new AbortController()
+    const cancelledCall = svc.list({ signal: ac.signal })
+    await firstStarted
+    ac.abort(new Error('cancel-1'))
+    await expect(cancelledCall).rejects.toThrow(/cancel-1/)
+
+    const immediateNext = await svc.list()
+    expect(probeRun).toBe(2)
+    expect(immediateNext.items[0]?.planName).toBe('Pro')
+    expect(immediateNext.items[0]?.groups[0]?.windows[0]?.remainingPct).toBe(90)
+
+    // 2. invalidate() while an older run is still in flight prevents older run from overwriting cache
+    let genProbeCount = 0
+    let resolveGen1!: (v: RuntimeQuotaProbeOutcome) => void
+    const gen1Promise = new Promise<RuntimeQuotaProbeOutcome>((r) => {
+      resolveGen1 = r
+    })
+    const genRuntime = makeStubRuntime('agy', 'Antigravity', async () => {
+      genProbeCount += 1
+      if (genProbeCount === 1) return await gen1Promise
+      return {
+        status: 'ok',
+        accountFingerprint: 'fp_fresh',
+        planName: 'Max',
+        groups: [
+          {
+            id: 'g',
+            name: '',
+            windows: [{ id: 'w', kind: 'five_hour', label: '5 小时窗口', remainingPct: 95 }],
+          },
+        ],
+        fetchedAtMs: 5000,
+      }
+    })
+    const genSvc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime: genRuntime }],
+      ttlMs: 300_000,
+    })
+
+    const staleInFlight = genSvc.list()
+    genSvc.invalidate()
+    const freshRes = await genSvc.list()
+    expect(freshRes.items[0]?.planName).toBe('Max')
+
+    // Now let old generation finish; it MUST NOT overwrite cached freshRes
+    resolveGen1({
+      status: 'ok',
+      accountFingerprint: 'fp_stale',
+      planName: 'Free',
+      groups: [
+        {
+          id: 'g',
+          name: '',
+          windows: [{ id: 'w', kind: 'five_hour', label: '5 小时窗口', remainingPct: 5 }],
+        },
+      ],
+      fetchedAtMs: 1000,
+    })
+    await staleInFlight
+
+    const cachedAfter = await genSvc.list()
+    expect(cachedAfter.items[0]?.planName).toBe('Max')
+    expect(cachedAfter.items[0]?.groups[0]?.windows[0]?.remainingPct).toBe(95)
+
+    unblockFirst()
+    svc.dispose()
+    genSvc.dispose()
   })
 })

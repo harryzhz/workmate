@@ -82,6 +82,32 @@ export class CodexRpcError extends Error {
   }
 }
 
+/** Error raised when a Codex/TRAE app-server quota RPC fails after subscription identity was confirmed. */
+export class CodexQuotaProbeError extends Error {
+  readonly stage = 'quota' as const
+  readonly mode: 'chatgpt' | 'trae'
+  readonly accountRead: unknown
+  readonly method: string
+  override readonly cause?: unknown
+
+  constructor(
+    message: string,
+    options: {
+      readonly mode: 'chatgpt' | 'trae'
+      readonly accountRead: unknown
+      readonly method: string
+      readonly cause?: unknown
+    },
+  ) {
+    super(message)
+    this.name = 'CodexQuotaProbeError'
+    this.mode = options.mode
+    this.accountRead = options.accountRead
+    this.method = options.method
+    this.cause = options.cause
+  }
+}
+
 /** True when `thread/resume` failed because the stored thread/rollout no longer exists. */
 export function isThreadNotFoundError(err: unknown): boolean {
   if (err instanceof CodexRpcError && err.code === CODEX_RESOURCE_NOT_FOUND_CODE) {
@@ -495,6 +521,9 @@ export class CodexRuntimeClient {
       requestTimeoutMs: timeoutMs,
     })
     let timedOut = false
+    let confirmed:
+      | { readonly mode: 'chatgpt' | 'trae'; readonly accountRead: unknown; readonly method: string }
+      | undefined
     const onAbort = () => {
       void client.close().catch(() => {})
     }
@@ -505,12 +534,27 @@ export class CodexRuntimeClient {
     }, timeoutMs)
     timer.unref?.()
     try {
-      return await client.readAccountQuota()
+      return await client.readAccountQuota((info) => {
+        confirmed = info
+      })
     } catch (err) {
       if (signal?.aborted) {
         throw signal.reason instanceof Error
           ? signal.reason
           : new Error('Account quota probe aborted')
+      }
+      if (confirmed) {
+        const message = timedOut
+          ? `${client.label} account quota probe timed out after ${timeoutMs}ms`
+          : err instanceof Error
+            ? err.message
+            : String(err)
+        throw new CodexQuotaProbeError(message, {
+          mode: confirmed.mode,
+          accountRead: confirmed.accountRead,
+          method: confirmed.method,
+          cause: err,
+        })
       }
       if (timedOut) {
         throw new Error(`${client.label} account quota probe timed out after ${timeoutMs}ms`)
@@ -523,7 +567,13 @@ export class CodexRuntimeClient {
     }
   }
 
-  private async readAccountQuota(): Promise<CodexAccountQuotaProbeResult | undefined> {
+  private async readAccountQuota(
+    onConfirmed?: (info: {
+      readonly mode: 'chatgpt' | 'trae'
+      readonly accountRead: unknown
+      readonly method: string
+    }) => void,
+  ): Promise<CodexAccountQuotaProbeResult | undefined> {
     await this.initialize()
     const accountRead = await this.request('account/read', {})
     const root =
@@ -537,10 +587,12 @@ export class CodexRuntimeClient {
     const accountType = typeof account?.type === 'string' ? account.type.trim().toLowerCase() : ''
 
     if (accountType === 'chatgpt' && root?.requiresOpenaiAuth === true) {
+      onConfirmed?.({ mode: 'chatgpt', accountRead, method: 'account/rateLimits/read' })
       const rateLimits = await this.request('account/rateLimits/read', {})
       return { mode: 'chatgpt', accountRead, rateLimits }
     }
     if (accountType === 'trae') {
+      onConfirmed?.({ mode: 'trae', accountRead, method: 'model/internalUsage/read' })
       const internalUsage = await this.request('model/internalUsage/read', {})
       return { mode: 'trae', accountRead, internalUsage }
     }

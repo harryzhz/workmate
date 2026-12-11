@@ -16,9 +16,11 @@ export {
   type CodexQuotaProbeFn,
 } from './codex-quota.js'
 export {
+  ClaudeQuotaProbeError,
   isClaudeApiOrProxyMode,
   parseClaudeUsageResponse,
   probeClaudeSubscriptionQuota,
+  runClaudeStreamQuotaProbe,
   type ClaudeControlProbeResult,
   type ClaudeQuotaProbeDeps,
   type ClaudeStreamProbeFn,

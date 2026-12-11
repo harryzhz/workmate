@@ -26,6 +26,8 @@ import type {
 } from './types.js'
 
 const CLAUDE_QUOTA_TIMEOUT_MS = 12_000
+const MAX_STDOUT_BUFFER_BYTES = 2 * 1024 * 1024
+const MAX_STDERR_TAIL_BYTES = 4 * 1024
 const NON_SUBSCRIPTION_TOKEN_SOURCE_RE = /(?:api_?key|auth_?token|apikeyhelper|none)/i
 const AUTH_FAILURE_RE =
   /401|unauthorized|unauthenticated|not logged in|sign in|login required|oauth/i
@@ -33,6 +35,27 @@ const AUTH_FAILURE_RE =
 export interface ClaudeControlProbeResult {
   readonly initializeResponse: Record<string, unknown>
   readonly usageResponse: Record<string, unknown>
+}
+
+/**
+ * Structured error raised only after `initialize` confirmed an authenticated Claude
+ * subscription account and the subsequent `get_usage` step failed or timed out.
+ */
+export class ClaudeQuotaProbeError extends Error {
+  readonly stage = 'usage' as const
+  readonly initializeResponse: Record<string, unknown>
+  readonly stderrTail?: string
+
+  constructor(
+    message: string,
+    initializeResponse: Record<string, unknown>,
+    stderrTail?: string,
+  ) {
+    super(message)
+    this.name = 'ClaudeQuotaProbeError'
+    this.initializeResponse = initializeResponse
+    if (stderrTail) this.stderrTail = stderrTail
+  }
 }
 
 export type ClaudeStreamProbeFn = (options: {
@@ -49,24 +72,31 @@ export interface ClaudeQuotaProbeDeps {
   readonly now?: () => number
 }
 
+interface ClaudeSettingsMeta {
+  readonly env: Record<string, string>
+  readonly hasApiKeyHelper: boolean
+}
+
 function isTruthyFlag(val?: string): boolean {
   const clean = val?.trim().toLowerCase()
   return clean === '1' || clean === 'true'
 }
 
-function readClaudeSettingsEnv(filePath: string): Record<string, string> {
-  if (!existsSync(filePath)) return {}
+function readClaudeSettingsMeta(filePath: string): ClaudeSettingsMeta {
+  if (!existsSync(filePath)) return { env: {}, hasApiKeyHelper: false }
   try {
     const parsed = asRecord(JSON.parse(readFileSync(filePath, 'utf8')))
+    const hasApiKeyHelper = Boolean(asNonEmptyString(parsed?.apiKeyHelper))
     const envRec = asRecord(parsed?.env)
-    if (!envRec) return {}
-    const out: Record<string, string> = {}
-    for (const [k, v] of Object.entries(envRec)) {
-      if (typeof v === 'string') out[k] = v
+    const env: Record<string, string> = {}
+    if (envRec) {
+      for (const [k, v] of Object.entries(envRec)) {
+        if (typeof v === 'string') env[k] = v
+      }
     }
-    return out
+    return { env, hasApiKeyHelper }
   } catch {
-    return {}
+    return { env: {}, hasApiKeyHelper: false }
   }
 }
 
@@ -74,7 +104,9 @@ export function isClaudeApiOrProxyMode(options: {
   readonly env: NodeJS.ProcessEnv
   readonly settingsEnv?: Readonly<Record<string, string>>
   readonly profileEnv?: Readonly<Record<string, string>>
+  readonly hasApiKeyHelper?: boolean
 }): boolean {
+  if (options.hasApiKeyHelper) return true
   // Claude Code applies settings.json `env` over process env, while profile env overrides
   // profile configFile settings inside WorkMate's session launch settings.
   const effective: Record<string, string | undefined> = {
@@ -105,7 +137,20 @@ function isClaudeSubscriptionAccount(initResponse: Record<string, unknown>): boo
   return true
 }
 
-function runClaudeStreamQuotaProbe(options: {
+function extractClaudeAccountFingerprint(
+  initResponse: Record<string, unknown>,
+): string | undefined {
+  const account = asRecord(initResponse.account)
+  const rawAccountKey =
+    asNonEmptyString(account?.accountUuid) ??
+    asNonEmptyString(account?.account_uuid) ??
+    asNonEmptyString(account?.organizationUuid) ??
+    asNonEmptyString(account?.organization_uuid) ??
+    asNonEmptyString(account?.email)
+  return rawAccountKey ? computeAccountFingerprint('claude-code', rawAccountKey) : undefined
+}
+
+export function runClaudeStreamQuotaProbe(options: {
   readonly command: string
   readonly args: readonly string[]
   readonly env: NodeJS.ProcessEnv
@@ -126,6 +171,7 @@ function runClaudeStreamQuotaProbe(options: {
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let buffer = ''
+    let stderrTail = ''
     let settled = false
     let timedOut = false
     let initResponse: Record<string, unknown> | undefined
@@ -137,6 +183,7 @@ function runClaudeStreamQuotaProbe(options: {
       } catch {
         // Ignore closed stdin.
       }
+      if (child.exitCode !== null || child.signalCode !== null) return
       try {
         child.kill('SIGTERM')
       } catch {
@@ -156,9 +203,15 @@ function runClaudeStreamQuotaProbe(options: {
 
     const cleanup = () => {
       clearTimeout(timeoutTimer)
-      if (killTimer) clearTimeout(killTimer)
       options.signal?.removeEventListener('abort', onAbort)
     }
+
+    child.once('close', () => {
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = undefined
+      }
+    })
 
     const finish = (err: Error | undefined, result?: ClaudeControlProbeResult) => {
       if (settled) return
@@ -169,13 +222,37 @@ function runClaudeStreamQuotaProbe(options: {
       else resolve(result)
     }
 
+    const failAfterInitOrSkip = (message: string) => {
+      if (initResponse) {
+        finish(new ClaudeQuotaProbeError(message, initResponse, stderrTail || undefined))
+      } else {
+        finish(undefined, undefined)
+      }
+    }
+
+    // Prevent unhandled 'error' (e.g. EPIPE when child exits before stdin write finishes)
+    // from crashing the host process.
+    child.stdin?.on('error', (err) => {
+      if (settled) return
+      failAfterInitOrSkip(err instanceof Error ? err.message : String(err))
+    })
+
+    // Drain stderr continuously with a bounded tail so `--verbose` never deadlocks the pipe.
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail += chunk.toString('utf8')
+      if (stderrTail.length > MAX_STDERR_TAIL_BYTES) {
+        stderrTail = stderrTail.slice(-MAX_STDERR_TAIL_BYTES)
+      }
+    })
+
     const sendControl = (requestId: string, request: Record<string, unknown>) => {
+      if (settled || !child.stdin || child.stdin.destroyed) return
       try {
-        child.stdin?.write(
+        child.stdin.write(
           `${JSON.stringify({ type: 'control_request', request_id: requestId, request })}\n`,
         )
       } catch (err) {
-        finish(err instanceof Error ? err : new Error(String(err)))
+        failAfterInitOrSkip(err instanceof Error ? err.message : String(err))
       }
     }
 
@@ -190,17 +267,17 @@ function runClaudeStreamQuotaProbe(options: {
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true
-      if (initResponse) {
-        finish(new Error(`claude usage probe timed out after ${options.timeoutMs}ms`))
-      } else {
-        finish(undefined, undefined)
-      }
+      failAfterInitOrSkip(`claude usage probe timed out after ${options.timeoutMs}ms`)
     }, options.timeoutMs)
     timeoutTimer.unref?.()
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (settled) return
       buffer += chunk.toString('utf8')
+      if (buffer.length > MAX_STDOUT_BUFFER_BYTES) {
+        failAfterInitOrSkip('claude usage output exceeded buffer limit')
+        return
+      }
       for (let idx = buffer.indexOf('\n'); idx !== -1; idx = buffer.indexOf('\n')) {
         const line = buffer.slice(0, idx).trim()
         buffer = buffer.slice(idx + 1)
@@ -235,7 +312,7 @@ function runClaudeStreamQuotaProbe(options: {
         if (reqId === 'wm_usage') {
           if (subtype !== 'success') {
             const errMsg = asNonEmptyString(outer.error) ?? 'get_usage failed'
-            finish(new Error(errMsg))
+            failAfterInitOrSkip(errMsg)
             return
           }
           const usageBody = asRecord(outer.response)
@@ -249,14 +326,18 @@ function runClaudeStreamQuotaProbe(options: {
       }
     })
 
-    child.on('error', (err) => finish(err))
+    child.on('error', () => {
+      // Spawn failure before initialize cannot confirm a subscription account -> skip quietly.
+      finish(undefined, undefined)
+    })
     child.on('close', () => {
-      if (!settled) {
-        if (timedOut) {
-          finish(new Error(`claude usage probe timed out after ${options.timeoutMs}ms`))
-        } else {
-          finish(undefined, undefined)
-        }
+      if (settled) return
+      if (timedOut) {
+        failAfterInitOrSkip(`claude usage probe timed out after ${options.timeoutMs}ms`)
+      } else if (initResponse) {
+        failAfterInitOrSkip(stderrTail.trim() || 'claude usage probe exited unexpectedly')
+      } else {
+        finish(undefined, undefined)
       }
     })
 
@@ -332,7 +413,9 @@ export function parseClaudeUsageResponse(
       const entry = asRecord(modelScoped[i])
       if (!entry) continue
       const modelName = stripPiiText(
-        asNonEmptyString(entry.model_name) ??
+        asNonEmptyString(entry.display_name) ??
+          asNonEmptyString(entry.displayName) ??
+          asNonEmptyString(entry.model_name) ??
           asNonEmptyString(entry.model) ??
           asNonEmptyString(entry.name) ??
           `模型 ${i + 1}`,
@@ -348,10 +431,15 @@ export function parseClaudeUsageResponse(
     const scopedRec = asRecord(modelScoped)
     if (scopedRec) {
       for (const [modelKey, rawVal] of Object.entries(scopedRec)) {
-        const cleanKey = stripPiiText(modelKey)
+        const valRec = asRecord(rawVal)
+        const cleanKey = stripPiiText(
+          asNonEmptyString(valRec?.display_name) ??
+            asNonEmptyString(valRec?.displayName) ??
+            modelKey,
+        )
         if (!cleanKey) continue
         const w = parseClaudeBucket(rawVal, {
-          id: `model_scoped_${cleanKey.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')}`,
+          id: `model_scoped_${modelKey.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')}`,
           kind: 'weekly',
           label: `周额度 · ${cleanKey}`,
         })
@@ -394,15 +482,7 @@ export function parseClaudeUsageResponse(
     normalizePlanName(account?.subscriptionType) ??
     normalizePlanName(account?.subscription_type)
 
-  const rawAccountKey =
-    asNonEmptyString(account?.accountUuid) ??
-    asNonEmptyString(account?.account_uuid) ??
-    asNonEmptyString(account?.organizationUuid) ??
-    asNonEmptyString(account?.organization_uuid) ??
-    asNonEmptyString(account?.email)
-  const accountFingerprint = rawAccountKey
-    ? computeAccountFingerprint('claude-code', rawAccountKey)
-    : undefined
+  const accountFingerprint = extractClaudeAccountFingerprint(initResponse)
 
   return {
     status: 'ok',
@@ -433,12 +513,13 @@ export async function probeClaudeSubscriptionQuota(
   const configPath = profile?.configFile
     ? expandUserPath(profile.configFile)
     : join(expandUserPath(plan.env.CLAUDE_CONFIG_DIR || '~/.claude'), 'settings.json')
-  const settingsEnv = readClaudeSettingsEnv(configPath)
+  const settingsMeta = readClaudeSettingsMeta(configPath)
 
   if (
     isClaudeApiOrProxyMode({
       env: plan.env,
-      settingsEnv,
+      settingsEnv: settingsMeta.env,
+      hasApiKeyHelper: settingsMeta.hasApiKeyHelper,
       ...(profile?.env ? { profileEnv: profile.env } : {}),
     })
   ) {
@@ -472,16 +553,17 @@ export async function probeClaudeSubscriptionQuota(
     return parseClaudeUsageResponse(probed.initializeResponse, probed.usageResponse, now())
   } catch (err) {
     if (options.signal?.aborted) throw err
-    const message = err instanceof Error ? err.message : String(err)
-    if (AUTH_FAILURE_RE.test(message)) {
+    if (!(err instanceof ClaudeQuotaProbeError)) {
       return undefined
     }
+    const combinedErr = `${err.message}\n${err.stderrTail ?? ''}`
+    if (AUTH_FAILURE_RE.test(combinedErr)) {
+      return undefined
+    }
+    const accountFingerprint = extractClaudeAccountFingerprint(err.initializeResponse)
     return {
       status: 'error',
-      accountFingerprint: computeAccountFingerprint(
-        'claude-code',
-        profile ? `profile:${profile.id}` : 'default',
-      ),
+      ...(accountFingerprint ? { accountFingerprint } : {}),
       error: sanitizeQuotaError(err),
       fetchedAtMs: now(),
     }

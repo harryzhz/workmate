@@ -560,6 +560,30 @@ function candidateFilenames(candidate: string, env: NodeJS.ProcessEnv): readonly
   return [candidate, ...exts.map((ext) => `${candidate}${ext.toLowerCase()}`), ...exts.map((ext) => `${candidate}${ext}`)]
 }
 
+/** Return the full executable path if `command` exists and is runnable on `env.PATH`, else `undefined`. */
+export function findRunnableBinary(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const trimmed = command.trim()
+  if (!trimmed) return undefined
+  const variants = candidateFilenames(trimmed, env)
+  if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) {
+    for (const variant of variants) {
+      if (isRunnableFile(variant)) return variant
+    }
+    return undefined
+  }
+  const searchDirs = (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)
+  for (const dir of searchDirs) {
+    for (const variant of variants) {
+      const fullPath = join(dir, variant)
+      if (isRunnableFile(fullPath)) return fullPath
+    }
+  }
+  return undefined
+}
+
 /**
  * Resolve the executable command for a runtime. When `spec.commandCandidates` is
  * present (e.g. `['traecli', 'trae-cli']` for TRAE CLI), picks the
@@ -571,21 +595,9 @@ export function resolveRuntimeCommand(
 ): string {
   const candidates = spec.commandCandidates
   if (!candidates || candidates.length === 0) return spec.command
-  const searchDirs = (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)
   for (const candidate of candidates) {
-    if (isAbsolute(candidate)) {
-      for (const variant of candidateFilenames(candidate, env)) {
-        if (isRunnableFile(variant)) return variant
-      }
-      continue
-    }
-    const variants = candidateFilenames(candidate, env)
-    for (const dir of searchDirs) {
-      for (const variant of variants) {
-        const fullPath = join(dir, variant)
-        if (isRunnableFile(fullPath)) return fullPath
-      }
-    }
+    const resolved = findRunnableBinary(candidate, env)
+    if (resolved) return resolved
   }
   return spec.command
 }
