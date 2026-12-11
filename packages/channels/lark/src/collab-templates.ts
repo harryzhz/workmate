@@ -1,5 +1,3 @@
-import type { CollabPeerEntry, GroupCollabConfig } from './peer-collab-types.js'
-
 export type CollabTeamCategory = 'engineering' | 'operations' | 'research'
 
 export interface CollabTeamRoleTemplate {
@@ -28,21 +26,6 @@ export interface CollabTeamTemplate {
   readonly defaultMaxHops: number
   readonly defaultMultiMentionWaitSec: number
   readonly roles: readonly CollabTeamRoleTemplate[]
-}
-
-export interface CollabTemplateCandidateLike {
-  readonly openId: string
-  readonly name: string
-  readonly larkAppId?: string
-  readonly localBotId?: string
-  readonly isLocal?: boolean
-}
-
-export interface ApplyCollabTemplateResult {
-  readonly config: GroupCollabConfig
-  readonly matchedCount: number
-  readonly totalOtherRoles: number
-  readonly coordinatorName?: string
 }
 
 export const DEFAULT_COLLAB_TEAM_TEMPLATES: readonly CollabTeamTemplate[] = [
@@ -228,126 +211,4 @@ export function formatTeamMemberName(teamPrefix: string, nameSuffix: string): st
   if (!prefix) return suffix
   if (!suffix) return prefix
   return `${prefix} · ${suffix}`
-}
-
-function roleMatchScore(name: string, role: CollabTeamRoleTemplate): number {
-  const lower = name.trim().toLowerCase()
-  if (!lower) return 0
-  if (lower.includes(role.key.toLowerCase()) || lower.includes(role.nameSuffix.toLowerCase())) {
-    return 3
-  }
-  for (const kw of role.matchKeywords) {
-    if (lower.includes(kw.toLowerCase())) return 2
-  }
-  return 0
-}
-
-/**
- * Applies a collaboration team template to a group's `collab` configuration by
- * auto-matching the current bot and discovered group candidates to template roles,
- * filling role summaries, coordinator selection, and recommended hop limits.
- */
-export function applyCollabTemplateToGroupConfig(input: {
-  readonly template: CollabTeamTemplate
-  readonly currentConfig: GroupCollabConfig
-  readonly selfBot?: { readonly name: string; readonly openId?: string }
-  readonly candidates: readonly CollabTemplateCandidateLike[]
-}): ApplyCollabTemplateResult {
-  const { template, currentConfig, selfBot, candidates } = input
-
-  // 1. Identify which template role best fits the current bot (defaults to coordinator role).
-  const roles = template.roles
-  let selfRoleIndex = roles.findIndex((r) => r.isCoordinator)
-  if (selfRoleIndex < 0) selfRoleIndex = 0
-
-  if (selfBot?.name) {
-    let bestScore = 0
-    for (let i = 0; i < roles.length; i += 1) {
-      const score = roleMatchScore(selfBot.name, roles[i]!)
-      if (score > bestScore) {
-        bestScore = score
-        selfRoleIndex = i
-      }
-    }
-  }
-
-  const remainingRoles = roles.filter((_, idx) => idx !== selfRoleIndex)
-  const usedCandidateOpenIds = new Set<string>()
-  const roleAssignments = new Map<string, CollabTemplateCandidateLike>()
-
-  // 2. First pass: match candidates by role keyword score.
-  for (const role of remainingRoles) {
-    let bestCand: CollabTemplateCandidateLike | undefined
-    let bestScore = 0
-    for (const cand of candidates) {
-      if (usedCandidateOpenIds.has(cand.openId)) continue
-      const score = roleMatchScore(cand.name, role)
-      if (score > bestScore) {
-        bestScore = score
-        bestCand = cand
-      }
-    }
-    if (bestCand && bestScore > 0) {
-      usedCandidateOpenIds.add(bestCand.openId)
-      roleAssignments.set(role.key, bestCand)
-    }
-  }
-
-  // 3. Second pass: fill unmatched roles with remaining candidates (preferring local bots first).
-  const remainingCandidates = [
-    ...candidates.filter((c) => !usedCandidateOpenIds.has(c.openId) && c.isLocal !== false),
-    ...candidates.filter((c) => !usedCandidateOpenIds.has(c.openId) && c.isLocal === false),
-  ]
-  for (const role of remainingRoles) {
-    if (roleAssignments.has(role.key)) continue
-    const nextCand = remainingCandidates.shift()
-    if (!nextCand) break
-    usedCandidateOpenIds.add(nextCand.openId)
-    roleAssignments.set(role.key, nextCand)
-  }
-
-  // 4. Build peer entries and determine coordinatorOpenId.
-  const peers: CollabPeerEntry[] = []
-  let coordinatorOpenId: string | undefined
-  let coordinatorName: string | undefined
-
-  const selfRole = roles[selfRoleIndex]
-  if (selfRole?.isCoordinator && selfBot?.openId?.trim()) {
-    coordinatorOpenId = selfBot.openId.trim()
-    coordinatorName = selfBot.name
-  }
-
-  for (const role of remainingRoles) {
-    const cand = roleAssignments.get(role.key)
-    if (!cand) continue
-    peers.push({
-      openId: cand.openId,
-      name: cand.name,
-      larkAppId: cand.larkAppId ?? '',
-      localBotId: cand.localBotId ?? '',
-      roleSummary: role.roleSummary,
-      allowHandoff: true,
-      allowAsk: true,
-    })
-    if (role.isCoordinator && !coordinatorOpenId) {
-      coordinatorOpenId = cand.openId
-      coordinatorName = cand.name
-    }
-  }
-
-  const nextConfig: GroupCollabConfig = {
-    ...currentConfig,
-    enabled: true,
-    maxHops: template.defaultMaxHops,
-    multiMentionWaitSec: template.defaultMultiMentionWaitSec,
-    coordinatorOpenId: coordinatorOpenId ?? '',
-    peers: peers.length > 0 ? peers : currentConfig.peers,
-  }
-
-  return {
-    config: nextConfig,
-    matchedCount: peers.length,
-    totalOtherRoles: remainingRoles.length,
-    ...(coordinatorName ? { coordinatorName } : {}),
-  }
 }

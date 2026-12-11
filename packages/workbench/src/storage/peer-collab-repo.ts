@@ -46,6 +46,7 @@ export interface PeerCollabSummaryTotals {
 
 export interface PeerCollabRouteAgg {
   readonly fromBotId: string
+  readonly fromOpenId?: string
   readonly toBotId?: string
   readonly toOpenId?: string
   readonly total: number
@@ -64,6 +65,7 @@ export interface PeerCollabSummaryResult {
 
 interface PeerCollabRouteRow {
   readonly from_bot_id: string
+  readonly from_open_id: string | null
   readonly to_bot_id: string | null
   readonly to_open_id: string | null
   readonly cnt: number
@@ -310,6 +312,7 @@ export class PeerCollabRepo {
     const routeRows = this.db
       .prepare(
         `SELECT from_bot_id,
+                NULLIF(CASE WHEN from_bot_id = '' THEN COALESCE(from_open_id, '') ELSE '' END, '') AS from_open_id,
                 NULLIF(COALESCE(to_bot_id, ''), '') AS to_bot_id,
                 NULLIF(COALESCE(to_open_id, ''), '') AS to_open_id,
                 COUNT(*) AS cnt,
@@ -321,7 +324,10 @@ export class PeerCollabRepo {
                 SUM(CASE WHEN kind = 'ask' AND duration_ms IS NOT NULL THEN 1 ELSE 0 END) AS dur_cnt
            FROM peer_collab_events
            ${whereSql}
-           GROUP BY from_bot_id, COALESCE(to_bot_id, ''), COALESCE(to_open_id, '')
+           GROUP BY from_bot_id,
+                    CASE WHEN from_bot_id = '' THEN COALESCE(from_open_id, '') ELSE '' END,
+                    COALESCE(to_bot_id, ''),
+                    COALESCE(to_open_id, '')
            ORDER BY cnt DESC, from_bot_id ASC
            LIMIT 8`,
       )
@@ -331,6 +337,7 @@ export class PeerCollabRepo {
       const dCnt = Number(r.dur_cnt) || 0
       return {
         fromBotId: r.from_bot_id,
+        ...(r.from_open_id ? { fromOpenId: r.from_open_id } : {}),
         ...(r.to_bot_id ? { toBotId: r.to_bot_id } : {}),
         ...(r.to_open_id ? { toOpenId: r.to_open_id } : {}),
         total: Number(r.cnt) || 0,

@@ -113,11 +113,15 @@ function sanitizePeerLabel(raw: string | undefined): string {
 export function formatPeerCollabRouteLabel(ev: {
   readonly fromBotId: string
   readonly fromBotName?: string
+  readonly fromOpenId?: string
   readonly toBotId?: string
   readonly toBotName?: string
   readonly toOpenId?: string
 }): string {
-  const from = sanitizePeerLabel(ev.fromBotName) || sanitizePeerLabel(ev.fromBotId) || '伙伴'
+  const from =
+    sanitizePeerLabel(ev.fromBotName) ||
+    sanitizePeerLabel(ev.fromBotId) ||
+    (ev.fromOpenId ? '外部伙伴' : '伙伴')
   const to =
     sanitizePeerLabel(ev.toBotName) ||
     sanitizePeerLabel(ev.toBotId) ||
@@ -126,12 +130,32 @@ export function formatPeerCollabRouteLabel(ev: {
   return `${from} → ${to}`
 }
 
+export function formatPeerCollabHopAndDuration(
+  ev: Pick<PeerCollabEventView, 'hopCount' | 'maxHops' | 'durationMs'>,
+): string {
+  const hopText =
+    ev.hopCount !== undefined &&
+    ev.maxHops !== undefined &&
+    Number.isFinite(ev.hopCount) &&
+    Number.isFinite(ev.maxHops) &&
+    ev.maxHops > 0
+      ? `${ev.hopCount}/${ev.maxHops}`
+      : ''
+  const durText =
+    ev.durationMs !== undefined && Number.isFinite(ev.durationMs) && ev.durationMs > 0
+      ? formatLatencyMs(ev.durationMs)
+      : ''
+  if (hopText && durText) return `${hopText} · ${durText}`
+  return hopText || durText || '—'
+}
+
 function aggregateRoutesFromRecent(events: readonly PeerCollabEventView[]): PeerCollabRouteSummary[] {
   const map = new Map<
     string,
     {
       fromBotId: string
       fromBotName?: string
+      fromOpenId?: string
       toBotId?: string
       toBotName?: string
       toOpenId?: string
@@ -145,10 +169,12 @@ function aggregateRoutesFromRecent(events: readonly PeerCollabEventView[]): Peer
     }
   >()
   for (const ev of events) {
-    const key = `${ev.fromBotId}->${ev.toBotId ?? ''}:${ev.toOpenId ?? ''}`
+    const externalFromOpenId = !ev.fromBotId && ev.fromOpenId ? ev.fromOpenId : ''
+    const key = `${ev.fromBotId}:${externalFromOpenId}->${ev.toBotId ?? ''}:${ev.toOpenId ?? ''}`
     const cur = map.get(key) ?? {
       fromBotId: ev.fromBotId,
       ...(ev.fromBotName ? { fromBotName: ev.fromBotName } : {}),
+      ...(externalFromOpenId ? { fromOpenId: externalFromOpenId } : {}),
       ...(ev.toBotId ? { toBotId: ev.toBotId } : {}),
       ...(ev.toBotName ? { toBotName: ev.toBotName } : {}),
       ...(ev.toOpenId ? { toOpenId: ev.toOpenId } : {}),
@@ -179,6 +205,7 @@ function aggregateRoutesFromRecent(events: readonly PeerCollabEventView[]): Peer
     .map((r) => ({
       fromBotId: r.fromBotId,
       ...(r.fromBotName ? { fromBotName: r.fromBotName } : {}),
+      ...(r.fromOpenId ? { fromOpenId: r.fromOpenId } : {}),
       ...(r.toBotId ? { toBotId: r.toBotId } : {}),
       ...(r.toBotName ? { toBotName: r.toBotName } : {}),
       ...(r.toOpenId ? { toOpenId: r.toOpenId } : {}),
@@ -352,7 +379,7 @@ export function PeerCollabPanel({
                     const hasIssue = r.timeout > 0 || r.error > 0
                     return (
                       <div
-                        key={`${r.fromBotId}:${r.toBotId ?? ''}:${r.toOpenId ?? ''}`}
+                        key={`${r.fromBotId}:${r.fromOpenId ?? ''}:${r.toBotId ?? ''}:${r.toOpenId ?? ''}`}
                         className="fb-obs-hrow"
                         title={
                           breakdown
@@ -481,12 +508,7 @@ export function PeerCollabPanel({
                     {visibleRows.map((ev) => {
                       const statusMeta = resolvePeerCollabStatusMeta(ev.status)
                       const routeText = formatPeerCollabRouteLabel(ev)
-                      const hopOrDur =
-                        ev.durationMs !== undefined
-                          ? formatLatencyMs(ev.durationMs)
-                          : ev.hopCount !== undefined && ev.maxHops !== undefined
-                            ? `${ev.hopCount}/${ev.maxHops}`
-                            : '—'
+                      const hopOrDur = formatPeerCollabHopAndDuration(ev)
                       const expanded = expandedEventId === ev.id
                       const hasDetail = Boolean(ev.summary || (ev.artifacts && ev.artifacts.length > 0))
                       return (
@@ -520,7 +542,9 @@ export function PeerCollabPanel({
                                 )}
                               </div>
                             </td>
-                            <td className="fb-obs-tr fb-mono">{hopOrDur}</td>
+                            <td className="fb-obs-tr fb-mono" style={{ whiteSpace: 'nowrap' }}>
+                              {hopOrDur}
+                            </td>
                             <td className="fb-obs-tr">
                               <Tag tone={statusMeta.tone}>{statusMeta.label}</Tag>
                             </td>

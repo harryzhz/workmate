@@ -1,14 +1,11 @@
 export {
   DEFAULT_COLLAB_TEAM_TEMPLATES,
-  applyCollabTemplateToGroupConfig,
   formatTeamMemberName,
   getCollabTeamTemplate,
   listCollabTeamTemplates,
-  type ApplyCollabTemplateResult,
   type CollabTeamCategory,
   type CollabTeamRoleTemplate,
   type CollabTeamTemplate,
-  type CollabTemplateCandidateLike,
 } from './collab-templates.js'
 export {
   CollabTeamConfigSchema,

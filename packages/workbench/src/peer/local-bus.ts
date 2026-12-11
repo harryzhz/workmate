@@ -5,7 +5,6 @@ import {
   composePeerAskPrompt,
   composeRoleReminder,
   composeTurnPrompt,
-  findLastHumanSenderInHistory,
   formatPeerArtifactLine,
   isGroupEnabled,
   normalizeReplyText,
@@ -29,15 +28,15 @@ import type { AgentDecision, SessionCoordinator } from '../session-coordinator.j
 import type { LarkBridgeStore } from '../store.js'
 import type { LlmTriageService } from '../triage-service.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
-import type { PeerCollabService } from './collab-service.js'
+import type { LocalPeerBusPort, PeerCollabServicePort } from './contracts.js'
 import {
   PeerCollabError,
   findLocalBotByPeer,
   findReciprocalPeerEntry,
   normalizePeerArtifacts,
   resolveTargetCollabPeer,
-  withTimeout,
 } from './helpers.js'
+import { OriginHumanResolver } from './origin-human-resolver.js'
 import {
   DEEP_PEER_ASK_MAX_TOOL_CALLS,
   DEFAULT_PEER_ASK_MAX_TOOL_CALLS,
@@ -74,8 +73,6 @@ export const MAX_PEER_ASK_DEPTH = 2
 export const MAX_CONCURRENT_PEER_ASKS = 4
 const MAX_PEER_ASK_QUESTION_CHARS = 4_000
 const MAX_PEER_ASK_CONTEXT_CHARS = 8_000
-const THREAD_HISTORY_LOOKUP_TIMEOUT_MS = 1_500
-const THREAD_HISTORY_LOOKUP_LIMIT = 50
 
 interface ActivePeerAskState {
   readonly askId: string
@@ -135,7 +132,7 @@ export interface LocalPeerBusHost {
   readonly shutdownSignal: AbortSignal
   readonly getFacade: () => AgentToolFacade
   readonly getInbound: () => InboundPipeline
-  readonly getCollabService: () => PeerCollabService
+  readonly getCollabService: () => PeerCollabServicePort
   /** Resolves explicit human attribution (creator / runAs) for an active schedule or reminder session. */
   readonly resolveAutomationOriginHuman?: (sessionId: string) => PeerCollabOriginHuman | undefined
   readonly trySteer?: (
@@ -162,12 +159,15 @@ function clampAskTimeout(rawMs: number | undefined): number {
  *   detection, depth cap, global concurrency cap, RuntimeConcurrencyLimiter
  *   deadlock bypass, cascading cancel, and target-app human approval backtrace.
  */
-export class LocalPeerBus {
+export class LocalPeerBus implements LocalPeerBusPort {
   private readonly activeAsksById = new Map<string, ActivePeerAskState>()
   private readonly activeAsksBySession = new Map<string, ActivePeerAskState>()
   private readonly inflightHandoffs = new Set<Promise<void>>()
+  private readonly originHumanResolver: OriginHumanResolver
 
-  constructor(private readonly host: LocalPeerBusHost) {}
+  constructor(private readonly host: LocalPeerBusHost) {
+    this.originHumanResolver = new OriginHumanResolver(host.store, host.connections)
+  }
 
   get activeAskCount(): number {
     return this.activeAsksById.size
@@ -403,12 +403,6 @@ export class LocalPeerBus {
     return { delivered: true, messageId: syntheticId }
   }
 
-  /**
-   * Resolves a human initiator's `open_id` in `targetBot`'s own Feishu app scope
-   * (for approval/ask-user cards) while always preserving tenant-global `union_id`
-   * (for cross-bot member identity sandbox propagation even when `targetBot` has
-   * never previously observed this member's app-scoped `open_id`).
-   */
   private async resolveOriginHumanForTargetBot(input: {
     readonly sourceBotId: string
     readonly targetBot: LarkBotConfig
@@ -418,88 +412,15 @@ export class LocalPeerBus {
     readonly sourceHumanUnionId?: string
     readonly sourceHumanName?: string
   }): Promise<PeerCollabOriginHuman | undefined> {
-    let unionId = input.sourceHumanUnionId?.trim() || ''
-    let resolvedName = input.sourceHumanName?.trim() || ''
-
-    // 1. If we lack union_id (or display name), look up source bot's sender profile.
-    if ((!unionId || !resolvedName) && input.sourceHumanOpenId?.trim()) {
-      try {
-        const row = this.host.store.db
-          .prepare(
-            `SELECT union_id, name FROM telemetry_sender_profiles
-             WHERE bot_id = ? AND open_id = ? LIMIT 1`,
-          )
-          .get(input.sourceBotId, input.sourceHumanOpenId.trim()) as
-          | { union_id?: string; name?: string }
-          | undefined
-        if (!unionId && row?.union_id?.trim()) unionId = row.union_id.trim()
-        if (!resolvedName && row?.name?.trim()) resolvedName = row.name.trim()
-      } catch {
-        // Ignore lookup errors and fall back to thread history below.
-      }
-    }
-
-    // 2. Map tenant-global union_id -> target bot's app-scoped open_id.
-    if (unionId) {
-      try {
-        const mapped = this.host.store.db
-          .prepare(
-            `SELECT open_id, name FROM telemetry_sender_profiles
-             WHERE bot_id = ? AND union_id = ? AND sender_type != 'bot'
-             ORDER BY updated_at_ms DESC LIMIT 1`,
-          )
-          .get(input.targetBot.id, unionId) as { open_id?: string; name?: string } | undefined
-        if (mapped?.open_id?.trim()) {
-          const name = mapped.name?.trim() || resolvedName
-          return {
-            openId: mapped.open_id.trim(),
-            ...(name ? { name } : {}),
-            unionId,
-          }
-        }
-      } catch {
-        // Fallback below.
-      }
-    }
-
-    // 3. Fallback: inspect the target bot's own thread history.
-    if (input.threadRef) {
-      const targetTransport = this.host.connections.getTransport(input.targetBot.id)
-      if (targetTransport && typeof targetTransport.listMessages === 'function') {
-        const history = await withTimeout(
-          targetTransport
-            .listMessages({
-              chatId: input.chatId,
-              threadId: input.threadRef,
-              limit: THREAD_HISTORY_LOOKUP_LIMIT,
-            })
-            .catch(() => undefined),
-          THREAD_HISTORY_LOOKUP_TIMEOUT_MS,
-        )
-        if (history && history.length > 0) {
-          const found = findLastHumanSenderInHistory(history)
-          if (found) {
-            const name = found.name || resolvedName
-            return {
-              openId: found.openId,
-              ...(name ? { name } : {}),
-              ...(unionId ? { unionId } : {}),
-            }
-          }
-        }
-      }
-    }
-
-    // 4. Even if targetBot has never seen this member's app-scoped open_id, preserve
-    // tenant-global union_id so member identity sandbox resolution still succeeds.
-    if (unionId) {
-      return {
-        unionId,
-        ...(resolvedName ? { name: resolvedName } : {}),
-      }
-    }
-
-    return undefined
+    return await this.originHumanResolver.resolveOriginHumanForTargetBot({
+      sourceBotId: input.sourceBotId,
+      targetBotId: input.targetBot.id,
+      chatId: input.chatId,
+      ...(input.threadRef ? { threadRef: input.threadRef } : {}),
+      ...(input.sourceHumanOpenId ? { sourceHumanOpenId: input.sourceHumanOpenId } : {}),
+      ...(input.sourceHumanUnionId ? { sourceHumanUnionId: input.sourceHumanUnionId } : {}),
+      ...(input.sourceHumanName ? { sourceHumanName: input.sourceHumanName } : {}),
+    })
   }
 
   /**
