@@ -96,6 +96,7 @@ export interface PeerAskRequestInput {
   readonly context?: string
   readonly artifacts?: readonly unknown[]
   readonly timeoutMs?: number
+  readonly deep?: boolean
   readonly signal?: AbortSignal
   readonly enforceCliScope?: boolean
 }

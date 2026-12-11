@@ -3,6 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
   composePeerAskPrompt,
+  composeRoleReminder,
+  composeTurnPrompt,
   findLastHumanSenderInHistory,
   formatPeerArtifactLine,
   isGroupEnabled,
@@ -20,9 +22,12 @@ import {
 import type { AgentToolFacade } from '../agent-tool-facade.js'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { InboundPipeline } from '../inbound-pipeline.js'
+import type { trySteerLiveAgent } from '../inbound/turn-steer.js'
 import { linkAbortSignals, type ExecutingTurnContext } from '../inbound/turn-state-registry.js'
+import type { MemoryService } from '../memory-service.js'
 import type { AgentDecision, SessionCoordinator } from '../session-coordinator.js'
 import type { LarkBridgeStore } from '../store.js'
+import type { LlmTriageService } from '../triage-service.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import type { PeerCollabService } from './collab-service.js'
 import {
@@ -33,6 +38,18 @@ import {
   resolveTargetCollabPeer,
   withTimeout,
 } from './helpers.js'
+import {
+  DEEP_PEER_ASK_MAX_TOOL_CALLS,
+  DEFAULT_PEER_ASK_MAX_TOOL_CALLS,
+  PEER_ASK_SOFT_BRAKE_RATIO,
+  clampPeerAskReasoningEffort,
+  composePeerAskRecentContextReminder,
+  createPeerAskBudgetGuard,
+  resolvePeerAskReasoningEffort,
+  selectPeerAskRecentMessages,
+  type PeerAskBudgetGuard,
+  type PeerAskRuntimeEffortCatalog,
+} from './peer-ask-budget.js'
 import type {
   ActivePeerAskSummary,
   MultiMentionArbitrationResult,
@@ -41,6 +58,14 @@ import type {
   PeerCollabOriginHuman,
   PeerHandoffDispatchInput,
 } from './types.js'
+
+export {
+  DEEP_PEER_ASK_MAX_TOOL_CALLS,
+  DEFAULT_PEER_ASK_MAX_TOOL_CALLS,
+  PEER_ASK_SOFT_BRAKE_RATIO,
+  clampPeerAskReasoningEffort,
+  resolvePeerAskReasoningEffort,
+}
 
 export const DEFAULT_PEER_ASK_TIMEOUT_MS = 120_000
 export const MIN_PEER_ASK_TIMEOUT_MS = 5_000
@@ -104,12 +129,19 @@ export interface LocalPeerBusHost {
   readonly store: LarkBridgeStore
   readonly connections: BotConnectionPool
   readonly sessions: SessionCoordinator
+  readonly runtimes?: PeerAskRuntimeEffortCatalog
+  readonly memory?: Pick<MemoryService, 'composeFirstTurnReminder'>
+  readonly triage?: Pick<LlmTriageService, 'context'>
   readonly shutdownSignal: AbortSignal
   readonly getFacade: () => AgentToolFacade
   readonly getInbound: () => InboundPipeline
   readonly getCollabService: () => PeerCollabService
   /** Resolves explicit human attribution (creator / runAs) for an active schedule or reminder session. */
   readonly resolveAutomationOriginHuman?: (sessionId: string) => PeerCollabOriginHuman | undefined
+  readonly trySteer?: (
+    agent: Parameters<typeof trySteerLiveAgent>[0],
+    message: Parameters<typeof trySteerLiveAgent>[1],
+  ) => Promise<'steered' | 'fallback'>
   readonly runTurn?: (
     agent: Parameters<typeof runTurnAndCollectReply>[1],
     content: ContentBlock[],
@@ -483,13 +515,14 @@ export class LocalPeerBus {
     let handedOffToRunner = false
     try {
       const callCtx = await this.resolvePeerAskCallContext(reservation, validated, input.signal, artifacts, startedMs)
-      const spec = this.buildPeerAskExecutionSpec({
+      const spec = await this.buildPeerAskExecutionSpec({
         askId: reservation.askId,
         startedMs,
         validated,
         callCtx,
         artifacts,
         timeoutMs,
+        ...(input.deep ? { deep: true } : {}),
       })
       handedOffToRunner = true
       return await this.runEphemeralPeerAskSession({
@@ -866,24 +899,28 @@ export class LocalPeerBus {
     }
   }
 
-  private buildPeerAskExecutionSpec(options: {
+  private async buildPeerAskExecutionSpec(options: {
     readonly askId: string
     readonly startedMs: number
     readonly validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>
     readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
     readonly artifacts: readonly PeerArtifactRef[]
     readonly timeoutMs: number
-  }): {
+    readonly deep?: boolean
+  }): Promise<{
     readonly askId: string
     readonly routeKey: string
     readonly timeoutMs: number
+    readonly maxToolCalls: number
     readonly artifacts: readonly PeerArtifactRef[]
     readonly promptText: string
     readonly syntheticMsg: InboundLarkMessage
     readonly decision: AgentDecision
     readonly execCtx: ExecutingTurnContext
-  } {
+  }> {
     const { askId, startedMs, validated, callCtx, artifacts, timeoutMs } = options
+    const deep = options.deep === true
+    const maxToolCalls = deep ? DEEP_PEER_ASK_MAX_TOOL_CALLS : DEFAULT_PEER_ASK_MAX_TOOL_CALLS
     const { sourceBot, sourceOpenId, targetBot, targetGroup, targetOpenId, chatId, question, contextText } =
       validated
     const routeKey = `peer-ask:${targetBot.larkAppId}:${chatId}:${askId}`
@@ -891,9 +928,48 @@ export class LocalPeerBus {
       this.host.store.resolveChatName(targetBot.id, chatId) ??
       this.host.store.resolveChatName(sourceBot.id, chatId)
     const runtime = resolveEffectiveAgentRuntime(targetBot, targetGroup)
+    const effectiveReasoningEffort = await resolvePeerAskReasoningEffort({
+      ...(this.host.runtimes ? { runtimes: this.host.runtimes } : {}),
+      agentPreset: runtime.agentPreset,
+      ...(runtime.runtimeProfileId ? { runtimeProfileId: runtime.runtimeProfileId } : {}),
+      ...(targetBot.provider ? { provider: targetBot.provider } : {}),
+      ...(runtime.model ? { model: runtime.model } : {}),
+      ...(runtime.reasoningEffort ? { currentEffort: runtime.reasoningEffort } : {}),
+      ...(deep ? { deep: true } : {}),
+    })
     const workingDir = resolveEffectiveWorkingDir(targetBot, targetGroup)
     const workspaceName = this.host.store.resolveGroupWorkspaceName(targetBot, targetGroup, chatName)
-    const promptText = composePeerAskPrompt({
+
+    // Zero-network lightweight first-turn context injection:
+    // 1. Effective target <role> (honoring group inherit / append / override)
+    // 2. Local Layer 1 <memory> matching current question
+    // 3. Up to 6 recent thread/chat summaries from in-memory TriageContextStore (0 Feishu HTTP calls)
+    const reminders: string[] = []
+    const roleReminder = composeRoleReminder(targetBot, targetGroup)
+    if (roleReminder) reminders.push(roleReminder)
+    const memoryReminder = this.host.memory?.composeFirstTurnReminder(
+      {
+        botId: targetBot.id,
+        chatId,
+        workingDir,
+      },
+      {
+        includeWhenEmpty: false,
+        queryText: question,
+      },
+    )
+    if (memoryReminder) reminders.push(memoryReminder)
+    const recentEntries = selectPeerAskRecentMessages({
+      ...(this.host.triage ? { triage: this.host.triage } : {}),
+      sourceBot,
+      targetBot,
+      chatId,
+      threadAnchors: callCtx.threadAnchors,
+    })
+    const recentReminder = composePeerAskRecentContextReminder(recentEntries)
+    if (recentReminder) reminders.push(recentReminder)
+
+    const askBody = composePeerAskPrompt({
       fromBotName: sourceBot.name,
       ...(sourceBot.role?.enabled && sourceBot.role.name.trim()
         ? { fromRoleSummary: sourceBot.role.name.trim() }
@@ -903,7 +979,10 @@ export class LocalPeerBus {
       ...(contextText ? { context: contextText } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
       timeoutSec: Math.round(timeoutMs / 1000),
+      maxToolCalls,
+      ...(deep ? { deep: true } : {}),
     })
+    const promptText = composeTurnPrompt(reminders, askBody)
 
     const syntheticMsg: InboundLarkMessage = {
       botId: targetBot.id,
@@ -927,7 +1006,7 @@ export class LocalPeerBus {
 
     const decision: AgentDecision = {
       action: 'agent',
-      trigger: 'peer-collab',
+      trigger: 'peer-ask',
       routeKey,
       replyMode: 'new-topic',
       sessionMode: 'per_message',
@@ -936,8 +1015,9 @@ export class LocalPeerBus {
       agentPreset: runtime.agentPreset,
       ...(runtime.runtimeProfileId ? { runtimeProfileId: runtime.runtimeProfileId } : {}),
       ...(runtime.model ? { model: runtime.model } : {}),
-      ...(runtime.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+      ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
       ...(chatName ? { chatName } : {}),
+      ...(roleReminder ? { roleReminder } : {}),
       turnReminders: [],
       userText: question,
       promptText,
@@ -972,7 +1052,17 @@ export class LocalPeerBus {
       replyInThread: callCtx.originReplyInThread,
     }
 
-    return { askId, routeKey, timeoutMs, artifacts, promptText, syntheticMsg, decision, execCtx }
+    return {
+      askId,
+      routeKey,
+      timeoutMs,
+      maxToolCalls,
+      artifacts,
+      promptText,
+      syntheticMsg,
+      decision,
+      execCtx,
+    }
   }
 
   private async runEphemeralPeerAskSession(options: {
@@ -982,11 +1072,12 @@ export class LocalPeerBus {
     readonly startedMs: number
     readonly validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>
     readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
-    readonly spec: ReturnType<LocalPeerBus['buildPeerAskExecutionSpec']>
+    readonly spec: Awaited<ReturnType<LocalPeerBus['buildPeerAskExecutionSpec']>>
   }): Promise<PeerAskResult> {
     const { askId, askController, inputSignal, startedMs, validated, callCtx, spec } = options
     const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
-    const { routeKey, timeoutMs, artifacts, promptText, syntheticMsg, decision, execCtx } = spec
+    const { routeKey, timeoutMs, maxToolCalls, artifacts, promptText, syntheticMsg, decision, execCtx } =
+      spec
     const inbound = this.host.getInbound()
 
     const askState: ActivePeerAskState = {
@@ -1028,6 +1119,7 @@ export class LocalPeerBus {
 
     let ephemeralSessionId: string | undefined
     let unregisterExecCtx: (() => void) | undefined
+    let budgetGuard: PeerAskBudgetGuard | undefined
     try {
       if (linked.signal.aborted) {
         throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
@@ -1035,6 +1127,7 @@ export class LocalPeerBus {
       let acquired = await this.host.sessions.acquireAgent(targetBot, syntheticMsg, decision, {
         senderName: sourceBot.name,
         signal: linked.signal,
+        ephemeralUntracked: true,
       })
       ephemeralSessionId = acquired.sessionId
       this.activeAsksBySession.set(ephemeralSessionId, {
@@ -1058,6 +1151,7 @@ export class LocalPeerBus {
           forceResumeSessionId: prevSessionId,
           senderName: sourceBot.name,
           signal: linked.signal,
+          ephemeralUntracked: true,
         })
         if (acquired.sessionId !== prevSessionId) {
           this.activeAsksBySession.delete(prevSessionId)
@@ -1076,6 +1170,16 @@ export class LocalPeerBus {
       if (linked.signal.aborted) {
         throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
       }
+
+      budgetGuard = createPeerAskBudgetGuard({
+        ctx: this.host.ctx,
+        agent: acquired.agent,
+        sessionId: acquired.sessionId,
+        timeoutMs,
+        maxToolCalls,
+        elapsedMs: Math.max(0, Date.now() - startedMs),
+        ...(this.host.trySteer ? { trySteer: this.host.trySteer } : {}),
+      })
 
       const runner =
         this.host.runTurn ??
@@ -1127,13 +1231,18 @@ export class LocalPeerBus {
         : isCancelled
           ? 'cancelled'
           : 'error'
+      const partialAnswer = timedOut ? budgetGuard?.getPartialAnswer() : undefined
+      const baseTimeoutMsg = `向「${targetBot.name}」的同机静默委派已超时（${Math.round(timeoutMs / 1000)}s）；多步复核、长耗时排查或需对方修改代码/独立验收的任务请改用 workmate peer handoff 异步交棒`
       const errMsg = timedOut
-        ? `向「${targetBot.name}」的同机静默委派已超时（${Math.round(timeoutMs / 1000)}s）；多步复核、长耗时排查或需对方修改代码/独立验收的任务请改用 workmate peer handoff 异步交棒`
+        ? partialAnswer
+          ? `${baseTimeoutMsg}\n\n已捕获最后有效中间结论：\n${partialAnswer}`
+          : baseTimeoutMsg
         : isCancelled
           ? `向「${targetBot.name}」的同机静默委派已取消`
           : err instanceof Error
             ? err.message
             : String(err)
+      const eventSummaryReason = timedOut ? baseTimeoutMsg : errMsg
 
       this.host.store.recordPeerCollabEvent({
         kind: 'ask',
@@ -1147,19 +1256,25 @@ export class LocalPeerBus {
         hopCount: callCtx.depth,
         maxHops: MAX_PEER_ASK_DEPTH,
         status,
-        summary: `${question.slice(0, 80)}（${errMsg}）`,
+        summary: `${question.slice(0, 80)}（${eventSummaryReason}）`,
         ...(artifacts.length > 0 ? { artifacts } : {}),
         durationMs,
       })
 
       if (timedOut) {
-        throw new PeerCollabError('peer_ask_timeout', errMsg, 504)
+        throw new PeerCollabError(
+          'peer_ask_timeout',
+          errMsg,
+          504,
+          partialAnswer ? { partialAnswer } : undefined,
+        )
       }
       if (isCancelled) {
         throw new PeerCollabError('peer_ask_cancelled', errMsg, 499)
       }
       throw new PeerCollabError('peer_ask_failed', errMsg, 500)
     } finally {
+      budgetGuard?.dispose()
       clearTimeout(timeoutTimer)
       linked.dispose()
       unregisterExecCtx?.()
@@ -1167,7 +1282,7 @@ export class LocalPeerBus {
       if (ephemeralSessionId) {
         this.activeAsksBySession.delete(ephemeralSessionId)
         await this.host.sessions
-          .disposeEphemeral(ephemeralSessionId, routeKey, { archive: true })
+          .disposeEphemeral(ephemeralSessionId, routeKey, { archive: false })
           .catch(() => {})
       }
     }

@@ -64,8 +64,8 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate peer handoff --to <伙伴名|botId|openId> --summary "<核心结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--context-file <[标签::]路径>] [--file <路径>] [--immediate]
-  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认120，上限600>]
-    （peer ask 仅用于 1–2 分钟内单点口径确认/轻量只读查核，默认超时 120s、上限 600s；多步复核、长耗时排查或需对方改代码/独立验收必须直接使用 workmate peer handoff 异步交棒）
+  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认120，上限600>] [--deep]
+    （peer ask 仅用于 1–2 分钟内单点口径确认/轻量只读查核，默认快问自动按模型能力降档并启用 6 步工具上限，传 --deep 保留原推理档位并放宽工具步数；多步复核、长耗时排查或需对方改代码/独立验收必须直接使用 workmate peer handoff 异步交棒）
   workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate history [--bot <botId>] [--chat <chatId>] [--thread <rootOrThreadId|none>] [--limit <n>]
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
@@ -156,6 +156,7 @@ const BOOL_FLAGS = new Set([
   'skip-non-workdays',
   'multi-select',
   'immediate',
+  'deep',
   'enable',
   'disable',
   'refresh',

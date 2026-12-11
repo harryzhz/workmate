@@ -14,12 +14,21 @@ export const MAX_PERSISTED_HANDOFF_FILES_BASE64_CHARS = 256 * 1024
 export class PeerCollabError extends Error {
   readonly code: string
   readonly status: number
+  readonly partialAnswer?: string
 
-  constructor(code: string, message: string, status = 400) {
+  constructor(
+    code: string,
+    message: string,
+    status = 400,
+    details?: { readonly partialAnswer?: string },
+  ) {
     super(message)
     this.name = 'PeerCollabError'
     this.code = code
     this.status = status
+    if (details?.partialAnswer) {
+      this.partialAnswer = details.partialAnswer
+    }
   }
 }
 

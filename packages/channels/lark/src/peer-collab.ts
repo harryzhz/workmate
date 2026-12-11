@@ -401,17 +401,26 @@ export function composePeerAskPrompt(input: {
   readonly context?: string
   readonly artifacts?: readonly PeerArtifactRef[]
   readonly timeoutSec?: number
+  readonly maxToolCalls?: number
+  readonly deep?: boolean
 }): string {
   const timeoutSec =
     input.timeoutSec !== undefined && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
       ? Math.round(input.timeoutSec)
       : undefined
+  const maxToolCalls =
+    input.maxToolCalls !== undefined && Number.isFinite(input.maxToolCalls) && input.maxToolCalls > 0
+      ? Math.round(input.maxToolCalls)
+      : undefined
+  const modeAttr = ` mode="${input.deep ? 'deep-consult' : 'fast-consult'}"`
   const timeoutAttr = timeoutSec ? ` timeout_sec="${timeoutSec}"` : ''
+  const toolCapAttr = maxToolCalls ? ` max_tool_calls="${maxToolCalls}"` : ''
+  const toolBudgetHint = maxToolCalls ? `，工具调用上限 ${maxToolCalls} 步` : ''
   const budgetLine = timeoutSec
-    ? `本次同步等待超时预算为 ${timeoutSec} 秒：仅适合单点口径确认或轻量只读查核；若问题涉及多步线上独立验收、修改代码或明显无法在预算内完成，请立即简短回复范围评估并建议发起伙伴改用 \`workmate peer handoff\` 异步交棒，切勿长跑至超时被强杀。`
-    : '本次为轻量同步快问：若涉及多步独立验收、修改代码或长耗时排查，请立即简短说明并建议发起伙伴改用 `workmate peer handoff` 异步交棒，切勿长跑至超时。'
+    ? `本次为受控只读快问（同步等待超时预算 ${timeoutSec} 秒${toolBudgetHint}）：仅做事实查核、只读检索与单点口径确认，严禁修改业务代码或展开长耗时重构；若问题涉及多步线上独立验收、修改代码或明显无法在预算内完成，请立即简短回复范围评估并建议发起伙伴改用 \`workmate peer handoff\` 异步交棒，切勿长跑至超时被强杀。`
+    : `本次为受控只读快问（轻量同步查询${toolBudgetHint}）：仅做事实查核与只读检索，严禁修改业务代码或展开长耗时重构；若涉及多步独立验收、修改代码或长耗时排查，请立即简短说明并建议发起伙伴改用 \`workmate peer handoff\` 异步交棒，切勿长跑至超时。`
   const lines = [
-    `<peer_ask from="${input.fromBotName.replace(/"/g, '&quot;')}"${input.chatName ? ` chat="${input.chatName.replace(/"/g, '&quot;')}"` : ''}${timeoutAttr}>`,
+    `<peer_ask from="${input.fromBotName.replace(/"/g, '&quot;')}"${input.chatName ? ` chat="${input.chatName.replace(/"/g, '&quot;')}"` : ''}${modeAttr}${timeoutAttr}${toolCapAttr}>`,
     `同机协作伙伴「${input.fromBotName}」${input.fromRoleSummary ? `（${input.fromRoleSummary}）` : ''}在后台向你发起同步静默咨询。`,
     '请直接给出准确、精炼的结论或所需数据（你的最终回复会直接返回给发起伙伴，不会公开发到群聊，切勿主动调用 `workmate send` 刷屏群聊）。',
     budgetLine,

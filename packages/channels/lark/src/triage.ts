@@ -228,7 +228,14 @@ export interface TriagePromptInput {
   readonly botRoleName?: string
   readonly botRoleSummary?: string
   readonly chatName?: string
-  readonly trigger: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener' | 'peer-collab'
+  readonly trigger:
+    | 'p2p'
+    | 'mention'
+    | 'active-thread'
+    | 'substitute'
+    | 'listener'
+    | 'peer-collab'
+    | 'peer-ask'
   readonly listenerName?: string
   readonly listenerPrompt?: string
   readonly systemPromptTemplate?: string
@@ -395,7 +402,7 @@ export function shouldRunTriage(
 ): boolean {
   if (decision.steerMode === 'explicit') return false
   if (!routerConfig.enabled) return false
-  if (decision.trigger === 'p2p') return false
+  if (decision.trigger === 'p2p' || decision.trigger === 'peer-ask') return false
   if (decision.trigger === 'peer-collab') return true
   if (
     decision.trigger === 'mention' &&
@@ -506,6 +513,7 @@ function clipReason(raw: string, maxChars: number): string {
 function triggerLabelOf(trigger: TriagePromptInput['trigger']): string {
   if (trigger === 'mention') return '显式 @ 智能体'
   if (trigger === 'peer-collab') return '多智能体协作'
+  if (trigger === 'peer-ask') return '协作静默快问'
   if (trigger === 'listener') return '群主动监听'
   if (trigger === 'active-thread') return '活跃话题续聊'
   if (trigger === 'substitute') return '代答模式'

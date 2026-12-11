@@ -110,7 +110,14 @@ export interface LarkConversationContextInput {
   readonly msg: InboundLarkMessage
   readonly chatName?: string
   readonly senderName?: string
-  readonly trigger?: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener' | 'peer-collab'
+  readonly trigger?:
+    | 'p2p'
+    | 'mention'
+    | 'active-thread'
+    | 'substitute'
+    | 'listener'
+    | 'peer-collab'
+    | 'peer-ask'
   readonly allowSilentEmptyReply?: boolean
   readonly replyMode?: GroupReplyMode
   readonly useCard?: boolean
@@ -217,6 +224,9 @@ function resolveReplyConstraintLine(input: LarkConversationContextInput): string
   }
   if (input.trigger === 'peer-collab') {
     return `回复约束：当前消息来自协作同伴智能体；若仅是确认、致谢或结论已收口无需补充，请直接调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默，切勿礼貌性互回造成循环。`
+  }
+  if (input.trigger === 'peer-ask') {
+    return '回复约束：当前为同机协作静默快问，你的回复仅返回给发起伙伴且不会发往群聊；请直接给出精炼准确的查核结论，勿调用 `workmate silence` 或 `workmate send`。'
   }
   if (
     input.allowSilentEmptyReply === false &&
