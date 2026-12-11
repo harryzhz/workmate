@@ -800,6 +800,13 @@ export class LarkBridgeStore {
     return this.observabilityRepo.getSenderProfile(botId, openId)
   }
 
+  findHumanSenderByUnionId(
+    botId: string,
+    unionId: string,
+  ): { readonly openId: string; readonly name?: string } | undefined {
+    return this.observabilityRepo.findHumanSenderByUnionId(botId, unionId)
+  }
+
   listSenderProfiles(): TelemetrySenderProfileRecord[] {
     return this.observabilityRepo.listSenderProfiles()
   }
@@ -988,23 +995,25 @@ export class LarkBridgeStore {
     }
     const enabledGroupCount = enabledChatIds.size
 
-    const resolveTargetBotName = (
-      fromBotId: string,
-      toBotId?: string,
-      toOpenId?: string,
+    const resolvePeerBotName = (
+      scopeBotId: string,
+      peerBotId?: string,
+      peerOpenId?: string,
     ): string | undefined => {
-      if (toBotId) {
-        const byId = botNameById.get(toBotId)
+      if (peerBotId) {
+        const byId = botNameById.get(peerBotId)
         if (byId) return byId
       }
-      if (toOpenId) {
-        const byPeer = peerNameByOpenId.get(toOpenId)
+      if (peerOpenId) {
+        const byPeer = peerNameByOpenId.get(peerOpenId)
         if (byPeer) return byPeer
-        const profileName =
-          this.getSenderProfile(fromBotId, toOpenId)?.name ??
-          this.targetResolver.resolveSenderName(fromBotId, toOpenId)
-        if (profileName && isReadableChatName(profileName, toOpenId)) {
-          return profileName.trim()
+        if (scopeBotId) {
+          const profileName =
+            this.getSenderProfile(scopeBotId, peerOpenId)?.name ??
+            this.targetResolver.resolveSenderName(scopeBotId, peerOpenId)
+          if (profileName && isReadableChatName(profileName, peerOpenId)) {
+            return profileName.trim()
+          }
         }
       }
       return undefined
@@ -1019,8 +1028,12 @@ export class LarkBridgeStore {
     }
 
     const routes = summary.routes.map((r) => {
-      const fromBotName = botNameById.get(r.fromBotId)
-      const toBotName = resolveTargetBotName(r.fromBotId, r.toBotId, r.toOpenId)
+      const fromBotName = resolvePeerBotName(
+        r.toBotId ?? r.fromBotId,
+        r.fromBotId || undefined,
+        r.fromOpenId,
+      )
+      const toBotName = resolvePeerBotName(r.fromBotId || r.toBotId || '', r.toBotId, r.toOpenId)
       return {
         ...r,
         ...(fromBotName ? { fromBotName } : {}),
@@ -1029,9 +1042,17 @@ export class LarkBridgeStore {
     })
 
     const recent = summary.recent.map((ev) => {
-      const fromBotName = botNameById.get(ev.fromBotId)
-      const toBotName = resolveTargetBotName(ev.fromBotId, ev.toBotId, ev.toOpenId)
-      const chatName = resolveEventChatName(ev.fromBotId, ev.chatId)
+      const fromBotName = resolvePeerBotName(
+        ev.toBotId ?? ev.fromBotId,
+        ev.fromBotId || undefined,
+        ev.fromOpenId,
+      )
+      const toBotName = resolvePeerBotName(
+        ev.fromBotId || ev.toBotId || '',
+        ev.toBotId,
+        ev.toOpenId,
+      )
+      const chatName = resolveEventChatName(ev.fromBotId || ev.toBotId || '', ev.chatId)
       return {
         ...ev,
         ...(fromBotName ? { fromBotName } : {}),

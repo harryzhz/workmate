@@ -19,8 +19,7 @@ import {
 } from '@workmate/channel-lark'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { LarkBridgeStore } from '../store.js'
-import { PeerCollabError } from './collab-service.js'
-import { withTimeout } from './helpers.js'
+import { PeerCollabError, withTimeout } from './helpers.js'
 
 const MEMBER_LOOKUP_TIMEOUT_MS = 2_000
 

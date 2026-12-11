@@ -26,6 +26,12 @@ import { createTraceId } from '../inbound/turn-state-registry.js'
 import type { ScheduleNotifier } from '../schedule-notifier.js'
 import type { LarkBridgeStore } from '../store.js'
 import type { CrossHostBackoffCoordinator } from './backoff-coordinator.js'
+import type {
+  ListGroupPeersResult,
+  LocalPeerBusPort,
+  PeerCollabServicePort,
+  ResolvedCollabPeer,
+} from './contracts.js'
 import {
   MAX_PEER_ARTIFACTS,
   PeerCollabError,
@@ -34,7 +40,7 @@ import {
   resolveTargetCollabPeer,
   withTimeout,
 } from './helpers.js'
-import type { LocalPeerBus } from './local-bus.js'
+import { OriginHumanResolver } from './origin-human-resolver.js'
 import type {
   ActivePeerAskSummary,
   MultiMentionArbitrationResult,
@@ -50,36 +56,19 @@ import type {
   ScheduledPeerHandoffDispatchInput,
 } from './types.js'
 
-export { PeerCollabError }
+export {
+  PeerCollabError,
+  type ListGroupPeersResult,
+  type LocalPeerBusPort,
+  type PeerCollabServicePort,
+  type ResolvedCollabPeer,
+}
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
 const THREAD_HISTORY_FETCH_LIMIT = 50
 const PROFILE_FETCH_TIMEOUT_MS = 2_000
 const MAX_HANDOFF_SUMMARY_CHARS = 2_000
 const MAX_HANDOFF_FILES = 5
-
-export interface ResolvedCollabPeer {
-  readonly openId: string
-  readonly name: string
-  readonly larkAppId?: string
-  readonly roleSummary: string
-  readonly allowHandoff: boolean
-  readonly allowAsk: boolean
-  readonly isLocal: boolean
-  readonly localBotId?: string
-  readonly connected: boolean
-  readonly mode: 'local' | 'feishu'
-}
-
-export interface ListGroupPeersResult {
-  readonly botId: string
-  readonly chatId: string
-  readonly enabled: boolean
-  readonly maxHops: number
-  readonly coordinatorOpenId?: string
-  readonly multiMentionWaitSec: number
-  readonly peers: readonly ResolvedCollabPeer[]
-}
 
 export interface StageOrDispatchHandoffInput {
   readonly sessionId?: string
@@ -235,19 +224,24 @@ export type CrossHostMultiMentionHandler = (input: {
   readonly signal?: AbortSignal
 }) => Promise<MultiMentionArbitrationResult>
 
-export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeerCollabBridge {
+export class PeerCollabService
+  implements PeerCollabPipelineBridge, SchedulePeerCollabBridge, PeerCollabServicePort
+{
   private localHandoffHandler?: LocalPeerHandoffHandler
-  private localBus?: LocalPeerBus
+  private localBus?: LocalPeerBusPort
   private crossHostMultiMentionHandler?: CrossHostMultiMentionHandler
   private crossHostBotMessageObserver?: (msg: InboundLarkMessage) => void
+  private readonly originHumanResolver: OriginHumanResolver
 
-  constructor(private readonly host: PeerCollabServiceHost) {}
+  constructor(private readonly host: PeerCollabServiceHost) {
+    this.originHumanResolver = new OriginHumanResolver(host.store, host.connections)
+  }
 
   setLocalHandoffHandler(handler: LocalPeerHandoffHandler | undefined): void {
     this.localHandoffHandler = handler
   }
 
-  attachLocalBus(bus: LocalPeerBus | undefined): void {
+  attachLocalBus(bus: LocalPeerBusPort | undefined): void {
     this.localBus = bus
     this.localHandoffHandler = bus ? (input) => bus.dispatchLocalHandoff(input) : undefined
   }
@@ -312,48 +306,18 @@ export class PeerCollabService implements PeerCollabPipelineBridge, SchedulePeer
     }).cancelledCount
   }
 
-  /**
-   * Maps a human sender's identity from `sourceBotId`'s Feishu app scope into
-   * `targetBotId`'s app scope via tenant-global `union_id`. Never leaks source
-   * bot's app-scoped `open_id` to a different bot app.
-   */
   private resolveTargetBotSenderOpenId(
     sourceBotId: string,
     targetBotId: string,
     senderOpenId?: string,
     senderUnionId?: string,
   ): string | undefined {
-    const cleanSourceOpenId = senderOpenId?.trim() || ''
-    if (sourceBotId === targetBotId) {
-      return cleanSourceOpenId || undefined
-    }
-    let unionId = senderUnionId?.trim() || ''
-    if (!unionId && cleanSourceOpenId) {
-      try {
-        const row = this.host.store.db
-          .prepare(
-            `SELECT union_id FROM telemetry_sender_profiles
-             WHERE bot_id = ? AND open_id = ? LIMIT 1`,
-          )
-          .get(sourceBotId, cleanSourceOpenId) as { union_id?: string } | undefined
-        if (row?.union_id?.trim()) unionId = row.union_id.trim()
-      } catch {
-        // Ignore lookup failure; fail-safe to undefined below.
-      }
-    }
-    if (!unionId) return undefined
-    try {
-      const mapped = this.host.store.db
-        .prepare(
-          `SELECT open_id FROM telemetry_sender_profiles
-           WHERE bot_id = ? AND union_id = ? AND sender_type != 'bot'
-           ORDER BY updated_at_ms DESC LIMIT 1`,
-        )
-        .get(targetBotId, unionId) as { open_id?: string } | undefined
-      return mapped?.open_id?.trim() || undefined
-    } catch {
-      return undefined
-    }
+    return this.originHumanResolver.resolveTargetBotSenderOpenId(
+      sourceBotId,
+      targetBotId,
+      senderOpenId,
+      senderUnionId,
+    )
   }
 
   async cancelThreadCollabCascade(input: {

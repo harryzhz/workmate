@@ -631,6 +631,31 @@ export class ObservabilityRepo {
     }
   }
 
+  findHumanSenderByUnionId(
+    botId: string,
+    unionId: string,
+  ): { readonly openId: string; readonly name?: string } | undefined {
+    const cleanBot = botId.trim()
+    const cleanUnion = unionId.trim()
+    if (!cleanBot || !cleanUnion) return undefined
+    const row = this.db
+      .prepare(
+        `SELECT open_id, name
+         FROM telemetry_sender_profiles
+         WHERE bot_id = ? AND union_id = ? AND sender_type != 'bot'
+         ORDER BY updated_at_ms DESC
+         LIMIT 1`,
+      )
+      .get(cleanBot, cleanUnion) as { open_id?: string; name?: string } | undefined
+    const openId = row?.open_id?.trim() || ''
+    if (!openId) return undefined
+    const name = row?.name?.trim() || ''
+    return {
+      openId,
+      ...(name ? { name } : {}),
+    }
+  }
+
   listChatsWithUnnamedSenders(limit = 20): Array<{ readonly botId: string; readonly chatId: string }> {
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)))
     const rows = this.db

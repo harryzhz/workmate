@@ -3,6 +3,7 @@ import type { PeerCollabEventView, PeerCollabObservabilityPayload } from '../src
 import {
   computePeerAskTimeoutRate,
   filterPeerCollabEvents,
+  formatPeerCollabHopAndDuration,
   formatPeerCollabRouteLabel,
   formatPeerCollabSubhead,
   isHighPeerAskTimeoutRate,
@@ -156,6 +157,35 @@ describe('PeerCollabPanel helpers & observability labels', () => {
         toOpenId: 'ou_unknown_remote_001',
       }),
     ).toBe('Alpha → 外部伙伴')
+    expect(
+      formatPeerCollabRouteLabel({
+        fromBotId: '',
+        fromOpenId: 'ou_ext_peer_001',
+        toBotId: 'bot-b',
+        toBotName: 'Beta',
+      }),
+    ).toBe('外部伙伴 → Beta')
+    expect(
+      formatPeerCollabRouteLabel({
+        fromBotId: '',
+        fromOpenId: 'ou_ext_peer_002',
+        fromBotName: 'RemoteLead',
+        toBotId: 'bot-b',
+        toBotName: 'Beta',
+      }),
+    ).toBe('RemoteLead → Beta')
+  })
+
+  it('formats hop count and duration together without hiding hop count when durationMs is present', () => {
+    expect(
+      formatPeerCollabHopAndDuration({ hopCount: 2, maxHops: 4, durationMs: 1_850 }),
+    ).toBe('2/4 · 1.85s')
+    expect(formatPeerCollabHopAndDuration({ hopCount: 1, maxHops: 2, durationMs: 0 })).toBe('1/2')
+    expect(formatPeerCollabHopAndDuration({ hopCount: 3, maxHops: 6 })).toBe('3/6')
+    expect(formatPeerCollabHopAndDuration({ durationMs: 420 })).toBe('420ms')
+    expect(formatPeerCollabHopAndDuration({ durationMs: 0 })).toBe('—')
+    expect(formatPeerCollabHopAndDuration({})).toBe('—')
+    expect(formatPeerCollabHopAndDuration({ hopCount: 1, maxHops: 0 })).toBe('—')
   })
 
   it('resolves timeout and unknown statuses safely without throwing', () => {

@@ -359,6 +359,67 @@ export class InboundPipeline {
     )
   }
 
+  private resolveInboundPeerCollabRoute(
+    bot: LarkBotConfig,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    groupConfig: LarkGroupConfig | undefined,
+  ): {
+    readonly mode: 'local' | 'feishu'
+    readonly fromBotId: string
+    readonly fromOpenId?: string
+    readonly toBotId: string
+    readonly toOpenId?: string
+  } {
+    const mode: 'local' | 'feishu' = msg.localBusSynthetic ? 'local' : 'feishu'
+    const senderOpenId = msg.senderOpenId?.trim() || ''
+    let fromBotId = ''
+
+    if (senderOpenId) {
+      const matchedPeer = groupConfig?.collab?.peers?.find(
+        (p) => p.openId.trim() === senderOpenId,
+      )
+      if (matchedPeer?.localBotId?.trim()) {
+        fromBotId = matchedPeer.localBotId.trim()
+      }
+      if (!fromBotId && typeof this.host.connections.listBotStatuses === 'function') {
+        const byOpenId = this.host.connections
+          .listBotStatuses()
+          .find((s) => s.botOpenId?.trim() === senderOpenId)
+        if (byOpenId?.botId) {
+          fromBotId = byOpenId.botId
+        }
+      }
+      if (
+        !fromBotId &&
+        matchedPeer?.larkAppId?.trim() &&
+        typeof this.host.store.listBots === 'function'
+      ) {
+        const peerAppId = matchedPeer.larkAppId.trim()
+        const byAppId = this.host.store
+          .listBots()
+          .find((b) => b.larkAppId.trim() === peerAppId)
+        if (byAppId?.id) {
+          fromBotId = byAppId.id
+        }
+      }
+    }
+
+    // Never misattribute the receiving bot itself as the inbound peer initiator.
+    if (fromBotId === bot.id) {
+      fromBotId = ''
+    }
+
+    const toOpenId = transport.state?.botOpenId?.trim() || msg.botOpenId?.trim() || ''
+    return {
+      mode,
+      fromBotId,
+      ...(senderOpenId ? { fromOpenId: senderOpenId } : {}),
+      toBotId: bot.id,
+      ...(toOpenId ? { toOpenId } : {}),
+    }
+  }
+
   private handleIgnoredInboundDecision(
     bot: LarkBotConfig,
     transport: LarkBotTransport,
@@ -368,11 +429,10 @@ export class InboundPipeline {
     traceId: string,
   ): void {
     if (reason === 'peer_collab_hop_limit') {
+      const route = this.resolveInboundPeerCollabRoute(bot, transport, msg, groupConfig)
       this.host.store.recordPeerCollabEvent?.({
         kind: 'blocked',
-        mode: 'feishu',
-        fromBotId: bot.id,
-        ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
+        ...route,
         chatId: msg.chatId,
         threadAnchor: resolvePeerCollabThreadAnchor(msg),
         traceId,
@@ -630,11 +690,10 @@ export class InboundPipeline {
           kind: 'silent_skip',
           summary: '协作伙伴客套收尾，零 LLM 快速静默跳过',
         })
+        const route = this.resolveInboundPeerCollabRoute(bot, transport, msg, groupConfig)
         this.host.store.recordPeerCollabEvent?.({
           kind: 'handoff',
-          mode: 'feishu',
-          fromBotId: bot.id,
-          ...(msg.senderOpenId ? { fromOpenId: msg.senderOpenId } : {}),
+          ...route,
           chatId: msg.chatId,
           threadAnchor: resolvePeerCollabThreadAnchor(msg),
           traceId,

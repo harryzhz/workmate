@@ -77,6 +77,7 @@ export interface PeerCollabObservabilityTotals {
 export interface PeerCollabRouteSummary {
   fromBotId: string
   fromBotName?: string
+  fromOpenId?: string
   toBotId?: string
   toBotName?: string
   toOpenId?: string
