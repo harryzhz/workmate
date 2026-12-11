@@ -8,7 +8,7 @@ import {
   IconSettingsOutlineRegular,
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { BotRecord, GroupView, MemoryEntry } from '../types.js'
+import type { BotRecord, GroupView, MemoryEntry, MemorySemanticEdge } from '../types.js'
 import {
   buildSimNodes,
   computeGraphWarmupIterations,
@@ -19,6 +19,7 @@ import {
   readGraphThemePalette,
   renderGraphFrame,
   screenToWorld,
+  shouldKeepGraphRafRunning,
   shouldStepGraphPhysics,
   stepGraphPhysics,
   type GraphBirthRing,
@@ -251,6 +252,7 @@ function GraphSettingsPanel({
 
 export interface MemoryGraphViewProps {
   readonly entries: readonly MemoryEntry[]
+  readonly semanticEdges?: readonly MemorySemanticEdge[]
   readonly totalMemoryCount?: number
   readonly botsById: ReadonlyMap<string, BotRecord>
   readonly groups: readonly GroupView[]
@@ -264,6 +266,7 @@ export interface MemoryGraphViewProps {
 
 export function MemoryGraphView({
   entries,
+  semanticEdges,
   totalMemoryCount,
   botsById,
   groups,
@@ -321,8 +324,9 @@ export function MemoryGraphView({
         showHistory: settings.showHistory,
         showSemantic: settings.showSemantic,
         pinnedOnly: settings.pinnedOnly,
+        ...(semanticEdges ? { semanticEdges } : {}),
       }),
-    [entries, settings.showTags, settings.showHistory, settings.showSemantic, settings.pinnedOnly],
+    [entries, semanticEdges, settings.showTags, settings.showHistory, settings.showSemantic, settings.pinnedOnly],
   )
 
   const searchMatches = useMemo(
@@ -342,7 +346,10 @@ export function MemoryGraphView({
     [selectedEntry, graph.nodes, graph.edges],
   )
 
-  // Live mutable ref mirror so the 60fps RAF loop stays decoupled from React re-renders
+  // On-demand render scheduler ref so user interactions & reactive state wake the sleeping RAF loop
+  const wakeRenderRef = useRef<() => void>(() => {})
+
+  // Live mutable ref mirror so the on-demand RAF loop stays decoupled from React re-renders
   const liveRef = useRef({
     graph,
     settings,
@@ -373,22 +380,26 @@ export function MemoryGraphView({
         active: true,
       })
     })
+    if (edges.length > 0) wakeRenderRef.current()
   }, [])
 
   const handleFitCamera = useCallback((immediate = false) => {
     const drawerW = liveRef.current.drawerOpen ? DRAWER_WIDTH_PX : 0
     fitGraphCamera(simNodesRef.current, cameraRef.current, viewportRef.current, drawerW, immediate)
+    wakeRenderRef.current()
   }, [])
 
   const updateSettings = useCallback((patch: Partial<MemoryGraphSettings>, reheat = false) => {
     setSettings((prev) => ({ ...prev, ...patch }))
     if (reheat) alphaRef.current = Math.max(alphaRef.current, 0.72)
+    wakeRenderRef.current()
   }, [])
 
   const stopTimelapse = useCallback(() => {
     timelapseRef.current.active = false
     timelapseRef.current.progress = 1
     setTimelapseUi({ active: false, current: 0, total: 0 })
+    wakeRenderRef.current()
   }, [])
 
   const toggleTimelapse = useCallback(() => {
@@ -410,33 +421,66 @@ export function MemoryGraphView({
     onSelectEntryId(null)
     setFocusedTagId(null)
     setTimelapseUi({ active: true, current: 0, total: ordered.length })
+    wakeRenderRef.current()
   }, [onSelectEntryId, stopTimelapse])
 
-  // Rebuild simulation nodes smoothly when graph topology changes
+  // Rebuild simulation nodes smoothly when graph topology changes without resetting user camera
   const hadNodesRef = useRef(false)
+  const prevEdgeCountRef = useRef(0)
   useEffect(() => {
-    const nextSim = buildSimNodes(graph, simNodesRef.current)
-    simNodesRef.current = nextSim
-    alphaRef.current = 1
-    const warmupSteps = computeGraphWarmupIterations(nextSim.size)
-    for (let i = 0; i < warmupSteps; i++) {
-      stepGraphPhysics({
-        simNodes: nextSim,
-        edges: graph.edges,
-        settings: liveRef.current.settings,
-        alpha: 0.85,
-        draggingNodeId: null,
-        warmup: true,
-      })
+    const prevSim = simNodesRef.current
+    const nextSim = buildSimNodes(graph, prevSim)
+    let hasNewNode = false
+    for (const id of nextSim.keys()) {
+      if (!prevSim.has(id)) {
+        hasNewNode = true
+        break
+      }
     }
+    const topologyChanged =
+      hasNewNode || nextSim.size !== prevSim.size || graph.edges.length !== prevEdgeCountRef.current
+    simNodesRef.current = nextSim
+    prevEdgeCountRef.current = graph.edges.length
+
     const isInitial = !hadNodesRef.current && nextSim.size > 0
     hadNodesRef.current = nextSim.size > 0
+
     if (isInitial) {
+      alphaRef.current = 1
+      const warmupSteps = computeGraphWarmupIterations(nextSim.size)
+      for (let i = 0; i < warmupSteps; i++) {
+        stepGraphPhysics({
+          simNodes: nextSim,
+          edges: graph.edges,
+          settings: liveRef.current.settings,
+          alpha: 0.85,
+          draggingNodeId: null,
+          warmup: true,
+        })
+      }
       handleFitCamera(true)
-    } else if (nextSim.size > 0 && !liveRef.current.selectedId) {
-      handleFitCamera(false)
+    } else if (topologyChanged && nextSim.size > 0) {
+      alphaRef.current = Math.max(alphaRef.current, hasNewNode ? 0.55 : 0.22)
+      if (hasNewNode) {
+        for (let i = 0; i < 16; i++) {
+          stepGraphPhysics({
+            simNodes: nextSim,
+            edges: graph.edges,
+            settings: liveRef.current.settings,
+            alpha: 0.5,
+            draggingNodeId: null,
+            warmup: false,
+          })
+        }
+      }
     }
+    wakeRenderRef.current()
   }, [graph, handleFitCamera])
+
+  // Wake render when visual filter, selection, search, or display settings change
+  useEffect(() => {
+    wakeRenderRef.current()
+  }, [activeSelectedId, groupFilter, searchMatches, settings])
 
   // Smooth camera glide when selected memory changes
   useEffect(() => {
@@ -446,6 +490,7 @@ export function MemoryGraphView({
     if (!node) return
     focusGraphNode(node, cameraRef.current, DRAWER_WIDTH_PX)
     fireSparksFrom(selectedEntryId, 1.55)
+    wakeRenderRef.current()
   }, [selectedEntryId, fireSparksFrom])
 
   // Observe container resize & live theme token switches
@@ -461,14 +506,18 @@ export function MemoryGraphView({
       viewportRef.current = { width: rect.width, height: rect.height, dpr }
       canvas.width = Math.round(rect.width * dpr)
       canvas.height = Math.round(rect.height * dpr)
+      wakeRenderRef.current()
     }
     const syncPalette = () => {
       paletteRef.current = readGraphThemePalette(stage)
+      wakeRenderRef.current()
     }
 
     syncViewport()
     syncPalette()
-    handleFitCamera(true)
+    if (simNodesRef.current.size > 0) {
+      handleFitCamera(true)
+    }
 
     const ro = new ResizeObserver(syncViewport)
     ro.observe(stage)
@@ -488,25 +537,75 @@ export function MemoryGraphView({
     }
   }, [handleFitCamera])
 
-  // Main 60fps simulation & render loop
+  // On-demand RAF render loop: sleeps completely at 0fps when physics, camera, animations, and pulses settle
   useEffect(() => {
     let rafId = 0
+    let pulseTimerId = 0
+    let timelapseTimerId = 0
     let lastTs = performance.now()
+    let disposed = false
     const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
 
-    const tick = (ts: number) => {
-      const dt = Math.min(0.05, Math.max(0.004, (ts - lastTs) / 1000))
-      lastTs = ts
-      if (document.hidden) {
-        rafId = window.requestAnimationFrame(tick)
+    const clearPulseTimer = () => {
+      if (pulseTimerId) {
+        window.clearTimeout(pulseTimerId)
+        pulseTimerId = 0
+      }
+    }
+
+    const scheduleIdlePulse = () => {
+      clearPulseTimer()
+      if (disposed || document.hidden || reducedMotion) return
+      const cur = liveRef.current
+      if (!cur.settings.showPulses || timelapseRef.current.active || cur.graph.edges.length === 0) {
         return
       }
+      const delayMs = 1800 + Math.floor(Math.random() * 1200)
+      pulseTimerId = window.setTimeout(() => {
+        pulseTimerId = 0
+        if (disposed || document.hidden) return
+        const latest = liveRef.current
+        if (!latest.settings.showPulses || timelapseRef.current.active || latest.graph.edges.length === 0) {
+          return
+        }
+        if (sparksRef.current.length < 3) {
+          const edge = latest.graph.edges[Math.floor(Math.random() * latest.graph.edges.length)]!
+          sparksRef.current.push({
+            edge,
+            reverse: !edge.directed && Math.random() > 0.5,
+            t: 0,
+            speed: 0.58 + Math.random() * 0.25,
+            active: false,
+          })
+          scheduleFrame()
+        }
+      }, delayMs)
+    }
+
+    const scheduleFrame = () => {
+      if (disposed || document.hidden || rafId !== 0) return
+      clearPulseTimer()
+      lastTs = performance.now()
+      rafId = window.requestAnimationFrame(tick)
+    }
+
+    const tick = (ts: number) => {
+      rafId = 0
+      if (disposed || document.hidden) {
+        clearPulseTimer()
+        return
+      }
+      const dt = Math.min(0.05, Math.max(0.004, (ts - lastTs) / 1000))
+      lastTs = ts
       timeRef.current += dt
 
       const canvas = canvasRef.current
       const ctx = canvas?.getContext('2d')
       const palette = paletteRef.current
       const cur = liveRef.current
+
+      let cameraMoving = false
+      let hasActiveNodeAnimations = false
 
       if (ctx && palette && cur.graph.nodes.length > 0) {
         const isDraggingNode = dragRef.current.active && dragRef.current.mode === 'node'
@@ -545,28 +644,12 @@ export function MemoryGraphView({
           }
           if (tl.progress >= 1) {
             tl.active = false
-            window.setTimeout(() => {
+            if (timelapseTimerId) window.clearTimeout(timelapseTimerId)
+            timelapseTimerId = window.setTimeout(() => {
+              timelapseTimerId = 0
               if (!timelapseRef.current.active) setTimelapseUi({ active: false, current: 0, total: 0 })
             }, 900)
           }
-        }
-
-        if (
-          cur.settings.showPulses &&
-          !reducedMotion &&
-          !tl.active &&
-          cur.graph.edges.length > 0 &&
-          sparksRef.current.length < 7 &&
-          Math.random() < dt * 2.1
-        ) {
-          const edge = cur.graph.edges[Math.floor(Math.random() * cur.graph.edges.length)]!
-          sparksRef.current.push({
-            edge,
-            reverse: !edge.directed && Math.random() > 0.5,
-            t: 0,
-            speed: 0.55 + Math.random() * 0.3,
-            active: false,
-          })
         }
 
         for (let i = sparksRef.current.length - 1; i >= 0; i--) {
@@ -585,7 +668,7 @@ export function MemoryGraphView({
           if (br.age >= br.duration) birthRingsRef.current.splice(i, 1)
         }
 
-        renderGraphFrame({
+        const frameState = renderGraphFrame({
           ctx,
           viewport: viewportRef.current,
           palette,
@@ -605,13 +688,60 @@ export function MemoryGraphView({
           dt,
           reducedMotion,
         })
+        cameraMoving = frameState.cameraMoving
+        hasActiveNodeAnimations = frameState.hasActiveNodeAnimations
+      } else if (ctx) {
+        const vp = viewportRef.current
+        ctx.save()
+        ctx.setTransform(vp.dpr, 0, 0, vp.dpr, 0, 0)
+        ctx.clearRect(0, 0, vp.width, vp.height)
+        ctx.restore()
       }
 
-      rafId = window.requestAnimationFrame(tick)
+      const keepRunning = shouldKeepGraphRafRunning({
+        hidden: document.hidden,
+        hasNodes: cur.graph.nodes.length > 0,
+        alpha: alphaRef.current,
+        isDraggingNode: dragRef.current.active && dragRef.current.mode === 'node',
+        isPanning: dragRef.current.active && dragRef.current.mode === 'pan',
+        cameraMoving,
+        hasActiveNodeAnimations,
+        timelapseActive: timelapseRef.current.active,
+        sparkCount: sparksRef.current.length,
+        birthRingCount: birthRingsRef.current.length,
+      })
+
+      if (keepRunning) {
+        rafId = window.requestAnimationFrame(tick)
+      } else {
+        scheduleIdlePulse()
+      }
     }
 
-    rafId = window.requestAnimationFrame(tick)
-    return () => window.cancelAnimationFrame(rafId)
+    wakeRenderRef.current = scheduleFrame
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId)
+          rafId = 0
+        }
+        clearPulseTimer()
+      } else {
+        scheduleFrame()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    scheduleFrame()
+
+    return () => {
+      disposed = true
+      wakeRenderRef.current = () => {}
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      if (rafId) window.cancelAnimationFrame(rafId)
+      clearPulseTimer()
+      if (timelapseTimerId) window.clearTimeout(timelapseTimerId)
+    }
   }, [fireSparksFrom])
 
   // Wheel zoom (non-passive listener on canvas) + keyboard Esc/F shortcuts
@@ -631,6 +761,7 @@ export function MemoryGraphView({
       cam.tScale = nextScale
       cam.tx = before.x - (sx - vp.width * 0.5) / nextScale
       cam.ty = before.y - (sy - vp.height * 0.5) / nextScale
+      wakeRenderRef.current()
     }
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null
@@ -675,6 +806,7 @@ export function MemoryGraphView({
     }
     setCursorMode('drag')
     canvas.setPointerCapture(ev.pointerId)
+    wakeRenderRef.current()
   }
 
   const handlePointerMove = (ev: React.PointerEvent<HTMLCanvasElement>) => {
@@ -701,6 +833,7 @@ export function MemoryGraphView({
         cameraRef.current.tx = drag.camStartX - dx / cameraRef.current.scale
         cameraRef.current.ty = drag.camStartY - dy / cameraRef.current.scale
       }
+      wakeRenderRef.current()
       return
     }
 
@@ -709,6 +842,7 @@ export function MemoryGraphView({
     if (nextHover !== hoveredIdRef.current) {
       hoveredIdRef.current = nextHover
       if (nextHover) fireSparksFrom(nextHover, 1.35)
+      wakeRenderRef.current()
     }
     setCursorMode(nextHover ? 'hover' : 'idle')
   }
@@ -717,6 +851,7 @@ export function MemoryGraphView({
     const { moved, nodeId } = dragRef.current
     dragRef.current = { active: false, mode: null, nodeId: null, startX: 0, startY: 0, camStartX: 0, camStartY: 0, moved: false }
     setCursorMode(hoveredIdRef.current ? 'hover' : 'idle')
+    wakeRenderRef.current()
     if (moved) return
     if (nodeId) {
       const sim = simNodesRef.current.get(nodeId)
@@ -736,7 +871,10 @@ export function MemoryGraphView({
   }
 
   const handlePointerLeave = () => {
-    hoveredIdRef.current = null
+    if (hoveredIdRef.current !== null) {
+      hoveredIdRef.current = null
+      wakeRenderRef.current()
+    }
     if (!dragRef.current.active) setCursorMode('idle')
   }
 

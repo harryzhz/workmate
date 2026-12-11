@@ -280,6 +280,10 @@ export class LarkBridgeStore {
     this.botOpenIdProvider = provider
   }
 
+  getBotOpenId(botId: string): string | undefined {
+    return this.botOpenIdProvider?.(botId)?.trim() || undefined
+  }
+
   getGroup(botId: string, chatId: string): LarkGroupConfig | undefined {
     return this.configRepo.getGroup(botId, chatId)
   }
@@ -683,12 +687,20 @@ export class LarkBridgeStore {
     return this.memoryRepo.listActiveForContext(context, maxRows)
   }
 
-  listAllActiveMemoryForBot(botId: string, maxRows?: number): LarkMemoryEntry[] {
-    return this.memoryRepo.listAllActiveForBot(botId, maxRows)
+  listAllActiveMemoryForBot(
+    botId: string,
+    maxRows?: number,
+    trustedPeerScopes?: Parameters<MemoryRepo['listAllActiveForBot']>[2],
+  ): LarkMemoryEntry[] {
+    return this.memoryRepo.listAllActiveForBot(botId, maxRows, trustedPeerScopes)
   }
 
-  getMemoryFacets(botId?: string, topTagLimit?: number): MemoryFacets {
-    return this.memoryRepo.getFacets(botId, topTagLimit)
+  getMemoryFacets(
+    botId?: string,
+    topTagLimit?: number,
+    trustedPeerScopes?: Parameters<MemoryRepo['getFacets']>[2],
+  ): MemoryFacets {
+    return this.memoryRepo.getFacets(botId, topTagLimit, trustedPeerScopes)
   }
 
   countActiveMemoryByBot(): Map<string, number> {
@@ -713,10 +725,7 @@ export class LarkBridgeStore {
 
   supersedeMemoryEntry(
     oldId: string,
-    input: {
-      readonly reason: string
-      readonly replacement?: Omit<MemoryUpsertInput, 'botId' | 'supersedesId' | 'supersedeReason'>
-    },
+    input: Parameters<MemoryRepo['supersede']>[1],
     nowMs = Date.now(),
   ): MemorySupersedeOutcome | undefined {
     return this.memoryRepo.supersede(oldId, input, nowMs)
@@ -736,7 +745,7 @@ export class LarkBridgeStore {
 
   verifyMemoryEntries(
     ids: readonly string[],
-    options: { readonly botId?: string } = {},
+    options: Parameters<MemoryRepo['verifyEntries']>[1] = {},
     nowMs = Date.now(),
   ): {
     readonly verifiedIds: readonly string[]

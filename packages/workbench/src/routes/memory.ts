@@ -3,6 +3,7 @@ import {
   LarkMemoryScopeSchema,
   LarkMemoryStatusSchema,
   LarkMemoryTypeSchema,
+  normalizeMemoryScopeId,
   type LarkMemoryConfidence,
   type LarkMemoryEntry,
   type LarkMemoryScope,
@@ -15,6 +16,7 @@ import {
   type ResolvedCliSessionIdentity,
 } from '../bridge-manager.js'
 import type { LarkApiResponse } from '../http-api.js'
+import { canAccessPeerMemoryEntry } from '../memory-trust.js'
 import { MemoryStateError } from '../storage/memory-repo.js'
 import type { MemorySortBy } from '../storage/memory-search.js'
 import {
@@ -23,6 +25,30 @@ import {
   type LarkRouteDefinition,
   type ResolvedCallerAuth,
 } from './router.js'
+
+interface MemoryWireEntry extends LarkMemoryEntry {
+  readonly ownerBotId: string
+  readonly ownerBotName: string
+  readonly isSharedFromPeer: boolean
+}
+
+function buildBotNameMap(manager: LarkBridgeManager): Map<string, string> {
+  return new Map(manager.store.listBots().map((b) => [b.id, b.name]))
+}
+
+function toMemoryWireDto(
+  entry: LarkMemoryEntry,
+  botNamesById: ReadonlyMap<string, string>,
+  viewerBotId?: string,
+): MemoryWireEntry {
+  const cleanViewer = viewerBotId?.trim() || undefined
+  return {
+    ...entry,
+    ownerBotId: entry.botId,
+    ownerBotName: botNamesById.get(entry.botId)?.trim() || entry.botId,
+    isSharedFromPeer: Boolean(cleanViewer && entry.botId !== cleanViewer),
+  }
+}
 
 function parseOptionalBooleanParam(raw: string | null): boolean | undefined {
   if (!raw) return undefined
@@ -243,6 +269,26 @@ function assertMemoryEntryOwnership(
   return undefined
 }
 
+function assertMemoryEntryTrustedAccess(
+  manager: LarkBridgeManager,
+  entry: Pick<LarkMemoryEntry, 'id' | 'botId' | 'scope' | 'scopeId'>,
+  enforcedBotId: string | undefined,
+  actionLabel: string,
+): LarkApiResponse | undefined {
+  if (!enforcedBotId) return undefined
+  if (canAccessPeerMemoryEntry(manager.store, enforcedBotId, entry)) {
+    return undefined
+  }
+  return ok(
+    {
+      ok: false,
+      code: 'memory_cross_bot_forbidden',
+      error: `记忆条目 "${entry.id}" 属于其他智能体，禁止跨智能体${actionLabel}`,
+    },
+    403,
+  )
+}
+
 function memoryErrorResponse(err: unknown): LarkApiResponse {
   if (err instanceof MemoryStateError) {
     return ok({ ok: false, code: err.code, error: err.message }, err.status)
@@ -361,10 +407,17 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         },
         { recordRecall },
       )
+      const botNamesById = buildBotNameMap(manager)
+      const wireEntries = page.entries.map((entry) => toMemoryWireDto(entry, botNamesById, botId))
+      const includeSemanticEdges = url.searchParams.get('includeSemanticEdges') === '1'
+      const semanticEdges = includeSemanticEdges
+        ? memory.computeSemanticEdges(page.entries)
+        : undefined
       return ok({
         ok: true,
         ...(botId ? { botId, markdownPath: memory.memoryMarkdownPath(botId) } : {}),
-        entries: page.entries,
+        entries: wireEntries,
+        ...(semanticEdges !== undefined ? { semanticEdges } : {}),
         total: page.total,
         offset: page.offset,
         limit: page.limit,
@@ -434,7 +487,10 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       }
 
       try {
-        const result = memory.verify(ids, ...(botId ? [{ botId }] : []))
+        const result = memory.verify(ids, {
+          ...(botId ? { botId } : {}),
+          ...(caller.scope.enforcedBotId ? { callerBotId: caller.scope.enforcedBotId } : {}),
+        })
         return ok({
           ok: true,
           ...result,
@@ -461,13 +517,13 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       if (!caller.ok) return caller.response
       const { identity, hints, enforcedBotId } = caller.scope
 
-      // Inspect entry ownership before recording recall so unauthorized cross-bot lookups
+      // Inspect entry authorization before recording recall so unauthorized cross-bot lookups
       // can neither read content nor mutate target recall telemetry.
       const peek = manager.memory.get(params.id!, { recordRecall: false })
       if (!peek) {
         return ok({ ok: false, error: 'memory_not_found' }, 404)
       }
-      const denied = assertMemoryEntryOwnership(peek, enforcedBotId, '读取记忆')
+      const denied = assertMemoryEntryTrustedAccess(manager, peek, enforcedBotId, '读取记忆')
       if (denied) return denied
 
       const recordRecall = shouldRecordMemoryRecall({
@@ -480,17 +536,28 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const entry = recordRecall
         ? (manager.memory.get(params.id!, { recordRecall: true }) ?? peek)
         : peek
+      const viewerBotId = caller.scope.effectiveBotId
+      const botNamesById = buildBotNameMap(manager)
+      const wireEntry = toMemoryWireDto(entry, botNamesById, viewerBotId)
       const includeLineage = url.searchParams.get('includeLineage') === '1'
       if (!includeLineage) {
-        return ok({ ok: true, entry })
+        return ok({ ok: true, entry: wireEntry })
       }
-      const predecessors = manager.memory.listPredecessors(entry.id)
-      const replacementEntry = entry.supersededBy
+      const predecessors = manager.memory
+        .listPredecessors(entry.id)
+        .filter((pred) => !enforcedBotId || canAccessPeerMemoryEntry(manager.store, enforcedBotId, pred))
+        .map((pred) => toMemoryWireDto(pred, botNamesById, viewerBotId))
+      const rawReplacement = entry.supersededBy
         ? manager.memory.get(entry.supersededBy, { recordRecall: false })
         : undefined
+      const replacementEntry =
+        rawReplacement &&
+        (!enforcedBotId || canAccessPeerMemoryEntry(manager.store, enforcedBotId, rawReplacement))
+          ? toMemoryWireDto(rawReplacement, botNamesById, viewerBotId)
+          : undefined
       return ok({
         ok: true,
-        entry,
+        entry: wireEntry,
         predecessors,
         ...(replacementEntry ? { replacementEntry } : {}),
       })
@@ -550,6 +617,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         const outcome = memory.upsert({
           ...(typeof body.id === 'string' && body.id.trim() ? { id: body.id.trim() } : {}),
           botId,
+          ...(caller.scope.enforcedBotId ? { callerBotId: caller.scope.enforcedBotId } : {}),
           scope,
           ...(scopeId !== undefined ? { scopeId } : {}),
           type,
@@ -562,12 +630,15 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
           ...(supersedesId ? { supersedesId } : {}),
           ...(supersedeReason ? { supersedeReason } : {}),
         })
+        const botNamesById = buildBotNameMap(manager)
         return ok(
           {
             ok: true,
             action: outcome.action,
-            entry: outcome.entry,
-            ...(outcome.supersededEntry ? { supersededEntry: outcome.supersededEntry } : {}),
+            entry: toMemoryWireDto(outcome.entry, botNamesById, botId),
+            ...(outcome.supersededEntry
+              ? { supersededEntry: toMemoryWireDto(outcome.supersededEntry, botNamesById, botId) }
+              : {}),
             markdownPath: memory.memoryMarkdownPath(botId),
           },
           outcome.action === 'created' ? 201 : 200,
@@ -597,7 +668,8 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       if (!existing) {
         return ok({ ok: false, error: 'memory_not_found' }, 404)
       }
-      const denied = assertMemoryEntryOwnership(existing, caller.scope.enforcedBotId, '修改记忆')
+      const enforcedBotId = caller.scope.enforcedBotId
+      const denied = assertMemoryEntryTrustedAccess(manager, existing, enforcedBotId, '修改记忆')
       if (denied) return denied
 
       const scope = parseOptionalEnum(body.scope, (v) => LarkMemoryScopeSchema.parse(v))
@@ -608,23 +680,69 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const status = parseOptionalEnum(body.status, (v) => LarkMemoryStatusSchema.parse(v))
       const tags = parseTagsInput(body.tags)
 
+      if (enforcedBotId && existing.botId !== enforcedBotId) {
+        if (status === 'archived') {
+          return ok(
+            {
+              ok: false,
+              code: 'memory_cross_bot_forbidden',
+              error: `记忆条目 "${existing.id}" 属于其他智能体，非归属方禁止归档`,
+            },
+            403,
+          )
+        }
+        if (scope !== undefined || typeof body.scopeId === 'string') {
+          const targetScope = scope ?? existing.scope
+          const targetScopeId = normalizeMemoryScopeId(
+            targetScope,
+            typeof body.scopeId === 'string' ? body.scopeId : existing.scopeId,
+          )
+          if (
+            targetScope === 'bot' ||
+            !canAccessPeerMemoryEntry(manager.store, enforcedBotId, {
+              botId: existing.botId,
+              scope: targetScope,
+              scopeId: targetScopeId,
+            })
+          ) {
+            return ok(
+              {
+                ok: false,
+                code: 'memory_cross_bot_forbidden',
+                error: `禁止将其他智能体的共享记忆变更至非互信作用域（${targetScope}:${targetScopeId}）`,
+              },
+              403,
+            )
+          }
+        }
+      }
+
       try {
-        const updated = manager.memory.update(params.id!, {
-          ...(scope ? { scope } : {}),
-          ...(typeof body.scopeId === 'string' ? { scopeId: body.scopeId } : {}),
-          ...(type ? { type } : {}),
-          ...(typeof body.title === 'string' ? { title: body.title } : {}),
-          ...(typeof body.content === 'string' ? { content: body.content } : {}),
-          ...(tags !== undefined ? { tags } : {}),
-          ...(confidence ? { confidence } : {}),
-          ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
-          ...(status ? { status } : {}),
-          ...(typeof body.verified === 'boolean' ? { verified: body.verified } : {}),
-        })
+        const updated = manager.memory.update(
+          params.id!,
+          {
+            ...(scope ? { scope } : {}),
+            ...(typeof body.scopeId === 'string' ? { scopeId: body.scopeId } : {}),
+            ...(type ? { type } : {}),
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(typeof body.content === 'string' ? { content: body.content } : {}),
+            ...(tags !== undefined ? { tags } : {}),
+            ...(confidence ? { confidence } : {}),
+            ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+            ...(status ? { status } : {}),
+            ...(typeof body.verified === 'boolean' ? { verified: body.verified } : {}),
+          },
+          undefined,
+          { ...(enforcedBotId ? { callerBotId: enforcedBotId } : {}) },
+        )
         if (!updated) {
           return ok({ ok: false, error: 'memory_not_found' }, 404)
         }
-        return ok({ ok: true, entry: updated })
+        const botNamesById = buildBotNameMap(manager)
+        return ok({
+          ok: true,
+          entry: toMemoryWireDto(updated, botNamesById, caller.scope.effectiveBotId),
+        })
       } catch (err) {
         return memoryErrorResponse(err)
       }
@@ -656,7 +774,8 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       if (!existing) {
         return ok({ ok: false, error: 'memory_not_found' }, 404)
       }
-      const denied = assertMemoryEntryOwnership(existing, caller.scope.enforcedBotId, '纠偏记忆')
+      const enforcedBotId = caller.scope.enforcedBotId
+      const denied = assertMemoryEntryTrustedAccess(manager, existing, enforcedBotId, '纠偏记忆')
       if (denied) return denied
 
       const titleProvided = typeof body.title === 'string' && body.title.trim().length > 0
@@ -685,9 +804,35 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         LarkMemoryConfidenceSchema.parse(v),
       )
 
+      if (hasReplacement && enforcedBotId && existing.botId !== enforcedBotId) {
+        const targetScope = scope ?? existing.scope
+        const targetScopeId = normalizeMemoryScopeId(
+          targetScope,
+          typeof body.scopeId === 'string' ? body.scopeId : existing.scopeId,
+        )
+        if (
+          targetScope === 'bot' ||
+          !canAccessPeerMemoryEntry(manager.store, enforcedBotId, {
+            botId: existing.botId,
+            scope: targetScope,
+            scopeId: targetScopeId,
+          })
+        ) {
+          return ok(
+            {
+              ok: false,
+              code: 'memory_cross_bot_forbidden',
+              error: `禁止将其他智能体的共享记忆纠偏至非互信作用域（${targetScope}:${targetScopeId}）`,
+            },
+            403,
+          )
+        }
+      }
+
       try {
         const outcome = memory.supersede(memoryId, {
           reason,
+          ...(enforcedBotId ? { callerBotId: enforcedBotId } : {}),
           ...(hasReplacement
             ? {
                 replacement: {
@@ -709,10 +854,14 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         if (!outcome) {
           return ok({ ok: false, error: 'memory_not_found' }, 404)
         }
+        const botNamesById = buildBotNameMap(manager)
+        const viewerBotId = caller.scope.effectiveBotId
         return ok({
           ok: true,
-          oldEntry: outcome.oldEntry,
-          ...(outcome.replacementEntry ? { replacementEntry: outcome.replacementEntry } : {}),
+          oldEntry: toMemoryWireDto(outcome.oldEntry, botNamesById, viewerBotId),
+          ...(outcome.replacementEntry
+            ? { replacementEntry: toMemoryWireDto(outcome.replacementEntry, botNamesById, viewerBotId) }
+            : {}),
         })
       } catch (err) {
         return memoryErrorResponse(err)

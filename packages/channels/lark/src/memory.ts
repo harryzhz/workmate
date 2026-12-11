@@ -289,18 +289,62 @@ export function formatMemoryDateIso(timestampMs: number): string {
   return `${y}-${m}-${day}`
 }
 
+export interface TrustedMemoryPeerScope {
+  readonly botId: string
+  readonly chatIds: readonly string[]
+  readonly workspaceDirs: readonly string[]
+}
+
 export interface MemoryRecallContext {
   readonly botId: string
   readonly chatId?: string
   readonly workingDir?: string
+  readonly trustedPeerScopes?: readonly TrustedMemoryPeerScope[]
+}
+
+/**
+ * Checks whether a non-owner memory entry falls strictly within a mutually trusted peer
+ * `(botId, scope, scopeId)` 3-tuple. `scope === 'bot'` is NEVER shared across bots.
+ */
+export function matchesTrustedPeerMemoryEntry(
+  entry: Pick<LarkMemoryEntry, 'botId' | 'scope' | 'scopeId'>,
+  trustedPeerScopes?: readonly TrustedMemoryPeerScope[],
+): boolean {
+  if (!trustedPeerScopes || trustedPeerScopes.length === 0) return false
+  if (entry.scope === 'bot') return false
+  const peer = trustedPeerScopes.find((item) => item.botId === entry.botId)
+  if (!peer) return false
+  if (entry.scope === 'chat') {
+    const cleanScopeId = entry.scopeId.trim()
+    return Boolean(cleanScopeId && peer.chatIds.includes(cleanScopeId))
+  }
+  if (entry.scope === 'workspace') {
+    const cleanScopeId = entry.scopeId.trim()
+    if (!cleanScopeId || peer.workspaceDirs.length === 0) return false
+    return peer.workspaceDirs.some((dir) => matchWorkspaceScope(cleanScopeId, dir) !== 'none')
+  }
+  return false
 }
 
 export function matchesMemoryContext(
   entry: Pick<LarkMemoryEntry, 'botId' | 'scope' | 'scopeId' | 'status'>,
   context: MemoryRecallContext,
 ): boolean {
-  if (entry.botId !== context.botId || entry.status !== 'active') return false
-  if (entry.scope === 'bot') return true
+  if (entry.status !== 'active') return false
+  if (entry.botId === context.botId) {
+    if (entry.scope === 'bot') return true
+    if (entry.scope === 'chat') {
+      return Boolean(context.chatId && entry.scopeId === context.chatId.trim())
+    }
+    if (entry.scope === 'workspace') {
+      if (!context.workingDir) return false
+      return matchWorkspaceScope(entry.scopeId, context.workingDir) !== 'none'
+    }
+    return false
+  }
+  if (!matchesTrustedPeerMemoryEntry(entry, context.trustedPeerScopes)) {
+    return false
+  }
   if (entry.scope === 'chat') {
     return Boolean(context.chatId && entry.scopeId === context.chatId.trim())
   }
@@ -311,14 +355,48 @@ export function matchesMemoryContext(
   return false
 }
 
+function compareSharedDuplicateCandidates(
+  a: LarkMemoryEntry,
+  b: LarkMemoryEntry,
+  viewerBotId: string,
+): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  const aOwn = a.botId === viewerBotId
+  const bOwn = b.botId === viewerBotId
+  if (aOwn !== bOwn) return aOwn ? -1 : 1
+  if (b.lastVerifiedAtMs !== a.lastVerifiedAtMs) return b.lastVerifiedAtMs - a.lastVerifiedAtMs
+  if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs
+  return a.id.localeCompare(b.id)
+}
+
+/**
+ * Folds duplicate active memories sharing the exact `(scope, scopeId, titleKey)` across
+ * own + mutually trusted peer entries, keeping the winner by
+ * `pinned DESC > own bot > lastVerifiedAtMs DESC`.
+ */
+export function foldDuplicateSharedMemories(
+  entries: readonly LarkMemoryEntry[],
+  viewerBotId: string,
+): LarkMemoryEntry[] {
+  const winners = new Map<string, LarkMemoryEntry>()
+  for (const entry of entries) {
+    const key = `${entry.scope}\0${entry.scopeId}\0${normalizeMemoryTitleKey(entry.title)}`
+    const existing = winners.get(key)
+    if (!existing || compareSharedDuplicateCandidates(entry, existing, viewerBotId) < 0) {
+      winners.set(key, entry)
+    }
+  }
+  return Array.from(winners.values())
+}
+
 export function rankMemoryEntriesForContext(
   entries: readonly LarkMemoryEntry[],
   context: MemoryRecallContext,
   nowMs = Date.now(),
 ): LarkMemoryEntry[] {
-  return entries
-    .filter((entry) => matchesMemoryContext(entry, context))
-    .sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs, context))
+  const matched = entries.filter((entry) => matchesMemoryContext(entry, context))
+  const deduplicated = foldDuplicateSharedMemories(matched, context.botId)
+  return deduplicated.sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs, context))
 }
 
 function singleLineExcerpt(raw: string, maxChars: number): string {
@@ -772,13 +850,18 @@ export function renderMemoryMarkdownProjection(input: {
   readonly botId: string
   readonly botName?: string
   readonly entries: readonly LarkMemoryEntry[]
+  readonly botNamesById?: ReadonlyMap<string, string>
   readonly totalActiveCount?: number
   readonly generatedAtMs?: number
 }): string {
   const nowMs = input.generatedAtMs ?? Date.now()
-  const active = input.entries
-    .filter((e) => e.status === 'active')
-    .sort((a, b) => compareMemoryEntriesByPriority(a, b, nowMs))
+  // Never project another bot's private `scope='bot'` entries into this bot's MEMORY.md mirror.
+  const eligible = input.entries.filter(
+    (e) => e.status === 'active' && (e.botId === input.botId || e.scope !== 'bot'),
+  )
+  const active = foldDuplicateSharedMemories(eligible, input.botId).sort((a, b) =>
+    compareMemoryEntriesByPriority(a, b, nowMs),
+  )
   const totalActive = Math.max(active.length, input.totalActiveCount ?? active.length)
 
   const updatedIso = formatMemoryDateIso(nowMs)
@@ -801,6 +884,10 @@ export function renderMemoryMarkdownProjection(input: {
 
   const formatProjectionRow = (entry: LarkMemoryEntry, includeTypeLabel: boolean): string => {
     const pinMark = entry.pinned ? ' [置顶]' : ''
+    const sharedMark =
+      entry.botId !== input.botId
+        ? ` [共享 · 来自${input.botNamesById?.get(entry.botId)?.trim() || entry.botId}]`
+        : ''
     const typePart = includeTypeLabel ? ` · ${MEMORY_TYPE_LABELS[entry.type]}` : ''
     const scopeDesc =
       entry.scope === 'bot'
@@ -810,7 +897,7 @@ export function renderMemoryMarkdownProjection(input: {
     const recallPart = entry.recallCount > 0 ? ` · 召回 ${entry.recallCount}` : ''
     const tagsSuffix = entry.tags.length > 0 ? ` · #${entry.tags.slice(0, 4).join(' #')}` : ''
     const hook = singleLineExcerpt(entry.content, MEMORY_MARKDOWN_HOOK_CHARS)
-    return `- **${entry.title}** (\`${entry.id}\`${pinMark}${typePart} · ${scopeDesc} · ${dateStr}${recallPart}${tagsSuffix}) — ${hook}`
+    return `- **${entry.title}** (\`${entry.id}\`${pinMark}${sharedMark}${typePart} · ${scopeDesc} · ${dateStr}${recallPart}${tagsSuffix}) — ${hook}`
   }
 
   const appendSection = (heading: string, group: readonly LarkMemoryEntry[], includeTypeLabel: boolean): void => {

@@ -374,11 +374,13 @@ export {
   computeMemoryUtilityScore,
   detectDreamingMemoryWriteFailure,
   extractMemoryQueryTerms,
+  foldDuplicateSharedMemories,
   formatMemoryDateIso,
   isFilesystemRootPath,
   listWorkspaceAncestorPaths,
   matchWorkspaceScope,
   matchesMemoryContext,
+  matchesTrustedPeerMemoryEntry,
   normalizeMemoryScopeId,
   normalizeMemoryTags,
   normalizeMemoryTitleKey,
@@ -395,6 +397,7 @@ export {
   type MemoryQueryTerms,
   type MemoryRecallContext,
   type MemoryReminderResult,
+  type TrustedMemoryPeerScope,
   type WorkspaceScopeMatch,
 } from './memory.js'
 export {

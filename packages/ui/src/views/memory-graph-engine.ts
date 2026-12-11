@@ -195,6 +195,24 @@ export function buildSimNodes(
 
 export const GRAPH_PHYSICS_SLEEP_ALPHA = 0.004
 
+export interface GraphRafActivityState {
+  readonly hidden: boolean
+  readonly hasNodes: boolean
+  readonly alpha: number
+  readonly isDraggingNode: boolean
+  readonly isPanning: boolean
+  readonly cameraMoving: boolean
+  readonly hasActiveNodeAnimations: boolean
+  readonly timelapseActive: boolean
+  readonly sparkCount: number
+  readonly birthRingCount: number
+}
+
+export interface GraphRenderFrameResult {
+  readonly cameraMoving: boolean
+  readonly hasActiveNodeAnimations: boolean
+}
+
 export function computeGraphWarmupIterations(nodeCount: number): number {
   if (nodeCount <= 80) return 150
   if (nodeCount <= 200) return 90
@@ -203,6 +221,24 @@ export function computeGraphWarmupIterations(nodeCount: number): number {
 
 export function shouldStepGraphPhysics(alpha: number, isDraggingNode: boolean): boolean {
   return isDraggingNode || alpha >= GRAPH_PHYSICS_SLEEP_ALPHA
+}
+
+/**
+ * Determines whether the graph canvas must schedule another animation frame.
+ * Returns `false` once physics, camera glide, node opacity/scale/glow transitions,
+ * timelapse, sparks, and birth rings have all settled (0fps idle sleep), or while hidden.
+ */
+export function shouldKeepGraphRafRunning(state: GraphRafActivityState): boolean {
+  if (state.hidden || !state.hasNodes) return false
+  return (
+    shouldStepGraphPhysics(state.alpha, state.isDraggingNode) ||
+    state.isPanning ||
+    state.cameraMoving ||
+    state.hasActiveNodeAnimations ||
+    state.timelapseActive ||
+    state.sparkCount > 0 ||
+    state.birthRingCount > 0
+  )
 }
 
 export function stepGraphPhysics(input: {
@@ -390,13 +426,16 @@ function truncateNodeLabel(text: string, maxLen: number): string {
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean
 }
 
+const NODE_ANIM_SETTLE_EPSILON = 0.004
+
 function updateNodeAnimations(
   rc: GraphRenderContext,
   focusId: string | null,
   focusNb: ReturnType<typeof computeGraphNeighborhood> | null,
-): Map<string, { x: number; y: number }> {
+): { readonly coords: Map<string, { x: number; y: number }>; readonly hasActiveAnimations: boolean } {
   const coords = new Map<string, { x: number; y: number }>()
   const lerpRate = rc.reducedMotion ? 1 : Math.min(1, rc.dt * 11)
+  let hasActiveAnimations = false
 
   for (const n of rc.simNodes.values()) {
     const hiddenByTimelapse = rc.revealedIds !== null && !rc.revealedIds.has(n.id)
@@ -437,18 +476,30 @@ function updateNodeAnimations(
     n.scaleAnim += (targetScale - n.scaleAnim) * lerpRate
     n.glowAnim = Math.max(0, n.glowAnim - rc.dt * 1.2)
 
-    const drift = rc.reducedMotion || rc.draggingNodeId === n.id ? 0 : 0.42
-    coords.set(
-      n.id,
-      worldToScreen(
-        n.x + Math.cos(rc.time * 0.45 + n.phase) * drift,
-        n.y + Math.sin(rc.time * 0.38 + n.phase) * drift,
-        rc.camera,
-        rc.viewport,
-      ),
-    )
+    if (Math.abs(targetVis - n.visAlpha) <= NODE_ANIM_SETTLE_EPSILON) {
+      n.visAlpha = targetVis
+    } else {
+      hasActiveAnimations = true
+    }
+    if (Math.abs(targetLabel - n.labelAlpha) <= NODE_ANIM_SETTLE_EPSILON) {
+      n.labelAlpha = targetLabel
+    } else {
+      hasActiveAnimations = true
+    }
+    if (Math.abs(targetScale - n.scaleAnim) <= NODE_ANIM_SETTLE_EPSILON) {
+      n.scaleAnim = targetScale
+    } else {
+      hasActiveAnimations = true
+    }
+    if (n.glowAnim <= NODE_ANIM_SETTLE_EPSILON) {
+      n.glowAnim = 0
+    } else {
+      hasActiveAnimations = true
+    }
+
+    coords.set(n.id, worldToScreen(n.x, n.y, rc.camera, rc.viewport))
   }
-  return coords
+  return { coords, hasActiveAnimations }
 }
 
 function drawEdgesAndSparks(
@@ -723,16 +774,25 @@ function drawGraphLabels(
   }
 }
 
-export function renderGraphFrame(rc: GraphRenderContext): void {
+export function renderGraphFrame(rc: GraphRenderContext): GraphRenderFrameResult {
   const { ctx, viewport, camera, dt, reducedMotion } = rc
   const camLerp = reducedMotion ? 1 : Math.min(1, dt * 8.5)
   camera.x += (camera.tx - camera.x) * camLerp
   camera.y += (camera.ty - camera.y) * camLerp
   camera.scale += (camera.tScale - camera.scale) * camLerp
+  const cameraMoving =
+    Math.abs(camera.tx - camera.x) > 0.2 ||
+    Math.abs(camera.ty - camera.y) > 0.2 ||
+    Math.abs(camera.tScale - camera.scale) > 0.0015
+  if (!cameraMoving) {
+    camera.x = camera.tx
+    camera.y = camera.ty
+    camera.scale = camera.tScale
+  }
 
   const focusId = rc.hoveredId ?? rc.selectedId
   const focusNb = focusId ? computeGraphNeighborhood(focusId, rc.graph.nodes, rc.graph.edges) : null
-  const coords = updateNodeAnimations(rc, focusId, focusNb)
+  const { coords, hasActiveAnimations } = updateNodeAnimations(rc, focusId, focusNb)
 
   ctx.save()
   ctx.setTransform(viewport.dpr, 0, 0, viewport.dpr, 0, 0)
@@ -741,4 +801,9 @@ export function renderGraphFrame(rc: GraphRenderContext): void {
   drawGraphNodes(rc, coords)
   drawGraphLabels(rc, coords)
   ctx.restore()
+
+  return {
+    cameraMoving,
+    hasActiveNodeAnimations: hasActiveAnimations,
+  }
 }
