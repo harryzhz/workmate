@@ -5,6 +5,9 @@ const SESSION_HELP = `用法：workmate session <子命令> [选项]
 子命令：
   list [--bot <botId>]                      列出活跃会话绑定、Dreaming 会话与分流会话
   preview <sessionId> [--max-events <n>]    预览会话消息与执行轨迹
+  collab list [--team <id>] [--chat <id>] [--bot <id>] [--status active|all] [--window 24h|7d|30d|90d] [--q <关键词>] [--limit <n>]
+                                            列出多智能体协作任务聚合列表
+  collab show <taskKey>                     查看单个协作任务的参与成员、实时态与交棒/问询事件链
   unbind <routeKey>                         结束并归档指定活跃会话路由
   sweep                                     立即执行一次空闲会话自动归档扫描
   dream list [--bot <botId>]                列出 Dreaming 整理会话
@@ -60,6 +63,61 @@ export async function handleSessionCommand({
       ),
     )
     return
+  }
+
+  if (sub === 'collab') {
+    const action = positionals[2] || 'list'
+    if (action === 'list') {
+      const params = new URLSearchParams()
+      if (flags.team) params.set('teamId', String(flags.team).trim())
+      if (flags.chat) params.set('chatId', String(flags.chat).trim())
+      if (flags.bot) params.set('botId', String(flags.bot).trim())
+      if (flags.status) {
+        const status = String(flags.status).trim()
+        if (status !== 'active' && status !== 'all') {
+          throw new Error('--status 仅支持 active | all')
+        }
+        params.set('status', status)
+      }
+      if (flags.window) {
+        const win = String(flags.window).trim()
+        if (win !== '24h' && win !== '7d' && win !== '30d' && win !== '90d') {
+          throw new Error('--window 仅支持 24h | 7d | 30d | 90d')
+        }
+        params.set('window', win)
+      }
+      if (flags.q) params.set('q', String(flags.q).trim())
+      if (flags.limit !== undefined) {
+        const limit = parseIntOption(flags.limit, 'limit', { min: 1, max: 100 })
+        if (limit !== undefined) params.set('limit', String(limit))
+      }
+      const qs = params.toString()
+      printJson(
+        await apiRequest(
+          endpoint,
+          'GET',
+          `/collab/tasks${qs ? `?${qs}` : ''}`,
+          undefined,
+          adminHeaders(),
+        ),
+      )
+      return
+    }
+    if (action === 'show') {
+      const taskKey = String(positionals[3] || '').trim()
+      if (!taskKey) throw new Error('用法：workmate session collab show <taskKey>')
+      printJson(
+        await apiRequest(
+          endpoint,
+          'GET',
+          `/collab/tasks/${encodeURIComponent(taskKey)}`,
+          undefined,
+          adminHeaders(),
+        ),
+      )
+      return
+    }
+    throw new Error(`未知 session collab 子命令 "${action}"（支持 list | show）`)
   }
 
   if (sub === 'unbind') {

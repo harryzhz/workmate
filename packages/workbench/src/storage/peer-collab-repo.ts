@@ -93,10 +93,14 @@ interface PeerCollabEventRow {
   readonly mode: PeerCollabEventRecord['mode']
   readonly chat_id: string
   readonly thread_anchor: string | null
+  readonly thread_id: string | null
   readonly from_bot_id: string
   readonly from_open_id: string | null
+  readonly from_session_id: string | null
   readonly to_bot_id: string | null
   readonly to_open_id: string | null
+  readonly to_session_id: string | null
+  readonly trigger_message_id: string | null
   readonly hop_count: number | null
   readonly max_hops: number | null
   readonly status: PeerCollabEventRecord['status']
@@ -125,10 +129,14 @@ function hydrateRow(row: PeerCollabEventRow): PeerCollabEventRecord {
     mode: row.mode,
     chatId: row.chat_id,
     ...(row.thread_anchor ? { threadAnchor: row.thread_anchor } : {}),
+    ...(row.thread_id ? { threadId: row.thread_id } : {}),
     fromBotId: row.from_bot_id,
     ...(row.from_open_id ? { fromOpenId: row.from_open_id } : {}),
+    ...(row.from_session_id ? { fromSessionId: row.from_session_id } : {}),
     ...(row.to_bot_id ? { toBotId: row.to_bot_id } : {}),
     ...(row.to_open_id ? { toOpenId: row.to_open_id } : {}),
+    ...(row.to_session_id ? { toSessionId: row.to_session_id } : {}),
+    ...(row.trigger_message_id ? { triggerMessageId: row.trigger_message_id } : {}),
     ...(row.hop_count !== null && row.hop_count !== undefined
       ? { hopCount: Number(row.hop_count) }
       : {}),
@@ -154,17 +162,28 @@ export class PeerCollabRepo {
   ) {}
 
   recordEvent(input: RecordPeerCollabEventInput): PeerCollabEventRecord {
+    const cleanAnchor = input.threadAnchor?.trim() || undefined
+    const cleanThreadId =
+      input.threadId?.trim() ||
+      (cleanAnchor && cleanAnchor.startsWith('omt_') ? cleanAnchor : undefined)
+    const cleanFromSessionId = input.fromSessionId?.trim() || undefined
+    const cleanToSessionId = input.toSessionId?.trim() || undefined
+    const cleanTriggerMessageId = input.triggerMessageId?.trim() || undefined
     const record: PeerCollabEventRecord = {
       id: input.id?.trim() || `pc_${randomUUID().slice(0, 12)}`,
       ...(input.traceId ? { traceId: input.traceId } : {}),
       kind: input.kind,
       mode: input.mode,
       chatId: input.chatId,
-      ...(input.threadAnchor ? { threadAnchor: input.threadAnchor } : {}),
+      ...(cleanAnchor ? { threadAnchor: cleanAnchor } : {}),
+      ...(cleanThreadId ? { threadId: cleanThreadId } : {}),
       fromBotId: input.fromBotId,
       ...(input.fromOpenId ? { fromOpenId: input.fromOpenId } : {}),
+      ...(cleanFromSessionId ? { fromSessionId: cleanFromSessionId } : {}),
       ...(input.toBotId ? { toBotId: input.toBotId } : {}),
       ...(input.toOpenId ? { toOpenId: input.toOpenId } : {}),
+      ...(cleanToSessionId ? { toSessionId: cleanToSessionId } : {}),
+      ...(cleanTriggerMessageId ? { triggerMessageId: cleanTriggerMessageId } : {}),
       ...(input.hopCount !== undefined ? { hopCount: Math.max(0, Math.floor(input.hopCount)) } : {}),
       ...(input.maxHops !== undefined ? { maxHops: Math.max(1, Math.floor(input.maxHops)) } : {}),
       status: input.status,
@@ -177,11 +196,12 @@ export class PeerCollabRepo {
     this.db
       .prepare(
         `INSERT INTO peer_collab_events (
-           id, trace_id, kind, mode, chat_id, thread_anchor,
-           from_bot_id, from_open_id, to_bot_id, to_open_id,
+           id, trace_id, kind, mode, chat_id, thread_anchor, thread_id,
+           from_bot_id, from_open_id, from_session_id,
+           to_bot_id, to_open_id, to_session_id, trigger_message_id,
            hop_count, max_hops, status, summary, artifacts_json,
            duration_ms, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -190,10 +210,14 @@ export class PeerCollabRepo {
         record.mode,
         record.chatId,
         record.threadAnchor ?? null,
+        record.threadId ?? null,
         record.fromBotId,
         record.fromOpenId ?? null,
+        record.fromSessionId ?? null,
         record.toBotId ?? null,
         record.toOpenId ?? null,
+        record.toSessionId ?? null,
+        record.triggerMessageId ?? null,
         record.hopCount ?? null,
         record.maxHops ?? null,
         record.status,
@@ -209,6 +233,70 @@ export class PeerCollabRepo {
       this.trimExcess()
     }
     return record
+  }
+
+  /**
+   * Idempotently backfills `to_session_id` on an existing collaboration event matched
+   * uniquely by `(chat_id, to_bot_id, trigger_message_id)` via partial index
+   * `idx_peer_collab_events_trigger_lookup`.
+   */
+  backfillTargetSessionId(input: {
+    readonly chatId: string
+    readonly toBotId: string
+    readonly triggerMessageId: string
+    readonly toSessionId: string
+    readonly threadId?: string
+  }): number {
+    const chatId = input.chatId.trim()
+    const toBotId = input.toBotId.trim()
+    const triggerMessageId = input.triggerMessageId.trim()
+    const toSessionId = input.toSessionId.trim()
+    if (!chatId || !toBotId || !triggerMessageId || !toSessionId) return 0
+    const threadId = input.threadId?.trim() || null
+    const res = this.db
+      .prepare(
+        `UPDATE peer_collab_events
+            SET to_session_id = ?,
+                thread_id = COALESCE(NULLIF(thread_id, ''), ?)
+          WHERE chat_id = ?
+            AND to_bot_id = ?
+            AND trigger_message_id = ?
+            AND COALESCE(to_session_id, '') = ''`,
+      )
+      .run(toSessionId, threadId, chatId, toBotId, triggerMessageId)
+    return Number(res.changes)
+  }
+
+  hasEventsForTask(chatId: string, taskAnchor: string): boolean {
+    const cleanChatId = chatId.trim()
+    const cleanAnchor = taskAnchor.trim()
+    if (!cleanChatId || !cleanAnchor) return false
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+           FROM peer_collab_events
+          WHERE chat_id = ? AND thread_anchor = ?
+          LIMIT 1`,
+      )
+      .get(cleanChatId, cleanAnchor) as { hit?: number } | undefined
+    return Boolean(row?.hit)
+  }
+
+  listEventsByTask(chatId: string, taskAnchor: string, limit = 200): PeerCollabEventRecord[] {
+    const cleanChatId = chatId.trim()
+    const cleanAnchor = taskAnchor.trim()
+    if (!cleanChatId || !cleanAnchor) return []
+    const bounded = Math.max(1, Math.min(Math.floor(limit) || 200, 500))
+    const rows = this.db
+      .prepare(
+        `SELECT *
+           FROM peer_collab_events
+          WHERE chat_id = ? AND thread_anchor = ?
+          ORDER BY created_at_ms ASC, seq ASC
+          LIMIT ?`,
+      )
+      .all(cleanChatId, cleanAnchor, bounded) as unknown as PeerCollabEventRow[]
+    return rows.map(hydrateRow)
   }
 
   listEvents(options: ListPeerCollabEventsOptions = {}): PeerCollabEventRecord[] {

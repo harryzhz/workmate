@@ -50,6 +50,7 @@ import {
   calcPercentiles,
   P2P_CHAT_FILTER_VALUE,
 } from './storage/observability-repo.js'
+import { compareBotsByName } from './storage/config-repo.js'
 import { DB_FILENAME, type StorageStats } from './storage/database.js'
 import type { LarkBridgeStore } from './store.js'
 import type { BridgeLifecycleStatus, LarkDiagnosticAlert } from './types.js'
@@ -555,8 +556,13 @@ export class ObservabilityService {
         ...(st?.lastError ? { lastError: st.lastError } : {}),
       })
     }
+    allBotRows.sort(compareBotsByName)
     const botRanking = [...allBotRows].sort(
-      (a, b) => b.totalTokens - a.totalTokens || b.inbound - a.inbound || b.sessions - a.sessions,
+      (a, b) =>
+        b.totalTokens - a.totalTokens ||
+        b.inbound - a.inbound ||
+        b.sessions - a.sessions ||
+        compareBotsByName(a, b),
     )
 
     // Enrich chat ranking with live activeBindings counts

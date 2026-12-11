@@ -85,6 +85,13 @@ import { SessionTitleGuard } from './session-title-guard.js'
 import { LarkSessionViewerService } from './session-viewer.js'
 import type { SplitBrainDetector } from './split-brain-detector.js'
 import type { LarkBridgeStore } from './store.js'
+import type {
+  CollabTaskDetail,
+  CollabTaskRuntimeSnapshot,
+  ListCollabTasksOptions,
+  ListCollabTasksResult,
+} from './storage/collab-task-query.js'
+import { DEFAULT_COLLAB_TASK_RETENTION_MS } from './storage/collab-task-repo.js'
 import { DEFAULT_PEER_COLLAB_RETENTION_MS } from './storage/peer-collab-repo.js'
 import { TriageSessionRecorder } from './triage-session-recorder.js'
 import { LlmTriageService } from './triage-service.js'
@@ -819,6 +826,9 @@ export class LarkBridgeManager {
                 this.store.pruneOldPeerCollabEvents?.(
                   Date.now() - DEFAULT_PEER_COLLAB_RETENTION_MS,
                 )
+                this.store.pruneOldCollabTaskSessions?.(
+                  Date.now() - DEFAULT_COLLAB_TASK_RETENTION_MS,
+                )
               } catch {
                 // Best-effort retention pruning.
               }
@@ -1039,6 +1049,37 @@ export class LarkBridgeManager {
     readonly signal?: AbortSignal
   }) {
     return this.runtimes.listSubscriptionQuotas(options)
+  }
+
+  private buildCollabTaskRuntimeSnapshot(): CollabTaskRuntimeSnapshot {
+    const runningSessionIds = this.sessions.listBusySessionIds()
+    for (const turn of this.inbound.listActiveTurnSummaries()) {
+      if (turn.sessionId) runningSessionIds.add(turn.sessionId)
+    }
+    const activeAsks = this.localPeerBus.listActiveAsks()
+    for (const ask of activeAsks) {
+      if (ask.ephemeralSessionId) runningSessionIds.add(ask.ephemeralSessionId)
+    }
+    const botAvatarById = new Map<string, string>()
+    for (const status of this.listBotStatuses()) {
+      if (status.avatarUrl?.trim()) {
+        botAvatarById.set(status.botId, status.avatarUrl.trim())
+      }
+    }
+    return {
+      runningSessionIds,
+      activeAsks,
+      botAvatarById,
+      sessionUrl: (sid) => this.sessionWebUrl(sid, { allowGuestViewer: false }),
+    }
+  }
+
+  listCollabTasks(options: ListCollabTasksOptions = {}): ListCollabTasksResult {
+    return this.store.listCollabTasks(options, this.buildCollabTaskRuntimeSnapshot())
+  }
+
+  getCollabTaskDetail(taskKey: string): CollabTaskDetail | undefined {
+    return this.store.getCollabTaskDetail(taskKey, this.buildCollabTaskRuntimeSnapshot())
   }
 
   getPeerCollabObservability(options: {

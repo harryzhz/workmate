@@ -77,7 +77,7 @@ export interface CancelTargetPeerAsksResult {
 export interface LocalPeerBusPort {
   dispatchLocalHandoff(
     input: PeerHandoffDispatchInput,
-  ): Promise<{ readonly delivered: boolean; readonly messageId?: string }>
+  ): Promise<{ readonly delivered: boolean; readonly messageId?: string; readonly eventRecorded?: boolean }>
   arbitrateSameHostMultiMention(
     bot: LarkBotConfig,
     msg: InboundLarkMessage,

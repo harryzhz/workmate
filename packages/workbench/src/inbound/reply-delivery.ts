@@ -22,6 +22,10 @@ import {
 } from '../cot-stream-controller.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
+import {
+  deriveInitialCollabTaskTitle,
+  resolveCanonicalTaskAnchor,
+} from '../storage/collab-task-repo.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
@@ -298,6 +302,12 @@ export class TurnReplyDelivery {
           decision,
           stepText,
           session,
+          {
+            ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+            startedMs: latestItem.activeTurn.startedAtMs,
+            ...(latestItem.senderName ? { senderName: latestItem.senderName } : {}),
+            ...(latestItem.originHuman ? { originHuman: latestItem.originHuman } : {}),
+          },
         )
       } catch (err) {
         this.host.ctx.logger.warn(
@@ -583,6 +593,13 @@ export class TurnReplyDelivery {
             groupConfig,
             fallbackText,
             acquired.agent.session,
+            {
+              startedMs,
+              ...(deliveryItem.senderName ? { senderName: deliveryItem.senderName } : {}),
+              ...(explicitOriginHuman || deliveryItem.originHuman
+                ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
+                : {}),
+            },
           )
           deliveredRouteKey = delivered.routeKey
           sentReply = delivered.sent
@@ -1106,6 +1123,13 @@ export class TurnReplyDelivery {
     decision: AgentDecision,
     stepText: string,
     session?: Session,
+    collabMeta?: {
+      readonly sessionId?: string
+      readonly groupConfig?: LarkGroupConfig
+      readonly startedMs?: number
+      readonly senderName?: string
+      readonly originHuman?: PeerCollabOriginHuman
+    },
   ): Promise<{
     readonly sent: boolean
     readonly routeKey: string
@@ -1128,8 +1152,30 @@ export class TurnReplyDelivery {
       replyMode: decision.replyMode,
       ...(card ? { card } : { text }),
     })
-    this.hydrator.recordSentLarkMessage(session?.id as string | undefined, session, sent?.messageId)
-    const routeKey = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    const sid = collabMeta?.sessionId ?? (session?.id as string | undefined)
+    this.hydrator.recordSentLarkMessage(sid, session, sent?.messageId)
+    const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    if (sid) {
+      const effectiveGroup =
+        collabMeta?.groupConfig ??
+        (msg.chatType === 'group'
+          ? (typeof this.host.store.getEffectiveGroup === 'function'
+              ? this.host.store.getEffectiveGroup(bot.id, msg.chatId)
+              : this.host.store.getGroup?.(bot.id, msg.chatId))
+          : undefined)
+      this.syncCollabTaskOnReplyDelivery({
+        bot,
+        msg,
+        decision,
+        sessionId: sid,
+        sent,
+        ...(effectiveGroup ? { groupConfig: effectiveGroup } : {}),
+        ...(promotedFromScope ? { promotedFromScope } : {}),
+        ...(collabMeta?.startedMs ? { startedMs: collabMeta.startedMs } : {}),
+        ...(collabMeta?.senderName ? { senderName: collabMeta.senderName } : {}),
+        ...(collabMeta?.originHuman ? { originHuman: collabMeta.originHuman } : {}),
+      })
+    }
     return {
       sent: true,
       routeKey,
@@ -1148,6 +1194,11 @@ export class TurnReplyDelivery {
     groupConfig?: LarkGroupConfig,
     fallbackText?: string,
     session?: Session,
+    collabMeta?: {
+      readonly startedMs?: number
+      readonly senderName?: string
+      readonly originHuman?: PeerCollabOriginHuman
+    },
   ): Promise<{ readonly routeKey: string; readonly sent?: SendLarkReplyResult }> {
     const text =
       normalizeReplyText(replyText, { allowSilentSentinel: true }) ||
@@ -1190,8 +1241,107 @@ export class TurnReplyDelivery {
       ...(card ? { card } : { text, ...(post ? { post } : {}) }),
     })
     this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
-    const routeKey = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    this.syncCollabTaskOnReplyDelivery({
+      bot,
+      msg,
+      decision,
+      sessionId,
+      sent,
+      ...(groupConfig ? { groupConfig } : {}),
+      ...(promotedFromScope ? { promotedFromScope } : {}),
+      ...(collabMeta?.startedMs ? { startedMs: collabMeta.startedMs } : {}),
+      ...(collabMeta?.senderName ? { senderName: collabMeta.senderName } : {}),
+      ...(collabMeta?.originHuman ? { originHuman: collabMeta.originHuman } : {}),
+    })
     return { routeKey, ...(sent ? { sent } : {}) }
+  }
+
+  private syncCollabTaskOnReplyDelivery(input: {
+    readonly bot: LarkBotConfig
+    readonly msg: InboundLarkMessage
+    readonly decision: AgentDecision
+    readonly sessionId: string
+    readonly sent: SendLarkReplyResult | undefined
+    readonly groupConfig?: LarkGroupConfig
+    readonly promotedFromScope?: string
+    readonly startedMs?: number
+    readonly senderName?: string
+    readonly originHuman?: PeerCollabOriginHuman
+  }): void {
+    const { bot, msg, decision, sessionId, sent, groupConfig, promotedFromScope } = input
+    if (msg.chatType !== 'group') return
+
+    const sentThreadId = sent?.threadId?.trim() || undefined
+    if (sentThreadId?.startsWith('omt_')) {
+      const existingAnchor = this.host.store.findCollabTaskAnchorBySession?.(sessionId, msg.chatId)
+      const oldAnchors = new Set<string>()
+      const addCandidate = (raw: string | undefined) => {
+        const clean = raw?.trim()
+        if (!clean || clean === sentThreadId || clean.startsWith('omt_')) return
+        if (clean === 'chat' || clean === 'p2p') return
+        oldAnchors.add(clean)
+      }
+      addCandidate(sent?.rootId)
+      addCandidate(existingAnchor)
+      addCandidate(promotedFromScope)
+      if (!msg.threadId) {
+        addCandidate(msg.rootId)
+        addCandidate(msg.replyAnchorMessageId)
+        addCandidate(msg.messageId)
+      }
+      for (const oldAnchor of oldAnchors) {
+        this.host.store.promoteCollabTaskAnchor?.(msg.chatId, oldAnchor, sentThreadId)
+      }
+    }
+
+    const latestAnchor = this.host.store.findCollabTaskAnchorBySession?.(sessionId, msg.chatId)
+    const resolved = resolveCanonicalTaskAnchor({
+      ...(sentThreadId ? { sentThreadId } : {}),
+      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+      ...(latestAnchor ? { existingAnchor: latestAnchor } : {}),
+      ...(sent?.rootId ? { sentRootId: sent.rootId } : {}),
+      ...(msg.rootId ? { rootId: msg.rootId } : {}),
+      ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
+      ...(sent?.messageId ? { sentMessageId: sent.messageId } : {}),
+      ...(msg.messageId ? { messageId: msg.messageId } : {}),
+    })
+    if (!resolved) return
+
+    const admitted = this.host.store.isCollabTaskSessionAdmitted?.({
+      chatId: msg.chatId,
+      chatType: 'group',
+      taskAnchor: resolved.taskAnchor,
+      ...(groupConfig ? { groupConfig } : {}),
+      trigger: decision.trigger,
+    })
+    if (!admitted) return
+
+    const now = Date.now()
+    const initialTitle = deriveInitialCollabTaskTitle(decision.userText || msg.text, {
+      hasImages: msg.imageKeys.length > 0,
+    })
+    const originSenderName =
+      msg.senderType === 'user'
+        ? input.senderName?.trim() || undefined
+        : input.originHuman?.name?.trim() || undefined
+
+    this.host.store.upsertCollabTaskSession?.({
+      chatId: msg.chatId,
+      taskAnchor: resolved.taskAnchor,
+      sessionId,
+      botId: bot.id,
+      roleKind: 'member',
+      sessionScope: decision.sessionMode,
+      ...(msg.messageId ? { triggerMessageId: msg.messageId } : {}),
+      ...(resolved.threadId ? { threadId: resolved.threadId } : {}),
+      ...(initialTitle ? { title: initialTitle } : {}),
+      agentPreset: decision.agentPreset,
+      ...(decision.model ? { model: decision.model } : {}),
+      ...(originSenderName ? { originSenderName } : {}),
+      firstTurnAtMs: input.startedMs ?? now,
+      lastActivityMs: now,
+    })
   }
 
   collectReplyAliasKeys(
@@ -1218,17 +1368,20 @@ export class TurnReplyDelivery {
     msg: InboundLarkMessage,
     decision: AgentDecision,
     sent: SendLarkReplyResult | undefined,
-  ): string {
-    if (msg.chatType !== 'group' || decision.sessionMode !== 'thread') return decision.routeKey
+  ): { readonly routeKey: string; readonly promotedFromScope?: string } {
+    if (msg.chatType !== 'group' || decision.sessionMode !== 'thread') {
+      return { routeKey: decision.routeKey }
+    }
     const existing = this.host.store.getBinding(decision.routeKey)
     let targetRouteKey = existing?.routeKey ?? decision.routeKey
+    let promotedFromScope: string | undefined
     if (existing && sent?.threadId) {
       const existingNativeThreads = [existing.routeKey, ...(existing.aliasRouteKeys ?? [])]
         .map(extractRouteScope)
         .filter((scope) => scope.startsWith('omt_'))
       if (existingNativeThreads.length > 0 && !existingNativeThreads.includes(sent.threadId)) {
         // Invariant: never attach a second distinct native Feishu thread onto an existing thread binding.
-        return existing.routeKey
+        return { routeKey: existing.routeKey }
       }
       const promotedRootScope =
         sent.rootId || (decision.replyMode === 'new-topic' && !msg.threadId ? msg.messageId : undefined)
@@ -1240,15 +1393,20 @@ export class TurnReplyDelivery {
         promotedRootKey &&
         promotedRootKey !== existing.routeKey
       ) {
+        const prevScope = extractRouteScope(existing.routeKey)
         const promoted = this.host.store.promoteBindingRoute(existing.routeKey, promotedRootKey)
         if (promoted) {
           targetRouteKey = promoted.routeKey
+          promotedFromScope = prevScope
         }
       }
     }
     for (const aliasKey of this.collectReplyAliasKeys(bot, msg, decision, sent)) {
       this.host.store.bindRouteAlias(targetRouteKey, aliasKey)
     }
-    return targetRouteKey
+    return {
+      routeKey: targetRouteKey,
+      ...(promotedFromScope ? { promotedFromScope } : {}),
+    }
   }
 }

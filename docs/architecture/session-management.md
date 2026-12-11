@@ -380,6 +380,9 @@ sequenceDiagram
   - **显式补充（`/steer <补充内容>`）**：无论是否开启自动补充，用户均可随时通过 `/steer`（支持纯文本、附图与引用消息，自动跳过分流）向运行中轮次立即注入补充信息而不中断当前轮次；底层按运行时协议能力路由（DSH 原生 `agent.steer()`、Codex/TRAE `turn/steer`、Claude Code ACP `_session/steering`、Antigravity ACP 并发 `session/prompt` 接管），会话空闲时无缝走普通轮次；运行中因跨成员身份隔离或底层回退/暂不可注入而转为排队时，记录 `lifecycle` 审计事件并将消息表情切为 `OneSecond`（`[稍等]`，身份隔离同时回复简短排队说明与 `/stop` 提示），绝不静默“疑似失效”或丢消息。
   - **可选自动补充（`autoSteerRunningTurn`，默认关闭）**：支持 Bot 级开关与群级三态覆盖（`inherit` / `on` / `off`）；开启后仅在私聊（`p2p`）与按话题复用（`thread`）模式下自动将运行中到达的普通有效消息直接注入当前轮次，全群共享单一会话（`sessionMode: chat`）仍保持排队合批以避免多人无关任务混入同一轮。
 - **冷会话与归档会话可靠跳转（`activateDshSessionDetailed`）**：当 `per_message`、未回复监听静默、Dreaming、空闲归档或智能分流会话释放内存句柄时，DSH 会将其从浏览器内存目录 `sessions.list.byId` 移出但保留磁盘持久化日志；控制台在点击「查看 / 打开」或触发深链接时若发现目标不在内存目录，会自动触发 `sessions.refresh()` 重新冷拉并等待投影同步、按需取消归档并等待状态同步后再打开，若磁盘记录确已清理则以 toast 明确提示用户。
+- **长会话预览骨架保底与协作任务聚合**：
+  - `readSessionPreview`（`packages/workbench/src/session-preview.ts`）顺序流式扫描全量事件并保底保留每轮 Turn 骨架（`user`、终态 `assistant` 与 `turn/end` `status`），超预算时优先压缩或裁剪早期轮次的大体积 `tool/result`，绝不丢弃最新轮次；支持通过 `POST /api/workmate/sessions/batch-preview`（单次上限 12 个 ID，`console_admin` 鉴权）批量拉取协作任务成员预览。
+  - 多智能体协作群在保持各 Bot 底层 DSH 会话完全隔离的前提下，经 `collab_task_sessions`（Schema v27）按规范任务锚点（`omt_*` 优先）在读层聚合同一任务下的全部成员会话与 `peer_ask` 子会话（详见 [multi-agent-collaboration.md](./multi-agent-collaboration.md#5-配置持久化任务聚合与观测)）。
 
 ---
 

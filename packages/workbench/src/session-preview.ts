@@ -6,12 +6,17 @@ import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 const DEFAULT_MAX_EVENTS = 1500
 const MIN_MAX_EVENTS = 100
 const MAX_MAX_EVENTS = 3000
+const MAX_SCAN_EVENTS = 50_000
 const READ_PAGE_SIZE = 200
 const MAX_USER_TEXT_CHARS = 24_000
 const MAX_ASSISTANT_TEXT_CHARS = 24_000
 const MAX_REASONING_CHARS = 8_000
 const MAX_TOOL_ARGS_CHARS = 4_000
 const MAX_TOOL_RESULT_CHARS = 6_000
+const MAX_TOTAL_PREVIEW_CHARS = 512_000
+const COMPACT_TOOL_RESULT_CHARS = 240
+const COMPACT_TOOL_ARGS_CHARS = 240
+const COMPACT_REASONING_CHARS = 240
 
 export interface SessionPreviewToolCall {
   readonly callId: string
@@ -77,6 +82,7 @@ export interface SessionPreviewMeta {
   readonly cwd?: string
   readonly agentPreset?: string
   readonly truncated?: boolean
+  readonly maxEvents?: number
 }
 
 interface RawContentBlock {
@@ -90,6 +96,7 @@ interface RawContentBlock {
 
 interface ProjectionAccumulator {
   readonly items: SessionPreviewItem[]
+  readonly itemTurnGroups: number[]
   readonly toolIndexByCallId: Map<string, number>
   title?: string
   agentPreset?: string
@@ -98,6 +105,11 @@ interface ProjectionAccumulator {
   toolCalls: number
   toolErrors: number
   totalTokens: number
+  currentTurnGroup: number
+  turnGroupHasNonUserItem: boolean
+  scannedEvents: number
+  firstTimeMs?: number
+  lastTimeMs?: number
 }
 
 function emptyPreview(sessionId: string): SessionPreviewPayload {
@@ -115,6 +127,11 @@ function emptyPreview(sessionId: string): SessionPreviewPayload {
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text
   return `${text.slice(0, maxChars).trimEnd()}\n…（已截断，原文共 ${text.length} 字符）`
+}
+
+function compactEarlyText(text: string, maxChars: number, label: string): string {
+  if (text.length <= maxChars) return text
+  return `${text.slice(0, maxChars).trimEnd()}\n…（${label}，原文共 ${text.length} 字符）`
 }
 
 function extractBlocksText(blocks: readonly RawContentBlock[] | undefined): string {
@@ -187,6 +204,16 @@ function extractTurnEndNotice(
   return undefined
 }
 
+function pushProjectedItem(acc: ProjectionAccumulator, item: SessionPreviewItem): number {
+  const idx = acc.items.length
+  acc.items.push(item)
+  acc.itemTurnGroups.push(acc.currentTurnGroup)
+  if (item.kind !== 'user') {
+    acc.turnGroupHasNonUserItem = true
+  }
+  return idx
+}
+
 function upsertToolItem(
   acc: ProjectionAccumulator,
   input: {
@@ -216,8 +243,7 @@ function upsertToolItem(
     return
   }
   acc.toolCalls += 1
-  const nextIdx = acc.items.length
-  acc.items.push({
+  const nextIdx = pushProjectedItem(acc, {
     id: input.id,
     kind: 'tool',
     timeMs: input.timeMs,
@@ -257,9 +283,13 @@ function appendUserMessageEvent(
       ? rawContent.trim()
       : extractBlocksText(Array.isArray(rawContent) ? rawContent : undefined)
   if (!text) return
+  if (acc.turnGroupHasNonUserItem) {
+    acc.currentTurnGroup += 1
+    acc.turnGroupHasNonUserItem = false
+  }
   const sourceKind = d?.source?.kind ?? d?.message?.source?.kind
   const synthetic = Boolean(sourceKind && sourceKind !== 'user')
-  acc.items.push({
+  pushProjectedItem(acc, {
     id: `user-${seqKey}`,
     kind: 'user',
     timeMs,
@@ -314,7 +344,7 @@ function appendAssistantMessageEvent(
   const reasoning = reasoningParts.join('\n\n')
   const text = textParts.join('\n\n')
   if (text || reasoning || d?.interrupted) {
-    acc.items.push({
+    pushProjectedItem(acc, {
       id: `asst-${seqKey}`,
       kind: 'assistant',
       timeMs,
@@ -389,7 +419,7 @@ function appendToolResultEvent(
 
   acc.toolCalls += 1
   if (isError) acc.toolErrors += 1
-  acc.items.push({
+  pushProjectedItem(acc, {
     id: `tool-res-${seqKey}`,
     kind: 'tool',
     timeMs,
@@ -432,6 +462,10 @@ function processSinglePreviewEvent(
   }
   if (ev.type === 'turn/start') {
     acc.turns += 1
+    if (acc.items.length > 0) {
+      acc.currentTurnGroup += 1
+      acc.turnGroupHasNonUserItem = false
+    }
     return
   }
   if (ev.type === 'user/message') {
@@ -464,7 +498,7 @@ function processSinglePreviewEvent(
   if (ev.type === 'turn/end') {
     const notice = extractTurnEndNotice((ev.data as { reason?: unknown } | undefined)?.reason)
     if (notice) {
-      acc.items.push({
+      pushProjectedItem(acc, {
         id: `status-${seqKey}`,
         kind: 'status',
         timeMs,
@@ -472,46 +506,216 @@ function processSinglePreviewEvent(
         statusLabel: notice.label,
       })
     }
+    acc.turnGroupHasNonUserItem = true
   }
 }
 
-/**
- * Pure projection from DSH session events to a bounded, read-only conversation & trajectory preview.
- */
-export function projectSessionEventsToPreview(
-  events: readonly SessionEvent[],
-  meta: SessionPreviewMeta,
-): SessionPreviewPayload {
-  const acc: ProjectionAccumulator = {
+function createProjectionAccumulator(agentPreset?: string): ProjectionAccumulator {
+  return {
     items: [],
+    itemTurnGroups: [],
     toolIndexByCallId: new Map(),
-    ...(meta.agentPreset ? { agentPreset: meta.agentPreset } : {}),
+    ...(agentPreset ? { agentPreset } : {}),
     turns: 0,
     toolCalls: 0,
     toolErrors: 0,
     totalTokens: 0,
+    currentTurnGroup: 0,
+    turnGroupHasNonUserItem: false,
+    scannedEvents: 0,
   }
-  let firstTimeMs: number | undefined
-  let lastTimeMs: number | undefined
+}
 
-  for (let i = 0; i < events.length; i += 1) {
-    const ev = events[i] as unknown as RawPreviewEvent
-    const timeMs = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : 0
-    if (timeMs > 0) {
-      if (firstTimeMs === undefined || timeMs < firstTimeMs) firstTimeMs = timeMs
-      if (lastTimeMs === undefined || timeMs > lastTimeMs) lastTimeMs = timeMs
+function feedPreviewEvent(acc: ProjectionAccumulator, rawEvent: SessionEvent): void {
+  const ev = rawEvent as unknown as RawPreviewEvent
+  const idx = acc.scannedEvents
+  acc.scannedEvents += 1
+  const timeMs = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : 0
+  if (timeMs > 0) {
+    if (acc.firstTimeMs === undefined || timeMs < acc.firstTimeMs) acc.firstTimeMs = timeMs
+    if (acc.lastTimeMs === undefined || timeMs > acc.lastTimeMs) acc.lastTimeMs = timeMs
+  }
+  const seqKey = typeof ev.seq === 'number' ? ev.seq : idx
+  processSinglePreviewEvent(acc, ev, seqKey, timeMs)
+}
+
+function estimateItemChars(item: SessionPreviewItem): number {
+  return (
+    (item.text?.length ?? 0) +
+    (item.reasoning?.length ?? 0) +
+    (item.tool?.arguments.length ?? 0) +
+    (item.tool?.result?.length ?? 0) +
+    (item.statusLabel?.length ?? 0)
+  )
+}
+
+function collectSkeletonIndices(
+  items: readonly SessionPreviewItem[],
+  turnGroups: readonly number[],
+): Set<number> {
+  const skeleton = new Set<number>()
+  const terminalAsstWithText = new Map<number, number>()
+  const terminalAsstAny = new Map<number, number>()
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!
+    const group = turnGroups[i] ?? 0
+    if (item.kind === 'user' || item.kind === 'status') {
+      skeleton.add(i)
+    } else if (item.kind === 'assistant') {
+      terminalAsstAny.set(group, i)
+      if (item.text || item.interrupted) {
+        terminalAsstWithText.set(group, i)
+      }
     }
-    const seqKey = typeof ev.seq === 'number' ? ev.seq : i
-    processSinglePreviewEvent(acc, ev, seqKey, timeMs)
+  }
+  for (const [group, anyIdx] of terminalAsstAny.entries()) {
+    skeleton.add(terminalAsstWithText.get(group) ?? anyIdx)
+  }
+  return skeleton
+}
+
+/**
+ * Budget compaction that scans sequentially while preserving the full Turn skeleton
+ * (`user`, terminal `assistant`, `status` from `turn/end`) and keeping the latest turn
+ * intact. Early turns' bulky `tool/result` payloads are trimmed first, followed by early
+ * non-skeleton items, and only extreme skeleton overflow trims oldest turns from the head.
+ */
+function compactProjectedItems(
+  rawItems: readonly SessionPreviewItem[],
+  turnGroups: readonly number[],
+  options: {
+    readonly maxItems: number
+    readonly scannedEvents: number
+    readonly maxEvents: number
+    readonly maxTotalChars: number
+    readonly preTruncated: boolean
+  },
+): { readonly items: readonly SessionPreviewItem[]; readonly truncated: boolean } {
+  const { maxItems, scannedEvents, maxEvents, maxTotalChars, preTruncated } = options
+  let totalChars = 0
+  for (const it of rawItems) {
+    totalChars += estimateItemChars(it)
   }
 
+  const overEventBudget = preTruncated || scannedEvents > maxEvents
+  if (!overEventBudget && rawItems.length <= maxItems && totalChars <= maxTotalChars) {
+    return { items: rawItems, truncated: false }
+  }
+
+  const working: SessionPreviewItem[] = [...rawItems]
+  const skeleton = collectSkeletonIndices(working, turnGroups)
+  const latestTurnGroup = turnGroups.length > 0 ? turnGroups[turnGroups.length - 1]! : 0
+  let truncated = preTruncated
+
+  // Pass 1: Trim bulky tool results (and arguments if still over char budget) on earlier turns first.
+  for (let i = 0; i < working.length; i += 1) {
+    if (!overEventBudget && totalChars <= maxTotalChars) break
+    if ((turnGroups[i] ?? 0) >= latestTurnGroup) continue
+    const item = working[i]!
+    if (item.kind !== 'tool' || !item.tool) continue
+    let nextTool = item.tool
+    let changed = false
+    if (nextTool.result && nextTool.result.length > COMPACT_TOOL_RESULT_CHARS) {
+      const compacted = compactEarlyText(
+        nextTool.result,
+        COMPACT_TOOL_RESULT_CHARS,
+        '早期轮次工具输出已压缩',
+      )
+      totalChars -= nextTool.result.length - compacted.length
+      nextTool = { ...nextTool, result: compacted }
+      changed = true
+    }
+    if (totalChars > maxTotalChars && nextTool.arguments.length > COMPACT_TOOL_ARGS_CHARS) {
+      const compacted = compactEarlyText(
+        nextTool.arguments,
+        COMPACT_TOOL_ARGS_CHARS,
+        '早期轮次工具参数已压缩',
+      )
+      totalChars -= nextTool.arguments.length - compacted.length
+      nextTool = { ...nextTool, arguments: compacted }
+      changed = true
+    }
+    if (changed) {
+      working[i] = { ...item, tool: nextTool }
+      truncated = true
+    }
+  }
+
+  // Pass 2: Trim bulky reasoning on earlier non-skeleton assistant steps if still over char budget.
+  if (totalChars > maxTotalChars) {
+    for (let i = 0; i < working.length && totalChars > maxTotalChars; i += 1) {
+      if ((turnGroups[i] ?? 0) >= latestTurnGroup || skeleton.has(i)) continue
+      const item = working[i]!
+      if (item.kind !== 'assistant' || !item.reasoning) continue
+      if (item.reasoning.length <= COMPACT_REASONING_CHARS) continue
+      const compacted = compactEarlyText(
+        item.reasoning,
+        COMPACT_REASONING_CHARS,
+        '早期轮次思考已压缩',
+      )
+      totalChars -= item.reasoning.length - compacted.length
+      working[i] = { ...item, reasoning: compacted }
+      truncated = true
+    }
+  }
+
+  // Pass 3: Drop excess non-skeleton items (earliest turns first), preserving 100% of turn skeletons.
+  const dropped = new Set<number>()
+  let remainingCount = working.length
+  const evictPass = (predicate: (index: number, item: SessionPreviewItem) => boolean): void => {
+    for (let i = 0; i < working.length; i += 1) {
+      if (remainingCount <= maxItems && totalChars <= maxTotalChars) break
+      if (dropped.has(i) || skeleton.has(i)) continue
+      const item = working[i]!
+      if (!predicate(i, item)) continue
+      dropped.add(i)
+      remainingCount -= 1
+      totalChars -= estimateItemChars(item)
+      truncated = true
+    }
+  }
+
+  if (remainingCount > maxItems || totalChars > maxTotalChars) {
+    evictPass((i, item) => (turnGroups[i] ?? 0) < latestTurnGroup && item.kind === 'tool')
+    evictPass((i, item) => (turnGroups[i] ?? 0) < latestTurnGroup && item.kind === 'assistant')
+    evictPass((_i, item) => item.kind === 'tool')
+    evictPass((_i, item) => item.kind === 'assistant')
+  }
+
+  let kept =
+    dropped.size > 0 ? working.filter((_item, idx) => !dropped.has(idx)) : working
+
+  // Pass 4: Extreme skeleton overflow — drop oldest skeleton turns from the head, NEVER the tail.
+  if (kept.length > maxItems) {
+    kept = kept.slice(kept.length - maxItems)
+    truncated = true
+  }
+
+  return { items: kept, truncated }
+}
+
+function finalizeProjection(
+  acc: ProjectionAccumulator,
+  meta: SessionPreviewMeta,
+): SessionPreviewPayload {
+  const maxEvents = clampPreviewMaxEvents(meta.maxEvents)
+  const compacted = compactProjectedItems(acc.items, acc.itemTurnGroups, {
+    maxItems: maxEvents,
+    scannedEvents: acc.scannedEvents,
+    maxEvents,
+    maxTotalChars: MAX_TOTAL_PREVIEW_CHARS,
+    preTruncated: Boolean(meta.truncated),
+  })
   const hasTurns = acc.items.some((it) => it.kind === 'user' || it.kind === 'assistant')
   const effectiveTurns = acc.turns > 0 ? acc.turns : hasTurns ? 1 : 0
   const durationMs =
-    firstTimeMs !== undefined && lastTimeMs !== undefined && lastTimeMs >= firstTimeMs
-      ? lastTimeMs - firstTimeMs
+    acc.firstTimeMs !== undefined &&
+    acc.lastTimeMs !== undefined &&
+    acc.lastTimeMs >= acc.firstTimeMs
+      ? acc.lastTimeMs - acc.firstTimeMs
       : undefined
-  const createdAtMs = meta.createdAtMs ?? firstTimeMs
+  const createdAtMs = meta.createdAtMs ?? acc.firstTimeMs
 
   return {
     sessionId: meta.sessionId,
@@ -522,8 +726,8 @@ export function projectSessionEventsToPreview(
     ...(meta.cwd ? { cwd: meta.cwd } : {}),
     ...(acc.agentPreset ? { agentPreset: acc.agentPreset } : {}),
     ...(acc.model ? { model: acc.model } : {}),
-    totalEvents: events.length,
-    truncated: Boolean(meta.truncated),
+    totalEvents: acc.scannedEvents,
+    truncated: compacted.truncated,
     stats: {
       turns: effectiveTurns,
       toolCalls: acc.toolCalls,
@@ -531,8 +735,22 @@ export function projectSessionEventsToPreview(
       totalTokens: acc.totalTokens,
       ...(durationMs !== undefined ? { durationMs } : {}),
     },
-    items: acc.items,
+    items: compacted.items,
   }
+}
+
+/**
+ * Pure projection from DSH session events to a bounded, read-only conversation & trajectory preview.
+ */
+export function projectSessionEventsToPreview(
+  events: readonly SessionEvent[],
+  meta: SessionPreviewMeta,
+): SessionPreviewPayload {
+  const acc = createProjectionAccumulator(meta.agentPreset)
+  for (let i = 0; i < events.length; i += 1) {
+    feedPreviewEvent(acc, events[i]!)
+  }
+  return finalizeProjection(acc, meta)
 }
 
 export function clampPreviewMaxEvents(raw?: number): number {
@@ -541,8 +759,9 @@ export function clampPreviewMaxEvents(raw?: number): number {
 }
 
 /**
- * Reads a live or persisted DSH session log and projects it into a bounded read-only preview payload.
- * Returns `{ found: false }` gracefully when the session does not exist on disk or in memory.
+ * Reads a live or persisted DSH session log sequentially and projects it into a bounded
+ * read-only preview payload, preserving every turn's skeleton (`user`, terminal `assistant`,
+ * `turn/end` status) and trimming early bulky `tool/result` payloads first when over budget.
  */
 export async function readSessionPreview(
   ctx: Context,
@@ -559,15 +778,20 @@ export async function readSessionPreview(
   if (live && typeof live.snapshotEvents === 'function') {
     const snap = live.snapshotEvents()
     const header = (live as { header?: { createdAt?: number; cwd?: string; agentPreset?: string } }).header
-    const truncated = snap.length > maxEvents
-    const events = truncated ? snap.slice(0, maxEvents) : snap
-    return projectSessionEventsToPreview(events, {
+    const hardCapped = snap.length > MAX_SCAN_EVENTS
+    const acc = createProjectionAccumulator(header?.agentPreset)
+    const startIdx = hardCapped ? snap.length - MAX_SCAN_EVENTS : 0
+    for (let i = startIdx; i < snap.length; i += 1) {
+      feedPreviewEvent(acc, snap[i]!)
+    }
+    return finalizeProjection(acc, {
       sessionId,
       live: true,
       ...(typeof header?.createdAt === 'number' ? { createdAtMs: header.createdAt } : {}),
       ...(header?.cwd ? { cwd: header.cwd } : {}),
       ...(header?.agentPreset ? { agentPreset: header.agentPreset } : {}),
-      truncated,
+      truncated: hardCapped,
+      maxEvents,
     })
   }
 
@@ -585,32 +809,37 @@ export async function readSessionPreview(
   }
 
   try {
-    const allEvents: SessionEvent[] = []
+    const header = handle.header
+    const acc = createProjectionAccumulator(header?.agentPreset)
     let offset = 0
-    let truncated = false
-    while (allEvents.length < maxEvents) {
-      const remaining = maxEvents - allEvents.length
+    let hardCapped = false
+    while (acc.scannedEvents < MAX_SCAN_EVENTS) {
+      const remaining = MAX_SCAN_EVENTS - acc.scannedEvents
       const pageSize = Math.min(READ_PAGE_SIZE, remaining + 1)
       const res = await handle.read(offset, pageSize)
       if (!res.events || res.events.length === 0) break
-      if (allEvents.length + res.events.length > maxEvents) {
-        allEvents.push(...res.events.slice(0, remaining))
-        truncated = true
+      if (acc.scannedEvents + res.events.length > MAX_SCAN_EVENTS) {
+        for (let i = 0; i < remaining; i += 1) {
+          feedPreviewEvent(acc, res.events[i]!)
+        }
+        hardCapped = true
         break
       }
-      allEvents.push(...res.events)
+      for (const ev of res.events) {
+        feedPreviewEvent(acc, ev)
+      }
       offset += res.events.length
       if (res.events.length < pageSize) break
     }
 
-    const header = handle.header
-    return projectSessionEventsToPreview(allEvents, {
+    return finalizeProjection(acc, {
       sessionId,
       live: false,
       ...(typeof header?.createdAt === 'number' ? { createdAtMs: header.createdAt } : {}),
       ...(header?.cwd ? { cwd: header.cwd } : {}),
       ...(header?.agentPreset ? { agentPreset: header.agentPreset } : {}),
-      truncated,
+      truncated: hardCapped,
+      maxEvents,
     })
   } finally {
     await handle.close().catch(() => {})

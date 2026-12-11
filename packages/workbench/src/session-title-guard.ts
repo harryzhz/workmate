@@ -64,13 +64,20 @@ export class SessionTitleGuard {
         const rawEvent = event as unknown as { type: string; data?: { title?: string } }
         if (rawEvent.type !== 'session/title') return
         const rawTitle = rawEvent.data?.title ?? ''
-        if (!hasInjectedPromptMarkup(rawTitle)) return
-        const repaired = this.deriveCleanTitleFromEvents(session.snapshotEvents())
-        if (!repaired || repaired === rawTitle) return
-        try {
-          this.titleService()?.rename?.(session, repaired)
-        } catch {
-          // Ignore if session is closing.
+        if (hasInjectedPromptMarkup(rawTitle)) {
+          const repaired = this.deriveCleanTitleFromEvents(session.snapshotEvents())
+          if (!repaired || repaired === rawTitle) return
+          try {
+            this.titleService()?.rename?.(session, repaired)
+          } catch {
+            // Ignore if session is closing.
+          }
+          this.syncCollabTaskTitle(String(session.id), repaired)
+          return
+        }
+        const cleanTitle = rawTitle.trim()
+        if (cleanTitle) {
+          this.syncCollabTaskTitle(String(session.id), cleanTitle)
         }
       },
       { global: true },
@@ -106,6 +113,7 @@ export class SessionTitleGuard {
       } catch {
         // Ignore if session closed.
       }
+      this.syncCollabTaskTitle(String(session.id), candidate)
     }
   }
 
@@ -193,6 +201,7 @@ export class SessionTitleGuard {
                 await resumed.dispose().catch(() => {})
               }
             }
+            this.syncCollabTaskTitle(sid, clean)
             this.ctx.logger.info(
               `[workmate] repaired polluted session title for ${sid} -> "${clean}"`,
             )
@@ -264,6 +273,16 @@ export class SessionTitleGuard {
       if (pure) return pure.slice(0, 60)
     }
     return undefined
+  }
+
+  private syncCollabTaskTitle(sessionId: string, title: string): void {
+    const cleanTitle = title.trim()
+    if (!sessionId || !cleanTitle || hasInjectedPromptMarkup(cleanTitle)) return
+    try {
+      this.store.updateCollabTaskTitleBySessionId?.(sessionId, cleanTitle)
+    } catch {
+      // Non-fatal side effect: ignore if SQLite store is already closed during shutdown.
+    }
   }
 
   private titleService(): TitleServiceLike | undefined {

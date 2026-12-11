@@ -123,6 +123,7 @@ export interface ActivePeerAskSummary {
   readonly chatId: string
   readonly threadAnchor?: string
   readonly parentSessionId?: string
+  readonly ephemeralSessionId?: string
   readonly depth: number
   readonly startedAtMs: number
   readonly elapsedMs: number
