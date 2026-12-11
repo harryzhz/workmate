@@ -23,6 +23,7 @@ import {
   resolveMentionedStopCommand,
   resolveMultiMentionCoordinator,
   resolvePeerCollabThreadAnchor,
+  shouldRunTriage,
   type InboundLarkMessage,
 } from '../src/index.js'
 
@@ -324,13 +325,66 @@ describe('peer-collab protocol helpers', () => {
     expect(
       composeMultiMentionCoordinatorReminder([{ openId: 'ou_gamma', name: 'Gamma' }]),
     ).toContain('<peer_collab_coordinator>')
+    const fastAskPrompt = composePeerAskPrompt({
+      fromBotName: 'Alpha',
+      question: '核查缓存一致策略',
+      artifacts: [{ kind: 'branch', value: 'feat/cache' }],
+      timeoutSec: 120,
+      maxToolCalls: 6,
+    })
+    expect(fastAskPrompt).toContain('<peer_ask')
+    expect(fastAskPrompt).toContain('mode="fast-consult"')
+    expect(fastAskPrompt).toContain('max_tool_calls="6"')
+    expect(fastAskPrompt).toContain('受控只读快问')
+
+    const deepAskPrompt = composePeerAskPrompt({
+      fromBotName: 'Alpha',
+      question: '深度核查状态机',
+      maxToolCalls: 18,
+      deep: true,
+    })
+    expect(deepAskPrompt).toContain('mode="deep-consult"')
+    expect(deepAskPrompt).toContain('max_tool_calls="18"')
+
+    // peer-ask trigger never enters smart triage and renders dedicated context reminder
     expect(
-      composePeerAskPrompt({
-        fromBotName: 'Alpha',
-        question: '核查缓存一致策略',
-        artifacts: [{ kind: 'branch', value: 'feat/cache' }],
+      shouldRunTriage(
+        {
+          action: 'agent',
+          trigger: 'peer-ask',
+          routeKey: 'peer-ask:cli_b:oc_team:ask_1',
+          workingDir: '/tmp/demo',
+          workspaceName: 'demo',
+          agentPreset: 'standard',
+          sessionMode: 'per_message',
+          replyMode: 'new-topic',
+          useCard: false,
+          sendIntermediateMessages: false,
+          allowSilentEmptyReply: false,
+          autoCloseAfterCompletion: true,
+          turnReminders: [],
+          userText: '查核',
+          promptText: fastAskPrompt,
+        },
+        {
+          enabled: true,
+          scope: 'all_group',
+          timeoutMs: 15_000,
+          recentMessageCount: 6,
+          contextTtlMinutes: 30,
+          includeLastReply: true,
+          maxTriageImages: 2,
+          systemPromptTemplate: '',
+        },
+      ),
+    ).toBe(false)
+    expect(
+      composeLarkContextReminder({
+        bot: makeBot(),
+        msg: makeMsg({ text: '查核' }),
+        trigger: 'peer-ask',
       }),
-    ).toContain('<peer_ask')
+    ).toContain('trigger="peer-ask"')
   })
 
   it('supports targeted single-agent stop via bare /stop <target>, /stop @Bot, and @Lead /stop @Worker without double replies', () => {

@@ -1264,7 +1264,14 @@ export type RoutingDecision =
     }
   | {
       readonly action: 'agent'
-      readonly trigger: 'p2p' | 'mention' | 'active-thread' | 'substitute' | 'listener' | 'peer-collab'
+      readonly trigger:
+        | 'p2p'
+        | 'mention'
+        | 'active-thread'
+        | 'substitute'
+        | 'listener'
+        | 'peer-collab'
+        | 'peer-ask'
       readonly routeKey: string
       readonly ephemeralHandoffRouteKey?: string
       readonly workingDir: string

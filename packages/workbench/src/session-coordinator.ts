@@ -42,6 +42,12 @@ export interface AcquireAgentOptions {
   readonly senderName?: string
   /** Optional abort signal propagated to ownership-conflict retry waits. */
   readonly signal?: AbortSignal
+  /**
+   * When true, skips workspace tree attachment (`workspaces.attachSession`) and
+   * `managed_sessions` / route-binding persistence while still instrumenting the live
+   * agent and recording `LARK_ORIGIN_RECORD_TYPE` for live Observability attribution.
+   */
+  readonly ephemeralUntracked?: boolean
 }
 
 export type AgentDecision = Extract<ReturnType<typeof decideLarkRouting>, { action: 'agent' }>
@@ -488,7 +494,8 @@ export class SessionCoordinator {
       const resumed = await this.resumeAgent(bot, syntheticBinding, decision, {
         ...(options?.signal ? { signal: options.signal } : {}),
         syntheticBinding: true,
-        restoreBindingOnSuccess: reuseSession,
+        restoreBindingOnSuccess: reuseSession && !options?.ephemeralUntracked,
+        ...(options?.ephemeralUntracked ? { ephemeralUntracked: true } : {}),
       })
       if (resumed) return resumed
     }
@@ -547,28 +554,33 @@ export class SessionCoordinator {
           })
         },
       })
+      const ephemeralUntracked = options?.ephemeralUntracked === true
       this.host.instrumentAgent(handle.agent)
       this.trackIfRegistered(sessionId, handle.agent)
-      await this.host.workspaces.attachSession(resolvedCwd, decision.workspaceName, sessionId)
+      if (!ephemeralUntracked) {
+        await this.host.workspaces.attachSession(resolvedCwd, decision.workspaceName, sessionId)
+      }
       actor.handle = handle
       actor.state = 'idle'
 
-      const now = Date.now()
-      const idleCloseMs = decision.idleCloseMs
-      this.host.store.upsertManagedSession({
-        sessionId,
-        botId: bot.id,
-        chatId: msg.chatId,
-        routeKey: decision.routeKey,
-        trigger: decision.trigger,
-        createdAtMs: now,
-        lastActivityMs: now,
-        ...(idleCloseMs ? { idleCloseMs } : {}),
-      })
-      if (reuseSession) {
-        this.host.store.upsertBinding(
-          this.createBinding(bot, msg, decision, sessionId, resolvedCwd, options?.senderName),
-        )
+      if (!ephemeralUntracked) {
+        const now = Date.now()
+        const idleCloseMs = decision.idleCloseMs
+        this.host.store.upsertManagedSession({
+          sessionId,
+          botId: bot.id,
+          chatId: msg.chatId,
+          routeKey: decision.routeKey,
+          trigger: decision.trigger,
+          createdAtMs: now,
+          lastActivityMs: now,
+          ...(idleCloseMs ? { idleCloseMs } : {}),
+        })
+        if (reuseSession) {
+          this.host.store.upsertBinding(
+            this.createBinding(bot, msg, decision, sessionId, resolvedCwd, options?.senderName),
+          )
+        }
       }
       return {
         agent: handle.agent,
@@ -592,6 +604,7 @@ export class SessionCoordinator {
       readonly signal?: AbortSignal
       readonly syntheticBinding?: boolean
       readonly restoreBindingOnSuccess?: boolean
+      readonly ephemeralUntracked?: boolean
     } = {},
   ): Promise<AcquiredAgent | undefined> {
     const sessionId = brandString<SessionId>(binding.sessionId)
@@ -788,11 +801,13 @@ export class SessionCoordinator {
     }
 
     this.host.instrumentAgent(agent)
-    await this.host.workspaces.attachSession(
-      decision.workingDir,
-      decision.workspaceName,
-      binding.sessionId,
-    )
+    if (!options.ephemeralUntracked) {
+      await this.host.workspaces.attachSession(
+        decision.workingDir,
+        decision.workspaceName,
+        binding.sessionId,
+      )
+    }
     if (reusedInitiallyLive && !this.isAgentLive(binding.sessionId, agent)) {
       actor.handle = undefined
       const recovered = await coldResumeAgent()

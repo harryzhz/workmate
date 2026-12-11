@@ -1204,8 +1204,8 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       expect(sessions.acquireAgent).toHaveBeenLastCalledWith(
         expect.objectContaining({ id: 'bot-b' }),
         expect.anything(),
-        expect.anything(),
-        expect.objectContaining({ forceResumeSessionId: 'eph_stale' }),
+        expect.objectContaining({ trigger: 'peer-ask' }),
+        expect.objectContaining({ forceResumeSessionId: 'eph_stale', ephemeralUntracked: true }),
       )
       expect(runTurn).toHaveBeenCalledTimes(1)
       expect(runTurn.mock.calls[0]?.[0]).toBe(freshAgent)
@@ -1214,7 +1214,7 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
       expect(sessions.disposeEphemeral).toHaveBeenCalledWith(
         'eph_fresh',
         expect.any(String),
-        { archive: true },
+        { archive: false },
       )
 
       // Cancelled before re-acquire exits cleanly without calling runner

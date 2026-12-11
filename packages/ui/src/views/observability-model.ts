@@ -37,6 +37,7 @@ export const TRIGGER_LABELS: Readonly<Record<string, string>> = {
   active_thread: '话题续聊',
   'active-thread': '话题续聊',
   'peer-collab': '多智能体协作',
+  'peer-ask': '协作静默快问',
   group: '群聊对话',
 }
 

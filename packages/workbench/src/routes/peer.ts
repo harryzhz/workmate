@@ -14,7 +14,15 @@ import {
 
 function peerErrorResponse(err: unknown) {
   if (err instanceof PeerCollabError) {
-    return ok({ ok: false, code: err.code, error: err.message }, err.status)
+    return ok(
+      {
+        ok: false,
+        code: err.code,
+        error: err.message,
+        ...(err.partialAnswer ? { partialAnswer: err.partialAnswer } : {}),
+      },
+      err.status,
+    )
   }
   if (err instanceof SessionIdentityError) {
     return ok({ ok: false, code: err.code, error: err.message }, err.status)
@@ -272,6 +280,7 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
           context?: unknown
           artifacts?: unknown
           timeoutMs?: unknown
+          deep?: unknown
         }
         const bodySessionId =
           typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined
@@ -316,6 +325,7 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
           ...(typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
             ? { timeoutMs: body.timeoutMs }
             : {}),
+          ...(body.deep === true ? { deep: true } : {}),
           ...(request.signal ? { signal: request.signal } : {}),
           enforceCliScope: auth.isCliAuthenticated,
         })

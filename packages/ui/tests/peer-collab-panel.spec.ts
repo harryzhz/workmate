@@ -167,8 +167,9 @@ describe('PeerCollabPanel helpers & observability labels', () => {
     })
   })
 
-  it('registers peer-collab trigger and table labels in observability-model', () => {
+  it('registers peer-collab and peer-ask trigger and table labels in observability-model', () => {
     expect(resolveTriggerLabel('peer-collab')).toBe('多智能体协作')
+    expect(resolveTriggerLabel('peer-ask')).toBe('协作静默快问')
     expect(resolveTriggerLabel('active-thread')).toBe('话题续聊')
     expect(resolveTableLabel('peer_collab_events')).toBe('多智能体协作事件')
   })

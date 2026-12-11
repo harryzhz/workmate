@@ -485,6 +485,72 @@ export class RuntimeCatalog {
   }
 
   /**
+   * Queries the ordered `reasoningEfforts` array declared for `(agentPreset, runtimeProfileId, model)`
+   * strictly from the cached runtime/provider capability catalog (never forcing slow network probes).
+   */
+  async getModelReasoningEfforts(input: {
+    readonly agentPreset: string
+    readonly runtimeProfileId?: string
+    readonly provider?: string
+    readonly model?: string
+  }): Promise<readonly string[] | undefined> {
+    const cleanPreset = input.agentPreset.trim()
+    const cleanProfile = input.runtimeProfileId?.trim() || undefined
+    const explicitProvider = input.provider?.trim() || undefined
+    const explicitModel = input.model?.trim() || undefined
+    if (!cleanPreset) return undefined
+
+    const ext = this.directory()?.get(cleanPreset)
+    if (ext) {
+      const profileMeta = cleanProfile ? this.getProfile(cleanPreset, cleanProfile) : undefined
+      const targetModel =
+        explicitModel || profileMeta?.defaultModel?.trim() || ext.defaultModel?.trim() || ''
+      const models = await this.modelsForRuntime(cleanPreset, cleanProfile).catch(() => undefined)
+      if (!models || models.length === 0) return undefined
+      const matched =
+        (targetModel ? models.find((m) => m.id === targetModel) : undefined) ??
+        models.find((m) => m.isDefault) ??
+        models[0]
+      const efforts = matched?.reasoningEfforts?.map((e) => e.trim()).filter(Boolean)
+      return efforts && efforts.length > 0 ? efforts : undefined
+    }
+
+    const exposed = this.listExposedPresets().find((p) => p.presetId === cleanPreset)
+    if (exposed) {
+      const targetModel = explicitModel || exposed.defaultModel?.trim() || ''
+      const models = await this.modelsForRuntime(exposed.runtimeId, exposed.profileId).catch(
+        () => undefined,
+      )
+      if (!models || models.length === 0) return undefined
+      const matched =
+        (targetModel ? models.find((m) => m.id === targetModel) : undefined) ??
+        models.find((m) => m.isDefault) ??
+        models[0]
+      const efforts = matched?.reasoningEfforts?.map((e) => e.trim()).filter(Boolean)
+      return efforts && efforts.length > 0 ? efforts : undefined
+    }
+
+    if (typeof this.ctx.llm?.resolveModelInfo !== 'function') return undefined
+    const defaultSel = this.readAgentDefaultSelection()
+    const model = explicitModel || defaultSel?.model
+    if (!model) return undefined
+    const externalProviders = this.listExternalProviderIds()
+    let provider =
+      explicitProvider && !this.isExternalProvider(explicitProvider)
+        ? explicitProvider
+        : defaultSel?.provider && !this.isExternalProvider(defaultSel.provider)
+          ? defaultSel.provider
+          : undefined
+    if (!provider) {
+      provider = await this.findNativeProviderForModel(model, undefined, externalProviders)
+    }
+    if (!provider) return undefined
+    const detail = await this.ctx.llm.resolveModelInfo(provider, model).catch(() => undefined)
+    const efforts = detail?.reasoning?.efforts?.map((e) => String(e.id).trim()).filter(Boolean)
+    return efforts && efforts.length > 0 ? efforts : undefined
+  }
+
+  /**
    * Resolve the live available model list for any `(agentPreset, runtimeProfileId)` —
    * supporting both external CLI runtimes (including custom launch profiles such as proxies)
    * and native DSH presets.
