@@ -11,6 +11,8 @@ import type {
   CatalogModelItem,
   ChatMemberItem,
   CockpitPayload,
+  CollabTaskDetail,
+  CollabTaskListPayload,
   CollabTeamConfig,
   CollabTeamGroupBinding,
   CollabTeamJobView,
@@ -290,6 +292,61 @@ export const bridgeApi = {
       opts?.signal ? { signal: opts.signal } : undefined,
     )
     return res.preview
+  },
+  batchSessionPreview: async (
+    sessionIds: readonly string[],
+    opts?: { maxEvents?: number; signal?: AbortSignal },
+  ): Promise<Record<string, SessionPreviewPayload>> => {
+    const cleaned = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))]
+    if (cleaned.length === 0) return {}
+    const res = await request<{ previews?: Record<string, SessionPreviewPayload> }>(
+      '/sessions/batch-preview',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          sessionIds: cleaned,
+          ...(opts?.maxEvents ? { maxEvents: opts.maxEvents } : {}),
+        }),
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      },
+    )
+    return res.previews ?? {}
+  },
+  collabTasks: async (params?: {
+    botId?: string
+    teamId?: string
+    chatId?: string
+    status?: 'active' | 'all'
+    window?: ObservabilityWindow
+    q?: string
+    limit?: number
+    signal?: AbortSignal
+  }): Promise<CollabTaskListPayload> => {
+    const qs = new URLSearchParams()
+    if (params?.botId?.trim()) qs.set('botId', params.botId.trim())
+    if (params?.teamId?.trim()) qs.set('teamId', params.teamId.trim())
+    if (params?.chatId?.trim()) qs.set('chatId', params.chatId.trim())
+    if (params?.status) qs.set('status', params.status)
+    if (params?.window) qs.set('window', params.window)
+    if (params?.q?.trim()) qs.set('q', params.q.trim())
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString()
+    const res = await request<{ tasks?: CollabTaskListPayload['tasks']; total?: number }>(
+      `/collab/tasks${suffix ? `?${suffix}` : ''}`,
+      params?.signal ? { signal: params.signal } : undefined,
+    )
+    const tasks = res.tasks ?? []
+    return { tasks, total: res.total ?? tasks.length }
+  },
+  collabTaskDetail: async (
+    taskKey: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<CollabTaskDetail> => {
+    const res = await request<{ task: CollabTaskDetail }>(
+      `/collab/tasks/${seg(taskKey)}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    )
+    return res.task
   },
   deleteDreamSession: (sessionId: string) => del(`/dream-sessions/${seg(sessionId)}`),
   deleteTriageSession: (sessionId: string) => del(`/triage-sessions/${seg(sessionId)}`),

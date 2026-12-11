@@ -6,6 +6,7 @@ import {
   Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
+import { CollabTaskDrawer } from '../components/CollabTaskDrawer.js'
 import {
   Avatar,
   CountSegmentedSwitch,
@@ -88,6 +89,7 @@ function InsightsPane({
   botId,
   chatId,
   onOpenSession,
+  onOpenCollabTask,
 }: {
   readonly payload: ObservabilityPayload
   readonly runtimes: readonly RuntimeOption[]
@@ -97,6 +99,7 @@ function InsightsPane({
   readonly botId?: string
   readonly chatId?: string
   readonly onOpenSession?: ((sessionId: string) => void) | undefined
+  readonly onOpenCollabTask?: ((taskKey: string) => void) | undefined
 }) {
   const [chartMode, setChartMode] = useState<ProductChartMode>('tokens')
   const [consumptionTab, setConsumptionTab] = useState<ConsumptionTab>('models')
@@ -877,6 +880,7 @@ function InsightsPane({
           {...(botId ? { botId } : {})}
           {...(chatId ? { chatId } : {})}
           refreshKey={payload.generatedAtMs}
+          onOpenCollabTask={onOpenCollabTask}
         />
       )}
 
@@ -1319,6 +1323,7 @@ export function ObservabilityView({
   const [loading, setLoading] = useState(() => !OBSERVABILITY_SWR_CACHE.has(swrKey))
   const [refreshing, setRefreshing] = useState(false)
   const [compacting, setCompacting] = useState(false)
+  const [activeCollabTaskKey, setActiveCollabTaskKey] = useState<string | null>(null)
   const [error, setError] = useState('')
   const reqSeqRef = useRef(0)
   const overview24hSeqRef = useRef(0)
@@ -1634,6 +1639,7 @@ export function ObservabilityView({
           {...(effectiveBotId ? { botId: effectiveBotId } : {})}
           {...(effectiveChatId ? { chatId: effectiveChatId } : {})}
           onOpenSession={onOpenSession}
+          onOpenCollabTask={setActiveCollabTaskKey}
         />
       )}
 
@@ -1644,6 +1650,15 @@ export function ObservabilityView({
           onCheckpointWal={() => void handleCheckpointWal()}
         />
       )}
+
+      <CollabTaskDrawer
+        taskKey={activeCollabTaskKey}
+        runtimes={runtimes}
+        models={models}
+        onClose={() => setActiveCollabTaskKey(null)}
+        onOpenFullSession={onOpenSession}
+        onToast={onToast}
+      />
     </div>
   )
 }

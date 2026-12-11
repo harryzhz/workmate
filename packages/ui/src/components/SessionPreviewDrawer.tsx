@@ -31,6 +31,10 @@ import {
 } from '../views/dreaming-history-model.js'
 import { resolveModelDisplayName, resolveRuntimeDisplayName } from './options.js'
 import {
+  getCachedSessionPreview,
+  setCachedSessionPreview,
+} from './session-preview-cache.js'
+import {
   clampDrawerWidth,
   computeDefaultDrawerWidth,
   readPersistedDrawerWidth,
@@ -42,28 +46,7 @@ import {
   UserInputMessageRow,
 } from './SessionPreviewItems.js'
 
-const MAX_PREVIEW_CACHE = 24
 const KEYBOARD_RESIZE_STEP = 32
-
-const previewCache = new Map<string, SessionPreviewPayload>()
-
-function getCachedPreview(sessionId: string): SessionPreviewPayload | undefined {
-  const hit = previewCache.get(sessionId)
-  if (!hit) return undefined
-  previewCache.delete(sessionId)
-  previewCache.set(sessionId, hit)
-  return hit
-}
-
-function setCachedPreview(sessionId: string, payload: SessionPreviewPayload): void {
-  if (payload.live) return
-  if (previewCache.has(sessionId)) previewCache.delete(sessionId)
-  previewCache.set(sessionId, payload)
-  if (previewCache.size > MAX_PREVIEW_CACHE) {
-    const oldest = previewCache.keys().next().value
-    if (oldest !== undefined) previewCache.delete(oldest)
-  }
-}
 
 export interface SessionPreviewTarget {
   readonly sessionId: string
@@ -92,7 +75,7 @@ export function SessionPreviewDrawer({
 }) {
   const sessionId = target?.sessionId ?? ''
   const [preview, setPreview] = useState<SessionPreviewPayload | null>(() =>
-    sessionId ? (getCachedPreview(sessionId) ?? null) : null,
+    sessionId ? (getCachedSessionPreview(sessionId) ?? null) : null,
   )
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -140,7 +123,7 @@ export function SessionPreviewDrawer({
       return
     }
     if (!force) {
-      const cached = getCachedPreview(sid)
+      const cached = getCachedSessionPreview(sid)
       if (cached) {
         setPreview(cached)
         setLoading(false)
@@ -155,7 +138,7 @@ export function SessionPreviewDrawer({
     try {
       const data = await bridgeApi.sessionPreview(sid, { signal: controller.signal })
       if (controller.signal.aborted) return
-      setCachedPreview(sid, data)
+      setCachedSessionPreview(sid, data)
       setPreview(data)
     } catch (err) {
       if (controller.signal.aborted) return

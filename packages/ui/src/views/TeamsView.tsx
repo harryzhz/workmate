@@ -19,6 +19,7 @@ export interface TeamActions {
   edit: (team: CollabTeamConfig, section?: 'basic' | 'members' | 'groups') => void
   duplicate: (team: CollabTeamConfig) => void
   remove: (team: CollabTeamConfig) => void
+  viewCollabTasks?: (team: CollabTeamConfig) => void
 }
 
 export function TeamsView({
@@ -162,6 +163,15 @@ export function TeamsView({
               <OverflowMenu
                 label={`${team.name} 更多操作`}
                 items={[
+                  ...(actions.viewCollabTasks
+                    ? [
+                        {
+                          id: 'collab-tasks',
+                          label: '查看协作任务',
+                          onSelect: () => actions.viewCollabTasks!(team),
+                        },
+                      ]
+                    : []),
                   {
                     id: 'basic',
                     label: '编辑基本规范',
