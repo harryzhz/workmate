@@ -6,6 +6,7 @@ import {
   TurnAbortedError,
   TurnFinalReplyTracker,
   detectRuntimeExecutorErrorBanner,
+  reattachTurnAndCollectReply,
   runTurnAndCollectReply,
 } from '../src/turn-runner.js'
 
@@ -1241,5 +1242,411 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
     } as unknown as SessionEvent)
 
     expect(tracker.result()).toBe('<no_reply/>')
+  })
+})
+
+describe('TurnStreamCollector adversarial boundary tests', () => {
+  it('deduplicates same-seq snapshot/live boundary events with zero duplicate intermediate, seq, or CoT dispatches', async () => {
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let bucket = listeners.get(name)
+        if (!bucket) {
+          bucket = new Set()
+          listeners.set(name, bucket)
+        }
+        bucket.add(fn)
+        return () => {
+          bucket!.delete(fn)
+        }
+      },
+    } as unknown as Context
+
+    const emitSession = (session: Session, ev: unknown) => {
+      for (const fn of [...(listeners.get('session/event') ?? [])]) {
+        fn(session, ev)
+      }
+    }
+
+    const snapTurnStart = { seq: 1, type: 'turn/start', data: { turn: 3 } }
+    const snapUserMsg = {
+      seq: 2,
+      type: 'user/message',
+      data: { id: 'u-boundary-1', source: { kind: 'user' } },
+    }
+    const snapCommentary = {
+      seq: 3,
+      type: 'assistant/message',
+      data: {
+        turn: 3,
+        step: 1,
+        message: {
+          content: [
+            { type: 'text', text: '步骤 1（快照内）' },
+            { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    }
+    const snapToolCall = {
+      seq: 4,
+      type: 'tool/call',
+      data: { turn: 3, step: 1, callId: 'c1', name: 'bash', arguments: '{}' },
+    }
+
+    const session = {
+      id: 'sess-boundary-dedup',
+      snapshotEvents() {
+        // Simulate live events racing in DURING snapshot scan (buffered by TurnStreamCollector):
+        // - seq 3: cloned object with distinct reference (must dedupe by seq)
+        // - seq 4: identical object reference (must dedupe by ref + seq)
+        // - seq 5: genuine new live tool/result
+        emitSession(session as unknown as Session, {
+          seq: 3,
+          type: 'assistant/message',
+          data: {
+            turn: 3,
+            step: 1,
+            message: {
+              content: [
+                { type: 'text', text: '步骤 1（快照内）' },
+                { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+              ],
+            },
+          },
+        })
+        emitSession(session as unknown as Session, snapToolCall)
+        emitSession(session as unknown as Session, {
+          seq: 5,
+          type: 'tool/result',
+          data: {
+            turn: 3,
+            step: 1,
+            message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok-1' }] },
+          },
+        })
+        return [snapTurnStart, snapUserMsg, snapCommentary, snapToolCall] as unknown as SessionEvent[]
+      },
+    } as unknown as Session
+
+    const agent = {
+      session,
+      status: 'running',
+    } as unknown as Agent
+
+    const intermediates: string[] = []
+    const seenSeqs: number[] = []
+    const cotEvents: Array<{ type: string; text?: string; callId?: string }> = []
+
+    const pending = reattachTurnAndCollectReply(ctx, agent, {
+      targetTurn: 3,
+      expectedUserMessageId: 'u-boundary-1',
+      onIntermediate: (text) => {
+        intermediates.push(text)
+      },
+      onEventSeq: (seq) => {
+        seenSeqs.push(seq)
+      },
+      onCotEvent: (ev) => {
+        cotEvents.push({
+          type: ev.type,
+          ...('text' in ev ? { text: ev.text } : {}),
+          ...('callId' in ev ? { callId: ev.callId } : {}),
+        })
+      },
+    })
+
+    // Emit duplicate seq 5 after buffering switched to live streaming — must be ignored.
+    emitSession(session, {
+      seq: 5,
+      type: 'tool/result',
+      data: {
+        turn: 3,
+        step: 1,
+        message: { toolCallId: 'c1', content: [{ type: 'text', text: 'dup-5' }] },
+      },
+    })
+    emitSession(session, {
+      seq: 6,
+      type: 'assistant/message',
+      data: {
+        turn: 3,
+        step: 2,
+        message: {
+          content: [
+            { type: 'text', text: '步骤 2（实时）' },
+            { type: 'tool-call', id: 'c2', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    })
+    emitSession(session, {
+      seq: 7,
+      type: 'assistant/message',
+      data: {
+        turn: 3,
+        step: 3,
+        message: { content: [{ type: 'text', text: '边界去重最终结论' }] },
+      },
+    })
+    emitSession(session, {
+      seq: 8,
+      type: 'turn/end',
+      data: { turn: 3, reason: { kind: 'completed' } },
+    })
+
+    const result = await pending
+    expect(result).toEqual({
+      outcome: 'completed',
+      replyText: '边界去重最终结论',
+      turn: 3,
+      silencedByTool: false,
+    })
+    expect(intermediates).toEqual(['步骤 1（快照内）', '步骤 2（实时）'])
+    expect(seenSeqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    // CoT must only fire for live events (seq >= 5), never for replayed snapshot events or duplicates.
+    expect(cotEvents).toEqual([
+      { type: 'tool-result', callId: 'c1' },
+      { type: 'commentary-text', text: '步骤 2（实时）' },
+    ])
+    expect(listeners.get('session/event')?.size ?? 0).toBe(0)
+    expect(listeners.get('agent/assistant-stream')?.size ?? 0).toBe(0)
+  })
+
+  it('aborts immediately when cancelSignal fires during flushing and releases 100% of listeners, effects, timers, and turn claims', async () => {
+    const activeListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    let activeEffects = 0
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let bucket = activeListeners.get(name)
+        if (!bucket) {
+          bucket = new Set()
+          activeListeners.set(name, bucket)
+        }
+        bucket.add(fn)
+        return () => {
+          bucket!.delete(fn)
+        }
+      },
+      effect(factory: () => () => void) {
+        const teardown = factory()
+        activeEffects += 1
+        let disposed = false
+        return () => {
+          if (disposed) return
+          disposed = true
+          activeEffects -= 1
+          teardown()
+        }
+      },
+    } as unknown as Context
+
+    const session = { id: 'sess-cancel-flushing' } as Session
+    const emit = (ev: unknown) => {
+      for (const fn of [...(activeListeners.get('session/event') ?? [])]) {
+        fn(session, ev)
+      }
+    }
+
+    const shutdownCtrl = new AbortController()
+    const cancelCtrl = new AbortController()
+    const addShutdownSpy = vi.spyOn(shutdownCtrl.signal, 'addEventListener')
+    const removeShutdownSpy = vi.spyOn(shutdownCtrl.signal, 'removeEventListener')
+    const addCancelSpy = vi.spyOn(cancelCtrl.signal, 'addEventListener')
+    const removeCancelSpy = vi.spyOn(cancelCtrl.signal, 'removeEventListener')
+
+    let unblockFirstIntermediate!: () => void
+    const firstIntermediateBlocked = new Promise<void>((resolve) => {
+      unblockFirstIntermediate = resolve
+    })
+    const dispatchedIntermediates: string[] = []
+    let cancelCalls = 0
+
+    const agent = {
+      session,
+      cancel() {
+        cancelCalls += 1
+      },
+      followup(msg: { id?: string }) {
+        emit({ seq: 1, type: 'turn/start', data: { turn: 1 } })
+        emit({ seq: 2, type: 'user/message', data: { id: msg.id, source: { kind: 'user' } } })
+        emit({
+          seq: 3,
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              content: [
+                { type: 'text', text: '阻塞中的中间消息 1' },
+                { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+              ],
+            },
+          },
+        })
+        emit({
+          seq: 4,
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 2,
+            message: {
+              content: [
+                { type: 'text', text: '排队中的中间消息 2' },
+                { type: 'tool-call', id: 'c2', name: 'bash', arguments: '{}' },
+              ],
+            },
+          },
+        })
+        emit({
+          seq: 5,
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 3,
+            message: { content: [{ type: 'text', text: '最终回复（应被撤回取消）' }] },
+          },
+        })
+        // Turn completes while intermediate #1 is still awaiting `firstIntermediateBlocked` -> collector enters `flushing`.
+        emit({ seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    } as unknown as Agent
+
+    const runPromise = runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: 'go' }], {
+      signal: shutdownCtrl.signal,
+      cancelSignal: cancelCtrl.signal,
+      onCotEvent: () => {},
+      onIntermediate: async (text) => {
+        dispatchedIntermediates.push(text)
+        if (text === '阻塞中的中间消息 1') {
+          await firstIntermediateBlocked
+        }
+      },
+    })
+
+    await Promise.resolve()
+    // Collector is in `flushing`: stream listeners, effect, and shutdown signal are already detached,
+    // while cancelSignal stays armed until settled.
+    expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
+    expect(activeListeners.get('agent/assistant-stream')?.size ?? 0).toBe(0)
+    expect(activeEffects).toBe(0)
+    expect(addShutdownSpy).toHaveBeenCalledTimes(1)
+    expect(removeShutdownSpy).toHaveBeenCalledTimes(1)
+    expect(addCancelSpy).toHaveBeenCalledTimes(1)
+    expect(removeCancelSpy).toHaveBeenCalledTimes(0)
+
+    // Fire cancelSignal BEFORE unblocking intermediate #1 -> must reject immediately!
+    cancelCtrl.abort(new TurnAbortedError('recalled', '消息在 flushing 阶段被撤回'))
+    await expect(runPromise).rejects.toMatchObject({
+      name: 'TurnAbortedError',
+      kind: 'recalled',
+      message: '消息在 flushing 阶段被撤回',
+    })
+
+    // 100% listener cleanup & no redundant agent.cancel after turn/end.
+    expect(removeCancelSpy).toHaveBeenCalledTimes(1)
+    expect(cancelCalls).toBe(0)
+
+    // Unblock intermediate #1 and confirm queued intermediate #2 is skipped because turn was cancelled.
+    unblockFirstIntermediate()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(dispatchedIntermediates).toEqual(['阻塞中的中间消息 1'])
+
+    // Verify the session turn claim was cleanly released by running another turn on the same (sessionId, turn=1).
+    const retryAgent = {
+      session,
+      followup(msg: { id?: string }) {
+        emit({ seq: 10, type: 'turn/start', data: { turn: 1 } })
+        emit({ seq: 11, type: 'user/message', data: { id: msg.id, source: { kind: 'user' } } })
+        emit({
+          seq: 12,
+          type: 'assistant/message',
+          data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: '新轮次正常完成' }] } },
+        })
+        emit({ seq: 13, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    } as unknown as Agent
+    await expect(
+      runTurnAndCollectReply(ctx, retryAgent, [{ type: 'text', text: 'next' }]),
+    ).resolves.toBe('新轮次正常完成')
+    expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
+    expect(activeEffects).toBe(0)
+  })
+
+  it('aborts reattachTurnAndCollectReply immediately when cancelSignal fires during flushing and cleans up listeners', async () => {
+    const activeListeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const ctx = {
+      on(name: string, fn: (...args: unknown[]) => void) {
+        let bucket = activeListeners.get(name)
+        if (!bucket) {
+          bucket = new Set()
+          activeListeners.set(name, bucket)
+        }
+        bucket.add(fn)
+        return () => {
+          bucket!.delete(fn)
+        }
+      },
+    } as unknown as Context
+
+    const cancelCtrl = new AbortController()
+    const removeCancelSpy = vi.spyOn(cancelCtrl.signal, 'removeEventListener')
+    let unblockIntermediate!: () => void
+    const intermediateGate = new Promise<void>((resolve) => {
+      unblockIntermediate = resolve
+    })
+
+    const session = {
+      id: 'sess-reattach-cancel-flushing',
+      snapshotEvents: () =>
+        [
+          { seq: 1, type: 'turn/start', data: { turn: 4 } },
+          { seq: 2, type: 'user/message', data: { id: 'u-rcf', source: { kind: 'user' } } },
+          {
+            seq: 3,
+            type: 'assistant/message',
+            data: {
+              turn: 4,
+              step: 1,
+              message: {
+                content: [
+                  { type: 'text', text: '重放期中间消息' },
+                  { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+                ],
+              },
+            },
+          },
+          {
+            seq: 4,
+            type: 'assistant/message',
+            data: { turn: 4, step: 2, message: { content: [{ type: 'text', text: '终态回复' }] } },
+          },
+          { seq: 5, type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } },
+        ] as unknown as SessionEvent[],
+    } as unknown as Session
+
+    const reattachPromise = reattachTurnAndCollectReply(
+      ctx,
+      { session, status: 'idle' } as unknown as Agent,
+      {
+        targetTurn: 4,
+        expectedUserMessageId: 'u-rcf',
+        cancelSignal: cancelCtrl.signal,
+        onIntermediate: async () => {
+          await intermediateGate
+        },
+      },
+    )
+
+    await Promise.resolve()
+    cancelCtrl.abort(new TurnAbortedError('recalled', 'reattach flushing cancelled'))
+    await expect(reattachPromise).rejects.toMatchObject({
+      name: 'TurnAbortedError',
+      kind: 'recalled',
+    })
+    expect(removeCancelSpy).toHaveBeenCalledTimes(1)
+    expect(activeListeners.get('session/event')?.size ?? 0).toBe(0)
+    unblockIntermediate()
   })
 })

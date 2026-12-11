@@ -1,21 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto'
-import {
-  chmodSync,
-  copyFileSync,
-  cpSync,
-  existsSync,
-  linkSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import {
   AcpRuntimeClient,
   isAcpAuthError,
@@ -28,22 +14,41 @@ import {
 } from '@workmate/runtime-acp'
 import type { ExternalRuntimeProfile } from '../types.js'
 import { readAgyExitLogDiagnostics } from './agy-crash-diagnostics.js'
+import {
+  buildAgyIsolatedAppDataDirName,
+  hasAgyDataDirFlag,
+  migrateLegacyAgySession,
+  resolveAgyGeminiDir,
+  resolveDefaultInstanceScopeKey,
+  shouldSyncAgyOAuthToken,
+  syncAgyBaseSettings,
+  syncAgyOAuthToken,
+  type AgyIsolationTarget,
+} from './agy-isolation.js'
 import { computeRuntimeEnvFingerprint, type ExternalRuntimeSpec } from './config.js'
 import { resolveRuntimeLaunchPlan, type ResolvedRuntimeLaunchPlan } from './profile-resolver.js'
 
+export {
+  buildAgyIsolatedAppDataDirName,
+  hasAgyDataDirFlag,
+  migrateLegacyAgySession,
+  resolveAgyGeminiDir,
+  resolveDefaultInstanceScopeKey,
+  syncAgyBaseSettings,
+  syncAgyOAuthToken,
+  type AgyIsolationTarget,
+}
+
 const DEFAULT_POOL_IDLE_EVICT_MS = 15 * 60_000
 const DEFAULT_SOFT_DRAIN_GRACE_MS = 3_000
+export const DEFAULT_SOFT_BORROW_MAX_WINDOW_MS = 5 * 60_000
 const DEFAULT_HARD_DRAIN_TIMEOUT_MS = 60_000
 const DEFAULT_DRAIN_WARN_AFTER_MS = 5_000
 const DEFAULT_UNCLAIMED_CRASH_CANCEL_GRACE_MS = 400
 const MAX_UNCLAIMED_CRASH_SESSIONS_PER_KEY = 32
 const UNCLAIMED_CRASH_SESSION_TTL_MS = 30 * 60_000
 const LEGACY_PREDECESSOR_POLL_MS = 100
-const AGY_DATA_DIR_FLAGS = new Set(['--app-data-dir', '--app_data_dir', '--gemini-dir', '--gemini_dir'])
-const AGY_OAUTH_TOKEN_FILENAME = 'antigravity-oauth-token'
-const AGY_OAUTH_METHOD_RE = /^oauth(?:[-_]|$)/i
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
-const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 /**
  * Capability generation of `AcpRuntimePool` / `AcpSessionHandle` handed off across
@@ -77,263 +82,6 @@ export function detectAcpExecutorError(text: string): string | undefined {
   const match = EXECUTOR_ERROR_BANNER_RE.exec(trimmed)
   if (!match?.[1]) return undefined
   return `agent executor error: ${match[1].trim()}`
-}
-
-/** True when args already configure an explicit Antigravity data or gemini directory. */
-export function hasAgyDataDirFlag(args: readonly string[]): boolean {
-  for (const raw of args) {
-    const token = raw.trim()
-    if (AGY_DATA_DIR_FLAGS.has(token)) return true
-    const eqIdx = token.indexOf('=')
-    if (eqIdx > 0 && AGY_DATA_DIR_FLAGS.has(token.slice(0, eqIdx))) return true
-  }
-  return false
-}
-
-function sanitizeSegment(raw: string): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32)
-  return cleaned || 'default'
-}
-
-/**
- * Build a relative `--app-data-dir` subdirectory name under `~/.gemini/` scoped
- * to `(instanceScope, profileId)` so each pooled Antigravity ACP server owns an
- * exclusive trajectory/summary store without cross-process revival collisions.
- */
-export function buildAgyIsolatedAppDataDirName(
-  scopeKey: string,
-  profileId?: string,
-  ephemeralTag?: string,
-): string {
-  const normalizedScope = resolve(scopeKey)
-  const scopeHash = createHash('sha256').update(normalizedScope).digest('hex').slice(0, 8)
-  const profileSlug = sanitizeSegment(profileId ?? 'default')
-  if (ephemeralTag) {
-    return `dsh-agy-probe-${scopeHash}-${profileSlug}-${sanitizeSegment(ephemeralTag)}`
-  }
-  return `dsh-agy-${scopeHash}-${profileSlug}`
-}
-
-export function resolveAgyGeminiDir(env: NodeJS.ProcessEnv = process.env): string {
-  const userHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
-  return join(userHome, '.gemini')
-}
-
-/**
- * Mirror host `~/.gemini/antigravity-cli/settings.json` into an isolated pool's
- * `appDataDir` (read-only copy) so global permissions, `allowNonWorkspaceAccess`,
- * and `trustedWorkspaces` stay intact while profile `--settings` overlays cleanly.
- */
-export function syncAgyBaseSettings(geminiDir: string, appDataDirName: string): void {
-  const hostSettingsPath = join(geminiDir, 'antigravity-cli', 'settings.json')
-  if (!existsSync(hostSettingsPath)) return
-  try {
-    const sourceContent = readFileSync(hostSettingsPath, 'utf8')
-    const targetDir = join(geminiDir, appDataDirName)
-    const targetPath = join(targetDir, 'settings.json')
-    if (existsSync(targetPath)) {
-      const existing = readFileSync(targetPath, 'utf8')
-      if (existing === sourceContent) return
-    }
-    mkdirSync(targetDir, { recursive: true })
-    writeFileSync(targetPath, sourceContent, { mode: 0o600 })
-  } catch {
-    // Non-fatal: Antigravity falls back to defaults if settings cannot be mirrored.
-  }
-}
-
-function shouldSyncAgyOAuthToken(authMethodId?: string): boolean {
-  const clean = authMethodId?.trim()
-  return !clean || AGY_OAUTH_METHOD_RE.test(clean)
-}
-
-/**
- * Atomically mirror host `~/.gemini/antigravity-cli/antigravity-oauth-token` into
- * an isolated OAuth `agy` app-data-dir when the isolated copy is missing, empty, or
- * older than the host token. Preserves the source `mtime` so newer tokens refreshed
- * inside the isolated pool are never overwritten by an older host copy.
- */
-export function syncAgyOAuthToken(geminiDir: string, appDataDirName: string): boolean {
-  if (!appDataDirName || appDataDirName === 'antigravity-cli') return false
-  const hostTokenPath = join(geminiDir, 'antigravity-cli', AGY_OAUTH_TOKEN_FILENAME)
-  if (!isRegularFile(hostTokenPath)) return false
-
-  let tmpPath: string | undefined
-  try {
-    const sourceStat = statSync(hostTokenPath)
-    if (sourceStat.size === 0) return false
-    const sourceBuf = readFileSync(hostTokenPath)
-    if (sourceBuf.length === 0) return false
-
-    const targetDir = join(geminiDir, appDataDirName)
-    const targetPath = join(targetDir, AGY_OAUTH_TOKEN_FILENAME)
-    if (isRegularFile(targetPath)) {
-      const targetStat = statSync(targetPath)
-      const targetBuf = readFileSync(targetPath)
-      if (targetBuf.equals(sourceBuf)) return false
-      if (targetBuf.length > 0 && targetStat.mtimeMs >= sourceStat.mtimeMs) return false
-    }
-
-    mkdirSync(targetDir, { recursive: true })
-    tmpPath = join(
-      targetDir,
-      `.${AGY_OAUTH_TOKEN_FILENAME}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`,
-    )
-    writeFileSync(tmpPath, sourceBuf, { mode: 0o600 })
-    chmodSync(tmpPath, 0o600)
-    try {
-      utimesSync(tmpPath, sourceStat.atime, sourceStat.mtime)
-    } catch {
-      // Non-fatal: keep file synced even on filesystems that reject utimes.
-    }
-    renameSync(tmpPath, targetPath)
-    tmpPath = undefined
-    return true
-  } catch {
-    // Non-fatal: Antigravity falls back to OS keyring or reports auth_required.
-    if (tmpPath) {
-      rmSync(tmpPath, { force: true })
-    }
-    return false
-  }
-}
-
-function isRegularFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile()
-  } catch {
-    return false
-  }
-}
-
-function isDirectory(dirPath: string): boolean {
-  try {
-    return statSync(dirPath).isDirectory()
-  } catch {
-    return false
-  }
-}
-
-function copyFileAtomicallyIfMissing(srcPath: string, dstPath: string, mode?: number): boolean {
-  if (existsSync(dstPath) || !isRegularFile(srcPath)) return false
-  const tmpPath = `${dstPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-  try {
-    copyFileSync(srcPath, tmpPath)
-    if (mode !== undefined) {
-      chmodSync(tmpPath, mode)
-    }
-    try {
-      linkSync(tmpPath, dstPath)
-      unlinkSync(tmpPath)
-      return true
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code
-      if (code === 'EEXIST') {
-        rmSync(tmpPath, { force: true })
-        return false
-      }
-      if (!existsSync(dstPath)) {
-        renameSync(tmpPath, dstPath)
-        return true
-      }
-      rmSync(tmpPath, { force: true })
-      return false
-    }
-  } catch (err) {
-    rmSync(tmpPath, { force: true })
-    throw err
-  }
-}
-
-function copyDirectoryIfMissing(srcDir: string, dstDir: string): void {
-  if (existsSync(dstDir) || !isDirectory(srcDir)) return
-  const tmpDir = `${dstDir}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-  try {
-    cpSync(srcDir, tmpDir, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true })
-    if (existsSync(dstDir)) {
-      rmSync(tmpDir, { recursive: true, force: true })
-      return
-    }
-    renameSync(tmpDir, dstDir)
-  } catch (err) {
-    rmSync(tmpDir, { recursive: true, force: true })
-    const code = (err as NodeJS.ErrnoException).code
-    if (code === 'EEXIST' || code === 'ENOTEMPTY') return
-    throw err
-  }
-}
-
-/**
- * Copy a single legacy Antigravity session from `~/.gemini/antigravity-cli/`
- * into an isolated pool `appDataDir` on demand when resuming a pre-isolation
- * session. Leaves host originals untouched, skips active WAL-locked DBs, and
- * never overwrites an existing session in the target pool directory.
- */
-export function migrateLegacyAgySession(
-  geminiDir: string,
-  appDataDirName: string,
-  sessionId: string,
-  logger?: (message: string) => void,
-): boolean {
-  const cleanId = sessionId.trim()
-  if (!SAFE_AGY_SESSION_ID_RE.test(cleanId) || cleanId.includes('..')) return false
-
-  const legacyDir = resolve(geminiDir, 'antigravity-cli')
-  const targetDir = resolve(geminiDir, appDataDirName)
-  if (legacyDir === targetDir) return false
-
-  const srcDb = join(legacyDir, 'conversations', `${cleanId}.db`)
-  const dstDb = join(targetDir, 'conversations', `${cleanId}.db`)
-  if (existsSync(dstDb) || !isRegularFile(srcDb)) return false
-
-  if (existsSync(`${srcDb}-wal`) || existsSync(`${srcDb}-shm`)) {
-    logger?.(
-      `agy pool skipped migrating legacy session ${cleanId}: source database has active WAL/SHM files`,
-    )
-    return false
-  }
-
-  try {
-    mkdirSync(join(targetDir, 'conversations'), { recursive: true })
-    const copiedDb = copyFileAtomicallyIfMissing(srcDb, dstDb, 0o600)
-    if (!copiedDb) return false
-
-    const srcAnnotation = join(legacyDir, 'annotations', `${cleanId}.pbtxt`)
-    const dstAnnotation = join(targetDir, 'annotations', `${cleanId}.pbtxt`)
-    if (isRegularFile(srcAnnotation) && !existsSync(dstAnnotation)) {
-      mkdirSync(join(targetDir, 'annotations'), { recursive: true })
-      copyFileAtomicallyIfMissing(srcAnnotation, dstAnnotation)
-    }
-
-    const srcBrain = join(legacyDir, 'brain', cleanId)
-    const dstBrain = join(targetDir, 'brain', cleanId)
-    if (isDirectory(srcBrain) && !existsSync(dstBrain)) {
-      mkdirSync(join(targetDir, 'brain'), { recursive: true })
-      copyDirectoryIfMissing(srcBrain, dstBrain)
-    }
-
-    logger?.(`agy pool migrated legacy session ${cleanId} into isolated app-data-dir ${appDataDirName}`)
-    return true
-  } catch (err) {
-    logger?.(
-      `agy pool failed to migrate legacy session ${cleanId}: ${err instanceof Error ? err.message : String(err)}`,
-    )
-    return false
-  }
-}
-
-export function resolveDefaultInstanceScopeKey(dataDir?: string, env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = dataDir?.trim()
-  if (explicit) return resolve(explicit)
-  const homeBase = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
-  const workmateHome =
-    env.WORKMATE_HOME?.trim() || env.DSH_HOME?.trim() || join(homeBase, '.workmate')
-  return resolve(workmateHome, 'external-agents')
 }
 
 function poolKeyFor(runtimeId: string, profileId?: string): string {
@@ -376,6 +124,14 @@ export interface AcpRuntimePoolOptions {
    */
   readonly softDrainGraceMs?: number
   /**
+   * Hard upper bound (ms) from when a pool entry first entered soft retirement during
+   * which new sessions may still soft-borrow it (`borrowedFromRetiring: true`). Once
+   * exhausted, new sessions stop soft-borrowing and wait for active work to drain so
+   * the retiring process exits cleanly under continuous traffic. Defaults to 5 minutes
+   * (`300_000`); `<= 0` disables soft-borrowing immediately.
+   */
+  readonly softBorrowMaxWindowMs?: number
+  /**
    * Upper bound (ms) to wait for a hard-retiring process (e.g. `invalidateProfile` or
    * incompatible legacy predecessor) to drain before failing with an actionable error.
    * `<= 0` disables the timeout (still abortable via `AbortSignal` and `disposeAll`).
@@ -403,11 +159,6 @@ export interface AcpRuntimePoolOptions {
   readonly knownProfileIds?: readonly string[]
 }
 
-interface AgyIsolationTarget {
-  readonly geminiDir: string
-  readonly appDataDirName: string
-}
-
 interface PoolEntry {
   readonly key: string
   readonly profile?: ExternalRuntimeProfile
@@ -419,6 +170,7 @@ interface PoolEntry {
   crashCleanupTimer?: ReturnType<typeof setTimeout>
   bootCleanupScheduled?: boolean
   retired: boolean
+  retiredAtMs?: number
   retireMode?: EntryRetireMode
   closing?: Promise<void>
   drainPromise?: Promise<void>
@@ -508,6 +260,7 @@ export class AcpRuntimePool {
   private readonly instanceScopeKey: string
   private idleEvictMs: number
   private readonly softDrainGraceMs: number
+  private readonly softBorrowMaxWindowMs: number
   private readonly hardDrainTimeoutMs: number
   private readonly drainWarnAfterMs: number
   private readonly unclaimedCrashCancelGraceMs: number
@@ -524,7 +277,9 @@ export class AcpRuntimePool {
   private readonly openingSessions = new Set<string>()
   private predecessorPool?: AcpRuntimePool
   private predecessorRetireMode: EntryRetireMode = 'hard'
+  private predecessorAttachedAtMs?: number
   private readonly predecessorDrainsByKey = new Map<string, Promise<void>>()
+  private readonly predecessorRetiredAtByKey = new Map<string, number>()
   private legacyPredecessorDrain?: Promise<void>
   private predecessorPollTimer?: ReturnType<typeof setTimeout>
   private wakePredecessorPoll?: () => void
@@ -536,6 +291,10 @@ export class AcpRuntimePool {
     this.instanceScopeKey = options.instanceScopeKey
     this.idleEvictMs = options.idleEvictMs ?? DEFAULT_POOL_IDLE_EVICT_MS
     this.softDrainGraceMs = Math.max(0, options.softDrainGraceMs ?? DEFAULT_SOFT_DRAIN_GRACE_MS)
+    this.softBorrowMaxWindowMs =
+      options.softBorrowMaxWindowMs !== undefined
+        ? Math.max(0, options.softBorrowMaxWindowMs)
+        : DEFAULT_SOFT_BORROW_MAX_WINDOW_MS
     this.hardDrainTimeoutMs = options.hardDrainTimeoutMs ?? DEFAULT_HARD_DRAIN_TIMEOUT_MS
     this.drainWarnAfterMs = Math.max(0, options.drainWarnAfterMs ?? DEFAULT_DRAIN_WARN_AFTER_MS)
     this.unclaimedCrashCancelGraceMs = Math.max(
@@ -602,6 +361,44 @@ export class AcpRuntimePool {
   /** True while this pool is still waiting on a whole-pool legacy (<= v4) predecessor drain. */
   hasLegacyPredecessorDrain(): boolean {
     return Boolean(this.legacyPredecessorDrain)
+  }
+
+  private getPredecessorRetiredAtMs(key: string): number | undefined {
+    return (
+      this.predecessorRetiredAtByKey.get(key) ??
+      (this.legacyPredecessorDrain ? this.predecessorAttachedAtMs : undefined)
+    )
+  }
+
+  /**
+   * Returns the immutable timestamp when `key` first entered retirement (either in this pool
+   * or an attached predecessor chain), enabling next-generation pools to honor the original
+   * `softBorrowMaxWindowMs` budget across chained hot-reloads.
+   */
+  getEntryRetiredAtMs(key: string): number | undefined {
+    const entry = this.entries.get(key)
+    const entryRetiredAt = entry?.retired ? entry.retiredAtMs : undefined
+    const predRetiredAt = this.getPredecessorRetiredAtMs(key)
+    if (entryRetiredAt !== undefined && predRetiredAt !== undefined) {
+      return Math.min(entryRetiredAt, predRetiredAt)
+    }
+    return entryRetiredAt ?? predRetiredAt
+  }
+
+  private isSoftBorrowBudgetExhausted(
+    entry: Pick<PoolEntry, 'retiredAtMs'>,
+    nowMs = Date.now(),
+  ): boolean {
+    if (this.softBorrowMaxWindowMs <= 0) return true
+    if (entry.retiredAtMs === undefined) return false
+    return nowMs - entry.retiredAtMs >= this.softBorrowMaxWindowMs
+  }
+
+  private isPredecessorSoftBorrowBudgetExhausted(key: string, nowMs = Date.now()): boolean {
+    if (this.softBorrowMaxWindowMs <= 0) return true
+    const retiredAtMs = this.getPredecessorRetiredAtMs(key)
+    if (retiredAtMs === undefined) return false
+    return nowMs - retiredAtMs >= this.softBorrowMaxWindowMs
   }
 
   /**
@@ -732,6 +529,7 @@ export class AcpRuntimePool {
   ): Promise<OpenedPooledSession | undefined> {
     if (this.disposed || signal?.aborted) return undefined
     const key = poolKeyFor(this.spec.id, profile?.id)
+    const effectiveLogger = logger ?? this.logger
     const entry = this.entries.get(key)
     if (
       entry &&
@@ -740,8 +538,17 @@ export class AcpRuntimePool {
       !entry.closing &&
       entry.client.isConnected
     ) {
+      const nowMs = Date.now()
+      if (this.isSoftBorrowBudgetExhausted(entry, nowMs)) {
+        const elapsedMs =
+          entry.retiredAtMs !== undefined ? Math.max(0, nowMs - entry.retiredAtMs) : 0
+        effectiveLogger(
+          `[workmate-runtimes] ACP pool "${key}" soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms${formatEntryActivity(entry)}; declining soft-borrow to let retiring process drain`,
+        )
+        return undefined
+      }
       try {
-        return await this.openOnEntry(entry, startOptions, logger ?? this.logger, true, signal)
+        return await this.openOnEntry(entry, startOptions, effectiveLogger, true, signal)
       } catch (err) {
         if (!entry.client.isConnected || Boolean(entry.closing)) {
           return undefined
@@ -764,7 +571,16 @@ export class AcpRuntimePool {
       this.predecessorRetireMode === 'soft' &&
       typeof pred.openSessionOnRetiringEntry === 'function'
     ) {
-      return await pred.openSessionOnRetiringEntry(profile, startOptions, logger, signal)
+      const nowMs = Date.now()
+      if (this.isPredecessorSoftBorrowBudgetExhausted(key, nowMs)) {
+        const retiredAtMs = this.getPredecessorRetiredAtMs(key)
+        const elapsedMs = retiredAtMs !== undefined ? Math.max(0, nowMs - retiredAtMs) : 0
+        effectiveLogger(
+          `[workmate-runtimes] ACP pool "${key}" predecessor soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms; declining soft-borrow to let predecessor drain`,
+        )
+        return undefined
+      }
+      return await pred.openSessionOnRetiringEntry(profile, startOptions, effectiveLogger, signal)
     }
     return undefined
   }
@@ -887,7 +703,9 @@ export class AcpRuntimePool {
     this.wakePredecessorPoll = undefined
     const predecessor = this.predecessorPool
     this.predecessorPool = undefined
+    this.predecessorAttachedAtMs = undefined
     this.predecessorDrainsByKey.clear()
+    this.predecessorRetiredAtByKey.clear()
     this.legacyPredecessorDrain = undefined
     this.unclaimedCrashSessions.clear()
     this.openingSessions.clear()
@@ -896,6 +714,7 @@ export class AcpRuntimePool {
     await Promise.all([
       ...current.map((entry) => {
         entry.retired = true
+        entry.retiredAtMs ??= Date.now()
         entry.retireMode = 'hard'
         this.clearIdleTimer(entry)
         this.clearCrashCleanupTimer(entry)
@@ -908,8 +727,14 @@ export class AcpRuntimePool {
   }
 
   private markEntryRetired(entry: PoolEntry, mode: EntryRetireMode): Promise<void> {
-    entry.retired = true
-    // Never downgrade an explicit hard retirement (e.g. profile credential edit) to soft.
+    if (!entry.retired) {
+      entry.retired = true
+      entry.retiredAtMs = Date.now()
+    } else if (entry.retiredAtMs === undefined) {
+      entry.retiredAtMs = Date.now()
+    }
+    // Never downgrade an explicit hard retirement (e.g. profile credential edit) to soft,
+    // and never reset `retiredAtMs` on repeated soft retirements (prevents livelock).
     entry.retireMode = entry.retireMode === 'hard' || mode === 'hard' ? 'hard' : 'soft'
     this.clearIdleTimer(entry)
     if (entry.closing) {
@@ -925,7 +750,9 @@ export class AcpRuntimePool {
     predecessor: AcpRuntimePool,
     knownProfileIds: readonly string[],
   ): void {
+    const attachedAtMs = Date.now()
     this.predecessorPool = predecessor
+    this.predecessorAttachedAtMs = attachedAtMs
     const predVersion = (predecessor as { readonly protocolVersion?: number }).protocolVersion ?? 1
     // v3+ pools already provide `steerTurn`, identity-shims PATH, and `rebindConfig`,
     // so healthy running entries can be safely soft-borrowed during long-task drains.
@@ -938,6 +765,7 @@ export class AcpRuntimePool {
         .finally(() => {
           if (this.predecessorPool === predecessor) {
             this.predecessorPool = undefined
+            this.predecessorAttachedAtMs = undefined
           }
           this.legacyPredecessorDrain = undefined
         })
@@ -947,6 +775,7 @@ export class AcpRuntimePool {
     const perKeyCapable = predecessor as {
       retireAllEntriesByKey?: (mode?: EntryRetireMode) => ReadonlyMap<string, Promise<void>>
       hasLegacyPredecessorDrain?: () => boolean
+      getEntryRetiredAtMs?: (key: string) => number | undefined
     }
     const hasLegacyChain =
       typeof perKeyCapable.hasLegacyPredecessorDrain === 'function' &&
@@ -959,11 +788,23 @@ export class AcpRuntimePool {
       }
       const trackedTasks: Promise<void>[] = []
       for (const [key, rawDrain] of perKeyDrains.entries()) {
+        const inheritedRetiredAt =
+          typeof perKeyCapable.getEntryRetiredAtMs === 'function'
+            ? perKeyCapable.getEntryRetiredAtMs(key)
+            : undefined
+        const effectiveRetiredAt =
+          inheritedRetiredAt !== undefined
+            ? Math.min(attachedAtMs, inheritedRetiredAt)
+            : attachedAtMs
+        if (!this.predecessorRetiredAtByKey.has(key)) {
+          this.predecessorRetiredAtByKey.set(key, effectiveRetiredAt)
+        }
         const tracked = rawDrain
           .catch(() => {})
           .finally(() => {
             if (this.predecessorDrainsByKey.get(key) === tracked) {
               this.predecessorDrainsByKey.delete(key)
+              this.predecessorRetiredAtByKey.delete(key)
             }
           })
         this.predecessorDrainsByKey.set(key, tracked)
@@ -976,6 +817,7 @@ export class AcpRuntimePool {
           }
           if (this.predecessorPool === predecessor) {
             this.predecessorPool = undefined
+            this.predecessorAttachedAtMs = undefined
           }
         })()
       })
@@ -1023,6 +865,7 @@ export class AcpRuntimePool {
     } finally {
       if (this.predecessorPool === predecessor) {
         this.predecessorPool = undefined
+        this.predecessorAttachedAtMs = undefined
       }
       this.legacyPredecessorDrain = undefined
     }
@@ -1135,14 +978,40 @@ export class AcpRuntimePool {
       Boolean(pred && !pred.isDisposed && typeof pred.openSessionOnRetiringEntry === 'function')
 
     if (canSoftBorrow && pred) {
-      const grace = await this.waitForSoftDrainGrace(keyDrain, key, 'predecessor pool drain', signal)
-      if (grace === 'settled') return { outcome: 'retry' }
-      const borrowed = await pred.openSessionOnRetiringEntry(profile, startOptions, logger, signal)
-      if (borrowed) {
+      if (this.isPredecessorSoftBorrowBudgetExhausted(key)) {
+        const retiredAtMs = this.getPredecessorRetiredAtMs(key)
+        const elapsedMs = retiredAtMs !== undefined ? Math.max(0, Date.now() - retiredAtMs) : 0
         logger(
-          `[workmate-runtimes] ACP pool "${key}" predecessor still draining active work after ${this.softDrainGraceMs}ms; temporarily reusing healthy retiring process so new session is not blocked`,
+          `[workmate-runtimes] ACP pool "${key}" predecessor soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms; waiting for predecessor to drain before launching next generation`,
         )
-        return { outcome: 'borrowed', session: borrowed }
+      } else {
+        const grace = await this.waitForSoftDrainGrace(
+          keyDrain,
+          key,
+          'predecessor pool drain',
+          signal,
+        )
+        if (grace === 'settled') return { outcome: 'retry' }
+        if (this.isPredecessorSoftBorrowBudgetExhausted(key)) {
+          const retiredAtMs = this.getPredecessorRetiredAtMs(key)
+          const elapsedMs = retiredAtMs !== undefined ? Math.max(0, Date.now() - retiredAtMs) : 0
+          logger(
+            `[workmate-runtimes] ACP pool "${key}" predecessor soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms; waiting for predecessor to drain before launching next generation`,
+          )
+        } else {
+          const borrowed = await pred.openSessionOnRetiringEntry(
+            profile,
+            startOptions,
+            logger,
+            signal,
+          )
+          if (borrowed) {
+            logger(
+              `[workmate-runtimes] ACP pool "${key}" predecessor still draining active work after ${this.softDrainGraceMs}ms; temporarily reusing healthy retiring process so new session is not blocked`,
+            )
+            return { outcome: 'borrowed', session: borrowed }
+          }
+        }
       }
     }
 
@@ -1184,25 +1053,44 @@ export class AcpRuntimePool {
 
     const drainTask = this.ensureDrainPromise(entry)
     if (entry.retireMode === 'soft' && entry.client.isConnected) {
-      const grace = await this.waitForSoftDrainGrace(drainTask, entry.key, 'retiring pool entry', signal)
-      if (grace === 'settled') return { outcome: 'retry' }
-      if (
-        entry.retireMode === 'soft' &&
-        !entry.closing &&
-        entry.client.isConnected &&
-        this.entries.get(entry.key) === entry
-      ) {
-        try {
-          const session = await this.openOnEntry(entry, startOptions, logger, true, signal)
+      if (this.isSoftBorrowBudgetExhausted(entry)) {
+        const elapsedMs =
+          entry.retiredAtMs !== undefined ? Math.max(0, Date.now() - entry.retiredAtMs) : 0
+        logger(
+          `[workmate-runtimes] ACP pool "${entry.key}" soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms${formatEntryActivity(entry)}; waiting for retiring process to drain`,
+        )
+      } else {
+        const grace = await this.waitForSoftDrainGrace(
+          drainTask,
+          entry.key,
+          'retiring pool entry',
+          signal,
+        )
+        if (grace === 'settled') return { outcome: 'retry' }
+        if (this.isSoftBorrowBudgetExhausted(entry)) {
+          const elapsedMs =
+            entry.retiredAtMs !== undefined ? Math.max(0, Date.now() - entry.retiredAtMs) : 0
           logger(
-            `[workmate-runtimes] ACP pool "${entry.key}" still draining active work after ${this.softDrainGraceMs}ms${formatEntryActivity(entry)}; temporarily reusing healthy retiring process so new session is not blocked`,
+            `[workmate-runtimes] ACP pool "${entry.key}" soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms${formatEntryActivity(entry)}; waiting for retiring process to drain`,
           )
-          return { outcome: 'borrowed', session }
-        } catch (err) {
-          if (!entry.client.isConnected || Boolean(entry.closing)) {
-            return { outcome: 'retry' }
+        } else if (
+          entry.retireMode === 'soft' &&
+          !entry.closing &&
+          entry.client.isConnected &&
+          this.entries.get(entry.key) === entry
+        ) {
+          try {
+            const session = await this.openOnEntry(entry, startOptions, logger, true, signal)
+            logger(
+              `[workmate-runtimes] ACP pool "${entry.key}" still draining active work after ${this.softDrainGraceMs}ms${formatEntryActivity(entry)}; temporarily reusing healthy retiring process so new session is not blocked`,
+            )
+            return { outcome: 'borrowed', session }
+          } catch (err) {
+            if (!entry.client.isConnected || Boolean(entry.closing)) {
+              return { outcome: 'retry' }
+            }
+            throw err
           }
-          throw err
         }
       }
     }
@@ -1316,6 +1204,7 @@ export class AcpRuntimePool {
           isAuthRequired(err))
       if (shouldEvictEntry) {
         entry.retired = true
+        entry.retiredAtMs ??= Date.now()
         entry.retireMode = 'hard'
         await this.closeEntry(entry)
       } else {
@@ -1467,6 +1356,7 @@ export class AcpRuntimePool {
     }
     if (!entry.closing) {
       entry.retired = true
+      entry.retiredAtMs ??= Date.now()
       entry.retireMode = 'hard'
       void this.closeEntry(entry)
     }
