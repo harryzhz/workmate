@@ -57,10 +57,13 @@ const SAFE_AGY_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
  * after a bounded grace window so long-running turns never starve new sessions,
  * and enforces abortable drain waits with timeout & diagnostics; v6 retrieves
  * per-PID `agy` server log tails on empty-stderr crashes, evicts crashed entries
- * immediately, and tracks/cancels unclaimed crashed sessions on replacement boot)
+ * immediately, and tracks/cancels unclaimed crashed sessions on replacement boot;
+ * v7 tracks `pendingOpenCount` across session handshakes, eliminates pre-open
+ * microtask windows in `openSession()` so cold/idle entries cannot be prematurely
+ * closed or orphaned mid-handshake, and unifies busy checks via `isEntryBusy()`)
  * so older pools drain gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 6
+export const ACP_POOL_PROTOCOL_VERSION = 7
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain
@@ -671,15 +674,17 @@ export class AcpRuntimePool {
     while (true) {
       this.assertActiveAndNotAborted(key, signal)
 
-      const predStep = await this.waitOrBorrowPredecessor(
-        key,
-        profile,
-        startOptions,
-        effectiveLogger,
-        signal,
-      )
-      if (predStep.outcome === 'borrowed') return predStep.session
-      if (predStep.outcome === 'retry') continue
+      if (this.predecessorDrainsByKey.has(key) || this.legacyPredecessorDrain) {
+        const predStep = await this.waitOrBorrowPredecessor(
+          key,
+          profile,
+          startOptions,
+          effectiveLogger,
+          signal,
+        )
+        if (predStep.outcome === 'borrowed') return predStep.session
+        if (predStep.outcome === 'retry') continue
+      }
 
       const retiringTask = this.retiring.get(key)
       if (retiringTask) {
@@ -694,6 +699,9 @@ export class AcpRuntimePool {
 
       const existing = this.entries.get(key)
       if (existing) {
+        if (!existing.retired && !existing.closing) {
+          return await this.openOnEntry(existing, startOptions, effectiveLogger, false, signal)
+        }
         const entryStep = await this.waitOrBorrowExistingEntry(
           existing,
           startOptions,
@@ -701,8 +709,7 @@ export class AcpRuntimePool {
           signal,
         )
         if (entryStep.outcome === 'borrowed') return entryStep.session
-        if (entryStep.outcome === 'retry') continue
-        return await this.openOnEntry(entryStep.entry, startOptions, effectiveLogger, false, signal)
+        continue
       }
 
       this.assertActiveAndNotAborted(key, signal)
@@ -1154,12 +1161,11 @@ export class AcpRuntimePool {
     logger: (message: string) => void,
     signal?: AbortSignal,
   ): Promise<
-    | { readonly outcome: 'use'; readonly entry: PoolEntry }
     | { readonly outcome: 'retry' }
     | { readonly outcome: 'borrowed'; readonly session: OpenedPooledSession }
   > {
     if (!entry.retired && !entry.closing) {
-      return { outcome: 'use', entry }
+      return { outcome: 'retry' }
     }
     if (entry.closing) {
       await this.waitForDrain(entry.closing, {
@@ -1180,7 +1186,12 @@ export class AcpRuntimePool {
     if (entry.retireMode === 'soft' && entry.client.isConnected) {
       const grace = await this.waitForSoftDrainGrace(drainTask, entry.key, 'retiring pool entry', signal)
       if (grace === 'settled') return { outcome: 'retry' }
-      if (!entry.closing && entry.client.isConnected) {
+      if (
+        entry.retireMode === 'soft' &&
+        !entry.closing &&
+        entry.client.isConnected &&
+        this.entries.get(entry.key) === entry
+      ) {
         try {
           const session = await this.openOnEntry(entry, startOptions, logger, true, signal)
           logger(
@@ -1276,14 +1287,10 @@ export class AcpRuntimePool {
       this.claimCrashSession(entry.key, handle.sessionId)
       if (this.disposed) {
         await handle.close().catch(() => {})
-        releasePendingOpen()
-        this.onSessionReleased(entry)
         throw new Error(`ACP pool for "${this.spec.id}" has been disposed`)
       }
       if (signal?.aborted) {
         await handle.close().catch(() => {})
-        releasePendingOpen()
-        this.onSessionReleased(entry)
         throw createAbortError(signal, `ACP session open for "${entry.key}" was aborted`)
       }
       this.scheduleUnclaimedCrashCleanup(entry, logger)
