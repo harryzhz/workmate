@@ -2745,4 +2745,296 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       db.close()
     }
   })
+
+  it('enforces execution gate error codes (tool_not_configured, disabled tool passthrough, session_identity_mismatch, unresolved session, missing_sender_identity)', async () => {
+    const { db, service, executingTurns, externalToCanonical } = createHarness()
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'disabled-cli',
+        enabled: false,
+        mode: 'isolated-home',
+        requireAuth: true,
+      })
+
+      // 1) Unconfigured tool -> tool_not_configured + denied audit
+      const unknownTool = await service.resolveForExecution({
+        toolName: 'unlisted-cli',
+        sessionId: 'sess-1',
+      })
+      expect(unknownTool.allowed).toBe(false)
+      expect(unknownTool.code).toBe('tool_not_configured')
+
+      // 2) Configured but disabled tool -> passthrough
+      const disabledTool = await service.resolveForExecution({
+        toolName: 'disabled-cli',
+        sessionId: 'sess-1',
+      })
+      expect(disabledTool).toEqual({
+        allowed: true,
+        passthrough: true,
+        toolName: 'disabled-cli',
+      })
+
+      // 3) Conflicting sessionId vs externalSessionId -> session_identity_mismatch
+      externalToCanonical.set('ext-conflict', 'sess-other')
+      const mismatch = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        sessionId: 'sess-primary',
+        externalSessionId: 'ext-conflict',
+      })
+      expect(mismatch.allowed).toBe(false)
+      expect(mismatch.code).toBe('session_identity_mismatch')
+
+      // 4) Unresolved external session -> missing_session_context
+      const unresolved = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        sessionId: 'ext:unknown-ext',
+      })
+      expect(unresolved.allowed).toBe(false)
+      expect(unresolved.code).toBe('missing_session_context')
+
+      // 5) Active human turn with neither unionId nor openId -> missing_sender_identity
+      executingTurns.set('sess-anon-human', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: '',
+        senderType: 'user',
+        batchAllHuman: true,
+        routeKey: 'r-anon',
+        messageId: 'om_anon',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      const missingSender = await service.resolveForExecution({
+        toolName: 'lark-cli',
+        sessionId: 'sess-anon-human',
+      })
+      expect(missingSender.allowed).toBe(false)
+      expect(missingSender.code).toBe('missing_sender_identity')
+
+      const audits = service.listAuditEvents({ limit: 20 })
+      expect(audits.some((e) => e.outcome === 'denied' && e.reason === 'tool_not_configured')).toBe(
+        true,
+      )
+      expect(
+        audits.some((e) => e.outcome === 'denied' && e.reason === 'session_identity_mismatch'),
+      ).toBe(true)
+      expect(
+        audits.some((e) => e.outcome === 'denied' && e.reason === 'missing_sender_identity'),
+      ).toBe(true)
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('enforces member_disabled, token_exchange_failed, and global serviceIdentityUnionId resolution contracts', async () => {
+    const mockRunner: SandboxCommandRunner = async (cmd, args) => {
+      if (cmd === 'corp-cli' && args.includes('fail-jwt')) {
+        return { exitCode: 1, stdout: '', stderr: 'upstream exchange 503' }
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+
+    const { db, service, executingTurns } = createHarness({ commandRunner: mockRunner })
+    try {
+      service.updateConfig({ enabled: true })
+      service.upsertTool({
+        name: 'corp-cli',
+        enabled: true,
+        mode: 'profile-env',
+        profileEnvKey: 'CORP_PROFILE',
+        requireAuth: true,
+      })
+      service.upsertTool({
+        name: 'repo-fail-cli',
+        enabled: true,
+        mode: 'token-exchange',
+        exchangeSourceTool: 'corp-cli',
+        targetEnvKey: 'REPO_JWT',
+        exchangeArgs: ['fail-jwt'],
+        requireAuth: true,
+      })
+
+      // 1) Disabled member -> member_disabled
+      service.ensureMember({
+        unionId: 'on_disabled',
+        slug: 'disabled-user',
+        displayName: 'Disabled User',
+        status: 'disabled',
+      })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_disabled', toolName: 'corp-cli' })
+      executingTurns.set('sess-disabled', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_disabled',
+        senderUnionId: 'on_disabled',
+        senderType: 'user',
+        batchAllHuman: true,
+        routeKey: 'r-disabled',
+        messageId: 'om_disabled',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      const disabledMemberRes = await service.resolveForExecution({
+        toolName: 'corp-cli',
+        sessionId: 'sess-disabled',
+      })
+      expect(disabledMemberRes.allowed).toBe(false)
+      expect(disabledMemberRes.code).toBe('member_disabled')
+
+      // 2) Active member with authorized source tool but failing token-exchange -> token_exchange_failed
+      service.ensureMember({ unionId: 'on_alice', slug: 'alice', displayName: 'Alex Chen' })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_alice', toolName: 'corp-cli' })
+      executingTurns.set('sess-exchange-err', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderType: 'user',
+        batchAllHuman: true,
+        routeKey: 'r-exchange',
+        messageId: 'om_exchange',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      const exchangeErrRes = await service.resolveForExecution({
+        toolName: 'repo-fail-cli',
+        sessionId: 'sess-exchange-err',
+      })
+      expect(exchangeErrRes.allowed).toBe(false)
+      expect(exchangeErrRes.code).toBe('token_exchange_failed')
+      expect(exchangeErrRes.source).toBe('human_turn')
+      expect(exchangeErrRes.member?.unionId).toBe('on_alice')
+
+      // 3) allowNonHumanServiceIdentity=true without override or global serviceIdentityUnionId -> denied
+      service.updateConfig({ allowNonHumanServiceIdentity: true })
+      const unconfiguredSvc = await service.resolveForExecution({
+        toolName: 'corp-cli',
+        sessionId: 'sess-bg-none',
+      })
+      expect(unconfiguredSvc.allowed).toBe(false)
+      expect(unconfiguredSvc.code).toBe('non_human_turn_denied')
+
+      // 4) Global serviceIdentityUnionId -> resolves through member sandbox with source=service_identity
+      service.ensureMember({ unionId: 'on_svc', slug: 'svc-bot', displayName: 'Service Bot' })
+      service.markGrantAuthorized({ unionIdOrSlug: 'on_svc', toolName: 'corp-cli' })
+      service.updateConfig({ serviceIdentityUnionId: 'svc-bot' })
+      const globalSvcRes = await service.resolveForExecution({
+        toolName: 'corp-cli',
+        sessionId: 'sess-bg-global',
+      })
+      expect(globalSvcRes.allowed).toBe(true)
+      expect(globalSvcRes.source).toBe('service_identity')
+      expect(globalSvcRes.member?.unionId).toBe('on_svc')
+      expect(globalSvcRes.envSet?.CORP_PROFILE).toBe('svc-bot')
+
+      const audits = service.listAuditEvents({ limit: 30 })
+      expect(audits.some((e) => e.outcome === 'denied' && e.reason === 'member_disabled')).toBe(true)
+      expect(
+        audits.some((e) => e.outcome === 'error' && e.toolName === 'repo-fail-cli'),
+      ).toBe(true)
+      expect(
+        audits.some(
+          (e) =>
+            e.outcome === 'allowed' && e.reason === 'service_identity' && e.unionId === 'on_svc',
+        ),
+      ).toBe(true)
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
+
+  it('inspectSessionIdentity resolves human turns, handles conflicts/unresolved sessions safely, and falls back to service identity', async () => {
+    const { db, service, executingTurns, externalToCanonical } = createHarness()
+    try {
+      service.updateConfig({ enabled: true })
+      service.ensureMember({ unionId: 'on_alice', slug: 'alice', displayName: 'Alex Chen' })
+      service.ensureMember({ unionId: 'on_svc', slug: 'svc-bot', displayName: 'Service Bot' })
+
+      // 1) Session conflict does not throw; reports resolved=false
+      externalToCanonical.set('ext-b', 'sess-b')
+      const conflict = await service.inspectSessionIdentity({
+        sessionId: 'sess-a',
+        externalSessionId: 'ext-b',
+      })
+      expect(conflict.enabled).toBe(true)
+      expect(conflict.resolved).toBe(false)
+      expect(conflict.tools.length).toBeGreaterThan(0)
+
+      // 2) Missing / unresolved session -> resolved=false
+      const missing = await service.inspectSessionIdentity({})
+      expect(missing.resolved).toBe(false)
+      const unresolved = await service.inspectSessionIdentity({ sessionId: 'ext:missing' })
+      expect(unresolved.resolved).toBe(false)
+
+      // 3) Active human turn -> resolved=true with human_turn & member view
+      executingTurns.set('sess-human', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderName: 'Alex Chen',
+        senderType: 'user',
+        batchAllHuman: true,
+        routeKey: 'r-human',
+        messageId: 'om_human',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      const humanMe = await service.inspectSessionIdentity({ sessionId: 'sess-human' })
+      expect(humanMe.resolved).toBe(true)
+      expect(humanMe.source).toBe('human_turn')
+      expect(humanMe.unionId).toBe('on_alice')
+      expect(humanMe.member?.slug).toBe('alice')
+
+      // 4) Ambiguous batch without service identity -> resolved=false
+      executingTurns.set('sess-ambig', {
+        botId: 'bot-alpha',
+        larkAppId: 'cli_test_alpha',
+        chatId: 'oc_team',
+        chatType: 'group',
+        senderOpenId: 'ou_alice',
+        senderUnionId: 'on_alice',
+        senderType: 'user',
+        batchAllHuman: true,
+        batchSenderUnionIds: ['on_alice', 'on_bob'],
+        routeKey: 'r-ambig',
+        messageId: 'om_ambig',
+        replyMode: 'reply',
+        replyInThread: false,
+      })
+      const ambigNoSvc = await service.inspectSessionIdentity({ sessionId: 'sess-ambig' })
+      expect(ambigNoSvc.resolved).toBe(false)
+
+      // 5) Configured service identity acts as fallback for non-human & unknown sessions
+      service.updateConfig({
+        allowNonHumanServiceIdentity: true,
+        serviceIdentityUnionId: 'svc-bot',
+      })
+      const bgSvcMe = await service.inspectSessionIdentity({ sessionId: 'sess-bg' })
+      expect(bgSvcMe.resolved).toBe(true)
+      expect(bgSvcMe.source).toBe('service_identity')
+      expect(bgSvcMe.unionId).toBe('on_svc')
+      expect(bgSvcMe.member?.slug).toBe('svc-bot')
+
+      const ambigWithSvc = await service.inspectSessionIdentity({ sessionId: 'sess-ambig' })
+      expect(ambigWithSvc.resolved).toBe(true)
+      expect(ambigWithSvc.source).toBe('service_identity')
+      expect(ambigWithSvc.unionId).toBe('on_svc')
+    } finally {
+      service.dispose()
+      db.close()
+    }
+  })
 })
