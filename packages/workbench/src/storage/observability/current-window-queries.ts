@@ -91,6 +91,14 @@ export interface SeriesBucketSqlRow {
 }
 
 /**
+ * SQL fragment matching `isReadableSenderName` semantics: prefers non-empty display names
+ * that differ from `sender_id` and are not raw Feishu ID placeholders (`ou_*`/`on_*`/`cli_*`),
+ * falling back to `MAX(sender_name)` only when no readable name exists in the group.
+ */
+const READABLE_SENDER_NAME_SQL =
+  "COALESCE(MAX(CASE WHEN TRIM(sender_name) != '' AND TRIM(sender_name) != TRIM(sender_id) AND TRIM(sender_name) NOT GLOB 'ou_*' AND TRIM(sender_name) NOT GLOB 'on_*' AND TRIM(sender_name) NOT GLOB 'cli_*' THEN sender_name END), MAX(sender_name)) AS sender_name"
+
+/**
  * Resolves a canonical `senderId` into an index-friendly SQL filter against raw `sender_id` values
  * (using `sender_id != '' AND sender_id IN (...)` on partial index `idx_tel_events_sender_ts` whenever unambiguous,
  * falling back to exact 4-column tuple matching on rare name-only / ambiguous cases).
@@ -101,12 +109,17 @@ export function resolveSqlSenderFilter(
   resolver: SenderIdentityResolver,
 ): SqlSenderFilter {
   const matchedSeeds: SenderRowSeed[] = []
+  const seenMatchedTuples = new Set<string>()
   const unmatchedRawIds = new Set<string>()
 
   for (const seed of allSeeds) {
     const resolved = resolver.resolve(seed)
     if (resolved?.senderId === targetSenderId) {
-      matchedSeeds.push(seed)
+      const tupleKey = `${seed.bot_id}\u0000${seed.sender_id}\u0000${seed.sender_name}\u0000${seed.sender_type}`
+      if (!seenMatchedTuples.has(tupleKey)) {
+        seenMatchedTuples.add(tupleKey)
+        matchedSeeds.push(seed)
+      }
     } else if (seed.sender_id.trim()) {
       unmatchedRawIds.add(seed.sender_id)
     }
@@ -161,7 +174,7 @@ export function queryWideAggRows(
       `SELECT
          bot_id, chat_id, chat_type,
          sender_id,
-         MAX(sender_name) AS sender_name,
+         ${READABLE_SENDER_NAME_SQL},
          CASE WHEN MAX(CASE WHEN sender_type = 'bot' THEN 1 ELSE 0 END) = 1 THEN 'bot' ELSE MAX(sender_type) END AS sender_type,
          record_kind, outcome, trigger,
          agent_preset, provider, model,
@@ -284,7 +297,7 @@ export function queryUnfilteredSenderAggRows(
       `SELECT
          bot_id, chat_id, chat_type,
          sender_id,
-         MAX(sender_name) AS sender_name,
+         ${READABLE_SENDER_NAME_SQL},
          CASE WHEN MAX(CASE WHEN sender_type = 'bot' THEN 1 ELSE 0 END) = 1 THEN 'bot' ELSE MAX(sender_type) END AS sender_type,
          record_kind,
          COUNT(*) AS row_cnt,
@@ -337,7 +350,7 @@ export function streamSessionDimRows(
        bot_id,
        chat_id,
        sender_id,
-       MAX(sender_name) AS sender_name,
+       ${READABLE_SENDER_NAME_SQL},
        CASE WHEN MAX(CASE WHEN sender_type = 'bot' THEN 1 ELSE 0 END) = 1 THEN 'bot' ELSE MAX(sender_type) END AS sender_type,
        CASE WHEN record_kind = 'triage' THEN 'triage'
             WHEN TRIM(trigger) != '' THEN TRIM(trigger)

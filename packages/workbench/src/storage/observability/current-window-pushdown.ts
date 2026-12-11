@@ -173,6 +173,7 @@ export function queryCurrentWindowPushdown(input: {
 
   if (senderId) {
     prevSenderSeeds = fetchDistinctSenderSeedsInRange(db, prevFromMs, fromMs, botId, chatId)
+    const curSenderSeeds = fetchDistinctSenderSeedsInRange(db, fromMs, toMs, botId, chatId)
     const rawUnfiltered = queryUnfilteredSenderAggRows(
       db,
       fromMs,
@@ -183,7 +184,7 @@ export function queryCurrentWindowPushdown(input: {
     )
     unfilteredSenderRows = rawUnfiltered
     const allSeeds: SenderRowSeed[] =
-      prevSenderSeeds.length > 0 ? [...prevSenderSeeds, ...rawUnfiltered] : rawUnfiltered
+      prevSenderSeeds.length > 0 ? [...prevSenderSeeds, ...curSenderSeeds] : curSenderSeeds
     senderResolver = createSenderIdentityResolver(profiles, bots, allSeeds)
     senderFilter = resolveSqlSenderFilter(senderId, allSeeds, senderResolver)
     wideRows = queryWideAggRows(db, fromMs, toMs, botId, chatId, senderFilter, false)

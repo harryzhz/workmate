@@ -968,4 +968,349 @@ describe('PR-2D: Migration 025, 15–90d in-place Compaction, SQL Pushdown parit
       db.close({ checkpoint: true })
     }
   })
+
+  it('prefers readable display names over raw Feishu ID placeholders in SQL GROUP BY and preserves all rows in tuples senderId fallback', () => {
+    const dir = makeTempDir('workmate-pr2d-sender-edge-')
+    const db = new BridgeDatabase(join(dir, DB_FILENAME))
+    const config = new ConfigRepo(db, dir)
+    const repo = new ObservabilityRepo(db, config)
+    const nowMs = new Date(2026, 5, 20, 14, 30, 0).getTime()
+
+    try {
+      config.upsertBot({
+        id: 'bot-a',
+        name: 'Bot A',
+        larkAppId: 'cli_edge_a',
+        larkAppSecret: 'sec_a',
+        defaultWorkingDir: dir,
+        enabled: true,
+      })
+      config.upsertBot({
+        id: 'bot-b',
+        name: 'Bot B',
+        larkAppId: 'cli_edge_b',
+        larkAppSecret: 'sec_b',
+        defaultWorkingDir: dir,
+        enabled: true,
+      })
+
+      // Profile only for MixUser so unionId + legacy name-only row exercises tuples fallback
+      repo.upsertSenderProfile({
+        botId: 'bot-a',
+        openId: 'ou_mix_a',
+        unionId: 'on_mix_union',
+        name: 'MixUser',
+        senderType: 'user',
+        updatedAtMs: nowMs,
+      })
+
+      const tsBase = nowMs - 2 * DAY_MS
+      // Case 1A: same unprofiled open_id sees raw ID placeholder ('ou_alice_raw', 'o'=0x6F) and readable English name ('Alice', 'A'=0x41 < 'o')
+      repo.recordUsageEvent({
+        id: 'ev_1a_raw',
+        timestampMs: tsBase,
+        recordKind: 'llm_step',
+        botId: 'bot-a',
+        chatId: 'chat_team',
+        chatType: 'group',
+        sessionId: 'sess_1a_1',
+        senderId: 'ou_alice_raw',
+        senderName: 'ou_alice_raw',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 300,
+      })
+      repo.recordUsageEvent({
+        id: 'ev_1a_named',
+        timestampMs: tsBase + 1_000,
+        recordKind: 'llm_step',
+        botId: 'bot-a',
+        chatId: 'chat_team',
+        chatType: 'group',
+        sessionId: 'sess_1a_2',
+        senderId: 'ou_alice_raw',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 450,
+      })
+      // Cross-bot same readable name ('Alice') should merge cleanly with bot-a's 'name:alice'
+      repo.recordUsageEvent({
+        id: 'ev_1a_crossbot',
+        timestampMs: tsBase + 2_000,
+        recordKind: 'llm_step',
+        botId: 'bot-b',
+        chatId: 'chat_team',
+        chatType: 'group',
+        sessionId: 'sess_1a_3',
+        senderId: 'ou_alice_b',
+        senderName: 'Alice',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'claude',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4',
+        outcome: 'completed',
+        totalTokens: 250,
+      })
+
+      // Case 1B-1: name-only sender with mixed sender_type ('user' vs '') -> forces tuples fallback
+      repo.recordUsageEvent({
+        id: 'ev_1b_guest_user',
+        timestampMs: tsBase + 3_000,
+        recordKind: 'llm_step',
+        botId: 'bot-a',
+        chatId: 'chat_team',
+        chatType: 'group',
+        sessionId: 'sess_1b_1',
+        senderId: '',
+        senderName: 'GuestUser',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 500,
+      })
+      repo.recordUsageEvent({
+        id: 'ev_1b_guest_empty_type',
+        timestampMs: tsBase + 4_000,
+        recordKind: 'llm_step',
+        botId: 'bot-a',
+        chatId: 'chat_team',
+        chatType: 'group',
+        sessionId: 'sess_1b_2',
+        senderId: '',
+        senderName: 'GuestUser',
+        senderType: '',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 700,
+      })
+
+      // Case 1B-2: unionId sender with both raw open_id row (empty sender_name) and legacy name-only row -> tuples fallback
+      repo.recordUsageEvent({
+        id: 'ev_1b_mix_openid',
+        timestampMs: tsBase + 5_000,
+        recordKind: 'llm_step',
+        botId: 'bot-a',
+        chatId: 'chat_team',
+        chatType: 'group',
+        sessionId: 'sess_1b_mix_1',
+        senderId: 'ou_mix_a',
+        senderName: '',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 400,
+      })
+      repo.recordUsageEvent({
+        id: 'ev_1b_mix_nameonly',
+        timestampMs: tsBase + 6_000,
+        recordKind: 'llm_step',
+        botId: 'bot-a',
+        chatId: 'chat_team',
+        chatType: 'group',
+        sessionId: 'sess_1b_mix_2',
+        senderId: '',
+        senderName: 'MixUser',
+        senderType: '',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 600,
+      })
+
+      const spec = resolveWindowSpec('7d')
+      const toMs = alignWindowEnd(nowMs, spec)
+      const fromMs = toMs - spec.spanMs
+      const rawRows = fetchRawRowsReference(db, fromMs, toMs, '', '')
+      const refResolver = createSenderIdentityResolver(
+        repo.listSenderProfiles(),
+        config.listBots(),
+        rawRows,
+      )
+
+      // 1. Unfiltered view: Alice resolves to readable 'Alice' ('name:alice'), zero unresolved chats, bit-for-bit parity
+      const aggAll = repo.queryAggregate({ window: '7d', nowMs })
+      const refRanking = buildSenderRanking(config, rawRows, refResolver)
+      const refOptions = buildSenderFilterOptions(rawRows, [], refResolver, '')
+      expect(aggAll.senderRanking).toEqual(refRanking)
+      expect(aggAll.senderFilterOptions).toEqual(refOptions)
+      expect(aggAll.unresolvedSenderChats).toEqual([])
+      const aliceRank = aggAll.senderRanking.find((s) => s.senderId === 'name:alice')
+      expect(aliceRank?.senderName).toBe('Alice')
+      expect(aliceRank?.totalTokens).toBe(1_000)
+      expect(aliceRank?.sessions).toBe(3)
+
+      // 2. Filtered by 'name:alice': includes placeholder row (300) + named row (450) + cross-bot row (250) = 1000
+      const aggAlice = repo.queryAggregate({ window: '7d', senderId: 'name:alice', nowMs })
+      expect(aggAlice.current.totalTokens).toBe(1_000)
+      expect(aggAlice.current.sessions.size).toBe(3)
+
+      // 3. Filtered by 'name:guestuser' (tuples fallback with mixed sender_type): 500 + 700 = 1200 (zero dropped rows)
+      const aggGuest = repo.queryAggregate({ window: '7d', senderId: 'name:guestuser', nowMs })
+      const guestRefRows = rawRows.filter((r) => refResolver.resolve(r)?.senderId === 'name:guestuser')
+      const guestRefTotals = emptyWindowTotals()
+      for (const r of guestRefRows) accumulateRow(guestRefTotals, r)
+      expect(aggGuest.current.totalTokens).toBe(1_200)
+      expect(aggGuest.current.sessions.size).toBe(2)
+      expect(aggGuest.current.totalTokens).toBe(guestRefTotals.totalTokens)
+      expect(aggGuest.senderRanking).toEqual(buildSenderRanking(config, guestRefRows, refResolver))
+
+      // 4. Filtered by 'on_mix_union' (tuples fallback combining open_id + name-only): 400 + 600 = 1000
+      const aggMix = repo.queryAggregate({ window: '7d', senderId: 'on_mix_union', nowMs })
+      expect(aggMix.current.totalTokens).toBe(1_000)
+      expect(aggMix.current.sessions.size).toBe(2)
+    } finally {
+      db.close({ checkpoint: true })
+    }
+  })
+
+  it('keeps 30d/90d __p2p__ previous-window scalars consistent with chat_type=p2p for P2P reminder and schedule events', () => {
+    const dir = makeTempDir('workmate-pr2d-p2p-prev-')
+    const db = new BridgeDatabase(join(dir, DB_FILENAME))
+    const config = new ConfigRepo(db, dir)
+    const repo = new ObservabilityRepo(db, config)
+    const nowMs = new Date(2026, 5, 20, 14, 30, 0).getTime()
+
+    try {
+      config.upsertBot({
+        id: 'bot-p2p',
+        name: 'P2P Bot',
+        larkAppId: 'cli_p2p_prev',
+        larkAppSecret: 'sec_p2p',
+        defaultWorkingDir: dir,
+        enabled: true,
+      })
+
+      // 40 days ago: strictly inside 30d previous window [60d, 30d) AND earliest event in this young DB (tests minTs > prevFromMs boundary too)
+      const prevTs = startOfLocalDayMs(nowMs - 40 * DAY_MS) + 10 * 3_600_000
+      repo.recordUsageEvent({
+        id: 'ev_prev_p2p_reminder',
+        timestampMs: prevTs,
+        recordKind: 'proactive',
+        botId: 'bot-p2p',
+        chatId: 'chat_p2p_u1',
+        chatType: 'p2p',
+        sessionId: 'sess_prev_rem',
+        trigger: 'reminder',
+        outcome: 'replied',
+        latencyMs: 1_500,
+        totalTokens: 900,
+      })
+      repo.recordUsageEvent({
+        id: 'ev_prev_p2p_schedule',
+        timestampMs: prevTs + 60_000,
+        recordKind: 'proactive',
+        botId: 'bot-p2p',
+        chatId: 'chat_p2p_u1',
+        chatType: 'p2p',
+        sessionId: 'sess_prev_sch',
+        trigger: 'schedule',
+        outcome: 'completed',
+        latencyMs: 1_200,
+        totalTokens: 600,
+      })
+      repo.recordUsageEvent({
+        id: 'ev_prev_p2p_turn',
+        timestampMs: prevTs + 120_000,
+        recordKind: 'turn',
+        botId: 'bot-p2p',
+        chatId: 'chat_p2p_u1',
+        chatType: 'p2p',
+        sessionId: 'sess_prev_turn',
+        trigger: 'p2p',
+        outcome: 'replied',
+        latencyMs: 800,
+        totalTokens: 300,
+      })
+      // Group reminder on same day must be excluded by __p2p__
+      repo.recordUsageEvent({
+        id: 'ev_prev_grp_reminder',
+        timestampMs: prevTs + 180_000,
+        recordKind: 'proactive',
+        botId: 'bot-p2p',
+        chatId: 'chat_grp_1',
+        chatType: 'group',
+        sessionId: 'sess_prev_grp',
+        trigger: 'reminder',
+        outcome: 'replied',
+        latencyMs: 2_000,
+        totalTokens: 5_000,
+      })
+      // Current 30d window P2P reminder
+      repo.recordUsageEvent({
+        id: 'ev_cur_p2p_reminder',
+        timestampMs: nowMs - 5 * DAY_MS,
+        recordKind: 'proactive',
+        botId: 'bot-p2p',
+        chatId: 'chat_p2p_u1',
+        chatType: 'p2p',
+        sessionId: 'sess_cur_rem',
+        trigger: 'reminder',
+        outcome: 'replied',
+        latencyMs: 1_100,
+        totalTokens: 400,
+      })
+
+      const agg30 = repo.queryAggregate({
+        window: '30d',
+        chatId: P2P_CHAT_FILTER_VALUE,
+        nowMs,
+      })
+
+      // Reference computation from raw rows in [prevFromMs, fromMs) with chat_type = 'p2p'
+      const spec30 = resolveWindowSpec('30d')
+      const toMs30 = alignWindowEnd(nowMs, spec30)
+      const fromMs30 = toMs30 - spec30.spanMs
+      const prevFromMs30 = fromMs30 - spec30.spanMs
+      const refPrevRows = fetchRawRowsReference(db, prevFromMs30, fromMs30, '', P2P_CHAT_FILTER_VALUE)
+      const refPrev = emptyWindowTotals()
+      for (const r of refPrevRows) accumulateRow(refPrev, r)
+
+      expect(agg30.previous.replied).toBe(3)
+      expect(agg30.previous.reminderRuns).toBe(1)
+      expect(agg30.previous.scheduleRuns).toBe(1)
+      expect(agg30.previous.totalTokens).toBe(1_800)
+      expect(agg30.previous.sessions.size).toBe(3)
+      expect(agg30.previous.proactiveLatencies.length).toBe(2)
+      expect(agg30.previous.latencies.length).toBe(1)
+
+      expect({
+        ...agg30.previous,
+        sessions: [...agg30.previous.sessions].sort(),
+        latencies: [...agg30.previous.latencies].sort((a, b) => a - b),
+        proactiveLatencies: [...agg30.previous.proactiveLatencies].sort((a, b) => a - b),
+      }).toEqual({
+        ...refPrev,
+        sessions: [...refPrev.sessions].sort(),
+        latencies: [...refPrev.latencies].sort((a, b) => a - b),
+        proactiveLatencies: [...refPrev.proactiveLatencies].sort((a, b) => a - b),
+      })
+
+      expect(agg30.current.reminderRuns).toBe(1)
+      expect(agg30.current.totalTokens).toBe(400)
+      expect(agg30.current.sessions.size).toBe(1)
+    } finally {
+      db.close({ checkpoint: true })
+    }
+  })
 })

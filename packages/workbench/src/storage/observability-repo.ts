@@ -1179,7 +1179,11 @@ export class ObservabilityRepo {
           { senderFilter: pushdown.senderFilter },
         )
       } else {
-        const isMidnightAlignedWindow = spec.window === '30d' || spec.window === '90d'
+        // `telemetry_daily_rollups` lacks `chat_type` and only approximates P2P via `trigger = 'p2p'`,
+        // which would drop P2P `reminder` / `schedule` events; force `__p2p__` through the raw-detail
+        // branch so retained 90d data uses exact `chat_type = 'p2p'` matching `current`.
+        const isMidnightAlignedWindow =
+          (spec.window === '30d' || spec.window === '90d') && chatId !== P2P_CHAT_FILTER_VALUE
         if (isMidnightAlignedWindow) {
           accumulateDailyRollupsIntoTotals(
             this.db,
@@ -1212,8 +1216,13 @@ export class ObservabilityRepo {
           } else if (minTs > prevFromMs) {
             const d = new Date(minTs)
             d.setHours(0, 0, 0, 0)
-            const nextMidnight = d.getTime() === minTs ? minTs : d.getTime() + 24 * 3_600_000
-            rawPrevCutoffMs = Math.min(fromMs, Math.max(prevFromMs, nextMidnight))
+            // For `__p2p__`, keep `minTs`'s own day on raw `telemetry_usage_events` (`chat_type = 'p2p'`)
+            // so a younger DB's earliest day never loses non-`p2p`-trigger P2P events (e.g. reminders).
+            const boundary =
+              chatId === P2P_CHAT_FILTER_VALUE || d.getTime() === minTs
+                ? d.getTime()
+                : d.getTime() + 24 * 3_600_000
+            rawPrevCutoffMs = Math.min(fromMs, Math.max(prevFromMs, boundary))
           }
           if (rawPrevCutoffMs > prevFromMs) {
             accumulateDailyRollupsIntoTotals(
