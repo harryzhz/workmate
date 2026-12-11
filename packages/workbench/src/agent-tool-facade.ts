@@ -26,7 +26,11 @@ import type { BotConnectionPool } from './bot-connection-pool.js'
 import { classifyExecutingTurnActor } from './identity/turn-actor.js'
 import type { InboundPipeline } from './inbound-pipeline.js'
 import type { ProactiveReminderService } from './reminder-service.js'
-import type { ScheduleCreateInputLike, ScheduleNotifier } from './schedule-notifier.js'
+import type {
+  ScheduleCreateInputLike,
+  ScheduleNotifier,
+  SentScheduleMessageRef,
+} from './schedule-notifier.js'
 import type { SessionCoordinator } from './session-coordinator.js'
 import type { LarkBridgeStore } from './store.js'
 import type {
@@ -287,6 +291,20 @@ export class AgentToolFacade {
         }
       }
 
+      const schedules = this.host.getSchedules?.()
+      if (schedules?.hasActiveTurn?.(sid)) {
+        const activeSchedCtx = schedules.getActiveSessionContext?.(sid)
+        if (activeSchedCtx && activeSchedCtx.targets.length > 0) {
+          return this.buildScheduleAgentContext(sid, activeSchedCtx, bots, groups)
+        }
+        return {
+          sessionId: sid,
+          bound: false,
+          bots,
+          groups,
+        }
+      }
+
       const binding = this.host.store.listBindings().find((b) => b.sessionId === sid)
       if (binding) {
         const botStatus = bots.find((b) => b.botId === binding.botId)
@@ -352,34 +370,9 @@ export class AgentToolFacade {
         }
       }
 
-      const schedCtx = this.host.getSchedules().getActiveSessionContext?.(sid)
+      const schedCtx = schedules?.getActiveSessionContext?.(sid)
       if (schedCtx && schedCtx.targets.length > 0) {
-        const primary = schedCtx.targets[0]!
-        const bot = this.host.store.getBot(primary.botId)
-        const botStatus = bots.find((b) => b.botId === primary.botId)
-        const chatName = this.host.store.resolveChatName(primary.botId, primary.chatId)
-        const liveSession = (
-          this.host.ctx.sessions as unknown as { get?: (id: SessionId) => Agent['session'] | undefined }
-        )?.get?.(brandString<SessionId>(sid))
-        const workingDir = this.resolveContextWorkingDir(
-          primary.botId,
-          primary.chatId,
-          liveSession?.header.cwd,
-        )
-        return {
-          sessionId: sid,
-          bound: true,
-          source: 'schedule_session',
-          botId: primary.botId,
-          ...(bot ? { botName: bot.name, larkAppId: bot.larkAppId } : {}),
-          ...(botStatus?.botOpenId ? { botOpenId: botStatus.botOpenId } : {}),
-          chatId: primary.chatId,
-          ...(chatName ? { chatName } : {}),
-          ...(workingDir ? { workingDir } : {}),
-          scheduleContext: schedCtx,
-          bots,
-          groups,
-        }
+        return this.buildScheduleAgentContext(sid, schedCtx, bots, groups)
       }
 
       const activeDreamingBotId = this.host.getReminders?.().getActiveDreamingBotId?.(sid)
@@ -450,6 +443,40 @@ export class AgentToolFacade {
     }
   }
 
+  private buildScheduleAgentContext(
+    sid: string,
+    schedCtx: NonNullable<ReturnType<ScheduleNotifier['getActiveSessionContext']>>,
+    bots: readonly LarkBotStatus[],
+    groups: ReturnType<LarkBridgeStore['listGroupViews']>,
+  ) {
+    const primary = schedCtx.targets[0]!
+    const bot = this.host.store.getBot(primary.botId)
+    const botStatus = bots.find((b) => b.botId === primary.botId)
+    const chatName = this.host.store.resolveChatName(primary.botId, primary.chatId)
+    const liveSession = (
+      this.host.ctx.sessions as unknown as { get?: (id: SessionId) => Agent['session'] | undefined }
+    )?.get?.(brandString<SessionId>(sid))
+    const workingDir = this.resolveContextWorkingDir(
+      primary.botId,
+      primary.chatId,
+      liveSession?.header.cwd,
+    )
+    return {
+      sessionId: sid,
+      bound: true,
+      source: 'schedule_session' as const,
+      botId: primary.botId,
+      ...(bot ? { botName: bot.name, larkAppId: bot.larkAppId } : {}),
+      ...(botStatus?.botOpenId ? { botOpenId: botStatus.botOpenId } : {}),
+      chatId: primary.chatId,
+      ...(chatName ? { chatName } : {}),
+      ...(workingDir ? { workingDir } : {}),
+      scheduleContext: schedCtx,
+      bots,
+      groups,
+    }
+  }
+
   private resolveContextWorkingDir(
     botId?: string,
     chatId?: string,
@@ -466,13 +493,13 @@ export class AgentToolFacade {
   }
 
   private buildPendingReplySilenceBlockedResult(input: {
-    readonly source: 'interactive' | 'reminder'
+    readonly source: 'interactive' | 'reminder' | 'schedule'
     readonly turnId?: string
     readonly unsentReplyText: string
   }): {
     readonly silenced: false
     readonly code: 'pending_reply_not_delivered'
-    readonly source: 'interactive' | 'reminder'
+    readonly source: 'interactive' | 'reminder' | 'schedule'
     readonly turnId?: string
     readonly pendingReplyChars: number
     readonly pendingReplyPreview: string
@@ -508,7 +535,7 @@ export class AgentToolFacade {
   }): {
     readonly silenced: boolean
     readonly code?: 'pending_reply_not_delivered'
-    readonly source?: 'interactive' | 'reminder'
+    readonly source?: 'interactive' | 'reminder' | 'schedule'
     readonly turnId?: string
     readonly reason?: string
     readonly pendingReplyChars?: number
@@ -566,6 +593,27 @@ export class AgentToolFacade {
         source: 'reminder',
         ...(reason ? { reason } : {}),
         message: '已标记本次提醒无需打扰，完成后将静默归档',
+      }
+    }
+
+    const schedules = this.host.getSchedules?.()
+    const schedSilence = schedules?.markSessionTurnSilent?.(
+      sid,
+      reason,
+      force ? { force: true } : undefined,
+    )
+    if (schedSilence?.matched) {
+      if (!schedSilence.silenced && schedSilence.blockedByUnsentReply) {
+        return this.buildPendingReplySilenceBlockedResult({
+          source: 'schedule',
+          unsentReplyText: schedSilence.unsentReplyText,
+        })
+      }
+      return {
+        silenced: true,
+        source: 'schedule',
+        ...(reason ? { reason } : {}),
+        message: '已标记本次定时任务静默跳过，不会向飞书发送卡片或交棒',
       }
     }
 
@@ -1109,7 +1157,7 @@ export class AgentToolFacade {
     readonly isError: boolean
     readonly isIntermediate?: boolean
     readonly sessionId: string
-  }): Promise<void> {
+  }): Promise<SentScheduleMessageRef | void> {
     const bot = this.host.store.getBot(input.botId)
     if (!bot) throw new Error(`bot "${input.botId}" not found`)
     const group = this.host.store.getGroup(bot.id, input.chatId)
@@ -1208,6 +1256,15 @@ export class AgentToolFacade {
           buildRouteKey(bot.larkAppId, input.chatId, sent.threadId),
         )
       }
+    }
+    return {
+      ...(sent.messageId ? { messageId: sent.messageId } : {}),
+      ...(sent.threadId ? { threadId: sent.threadId } : {}),
+      ...(sent.rootId
+        ? { rootId: sent.rootId }
+        : inThread && input.replyToMessageId
+          ? { rootId: input.replyToMessageId }
+          : {}),
     }
   }
 

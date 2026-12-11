@@ -46,11 +46,11 @@ flowchart TB
 
 ### Turn-End Dispatch（回合末统一交棒）与协作名录注入
 
-- **协作名录自动注入（`<collab_peers>` + 续轮锚点）**：只要群聊开启 `collab.enabled` 且配置了协作伙伴，无论由 `listener`、单 `@` 还是多 `@` 触发，新会话首轮均由 `InboundPayloadHydrator` 自动注入 `<collab_peers>` 名录（包含伙伴名称、职责分工 `roleSummary`、路由模式 `local`/`feishu` 与主控身份）；长会话后续续轮（非末轮）则在 `<lark_context>` 内注入单行轻量协作锚点，防止长上下文稀释队友分工意识。
-- **回合末统一交棒**：`workmate peer handoff` 默认将交棒请求暂存在当前活跃回合（`TurnStateRegistry.stagePendingHandoff`），等待本轮主回复成功投递飞书后再触发投递：
-  - 若本轮被静默（`workmate silence`）、撤回、禁用、裸 `/cancel` 取消或异常失败，暂存交棒自动清空，避免产生幽灵交棒。
-  - 若目标伙伴在同机且在线，`LocalPeerBus.dispatchLocalHandoff` 直接将上下文与本轮回复正文合成进程内交棒回合直唤目标伙伴，群聊内不出现冗余的「`@BotB` 传话尾巴」；同机交棒支持通过 `--context-file <[标签::]路径>` 传递本地共享调研/快照路径引用（不刷屏群聊）。
-  - 若目标伙伴跨机、同机未连接或显式传 `--immediate`，自动降级/直发原生飞书 `text @` 消息（飞书仅对 `text` / `post` 消息触发原生 `@` 推送，不发交互卡片）并附带精简摘要与外部产物链接；服务端与协议层双层拦截/剔除 `context_file` 本地路径，避免宿主机路径泄露到公开群聊。
+- **协作名录自动注入（`<collab_peers>` + 续轮锚点）**：只要群聊开启 `collab.enabled` 且配置了协作伙伴，无论由 `listener`、单 `@` 还是多 `@` 触发，新会话首轮均由 `InboundPayloadHydrator` 自动注入 `<collab_peers>` 名录（包含伙伴名称、职责分工 `roleSummary`、路由模式 `local`/`feishu` 与主控身份）；长会话后续续轮（非末轮）则在 `<lark_context>` 内注入单行轻量协作锚点，防止长上下文稀释队友分工意识。对于单智能体 + 单群聊（非私聊、非复用原会话、非多群广播）的定时任务（`ScheduleNotifier`），首轮同样复用同一套 `resolvePromptCollabRoster` + `composeCollabPeersReminder` 自动注入 `<collab_peers>`。
+- **回合末统一交棒**：`workmate peer handoff` 默认将交棒请求暂存在当前活跃回合（群聊交互走 `TurnStateRegistry.stagePendingHandoff`，定时任务走 `ScheduleNotifier.stagePendingHandoff`，均保持同轮单槽替换语义防并发扇出），等待本轮主回复或定时任务主卡片成功投递飞书后再触发投递：
+  - 若本轮被静默（`workmate silence` / 空输出 / `<no_reply/>`）、命中非工作日免打扰或 `notifyOn="error_only"`、撤回、禁用、裸 `/cancel` / `aborted` 取消或异常失败，暂存交棒自动清空，避免产生幽灵交棒；定时任务多目标广播时仅对归属 `(botId, chatId)` 的群聊派发一次。
+  - 若目标伙伴在同机且在线，`LocalPeerBus.dispatchLocalHandoff` 直接将上下文与本轮回复正文合成进程内交棒回合直唤目标伙伴（定时任务场景以卡片消息 `sent.messageId` 或原话题锚定并复用卡片绑定路由与自动化发起人身份），群聊内不出现冗余的「`@BotB` 传话尾巴」；同机交棒支持通过 `--context-file <[标签::]路径>` 传递本地共享调研/快照路径引用（不刷屏群聊）。
+  - 若目标伙伴跨机、同机未连接或显式传 `--immediate`，自动降级/直发原生飞书 `text @` 消息（飞书仅对 `text` / `post` 消息触发原生 `@` 推送，不发交互卡片；定时任务场景以 `replyInThread: true` 话题回复挂在定时任务卡片下）并附带精简摘要与外部产物链接；服务端与协议层双层拦截/剔除 `context_file` 本地路径，避免宿主机路径泄露到公开群聊。
 
 ## 3. 同机静默问询（`workmate peer ask`）
 

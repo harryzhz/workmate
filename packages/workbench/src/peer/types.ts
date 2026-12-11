@@ -52,6 +52,26 @@ export interface PeerHandoffDispatchInput {
   readonly originHuman?: PeerCollabOriginHuman
 }
 
+export interface ScheduledPeerHandoffDispatchInput {
+  readonly botId: string
+  readonly chatId: string
+  readonly deliveryMode: 'chat' | 'thread'
+  readonly replyToMessageId?: string
+  readonly sentReply?: SendLarkReplyResult
+  readonly sessionId: string
+  readonly replyText: string
+  readonly pending: PendingPeerHandoff
+}
+
+export interface SchedulePeerCollabBridge {
+  resolvePromptCollabRoster?(input: {
+    readonly botId: string
+    readonly chatId: string
+    readonly selfBotOpenId?: string
+  }): CollabPeerRosterSnapshot | undefined
+  dispatchScheduledHandoff?(input: ScheduledPeerHandoffDispatchInput): Promise<void>
+}
+
 export type MultiMentionArbitrationResult =
   | { readonly action: 'proceed' }
   | {

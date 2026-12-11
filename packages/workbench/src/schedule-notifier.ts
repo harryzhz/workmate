@@ -9,11 +9,14 @@ import {
 } from '@deepseek-ai/dsh-session'
 import {
   buildRouteKey,
+  composeCollabPeersReminder,
   composeRoleReminder,
   composeScheduleContextReminder,
   composeSystemReminder,
   expandWorkingDir,
   inspectWorkday,
+  isSilentReplySentinel,
+  normalizeReplyText,
   resolveEffectiveAgentRuntime,
   resolveEffectiveWorkingDir,
   type ScheduleTargetContextItem,
@@ -21,6 +24,7 @@ import {
 import { assertExistingWorkingDirectory } from './fs-browser.js'
 import { BackgroundTaskScope } from './lifecycle/background-task-scope.js'
 import type { MemoryService } from './memory-service.js'
+import type { PendingPeerHandoff, SchedulePeerCollabBridge } from './peer/types.js'
 import { EXTERNAL_LAUNCH_RECORD_TYPE } from './runtime-catalog.js'
 import {
   extractScheduleIdsFromFraming,
@@ -162,11 +166,42 @@ export interface HostScheduleService {
   run(request: { readonly id: string }): Promise<ScheduleEntryLike | { readonly code: string }>
 }
 
+export interface SentScheduleMessageRef {
+  readonly messageId?: string
+  readonly threadId?: string
+  readonly rootId?: string
+}
+
+export type ScheduleStagePendingHandoffResult =
+  | { readonly status: 'not_active' }
+  | { readonly status: 'staged'; readonly replacedPrevious?: boolean }
+  | {
+      readonly status: 'rejected'
+      readonly code:
+        | 'schedule_handoff_disabled'
+        | 'schedule_handoff_target_mismatch'
+        | 'schedule_handoff_p2p_forbidden'
+        | 'schedule_turn_silenced'
+      readonly reason: string
+      readonly httpStatus: 400 | 403 | 409
+    }
+
+export type ScheduleSilenceTurnResult =
+  | { readonly matched: false }
+  | {
+      readonly matched: true
+      readonly silenced: false
+      readonly blockedByUnsentReply: true
+      readonly unsentReplyText: string
+    }
+  | { readonly matched: true; readonly silenced: true }
+
 export interface ScheduleDeliveryHost {
   readonly ctx: Context
   readonly store: LarkBridgeStore
   readonly workspaces: WorkspaceGrouping
   readonly memory?: MemoryService
+  readonly peerCollab?: SchedulePeerCollabBridge
   getBotOpenId?(botId: string): string | undefined
   getCachedUserName?(botId: string, openId: string): string | undefined
   sendScheduleMessage(input: {
@@ -179,7 +214,7 @@ export interface ScheduleDeliveryHost {
     readonly isError: boolean
     readonly isIntermediate?: boolean
     readonly sessionId: string
-  }): Promise<void>
+  }): Promise<SentScheduleMessageRef | void>
 }
 
 export interface ActiveScheduleSessionContext {
@@ -197,10 +232,11 @@ const MAX_ORIGIN_CACHE_ENTRIES = 1000
 
 /**
  * Bridges DSH's `schedule` service to Lark notification groups:
- * 1. Injects two-level `<system_reminder>` (`<role>`, `<memory>` on fresh single-bot sessions,
- *    plus `<schedule ...>...</schedule>` with target bot, chat, and delivery rules) into every
- *    scheduled turn.
- * 2. Automatically pushes scheduled turn output as a Lark card to bound groups.
+ * 1. Injects two-level `<system_reminder>` (`<role>`, `<memory>`, and `<collab_peers>` on fresh
+ *    single-bot/single-group sessions, plus `<schedule ...>...</schedule>` with target bot, chat,
+ *    and delivery rules) into every scheduled turn.
+ * 2. Automatically pushes scheduled turn output as a Lark card to bound groups and dispatches
+ *    any staged Turn-End peer handoff anchored under the delivered card thread.
  */
 export class ScheduleNotifier {
   private readonly activeTurns = new Map<string, ActiveScheduleTurn>()
@@ -297,7 +333,243 @@ export class ScheduleNotifier {
   }
 
   getActiveSessionContext(sessionId: string): ActiveScheduleSessionContext | undefined {
-    return this.activeSessionContexts.get(sessionId)
+    const ctx = this.activeSessionContexts.get(sessionId)
+    if (!ctx) return undefined
+    const explicit = this.host.store.getScheduleBinding(ctx.scheduleId)
+    if (explicit && !explicit.enabled) return undefined
+    if (explicit && explicit.targets.length > 0 && explicit.targets !== ctx.targets) {
+      return {
+        ...ctx,
+        deliveryMode: explicit.deliveryMode,
+        notifyOn: explicit.notifyOn,
+        sendIntermediateMessages: Boolean(explicit.sendIntermediateMessages),
+        targets: explicit.targets,
+      }
+    }
+    return ctx
+  }
+
+  hasActiveTurn(sessionId: string): boolean {
+    if (this.isStopped()) return false
+    const sid = sessionId.trim()
+    if (!sid) return false
+    return Boolean(this.findActiveTurnForSession(sid))
+  }
+
+  isSessionTurnSilenced(sessionId: string): boolean {
+    if (this.isStopped()) return false
+    const sid = sessionId.trim()
+    if (!sid) return false
+    return Boolean(this.findActiveTurnForSession(sid)?.silencedByControl)
+  }
+
+  markSessionTurnSilent(
+    sessionId: string,
+    reason?: string,
+    options?: { readonly force?: boolean },
+  ): ScheduleSilenceTurnResult {
+    if (this.isStopped()) return { matched: false }
+    const sid = sessionId.trim()
+    if (!sid) return { matched: false }
+    const activeTurn = this.findActiveTurnForSession(sid)
+    if (!activeTurn) return { matched: false }
+
+    if (!options?.force && activeTurn.sentMidTurnCount === 0) {
+      const terminalText = normalizeReplyText(activeTurn.replyTracker.result(), {
+        allowSilentSentinel: true,
+      })
+      const unsentReplyText = terminalText || activeTurn.fallbackStandaloneText?.trim() || ''
+      if (unsentReplyText) {
+        return {
+          matched: true,
+          silenced: false,
+          blockedByUnsentReply: true,
+          unsentReplyText,
+        }
+      }
+    }
+
+    activeTurn.silencedByControl = true
+    const trimmedReason = reason?.trim()
+    activeTurn.silenceReason = trimmedReason || undefined
+    activeTurn.pendingHandoff = undefined
+    return { matched: true, silenced: true }
+  }
+
+  stagePendingHandoff(
+    sessionId: string,
+    input: {
+      readonly botId: string
+      readonly chatId: string
+      readonly handoff: PendingPeerHandoff
+    },
+  ): ScheduleStagePendingHandoffResult {
+    if (this.isStopped()) return { status: 'not_active' }
+    const sid = sessionId.trim()
+    if (!sid) return { status: 'not_active' }
+
+    const activeTurn = this.findActiveTurnForSession(sid)
+    if (!activeTurn) return { status: 'not_active' }
+    if (activeTurn.silencedByControl) {
+      return {
+        status: 'rejected',
+        code: 'schedule_turn_silenced',
+        reason: '当前定时任务轮次已通过 workmate silence 标记静默，禁止再暂存交棒',
+        httpStatus: 409,
+      }
+    }
+
+    const rejection = this.validateHandoffTargetForSession(sid, input.botId, input.chatId)
+    if (rejection) return rejection
+
+    const hadPrevious = Boolean(activeTurn.pendingHandoff)
+    activeTurn.pendingHandoff = {
+      botId: input.botId.trim(),
+      chatId: input.chatId.trim(),
+      pending: input.handoff,
+    }
+    return {
+      status: 'staged',
+      ...(hadPrevious ? { replacedPrevious: true } : {}),
+    }
+  }
+
+  private findActiveTurnForSession(sessionId: string): ActiveScheduleTurn | undefined {
+    const currentTurn = this.currentTurnBySession.get(sessionId)
+    if (currentTurn !== undefined) {
+      const direct = this.activeTurns.get(`${sessionId}:${currentTurn}`)
+      if (direct) return direct
+    }
+    let latest: ActiveScheduleTurn | undefined
+    for (const turn of this.activeTurns.values()) {
+      if (turn.sessionId !== sessionId) continue
+      if (
+        !latest ||
+        turn.startedMs > latest.startedMs ||
+        (turn.startedMs === latest.startedMs && turn.turn > latest.turn)
+      ) {
+        latest = turn
+      }
+    }
+    return latest
+  }
+
+  private validateHandoffTargetForSession(
+    sessionId: string,
+    botId: string,
+    chatId: string,
+  ): Extract<ScheduleStagePendingHandoffResult, { readonly status: 'rejected' }> | undefined {
+    const cleanBotId = botId.trim()
+    const cleanChatId = chatId.trim()
+    if (!cleanBotId || !cleanChatId) {
+      return {
+        status: 'rejected',
+        code: 'schedule_handoff_target_mismatch',
+        reason: '缺少有效的定时任务目标 botId 或 chatId，已拒绝暂存交棒',
+        httpStatus: 403,
+      }
+    }
+
+    const rawSessionCtx = this.activeSessionContexts.get(sessionId)
+    if (rawSessionCtx) {
+      const liveExplicit = this.host.store.getScheduleBinding(rawSessionCtx.scheduleId)
+      if (liveExplicit && !liveExplicit.enabled) {
+        return {
+          status: 'rejected',
+          code: 'schedule_handoff_disabled',
+          reason: '当前定时任务的飞书通知绑定已关闭，禁止暂存交棒',
+          httpStatus: 403,
+        }
+      }
+      const effectiveTargets =
+        liveExplicit && liveExplicit.targets.length > 0 ? liveExplicit.targets : rawSessionCtx.targets
+      return this.matchAllowedHandoffTarget(effectiveTargets, cleanBotId, cleanChatId)
+    }
+
+    const scheduleId = this.sessionScheduleIds.get(sessionId)
+    if (scheduleId) {
+      const explicit = this.host.store.getScheduleBinding(scheduleId)
+      if (explicit && !explicit.enabled) {
+        return {
+          status: 'rejected',
+          code: 'schedule_handoff_disabled',
+          reason: '当前定时任务的飞书通知绑定已关闭，禁止暂存交棒',
+          httpStatus: 403,
+        }
+      }
+      const inferred = this.inferredOriginById.get(scheduleId)
+      const knownTargets: readonly LarkScheduleTarget[] =
+        explicit && explicit.targets.length > 0
+          ? explicit.targets
+          : inferred
+            ? [
+                {
+                  botId: inferred.botId,
+                  chatId: inferred.chatId,
+                  ...(inferred.chatType ? { chatType: inferred.chatType } : {}),
+                },
+              ]
+            : []
+      if (knownTargets.length === 0) {
+        return {
+          status: 'rejected',
+          code: 'schedule_handoff_disabled',
+          reason: '当前定时任务未绑定有效的飞书群聊通知目标，禁止暂存交棒',
+          httpStatus: 403,
+        }
+      }
+      return this.matchAllowedHandoffTarget(knownTargets, cleanBotId, cleanChatId)
+    }
+
+    return {
+      status: 'rejected',
+      code: 'schedule_handoff_target_mismatch',
+      reason: '无法确认当前定时任务的绑定群聊归属，已按 fail-closed 原则拒绝暂存交棒',
+      httpStatus: 403,
+    }
+  }
+
+  private matchAllowedHandoffTarget(
+    targets: readonly LarkScheduleTarget[],
+    botId: string,
+    chatId: string,
+  ): Extract<ScheduleStagePendingHandoffResult, { readonly status: 'rejected' }> | undefined {
+    const matched = targets.find((t) => t.botId === botId && t.chatId === chatId)
+    if (!matched) {
+      return {
+        status: 'rejected',
+        code: 'schedule_handoff_target_mismatch',
+        reason: '目标群聊或智能体不属于当前定时任务的绑定范围，已拒绝暂存交棒',
+        httpStatus: 403,
+      }
+    }
+    if (this.isTargetP2p(matched)) {
+      return {
+        status: 'rejected',
+        code: 'schedule_handoff_p2p_forbidden',
+        reason: '私聊（P2P）定时任务不支持多智能体协作交棒',
+        httpStatus: 400,
+      }
+    }
+    return undefined
+  }
+
+  private isTargetP2p(target: LarkScheduleTarget): boolean {
+    return target.chatType === 'p2p' || this.resolveTargetDisplay(target).chatType === 'p2p'
+  }
+
+  private resolveFirstTurnCollabReminder(
+    botId: string,
+    singleTarget: LarkScheduleTarget | undefined,
+  ): string | undefined {
+    if (!singleTarget?.chatId || this.isTargetP2p(singleTarget)) return undefined
+    const botOpenId = this.host.getBotOpenId?.(botId)
+    const roster = this.host.peerCollab?.resolvePromptCollabRoster?.({
+      botId,
+      chatId: singleTarget.chatId,
+      ...(botOpenId ? { selfBotOpenId: botOpenId } : {}),
+    })
+    return roster ? composeCollabPeersReminder(roster) || undefined : undefined
   }
 
   /**
@@ -452,6 +724,9 @@ export class ScheduleNotifier {
       session,
     )
     const reminderBlocks: string[] = []
+    if (scheduleIds.length > 0) {
+      this.activeSessionContexts.delete(sessionId)
+    }
     for (const scheduleId of scheduleIds) {
       const built = this.buildScheduleReminderSync(sessionId, scheduleId)
       if (built) reminderBlocks.push(built)
@@ -501,7 +776,13 @@ export class ScheduleNotifier {
         explicit && explicit.targets.length > 0
           ? explicit.targets
           : inferred
-            ? [{ botId: inferred.botId, chatId: inferred.chatId }]
+            ? [
+                {
+                  botId: inferred.botId,
+                  chatId: inferred.chatId,
+                  ...(inferred.chatType ? { chatType: inferred.chatType } : {}),
+                },
+              ]
             : []
       allTargets.push(...targets)
       if (entry?.title?.trim()) queryParts.push(entry.title.trim())
@@ -516,6 +797,11 @@ export class ScheduleNotifier {
 
     const distinctChatIds = new Set(allTargets.map((t) => t.chatId).filter(Boolean))
     const singleChatId = distinctChatIds.size === 1 ? [...distinctChatIds][0] : undefined
+    const singleChatTargets = singleChatId ? allTargets.filter((t) => t.chatId === singleChatId) : []
+    const singleTarget =
+      singleChatTargets.length > 0 && !singleChatTargets.some((t) => this.isTargetP2p(t))
+        ? singleChatTargets[0]
+        : undefined
     const singleGroup = singleChatId ? this.host.store.getGroup(bot.id, singleChatId) : undefined
 
     const rawWorkingDir =
@@ -538,6 +824,7 @@ export class ScheduleNotifier {
         ...(queryText ? { queryText } : {}),
       },
     )
+    const collabReminder = this.resolveFirstTurnCollabReminder(bot.id, singleTarget)
 
     this.identityInjectedSessions.add(sessionId)
     if (this.identityInjectedSessions.size > MAX_IDENTITY_INJECTED_SESSIONS) {
@@ -545,7 +832,7 @@ export class ScheduleNotifier {
       if (oldest) this.identityInjectedSessions.delete(oldest)
     }
 
-    return [roleReminder, memoryReminder].filter((s): s is string => Boolean(s))
+    return [roleReminder, memoryReminder, collabReminder].filter((s): s is string => Boolean(s))
   }
 
   private maybeAttachLaunchProfileRecord(session: Session, scheduleIds: readonly string[]): void {
@@ -723,7 +1010,13 @@ export class ScheduleNotifier {
       explicit && explicit.targets.length > 0
         ? explicit.targets
         : inferred
-          ? [{ botId: inferred.botId, chatId: inferred.chatId }]
+          ? [
+              {
+                botId: inferred.botId,
+                chatId: inferred.chatId,
+                ...(inferred.chatType ? { chatType: inferred.chatType } : {}),
+              },
+            ]
           : []
 
     if (enabled && rawTargets.length > 0) {
@@ -1228,7 +1521,21 @@ export class ScheduleNotifier {
       if (turnNum === undefined) return
       const active = this.activeTurns.get(`${sid}:${turnNum}`)
       if (!active) return
+      const prevTerminal = normalizeReplyText(active.replyTracker.result(), {
+        allowSilentSentinel: true,
+      })
       active.replyTracker.onEvent(event)
+      const nextRaw = active.replyTracker.result()
+      const nextTerminal = normalizeReplyText(nextRaw, { allowSilentSentinel: true })
+      if (
+        prevTerminal &&
+        !nextTerminal &&
+        !isSilentReplySentinel(nextRaw) &&
+        active.sentMidTurnCount === 0 &&
+        !this.getActiveSessionContext(sid)?.sendIntermediateMessages
+      ) {
+        active.fallbackStandaloneText = prevTerminal
+      }
       return
     }
     if (event.type === 'turn/end') {
@@ -1246,6 +1553,7 @@ export class ScheduleNotifier {
         reasonKind === 'blocked' ||
         reasonKind === 'forked'
       ) {
+        active.pendingHandoff = undefined
         return
       }
       const errorMessage =

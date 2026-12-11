@@ -307,6 +307,7 @@ export class LarkBridgeManager {
       connections: this.connections,
       getFacade: () => this.facade,
       getInbound: () => this.inbound,
+      getSchedules: () => this.schedules,
     })
 
     this.localPeerBus = new LocalPeerBus({
@@ -468,6 +469,7 @@ export class LarkBridgeManager {
       store,
       workspaces: this.workspaces,
       memory: this.memory,
+      peerCollab: this.peerCollab,
       getBotOpenId: (botId) => this.connections.getTransport(botId)?.state.botOpenId,
       getCachedUserName: (botId, openId) =>
         this.connections.getTransport(botId)?.getCachedUserName?.(openId),
