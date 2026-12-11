@@ -678,6 +678,10 @@ export class BridgeDatabase {
     }
   }
 
+  private isMatchingMigrationName(appliedName: string, mig: SqlMigration): boolean {
+    return appliedName === mig.name || Boolean(mig.legacyNames?.includes(appliedName))
+  }
+
   private applyPendingMigrations(migrations: readonly SqlMigration[]): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -702,7 +706,7 @@ export class BridgeDatabase {
     for (const mig of sorted) {
       const existing = applied.get(mig.version)
       if (existing) {
-        if (existing.name !== mig.name) {
+        if (!this.isMatchingMigrationName(existing.name, mig)) {
           throw new Error(
             `SQLite migration version conflict at v${mig.version}: database already applied "${existing.name}", but current binary expects "${mig.name}"`,
           )
@@ -718,7 +722,7 @@ export class BridgeDatabase {
         ).get(mig.version) as { name?: string } | undefined
         if (already) {
           const appliedName = String(already.name ?? '')
-          if (appliedName !== mig.name) {
+          if (!this.isMatchingMigrationName(appliedName, mig)) {
             throw new Error(
               `SQLite migration version conflict at v${mig.version}: database already applied "${appliedName}", but current binary expects "${mig.name}"`,
             )

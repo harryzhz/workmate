@@ -3,6 +3,7 @@ import type { SqlMigration } from './001-initial.js'
 export const MEMORY_MIGRATION: SqlMigration = {
   version: 3,
   name: '003_memory',
+  legacyNames: ['003_bridge_memory'],
   sql: `
 CREATE TABLE IF NOT EXISTS memory_entries (
   id                TEXT PRIMARY KEY,

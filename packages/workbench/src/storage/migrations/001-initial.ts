@@ -1,6 +1,8 @@
 export interface SqlMigration {
   readonly version: number
   readonly name: string
+  /** Historical migration names accepted as aliases for the same version during upgrade. */
+  readonly legacyNames?: readonly string[]
   readonly sql: string
 }
 
