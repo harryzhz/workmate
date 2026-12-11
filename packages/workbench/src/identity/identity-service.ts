@@ -1,4 +1,4 @@
-import { SessionIdentityError, type ResolvedCliSessionIdentity } from '../agent-tool-facade.js'
+import type { ResolvedCliSessionIdentity } from '../agent-tool-facade.js'
 import type { ExecutingTurnContext } from '../inbound/turn-state-registry.js'
 import type { BridgeDatabase } from '../storage/database.js'
 import { IdentityAdapterRegistry } from './adapter-registry.js'
@@ -8,6 +8,11 @@ import {
   type WatchPendingAuthInput,
 } from './auth-auto-completer.js'
 import { IdentityAuthFlow, type LarkAppBootstrapCredentials } from './auth-flow.js'
+import {
+  IdentityExecutionResolver,
+  type ResolveExecutionIdentityInput,
+  type SessionIdentityInspectionResult,
+} from './execution-resolver.js'
 import { IdentityRepo, type ListIdentityAuditOptions } from './identity-repo.js'
 import {
   PluginToolDriver,
@@ -35,7 +40,6 @@ import {
   syncSandboxGitConfig,
   type SandboxCommandRunner,
 } from './tool-adapters.js'
-import { classifyExecutingTurnActor } from './turn-actor.js'
 import {
   IdentitySandboxConfigSchema,
   IdentityToolConfigSchema,
@@ -47,8 +51,6 @@ import {
   type BatchToolAuthBeginResult,
   type BatchToolAuthVerifyResult,
   type IdentityAuditEventRecord,
-  type IdentityResolutionErrorCode,
-  type IdentityResolutionSource,
   type IdentityResolveResult,
   type IdentitySandboxConfig,
   type IdentityToolConfig,
@@ -60,6 +62,8 @@ import {
   type ToolAuthBeginResult,
   type ToolAuthVerifyResult,
 } from './types.js'
+
+export type { ResolveExecutionIdentityInput, SessionIdentityInspectionResult }
 
 const DEFAULT_LINKED_VERIFY_RETRY_DELAY_MS = 2_000
 
@@ -107,24 +111,6 @@ export interface MemberIdentityServiceHost {
   resolveLarkAppCredentials?(botId?: string): LarkAppBootstrapCredentials | undefined
 }
 
-export interface ResolveExecutionIdentityInput {
-  readonly toolName: string
-  readonly args?: readonly string[]
-  readonly sessionId?: string
-  readonly externalSessionId?: string
-  readonly isHostOperator?: boolean
-  readonly signal?: AbortSignal
-}
-
-export interface SessionIdentityInspectionResult {
-  readonly enabled: boolean
-  readonly resolved: boolean
-  readonly source?: IdentityResolutionSource
-  readonly unionId?: string
-  readonly member?: MemberIdentityView
-  readonly tools: readonly { readonly name: string; readonly mode: string; readonly enabled: boolean }[]
-}
-
 export interface UpsertMemberIdentityInput {
   readonly unionId: string
   readonly slug?: string
@@ -145,6 +131,7 @@ export class MemberIdentityService {
   private readonly plugins: PluginToolDriver
   readonly registry: IdentityAdapterRegistry
   private readonly autoCompleter: AuthAutoCompleter
+  private readonly executionResolver: IdentityExecutionResolver
 
   constructor(private readonly host: MemberIdentityServiceHost) {
     this.repo = new IdentityRepo(host.db)
@@ -187,6 +174,35 @@ export class MemberIdentityService {
       },
       host.autoComplete,
     )
+    this.executionResolver = new IdentityExecutionResolver({
+      dataDir: host.dataDir,
+      repo: this.repo,
+      registry: this.registry,
+      plugins: this.plugins,
+      getConfig: () => this.getConfig(),
+      findMember: (unionIdOrSlug) => this.findMember(unionIdOrSlug),
+      ensureMember: (input) => this.ensureMember(input),
+      getMemberView: (unionIdOrSlug) => this.getMemberView(unionIdOrSlug),
+      resolveCanonicalMemberId: (input) => this.resolveCanonicalMemberId(input),
+      resolveCliSessionIdentity: (rawSessionId, externalSessionId) =>
+        host.resolveCliSessionIdentity(rawSessionId, externalSessionId),
+      getExecutingTurnContext: (sessionId) => host.getExecutingTurnContext(sessionId),
+      ...(host.resolveAutomationSessionContext
+        ? {
+            resolveAutomationSessionContext: (sessionId: string) =>
+              host.resolveAutomationSessionContext!(sessionId),
+          }
+        : {}),
+      ...(host.getBotAdminUsers
+        ? { getBotAdminUsers: (botId: string) => host.getBotAdminUsers!(botId) }
+        : {}),
+      ...(host.resolveUserUnionId
+        ? {
+            resolveUserUnionId: (botId: string, openId: string) =>
+              host.resolveUserUnionId!(botId, openId),
+          }
+        : {}),
+    })
   }
 
   listPlugins(): DiscoveredIdentityPlugin[] {
@@ -535,147 +551,7 @@ export class MemberIdentityService {
   }
 
   async resolveForExecution(input: ResolveExecutionIdentityInput): Promise<IdentityResolveResult> {
-    const rawToolName = input.toolName.trim()
-    const config = this.getConfig()
-    if (!config.enabled) {
-      return { allowed: true, passthrough: true, toolName: rawToolName }
-    }
-
-    const tool = config.tools.find((t) => t.name === rawToolName)
-    if (!tool) {
-      return this.denyAndAudit({
-        toolName: rawToolName,
-        code: 'tool_not_configured',
-        message: `工具 "${rawToolName}" 未在成员身份沙箱清单中配置。`,
-      })
-    }
-    if (!tool.enabled) {
-      return { allowed: true, passthrough: true, toolName: tool.name }
-    }
-
-    let identity: ResolvedCliSessionIdentity
-    try {
-      identity = this.host.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      return this.denyAndAudit({
-        toolName: tool.name,
-        code:
-          err instanceof SessionIdentityError
-            ? 'session_identity_mismatch'
-            : 'missing_session_context',
-        message: msg,
-        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-      })
-    }
-
-    if (!identity.provided) {
-      if (input.isHostOperator) {
-        return { allowed: true, passthrough: true, toolName: tool.name }
-      }
-      const anonymous = await this.maybeAllowAnonymousTool(tool, input.args, undefined, input.signal)
-      if (anonymous) return anonymous
-      return this.denyAndAudit({
-        toolName: tool.name,
-        code: 'missing_session_context',
-        message: `拦截 "${tool.name}"：缺少有效会话身份上下文，拒绝回退宿主机默认凭证。`,
-      })
-    }
-
-    if (identity.unresolved || !identity.canonicalSessionId) {
-      const anonymous = await this.maybeAllowAnonymousTool(
-        tool,
-        input.args,
-        { ...(identity.rawSessionId ? { sessionId: identity.rawSessionId } : {}) },
-        input.signal,
-      )
-      if (anonymous) return anonymous
-      return this.denyAndAudit({
-        toolName: tool.name,
-        code: 'missing_session_context',
-        message: `拦截 "${tool.name}"：无法解析会话 "${identity.rawSessionId ?? ''}"，已按 fail-closed 拒绝。`,
-        ...(identity.rawSessionId ? { sessionId: identity.rawSessionId } : {}),
-      })
-    }
-
-    const sessionId = identity.canonicalSessionId
-    const executingTurn = this.host.getExecutingTurnContext(sessionId)
-    if (!executingTurn) {
-      return this.resolveAutomationOrNonHumanTurn({
-        config,
-        tool,
-        sessionId,
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-      })
-    }
-
-    const classified = classifyExecutingTurnActor(executingTurn)
-    if (classified.kind === 'ambiguous_batch') {
-      return this.denyAndAudit({
-        toolName: tool.name,
-        code: 'ambiguous_batch_sender',
-        message: '本轮合并了多位发送人的消息，已按 fail-closed 拦截身份工具调用；请由单人重新发送指令。',
-        sessionId,
-        botId: executingTurn.botId,
-        chatId: executingTurn.chatId,
-      })
-    }
-
-    if (classified.kind === 'pure_bot_listener') {
-      return this.resolveBotAdminForExecution({
-        config,
-        tool,
-        botId: executingTurn.botId,
-        chatId: executingTurn.chatId,
-        sessionId,
-        source: 'bot_listener_admin',
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-      })
-    }
-
-    if (classified.kind === 'non_human') {
-      return this.resolveNonHumanTurn({
-        config,
-        tool,
-        sessionId,
-        botId: executingTurn.botId,
-        chatId: executingTurn.chatId,
-        ...(input.args ? { args: input.args } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-      })
-    }
-
-    const resolvedHuman = await this.resolveCanonicalMemberIdAsync({
-      botId: executingTurn.botId,
-      ...(classified.unionId ? { unionId: classified.unionId } : {}),
-      ...(classified.openId ? { openId: classified.openId } : {}),
-      ...(classified.displayName ? { displayName: classified.displayName } : {}),
-    })
-    if (!resolvedHuman.unionId) {
-      return this.denyAndAudit({
-        toolName: tool.name,
-        code: 'missing_sender_identity',
-        message: '当前轮次缺少可识别的发送人身份，已按 fail-closed 拦截。',
-        sessionId,
-        botId: executingTurn.botId,
-        chatId: executingTurn.chatId,
-      })
-    }
-
-    return this.resolveForMember({
-      config,
-      tool,
-      unionId: resolvedHuman.unionId,
-      ...(resolvedHuman.displayName ? { displayName: resolvedHuman.displayName } : {}),
-      source: classified.source,
-      sessionId,
-      botId: executingTurn.botId,
-      chatId: executingTurn.chatId,
-      ...(input.args ? { args: input.args } : {}),
-      ...(input.signal ? { signal: input.signal } : {}),
-    })
+    return this.executionResolver.resolveForExecution(input)
   }
 
   /**
@@ -686,100 +562,7 @@ export class MemberIdentityService {
     readonly sessionId?: string
     readonly externalSessionId?: string
   }): Promise<SessionIdentityInspectionResult> {
-    const config = this.getConfig()
-    const tools = config.tools.map((t) => ({ name: t.name, mode: t.mode, enabled: t.enabled }))
-    let identity: ResolvedCliSessionIdentity
-    try {
-      identity = this.host.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
-    } catch {
-      return { enabled: config.enabled, resolved: false, tools }
-    }
-    const sessionId = identity.canonicalSessionId
-    if (!sessionId) {
-      return { enabled: config.enabled, resolved: false, tools }
-    }
-
-    const executingTurn = this.host.getExecutingTurnContext(sessionId)
-    if (executingTurn) {
-      const classified = classifyExecutingTurnActor(executingTurn)
-      if (classified.kind === 'human') {
-        const actor = await this.resolveCanonicalMemberIdAsync({
-          botId: executingTurn.botId,
-          ...(classified.unionId ? { unionId: classified.unionId } : {}),
-          ...(classified.openId ? { openId: classified.openId } : {}),
-          ...(classified.displayName ? { displayName: classified.displayName } : {}),
-        })
-        if (actor.unionId) {
-          const member = this.getMemberView(actor.unionId)
-          return {
-            enabled: config.enabled,
-            resolved: true,
-            source: classified.source,
-            unionId: actor.unionId,
-            ...(member ? { member } : {}),
-            tools,
-          }
-        }
-      } else if (classified.kind === 'pure_bot_listener') {
-        const admin = await this.pickBotAdminCandidate(executingTurn.botId)
-        if (admin) {
-          const member = this.getMemberView(admin.unionId)
-          return {
-            enabled: config.enabled,
-            resolved: true,
-            source: 'bot_listener_admin',
-            unionId: admin.unionId,
-            ...(member ? { member } : {}),
-            tools,
-          }
-        }
-      }
-      if (config.allowNonHumanServiceIdentity && config.serviceIdentityUnionId) {
-        const svcMember = this.findMember(config.serviceIdentityUnionId)
-        const unionId = svcMember?.unionId ?? config.serviceIdentityUnionId
-        const member = this.getMemberView(unionId)
-        return {
-          enabled: config.enabled,
-          resolved: true,
-          source: 'service_identity',
-          unionId,
-          ...(member ? { member } : {}),
-          tools,
-        }
-      }
-      return { enabled: config.enabled, resolved: false, tools }
-    }
-
-    const automation = this.host.resolveAutomationSessionContext?.(sessionId)
-    if (automation) {
-      const picked = await this.pickAutomationMemberCandidate(automation)
-      if (picked) {
-        const member = this.getMemberView(picked.unionId)
-        return {
-          enabled: config.enabled,
-          resolved: true,
-          source: picked.source,
-          unionId: picked.unionId,
-          ...(member ? { member } : {}),
-          tools,
-        }
-      }
-    }
-
-    if (config.allowNonHumanServiceIdentity && config.serviceIdentityUnionId) {
-      const svcMember = this.findMember(config.serviceIdentityUnionId)
-      const unionId = svcMember?.unionId ?? config.serviceIdentityUnionId
-      const member = this.getMemberView(unionId)
-      return {
-        enabled: config.enabled,
-        resolved: true,
-        source: 'service_identity',
-        unionId,
-        ...(member ? { member } : {}),
-        tools,
-      }
-    }
-    return { enabled: config.enabled, resolved: false, tools }
+    return this.executionResolver.inspectSessionIdentity(input)
   }
 
   async beginAuth(input: {
@@ -1280,77 +1063,6 @@ export class MemberIdentityService {
     }
   }
 
-  private async maybeAllowAnonymousTool(
-    tool: IdentityToolConfig,
-    args: readonly string[] | undefined,
-    meta?: { readonly sessionId?: string; readonly botId?: string; readonly chatId?: string },
-    signal?: AbortSignal,
-  ): Promise<IdentityResolveResult | undefined> {
-    const adapter = this.registry.get(tool.mode)
-    if (!adapter.resolveAnonymous) return undefined
-    let outcome
-    try {
-      outcome = await adapter.resolveAnonymous({
-        tool,
-        ...(args ? { args } : {}),
-        ...(signal ? { signal } : {}),
-      })
-    } catch {
-      // Fail closed whenever an anonymous adapter probe errors or times out.
-      return undefined
-    }
-    if (!outcome) return undefined
-    this.repo.recordAudit({
-      toolName: tool.name,
-      action: 'resolve',
-      outcome: 'allowed',
-      reason: outcome.reason,
-      ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
-      ...(meta?.botId ? { botId: meta.botId } : {}),
-      ...(meta?.chatId ? { chatId: meta.chatId } : {}),
-    })
-    return {
-      allowed: true,
-      source: outcome.source,
-      toolName: tool.name,
-      envSet: outcome.env.envSet,
-      envUnset: outcome.env.envUnset,
-      prependArgs: outcome.env.prependArgs,
-    }
-  }
-
-  private async resolveCanonicalMemberIdAsync(input: {
-    readonly botId?: string
-    readonly openId?: string
-    readonly unionId?: string
-    readonly displayName?: string
-  }): Promise<{ readonly unionId?: string; readonly displayName?: string }> {
-    const sync = this.resolveCanonicalMemberId(input)
-    if (sync.unionId && !sync.unionId.startsWith('open:')) {
-      return sync
-    }
-    const cleanOpen = input.openId?.trim()
-    const cleanBot = input.botId?.trim()
-    if (cleanBot && cleanOpen && this.host.resolveUserUnionId) {
-      const live = await this.host.resolveUserUnionId(cleanBot, cleanOpen).catch(() => undefined)
-      if (live?.unionId?.trim()) {
-        return {
-          unionId: live.unionId.trim(),
-          ...(input.displayName?.trim() || live.displayName?.trim() || sync.displayName
-            ? { displayName: input.displayName?.trim() || live.displayName?.trim() || sync.displayName }
-            : {}),
-        }
-      }
-    }
-    return sync
-  }
-
-  private isGhToolAuthorized(unionId: string, config: IdentitySandboxConfig): boolean {
-    const ghTool = config.tools.find((t) => t.mode === 'gh' && t.enabled)
-    if (!ghTool) return false
-    return this.isMemberToolGrantSatisfied(unionId, ghTool, config)
-  }
-
   private syncMemberGitConfig(
     member: MemberIdentityRecord,
     paths: ReturnType<typeof ensureMemberSandboxDirs>,
@@ -1361,545 +1073,10 @@ export class MemberIdentityService {
     const ghCredential = this.adapters.resolveGhGitCredentialBinding(
       config,
       paths,
-      this.isGhToolAuthorized(member.unionId, config),
+      this.executionResolver.isGhToolAuthorized(member.unionId, config),
     )
     syncSandboxGitConfig(member, paths, gitTool, {
       ...(ghCredential ? { ghCredential } : {}),
     })
-  }
-
-  private isMemberToolGrantSatisfied(
-    unionId: string,
-    tool: IdentityToolConfig,
-    config: IdentitySandboxConfig = this.getConfig(),
-    manifest?: IdentityPluginManifest,
-  ): boolean {
-    if (!this.registry.isAuthRequired(tool, manifest)) return true
-    if (this.registry.isLinkedOnlyTool(tool, manifest)) {
-      const deps = this.registry.getDependencies(tool, manifest)
-      return deps.every((depName) => {
-        const depTool = config.tools.find((t) => t.name === depName)
-        if (!depTool || this.registry.isAuthRequired(depTool)) {
-          return this.repo.getGrant(unionId, depName)?.status === 'authorized'
-        }
-        return true
-      })
-    }
-    return this.repo.getGrant(unionId, tool.name)?.status === 'authorized'
-  }
-
-  private async pickBotAdminCandidate(
-    botId: string | undefined,
-    tool?: IdentityToolConfig,
-  ): Promise<{ readonly unionId: string; readonly displayName?: string } | undefined> {
-    const cleanBotId = botId?.trim()
-    if (!cleanBotId || !this.host.getBotAdminUsers) return undefined
-    const botInfo = this.host.getBotAdminUsers(cleanBotId)
-    if (!botInfo || botInfo.adminUsers.length === 0) return undefined
-
-    const seen = new Set<string>()
-    const candidates: Array<{ readonly unionId: string; readonly displayName?: string }> = []
-    for (const rawAdmin of botInfo.adminUsers) {
-      const trimmed = rawAdmin.trim()
-      if (!trimmed) continue
-      const existingByKey = this.findMember(trimmed)
-      let resolved: { readonly unionId?: string; readonly displayName?: string }
-      if (existingByKey) {
-        resolved = { unionId: existingByKey.unionId, displayName: existingByKey.displayName }
-      } else if (trimmed.startsWith('on_')) {
-        resolved = { unionId: trimmed }
-      } else {
-        resolved = await this.resolveCanonicalMemberIdAsync({
-          botId: cleanBotId,
-          openId: trimmed,
-        })
-      }
-      if (!resolved.unionId || seen.has(resolved.unionId)) continue
-      seen.add(resolved.unionId)
-      const stored = this.repo.getMember(resolved.unionId)
-      if (stored && stored.status !== 'active') continue
-      candidates.push({
-        unionId: resolved.unionId,
-        ...(resolved.displayName || stored?.displayName
-          ? { displayName: resolved.displayName || stored?.displayName }
-          : {}),
-      })
-    }
-
-    if (candidates.length === 0) return undefined
-    if (tool) {
-      const authorizedAdmin = candidates.find((c) => this.isMemberToolGrantSatisfied(c.unionId, tool))
-      if (authorizedAdmin) return authorizedAdmin
-    }
-    return candidates[0]
-  }
-
-  private async pickAutomationMemberCandidate(
-    automation: AutomationSessionIdentityContext,
-    tool?: IdentityToolConfig,
-  ): Promise<
-    | {
-        readonly unionId: string
-        readonly displayName?: string
-        readonly source: IdentityResolutionSource
-      }
-    | undefined
-  > {
-    if (automation.kind === 'schedule' && automation.runAsUnionId?.trim()) {
-      const raw = automation.runAsUnionId.trim()
-      const matched = this.findMember(raw)
-      return {
-        unionId: matched ? matched.unionId : raw,
-        ...(matched?.displayName ? { displayName: matched.displayName } : {}),
-        source: 'schedule_run_as',
-      }
-    }
-
-    if (
-      (automation.kind === 'schedule' || automation.kind === 'reminder') &&
-      (automation.creatorUnionId?.trim() || automation.creatorOpenId?.trim())
-    ) {
-      const matchedByUnion = automation.creatorUnionId?.trim()
-        ? this.findMember(automation.creatorUnionId.trim())
-        : undefined
-      const resolved = matchedByUnion
-        ? { unionId: matchedByUnion.unionId, displayName: matchedByUnion.displayName }
-        : await this.resolveCanonicalMemberIdAsync({
-            ...(automation.botId ? { botId: automation.botId } : {}),
-            ...(automation.creatorUnionId ? { unionId: automation.creatorUnionId } : {}),
-            ...(automation.creatorOpenId ? { openId: automation.creatorOpenId } : {}),
-            ...(automation.creatorName ? { displayName: automation.creatorName } : {}),
-          })
-      if (resolved.unionId) {
-        return {
-          unionId: resolved.unionId,
-          ...(resolved.displayName ? { displayName: resolved.displayName } : {}),
-          source: automation.kind === 'schedule' ? 'schedule_creator' : 'reminder_creator',
-        }
-      }
-    }
-
-    if (automation.botId) {
-      const admin = await this.pickBotAdminCandidate(automation.botId, tool)
-      if (admin) {
-        const source: IdentityResolutionSource =
-          automation.kind === 'schedule'
-            ? 'schedule_bot_admin'
-            : automation.kind === 'reminder'
-              ? 'reminder_bot_admin'
-              : 'dreaming_bot_admin'
-        return { ...admin, source }
-      }
-    }
-
-    return undefined
-  }
-
-  private async resolveAutomationOrNonHumanTurn(options: {
-    readonly config: IdentitySandboxConfig
-    readonly tool: IdentityToolConfig
-    readonly sessionId: string
-    readonly args?: readonly string[]
-    readonly signal?: AbortSignal
-  }): Promise<IdentityResolveResult> {
-    const { config, tool, sessionId, args, signal } = options
-    const automation = this.host.resolveAutomationSessionContext?.(sessionId)
-    if (automation) {
-      const picked = await this.pickAutomationMemberCandidate(automation, tool)
-      if (picked) {
-        return this.resolveForMember({
-          config,
-          tool,
-          unionId: picked.unionId,
-          ...(picked.displayName ? { displayName: picked.displayName } : {}),
-          source: picked.source,
-          sessionId,
-          ...(automation.botId ? { botId: automation.botId } : {}),
-          ...(automation.chatId ? { chatId: automation.chatId } : {}),
-          ...(args ? { args } : {}),
-          ...(signal ? { signal } : {}),
-        })
-      }
-      return this.resolveNonHumanTurn({
-        config,
-        tool,
-        sessionId,
-        ...(automation.botId ? { botId: automation.botId } : {}),
-        ...(automation.chatId ? { chatId: automation.chatId } : {}),
-        ...(args ? { args } : {}),
-        ...(signal ? { signal } : {}),
-        missingAdminHint: automation.botId
-          ? this.formatMissingAdminHint(automation.botId, tool.name, automation.kind)
-          : undefined,
-      })
-    }
-
-    return this.resolveNonHumanTurn({
-      config,
-      tool,
-      sessionId,
-      ...(args ? { args } : {}),
-      ...(signal ? { signal } : {}),
-    })
-  }
-
-  private async resolveBotAdminForExecution(options: {
-    readonly config: IdentitySandboxConfig
-    readonly tool: IdentityToolConfig
-    readonly botId: string
-    readonly chatId?: string
-    readonly sessionId: string
-    readonly source: IdentityResolutionSource
-    readonly args?: readonly string[]
-    readonly signal?: AbortSignal
-  }): Promise<IdentityResolveResult> {
-    const { config, tool, botId, chatId, sessionId, source, args, signal } = options
-    const admin = await this.pickBotAdminCandidate(botId, tool)
-    if (admin) {
-      return this.resolveForMember({
-        config,
-        tool,
-        unionId: admin.unionId,
-        ...(admin.displayName ? { displayName: admin.displayName } : {}),
-        source,
-        sessionId,
-        botId,
-        ...(chatId ? { chatId } : {}),
-        ...(args ? { args } : {}),
-        ...(signal ? { signal } : {}),
-      })
-    }
-    return this.resolveNonHumanTurn({
-      config,
-      tool,
-      sessionId,
-      botId,
-      ...(chatId ? { chatId } : {}),
-      ...(args ? { args } : {}),
-      ...(signal ? { signal } : {}),
-      missingAdminHint: this.formatMissingAdminHint(botId, tool.name, 'listener'),
-    })
-  }
-
-  private formatMissingAdminHint(
-    botId: string,
-    toolName: string,
-    kind: 'schedule' | 'reminder' | 'dreaming' | 'listener',
-  ): string {
-    const botName = this.host.getBotAdminUsers?.(botId)?.botName || botId
-    const label =
-      kind === 'listener'
-        ? '机器人监听'
-        : kind === 'schedule'
-          ? '定时任务'
-          : kind === 'reminder'
-            ? '提醒'
-            : '夜间整理'
-    return `智能体「${botName}」未配置有效管理员（adminUsers），无法为${label}轮次解析 "${toolName}" 身份；请在智能体配置中添加管理员或显式配置服务身份。`
-  }
-
-  private async resolveNonHumanTurn(options: {
-    readonly config: IdentitySandboxConfig
-    readonly tool: IdentityToolConfig
-    readonly sessionId: string
-    readonly botId?: string
-    readonly chatId?: string
-    readonly args?: readonly string[]
-    readonly signal?: AbortSignal
-    readonly missingAdminHint?: string
-  }): Promise<IdentityResolveResult> {
-    const { config, tool, sessionId, botId, chatId, args, signal, missingAdminHint } = options
-    if (!config.allowNonHumanServiceIdentity) {
-      const anonymous = await this.maybeAllowAnonymousTool(
-        tool,
-        args,
-        {
-          sessionId,
-          ...(botId ? { botId } : {}),
-          ...(chatId ? { chatId } : {}),
-        },
-        signal,
-      )
-      if (anonymous) return anonymous
-      return this.denyAndAudit({
-        toolName: tool.name,
-        code: 'non_human_turn_denied',
-        message:
-          missingAdminHint ??
-          `定时任务或非真人轮次默认禁止调用 "${tool.name}"（fail-closed）；如需放行请显式配置服务身份。`,
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      })
-    }
-    if (tool.serviceIdentityOverride && Object.keys(tool.serviceIdentityOverride).length > 0) {
-      this.repo.recordAudit({
-        toolName: tool.name,
-        action: 'resolve',
-        outcome: 'allowed',
-        reason: 'service_identity_override',
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      })
-      return {
-        allowed: true,
-        source: 'service_identity',
-        toolName: tool.name,
-        envSet: { ...tool.serviceIdentityOverride },
-        envUnset: [...(tool.stripEnvKeys ?? [])],
-        prependArgs: [...(tool.prependArgs ?? [])],
-      }
-    }
-    if (config.serviceIdentityUnionId) {
-      const matched = this.findMember(config.serviceIdentityUnionId)
-      return this.resolveForMember({
-        config,
-        tool,
-        unionId: matched ? matched.unionId : config.serviceIdentityUnionId,
-        ...(matched?.displayName ? { displayName: matched.displayName } : {}),
-        source: 'service_identity',
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-        ...(args ? { args } : {}),
-        ...(signal ? { signal } : {}),
-      })
-    }
-    const anonymous = await this.maybeAllowAnonymousTool(
-      tool,
-      args,
-      {
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      },
-      signal,
-    )
-    if (anonymous) return anonymous
-    return this.denyAndAudit({
-      toolName: tool.name,
-      code: 'non_human_turn_denied',
-      message:
-        missingAdminHint ??
-        `已开启非真人服务身份开关，但未给 "${tool.name}" 或全局配置具体服务身份，已拒绝执行。`,
-      sessionId,
-      ...(botId ? { botId } : {}),
-      ...(chatId ? { chatId } : {}),
-    })
-  }
-
-  private async resolveForMember(options: {
-    readonly config: IdentitySandboxConfig
-    readonly tool: IdentityToolConfig
-    readonly unionId: string
-    readonly displayName?: string
-    readonly source?: IdentityResolutionSource
-    readonly sessionId: string
-    readonly botId?: string
-    readonly chatId?: string
-    readonly args?: readonly string[]
-    readonly signal?: AbortSignal
-  }): Promise<IdentityResolveResult> {
-    const { config, tool, unionId, displayName, source, sessionId, botId, chatId, args, signal } =
-      options
-    const member = this.ensureMember({
-      unionId,
-      ...(displayName ? { displayName } : {}),
-    })
-
-    if (member.status !== 'active') {
-      return this.denyAndAudit({
-        unionId: member.unionId,
-        memberSlug: member.slug,
-        toolName: tool.name,
-        code: 'member_disabled',
-        message: `成员 "${member.displayName || member.slug}" 的身份沙箱已停用。`,
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      })
-    }
-
-    let manifest: IdentityPluginManifest | undefined
-    if (tool.mode === 'plugin') {
-      try {
-        manifest = await this.plugins.getManifest(tool, signal)
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err)
-        this.repo.recordAudit({
-          unionId: member.unionId,
-          memberSlug: member.slug,
-          toolName: tool.name,
-          action: 'resolve',
-          outcome: 'error',
-          reason: detail.slice(0, 200),
-          sessionId,
-          ...(botId ? { botId } : {}),
-          ...(chatId ? { chatId } : {}),
-        })
-        return {
-          allowed: false,
-          ...(source ? { source } : {}),
-          code: 'plugin_failed',
-          toolName: tool.name,
-          member: {
-            unionId: member.unionId,
-            slug: member.slug,
-            displayName: member.displayName,
-          },
-          message: detail,
-        }
-      }
-    }
-
-    const grant = this.repo.getGrant(member.unionId, tool.name)
-    const isLinked = this.registry.isLinkedOnlyTool(tool, manifest)
-    const grantSatisfied = this.isMemberToolGrantSatisfied(member.unionId, tool, config, manifest)
-
-    if (!grantSatisfied) {
-      const deps = this.registry.getDependencies(tool, manifest)
-      const missingDep = isLinked
-        ? deps.find((depName) => this.repo.getGrant(member.unionId, depName)?.status !== 'authorized')
-        : undefined
-      const authTarget = missingDep ?? tool.name
-      const authHint = `/auth ${authTarget}`
-      this.repo.recordAudit({
-        unionId: member.unionId,
-        memberSlug: member.slug,
-        toolName: tool.name,
-        action: 'resolve',
-        outcome: 'auth_required',
-        reason: `grant_missing_or_${grant?.status ?? 'none'}`,
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      })
-      return {
-        allowed: false,
-        ...(source ? { source } : {}),
-        code: 'auth_required',
-        toolName: tool.name,
-        member: {
-          unionId: member.unionId,
-          slug: member.slug,
-          displayName: member.displayName,
-        },
-        authHint,
-        message: `成员 "${member.displayName || member.slug}" 尚未授权 "${tool.name}"。请向机器人发送 ${authHint}（私聊或群内触发后在私聊完成）完成本人授权。`,
-      }
-    }
-
-    const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
-    try {
-      const ghAuthorized =
-        tool.mode === 'git' ? this.isGhToolAuthorized(member.unionId, config) : undefined
-      const resolved = await this.registry.get(tool.mode).resolveEnv({
-        config,
-        tool,
-        member,
-        paths,
-        ...(args ? { args } : {}),
-        ...(ghAuthorized !== undefined ? { ghAuthorized } : {}),
-        ...(signal ? { signal } : {}),
-      })
-      // Self-heal stale non-authorized grant records (e.g. transient `expired` from initial linked verify)
-      // once runtime linked token exchange / dependent plugin resolution actually succeeds.
-      if (isLinked && grant?.status !== 'authorized') {
-        this.repo.upsertGrant({
-          unionId: member.unionId,
-          toolName: tool.name,
-          status: 'authorized',
-          authMeta: {
-            ...(grant?.authMeta?.accountLabel ? { accountLabel: grant.authMeta.accountLabel } : {}),
-            lastMessage: `工具 "${tool.name}" 凭证换票成功，已自动恢复授权状态。`,
-          },
-        })
-      }
-      this.repo.recordAudit({
-        unionId: member.unionId,
-        memberSlug: member.slug,
-        toolName: tool.name,
-        action: 'resolve',
-        outcome: 'allowed',
-        ...(source && source !== 'human_turn' ? { reason: source } : {}),
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      })
-      return {
-        allowed: true,
-        ...(source ? { source } : {}),
-        toolName: tool.name,
-        member: {
-          unionId: member.unionId,
-          slug: member.slug,
-          displayName: member.displayName,
-        },
-        envSet: resolved.envSet,
-        envUnset: resolved.envUnset,
-        prependArgs: resolved.prependArgs,
-      }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err)
-      const errorCode: IdentityResolutionErrorCode =
-        tool.mode === 'plugin'
-          ? 'plugin_failed'
-          : tool.mode === 'token-exchange'
-            ? 'token_exchange_failed'
-            : 'auth_required'
-      this.repo.recordAudit({
-        unionId: member.unionId,
-        memberSlug: member.slug,
-        toolName: tool.name,
-        action: 'resolve',
-        outcome: 'error',
-        reason: detail.slice(0, 200),
-        sessionId,
-        ...(botId ? { botId } : {}),
-        ...(chatId ? { chatId } : {}),
-      })
-      return {
-        allowed: false,
-        ...(source ? { source } : {}),
-        code: errorCode,
-        toolName: tool.name,
-        member: {
-          unionId: member.unionId,
-          slug: member.slug,
-          displayName: member.displayName,
-        },
-        message: detail,
-      }
-    }
-  }
-
-  private denyAndAudit(input: {
-    readonly unionId?: string
-    readonly memberSlug?: string
-    readonly toolName: string
-    readonly code: IdentityResolutionErrorCode
-    readonly message: string
-    readonly sessionId?: string
-    readonly botId?: string
-    readonly chatId?: string
-  }): IdentityResolveResult {
-    this.repo.recordAudit({
-      ...(input.unionId ? { unionId: input.unionId } : {}),
-      ...(input.memberSlug ? { memberSlug: input.memberSlug } : {}),
-      toolName: input.toolName,
-      action: 'resolve',
-      outcome: 'denied',
-      reason: input.code,
-      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-      ...(input.botId ? { botId: input.botId } : {}),
-      ...(input.chatId ? { chatId: input.chatId } : {}),
-    })
-    return {
-      allowed: false,
-      code: input.code,
-      toolName: input.toolName,
-      message: input.message,
-    }
   }
 }
