@@ -23,6 +23,8 @@ import {
   filterDreamSessions,
   formatDreamDateHeading,
   formatLocalClockTime,
+  isCancelledDreamSession,
+  isSyntheticDreamRecordId,
   resolveDreamDateKey,
   resolveDreamSkippedStages,
   resolveDreamStages,
@@ -59,14 +61,18 @@ function DreamRunBlock({
     [stages, skippedStages],
   )
   const badges = useMemo(() => buildDreamOutputBadges(run), [run])
+  const cancelled = isCancelledDreamSession(run)
+  const hasRealPrimarySession = !isSyntheticDreamRecordId(run.sessionId)
   const dotState =
     run.status === 'running'
       ? 'ongoing'
-      : run.status === 'failed'
-        ? 'error'
-        : skippedStages.length > 0
-          ? 'warning'
-          : 'done'
+      : cancelled
+        ? 'idle'
+        : run.status === 'failed'
+          ? 'error'
+          : skippedStages.length > 0
+            ? 'warning'
+            : 'done'
   const botDisplayName = bot?.name || run.botName || run.botId
   const startClock = formatLocalClockTime(run.createdAtMs || run.lastActivityMs)
   const runtimeLabel = resolveRuntimeDisplayName(run.agentPreset, runtimes, run.runtimeProfileId)
@@ -98,7 +104,47 @@ function DreamRunBlock({
     modelLabel ? `${runtimeLabel} · ${modelLabel}` : runtimeLabel || null,
   ].filter(Boolean)
 
-  const failSummary = run.status === 'failed' && run.summary ? cleanSummaryDetail(run.summary) : ''
+  const failSummary =
+    run.status === 'failed' && !cancelled && run.summary ? cleanSummaryDetail(run.summary) : ''
+
+  const primaryMenuItems = hasRealPrimarySession
+    ? [
+        ...(onOpenFullSession
+          ? [
+              {
+                id: 'open-primary',
+                label: '在会话页打开主会话',
+                onSelect: () => onOpenFullSession(run.sessionId),
+              },
+            ]
+          : []),
+        {
+          id: 'copy-id',
+          label: '复制主会话 ID',
+          onSelect: () => {
+            void navigator.clipboard
+              ?.writeText(run.sessionId)
+              .then(() => onToast('已复制会话 ID', true))
+              .catch(() => onToast('复制失败，请手动复制', false))
+          },
+        },
+      ]
+    : []
+
+  const menuItems = [
+    ...primaryMenuItems,
+    ...(run.status !== 'running' && onDelete
+      ? [
+          ...(primaryMenuItems.length > 0 ? [{ type: 'separator' as const, id: 'sep-del' }] : []),
+          {
+            id: 'delete',
+            label: '移除记录',
+            danger: true,
+            onSelect: () => onDelete(run),
+          },
+        ]
+      : []),
+  ]
 
   return (
     <div className="fb-dream-run">
@@ -122,43 +168,11 @@ function DreamRunBlock({
             <div className="fb-dream-run-meta fb-num">{metaParts.join(' · ')}</div>
           </div>
         </div>
-        <div className="fb-dream-run-ops">
-          <OverflowMenu
-            label={`${botDisplayName} 整理记录更多操作`}
-            items={[
-              ...(onOpenFullSession
-                ? [
-                    {
-                      id: 'open-primary',
-                      label: '在会话页打开主会话',
-                      onSelect: () => onOpenFullSession(run.sessionId),
-                    },
-                  ]
-                : []),
-              {
-                id: 'copy-id',
-                label: '复制主会话 ID',
-                onSelect: () => {
-                  void navigator.clipboard
-                    ?.writeText(run.sessionId)
-                    .then(() => onToast('已复制会话 ID', true))
-                    .catch(() => onToast('复制失败，请手动复制', false))
-                },
-              },
-              ...(run.status !== 'running' && onDelete
-                ? [
-                    { type: 'separator' as const, id: 'sep-del' },
-                    {
-                      id: 'delete',
-                      label: '移除记录',
-                      danger: true,
-                      onSelect: () => onDelete(run),
-                    },
-                  ]
-                : []),
-            ]}
-          />
-        </div>
+        {menuItems.length > 0 && (
+          <div className="fb-dream-run-ops">
+            <OverflowMenu label={`${botDisplayName} 整理记录更多操作`} items={menuItems} />
+          </div>
+        )}
       </div>
 
       {failSummary && (
@@ -167,55 +181,57 @@ function DreamRunBlock({
         </div>
       )}
 
-      <div className="fb-dream-stages" role="list" aria-label={`${botDisplayName} 多阶段会话`}>
-        {timelineRows.map((row, idx) => {
-          if (row.kind === 'skipped') {
-            const sk = row.skipped
+      {timelineRows.length > 0 && (
+        <div className="fb-dream-stages" role="list" aria-label={`${botDisplayName} 多阶段会话`}>
+          {timelineRows.map((row, idx) => {
+            if (row.kind === 'skipped') {
+              const sk = row.skipped
+              return (
+                <div
+                  key={`skipped-${sk.stage}-${idx}`}
+                  role="listitem"
+                  className="fb-dream-stage-row fb-dream-stage-row-skipped"
+                  title={`${sk.label}：${sk.detail}`}
+                >
+                  <span className="fb-dream-stage-left">
+                    <span
+                      className="fb-dream-stage-dot"
+                      data-stage={sk.stage}
+                      data-skipped=""
+                      aria-hidden="true"
+                    />
+                    <span className="fb-dream-stage-label">{sk.label}</span>
+                  </span>
+                  <span className="fb-dream-stage-skip-reason fb-num">{sk.detail}</span>
+                </div>
+              )
+            }
+            const st = row.stage
+            const isActive = activeSessionId === st.sessionId
             return (
-              <div
-                key={`skipped-${sk.stage}-${idx}`}
+              <button
+                key={`${st.sessionId}-${idx}`}
+                type="button"
                 role="listitem"
-                className="fb-dream-stage-row fb-dream-stage-row-skipped"
-                title={`${sk.label}：${sk.detail}`}
+                className="fb-dream-stage-row"
+                data-active={isActive ? '' : undefined}
+                onClick={() => onSelectStage(run, st, stages)}
               >
                 <span className="fb-dream-stage-left">
-                  <span
-                    className="fb-dream-stage-dot"
-                    data-stage={sk.stage}
-                    data-skipped=""
-                    aria-hidden="true"
-                  />
-                  <span className="fb-dream-stage-label">{sk.label}</span>
+                  <span className="fb-dream-stage-dot" data-stage={st.stage} aria-hidden="true" />
+                  <span className="fb-dream-stage-label">{st.label}</span>
                 </span>
-                <span className="fb-dream-stage-skip-reason fb-num">{sk.detail}</span>
-              </div>
+                <span className="fb-dream-stage-right">
+                  {st.durationMs > 0 && (
+                    <span className="fb-dream-stage-dur fb-num">{formatDuration(st.durationMs)}</span>
+                  )}
+                  <IconChevronRightOutlineRegular size={13} className="fb-dream-stage-chevron" />
+                </span>
+              </button>
             )
-          }
-          const st = row.stage
-          const isActive = activeSessionId === st.sessionId
-          return (
-            <button
-              key={`${st.sessionId}-${idx}`}
-              type="button"
-              role="listitem"
-              className="fb-dream-stage-row"
-              data-active={isActive ? '' : undefined}
-              onClick={() => onSelectStage(run, st, stages)}
-            >
-              <span className="fb-dream-stage-left">
-                <span className="fb-dream-stage-dot" data-stage={st.stage} aria-hidden="true" />
-                <span className="fb-dream-stage-label">{st.label}</span>
-              </span>
-              <span className="fb-dream-stage-right">
-                {st.durationMs > 0 && (
-                  <span className="fb-dream-stage-dur fb-num">{formatDuration(st.durationMs)}</span>
-                )}
-                <IconChevronRightOutlineRegular size={13} className="fb-dream-stage-chevron" />
-              </span>
-            </button>
-          )
-        })}
-      </div>
+          })}
+        </div>
+      )}
     </div>
   )
 }

@@ -11,7 +11,11 @@ import {
 import { bridgeApi } from '../api.js'
 import { DEFAULT_DREAMING_SCOPES, REMINDER_CREATION_MODES } from '../presets.js'
 import { formatTime } from '../state.js'
-import { formatDreamSkippedBadgeText } from '../views/dreaming-history-model.js'
+import {
+  formatDreamSkippedBadgeText,
+  isCancelledDreamSession,
+  isSyntheticDreamRecordId,
+} from '../views/dreaming-history-model.js'
 import type {
   BotDreamingConfig,
   BotExperimentalConfig,
@@ -84,17 +88,18 @@ export function buildDreamStatusPresentation(
   const rawSummary = dreamState.lastSummary?.trim() ?? ''
 
   if (dreamState.status === 'failed') {
-    if (rawSummary === '整理已取消' || rawSummary === '已手动取消') {
+    const dateKey = dreamState.lastCheckedDateKey?.trim() ?? ''
+    if (isCancelledDreamSession({ status: dreamState.status, summary: dreamState.lastSummary })) {
       return {
         dot: 'idle',
-        title: timeLabel ? `最近整理已取消 · ${timeLabel}` : '最近整理已取消',
+        title: dateKey ? `最近整理已取消 · ${dateKey}` : '最近整理已取消',
         detail: '本次整理已手动取消，可随时重新触发。',
       }
     }
     const detail = cleanSummaryDetail(rawSummary.replace(/^整理失败[：:]\s*/, ''))
     return {
       dot: 'error',
-      title: timeLabel ? `最近整理失败 · ${timeLabel}` : '最近整理失败',
+      title: dateKey ? `最近整理失败 · ${dateKey}` : '最近整理失败',
       ...(detail ? { detail } : {}),
       isError: true,
     }
@@ -324,7 +329,9 @@ export function ExperimentalSection({
                 >
                   {statusView.title}
                 </div>
-                {dreamState?.lastSessionId && onOpenSession && (
+                {dreamState?.lastSessionId &&
+                  !isSyntheticDreamRecordId(dreamState.lastSessionId) &&
+                  onOpenSession && (
                   <button
                     type="button"
                     className="fb-dream-inline-link"

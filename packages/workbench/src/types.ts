@@ -228,6 +228,19 @@ export interface DreamSessionWatermark {
   readonly updatedAtMs: number
 }
 
+export const DREAM_NO_SESSION_PREFIX = 'dream-nosession-'
+
+export function isSyntheticDreamRecordId(id?: string): boolean {
+  return Boolean(id && id.startsWith(DREAM_NO_SESSION_PREFIX))
+}
+
+export function omitDreamLastSessionId(
+  state: LarkDreamRunState,
+): Omit<LarkDreamRunState, 'lastSessionId'> {
+  const { lastSessionId: _stale, ...rest } = state
+  return rest
+}
+
 export interface LarkDreamRunState {
   readonly botId: string
   readonly status: 'idle' | 'running' | 'succeeded' | 'skipped' | 'failed'

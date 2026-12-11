@@ -31,7 +31,9 @@ import {
 import type { LarkBridgeStore } from '../store.js'
 import { TurnAbortedError } from '../turn-runner.js'
 import {
+  DREAM_NO_SESSION_PREFIX,
   LARK_ORIGIN_RECORD_TYPE,
+  omitDreamLastSessionId,
   type DreamSessionWatermark,
   type LarkDreamRunState,
 } from '../types.js'
@@ -360,7 +362,7 @@ async function executeIsolatedStageTurn(
       await registerPrimaryDreamSession(rc, sid, params.runningSummary)
     } else {
       rc.host.store.upsertDreamState({
-        ...rc.prev,
+        ...omitDreamLastSessionId(rc.prev),
         status: 'running',
         lastCheckedDateKey: rc.dateKey,
         ...(rc.createdMainSession ? { lastSessionId: rc.primarySessionId } : {}),
@@ -407,7 +409,7 @@ function markStage1BatchConsumed(
     rc.host.store.upsertDreamSessionWatermarks?.(batchWatermarks)
   }
   rc.host.store.upsertDreamState({
-    ...rc.prev,
+    ...omitDreamLastSessionId(rc.prev),
     status: 'running',
     lastCheckedDateKey: rc.dateKey,
     ...(rc.createdMainSession ? { lastSessionId: rc.primarySessionId } : {}),
@@ -878,12 +880,16 @@ async function handleDreamRunFailure(
     rc.host.ctx.logger.error(`[workmate] dreaming failed for "${rc.bot.name}": ${msg}`)
   }
 
-  const recordSessionId: SessionId = rc.createdMainSession
-    ? rc.primarySessionId
-    : rc.lastAttemptedStageSessionId ??
-      (rc.stageSessions.length > 0
-        ? brandString<SessionId>(rc.stageSessions[rc.stageSessions.length - 1]!.sessionId)
-        : rc.primarySessionId)
+  const hasRealSession =
+    rc.createdMainSession ||
+    Boolean(rc.lastAttemptedStageSessionId) ||
+    rc.stageSessions.length > 0
+  const recordSessionId: SessionId = hasRealSession
+    ? rc.createdMainSession
+      ? rc.primarySessionId
+      : rc.lastAttemptedStageSessionId ??
+        brandString<SessionId>(rc.stageSessions[rc.stageSessions.length - 1]!.sessionId)
+    : brandString<SessionId>(`${DREAM_NO_SESSION_PREFIX}${randomUUID()}`)
 
   if (rc.createdMainSession) {
     await archiveStageSessionOnce(rc, rc.primarySessionId)
@@ -924,10 +930,10 @@ async function handleDreamRunFailure(
   const failedProcessedIds =
     rc.batchesCompleted > 0 ? [...rc.processedIdsSoFar] : rc.prev.processedSessionIds
   const failed = rc.host.store.upsertDreamState({
-    ...rc.prev,
+    ...omitDreamLastSessionId(rc.prev),
     status: 'failed',
     lastCheckedDateKey: rc.dateKey,
-    lastSessionId: recordSessionId,
+    ...(hasRealSession ? { lastSessionId: recordSessionId } : {}),
     lastSummary: cancelled ? '整理已取消' : `整理失败：${msg}`,
     processedSessionIds: failedProcessedIds,
     proactiveStats,
@@ -940,7 +946,7 @@ async function handleDreamRunFailure(
     botId: rc.bot.id,
     chatId: 'dream:internal',
     chatType: 'internal',
-    sessionId: recordSessionId,
+    ...(hasRealSession ? { sessionId: recordSessionId } : {}),
     trigger: 'dreaming',
     agentPreset: rc.bot.agentPreset,
     ...(modelLabel ? { model: modelLabel } : {}),
@@ -950,7 +956,7 @@ async function handleDreamRunFailure(
   })
   rc.host.store.recordEvent({
     botId: rc.bot.id,
-    sessionId: recordSessionId,
+    ...(hasRealSession ? { sessionId: recordSessionId } : {}),
     kind: cancelled ? 'lifecycle' : 'error',
     summary: cancelled ? 'Dreaming 已手动取消' : `Dreaming 失败：${msg}`,
   })

@@ -11,6 +11,7 @@ import {
 } from '../src/components/session-preview-width.js'
 import type { BotRecord, DreamSession, SessionPreviewItem } from '../src/types.js'
 import {
+  DREAM_NO_SESSION_PREFIX,
   buildDreamingDateGroups,
   buildDreamOutputBadges,
   buildDreamTimelineRows,
@@ -22,6 +23,8 @@ import {
   formatDreamDateHeading,
   formatDreamSkippedBadgeText,
   groupPreviewTimeline,
+  isCancelledDreamSession,
+  isSyntheticDreamRecordId,
   resolveDreamDateKey,
   resolveDreamSkippedStages,
   resolveDreamStages,
@@ -352,5 +355,62 @@ describe('MemoryDreamingView pure history model & preview timeline helpers', () 
       'skip:deep_consolidate',
       'exec:proactive_audit',
     ])
+  })
+
+  it('classifies manually cancelled runs with neutral semantics and hides synthetic dead-link stages', () => {
+    const cancelledNoSession = makeDream({
+      sessionId: `${DREAM_NO_SESSION_PREFIX}run-1`,
+      botId: 'bot-a',
+      botName: '研发助手',
+      status: 'failed',
+      outcome: 'failed',
+      summary: '已手动取消',
+      processedCount: 0,
+      durationMs: 120,
+    })
+    const cancelledAltText = makeDream({
+      sessionId: 'session-real-mid-stage1',
+      botId: 'bot-a',
+      botName: '研发助手',
+      status: 'failed',
+      outcome: 'failed',
+      summary: '整理已取消',
+      processedCount: 0,
+      durationMs: 1200,
+    })
+    const realFailureNoSession = makeDream({
+      sessionId: `${DREAM_NO_SESSION_PREFIX}launch-err`,
+      botId: 'bot-b',
+      botName: '值班助手',
+      status: 'failed',
+      outcome: 'failed',
+      summary: 'missing runtime credentials',
+      processedCount: 0,
+      durationMs: 80,
+    })
+
+    expect(isCancelledDreamSession(cancelledNoSession)).toBe(true)
+    expect(isCancelledDreamSession(cancelledAltText)).toBe(true)
+    expect(isCancelledDreamSession(realFailureNoSession)).toBe(false)
+    expect(isCancelledDreamSession({ status: 'succeeded', summary: '已手动取消' })).toBe(false)
+
+    expect(buildDreamOutputBadges(cancelledNoSession)).toEqual([{ tone: 'neutral', text: '已取消' }])
+    expect(buildDreamOutputBadges(cancelledAltText)).toEqual([{ tone: 'neutral', text: '已取消' }])
+    expect(buildDreamOutputBadges(realFailureNoSession)).toEqual([{ tone: 'danger', text: '失败' }])
+
+    expect(isSyntheticDreamRecordId(cancelledNoSession.sessionId)).toBe(true)
+    expect(isSyntheticDreamRecordId(cancelledAltText.sessionId)).toBe(false)
+    expect(isSyntheticDreamRecordId(undefined)).toBe(false)
+
+    // Synthetic no-session runs without real stageSessions MUST NOT emit a fake clickable stage row
+    expect(resolveDreamStages(cancelledNoSession)).toEqual([])
+    expect(resolveDreamStages(realFailureNoSession)).toEqual([])
+    // Real session fallback still works when a real Stage Session existed before cancellation
+    expect(resolveDreamStages(cancelledAltText)).toHaveLength(1)
+    expect(resolveDreamStages(cancelledAltText)[0]?.sessionId).toBe('session-real-mid-stage1')
+
+    const groups = buildDreamingDateGroups([cancelledNoSession], botsById)
+    expect(groups).toHaveLength(1)
+    expect(groups[0]).toMatchObject({ runCount: 1, stageCount: 0 })
   })
 })

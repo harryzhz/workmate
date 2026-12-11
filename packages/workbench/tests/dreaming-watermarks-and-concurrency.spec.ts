@@ -40,6 +40,7 @@ import { BridgeDatabase, DB_FILENAME } from '../src/storage/database.js'
 import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { TurnAbortedError } from '../src/turn-runner.js'
+import { DREAM_NO_SESSION_PREFIX, isSyntheticDreamRecordId } from '../src/types.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
 
 function invokeHandler(
@@ -916,6 +917,7 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
         dreaming,
         cliAuth,
         listBotStatuses: () => [],
+        listArchivedSessionIds: () => [],
         sessionWebUrl: (sid: string) => `http://127.0.0.1:3999/#session=${sid}`,
       } as unknown as LarkBridgeManager
       const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
@@ -1002,6 +1004,15 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
       })
 
       // 4b. Pre-stage launch error (resolveAgentLaunch rejects) MUST also persist failed dream_sessions entry
+      // with synthetic `dream-nosession-*` ID, clear stale `lastSessionId`, and omit `sessionUrl` in HTTP responses.
+      store.upsertDreamState({
+        botId: 'bot-async',
+        status: 'succeeded',
+        lastDreamAtMs: 1_700_000_000_000,
+        lastCheckedDateKey: '2026-12-09',
+        lastSessionId: 'session-stale-before-launch-fail',
+        processedSessionIds: [],
+      })
       const launchFailCountBefore = store.listDreamSessions('bot-async').length
       const resolveAgentLaunchMock = (
         dreaming as unknown as { host: { runtimes: { resolveAgentLaunch: ReturnType<typeof vi.fn> } } }
@@ -1009,6 +1020,8 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
       resolveAgentLaunchMock.mockRejectedValueOnce(new Error('missing runtime credentials'))
       const launchFailState = await dreaming.runForBot('bot-async', { force: true })
       expect(launchFailState.status).toBe('failed')
+      expect(launchFailState.lastSessionId).toBeUndefined()
+      expect(store.getDreamState('bot-async')?.lastSessionId).toBeUndefined()
       const sessionsAfterLaunchFail = store.listDreamSessions('bot-async')
       expect(sessionsAfterLaunchFail).toHaveLength(launchFailCountBefore + 1)
       expect(sessionsAfterLaunchFail[0]).toMatchObject({
@@ -1017,6 +1030,44 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
         outcome: 'failed',
         summary: 'missing runtime credentials',
       })
+      expect(sessionsAfterLaunchFail[0]!.sessionId.startsWith(DREAM_NO_SESSION_PREFIX)).toBe(true)
+      expect(isSyntheticDreamRecordId(sessionsAfterLaunchFail[0]!.sessionId)).toBe(true)
+      const launchFailAudit = store
+        .listEvents(20)
+        .find((ev) => ev.botId === 'bot-async' && ev.summary.includes('missing runtime credentials'))
+      expect(launchFailAudit?.sessionId).toBeUndefined()
+
+      // Verify /dream-sessions and /bindings omit sessionUrl for synthetic dream-nosession-* entries
+      // while keeping sessionUrl for real stage-session entries.
+      const dreamSessionsApiRes = await invokeHandler(handler, {
+        method: 'GET',
+        url: '/api/workmate/dream-sessions?botId=bot-async',
+      })
+      expect(dreamSessionsApiRes.status).toBe(200)
+      const apiDreamRows = dreamSessionsApiRes.json.dreamSessions as Array<{
+        sessionId: string
+        sessionUrl?: string
+      }>
+      const syntheticApiRow = apiDreamRows.find((r) => r.sessionId === sessionsAfterLaunchFail[0]!.sessionId)
+      const realApiRow = apiDreamRows.find((r) => r.sessionId === failedDreamRow!.sessionId)
+      expect(syntheticApiRow).toBeDefined()
+      expect('sessionUrl' in syntheticApiRow!).toBe(false)
+      expect(realApiRow?.sessionUrl).toContain(failedDreamRow!.sessionId)
+
+      const bindingsApiRes = await invokeHandler(handler, {
+        method: 'GET',
+        url: '/api/workmate/bindings',
+      })
+      expect(bindingsApiRes.status).toBe(200)
+      const bindingDreamRows = bindingsApiRes.json.dreamSessions as Array<{
+        sessionId: string
+        sessionUrl?: string
+      }>
+      const syntheticBindingRow = bindingDreamRows.find(
+        (r) => r.sessionId === sessionsAfterLaunchFail[0]!.sessionId,
+      )
+      expect(syntheticBindingRow).toBeDefined()
+      expect('sessionUrl' in syntheticBindingRow!).toBe(false)
 
       // 5. Full 3-stage run (Stage 1 ingest + Stage 2 deep_consolidate + Stage 3 proactive_audit):
       // ALL 3 stage sessionIds MUST be registered in managed_sessions(trigger='dreaming') and archived.
@@ -1100,6 +1151,174 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
         { method: 'POST', path: '/bots/bot-async/dream', body: { force: true, wait: true } },
         { method: 'POST', path: '/bots/bot-async/dream/cancel', body: undefined },
       ])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('clears stale lastSessionId on start/pre-execution cancel, populates lastCheckedDateKey, and omits sessionUrl for synthetic records', async () => {
+    const dataDir = makeTempDir('workmate-precancel-')
+    const workDir = makeTempDir('workmate-precancel-work-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    try {
+      store.upsertBot({
+        id: 'bot-precancel',
+        name: 'PreCancelBot',
+        enabled: true,
+        larkAppId: 'cli_precancel_demo',
+        larkAppSecret: 'sec_precancel',
+        defaultWorkingDir: workDir,
+        experimental: {
+          dreaming: {
+            enabled: true,
+            minNewSessions: 1,
+            deepConsolidation: true,
+          },
+          proactive: { remindersEnabled: false, autoCodeEnabled: false },
+        },
+      })
+      store.upsertManagedSession({
+        sessionId: 'sess-disk-slow',
+        botId: 'bot-precancel',
+        chatId: 'oc_precancel',
+        routeKey: 'cli_precancel_demo:oc_precancel:1',
+        trigger: 'mention',
+        createdAtMs: 1_700_000_000_000,
+        lastActivityMs: 1_700_000_020_000,
+      })
+      // Seed a prior succeeded run with historical lastSessionId and NO lastCheckedDateKey
+      store.upsertDreamState({
+        botId: 'bot-precancel',
+        status: 'succeeded',
+        lastDreamAtMs: Date.parse('2026-12-08T03:00:00+08:00'),
+        lastSessionId: 'session-stale-previous-run',
+        lastSummary: '已整理 2 个会话',
+        processedSessionIds: ['sess-older'],
+      })
+
+      let openEnteredResolve: (() => void) | undefined
+      const openEntered = new Promise<void>((resolve) => {
+        openEnteredResolve = resolve
+      })
+      let releaseOpen: (() => void) | undefined
+      const openGate = new Promise<void>((resolve) => {
+        releaseOpen = resolve
+      })
+
+      const persistence = {
+        stat: vi.fn(async () => ({})),
+        open: vi.fn(async () => {
+          openEnteredResolve?.()
+          await openGate
+          return {
+            header: { cwd: workDir },
+            read: vi.fn(async () => ({ events: [] })),
+            close: vi.fn(async () => {}),
+          } as unknown as SessionHandle
+        }),
+      } as unknown as SessionPersistence
+
+      const fakeCtx = {
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        sessions: { get: () => undefined },
+        get: (key: string) => (key === 'sessionPersistence' ? persistence : undefined),
+        agents: { create: vi.fn() },
+      } as unknown as Context
+
+      const dreaming = new DreamingService({
+        ctx: fakeCtx,
+        dataDir,
+        store,
+        memory,
+        runtimes: {
+          resolveAgentLaunch: vi.fn(),
+        } as unknown as RuntimeCatalog,
+        workspaces: {
+          attachSession: vi.fn(),
+          archiveSession: vi.fn(),
+        } as unknown as WorkspaceGrouping,
+        runTurn: vi.fn(),
+      })
+
+      const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:3999')
+      const manager = {
+        store,
+        dreaming,
+        cliAuth,
+        listBotStatuses: () => [],
+        listArchivedSessionIds: () => [],
+        sessionWebUrl: (sid: string) => `http://127.0.0.1:3999/#session=${sid}`,
+      } as unknown as LarkBridgeManager
+      const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+      const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+
+      // 1. Async start MUST clear stale `lastSessionId` immediately when marking `running`
+      const startResult = dreaming.startForBot('bot-precancel', { force: true })
+      expect(startResult.accepted).toBe(true)
+      expect(startResult.dreamState.status).toBe('running')
+      expect(startResult.dreamState.lastSessionId).toBeUndefined()
+      expect(startResult.dreamState.lastCheckedDateKey).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+
+      await openEntered
+
+      // Strip lastCheckedDateKey in DB to also verify cancelForBot's fallback dateKey write
+      store.upsertDreamState({
+        botId: 'bot-precancel',
+        status: 'running',
+        lastDreamAtMs: Date.parse('2026-12-08T03:00:00+08:00'),
+        processedSessionIds: ['sess-older'],
+      })
+
+      // 2. Cancel BEFORE prepareDreamTranscriptBatch finishes
+      const cancelResult = dreaming.cancelForBot('bot-precancel')
+      expect(cancelResult.cancelled).toBe(true)
+      expect(cancelResult.dreamState?.status).toBe('failed')
+      expect(cancelResult.dreamState?.lastSummary).toBe('整理已取消')
+      expect(cancelResult.dreamState?.lastSessionId).toBeUndefined()
+      expect(cancelResult.dreamState?.lastCheckedDateKey).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+
+      // Let transcript preparation finish and reach recordPreExecutionCancelled
+      releaseOpen?.()
+      await vi.waitFor(() => {
+        expect(dreaming.getActiveCount()).toBe(0)
+      })
+
+      // 3. Stored dreamState must NOT resurrect stale lastSessionId or write synthetic record ID
+      const finalState = store.getDreamState('bot-precancel')
+      expect(finalState?.status).toBe('failed')
+      expect(finalState?.lastSummary).toBe('整理已取消')
+      expect(finalState?.lastSessionId).toBeUndefined()
+      expect(finalState?.lastCheckedDateKey).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+
+      // 4. Stored dream_sessions entry uses `dream-nosession-*` and HTTP API omits `sessionUrl`
+      const storedRows = store.listDreamSessions('bot-precancel')
+      expect(storedRows).toHaveLength(1)
+      expect(storedRows[0]!.sessionId.startsWith(DREAM_NO_SESSION_PREFIX)).toBe(true)
+      expect(storedRows[0]).toMatchObject({ status: 'failed', outcome: 'failed', summary: '已手动取消' })
+
+      const cancelAudit = store
+        .listEvents(10)
+        .find((ev) => ev.botId === 'bot-precancel' && ev.summary === 'Dreaming 已手动取消')
+      expect(cancelAudit?.sessionId).toBeUndefined()
+
+      const sessionsRes = await invokeHandler(handler, {
+        method: 'GET',
+        url: '/api/workmate/dream-sessions?botId=bot-precancel',
+      })
+      expect(sessionsRes.status).toBe(200)
+      const rows = sessionsRes.json.dreamSessions as Array<{ sessionId: string; sessionUrl?: string }>
+      expect(rows).toHaveLength(1)
+      expect('sessionUrl' in rows[0]!).toBe(false)
+
+      const bindingsRes = await invokeHandler(handler, {
+        method: 'GET',
+        url: '/api/workmate/bindings',
+      })
+      expect(bindingsRes.status).toBe(200)
+      const bRows = bindingsRes.json.dreamSessions as Array<{ sessionId: string; sessionUrl?: string }>
+      expect(bRows).toHaveLength(1)
+      expect('sessionUrl' in bRows[0]!).toBe(false)
     } finally {
       store.close()
     }

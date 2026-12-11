@@ -96,6 +96,66 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
     })
     expect(cancelled?.isError).toBeUndefined()
 
+    // Failed and cancelled states MUST use `lastCheckedDateKey` rather than stale `lastDreamAtMs`
+    const staleSuccessMs = Date.parse('2026-12-08T03:00:00+08:00')
+    const cancelledWithStaleSuccess = buildDreamStatusPresentation(
+      {
+        botId: 'bot-1',
+        status: 'failed',
+        lastDreamAtMs: staleSuccessMs,
+        lastCheckedDateKey: '2026-12-11',
+        lastSummary: '整理已取消',
+        processedSessionIds: ['s1'],
+      },
+      '',
+      false,
+    )
+    expect(cancelledWithStaleSuccess).toMatchObject({
+      dot: 'idle',
+      title: '最近整理已取消 · 2026-12-11',
+      detail: '本次整理已手动取消，可随时重新触发。',
+    })
+    expect(cancelledWithStaleSuccess?.title).not.toContain('03:00')
+    expect(cancelledWithStaleSuccess?.title).not.toContain('12-08')
+
+    const failedWithStaleSuccess = buildDreamStatusPresentation(
+      {
+        botId: 'bot-1',
+        status: 'failed',
+        lastDreamAtMs: staleSuccessMs,
+        lastCheckedDateKey: '2026-12-11',
+        lastSummary: '整理失败：模型鉴权失败',
+        processedSessionIds: ['s1'],
+      },
+      '',
+      false,
+    )
+    expect(failedWithStaleSuccess).toMatchObject({
+      dot: 'error',
+      title: '最近整理失败 · 2026-12-11',
+      detail: '模型鉴权失败',
+      isError: true,
+    })
+    expect(failedWithStaleSuccess?.title).not.toContain('03:00')
+
+    const failedWithoutDateKey = buildDreamStatusPresentation(
+      {
+        botId: 'bot-1',
+        status: 'failed',
+        lastDreamAtMs: staleSuccessMs,
+        lastSummary: '整理失败：网络异常',
+        processedSessionIds: ['s1'],
+      },
+      '',
+      false,
+    )
+    expect(failedWithoutDateKey).toMatchObject({
+      dot: 'error',
+      title: '最近整理失败',
+      detail: '网络异常',
+      isError: true,
+    })
+
     const skipped = buildDreamStatusPresentation(
       {
         botId: 'bot-1',

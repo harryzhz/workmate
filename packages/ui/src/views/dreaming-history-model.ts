@@ -114,6 +114,20 @@ export function formatCompactStageLabel(label: string, stage: DreamStageSession[
   return trimmed || '整理会话'
 }
 
+export const DREAM_NO_SESSION_PREFIX = 'dream-nosession-'
+
+export function isSyntheticDreamRecordId(id?: string): boolean {
+  return Boolean(id && id.startsWith(DREAM_NO_SESSION_PREFIX))
+}
+
+export function isCancelledDreamSession(
+  run: Pick<DreamSession, 'status' | 'summary'>,
+): boolean {
+  if (run.status !== 'failed') return false
+  const summary = run.summary?.trim() ?? ''
+  return summary === '已手动取消' || summary === '整理已取消'
+}
+
 export function resolveDreamStages(run: DreamSession): DreamStageEntry[] {
   const rawStages = run.proactiveStats?.stageSessions
   if (Array.isArray(rawStages) && rawStages.length > 0) {
@@ -125,6 +139,9 @@ export function resolveDreamStages(run: DreamSession): DreamStageEntry[] {
       durationMs: st.durationMs,
       isPrimary: st.sessionId === run.sessionId,
     }))
+  }
+  if (isSyntheticDreamRecordId(run.sessionId)) {
+    return []
   }
   const fallbackLabel = run.status === 'running' ? '正在执行记忆整理…' : '记忆整理会话'
   return [
@@ -201,6 +218,9 @@ export function formatDreamSkippedBadgeText(
 export function buildDreamOutputBadges(run: DreamSession): DreamOutputBadge[] {
   if (run.status === 'running') {
     return [{ tone: 'info', text: '整理中' }]
+  }
+  if (isCancelledDreamSession(run)) {
+    return [{ tone: 'neutral', text: '已取消' }]
   }
   if (run.status === 'failed') {
     return [{ tone: 'danger', text: '失败' }]

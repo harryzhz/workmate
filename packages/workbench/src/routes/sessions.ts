@@ -1,4 +1,5 @@
 import { readSessionPreview } from '../session-preview.js'
+import { isSyntheticDreamRecordId } from '../types.js'
 import { ok, type LarkRouteDefinition } from './router.js'
 
 export const sessionRoutes: readonly LarkRouteDefinition[] = [
@@ -13,7 +14,9 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
       }))
       const dreamSessions = (manager.store.listDreamSessions?.() ?? []).map((s) => ({
         ...s,
-        sessionUrl: manager.sessionWebUrl(s.sessionId, { allowGuestViewer: false }),
+        ...(isSyntheticDreamRecordId(s.sessionId)
+          ? {}
+          : { sessionUrl: manager.sessionWebUrl(s.sessionId, { allowGuestViewer: false }) }),
       }))
       const triageSessions = (manager.store.listTriageSessions?.() ?? []).map((s) => ({
         ...s,
@@ -36,7 +39,9 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
       const botId = url.searchParams.get('botId')?.trim() || undefined
       const dreamSessions = (manager.store.listDreamSessions?.(botId) ?? []).map((s) => ({
         ...s,
-        sessionUrl: manager.sessionWebUrl(s.sessionId, { allowGuestViewer: false }),
+        ...(isSyntheticDreamRecordId(s.sessionId)
+          ? {}
+          : { sessionUrl: manager.sessionWebUrl(s.sessionId, { allowGuestViewer: false }) }),
       }))
       return ok({ ok: true, dreamSessions })
     },

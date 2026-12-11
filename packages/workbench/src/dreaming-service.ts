@@ -34,7 +34,13 @@ import type { RuntimeCatalog } from './runtime-catalog.js'
 import type { RuntimeConcurrencyLimiter } from './runtime-concurrency.js'
 import type { LarkBridgeStore } from './store.js'
 import { TurnAbortedError } from './turn-runner.js'
-import type { DreamSessionWatermark, LarkDreamRunState } from './types.js'
+import {
+  DREAM_NO_SESSION_PREFIX,
+  isSyntheticDreamRecordId,
+  omitDreamLastSessionId,
+  type DreamSessionWatermark,
+  type LarkDreamRunState,
+} from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
 export {
@@ -244,7 +250,7 @@ export class DreamingService {
 
     const abortController = this.acquireBotLock(botId)
     const runningState = this.host.store.upsertDreamState({
-      ...prev,
+      ...omitDreamLastSessionId(prev),
       status: 'running',
       lastCheckedDateKey: dateKey,
       lastSummary: '正在盘点增量会话与代码库并整理记忆…',
@@ -297,9 +303,17 @@ export class DreamingService {
       status: 'failed' as const,
       processedSessionIds: [],
     }
+    const preservedSessionId =
+      prev.status === 'running' &&
+      prev.lastSessionId &&
+      !isSyntheticDreamRecordId(prev.lastSessionId)
+        ? prev.lastSessionId
+        : undefined
     const updated = this.host.store.upsertDreamState({
-      ...prev,
+      ...omitDreamLastSessionId(prev),
       status: 'failed',
+      lastCheckedDateKey: prev.lastCheckedDateKey || formatDateKey(new Date()),
+      ...(preservedSessionId ? { lastSessionId: preservedSessionId } : {}),
       lastSummary: '整理已取消',
     })
     return {
@@ -403,7 +417,7 @@ export class DreamingService {
         ? this.host.store.resolveBotWorkspaceName(bot)
         : resolveEffectiveWorkspaceName(bot)
     const modelLabel = bot.experimental.dreaming.model?.trim() || bot.model
-    const recordSessionId = `session-${randomUUID()}`
+    const recordSessionId = `${DREAM_NO_SESSION_PREFIX}${randomUUID()}`
 
     this.host.store.upsertDreamSession?.({
       sessionId: recordSessionId,
@@ -425,15 +439,13 @@ export class DreamingService {
     })
 
     const updated = this.host.store.upsertDreamState({
-      ...prev,
+      ...omitDreamLastSessionId(prev),
       status: 'failed',
       lastCheckedDateKey: dateKey,
-      lastSessionId: recordSessionId,
       lastSummary: '整理已取消',
     })
     this.host.store.recordEvent({
       botId: bot.id,
-      sessionId: recordSessionId,
       kind: 'lifecycle',
       summary: 'Dreaming 已手动取消',
     })
@@ -510,7 +522,7 @@ export class DreamingService {
 
     if (!markedRunningEarly) {
       this.host.store.upsertDreamState({
-        ...prev,
+        ...omitDreamLastSessionId(prev),
         status: 'running',
         lastCheckedDateKey: dateKey,
         lastSummary: '正在盘点增量会话与代码库并整理记忆…',
