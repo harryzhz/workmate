@@ -175,6 +175,7 @@ export interface CollabTeamMemberJobView {
 export interface CollabTeamJobView {
   jobId: string
   templateId?: string
+  teamId?: string
   teamName: string
   status: 'running' | 'succeeded' | 'partial_failed' | 'failed'
   stepMessage: string

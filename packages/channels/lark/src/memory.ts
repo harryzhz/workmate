@@ -622,6 +622,9 @@ function formatMemoryExpandedLine(entry: LarkMemoryEntry): string {
  * - Query-Aware: Expands top query-relevant entries inline (up to `maxExpanded`) without starving
  *   high-priority title anchors, keeping total size strictly budgeted.
  */
+const MULTI_TEAM_MEMORY_SCOPE_HINT =
+  '作用域提示：当前群由协作小队托管，沉淀本小队/项目专属纪律或约定请优先写入 `--scope chat` 或 `--scope workspace`，避免写入 `--scope bot` 导致跨小队串味。'
+
 export function composeMemoryReminder(input: {
   readonly botId: string
   readonly entries: readonly LarkMemoryEntry[]
@@ -631,6 +634,7 @@ export function composeMemoryReminder(input: {
   readonly maxEntries?: number
   readonly maxChars?: number
   readonly maxExpanded?: number
+  readonly inMultiTeamContext?: boolean
 }): MemoryReminderResult | undefined {
   const maxEntries = Math.max(1, input.maxEntries ?? MEMORY_LAYER1_MAX_ENTRIES)
   const maxChars = Math.max(320, input.maxChars ?? MEMORY_LAYER1_MAX_CHARS)
@@ -639,11 +643,13 @@ export function composeMemoryReminder(input: {
   const cleanFilePath = input.markdownPath?.trim()
   const fileAttr = cleanFilePath ? ` file="${escapeXmlAttr(cleanFilePath)}"` : ''
   const header = `<memory bot_id="${escapeXmlAttr(input.botId)}" active="${totalActive}"${fileAttr}>`
+  const multiTeamHint = input.inMultiTeamContext ? MULTI_TEAM_MEMORY_SCOPE_HINT : ''
 
   if (input.entries.length === 0) {
     const emptyBlock = [
       header,
       '尚无长期记忆；收到明确纠偏、长期偏好或关键隐性决策时用 `workmate memory upsert` 沉淀（参数见 `workmate` 技能）。',
+      ...(multiTeamHint ? [multiTeamHint] : []),
       '</memory>',
     ].join('\n')
     return { reminder: emptyBlock, includedEntryIds: [], expandedEntryIds: [] }
@@ -680,6 +686,7 @@ export function composeMemoryReminder(input: {
     1 +
     leadOverhead +
     (worstCaseOmittedLine ? worstCaseOmittedLine.length + 1 : 0) +
+    (multiTeamHint ? multiTeamHint.length + 1 : 0) +
     '</memory>'.length
   let remainingChars = Math.max(0, maxChars - exactOverhead)
 
@@ -743,6 +750,9 @@ export function composeMemoryReminder(input: {
   }
   if (omittedLine) {
     bodyLines.push(omittedLine)
+  }
+  if (multiTeamHint) {
+    bodyLines.push(multiTeamHint)
   }
   bodyLines.push('</memory>')
 

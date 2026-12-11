@@ -9,6 +9,8 @@ import type {
   AuthStatusPayload,
   BotRecord,
   CockpitPayload,
+  CollabTeamConfig,
+  CollabTeamGroupBinding,
   CollabTeamTemplate,
   DreamSession,
   GroupView,
@@ -29,6 +31,8 @@ export interface BridgeData {
   cockpitUpdatedAtMs: number
   bots: BotRecord[]
   groups: GroupView[]
+  collabTeams: CollabTeamConfig[]
+  collabTeamBindings: CollabTeamGroupBinding[]
   schedules: ScheduleView[]
   scheduleAvailable: boolean
   reminders: ReminderItem[]
@@ -59,6 +63,8 @@ const EMPTY: BridgeData = {
   cockpitUpdatedAtMs: 0,
   bots: [],
   groups: [],
+  collabTeams: [],
+  collabTeamBindings: [],
   schedules: [],
   scheduleAvailable: true,
   reminders: [],
@@ -229,6 +235,28 @@ export async function fetchBridgeGroups(force = false): Promise<GroupView[]> {
     markConnectivitySuccess(false)
     patchStore((prev) => ({ ...prev, groups }))
     return groups
+  })
+}
+
+export async function fetchBridgeCollabTeams(
+  force = false,
+): Promise<{ teams: CollabTeamConfig[]; bindings: CollabTeamGroupBinding[] }> {
+  if (!force && isFresh('collabTeams', MOUNT_STALE_MS) && sharedStore.fetchedAt.has('collabTeams')) {
+    return {
+      teams: sharedStore.data.collabTeams,
+      bindings: sharedStore.data.collabTeamBindings,
+    }
+  }
+  return runDedup('collabTeams', async () => {
+    const res = await bridgeApi.listCollabTeams()
+    markFetched('collabTeams')
+    markConnectivitySuccess(false)
+    patchStore((prev) => ({
+      ...prev,
+      collabTeams: res.teams,
+      collabTeamBindings: res.bindings,
+    }))
+    return res
   })
 }
 
@@ -409,7 +437,11 @@ function buildScopeRefreshTasks(
     ]
   }
   if (scope === 'workbench') {
-    const tasks: Promise<unknown>[] = [fetchBridgeBots(force), fetchBridgeGroups(force)]
+    const tasks: Promise<unknown>[] = [
+      fetchBridgeBots(force),
+      fetchBridgeGroups(force),
+      fetchBridgeCollabTeams(force),
+    ]
     if (workbenchTab === 'sessions') {
       tasks.push(fetchBridgeSessionsAndEvents(force))
     }
@@ -419,6 +451,7 @@ function buildScopeRefreshTasks(
     fetchBridgeCockpit(force),
     fetchBridgeBots(force),
     fetchBridgeGroups(force),
+    fetchBridgeCollabTeams(force),
     fetchBridgeSchedulesAndReminders(force),
     fetchBridgeSessionsAndEvents(force),
   ]

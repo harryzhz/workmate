@@ -11,7 +11,10 @@ import type {
   CatalogModelItem,
   ChatMemberItem,
   CockpitPayload,
+  CollabTeamConfig,
+  CollabTeamGroupBinding,
   CollabTeamJobView,
+  CollabTeamPreviewResult,
   CollabTeamTemplate,
   CreateCollabTeamInput,
   DirectoryBrowseResult,
@@ -56,6 +59,8 @@ import type {
   SessionBinding,
   SessionPreviewPayload,
   TriageSession,
+  UpsertCollabTeamBindingPayload,
+  UpsertCollabTeamPayload,
   UserSearchHit,
 } from './types.js'
 
@@ -162,9 +167,11 @@ async function sendOnce<T>(
     if (!rpcResult.ok) {
       throw new Error(rpcResult.error?.message || rpcResult.error?.code || 'RPC request failed')
     }
-    const data = rpcResult.value as T & { ok?: boolean; error?: string }
+    const data = rpcResult.value as T & { ok?: boolean; error?: string; code?: string }
     if (data && typeof data === 'object' && data.ok === false) {
-      throw new Error(data.error || 'Request failed')
+      const err = new Error(data.error || 'Request failed') as Error & { code?: string }
+      if (data.code) err.code = data.code
+      throw err
     }
     return data
   }
@@ -184,14 +191,18 @@ async function sendOnce<T>(
   if (TRANSIENT_HTTP_STATUSES.has(res.status)) {
     throw new TransientTransportError(`HTTP ${res.status}`)
   }
-  let data: (T & { ok?: boolean; error?: string }) | undefined
+  let data: (T & { ok?: boolean; error?: string; code?: string }) | undefined
   try {
-    data = (await res.json()) as T & { ok?: boolean; error?: string }
+    data = (await res.json()) as T & { ok?: boolean; error?: string; code?: string }
   } catch (err) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     throw err
   }
-  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`)
+  if (!res.ok || data.ok === false) {
+    const err = new Error(data.error || `HTTP ${res.status}`) as Error & { code?: string }
+    if (data.code) err.code = data.code
+    throw err
+  }
   return data
 }
 
@@ -673,4 +684,77 @@ export const bridgeApi = {
     (await post<{ job: CollabTeamJobView }>('/collab-teams/create', input)).job,
   collabTeamJob: async (jobId: string) =>
     (await request<{ job: CollabTeamJobView }>(`/collab-teams/jobs/${seg(jobId)}`)).job,
+
+  listCollabTeams: async () => {
+    const res = await request<{
+      teams?: CollabTeamConfig[]
+      bindings?: CollabTeamGroupBinding[]
+    }>('/collab-teams')
+    return {
+      teams: res.teams ?? [],
+      bindings: res.bindings ?? [],
+    }
+  },
+  getCollabTeam: async (teamId: string) => {
+    const res = await request<{
+      team: CollabTeamConfig
+      bindings?: CollabTeamGroupBinding[]
+    }>(`/collab-teams/${seg(teamId)}`)
+    return { team: res.team, bindings: res.bindings ?? [] }
+  },
+  createCollabTeamEntity: async (input: UpsertCollabTeamPayload) =>
+    (await post<{ team: CollabTeamConfig }>('/collab-teams', input)).team,
+  updateCollabTeam: async (teamId: string, input: UpsertCollabTeamPayload) =>
+    (await put<{ team: CollabTeamConfig }>(`/collab-teams/${seg(teamId)}`, input)).team,
+  deleteCollabTeam: (teamId: string) => del(`/collab-teams/${seg(teamId)}`),
+  listCollabTeamBindings: async (opts?: { teamId?: string; chatId?: string }) => {
+    const qs = new URLSearchParams()
+    if (opts?.teamId?.trim()) qs.set('teamId', opts.teamId.trim())
+    if (opts?.chatId?.trim()) qs.set('chatId', opts.chatId.trim())
+    const suffix = qs.toString()
+    return (
+      await request<{ bindings?: CollabTeamGroupBinding[] }>(
+        `/collab-team-bindings${suffix ? `?${suffix}` : ''}`,
+      )
+    ).bindings ?? []
+  },
+  upsertCollabTeamBinding: async (
+    teamId: string,
+    chatId: string,
+    patch: UpsertCollabTeamBindingPayload,
+  ) =>
+    (
+      await put<{ binding: CollabTeamGroupBinding }>(
+        `/collab-teams/${seg(teamId)}/bindings/${seg(chatId)}`,
+        patch,
+      )
+    ).binding,
+  deleteCollabTeamBinding: (teamId: string, chatId: string) =>
+    del(`/collab-teams/${seg(teamId)}/bindings/${seg(chatId)}`),
+  adoptGroupAsCollabTeam: async (input: { botId: string; chatId: string; teamName?: string }) =>
+    post<{ team: CollabTeamConfig; binding: CollabTeamGroupBinding }>(
+      '/collab-teams/adopt-group',
+      input,
+    ),
+  previewCollabTeamBinding: async (
+    teamId: string,
+    chatId: string,
+    input: {
+      memberId?: string
+      botId?: string
+      draftTeam?: Partial<UpsertCollabTeamPayload>
+      draftBinding?: UpsertCollabTeamBindingPayload
+    },
+    signal?: AbortSignal,
+  ) => {
+    const res = await request<{ preview: CollabTeamPreviewResult }>(
+      `/collab-teams/${seg(teamId)}/bindings/${seg(chatId)}/preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+        ...(signal ? { signal } : {}),
+      },
+    )
+    return res.preview
+  },
 }

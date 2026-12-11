@@ -931,7 +931,9 @@ export class ProactiveReminderService {
   ) {
     const group =
       item.origin.chatType === 'group' && item.origin.chatId
-        ? this.host.store.getGroup(bot.id, item.origin.chatId)
+        ? (typeof this.host.store.getEffectiveGroup === 'function'
+            ? this.host.store.getEffectiveGroup(bot.id, item.origin.chatId)
+            : this.host.store.getGroup(bot.id, item.origin.chatId))
         : undefined
     const runtime = resolveEffectiveAgentRuntime(bot, group)
     const defaultWorkingDir = resolveEffectiveWorkingDir(bot, group)

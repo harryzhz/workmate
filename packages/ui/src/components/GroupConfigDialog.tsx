@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  Button,
   IconAgentPresetOutlineRegular,
   IconEyeOutlineRegular,
   IconNewChatOutlineRegular,
@@ -28,6 +29,10 @@ import {
 import type {
   BotRecord,
   ChatMemberItem,
+  CollabTeamConfig,
+  CollabTeamGroupBinding,
+  CollabTeamMember,
+  CollabTeamPreviewResult,
   CollabTeamTemplate,
   GroupCollabCandidate,
   GroupConfig,
@@ -39,6 +44,7 @@ import type {
   RuntimeOption,
   TriageDefaultsPayload,
 } from '../types.js'
+import { formatRoleLayerSourceTag } from './collab-team-helpers.js'
 import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
@@ -90,6 +96,9 @@ const ROLE_MODES = [
 export function GroupConfigDialog({
   target,
   bots,
+  groups = [],
+  collabTeams = [],
+  collabTeamBindings = [],
   runtimes,
   runtimeConcurrency,
   models,
@@ -100,9 +109,14 @@ export function GroupConfigDialog({
   onSave,
   onProfilesChanged,
   onOpenCreateTeam,
+  onOpenTeamGroup,
+  onAdoptGroupAsTeam,
 }: {
   target: GroupView | null
   bots: readonly BotRecord[]
+  groups?: readonly GroupView[]
+  collabTeams?: readonly CollabTeamConfig[]
+  collabTeamBindings?: readonly CollabTeamGroupBinding[]
   runtimes: readonly RuntimeOption[]
   runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
@@ -113,6 +127,8 @@ export function GroupConfigDialog({
   onSave: (config: GroupConfig, options?: { syncLocalPeers?: boolean }) => Promise<void>
   onProfilesChanged?: () => Promise<void>
   onOpenCreateTeam?: (chatId: string) => void
+  onOpenTeamGroup?: (teamId: string, chatId: string) => void
+  onAdoptGroupAsTeam?: (botId: string, chatId: string) => Promise<void>
 }) {
   const [section, setSection] = useState<Section>('basic')
   const [draft, setDraft] = useState<GroupConfig | null>(null)
@@ -123,11 +139,31 @@ export function GroupConfigDialog({
   const [loadingCollabCandidates, setLoadingCollabCandidates] = useState(false)
   const [collabReloadTick, setCollabReloadTick] = useState(0)
   const [syncLocalPeers, setSyncLocalPeers] = useState(true)
+  const [adoptingTeam, setAdoptingTeam] = useState(false)
+  const [rolePreview, setRolePreview] = useState<CollabTeamPreviewResult | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [profileView, setProfileView] = useState<{ runtimeId: string; initialProfileId?: string } | null>(null)
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [profileRevision, setProfileRevision] = useState(0)
+
+  const activeBinding = target
+    ? collabTeamBindings.find((b) => b.chatId === target.chatId)
+    : undefined
+  const activeTeam = activeBinding
+    ? collabTeams.find((t) => t.id === activeBinding.teamId)
+    : undefined
+  const activeTeamMember =
+    target && activeTeam
+      ? activeTeam.members.find((m) => m.botId === target.botId)
+      : undefined
+  const isTeamManaged = Boolean(
+    activeTeam &&
+      activeBinding?.enabled &&
+      activeTeam.members.length >= 2 &&
+      activeTeamMember &&
+      activeBinding.memberOverrides[activeTeamMember.memberId]?.enabled !== false,
+  )
 
   useEffect(() => {
     if (!target) return
@@ -139,11 +175,35 @@ export function GroupConfigDialog({
     setMembers([])
     setCollabCandidates([])
     setSyncLocalPeers(true)
+    setRolePreview(null)
+    setAdoptingTeam(false)
     setError('')
   }, [target])
 
   useEffect(() => {
-    if (!target || section !== 'experimental') return
+    if (!target || section !== 'role' || !isTeamManaged || !activeTeam || !activeTeamMember) {
+      setRolePreview(null)
+      return
+    }
+    const controller = new AbortController()
+    void bridgeApi
+      .previewCollabTeamBinding(
+        activeTeam.id,
+        target.chatId,
+        { memberId: activeTeamMember.memberId },
+        controller.signal,
+      )
+      .then((res) => {
+        if (!controller.signal.aborted) setRolePreview(res)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRolePreview(null)
+      })
+    return () => controller.abort()
+  }, [target, section, isTeamManaged, activeTeam, activeTeamMember])
+
+  useEffect(() => {
+    if (!target || section !== 'experimental' || isTeamManaged) return
     let cancelled = false
     setLoadingCollabCandidates(true)
     void bridgeApi
@@ -301,7 +361,8 @@ export function GroupConfigDialog({
             }
           : savedDraft
       const shouldSyncLocalPeers = Boolean(
-        syncLocalPeers &&
+        !isTeamManaged &&
+          syncLocalPeers &&
           finalDraft.collab?.enabled &&
           finalDraft.collab.peers.some((p) =>
             collabCandidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal),
@@ -318,10 +379,29 @@ export function GroupConfigDialog({
     }
   }
 
+  const inheritedWorkingDir =
+    isTeamManaged && activeBinding?.workingDir.trim()
+      ? activeBinding.workingDir.trim()
+      : isTeamManaged && activeTeam?.defaultWorkingDir.trim()
+        ? activeTeam.defaultWorkingDir.trim()
+        : bot?.defaultWorkingDir ?? ''
+  const workingDirDesc =
+    isTeamManaged && activeBinding?.workingDir.trim()
+      ? `当前继承自小队群设定：${activeBinding.workingDir.trim()}；留空跟随上层`
+      : isTeamManaged && activeTeam?.defaultWorkingDir.trim()
+        ? `当前继承自小队默认：${activeTeam.defaultWorkingDir.trim()}；留空跟随上层`
+        : '留空继承数字伙伴工作目录'
+  const chatGroups = groups.filter((g) => g.chatId === target.chatId)
+
   return (
     <ConfigDialog
       open
       title={draft.chatName || draft.chatId}
+      titleBadge={
+        isTeamManaged && activeTeam ? (
+          <Tag tone="info">由「{activeTeam.name}」托管</Tag>
+        ) : undefined
+      }
       sections={SECTIONS}
       active={section}
       onSectionChange={setSection}
@@ -386,12 +466,12 @@ export function GroupConfigDialog({
           <SettingRow title="在本群响应" desc={`由数字伙伴「${target.botName}」处理本群消息`}>
             <Switch label="在本群响应" checked={draft.enabled} onChange={(enabled) => patch({ enabled })} />
           </SettingRow>
-          <SettingRow title="工作目录" desc="留空继承数字伙伴工作目录">
+          <SettingRow title="工作目录" desc={workingDirDesc}>
             <DirectoryField
               value={draft.workingDir}
               onChange={(workingDir) => patch({ workingDir })}
-              placeholder={bot?.defaultWorkingDir ?? ''}
-              browseSeed={draft.workingDir || bot?.defaultWorkingDir}
+              placeholder={inheritedWorkingDir}
+              browseSeed={draft.workingDir || inheritedWorkingDir}
               onBrowse={() => setDirPickerOpen(true)}
             />
           </SettingRow>
@@ -445,6 +525,18 @@ export function GroupConfigDialog({
           bot={bot}
           runtimes={runtimes}
           models={models}
+          managedTeam={isTeamManaged ? activeTeam : undefined}
+          managedBinding={isTeamManaged ? activeBinding : undefined}
+          managedMember={isTeamManaged ? activeTeamMember : undefined}
+          rolePreview={rolePreview}
+          onOpenTeamGroup={
+            isTeamManaged && activeTeam && onOpenTeamGroup
+              ? () => {
+                  onClose()
+                  onOpenTeamGroup(activeTeam.id, draft.chatId)
+                }
+              : undefined
+          }
           patch={patch}
         />
       )}
@@ -473,6 +565,34 @@ export function GroupConfigDialog({
           syncLocalPeers={syncLocalPeers}
           onSyncLocalPeersChange={setSyncLocalPeers}
           onRefreshCandidates={() => setCollabReloadTick((v) => v + 1)}
+          managedTeam={isTeamManaged ? activeTeam : undefined}
+          managedBinding={isTeamManaged ? activeBinding : undefined}
+          managedMember={isTeamManaged ? activeTeamMember : undefined}
+          bots={bots}
+          chatGroups={chatGroups}
+          onOpenTeamGroup={
+            isTeamManaged && activeTeam && onOpenTeamGroup
+              ? () => {
+                  onClose()
+                  onOpenTeamGroup(activeTeam.id, draft.chatId)
+                }
+              : undefined
+          }
+          onAdoptGroupAsTeam={
+            !isTeamManaged && onAdoptGroupAsTeam
+              ? () => {
+                  setAdoptingTeam(true)
+                  setError('')
+                  void onAdoptGroupAsTeam(draft.botId, draft.chatId)
+                    .then(() => onClose())
+                    .catch((err) => {
+                      setError(err instanceof Error ? err.message : String(err))
+                    })
+                    .finally(() => setAdoptingTeam(false))
+                }
+              : undefined
+          }
+          adoptingTeam={adoptingTeam}
           onOpenCreateTeam={
             onOpenCreateTeam
               ? () => {
@@ -1012,15 +1132,37 @@ function GroupRoleSection({
   bot,
   runtimes,
   models,
+  managedTeam,
+  managedBinding,
+  managedMember,
+  rolePreview,
+  onOpenTeamGroup,
   patch,
 }: {
   draft: GroupConfig
   bot: BotRecord | undefined
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
+  managedTeam?: CollabTeamConfig
+  managedBinding?: CollabTeamGroupBinding
+  managedMember?: CollabTeamMember
+  rolePreview?: CollabTeamPreviewResult | null
+  onOpenTeamGroup?: () => void
   patch: (p: Partial<GroupConfig>) => void
 }) {
   const genCtx = resolveGroupGeneratorContext(draft, bot)
+  const isTeamManaged = Boolean(managedTeam && managedBinding && managedMember)
+  const managedRoleName =
+    managedBinding?.memberOverrides[managedMember?.memberId ?? '']?.roleName?.trim() ||
+    managedMember?.roleName?.trim() ||
+    '小队成员'
+  const roleModeOptions = isTeamManaged
+    ? ([
+        { value: 'inherit', label: '跟随小队设定' },
+        { value: 'append', label: '追加特例' },
+        { value: 'override', label: '强制覆盖' },
+      ] as const)
+    : ROLE_MODES
   const botRoleActive = Boolean(
     bot?.role.enabled && (bot.role.name.trim() || bot.role.systemPrompt.trim()),
   )
@@ -1038,26 +1180,71 @@ function GroupRoleSection({
 
   return (
     <>
+      {isTeamManaged && managedTeam && (
+        <div className="fb-managed-notice">
+          <div className="fb-managed-notice-text">
+            本群由 <strong>{managedTeam.name}</strong> 统一编排，当前角色为{' '}
+            <strong>{managedRoleName}</strong>。常规调整建议直接前往小队群设定，保持全队口径一致。
+          </div>
+          {onOpenTeamGroup && (
+            <Button size="sm" variant="outline" onClick={onOpenTeamGroup}>
+              编辑小队群设定
+            </Button>
+          )}
+        </div>
+      )}
       <SettingRow
-        title="角色来源"
+        title={isTeamManaged ? '单伙伴特例角色策略' : '角色来源'}
         desc={
-          draft.role.mode === 'append'
-            ? '在数字伙伴角色之后追加本群设定'
-            : draft.role.mode === 'override'
-              ? '忽略数字伙伴角色，仅使用本群设定'
-              : undefined
+          isTeamManaged
+            ? draft.role.mode === 'append'
+              ? '在小队与本群设定之后再追加仅属于该伙伴的特例指令'
+              : draft.role.mode === 'override'
+                ? '强制覆盖：忽略小队与伙伴基础人设，仅使用下方设定'
+                : '默认跟随小队与伙伴继承链；仅需对本伙伴单人做特例覆盖时再切换'
+            : draft.role.mode === 'append'
+              ? '在数字伙伴角色之后追加本群设定'
+              : draft.role.mode === 'override'
+                ? '忽略数字伙伴角色，仅使用本群设定'
+                : undefined
         }
       >
         <SegmentedControl
           id={`fb-role-mode-${draft.key}`}
           label="角色来源"
           value={draft.role.mode}
-          options={ROLE_MODES}
+          options={roleModeOptions}
           onChange={(mode) => patch({ role: { ...draft.role, mode } })}
         />
       </SettingRow>
 
-      {draft.role.mode === 'inherit' &&
+      {isTeamManaged && draft.role.mode === 'inherit' && (
+        <>
+          <GroupTitle>当前实际注入的 &lt;role&gt; 分层预览</GroupTitle>
+          <div className="fb-preview-panel">
+            {rolePreview && rolePreview.inspection.layers.length > 0 ? (
+              <div className="fb-prompt-layers">
+                {rolePreview.inspection.layers.map((layer, idx) => (
+                  <div key={idx} className="fb-prompt-layer" data-src={layer.src}>
+                    <div className="fb-prompt-layer-head">
+                      <span>{layer.label}</span>
+                      <span>{formatRoleLayerSourceTag(layer.src)}</span>
+                    </div>
+                    <div className="fb-prompt-layer-body">{layer.text}</div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="fb-row-desc">
+                {rolePreview ? '当前成员暂无额外 <role> 段落。' : '正在加载当前小队分层预览…'}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {!isTeamManaged &&
+        draft.role.mode === 'inherit' &&
         (botRoleActive && bot ? (
           <>
             <SettingRow title="模板">

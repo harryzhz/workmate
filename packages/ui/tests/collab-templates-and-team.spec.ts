@@ -103,6 +103,7 @@ describe('collab team templates UI model', () => {
       roleKey: 'verifier',
       mode: 'existing',
       existingBotId: 'bot-v',
+      applyRoleToExisting: false,
     })
   })
 })

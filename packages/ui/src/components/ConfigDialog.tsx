@@ -22,6 +22,7 @@ export interface ConfigDialogSubview {
 export function ConfigDialog<K extends string>({
   open,
   title,
+  titleBadge,
   sections,
   active,
   onSectionChange,
@@ -35,6 +36,7 @@ export function ConfigDialog<K extends string>({
 }: {
   open: boolean
   title: string
+  titleBadge?: ReactNode
   sections: readonly ConfigSection<K>[]
   active: K
   onSectionChange: (key: K) => void
@@ -75,8 +77,11 @@ export function ConfigDialog<K extends string>({
       ) : (
         <>
           <div className="fb-dialog-header">
-            <div className="fb-dialog-title" title={title}>
-              {title}
+            <div className="fb-dialog-header-main">
+              <div className="fb-dialog-title" title={title}>
+                {title}
+              </div>
+              {titleBadge}
             </div>
             <button type="button" className="fb-icon-btn" aria-label="关闭" onClick={onClose}>
               <IconCloseOutlineRegular size={14} />

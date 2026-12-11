@@ -105,8 +105,15 @@ export function parseScheduleBinding(raw: unknown): LarkScheduleBinding {
   }
 }
 
+export interface ConfigRepoCollabTeamHooks {
+  readonly removeBotReferences: (botId: string) => void
+  readonly listTeams: () => readonly unknown[]
+  readonly listBindings: () => readonly unknown[]
+}
+
 export class ConfigRepo {
   private readonly discoveredChats = new Map<string, DiscoveredLarkChat>()
+  private readonly syncedChatBotIds = new Set<string>()
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null
   private snapshotDirty = false
   private viewerSecretCache: string | null = null
@@ -114,11 +121,16 @@ export class ConfigRepo {
   private botsCache: { list: LarkBotConfig[]; byId: Map<string, LarkBotConfig> } | null = null
   private groupsCache: { list: LarkGroupConfig[]; byKey: Map<string, LarkGroupConfig> } | null = null
   private listenerTemplatesCache: ListenerTemplate[] | null = null
+  private collabTeamHooks?: ConfigRepoCollabTeamHooks
 
   constructor(
     private readonly db: BridgeDatabase,
     private readonly dataDir: string,
   ) {}
+
+  attachCollabTeamHooks(hooks: ConfigRepoCollabTeamHooks): void {
+    this.collabTeamHooks = hooks
+  }
 
   private loadBotsCache(): { list: LarkBotConfig[]; byId: Map<string, LarkBotConfig> } {
     if (this.botsCache) return this.botsCache
@@ -313,11 +325,13 @@ export class ConfigRepo {
           // Ignore malformed row.
         }
       }
+      this.collabTeamHooks?.removeBotReferences(id)
       return true
     })
     if (deleted) {
       this.botsCache = null
       this.groupsCache = null
+      this.syncedChatBotIds.delete(id)
       for (const key of [...this.discoveredChats.keys()]) {
         if (key.startsWith(`${id}:`)) this.discoveredChats.delete(key)
       }
@@ -470,6 +484,7 @@ export class ConfigRepo {
   }
 
   mergeDiscoveredChats(botId: string, chats: readonly DiscoveredLarkChat[]): void {
+    this.syncedChatBotIds.add(botId)
     for (const key of [...this.discoveredChats.keys()]) {
       if (key.startsWith(`${botId}:`)) {
         this.discoveredChats.delete(key)
@@ -510,6 +525,10 @@ export class ConfigRepo {
 
   getDiscoveredChats(): ReadonlyMap<string, DiscoveredLarkChat> {
     return this.discoveredChats
+  }
+
+  hasSyncedChatsForBot(botId: string): boolean {
+    return this.syncedChatBotIds.has(botId)
   }
 
   resolveChatName(botId: string, chatId: string): string | undefined {
@@ -687,6 +706,8 @@ export class ConfigRepo {
       mkdirSync(this.dataDir, { recursive: true, mode: 0o700 })
       const secret = this.db.getMeta('viewer_ticket_secret')
       const runtimeConcurrencyLimits = this.getRuntimeConcurrencyLimits()
+      const collabTeams = this.collabTeamHooks?.listTeams() ?? []
+      const collabTeamBindings = this.collabTeamHooks?.listBindings() ?? []
       const payload = {
         version: 1,
         exportedAtMs: Date.now(),
@@ -694,6 +715,8 @@ export class ConfigRepo {
         ...(Object.keys(runtimeConcurrencyLimits).length > 0 ? { runtimeConcurrencyLimits } : {}),
         bots: this.listBots(),
         groups: this.listGroups(),
+        ...(collabTeams.length > 0 ? { collabTeams } : {}),
+        ...(collabTeamBindings.length > 0 ? { collabTeamBindings } : {}),
         listenerTemplates: this.listListenerTemplates(),
         scheduleBindings: this.listScheduleBindings(),
       }
@@ -720,7 +743,7 @@ export class ConfigRepo {
     }
   }
 
-  private scheduleConfigSnapshot(): void {
+  scheduleConfigSnapshot(): void {
     if (this.db.readOnly || this.db.dbPath === ':memory:') return
     this.snapshotDirty = true
     if (this.snapshotTimer) return

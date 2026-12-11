@@ -544,6 +544,10 @@ export class InboundPayloadHydrator {
       ].filter(Boolean)
       const memoryQueryText = memoryQueryParts.join('\n') || undefined
 
+      const inMultiTeamContext = Boolean(
+        primary.msg.chatType === 'group' &&
+          this.host.store.inspectEffectiveGroup?.(bot.id, primary.msg.chatId)?.managed,
+      )
       const memoryReminder = this.host.memory?.composeFirstTurnReminder(
         {
           botId: bot.id,
@@ -553,6 +557,7 @@ export class InboundPayloadHydrator {
         {
           includeWhenEmpty: Boolean(bot.experimental.dreaming.enabled),
           ...(memoryQueryText ? { queryText: memoryQueryText } : {}),
+          ...(inMultiTeamContext ? { inMultiTeamContext: true } : {}),
         },
       )
       if (memoryReminder) reminders.push(memoryReminder)

@@ -268,7 +268,11 @@ export class InboundPipeline {
     }
 
     const groupConfig =
-      msg.chatType === 'group' ? this.host.store.getGroup(bot.id, msg.chatId) : undefined
+      msg.chatType === 'group'
+        ? (typeof this.host.store.getEffectiveGroup === 'function'
+            ? this.host.store.getEffectiveGroup(bot.id, msg.chatId)
+            : this.host.store.getGroup(bot.id, msg.chatId))
+        : undefined
     const knownChatName =
       msg.chatType === 'group' ? this.host.store.resolveChatName(bot.id, msg.chatId) : undefined
     const collabSnapshot =

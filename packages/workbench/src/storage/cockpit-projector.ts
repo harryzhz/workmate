@@ -10,6 +10,7 @@ import {
   resolveEffectiveAgentRuntime,
   resolveEffectiveWorkingDir,
   resolveEffectiveWorkspaceName,
+  type EffectiveGroupInspection,
   type LarkBotConfig,
   type LarkBotStatus,
   type LarkGroupConfig,
@@ -17,6 +18,7 @@ import {
 import type {
   LarkCockpitPayload,
   LarkDreamSession,
+  LarkGroupTeamMeta,
   LarkGroupView,
   LarkSessionBinding,
   LarkTriageSession,
@@ -28,6 +30,7 @@ import {
   isReadableChatName,
   type ChatTargetResolver,
 } from './chat-target-resolver.js'
+import type { CollabTeamRepo } from './collab-team-repo.js'
 import type { ConfigRepo } from './config-repo.js'
 import type { ObservabilityRepo } from './observability-repo.js'
 import type { RuntimeRepo } from './runtime-repo.js'
@@ -44,6 +47,14 @@ function calcStats(values: readonly number[]): { avg: number; p95: number } {
   }
 }
 
+export type EffectiveGroupResolverFn = (
+  botId: string,
+  chatId: string,
+) => {
+  readonly group: LarkGroupConfig | undefined
+  readonly inspection: EffectiveGroupInspection
+} | undefined
+
 /**
  * Pure read-model projection layer separating UI cockpit/view composition
  * from low-level SQLite repositories.
@@ -55,6 +66,8 @@ export class CockpitProjector {
     private readonly telemetry: TelemetryRepo,
     private readonly observability?: ObservabilityRepo,
     private readonly targetResolver?: ChatTargetResolver,
+    private readonly collabTeams?: CollabTeamRepo,
+    private readonly resolveEffectiveGroup?: EffectiveGroupResolverFn,
   ) {}
 
   resolveBotWorkspaceName(bot: LarkBotConfig): string {
@@ -87,7 +100,7 @@ export class CockpitProjector {
     return this.runtime.listRawBindings().map((b) => {
       const gKey = buildGroupKey(b.botId, b.chatId)
       const bot = botsById.get(b.botId)
-      const grp = groupsByKey.get(gKey)
+      const grp = this.resolveEffectiveGroup?.(b.botId, b.chatId)?.group ?? groupsByKey.get(gKey)
       const disc = discovered.get(gKey)
       let isP2p = b.chatType === 'p2p' || b.trigger === 'p2p'
       let resolvedChatName = b.chatName || grp?.chatName || disc?.name
@@ -141,7 +154,7 @@ export class CockpitProjector {
     return this.runtime.listRawTriageSessions(botId).map((s) => {
       const bot = botsById.get(s.botId)
       const gKey = buildGroupKey(s.botId, s.chatId)
-      const grp = groupsByKey.get(gKey)
+      const grp = this.resolveEffectiveGroup?.(s.botId, s.chatId)?.group ?? groupsByKey.get(gKey)
       const disc = discovered.get(gKey)
       const resolvedChatName = s.chatName || grp?.chatName || disc?.name
       return {
@@ -188,7 +201,42 @@ export class CockpitProjector {
         (b) => b.botId === botId && b.chatId === chatId,
       ).length
       const traffic = trafficMap.get(key)
-      const effectiveRuntime = resolveEffectiveAgentRuntime(bot, fullConfig)
+      const resolved = this.resolveEffectiveGroup?.(botId, chatId)
+      const effectiveGroup = resolved?.group ?? fullConfig
+      const effectiveRuntime = resolveEffectiveAgentRuntime(bot, effectiveGroup)
+      const teamBinding = this.collabTeams?.getBindingByChatId(chatId)
+      const boundTeam = teamBinding ? this.collabTeams?.getTeam(teamBinding.teamId) : undefined
+      let teamMeta: LarkGroupTeamMeta | undefined
+      if (teamBinding && boundTeam && resolved) {
+        const insp = resolved.inspection
+        const enabledMembers = boundTeam.members.filter(
+          (m) => teamBinding.memberOverrides[m.memberId]?.enabled !== false,
+        )
+        const missingMemberCount = enabledMembers.filter((m) => {
+          const mKey = buildGroupKey(m.botId, chatId)
+          if (this.config.hasSyncedChatsForBot(m.botId)) {
+            return !discovered.has(mKey)
+          }
+          return !discovered.has(mKey) && !groupsByKey.has(mKey)
+        }).length
+        teamMeta = {
+          teamId: boundTeam.id,
+          teamName: boundTeam.name,
+          bindingEnabled: teamBinding.enabled,
+          managed: insp.managed,
+          ...(insp.unmanagedReason ? { unmanagedReason: insp.unmanagedReason } : {}),
+          ...(insp.memberId ? { memberId: insp.memberId } : {}),
+          ...(insp.roleName ? { roleName: insp.roleName } : {}),
+          isCoordinator: insp.isCoordinator,
+          workingDirSource: insp.workingDirSource,
+          runtimeSource: insp.runtimeSource,
+          tierRoutingSuppressed: insp.tierRoutingSuppressed,
+          roleOverriddenByBotGroup: insp.roleOverriddenByBotGroup,
+          maxHops: insp.maxHops,
+          activePeerCount: insp.activePeerBotIds.length,
+          missingMemberCount,
+        }
+      }
 
       views.push({
         key,
@@ -201,8 +249,8 @@ export class CockpitProjector {
         ...(disc?.avatar ? { avatar: disc.avatar } : {}),
         configured: Boolean(configured),
         inChat: Boolean(disc),
-        effectiveWorkspaceName: this.resolveGroupWorkspaceName(bot, fullConfig, chatName),
-        effectiveWorkingDir: resolveEffectiveWorkingDir(bot, fullConfig),
+        effectiveWorkspaceName: this.resolveGroupWorkspaceName(bot, effectiveGroup, chatName),
+        effectiveWorkingDir: resolveEffectiveWorkingDir(bot, effectiveGroup),
         runtimeSource: effectiveRuntime.source,
         effectiveAgentPreset: effectiveRuntime.agentPreset,
         ...(effectiveRuntime.runtimeProfileId
@@ -215,6 +263,7 @@ export class CockpitProjector {
         activeSessionCount,
         inboundTotal: traffic?.inboundTotal ?? 0,
         config: fullConfig,
+        ...(teamMeta ? { teamMeta } : {}),
       })
     }
 
@@ -377,7 +426,8 @@ export class CockpitProjector {
       .sort((a, b) => b.inboundTotal - a.inboundTotal || b.lastActiveMs - a.lastActiveMs)
       .map((gt) => {
         const bot = botsById.get(gt.botId)
-        const group = groupsByKey.get(gt.key)
+        const group =
+          this.resolveEffectiveGroup?.(gt.botId, gt.chatId)?.group ?? groupsByKey.get(gt.key)
         const activeSessions = bindings.filter(
           (b) => b.botId === gt.botId && b.chatId === gt.chatId,
         ).length

@@ -248,7 +248,7 @@ workmate bot set-avatar <botId> --file <PNG/JPG/WebP路径>
 workmate bot enable|disable|toggle|reconnect|sync-profile|sync-chats|dream <botId>
 workmate bot delete <botId>   # 破坏性操作：Agent 会话内自动触发管理员审批卡片
 
-# 2) 群聊配置与多智能体协作（group）
+# 2) 群聊配置与多智能体协作（group / team）
 workmate group list [--bot <botId>]
 workmate group get <botId> <chatId>
 workmate group sync [botId]
@@ -261,6 +261,19 @@ workmate group update <botId> <chatId> [--enable|--disable] [--cwd <dir>] \
   [--patch-json '{...}'] [--dry-run]
 workmate group reset <botId> <chatId>
 workmate group collab candidates <botId> <chatId>
+
+# 持久化协作小队（team，单群至多绑定 1 队，SSOT 统一编排角色/目录/协作白名单）
+workmate team list
+workmate team get <teamId>
+workmate team create --name "研发交付小队" [--desc "..."] [--cwd <dir>] [--shared-prompt "..."] \
+  [--member <botId[:角色名[:分工简述]]>] [--max-hops 6] [--patch-json '{...}']
+workmate team update <teamId> [--name "..."] [--cwd <dir>] [--shared-prompt "..."] [--patch-json '{...}'] [--dry-run]
+workmate team delete <teamId>   # 破坏性操作：Agent 会话内自动触发管理员审批卡片
+workmate team bind <teamId> <chatId> [--cwd <dir>] [--shared-prompt "..."] [--coordinator <memberId>] \
+  [--max-hops <n>] [--reply-mode inherit|new-topic|reply|chat] [--session-mode inherit|thread|per_message|chat] [--force-replace] [--patch-json '{...}']
+workmate team unbind <teamId> <chatId>
+workmate team adopt-group <botId> <chatId> [--name "..."]
+workmate team preview <teamId> <chatId> [--member <memberId|botId>]
 
 # 3) 渠道开放平台与用户 OAuth 认证（auth）及成员身份沙箱（identity）
 workmate auth status [--refresh]

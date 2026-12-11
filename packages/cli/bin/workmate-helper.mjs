@@ -36,6 +36,7 @@ import { handleReminderCommand } from './commands/reminder-command.mjs'
 import { handleRuntimeCommand } from './commands/runtime-command.mjs'
 import { handleScheduleCommand } from './commands/schedule-command.mjs'
 import { handleSessionCommand } from './commands/session-command.mjs'
+import { handleTeamCommand } from './commands/team-command.mjs'
 
 const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密钥暴露，自动感知当前会话上下文）
 
@@ -43,6 +44,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate context [--session <id>]
   workmate bot <list|get|auto-create|import|create|update|set-avatar|enable|disable|toggle|reconnect|sync-profile|sync-chats|dream|delete|help>
   workmate group <list|get|sync|update|reset|collab|help>
+  workmate team <list|get|create|update|delete|bind|unbind|adopt-group|preview|help>
   workmate auth <status|open-platform|user|job|help>
   workmate identity <status|enable|disable|config|me|tool|member|auth|audit|help>
   workmate runtime <list|models|concurrency|profile|help>
@@ -103,6 +105,7 @@ send 选项:
 const SUBCOMMAND_HELP_DOMAINS = new Set([
   'bot',
   'group',
+  'team',
   'auth',
   'identity',
   'runtime',
@@ -125,6 +128,7 @@ const MULTI_FLAGS = new Set([
   'ref',
   'context-file',
   'collab-peer',
+  'member',
   'env',
 ])
 const BOOL_FLAGS = new Set([
@@ -212,6 +216,7 @@ const BOOL_FLAGS = new Set([
   'collab-off',
   'sync-local-peers',
   'no-sync-local-peers',
+  'force-replace',
   'expose-preset',
   'no-expose-preset',
 ])
@@ -689,6 +694,7 @@ function handleWorktreeCommand(positionals, flags) {
 const DOMAIN_COMMAND_HANDLERS = {
   bot: handleBotCommand,
   group: handleGroupCommand,
+  team: handleTeamCommand,
   auth: handleAuthCommand,
   identity: handleIdentityCommand,
   runtime: handleRuntimeCommand,

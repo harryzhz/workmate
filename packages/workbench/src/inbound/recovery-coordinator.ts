@@ -580,7 +580,10 @@ export class TurnRecoveryCoordinator {
         continue
       }
       const bot = this.host.store.getBot(followup.botId)
-      const groupConfig = this.host.store.getGroup(followup.botId, followup.chatId)
+      const groupConfig =
+        typeof this.host.store.getEffectiveGroup === 'function'
+          ? this.host.store.getEffectiveGroup(followup.botId, followup.chatId)
+          : this.host.store.getGroup(followup.botId, followup.chatId)
       const pendingChatType =
         followup.inboundMsg?.chatType ?? (followup.trigger === 'p2p' ? 'p2p' : 'group')
       const disabledScope = this.registry.getDisabledScope(
@@ -672,7 +675,10 @@ export class TurnRecoveryCoordinator {
 
     try {
       const bot = this.host.store.getBot(item.botId)
-      const groupConfig = this.host.store.getGroup(item.botId, item.chatId)
+      const groupConfig =
+        typeof this.host.store.getEffectiveGroup === 'function'
+          ? this.host.store.getEffectiveGroup(item.botId, item.chatId)
+          : this.host.store.getGroup(item.botId, item.chatId)
       const pendingChatType =
         item.inboundMsg?.chatType ?? (item.trigger === 'p2p' ? 'p2p' : 'group')
       const disabledScope = this.registry.getDisabledScope(item.botId, pendingChatType, item.chatId)

@@ -227,7 +227,7 @@ export function buildCreateCollabTeamPayload(input: {
     roleSummary: m.roleSummary.trim(),
     systemPrompt: m.systemPrompt,
     isCoordinator: m.isCoordinator,
-    applyRoleToExisting: true,
+    applyRoleToExisting: false,
   }))
   return {
     templateId: input.template.id,

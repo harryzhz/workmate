@@ -216,6 +216,8 @@ export function normalizeApiRouteLabel(method: string, segments: readonly string
     s0 === 'events' ||
     s0 === 'bots' ||
     s0 === 'groups' ||
+    s0 === 'collab-teams' ||
+    s0 === 'collab-team-bindings' ||
     s0 === 'reminders' ||
     s0 === 'schedules' ||
     s0 === 'diagnostics' ||

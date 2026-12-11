@@ -711,7 +711,10 @@ export class TurnStateRegistry {
     const currentBot = this.host.store.getBot(botId)
     if (!currentBot || !currentBot.enabled) return 'bot'
     if (chatType === 'group') {
-      const currentGroup = this.host.store.getGroup(botId, chatId)
+      const currentGroup =
+        typeof this.host.store.getEffectiveGroup === 'function'
+          ? this.host.store.getEffectiveGroup(botId, chatId)
+          : this.host.store.getGroup(botId, chatId)
       if (!isGroupEnabled(currentBot, currentGroup)) return 'group'
     }
     return undefined

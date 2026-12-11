@@ -67,7 +67,7 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
             roleSummary: typeof m.roleSummary === 'string' ? m.roleSummary : '',
             ...(typeof m.systemPrompt === 'string' ? { systemPrompt: m.systemPrompt } : {}),
             ...(m.isCoordinator === true ? { isCoordinator: true } : {}),
-            ...(m.applyRoleToExisting === false ? { applyRoleToExisting: false } : {}),
+            ...(m.applyRoleToExisting === true ? { applyRoleToExisting: true } : {}),
             ...(typeof m.agentPreset === 'string' && m.agentPreset.trim()
               ? { agentPreset: m.agentPreset.trim() }
               : {}),

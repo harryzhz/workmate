@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
+  buildGroupKey,
   resolveEffectiveAgentRuntime,
+  resolveEffectiveGroupConfig,
+  type CollabTeamConfig,
+  type CollabTeamGroupBinding,
   type DiscoveredLarkChat,
+  type EffectiveGroupInspection,
   type LarkBotConfig,
   type LarkBotStatus,
   type LarkGroupConfig,
@@ -10,6 +15,7 @@ import {
   type LarkReminderItem,
   type ListenerTemplate,
   type PeerCollabEventRecord,
+  type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
 import type {
@@ -27,6 +33,7 @@ import {
   type ResolvedChatTarget,
 } from './storage/chat-target-resolver.js'
 import { CockpitProjector } from './storage/cockpit-projector.js'
+import { CollabTeamRepo } from './storage/collab-team-repo.js'
 import { ConfigRepo } from './storage/config-repo.js'
 import {
   BridgeDatabase,
@@ -87,6 +94,7 @@ import type {
 export class LarkBridgeStore {
   readonly db: BridgeDatabase
   readonly configRepo: ConfigRepo
+  readonly collabTeamRepo: CollabTeamRepo
   readonly runtimeRepo: RuntimeRepo
   readonly memoryRepo: MemoryRepo
   readonly telemetryRepo: TelemetryRepo
@@ -95,6 +103,7 @@ export class LarkBridgeStore {
   readonly targetResolver: ChatTargetResolver
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
+  private botOpenIdProvider?: (botId: string) => string | undefined
 
   constructor(
     private readonly dataDir: string,
@@ -106,6 +115,14 @@ export class LarkBridgeStore {
     })
     this.db = new BridgeDatabase(join(dataDir, DB_FILENAME))
     this.configRepo = new ConfigRepo(this.db, dataDir)
+    this.collabTeamRepo = new CollabTeamRepo(this.db, () => this.configRepo.scheduleConfigSnapshot())
+    this.configRepo.attachCollabTeamHooks({
+      removeBotReferences: (botId) => {
+        this.collabTeamRepo.removeBotReferences(botId)
+      },
+      listTeams: () => this.collabTeamRepo.listTeams(),
+      listBindings: () => this.collabTeamRepo.listBindings(),
+    })
     this.runtimeRepo = new RuntimeRepo(this.db)
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
@@ -118,6 +135,8 @@ export class LarkBridgeStore {
       this.telemetryRepo,
       this.observabilityRepo,
       this.targetResolver,
+      this.collabTeamRepo,
+      (botId, chatId) => this.resolveEffectiveGroupWithInspection(botId, chatId),
     )
     if (!this.db.getMeta('observability_v7_installed_at_ms')) {
       this.db.setMeta('observability_v7_installed_at_ms', String(Date.now()))
@@ -256,8 +275,121 @@ export class LarkBridgeStore {
     return this.configRepo.listGroups(botId)
   }
 
+  attachBotOpenIdProvider(provider: (botId: string) => string | undefined): void {
+    this.botOpenIdProvider = provider
+  }
+
   getGroup(botId: string, chatId: string): LarkGroupConfig | undefined {
     return this.configRepo.getGroup(botId, chatId)
+  }
+
+  hasSyncedChatsForBot(botId: string): boolean {
+    return this.configRepo.hasSyncedChatsForBot(botId)
+  }
+
+  /**
+   * Computes whether `botId` is currently considered present in `chatId`:
+   * uses Feishu `discoveredChats` as ground truth once `syncJoinedChats` has run for
+   * that bot, falling back to `discovered || configuredGroup` during cold startup.
+   */
+  isBotInChat(botId: string, chatId: string): boolean {
+    const key = buildGroupKey(botId, chatId)
+    const discovered = this.configRepo.getDiscoveredChats()
+    if (this.configRepo.hasSyncedChatsForBot(botId)) {
+      return discovered.has(key)
+    }
+    return discovered.has(key) || Boolean(this.configRepo.getGroup(botId, chatId))
+  }
+
+  resolveEffectiveGroupWithInspection(
+    botId: string,
+    chatId: string,
+    overrides?: {
+      readonly team?: CollabTeamConfig
+      readonly binding?: CollabTeamGroupBinding
+    },
+  ): ResolveEffectiveGroupResult | undefined {
+    const bot = this.configRepo.getBot(botId)
+    if (!bot) return undefined
+    const rawGroup = this.configRepo.getGroup(botId, chatId)
+    const binding = overrides?.binding ?? this.collabTeamRepo.getBindingByChatId(chatId)
+    const team =
+      overrides?.team ?? (binding ? this.collabTeamRepo.getTeam(binding.teamId) : undefined)
+    const chatName = this.configRepo.resolveChatName(botId, chatId)
+    const bots = this.configRepo.listBots()
+    const teamBotsById = new Map(bots.map((b) => [b.id, b]))
+    const inChatBotIds = new Set<string>()
+    if (team) {
+      for (const m of team.members) {
+        if (this.isBotInChat(m.botId, chatId)) {
+          inChatBotIds.add(m.botId)
+        }
+      }
+    }
+    if (this.isBotInChat(botId, chatId)) {
+      inChatBotIds.add(botId)
+    }
+    const selfBotOpenId = this.botOpenIdProvider?.(botId)?.trim() || undefined
+    return resolveEffectiveGroupConfig({
+      bot,
+      ...(rawGroup ? { rawGroup } : {}),
+      chatId,
+      ...(chatName ? { chatName } : {}),
+      ...(team ? { team } : {}),
+      ...(binding ? { binding } : {}),
+      teamBotsById,
+      inChatBotIds,
+      ...(selfBotOpenId ? { selfBotOpenId } : {}),
+    })
+  }
+
+  getEffectiveGroup(botId: string, chatId: string): LarkGroupConfig | undefined {
+    const resolved = this.resolveEffectiveGroupWithInspection(botId, chatId)
+    return resolved ? resolved.group : this.configRepo.getGroup(botId, chatId)
+  }
+
+  inspectEffectiveGroup(botId: string, chatId: string): EffectiveGroupInspection | undefined {
+    return this.resolveEffectiveGroupWithInspection(botId, chatId)?.inspection
+  }
+
+  listCollabTeams(): CollabTeamConfig[] {
+    return this.collabTeamRepo.listTeams()
+  }
+
+  getCollabTeam(teamId: string): CollabTeamConfig | undefined {
+    return this.collabTeamRepo.getTeam(teamId)
+  }
+
+  listCollabTeamsForBot(botId: string): CollabTeamConfig[] {
+    return this.collabTeamRepo.listTeamsForBot(botId)
+  }
+
+  upsertCollabTeam(raw: unknown): CollabTeamConfig {
+    return this.collabTeamRepo.upsertTeam(raw)
+  }
+
+  deleteCollabTeam(teamId: string): boolean {
+    return this.collabTeamRepo.deleteTeam(teamId)
+  }
+
+  listCollabTeamBindings(): CollabTeamGroupBinding[] {
+    return this.collabTeamRepo.listBindings()
+  }
+
+  getCollabTeamBinding(chatId: string): CollabTeamGroupBinding | undefined {
+    return this.collabTeamRepo.getBindingByChatId(chatId)
+  }
+
+  listCollabTeamBindingsByTeam(teamId: string): CollabTeamGroupBinding[] {
+    return this.collabTeamRepo.listBindingsByTeamId(teamId)
+  }
+
+  upsertCollabTeamBinding(raw: unknown): CollabTeamGroupBinding {
+    return this.collabTeamRepo.upsertBinding(raw)
+  }
+
+  deleteCollabTeamBinding(chatId: string): boolean {
+    return this.collabTeamRepo.deleteBinding(chatId)
   }
 
   upsertGroup(raw: unknown): LarkGroupConfig {
@@ -736,7 +868,7 @@ export class LarkBridgeStore {
       if ((!agentPreset || !model || !provider) && input.botId && input.botId !== 'system') {
         const bot = this.configRepo.getBot(input.botId)
         if (bot) {
-          const group = input.chatId ? this.configRepo.getGroup(input.botId, input.chatId) : undefined
+          const group = input.chatId ? this.getEffectiveGroup(input.botId, input.chatId) : undefined
           const eff = resolveEffectiveAgentRuntime(bot, group)
           if (!agentPreset && eff.agentPreset) agentPreset = eff.agentPreset
           if (!provider && eff.provider) provider = eff.provider
@@ -821,6 +953,16 @@ export class LarkBridgeStore {
       if (options.botId?.trim() && g.botId !== options.botId.trim()) continue
       if (options.chatId?.trim() && g.chatId !== options.chatId.trim()) continue
       enabledChatIds.add(g.chatId)
+    }
+    for (const binding of this.collabTeamRepo.listBindings()) {
+      if (!binding.enabled) continue
+      if (options.chatId?.trim() && binding.chatId !== options.chatId.trim()) continue
+      const team = this.collabTeamRepo.getTeam(binding.teamId)
+      if (!team || team.members.length < 2) continue
+      if (options.botId?.trim() && !team.members.some((m) => m.botId === options.botId!.trim())) {
+        continue
+      }
+      enabledChatIds.add(binding.chatId)
     }
     const enabledGroupCount = enabledChatIds.size
 

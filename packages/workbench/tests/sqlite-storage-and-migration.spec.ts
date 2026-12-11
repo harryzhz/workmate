@@ -730,7 +730,19 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(23)
+      expect(store.getStorageStats().schemaVersion).toBe(24)
+      const teamCols = (
+        store.db.prepare('PRAGMA table_info(collab_teams)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      expect(teamCols).toEqual(expect.arrayContaining(['id', 'name', 'config_json']))
+      const teamBindingCols = (
+        store.db
+          .prepare('PRAGMA table_info(collab_team_group_bindings)')
+          .all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      expect(teamBindingCols).toEqual(
+        expect.arrayContaining(['chat_id', 'team_id', 'enabled', 'config_json']),
+      )
       const hourlyRollupCols = (
         store.db.prepare('PRAGMA table_info(telemetry_hourly_rollups)').all() as Array<{ name: string }>
       ).map((c) => c.name)
@@ -902,7 +914,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(23)
+      expect(store.getStorageStats().schemaVersion).toBe(24)
       const afterUpgrade = store.listPendingTurns()
       expect(afterUpgrade).toHaveLength(1)
       expect(afterUpgrade[0]).toMatchObject({

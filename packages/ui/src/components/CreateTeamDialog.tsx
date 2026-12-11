@@ -44,6 +44,7 @@ export function CreateTeamDialog({
   onClose,
   onOpenAuth,
   onCreated,
+  onOpenTeam,
   onProfilesChanged,
 }: {
   open: boolean
@@ -57,6 +58,7 @@ export function CreateTeamDialog({
   onClose: () => void
   onOpenAuth: () => void
   onCreated: (message: string) => Promise<void>
+  onOpenTeam?: (teamId: string) => void
   onProfilesChanged?: () => Promise<void>
 }) {
   const [templateId, setTemplateId] = useState('')
@@ -295,7 +297,7 @@ export function CreateTeamDialog({
               <div className="fb-schedule-dialog-sub">
                 {job
                   ? '正在按模板自动创建并初始化小队成员，请勿关闭本窗口'
-                  : '选择预置分工模板，批量新建飞书数字伙伴或复用已有伙伴并写入角色设定'}
+                  : '选择预置分工模板，批量新建飞书数字伙伴或复用已有伙伴（不修改复用伙伴的全局基础人设），自动落盘为持久化协作小队'}
               </div>
             </div>
             <button
@@ -357,6 +359,20 @@ export function CreateTeamDialog({
                     返回修改
                   </Button>
                 )}
+                {(job.status === 'succeeded' || job.status === 'partial_failed') &&
+                  job.teamId &&
+                  onOpenTeam && (
+                    <Button
+                      variant="outline"
+                      onClick={() => {
+                        const createdTeamId = job.teamId!
+                        handleClose()
+                        onOpenTeam(createdTeamId)
+                      }}
+                    >
+                      配置协作小队
+                    </Button>
+                  )}
                 <Button variant="primary" disabled={job.status === 'running'} onClick={handleClose}>
                   {job.status === 'running' ? '正在创建…' : '完成'}
                 </Button>

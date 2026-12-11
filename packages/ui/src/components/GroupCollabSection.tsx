@@ -8,10 +8,15 @@ import {
 import type {
   BotRecord,
   CollabPeerEntry,
+  CollabTeamConfig,
+  CollabTeamGroupBinding,
+  CollabTeamMember,
   CollabTeamTemplate,
   GroupCollabCandidate,
   GroupCollabConfig,
+  GroupView,
 } from '../types.js'
+import { extractShortRoleName } from '../views/groups-grouping-model.js'
 import { applyCollabTeamTemplateToDraft } from './collab-team-model.js'
 import { Avatar, GroupTitle, NumberField, SelectMenu, SettingRow } from './fields.js'
 
@@ -166,6 +171,14 @@ export function GroupCollabSection({
   onSyncLocalPeersChange,
   onRefreshCandidates,
   onOpenCreateTeam,
+  managedTeam,
+  managedBinding,
+  managedMember,
+  bots = [],
+  chatGroups = [],
+  onOpenTeamGroup,
+  onAdoptGroupAsTeam,
+  adoptingTeam = false,
   onChange,
 }: {
   bot: BotRecord | undefined
@@ -177,11 +190,81 @@ export function GroupCollabSection({
   onSyncLocalPeersChange: (next: boolean) => void
   onRefreshCandidates: () => void
   onOpenCreateTeam?: () => void
+  managedTeam?: CollabTeamConfig
+  managedBinding?: CollabTeamGroupBinding
+  managedMember?: CollabTeamMember
+  bots?: readonly BotRecord[]
+  chatGroups?: readonly GroupView[]
+  onOpenTeamGroup?: () => void
+  onAdoptGroupAsTeam?: () => void
+  adoptingTeam?: boolean
   onChange: (next: GroupCollabConfig) => void
 }) {
   const collab = useMemo(() => normalizeGroupCollabConfig(value), [value])
   const [selectedTemplateId, setSelectedTemplateId] = useState('')
   const [templateNotice, setTemplateNotice] = useState('')
+
+  if (managedTeam && managedBinding && managedMember) {
+    const botsById = new Map(bots.map((b) => [b.id, b]))
+    const inChatBotIds = new Set(chatGroups.filter((g) => g.inChat).map((g) => g.botId))
+    const effectiveMaxHops = managedBinding.maxHops || managedTeam.maxHops
+    const otherMembers = managedTeam.members.filter((m) => m.botId !== managedMember.botId)
+    return (
+      <>
+        <GroupTitle>多智能体协作（小队统一托管）</GroupTitle>
+        <div className="fb-managed-notice">
+          <div className="fb-managed-notice-text">
+            本群多智能体协作已由 <strong>{managedTeam.name}</strong> 统一托管（上限{' '}
+            <strong>{effectiveMaxHops} 轮</strong>，自动互信本群已入群的同队伙伴）。为避免单人修改导致白名单漂移，请统一在小队群设定中维护。
+          </div>
+          {onOpenTeamGroup && (
+            <Button size="sm" variant="primary" onClick={onOpenTeamGroup}>
+              前往小队群设定
+            </Button>
+          )}
+        </div>
+        <div className="fb-team-sublist">
+          {otherMembers.map((m) => {
+            const peerBot = botsById.get(m.botId)
+            const inChat = inChatBotIds.has(m.botId)
+            const enabledInGroup = managedBinding.memberOverrides[m.memberId]?.enabled !== false
+            const shortRole = extractShortRoleName(
+              managedBinding.memberOverrides[m.memberId]?.roleName || m.roleName,
+            )
+            return (
+              <div
+                key={m.memberId}
+                className={`fb-team-subitem${enabledInGroup && inChat ? '' : ' fb-team-subitem-inactive'}`}
+              >
+                <Avatar
+                  src={peerBot?.avatarUrl || peerBot?.status?.avatarUrl}
+                  name={peerBot?.name || m.botId}
+                  kind="bot"
+                  size="sm"
+                />
+                <div className="fb-item-main">
+                  <div className="fb-grp-bot-title">
+                    <span>{peerBot?.name || m.botId}</span>
+                    {shortRole && <Tag tone="neutral">{shortRole}</Tag>}
+                    {!enabledInGroup ? (
+                      <Tag tone="neutral">本群已停用</Tag>
+                    ) : !inChat ? (
+                      <Tag tone="warning">未入群</Tag>
+                    ) : (
+                      <Tag tone="success">同机直通</Tag>
+                    )}
+                  </div>
+                  <div className="fb-grp-bot-meta">
+                    {m.roleSummary || '沿用小队默认分工'}
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </>
+    )
+  }
 
   const patchCollab = (p: Partial<GroupCollabConfig>) =>
     onChange({ ...collab, ...p })
@@ -309,6 +392,21 @@ export function GroupCollabSection({
   return (
     <>
       <GroupTitle>多智能体协作</GroupTitle>
+      {collab.enabled && onAdoptGroupAsTeam && (
+        <div className="fb-managed-notice">
+          <div className="fb-managed-notice-text">
+            当前为<strong>手动协作</strong>模式（向下兼容）。如需将这套分工复用到更多群聊并避免单人配置漂移，可一键转存为正式协作小队（不修改各伙伴全局基础人设）。
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={adoptingTeam}
+            onClick={onAdoptGroupAsTeam}
+          >
+            {adoptingTeam ? '转存中…' : '转存为协作小队'}
+          </Button>
+        </div>
+      )}
       <div className="fb-banner" style={{ margin: '6px 0 2px' }}>
         <div className="fb-row-desc" style={{ minWidth: 0, flex: 1 }}>
           允许本群已选白名单数字伙伴之间接力交棒与互相 @；未入选的机器人触发会被默认拦截。同一话题触达连续协作上限时自动汇总并请人类拍板，发送裸 /cancel 可立即停止本话题内所有运行中的伙伴。

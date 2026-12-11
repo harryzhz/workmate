@@ -1,22 +1,48 @@
 import { useMemo, useState } from 'react'
-import { Button, Switch, Tag, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  Button,
+  IconChevronRightOutlineRegular,
+  IconUsersOutlineRegular,
+  Menu,
+  Switch,
+  Tag,
+  type MenuEntry,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   Avatar,
+  FilterTabs,
   ListFilterBar,
   OverflowMenu,
   resolveEffectiveBotId,
-  SelectMenu,
   type SelectOption,
 } from '../components/fields.js'
 import { resolveModelDisplayName, resolveRuntimeDisplayName } from '../components/options.js'
 import { choiceLabel, REPLY_MODES, TRIGGER_MODES } from '../presets.js'
-import type { BotRecord, GroupView, ModelGroup, RuntimeOption } from '../types.js'
+import type {
+  BotRecord,
+  CollabTeamConfig,
+  CollabTeamGroupBinding,
+  GroupView,
+  ModelGroup,
+  RuntimeOption,
+} from '../types.js'
+import {
+  buildGroupedChats,
+  countGroupedChatsByTab,
+  filterGroupedChats,
+  type GroupedChatItem,
+  type GroupFilterTab,
+} from './groups-grouping-model.js'
 
 export interface GroupActions {
   edit: (group: GroupView) => void
   setEnabled: (group: GroupView, enabled: boolean) => void
   reset: (group: GroupView) => void
   remove: (group: GroupView) => void
+  openTeamGroup?: (teamId: string, chatId: string) => void
+  bindTeamToChat?: (teamId: string, chatId: string, forceReplace?: boolean) => void
+  unbindTeamFromChat?: (teamId: string, chatId: string) => void
+  batchSetChatEnabled?: (groups: readonly GroupView[], enabled: boolean) => void
 }
 
 /**
@@ -51,8 +77,6 @@ export interface GroupChatFilterOption {
   readonly chatName: string
   readonly configured: boolean
 }
-
-const GROUP_CHAT_MENU_SEARCH_THRESHOLD = 8
 
 /**
  * Deduplicate groups by `chatId` into sorted filter options matching the list order
@@ -155,153 +179,476 @@ export function filterGroups(
   })
 }
 
+function QuickBindTeamTrigger({
+  teams,
+  onSelectTeam,
+}: {
+  teams: readonly CollabTeamConfig[]
+  onSelectTeam: (teamId: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  if (teams.length === 0) return null
+  if (teams.length === 1) {
+    const only = teams[0]!
+    return (
+      <Button size="sm" variant="ghost" onClick={() => onSelectTeam(only.id)}>
+        绑定小队
+      </Button>
+    )
+  }
+  const items: MenuEntry[] = teams.map((t) => ({
+    id: t.id,
+    label: `${t.name}（${t.members.length} 人）`,
+  }))
+  return (
+    <Menu
+      open={open}
+      onClose={() => setOpen(false)}
+      items={items}
+      onSelect={(id) => {
+        setOpen(false)
+        onSelectTeam(id)
+      }}
+      align="end"
+      portal
+      anchor={
+        <Button size="sm" variant="ghost" onClick={() => setOpen((v) => !v)}>
+          绑定小队
+        </Button>
+      }
+    />
+  )
+}
+
+function buildChatHeaderMenuItems(
+  chat: GroupedChatItem,
+  teams: readonly CollabTeamConfig[],
+  actions: GroupActions,
+): (MenuEntry & { onSelect?: () => void })[] {
+  const items: (MenuEntry & { onSelect?: () => void })[] = [
+    {
+      id: 'copy-chat-id',
+      label: '复制 Chat ID',
+      onSelect: () => void navigator.clipboard?.writeText(chat.chatId),
+    },
+  ]
+
+  const inChatGroups = chat.rows
+    .filter((r) => r.kind === 'present' && r.group.inChat)
+    .map((r) => (r.kind === 'present' ? r.group : null))
+    .filter((g): g is GroupView => Boolean(g))
+
+  if (actions.batchSetChatEnabled && inChatGroups.length > 0) {
+    const hasDisabled = inChatGroups.some((g) => !g.config.enabled)
+    const hasEnabled = inChatGroups.some((g) => g.config.enabled)
+    if (hasDisabled || hasEnabled) {
+      items.push({ type: 'separator', id: 'sep-batch' })
+      if (hasDisabled) {
+        items.push({
+          id: 'enable-all',
+          label: '全部启用本群响应',
+          onSelect: () => actions.batchSetChatEnabled?.(inChatGroups, true),
+        })
+      }
+      if (hasEnabled) {
+        items.push({
+          id: 'disable-all',
+          label: '全部停用本群响应',
+          onSelect: () => actions.batchSetChatEnabled?.(inChatGroups, false),
+        })
+      }
+    }
+  }
+
+  if (actions.bindTeamToChat && teams.length > 0) {
+    const eligibleTeams = teams.filter((t) => t.members.length >= 2 && t.id !== chat.team?.id)
+    if (eligibleTeams.length > 0 || (chat.team && actions.unbindTeamFromChat)) {
+      items.push({ type: 'separator', id: 'sep-team' })
+    }
+    for (const t of eligibleTeams) {
+      items.push({
+        id: `bind-${t.id}`,
+        label: chat.team ? `切换小队为「${t.name}」` : `绑定到「${t.name}」`,
+        onSelect: () => actions.bindTeamToChat?.(t.id, chat.chatId, Boolean(chat.team)),
+      })
+    }
+    if (chat.team && actions.unbindTeamFromChat) {
+      const boundTeamId = chat.team.id
+      items.push({
+        id: 'unbind-team',
+        label: `解绑「${chat.team.name}」`,
+        danger: true,
+        onSelect: () => actions.unbindTeamFromChat?.(boundTeamId, chat.chatId),
+      })
+    }
+  }
+
+  return items
+}
+
 export function GroupsView({
   groups,
   bots,
+  collabTeams = [],
+  collabTeamBindings = [],
   runtimes,
   models,
   actions,
 }: {
   groups: readonly GroupView[]
   bots: readonly BotRecord[]
+  collabTeams?: readonly CollabTeamConfig[]
+  collabTeamBindings?: readonly CollabTeamGroupBinding[]
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
   actions: GroupActions
 }) {
+  const [filterTab, setFilterTab] = useState<GroupFilterTab>('all')
   const [query, setQuery] = useState('')
   const [botId, setBotId] = useState('')
-  const [chatId, setChatId] = useState('')
+  const [expandedChats, setExpandedChats] = useState<ReadonlySet<string>>(() => new Set())
   const effectiveBotId = resolveEffectiveBotId(botId, bots)
 
-  const allChats = useMemo(() => collectGroupChatOptions(groups), [groups])
-  const showChatFilter = allChats.length > 1
-  const scopedChats = useMemo(
-    () => (effectiveBotId ? collectGroupChatOptions(groups, effectiveBotId) : allChats),
-    [groups, effectiveBotId, allChats],
+  const groupedChats = useMemo(
+    () =>
+      buildGroupedChats({
+        groups,
+        bots,
+        collabTeams,
+        collabTeamBindings,
+      }),
+    [groups, bots, collabTeams, collabTeamBindings],
   )
-  const effectiveChatId = showChatFilter ? resolveEffectiveChatId(chatId, scopedChats) : ''
-  const chatOptions = useMemo(() => buildGroupChatSelectOptions(scopedChats), [scopedChats])
+  const counts = useMemo(() => countGroupedChatsByTab(groupedChats), [groupedChats])
+  const visibleChats = useMemo(
+    () => filterGroupedChats(groupedChats, { filterTab, botId: effectiveBotId, query }),
+    [groupedChats, filterTab, effectiveBotId, query],
+  )
 
-  const handleBotIdChange = (nextBotId: string) => {
-    setBotId(nextBotId)
-    if (chatId && nextBotId && !groups.some((g) => g.botId === nextBotId && g.chatId === chatId)) {
-      setChatId('')
-    }
+  const eligibleTeams = useMemo(
+    () => collabTeams.filter((t) => t.members.length >= 2),
+    [collabTeams],
+  )
+
+  const autoExpand = Boolean(query.trim() || effectiveBotId)
+  const allExpanded =
+    visibleChats.length > 0 &&
+    visibleChats.every((c) => autoExpand || expandedChats.has(c.chatId))
+
+  const toggleChat = (chatId: string) => {
+    setExpandedChats((prev) => {
+      const next = new Set(prev)
+      if (next.has(chatId)) next.delete(chatId)
+      else next.add(chatId)
+      return next
+    })
   }
 
-  const visible = useMemo(
-    () => filterGroups(groups, effectiveBotId, effectiveChatId, query),
-    [groups, effectiveBotId, effectiveChatId, query],
-  )
+  const toggleExpandAll = () => {
+    if (allExpanded) {
+      setExpandedChats(new Set())
+      return
+    }
+    setExpandedChats(new Set(visibleChats.map((c) => c.chatId)))
+  }
 
   return (
     <>
+      <div className="fb-view-bar">
+        <FilterTabs<GroupFilterTab>
+          label="协作空间筛选"
+          value={filterTab}
+          options={[
+            { value: 'all', label: '全部', count: counts.all },
+            { value: 'team', label: '已绑小队', count: counts.team },
+            { value: 'enabled', label: '响应中', count: counts.enabled },
+          ]}
+          onChange={setFilterTab}
+        />
+        {visibleChats.length > 0 && !autoExpand && (
+          <div className="fb-view-bar-right">
+            <Button size="sm" variant="ghost" onClick={toggleExpandAll}>
+              {allExpanded ? '全部折叠' : '全部展开'}
+            </Button>
+          </div>
+        )}
+      </div>
+
       <ListFilterBar
         query={query}
         onQueryChange={setQuery}
-        searchPlaceholder={bots.length > 1 ? '搜索群名称、Chat ID 或数字伙伴' : '搜索群名称或 Chat ID'}
+        searchPlaceholder={
+          bots.length > 1
+            ? '搜索群名称、协作小队、数字伙伴、角色或 Chat ID'
+            : '搜索群名称、协作小队或 Chat ID'
+        }
         bots={bots}
         botId={effectiveBotId}
-        onBotIdChange={handleBotIdChange}
-        extra={
-          showChatFilter ? (
-            <SelectMenu
-              value={effectiveChatId}
-              options={chatOptions}
-              onChange={setChatId}
-              disabled={scopedChats.length === 0}
-              maxVisibleRows={10}
-              searchPlaceholder={
-                scopedChats.length > GROUP_CHAT_MENU_SEARCH_THRESHOLD ? '搜索群聊' : undefined
-              }
-              searchEmptyMessage="没有匹配的群聊"
-            />
-          ) : undefined
-        }
+        onBotIdChange={setBotId}
       />
 
       <div className="fb-card fb-list">
-        {visible.length === 0 && (
-          <div className="fb-empty">{groups.length === 0 ? '把数字伙伴拉进飞书群后，点击「同步群聊」即可在这里配置' : '没有匹配的群聊'}</div>
+        {visibleChats.length === 0 && (
+          <div className="fb-empty">
+            {groups.length === 0
+              ? '把数字伙伴拉进飞书群后，点击「同步协作群」即可在这里配置'
+              : '没有匹配的协作群'}
+          </div>
         )}
-        {visible.map((g) => {
-          const cfg = g.config
-          const bot = bots.find((b) => b.id === g.botId)
-          const effectivePreset = g.effectiveAgentPreset || cfg.agentPreset || bot?.agentPreset || ''
-          const effectiveProfileId =
-            g.effectiveRuntimeProfileId ??
-            (g.runtimeSource === 'group' ? cfg.runtimeProfileId || undefined : bot?.runtimeProfileId)
-          const effectiveModel =
-            g.effectiveModel ?? (g.runtimeSource === 'group' ? cfg.model || undefined : bot?.model)
-          const runtimeLabel = effectivePreset
-            ? resolveRuntimeDisplayName(effectivePreset, runtimes, effectiveProfileId)
-            : ''
-          const modelLabel = effectivePreset
-            ? resolveModelDisplayName(
-                effectivePreset,
-                effectiveModel,
-                runtimes,
-                models,
-                effectiveProfileId,
-              )
-            : ''
-          const reply =
-            !g.configured || cfg.replyMode === 'inherit' ? null : choiceLabel(REPLY_MODES, cfg.replyMode)
-          const trigger =
-            !g.configured || !cfg.mentionTriggerMode || cfg.mentionTriggerMode === 'inherit'
-              ? null
-              : choiceLabel(TRIGGER_MODES, cfg.mentionTriggerMode)
-          const cardOverride =
-            !g.configured || !cfg.replyFormat || cfg.replyFormat === 'inherit'
-              ? null
-              : cfg.replyFormat === 'card'
-                ? '消息卡片'
-                : '纯文本'
+        {visibleChats.map((chat) => {
+          const isOpen = autoExpand || expandedChats.has(chat.chatId)
+          const metaParts = [
+            `${chat.enabledCount}/${chat.totalPresentCount} 响应中`,
+            chat.effectiveWorkspaceSummary ? `工作区 ${chat.effectiveWorkspaceSummary}` : null,
+            chat.maxHops ? `上限 ${chat.maxHops} 轮` : null,
+            chat.activeSessionCount > 0 ? `${chat.activeSessionCount} 个活跃会话` : null,
+          ].filter(Boolean)
+
           return (
-            <div key={g.key} className="fb-item">
-              <Avatar src={g.avatar} name={g.chatName} kind="group" />
-              <div className="fb-item-main">
-                <div className="fb-item-title">
-                  <span title={g.chatName}>{g.chatName}</span>
-                  {g.runtimeSource === 'group' && <Tag tone="neutral">独立运行时</Tag>}
-                  {cfg.router?.mode === 'override' && <Tag tone="neutral">独立分流</Tag>}
-                  {cfg.router?.mode === 'off' && bot?.router?.enabled && (
-                    <Tag tone="neutral">已关分流</Tag>
+            <div key={chat.chatId} className="fb-grp-block">
+              <div
+                className="fb-grp-header"
+                onClick={() => toggleChat(chat.chatId)}
+              >
+                <button
+                  type="button"
+                  className="fb-grp-chevron"
+                  data-open={isOpen ? 'true' : 'false'}
+                  aria-label={isOpen ? `折叠 ${chat.chatName}` : `展开 ${chat.chatName}`}
+                  aria-expanded={isOpen}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    toggleChat(chat.chatId)
+                  }}
+                >
+                  <IconChevronRightOutlineRegular size={14} />
+                </button>
+                <Avatar src={chat.avatar} name={chat.chatName} kind="group" />
+                <div className="fb-item-main">
+                  <div className="fb-item-title">
+                    <span title={chat.chatName}>{chat.chatName}</span>
+                    {chat.team && chat.binding ? (
+                      <button
+                        type="button"
+                        className="fb-tag-btn"
+                        title="点击查看或调整小队在本群的设定"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          actions.openTeamGroup?.(chat.team!.id, chat.chatId)
+                        }}
+                      >
+                        <IconUsersOutlineRegular size={12} />
+                        <span>{chat.team.name}</span>
+                      </button>
+                    ) : chat.manualCollab ? (
+                      <Tag tone="neutral">手动协作</Tag>
+                    ) : null}
+                    {chat.team && chat.binding && !chat.binding.enabled && (
+                      <Tag tone="neutral">小队已暂停</Tag>
+                    )}
+                    {chat.missingMemberCount > 0 && (
+                      <Tag tone="warning">{chat.missingMemberCount} 位成员未入群</Tag>
+                    )}
+                  </div>
+                  <div className="fb-item-meta">{metaParts.join(' · ')}</div>
+                </div>
+                <div className="fb-item-side" onClick={(e) => e.stopPropagation()}>
+                  {!isOpen && chat.stackBots.length > 0 && (
+                    <div
+                      className="fb-avatar-stack"
+                      title={chat.stackBots.map((b) => b.name).join('、')}
+                    >
+                      {chat.stackBots.map((b) => (
+                        <Avatar
+                          key={b.id}
+                          src={b.avatarUrl}
+                          name={b.name}
+                          kind="bot"
+                          size="chip"
+                        />
+                      ))}
+                      {chat.totalPresentCount > 4 && (
+                        <span className="fb-avatar-stack-more">
+                          +{chat.totalPresentCount - 4}
+                        </span>
+                      )}
+                    </div>
                   )}
-                  {cfg.listener.enabled && <Tag tone="info">监听中</Tag>}
-                  {cfg.collab?.enabled && <Tag tone="neutral">多体协作</Tag>}
-                  {!g.inChat && <Tag tone="warning">数字伙伴不在群内</Tag>}
-                </div>
-                <div className="fb-item-meta">
-                  {[
-                    bots.length > 1 ? g.botName : null,
-                    runtimeLabel ? `${runtimeLabel}${modelLabel ? ` · ${modelLabel}` : ''}` : null,
-                    `工作区 ${g.effectiveWorkspaceName}`,
-                    reply,
-                    trigger,
-                    cardOverride,
-                    g.activeSessionCount > 0 ? `${g.activeSessionCount} 个活跃会话` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
+                  {chat.team && chat.binding ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => actions.openTeamGroup?.(chat.team!.id, chat.chatId)}
+                    >
+                      小队群设定
+                    </Button>
+                  ) : (
+                    chat.totalPresentCount >= 2 &&
+                    eligibleTeams.length > 0 &&
+                    actions.bindTeamToChat && (
+                      <QuickBindTeamTrigger
+                        teams={eligibleTeams}
+                        onSelectTeam={(teamId) => {
+                          setExpandedChats((prev) => new Set([...prev, chat.chatId]))
+                          actions.bindTeamToChat?.(teamId, chat.chatId, false)
+                        }}
+                      />
+                    )
+                  )}
+                  <OverflowMenu
+                    label={`${chat.chatName} 群级操作`}
+                    items={buildChatHeaderMenuItems(chat, collabTeams, actions)}
+                  />
                 </div>
               </div>
-              <div className="fb-item-side">
-                {g.inChat && (
-                  <Switch label={`在 ${g.chatName} 响应`} checked={cfg.enabled} onChange={(on) => actions.setEnabled(g, on)} />
-                )}
-                <Button size="sm" variant="outline" onClick={() => actions.edit(g)}>
-                  配置
-                </Button>
-                <OverflowMenu
-                  label={`${g.chatName} 更多操作`}
-                  items={buildGroupMenuItems(g, {
-                    copyChatId: () => void navigator.clipboard?.writeText(g.chatId),
-                    reset: () => actions.reset(g),
-                    remove: () => actions.remove(g),
+
+              {isOpen && (
+                <div className="fb-grp-children">
+                  {chat.rows.map((row) => {
+                    if (row.kind === 'missing') {
+                      return (
+                        <div
+                          key={`missing:${chat.chatId}:${row.botId}`}
+                          className="fb-grp-bot-row"
+                          data-missing="true"
+                        >
+                          <Avatar src={row.avatarUrl} name={row.botName} kind="bot" size="sm" />
+                          <div className="fb-item-main">
+                            <div className="fb-grp-bot-title">
+                              <span>{row.botName}</span>
+                              {row.shortRoleName && <Tag tone="neutral">{row.shortRoleName}</Tag>}
+                              <Tag tone="warning">尚未拉入本群</Tag>
+                            </div>
+                            <div className="fb-grp-bot-meta">
+                              {`已编入「${chat.team?.name ?? '协作小队'}」本群名单；拉入飞书群并同步后自动加入协作`}
+                            </div>
+                          </div>
+                          {chat.team && actions.openTeamGroup && (
+                            <div className="fb-item-side">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => actions.openTeamGroup?.(chat.team!.id, chat.chatId)}
+                              >
+                                在群设定中调整
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    }
+
+                    const g = row.group
+                    const cfg = g.config
+                    const bot = row.bot
+                    const effectivePreset = g.effectiveAgentPreset || cfg.agentPreset || bot?.agentPreset || ''
+                    const effectiveProfileId =
+                      g.effectiveRuntimeProfileId ??
+                      (g.runtimeSource === 'group' ? cfg.runtimeProfileId || undefined : bot?.runtimeProfileId)
+                    const effectiveModel =
+                      g.effectiveModel ?? (g.runtimeSource === 'group' ? cfg.model || undefined : bot?.model)
+                    const runtimeLabel = effectivePreset
+                      ? resolveRuntimeDisplayName(effectivePreset, runtimes, effectiveProfileId)
+                      : ''
+                    const modelLabel = effectivePreset
+                      ? resolveModelDisplayName(
+                          effectivePreset,
+                          effectiveModel,
+                          runtimes,
+                          models,
+                          effectiveProfileId,
+                        )
+                      : ''
+                    const reply =
+                      !g.configured || cfg.replyMode === 'inherit' ? null : choiceLabel(REPLY_MODES, cfg.replyMode)
+                    const trigger =
+                      !g.configured || !cfg.mentionTriggerMode || cfg.mentionTriggerMode === 'inherit'
+                        ? null
+                        : choiceLabel(TRIGGER_MODES, cfg.mentionTriggerMode)
+                    const cardOverride =
+                      !g.configured || !cfg.replyFormat || cfg.replyFormat === 'inherit'
+                        ? null
+                        : cfg.replyFormat === 'card'
+                          ? '消息卡片'
+                          : '纯文本'
+                    const hasIndependentBotGroupRuntime = cfg.runtimeMode === 'override'
+                    const hasTeamRoleRuntime =
+                      !hasIndependentBotGroupRuntime &&
+                      (g.teamMeta?.runtimeSource === 'team' ||
+                        g.teamMeta?.runtimeSource === 'team_group')
+                    const hasRoleOverrideEscapeHatch = Boolean(
+                      row.memberActiveInTeam && g.teamMeta?.roleOverriddenByBotGroup,
+                    )
+
+                    return (
+                      <div key={g.key} className="fb-grp-bot-row">
+                        <Avatar src={row.avatarUrl} name={row.botName} kind="bot" size="sm" />
+                        <div className="fb-item-main">
+                          <div className="fb-grp-bot-title">
+                            <span>{row.botName}</span>
+                            {row.isCoordinator && (
+                              <Tag tone="info">
+                                {row.shortRoleName ? `主控 · ${row.shortRoleName}` : '本群主控'}
+                              </Tag>
+                            )}
+                            {!row.isCoordinator && row.memberActiveInTeam && row.shortRoleName && (
+                              <Tag tone="neutral">{row.shortRoleName}</Tag>
+                            )}
+                            {row.memberDisabledByGroup && (
+                              <Tag tone="neutral">本群未启用小队角色</Tag>
+                            )}
+                            {chat.team && chat.binding?.enabled && !row.teamMember && (
+                              <Tag tone="neutral">非小队成员</Tag>
+                            )}
+                            {cfg.listener.enabled && <Tag tone="info">监听中</Tag>}
+                            {hasIndependentBotGroupRuntime && <Tag tone="neutral">独立运行时</Tag>}
+                            {hasTeamRoleRuntime && <Tag tone="neutral">角色运行时</Tag>}
+                            {cfg.router?.mode === 'override' && <Tag tone="neutral">独立分流</Tag>}
+                            {cfg.router?.mode === 'off' && bot?.router?.enabled && (
+                              <Tag tone="neutral">已关分流</Tag>
+                            )}
+                            {!chat.team && cfg.collab?.enabled && <Tag tone="neutral">多体协作</Tag>}
+                            {hasRoleOverrideEscapeHatch && <Tag tone="warning">独立角色覆盖</Tag>}
+                            {!g.inChat && <Tag tone="warning">数字伙伴不在群内</Tag>}
+                          </div>
+                          <div className="fb-grp-bot-meta">
+                            {[
+                              runtimeLabel ? `${runtimeLabel}${modelLabel ? ` · ${modelLabel}` : ''}` : null,
+                              `工作区 ${g.effectiveWorkspaceName}`,
+                              reply,
+                              trigger,
+                              cardOverride,
+                              g.activeSessionCount > 0 ? `${g.activeSessionCount} 个活跃会话` : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        </div>
+                        <div className="fb-item-side">
+                          {g.inChat && (
+                            <Switch
+                              label={`在 ${chat.chatName} 响应`}
+                              checked={cfg.enabled}
+                              onChange={(on) => actions.setEnabled(g, on)}
+                            />
+                          )}
+                          <Button size="sm" variant="outline" onClick={() => actions.edit(g)}>
+                            配置
+                          </Button>
+                          <OverflowMenu
+                            label={`${row.botName} 在 ${chat.chatName} 更多操作`}
+                            items={buildGroupMenuItems(g, {
+                              copyChatId: () => void navigator.clipboard?.writeText(g.chatId),
+                              reset: () => actions.reset(g),
+                              remove: () => actions.remove(g),
+                            })}
+                          />
+                        </div>
+                      </div>
+                    )
                   })}
-                />
-              </div>
+                </div>
+              )}
             </div>
           )
         })}

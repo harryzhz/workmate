@@ -277,7 +277,7 @@ async function readSessionEvents(
 
 export async function prepareDreamTranscriptBatch(input: {
   readonly ctx: Context
-  readonly store: Pick<LarkBridgeStore, 'getGroup'>
+  readonly store: Pick<LarkBridgeStore, 'getGroup'> & Partial<Pick<LarkBridgeStore, 'getEffectiveGroup'>>
   readonly bot: LarkBotConfig
   readonly candidates: readonly LarkManagedSession[]
   readonly maxSessionsPerRun: number
@@ -311,7 +311,11 @@ export async function prepareDreamTranscriptBatch(input: {
       continue
     }
 
-    const group = ms.chatId ? store.getGroup(bot.id, ms.chatId) : undefined
+    const group = ms.chatId
+      ? (typeof store.getEffectiveGroup === 'function'
+          ? store.getEffectiveGroup(bot.id, ms.chatId)
+          : store.getGroup(bot.id, ms.chatId))
+      : undefined
     const effectiveDir =
       (cwd ? expandWorkingDir(cwd) || cwd : '') || resolveEffectiveWorkingDir(bot, group)
     if (effectiveDir) activeWorkingDirSet.add(effectiveDir)

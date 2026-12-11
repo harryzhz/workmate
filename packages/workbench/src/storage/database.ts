@@ -572,8 +572,21 @@ export class BridgeDatabase {
   }
 
   getStats(): StorageStats {
+    const existingTables = new Set(
+      (
+        this.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+          name?: string
+        }>
+      )
+        .map((r) => r.name)
+        .filter((n): n is string => typeof n === 'string'),
+    )
     const tableCounts = {} as Record<EntityTableName, number>
     for (const table of ENTITY_TABLE_NAMES) {
+      if (!existingTables.has(table)) {
+        tableCounts[table] = 0
+        continue
+      }
       const row = this.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt?: number }
       tableCounts[table] = Number(row?.cnt ?? 0)
     }

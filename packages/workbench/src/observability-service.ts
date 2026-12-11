@@ -1231,7 +1231,9 @@ export class ObservabilityService {
         const bot = this.host.store.getBot(ms.botId)
         const group =
           bot && ms.chatId && ms.trigger !== 'p2p' && !ms.chatId.startsWith('dream:')
-            ? this.host.store.getGroup(bot.id, ms.chatId)
+            ? (typeof this.host.store.getEffectiveGroup === 'function'
+                ? this.host.store.getEffectiveGroup(bot.id, ms.chatId)
+                : this.host.store.getGroup(bot.id, ms.chatId))
             : undefined
         const effective = bot ? resolveEffectiveAgentRuntime(bot, group) : undefined
         found = {
@@ -1264,7 +1266,9 @@ export class ObservabilityService {
         const bot = this.host.store.getBot(origin.botId)
         const group =
           bot && origin.chatId && origin.chatType !== 'p2p' && !origin.chatId.startsWith('dream:')
-            ? this.host.store.getGroup(bot.id, origin.chatId)
+            ? (typeof this.host.store.getEffectiveGroup === 'function'
+                ? this.host.store.getEffectiveGroup(bot.id, origin.chatId)
+                : this.host.store.getGroup(bot.id, origin.chatId))
             : undefined
         const effective = bot ? resolveEffectiveAgentRuntime(bot, group) : undefined
         found = {

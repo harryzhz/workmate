@@ -138,7 +138,11 @@ export class PromptGeneratorService {
     const startedAtMs = Date.now()
     const bot = input.botId?.trim() ? this.host.store.getBot(input.botId.trim()) : undefined
     const group =
-      bot && input.chatId?.trim() ? this.host.store.getGroup(bot.id, input.chatId.trim()) : undefined
+      bot && input.chatId?.trim()
+        ? (typeof this.host.store.getEffectiveGroup === 'function'
+            ? this.host.store.getEffectiveGroup(bot.id, input.chatId.trim())
+            : this.host.store.getGroup(bot.id, input.chatId.trim()))
+        : undefined
 
     const mergedContext: PromptGenerationContext = {
       ...(bot?.name ? { botName: bot.name } : {}),
