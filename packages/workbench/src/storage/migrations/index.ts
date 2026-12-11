@@ -25,6 +25,7 @@ import { SCHEDULE_IDENTITY_MIGRATION } from './020-schedule-identity.js'
 import { TELEMETRY_HOURLY_ROLLUPS_MIGRATION } from './021-telemetry-hourly-rollups.js'
 import { PENDING_TURN_ORIGIN_HUMAN_MIGRATION } from './022-pending-turn-origin-human.js'
 import { PENDING_TURN_COLLAB_STATE_MIGRATION } from './023-pending-turn-collab-state.js'
+import { DREAM_SESSION_WATERMARKS_MIGRATION } from './024-dream-session-watermarks.js'
 import { COLLAB_TEAMS_MIGRATION } from './026-collab-teams.js'
 
 export type { SqlMigration }
@@ -52,6 +53,7 @@ export {
   TELEMETRY_HOURLY_ROLLUPS_MIGRATION,
   PENDING_TURN_ORIGIN_HUMAN_MIGRATION,
   PENDING_TURN_COLLAB_STATE_MIGRATION,
+  DREAM_SESSION_WATERMARKS_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
 }
 
@@ -79,6 +81,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   TELEMETRY_HOURLY_ROLLUPS_MIGRATION,
   PENDING_TURN_ORIGIN_HUMAN_MIGRATION,
   PENDING_TURN_COLLAB_STATE_MIGRATION,
+  DREAM_SESSION_WATERMARKS_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
 ]
 
@@ -97,6 +100,7 @@ export const ENTITY_TABLE_NAMES = [
   'member_identities',
   'member_tool_grants',
   'identity_audit_events',
+  'dream_session_watermarks',
   'collab_teams',
   'collab_team_group_bindings',
 ] as const

@@ -731,6 +731,20 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const store = new LarkBridgeStore(dir)
     try {
       expect(store.getStorageStats().schemaVersion).toBe(26)
+      const dreamWatermarkCols = (
+        store.db
+          .prepare('PRAGMA table_info(dream_session_watermarks)')
+          .all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      expect(dreamWatermarkCols).toEqual(
+        expect.arrayContaining([
+          'bot_id',
+          'session_id',
+          'last_activity_ms',
+          'last_event_seq',
+          'updated_at_ms',
+        ]),
+      )
       const teamCols = (
         store.db.prepare('PRAGMA table_info(collab_teams)').all() as Array<{ name: string }>
       ).map((c) => c.name)
@@ -1042,11 +1056,12 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       () => new BridgeDatabase(dbPath, { migrations: [...baseMigrations, collidingV24] }),
     ).toThrow(/migration version conflict at v24.*024_dream_session_watermarks.*024_wrong_duplicate_name/)
 
-    // 3. Skipping unmerged 024/025 and applying 026 on a fresh v23 DB, then later adding 024/025, works cleanly.
+    // 3. A DB that already applied 026 (without 024/025) cleanly backfills real 024 + future 025 with zero conflict.
     const gapDir = makeTempDir('workmate-mig-gap-')
     const gapDbPath = join(gapDir, DB_FILENAME)
+    const migrationsWithout024 = ALL_MIGRATIONS.filter((m) => m.version !== 24)
     const with026Only = new BridgeDatabase(gapDbPath, {
-      migrations: ALL_MIGRATIONS,
+      migrations: migrationsWithout024,
     })
     try {
       expect(with026Only.getStats().schemaVersion).toBe(26)
@@ -1057,34 +1072,57 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       ).map((r) => r.name)
       expect(tables).toContain('collab_teams')
       expect(tables).toContain('collab_team_group_bindings')
+      expect(tables).not.toContain('dream_session_watermarks')
     } finally {
       with026Only.close({ checkpoint: true })
     }
 
-    const backfilled024 = {
-      version: 24,
-      name: '024_dream_session_watermarks',
-      sql: 'CREATE TABLE IF NOT EXISTS test_backfill_024 (id TEXT PRIMARY KEY);',
+    // Re-open the 026-applied DB with full ALL_MIGRATIONS (includes real 024_dream_session_watermarks)
+    const withReal024Backfill = new BridgeDatabase(gapDbPath, {
+      migrations: ALL_MIGRATIONS,
+    })
+    try {
+      expect(withReal024Backfill.getStats().schemaVersion).toBe(26)
+      const applied = withReal024Backfill.listAppliedMigrations()
+      expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
+        true,
+      )
+      expect(applied.some((m) => m.version === 26 && m.name === '026_collab_teams')).toBe(true)
+      const tables = (
+        withReal024Backfill
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name)
+      expect(tables).toEqual(
+        expect.arrayContaining([
+          'collab_teams',
+          'collab_team_group_bindings',
+          'dream_session_watermarks',
+        ]),
+      )
+    } finally {
+      withReal024Backfill.close({ checkpoint: true })
     }
+
     const backfilled025 = {
       version: 25,
       name: '025_reserved_followup',
       sql: 'CREATE TABLE IF NOT EXISTS test_backfill_025 (id TEXT PRIMARY KEY);',
     }
-    const withBackfill = new BridgeDatabase(gapDbPath, {
-      migrations: [...ALL_MIGRATIONS, backfilled024, backfilled025],
+    const withBackfill025 = new BridgeDatabase(gapDbPath, {
+      migrations: [...ALL_MIGRATIONS, backfilled025],
     })
     try {
       const tables = (
-        withBackfill
+        withBackfill025
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
           .all() as Array<{ name: string }>
       ).map((r) => r.name)
       expect(tables).toEqual(
-        expect.arrayContaining(['collab_teams', 'test_backfill_024', 'test_backfill_025']),
+        expect.arrayContaining(['collab_teams', 'dream_session_watermarks', 'test_backfill_025']),
       )
     } finally {
-      withBackfill.close({ checkpoint: true })
+      withBackfill025.close({ checkpoint: true })
     }
   })
 })

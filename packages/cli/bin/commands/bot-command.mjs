@@ -27,7 +27,7 @@ const BOT_HELP = `用法：workmate bot <子命令> [选项]
   sync-profile <botId>                    从飞书同步头像与名片简介
   sync-events <botId> [--callbacks-only]  检测并自动补齐长连接基线事件与卡片回调（card.action.trigger）
   sync-chats <botId>                      同步该伙伴已加入的飞书群聊
-  dream <botId> [--no-force]              立即触发一次 Auto-Dream 记忆整理
+  dream <botId> [--wait] [--cancel] [--no-force] 触发/等待/取消 Auto-Dream 记忆整理
   delete <botId>                          删除数字伙伴（会话内调用需管理员审批确认）
 `
 
@@ -498,7 +498,24 @@ export async function handleBotCommand({
 
   if (sub === 'dream') {
     const botId = String(positionals[2] || flags.bot || '').trim()
-    if (!botId) throw new Error('用法：workmate bot dream <botId> [--no-force] [--rule-reflection|--no-rule-reflection]')
+    if (!botId) {
+      throw new Error(
+        '用法：workmate bot dream <botId> [--wait] [--cancel] [--no-force] [--rule-reflection|--no-rule-reflection]',
+      )
+    }
+    if (flags.cancel) {
+      printJson(
+        await apiRequest(
+          endpoint,
+          'POST',
+          `/bots/${encodeURIComponent(botId)}/dream/cancel`,
+          undefined,
+          adminHeaders(),
+          { retryOnReload: false },
+        ),
+      )
+      return
+    }
     const force = parseTriBool(flags, 'force', 'no-force')
     const includeRuleReflection = parseTriBool(flags, 'rule-reflection', 'no-rule-reflection')
     printJson(
@@ -508,6 +525,7 @@ export async function handleBotCommand({
         `/bots/${encodeURIComponent(botId)}/dream`,
         {
           force: force !== false,
+          ...(flags.wait ? { wait: true } : {}),
           ...(includeRuleReflection !== undefined ? { includeRuleReflection } : {}),
         },
         adminHeaders(),

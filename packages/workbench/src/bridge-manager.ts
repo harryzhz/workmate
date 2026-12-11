@@ -505,9 +505,10 @@ export class LarkBridgeManager {
       runtimeLimiter: this.runtimeLimiter,
       shutdownSignal: this.shutdownController.signal,
       onActivityChange: notifyActivityChange,
-      runTurn: (agent, content) =>
+      runTurn: (agent, content, options) =>
         runTurnAndCollectReply(this.ctx, agent, content, {
           signal: this.shutdownController.signal,
+          ...(options?.cancelSignal ? { cancelSignal: options.cancelSignal } : {}),
         }),
     })
 

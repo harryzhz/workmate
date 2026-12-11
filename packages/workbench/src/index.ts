@@ -277,7 +277,15 @@ export {
   type InstallLocalCliOptions,
   type OperatorAuthToken,
 } from './cli-support.js'
-export { DreamingService, type DreamingHost } from './dreaming-service.js'
+export {
+  DreamingAlreadyRunningError,
+  DreamingService,
+  clearRepoDiffCache,
+  type DreamCancelResult,
+  type DreamRunOptions,
+  type DreamStartResult,
+  type DreamingHost,
+} from './dreaming-service.js'
 export * from './identity/index.js'
 export { MemoryService, type MemoryMutationTracker } from './memory-service.js'
 export {

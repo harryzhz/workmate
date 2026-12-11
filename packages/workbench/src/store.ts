@@ -74,6 +74,7 @@ import {
 import { RuntimeRepo } from './storage/runtime-repo.js'
 import { TelemetryRepo } from './storage/telemetry-repo.js'
 import type {
+  DreamSessionWatermark,
   LarkAuditEvent,
   LarkCockpitPayload,
   LarkDreamRunState,
@@ -561,6 +562,18 @@ export class LarkBridgeStore {
 
   deleteDreamSession(sessionId: string): boolean {
     return this.runtimeRepo.deleteDreamSession(sessionId)
+  }
+
+  listDreamSessionWatermarks(botId: string): DreamSessionWatermark[] {
+    return this.runtimeRepo.listDreamSessionWatermarks(botId)
+  }
+
+  upsertDreamSessionWatermarks(entries: readonly DreamSessionWatermark[]): void {
+    this.runtimeRepo.upsertDreamSessionWatermarks(entries)
+  }
+
+  deleteDreamSessionWatermarksForBot(botId: string): number {
+    return this.runtimeRepo.deleteDreamSessionWatermarksForBot(botId)
   }
 
   listTriageSessions(botId?: string): LarkTriageSession[] {

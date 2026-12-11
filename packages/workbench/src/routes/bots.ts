@@ -6,6 +6,7 @@ import {
   type LarkBotStatus,
 } from '@workmate/channel-lark'
 import type { LarkBridgeManager } from '../bridge-manager.js'
+import { DreamingAlreadyRunningError } from '../dreaming-service.js'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import type { GeneratePromptInput, PromptGenerationTarget } from '../prompt-generator-service.js'
 import { checkAdminCliBotPrivilegeEscalation } from './admin-cli-guard.js'
@@ -570,14 +571,68 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
       if (!manager.dreaming) {
         return ok({ ok: false, error: 'dreaming_service_unavailable' }, 400)
       }
-      const body = bodyRecord(request.body) as { force?: boolean; includeRuleReflection?: boolean }
-      const dreamState = await manager.dreaming.runForBot(botId, {
+      const body = bodyRecord(request.body) as {
+        force?: boolean
+        includeRuleReflection?: boolean
+        wait?: boolean
+      }
+      const opts = {
         force: body.force !== false,
         ...(body.includeRuleReflection !== undefined
           ? { includeRuleReflection: Boolean(body.includeRuleReflection) }
           : {}),
+      }
+      if (body.wait === true) {
+        try {
+          const dreamState = await manager.dreaming.runForBot(botId, opts)
+          return ok({ ok: true, accepted: false, dreamState }, 200)
+        } catch (err) {
+          if (err instanceof DreamingAlreadyRunningError) {
+            return ok(
+              {
+                ok: false,
+                error: 'dreaming_already_running',
+                dreamState: manager.store.getDreamState(botId),
+              },
+              409,
+            )
+          }
+          throw err
+        }
+      }
+      const started = manager.dreaming.startForBot(botId, opts)
+      if (started.alreadyRunning) {
+        return ok(
+          {
+            ok: false,
+            error: 'dreaming_already_running',
+            dreamState: started.dreamState,
+          },
+          409,
+        )
+      }
+      return ok({ ok: true, accepted: true, dreamState: started.dreamState }, 202)
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/bots/:botId/dream/cancel',
+    policy: 'console_admin',
+    handler: ({ manager, params }) => {
+      const botId = params.botId!
+      const bot = manager.store.getBot(botId)
+      if (!bot) {
+        return ok({ ok: false, error: 'bot_not_found' }, 404)
+      }
+      if (!manager.dreaming) {
+        return ok({ ok: false, error: 'dreaming_service_unavailable' }, 400)
+      }
+      const result = manager.dreaming.cancelForBot(botId)
+      return ok({
+        ok: true,
+        cancelled: result.cancelled,
+        ...(result.dreamState ? { dreamState: result.dreamState } : {}),
       })
-      return ok({ ok: true, dreamState })
     },
   },
   {

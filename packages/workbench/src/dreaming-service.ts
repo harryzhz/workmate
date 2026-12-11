@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -7,6 +8,8 @@ import {
   DEFAULT_DREAMING_MAX_REMINDERS_PER_RUN,
   DEFAULT_DREAMING_MAX_SESSIONS_PER_RUN,
   DEFAULT_DREAMING_MEMORY_SOFT_LIMIT,
+  expandWorkingDir,
+  resolveEffectiveWorkspaceName,
   type LarkBotConfig,
 } from '@workmate/channel-lark'
 import {
@@ -14,7 +17,11 @@ import {
   formatDateKey,
   parseMinutesOfDay,
 } from './dreaming/artifact-writer.js'
-import { discoverAuditGitRepos, inspectRepoRemoteDiff } from './dreaming/repo-inspector.js'
+import {
+  clearRepoDiffCache,
+  discoverAuditGitRepos,
+  inspectRepoRemoteDiff,
+} from './dreaming/repo-inspector.js'
 import { executeDreamingRun } from './dreaming/stage-runner.js'
 import {
   collectNewDreamSessions,
@@ -26,13 +33,52 @@ import type { ProactiveReminderService } from './reminder-service.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
 import type { RuntimeConcurrencyLimiter } from './runtime-concurrency.js'
 import type { LarkBridgeStore } from './store.js'
-import type { LarkDreamRunState } from './types.js'
+import { TurnAbortedError } from './turn-runner.js'
+import {
+  DREAM_NO_SESSION_PREFIX,
+  isSyntheticDreamRecordId,
+  omitDreamLastSessionId,
+  type DreamSessionWatermark,
+  type LarkDreamRunState,
+} from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
-export { computeNextWorkdayMorning, discoverAuditGitRepos, inspectRepoRemoteDiff }
+export {
+  clearRepoDiffCache,
+  computeNextWorkdayMorning,
+  discoverAuditGitRepos,
+  inspectRepoRemoteDiff,
+}
 
 const TICK_INTERVAL_MS = 60_000
+const MAX_CONCURRENT_DREAMS = 1
 const WEEKLY_RULE_REFLECTION_INTERVAL_MS = 7 * 24 * 60 * 60_000
+
+export class DreamingAlreadyRunningError extends Error {
+  readonly code = 'dreaming_already_running'
+
+  constructor(botName: string) {
+    super(`智能体「${botName}」正在执行 Dreaming 整理，请稍候`)
+    this.name = 'DreamingAlreadyRunningError'
+  }
+}
+
+export interface DreamRunOptions {
+  readonly force?: boolean
+  readonly includeRuleReflection?: boolean
+  readonly now?: Date
+}
+
+export interface DreamStartResult {
+  readonly accepted: boolean
+  readonly alreadyRunning: boolean
+  readonly dreamState: LarkDreamRunState
+}
+
+export interface DreamCancelResult {
+  readonly cancelled: boolean
+  readonly dreamState?: LarkDreamRunState
+}
 
 export interface DreamingHost {
   readonly ctx: Context
@@ -45,7 +91,11 @@ export interface DreamingHost {
   readonly runtimeLimiter?: RuntimeConcurrencyLimiter
   readonly shutdownSignal?: AbortSignal
   readonly onActivityChange?: () => void
-  runTurn(agent: Agent, content: ContentBlock[]): Promise<string>
+  runTurn(
+    agent: Agent,
+    content: ContentBlock[],
+    options?: { readonly cancelSignal?: AbortSignal },
+  ): Promise<string>
 }
 
 /**
@@ -57,7 +107,9 @@ export interface DreamingHost {
 export class DreamingService {
   private readonly scope: BackgroundTaskScope
   private readonly runningBots = new Set<string>()
+  private readonly botAbortControllers = new Map<string, AbortController>()
   private readonly activeDreamingSessions = new Map<string, string>()
+  private tickInFlight = false
   private dispatchPaused = false
 
   constructor(private readonly host: DreamingHost) {
@@ -74,6 +126,10 @@ export class DreamingService {
 
   getActiveCount(): number {
     return this.runningBots.size
+  }
+
+  isBotRunning(botId: string): boolean {
+    return this.runningBots.has(botId)
   }
 
   getDreamingIdentityContext(sessionId: string):
@@ -118,39 +174,157 @@ export class DreamingService {
   }
 
   async tick(now = new Date()): Promise<void> {
-    if (this.scope.isShuttingDown() || this.dispatchPaused) return
-    const dateKey = formatDateKey(now)
-    const curMins = now.getHours() * 60 + now.getMinutes()
+    if (
+      this.scope.isShuttingDown() ||
+      this.dispatchPaused ||
+      this.tickInFlight ||
+      this.runningBots.size >= MAX_CONCURRENT_DREAMS
+    ) {
+      return
+    }
+    this.tickInFlight = true
+    try {
+      const dateKey = formatDateKey(now)
+      const curMins = now.getHours() * 60 + now.getMinutes()
 
-    for (const bot of this.host.store.listBots()) {
-      if (this.scope.isShuttingDown() || this.dispatchPaused) return
-      if (!bot.enabled || !bot.experimental.dreaming.enabled) continue
-      if (this.runningBots.has(bot.id)) continue
+      for (const bot of this.host.store.listBots()) {
+        if (this.scope.isShuttingDown() || this.dispatchPaused) return
+        if (!bot.enabled || !bot.experimental.dreaming.enabled) continue
+        if (this.runningBots.has(bot.id)) continue
+        if (this.runningBots.size >= MAX_CONCURRENT_DREAMS) return
 
-      const latestState = this.host.store.getDreamState(bot.id)
-      if (latestState?.lastCheckedDateKey === dateKey) continue
-      const targetMins = parseMinutesOfDay(bot.experimental.dreaming.scheduleTime)
-      if (targetMins === undefined) continue
-      if (curMins >= targetMins && curMins < targetMins + 30) {
-        try {
-          await this.runForBot(bot.id, { force: false, now })
-        } catch (err) {
-          if (this.scope.isShuttingDown(err)) return
-          this.host.ctx.logger.error(
-            `[workmate] dreaming tick failed for "${bot.name}": ${err instanceof Error ? err.message : String(err)}`,
-          )
+        const latestState = this.host.store.getDreamState(bot.id)
+        if (latestState?.lastCheckedDateKey === dateKey) continue
+        const targetMins = parseMinutesOfDay(bot.experimental.dreaming.scheduleTime)
+        if (targetMins === undefined) continue
+        if (curMins >= targetMins && curMins < targetMins + 30) {
+          try {
+            await this.runForBot(bot.id, { force: false, now })
+          } catch (err) {
+            if (this.scope.isShuttingDown(err)) return
+            this.host.ctx.logger.error(
+              `[workmate] dreaming tick failed for "${bot.name}": ${err instanceof Error ? err.message : String(err)}`,
+            )
+          }
         }
       }
+    } finally {
+      this.tickInFlight = false
+    }
+  }
+
+  startForBot(botId: string, options: DreamRunOptions = {}): DreamStartResult {
+    if (this.scope.isShuttingDown()) {
+      return {
+        accepted: false,
+        alreadyRunning: false,
+        dreamState: {
+          botId,
+          status: 'idle',
+          processedSessionIds: [],
+        },
+      }
+    }
+    const bot = this.host.store.getBot(botId)
+    if (!bot) throw new Error(`未找到智能体 "${botId}"`)
+    if (this.runningBots.has(botId)) {
+      const existing = this.host.store.getDreamState(botId) ?? {
+        botId,
+        status: 'running' as const,
+        processedSessionIds: [],
+      }
+      return {
+        accepted: false,
+        alreadyRunning: true,
+        dreamState: existing,
+      }
+    }
+
+    const now = options.now ?? new Date()
+    const dateKey = formatDateKey(now)
+    const prev = this.host.store.getDreamState(botId) ?? {
+      botId,
+      status: 'idle' as const,
+      processedSessionIds: [],
+    }
+
+    const abortController = this.acquireBotLock(botId)
+    const runningState = this.host.store.upsertDreamState({
+      ...omitDreamLastSessionId(prev),
+      status: 'running',
+      lastCheckedDateKey: dateKey,
+      lastSummary: '正在盘点增量会话与代码库并整理记忆…',
+    })
+
+    const runPromise = this.executeLockedRunForBot(bot, prev, abortController, options, {
+      markedRunningEarly: true,
+      now,
+      dateKey,
+    })
+      .catch((err) => {
+        if (this.scope.isShuttingDown(err)) return
+        this.host.ctx.logger.error(
+          `[workmate] async dreaming run failed for "${bot.name}": ${err instanceof Error ? err.message : String(err)}`,
+        )
+      })
+      .finally(() => {
+        this.releaseBotLock(botId, abortController)
+      })
+
+    this.scope.trackTask(runPromise)
+    return {
+      accepted: true,
+      alreadyRunning: false,
+      dreamState: runningState,
+    }
+  }
+
+  cancelForBot(botId: string): DreamCancelResult {
+    const controller = this.botAbortControllers.get(botId)
+    const isRunning = this.runningBots.has(botId) || Boolean(controller)
+    if (!isRunning) {
+      const current = this.host.store.getDreamState(botId)
+      return {
+        cancelled: false,
+        ...(current ? { dreamState: current } : {}),
+      }
+    }
+
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new TurnAbortedError('user', 'Dreaming 已被手动取消'))
+    }
+
+    if (this.scope.isShuttingDown()) {
+      return { cancelled: true }
+    }
+
+    const prev = this.host.store.getDreamState(botId) ?? {
+      botId,
+      status: 'failed' as const,
+      processedSessionIds: [],
+    }
+    const preservedSessionId =
+      prev.status === 'running' &&
+      prev.lastSessionId &&
+      !isSyntheticDreamRecordId(prev.lastSessionId)
+        ? prev.lastSessionId
+        : undefined
+    const updated = this.host.store.upsertDreamState({
+      ...omitDreamLastSessionId(prev),
+      status: 'failed',
+      lastCheckedDateKey: prev.lastCheckedDateKey || formatDateKey(new Date()),
+      ...(preservedSessionId ? { lastSessionId: preservedSessionId } : {}),
+      lastSummary: '整理已取消',
+    })
+    return {
+      cancelled: true,
+      dreamState: updated,
     }
   }
 
   async runForBot(
     botId: string,
-    options: {
-      readonly force?: boolean
-      readonly includeRuleReflection?: boolean
-      readonly now?: Date
-    } = {},
+    options: DreamRunOptions = {},
   ): Promise<LarkDreamRunState> {
     if (this.scope.isShuttingDown()) {
       return {
@@ -162,11 +336,135 @@ export class DreamingService {
     const bot = this.host.store.getBot(botId)
     if (!bot) throw new Error(`未找到智能体 "${botId}"`)
     if (this.runningBots.has(botId)) {
-      throw new Error(`智能体「${bot.name}」正在执行 Dreaming 整理，请稍候`)
+      throw new DreamingAlreadyRunningError(bot.name)
     }
 
+    // Acquire lock synchronously BEFORE any `await` (including transcript preparation)
+    // to eliminate TOCTOU duplicate-run races.
+    const abortController = this.acquireBotLock(botId)
     const now = options.now ?? new Date()
     const dateKey = formatDateKey(now)
+    const prev = this.host.store.getDreamState(botId) ?? {
+      botId,
+      status: 'idle' as const,
+      processedSessionIds: [],
+    }
+
+    const runPromise = this.executeLockedRunForBot(bot, prev, abortController, options, {
+      markedRunningEarly: false,
+      now,
+      dateKey,
+    }).finally(() => {
+      this.releaseBotLock(botId, abortController)
+    })
+
+    return this.scope.trackTask(runPromise)
+  }
+
+  private acquireBotLock(botId: string): AbortController {
+    const abortController = new AbortController()
+    this.runningBots.add(botId)
+    this.botAbortControllers.set(botId, abortController)
+    this.host.onActivityChange?.()
+    return abortController
+  }
+
+  private releaseBotLock(botId: string, controller: AbortController): void {
+    if (this.botAbortControllers.get(botId) === controller) {
+      this.botAbortControllers.delete(botId)
+    }
+    if (this.runningBots.delete(botId)) {
+      this.host.onActivityChange?.()
+    }
+  }
+
+  private loadWatermarksForBot(
+    botId: string,
+    prev: LarkDreamRunState,
+  ): Map<string, DreamSessionWatermark> {
+    const list = this.host.store.listDreamSessionWatermarks?.(botId) ?? []
+    const watermarks = new Map<string, DreamSessionWatermark>()
+    for (const item of list) {
+      watermarks.set(item.sessionId, item)
+    }
+    // Compatibility fallback for legacy callers or fixtures that populated
+    // `dream_states.processedSessionIds` directly without Migration 024 rows.
+    for (const sid of prev.processedSessionIds) {
+      if (watermarks.has(sid)) continue
+      const ms = this.host.store.getManagedSession?.(sid)
+      watermarks.set(sid, {
+        botId,
+        sessionId: sid,
+        lastActivityMs: ms?.lastActivityMs ?? prev.lastDreamAtMs ?? 0,
+        lastEventSeq: -1,
+        updatedAtMs: prev.lastDreamAtMs ?? 0,
+      })
+    }
+    return watermarks
+  }
+
+  private recordPreExecutionCancelled(
+    bot: LarkBotConfig,
+    prev: LarkDreamRunState,
+    dateKey: string,
+    startedMs: number,
+  ): LarkDreamRunState {
+    if (this.scope.isShuttingDown()) return prev
+    const finishedMs = Date.now()
+    const workingDir = expandWorkingDir(bot.defaultWorkingDir) || bot.defaultWorkingDir
+    const workspaceName =
+      typeof this.host.store.resolveBotWorkspaceName === 'function'
+        ? this.host.store.resolveBotWorkspaceName(bot)
+        : resolveEffectiveWorkspaceName(bot)
+    const modelLabel = bot.experimental.dreaming.model?.trim() || bot.model
+    const recordSessionId = `${DREAM_NO_SESSION_PREFIX}${randomUUID()}`
+
+    this.host.store.upsertDreamSession?.({
+      sessionId: recordSessionId,
+      botId: bot.id,
+      botName: bot.name,
+      workspaceName,
+      workingDir,
+      agentPreset: bot.agentPreset,
+      ...(bot.runtimeProfileId ? { runtimeProfileId: bot.runtimeProfileId } : {}),
+      ...(modelLabel ? { model: modelLabel } : {}),
+      status: 'failed',
+      outcome: 'failed',
+      dateKey,
+      processedCount: 0,
+      summary: '已手动取消',
+      createdAtMs: startedMs,
+      lastActivityMs: finishedMs,
+      durationMs: Math.max(0, finishedMs - startedMs),
+    })
+
+    const updated = this.host.store.upsertDreamState({
+      ...omitDreamLastSessionId(prev),
+      status: 'failed',
+      lastCheckedDateKey: dateKey,
+      lastSummary: '整理已取消',
+    })
+    this.host.store.recordEvent({
+      botId: bot.id,
+      kind: 'lifecycle',
+      summary: 'Dreaming 已手动取消',
+    })
+    return updated
+  }
+
+  private async executeLockedRunForBot(
+    bot: LarkBotConfig,
+    prev: LarkDreamRunState,
+    abortController: AbortController,
+    options: DreamRunOptions,
+    meta: {
+      readonly markedRunningEarly: boolean
+      readonly now: Date
+      readonly dateKey: string
+    },
+  ): Promise<LarkDreamRunState> {
+    const { now, dateKey, markedRunningEarly } = meta
+    const startedMs = Date.now()
     const cfg = bot.experimental.dreaming
     const maxCharsPerSession = cfg.maxCharsPerSession ?? DEFAULT_DREAMING_MAX_CHARS_PER_SESSION
     const maxSessionsPerRun = cfg.maxSessionsPerRun ?? DEFAULT_DREAMING_MAX_SESSIONS_PER_RUN
@@ -176,24 +474,24 @@ export class DreamingService {
     const deepConsolidationEnabled = cfg.deepConsolidation !== false
     const weeklyRuleReflectionEnabled = cfg.weeklyRuleReflection !== false
 
-    const prev = this.host.store.getDreamState(botId) ?? {
-      botId,
-      status: 'idle' as const,
-      processedSessionIds: [],
-    }
+    const watermarks = this.loadWatermarksForBot(bot.id, prev)
     const processedSet = new Set(prev.processedSessionIds)
-
-    const candidateSessions = collectNewDreamSessions(this.host.store, botId, processedSet)
+    const candidateSessions = collectNewDreamSessions(this.host.store, bot.id, watermarks)
     const prepared = await prepareDreamTranscriptBatch({
       ctx: this.host.ctx,
       store: this.host.store,
       bot,
       candidates: candidateSessions,
+      watermarks,
       maxSessionsPerRun,
       maxCharsPerSession,
-      shouldAbort: () => this.scope.isShuttingDown(),
+      nowMs: now.getTime(),
+      shouldAbort: () => this.scope.isShuttingDown() || abortController.signal.aborted,
     })
     if (this.scope.isShuttingDown()) return prev
+    if (abortController.signal.aborted) {
+      return this.recordPreExecutionCancelled(bot, prev, dateKey, startedMs)
+    }
 
     const ruleReflectionDue =
       deepConsolidationEnabled &&
@@ -201,6 +499,9 @@ export class DreamingService {
       this.shouldRunWeeklyRuleReflection(bot, prev, now.getTime(), options.includeRuleReflection)
 
     if (!options.force && prepared.selected.length < cfg.minNewSessions && !ruleReflectionDue) {
+      if (prepared.skippedWatermarkUpdates.length > 0) {
+        this.host.store.upsertDreamSessionWatermarks?.(prepared.skippedWatermarkUpdates)
+      }
       const mergedProcessed =
         prepared.skippedNoiseSessionIds.length > 0
           ? [
@@ -219,19 +520,20 @@ export class DreamingService {
       })
     }
 
-    this.runningBots.add(botId)
-    this.host.onActivityChange?.()
-    this.host.store.upsertDreamState({
-      ...prev,
-      status: 'running',
-      lastCheckedDateKey: dateKey,
-      lastSummary: '正在盘点增量会话与代码库并整理记忆…',
-    })
+    if (!markedRunningEarly) {
+      this.host.store.upsertDreamState({
+        ...omitDreamLastSessionId(prev),
+        status: 'running',
+        lastCheckedDateKey: dateKey,
+        lastSummary: '正在盘点增量会话与代码库并整理记忆…',
+      })
+    }
 
-    const runPromise = executeDreamingRun({
+    return await executeDreamingRun({
       host: this.host,
       scope: this.scope,
       activeDreamingSessions: this.activeDreamingSessions,
+      cancelSignal: abortController.signal,
       bot,
       prev,
       now,
@@ -244,12 +546,7 @@ export class DreamingService {
       maxDurationMinutes,
       memorySoftLimit,
       deepConsolidationEnabled,
-    }).finally(() => {
-      this.runningBots.delete(botId)
-      this.host.onActivityChange?.()
     })
-
-    return this.scope.trackTask(runPromise)
   }
 
   private shouldRunWeeklyRuleReflection(
