@@ -49,6 +49,7 @@ import {
 import {
   ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
+  DEFAULT_SOFT_BORROW_MAX_WINDOW_MS,
   buildAgyIsolatedAppDataDirName,
   detectAcpExecutorError,
   hasAgyDataDirFlag,
@@ -1709,5 +1710,295 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
       await runtimeV7.dispose?.()
       await resetGlobalRuntimeHandoffForTest()
     }
+  })
+
+  it('enforces softBorrowMaxWindowMs without resetting retiredAtMs on repeated soft retirements so retiring processes never livelock', async () => {
+    expect(DEFAULT_SOFT_BORROW_MAX_WINDOW_MS).toBe(5 * 60_000)
+    const fakeHome = makeTempDir('agy-soft-borrow-window-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const clients: FakePoolClient[] = []
+    const logs: string[] = []
+
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-soft-borrow-window/external-agents',
+      idleEvictMs: 60_000,
+      softDrainGraceMs: 20,
+      softBorrowMaxWindowMs: 120,
+      logger: (msg) => logs.push(msg),
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        clients.push(client)
+        return client
+      },
+    })
+
+    // 1. Open long-running session A on Gen-1 and soft-retire the pool entry.
+    const sessionA = await pool.openSession(undefined, { cwd: '/workspace/a' })
+    expect(clients).toHaveLength(1)
+    const drainPromise = pool.retireAllEntriesByKey('soft').get('agy')!
+    const firstRetiredAt = pool.getEntryRetiredAtMs('agy')
+    expect(firstRetiredAt).toBeTypeOf('number')
+
+    // 2. Within softBorrowMaxWindowMs: session B borrows the healthy retiring entry instead of starving.
+    const sessionB = await pool.openSession(undefined, { cwd: '/workspace/b' })
+    expect(sessionB.borrowedFromRetiring).toBe(true)
+    expect(clients).toHaveLength(1)
+    expect(clients[0]!.activeSessionCount).toBe(2)
+
+    // 3. Repeated soft retirement mid-window MUST NOT reset retiredAtMs (prevents infinite renewal).
+    await new Promise((resolve) => setTimeout(resolve, 45))
+    pool.retireAllEntriesByKey('soft')
+    expect(pool.getEntryRetiredAtMs('agy')).toBe(firstRetiredAt)
+
+    // 4. Wait until softBorrowMaxWindowMs (120ms) has elapsed.
+    await new Promise((resolve) => setTimeout(resolve, 95))
+
+    // Direct soft-borrow API declines and logs budget exhaustion.
+    const directBorrow = await pool.openSessionOnRetiringEntry(undefined, { cwd: '/workspace/direct' })
+    expect(directBorrow).toBeUndefined()
+    expect(logs.some((m) => m.includes('soft-borrow window (120ms) exhausted'))).toBe(true)
+
+    // 5. New openSession C must NOT soft-borrow Gen-1; it waits for A & B to drain.
+    let sessionCResolved = false
+    const openC = pool.openSession(undefined, { cwd: '/workspace/c' }).then((s) => {
+      sessionCResolved = true
+      return s
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(sessionCResolved).toBe(false)
+    expect(clients).toHaveLength(1)
+    expect(clients[0]!.activeSessionCount).toBe(2)
+
+    // 6. Release active sessions A & B -> Gen-1 MUST close and drain, then C spawns Gen-2 (0 livelock).
+    await sessionB.release()
+    expect(clients[0]!.closed).toBe(false)
+    await sessionA.release()
+    await drainPromise
+
+    expect(clients[0]!.closed).toBe(true)
+    const sessionC = await openC
+    expect(sessionCResolved).toBe(true)
+    expect(sessionC.borrowedFromRetiring).toBeUndefined()
+    expect(clients).toHaveLength(2)
+    expect(clients[1]!.closed).toBe(false)
+    expect(clients[1]!.activeSessionCount).toBe(1)
+
+    await sessionC.release()
+    await pool.disposeAll()
+  })
+
+  it('enforces softBorrowMaxWindowMs across predecessorPool hot-reload handoff and isolates per-key retiredAt timestamps', async () => {
+    const fakeHome = makeTempDir('agy-pred-borrow-window-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    const pool1Clients: FakePoolClient[] = []
+    const pool2Clients: FakePoolClient[] = []
+    const logs: string[] = []
+
+    const pool1 = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pred-borrow-window/external-agents',
+      idleEvictMs: 60_000,
+      // Give Gen-1 a long default budget so Gen-2's tighter 120ms budget is proven authoritative too.
+      softDrainGraceMs: 20,
+      softBorrowMaxWindowMs: 60_000,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        pool1Clients.push(client)
+        return client
+      },
+    })
+
+    const activeGen1 = await pool1.openSession(undefined, { cwd: '/workspace/gen1' })
+    expect(pool1Clients).toHaveLength(1)
+
+    const pool2 = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-pred-borrow-window/external-agents',
+      idleEvictMs: 60_000,
+      softDrainGraceMs: 20,
+      softBorrowMaxWindowMs: 120,
+      predecessorPool: pool1,
+      logger: (msg) => logs.push(msg),
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        pool2Clients.push(client)
+        return client
+      },
+    })
+
+    // Unrelated profile keys must not inherit `agy`'s predecessor retirement timestamp.
+    expect(pool2.getEntryRetiredAtMs('agy')).toBeTypeOf('number')
+    expect(pool2.getEntryRetiredAtMs('agy#unrelated-profile')).toBeUndefined()
+
+    // Within 120ms: Gen-2 soft-borrows healthy retiring Gen-1 process.
+    const borrowed = await pool2.openSession(undefined, { cwd: '/workspace/gen2-borrow' })
+    expect(borrowed.borrowedFromRetiring).toBe(true)
+    expect(pool1Clients[0]!.activeSessionCount).toBe(2)
+    expect(pool2Clients).toHaveLength(0)
+
+    // After 120ms: Gen-2 refuses further predecessor soft-borrowing and waits for Gen-1 to drain.
+    await new Promise((resolve) => setTimeout(resolve, 135))
+    let nextGenResolved = false
+    const openNextGen = pool2.openSession(undefined, { cwd: '/workspace/gen2-fresh' }).then((s) => {
+      nextGenResolved = true
+      return s
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(nextGenResolved).toBe(false)
+    expect(pool2Clients).toHaveLength(0)
+    expect(
+      logs.some((m) => m.includes('predecessor soft-borrow window (120ms) exhausted')),
+    ).toBe(true)
+
+    // Releasing active Gen-1 + borrowed sessions closes & disposes Gen-1, then boots Gen-2.
+    await borrowed.release()
+    await activeGen1.release()
+
+    const freshGen2 = await openNextGen
+    expect(nextGenResolved).toBe(true)
+    expect(freshGen2.borrowedFromRetiring).toBeUndefined()
+    expect(pool1Clients[0]!.closed).toBe(true)
+    expect(pool1.isDisposed).toBe(true)
+    expect(pool2Clients).toHaveLength(1)
+    expect(pool2Clients[0]!.activeSessionCount).toBe(1)
+
+    await freshGen2.release()
+    await pool2.disposeAll()
+  })
+
+  it('degrades gracefully for legacy predecessorPool stubs without getEntryRetiredAtMs and disables soft-borrow immediately when softBorrowMaxWindowMs <= 0 while preserving pendingOpenCount protection', async () => {
+    const fakeHome = makeTempDir('agy-legacy-pred-and-zero-window-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+
+    // Case 1: Older v6-shaped predecessor stub lacking `getEntryRetiredAtMs`.
+    let resolveStubDrain!: () => void
+    const stubDrain = new Promise<void>((resolve) => {
+      resolveStubDrain = resolve
+    })
+    let stubDisposed = false
+    let stubBorrowCalls = 0
+    const legacyPredStub = {
+      protocolVersion: 6,
+      get isDisposed() {
+        return stubDisposed
+      },
+      hasActiveWork: () => !stubDisposed,
+      retireAllEntriesByKey: () => new Map([['agy', stubDrain]]),
+      openSessionOnRetiringEntry: async () => {
+        stubBorrowCalls += 1
+        return {
+          handle: {
+            sessionId: `stub-borrowed-${stubBorrowCalls}`,
+            close: async () => {},
+          } as unknown as AcpSessionHandle,
+          borrowedFromRetiring: true,
+          release: async () => {},
+        }
+      },
+      disposeAll: async () => {
+        stubDisposed = true
+      },
+    } as unknown as AcpRuntimePool
+
+    const gen2Clients: FakePoolClient[] = []
+    const poolFromStub = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-legacy-pred-stub/external-agents',
+      idleEvictMs: 60_000,
+      softDrainGraceMs: 15,
+      softBorrowMaxWindowMs: 80,
+      predecessorPool: legacyPredStub,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        gen2Clients.push(client)
+        return client
+      },
+    })
+
+    // Within 80ms -> borrows via legacy stub cleanly.
+    const stubBorrowed = await poolFromStub.openSession(undefined, { cwd: '/workspace/stub-1' })
+    expect(stubBorrowed.borrowedFromRetiring).toBe(true)
+    expect(stubBorrowCalls).toBe(1)
+
+    // After 80ms -> stops calling legacy stub borrow and waits for drain.
+    await new Promise((resolve) => setTimeout(resolve, 90))
+    let postExpiryDone = false
+    const openPostExpiry = poolFromStub.openSession(undefined, { cwd: '/workspace/stub-2' }).then((s) => {
+      postExpiryDone = true
+      return s
+    })
+    await new Promise((resolve) => setTimeout(resolve, 35))
+    expect(postExpiryDone).toBe(false)
+    expect(stubBorrowCalls).toBe(1)
+
+    resolveStubDrain()
+    const freshAfterStub = await openPostExpiry
+    expect(freshAfterStub.borrowedFromRetiring).toBeUndefined()
+    expect(gen2Clients).toHaveLength(1)
+    await freshAfterStub.release()
+    await poolFromStub.disposeAll()
+
+    // Case 2: softBorrowMaxWindowMs <= 0 disables soft-borrowing immediately while preserving PR #117 pendingOpenCount handshake protection.
+    const clients: FakePoolClient[] = []
+    let releaseHandshake!: () => void
+    let gateFirst = true
+    const handshakeGate = new Promise<void>((resolve) => {
+      releaseHandshake = resolve
+    })
+    const zeroWindowPool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-zero-window/external-agents',
+      idleEvictMs: 60_000,
+      softDrainGraceMs: 0,
+      softBorrowMaxWindowMs: 0,
+      clientFactory: (opts) => {
+        const client = new FakePoolClient(opts)
+        const origOpen = client.openSession.bind(client)
+        client.openSession = async (startOpts = {}) => {
+          if (gateFirst) {
+            gateFirst = false
+            await handshakeGate
+          }
+          return await origOpen(startOpts)
+        }
+        clients.push(client)
+        return client
+      },
+    })
+
+    const openingHandshake = zeroWindowPool.openSession(undefined, { cwd: '/workspace/hs' })
+    expect(zeroWindowPool.hasActiveWorkForKey('agy')).toBe(true)
+    // Soft-retire during cold handshake: PR #117 pendingOpenCount keeps Gen-1 alive until handshake completes.
+    const drainZero = zeroWindowPool.retireAllEntriesByKey('soft').get('agy')!
+    expect(clients[0]!.closed).toBe(false)
+    expect(
+      await zeroWindowPool.openSessionOnRetiringEntry(undefined, { cwd: '/workspace/no-borrow' }),
+    ).toBeUndefined()
+
+    // Concurrent caller must NOT soft-borrow (softBorrowMaxWindowMs=0) even with softDrainGraceMs=0.
+    let secondResolved = false
+    const openSecond = zeroWindowPool.openSession(undefined, { cwd: '/workspace/second' }).then((s) => {
+      secondResolved = true
+      return s
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(secondResolved).toBe(false)
+
+    releaseHandshake()
+    const first = await openingHandshake
+    expect(clients[0]!.closed).toBe(false)
+    expect(secondResolved).toBe(false)
+
+    await first.release()
+    await drainZero
+    expect(clients[0]!.closed).toBe(true)
+
+    const second = await openSecond
+    expect(second.borrowedFromRetiring).toBeUndefined()
+    expect(clients).toHaveLength(2)
+    await second.release()
+    await zeroWindowPool.disposeAll()
   })
 })

@@ -378,14 +378,18 @@ export {
 export {
   ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
+  DEFAULT_SOFT_BORROW_MAX_WINDOW_MS,
   buildAgyIsolatedAppDataDirName,
   detectAcpExecutorError,
   hasAgyDataDirFlag,
+  migrateLegacyAgySession,
+  resolveAgyGeminiDir,
   resolveDefaultInstanceScopeKey,
   syncAgyBaseSettings,
   syncAgyOAuthToken,
   type AcpPoolClientLike,
   type AcpRuntimePoolOptions,
+  type AgyIsolationTarget,
   type EntryRetireMode,
   type OpenedPooledSession,
 } from './runtime/acp-pool.js'
