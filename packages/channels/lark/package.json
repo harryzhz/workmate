@@ -1,6 +1,6 @@
 {
   "name": "@workmate/channel-lark",
-  "version": "0.1.104",
+  "version": "0.1.105",
   "private": true,
   "sideEffects": false,
   "type": "module",
