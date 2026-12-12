@@ -1323,4 +1323,475 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
       store.close()
     }
   })
+
+  it('enqueues staggered 03:20/03:40/04:00 bots during a long 03:00 run without starvation and drains in targetMins order with max concurrency <= 1', async () => {
+    const dataDir = makeTempDir('workmate-stagger-')
+    const workDir = makeTempDir('workmate-stagger-work-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 11, 12, 3, 0, 0))
+
+      // Register out of scheduleTime order (04:00 before 03:20/03:40) to verify targetMins ASC ordering.
+      const specs = [
+        { id: 'bot-a', scheduleTime: '03:00' },
+        { id: 'bot-d', scheduleTime: '04:00' },
+        { id: 'bot-b', scheduleTime: '03:20' },
+        { id: 'bot-c', scheduleTime: '03:40' },
+      ] as const
+      const eventsBySid = new Map<string, SessionEvent[]>()
+      for (const spec of specs) {
+        store.upsertBot({
+          id: spec.id,
+          name: `Bot ${spec.id}`,
+          enabled: true,
+          larkAppId: `cli_${spec.id}`,
+          larkAppSecret: `sec_${spec.id}`,
+          defaultWorkingDir: workDir,
+          experimental: {
+            dreaming: {
+              enabled: true,
+              scheduleTime: spec.scheduleTime,
+              minNewSessions: 1,
+              deepConsolidation: false,
+            },
+            proactive: { remindersEnabled: false, autoCodeEnabled: false },
+          },
+        })
+        store.upsertManagedSession({
+          sessionId: `sess-${spec.id}`,
+          botId: spec.id,
+          chatId: 'oc_stagger',
+          routeKey: `cli_${spec.id}:oc_stagger:1`,
+          trigger: 'mention',
+          createdAtMs: 1_700_000_000_000,
+          lastActivityMs: 1_700_000_010_000,
+        })
+        eventsBySid.set(`sess-${spec.id}`, makeTurnEvents(0, `需求 ${spec.id}`, `结论 ${spec.id}`))
+      }
+
+      const entered = new Map<string, () => void>()
+      const enteredPromises = new Map<string, Promise<void>>()
+      const releaseGates = new Map<string, () => void>()
+      const gatePromises = new Map<string, Promise<void>>()
+      for (const spec of specs) {
+        enteredPromises.set(
+          spec.id,
+          new Promise<void>((resolve) => {
+            entered.set(spec.id, resolve)
+          }),
+        )
+        gatePromises.set(
+          spec.id,
+          new Promise<void>((resolve) => {
+            releaseGates.set(spec.id, resolve)
+          }),
+        )
+      }
+
+      let activeTurns = 0
+      let maxConcurrent = 0
+      const startedOrder: string[] = []
+      const dreaming = new DreamingService({
+        ctx: {
+          logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          sessions: {
+            get: (id: string) =>
+              eventsBySid.has(id)
+                ? ({ id, header: { cwd: workDir }, snapshotEvents: () => eventsBySid.get(id)! } as unknown as Session)
+                : undefined,
+          },
+          get: () => undefined,
+          agents: {
+            create: vi.fn(async ({ sessionId }: { sessionId: string }) => ({
+              agent: { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'standard' } } },
+              dispose: vi.fn(async () => {}),
+            })),
+          },
+        } as unknown as Context,
+        dataDir,
+        store,
+        memory,
+        runtimes: {
+          resolveAgentLaunch: vi.fn().mockResolvedValue({
+            provider: 'mock',
+            model: 'mock-model',
+            mountPreset: vi.fn().mockResolvedValue(undefined),
+          }),
+        } as unknown as RuntimeCatalog,
+        workspaces: {
+          attachSession: vi.fn().mockResolvedValue(undefined),
+          archiveSession: vi.fn().mockResolvedValue(undefined),
+        } as unknown as WorkspaceGrouping,
+        runTurn: vi.fn(async (agent) => {
+          const ctxInfo = dreaming.getDreamingIdentityContext(String(agent.session.id))
+          const botId = ctxInfo!.botId
+          activeTurns += 1
+          maxConcurrent = Math.max(maxConcurrent, activeTurns)
+          startedOrder.push(botId)
+          entered.get(botId)?.()
+          await gatePromises.get(botId)
+          activeTurns -= 1
+          return `完成 ${botId}`
+        }),
+      })
+
+      // 03:00 tick starts bot-a and blocks inside runTurn
+      const tick0300 = dreaming.tick()
+      await enteredPromises.get('bot-a')
+
+      // Staggered ticks at 03:20, 03:40, 04:00 must return immediately after enqueueing (non-blocking)
+      vi.setSystemTime(new Date(2026, 11, 12, 3, 20, 0))
+      await dreaming.tick()
+      vi.setSystemTime(new Date(2026, 11, 12, 3, 40, 0))
+      await dreaming.tick()
+      vi.setSystemTime(new Date(2026, 11, 12, 4, 0, 0))
+      await dreaming.tick()
+
+      expect(startedOrder).toEqual(['bot-a'])
+
+      // Advance well past all 30-minute windows (05:25), then release bot-a -> bot-b -> bot-c -> bot-d
+      vi.setSystemTime(new Date(2026, 11, 12, 5, 25, 0))
+      releaseGates.get('bot-a')!()
+      await enteredPromises.get('bot-b')
+      releaseGates.get('bot-b')!()
+      await enteredPromises.get('bot-c')
+      releaseGates.get('bot-c')!()
+      await enteredPromises.get('bot-d')
+      releaseGates.get('bot-d')!()
+      await tick0300
+
+      expect(maxConcurrent).toBe(1)
+      expect(startedOrder).toEqual(['bot-a', 'bot-b', 'bot-c', 'bot-d'])
+      for (const spec of specs) {
+        expect(store.getDreamState(spec.id)).toMatchObject({
+          status: 'succeeded',
+          lastCheckedDateKey: '2026-12-12',
+        })
+      }
+      await dreaming.stop()
+    } finally {
+      vi.useRealTimers()
+      store.close()
+    }
+  })
+
+  it('records fresh per-bot lastDreamAtMs timestamps instead of freezing all queued bots at the initial tick time', async () => {
+    const dataDir = makeTempDir('workmate-ts-')
+    const workDir = makeTempDir('workmate-ts-work-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    vi.useFakeTimers()
+    try {
+      const t0300 = new Date(2026, 11, 12, 3, 0, 0)
+      const t0356 = new Date(2026, 11, 12, 3, 56, 0)
+      vi.setSystemTime(t0300)
+
+      const botIds = ['bot-ts-1', 'bot-ts-2'] as const
+      const eventsBySid = new Map<string, SessionEvent[]>()
+      for (const botId of botIds) {
+        store.upsertBot({
+          id: botId,
+          name: `Bot ${botId}`,
+          enabled: true,
+          larkAppId: `cli_${botId}`,
+          larkAppSecret: `sec_${botId}`,
+          defaultWorkingDir: workDir,
+          experimental: {
+            dreaming: {
+              enabled: true,
+              scheduleTime: '03:00',
+              minNewSessions: 1,
+              deepConsolidation: false,
+            },
+            proactive: { remindersEnabled: false, autoCodeEnabled: false },
+          },
+        })
+        store.upsertManagedSession({
+          sessionId: `sess-${botId}`,
+          botId,
+          chatId: 'oc_ts',
+          routeKey: `cli_${botId}:oc_ts:1`,
+          trigger: 'mention',
+          createdAtMs: 1_700_000_000_000,
+          lastActivityMs: 1_700_000_010_000,
+        })
+        eventsBySid.set(`sess-${botId}`, makeTurnEvents(0, `需求 ${botId}`, `结论 ${botId}`))
+      }
+
+      let notifyBot1Entered!: () => void
+      const bot1Entered = new Promise<void>((r) => {
+        notifyBot1Entered = r
+      })
+      let releaseBot1!: () => void
+      const bot1Gate = new Promise<void>((r) => {
+        releaseBot1 = r
+      })
+
+      const dreaming = new DreamingService({
+        ctx: {
+          logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          sessions: {
+            get: (id: string) =>
+              eventsBySid.has(id)
+                ? ({ id, header: { cwd: workDir }, snapshotEvents: () => eventsBySid.get(id)! } as unknown as Session)
+                : undefined,
+          },
+          get: () => undefined,
+          agents: {
+            create: vi.fn(async ({ sessionId }: { sessionId: string }) => ({
+              agent: { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'standard' } } },
+              dispose: vi.fn(async () => {}),
+            })),
+          },
+        } as unknown as Context,
+        dataDir,
+        store,
+        memory,
+        runtimes: {
+          resolveAgentLaunch: vi.fn().mockResolvedValue({
+            provider: 'mock',
+            model: 'mock-model',
+            mountPreset: vi.fn().mockResolvedValue(undefined),
+          }),
+        } as unknown as RuntimeCatalog,
+        workspaces: {
+          attachSession: vi.fn().mockResolvedValue(undefined),
+          archiveSession: vi.fn().mockResolvedValue(undefined),
+        } as unknown as WorkspaceGrouping,
+        runTurn: vi.fn(async (agent) => {
+          const botId = dreaming.getDreamingIdentityContext(String(agent.session.id))?.botId
+          if (botId === 'bot-ts-1') {
+            notifyBot1Entered()
+            await bot1Gate
+          }
+          return 'ok'
+        }),
+      })
+
+      const tickPromise = dreaming.tick()
+      await bot1Entered
+      // Simulate bot-ts-1 taking 56 minutes before bot-ts-2 dequeues
+      vi.setSystemTime(t0356)
+      releaseBot1()
+      await tickPromise
+
+      expect(store.getDreamState('bot-ts-1')?.lastDreamAtMs).toBe(t0300.getTime())
+      expect(store.getDreamState('bot-ts-2')?.lastDreamAtMs).toBe(t0356.getTime())
+      await dreaming.stop()
+    } finally {
+      vi.useRealTimers()
+      store.close()
+    }
+  })
+
+  it('drops stale cross-day queued bots, skips bots disabled while queued, and halts queued bots on pauseDispatch() or stop()', async () => {
+    const runScenario = async (mode: 'pause' | 'stop' | 'cross-day' | 'disabled') => {
+      const dataDir = makeTempDir(`workmate-guard-${mode}-`)
+      const workDir = makeTempDir(`workmate-guard-work-${mode}-`)
+      const store = new LarkBridgeStore(dataDir)
+      const memory = new MemoryService(dataDir, store)
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(new Date(2026, 11, 12, 3, 0, 0))
+        const botIds = ['bot-g-1', 'bot-g-2'] as const
+        const eventsBySid = new Map<string, SessionEvent[]>()
+        for (const botId of botIds) {
+          store.upsertBot({
+            id: botId,
+            name: `Bot ${botId}`,
+            enabled: true,
+            larkAppId: `cli_${botId}`,
+            larkAppSecret: `sec_${botId}`,
+            defaultWorkingDir: workDir,
+            experimental: {
+              dreaming: {
+                enabled: true,
+                scheduleTime: '03:00',
+                minNewSessions: 1,
+                deepConsolidation: false,
+              },
+              proactive: { remindersEnabled: false, autoCodeEnabled: false },
+            },
+          })
+          store.upsertManagedSession({
+            sessionId: `sess-${botId}`,
+            botId,
+            chatId: 'oc_guard',
+            routeKey: `cli_${botId}:oc_guard:1`,
+            trigger: 'mention',
+            createdAtMs: 1_700_000_000_000,
+            lastActivityMs: 1_700_000_010_000,
+          })
+          eventsBySid.set(`sess-${botId}`, makeTurnEvents(0, `需求 ${botId}`, `结论 ${botId}`))
+        }
+
+        let notifyFirstEntered!: () => void
+        const firstEntered = new Promise<void>((r) => {
+          notifyFirstEntered = r
+        })
+        let releaseFirst!: () => void
+        const firstGate = new Promise<void>((r) => {
+          releaseFirst = r
+        })
+        const ranBots: string[] = []
+
+        const dreaming = new DreamingService({
+          ctx: {
+            logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+            sessions: {
+              get: (id: string) =>
+                eventsBySid.has(id)
+                  ? ({ id, header: { cwd: workDir }, snapshotEvents: () => eventsBySid.get(id)! } as unknown as Session)
+                  : undefined,
+            },
+            get: () => undefined,
+            agents: {
+              create: vi.fn(async ({ sessionId }: { sessionId: string }) => ({
+                agent: { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'standard' } } },
+                dispose: vi.fn(async () => {}),
+              })),
+            },
+          } as unknown as Context,
+          dataDir,
+          store,
+          memory,
+          runtimes: {
+            resolveAgentLaunch: vi.fn().mockResolvedValue({
+              provider: 'mock',
+              model: 'mock-model',
+              mountPreset: vi.fn().mockResolvedValue(undefined),
+            }),
+          } as unknown as RuntimeCatalog,
+          workspaces: {
+            attachSession: vi.fn().mockResolvedValue(undefined),
+            archiveSession: vi.fn().mockResolvedValue(undefined),
+          } as unknown as WorkspaceGrouping,
+          runTurn: vi.fn(async (agent) => {
+            const botId = dreaming.getDreamingIdentityContext(String(agent.session.id))!.botId
+            ranBots.push(botId)
+            if (botId === 'bot-g-1') {
+              notifyFirstEntered()
+              await firstGate
+            }
+            return 'ok'
+          }),
+        })
+
+        const tickPromise = dreaming.tick()
+        await firstEntered
+
+        if (mode === 'pause') {
+          dreaming.pauseDispatch()
+          releaseFirst()
+          await tickPromise
+          // Subsequent ticks while paused must not drain bot-g-2
+          await dreaming.tick()
+        } else if (mode === 'stop') {
+          const stopPromise = dreaming.stop()
+          releaseFirst()
+          await Promise.all([tickPromise, stopPromise])
+        } else if (mode === 'disabled') {
+          // Disable bot-g-2 while it is queued -> secondary verification skips it cleanly
+          const bot2 = store.getBot('bot-g-2')!
+          store.upsertBot({ ...bot2, enabled: false })
+          releaseFirst()
+          await tickPromise
+        } else {
+          // Cross midnight to next day 2026-12-13 00:05 -> queued bot-g-2 from 2026-12-12 must be dropped
+          vi.setSystemTime(new Date(2026, 11, 13, 0, 5, 0))
+          releaseFirst()
+          await tickPromise
+        }
+
+        expect(ranBots).toEqual(['bot-g-1'])
+        expect(store.getDreamState('bot-g-2')).toBeUndefined()
+        await dreaming.stop()
+      } finally {
+        vi.useRealTimers()
+        store.close()
+      }
+    }
+
+    await runScenario('pause')
+    await runScenario('stop')
+    await runScenario('disabled')
+    await runScenario('cross-day')
+  })
+
+  it('does not falsely trigger an unrun 03:00 bot during daytime ticks (e.g. 15:00)', async () => {
+    const dataDir = makeTempDir('workmate-daytime-')
+    const workDir = makeTempDir('workmate-daytime-work-')
+    const store = new LarkBridgeStore(dataDir)
+    const memory = new MemoryService(dataDir, store)
+    vi.useFakeTimers()
+    try {
+      const daytime = new Date(2026, 11, 12, 15, 0, 0)
+      vi.setSystemTime(daytime)
+
+      store.upsertBot({
+        id: 'bot-daytime',
+        name: 'DaytimeBot',
+        enabled: true,
+        larkAppId: 'cli_daytime',
+        larkAppSecret: 'sec_daytime',
+        defaultWorkingDir: workDir,
+        experimental: {
+          dreaming: {
+            enabled: true,
+            scheduleTime: '03:00',
+            minNewSessions: 1,
+            deepConsolidation: false,
+          },
+          proactive: { remindersEnabled: false, autoCodeEnabled: false },
+        },
+      })
+      store.upsertManagedSession({
+        sessionId: 'sess-daytime',
+        botId: 'bot-daytime',
+        chatId: 'oc_daytime',
+        routeKey: 'cli_daytime:oc_daytime:1',
+        trigger: 'mention',
+        createdAtMs: 1_700_000_000_000,
+        lastActivityMs: 1_700_000_010_000,
+      })
+
+      const runTurn = vi.fn(async () => 'should not run')
+      const dreaming = new DreamingService({
+        ctx: {
+          logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          sessions: {
+            get: () =>
+              ({
+                id: 'sess-daytime',
+                header: { cwd: workDir },
+                snapshotEvents: () => makeTurnEvents(0, '白天需求', '白天结论'),
+              }) as unknown as Session,
+          },
+          get: () => undefined,
+          agents: { create: vi.fn() },
+        } as unknown as Context,
+        dataDir,
+        store,
+        memory,
+        runtimes: { resolveAgentLaunch: vi.fn() } as unknown as RuntimeCatalog,
+        workspaces: {
+          attachSession: vi.fn(),
+          archiveSession: vi.fn(),
+        } as unknown as WorkspaceGrouping,
+        runTurn,
+      })
+
+      await dreaming.tick()
+      await dreaming.tick(daytime)
+
+      expect(runTurn).not.toHaveBeenCalled()
+      expect(store.getDreamState('bot-daytime')).toBeUndefined()
+      await dreaming.stop()
+    } finally {
+      vi.useRealTimers()
+      store.close()
+    }
+  })
 })
