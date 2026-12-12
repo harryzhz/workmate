@@ -340,6 +340,15 @@ export function ScheduleEditorDialog({
       setError(ruleErr)
       return
     }
+    if (
+      bindingDraft.delegateCreatorIdentity &&
+      !bindingDraft.runAsUnionId?.trim() &&
+      !editSchedule?.binding.createdByUnionId?.trim()
+    ) {
+      setSection('rule')
+      setError('开启同机协作透传执行身份前，请先在「执行身份」中指定成员（无创建人记录时不会回退到管理员）')
+      return
+    }
     if (bindingDraft.enabled && bindingDraft.targets.length === 0 && !originHint) {
       setSection('notify')
       setError('请至少选择一个通知对象，或关闭飞书通知')
@@ -631,13 +640,22 @@ export function ScheduleEditorDialog({
           {(identityEnabled || Boolean(bindingDraft.delegateCreatorIdentity)) && (
             <SettingRow
               title="同机协作透传执行身份"
-              desc="开启后，本任务同机交棒或快问伙伴时将继承上述执行身份，审计标记为定时委派；跨机不透传"
+              desc="开启后，同机交棒或快问伙伴时将透传显式执行身份（指定成员或任务创建人，不回退管理员），审计标记为定时委派；跨机不透传"
             >
               <Switch
                 label="同机协作透传执行身份"
                 checked={Boolean(bindingDraft.delegateCreatorIdentity)}
                 onChange={(delegateCreatorIdentity) =>
-                  setBindingDraft((prev) => ({ ...prev, delegateCreatorIdentity }))
+                  setBindingDraft((prev) => {
+                    const nextRunAs =
+                      delegateCreatorIdentity &&
+                      !prev.runAsUnionId?.trim() &&
+                      !editSchedule?.binding.createdByUnionId?.trim() &&
+                      identityMembers.length === 1
+                        ? identityMembers[0]!.unionId
+                        : prev.runAsUnionId
+                    return { ...prev, delegateCreatorIdentity, runAsUnionId: nextRunAs }
+                  })
                 }
               />
             </SettingRow>

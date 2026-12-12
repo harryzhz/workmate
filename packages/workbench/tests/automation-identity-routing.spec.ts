@@ -965,7 +965,32 @@ describe('automation & bot-listener identity routing', () => {
       expect(ownerOnRes.status).toBe(200)
       expect(store.getScheduleBinding('sched-guarded')?.delegateCreatorIdentity).toBe(true)
 
-      // 4) Owner POST /schedules supports binding.delegateCreatorIdentity === true
+      // 4) Owner POST /schedules supports binding.delegateCreatorIdentity === true when runAsUnionId is explicit,
+      //    and rejects 400 delegate_identity_requires_explicit_member when runAsUnionId is absent/auto
+      const createMissingMemberRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'POST',
+        path: '/schedules',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          title: 'Daily Patrol Missing Member',
+          prompt: 'Run patrol',
+          timing: { kind: 'daily', daily: { time: '07:00', time_zone: 'Asia/Shanghai' } },
+          binding: {
+            enabled: true,
+            targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+            runAsUnionId: 'auto',
+            delegateCreatorIdentity: true,
+          },
+        },
+      })
+      expect(createMissingMemberRes.status).toBe(400)
+      expect(createMissingMemberRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_requires_explicit_member',
+      })
+      expect(createAndBindCalls).toHaveLength(0)
+
       const createRes = await dispatchLarkApiRequest(ctx, manager, {
         method: 'POST',
         path: '/schedules',
@@ -989,6 +1014,98 @@ describe('automation & bot-listener identity routing', () => {
         runAsUnionId: 'on_alice',
         delegateCreatorIdentity: true,
       })
+
+      // 4b) Owner PUT /schedules/:id rejects 400 when merged state enables delegation with neither runAsUnionId nor createdByUnionId
+      store.upsertScheduleBinding({
+        scheduleId: 'sched-unowned',
+        enabled: true,
+        targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      const putEnableWithoutMemberRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(putEnableWithoutMemberRes.status).toBe(400)
+      expect(putEnableWithoutMemberRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_requires_explicit_member',
+      })
+      expect(store.getScheduleBinding('sched-unowned')?.delegateCreatorIdentity).toBeUndefined()
+
+      // Setting explicit runAsUnionId alongside delegateCreatorIdentity: true succeeds
+      const putEnableWithRunAsRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          runAsUnionId: 'alice',
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(putEnableWithRunAsRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-unowned')).toMatchObject({
+        runAsUnionId: 'on_alice',
+        delegateCreatorIdentity: true,
+      })
+
+      // Clearing runAsUnionId while keeping delegateCreatorIdentity active (omitted or true) returns 400 and preserves runAsUnionId
+      const putClearRunAsWhileDelegatedRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          runAsUnionId: '',
+        },
+      })
+      expect(putClearRunAsWhileDelegatedRes.status).toBe(400)
+      expect(putClearRunAsWhileDelegatedRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_requires_explicit_member',
+      })
+      expect(store.getScheduleBinding('sched-unowned')).toMatchObject({
+        runAsUnionId: 'on_alice',
+        delegateCreatorIdentity: true,
+      })
+
+      // Simultaneously clearing runAsUnionId AND turning delegateCreatorIdentity off succeeds
+      const putClearBothRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          runAsUnionId: '',
+          delegateCreatorIdentity: false,
+        },
+      })
+      expect(putClearBothRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-unowned')?.runAsUnionId).toBeUndefined()
+      expect(store.getScheduleBinding('sched-unowned')?.delegateCreatorIdentity).toBeUndefined()
 
       // 5) Agent endpoints POST /agent/schedules and PATCH /agent/schedules/:id reject delegateCreatorIdentity: true with 403
       const agentPostRes = await dispatchLarkApiRequest(ctx, manager, {

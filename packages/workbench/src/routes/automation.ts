@@ -13,6 +13,9 @@ import type {
 import { evaluateAdminCliAccess } from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
+const DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR =
+  '开启同机协作透传执行身份时，须显式指定执行身份或具备任务创建人记录（不会自动回退到智能体管理员）'
+
 export const automationRoutes: readonly LarkRouteDefinition[] = [
   // ── Schedules ──────────────────────────────────────────────────────────
   {
@@ -65,6 +68,16 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         rawRunAs && rawRunAs.toLowerCase() !== 'auto' && rawRunAs.toLowerCase() !== 'none'
           ? manager.identity?.findMember(rawRunAs)?.unionId ?? rawRunAs
           : undefined
+      if (rawBinding?.delegateCreatorIdentity === true && !normalizedRunAs) {
+        return ok(
+          {
+            ok: false,
+            code: 'delegate_identity_requires_explicit_member',
+            error: DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR,
+          },
+          400,
+        )
+      }
       const bindingEnabled = rawBinding?.enabled === true
       const created = await manager.schedules.createAndBind({
         title,
@@ -188,6 +201,35 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           typeof body.delegateCreatorIdentity !== 'boolean'
         ) {
           delete nextPayload.delegateCreatorIdentity
+        }
+        const existing = manager.store.getScheduleBinding(params.scheduleId!)
+        const effectiveDelegate = Object.prototype.hasOwnProperty.call(
+          nextPayload,
+          'delegateCreatorIdentity',
+        )
+          ? nextPayload.delegateCreatorIdentity === true
+          : existing?.delegateCreatorIdentity === true
+        const effectiveRunAs =
+          (Object.prototype.hasOwnProperty.call(nextPayload, 'runAsUnionId')
+            ? typeof nextPayload.runAsUnionId === 'string'
+              ? nextPayload.runAsUnionId.trim()
+              : ''
+            : existing?.runAsUnionId?.trim()) || ''
+        const effectiveCreatedBy =
+          (Object.prototype.hasOwnProperty.call(nextPayload, 'createdByUnionId')
+            ? typeof nextPayload.createdByUnionId === 'string'
+              ? nextPayload.createdByUnionId.trim()
+              : ''
+            : existing?.createdByUnionId?.trim()) || ''
+        if (effectiveDelegate && !effectiveRunAs && !effectiveCreatedBy) {
+          return ok(
+            {
+              ok: false,
+              code: 'delegate_identity_requires_explicit_member',
+              error: DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR,
+            },
+            400,
+          )
         }
       }
       const saved = manager.store.upsertScheduleBinding(nextPayload)

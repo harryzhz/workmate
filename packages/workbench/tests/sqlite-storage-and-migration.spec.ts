@@ -1344,4 +1344,79 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       store2.close()
     }
   })
+
+  it('preserves schedule_bindings identity and delegateCreatorIdentity columns across exportDbToV3Json and rollbackDbFromJson round-trip', () => {
+    const dir = makeTempDir('workmate-sched-roundtrip-')
+    const backupJsonPath = join(dir, 'backup-v3.json')
+
+    const store1 = new LarkBridgeStore(dir)
+    try {
+      store1.upsertScheduleBinding({
+        scheduleId: 'sched-delegated',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'thread',
+        notifyOn: 'always',
+        sendIntermediateMessages: true,
+        skipNonWorkdays: true,
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        runAsUnionId: 'on_bob',
+        delegateCreatorIdentity: true,
+      })
+      store1.upsertScheduleBinding({
+        scheduleId: 'sched-default-off',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+        createdByUnionId: 'on_charlie',
+        createdByName: 'Charlie',
+      })
+
+      const exported = exportDbToV3Json(store1.db, dir)
+      expect(exported.scheduleBindings).toHaveLength(2)
+      writeFileSync(backupJsonPath, JSON.stringify(exported, null, 2), 'utf8')
+    } finally {
+      store1.close()
+    }
+
+    // Rebuild SQLite from exported JSON via rollbackDbFromJson (exercises importParsedStateIntoDb)
+    const rollback = rollbackDbFromJson(dir, backupJsonPath)
+    expect(rollback.mode).toBe('rebuild_sqlite')
+    expect(rollback.verification?.ok).toBe(true)
+
+    const storeAfter = new LarkBridgeStore(dir)
+    try {
+      const delegated = storeAfter.getScheduleBinding('sched-delegated')
+      expect(delegated).toEqual({
+        scheduleId: 'sched-delegated',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'thread',
+        notifyOn: 'always',
+        sendIntermediateMessages: true,
+        skipNonWorkdays: true,
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        runAsUnionId: 'on_bob',
+        delegateCreatorIdentity: true,
+      })
+
+      const defaultOff = storeAfter.getScheduleBinding('sched-default-off')
+      expect(defaultOff).toEqual({
+        scheduleId: 'sched-default-off',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+        sendIntermediateMessages: false,
+        createdByUnionId: 'on_charlie',
+        createdByName: 'Charlie',
+      })
+      expect(defaultOff?.delegateCreatorIdentity).toBeUndefined()
+    } finally {
+      storeAfter.close()
+    }
+  })
 })
