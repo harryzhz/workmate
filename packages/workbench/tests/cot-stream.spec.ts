@@ -410,6 +410,135 @@ describe('TurnCotController & closeOrphanCotBubble', () => {
     expect(noticeEvent).toBeDefined()
     expect(raceController.isSettled).toBe(true)
   })
+
+  it('redacts split streaming reasoning deltas while preserving spacing and redacting tool/notice events', async () => {
+    const mock = createMockCotTransport()
+    const controller = new TurnCotController({
+      transport: mock.transport,
+      chatId: 'oc_chat_1',
+      chatType: 'group',
+      replyMode: 'reply',
+      messageId: 'om_msg_redact',
+      threadKey: 'sess-redact',
+      runId: 'run-redact',
+      toolResultEnabled: true,
+      flushIntervalMs: 20,
+    })
+
+    // Stream deltas split mid-token across flushes, plus inter-word spaces that must not collapse
+    controller.push({
+      type: 'reasoning-delta',
+      blockKey: 'b-redact',
+      stepKey: '1:1',
+      text: 'Hello ',
+    })
+    controller.push({
+      type: 'reasoning-delta',
+      blockKey: 'b-redact',
+      stepKey: '1:1',
+      text: 'world, auth Bear',
+    })
+    await sleep(30)
+    controller.push({
+      type: 'reasoning-delta',
+      blockKey: 'b-redact',
+      stepKey: '1:1',
+      text: 'er secret_stream_123 | key sk-12345',
+    })
+    await sleep(30)
+    controller.push({
+      type: 'reasoning-delta',
+      blockKey: 'b-redact',
+      stepKey: '1:1',
+      text: '67890abcd | url?tok',
+    })
+    await sleep(30)
+    controller.push({
+      type: 'reasoning-delta',
+      blockKey: 'b-redact',
+      stepKey: '1:1',
+      text: 'en=tok_stream_456&ok=1 | mail alice.w',
+    })
+    await sleep(30)
+    controller.push({
+      type: 'reasoning-delta',
+      blockKey: 'b-redact',
+      stepKey: '1:1',
+      text: 'ang@example.com | tel 138001',
+    })
+    await sleep(30)
+    controller.push({
+      type: 'reasoning-delta',
+      blockKey: 'b-redact',
+      stepKey: '1:1',
+      text: '38000',
+    })
+    controller.push({ type: 'reasoning-block-end', blockKey: 'b-redact' })
+
+    controller.push({
+      type: 'tool-call',
+      callId: 'tc_redact_1',
+      name: 'bash',
+      arguments: JSON.stringify({
+        command: 'curl -H "Authorization: Bearer secret_tool_789" https://api.example.com?token=tok_tool_000',
+        api_key: 'key_tool_111',
+      }),
+    })
+    controller.push({
+      type: 'tool-result',
+      callId: 'tc_redact_1',
+      output: 'owner=user@example.com phone=13900139000 token="tok_result_222"',
+      isError: false,
+    })
+
+    await controller.finish('interrupted', {
+      notice: '中断于 Bearer secret_notice_333',
+    })
+
+    const allEvents = mock.appended.flatMap((b) => b.events)
+    const serializedAll = JSON.stringify(allEvents)
+    for (const leaked of [
+      'secret_stream_123',
+      '1234567890abcd',
+      'tok_stream_456',
+      'alice.wang@example.com',
+      '13800138000',
+      'secret_tool_789',
+      'tok_tool_000',
+      'key_tool_111',
+      'user@example.com',
+      '13900139000',
+      'tok_result_222',
+      'secret_notice_333',
+    ]) {
+      expect(serializedAll).not.toContain(leaked)
+    }
+
+    const reasoningDeltas = allEvents
+      .filter((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')
+      .map((e) => JSON.parse(e.content) as { messageId: string; delta: string })
+    const streamMessageId = reasoningDeltas[0]!.messageId
+    const streamedReasoning = reasoningDeltas
+      .filter((d) => d.messageId === streamMessageId)
+      .map((d) => d.delta)
+      .join('')
+    expect(streamedReasoning).toBe(
+      'Hello world, auth Bearer [REDACTED] | key sk-[REDACTED] | url?[REDACTED_SECRET]&ok=1 | mail [已脱敏邮箱] | tel [已脱敏号码]',
+    )
+
+    const toolStart = allEvents.find((e) => e.event_type === 'TOOL_CALL_START')
+    expect(toolStart).toBeDefined()
+    expect((JSON.parse(toolStart!.content) as { title: string }).title).toContain(
+      '执行命令 · curl -H "Authorization: Bearer [REDACTED]"',
+    )
+
+    const toolResult = allEvents.find((e) => e.event_type === 'TOOL_CALL_RESULT')
+    expect(toolResult).toBeDefined()
+    const toolResultOuter = JSON.parse(toolResult!.content) as { content: string }
+    expect((JSON.parse(toolResultOuter.content) as { code: string }).code).toBe(
+      'owner=[已脱敏邮箱] phone=[已脱敏号码] token="[REDACTED_SECRET]"',
+    )
+  })
 })
 
 describe('/cot slash command, SQLite v12 migration, and turn-runner event forwarding', () => {

@@ -125,14 +125,37 @@ export type LarkApprovalResolutionStatus =
   | 'timed_out'
   | 'cancelled'
 
-export function redactSecretsAndPii(raw: string): string {
+const BEARER_SECRET_RE = /\bBearer\s+[^\s"'`\\]+/gi
+const JSON_SECRET_FIELD_RE =
+  /("(?:token|api[_-]?key|secret|password)"\s*:\s*)"(?:[^"\\]|\\.)+(?:"|$)/gi
+const QUOTED_SECRET_KV_RE =
+  /\b((?:token|api[_-]?key|secret|password)\s*[=:]\s*)(?:("(?:[^"\\\r\n]|\\.)+(?:"|$))|('[^'\r\n]+(?:'|$))|(\\"[^"\\\r\n]+(?:\\"|$)))/gi
+const PLAIN_SECRET_KV_RE = /\b(?:token|api[_-]?key|secret|password)\s*[=:]\s*[^\s"'`&\\]+/gi
+const SK_SECRET_RE = /\bsk-[A-Za-z0-9_-]{10,}\b/g
+const EMAIL_PII_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
+const CN_MOBILE_PII_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g
+
+/**
+ * Redacts common credentials and PII while preserving leading/trailing whitespace,
+ * quote delimiters, and escaped JSON quotes (`\"`).
+ */
+export function redactSecretsAndPiiPreservingWhitespace(raw: string): string {
   return raw
-    .trim()
-    .replace(/\bBearer\s+[^\s"'`]+/gi, 'Bearer [REDACTED]')
-    .replace(/\b(?:token|api[_-]?key|secret|password)\s*[=:]\s*[^\s"'`&]+/gi, '[REDACTED_SECRET]')
-    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, 'sk-[REDACTED]')
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[已脱敏邮箱]')
-    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[已脱敏号码]')
+    .replace(BEARER_SECRET_RE, 'Bearer [REDACTED]')
+    .replace(JSON_SECRET_FIELD_RE, '$1"[REDACTED_SECRET]"')
+    .replace(QUOTED_SECRET_KV_RE, (_match, prefix: string, dbl?: string, sgl?: string) => {
+      if (dbl) return `${prefix}"[REDACTED_SECRET]"`
+      if (sgl) return `${prefix}'[REDACTED_SECRET]'`
+      return `${prefix}\\"[REDACTED_SECRET]\\"`
+    })
+    .replace(PLAIN_SECRET_KV_RE, '[REDACTED_SECRET]')
+    .replace(SK_SECRET_RE, 'sk-[REDACTED]')
+    .replace(EMAIL_PII_RE, '[已脱敏邮箱]')
+    .replace(CN_MOBILE_PII_RE, '[已脱敏号码]')
+}
+
+export function redactSecretsAndPii(raw: string): string {
+  return redactSecretsAndPiiPreservingWhitespace(raw).trim()
 }
 
 export function sanitizeApprovalReasonForCard(raw: string, maxLen = 360): string {

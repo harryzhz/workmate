@@ -7,6 +7,7 @@ import {
   buildCotToolCallEvents,
   buildCotToolResultEvents,
   createCotEvent,
+  redactCotStreamingChunk,
   resolveCotPlacement,
   splitCotTextChunks,
   type CotEventPayload,
@@ -320,8 +321,11 @@ export class TurnCotController {
     if (!stream || !stream.pendingText) return
     if (!stream.started && !stream.pendingText.trim()) return
 
-    const text = stream.pendingText
-    stream.pendingText = ''
+    const { emit, carry } = redactCotStreamingChunk(stream.pendingText, { flushAll: false })
+    if (!emit) return
+    if (!stream.started && !emit.trim()) return
+
+    stream.pendingText = carry
     const ts = Date.now()
     const batch: CotEventPayload[] = []
 
@@ -333,13 +337,13 @@ export class TurnCotController {
       )
     }
 
-    const chunks = splitCotTextChunks(text, COT_TEXT_CHUNK_CHARS, COT_MAX_TEXT_CHARS)
+    const chunks = splitCotTextChunks(emit, COT_TEXT_CHUNK_CHARS, COT_MAX_TEXT_CHARS)
     for (const chunk of chunks) {
       batch.push(
         createCotEvent('REASONING_MESSAGE_CONTENT', { messageId: stream.messageId, delta: chunk }, ts),
       )
     }
-    stream.emittedChars += text.length
+    stream.emittedChars += emit.length
     this.enqueue(batch)
   }
 
@@ -354,7 +358,8 @@ export class TurnCotController {
     const stream = this.openStream
     if (!stream) return
     this.openStream = undefined
-    if (stream.pendingText && (stream.started || stream.pendingText.trim())) {
+    const { emit } = redactCotStreamingChunk(stream.pendingText, { flushAll: true })
+    if (emit && (stream.started || emit.trim())) {
       const ts = Date.now()
       const batch: CotEventPayload[] = []
       if (!stream.started) {
@@ -368,7 +373,7 @@ export class TurnCotController {
           ),
         )
       }
-      for (const chunk of splitCotTextChunks(stream.pendingText, COT_TEXT_CHUNK_CHARS, COT_MAX_TEXT_CHARS)) {
+      for (const chunk of splitCotTextChunks(emit, COT_TEXT_CHUNK_CHARS, COT_MAX_TEXT_CHARS)) {
         batch.push(
           createCotEvent('REASONING_MESSAGE_CONTENT', { messageId: stream.messageId, delta: chunk }, ts),
         )

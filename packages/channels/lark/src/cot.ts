@@ -1,3 +1,5 @@
+import { redactSecretsAndPii, redactSecretsAndPiiPreservingWhitespace } from './cards.js'
+
 export const COT_REQUEST_TIMEOUT_MS = 15_000
 export const COT_MAX_EVENTS_PER_BATCH = 50
 export const COT_TEXT_CHUNK_CHARS = 3_500
@@ -6,6 +8,20 @@ export const COT_TOOL_ARGS_MAX_CHARS = 600
 export const COT_TOOL_RESULT_MAX_CHARS = 800
 export const COT_TOOL_TITLE_SUBJECT_MAX_CHARS = 80
 export const COT_SUBJECT_MAX_CHARS = 1_000
+export const COT_STREAM_TOKEN_HOLDBACK_MAX_CHARS = 96
+export const COT_STREAM_SECRET_HOLDBACK_MAX_CHARS = 512
+
+const COT_SENSITIVE_ARG_KEY_RE = /^(?:token|api[_-]?key|secret|password)$/i
+const MAX_COT_ARGS_JSON_DEPTH = 16
+
+const COT_STREAM_SECRET_TAIL_PATTERNS: readonly RegExp[] = [
+  /\bBearer(?:\s+[^\s"'`\\]*)?$/i,
+  /"(?:token|api[_-]?key|secret|password)"(?:\s*:\s*(?:"(?:[^"\\]|\\.)*)?|\s*)?$/i,
+  /\b(?:token|api[_-]?key|secret|password)(?:\s*[=:]\s*(?:"(?:[^"\\\r\n]|\\.)*|'[^'\r\n]*|\\"[^"\\\r\n]*|[^\s"'`&\\]*)|\s*)?$/i,
+  /\bsk-[A-Za-z0-9_-]*$/,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*$/,
+]
+const COT_STREAM_ASCII_FRAGMENT_TAIL_RE = /"?[A-Za-z0-9_%+-][A-Za-z0-9._%+-]*$/
 
 export interface CotEventPayload {
   readonly event_type: string
@@ -177,8 +193,10 @@ export function extractCotToolSubject(rawArgs: unknown): CotToolSubject {
   }
 
   if (!full) return { display: '', full: '' }
-  const boundedFull = truncateCotText(full, COT_SUBJECT_MAX_CHARS)
-  const display = truncateCotText(full, COT_TOOL_TITLE_SUBJECT_MAX_CHARS)
+  const safeFull = redactSecretsAndPii(full)
+  if (!safeFull) return { display: '', full: '' }
+  const boundedFull = truncateCotText(safeFull, COT_SUBJECT_MAX_CHARS)
+  const display = truncateCotText(safeFull, COT_TOOL_TITLE_SUBJECT_MAX_CHARS)
   return { display, full: boundedFull }
 }
 
@@ -231,7 +249,9 @@ export function resolveCotToolMeta(toolName: string): CotToolMeta {
 
 export function formatCotToolTitle(toolName: string, subjectDisplay: string): string {
   const meta = resolveCotToolMeta(toolName)
-  return subjectDisplay ? `${meta.label} · ${subjectDisplay}` : meta.label
+  const safeLabel = redactSecretsAndPii(meta.label) || '调用工具'
+  const safeSubject = subjectDisplay ? redactSecretsAndPii(subjectDisplay) : ''
+  return safeSubject ? `${safeLabel} · ${safeSubject}` : safeLabel
 }
 
 export function resolveCotResultLanguage(
@@ -294,12 +314,107 @@ export function buildCotPrologueEvents(
   ]
 }
 
+export interface CotStreamingRedactionResult {
+  readonly emit: string
+  readonly carry: string
+}
+
+function findCotStreamHoldbackStart(text: string): number {
+  if (!text) return 0
+  const tailOffset = Math.max(0, text.length - COT_STREAM_SECRET_HOLDBACK_MAX_CHARS)
+  const tail = text.slice(tailOffset)
+
+  let holdbackStart = text.length
+  let exceededSecretLimit = false
+  for (const pattern of COT_STREAM_SECRET_TAIL_PATTERNS) {
+    const match = pattern.exec(tail)
+    if (!match) continue
+    if (tailOffset > 0 && match.index === 0) {
+      exceededSecretLimit = true
+      continue
+    }
+    holdbackStart = Math.min(holdbackStart, tailOffset + match.index)
+  }
+  if (exceededSecretLimit && holdbackStart === text.length) {
+    return text.length
+  }
+
+  const asciiMatch = COT_STREAM_ASCII_FRAGMENT_TAIL_RE.exec(tail)
+  if (asciiMatch && asciiMatch[0].length <= COT_STREAM_TOKEN_HOLDBACK_MAX_CHARS) {
+    if (!(tailOffset > 0 && asciiMatch.index === 0)) {
+      holdbackStart = Math.min(holdbackStart, tailOffset + asciiMatch.index)
+    }
+  }
+  return holdbackStart
+}
+
+/**
+ * Redacts a buffered streaming CoT reasoning chunk while preserving leading/trailing
+ * whitespace and holding back potentially incomplete trailing secrets or PII until
+ * the next delta or final flush (`flushAll: true`).
+ */
+export function redactCotStreamingChunk(
+  buffered: string,
+  options: { readonly flushAll?: boolean } = {},
+): CotStreamingRedactionResult {
+  if (!buffered) return { emit: '', carry: '' }
+  if (options.flushAll) {
+    return {
+      emit: redactSecretsAndPiiPreservingWhitespace(buffered),
+      carry: '',
+    }
+  }
+  const cutIndex = findCotStreamHoldbackStart(buffered)
+  const safePrefix = buffered.slice(0, cutIndex)
+  const carry = buffered.slice(cutIndex)
+  return {
+    emit: safePrefix ? redactSecretsAndPiiPreservingWhitespace(safePrefix) : '',
+    carry,
+  }
+}
+
+function redactCotJsonValue(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') {
+    return redactSecretsAndPiiPreservingWhitespace(value)
+  }
+  if (depth >= MAX_COT_ARGS_JSON_DEPTH || !value || typeof value !== 'object') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactCotJsonValue(item, depth + 1))
+  }
+  const next: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (COT_SENSITIVE_ARG_KEY_RE.test(key) && typeof item === 'string' && item.length > 0) {
+      next[key] = '[REDACTED_SECRET]'
+      continue
+    }
+    next[key] = redactCotJsonValue(item, depth + 1)
+  }
+  return next
+}
+
+function redactCotToolArgs(rawArgs: string): string {
+  const trimmed = rawArgs.trim()
+  if (!trimmed || trimmed === '{}') return trimmed
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      return JSON.stringify(redactCotJsonValue(parsed))
+    } catch {
+      // Fall back to text redaction for truncated or non-JSON argument payloads.
+    }
+  }
+  return redactSecretsAndPii(trimmed)
+}
+
 export function buildCotReasoningMessageEvents(
   messageId: string,
   text: string,
   timestamp = Date.now(),
 ): CotEventPayload[] {
-  const chunks = splitCotTextChunks(text)
+  const safeText = redactSecretsAndPii(text)
+  const chunks = splitCotTextChunks(safeText)
   if (chunks.length === 0) return []
   return [
     createCotEvent('REASONING_MESSAGE_START', { messageId, role: 'reasoning' }, timestamp),
@@ -320,7 +435,7 @@ export function buildCotToolCallEvents(input: {
   const ts = input.timestamp ?? Date.now()
   const meta = resolveCotToolMeta(input.toolName)
   const subject = extractCotToolSubject(input.args)
-  const boundedArgs = truncateCotText(input.args, COT_TOOL_ARGS_MAX_CHARS)
+  const boundedArgs = truncateCotText(redactCotToolArgs(input.args), COT_TOOL_ARGS_MAX_CHARS)
   const resultLanguage = resolveCotResultLanguage(input.toolName, subject.full)
 
   const events: CotEventPayload[] = [
@@ -369,7 +484,7 @@ export function buildCotToolResultEvents(input: {
     : {
         type: 'code',
         ...(input.language ? { language: input.language } : {}),
-        code: truncateCotText(trimmed, COT_TOOL_RESULT_MAX_CHARS),
+        code: truncateCotText(redactSecretsAndPii(trimmed), COT_TOOL_RESULT_MAX_CHARS),
       }
   return [
     createCotEvent(

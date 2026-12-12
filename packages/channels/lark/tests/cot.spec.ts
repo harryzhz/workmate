@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   COT_MAX_TEXT_CHARS,
   COT_TEXT_CHUNK_CHARS,
+  COT_TOOL_ARGS_MAX_CHARS,
+  COT_TOOL_RESULT_MAX_CHARS,
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
   buildCotFinishEvents,
@@ -15,6 +17,7 @@ import {
   formatCotToolTitle,
   isCotAlreadyTerminalResponse,
   parseSlashCommand,
+  redactCotStreamingChunk,
   resolveCotPlacement,
   resolveCotResultLanguage,
   resolveCotToolMeta,
@@ -247,6 +250,152 @@ describe('Feishu native CoT protocol helpers', () => {
       true,
     )
     expect(isCotAlreadyTerminalResponse({ code: 99991663, msg: 'invalid token' })).toBe(false)
+  })
+
+  it('redacts secrets and PII across reasoning, tool title/args, tool results, interrupted notices, and streaming chunks', () => {
+    // 1. buildCotReasoningMessageEvents redacts credentials & PII before chunking
+    const reasoningEvents = buildCotReasoningMessageEvents(
+      'r-redact',
+      '排查 Bearer secret_abc token=tok_demo_123 api_key="key_demo_456" sk-1234567890abcd user@example.com 13800138000',
+      2001,
+    )
+    const reasoningText = reasoningEvents
+      .filter((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')
+      .map((e) => (JSON.parse(e.content) as { delta: string }).delta)
+      .join('')
+    expect(reasoningText).toContain('Bearer [REDACTED]')
+    expect(reasoningText).toContain('[REDACTED_SECRET]')
+    expect(reasoningText).toContain('api_key="[REDACTED_SECRET]"')
+    expect(reasoningText).toContain('sk-[REDACTED]')
+    expect(reasoningText).toContain('[已脱敏邮箱]')
+    expect(reasoningText).toContain('[已脱敏号码]')
+    expect(reasoningText).not.toContain('secret_abc')
+    expect(reasoningText).not.toContain('tok_demo_123')
+    expect(reasoningText).not.toContain('key_demo_456')
+    expect(reasoningText).not.toContain('1234567890abcd')
+    expect(reasoningText).not.toContain('user@example.com')
+    expect(reasoningText).not.toContain('13800138000')
+
+    // 2. buildCotToolCallEvents keeps JSON title extraction intact while redacting title and args
+    const toolCall = buildCotToolCallEvents({
+      toolCallId: 'call-redact-1',
+      toolName: 'bash',
+      args: JSON.stringify({
+        command:
+          'curl -H "Authorization: Bearer secret_abc" "https://api.example.com?token=tok_demo_123" && echo user@example.com 13800138000',
+        api_key: 'key_demo_456',
+        password: 'pwd_demo_789',
+        page_token: 'pt_keep_me',
+      }),
+      parentMessageId: 'r-redact',
+      timestamp: 2002,
+    })
+    const startPayload = JSON.parse(toolCall.events[0]!.content) as { title: string }
+    const argsPayload = JSON.parse(toolCall.events[1]!.content) as { delta: string }
+    expect(startPayload.title).toContain('执行命令 · curl -H "Authorization: Bearer [REDACTED]"')
+    expect(startPayload.title).not.toContain('secret_abc')
+    expect(startPayload.title).not.toContain('tok_demo_123')
+    expect(startPayload.title).not.toContain('user@example.com')
+    expect(startPayload.title).not.toContain('13800138000')
+
+    const parsedArgs = JSON.parse(argsPayload.delta) as Record<string, string>
+    expect(parsedArgs.api_key).toBe('[REDACTED_SECRET]')
+    expect(parsedArgs.password).toBe('[REDACTED_SECRET]')
+    expect(parsedArgs.page_token).toBe('pt_keep_me')
+    expect(parsedArgs.command).toContain('Bearer [REDACTED]')
+    expect(parsedArgs.command).toContain('[REDACTED_SECRET]')
+    expect(parsedArgs.command).toContain('[已脱敏邮箱]')
+    expect(parsedArgs.command).toContain('[已脱敏号码]')
+    expect(argsPayload.delta).not.toContain('secret_abc')
+    expect(argsPayload.delta).not.toContain('key_demo_456')
+    expect(argsPayload.delta).not.toContain('pwd_demo_789')
+
+    // Redact before truncating so secrets straddling the 600-char args limit never leak half-plaintext
+    const straddlingArgs = JSON.stringify({
+      command: `echo ${'x'.repeat(COT_TOOL_ARGS_MAX_CHARS - 25)} Bearer secret_straddle_999`,
+    })
+    const longToolCall = buildCotToolCallEvents({
+      toolCallId: 'call-redact-long',
+      toolName: 'bash',
+      args: straddlingArgs,
+      timestamp: 2003,
+    })
+    const longArgsDelta = (JSON.parse(longToolCall.events[1]!.content) as { delta: string }).delta
+    expect(longArgsDelta.length).toBeLessThanOrEqual(COT_TOOL_ARGS_MAX_CHARS)
+    expect(longArgsDelta).not.toContain('secret_straddle')
+
+    // 3. buildCotToolResultEvents redacts before truncating at COT_TOOL_RESULT_MAX_CHARS
+    // Position the 11-digit phone number at offset 792 so it straddles the 800-char boundary
+    // before redaction, proving redaction happens prior to truncation.
+    const resultPrefix = 'a'.repeat(COT_TOOL_RESULT_MAX_CHARS - 8)
+    const rawResult = `${resultPrefix}13800138000 user@example.com Bearer secret_tail_abc`
+    const resultEvents = buildCotToolResultEvents({
+      toolCallId: 'call-redact-1',
+      result: rawResult,
+      includeResult: true,
+      language: 'bash',
+      timestamp: 2004,
+    })
+    const resultOuter = JSON.parse(resultEvents[0]!.content) as { content: string }
+    const resultInner = JSON.parse(resultOuter.content) as { code: string }
+    expect(resultInner.code.length).toBeLessThanOrEqual(COT_TOOL_RESULT_MAX_CHARS)
+    expect(resultInner.code).toContain('[已脱敏号码]')
+    expect(resultInner.code).not.toContain('13800138000')
+    expect(resultInner.code).not.toContain('138001')
+    expect(resultInner.code).not.toContain('user@example.com')
+    expect(resultInner.code).not.toContain('secret_tail')
+
+    // 4. buildCotFinishEvents redacts interruptedNotice via buildCotReasoningMessageEvents
+    const finishEvents = buildCotFinishEvents({
+      threadId: 'thread-1',
+      runId: 'run-1',
+      lastReasoningId: 'r-redact',
+      status: 'error',
+      interruptedNotice: '请求失败：Bearer secret_err user@example.com 13800138000',
+      timestamp: 2005,
+    })
+    const noticeText = finishEvents
+      .filter((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')
+      .map((e) => (JSON.parse(e.content) as { delta: string }).delta)
+      .join('')
+    expect(noticeText).toBe('请求失败：Bearer [REDACTED] [已脱敏邮箱] [已脱敏号码]')
+
+    // 5. redactCotStreamingChunk holds back split trailing secrets/PII and preserves spacing
+    const step1 = redactCotStreamingChunk('Checking header: Bearer sec')
+    expect(step1).toEqual({ emit: 'Checking header: ', carry: 'Bearer sec' })
+    const step2 = redactCotStreamingChunk(`${step1.carry}ret_abc and 138001`)
+    expect(step2).toEqual({ emit: 'Bearer [REDACTED] and ', carry: '138001' })
+    const step3 = redactCotStreamingChunk(`${step2.carry}38000 done`, { flushAll: true })
+    expect(step3).toEqual({ emit: '[已脱敏号码] done', carry: '' })
+
+    // Split JSON secret key across chunks and avoid false positive on split 13-digit numeric IDs
+    const jsonStep1 = redactCotStreamingChunk('payload {"api_k')
+    expect(jsonStep1).toEqual({ emit: 'payload {', carry: '"api_k' })
+    const jsonStep2 = redactCotStreamingChunk(`${jsonStep1.carry}ey": "key_split_789"} ok`)
+    expect(jsonStep2).toEqual({ emit: '"api_key": "[REDACTED_SECRET]"} ', carry: 'ok' })
+
+    const idStep1 = redactCotStreamingChunk('id=138001')
+    const idStep2 = redactCotStreamingChunk(`${idStep1.carry}3800099 `, { flushAll: false })
+    expect(`${idStep1.emit}${idStep2.emit}${idStep2.carry}`).toBe('id=1380013800099 ')
+
+    // Truncated JSON args fallback still extracts redacted title and leaves zero plaintext
+    const truncatedTool = buildCotToolCallEvents({
+      toolCallId: 'call-redact-trunc',
+      toolName: 'bash',
+      args: '{"command":"curl -H \\"Authorization: Bearer secret_trunc_123\\"","token":"tok_trunc_456',
+      timestamp: 2006,
+    })
+    const truncStart = JSON.parse(truncatedTool.events[0]!.content) as { title: string }
+    const truncArgs = JSON.parse(truncatedTool.events[1]!.content) as { delta: string }
+    expect(truncStart.title).toBe('执行命令 · curl -H "Authorization: Bearer [REDACTED]"')
+    expect(truncArgs.delta).not.toContain('secret_trunc_123')
+    expect(truncArgs.delta).not.toContain('tok_trunc_456')
+
+    // Bounded holdback: an overlong secret beyond the secret holdback cap flushes safely
+    const hugeBearer = `Bearer ${'a'.repeat(600)}`
+    const boundedRes = redactCotStreamingChunk(hugeBearer)
+    expect(boundedRes.carry).toBe('')
+    expect(boundedRes.emit).toBe('Bearer [REDACTED]')
   })
 })
 
