@@ -33,6 +33,8 @@ export interface ResolveOriginHumanInput {
   readonly sourceHumanOpenId?: string
   readonly sourceHumanUnionId?: string
   readonly sourceHumanName?: string
+  readonly delegatedFromSchedule?: boolean
+  readonly skipThreadHistoryFallback?: boolean
 }
 
 /**
@@ -107,12 +109,16 @@ export class OriginHumanResolver {
       }
     }
 
+    const scheduleFlag =
+      input.delegatedFromSchedule === true ? ({ delegatedFromSchedule: true } as const) : {}
+
     // Same bot app scope: source open_id is already valid directly.
     if (input.sourceBotId === input.targetBotId && cleanSourceOpenId) {
       return {
         openId: cleanSourceOpenId,
         ...(resolvedName ? { name: resolvedName } : {}),
         ...(unionId ? { unionId } : {}),
+        ...scheduleFlag,
       }
     }
 
@@ -126,6 +132,7 @@ export class OriginHumanResolver {
             openId: mapped.openId.trim(),
             ...(name ? { name } : {}),
             unionId,
+            ...scheduleFlag,
           }
         }
       } catch {
@@ -134,7 +141,14 @@ export class OriginHumanResolver {
     }
 
     // 3. Fallback: inspect the target bot's own thread history.
-    if (input.threadRef && this.connections) {
+    // Skip for schedule-delegated or automation-originated dispatches so an unrelated human
+    // who spoke earlier in the thread cannot leak their identity into an automated turn.
+    if (
+      !input.delegatedFromSchedule &&
+      !input.skipThreadHistoryFallback &&
+      input.threadRef &&
+      this.connections
+    ) {
       const targetTransport = this.connections.getTransport(input.targetBotId)
       if (targetTransport && typeof targetTransport.listMessages === 'function') {
         const history = await withTimeout(
@@ -167,6 +181,7 @@ export class OriginHumanResolver {
       return {
         unionId,
         ...(resolvedName ? { name: resolvedName } : {}),
+        ...scheduleFlag,
       }
     }
 

@@ -98,7 +98,8 @@ function bindingEquals(
     a.notifyOn !== b.notifyOn ||
     Boolean(a.sendIntermediateMessages) !== Boolean(b.sendIntermediateMessages) ||
     Boolean(a.skipNonWorkdays) !== Boolean(b.skipNonWorkdays) ||
-    (a.runAsUnionId ?? '') !== (b.runAsUnionId ?? '')
+    (a.runAsUnionId ?? '') !== (b.runAsUnionId ?? '') ||
+    Boolean(a.delegateCreatorIdentity) !== Boolean(b.delegateCreatorIdentity)
   ) {
     return false
   }
@@ -152,6 +153,7 @@ export function ScheduleEditorDialog({
     sendIntermediateMessages: false,
     skipNonWorkdays: false,
     runAsUnionId: '',
+    delegateCreatorIdentity: false,
   })
   const [initialBinding, setInitialBinding] = useState<Omit<ScheduleBinding, 'scheduleId'>>(bindingDraft)
   const [identityEnabled, setIdentityEnabled] = useState(false)
@@ -181,6 +183,7 @@ export function ScheduleEditorDialog({
         sendIntermediateMessages: false,
         skipNonWorkdays: false,
         runAsUnionId: '',
+        delegateCreatorIdentity: false,
       }
       setBindingDraft(initial)
       setInitialBinding(initial)
@@ -196,6 +199,7 @@ export function ScheduleEditorDialog({
         sendIntermediateMessages: Boolean(s.binding.sendIntermediateMessages),
         skipNonWorkdays: Boolean(s.binding.skipNonWorkdays),
         runAsUnionId: s.binding.runAsUnionId ?? '',
+        delegateCreatorIdentity: Boolean(s.binding.delegateCreatorIdentity),
       }
       setBindingDraft(initial)
       setInitialBinding(initial)
@@ -336,6 +340,15 @@ export function ScheduleEditorDialog({
       setError(ruleErr)
       return
     }
+    if (
+      bindingDraft.delegateCreatorIdentity &&
+      !bindingDraft.runAsUnionId?.trim() &&
+      !editSchedule?.binding.createdByUnionId?.trim()
+    ) {
+      setSection('rule')
+      setError('开启同机协作透传执行身份前，请先在「执行身份」中指定成员（无创建人记录时不会回退到管理员）')
+      return
+    }
     if (bindingDraft.enabled && bindingDraft.targets.length === 0 && !originHint) {
       setSection('notify')
       setError('请至少选择一个通知对象，或关闭飞书通知')
@@ -347,7 +360,10 @@ export function ScheduleEditorDialog({
     try {
       if (request.mode === 'create') {
         const timing = buildTimingFromDraft(ruleDraft)
-        const shouldSendBinding = bindingDraft.enabled || Boolean(bindingDraft.runAsUnionId?.trim())
+        const shouldSendBinding =
+          bindingDraft.enabled ||
+          Boolean(bindingDraft.runAsUnionId?.trim()) ||
+          Boolean(bindingDraft.delegateCreatorIdentity)
         await onCreate({
           title: ruleDraft.title.trim(),
           prompt: ruleDraft.prompt.trim(),
@@ -364,7 +380,11 @@ export function ScheduleEditorDialog({
           await onSaveEdit(s.id, {
             rulePatch,
             binding: bindingChanged
-              ? { ...bindingDraft, runAsUnionId: bindingDraft.runAsUnionId ?? '' }
+              ? {
+                  ...bindingDraft,
+                  runAsUnionId: bindingDraft.runAsUnionId ?? '',
+                  delegateCreatorIdentity: Boolean(bindingDraft.delegateCreatorIdentity),
+                }
               : null,
           })
         }
@@ -596,7 +616,9 @@ export function ScheduleEditorDialog({
             </SettingRow>
           )}
 
-          {(identityEnabled || Boolean(bindingDraft.runAsUnionId?.trim())) && (
+          {(identityEnabled ||
+            Boolean(bindingDraft.runAsUnionId?.trim()) ||
+            Boolean(bindingDraft.delegateCreatorIdentity)) && (
             <SettingRow
               title="执行身份"
               desc={
@@ -610,6 +632,30 @@ export function ScheduleEditorDialog({
                 options={identityChoices}
                 onChange={(runAsUnionId) =>
                   setBindingDraft((prev) => ({ ...prev, runAsUnionId }))
+                }
+              />
+            </SettingRow>
+          )}
+
+          {(identityEnabled || Boolean(bindingDraft.delegateCreatorIdentity)) && (
+            <SettingRow
+              title="同机协作透传执行身份"
+              desc="开启后，同机交棒或快问伙伴时将透传显式执行身份（指定成员或任务创建人，不回退管理员），审计标记为定时委派；跨机不透传"
+            >
+              <Switch
+                label="同机协作透传执行身份"
+                checked={Boolean(bindingDraft.delegateCreatorIdentity)}
+                onChange={(delegateCreatorIdentity) =>
+                  setBindingDraft((prev) => {
+                    const nextRunAs =
+                      delegateCreatorIdentity &&
+                      !prev.runAsUnionId?.trim() &&
+                      !editSchedule?.binding.createdByUnionId?.trim() &&
+                      identityMembers.length === 1
+                        ? identityMembers[0]!.unionId
+                        : prev.runAsUnionId
+                    return { ...prev, delegateCreatorIdentity, runAsUnionId: nextRunAs }
+                  })
                 }
               />
             </SettingRow>

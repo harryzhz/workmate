@@ -674,7 +674,11 @@ export function importParsedStateIntoDb(
     }
 
     const insertSched = db.prepare(
-      'INSERT OR REPLACE INTO schedule_bindings (schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      `INSERT OR REPLACE INTO schedule_bindings (
+         schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays,
+         targets_json, created_by_union_id, created_by_name, run_as_union_id,
+         delegate_creator_identity, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     for (const sb of parsed.scheduleBindings) {
       insertSched.run(
@@ -685,6 +689,10 @@ export function importParsedStateIntoDb(
         sb.sendIntermediateMessages ? 1 : 0,
         sb.skipNonWorkdays ? 1 : 0,
         JSON.stringify(sb.targets),
+        sb.createdByUnionId ?? null,
+        sb.createdByName ?? null,
+        sb.runAsUnionId ?? null,
+        sb.delegateCreatorIdentity ? 1 : 0,
         migratedAtMs,
       )
     }

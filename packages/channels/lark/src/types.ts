@@ -1163,6 +1163,12 @@ export interface InboundLarkMessage {
   readonly replyAnchorMessageId?: string
   /** True when injected directly in-process by LocalPeerBus without a Feishu relay tail. */
   readonly localBusSynthetic?: boolean
+  /**
+   * True when injected by LocalPeerBus from an automation origin (schedule/reminder/dreaming),
+   * preventing downstream hops or hot-reload recovery from scraping unrelated human speakers
+   * out of Feishu thread history.
+   */
+  readonly localBusAutomationOrigin?: boolean
 }
 
 export interface RecalledLarkMessageEvent {

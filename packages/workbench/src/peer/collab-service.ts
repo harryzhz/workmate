@@ -1680,6 +1680,12 @@ export class PeerCollabService
       createTimeMs: Date.now(),
     }
 
+    // Only pass delegated schedule identity to co-hosted LocalBus targets; never cross hosts.
+    const localDelegatedOrigin =
+      input.pending.mode === 'local' && input.originHuman?.unionId?.trim()
+        ? input.originHuman
+        : undefined
+
     await this.dispatchStagedHandoff({
       bot,
       transport,
@@ -1692,6 +1698,8 @@ export class PeerCollabService
       ...(sentReply ? { sentReply } : {}),
       replyText: input.replyText,
       hopIndex: 0,
+      ...(localDelegatedOrigin ? { originHuman: localDelegatedOrigin } : {}),
+      suppressThreadHistoryOriginFallback: true,
     })
   }
 

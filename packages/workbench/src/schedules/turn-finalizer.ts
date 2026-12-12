@@ -6,6 +6,7 @@ import {
   isSilentReplySentinel,
   normalizeReplyText,
 } from '@workmate/channel-lark'
+import { resolveScheduledDelegatedOriginHuman } from '../identity/schedule-delegation.js'
 import type { PendingPeerHandoff } from '../peer/types.js'
 import type {
   ScheduleDeliveryHost,
@@ -278,10 +279,30 @@ async function dispatchStagedScheduleHandoff(input: {
   readonly markdown: string
   readonly scheduleTitle: string
   readonly handoff: StagedSchedulePeerHandoff
+  readonly explicit?: LarkScheduleBinding
 }): Promise<void> {
-  const { ctx, target, deliveryMode, replyToMessageId, sentRef, sessionId, markdown, scheduleTitle, handoff } =
-    input
+  const {
+    ctx,
+    target,
+    deliveryMode,
+    replyToMessageId,
+    sentRef,
+    sessionId,
+    markdown,
+    scheduleTitle,
+    handoff,
+    explicit,
+  } = input
   if (ctx.isStopped() || !ctx.host.peerCollab?.dispatchScheduledHandoff) return
+  const originHuman = resolveScheduledDelegatedOriginHuman({
+    delegateCreatorIdentity: explicit?.delegateCreatorIdentity,
+    runAsUnionId: explicit?.runAsUnionId,
+    creatorUnionId: explicit?.createdByUnionId,
+    creatorName: explicit?.createdByName,
+    ...(ctx.host.findIdentityMember
+      ? { findMember: (key: string) => ctx.host.findIdentityMember?.(key) }
+      : {}),
+  })
   try {
     await ctx.host.peerCollab.dispatchScheduledHandoff({
       botId: target.botId,
@@ -292,6 +313,7 @@ async function dispatchStagedScheduleHandoff(input: {
       sessionId,
       replyText: markdown,
       pending: handoff.pending,
+      ...(originHuman ? { originHuman } : {}),
     })
   } catch (err) {
     // Handoff error is already recorded by PeerCollabService; never fail the settled schedule card delivery.
@@ -314,6 +336,7 @@ async function deliverFinalScheduleTarget(input: {
   readonly latencyMs: number
   readonly auditSummary: string
   readonly stagedHandoff?: StagedSchedulePeerHandoff
+  readonly explicit?: LarkScheduleBinding
 }): Promise<boolean> {
   const {
     ctx,
@@ -328,6 +351,7 @@ async function deliverFinalScheduleTarget(input: {
     latencyMs,
     auditSummary,
     stagedHandoff,
+    explicit,
   } = input
   let sentRef: SentScheduleMessageRef | undefined
   try {
@@ -382,6 +406,7 @@ async function deliverFinalScheduleTarget(input: {
       markdown,
       scheduleTitle: entry.title,
       handoff: stagedHandoff,
+      ...(explicit ? { explicit } : {}),
     })
     return true
   }
@@ -480,6 +505,7 @@ export async function finalizeScheduledTurn(
       latencyMs,
       auditSummary,
       ...(matchedHandoff ? { stagedHandoff: matchedHandoff } : {}),
+      ...(explicit ? { explicit } : {}),
     })
     if (dispatched) {
       stagedHandoff = undefined

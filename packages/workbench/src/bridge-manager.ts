@@ -53,6 +53,7 @@ import {
   sweepUnclaimedDetachedHandles,
 } from './hot-reload-handoff.js'
 import { MemberIdentityService } from './identity/identity-service.js'
+import { resolveScheduledDelegatedOriginHuman } from './identity/schedule-delegation.js'
 import { InboundPipeline } from './inbound-pipeline.js'
 import { normalizeOriginHuman } from './inbound/origin-human.js'
 import { InstanceLock } from './instance-lock.js'
@@ -351,22 +352,22 @@ export class LarkBridgeManager {
         }
         const scheduleCtx = this.schedules?.getScheduleIdentityContext(sessionId)
         if (scheduleCtx) {
-          const explicitUnionId = scheduleCtx.runAsUnionId?.trim()
-          if (explicitUnionId) {
-            const member = this.identity?.getMemberView(explicitUnionId)
-            return normalizeOriginHuman({
-              unionId: member?.unionId ?? explicitUnionId,
-              ...(member?.displayName ? { name: member.displayName } : {}),
-            })
-          }
-          return normalizeOriginHuman({
-            ...(scheduleCtx.creatorUnionId ? { unionId: scheduleCtx.creatorUnionId } : {}),
-            ...(scheduleCtx.creatorOpenId ? { openId: scheduleCtx.creatorOpenId } : {}),
-            ...(scheduleCtx.creatorName ? { name: scheduleCtx.creatorName } : {}),
+          return resolveScheduledDelegatedOriginHuman({
+            delegateCreatorIdentity: scheduleCtx.delegateCreatorIdentity,
+            runAsUnionId: scheduleCtx.runAsUnionId,
+            creatorUnionId: scheduleCtx.creatorUnionId,
+            creatorName: scheduleCtx.creatorName,
+            findMember: (key) => this.identity?.findMember(key),
           })
         }
         return undefined
       },
+      isAutomationSession: (sessionId) =>
+        Boolean(
+          this.reminders?.getReminderIdentityContext(sessionId) ||
+            this.schedules?.getScheduleIdentityContext(sessionId) ||
+            this.dreaming?.getDreamingIdentityContext(sessionId),
+        ),
     })
     this.peerCollab.attachLocalBus(this.localPeerBus)
     this.peerCollab.attachBackoffCoordinator(this.backoffCoordinator)
@@ -498,6 +499,7 @@ export class LarkBridgeManager {
       workspaces: this.workspaces,
       memory: this.memory,
       peerCollab: this.peerCollab,
+      findIdentityMember: (key) => this.identity.findMember(key),
       getBotOpenId: (botId) => this.connections.getTransport(botId)?.state.botOpenId,
       getCachedUserName: (botId, openId) =>
         this.connections.getTransport(botId)?.getCachedUserName?.(openId),

@@ -112,6 +112,9 @@ function createCollabHarness(options?: {
   readonly sendReplyError?: Error
   readonly remoteConnected?: boolean
   readonly resolveAutomationOriginHuman?: (sessionId: string) => PeerCollabOriginHuman | undefined
+  readonly findIdentityMember?: (
+    unionIdOrSlug: string,
+  ) => { readonly unionId: string; readonly displayName?: string; readonly status: 'active' | 'disabled' } | undefined
 }) {
   const dir = makeTempDir()
   const store = new LarkBridgeStore(dir)
@@ -361,6 +364,7 @@ function createCollabHarness(options?: {
     store,
     workspaces,
     peerCollab,
+    ...(options?.findIdentityMember ? { findIdentityMember: options.findIdentityMember } : {}),
     getBotOpenId: (botId) => connections.getTransport(botId)?.state.botOpenId,
     sendScheduleMessage: (input) => facade.sendScheduleMessage(input),
   })
@@ -2008,5 +2012,227 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
       h.notifier.stop()
       h.store.close()
     }
+  })
+
+  it('delegates explicit schedule identity over LocalBus ONLY when delegateCreatorIdentity=true and active, never across Feishu or for disabled/unowned schedules', async () => {
+    const members = new Map<
+      string,
+      { readonly unionId: string; readonly displayName?: string; readonly status: 'active' | 'disabled' }
+    >([
+      ['on_alice', { unionId: 'on_alice', displayName: 'Alice', status: 'active' }],
+      ['on_bob', { unionId: 'on_bob', displayName: 'Bob', status: 'active' }],
+      ['on_disabled', { unionId: 'on_disabled', displayName: 'Disabled', status: 'disabled' }],
+    ])
+
+    const runCase = async (input: {
+      readonly sessionId: string
+      readonly to: string
+      readonly binding: {
+        readonly createdByUnionId?: string
+        readonly createdByName?: string
+        readonly runAsUnionId?: string
+        readonly delegateCreatorIdentity?: boolean
+      }
+      readonly remoteConnected?: boolean
+      readonly targetThreadHistory?: boolean
+    }) => {
+      const h = createCollabHarness({
+        sendReplyResult: { messageId: `om_card_${input.sessionId}` },
+        remoteConnected: input.remoteConnected ?? true,
+        findIdentityMember: (key) => members.get(key),
+      })
+      try {
+        h.store.upsertSenderProfile({
+          botId: 'bot-b',
+          openId: 'ou_alice_b',
+          unionId: 'on_alice',
+          name: 'Alice',
+          senderType: 'user',
+        })
+        h.store.upsertSenderProfile({
+          botId: 'bot-b',
+          openId: 'ou_bob_b',
+          unionId: 'on_bob',
+          name: 'Bob',
+          senderType: 'user',
+        })
+        if (input.targetThreadHistory) {
+          ;(h.transportB as unknown as { listMessages?: unknown }).listMessages = vi.fn(async () => [
+            {
+              messageId: 'om_prev_human',
+              senderOpenId: 'ou_stranger_b',
+              senderType: 'user',
+              senderName: 'Stranger',
+              msgType: 'text',
+              text: 'Earlier human message in thread',
+              createTimeMs: Date.now() - 10_000,
+              resources: [],
+            },
+          ])
+        }
+        h.store.upsertScheduleBinding({
+          scheduleId: 'sched-collab',
+          enabled: true,
+          targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          ...input.binding,
+        })
+        await h.notifier.refreshScheduleContextCache()
+
+        const session = { id: input.sessionId, header: { cwd: h.dir } } as unknown as Session
+        ;(h.entries[0] as { lastDelivery?: unknown }).lastDelivery = {
+          scheduledAt: '2026-11-23T01:00:00.000Z',
+          deliveredAt: '2026-11-23T01:00:01.000Z',
+          messageId: `msg_${input.sessionId}`,
+          targetSessionId: input.sessionId,
+        }
+        h.notifier.enrichScheduleUserMessage(
+          input.sessionId,
+          makeScheduleFramingMessage('sched-collab'),
+          session,
+        )
+        h.emit('session/event', session, { type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+        h.emit('session/event', session, {
+          type: 'user/message',
+          data: { id: `msg_${input.sessionId}`, source: { kind: 'schedule' } },
+        } as unknown as SessionEvent)
+
+        await h.peerCollab.stageOrDispatchHandoff({
+          sessionId: input.sessionId,
+          to: input.to,
+          summary: `交棒测试 ${input.sessionId}`,
+          enforceCliScope: true,
+        })
+
+        h.emit('session/event', session, {
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { content: [{ type: 'text', text: '巡检完成' }] },
+          },
+        } as unknown as SessionEvent)
+        h.emit('session/event', session, {
+          type: 'turn/end',
+          data: { turn: 1, reason: { kind: 'complete' } },
+        } as unknown as SessionEvent)
+
+        await vi.waitFor(() => {
+          expect(h.sentReplies).toHaveLength(1)
+        })
+        await new Promise((r) => setTimeout(r, 40))
+
+        return {
+          localInboundCalls: [...h.localInboundCalls],
+          sentProactive: [...h.sentProactive],
+        }
+      } finally {
+        h.notifier.stop()
+        h.store.close()
+      }
+    }
+
+    // 1) Default OFF: even with explicit creator and prior human in thread history, MUST NOT delegate
+    const offRes = await runCase({
+      sessionId: 'sess-del-off',
+      to: 'Beta',
+      binding: { createdByUnionId: 'on_alice', createdByName: 'Alice' },
+      targetThreadHistory: true,
+    })
+    expect(offRes.localInboundCalls).toHaveLength(1)
+    expect(offRes.localInboundCalls[0]!.opts?.localHandoffOriginHuman).toBeUndefined()
+    expect(offRes.localInboundCalls[0]!.msg.localBusAutomationOrigin).toBe(true)
+
+    // 2) Enabled ON with creator -> delegates with delegatedFromSchedule: true
+    const creatorOnRes = await runCase({
+      sessionId: 'sess-del-creator-on',
+      to: 'Beta',
+      binding: {
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        delegateCreatorIdentity: true,
+      },
+    })
+    expect(creatorOnRes.localInboundCalls).toHaveLength(1)
+    expect(creatorOnRes.localInboundCalls[0]!.opts?.localHandoffOriginHuman).toEqual({
+      openId: 'ou_alice_b',
+      unionId: 'on_alice',
+      name: 'Alice',
+      delegatedFromSchedule: true,
+    })
+    expect(creatorOnRes.localInboundCalls[0]!.msg.localBusAutomationOrigin).toBe(true)
+
+    // 3) Enabled ON with explicit runAsUnionId -> overrides creator
+    const runAsOnRes = await runCase({
+      sessionId: 'sess-del-runas-on',
+      to: 'Beta',
+      binding: {
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        runAsUnionId: 'on_bob',
+        delegateCreatorIdentity: true,
+      },
+    })
+    expect(runAsOnRes.localInboundCalls).toHaveLength(1)
+    expect(runAsOnRes.localInboundCalls[0]!.opts?.localHandoffOriginHuman).toEqual({
+      openId: 'ou_bob_b',
+      unionId: 'on_bob',
+      name: 'Bob',
+      delegatedFromSchedule: true,
+    })
+
+    // 4) Disabled member -> refused even when delegateCreatorIdentity=true
+    const disabledRes = await runCase({
+      sessionId: 'sess-del-disabled',
+      to: 'Beta',
+      binding: {
+        createdByUnionId: 'on_alice',
+        runAsUnionId: 'on_disabled',
+        delegateCreatorIdentity: true,
+      },
+      targetThreadHistory: true,
+    })
+    expect(disabledRes.localInboundCalls).toHaveLength(1)
+    expect(disabledRes.localInboundCalls[0]!.opts?.localHandoffOriginHuman).toBeUndefined()
+
+    // 5) Unowned schedule with delegateCreatorIdentity=true -> NEVER falls back to botAdmin or thread history
+    const unownedRes = await runCase({
+      sessionId: 'sess-del-unowned',
+      to: 'Beta',
+      binding: { delegateCreatorIdentity: true },
+      targetThreadHistory: true,
+    })
+    expect(unownedRes.localInboundCalls).toHaveLength(1)
+    expect(unownedRes.localInboundCalls[0]!.opts?.localHandoffOriginHuman).toBeUndefined()
+
+    // 6) Cross-host Feishu peer with delegateCreatorIdentity=true -> sends plain Feishu text, zero LocalBus delegation
+    const crossHostRes = await runCase({
+      sessionId: 'sess-del-cross',
+      to: 'RemoteGamma',
+      binding: {
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        delegateCreatorIdentity: true,
+      },
+    })
+    expect(crossHostRes.localInboundCalls).toHaveLength(0)
+    expect(crossHostRes.sentProactive).toHaveLength(1)
+    expect(crossHostRes.sentProactive[0]!.msgType).toBe('text')
+
+    // 7) Local peer offline (fallback to Feishu) -> zero LocalBus delivery, falls back to plain Feishu text
+    const fallbackRes = await runCase({
+      sessionId: 'sess-del-fallback',
+      to: 'Beta',
+      binding: {
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        delegateCreatorIdentity: true,
+      },
+      remoteConnected: false,
+    })
+    expect(fallbackRes.localInboundCalls).toHaveLength(0)
+    expect(fallbackRes.sentProactive).toHaveLength(1)
+    expect(fallbackRes.sentProactive[0]!.msgType).toBe('text')
   })
 })

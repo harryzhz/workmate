@@ -427,6 +427,12 @@ export interface LarkScheduleBinding {
   readonly createdByName?: string
   /** Optional explicit member union_id override used when executing this schedule. */
   readonly runAsUnionId?: string
+  /**
+   * Explicit Owner-controlled opt-in whitelist allowing this schedule to delegate its
+   * explicit execution identity (`runAsUnionId || createdByUnionId`) to co-hosted
+   * LocalBus peers during handoff or `peer ask` (defaults to false, never crosses hosts).
+   */
+  readonly delegateCreatorIdentity?: boolean
 }
 
 export interface LarkScheduleOriginHint {

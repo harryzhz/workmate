@@ -17,6 +17,7 @@ export function normalizeOriginHuman(
     ...(openId ? { openId } : {}),
     ...(unionId ? { unionId } : {}),
     ...(name ? { name } : {}),
+    ...(input.delegatedFromSchedule === true ? { delegatedFromSchedule: true } : {}),
   }
 }
 
@@ -34,10 +35,13 @@ export function mergeOriginHuman(
   primary?: PeerCollabOriginHuman,
   fallback?: PeerCollabOriginHuman,
 ): PeerCollabOriginHuman | undefined {
+  const delegatedFromSchedule =
+    primary?.delegatedFromSchedule === true || fallback?.delegatedFromSchedule === true
   return normalizeOriginHuman({
     openId: primary?.openId?.trim() || fallback?.openId?.trim(),
     unionId: primary?.unionId?.trim() || fallback?.unionId?.trim(),
     name: primary?.name?.trim() || fallback?.name?.trim(),
+    ...(delegatedFromSchedule ? { delegatedFromSchedule: true } : {}),
   })
 }
 

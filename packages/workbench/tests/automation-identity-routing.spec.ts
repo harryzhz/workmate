@@ -2,9 +2,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
 import { AgentToolFacade, SessionIdentityError } from '../src/agent-tool-facade.js'
+import type { LarkBridgeManager } from '../src/bridge-manager.js'
+import { dispatchLarkApiRequest } from '../src/http-api.js'
 import { isSafeLocalReadOnlyGitArgs } from '../src/identity/git-readonly.js'
 import { MemberIdentityService } from '../src/identity/identity-service.js'
+import { resolveScheduledDelegatedOriginHuman } from '../src/identity/schedule-delegation.js'
 import type { AutomationSessionIdentityContext } from '../src/identity/types.js'
 import {
   buildExecutingTurnContext,
@@ -822,5 +826,392 @@ describe('automation & bot-listener identity routing', () => {
     } finally {
       store.close()
     }
+  })
+
+  it('enforces fail-closed write guards for delegateCreatorIdentity on /schedules and /agent/schedules routes', async () => {
+    const dataDir = makeTempDir('wm-sched-delegate-route-')
+    const store = new LarkBridgeStore(dataDir)
+    const createAndBindCalls: Array<Record<string, unknown>> = []
+    const agentCreateCalls: Array<Record<string, unknown>> = []
+    const agentUpdateCalls: Array<Record<string, unknown>> = []
+    try {
+      store.upsertScheduleBinding({
+        scheduleId: 'sched-guarded',
+        enabled: true,
+        targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        delegateCreatorIdentity: true,
+      })
+
+      const manager = {
+        store,
+        recordApiTiming: vi.fn(),
+        assertCliScheduleScope: vi.fn(async () => {}),
+        inbound: {
+          getExecutingTurnContext: vi.fn(() => undefined),
+        },
+        identity: {
+          findMember: vi.fn((key: string) =>
+            key === 'alice' ? { unionId: 'on_alice', status: 'active' } : undefined,
+          ),
+        },
+        schedules: {
+          createAndBind: vi.fn(async (input: Record<string, unknown>) => {
+            createAndBindCalls.push(input)
+            return { entry: { id: 'sched-new' }, binding: { scheduleId: 'sched-new', ...input } }
+          }),
+          refreshScheduleContextCache: vi.fn(async () => {}),
+        },
+        agentCreateSchedule: vi.fn(async (input: Record<string, unknown>) => {
+          agentCreateCalls.push(input)
+          return { entry: { id: 'sched-agent-new' } }
+        }),
+        agentUpdateSchedule: vi.fn(async (_id: string, input: Record<string, unknown>) => {
+          agentUpdateCalls.push(input)
+          return { ok: true }
+        }),
+      } as unknown as LarkBridgeManager
+      const ctx = {} as Context
+
+      // 1) Non-privileged CLI attempting to enable delegateCreatorIdentity via PUT /schedules/:id -> 403
+      const cliEnableRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-guarded',
+        isCliAuthenticated: true,
+        principalKind: 'cli',
+        sessionId: 'sess-normal-agent',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(cliEnableRes.status).toBe(403)
+      expect(cliEnableRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_override_forbidden',
+      })
+
+      // 2) Non-privileged CLI passing delegateCreatorIdentity: false strips the field and preserves existing true
+      const cliPartialRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-guarded',
+        isCliAuthenticated: true,
+        principalKind: 'cli',
+        sessionId: 'sess-normal-agent',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'thread',
+          notifyOn: 'always',
+          delegateCreatorIdentity: false,
+        },
+      })
+      expect(cliPartialRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-guarded')?.delegateCreatorIdentity).toBe(true)
+      expect(store.getScheduleBinding('sched-guarded')?.deliveryMode).toBe('thread')
+
+      // 3) Owner web session can toggle delegateCreatorIdentity off and back on, and strips non-boolean inputs
+      const ownerOffRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-guarded',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'thread',
+          notifyOn: 'always',
+          delegateCreatorIdentity: false,
+        },
+      })
+      expect(ownerOffRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-guarded')?.delegateCreatorIdentity).toBeUndefined()
+
+      const ownerInvalidTypeRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-guarded',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'thread',
+          notifyOn: 'always',
+          delegateCreatorIdentity: 'true',
+        },
+      })
+      expect(ownerInvalidTypeRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-guarded')?.delegateCreatorIdentity).toBeUndefined()
+
+      const ownerOnRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-guarded',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'thread',
+          notifyOn: 'always',
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(ownerOnRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-guarded')?.delegateCreatorIdentity).toBe(true)
+
+      // 4) Owner POST /schedules supports binding.delegateCreatorIdentity === true when runAsUnionId is explicit,
+      //    and rejects 400 delegate_identity_requires_explicit_member when runAsUnionId is absent/auto
+      const createMissingMemberRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'POST',
+        path: '/schedules',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          title: 'Daily Patrol Missing Member',
+          prompt: 'Run patrol',
+          timing: { kind: 'daily', daily: { time: '07:00', time_zone: 'Asia/Shanghai' } },
+          binding: {
+            enabled: true,
+            targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+            runAsUnionId: 'auto',
+            delegateCreatorIdentity: true,
+          },
+        },
+      })
+      expect(createMissingMemberRes.status).toBe(400)
+      expect(createMissingMemberRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_requires_explicit_member',
+      })
+      expect(createAndBindCalls).toHaveLength(0)
+
+      const createRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'POST',
+        path: '/schedules',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          title: 'Daily Patrol',
+          prompt: 'Run patrol',
+          timing: { kind: 'daily', daily: { time: '07:00', time_zone: 'Asia/Shanghai' } },
+          binding: {
+            enabled: true,
+            targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+            runAsUnionId: 'alice',
+            delegateCreatorIdentity: true,
+          },
+        },
+      })
+      expect(createRes.status).toBe(201)
+      expect(createAndBindCalls).toHaveLength(1)
+      expect(createAndBindCalls[0]).toMatchObject({
+        runAsUnionId: 'on_alice',
+        delegateCreatorIdentity: true,
+      })
+
+      // 4b) Owner PUT /schedules/:id rejects 400 when merged state enables delegation with neither runAsUnionId nor createdByUnionId
+      store.upsertScheduleBinding({
+        scheduleId: 'sched-unowned',
+        enabled: true,
+        targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+      })
+      const putEnableWithoutMemberRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(putEnableWithoutMemberRes.status).toBe(400)
+      expect(putEnableWithoutMemberRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_requires_explicit_member',
+      })
+      expect(store.getScheduleBinding('sched-unowned')?.delegateCreatorIdentity).toBeUndefined()
+
+      // Setting explicit runAsUnionId alongside delegateCreatorIdentity: true succeeds
+      const putEnableWithRunAsRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          runAsUnionId: 'alice',
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(putEnableWithRunAsRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-unowned')).toMatchObject({
+        runAsUnionId: 'on_alice',
+        delegateCreatorIdentity: true,
+      })
+
+      // Clearing runAsUnionId while keeping delegateCreatorIdentity active (omitted or true) returns 400 and preserves runAsUnionId
+      const putClearRunAsWhileDelegatedRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          runAsUnionId: '',
+        },
+      })
+      expect(putClearRunAsWhileDelegatedRes.status).toBe(400)
+      expect(putClearRunAsWhileDelegatedRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_requires_explicit_member',
+      })
+      expect(store.getScheduleBinding('sched-unowned')).toMatchObject({
+        runAsUnionId: 'on_alice',
+        delegateCreatorIdentity: true,
+      })
+
+      // Simultaneously clearing runAsUnionId AND turning delegateCreatorIdentity off succeeds
+      const putClearBothRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PUT',
+        path: '/schedules/sched-unowned',
+        isCliAuthenticated: false,
+        principalKind: 'owner',
+        body: {
+          enabled: true,
+          targets: [{ botId: 'bot-1', chatId: 'oc_team' }],
+          deliveryMode: 'chat',
+          notifyOn: 'non_empty',
+          runAsUnionId: '',
+          delegateCreatorIdentity: false,
+        },
+      })
+      expect(putClearBothRes.status).toBe(200)
+      expect(store.getScheduleBinding('sched-unowned')?.runAsUnionId).toBeUndefined()
+      expect(store.getScheduleBinding('sched-unowned')?.delegateCreatorIdentity).toBeUndefined()
+
+      // 5) Agent endpoints POST /agent/schedules and PATCH /agent/schedules/:id reject delegateCreatorIdentity: true with 403
+      const agentPostRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'POST',
+        path: '/agent/schedules',
+        isCliAuthenticated: true,
+        principalKind: 'cli',
+        sessionId: 'sess-normal-agent',
+        body: {
+          title: 'Self Escalate',
+          prompt: 'Run patrol',
+          timing: { kind: 'daily', daily: { time: '07:00', time_zone: 'Asia/Shanghai' } },
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(agentPostRes.status).toBe(403)
+      expect(agentPostRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_override_forbidden',
+      })
+      expect(agentCreateCalls).toHaveLength(0)
+
+      const agentPatchRes = await dispatchLarkApiRequest(ctx, manager, {
+        method: 'PATCH',
+        path: '/agent/schedules/sched-guarded',
+        isCliAuthenticated: true,
+        principalKind: 'cli',
+        sessionId: 'sess-normal-agent',
+        body: {
+          title: 'Updated Title',
+          delegateCreatorIdentity: true,
+        },
+      })
+      expect(agentPatchRes.status).toBe(403)
+      expect(agentPatchRes.payload).toMatchObject({
+        ok: false,
+        code: 'delegate_identity_override_forbidden',
+      })
+      expect(agentUpdateCalls).toHaveLength(0)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('resolves scheduled delegated origin strictly via explicit opt-in, active member, and runAs > creator precedence', () => {
+    const members = new Map([
+      ['on_alice', { unionId: 'on_alice', displayName: 'Alice', status: 'active' as const }],
+      ['on_bob', { unionId: 'on_bob', displayName: 'Bob', status: 'active' as const }],
+      ['on_disabled', { unionId: 'on_disabled', displayName: 'Disabled', status: 'disabled' as const }],
+    ])
+    const findMember = (key: string) => members.get(key)
+
+    // Default off -> never delegates
+    expect(
+      resolveScheduledDelegatedOriginHuman({
+        creatorUnionId: 'on_alice',
+        creatorName: 'Alice',
+        findMember,
+      }),
+    ).toBeUndefined()
+
+    // Opt-in + creator -> delegates with delegatedFromSchedule: true
+    expect(
+      resolveScheduledDelegatedOriginHuman({
+        delegateCreatorIdentity: true,
+        creatorUnionId: 'on_alice',
+        creatorName: 'Alice',
+        findMember,
+      }),
+    ).toEqual({
+      unionId: 'on_alice',
+      name: 'Alice',
+      delegatedFromSchedule: true,
+    })
+
+    // Explicit runAs overrides creator
+    expect(
+      resolveScheduledDelegatedOriginHuman({
+        delegateCreatorIdentity: true,
+        runAsUnionId: 'on_bob',
+        creatorUnionId: 'on_alice',
+        creatorName: 'Alice',
+        findMember,
+      }),
+    ).toEqual({
+      unionId: 'on_bob',
+      name: 'Bob',
+      delegatedFromSchedule: true,
+    })
+
+    // Unowned schedule -> undefined (never falls back to botAdmin)
+    expect(
+      resolveScheduledDelegatedOriginHuman({
+        delegateCreatorIdentity: true,
+        findMember,
+      }),
+    ).toBeUndefined()
+
+    // Disabled member -> refused even when opt-in is enabled
+    expect(
+      resolveScheduledDelegatedOriginHuman({
+        delegateCreatorIdentity: true,
+        runAsUnionId: 'on_disabled',
+        creatorUnionId: 'on_alice',
+        findMember,
+      }),
+    ).toBeUndefined()
   })
 })

@@ -730,7 +730,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(27)
+      expect(store.getStorageStats().schemaVersion).toBe(28)
       const dreamWatermarkCols = (
         store.db
           .prepare('PRAGMA table_info(dream_session_watermarks)')
@@ -780,6 +780,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       expect(scheduleBindingCols).toContain('created_by_union_id')
       expect(scheduleBindingCols).toContain('created_by_name')
       expect(scheduleBindingCols).toContain('run_as_union_id')
+      expect(scheduleBindingCols).toContain('delegate_creator_identity')
       const identityCols = (
         store.db.prepare('PRAGMA table_info(member_identities)').all() as Array<{ name: string }>
       ).map((c) => c.name)
@@ -928,7 +929,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(27)
+      expect(store.getStorageStats().schemaVersion).toBe(28)
       const afterUpgrade = store.listPendingTurns()
       expect(afterUpgrade).toHaveLength(1)
       expect(afterUpgrade[0]).toMatchObject({
@@ -1064,7 +1065,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: migrationsWithout025,
     })
     try {
-      expect(with024And026Only.getStats().schemaVersion).toBe(27)
+      expect(with024And026Only.getStats().schemaVersion).toBe(28)
       const tables = (
         with024And026Only
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1100,7 +1101,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: ALL_MIGRATIONS,
     })
     try {
-      expect(withReal025Backfill.getStats().schemaVersion).toBe(27)
+      expect(withReal025Backfill.getStats().schemaVersion).toBe(28)
       const applied = withReal025Backfill.listAppliedMigrations()
       expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
         true,
@@ -1199,7 +1200,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // 2. Opening with full LarkBridgeStore (ALL_MIGRATIONS v1..v26) MUST succeed losslessly.
     const upgradedStore = new LarkBridgeStore(dir)
     try {
-      expect(upgradedStore.getStorageStats().schemaVersion).toBe(27)
+      expect(upgradedStore.getStorageStats().schemaVersion).toBe(28)
       const applied = upgradedStore.db.listAppliedMigrations()
       expect(applied.some((m) => m.version === 3 && m.name === '003_bridge_memory')).toBe(true)
       expect(applied.some((m) => m.version === 23 && m.name === '023_pending_turn_collab_state')).toBe(
@@ -1236,5 +1237,186 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     expect(() => new BridgeDatabase(conflictDbPath, { migrations: ALL_MIGRATIONS })).toThrow(
       /SQLite migration version conflict at v3.*003_unexpected_conflict.*003_memory/,
     )
+  })
+
+  it('migrates v27 schedule_bindings cleanly to v28 with default delegate_creator_identity=0 and preserves existing flag on partial updates', () => {
+    const dir = makeTempDir('workmate-mig-028-')
+    const dbPath = join(dir, DB_FILENAME)
+    const v27Migrations = ALL_MIGRATIONS.filter((m) => m.version <= 27)
+    expect(v27Migrations[v27Migrations.length - 1]?.version).toBe(27)
+
+    const legacyDb = new BridgeDatabase(dbPath, { migrations: v27Migrations })
+    try {
+      expect(legacyDb.getStats().schemaVersion).toBe(27)
+      legacyDb
+        .prepare(
+          `INSERT INTO schedule_bindings (
+             schedule_id, enabled, delivery_mode, notify_on, send_intermediate,
+             skip_non_workdays, targets_json, created_by_union_id, created_by_name,
+             run_as_union_id, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'sched-legacy-v27',
+          1,
+          'chat',
+          'non_empty',
+          0,
+          0,
+          JSON.stringify([{ botId: 'bot-a', chatId: 'oc_team' }]),
+          'on_alice',
+          'Alice',
+          null,
+          1_700_000_000_000,
+        )
+    } finally {
+      legacyDb.close({ checkpoint: true })
+    }
+
+    // First open applies migration 028 and defaults existing rows to delegate_creator_identity = 0
+    const store1 = new LarkBridgeStore(dir)
+    try {
+      expect(store1.getStorageStats().schemaVersion).toBe(28)
+      expect(
+        store1.db
+          .listAppliedMigrations()
+          .some((m) => m.version === 28 && m.name === '028_schedule_delegate_identity'),
+      ).toBe(true)
+
+      const rawDefault = store1.db
+        .prepare('SELECT delegate_creator_identity FROM schedule_bindings WHERE schedule_id = ?')
+        .get('sched-legacy-v27') as { delegate_creator_identity: number }
+      expect(rawDefault.delegate_creator_identity).toBe(0)
+
+      const legacyBinding = store1.getScheduleBinding('sched-legacy-v27')
+      expect(legacyBinding).toBeDefined()
+      expect(legacyBinding?.delegateCreatorIdentity).toBeUndefined()
+      expect(legacyBinding?.createdByUnionId).toBe('on_alice')
+
+      // Explicitly enable delegateCreatorIdentity
+      const enabled = store1.upsertScheduleBinding({
+        scheduleId: 'sched-legacy-v27',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+        delegateCreatorIdentity: true,
+      })
+      expect(enabled.delegateCreatorIdentity).toBe(true)
+      expect(enabled.createdByUnionId).toBe('on_alice')
+
+      // Partial update omitting delegateCreatorIdentity MUST preserve true
+      const partialUpdate = store1.upsertScheduleBinding({
+        scheduleId: 'sched-legacy-v27',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'thread',
+        notifyOn: 'always',
+      })
+      expect(partialUpdate.delegateCreatorIdentity).toBe(true)
+      expect(partialUpdate.deliveryMode).toBe('thread')
+      expect(partialUpdate.createdByUnionId).toBe('on_alice')
+
+      // Explicitly passing false clears the flag back to 0
+      const disabled = store1.upsertScheduleBinding({
+        scheduleId: 'sched-legacy-v27',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'thread',
+        notifyOn: 'always',
+        delegateCreatorIdentity: false,
+      })
+      expect(disabled.delegateCreatorIdentity).toBeUndefined()
+      const rawCleared = store1.db
+        .prepare('SELECT delegate_creator_identity FROM schedule_bindings WHERE schedule_id = ?')
+        .get('sched-legacy-v27') as { delegate_creator_identity: number }
+      expect(rawCleared.delegate_creator_identity).toBe(0)
+    } finally {
+      store1.close()
+    }
+
+    // Re-opening store is idempotent at schema v28
+    const store2 = new LarkBridgeStore(dir)
+    try {
+      expect(store2.getStorageStats().schemaVersion).toBe(28)
+      expect(store2.getScheduleBinding('sched-legacy-v27')?.delegateCreatorIdentity).toBeUndefined()
+    } finally {
+      store2.close()
+    }
+  })
+
+  it('preserves schedule_bindings identity and delegateCreatorIdentity columns across exportDbToV3Json and rollbackDbFromJson round-trip', () => {
+    const dir = makeTempDir('workmate-sched-roundtrip-')
+    const backupJsonPath = join(dir, 'backup-v3.json')
+
+    const store1 = new LarkBridgeStore(dir)
+    try {
+      store1.upsertScheduleBinding({
+        scheduleId: 'sched-delegated',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'thread',
+        notifyOn: 'always',
+        sendIntermediateMessages: true,
+        skipNonWorkdays: true,
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        runAsUnionId: 'on_bob',
+        delegateCreatorIdentity: true,
+      })
+      store1.upsertScheduleBinding({
+        scheduleId: 'sched-default-off',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+        createdByUnionId: 'on_charlie',
+        createdByName: 'Charlie',
+      })
+
+      const exported = exportDbToV3Json(store1.db, dir)
+      expect(exported.scheduleBindings).toHaveLength(2)
+      writeFileSync(backupJsonPath, JSON.stringify(exported, null, 2), 'utf8')
+    } finally {
+      store1.close()
+    }
+
+    // Rebuild SQLite from exported JSON via rollbackDbFromJson (exercises importParsedStateIntoDb)
+    const rollback = rollbackDbFromJson(dir, backupJsonPath)
+    expect(rollback.mode).toBe('rebuild_sqlite')
+    expect(rollback.verification?.ok).toBe(true)
+
+    const storeAfter = new LarkBridgeStore(dir)
+    try {
+      const delegated = storeAfter.getScheduleBinding('sched-delegated')
+      expect(delegated).toEqual({
+        scheduleId: 'sched-delegated',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'thread',
+        notifyOn: 'always',
+        sendIntermediateMessages: true,
+        skipNonWorkdays: true,
+        createdByUnionId: 'on_alice',
+        createdByName: 'Alice',
+        runAsUnionId: 'on_bob',
+        delegateCreatorIdentity: true,
+      })
+
+      const defaultOff = storeAfter.getScheduleBinding('sched-default-off')
+      expect(defaultOff).toEqual({
+        scheduleId: 'sched-default-off',
+        enabled: true,
+        targets: [{ botId: 'bot-a', chatId: 'oc_team' }],
+        deliveryMode: 'chat',
+        notifyOn: 'non_empty',
+        sendIntermediateMessages: false,
+        createdByUnionId: 'on_charlie',
+        createdByName: 'Charlie',
+      })
+      expect(defaultOff?.delegateCreatorIdentity).toBeUndefined()
+    } finally {
+      storeAfter.close()
+    }
   })
 })
