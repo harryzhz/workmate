@@ -54,6 +54,12 @@ const TICK_INTERVAL_MS = 60_000
 const MAX_CONCURRENT_DREAMS = 1
 const WEEKLY_RULE_REFLECTION_INTERVAL_MS = 7 * 24 * 60 * 60_000
 
+interface QueuedDreamEntry {
+  readonly dateKey: string
+  readonly targetMins: number
+  readonly explicitNow?: Date
+}
+
 export class DreamingAlreadyRunningError extends Error {
   readonly code = 'dreaming_already_running'
 
@@ -107,6 +113,7 @@ export interface DreamingHost {
 export class DreamingService {
   private readonly scope: BackgroundTaskScope
   private readonly runningBots = new Set<string>()
+  private readonly queuedBots = new Map<string, QueuedDreamEntry>()
   private readonly botAbortControllers = new Map<string, AbortController>()
   private readonly activeDreamingSessions = new Map<string, string>()
   private tickInFlight = false
@@ -165,6 +172,7 @@ export class DreamingService {
   /** Marks shutting down before `shutdownController.abort()` so interrupted runs skip closed-DB writes. */
   prepareShutdown(): void {
     this.scope.prepareShutdown()
+    this.queuedBots.clear()
     this.activeDreamingSessions.clear()
   }
 
@@ -173,39 +181,95 @@ export class DreamingService {
     await this.scope.stop()
   }
 
-  async tick(now = new Date()): Promise<void> {
-    if (
-      this.scope.isShuttingDown() ||
-      this.dispatchPaused ||
-      this.tickInFlight ||
-      this.runningBots.size >= MAX_CONCURRENT_DREAMS
-    ) {
+  async tick(explicitNow?: Date): Promise<void> {
+    if (this.scope.isShuttingDown() || this.dispatchPaused) {
       return
     }
+    // Always scan & enqueue due bots first (non-blocking) so staggered schedules
+    // like 03:20/03:40/04:00 never miss their 30-minute window while earlier bots run.
+    this.enqueueDueBots(explicitNow)
+
+    if (this.tickInFlight || this.runningBots.size >= MAX_CONCURRENT_DREAMS) {
+      return
+    }
+    await this.drainQueue()
+  }
+
+  private enqueueDueBots(explicitNow?: Date): void {
+    const scanNow = explicitNow ?? new Date()
+    const dateKey = formatDateKey(scanNow)
+    const curMins = scanNow.getHours() * 60 + scanNow.getMinutes()
+
+    for (const [botId, entry] of this.queuedBots) {
+      if (entry.dateKey !== dateKey) {
+        this.queuedBots.delete(botId)
+      }
+    }
+
+    for (const bot of this.host.store.listBots()) {
+      if (!bot.enabled || !bot.experimental.dreaming.enabled) continue
+      if (this.runningBots.has(bot.id) || this.queuedBots.has(bot.id)) continue
+
+      const latestState = this.host.store.getDreamState(bot.id)
+      if (latestState?.lastCheckedDateKey === dateKey) continue
+
+      const targetMins = parseMinutesOfDay(bot.experimental.dreaming.scheduleTime)
+      if (targetMins === undefined) continue
+      if (curMins >= targetMins && curMins < targetMins + 30) {
+        this.queuedBots.set(bot.id, {
+          dateKey,
+          targetMins,
+          ...(explicitNow ? { explicitNow } : {}),
+        })
+      }
+    }
+  }
+
+  private dequeueNextBot():
+    | { readonly botId: string; readonly entry: QueuedDreamEntry }
+    | undefined {
+    let pickedId: string | undefined
+    let pickedEntry: QueuedDreamEntry | undefined
+    for (const [botId, entry] of this.queuedBots) {
+      if (!pickedEntry || entry.targetMins < pickedEntry.targetMins) {
+        pickedId = botId
+        pickedEntry = entry
+      }
+    }
+    if (!pickedId || !pickedEntry) return undefined
+    this.queuedBots.delete(pickedId)
+    return { botId: pickedId, entry: pickedEntry }
+  }
+
+  private async drainQueue(): Promise<void> {
     this.tickInFlight = true
     try {
-      const dateKey = formatDateKey(now)
-      const curMins = now.getHours() * 60 + now.getMinutes()
+      while (!this.scope.isShuttingDown() && !this.dispatchPaused) {
+        if (this.runningBots.size >= MAX_CONCURRENT_DREAMS) break
+        const next = this.dequeueNextBot()
+        if (!next) break
 
-      for (const bot of this.host.store.listBots()) {
-        if (this.scope.isShuttingDown() || this.dispatchPaused) return
-        if (!bot.enabled || !bot.experimental.dreaming.enabled) continue
-        if (this.runningBots.has(bot.id)) continue
-        if (this.runningBots.size >= MAX_CONCURRENT_DREAMS) return
+        const { botId, entry } = next
+        const runNow = entry.explicitNow ?? new Date()
+        if (formatDateKey(runNow) !== entry.dateKey) continue
 
-        const latestState = this.host.store.getDreamState(bot.id)
-        if (latestState?.lastCheckedDateKey === dateKey) continue
-        const targetMins = parseMinutesOfDay(bot.experimental.dreaming.scheduleTime)
-        if (targetMins === undefined) continue
-        if (curMins >= targetMins && curMins < targetMins + 30) {
-          try {
-            await this.runForBot(bot.id, { force: false, now })
-          } catch (err) {
-            if (this.scope.isShuttingDown(err)) return
-            this.host.ctx.logger.error(
-              `[workmate] dreaming tick failed for "${bot.name}": ${err instanceof Error ? err.message : String(err)}`,
-            )
-          }
+        const bot = this.host.store.getBot(botId)
+        if (!bot || !bot.enabled || !bot.experimental.dreaming.enabled) continue
+        if (this.runningBots.has(botId)) continue
+
+        const latestState = this.host.store.getDreamState(botId)
+        if (latestState?.lastCheckedDateKey === entry.dateKey) continue
+
+        try {
+          await this.runForBot(botId, {
+            force: false,
+            ...(entry.explicitNow ? { now: entry.explicitNow } : {}),
+          })
+        } catch (err) {
+          if (this.scope.isShuttingDown(err)) return
+          this.host.ctx.logger.error(
+            `[workmate] dreaming tick failed for "${bot.name}": ${err instanceof Error ? err.message : String(err)}`,
+          )
         }
       }
     } finally {
@@ -363,6 +427,7 @@ export class DreamingService {
 
   private acquireBotLock(botId: string): AbortController {
     const abortController = new AbortController()
+    this.queuedBots.delete(botId)
     this.runningBots.add(botId)
     this.botAbortControllers.set(botId, abortController)
     this.host.onActivityChange?.()
