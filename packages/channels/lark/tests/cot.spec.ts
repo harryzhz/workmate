@@ -18,6 +18,7 @@ import {
   isCotAlreadyTerminalResponse,
   parseSlashCommand,
   redactCotStreamingChunk,
+  redactSecretsAndPiiPreservingWhitespace,
   resolveCotPlacement,
   resolveCotResultLanguage,
   resolveCotToolMeta,
@@ -396,6 +397,92 @@ describe('Feishu native CoT protocol helpers', () => {
     const boundedRes = redactCotStreamingChunk(hugeBearer)
     expect(boundedRes.carry).toBe('')
     expect(boundedRes.emit).toBe('Bearer [REDACTED]')
+
+    // Embedded escaped JSON inside bash command (both valid JSON and truncated fallback)
+    const embeddedCmd =
+      'echo "{\\"password\\": \\"pwd_embed_1\\", \\"page_token\\": \\"pt_keep\\"}"'
+    const embeddedTool = buildCotToolCallEvents({
+      toolCallId: 'call-redact-embed',
+      toolName: 'bash',
+      args: JSON.stringify({ command: embeddedCmd }),
+      timestamp: 2007,
+    })
+    const embedStart = JSON.parse(embeddedTool.events[0]!.content) as { title: string }
+    const embedArgs = JSON.parse(embeddedTool.events[1]!.content) as { delta: string }
+    expect(embedStart.title).not.toContain('pwd_embed_1')
+    expect(embedStart.title).toContain('[REDACTED_SECRET]')
+    expect(embedStart.title).toContain('pt_keep')
+    expect(JSON.parse(embedArgs.delta)).toEqual({
+      command:
+        'echo "{\\"password\\": \\"[REDACTED_SECRET]\\", \\"page_token\\": \\"pt_keep\\"}"',
+    })
+
+    const truncatedEmbedTool = buildCotToolCallEvents({
+      toolCallId: 'call-redact-embed-trunc',
+      toolName: 'bash',
+      args: '{"command":"echo \\"{\\\\\\"password\\\\\\": \\\\\\"pwd_embed_2\\\\\\"}\\"","token":"tok_tail\\',
+      timestamp: 2008,
+    })
+    const truncEmbedArgs = JSON.parse(truncatedEmbedTool.events[1]!.content) as { delta: string }
+    expect(truncEmbedArgs.delta).not.toContain('pwd_embed_2')
+    expect(truncEmbedArgs.delta).not.toContain('tok_tail')
+  })
+
+  it('matches full-string redaction across every 2-way split index and 1-char streaming deltas', () => {
+    const sample = [
+      'auth Bearer secret_abc ',
+      '{"token": "tok_demo_1", "secret": "a\\"b", "api_key": "val ", "page_token": "pt_keep"} ',
+      '配置："token": "tok_cn_1" ',
+      'echo "{\\"password\\": \\"pwd_1\\", \\"wiki_token\\": \\"wk_keep\\"}" ',
+      'raw {\\\\"token\\\\": \\\\"tok_2\\\\"} {\\\\\\"secret\\\\\\": \\\\\\"sec_3\\\\\\"} ',
+      'kv token="tok_q1" api_key=\'key_q2\' password=\\"pwd_q3\\" secret=plain_4&ok=1 ',
+      'sk-1234567890abcd mail alice.wang@sub.example.com tel 13800138000 id=1380013800099',
+    ].join('')
+    const expected = redactSecretsAndPiiPreservingWhitespace(sample)
+
+    expect(expected).not.toContain('secret_abc')
+    expect(expected).not.toContain('tok_demo_1')
+    expect(expected).not.toContain('tok_cn_1')
+    expect(expected).not.toContain('pwd_1')
+    expect(expected).not.toContain('tok_2')
+    expect(expected).not.toContain('sec_3')
+    expect(expected).not.toContain('tok_q1')
+    expect(expected).not.toContain('key_q2')
+    expect(expected).not.toContain('pwd_q3')
+    expect(expected).not.toContain('plain_4')
+    expect(expected).not.toContain('1234567890abcd')
+    expect(expected).not.toContain('alice.wang@sub.example.com')
+    expect(expected).not.toContain('13800138000 ')
+    expect(expected).toContain('"page_token": "pt_keep"')
+    expect(expected).toContain('\\"wiki_token\\": \\"wk_keep\\"')
+    expect(expected).toContain('id=1380013800099')
+
+    // Exhaustive 2-way split at every index 1..sample.length-1
+    for (let i = 1; i < sample.length; i += 1) {
+      const part1 = redactCotStreamingChunk(sample.slice(0, i), { flushAll: false })
+      const part2 = redactCotStreamingChunk(part1.carry + sample.slice(i), { flushAll: true })
+      expect(part1.emit + part2.emit, `2-way split failed at index ${i}`).toBe(expected)
+    }
+
+    // 1-char streaming delta equivalence
+    let carry = ''
+    let emitted = ''
+    for (const ch of sample) {
+      const step = redactCotStreamingChunk(carry + ch, { flushAll: false })
+      emitted += step.emit
+      carry = step.carry
+    }
+    const tail = redactCotStreamingChunk(carry, { flushAll: true })
+    emitted += tail.emit
+    expect(emitted).toBe(expected)
+
+    // Linear-time bound on 120 KB streaming chunks without backtracking
+    const startMs = performance.now()
+    const hugeChunk = `${'a.b_c+d-e'.repeat(13_500)}!`
+    const hugeRes = redactCotStreamingChunk(hugeChunk, { flushAll: false })
+    expect(hugeRes.emit).toBe(hugeChunk)
+    expect(hugeRes.carry).toBe('')
+    expect(performance.now() - startMs).toBeLessThan(100)
   })
 })
 

@@ -16,12 +16,22 @@ const MAX_COT_ARGS_JSON_DEPTH = 16
 
 const COT_STREAM_SECRET_TAIL_PATTERNS: readonly RegExp[] = [
   /\bBearer(?:\s+[^\s"'`\\]*)?$/i,
-  /"(?:token|api[_-]?key|secret|password)"(?:\s*:\s*(?:"(?:[^"\\]|\\.)*)?|\s*)?$/i,
-  /\b(?:token|api[_-]?key|secret|password)(?:\s*[=:]\s*(?:"(?:[^"\\\r\n]|\\.)*|'[^'\r\n]*|\\"[^"\\\r\n]*|[^\s"'`&\\]*)|\s*)?$/i,
+  /(?<!\\)"(?:token|api[_-]?key|secret|password)"(?:\s*:\s*(?:"(?:[^"\\]|\\[\s\S])*\\?)?|\s*)?$/i,
+  /(?<!\\)(\\{1,8})"(?:token|api[_-]?key|secret|password)(?:\1"(?:\s*:\s*(?:\1"(?:(?!\1")[^\r\n])*|\\{1,8})?|\s*)?|\\{1,8})?$/i,
+  /\b(?:token|api[_-]?key|secret|password)(?:\s*[=:]\s*(?:"(?:[^"\\\r\n]|\\[^\r\n])*\\?|'[^'\r\n]*|(\\{1,8})"(?:(?!\1")[^\r\n])*|\\{1,8}|[^\s"'`&\\]*)|\s*)?$/i,
   /\bsk-[A-Za-z0-9_-]*$/,
-  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*$/,
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]*$/,
 ]
-const COT_STREAM_ASCII_FRAGMENT_TAIL_RE = /"?[A-Za-z0-9_%+-][A-Za-z0-9._%+-]*$/
+const COT_STREAM_OPEN_QUOTE_TAIL_RE = /(?:^|[\s{[,:(：，、（])((?<!\\)"(?:[A-Za-z0-9_-]*)?)$/
+const COT_STREAM_ESCAPED_OPEN_QUOTE_TAIL_RE =
+  /(?:^|[\s{[,:("':：，、（])((?<!\\)\\{1,8}"(?:[A-Za-z0-9_-]*)?)$/
+const COT_STREAM_TRAILING_BACKSLASH_RE = /(?<!\\)\\{1,8}$/
+const COT_STREAM_CLOSED_SECRET_QUOTE_TAIL_PATTERNS: readonly RegExp[] = [
+  /(?<!\\)"(?:token|api[_-]?key|secret|password)"\s*:\s*"(?:[^"\\]|\\[\s\S])+"$/i,
+  /(?<!\\)(\\{1,8})"(?:token|api[_-]?key|secret|password)\1"\s*:\s*\1"(?:(?!\1")[^\r\n])+\1"$/i,
+  /\b(?:token|api[_-]?key|secret|password)\s*[=:]\s*(?:"(?:[^"\\\r\n]|\\[^\r\n])+"|(\\{1,8})"(?:(?!\1")[^\r\n])+\1")$/i,
+]
+const COT_STREAM_ASCII_FRAGMENT_TAIL_RE = /[A-Za-z0-9_%+-][A-Za-z0-9._%+-]*$/
 
 export interface CotEventPayload {
   readonly event_type: string
@@ -319,6 +329,11 @@ export interface CotStreamingRedactionResult {
   readonly carry: string
 }
 
+function endsWithClosedSecretQuote(tail: string): boolean {
+  if (!tail.endsWith('"')) return false
+  return COT_STREAM_CLOSED_SECRET_QUOTE_TAIL_PATTERNS.some((pattern) => pattern.test(tail))
+}
+
 function findCotStreamHoldbackStart(text: string): number {
   if (!text) return 0
   const tailOffset = Math.max(0, text.length - COT_STREAM_SECRET_HOLDBACK_MAX_CHARS)
@@ -337,6 +352,28 @@ function findCotStreamHoldbackStart(text: string): number {
   }
   if (exceededSecretLimit && holdbackStart === text.length) {
     return text.length
+  }
+
+  if (!endsWithClosedSecretQuote(tail)) {
+    for (const openQuotePattern of [
+      COT_STREAM_OPEN_QUOTE_TAIL_RE,
+      COT_STREAM_ESCAPED_OPEN_QUOTE_TAIL_RE,
+    ]) {
+      const openQuoteMatch = openQuotePattern.exec(tail)
+      if (!openQuoteMatch?.[1]) continue
+      const tokenLen = openQuoteMatch[1].length
+      if (tokenLen <= COT_STREAM_TOKEN_HOLDBACK_MAX_CHARS) {
+        const tokenIndex = tail.length - tokenLen
+        if (!(tailOffset > 0 && tokenIndex === 0)) {
+          holdbackStart = Math.min(holdbackStart, tailOffset + tokenIndex)
+        }
+      }
+    }
+  }
+
+  const backslashMatch = COT_STREAM_TRAILING_BACKSLASH_RE.exec(tail)
+  if (backslashMatch && !(tailOffset > 0 && backslashMatch.index === 0)) {
+    holdbackStart = Math.min(holdbackStart, tailOffset + backslashMatch.index)
   }
 
   const asciiMatch = COT_STREAM_ASCII_FRAGMENT_TAIL_RE.exec(tail)

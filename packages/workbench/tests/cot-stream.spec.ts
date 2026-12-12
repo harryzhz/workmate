@@ -5,6 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import {
+  COT_MAX_TEXT_CHARS,
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
   type CotEventPayload,
@@ -538,6 +539,87 @@ describe('TurnCotController & closeOrphanCotBubble', () => {
     expect((JSON.parse(toolResultOuter.content) as { code: string }).code).toBe(
       'owner=[已脱敏邮箱] phone=[已脱敏号码] token="[REDACTED_SECRET]"',
     )
+  })
+
+  it('redacts secrets and PII straddling the COT_MAX_TEXT_CHARS streaming cap before truncating and closes cleanly at zero budget', async () => {
+    const scenarios = [
+      {
+        label: 'phone',
+        secretParts: ['138001', '38000 tail'],
+        leakedPrefix: '138001',
+      },
+      {
+        label: 'sk-key',
+        secretParts: ['sk-12345', '67890abcdef tail'],
+        leakedPrefix: '12345',
+      },
+      {
+        label: 'email',
+        secretParts: ['alice.wang@exa', 'mple.com tail'],
+        leakedPrefix: 'alice.wang',
+      },
+      {
+        label: 'close-flush-sk',
+        secretParts: ['sk-12345', '67890abcdef'],
+        leakedPrefix: '12345',
+      },
+    ]
+
+    for (const scenario of scenarios) {
+      const mock = createMockCotTransport()
+      const controller = new TurnCotController({
+        transport: mock.transport,
+        chatId: 'oc_chat_1',
+        chatType: 'group',
+        replyMode: 'reply',
+        messageId: `om_msg_cap_${scenario.label}`,
+        threadKey: `sess-cap-${scenario.label}`,
+        runId: `run-cap-${scenario.label}`,
+        toolResultEnabled: true,
+        flushIntervalMs: 20,
+      })
+
+      // Fill right up to COT_MAX_TEXT_CHARS - 6 so the secret straddles the 16,000-char cap
+      const filler = `${'中'.repeat(COT_MAX_TEXT_CHARS - 6)}`
+      controller.push({
+        type: 'reasoning-delta',
+        blockKey: 'b-cap',
+        stepKey: '1:1',
+        text: filler,
+      })
+      for (const part of scenario.secretParts) {
+        controller.push({
+          type: 'reasoning-delta',
+          blockKey: 'b-cap',
+          stepKey: '1:1',
+          text: part,
+        })
+        await sleep(30)
+      }
+      // Extra deltas beyond the cap must be ignored without leaking or emitting empty content
+      controller.push({
+        type: 'reasoning-delta',
+        blockKey: 'b-cap',
+        stepKey: '1:1',
+        text: 'extra Bearer secret_over_cap_999',
+      })
+      controller.push({ type: 'reasoning-block-end', blockKey: 'b-cap' })
+      await controller.finish('done')
+
+      const allEvents = mock.appended.flatMap((b) => b.events)
+      const contentEvents = allEvents.filter((e) => e.event_type === 'REASONING_MESSAGE_CONTENT')
+      const fullStream = contentEvents
+        .map((e) => (JSON.parse(e.content) as { delta: string }).delta)
+        .join('')
+
+      expect(fullStream.length).toBeLessThanOrEqual(COT_MAX_TEXT_CHARS)
+      expect(fullStream).not.toContain(scenario.leakedPrefix)
+      expect(fullStream).not.toContain('secret_over_cap_999')
+      expect(contentEvents.every((e) => (JSON.parse(e.content) as { delta: string }).delta.length > 0)).toBe(
+        true,
+      )
+      expect(allEvents.filter((e) => e.event_type === 'REASONING_MESSAGE_END')).toHaveLength(1)
+    }
   })
 })
 

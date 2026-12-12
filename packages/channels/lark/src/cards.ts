@@ -127,12 +127,14 @@ export type LarkApprovalResolutionStatus =
 
 const BEARER_SECRET_RE = /\bBearer\s+[^\s"'`\\]+/gi
 const JSON_SECRET_FIELD_RE =
-  /("(?:token|api[_-]?key|secret|password)"\s*:\s*)"(?:[^"\\]|\\.)+(?:"|$)/gi
+  /((?<!\\)"(?:token|api[_-]?key|secret|password)"\s*:\s*)"(?:[^"\\]|\\[\s\S]|\\$)+(?:"|$)/gi
+const ESCAPED_JSON_SECRET_FIELD_RE =
+  /((?<!\\)(\\{1,8})"(?:token|api[_-]?key|secret|password)\2"\s*:\s*)\2"(?:(?!\2")[^\r\n])+(?:\2"|$)/gi
 const QUOTED_SECRET_KV_RE =
-  /\b((?:token|api[_-]?key|secret|password)\s*[=:]\s*)(?:("(?:[^"\\\r\n]|\\.)+(?:"|$))|('[^'\r\n]+(?:'|$))|(\\"[^"\\\r\n]+(?:\\"|$)))/gi
+  /\b((?:token|api[_-]?key|secret|password)\s*[=:]\s*)(?:("(?:[^"\\\r\n]|\\[^\r\n]|\\$)+(?:"|$))|('[^'\r\n]+(?:'|$))|((\\{1,8})"(?:(?!\5")[^\r\n])+(?:\5"|$)))/gi
 const PLAIN_SECRET_KV_RE = /\b(?:token|api[_-]?key|secret|password)\s*[=:]\s*[^\s"'`&\\]+/gi
 const SK_SECRET_RE = /\bsk-[A-Za-z0-9_-]{10,}\b/g
-const EMAIL_PII_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
+const EMAIL_PII_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g
 const CN_MOBILE_PII_RE = /(?<!\d)1[3-9]\d{9}(?!\d)/g
 
 /**
@@ -143,11 +145,16 @@ export function redactSecretsAndPiiPreservingWhitespace(raw: string): string {
   return raw
     .replace(BEARER_SECRET_RE, 'Bearer [REDACTED]')
     .replace(JSON_SECRET_FIELD_RE, '$1"[REDACTED_SECRET]"')
-    .replace(QUOTED_SECRET_KV_RE, (_match, prefix: string, dbl?: string, sgl?: string) => {
-      if (dbl) return `${prefix}"[REDACTED_SECRET]"`
-      if (sgl) return `${prefix}'[REDACTED_SECRET]'`
-      return `${prefix}\\"[REDACTED_SECRET]\\"`
-    })
+    .replace(ESCAPED_JSON_SECRET_FIELD_RE, '$1$2"[REDACTED_SECRET]$2"')
+    .replace(
+      QUOTED_SECRET_KV_RE,
+      (_match, prefix: string, dbl?: string, sgl?: string, _esc?: string, escSlashes?: string) => {
+        if (dbl) return `${prefix}"[REDACTED_SECRET]"`
+        if (sgl) return `${prefix}'[REDACTED_SECRET]'`
+        const bs = escSlashes ?? '\\'
+        return `${prefix}${bs}"[REDACTED_SECRET]${bs}"`
+      },
+    )
     .replace(PLAIN_SECRET_KV_RE, '[REDACTED_SECRET]')
     .replace(SK_SECRET_RE, 'sk-[REDACTED]')
     .replace(EMAIL_PII_RE, '[已脱敏邮箱]')
