@@ -8,6 +8,8 @@ import {
   buildReplyCard,
   LarkBotConfigSchema,
   LarkReminderItemSchema,
+  redactSecretsAndPii,
+  redactSecretsAndPiiPreservingWhitespace,
   sanitizeApprovalReasonForCard,
 } from '../src/index.js'
 
@@ -217,5 +219,97 @@ describe('Feishu Card JSON 2.0 width_mode configuration', () => {
       operatorLabel: 'Sam',
     }) as { header: { template: string } }
     expect(rejectedStatus.header.template).toBe('red')
+  })
+
+  it('preserves whitespace, JSON escaping, and quotes when redacting secrets and PII', () => {
+    // Whitespace preservation vs default trimmed wrapper
+    expect(redactSecretsAndPiiPreservingWhitespace('  Bearer secret_abc  \n')).toBe(
+      '  Bearer [REDACTED]  \n',
+    )
+    expect(redactSecretsAndPii('  Bearer secret_abc  \n')).toBe('Bearer [REDACTED]')
+
+    // Escaped quotes inside serialized JSON commands remain valid JSON after redaction
+    const jsonCmd = JSON.stringify({
+      command:
+        'curl -H "Authorization: Bearer secret_abc" "https://api.example.com/v1?token=tok_demo_123&ok=1"',
+    })
+    const redactedJsonCmd = redactSecretsAndPiiPreservingWhitespace(jsonCmd)
+    const parsedCmd = JSON.parse(redactedJsonCmd) as { command: string }
+    expect(parsedCmd.command).toBe(
+      'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?[REDACTED_SECRET]&ok=1"',
+    )
+
+    // Quoted assignments and JSON credential fields preserve quote structure and do not touch resource tokens
+    const quotedShell =
+      'export token="tok_demo_123" api_key=\'key_demo_456\' password="pwd_demo_789" && echo ok'
+    expect(redactSecretsAndPii(quotedShell)).toBe(
+      'export token="[REDACTED_SECRET]" api_key=\'[REDACTED_SECRET]\' password="[REDACTED_SECRET]" && echo ok',
+    )
+
+    const jsonSecrets = JSON.stringify({
+      token: 'tok_demo_123',
+      api_key: 'key_demo_456',
+      secret: 'sec_demo_789',
+      password: 'pwd_demo_000',
+      page_token: 'pt_keep_me',
+      wiki_token: 'wk_keep_me',
+      command: 'export token="nested_tok"',
+    })
+    const redactedJsonSecrets = redactSecretsAndPii(jsonSecrets)
+    expect(JSON.parse(redactedJsonSecrets)).toEqual({
+      token: '[REDACTED_SECRET]',
+      api_key: '[REDACTED_SECRET]',
+      secret: '[REDACTED_SECRET]',
+      password: '[REDACTED_SECRET]',
+      page_token: 'pt_keep_me',
+      wiki_token: 'wk_keep_me',
+      command: 'export token="[REDACTED_SECRET]"',
+    })
+
+    // Idempotent on already redacted output and avoids false positives on 13-digit timestamps
+    expect(redactSecretsAndPii(redactedJsonSecrets)).toBe(redactedJsonSecrets)
+    expect(redactSecretsAndPii('ts=1765494461000 contact user@example.com 13800138000')).toBe(
+      'ts=1765494461000 contact [已脱敏邮箱] [已脱敏号码]',
+    )
+
+    // Embedded escaped JSON secret fields keep symmetric escaping and preserve outer+inner JSON validity
+    const nestedShellCmd =
+      'echo "{\\"password\\": \\"pwd_demo\\", \\"token\\": \\"\\", \\"page_token\\": \\"pt_keep\\"}"'
+    const redactedNestedCmd = redactSecretsAndPiiPreservingWhitespace(nestedShellCmd)
+    expect(redactedNestedCmd).toBe(
+      'echo "{\\"password\\": \\"[REDACTED_SECRET]\\", \\"token\\": \\"\\", \\"page_token\\": \\"pt_keep\\"}"',
+    )
+    const serializedNestedJson = JSON.stringify({ command: nestedShellCmd })
+    const redactedSerializedNested = redactSecretsAndPiiPreservingWhitespace(serializedNestedJson)
+    const parsedOuter = JSON.parse(redactedSerializedNested) as { command: string }
+    expect(parsedOuter.command).toBe(redactedNestedCmd)
+    expect(redactedSerializedNested).not.toContain('pwd_demo')
+
+    // Truncated trailing isolated backslashes still redact cleanly
+    expect(redactSecretsAndPii('{"token": "tok_demo\\')).toBe('{"token": "[REDACTED_SECRET]"')
+    expect(redactSecretsAndPii('token="tok_demo\\')).toBe('token="[REDACTED_SECRET]"')
+    expect(redactSecretsAndPii('password=\\"pwd_demo\\')).toBe('password=\\"[REDACTED_SECRET]\\"')
+    expect(redactSecretsAndPii('\\"token\\": \\"tok_demo\\')).toBe(
+      '\\"token\\": \\"[REDACTED_SECRET]\\"',
+    )
+  })
+
+  it('completes redaction in linear time on >= 100 KB adversarial inputs without ReDoS backtracking', () => {
+    const cases = [
+      `${'a.b_c+d-e'.repeat(12_000)}!`,
+      `${'9'.repeat(120_000)}!`,
+      `user@${'sub1.'.repeat(25_000)}!`,
+      `"token": "${'x'.repeat(110_000)}\\`,
+      `token="${'y'.repeat(110_000)}\\\n`,
+      `\\"password\\": \\"${'z'.repeat(110_000)}\n`,
+    ]
+    const startMs = performance.now()
+    for (const input of cases) {
+      expect(input.length).toBeGreaterThanOrEqual(100_000)
+      const out = redactSecretsAndPiiPreservingWhitespace(input)
+      expect(out.length).toBeGreaterThan(0)
+    }
+    const elapsedMs = performance.now() - startMs
+    expect(elapsedMs).toBeLessThan(200)
   })
 })

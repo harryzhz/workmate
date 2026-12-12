@@ -1,5 +1,6 @@
 import {
   COT_MAX_TEXT_CHARS,
+  COT_STREAM_SECRET_HOLDBACK_MAX_CHARS,
   COT_TEXT_CHUNK_CHARS,
   buildCotFinishEvents,
   buildCotPrologueEvents,
@@ -7,6 +8,7 @@ import {
   buildCotToolCallEvents,
   buildCotToolResultEvents,
   createCotEvent,
+  redactCotStreamingChunk,
   resolveCotPlacement,
   splitCotTextChunks,
   type CotEventPayload,
@@ -299,9 +301,13 @@ export class TurnCotController {
       }
     }
 
-    const remaining = COT_MAX_TEXT_CHARS - this.openStream.emittedChars - this.openStream.pendingText.length
-    if (remaining <= 0) return
-    this.openStream.pendingText += text.length > remaining ? text.slice(0, remaining) : text
+    const remainingBudget = COT_MAX_TEXT_CHARS - this.openStream.emittedChars
+    if (remainingBudget <= 0) return
+    const maxBuffer = remainingBudget + COT_STREAM_SECRET_HOLDBACK_MAX_CHARS
+    const bufferCapacity = maxBuffer - this.openStream.pendingText.length
+    if (bufferCapacity <= 0) return
+    this.openStream.pendingText +=
+      text.length > bufferCapacity ? text.slice(0, bufferCapacity) : text
 
     if (!this.openStream.started && this.openStream.pendingText.trim().length > 0) {
       this.flushOpenStreamBuffer()
@@ -318,10 +324,21 @@ export class TurnCotController {
     this.clearFlushTimer()
     const stream = this.openStream
     if (!stream || !stream.pendingText) return
+    const remainingBudget = Math.max(0, COT_MAX_TEXT_CHARS - stream.emittedChars)
+    if (remainingBudget <= 0) {
+      stream.pendingText = ''
+      return
+    }
     if (!stream.started && !stream.pendingText.trim()) return
 
-    const text = stream.pendingText
-    stream.pendingText = ''
+    const { emit, carry } = redactCotStreamingChunk(stream.pendingText, { flushAll: false })
+    if (!emit) return
+    if (!stream.started && !emit.trim()) return
+
+    const chunks = splitCotTextChunks(emit, COT_TEXT_CHUNK_CHARS, remainingBudget)
+    if (chunks.length === 0) return
+
+    stream.pendingText = carry
     const ts = Date.now()
     const batch: CotEventPayload[] = []
 
@@ -333,13 +350,17 @@ export class TurnCotController {
       )
     }
 
-    const chunks = splitCotTextChunks(text, COT_TEXT_CHUNK_CHARS, COT_MAX_TEXT_CHARS)
+    let emittedLen = 0
     for (const chunk of chunks) {
+      emittedLen += chunk.length
       batch.push(
         createCotEvent('REASONING_MESSAGE_CONTENT', { messageId: stream.messageId, delta: chunk }, ts),
       )
     }
-    stream.emittedChars += text.length
+    stream.emittedChars += emittedLen
+    if (stream.emittedChars >= COT_MAX_TEXT_CHARS) {
+      stream.pendingText = ''
+    }
     this.enqueue(batch)
   }
 
@@ -354,28 +375,43 @@ export class TurnCotController {
     const stream = this.openStream
     if (!stream) return
     this.openStream = undefined
-    if (stream.pendingText && (stream.started || stream.pendingText.trim())) {
-      const ts = Date.now()
-      const batch: CotEventPayload[] = []
-      if (!stream.started) {
-        stream.started = true
-        this.lastReasoningId = stream.messageId
-        batch.push(
-          createCotEvent(
-            'REASONING_MESSAGE_START',
-            { messageId: stream.messageId, role: 'reasoning' },
-            ts,
-          ),
-        )
+    const remainingBudget = Math.max(0, COT_MAX_TEXT_CHARS - stream.emittedChars)
+    const { emit } =
+      remainingBudget > 0
+        ? redactCotStreamingChunk(stream.pendingText, { flushAll: true })
+        : { emit: '' }
+    if (remainingBudget > 0 && emit && (stream.started || emit.trim())) {
+      const chunks = splitCotTextChunks(emit, COT_TEXT_CHUNK_CHARS, remainingBudget)
+      if (chunks.length > 0) {
+        const ts = Date.now()
+        const batch: CotEventPayload[] = []
+        if (!stream.started) {
+          stream.started = true
+          this.lastReasoningId = stream.messageId
+          batch.push(
+            createCotEvent(
+              'REASONING_MESSAGE_START',
+              { messageId: stream.messageId, role: 'reasoning' },
+              ts,
+            ),
+          )
+        }
+        let emittedLen = 0
+        for (const chunk of chunks) {
+          emittedLen += chunk.length
+          batch.push(
+            createCotEvent(
+              'REASONING_MESSAGE_CONTENT',
+              { messageId: stream.messageId, delta: chunk },
+              ts,
+            ),
+          )
+        }
+        stream.emittedChars += emittedLen
+        batch.push(createCotEvent('REASONING_MESSAGE_END', { messageId: stream.messageId }, ts))
+        this.enqueue(batch)
+        return
       }
-      for (const chunk of splitCotTextChunks(stream.pendingText, COT_TEXT_CHUNK_CHARS, COT_MAX_TEXT_CHARS)) {
-        batch.push(
-          createCotEvent('REASONING_MESSAGE_CONTENT', { messageId: stream.messageId, delta: chunk }, ts),
-        )
-      }
-      batch.push(createCotEvent('REASONING_MESSAGE_END', { messageId: stream.messageId }, ts))
-      this.enqueue(batch)
-      return
     }
     if (stream.started) {
       this.enqueue([createCotEvent('REASONING_MESSAGE_END', { messageId: stream.messageId })])
