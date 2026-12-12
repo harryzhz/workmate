@@ -124,6 +124,7 @@ export function parseScheduleBinding(raw: unknown): LarkScheduleBinding {
     typeof obj.runAsUnionId === 'string' && obj.runAsUnionId.trim()
       ? obj.runAsUnionId.trim()
       : undefined
+  const delegateCreatorIdentity = obj.delegateCreatorIdentity === true
   return {
     scheduleId,
     enabled,
@@ -135,6 +136,7 @@ export function parseScheduleBinding(raw: unknown): LarkScheduleBinding {
     ...(createdByUnionId ? { createdByUnionId } : {}),
     ...(createdByName ? { createdByName } : {}),
     ...(runAsUnionId ? { runAsUnionId } : {}),
+    ...(delegateCreatorIdentity ? { delegateCreatorIdentity: true } : {}),
   }
 }
 
@@ -575,7 +577,7 @@ export class ConfigRepo {
     const rows = this.db
       .prepare(
         `SELECT schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json,
-                created_by_union_id, created_by_name, run_as_union_id
+                created_by_union_id, created_by_name, run_as_union_id, delegate_creator_identity
            FROM schedule_bindings
           ORDER BY rowid ASC`,
       )
@@ -590,6 +592,7 @@ export class ConfigRepo {
       created_by_union_id?: string | null
       created_by_name?: string | null
       run_as_union_id?: string | null
+      delegate_creator_identity?: number | null
     }>
     return rows.map((row) => this.hydrateScheduleBinding(row))
   }
@@ -598,7 +601,7 @@ export class ConfigRepo {
     const row = this.db
       .prepare(
         `SELECT schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json,
-                created_by_union_id, created_by_name, run_as_union_id
+                created_by_union_id, created_by_name, run_as_union_id, delegate_creator_identity
            FROM schedule_bindings
           WHERE schedule_id = ?`,
       )
@@ -614,6 +617,7 @@ export class ConfigRepo {
           created_by_union_id?: string | null
           created_by_name?: string | null
           run_as_union_id?: string | null
+          delegate_creator_identity?: number | null
         }
       | undefined
     return row ? this.hydrateScheduleBinding(row) : undefined
@@ -626,12 +630,19 @@ export class ConfigRepo {
     const hasCreatedByUnionId = Object.prototype.hasOwnProperty.call(obj, 'createdByUnionId')
     const hasCreatedByName = Object.prototype.hasOwnProperty.call(obj, 'createdByName')
     const hasRunAsUnionId = Object.prototype.hasOwnProperty.call(obj, 'runAsUnionId')
+    const hasDelegateCreatorIdentity = Object.prototype.hasOwnProperty.call(
+      obj,
+      'delegateCreatorIdentity',
+    )
 
     const createdByUnionId = hasCreatedByUnionId
       ? parsed.createdByUnionId
       : existing?.createdByUnionId
     const createdByName = hasCreatedByName ? parsed.createdByName : existing?.createdByName
     const runAsUnionId = hasRunAsUnionId ? parsed.runAsUnionId : existing?.runAsUnionId
+    const delegateCreatorIdentity = hasDelegateCreatorIdentity
+      ? parsed.delegateCreatorIdentity === true
+      : existing?.delegateCreatorIdentity === true
 
     const normalized: LarkScheduleBinding = {
       scheduleId: parsed.scheduleId,
@@ -644,14 +655,15 @@ export class ConfigRepo {
       ...(createdByUnionId ? { createdByUnionId } : {}),
       ...(createdByName ? { createdByName } : {}),
       ...(runAsUnionId ? { runAsUnionId } : {}),
+      ...(delegateCreatorIdentity ? { delegateCreatorIdentity: true } : {}),
     }
     this.db
       .prepare(
         `INSERT INTO schedule_bindings (
            schedule_id, enabled, delivery_mode, notify_on, send_intermediate, skip_non_workdays, targets_json,
-           created_by_union_id, created_by_name, run_as_union_id, updated_at_ms
+           created_by_union_id, created_by_name, run_as_union_id, delegate_creator_identity, updated_at_ms
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(schedule_id) DO UPDATE SET
            enabled = excluded.enabled,
            delivery_mode = excluded.delivery_mode,
@@ -662,6 +674,7 @@ export class ConfigRepo {
            created_by_union_id = excluded.created_by_union_id,
            created_by_name = excluded.created_by_name,
            run_as_union_id = excluded.run_as_union_id,
+           delegate_creator_identity = excluded.delegate_creator_identity,
            updated_at_ms = excluded.updated_at_ms`,
       )
       .run(
@@ -675,6 +688,7 @@ export class ConfigRepo {
         normalized.createdByUnionId ?? null,
         normalized.createdByName ?? null,
         normalized.runAsUnionId ?? null,
+        normalized.delegateCreatorIdentity ? 1 : 0,
         Date.now(),
       )
     this.scheduleConfigSnapshot()
@@ -800,6 +814,7 @@ export class ConfigRepo {
     created_by_union_id?: string | null
     created_by_name?: string | null
     run_as_union_id?: string | null
+    delegate_creator_identity?: number | null
   }): LarkScheduleBinding {
     let targets: LarkScheduleTarget[] = []
     try {
@@ -825,6 +840,7 @@ export class ConfigRepo {
       ...(createdByUnionId ? { createdByUnionId } : {}),
       ...(createdByName ? { createdByName } : {}),
       ...(runAsUnionId ? { runAsUnionId } : {}),
+      ...(row.delegate_creator_identity === 1 ? { delegateCreatorIdentity: true } : {}),
     }
   }
 }

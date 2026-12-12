@@ -149,6 +149,7 @@ export interface ScheduleBinding {
   createdByUnionId?: string
   createdByName?: string
   runAsUnionId?: string
+  delegateCreatorIdentity?: boolean
 }
 
 export interface IdentityMemberSummary {

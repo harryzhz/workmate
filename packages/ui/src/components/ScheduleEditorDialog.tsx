@@ -98,7 +98,8 @@ function bindingEquals(
     a.notifyOn !== b.notifyOn ||
     Boolean(a.sendIntermediateMessages) !== Boolean(b.sendIntermediateMessages) ||
     Boolean(a.skipNonWorkdays) !== Boolean(b.skipNonWorkdays) ||
-    (a.runAsUnionId ?? '') !== (b.runAsUnionId ?? '')
+    (a.runAsUnionId ?? '') !== (b.runAsUnionId ?? '') ||
+    Boolean(a.delegateCreatorIdentity) !== Boolean(b.delegateCreatorIdentity)
   ) {
     return false
   }
@@ -152,6 +153,7 @@ export function ScheduleEditorDialog({
     sendIntermediateMessages: false,
     skipNonWorkdays: false,
     runAsUnionId: '',
+    delegateCreatorIdentity: false,
   })
   const [initialBinding, setInitialBinding] = useState<Omit<ScheduleBinding, 'scheduleId'>>(bindingDraft)
   const [identityEnabled, setIdentityEnabled] = useState(false)
@@ -181,6 +183,7 @@ export function ScheduleEditorDialog({
         sendIntermediateMessages: false,
         skipNonWorkdays: false,
         runAsUnionId: '',
+        delegateCreatorIdentity: false,
       }
       setBindingDraft(initial)
       setInitialBinding(initial)
@@ -196,6 +199,7 @@ export function ScheduleEditorDialog({
         sendIntermediateMessages: Boolean(s.binding.sendIntermediateMessages),
         skipNonWorkdays: Boolean(s.binding.skipNonWorkdays),
         runAsUnionId: s.binding.runAsUnionId ?? '',
+        delegateCreatorIdentity: Boolean(s.binding.delegateCreatorIdentity),
       }
       setBindingDraft(initial)
       setInitialBinding(initial)
@@ -347,7 +351,10 @@ export function ScheduleEditorDialog({
     try {
       if (request.mode === 'create') {
         const timing = buildTimingFromDraft(ruleDraft)
-        const shouldSendBinding = bindingDraft.enabled || Boolean(bindingDraft.runAsUnionId?.trim())
+        const shouldSendBinding =
+          bindingDraft.enabled ||
+          Boolean(bindingDraft.runAsUnionId?.trim()) ||
+          Boolean(bindingDraft.delegateCreatorIdentity)
         await onCreate({
           title: ruleDraft.title.trim(),
           prompt: ruleDraft.prompt.trim(),
@@ -364,7 +371,11 @@ export function ScheduleEditorDialog({
           await onSaveEdit(s.id, {
             rulePatch,
             binding: bindingChanged
-              ? { ...bindingDraft, runAsUnionId: bindingDraft.runAsUnionId ?? '' }
+              ? {
+                  ...bindingDraft,
+                  runAsUnionId: bindingDraft.runAsUnionId ?? '',
+                  delegateCreatorIdentity: Boolean(bindingDraft.delegateCreatorIdentity),
+                }
               : null,
           })
         }
@@ -596,7 +607,9 @@ export function ScheduleEditorDialog({
             </SettingRow>
           )}
 
-          {(identityEnabled || Boolean(bindingDraft.runAsUnionId?.trim())) && (
+          {(identityEnabled ||
+            Boolean(bindingDraft.runAsUnionId?.trim()) ||
+            Boolean(bindingDraft.delegateCreatorIdentity)) && (
             <SettingRow
               title="执行身份"
               desc={
@@ -610,6 +623,21 @@ export function ScheduleEditorDialog({
                 options={identityChoices}
                 onChange={(runAsUnionId) =>
                   setBindingDraft((prev) => ({ ...prev, runAsUnionId }))
+                }
+              />
+            </SettingRow>
+          )}
+
+          {(identityEnabled || Boolean(bindingDraft.delegateCreatorIdentity)) && (
+            <SettingRow
+              title="同机协作透传执行身份"
+              desc="开启后，本任务同机交棒或快问伙伴时将继承上述执行身份，审计标记为定时委派；跨机不透传"
+            >
+              <Switch
+                label="同机协作透传执行身份"
+                checked={Boolean(bindingDraft.delegateCreatorIdentity)}
+                onChange={(delegateCreatorIdentity) =>
+                  setBindingDraft((prev) => ({ ...prev, delegateCreatorIdentity }))
                 }
               />
             </SettingRow>

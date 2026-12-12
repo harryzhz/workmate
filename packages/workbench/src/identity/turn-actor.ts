@@ -19,6 +19,8 @@ export interface TurnActorLike {
   readonly originHumanOpenId?: string
   readonly originHumanUnionId?: string
   readonly originHumanName?: string
+  /** True when `originHuman` was delegated from an explicitly whitelisted schedule. */
+  readonly originHumanDelegatedFromSchedule?: boolean
   /** True when a coalesced batch or mid-turn steer introduced conflicting human origins. */
   readonly originHumanAmbiguous?: boolean
 }
@@ -26,7 +28,7 @@ export interface TurnActorLike {
 export type ClassifiedTurnActor =
   | {
       readonly kind: 'human'
-      readonly source: 'human_turn' | 'peer_delegated'
+      readonly source: 'human_turn' | 'peer_delegated' | 'scheduled_peer_delegated'
       readonly botId?: string
       readonly unionId?: string
       readonly openId?: string
@@ -81,7 +83,10 @@ export function classifyExecutingTurnActor(turn: TurnActorLike): ClassifiedTurnA
     if (unionId || openId) {
       return {
         kind: 'human',
-        source: 'peer_delegated',
+        source:
+          turn.originHumanDelegatedFromSchedule === true
+            ? 'scheduled_peer_delegated'
+            : 'peer_delegated',
         ...(turn.botId ? { botId: turn.botId } : {}),
         ...(unionId ? { unionId } : {}),
         ...(openId ? { openId } : {}),

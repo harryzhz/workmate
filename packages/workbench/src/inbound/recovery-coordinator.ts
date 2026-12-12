@@ -389,10 +389,13 @@ export class TurnRecoveryCoordinator {
 
     // Compatibility fallback for peer-collab turns persisted prior to migration 022
     // (e.g. a lossless hot-reload upgrading from an older bundle without `origin_human_json`).
+    // Never scrape thread history for automation-originated LocalBus handoffs so a schedule
+    // with `delegateCreatorIdentity: false` cannot accidentally pick up an unrelated human.
     if (
       lead.trigger !== 'peer-collab' ||
       !bot ||
       !lead.inboundMsg ||
+      lead.inboundMsg.localBusAutomationOrigin === true ||
       !groupConfig?.collab?.enabled ||
       !this.host.peerCollab
     ) {

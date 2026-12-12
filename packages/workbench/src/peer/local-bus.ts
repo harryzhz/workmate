@@ -93,6 +93,8 @@ interface ActivePeerAskState {
   readonly originReplyToMessageId?: string
   readonly originReplyInThread: boolean
   readonly originHumanUnionId?: string
+  readonly originHumanDelegatedFromSchedule?: boolean
+  readonly originFromAutomation?: boolean
   readonly controller: AbortController
 }
 
@@ -136,6 +138,8 @@ export interface LocalPeerBusHost {
   readonly getCollabService: () => PeerCollabServicePort
   /** Resolves explicit human attribution (creator / runAs) for an active schedule or reminder session. */
   readonly resolveAutomationOriginHuman?: (sessionId: string) => PeerCollabOriginHuman | undefined
+  /** Returns true when `sessionId` belongs to a non-interactive automation session (schedule/reminder/dreaming). */
+  readonly isAutomationSession?: (sessionId: string) => boolean
   readonly trySteer?: (
     agent: Parameters<typeof trySteerLiveAgent>[0],
     message: Parameters<typeof trySteerLiveAgent>[1],
@@ -317,6 +321,15 @@ export class LocalPeerBus implements LocalPeerBusPort {
     }
     const text = lines.join('\n')
 
+    const inbound = this.host.getInbound()
+    const explicitOrigin = input.originHuman
+    const sourceExecCtx = inbound.getExecutingTurnContext?.(input.sessionId)
+    const isAutomationOrigin =
+      Boolean(input.suppressThreadHistoryOriginFallback) ||
+      (msg.senderType === 'bot' && Boolean(msg.localBusAutomationOrigin)) ||
+      Boolean(sourceExecCtx?.senderType === 'bot' && sourceExecCtx.originFromAutomation) ||
+      (!sourceExecCtx && Boolean(this.host.isAutomationSession?.(input.sessionId)))
+
     const syntheticMsg: InboundLarkMessage = {
       botId: targetReady.bot.id,
       larkAppId: targetReady.bot.larkAppId,
@@ -324,6 +337,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       messageId: syntheticId,
       replyAnchorMessageId,
       localBusSynthetic: true,
+      ...(isAutomationOrigin ? { localBusAutomationOrigin: true } : {}),
       chatId: msg.chatId,
       chatType: 'group',
       ...(rootOrExisting ? { rootId: rootOrExisting } : sentReply?.messageId ? { rootId: sentReply.messageId } : {}),
@@ -339,9 +353,6 @@ export class LocalPeerBus implements LocalPeerBusPort {
       createTimeMs: Date.now(),
     }
 
-    const inbound = this.host.getInbound()
-    const explicitOrigin = input.originHuman
-    const sourceExecCtx = inbound.getExecutingTurnContext?.(input.sessionId)
     const automationOrigin =
       !explicitOrigin && !sourceExecCtx
         ? this.host.resolveAutomationOriginHuman?.(input.sessionId)
@@ -364,6 +375,13 @@ export class LocalPeerBus implements LocalPeerBusPort {
         ? sourceExecCtx.originHumanName
         : sourceExecCtx?.senderName) ??
       automationOrigin?.name
+    const sourceHumanDelegatedFromSchedule = explicitOrigin
+      ? explicitOrigin.delegatedFromSchedule === true
+      : sourceExecCtx?.senderType === 'bot'
+        ? sourceExecCtx.originHumanDelegatedFromSchedule === true
+        : sourceExecCtx?.senderType === 'user' || msg.senderType === 'user'
+          ? false
+          : automationOrigin?.delegatedFromSchedule === true
     const handoffThreadRef =
       sentReply?.threadId || msg.threadId || rootOrExisting || sentReply?.messageId
     const originHuman = await this.resolveOriginHumanForTargetBot({
@@ -374,6 +392,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(sourceHumanOpenId ? { sourceHumanOpenId } : {}),
       ...(sourceHumanUnionId ? { sourceHumanUnionId } : {}),
       ...(sourceHumanName ? { sourceHumanName } : {}),
+      ...(sourceHumanDelegatedFromSchedule ? { delegatedFromSchedule: true } : {}),
+      ...(isAutomationOrigin ? { skipThreadHistoryFallback: true } : {}),
     })
 
     // Synchronously persist `peer_collab_events` BEFORE dispatching async `inbound.handleInbound`
@@ -457,6 +477,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly sourceHumanOpenId?: string
     readonly sourceHumanUnionId?: string
     readonly sourceHumanName?: string
+    readonly delegatedFromSchedule?: boolean
+    readonly skipThreadHistoryFallback?: boolean
   }): Promise<PeerCollabOriginHuman | undefined> {
     return await this.originHumanResolver.resolveOriginHumanForTargetBot({
       sourceBotId: input.sourceBotId,
@@ -466,6 +488,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(input.sourceHumanOpenId ? { sourceHumanOpenId: input.sourceHumanOpenId } : {}),
       ...(input.sourceHumanUnionId ? { sourceHumanUnionId: input.sourceHumanUnionId } : {}),
       ...(input.sourceHumanName ? { sourceHumanName: input.sourceHumanName } : {}),
+      ...(input.delegatedFromSchedule ? { delegatedFromSchedule: true } : {}),
+      ...(input.skipThreadHistoryFallback ? { skipThreadHistoryFallback: true } : {}),
     })
   }
 
@@ -670,6 +694,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly sourceHumanOpenId?: string
     readonly sourceHumanUnionId?: string
     readonly sourceHumanName?: string
+    readonly sourceHumanDelegatedFromSchedule?: boolean
+    readonly skipThreadHistoryFallback?: boolean
   } {
     const { sourceBot, targetBot, targetOpenId, chatId, question } = validated
     const facade = this.host.getFacade()
@@ -748,6 +774,12 @@ export class LocalPeerBus implements LocalPeerBusPort {
       !parentExecCtx && parentSessionId
         ? this.host.resolveAutomationOriginHuman?.(parentSessionId)
         : undefined
+    const isParentAutomation =
+      Boolean(parentAsk?.originFromAutomation) ||
+      Boolean(parentExecCtx?.senderType === 'bot' && parentExecCtx.originFromAutomation) ||
+      (!parentAsk &&
+        !parentExecCtx &&
+        Boolean(parentSessionId && this.host.isAutomationSession?.(parentSessionId)))
     const sourceHumanOpenId =
       (parentExecCtx?.senderType === 'bot'
         ? parentExecCtx.originHumanOpenId
@@ -762,6 +794,13 @@ export class LocalPeerBus implements LocalPeerBusPort {
       (parentExecCtx?.senderType === 'bot'
         ? parentExecCtx.originHumanName
         : parentExecCtx?.senderName) ?? parentAutomationOrigin?.name
+    const sourceHumanDelegatedFromSchedule = parentAsk
+      ? parentAsk.originHumanDelegatedFromSchedule === true
+      : parentExecCtx?.senderType === 'bot'
+        ? parentExecCtx.originHumanDelegatedFromSchedule === true
+        : parentExecCtx?.senderType === 'user'
+          ? false
+          : parentAutomationOrigin?.delegatedFromSchedule === true
 
     const askId = `ask_${randomUUID().slice(0, 12)}`
     const askController = new AbortController()
@@ -782,6 +821,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(originReplyToMessageId ? { originReplyToMessageId } : {}),
       originReplyInThread,
       ...(sourceHumanUnionId ? { originHumanUnionId: sourceHumanUnionId } : {}),
+      ...(sourceHumanDelegatedFromSchedule ? { originHumanDelegatedFromSchedule: true } : {}),
+      ...(isParentAutomation ? { originFromAutomation: true } : {}),
       controller: askController,
     }
     this.activeAsksById.set(askId, askState)
@@ -801,6 +842,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(sourceHumanOpenId ? { sourceHumanOpenId } : {}),
       ...(sourceHumanUnionId ? { sourceHumanUnionId } : {}),
       ...(sourceHumanName ? { sourceHumanName } : {}),
+      ...(sourceHumanDelegatedFromSchedule ? { sourceHumanDelegatedFromSchedule: true } : {}),
+      ...(isParentAutomation ? { skipThreadHistoryFallback: true } : {}),
     }
   }
 
@@ -820,6 +863,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly threadAnchor?: string
     readonly threadAnchors: ReadonlySet<string>
     readonly originHuman?: PeerCollabOriginHuman
+    readonly originFromAutomation?: boolean
   }> {
     const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
     const originHuman = await this.resolveOriginHumanForTargetBot({
@@ -830,6 +874,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(reservation.sourceHumanOpenId ? { sourceHumanOpenId: reservation.sourceHumanOpenId } : {}),
       ...(reservation.sourceHumanUnionId ? { sourceHumanUnionId: reservation.sourceHumanUnionId } : {}),
       ...(reservation.sourceHumanName ? { sourceHumanName: reservation.sourceHumanName } : {}),
+      ...(reservation.sourceHumanDelegatedFromSchedule ? { delegatedFromSchedule: true } : {}),
+      ...(reservation.skipThreadHistoryFallback ? { skipThreadHistoryFallback: true } : {}),
     })
 
     if (
@@ -861,10 +907,16 @@ export class LocalPeerBus implements LocalPeerBusPort {
       throw new PeerCollabError('peer_ask_cancelled', errMsg, 499)
     }
 
-    if (originHuman?.unionId && reservation.askState.originHumanUnionId !== originHuman.unionId) {
+    if (
+      originHuman?.unionId &&
+      (reservation.askState.originHumanUnionId !== originHuman.unionId ||
+        Boolean(reservation.askState.originHumanDelegatedFromSchedule) !==
+          Boolean(originHuman.delegatedFromSchedule))
+    ) {
       this.activeAsksById.set(reservation.askId, {
         ...reservation.askState,
         originHumanUnionId: originHuman.unionId,
+        ...(originHuman.delegatedFromSchedule ? { originHumanDelegatedFromSchedule: true } : {}),
       })
     }
 
@@ -880,6 +932,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(reservation.threadAnchor ? { threadAnchor: reservation.threadAnchor } : {}),
       threadAnchors: reservation.threadAnchors,
       ...(originHuman ? { originHuman } : {}),
+      ...(reservation.skipThreadHistoryFallback ? { originFromAutomation: true } : {}),
     }
   }
 
@@ -975,6 +1028,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       messageId: askId,
       ...(callCtx.originReplyToMessageId ? { replyAnchorMessageId: callCtx.originReplyToMessageId } : {}),
       localBusSynthetic: true,
+      ...(callCtx.originFromAutomation ? { localBusAutomationOrigin: true } : {}),
       chatId,
       chatType: 'group',
       ...(callCtx.threadAnchor ? { rootId: callCtx.threadAnchor } : {}),
@@ -1027,6 +1081,10 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(callCtx.originHuman?.openId ? { originHumanOpenId: callCtx.originHuman.openId } : {}),
       ...(callCtx.originHuman?.unionId ? { originHumanUnionId: callCtx.originHuman.unionId } : {}),
       ...(callCtx.originHuman?.name ? { originHumanName: callCtx.originHuman.name } : {}),
+      ...(callCtx.originHuman?.delegatedFromSchedule
+        ? { originHumanDelegatedFromSchedule: true }
+        : {}),
+      ...(callCtx.originFromAutomation ? { originFromAutomation: true } : {}),
       workingDir,
       routeKey,
       messageId: askId,
@@ -1081,6 +1139,10 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(callCtx.originReplyToMessageId ? { originReplyToMessageId: callCtx.originReplyToMessageId } : {}),
       originReplyInThread: callCtx.originReplyInThread,
       ...(callCtx.originHuman?.unionId ? { originHumanUnionId: callCtx.originHuman.unionId } : {}),
+      ...(callCtx.originHuman?.delegatedFromSchedule
+        ? { originHumanDelegatedFromSchedule: true }
+        : {}),
+      ...(callCtx.originFromAutomation ? { originFromAutomation: true } : {}),
       controller: askController,
     }
     this.activeAsksById.set(askId, askState)

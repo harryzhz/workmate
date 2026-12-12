@@ -29,6 +29,7 @@ import { DREAM_SESSION_WATERMARKS_MIGRATION } from './024-dream-session-watermar
 import { TELEMETRY_INDEX_SLIMMING_MIGRATION } from './025-telemetry-index-slimming.js'
 import { COLLAB_TEAMS_MIGRATION } from './026-collab-teams.js'
 import { COLLAB_TASK_SESSIONS_MIGRATION } from './027-collab-task-sessions.js'
+import { SCHEDULE_DELEGATE_IDENTITY_MIGRATION } from './028-schedule-delegate-identity.js'
 
 export type { SqlMigration }
 export {
@@ -59,6 +60,7 @@ export {
   TELEMETRY_INDEX_SLIMMING_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
   COLLAB_TASK_SESSIONS_MIGRATION,
+  SCHEDULE_DELEGATE_IDENTITY_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -89,6 +91,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   TELEMETRY_INDEX_SLIMMING_MIGRATION,
   COLLAB_TEAMS_MIGRATION,
   COLLAB_TASK_SESSIONS_MIGRATION,
+  SCHEDULE_DELEGATE_IDENTITY_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

@@ -424,6 +424,7 @@ export type IdentityResolutionErrorCode =
 export type IdentityResolutionSource =
   | 'human_turn'
   | 'peer_delegated'
+  | 'scheduled_peer_delegated'
   | 'bot_listener_admin'
   | 'schedule_run_as'
   | 'schedule_creator'
@@ -444,6 +445,7 @@ export interface AutomationSessionIdentityContext {
   readonly creatorUnionId?: string
   readonly creatorOpenId?: string
   readonly creatorName?: string
+  readonly delegateCreatorIdentity?: boolean
   readonly label?: string
 }
 

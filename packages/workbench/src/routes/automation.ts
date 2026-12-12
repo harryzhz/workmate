@@ -44,6 +44,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           sendIntermediateMessages?: unknown
           skipNonWorkdays?: unknown
           runAsUnionId?: unknown
+          delegateCreatorIdentity?: unknown
         }
       }
       const title = typeof body.title === 'string' ? body.title.trim() : ''
@@ -91,6 +92,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           ? { skipNonWorkdays: rawBinding.skipNonWorkdays }
           : {}),
         ...(normalizedRunAs ? { runAsUnionId: normalizedRunAs } : {}),
+        ...(rawBinding?.delegateCreatorIdentity === true ? { delegateCreatorIdentity: true } : {}),
       })
       return ok({ ok: true, ...created }, 201)
     },
@@ -154,15 +156,38 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
             403,
           )
         }
+        if (
+          Object.prototype.hasOwnProperty.call(body, 'delegateCreatorIdentity') &&
+          body.delegateCreatorIdentity === true
+        ) {
+          return ok(
+            {
+              ok: false,
+              code: 'delegate_identity_override_forbidden',
+              error:
+                '普通会话中禁止开启定时任务的同机协作执行身份透传（delegateCreatorIdentity）；请由管理员或在控制台开启',
+            },
+            403,
+          )
+        }
         delete nextPayload.createdByUnionId
         delete nextPayload.createdByName
         delete nextPayload.runAsUnionId
-      } else if (Object.prototype.hasOwnProperty.call(body, 'runAsUnionId')) {
-        const rawRunAs = typeof body.runAsUnionId === 'string' ? body.runAsUnionId.trim() : ''
-        if (!rawRunAs || rawRunAs.toLowerCase() === 'auto' || rawRunAs.toLowerCase() === 'none') {
-          nextPayload.runAsUnionId = ''
-        } else {
-          nextPayload.runAsUnionId = manager.identity?.findMember(rawRunAs)?.unionId ?? rawRunAs
+        delete nextPayload.delegateCreatorIdentity
+      } else {
+        if (Object.prototype.hasOwnProperty.call(body, 'runAsUnionId')) {
+          const rawRunAs = typeof body.runAsUnionId === 'string' ? body.runAsUnionId.trim() : ''
+          if (!rawRunAs || rawRunAs.toLowerCase() === 'auto' || rawRunAs.toLowerCase() === 'none') {
+            nextPayload.runAsUnionId = ''
+          } else {
+            nextPayload.runAsUnionId = manager.identity?.findMember(rawRunAs)?.unionId ?? rawRunAs
+          }
+        }
+        if (
+          Object.prototype.hasOwnProperty.call(body, 'delegateCreatorIdentity') &&
+          typeof body.delegateCreatorIdentity !== 'boolean'
+        ) {
+          delete nextPayload.delegateCreatorIdentity
         }
       }
       const saved = manager.store.upsertScheduleBinding(nextPayload)

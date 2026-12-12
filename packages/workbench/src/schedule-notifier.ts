@@ -22,6 +22,7 @@ import {
   type ScheduleTargetContextItem,
 } from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from './fs-browser.js'
+import type { DelegatedIdentityMemberSummary } from './identity/schedule-delegation.js'
 import { BackgroundTaskScope } from './lifecycle/background-task-scope.js'
 import type { MemoryService } from './memory-service.js'
 import type { PendingPeerHandoff, SchedulePeerCollabBridge } from './peer/types.js'
@@ -202,6 +203,7 @@ export interface ScheduleDeliveryHost {
   readonly workspaces: WorkspaceGrouping
   readonly memory?: MemoryService
   readonly peerCollab?: SchedulePeerCollabBridge
+  findIdentityMember?(unionIdOrSlug: string): DelegatedIdentityMemberSummary | undefined
   getBotOpenId?(botId: string): string | undefined
   getCachedUserName?(botId: string, openId: string): string | undefined
   sendScheduleMessage(input: {
@@ -587,6 +589,7 @@ export class ScheduleNotifier {
         readonly creatorUnionId?: string
         readonly creatorOpenId?: string
         readonly creatorName?: string
+        readonly delegateCreatorIdentity?: boolean
         readonly label?: string
       }
     | undefined {
@@ -651,6 +654,7 @@ export class ScheduleNotifier {
       ...(explicit?.createdByName || p2pCreatorName
         ? { creatorName: explicit?.createdByName ?? p2pCreatorName }
         : {}),
+      ...(explicit?.delegateCreatorIdentity ? { delegateCreatorIdentity: true } : {}),
       ...(entry?.title ? { label: entry.title } : {}),
     }
   }
@@ -1180,6 +1184,7 @@ export class ScheduleNotifier {
     readonly createdByUnionId?: string
     readonly createdByName?: string
     readonly runAsUnionId?: string
+    readonly delegateCreatorIdentity?: boolean
   }): Promise<{ readonly entry: ScheduleEntryLike; readonly binding?: LarkScheduleBinding }> {
     const service = this.service()
     if (!service?.create) {
@@ -1224,7 +1229,11 @@ export class ScheduleNotifier {
       input.bindingEnabled === true ||
       (input.bindingEnabled !== false && Boolean(input.targets && input.targets.length > 0))
     const hasNotifyTargets = shouldBind && Boolean(input.targets && input.targets.length > 0)
-    const hasIdentityMeta = Boolean(input.createdByUnionId?.trim() || input.runAsUnionId?.trim())
+    const hasIdentityMeta = Boolean(
+      input.createdByUnionId?.trim() ||
+        input.runAsUnionId?.trim() ||
+        input.delegateCreatorIdentity === true,
+    )
     if (hasNotifyTargets || hasIdentityMeta) {
       binding = this.host.store.upsertScheduleBinding({
         scheduleId: entry.id,
@@ -1237,6 +1246,7 @@ export class ScheduleNotifier {
         ...(input.createdByUnionId?.trim() ? { createdByUnionId: input.createdByUnionId.trim() } : {}),
         ...(input.createdByName?.trim() ? { createdByName: input.createdByName.trim() } : {}),
         ...(input.runAsUnionId?.trim() ? { runAsUnionId: input.runAsUnionId.trim() } : {}),
+        ...(input.delegateCreatorIdentity === true ? { delegateCreatorIdentity: true } : {}),
       })
       this.runBackground('schedule context cache refresh', () => this.refreshScheduleContextCache())
     }

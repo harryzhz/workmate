@@ -42,6 +42,10 @@ export interface ExecutingTurnContext {
   readonly originHumanOpenId?: string
   readonly originHumanUnionId?: string
   readonly originHumanName?: string
+  /** True when `originHuman` was delegated from an explicitly whitelisted schedule. */
+  readonly originHumanDelegatedFromSchedule?: boolean
+  /** True when this bot turn originated from a non-interactive automation session (schedule/reminder/dreaming). */
+  readonly originFromAutomation?: boolean
   /** True when a coalesced batch or mid-turn steer mixed conflicting human origins. */
   readonly originHumanAmbiguous?: boolean
   readonly workingDir?: string
@@ -96,6 +100,7 @@ export function extractOriginHumanFromExecutingContext(
       ...(ctx.originHumanOpenId ? { openId: ctx.originHumanOpenId } : {}),
       ...(ctx.originHumanUnionId ? { unionId: ctx.originHumanUnionId } : {}),
       ...(ctx.originHumanName ? { name: ctx.originHumanName } : {}),
+      ...(ctx.originHumanDelegatedFromSchedule === true ? { delegatedFromSchedule: true } : {}),
     })
   }
   if (ctx.senderType === 'user') {
@@ -232,6 +237,12 @@ export function buildExecutingTurnContext(
     ...(originHuman?.openId ? { originHumanOpenId: originHuman.openId } : {}),
     ...(originHuman?.unionId ? { originHumanUnionId: originHuman.unionId } : {}),
     ...(originHuman?.name ? { originHumanName: originHuman.name } : {}),
+    ...(originHuman?.delegatedFromSchedule === true
+      ? { originHumanDelegatedFromSchedule: true }
+      : {}),
+    ...(msg.senderType === 'bot' && msg.localBusAutomationOrigin === true
+      ? { originFromAutomation: true }
+      : {}),
     ...(execution?.originHumanAmbiguous ? { originHumanAmbiguous: true } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
     routeKey: decision.routeKey,

@@ -275,6 +275,18 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         notifyOn?: LarkScheduleNotifyOn
         skipNonWorkdays?: boolean
         runAsUnionId?: string
+        delegateCreatorIdentity?: unknown
+      }
+      if (body.delegateCreatorIdentity === true) {
+        return ok(
+          {
+            ok: false,
+            code: 'delegate_identity_override_forbidden',
+            error:
+              'Agent 会话中禁止自设定时任务的同机协作执行身份透传（delegateCreatorIdentity）；请在控制台由管理员显式开启',
+          },
+          403,
+        )
       }
       if (!body.title?.trim() || !body.prompt?.trim() || !body.timing) {
         return ok({ ok: false, error: 'title, prompt and timing are required' }, 400)
@@ -319,6 +331,18 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         cwd?: unknown
         agentPreset?: unknown
         active?: unknown
+        delegateCreatorIdentity?: unknown
+      }
+      if (body.delegateCreatorIdentity === true) {
+        return ok(
+          {
+            ok: false,
+            code: 'delegate_identity_override_forbidden',
+            error:
+              'Agent 会话中禁止自设定时任务的同机协作执行身份透传（delegateCreatorIdentity）；请在控制台由管理员显式开启',
+          },
+          403,
+        )
       }
       if (body.active !== undefined && typeof body.active !== 'boolean') {
         return ok({ ok: false, error: 'active must be a boolean' }, 400)

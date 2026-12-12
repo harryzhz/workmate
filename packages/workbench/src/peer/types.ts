@@ -30,6 +30,8 @@ export interface PeerCollabOriginHuman {
   readonly openId?: string
   readonly name?: string
   readonly unionId?: string
+  /** True when this origin human identity was delegated from an explicitly whitelisted schedule. */
+  readonly delegatedFromSchedule?: boolean
 }
 
 export interface PeerCollabInboundSnapshot {
@@ -50,6 +52,8 @@ export interface PeerHandoffDispatchInput {
   readonly replyText: string
   readonly hopIndex: number
   readonly originHuman?: PeerCollabOriginHuman
+  /** When true (e.g. scheduled automation handoff), never fall back to thread history for human identity. */
+  readonly suppressThreadHistoryOriginFallback?: boolean
 }
 
 export interface ScheduledPeerHandoffDispatchInput {
@@ -61,6 +65,7 @@ export interface ScheduledPeerHandoffDispatchInput {
   readonly sessionId: string
   readonly replyText: string
   readonly pending: PendingPeerHandoff
+  readonly originHuman?: PeerCollabOriginHuman
 }
 
 export interface SchedulePeerCollabBridge {
