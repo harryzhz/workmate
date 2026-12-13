@@ -1313,4 +1313,199 @@ describe('PR-2D: Migration 025, 15–90d in-place Compaction, SQL Pushdown parit
       db.close({ checkpoint: true })
     }
   })
+
+  it('backfills cross-window sender names, preserves previous-window selected sender options, and caps unresolvedSenderChats at 16', () => {
+    const dir = makeTempDir('workmate-pr2d-crosswin-sender-')
+    const db = new BridgeDatabase(join(dir, DB_FILENAME))
+    const config = new ConfigRepo(db, dir)
+    const repo = new ObservabilityRepo(db, config)
+    const nowMs = new Date(2026, 5, 20, 14, 30, 0).getTime()
+
+    try {
+      config.upsertBot({
+        id: 'bot-scope',
+        name: 'Scope Bot',
+        larkAppId: 'cli_scope_test',
+        larkAppSecret: 'sec_scope',
+        defaultWorkingDir: dir,
+        enabled: true,
+      })
+
+      const spec7 = resolveWindowSpec('7d')
+      const toMs = alignWindowEnd(nowMs, spec7)
+      const fromMs = toMs - spec7.spanMs
+      const prevTs = fromMs - 2 * DAY_MS
+      const curTs = fromMs + 2 * DAY_MS
+
+      // Sender 1: readable name only in previous window, raw placeholder in current window
+      repo.recordUsageEvent({
+        id: 'ev_prev_alex',
+        timestampMs: prevTs,
+        recordKind: 'llm_step',
+        botId: 'bot-scope',
+        chatId: 'chat_team_main',
+        chatType: 'group',
+        sessionId: 'sess_prev_alex',
+        senderId: 'ou_alex_raw',
+        senderName: 'Alex',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 200,
+      })
+      repo.recordUsageEvent({
+        id: 'ev_cur_alex_raw',
+        timestampMs: curTs,
+        recordKind: 'llm_step',
+        botId: 'bot-scope',
+        chatId: 'chat_team_main',
+        chatType: 'group',
+        sessionId: 'sess_cur_alex',
+        senderId: 'ou_alex_raw',
+        senderName: 'ou_alex_raw',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 500,
+      })
+
+      // Sender 2: exists ONLY in previous window (selected senderId fallback check)
+      repo.recordUsageEvent({
+        id: 'ev_prev_only_sam',
+        timestampMs: prevTs + 1_000,
+        recordKind: 'llm_step',
+        botId: 'bot-scope',
+        chatId: 'chat_team_main',
+        chatType: 'group',
+        sessionId: 'sess_prev_sam',
+        senderId: 'ou_sam_prev',
+        senderName: 'Sam',
+        senderType: 'user',
+        trigger: 'mention',
+        agentPreset: 'codex',
+        provider: 'openai',
+        model: 'gpt-5.4',
+        outcome: 'completed',
+        totalTokens: 350,
+      })
+
+      // Excluded chats for unresolvedSenderChats: p2p, internal, dream:*, system bot
+      const excludedRows: ReadonlyArray<{
+        readonly id: string
+        readonly botId: string
+        readonly chatId: string
+        readonly chatType: 'group' | 'p2p' | 'internal'
+      }> = [
+        { id: 'ev_excl_p2p', botId: 'bot-scope', chatId: 'chat_p2p_raw', chatType: 'p2p' },
+        { id: 'ev_excl_int', botId: 'bot-scope', chatId: 'chat_int_raw', chatType: 'internal' },
+        { id: 'ev_excl_dream', botId: 'bot-scope', chatId: 'dream:bot-scope', chatType: 'group' },
+        { id: 'ev_excl_sys', botId: 'system', chatId: 'chat_sys_raw', chatType: 'group' },
+      ]
+      for (const [idx, row] of excludedRows.entries()) {
+        repo.recordUsageEvent({
+          id: row.id,
+          timestampMs: curTs + 10_000 + idx * 1_000,
+          recordKind: 'inbound',
+          botId: row.botId,
+          chatId: row.chatId,
+          chatType: row.chatType,
+          sessionId: `sess_excl_${idx}`,
+          senderId: `ou_unres_excl_${idx}`,
+          senderName: '',
+          senderType: 'user',
+          trigger: 'mention',
+          outcome: 'accepted',
+        })
+      }
+
+      // 18 distinct group chats with unnamed raw senders (+ 1 duplicate chat) to verify dedupe & cap at 16
+      for (let i = 0; i < 18; i += 1) {
+        repo.recordUsageEvent({
+          id: `ev_unres_grp_${i}`,
+          timestampMs: curTs + 30_000 + i * 1_000,
+          recordKind: 'inbound',
+          botId: 'bot-scope',
+          chatId: `chat_unres_${String(i).padStart(2, '0')}`,
+          chatType: 'group',
+          sessionId: `sess_unres_${i}`,
+          senderId: `ou_unres_user_${i}`,
+          senderName: '',
+          senderType: 'user',
+          trigger: 'mention',
+          outcome: 'accepted',
+        })
+      }
+      repo.recordUsageEvent({
+        id: 'ev_unres_grp_dup',
+        timestampMs: curTs + 90_000,
+        recordKind: 'inbound',
+        botId: 'bot-scope',
+        chatId: 'chat_unres_00',
+        chatType: 'group',
+        sessionId: 'sess_unres_dup',
+        senderId: 'ou_unres_user_dup',
+        senderName: '',
+        senderType: 'user',
+        trigger: 'mention',
+        outcome: 'accepted',
+      })
+
+      // 1. Unfiltered 7d query backfills Alex from prevSenderSeeds and caps unresolvedSenderChats at 16
+      const aggAll = repo.queryAggregate({ window: '7d', nowMs })
+      const alexRank = aggAll.senderRanking.find((s) => s.senderName === 'Alex')
+      expect(alexRank?.senderId).toBe('name:alex')
+      expect(alexRank?.totalTokens).toBe(500)
+      expect(aggAll.unresolvedSenderChats.length).toBe(16)
+      expect(
+        aggAll.unresolvedSenderChats.some(
+          (c) =>
+            c.chatId === 'chat_team_main' ||
+            c.chatId === 'chat_p2p_raw' ||
+            c.chatId === 'chat_int_raw' ||
+            c.chatId.startsWith('dream:') ||
+            c.botId === 'system',
+        ),
+      ).toBe(false)
+      expect(new Set(aggAll.unresolvedSenderChats.map((c) => `${c.botId}:${c.chatId}`)).size).toBe(
+        16,
+      )
+
+      // 2. Filtered by previous-window-only sender ('name:sam'): zero current rows, yet retained in senderFilterOptions
+      const aggSam = repo.queryAggregate({ window: '7d', senderId: 'name:sam', nowMs })
+      expect(aggSam.current.totalTokens).toBe(0)
+      expect(aggSam.current.sessions.size).toBe(0)
+      expect(aggSam.previous.totalTokens).toBe(350)
+      const samOpt = aggSam.senderFilterOptions.find((o) => o.senderId === 'name:sam')
+      expect(samOpt).toEqual({
+        senderId: 'name:sam',
+        senderName: 'Sam',
+        senderType: 'user',
+        botIds: ['bot-scope'],
+      })
+
+      // Cross-check senderFilterOptions bit-for-bit against row-level reference
+      const prevFromMs = fromMs - spec7.spanMs
+      const combined = fetchRawRowsReference(db, prevFromMs, toMs, '', '')
+      const refResolver = createSenderIdentityResolver(
+        repo.listSenderProfiles(),
+        config.listBots(),
+        combined,
+      )
+      const refOptions = buildSenderFilterOptions(
+        combined.filter((r) => r.timestamp_ms >= fromMs),
+        combined.filter((r) => r.timestamp_ms < fromMs),
+        refResolver,
+        'name:sam',
+      )
+      expect(aggSam.senderFilterOptions).toEqual(refOptions)
+    } finally {
+      db.close({ checkpoint: true })
+    }
+  })
 })
