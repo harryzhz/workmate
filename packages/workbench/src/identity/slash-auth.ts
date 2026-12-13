@@ -3,6 +3,10 @@ import type { MemberIdentityService } from './identity-service.js'
 import type {
   BatchToolAuthBeginResult,
   BatchToolAuthVerifyResult,
+  IdentitySandboxConfig,
+  IdentityToolConfig,
+  MemberIdentityView,
+  MemberToolGrantRecord,
   MemberToolGrantStatus,
 } from './types.js'
 
@@ -16,6 +20,12 @@ export interface SlashAuthInput {
   readonly args: string
   readonly reply: (text: string) => Promise<void>
   readonly sendDirectMessage?: (openId: string, text: string) => Promise<void>
+}
+
+interface AuthorizedSlashMemberContext {
+  readonly identity: MemberIdentityService
+  readonly config: IdentitySandboxConfig
+  readonly member: MemberIdentityView
 }
 
 function statusBadge(status?: MemberToolGrantStatus): string {
@@ -163,9 +173,7 @@ async function handleBatchBegin(
     await input.reply(body)
     return
   }
-  const startedToolNames = res.items
-    .filter((i) => i.kind === 'started')
-    .map((i) => i.toolName)
+  const startedToolNames = res.items.filter((i) => i.kind === 'started').map((i) => i.toolName)
   const delivered = await deliverPrivateAuthMessage(
     input,
     body,
@@ -180,25 +188,24 @@ async function handleBatchBegin(
   }
 }
 
-export async function handleIdentitySlashAuth(
+async function resolveAuthorizedSlashMember(
   identity: MemberIdentityService | undefined,
   input: SlashAuthInput,
-): Promise<void> {
+): Promise<AuthorizedSlashMemberContext | undefined> {
   if (!identity) {
     await input.reply('当前实例未初始化成员身份沙箱服务。')
-    return
+    return undefined
   }
   const config = identity.getConfig()
   if (!config.enabled) {
     await input.reply(
       '当前团队开发机尚未开启成员身份沙箱（管理员可运行 `workmate identity enable` 开启）。',
     )
-    return
+    return undefined
   }
-
   if (input.senderType && input.senderType !== 'user') {
     await input.reply('安全限制：/auth 仅允许真人成员操作本人的身份沙箱。')
-    return
+    return undefined
   }
 
   const resolved = identity.resolveCanonicalMemberId({
@@ -209,7 +216,7 @@ export async function handleIdentitySlashAuth(
   })
   if (!resolved.unionId) {
     await input.reply('无法识别你的飞书成员身份，请重试或联系管理员。')
-    return
+    return undefined
   }
 
   const member = identity.ensureMember({
@@ -218,207 +225,262 @@ export async function handleIdentitySlashAuth(
   })
   if (member.status !== 'active') {
     await input.reply('你的成员身份沙箱当前已被管理员停用，请联系管理员恢复。')
-    return
+    return undefined
   }
+  return { identity, config, member }
+}
 
-  const tokens = input.args.trim().split(/\s+/).filter(Boolean)
-  const action = (tokens[0] ?? 'status').toLowerCase()
+async function handleAuthHelp(input: SlashAuthInput): Promise<void> {
+  await input.reply(
+    [
+      '成员身份沙箱自助命令（仅操作本人沙箱）：',
+      '/auth all（或 /auth start） - 一键发起所有待授权工具（链接汇总私聊发送）',
+      '/auth complete [工具名|all] - 一键完成全部挂起授权（含联动工具校验），或完成单个工具',
+      '/auth verify [工具名|all] - 一键校验全部或单个工具授权有效性',
+      '/auth 或 /auth status - 查看本人各工具授权状态',
+      '/auth <工具名> - 单独发起指定工具的本人专属授权',
+      '/auth git <作者名> <邮箱> - 配置本人默认 Git 提交身份',
+      '/auth git list | set <规则名> <目录或远程URL模式> <作者名> <邮箱> | rm <规则名> - 按仓库/远程域名单独覆盖 Git 身份',
+      '/auth reset [工具名] - 清空本人全部或单个工具的沙箱凭证',
+    ].join('\n'),
+  )
+}
 
-  if (action === 'help') {
+function formatToolStatusExtra(
+  tool: IdentityToolConfig,
+  member: MemberIdentityView,
+  grant: MemberToolGrantRecord | undefined,
+): string {
+  if (tool.mode === 'git') {
+    const ruleSuffix =
+      member.gitRules && member.gitRules.length > 0
+        ? `，另含 ${member.gitRules.length} 条仓库覆盖规则`
+        : ''
+    return member.gitName
+      ? `（作者：${member.gitName}${ruleSuffix}）`
+      : `（未配置默认作者，发 /auth git <姓名> <邮箱>${ruleSuffix}）`
+  }
+  return grant?.authMeta?.accountLabel ? `（${grant.authMeta.accountLabel}）` : ''
+}
+
+async function handleAuthStatus(
+  input: SlashAuthInput,
+  config: IdentitySandboxConfig,
+  member: MemberIdentityView,
+): Promise<void> {
+  const grantMap = new Map(member.grants.map((g) => [g.toolName, g]))
+  const toolLines = config.tools
+    .filter((t) => t.enabled)
+    .map((tool) => {
+      const grant = grantMap.get(tool.name)
+      const extra = formatToolStatusExtra(tool, member, grant)
+      return `- ${tool.name} [${tool.mode}]: ${statusBadge(grant?.status)}${extra}`
+    })
+  await input.reply(
+    [
+      `你的成员身份沙箱：${member.slug}`,
+      ...(toolLines.length > 0 ? toolLines : ['（当前未配置任何隔离工具）']),
+      '',
+      '推荐流程：发送 `/auth all` 一键获取全部授权链接 → 点完后发送 `/auth complete` 一次性完成。',
+    ].join('\n'),
+  )
+}
+
+async function handleAuthGitList(input: SlashAuthInput, member: MemberIdentityView): Promise<void> {
+  const rules = member.gitRules ?? []
+  const defaultSummary = member.gitName
+    ? `${member.gitName}${member.gitEmail ? '（已配置邮箱）' : '（未配置邮箱）'}`
+    : '未配置（私有仓库仍会尊重本地 .git/config）'
+  const ruleLines =
+    rules.length > 0
+      ? [
+          '- 仓库/远程覆盖规则：',
+          ...rules.map(
+            (r) =>
+              `  • ${r.id} [${r.matchType}: ${r.pattern}] → ${r.gitName ?? '(沿用默认)'}${r.gitEmail ? '（已配置邮箱）' : ''}`,
+          ),
+        ]
+      : ['- 仓库/远程覆盖规则：无']
+
+  const lines = [
+    `本人 Git 沙箱配置（${member.slug}）：`,
+    `- 默认身份：${defaultSummary}`,
+    ...ruleLines,
+    '',
+    '用法：',
+    '• /auth git <默认姓名> <默认邮箱>',
+    '• /auth git set <规则名> <仓库目录或远程URL模式> <姓名> <邮箱>',
+    '• /auth git rm <规则名>',
+  ]
+  await input.reply(lines.join('\n'))
+}
+
+async function handleAuthGitSet(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  tokens: readonly string[],
+): Promise<void> {
+  const ruleId = tokens[2]?.trim() ?? ''
+  const pattern = tokens[3]?.trim() ?? ''
+  const gitName = tokens[4]?.trim() ?? ''
+  const gitEmail = tokens[5]?.trim() ?? ''
+  if (!ruleId || !pattern || !gitName || !gitEmail) {
     await input.reply(
-      [
-        '成员身份沙箱自助命令（仅操作本人沙箱）：',
-        '/auth all（或 /auth start） - 一键发起所有待授权工具（链接汇总私聊发送）',
-        '/auth complete [工具名|all] - 一键完成全部挂起授权（含联动工具校验），或完成单个工具',
-        '/auth verify [工具名|all] - 一键校验全部或单个工具授权有效性',
-        '/auth 或 /auth status - 查看本人各工具授权状态',
-        '/auth <工具名> - 单独发起指定工具的本人专属授权',
-        '/auth git <作者名> <邮箱> - 配置本人默认 Git 提交身份',
-        '/auth git list | set <规则名> <目录或远程URL模式> <作者名> <邮箱> | rm <规则名> - 按仓库/远程域名单独覆盖 Git 身份',
-        '/auth reset [工具名] - 清空本人全部或单个工具的沙箱凭证',
-      ].join('\n'),
+      '用法：/auth git set <规则名> <仓库目录或远程URL模式> <提交者姓名> <提交者邮箱>',
     )
     return
   }
-
-  if (action === 'status') {
-    const grantMap = new Map(member.grants.map((g) => [g.toolName, g]))
-    const toolLines = config.tools
-      .filter((t) => t.enabled)
-      .map((tool) => {
-        const grant = grantMap.get(tool.name)
-        const ruleSuffix =
-          tool.mode === 'git' && member.gitRules && member.gitRules.length > 0
-            ? `，另含 ${member.gitRules.length} 条仓库覆盖规则`
-            : ''
-        const extra =
-          tool.mode === 'git'
-            ? member.gitName
-              ? `（作者：${member.gitName}${ruleSuffix}）`
-              : `（未配置默认作者，发 /auth git <姓名> <邮箱>${ruleSuffix}）`
-            : grant?.authMeta?.accountLabel
-              ? `（${grant.authMeta.accountLabel}）`
-              : ''
-        return `- ${tool.name} [${tool.mode}]: ${statusBadge(grant?.status)}${extra}`
-      })
+  const matchType = /^(https?:\/\/|ssh:\/\/|\*)/i.test(pattern) ? 'remote' : 'gitdir'
+  try {
+    const { rule } = identity.upsertMemberGitRule(member.unionId, {
+      id: ruleId,
+      matchType,
+      pattern,
+      gitName,
+      gitEmail,
+    })
     await input.reply(
-      [
-        `你的成员身份沙箱：${member.slug}`,
-        ...(toolLines.length > 0 ? toolLines : ['（当前未配置任何隔离工具）']),
-        '',
-        '推荐流程：发送 `/auth all` 一键获取全部授权链接 → 点完后发送 `/auth complete` 一次性完成。',
-      ].join('\n'),
+      `已保存本人 Git 覆盖规则「${rule.id}」[${rule.matchType}: ${rule.pattern}]（作者：${rule.gitName}）。`,
+    )
+  } catch (err) {
+    await input.reply(`保存 Git 规则失败：${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+async function handleAuthGitRemove(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  tokens: readonly string[],
+): Promise<void> {
+  const ruleId = tokens[2]?.trim() ?? ''
+  if (!ruleId) {
+    await input.reply('用法：/auth git rm <规则名>')
+    return
+  }
+  const { removed } = identity.removeMemberGitRule(member.unionId, ruleId)
+  await input.reply(
+    removed ? `已删除本人 Git 覆盖规则「${ruleId}」。` : `未找到名为「${ruleId}」的 Git 覆盖规则。`,
+  )
+}
+
+async function handleAuthGitDefault(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  tokens: readonly string[],
+): Promise<void> {
+  const gitName = tokens[1]?.trim() ?? ''
+  const gitEmail = tokens[2]?.trim() ?? ''
+  if (!gitName || !gitEmail) {
+    await input.reply('用法：/auth git <提交者姓名> <提交者邮箱>（或 /auth git list | set | rm）')
+    return
+  }
+  identity.ensureMember({ unionId: member.unionId, gitName, gitEmail })
+  await input.reply(`已更新你本人沙箱的默认 Git 提交身份（作者：${gitName}）。`)
+}
+
+async function handleAuthGitCommand(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  tokens: readonly string[],
+): Promise<void> {
+  const sub = (tokens[1] ?? '').trim().toLowerCase()
+  if (!sub || sub === 'list' || sub === 'status') {
+    await handleAuthGitList(input, member)
+    return
+  }
+  if (sub === 'set' || sub === 'add') {
+    await handleAuthGitSet(identity, input, member, tokens)
+    return
+  }
+  if (sub === 'rm' || sub === 'remove' || sub === 'del' || sub === 'delete') {
+    await handleAuthGitRemove(identity, input, member, tokens)
+    return
+  }
+  await handleAuthGitDefault(identity, input, member, tokens)
+}
+
+async function handleAuthReset(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  tokens: readonly string[],
+): Promise<void> {
+  const targetTool = tokens[1]?.trim() || undefined
+  const res = await identity.resetMemberAsync(member.unionId, targetTool)
+  await input.reply(
+    targetTool
+      ? `已清空你本人沙箱中 "${targetTool}" 的凭证与授权记录（清理 ${res.clearedGrants} 条）。`
+      : `已清空你本人沙箱的全部凭证与授权记录（清理 ${res.clearedGrants} 条）。`,
+  )
+}
+
+async function handleAuthComplete(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  tokens: readonly string[],
+): Promise<void> {
+  const toolArg = tokens[1]?.trim() ?? ''
+  if (!toolArg || toolArg.toLowerCase() === 'all') {
+    const res = await identity.completeAuthAll({ unionIdOrSlug: member.unionId })
+    await input.reply(
+      formatBatchVerifySummary(
+        '一键完成授权结果',
+        res,
+        '当前没有待完成（pending）的工具授权。如需开始，请先发送 `/auth all`。',
+      ),
     )
     return
   }
-
-  if (action === 'all' || action === 'start') {
-    const force = tokens.includes('--force') || tokens.includes('force')
-    await handleBatchBegin(identity, input, member, force)
-    return
+  const tokenArg = tokens[2]?.trim() || undefined
+  try {
+    const res = await identity.completeAuth({
+      unionIdOrSlug: member.unionId,
+      toolName: toolArg,
+      ...(tokenArg ? { token: tokenArg } : {}),
+    })
+    await input.reply(res.message)
+  } catch (err) {
+    await input.reply(`完成授权失败：${err instanceof Error ? err.message : String(err)}`)
   }
+}
 
-  if (action === 'git') {
-    const sub = (tokens[1] ?? '').trim().toLowerCase()
-    if (!sub || sub === 'list' || sub === 'status') {
-      const rules = member.gitRules ?? []
-      const defaultSummary = member.gitName
-        ? `${member.gitName}${member.gitEmail ? '（已配置邮箱）' : '（未配置邮箱）'}`
-        : '未配置（私有仓库仍会尊重本地 .git/config）'
-      const lines = [
-        `本人 Git 沙箱配置（${member.slug}）：`,
-        `- 默认身份：${defaultSummary}`,
-        ...(rules.length > 0
-          ? [
-              '- 仓库/远程覆盖规则：',
-              ...rules.map(
-                (r) =>
-                  `  • ${r.id} [${r.matchType}: ${r.pattern}] → ${r.gitName ?? '(沿用默认)'}${r.gitEmail ? '（已配置邮箱）' : ''}`,
-              ),
-            ]
-          : ['- 仓库/远程覆盖规则：无']),
-        '',
-        '用法：',
-        '• /auth git <默认姓名> <默认邮箱>',
-        '• /auth git set <规则名> <仓库目录或远程URL模式> <姓名> <邮箱>',
-        '• /auth git rm <规则名>',
-      ]
-      await input.reply(lines.join('\n'))
-      return
-    }
-    if (sub === 'set' || sub === 'add') {
-      const ruleId = tokens[2]?.trim() ?? ''
-      const pattern = tokens[3]?.trim() ?? ''
-      const gitName = tokens[4]?.trim() ?? ''
-      const gitEmail = tokens[5]?.trim() ?? ''
-      if (!ruleId || !pattern || !gitName || !gitEmail) {
-        await input.reply(
-          '用法：/auth git set <规则名> <仓库目录或远程URL模式> <提交者姓名> <提交者邮箱>',
-        )
-        return
-      }
-      const matchType =
-        /^(https?:\/\/|ssh:\/\/|\*)/i.test(pattern) ? 'remote' : 'gitdir'
-      try {
-        const { rule } = identity.upsertMemberGitRule(member.unionId, {
-          id: ruleId,
-          matchType,
-          pattern,
-          gitName,
-          gitEmail,
-        })
-        await input.reply(
-          `已保存本人 Git 覆盖规则「${rule.id}」[${rule.matchType}: ${rule.pattern}]（作者：${rule.gitName}）。`,
-        )
-      } catch (err) {
-        await input.reply(`保存 Git 规则失败：${err instanceof Error ? err.message : String(err)}`)
-      }
-      return
-    }
-    if (sub === 'rm' || sub === 'remove' || sub === 'del' || sub === 'delete') {
-      const ruleId = tokens[2]?.trim() ?? ''
-      if (!ruleId) {
-        await input.reply('用法：/auth git rm <规则名>')
-        return
-      }
-      const { removed } = identity.removeMemberGitRule(member.unionId, ruleId)
-      await input.reply(
-        removed ? `已删除本人 Git 覆盖规则「${ruleId}」。` : `未找到名为「${ruleId}」的 Git 覆盖规则。`,
-      )
-      return
-    }
-    const gitName = tokens[1]?.trim() ?? ''
-    const gitEmail = tokens[2]?.trim() ?? ''
-    if (!gitName || !gitEmail) {
-      await input.reply(
-        '用法：/auth git <提交者姓名> <提交者邮箱>（或 /auth git list | set | rm）',
-      )
-      return
-    }
-    identity.ensureMember({ unionId: member.unionId, gitName, gitEmail })
-    await input.reply(`已更新你本人沙箱的默认 Git 提交身份（作者：${gitName}）。`)
-    return
-  }
-
-  if (action === 'reset') {
-    const targetTool = tokens[1]?.trim() || undefined
-    const res = await identity.resetMemberAsync(member.unionId, targetTool)
+async function handleAuthVerify(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  tokens: readonly string[],
+): Promise<void> {
+  const toolArg = tokens[1]?.trim() ?? ''
+  if (!toolArg || toolArg.toLowerCase() === 'all') {
+    const res = await identity.verifyAuthAll({ unionIdOrSlug: member.unionId })
     await input.reply(
-      targetTool
-        ? `已清空你本人沙箱中 "${targetTool}" 的凭证与授权记录（清理 ${res.clearedGrants} 条）。`
-        : `已清空你本人沙箱的全部凭证与授权记录（清理 ${res.clearedGrants} 条）。`,
+      formatBatchVerifySummary('全部工具授权校验结果', res, '当前未配置任何隔离工具。'),
     )
     return
   }
-
-  if (action === 'complete') {
-    const toolArg = tokens[1]?.trim() ?? ''
-    if (!toolArg || toolArg.toLowerCase() === 'all') {
-      const res = await identity.completeAuthAll({ unionIdOrSlug: member.unionId })
-      await input.reply(
-        formatBatchVerifySummary(
-          '一键完成授权结果',
-          res,
-          '当前没有待完成（pending）的工具授权。如需开始，请先发送 `/auth all`。',
-        ),
-      )
-      return
-    }
-    const tokenArg = tokens[2]?.trim() || undefined
-    try {
-      const res = await identity.completeAuth({
-        unionIdOrSlug: member.unionId,
-        toolName: toolArg,
-        ...(tokenArg ? { token: tokenArg } : {}),
-      })
-      await input.reply(res.message)
-    } catch (err) {
-      await input.reply(`完成授权失败：${err instanceof Error ? err.message : String(err)}`)
-    }
-    return
+  try {
+    const res = await identity.verifyAuth({
+      unionIdOrSlug: member.unionId,
+      toolName: toolArg,
+    })
+    await input.reply(res.message)
+  } catch (err) {
+    await input.reply(`校验授权失败：${err instanceof Error ? err.message : String(err)}`)
   }
+}
 
-  if (action === 'verify') {
-    const toolArg = tokens[1]?.trim() ?? ''
-    if (!toolArg || toolArg.toLowerCase() === 'all') {
-      const res = await identity.verifyAuthAll({ unionIdOrSlug: member.unionId })
-      await input.reply(
-        formatBatchVerifySummary('全部工具授权校验结果', res, '当前未配置任何隔离工具。'),
-      )
-      return
-    }
-    try {
-      const res = await identity.verifyAuth({
-        unionIdOrSlug: member.unionId,
-        toolName: toolArg,
-      })
-      await input.reply(res.message)
-    } catch (err) {
-      await input.reply(`校验授权失败：${err instanceof Error ? err.message : String(err)}`)
-    }
-    return
-  }
-
+async function handleSingleToolBegin(
+  identity: MemberIdentityService,
+  input: SlashAuthInput,
+  member: MemberIdentityView,
+  action: string,
+  tokens: readonly string[],
+): Promise<void> {
   const toolName = action === 'begin' ? tokens[1]?.trim() ?? '' : tokens[0]?.trim() ?? ''
   if (!toolName || toolName.toLowerCase() === 'all') {
     await handleBatchBegin(identity, input, member, false)
@@ -458,5 +520,45 @@ export async function handleIdentitySlashAuth(
     }
   } catch (err) {
     await input.reply(`发起 "${toolName}" 授权失败：${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+export async function handleIdentitySlashAuth(
+  identity: MemberIdentityService | undefined,
+  input: SlashAuthInput,
+): Promise<void> {
+  const authCtx = await resolveAuthorizedSlashMember(identity, input)
+  if (!authCtx) return
+
+  const tokens = input.args.trim().split(/\s+/).filter(Boolean)
+  const action = (tokens[0] ?? 'status').toLowerCase()
+
+  switch (action) {
+    case 'help':
+      await handleAuthHelp(input)
+      return
+    case 'status':
+      await handleAuthStatus(input, authCtx.config, authCtx.member)
+      return
+    case 'all':
+    case 'start': {
+      const force = tokens.includes('--force') || tokens.includes('force')
+      await handleBatchBegin(authCtx.identity, input, authCtx.member, force)
+      return
+    }
+    case 'git':
+      await handleAuthGitCommand(authCtx.identity, input, authCtx.member, tokens)
+      return
+    case 'reset':
+      await handleAuthReset(authCtx.identity, input, authCtx.member, tokens)
+      return
+    case 'complete':
+      await handleAuthComplete(authCtx.identity, input, authCtx.member, tokens)
+      return
+    case 'verify':
+      await handleAuthVerify(authCtx.identity, input, authCtx.member, tokens)
+      return
+    default:
+      await handleSingleToolBegin(authCtx.identity, input, authCtx.member, action, tokens)
   }
 }
