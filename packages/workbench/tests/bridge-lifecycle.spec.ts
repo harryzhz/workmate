@@ -1443,7 +1443,9 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
     await manager.stop()
   })
 
-  it('cleans up in-flight reactions and notifies users on HMR/plugin stop, manual abort, and crash recovery without spamming silent listeners', async () => {
+  type LifecycleTurnBehavior = 'complete' | 'hang' | 'user-abort'
+
+  function createLifecycleRecoveryHarness() {
     const dir = makeTempDir()
     const workDir = makeTempDir()
 
@@ -1481,7 +1483,7 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       for (const fn of [...(listeners.get(event) ?? [])]) fn(...args)
     }
 
-    let turnBehavior: 'complete' | 'hang' | 'user-abort' = 'hang'
+    let turnBehavior: LifecycleTurnBehavior = 'hang'
     let createdCount = 0
     const liveSessions = new Map<string, Session>()
     const fakeCtx = {
@@ -1565,17 +1567,18 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       },
     } as unknown as Context
 
-    const manager = new LarkBridgeManager(
-      fakeCtx,
-      {
-        dataDir: dir,
-        publicBaseUrl: 'http://127.0.0.1:3880',
-        idleSweepIntervalMs: 0,
-        maxAuditEvents: 100,
-        autoInstallCliAndSkill: false,
-      },
-      store,
-    )
+    const createManager = (targetStore: LarkBridgeStore) =>
+      new LarkBridgeManager(
+        fakeCtx,
+        {
+          dataDir: dir,
+          publicBaseUrl: 'http://127.0.0.1:3880',
+          idleSweepIntervalMs: 0,
+          maxAuditEvents: 100,
+          autoInstallCliAndSkill: false,
+        },
+        targetStore,
+      )
 
     const removedReactions: Array<{ messageId: string; reactionId: string }> = []
     const sentReplies: Array<{
@@ -1587,6 +1590,7 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
     let reactionSeq = 0
     const fakeTransport = {
       state: { botOpenId: 'ou_bot', connected: true },
+      resolveUserSummary: vi.fn().mockResolvedValue({ openId: 'ou_u1', name: 'OpsUser' }),
       addReaction: vi.fn(async () => `react_${++reactionSeq}`),
       removeReaction: vi.fn(async (messageId: string, reactionId: string) => {
         removedReactions.push({ messageId, reactionId })
@@ -1605,120 +1609,175 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       stop: vi.fn(async () => {}),
     }
 
-    const handleInbound = (
-      manager as unknown as {
-        handleInbound: (botId: string, transport: unknown, msg: unknown) => Promise<void>
-      }
-    ).handleInbound.bind(manager)
+    const bindHandleInbound = (targetManager: LarkBridgeManager) =>
+      (
+        targetManager as unknown as {
+          handleInbound: (botId: string, transport: unknown, msg: unknown) => Promise<void>
+        }
+      ).handleInbound.bind(targetManager)
 
-    // 0. Normal completed turn with Cordis ctx.effect present -> delivers actual reply (never falsely aborts)
-    turnBehavior = 'complete'
-    await handleInbound('ops-bot', fakeTransport, {
+    const buildMentionMessage = (messageId: string, text: string) => ({
       botId: 'ops-bot',
       larkAppId: 'cli_ops',
       botOpenId: 'ou_bot',
-      messageId: 'om_normal_ok_1',
+      messageId,
       chatId: 'oc_ops',
-      chatType: 'group',
+      chatType: 'group' as const,
       msgType: 'text',
       senderOpenId: 'ou_u1',
-      senderType: 'user',
-      text: '@_bot_1 看下状态',
+      senderType: 'user' as const,
+      text,
       rawContent: '{}',
       mentions: [{ key: '@_bot_1', openId: 'ou_bot', name: 'OpsBot' }],
-      imageKeys: [],
+      imageKeys: [] as string[],
       createTimeMs: Date.now(),
     })
 
-    expect(removedReactions).toEqual([{ messageId: 'om_normal_ok_1', reactionId: 'react_1' }])
-    expect(sentReplies).toHaveLength(1)
-    expect(JSON.stringify(sentReplies[0]!.card ?? sentReplies[0]!.text)).toContain('配置一切正常。')
-    expect(sentReplies[0]!.text ?? '').not.toContain('服务重载或停机已中断')
-    expect(store.listPendingTurns()).toHaveLength(0)
-
-    // 1. User manually stops an active turn -> reaction removed once, user notified, audit event carries sessionId
-    turnBehavior = 'user-abort'
-    removedReactions.length = 0
-    sentReplies.length = 0
-    await handleInbound('ops-bot', fakeTransport, {
-      botId: 'ops-bot',
-      larkAppId: 'cli_ops',
-      botOpenId: 'ou_bot',
-      messageId: 'om_user_stop_1',
-      chatId: 'oc_ops',
-      chatType: 'group',
-      msgType: 'text',
-      senderOpenId: 'ou_u1',
-      senderType: 'user',
-      text: '@_bot_1 查下配置',
-      rawContent: '{}',
-      mentions: [{ key: '@_bot_1', openId: 'ou_bot', name: 'OpsBot' }],
-      imageKeys: [],
-      createTimeMs: Date.now(),
-    })
-
-    expect(removedReactions).toEqual([{ messageId: 'om_user_stop_1', reactionId: 'react_2' }])
-    expect(sentReplies).toHaveLength(1)
-    expect(sentReplies[0]!.text).toContain('已被手动停止')
-    expect(store.listPendingTurns()).toHaveLength(0)
-    const stopAudit = store.listEvents().find((e) => e.kind === 'lifecycle' && e.summary.includes('手动停止'))
-    expect(stopAudit?.sessionId).toBeTruthy()
-
-    // 2. Reproduce HMR LIFO unload while a turn is in-flight -> preserves checkpoint & reaction
-    //    instead of spamming an error reply, then auto-resumes seamlessly after restart.
-    turnBehavior = 'hang'
-    removedReactions.length = 0
-    sentReplies.length = 0
-    const inFlightPromise = handleInbound('ops-bot', fakeTransport, {
-      botId: 'ops-bot',
-      larkAppId: 'cli_ops',
-      botOpenId: 'ou_bot',
-      messageId: 'om_hmr_1',
-      chatId: 'oc_ops',
-      chatType: 'group',
-      msgType: 'text',
-      senderOpenId: 'ou_u1',
-      senderType: 'user',
-      text: '@_bot_1 帮我核实',
-      rawContent: '{}',
-      mentions: [{ key: '@_bot_1', openId: 'ou_bot', name: 'OpsBot' }],
-      imageKeys: [],
-      createTimeMs: Date.now(),
-    })
-
-    await vi.waitFor(() => {
-      expect(store.listPendingTurns()).toHaveLength(1)
-      expect(store.listPendingTurns()[0]?.sessionId).toBeTruthy()
-    })
-    const hmrSessionId = store.listPendingTurns()[0]!.sessionId!
-
-    // Cordis LIFO disposal: detaches `ctx.on` and runs `turn-runner` effect before `manager.stop()` runs.
-    for (const dispose of fiberDisposables.splice(0).reverse()) {
-      dispose()
+    return {
+      dir,
+      workDir,
+      store,
+      fakeTransport,
+      removedReactions,
+      sentReplies,
+      createManager,
+      bindHandleInbound,
+      buildMentionMessage,
+      setTurnBehavior(next: LifecycleTurnBehavior) {
+        turnBehavior = next
+      },
+      getCreatedCount() {
+        return createdCount
+      },
+      disposeFiberLifo() {
+        for (const dispose of fiberDisposables.splice(0).reverse()) {
+          dispose()
+        }
+      },
     }
-    await manager.stop()
-    await inFlightPromise
+  }
 
-    // Reaction stays on the message, no premature error spam, pending_turns holds interrupted checkpoint.
-    expect(removedReactions).toEqual([])
-    expect(sentReplies).toHaveLength(0)
-    const suspendedPending = store.listPendingTurns()
-    expect(suspendedPending).toHaveLength(1)
-    expect(suspendedPending[0]?.status).toBe('interrupted')
-    expect(suspendedPending[0]?.sessionId).toBe(hmrSessionId)
-    expect(suspendedPending[0]?.reactionId).toBe('react_3')
-    const hmrLifecycleAudit = store
-      .listEvents()
-      .find((e) => e.kind === 'lifecycle' && e.sessionId === hmrSessionId)
-    expect(hmrLifecycleAudit?.summary).toContain('待重启自动恢复')
-    expect(createdCount).toBe(3)
+  it('delivers completed turns normally with Cordis ctx.effect present and cleans up reactions with sessionId audit on manual abort', async () => {
+    const h = createLifecycleRecoveryHarness()
+    const manager = h.createManager(h.store)
+    const handleInbound = h.bindHandleInbound(manager)
 
-    // 3. Restart & recovery:
-    //    - `om_hmr_1` (with persisted inboundMsg within recovery budget) auto-resumes on the same session,
-    //      delivers the actual reply, and removes `react_3` without adding a duplicate reaction.
-    //    - Legacy/non-recoverable rows (without `inboundMsg`) still clean up reactions and notify only
-    //      interactive turns (never spamming silent listeners).
-    store.upsertPendingTurn({
+    try {
+      // 0. Normal completed turn with Cordis ctx.effect present -> delivers actual reply (never falsely aborts)
+      h.setTurnBehavior('complete')
+      await handleInbound('ops-bot', h.fakeTransport, h.buildMentionMessage('om_normal_ok_1', '@_bot_1 看下状态'))
+
+      expect(h.removedReactions).toEqual([{ messageId: 'om_normal_ok_1', reactionId: 'react_1' }])
+      expect(h.sentReplies).toHaveLength(1)
+      expect(JSON.stringify(h.sentReplies[0]!.card ?? h.sentReplies[0]!.text)).toContain('配置一切正常。')
+      expect(h.sentReplies[0]!.text ?? '').not.toContain('服务重载或停机已中断')
+      expect(h.store.listPendingTurns()).toHaveLength(0)
+
+      // 1. User manually stops an active turn -> reaction removed once, user notified, audit event carries sessionId
+      h.setTurnBehavior('user-abort')
+      h.removedReactions.length = 0
+      h.sentReplies.length = 0
+      await handleInbound('ops-bot', h.fakeTransport, h.buildMentionMessage('om_user_stop_1', '@_bot_1 查下配置'))
+
+      expect(h.removedReactions).toEqual([{ messageId: 'om_user_stop_1', reactionId: 'react_2' }])
+      expect(h.sentReplies).toHaveLength(1)
+      expect(h.sentReplies[0]!.text).toContain('已被手动停止')
+      expect(h.store.listPendingTurns()).toHaveLength(0)
+      const stopAudit = h.store
+        .listEvents()
+        .find((e) => e.kind === 'lifecycle' && e.summary.includes('手动停止'))
+      expect(stopAudit?.sessionId).toBeTruthy()
+    } finally {
+      await manager.stop()
+      h.store.close()
+    }
+  })
+
+  it('preserves in-flight reaction and interrupted checkpoint on Cordis HMR LIFO unload without premature error spam', async () => {
+    const h = createLifecycleRecoveryHarness()
+    const manager = h.createManager(h.store)
+    const handleInbound = h.bindHandleInbound(manager)
+
+    try {
+      h.setTurnBehavior('hang')
+      const inFlightPromise = handleInbound(
+        'ops-bot',
+        h.fakeTransport,
+        h.buildMentionMessage('om_hmr_1', '@_bot_1 帮我核实'),
+      )
+
+      await vi.waitFor(() => {
+        expect(h.store.listPendingTurns()).toHaveLength(1)
+        expect(h.store.listPendingTurns()[0]?.sessionId).toBeTruthy()
+      })
+      const hmrSessionId = h.store.listPendingTurns()[0]!.sessionId!
+
+      // Cordis LIFO disposal: detaches `ctx.on` and runs `turn-runner` effect before `manager.stop()` runs.
+      h.disposeFiberLifo()
+      await manager.stop()
+      await inFlightPromise
+
+      // Reaction stays on the message, no premature error spam, pending_turns holds interrupted checkpoint.
+      expect(h.removedReactions).toEqual([])
+      expect(h.sentReplies).toHaveLength(0)
+      const suspendedPending = h.store.listPendingTurns()
+      expect(suspendedPending).toHaveLength(1)
+      expect(suspendedPending[0]?.status).toBe('interrupted')
+      expect(suspendedPending[0]?.interruptKind).toBe('graceful_shutdown')
+      expect(suspendedPending[0]?.sessionId).toBe(hmrSessionId)
+      expect(suspendedPending[0]?.reactionId).toBe('react_1')
+      expect(suspendedPending[0]?.inboundMsg?.messageId).toBe('om_hmr_1')
+      const hmrLifecycleAudit = h.store
+        .listEvents()
+        .find((e) => e.kind === 'lifecycle' && e.sessionId === hmrSessionId)
+      expect(hmrLifecycleAudit?.summary).toContain('待重启自动恢复')
+      expect(h.getCreatedCount()).toBe(1)
+    } finally {
+      h.store.close()
+    }
+  })
+
+  it('auto-resumes recoverable pending turns on restart reusing reactions, notifies legacy interactive turns, and avoids spamming silent listeners', async () => {
+    const h = createLifecycleRecoveryHarness()
+    const nowMs = Date.now()
+    const hmrInboundMsg = h.buildMentionMessage('om_hmr_1', '@_bot_1 帮我核实')
+
+    // Seed persisted checkpoint matching HMR LIFO unload + two non-recoverable legacy turns before restart.
+    h.store.upsertBinding({
+      routeKey: 'cli_ops:oc_ops:om_hmr_1',
+      botId: 'ops-bot',
+      botName: 'OpsBot',
+      larkAppId: 'cli_ops',
+      chatType: 'group',
+      chatId: 'oc_ops',
+      chatName: '运维群',
+      workspaceName: 'work',
+      sessionId: 'session-hmr-resume',
+      agentPreset: 'codex',
+      workingDir: h.workDir,
+      trigger: 'mention',
+      createdAtMs: nowMs - 10_000,
+      lastActiveAtMs: nowMs - 5_000,
+    })
+    h.store.upsertPendingTurn({
+      id: 'pt-hmr-resume',
+      botId: 'ops-bot',
+      chatId: 'oc_ops',
+      chatName: '运维群',
+      messageId: 'om_hmr_1',
+      routeKey: 'cli_ops:oc_ops:om_hmr_1',
+      replyMode: 'new-topic',
+      trigger: 'mention',
+      allowSilentEmptyReply: false,
+      reactionId: 'react_3',
+      sessionId: 'session-hmr-resume',
+      startedAtMs: nowMs - 10_000,
+      status: 'interrupted',
+      interruptKind: 'graceful_shutdown',
+      interruptedAtMs: nowMs - 5_000,
+      inboundMsg: hmrInboundMsg,
+    })
+    h.store.upsertPendingTurn({
       id: 'pt-interactive',
       botId: 'ops-bot',
       chatId: 'oc_ops',
@@ -1730,9 +1789,9 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       allowSilentEmptyReply: false,
       reactionId: 'react_crash_1',
       sessionId: 'session-crash-1',
-      startedAtMs: Date.now() - 10_000,
+      startedAtMs: nowMs - 10_000,
     })
-    store.upsertPendingTurn({
+    h.store.upsertPendingTurn({
       id: 'pt-silent-listener',
       botId: 'ops-bot',
       chatId: 'oc_ops',
@@ -1744,61 +1803,56 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       allowSilentEmptyReply: true,
       reactionId: 'react_crash_2',
       sessionId: 'session-crash-2',
-      startedAtMs: Date.now() - 10_000,
+      startedAtMs: nowMs - 10_000,
     })
+    h.store.close()
 
-    const reloadedStore = new LarkBridgeStore(dir)
-    expect(reloadedStore.listPendingTurns()).toHaveLength(3)
+    const reloadedStore = new LarkBridgeStore(h.dir)
+    const recoveredManager = h.createManager(reloadedStore)
+    try {
+      expect(reloadedStore.listPendingTurns()).toHaveLength(3)
 
-    turnBehavior = 'complete'
-    const recoveredManager = new LarkBridgeManager(
-      fakeCtx,
-      {
-        dataDir: dir,
-        publicBaseUrl: 'http://127.0.0.1:3880',
-        idleSweepIntervalMs: 0,
-        maxAuditEvents: 100,
-        autoInstallCliAndSkill: false,
-      },
-      reloadedStore,
-    )
-    removedReactions.length = 0
-    sentReplies.length = 0
-    fakeTransport.addReaction.mockClear()
-    ;(
-      recoveredManager as unknown as {
-        transports: Map<string, { config: unknown; transport: unknown }>
-      }
-    ).transports.set('ops-bot', { config: reloadedStore.getBot('ops-bot'), transport: fakeTransport })
+      h.setTurnBehavior('complete')
+      ;(
+        recoveredManager as unknown as {
+          transports: Map<string, { config: unknown; transport: unknown }>
+        }
+      ).transports.set('ops-bot', {
+        config: reloadedStore.getBot('ops-bot'),
+        transport: h.fakeTransport,
+      })
 
-    const recoveredCount = await recoveredManager.recoverStalePendingTurns()
-    await recoveredManager.inbound.waitForRecoveries()
-    expect(recoveredCount).toBe(3)
-    expect(reloadedStore.listPendingTurns()).toHaveLength(0)
-    // Auto-resumed turn reused `react_3` without adding a second reaction.
-    expect(fakeTransport.addReaction).not.toHaveBeenCalled()
-    expect(removedReactions).toEqual(
-      expect.arrayContaining([
-        { messageId: 'om_hmr_1', reactionId: 'react_3' },
-        { messageId: 'om_crash_interactive', reactionId: 'react_crash_1' },
-        { messageId: 'om_crash_listener', reactionId: 'react_crash_2' },
-      ]),
-    )
-    expect(removedReactions).toHaveLength(3)
-    // Interactive reply delivered for auto-resumed `om_hmr_1`, interrupt notice for legacy `om_crash_interactive`,
-    // and zero spam for silent listener `om_crash_listener`.
-    expect(sentReplies).toHaveLength(2)
-    const resumedReply = sentReplies.find((r) => r.replyToMessageId === 'om_hmr_1')
-    expect(JSON.stringify(resumedReply?.card ?? resumedReply?.text)).toContain('配置一切正常。')
-    const legacyReply = sentReplies.find((r) => r.replyToMessageId === 'om_crash_interactive')
-    expect(legacyReply?.text).toContain('服务重启中断')
-    expect(
-      reloadedStore.listEvents().some((e) => e.sessionId === 'session-crash-1' && e.kind === 'error'),
-    ).toBe(true)
-    expect(
-      reloadedStore.listEvents().some((e) => e.sessionId === 'session-crash-2' && e.kind === 'error'),
-    ).toBe(true)
-    await recoveredManager.stop()
+      const recoveredCount = await recoveredManager.recoverStalePendingTurns()
+      await recoveredManager.inbound.waitForRecoveries()
+      expect(recoveredCount).toBe(3)
+      expect(reloadedStore.listPendingTurns()).toHaveLength(0)
+      // Auto-resumed turn reused `react_3` without adding a second reaction.
+      expect(h.fakeTransport.addReaction).not.toHaveBeenCalled()
+      expect(h.removedReactions).toEqual(
+        expect.arrayContaining([
+          { messageId: 'om_hmr_1', reactionId: 'react_3' },
+          { messageId: 'om_crash_interactive', reactionId: 'react_crash_1' },
+          { messageId: 'om_crash_listener', reactionId: 'react_crash_2' },
+        ]),
+      )
+      expect(h.removedReactions).toHaveLength(3)
+      // Interactive reply delivered for auto-resumed `om_hmr_1`, interrupt notice for legacy `om_crash_interactive`,
+      // and zero spam for silent listener `om_crash_listener`.
+      expect(h.sentReplies).toHaveLength(2)
+      const resumedReply = h.sentReplies.find((r) => r.replyToMessageId === 'om_hmr_1')
+      expect(JSON.stringify(resumedReply?.card ?? resumedReply?.text)).toContain('配置一切正常。')
+      const legacyReply = h.sentReplies.find((r) => r.replyToMessageId === 'om_crash_interactive')
+      expect(legacyReply?.text).toContain('服务重启中断')
+      expect(
+        reloadedStore.listEvents().some((e) => e.sessionId === 'session-crash-1' && e.kind === 'error'),
+      ).toBe(true)
+      expect(
+        reloadedStore.listEvents().some((e) => e.sessionId === 'session-crash-2' && e.kind === 'error'),
+      ).toBe(true)
+    } finally {
+      await recoveredManager.stop()
+      reloadedStore.close()
+    }
   })
 
   it('suppresses zero-width & sentinel silent replies, serializes concurrent turns without double replies, persists dedup & runtimeProfileId across restart, and silences listener errors', async () => {
