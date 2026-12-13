@@ -1401,4 +1401,255 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
       srv.close()
     }
   })
+
+  it('enforces stopSinglePeer validation, askId stop, self turn-only stop, and handoff fallback/error propagation', async () => {
+    const store = createTempStore()
+    try {
+      const botA = store.upsertBot(makeBot('bot-a', 'Alpha', 'cli_a'))
+      const botB = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_disabled',
+        chatName: '未开启群',
+        enabled: true,
+      })
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_team',
+        chatName: '协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          coordinatorOpenId: 'ou_alpha',
+          maxHops: 4,
+          multiMentionWaitSec: 8,
+          peers: [
+            {
+              openId: 'ou_beta',
+              larkAppId: 'cli_b',
+              localBotId: 'bot-b',
+              name: 'Beta',
+              roleSummary: '评审',
+              allowHandoff: true,
+              allowAsk: true,
+            },
+            {
+              openId: 'ou_no_handoff',
+              larkAppId: 'cli_no_handoff',
+              name: 'ReadOnlyPeer',
+              roleSummary: '只读',
+              allowHandoff: false,
+              allowAsk: true,
+            },
+          ],
+        },
+      })
+
+      const cancelThreadForBot = vi.fn(async () => 1)
+      const sendProactiveMessage = vi.fn(async () => ({
+        messageId: 'om_fallback_sent',
+        threadId: 'omt_promoted_1',
+      }))
+      const transportA = {
+        state: { botOpenId: 'ou_alpha' },
+        uploadFileBuffer: vi.fn(async () => ({ fileKey: 'file_k1' })),
+        sendProactiveMessage,
+      } as unknown as LarkBotTransport
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          {
+            botId: 'bot-a',
+            larkAppId: 'cli_a',
+            name: 'Alpha',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_alpha',
+            activeBindings: 0,
+          },
+          {
+            botId: 'bot-b',
+            larkAppId: 'cli_b',
+            name: 'Beta',
+            enabled: true,
+            connected: true,
+            botOpenId: 'ou_beta',
+            activeBindings: 0,
+          },
+        ]),
+        getTransport: vi.fn((id: string) => (id === 'bot-a' ? transportA : undefined)),
+        transportFor: vi.fn(() => transportA),
+      }
+      const facade = {
+        resolveCliSessionIdentity: vi.fn(() => ({ provided: false })),
+        resolveAgentContext: vi.fn(() => ({ bound: false })),
+      }
+      const inbound = {
+        cancelThreadForBot,
+        stagePendingHandoff: vi.fn(() => ({ matched: false, finalRoundBlocked: false })),
+        isSessionInFinalCollabRound: vi.fn(() => false),
+      }
+
+      const svc = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => facade as never,
+        getInbound: () => inbound as never,
+      })
+
+      // 1. stopSinglePeer guard errors
+      await expect(
+        svc.stopSinglePeer({ botId: 'bot-a', chatId: 'oc_disabled', to: 'Beta' }),
+      ).rejects.toMatchObject({ code: 'collab_disabled', status: 403 })
+      await expect(
+        svc.stopSinglePeer({ botId: 'bot-a', chatId: 'oc_team' }),
+      ).rejects.toMatchObject({ code: 'missing_target', status: 400 })
+      await expect(
+        svc.stopSinglePeer({ botId: 'bot-a', chatId: 'oc_team', to: 'ask_123' }),
+      ).rejects.toMatchObject({ code: 'peer_stop_unavailable', status: 503 })
+      await expect(
+        svc.stopSinglePeer({ botId: 'bot-a', chatId: 'oc_team', to: 'UnknownPeer' }),
+      ).rejects.toMatchObject({ code: 'peer_not_whitelisted', status: 403 })
+
+      // 2. stopSinglePeer askId & self turn-only stop
+      const cancelTargetPeerAsks = vi.fn(() => ({
+        cancelledCount: 1,
+        cancelledAskIds: ['ask_42'],
+        matchedTargets: [{ botId: botB.id, botName: 'Beta', openId: 'ou_beta' }],
+      }))
+      svc.attachLocalBus({
+        dispatchLocalHandoff: vi.fn(async () => {
+          throw new Error('local bus transient error')
+        }),
+        arbitrateSameHostMultiMention: vi.fn(() => ({ action: 'proceed' as const })),
+        cancelSessionAsks: vi.fn(() => 0),
+        cancelThreadAsks: vi.fn(() => 0),
+        listActiveAsks: vi.fn(() => []),
+        cancelTargetPeerAsks,
+      })
+
+      const askStopRes = await svc.stopSinglePeer({
+        botId: 'bot-a',
+        chatId: 'oc_team',
+        to: 'ask_42',
+      })
+      expect(askStopRes).toMatchObject({
+        stopped: true,
+        scope: 'ask',
+        cancelledAsks: 1,
+        cancelledAskIds: ['ask_42'],
+        cancelledTurns: 0,
+      })
+
+      const selfStopRes = await svc.stopSinglePeer({
+        botId: 'bot-a',
+        chatId: 'oc_team',
+        to: '@Alpha',
+        scope: 'turn',
+        threadId: 'omt_self_1',
+      })
+      expect(selfStopRes).toMatchObject({
+        stopped: true,
+        scope: 'turn',
+        cancelledAsks: 0,
+        cancelledTurns: 1,
+        target: { botId: 'bot-a', name: 'Alpha' },
+      })
+      expect(cancelTargetPeerAsks).toHaveBeenCalledTimes(1)
+      expect(cancelThreadForBot).toHaveBeenCalledWith(
+        expect.objectContaining({ botId: 'bot-a', chatId: 'oc_team', threadId: 'omt_self_1' }),
+      )
+
+      // 3. stageOrDispatchHandoff validation boundaries
+      await expect(
+        svc.stageOrDispatchHandoff({ botId: 'bot-a', chatId: 'oc_team', to: 'Beta', summary: '   ' }),
+      ).rejects.toMatchObject({ code: 'missing_summary', status: 400 })
+      await expect(
+        svc.stageOrDispatchHandoff({
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          to: 'Beta',
+          summary: 'x'.repeat(2_001),
+        }),
+      ).rejects.toMatchObject({ code: 'summary_too_long', status: 400 })
+      await expect(
+        svc.stageOrDispatchHandoff({
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          to: 'ReadOnlyPeer',
+          summary: '请查看',
+        }),
+      ).rejects.toMatchObject({ code: 'peer_handoff_disabled', status: 403 })
+      await expect(
+        svc.stageOrDispatchHandoff({
+          botId: 'bot-a',
+          chatId: 'oc_team',
+          to: 'Beta',
+          summary: '太多附件',
+          files: Array.from({ length: 6 }, (_, i) => ({
+            fileName: `f${i}.txt`,
+            dataBase64: Buffer.from('ok').toString('base64'),
+          })),
+        }),
+      ).rejects.toMatchObject({ code: 'too_many_files', status: 400 })
+
+      // 4. Local handoff failure falls back to Feishu, records event, and propagates Feishu error on failure
+      const promoteSpy = vi.spyOn(store, 'promoteCollabTaskAnchor')
+      await svc.dispatchStagedHandoff({
+        bot: botA,
+        transport: transportA,
+        msg: makeInboundMsg({ rootId: 'om_root_fallback', threadId: undefined }),
+        decision: { replyMode: 'new-topic' },
+        pending: {
+          targetOpenId: 'ou_beta',
+          targetName: 'Beta',
+          targetLocalBotId: 'bot-b',
+          mode: 'local',
+          summary: '本地失败降级飞书',
+          artifacts: [],
+          files: [],
+          stagedAtMs: Date.now(),
+        },
+        traceId: 'trace-fb-1',
+        sessionId: 'sess-fb-1',
+        deliveredRouteKey: 'rk-1',
+        replyText: '主回复',
+        hopIndex: 1,
+      })
+      expect(sendProactiveMessage).toHaveBeenCalledTimes(1)
+      expect(promoteSpy).toHaveBeenCalledWith('oc_team', 'om_root_fallback', 'omt_promoted_1')
+
+      sendProactiveMessage.mockRejectedValueOnce(new Error('feishu down'))
+      await expect(
+        svc.dispatchStagedHandoff({
+          bot: botA,
+          transport: transportA,
+          msg: makeInboundMsg({ rootId: 'om_root_err', threadId: 'omt_err_1' }),
+          decision: { replyMode: 'reply' },
+          pending: {
+            targetOpenId: 'ou_beta',
+            targetName: 'Beta',
+            targetLocalBotId: 'bot-b',
+            mode: 'feishu',
+            summary: '飞书发送失败',
+            artifacts: [],
+            files: [],
+            stagedAtMs: Date.now(),
+          },
+          traceId: 'trace-err-1',
+          sessionId: 'sess-err-1',
+          deliveredRouteKey: 'rk-2',
+          replyText: '主回复',
+          hopIndex: 2,
+        }),
+      ).rejects.toThrow('feishu down')
+
+      const events = store.listPeerCollabEvents({ chatId: 'oc_team', limit: 10 })
+      expect(events.some((e) => e.status === 'error' && e.summary.includes('feishu down'))).toBe(true)
+      expect(events.some((e) => e.kind === 'cancel' && e.status === 'cancelled')).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
 })
