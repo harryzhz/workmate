@@ -20,6 +20,14 @@ import {
   stashDetachedAgentHandle,
   sweepUnclaimedDetachedHandles,
 } from '../src/index.js'
+import {
+  deliverRecoveredCompletedTurn,
+  runLiveTurnReattach,
+} from '../src/inbound/recovery-live-reattach.js'
+import { UNEXPECTED_SILENT_SENTINEL_FALLBACK } from '../src/inbound/reply-delivery.js'
+import type { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
+import type { InboundPipelineHost } from '../src/inbound/turn-state-registry.js'
+import type { LarkPendingTurn } from '../src/types.js'
 
 const execFileAsync = promisify(execFile)
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
@@ -1427,5 +1435,352 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
     }
+  })
+
+  it('handles 230006 recall cancellation, delivery error metrics, unexpected <no_reply/> fallback, and pendingHandoff dispatch in deliverRecoveredCompletedTurn', async () => {
+    const dir = makeTempDir('dsh-hot-deliver-recovered-')
+    const store = new LarkBridgeStore(dir)
+    seedBot(store, dir)
+    const bot = store.getBot('bot-hot')!
+    const groupConfig = store.getGroup('bot-hot', 'oc_hot_group')
+
+    const dispatchStagedHandoff = vi.fn(async () => {})
+    const host = {
+      ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
+      store,
+      sessionWebUrl: (sid: string) => `http://127.0.0.1:3980/#session=${sid}`,
+      peerCollab: { dispatchStagedHandoff },
+    } as unknown as InboundPipelineHost
+    const hydrator = {
+      resolveTelemetrySender: () => ({ senderId: 'ou_alice', senderName: 'Alice', senderType: 'user' as const }),
+    } as unknown as InboundPayloadHydrator
+
+    const baseTurn = (overrides: Partial<LarkPendingTurn> = {}): LarkPendingTurn => ({
+      id: 'pt-rec-1',
+      traceId: 'trace-rec-1',
+      botId: 'bot-hot',
+      chatId: 'oc_hot_group',
+      chatName: '热更新测试群',
+      messageId: 'om_rec_1',
+      routeKey: 'cli_hot_1:oc_hot_group:om_rec_1',
+      replyMode: 'reply',
+      trigger: 'mention',
+      allowSilentEmptyReply: false,
+      reactionId: 'rx_rec_1',
+      sessionId: 'sess-rec-1',
+      startedAtMs: Date.now() - 1_000,
+      status: 'interrupted',
+      inboundMsg: makeMsg({ messageId: 'om_rec_1' }),
+      senderName: 'Alice',
+      ...overrides,
+    })
+
+    // 1. 230006 target recalled -> cancels delivery without error metric or handoff
+    const recalledMock = makeMockTransport()
+    ;(recalledMock.transport.sendReply as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      Object.assign(new Error('message recalled'), { code: 230006 }),
+    )
+    await deliverRecoveredCompletedTurn(host, hydrator, {
+      bot,
+      transport: recalledMock.transport,
+      turn: baseTurn({
+        pendingHandoff: {
+          toBotId: 'bot-peer',
+          toName: 'PeerBot',
+          summary: 'should not dispatch on recall',
+          createdAtMs: Date.now(),
+        },
+      }),
+      groupConfig,
+      replyText: '正常补发正文',
+      silencedByTool: false,
+      fromHotReload: true,
+    })
+    expect(store.listEvents(10)[0]).toMatchObject({
+      kind: 'lifecycle',
+      summary: '目标消息已撤回（230006），已取消补发投递',
+    })
+    expect(store.telemetryRepo.listBotMetricsMap().get('bot-hot')?.errorTotal ?? 0).toBe(0)
+    expect(dispatchStagedHandoff).not.toHaveBeenCalled()
+
+    // 2. Non-recall delivery error -> records error metric + error event, skips handoff
+    const failMock = makeMockTransport()
+    ;(failMock.transport.sendReply as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('network timeout'),
+    )
+    await deliverRecoveredCompletedTurn(host, hydrator, {
+      bot,
+      transport: failMock.transport,
+      turn: baseTurn({
+        id: 'pt-rec-2',
+        messageId: 'om_rec_2',
+        pendingHandoff: {
+          toBotId: 'bot-peer',
+          toName: 'PeerBot',
+          summary: 'should not dispatch on error',
+          createdAtMs: Date.now(),
+        },
+      }),
+      groupConfig,
+      replyText: '补发正文',
+      silencedByTool: false,
+      fromHotReload: false,
+    })
+    expect(store.telemetryRepo.listBotMetricsMap().get('bot-hot')?.errorTotal).toBe(1)
+    expect(store.listEvents(10)[0]).toMatchObject({
+      kind: 'error',
+      summary: '已补发回复投递失败：network timeout',
+    })
+    expect(dispatchStagedHandoff).not.toHaveBeenCalled()
+
+    // 3. Unexpected <no_reply/> on non-silent turn -> intercepts with fallback and dispatches staged handoff
+    const okMock = makeMockTransport()
+    const peerTurn = baseTurn({
+      id: 'pt-rec-peer',
+      messageId: 'om_rec_peer',
+      reactionId: 'rx_rec_peer',
+      originHuman: { openId: 'ou_alice', name: 'Alice' },
+    })
+    await deliverRecoveredCompletedTurn(host, hydrator, {
+      bot,
+      transport: okMock.transport,
+      turn: baseTurn({
+        id: 'pt-rec-3',
+        messageId: 'om_rec_3',
+        reactionId: 'rx_rec_3',
+        peerCollabHopIndex: 2,
+        originHuman: { openId: 'ou_alice', name: 'Alice' },
+        pendingHandoff: {
+          toBotId: 'bot-peer',
+          toName: 'PeerBot',
+          summary: '请接力验证',
+          createdAtMs: Date.now(),
+        },
+      }),
+      peerTurns: [peerTurn],
+      groupConfig,
+      replyText: '<no_reply/>',
+      silencedByTool: false,
+      fromHotReload: true,
+    })
+    expect(okMock.sentReplies).toHaveLength(1)
+    expect(okMock.sentReplies[0]?.text).toBe(UNEXPECTED_SILENT_SENTINEL_FALLBACK)
+    expect(okMock.removedReactions).toEqual([
+      { messageId: 'om_rec_3', reactionId: 'rx_rec_3' },
+      { messageId: 'om_rec_peer', reactionId: 'rx_rec_peer' },
+    ])
+    expect(dispatchStagedHandoff).toHaveBeenCalledTimes(1)
+    expect(dispatchStagedHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: 'sess-rec-1',
+        hopIndex: 2,
+        replyText: UNEXPECTED_SILENT_SENTINEL_FALLBACK,
+        originHuman: { openId: 'ou_alice', name: 'Alice' },
+      }),
+    )
+
+    store.close()
+  })
+
+  it('reserves session slot and tracking synchronously before awaiting acquireTurnSlot and closes orphan batch CoT bubbles in runLiveTurnReattach', async () => {
+    const dir = makeTempDir('dsh-hot-sync-order-')
+    const store = new LarkBridgeStore(dir)
+    seedBot(store, dir)
+    store.upsertBot({
+      ...store.getBot('bot-hot')!,
+      cotEnabled: true,
+    })
+    const bot = store.getBot('bot-hot')!
+    const groupConfig = store.getGroup('bot-hot', 'oc_hot_group')
+    const mockT = makeMockTransport()
+
+    const order: string[] = []
+    let releaseSlotGate!: () => void
+    const slotGate = new Promise<void>((resolve) => {
+      releaseSlotGate = resolve
+    })
+
+    const activeTurns = new Map<string, Record<string, unknown>>()
+    const persistedTurns: Array<{ id: string; cotId?: string }> = []
+    const createTurnCotController = vi.fn(() => ({
+      onEvent: vi.fn(),
+      close: vi.fn(async () => {}),
+    }))
+    const closeBatchCot = vi.fn(async () => {})
+    const settleBatchReply = vi.fn(async () => ({ dispose: false, archive: false }))
+    const releaseTurnSlotSpy = vi.fn()
+    const untrackSpy = vi.fn()
+    const unregisterExecSpy = vi.fn()
+    const disposeCancelSpy = vi.fn()
+
+    const liveAgent = {
+      id: 'sess-sync-1',
+      status: 'idle',
+      session: {
+        id: 'sess-sync-1',
+        header: { cwd: dir, agentPreset: 'standard' },
+        snapshotEvents: () => [
+          { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } },
+          {
+            type: 'user/message',
+            seq: 2,
+            time: Date.now(),
+            data: { id: 'um-sync-1', turn: 1, content: [{ type: 'text', text: 'hi' }] },
+          },
+          {
+            type: 'assistant/message',
+            seq: 3,
+            time: Date.now(),
+            data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } },
+          },
+          { type: 'turn/end', seq: 4, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } },
+        ],
+      },
+    } as unknown as Agent
+
+    const host = {
+      ctx: {
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+        on: () => () => {},
+      },
+      store,
+      isDisposed: () => false,
+      sessions: {
+        markTurnRegistered: vi.fn(() => {
+          order.push('markTurnRegistered')
+        }),
+        acquireTurnSlot: vi.fn(async () => {
+          order.push('acquireTurnSlot:start')
+          await slotGate
+          return releaseTurnSlotSpy
+        }),
+        markTurnFinished: vi.fn(() => false),
+        disposeEphemeral: vi.fn(async () => {}),
+      },
+    } as unknown as InboundPipelineHost
+
+    const registry = {
+      activeTurns,
+      registerActiveTurn: vi.fn((rec: Record<string, unknown>) => {
+        activeTurns.set(String(rec.id), rec)
+        return rec
+      }),
+      persistActiveTurn: vi.fn((rec: { id: string; cotId?: string }) => {
+        persistedTurns.push({ id: rec.id, ...(rec.cotId ? { cotId: rec.cotId } : {}) })
+      }),
+      createBatchCancelBinding: vi.fn(() => ({
+        signal: new AbortController().signal,
+        dispose: disposeCancelSpy,
+      })),
+      registerExecutingTurnContext: vi.fn(() => {
+        order.push('registerExecutingTurnContext')
+        return unregisterExecSpy
+      }),
+      getExecutingTurnContext: vi.fn(() => undefined),
+      trackInflightController: vi.fn(() => {
+        order.push('trackInflightController')
+        return untrackSpy
+      }),
+      getBatchDisabledScope: vi.fn(() => undefined),
+      isBatchUserCancelled: vi.fn(() => false),
+      isTurnRecalled: vi.fn(() => false),
+      hasUnsettledTurnForSession: vi.fn(() => false),
+    }
+
+    const peerMember: LarkPendingTurn = {
+      id: 'pt-sync-1',
+      traceId: 'trace-sync-1',
+      botId: 'bot-hot',
+      chatId: 'oc_hot_group',
+      messageId: 'om_sync_1',
+      routeKey: 'cli_hot_1:oc_hot_group:om_sync_1',
+      replyMode: 'reply',
+      trigger: 'mention',
+      allowSilentEmptyReply: false,
+      startedAtMs: Date.now() - 2_000,
+      status: 'interrupted',
+      inboundMsg: makeMsg({ messageId: 'om_sync_1' }),
+      cotId: 'cot_orphan_old',
+      cotMessageId: 'om_cot_orphan_old',
+      targetTurn: 1,
+      userMessageId: 'um-sync-1',
+    }
+    const leadMember: LarkPendingTurn = {
+      ...peerMember,
+      id: 'pt-sync-2',
+      messageId: 'om_sync_2',
+      inboundMsg: makeMsg({ messageId: 'om_sync_2' }),
+      cotId: 'cot_latest_keep',
+      cotMessageId: 'om_cot_latest_keep',
+    }
+
+    const runPromise = runLiveTurnReattach(
+      {
+        host,
+        registry: registry as never,
+        hydrator: {} as never,
+        delivery: {
+          createTurnCotController,
+          closeBatchCot,
+          settleBatchReply,
+          handleBatchFailure: vi.fn(async () => ({ dispose: false, archive: false })),
+          deliverInterruptedTurnCleanup: vi.fn(async () => {}),
+        } as never,
+        onReattachNotFoundReplay: vi.fn(() => true),
+      },
+      {
+        bot,
+        transport: mockT.transport,
+        liveAgent,
+        sessionId: 'sess-sync-1',
+        lead: leadMember,
+        members: [peerMember, leadMember],
+        decision: {
+          action: 'reply',
+          trigger: 'mention',
+          routeKey: leadMember.routeKey,
+          replyMode: 'reply',
+          sessionMode: 'thread',
+          workingDir: dir,
+          workspaceName: 'HotBot',
+          agentPreset: 'standard',
+          allowSilentEmptyReply: false,
+          cotEnabled: true,
+        } as never,
+        groupConfig,
+        skipFirstIntermediates: 0,
+        nowMs: Date.now(),
+      },
+    )
+
+    // Before the first await resolves, synchronous reservations must already have run in exact order.
+    expect(order).toEqual([
+      'markTurnRegistered',
+      'registerExecutingTurnContext',
+      'trackInflightController',
+      'trackInflightController',
+      'acquireTurnSlot:start',
+    ])
+
+    releaseSlotGate()
+    await runPromise
+
+    // Latest CoT bubble is adopted, while earlier orphan CoT bubble is closed & cleared.
+    expect(createTurnCotController).toHaveBeenCalledWith(
+      expect.objectContaining({
+        existingCot: { cotId: 'cot_latest_keep', messageId: 'om_cot_latest_keep' },
+      }),
+    )
+    expect(mockT.completedCots).toEqual([
+      { cotId: 'cot_orphan_old', messageId: 'om_cot_orphan_old', reason: 'done' },
+    ])
+    expect(persistedTurns).toContainEqual({ id: 'pt-sync-1' })
+    expect(settleBatchReply).toHaveBeenCalledTimes(1)
+    expect(unregisterExecSpy).toHaveBeenCalledTimes(1)
+    expect(disposeCancelSpy).toHaveBeenCalledTimes(1)
+    expect(releaseTurnSlotSpy).toHaveBeenCalledTimes(1)
+    expect(untrackSpy).toHaveBeenCalledTimes(2)
+
+    store.close()
   })
 })
