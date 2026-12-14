@@ -11,10 +11,48 @@ import {
   formatRuntimeQuotaPanelSub,
   formatRuntimeQuotaPct,
   formatRuntimeQuotaResetCountdown,
+  resolveRuntimeQuotaPanelState,
   resolveRuntimeQuotaTone,
   shouldRenderQuotaGroupHeader,
   sortRuntimeQuotaWindows,
 } from './runtime-quota-model.js'
+
+const SKELETON_RUNTIME_SLOTS = [0, 1] as const
+const SKELETON_ROW_SLOTS = [0, 1] as const
+
+function QuotaLoadingSkeleton() {
+  return (
+    <div className="fb-obs-quota-grid" data-multi="" aria-hidden="true">
+      {SKELETON_RUNTIME_SLOTS.map((slot) => (
+        <div key={slot} className="fb-obs-quota-runtime">
+          <div className="fb-obs-quota-rt-head">
+            <div className="fb-obs-quota-rt-title">
+              <span className="fb-obs-quota-skeleton-bar fb-obs-quota-skeleton-title" />
+              <span className="fb-obs-quota-skeleton-bar fb-obs-quota-skeleton-tag" />
+            </div>
+          </div>
+          <div className="fb-obs-quota-rows">
+            {SKELETON_ROW_SLOTS.map((row) => (
+              <div key={row} className="fb-obs-quota-row">
+                <div className="fb-obs-quota-row-top">
+                  <span
+                    className="fb-obs-quota-skeleton-bar fb-obs-quota-skeleton-label"
+                    data-short={row === 1 ? '' : undefined}
+                  />
+                  <span
+                    className="fb-obs-quota-skeleton-bar fb-obs-quota-skeleton-meta"
+                    data-short={row === 1 ? '' : undefined}
+                  />
+                </div>
+                <div className="fb-obs-quota-skeleton-track" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
 
 function QuotaWindowRow({
   window,
@@ -180,25 +218,37 @@ function QuotaRuntimeBlock({
 export function RuntimeQuotaPanel({
   data,
   loading,
+  error,
   onRefresh,
 }: {
   readonly data: RuntimeSubscriptionQuotasPayload | null
   readonly loading?: boolean
+  readonly error?: string
   readonly onRefresh?: () => void
 }) {
-  if (!data || data.items.length === 0) return null
+  const state = resolveRuntimeQuotaPanelState({ data, loading, error })
+  if (state === 'hidden') return null
 
   const nowMs = Date.now()
-  const singleRuntime = data.items.length === 1
+  const items = state === 'ready' ? data!.items : []
+  const singleRuntime = items.length === 1
+  const subtitle =
+    state === 'ready'
+      ? formatRuntimeQuotaPanelSub(data!)
+      : state === 'loading'
+        ? '正在检测订阅额度…'
+        : '加载失败'
 
   return (
-    <section className="fb-card fb-obs-panel" aria-label="订阅额度">
+    <section
+      className="fb-card fb-obs-panel"
+      aria-label="订阅额度"
+      aria-busy={state === 'loading' ? true : undefined}
+    >
       <div className="fb-obs-panel-head">
         <div className="fb-obs-panel-title-wrap">
           <h2 className="fb-obs-panel-title">订阅额度</h2>
-          <span className="fb-obs-panel-sub fb-mono">
-            {formatRuntimeQuotaPanelSub(data)}
-          </span>
+          <span className="fb-obs-panel-sub fb-mono">{subtitle}</span>
         </div>
         {onRefresh && (
           <Button
@@ -213,19 +263,27 @@ export function RuntimeQuotaPanel({
         )}
       </div>
 
-      <div
-        className="fb-obs-quota-grid fb-num"
-        data-multi={!singleRuntime ? '' : undefined}
-      >
-        {data.items.map((item) => (
-          <QuotaRuntimeBlock
-            key={item.key}
-            item={item}
-            singleRuntime={singleRuntime}
-            nowMs={nowMs}
-          />
-        ))}
-      </div>
+      {state === 'loading' ? (
+        <QuotaLoadingSkeleton />
+      ) : state === 'error' ? (
+        <div className="fb-obs-empty-inline">
+          订阅额度加载失败：{error?.trim() || '请点击刷新重试'}
+        </div>
+      ) : (
+        <div
+          className="fb-obs-quota-grid fb-num"
+          data-multi={!singleRuntime ? '' : undefined}
+        >
+          {items.map((item) => (
+            <QuotaRuntimeBlock
+              key={item.key}
+              item={item}
+              singleRuntime={singleRuntime}
+              nowMs={nowMs}
+            />
+          ))}
+        </div>
+      )}
     </section>
   )
 }

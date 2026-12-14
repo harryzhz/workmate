@@ -292,11 +292,11 @@ export function ActivityMatrixPanel({
     <section className="fb-card fb-obs-panel" data-panel="activity-matrix">
       <div className="fb-obs-panel-head">
         <div className="fb-obs-panel-title-wrap">
-          <h2 className="fb-obs-panel-title">活跃节律</h2>
+          <h2 className="fb-obs-panel-title">活跃历史</h2>
         </div>
 
         <FilterTabs
-          label="活跃节律视图切换"
+          label="活跃历史视图切换"
           value={viewMode}
           options={[
             { value: 'daily' as const, label: '按天' },
@@ -482,7 +482,7 @@ export function ActivityMatrixPanel({
               )}
             </>
           ) : !summary ? (
-            <span className="fb-obs-muted">{loading ? '正在加载活跃节律…' : '暂无活跃记录'}</span>
+            <span className="fb-obs-muted">{loading ? '正在加载活跃历史…' : '暂无活跃记录'}</span>
           ) : summary.totalCount === 0 && summary.totalTokens === 0 ? (
             <span className="fb-obs-muted">近 12 个月暂无活跃记录</span>
           ) : (

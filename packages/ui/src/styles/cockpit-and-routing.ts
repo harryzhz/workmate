@@ -1858,6 +1858,52 @@ export const COCKPIT_AND_ROUTING_CSS = `/* Cockpit Telemetry ("观测枢") — p
   background: var(--dsw-alias-state-error-primary);
   opacity: 0.92;
 }
+@keyframes fb-obs-quota-breathe {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.92; }
+}
+.fb-obs-quota-skeleton-bar {
+  display: inline-block;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--dsw-alias-label-tertiary) 12%, var(--dsw-alias-bg-module-platform));
+  animation: fb-obs-quota-breathe 1.8s ease-in-out infinite;
+}
+.fb-obs-quota-skeleton-title {
+  width: 88px;
+  height: 14px;
+}
+.fb-obs-quota-skeleton-tag {
+  width: 48px;
+  height: 16px;
+  border-radius: 999px;
+}
+.fb-obs-quota-skeleton-label {
+  width: 74px;
+  height: 12px;
+}
+.fb-obs-quota-skeleton-label[data-short] {
+  width: 58px;
+}
+.fb-obs-quota-skeleton-meta {
+  width: 108px;
+  height: 12px;
+}
+.fb-obs-quota-skeleton-meta[data-short] {
+  width: 88px;
+}
+.fb-obs-quota-skeleton-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-module-platform);
+  animation: fb-obs-quota-breathe 1.8s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fb-obs-quota-skeleton-bar,
+  .fb-obs-quota-skeleton-track {
+    animation: none;
+  }
+}
 
 @media (max-width: 960px) {
   .fb-obs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

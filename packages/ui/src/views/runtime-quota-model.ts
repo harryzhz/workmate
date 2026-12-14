@@ -8,6 +8,51 @@ import type {
 
 export type RuntimeQuotaTone = 'good' | 'warn' | 'bad'
 
+export type RuntimeQuotaPanelState = 'ready' | 'loading' | 'error' | 'hidden'
+
+export interface ResolveRuntimeQuotaPanelStateInput {
+  readonly data: RuntimeSubscriptionQuotasPayload | null
+  readonly loading?: boolean | undefined
+  readonly error?: string | undefined
+}
+
+/**
+ * Single source of truth for RuntimeQuotaPanel visibility and presentation state:
+ * 1. `ready`: at least one runtime quota item is available (kept visible during refresh or transient errors).
+ * 2. `loading`: no items yet while an initial load or refresh is in progress.
+ * 3. `error`: no items yet and the latest fetch failed (shows inline retry state).
+ * 4. `hidden`: loaded cleanly with no authenticated subscription runtimes.
+ */
+export function resolveRuntimeQuotaPanelState(
+  input: ResolveRuntimeQuotaPanelStateInput,
+): RuntimeQuotaPanelState {
+  if (input.data !== null && input.data.items.length > 0) return 'ready'
+  if (input.loading) return 'loading'
+  if (input.error && input.error.trim().length > 0) return 'error'
+  return 'hidden'
+}
+
+export type RuntimeQuotaFetchMode = 'enter' | 'manual' | 'background'
+
+export interface RuntimeQuotaFetchPlan {
+  readonly refresh: boolean
+  readonly showLoading: boolean
+  readonly toastErrorWhenCached: boolean
+}
+
+export function resolveRuntimeQuotaFetchPlan(
+  mode: RuntimeQuotaFetchMode,
+): RuntimeQuotaFetchPlan {
+  switch (mode) {
+    case 'enter':
+      return { refresh: true, showLoading: true, toastErrorWhenCached: false }
+    case 'manual':
+      return { refresh: true, showLoading: true, toastErrorWhenCached: true }
+    case 'background':
+      return { refresh: false, showLoading: false, toastErrorWhenCached: false }
+  }
+}
+
 const WINDOW_SORT_ORDER: Readonly<Record<RuntimeQuotaWindowKind, number>> = {
   five_hour: 0,
   weekly: 1,
