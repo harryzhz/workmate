@@ -1,6 +1,6 @@
 {
   "name": "@workmate/runtime-acp",
-  "version": "0.1.122",
+  "version": "0.1.123",
   "private": true,
   "sideEffects": false,
   "type": "module",
