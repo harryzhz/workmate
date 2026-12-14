@@ -455,11 +455,10 @@ export class ProactiveReminderService {
         updatedAtMs: nowMs,
         archivedAtMs: nowMs,
       })
-      this.host.store.recordEvent({
+      this.recordReminderFailureAudit({
+        item,
         botId: item.origin.botId,
-        ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
         ...(sessionId ? { sessionId } : {}),
-        kind: 'error',
         summary: `提醒事项「${item.title}」因服务重启中断，已归档`,
       })
     }
@@ -1156,14 +1155,40 @@ export class ProactiveReminderService {
       updatedAtMs: finishedMs,
       archivedAtMs: finishedMs,
     })
-    this.host.store.recordEvent({
+    this.recordReminderFailureAudit({
+      item,
       botId,
-      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
       ...(createdSession ? { sessionId } : {}),
-      kind: 'error',
       summary: `提醒事项「${item.title}」失败：${msg}`,
     })
     return { runningItem: failed, completion: Promise.resolve(failed) }
+  }
+
+  private recordReminderFailureAudit(input: {
+    readonly item: LarkReminderItem
+    readonly botId: string
+    readonly sessionId?: string
+    readonly summary: string
+    readonly latencyMs?: number
+  }): void {
+    const { item, botId, sessionId, summary, latencyMs } = input
+    this.host.store.recordMetric({
+      botId,
+      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+      chatType: item.origin.chatType,
+      ...(sessionId ? { sessionId } : {}),
+      trigger: 'reminder',
+      kind: 'error',
+      ...(latencyMs !== undefined ? { latencyMs } : {}),
+    })
+    this.host.store.recordEvent({
+      botId,
+      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(latencyMs !== undefined ? { durationMs: latencyMs } : {}),
+      kind: 'error',
+      summary,
+    })
   }
 
   private archiveSilentReminder(input: {
@@ -1306,6 +1331,7 @@ export class ProactiveReminderService {
       }
       const msg = err instanceof Error ? err.message : String(err)
       const finishedMs = Date.now()
+      const latencyMs = Math.max(0, finishedMs - startedMs)
       const failed = this.host.store.upsertReminder({
         ...item,
         status: 'archived',
@@ -1315,12 +1341,12 @@ export class ProactiveReminderService {
         updatedAtMs: finishedMs,
         archivedAtMs: finishedMs,
       })
-      this.host.store.recordEvent({
+      this.recordReminderFailureAudit({
+        item,
         botId: bot.id,
-        ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
         sessionId,
-        kind: 'error',
         summary: `提醒事项「${item.title}」失败：${msg}`,
+        latencyMs,
       })
       return failed
     } finally {
