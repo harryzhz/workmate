@@ -365,13 +365,16 @@ async function deliverFinalScheduleTarget(input: {
       isError,
       sessionId,
     })) ?? undefined
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    ctx.host.ctx.logger.error(`[workmate] schedule notify failed (${entry.title}): ${msg}`)
     ctx.host.store.recordMetric({
       botId: target.botId,
       chatId: target.chatId,
       sessionId,
       trigger: 'schedule',
       ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
-      kind: isError ? 'error' : 'replied',
+      kind: 'error',
       latencyMs,
     })
     ctx.host.store.recordEvent({
@@ -379,21 +382,29 @@ async function deliverFinalScheduleTarget(input: {
       chatId: target.chatId,
       sessionId,
       durationMs: latencyMs,
-      kind: isError ? 'error' : 'reply',
-      summary: auditSummary,
-    })
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    ctx.host.ctx.logger.error(`[workmate] schedule notify failed (${entry.title}): ${msg}`)
-    ctx.host.store.recordEvent({
-      botId: target.botId,
-      chatId: target.chatId,
-      sessionId,
       kind: 'error',
       summary: `自动化任务「${entry.title}」推送失败：${msg}`,
     })
     return false
   }
+
+  ctx.host.store.recordMetric({
+    botId: target.botId,
+    chatId: target.chatId,
+    sessionId,
+    trigger: 'schedule',
+    ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
+    kind: isError ? 'error' : 'replied',
+    latencyMs,
+  })
+  ctx.host.store.recordEvent({
+    botId: target.botId,
+    chatId: target.chatId,
+    sessionId,
+    durationMs: latencyMs,
+    kind: isError ? 'error' : 'reply',
+    summary: auditSummary,
+  })
 
   if (!isError && stagedHandoff) {
     await dispatchStagedScheduleHandoff({
@@ -452,7 +463,7 @@ export async function finalizeScheduledTurn(
       ? (turn.fallbackStandaloneText ?? '')
       : '')
   const isError = Boolean(errorMessage)
-  const latencyMs = Date.now() - turn.startedMs
+  const latencyMs = Math.max(0, Date.now() - turn.startedMs)
   const schedulePreset =
     (entry.target.kind !== 'session' ? entry.target.create?.agentPreset : undefined) ||
     session.header?.agentPreset ||

@@ -1286,6 +1286,255 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
 
     await reminders.stop()
   })
+
+  it('records error metrics across runTurn failure, start failure, and stale-restart archive while excluding graceful shutdown interruptions', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const shutdownController = new AbortController()
+
+    store.upsertBot({
+      id: 'rem-err-bot',
+      name: 'RemErrBot',
+      enabled: true,
+      larkAppId: 'cli_rem_err',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: workDir,
+      experimental: {
+        proactive: { remindersEnabled: true, reminderCreationMode: 'silent' },
+      },
+    })
+    store.upsertGroup({
+      botId: 'rem-err-bot',
+      chatId: 'oc_rem_err',
+      chatName: '提醒错误观测测试群',
+      enabled: true,
+    })
+
+    const readErrorCounts = () => {
+      const hourlyErrors = [...store.telemetryRepo.listHourlyBucketsMap().values()].reduce(
+        (sum, bucket) => sum + bucket.errors,
+        0,
+      )
+      const botErrorTotal = store.telemetryRepo.listBotMetricsMap().get('rem-err-bot')?.errorTotal ?? 0
+      const rollupRow = store.db
+        .prepare(
+          "SELECT COALESCE(SUM(error_count), 0) AS cnt FROM telemetry_daily_rollups WHERE bot_id = ? AND trigger = 'reminder'",
+        )
+        .get('rem-err-bot') as { cnt: number }
+      const agg = store.queryObservabilityAggregate({ window: '24h', botId: 'rem-err-bot' })
+      return {
+        hourlyErrors,
+        botErrorTotal,
+        dailyRollupErrors: Number(rollupRow.cnt),
+        aggErrors: agg.current.errors,
+      }
+    }
+
+    const recordMetricSpy = vi.spyOn(store, 'recordMetric')
+    let shouldFailLaunch = false
+    let runTurnImpl: () => Promise<string> = async () => {
+      throw new Error('upstream 429 rate limit exceeded')
+    }
+
+    const fakeCtx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      agents: {
+        create: vi.fn(async ({ sessionId, setup }: { sessionId: string; setup?: (c: unknown, a: unknown) => void }) => {
+          const agent = { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'codex' } } }
+          setup?.({}, agent)
+          return { agent, dispose: vi.fn(async () => {}) }
+        }),
+      },
+      get: () => undefined,
+    } as unknown as Context
+
+    const runtimes = {
+      resolveAgentLaunch: vi.fn(async () => {
+        if (shouldFailLaunch) {
+          throw new Error('runtime model unavailable')
+        }
+        return {
+          provider: 'mock-provider',
+          model: 'mock-model',
+          mountPreset: vi.fn(async () => {}),
+        }
+      }),
+    } as unknown as RuntimeCatalog
+
+    const reminders = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      runtimes,
+      workspaces: {
+        attachSession: vi.fn(async () => {}),
+        archiveSession: vi.fn(async () => true),
+      } as unknown as WorkspaceGrouping,
+      shutdownSignal: shutdownController.signal,
+      runTurn: vi.fn(() => runTurnImpl()),
+      sendOriginCard: vi.fn(async () => ({ messageId: 'om_rem_err_card' })),
+      patchOriginCard: vi.fn(async () => {}),
+      deliverReminderOutput: vi.fn(async () => ({ messageId: 'om_rem_err_out' })),
+    })
+
+    // 1. Execution failure (`runTurn` throws) -> archives as error and increments all error metrics with latencyMs
+    const execFailItem = await reminders.create({
+      botId: 'rem-err-bot',
+      chatId: 'oc_rem_err',
+      replyToMessageId: 'om_exec_fail',
+      title: '执行异常指标测试',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_rem_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const execFailRes = await reminders.runNow(execFailItem.id)
+    expect(execFailRes).toMatchObject({ status: 'archived', resolution: 'error' })
+    expect(readErrorCounts()).toEqual({
+      hourlyErrors: 1,
+      botErrorTotal: 1,
+      dailyRollupErrors: 1,
+      aggErrors: 1,
+    })
+    expect(recordMetricSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        botId: 'rem-err-bot',
+        chatId: 'oc_rem_err',
+        chatType: 'group',
+        sessionId: execFailRes.lastSessionId,
+        trigger: 'reminder',
+        kind: 'error',
+        latencyMs: expect.any(Number),
+      }),
+    )
+
+    // 2. Start-phase failure (`resolveAgentLaunch` throws) -> archives as error and increments error metrics
+    shouldFailLaunch = true
+    const startFailItem = await reminders.create({
+      botId: 'rem-err-bot',
+      chatId: 'oc_rem_err',
+      replyToMessageId: 'om_start_fail',
+      title: '启动异常指标测试',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_rem_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const startFailRes = await reminders.runNow(startFailItem.id)
+    expect(startFailRes).toMatchObject({ status: 'archived', resolution: 'error' })
+    expect(readErrorCounts()).toEqual({
+      hourlyErrors: 2,
+      botErrorTotal: 2,
+      dailyRollupErrors: 2,
+      aggErrors: 2,
+    })
+    expect(recordMetricSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        botId: 'rem-err-bot',
+        chatId: 'oc_rem_err',
+        chatType: 'group',
+        trigger: 'reminder',
+        kind: 'error',
+      }),
+    )
+    shouldFailLaunch = false
+
+    // 3. Stale running reminder: requeue within window does NOT count as error; stale/out-of-window archive DOES
+    const staleFresh = store.upsertReminder({
+      id: 'rem-stale-requeue',
+      title: '窗口内重启重试提醒',
+      prompt: '检查状态',
+      scheduledAt: new Date(Date.now() - 60_000).toISOString(),
+      status: 'running',
+      origin: {
+        botId: 'rem-err-bot',
+        botName: 'RemErrBot',
+        larkAppId: 'cli_rem_err',
+        chatType: 'group',
+        chatId: 'oc_rem_err',
+        deliveryMode: 'chat',
+      },
+      mentions: [{ openId: 'ou_rem_owner', name: 'Alex' }],
+      createdAtMs: Date.now() - 120_000,
+      updatedAtMs: Date.now() - 60_000,
+    })
+    const staleExpired = store.upsertReminder({
+      id: 'rem-stale-expired',
+      title: '超窗重启归档失败提醒',
+      prompt: '检查状态',
+      scheduledAt: new Date(Date.now() - 48 * 3600_000).toISOString(),
+      status: 'running',
+      lastSessionId: 'sess-stale-expired',
+      origin: {
+        botId: 'rem-err-bot',
+        botName: 'RemErrBot',
+        larkAppId: 'cli_rem_err',
+        chatType: 'group',
+        chatId: 'oc_rem_err',
+        deliveryMode: 'chat',
+      },
+      mentions: [{ openId: 'ou_rem_owner', name: 'Alex' }],
+      createdAtMs: Date.now() - 49 * 3600_000,
+      updatedAtMs: Date.now() - 48 * 3600_000,
+    })
+    await reminders.recoverStaleRunningReminders()
+    expect(store.getReminder(staleFresh.id)?.status).toBe('scheduled')
+    expect(store.getReminder(staleExpired.id)).toMatchObject({ status: 'archived', resolution: 'error' })
+    expect(readErrorCounts()).toEqual({
+      hourlyErrors: 3,
+      botErrorTotal: 3,
+      dailyRollupErrors: 3,
+      aggErrors: 3,
+    })
+    expect(recordMetricSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        botId: 'rem-err-bot',
+        chatId: 'oc_rem_err',
+        chatType: 'group',
+        sessionId: 'sess-stale-expired',
+        trigger: 'reminder',
+        kind: 'error',
+      }),
+    )
+
+    // 4. Graceful shutdown interruption must leave reminder `running` and NOT increment error metrics
+    let markStarted!: () => void
+    const turnStarted = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    runTurnImpl = () =>
+      new Promise<string>((_resolve, reject) => {
+        markStarted()
+        shutdownController.signal.addEventListener(
+          'abort',
+          () => reject(new TurnAbortedError('disposed', '本轮执行因服务重载或停机已中断')),
+          { once: true },
+        )
+      })
+    const shutdownItem = await reminders.create({
+      botId: 'rem-err-bot',
+      chatId: 'oc_rem_err',
+      replyToMessageId: 'om_shutdown_skip',
+      title: '停机中断不应误报错误',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_rem_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const shutdownRun = reminders.runNow(shutdownItem.id)
+    await turnStarted
+    reminders.prepareShutdown()
+    shutdownController.abort()
+    await shutdownRun
+    await reminders.stop()
+
+    expect(store.getReminder(shutdownItem.id)?.status).toBe('running')
+    expect(readErrorCounts()).toEqual({
+      hourlyErrors: 3,
+      botErrorTotal: 3,
+      dailyRollupErrors: 3,
+      aggErrors: 3,
+    })
+
+    store.close()
+  })
 })
 
 describe('Local directory picker HTTP API & lark-bridge worktree CLI', () => {

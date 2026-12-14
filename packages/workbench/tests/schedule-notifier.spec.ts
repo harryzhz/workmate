@@ -2403,4 +2403,168 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
     notifier.stop()
     store.close()
   })
+
+  it('records error metrics when final schedule delivery throws in sendScheduleMessage', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    store.upsertBot({
+      id: 'dsh-bot',
+      name: 'DSH-Bot',
+      larkAppId: 'cli_err_send',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: '~',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sched-send-fail-1',
+      enabled: true,
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+      targets: [
+        { botId: 'dsh-bot', chatId: 'oc_ops_ok' },
+        { botId: 'dsh-bot', chatId: 'oc_ops_fail' },
+      ],
+      updatedAtMs: Date.now(),
+    })
+
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const fn of listeners.get(event) ?? []) fn(...args)
+    }
+
+    const catalogEntries: ScheduleEntryLike[] = [
+      {
+        id: 'sched-send-fail-1',
+        title: '推送失败指标巡检',
+        kind: 'cron',
+        target: { kind: 'new', create: { cwd: '/repo', agentPreset: 'agy' } },
+        involvedSessionIds: ['session-sched-send-fail-1'],
+        lastDelivery: { messageId: 'msg-sched-send-fail-1' },
+      },
+    ]
+
+    const recordMetricSpy = vi.spyOn(store, 'recordMetric')
+    const sendScheduleMessage = vi.fn(async (input: { chatId: string }) => {
+      if (input.chatId === 'oc_ops_fail') {
+        throw new Error('feishu send failed: 503')
+      }
+      return { messageId: 'om_sched_ok' }
+    })
+
+    const notifier = new ScheduleNotifier({
+      ctx: {
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        on: (event: string, fn: (...args: unknown[]) => void) => {
+          const list = listeners.get(event) ?? []
+          list.push(fn)
+          listeners.set(event, list)
+          return () => {}
+        },
+        get: (name: string) =>
+          name === 'schedule'
+            ? {
+                catalog: async () => catalogEntries,
+                view: async () => ({ code: 'schedule_not_found' }),
+              }
+            : undefined,
+        sessions: { get: () => undefined },
+      } as unknown as Context,
+      store,
+      workspaces: {
+        attachSession: vi.fn(async () => {}),
+      } as unknown as WorkspaceGrouping,
+      sendScheduleMessage,
+    })
+
+    notifier.start()
+    const session = {
+      id: 'session-sched-send-fail-1',
+      header: { cwd: '/repo', agentPreset: 'agy' },
+      snapshotEvents: () => [],
+    } as unknown as Session
+
+    emit('session/event', session, {
+      type: 'turn/start',
+      seq: 0,
+      time: Date.now(),
+      data: { turn: 1 },
+    } as unknown as SessionEvent)
+    emit('session/event', session, {
+      type: 'user/message',
+      seq: 1,
+      time: Date.now(),
+      data: {
+        id: 'msg-sched-send-fail-1',
+        source: { kind: 'schedule' },
+        content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nschedule_id_json: "sched-send-fail-1"' }],
+      },
+    } as unknown as SessionEvent)
+    emit('session/event', session, {
+      type: 'assistant/message',
+      seq: 2,
+      time: Date.now(),
+      data: {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: '巡检完成：等待推送' }] },
+      },
+    } as unknown as SessionEvent)
+    emit('session/event', session, {
+      type: 'turn/end',
+      seq: 3,
+      time: Date.now(),
+      data: { turn: 1, reason: { kind: 'completed' } },
+    } as unknown as SessionEvent)
+
+    await vi.waitFor(() => {
+      expect(sendScheduleMessage).toHaveBeenCalledTimes(2)
+      expect(recordMetricSpy).toHaveBeenCalledTimes(2)
+    })
+
+    expect(recordMetricSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botId: 'dsh-bot',
+        chatId: 'oc_ops_ok',
+        sessionId: 'session-sched-send-fail-1',
+        trigger: 'schedule',
+        agentPreset: 'agy',
+        kind: 'replied',
+        latencyMs: expect.any(Number),
+      }),
+    )
+    expect(recordMetricSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botId: 'dsh-bot',
+        chatId: 'oc_ops_fail',
+        sessionId: 'session-sched-send-fail-1',
+        trigger: 'schedule',
+        agentPreset: 'agy',
+        kind: 'error',
+        latencyMs: expect.any(Number),
+      }),
+    )
+
+    const hourlyErrors = [...store.telemetryRepo.listHourlyBucketsMap().values()].reduce(
+      (sum, bucket) => sum + bucket.errors,
+      0,
+    )
+    expect(hourlyErrors).toBe(1)
+    expect(store.telemetryRepo.listBotMetricsMap().get('dsh-bot')?.errorTotal).toBe(1)
+    expect(store.telemetryRepo.listBotMetricsMap().get('dsh-bot')?.repliedTotal).toBe(1)
+    const rollupRow = store.db
+      .prepare(
+        "SELECT COALESCE(SUM(error_count), 0) AS errors, COALESCE(SUM(replied_count), 0) AS replied FROM telemetry_daily_rollups WHERE bot_id = ? AND trigger = 'schedule'",
+      )
+      .get('dsh-bot') as { errors: number; replied: number }
+    expect(rollupRow).toEqual({ errors: 1, replied: 1 })
+    const agg = store.queryObservabilityAggregate({ window: '24h', botId: 'dsh-bot' })
+    expect(agg.current.errors).toBe(1)
+    expect(agg.current.replied).toBe(1)
+
+    const errorEvents = store.listEvents(10).filter((e) => e.kind === 'error')
+    expect(errorEvents).toHaveLength(1)
+    expect(errorEvents[0]?.summary).toContain('推送失败：feishu send failed: 503')
+
+    notifier.stop()
+    store.close()
+  })
 })
