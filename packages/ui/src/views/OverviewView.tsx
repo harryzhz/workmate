@@ -50,6 +50,7 @@ export function OverviewView({
   activityLoading,
   runtimeQuotas,
   runtimeQuotasLoading,
+  runtimeQuotasError,
   onRefreshRuntimeQuotas,
   runtimes,
   models,
@@ -63,6 +64,7 @@ export function OverviewView({
   activityLoading?: boolean
   runtimeQuotas?: RuntimeSubscriptionQuotasPayload | null
   runtimeQuotasLoading?: boolean
+  runtimeQuotasError?: string
   onRefreshRuntimeQuotas?: () => void
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
@@ -406,6 +408,13 @@ export function OverviewView({
         {...(activityLoading ? { loading: true } : {})}
       />
 
+      <RuntimeQuotaPanel
+        data={runtimeQuotas ?? null}
+        {...(runtimeQuotasLoading ? { loading: true } : {})}
+        {...(runtimeQuotasError ? { error: runtimeQuotasError } : {})}
+        {...(onRefreshRuntimeQuotas ? { onRefresh: onRefreshRuntimeQuotas } : {})}
+      />
+
       <div className="fb-obs-grid-2">
         <section className="fb-card fb-obs-panel">
           <div className="fb-obs-panel-head">
@@ -473,12 +482,6 @@ export function OverviewView({
           </div>
         </section>
       </div>
-
-      <RuntimeQuotaPanel
-        data={runtimeQuotas ?? null}
-        {...(runtimeQuotasLoading ? { loading: true } : {})}
-        {...(onRefreshRuntimeQuotas ? { onRefresh: onRefreshRuntimeQuotas } : {})}
-      />
 
       <section className="fb-card fb-obs-panel">
         <div className="fb-obs-panel-head">
