@@ -7,8 +7,10 @@ import { appendPluginRecord, type Session, type SessionId } from '@deepseek-ai/d
 import {
   MAX_REMINDER_PROMPT_CHARS,
   MAX_REMINDER_RESTART_RETRIES,
+  MAX_REMINDER_TRANSIENT_RETRIES,
   RESTART_RETRY_DELAY_MS,
   STALE_REMINDER_RETRY_WINDOW_MS,
+  TRANSIENT_RETRY_DELAY_MS,
   applyQuietHoursDeferral,
   buildReminderConfirmCard,
   buildReminderNoticeCard,
@@ -17,6 +19,7 @@ import {
   composeRoleReminder,
   expandWorkingDir,
   extractReminderTriggerOutput,
+  isTransientReminderError,
   leafDirectoryName,
   normalizeReminderMentions,
   resolveEffectiveAgentRuntime,
@@ -186,7 +189,13 @@ export class ProactiveReminderService {
   private readonly sessionHandles = new Map<string, AgentHandle>()
   private readonly activeReminderSessions = new Map<
     string,
-    { reminderId: string; silenced: boolean; reason?: string; unsentSubstantiveReply?: string }
+    {
+      reminderId: string
+      silenced: boolean
+      reason?: string
+      unsentSubstantiveReply?: string
+      outboundSent?: boolean
+    }
   >()
   private readonly dreamingTrackersBySession = new Map<string, InternalDreamingReminderTracker>()
   private dispatchPaused = false
@@ -403,6 +412,19 @@ export class ProactiveReminderService {
 
   getSessionUnsentSubstantiveReply(sessionId: string): string | undefined {
     return this.activeReminderSessions.get(sessionId)?.unsentSubstantiveReply
+  }
+
+  /**
+   * Records that an active reminder session has already sent an outbound Feishu
+   * message so transient failures later in the same turn never trigger duplicate retries.
+   */
+  markSessionOutboundSent(sessionId: string): boolean {
+    const clean = sessionId.trim()
+    if (!clean) return false
+    const state = this.activeReminderSessions.get(clean)
+    if (!state) return false
+    state.outboundSent = true
+    return true
   }
 
   /**
@@ -1146,6 +1168,17 @@ export class ProactiveReminderService {
     }
     const msg = err instanceof Error ? err.message : String(err)
     const finishedMs = Date.now()
+    const rescheduled = this.tryScheduleTransientRetry({
+      item,
+      botId,
+      ...(createdSession ? { sessionId } : {}),
+      err,
+      finishedMs,
+      outboundSent: false,
+    })
+    if (rescheduled) {
+      return { runningItem: rescheduled, completion: Promise.resolve(rescheduled) }
+    }
     const failed = this.host.store.upsertReminder({
       ...item,
       status: 'archived',
@@ -1162,6 +1195,49 @@ export class ProactiveReminderService {
       summary: `提醒事项「${item.title}」失败：${msg}`,
     })
     return { runningItem: failed, completion: Promise.resolve(failed) }
+  }
+
+  private tryScheduleTransientRetry(input: {
+    readonly item: LarkReminderItem
+    readonly botId: string
+    readonly sessionId?: string
+    readonly err: unknown
+    readonly finishedMs: number
+    readonly outboundSent: boolean
+  }): LarkReminderItem | undefined {
+    const { item, botId, sessionId, err, finishedMs, outboundSent } = input
+    const priorRetries = item.retryCount ?? 0
+    if (
+      outboundSent ||
+      priorRetries >= MAX_REMINDER_TRANSIENT_RETRIES ||
+      !isTransientReminderError(err)
+    ) {
+      return undefined
+    }
+    const nextRetry = priorRetries + 1
+    const msg = err instanceof Error ? err.message : String(err)
+    const compactMsg = msg.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const retryAt = new Date(finishedMs + TRANSIENT_RETRY_DELAY_MS).toISOString()
+    const rescheduled = this.host.store.upsertReminder({
+      ...item,
+      status: 'scheduled',
+      resolution: undefined,
+      archivedAtMs: undefined,
+      scheduledAt: retryAt,
+      retryCount: nextRetry,
+      ...(sessionId ? { lastSessionId: sessionId } : {}),
+      resultSummary: `遇到瞬时异常，已自动延后 2 分钟重试（第 ${nextRetry} 次）：${compactMsg}`,
+      updatedAtMs: finishedMs,
+    })
+    this.host.store.recordEvent({
+      botId,
+      ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      kind: 'lifecycle',
+      summary: `提醒事项「${item.title}」遇到瞬时异常，已自动延后 2 分钟重试（第 ${nextRetry} 次）：${compactMsg}`,
+    })
+    this.rearmNextDueTimer(finishedMs)
+    return rescheduled
   }
 
   private recordReminderFailureAudit(input: {
@@ -1243,9 +1319,15 @@ export class ProactiveReminderService {
     readonly startedMs: number
   }): Promise<LarkReminderItem> {
     const { item, bot, handle, sessionId, runtimeKey, prompt, startedMs } = input
-    const controlState: { reminderId: string; silenced: boolean; reason?: string } = {
+    const controlState: {
+      reminderId: string
+      silenced: boolean
+      reason?: string
+      outboundSent?: boolean
+    } = {
       reminderId: item.id,
       silenced: false,
+      outboundSent: false,
     }
     this.activeReminderSessions.set(sessionId, controlState)
     let runtimeLease: ConcurrencyLease | undefined
@@ -1290,6 +1372,7 @@ export class ProactiveReminderService {
         markdown: output,
         isError: false,
       })
+      controlState.outboundSent = true
       if (this.isShutdownInterruption()) {
         return this.readReminderForShutdown(item)
       }
@@ -1331,6 +1414,18 @@ export class ProactiveReminderService {
       }
       const msg = err instanceof Error ? err.message : String(err)
       const finishedMs = Date.now()
+      const rescheduled = this.tryScheduleTransientRetry({
+        item,
+        botId: bot.id,
+        sessionId,
+        err,
+        finishedMs,
+        outboundSent: Boolean(controlState.outboundSent),
+      })
+      if (rescheduled) {
+        await this.disposeSessionHandle(sessionId)
+        return rescheduled
+      }
       const latencyMs = Math.max(0, finishedMs - startedMs)
       const failed = this.host.store.upsertReminder({
         ...item,

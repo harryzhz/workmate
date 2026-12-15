@@ -683,6 +683,13 @@ export class AgentToolFacade {
         buildRouteKey(bot.larkAppId, chatId, sent.threadId),
       )
     }
+    const markOutboundDelivered = (sent: { readonly messageId?: string; readonly threadId?: string } | undefined) => {
+      syncImplicitThreadAlias(sent)
+      if (sent?.messageId) messageIds.push(sent.messageId)
+      if (canonicalSessionId) {
+        this.host.getReminders?.().markSessionOutboundSent?.(canonicalSessionId)
+      }
+    }
 
     const uploadedImages: ReplyCardImage[] = []
     for (const img of input.images ?? []) {
@@ -715,8 +722,7 @@ export class AgentToolFacade {
         msgType: 'interactive',
         content: JSON.stringify(preparedCard),
       })
-      syncImplicitThreadAlias(sent)
-      if (sent.messageId) messageIds.push(sent.messageId)
+      markOutboundDelivered(sent)
     } else if (markdown || input.title || uploadedImages.length > 0) {
       if (!markdown && !input.title && uploadedImages.length === 1 && input.textOnly) {
         const sent = await transport.sendProactiveMessage({
@@ -726,8 +732,7 @@ export class AgentToolFacade {
           msgType: 'image',
           content: JSON.stringify({ image_key: uploadedImages[0]!.imgKey }),
         })
-        syncImplicitThreadAlias(sent)
-        if (sent.messageId) messageIds.push(sent.messageId)
+        markOutboundDelivered(sent)
       } else if (input.textOnly && uploadedImages.length === 0 && !input.title) {
         const sent = await transport.sendProactiveMessage({
           receiveIdType,
@@ -736,8 +741,7 @@ export class AgentToolFacade {
           msgType: 'post',
           content: JSON.stringify(buildLarkPostPayload(markdown)),
         })
-        syncImplicitThreadAlias(sent)
-        if (sent.messageId) messageIds.push(sent.messageId)
+        markOutboundDelivered(sent)
       } else {
         const group = chatId
           ? (typeof this.host.store.getEffectiveGroup === 'function'
@@ -758,8 +762,7 @@ export class AgentToolFacade {
           msgType: 'interactive',
           content: JSON.stringify(card),
         })
-        syncImplicitThreadAlias(sent)
-        if (sent.messageId) messageIds.push(sent.messageId)
+        markOutboundDelivered(sent)
       }
     }
 
@@ -773,8 +776,7 @@ export class AgentToolFacade {
         msgType: 'file',
         content: JSON.stringify({ file_key: uploaded.fileKey }),
       })
-      syncImplicitThreadAlias(sent)
-      if (sent.messageId) messageIds.push(sent.messageId)
+      markOutboundDelivered(sent)
     }
 
     if (messageIds.length > 0) {
