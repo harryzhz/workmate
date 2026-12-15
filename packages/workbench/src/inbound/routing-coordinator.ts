@@ -48,6 +48,77 @@ export interface RoutedTierSelection {
   readonly summary: string
 }
 
+export interface EvaluateAndHandleTriageInput {
+  readonly bot: LarkBotConfig
+  readonly transport: LarkBotTransport
+  readonly msg: InboundLarkMessage
+  readonly decision: AgentDecision
+  readonly groupConfig?: LarkGroupConfig
+  readonly routerConfig: EffectiveRouterConfig
+  readonly mediaCache: InboundMediaCache
+  readonly extraImageTargets?: readonly ImageRefTarget[]
+  readonly prefetchedQuote?: PrefetchedQuotedMessage
+  readonly senderName?: string
+  readonly resolvedChatName?: string
+  readonly chatScopeKey: string
+  readonly traceId: string
+  readonly startedMs: number
+  readonly cancelSignal?: AbortSignal
+}
+
+export interface EvaluateAndHandleTriageResult {
+  readonly handled: boolean
+  readonly triageNote?: string
+  readonly triageSessionId?: string
+  readonly routedRuntime?: RoutedTierSelection
+  readonly recentContextImages?: readonly RecentContextImageRef[]
+}
+
+type TriageEvaluationOutput = Awaited<ReturnType<LlmTriageService['evaluate']>>
+type TelemetrySender = ReturnType<InboundPayloadHydrator['resolveTelemetrySender']>
+
+interface TriageImageBundle {
+  readonly quotedImageTargets: readonly ImageRefTarget[]
+  readonly extraImageTargets: readonly ImageRefTarget[]
+  readonly allTriageImageTargets: readonly ImageRefTarget[]
+}
+
+function collectTriageImageBundle(
+  msg: InboundLarkMessage,
+  prefetchedQuote?: PrefetchedQuotedMessage,
+  extraImageTargets: readonly ImageRefTarget[] = [],
+): TriageImageBundle {
+  const quotedImageTargets: ImageRefTarget[] =
+    prefetchedQuote?.imageKeys.map((imageKey) => ({
+      messageId: prefetchedQuote.messageId,
+      imageKey,
+    })) ?? []
+  const currentImageTargets: ImageRefTarget[] = msg.imageKeys.map((imageKey) => ({
+    messageId: msg.messageId,
+    imageKey,
+  }))
+  return {
+    quotedImageTargets,
+    extraImageTargets,
+    allTriageImageTargets: [
+      ...quotedImageTargets,
+      ...extraImageTargets,
+      ...currentImageTargets,
+    ],
+  }
+}
+
+function formatTriageFallbackDiag(result: TriageEvaluationOutput): string {
+  if (!result.verdict.fallback) return ''
+  const modelRef = [result.provider, result.model].filter(Boolean).join('/')
+  const head = [result.errorCode, modelRef].filter(Boolean).join(' · ')
+  const body = result.errorMessage?.trim()
+  if (head && body) return ` [${head}: ${body}]`
+  if (head) return ` [${head}]`
+  if (body) return ` [${body}]`
+  return ''
+}
+
 function tierDisplayName(tier: TaskDifficultyTier): string {
   if (tier === 'lite') return '轻量'
   if (tier === 'standard') return '标准'
@@ -345,74 +416,19 @@ export class TurnRoutingCoordinator {
     })
   }
 
-  async evaluateAndHandleTriage(input: {
-    readonly bot: LarkBotConfig
-    readonly transport: LarkBotTransport
-    readonly msg: InboundLarkMessage
-    readonly decision: AgentDecision
-    readonly groupConfig?: LarkGroupConfig
-    readonly routerConfig: EffectiveRouterConfig
-    readonly mediaCache: InboundMediaCache
-    readonly extraImageTargets?: readonly ImageRefTarget[]
-    readonly prefetchedQuote?: PrefetchedQuotedMessage
-    readonly senderName?: string
-    readonly resolvedChatName?: string
-    readonly chatScopeKey: string
-    readonly traceId: string
-    readonly startedMs: number
-    readonly cancelSignal?: AbortSignal
-  }): Promise<{
-    readonly handled: boolean
-    readonly triageNote?: string
-    readonly triageSessionId?: string
-    readonly routedRuntime?: RoutedTierSelection
-    readonly recentContextImages?: readonly RecentContextImageRef[]
-  }> {
-    const {
-      bot,
-      transport,
+  async evaluateAndHandleTriage(
+    input: EvaluateAndHandleTriageInput,
+  ): Promise<EvaluateAndHandleTriageResult> {
+    const { bot, transport, msg, decision, routerConfig, chatScopeKey } = input
+    const imageBundle = collectTriageImageBundle(
       msg,
-      decision,
-      groupConfig,
-      routerConfig,
-      mediaCache,
-      extraImageTargets = [],
-      prefetchedQuote,
-      senderName,
-      resolvedChatName,
-      chatScopeKey,
-      traceId,
-      startedMs,
-      cancelSignal,
-    } = input
-    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
-    const getDisabledScope = () => this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)
-    const isUserCancelled = () => this.registry.isSignalUserCancelled(cancelSignal)
-    const isRecalled = () =>
-      this.registry.isMessageRecalled(bot.id, msg.messageId) ||
-      (Boolean(cancelSignal?.aborted) &&
-        !this.registry.isSignalDisabled(cancelSignal) &&
-        !this.registry.isSignalUserCancelled(cancelSignal))
-
-    const quotedImageTargets: ImageRefTarget[] =
-      prefetchedQuote?.imageKeys.map((imageKey) => ({
-        messageId: prefetchedQuote.messageId,
-        imageKey,
-      })) ?? []
-    const currentImageTargets: ImageRefTarget[] = msg.imageKeys.map((imageKey) => ({
-      messageId: msg.messageId,
-      imageKey,
-    }))
-    const allTriageImageTargets: ImageRefTarget[] = [
-      ...quotedImageTargets,
-      ...extraImageTargets,
-      ...currentImageTargets,
-    ]
-
+      input.prefetchedQuote,
+      input.extraImageTargets,
+    )
     const initialBinding = this.host.store.getBinding(decision.routeKey)
     const fastBypass = shouldFastBypassTriage(msg, decision, routerConfig.bypass, {
       maxTriageImages: routerConfig.maxTriageImages,
-      extraImageCount: quotedImageTargets.length + extraImageTargets.length,
+      extraImageCount: imageBundle.quotedImageTargets.length + imageBundle.extraImageTargets.length,
     })
     const bypass = fastBypass.bypass
       ? fastBypass
@@ -423,98 +439,7 @@ export class TurnRoutingCoordinator {
           }
         : fastBypass
     if (bypass.bypass) {
-      const bypassDisabled = getDisabledScope()
-      if (bypassDisabled) {
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: msg.chatId,
-          ...chatName,
-          routeKey: decision.routeKey,
-          traceId,
-          kind: 'lifecycle',
-          summary: disabledCancelSummary(bypassDisabled, '已取消当前轮次并停止执行'),
-        })
-        return { handled: true }
-      }
-      if (isUserCancelled()) {
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: msg.chatId,
-          ...chatName,
-          routeKey: decision.routeKey,
-          traceId,
-          kind: 'lifecycle',
-          summary: '用户手动停止，已取消当前轮次并停止执行',
-        })
-        return { handled: true }
-      }
-      if (isRecalled()) {
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: msg.chatId,
-          ...chatName,
-          routeKey: decision.routeKey,
-          traceId,
-          kind: 'lifecycle',
-          summary: '原消息已撤回，已取消当前轮次并停止执行',
-        })
-        return { handled: true }
-      }
-      const bypassExcludeIds = initialBinding
-        ? this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
-        : undefined
-      const bypassRecentContextImages = this.selectRecentContextImagesForTurn({
-        msg,
-        decision,
-        routerConfig,
-        chatScopeKey,
-        nowMs: startedMs,
-        ...(senderName ? { senderName } : {}),
-        ...(extraImageTargets.length > 0 ? { extraImageTargets } : {}),
-        ...(prefetchedQuote ? { prefetchedQuote } : {}),
-        ...(bypassExcludeIds ? { excludeMessageIds: bypassExcludeIds } : {}),
-      })
-      const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
-      this.host.triage?.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
-        role: 'user',
-        ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
-        ...(senderName ? { senderName } : {}),
-        text: decision.userText,
-        timestampMs: startedMs,
-        messageId: msg.messageId,
-        ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
-      })
-      let bypassRouted: RoutedTierSelection | undefined
-      if (
-        !initialBinding &&
-        hasConfiguredTierRouting(routerConfig) &&
-        routerConfig.tierRouting.bypassTier !== 'default'
-      ) {
-        bypassRouted = await this.selectTierRoutedTarget(
-          routerConfig.tierRouting.bypassTier,
-          routerConfig,
-        )
-      }
-      const bypassSummary = bypassRouted
-        ? `规则直通：${bypass.reason || '直通主运行时'}（${bypassRouted.summary}）`
-        : `规则直通：${bypass.reason || '直通主运行时'}`
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        traceId,
-        kind: 'triage',
-        summary: bypassSummary,
-      })
-      return {
-        handled: false,
-        ...(bypass.reason ? { triageNote: bypassSummary } : {}),
-        ...(bypassRouted ? { routedRuntime: bypassRouted } : {}),
-        ...(bypassRecentContextImages.length > 0
-          ? { recentContextImages: bypassRecentContextImages }
-          : {}),
-      }
+      return this.handleFastBypassTriage(input, bypass.reason, initialBinding)
     }
 
     await this.hydrator.hydrateTriageContextIfNeeded({
@@ -525,51 +450,263 @@ export class TurnRoutingCoordinator {
       routerConfig,
       chatScopeKey,
     })
-
-    const preTriageDisabled = getDisabledScope()
-    if (preTriageDisabled) {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        traceId,
-        kind: 'lifecycle',
-        summary: disabledCancelSummary(preTriageDisabled, '已取消分流并停止执行'),
-      })
-      return { handled: true }
-    }
-    if (isUserCancelled()) {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        traceId,
-        kind: 'lifecycle',
-        summary: '用户手动停止，已取消分流并停止执行',
-      })
-      return { handled: true }
-    }
-    if (isRecalled()) {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        traceId,
-        kind: 'lifecycle',
-        summary: '原消息已撤回，已取消分流并停止执行',
-      })
+    if (this.checkAndRecordTriageCancellation(input, { actionSuffix: '已取消分流并停止执行' })) {
       return { handled: true }
     }
 
+    const { result, hasActiveWorker, candidateRecentContextImages } =
+      await this.runTriageEvaluation(input, imageBundle)
+    if (
+      this.checkAndRecordTriageCancellation(input, {
+        actionSuffix: '已取消分流并停止执行',
+        ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
+        durationMs: result.durationMs,
+      })
+    ) {
+      return { handled: true }
+    }
+    if (this.host.isDisposed()) return { handled: true }
+
+    const triageSender = this.recordTriageTelemetry(input, result)
+    if (decision.trigger !== 'mention' && result.verdict.action === 'silent') {
+      this.recordTriageSilentSkip(input, result, triageSender)
+      return { handled: true }
+    }
+
+    if (
+      result.verdict.action === 'quick_reply' &&
+      !hasActiveWorker &&
+      result.verdict.replyText
+    ) {
+      const delivered = await this.deliverTriageQuickReply(input, result, triageSender)
+      if (delivered) return { handled: true }
+    }
+
+    return this.finalizeTriageHandoff(input, result, hasActiveWorker, candidateRecentContextImages)
+  }
+
+  private checkAndRecordTriageCancellation(
+    input: EvaluateAndHandleTriageInput,
+    options: {
+      readonly actionSuffix: string
+      readonly sessionId?: string
+      readonly durationMs?: number
+    },
+  ): boolean {
+    const { bot, msg, decision, resolvedChatName, traceId, cancelSignal } = input
+    const disabledScope = this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)
+    let summary: string | undefined
+    if (disabledScope) {
+      summary = disabledCancelSummary(disabledScope, options.actionSuffix)
+    } else if (this.registry.isSignalUserCancelled(cancelSignal)) {
+      summary = `用户手动停止，${options.actionSuffix}`
+    } else if (
+      this.registry.isMessageRecalled(bot.id, msg.messageId) ||
+      (Boolean(cancelSignal?.aborted) &&
+        !this.registry.isSignalDisabled(cancelSignal) &&
+        !this.registry.isSignalUserCancelled(cancelSignal))
+    ) {
+      summary = `原消息已撤回，${options.actionSuffix}`
+    }
+    if (!summary) return false
+
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: msg.chatId,
+      ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+      routeKey: decision.routeKey,
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      traceId,
+      ...(options.durationMs !== undefined ? { durationMs: options.durationMs } : {}),
+      kind: 'lifecycle',
+      summary,
+    })
+    return true
+  }
+
+  private recordTriageInboundMessage(input: EvaluateAndHandleTriageInput): void {
+    const { msg, decision, senderName, chatScopeKey, startedMs } = input
+    const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
+    this.host.triage?.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
+      role: 'user',
+      ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
+      ...(senderName ? { senderName } : {}),
+      text: decision.userText,
+      timestampMs: startedMs,
+      messageId: msg.messageId,
+      ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
+    })
+  }
+
+  private async handleFastBypassTriage(
+    input: EvaluateAndHandleTriageInput,
+    bypassReason: string | undefined,
+    initialBinding: LarkSessionBinding | undefined,
+  ): Promise<EvaluateAndHandleTriageResult> {
+    if (this.checkAndRecordTriageCancellation(input, { actionSuffix: '已取消当前轮次并停止执行' })) {
+      return { handled: true }
+    }
+    const {
+      bot,
+      msg,
+      decision,
+      routerConfig,
+      extraImageTargets = [],
+      prefetchedQuote,
+      senderName,
+      resolvedChatName,
+      chatScopeKey,
+      traceId,
+      startedMs,
+    } = input
+    const bypassExcludeIds = initialBinding
+      ? this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
+      : undefined
+    const bypassRecentContextImages = this.selectRecentContextImagesForTurn({
+      msg,
+      decision,
+      routerConfig,
+      chatScopeKey,
+      nowMs: startedMs,
+      ...(senderName ? { senderName } : {}),
+      ...(extraImageTargets.length > 0 ? { extraImageTargets } : {}),
+      ...(prefetchedQuote ? { prefetchedQuote } : {}),
+      ...(bypassExcludeIds ? { excludeMessageIds: bypassExcludeIds } : {}),
+    })
+    this.recordTriageInboundMessage(input)
+
+    let bypassRouted: RoutedTierSelection | undefined
+    if (
+      !initialBinding &&
+      hasConfiguredTierRouting(routerConfig) &&
+      routerConfig.tierRouting.bypassTier !== 'default'
+    ) {
+      bypassRouted = await this.selectTierRoutedTarget(
+        routerConfig.tierRouting.bypassTier,
+        routerConfig,
+      )
+    }
+    const bypassSummary = bypassRouted
+      ? `规则直通：${bypassReason || '直通主运行时'}（${bypassRouted.summary}）`
+      : `规则直通：${bypassReason || '直通主运行时'}`
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: msg.chatId,
+      ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+      routeKey: decision.routeKey,
+      traceId,
+      kind: 'triage',
+      summary: bypassSummary,
+    })
+    return {
+      handled: false,
+      ...(bypassReason ? { triageNote: bypassSummary } : {}),
+      ...(bypassRouted ? { routedRuntime: bypassRouted } : {}),
+      ...(bypassRecentContextImages.length > 0
+        ? { recentContextImages: bypassRecentContextImages }
+        : {}),
+    }
+  }
+
+  private prepareTriageMediaInput(
+    input: EvaluateAndHandleTriageInput,
+    imageBundle: TriageImageBundle,
+    existingBinding: LarkSessionBinding | undefined,
+    recentMessages: readonly TriageHistoryEntry[],
+  ) {
+    const { msg, decision, routerConfig, prefetchedQuote, senderName, chatScopeKey, startedMs } =
+      input
+    const totalImageCount =
+      Math.max(msg.imageKeys.length, msg.msgType === 'image' ? 1 : 0) +
+      imageBundle.quotedImageTargets.length +
+      imageBundle.extraImageTargets.length
+    const sessionExcludeIds = existingBinding
+      ? this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
+      : undefined
+    const candidateRecentContextImages = this.selectRecentContextImagesForTurn({
+      msg,
+      decision,
+      routerConfig,
+      chatScopeKey,
+      nowMs: startedMs,
+      ...(senderName ? { senderName } : {}),
+      recentMessages,
+      ...(imageBundle.extraImageTargets.length > 0
+        ? { extraImageTargets: imageBundle.extraImageTargets }
+        : {}),
+      ...(prefetchedQuote ? { prefetchedQuote } : {}),
+      ...(sessionExcludeIds ? { excludeMessageIds: sessionExcludeIds } : {}),
+    })
+    const triageRecentImageBudget = Math.max(
+      0,
+      Math.floor(routerConfig.maxTriageImages) - totalImageCount,
+    )
+    const triageRecentContextImages =
+      totalImageCount === 0 && triageRecentImageBudget > 0
+        ? candidateRecentContextImages.slice(0, triageRecentImageBudget)
+        : []
+
+    if (totalImageCount > 0) {
+      return {
+        candidateRecentContextImages,
+        mediaOptions: {
+          totalImageCount,
+          loadImages: (sig?: AbortSignal) =>
+            input.mediaCache.admitImages(
+              this.host.ctx,
+              input.transport,
+              imageBundle.allTriageImageTargets,
+              {
+                maxCount: routerConfig.maxTriageImages,
+                ...(sig ? { signal: sig } : {}),
+              },
+            ),
+        },
+      }
+    }
+    if (triageRecentContextImages.length > 0) {
+      return {
+        candidateRecentContextImages,
+        mediaOptions: {
+          recentContextImageCount: triageRecentContextImages.length,
+          loadRecentContextImages: (sig?: AbortSignal) =>
+            input.mediaCache.admitImages(this.host.ctx, input.transport, triageRecentContextImages, {
+              maxCount: triageRecentContextImages.length,
+              ...(sig ? { signal: sig } : {}),
+            }),
+        },
+      }
+    }
+    return { candidateRecentContextImages, mediaOptions: {} }
+  }
+
+  private async runTriageEvaluation(
+    input: EvaluateAndHandleTriageInput,
+    imageBundle: TriageImageBundle,
+  ): Promise<{
+    readonly result: TriageEvaluationOutput
+    readonly hasActiveWorker: boolean
+    readonly candidateRecentContextImages: readonly RecentContextImageRef[]
+  }> {
+    const {
+      bot,
+      msg,
+      decision,
+      groupConfig,
+      routerConfig,
+      prefetchedQuote,
+      senderName,
+      resolvedChatName,
+      chatScopeKey,
+      traceId,
+      startedMs,
+      cancelSignal,
+    } = input
     const existingBinding = this.host.store.getBinding(decision.routeKey)
     const hasActiveWorker = Boolean(existingBinding)
     const workerBusy = existingBinding
       ? this.host.sessions.getActorState(existingBinding.sessionId) === 'running'
       : false
-
     const activeChatListeners =
       decision.trigger === 'listener'
         ? this.registry.listActiveChatListeners(bot.id, msg.chatId, msg.messageId)
@@ -585,49 +722,27 @@ export class TurnRoutingCoordinator {
         excludeMessageId: msg.messageId,
       },
     )
-    const inboundImageKeys = sanitizeHistoryImageKeys(msg.imageKeys)
     // Record inbound context immediately after snapshotting prior history so a rapid
     // follow-up message arriving while this triage call is in flight still sees it.
-    this.host.triage!.context.recordInboundMessage(chatScopeKey, decision.routeKey, {
-      role: 'user',
-      ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
-      ...(senderName ? { senderName } : {}),
-      text: decision.userText,
-      timestampMs: startedMs,
-      messageId: msg.messageId,
-      ...(inboundImageKeys ? { imageKeys: inboundImageKeys } : {}),
-    })
+    this.recordTriageInboundMessage(input)
 
-    const totalImageCount =
-      Math.max(msg.imageKeys.length, msg.msgType === 'image' ? 1 : 0) +
-      quotedImageTargets.length +
-      extraImageTargets.length
-    const sessionExcludeIds = existingBinding
-      ? this.hydrator.collectRouteSessionMessageIds(decision.routeKey)
-      : undefined
-    const candidateRecentContextImages = this.selectRecentContextImagesForTurn({
-      msg,
-      decision,
-      routerConfig,
-      chatScopeKey,
-      nowMs: startedMs,
-      ...(senderName ? { senderName } : {}),
+    const { candidateRecentContextImages, mediaOptions } = this.prepareTriageMediaInput(
+      input,
+      imageBundle,
+      existingBinding,
       recentMessages,
-      ...(extraImageTargets.length > 0 ? { extraImageTargets } : {}),
-      ...(prefetchedQuote ? { prefetchedQuote } : {}),
-      ...(sessionExcludeIds ? { excludeMessageIds: sessionExcludeIds } : {}),
-    })
-    const triageRecentImageBudget = Math.max(
-      0,
-      Math.floor(routerConfig.maxTriageImages) - totalImageCount,
     )
-    const triageRecentContextImages =
-      totalImageCount === 0 && triageRecentImageBudget > 0
-        ? candidateRecentContextImages.slice(0, triageRecentImageBudget)
-        : []
-
+    const quotedMessage = prefetchedQuote
+      ? {
+          messageId: prefetchedQuote.messageId,
+          msgType: prefetchedQuote.msgType,
+          ...(prefetchedQuote.senderName ? { senderName: prefetchedQuote.senderName } : {}),
+          ...(prefetchedQuote.text ? { text: prefetchedQuote.text } : {}),
+          imageCount: prefetchedQuote.imageKeys.length,
+        }
+      : undefined
     const linkedTriageSignal = linkAbortSignals([this.host.shutdownSignal, cancelSignal])
-    let result: Awaited<ReturnType<LlmTriageService['evaluate']>>
+    let result: TriageEvaluationOutput
     try {
       result = await this.host.triage!.evaluate({
         bot,
@@ -638,36 +753,8 @@ export class TurnRoutingCoordinator {
         ...(senderName ? { senderName } : {}),
         ...(resolvedChatName ? { resolvedChatName } : {}),
         recentMessages,
-        ...(prefetchedQuote
-          ? {
-              quotedMessage: {
-                messageId: prefetchedQuote.messageId,
-                msgType: prefetchedQuote.msgType,
-                ...(prefetchedQuote.senderName ? { senderName: prefetchedQuote.senderName } : {}),
-                ...(prefetchedQuote.text ? { text: prefetchedQuote.text } : {}),
-                imageCount: prefetchedQuote.imageKeys.length,
-              },
-            }
-          : {}),
-        ...(totalImageCount > 0
-          ? {
-              totalImageCount,
-              loadImages: (sig) =>
-                mediaCache.admitImages(this.host.ctx, transport, allTriageImageTargets, {
-                  maxCount: routerConfig.maxTriageImages,
-                  ...(sig ? { signal: sig } : {}),
-                }),
-            }
-          : triageRecentContextImages.length > 0
-            ? {
-                recentContextImageCount: triageRecentContextImages.length,
-                loadRecentContextImages: (sig) =>
-                  mediaCache.admitImages(this.host.ctx, transport, triageRecentContextImages, {
-                    maxCount: triageRecentContextImages.length,
-                    ...(sig ? { signal: sig } : {}),
-                  }),
-              }
-            : {}),
+        ...(quotedMessage ? { quotedMessage } : {}),
+        ...mediaOptions,
         hasActiveWorker,
         workerBusy,
         ...(activeChatListeners.length > 0 ? { activeChatListeners } : {}),
@@ -677,53 +764,14 @@ export class TurnRoutingCoordinator {
     } finally {
       linkedTriageSignal.dispose()
     }
+    return { result, hasActiveWorker, candidateRecentContextImages }
+  }
 
-    const postTriageDisabled = getDisabledScope()
-    if (postTriageDisabled) {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
-        traceId,
-        durationMs: result.durationMs,
-        kind: 'lifecycle',
-        summary: disabledCancelSummary(postTriageDisabled, '已取消分流并停止执行'),
-      })
-      return { handled: true }
-    }
-    if (isUserCancelled()) {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
-        traceId,
-        durationMs: result.durationMs,
-        kind: 'lifecycle',
-        summary: '用户手动停止，已取消分流并停止执行',
-      })
-      return { handled: true }
-    }
-    if (isRecalled()) {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: decision.routeKey,
-        ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
-        traceId,
-        durationMs: result.durationMs,
-        kind: 'lifecycle',
-        summary: '原消息已撤回，已取消分流并停止执行',
-      })
-      return { handled: true }
-    }
-
-    if (this.host.isDisposed()) return { handled: true }
-
+  private recordTriageTelemetry(
+    input: EvaluateAndHandleTriageInput,
+    result: TriageEvaluationOutput,
+  ): TelemetrySender {
+    const { bot, transport, msg, decision, senderName, traceId } = input
     const triageSender = this.hydrator.resolveTelemetrySender(bot.id, transport, msg, senderName)
     this.host.onTriageRecorded?.({
       botId: bot.id,
@@ -744,23 +792,67 @@ export class TurnRoutingCoordinator {
       durationMs: result.durationMs,
       ...(result.usage ? { usage: result.usage } : {}),
     })
+    return triageSender
+  }
 
-    if (decision.trigger !== 'mention' && result.verdict.action === 'silent') {
-      const silentLatencyMs = Math.max(0, result.durationMs)
-      this.host.store.recordMetric({
-        botId: bot.id,
+  private recordTriageSilentSkip(
+    input: EvaluateAndHandleTriageInput,
+    result: TriageEvaluationOutput,
+    triageSender: TelemetrySender,
+  ): void {
+    const { bot, msg, decision, resolvedChatName, traceId } = input
+    const silentLatencyMs = Math.max(0, result.durationMs)
+    this.host.store.recordMetric({
+      botId: bot.id,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
+      trigger: decision.trigger,
+      ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
+      silenceSource: 'triage',
+      ...triageSender,
+      kind: 'silent_skip',
+      latencyMs: silentLatencyMs,
+      queueWaitMs: 0,
+      execMs: silentLatencyMs,
+    })
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: msg.chatId,
+      ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+      routeKey: decision.routeKey,
+      ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
+      traceId,
+      durationMs: result.durationMs,
+      kind: 'silent_skip',
+      summary: `智能分流静默：${result.verdict.reason}`,
+    })
+  }
+
+  private async deliverTriageQuickReply(
+    input: EvaluateAndHandleTriageInput,
+    result: TriageEvaluationOutput,
+    triageSender: TelemetrySender,
+  ): Promise<boolean> {
+    const replyText = normalizeReplyText(result.verdict.replyText ?? '', {
+      allowSilentSentinel: true,
+    })
+    if (!replyText) return false
+
+    const { bot, transport, msg, decision, senderName, resolvedChatName, chatScopeKey, traceId, startedMs } =
+      input
+    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
+    let sent: SendLarkReplyResult | undefined
+    try {
+      sent = await transport.sendReply({
         chatId: msg.chatId,
-        chatType: msg.chatType,
-        ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
-        trigger: decision.trigger,
-        ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
-        silenceSource: 'triage',
-        ...triageSender,
-        kind: 'silent_skip',
-        latencyMs: silentLatencyMs,
-        queueWaitMs: 0,
-        execMs: silentLatencyMs,
+        replyToMessageId: msg.messageId,
+        replyMode: decision.replyMode,
+        text: replyText,
       })
+    } catch (err) {
+      if (!isLarkMessageRecalledError(err)) throw err
+      this.registry.markMessageRecalled(bot.id, msg.messageId)
       this.host.store.recordEvent({
         botId: bot.id,
         chatId: msg.chatId,
@@ -768,95 +860,68 @@ export class TurnRoutingCoordinator {
         routeKey: decision.routeKey,
         ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
         traceId,
-        durationMs: result.durationMs,
-        kind: 'silent_skip',
-        summary: `智能分流静默：${result.verdict.reason}`,
+        durationMs: Date.now() - startedMs,
+        kind: 'lifecycle',
+        summary: '目标消息已撤回（230006），已取消分流快回',
       })
-      return { handled: true }
+      return true
     }
 
-    if (
-      result.verdict.action === 'quick_reply' &&
-      !hasActiveWorker &&
-      result.verdict.replyText
-    ) {
-      const replyText = normalizeReplyText(result.verdict.replyText, { allowSilentSentinel: true })
-      if (replyText) {
-        let sent: SendLarkReplyResult | undefined
-        try {
-          sent = await transport.sendReply({
-            chatId: msg.chatId,
-            replyToMessageId: msg.messageId,
-            replyMode: decision.replyMode,
-            text: replyText,
-          })
-        } catch (err) {
-          if (isLarkMessageRecalledError(err)) {
-            this.registry.markMessageRecalled(bot.id, msg.messageId)
-            this.host.store.recordEvent({
-              botId: bot.id,
-              chatId: msg.chatId,
-              ...chatName,
-              routeKey: decision.routeKey,
-              ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
-              traceId,
-              durationMs: Date.now() - startedMs,
-              kind: 'lifecycle',
-              summary: '目标消息已撤回（230006），已取消分流快回',
-            })
-            return { handled: true }
-          }
-          throw err
-        }
-        if (decision.sessionMode === 'thread') {
-          const aliasRouteKeys = this.delivery.collectReplyAliasKeys(bot, msg, decision, sent)
-          this.host.triage!.context.recordEphemeralQuickReply({
-            routeKey: decision.routeKey,
-            chatScopeKey,
-            aliasRouteKeys,
-            trigger: decision.trigger,
-            ...(senderName ? { senderName } : {}),
-            userText: decision.userText,
-            routerReply: replyText,
-          })
-        } else {
-          this.host.triage!.context.recordChatMessage(chatScopeKey, {
-            role: 'router',
-            text: replyText,
-            timestampMs: Date.now(),
-            ...(sent?.messageId ? { messageId: sent.messageId } : {}),
-          })
-        }
-        const latencyMs = Date.now() - startedMs
-        this.host.store.recordMetric({
-          botId: bot.id,
-          chatId: msg.chatId,
-          chatType: msg.chatType,
-          ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
-          trigger: 'triage',
-          ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
-          ...triageSender,
-          ...chatName,
-          kind: 'replied',
-          latencyMs,
-          queueWaitMs: 0,
-          execMs: latencyMs,
-        })
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: msg.chatId,
-          ...chatName,
-          routeKey: decision.routeKey,
-          ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
-          traceId,
-          durationMs: latencyMs,
-          kind: 'reply',
-          summary: `智能分流快回（${replyText.length} 字）：${result.verdict.reason}`,
-        })
-        return { handled: true }
-      }
+    if (decision.sessionMode === 'thread') {
+      const aliasRouteKeys = this.delivery.collectReplyAliasKeys(bot, msg, decision, sent)
+      this.host.triage!.context.recordEphemeralQuickReply({
+        routeKey: decision.routeKey,
+        chatScopeKey,
+        aliasRouteKeys,
+        trigger: decision.trigger,
+        ...(senderName ? { senderName } : {}),
+        userText: decision.userText,
+        routerReply: replyText,
+      })
+    } else {
+      this.host.triage!.context.recordChatMessage(chatScopeKey, {
+        role: 'router',
+        text: replyText,
+        timestampMs: Date.now(),
+        ...(sent?.messageId ? { messageId: sent.messageId } : {}),
+      })
     }
+    const latencyMs = Date.now() - startedMs
+    this.host.store.recordMetric({
+      botId: bot.id,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
+      trigger: 'triage',
+      ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
+      ...triageSender,
+      ...chatName,
+      kind: 'replied',
+      latencyMs,
+      queueWaitMs: 0,
+      execMs: latencyMs,
+    })
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: msg.chatId,
+      ...chatName,
+      routeKey: decision.routeKey,
+      ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
+      traceId,
+      durationMs: latencyMs,
+      kind: 'reply',
+      summary: `智能分流快回（${replyText.length} 字）：${result.verdict.reason}`,
+    })
+    return true
+  }
 
+  private async finalizeTriageHandoff(
+    input: EvaluateAndHandleTriageInput,
+    result: TriageEvaluationOutput,
+    hasActiveWorker: boolean,
+    candidateRecentContextImages: readonly RecentContextImageRef[],
+  ): Promise<EvaluateAndHandleTriageResult> {
+    const { bot, msg, decision, routerConfig, resolvedChatName, traceId } = input
     let routedRuntime: RoutedTierSelection | undefined
     if (
       !hasActiveWorker &&
@@ -868,23 +933,13 @@ export class TurnRoutingCoordinator {
     }
 
     const prefix = result.verdict.fallback ? '分流回退直通' : '分流转交'
-    const fallbackDiag = result.verdict.fallback
-      ? (() => {
-          const modelRef = [result.provider, result.model].filter(Boolean).join('/')
-          const head = [result.errorCode, modelRef].filter(Boolean).join(' · ')
-          const body = result.errorMessage?.trim()
-          if (head && body) return ` [${head}: ${body}]`
-          if (head) return ` [${head}]`
-          if (body) return ` [${body}]`
-          return ''
-        })()
-      : ''
+    const fallbackDiag = formatTriageFallbackDiag(result)
     const routedSuffix = routedRuntime ? `（${routedRuntime.summary}）` : ''
     if (result.triageSessionId || fallbackDiag || routedRuntime) {
       this.host.store.recordEvent({
         botId: bot.id,
         chatId: msg.chatId,
-        ...chatName,
+        ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
         routeKey: decision.routeKey,
         ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
         traceId,
