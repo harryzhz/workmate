@@ -574,7 +574,6 @@ export class ExternalRuntimeRegistry {
 function createRuntimeDefinition(
   spec: ExternalRuntimeSpec,
   options: ExternalRuntimeRegistryOptions = {},
-  knownProfileIds?: readonly string[],
 ): ExternalRuntimeDefinition {
   switch (spec.kind) {
     case 'codex-app-server':
@@ -585,7 +584,6 @@ function createRuntimeDefinition(
         ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
         ...(options.onWarn ? { onWarn: options.onWarn } : {}),
         ...(options.handoffScopeKey ? { handoffScopeKey: options.handoffScopeKey } : {}),
-        ...(knownProfileIds?.length ? { knownProfileIds } : {}),
       })
   }
 }
@@ -607,8 +605,7 @@ export function createExternalRuntimeRegistry(
   })
   for (const spec of specs) {
     if (!spec.enabled) continue
-    const profileIds = store.list(spec.id).map((p) => p.id)
-    registry.register(createRuntimeDefinition(spec, options, profileIds))
+    registry.register(createRuntimeDefinition(spec, options))
   }
   registry.attachProfileStore(store, {
     ...(options.catalogTtlMs !== undefined ? { catalogTtlMs: options.catalogTtlMs } : {}),

@@ -63,6 +63,27 @@ export function isResourceNotFound(error: unknown): boolean {
   return error instanceof AcpRpcError && error.code === ACP_RESOURCE_NOT_FOUND
 }
 
+/** ACP "quota exceeded" error returned when an account rate or usage limit is reached. */
+export const ACP_QUOTA_EXCEEDED = -32003
+
+export function isQuotaExceeded(error: unknown): boolean {
+  return error instanceof AcpRpcError && error.code === ACP_QUOTA_EXCEEDED
+}
+
+/** ACP "unsupported protocol version" error returned by `initialize` on version mismatch. */
+export const ACP_UNSUPPORTED_PROTOCOL_VERSION = -32022
+
+export function isUnsupportedProtocolVersion(error: unknown): boolean {
+  return error instanceof AcpRpcError && error.code === ACP_UNSUPPORTED_PROTOCOL_VERSION
+}
+
+/** ACP "request cancelled" error (e.g. `$/cancel_request` response or cancelled `session/prompt`). */
+export const ACP_REQUEST_CANCELLED = -32800
+
+export function isRequestCancelled(error: unknown): boolean {
+  return error instanceof AcpRpcError && error.code === ACP_REQUEST_CANCELLED
+}
+
 /**
  * True when a `session/resume` JSON-RPC error explicitly instructs the client
  * to fall back to `session/load` (e.g. Antigravity ACP returning `-32603`

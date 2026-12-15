@@ -70,7 +70,6 @@ export interface CreateAcpRuntimeOptions {
   readonly onWarn?: (message: string) => void
   readonly pool?: AcpRuntimePool
   readonly handoffScopeKey?: string
-  readonly knownProfileIds?: readonly string[]
 }
 
 async function extractAcpPromptBlocks(
@@ -517,7 +516,6 @@ export function createAcpRuntime(
           ...(options.idleEvictMs !== undefined ? { idleEvictMs: options.idleEvictMs } : {}),
           ...(options.onWarn ? { logger: options.onWarn } : {}),
           ...(legacyPredecessorPool ? { predecessorPool: legacyPredecessorPool } : {}),
-          ...(options.knownProfileIds?.length ? { knownProfileIds: options.knownProfileIds } : {}),
         })
       : undefined)
 

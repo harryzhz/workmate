@@ -339,7 +339,7 @@ describe('resolveRuntimeLaunchPlan', () => {
       env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9000', ANTHROPIC_API_KEY: 'test-key' },
       args: ['--debug'],
     })
-    expect(claudePlan.args).toEqual(['-y', '@agentclientprotocol/claude-agent-acp@0.109.0', '--debug'])
+    expect(claudePlan.args).toEqual(['-y', '@agentclientprotocol/claude-agent-acp@0.117.1', '--debug'])
     expect(claudePlan.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:9000')
     expect(claudePlan.sessionMeta).toEqual({
       claudeCode: {

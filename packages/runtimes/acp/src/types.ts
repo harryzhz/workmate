@@ -46,6 +46,11 @@ export interface AcpCatalogSnapshot {
    * (category `thought_level`, e.g. `thought_level` in Antigravity or `effort` in ClaudeCode).
    */
   readonly thoughtConfigOptionId?: string
+  /**
+   * Set when session modes are exposed as a session config option (category `mode`);
+   * switching then goes through `session/set_config_option` instead of `session/set_mode`.
+   */
+  readonly modeConfigOptionId?: string
 }
 
 /** Mid-turn steering wire protocol supported by an ACP server. */
@@ -70,6 +75,55 @@ export interface AcpAgentCapabilities {
   readonly closeSession?: boolean
   /** Mid-turn steering protocol supported by the agent (`extension` = `_session/steering`, `concurrent_prompt` = overlapping `session/prompt`). */
   readonly steering?: AcpSteeringMode
+  /** Agent declares `session/options` for sessionless catalog discovery. */
+  readonly sessionOptions?: boolean
+  /** Agent declares `sessionCapabilities.systemPrompt` (`'append'` or `'override'`; `'none'` when absent). */
+  readonly systemPrompt?: 'none' | 'append' | 'override'
+  /** Agent declares `session/set_title` in `sessionCapabilities.title`. */
+  readonly setTitle?: boolean
+  /** Agent declares `auth/status` in `agentCapabilities.auth.status`. */
+  readonly authStatus?: boolean
+  /** Agent declares `quota/status` / `quota/status_update` in `agentCapabilities.quota`. */
+  readonly quota?: boolean
+}
+
+export interface AcpSystemPromptInput {
+  readonly mode?: 'append' | 'override'
+  readonly text: string
+}
+
+export interface AcpAuthStatusSnapshot {
+  readonly state: string
+  readonly methodId?: string
+  readonly message?: string
+  readonly raw: unknown
+}
+
+export interface AcpQuotaMeter {
+  readonly id: string
+  readonly name?: string
+  readonly kind?: string
+  readonly unit?: string
+  readonly used?: number
+  readonly limit?: number
+  readonly remaining?: number
+  readonly utilization?: number
+  readonly resetsAt?: string
+  readonly windowSeconds?: number
+  readonly exceeded?: boolean
+}
+
+export interface AcpQuotaPool {
+  readonly id: string
+  readonly name?: string
+  readonly status?: string
+  readonly url?: string
+  readonly meters: readonly AcpQuotaMeter[]
+}
+
+export interface AcpQuotaSnapshot {
+  readonly pools: readonly AcpQuotaPool[]
+  readonly raw: unknown
 }
 
 export interface AcpAuthMethod {
@@ -173,6 +227,11 @@ export interface AcpStartOptions {
   readonly authMethodId?: string
   /** Optional ACP `_meta` object forwarded on `session/new`, `session/resume`, and `session/load`. */
   readonly sessionMeta?: Readonly<Record<string, unknown>>
+  /**
+   * Optional session-level system prompt forwarded on `session/new`, `session/resume`,
+   * and `session/load` when the agent advertises `sessionCapabilities.systemPrompt`.
+   */
+  readonly systemPrompt?: AcpSystemPromptInput
 }
 
 /** Handle to one multiplexed ACP session hosted on a shared `AcpRuntimeClient`. */
@@ -184,6 +243,7 @@ export interface AcpSessionHandle {
   setModel(modelId: string): Promise<void>
   setThoughtLevel(thoughtLevel: string): Promise<void>
   setMode(modeId: string): Promise<void>
+  setTitle(title: string): Promise<void>
   runTurn(
     prompt: readonly AcpPromptBlock[],
     handlers?: AcpTurnHandlers,
@@ -254,6 +314,8 @@ export interface AcpRuntimeOptions {
   readonly readExitDiagnostics?: (ctx: StdioExitDiagnosticContext) => string | undefined
   /** Invoked when the underlying transport exits unexpectedly while not explicitly closed. */
   readonly onUnexpectedExit?: (event: AcpUnexpectedExitEvent) => void
+  /** Invoked when the server pushes an ACP `quota/status_update` notification. */
+  readonly onQuotaStatusUpdate?: (snapshot: AcpQuotaSnapshot) => void
   readonly transportFactory?: (options: AcpTransportFactoryOptions) => AcpJsonRpcTransport
 }
 

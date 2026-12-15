@@ -257,5 +257,32 @@ describe('JsonRpcDispatcher', () => {
     await expect(dispatcher.request('ping', {})).rejects.toThrow('pipe broken')
     expect(() => dispatcher.notify('ev', {}, true)).not.toThrow()
     expect(() => dispatcher.notify('ev', {}, false)).toThrow('pipe broken')
+    expect(() => dispatcher.respondError(99, { code: -32601, message: 'Method not found' })).not.toThrow()
+  })
+
+  it('sends standard JSON-RPC error responses via respondError for numeric and string ids', () => {
+    const transport = new InMemoryTransport()
+    const dispatcher = new JsonRpcDispatcher({
+      label: 'unit-rpc',
+      defaultTimeoutMs: 500,
+      createRpcError: (_m, err) => new Error(err.message ?? 'err'),
+    })
+    dispatcher.attach(transport)
+
+    dispatcher.respondError(42, { code: -32601, message: 'Method not found: fs/read_text_file' })
+    dispatcher.respondError('req-7', { code: -32800, message: 'Request cancelled', data: { reason: 'aborted' } })
+
+    expect(transport.sent).toEqual([
+      {
+        jsonrpc: '2.0',
+        id: 42,
+        error: { code: -32601, message: 'Method not found: fs/read_text_file' },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 'req-7',
+        error: { code: -32800, message: 'Request cancelled', data: { reason: 'aborted' } },
+      },
+    ])
   })
 })

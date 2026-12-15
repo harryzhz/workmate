@@ -1,5 +1,10 @@
 import { asRecord, type JsonRecord, type JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
-import { isMethodNotFound } from './errors.js'
+import {
+  ACP_REQUEST_CANCELLED,
+  JSON_RPC_METHOD_NOT_FOUND,
+  isMethodNotFound,
+  isRequestCancelled,
+} from './errors.js'
 import {
   addAcpTokenUsage,
   extractAcpPromptUsage,
@@ -167,13 +172,45 @@ export interface AcpTurnRunnerHost {
   readonly resolveTurnForSession: (sessionId?: string) => ActiveTurnContext | undefined
 }
 
+interface PendingPermissionEntry {
+  readonly id: number | string
+  readonly turn: ActiveTurnContext
+  readonly controller: AbortController
+  readonly resumeIdleOnce: () => void
+  responded: boolean
+}
+
+function extractCancelRequestId(params: unknown): number | string | undefined {
+  const record = asRecord(params)
+  const rawId = record?.id ?? record?.requestId
+  if (typeof rawId === 'number' && Number.isFinite(rawId)) return rawId
+  if (typeof rawId === 'string' && rawId.length > 0) return rawId
+  return undefined
+}
+
 /**
  * Encapsulates single-turn ACP `session/prompt` execution, activity-resetting
  * idle & cancel-grace timers, streaming `session/update` aggregation, and
  * interactive `session/request_permission` mediation.
  */
 export class AcpTurnRunner {
+  private readonly pendingPermissionsById = new Map<string, PendingPermissionEntry>()
+
   constructor(private readonly host: AcpTurnRunnerHost) {}
+
+  get pendingPermissionCount(): number {
+    return this.pendingPermissionsById.size
+  }
+
+  abortPendingPermissions(turn?: ActiveTurnContext): void {
+    for (const [key, entry] of [...this.pendingPermissionsById.entries()]) {
+      if (turn && entry.turn !== turn) continue
+      this.pendingPermissionsById.delete(key)
+      entry.responded = true
+      entry.controller.abort()
+      entry.resumeIdleOnce()
+    }
+  }
 
   async executeTurn(
     sessionId: string,
@@ -322,11 +359,20 @@ export class AcpTurnRunner {
           // Isolate callback errors.
         }
       }
+      if (isRequestCancelled(err)) {
+        const usage = errUsage ?? turn.usage
+        return {
+          text: turn.text,
+          stopReason: 'cancelled',
+          ...(usage ? { usage } : {}),
+        }
+      }
       throw err
     } finally {
       signal?.removeEventListener('abort', onExternalAbort)
       turn.supersedePrompt = undefined
       turn.clearActivePromptTimers = undefined
+      this.abortPendingPermissions(turn)
       abortController.abort()
       unbind()
     }
@@ -413,7 +459,10 @@ export class AcpTurnRunner {
     params: unknown,
   ): Promise<void> {
     if (method !== 'session/request_permission') {
-      this.host.dispatcher.respond(id, {})
+      this.host.dispatcher.respondError(id, {
+        code: JSON_RPC_METHOD_NOT_FOUND,
+        message: `Method not found: ${method}`,
+      })
       return
     }
 
@@ -434,19 +483,78 @@ export class AcpTurnRunner {
       return
     }
 
+    const key = String(id)
+    const previous = this.pendingPermissionsById.get(key)
+    if (previous) {
+      this.pendingPermissionsById.delete(key)
+      previous.responded = true
+      previous.controller.abort()
+      previous.resumeIdleOnce()
+    }
+
+    const permissionAbort = new AbortController()
+    const onTurnAbort = () => {
+      permissionAbort.abort(turn.abortController.signal.reason)
+    }
+    if (turn.abortController.signal.aborted) {
+      permissionAbort.abort(turn.abortController.signal.reason)
+    } else {
+      turn.abortController.signal.addEventListener('abort', onTurnAbort, { once: true })
+    }
+
     turn.pauseIdleTimer?.()
+    let idleResumed = false
+    const resumeIdleOnce = () => {
+      if (idleResumed) return
+      idleResumed = true
+      turn.resumeIdleTimer?.()
+    }
+
+    const entry: PendingPermissionEntry = {
+      id,
+      turn,
+      controller: permissionAbort,
+      resumeIdleOnce,
+      responded: false,
+    }
+    this.pendingPermissionsById.set(key, entry)
+
     try {
-      const outcome = await handler(request, turn.abortController.signal)
-      if (!this.host.isClosed()) {
+      const outcome = await handler(request, permissionAbort.signal)
+      if (!entry.responded && !this.host.isClosed()) {
+        entry.responded = true
         this.host.dispatcher.respond(id, { outcome })
       }
     } catch {
-      if (!this.host.isClosed()) {
+      if (!entry.responded && !this.host.isClosed()) {
+        entry.responded = true
         this.host.dispatcher.respond(id, { outcome: { outcome: 'cancelled' } })
       }
     } finally {
-      turn.resumeIdleTimer?.()
+      turn.abortController.signal.removeEventListener('abort', onTurnAbort)
+      if (this.pendingPermissionsById.get(key) === entry) {
+        this.pendingPermissionsById.delete(key)
+      }
+      resumeIdleOnce()
     }
+  }
+
+  handleCancelRequest(params: unknown): void {
+    const cancelId = extractCancelRequestId(params)
+    if (cancelId === undefined) return
+    const key = String(cancelId)
+    const entry = this.pendingPermissionsById.get(key)
+    if (!entry) return
+    this.pendingPermissionsById.delete(key)
+    entry.responded = true
+    entry.controller.abort(new Error('Request cancelled by agent'))
+    if (!this.host.isClosed()) {
+      this.host.dispatcher.respondError(entry.id, {
+        code: ACP_REQUEST_CANCELLED,
+        message: 'Request cancelled',
+      })
+    }
+    entry.resumeIdleOnce()
   }
 
   handleSessionUpdate(params: unknown): void {
