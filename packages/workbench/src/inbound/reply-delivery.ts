@@ -44,6 +44,141 @@ import {
 
 export const UNEXPECTED_SILENT_SENTINEL_FALLBACK = '抱歉，当前消息不在我的职责范围内或暂无法直接回复。'
 
+export interface BatchSettlementDecision {
+  readonly dispose: boolean
+  readonly archive: boolean
+}
+
+export interface SettleBatchReplyInput {
+  readonly bot: LarkBotConfig
+  readonly transport: LarkBotTransport
+  readonly groupConfig: LarkGroupConfig | undefined
+  readonly resolvedChatName?: string
+  readonly acquired: AcquiredAgent
+  readonly batchItems: readonly QueuedWorkerTurnItem[]
+  readonly effectiveDecision: AgentDecision
+  readonly replyText: string
+  readonly startedMs: number
+  readonly queueWaitMs?: number
+  readonly execMs?: number
+  readonly reattachedFromHotReload?: boolean
+  readonly originHuman?: PeerCollabOriginHuman
+}
+
+export interface HandleBatchFailureInput {
+  readonly bot: LarkBotConfig
+  readonly transport: LarkBotTransport
+  readonly msg: InboundLarkMessage
+  readonly decision: AgentDecision
+  readonly resolvedChatName?: string
+  readonly activeTurn: ActiveTurnRecord
+  readonly batchItems: readonly QueuedWorkerTurnItem[]
+  readonly acquiredRef: AcquiredAgent | undefined
+  readonly trackedSessionId: string | undefined
+  readonly err: unknown
+}
+
+type TelemetrySender = ReturnType<InboundPayloadHydrator['resolveTelemetrySender']>
+
+type ControlledAbortSpec =
+  | { readonly kind: 'disabled'; readonly cotNotice: string; readonly auditSummary: string }
+  | { readonly kind: 'recalled'; readonly cotNotice: string; readonly auditSummary: string }
+  | {
+      readonly kind: 'user'
+      readonly cotNotice: string
+      readonly auditSummary: string
+      readonly notifyExternalCancel: boolean
+    }
+
+interface FailureTargetContext {
+  readonly latestItem: QueuedWorkerTurnItem | undefined
+  readonly targetTurn: ActiveTurnRecord
+  readonly targetMsg: InboundLarkMessage
+  readonly targetDecision: AgentDecision
+  readonly totalIntermediate: number
+  readonly defaultSettlement: BatchSettlementDecision
+}
+
+interface BatchReplyOutcome {
+  readonly silencedItem: QueuedWorkerTurnItem | undefined
+  readonly interceptedSilentSentinel: boolean
+  readonly normalizedReply: string
+  readonly hasFinalText: boolean
+  readonly isSilentSkip: boolean
+}
+
+interface DeliverBatchReplyParams {
+  readonly input: SettleBatchReplyInput
+  readonly latestItem: QueuedWorkerTurnItem
+  readonly deliveryItem: QueuedWorkerTurnItem
+  readonly outcome: BatchReplyOutcome
+  readonly intermediateSentCount: number
+  readonly replySender: TelemetrySender
+  readonly latencyMs: number
+  readonly normalizedQueueWaitMs: number
+  readonly normalizedExecMs: number
+}
+
+function resolveBatchReplyOutcome(
+  batchItems: readonly QueuedWorkerTurnItem[],
+  replyText: string,
+  intermediateSentCount: number,
+): BatchReplyOutcome {
+  const allowSilentTurn = canSilenceTurnBatch(batchItems.map((i) => i.activeTurn))
+  const silencedItem = allowSilentTurn
+    ? batchItems.find((i) => i.activeTurn.silencedByControl)
+    : undefined
+  const interceptedSilentSentinel =
+    !silencedItem &&
+    !allowSilentTurn &&
+    intermediateSentCount === 0 &&
+    isSilentReplySentinel(replyText)
+  const normalizedReply = silencedItem
+    ? ''
+    : normalizeReplyText(replyText, {
+        allowSilentSentinel: true,
+      })
+  const hasFinalText = normalizedReply.length > 0
+  const isSilentSkip =
+    (Boolean(silencedItem) || (allowSilentTurn && !hasFinalText)) &&
+    intermediateSentCount === 0
+  return {
+    silencedItem,
+    interceptedSilentSentinel,
+    normalizedReply,
+    hasFinalText,
+    isSilentSkip,
+  }
+}
+
+function buildBatchReplyAuditSummary(input: {
+  readonly intermediateSentCount: number
+  readonly sendIntermediateMessages: boolean
+  readonly hasFinalText: boolean
+  readonly normalizedReplyLength: number
+  readonly interceptedSilentSentinel: boolean
+  readonly reattachedFromHotReload: boolean
+  readonly batchSize: number
+  readonly normalizedQueueWaitMs: number
+}): string {
+  const replyTags = [
+    ...(input.reattachedFromHotReload ? ['热更无损续传'] : []),
+    ...(input.batchSize > 1 ? [`合并 ${input.batchSize} 条消息`] : []),
+    ...(input.normalizedQueueWaitMs >= 2_000
+      ? [`含排队 ${Math.round(input.normalizedQueueWaitMs / 1000)}s`]
+      : []),
+  ]
+  const batchSuffix = replyTags.length > 0 ? `（${replyTags.join('；')}）` : ''
+  const midTurnLabel = input.sendIntermediateMessages ? '过程消息' : '阶段回复'
+  const replySummary =
+    input.intermediateSentCount > 0
+      ? `已发送 ${input.intermediateSentCount} 条${midTurnLabel}${input.hasFinalText ? ` + 最终回复 ${input.normalizedReplyLength} 字` : ''}`
+      : input.interceptedSilentSentinel
+        ? `已拦截非静默轮次的 <no_reply/> 并回退兜底回复（${UNEXPECTED_SILENT_SENTINEL_FALLBACK.length} 字）`
+        : `已回复 ${input.normalizedReplyLength} 字`
+  return replySummary + batchSuffix
+}
+
 /**
  * Coordinates turn settlement, failure fallback, native CoT bubble lifecycle,
  * intermediate/final Feishu reply delivery, and thread-promotion route aliases.
@@ -359,26 +494,10 @@ export class TurnReplyDelivery {
     }
   }
 
-  async settleBatchReply(input: {
-    readonly bot: LarkBotConfig
-    readonly transport: LarkBotTransport
-    readonly groupConfig: LarkGroupConfig | undefined
-    readonly resolvedChatName?: string
-    readonly acquired: AcquiredAgent
-    readonly batchItems: readonly QueuedWorkerTurnItem[]
-    readonly effectiveDecision: AgentDecision
-    readonly replyText: string
-    readonly startedMs: number
-    readonly queueWaitMs?: number
-    readonly execMs?: number
-    readonly reattachedFromHotReload?: boolean
-    readonly originHuman?: PeerCollabOriginHuman
-  }): Promise<{ readonly dispose: boolean; readonly archive: boolean }> {
+  async settleBatchReply(input: SettleBatchReplyInput): Promise<BatchSettlementDecision> {
     const {
       bot,
       transport,
-      groupConfig,
-      resolvedChatName,
       acquired,
       batchItems,
       effectiveDecision,
@@ -386,114 +505,14 @@ export class TurnReplyDelivery {
       startedMs,
       queueWaitMs = 0,
       execMs = 0,
-      reattachedFromHotReload = false,
-      originHuman: explicitOriginHuman,
     } = input
     const latestItem = batchItems[batchItems.length - 1]!
-    const batchSize = batchItems.length
-    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
-
-    let anyClaimed = false
-    for (const item of batchItems) {
-      if (this.registry.claimActiveTurn(item.activeTurn)) anyClaimed = true
-    }
-    if (!anyClaimed) {
+    if (!this.claimBatchActiveTurns(batchItems)) {
       return { dispose: acquired.disposeAfter, archive: false }
     }
 
-    const clearBatchPendingHandoffs = () => {
-      for (const item of batchItems) {
-        item.activeTurn.pendingHandoff = undefined
-      }
-    }
-
-    const disabledScope = this.registry.getBatchDisabledScope(bot.id, batchItems)
-    if (disabledScope) {
-      clearBatchPendingHandoffs()
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        ...chatName,
-        routeKey: effectiveDecision.routeKey,
-        sessionId: acquired.sessionId,
-        traceId: latestItem.traceId,
-        durationMs: Date.now() - startedMs,
-        kind: 'lifecycle',
-        summary: disabledCancelSummary(disabledScope, '已取消当前轮次并跳过回复'),
-      })
-      const currentBinding = this.host.store.getBinding(effectiveDecision.routeKey)
-      const dispose = Boolean(
-        acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
-      )
-      return { dispose, archive: dispose }
-    }
-
-    if (this.registry.isBatchUserCancelled(batchItems)) {
-      clearBatchPendingHandoffs()
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        ...chatName,
-        routeKey: effectiveDecision.routeKey,
-        sessionId: acquired.sessionId,
-        traceId: latestItem.traceId,
-        durationMs: Date.now() - startedMs,
-        kind: 'lifecycle',
-        summary: '用户手动停止，已取消当前轮次并跳过回复',
-      })
-      const currentBinding = this.host.store.getBinding(effectiveDecision.routeKey)
-      const dispose = Boolean(
-        acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
-      )
-      return { dispose, archive: dispose }
-    }
-
-    const recalledItems: QueuedWorkerTurnItem[] = []
-    const survivingItems: QueuedWorkerTurnItem[] = []
-    for (const item of batchItems) {
-      if (this.registry.isTurnRecalled(bot.id, item)) {
-        item.activeTurn.reactionRemoved = true
-        recalledItems.push(item)
-      } else {
-        survivingItems.push(item)
-      }
-    }
-    if (survivingItems.length === 0) {
-      clearBatchPendingHandoffs()
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        ...chatName,
-        routeKey: effectiveDecision.routeKey,
-        sessionId: acquired.sessionId,
-        traceId: latestItem.traceId,
-        durationMs: Date.now() - startedMs,
-        kind: 'lifecycle',
-        summary:
-          batchSize > 1
-            ? '批次中全部消息已撤回，已取消当前轮次并跳过回复'
-            : '原消息已撤回，已取消当前轮次并跳过回复',
-      })
-      const currentBinding = this.host.store.getBinding(effectiveDecision.routeKey)
-      const dispose = Boolean(
-        acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
-      )
-      return { dispose, archive: dispose }
-    }
-    if (recalledItems.length > 0) {
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        ...chatName,
-        routeKey: effectiveDecision.routeKey,
-        sessionId: acquired.sessionId,
-        traceId: latestItem.traceId,
-        durationMs: Date.now() - startedMs,
-        kind: 'lifecycle',
-        summary: `批次中 ${recalledItems.length} 条消息已撤回，继续向其余 ${survivingItems.length} 条正常消息投递回复`,
-      })
-    }
-    const deliveryItem = survivingItems[survivingItems.length - 1]!
+    const surviving = this.resolveSurvivingBatchForReply(input, latestItem)
+    if (surviving.cancelled) return surviving.settlement
 
     const intermediateSentCount = batchItems.reduce(
       (sum, item) => sum + item.activeTurn.intermediateSentCount,
@@ -509,25 +528,7 @@ export class TurnReplyDelivery {
       false,
     )
 
-    const allowSilentTurn = canSilenceTurnBatch(batchItems.map((i) => i.activeTurn))
-    const silencedItem = allowSilentTurn
-      ? batchItems.find((i) => i.activeTurn.silencedByControl)
-      : undefined
-    const interceptedSilentSentinel =
-      !silencedItem &&
-      !allowSilentTurn &&
-      intermediateSentCount === 0 &&
-      isSilentReplySentinel(replyText)
-    const normalizedReply = silencedItem
-      ? ''
-      : normalizeReplyText(replyText, {
-          allowSilentSentinel: true,
-        })
-    const hasFinalText = normalizedReply.length > 0
-    const isSilentSkip =
-      (Boolean(silencedItem) || (allowSilentTurn && !hasFinalText)) &&
-      intermediateSentCount === 0
-
+    const outcome = resolveBatchReplyOutcome(batchItems, replyText, intermediateSentCount)
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
       transport,
@@ -536,198 +537,47 @@ export class TurnReplyDelivery {
     )
     const normalizedQueueWaitMs = Math.min(latencyMs, Math.max(0, Math.round(queueWaitMs)))
     const normalizedExecMs = Math.min(latencyMs, Math.max(0, Math.round(execMs)))
-    if (isSilentSkip) {
-      clearBatchPendingHandoffs()
-      const silenceSource = silencedItem ? 'control' : 'sentinel'
-      this.host.store.recordMetric({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        chatType: latestItem.msg.chatType,
-        sessionId: acquired.sessionId,
-        trigger: effectiveDecision.trigger,
-        ...(effectiveDecision.listenerName ? { listenerName: effectiveDecision.listenerName } : {}),
-        agentPreset: effectiveDecision.agentPreset,
-        ...(effectiveDecision.model ? { model: effectiveDecision.model } : {}),
-        silenceSource,
-        ...replySender,
-        kind: 'silent_skip',
+    if (outcome.isSilentSkip) {
+      this.recordBatchSilentSkip({
+        input,
+        latestItem,
+        silencedItem: outcome.silencedItem,
+        replySender,
         latencyMs,
-        queueWaitMs: normalizedQueueWaitMs,
-        execMs: normalizedExecMs,
-      })
-      const silentSummary = silencedItem
-        ? silencedItem.activeTurn.silenceReason
-          ? `工具显式静默：${silencedItem.activeTurn.silenceReason}`
-          : '工具显式静默，已跳过回复'
-        : '判断无需回复，已静默'
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        routeKey: effectiveDecision.routeKey,
-        sessionId: acquired.sessionId,
-        traceId: latestItem.traceId,
-        durationMs: latencyMs,
-        kind: 'silent_skip',
-        summary: silentSummary,
+        normalizedQueueWaitMs,
+        normalizedExecMs,
       })
     } else {
-      if (interceptedSilentSentinel) {
-        this.host.ctx.logger.warn(
-          `[workmate][trace=${latestItem.traceId}][bot=${bot.id}][session=${acquired.sessionId}] intercepted silent sentinel on non-silent turn (trigger=${effectiveDecision.trigger})`,
-        )
-      }
-      const fallbackText = interceptedSilentSentinel
-        ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
-        : undefined
-      let deliveredRouteKey = effectiveDecision.routeKey
-      let sentReply: SendLarkReplyResult | undefined
-      if (hasFinalText || intermediateSentCount === 0) {
-        try {
-          const delivered = await this.deliverReply(
-            bot,
-            transport,
-            deliveryItem.msg,
-            effectiveDecision,
-            acquired.sessionId,
-            normalizedReply,
-            groupConfig,
-            fallbackText,
-            acquired.agent.session,
-            {
-              startedMs,
-              ...(deliveryItem.senderName ? { senderName: deliveryItem.senderName } : {}),
-              ...(explicitOriginHuman || deliveryItem.originHuman
-                ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
-                : {}),
-            },
-          )
-          deliveredRouteKey = delivered.routeKey
-          sentReply = delivered.sent
-        } catch (err) {
-          clearBatchPendingHandoffs()
-          if (isLarkMessageRecalledError(err)) {
-            deliveryItem.activeTurn.reactionRemoved = true
-            this.host.store.recordEvent({
-              botId: bot.id,
-              chatId: deliveryItem.msg.chatId,
-              ...chatName,
-              routeKey: effectiveDecision.routeKey,
-              sessionId: acquired.sessionId,
-              traceId: deliveryItem.traceId,
-              durationMs: Date.now() - startedMs,
-              kind: 'lifecycle',
-              summary: '目标消息已撤回（230006），已取消回复投递',
-            })
-            const currentBinding = this.host.store.getBinding(effectiveDecision.routeKey)
-            const dispose = Boolean(
-              acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
-            )
-            return { dispose, archive: dispose }
-          }
-          throw err
-        }
-      }
-      if (hasFinalText && latestItem.msg.chatType === 'group') {
-        this.host.triage?.context.recordWorkerReply(deliveredRouteKey, normalizedReply, Date.now(), {
-          chatScopeKey: `chat:${bot.id}:${latestItem.msg.chatId}`,
-        })
-      }
-      this.host.store.markBindingReplied(deliveredRouteKey)
-      this.host.store.recordMetric({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        chatType: latestItem.msg.chatType,
-        sessionId: acquired.sessionId,
-        trigger: effectiveDecision.trigger,
-        ...(effectiveDecision.listenerName ? { listenerName: effectiveDecision.listenerName } : {}),
-        agentPreset: effectiveDecision.agentPreset,
-        ...(effectiveDecision.model ? { model: effectiveDecision.model } : {}),
-        ...replySender,
-        ...chatName,
-        kind: 'replied',
+      const delivered = await this.deliverAndRecordBatchReply({
+        input,
+        latestItem,
+        deliveryItem: surviving.deliveryItem,
+        outcome,
+        intermediateSentCount,
+        replySender,
         latencyMs,
-        queueWaitMs: normalizedQueueWaitMs,
-        execMs: normalizedExecMs,
+        normalizedQueueWaitMs,
+        normalizedExecMs,
       })
-      const replyTags = [
-        ...(reattachedFromHotReload ? ['热更无损续传'] : []),
-        ...(batchSize > 1 ? [`合并 ${batchSize} 条消息`] : []),
-        ...(normalizedQueueWaitMs >= 2_000
-          ? [`含排队 ${Math.round(normalizedQueueWaitMs / 1000)}s`]
-          : []),
-      ]
-      const batchSuffix = replyTags.length > 0 ? `（${replyTags.join('；')}）` : ''
-      const midTurnLabel = effectiveDecision.sendIntermediateMessages ? '过程消息' : '阶段回复'
-      const replySummary =
-        intermediateSentCount > 0
-          ? `已发送 ${intermediateSentCount} 条${midTurnLabel}${hasFinalText ? ` + 最终回复 ${normalizedReply.length} 字` : ''}`
-          : interceptedSilentSentinel
-            ? `已拦截非静默轮次的 <no_reply/> 并回退兜底回复（${UNEXPECTED_SILENT_SENTINEL_FALLBACK.length} 字）`
-            : `已回复 ${normalizedReply.length} 字`
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: latestItem.msg.chatId,
-        routeKey: deliveredRouteKey,
-        sessionId: acquired.sessionId,
-        traceId: latestItem.traceId,
-        durationMs: latencyMs,
-        kind: 'reply',
-        summary: replySummary + batchSuffix,
+      if (delivered.cancelled) return delivered.settlement
+      await this.dispatchBatchStagedHandoff({
+        input,
+        latestItem,
+        deliveryItem: surviving.deliveryItem,
+        deliveredRouteKey: delivered.deliveredRouteKey,
+        ...(delivered.sentReply ? { sentReply: delivered.sentReply } : {}),
+        normalizedReply: outcome.normalizedReply,
       })
-
-      let stagedHandoff = latestItem.activeTurn.pendingHandoff
-      let stagedHopIndex = latestItem.activeTurn.peerCollabHopIndex ?? 0
-      for (const item of batchItems) {
-        if (item.activeTurn.pendingHandoff) {
-          stagedHandoff = item.activeTurn.pendingHandoff
-          stagedHopIndex = item.activeTurn.peerCollabHopIndex ?? stagedHopIndex
-        }
-        item.activeTurn.pendingHandoff = undefined
-      }
-      if (stagedHandoff && this.host.peerCollab) {
-        const liveExecCtx = this.registry.getExecutingTurnContext(acquired.sessionId)
-        let resolvedHandoffOrigin = normalizeOriginHuman(explicitOriginHuman)
-        if (!resolvedHandoffOrigin && !liveExecCtx?.originHumanAmbiguous) {
-          resolvedHandoffOrigin = extractOriginHumanFromExecutingContext(liveExecCtx)
-          if (!resolvedHandoffOrigin) {
-            const batchOrigins = resolveBatchOriginHuman(
-              batchItems.map((bi) => bi.activeTurn.originHuman),
-              (origin) =>
-                this.host.identity?.resolveCanonicalMemberId({
-                  botId: bot.id,
-                  ...(origin.openId ? { openId: origin.openId } : {}),
-                  ...(origin.unionId ? { unionId: origin.unionId } : {}),
-                }).unionId,
-            )
-            if (!batchOrigins.conflict) {
-              resolvedHandoffOrigin = batchOrigins.originHuman
-            }
-          }
-        }
-        try {
-          await this.host.peerCollab.dispatchStagedHandoff({
-            bot,
-            transport,
-            msg: deliveryItem.msg,
-            decision: effectiveDecision,
-            pending: stagedHandoff,
-            traceId: latestItem.traceId,
-            sessionId: acquired.sessionId,
-            deliveredRouteKey,
-            ...(sentReply ? { sentReply } : {}),
-            replyText: normalizedReply,
-            hopIndex: stagedHopIndex,
-            ...(resolvedHandoffOrigin ? { originHuman: resolvedHandoffOrigin } : {}),
-          })
-        } catch (err) {
-          // Handoff error is already recorded by PeerCollabService; never fail the settled main reply.
-          this.host.ctx.logger.warn(
-            `[workmate][trace=${latestItem.traceId}][bot=${bot.id}] turn-end staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
-          )
-        }
-      }
     }
 
+    return this.computePostSettleDisposition(acquired, effectiveDecision, outcome.isSilentSkip)
+  }
+
+  private computePostSettleDisposition(
+    acquired: AcquiredAgent,
+    effectiveDecision: AgentDecision,
+    isSilentSkip: boolean,
+  ): BatchSettlementDecision {
     const currentBinding =
       this.host.store.getBinding(effectiveDecision.routeKey) ??
       this.host.store.getBindingBySessionId(acquired.sessionId)
@@ -742,35 +592,413 @@ export class TurnReplyDelivery {
     return { dispose, archive }
   }
 
-  async handleBatchFailure(input: {
-    readonly bot: LarkBotConfig
-    readonly transport: LarkBotTransport
-    readonly msg: InboundLarkMessage
-    readonly decision: AgentDecision
-    readonly resolvedChatName?: string
-    readonly activeTurn: ActiveTurnRecord
-    readonly batchItems: readonly QueuedWorkerTurnItem[]
-    readonly acquiredRef: AcquiredAgent | undefined
-    readonly trackedSessionId: string | undefined
-    readonly err: unknown
-  }): Promise<{ readonly dispose: boolean; readonly archive: boolean }> {
-    const {
-      bot,
-      transport,
-      msg,
-      decision,
-      resolvedChatName,
-      activeTurn,
-      batchItems,
-      acquiredRef,
-      trackedSessionId,
-      err,
-    } = input
-    activeTurn.pendingHandoff = undefined
+  private claimBatchActiveTurns(batchItems: readonly QueuedWorkerTurnItem[]): boolean {
+    let anyClaimed = false
+    for (const item of batchItems) {
+      if (this.registry.claimActiveTurn(item.activeTurn)) anyClaimed = true
+    }
+    return anyClaimed
+  }
+
+  private clearBatchPendingHandoffs(
+    batchItems: readonly QueuedWorkerTurnItem[],
+    extraTurn?: ActiveTurnRecord,
+  ): void {
+    if (extraTurn) extraTurn.pendingHandoff = undefined
     for (const item of batchItems) {
       item.activeTurn.pendingHandoff = undefined
     }
-    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
+  }
+
+  private computeCancelDisposeDecision(
+    acquired: AcquiredAgent,
+    routeKey: string,
+  ): BatchSettlementDecision {
+    const currentBinding = this.host.store.getBinding(routeKey)
+    const dispose = Boolean(
+      acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
+    )
+    return { dispose, archive: dispose }
+  }
+
+  private resolveSurvivingBatchForReply(
+    input: SettleBatchReplyInput,
+    latestItem: QueuedWorkerTurnItem,
+  ):
+    | { readonly cancelled: true; readonly settlement: BatchSettlementDecision }
+    | { readonly cancelled: false; readonly deliveryItem: QueuedWorkerTurnItem } {
+    const { bot, resolvedChatName, acquired, batchItems, effectiveDecision, startedMs } = input
+    const recordLifecycle = (summary: string) => {
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: latestItem.msg.chatId,
+        ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+        routeKey: effectiveDecision.routeKey,
+        sessionId: acquired.sessionId,
+        traceId: latestItem.traceId,
+        durationMs: Date.now() - startedMs,
+        kind: 'lifecycle',
+        summary,
+      })
+    }
+
+    const disabledScope = this.registry.getBatchDisabledScope(bot.id, batchItems)
+    if (disabledScope) {
+      this.clearBatchPendingHandoffs(batchItems)
+      recordLifecycle(disabledCancelSummary(disabledScope, '已取消当前轮次并跳过回复'))
+      return {
+        cancelled: true,
+        settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey),
+      }
+    }
+    if (this.registry.isBatchUserCancelled(batchItems)) {
+      this.clearBatchPendingHandoffs(batchItems)
+      recordLifecycle('用户手动停止，已取消当前轮次并跳过回复')
+      return {
+        cancelled: true,
+        settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey),
+      }
+    }
+
+    const recalledItems: QueuedWorkerTurnItem[] = []
+    const survivingItems: QueuedWorkerTurnItem[] = []
+    for (const item of batchItems) {
+      if (this.registry.isTurnRecalled(bot.id, item)) {
+        item.activeTurn.reactionRemoved = true
+        recalledItems.push(item)
+      } else {
+        survivingItems.push(item)
+      }
+    }
+    if (survivingItems.length === 0) {
+      this.clearBatchPendingHandoffs(batchItems)
+      recordLifecycle(
+        batchItems.length > 1
+          ? '批次中全部消息已撤回，已取消当前轮次并跳过回复'
+          : '原消息已撤回，已取消当前轮次并跳过回复',
+      )
+      return {
+        cancelled: true,
+        settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey),
+      }
+    }
+    if (recalledItems.length > 0) {
+      recordLifecycle(
+        `批次中 ${recalledItems.length} 条消息已撤回，继续向其余 ${survivingItems.length} 条正常消息投递回复`,
+      )
+    }
+    return { cancelled: false, deliveryItem: survivingItems[survivingItems.length - 1]! }
+  }
+
+  private recordBatchSilentSkip(params: {
+    readonly input: SettleBatchReplyInput
+    readonly latestItem: QueuedWorkerTurnItem
+    readonly silencedItem: QueuedWorkerTurnItem | undefined
+    readonly replySender: TelemetrySender
+    readonly latencyMs: number
+    readonly normalizedQueueWaitMs: number
+    readonly normalizedExecMs: number
+  }): void {
+    const {
+      input: { bot, acquired, batchItems, effectiveDecision },
+      latestItem,
+      silencedItem,
+      replySender,
+      latencyMs,
+      normalizedQueueWaitMs,
+      normalizedExecMs,
+    } = params
+    this.clearBatchPendingHandoffs(batchItems)
+    const silenceSource = silencedItem ? 'control' : 'sentinel'
+    this.host.store.recordMetric({
+      botId: bot.id,
+      chatId: latestItem.msg.chatId,
+      chatType: latestItem.msg.chatType,
+      sessionId: acquired.sessionId,
+      trigger: effectiveDecision.trigger,
+      ...(effectiveDecision.listenerName ? { listenerName: effectiveDecision.listenerName } : {}),
+      agentPreset: effectiveDecision.agentPreset,
+      ...(effectiveDecision.model ? { model: effectiveDecision.model } : {}),
+      silenceSource,
+      ...replySender,
+      kind: 'silent_skip',
+      latencyMs,
+      queueWaitMs: normalizedQueueWaitMs,
+      execMs: normalizedExecMs,
+    })
+    const silentSummary = silencedItem
+      ? silencedItem.activeTurn.silenceReason
+        ? `工具显式静默：${silencedItem.activeTurn.silenceReason}`
+        : '工具显式静默，已跳过回复'
+      : '判断无需回复，已静默'
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: latestItem.msg.chatId,
+      routeKey: effectiveDecision.routeKey,
+      sessionId: acquired.sessionId,
+      traceId: latestItem.traceId,
+      durationMs: latencyMs,
+      kind: 'silent_skip',
+      summary: silentSummary,
+    })
+  }
+
+  private async sendFinalBatchReplyOrHandleRecall(
+    input: SettleBatchReplyInput,
+    deliveryItem: QueuedWorkerTurnItem,
+    normalizedReply: string,
+    fallbackText: string | undefined,
+  ): Promise<
+    | { readonly cancelled: true; readonly settlement: BatchSettlementDecision }
+    | {
+        readonly cancelled: false
+        readonly deliveredRouteKey: string
+        readonly sentReply?: SendLarkReplyResult
+      }
+  > {
+    const {
+      bot,
+      transport,
+      groupConfig,
+      resolvedChatName,
+      acquired,
+      batchItems,
+      effectiveDecision,
+      startedMs,
+      originHuman: explicitOriginHuman,
+    } = input
+    try {
+      const delivered = await this.deliverReply(
+        bot,
+        transport,
+        deliveryItem.msg,
+        effectiveDecision,
+        acquired.sessionId,
+        normalizedReply,
+        groupConfig,
+        fallbackText,
+        acquired.agent.session,
+        {
+          startedMs,
+          ...(deliveryItem.senderName ? { senderName: deliveryItem.senderName } : {}),
+          ...(explicitOriginHuman || deliveryItem.originHuman
+            ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
+            : {}),
+        },
+      )
+      return {
+        cancelled: false,
+        deliveredRouteKey: delivered.routeKey,
+        ...(delivered.sent ? { sentReply: delivered.sent } : {}),
+      }
+    } catch (err) {
+      this.clearBatchPendingHandoffs(batchItems)
+      if (!isLarkMessageRecalledError(err)) throw err
+      deliveryItem.activeTurn.reactionRemoved = true
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: deliveryItem.msg.chatId,
+        ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+        routeKey: effectiveDecision.routeKey,
+        sessionId: acquired.sessionId,
+        traceId: deliveryItem.traceId,
+        durationMs: Date.now() - startedMs,
+        kind: 'lifecycle',
+        summary: '目标消息已撤回（230006），已取消回复投递',
+      })
+      return {
+        cancelled: true,
+        settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey),
+      }
+    }
+  }
+
+  private async deliverAndRecordBatchReply(params: DeliverBatchReplyParams): Promise<
+    | { readonly cancelled: true; readonly settlement: BatchSettlementDecision }
+    | {
+        readonly cancelled: false
+        readonly deliveredRouteKey: string
+        readonly sentReply?: SendLarkReplyResult
+      }
+  > {
+    const {
+      input,
+      latestItem,
+      deliveryItem,
+      outcome: { normalizedReply, hasFinalText, interceptedSilentSentinel },
+      intermediateSentCount,
+      replySender,
+      latencyMs,
+      normalizedQueueWaitMs,
+      normalizedExecMs,
+    } = params
+    const {
+      bot,
+      resolvedChatName,
+      acquired,
+      batchItems,
+      effectiveDecision,
+      reattachedFromHotReload = false,
+    } = input
+
+    if (interceptedSilentSentinel) {
+      this.host.ctx.logger.warn(
+        `[workmate][trace=${latestItem.traceId}][bot=${bot.id}][session=${acquired.sessionId}] intercepted silent sentinel on non-silent turn (trigger=${effectiveDecision.trigger})`,
+      )
+    }
+    let deliveredRouteKey = effectiveDecision.routeKey
+    let sentReply: SendLarkReplyResult | undefined
+    if (hasFinalText || intermediateSentCount === 0) {
+      const sendResult = await this.sendFinalBatchReplyOrHandleRecall(
+        input,
+        deliveryItem,
+        normalizedReply,
+        interceptedSilentSentinel ? UNEXPECTED_SILENT_SENTINEL_FALLBACK : undefined,
+      )
+      if (sendResult.cancelled) return sendResult
+      deliveredRouteKey = sendResult.deliveredRouteKey
+      sentReply = sendResult.sentReply
+    }
+
+    if (hasFinalText && latestItem.msg.chatType === 'group') {
+      this.host.triage?.context.recordWorkerReply(deliveredRouteKey, normalizedReply, Date.now(), {
+        chatScopeKey: `chat:${bot.id}:${latestItem.msg.chatId}`,
+      })
+    }
+    this.host.store.markBindingReplied(deliveredRouteKey)
+    this.host.store.recordMetric({
+      botId: bot.id,
+      chatId: latestItem.msg.chatId,
+      chatType: latestItem.msg.chatType,
+      sessionId: acquired.sessionId,
+      trigger: effectiveDecision.trigger,
+      ...(effectiveDecision.listenerName ? { listenerName: effectiveDecision.listenerName } : {}),
+      agentPreset: effectiveDecision.agentPreset,
+      ...(effectiveDecision.model ? { model: effectiveDecision.model } : {}),
+      ...replySender,
+      ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+      kind: 'replied',
+      latencyMs,
+      queueWaitMs: normalizedQueueWaitMs,
+      execMs: normalizedExecMs,
+    })
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: latestItem.msg.chatId,
+      routeKey: deliveredRouteKey,
+      sessionId: acquired.sessionId,
+      traceId: latestItem.traceId,
+      durationMs: latencyMs,
+      kind: 'reply',
+      summary: buildBatchReplyAuditSummary({
+        intermediateSentCount,
+        sendIntermediateMessages: effectiveDecision.sendIntermediateMessages,
+        hasFinalText,
+        normalizedReplyLength: normalizedReply.length,
+        interceptedSilentSentinel,
+        reattachedFromHotReload,
+        batchSize: batchItems.length,
+        normalizedQueueWaitMs,
+      }),
+    })
+    return {
+      cancelled: false,
+      deliveredRouteKey,
+      ...(sentReply ? { sentReply } : {}),
+    }
+  }
+
+  private resolveHandoffOriginHuman(
+    botId: string,
+    batchItems: readonly QueuedWorkerTurnItem[],
+    explicitOriginHuman: PeerCollabOriginHuman | undefined,
+    liveExecCtx: ExecutingTurnContext | undefined,
+  ): PeerCollabOriginHuman | undefined {
+    const explicit = normalizeOriginHuman(explicitOriginHuman)
+    if (explicit) return explicit
+    if (liveExecCtx?.originHumanAmbiguous) return undefined
+    const fromExecCtx = extractOriginHumanFromExecutingContext(liveExecCtx)
+    if (fromExecCtx) return fromExecCtx
+    const batchOrigins = resolveBatchOriginHuman(
+      batchItems.map((bi) => bi.activeTurn.originHuman),
+      (origin) =>
+        this.host.identity?.resolveCanonicalMemberId({
+          botId,
+          ...(origin.openId ? { openId: origin.openId } : {}),
+          ...(origin.unionId ? { unionId: origin.unionId } : {}),
+        }).unionId,
+    )
+    return batchOrigins.conflict ? undefined : batchOrigins.originHuman
+  }
+
+  private async dispatchBatchStagedHandoff(params: {
+    readonly input: SettleBatchReplyInput
+    readonly latestItem: QueuedWorkerTurnItem
+    readonly deliveryItem: QueuedWorkerTurnItem
+    readonly deliveredRouteKey: string
+    readonly sentReply?: SendLarkReplyResult
+    readonly normalizedReply: string
+  }): Promise<void> {
+    const {
+      input: {
+        bot,
+        transport,
+        acquired,
+        batchItems,
+        effectiveDecision,
+        originHuman: explicitOriginHuman,
+      },
+      latestItem,
+      deliveryItem,
+      deliveredRouteKey,
+      sentReply,
+      normalizedReply,
+    } = params
+    let stagedHandoff = latestItem.activeTurn.pendingHandoff
+    let stagedHopIndex = latestItem.activeTurn.peerCollabHopIndex ?? 0
+    for (const item of batchItems) {
+      if (item.activeTurn.pendingHandoff) {
+        stagedHandoff = item.activeTurn.pendingHandoff
+        stagedHopIndex = item.activeTurn.peerCollabHopIndex ?? stagedHopIndex
+      }
+      item.activeTurn.pendingHandoff = undefined
+    }
+    if (!stagedHandoff || !this.host.peerCollab) return
+
+    const liveExecCtx = this.registry.getExecutingTurnContext(acquired.sessionId)
+    const resolvedHandoffOrigin = this.resolveHandoffOriginHuman(
+      bot.id,
+      batchItems,
+      explicitOriginHuman,
+      liveExecCtx,
+    )
+    try {
+      await this.host.peerCollab.dispatchStagedHandoff({
+        bot,
+        transport,
+        msg: deliveryItem.msg,
+        decision: effectiveDecision,
+        pending: stagedHandoff,
+        traceId: latestItem.traceId,
+        sessionId: acquired.sessionId,
+        deliveredRouteKey,
+        ...(sentReply ? { sentReply } : {}),
+        replyText: normalizedReply,
+        hopIndex: stagedHopIndex,
+        ...(resolvedHandoffOrigin ? { originHuman: resolvedHandoffOrigin } : {}),
+      })
+    } catch (err) {
+      // Handoff error is already recorded by PeerCollabService; never fail the settled main reply.
+      this.host.ctx.logger.warn(
+        `[workmate][trace=${latestItem.traceId}][bot=${bot.id}] turn-end staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  async handleBatchFailure(input: HandleBatchFailureInput): Promise<BatchSettlementDecision> {
+    const { msg, decision, activeTurn, batchItems, acquiredRef, err } = input
+    this.clearBatchPendingHandoffs(batchItems, activeTurn)
+
     const latestItem = batchItems[batchItems.length - 1]
     const targetTurn = latestItem?.activeTurn ?? activeTurn
     const targetMsg = latestItem?.msg ?? msg
@@ -779,219 +1007,223 @@ export class TurnReplyDelivery {
       (sum, item) => sum + item.activeTurn.intermediateSentCount,
       0,
     )
-
-    let dispose = false
-    let archive = false
-    if (acquiredRef) {
-      const currentBinding = this.host.store.getBinding(targetDecision.routeKey)
-      const isSilentFailedListener =
-        !this.shouldNotifyInterruptedTurn(targetTurn, totalIntermediate) &&
-        (acquiredRef.isNew || currentBinding?.hasReplied === false)
-      if (acquiredRef.disposeAfter || isSilentFailedListener) {
-        dispose = true
-        archive = isSilentFailedListener
-      }
+    const targetCtx: FailureTargetContext = {
+      latestItem,
+      targetTurn,
+      targetMsg,
+      targetDecision,
+      totalIntermediate,
+      defaultSettlement: this.computeDefaultFailureSettlement(
+        acquiredRef,
+        targetDecision.routeKey,
+        targetTurn,
+        totalIntermediate,
+      ),
     }
 
-    const isRestartAbort =
-      err instanceof TurnAbortedError && (err.kind === 'disposed' || err.kind === 'interrupted')
-    if (isRestartAbort) {
-      const nonRecoverableItems: QueuedWorkerTurnItem[] = []
-      const newlySuspendedItems: QueuedWorkerTurnItem[] = []
-      const nowMs = Date.now()
-      let suspendedCount = 0
-      for (const item of batchItems) {
-        if (item.activeTurn.settled) {
-          if (item.activeTurn.status === 'interrupted') suspendedCount += 1
-          continue
-        }
-        if (canAutoResumePendingTurn(item.activeTurn, nowMs, { phase: 'shutdown' })) {
-          this.registry.suspendSingleTurnForRestart(item.activeTurn, nowMs)
-          newlySuspendedItems.push(item)
-          suspendedCount += 1
-        } else {
-          nonRecoverableItems.push(item)
-        }
-      }
-      if (newlySuspendedItems.length > 0) {
-        await Promise.all(
-          newlySuspendedItems.map(async (item) => {
-            if (!item.activeTurn.cotController && !item.activeTurn.cotId) return
-            await this.closeTurnCot(item.activeTurn, 'done', {
-              notice: '服务重启中，将自动恢复执行',
-              timeoutMs: 1_500,
-            })
-            if (!item.activeTurn.cotController && !item.activeTurn.cotId) {
-              this.registry.persistActiveTurn(item.activeTurn, { force: true })
-            }
-          }),
-        )
-      }
-      if (nonRecoverableItems.length === 0) {
-        return { dispose: false, archive: false }
-      }
-      await this.closeBatchCot(nonRecoverableItems, 'interrupted', { notice: err.message })
-      for (const item of nonRecoverableItems) {
-        this.registry.claimActiveTurn(item.activeTurn)
-        item.activeTurn.reactionRemoved = true
-        if (item.activeTurn !== targetTurn && item.activeTurn.reactionId) {
-          await transport
-            .removeReaction(item.msg.messageId, item.activeTurn.reactionId)
-            .catch(() => {})
-        }
-      }
-      const fallbackTurn = nonRecoverableItems[nonRecoverableItems.length - 1]!.activeTurn
-      await this.deliverInterruptedTurnCleanup({
-        transport,
-        turn: fallbackTurn,
-        intermediateSentCount: totalIntermediate,
-        auditSummary: err.message,
-        replyText: `${err.message}，可重新回复继续。`,
-      })
-      if (suspendedCount > 0) {
-        return { dispose: false, archive: false }
-      }
-      return { dispose, archive }
+    if (err instanceof TurnAbortedError && (err.kind === 'disposed' || err.kind === 'interrupted')) {
+      return this.handleRestartAbortFailure(input, targetCtx, err)
     }
+    const controlledAbort = this.resolveControlledAbortSpec(input, targetCtx)
+    if (controlledAbort) {
+      return this.handleControlledAbortFailure(input, targetCtx, controlledAbort)
+    }
+    return this.handleGeneralBatchError(input, targetCtx)
+  }
 
+  private computeDefaultFailureSettlement(
+    acquiredRef: AcquiredAgent | undefined,
+    routeKey: string,
+    targetTurn: ActiveTurnRecord,
+    totalIntermediate: number,
+  ): BatchSettlementDecision {
+    if (!acquiredRef) return { dispose: false, archive: false }
+    const currentBinding = this.host.store.getBinding(routeKey)
+    const isSilentFailedListener =
+      !this.shouldNotifyInterruptedTurn(targetTurn, totalIntermediate) &&
+      (acquiredRef.isNew || currentBinding?.hasReplied === false)
+    if (acquiredRef.disposeAfter || isSilentFailedListener) {
+      return { dispose: true, archive: isSilentFailedListener }
+    }
+    return { dispose: false, archive: false }
+  }
+
+  private resolveControlledAbortSpec(
+    input: HandleBatchFailureInput,
+    targetCtx: FailureTargetContext,
+  ): ControlledAbortSpec | undefined {
+    const { bot, activeTurn, batchItems, err } = input
+    const { targetMsg } = targetCtx
     const disabledScope =
       this.registry.getBatchDisabledScope(bot.id, batchItems) ??
       (err instanceof TurnAbortedError && err.kind === 'disabled'
         ? this.registry.getDisabledScope(bot.id, targetMsg.chatType, targetMsg.chatId) ?? 'group'
         : undefined)
-    const isDisabledAbort =
-      (err instanceof TurnAbortedError && err.kind === 'disabled') || Boolean(disabledScope)
-    if (isDisabledAbort) {
-      await this.closeBatchCot(batchItems, 'interrupted', {
-        notice: disabledCancelSummary(disabledScope ?? 'group', '已停止执行'),
-      })
-      let anyDisabledClaimed = false
-      for (const item of batchItems) {
-        if (this.registry.claimActiveTurn(item.activeTurn)) {
-          anyDisabledClaimed = true
-        }
+    if ((err instanceof TurnAbortedError && err.kind === 'disabled') || Boolean(disabledScope)) {
+      const scope = disabledScope ?? 'group'
+      return {
+        kind: 'disabled',
+        cotNotice: disabledCancelSummary(scope, '已停止执行'),
+        auditSummary: disabledCancelSummary(scope, '已取消当前轮次并停止执行'),
       }
-      if (anyDisabledClaimed) {
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: targetMsg.chatId,
-          ...chatName,
-          routeKey: targetDecision.routeKey,
-          ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
-          traceId: targetTurn.traceId,
-          durationMs: Date.now() - targetTurn.startedAtMs,
-          kind: 'lifecycle',
-          summary: disabledCancelSummary(
-            disabledScope ?? 'group',
-            '已取消当前轮次并停止执行',
-          ),
-        })
-      }
-      if (acquiredRef) {
-        if (acquiredRef.disposeAfter || (acquiredRef.isNew && totalIntermediate === 0)) {
-          dispose = true
-          archive = true
-        }
-      }
-      return { dispose, archive }
     }
 
     const isRecalledAbort =
       (err instanceof TurnAbortedError && err.kind === 'recalled') ||
       (batchItems.length > 0 && batchItems.every((item) => this.registry.isTurnRecalled(bot.id, item)))
     if (isRecalledAbort) {
-      await this.closeBatchCot(batchItems, 'interrupted', {
-        notice: '原消息已撤回，已取消执行',
-      })
-      let anyRecalledClaimed = false
-      for (const item of batchItems) {
-        if (this.registry.isTurnRecalled(bot.id, item)) {
-          item.activeTurn.reactionRemoved = true
-        }
-        if (this.registry.claimActiveTurn(item.activeTurn)) {
-          anyRecalledClaimed = true
-        }
+      return {
+        kind: 'recalled',
+        cotNotice: '原消息已撤回，已取消执行',
+        auditSummary:
+          batchItems.length > 1
+            ? '批次中存在已撤回消息，已取消当前轮次并停止执行'
+            : '原消息已撤回，已取消当前轮次并停止执行',
       }
-      if (anyRecalledClaimed) {
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: targetMsg.chatId,
-          ...chatName,
-          routeKey: targetDecision.routeKey,
-          ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
-          traceId: targetTurn.traceId,
-          durationMs: Date.now() - targetTurn.startedAtMs,
-          kind: 'lifecycle',
-          summary:
-            batchItems.length > 1
-              ? '批次中存在已撤回消息，已取消当前轮次并停止执行'
-              : '原消息已撤回，已取消当前轮次并停止执行',
-        })
-      }
-      if (acquiredRef) {
-        if (acquiredRef.disposeAfter || (acquiredRef.isNew && totalIntermediate === 0)) {
-          dispose = true
-          archive = true
-        }
-      }
-      return { dispose, archive }
     }
 
     const isUserCancelledByCommand =
       batchItems.some((item) => this.registry.isTurnUserCancelled(item)) ||
       Boolean(activeTurn.cancelledByUser)
-    const isUserCancelledAbort =
-      isUserCancelledByCommand || (err instanceof TurnAbortedError && err.kind === 'user')
-    if (isUserCancelledAbort) {
-      await this.closeBatchCot(batchItems, 'interrupted', { notice: '任务已手动停止' })
-      let anyUserCancelledClaimed = false
-      for (const item of batchItems) {
-        if (this.registry.claimActiveTurn(item.activeTurn)) {
-          anyUserCancelledClaimed = true
-        }
+    if (isUserCancelledByCommand || (err instanceof TurnAbortedError && err.kind === 'user')) {
+      return {
+        kind: 'user',
+        cotNotice: '任务已手动停止',
+        auditSummary: '用户手动停止，已取消当前轮次并停止执行',
+        notifyExternalCancel: !isUserCancelledByCommand,
       }
-      if (anyUserCancelledClaimed) {
-        this.host.store.recordEvent({
-          botId: bot.id,
-          chatId: targetMsg.chatId,
-          ...chatName,
-          routeKey: targetDecision.routeKey,
-          ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
-          traceId: targetTurn.traceId,
-          durationMs: Date.now() - targetTurn.startedAtMs,
-          kind: 'lifecycle',
-          summary: '用户手动停止，已取消当前轮次并停止执行',
-        })
-        if (
-          !isUserCancelledByCommand &&
-          this.shouldNotifyInterruptedTurn(targetTurn, totalIntermediate)
-        ) {
-          await transport
-            .sendReply({
-              chatId: targetMsg.chatId,
-              replyToMessageId: targetMsg.replyAnchorMessageId || targetMsg.messageId,
-              replyMode: targetDecision.replyMode,
-              text: '本轮执行已被手动停止，可重新回复继续。',
-            })
-            .catch(() => {
-              // Best-effort notice for externally cancelled turns.
-            })
-        }
+    }
+    return undefined
+  }
+
+  private async handleRestartAbortFailure(
+    input: HandleBatchFailureInput,
+    targetCtx: FailureTargetContext,
+    err: TurnAbortedError,
+  ): Promise<BatchSettlementDecision> {
+    const { transport, batchItems } = input
+    const { targetTurn, totalIntermediate, defaultSettlement } = targetCtx
+    const nonRecoverableItems: QueuedWorkerTurnItem[] = []
+    const newlySuspendedItems: QueuedWorkerTurnItem[] = []
+    const nowMs = Date.now()
+    let suspendedCount = 0
+
+    for (const item of batchItems) {
+      if (item.activeTurn.settled) {
+        if (item.activeTurn.status === 'interrupted') suspendedCount += 1
+        continue
       }
-      if (acquiredRef) {
-        if (acquiredRef.disposeAfter || (acquiredRef.isNew && totalIntermediate === 0)) {
-          dispose = true
-          archive = true
-        }
+      if (canAutoResumePendingTurn(item.activeTurn, nowMs, { phase: 'shutdown' })) {
+        this.registry.suspendSingleTurnForRestart(item.activeTurn, nowMs)
+        newlySuspendedItems.push(item)
+        suspendedCount += 1
+      } else {
+        nonRecoverableItems.push(item)
       }
-      return { dispose, archive }
     }
 
-    let anyClaimed = false
-    for (const item of batchItems) {
-      if (this.registry.claimActiveTurn(item.activeTurn)) anyClaimed = true
+    if (newlySuspendedItems.length > 0) {
+      await Promise.all(
+        newlySuspendedItems.map(async (item) => {
+          if (!item.activeTurn.cotController && !item.activeTurn.cotId) return
+          await this.closeTurnCot(item.activeTurn, 'done', {
+            notice: '服务重启中，将自动恢复执行',
+            timeoutMs: 1_500,
+          })
+          if (!item.activeTurn.cotController && !item.activeTurn.cotId) {
+            this.registry.persistActiveTurn(item.activeTurn, { force: true })
+          }
+        }),
+      )
     }
-    if (!anyClaimed) return { dispose, archive }
+    if (nonRecoverableItems.length === 0) {
+      return { dispose: false, archive: false }
+    }
+
+    await this.closeBatchCot(nonRecoverableItems, 'interrupted', { notice: err.message })
+    for (const item of nonRecoverableItems) {
+      this.registry.claimActiveTurn(item.activeTurn)
+      item.activeTurn.reactionRemoved = true
+      if (item.activeTurn !== targetTurn && item.activeTurn.reactionId) {
+        await transport
+          .removeReaction(item.msg.messageId, item.activeTurn.reactionId)
+          .catch(() => {
+            // Best-effort reaction cleanup on interrupted non-target items.
+          })
+      }
+    }
+    const fallbackTurn = nonRecoverableItems[nonRecoverableItems.length - 1]!.activeTurn
+    await this.deliverInterruptedTurnCleanup({
+      transport,
+      turn: fallbackTurn,
+      intermediateSentCount: totalIntermediate,
+      auditSummary: err.message,
+      replyText: `${err.message}，可重新回复继续。`,
+    })
+    return suspendedCount > 0 ? { dispose: false, archive: false } : defaultSettlement
+  }
+
+  private async handleControlledAbortFailure(
+    input: HandleBatchFailureInput,
+    targetCtx: FailureTargetContext,
+    spec: ControlledAbortSpec,
+  ): Promise<BatchSettlementDecision> {
+    const { bot, transport, resolvedChatName, batchItems, acquiredRef, trackedSessionId } = input
+    const { targetTurn, targetMsg, targetDecision, totalIntermediate, defaultSettlement } =
+      targetCtx
+
+    await this.closeBatchCot(batchItems, 'interrupted', { notice: spec.cotNotice })
+    if (spec.kind === 'recalled') {
+      for (const item of batchItems) {
+        if (this.registry.isTurnRecalled(bot.id, item)) {
+          item.activeTurn.reactionRemoved = true
+        }
+      }
+    }
+    const anyClaimed = this.claimBatchActiveTurns(batchItems)
+    if (anyClaimed) {
+      this.host.store.recordEvent({
+        botId: bot.id,
+        chatId: targetMsg.chatId,
+        ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+        routeKey: targetDecision.routeKey,
+        ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
+        traceId: targetTurn.traceId,
+        durationMs: Date.now() - targetTurn.startedAtMs,
+        kind: 'lifecycle',
+        summary: spec.auditSummary,
+      })
+      if (
+        spec.kind === 'user' &&
+        spec.notifyExternalCancel &&
+        this.shouldNotifyInterruptedTurn(targetTurn, totalIntermediate)
+      ) {
+        await transport
+          .sendReply({
+            chatId: targetMsg.chatId,
+            replyToMessageId: targetMsg.replyAnchorMessageId || targetMsg.messageId,
+            replyMode: targetDecision.replyMode,
+            text: '本轮执行已被手动停止，可重新回复继续。',
+          })
+          .catch(() => {
+            // Best-effort notice for externally cancelled turns.
+          })
+      }
+    }
+    if (acquiredRef && (acquiredRef.disposeAfter || (acquiredRef.isNew && totalIntermediate === 0))) {
+      return { dispose: true, archive: true }
+    }
+    return defaultSettlement
+  }
+
+  private async handleGeneralBatchError(
+    input: HandleBatchFailureInput,
+    targetCtx: FailureTargetContext,
+  ): Promise<BatchSettlementDecision> {
+    const { bot, transport, msg, resolvedChatName, batchItems, trackedSessionId, err } = input
+    const { latestItem, targetTurn, targetMsg, targetDecision, totalIntermediate, defaultSettlement } =
+      targetCtx
+    if (!this.claimBatchActiveTurns(batchItems)) return defaultSettlement
 
     const errorMsg = err instanceof Error ? err.message : String(err)
     await this.closeBatchCot(
@@ -1002,13 +1234,16 @@ export class TurnReplyDelivery {
     this.host.ctx.logger.error(
       `[workmate][trace=${targetTurn.traceId}][bot=${bot.id}][msg=${targetMsg.messageId}] turn handling failed: ${errorMsg}`,
     )
+
     if (err instanceof TurnAbortedError) {
       for (const item of batchItems) {
         item.activeTurn.reactionRemoved = true
         if (item.activeTurn !== targetTurn && item.activeTurn.reactionId) {
           await transport
             .removeReaction(item.msg.messageId, item.activeTurn.reactionId)
-            .catch(() => {})
+            .catch(() => {
+              // Best-effort reaction cleanup on aborted non-target items.
+            })
         }
       }
       await this.deliverInterruptedTurnCleanup({
@@ -1018,48 +1253,51 @@ export class TurnReplyDelivery {
         auditSummary: errorMsg,
         replyText: `${errorMsg}，可重新回复继续。`,
       })
-    } else {
-      const failSender = this.hydrator.resolveTelemetrySender(
-        bot.id,
-        transport,
-        targetMsg,
-        latestItem?.senderName ?? targetTurn.senderName,
-      )
-      this.host.store.recordMetric({
-        botId: bot.id,
-        chatId: msg.chatId,
-        chatType: targetMsg.chatType,
-        ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
-        trigger: targetDecision.trigger,
-        ...(targetDecision.listenerName ? { listenerName: targetDecision.listenerName } : {}),
-        agentPreset: targetDecision.agentPreset,
-        ...(targetDecision.model ? { model: targetDecision.model } : {}),
-        ...failSender,
-        kind: 'error',
-        latencyMs: Math.max(0, Date.now() - targetTurn.startedAtMs),
-      })
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        ...chatName,
-        routeKey: targetDecision.routeKey,
-        ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
-        traceId: targetTurn.traceId,
-        kind: 'error',
-        summary: errorMsg,
-      })
-      if (this.shouldNotifyInterruptedTurn(targetTurn, totalIntermediate)) {
-        await transport
-          .sendReply({
-            chatId: msg.chatId,
-            replyToMessageId: targetMsg.replyAnchorMessageId || targetMsg.messageId,
-            replyMode: targetDecision.replyMode,
-            text: `执行异常：${errorMsg}`,
-          })
-          .catch(() => {})
-      }
+      return defaultSettlement
     }
-    return { dispose, archive }
+
+    const failSender = this.hydrator.resolveTelemetrySender(
+      bot.id,
+      transport,
+      targetMsg,
+      latestItem?.senderName ?? targetTurn.senderName,
+    )
+    this.host.store.recordMetric({
+      botId: bot.id,
+      chatId: msg.chatId,
+      chatType: targetMsg.chatType,
+      ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
+      trigger: targetDecision.trigger,
+      ...(targetDecision.listenerName ? { listenerName: targetDecision.listenerName } : {}),
+      agentPreset: targetDecision.agentPreset,
+      ...(targetDecision.model ? { model: targetDecision.model } : {}),
+      ...failSender,
+      kind: 'error',
+      latencyMs: Math.max(0, Date.now() - targetTurn.startedAtMs),
+    })
+    this.host.store.recordEvent({
+      botId: bot.id,
+      chatId: msg.chatId,
+      ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+      routeKey: targetDecision.routeKey,
+      ...(trackedSessionId ? { sessionId: trackedSessionId } : {}),
+      traceId: targetTurn.traceId,
+      kind: 'error',
+      summary: errorMsg,
+    })
+    if (this.shouldNotifyInterruptedTurn(targetTurn, totalIntermediate)) {
+      await transport
+        .sendReply({
+          chatId: msg.chatId,
+          replyToMessageId: targetMsg.replyAnchorMessageId || targetMsg.messageId,
+          replyMode: targetDecision.replyMode,
+          text: `执行异常：${errorMsg}`,
+        })
+        .catch(() => {
+          // Best-effort error notice to Feishu when reply delivery itself may fail.
+        })
+    }
+    return defaultSettlement
   }
 
   private async formatReplyModelLabel(
