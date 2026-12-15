@@ -119,7 +119,7 @@ const AGY_FALLBACK_MODELS: readonly CatalogModelEntry[] = [
   },
 ]
 
-/** Aliases exposed by claude-agent-acp@0.109.0 through the `model` & `effort` session config options. */
+/** Aliases exposed by claude-agent-acp@0.117.1 through the `model` & `effort` session config options. */
 const CLAUDE_CODE_FALLBACK_MODELS: readonly CatalogModelEntry[] = [
   { id: 'default', name: 'Default (recommended)', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { id: 'opus', name: 'Opus 5.5', reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
@@ -255,7 +255,7 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     command: 'npx',
     cliCommandAliases: ['claude', 'claude-code', 'claude-agent-acp'],
     ambientSessionEnvKeys: ['CLAUDE_SESSION_ID'],
-    args: ['-y', '@agentclientprotocol/claude-agent-acp@0.109.0'],
+    args: ['-y', '@agentclientprotocol/claude-agent-acp@0.117.1'],
     env: {},
     stripSshEnv: false,
     defaultModel: 'default',

@@ -1634,82 +1634,135 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     await pool.disposeAll()
   })
 
-  it('bumps ACP_POOL_PROTOCOL_VERSION to 7 and soft-drains reclaimed v6 pools across hot-reload', async () => {
-    expect(ACP_POOL_PROTOCOL_VERSION).toBe(7)
-    const fakeHome = makeTempDir('agy-v6-to-v7-')
+  it('bumps ACP_POOL_PROTOCOL_VERSION to 8 and soft-drains reclaimed v7 pools across hot-reload', async () => {
+    expect(ACP_POOL_PROTOCOL_VERSION).toBe(8)
+    const fakeHome = makeTempDir('agy-v7-to-v8-')
     const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
-    const v6Clients: FakePoolClient[] = []
+    const v7Clients: FakePoolClient[] = []
     const warnings: string[] = []
-    const handoffScopeKey = `scope-v6-to-v7-${Date.now()}`
+    const handoffScopeKey = `scope-v7-to-v8-${Date.now()}`
 
-    let markV6Closed!: () => void
-    const v6Closed = new Promise<void>((resolve) => {
-      markV6Closed = resolve
+    let markV7Closed!: () => void
+    const v7Closed = new Promise<void>((resolve) => {
+      markV7Closed = resolve
     })
-    const v6Pool = new AcpRuntimePool({
+    const v7Pool = new AcpRuntimePool({
       spec: agySpec,
-      instanceScopeKey: '/tmp/dsh-v6-to-v7/external-agents',
+      instanceScopeKey: '/tmp/dsh-v7-to-v8/external-agents',
       idleEvictMs: 60_000,
       clientFactory: (opts) => {
         const client = new FakePoolClient(opts)
         const origClose = client.close.bind(client)
         client.close = async () => {
           await origClose()
-          markV6Closed()
+          markV7Closed()
         }
-        v6Clients.push(client)
+        v7Clients.push(client)
         return client
       },
     })
-    // Simulate a live v6 pool from v0.1.101 being reclaimed by v7 during plugin hot-reload.
-    ;(v6Pool as { protocolVersion: number }).protocolVersion = 6
+    // Simulate a live v7 pool being reclaimed by v8 during plugin hot-reload.
+    ;(v7Pool as { protocolVersion: number }).protocolVersion = 7
 
-    let markV6Disposed!: () => void
-    const v6Disposed = new Promise<void>((resolve) => {
-      markV6Disposed = resolve
+    let markV7Disposed!: () => void
+    const v7Disposed = new Promise<void>((resolve) => {
+      markV7Disposed = resolve
     })
-    const origDisposeAll = v6Pool.disposeAll.bind(v6Pool)
-    v6Pool.disposeAll = async () => {
+    const origDisposeAll = v7Pool.disposeAll.bind(v7Pool)
+    v7Pool.disposeAll = async () => {
       await origDisposeAll()
-      markV6Disposed()
+      markV7Disposed()
     }
 
-    const activeV6 = await v6Pool.openSession(undefined, { cwd: '/workspace/v6' })
-    expect(v6Clients).toHaveLength(1)
+    const activeV7 = await v7Pool.openSession(undefined, { cwd: '/workspace/v7' })
+    expect(v7Clients).toHaveLength(1)
 
-    // 1. Verify createAcpRuntime does NOT pin v6 in place; it upgrades v6 -> v7 and logs the transition.
-    stashAcpPoolForHotReload(handoffScopeKey, 'agy', v6Pool)
-    const runtimeV7 = createAcpRuntime(agySpec, {
+    // 1. Verify createAcpRuntime does NOT pin v7 in place; it upgrades v7 -> v8 and logs the transition.
+    stashAcpPoolForHotReload(handoffScopeKey, 'agy', v7Pool)
+    const runtimeV8 = createAcpRuntime(agySpec, {
       dataDir: fakeHome,
       handoffScopeKey,
       onWarn: (msg) => warnings.push(msg),
     })
     try {
-      expect(runtimeV7.upgradedPoolAcrossHotReload).toBe(true)
+      expect(runtimeV8.upgradedPoolAcrossHotReload).toBe(true)
       expect(
-        warnings.some((m) => m.includes('retiring legacy ACP pool "agy" across hot-reload upgrade (v6 -> v7)')),
+        warnings.some((m) => m.includes('retiring legacy ACP pool "agy" across hot-reload upgrade (v7 -> v8)')),
       ).toBe(true)
-      expect(v6Clients[0]!.closed).toBe(false)
-      expect(v6Pool.isDisposed).toBe(false)
+      expect(v7Clients[0]!.closed).toBe(false)
+      expect(v7Pool.isDisposed).toBe(false)
 
-      // 2. v6 satisfies predVersion >= 3, so it enters soft-retire mode and supports lossless soft-borrowing
-      // while the active v6 session finishes.
-      const borrowed = await v6Pool.openSessionOnRetiringEntry(undefined, { cwd: '/workspace/v6-borrow' })
+      // 2. v7 soft-retires by key and supports lossless soft-borrowing while the active session finishes.
+      const borrowed = await v7Pool.openSessionOnRetiringEntry(undefined, { cwd: '/workspace/v7-borrow' })
       expect(borrowed).toBeDefined()
       expect(borrowed!.borrowedFromRetiring).toBe(true)
-      expect(v6Clients[0]!.activeSessionCount).toBe(2)
+      expect(v7Clients[0]!.activeSessionCount).toBe(2)
 
       await borrowed!.release()
-      expect(v6Clients[0]!.closed).toBe(false)
+      expect(v7Clients[0]!.closed).toBe(false)
 
-      await activeV6.release()
-      await Promise.all([v6Closed, v6Disposed])
-      expect(v6Clients[0]!.closed).toBe(true)
-      expect(v6Pool.isDisposed).toBe(true)
+      await activeV7.release()
+      await Promise.all([v7Closed, v7Disposed])
+      expect(v7Clients[0]!.closed).toBe(true)
+      expect(v7Pool.isDisposed).toBe(true)
     } finally {
-      await runtimeV7.dispose?.()
+      await runtimeV8.dispose?.()
       await resetGlobalRuntimeHandoffForTest()
     }
+  })
+
+  it('drains a minimal predecessor stub without retireAllEntriesByKey directly via retireAllEntries/disposeAll without polling', async () => {
+    const fakeHome = makeTempDir('agy-minimal-stub-')
+    const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
+    let resolveRetire!: () => void
+    let retireMode: string | undefined
+    let disposeCalls = 0
+    const minimalStub = {
+      protocolVersion: 5,
+      get isDisposed() {
+        return disposeCalls > 0
+      },
+      hasActiveWork: () => disposeCalls === 0,
+      retireAllEntries: async (mode?: string) => {
+        retireMode = mode
+        await new Promise<void>((resolve) => {
+          resolveRetire = resolve
+        })
+      },
+      disposeAll: async () => {
+        disposeCalls += 1
+      },
+    } as unknown as AcpRuntimePool
+
+    const spawned: FakePoolClient[] = []
+    const pool = new AcpRuntimePool({
+      spec: agySpec,
+      instanceScopeKey: '/tmp/dsh-minimal-stub/external-agents',
+      idleEvictMs: 60_000,
+      predecessorPool: minimalStub,
+      clientFactory: (opts) => {
+        const c = new FakePoolClient(opts)
+        spawned.push(c)
+        return c
+      },
+    })
+
+    let openedSettled = false
+    const openTask = pool.openSession(undefined, { cwd: '/workspace/after-stub' }).then((s) => {
+      openedSettled = true
+      return s
+    })
+    await Promise.resolve()
+    expect(retireMode).toBe('hard')
+    expect(openedSettled).toBe(false)
+    expect(spawned).toHaveLength(0)
+
+    resolveRetire()
+    const session = await openTask
+    expect(disposeCalls).toBe(1)
+    expect(spawned).toHaveLength(1)
+    await session.release()
+    await pool.disposeAll()
   })
 
   it('enforces softBorrowMaxWindowMs without resetting retiredAtMs on repeated soft retirements so retiring processes never livelock', async () => {

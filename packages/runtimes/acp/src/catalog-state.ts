@@ -79,14 +79,20 @@ export function mergeConfigOptionsSnapshot(
               : m
           })
         : current.models
+    const modelConfigOptionId = updated.modelConfigOptionId ?? current.modelConfigOptionId
+    const modeConfigOptionId = updated.modeConfigOptionId ?? current.modeConfigOptionId
     return {
       ...current,
       ...fallbackPatch,
       models: mergedModels,
+      modes: updated.modes.length > 0 ? updated.modes : current.modes,
       thoughtLevels: updated.thoughtLevels,
       currentModelId: updated.currentModelId ?? fallbackPatch.currentModelId ?? current.currentModelId,
+      currentModeId: updated.currentModeId ?? fallbackPatch.currentModeId ?? current.currentModeId,
       currentThoughtLevel: updated.currentThoughtLevel ?? fallbackPatch.currentThoughtLevel,
+      ...(modelConfigOptionId ? { modelConfigOptionId } : {}),
       thoughtConfigOptionId: updated.thoughtConfigOptionId,
+      ...(modeConfigOptionId ? { modeConfigOptionId } : {}),
     }
   }
   return { ...current, ...fallbackPatch }

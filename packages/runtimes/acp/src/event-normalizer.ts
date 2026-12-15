@@ -13,12 +13,16 @@ import type {
   AcpActiveToolCall,
   AcpAgentCapabilities,
   AcpAuthMethod,
+  AcpAuthStatusSnapshot,
   AcpCatalogSnapshot,
   AcpInitializeResult,
   AcpModeInfo,
   AcpModelInfo,
   AcpPermissionOption,
   AcpPermissionRequest,
+  AcpQuotaMeter,
+  AcpQuotaPool,
+  AcpQuotaSnapshot,
   AcpSteeringMode,
   AcpThoughtLevelInfo,
   AcpTokenUsage,
@@ -88,28 +92,42 @@ export function addAcpTokenUsage(
   }
 }
 
+function isCapabilityEnabled(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== false
+}
+
 export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
   const root = asRecord(result) ?? {}
   const caps = asRecord(root.agentCapabilities) ?? {}
   const sessionCaps = asRecord(caps.sessionCapabilities)
   const promptCaps = asRecord(caps.promptCapabilities)
+  const authCaps = asRecord(caps.auth)
   const resume: AcpAgentCapabilities['resume'] = !sessionCaps
     ? 'unknown'
-    : sessionCaps.resume !== undefined && sessionCaps.resume !== null && sessionCaps.resume !== false
+    : isCapabilityEnabled(sessionCaps.resume)
       ? 'supported'
       : 'unsupported'
 
-  const closeSession = Boolean(
-    sessionCaps &&
-      sessionCaps.close !== undefined &&
-      sessionCaps.close !== null &&
-      sessionCaps.close !== false,
-  )
+  const closeSession = Boolean(sessionCaps && isCapabilityEnabled(sessionCaps.close))
+  const sessionOptions = Boolean(sessionCaps && isCapabilityEnabled(sessionCaps.options))
+  const setTitle = Boolean(sessionCaps && isCapabilityEnabled(sessionCaps.title))
+  const authStatus = Boolean(authCaps && isCapabilityEnabled(authCaps.status))
+  const quota = isCapabilityEnabled(caps.quota)
+
+  let systemPrompt: 'none' | 'append' | 'override' = 'none'
+  if (sessionCaps && isCapabilityEnabled(sessionCaps.systemPrompt)) {
+    const sysPromptRec = asRecord(sessionCaps.systemPrompt)
+    const sysPromptMode = asRecord(sysPromptRec?.mode)
+    systemPrompt =
+      isCapabilityEnabled(sysPromptMode?.override) || isCapabilityEnabled(sysPromptRec?.override)
+        ? 'override'
+        : 'append'
+  }
 
   const authMethods: AcpAuthMethod[] = []
   for (const raw of Array.isArray(root.authMethods) ? root.authMethods : []) {
     const m = asRecord(raw)
-    const id = asString(m?.id)
+    const id = asString(m?.methodId) ?? asString(m?.id)
     if (!m || !id) continue
     authMethods.push({
       id,
@@ -138,11 +156,84 @@ export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
       promptImage: promptCaps?.image === true,
       ...(closeSession ? { closeSession: true } : {}),
       ...(steering !== 'none' ? { steering } : {}),
+      ...(sessionOptions ? { sessionOptions: true } : {}),
+      ...(systemPrompt !== 'none' ? { systemPrompt } : {}),
+      ...(setTitle ? { setTitle: true } : {}),
+      ...(authStatus ? { authStatus: true } : {}),
+      ...(quota ? { quota: true } : {}),
     },
     authMethods,
     ...(info ? { agentInfo: { name: asString(info.name), version: asString(info.version) } } : {}),
     raw: result,
   }
+}
+
+export function parseAcpAuthStatus(result: unknown): AcpAuthStatusSnapshot | undefined {
+  const root = asRecord(result)
+  if (!root) return undefined
+  const state = asString(root.state) ?? asString(root.status)
+  if (!state) return undefined
+  const methodId = asString(root.methodId) ?? asString(root.authMethodId)
+  const message = asString(root.message) ?? asString(root.reason)
+  return {
+    state,
+    ...(methodId ? { methodId } : {}),
+    ...(message ? { message } : {}),
+    raw: result,
+  }
+}
+
+export function parseAcpQuotaSnapshot(result: unknown): AcpQuotaSnapshot | undefined {
+  const root = asRecord(result)
+  if (!root || !Array.isArray(root.pools)) return undefined
+  const pools: AcpQuotaPool[] = []
+  for (const rawPool of root.pools) {
+    const pool = asRecord(rawPool)
+    if (!pool) continue
+    const id = asString(pool.poolId) ?? asString(pool.id)
+    if (!id) continue
+    const meters: AcpQuotaMeter[] = []
+    for (const rawMeter of Array.isArray(pool.meters) ? pool.meters : []) {
+      const m = asRecord(rawMeter)
+      if (!m) continue
+      const meterId = asString(m.meterId) ?? asString(m.id)
+      if (!meterId) continue
+      const name = asString(m.name)
+      const kind = asString(m.kind)
+      const unit = asString(m.unit)
+      const used = asNumber(m.used)
+      const limit = asNumber(m.limit)
+      const remaining = asNumber(m.remaining)
+      const utilization = asNumber(m.utilization)
+      const resetsAt = asString(m.resetsAt)
+      const windowSeconds = asNumber(m.windowSeconds)
+      const exceeded = typeof m.exceeded === 'boolean' ? m.exceeded : undefined
+      meters.push({
+        id: meterId,
+        ...(name ? { name } : {}),
+        ...(kind ? { kind } : {}),
+        ...(unit ? { unit } : {}),
+        ...(used !== undefined ? { used } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(remaining !== undefined ? { remaining } : {}),
+        ...(utilization !== undefined ? { utilization } : {}),
+        ...(resetsAt ? { resetsAt } : {}),
+        ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+        ...(exceeded !== undefined ? { exceeded } : {}),
+      })
+    }
+    const name = asString(pool.name)
+    const status = asString(pool.status)
+    const url = asString(pool.url)
+    pools.push({
+      id,
+      ...(name ? { name } : {}),
+      ...(status ? { status } : {}),
+      ...(url ? { url } : {}),
+      meters,
+    })
+  }
+  return { pools, raw: result }
 }
 
 function parseInfoList(raw: unknown, idKeys: readonly string[]): AcpModelInfo[] {
@@ -178,7 +269,7 @@ interface SelectConfigOption {
 function findSelectConfigOption(root: JsonRecord, category: string): SelectConfigOption | undefined {
   for (const entry of Array.isArray(root.configOptions) ? root.configOptions : []) {
     const opt = asRecord(entry)
-    const id = asString(opt?.id)
+    const id = asString(opt?.configId) ?? asString(opt?.id)
     if (!opt || !id || opt.category !== category || opt.type !== 'select') continue
     const currentValue = asString(opt.currentValue)
     return {
@@ -241,7 +332,7 @@ export function parseAcpCatalog(sessionResult: unknown): AcpCatalogSnapshot {
   const modelsNode = asRecord(root.models)
   const modesNode = asRecord(root.modes)
   const modelOption = findSelectConfigOption(root, 'model')
-  const modeOption = modesNode ? undefined : findSelectConfigOption(root, 'mode')
+  const modeOption = findSelectConfigOption(root, 'mode')
   const thoughtOption = findSelectConfigOption(root, 'thought_level')
 
   const legacyFlatModels = modelsNode
@@ -316,11 +407,14 @@ export function parseAcpCatalog(sessionResult: unknown): AcpCatalogSnapshot {
     models = legacyFlatModels
   }
 
-  const modes: readonly AcpModeInfo[] = modesNode
-    ? parseInfoList(modesNode.availableModes, ['id'])
-    : (modeOption?.values ?? [])
+  const modes: readonly AcpModeInfo[] =
+    modeOption && modeOption.values.length > 0
+      ? modeOption.values
+      : modesNode
+        ? parseInfoList(modesNode.availableModes, ['id'])
+        : (modeOption?.values ?? [])
   const currentModelId = modelOption?.currentValue ?? legacyCurrentModelId
-  const currentModeId = asString(modesNode?.currentModeId) ?? modeOption?.currentValue
+  const currentModeId = modeOption?.currentValue ?? asString(modesNode?.currentModeId)
   const currentThoughtLevel = thoughtOption?.currentValue
 
   return {
@@ -332,6 +426,7 @@ export function parseAcpCatalog(sessionResult: unknown): AcpCatalogSnapshot {
     ...(currentThoughtLevel ? { currentThoughtLevel } : {}),
     ...(modelOption ? { modelConfigOptionId: modelOption.id } : {}),
     ...(thoughtOption ? { thoughtConfigOptionId: thoughtOption.id } : {}),
+    ...(modeOption ? { modeConfigOptionId: modeOption.id } : {}),
   }
 }
 
@@ -398,10 +493,12 @@ export function normalizeAcpSessionUpdate(
 
 export function normalizeAcpPermissionRequest(params: unknown): AcpPermissionRequest {
   const root = asRecord(params) ?? {}
-  const toolCall = asRecord(root.toolCall)
+  const subject = asRecord(root.subject)
+  const toolCall = asRecord(subject?.toolCall) ?? asRecord(root.toolCall)
   const callId = asString(toolCall?.toolCallId) ?? asString(root.toolCallId)
   const toolName = resolveAcpPermissionToolName(toolCall)
-  const reason = asString(toolCall?.title) ?? `Agent requests permission to run ${toolName}`
+  const reason =
+    asString(root.title) ?? asString(toolCall?.title) ?? `Agent requests permission to run ${toolName}`
 
   const rawOptions = Array.isArray(root.options) ? root.options : []
   const options: AcpPermissionOption[] = []

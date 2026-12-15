@@ -303,8 +303,6 @@ export function createExternalAgentRouter(
       liveEntries.add(reclaimed)
       const sessionRuntime = routerHostBridge.resolveRuntime(reclaimed.agent.session)
       const needsUpgradeRecycle =
-        typeof (reclaimed.agent as { trySteerActiveTurn?: unknown }).trySteerActiveTurn !==
-          'function' ||
         (reclaimed.agent as { readonly envGeneration?: number }).envGeneration !==
           RUNTIME_ENV_GENERATION ||
         Boolean(sessionRuntime?.upgradedPoolAcrossHotReload)

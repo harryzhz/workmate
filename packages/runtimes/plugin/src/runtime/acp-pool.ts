@@ -47,7 +47,6 @@ const DEFAULT_DRAIN_WARN_AFTER_MS = 5_000
 const DEFAULT_UNCLAIMED_CRASH_CANCEL_GRACE_MS = 400
 const MAX_UNCLAIMED_CRASH_SESSIONS_PER_KEY = 32
 const UNCLAIMED_CRASH_SESSION_TTL_MS = 30 * 60_000
-const LEGACY_PREDECESSOR_POLL_MS = 100
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
 
 /**
@@ -65,10 +64,13 @@ const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
  * immediately, and tracks/cancels unclaimed crashed sessions on replacement boot;
  * v7 tracks `pendingOpenCount` across session handshakes, eliminates pre-open
  * microtask windows in `openSession()` so cold/idle entries cannot be prematurely
- * closed or orphaned mid-handshake, and unifies busy checks via `isEntryBusy()`)
+ * closed or orphaned mid-handshake, and unifies busy checks via `isEntryBusy()`;
+ * v8 aligns ACP v1.38.0 client capabilities/error codes/`$/cancel_request`
+ * permission cancellation/`session/options` fast catalog probe and drops <=v4
+ * predecessor polling shims)
  * so older pools drain gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 7
+export const ACP_POOL_PROTOCOL_VERSION = 8
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain
@@ -155,8 +157,6 @@ export interface AcpRuntimePoolOptions {
    * child processes on the same isolated `--app-data-dir`.
    */
   readonly predecessorPool?: AcpRuntimePool
-  /** Configured profile IDs to proactively retire on a legacy predecessor pool. */
-  readonly knownProfileIds?: readonly string[]
 }
 
 interface PoolEntry {
@@ -276,13 +276,10 @@ export class AcpRuntimePool {
   private readonly unclaimedCrashSessions = new Map<string, Map<string, UnclaimedCrashSession>>()
   private readonly openingSessions = new Set<string>()
   private predecessorPool?: AcpRuntimePool
-  private predecessorRetireMode: EntryRetireMode = 'hard'
   private predecessorAttachedAtMs?: number
   private readonly predecessorDrainsByKey = new Map<string, Promise<void>>()
   private readonly predecessorRetiredAtByKey = new Map<string, number>()
-  private legacyPredecessorDrain?: Promise<void>
-  private predecessorPollTimer?: ReturnType<typeof setTimeout>
-  private wakePredecessorPoll?: () => void
+  private predecessorFallbackDrain?: Promise<void>
   private readonly disposeAbort = new AbortController()
   private disposed = false
 
@@ -309,7 +306,7 @@ export class AcpRuntimePool {
     this.probeCatalogFn = options.probeCatalogFn ?? ((opts) => AcpRuntimeClient.probeCatalog(opts))
     this.launchPlanResolver = options.launchPlanResolver ?? resolveRuntimeLaunchPlan
     if (options.predecessorPool && !options.predecessorPool.isDisposed) {
-      this.attachPredecessorPool(options.predecessorPool, options.knownProfileIds ?? [])
+      this.attachPredecessorPool(options.predecessorPool)
     }
   }
 
@@ -326,7 +323,7 @@ export class AcpRuntimePool {
   }
 
   hasActiveWork(): boolean {
-    if (this.predecessorDrainsByKey.size > 0 || this.legacyPredecessorDrain) {
+    if (this.predecessorDrainsByKey.size > 0 || this.predecessorFallbackDrain) {
       return true
     }
     if (this.predecessorPool && !this.predecessorPool.isDisposed && this.predecessorPool.hasActiveWork()) {
@@ -341,7 +338,7 @@ export class AcpRuntimePool {
   }
 
   hasActiveWorkForKey(key: string): boolean {
-    if (this.legacyPredecessorDrain || this.predecessorDrainsByKey.has(key) || this.retiring.has(key)) {
+    if (this.predecessorFallbackDrain || this.predecessorDrainsByKey.has(key) || this.retiring.has(key)) {
       return true
     }
     const entry = this.entries.get(key)
@@ -358,15 +355,10 @@ export class AcpRuntimePool {
     return false
   }
 
-  /** True while this pool is still waiting on a whole-pool legacy (<= v4) predecessor drain. */
-  hasLegacyPredecessorDrain(): boolean {
-    return Boolean(this.legacyPredecessorDrain)
-  }
-
   private getPredecessorRetiredAtMs(key: string): number | undefined {
     return (
       this.predecessorRetiredAtByKey.get(key) ??
-      (this.legacyPredecessorDrain ? this.predecessorAttachedAtMs : undefined)
+      (this.predecessorFallbackDrain ? this.predecessorAttachedAtMs : undefined)
     )
   }
 
@@ -471,7 +463,7 @@ export class AcpRuntimePool {
     while (true) {
       this.assertActiveAndNotAborted(key, signal)
 
-      if (this.predecessorDrainsByKey.has(key) || this.legacyPredecessorDrain) {
+      if (this.predecessorDrainsByKey.has(key) || this.predecessorFallbackDrain) {
         const predStep = await this.waitOrBorrowPredecessor(
           key,
           profile,
@@ -566,11 +558,7 @@ export class AcpRuntimePool {
           ) => Promise<OpenedPooledSession | undefined>
         }
       | undefined
-    if (
-      pred &&
-      this.predecessorRetireMode === 'soft' &&
-      typeof pred.openSessionOnRetiringEntry === 'function'
-    ) {
+    if (pred && typeof pred.openSessionOnRetiringEntry === 'function') {
       const nowMs = Date.now()
       if (this.isPredecessorSoftBorrowBudgetExhausted(key, nowMs)) {
         const retiredAtMs = this.getPredecessorRetiredAtMs(key)
@@ -686,8 +674,8 @@ export class AcpRuntimePool {
    */
   async retireAllEntries(mode: EntryRetireMode = 'hard'): Promise<void> {
     const tasks = [...this.retireAllEntriesByKey(mode).values()]
-    if (this.legacyPredecessorDrain) {
-      tasks.push(this.legacyPredecessorDrain)
+    if (this.predecessorFallbackDrain) {
+      tasks.push(this.predecessorFallbackDrain)
     }
     await Promise.all(tasks)
   }
@@ -695,18 +683,12 @@ export class AcpRuntimePool {
   async disposeAll(): Promise<void> {
     this.disposed = true
     this.disposeAbort.abort(new Error(`ACP pool for "${this.spec.id}" has been disposed`))
-    if (this.predecessorPollTimer) {
-      clearTimeout(this.predecessorPollTimer)
-      this.predecessorPollTimer = undefined
-    }
-    this.wakePredecessorPoll?.()
-    this.wakePredecessorPoll = undefined
     const predecessor = this.predecessorPool
     this.predecessorPool = undefined
     this.predecessorAttachedAtMs = undefined
     this.predecessorDrainsByKey.clear()
     this.predecessorRetiredAtByKey.clear()
-    this.legacyPredecessorDrain = undefined
+    this.predecessorFallbackDrain = undefined
     this.unclaimedCrashSessions.clear()
     this.openingSessions.clear()
     const current = [...this.entries.values()]
@@ -746,44 +728,33 @@ export class AcpRuntimePool {
     return this.ensureDrainPromise(entry)
   }
 
-  private attachPredecessorPool(
-    predecessor: AcpRuntimePool,
-    knownProfileIds: readonly string[],
-  ): void {
+  private async disposePredecessor(predecessor: AcpRuntimePool): Promise<void> {
+    try {
+      if (!predecessor.isDisposed) {
+        await predecessor.disposeAll().catch(() => {})
+      }
+    } finally {
+      if (this.predecessorPool === predecessor) {
+        this.predecessorPool = undefined
+        this.predecessorAttachedAtMs = undefined
+      }
+    }
+  }
+
+  private attachPredecessorPool(predecessor: AcpRuntimePool): void {
     const attachedAtMs = Date.now()
     this.predecessorPool = predecessor
     this.predecessorAttachedAtMs = attachedAtMs
-    const predVersion = (predecessor as { readonly protocolVersion?: number }).protocolVersion ?? 1
-    // v3+ pools already provide `steerTurn`, identity-shims PATH, and `rebindConfig`,
-    // so healthy running entries can be safely soft-borrowed during long-task drains.
-    this.predecessorRetireMode = predVersion >= 3 ? 'soft' : 'hard'
-
-    if (!predecessor.hasActiveWork()) {
-      this.legacyPredecessorDrain = predecessor
-        .disposeAll()
-        .catch(() => {})
-        .finally(() => {
-          if (this.predecessorPool === predecessor) {
-            this.predecessorPool = undefined
-            this.predecessorAttachedAtMs = undefined
-          }
-          this.legacyPredecessorDrain = undefined
-        })
-      return
-    }
 
     const perKeyCapable = predecessor as {
       retireAllEntriesByKey?: (mode?: EntryRetireMode) => ReadonlyMap<string, Promise<void>>
-      hasLegacyPredecessorDrain?: () => boolean
+      retireAllEntries?: (mode?: EntryRetireMode) => Promise<void>
       getEntryRetiredAtMs?: (key: string) => number | undefined
     }
-    const hasLegacyChain =
-      typeof perKeyCapable.hasLegacyPredecessorDrain === 'function' &&
-      perKeyCapable.hasLegacyPredecessorDrain()
-    if (typeof perKeyCapable.retireAllEntriesByKey === 'function' && !hasLegacyChain) {
-      const perKeyDrains = perKeyCapable.retireAllEntriesByKey(this.predecessorRetireMode)
+    if (typeof perKeyCapable.retireAllEntriesByKey === 'function') {
+      const perKeyDrains = perKeyCapable.retireAllEntriesByKey('soft')
       if (perKeyDrains.size === 0) {
-        this.legacyPredecessorDrain = this.drainLegacyPredecessorPool(predecessor, knownProfileIds)
+        void this.disposePredecessor(predecessor)
         return
       }
       const trackedTasks: Promise<void>[] = []
@@ -811,64 +782,23 @@ export class AcpRuntimePool {
         trackedTasks.push(tracked)
       }
       void Promise.allSettled(trackedTasks).finally(() => {
-        void (async () => {
-          if (!predecessor.isDisposed) {
-            await predecessor.disposeAll().catch(() => {})
-          }
-          if (this.predecessorPool === predecessor) {
-            this.predecessorPool = undefined
-            this.predecessorAttachedAtMs = undefined
-          }
-        })()
+        void this.disposePredecessor(predecessor)
       })
       return
     }
 
-    this.legacyPredecessorDrain = this.drainLegacyPredecessorPool(predecessor, knownProfileIds)
-  }
-
-  private async drainLegacyPredecessorPool(
-    predecessor: AcpRuntimePool,
-    knownProfileIds: readonly string[],
-  ): Promise<void> {
-    try {
-      if (predecessor.isDisposed) return
-      if (!predecessor.hasActiveWork()) {
-        await predecessor.disposeAll().catch(() => {})
-        return
+    // Minimal predecessor stub lacking `retireAllEntriesByKey`: retire or dispose directly.
+    const fallbackDrain: Promise<void> = (async () => {
+      if (typeof perKeyCapable.retireAllEntries === 'function') {
+        await perKeyCapable.retireAllEntries('hard').catch(() => {})
       }
-      const upgradeable = predecessor as { retireAllEntries?: (mode?: EntryRetireMode) => Promise<void> }
-      if (typeof upgradeable.retireAllEntries === 'function') {
-        await upgradeable.retireAllEntries(this.predecessorRetireMode).catch(() => {})
-      } else {
-        // Legacy (<= v0.1.44) pool: retire default and all configured profile entries
-        // gracefully via `invalidateProfile`, then wait until all surviving turns settle.
-        const profileTargets: Array<string | undefined> = [undefined, ...knownProfileIds]
-        await Promise.all(
-          profileTargets.map((pid) => predecessor.invalidateProfile(pid).catch(() => {})),
-        )
-        while (!this.disposed && !predecessor.isDisposed && predecessor.hasActiveWork()) {
-          await new Promise<void>((resolve) => {
-            this.wakePredecessorPoll = resolve
-            this.predecessorPollTimer = setTimeout(() => {
-              this.predecessorPollTimer = undefined
-              this.wakePredecessorPoll = undefined
-              resolve()
-            }, LEGACY_PREDECESSOR_POLL_MS)
-            this.predecessorPollTimer.unref?.()
-          })
-        }
+      await this.disposePredecessor(predecessor)
+    })().finally(() => {
+      if (this.predecessorFallbackDrain === fallbackDrain) {
+        this.predecessorFallbackDrain = undefined
       }
-      if (!predecessor.isDisposed) {
-        await predecessor.disposeAll().catch(() => {})
-      }
-    } finally {
-      if (this.predecessorPool === predecessor) {
-        this.predecessorPool = undefined
-        this.predecessorAttachedAtMs = undefined
-      }
-      this.legacyPredecessorDrain = undefined
-    }
+    })
+    this.predecessorFallbackDrain = fallbackDrain
   }
 
   private ensureDrainPromise(entry: PoolEntry): Promise<void> {
@@ -969,13 +899,13 @@ export class AcpRuntimePool {
     | { readonly outcome: 'retry' }
     | { readonly outcome: 'borrowed'; readonly session: OpenedPooledSession }
   > {
-    const keyDrain = this.predecessorDrainsByKey.get(key) ?? this.legacyPredecessorDrain
+    const keyDrain = this.predecessorDrainsByKey.get(key) ?? this.predecessorFallbackDrain
     if (!keyDrain) return { outcome: 'ready' }
 
     const pred = this.predecessorPool
-    const canSoftBorrow =
-      this.predecessorRetireMode === 'soft' &&
-      Boolean(pred && !pred.isDisposed && typeof pred.openSessionOnRetiringEntry === 'function')
+    const canSoftBorrow = Boolean(
+      pred && !pred.isDisposed && typeof pred.openSessionOnRetiringEntry === 'function',
+    )
 
     if (canSoftBorrow && pred) {
       if (this.isPredecessorSoftBorrowBudgetExhausted(key)) {

@@ -18,7 +18,7 @@ describe('resolveRuntimeSpecs', () => {
     expect(specs.map((s) => [s.id, s.kind, s.command, s.args])).toEqual([
       ['codex', 'codex-app-server', 'codex', ['app-server', '--stdio']],
       ['agy', 'acp', 'agy', ['acp', '--stdio']],
-      ['claude-code', 'acp', 'npx', ['-y', '@agentclientprotocol/claude-agent-acp@0.109.0']],
+      ['claude-code', 'acp', 'npx', ['-y', '@agentclientprotocol/claude-agent-acp@0.117.1']],
       ['trae', 'codex-app-server', 'traecli', ['app-server', '--listen', 'stdio://']],
     ])
     expect(specs.find((s) => s.id === 'agy')?.stripSshEnv).toBe(true)

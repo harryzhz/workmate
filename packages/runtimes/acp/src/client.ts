@@ -1,18 +1,27 @@
 import {
   JsonRpcDispatcher,
+  asRecord,
+  asString,
   isStdioProcessExitError,
   type StdioExitDiagnosticContext,
 } from '@workmate/runtime-shared-stdio'
 import { mergeConfigOptionsSnapshot, normalizeModelAndThought } from './catalog-state.js'
 import {
+  ACP_UNSUPPORTED_PROTOCOL_VERSION,
   AcpAuthError,
   AcpRpcError,
   isAuthRequired,
   isMethodNotFound,
   isResourceNotFound,
   isResumeLoadFallbackHint,
+  isUnsupportedProtocolVersion,
 } from './errors.js'
-import { parseAcpCatalog, parseAcpInitializeResult } from './event-normalizer.js'
+import {
+  parseAcpAuthStatus,
+  parseAcpCatalog,
+  parseAcpInitializeResult,
+  parseAcpQuotaSnapshot,
+} from './event-normalizer.js'
 import { AcpStdioTransport } from './stdio-transport.js'
 import {
   AcpTurnRunner,
@@ -22,16 +31,19 @@ import {
 } from './turn-runner.js'
 import type {
   AcpAgentCapabilities,
+  AcpAuthStatusSnapshot,
   AcpCatalogSnapshot,
   AcpInitializeResult,
   AcpJsonRpcMessage,
   AcpJsonRpcTransport,
   AcpPromptBlock,
+  AcpQuotaSnapshot,
   AcpRuntimeOptions,
   AcpSessionHandle,
   AcpStartOptions,
   AcpSteerResult,
   AcpSteeringMode,
+  AcpSystemPromptInput,
   AcpTransportFactoryOptions,
   AcpTurnHandlers,
   AcpTurnResult,
@@ -71,6 +83,33 @@ interface OpenedSession {
   readonly result: unknown
 }
 
+interface WireSystemPrompt {
+  readonly mode: 'append' | 'override'
+  readonly content: readonly [{ readonly type: 'text'; readonly text: string }]
+}
+
+function buildSystemPromptParam(
+  input: AcpSystemPromptInput | undefined,
+  supported: AcpAgentCapabilities['systemPrompt'],
+  logger: (message: string) => void,
+  label: string,
+): WireSystemPrompt | undefined {
+  if (!input || !input.text.trim()) return undefined
+  if (!supported || supported === 'none') return undefined
+  const requested = input.mode ?? 'append'
+  if (requested === 'override' && supported !== 'override') {
+    logger(`${label} agent does not advertise systemPrompt override; downgrading to append`)
+    return {
+      mode: 'append',
+      content: [{ type: 'text', text: input.text }],
+    }
+  }
+  return {
+    mode: requested,
+    content: [{ type: 'text', text: input.text }],
+  }
+}
+
 /**
  * Generic Agent Client Protocol (ACP) client over a stdio JSON-RPC transport.
  * Supports both single-session usage (`startOrResume` / `runTurn`) and
@@ -91,6 +130,7 @@ export class AcpRuntimeClient {
   private readonly logger: (message: string) => void
   private readonly readExitDiagnostics?: (ctx: StdioExitDiagnosticContext) => string | undefined
   private readonly onUnexpectedExit?: (event: AcpUnexpectedExitEvent) => void
+  private readonly onQuotaStatusUpdate?: (snapshot: AcpQuotaSnapshot) => void
   private readonly transportFactory: (options: AcpTransportFactoryOptions) => AcpJsonRpcTransport
   private readonly dispatcher: JsonRpcDispatcher
   private readonly turnRunner: AcpTurnRunner
@@ -102,6 +142,7 @@ export class AcpRuntimeClient {
   private closed = false
   private defaultSessionId?: string
   private lastCatalogSnapshot?: AcpCatalogSnapshot
+  private latestQuotaSnapshot?: AcpQuotaSnapshot
   private readonly sessions = new Map<string, AcpSessionState>()
   private readonly inFlightCancellations = new Map<string, Promise<void>>()
 
@@ -136,6 +177,7 @@ export class AcpRuntimeClient {
     this.logger = options.logger ?? (() => {})
     this.readExitDiagnostics = options.readExitDiagnostics
     this.onUnexpectedExit = options.onUnexpectedExit
+    this.onQuotaStatusUpdate = options.onQuotaStatusUpdate
     this.transportFactory = options.transportFactory ?? ((opts) => new AcpStdioTransport(opts))
     this.dispatcher = new JsonRpcDispatcher({
       label: this.label,
@@ -168,6 +210,16 @@ export class AcpRuntimeClient {
   /** Most recently observed catalog snapshot across all sessions on this connection. */
   get cachedCatalog(): AcpCatalogSnapshot | undefined {
     return this.lastCatalogSnapshot
+  }
+
+  /** Most recently observed quota snapshot from `quota/status` or `quota/status_update`. */
+  get cachedQuotaStatus(): AcpQuotaSnapshot | undefined {
+    return this.latestQuotaSnapshot
+  }
+
+  /** Number of currently pending interactive `session/request_permission` handlers. */
+  get pendingPermissionCount(): number {
+    return this.turnRunner.pendingPermissionCount
   }
 
   /** Result of the most recent `initialize` handshake. */
@@ -263,9 +315,7 @@ export class AcpRuntimeClient {
       state.activeTurn.beginCancelGrace?.()
       this.dispatcher.notify('session/cancel', { sessionId })
     }
-    if (this.isConnected && this.initResult?.agentCapabilities.closeSession) {
-      await this.request('session/close', { sessionId }, CLOSE_SESSION_TIMEOUT_MS).catch(() => {})
-    }
+    await this.closeRemoteSession(sessionId)
   }
 
   /**
@@ -320,10 +370,23 @@ export class AcpRuntimeClient {
     }
     if (this.closed || !this.isConnected || this.sessions.has(sessionId)) return
     this.dispatcher.notify('session/cancel', { sessionId })
-    if (this.isConnected && this.initResult?.agentCapabilities.closeSession) {
-      await this.request('session/close', { sessionId }, CLOSE_SESSION_TIMEOUT_MS).catch(() => {
-        // Non-fatal: server may already have closed or dropped an idle/cancelled session.
-      })
+    await this.closeRemoteSession(sessionId)
+  }
+
+  private async closeRemoteSession(sessionId: string): Promise<void> {
+    if (!this.isConnected || !this.initResult?.agentCapabilities.closeSession) return
+    try {
+      await this.request('session/close', { sessionId }, CLOSE_SESSION_TIMEOUT_MS)
+    } catch (err) {
+      if (isResourceNotFound(err)) {
+        // ACP v1.38+: session/close is idempotent; -32002 indicates the session is already closed.
+        return
+      }
+      this.logger(
+        `${this.label} session/close(${sessionId}) failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      )
     }
   }
 
@@ -340,6 +403,29 @@ export class AcpRuntimeClient {
   async setMode(modeId: string): Promise<void> {
     if (!this.defaultSessionId) return
     await this.setModeForSession(this.defaultSessionId, modeId)
+  }
+
+  async setTitle(title: string): Promise<void> {
+    if (!this.defaultSessionId) return
+    await this.setTitleForSession(this.defaultSessionId, title)
+  }
+
+  async getAuthStatus(): Promise<AcpAuthStatusSnapshot | undefined> {
+    const init = await this.initialize()
+    if (!init.agentCapabilities.authStatus) return undefined
+    const raw = await this.request('auth/status', {})
+    return parseAcpAuthStatus(raw)
+  }
+
+  async getQuotaStatus(): Promise<AcpQuotaSnapshot | undefined> {
+    const init = await this.initialize()
+    if (!init.agentCapabilities.quota) return undefined
+    const raw = await this.request('quota/status', {})
+    const snapshot = parseAcpQuotaSnapshot(raw)
+    if (snapshot) {
+      this.latestQuotaSnapshot = snapshot
+    }
+    return snapshot
   }
 
   async runTurn(
@@ -372,6 +458,7 @@ export class AcpRuntimeClient {
     this.authenticatedMethodId = undefined
     this.authPromise = undefined
     this.defaultSessionId = undefined
+    this.latestQuotaSnapshot = undefined
     this.abortAllActiveTurns()
     this.sessions.clear()
     this.inFlightCancellations.clear()
@@ -384,12 +471,42 @@ export class AcpRuntimeClient {
   static async probeCatalog(options: AcpRuntimeOptions): Promise<AcpCatalogSnapshot> {
     const client = new AcpRuntimeClient(options)
     try {
+      const fastCatalog = await client.tryProbeViaSessionOptions()
+      if (fastCatalog) return fastCatalog
       const handle = await client.openSession()
       const snap = handle.catalog ?? { models: [], modes: [] }
       await handle.close().catch(() => {})
       return snap
     } finally {
       await client.close()
+    }
+  }
+
+  private async tryProbeViaSessionOptions(): Promise<AcpCatalogSnapshot | undefined> {
+    const init = await this.initialize()
+    if (!init.agentCapabilities.sessionOptions) return undefined
+    const params = {
+      cwd: this.cwd,
+      ...(this.defaultSessionMeta ? { _meta: this.defaultSessionMeta } : {}),
+    }
+    try {
+      const raw = await this.withAutoAuthFallback(
+        init,
+        this.defaultAuthMethodId,
+        'session/options probe',
+        () => this.request('session/options', params),
+      )
+      const parsed = parseAcpCatalog(raw)
+      const snap: AcpCatalogSnapshot =
+        init.authMethods.length > 0 ? { ...parsed, authMethods: init.authMethods } : parsed
+      this.lastCatalogSnapshot = snap
+      return snap
+    } catch (err) {
+      if (isMethodNotFound(err)) {
+        this.logger(`${this.label} session/options returned -32601; falling back to session/new probe`)
+        return undefined
+      }
+      throw err
     }
   }
 
@@ -406,20 +523,39 @@ export class AcpRuntimeClient {
     transport.onClose((err) => this.handleTransportClosed(transport, err))
 
     try {
-      const raw = await this.request(
-        'initialize',
-        {
-          protocolVersion: 1,
-          clientCapabilities: {
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
+      let raw: unknown
+      try {
+        raw = await this.request(
+          'initialize',
+          {
+            protocolVersion: 1,
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+            },
+            clientInfo: { name: this.clientName, version: this.clientVersion },
           },
-          clientInfo: { name: this.clientName, version: this.clientVersion },
-        },
-        Math.max(this.requestTimeoutMs, STARTUP_TIMEOUT_MS),
-      )
-      this.initResult = parseAcpInitializeResult(raw)
-      return this.initResult
+          Math.max(this.requestTimeoutMs, STARTUP_TIMEOUT_MS),
+        )
+      } catch (err) {
+        if (isUnsupportedProtocolVersion(err)) {
+          const rpcErr = err as AcpRpcError
+          throw new AcpRpcError('initialize', {
+            code: ACP_UNSUPPORTED_PROTOCOL_VERSION,
+            message: `${this.label} initialize rejected ACP protocolVersion 1 (-32022): ${rpcErr.message}`,
+            ...(rpcErr.data !== undefined ? { data: rpcErr.data } : {}),
+          })
+        }
+        throw err
+      }
+      const parsed = parseAcpInitializeResult(raw)
+      if (parsed.protocolVersion !== undefined && parsed.protocolVersion !== 1) {
+        throw new Error(
+          `${this.label} negotiated unsupported ACP protocolVersion ${parsed.protocolVersion} (expected 1)`,
+        )
+      }
+      this.initResult = parsed
+      return parsed
     } catch (err) {
       if (this.dispatcher.detach(transport)) {
         this.initResult = undefined
@@ -457,6 +593,34 @@ export class AcpRuntimeClient {
     this.authenticatedMethodId = clean
   }
 
+  private async withAutoAuthFallback<T>(
+    init: AcpInitializeResult,
+    targetAuthMethod: string | undefined,
+    actionLabel: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (targetAuthMethod && this.authenticatedMethodId !== targetAuthMethod) {
+      await this.authenticateInternal(targetAuthMethod)
+    }
+    try {
+      return await run()
+    } catch (err) {
+      const fallbackAuthMethod =
+        !targetAuthMethod && !this.authenticatedMethodId && isAuthRequired(err)
+          ? init.authMethods[0]?.id
+          : undefined
+      if (!fallbackAuthMethod) throw err
+      this.logger(
+        `${this.label} ${actionLabel} requires authentication; retrying with default authMethod "${fallbackAuthMethod}"`,
+      )
+      const fallbackTimeoutMs = INTERACTIVE_OAUTH_METHOD_RE.test(fallbackAuthMethod)
+        ? Math.min(this.requestTimeoutMs, AUTO_OAUTH_FALLBACK_TIMEOUT_MS)
+        : undefined
+      await this.authenticateInternal(fallbackAuthMethod, fallbackTimeoutMs)
+      return await run()
+    }
+  }
+
   private async openSessionState(options: AcpStartOptions): Promise<AcpSessionState> {
     if (options.sessionId) {
       const pendingCancel = this.inFlightCancellations.get(options.sessionId)
@@ -466,37 +630,29 @@ export class AcpRuntimeClient {
     }
     const init = await this.initialize()
     const targetAuthMethod = options.authMethodId?.trim() || this.defaultAuthMethodId
-    if (targetAuthMethod && this.authenticatedMethodId !== targetAuthMethod) {
-      await this.authenticateInternal(targetAuthMethod)
-    }
     const sessionCwd = options.cwd?.trim() || this.cwd
     const sessionMeta =
       options.sessionMeta && Object.keys(options.sessionMeta).length > 0
         ? options.sessionMeta
         : this.defaultSessionMeta
+    const systemPrompt = buildSystemPromptParam(
+      options.systemPrompt,
+      init.agentCapabilities.systemPrompt,
+      this.logger,
+      this.label,
+    )
     const open = (): Promise<OpenedSession> =>
       options.sessionId
-        ? this.restoreSession(options.sessionId, sessionCwd, init.agentCapabilities, sessionMeta)
-        : this.newSession(sessionCwd, sessionMeta)
+        ? this.restoreSession(
+            options.sessionId,
+            sessionCwd,
+            init.agentCapabilities,
+            sessionMeta,
+            systemPrompt,
+          )
+        : this.newSession(sessionCwd, sessionMeta, systemPrompt)
 
-    let opened: OpenedSession
-    try {
-      opened = await open()
-    } catch (err) {
-      const fallbackAuthMethod =
-        !targetAuthMethod && !this.authenticatedMethodId && isAuthRequired(err)
-          ? init.authMethods[0]?.id
-          : undefined
-      if (!fallbackAuthMethod) throw err
-      this.logger(
-        `${this.label} session open requires authentication; retrying with default authMethod "${fallbackAuthMethod}"`,
-      )
-      const fallbackTimeoutMs = INTERACTIVE_OAUTH_METHOD_RE.test(fallbackAuthMethod)
-        ? Math.min(this.requestTimeoutMs, AUTO_OAUTH_FALLBACK_TIMEOUT_MS)
-        : undefined
-      await this.authenticateInternal(fallbackAuthMethod, fallbackTimeoutMs)
-      opened = await open()
-    }
+    const opened = await this.withAutoAuthFallback(init, targetAuthMethod, 'session open', open)
 
     const parsedCatalog = parseAcpCatalog(opened.result)
     const catalogSnapshot: AcpCatalogSnapshot =
@@ -542,6 +698,7 @@ export class AcpRuntimeClient {
       setModel: (modelId: string) => this.setModelForSession(sessionId, modelId),
       setThoughtLevel: (thoughtLevel: string) => this.setThoughtLevelForSession(sessionId, thoughtLevel),
       setMode: (modeId: string) => this.setModeForSession(sessionId, modeId),
+      setTitle: (title: string) => this.setTitleForSession(sessionId, title),
       runTurn: (prompt, handlers, signal) => this.runTurnForSession(sessionId, prompt, handlers, signal),
       steerTurn: (prompt, signal) => this.steerTurnForSession(sessionId, prompt, signal),
       close: async () => {
@@ -617,12 +774,37 @@ export class AcpRuntimeClient {
   private async setModeForSession(sessionId: string, modeId: string): Promise<void> {
     const state = this.sessions.get(sessionId)
     if (!state) return
+    const configId = state.catalogSnapshot.modeConfigOptionId
+    if (configId) {
+      const res = await this.request('session/set_config_option', {
+        sessionId,
+        configId,
+        value: modeId,
+      })
+      state.catalogSnapshot = mergeConfigOptionsSnapshot(state.catalogSnapshot, res, {
+        currentModeId: modeId,
+      })
+      this.lastCatalogSnapshot = state.catalogSnapshot
+      return
+    }
     await this.request('session/set_mode', {
       sessionId,
       modeId,
     })
     state.catalogSnapshot = { ...state.catalogSnapshot, currentModeId: modeId }
     this.lastCatalogSnapshot = state.catalogSnapshot
+  }
+
+  private async setTitleForSession(sessionId: string, title: string): Promise<void> {
+    const state = this.sessions.get(sessionId)
+    if (!state) return
+    if (!this.initResult?.agentCapabilities.setTitle) return
+    const cleanTitle = title.trim()
+    if (!cleanTitle) return
+    await this.request('session/set_title', {
+      sessionId,
+      title: cleanTitle,
+    })
   }
 
   private async runTurnForSession(
@@ -666,10 +848,12 @@ export class AcpRuntimeClient {
   private async newSession(
     cwd: string,
     sessionMeta?: Readonly<Record<string, unknown>>,
+    systemPrompt?: WireSystemPrompt,
   ): Promise<OpenedSession> {
     const res = (await this.request('session/new', {
       cwd,
       mcpServers: [],
+      ...(systemPrompt ? { systemPrompt } : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     })) as { sessionId?: unknown } | undefined
     if (typeof res?.sessionId !== 'string' || res.sessionId.length === 0) {
@@ -683,11 +867,13 @@ export class AcpRuntimeClient {
     cwd: string,
     capabilities: AcpAgentCapabilities,
     sessionMeta?: Readonly<Record<string, unknown>>,
+    systemPrompt?: WireSystemPrompt,
   ): Promise<OpenedSession> {
     const params = {
       sessionId,
       cwd,
       mcpServers: [],
+      ...(systemPrompt ? { systemPrompt } : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }
     try {
@@ -715,7 +901,7 @@ export class AcpRuntimeClient {
       if (!isResourceNotFound(err)) throw err
       this.logger(`${this.label} session ${sessionId} not found; starting a new session`)
     }
-    return await this.newSession(cwd, sessionMeta)
+    return await this.newSession(cwd, sessionMeta, systemPrompt)
   }
 
   private async applyStartModel(sessionId: string, modelId: string): Promise<void> {
@@ -764,9 +950,63 @@ export class AcpRuntimeClient {
       return
     }
 
+    if (msg.method === '$/cancel_request') {
+      this.turnRunner.handleCancelRequest(msg.params)
+      return
+    }
+
+    if (msg.method === 'quota/status_update') {
+      this.handleQuotaStatusUpdate(msg.params)
+      return
+    }
+
     if (msg.method === 'session/update') {
+      this.applySessionCatalogUpdate(msg.params)
       this.turnRunner.handleSessionUpdate(msg.params)
     }
+  }
+
+  private handleQuotaStatusUpdate(params: unknown): void {
+    const snapshot = parseAcpQuotaSnapshot(params)
+    if (!snapshot) return
+    this.latestQuotaSnapshot = snapshot
+    try {
+      this.onQuotaStatusUpdate?.(snapshot)
+    } catch (err) {
+      this.logger(
+        `${this.label} quota status listener threw: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  private resolveSessionState(sessionId?: string): AcpSessionState | undefined {
+    if (sessionId) {
+      return this.sessions.get(sessionId)
+    }
+    if (this.sessions.size === 1) {
+      return this.sessions.values().next().value
+    }
+    return undefined
+  }
+
+  private applySessionCatalogUpdate(params: unknown): void {
+    const root = asRecord(params)
+    const update = asRecord(root?.update)
+    if (!update) return
+    const kind = asString(update.sessionUpdate)
+    if (kind !== 'config_option_update' && kind !== 'current_mode_update') return
+    const state = this.resolveSessionState(asString(root?.sessionId))
+    if (!state) return
+    if (kind === 'config_option_update') {
+      if (!Array.isArray(update.configOptions)) return
+      state.catalogSnapshot = mergeConfigOptionsSnapshot(state.catalogSnapshot, update, {})
+      this.lastCatalogSnapshot = state.catalogSnapshot
+      return
+    }
+    const modeId = asString(update.currentModeId) ?? asString(update.modeId)
+    if (!modeId) return
+    state.catalogSnapshot = { ...state.catalogSnapshot, currentModeId: modeId }
+    this.lastCatalogSnapshot = state.catalogSnapshot
   }
 
   private resolveTurnForSession(sessionId?: string): ActiveTurnContext | undefined {
@@ -791,6 +1031,7 @@ export class AcpRuntimeClient {
   }
 
   private abortAllActiveTurns(): void {
+    this.turnRunner.abortPendingPermissions()
     for (const state of this.sessions.values()) {
       if (state.activeTurn) {
         state.activeTurn.abortController.abort()
@@ -810,6 +1051,7 @@ export class AcpRuntimeClient {
     this.authenticatedMethodId = undefined
     this.authPromise = undefined
     this.defaultSessionId = undefined
+    this.latestQuotaSnapshot = undefined
     this.abortAllActiveTurns()
     this.sessions.clear()
     this.inFlightCancellations.clear()

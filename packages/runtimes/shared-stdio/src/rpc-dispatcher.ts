@@ -139,6 +139,17 @@ export class JsonRpcDispatcher {
     }
   }
 
+  respondError(
+    id: number | string,
+    error: { readonly code: number; readonly message: string; readonly data?: unknown },
+  ): void {
+    try {
+      this.transport?.send({ jsonrpc: '2.0', id, error })
+    } catch {
+      // Transport closed while preparing error response.
+    }
+  }
+
   /**
    * Match an incoming JSON-RPC response message against pending requests.
    * Returns `true` when the message was a response (matched or stale numeric id).
