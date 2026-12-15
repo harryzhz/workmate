@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  SUPERSEDED_MAIN_PUSH_REASON,
   computeReleasePlan,
   detectBumpLevel,
+  isMainPushSuperseded,
   isShippablePath,
   verifyWorkspaceVersions,
 } from '../../../scripts/release-plan.mjs'
@@ -12,6 +15,7 @@ import {
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const INSTALL_SH = resolve(REPO_ROOT, 'scripts/install.sh')
 const INSTALL_PS1 = resolve(REPO_ROOT, 'scripts/install.ps1')
+const RELEASE_PLAN_SCRIPT = resolve(REPO_ROOT, 'scripts/release-plan.mjs')
 const RELEASE_WORKFLOW = resolve(REPO_ROOT, '.github/workflows/release.yml')
 
 describe('WorkMate install scripts & release plan', () => {
@@ -116,5 +120,150 @@ describe('WorkMate install scripts & release plan', () => {
     expect(workflowYml).toContain('branches:\n      - main')
     expect(workflowYml).toContain('workflow_dispatch:')
     expect(workflowYml).toContain('scripts/release-plan.mjs')
+  })
+
+  it('skips superseded push:main runs while preserving workflow_dispatch, tag releases, and non-canceling concurrency', () => {
+    // 1. push:main where origin/main has advanced past headSha -> gracefully skip
+    const supersededPush = computeReleasePlan({
+      eventName: 'push',
+      ref: 'refs/heads/main',
+      headSubject: 'fix(workbench): first merged PR',
+      existingTags: ['v0.1.123'],
+      pkgVersion: '0.1.123',
+      changedFiles: ['packages/workbench/src/reminder-service.ts'],
+      commitMessages: ['fix(workbench): first merged PR'],
+      headSha: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+      remoteMainSha: '9999888877776666555544443333222211110000',
+    })
+    expect(supersededPush).toEqual({
+      shouldRelease: false,
+      mode: 'none',
+      reason: SUPERSEDED_MAIN_PUSH_REASON,
+    })
+
+    // 2. push:main where remoteMainSha matches headSha (case/whitespace insensitive) -> release normally
+    const currentPush = computeReleasePlan({
+      eventName: 'push',
+      ref: 'refs/heads/main',
+      headSubject: 'fix(workbench): latest merged PR',
+      existingTags: ['v0.1.123'],
+      pkgVersion: '0.1.123',
+      changedFiles: ['packages/workbench/src/reminder-service.ts'],
+      commitMessages: ['fix(workbench): latest merged PR'],
+      headSha: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+      remoteMainSha: '  AAAA1111BBBB2222CCCC3333DDDD4444EEEE5555 \n',
+    })
+    expect(currentPush).toMatchObject({
+      shouldRelease: true,
+      mode: 'auto',
+      version: '0.1.124',
+      tag: 'v0.1.124',
+      reason: 'auto_main_merge',
+    })
+
+    // 3. workflow_dispatch and tag pushes are NEVER suppressed by a differing remoteMainSha
+    const manualDispatch = computeReleasePlan({
+      eventName: 'workflow_dispatch',
+      ref: 'refs/heads/main',
+      manualBump: 'patch',
+      existingTags: ['v0.1.123'],
+      pkgVersion: '0.1.123',
+      headSha: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+      remoteMainSha: '9999888877776666555544443333222211110000',
+    })
+    expect(manualDispatch).toMatchObject({
+      shouldRelease: true,
+      mode: 'auto',
+      version: '0.1.124',
+      tag: 'v0.1.124',
+      reason: 'manual_dispatch',
+    })
+
+    const tagPush = computeReleasePlan({
+      eventName: 'push',
+      ref: 'refs/tags/v0.2.0',
+      existingTags: ['v0.1.123'],
+      pkgVersion: '0.2.0',
+      headSha: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+      remoteMainSha: '9999888877776666555544443333222211110000',
+    })
+    expect(tagPush).toMatchObject({
+      shouldRelease: true,
+      mode: 'tag',
+      version: '0.2.0',
+      tag: 'v0.2.0',
+      reason: 'manual_tag',
+    })
+
+    // 4. Empty remoteMainSha / non-main branch stay non-superseded, and docs-only push still skips as no_shippable_changes
+    expect(
+      isMainPushSuperseded({
+        eventName: 'push',
+        ref: 'refs/heads/main',
+        headSha: 'aaaa',
+        remoteMainSha: '',
+      }),
+    ).toBe(false)
+    expect(
+      isMainPushSuperseded({
+        eventName: 'push',
+        ref: 'refs/heads/feature',
+        headSha: 'aaaa',
+        remoteMainSha: 'bbbb',
+      }),
+    ).toBe(false)
+    const docsOnlyCurrent = computeReleasePlan({
+      eventName: 'push',
+      ref: 'refs/heads/main',
+      headSubject: 'docs: refresh guide',
+      existingTags: ['v0.1.123'],
+      pkgVersion: '0.1.123',
+      changedFiles: ['README.md'],
+      headSha: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+      remoteMainSha: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+    })
+    expect(docsOnlyCurrent).toEqual({
+      shouldRelease: false,
+      mode: 'none',
+      reason: 'no_shippable_changes',
+    })
+
+    // 5. CLI --check-superseded & --github-output contract
+    const tempDir = mkdtempSync(join(tmpdir(), 'release-plan-test-'))
+    try {
+      const ghOutput = join(tempDir, 'github-output.txt')
+      const cliOut = execFileSync(
+        process.execPath,
+        [
+          RELEASE_PLAN_SCRIPT,
+          '--check-superseded',
+          '--event',
+          'push',
+          '--ref',
+          'refs/heads/main',
+          '--head-sha',
+          '1111111111111111111111111111111111111111',
+          '--remote-main-sha',
+          '2222222222222222222222222222222222222222',
+          '--github-output',
+          ghOutput,
+        ],
+        { encoding: 'utf8' },
+      )
+      expect(JSON.parse(cliOut)).toMatchObject({
+        superseded: true,
+        reason: SUPERSEDED_MAIN_PUSH_REASON,
+      })
+      expect(readFileSync(ghOutput, 'utf8')).toContain('superseded=true')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+
+    // 6. Workflow preserves cancel-in-progress: false and guards both Plan and Commit/Publish checkpoints
+    const workflowYml = readFileSync(RELEASE_WORKFLOW, 'utf8')
+    expect(workflowYml).toContain('cancel-in-progress: false')
+    expect(workflowYml.match(/git ls-remote origin refs\/heads\/main/g)?.length).toBeGreaterThanOrEqual(2)
+    expect(workflowYml).toContain('--remote-main-sha "$REMOTE_MAIN_SHA"')
+    expect(workflowYml).toContain("steps.plan.outputs.should_release == 'true' && steps.commit.outputs.superseded != 'true'")
   })
 })
