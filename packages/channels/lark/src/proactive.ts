@@ -20,7 +20,106 @@ export const MIN_CHAINED_REMINDER_BACKOFF_SECONDS: readonly number[] = [600, 180
 export const MAX_REMINDER_RESTART_RETRIES = 1
 export const STALE_REMINDER_RETRY_WINDOW_MS = 2 * 60 * 60_000
 export const RESTART_RETRY_DELAY_MS = 15_000
+export const MAX_REMINDER_TRANSIENT_RETRIES = 1
+export const TRANSIENT_RETRY_DELAY_MS = 2 * 60_000
 const MAX_SIBLING_REMINDERS_IN_PROMPT = 10
+
+const NON_TRANSIENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 422])
+const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 504])
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EPIPE',
+  'EAI_AGAIN',
+])
+
+const NON_TRANSIENT_REMINDER_ERROR_RE =
+  /(?:^\s*(?:400|401|403|404|422)\b|\b(?:http|status(?:\s+code)?|code|error)\s*[:=]?\s*(?:400|401|403|404|422)\b|\b(?:400\s+bad\s+request|401\s+unauthorized|403\s+forbidden|404\s+not\s+found|422\s+unprocessable)\b|invalid[_\s-]?api[_\s-]?key|\bunauthorized\b|\bforbidden\b|permission\s+denied|access\s+denied|model\s+not\s+found|context[\s_-]*length[\s_-]*exceeded|invalid[\s_-]*argument|invalid[\s_-]*param(?:eter)?|bad\s+request)/i
+
+const TRANSIENT_REMINDER_ERROR_RE =
+  /(?:(?:^|[\s:(])(?:http\s*|status(?:\s+code)?[\s:=]+)?(?:429|502|503|504)\b|ModelAccountTpmRateLimitExceeded|\brate[\s_-]*limit(?:ed|s|ing)?\b|\btoo\s+many\s+requests\b|\b(?:tpm|rpm)\b[^.\n]{0,40}\b(?:limit|exceeded|quota|throttl)|\b(?:limit|exceeded|throttl)[^.\n]{0,40}\b(?:tpm|rpm)\b|\bservice\s+unavailable\b|\boverloaded(?:_error)?\b|\bbad\s+gateway\b|\bgateway\s+time[\s-]*out\b|\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN)\b|\bsocket\s+hang\s+up\b|\bfetch\s+failed\b|\bnetwork\s+time[\s-]*out\b|\b(?:request\s+)?timed\s+out\b)/i
+
+function collectErrorSignals(err: unknown): {
+  readonly statuses: number[]
+  readonly codes: string[]
+  readonly texts: string[]
+} {
+  const statuses: number[] = []
+  const codes: string[] = []
+  const texts: string[] = []
+  const visited = new Set<unknown>()
+  const queue: Array<{ readonly value: unknown; readonly depth: number }> = [{ value: err, depth: 0 }]
+
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    const { value, depth } = current
+    if (value === null || value === undefined || depth > 4) continue
+    if (typeof value === 'string') {
+      if (value.trim()) texts.push(value)
+      continue
+    }
+    if (typeof value !== 'object') continue
+    if (visited.has(value)) continue
+    visited.add(value)
+
+    const obj = value as Record<string, unknown>
+    for (const key of ['status', 'statusCode']) {
+      const raw = obj[key]
+      if (typeof raw === 'number' && Number.isFinite(raw)) statuses.push(raw)
+    }
+    if (typeof obj.code === 'string' && obj.code.trim()) {
+      codes.push(obj.code.trim())
+    } else if (typeof obj.code === 'number' && Number.isFinite(obj.code)) {
+      statuses.push(obj.code)
+    }
+    if (typeof obj.type === 'string' && obj.type.trim()) {
+      texts.push(obj.type)
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      texts.push(obj.message)
+    }
+    if (obj.response && typeof obj.response === 'object') {
+      queue.push({ value: obj.response, depth: depth + 1 })
+    }
+    if (obj.data && typeof obj.data === 'object') {
+      queue.push({ value: obj.data, depth: depth + 1 })
+    }
+    if (obj.error && typeof obj.error === 'object') {
+      queue.push({ value: obj.error, depth: depth + 1 })
+    }
+    if (obj.cause !== undefined) {
+      queue.push({ value: obj.cause, depth: depth + 1 })
+    }
+  }
+
+  return { statuses, codes, texts }
+}
+
+/**
+ * Classifies whether a reminder execution error is clearly transient (upstream 429/5xx
+ * overload or transient transport/timeout failure) and safe to retry once automatically.
+ * Fails closed (`false`) on client/auth/config/business errors and unknown failures.
+ */
+export function isTransientReminderError(err: unknown): boolean {
+  if (err === null || err === undefined) return false
+  const { statuses, codes, texts } = collectErrorSignals(err)
+
+  if (statuses.some((s) => NON_TRANSIENT_HTTP_STATUSES.has(s))) return false
+  if (statuses.some((s) => TRANSIENT_HTTP_STATUSES.has(s))) return true
+
+  for (const code of codes) {
+    const upper = code.toUpperCase()
+    if (NON_TRANSIENT_REMINDER_ERROR_RE.test(code)) return false
+    if (TRANSIENT_NETWORK_CODES.has(upper)) return true
+    if (TRANSIENT_REMINDER_ERROR_RE.test(code)) return true
+  }
+
+  const combined = texts.join('\n')
+  if (!combined) return false
+  if (NON_TRANSIENT_REMINDER_ERROR_RE.test(combined)) return false
+  return TRANSIENT_REMINDER_ERROR_RE.test(combined)
+}
 
 export const ReminderUrgencySchema = z.enum(['normal', 'high'])
 export type ReminderUrgency = z.infer<typeof ReminderUrgencySchema>

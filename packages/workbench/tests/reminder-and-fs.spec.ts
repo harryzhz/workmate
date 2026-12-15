@@ -6,7 +6,10 @@ import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import { REMINDER_SILENT_SENTINEL } from '@workmate/channel-lark'
+import {
+  REMINDER_SILENT_SENTINEL,
+  TRANSIENT_RETRY_DELAY_MS,
+} from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
@@ -17,6 +20,7 @@ vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
   }
 })
 
+import { AgentToolFacade } from '../src/agent-tool-facade.js'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
 import { ensureCliAuthEndpoint } from '../src/cli-support.js'
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
@@ -1334,7 +1338,7 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
     const recordMetricSpy = vi.spyOn(store, 'recordMetric')
     let shouldFailLaunch = false
     let runTurnImpl: () => Promise<string> = async () => {
-      throw new Error('upstream 429 rate limit exceeded')
+      throw new Error('401 Unauthorized: invalid api key')
     }
 
     const fakeCtx = {
@@ -1532,6 +1536,256 @@ describe('ProactiveReminderService one-shot lifecycle, origin auto-routing & con
       dailyRollupErrors: 3,
       aggErrors: 3,
     })
+
+    store.close()
+  })
+
+  it('auto-retries transient reminder errors once after 2 minutes when no outbound message was sent, and archives with error metrics on exhausted/non-transient/post-send failures', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    const shutdownController = new AbortController()
+
+    store.upsertBot({
+      id: 'rem-retry-bot',
+      name: 'RemRetryBot',
+      enabled: true,
+      larkAppId: 'cli_rem_retry',
+      larkAppSecret: 'sec_test',
+      defaultWorkingDir: workDir,
+      experimental: {
+        proactive: { remindersEnabled: true, reminderCreationMode: 'silent' },
+      },
+    })
+    store.upsertGroup({
+      botId: 'rem-retry-bot',
+      chatId: 'oc_rem_retry',
+      chatName: '瞬时重试测试群',
+      enabled: true,
+    })
+
+    const readErrorCounts = () => {
+      const hourlyErrors = [...store.telemetryRepo.listHourlyBucketsMap().values()].reduce(
+        (sum, bucket) => sum + bucket.errors,
+        0,
+      )
+      const botErrorTotal = store.telemetryRepo.listBotMetricsMap().get('rem-retry-bot')?.errorTotal ?? 0
+      const rollupRow = store.db
+        .prepare(
+          "SELECT COALESCE(SUM(error_count), 0) AS cnt FROM telemetry_daily_rollups WHERE bot_id = ? AND trigger = 'reminder'",
+        )
+        .get('rem-retry-bot') as { cnt: number }
+      return {
+        hourlyErrors,
+        botErrorTotal,
+        dailyRollupErrors: Number(rollupRow.cnt),
+      }
+    }
+
+    const disposedSessionIds: string[] = []
+    let launchError: Error | undefined
+    let runTurnImpl: (sessionId: string) => Promise<string> = async () => {
+      throw new Error('429 ModelAccountTpmRateLimitExceeded')
+    }
+
+    const fakeCtx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      agents: {
+        create: vi.fn(async ({ sessionId, setup }: { sessionId: string; setup?: (c: unknown, a: unknown) => void }) => {
+          const agent = { session: { id: sessionId, header: { cwd: workDir, agentPreset: 'codex' } } }
+          setup?.({}, agent)
+          return {
+            agent,
+            dispose: vi.fn(async () => {
+              disposedSessionIds.push(sessionId)
+            }),
+          }
+        }),
+      },
+      get: () => undefined,
+    } as unknown as Context
+
+    const runtimes = {
+      resolveAgentLaunch: vi.fn(async () => {
+        if (launchError) throw launchError
+        return {
+          provider: 'mock-provider',
+          model: 'mock-model',
+          mountPreset: vi.fn(async () => {}),
+        }
+      }),
+    } as unknown as RuntimeCatalog
+
+    const reminders = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      runtimes,
+      workspaces: {
+        attachSession: vi.fn(async () => {}),
+        archiveSession: vi.fn(async () => true),
+      } as unknown as WorkspaceGrouping,
+      shutdownSignal: shutdownController.signal,
+      runTurn: vi.fn((agent) => runTurnImpl(String(agent.session.id))),
+      sendOriginCard: vi.fn(async () => ({ messageId: 'om_retry_card' })),
+      patchOriginCard: vi.fn(async () => {}),
+      deliverReminderOutput: vi.fn(async () => ({ messageId: 'om_retry_out' })),
+    })
+
+    const facade = new AgentToolFacade({
+      ctx: fakeCtx,
+      store,
+      connections: {
+        listBotStatuses: () => [
+          {
+            botId: 'rem-retry-bot',
+            larkAppId: 'cli_rem_retry',
+            name: 'RemRetryBot',
+            enabled: true,
+            connected: true,
+            activeBindings: 0,
+          },
+        ],
+        transportFor: () => ({
+          sendProactiveMessage: vi.fn(async () => ({ messageId: 'om_sent_side_effect' })),
+        }),
+      } as never,
+      sessions: {} as never,
+      inbound: { getExecutingTurnContext: () => undefined } as never,
+      getSchedules: () => ({}) as never,
+      getReminders: () => reminders,
+      sessionWebUrl: (sid) => `http://127.0.0.1:3980/#session=${sid}`,
+    })
+
+    // 1. First transient 429 failure without outbound side effect -> reschedules +2m, retryCount=1, lifecycle event, 0 error metrics
+    const rateLimitedItem = await reminders.create({
+      botId: 'rem-retry-bot',
+      chatId: 'oc_rem_retry',
+      replyToMessageId: 'om_retry_1',
+      title: '瞬时限流自动重试测试',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_retry_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const beforeAttempt1 = Date.now()
+    const attempt1 = await reminders.runNow(rateLimitedItem.id)
+    const afterAttempt1 = Date.now()
+    expect(attempt1).toMatchObject({
+      status: 'scheduled',
+      retryCount: 1,
+    })
+    expect(attempt1.resolution).toBeUndefined()
+    expect(attempt1.archivedAtMs).toBeUndefined()
+    expect(attempt1.resultSummary).toContain('遇到瞬时异常，已自动延后 2 分钟重试（第 1 次）')
+    const rescheduledMs = Date.parse(attempt1.scheduledAt)
+    expect(rescheduledMs).toBeGreaterThanOrEqual(beforeAttempt1 + TRANSIENT_RETRY_DELAY_MS - 1_000)
+    expect(rescheduledMs).toBeLessThanOrEqual(afterAttempt1 + TRANSIENT_RETRY_DELAY_MS + 1_000)
+    expect(disposedSessionIds).toContain(attempt1.lastSessionId)
+    expect(readErrorCounts()).toEqual({ hourlyErrors: 0, botErrorTotal: 0, dailyRollupErrors: 0 })
+    expect(
+      store
+        .listEvents(10)
+        .some((e) => e.kind === 'lifecycle' && e.summary.includes('遇到瞬时异常，已自动延后 2 分钟重试')),
+    ).toBe(true)
+
+    // 2. Second attempt hits 429 again (retry budget exhausted) -> archives as error and increments error metrics
+    const attempt2 = await reminders.runNow(rateLimitedItem.id)
+    expect(attempt2).toMatchObject({
+      status: 'archived',
+      resolution: 'error',
+      retryCount: 1,
+    })
+    expect(readErrorCounts()).toEqual({ hourlyErrors: 1, botErrorTotal: 1, dailyRollupErrors: 1 })
+
+    // 3. Outbound message already delivered via AgentToolFacade.agentSend before 429 -> MUST NOT retry
+    runTurnImpl = async (sessionId) => {
+      await facade.agentSend({
+        sessionId,
+        text: '先发出一条进展同步',
+        textOnly: true,
+      })
+      throw new Error('429 ModelAccountTpmRateLimitExceeded')
+    }
+    const postSendItem = await reminders.create({
+      botId: 'rem-retry-bot',
+      chatId: 'oc_rem_retry',
+      replyToMessageId: 'om_retry_post_send',
+      title: '已发消息防重复重试测试',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_retry_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const postSendRes = await reminders.runNow(postSendItem.id)
+    expect(postSendRes).toMatchObject({ status: 'archived', resolution: 'error' })
+    expect(postSendRes.retryCount).toBeUndefined()
+    expect(readErrorCounts()).toEqual({ hourlyErrors: 2, botErrorTotal: 2, dailyRollupErrors: 2 })
+
+    // 4. Non-transient error (401 Unauthorized) -> fails immediately without retry
+    runTurnImpl = async () => {
+      throw new Error('401 Unauthorized')
+    }
+    const authFailItem = await reminders.create({
+      botId: 'rem-retry-bot',
+      chatId: 'oc_rem_retry',
+      replyToMessageId: 'om_retry_auth',
+      title: '非瞬时鉴权异常不重试测试',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_retry_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const authFailRes = await reminders.runNow(authFailItem.id)
+    expect(authFailRes).toMatchObject({ status: 'archived', resolution: 'error' })
+    expect(authFailRes.retryCount).toBeUndefined()
+    expect(readErrorCounts()).toEqual({ hourlyErrors: 3, botErrorTotal: 3, dailyRollupErrors: 3 })
+
+    // 5. Start-phase transient 503 failure -> reschedules once without error metric
+    launchError = new Error('503 Service Unavailable')
+    const startRetryItem = await reminders.create({
+      botId: 'rem-retry-bot',
+      chatId: 'oc_rem_retry',
+      replyToMessageId: 'om_retry_start_503',
+      title: '启动期瞬时 503 重试测试',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_retry_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const startRetryRes = await reminders.runNow(startRetryItem.id)
+    expect(startRetryRes).toMatchObject({ status: 'scheduled', retryCount: 1 })
+    expect(readErrorCounts()).toEqual({ hourlyErrors: 3, botErrorTotal: 3, dailyRollupErrors: 3 })
+    launchError = undefined
+
+    // 6. Graceful shutdown interruption keeps reminder `running` (never misclassified as transient retry or error)
+    let markStarted!: () => void
+    const turnStarted = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    runTurnImpl = () =>
+      new Promise<string>((_resolve, reject) => {
+        markStarted()
+        shutdownController.signal.addEventListener(
+          'abort',
+          () => reject(new TurnAbortedError('disposed', '本轮执行因服务重载或停机已中断')),
+          { once: true },
+        )
+      })
+    const shutdownItem = await reminders.create({
+      botId: 'rem-retry-bot',
+      chatId: 'oc_rem_retry',
+      replyToMessageId: 'om_retry_shutdown',
+      title: '停机中断优先于瞬时重试测试',
+      prompt: '检查状态',
+      mentions: [{ openId: 'ou_retry_owner', name: 'Alex' }],
+      afterSeconds: 300,
+    })
+    const shutdownRun = reminders.runNow(shutdownItem.id)
+    await turnStarted
+    reminders.prepareShutdown()
+    shutdownController.abort()
+    await shutdownRun
+    await reminders.stop()
+
+    expect(store.getReminder(shutdownItem.id)?.status).toBe('running')
+    expect(store.getReminder(shutdownItem.id)?.retryCount).toBeUndefined()
+    expect(readErrorCounts()).toEqual({ hourlyErrors: 3, botErrorTotal: 3, dailyRollupErrors: 3 })
 
     store.close()
   })
