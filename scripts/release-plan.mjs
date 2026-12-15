@@ -4,7 +4,8 @@
  *
  * Usage:
  *   node scripts/release-plan.mjs --check [--tag v0.1.0]
- *   node scripts/release-plan.mjs --event push --ref refs/heads/main [--bump patch] [--github-output "$GITHUB_OUTPUT"]
+ *   node scripts/release-plan.mjs --check-superseded --event push --ref refs/heads/main --head-sha <sha> --remote-main-sha <sha> [--github-output "$GITHUB_OUTPUT"]
+ *   node scripts/release-plan.mjs --event push --ref refs/heads/main [--bump patch] [--head-sha <sha>] [--remote-main-sha <sha>] [--github-output "$GITHUB_OUTPUT"]
  *   node scripts/release-plan.mjs --apply 0.1.1
  *   node scripts/release-plan.mjs --bump 0.2.0
  */
@@ -100,6 +101,15 @@ export function detectBumpLevel(commitMessages) {
   return 'patch'
 }
 
+export const SUPERSEDED_MAIN_PUSH_REASON = 'superseded by newer origin/main commit'
+
+export function isMainPushSuperseded({ eventName, ref, headSha = '', remoteMainSha = '' }) {
+  if (eventName !== 'push' || ref !== 'refs/heads/main') return false
+  const cleanHead = String(headSha ?? '').trim().toLowerCase()
+  const cleanRemote = String(remoteMainSha ?? '').trim().toLowerCase()
+  return Boolean(cleanHead && cleanRemote && cleanRemote !== cleanHead)
+}
+
 export function computeReleasePlan(ctx) {
   const {
     eventName,
@@ -111,6 +121,8 @@ export function computeReleasePlan(ctx) {
     pkgVersion = '0.0.0',
     changedFiles = [],
     commitMessages = [],
+    headSha = '',
+    remoteMainSha = '',
   } = ctx
 
   const highest = findHighestSemverTag(existingTags)
@@ -153,6 +165,9 @@ export function computeReleasePlan(ctx) {
       /\[skip release\]/i.test(headSubject)
     ) {
       return { shouldRelease: false, mode: 'none', reason: 'release_commit_or_skipped' }
+    }
+    if (isMainPushSuperseded({ eventName, ref, headSha, remoteMainSha })) {
+      return { shouldRelease: false, mode: 'none', reason: SUPERSEDED_MAIN_PUSH_REASON }
     }
     if (headTags.some((t) => parseSemver(t) !== null)) {
       return { shouldRelease: false, mode: 'none', reason: 'already_tagged' }
@@ -275,6 +290,29 @@ function main() {
   const ref = parseArg(argv, '--ref') || process.env.GITHUB_REF || 'refs/heads/main'
   const manualBump = bumpArg
   const ghOutput = parseArg(argv, '--github-output')
+  const remoteMainSha = parseArg(argv, '--remote-main-sha')
+  const headSha =
+    parseArg(argv, '--head-sha') || process.env.GITHUB_SHA || runGit(repoRoot, ['rev-parse', 'HEAD'])
+
+  if (argv.includes('--check-superseded')) {
+    const superseded = isMainPushSuperseded({ eventName, ref, headSha, remoteMainSha })
+    console.log(
+      JSON.stringify(
+        {
+          superseded,
+          headSha,
+          remoteMainSha,
+          ...(superseded ? { reason: SUPERSEDED_MAIN_PUSH_REASON } : {}),
+        },
+        null,
+        2,
+      ),
+    )
+    if (ghOutput) {
+      appendFileSync(ghOutput, `superseded=${superseded ? 'true' : 'false'}\n`, 'utf8')
+    }
+    return
+  }
 
   const rootPkg = JSON.parse(readFileSync(resolve(repoRoot, 'package.json'), 'utf8'))
   const existingTags = runGit(repoRoot, ['tag', '--list', 'v*'])
@@ -309,6 +347,8 @@ function main() {
     pkgVersion: rootPkg.version,
     changedFiles,
     commitMessages,
+    headSha,
+    remoteMainSha,
   })
 
   console.log(JSON.stringify(plan, null, 2))

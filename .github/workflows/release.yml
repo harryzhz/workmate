@@ -36,10 +36,17 @@ jobs:
       - name: Plan release
         id: plan
         run: |
+          set -euo pipefail
+          REMOTE_MAIN_SHA=""
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            REMOTE_MAIN_SHA="$(git ls-remote origin refs/heads/main | awk 'NR==1 {print $1}')"
+          fi
           node scripts/release-plan.mjs \
             --event "${{ github.event_name }}" \
             --ref "${{ github.ref }}" \
             --bump "${{ inputs.bump }}" \
+            --head-sha "${{ github.sha }}" \
+            --remote-main-sha "$REMOTE_MAIN_SHA" \
             --github-output "$GITHUB_OUTPUT"
 
       - uses: pnpm/action-setup@v4
@@ -82,6 +89,25 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.plan.outputs.tag }}
         run: |
+          set -euo pipefail
+          is_superseded_main_push() {
+            if [ "${{ github.event_name }}" != "push" ] || [ "${{ github.ref }}" != "refs/heads/main" ]; then
+              return 1
+            fi
+            local remote_sha
+            remote_sha="$(git ls-remote origin refs/heads/main | awk 'NR==1 {print $1}')"
+            if [ -n "$remote_sha" ] && [ "$remote_sha" != "${{ github.sha }}" ]; then
+              echo "origin/main advanced to ${remote_sha} (current run: ${{ github.sha }}); skipping superseded release."
+              return 0
+            fi
+            return 1
+          }
+
+          if is_superseded_main_push; then
+            echo "superseded=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add \
@@ -97,12 +123,19 @@ jobs:
             packages/cli/package.json
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): ${RELEASE_TAG} [skip ci]"
-            git push origin HEAD:main
+            if ! git push origin HEAD:main; then
+              if is_superseded_main_push; then
+                echo "superseded=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              exit 1
+            fi
           fi
+          echo "superseded=false" >> "$GITHUB_OUTPUT"
           echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release with .tgz assets
-        if: steps.plan.outputs.should_release == 'true'
+        if: steps.plan.outputs.should_release == 'true' && steps.commit.outputs.superseded != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.plan.outputs.tag }}
