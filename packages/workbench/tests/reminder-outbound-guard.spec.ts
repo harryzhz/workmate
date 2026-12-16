@@ -19,7 +19,17 @@ import { LarkBridgeStore } from '../src/store.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
 
 const tempDirs: string[] = []
-afterEach(() => {
+const openStores: LarkBridgeStore[] = []
+const activeServices: ProactiveReminderService[] = []
+
+afterEach(async () => {
+  while (activeServices.length > 0) {
+    await activeServices.pop()!.stop()
+  }
+  while (openStores.length > 0) {
+    const store = openStores.pop()
+    if (store?.isOpen) store.close()
+  }
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true })
   }
@@ -36,6 +46,7 @@ describe('AgentToolFacade.deliverReminderOutput immediate outboundSent guard', (
     const dataDir = makeTempDir()
     const workDir = makeTempDir()
     const store = new LarkBridgeStore(dataDir)
+    openStores.push(store)
 
     store.upsertBot({
       id: 'guard-bot',
@@ -66,6 +77,7 @@ describe('AgentToolFacade.deliverReminderOutput immediate outboundSent guard', (
       throw new Error('503 Service Unavailable during route binding persistence')
     }
 
+    const disposeSpies = new Map<string, ReturnType<typeof vi.fn>>()
     const fakeCtx = {
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       agents: {
@@ -81,9 +93,11 @@ describe('AgentToolFacade.deliverReminderOutput immediate outboundSent guard', (
               session: { id: sessionId, header: { cwd: workDir, agentPreset: 'codex' } },
             }
             setup?.({}, agent)
+            const dispose = vi.fn(async () => {})
+            disposeSpies.set(sessionId, dispose)
             return {
               agent,
-              dispose: vi.fn(async () => {}),
+              dispose,
             }
           },
         ),
@@ -113,6 +127,7 @@ describe('AgentToolFacade.deliverReminderOutput immediate outboundSent guard', (
       patchOriginCard: vi.fn(async () => {}),
       deliverReminderOutput: (input) => facade.deliverReminderOutput(input),
     })
+    activeServices.push(reminders)
 
     facade = new AgentToolFacade({
       ctx: fakeCtx,
@@ -161,6 +176,9 @@ describe('AgentToolFacade.deliverReminderOutput immediate outboundSent guard', (
       resolution: 'error',
     })
     expect(groupResult.retryCount).toBeUndefined()
+    expect(groupResult.lastSessionId).toBeTruthy()
+    expect(disposeSpies.get(groupResult.lastSessionId!)).toHaveBeenCalledTimes(1)
+    expect(reminders.releaseSessionHandle(groupResult.lastSessionId!)).toBeUndefined()
     expect(store.telemetryRepo.listBotMetricsMap().get('guard-bot')?.errorTotal).toBe(1)
     expect(
       store
@@ -189,9 +207,10 @@ describe('AgentToolFacade.deliverReminderOutput immediate outboundSent guard', (
       status: 'scheduled',
       retryCount: 1,
     })
+    expect(disposeSpies.get(preSendResult.lastSessionId!)).toHaveBeenCalledTimes(1)
     expect(store.telemetryRepo.listBotMetricsMap().get('guard-bot')?.errorTotal).toBe(1)
 
-    // 3. P2P reminder: sendProactiveMessage marks session outboundSent immediately
+    // 3. P2P reminder: sendProactiveMessage marks session outboundSent immediately and retains handle until idle sweep
     const markSpy = vi.spyOn(reminders, 'markSessionOutboundSent')
     const p2pItem = await reminders.create({
       botId: 'guard-bot',
@@ -208,7 +227,6 @@ describe('AgentToolFacade.deliverReminderOutput immediate outboundSent guard', (
       resolution: 'reminded',
     })
     expect(markSpy).toHaveBeenCalledWith(p2pResult.lastSessionId)
-
-    store.close()
+    expect(disposeSpies.get(p2pResult.lastSessionId!)).not.toHaveBeenCalled()
   })
 })

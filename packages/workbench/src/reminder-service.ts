@@ -1443,6 +1443,7 @@ export class ProactiveReminderService {
         summary: `提醒事项「${item.title}」失败：${msg}`,
         latencyMs,
       })
+      await this.disposeSessionHandle(sessionId)
       return failed
     } finally {
       runtimeLease?.release()
