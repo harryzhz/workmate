@@ -8,6 +8,7 @@ import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   resolveEffectiveAgentRuntime,
+  type LarkBotConfig,
   type LarkBotStatus,
   type TransportDiagnosticsSnapshot,
 } from '@workmate/channel-lark'
@@ -33,6 +34,7 @@ import {
 import type {
   ObservabilityActivityMatrixPayload,
   ObservabilityBotRow,
+  ObservabilityChatRow,
   ObservabilityListenerReflection,
   ObservabilityMemoryInsightDetail,
   ObservabilityPayload,
@@ -49,11 +51,18 @@ import {
   calcDeltaPct,
   calcPercentiles,
   P2P_CHAT_FILTER_VALUE,
+  type ObservabilityRepoAggregate,
 } from './storage/observability-repo.js'
 import { compareBotsByName } from './storage/config-repo.js'
 import { DB_FILENAME, type StorageStats } from './storage/database.js'
 import type { LarkBridgeStore } from './store.js'
-import type { BridgeLifecycleStatus, LarkDiagnosticAlert } from './types.js'
+import type {
+  BridgeLifecycleStatus,
+  LarkAuditEvent,
+  LarkDiagnosticAlert,
+  LarkDreamSession,
+  LarkSessionBinding,
+} from './types.js'
 
 export { extractSenderFromUserMessageEvent }
 
@@ -63,6 +72,85 @@ const STORAGE_MAX_ENTRIES_PER_ROOT = 12_000
 const VITALS_SAMPLE_INTERVAL_MS = 60_000
 const VITALS_MAX_POINTS = 60
 const MAX_MODEL_CACHE_SESSIONS = 1000
+const RECENT_AUDIT_SCAN_LIMIT = 200
+const RECENT_ERROR_SCAN_LIMIT = 120
+const RECENT_ERROR_DISPLAY_LIMIT = 12
+
+interface ActiveBindingIndex {
+  readonly byBot: ReadonlyMap<string, number>
+  readonly byBotChat: ReadonlyMap<string, ReadonlyMap<string, number>>
+}
+
+interface PayloadFilters {
+  readonly botId: string
+  readonly chatId: string
+  readonly senderId: string
+}
+
+function calcPctRate(numerator: number, denominator: number, zeroFallback = 0): number {
+  return denominator > 0 ? Math.round((numerator / denominator) * 1000) / 10 : zeroFallback
+}
+
+function indexActiveBindings(bindings: readonly LarkSessionBinding[]): ActiveBindingIndex {
+  const byBot = new Map<string, number>()
+  const byBotChat = new Map<string, Map<string, number>>()
+  for (const b of bindings) {
+    byBot.set(b.botId, (byBot.get(b.botId) ?? 0) + 1)
+    let chatCounts = byBotChat.get(b.botId)
+    if (!chatCounts) {
+      chatCounts = new Map<string, number>()
+      byBotChat.set(b.botId, chatCounts)
+    }
+    chatCounts.set(b.chatId, (chatCounts.get(b.chatId) ?? 0) + 1)
+  }
+  return { byBot, byBotChat }
+}
+
+function countFilteredBindings(
+  bindings: readonly LarkSessionBinding[],
+  filters: PayloadFilters,
+  matchedSessionIds: ReadonlySet<string>,
+): number {
+  let count = 0
+  for (const b of bindings) {
+    if (filters.botId && b.botId !== filters.botId) continue
+    if (filters.chatId === P2P_CHAT_FILTER_VALUE) {
+      if (!(b.chatType === 'p2p' || b.trigger === 'p2p')) continue
+    } else if (filters.chatId && b.chatId !== filters.chatId) {
+      continue
+    }
+    if (filters.senderId && !matchedSessionIds.has(b.sessionId) && b.userOpenId !== filters.senderId) {
+      continue
+    }
+    count += 1
+  }
+  return count
+}
+
+function resolveLatestListenerReflection(
+  dreamSessions: readonly LarkDreamSession[],
+  botId: string,
+  botsById: ReadonlyMap<string, { readonly name: string }>,
+): ObservabilityListenerReflection | undefined {
+  for (const ds of dreamSessions) {
+    if (ds.status !== 'succeeded') continue
+    if (botId && ds.botId !== botId) continue
+    if (!ds.proactiveStats?.ruleReflectionRan) continue
+    const summary = ds.proactiveStats.ruleReflectionSummary?.trim() || ds.summary?.trim() || ''
+    if (!summary) continue
+    return {
+      botId: ds.botId,
+      botName: ds.botName || botsById.get(ds.botId)?.name || ds.botId,
+      dateKey: ds.dateKey,
+      sessionId: ds.sessionId,
+      evaluatedRules: ds.proactiveStats.rulesEvaluated ?? 0,
+      suggestionsCount: ds.proactiveStats.ruleSuggestionsCount ?? 0,
+      summary,
+      generatedAtMs: ds.lastActivityMs,
+    }
+  }
+  return undefined
+}
 
 type SessionAttribution = SessionStepAttribution
 
@@ -438,39 +526,103 @@ export class ObservabilityService {
     readonly refreshStorage?: boolean
     readonly nowMs?: number
   } = {}): Promise<ObservabilityPayload> {
-    const nowMs = options.nowMs ?? Date.now()
-    const botId = options.botId?.trim() || ''
-    const chatId = options.chatId?.trim() || ''
-    const senderId = options.senderId?.trim() || ''
+    const explicitNowMs = options.nowMs
+    const nowMs = explicitNowMs ?? Date.now()
+    const filters: PayloadFilters = {
+      botId: options.botId?.trim() || '',
+      chatId: options.chatId?.trim() || '',
+      senderId: options.senderId?.trim() || '',
+    }
 
     // Ensure fast SQLite-only historical backfill (audit_events + triage_sessions) has run at least once.
     this.backfillRunner.backfillSqliteTablesOnce()
 
-    let agg = this.host.store.queryObservabilityAggregate({
-      ...(options.window ? { window: options.window } : {}),
-      ...(botId ? { botId } : {}),
-      ...(chatId ? { chatId } : {}),
-      ...(senderId ? { senderId } : {}),
-      nowMs,
+    const agg = await this.queryAggregateWithSenderHydration(options.window, filters, explicitNowMs)
+    const storage = await this.collectStorageTelemetry(Boolean(options.refreshStorage))
+
+    const bots = this.host.store.listBots()
+    const botsById = new Map(bots.map((b) => [b.id, b]))
+    const statuses = this.host.listBotStatuses()
+    const bindings = this.host.store.listBindings()
+    const bindingIndex = indexActiveBindings(bindings)
+    const liveBindings = countFilteredBindings(bindings, filters, agg.matchedSessionIds)
+    const { allBotRows, botRanking, chatRanking } = this.buildBotRowsAndRanking({
+      bots,
+      botsById,
+      statuses,
+      botId: filters.botId,
+      agg,
+      bindingIndex,
     })
 
-    if (agg.unresolvedSenderChats.length > 0 && this.host.syncGroupMemberProfiles) {
-      const updatedProfiles = await this.hydrateSenderProfilesForChats(agg.unresolvedSenderChats, {
-        maxChats: 6,
-        timeoutMs: 2_500,
-      })
-      if (updatedProfiles > 0) {
-        agg = this.host.store.queryObservabilityAggregate({
-          ...(options.window ? { window: options.window } : {}),
-          ...(botId ? { botId } : {}),
-          ...(chatId ? { chatId } : {}),
-          ...(senderId ? { senderId } : {}),
-          nowMs,
-        })
-      }
-    }
+    const product = this.buildProductMetrics({
+      agg,
+      botId: filters.botId,
+      botsById,
+      liveBindings,
+      botRanking,
+      chatRanking,
+    })
+    const { recentErrors, interruptedRecoveries } = this.buildRecentErrorsAndRecoveries({
+      agg,
+      filters,
+      botsById,
+    })
+    const technical = this.buildTechnicalMetrics({
+      agg,
+      nowMs,
+      allBotRows,
+      storage,
+      recentErrors,
+      interruptedRecoveries,
+    })
 
-    const refreshStorage = Boolean(options.refreshStorage)
+    return {
+      generatedAtMs: nowMs,
+      window: agg.window,
+      fromMs: agg.fromMs,
+      toMs: agg.toMs,
+      bucketSpanMs: agg.bucketSpanMs,
+      filters: {
+        botId: filters.botId,
+        chatId: filters.chatId,
+        senderId: filters.senderId,
+        chats: agg.chatFilterOptions,
+        senders: agg.senderFilterOptions,
+      },
+      backfill: this.backfillRunner.getProgress(),
+      product,
+      technical,
+      series: agg.series,
+    }
+  }
+
+  private async queryAggregateWithSenderHydration(
+    window: ObservabilityWindow | undefined,
+    filters: PayloadFilters,
+    explicitNowMs: number | undefined,
+  ): Promise<ObservabilityRepoAggregate> {
+    const queryOptions = {
+      ...(window ? { window } : {}),
+      ...(filters.botId ? { botId: filters.botId } : {}),
+      ...(filters.chatId ? { chatId: filters.chatId } : {}),
+      ...(filters.senderId ? { senderId: filters.senderId } : {}),
+      ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
+    }
+    const agg = this.host.store.queryObservabilityAggregate(queryOptions)
+    if (agg.unresolvedSenderChats.length === 0 || !this.host.syncGroupMemberProfiles) {
+      return agg
+    }
+    const updatedProfiles = await this.hydrateSenderProfilesForChats(agg.unresolvedSenderChats, {
+      maxChats: 6,
+      timeoutMs: 2_500,
+    })
+    return updatedProfiles > 0 ? this.host.store.queryObservabilityAggregate(queryOptions) : agg
+  }
+
+  private async collectStorageTelemetry(
+    refreshStorage: boolean,
+  ): Promise<ObservabilityPayload['technical']['storage']> {
     const storageStats = this.getCachedStorageStats(refreshStorage)
     const storageScan = await this.getStorageScan(refreshStorage, storageStats)
     const integrity = refreshStorage
@@ -481,26 +633,47 @@ export class ObservabilityService {
           foreignKeyErrors: 0,
         })
     const walCheck = assessWalBloat(storageStats)
+    const tables = Object.entries(storageStats.tableCounts)
+      .map(([table, rows]) => ({ table, rows: Number(rows) || 0 }))
+      .sort((a, b) => b.rows - a.rows)
 
-    const bots = this.host.store.listBots()
-    const botsById = new Map(bots.map((b) => [b.id, b]))
-    const statuses = this.host.listBotStatuses()
+    return {
+      scannedAtMs: storageScan.scannedAtMs,
+      totalBytes: storageScan.totalBytes,
+      bridgeBytes: storageScan.bridgeBytes,
+      dshBytes: storageScan.dshBytes,
+      dbBytes: storageStats.dbBytes,
+      walBytes: storageStats.walBytes,
+      shmBytes: storageStats.shmBytes,
+      walBloated: walCheck.bloated,
+      walDetail: walCheck.bloated
+        ? walCheck.detail
+        : `WAL ${walCheck.walMb} MB / 主库 ${walCheck.dbMb} MB，状态健康`,
+      journalMode: storageStats.journalMode,
+      schemaVersion: storageStats.schemaVersion,
+      pageCount: storageStats.pageCount,
+      pageSize: storageStats.pageSize,
+      integrityOk: integrity.ok && integrity.foreignKeyErrors === 0,
+      foreignKeyErrors: integrity.foreignKeyErrors,
+      categories: storageScan.categories,
+      tables,
+    }
+  }
+
+  private buildBotRowsAndRanking(params: {
+    readonly bots: readonly LarkBotConfig[]
+    readonly botsById: ReadonlyMap<string, LarkBotConfig>
+    readonly statuses: readonly LarkBotStatus[]
+    readonly botId: string
+    readonly agg: ObservabilityRepoAggregate
+    readonly bindingIndex: ActiveBindingIndex
+  }): {
+    readonly allBotRows: ObservabilityBotRow[]
+    readonly botRanking: ObservabilityBotRow[]
+    readonly chatRanking: ObservabilityChatRow[]
+  } {
+    const { bots, botsById, statuses, botId, agg, bindingIndex } = params
     const statusById = new Map(statuses.map((s) => [s.botId, s]))
-    const bindings = this.host.store.listBindings()
-    const filteredBindings = bindings.filter((b) => {
-      if (botId && b.botId !== botId) return false
-      if (chatId === P2P_CHAT_FILTER_VALUE) {
-        if (!(b.chatType === 'p2p' || b.trigger === 'p2p')) return false
-      } else if (chatId && b.chatId !== chatId) {
-        return false
-      }
-      if (senderId) {
-        return agg.matchedSessionIds.has(b.sessionId) || b.userOpenId === senderId
-      }
-      return true
-    })
-
-    // Build bot rows combining live transport diagnostics + windowed telemetry
     const botIdsOrdered = new Set<string>([
       ...bots.map((b) => b.id),
       ...statuses.map((s) => s.botId),
@@ -516,12 +689,6 @@ export class ObservabilityService {
       const lat = calcPercentiles(stats?.latencies ?? [])
       const replied = stats?.replied ?? 0
       const errors = stats?.errors ?? 0
-      const denom = replied + errors
-      const successRate = denom > 0 ? Math.round((replied / denom) * 1000) / 10 : 100
-      const cacheHitRate =
-        stats && stats.promptTokens > 0
-          ? Math.round((stats.cacheReadTokens / stats.promptTokens) * 1000) / 10
-          : 0
       const avatarUrl = st?.avatarUrl || cfg?.avatarUrl
       allBotRows.push({
         botId: id,
@@ -533,19 +700,19 @@ export class ObservabilityService {
         enabled: cfg?.enabled ?? st?.enabled ?? false,
         connected: st?.connected ?? false,
         sessions: stats?.sessions ?? 0,
-        activeBindings: bindings.filter((b) => b.botId === id).length,
+        activeBindings: bindingIndex.byBot.get(id) ?? 0,
         inbound: stats?.inbound ?? 0,
         replied,
         silentSkipped: stats?.silentSkipped ?? 0,
         errors,
-        successRate,
+        successRate: calcPctRate(replied, replied + errors, 100),
         totalTokens: stats?.totalTokens ?? 0,
         inputTokens: stats?.inputTokens ?? 0,
         cacheReadTokens: stats?.cacheReadTokens ?? 0,
         cacheWriteTokens: stats?.cacheWriteTokens ?? 0,
         outputTokens: stats?.outputTokens ?? 0,
         topModels: stats?.topModels ?? [],
-        cacheHitRate,
+        cacheHitRate: calcPctRate(stats?.cacheReadTokens ?? 0, stats?.promptTokens ?? 0),
         avgLatencyMs: lat.avgMs,
         p95LatencyMs: lat.p95Ms,
         ackP50Ms: diag?.ackP50Ms ?? 0,
@@ -564,28 +731,84 @@ export class ObservabilityService {
         b.sessions - a.sessions ||
         compareBotsByName(a, b),
     )
-
-    // Enrich chat ranking with live activeBindings counts
     const chatRanking = agg.chatRanking.map((row) => ({
       ...row,
-      activeBindings: bindings.filter((b) => b.botId === row.botId && b.chatId === row.chatId).length,
+      activeBindings: bindingIndex.byBotChat.get(row.botId)?.get(row.chatId) ?? 0,
     }))
+    return { allBotRows, botRanking, chatRanking }
+  }
 
-    // Product metrics
+  private buildRecentErrorsAndRecoveries(params: {
+    readonly agg: ObservabilityRepoAggregate
+    readonly filters: PayloadFilters
+    readonly botsById: ReadonlyMap<string, LarkBotConfig>
+  }): {
+    readonly recentErrors: LarkAuditEvent[]
+    readonly interruptedRecoveries: number
+  } {
+    const { agg, filters, botsById } = params
+    const recentAuditEvents = this.host.store.listEvents(RECENT_AUDIT_SCAN_LIMIT)
+    const recentErrors: LarkAuditEvent[] = []
+    for (const e of recentAuditEvents.slice(0, RECENT_ERROR_SCAN_LIMIT)) {
+      if (e.kind !== 'error') continue
+      if (e.timestampMs < agg.fromMs || e.timestampMs > agg.toMs) continue
+      if (filters.botId && e.botId !== filters.botId) continue
+      if (filters.chatId && filters.chatId !== P2P_CHAT_FILTER_VALUE && e.chatId !== filters.chatId) {
+        continue
+      }
+      if (filters.senderId && (!e.sessionId || !agg.matchedSessionIds.has(e.sessionId))) continue
+      recentErrors.push(this.formatRecentErrorEvent(e, botsById))
+      if (recentErrors.length >= RECENT_ERROR_DISPLAY_LIMIT) break
+    }
+
+    let interruptedRecoveries = 0
+    for (const e of recentAuditEvents) {
+      if (
+        e.timestampMs >= agg.fromMs &&
+        e.kind === 'lifecycle' &&
+        /恢复|续跑|重连/.test(e.summary) &&
+        (!filters.botId || e.botId === filters.botId)
+      ) {
+        interruptedRecoveries += 1
+      }
+    }
+    return { recentErrors, interruptedRecoveries }
+  }
+
+  private formatRecentErrorEvent(
+    e: LarkAuditEvent,
+    botsById: ReadonlyMap<string, LarkBotConfig>,
+  ): LarkAuditEvent {
+    const bot = botsById.get(e.botId)
+    const botDisplay = e.botName?.trim() || bot?.name || e.botId
+    let nextChatName = e.chatName
+    if (e.chatId) {
+      if (isInternalChatId(e.chatId)) {
+        nextChatName = e.chatId.startsWith('dream:') ? 'Auto-Dream' : '系统任务'
+      } else if (!isReadableChatName(e.chatName, e.chatId)) {
+        const resolved = this.host.store.resolveChatTarget?.(e.botId, e.chatId)
+        nextChatName = resolved ? formatChatDisplayName(resolved) : '未命名群聊'
+      }
+    }
+    const nextSummary = /\bcli_[a-zA-Z0-9_-]+\b/.test(e.summary)
+      ? e.summary.replace(/\bcli_[a-zA-Z0-9_-]+\b/g, botDisplay)
+      : e.summary
+    if (nextChatName === e.chatName && nextSummary === e.summary) return e
+    return {
+      ...e,
+      ...(nextChatName ? { chatName: nextChatName } : {}),
+      summary: nextSummary,
+    }
+  }
+
+  private buildProactiveMetrics(params: {
+    readonly agg: ObservabilityRepoAggregate
+    readonly botId: string
+    readonly botsById: ReadonlyMap<string, LarkBotConfig>
+    readonly dreamSessions: readonly LarkDreamSession[]
+  }): ObservabilityPayload['product']['proactive'] {
+    const { agg, botId, botsById, dreamSessions } = params
     const cur = agg.current
-    const prev = agg.previous
-    const promptTokens = cur.inputTokens + cur.cacheReadTokens + cur.cacheWriteTokens
-    const cacheHitRate =
-      promptTokens > 0 ? Math.round((cur.cacheReadTokens / promptTokens) * 1000) / 10 : 0
-    const avgPerReply = cur.replied > 0 ? Math.round(cur.totalTokens / cur.replied) : 0
-    const toolErrorRate =
-      cur.toolCalls > 0 ? Math.round((cur.toolErrors / cur.toolCalls) * 1000) / 10 : 0
-    const triageLat = calcPercentiles(cur.triageLatencies)
-    const triageDeflectRate =
-      cur.triageTotal > 0
-        ? Math.round(((cur.triageSilent + cur.triageQuickReply) / cur.triageTotal) * 1000) / 10
-        : 0
-
     const memoryDetailRaw = this.host.store.getMemoryObservabilityDetail({
       ...(botId ? { botId } : {}),
       fromMs: agg.fromMs,
@@ -604,114 +827,6 @@ export class ObservabilityService {
         r.archivedAtMs >= agg.fromMs &&
         r.archivedAtMs < agg.toMs,
     ).length
-
-    // Technical metrics
-    const curLat = calcPercentiles(cur.latencies)
-    const prevLat = calcPercentiles(prev.latencies)
-    const curQueueLat = calcPercentiles(cur.queueWaitLatencies)
-    const curExecLat = calcPercentiles(cur.execLatencies)
-    const curProactiveLat = calcPercentiles(cur.proactiveLatencies)
-    const curDenom = cur.replied + cur.errors
-    const prevDenom = prev.replied + prev.errors
-    const curSuccessRate = curDenom > 0 ? Math.round((cur.replied / curDenom) * 1000) / 10 : 100
-    const prevSuccessRate = prevDenom > 0 ? Math.round((prev.replied / prevDenom) * 1000) / 10 : 100
-    const errorRate = curDenom > 0 ? Math.round((cur.errors / curDenom) * 1000) / 10 : 0
-    const triageFallbackRate =
-      cur.triageTotal > 0 ? Math.round((cur.triageFallback / cur.triageTotal) * 1000) / 10 : 0
-
-    const lifecycle = this.host.getLifecycleStatus()
-    const concurrency = this.host.getConcurrencyStats()
-    const splitBrains = this.host.listSplitBrainAlerts()
-    const enabledBots = allBotRows.filter((b) => b.enabled)
-    const onlineBots = enabledBots.filter((b) => b.connected).length
-    const ackP50Values = allBotRows.filter((b) => b.ackSamples > 0).map((b) => b.ackP50Ms)
-    const avgAckP50Ms =
-      ackP50Values.length > 0
-        ? Math.round(ackP50Values.reduce((a, b) => a + b, 0) / ackP50Values.length)
-        : 0
-    const maxAckP95Ms = allBotRows.reduce((max, b) => Math.max(max, b.ackP95Ms), 0)
-    const totalSdkErrors = allBotRows.reduce((sum, b) => sum + b.sdkErrorCount, 0)
-
-    const mem = process.memoryUsage()
-    const elMeanMs = this.readHistogramMs(this.eventLoopMonitor?.mean)
-    const elP95Ms = this.readHistogramMs(this.eventLoopMonitor?.percentile(95))
-    const elMaxMs = this.readHistogramMs(this.eventLoopMonitor?.max)
-
-    const recentErrors = this.host.store
-      .listEvents(120)
-      .filter((e) => {
-        if (e.kind !== 'error') return false
-        if (e.timestampMs < agg.fromMs || e.timestampMs > agg.toMs) return false
-        if (botId && e.botId !== botId) return false
-        if (chatId && chatId !== P2P_CHAT_FILTER_VALUE && e.chatId !== chatId) return false
-        if (senderId && (!e.sessionId || !agg.matchedSessionIds.has(e.sessionId))) return false
-        return true
-      })
-      .slice(0, 12)
-      .map((e) => {
-        const bot = botsById.get(e.botId)
-        const botDisplay = e.botName?.trim() || bot?.name || e.botId
-        let nextChatName = e.chatName
-        if (e.chatId) {
-          if (isInternalChatId(e.chatId)) {
-            nextChatName = e.chatId.startsWith('dream:') ? 'Auto-Dream' : '系统任务'
-          } else if (!isReadableChatName(e.chatName, e.chatId)) {
-            const resolved = this.host.store.resolveChatTarget?.(e.botId, e.chatId)
-            nextChatName = resolved ? formatChatDisplayName(resolved) : '未命名群聊'
-          }
-        }
-        const nextSummary = /\bcli_[a-zA-Z0-9_-]+\b/.test(e.summary)
-          ? e.summary.replace(/\bcli_[a-zA-Z0-9_-]+\b/g, botDisplay)
-          : e.summary
-        if (nextChatName === e.chatName && nextSummary === e.summary) return e
-        return {
-          ...e,
-          ...(nextChatName ? { chatName: nextChatName } : {}),
-          summary: nextSummary,
-        }
-      })
-
-    const interruptedRecoveries = this.host.store
-      .listEvents(200)
-      .filter(
-        (e) =>
-          e.timestampMs >= agg.fromMs &&
-          e.kind === 'lifecycle' &&
-          /恢复|续跑|重连/.test(e.summary) &&
-          (!botId || e.botId === botId),
-      ).length
-
-    const tables = Object.entries(storageStats.tableCounts)
-      .map(([table, rows]) => ({ table, rows: Number(rows) || 0 }))
-      .sort((a, b) => b.rows - a.rows)
-
-    const activeSessionsInWindow = Math.max(cur.sessions.size, agg.createdSessionsInWindow)
-    const prevSessionsInWindow = Math.max(prev.sessions.size, agg.prevCreatedSessions)
-
-    let latestReflection: ObservabilityListenerReflection | undefined
-    const dreamSessions = this.host.store.listDreamSessions?.(botId || undefined) ?? []
-    for (const ds of dreamSessions) {
-      if (ds.status !== 'succeeded') continue
-      if (botId && ds.botId !== botId) continue
-      if (!ds.proactiveStats?.ruleReflectionRan) continue
-      const summary = ds.proactiveStats.ruleReflectionSummary?.trim() || ds.summary?.trim() || ''
-      if (!summary) continue
-      latestReflection = {
-        botId: ds.botId,
-        botName: ds.botName || botsById.get(ds.botId)?.name || ds.botId,
-        dateKey: ds.dateKey,
-        sessionId: ds.sessionId,
-        evaluatedRules: ds.proactiveStats.rulesEvaluated ?? 0,
-        suggestionsCount: ds.proactiveStats.ruleSuggestionsCount ?? 0,
-        summary,
-        generatedAtMs: ds.lastActivityMs,
-      }
-      break
-    }
-    const listeners = latestReflection
-      ? { ...agg.listeners, latestReflection }
-      : agg.listeners
-
     const proactiveDetails = this.buildProactiveDetails({
       botId,
       fromMs: agg.fromMs,
@@ -725,194 +840,240 @@ export class ObservabilityService {
     })
 
     return {
-      generatedAtMs: nowMs,
-      window: agg.window,
-      fromMs: agg.fromMs,
-      toMs: agg.toMs,
-      bucketSpanMs: agg.bucketSpanMs,
-      filters: {
-        botId,
-        chatId,
-        senderId,
-        chats: agg.chatFilterOptions,
-        senders: agg.senderFilterOptions,
+      scheduleRuns: cur.scheduleRuns,
+      reminderRuns: cur.reminderRuns,
+      dreamRuns: cur.dreamRuns,
+      activeReminders: activeReminders.length,
+      pendingConfirmReminders,
+      configuredSchedules: this.host.getConfiguredScheduleCount(),
+      activeMemories: memoryDetailRaw.activeCount,
+      pinnedMemories: memoryDetailRaw.pinnedCount,
+      totalMemoryRecalls: memoryDetailRaw.totalRecalls,
+      memoryDetail: proactiveDetails.memoryDetail,
+      automationDetail: proactiveDetails.automationDetail,
+    }
+  }
+
+  private buildProductMetrics(params: {
+    readonly agg: ObservabilityRepoAggregate
+    readonly botId: string
+    readonly botsById: ReadonlyMap<string, LarkBotConfig>
+    readonly liveBindings: number
+    readonly botRanking: readonly ObservabilityBotRow[]
+    readonly chatRanking: readonly ObservabilityChatRow[]
+  }): ObservabilityPayload['product'] {
+    const { agg, botId, botsById, liveBindings, botRanking, chatRanking } = params
+    const cur = agg.current
+    const prev = agg.previous
+    const promptTokens = cur.inputTokens + cur.cacheReadTokens + cur.cacheWriteTokens
+    const triageLat = calcPercentiles(cur.triageLatencies)
+    const activeSessionsInWindow = Math.max(cur.sessions.size, agg.createdSessionsInWindow)
+    const prevSessionsInWindow = Math.max(prev.sessions.size, agg.prevCreatedSessions)
+    const dreamSessions = this.host.store.listDreamSessions?.(botId || undefined) ?? []
+    const latestReflection = resolveLatestListenerReflection(dreamSessions, botId, botsById)
+    const listeners = latestReflection
+      ? { ...agg.listeners, latestReflection }
+      : agg.listeners
+    const proactive = this.buildProactiveMetrics({ agg, botId, botsById, dreamSessions })
+
+    return {
+      tokens: {
+        total: cur.totalTokens,
+        input: cur.inputTokens,
+        output: cur.outputTokens,
+        cacheRead: cur.cacheReadTokens,
+        cacheWrite: cur.cacheWriteTokens,
+        reasoning: cur.reasoningTokens,
+        cacheHitRate: calcPctRate(cur.cacheReadTokens, promptTokens),
+        avgPerReply: cur.replied > 0 ? Math.round(cur.totalTokens / cur.replied) : 0,
+        deltaPct: calcDeltaPct(cur.totalTokens, prev.totalTokens),
       },
-      backfill: this.backfillRunner.getProgress(),
-      product: {
-        tokens: {
-          total: cur.totalTokens,
-          input: cur.inputTokens,
-          output: cur.outputTokens,
-          cacheRead: cur.cacheReadTokens,
-          cacheWrite: cur.cacheWriteTokens,
-          reasoning: cur.reasoningTokens,
-          cacheHitRate,
-          avgPerReply,
-          deltaPct: calcDeltaPct(cur.totalTokens, prev.totalTokens),
+      sessions: {
+        activeInWindow: activeSessionsInWindow,
+        createdInWindow: agg.createdSessionsInWindow,
+        archivedInWindow: agg.archivedSessionsInWindow,
+        liveBindings,
+        deltaPct: calcDeltaPct(activeSessionsInWindow, prevSessionsInWindow),
+      },
+      traffic: {
+        inbound: cur.inbound,
+        replied: cur.replied,
+        silentSkipped: cur.silentSkipped,
+        ignored: cur.ignored,
+        errors: cur.errors,
+        llmSteps: cur.llmSteps,
+        toolCalls: cur.toolCalls,
+        toolErrors: cur.toolErrors,
+        toolErrorRate: calcPctRate(cur.toolErrors, cur.toolCalls),
+        deltaPct: calcDeltaPct(cur.inbound, prev.inbound),
+      },
+      triage: {
+        total: cur.triageTotal,
+        silent: cur.triageSilent,
+        quickReply: cur.triageQuickReply,
+        handoff: cur.triageHandoff,
+        fallback: cur.triageFallback,
+        deflectRate: calcPctRate(cur.triageSilent + cur.triageQuickReply, cur.triageTotal),
+        avgLatencyMs: triageLat.avgMs,
+        p95LatencyMs: triageLat.p95Ms,
+        totalTokens: cur.triageTokens,
+      },
+      proactive,
+      models: agg.models,
+      agents: agg.agents,
+      triggers: agg.triggers,
+      listeners,
+      heatmap: agg.heatmap,
+      botRanking,
+      chatRanking,
+      senderRanking: agg.senderRanking,
+    }
+  }
+
+  private buildConnectionsMetrics(
+    allBotRows: readonly ObservabilityBotRow[],
+  ): ObservabilityPayload['technical']['connections'] {
+    const splitBrains = this.host.listSplitBrainAlerts()
+    const enabledBots = allBotRows.filter((b) => b.enabled)
+    const onlineBots = enabledBots.filter((b) => b.connected).length
+    const ackP50Values = allBotRows.filter((b) => b.ackSamples > 0).map((b) => b.ackP50Ms)
+    const avgAckP50Ms =
+      ackP50Values.length > 0
+        ? Math.round(ackP50Values.reduce((a, b) => a + b, 0) / ackP50Values.length)
+        : 0
+    const maxAckP95Ms = allBotRows.reduce((max, b) => Math.max(max, b.ackP95Ms), 0)
+    const totalSdkErrors = allBotRows.reduce((sum, b) => sum + b.sdkErrorCount, 0)
+
+    return {
+      onlineBots,
+      enabledBots: enabledBots.length,
+      totalBots: allBotRows.length,
+      avgAckP50Ms,
+      maxAckP95Ms,
+      totalSdkErrors,
+      splitBrainCount: splitBrains.length,
+      bots: allBotRows,
+    }
+  }
+
+  private buildRuntimeMetrics(nowMs: number): ObservabilityPayload['technical']['runtime'] {
+    const lifecycle = this.host.getLifecycleStatus()
+    const concurrency = this.host.getConcurrencyStats()
+    const mem = process.memoryUsage()
+
+    return {
+      phase: lifecycle.phase,
+      draining: lifecycle.draining,
+      pid: process.pid,
+      nodeVersion: process.version,
+      platform: process.platform,
+      uptimeSec: Math.max(0, Math.round((nowMs - this.host.startedAtMs) / 1000)),
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      heapTotalBytes: mem.heapTotal,
+      externalBytes: mem.external,
+      eventLoopMeanMs: this.readHistogramMs(this.eventLoopMonitor?.mean),
+      eventLoopP95Ms: this.readHistogramMs(this.eventLoopMonitor?.percentile(95)),
+      eventLoopMaxMs: this.readHistogramMs(this.eventLoopMonitor?.max),
+      activeTurns: lifecycle.activeTurns.length,
+      activeTriageCount: lifecycle.activeTriageCount,
+      activeRemindersCount: lifecycle.activeRemindersCount,
+      activeDreamingCount: lifecycle.activeDreamingCount,
+      persistedPendingTurns: lifecycle.persistedPendingTurns,
+      activeActors: concurrency.activeActors,
+      queuedTurns: concurrency.queuedTurns,
+      vitalsSeries: [...this.vitals],
+    }
+  }
+
+  private buildLatencyMetrics(
+    agg: ObservabilityRepoAggregate,
+  ): ObservabilityPayload['technical']['latency'] {
+    const cur = agg.current
+    const prev = agg.previous
+    const curLat = calcPercentiles(cur.latencies)
+    const prevLat = calcPercentiles(prev.latencies)
+    const curQueueLat = calcPercentiles(cur.queueWaitLatencies)
+    const curExecLat = calcPercentiles(cur.execLatencies)
+    const curProactiveLat = calcPercentiles(cur.proactiveLatencies)
+
+    return {
+      samples: curLat.samples,
+      avgMs: curLat.avgMs,
+      p50Ms: curLat.p50Ms,
+      p75Ms: curLat.p75Ms,
+      p95Ms: curLat.p95Ms,
+      p99Ms: curLat.p99Ms,
+      maxMs: curLat.maxMs,
+      deltaP95Pct: calcDeltaPct(curLat.p95Ms, prevLat.p95Ms),
+      histogram: agg.latencyHistogram,
+      breakdown: {
+        queueWait: {
+          samples: curQueueLat.samples,
+          queuedCount: cur.queuedTurnCount,
+          avgMs: curQueueLat.avgMs,
+          p95Ms: curQueueLat.p95Ms,
+          maxMs: curQueueLat.maxMs,
         },
-        sessions: {
-          activeInWindow: activeSessionsInWindow,
-          createdInWindow: agg.createdSessionsInWindow,
-          archivedInWindow: agg.archivedSessionsInWindow,
-          liveBindings: filteredBindings.length,
-          deltaPct: calcDeltaPct(activeSessionsInWindow, prevSessionsInWindow),
-        },
-        traffic: {
-          inbound: cur.inbound,
-          replied: cur.replied,
-          silentSkipped: cur.silentSkipped,
-          ignored: cur.ignored,
-          errors: cur.errors,
-          llmSteps: cur.llmSteps,
-          toolCalls: cur.toolCalls,
-          toolErrors: cur.toolErrors,
-          toolErrorRate,
-          deltaPct: calcDeltaPct(cur.inbound, prev.inbound),
-        },
-        triage: {
-          total: cur.triageTotal,
-          silent: cur.triageSilent,
-          quickReply: cur.triageQuickReply,
-          handoff: cur.triageHandoff,
-          fallback: cur.triageFallback,
-          deflectRate: triageDeflectRate,
-          avgLatencyMs: triageLat.avgMs,
-          p95LatencyMs: triageLat.p95Ms,
-          totalTokens: cur.triageTokens,
+        exec: {
+          samples: curExecLat.samples,
+          avgMs: curExecLat.avgMs,
+          p95Ms: curExecLat.p95Ms,
+          maxMs: curExecLat.maxMs,
         },
         proactive: {
-          scheduleRuns: cur.scheduleRuns,
-          reminderRuns: cur.reminderRuns,
-          dreamRuns: cur.dreamRuns,
-          activeReminders: activeReminders.length,
-          pendingConfirmReminders,
-          configuredSchedules: this.host.getConfiguredScheduleCount(),
-          activeMemories: memoryDetailRaw.activeCount,
-          pinnedMemories: memoryDetailRaw.pinnedCount,
-          totalMemoryRecalls: memoryDetailRaw.totalRecalls,
-          memoryDetail: proactiveDetails.memoryDetail,
-          automationDetail: proactiveDetails.automationDetail,
+          samples: curProactiveLat.samples,
+          avgMs: curProactiveLat.avgMs,
+          p95Ms: curProactiveLat.p95Ms,
+          maxMs: curProactiveLat.maxMs,
         },
-        models: agg.models,
-        agents: agg.agents,
-        triggers: agg.triggers,
-        listeners,
-        heatmap: agg.heatmap,
-        botRanking,
-        chatRanking,
-        senderRanking: agg.senderRanking,
       },
-      technical: {
-        sla: {
-          successRate: curSuccessRate,
-          deltaPct:
-            prevDenom > 0
-              ? Math.round((curSuccessRate - prevSuccessRate) * 10) / 10
-              : null,
-          errorRate,
-          triageFallbackRate,
-          toolErrorRate,
-          totalErrors: cur.errors,
-          abortedTurns: cur.abortedTurns,
-          interruptedRecoveries,
-        },
-        latency: {
-          samples: curLat.samples,
-          avgMs: curLat.avgMs,
-          p50Ms: curLat.p50Ms,
-          p75Ms: curLat.p75Ms,
-          p95Ms: curLat.p95Ms,
-          p99Ms: curLat.p99Ms,
-          maxMs: curLat.maxMs,
-          deltaP95Pct: calcDeltaPct(curLat.p95Ms, prevLat.p95Ms),
-          histogram: agg.latencyHistogram,
-          breakdown: {
-            queueWait: {
-              samples: curQueueLat.samples,
-              queuedCount: cur.queuedTurnCount,
-              avgMs: curQueueLat.avgMs,
-              p95Ms: curQueueLat.p95Ms,
-              maxMs: curQueueLat.maxMs,
-            },
-            exec: {
-              samples: curExecLat.samples,
-              avgMs: curExecLat.avgMs,
-              p95Ms: curExecLat.p95Ms,
-              maxMs: curExecLat.maxMs,
-            },
-            proactive: {
-              samples: curProactiveLat.samples,
-              avgMs: curProactiveLat.avgMs,
-              p95Ms: curProactiveLat.p95Ms,
-              maxMs: curProactiveLat.maxMs,
-            },
-          },
-        },
-        connections: {
-          onlineBots,
-          enabledBots: enabledBots.length,
-          totalBots: allBotRows.length,
-          avgAckP50Ms,
-          maxAckP95Ms,
-          totalSdkErrors,
-          splitBrainCount: splitBrains.length,
-          bots: allBotRows,
-        },
-        runtime: {
-          phase: lifecycle.phase,
-          draining: lifecycle.draining,
-          pid: process.pid,
-          nodeVersion: process.version,
-          platform: process.platform,
-          uptimeSec: Math.max(0, Math.round((nowMs - this.host.startedAtMs) / 1000)),
-          rssBytes: mem.rss,
-          heapUsedBytes: mem.heapUsed,
-          heapTotalBytes: mem.heapTotal,
-          externalBytes: mem.external,
-          eventLoopMeanMs: elMeanMs,
-          eventLoopP95Ms: elP95Ms,
-          eventLoopMaxMs: elMaxMs,
-          activeTurns: lifecycle.activeTurns.length,
-          activeTriageCount: lifecycle.activeTriageCount,
-          activeRemindersCount: lifecycle.activeRemindersCount,
-          activeDreamingCount: lifecycle.activeDreamingCount,
-          persistedPendingTurns: lifecycle.persistedPendingTurns,
-          activeActors: concurrency.activeActors,
-          queuedTurns: concurrency.queuedTurns,
-          vitalsSeries: [...this.vitals],
-        },
-        storage: {
-          scannedAtMs: storageScan.scannedAtMs,
-          totalBytes: storageScan.totalBytes,
-          bridgeBytes: storageScan.bridgeBytes,
-          dshBytes: storageScan.dshBytes,
-          dbBytes: storageStats.dbBytes,
-          walBytes: storageStats.walBytes,
-          shmBytes: storageStats.shmBytes,
-          walBloated: walCheck.bloated,
-          walDetail: walCheck.bloated
-            ? walCheck.detail
-            : `WAL ${walCheck.walMb} MB / 主库 ${walCheck.dbMb} MB，状态健康`,
-          journalMode: storageStats.journalMode,
-          schemaVersion: storageStats.schemaVersion,
-          pageCount: storageStats.pageCount,
-          pageSize: storageStats.pageSize,
-          integrityOk: integrity.ok && integrity.foreignKeyErrors === 0,
-          foreignKeyErrors: integrity.foreignKeyErrors,
-          categories: storageScan.categories,
-          tables,
-        },
-        database: {
-          ...this.host.store.getDatabasePerfSnapshot(),
-          apiRoutes: this.getApiPerfSnapshot(),
-        },
-        errors: {
-          breakdown: agg.errors,
-          recent: recentErrors,
-        },
-        alerts: this.host.getDiagnosticAlerts(),
+    }
+  }
+
+  private buildTechnicalMetrics(params: {
+    readonly agg: ObservabilityRepoAggregate
+    readonly nowMs: number
+    readonly allBotRows: readonly ObservabilityBotRow[]
+    readonly storage: ObservabilityPayload['technical']['storage']
+    readonly recentErrors: readonly LarkAuditEvent[]
+    readonly interruptedRecoveries: number
+  }): ObservabilityPayload['technical'] {
+    const { agg, nowMs, allBotRows, storage, recentErrors, interruptedRecoveries } = params
+    const cur = agg.current
+    const prev = agg.previous
+    const curDenom = cur.replied + cur.errors
+    const prevDenom = prev.replied + prev.errors
+    const curSuccessRate = calcPctRate(cur.replied, curDenom, 100)
+    const prevSuccessRate = calcPctRate(prev.replied, prevDenom, 100)
+
+    return {
+      sla: {
+        successRate: curSuccessRate,
+        deltaPct:
+          prevDenom > 0
+            ? Math.round((curSuccessRate - prevSuccessRate) * 10) / 10
+            : null,
+        errorRate: calcPctRate(cur.errors, curDenom),
+        triageFallbackRate: calcPctRate(cur.triageFallback, cur.triageTotal),
+        toolErrorRate: calcPctRate(cur.toolErrors, cur.toolCalls),
+        totalErrors: cur.errors,
+        abortedTurns: cur.abortedTurns,
+        interruptedRecoveries,
       },
-      series: agg.series,
+      latency: this.buildLatencyMetrics(agg),
+      connections: this.buildConnectionsMetrics(allBotRows),
+      runtime: this.buildRuntimeMetrics(nowMs),
+      storage,
+      database: {
+        ...this.host.store.getDatabasePerfSnapshot(),
+        apiRoutes: this.getApiPerfSnapshot(),
+      },
+      errors: {
+        breakdown: agg.errors,
+        recent: recentErrors,
+      },
+      alerts: this.host.getDiagnosticAlerts(),
     }
   }
 
@@ -1392,7 +1553,7 @@ export class ObservabilityService {
     readonly toMs: number
     readonly botsById: ReadonlyMap<string, { readonly name: string }>
     readonly triggers: readonly ObservabilityTriggerBreakdown[]
-    readonly dreamSessions: ReturnType<LarkBridgeStore['listDreamSessions']>
+    readonly dreamSessions: readonly LarkDreamSession[]
     readonly memoryDetailRaw: ReturnType<LarkBridgeStore['getMemoryObservabilityDetail']>
     readonly delegationReminders: number
     readonly archivedRemindersInWindow: number
@@ -1700,7 +1861,7 @@ export class ObservabilityService {
 
     const categories: StorageCategoryEntry[] = nonEmpty.map((c) => ({
       ...c,
-      sharePct: totalBytes > 0 ? Math.round((c.bytes / totalBytes) * 1000) / 10 : 0,
+      sharePct: calcPctRate(c.bytes, totalBytes),
     }))
 
     return {
