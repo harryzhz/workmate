@@ -16,6 +16,7 @@ import {
   trimInvisibleText,
   type LarkBotConfig,
   type LarkBotStatus,
+  type LarkGroupConfig,
   type LarkHistoryMessage,
   type LarkMessageDetail,
   type LarkReminderItem,
@@ -1475,6 +1476,7 @@ export class AgentToolFacade {
         msgType: 'interactive',
         content: JSON.stringify(card),
       })
+      this.host.getReminders?.().markSessionOutboundSent?.(sessionId)
       return { ...(sent.messageId ? { messageId: sent.messageId } : {}), deliveredMarkdown: markdown }
     }
 
@@ -1499,48 +1501,70 @@ export class AgentToolFacade {
         : { replyMode: 'chat' as const }),
       card,
     })
+    this.host.getReminders?.().markSessionOutboundSent?.(sessionId)
 
     const scopeId = inThread ? item.origin.replyToMessageId! : sent.messageId
     if (scopeId) {
-      const now = Date.now()
-      const idleMinutes = group?.idleCloseMinutes ?? bot.idleCloseMinutes
-      const runtime = resolveEffectiveAgentRuntime(bot, group)
-      const rawDir = item.workingDir || group?.workingDir.trim() || bot.defaultWorkingDir
-      const chatName = this.host.store.resolveChatName(bot.id, chatId)
-      const reminderRouteKey = buildRouteKey(bot.larkAppId, chatId, scopeId)
-      await this.host.sessions.replaceRouteBinding({
-        routeKey: reminderRouteKey,
-        botId: bot.id,
-        botName: bot.name,
-        larkAppId: bot.larkAppId,
-        chatType: 'group',
+      await this.bindDeliveredGroupReminderRoute({
+        item,
+        bot,
+        group,
         chatId,
-        ...(chatName ? { chatName } : {}),
-        workspaceName: this.host.store.resolveGroupWorkspaceName(bot, group, chatName),
+        scopeId,
         sessionId,
-        agentPreset: runtime.agentPreset,
-        ...(runtime.runtimeProfileId ? { runtimeProfileId: runtime.runtimeProfileId } : {}),
-        ...(runtime.model ? { model: runtime.model } : {}),
-        ...(runtime.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
-        workingDir: expandWorkingDir(rawDir) || rawDir,
-        trigger: 'reminder',
-        createdAtMs: now,
-        lastActivityMs: now,
-        ...(idleMinutes > 0 ? { idleCloseMs: idleMinutes * 60_000 } : {}),
+        threadId: sent.threadId,
       })
-      if (sent.threadId) {
-        this.host.store.bindRouteAlias(
-          reminderRouteKey,
-          buildRouteKey(bot.larkAppId, chatId, sent.threadId),
-        )
-      }
-      // Hand off ownership of the host-rooted reminder session handle to SessionCoordinator
-      // so follow-up replies on this card survive hot-reload without racing `reminders.stop()`.
-      const reminderHandle = this.host.getReminders().releaseSessionHandle?.(sessionId)
-      if (reminderHandle) {
-        this.host.sessions.adoptSessionHandle?.(sessionId, reminderHandle)
-      }
     }
     return { ...(sent.messageId ? { messageId: sent.messageId } : {}), deliveredMarkdown: markdown }
+  }
+
+  private async bindDeliveredGroupReminderRoute(input: {
+    readonly item: LarkReminderItem
+    readonly bot: LarkBotConfig
+    readonly group: LarkGroupConfig | undefined
+    readonly chatId: string
+    readonly scopeId: string
+    readonly sessionId: string
+    readonly threadId: string | undefined
+  }): Promise<void> {
+    const { item, bot, group, chatId, scopeId, sessionId, threadId } = input
+    const now = Date.now()
+    const idleMinutes = group?.idleCloseMinutes ?? bot.idleCloseMinutes
+    const runtime = resolveEffectiveAgentRuntime(bot, group)
+    const rawDir = item.workingDir || group?.workingDir.trim() || bot.defaultWorkingDir
+    const chatName = this.host.store.resolveChatName(bot.id, chatId)
+    const reminderRouteKey = buildRouteKey(bot.larkAppId, chatId, scopeId)
+    await this.host.sessions.replaceRouteBinding({
+      routeKey: reminderRouteKey,
+      botId: bot.id,
+      botName: bot.name,
+      larkAppId: bot.larkAppId,
+      chatType: 'group',
+      chatId,
+      ...(chatName ? { chatName } : {}),
+      workspaceName: this.host.store.resolveGroupWorkspaceName(bot, group, chatName),
+      sessionId,
+      agentPreset: runtime.agentPreset,
+      ...(runtime.runtimeProfileId ? { runtimeProfileId: runtime.runtimeProfileId } : {}),
+      ...(runtime.model ? { model: runtime.model } : {}),
+      ...(runtime.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+      workingDir: expandWorkingDir(rawDir) || rawDir,
+      trigger: 'reminder',
+      createdAtMs: now,
+      lastActivityMs: now,
+      ...(idleMinutes > 0 ? { idleCloseMs: idleMinutes * 60_000 } : {}),
+    })
+    if (threadId) {
+      this.host.store.bindRouteAlias(
+        reminderRouteKey,
+        buildRouteKey(bot.larkAppId, chatId, threadId),
+      )
+    }
+    // Hand off ownership of the host-rooted reminder session handle to SessionCoordinator
+    // so follow-up replies on this card survive hot-reload without racing `reminders.stop()`.
+    const reminderHandle = this.host.getReminders?.().releaseSessionHandle?.(sessionId)
+    if (reminderHandle) {
+      this.host.sessions.adoptSessionHandle?.(sessionId, reminderHandle)
+    }
   }
 }
