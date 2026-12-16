@@ -526,7 +526,8 @@ export class ObservabilityService {
     readonly refreshStorage?: boolean
     readonly nowMs?: number
   } = {}): Promise<ObservabilityPayload> {
-    const nowMs = options.nowMs ?? Date.now()
+    const explicitNowMs = options.nowMs
+    const nowMs = explicitNowMs ?? Date.now()
     const filters: PayloadFilters = {
       botId: options.botId?.trim() || '',
       chatId: options.chatId?.trim() || '',
@@ -536,7 +537,7 @@ export class ObservabilityService {
     // Ensure fast SQLite-only historical backfill (audit_events + triage_sessions) has run at least once.
     this.backfillRunner.backfillSqliteTablesOnce()
 
-    const agg = await this.queryAggregateWithSenderHydration(options.window, filters, nowMs)
+    const agg = await this.queryAggregateWithSenderHydration(options.window, filters, explicitNowMs)
     const storage = await this.collectStorageTelemetry(Boolean(options.refreshStorage))
 
     const bots = this.host.store.listBots()
@@ -599,14 +600,14 @@ export class ObservabilityService {
   private async queryAggregateWithSenderHydration(
     window: ObservabilityWindow | undefined,
     filters: PayloadFilters,
-    nowMs: number,
+    explicitNowMs: number | undefined,
   ): Promise<ObservabilityRepoAggregate> {
     const queryOptions = {
       ...(window ? { window } : {}),
       ...(filters.botId ? { botId: filters.botId } : {}),
       ...(filters.chatId ? { chatId: filters.chatId } : {}),
       ...(filters.senderId ? { senderId: filters.senderId } : {}),
-      nowMs,
+      ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
     }
     const agg = this.host.store.queryObservabilityAggregate(queryOptions)
     if (agg.unresolvedSenderChats.length === 0 || !this.host.syncGroupMemberProfiles) {

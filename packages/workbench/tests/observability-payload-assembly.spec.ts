@@ -832,4 +832,68 @@ describe('ObservabilityService.getPayload assembly contracts', () => {
     expect(payload.product.senderRanking[0]?.senderName).toBe('Alex Chen')
     expect(payload.technical.storage.integrityOk).toBe(true)
   })
+
+  it('preserves 5s live aggregateCache when nowMs is omitted, caches hydrated re-queries, and forwards explicit nowMs', async () => {
+    const { dataDir, store } = makeStoreFixture()
+    const liveNowMs = Date.now()
+
+    seedBot(store, { id: 'bot-a', name: 'Alpha Bot', appId: 'cli_alpha' })
+    store.upsertGroup({ botId: 'bot-a', chatId: 'oc_team', chatName: 'Team Room', enabled: true })
+    store.recordUsageEvent({
+      id: 'step:live-cache:1',
+      timestampMs: liveNowMs - 60_000,
+      recordKind: 'llm_step',
+      botId: 'bot-a',
+      chatId: 'oc_team',
+      chatType: 'group',
+      sessionId: 'sess-live-cache',
+      senderId: 'ou_live_1',
+      senderType: 'user',
+      trigger: 'mention',
+      outcome: 'completed',
+      inputTokens: 320,
+      outputTokens: 80,
+    })
+
+    const syncGroupMemberProfiles = vi.fn(async (botId: string) => {
+      store.upsertSenderProfile({
+        botId,
+        openId: 'ou_live_1',
+        name: 'Sam Lin',
+        senderType: 'user',
+        updatedAtMs: Date.now(),
+      })
+      return 1
+    })
+
+    const queryAggSpy = vi.spyOn(store, 'queryObservabilityAggregate')
+    const listProfilesSpy = vi.spyOn(store.observabilityRepo, 'listSenderProfiles')
+
+    const svc = makeService(dataDir, store, liveNowMs, { syncGroupMemberProfiles })
+
+    // 1. Live call without nowMs: initial miss + sender hydration invalidates & repopulates 5s cache
+    const first = await svc.getPayload({ window: '24h' })
+    expect(first.product.senderRanking[0]?.senderName).toBe('Sam Lin')
+    expect(first.product.tokens.total).toBe(400)
+    expect(queryAggSpy).toHaveBeenCalledTimes(2)
+    expect(queryAggSpy).toHaveBeenNthCalledWith(1, { window: '24h' })
+    expect(queryAggSpy).toHaveBeenNthCalledWith(2, { window: '24h' })
+    expect(listProfilesSpy).toHaveBeenCalledTimes(2)
+
+    // 2. Immediate live follow-up without nowMs: must hit 5s aggregateCache (no full SQLite rescan)
+    const second = await svc.getPayload({ window: '24h' })
+    expect(second.product.senderRanking[0]?.senderName).toBe('Sam Lin')
+    expect(second.product.tokens.total).toBe(400)
+    expect(queryAggSpy).toHaveBeenCalledTimes(3)
+    expect(queryAggSpy).toHaveBeenNthCalledWith(3, { window: '24h' })
+    expect(listProfilesSpy).toHaveBeenCalledTimes(2)
+
+    // 3. Explicit nowMs: forwarded intact and bypasses live cache
+    const explicitNowMs = liveNowMs - 1_000
+    const third = await svc.getPayload({ window: '24h', nowMs: explicitNowMs })
+    expect(third.generatedAtMs).toBe(explicitNowMs)
+    expect(queryAggSpy).toHaveBeenCalledTimes(4)
+    expect(queryAggSpy).toHaveBeenNthCalledWith(4, { window: '24h', nowMs: explicitNowMs })
+    expect(listProfilesSpy).toHaveBeenCalledTimes(3)
+  })
 })
