@@ -138,6 +138,8 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
   readonly kind: string
   private readonly client: CodexRuntimeClient
   private readonly swarmCapability?: RuntimeSwarmCapability
+  /** Tracks whether WorkMate explicitly enabled `multi_agent_v2` on the current live connection. */
+  private swarmOverrideApplied = false
 
   constructor(
     private readonly ctx: Context,
@@ -177,19 +179,21 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
       options?.swarmActive && this.swarmCapability?.strategy === 'app-server-config',
     )
     if (this.client.isConnected && this.client.threadId) {
-      if (wantMultiAgentV2 && !this.client.isMultiAgentV2Enabled) {
-        return await this.client.startOrResume({
+      if (wantMultiAgentV2 !== this.swarmOverrideApplied) {
+        const resumed = await this.client.startOrResume({
           threadId: this.client.threadId,
           ...(model ? { model } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           approvalPolicy: this.spec.approvalPolicy,
           sandbox: this.spec.sandbox,
-          enableMultiAgentV2: true,
+          enableMultiAgentV2: wantMultiAgentV2,
         })
+        this.swarmOverrideApplied = wantMultiAgentV2
+        return resumed
       }
       return this.client.threadId
     }
-    return await this.client.startOrResume({
+    const started = await this.client.startOrResume({
       ...(existingExternalId ? { threadId: existingExternalId } : {}),
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -197,6 +201,8 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
       sandbox: this.spec.sandbox,
       ...(wantMultiAgentV2 ? { enableMultiAgentV2: true } : {}),
     })
+    this.swarmOverrideApplied = wantMultiAgentV2
+    return started
   }
 
   async runTurn(
@@ -204,10 +210,12 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
     onEvent: (event: ExternalTurnEvent) => void,
     signal: AbortSignal,
   ): Promise<ExternalTurnRunResult> {
+    const wantMultiAgentV2 = Boolean(
+      request.swarmMode && this.swarmCapability?.strategy === 'app-server-config',
+    )
     if (
-      request.swarmMode &&
       this.swarmCapability?.strategy === 'app-server-config' &&
-      !this.client.isMultiAgentV2Enabled &&
+      wantMultiAgentV2 !== this.swarmOverrideApplied &&
       this.client.threadId
     ) {
       await this.client.startOrResume({
@@ -216,8 +224,9 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
         ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
         approvalPolicy: this.spec.approvalPolicy,
         sandbox: this.spec.sandbox,
-        enableMultiAgentV2: true,
+        enableMultiAgentV2: wantMultiAgentV2,
       })
+      this.swarmOverrideApplied = wantMultiAgentV2
     }
     let text = extractTextFromMessages(request.messages)
     if (request.swarmMode && this.swarmCapability?.injectsOrchestrationGuidance) {
@@ -267,6 +276,7 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
   }
 
   async close(): Promise<void> {
+    this.swarmOverrideApplied = false
     await this.client.close()
   }
 }

@@ -352,7 +352,7 @@ async function handleSwarmCommand(
     return
   }
 
-  if (!binding || !liveAgent) {
+  if (!binding) {
     await reply(
       targetEnabled
         ? '当前没有活跃会话，暂无法开启常驻蜂群模式。\n你可以直接发送 `/swarm <任务描述>` 启动单轮蜂群任务，或先发起普通对话后再发送 `/swarm on` 开启常驻模式。'
@@ -361,7 +361,16 @@ async function handleSwarmCommand(
     return
   }
 
-  await setSessionTeamModeEnabled(host.ctx, liveAgent, targetEnabled)
+  if (!liveAgent) {
+    await reply(
+      targetEnabled
+        ? '当前会话休眠中，发送消息唤醒后可切换常驻蜂群模式；或直接发送 `/swarm <任务描述>` 启动单轮蜂群任务。'
+        : '当前会话休眠中，发送消息唤醒后可切换蜂群模式。',
+    )
+    return
+  }
+
+  await setSessionTeamModeEnabled(host.ctx, liveAgent, targetEnabled, { source: 'user' })
   await reply(
     targetEnabled
       ? `已开启当前会话的蜂群常驻模式（${runtimeLabel} · ${formatSwarmCapabilityLabel(capability)}），已与 Web UI 团队开关同步，下一轮对话起生效。发送 /swarm off 可随时关闭。`

@@ -169,6 +169,73 @@ describe('Feishu /swarm routing, triage bypass, leading-slash prompt, and CoT ma
       swarmMode: 'one-shot',
       userText: '[引用任务]',
     })
+
+    // 5. With autoSteerRunningTurn enabled, ordinary turns get steerMode: 'auto' across P2P,
+    //    group @mention, and active-thread, whereas explicit `/swarm <task>` NEVER gets auto-steered.
+    const autoSteerBot = createBot({ autoSteerRunningTurn: true })
+    const autoSteerGroup = LarkGroupConfigSchema.parse({
+      key: 'bot_demo:oc_group_1',
+      botId: 'bot_demo',
+      chatId: 'oc_group_1',
+      enabled: true,
+      autoSteerRunningTurn: 'on',
+    })
+    const autoSteerIdleRuntime = {
+      groupConfig: autoSteerGroup,
+      hasActiveSessionForRoute: () => false,
+    }
+    const autoSteerActiveThreadRuntime = {
+      groupConfig: autoSteerGroup,
+      hasActiveSessionForRoute: (k: string) => k === threadRouteKey,
+      getRouteTrigger: () => 'mention',
+    }
+
+    const p2pNormal = decideLarkRouting(
+      autoSteerBot,
+      createMsg({ chatType: 'p2p', chatId: 'oc_p2p', text: '普通追问' }),
+      autoSteerIdleRuntime,
+    )
+    expect(p2pNormal).toMatchObject({ action: 'agent', steerMode: 'auto' })
+    const p2pSwarm = decideLarkRouting(
+      autoSteerBot,
+      createMsg({ chatType: 'p2p', chatId: 'oc_p2p', text: '/swarm 并行排查问题' }),
+      autoSteerIdleRuntime,
+    )
+    expect(p2pSwarm).toMatchObject({ action: 'agent', swarmMode: 'one-shot' })
+    expect(p2pSwarm.action === 'agent' ? p2pSwarm.steerMode : undefined).toBeUndefined()
+
+    const mentionNormal = decideLarkRouting(
+      autoSteerBot,
+      createMsg({ text: '@_user_1 补充一下日志', mentions: mention }),
+      autoSteerIdleRuntime,
+    )
+    expect(mentionNormal).toMatchObject({ action: 'agent', steerMode: 'auto' })
+    const mentionSwarm = decideLarkRouting(
+      autoSteerBot,
+      createMsg({ text: '@_user_1 /swarm 并行排查问题', mentions: mention }),
+      autoSteerIdleRuntime,
+    )
+    expect(mentionSwarm).toMatchObject({ action: 'agent', swarmMode: 'one-shot' })
+    expect(mentionSwarm.action === 'agent' ? mentionSwarm.steerMode : undefined).toBeUndefined()
+
+    const threadNormal = decideLarkRouting(
+      autoSteerBot,
+      createMsg({ text: '再看下这里', threadId: 'omt_1', rootId: 'om_root_1', parentId: 'om_root_1' }),
+      autoSteerActiveThreadRuntime,
+    )
+    expect(threadNormal).toMatchObject({ action: 'agent', steerMode: 'auto' })
+    const threadSwarm = decideLarkRouting(
+      autoSteerBot,
+      createMsg({
+        text: '/swarm 并行排查话题问题',
+        threadId: 'omt_1',
+        rootId: 'om_root_1',
+        parentId: 'om_root_1',
+      }),
+      autoSteerActiveThreadRuntime,
+    )
+    expect(threadSwarm).toMatchObject({ action: 'agent', swarmMode: 'one-shot' })
+    expect(threadSwarm.action === 'agent' ? threadSwarm.steerMode : undefined).toBeUndefined()
   })
 
   it('bypasses Smart Triage when swarmMode is one-shot', () => {

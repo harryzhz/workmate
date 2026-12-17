@@ -336,16 +336,20 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
       options?.swarmActive && this.swarmCapability?.strategy === 'acp-session-meta',
     )
     if (this.client.isConnected && this.client.sessionId) {
-      if (wantSwarmMeta && !this.swarmMetaActive) {
+      if (
+        this.swarmCapability?.strategy === 'acp-session-meta' &&
+        wantSwarmMeta !== this.swarmMetaActive
+      ) {
         const currentSessionId = this.client.sessionId
         await this.client.closeSession(currentSessionId)
+        this.swarmMetaActive = false
         const resumed = await this.client.startOrResume({
           sessionId: currentSessionId,
           ...(model ? { modelId: model } : {}),
           ...(reasoningEffort ? { thoughtLevel: reasoningEffort } : {}),
-          sessionMeta: CLAUDE_CODE_SWARM_SESSION_META,
+          ...(wantSwarmMeta ? { sessionMeta: CLAUDE_CODE_SWARM_SESSION_META } : {}),
         })
-        this.swarmMetaActive = true
+        this.swarmMetaActive = wantSwarmMeta
         return resumed
       }
       return this.client.sessionId
@@ -370,21 +374,24 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
     signal: AbortSignal,
   ): Promise<ExternalTurnRunResult> {
     let effectiveRequest = request
+    const wantSwarmMeta = Boolean(
+      request.swarmMode && this.swarmCapability?.strategy === 'acp-session-meta',
+    )
     if (
-      request.swarmMode &&
       this.swarmCapability?.strategy === 'acp-session-meta' &&
-      !this.swarmMetaActive &&
+      wantSwarmMeta !== this.swarmMetaActive &&
       this.client.sessionId
     ) {
       const currentSessionId = this.client.sessionId
       await this.client.closeSession(currentSessionId)
+      this.swarmMetaActive = false
       await this.client.startOrResume({
         sessionId: currentSessionId,
         ...(request.model ? { modelId: request.model } : {}),
         ...(request.reasoningEffort ? { thoughtLevel: request.reasoningEffort } : {}),
-        sessionMeta: CLAUDE_CODE_SWARM_SESSION_META,
+        ...(wantSwarmMeta ? { sessionMeta: CLAUDE_CODE_SWARM_SESSION_META } : {}),
       })
-      this.swarmMetaActive = true
+      this.swarmMetaActive = wantSwarmMeta
       effectiveRequest = { ...request, modelChangedSinceStart: false }
     }
     return await executeAcpHandleTurn(
@@ -464,9 +471,12 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     const wantSwarmMeta = Boolean(
       options?.swarmActive && this.swarmCapability?.strategy === 'acp-session-meta',
     )
+    const needsSwarmMetaSwitch =
+      this.swarmCapability?.strategy === 'acp-session-meta' &&
+      wantSwarmMeta !== this.swarmMetaActive
     let resumeExternalId = existingExternalId
     if (this.sessionHandle?.isOpen) {
-      if (!wantSwarmMeta || this.swarmMetaActive) {
+      if (!needsSwarmMetaSwitch) {
         return this.sessionHandle.sessionId
       }
       resumeExternalId = this.sessionHandle.sessionId
@@ -518,6 +528,23 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     if (!this.sessionHandle) {
       throw new Error(`Pooled ACP driver for "${this.kind}" called runTurn before ensureConnected()`)
     }
+    let effectiveRequest = request
+    const wantSwarmMeta = Boolean(
+      request.swarmMode && this.swarmCapability?.strategy === 'acp-session-meta',
+    )
+    if (
+      this.swarmCapability?.strategy === 'acp-session-meta' &&
+      wantSwarmMeta !== this.swarmMetaActive
+    ) {
+      await this.ensureConnected(
+        this.sessionHandle.sessionId,
+        request.model,
+        request.reasoningEffort,
+        signal,
+        { swarmActive: wantSwarmMeta },
+      )
+      effectiveRequest = { ...request, modelChangedSinceStart: false }
+    }
     const reconcile =
       this.agyReconciler && this.appDataDir && this.sessionHandle.sessionId
         ? {
@@ -530,7 +557,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       this.ctx,
       this.agent,
       this.sessionHandle,
-      request,
+      effectiveRequest,
       onEvent,
       signal,
       reconcile,

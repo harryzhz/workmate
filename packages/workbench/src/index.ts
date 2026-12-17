@@ -547,11 +547,13 @@ export {
   formatSwarmCapabilityLabel,
   formatUnsupportedSwarmMessage,
   getLatestTeamModeEventSeq,
+  getUserTeamModeToggleEpoch,
   isExternalAgentLike,
   isSessionTeamModeEnabled,
   readSessionTeamMode,
   setSessionTeamModeEnabled,
   type ExternalSwarmAgentLike,
+  type SetSessionTeamModeOptions,
 } from './swarm-mode.js'
 export type {
   RuntimeSwarmCapability,

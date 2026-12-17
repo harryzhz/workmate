@@ -37,9 +37,19 @@ export function extractAcpPromptUsage(usageRaw: unknown): AcpTokenUsage | undefi
   const outputTokens = asNumber(u.outputTokens)
   if (inputTokens === undefined || outputTokens === undefined) return undefined
   const totalTokens = asNumber(u.totalTokens)
-  const cacheReadTokens = asNumber(u.cachedReadTokens) ?? asNumber(u.cacheReadTokens)
-  const cacheWriteTokens = asNumber(u.cachedWriteTokens) ?? asNumber(u.cacheWriteTokens)
-  const reasoningTokens = asNumber(u.thoughtTokens) ?? asNumber(u.reasoningTokens)
+  const cacheReadTokens =
+    asNumber(u.cachedReadTokens) ??
+    asNumber(u.cachedInputTokens) ??
+    asNumber(u.cacheReadInputTokens) ??
+    asNumber(u.cacheReadTokens)
+  const cacheWriteTokens =
+    asNumber(u.cachedWriteTokens) ??
+    asNumber(u.cacheCreationInputTokens) ??
+    asNumber(u.cacheWriteTokens)
+  const reasoningTokens =
+    asNumber(u.thoughtTokens) ??
+    asNumber(u.reasoningOutputTokens) ??
+    asNumber(u.reasoningTokens)
   return {
     inputTokens,
     outputTokens,
@@ -55,6 +65,8 @@ export function extractAcpPromptUsage(usageRaw: unknown): AcpTokenUsage | undefi
  * Prefers `_meta.quota.model_usage` (which aggregates main + subagent/teammate
  * model usage in runtimes like Claude Code ACP where top-level `usage` only
  * reports the coordinator's tokens) and falls back to top-level `result.usage`.
+ * Supports both array-shaped (`[{ model, token_count }]`) and record-shaped
+ * (`{ [model]: usage }`) `model_usage` payloads.
  */
 export function extractAcpPromptUsageFromResult(result: unknown): AcpTokenUsage | undefined {
   const root = asRecord(result)
@@ -62,8 +74,13 @@ export function extractAcpPromptUsageFromResult(result: unknown): AcpTokenUsage 
 
   const meta = asRecord(root._meta)
   const quota = asRecord(meta?.quota)
-  const modelUsage = asRecord(quota?.model_usage)
-  if (modelUsage) {
+  const rawModelUsage = quota?.model_usage
+  const rawEntries: readonly unknown[] | undefined = Array.isArray(rawModelUsage)
+    ? rawModelUsage
+    : asRecord(rawModelUsage)
+      ? Object.values(rawModelUsage as Record<string, unknown>)
+      : undefined
+  if (rawEntries) {
     let validEntries = 0
     let inputTokens = 0
     let outputTokens = 0
@@ -72,22 +89,26 @@ export function extractAcpPromptUsageFromResult(result: unknown): AcpTokenUsage 
     let reasoningTokens = 0
     let hasCacheRead = false
     let hasCacheWrite = false
-    let hasReasoning = false
 
-    for (const rawEntry of Object.values(modelUsage)) {
-      const entry = asRecord(rawEntry)
-      if (!entry) continue
+    for (const rawEntry of rawEntries) {
+      const wrapper = asRecord(rawEntry)
+      if (!wrapper) continue
+      const entry = asRecord(wrapper.token_count) ?? asRecord(wrapper.usage) ?? wrapper
       const input = asNumber(entry.inputTokens)
       const output = asNumber(entry.outputTokens)
       const cacheRead =
+        asNumber(entry.cachedInputTokens) ??
         asNumber(entry.cacheReadInputTokens) ??
         asNumber(entry.cachedReadTokens) ??
         asNumber(entry.cacheReadTokens)
       const cacheWrite =
-        asNumber(entry.cacheCreationInputTokens) ??
         asNumber(entry.cachedWriteTokens) ??
+        asNumber(entry.cacheCreationInputTokens) ??
         asNumber(entry.cacheWriteTokens)
-      const reasoning = asNumber(entry.thoughtTokens) ?? asNumber(entry.reasoningTokens)
+      const reasoning =
+        asNumber(entry.reasoningOutputTokens) ??
+        asNumber(entry.thoughtTokens) ??
+        asNumber(entry.reasoningTokens)
       if (
         input === undefined &&
         output === undefined &&
@@ -107,9 +128,8 @@ export function extractAcpPromptUsageFromResult(result: unknown): AcpTokenUsage 
         hasCacheWrite = true
         cacheWriteTokens += Math.max(0, cacheWrite)
       }
-      if (reasoning !== undefined) {
-        hasReasoning = true
-        reasoningTokens += Math.max(0, reasoning)
+      if (reasoning !== undefined && reasoning > 0) {
+        reasoningTokens += reasoning
       }
     }
 
@@ -119,28 +139,22 @@ export function extractAcpPromptUsageFromResult(result: unknown): AcpTokenUsage 
         outputTokens +
         (hasCacheRead ? cacheReadTokens : 0) +
         (hasCacheWrite ? cacheWriteTokens : 0)
-      if (totalTokens > 0) {
-        return {
-          inputTokens,
-          outputTokens,
-          totalTokens,
-          ...(hasCacheRead ? { cacheReadTokens } : {}),
-          ...(hasCacheWrite ? { cacheWriteTokens } : {}),
-          ...(hasReasoning ? { reasoningTokens } : {}),
-        }
-      }
-      const fallback = extractAcpPromptUsage(root.usage)
-      if (fallback && (fallback.inputTokens > 0 || fallback.outputTokens > 0)) {
-        return fallback
-      }
-      return {
+      const aggregated: AcpTokenUsage = {
         inputTokens,
         outputTokens,
         totalTokens,
         ...(hasCacheRead ? { cacheReadTokens } : {}),
         ...(hasCacheWrite ? { cacheWriteTokens } : {}),
-        ...(hasReasoning ? { reasoningTokens } : {}),
+        ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
       }
+      if (totalTokens > 0) {
+        return aggregated
+      }
+      const fallback = extractAcpPromptUsage(root.usage)
+      if (fallback && (fallback.inputTokens > 0 || fallback.outputTokens > 0)) {
+        return fallback
+      }
+      return aggregated
     }
   }
 

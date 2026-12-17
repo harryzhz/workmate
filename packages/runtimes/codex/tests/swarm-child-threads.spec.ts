@@ -75,7 +75,25 @@ describe('Codex / TRAE multi_agent_v2 and bounded child-thread governance', () =
       features: { multi_agent_v2: true },
     })
 
-    // Cold thread/start with enableMultiAgentV2
+    // Mid-session resume explicitly revoking WorkMate's multi_agent_v2 override (`false`)
+    await client.startOrResume({
+      threadId: 'thr_main',
+      model: 'gpt-6.1-sol',
+      enableMultiAgentV2: false,
+    })
+    expect(client.isMultiAgentV2Enabled).toBe(false)
+    expect(resumeParams[1]?.config).toEqual({
+      features: { multi_agent_v2: false },
+    })
+
+    // Mid-session resume with `enableMultiAgentV2: undefined` MUST omit `config.features` (respects TRAE/user TOML)
+    await client.startOrResume({
+      threadId: 'thr_main',
+      model: 'gpt-6.1-sol',
+    })
+    expect(resumeParams[2]?.config).toBeUndefined()
+
+    // Cold thread/start with enableMultiAgentV2: true and explicit false
     await client.startOrResume({
       model: 'gpt-6.2-sol',
       enableMultiAgentV2: true,
@@ -84,6 +102,16 @@ describe('Codex / TRAE multi_agent_v2 and bounded child-thread governance', () =
     expect(startParams[1]?.config).toEqual({
       model: 'gpt-6.2-sol',
       features: { multi_agent_v2: true },
+    })
+
+    await client.startOrResume({
+      model: 'gpt-6.2-sol',
+      enableMultiAgentV2: false,
+    })
+    expect(client.isMultiAgentV2Enabled).toBe(false)
+    expect(startParams[2]?.config).toEqual({
+      model: 'gpt-6.2-sol',
+      features: { multi_agent_v2: false },
     })
     await client.close()
     expect(client.isMultiAgentV2Enabled).toBe(false)

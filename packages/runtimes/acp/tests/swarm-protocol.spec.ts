@@ -139,9 +139,81 @@ describe('ACP Swarm protocol extensions & subagent token ledger', () => {
     await client.close()
   })
 
-  it('aggregates res._meta.quota.model_usage across main and teammate models and falls back to res.usage', async () => {
-    // 1. Direct extraction across multiple models with disjoint cache buckets
-    const aggregated = extractAcpPromptUsageFromResult({
+  it('aggregates res._meta.quota.model_usage across real claude-agent-acp array+token_count and legacy record shapes, falling back to res.usage', async () => {
+    // 1. Real `@agentclientprotocol/claude-agent-acp` wire payload: Array<{ model, token_count }>
+    //    When all entries report `reasoningOutputTokens: 0`, `reasoningTokens` is omitted.
+    const aggregatedArray = extractAcpPromptUsageFromResult({
+      stopReason: 'end_turn',
+      usage: { inputTokens: 100, outputTokens: 20 },
+      _meta: {
+        quota: {
+          model_usage: [
+            {
+              model: 'claude-opus-4',
+              token_count: {
+                totalTokens: 3_200,
+                inputTokens: 500,
+                cachedInputTokens: 2_000,
+                cachedWriteTokens: 400,
+                outputTokens: 300,
+                reasoningOutputTokens: 0,
+              },
+            },
+            {
+              model: 'claude-sonnet-4',
+              token_count: {
+                totalTokens: 1_100,
+                inputTokens: 150,
+                cachedInputTokens: 800,
+                cachedWriteTokens: 50,
+                outputTokens: 100,
+                reasoningOutputTokens: 0,
+              },
+            },
+          ],
+        },
+      },
+    })
+    expect(aggregatedArray).toEqual({
+      inputTokens: 650,
+      outputTokens: 400,
+      cacheReadTokens: 2_800,
+      cacheWriteTokens: 450,
+      totalTokens: 4_300,
+    })
+
+    // 2. Non-zero reasoningOutputTokens is accumulated and reported
+    const aggregatedWithReasoning = extractAcpPromptUsageFromResult({
+      stopReason: 'end_turn',
+      _meta: {
+        quota: {
+          model_usage: [
+            {
+              model: 'claude-opus-4',
+              token_count: {
+                totalTokens: 123,
+                inputTokens: 100,
+                cachedInputTokens: 10,
+                cachedWriteTokens: 5,
+                outputTokens: 8,
+                reasoningOutputTokens: 42,
+              },
+            },
+          ],
+        },
+      },
+    })
+    expect(aggregatedWithReasoning).toEqual({
+      inputTokens: 100,
+      outputTokens: 8,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 5,
+      reasoningTokens: 42,
+      totalTokens: 123,
+    })
+
+    // 3. Record-shaped model_usage fallback compatibility
+    const aggregatedRecord = extractAcpPromptUsageFromResult({
       stopReason: 'end_turn',
       usage: { inputTokens: 100, outputTokens: 20 },
       _meta: {
@@ -163,7 +235,7 @@ describe('ACP Swarm protocol extensions & subagent token ledger', () => {
         },
       },
     })
-    expect(aggregated).toEqual({
+    expect(aggregatedRecord).toEqual({
       inputTokens: 650,
       outputTokens: 400,
       cacheReadTokens: 2_800,
@@ -171,7 +243,18 @@ describe('ACP Swarm protocol extensions & subagent token ledger', () => {
       totalTokens: 4_300,
     })
 
-    // 2. Fallback to res.usage when model_usage is missing or empty
+    // 4. Fallback to res.usage when model_usage is empty array or empty object
+    expect(
+      extractAcpPromptUsageFromResult({
+        stopReason: 'end_turn',
+        usage: { inputTokens: 120, outputTokens: 35, cachedReadTokens: 60 },
+        _meta: { quota: { model_usage: [] } },
+      }),
+    ).toEqual({
+      inputTokens: 120,
+      outputTokens: 35,
+      cacheReadTokens: 60,
+    })
     expect(
       extractAcpPromptUsageFromResult({
         stopReason: 'end_turn',
@@ -184,7 +267,7 @@ describe('ACP Swarm protocol extensions & subagent token ledger', () => {
       cacheReadTokens: 60,
     })
 
-    // 3. End-to-end turn execution emits aggregated model_usage instead of coordinator-only res.usage
+    // 5. End-to-end turn execution emits aggregated array model_usage instead of coordinator-only res.usage
     const transport = new MockAcpTransport((msg, t) => {
       if (msg.method === 'initialize') {
         t.emit({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
@@ -207,10 +290,30 @@ describe('ACP Swarm protocol extensions & subagent token ledger', () => {
             usage: { inputTokens: 10, outputTokens: 5 },
             _meta: {
               quota: {
-                model_usage: {
-                  main: { inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 90 },
-                  teammate: { inputTokens: 40, outputTokens: 25, cacheCreationInputTokens: 30 },
-                },
+                model_usage: [
+                  {
+                    model: 'claude-opus-4',
+                    token_count: {
+                      totalTokens: 105,
+                      inputTokens: 10,
+                      cachedInputTokens: 90,
+                      cachedWriteTokens: 0,
+                      outputTokens: 5,
+                      reasoningOutputTokens: 0,
+                    },
+                  },
+                  {
+                    model: 'claude-sonnet-4',
+                    token_count: {
+                      totalTokens: 95,
+                      inputTokens: 40,
+                      cachedInputTokens: 0,
+                      cachedWriteTokens: 30,
+                      outputTokens: 25,
+                      reasoningOutputTokens: 0,
+                    },
+                  },
+                ],
               },
             },
           },
@@ -304,6 +407,27 @@ describe('ACP Swarm protocol extensions & subagent token ledger', () => {
     expect(JSON.parse((sendStart[0] as Extract<AcpTurnEvent, { type: 'tool-start' }>).arguments)).toMatchObject({
       to: 'reviewer',
       description: '@reviewer: check edge cases',
+    })
+
+    const sendContentFallback = normalizeAcpSessionUpdate(
+      {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc_send_content',
+          _meta: { claudeCode: { toolName: 'SendMessage' } },
+          status: 'in_progress',
+          rawInput: { to: 'builder', content: 'Run unit tests first\nThen push' },
+        },
+      },
+      activeTools,
+    )
+    expect(
+      JSON.parse((sendContentFallback[0] as Extract<AcpTurnEvent, { type: 'tool-start' }>).arguments),
+    ).toMatchObject({
+      to: 'builder',
+      message: 'Run unit tests first\nThen push',
+      description: '@builder: Run unit tests first',
     })
 
     const listStart = normalizeAcpSessionUpdate(

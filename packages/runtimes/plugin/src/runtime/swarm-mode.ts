@@ -93,6 +93,28 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+const USER_MESSAGE_BLOCK_RE = /<user_message>([\s\S]*?)<\/user_message>/i
+
+function normalizeLeadingSlashText(text: string, cleanSlash: string, prefixRe: RegExp): string {
+  const trimmedStart = text.trimStart()
+  if (prefixRe.test(trimmedStart)) return trimmedStart
+  if (/^<system_reminder\b/i.test(trimmedStart)) {
+    const match = USER_MESSAGE_BLOCK_RE.exec(trimmedStart)
+    if (match) {
+      const rawUserBody = (match[1] ?? '').trim()
+      const userBody = prefixRe.test(rawUserBody)
+        ? rawUserBody.slice(cleanSlash.length).trimStart()
+        : rawUserBody
+      const remainder = (
+        trimmedStart.slice(0, match.index) + trimmedStart.slice(match.index + match[0].length)
+      ).trim()
+      const head = userBody.length > 0 ? `${cleanSlash} ${userBody}` : cleanSlash
+      return remainder.length > 0 ? `${head}\n\n${remainder}` : head
+    }
+  }
+  return trimmedStart.length > 0 ? `${cleanSlash} ${trimmedStart}` : cleanSlash
+}
+
 /**
  * Ensures an ACP prompt's very first block is a text block whose 0th character starts with
  * `slashCommand` (e.g. `/swarm`), without duplicating an already-present prefix.
@@ -111,12 +133,8 @@ export function prependNativeSlashIfNeeded(
 
   const first = blocks[0]!
   if (first.type === 'text') {
-    const trimmedStart = first.text.trimStart()
-    if (prefixRe.test(trimmedStart)) {
-      if (trimmedStart === first.text) return [...blocks]
-      return [{ type: 'text', text: trimmedStart }, ...blocks.slice(1)]
-    }
-    const nextText = trimmedStart.length > 0 ? `${cleanSlash} ${trimmedStart}` : cleanSlash
+    const nextText = normalizeLeadingSlashText(first.text, cleanSlash, prefixRe)
+    if (nextText === first.text) return [...blocks]
     return [{ type: 'text', text: nextText }, ...blocks.slice(1)]
   }
 

@@ -234,8 +234,8 @@ export class CodexRuntimeClient {
         if (options.model) config.model = options.model
         if (options.reasoningEffort) config.model_reasoning_effort = options.reasoningEffort
       }
-      if (options.enableMultiAgentV2) {
-        config.features = { multi_agent_v2: true }
+      if (typeof options.enableMultiAgentV2 === 'boolean') {
+        config.features = { multi_agent_v2: options.enableMultiAgentV2 }
       }
       if (Object.keys(config).length > 0) params.config = config
       try {
@@ -249,10 +249,8 @@ export class CodexRuntimeClient {
           this.resetThreadState()
         }
         this.currentThreadId = nextThreadId
-        if (options.enableMultiAgentV2 === true) {
-          this.multiAgentV2Enabled = true
-        } else if (options.enableMultiAgentV2 === false) {
-          this.multiAgentV2Enabled = false
+        if (typeof options.enableMultiAgentV2 === 'boolean') {
+          this.multiAgentV2Enabled = options.enableMultiAgentV2
         }
         if (!options.forceModelOverride) {
           const resumedModel =
@@ -288,7 +286,9 @@ export class CodexRuntimeClient {
     const config: Record<string, unknown> = {}
     if (options.model) config.model = options.model
     if (options.reasoningEffort) config.model_reasoning_effort = options.reasoningEffort
-    if (options.enableMultiAgentV2) config.features = { multi_agent_v2: true }
+    if (typeof options.enableMultiAgentV2 === 'boolean') {
+      config.features = { multi_agent_v2: options.enableMultiAgentV2 }
+    }
 
     const res = (await this.request('thread/start', {
       cwd: this.cwd,
@@ -305,8 +305,8 @@ export class CodexRuntimeClient {
     if (!threadId) throw new Error(`${this.label} thread/start returned no thread.id`)
     this.resetThreadState()
     this.currentThreadId = threadId
-    if (options.enableMultiAgentV2 === true) {
-      this.multiAgentV2Enabled = true
+    if (typeof options.enableMultiAgentV2 === 'boolean') {
+      this.multiAgentV2Enabled = options.enableMultiAgentV2
     }
     return threadId
   }

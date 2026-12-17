@@ -310,7 +310,7 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
     isRecovery,
   } = input
 
-  if (isRecovery || !decision.steerMode) return false
+  if (isRecovery || !decision.steerMode || decision.swarmMode === 'one-shot') return false
   if (acquired.isNew || activeTurn.settled || host.isDisposed()) return false
 
   const sessionId = acquired.sessionId

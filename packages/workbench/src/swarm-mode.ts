@@ -37,27 +37,12 @@ function readInheritedEventCount(session: Session | undefined): number {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0
 }
 
-/**
- * Scans `session.snapshotEvents()` backwards for the newest effective `team/mode`
- * event, respecting `header.inheritedEventCount` to match `@deepseek-ai/dsh-agent-team`.
- */
-export function readSessionTeamMode(session: Session | undefined): boolean {
-  if (!session || typeof session.snapshotEvents !== 'function') return false
-  const events = session.snapshotEvents() as readonly RawSessionEventLike[]
-  const inherited = readInheritedEventCount(session)
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i]
-    if (!event) continue
-    if (typeof event.seq === 'number' && event.seq < inherited) break
-    if (event.type === 'team/mode') {
-      return Boolean((event.data as { readonly enabled?: unknown } | undefined)?.enabled)
-    }
-  }
-  return false
+interface LatestTeamModeEvent {
+  readonly enabled: boolean
+  readonly seq?: number
 }
 
-/** Returns the `seq` of the newest effective `team/mode` event on `session`, or `undefined`. */
-export function getLatestTeamModeEventSeq(session: Session | undefined): number | undefined {
+function findLatestTeamModeEvent(session: Session | undefined): LatestTeamModeEvent | undefined {
   if (!session || typeof session.snapshotEvents !== 'function') return undefined
   const events = session.snapshotEvents() as readonly RawSessionEventLike[]
   const inherited = readInheritedEventCount(session)
@@ -66,10 +51,47 @@ export function getLatestTeamModeEventSeq(session: Session | undefined): number 
     if (!event) continue
     if (typeof event.seq === 'number' && event.seq < inherited) break
     if (event.type === 'team/mode') {
-      return event.seq
+      return {
+        enabled: Boolean((event.data as { readonly enabled?: unknown } | undefined)?.enabled),
+        ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
+      }
     }
   }
   return undefined
+}
+
+/**
+ * Scans `session.snapshotEvents()` backwards for the newest effective `team/mode`
+ * event, respecting `header.inheritedEventCount` to match `@deepseek-ai/dsh-agent-team`.
+ */
+export function readSessionTeamMode(session: Session | undefined): boolean {
+  return findLatestTeamModeEvent(session)?.enabled ?? false
+}
+
+/** Returns the `seq` of the newest effective `team/mode` event on `session`, or `undefined`. */
+export function getLatestTeamModeEventSeq(session: Session | undefined): number | undefined {
+  return findLatestTeamModeEvent(session)?.seq
+}
+
+/**
+ * Per-session monotonic epoch incremented ONLY on explicit user `/swarm on|off` commands.
+ * Guards DSH native temporary toggles against rolling back a concurrent user command when
+ * `@deepseek-ai/dsh-agent-team` idempotently skips appending a duplicate `team/mode` event.
+ */
+const userTeamModeToggleEpochs = new WeakMap<Session, number>()
+
+export function getUserTeamModeToggleEpoch(session: Session | undefined): number {
+  if (!session) return 0
+  return userTeamModeToggleEpochs.get(session) ?? 0
+}
+
+function bumpUserTeamModeToggleEpoch(session: Session | undefined): void {
+  if (!session) return
+  userTeamModeToggleEpochs.set(session, (userTeamModeToggleEpochs.get(session) ?? 0) + 1)
+}
+
+export interface SetSessionTeamModeOptions {
+  readonly source?: 'user' | 'system'
 }
 
 /**
@@ -97,17 +119,23 @@ export async function setSessionTeamModeEnabled(
   ctx: Context,
   agent: Agent,
   enabled: boolean,
+  options?: SetSessionTeamModeOptions,
 ): Promise<void> {
+  if (options?.source === 'user') {
+    bumpUserTeamModeToggleEpoch(agent.session)
+  }
   const agentTeams = ctx.get?.('agentTeams' as never) as AgentTeamsServiceLike | undefined
   if (typeof agentTeams?.setEnabled === 'function') {
     await agentTeams.setEnabled(agent, enabled)
     return
   }
-  const appendEvent = agent.session.append as (type: string, data: unknown) => unknown
-  appendEvent.call(agent.session, 'team/mode', { enabled })
-  const sessions = ctx.get?.('sessions' as never) as SessionFlushServiceLike | undefined
-  if (typeof sessions?.flush === 'function') {
-    await sessions.flush(agent.session).catch(() => {})
+  if (readSessionTeamMode(agent.session) !== enabled) {
+    const appendEvent = agent.session.append as (type: string, data: unknown) => unknown
+    appendEvent.call(agent.session, 'team/mode', { enabled })
+    const sessions = ctx.get?.('sessions' as never) as SessionFlushServiceLike | undefined
+    if (typeof sessions?.flush === 'function') {
+      await sessions.flush(agent.session).catch(() => {})
+    }
   }
 }
 

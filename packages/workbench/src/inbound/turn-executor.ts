@@ -24,6 +24,7 @@ import {
 import {
   formatUnsupportedSwarmMessage,
   getLatestTeamModeEventSeq,
+  getUserTeamModeToggleEpoch,
   isExternalAgentLike,
   isSessionTeamModeEnabled,
   setSessionTeamModeEnabled,
@@ -1537,19 +1538,31 @@ export class InboundTurnExecutor {
         effectiveDecision.trigger === 'peer-collab' && !isOneShotSwarm
       const finalSwarmCap = this.host.runtimes.getSwarmCapability?.(effectiveDecision.agentPreset)
       const isExternalAgent = isExternalAgentLike(activeAcquired.agent)
-      let nativeTempToggle: { readonly restoreTo: boolean; readonly seq?: number } | undefined
+      let nativeTempToggle:
+        | { readonly restoreTo: boolean; readonly seq?: number; readonly userEpoch: number }
+        | undefined
 
       try {
         if (!isExternalAgent) {
           const teamEnabledNow = isSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent)
           if (isOneShotSwarm && !teamEnabledNow && finalSwarmCap?.supported !== false) {
+            const userEpoch = getUserTeamModeToggleEpoch(activeAcquired.agent.session)
             await setSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent, true)
             const seq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
-            nativeTempToggle = { restoreTo: false, ...(seq !== undefined ? { seq } : {}) }
+            nativeTempToggle = {
+              restoreTo: false,
+              ...(seq !== undefined ? { seq } : {}),
+              userEpoch,
+            }
           } else if (isPeerCollabSuppress && teamEnabledNow) {
+            const userEpoch = getUserTeamModeToggleEpoch(activeAcquired.agent.session)
             await setSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent, false)
             const seq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
-            nativeTempToggle = { restoreTo: true, ...(seq !== undefined ? { seq } : {}) }
+            nativeTempToggle = {
+              restoreTo: true,
+              ...(seq !== undefined ? { seq } : {}),
+              userEpoch,
+            }
           }
         }
         const turnHooks = createTurnExecutionHooks({
@@ -1591,7 +1604,11 @@ export class InboundTurnExecutor {
       } finally {
         if (nativeTempToggle) {
           const latestSeq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
-          if (latestSeq === nativeTempToggle.seq) {
+          const latestUserEpoch = getUserTeamModeToggleEpoch(activeAcquired.agent.session)
+          if (
+            latestSeq === nativeTempToggle.seq &&
+            latestUserEpoch === nativeTempToggle.userEpoch
+          ) {
             await setSessionTeamModeEnabled(
               this.host.ctx,
               activeAcquired.agent,

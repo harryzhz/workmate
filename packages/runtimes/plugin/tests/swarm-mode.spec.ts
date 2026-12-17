@@ -196,6 +196,32 @@ describe('External runtime Swarm mode SSOT & capability helpers', () => {
       { type: 'text', text: '/swarm Refactor auth\n\n<system_reminder>ctx</system_reminder>' },
     ])
     expect(
+      prependNativeSlashIfNeeded([
+        {
+          type: 'text',
+          text: '<system_reminder>\nctx\n</system_reminder>\n\n<user_message>\nAnalyze race conditions\n</user_message>',
+        },
+      ]),
+    ).toEqual([
+      {
+        type: 'text',
+        text: '/swarm Analyze race conditions\n\n<system_reminder>\nctx\n</system_reminder>',
+      },
+    ])
+    expect(
+      prependNativeSlashIfNeeded([
+        {
+          type: 'text',
+          text: '<system_reminder>\nctx\n</system_reminder>\n\n<user_message>/swarm Already prefixed</user_message>',
+        },
+      ]),
+    ).toEqual([
+      {
+        type: 'text',
+        text: '/swarm Already prefixed\n\n<system_reminder>\nctx\n</system_reminder>',
+      },
+    ])
+    expect(
       prependNativeSlashIfNeeded([{ type: 'image', mimeType: 'image/png', data: 'abc' }]),
     ).toEqual([
       { type: 'text', text: '/swarm' },
@@ -360,12 +386,13 @@ describe('External runtime Swarm mode SSOT & capability helpers', () => {
     expect(seenPrompts[1]?.opts).toEqual({ idleTimeoutMs: SWARM_PROMPT_IDLE_TIMEOUT_MS })
   })
 
-  it('hot-swaps claude-code ACP session mid-session with CLAUDE_CODE_SWARM_SESSION_META and hot-resumes codex thread with enableMultiAgentV2', async () => {
+  it('bidirectionally hot-swaps claude-code (dedicated & pooled) and codex/trae without clobbering default multi_agent_v2 on ordinary turns', async () => {
     const ctx = new Context()
 
-    // 1. Claude Code ACP driver mid-session hot-swap (closeSession + startOrResume with CLAUDE_CODE_SWARM_SESSION_META)
+    // 1. Claude Code ACP dedicated driver: normal -> swarm -> normal (bidirectional) + runTurn sync
     const acpStarts: unknown[] = []
     const acpClosed: string[] = []
+    const acpSetModelCalls: string[] = []
     let acpSessionId: string | undefined
     vi.spyOn(AcpRuntimeClient.prototype, 'isConnected', 'get').mockImplementation(
       () => acpSessionId !== undefined,
@@ -380,6 +407,10 @@ describe('External runtime Swarm mode SSOT & capability helpers', () => {
       acpClosed.push(sid)
       acpSessionId = undefined
     })
+    vi.spyOn(AcpRuntimeClient.prototype, 'setModel').mockImplementation(async (m) => {
+      acpSetModelCalls.push(m)
+    })
+    vi.spyOn(AcpRuntimeClient.prototype, 'setThoughtLevel').mockResolvedValue(undefined)
     vi.spyOn(AcpRuntimeClient.prototype, 'runTurn').mockResolvedValue({
       text: 'ok',
       stopReason: 'end_turn',
@@ -411,26 +442,131 @@ describe('External runtime Swarm mode SSOT & capability helpers', () => {
       thoughtLevel: 'high',
       sessionMeta: CLAUDE_CODE_SWARM_SESSION_META,
     })
+
+    // Third turn (one-shot ended / `/swarm off` / `suppress-session`): closes & resumes WITHOUT sessionMeta
+    expect(await claudeDriver.ensureConnected('sess_claude_live', 'opus', 'high')).toBe(
+      'sess_claude_live',
+    )
+    expect(acpClosed).toEqual(['sess_claude_live', 'sess_claude_live'])
+    expect(acpStarts[2]).toEqual({
+      sessionId: 'sess_claude_live',
+      modelId: 'opus',
+      thoughtLevel: 'high',
+    })
+
+    // Direct runTurn hot-switch on -> off also resets modelChangedSinceStart (avoids redundant setModel)
+    await claudeDriver.runTurn(
+      {
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'swarm via runTurn' }], source: { kind: 'user' } })],
+        model: 'sonnet',
+        modelChangedSinceStart: true,
+        swarmMode: 'one-shot',
+      },
+      () => {},
+      new AbortController().signal,
+    )
+    expect(acpStarts[3]).toEqual({
+      sessionId: 'sess_claude_live',
+      modelId: 'sonnet',
+      sessionMeta: CLAUDE_CODE_SWARM_SESSION_META,
+    })
+    expect(acpSetModelCalls).toEqual([])
+
+    await claudeDriver.runTurn(
+      {
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'back to normal' }], source: { kind: 'user' } })],
+        model: 'sonnet',
+        modelChangedSinceStart: true,
+      },
+      () => {},
+      new AbortController().signal,
+    )
+    expect(acpStarts[4]).toEqual({
+      sessionId: 'sess_claude_live',
+      modelId: 'sonnet',
+    })
+    expect(acpSetModelCalls).toEqual([])
     await claudeDriver.close()
 
-    // 2. Codex driver mid-session hot-resume enabling multi_agent_v2 + appending orchestration guidance
+    // 2. Claude Code pooled ACP driver: bidirectional ensureConnected + runTurn switch
+    const poolOpenCalls: unknown[] = []
+    let poolReleaseCount = 0
+    const poolSetModelCalls: string[] = []
+    const fakePool = {
+      openSession: vi.fn(async (_profile, startOpts) => {
+        poolOpenCalls.push(startOpts)
+        const handle = {
+          sessionId: startOpts.sessionId ?? 'sess_pooled_1',
+          isOpen: true,
+          setModel: vi.fn(async (m: string) => {
+            poolSetModelCalls.push(m)
+          }),
+          setThoughtLevel: vi.fn(async () => {}),
+          runTurn: vi.fn(async () => ({ text: 'ok', stopReason: 'end_turn' })),
+        }
+        return {
+          handle,
+          release: async () => {
+            poolReleaseCount += 1
+            handle.isOpen = false
+          },
+        }
+      }),
+      invalidateProfile: vi.fn(),
+      disposeAll: vi.fn(async () => {}),
+      markCrashSessionAbandoned: vi.fn(),
+    }
+    const pooledClaudeDef = createAcpRuntime(
+      { ...claudeSpec, poolProcesses: true },
+      { pool: fakePool as never },
+    )
+    const pooledDriver = pooledClaudeDef.createDriver({
+      ctx,
+      agent: { id: claudeMem.session.id, session: claudeMem.session } as unknown as ExternalAgent,
+    })
+    expect(await pooledDriver.ensureConnected(undefined, 'opus')).toBe('sess_pooled_1')
+    expect(poolOpenCalls[0]).not.toHaveProperty('sessionMeta')
+    // Switch on via ensureConnected
+    expect(
+      await pooledDriver.ensureConnected('sess_pooled_1', 'opus', undefined, undefined, {
+        swarmActive: true,
+      }),
+    ).toBe('sess_pooled_1')
+    expect(poolReleaseCount).toBe(1)
+    expect(poolOpenCalls[1]).toMatchObject({
+      sessionId: 'sess_pooled_1',
+      sessionMeta: CLAUDE_CODE_SWARM_SESSION_META,
+    })
+    // Switch back off via runTurn (e.g. suppress-session / ordinary follow-up)
+    await pooledDriver.runTurn(
+      {
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'normal follow-up' }], source: { kind: 'user' } })],
+        model: 'opus',
+        modelChangedSinceStart: true,
+      },
+      () => {},
+      new AbortController().signal,
+    )
+    expect(poolReleaseCount).toBe(2)
+    expect(poolOpenCalls[2]).toMatchObject({ sessionId: 'sess_pooled_1', modelId: 'opus' })
+    expect(poolOpenCalls[2]).not.toHaveProperty('sessionMeta')
+    expect(poolSetModelCalls).toEqual([])
+    await pooledDriver.close()
+
+    // 3. Codex / TRAE driver: ordinary turns NEVER send enableMultiAgentV2: false;
+    //    only revokes when WorkMate itself enabled Swarm (`one-shot -> normal`, `on -> off`, `suppress-session`).
     const codexStarts: unknown[] = []
     const codexTurnTexts: string[] = []
     let codexThreadId: string | undefined
-    let codexV2 = false
     vi.spyOn(CodexRuntimeClient.prototype, 'isConnected', 'get').mockImplementation(
       () => codexThreadId !== undefined,
     )
     vi.spyOn(CodexRuntimeClient.prototype, 'threadId', 'get').mockImplementation(
       () => codexThreadId,
     )
-    vi.spyOn(CodexRuntimeClient.prototype, 'isMultiAgentV2Enabled', 'get').mockImplementation(
-      () => codexV2,
-    )
     vi.spyOn(CodexRuntimeClient.prototype, 'startOrResume').mockImplementation(async (opts) => {
       codexStarts.push(opts)
       codexThreadId = opts?.threadId ?? 'thr_codex_live'
-      if (opts?.enableMultiAgentV2) codexV2 = true
       return codexThreadId
     })
     vi.spyOn(CodexRuntimeClient.prototype, 'runTurn').mockImplementation(async (input) => {
@@ -447,13 +583,19 @@ describe('External runtime Swarm mode SSOT & capability helpers', () => {
       agent: { id: codexMem.session.id, session: codexMem.session } as unknown as ExternalAgent,
     })
 
-    // First turn (normal): no enableMultiAgentV2
+    // First normal turn: omits enableMultiAgentV2 (respects TRAE/user TOML default)
     expect(await codexDriver.ensureConnected(undefined, 'gpt-6.1-sol', 'high')).toBe(
       'thr_codex_live',
     )
     expect(codexStarts[0]).not.toHaveProperty('enableMultiAgentV2')
 
-    // Second turn (Swarm active): hot-resumes same threadId with enableMultiAgentV2: true
+    // Second normal turn while never having enabled Swarm: no redundant resume, never sends false
+    expect(await codexDriver.ensureConnected('thr_codex_live', 'gpt-6.1-sol', 'high')).toBe(
+      'thr_codex_live',
+    )
+    expect(codexStarts).toHaveLength(1)
+
+    // Third turn (Swarm one-shot): hot-resumes with enableMultiAgentV2: true
     expect(
       await codexDriver.ensureConnected('thr_codex_live', 'gpt-6.1-sol', 'high', undefined, {
         swarmActive: true,
@@ -478,6 +620,45 @@ describe('External runtime Swarm mode SSOT & capability helpers', () => {
     )
     expect(codexTurnTexts[0]).toContain('Parallel audit')
     expect(codexTurnTexts[0]).toContain(SWARM_ORCHESTRATION_GUIDANCE)
+
+    // Fourth turn (back to normal after one-shot): revokes WorkMate override with enableMultiAgentV2: false
+    expect(await codexDriver.ensureConnected('thr_codex_live', 'gpt-6.1-sol', 'high')).toBe(
+      'thr_codex_live',
+    )
+    expect(codexStarts[2]).toMatchObject({
+      threadId: 'thr_codex_live',
+      enableMultiAgentV2: false,
+    })
+
+    // Fifth turn (another normal turn after revocation): stays idle without re-sending false
+    expect(await codexDriver.ensureConnected('thr_codex_live', 'gpt-6.1-sol', 'high')).toBe(
+      'thr_codex_live',
+    )
+    expect(codexStarts).toHaveLength(3)
+
+    // Sixth turn (`on -> suppress-session` via runTurn): enables then revokes cleanly
+    await codexDriver.runTurn(
+      {
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'Session swarm' }], source: { kind: 'user' } })],
+        model: 'gpt-6.1-sol',
+        modelChangedSinceStart: false,
+        swarmMode: 'session',
+      },
+      () => {},
+      new AbortController().signal,
+    )
+    expect(codexStarts[3]).toMatchObject({ threadId: 'thr_codex_live', enableMultiAgentV2: true })
+
+    await codexDriver.runTurn(
+      {
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'Peer collab suppressed' }], source: { kind: 'user' } })],
+        model: 'gpt-6.1-sol',
+        modelChangedSinceStart: false,
+      },
+      () => {},
+      new AbortController().signal,
+    )
+    expect(codexStarts[4]).toMatchObject({ threadId: 'thr_codex_live', enableMultiAgentV2: false })
     await codexDriver.close()
   })
 })

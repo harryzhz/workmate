@@ -7,10 +7,11 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
+import { attemptMidTurnSteer } from '../src/inbound/turn-steer.js'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { handleSlashCommand } from '../src/slash-commands.js'
 import { LarkBridgeStore } from '../src/store.js'
-import { readSessionTeamMode } from '../src/swarm-mode.js'
+import { readSessionTeamMode, setSessionTeamModeEnabled } from '../src/swarm-mode.js'
 
 const tempDirs: string[] = []
 
@@ -110,10 +111,14 @@ function createWorkbenchSwarmHarness(options: {
     for (const fn of [...listeners]) fn(session, event)
   }
 
+  // Matches real `@deepseek-ai/dsh-agent-team` `TeamService.setEnabled`: idempotent no-op when
+  // the session's current `team/mode` already equals `enabled` (no duplicate event appended).
   const agentTeams = {
     isEnabled: (agent: { session: Session }) => readSessionTeamMode(agent.session),
     setEnabled: async (agent: { session: Session }, enabled: boolean) => {
-      ;(agent.session.append as (type: string, data: unknown) => unknown)('team/mode', { enabled })
+      if (readSessionTeamMode(agent.session) !== enabled) {
+        ;(agent.session.append as (type: string, data: unknown) => unknown)('team/mode', { enabled })
+      }
     },
   }
 
@@ -480,6 +485,33 @@ describe('Workbench Swarm mode: RuntimeCatalog, /swarm commands, tier routing, a
     expect(replies.at(-1)).toContain('已关闭当前会话的蜂群常驻模式')
     expect(readSessionTeamMode(created.agent.session)).toBe(false)
 
+    // 3b. Dormant binding (binding exists but liveAgent evicted from memory) gives dormant guidance
+    agents.delete('sess-swarm-1')
+    await handleSlashCommand(host, {
+      bot,
+      chatType: 'p2p',
+      command: { name: 'swarm', args: 'on' },
+      routeKey: 'cli_demo:oc_p2p:p2p',
+      workingDir: dir,
+      workspaceName: 'demo',
+      reply: async (t) => {
+        replies.push(t)
+      },
+    })
+    expect(replies.at(-1)).toContain('当前会话休眠中')
+    await handleSlashCommand(host, {
+      bot,
+      chatType: 'p2p',
+      command: { name: 'swarm', args: 'off' },
+      routeKey: 'cli_demo:oc_p2p:p2p',
+      workingDir: dir,
+      workspaceName: 'demo',
+      reply: async (t) => {
+        replies.push(t)
+      },
+    })
+    expect(replies.at(-1)).toContain('当前会话休眠中')
+
     // 4. Unsupported minimal runtime rejects /swarm on fail-closed
     const minimalBot = store.upsertBot({
       id: 'bot_min',
@@ -653,16 +685,50 @@ describe('Workbench Swarm mode: RuntimeCatalog, /swarm commands, tier routing, a
     await manager.stop()
   })
 
-  it('temporarily toggles team/mode for DSH native one-shot and restores in finally unless manually overridden mid-turn', async () => {
-    let manualEnableDuringTurn = false
+  it('refuses mid-turn steer fail-closed when decision.swarmMode is one-shot even if steerMode is set', async () => {
+    const trySteerActiveTurn = vi.fn(async () => 'steered' as const)
+    const steered = await attemptMidTurnSteer({
+      host: {
+        isDisposed: () => false,
+        sessions: { getActor: () => ({ state: 'running' }) },
+      } as never,
+      registry: {
+        executingTurnBySession: new Map([['sess_1', { turn: 1 }]]),
+      } as never,
+      hydrator: {} as never,
+      bot: { id: 'bot_1', autoSteerRunningTurn: true } as never,
+      transport: {} as never,
+      msg: { messageId: 'om_1', senderOpenId: 'ou_1', senderType: 'user' } as never,
+      decision: {
+        action: 'agent',
+        steerMode: 'auto',
+        swarmMode: 'one-shot',
+      } as never,
+      acquired: {
+        isNew: false,
+        sessionId: 'sess_1',
+        agent: { status: 'running', trySteerActiveTurn },
+      } as never,
+      selfItem: {} as never,
+      activeTurn: { settled: false } as never,
+      resolvedChatName: 'Demo',
+      isRecovery: false,
+    })
+    expect(steered).toBe(false)
+    expect(trySteerActiveTurn).not.toHaveBeenCalled()
+  })
+
+  it('temporarily toggles team/mode for DSH native one-shot and peer-collab suppress, preserving concurrent idempotent /swarm on|off', async () => {
+    let midTurnUserCommand: 'on' | 'off' | undefined
     const h = createWorkbenchSwarmHarness({
       agentMode: 'native',
-      onTurnStart: ({ session }) => {
-        if (manualEnableDuringTurn) {
-          // Simulate user calling `/swarm on` or toggling Web UI while turn is running
-          ;(session.append as (type: string, data: unknown) => unknown)('team/mode', {
-            enabled: true,
-          })
+      onTurnStart: ({ agent }) => {
+        if (midTurnUserCommand) {
+          const target = midTurnUserCommand === 'on'
+          midTurnUserCommand = undefined
+          // Exercises real idempotent `agentTeams.setEnabled`: same value does NOT append a new
+          // `team/mode` event (seq stays identical), so only `userToggleEpoch` protects it!
+          void setSessionTeamModeEnabled(h.ctx, agent as never, target, { source: 'user' })
         }
       },
     })
@@ -677,20 +743,30 @@ describe('Workbench Swarm mode: RuntimeCatalog, /swarm commands, tier routing, a
       useInteractiveCard: false,
       cotEnabled: false,
     })
+    manager.store.upsertGroup({
+      botId: bot.id,
+      chatId: 'oc_nat_group',
+      enabled: true,
+      collab: {
+        enabled: true,
+        peers: [{ openId: 'ou_peer_bot', name: 'PeerBot', botId: 'bot_peer' }],
+      },
+    })
+
     // Turn 1: one-shot on standard -> enabled during turn, restored to false in finally
     await manager.inbound.handleInbound(bot.id, h.transport, {
       botId: bot.id,
       larkAppId: bot.larkAppId,
       botOpenId: 'ou_bot',
       messageId: 'om_nat_1',
-      chatId: 'oc_p2p_nat',
-      chatType: 'p2p',
+      chatId: 'oc_nat_group',
+      chatType: 'group',
       msgType: 'text',
       senderOpenId: 'ou_user_1',
       senderType: 'user',
-      text: '/swarm 拆解模块 A 和 B',
+      text: '@_user_1 /swarm 拆解模块 A 和 B',
       rawContent: '{}',
-      mentions: [],
+      mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'NativeBot' }],
       imageKeys: [],
       createTimeMs: Date.now(),
     })
@@ -700,15 +776,18 @@ describe('Workbench Swarm mode: RuntimeCatalog, /swarm commands, tier routing, a
     expect(h.submittedTurns[0]?.teamEnabledAtStart).toBe(true)
     expect(readSessionTeamMode(session)).toBe(false)
 
-    // Turn 2: user manually enables `/swarm on` mid-turn -> finally MUST preserve true!
-    manualEnableDuringTurn = true
+    // Turn 2: concurrent `/swarm on` during one-shot (idempotent no-op on seq!) -> finally MUST preserve true!
+    midTurnUserCommand = 'on'
     await manager.inbound.handleInbound(bot.id, h.transport, {
       botId: bot.id,
       larkAppId: bot.larkAppId,
       botOpenId: 'ou_bot',
       messageId: 'om_nat_2',
-      chatId: 'oc_p2p_nat',
-      chatType: 'p2p',
+      chatId: 'oc_nat_group',
+      chatType: 'group',
+      rootId: 'om_nat_1',
+      parentId: 'om_nat_1',
+      threadId: 'omt_nat_1',
       msgType: 'text',
       senderOpenId: 'ou_user_1',
       senderType: 'user',
@@ -721,6 +800,55 @@ describe('Workbench Swarm mode: RuntimeCatalog, /swarm commands, tier routing, a
 
     expect(h.submittedTurns[1]?.teamEnabledAtStart).toBe(true)
     expect(readSessionTeamMode(session)).toBe(true)
+
+    // Turn 3: peer-collab while session team/mode is true -> temporarily suppressed to false, restored to true in finally
+    await manager.inbound.handleInbound(bot.id, h.transport, {
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      botOpenId: 'ou_bot',
+      messageId: 'om_nat_3',
+      chatId: 'oc_nat_group',
+      chatType: 'group',
+      rootId: 'om_nat_1',
+      parentId: 'om_nat_1',
+      threadId: 'omt_nat_1',
+      msgType: 'text',
+      senderOpenId: 'ou_peer_bot',
+      senderType: 'bot',
+      text: '@_user_1 请协助复核',
+      rawContent: '{}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'NativeBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now() + 2000,
+    })
+
+    expect(h.submittedTurns[2]?.teamEnabledAtStart).toBe(false)
+    expect(readSessionTeamMode(session)).toBe(true)
+
+    // Turn 4: concurrent `/swarm off` during peer-collab suppression (idempotent no-op on seq!) -> finally MUST preserve false!
+    midTurnUserCommand = 'off'
+    await manager.inbound.handleInbound(bot.id, h.transport, {
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      botOpenId: 'ou_bot',
+      messageId: 'om_nat_4',
+      chatId: 'oc_nat_group',
+      chatType: 'group',
+      rootId: 'om_nat_1',
+      parentId: 'om_nat_1',
+      threadId: 'omt_nat_1',
+      msgType: 'text',
+      senderOpenId: 'ou_peer_bot',
+      senderType: 'bot',
+      text: '@_user_1 请继续检查',
+      rawContent: '{}',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'NativeBot' }],
+      imageKeys: [],
+      createTimeMs: Date.now() + 3000,
+    })
+
+    expect(h.submittedTurns[3]?.teamEnabledAtStart).toBe(false)
+    expect(readSessionTeamMode(session)).toBe(false)
     await manager.stop()
   })
 })

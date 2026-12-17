@@ -184,7 +184,7 @@ function resolveSwarmOrTeamToolCall(
   if (lower === 'sendmessage' || lower === 'send_message') {
     const to = asString(input.to) ?? asString(input.Recipient) ?? asString(input.recipient)
     const summary = asString(input.summary)
-    const message = asString(input.message) ?? asString(input.Message)
+    const message = asString(input.message) ?? asString(input.Message) ?? asString(input.content)
     const detail = summary ?? (message ? firstLine(message) : undefined)
     const description = to ? `@${to}${detail ? `: ${detail}` : ''}` : (detail ?? state.title)
     return {
