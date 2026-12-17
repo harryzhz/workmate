@@ -326,284 +326,324 @@ export function buildTriggerBreakdown(
     })
 }
 
-export function buildListenerSummary(
-  config: ConfigRepo,
-  rows: readonly RawUsageEventRow[],
-  filters: { readonly botId: string; readonly chatId: string; readonly senderId: string },
-  targetResolver?: ChatTargetResolver,
-): ObservabilityListenerSummary {
-  const botsById = new Map(config.listBots().map((b) => [b.id, b]))
-  const groupsByKey = new Map(config.listGroups().map((g) => [g.key, g]))
-  const discovered = config.getDiscoveredChats()
-  const groupNameByChatId = buildCrossBotGroupNameIndex(
-    groupsByKey.values(),
-    discovered.values(),
-  )
+type ListenerSummaryFilters = {
+  readonly botId: string
+  readonly chatId: string
+  readonly senderId: string
+}
 
+type ListenerBotRecord = ReturnType<ConfigRepo['listBots']>[number]
+type ListenerGroupRecord = ReturnType<ConfigRepo['listGroups']>[number]
+type ListenerGroupsByKey = ReadonlyMap<string, ListenerGroupRecord>
+type ListenerDiscoveredChats = ReturnType<ConfigRepo['getDiscoveredChats']>
+
+interface ListenerRuleMeta {
+  readonly ruleKey: string
+  readonly ruleName: string
+  readonly kind: 'group' | 'delegation'
+  readonly templateKey?: string
+  readonly enabled: boolean
+}
+
+interface ListenerRuleSeed {
+  readonly botId: string
+  readonly chatId: string
+  readonly ruleName: string
+  readonly templateKey?: string
+  readonly kind: 'group' | 'delegation'
+  readonly enabled: boolean
+}
+
+interface ListenerRuleAcc {
+  botId: string
+  chatId: string
+  ruleName: string
+  templateKey?: string
+  kind: 'group' | 'delegation'
+  enabled: boolean
+  inboundHits: number
+  replied: number
+  silentSkipped: number
+  triageSilent: number
+  workerSilent: number
+  errors: number
+  totalTokens: number
+  allLatencies: number[]
+  repliedLatencies: number[]
+  silentLatencies: number[]
+  lastTriggeredAtMs: number
+}
+
+interface ListenerSessionIndex {
+  readonly triageSilentSessionIds: ReadonlySet<string>
+  readonly sessionRuleMap: ReadonlyMap<string, string>
+}
+
+function resolveListenerRuleMeta(
+  row: RawUsageEventRow,
+  groupsByKey: ListenerGroupsByKey,
+): ListenerRuleMeta | null {
+  if (!row.bot_id || row.bot_id === 'system' || !row.chat_id || row.chat_type === 'p2p') {
+    return null
+  }
+  const explicitName = (row.listener_name ?? '').trim()
+  const isListenerRow = row.trigger === 'listener' || explicitName.length > 0
+  if (!isListenerRow) return null
+
+  const groupKey = buildGroupKey(row.bot_id, row.chat_id)
+  const grp = groupsByKey.get(groupKey)
+  const isDelegation =
+    row.silence_source === 'delegation' || explicitName === '委派事项跟进'
+  const ruleName =
+    explicitName ||
+    (isDelegation ? '委派事项跟进' : grp?.listener.name?.trim() || '主动监听')
+  const kind: 'group' | 'delegation' = isDelegation ? 'delegation' : 'group'
+  const enabled = kind === 'delegation' ? false : Boolean(grp?.enabled && grp?.listener.enabled)
+  const templateKey =
+    kind === 'group' && grp?.listener.templateKey ? grp.listener.templateKey : undefined
+  return {
+    ruleKey: `${row.bot_id}:${row.chat_id}:${ruleName}`,
+    ruleName,
+    kind,
+    ...(templateKey ? { templateKey } : {}),
+    enabled,
+  }
+}
+
+function indexListenerSessions(
+  rows: readonly RawUsageEventRow[],
+  groupsByKey: ListenerGroupsByKey,
+): ListenerSessionIndex {
   const triageSilentSessionIds = new Set<string>()
   const sessionRuleMap = new Map<string, string>()
-
-  const resolveRuleMeta = (
-    row: RawUsageEventRow,
-  ): {
-    readonly ruleKey: string
-    readonly ruleName: string
-    readonly kind: 'group' | 'delegation'
-    readonly templateKey?: string
-    readonly enabled: boolean
-  } | null => {
-    if (!row.bot_id || row.bot_id === 'system' || !row.chat_id || row.chat_type === 'p2p') {
-      return null
-    }
-    const explicitName = (row.listener_name ?? '').trim()
-    const isListenerRow = row.trigger === 'listener' || explicitName.length > 0
-    if (!isListenerRow) return null
-
-    const groupKey = buildGroupKey(row.bot_id, row.chat_id)
-    const grp = groupsByKey.get(groupKey)
-    const isDelegation =
-      row.silence_source === 'delegation' || explicitName === '委派事项跟进'
-    const ruleName =
-      explicitName ||
-      (isDelegation ? '委派事项跟进' : grp?.listener.name?.trim() || '主动监听')
-    const kind: 'group' | 'delegation' = isDelegation ? 'delegation' : 'group'
-    const enabled = kind === 'delegation' ? false : Boolean(grp?.enabled && grp?.listener.enabled)
-    const templateKey =
-      kind === 'group' && grp?.listener.templateKey ? grp.listener.templateKey : undefined
-    return {
-      ruleKey: `${row.bot_id}:${row.chat_id}:${ruleName}`,
-      ruleName,
-      kind,
-      ...(templateKey ? { templateKey } : {}),
-      enabled,
-    }
-  }
-
   for (const row of rows) {
     if (row.record_kind === 'triage' && row.outcome === 'silent' && row.session_id) {
       triageSilentSessionIds.add(row.session_id)
     }
     if (row.session_id && row.record_kind !== 'llm_step') {
-      const meta = resolveRuleMeta(row)
+      const meta = resolveListenerRuleMeta(row, groupsByKey)
       if (meta) sessionRuleMap.set(row.session_id, meta.ruleKey)
     }
   }
+  return { triageSilentSessionIds, sessionRuleMap }
+}
 
-  interface RuleAcc {
-    botId: string
-    chatId: string
-    ruleName: string
-    templateKey?: string
-    kind: 'group' | 'delegation'
-    enabled: boolean
-    inboundHits: number
-    replied: number
-    silentSkipped: number
-    triageSilent: number
-    workerSilent: number
-    errors: number
-    totalTokens: number
-    allLatencies: number[]
-    repliedLatencies: number[]
-    silentLatencies: number[]
-    lastTriggeredAtMs: number
+function ensureListenerRuleAcc(
+  rulesMap: Map<string, ListenerRuleAcc>,
+  ruleKey: string,
+  seed: ListenerRuleSeed,
+): ListenerRuleAcc {
+  let acc = rulesMap.get(ruleKey)
+  if (acc) return acc
+  acc = {
+    botId: seed.botId,
+    chatId: seed.chatId,
+    ruleName: seed.ruleName,
+    ...(seed.templateKey ? { templateKey: seed.templateKey } : {}),
+    kind: seed.kind,
+    enabled: seed.enabled,
+    inboundHits: 0,
+    replied: 0,
+    silentSkipped: 0,
+    triageSilent: 0,
+    workerSilent: 0,
+    errors: 0,
+    totalTokens: 0,
+    allLatencies: [],
+    repliedLatencies: [],
+    silentLatencies: [],
+    lastTriggeredAtMs: 0,
   }
+  rulesMap.set(ruleKey, acc)
+  return acc
+}
 
-  const rulesMap = new Map<string, RuleAcc>()
-  const ensureRule = (
-    ruleKey: string,
-    seed: {
-      botId: string
-      chatId: string
-      ruleName: string
-      templateKey?: string
-      kind: 'group' | 'delegation'
-      enabled: boolean
-    },
-  ): RuleAcc => {
-    let acc = rulesMap.get(ruleKey)
-    if (!acc) {
-      acc = {
-        botId: seed.botId,
-        chatId: seed.chatId,
-        ruleName: seed.ruleName,
-        ...(seed.templateKey ? { templateKey: seed.templateKey } : {}),
-        kind: seed.kind,
-        enabled: seed.enabled,
-        inboundHits: 0,
-        replied: 0,
-        silentSkipped: 0,
-        triageSilent: 0,
-        workerSilent: 0,
-        errors: 0,
-        totalTokens: 0,
-        allLatencies: [],
-        repliedLatencies: [],
-        silentLatencies: [],
-        lastTriggeredAtMs: 0,
-      }
-      rulesMap.set(ruleKey, acc)
-    }
-    return acc
-  }
+function ensureListenerRuleAccFromRow(
+  rulesMap: Map<string, ListenerRuleAcc>,
+  row: RawUsageEventRow,
+  meta: ListenerRuleMeta,
+): ListenerRuleAcc {
+  return ensureListenerRuleAcc(rulesMap, meta.ruleKey, {
+    botId: row.bot_id,
+    chatId: row.chat_id,
+    ruleName: meta.ruleName,
+    ...(meta.templateKey ? { templateKey: meta.templateKey } : {}),
+    kind: meta.kind,
+    enabled: meta.enabled,
+  })
+}
 
+function seedConfiguredListenerRules(
+  config: ConfigRepo,
+  filters: ListenerSummaryFilters,
+  rulesMap: Map<string, ListenerRuleAcc>,
+): number {
+  if (filters.chatId === P2P_CHAT_FILTER_VALUE) return 0
   let configuredRules = 0
-  if (filters.chatId !== P2P_CHAT_FILTER_VALUE) {
-    for (const grp of config.listGroups(filters.botId || undefined)) {
-      if (!grp.enabled || !grp.listener.enabled) continue
-      if (filters.chatId && grp.chatId !== filters.chatId) continue
-      configuredRules += 1
-      if (!filters.senderId) {
-        const ruleName = grp.listener.name.trim() || '主动监听'
-        const ruleKey = `${grp.botId}:${grp.chatId}:${ruleName}`
-        ensureRule(ruleKey, {
-          botId: grp.botId,
-          chatId: grp.chatId,
-          ruleName,
-          ...(grp.listener.templateKey ? { templateKey: grp.listener.templateKey } : {}),
-          kind: 'group',
-          enabled: true,
-        })
-      }
-    }
+  for (const grp of config.listGroups(filters.botId || undefined)) {
+    if (!grp.enabled || !grp.listener.enabled) continue
+    if (filters.chatId && grp.chatId !== filters.chatId) continue
+    configuredRules += 1
+    if (filters.senderId) continue
+    const ruleName = grp.listener.name.trim() || '主动监听'
+    const ruleKey = `${grp.botId}:${grp.chatId}:${ruleName}`
+    ensureListenerRuleAcc(rulesMap, ruleKey, {
+      botId: grp.botId,
+      chatId: grp.chatId,
+      ruleName,
+      ...(grp.listener.templateKey ? { templateKey: grp.listener.templateKey } : {}),
+      kind: 'group',
+      enabled: true,
+    })
   }
+  return configuredRules
+}
 
+function recordListenerTokenAndTime(acc: ListenerRuleAcc, tok: number, ts: number): void {
+  acc.totalTokens += tok
+  if (ts > acc.lastTriggeredAtMs) acc.lastTriggeredAtMs = ts
+}
+
+function accumulateListenerLlmStepRow(
+  row: RawUsageEventRow,
+  groupsByKey: ListenerGroupsByKey,
+  sessionRuleMap: ReadonlyMap<string, string>,
+  rulesMap: Map<string, ListenerRuleAcc>,
+  tok: number,
+  ts: number,
+): void {
+  const mappedKey = row.session_id ? sessionRuleMap.get(row.session_id) : undefined
+  if (mappedKey) {
+    const acc = rulesMap.get(mappedKey)
+    if (acc) recordListenerTokenAndTime(acc, tok, ts)
+    return
+  }
+  const meta = resolveListenerRuleMeta(row, groupsByKey)
+  if (!meta) return
+  const acc = ensureListenerRuleAccFromRow(rulesMap, row, meta)
+  recordListenerTokenAndTime(acc, tok, ts)
+}
+
+function isTriageSilentTurn(
+  row: RawUsageEventRow,
+  triageSilentSessionIds: ReadonlySet<string>,
+): boolean {
+  if (row.silence_source === 'triage') return true
+  if (row.silence_source || !row.session_id) return false
+  return triageSilentSessionIds.has(row.session_id) || row.session_id.startsWith('triage-')
+}
+
+function applyListenerTurnOutcome(
+  acc: ListenerRuleAcc,
+  row: RawUsageEventRow,
+  triageSilentSessionIds: ReadonlySet<string>,
+): void {
+  const lat = row.latency_ms !== null && row.latency_ms >= 0 ? row.latency_ms : null
+  if (row.outcome === 'replied' || row.outcome === 'quick_reply' || row.outcome === 'completed') {
+    acc.replied += 1
+    if (lat === null) return
+    acc.allLatencies.push(lat)
+    acc.repliedLatencies.push(lat)
+    return
+  }
+  if (row.outcome === 'silent_skip') {
+    acc.silentSkipped += 1
+    if (isTriageSilentTurn(row, triageSilentSessionIds)) acc.triageSilent += 1
+    else acc.workerSilent += 1
+    if (lat === null) return
+    acc.allLatencies.push(lat)
+    acc.silentLatencies.push(lat)
+    return
+  }
+  if (row.outcome === 'error' || row.outcome === 'aborted') {
+    acc.errors += 1
+    if (lat !== null) acc.allLatencies.push(lat)
+  }
+}
+
+function accumulateListenerRows(
+  rows: readonly RawUsageEventRow[],
+  groupsByKey: ListenerGroupsByKey,
+  sessionIndex: ListenerSessionIndex,
+  rulesMap: Map<string, ListenerRuleAcc>,
+): void {
   for (const row of rows) {
     const tok = row.total_tokens || 0
     const ts = row.timestamp_ms || 0
-
     if (row.record_kind === 'llm_step') {
-      const mappedKey = row.session_id ? sessionRuleMap.get(row.session_id) : undefined
-      if (mappedKey) {
-        const acc = rulesMap.get(mappedKey)
-        if (acc) {
-          acc.totalTokens += tok
-          if (ts > acc.lastTriggeredAtMs) acc.lastTriggeredAtMs = ts
-        }
-        continue
-      }
-      const meta = resolveRuleMeta(row)
-      if (meta) {
-        const acc = ensureRule(meta.ruleKey, {
-          botId: row.bot_id,
-          chatId: row.chat_id,
-          ruleName: meta.ruleName,
-          ...(meta.templateKey ? { templateKey: meta.templateKey } : {}),
-          kind: meta.kind,
-          enabled: meta.enabled,
-        })
-        acc.totalTokens += tok
-        if (ts > acc.lastTriggeredAtMs) acc.lastTriggeredAtMs = ts
-      }
+      accumulateListenerLlmStepRow(
+        row,
+        groupsByKey,
+        sessionIndex.sessionRuleMap,
+        rulesMap,
+        tok,
+        ts,
+      )
       continue
     }
-
-    const meta = resolveRuleMeta(row)
+    const meta = resolveListenerRuleMeta(row, groupsByKey)
     if (!meta) continue
-    const acc = ensureRule(meta.ruleKey, {
-      botId: row.bot_id,
-      chatId: row.chat_id,
-      ruleName: meta.ruleName,
-      ...(meta.templateKey ? { templateKey: meta.templateKey } : {}),
-      kind: meta.kind,
-      enabled: meta.enabled,
-    })
-
-    acc.totalTokens += tok
-    if (ts > acc.lastTriggeredAtMs) acc.lastTriggeredAtMs = ts
-
+    const acc = ensureListenerRuleAccFromRow(rulesMap, row, meta)
+    recordListenerTokenAndTime(acc, tok, ts)
     if (row.record_kind === 'inbound') {
-      if (row.outcome !== 'ignored') {
-        acc.inboundHits += 1
-      }
+      if (row.outcome !== 'ignored') acc.inboundHits += 1
       continue
     }
-
-    if (row.record_kind === 'triage') {
-      continue
-    }
-
     if (row.record_kind === 'turn') {
-      const lat = row.latency_ms !== null && row.latency_ms >= 0 ? row.latency_ms : null
-      if (row.outcome === 'replied' || row.outcome === 'quick_reply' || row.outcome === 'completed') {
-        acc.replied += 1
-        if (lat !== null) {
-          acc.allLatencies.push(lat)
-          acc.repliedLatencies.push(lat)
-        }
-      } else if (row.outcome === 'silent_skip') {
-        acc.silentSkipped += 1
-        const isTriageSilent =
-          row.silence_source === 'triage' ||
-          (!row.silence_source &&
-            Boolean(row.session_id) &&
-            (triageSilentSessionIds.has(row.session_id) || row.session_id.startsWith('triage-')))
-        if (isTriageSilent) acc.triageSilent += 1
-        else acc.workerSilent += 1
-        if (lat !== null) {
-          acc.allLatencies.push(lat)
-          acc.silentLatencies.push(lat)
-        }
-      } else if (row.outcome === 'error' || row.outcome === 'aborted') {
-        acc.errors += 1
-        if (lat !== null) acc.allLatencies.push(lat)
-      }
+      applyListenerTurnOutcome(acc, row, sessionIndex.triageSilentSessionIds)
     }
   }
+}
 
-  const allLatencies: number[] = []
-  const allRepliedLatencies: number[] = []
-  const allSilentLatencies: number[] = []
-  let totalHits = 0
-  let totalReplied = 0
-  let totalSilentSkipped = 0
-  let totalTriageSilent = 0
-  let totalWorkerSilent = 0
-  let totalErrors = 0
-  let totalTokens = 0
-  let activeRules = 0
+function resolveListenerChatName(
+  config: ConfigRepo,
+  acc: ListenerRuleAcc,
+  groupsByKey: ListenerGroupsByKey,
+  discovered: ListenerDiscoveredChats,
+  groupNameByChatId: ReadonlyMap<string, string>,
+  targetResolver?: ChatTargetResolver,
+): string {
+  const groupKey = buildGroupKey(acc.botId, acc.chatId)
+  const grp = groupsByKey.get(groupKey)
+  if (isReadableChatName(grp?.chatName, acc.chatId)) return grp!.chatName.trim()
+  const disc = discovered.get(groupKey)
+  if (isReadableChatName(disc?.name, acc.chatId)) return disc!.name.trim()
+  const direct = config.resolveChatName(acc.botId, acc.chatId)
+  if (isReadableChatName(direct, acc.chatId)) return direct!.trim()
+  const crossBotName = groupNameByChatId.get(acc.chatId)
+  if (crossBotName) return crossBotName
+  return targetResolver
+    ? formatChatDisplayName(targetResolver.resolveChatTarget(acc.botId, acc.chatId))
+    : '未命名群聊'
+}
 
+function buildListenerRuleRows(
+  config: ConfigRepo,
+  rulesMap: ReadonlyMap<string, ListenerRuleAcc>,
+  botsById: ReadonlyMap<string, ListenerBotRecord>,
+  groupsByKey: ListenerGroupsByKey,
+  discovered: ListenerDiscoveredChats,
+  groupNameByChatId: ReadonlyMap<string, string>,
+  targetResolver?: ChatTargetResolver,
+): ObservabilityListenerRuleRow[] {
   const ruleRows: ObservabilityListenerRuleRow[] = []
   for (const [key, acc] of rulesMap.entries()) {
     const resolvedHits = acc.replied + acc.silentSkipped + acc.errors
     const hits = Math.max(resolvedHits, acc.inboundHits)
-    if (hits > 0) activeRules += 1
-
     const bot = botsById.get(acc.botId)
-    const groupKey = buildGroupKey(acc.botId, acc.chatId)
-    const grp = groupsByKey.get(groupKey)
-    const disc = discovered.get(groupKey)
-    const fastChatName =
-      (isReadableChatName(grp?.chatName, acc.chatId) ? grp!.chatName.trim() : undefined) ||
-      (isReadableChatName(disc?.name, acc.chatId) ? disc!.name.trim() : undefined) ||
-      (() => {
-        const direct = config.resolveChatName(acc.botId, acc.chatId)
-        return isReadableChatName(direct, acc.chatId) ? direct!.trim() : undefined
-      })() ||
-      groupNameByChatId.get(acc.chatId)
-    const chatName =
-      fastChatName ||
-      (targetResolver
-        ? formatChatDisplayName(targetResolver.resolveChatTarget(acc.botId, acc.chatId))
-        : '未命名群聊')
-
+    const chatName = resolveListenerChatName(
+      config,
+      acc,
+      groupsByKey,
+      discovered,
+      groupNameByChatId,
+      targetResolver,
+    )
     const pct = calcPercentiles(acc.allLatencies)
     const repPct = calcPercentiles(acc.repliedLatencies)
     const silPct = calcPercentiles(acc.silentLatencies)
     const replyRate = hits > 0 ? Math.round((acc.replied / hits) * 1000) / 10 : 0
     const silentRate = hits > 0 ? Math.round((acc.silentSkipped / hits) * 1000) / 10 : 0
-
-    totalHits += hits
-    totalReplied += acc.replied
-    totalSilentSkipped += acc.silentSkipped
-    totalTriageSilent += acc.triageSilent
-    totalWorkerSilent += acc.workerSilent
-    totalErrors += acc.errors
-    totalTokens += acc.totalTokens
-    allLatencies.push(...acc.allLatencies)
-    allRepliedLatencies.push(...acc.repliedLatencies)
-    allSilentLatencies.push(...acc.silentLatencies)
-
     ruleRows.push({
       key,
       botId: acc.botId,
@@ -643,6 +683,42 @@ export function buildListenerSummary(
       Number(b.enabled) - Number(a.enabled) ||
       a.ruleName.localeCompare(b.ruleName, 'zh-CN'),
   )
+  return ruleRows
+}
+
+function summarizeListenerTotals(
+  configuredRules: number,
+  rulesMap: ReadonlyMap<string, ListenerRuleAcc>,
+  ruleRows: ObservabilityListenerRuleRow[],
+): ObservabilityListenerSummary {
+  let activeRules = 0
+  let totalHits = 0
+  let totalReplied = 0
+  let totalSilentSkipped = 0
+  let totalTriageSilent = 0
+  let totalWorkerSilent = 0
+  let totalErrors = 0
+  let totalTokens = 0
+
+  for (const row of ruleRows) {
+    if (row.hits > 0) activeRules += 1
+    totalHits += row.hits
+    totalReplied += row.replied
+    totalSilentSkipped += row.silentSkipped
+    totalTriageSilent += row.triageSilent
+    totalWorkerSilent += row.workerSilent
+    totalErrors += row.errors
+    totalTokens += row.totalTokens
+  }
+
+  const allLatencies: number[] = []
+  const allRepliedLatencies: number[] = []
+  const allSilentLatencies: number[] = []
+  for (const acc of rulesMap.values()) {
+    allLatencies.push(...acc.allLatencies)
+    allRepliedLatencies.push(...acc.repliedLatencies)
+    allSilentLatencies.push(...acc.silentLatencies)
+  }
 
   const overallLat = calcPercentiles(allLatencies)
   const overallRepliedLat = calcPercentiles(allRepliedLatencies)
@@ -672,6 +748,37 @@ export function buildListenerSummary(
     latencyHistogram: buildLatencyHistogram(allLatencies),
     rules: ruleRows,
   }
+}
+
+export function buildListenerSummary(
+  config: ConfigRepo,
+  rows: readonly RawUsageEventRow[],
+  filters: ListenerSummaryFilters,
+  targetResolver?: ChatTargetResolver,
+): ObservabilityListenerSummary {
+  const botsById = new Map(config.listBots().map((b) => [b.id, b]))
+  const groupsByKey = new Map(config.listGroups().map((g) => [g.key, g]))
+  const discovered = config.getDiscoveredChats()
+  const groupNameByChatId = buildCrossBotGroupNameIndex(
+    groupsByKey.values(),
+    discovered.values(),
+  )
+
+  const sessionIndex = indexListenerSessions(rows, groupsByKey)
+  const rulesMap = new Map<string, ListenerRuleAcc>()
+  const configuredRules = seedConfiguredListenerRules(config, filters, rulesMap)
+  accumulateListenerRows(rows, groupsByKey, sessionIndex, rulesMap)
+
+  const ruleRows = buildListenerRuleRows(
+    config,
+    rulesMap,
+    botsById,
+    groupsByKey,
+    discovered,
+    groupNameByChatId,
+    targetResolver,
+  )
+  return summarizeListenerTotals(configuredRules, rulesMap, ruleRows)
 }
 
 export function buildErrorBreakdown(
