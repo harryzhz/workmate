@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
 import * as lark from '@larksuiteoapi/node-sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -374,6 +376,325 @@ describe('WSClient stale-epoch & zombie connection guard', () => {
     } finally {
       wsStartSpy.mockRestore()
       wsCloseSpy.mockRestore()
+    }
+  })
+})
+
+type RawWsConstructor = new (url: string) => {
+  readyState: number
+  terminate: () => void
+  close: () => void
+}
+
+type RawWsServerConstructor = new (options: { host: string; port: number }) => {
+  address: () => AddressInfo | string | null
+  once: (event: string, listener: (...args: unknown[]) => void) => unknown
+  off: (event: string, listener: (...args: unknown[]) => void) => unknown
+  close: (cb?: () => void) => void
+  clients: Set<{ terminate: () => void }>
+}
+
+function loadSdkWsModule(): {
+  readonly WebSocket: RawWsConstructor
+  readonly WebSocketServer: RawWsServerConstructor
+} {
+  const localRequire = createRequire(import.meta.url)
+  const sdkEntry = localRequire.resolve('@larksuiteoapi/node-sdk')
+  const sdkRequire = createRequire(sdkEntry)
+  const mod = sdkRequire('ws') as RawWsConstructor & { WebSocketServer: RawWsServerConstructor }
+  return { WebSocket: mod, WebSocketServer: mod.WebSocketServer }
+}
+
+interface BlackholeTcpServer {
+  readonly wsUrl: string
+  readonly waitForAccept: () => Promise<void>
+  readonly close: () => Promise<void>
+}
+
+async function startBlackholeTcpServer(): Promise<BlackholeTcpServer> {
+  const sockets = new Set<Socket>()
+  let acceptedCount = 0
+  const waiters: Array<() => void> = []
+
+  const server = createServer((socket) => {
+    sockets.add(socket)
+    acceptedCount += 1
+    while (waiters.length > 0) {
+      waiters.shift()?.()
+    }
+    socket.on('close', () => {
+      sockets.delete(socket)
+    })
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+
+  const { port } = server.address() as AddressInfo
+  return {
+    wsUrl: `ws://127.0.0.1:${port}/ws/blackhole`,
+    waitForAccept: () => {
+      if (acceptedCount > 0) return Promise.resolve()
+      return new Promise<void>((resolve) => {
+        waiters.push(resolve)
+      })
+    },
+    close: async () => {
+      for (const sock of sockets) {
+        sock.destroy()
+      }
+      sockets.clear()
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve())
+      })
+    },
+  }
+}
+
+async function flushAsyncErrorWindow(ms = 60): Promise<void> {
+  await new Promise<void>((resolve) => process.nextTick(resolve))
+  await new Promise<void>((resolve) => setTimeout(resolve, ms))
+}
+
+function createSilentLogger(): lark.Logger {
+  return {
+    error: vi.fn(),
+    warn: vi.fn(),
+    info: vi.fn(),
+    debug: vi.fn(),
+    trace: vi.fn(),
+  }
+}
+
+describe('WSClient handshake timeout & forced teardown crash guard', () => {
+  it('resolves false with zero uncaughtException when handshake times out against a blackhole TCP server', async () => {
+    const server = await startBlackholeTcpServer()
+    const uncaught: Error[] = []
+    const onUncaught = (err: Error): void => {
+      uncaught.push(err)
+    }
+    process.on('uncaughtException', onUncaught)
+
+    const logger = createSilentLogger()
+    const ws = createGuardedLarkWsClient({
+      appId: 'cli_demo_ws',
+      appSecret: 'sec_demo_guard',
+      logger,
+      isActive: () => true,
+      handshakeTimeoutMs: 60,
+    })
+
+    try {
+      const internals = ws as unknown as {
+        wsConfig: { updateWs: (patch: Record<string, unknown>) => void }
+        connect: () => Promise<boolean>
+      }
+      internals.wsConfig.updateWs({ connectUrl: server.wsUrl })
+
+      const connected = await internals.connect()
+      expect(connected).toBe(false)
+      expect(
+        (logger.error as ReturnType<typeof vi.fn>).mock.calls.some((args) =>
+          args.join(' ').includes('handshake timeout after 60ms'),
+        ),
+      ).toBe(true)
+
+      await flushAsyncErrorWindow()
+      expect(uncaught).toEqual([])
+    } finally {
+      forceCloseLarkWsClient(ws)
+      await flushAsyncErrorWindow(20)
+      process.off('uncaughtException', onUncaught)
+      await server.close()
+    }
+  })
+
+  it('aborts an in-flight blackhole handshake cleanly on forceCloseLarkWsClient with zero uncaughtException', async () => {
+    const server = await startBlackholeTcpServer()
+    const uncaught: Error[] = []
+    const onUncaught = (err: Error): void => {
+      uncaught.push(err)
+    }
+    process.on('uncaughtException', onUncaught)
+
+    const ws = createGuardedLarkWsClient({
+      appId: 'cli_demo_ws',
+      appSecret: 'sec_demo_guard',
+      logger: createSilentLogger(),
+      isActive: () => true,
+      handshakeTimeoutMs: 10_000,
+    })
+
+    try {
+      const internals = ws as unknown as {
+        wsConfig: {
+          updateWs: (patch: Record<string, unknown>) => void
+          getWSInstance: () => unknown
+        }
+        connect: () => Promise<boolean>
+      }
+      internals.wsConfig.updateWs({ connectUrl: server.wsUrl })
+
+      const connectPromise = internals.connect()
+      await server.waitForAccept()
+      forceCloseLarkWsClient(ws)
+
+      const connected = await connectPromise
+      expect(connected).toBe(false)
+      expect(internals.wsConfig.getWSInstance()).toBeNull()
+
+      await flushAsyncErrorWindow()
+      expect(uncaught).toEqual([])
+    } finally {
+      forceCloseLarkWsClient(ws)
+      await flushAsyncErrorWindow(20)
+      process.off('uncaughtException', onUncaught)
+      await server.close()
+    }
+  })
+
+  it('tears down a mounted CONNECTING socket via ws.close({ force: true }), ws.close(), and forceCloseLarkWsClient with zero uncaughtException', async () => {
+    const server = await startBlackholeTcpServer()
+    const { WebSocket: RawWebSocket } = loadSdkWsModule()
+    const uncaught: Error[] = []
+    const onUncaught = (err: Error): void => {
+      uncaught.push(err)
+    }
+    process.on('uncaughtException', onUncaught)
+
+    try {
+      // 1. Guarded WSClient closed via ws.close({ force: true })
+      const guardedForceWs = createGuardedLarkWsClient({
+        appId: 'cli_demo_ws',
+        appSecret: 'sec_demo_guard',
+        logger: createSilentLogger(),
+        isActive: () => true,
+      })
+      const sockForce = new RawWebSocket(server.wsUrl)
+      expect(sockForce.readyState).toBe(0)
+      ;(
+        guardedForceWs as unknown as {
+          wsConfig: { setWSInstance: (sock: unknown) => void; getWSInstance: () => unknown }
+        }
+      ).wsConfig.setWSInstance(sockForce)
+      guardedForceWs.close({ force: true })
+      expect(
+        (
+          guardedForceWs as unknown as {
+            wsConfig: { getWSInstance: () => unknown }
+          }
+        ).wsConfig.getWSInstance(),
+      ).toBeNull()
+
+      // 2. Guarded WSClient closed via graceful ws.close()
+      const guardedGracefulWs = createGuardedLarkWsClient({
+        appId: 'cli_demo_ws',
+        appSecret: 'sec_demo_guard',
+        logger: createSilentLogger(),
+        isActive: () => true,
+      })
+      const sockGraceful = new RawWebSocket(server.wsUrl)
+      expect(sockGraceful.readyState).toBe(0)
+      ;(
+        guardedGracefulWs as unknown as {
+          wsConfig: { setWSInstance: (sock: unknown) => void; getWSInstance: () => unknown }
+        }
+      ).wsConfig.setWSInstance(sockGraceful)
+      guardedGracefulWs.close()
+      expect(
+        (
+          guardedGracefulWs as unknown as {
+            wsConfig: { getWSInstance: () => unknown }
+          }
+        ).wsConfig.getWSInstance(),
+      ).toBeNull()
+
+      // 3. Raw SDK WSClient torn down via forceCloseLarkWsClient(ws)
+      const rawWs = new lark.WSClient({
+        appId: 'cli_demo_ws',
+        appSecret: 'sec_demo_guard',
+        loggerLevel: lark.LoggerLevel.fatal,
+      })
+      const sockRaw = new RawWebSocket(server.wsUrl)
+      expect(sockRaw.readyState).toBe(0)
+      ;(
+        rawWs as unknown as {
+          wsConfig: { setWSInstance: (sock: unknown) => void; getWSInstance: () => unknown }
+        }
+      ).wsConfig.setWSInstance(sockRaw)
+      forceCloseLarkWsClient(rawWs)
+      expect(
+        (
+          rawWs as unknown as {
+            wsConfig: { getWSInstance: () => unknown }
+          }
+        ).wsConfig.getWSInstance(),
+      ).toBeNull()
+
+      await flushAsyncErrorWindow()
+      expect(uncaught).toEqual([])
+    } finally {
+      await flushAsyncErrorWindow(20)
+      process.off('uncaughtException', onUncaught)
+      await server.close()
+    }
+  })
+
+  it('connects cleanly to a real WebSocket server and refuses mounting sockets when epoch becomes inactive', async () => {
+    const { WebSocketServer } = loadSdkWsModule()
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: unknown): void => reject(err)
+      wss.once('error', onError)
+      wss.once('listening', () => {
+        wss.off('error', onError)
+        resolve()
+      })
+    })
+    const addr = wss.address() as AddressInfo
+    const wsUrl = `ws://127.0.0.1:${addr.port}`
+
+    let active = true
+    const ws = createGuardedLarkWsClient({
+      appId: 'cli_demo_ws',
+      appSecret: 'sec_demo_guard',
+      logger: createSilentLogger(),
+      isActive: () => active,
+      handshakeTimeoutMs: 2_000,
+    })
+
+    try {
+      const internals = ws as unknown as {
+        wsConfig: {
+          updateWs: (patch: Record<string, unknown>) => void
+          getWSInstance: () => { readyState?: number } | null
+        }
+        connect: () => Promise<boolean>
+      }
+      internals.wsConfig.updateWs({ connectUrl: wsUrl, serviceId: '1', pingInterval: 60_000 })
+
+      const ok = await internals.connect()
+      expect(ok).toBe(true)
+      expect(internals.wsConfig.getWSInstance()?.readyState).toBe(1)
+
+      forceCloseLarkWsClient(ws)
+      expect(internals.wsConfig.getWSInstance()).toBeNull()
+
+      active = false
+      const staleOk = await internals.connect()
+      expect(staleOk).toBe(false)
+      expect(internals.wsConfig.getWSInstance()).toBeNull()
+    } finally {
+      forceCloseLarkWsClient(ws)
+      for (const client of wss.clients) {
+        client.terminate()
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()))
     }
   })
 })
