@@ -62,6 +62,7 @@ export interface ExposedRuntimePreset {
   providerId: string
   defaultModel: string
   defaultReasoningEffort?: string
+  swarmCapability?: RuntimeSwarmCapability
 }
 
 export interface RuntimeConcurrencyConfig {
@@ -88,6 +89,19 @@ export interface RuntimeNewBotPreference {
   reasoningEffort?: string
 }
 
+export type SwarmActivationStrategy =
+  | 'dsh-agent-team'
+  | 'native-slash'
+  | 'acp-session-meta'
+  | 'app-server-config'
+
+export interface RuntimeSwarmCapability {
+  supported: boolean
+  strategy?: SwarmActivationStrategy
+  requiresLeadingSlashPrompt?: boolean
+  injectsOrchestrationGuidance?: boolean
+}
+
 /** One agent runtime (DSH preset) the bridge can route a conversation to. */
 export interface RuntimeOption {
   id: string
@@ -107,6 +121,7 @@ export interface RuntimeOption {
   preferredForNewBot?: RuntimeNewBotPreference
   recommendedTierRouting?: Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   skillDirs?: string[]
+  swarmCapability?: RuntimeSwarmCapability
   isDefault: boolean
   broken?: string
 }

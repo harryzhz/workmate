@@ -368,9 +368,32 @@ export function composeScheduleContextReminder(input: ScheduleContextReminderInp
   return lines.join('\n')
 }
 
-export function composeTurnPrompt(reminders: readonly string[], userText: string): string {
+export interface ComposeTurnPromptOptions {
+  /**
+   * Optional leading native slash command (e.g. `'/swarm'`) placed at character 0
+   * before `<system_reminder>` for runtimes whose slash command parser requires index 0.
+   */
+  readonly leadingSlashCommand?: string
+}
+
+export function composeTurnPrompt(
+  reminders: readonly string[],
+  userText: string,
+  options?: ComposeTurnPromptOptions,
+): string {
   const cleanUser = userText.trim()
-  const userBlock = `<user_message>\n${cleanUser || '[空消息]'}\n</user_message>`
   const systemBlock = composeSystemReminder(reminders)
+  const slash = options?.leadingSlashCommand?.trim()
+  if (slash) {
+    const escapedSlash = slash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const alreadyPrefixed = new RegExp(`^${escapedSlash}(?:\\s|$)`, 'i').test(cleanUser)
+    const head = alreadyPrefixed
+      ? cleanUser
+      : cleanUser
+        ? `${slash} ${cleanUser}`
+        : slash
+    return systemBlock ? `${head}\n\n${systemBlock}` : head
+  }
+  const userBlock = `<user_message>\n${cleanUser || '[空消息]'}\n</user_message>`
   return systemBlock ? `${systemBlock}\n\n${userBlock}` : userBlock
 }

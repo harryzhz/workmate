@@ -118,6 +118,8 @@ export interface CodexStartOptions {
   readonly approvalPolicy?: CodexApprovalPolicy
   readonly sandbox?: CodexSandboxMode
   readonly serviceName?: string
+  /** Enables Codex/TRAE app-server `config.features.multi_agent_v2 = true` on `thread/start` and `thread/resume`. */
+  readonly enableMultiAgentV2?: boolean
 }
 
 export interface CodexRuntimeOptions {

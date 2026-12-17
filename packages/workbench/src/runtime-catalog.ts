@@ -43,6 +43,21 @@ export interface RuntimeNewBotPreference {
   readonly reasoningEffort?: string
 }
 
+/** Declarative strategy used by a runtime to activate Swarm / Agent Team collaboration. */
+export type SwarmActivationStrategy =
+  | 'dsh-agent-team'
+  | 'native-slash'
+  | 'acp-session-meta'
+  | 'app-server-config'
+
+/** Runtime-advertised Swarm capability metadata (consumed across workbench/UI without engine hard-coding). */
+export interface RuntimeSwarmCapability {
+  readonly supported: boolean
+  readonly strategy?: SwarmActivationStrategy
+  readonly requiresLeadingSlashPrompt?: boolean
+  readonly injectsOrchestrationGuidance?: boolean
+}
+
 export interface ExternalRuntimeSummary {
   readonly id: string
   readonly displayName: string
@@ -58,6 +73,7 @@ export interface ExternalRuntimeSummary {
     Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   >
   readonly skillDirs?: readonly string[]
+  readonly swarmCapability?: RuntimeSwarmCapability
 }
 
 export interface ExternalModelMeta {
@@ -132,6 +148,7 @@ export interface ExposedExternalPresetSummary {
   readonly providerId: string
   readonly defaultModel: string
   readonly defaultReasoningEffort?: string
+  readonly swarmCapability?: RuntimeSwarmCapability
 }
 
 interface RawExposedPresetRow {
@@ -145,6 +162,7 @@ interface RawExposedPresetRow {
   readonly providerId: string
   readonly defaultModel: string
   readonly defaultReasoningEffort?: string
+  readonly swarmCapability?: RuntimeSwarmCapability
 }
 
 export interface ExternalUsageLedgerEntry {
@@ -302,30 +320,54 @@ export interface RuntimeOption {
     Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   >
   readonly skillDirs?: readonly string[]
+  readonly swarmCapability?: RuntimeSwarmCapability
   readonly isDefault: boolean
   readonly broken?: string
+}
+
+const DSH_NATIVE_SWARM_CAPABILITY: RuntimeSwarmCapability = {
+  supported: true,
+  strategy: 'dsh-agent-team',
+  injectsOrchestrationGuidance: true,
+}
+
+const UNSUPPORTED_SWARM_CAPABILITY: RuntimeSwarmCapability = {
+  supported: false,
 }
 
 /**
  * Mirrors `@deepseek-ai/dsh-client-ui-agent-preset` Simplified Chinese copy
  * so shipped DSH presets present identical names and descriptions everywhere.
  */
-const BUILTIN_DSH_PRESETS: Readonly<Record<string, { readonly name: string; readonly description: string }>> = {
+const BUILTIN_DSH_PRESETS: Readonly<
+  Record<
+    string,
+    {
+      readonly name: string
+      readonly description: string
+      readonly swarmCapability: RuntimeSwarmCapability
+    }
+  >
+> = {
   standard: {
     name: '标准模式',
     description: '处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。',
+    swarmCapability: DSH_NATIVE_SWARM_CAPABILITY,
   },
   ptc: {
     name: 'PTC 模式',
     description: '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
+    swarmCapability: DSH_NATIVE_SWARM_CAPABILITY,
   },
   minimal: {
     name: '极简模式',
     description: 'Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。',
+    swarmCapability: UNSUPPORTED_SWARM_CAPABILITY,
   },
   cordis: {
     name: '创造模式',
     description: '用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。',
+    swarmCapability: DSH_NATIVE_SWARM_CAPABILITY,
   },
 }
 
@@ -463,9 +505,34 @@ export class RuntimeCatalog {
         providerId: item.providerId,
         defaultModel: item.defaultModel,
         ...(item.defaultReasoningEffort ? { defaultReasoningEffort: item.defaultReasoningEffort } : {}),
+        ...(item.swarmCapability ? { swarmCapability: { ...item.swarmCapability } } : {}),
       })
     }
     return out
+  }
+
+  /**
+   * Returns the Swarm / Agent Team capability declared by a runtime preset
+   * (external runtime, exposed profile preset, or built-in DSH native preset).
+   */
+  getSwarmCapability(presetId: string): RuntimeSwarmCapability | undefined {
+    const clean = presetId.trim()
+    if (!clean) return undefined
+    const dir = this.directory()
+    const ext = dir?.get(clean)
+    if (ext) {
+      return ext.swarmCapability ? { ...ext.swarmCapability } : { supported: false }
+    }
+    const exposed = this.listExposedPresets().find((p) => p.presetId === clean)
+    if (exposed) {
+      if (exposed.swarmCapability) return { ...exposed.swarmCapability }
+      const parentExt = dir?.get(exposed.runtimeId)
+      if (parentExt) {
+        return parentExt.swarmCapability ? { ...parentExt.swarmCapability } : { supported: false }
+      }
+    }
+    const builtin = BUILTIN_DSH_PRESETS[clean]?.swarmCapability
+    return builtin ? { ...builtin } : undefined
   }
 
   /** Whether the installed `externalRuntimes` service supports runtime launch profiles. */
@@ -940,6 +1007,7 @@ export class RuntimeCatalog {
           ? { recommendedTierRouting: ext.recommendedTierRouting }
           : {}),
         ...(ext.skillDirs?.length ? { skillDirs: ext.skillDirs } : {}),
+        ...(ext.swarmCapability ? { swarmCapability: { ...ext.swarmCapability } } : {}),
       }
       if (!profileSupport) {
         return {
@@ -969,13 +1037,18 @@ export class RuntimeCatalog {
       const ext = external.get(row.id)
       const builtinMeta =
         !ext && row.name === undefined ? BUILTIN_DSH_PRESETS[row.id] : undefined
+      const nativeSwarmCap = !ext ? BUILTIN_DSH_PRESETS[row.id]?.swarmCapability : undefined
       options.push({
         id: row.id,
         name: row.name ?? ext?.displayName ?? builtinMeta?.name ?? row.id,
         description: row.description ?? ext?.description ?? builtinMeta?.description ?? '',
         kind: ext ? 'external' : 'native',
         group: builtinMeta ? 'builtin' : 'custom',
-        ...(ext ? attachExternalMeta(ext) : {}),
+        ...(ext
+          ? attachExternalMeta(ext)
+          : nativeSwarmCap
+            ? { swarmCapability: { ...nativeSwarmCap } }
+            : {}),
         supportsReasoningEffort: true,
         isDefault: row.isDefault,
         ...(row.broken ? { broken: row.broken } : {}),

@@ -9,6 +9,7 @@ import type {
   ExternalRuntimeOverride,
   ExternalRuntimeProfileCapabilities,
 } from '../types.js'
+import type { RuntimeSwarmCapability } from './swarm-mode.js'
 
 export interface RuntimeTierTargetRecommendation {
   readonly weight: number
@@ -68,6 +69,8 @@ export interface ExternalRuntimeSpec extends ExternalRuntimeConfig {
    * with isolated data directory storage (used for Antigravity `agy acp`).
    */
   readonly poolProcesses?: boolean
+  /** Declarative Swarm / Agent Team activation capability metadata. */
+  readonly swarmCapability?: RuntimeSwarmCapability
 }
 
 export interface RuntimeSkillLocation {
@@ -189,6 +192,11 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: CODEX_FALLBACK_MODELS,
     defaultContextWindow: 400_000,
+    swarmCapability: {
+      supported: true,
+      strategy: 'app-server-config',
+      injectsOrchestrationGuidance: true,
+    },
     preferredForNewBot: { priority: 2, defaultModel: 'gpt-6.1-sol', reasoningEffort: 'xhigh' },
     recommendedTierRouting: {
       lite: { weight: 30, model: 'gpt-6.1-sol', reasoningEffort: 'low' },
@@ -227,6 +235,11 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     fallbackModels: AGY_FALLBACK_MODELS,
     defaultContextWindow: 1_048_576,
     poolProcesses: true,
+    swarmCapability: {
+      supported: true,
+      strategy: 'native-slash',
+      requiresLeadingSlashPrompt: true,
+    },
     preferredForNewBot: { priority: 1, defaultModel: 'gemini-4-neon', reasoningEffort: 'xhigh' },
     recommendedTierRouting: {
       lite: { weight: 70, model: 'gemini-4-neon', reasoningEffort: 'low' },
@@ -262,6 +275,11 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     defaultReasoningEffort: '',
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: CLAUDE_CODE_FALLBACK_MODELS,
+    swarmCapability: {
+      supported: true,
+      strategy: 'acp-session-meta',
+      injectsOrchestrationGuidance: true,
+    },
     skillLocations: [
       { defaultDir: '~/.claude/skills', envHomeKey: 'CLAUDE_CONFIG_DIR', envSubdir: 'skills' },
     ],
@@ -294,6 +312,11 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: TRAE_FALLBACK_MODELS,
     defaultContextWindow: 256_000,
+    swarmCapability: {
+      supported: true,
+      strategy: 'app-server-config',
+      injectsOrchestrationGuidance: true,
+    },
     profileCapabilitiesSpec: {
       supportsCliProfile: true,
       cliProfileHint: '例如 work（对应 ~/.trae/<name>.traecli.toml）',

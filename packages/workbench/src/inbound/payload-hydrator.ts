@@ -506,6 +506,7 @@ export class InboundPayloadHydrator {
     resolvedChatName?: string,
     sessionId?: string,
     session?: Session,
+    options?: { readonly leadingSlashCommand?: string },
   ): Promise<ContentBlock[]> {
     const primary = items[items.length - 1]!
     const reminders: string[] = []
@@ -742,7 +743,13 @@ export class InboundPayloadHydrator {
             })),
           )
 
-    const text = composeTurnPrompt(reminders, combinedUserText)
+    const text = composeTurnPrompt(
+      reminders,
+      combinedUserText,
+      options?.leadingSlashCommand
+        ? { leadingSlashCommand: options.leadingSlashCommand }
+        : undefined,
+    )
     return [
       { type: 'text', text },
       ...admittedContextBlocks,

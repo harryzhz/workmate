@@ -141,6 +141,11 @@ describe('Config schema + registry', () => {
       cliCommandAliases: ['claude', 'claude-code', 'claude-agent-acp'],
       ambientSessionEnvKeys: ['CLAUDE_SESSION_ID'],
       skillDirs: [join(homedir(), '.claude', 'skills')],
+      swarmCapability: {
+        supported: true,
+        strategy: 'acp-session-meta',
+        injectsOrchestrationGuidance: true,
+      },
     })
     expect(registry.get('codex')?.skillDirs).toBeUndefined()
     expect(registry.get('agy')?.skillDirs).toBeUndefined()

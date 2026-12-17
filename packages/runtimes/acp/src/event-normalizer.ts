@@ -14,6 +14,7 @@ import type {
   AcpAgentCapabilities,
   AcpAuthMethod,
   AcpAuthStatusSnapshot,
+  AcpAvailableCommand,
   AcpCatalogSnapshot,
   AcpInitializeResult,
   AcpModeInfo,
@@ -47,6 +48,124 @@ export function extractAcpPromptUsage(usageRaw: unknown): AcpTokenUsage | undefi
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
   }
+}
+
+/**
+ * Extracts turn-level token usage from a full `session/prompt` response.
+ * Prefers `_meta.quota.model_usage` (which aggregates main + subagent/teammate
+ * model usage in runtimes like Claude Code ACP where top-level `usage` only
+ * reports the coordinator's tokens) and falls back to top-level `result.usage`.
+ */
+export function extractAcpPromptUsageFromResult(result: unknown): AcpTokenUsage | undefined {
+  const root = asRecord(result)
+  if (!root) return undefined
+
+  const meta = asRecord(root._meta)
+  const quota = asRecord(meta?.quota)
+  const modelUsage = asRecord(quota?.model_usage)
+  if (modelUsage) {
+    let validEntries = 0
+    let inputTokens = 0
+    let outputTokens = 0
+    let cacheReadTokens = 0
+    let cacheWriteTokens = 0
+    let reasoningTokens = 0
+    let hasCacheRead = false
+    let hasCacheWrite = false
+    let hasReasoning = false
+
+    for (const rawEntry of Object.values(modelUsage)) {
+      const entry = asRecord(rawEntry)
+      if (!entry) continue
+      const input = asNumber(entry.inputTokens)
+      const output = asNumber(entry.outputTokens)
+      const cacheRead =
+        asNumber(entry.cacheReadInputTokens) ??
+        asNumber(entry.cachedReadTokens) ??
+        asNumber(entry.cacheReadTokens)
+      const cacheWrite =
+        asNumber(entry.cacheCreationInputTokens) ??
+        asNumber(entry.cachedWriteTokens) ??
+        asNumber(entry.cacheWriteTokens)
+      const reasoning = asNumber(entry.thoughtTokens) ?? asNumber(entry.reasoningTokens)
+      if (
+        input === undefined &&
+        output === undefined &&
+        cacheRead === undefined &&
+        cacheWrite === undefined
+      ) {
+        continue
+      }
+      validEntries += 1
+      inputTokens += Math.max(0, input ?? 0)
+      outputTokens += Math.max(0, output ?? 0)
+      if (cacheRead !== undefined) {
+        hasCacheRead = true
+        cacheReadTokens += Math.max(0, cacheRead)
+      }
+      if (cacheWrite !== undefined) {
+        hasCacheWrite = true
+        cacheWriteTokens += Math.max(0, cacheWrite)
+      }
+      if (reasoning !== undefined) {
+        hasReasoning = true
+        reasoningTokens += Math.max(0, reasoning)
+      }
+    }
+
+    if (validEntries > 0) {
+      const totalTokens =
+        inputTokens +
+        outputTokens +
+        (hasCacheRead ? cacheReadTokens : 0) +
+        (hasCacheWrite ? cacheWriteTokens : 0)
+      if (totalTokens > 0) {
+        return {
+          inputTokens,
+          outputTokens,
+          totalTokens,
+          ...(hasCacheRead ? { cacheReadTokens } : {}),
+          ...(hasCacheWrite ? { cacheWriteTokens } : {}),
+          ...(hasReasoning ? { reasoningTokens } : {}),
+        }
+      }
+      const fallback = extractAcpPromptUsage(root.usage)
+      if (fallback && (fallback.inputTokens > 0 || fallback.outputTokens > 0)) {
+        return fallback
+      }
+      return {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        ...(hasCacheRead ? { cacheReadTokens } : {}),
+        ...(hasCacheWrite ? { cacheWriteTokens } : {}),
+        ...(hasReasoning ? { reasoningTokens } : {}),
+      }
+    }
+  }
+
+  return extractAcpPromptUsage(root.usage)
+}
+
+export function parseAcpAvailableCommands(rawCommands: unknown): readonly AcpAvailableCommand[] {
+  if (!Array.isArray(rawCommands)) return []
+  const commands: AcpAvailableCommand[] = []
+  const seen = new Set<string>()
+  for (const raw of rawCommands) {
+    const rec = asRecord(raw)
+    const name = asString(rec?.name)?.trim()
+    if (!rec || !name || seen.has(name)) continue
+    seen.add(name)
+    const description = asString(rec.description)?.trim()
+    const inputRec = asRecord(rec.input)
+    const inputHint = asString(inputRec?.hint)?.trim() ?? asString(rec.inputHint)?.trim()
+    commands.push({
+      name,
+      ...(description ? { description } : {}),
+      ...(inputHint ? { inputHint } : {}),
+    })
+  }
+  return commands
 }
 
 function estimateAcpUsageTotal(u: AcpTokenUsage): number {
@@ -114,7 +233,11 @@ export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
   const authStatus = Boolean(authCaps && isCapabilityEnabled(authCaps.status))
   const quota = isCapabilityEnabled(caps.quota)
 
-  let systemPrompt: 'none' | 'append' | 'override' = 'none'
+  const capsMeta = asRecord(caps._meta)
+  const agyMeta = asRecord(capsMeta?.antigravity)
+  const agySystemPrompt = asRecord(agyMeta?.systemPrompt)
+
+  let systemPrompt: NonNullable<AcpAgentCapabilities['systemPrompt']> = 'none'
   if (sessionCaps && isCapabilityEnabled(sessionCaps.systemPrompt)) {
     const sysPromptRec = asRecord(sessionCaps.systemPrompt)
     const sysPromptMode = asRecord(sysPromptRec?.mode)
@@ -122,6 +245,8 @@ export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
       isCapabilityEnabled(sysPromptMode?.override) || isCapabilityEnabled(sysPromptRec?.override)
         ? 'override'
         : 'append'
+  } else if (agySystemPrompt?.append === true) {
+    systemPrompt = 'agy-meta-append'
   }
 
   const authMethods: AcpAuthMethod[] = []
@@ -140,11 +265,10 @@ export function parseAcpInitializeResult(result: unknown): AcpInitializeResult {
   const protocolVersion = asNumber(root.protocolVersion)
   const rootMeta = asRecord(root._meta)
   const steeringMeta = asRecord(rootMeta?.steering)
-  const capsMeta = asRecord(caps._meta)
   const steering: AcpSteeringMode =
     steeringMeta?.supported === true
       ? 'extension'
-      : asRecord(capsMeta?.antigravity)
+      : agyMeta
         ? 'concurrent_prompt'
         : 'none'
 

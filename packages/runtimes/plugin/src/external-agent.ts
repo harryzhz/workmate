@@ -28,6 +28,11 @@ import {
   readPersistedExternalId,
   resolveSessionRuntimeSelection,
 } from './runtime/session-runtime-state.js'
+import {
+  readSessionTeamMode,
+  type ExternalTurnSwarmMode,
+  type PendingTurnSwarmHint,
+} from './runtime/swarm-mode.js'
 import type { ExternalAgentHostBridge } from './runtime-handoff.js'
 import { ExternalStepRecorder } from './step-recorder.js'
 import {
@@ -62,6 +67,7 @@ export interface ExternalAgentDeps {
 }
 
 const MAX_CRASH_RECOVERY_ATTEMPTS = 1
+const MAX_PENDING_SWARM_HINTS = 256
 
 export class ExternalAgent implements Agent {
   readonly id: SessionId
@@ -111,6 +117,7 @@ export class ExternalAgent implements Agent {
   private driverRuntimeKey?: string
   private appliedSelectionKey?: string
   private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly pendingTurnSwarmHints = new Map<string, PendingTurnSwarmHint>()
   private disposed = false
 
   constructor(deps: ExternalAgentDeps) {
@@ -179,6 +186,27 @@ export class ExternalAgent implements Agent {
   }
 
   followup(message: UserMessage): void {
+    this.send(message, 'next-turn', true)
+  }
+
+  /**
+   * Queues a follow-up turn with an explicit per-message Swarm hint:
+   * - `'one-shot'`: activates Swarm mode for this turn only without mutating `team/mode`.
+   * - `'suppress-session'`: suppresses session-persistent `team/mode` for this turn (e.g. `peer-collab` anti-recursion).
+   */
+  followupWithSwarm(message: UserMessage, mode: PendingTurnSwarmHint): void {
+    if (this.disposed) {
+      throw new Error(`external agent "${this.id}" is disposed and cannot accept messages`)
+    }
+    if (this.pendingTurnSwarmHints.has(message.id)) {
+      this.pendingTurnSwarmHints.delete(message.id)
+    } else if (this.pendingTurnSwarmHints.size >= MAX_PENDING_SWARM_HINTS) {
+      const oldest = this.pendingTurnSwarmHints.keys().next().value
+      if (oldest !== undefined) {
+        this.pendingTurnSwarmHints.delete(oldest)
+      }
+    }
+    this.pendingTurnSwarmHints.set(message.id, mode)
     this.send(message, 'next-turn', true)
   }
 
@@ -293,9 +321,11 @@ export class ExternalAgent implements Agent {
     if (cause.kind === 'disposed') {
       this.disposed = true
       this.clearIdleTimer()
+      this.pendingTurnSwarmHints.clear()
     }
     if (!opts?.keepInbox) {
       this.inbox.clear()
+      this.pendingTurnSwarmHints.clear()
     }
     this.activeAbort?.abort(cause)
   }
@@ -314,6 +344,7 @@ export class ExternalAgent implements Agent {
   async disposeExternal(): Promise<void> {
     this.disposed = true
     this.clearIdleTimer()
+    this.pendingTurnSwarmHints.clear()
     const drv = this.driver
     this.driver = null
     this.appliedSelectionKey = undefined
@@ -381,6 +412,7 @@ export class ExternalAgent implements Agent {
       this.session.append('turn/end', { turn, reason: { kind: 'completed' } })
       return
     }
+    const swarmMode = this.resolveEffectiveTurnSwarmMode(claimed)
 
     const activeRuntime = this.runtime
     const { activeProfile, selection } = await resolveSessionRuntimeSelection({
@@ -420,6 +452,7 @@ export class ExternalAgent implements Agent {
         activeProfile,
         selection,
         selectionKey,
+        ...(swarmMode ? { swarmMode } : {}),
         recorder,
         abort,
       })
@@ -489,6 +522,23 @@ export class ExternalAgent implements Agent {
     }
   }
 
+  private resolveEffectiveTurnSwarmMode(
+    claimed: readonly UserMessage[],
+  ): ExternalTurnSwarmMode | undefined {
+    let hasOneShot = false
+    let hasSuppress = false
+    for (const msg of claimed) {
+      const hint = this.pendingTurnSwarmHints.get(msg.id)
+      if (hint === undefined) continue
+      this.pendingTurnSwarmHints.delete(msg.id)
+      if (hint === 'one-shot') hasOneShot = true
+      else if (hint === 'suppress-session') hasSuppress = true
+    }
+    if (hasOneShot) return 'one-shot'
+    if (hasSuppress) return undefined
+    return readSessionTeamMode(this.session) ? 'session' : undefined
+  }
+
   private buildCrashRecoveryMessages(input: {
     readonly attempt: number
     readonly claimed: readonly UserMessage[]
@@ -518,6 +568,7 @@ export class ExternalAgent implements Agent {
       readonly reasoningEffort?: string
     }
     readonly modelChangedSinceStart: boolean
+    readonly swarmMode?: ExternalTurnSwarmMode
     readonly recorder: ExternalStepRecorder
     readonly abort: AbortController
     readonly onSubstantiveEvent: () => void
@@ -528,6 +579,7 @@ export class ExternalAgent implements Agent {
       messages,
       selection,
       modelChangedSinceStart,
+      swarmMode,
       recorder,
       abort,
       onSubstantiveEvent,
@@ -553,6 +605,7 @@ export class ExternalAgent implements Agent {
           model: selection.model,
           ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
           modelChangedSinceStart,
+          ...(swarmMode ? { swarmMode } : {}),
         },
         (event) => {
           if (event.type === 'title') {
@@ -591,6 +644,7 @@ export class ExternalAgent implements Agent {
       readonly reasoningEffort?: string
     }
     readonly selectionKey: string
+    readonly swarmMode?: ExternalTurnSwarmMode
     readonly recorder: ExternalStepRecorder
     readonly abort: AbortController
   }): Promise<{
@@ -604,6 +658,7 @@ export class ExternalAgent implements Agent {
       activeProfile,
       selection,
       selectionKey,
+      swarmMode,
       recorder,
       abort,
     } = input
@@ -625,6 +680,7 @@ export class ExternalAgent implements Agent {
           selection.model,
           selection.reasoningEffort,
           abort.signal,
+          Boolean(swarmMode),
         )
       } catch (err) {
         if (recoveryFrom) {
@@ -662,6 +718,7 @@ export class ExternalAgent implements Agent {
           messages: messagesToRun,
           selection,
           modelChangedSinceStart,
+          ...(swarmMode ? { swarmMode } : {}),
           recorder,
           abort,
           onSubstantiveEvent: () => {
@@ -725,6 +782,7 @@ export class ExternalAgent implements Agent {
     model: string,
     reasoningEffort?: string,
     signal?: AbortSignal,
+    swarmActive = false,
   ): Promise<{ readonly driver: ExternalRuntimeDriver; readonly freshlyConnected: boolean }> {
     const runtimeKey = activeProfile ? `${activeRuntime.id}#${activeProfile.id}` : activeRuntime.id
     let freshlyConnected = false
@@ -752,6 +810,7 @@ export class ExternalAgent implements Agent {
       model,
       reasoningEffort,
       signal,
+      swarmActive ? { swarmActive: true } : undefined,
     )
     if (externalId) {
       this.onExternalBinding?.(externalId, this.id)

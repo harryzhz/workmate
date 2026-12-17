@@ -212,6 +212,22 @@ export function extractCotToolSubject(rawArgs: unknown): CotToolSubject {
 
 export function resolveCotToolMeta(toolName: string): CotToolMeta {
   const n = toolName.trim().toLowerCase()
+  // Swarm & Agent Team tools must be matched before generic `read`/`task` substring heuristics
+  // (e.g. `read_board` contains `read`; `task_stop` contains `task`).
+  if (n === 'swarm') return { icon: 'task', label: '蜂群协作' }
+  if (n === 'read_board') return { icon: 'task', label: '读取蜂群看板' }
+  if (n === 'post_message') return { icon: 'task', label: '同步蜂群看板' }
+  if (n === 'swarm_wait') return { icon: 'task', label: '等待蜂群汇报' }
+  if (n === 'send_message' || n === 'sendmessage') return { icon: 'task', label: '团队消息' }
+  if (n === 'list_agents' || n === 'listagents') return { icon: 'task', label: '查看团队成员' }
+  if (n === 'task_stop' || n === 'taskstop' || n === 'interrupt_agent') {
+    return { icon: 'task', label: '中止子任务' }
+  }
+  if (n === 'wait_agent') return { icon: 'task', label: '等待子智能体' }
+  if (n === 'monitor') return { icon: 'task', label: '监听后台进度' }
+  if (n === 'subagent_activity') return { icon: 'task', label: '子智能体动态' }
+  if (n.startsWith('team_task')) return { icon: 'task', label: '团队任务' }
+
   if (
     n.includes('bash') ||
     n.includes('shell') ||
@@ -261,7 +277,8 @@ export function formatCotToolTitle(toolName: string, subjectDisplay: string): st
   const meta = resolveCotToolMeta(toolName)
   const safeLabel = redactSecretsAndPii(meta.label) || '调用工具'
   const safeSubject = subjectDisplay ? redactSecretsAndPii(subjectDisplay) : ''
-  return safeSubject ? `${safeLabel} · ${safeSubject}` : safeLabel
+  if (!safeSubject || safeSubject === safeLabel) return safeLabel
+  return `${safeLabel} · ${safeSubject}`
 }
 
 export function resolveCotResultLanguage(

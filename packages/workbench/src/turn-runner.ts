@@ -56,6 +56,10 @@ export interface RunTurnOptions {
    */
   readonly cancelSignal?: AbortSignal
   readonly cancelFallbackTimeoutMs?: number
+  /** Explicit single-turn Swarm activation passed to `ExternalAgent.followupWithSwarm`. */
+  readonly swarmMode?: 'one-shot'
+  /** Suppress session-persistent `team/mode` for this turn on `ExternalAgent` (e.g. `peer-collab` anti-recursion). */
+  readonly suppressSessionSwarm?: boolean
 }
 
 export interface ReattachTurnOptions extends RunTurnOptions {
@@ -125,7 +129,23 @@ export function runTurnAndCollectReply(
       if (expectedUserMessageId) {
         options.onUserMessageSubmitted?.(expectedUserMessageId)
       }
-      agent.followup(userMessage)
+      const swarmAgent = agent as Agent & {
+        followupWithSwarm?: (
+          message: ReturnType<typeof createUserMessage>,
+          mode: 'one-shot' | 'suppress-session',
+        ) => void
+      }
+      if (typeof swarmAgent.followupWithSwarm === 'function') {
+        if (options.swarmMode === 'one-shot') {
+          swarmAgent.followupWithSwarm(userMessage, 'one-shot')
+        } else if (options.suppressSessionSwarm) {
+          swarmAgent.followupWithSwarm(userMessage, 'suppress-session')
+        } else {
+          agent.followup(userMessage)
+        }
+      } else {
+        agent.followup(userMessage)
+      }
     } catch (err) {
       collector.fail(err instanceof Error ? err : new Error(String(err)))
     }

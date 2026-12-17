@@ -1247,6 +1247,7 @@ export interface ParsedSlashCommand {
     | 'cancel'
     | 'stop'
     | 'steer'
+    | 'swarm'
     | 'status'
     | 'model'
     | 'agent'
@@ -1314,6 +1315,8 @@ export type RoutingDecision =
        * - `auto`: bot/group enabled `autoSteerRunningTurn` on an eligible session mode (P2P or group `thread`)
        */
       readonly steerMode?: 'explicit' | 'auto'
+      /** Explicit single-turn Swarm activation triggered by `/swarm <task>` (bypasses triage, does not persist `team/mode`). */
+      readonly swarmMode?: 'one-shot'
     }
 
 export interface RoutingRuntimeContext {

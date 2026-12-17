@@ -1,4 +1,5 @@
 import {
+  hasConfiguredTierRouting,
   resolveEffectiveRouterConfig,
   sanitizeHistoryImageKeys,
   shouldRunTriage,
@@ -20,6 +21,13 @@ import {
   extractNativeThreadFromBinding,
   resolveCanonicalTaskAnchor,
 } from '../storage/collab-task-repo.js'
+import {
+  formatUnsupportedSwarmMessage,
+  getLatestTeamModeEventSeq,
+  isExternalAgentLike,
+  isSessionTeamModeEnabled,
+  setSessionTeamModeEnabled,
+} from '../swarm-mode.js'
 import { composeRestartRecoveryReminder } from '../turn-recovery.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import { normalizeOriginHuman, resolveOriginHumanKey } from './origin-human.js'
@@ -130,6 +138,39 @@ export class InboundTurnExecutor {
         abortPreTurnIfCancelled: () => cancelGuard.abortPreTurnIfCancelled(),
       })
       if (preStage.abortedOrHandled) return
+
+      if (!recovery && decision.swarmMode === 'one-shot') {
+        const existingBinding = this.host.store.getBinding(preStage.routedDecision.routeKey)
+        const effectivePreset = existingBinding?.agentPreset ?? preStage.routedDecision.agentPreset
+        const swarmCap = this.host.runtimes.getSwarmCapability?.(effectivePreset)
+        if (swarmCap?.supported === false) {
+          const allRuntimes = await this.host.runtimes.list().catch(() => [])
+          const supportedIds = allRuntimes
+            .filter((r) => !r.broken && r.swarmCapability?.supported)
+            .map((r) => r.id)
+          const replyToMessageId = msg.threadId
+            ? (msg.rootId ?? msg.replyAnchorMessageId ?? msg.messageId)
+            : (msg.replyAnchorMessageId || msg.messageId)
+          await transport
+            .sendReply({
+              chatId: msg.chatId,
+              replyToMessageId,
+              replyMode: decision.replyMode,
+              text: formatUnsupportedSwarmMessage(effectivePreset, supportedIds),
+            })
+            .catch(() => {})
+          this.host.store.recordEvent({
+            botId: bot.id,
+            chatId: msg.chatId,
+            ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
+            routeKey: preStage.routedDecision.routeKey,
+            traceId,
+            kind: 'command',
+            summary: `/swarm 已拦截：运行时 ${effectivePreset} 不支持蜂群模式`,
+          })
+          return
+        }
+      }
 
       const reactionId = await this.addInitialReaction(transport, msg, decision, recovery)
       if (this.host.isDisposed()) {
@@ -919,6 +960,33 @@ export class InboundTurnExecutor {
       })
     }
 
+    if (
+      !recovery &&
+      decision.swarmMode === 'one-shot' &&
+      !this.host.store.getBinding(decision.routeKey) &&
+      hasConfiguredTierRouting(routerConfig)
+    ) {
+      const heavyPicked = await this.routing.selectTierRoutedTarget('heavy', routerConfig, {
+        requireSwarm: true,
+      })
+      if (heavyPicked) {
+        routedDecision = {
+          ...decision,
+          agentPreset: heavyPicked.agentPreset,
+          ...(heavyPicked.runtimeProfileId
+            ? { runtimeProfileId: heavyPicked.runtimeProfileId }
+            : { runtimeProfileId: undefined }),
+          ...(heavyPicked.model ? { model: heavyPicked.model } : { model: undefined }),
+          ...(heavyPicked.reasoningEffort
+            ? { reasoningEffort: heavyPicked.reasoningEffort }
+            : { reasoningEffort: undefined }),
+          runtimePinned: true,
+          routedTier: heavyPicked.tier,
+        }
+        triageNote = `蜂群任务直通深度档（${heavyPicked.summary}）`
+      }
+    }
+
     if (await abortPreTurnIfCancelled()) return { abortedOrHandled: true }
     return {
       abortedOrHandled: false,
@@ -1356,6 +1424,19 @@ export class InboundTurnExecutor {
           : inboundBaseSummary,
     })
 
+    const initialOneShotSwarm = effectiveDecision.swarmMode === 'one-shot'
+    const initialPeerCollabSuppress =
+      effectiveDecision.trigger === 'peer-collab' && !initialOneShotSwarm
+    const initialSwarmCap = this.host.runtimes.getSwarmCapability?.(effectiveDecision.agentPreset)
+    const initialSessionTeamEnabled = isSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent)
+    const initialEffectiveSwarmActive =
+      (initialOneShotSwarm || (initialSessionTeamEnabled && !initialPeerCollabSuppress)) &&
+      initialSwarmCap?.supported !== false
+    const leadingSlashCommand =
+      initialEffectiveSwarmActive && initialSwarmCap?.requiresLeadingSlashPrompt
+        ? '/swarm'
+        : undefined
+
     const content = await this.hydrator.buildBatchPrompt(
       bot,
       transport,
@@ -1365,6 +1446,7 @@ export class InboundTurnExecutor {
       resolvedChatName,
       activeAcquired.sessionId,
       activeAcquired.agent.session,
+      leadingSlashCommand ? { leadingSlashCommand } : undefined,
     )
     assertBatchNotCancelled(true)
     batchItems = getBatchItems()
@@ -1450,7 +1532,26 @@ export class InboundTurnExecutor {
     let replyText: string
     let execMs = 0
     try {
+      const isOneShotSwarm = effectiveDecision.swarmMode === 'one-shot'
+      const isPeerCollabSuppress =
+        effectiveDecision.trigger === 'peer-collab' && !isOneShotSwarm
+      const finalSwarmCap = this.host.runtimes.getSwarmCapability?.(effectiveDecision.agentPreset)
+      const isExternalAgent = isExternalAgentLike(activeAcquired.agent)
+      let nativeTempToggle: { readonly restoreTo: boolean; readonly seq?: number } | undefined
+
       try {
+        if (!isExternalAgent) {
+          const teamEnabledNow = isSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent)
+          if (isOneShotSwarm && !teamEnabledNow && finalSwarmCap?.supported !== false) {
+            await setSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent, true)
+            const seq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
+            nativeTempToggle = { restoreTo: false, ...(seq !== undefined ? { seq } : {}) }
+          } else if (isPeerCollabSuppress && teamEnabledNow) {
+            await setSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent, false)
+            const seq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
+            nativeTempToggle = { restoreTo: true, ...(seq !== undefined ? { seq } : {}) }
+          }
+        }
         const turnHooks = createTurnExecutionHooks({
           host: this.host,
           registry: this.registry,
@@ -1480,10 +1581,24 @@ export class InboundTurnExecutor {
           this.host.ctx,
           activeAcquired.agent,
           content,
-          turnHooks,
+          {
+            ...turnHooks,
+            ...(isExternalAgent && isOneShotSwarm ? { swarmMode: 'one-shot' as const } : {}),
+            ...(isExternalAgent && isPeerCollabSuppress ? { suppressSessionSwarm: true } : {}),
+          },
         )
         execMs = Math.max(0, Date.now() - execStartedMs)
       } finally {
+        if (nativeTempToggle) {
+          const latestSeq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
+          if (latestSeq === nativeTempToggle.seq) {
+            await setSessionTeamModeEnabled(
+              this.host.ctx,
+              activeAcquired.agent,
+              nativeTempToggle.restoreTo,
+            ).catch(() => {})
+          }
+        }
         linkedCancel.dispose()
         clearBatchCancelDispose()
       }

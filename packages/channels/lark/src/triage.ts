@@ -401,6 +401,7 @@ export function shouldRunTriage(
   options?: { readonly hasActiveWorker?: boolean },
 ): boolean {
   if (decision.steerMode === 'explicit') return false
+  if (decision.swarmMode === 'one-shot') return false
   if (!routerConfig.enabled) return false
   if (decision.trigger === 'p2p' || decision.trigger === 'peer-ask') return false
   if (decision.trigger === 'peer-collab') return true

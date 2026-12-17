@@ -14,6 +14,7 @@ import type {
   RuntimeTierTargetRecommendation,
 } from './config.js'
 import type { RuntimeQuotaProbeOutcome } from './quota/types.js'
+import type { RuntimeSwarmCapability } from './swarm-mode.js'
 
 /** Public, serializable description of an external runtime. */
 export interface ExternalRuntimeSummary {
@@ -31,6 +32,7 @@ export interface ExternalRuntimeSummary {
     Record<'lite' | 'standard' | 'heavy', RuntimeTierTargetRecommendation>
   >
   readonly skillDirs?: readonly string[]
+  readonly swarmCapability?: RuntimeSwarmCapability
 }
 
 /** Public summary for a profile dynamically exposed as a top-level DSH preset. */
@@ -118,5 +120,6 @@ export function toRuntimeSummary(source: ExternalRuntimeSummary): ExternalRuntim
         }
       : {}),
     ...(source.skillDirs?.length ? { skillDirs: [...source.skillDirs] } : {}),
+    ...(source.swarmCapability ? { swarmCapability: { ...source.swarmCapability } } : {}),
   }
 }

@@ -172,18 +172,28 @@ function buildDshPatchInput(changes: readonly ParsedFileChange[]): string {
 function mapCollabToolName(rawTool: string | undefined): string {
   switch (rawTool) {
     case 'spawnAgent':
+    case 'spawn_agent':
     case 'resumeAgent':
+    case 'resume_agent':
     case 'followupTask':
+    case 'followup_task':
       return 'subagent'
     case 'sendMessage':
+    case 'send_message':
     case 'sendInput':
+    case 'send_input':
       return 'send_message'
     case 'wait':
+    case 'waitAgent':
+    case 'wait_agent':
       return 'wait_agent'
     case 'interruptAgent':
+    case 'interrupt_agent':
     case 'closeAgent':
+    case 'close_agent':
       return 'interrupt_agent'
     case 'listAgents':
+    case 'list_agents':
       return 'list_agents'
     default:
       return rawTool ?? 'subagent'
@@ -275,12 +285,60 @@ export function extractCodexToolStart(item: JsonRecord): MappedCodexToolStart | 
     const name = mapCollabToolName(asString(item.tool))
     const prompt = asString(item.prompt)
     const model = asString(item.model)
+    const agentNickname =
+      asString(item.agentNickname) ?? asString(item.nickname) ?? asString(item.agent_nickname)
+    const agentRole = asString(item.agentRole) ?? asString(item.role) ?? asString(item.agent_role)
+    const runInBackground =
+      typeof item.runInBackground === 'boolean'
+        ? item.runInBackground
+        : typeof item.run_in_background === 'boolean'
+          ? item.run_in_background
+          : undefined
+    const description = agentNickname
+      ? prompt
+        ? `${agentNickname}: ${firstLine(prompt)}`
+        : agentRole
+          ? `${agentNickname} (${agentRole})`
+          : agentNickname
+      : prompt
+        ? firstLine(prompt)
+        : agentRole
     return {
       callId,
       name,
       arguments: safeJson({
-        ...(prompt ? { description: firstLine(prompt), prompt } : {}),
+        ...(description ? { description } : {}),
+        ...(prompt ? { prompt } : {}),
+        ...(agentNickname ? { agentNickname } : {}),
+        ...(agentRole ? { agentRole } : {}),
+        ...(runInBackground !== undefined ? { runInBackground } : {}),
         ...(model ? { model } : {}),
+      }),
+    }
+  }
+
+  if (itemType === 'subAgentActivity') {
+    const kind = asString(item.kind)
+    const agentPath = asString(item.agentPath)
+    const agentNickname = asString(item.agentNickname) ?? asString(item.nickname)
+    const agentRole = asString(item.agentRole) ?? asString(item.role)
+    const model = asString(item.model)
+    const agentThreadId = asString(item.agentThreadId)
+    const summary = asString(item.summary) ?? asString(item.message) ?? asString(item.description)
+    const actor = agentNickname ?? agentPath ?? agentRole ?? 'subagent'
+    const detail = summary ? firstLine(summary) : kind
+    const description = detail ? `${actor}: ${detail}` : actor
+    return {
+      callId,
+      name: 'subagent_activity',
+      arguments: safeJson({
+        description,
+        ...(kind ? { kind } : {}),
+        ...(agentPath ? { agentPath } : {}),
+        ...(agentNickname ? { agentNickname } : {}),
+        ...(agentRole ? { agentRole } : {}),
+        ...(model ? { model } : {}),
+        ...(agentThreadId ? { agentThreadId } : {}),
       }),
     }
   }
@@ -421,6 +479,10 @@ export function extractCodexToolComplete(item: JsonRecord): MappedCodexToolCompl
   }
   if (item.agentsStates && typeof item.agentsStates === 'object' && parts.length === 0) {
     parts.push(safeJson(item.agentsStates))
+  }
+  if (itemType === 'subAgentActivity' && parts.length === 0) {
+    const activitySummary = asString(item.summary) ?? asString(item.kind)
+    if (activitySummary) parts.push(activitySummary)
   }
   if (item.error !== undefined && item.error !== null) {
     parts.push(typeof item.error === 'string' ? item.error : safeJson(item.error))

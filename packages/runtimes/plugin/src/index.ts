@@ -493,10 +493,25 @@ export type {
   ExternalRuntimeSummary,
 } from './runtime/definition.js'
 export {
+  AGY_HEADLESS_SWARM_SYSTEM_PROMPT,
+  CLAUDE_CODE_SWARM_SESSION_META,
+  SWARM_ORCHESTRATION_GUIDANCE,
+  SWARM_PROMPT_IDLE_TIMEOUT_MS,
+  appendSwarmOrchestrationGuidance,
+  injectSwarmGuidanceIntoAcpBlocks,
+  prependNativeSlashIfNeeded,
+  readSessionTeamMode,
+  type ExternalTurnSwarmMode,
+  type PendingTurnSwarmHint,
+  type RuntimeSwarmCapability,
+  type SwarmActivationStrategy,
+} from './runtime/swarm-mode.js'
+export {
   EXTERNAL_BINDING_RECORD_TYPE,
   EXTERNAL_LAUNCH_RECORD_TYPE,
   type ExternalAgentsConfig,
   type ExternalBindingRecord,
+  type ExternalDriverConnectOptions,
   type ExternalDriverKind,
   type ExternalLaunchRecord,
   type ExternalRuntimeAuthMethod,

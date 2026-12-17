@@ -16,8 +16,15 @@ import type { MemberIdentityService } from './identity/identity-service.js'
 import { handleIdentitySlashAuth } from './identity/slash-auth.js'
 import type { UserCancelTurnRequest, UserCancelTurnResult } from './inbound/turn-cancel.js'
 import type { PeerStopRequestInput, PeerStopResult } from './peer/types.js'
-import type { RuntimeCatalog } from './runtime-catalog.js'
+import type { RuntimeCatalog, RuntimeSwarmCapability } from './runtime-catalog.js'
 import type { LarkBridgeStore } from './store.js'
+import {
+  formatSwarmCapabilityLabel,
+  formatUnsupportedSwarmMessage,
+  isSessionTeamModeEnabled,
+  setSessionTeamModeEnabled,
+} from './swarm-mode.js'
+import type { LarkSessionBinding } from './types.js'
 
 /** Everything a slash command needs from the bridge, injected to keep it testable. */
 export interface SlashCommandHost {
@@ -68,6 +75,7 @@ export interface SlashCommandInput {
 const P2P_HELP_TEXT = [
   '可用命令：',
   '/status - 查看当前会话、工作区与接管链接',
+  '/swarm [<任务> | on | off | status] - 单轮触发蜂群协作，或查看/开关当前会话常驻蜂群模式',
   '/cot [on|off|status] - 查看或开关原生思考过程展示',
   '/console - 获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权',
@@ -82,6 +90,7 @@ const P2P_HELP_TEXT = [
 const GROUP_HELP_TEXT = [
   '可用命令：',
   '/status - 查看当前会话、工作区与会话链接',
+  '/swarm [<任务> | on | off | status] - 单轮触发蜂群协作，或查看/开关当前会话常驻蜂群模式',
   '/model [模型 ID] [思考强度] - 查看当前会话可用模型，或仅切换当前会话模型（不改群默认配置）',
   '/cot [on|off|inherit|status] - 查看或开关本群思考过程展示（修改仅限管理员）',
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
@@ -145,6 +154,7 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       const currentEffort = selection?.reasoningEffort ?? binding.reasoningEffort
       const effortSuffix = currentEffort ? ` (${currentEffort})` : ''
       const tierInfo = formatTierBadge(binding.routedTier)
+      const swarmEnabled = Boolean(liveAgent && isSessionTeamModeEnabled(host.ctx, liveAgent))
       await reply(
         [
           `会话：${binding.sessionId}`,
@@ -152,12 +162,16 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
           `运行时：${formatRuntimeWithProfile(binding.agentPreset, binding.runtimeProfileId)}（${liveAgent?.status ?? '休眠，可恢复'}${binding.runtimePinned ? ' · 会话锁定' : effective.source === 'group' ? ' · 群独立配置' : ''}）`,
           ...(tierInfo ? [`路由档位：${tierInfo}`] : []),
           `模型：${selection ? `${selection.provider}/${selection.model}` : binding.model ?? effective.model ?? 'default'}${effortSuffix}`,
+          ...(swarmEnabled ? ['蜂群模式：已开启（会话常驻）'] : []),
           `工作目录：${binding.workingDir}`,
           `接管链接：${host.sessionWebUrl(binding.sessionId)}`,
         ].join('\n'),
       )
       return
     }
+    case 'swarm':
+      await handleSwarmCommand(host, input, binding, liveAgent, isGroupChat)
+      return
     case 'cancel':
     case 'stop': {
       const targetArg = command.args.trim()
@@ -271,6 +285,88 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       await switchModel(host, input, liveAgent, isGroupChat)
       return
   }
+}
+
+async function resolveSwarmCapabilityForCommand(
+  host: SlashCommandHost,
+  presetId: string,
+): Promise<RuntimeSwarmCapability | undefined> {
+  if (typeof host.runtimes.getSwarmCapability === 'function') {
+    const direct = host.runtimes.getSwarmCapability(presetId)
+    if (direct !== undefined) return direct
+  }
+  const options = await host.runtimes.list().catch(() => [])
+  return options.find((o) => o.id === presetId)?.swarmCapability
+}
+
+async function handleSwarmCommand(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+  binding: LarkSessionBinding | undefined,
+  liveAgent: Agent | undefined,
+  isGroupChat: boolean,
+): Promise<void> {
+  const { bot, group, command, reply } = input
+  const effective = resolveEffectiveAgentRuntime(bot, isGroupChat ? group : undefined)
+  const effectivePreset = binding?.agentPreset ?? effective.agentPreset
+  const effectiveProfileId = binding ? binding.runtimeProfileId : effective.runtimeProfileId
+  const runtimeLabel = formatRuntimeWithProfile(effectivePreset, effectiveProfileId)
+  const capability = await resolveSwarmCapabilityForCommand(host, effectivePreset)
+  const supported = capability?.supported === true
+  const rawArg = command.args.trim().toLowerCase()
+
+  if (!rawArg || rawArg === 'status') {
+    const sessionState = !binding
+      ? '未开启（当前没有活跃会话）'
+      : !liveAgent
+        ? '当前会话休眠中（发送消息唤醒后可查看或切换）'
+        : isSessionTeamModeEnabled(host.ctx, liveAgent)
+          ? '已开启（会话常驻，与 Web UI 团队开关双向同步）'
+          : '未开启（单智能体模式）'
+    await reply(
+      [
+        '蜂群模式（Swarm）状态：',
+        `生效运行时：${runtimeLabel}`,
+        `能力支持：${supported ? `支持（${formatSwarmCapabilityLabel(capability)}）` : '不支持'}`,
+        `当前会话：${sessionState}`,
+        '用法：/swarm <任务描述>（单轮触发）｜/swarm on（会话常驻开启）｜/swarm off（关闭）｜/swarm status',
+      ].join('\n'),
+    )
+    return
+  }
+
+  if (rawArg !== 'on' && rawArg !== 'off') {
+    await reply(
+      '用法：/swarm <任务描述>（单轮触发）｜/swarm on（会话常驻开启）｜/swarm off（关闭）｜/swarm status',
+    )
+    return
+  }
+
+  const targetEnabled = rawArg === 'on'
+  if (targetEnabled && !supported) {
+    const allRuntimes = await host.runtimes.list().catch(() => [])
+    const supportedIds = allRuntimes
+      .filter((r) => !r.broken && r.swarmCapability?.supported)
+      .map((r) => r.id)
+    await reply(formatUnsupportedSwarmMessage(runtimeLabel, supportedIds))
+    return
+  }
+
+  if (!binding || !liveAgent) {
+    await reply(
+      targetEnabled
+        ? '当前没有活跃会话，暂无法开启常驻蜂群模式。\n你可以直接发送 `/swarm <任务描述>` 启动单轮蜂群任务，或先发起普通对话后再发送 `/swarm on` 开启常驻模式。'
+        : '当前没有活跃会话，无需关闭蜂群模式。',
+    )
+    return
+  }
+
+  await setSessionTeamModeEnabled(host.ctx, liveAgent, targetEnabled)
+  await reply(
+    targetEnabled
+      ? `已开启当前会话的蜂群常驻模式（${runtimeLabel} · ${formatSwarmCapabilityLabel(capability)}），已与 Web UI 团队开关同步，下一轮对话起生效。发送 /swarm off 可随时关闭。`
+      : '已关闭当前会话的蜂群常驻模式，已与 Web UI 团队开关同步，下一轮对话起恢复普通单智能体模式。',
+  )
 }
 
 async function handleCotCommand(

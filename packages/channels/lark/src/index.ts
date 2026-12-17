@@ -308,6 +308,7 @@ export {
   isSubstituteSenderAllowed,
   matchesSubstituteRule,
   matchesSubstituteTextFilters,
+  type ComposeTurnPromptOptions,
   type LarkConversationContextInput,
   type PrefetchedQuotedMessageSummary,
   type ScheduleContextReminderInput,

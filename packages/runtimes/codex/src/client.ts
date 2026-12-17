@@ -1,5 +1,5 @@
 import { basename } from 'node:path'
-import { JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
+import { JsonRpcDispatcher, asRecord, asString } from '@workmate/runtime-shared-stdio'
 import {
   addCodexTokenUsage,
   extractCodexCumulativeTokenUsage,
@@ -38,6 +38,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const DEFAULT_QUOTA_PROBE_TIMEOUT_MS = 12_000
 const DEFAULT_APP_SERVER_ARGS: readonly string[] = ['app-server', '--stdio']
 const MAX_MODEL_LIST_PAGES = 20
+const MAX_TRACKED_CHILD_THREADS = 256
 const CODEX_RESOURCE_NOT_FOUND_CODE = -32002
 const JSON_RPC_METHOD_NOT_FOUND_CODE = -32601
 const THREAD_NOT_FOUND_RE =
@@ -147,7 +148,10 @@ export class CodexRuntimeClient {
   private initialized = false
   private closed = false
   private currentThreadId?: string
-  private lastObservedTotalUsage?: CodexTokenUsage
+  private multiAgentV2Enabled = false
+  private readonly knownChildThreadIds = new Set<string>()
+  private readonly lastObservedTotalUsageByThread = new Map<string, CodexTokenUsage>()
+  private readonly activeChildTurns = new Map<string, string>()
   private pendingTurnSelection?: { readonly model?: string; readonly reasoningEffort?: string }
   private activeTurn?: ActiveTurnState
 
@@ -175,6 +179,10 @@ export class CodexRuntimeClient {
 
   get isConnected(): boolean {
     return Boolean(this.dispatcher.activeTransport && this.initialized && !this.closed)
+  }
+
+  get isMultiAgentV2Enabled(): boolean {
+    return this.multiAgentV2Enabled
   }
 
   async initialize(): Promise<void> {
@@ -221,12 +229,15 @@ export class CodexRuntimeClient {
         excludeTurns: true,
       }
       // Preserve persisted {model, provider, reasoning_effort} triple unless explicitly overridden.
+      const config: Record<string, unknown> = {}
       if (options.forceModelOverride) {
-        const config: Record<string, unknown> = {}
         if (options.model) config.model = options.model
         if (options.reasoningEffort) config.model_reasoning_effort = options.reasoningEffort
-        if (Object.keys(config).length > 0) params.config = config
       }
+      if (options.enableMultiAgentV2) {
+        config.features = { multi_agent_v2: true }
+      }
+      if (Object.keys(config).length > 0) params.config = config
       try {
         const res = (await this.request('thread/resume', params)) as {
           thread?: { id?: string; model?: string }
@@ -235,9 +246,14 @@ export class CodexRuntimeClient {
         }
         const nextThreadId = res?.thread?.id || options.threadId
         if (nextThreadId !== this.currentThreadId) {
-          this.lastObservedTotalUsage = undefined
+          this.resetThreadState()
         }
         this.currentThreadId = nextThreadId
+        if (options.enableMultiAgentV2 === true) {
+          this.multiAgentV2Enabled = true
+        } else if (options.enableMultiAgentV2 === false) {
+          this.multiAgentV2Enabled = false
+        }
         if (!options.forceModelOverride) {
           const resumedModel =
             typeof res?.model === 'string' && res.model
@@ -272,6 +288,7 @@ export class CodexRuntimeClient {
     const config: Record<string, unknown> = {}
     if (options.model) config.model = options.model
     if (options.reasoningEffort) config.model_reasoning_effort = options.reasoningEffort
+    if (options.enableMultiAgentV2) config.features = { multi_agent_v2: true }
 
     const res = (await this.request('thread/start', {
       cwd: this.cwd,
@@ -286,8 +303,11 @@ export class CodexRuntimeClient {
 
     const threadId = res?.thread?.id
     if (!threadId) throw new Error(`${this.label} thread/start returned no thread.id`)
-    this.lastObservedTotalUsage = undefined
+    this.resetThreadState()
     this.currentThreadId = threadId
+    if (options.enableMultiAgentV2 === true) {
+      this.multiAgentV2Enabled = true
+    }
     return threadId
   }
 
@@ -335,6 +355,7 @@ export class CodexRuntimeClient {
         if (this.activeTurn?.abortController === turnAbort) {
           this.activeTurn = undefined
         }
+        this.activeChildTurns.clear()
         turnAbort.abort()
       }
       const settle = (result: CodexTurnResult) => {
@@ -469,14 +490,27 @@ export class CodexRuntimeClient {
   }
 
   async interruptActiveTurn(): Promise<void> {
-    if (!this.currentThreadId || !this.activeTurn?.nativeTurnId || this.closed) return
+    if (this.closed) return
+    const targets: Array<{ readonly threadId: string; readonly turnId: string }> = []
+    if (this.currentThreadId && this.activeTurn?.nativeTurnId) {
+      targets.push({ threadId: this.currentThreadId, turnId: this.activeTurn.nativeTurnId })
+    }
+    for (const [childThreadId, childTurnId] of this.activeChildTurns.entries()) {
+      targets.push({ threadId: childThreadId, turnId: childTurnId })
+    }
+    if (targets.length === 0) return
+    await Promise.allSettled(
+      targets.map((target) => this.interruptSingleTurn(target.threadId, target.turnId)),
+    )
+  }
+
+  private async interruptSingleTurn(threadId: string, turnId: string): Promise<void> {
     try {
-      await this.request('turn/interrupt', {
-        threadId: this.currentThreadId,
-        turnId: this.activeTurn.nativeTurnId,
-      })
+      await this.request('turn/interrupt', { threadId, turnId })
     } catch (err) {
-      this.logger(`${this.label} turn/interrupt failed: ${err instanceof Error ? err.message : String(err)}`)
+      this.logger(
+        `${this.label} turn/interrupt(${threadId}) failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
   }
 
@@ -485,7 +519,7 @@ export class CodexRuntimeClient {
     this.closed = true
     const transport = this.dispatcher.detach()
     this.initialized = false
-    this.lastObservedTotalUsage = undefined
+    this.resetThreadState()
     this.pendingTurnSelection = undefined
     this.failInflight(new Error(`${this.label} runtime closed`))
     if (transport) {
@@ -625,7 +659,12 @@ export class CodexRuntimeClient {
     params: unknown,
   ): Promise<void> {
     const incomingThreadId = extractCodexNotificationThreadId(params)
-    if (incomingThreadId && this.currentThreadId && incomingThreadId !== this.currentThreadId) {
+    const isAllowedThread =
+      !incomingThreadId ||
+      !this.currentThreadId ||
+      incomingThreadId === this.currentThreadId ||
+      this.knownChildThreadIds.has(incomingThreadId)
+    if (!isAllowedThread) {
       this.logger(
         `${this.label} declining server request "${method}" for foreign thread ${incomingThreadId} (current=${this.currentThreadId})`,
       )
@@ -690,15 +729,31 @@ export class CodexRuntimeClient {
     if (!turn) return
 
     const incomingThreadId = extractCodexNotificationThreadId(params)
-    if (incomingThreadId && this.currentThreadId && incomingThreadId !== this.currentThreadId) {
+    const isChildThread = this.isKnownChildThread(incomingThreadId)
+    if (
+      incomingThreadId &&
+      this.currentThreadId &&
+      incomingThreadId !== this.currentThreadId &&
+      !isChildThread
+    ) {
       this.logger(
         `${this.label} ignoring notification "${method}" for foreign thread ${incomingThreadId} (current=${this.currentThreadId})`,
       )
       return
     }
 
+    if (isChildThread) {
+      this.handleChildThreadNotification(method, params, incomingThreadId, turn)
+      return
+    }
+
+    if (method === 'item/started' || method === 'item/completed') {
+      this.trackChildThreadsFromItem((params as { item?: unknown } | undefined)?.item)
+    }
+
+    const usageKey = incomingThreadId ?? this.currentThreadId ?? '__main__'
     if (method === 'thread/tokenUsage/updated') {
-      const delta = this.resolveIncrementalUsage(params)
+      const delta = this.resolveIncrementalUsage(params, usageKey)
       if (delta) {
         turn.usage = addCodexTokenUsage(turn.usage, delta)
         try {
@@ -770,7 +825,7 @@ export class CodexRuntimeClient {
     if (method === 'turn/completed') {
       const payload = (params as { turn?: Record<string, unknown> } | undefined)?.turn ?? {}
       const rawStatus = String(payload.status ?? 'completed').toLowerCase()
-      const finalDelta = this.resolveIncrementalUsage(params)
+      const finalDelta = this.resolveIncrementalUsage(params, usageKey)
       if (finalDelta) {
         turn.usage = addCodexTokenUsage(turn.usage, finalDelta)
         try {
@@ -816,12 +871,145 @@ export class CodexRuntimeClient {
     }
   }
 
-  private resolveIncrementalUsage(params: unknown): CodexTokenUsage | undefined {
+  private handleChildThreadNotification(
+    method: string,
+    params: unknown,
+    childThreadId: string,
+    turn: ActiveTurnState,
+  ): void {
+    if (method === 'item/started' || method === 'item/completed') {
+      this.trackChildThreadsFromItem((params as { item?: unknown } | undefined)?.item)
+      return
+    }
+
+    if (method === 'thread/tokenUsage/updated') {
+      const delta = this.resolveIncrementalUsage(params, childThreadId)
+      if (delta) {
+        turn.usage = addCodexTokenUsage(turn.usage, delta)
+        try {
+          turn.handlers.onEvent?.({ type: 'usage', usage: delta })
+        } catch (err) {
+          this.logger(`codex event handler threw: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      return
+    }
+
+    if (method === 'turn/started') {
+      const childTurnId = (params as { turn?: { id?: string } } | undefined)?.turn?.id
+      if (childTurnId) {
+        this.recordActiveChildTurn(childThreadId, childTurnId)
+        if (turn.cancelRequested) {
+          void this.interruptSingleTurn(childThreadId, childTurnId)
+        }
+      }
+      return
+    }
+
+    if (method === 'turn/completed') {
+      const finalDelta = this.resolveIncrementalUsage(params, childThreadId)
+      if (finalDelta) {
+        turn.usage = addCodexTokenUsage(turn.usage, finalDelta)
+        try {
+          turn.handlers.onEvent?.({ type: 'usage', usage: finalDelta })
+        } catch (err) {
+          this.logger(`codex event handler threw: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      this.activeChildTurns.delete(childThreadId)
+      return
+    }
+
+    if (
+      method === 'turn/aborted' ||
+      method === 'turn/cancelled' ||
+      method === 'turn/canceled' ||
+      method === 'turn/failed' ||
+      method === 'turn/error'
+    ) {
+      this.activeChildTurns.delete(childThreadId)
+    }
+  }
+
+  private isKnownChildThread(threadId: string | undefined): threadId is string {
+    return Boolean(
+      threadId && threadId !== this.currentThreadId && this.knownChildThreadIds.has(threadId),
+    )
+  }
+
+  private registerChildThreadId(rawId: unknown): void {
+    const clean = asString(rawId)?.trim()
+    if (!clean || clean === this.currentThreadId) return
+    if (this.knownChildThreadIds.has(clean)) {
+      this.knownChildThreadIds.delete(clean)
+      this.knownChildThreadIds.add(clean)
+      return
+    }
+    if (this.knownChildThreadIds.size >= MAX_TRACKED_CHILD_THREADS) {
+      const oldest = this.knownChildThreadIds.values().next().value
+      if (oldest) {
+        this.knownChildThreadIds.delete(oldest)
+        this.lastObservedTotalUsageByThread.delete(oldest)
+        this.activeChildTurns.delete(oldest)
+      }
+    }
+    this.knownChildThreadIds.add(clean)
+  }
+
+  private recordActiveChildTurn(childThreadId: string, childTurnId: string): void {
+    if (this.activeChildTurns.has(childThreadId)) {
+      this.activeChildTurns.delete(childThreadId)
+    } else if (this.activeChildTurns.size >= MAX_TRACKED_CHILD_THREADS) {
+      const oldest = this.activeChildTurns.keys().next().value
+      if (oldest) this.activeChildTurns.delete(oldest)
+    }
+    this.activeChildTurns.set(childThreadId, childTurnId)
+  }
+
+  private trackChildThreadsFromItem(rawItem: unknown): void {
+    const item = asRecord(rawItem)
+    if (!item) return
+    if (item.type === 'collabAgentToolCall') {
+      if (Array.isArray(item.receiverThreadIds)) {
+        for (const id of item.receiverThreadIds) {
+          this.registerChildThreadId(id)
+        }
+      }
+      this.registerChildThreadId(item.receiverThreadId)
+      this.registerChildThreadId(item.agentThreadId)
+      const states = asRecord(item.agentsStates)
+      if (states) {
+        for (const [key, val] of Object.entries(states)) {
+          this.registerChildThreadId(key)
+          const stateRec = asRecord(val)
+          if (stateRec) {
+            this.registerChildThreadId(stateRec.threadId)
+            this.registerChildThreadId(stateRec.agentThreadId)
+          }
+        }
+      }
+      return
+    }
+    if (item.type === 'subAgentActivity') {
+      this.registerChildThreadId(item.agentThreadId)
+      this.registerChildThreadId(item.childThreadId)
+      this.registerChildThreadId(item.subAgentThreadId)
+    }
+  }
+
+  private resetThreadState(): void {
+    this.multiAgentV2Enabled = false
+    this.knownChildThreadIds.clear()
+    this.lastObservedTotalUsageByThread.clear()
+    this.activeChildTurns.clear()
+  }
+
+  private resolveIncrementalUsage(params: unknown, threadKey: string): CodexTokenUsage | undefined {
     const cumulative = extractCodexCumulativeTokenUsage(params)
     const last = extractCodexTokenUsage(params)
     if (cumulative) {
-      const prev = this.lastObservedTotalUsage
-      this.lastObservedTotalUsage = cumulative
+      const prev = this.lastObservedTotalUsageByThread.get(threadKey)
+      this.lastObservedTotalUsageByThread.set(threadKey, cumulative)
       if (prev) {
         const delta = subtractCodexTokenUsage(cumulative, prev)
         if (delta) {
@@ -835,7 +1023,7 @@ export class CodexRuntimeClient {
   private handleTransportClosed(closedTransport: JsonRpcTransport, error?: Error): void {
     if (!this.dispatcher.detach(closedTransport)) return
     this.initialized = false
-    this.lastObservedTotalUsage = undefined
+    this.resetThreadState()
     this.pendingTurnSelection = undefined
     this.failInflight(error ?? new Error('codex app-server transport closed'))
   }

@@ -306,6 +306,7 @@ export class TurnRoutingCoordinator {
   async selectTierRoutedTarget(
     tier: TaskDifficultyTier,
     routerConfig: EffectiveRouterConfig,
+    options?: { readonly requireSwarm?: boolean },
   ): Promise<RoutedTierSelection | undefined> {
     if (!hasConfiguredTierRouting(routerConfig)) return undefined
     const runtimeList = await this.host.runtimes.list().catch(() => [])
@@ -316,7 +317,9 @@ export class TurnRoutingCoordinator {
       isAvailable: (target) => {
         if (availableById.size === 0) return true
         const rt = availableById.get(target.agentPreset)
-        return Boolean(rt && !rt.broken)
+        if (!rt || rt.broken) return false
+        if (options?.requireSwarm && rt.swarmCapability?.supported === false) return false
+        return true
       },
       hasConcurrencyCapacity: (target) => {
         if (!this.host.runtimeLimiter) return true
