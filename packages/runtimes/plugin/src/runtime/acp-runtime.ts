@@ -17,6 +17,7 @@ import {
 import type { CatalogModelEntry } from '../catalog-adapter.js'
 import type { ExternalAgent } from '../external-agent.js'
 import type {
+  ExternalDriverConnectOptions,
   ExternalRuntimeAuthMethod,
   ExternalRuntimeDriver,
   ExternalRuntimeProfile,
@@ -63,6 +64,14 @@ import {
 } from './profile-resolver.js'
 import { probeAgySubscriptionQuota } from './quota/agy-quota.js'
 import { probeClaudeSubscriptionQuota } from './quota/claude-quota.js'
+import {
+  AGY_HEADLESS_SWARM_SYSTEM_PROMPT,
+  CLAUDE_CODE_SWARM_SESSION_META,
+  SWARM_PROMPT_IDLE_TIMEOUT_MS,
+  injectSwarmGuidanceIntoAcpBlocks,
+  prependNativeSlashIfNeeded,
+  type RuntimeSwarmCapability,
+} from './swarm-mode.js'
 
 export interface CreateAcpRuntimeOptions {
   readonly dataDir?: string
@@ -167,6 +176,7 @@ export async function executeAcpHandleTurn(
   onEvent: (event: ExternalTurnEvent) => void,
   signal: AbortSignal,
   reconcile?: TurnUsageReconcileContext,
+  swarmCapability?: RuntimeSwarmCapability,
 ): Promise<ExternalTurnRunResult> {
   if (request.modelChangedSinceStart) {
     if (request.model) {
@@ -174,7 +184,15 @@ export async function executeAcpHandleTurn(
     }
     await handle.setThoughtLevel(request.reasoningEffort ?? '')
   }
-  const promptBlocks = await extractAcpPromptBlocks(ctx, request.messages, signal)
+  let promptBlocks = await extractAcpPromptBlocks(ctx, request.messages, signal)
+  if (request.swarmMode) {
+    if (swarmCapability?.requiresLeadingSlashPrompt) {
+      promptBlocks = prependNativeSlashIfNeeded(promptBlocks, '/swarm')
+    }
+    if (swarmCapability?.injectsOrchestrationGuidance) {
+      promptBlocks = injectSwarmGuidanceIntoAcpBlocks(promptBlocks)
+    }
+  }
   const baseline = reconcile
     ? reconcile.reconciler.beginTurn(reconcile.appDataDir, reconcile.externalId)
     : undefined
@@ -202,6 +220,7 @@ export async function executeAcpHandleTurn(
         onPermission: (req, sig) => bridgeAcpPermission(ctx, agent, req, sig),
       },
       signal,
+      request.swarmMode ? { idleTimeoutMs: SWARM_PROMPT_IDLE_TIMEOUT_MS } : undefined,
     )
   } catch (err) {
     if (reconcile && baseline) {
@@ -268,6 +287,8 @@ async function executeAcpHandleSteer(
 class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
   readonly kind: string
   private readonly client: AcpRuntimeClient
+  private readonly swarmCapability?: RuntimeSwarmCapability
+  private swarmMetaActive = false
 
   constructor(
     private readonly ctx: Context,
@@ -276,6 +297,7 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
     profile?: ExternalRuntimeProfile,
   ) {
     this.kind = spec.id
+    this.swarmCapability = spec.swarmCapability
     const launch = launchOptions(spec, profile, { DSH_SESSION_ID: agent.id })
     const readExitDiagnostics =
       spec.id === 'agy'
@@ -303,20 +325,47 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
     model?: string,
     reasoningEffort?: string,
     signal?: AbortSignal,
+    options?: ExternalDriverConnectOptions,
   ): Promise<string> {
     if (signal?.aborted) {
       throw signal.reason instanceof Error
         ? signal.reason
         : new Error(`ACP connection for "${this.kind}" was aborted`)
     }
+    const wantSwarmMeta = Boolean(
+      options?.swarmActive && this.swarmCapability?.strategy === 'acp-session-meta',
+    )
     if (this.client.isConnected && this.client.sessionId) {
+      if (
+        this.swarmCapability?.strategy === 'acp-session-meta' &&
+        wantSwarmMeta !== this.swarmMetaActive
+      ) {
+        const currentSessionId = this.client.sessionId
+        await this.client.closeSession(currentSessionId)
+        this.swarmMetaActive = false
+        const resumed = await this.client.startOrResume({
+          sessionId: currentSessionId,
+          ...(model ? { modelId: model } : {}),
+          ...(reasoningEffort ? { thoughtLevel: reasoningEffort } : {}),
+          ...(wantSwarmMeta ? { sessionMeta: CLAUDE_CODE_SWARM_SESSION_META } : {}),
+        })
+        this.swarmMetaActive = wantSwarmMeta
+        return resumed
+      }
       return this.client.sessionId
     }
-    return await this.client.startOrResume({
+    const useHeadlessSystemPrompt = this.swarmCapability?.strategy === 'native-slash'
+    const sessionId = await this.client.startOrResume({
       ...(existingExternalId ? { sessionId: existingExternalId } : {}),
       ...(model ? { modelId: model } : {}),
       ...(reasoningEffort ? { thoughtLevel: reasoningEffort } : {}),
+      ...(wantSwarmMeta ? { sessionMeta: CLAUDE_CODE_SWARM_SESSION_META } : {}),
+      ...(useHeadlessSystemPrompt
+        ? { systemPrompt: { mode: 'append', text: AGY_HEADLESS_SWARM_SYSTEM_PROMPT } }
+        : {}),
     })
+    this.swarmMetaActive = wantSwarmMeta
+    return sessionId
   }
 
   async runTurn(
@@ -324,7 +373,37 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
     onEvent: (event: ExternalTurnEvent) => void,
     signal: AbortSignal,
   ): Promise<ExternalTurnRunResult> {
-    return await executeAcpHandleTurn(this.ctx, this.agent, this.client, request, onEvent, signal)
+    let effectiveRequest = request
+    const wantSwarmMeta = Boolean(
+      request.swarmMode && this.swarmCapability?.strategy === 'acp-session-meta',
+    )
+    if (
+      this.swarmCapability?.strategy === 'acp-session-meta' &&
+      wantSwarmMeta !== this.swarmMetaActive &&
+      this.client.sessionId
+    ) {
+      const currentSessionId = this.client.sessionId
+      await this.client.closeSession(currentSessionId)
+      this.swarmMetaActive = false
+      await this.client.startOrResume({
+        sessionId: currentSessionId,
+        ...(request.model ? { modelId: request.model } : {}),
+        ...(request.reasoningEffort ? { thoughtLevel: request.reasoningEffort } : {}),
+        ...(wantSwarmMeta ? { sessionMeta: CLAUDE_CODE_SWARM_SESSION_META } : {}),
+      })
+      this.swarmMetaActive = wantSwarmMeta
+      effectiveRequest = { ...request, modelChangedSinceStart: false }
+    }
+    return await executeAcpHandleTurn(
+      this.ctx,
+      this.agent,
+      this.client,
+      effectiveRequest,
+      onEvent,
+      signal,
+      undefined,
+      this.swarmCapability,
+    )
   }
 
   async steerTurn(
@@ -335,16 +414,19 @@ class DedicatedAcpDriverAdapter implements ExternalRuntimeDriver {
   }
 
   async close(): Promise<void> {
+    this.swarmMetaActive = false
     await this.client.close()
   }
 }
 
 class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
   readonly kind: string
+  private readonly swarmCapability?: RuntimeSwarmCapability
   private sessionHandle?: AcpSessionHandle
   private appDataDir?: string
   private releaseHandle?: () => Promise<void>
   private borrowedFromRetiring = false
+  private swarmMetaActive = false
 
   constructor(
     private readonly ctx: Context,
@@ -356,6 +438,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     private readonly instanceScopeKey?: string,
   ) {
     this.kind = spec.id
+    this.swarmCapability = spec.swarmCapability
   }
 
   get externalId(): string | undefined {
@@ -383,9 +466,20 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     model?: string,
     reasoningEffort?: string,
     signal?: AbortSignal,
+    options?: ExternalDriverConnectOptions,
   ): Promise<string> {
+    const wantSwarmMeta = Boolean(
+      options?.swarmActive && this.swarmCapability?.strategy === 'acp-session-meta',
+    )
+    const needsSwarmMetaSwitch =
+      this.swarmCapability?.strategy === 'acp-session-meta' &&
+      wantSwarmMeta !== this.swarmMetaActive
+    let resumeExternalId = existingExternalId
     if (this.sessionHandle?.isOpen) {
-      return this.sessionHandle.sessionId
+      if (!needsSwarmMetaSwitch) {
+        return this.sessionHandle.sessionId
+      }
+      resumeExternalId = this.sessionHandle.sessionId
     }
     if (this.releaseHandle) {
       await this.releaseHandle().catch(() => {})
@@ -393,20 +487,27 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       this.appDataDir = undefined
       this.releaseHandle = undefined
       this.borrowedFromRetiring = false
+      this.swarmMetaActive = false
     }
+    const useHeadlessSystemPrompt = this.swarmCapability?.strategy === 'native-slash'
     const opened = await this.pool.openSession(
       this.profile,
       {
         cwd: expandRuntimeCwd(this.agent.session.header.cwd),
-        ...(existingExternalId ? { sessionId: existingExternalId } : {}),
+        ...(resumeExternalId ? { sessionId: resumeExternalId } : {}),
         ...(model ? { modelId: model } : {}),
         ...(reasoningEffort ? { thoughtLevel: reasoningEffort } : {}),
+        ...(wantSwarmMeta ? { sessionMeta: CLAUDE_CODE_SWARM_SESSION_META } : {}),
+        ...(useHeadlessSystemPrompt
+          ? { systemPrompt: { mode: 'append', text: AGY_HEADLESS_SWARM_SYSTEM_PROMPT } }
+          : {}),
       },
       (msg) => this.ctx.logger.warn(msg),
       signal,
     )
     this.sessionHandle = opened.handle
     this.borrowedFromRetiring = Boolean(opened.borrowedFromRetiring)
+    this.swarmMetaActive = wantSwarmMeta
     this.appDataDir =
       opened.appDataDir ??
       (this.kind === 'agy' && this.instanceScopeKey
@@ -427,6 +528,23 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     if (!this.sessionHandle) {
       throw new Error(`Pooled ACP driver for "${this.kind}" called runTurn before ensureConnected()`)
     }
+    let effectiveRequest = request
+    const wantSwarmMeta = Boolean(
+      request.swarmMode && this.swarmCapability?.strategy === 'acp-session-meta',
+    )
+    if (
+      this.swarmCapability?.strategy === 'acp-session-meta' &&
+      wantSwarmMeta !== this.swarmMetaActive
+    ) {
+      await this.ensureConnected(
+        this.sessionHandle.sessionId,
+        request.model,
+        request.reasoningEffort,
+        signal,
+        { swarmActive: wantSwarmMeta },
+      )
+      effectiveRequest = { ...request, modelChangedSinceStart: false }
+    }
     const reconcile =
       this.agyReconciler && this.appDataDir && this.sessionHandle.sessionId
         ? {
@@ -439,10 +557,11 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       this.ctx,
       this.agent,
       this.sessionHandle,
-      request,
+      effectiveRequest,
       onEvent,
       signal,
       reconcile,
+      this.swarmCapability,
     )
   }
 
@@ -461,6 +580,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
     this.sessionHandle = undefined
     this.releaseHandle = undefined
     this.borrowedFromRetiring = false
+    this.swarmMetaActive = false
     if (release) {
       await release()
     }

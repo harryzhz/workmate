@@ -6,6 +6,7 @@ import {
   composeSystemReminder,
   composeTurnPrompt,
   extractInjectedLarkMessageIdsFromText,
+  type ComposeTurnPromptOptions,
   type LarkConversationContextInput,
   type PrefetchedQuotedMessageSummary,
   type ScheduleContextReminderInput,
@@ -60,6 +61,7 @@ export {
   composeSystemReminder,
   composeTurnPrompt,
   extractInjectedLarkMessageIdsFromText,
+  type ComposeTurnPromptOptions,
   type LarkConversationContextInput,
   type PrefetchedQuotedMessageSummary,
   type ScheduleContextReminderInput,
@@ -657,8 +659,31 @@ function resolveRoutingDefaults(
   }
 }
 
+const SWARM_CONTROL_SUBCOMMANDS = new Set(['status', 'on', 'off'])
+
 function hasExplicitSteerPayload(args: string, msg: InboundLarkMessage): boolean {
   return Boolean(args.trim() || msg.imageKeys.length > 0 || msg.parentId)
+}
+
+function hasExplicitQuoteReference(msg: InboundLarkMessage, inActiveThread: boolean): boolean {
+  if (!msg.parentId) return false
+  if ((msg.threadId || inActiveThread) && msg.rootId && msg.parentId === msg.rootId) {
+    return false
+  }
+  return true
+}
+
+function isExplicitSwarmTask(
+  cmd: ReturnType<typeof parseSlashCommand>,
+  msg: InboundLarkMessage,
+  inActiveThread: boolean,
+): boolean {
+  if (cmd?.name !== 'swarm') return false
+  const trimmedArgs = cmd.args.trim()
+  if (trimmedArgs.length > 0) {
+    return !SWARM_CONTROL_SUBCOMMANDS.has(trimmedArgs.toLowerCase())
+  }
+  return msg.imageKeys.length > 0 || hasExplicitQuoteReference(msg, inActiveThread)
 }
 
 function resolveAutoSteerMode(
@@ -714,6 +739,26 @@ function buildAgentDecision(
   }
 }
 
+function resolveInboundUserText(
+  msg: InboundLarkMessage,
+  clean: string,
+  cmd: ReturnType<typeof parseSlashCommand>,
+  isExplicitSteer: boolean,
+  isExplicitSwarm: boolean,
+): string {
+  const rawBody = isExplicitSteer || isExplicitSwarm ? cmd!.args : clean
+  return (
+    rawBody ||
+    (msg.imageKeys.length > 0
+      ? '[图片消息]'
+      : isExplicitSteer
+        ? '[引用补充]'
+        : isExplicitSwarm
+          ? '[引用任务]'
+          : '')
+  )
+}
+
 function routeP2pMessage(
   bot: LarkBotConfig,
   msg: InboundLarkMessage,
@@ -727,7 +772,8 @@ function routeP2pMessage(
   const routeKey = buildRouteKey(bot.larkAppId, msg.chatId, p2pScope)
   const cmd = parseSlashCommand(clean)
   const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
-  if (cmd && !isExplicitSteer) {
+  const isExplicitSwarm = isExplicitSwarmTask(cmd, msg, false)
+  if (cmd && !isExplicitSteer && !isExplicitSwarm) {
     return {
       action: 'command',
       command: cmd,
@@ -738,11 +784,12 @@ function routeP2pMessage(
     }
   }
   const p2pReaction = resolveEffectiveReactionEmoji(bot)
-  const rawBody = isExplicitSteer ? cmd!.args : clean
-  const userText = rawBody || (msg.imageKeys.length > 0 ? '[图片消息]' : isExplicitSteer ? '[引用补充]' : '')
+  const userText = resolveInboundUserText(msg, clean, cmd, isExplicitSteer, isExplicitSwarm)
   const steerMode = isExplicitSteer
     ? 'explicit'
-    : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, bot.p2pSessionMode)
+    : isExplicitSwarm
+      ? undefined
+      : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, bot.p2pSessionMode)
   return buildAgentDecision(defaults, {
     trigger: 'p2p',
     routeKey: isExplicitSteer && bot.p2pSessionMode !== 'per_message'
@@ -761,6 +808,7 @@ function routeP2pMessage(
     turnReminders: [],
     userText,
     ...(steerMode ? { steerMode } : {}),
+    ...(isExplicitSwarm ? { swarmMode: 'one-shot' as const } : {}),
   })
 }
 
@@ -878,6 +926,9 @@ function routeDirectMentionSlashCommand(
   if (cmd.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)) {
     return undefined
   }
+  if (isExplicitSwarmTask(cmd, msg, false)) {
+    return undefined
+  }
 
   let effectiveCmd = cmd
   if (cmd.name === 'stop' || cmd.name === 'cancel') {
@@ -932,14 +983,15 @@ function routeDirectMention(
     runtime,
   )
   const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
-  const rawBody = isExplicitSteer ? cmd!.args : clean
-  const userText =
-    rawBody || (msg.imageKeys.length > 0 ? '[图片消息]' : isExplicitSteer ? '[引用补充]' : '')
+  const isExplicitSwarm = isExplicitSwarmTask(cmd, msg, false)
+  const userText = resolveInboundUserText(msg, clean, cmd, isExplicitSteer, isExplicitSwarm)
   const explicitSteerRouteKey =
     groupCtx.groupSessionMode === 'chat' ? groupCtx.chatRouteKey : groupCtx.threadRouteKey
   const steerMode = isExplicitSteer
     ? 'explicit'
-    : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, groupCtx.groupSessionMode)
+    : isExplicitSwarm
+      ? undefined
+      : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, groupCtx.groupSessionMode)
   return buildAgentDecision(defaults, {
     trigger: 'mention',
     routeKey: isExplicitSteer ? explicitSteerRouteKey : resolvedRoute.routeKey,
@@ -953,6 +1005,7 @@ function routeDirectMention(
     turnReminders: [],
     userText,
     ...(steerMode ? { steerMode } : {}),
+    ...(isExplicitSwarm ? { swarmMode: 'one-shot' as const } : {}),
   })
 }
 
@@ -1057,7 +1110,8 @@ function routeActiveThreadFollowup(
       ? groupCtx.group.listener.replyMode
       : groupCtx.groupReplyMode
   const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
-  if (cmd && !isExplicitSteer) {
+  const isExplicitSwarm = isExplicitSwarmTask(cmd, msg, true)
+  if (cmd && !isExplicitSteer && !isExplicitSwarm) {
     return {
       action: 'command',
       command: cmd,
@@ -1067,9 +1121,8 @@ function routeActiveThreadFollowup(
       replyMode: activeThreadReplyMode,
     }
   }
-  const rawBody = isExplicitSteer ? cmd!.args : clean
-  const userText = rawBody || (msg.imageKeys.length > 0 ? '[图片消息]' : isExplicitSteer ? '[引用补充]' : '')
-  const allowSilentEmptyReply = isExplicitSteer
+  const userText = resolveInboundUserText(msg, clean, cmd, isExplicitSteer, isExplicitSwarm)
+  const allowSilentEmptyReply = isExplicitSteer || isExplicitSwarm
     ? false
     : state.existingThreadTrigger === 'listener'
       ? (groupCtx.group?.listener?.allowSilentEmptyReply ?? true)
@@ -1088,7 +1141,9 @@ function routeActiveThreadFollowup(
     : groupCtx.threadRouteKey
   const steerMode = isExplicitSteer
     ? 'explicit'
-    : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, 'thread')
+    : isExplicitSwarm
+      ? undefined
+      : resolveAutoSteerMode(defaults.autoSteerEnabled, msg, 'thread')
   return buildAgentDecision(defaults, {
     trigger: 'active-thread',
     routeKey: activeRouteKey,
@@ -1101,6 +1156,7 @@ function routeActiveThreadFollowup(
     turnReminders: [],
     userText,
     ...(steerMode ? { steerMode } : {}),
+    ...(isExplicitSwarm ? { swarmMode: 'one-shot' as const } : {}),
   })
 }
 

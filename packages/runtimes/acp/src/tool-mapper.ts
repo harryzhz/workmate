@@ -90,13 +90,141 @@ function hasMeaningfulInput(state: AcpActiveToolCall): boolean {
   if (rec && Object.keys(rec).length > 0) return true
   if (state.locations.length > 0 || state.diffs.length > 0) return true
   const lower = (state.rawName ?? '').toLowerCase()
-  return lower === 'tasklist' || lower === 'listagents' || lower === 'list_agents'
+  return (
+    lower === 'tasklist' ||
+    lower === 'listagents' ||
+    lower === 'list_agents' ||
+    lower === 'read_board' ||
+    lower === 'swarm_wait'
+  )
 }
 
 function normalizeMcpName(rawName: string): string {
   if (!rawName.startsWith('mcp__')) return rawName
   const parts = rawName.slice('mcp__'.length).split('__').filter(Boolean)
   return parts.length >= 2 ? `${parts[0]}.${parts.slice(1).join('__')}` : rawName
+}
+
+function resolveSwarmOrTeamToolCall(
+  lower: string,
+  input: JsonRecord,
+  state: AcpActiveToolCall,
+): { readonly name: string; readonly arguments: string } | undefined {
+  if (lower === 'swarm') {
+    const action = asString(input.action) ?? 'status'
+    const name = asString(input.name)
+    const title = asString(input.title)
+    const model = asString(input.model)
+    const tasks = Array.isArray(input.tasks)
+      ? input.tasks.filter((t): t is string => typeof t === 'string')
+      : undefined
+    const n = asNumber(input.n)
+    let description: string
+    if (action === 'add') {
+      const count = tasks && tasks.length > 0 ? tasks.length : n && n > 1 ? n : undefined
+      description = `add ${name ?? 'worker'}${count !== undefined ? ` ×${count}` : ''}`
+    } else if (action === 'title') {
+      description = title ? `title ${title}` : 'title'
+    } else if (action === 'kill') {
+      description = name ? `kill ${name}` : 'kill'
+    } else if (action === 'model') {
+      const detail = `${name ? `${name} -> ` : ''}${model ?? ''}`.trim()
+      description = detail ? `model ${detail}` : 'model'
+    } else {
+      description = action
+    }
+    return {
+      name: 'swarm',
+      arguments: safeJson({
+        action,
+        ...(name ? { name } : {}),
+        ...(title ? { title } : {}),
+        ...(model ? { model } : {}),
+        ...(tasks && tasks.length > 0 ? { tasks } : {}),
+        ...(n !== undefined ? { n } : {}),
+        description,
+      }),
+    }
+  }
+  if (lower === 'read_board') {
+    return {
+      name: 'read_board',
+      arguments: Object.keys(input).length > 0 ? safeJson(input) : '{}',
+    }
+  }
+  if (lower === 'post_message') {
+    const to = asString(input.to) ?? asString(input.recipient)
+    const body = asString(input.body) ?? asString(input.message) ?? asString(input.text)
+    const description = to
+      ? `@${to}${body ? `: ${firstLine(body)}` : ''}`
+      : body
+        ? firstLine(body)
+        : state.title
+    return {
+      name: 'post_message',
+      arguments: safeJson({
+        ...(to ? { to } : {}),
+        ...(body ? { body } : {}),
+        ...(description ? { description } : {}),
+      }),
+    }
+  }
+  if (lower === 'swarm_wait') {
+    const timeoutSec =
+      asNumber(input.timeout_seconds) ?? asNumber(input.timeoutSeconds) ?? asNumber(input.timeout)
+    const description = timeoutSec !== undefined ? `等待最多 ${timeoutSec}s` : undefined
+    return {
+      name: 'swarm_wait',
+      arguments: safeJson({
+        ...input,
+        ...(description ? { description } : {}),
+      }),
+    }
+  }
+  if (lower === 'sendmessage' || lower === 'send_message') {
+    const to = asString(input.to) ?? asString(input.Recipient) ?? asString(input.recipient)
+    const summary = asString(input.summary)
+    const message = asString(input.message) ?? asString(input.Message) ?? asString(input.content)
+    const detail = summary ?? (message ? firstLine(message) : undefined)
+    const description = to ? `@${to}${detail ? `: ${detail}` : ''}` : (detail ?? state.title)
+    return {
+      name: 'send_message',
+      arguments: safeJson({
+        ...(to ? { to } : {}),
+        ...(summary ? { summary } : {}),
+        ...(message ? { message } : {}),
+        ...(description ? { description } : {}),
+      }),
+    }
+  }
+  if (lower === 'listagents' || lower === 'list_agents') {
+    return {
+      name: 'list_agents',
+      arguments: Object.keys(input).length > 0 ? safeJson(input) : '{}',
+    }
+  }
+  if (lower === 'taskstop' || lower === 'task_stop') {
+    const taskId = asString(input.task_id) ?? asString(input.taskId) ?? asString(input.id)
+    const description = taskId ?? state.title
+    return {
+      name: 'task_stop',
+      arguments: safeJson({
+        ...(taskId ? { task_id: taskId } : {}),
+        ...(description ? { description } : {}),
+      }),
+    }
+  }
+  if (lower === 'monitor') {
+    const description = asString(input.description) ?? asString(input.command) ?? state.title
+    return {
+      name: 'monitor',
+      arguments: safeJson({
+        ...input,
+        ...(description ? { description } : {}),
+      }),
+    }
+  }
+  return undefined
 }
 
 export function resolveNativeAcpToolCall(state: AcpActiveToolCall): {
@@ -110,6 +238,10 @@ export function resolveNativeAcpToolCall(state: AcpActiveToolCall): {
   const locPath = state.locations[0]?.path
   const locLine = state.locations[0]?.line
   const firstDiff = state.diffs[0]
+
+  // 0. Swarm & Agent Teams tools (matched before generic kind heuristics like `read`/`execute`)
+  const swarmOrTeam = resolveSwarmOrTeamToolCall(lower, input, state)
+  if (swarmOrTeam) return swarmOrTeam
 
   // 1. Shell / Terminal execution
   if (
@@ -286,11 +418,20 @@ export function resolveNativeAcpToolCall(state: AcpActiveToolCall): {
   // 8. Subagents & User questions
   if (lower === 'agent' || lower === 'task' || lower === 'invoke_subagent' || lower === 'subagent') {
     const prompt = asString(input.prompt) ?? asString(input.Prompt)
+    const agentName = asString(input.name)
+    const teamName = asString(input.team_name) ?? asString(input.teamName)
+    const rawDesc = asString(input.description) ?? asString(input.Role)
     const description =
-      asString(input.description) ?? asString(input.Role) ?? state.title ?? (prompt ? firstLine(prompt) : undefined)
+      agentName && rawDesc
+        ? rawDesc.startsWith(agentName)
+          ? rawDesc
+          : `${agentName}: ${rawDesc}`
+        : (agentName ?? rawDesc ?? state.title ?? (prompt ? firstLine(prompt) : undefined))
     return {
       name: 'subagent',
       arguments: safeJson({
+        ...(agentName ? { name: agentName } : {}),
+        ...(teamName ? { team_name: teamName } : {}),
         ...(description ? { description } : {}),
         ...(prompt ? { prompt } : {}),
       }),

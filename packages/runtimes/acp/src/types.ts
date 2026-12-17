@@ -28,11 +28,18 @@ export interface AcpModeInfo {
   readonly description?: string
 }
 
+export interface AcpAvailableCommand {
+  readonly name: string
+  readonly description?: string
+  readonly inputHint?: string
+}
+
 export interface AcpCatalogSnapshot {
   readonly models: readonly AcpModelInfo[]
   readonly modes: readonly AcpModeInfo[]
   readonly authMethods?: readonly AcpAuthMethod[]
   readonly thoughtLevels?: readonly AcpThoughtLevelInfo[]
+  readonly availableCommands?: readonly AcpAvailableCommand[]
   readonly currentModelId?: string
   readonly currentModeId?: string
   readonly currentThoughtLevel?: string
@@ -77,8 +84,12 @@ export interface AcpAgentCapabilities {
   readonly steering?: AcpSteeringMode
   /** Agent declares `session/options` for sessionless catalog discovery. */
   readonly sessionOptions?: boolean
-  /** Agent declares `sessionCapabilities.systemPrompt` (`'append'` or `'override'`; `'none'` when absent). */
-  readonly systemPrompt?: 'none' | 'append' | 'override'
+  /**
+   * Agent declares systemPrompt support via `sessionCapabilities.systemPrompt`
+   * (`'append'` | `'override'`) or Antigravity `_meta.antigravity.systemPrompt.append`
+   * (`'agy-meta-append'`); `'none'` when absent.
+   */
+  readonly systemPrompt?: 'none' | 'append' | 'override' | 'agy-meta-append'
   /** Agent declares `session/set_title` in `sessionCapabilities.title`. */
   readonly setTitle?: boolean
   /** Agent declares `auth/status` in `agentCapabilities.auth.status`. */
@@ -217,6 +228,15 @@ export interface AcpTurnResult {
   readonly usage?: AcpTokenUsage
 }
 
+export interface AcpTurnRunOptions {
+  /**
+   * Optional per-turn override for the base prompt idle timeout (ms).
+   * Used for long-running orchestrated turns (e.g. Swarm mode) without altering the
+   * shared client's default idle timeout for other multiplexed sessions.
+   */
+  readonly idleTimeoutMs?: number
+}
+
 export interface AcpStartOptions {
   readonly sessionId?: string
   /** Optional per-session working directory; defaults to the client's root `cwd`. */
@@ -248,6 +268,7 @@ export interface AcpSessionHandle {
     prompt: readonly AcpPromptBlock[],
     handlers?: AcpTurnHandlers,
     signal?: AbortSignal,
+    options?: AcpTurnRunOptions,
   ): Promise<AcpTurnResult>
   steerTurn(prompt: readonly AcpPromptBlock[], signal?: AbortSignal): Promise<AcpSteerResult>
   close(): Promise<void>

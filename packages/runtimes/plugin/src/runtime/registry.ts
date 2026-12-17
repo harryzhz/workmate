@@ -532,6 +532,7 @@ export class ExternalRuntimeRegistry {
       defaultModel,
       ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
       fallbackModels: base.fallbackModels,
+      ...(base.swarmCapability ? { swarmCapability: { ...base.swarmCapability } } : {}),
       parentRuntimeId: base.id,
       profileId: profile.id,
       boundProfile: profile,

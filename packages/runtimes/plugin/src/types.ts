@@ -1,6 +1,7 @@
 import type { TokenUsage, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { CodexApprovalPolicy, CodexSandboxMode } from '@workmate/runtime-codex'
 import type { ExternalRuntimeRegistry } from './runtime/registry.js'
+import type { ExternalTurnSwarmMode } from './runtime/swarm-mode.js'
 
 /** Runtime id (equal to the agent preset id). Persisted as `driver` in binding records. */
 export type ExternalDriverKind = string
@@ -242,6 +243,12 @@ export interface ExternalTurnRequest {
   readonly model: string
   readonly reasoningEffort?: string
   readonly modelChangedSinceStart: boolean
+  /** Set when this turn runs in Swarm / Agent Team mode (`'one-shot'` or `'session'`). */
+  readonly swarmMode?: ExternalTurnSwarmMode
+}
+
+export interface ExternalDriverConnectOptions {
+  readonly swarmActive?: boolean
 }
 
 export interface ExternalRuntimeDriver {
@@ -270,6 +277,7 @@ export interface ExternalRuntimeDriver {
     model?: string,
     reasoningEffort?: string,
     signal?: AbortSignal,
+    options?: ExternalDriverConnectOptions,
   ): Promise<string>
   runTurn(
     request: ExternalTurnRequest,

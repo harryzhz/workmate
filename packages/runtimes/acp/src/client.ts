@@ -18,6 +18,7 @@ import {
 } from './errors.js'
 import {
   parseAcpAuthStatus,
+  parseAcpAvailableCommands,
   parseAcpCatalog,
   parseAcpInitializeResult,
   parseAcpQuotaSnapshot,
@@ -32,6 +33,7 @@ import {
 import type {
   AcpAgentCapabilities,
   AcpAuthStatusSnapshot,
+  AcpAvailableCommand,
   AcpCatalogSnapshot,
   AcpInitializeResult,
   AcpJsonRpcMessage,
@@ -47,6 +49,7 @@ import type {
   AcpTransportFactoryOptions,
   AcpTurnHandlers,
   AcpTurnResult,
+  AcpTurnRunOptions,
   AcpUnexpectedExitEvent,
 } from './types.js'
 
@@ -75,6 +78,7 @@ interface AcpSessionState {
   readonly sessionId: string
   readonly cwd: string
   catalogSnapshot: AcpCatalogSnapshot
+  availableCommands?: readonly AcpAvailableCommand[]
   activeTurn?: ActiveTurnContext
 }
 
@@ -88,6 +92,26 @@ interface WireSystemPrompt {
   readonly content: readonly [{ readonly type: 'text'; readonly text: string }]
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function deepMergeRecords(
+  base: Readonly<Record<string, unknown>> | undefined,
+  override: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> | undefined {
+  if (!base && !override) return undefined
+  if (!base) return { ...override }
+  if (!override) return { ...base }
+  const merged: Record<string, unknown> = { ...base }
+  for (const [key, val] of Object.entries(override)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+    const prev = merged[key]
+    merged[key] = isPlainRecord(prev) && isPlainRecord(val) ? deepMergeRecords(prev, val) : val
+  }
+  return merged
+}
+
 function buildSystemPromptParam(
   input: AcpSystemPromptInput | undefined,
   supported: AcpAgentCapabilities['systemPrompt'],
@@ -95,7 +119,7 @@ function buildSystemPromptParam(
   label: string,
 ): WireSystemPrompt | undefined {
   if (!input || !input.text.trim()) return undefined
-  if (!supported || supported === 'none') return undefined
+  if (!supported || supported === 'none' || supported === 'agy-meta-append') return undefined
   const requested = input.mode ?? 'append'
   if (requested === 'override' && supported !== 'override') {
     logger(`${label} agent does not advertise systemPrompt override; downgrading to append`)
@@ -108,6 +132,27 @@ function buildSystemPromptParam(
     mode: requested,
     content: [{ type: 'text', text: input.text }],
   }
+}
+
+function mergeAgyMetaSystemPrompt(
+  sessionMeta: Readonly<Record<string, unknown>> | undefined,
+  input: AcpSystemPromptInput | undefined,
+  supported: AcpAgentCapabilities['systemPrompt'],
+): Readonly<Record<string, unknown>> | undefined {
+  if (supported !== 'agy-meta-append') return sessionMeta
+  const appendText = input?.text.trim()
+  if (!appendText) return sessionMeta
+  const existingAgy = asRecord(sessionMeta?.antigravity)
+  const existingSysPrompt = asRecord(existingAgy?.systemPrompt)
+  const existingAppend = asString(existingSysPrompt?.append)?.trim()
+  const combinedAppend = existingAppend ? `${existingAppend}\n\n${appendText}` : appendText
+  return deepMergeRecords(sessionMeta, {
+    antigravity: {
+      systemPrompt: {
+        append: combinedAppend,
+      },
+    },
+  })
 }
 
 /**
@@ -144,6 +189,7 @@ export class AcpRuntimeClient {
   private lastCatalogSnapshot?: AcpCatalogSnapshot
   private latestQuotaSnapshot?: AcpQuotaSnapshot
   private readonly sessions = new Map<string, AcpSessionState>()
+  private readonly pendingAvailableCommands = new Map<string, readonly AcpAvailableCommand[]>()
   private readonly inFlightCancellations = new Map<string, Promise<void>>()
 
   constructor(options: AcpRuntimeOptions) {
@@ -432,11 +478,12 @@ export class AcpRuntimeClient {
     prompt: readonly AcpPromptBlock[],
     handlers: AcpTurnHandlers = {},
     signal?: AbortSignal,
+    options?: AcpTurnRunOptions,
   ): Promise<AcpTurnResult> {
     if (!this.defaultSessionId) {
       throw new Error('AcpRuntimeClient.runTurn called before startOrResume()')
     }
-    return await this.runTurnForSession(this.defaultSessionId, prompt, handlers, signal)
+    return await this.runTurnForSession(this.defaultSessionId, prompt, handlers, signal, options)
   }
 
   async steerTurn(
@@ -461,6 +508,7 @@ export class AcpRuntimeClient {
     this.latestQuotaSnapshot = undefined
     this.abortAllActiveTurns()
     this.sessions.clear()
+    this.pendingAvailableCommands.clear()
     this.inFlightCancellations.clear()
     this.dispatcher.failAll(new Error(`${this.label} runtime closed`))
     if (transport) {
@@ -631,10 +679,16 @@ export class AcpRuntimeClient {
     const init = await this.initialize()
     const targetAuthMethod = options.authMethodId?.trim() || this.defaultAuthMethodId
     const sessionCwd = options.cwd?.trim() || this.cwd
-    const sessionMeta =
+    const overrideMeta =
       options.sessionMeta && Object.keys(options.sessionMeta).length > 0
         ? options.sessionMeta
-        : this.defaultSessionMeta
+        : undefined
+    const mergedMeta = deepMergeRecords(this.defaultSessionMeta, overrideMeta)
+    const sessionMeta = mergeAgyMetaSystemPrompt(
+      mergedMeta,
+      options.systemPrompt,
+      init.agentCapabilities.systemPrompt,
+    )
     const systemPrompt = buildSystemPromptParam(
       options.systemPrompt,
       init.agentCapabilities.systemPrompt,
@@ -655,15 +709,21 @@ export class AcpRuntimeClient {
     const opened = await this.withAutoAuthFallback(init, targetAuthMethod, 'session open', open)
 
     const parsedCatalog = parseAcpCatalog(opened.result)
-    const catalogSnapshot: AcpCatalogSnapshot =
-      init.authMethods.length > 0
-        ? { ...parsedCatalog, authMethods: init.authMethods }
-        : parsedCatalog
+    const pendingCommands = this.pendingAvailableCommands.get(opened.sessionId)
+    if (pendingCommands) {
+      this.pendingAvailableCommands.delete(opened.sessionId)
+    }
+    const catalogSnapshot: AcpCatalogSnapshot = {
+      ...parsedCatalog,
+      ...(init.authMethods.length > 0 ? { authMethods: init.authMethods } : {}),
+      ...(pendingCommands ? { availableCommands: pendingCommands } : {}),
+    }
 
     const state: AcpSessionState = {
       sessionId: opened.sessionId,
       cwd: sessionCwd,
       catalogSnapshot,
+      ...(pendingCommands ? { availableCommands: pendingCommands } : {}),
     }
     this.sessions.set(opened.sessionId, state)
     this.lastCatalogSnapshot = catalogSnapshot
@@ -699,7 +759,8 @@ export class AcpRuntimeClient {
       setThoughtLevel: (thoughtLevel: string) => this.setThoughtLevelForSession(sessionId, thoughtLevel),
       setMode: (modeId: string) => this.setModeForSession(sessionId, modeId),
       setTitle: (title: string) => this.setTitleForSession(sessionId, title),
-      runTurn: (prompt, handlers, signal) => this.runTurnForSession(sessionId, prompt, handlers, signal),
+      runTurn: (prompt, handlers, signal, options) =>
+        this.runTurnForSession(sessionId, prompt, handlers, signal, options),
       steerTurn: (prompt, signal) => this.steerTurnForSession(sessionId, prompt, signal),
       close: async () => {
         if (handleClosed) return
@@ -812,6 +873,7 @@ export class AcpRuntimeClient {
     prompt: readonly AcpPromptBlock[],
     handlers: AcpTurnHandlers = {},
     signal?: AbortSignal,
+    options?: AcpTurnRunOptions,
   ): Promise<AcpTurnResult> {
     const state = this.sessions.get(sessionId)
     if (!state) {
@@ -820,14 +882,21 @@ export class AcpRuntimeClient {
     if (state.activeTurn) {
       throw new Error('AcpRuntimeClient already has an active turn in flight')
     }
-    return await this.turnRunner.executeTurn(sessionId, prompt, handlers, signal, (turn) => {
-      state.activeTurn = turn
-      return () => {
-        if (state.activeTurn === turn) {
-          state.activeTurn = undefined
+    return await this.turnRunner.executeTurn(
+      sessionId,
+      prompt,
+      handlers,
+      signal,
+      (turn) => {
+        state.activeTurn = turn
+        return () => {
+          if (state.activeTurn === turn) {
+            state.activeTurn = undefined
+          }
         }
-      }
-    })
+      },
+      options,
+    )
   }
 
   private async steerTurnForSession(
@@ -994,8 +1063,32 @@ export class AcpRuntimeClient {
     const update = asRecord(root?.update)
     if (!update) return
     const kind = asString(update.sessionUpdate)
-    if (kind !== 'config_option_update' && kind !== 'current_mode_update') return
-    const state = this.resolveSessionState(asString(root?.sessionId))
+    if (
+      kind !== 'config_option_update' &&
+      kind !== 'current_mode_update' &&
+      kind !== 'available_commands_update'
+    ) {
+      return
+    }
+    const incomingSessionId = asString(root?.sessionId)
+    const state = this.resolveSessionState(incomingSessionId)
+    if (kind === 'available_commands_update') {
+      const commands = parseAcpAvailableCommands(update.availableCommands ?? update.commands)
+      if (!state) {
+        if (incomingSessionId) {
+          if (this.pendingAvailableCommands.size >= 64) {
+            const oldest = this.pendingAvailableCommands.keys().next().value
+            if (oldest) this.pendingAvailableCommands.delete(oldest)
+          }
+          this.pendingAvailableCommands.set(incomingSessionId, commands)
+        }
+        return
+      }
+      state.availableCommands = commands
+      state.catalogSnapshot = { ...state.catalogSnapshot, availableCommands: commands }
+      this.lastCatalogSnapshot = state.catalogSnapshot
+      return
+    }
     if (!state) return
     if (kind === 'config_option_update') {
       if (!Array.isArray(update.configOptions)) return
@@ -1054,6 +1147,7 @@ export class AcpRuntimeClient {
     this.latestQuotaSnapshot = undefined
     this.abortAllActiveTurns()
     this.sessions.clear()
+    this.pendingAvailableCommands.clear()
     this.inFlightCancellations.clear()
     const exitError = error ?? new Error(`${this.label} transport closed`)
     this.dispatcher.failAll(exitError)

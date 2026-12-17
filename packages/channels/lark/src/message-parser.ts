@@ -8,6 +8,7 @@ const SLASH_COMMANDS = new Set([
   'cancel',
   'stop',
   'steer',
+  'swarm',
   'status',
   'model',
   'agent',
@@ -216,6 +217,7 @@ export function extractPureUserIntent(rawPrompt: string): string {
 
   return candidate
     .replace(/@_user_\d+/g, '')
+    .replace(/^\s*\/swarm(?:\s+|$)/i, '')
     .replace(/\s+/g, ' ')
     .trim()
 }

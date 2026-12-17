@@ -134,11 +134,13 @@ export function buildEffectiveBatchDecision<T extends { readonly decision: Agent
   const nonSilentItem =
     items.find((i) => i.decision.trigger === 'mention') ??
     items.find((i) => !canSilenceTurnByControl(i.decision))
+  const hasOneShotSwarm = items.some((i) => i.decision.swarmMode === 'one-shot')
   return {
     ...tail.decision,
     ...(nonSilentItem && canSilenceTurnByControl(tail.decision)
       ? { trigger: nonSilentItem.decision.trigger }
       : {}),
+    ...(hasOneShotSwarm ? { swarmMode: 'one-shot' as const } : {}),
     allowSilentEmptyReply: items.every((i) => i.decision.allowSilentEmptyReply),
     autoCloseAfterCompletion: items.every((i) => i.decision.autoCloseAfterCompletion),
     cotEnabled: items.some((i) => i.decision.cotEnabled),

@@ -13,6 +13,7 @@ import {
 import type { CatalogModelEntry } from '../catalog-adapter.js'
 import type { ExternalAgent } from '../external-agent.js'
 import type {
+  ExternalDriverConnectOptions,
   ExternalRuntimeDriver,
   ExternalRuntimeProfile,
   ExternalSteerResult,
@@ -43,6 +44,10 @@ import {
   resolveRuntimeLaunchPlan,
 } from './profile-resolver.js'
 import { probeCodexFamilySubscriptionQuota } from './quota/codex-quota.js'
+import {
+  appendSwarmOrchestrationGuidance,
+  type RuntimeSwarmCapability,
+} from './swarm-mode.js'
 
 async function extractCodexImages(
   ctx: Context,
@@ -132,6 +137,9 @@ async function bridgeCodexUserInput(
 class CodexDriverAdapter implements ExternalRuntimeDriver {
   readonly kind: string
   private readonly client: CodexRuntimeClient
+  private readonly swarmCapability?: RuntimeSwarmCapability
+  /** Tracks whether WorkMate explicitly enabled `multi_agent_v2` on the current live connection. */
+  private swarmOverrideApplied = false
 
   constructor(
     private readonly ctx: Context,
@@ -140,6 +148,7 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
     profile?: ExternalRuntimeProfile,
   ) {
     this.kind = spec.id
+    this.swarmCapability = spec.swarmCapability
     const plan = resolveRuntimeLaunchPlan(spec, profile, { DSH_SESSION_ID: agent.id })
     this.client = new CodexRuntimeClient({
       cwd: expandRuntimeCwd(agent.session.header.cwd),
@@ -159,22 +168,41 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
     model?: string,
     reasoningEffort?: string,
     signal?: AbortSignal,
+    options?: ExternalDriverConnectOptions,
   ): Promise<string> {
     if (signal?.aborted) {
       throw signal.reason instanceof Error
         ? signal.reason
         : new Error(`Codex connection for "${this.kind}" was aborted`)
     }
+    const wantMultiAgentV2 = Boolean(
+      options?.swarmActive && this.swarmCapability?.strategy === 'app-server-config',
+    )
     if (this.client.isConnected && this.client.threadId) {
+      if (wantMultiAgentV2 !== this.swarmOverrideApplied) {
+        const resumed = await this.client.startOrResume({
+          threadId: this.client.threadId,
+          ...(model ? { model } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          approvalPolicy: this.spec.approvalPolicy,
+          sandbox: this.spec.sandbox,
+          enableMultiAgentV2: wantMultiAgentV2,
+        })
+        this.swarmOverrideApplied = wantMultiAgentV2
+        return resumed
+      }
       return this.client.threadId
     }
-    return await this.client.startOrResume({
+    const started = await this.client.startOrResume({
       ...(existingExternalId ? { threadId: existingExternalId } : {}),
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       approvalPolicy: this.spec.approvalPolicy,
       sandbox: this.spec.sandbox,
+      ...(wantMultiAgentV2 ? { enableMultiAgentV2: true } : {}),
     })
+    this.swarmOverrideApplied = wantMultiAgentV2
+    return started
   }
 
   async runTurn(
@@ -182,7 +210,28 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
     onEvent: (event: ExternalTurnEvent) => void,
     signal: AbortSignal,
   ): Promise<ExternalTurnRunResult> {
-    const text = extractTextFromMessages(request.messages)
+    const wantMultiAgentV2 = Boolean(
+      request.swarmMode && this.swarmCapability?.strategy === 'app-server-config',
+    )
+    if (
+      this.swarmCapability?.strategy === 'app-server-config' &&
+      wantMultiAgentV2 !== this.swarmOverrideApplied &&
+      this.client.threadId
+    ) {
+      await this.client.startOrResume({
+        threadId: this.client.threadId,
+        ...(request.model ? { model: request.model } : {}),
+        ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
+        approvalPolicy: this.spec.approvalPolicy,
+        sandbox: this.spec.sandbox,
+        enableMultiAgentV2: wantMultiAgentV2,
+      })
+      this.swarmOverrideApplied = wantMultiAgentV2
+    }
+    let text = extractTextFromMessages(request.messages)
+    if (request.swarmMode && this.swarmCapability?.injectsOrchestrationGuidance) {
+      text = appendSwarmOrchestrationGuidance(text)
+    }
     const images = await extractCodexImages(this.ctx, request.messages, signal)
     const res = await this.client.runTurn(
       {
@@ -227,6 +276,7 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
   }
 
   async close(): Promise<void> {
+    this.swarmOverrideApplied = false
     await this.client.close()
   }
 }

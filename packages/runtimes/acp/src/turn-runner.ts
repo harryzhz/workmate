@@ -7,7 +7,7 @@ import {
 } from './errors.js'
 import {
   addAcpTokenUsage,
-  extractAcpPromptUsage,
+  extractAcpPromptUsageFromResult,
   extractAcpSessionUpdateMeta,
   normalizeAcpPermissionRequest,
   normalizeAcpSessionUpdate,
@@ -21,11 +21,13 @@ import type {
   AcpTokenUsage,
   AcpTurnHandlers,
   AcpTurnResult,
+  AcpTurnRunOptions,
 } from './types.js'
 
 export interface ActiveTurnContext {
   readonly sessionId: string
   readonly startedAtMs: number
+  readonly idleTimeoutMs?: number
   text: string
   usage?: AcpTokenUsage
   supersededUsage?: AcpTokenUsage
@@ -218,15 +220,21 @@ export class AcpTurnRunner {
     handlers: AcpTurnHandlers,
     signal: AbortSignal | undefined,
     bindTurn: (turn: ActiveTurnContext) => () => void,
+    options?: AcpTurnRunOptions,
   ): Promise<AcpTurnResult> {
     if (signal?.aborted) {
       return { text: '', stopReason: 'cancelled' }
     }
 
     const abortController = new AbortController()
+    const customIdleTimeoutMs =
+      options?.idleTimeoutMs !== undefined && Number.isFinite(options.idleTimeoutMs)
+        ? Math.max(0, options.idleTimeoutMs)
+        : undefined
     const turn: ActiveTurnContext = {
       sessionId,
       startedAtMs: Date.now(),
+      ...(customIdleTimeoutMs !== undefined ? { idleTimeoutMs: customIdleTimeoutMs } : {}),
       text: '',
       cancelPending: false,
       updateCount: 0,
@@ -264,9 +272,7 @@ export class AcpTurnRunner {
       recordedSupersededPrompts.add(prevPrompt)
       const settled = prevPrompt.then(
         (prevRes) => {
-          const prevUsage = extractAcpPromptUsage(
-            (prevRes as { usage?: unknown } | undefined)?.usage,
-          )
+          const prevUsage = extractAcpPromptUsageFromResult(prevRes)
           if (prevUsage) {
             turn.supersededUsage = addAcpTokenUsage(turn.supersededUsage, prevUsage)
           }
@@ -331,7 +337,7 @@ export class AcpTurnRunner {
       }
 
       await flushSupersededSettlements()
-      const finalPromptUsage = extractAcpPromptUsage(res?.usage)
+      const finalPromptUsage = extractAcpPromptUsageFromResult(res)
       const promptUsage = addAcpTokenUsage(turn.supersededUsage, finalPromptUsage)
       const fallbackUsage = !promptUsage && !turn.usage ? buildContextFallbackUsage() : undefined
       const usageToEmit = promptUsage ?? fallbackUsage
@@ -599,7 +605,7 @@ export class AcpTurnRunner {
         new Error(`cannot send ${this.host.label} RPC "session/prompt": transport closed`),
       )
     }
-    const baseIdleTimeoutMs = this.host.promptIdleTimeoutMs
+    const baseIdleTimeoutMs = turn.idleTimeoutMs ?? this.host.promptIdleTimeoutMs
     const activeToolIdleTimeoutMs = this.host.activeToolIdleTimeoutMs
     let pendingPermissions = 0
     const isCurrentGen = () => turn.promptGeneration === generation

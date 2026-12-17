@@ -26,10 +26,12 @@ export {
 } from './errors.js'
 export {
   extractAcpPromptUsage,
+  extractAcpPromptUsageFromResult,
   extractAcpSessionUpdateMeta,
   normalizeAcpPermissionRequest,
   normalizeAcpSessionUpdate,
   parseAcpAuthStatus,
+  parseAcpAvailableCommands,
   parseAcpCatalog,
   parseAcpInitializeResult,
   parseAcpQuotaSnapshot,
@@ -49,6 +51,7 @@ export type {
   AcpAgentCapabilities,
   AcpAuthMethod,
   AcpAuthStatusSnapshot,
+  AcpAvailableCommand,
   AcpCatalogSnapshot,
   AcpDiffHunk,
   AcpInitializeResult,
@@ -76,6 +79,7 @@ export type {
   AcpTurnEvent,
   AcpTurnHandlers,
   AcpTurnResult,
+  AcpTurnRunOptions,
   AcpUnexpectedExitEvent,
   AcpUnexpectedExitSessionRef,
 } from './types.js'
