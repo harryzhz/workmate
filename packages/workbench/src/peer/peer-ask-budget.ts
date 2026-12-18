@@ -16,12 +16,12 @@ import { isSilenceCliToolCallEvent } from '../turn-runner.js'
 import { withTimeout } from './helpers.js'
 
 export const DEFAULT_PEER_ASK_MAX_TOOL_CALLS = 6
-export const DEEP_PEER_ASK_MAX_TOOL_CALLS = 18
+export const PEER_ASK_HARD_TOOL_CAP_GRACE = 2
 export const PEER_ASK_SOFT_BRAKE_RATIO = 0.75
 export const MAX_PEER_ASK_RECENT_MESSAGES = 6
 export const MAX_PEER_ASK_PARTIAL_ANSWER_CHARS = 1_500
+export const RUNTIME_EFFORT_LOOKUP_TIMEOUT_MS = 2_000
 const MAX_PEER_ASK_RECENT_MESSAGE_CHARS = 240
-const RUNTIME_EFFORT_LOOKUP_TIMEOUT_MS = 500
 
 export type PeerAskRuntimeEffortCatalog = Partial<
   Pick<
@@ -30,21 +30,97 @@ export type PeerAskRuntimeEffortCatalog = Partial<
   >
 >
 
+export interface PauseableTimer {
+  readonly pause: () => void
+  readonly resume: () => void
+  readonly isPaused: () => boolean
+  readonly getRemainingMs: () => number
+  readonly dispose: () => void
+}
+
+/**
+ * Single-shot countdown timer that supports exact pause/resume cycles (e.g. while a
+ * `peer ask` ephemeral session is blocked awaiting human approval or question cards).
+ */
+export function createPauseableTimer(delayMs: number, onFire: () => void): PauseableTimer {
+  let remainingMs = Math.max(0, Math.round(delayMs))
+  let startedAtMs: number | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let paused = false
+  let fired = false
+  let disposed = false
+
+  const arm = (): void => {
+    if (disposed || fired || paused) return
+    if (remainingMs <= 0) {
+      fired = true
+      onFire()
+      return
+    }
+    startedAtMs = Date.now()
+    timer = setTimeout(() => {
+      timer = undefined
+      startedAtMs = undefined
+      remainingMs = 0
+      if (disposed || fired) return
+      fired = true
+      onFire()
+    }, remainingMs)
+    timer.unref?.()
+  }
+
+  arm()
+
+  return {
+    pause: () => {
+      if (disposed || fired || paused) return
+      paused = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (startedAtMs !== undefined) {
+        const elapsed = Math.max(0, Date.now() - startedAtMs)
+        remainingMs = Math.max(0, remainingMs - elapsed)
+        startedAtMs = undefined
+      }
+    },
+    resume: () => {
+      if (disposed || fired || !paused) return
+      paused = false
+      arm()
+    },
+    isPaused: () => paused,
+    getRemainingMs: () => {
+      if (disposed || fired) return 0
+      if (!paused && startedAtMs !== undefined) {
+        return Math.max(0, remainingMs - Math.max(0, Date.now() - startedAtMs))
+      }
+      return remainingMs
+    },
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      startedAtMs = undefined
+    },
+  }
+}
+
 /**
  * Pure capability-driven reasoning effort clamp for `peer ask`:
- * - When `deep === true`, preserves `currentEffort` untouched.
- * - Otherwise derives the median cap strictly from the model's declared ordered
- *   `reasoningEfforts` array (`capIdx = Math.floor((len - 1) / 2)`), NEVER hardcoding
- *   effort names such as `'medium'`.
+ * derives the median cap strictly from the model's declared ordered
+ * `reasoningEfforts` array (`capIdx = Math.floor((len - 1) / 2)`), NEVER hardcoding
+ * effort names such as `'medium'`.
  */
 export function clampPeerAskReasoningEffort(
   efforts: readonly string[] | undefined,
   currentEffort: string | undefined,
-  deep?: boolean,
 ): string | undefined {
   const cleanCurrent = currentEffort?.trim() || undefined
-  if (deep === true) return cleanCurrent
-
   const cleanEfforts = (efforts ?? []).map((e) => e.trim()).filter(Boolean)
   if (cleanEfforts.length === 0) return undefined
   if (cleanEfforts.length === 1) return cleanEfforts[0]
@@ -121,7 +197,7 @@ async function queryModelReasoningEfforts(input: {
 
 /**
  * Resolves the effective `reasoningEffort` for a `peer ask` ephemeral session by
- * querying `RuntimeCatalog` (cached model metadata, bounded by a short timeout).
+ * querying `RuntimeCatalog` (cached model metadata, bounded by `RUNTIME_EFFORT_LOOKUP_TIMEOUT_MS`).
  */
 export async function resolvePeerAskReasoningEffort(input: {
   readonly runtimes?: PeerAskRuntimeEffortCatalog
@@ -130,13 +206,9 @@ export async function resolvePeerAskReasoningEffort(input: {
   readonly provider?: string
   readonly model?: string
   readonly currentEffort?: string
-  readonly deep?: boolean
 }): Promise<string | undefined> {
-  if (input.deep === true) {
-    return input.currentEffort?.trim() || undefined
-  }
   const efforts = await queryModelReasoningEfforts(input)
-  return clampPeerAskReasoningEffort(efforts, input.currentEffort, false)
+  return clampPeerAskReasoningEffort(efforts, input.currentEffort)
 }
 
 /**
@@ -208,11 +280,24 @@ export function composePeerAskRecentContextReminder(
 
 export type PeerAskSoftBrakeReason = 'tool_limit' | 'time_budget'
 
+export interface PeerAskHardToolCapEvent {
+  readonly toolCalls: number
+  readonly maxToolCalls: number
+  readonly hardCap: number
+  readonly softBrakeReason?: PeerAskSoftBrakeReason
+  readonly partialAnswer?: string
+}
+
 export interface PeerAskBudgetGuard {
   readonly getToolCallCount: () => number
+  readonly getActiveToolCallCount: () => number
   readonly hasSoftBrakeTriggered: () => boolean
+  readonly isDeferredTimeBrakePending: () => boolean
+  readonly hasHardToolCapTriggered: () => boolean
   readonly getSoftBrakeReason: () => PeerAskSoftBrakeReason | undefined
   readonly getPartialAnswer: () => string | undefined
+  readonly pause: () => void
+  readonly resume: () => void
   readonly dispose: () => void
 }
 
@@ -222,24 +307,70 @@ export interface PeerAskBudgetGuardOptions {
   readonly sessionId: string
   readonly timeoutMs: number
   readonly maxToolCalls: number
+  readonly hardToolCapGrace?: number
   readonly elapsedMs?: number
   readonly trySteer?: (agent: Agent, message: UserMessage) => Promise<'steered' | 'fallback'>
   readonly onSoftBrake?: (
     reason: PeerAskSoftBrakeReason,
     outcome: 'steered' | 'fallback',
   ) => void
+  readonly onHardToolCapExceeded?: (event: PeerAskHardToolCapEvent) => void
 }
 
-function extractValidAssistantText(event: SessionEvent): string | undefined {
+function normalizeIdString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const clean = raw.trim()
+  return clean.length > 0 ? clean : undefined
+}
+
+function extractToolCallId(event: SessionEvent): string | undefined {
+  const data = event.data as
+    | {
+        readonly callId?: unknown
+        readonly toolCallId?: unknown
+        readonly message?: { readonly toolCallId?: unknown; readonly callId?: unknown }
+      }
+    | undefined
+  return (
+    normalizeIdString(data?.message?.toolCallId) ??
+    normalizeIdString(data?.toolCallId) ??
+    normalizeIdString(data?.callId) ??
+    normalizeIdString(data?.message?.callId)
+  )
+}
+
+function extractToolResultCallId(event: SessionEvent): string | undefined {
+  const data = event.data as
+    | {
+        readonly callId?: unknown
+        readonly toolCallId?: unknown
+        readonly message?: {
+          readonly toolCallId?: unknown
+          readonly callId?: unknown
+          readonly source?: { readonly callId?: unknown }
+        }
+      }
+    | undefined
+  return (
+    normalizeIdString(data?.message?.toolCallId) ??
+    normalizeIdString(data?.message?.source?.callId) ??
+    normalizeIdString(data?.toolCallId) ??
+    normalizeIdString(data?.callId) ??
+    normalizeIdString(data?.message?.callId)
+  )
+}
+
+export function extractValidAssistantText(event: SessionEvent): string | undefined {
   if (event.type !== 'assistant/message') return undefined
   const data = event.data as
     | {
         readonly interrupted?: boolean
+        readonly content?: readonly ContentBlock[]
         readonly message?: { readonly content?: readonly ContentBlock[] }
       }
     | undefined
   if (data?.interrupted) return undefined
-  const blocks = data?.message?.content ?? []
+  const blocks = data?.message?.content ?? data?.content ?? []
   const joined = blocks
     .filter(
       (b): b is Extract<ContentBlock, { type: 'text' }> =>
@@ -254,34 +385,78 @@ function extractValidAssistantText(event: SessionEvent): string | undefined {
 }
 
 /**
- * Installs a live `session/event` observer and a 75%-budget timer for a single
+ * Installs a live `session/event` observer and a pauseable 75%-budget timer for a single
  * ephemeral `peer ask` run:
- * - Counts `tool/call` events (excluding `workmate silence` CLI calls) and fires
- *   an idempotent single-shot soft brake via `trySteerLiveAgent` at `maxToolCalls`
- *   or 75% of `timeoutMs` (never falling back to raw `agent.steer()` on external agents).
- * - Continuously retains the latest valid non-interrupted `assistant/message` text
- *   so hard timeout can still surface partial findings to the caller.
- * - Guarantees 100% listener & timer cleanup in `dispose()`.
+ * - Tracks in-flight `activeToolCallIds` (`tool/call` -> `tool/result`) so the 75% time
+ *   budget NEVER interrupts pure reasoning / text wrap-up (avoiding ACP
+ *   `supersedePrompt` resets); instead defers until the next `tool/call` or fires cleanly
+ *   at the `tool/result` boundary when in-flight tools drain to zero.
+ * - Counts `tool/call` events (excluding `workmate silence` CLI calls) and fires an
+ *   idempotent single-shot soft brake at the `tool/result` boundary upon reaching
+ *   `maxToolCalls` (never degrading to raw `agent.steer()` on external agents).
+ * - When `steerFn` reports `'fallback'` (e.g. standard ACP with `steeringMode === 'none'`)
+ *   and tool invocations keep expanding past `hardCap` (`+2` grace), triggers
+ *   `onHardToolCapExceeded` so the caller can stop early and return captured findings.
+ * - Continuously retains the latest valid non-interrupted `assistant/message` text and
+ *   guarantees 100% listener & timer cleanup in `dispose()`.
  */
 export function createPeerAskBudgetGuard(options: PeerAskBudgetGuardOptions): PeerAskBudgetGuard {
   let disposed = false
   let toolCalls = 0
+  let anonSeq = 0
   let softBrakeTriggered = false
   let softBrakeReason: PeerAskSoftBrakeReason | undefined
+  let softBrakeToolCalls = 0
+  let deferredTimeBrake = false
+  let pendingBrakeReason: PeerAskSoftBrakeReason | undefined
+  let steerFallback = false
+  let hardToolCapTriggered = false
   let lastPartialText = ''
-  let softBrakeTimer: ReturnType<typeof setTimeout> | undefined
+  let softBrakeTimer: PauseableTimer | undefined
   let offSessionEvent: (() => void) | undefined
 
+  const activeToolCallIds = new Set<string>()
+  const anonToolCallIds: string[] = []
   const steerFn = options.trySteer ?? trySteerLiveAgent
+  const hardToolCapGrace = Math.max(
+    1,
+    Math.floor(options.hardToolCapGrace ?? PEER_ASK_HARD_TOOL_CAP_GRACE),
+  )
+
+  const getPartialAnswer = (): string | undefined => {
+    if (!lastPartialText) return undefined
+    if (lastPartialText.length <= MAX_PEER_ASK_PARTIAL_ANSWER_CHARS) {
+      return lastPartialText
+    }
+    return `${lastPartialText.slice(0, MAX_PEER_ASK_PARTIAL_ANSWER_CHARS)}…`
+  }
+
+  const maybeTriggerHardToolCap = (): void => {
+    if (disposed || hardToolCapTriggered || !steerFallback) return
+    const capBase = Math.min(options.maxToolCalls, softBrakeToolCalls || options.maxToolCalls)
+    const hardCap = capBase + hardToolCapGrace
+    if (toolCalls <= hardCap) return
+    hardToolCapTriggered = true
+    const partial = getPartialAnswer()
+    options.onHardToolCapExceeded?.({
+      toolCalls,
+      maxToolCalls: options.maxToolCalls,
+      hardCap,
+      ...(softBrakeReason ? { softBrakeReason } : {}),
+      ...(partial ? { partialAnswer: partial } : {}),
+    })
+  }
 
   const triggerSoftBrake = (reason: PeerAskSoftBrakeReason): void => {
     if (disposed || softBrakeTriggered) return
     softBrakeTriggered = true
     softBrakeReason = reason
-    if (softBrakeTimer) {
-      clearTimeout(softBrakeTimer)
-      softBrakeTimer = undefined
-    }
+    softBrakeToolCalls = toolCalls
+    deferredTimeBrake = false
+    pendingBrakeReason = undefined
+    softBrakeTimer?.dispose()
+    softBrakeTimer = undefined
+
     const prefix =
       reason === 'tool_limit'
         ? `工具步数已达受控只读快问上限（${options.maxToolCalls} 步）`
@@ -298,16 +473,32 @@ export function createPeerAskBudgetGuard(options: PeerAskBudgetGuardOptions): Pe
         ),
       )
         .then((outcome) => {
-          if (!disposed) {
-            options.onSoftBrake?.(reason, outcome)
+          if (disposed) return
+          options.onSoftBrake?.(reason, outcome)
+          if (outcome === 'fallback') {
+            steerFallback = true
+            maybeTriggerHardToolCap()
           }
         })
         .catch(() => {
-          // Soft brake is best-effort; never interrupt the turn on steer failure.
+          if (disposed) return
+          steerFallback = true
+          maybeTriggerHardToolCap()
         })
     } catch {
-      // Ignore synchronous steer errors.
+      steerFallback = true
+      maybeTriggerHardToolCap()
     }
+  }
+
+  const handleTimeBudgetReached = (): void => {
+    if (disposed || softBrakeTriggered) return
+    if (activeToolCallIds.size === 0) {
+      // Pure reasoning or text wrap-up: defer brake until a new tool/call is attempted.
+      deferredTimeBrake = true
+      return
+    }
+    pendingBrakeReason ??= 'time_budget'
   }
 
   const handleEvent = (event: SessionEvent): void => {
@@ -315,11 +506,45 @@ export function createPeerAskBudgetGuard(options: PeerAskBudgetGuardOptions): Pe
     if (event.type === 'tool/call') {
       if (isSilenceCliToolCallEvent(event)) return
       toolCalls += 1
+      const rawId = extractToolCallId(event)
+      const trackedId = rawId ?? `__anon_tool_${++anonSeq}`
+      activeToolCallIds.add(trackedId)
+      if (!rawId) {
+        anonToolCallIds.push(trackedId)
+      }
+
+      if (softBrakeTriggered) {
+        maybeTriggerHardToolCap()
+        return
+      }
+      if (deferredTimeBrake) {
+        triggerSoftBrake('time_budget')
+        return
+      }
+      if (pendingBrakeReason && toolCalls > options.maxToolCalls) {
+        triggerSoftBrake(pendingBrakeReason)
+        return
+      }
       if (toolCalls >= options.maxToolCalls) {
-        triggerSoftBrake('tool_limit')
+        pendingBrakeReason ??= 'tool_limit'
       }
       return
     }
+
+    if (event.type === 'tool/result') {
+      const rawResultId = extractToolResultCallId(event)
+      if (rawResultId) {
+        activeToolCallIds.delete(rawResultId)
+      } else if (anonToolCallIds.length > 0) {
+        const oldest = anonToolCallIds.shift()
+        if (oldest) activeToolCallIds.delete(oldest)
+      }
+      if (!softBrakeTriggered && pendingBrakeReason && activeToolCallIds.size === 0) {
+        triggerSoftBrake(pendingBrakeReason)
+      }
+      return
+    }
+
     if (event.type === 'assistant/message') {
       const text = extractValidAssistantText(event)
       if (text) {
@@ -342,35 +567,30 @@ export function createPeerAskBudgetGuard(options: PeerAskBudgetGuardOptions): Pe
   if (options.timeoutMs > 0) {
     const softBrakeAtMs = Math.floor(options.timeoutMs * PEER_ASK_SOFT_BRAKE_RATIO)
     const remainingMs = Math.max(0, softBrakeAtMs - Math.max(0, options.elapsedMs ?? 0))
-    if (remainingMs === 0) {
-      triggerSoftBrake('time_budget')
-    } else {
-      softBrakeTimer = setTimeout(() => {
-        softBrakeTimer = undefined
-        triggerSoftBrake('time_budget')
-      }, remainingMs)
-      softBrakeTimer.unref?.()
-    }
+    softBrakeTimer = createPauseableTimer(remainingMs, handleTimeBudgetReached)
   }
 
   return {
     getToolCallCount: () => toolCalls,
+    getActiveToolCallCount: () => activeToolCallIds.size,
     hasSoftBrakeTriggered: () => softBrakeTriggered,
+    isDeferredTimeBrakePending: () => deferredTimeBrake,
+    hasHardToolCapTriggered: () => hardToolCapTriggered,
     getSoftBrakeReason: () => softBrakeReason,
-    getPartialAnswer: () => {
-      if (!lastPartialText) return undefined
-      if (lastPartialText.length <= MAX_PEER_ASK_PARTIAL_ANSWER_CHARS) {
-        return lastPartialText
-      }
-      return `${lastPartialText.slice(0, MAX_PEER_ASK_PARTIAL_ANSWER_CHARS)}…`
+    getPartialAnswer,
+    pause: () => {
+      softBrakeTimer?.pause()
+    },
+    resume: () => {
+      softBrakeTimer?.resume()
     },
     dispose: () => {
       if (disposed) return
       disposed = true
-      if (softBrakeTimer) {
-        clearTimeout(softBrakeTimer)
-        softBrakeTimer = undefined
-      }
+      softBrakeTimer?.dispose()
+      softBrakeTimer = undefined
+      activeToolCallIds.clear()
+      anonToolCallIds.length = 0
       if (offSessionEvent) {
         const off = offSessionEvent
         offSessionEvent = undefined

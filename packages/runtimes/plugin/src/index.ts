@@ -388,6 +388,7 @@ export {
   syncAgyBaseSettings,
   syncAgyOAuthToken,
   type AcpPoolClientLike,
+  type AcpPoolOpenSessionOptions,
   type AcpRuntimePoolOptions,
   type AgyIsolationTarget,
   type EntryRetireMode,
@@ -508,9 +509,11 @@ export {
 } from './runtime/swarm-mode.js'
 export {
   EXTERNAL_BINDING_RECORD_TYPE,
+  EXTERNAL_CONNECT_OPTIONS_RECORD_TYPE,
   EXTERNAL_LAUNCH_RECORD_TYPE,
   type ExternalAgentsConfig,
   type ExternalBindingRecord,
+  type ExternalConnectOptionsRecord,
   type ExternalDriverConnectOptions,
   type ExternalDriverKind,
   type ExternalLaunchRecord,

@@ -25,6 +25,7 @@ import { composeRuntimeCrashRecoveryPrompt } from './runtime/agy-crash-diagnosti
 import { RUNTIME_ENV_GENERATION } from './runtime/config.js'
 import type { ExternalRuntimeDefinition } from './runtime/definition.js'
 import {
+  readPersistedConnectOptions,
   readPersistedExternalId,
   resolveSessionRuntimeSelection,
 } from './runtime/session-runtime-state.js'
@@ -805,12 +806,21 @@ export class ExternalAgent implements Agent {
       (bindingDriverKey !== activeRuntime.id
         ? readPersistedExternalId(this.session, bindingDriverKey)
         : undefined)
+    const persistedConnectOptions = readPersistedConnectOptions(this.session)
+    const allowRetiringBorrow = persistedConnectOptions?.allowRetiringBorrow === true
+    const connectOptions =
+      swarmActive || allowRetiringBorrow
+        ? {
+            ...(swarmActive ? { swarmActive: true } : {}),
+            ...(allowRetiringBorrow ? { allowRetiringBorrow: true } : {}),
+          }
+        : undefined
     const externalId = await this.driver.ensureConnected(
       persistedId,
       model,
       reasoningEffort,
       signal,
-      swarmActive ? { swarmActive: true } : undefined,
+      connectOptions,
     )
     if (externalId) {
       this.onExternalBinding?.(externalId, this.id)

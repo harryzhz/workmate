@@ -7,7 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { Session, pluginRecordOf, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   LarkBotConfigSchema,
@@ -21,7 +21,6 @@ import { ObservabilityService } from '../src/observability-service.js'
 import { PeerCollabService } from '../src/peer/collab-service.js'
 import { PeerCollabError } from '../src/peer/helpers.js'
 import {
-  DEEP_PEER_ASK_MAX_TOOL_CALLS,
   DEFAULT_PEER_ASK_MAX_TOOL_CALLS,
   LocalPeerBus,
   clampPeerAskReasoningEffort,
@@ -204,16 +203,15 @@ function seedPairBots(store: LarkBridgeStore, workDir: string) {
 }
 
 describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemeral sessions', () => {
-  it('dynamically downgrades reasoningEffort from RuntimeCatalog declared efforts (zero hardcoded medium) and honors --deep end-to-end', async () => {
+  it('dynamically downgrades reasoningEffort from RuntimeCatalog declared efforts (zero hardcoded medium) and rejects deprecated --deep in CLI', async () => {
     // 1. Pure clamp checks across standard, custom, 2-tier, 1-tier, and empty effort arrays
-    expect(clampPeerAskReasoningEffort(['low', 'medium', 'high', 'xhigh'], 'xhigh', false)).toBe('medium')
-    expect(clampPeerAskReasoningEffort(['low', 'medium', 'high', 'xhigh'], 'low', false)).toBe('low')
-    expect(clampPeerAskReasoningEffort(['minimal', 'standard', 'max'], 'max', false)).toBe('standard')
-    expect(clampPeerAskReasoningEffort(['fast', 'thorough'], 'thorough', false)).toBe('fast')
-    expect(clampPeerAskReasoningEffort(['only-one'], 'only-one', false)).toBe('only-one')
-    expect(clampPeerAskReasoningEffort([], 'xhigh', false)).toBeUndefined()
-    expect(clampPeerAskReasoningEffort(undefined, 'xhigh', false)).toBeUndefined()
-    expect(clampPeerAskReasoningEffort(['low', 'medium', 'high', 'xhigh'], 'xhigh', true)).toBe('xhigh')
+    expect(clampPeerAskReasoningEffort(['low', 'medium', 'high', 'xhigh'], 'xhigh')).toBe('medium')
+    expect(clampPeerAskReasoningEffort(['low', 'medium', 'high', 'xhigh'], 'low')).toBe('low')
+    expect(clampPeerAskReasoningEffort(['minimal', 'standard', 'max'], 'max')).toBe('standard')
+    expect(clampPeerAskReasoningEffort(['fast', 'thorough'], 'thorough')).toBe('fast')
+    expect(clampPeerAskReasoningEffort(['only-one'], 'only-one')).toBe('only-one')
+    expect(clampPeerAskReasoningEffort([], 'xhigh')).toBeUndefined()
+    expect(clampPeerAskReasoningEffort(undefined, 'xhigh')).toBeUndefined()
 
     // 2. RuntimeCatalog integration for external + native models (cached, zero hardcoded effort names)
     const externalDir = {
@@ -280,15 +278,6 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
     expect(
       await resolvePeerAskReasoningEffort({
         runtimes: catalog,
-        agentPreset: 'custom-cli',
-        model: 'custom-model',
-        currentEffort: 'max',
-        deep: true,
-      }),
-    ).toBe('max')
-    expect(
-      await resolvePeerAskReasoningEffort({
-        runtimes: catalog,
         agentPreset: 'standard',
         provider: 'native-prov',
         model: 'native-thinker',
@@ -296,7 +285,7 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
       }),
     ).toBe('tier-2')
 
-    // 3. CLI `workmate peer ask --deep` flag passthrough
+    // 3. CLI `workmate peer ask --deep` is rejected fail-closed with guidance to use peer handoff
     const { handlePeerCommand } = (await import('../../cli/bin/peer-command.mjs')) as {
       handlePeerCommand: (args: {
         endpoint: { url: string; token: string }
@@ -322,17 +311,21 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
       printJson: () => {},
       readPipedStdin: async () => '',
     })
-    await handlePeerCommand({
-      endpoint: { url: 'http://127.0.0.1:3999', token: 'tok' },
-      positionals: ['peer', 'ask'],
-      flags: { to: 'Beta', question: '深度查核', deep: true },
-      sessionId: 'sess-1',
-      apiRequest,
-      printJson: () => {},
-      readPipedStdin: async () => '',
-    })
+    expect(calls).toHaveLength(1)
     expect(calls[0]?.body).not.toHaveProperty('deep')
-    expect(calls[1]?.body).toMatchObject({ to: 'Beta', question: '深度查核', deep: true })
+
+    await expect(
+      handlePeerCommand({
+        endpoint: { url: 'http://127.0.0.1:3999', token: 'tok' },
+        positionals: ['peer', 'ask'],
+        flags: { to: 'Beta', question: '深度查核', deep: true },
+        sessionId: 'sess-1',
+        apiRequest,
+        printJson: () => {},
+        readPipedStdin: async () => '',
+      }),
+    ).rejects.toThrow(/已废弃 --deep[\s\S]*workmate peer handoff/)
+    expect(calls).toHaveLength(1)
   })
 
   it('injects target <role>, Layer 1 <memory>, and <=6 in-memory thread summaries with ZERO Feishu HTTP calls', async () => {
@@ -495,20 +488,19 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
       expect(prompt).toContain(`max_tool_calls="${DEFAULT_PEER_ASK_MAX_TOOL_CALLS}"`)
       expect(prompt).toContain('受控只读快问')
 
-      // With deep: true, reasoningEffort stays 'xhigh' and max_tool_calls widens to 18
-      await bus.executePeerAsk({
-        sessionId: 'sess_parent_alpha',
-        to: 'Beta',
-        question: '深度核查缓存回源锁',
-        deep: true,
-        enforceCliScope: true,
+      // Backend rejects deprecated `deep: true` fail-closed with 400 `peer_ask_deep_deprecated`
+      await expect(
+        bus.executePeerAsk({
+          sessionId: 'sess_parent_alpha',
+          to: 'Beta',
+          question: '深度核查缓存回源锁',
+          deep: true,
+          enforceCliScope: true,
+        }),
+      ).rejects.toMatchObject({
+        code: 'peer_ask_deep_deprecated',
+        status: 400,
       })
-      expect(capturedDecisions[1]).toMatchObject({
-        trigger: 'peer-ask',
-        reasoningEffort: 'xhigh',
-      })
-      expect(capturedPrompts[1]).toContain(`max_tool_calls="${DEEP_PEER_ASK_MAX_TOOL_CALLS}"`)
-      expect(capturedPrompts[1]).toContain('mode="deep-consult"')
     } finally {
       store.close()
     }
@@ -585,23 +577,37 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
         } as unknown as SessionEvent)
         for (let i = 1; i <= 5; i += 1) {
           eventCtx.emitSessionEvent(fakeSession, {
-            seq: i + 1,
+            seq: i * 2,
             time: Date.now(),
             type: 'tool/call',
             data: { callId: `c${i}`, name: 'read_file', arguments: '{}' },
           } as unknown as SessionEvent)
+          eventCtx.emitSessionEvent(fakeSession, {
+            seq: i * 2 + 1,
+            time: Date.now(),
+            type: 'tool/result',
+            data: { message: { toolCallId: `c${i}` } },
+          } as unknown as SessionEvent)
         }
         expect(trySteerActiveTurn).not.toHaveBeenCalled()
-        // 6th real tool call triggers soft brake once
+        // 6th real tool call queues tool_limit brake until its tool/result boundary
         eventCtx.emitSessionEvent(fakeSession, {
-          seq: 7,
+          seq: 12,
           time: Date.now(),
           type: 'tool/call',
           data: { callId: 'c6', name: 'read_file', arguments: '{}' },
         } as unknown as SessionEvent)
-        // 7th & 8th tool calls must NOT re-trigger
+        expect(trySteerActiveTurn).not.toHaveBeenCalled()
         eventCtx.emitSessionEvent(fakeSession, {
-          seq: 8,
+          seq: 13,
+          time: Date.now(),
+          type: 'tool/result',
+          data: { message: { toolCallId: 'c6' } },
+        } as unknown as SessionEvent)
+        expect(trySteerActiveTurn).toHaveBeenCalledTimes(1)
+        // 7th tool call must NOT re-trigger
+        eventCtx.emitSessionEvent(fakeSession, {
+          seq: 14,
           time: Date.now(),
           type: 'tool/call',
           data: { callId: 'c7', name: 'read_file', arguments: '{}' },
@@ -664,10 +670,16 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
         const fakeSession = { id: currentSessionId } as unknown as Session
         for (let i = 1; i <= 6; i += 1) {
           eventCtx.emitSessionEvent(fakeSession, {
-            seq: i,
+            seq: i * 2 - 1,
             time: Date.now(),
             type: 'tool/call',
             data: { callId: `f${i}`, name: 'read_file', arguments: '{}' },
+          } as unknown as SessionEvent)
+          eventCtx.emitSessionEvent(fakeSession, {
+            seq: i * 2,
+            time: Date.now(),
+            type: 'tool/result',
+            data: { message: { toolCallId: `f${i}` } },
           } as unknown as SessionEvent)
         }
         return 'unsupported-fallback-done'
@@ -750,12 +762,22 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
       await vi.advanceTimersByTimeAsync(7_499)
       expect(timerSteerSpy).not.toHaveBeenCalled()
 
-      // Advance +1ms (7500ms = 75% of 10s) -> single-shot soft brake fires!
+      // Advance +1ms (7500ms = 75% of 10s) with activeToolCallIds.size === 0 (pure reasoning):
+      // MUST NOT interrupt with steerFn; defers until a subsequent tool/call arrives!
       await vi.advanceTimersByTimeAsync(1)
+      expect(timerSteerSpy).not.toHaveBeenCalled()
+
+      // Subsequent tool/call after 75% immediately triggers the deferred soft brake once
+      eventCtx.emitSessionEvent({ id: currentSessionId } as unknown as Session, {
+        seq: 3,
+        time: Date.now(),
+        type: 'tool/call',
+        data: { callId: 't_post_75', name: 'read_file', arguments: '{}' },
+      } as unknown as SessionEvent)
       expect(timerSteerSpy).toHaveBeenCalledTimes(1)
       expect(timerRawSteer).not.toHaveBeenCalled()
 
-      // Advance remaining 2500ms -> hard timeout returns 504 with partialAnswer
+      // Advance remaining 2500ms -> hard timeout returns 504 with partialAnswer + diagnostics
       await vi.advanceTimersByTimeAsync(2_500)
       const httpRes = await httpPromise
       expect(httpRes.status).toBe(504)
@@ -763,11 +785,13 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
         ok: false,
         code: 'peer_ask_timeout',
         partialAnswer: '已核查 3 个路由文件，发现鉴权缺口在 L42。',
+        softBrakeReason: 'time_budget',
+        toolCalls: 1,
       })
       expect(String(httpRes.json.error)).toContain('已核查 3 个路由文件，发现鉴权缺口在 L42。')
       expect(eventCtx.listenerCount()).toBe(0)
 
-      // Verify PeerCollabError also exposes partialAnswer directly when thrown by executePeerAsk
+      // Verify PeerCollabError also exposes partialAnswer & diagnostics directly when thrown by executePeerAsk
       const directPromise = bus.executePeerAsk({
         sessionId: 'sess_parent_1',
         to: 'Beta',
@@ -783,6 +807,7 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
       expect((capturedErr as PeerCollabError).partialAnswer).toBe(
         '已核查 3 个路由文件，发现鉴权缺口在 L42。',
       )
+      expect((capturedErr as PeerCollabError).toolCalls).toBe(0)
       expect(eventCtx.listenerCount()).toBe(0)
     } finally {
       store.close()
@@ -959,7 +984,7 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
         expect(managedCount).toBe(0)
         expect(store.listBindings()).toHaveLength(0)
 
-        // 2. Instrumentation and LARK_ORIGIN_RECORD_TYPE(trigger='peer-ask') preserved on real DSH Session
+        // 2. Instrumentation, LARK_ORIGIN_RECORD_TYPE(trigger='peer-ask'), and re-entrant connect-options preserved on real DSH Session
         expect(instrumentAgentSpy).toHaveBeenCalledTimes(1)
         const originData = createdSession!
           .snapshotEvents()
@@ -970,6 +995,11 @@ describe('PR-2C: peer ask controlled read-only fast-consult & untracked ephemera
           chatId: 'oc_collab_demo',
           trigger: 'peer-ask',
         })
+        const connectOptsRec = createdSession!
+          .snapshotEvents()
+          .map((ev) => pluginRecordOf(ev))
+          .find((rec) => rec?.type === 'plugin:external-agent/connect-options')
+        expect(connectOptsRec?.data).toEqual({ allowRetiringBorrow: true })
 
         // 3. Live ObservabilityService attributed tokens cleanly to trigger='peer-ask'
         const agg = store.queryObservabilityAggregate({ window: '24h', botId: botB.id })

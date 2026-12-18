@@ -12,16 +12,24 @@ export const MAX_PEER_ARTIFACTS = 12
 /** Upper bound on total inline base64 file payload persisted in `pending_turns.pending_handoff_json`. */
 export const MAX_PERSISTED_HANDOFF_FILES_BASE64_CHARS = 256 * 1024
 
+export interface PeerCollabErrorDetails {
+  readonly partialAnswer?: string
+  readonly softBrakeReason?: string
+  readonly toolCalls?: number
+}
+
 export class PeerCollabError extends Error {
   readonly code: string
   readonly status: number
   readonly partialAnswer?: string
+  readonly softBrakeReason?: string
+  readonly toolCalls?: number
 
   constructor(
     code: string,
     message: string,
     status = 400,
-    details?: { readonly partialAnswer?: string },
+    details?: PeerCollabErrorDetails,
   ) {
     super(message)
     this.name = 'PeerCollabError'
@@ -29,6 +37,12 @@ export class PeerCollabError extends Error {
     this.status = status
     if (details?.partialAnswer) {
       this.partialAnswer = details.partialAnswer
+    }
+    if (details?.softBrakeReason) {
+      this.softBrakeReason = details.softBrakeReason
+    }
+    if (typeof details?.toolCalls === 'number' && Number.isFinite(details.toolCalls)) {
+      this.toolCalls = details.toolCalls
     }
   }
 }

@@ -504,6 +504,7 @@ class PooledAcpDriverAdapter implements ExternalRuntimeDriver {
       },
       (msg) => this.ctx.logger.warn(msg),
       signal,
+      options?.allowRetiringBorrow ? { allowRetiringBorrow: true } : undefined,
     )
     this.sessionHandle = opened.handle
     this.borrowedFromRetiring = Boolean(opened.borrowedFromRetiring)

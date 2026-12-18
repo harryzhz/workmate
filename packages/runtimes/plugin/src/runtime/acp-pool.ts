@@ -117,6 +117,16 @@ export interface AcpPoolClientLike {
   close(): Promise<void>
 }
 
+export interface AcpPoolOpenSessionOptions {
+  /**
+   * When true (e.g. re-entrant same-host `peer ask`), allows borrowing a healthy
+   * soft-retiring entry even past `softBorrowMaxWindowMs` and fails fast on a busy
+   * hard-draining entry instead of deadlocking in drain wait, while strictly
+   * preserving single-process `--app-data-dir` exclusivity.
+   */
+  readonly allowRetiringBorrow?: boolean
+}
+
 export interface AcpRuntimePoolOptions {
   readonly spec: ExternalRuntimeSpec
   readonly instanceScopeKey: string
@@ -458,9 +468,11 @@ export class AcpRuntimePool {
     startOptions: AcpStartOptions,
     logger?: (message: string) => void,
     signal?: AbortSignal,
+    openOptions?: AcpPoolOpenSessionOptions,
   ): Promise<OpenedPooledSession> {
     const key = poolKeyFor(this.spec.id, profile?.id)
     const effectiveLogger = logger ?? this.logger
+    const allowRetiringBorrow = openOptions?.allowRetiringBorrow === true
 
     while (true) {
       this.assertActiveAndNotAborted(key, signal)
@@ -472,6 +484,7 @@ export class AcpRuntimePool {
           startOptions,
           effectiveLogger,
           signal,
+          allowRetiringBorrow,
         )
         if (predStep.outcome === 'borrowed') return predStep.session
         if (predStep.outcome === 'retry') continue
@@ -498,6 +511,7 @@ export class AcpRuntimePool {
           startOptions,
           effectiveLogger,
           signal,
+          allowRetiringBorrow,
         )
         if (entryStep.outcome === 'borrowed') return entryStep.session
         continue
@@ -520,34 +534,46 @@ export class AcpRuntimePool {
     startOptions: AcpStartOptions,
     logger?: (message: string) => void,
     signal?: AbortSignal,
+    openOptions?: AcpPoolOpenSessionOptions,
   ): Promise<OpenedPooledSession | undefined> {
     if (this.disposed || signal?.aborted) return undefined
     const key = poolKeyFor(this.spec.id, profile?.id)
     const effectiveLogger = logger ?? this.logger
+    const allowRetiringBorrow = openOptions?.allowRetiringBorrow === true
     const entry = this.entries.get(key)
-    if (
-      entry &&
-      entry.retired &&
-      entry.retireMode === 'soft' &&
-      !entry.closing &&
-      entry.client.isConnected
-    ) {
-      const nowMs = Date.now()
-      if (this.isSoftBorrowBudgetExhausted(entry, nowMs)) {
-        const elapsedMs =
-          entry.retiredAtMs !== undefined ? Math.max(0, nowMs - entry.retiredAtMs) : 0
+    if (entry && entry.retired && !entry.closing) {
+      if (entry.retireMode === 'hard' && this.isEntryBusy(entry) && allowRetiringBorrow) {
         effectiveLogger(
-          `[workmate-runtimes] ACP pool "${key}" soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms${formatEntryActivity(entry)}; declining soft-borrow to let retiring process drain`,
+          `[workmate-runtimes] ACP pool "${key}" retiring entry is hard-draining${formatEntryActivity(entry)}; failing fast for re-entrant session instead of waiting for drain`,
         )
-        return undefined
+        throw new Error(`ACP pool "${key}" entry is hard-draining; retry or use peer handoff`)
       }
-      try {
-        return await this.openOnEntry(entry, startOptions, effectiveLogger, true, signal)
-      } catch (err) {
-        if (!entry.client.isConnected || Boolean(entry.closing)) {
+      if (entry.retireMode === 'soft' && entry.client.isConnected) {
+        const nowMs = Date.now()
+        if (!allowRetiringBorrow && this.isSoftBorrowBudgetExhausted(entry, nowMs)) {
+          const elapsedMs =
+            entry.retiredAtMs !== undefined ? Math.max(0, nowMs - entry.retiredAtMs) : 0
+          effectiveLogger(
+            `[workmate-runtimes] ACP pool "${key}" soft-borrow window (${this.softBorrowMaxWindowMs}ms) exhausted after ${elapsedMs}ms${formatEntryActivity(entry)}; declining soft-borrow to let retiring process drain`,
+          )
           return undefined
         }
-        throw err
+        try {
+          const borrowed = await this.openOnEntry(entry, startOptions, effectiveLogger, true, signal)
+          if (allowRetiringBorrow && this.isSoftBorrowBudgetExhausted(entry, nowMs)) {
+            const elapsedMs =
+              entry.retiredAtMs !== undefined ? Math.max(0, nowMs - entry.retiredAtMs) : 0
+            effectiveLogger(
+              `[workmate-runtimes] ACP pool "${key}" re-entrant caller bypassed soft-borrow window (${this.softBorrowMaxWindowMs}ms, elapsed=${elapsedMs}ms)${formatEntryActivity(entry)} on healthy retiring process`,
+            )
+          }
+          return borrowed
+        } catch (err) {
+          if (!entry.client.isConnected || Boolean(entry.closing)) {
+            return undefined
+          }
+          throw err
+        }
       }
     }
     const pred = this.predecessorPool as
@@ -557,12 +583,13 @@ export class AcpRuntimePool {
             opts: AcpStartOptions,
             log?: (message: string) => void,
             sig?: AbortSignal,
+            openOpts?: AcpPoolOpenSessionOptions,
           ) => Promise<OpenedPooledSession | undefined>
         }
       | undefined
     if (pred && typeof pred.openSessionOnRetiringEntry === 'function') {
       const nowMs = Date.now()
-      if (this.isPredecessorSoftBorrowBudgetExhausted(key, nowMs)) {
+      if (!allowRetiringBorrow && this.isPredecessorSoftBorrowBudgetExhausted(key, nowMs)) {
         const retiredAtMs = this.getPredecessorRetiredAtMs(key)
         const elapsedMs = retiredAtMs !== undefined ? Math.max(0, nowMs - retiredAtMs) : 0
         effectiveLogger(
@@ -570,7 +597,13 @@ export class AcpRuntimePool {
         )
         return undefined
       }
-      return await pred.openSessionOnRetiringEntry(profile, startOptions, effectiveLogger, signal)
+      return await pred.openSessionOnRetiringEntry(
+        profile,
+        startOptions,
+        effectiveLogger,
+        signal,
+        openOptions,
+      )
     }
     return undefined
   }
@@ -896,6 +929,7 @@ export class AcpRuntimePool {
     startOptions: AcpStartOptions,
     logger: (message: string) => void,
     signal?: AbortSignal,
+    allowRetiringBorrow = false,
   ): Promise<
     | { readonly outcome: 'ready' }
     | { readonly outcome: 'retry' }
@@ -910,7 +944,21 @@ export class AcpRuntimePool {
     )
 
     if (canSoftBorrow && pred) {
-      if (this.isPredecessorSoftBorrowBudgetExhausted(key)) {
+      if (allowRetiringBorrow) {
+        const borrowed = await pred.openSessionOnRetiringEntry(
+          profile,
+          startOptions,
+          logger,
+          signal,
+          { allowRetiringBorrow: true },
+        )
+        if (borrowed) {
+          logger(
+            `[workmate-runtimes] ACP pool "${key}" re-entrant caller borrowing healthy retiring predecessor process to prevent drain deadlock`,
+          )
+          return { outcome: 'borrowed', session: borrowed }
+        }
+      } else if (this.isPredecessorSoftBorrowBudgetExhausted(key)) {
         const retiredAtMs = this.getPredecessorRetiredAtMs(key)
         const elapsedMs = retiredAtMs !== undefined ? Math.max(0, Date.now() - retiredAtMs) : 0
         logger(
@@ -961,6 +1009,7 @@ export class AcpRuntimePool {
     startOptions: AcpStartOptions,
     logger: (message: string) => void,
     signal?: AbortSignal,
+    allowRetiringBorrow = false,
   ): Promise<
     | { readonly outcome: 'retry' }
     | { readonly outcome: 'borrowed'; readonly session: OpenedPooledSession }
@@ -983,8 +1032,31 @@ export class AcpRuntimePool {
       return { outcome: 'retry' }
     }
 
+    if (entry.retireMode === 'hard' && allowRetiringBorrow) {
+      logger(
+        `[workmate-runtimes] ACP pool "${entry.key}" entry is hard-draining${formatEntryActivity(entry)}; failing fast for re-entrant session instead of waiting for drain`,
+      )
+      throw new Error(`ACP pool "${entry.key}" entry is hard-draining; retry or use peer handoff`)
+    }
+
     const drainTask = this.ensureDrainPromise(entry)
     if (entry.retireMode === 'soft' && entry.client.isConnected) {
+      if (allowRetiringBorrow) {
+        try {
+          const session = await this.openOnEntry(entry, startOptions, logger, true, signal)
+          const elapsedMs =
+            entry.retiredAtMs !== undefined ? Math.max(0, Date.now() - entry.retiredAtMs) : 0
+          logger(
+            `[workmate-runtimes] ACP pool "${entry.key}" re-entrant caller borrowing healthy soft-retiring process (retired ${elapsedMs}ms ago${formatEntryActivity(entry)}) to prevent drain deadlock`,
+          )
+          return { outcome: 'borrowed', session }
+        } catch (err) {
+          if (!entry.client.isConnected || Boolean(entry.closing)) {
+            return { outcome: 'retry' }
+          }
+          throw err
+        }
+      }
       if (this.isSoftBorrowBudgetExhausted(entry)) {
         const elapsedMs =
           entry.retiredAtMs !== undefined ? Math.max(0, Date.now() - entry.retiredAtMs) : 0

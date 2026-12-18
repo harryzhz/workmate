@@ -2,8 +2,10 @@ import { pluginRecordOf, type Session, type SessionEvent } from '@deepseek-ai/ds
 import type { CatalogModelEntry } from '../catalog-adapter.js'
 import {
   EXTERNAL_BINDING_RECORD_TYPE,
+  EXTERNAL_CONNECT_OPTIONS_RECORD_TYPE,
   EXTERNAL_LAUNCH_RECORD_TYPE,
   type ExternalBindingRecord,
+  type ExternalConnectOptionsRecord,
   type ExternalDriverKind,
   type ExternalLaunchRecord,
   type ExternalRuntimeProfile,
@@ -112,6 +114,23 @@ export function readPersistedLaunchProfileId(
       data.profileId.trim().length > 0
     ) {
       return data.profileId.trim()
+    }
+  }
+  return undefined
+}
+
+export function readPersistedConnectOptions(
+  session: Session,
+): ExternalConnectOptionsRecord | undefined {
+  const events = session.snapshotEvents()
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const rec = pluginRecordOf(events[i]!)
+    if (rec?.type !== EXTERNAL_CONNECT_OPTIONS_RECORD_TYPE) continue
+    const data = rec.data as Partial<ExternalConnectOptionsRecord> | undefined
+    if (data && typeof data === 'object') {
+      return {
+        ...(data.allowRetiringBorrow === true ? { allowRetiringBorrow: true } : {}),
+      }
     }
   }
   return undefined

@@ -288,6 +288,12 @@ export class FeishuAskUserService {
       ...(rejectForeground ? { rejectForeground } : {}),
     }
     this.pending.set(questionId, record)
+    this.host.onHumanWaitChanged?.({
+      sessionId: cleanSid,
+      interactionId: questionId,
+      waiting: true,
+      kind: 'ask_user',
+    })
     this.armTimer(questionId, timeoutMs)
 
     if (input.signal) {
@@ -310,6 +316,12 @@ export class FeishuAskUserService {
           }
           if (!record.foregroundSettled) {
             record.foregroundSettled = true
+            this.host.onHumanWaitChanged?.({
+              sessionId: record.view.sessionId,
+              interactionId: questionId,
+              waiting: false,
+              kind: 'ask_user',
+            })
             record.rejectForeground?.(
               createCodedQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT'),
             )
@@ -616,6 +628,12 @@ export class FeishuAskUserService {
     if (!record || record.settled) return
     record.settled = true
     this.pending.delete(questionId)
+    this.host.onHumanWaitChanged?.({
+      sessionId: record.view.sessionId,
+      interactionId: questionId,
+      waiting: false,
+      kind: 'ask_user',
+    })
     if (record.timer) {
       clearTimeout(record.timer)
       record.timer = undefined

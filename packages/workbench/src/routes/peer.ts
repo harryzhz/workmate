@@ -23,6 +23,8 @@ function peerErrorResponse(err: unknown) {
         code: err.code,
         error: err.message,
         ...(err.partialAnswer ? { partialAnswer: err.partialAnswer } : {}),
+        ...(err.softBrakeReason ? { softBrakeReason: err.softBrakeReason } : {}),
+        ...(err.toolCalls !== undefined ? { toolCalls: err.toolCalls } : {}),
       },
       err.status,
     )

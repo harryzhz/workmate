@@ -39,17 +39,19 @@ import {
 } from './helpers.js'
 import { OriginHumanResolver } from './origin-human-resolver.js'
 import {
-  DEEP_PEER_ASK_MAX_TOOL_CALLS,
   DEFAULT_PEER_ASK_MAX_TOOL_CALLS,
   PEER_ASK_SOFT_BRAKE_RATIO,
   clampPeerAskReasoningEffort,
   composePeerAskRecentContextReminder,
+  createPauseableTimer,
   createPeerAskBudgetGuard,
   resolvePeerAskReasoningEffort,
   selectPeerAskRecentMessages,
+  type PauseableTimer,
   type PeerAskBudgetGuard,
   type PeerAskRuntimeEffortCatalog,
 } from './peer-ask-budget.js'
+import { buildPeerAskTargetThreadMemoryReminder } from './peer-ask-thread-memory.js'
 import type {
   ActivePeerAskSummary,
   MultiMentionArbitrationResult,
@@ -60,7 +62,6 @@ import type {
 } from './types.js'
 
 export {
-  DEEP_PEER_ASK_MAX_TOOL_CALLS,
   DEFAULT_PEER_ASK_MAX_TOOL_CALLS,
   PEER_ASK_SOFT_BRAKE_RATIO,
   clampPeerAskReasoningEffort,
@@ -74,6 +75,12 @@ export const MAX_PEER_ASK_DEPTH = 2
 export const MAX_CONCURRENT_PEER_ASKS = 4
 const MAX_PEER_ASK_QUESTION_CHARS = 4_000
 const MAX_PEER_ASK_CONTEXT_CHARS = 8_000
+
+interface ActivePeerAskClockControl {
+  readonly activeHumanWaitIds: Set<string>
+  pause?: () => void
+  resume?: () => void
+}
 
 interface ActivePeerAskState {
   readonly askId: string
@@ -96,6 +103,7 @@ interface ActivePeerAskState {
   readonly originHumanDelegatedFromSchedule?: boolean
   readonly originFromAutomation?: boolean
   readonly controller: AbortController
+  readonly clockControl: ActivePeerAskClockControl
 }
 
 function collectThreadAnchors(
@@ -516,12 +524,12 @@ export class LocalPeerBus implements LocalPeerBusPort {
         callCtx,
         artifacts,
         timeoutMs,
-        ...(input.deep ? { deep: true } : {}),
       })
       handedOffToRunner = true
       return await this.runEphemeralPeerAskSession({
         askId: reservation.askId,
         askController: reservation.askController,
+        clockControl: reservation.askState.clockControl,
         inputSignal: input.signal,
         startedMs,
         validated,
@@ -545,6 +553,13 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly targetGroup: LarkGroupConfig
     readonly targetOpenId: string
   } {
+    if (input.deep === true) {
+      throw new PeerCollabError(
+        'peer_ask_deep_deprecated',
+        'peer ask 已废弃 --deep 重度模式（同步快问仅限单点轻量只读查核，上限 6 步）；多步复核、长耗时排查或独立验收请改用 workmate peer handoff 异步交棒',
+        400,
+      )
+    }
     const question = input.question?.trim() ?? ''
     if (!question) {
       throw new PeerCollabError('missing_question', '咨询问题（--question）不能为空', 400)
@@ -824,6 +839,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(sourceHumanDelegatedFromSchedule ? { originHumanDelegatedFromSchedule: true } : {}),
       ...(isParentAutomation ? { originFromAutomation: true } : {}),
       controller: askController,
+      clockControl: { activeHumanWaitIds: new Set<string>() },
     }
     this.activeAsksById.set(askId, askState)
 
@@ -943,7 +959,6 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
     readonly artifacts: readonly PeerArtifactRef[]
     readonly timeoutMs: number
-    readonly deep?: boolean
   }): Promise<{
     readonly askId: string
     readonly routeKey: string
@@ -956,8 +971,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly execCtx: ExecutingTurnContext
   }> {
     const { askId, startedMs, validated, callCtx, artifacts, timeoutMs } = options
-    const deep = options.deep === true
-    const maxToolCalls = deep ? DEEP_PEER_ASK_MAX_TOOL_CALLS : DEFAULT_PEER_ASK_MAX_TOOL_CALLS
+    const maxToolCalls = DEFAULT_PEER_ASK_MAX_TOOL_CALLS
     const { sourceBot, sourceOpenId, targetBot, targetGroup, targetOpenId, chatId, question, contextText } =
       validated
     const routeKey = `peer-ask:${targetBot.larkAppId}:${chatId}:${askId}`
@@ -972,7 +986,6 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(targetBot.provider ? { provider: targetBot.provider } : {}),
       ...(runtime.model ? { model: runtime.model } : {}),
       ...(runtime.reasoningEffort ? { currentEffort: runtime.reasoningEffort } : {}),
-      ...(deep ? { deep: true } : {}),
     })
     const workingDir = resolveEffectiveWorkingDir(targetBot, targetGroup)
     const workspaceName = this.host.store.resolveGroupWorkspaceName(targetBot, targetGroup, chatName)
@@ -981,6 +994,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
     // 1. Effective target <role> (honoring group inherit / append / override)
     // 2. Local Layer 1 <memory> matching current question
     // 3. Up to 6 recent thread/chat summaries from in-memory TriageContextStore (0 Feishu HTTP calls)
+    // 4. Target bot's own latest 1~2 turns summary in this thread (local-only, <= 1,500 chars)
     const reminders: string[] = []
     const roleReminder = composeRoleReminder(targetBot, targetGroup)
     if (roleReminder) reminders.push(roleReminder)
@@ -1005,6 +1019,15 @@ export class LocalPeerBus implements LocalPeerBusPort {
     })
     const recentReminder = composePeerAskRecentContextReminder(recentEntries)
     if (recentReminder) reminders.push(recentReminder)
+    const targetThreadMemory = await buildPeerAskTargetThreadMemoryReminder({
+      ctx: this.host.ctx,
+      store: this.host.store,
+      targetBot,
+      chatId,
+      threadAnchors: callCtx.threadAnchors,
+      ...(callCtx.parentSessionId ? { excludeSessionId: callCtx.parentSessionId } : {}),
+    })
+    if (targetThreadMemory) reminders.push(targetThreadMemory)
 
     const askBody = composePeerAskPrompt({
       fromBotName: sourceBot.name,
@@ -1017,7 +1040,6 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(artifacts.length > 0 ? { artifacts } : {}),
       timeoutSec: Math.round(timeoutMs / 1000),
       maxToolCalls,
-      ...(deep ? { deep: true } : {}),
     })
     const promptText = composeTurnPrompt(reminders, askBody)
 
@@ -1110,13 +1132,15 @@ export class LocalPeerBus implements LocalPeerBusPort {
   private async runEphemeralPeerAskSession(options: {
     readonly askId: string
     readonly askController: AbortController
+    readonly clockControl: ActivePeerAskClockControl
     readonly inputSignal?: AbortSignal
     readonly startedMs: number
     readonly validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>
     readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
     readonly spec: Awaited<ReturnType<LocalPeerBus['buildPeerAskExecutionSpec']>>
   }): Promise<PeerAskResult> {
-    const { askId, askController, inputSignal, startedMs, validated, callCtx, spec } = options
+    const { askId, askController, clockControl, inputSignal, startedMs, validated, callCtx, spec } =
+      options
     const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
     const { routeKey, timeoutMs, maxToolCalls, artifacts, promptText, syntheticMsg, decision, execCtx } =
       spec
@@ -1144,17 +1168,27 @@ export class LocalPeerBus implements LocalPeerBusPort {
         : {}),
       ...(callCtx.originFromAutomation ? { originFromAutomation: true } : {}),
       controller: askController,
+      clockControl,
     }
     this.activeAsksById.set(askId, askState)
 
     let timedOut = false
-    const timeoutTimer = setTimeout(() => {
+    let hardToolCapExceeded = false
+    let budgetGuard: PeerAskBudgetGuard | undefined
+    const deadlineTimer: PauseableTimer = createPauseableTimer(timeoutMs, () => {
       timedOut = true
       if (!askController.signal.aborted) {
         askController.abort(new TurnAbortedError('user', `同机委派超时（${Math.round(timeoutMs / 1000)}s）`))
       }
-    }, timeoutMs)
-    timeoutTimer.unref?.()
+    })
+    clockControl.pause = () => {
+      deadlineTimer.pause()
+      budgetGuard?.pause()
+    }
+    clockControl.resume = () => {
+      deadlineTimer.resume()
+      budgetGuard?.resume()
+    }
 
     const linked = linkAbortSignals([
       this.host.shutdownSignal,
@@ -1204,7 +1238,6 @@ export class LocalPeerBus implements LocalPeerBusPort {
 
     let ephemeralSessionId: string | undefined
     let unregisterExecCtx: (() => void) | undefined
-    let budgetGuard: PeerAskBudgetGuard | undefined
     try {
       if (linked.signal.aborted) {
         throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
@@ -1213,6 +1246,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
         senderName: sourceBot.name,
         signal: linked.signal,
         ephemeralUntracked: true,
+        allowRetiringBorrow: true,
       })
       ephemeralSessionId = acquired.sessionId
       const activeWithSession: ActivePeerAskState = {
@@ -1240,6 +1274,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
           senderName: sourceBot.name,
           signal: linked.signal,
           ephemeralUntracked: true,
+          allowRetiringBorrow: true,
         })
         if (acquired.sessionId !== prevSessionId) {
           this.activeAsksBySession.delete(prevSessionId)
@@ -1270,7 +1305,24 @@ export class LocalPeerBus implements LocalPeerBusPort {
         maxToolCalls,
         elapsedMs: Math.max(0, Date.now() - startedMs),
         ...(this.host.trySteer ? { trySteer: this.host.trySteer } : {}),
+        onHardToolCapExceeded: (capEv) => {
+          hardToolCapExceeded = true
+          this.host.ctx.logger?.warn?.(
+            `[workmate][peer-ask] hard tool cap exceeded for askId=${askId} target=${targetBot.name} toolCalls=${capEv.toolCalls} hardCap=${capEv.hardCap} softBrakeReason=${capEv.softBrakeReason ?? 'none'} hasPartialAnswer=${Boolean(capEv.partialAnswer)}`,
+          )
+          if (!askController.signal.aborted) {
+            askController.abort(
+              new TurnAbortedError(
+                'user',
+                `同机委派工具调用超出上限（${capEv.toolCalls}/${capEv.hardCap}），已提前止损`,
+              ),
+            )
+          }
+        },
       })
+      if (clockControl.activeHumanWaitIds.size > 0) {
+        budgetGuard.pause()
+      }
 
       const runner =
         this.host.runTurn ??
@@ -1322,24 +1374,105 @@ export class LocalPeerBus implements LocalPeerBusPort {
       }
     } catch (err) {
       const durationMs = Math.max(0, Date.now() - startedMs)
+      const toolCalls = budgetGuard?.getToolCallCount()
+      const softBrakeReason = budgetGuard?.getSoftBrakeReason()
+      const partialAnswer = budgetGuard?.getPartialAnswer()
+      const diagParts = [
+        toolCalls !== undefined ? `toolCalls=${toolCalls}` : '',
+        softBrakeReason ? `softBrakeReason=${softBrakeReason}` : '',
+      ].filter(Boolean)
+      const diagSuffix = diagParts.length > 0 ? ` [${diagParts.join(', ')}]` : ''
+
+      if (hardToolCapExceeded && !timedOut) {
+        const finalAskAnchor = resolveFinalAskAnchor()
+        const finalAskThreadId = finalAskAnchor.startsWith('omt_') ? finalAskAnchor : undefined
+        if (partialAnswer) {
+          const stoppedAnswer = `${partialAnswer}\n\n（注：目标运行时不支持中途软刹车，工具调用已达 ${toolCalls ?? maxToolCalls} 步超出上限 ${maxToolCalls} 步，已提前止损并返回上述已捕获结论；如需多步深入排查请改用 workmate peer handoff 异步交棒）`
+          this.host.store.recordPeerCollabEvent({
+            kind: 'ask',
+            mode: 'local',
+            chatId,
+            threadAnchor: finalAskAnchor,
+            ...(finalAskThreadId ? { threadId: finalAskThreadId } : {}),
+            fromBotId: sourceBot.id,
+            ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
+            ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
+            toBotId: targetBot.id,
+            toOpenId: targetOpenId,
+            ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
+            triggerMessageId: askId,
+            hopCount: callCtx.depth,
+            maxHops: MAX_PEER_ASK_DEPTH,
+            status: 'ok',
+            summary: `${question.slice(0, 80)}（超步止损返回已捕获结论${diagSuffix}）`,
+            ...(artifacts.length > 0 ? { artifacts } : {}),
+            durationMs,
+          })
+          return {
+            mode: 'local',
+            fromBotId: sourceBot.id,
+            toBotId: targetBot.id,
+            toBotName: targetBot.name,
+            chatId,
+            depth: callCtx.depth,
+            durationMs,
+            answer: stoppedAnswer,
+            stoppedByHardToolCap: true,
+            ...(softBrakeReason ? { softBrakeReason } : {}),
+            ...(toolCalls !== undefined ? { toolCalls } : {}),
+          }
+        }
+        const capErrMsg = `向「${targetBot.name}」的同机静默委派因目标运行时不支持中途软刹车且工具调用超出上限（${toolCalls ?? maxToolCalls} 步 / 上限 ${maxToolCalls} 步）提前止损，未捕获到有效中间结论；请改用 workmate peer handoff 异步交棒`
+        this.host.store.recordPeerCollabEvent({
+          kind: 'ask',
+          mode: 'local',
+          chatId,
+          threadAnchor: finalAskAnchor,
+          ...(finalAskThreadId ? { threadId: finalAskThreadId } : {}),
+          fromBotId: sourceBot.id,
+          ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
+          ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
+          toBotId: targetBot.id,
+          toOpenId: targetOpenId,
+          ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
+          triggerMessageId: askId,
+          hopCount: callCtx.depth,
+          maxHops: MAX_PEER_ASK_DEPTH,
+          status: 'error',
+          summary: `${question.slice(0, 80)}（${capErrMsg}${diagSuffix}）`,
+          ...(artifacts.length > 0 ? { artifacts } : {}),
+          durationMs,
+        })
+        throw new PeerCollabError('peer_ask_tool_cap_exceeded', capErrMsg, 504, {
+          ...(softBrakeReason ? { softBrakeReason } : {}),
+          ...(toolCalls !== undefined ? { toolCalls } : {}),
+        })
+      }
+
       const isCancelled = !timedOut && (linked.signal.aborted || err instanceof TurnAbortedError)
       const status: 'timeout' | 'cancelled' | 'error' = timedOut
         ? 'timeout'
         : isCancelled
           ? 'cancelled'
           : 'error'
-      const partialAnswer = timedOut ? budgetGuard?.getPartialAnswer() : undefined
+      const timeoutPartialAnswer = timedOut ? partialAnswer : undefined
       const baseTimeoutMsg = `向「${targetBot.name}」的同机静默委派已超时（${Math.round(timeoutMs / 1000)}s）；多步复核、长耗时排查或需对方修改代码/独立验收的任务请改用 workmate peer handoff 异步交棒`
       const errMsg = timedOut
-        ? partialAnswer
-          ? `${baseTimeoutMsg}\n\n已捕获最后有效中间结论：\n${partialAnswer}`
+        ? timeoutPartialAnswer
+          ? `${baseTimeoutMsg}\n\n已捕获最后有效中间结论：\n${timeoutPartialAnswer}`
           : baseTimeoutMsg
         : isCancelled
           ? `向「${targetBot.name}」的同机静默委派已取消`
           : err instanceof Error
             ? err.message
             : String(err)
-      const eventSummaryReason = timedOut ? baseTimeoutMsg : errMsg
+      const eventSummaryReason = timedOut ? `${baseTimeoutMsg}${diagSuffix}` : `${errMsg}${diagSuffix}`
+
+      if (timedOut) {
+        this.host.ctx.logger?.warn?.(
+          `[workmate][peer-ask] timed out askId=${askId} target=${targetBot.name} timeoutMs=${timeoutMs} toolCalls=${toolCalls ?? 0} softBrakeReason=${softBrakeReason ?? 'none'} partialAnswerChars=${timeoutPartialAnswer?.length ?? 0}`,
+        )
+      }
 
       const finalAskAnchor = resolveFinalAskAnchor()
       const finalAskThreadId = finalAskAnchor.startsWith('omt_') ? finalAskAnchor : undefined
@@ -1365,12 +1498,11 @@ export class LocalPeerBus implements LocalPeerBusPort {
       })
 
       if (timedOut) {
-        throw new PeerCollabError(
-          'peer_ask_timeout',
-          errMsg,
-          504,
-          partialAnswer ? { partialAnswer } : undefined,
-        )
+        throw new PeerCollabError('peer_ask_timeout', errMsg, 504, {
+          ...(timeoutPartialAnswer ? { partialAnswer: timeoutPartialAnswer } : {}),
+          ...(softBrakeReason ? { softBrakeReason } : {}),
+          ...(toolCalls !== undefined ? { toolCalls } : {}),
+        })
       }
       if (isCancelled) {
         throw new PeerCollabError('peer_ask_cancelled', errMsg, 499)
@@ -1378,7 +1510,15 @@ export class LocalPeerBus implements LocalPeerBusPort {
       throw new PeerCollabError('peer_ask_failed', errMsg, 500)
     } finally {
       budgetGuard?.dispose()
-      clearTimeout(timeoutTimer)
+      deadlineTimer.dispose()
+      clockControl.pause = undefined
+      clockControl.resume = undefined
+      if (ephemeralSessionId && clockControl.activeHumanWaitIds.size > 0) {
+        for (const waitId of [...clockControl.activeHumanWaitIds]) {
+          this.endSessionHumanWait(ephemeralSessionId, waitId)
+        }
+      }
+      clockControl.activeHumanWaitIds.clear()
       linked.dispose()
       unregisterExecCtx?.()
       this.activeAsksById.delete(askId)
@@ -1391,6 +1531,52 @@ export class LocalPeerBus implements LocalPeerBusPort {
           .disposeEphemeral(ephemeralSessionId, routeKey, { archive: false })
           .catch(() => {})
       }
+    }
+  }
+
+  /**
+   * Pauses the wall-clock timeout and 75% soft-brake timers for an active ephemeral
+   * `peer ask` session (and any enclosing ancestor `peer ask`) while waiting for a
+   * human approval or interactive question card.
+   */
+  beginSessionHumanWait(sessionId: string, interactionId: string): void {
+    const cleanSid = sessionId.trim()
+    const cleanId = interactionId.trim()
+    if (!cleanSid || !cleanId) return
+    const visited = new Set<string>()
+    let cursor: string | undefined = cleanSid
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor)
+      const state = this.activeAsksBySession.get(cursor)
+      if (!state) break
+      const prevSize = state.clockControl.activeHumanWaitIds.size
+      state.clockControl.activeHumanWaitIds.add(cleanId)
+      if (prevSize === 0 && state.clockControl.activeHumanWaitIds.size > 0) {
+        state.clockControl.pause?.()
+      }
+      cursor = state.parentSessionId
+    }
+  }
+
+  /**
+   * Resumes the wall-clock timeout and 75% soft-brake timers with remaining budget once
+   * all foreground human-wait interactions for this `peer ask` session have settled.
+   */
+  endSessionHumanWait(sessionId: string, interactionId: string): void {
+    const cleanSid = sessionId.trim()
+    const cleanId = interactionId.trim()
+    if (!cleanSid || !cleanId) return
+    const visited = new Set<string>()
+    let cursor: string | undefined = cleanSid
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor)
+      const state = this.activeAsksBySession.get(cursor)
+      if (!state) break
+      const had = state.clockControl.activeHumanWaitIds.delete(cleanId)
+      if (had && state.clockControl.activeHumanWaitIds.size === 0) {
+        state.clockControl.resume?.()
+      }
+      cursor = state.parentSessionId
     }
   }
 

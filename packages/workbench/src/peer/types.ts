@@ -101,6 +101,7 @@ export interface PeerAskRequestInput {
   readonly context?: string
   readonly artifacts?: readonly unknown[]
   readonly timeoutMs?: number
+  /** @deprecated `--deep` is rejected fail-closed with `peer_ask_deep_deprecated`; use `peer handoff` instead. */
   readonly deep?: boolean
   readonly signal?: AbortSignal
   readonly enforceCliScope?: boolean
@@ -115,6 +116,9 @@ export interface PeerAskResult {
   readonly depth: number
   readonly durationMs: number
   readonly answer: string
+  readonly stoppedByHardToolCap?: boolean
+  readonly softBrakeReason?: string
+  readonly toolCalls?: number
 }
 
 export type PeerStopScope = 'all' | 'ask' | 'turn'
