@@ -44,6 +44,8 @@ const AGY_STATUSLINE_KILL_GRACE_MS = 2_500
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 const API_AUTH_METHODS = new Set(['gemini-api-key', 'agent-platform'])
 const API_MODEL_PROVIDERS = new Set(['gemini', 'vertex', 'agent-platform'])
+const AGY_SUCCESS_STATUSES = new Set(['success', 'ok'])
+const AGY_PARSE_ERROR_MESSAGE = '无法解析订阅额度返回数据'
 const UNAUTHENTICATED_RE =
   /not logged into|not logged in|please sign in|sign in|unauthenticated|login required|no oauth token|missing credentials/i
 const ELIGIBILITY_FAILED_RE =
@@ -550,10 +552,12 @@ function parseAgyBucket(
   const rawDesc = asNonEmptyString(bucket.description)
   const disabled = bucket.disabled === true
 
-  const classified = classifyWindowByHint(
-    [rawWindow, rawName, rawId, rawDesc],
-    rawName ?? rawWindow ?? rawId ?? `窗口 ${idx + 1}`,
-  )
+  const fallbackLabel = rawName ?? rawWindow ?? rawId ?? `窗口 ${idx + 1}`
+  const primaryClassified = classifyWindowByHint([rawWindow, rawName, rawId], fallbackLabel)
+  const classified =
+    primaryClassified.kind !== 'other' || !rawDesc
+      ? primaryClassified
+      : classifyWindowByHint([rawDesc], fallbackLabel)
 
   let remainingPct: number | undefined
   if (!disabled) {
@@ -603,28 +607,146 @@ function cleanAgyGroupDescription(raw: unknown): string | undefined {
   return stripped || undefined
 }
 
-function extractAgyPlanAndCredits(
+interface AgyQuotaEnvelope {
+  readonly rawGroups?: readonly unknown[]
+  readonly metadataLayers: readonly Record<string, unknown>[]
+}
+
+function appendUniqueRecord(
+  target: Record<string, unknown>[],
+  rec: Record<string, unknown> | undefined,
+): void {
+  if (rec && !target.includes(rec)) {
+    target.push(rec)
+  }
+}
+
+function resolveAgyQuotaEnvelope(root: Record<string, unknown>): AgyQuotaEnvelope {
+  const rootQuota = asRecord(root.quota)
+  const commandData = asRecord(asRecord(root.command)?.data)
+  const commandDataQuota = asRecord(commandData?.quota)
+  const dataRec = asRecord(root.data)
+  const dataQuota = asRecord(dataRec?.quota)
+
+  const groupCandidates = [
+    rootQuota,
+    commandDataQuota,
+    commandData,
+    dataQuota,
+    dataRec,
+    root,
+  ]
+  const groupsContainer = groupCandidates.find(
+    (candidate): candidate is Record<string, unknown> =>
+      candidate !== undefined && Array.isArray(candidate.groups),
+  )
+  const quotaObj =
+    groupsContainer ?? rootQuota ?? commandDataQuota ?? commandData ?? dataQuota ?? dataRec ?? root
+
+  const metadataLayers: Record<string, unknown>[] = []
+  appendUniqueRecord(metadataLayers, root)
+  appendUniqueRecord(metadataLayers, commandData)
+  appendUniqueRecord(metadataLayers, dataRec)
+  appendUniqueRecord(metadataLayers, quotaObj)
+  appendUniqueRecord(metadataLayers, rootQuota)
+  appendUniqueRecord(metadataLayers, commandDataQuota)
+  appendUniqueRecord(metadataLayers, dataQuota)
+
+  return {
+    ...(groupsContainer ? { rawGroups: groupsContainer.groups as readonly unknown[] } : {}),
+    metadataLayers,
+  }
+}
+
+function extractErrorMessage(raw: unknown): string | undefined {
+  const direct = asNonEmptyString(raw)
+  if (direct) return direct
+  const rec = asRecord(raw)
+  if (!rec) return undefined
+  return (
+    asNonEmptyString(rec.message) ??
+    asNonEmptyString(rec.error) ??
+    asNonEmptyString(rec.detail) ??
+    asNonEmptyString(rec.description) ??
+    asNonEmptyString(rec.reason) ??
+    asNonEmptyString(rec.code)
+  )
+}
+
+function extractAgyEnvelopeError(
   root: Record<string, unknown>,
-  quotaObj?: Record<string, unknown>,
+  stderr = '',
+): string | undefined {
+  const commandRec = asRecord(root.command)
+  const commandData = asRecord(commandRec?.data)
+  const dataRec = asRecord(root.data)
+  const errorLayers = [root, commandRec, commandData, dataRec].filter(
+    (layer): layer is Record<string, unknown> => layer !== undefined,
+  )
+
+  for (const layer of errorLayers) {
+    const errMsg = extractErrorMessage(layer.error)
+    if (errMsg) return errMsg
+  }
+
+  const envelopeLayers = [root, commandRec].filter(
+    (layer): layer is Record<string, unknown> => layer !== undefined,
+  )
+  for (const layer of envelopeLayers) {
+    const status = asNonEmptyString(layer.status)
+    if (!status || AGY_SUCCESS_STATUSES.has(status.toLowerCase())) continue
+    for (const msgLayer of errorLayers) {
+      const detail =
+        asNonEmptyString(msgLayer.message) ??
+        asNonEmptyString(msgLayer.detail) ??
+        asNonEmptyString(msgLayer.response)
+      if (detail) return detail
+    }
+    return asNonEmptyString(stderr) ?? status
+  }
+
+  return undefined
+}
+
+function extractAgyPlanAndCredits(
+  layers: readonly Record<string, unknown>[],
 ): {
   readonly planName?: string
   readonly credits?: RuntimeSubscriptionQuotaCredits
 } {
-  const creditsRec = asRecord(root.credits) ?? asRecord(quotaObj?.credits)
-  const accountRec = asRecord(root.account) ?? asRecord(quotaObj?.account)
-  const planName =
-    normalizePlanName(creditsRec?.plan_name) ??
-    normalizePlanName(creditsRec?.planName) ??
-    normalizePlanName(accountRec?.plan_name) ??
-    normalizePlanName(accountRec?.planName) ??
-    normalizePlanName(accountRec?.plan) ??
-    normalizePlanName(root.plan_name) ??
-    normalizePlanName(root.planName)
+  let planName: string | undefined
+  let balance: string | undefined
+  let unlimited = false
 
-  const balance = formatCreditBalance(
-    creditsRec?.remaining_credits ?? creditsRec?.remainingCredits ?? creditsRec?.balance,
-  )
-  const unlimited = creditsRec?.unlimited === true
+  for (const layer of layers) {
+    const creditsRec = asRecord(layer.credits)
+    if (!creditsRec) continue
+    planName ??= normalizePlanName(creditsRec.plan_name) ?? normalizePlanName(creditsRec.planName)
+    balance ??= formatCreditBalance(
+      creditsRec.remaining_credits ?? creditsRec.remainingCredits ?? creditsRec.balance,
+    )
+    if (creditsRec.unlimited === true) unlimited = true
+  }
+
+  if (!planName) {
+    for (const layer of layers) {
+      const accountRec = asRecord(layer.account)
+      if (!accountRec) continue
+      planName =
+        normalizePlanName(accountRec.plan_name) ??
+        normalizePlanName(accountRec.planName) ??
+        normalizePlanName(accountRec.plan)
+      if (planName) break
+    }
+  }
+
+  if (!planName) {
+    for (const layer of layers) {
+      planName = normalizePlanName(layer.plan_name) ?? normalizePlanName(layer.planName)
+      if (planName) break
+    }
+  }
+
   const credits =
     balance !== undefined || unlimited
       ? {
@@ -640,18 +762,27 @@ function extractAgyPlanAndCredits(
 }
 
 function extractAgyAccountFingerprint(
-  root: Record<string, unknown>,
-  quotaObj: Record<string, unknown> | undefined,
+  layers: readonly Record<string, unknown>[],
   fallbackAccountKey?: string,
 ): string | undefined {
-  const accountRec = asRecord(root.account) ?? asRecord(quotaObj?.account)
-  const rawAccountKey =
-    asNonEmptyString(accountRec?.id) ??
-    asNonEmptyString(accountRec?.account_id) ??
-    asNonEmptyString(accountRec?.accountId) ??
-    asNonEmptyString(accountRec?.email) ??
-    asNonEmptyString(root.email) ??
-    fallbackAccountKey
+  let rawAccountKey: string | undefined
+  for (const layer of layers) {
+    const accountRec = asRecord(layer.account)
+    if (!accountRec) continue
+    rawAccountKey =
+      asNonEmptyString(accountRec.id) ??
+      asNonEmptyString(accountRec.account_id) ??
+      asNonEmptyString(accountRec.accountId) ??
+      asNonEmptyString(accountRec.email)
+    if (rawAccountKey) break
+  }
+  if (!rawAccountKey) {
+    for (const layer of layers) {
+      rawAccountKey = asNonEmptyString(layer.email)
+      if (rawAccountKey) break
+    }
+  }
+  rawAccountKey ??= fallbackAccountKey
   return rawAccountKey ? computeAccountFingerprint('agy', rawAccountKey) : undefined
 }
 
@@ -663,12 +794,12 @@ export function parseAgyQuotaJson(
   const root = asRecord(rawPayload)
   if (!root) return undefined
 
-  const quotaObj = asRecord(root.quota) ?? root
-  const rawGroups = Array.isArray(quotaObj.groups) ? quotaObj.groups : []
+  const { rawGroups, metadataLayers } = resolveAgyQuotaEnvelope(root)
+  const groupList = rawGroups ?? []
   const groups: RuntimeQuotaGroup[] = []
 
-  for (let gIdx = 0; gIdx < rawGroups.length; gIdx += 1) {
-    const groupRec = asRecord(rawGroups[gIdx])
+  for (let gIdx = 0; gIdx < groupList.length; gIdx += 1) {
+    const groupRec = asRecord(groupList[gIdx])
     if (!groupRec) continue
     const rawBuckets = Array.isArray(groupRec.buckets)
       ? groupRec.buckets
@@ -695,14 +826,13 @@ export function parseAgyQuotaJson(
     })
   }
 
-  const { planName, credits } = extractAgyPlanAndCredits(root, quotaObj)
+  const { planName, credits } = extractAgyPlanAndCredits(metadataLayers)
   if (groups.length === 0 && !credits) {
     return undefined
   }
 
   const accountFingerprint = extractAgyAccountFingerprint(
-    root,
-    quotaObj,
+    metadataLayers,
     options.fallbackAccountKey,
   )
 
@@ -801,16 +931,13 @@ export function parseAgyStatusLineJson(
       windows: sortQuotaWindows(g.windows),
     }))
 
-  const { planName, credits } = extractAgyPlanAndCredits(root, quotaRec)
+  const layers = [root, quotaRec]
+  const { planName, credits } = extractAgyPlanAndCredits(layers)
   if (groups.length === 0 && !credits) {
     return undefined
   }
 
-  const accountFingerprint = extractAgyAccountFingerprint(
-    root,
-    quotaRec,
-    options.fallbackAccountKey,
-  )
+  const accountFingerprint = extractAgyAccountFingerprint(layers, options.fallbackAccountKey)
 
   return {
     status: 'ok',
@@ -819,6 +946,108 @@ export function parseAgyStatusLineJson(
     ...(credits ? { credits } : {}),
     groups,
     fetchedAtMs: nowMs,
+  }
+}
+
+interface AgyFailureContext {
+  readonly binary: string
+  readonly env: NodeJS.ProcessEnv
+  readonly expandedConfigFile?: string
+  readonly oauthTokenPath: string
+  readonly signal?: AbortSignal
+  readonly findBinary: (command: string, env: NodeJS.ProcessEnv) => string | undefined
+  readonly hasOAuthToken: (env: NodeJS.ProcessEnv) => boolean
+  readonly runStatusLineFallback: AgyStatusLineFallbackRunner
+  readonly now: () => number
+}
+
+async function handleAgyProbeFailure(
+  ctx: AgyFailureContext,
+  combinedErr: string,
+  displayErr: string,
+): Promise<RuntimeQuotaProbeOutcome | undefined> {
+  if (UNAUTHENTICATED_RE.test(combinedErr) || !ctx.hasOAuthToken(ctx.env)) {
+    return undefined
+  }
+  if (ELIGIBILITY_FAILED_RE.test(combinedErr)) {
+    const fallbackJson = await ctx
+      .runStatusLineFallback({
+        agyBinary: ctx.binary,
+        env: ctx.env,
+        ...(ctx.expandedConfigFile ? { baseSettingsFile: ctx.expandedConfigFile } : {}),
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+        findBinary: ctx.findBinary,
+      })
+      .catch((fallbackErr) => {
+        if (ctx.signal?.aborted) throw fallbackErr
+        return undefined
+      })
+    if (fallbackJson) {
+      const parsedFallback = parseAgyStatusLineJson(fallbackJson, {
+        nowMs: ctx.now(),
+        fallbackAccountKey: ctx.oauthTokenPath,
+      })
+      if (parsedFallback) return parsedFallback
+    }
+  }
+  return {
+    status: 'error',
+    error: sanitizeQuotaError(displayErr),
+    fetchedAtMs: ctx.now(),
+  }
+}
+
+async function interpretAgyCommandResult(
+  res: AgyCommandResult,
+  failureCtx: AgyFailureContext,
+): Promise<RuntimeQuotaProbeOutcome | undefined> {
+  const combinedErr = `${res.stderr}\n${res.stdout}`.trim()
+  if (res.exitCode !== 0) {
+    const parsedErrJson = parseJsonObjectFromStdout(res.stdout)
+    const envelopeErr = parsedErrJson
+      ? extractAgyEnvelopeError(parsedErrJson, res.stderr)
+      : undefined
+    const displayErr =
+      res.stderr.trim() || envelopeErr || res.stdout.trim() || `exit ${res.exitCode}`
+    return await handleAgyProbeFailure(failureCtx, combinedErr, displayErr)
+  }
+
+  const parsedJson = parseJsonObjectFromStdout(res.stdout)
+  if (!parsedJson) {
+    if (UNAUTHENTICATED_RE.test(combinedErr) || !failureCtx.hasOAuthToken(failureCtx.env)) {
+      return undefined
+    }
+    if (ELIGIBILITY_FAILED_RE.test(combinedErr)) {
+      return await handleAgyProbeFailure(failureCtx, combinedErr, combinedErr)
+    }
+    return {
+      status: 'error',
+      error: AGY_PARSE_ERROR_MESSAGE,
+      fetchedAtMs: failureCtx.now(),
+    }
+  }
+
+  const envelopeErr = extractAgyEnvelopeError(parsedJson, res.stderr)
+  if (envelopeErr) {
+    const errCombined = [res.stderr, envelopeErr].filter(Boolean).join('\n').trim()
+    return await handleAgyProbeFailure(failureCtx, errCombined, envelopeErr)
+  }
+
+  const parsed = parseAgyQuotaJson(parsedJson, {
+    nowMs: failureCtx.now(),
+    fallbackAccountKey: failureCtx.oauthTokenPath,
+  })
+  if (parsed) return parsed
+
+  const { rawGroups } = resolveAgyQuotaEnvelope(parsedJson)
+  const isRecognizedEmpty = Array.isArray(rawGroups) && rawGroups.length === 0
+  if (isRecognizedEmpty || !failureCtx.hasOAuthToken(failureCtx.env)) {
+    return undefined
+  }
+  return {
+    status: 'error',
+    error: AGY_PARSE_ERROR_MESSAGE,
+    fetchedAtMs: failureCtx.now(),
   }
 }
 
@@ -865,6 +1094,17 @@ export async function probeAgySubscriptionQuota(
     expandedConfigFile && profile?.argsMode !== 'replace'
       ? ['--settings', expandedConfigFile, 'usage', '--json']
       : ['usage', '--json']
+  const failureCtx: AgyFailureContext = {
+    binary,
+    env: plan.env,
+    ...(expandedConfigFile ? { expandedConfigFile } : {}),
+    oauthTokenPath,
+    ...(options.signal ? { signal: options.signal } : {}),
+    findBinary,
+    hasOAuthToken,
+    runStatusLineFallback,
+    now,
+  }
 
   try {
     const res = await runCommand({
@@ -874,51 +1114,7 @@ export async function probeAgySubscriptionQuota(
       timeoutMs: AGY_QUOTA_TIMEOUT_MS,
       ...(options.signal ? { signal: options.signal } : {}),
     })
-    const combinedErr = `${res.stderr}\n${res.stdout}`.trim()
-    if (res.exitCode !== 0) {
-      if (UNAUTHENTICATED_RE.test(combinedErr) || !hasOAuthToken(plan.env)) {
-        return undefined
-      }
-      if (ELIGIBILITY_FAILED_RE.test(combinedErr)) {
-        const fallbackJson = await runStatusLineFallback({
-          agyBinary: binary,
-          env: plan.env,
-          ...(expandedConfigFile ? { baseSettingsFile: expandedConfigFile } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-          findBinary,
-        }).catch((fallbackErr) => {
-          if (options.signal?.aborted) throw fallbackErr
-          return undefined
-        })
-        if (fallbackJson) {
-          const parsedFallback = parseAgyStatusLineJson(fallbackJson, {
-            nowMs: now(),
-            fallbackAccountKey: oauthTokenPath,
-          })
-          if (parsedFallback) return parsedFallback
-        }
-      }
-      return {
-        status: 'error',
-        error: sanitizeQuotaError(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`),
-        fetchedAtMs: now(),
-      }
-    }
-
-    const parsedJson = parseJsonObjectFromStdout(res.stdout)
-    if (!parsedJson) {
-      if (!hasOAuthToken(plan.env)) return undefined
-      return {
-        status: 'error',
-        error: '无法解析订阅额度返回数据',
-        fetchedAtMs: now(),
-      }
-    }
-
-    return parseAgyQuotaJson(parsedJson, {
-      nowMs: now(),
-      fallbackAccountKey: oauthTokenPath,
-    })
+    return await interpretAgyCommandResult(res, failureCtx)
   } catch (err) {
     if (options.signal?.aborted) throw err
     const message = err instanceof Error ? err.message : String(err)
