@@ -190,16 +190,44 @@ function readExplicitModelContext(
   readonly explicitEffort: string
 } {
   const selection = liveAgent?.model.current()
-  const inheritEffective = !binding || !binding.runtimePinned
-  const explicitModel =
-    selection?.model?.trim() ||
-    binding?.model?.trim() ||
-    (inheritEffective ? effective.model?.trim() || '' : '')
-  const explicitEffort =
-    (selection?.reasoningEffort ? String(selection.reasoningEffort).trim() : '') ||
-    binding?.reasoningEffort?.trim() ||
-    (inheritEffective ? effective.reasoningEffort?.trim() || '' : '')
-  return { selection, explicitModel, explicitEffort }
+  const selModel = selection?.model?.trim() || ''
+  const selEffort = selection?.reasoningEffort ? String(selection.reasoningEffort).trim() : ''
+  const bindModel = binding?.model?.trim() || ''
+  const bindEffort = binding?.reasoningEffort?.trim() || ''
+
+  if (selModel) {
+    const sameModelAsBinding = Boolean(
+      bindModel && bindModel.toLowerCase() === selModel.toLowerCase(),
+    )
+    return {
+      selection,
+      explicitModel: selModel,
+      explicitEffort: selEffort || (sameModelAsBinding ? bindEffort : ''),
+    }
+  }
+
+  if (bindModel) {
+    return {
+      selection,
+      explicitModel: bindModel,
+      explicitEffort: bindEffort,
+    }
+  }
+
+  const canInheritEffective =
+    !binding ||
+    (!binding.runtimePinned &&
+      binding.agentPreset === effective.agentPreset &&
+      (binding.runtimeProfileId ?? '') === (effective.runtimeProfileId ?? ''))
+  if (canInheritEffective) {
+    return {
+      selection,
+      explicitModel: effective.model?.trim() || '',
+      explicitEffort: effective.reasoningEffort?.trim() || '',
+    }
+  }
+
+  return { selection, explicitModel: '', explicitEffort: '' }
 }
 
 function formatDisplayEffortSuffix(

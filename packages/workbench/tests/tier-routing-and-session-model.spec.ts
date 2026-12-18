@@ -1054,4 +1054,280 @@ describe('Group /model without active session, admin gate & SSOT /status model/e
 
     store.close()
   })
+
+  it('reads (model, effort) pairwise without mixing group effective effort into no-effort sessions or leaking drifted preset/profile defaults', async () => {
+    const dir = makeTempDir('dsh-lark-model-pairwise-')
+    const store = new LarkBridgeStore(dir)
+    const bot = store.upsertBot({
+      id: 'bot-pair',
+      name: 'PairBot',
+      larkAppId: 'cli_demo',
+      larkAppSecret: 'sec_demo',
+      agentPreset: 'agy',
+      defaultWorkingDir: dir,
+      adminUsers: ['ou_admin'],
+    })
+
+    const groupWithXhigh = store.upsertGroup({
+      botId: bot.id,
+      chatId: 'oc_team',
+      chatName: '研发群',
+      enabled: true,
+      runtimeMode: 'override',
+      agentPreset: 'agy',
+      runtimeProfileId: '',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    })
+
+    const liveAgents = new Map<string, Agent>()
+    const registerLiveAgent = (
+      sessionId: string,
+      sel: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string },
+    ) => {
+      liveAgents.set(sessionId, {
+        id: sessionId,
+        status: 'idle',
+        model: {
+          current: () => sel,
+          select: vi.fn(),
+        },
+        cancel: vi.fn(),
+      } as unknown as Agent)
+    }
+
+    const host = {
+      ctx: {
+        agents: { get: (sid: string) => liveAgents.get(sid) },
+      } as unknown as Context,
+      store,
+      runtimes: {
+        listAvailableModelsForPreset: vi.fn(async (presetId: string, profileId?: string) => {
+          if (presetId === 'agy' && !profileId) {
+            return {
+              isExternal: true,
+              provider: 'agy-cli',
+              models: [
+                {
+                  id: 'gemini-4-neon',
+                  name: 'Gemini 4 Neon',
+                  provider: 'agy-cli',
+                  reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+                  defaultEffort: 'high',
+                  isDefault: true,
+                },
+                {
+                  id: 'fast-no-effort',
+                  name: 'Fast No Effort',
+                  provider: 'agy-cli',
+                  reasoningEfforts: [],
+                },
+              ],
+            }
+          }
+          return {
+            isExternal: true,
+            provider: `${presetId}-cli`,
+            models: [
+              {
+                id: 'gpt-6-astra',
+                name: 'GPT-6 Astra',
+                provider: `${presetId}-cli`,
+                reasoningEfforts: ['high', 'xhigh'],
+                defaultEffort: 'high',
+                isDefault: true,
+              },
+            ],
+          }
+        }),
+        resolveAgentLaunch: vi.fn(async (input: { agentPreset: string; explicitModel?: string }) => ({
+          isExternal: true,
+          provider: `${input.agentPreset}-cli`,
+          ...(input.explicitModel ? { model: input.explicitModel } : {}),
+          mountPreset: vi.fn(async () => {}),
+        })),
+        resolveDefaultModel: vi.fn(async (presetId: string) =>
+          presetId === 'agy' ? 'gemini-4-neon' : 'gpt-6-astra',
+        ),
+        providerFor: (presetId: string) => `${presetId}-cli`,
+      } as unknown as RuntimeCatalog,
+      unbindRoute: vi.fn(async () => false),
+      sessionWebUrl: (sid: string) => `https://dsh.example.com/#session=${sid}`,
+      runTurn: vi.fn(async () => ''),
+    }
+
+    const replies: string[] = []
+    const send = async (
+      name: 'status' | 'model',
+      routeKey: string,
+      groupOverride = groupWithXhigh,
+    ) => {
+      await handleSlashCommand(host, {
+        bot,
+        group: groupOverride,
+        chatType: 'group',
+        chatId: 'oc_team',
+        senderOpenId: 'ou_member',
+        senderType: 'user',
+        command: { name, args: '' },
+        routeKey,
+        workingDir: dir,
+        workspaceName: '研发群',
+        reply: async (text) => {
+          replies.push(text)
+        },
+      })
+    }
+
+    // 1a. Live unpinned session on reasoningEfforts: [] model MUST NOT mix group's new `xhigh`
+    store.upsertBinding({
+      routeKey: 'cli_demo:oc_team:om_live_no_effort',
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      chatType: 'group',
+      chatId: 'oc_team',
+      workspaceName: '研发群',
+      sessionId: 'sess-live-no-effort',
+      agentPreset: 'agy',
+      model: 'fast-no-effort',
+      workingDir: dir,
+      trigger: 'mention',
+      createdAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+    })
+    registerLiveAgent('sess-live-no-effort', {
+      provider: 'agy-cli',
+      model: 'fast-no-effort',
+    })
+    await send('status', 'cli_demo:oc_team:om_live_no_effort')
+    expect(replies.at(-1)).toContain('模型：agy-cli/fast-no-effort\n')
+    expect(replies.at(-1)).not.toContain('xhigh')
+    await send('model', 'cli_demo:oc_team:om_live_no_effort')
+    expect(replies.at(-1)).toContain('当前模型：fast-no-effort\n')
+    expect(replies.at(-1)).not.toContain('当前模型：fast-no-effort (')
+    expect(replies.at(-1)).toContain('- fast-no-effort (Fast No Effort)  ← 当前')
+
+    // 1b. Live session whose model differs from binding.model MUST NOT inherit binding's effort
+    store.upsertBinding({
+      routeKey: 'cli_demo:oc_team:om_live_mismatch',
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      chatType: 'group',
+      chatId: 'oc_team',
+      workspaceName: '研发群',
+      sessionId: 'sess-live-mismatch',
+      agentPreset: 'agy',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'high',
+      workingDir: dir,
+      trigger: 'mention',
+      createdAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+    })
+    registerLiveAgent('sess-live-mismatch', {
+      provider: 'agy-cli',
+      model: 'fast-no-effort',
+    })
+    await send('status', 'cli_demo:oc_team:om_live_mismatch')
+    expect(replies.at(-1)).toContain('模型：agy-cli/fast-no-effort\n')
+    expect(replies.at(-1)).not.toContain('high')
+
+    // 1c. Live session with same model (case-insensitive) and empty selEffort preserves binding.reasoningEffort
+    store.upsertBinding({
+      routeKey: 'cli_demo:oc_team:om_live_same_case',
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      chatType: 'group',
+      chatId: 'oc_team',
+      workspaceName: '研发群',
+      sessionId: 'sess-live-same-case',
+      agentPreset: 'agy',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'high',
+      workingDir: dir,
+      trigger: 'mention',
+      createdAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+    })
+    registerLiveAgent('sess-live-same-case', {
+      provider: 'agy-cli',
+      model: 'Gemini-4-Neon',
+    })
+    await send('status', 'cli_demo:oc_team:om_live_same_case')
+    expect(replies.at(-1)).toContain('模型：agy-cli/Gemini-4-Neon (high)')
+
+    // 1d. Dormant unpinned session with bindModel = fast-no-effort (no bindEffort) MUST NOT inherit group's `xhigh`
+    store.upsertBinding({
+      routeKey: 'cli_demo:oc_team:om_dormant_no_effort',
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      chatType: 'group',
+      chatId: 'oc_team',
+      workspaceName: '研发群',
+      sessionId: 'sess-dormant-no-effort',
+      agentPreset: 'agy',
+      model: 'fast-no-effort',
+      workingDir: dir,
+      trigger: 'mention',
+      createdAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+    })
+    await send('status', 'cli_demo:oc_team:om_dormant_no_effort')
+    expect(replies.at(-1)).toContain('模型：fast-no-effort\n')
+    expect(replies.at(-1)).not.toContain('xhigh')
+    await send('model', 'cli_demo:oc_team:om_dormant_no_effort')
+    expect(replies.at(-1)).toContain('当前模型：fast-no-effort\n')
+    expect(replies.at(-1)).not.toContain('当前模型：fast-no-effort (')
+    expect(replies.at(-1)).toContain('- fast-no-effort (Fast No Effort)  ← 当前')
+
+    // 2a. Dormant unpinned session without bindModel MUST NOT inherit effective.model/effort after agentPreset drift
+    store.upsertBinding({
+      routeKey: 'cli_demo:oc_team:om_dormant_drift',
+      botId: bot.id,
+      larkAppId: bot.larkAppId,
+      chatType: 'group',
+      chatId: 'oc_team',
+      workspaceName: '研发群',
+      sessionId: 'sess-dormant-drift',
+      agentPreset: 'agy',
+      workingDir: dir,
+      trigger: 'mention',
+      createdAtMs: Date.now(),
+      lastActivityMs: Date.now(),
+    })
+    const presetDriftedGroup = store.upsertGroup({
+      ...groupWithXhigh,
+      agentPreset: 'codex',
+      runtimeProfileId: '',
+      model: 'gpt-6-astra',
+      reasoningEffort: 'xhigh',
+    })
+    await send('status', 'cli_demo:oc_team:om_dormant_drift', presetDriftedGroup)
+    expect(replies.at(-1)).toContain('模型：gemini-4-neon (默认 high)')
+    expect(replies.at(-1)).not.toContain('gpt-6-astra')
+    expect(replies.at(-1)).not.toContain('xhigh')
+    await send('model', 'cli_demo:oc_team:om_dormant_drift', presetDriftedGroup)
+    expect(replies.at(-1)).toContain('当前运行时：agy')
+    expect(replies.at(-1)).toContain('当前模型：gemini-4-neon (默认 high)')
+    expect(replies.at(-1)).not.toContain('gpt-6-astra')
+
+    // 2b. Dormant unpinned session without bindModel MUST NOT inherit effective.model/effort after runtimeProfileId drift
+    const profileDriftedGroup = store.upsertGroup({
+      ...groupWithXhigh,
+      agentPreset: 'agy',
+      runtimeProfileId: 'custom-proxy',
+      model: 'gemini-4-carbon',
+      reasoningEffort: 'xhigh',
+    })
+    await send('status', 'cli_demo:oc_team:om_dormant_drift', profileDriftedGroup)
+    expect(replies.at(-1)).toContain('模型：gemini-4-neon (默认 high)')
+    expect(replies.at(-1)).not.toContain('gemini-4-carbon')
+    expect(replies.at(-1)).not.toContain('xhigh')
+
+    // 2c. When preset & profile match and binding has no explicit model, inherit effective (model, effort) pairwise
+    await send('status', 'cli_demo:oc_team:om_dormant_drift', groupWithXhigh)
+    expect(replies.at(-1)).toContain('模型：gemini-4-neon (xhigh)')
+
+    store.close()
+  })
 })
