@@ -9,7 +9,7 @@ import {
   type LarkGroupConfig,
   type RecentContextImageRef,
 } from '@workmate/channel-lark'
-import { InboundMediaCache, type ImageRefTarget } from '../media-intake.js'
+import { InboundMediaCache } from '../media-intake.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
 import {
   buildRuntimeConcurrencyKey,
@@ -23,11 +23,8 @@ import {
 } from '../storage/collab-task-repo.js'
 import {
   formatUnsupportedSwarmMessage,
-  getLatestTeamModeEventSeq,
-  getUserTeamModeToggleEpoch,
   isExternalAgentLike,
   isSessionTeamModeEnabled,
-  setSessionTeamModeEnabled,
 } from '../swarm-mode.js'
 import { composeRestartRecoveryReminder } from '../turn-recovery.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
@@ -38,6 +35,16 @@ import {
   applyPinnedBindingRuntime,
   type TurnRoutingCoordinator,
 } from './routing-coordinator.js'
+import {
+  applyNativeTempSwarmToggle,
+  collectExtraImageTargets,
+  formatBatchInboundAuditSummary,
+  needsNativeTempSwarmToggle,
+  resolveBatchSwarmPolicy,
+  restoreNativeTempSwarmToggle,
+  type BatchSwarmPolicy,
+  type NativeTempTeamModeToggle,
+} from './turn-batch-helpers.js'
 import { createUserCancelAbortError } from './turn-cancel.js'
 import {
   assembleBatchExecutionEnvelope,
@@ -58,22 +65,121 @@ import {
   type ActiveTurnRecord,
   type DebouncedTurnRunOptions,
   type DisableCancelScope,
+  type ExecutingTurnContext,
   type InboundPipelineHost,
   type QueuedWorkerTurnItem,
   type RecoveryRunContext,
+  type TurnExecutionEnvelope,
   type TurnStateRegistry,
 } from './turn-state-registry.js'
 
-function collectExtraImageTargets(
-  debounced?: DebouncedTurnRunOptions,
-  recovery?: RecoveryRunContext,
-): readonly ImageRefTarget[] | undefined {
-  const fromDebounced = debounced?.extraImageTargets ?? []
-  const fromRecovery = recovery?.extraImageTargets ?? []
-  if (fromDebounced.length === 0 && fromRecovery.length === 0) return undefined
-  if (fromRecovery.length === 0) return fromDebounced
-  if (fromDebounced.length === 0) return fromRecovery
-  return [...fromRecovery, ...fromDebounced]
+export { resolveBatchSwarmPolicy, type BatchSwarmPolicy }
+
+type PreTurnCancelGuard = ReturnType<InboundTurnExecutor['createPreTurnCancelGuard']>
+type BatchCancelBinding = ReturnType<TurnStateRegistry['createBatchCancelBinding']>
+type BatchPromptContent = Awaited<ReturnType<InboundPayloadHydrator['buildBatchPrompt']>>
+type TurnCotControllerHandle = ReturnType<TurnReplyDelivery['createTurnCotController']>
+
+interface ExecuteRegisteredTurnOptions {
+  readonly bot: LarkBotConfig
+  readonly transport: LarkBotTransport
+  readonly msg: InboundLarkMessage
+  readonly decision: AgentDecision
+  readonly routedDecision: AgentDecision
+  readonly groupConfig: LarkGroupConfig | undefined
+  readonly routerConfig: ReturnType<typeof resolveEffectiveRouterConfig>
+  readonly resolvedChatName?: string
+  readonly traceId: string
+  readonly startedMs: number
+  readonly activeTurn: ActiveTurnRecord
+  readonly msgCancelController: AbortController
+  readonly mediaCache: InboundMediaCache
+  readonly cancelGuard: PreTurnCancelGuard
+  readonly senderName?: string
+  readonly prefetchedQuote?: Awaited<ReturnType<InboundMediaCache['prefetchQuotedMessage']>>
+  readonly recentContextImages?: readonly RecentContextImageRef[]
+  readonly triageNote?: string
+  readonly triageSessionId?: string
+  readonly recovery?: RecoveryRunContext
+  readonly debounced?: DebouncedTurnRunOptions
+  readonly originHuman?: PeerCollabOriginHuman
+}
+
+interface RegisteredTurnState {
+  trackedSessionId?: string
+  slotSessionId?: string
+  trackedRouteKey: string
+  boundDecision: AgentDecision
+  acquiredRef?: AcquiredAgent
+  leaderRegistered: boolean
+  releaseTurnSlot?: () => void
+  runtimeLease?: ConcurrencyLease
+  queueWaitFeedback?: QueuedTurnWaitFeedbackHandle
+  disposeBatchCancel?: () => void
+  finishBatch?: () => void
+  shouldDisposeEphemeral: boolean
+  shouldArchiveEphemeral: boolean
+  batchItems: readonly QueuedWorkerTurnItem[]
+}
+
+interface BatchCancellationHelpers {
+  readonly batchSize: number
+  readonly linkedCancel: BatchCancelBinding
+  readonly assertBatchNotCancelled: (pruneRecalled?: boolean) => void
+  readonly isSilenced: () => boolean
+  readonly isBatchCancelled: () => boolean
+}
+
+interface BatchExecutionSnapshot {
+  readonly acquired: AcquiredAgent
+  readonly batchItems: readonly QueuedWorkerTurnItem[]
+  readonly latestItem: QueuedWorkerTurnItem
+  readonly effectiveDecision: AgentDecision
+}
+
+interface ExecuteBatchAndDeliverOptions {
+  readonly turn: ExecuteRegisteredTurnOptions
+  readonly acquired: AcquiredAgent
+  readonly onAcquiredUpdated: (next: AcquiredAgent) => void
+  readonly getBatchItems: () => readonly QueuedWorkerTurnItem[]
+  readonly selfItem: QueuedWorkerTurnItem
+  readonly cancelHelpers: BatchCancellationHelpers
+  readonly clearBatchCancelDispose: () => void
+  readonly onRoutePromoted: (nextRouteKey: string) => void
+  readonly runtimeLease?: ConcurrencyLease
+  readonly queueWaitMs: number
+}
+
+function buildInitialQueuedTurnItem(options: ExecuteRegisteredTurnOptions): QueuedWorkerTurnItem {
+  const extraImageTargets = collectExtraImageTargets(options.debounced, options.recovery)
+  return {
+    msg: options.msg,
+    decision: options.routedDecision,
+    activeTurn: options.activeTurn,
+    cancelController: options.msgCancelController,
+    mediaCache: options.mediaCache,
+    ...(extraImageTargets ? { extraImageTargets } : {}),
+    ...(options.recentContextImages?.length
+      ? { recentContextImages: options.recentContextImages }
+      : {}),
+    ...(options.prefetchedQuote ? { prefetchedQuote: options.prefetchedQuote } : {}),
+    traceId: options.traceId,
+    ...(options.senderName ? { senderName: options.senderName } : {}),
+    ...(options.recovery?.handoffTurns ? { handoffTurns: options.recovery.handoffTurns } : {}),
+    ...(options.triageNote ? { triageNote: options.triageNote } : {}),
+    ...(options.originHuman ? { originHuman: options.originHuman } : {}),
+  }
+}
+
+function createRegisteredTurnState(options: ExecuteRegisteredTurnOptions): RegisteredTurnState {
+  return {
+    trackedRouteKey: options.routedDecision.routeKey,
+    boundDecision: options.routedDecision,
+    leaderRegistered: false,
+    shouldDisposeEphemeral: false,
+    shouldArchiveEphemeral: false,
+    batchItems: [buildInitialQueuedTurnItem(options)],
+  }
 }
 
 /**
@@ -330,344 +436,337 @@ export class InboundTurnExecutor {
     })
   }
 
-  private async executeRegisteredTurn(options: {
-    readonly bot: LarkBotConfig
-    readonly transport: LarkBotTransport
-    readonly msg: InboundLarkMessage
-    readonly decision: AgentDecision
-    readonly routedDecision: AgentDecision
-    readonly groupConfig: LarkGroupConfig | undefined
-    readonly routerConfig: ReturnType<typeof resolveEffectiveRouterConfig>
-    readonly resolvedChatName?: string
-    readonly traceId: string
-    readonly startedMs: number
-    readonly activeTurn: ActiveTurnRecord
-    readonly msgCancelController: AbortController
-    readonly mediaCache: InboundMediaCache
-    readonly cancelGuard: ReturnType<InboundTurnExecutor['createPreTurnCancelGuard']>
-    readonly senderName?: string
-    readonly prefetchedQuote?: Awaited<ReturnType<InboundMediaCache['prefetchQuotedMessage']>>
-    readonly recentContextImages?: readonly RecentContextImageRef[]
-    readonly triageNote?: string
-    readonly triageSessionId?: string
-    readonly recovery?: RecoveryRunContext
-    readonly debounced?: DebouncedTurnRunOptions
-    readonly originHuman?: PeerCollabOriginHuman
-  }): Promise<void> {
-    const {
-      bot,
-      transport,
-      msg,
-      decision,
-      routedDecision,
-      groupConfig,
-      routerConfig,
-      resolvedChatName,
-      traceId,
-      startedMs,
-      activeTurn,
-      msgCancelController,
-      mediaCache,
-      cancelGuard,
-      senderName,
-      prefetchedQuote,
-      recentContextImages,
-      triageNote,
-      triageSessionId,
-      recovery,
-      debounced,
-      originHuman,
-    } = options
-
-    let trackedSessionId: string | undefined
-    let slotSessionId: string | undefined
-    let trackedRouteKey = routedDecision.routeKey
-    let boundDecision: AgentDecision = routedDecision
-    let acquiredRef: AcquiredAgent | undefined
-    let leaderRegistered = false
-    let releaseTurnSlot: (() => void) | undefined
-    let runtimeLease: ConcurrencyLease | undefined
-    let queueWaitFeedback: QueuedTurnWaitFeedbackHandle | undefined
-    let disposeBatchCancel: (() => void) | undefined
-    let finishBatch: (() => void) | undefined
-    let shouldDisposeEphemeral = false
-    let shouldArchiveEphemeral = false
-    const extraImageTargets = collectExtraImageTargets(debounced, recovery)
-    let batchItems: readonly QueuedWorkerTurnItem[] = [
-      {
-        msg,
-        decision: routedDecision,
-        activeTurn,
-        cancelController: msgCancelController,
-        mediaCache,
-        ...(extraImageTargets ? { extraImageTargets } : {}),
-        ...(recentContextImages?.length ? { recentContextImages } : {}),
-        ...(prefetchedQuote ? { prefetchedQuote } : {}),
-        traceId,
-        ...(senderName ? { senderName } : {}),
-        ...(recovery?.handoffTurns ? { handoffTurns: recovery.handoffTurns } : {}),
-        ...(triageNote ? { triageNote } : {}),
-        ...(originHuman ? { originHuman } : {}),
-      },
-    ]
-
+  private async executeRegisteredTurn(options: ExecuteRegisteredTurnOptions): Promise<void> {
+    const state = createRegisteredTurnState(options)
     try {
-      const acquired = await this.host.sessions.acquireAgent(bot, msg, routedDecision, {
-        ...(recovery?.forceResumeSessionId
-          ? { forceResumeSessionId: recovery.forceResumeSessionId }
-          : {}),
-        ...(senderName ? { senderName } : {}),
-        signal: this.host.shutdownSignal,
-      })
-      recovery?.onSessionAcquired?.({
-        ...(recovery.previousSessionId ? { previousSessionId: recovery.previousSessionId } : {}),
-        acquiredSessionId: acquired.sessionId,
-        isNew: acquired.isNew,
-      })
-      acquiredRef = acquired
-      trackedSessionId = acquired.sessionId
-
-      const prepared = this.prepareBoundSessionItem({
-        msg,
-        decision,
-        routedDecision,
-        acquired,
-        activeTurn,
-        msgCancelController,
-        mediaCache,
-        traceId,
-        ...(senderName ? { senderName } : {}),
-        ...(prefetchedQuote ? { prefetchedQuote } : {}),
-        ...(recentContextImages ? { recentContextImages } : {}),
-        ...(triageNote ? { triageNote } : {}),
-        ...(triageSessionId ? { triageSessionId } : {}),
-        ...(recovery ? { recovery } : {}),
-        ...(debounced ? { debounced } : {}),
-        ...(originHuman ? { originHuman } : {}),
-        cancelGuard,
-      })
-      boundDecision = prepared.boundDecision
-      trackedRouteKey = prepared.trackedRouteKey
-      if (prepared.cancelled) {
-        shouldDisposeEphemeral = prepared.disposeEphemeral
-        shouldArchiveEphemeral = prepared.disposeEphemeral
-        return
-      }
-      this.recordCollabTaskSessionOnAcquire({
-        bot,
-        msg,
-        decision: boundDecision,
-        groupConfig,
-        acquired,
-        startedMs,
-        ...(senderName ? { senderName } : {}),
-        ...(originHuman ? { originHuman } : {}),
-      })
-      const { selfItem } = prepared
-      batchItems = [selfItem]
-
-      if (activeTurn.settled || this.host.isDisposed()) {
-        shouldDisposeEphemeral = acquired.disposeAfter
+      const bound = await this.acquireAndBindTurnSession(options, state)
+      if (!bound) return
+      if (await this.tryMidTurnSteerForSession(options, state, bound.acquired, bound.selfItem)) {
         return
       }
 
-      const steered = await attemptMidTurnSteer({
-        host: this.host,
-        registry: this.registry,
-        hydrator: this.hydrator,
-        bot,
-        transport,
-        msg,
-        decision: boundDecision,
-        acquired,
-        selfItem,
-        activeTurn,
-        ...(resolvedChatName ? { resolvedChatName } : {}),
-        isRecovery: Boolean(recovery),
-      })
-      if (steered) {
-        batchItems = []
-        return
-      }
+      const slotOutcome = await this.waitForSessionBatchSlot(
+        options,
+        state,
+        bound.acquired,
+        bound.selfItem,
+      )
+      if (!slotOutcome) return
 
-      slotSessionId = trackedSessionId
-      queueWaitFeedback = startQueuedTurnWaitFeedback({
-        transport,
-        msg,
-        decision: boundDecision,
-        activeTurn,
-        isDisposed: () => this.host.isDisposed(),
-        isAborted: () =>
-          activeTurn.settled ||
-          activeTurn.cancelledByRecall ||
-          activeTurn.cancelledByUser ||
-          Boolean(activeTurn.cancelledByDisable) ||
-          Boolean(cancelGuard.getSelfDisabledScope()) ||
-          cancelGuard.isSelfUserCancelled() ||
-          cancelGuard.isSelfRecalled(),
-      })
-      const slotOutcome = await this.acquireSessionBatchSlot({
-        bot,
-        msg,
-        boundDecision,
-        routerConfig,
-        trackedSessionId: slotSessionId,
-        trackedRouteKey,
-        acquired,
-        selfItem,
-        activeTurn,
-        msgCancelController,
-        cancelGuard,
-        ...(originHuman ? { originHuman } : {}),
-        onLeaderRegistered: () => {
-          leaderRegistered = true
+      const cancelHelpers = this.buildBatchCancellationHelpers(
+        options.bot.id,
+        () => state.batchItems,
+        (next) => {
+          state.batchItems = next
         },
+      )
+      state.disposeBatchCancel = cancelHelpers.linkedCancel.dispose
+
+      state.runtimeLease = await this.acquireRuntimeConcurrencyLease({
+        effectiveDecision: buildEffectiveBatchDecision(state.batchItems, bound.selfItem),
+        batchCancelSignal: cancelHelpers.linkedCancel.signal,
+        isBatchCancelled: cancelHelpers.isBatchCancelled,
+        assertBatchNotCancelled: cancelHelpers.assertBatchNotCancelled,
       })
-      if (slotOutcome.kind === 'follower') {
-        await queueWaitFeedback.stop()
-        batchItems = []
-        return
-      }
-      if (slotOutcome.kind === 'aborted') {
-        await queueWaitFeedback.stop()
-        batchItems = slotOutcome.orphanedItems
-        shouldDisposeEphemeral = slotOutcome.disposeEphemeral
-        shouldArchiveEphemeral = slotOutcome.archiveEphemeral
-        return
-      }
-
-      releaseTurnSlot = slotOutcome.release
-      finishBatch = slotOutcome.finishBatch
-      batchItems = slotOutcome.items
-      recovery?.onTurnSlotAcquired?.()
-
-      const assertBatchNotCancelled = (pruneRecalled = true): void => {
-        const check = this.registry.evaluateBatchCancellation(bot.id, batchItems, {
-          createUserCancelError: createUserCancelAbortError,
-          pruneRecalled,
-        })
-        if (check.abortedError) throw check.abortedError
-        batchItems = check.surviving
-      }
-      assertBatchNotCancelled(true)
-
-      const batchSize = batchItems.length
-      const linkedCancel = this.registry.createBatchCancelBinding(bot.id, () => batchItems)
-      disposeBatchCancel = linkedCancel.dispose
-      const isSilenced = () => batchItems.some((i) => i.activeTurn.silencedByControl)
-      const isBatchCancelled = () =>
-        linkedCancel.signal.aborted ||
-        Boolean(
-          this.registry.evaluateBatchCancellation(bot.id, batchItems, {
-            createUserCancelError: createUserCancelAbortError,
-            pruneRecalled: false,
-          }).abortedError,
-        )
-
-      runtimeLease = await this.acquireRuntimeConcurrencyLease({
-        effectiveDecision: buildEffectiveBatchDecision(batchItems, selfItem),
-        batchCancelSignal: linkedCancel.signal,
-        isBatchCancelled,
-        assertBatchNotCancelled,
-      })
-      await queueWaitFeedback.stop()
-      assertBatchNotCancelled(true)
+      await state.queueWaitFeedback?.stop()
+      cancelHelpers.assertBatchNotCancelled(true)
 
       const syncAcquired = (next: AcquiredAgent): void => {
-        acquiredRef = next
-        trackedSessionId = next.sessionId
+        state.acquiredRef = next
+        state.trackedSessionId = next.sessionId
       }
-
-      let activeAcquired = acquired
-      if (
-        typeof this.host.sessions.isAgentLive === 'function' &&
-        !this.host.sessions.isAgentLive(activeAcquired.sessionId, activeAcquired.agent)
-      ) {
-        activeAcquired = await this.reacquireEvictedAgent({
-          bot,
-          msg,
-          decision: boundDecision,
-          groupConfig,
-          previous: activeAcquired,
-          batchItems,
-          startedMs,
-          ...(senderName ? { senderName } : {}),
-          ...(originHuman ? { originHuman } : {}),
-          onAcquiredUpdated: syncAcquired,
-        })
-      }
-
+      const activeAcquired = await this.ensureInitialAgentLive(
+        options,
+        state,
+        bound.acquired,
+        syncAcquired,
+      )
       const settlement = await this.executeBatchAndDeliver({
-        bot,
-        transport,
-        msg,
-        groupConfig,
-        ...(resolvedChatName ? { resolvedChatName } : {}),
-        ...(senderName ? { senderName } : {}),
+        turn: options,
         acquired: activeAcquired,
         onAcquiredUpdated: syncAcquired,
-        getBatchItems: () => batchItems,
-        selfItem,
-        batchSize,
-        linkedCancel,
+        getBatchItems: () => state.batchItems,
+        selfItem: bound.selfItem,
+        cancelHelpers,
         clearBatchCancelDispose: () => {
-          disposeBatchCancel = undefined
+          state.disposeBatchCancel = undefined
         },
-        isSilenced,
-        isBatchCancelled,
-        assertBatchNotCancelled,
         onRoutePromoted: (nextRouteKey) => {
-          trackedRouteKey = nextRouteKey
+          state.trackedRouteKey = nextRouteKey
         },
-        ...(runtimeLease ? { runtimeLease } : {}),
-        ...(recovery ? { recovery } : {}),
-        ...(debounced ? { debounced } : {}),
-        ...(triageNote ? { triageNote } : {}),
-        ...(originHuman ? { originHuman } : {}),
-        startedMs,
-        queueWaitMs: Math.max(0, Math.round(slotOutcome.sessionWaitMs + (runtimeLease?.waitMs ?? 0))),
+        ...(state.runtimeLease ? { runtimeLease: state.runtimeLease } : {}),
+        queueWaitMs: Math.max(0, Math.round(slotOutcome.sessionWaitMs + (state.runtimeLease?.waitMs ?? 0))),
       })
-      shouldDisposeEphemeral = settlement.dispose
-      shouldArchiveEphemeral = settlement.archive
+      state.shouldDisposeEphemeral = settlement.dispose
+      state.shouldArchiveEphemeral = settlement.archive
     } catch (err) {
-      if (!(err instanceof TurnAbortedError)) {
-        this.routing.markTierTargetCooldown(
-          boundDecision.agentPreset,
-          boundDecision.runtimeProfileId,
-          boundDecision.model,
-        )
-      }
-      const failure = await this.delivery.handleBatchFailure({
-        bot,
-        transport,
-        msg,
-        decision: boundDecision,
-        ...(resolvedChatName ? { resolvedChatName } : {}),
-        activeTurn,
-        batchItems,
-        acquiredRef,
-        trackedSessionId,
-        err,
-      })
-      shouldDisposeEphemeral = failure.dispose
-      shouldArchiveEphemeral = failure.archive
+      await this.handleRegisteredTurnFailure(options, state, err)
     } finally {
-      await queueWaitFeedback?.stop()
-      await this.cleanupBatchTurnResources({
-        transport,
-        ...(disposeBatchCancel ? { disposeBatchCancel } : {}),
-        ...(runtimeLease ? { runtimeLease } : {}),
-        batchItems,
-        ...(finishBatch ? { finishBatch } : {}),
-        ...(slotSessionId ? { slotSessionId } : {}),
-        ...(trackedSessionId ? { trackedSessionId } : {}),
-        trackedRouteKey,
-        leaderRegistered,
-        shouldDisposeEphemeral,
-        shouldArchiveEphemeral,
-        ...(releaseTurnSlot ? { releaseTurnSlot } : {}),
-      })
+      await this.finalizeRegisteredTurn(options.transport, state)
     }
+  }
+
+  private async tryMidTurnSteerForSession(
+    options: ExecuteRegisteredTurnOptions,
+    state: RegisteredTurnState,
+    acquired: AcquiredAgent,
+    selfItem: QueuedWorkerTurnItem,
+  ): Promise<boolean> {
+    const steered = await attemptMidTurnSteer({
+      host: this.host,
+      registry: this.registry,
+      hydrator: this.hydrator,
+      bot: options.bot,
+      transport: options.transport,
+      msg: options.msg,
+      decision: state.boundDecision,
+      acquired,
+      selfItem,
+      activeTurn: options.activeTurn,
+      ...(options.resolvedChatName ? { resolvedChatName: options.resolvedChatName } : {}),
+      isRecovery: Boolean(options.recovery),
+    })
+    if (steered) {
+      state.batchItems = []
+    }
+    return steered
+  }
+
+  private async acquireAndBindTurnSession(
+    options: ExecuteRegisteredTurnOptions,
+    state: RegisteredTurnState,
+  ): Promise<{ readonly acquired: AcquiredAgent; readonly selfItem: QueuedWorkerTurnItem } | undefined> {
+    const acquired = await this.host.sessions.acquireAgent(
+      options.bot,
+      options.msg,
+      options.routedDecision,
+      {
+        ...(options.recovery?.forceResumeSessionId
+          ? { forceResumeSessionId: options.recovery.forceResumeSessionId }
+          : {}),
+        ...(options.senderName ? { senderName: options.senderName } : {}),
+        signal: this.host.shutdownSignal,
+      },
+    )
+    options.recovery?.onSessionAcquired?.({
+      ...(options.recovery.previousSessionId
+        ? { previousSessionId: options.recovery.previousSessionId }
+        : {}),
+      acquiredSessionId: acquired.sessionId,
+      isNew: acquired.isNew,
+    })
+    state.acquiredRef = acquired
+    state.trackedSessionId = acquired.sessionId
+
+    const prepared = this.prepareBoundSessionItem({
+      msg: options.msg,
+      decision: options.decision,
+      routedDecision: options.routedDecision,
+      acquired,
+      activeTurn: options.activeTurn,
+      msgCancelController: options.msgCancelController,
+      mediaCache: options.mediaCache,
+      traceId: options.traceId,
+      ...(options.senderName ? { senderName: options.senderName } : {}),
+      ...(options.prefetchedQuote ? { prefetchedQuote: options.prefetchedQuote } : {}),
+      ...(options.recentContextImages ? { recentContextImages: options.recentContextImages } : {}),
+      ...(options.triageNote ? { triageNote: options.triageNote } : {}),
+      ...(options.triageSessionId ? { triageSessionId: options.triageSessionId } : {}),
+      ...(options.recovery ? { recovery: options.recovery } : {}),
+      ...(options.debounced ? { debounced: options.debounced } : {}),
+      ...(options.originHuman ? { originHuman: options.originHuman } : {}),
+      cancelGuard: options.cancelGuard,
+    })
+    state.boundDecision = prepared.boundDecision
+    state.trackedRouteKey = prepared.trackedRouteKey
+    if (prepared.cancelled) {
+      state.shouldDisposeEphemeral = prepared.disposeEphemeral
+      state.shouldArchiveEphemeral = prepared.disposeEphemeral
+      return undefined
+    }
+    this.recordCollabTaskSessionOnAcquire({
+      bot: options.bot,
+      msg: options.msg,
+      decision: state.boundDecision,
+      groupConfig: options.groupConfig,
+      acquired,
+      startedMs: options.startedMs,
+      ...(options.senderName ? { senderName: options.senderName } : {}),
+      ...(options.originHuman ? { originHuman: options.originHuman } : {}),
+    })
+    state.batchItems = [prepared.selfItem]
+    if (options.activeTurn.settled || this.host.isDisposed()) {
+      state.shouldDisposeEphemeral = acquired.disposeAfter
+      return undefined
+    }
+    return { acquired, selfItem: prepared.selfItem }
+  }
+
+  private async waitForSessionBatchSlot(
+    options: ExecuteRegisteredTurnOptions,
+    state: RegisteredTurnState,
+    acquired: AcquiredAgent,
+    selfItem: QueuedWorkerTurnItem,
+  ): Promise<{ readonly sessionWaitMs: number } | undefined> {
+    const slotSessionId = state.trackedSessionId!
+    state.slotSessionId = slotSessionId
+    state.queueWaitFeedback = startQueuedTurnWaitFeedback({
+      transport: options.transport,
+      msg: options.msg,
+      decision: state.boundDecision,
+      activeTurn: options.activeTurn,
+      isDisposed: () => this.host.isDisposed(),
+      isAborted: () =>
+        options.activeTurn.settled ||
+        options.activeTurn.cancelledByRecall ||
+        options.activeTurn.cancelledByUser ||
+        Boolean(options.activeTurn.cancelledByDisable) ||
+        Boolean(options.cancelGuard.getSelfDisabledScope()) ||
+        options.cancelGuard.isSelfUserCancelled() ||
+        options.cancelGuard.isSelfRecalled(),
+    })
+    const slotOutcome = await this.acquireSessionBatchSlot({
+      bot: options.bot,
+      msg: options.msg,
+      boundDecision: state.boundDecision,
+      routerConfig: options.routerConfig,
+      trackedSessionId: slotSessionId,
+      trackedRouteKey: state.trackedRouteKey,
+      acquired,
+      selfItem,
+      activeTurn: options.activeTurn,
+      msgCancelController: options.msgCancelController,
+      cancelGuard: options.cancelGuard,
+      ...(options.originHuman ? { originHuman: options.originHuman } : {}),
+      onLeaderRegistered: () => {
+        state.leaderRegistered = true
+      },
+    })
+    if (slotOutcome.kind === 'follower') {
+      await state.queueWaitFeedback.stop()
+      state.batchItems = []
+      return undefined
+    }
+    if (slotOutcome.kind === 'aborted') {
+      await state.queueWaitFeedback.stop()
+      state.batchItems = slotOutcome.orphanedItems
+      state.shouldDisposeEphemeral = slotOutcome.disposeEphemeral
+      state.shouldArchiveEphemeral = slotOutcome.archiveEphemeral
+      return undefined
+    }
+    state.releaseTurnSlot = slotOutcome.release
+    state.finishBatch = slotOutcome.finishBatch
+    state.batchItems = slotOutcome.items
+    options.recovery?.onTurnSlotAcquired?.()
+    return { sessionWaitMs: slotOutcome.sessionWaitMs }
+  }
+
+  private buildBatchCancellationHelpers(
+    botId: string,
+    getBatchItems: () => readonly QueuedWorkerTurnItem[],
+    setBatchItems: (items: readonly QueuedWorkerTurnItem[]) => void,
+  ): BatchCancellationHelpers {
+    const assertBatchNotCancelled = (pruneRecalled = true): void => {
+      const check = this.registry.evaluateBatchCancellation(botId, getBatchItems(), {
+        createUserCancelError: createUserCancelAbortError,
+        pruneRecalled,
+      })
+      if (check.abortedError) throw check.abortedError
+      setBatchItems(check.surviving)
+    }
+    assertBatchNotCancelled(true)
+
+    const batchSize = getBatchItems().length
+    const linkedCancel = this.registry.createBatchCancelBinding(botId, getBatchItems)
+    const isSilenced = () => getBatchItems().some((i) => i.activeTurn.silencedByControl)
+    const isBatchCancelled = () =>
+      linkedCancel.signal.aborted ||
+      Boolean(
+        this.registry.evaluateBatchCancellation(botId, getBatchItems(), {
+          createUserCancelError: createUserCancelAbortError,
+          pruneRecalled: false,
+        }).abortedError,
+      )
+
+    return {
+      batchSize,
+      linkedCancel,
+      assertBatchNotCancelled,
+      isSilenced,
+      isBatchCancelled,
+    }
+  }
+
+  private async ensureInitialAgentLive(
+    options: ExecuteRegisteredTurnOptions,
+    state: RegisteredTurnState,
+    acquired: AcquiredAgent,
+    onAcquiredUpdated: (next: AcquiredAgent) => void,
+  ): Promise<AcquiredAgent> {
+    if (this.isAcquiredAgentLive(acquired)) {
+      return acquired
+    }
+    return await this.reacquireEvictedAgent({
+      bot: options.bot,
+      msg: options.msg,
+      decision: state.boundDecision,
+      ...(options.groupConfig ? { groupConfig: options.groupConfig } : {}),
+      previous: acquired,
+      batchItems: state.batchItems,
+      startedMs: options.startedMs,
+      ...(options.senderName ? { senderName: options.senderName } : {}),
+      ...(options.originHuman ? { originHuman: options.originHuman } : {}),
+      onAcquiredUpdated,
+    })
+  }
+
+  private async handleRegisteredTurnFailure(
+    options: ExecuteRegisteredTurnOptions,
+    state: RegisteredTurnState,
+    err: unknown,
+  ): Promise<void> {
+    if (!(err instanceof TurnAbortedError)) {
+      this.routing.markTierTargetCooldown(
+        state.boundDecision.agentPreset,
+        state.boundDecision.runtimeProfileId,
+        state.boundDecision.model,
+      )
+    }
+    const failure = await this.delivery.handleBatchFailure({
+      bot: options.bot,
+      transport: options.transport,
+      msg: options.msg,
+      decision: state.boundDecision,
+      ...(options.resolvedChatName ? { resolvedChatName: options.resolvedChatName } : {}),
+      activeTurn: options.activeTurn,
+      batchItems: state.batchItems,
+      acquiredRef: state.acquiredRef,
+      trackedSessionId: state.trackedSessionId,
+      err,
+    })
+    state.shouldDisposeEphemeral = failure.dispose
+    state.shouldArchiveEphemeral = failure.archive
+  }
+
+  private async finalizeRegisteredTurn(
+    transport: LarkBotTransport,
+    state: RegisteredTurnState,
+  ): Promise<void> {
+    await state.queueWaitFeedback?.stop()
+    await this.cleanupBatchTurnResources({
+      transport,
+      ...(state.disposeBatchCancel ? { disposeBatchCancel: state.disposeBatchCancel } : {}),
+      ...(state.runtimeLease ? { runtimeLease: state.runtimeLease } : {}),
+      batchItems: state.batchItems,
+      ...(state.finishBatch ? { finishBatch: state.finishBatch } : {}),
+      ...(state.slotSessionId ? { slotSessionId: state.slotSessionId } : {}),
+      ...(state.trackedSessionId ? { trackedSessionId: state.trackedSessionId } : {}),
+      trackedRouteKey: state.trackedRouteKey,
+      leaderRegistered: state.leaderRegistered,
+      shouldDisposeEphemeral: state.shouldDisposeEphemeral,
+      shouldArchiveEphemeral: state.shouldArchiveEphemeral,
+      ...(state.releaseTurnSlot ? { releaseTurnSlot: state.releaseTurnSlot } : {}),
+    })
   }
 
   private async acquireSessionBatchSlot(options: {
@@ -1384,315 +1483,332 @@ export class InboundTurnExecutor {
     return nextAcquired
   }
 
-  private async executeBatchAndDeliver(options: {
-    readonly bot: LarkBotConfig
-    readonly transport: LarkBotTransport
-    readonly msg: InboundLarkMessage
-    readonly groupConfig: LarkGroupConfig | undefined
-    readonly resolvedChatName?: string
-    readonly senderName?: string
-    readonly acquired: AcquiredAgent
-    readonly onAcquiredUpdated: (next: AcquiredAgent) => void
-    readonly getBatchItems: () => readonly QueuedWorkerTurnItem[]
-    readonly selfItem: QueuedWorkerTurnItem
-    readonly batchSize: number
-    readonly linkedCancel: ReturnType<TurnStateRegistry['createBatchCancelBinding']>
-    readonly clearBatchCancelDispose: () => void
-    readonly isSilenced: () => boolean
-    readonly isBatchCancelled: () => boolean
-    readonly assertBatchNotCancelled: (pruneRecalled?: boolean) => void
-    readonly onRoutePromoted: (nextRouteKey: string) => void
-    readonly runtimeLease?: ConcurrencyLease
-    readonly recovery?: RecoveryRunContext
-    readonly debounced?: DebouncedTurnRunOptions
-    readonly triageNote?: string
-    readonly originHuman?: PeerCollabOriginHuman
-    readonly startedMs: number
-    readonly queueWaitMs: number
-  }): Promise<{ readonly dispose: boolean; readonly archive: boolean }> {
-    const {
-      bot,
-      transport,
-      msg,
-      groupConfig,
-      resolvedChatName,
-      senderName,
-      acquired,
-      onAcquiredUpdated,
-      getBatchItems,
-      selfItem,
-      batchSize,
-      linkedCancel,
-      clearBatchCancelDispose,
-      isSilenced,
-      isBatchCancelled,
-      assertBatchNotCancelled,
-      onRoutePromoted,
-      runtimeLease,
-      recovery,
-      debounced,
-      triageNote,
-      originHuman,
-      startedMs,
-      queueWaitMs,
-    } = options
-    const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
-    let activeAcquired = acquired
-    let batchItems = getBatchItems()
-    let latestItem = batchItems[batchItems.length - 1] ?? selfItem
-    let effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
-
-    this.host.titleGuard.ensureCleanSessionTitle(
-      activeAcquired.agent.session,
-      latestItem.msg,
-      latestItem.decision.userText,
-      activeAcquired.isNew,
+  private isAcquiredAgentLive(acquired: AcquiredAgent): boolean {
+    return (
+      typeof this.host.sessions.isAgentLive !== 'function' ||
+      this.host.sessions.isAgentLive(acquired.sessionId, acquired.agent)
     )
+  }
 
-    const inboundBaseSummary = `${effectiveDecision.listenerName ? `监听「${effectiveDecision.listenerName}」` : effectiveDecision.trigger} → ${effectiveDecision.agentPreset} · ${effectiveDecision.workspaceName}`
-    const inboundTags = [
-      ...(recovery ? [`重启自动恢复 #${recovery.totalRecoveryAttempts}`] : []),
-      ...(debounced?.debouncedCount && debounced.debouncedCount > 1
-        ? [`防抖合并 ${debounced.debouncedCount} 条消息`]
-        : []),
-      ...(triageNote ? [triageNote] : []),
-      ...(batchSize > 1 ? [`合并 ${batchSize} 条排队消息`] : []),
-      ...(runtimeLease && runtimeLease.waitMs >= 1_000
-        ? [`并发排队 ${Math.round(runtimeLease.waitMs / 1000)}s`]
-        : []),
-    ]
-    this.host.store.recordEvent({
-      botId: bot.id,
-      chatId: msg.chatId,
-      ...chatName,
-      routeKey: effectiveDecision.routeKey,
-      sessionId: activeAcquired.sessionId,
-      traceId: latestItem.traceId,
-      kind: 'inbound',
-      summary:
-        inboundTags.length > 0
-          ? `${inboundBaseSummary}（${inboundTags.join('；')}）`
-          : inboundBaseSummary,
+  private refreshBatchSnapshot(
+    acquired: AcquiredAgent,
+    getBatchItems: () => readonly QueuedWorkerTurnItem[],
+    selfItem: QueuedWorkerTurnItem,
+    fallbackLatestItem: QueuedWorkerTurnItem = selfItem,
+  ): BatchExecutionSnapshot {
+    const batchItems = getBatchItems()
+    const latestItem = batchItems[batchItems.length - 1] ?? fallbackLatestItem
+    const effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
+    return { acquired, batchItems, latestItem, effectiveDecision }
+  }
+
+  private recordBatchInboundAudit(
+    options: ExecuteBatchAndDeliverOptions,
+    snapshot: BatchExecutionSnapshot,
+  ): void {
+    const { turn } = options
+    const summary = formatBatchInboundAuditSummary({
+      effectiveDecision: snapshot.effectiveDecision,
+      batchSize: options.cancelHelpers.batchSize,
+      ...(options.runtimeLease ? { runtimeLease: options.runtimeLease } : {}),
+      ...(turn.recovery ? { recovery: turn.recovery } : {}),
+      ...(turn.debounced ? { debounced: turn.debounced } : {}),
+      ...(turn.triageNote ? { triageNote: turn.triageNote } : {}),
     })
+    this.host.store.recordEvent({
+      botId: turn.bot.id,
+      chatId: turn.msg.chatId,
+      ...(turn.resolvedChatName ? { chatName: turn.resolvedChatName } : {}),
+      routeKey: snapshot.effectiveDecision.routeKey,
+      sessionId: snapshot.acquired.sessionId,
+      traceId: snapshot.latestItem.traceId,
+      kind: 'inbound',
+      summary,
+    })
+  }
 
-    const initialOneShotSwarm = effectiveDecision.swarmMode === 'one-shot'
-    const initialPeerCollabSuppress =
-      effectiveDecision.trigger === 'peer-collab' && !initialOneShotSwarm
-    const initialSwarmCap = this.host.runtimes.getSwarmCapability?.(effectiveDecision.agentPreset)
-    const initialSessionTeamEnabled = isSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent)
-    const initialEffectiveSwarmActive =
-      (initialOneShotSwarm || (initialSessionTeamEnabled && !initialPeerCollabSuppress)) &&
-      initialSwarmCap?.supported !== false
-    const leadingSlashCommand =
-      initialEffectiveSwarmActive && initialSwarmCap?.requiresLeadingSlashPrompt
-        ? '/swarm'
-        : undefined
-
-    const content = await this.hydrator.buildBatchPrompt(
-      bot,
-      transport,
-      batchItems,
-      effectiveDecision,
-      activeAcquired.isNew,
-      resolvedChatName,
-      activeAcquired.sessionId,
-      activeAcquired.agent.session,
-      leadingSlashCommand ? { leadingSlashCommand } : undefined,
+  private async hydrateBatchPrompt(
+    options: ExecuteBatchAndDeliverOptions,
+    snapshot: BatchExecutionSnapshot,
+  ): Promise<
+    | { readonly aborted: true; readonly dispose: boolean; readonly archive: boolean }
+    | { readonly aborted: false; readonly content: BatchPromptContent; readonly snapshot: BatchExecutionSnapshot }
+  > {
+    const { turn } = options
+    this.host.titleGuard.ensureCleanSessionTitle(
+      snapshot.acquired.agent.session,
+      snapshot.latestItem.msg,
+      snapshot.latestItem.decision.userText,
+      snapshot.acquired.isNew,
     )
-    assertBatchNotCancelled(true)
-    batchItems = getBatchItems()
-    latestItem = batchItems[batchItems.length - 1] ?? latestItem
-    effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
-    if (batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
-      return { dispose: activeAcquired.disposeAfter, archive: false }
-    }
+    this.recordBatchInboundAudit(options, snapshot)
 
-    // Final synchronous live-agent guard right after async prompt hydration: if a
-    // hot-reload upgrade recycled or disposed the idle agent during `buildBatchPrompt`,
-    // re-acquire before synchronously invoking `agent.followup()` with zero `await` gap.
+    const initialSwarmPolicy = resolveBatchSwarmPolicy({
+      decision: snapshot.effectiveDecision,
+      swarmCap: this.host.runtimes.getSwarmCapability?.(snapshot.effectiveDecision.agentPreset),
+      sessionTeamEnabled: isSessionTeamModeEnabled(this.host.ctx, snapshot.acquired.agent),
+    })
+    const content = await this.hydrator.buildBatchPrompt(
+      turn.bot,
+      turn.transport,
+      snapshot.batchItems,
+      snapshot.effectiveDecision,
+      snapshot.acquired.isNew,
+      turn.resolvedChatName,
+      snapshot.acquired.sessionId,
+      snapshot.acquired.agent.session,
+      initialSwarmPolicy.leadingSlashCommand
+        ? { leadingSlashCommand: initialSwarmPolicy.leadingSlashCommand }
+        : undefined,
+    )
+    options.cancelHelpers.assertBatchNotCancelled(true)
+    const refreshed = this.refreshBatchSnapshot(
+      snapshot.acquired,
+      options.getBatchItems,
+      options.selfItem,
+      snapshot.latestItem,
+    )
+    if (refreshed.batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
+      return { aborted: true, dispose: refreshed.acquired.disposeAfter, archive: false }
+    }
+    return { aborted: false, content, snapshot: refreshed }
+  }
+
+  private async ensureLiveBatchAgent(
+    options: ExecuteBatchAndDeliverOptions,
+    initialSnapshot: BatchExecutionSnapshot,
+  ): Promise<
+    | { readonly aborted: true; readonly dispose: boolean; readonly archive: boolean }
+    | { readonly aborted: false; readonly snapshot: BatchExecutionSnapshot }
+  > {
+    const { turn } = options
+    let snapshot = initialSnapshot
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (
-        typeof this.host.sessions.isAgentLive !== 'function' ||
-        this.host.sessions.isAgentLive(activeAcquired.sessionId, activeAcquired.agent)
-      ) {
+      if (attempt > 0 && this.isAcquiredAgentLive(snapshot.acquired)) {
         break
       }
-      const prevSessionId = activeAcquired.sessionId
-      activeAcquired = await this.reacquireEvictedAgent({
-        bot,
-        msg: latestItem.msg,
-        decision: effectiveDecision,
-        groupConfig,
-        previous: activeAcquired,
-        batchItems,
-        startedMs,
-        ...(senderName ? { senderName } : {}),
-        ...(originHuman ? { originHuman } : {}),
-        onAcquiredUpdated,
+      const prevSessionId = snapshot.acquired.sessionId
+      const reacquired = await this.reacquireEvictedAgent({
+        bot: turn.bot,
+        msg: snapshot.latestItem.msg,
+        decision: snapshot.effectiveDecision,
+        ...(turn.groupConfig ? { groupConfig: turn.groupConfig } : {}),
+        previous: snapshot.acquired,
+        batchItems: snapshot.batchItems,
+        startedMs: turn.startedMs,
+        ...(turn.senderName ? { senderName: turn.senderName } : {}),
+        ...(turn.originHuman ? { originHuman: turn.originHuman } : {}),
+        onAcquiredUpdated: options.onAcquiredUpdated,
       })
-      assertBatchNotCancelled(true)
-      batchItems = getBatchItems()
-      latestItem = batchItems[batchItems.length - 1] ?? latestItem
-      effectiveDecision = buildEffectiveBatchDecision(batchItems, selfItem)
-      if (batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
-        return { dispose: activeAcquired.disposeAfter, archive: false }
+      options.cancelHelpers.assertBatchNotCancelled(true)
+      snapshot = this.refreshBatchSnapshot(
+        reacquired,
+        options.getBatchItems,
+        options.selfItem,
+        snapshot.latestItem,
+      )
+      if (snapshot.batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
+        return { aborted: true, dispose: snapshot.acquired.disposeAfter, archive: false }
       }
-      if (activeAcquired.sessionId !== prevSessionId) {
+      if (snapshot.acquired.sessionId !== prevSessionId) {
         this.host.titleGuard.ensureCleanSessionTitle(
-          activeAcquired.agent.session,
-          latestItem.msg,
-          latestItem.decision.userText,
-          activeAcquired.isNew,
+          snapshot.acquired.agent.session,
+          snapshot.latestItem.msg,
+          snapshot.latestItem.decision.userText,
+          snapshot.acquired.isNew,
         )
       }
     }
+    return { aborted: false, snapshot }
+  }
 
+  private setupBatchTurnContext(
+    options: ExecuteBatchAndDeliverOptions,
+    snapshot: BatchExecutionSnapshot,
+  ): {
+    readonly envelope: TurnExecutionEnvelope
+    readonly unregisterExecCtx: () => void
+    readonly cotController?: TurnCotControllerHandle
+  } {
+    const { turn } = options
     const envelope = assembleBatchExecutionEnvelope({
-      bot,
-      batchItems,
-      latestItem,
-      effectiveDecision,
-      ...(resolvedChatName ? { resolvedChatName } : {}),
-      cancelSignal: linkedCancel.signal,
-      fallbackOriginForItem: (bi) => (bi === selfItem ? originHuman : undefined),
-      ...(recovery?.originHumanConflict ? { forceOriginHumanConflict: true } : {}),
-      ...(recovery?.batchSourceMsgs?.length ? { extraSourceMsgs: recovery.batchSourceMsgs } : {}),
+      bot: turn.bot,
+      batchItems: snapshot.batchItems,
+      latestItem: snapshot.latestItem,
+      effectiveDecision: snapshot.effectiveDecision,
+      ...(turn.resolvedChatName ? { resolvedChatName: turn.resolvedChatName } : {}),
+      cancelSignal: options.cancelHelpers.linkedCancel.signal,
+      fallbackOriginForItem: (bi) => (bi === options.selfItem ? turn.originHuman : undefined),
+      ...(turn.recovery?.originHumanConflict ? { forceOriginHumanConflict: true } : {}),
+      ...(turn.recovery?.batchSourceMsgs?.length
+        ? { extraSourceMsgs: turn.recovery.batchSourceMsgs }
+        : {}),
       resolveCanonicalUnionId: (query) =>
         this.host.identity?.resolveCanonicalMemberId(query).unionId,
     })
-    const { executingTurnCtx } = envelope
     const unregisterExecCtx = this.registry.registerExecutingTurnContext(
-      activeAcquired.sessionId,
-      executingTurnCtx,
+      snapshot.acquired.sessionId,
+      envelope.executingTurnCtx,
     )
-    const cotController = isEligibleForNativeCot(effectiveDecision)
+    const cotController = isEligibleForNativeCot(snapshot.effectiveDecision)
       ? this.delivery.createTurnCotController({
-          bot,
-          transport,
-          msg: latestItem.msg,
-          decision: effectiveDecision,
-          activeTurn: latestItem.activeTurn,
-          sessionId: activeAcquired.sessionId,
-          session: activeAcquired.agent.session,
-          canPublish: () => !isSilenced() && !isBatchCancelled() && !this.host.isDisposed(),
+          bot: turn.bot,
+          transport: turn.transport,
+          msg: snapshot.latestItem.msg,
+          decision: snapshot.effectiveDecision,
+          activeTurn: snapshot.latestItem.activeTurn,
+          sessionId: snapshot.acquired.sessionId,
+          session: snapshot.acquired.agent.session,
+          canPublish: () =>
+            !options.cancelHelpers.isSilenced() &&
+            !options.cancelHelpers.isBatchCancelled() &&
+            !this.host.isDisposed(),
         })
       : undefined
     if (cotController) {
-      latestItem.activeTurn.cotController = cotController
+      snapshot.latestItem.activeTurn.cotController = cotController
+    }
+    return {
+      envelope,
+      unregisterExecCtx,
+      ...(cotController ? { cotController } : {}),
+    }
+  }
+
+  private async runBatchTurnWithNativeSwarmGuard(
+    options: ExecuteBatchAndDeliverOptions,
+    snapshot: BatchExecutionSnapshot,
+    content: BatchPromptContent,
+    executingTurnCtx: ExecutingTurnContext,
+    cotController: TurnCotControllerHandle | undefined,
+  ): Promise<{ readonly replyText: string; readonly execMs: number }> {
+    const { turn } = options
+    const execStartedMs = Date.now()
+    const isExternalAgent = isExternalAgentLike(snapshot.acquired.agent)
+    const swarmPolicy = resolveBatchSwarmPolicy({
+      decision: snapshot.effectiveDecision,
+      swarmCap: this.host.runtimes.getSwarmCapability?.(snapshot.effectiveDecision.agentPreset),
+      sessionTeamEnabled: isExternalAgent
+        ? false
+        : isSessionTeamModeEnabled(this.host.ctx, snapshot.acquired.agent),
+    })
+    let nativeTempToggle: NativeTempTeamModeToggle | undefined
+
+    try {
+      if (!isExternalAgent && needsNativeTempSwarmToggle(swarmPolicy)) {
+        nativeTempToggle = await applyNativeTempSwarmToggle(
+          this.host.ctx,
+          snapshot.acquired.agent,
+          swarmPolicy,
+        )
+      }
+      const turnHooks = createTurnExecutionHooks({
+        host: this.host,
+        registry: this.registry,
+        delivery: this.delivery,
+        bot: turn.bot,
+        transport: turn.transport,
+        decision: snapshot.effectiveDecision,
+        sessionId: snapshot.acquired.sessionId,
+        session: snapshot.acquired.agent.session,
+        batchItems: snapshot.batchItems,
+        latestItem: snapshot.latestItem,
+        executingTurnCtx,
+        cancelSignal: options.cancelHelpers.linkedCancel.signal,
+        ...(cotController ? { cotController } : {}),
+        isSilenced: options.cancelHelpers.isSilenced,
+        isBatchCancelled: options.cancelHelpers.isBatchCancelled,
+        onRoutePromoted: options.onRoutePromoted,
+        onUserMessageSubmitted: (userMessageId) => {
+          for (const item of snapshot.batchItems) {
+            item.activeTurn.sessionId = snapshot.acquired.sessionId
+            item.activeTurn.userMessageId = userMessageId
+            this.registry.persistActiveTurn(item.activeTurn)
+          }
+        },
+      })
+      const replyText = await runTurnAndCollectReply(
+        this.host.ctx,
+        snapshot.acquired.agent,
+        content,
+        {
+          ...turnHooks,
+          ...(isExternalAgent && swarmPolicy.isOneShotSwarm
+            ? { swarmMode: 'one-shot' as const }
+            : {}),
+          ...(isExternalAgent && swarmPolicy.isPeerCollabSuppress
+            ? { suppressSessionSwarm: true }
+            : {}),
+        },
+      )
+      return { replyText, execMs: Math.max(0, Date.now() - execStartedMs) }
+    } finally {
+      if (nativeTempToggle) {
+        await restoreNativeTempSwarmToggle(this.host.ctx, snapshot.acquired.agent, nativeTempToggle)
+      }
+      options.cancelHelpers.linkedCancel.dispose()
+      options.clearBatchCancelDispose()
+    }
+  }
+
+  private async executeBatchAndDeliver(
+    options: ExecuteBatchAndDeliverOptions,
+  ): Promise<{ readonly dispose: boolean; readonly archive: boolean }> {
+    const { turn } = options
+    const initialSnapshot = this.refreshBatchSnapshot(
+      options.acquired,
+      options.getBatchItems,
+      options.selfItem,
+    )
+    const hydrated = await this.hydrateBatchPrompt(options, initialSnapshot)
+    if (hydrated.aborted) {
+      return { dispose: hydrated.dispose, archive: hydrated.archive }
     }
 
-    const execStartedMs = Date.now()
-    let replyText: string
-    let execMs = 0
-    try {
-      const isOneShotSwarm = effectiveDecision.swarmMode === 'one-shot'
-      const isPeerCollabSuppress =
-        effectiveDecision.trigger === 'peer-collab' && !isOneShotSwarm
-      const finalSwarmCap = this.host.runtimes.getSwarmCapability?.(effectiveDecision.agentPreset)
-      const isExternalAgent = isExternalAgentLike(activeAcquired.agent)
-      let nativeTempToggle:
-        | { readonly restoreTo: boolean; readonly seq?: number; readonly userEpoch: number }
-        | undefined
-
-      try {
-        if (!isExternalAgent) {
-          const teamEnabledNow = isSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent)
-          if (isOneShotSwarm && !teamEnabledNow && finalSwarmCap?.supported !== false) {
-            const userEpoch = getUserTeamModeToggleEpoch(activeAcquired.agent.session)
-            await setSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent, true)
-            const seq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
-            nativeTempToggle = {
-              restoreTo: false,
-              ...(seq !== undefined ? { seq } : {}),
-              userEpoch,
-            }
-          } else if (isPeerCollabSuppress && teamEnabledNow) {
-            const userEpoch = getUserTeamModeToggleEpoch(activeAcquired.agent.session)
-            await setSessionTeamModeEnabled(this.host.ctx, activeAcquired.agent, false)
-            const seq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
-            nativeTempToggle = {
-              restoreTo: true,
-              ...(seq !== undefined ? { seq } : {}),
-              userEpoch,
-            }
-          }
-        }
-        const turnHooks = createTurnExecutionHooks({
-          host: this.host,
-          registry: this.registry,
-          delivery: this.delivery,
-          bot,
-          transport,
-          decision: effectiveDecision,
-          sessionId: activeAcquired.sessionId,
-          session: activeAcquired.agent.session,
-          batchItems,
-          latestItem,
-          executingTurnCtx,
-          cancelSignal: linkedCancel.signal,
-          ...(cotController ? { cotController } : {}),
-          isSilenced,
-          isBatchCancelled,
-          onRoutePromoted,
-          onUserMessageSubmitted: (userMessageId) => {
-            for (const item of batchItems) {
-              item.activeTurn.sessionId = activeAcquired.sessionId
-              item.activeTurn.userMessageId = userMessageId
-              this.registry.persistActiveTurn(item.activeTurn)
-            }
-          },
-        })
-        replyText = await runTurnAndCollectReply(
-          this.host.ctx,
-          activeAcquired.agent,
-          content,
-          {
-            ...turnHooks,
-            ...(isExternalAgent && isOneShotSwarm ? { swarmMode: 'one-shot' as const } : {}),
-            ...(isExternalAgent && isPeerCollabSuppress ? { suppressSessionSwarm: true } : {}),
-          },
-        )
-        execMs = Math.max(0, Date.now() - execStartedMs)
-      } finally {
-        if (nativeTempToggle) {
-          const latestSeq = getLatestTeamModeEventSeq(activeAcquired.agent.session)
-          const latestUserEpoch = getUserTeamModeToggleEpoch(activeAcquired.agent.session)
-          if (
-            latestSeq === nativeTempToggle.seq &&
-            latestUserEpoch === nativeTempToggle.userEpoch
-          ) {
-            await setSessionTeamModeEnabled(
-              this.host.ctx,
-              activeAcquired.agent,
-              nativeTempToggle.restoreTo,
-            ).catch(() => {})
-          }
-        }
-        linkedCancel.dispose()
-        clearBatchCancelDispose()
+    let snapshot = hydrated.snapshot
+    // Final synchronous live-agent guard right after async prompt hydration: only await
+    // re-acquisition when evicted so the common live path enters `agent.followup()` with zero await gap.
+    if (!this.isAcquiredAgentLive(snapshot.acquired)) {
+      const liveOutcome = await this.ensureLiveBatchAgent(options, snapshot)
+      if (liveOutcome.aborted) {
+        return { dispose: liveOutcome.dispose, archive: liveOutcome.archive }
       }
+      snapshot = liveOutcome.snapshot
+    }
 
-      await this.delivery.closeBatchCot(
-        batchItems,
-        envelope.resolveCotCloseStatus(isBatchCancelled(), replyText),
-        isBatchCancelled() ? { notice: '执行已取消' } : {},
+    const { envelope, unregisterExecCtx, cotController } = this.setupBatchTurnContext(
+      options,
+      snapshot,
+    )
+    try {
+      const { replyText, execMs } = await this.runBatchTurnWithNativeSwarmGuard(
+        options,
+        snapshot,
+        hydrated.content,
+        envelope.executingTurnCtx,
+        cotController,
       )
-
+      const batchCancelled = options.cancelHelpers.isBatchCancelled()
+      await this.delivery.closeBatchCot(
+        snapshot.batchItems,
+        envelope.resolveCotCloseStatus(batchCancelled, replyText),
+        batchCancelled ? { notice: '执行已取消' } : {},
+      )
       const liveExecCtx =
-        this.registry.getExecutingTurnContext(activeAcquired.sessionId) ?? executingTurnCtx
+        this.registry.getExecutingTurnContext(snapshot.acquired.sessionId) ??
+        envelope.executingTurnCtx
       const handoffOriginHuman = extractOriginHumanFromExecutingContext(liveExecCtx)
-
       return await this.delivery.settleBatchReply({
-        bot,
-        transport,
-        groupConfig,
-        ...(resolvedChatName ? { resolvedChatName } : {}),
-        acquired: activeAcquired,
-        batchItems,
-        effectiveDecision,
+        bot: turn.bot,
+        transport: turn.transport,
+        groupConfig: turn.groupConfig,
+        ...(turn.resolvedChatName ? { resolvedChatName: turn.resolvedChatName } : {}),
+        acquired: snapshot.acquired,
+        batchItems: snapshot.batchItems,
+        effectiveDecision: snapshot.effectiveDecision,
         replyText,
-        startedMs,
-        queueWaitMs,
+        startedMs: turn.startedMs,
+        queueWaitMs: options.queueWaitMs,
         execMs,
         ...(handoffOriginHuman ? { originHuman: handoffOriginHuman } : {}),
       })
