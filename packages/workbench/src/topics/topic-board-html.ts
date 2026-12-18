@@ -352,6 +352,7 @@ const BOARD_PAGE_CLIENT_SCRIPT = `
           btn.onclick = function () {
             if (state.status === t.key) return;
             state.status = t.key;
+            render();
             fetchLatest();
           };
           tabsEl.appendChild(btn);
@@ -402,8 +403,16 @@ const BOARD_PAGE_CLIENT_SCRIPT = `
       }
 
       var searchTimer = null;
+      var requestSeq = 0;
+      var activeController = null;
       function fetchLatest() {
-        if (state.loading) return;
+        var seq = ++requestSeq;
+        if (activeController) {
+          try { activeController.abort(); } catch (e) {}
+          activeController = null;
+        }
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        activeController = controller;
         state.loading = true;
         refreshBtn.disabled = true;
         errEl.style.display = 'none';
@@ -412,11 +421,14 @@ const BOARD_PAGE_CLIENT_SCRIPT = `
         params.set('ticket', boot.ticket);
         if (state.status !== 'all') params.set('status', state.status);
         if (state.query.trim()) params.set('q', state.query.trim());
-        fetch(boot.apiPath + '?' + params.toString(), { credentials: 'omit' })
+        var fetchOpts = { credentials: 'omit' };
+        if (controller) fetchOpts.signal = controller.signal;
+        fetch(boot.apiPath + '?' + params.toString(), fetchOpts)
           .then(function (r) {
             return r.json().then(function (j) { return { ok: r.ok, json: j }; });
           })
           .then(function (res) {
+            if (seq !== requestSeq) return;
             if (!res.ok || !res.json || res.json.ok === false) {
               throw new Error((res.json && res.json.error) || '加载失败');
             }
@@ -424,10 +436,13 @@ const BOARD_PAGE_CLIENT_SCRIPT = `
             render();
           })
           .catch(function (err) {
+            if (seq !== requestSeq || (err && err.name === 'AbortError')) return;
             errEl.textContent = '刷新失败：' + (err && err.message ? err.message : '请稍后重试');
             errEl.style.display = 'block';
           })
           .finally(function () {
+            if (seq !== requestSeq) return;
+            activeController = null;
             state.loading = false;
             refreshBtn.disabled = false;
           });

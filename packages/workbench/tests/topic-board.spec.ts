@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { runInNewContext } from 'node:vm'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   LarkBotConfigSchema,
@@ -14,7 +15,12 @@ import {
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
-import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
+import {
+  createLarkHttpHandler,
+  dispatchLarkApiRequest,
+  type ConnectionAdmitter,
+} from '../src/http-api.js'
+import type { ExecutingTurnContext } from '../src/inbound/turn-state-registry.js'
 import type { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { LarkSessionViewerService } from '../src/session-viewer.js'
 import { handleSlashCommand, type SlashCommandHost } from '../src/slash-commands.js'
@@ -22,6 +28,7 @@ import { BridgeDatabase } from '../src/storage/database.js'
 import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 import { TopicBoardRepo } from '../src/storage/topic-board-repo.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { renderChatBoardHtml } from '../src/topics/topic-board-html.js'
 import {
   DEFAULT_BOARD_ROLL_AGE_MS,
   TopicBoardService,
@@ -984,5 +991,580 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
     } finally {
       await new Promise<void>((r) => server.close(() => r()))
     }
+  })
+
+  it('enforces console_admin policy on all 4 topic write/sync routes while keeping GET /topics owner_or_cli', async () => {
+    const dir = createTempDir()
+    const store = new LarkBridgeStore(dir)
+    const adminBot = makeBot({
+      id: 'bot_admin',
+      larkAppId: 'cli_admin',
+      adminUsers: ['ou_human_admin'],
+      adminCliControlEnabled: true,
+    })
+    const plainBot = makeBot({
+      id: 'bot_plain',
+      larkAppId: 'cli_plain',
+      adminUsers: ['ou_human_admin'],
+      adminCliControlEnabled: false,
+    })
+    store.upsertBot(adminBot)
+    store.upsertBot(plainBot)
+    store.upsertGroup({ botId: adminBot.id, chatId: 'oc_team', chatName: '开发群', enabled: true })
+    store.topicRepo.upsertTopic({
+      chatId: 'oc_team',
+      topicAnchor: 'om_t_1',
+      rootMessageId: 'om_t_1',
+      ownerBotId: adminBot.id,
+      title: '原始标题',
+      status: 'active',
+      nowMs: Date.now(),
+    })
+
+    const ctx = makeMockCtx()
+    const mockTransport = createMockBoardTransport()
+    const topicService = new TopicService({ ctx, store, getTransport: () => mockTransport.transport })
+    const viewer = new TopicBoardViewerService(store)
+    const boardService = new TopicBoardService({
+      ctx,
+      store,
+      topics: topicService,
+      getTransport: () => mockTransport.transport,
+      getAdvertisedWebOrigin: () => 'https://workmate.example.com',
+      sessionWebUrl: (sid) => `https://workmate.example.com/#session=${sid}`,
+      buildPublicBoardUrl: (o, cid) => viewer.buildBoardUrl(o, cid),
+    })
+
+    const executingTurns = new Map<string, ExecutingTurnContext>([
+      [
+        'sess_plain',
+        {
+          botId: plainBot.id,
+          larkAppId: plainBot.larkAppId,
+          chatId: 'oc_team',
+          chatType: 'group',
+          trigger: 'mention',
+          senderOpenId: 'ou_human_admin',
+          senderType: 'user',
+          batchAllHuman: true,
+          batchSenderOpenIds: ['ou_human_admin'],
+          routeKey: `${plainBot.larkAppId}:oc_team:om_1`,
+          messageId: 'om_1',
+          replyMode: 'new-topic',
+          replyInThread: true,
+        },
+      ],
+      [
+        'sess_admin',
+        {
+          botId: adminBot.id,
+          larkAppId: adminBot.larkAppId,
+          chatId: 'oc_team',
+          chatType: 'group',
+          trigger: 'mention',
+          senderOpenId: 'ou_human_admin',
+          senderType: 'user',
+          batchAllHuman: true,
+          batchSenderOpenIds: ['ou_human_admin'],
+          routeKey: `${adminBot.larkAppId}:oc_team:om_2`,
+          messageId: 'om_2',
+          replyMode: 'new-topic',
+          replyInThread: true,
+        },
+      ],
+    ])
+
+    const fakeManager = {
+      store,
+      topics: topicService,
+      topicBoard: boardService,
+      inbound: {
+        getExecutingTurnContext: (sid: string) => executingTurns.get(sid),
+      },
+      resolveCliSessionIdentity: (raw?: string) => ({
+        ...(raw?.trim() ? { canonicalSessionId: raw.trim() } : {}),
+        provided: Boolean(raw?.trim()),
+        unresolved: false,
+        ...(raw?.trim() ? { rawSessionId: raw.trim() } : {}),
+      }),
+      sessionWebUrl: (sid: string) => `https://workmate.example.com/#session=${sid}`,
+      unbindTopicSession: vi.fn(async () => {}),
+      recordApiTiming: vi.fn(),
+    } as unknown as LarkBridgeManager
+
+    const writeCases = [
+      {
+        path: '/topics/rename',
+        body: { chatId: 'oc_team', topicAnchor: 'om_t_1', title: '新标题' },
+      },
+      {
+        path: '/topics/status',
+        body: { chatId: 'oc_team', topicAnchor: 'om_t_1', status: 'done' },
+      },
+      {
+        path: `/groups/${adminBot.id}/oc_team/topic-board/sync`,
+        body: { action: 'sync' },
+      },
+      {
+        path: `/groups/${adminBot.id}/oc_team/topic-tab/sync`,
+        body: { action: 'sync' },
+      },
+    ] as const
+
+    try {
+      // Plain CLI session: GET /topics allowed (200), all 4 write/sync routes denied (403)
+      const readRes = await dispatchLarkApiRequest(ctx, fakeManager, {
+        method: 'GET',
+        path: '/topics',
+        isCliAuthenticated: true,
+        principalKind: 'cli',
+        sessionId: 'sess_plain',
+      })
+      expect(readRes.status).toBe(200)
+
+      for (const tc of writeCases) {
+        const deniedNoSession = await dispatchLarkApiRequest(ctx, fakeManager, {
+          method: 'POST',
+          path: tc.path,
+          body: tc.body,
+          isCliAuthenticated: true,
+          principalKind: 'cli',
+        })
+        expect(deniedNoSession.status).toBe(403)
+
+        const deniedPlainBot = await dispatchLarkApiRequest(ctx, fakeManager, {
+          method: 'POST',
+          path: tc.path,
+          body: tc.body,
+          isCliAuthenticated: true,
+          principalKind: 'cli',
+          sessionId: 'sess_plain',
+        })
+        expect(deniedPlainBot.status).toBe(403)
+      }
+
+      // Owner Web, pure Host Operator, and authorized Admin CLI session all succeed (200)
+      for (const caller of [
+        { isCliAuthenticated: false, isOperatorAuthenticated: false, principalKind: 'owner' },
+        { isCliAuthenticated: false, isOperatorAuthenticated: true, principalKind: 'operator' },
+        {
+          isCliAuthenticated: true,
+          isOperatorAuthenticated: false,
+          principalKind: 'cli',
+          sessionId: 'sess_admin',
+        },
+      ]) {
+        for (const tc of writeCases) {
+          const res = await dispatchLarkApiRequest(ctx, fakeManager, {
+            method: 'POST',
+            path: tc.path,
+            body: tc.body,
+            ...caller,
+          })
+          expect(res.status).toBe(200)
+        }
+      }
+    } finally {
+      boardService.dispose()
+      topicService.dispose()
+      store.close()
+    }
+  })
+
+  it('formats all 6 Feishu API error/degradation paths readably without [object Object] and notes tab read/write scopes', async () => {
+    const dir = createTempDir()
+    const store = new LarkBridgeStore(dir)
+    const bot = makeBot()
+    store.upsertBot(bot)
+    const ctx = makeMockCtx()
+    const mock = createMockBoardTransport()
+    const topicService = new TopicService({ ctx, store, getTransport: () => mock.transport })
+    const viewer = new TopicBoardViewerService(store)
+    const boardService = new TopicBoardService({
+      ctx,
+      store,
+      topics: topicService,
+      getTransport: () => mock.transport,
+      getAdvertisedWebOrigin: () => 'https://workmate.example.com',
+      sessionWebUrl: (sid) => `https://workmate.example.com/session/${sid}`,
+      buildPublicBoardUrl: (o, cid) => viewer.buildBoardUrl(o, cid),
+    })
+
+    try {
+      // 1. Send card failure
+      ;(mock.transport.sendProactiveMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({
+        code: 230002,
+        msg: 'bot not in chat',
+      })
+      const sendFail = await boardService.syncBoardNow('oc_err', bot.id)
+      expect(sendFail.ok).toBe(false)
+      expect(sendFail.error).not.toContain('[object Object]')
+      expect(sendFail.error).toContain('230002')
+
+      // 2. top_notice fails -> degrades to pin with readable code/message
+      mock.setFlags({ failTopNotice: true, failPin: false })
+      const pinDegrade = await boardService.syncBoardNow('oc_err', bot.id)
+      expect(pinDegrade.ok).toBe(true)
+      expect(pinDegrade.pinnedMode).toBe('pin')
+      expect(pinDegrade.warning).not.toContain('[object Object]')
+      expect(pinDegrade.warning).toContain('99991672')
+
+      // 3. both top_notice and pin fail -> degrades to none with readable code/message
+      mock.setFlags({ failTopNotice: true, failPin: true })
+      const noneDegrade = await boardService.syncBoardNow('oc_err', bot.id, { forceNewCard: true })
+      expect(noneDegrade.ok).toBe(true)
+      expect(noneDegrade.pinnedMode).toBe('none')
+      expect(noneDegrade.warning).not.toContain('[object Object]')
+      expect(noneDegrade.warning).toContain('230027')
+
+      // 4. unpin fails -> warning formatted cleanly
+      store.topicBoardRepo.updateBoardMessage('oc_err', {
+        botId: bot.id,
+        boardMessageId: 'om_board_pinned',
+        boardCreatedAtMs: Date.now(),
+        pinnedMode: 'pin',
+      })
+      ;(mock.transport.unpinMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({
+        code: 230027,
+        msg: 'pin delete denied',
+      })
+      const unpinWarn = await boardService.unpinBoard('oc_err', bot.id)
+      expect(unpinWarn.ok).toBe(true)
+      expect(unpinWarn.warning).not.toContain('[object Object]')
+      expect(unpinWarn.warning).toContain('230027')
+
+      // 5. syncChatTab fails -> mentions both im:chat.tabs:read and im:chat.tabs:write_only, zero [object Object]
+      mock.setFlags({ failChatTabs: true })
+      const tabSyncFail = await boardService.syncChatTab('oc_err', bot.id)
+      expect(tabSyncFail.ok).toBe(false)
+      expect(tabSyncFail.error).not.toContain('[object Object]')
+      expect(tabSyncFail.error).toContain('im:chat.tabs:read')
+      expect(tabSyncFail.error).toContain('im:chat.tabs:write_only')
+      expect(tabSyncFail.error).toContain('99991672')
+
+      // 6. removeChatTab fails -> formatted cleanly
+      store.topicBoardRepo.updateBoardTab('oc_err', {
+        botId: bot.id,
+        chatTabId: 'tab_err',
+        chatTabUrl: 'https://workmate.example.com/workmate/chat-board?chat=oc_err&ticket=t',
+      })
+      const tabDelFail = await boardService.removeChatTab('oc_err', bot.id)
+      expect(tabDelFail.ok).toBe(false)
+      expect(tabDelFail.error).not.toContain('[object Object]')
+      expect(tabDelFail.error).toContain('99991672')
+    } finally {
+      boardService.dispose()
+      topicService.dispose()
+      store.close()
+    }
+  })
+
+  it('aligns card callback membership auth and cache key to actionBotId open_id namespace after multi-bot handover', async () => {
+    const dir = createTempDir()
+    const store = new LarkBridgeStore(dir)
+    const coord = makeBot({
+      id: 'bot_coord',
+      name: 'Leader',
+      larkAppId: 'cli_coord_app',
+      adminUsers: ['ou_admin_coord_app'],
+    })
+    const worker = makeBot({
+      id: 'bot_worker',
+      name: 'Builder',
+      larkAppId: 'cli_worker_app',
+      adminUsers: ['ou_admin_worker_app'],
+    })
+    store.upsertBot(coord)
+    store.upsertBot(worker)
+    store.collabTeamRepo.upsertTeam({
+      id: 'team_ns',
+      name: 'NS Team',
+      coordinatorMemberId: 'm_coord',
+      members: [
+        { memberId: 'm_coord', botId: coord.id, roleName: 'Leader', roleSummary: 'Lead' },
+        { memberId: 'm_worker', botId: worker.id, roleName: 'Builder', roleSummary: 'Build' },
+      ],
+    })
+    store.collabTeamRepo.upsertBinding({
+      chatId: 'oc_ns',
+      teamId: 'team_ns',
+      enabled: true,
+      coordinatorMemberId: 'm_coord',
+    })
+    store.topicRepo.upsertTopic({
+      chatId: 'oc_ns',
+      topicAnchor: 'om_ns_1',
+      rootMessageId: 'om_ns_1',
+      ownerBotId: coord.id,
+      title: '跨应用命名空间鉴权测试',
+      status: 'active',
+      nowMs: Date.now(),
+    })
+
+    const coordMock = createMockBoardTransport()
+    const workerMock = createMockBoardTransport()
+    const listChatMembers = vi.fn(async (botId: string) => {
+      if (botId === worker.id) return [{ openId: 'ou_alice_worker_app' }]
+      if (botId === coord.id) return [{ openId: 'ou_alice_coord_app' }]
+      return []
+    })
+
+    const ctx = makeMockCtx()
+    const topicService = new TopicService({
+      ctx,
+      store,
+      getTransport: (id) => (id === coord.id ? coordMock.transport : workerMock.transport),
+    })
+    const viewer = new TopicBoardViewerService(store)
+    const boardService = new TopicBoardService({
+      ctx,
+      store,
+      topics: topicService,
+      getTransport: (id) => (id === coord.id ? coordMock.transport : workerMock.transport),
+      getAdvertisedWebOrigin: () => 'https://workmate.example.com',
+      sessionWebUrl: (sid) => `https://workmate.example.com/session/${sid}`,
+      buildPublicBoardUrl: (o, cid) => viewer.buildBoardUrl(o, cid),
+      listChatMembers,
+    })
+
+    try {
+      // User clicks historical card sent by `bot_worker`; operatorOpenId is in `bot_worker`'s app namespace.
+      const resWorker = await boardService.handleCardAction({
+        botId: worker.id,
+        larkAppId: worker.larkAppId,
+        operatorOpenId: 'ou_alice_worker_app',
+        chatId: 'oc_ns',
+        actionValue: { kind: 'topic_board', op: 'mark_done', chatId: 'oc_ns', topicAnchor: 'om_ns_1' },
+      })
+      expect(resWorker?.toastType).toBe('success')
+      expect(listChatMembers).toHaveBeenCalledWith(worker.id, 'oc_ns')
+      expect(store.topicRepo.getTopic('oc_ns', 'om_ns_1')?.status).toBe('done')
+
+      // Wrong-namespace openId on `bot_coord` must NOT hit `bot_worker`'s cache -> Fail-Closed!
+      const crossNsDenied = await boardService.handleCardAction({
+        botId: coord.id,
+        larkAppId: coord.larkAppId,
+        operatorOpenId: 'ou_alice_worker_app',
+        chatId: 'oc_ns',
+        actionValue: { kind: 'topic_board', op: 'reopen', chatId: 'oc_ns', topicAnchor: 'om_ns_1' },
+      })
+      expect(crossNsDenied?.toastType).toBe('error')
+      expect(listChatMembers).toHaveBeenCalledWith(coord.id, 'oc_ns')
+
+      // Valid `bot_coord` namespace openId succeeds (and hits `bot_coord:oc_ns` cache)
+      const resCoord = await boardService.handleCardAction({
+        botId: coord.id,
+        larkAppId: coord.larkAppId,
+        operatorOpenId: 'ou_alice_coord_app',
+        chatId: 'oc_ns',
+        actionValue: { kind: 'topic_board', op: 'reopen', chatId: 'oc_ns', topicAnchor: 'om_ns_1' },
+      })
+      expect(resCoord?.toastType).toBe('success')
+      expect(store.topicRepo.getTopic('oc_ns', 'om_ns_1')?.status).toBe('active')
+      expect(listChatMembers).toHaveBeenCalledTimes(2)
+    } finally {
+      boardService.dispose()
+      topicService.dispose()
+      store.close()
+    }
+  })
+
+  it('prevents stale response overwrite and dropped tab switches in /workmate/chat-board inline client script', async () => {
+    const html = renderChatBoardHtml({
+      apiPath: WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
+      ticket: 'tok_demo',
+      initialPayload: {
+        ok: true,
+        chatId: 'oc_race',
+        chatName: '竞态验证群',
+        counts: { active: 1, waiting: 0, done: 1 },
+        totalMatched: 2,
+        items: [
+          {
+            topicAnchor: 'om_1',
+            title: '初始进行中',
+            status: 'active',
+            turnCount: 1,
+            createdAtMs: 1_700_000_000_000,
+            updatedAtMs: 1_700_000_000_000,
+          },
+        ],
+      },
+    })
+
+    const bootstrapMatch = /<script id="board-bootstrap" type="application\/json">([\s\S]*?)<\/script>/.exec(
+      html,
+    )
+    const scriptMatch = /<script id="board-bootstrap"[^>]*>[\s\S]*?<\/script>\s*<script>([\s\S]*?)<\/script>/.exec(
+      html,
+    )
+    expect(bootstrapMatch?.[1]).toBeTruthy()
+    expect(scriptMatch?.[1]).toBeTruthy()
+
+    interface MockElement {
+      tagName: string
+      className: string
+      type: string
+      value: string
+      disabled: boolean
+      title: string
+      href: string
+      target: string
+      rel: string
+      style: Record<string, string>
+      attrs: Record<string, string>
+      children: MockElement[]
+      _text: string
+      onclick: (() => void) | null
+      listeners: Record<string, Array<() => void>>
+      textContent: string
+      readonly childNodes: MockElement[]
+      appendChild(child: MockElement): MockElement
+      setAttribute(k: string, v: string): void
+      addEventListener(ev: string, fn: () => void): void
+    }
+    const makeEl = (tag: string, initialText = ''): MockElement => {
+      const node: MockElement = {
+        tagName: tag,
+        className: '',
+        type: '',
+        value: '',
+        disabled: false,
+        title: '',
+        href: '',
+        target: '',
+        rel: '',
+        style: {},
+        attrs: {},
+        children: [],
+        _text: initialText,
+        onclick: null,
+        listeners: {},
+        get textContent() {
+          return this._text || this.children.map((c) => c.textContent).join('')
+        },
+        set textContent(v: string) {
+          this._text = String(v)
+          this.children = []
+        },
+        get childNodes() {
+          return this.children
+        },
+        appendChild(child: MockElement) {
+          this.children.push(child)
+          return child
+        },
+        setAttribute(k: string, v: string) {
+          this.attrs[k] = v
+        },
+        addEventListener(ev: string, fn: () => void) {
+          ;(this.listeners[ev] ??= []).push(fn)
+        },
+      }
+      return node
+    }
+
+    const elements: Record<string, MockElement> = {
+      'board-bootstrap': makeEl('script', bootstrapMatch![1]!),
+      'status-tabs': makeEl('div'),
+      'topic-list': makeEl('section'),
+      'board-sub': makeEl('div'),
+      'board-err': makeEl('div'),
+      'search-input': makeEl('input'),
+      'refresh-btn': makeEl('button'),
+    }
+
+    interface PendingFetch {
+      readonly url: string
+      readonly signal?: AbortSignal
+      resolve: (payload: Record<string, unknown>) => void
+    }
+    const pendingFetches: PendingFetch[] = []
+    const mockFetch = (url: string, init?: { signal?: AbortSignal }) =>
+      new Promise<{ ok: boolean; json: () => Promise<Record<string, unknown>> }>((resolveFetch) => {
+        pendingFetches.push({
+          url,
+          ...(init?.signal ? { signal: init.signal } : {}),
+          resolve: (payload) =>
+            resolveFetch({
+              ok: true,
+              json: async () => payload,
+            }),
+        })
+      })
+
+    runInNewContext(scriptMatch![1]!, {
+      document: {
+        getElementById: (id: string) => elements[id] ?? null,
+        createElement: (tag: string) => makeEl(tag),
+      },
+      fetch: mockFetch,
+      URLSearchParams,
+      AbortController,
+      Date,
+      setTimeout,
+      clearTimeout,
+    })
+
+    // Click "进行中" -> starts slow Request #1
+    const activeTab = elements['status-tabs']!.children.find((c) => c.textContent.includes('进行中'))
+    expect(activeTab).toBeDefined()
+    activeTab!.onclick!()
+    expect(pendingFetches).toHaveLength(1)
+    expect(pendingFetches[0]!.url).toContain('status=active')
+
+    // Immediately click "已完成" while Request #1 is still in flight -> NOT dropped, aborts #1, starts #2
+    const doneTab = elements['status-tabs']!.children.find((c) => c.textContent.includes('已完成'))
+    expect(doneTab).toBeDefined()
+    doneTab!.onclick!()
+    expect(pendingFetches).toHaveLength(2)
+    expect(pendingFetches[0]!.signal?.aborted).toBe(true)
+    expect(pendingFetches[1]!.url).toContain('status=done')
+
+    // Request #2 resolves first with done item
+    pendingFetches[1]!.resolve({
+      ok: true,
+      chatId: 'oc_race',
+      chatName: '竞态验证群',
+      counts: { active: 1, waiting: 0, done: 1 },
+      totalMatched: 1,
+      items: [
+        {
+          topicAnchor: 'om_done',
+          title: '已完成目标项',
+          status: 'done',
+          turnCount: 2,
+          createdAtMs: 1_700_000_000_000,
+          updatedAtMs: 1_700_000_000_000,
+        },
+      ],
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(elements['topic-list']!.textContent).toContain('已完成目标项')
+    expect(elements['refresh-btn']!.disabled).toBe(false)
+
+    // Stale Request #1 resolves LATE -> must be discarded without overwriting "已完成目标项"
+    pendingFetches[0]!.resolve({
+      ok: true,
+      chatId: 'oc_race',
+      chatName: '竞态验证群',
+      counts: { active: 1, waiting: 0, done: 1 },
+      totalMatched: 1,
+      items: [
+        {
+          topicAnchor: 'om_stale',
+          title: '过期进行中数据',
+          status: 'active',
+          turnCount: 1,
+          createdAtMs: 1_700_000_000_000,
+          updatedAtMs: 1_700_000_000_000,
+        },
+      ],
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(elements['topic-list']!.textContent).toContain('已完成目标项')
+    expect(elements['topic-list']!.textContent).not.toContain('过期进行中数据')
+    const activeTabAfter = elements['status-tabs']!.children.find((c) => c.className.includes('active'))
+    expect(activeTabAfter?.textContent).toContain('已完成')
   })
 })

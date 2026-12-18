@@ -78,7 +78,7 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/topics/rename',
-    policy: 'owner_or_cli',
+    policy: 'console_admin',
     handler: ({ manager, request }) => {
       const body = bodyRecord(request.body)
       const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : ''
@@ -107,7 +107,7 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/topics/status',
-    policy: 'owner_or_cli',
+    policy: 'console_admin',
     handler: async ({ manager, request }) => {
       const body = bodyRecord(request.body)
       const chatId = typeof body.chatId === 'string' ? body.chatId.trim() : ''
@@ -144,7 +144,7 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/groups/:botId/:chatId/topic-board/sync',
-    policy: 'owner_or_cli',
+    policy: 'console_admin',
     handler: async ({ manager, params, request }) => {
       const botId = params.botId?.trim() ?? ''
       const chatId = params.chatId?.trim() ?? ''
@@ -165,7 +165,7 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/groups/:botId/:chatId/topic-tab/sync',
-    policy: 'owner_or_cli',
+    policy: 'console_admin',
     handler: async ({ manager, params, request }) => {
       const botId = params.botId?.trim() ?? ''
       const chatId = params.chatId?.trim() ?? ''

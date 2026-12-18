@@ -71,6 +71,12 @@ interface ParsedBoardAction {
   readonly topicAnchor?: string
 }
 
+function formatLarkBoardError(err: unknown): string {
+  const detail = describeLarkApiError(err)
+  if (detail.hint) return detail.hint
+  return `${detail.code ? `飞书错误 ${detail.code}：` : ''}${detail.message}`
+}
+
 function parseTopicBoardActionValue(value: Record<string, unknown>): ParsedBoardAction | undefined {
   if (value.kind !== 'topic_board') return undefined
   const rawOp = typeof value.op === 'string' ? value.op.trim() : ''
@@ -379,7 +385,7 @@ export class TopicBoardService {
       })
       newMsgId = sent.messageId?.trim()
     } catch (err) {
-      const readable = `发送群任务看板卡片失败：${describeLarkApiError(err)}`
+      const readable = `发送群任务看板卡片失败：${formatLarkBoardError(err)}`
       this.host.store.topicBoardRepo.recordError(chatId, ownerBot.id, readable, nowMs)
       return { ok: false, error: readable }
     }
@@ -398,10 +404,10 @@ export class TopicBoardService {
       try {
         await transport.pinMessage(newMsgId)
         pinnedMode = 'pin'
-        warning = `群置顶不可用（${describeLarkApiError(topErr)}），已自动降级为群 Pin`
+        warning = `群置顶不可用（${formatLarkBoardError(topErr)}），已自动降级为群 Pin`
       } catch (pinErr) {
         pinnedMode = 'none'
-        warning = `群置顶与 Pin 均不可用（${describeLarkApiError(pinErr)}），已发送普通任务看板卡片`
+        warning = `群置顶与 Pin 均不可用（${formatLarkBoardError(pinErr)}），已发送普通任务看板卡片`
       }
     }
 
@@ -459,7 +465,7 @@ export class TopicBoardService {
             await transport.unpinMessage(existing.boardMessageId)
           }
         } catch (err) {
-          warning = `取消原卡片置顶/Pin 失败（${describeLarkApiError(err)}），已停止自动更新`
+          warning = `取消原卡片置顶/Pin 失败（${formatLarkBoardError(err)}），已停止自动更新`
         }
       }
 
@@ -584,7 +590,7 @@ export class TopicBoardService {
         ...(board ? { board } : {}),
       }
     } catch (err) {
-      const error = `同步飞书群顶栏标签页失败（请确认应用已开通 im:chat.tabs:write_only 权限）：${describeLarkApiError(err)}`
+      const error = `同步飞书群顶栏标签页失败（请确认应用已开通 im:chat.tabs:read 与 im:chat.tabs:write_only 权限）：${formatLarkBoardError(err)}`
       this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
       return { ok: false, code: 'lark_api_error', error }
     }
@@ -612,7 +618,7 @@ export class TopicBoardService {
             await transport.deleteChatTabs(chatId, [tabId])
           }
         } catch (err) {
-          const error = `移除飞书群顶栏标签页失败：${describeLarkApiError(err)}`
+          const error = `移除飞书群顶栏标签页失败：${formatLarkBoardError(err)}`
           this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
           return { ok: false, code: 'lark_api_error', error }
         }
@@ -684,7 +690,17 @@ export class TopicBoardService {
       return true
     }
 
-    const cacheKey = `${ownerBot.id}:${chatId}`
+    // Feishu `open_id` is app-scoped: always query & cache membership under the callback's
+    // `actionBotId` first so `action.operatorOpenId` matches the exact app namespace.
+    const cleanActionBotId = actionBotId.trim()
+    const actionBotAvailable = this.host.listChatMembers
+      ? Boolean(
+          cleanActionBotId &&
+            (this.host.getTransport(cleanActionBotId) || this.host.store.getBot(cleanActionBotId)),
+        )
+      : Boolean(cleanActionBotId && this.host.getTransport(cleanActionBotId))
+    const lookupBotId = actionBotAvailable ? cleanActionBotId : ownerBot.id
+    const cacheKey = `${lookupBotId}:${chatId}`
     const nowMs = this.nowMs()
     const cached = this.memberAuthCache.get(cacheKey)
     if (cached && nowMs < cached.expiresAtMs) {
@@ -694,10 +710,9 @@ export class TopicBoardService {
     try {
       let members: readonly { readonly openId: string }[] | undefined
       if (this.host.listChatMembers) {
-        members = await this.host.listChatMembers(ownerBot.id, chatId)
+        members = await this.host.listChatMembers(lookupBotId, chatId)
       } else {
-        const transport =
-          this.host.getTransport(ownerBot.id) ?? this.host.getTransport(actionBotId)
+        const transport = this.host.getTransport(lookupBotId)
         members = transport ? await transport.listChatMembersAndBots(chatId) : undefined
       }
       if (!members) return false
