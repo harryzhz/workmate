@@ -263,6 +263,8 @@ export function newBotConfig(
     replyFooterEnabled: true,
     replyFooterModel: true,
     replyFooterSignature: true,
+    replyFooterTopicTitle: true,
+    topicStatusReaction: true,
     signature: DEFAULT_BOT_SIGNATURE,
     receivedReactionEmoji: 'OnIt',
     idleCloseMinutes: 720,
@@ -314,6 +316,8 @@ function toBotConfig(record: BotRecord): BotConfig {
     cotEnabled: cloned.cotEnabled ?? false,
     cotToolResultEnabled: cloned.cotToolResultEnabled ?? true,
     sessionLinkGuestReadOnly: cloned.sessionLinkGuestReadOnly ?? true,
+    replyFooterTopicTitle: cloned.replyFooterTopicTitle ?? true,
+    topicStatusReaction: cloned.topicStatusReaction ?? true,
     substituteMode: cloneSubstituteMode(cloned.substituteMode, ['user', 'bot']),
     router: {
       ...DEFAULT_ROUTER_CONFIG,
@@ -1607,6 +1611,16 @@ function BotConversationAndMessageSection({
         <SelectMenu value={draft.receivedReactionEmoji} options={reactionOptions()} onChange={(receivedReactionEmoji) => patch({ receivedReactionEmoji })} />
       </SettingRow>
       <SettingRow
+        title="话题根消息状态表情"
+        desc="自动在群话题首条消息标注处理中、待确认或已完成状态"
+      >
+        <Switch
+          label="话题根消息状态表情"
+          checked={draft.topicStatusReaction !== false}
+          onChange={(topicStatusReaction) => patch({ topicStatusReaction })}
+        />
+      </SettingRow>
+      <SettingRow
         title="展示思考过程"
         desc="以飞书原生思考气泡实时展示推理与工具调用（需新版飞书客户端）"
       >
@@ -1656,6 +1670,13 @@ function BotConversationAndMessageSection({
           </SettingRow>
         </NestedSettings>
       )}
+      <SettingRow title="页脚显示话题标题" desc="在群聊话题回复底部标注当前话题短标题">
+        <Switch
+          label="页脚显示话题标题"
+          checked={draft.replyFooterTopicTitle !== false}
+          onChange={(replyFooterTopicTitle) => patch({ replyFooterTopicTitle })}
+        />
+      </SettingRow>
       <SettingRow title="显示模型信息">
         <Switch
           label="显示模型信息"

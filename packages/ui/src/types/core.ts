@@ -220,6 +220,8 @@ export interface BotConfig {
   replyFooterEnabled: boolean
   replyFooterModel: boolean
   replyFooterSignature: boolean
+  replyFooterTopicTitle?: boolean
+  topicStatusReaction?: boolean
   signature: string
   receivedReactionEmoji: string
   idleCloseMinutes: number
@@ -385,6 +387,8 @@ export interface GroupConfig {
   dshSessionLinkInCard: Inheritable<'on' | 'off'>
   sessionLinkGuestReadOnly: Inheritable<'on' | 'off'>
   replyFooterModel: Inheritable<'on' | 'off'>
+  replyFooterTopicTitle?: Inheritable<'on' | 'off'>
+  topicStatusReaction?: Inheritable<'on' | 'off'>
   signatureMode: 'inherit' | 'custom' | 'off'
   signature: string
   router?: GroupRouterConfig

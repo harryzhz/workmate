@@ -6,6 +6,9 @@ import type { LarkBotConfig } from './types.js'
 
 export type LarkCardWidthMode = 'default' | 'compact' | 'fill'
 
+/** Default fallback placeholder returned by Feishu message history APIs for Schema 2.0 interactive cards. */
+export const FEISHU_CARD_FALLBACK_TEXT = '请升级至最新版本客户端，以查看内容'
+
 function buildCardConfig(widthMode: LarkCardWidthMode): Record<string, unknown> {
   return {
     update_multi: true,
@@ -23,6 +26,7 @@ export interface ReplyCardOptions {
   readonly title?: string
   readonly markdown: string
   readonly bot: LarkBotConfig
+  readonly topicTitle?: string
   readonly modelLabel?: string
   readonly sessionUrl?: string
   readonly template?: 'blue' | 'green' | 'orange' | 'red' | 'grey'

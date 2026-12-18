@@ -1,12 +1,16 @@
+import { formatFooterTopicTitle } from './topic-title.js'
 import type { LarkBotConfig } from './types.js'
 
 export type ReplyFooterBotConfig = Pick<
   LarkBotConfig,
   'replyFooterEnabled' | 'replyFooterSignature' | 'replyFooterModel' | 'signature' | 'dshSessionLinkInCard'
->
+> & {
+  readonly replyFooterTopicTitle?: boolean
+}
 
 export interface ReplyFooterOptions {
   readonly bot: ReplyFooterBotConfig
+  readonly topicTitle?: string
   readonly modelLabel?: string
   readonly sessionUrl?: string
 }
@@ -34,6 +38,12 @@ function escapeCardFontContent(text: string): string {
  */
 export function resolveReplyFooterParts(options: ReplyFooterOptions): ReplyFooterParts | undefined {
   const textLabels: string[] = []
+  if (options.bot.replyFooterTopicTitle !== false && options.topicTitle?.trim()) {
+    const topicLabel = formatFooterTopicTitle(options.topicTitle)
+    if (topicLabel) {
+      textLabels.push(`📌 ${topicLabel}`)
+    }
+  }
   if (options.bot.replyFooterEnabled) {
     const signature = normalizeFooterLabel(options.bot.signature)
     if (options.bot.replyFooterSignature && signature) {

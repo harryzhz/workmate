@@ -103,6 +103,18 @@ function buildGroupPatchFromFlags(flags) {
     flags['footer-model-mode'] !== undefined ? String(flags['footer-model-mode']).trim() : undefined,
   )
   setIf(
+    'replyFooterTopicTitle',
+    flags['footer-topic-title-mode'] !== undefined
+      ? String(flags['footer-topic-title-mode']).trim()
+      : undefined,
+  )
+  setIf(
+    'topicStatusReaction',
+    flags['topic-status-reaction-mode'] !== undefined
+      ? String(flags['topic-status-reaction-mode']).trim()
+      : undefined,
+  )
+  setIf(
     'signatureMode',
     flags['signature-mode'] !== undefined ? String(flags['signature-mode']).trim() : undefined,
   )

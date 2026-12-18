@@ -30,6 +30,7 @@ import type { RuntimeConcurrencyLimiter } from '../runtime-concurrency.js'
 import type { AgentDecision, SessionCoordinator } from '../session-coordinator.js'
 import type { SessionTitleGuard } from '../session-title-guard.js'
 import type { LarkBridgeStore } from '../store.js'
+import type { TopicService } from '../topics/topic-service.js'
 import type { LlmTriageService } from '../triage-service.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { TurnAbortedError } from '../turn-runner.js'
@@ -214,6 +215,7 @@ export interface InboundPipelineHost {
   readonly identity?: MemberIdentityService
   readonly triage?: LlmTriageService
   readonly peerCollab?: PeerCollabPipelineBridge
+  readonly topics?: TopicService
   readonly titleGuard: SessionTitleGuard
   readonly shutdownSignal: AbortSignal
   readonly isDisposed: () => boolean
@@ -355,6 +357,38 @@ export class TurnStateRegistry {
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined {
     const sid = sessionId.trim()
     return sid ? this.executingTurnBySession.get(sid) : undefined
+  }
+
+  /**
+   * Transfers ownership of an in-flight turn's initial reaction on a topic root message
+   * to `TopicService` (e.g. when Turn 1 enters `waiting` before reply delivery), marking
+   * `reactionRemoved = true` so turn-end cleanup will not double-remove or race with it.
+   */
+  claimActiveTurnReaction(input: {
+    readonly sessionId: string
+    readonly botId: string
+    readonly messageId: string
+  }): { readonly reactionId: string } | undefined {
+    const sid = input.sessionId.trim()
+    const botId = input.botId.trim()
+    const messageId = input.messageId.trim()
+    if (!sid || !botId || !messageId) return undefined
+    for (const turn of this.activeTurns.values()) {
+      if (
+        turn.settled ||
+        turn.reactionRemoved ||
+        !turn.reactionId ||
+        turn.sessionId !== sid ||
+        turn.botId !== botId ||
+        turn.messageId !== messageId
+      ) {
+        continue
+      }
+      const reactionId = turn.reactionId
+      turn.reactionRemoved = true
+      return { reactionId }
+    }
+    return undefined
   }
 
   registerExecutingTurnContext(

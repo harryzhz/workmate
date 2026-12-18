@@ -365,6 +365,18 @@ export class FeishuAskUserService {
           cleanSid,
           `交互提问待回复 [${input.questions.length}题]：${preview}`,
         )
+        if (!record.settled && !this.disposed && resolved.origin.chatId) {
+          this.host.onInteractionPending?.({
+            sessionId: cleanSid,
+            botId: resolved.bot.id,
+            chatId: resolved.origin.chatId,
+            chatType: resolved.origin.chatType,
+            ...(resolved.origin.replyToMessageId
+              ? { replyToMessageId: resolved.origin.replyToMessageId }
+              : {}),
+            kind: 'ask_user',
+          })
+        }
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err)
@@ -643,6 +655,19 @@ export class FeishuAskUserService {
       record.view.sessionId,
       `交互提问结果 -> ${settlement.status}${settlement.operatorLabel ? ` (${settlement.operatorLabel})` : ''}`,
     )
+
+    if (!this.disposed && record.view.chatId) {
+      this.host.onInteractionSettled?.({
+        sessionId: record.view.sessionId,
+        botId: record.bot.id,
+        chatId: record.view.chatId,
+        chatType: record.view.chatType,
+        ...(record.origin.replyToMessageId
+          ? { replyToMessageId: record.origin.replyToMessageId }
+          : {}),
+        kind: 'ask_user',
+      })
+    }
 
     if (!record.foregroundSettled) {
       record.foregroundSettled = true

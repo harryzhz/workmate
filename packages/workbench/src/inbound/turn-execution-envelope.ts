@@ -50,6 +50,7 @@ export interface ExecutingTurnContext {
   readonly originHumanAmbiguous?: boolean
   readonly workingDir?: string
   routeKey: string
+  readonly sessionMode?: AgentDecision['sessionMode']
   readonly messageId: string
   rootId?: string
   threadId?: string
@@ -248,6 +249,7 @@ export function buildExecutingTurnContext(
     ...(execution?.originHumanAmbiguous ? { originHumanAmbiguous: true } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
     routeKey: decision.routeKey,
+    sessionMode: decision.sessionMode,
     messageId: msg.messageId,
     ...(msg.rootId ? { rootId: msg.rootId } : {}),
     ...(msg.threadId ? { threadId: msg.threadId } : {}),

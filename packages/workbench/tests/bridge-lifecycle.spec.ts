@@ -1667,7 +1667,9 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       h.setTurnBehavior('complete')
       await handleInbound('ops-bot', h.fakeTransport, h.buildMentionMessage('om_normal_ok_1', '@_bot_1 看下状态'))
 
-      expect(h.removedReactions).toEqual([{ messageId: 'om_normal_ok_1', reactionId: 'react_1' }])
+      // Root-message `OnIt` reaction is adopted as the active group-topic status reaction.
+      expect(h.store.topicRepo.getTopic('oc_ops', 'om_normal_ok_1')?.statusReactionId).toBe('react_1')
+      expect(h.removedReactions).toEqual([])
       expect(h.sentReplies).toHaveLength(1)
       expect(JSON.stringify(h.sentReplies[0]!.card ?? h.sentReplies[0]!.text)).toContain('配置一切正常。')
       expect(h.sentReplies[0]!.text ?? '').not.toContain('服务重载或停机已中断')
@@ -1826,16 +1828,17 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       await recoveredManager.inbound.waitForRecoveries()
       expect(recoveredCount).toBe(3)
       expect(reloadedStore.listPendingTurns()).toHaveLength(0)
-      // Auto-resumed turn reused `react_3` without adding a second reaction.
+      // Auto-resumed root turn reused & adopted `react_3` as its active group-topic status reaction,
+      // while the two failed/aborted legacy turns had their temporary reactions cleaned up.
       expect(h.fakeTransport.addReaction).not.toHaveBeenCalled()
+      expect(reloadedStore.topicRepo.getTopic('oc_ops', 'om_hmr_1')?.statusReactionId).toBe('react_3')
       expect(h.removedReactions).toEqual(
         expect.arrayContaining([
-          { messageId: 'om_hmr_1', reactionId: 'react_3' },
           { messageId: 'om_crash_interactive', reactionId: 'react_crash_1' },
           { messageId: 'om_crash_listener', reactionId: 'react_crash_2' },
         ]),
       )
-      expect(h.removedReactions).toHaveLength(3)
+      expect(h.removedReactions).toHaveLength(2)
       // Interactive reply delivered for auto-resumed `om_hmr_1`, interrupt notice for legacy `om_crash_interactive`,
       // and zero spam for silent listener `om_crash_listener`.
       expect(h.sentReplies).toHaveLength(2)

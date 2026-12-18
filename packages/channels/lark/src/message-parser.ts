@@ -16,6 +16,11 @@ const SLASH_COMMANDS = new Set([
   'console',
   'admin-cli',
   'cot',
+  'title',
+  'tasks',
+  'topics',
+  'summary',
+  'done',
   'help',
 ])
 

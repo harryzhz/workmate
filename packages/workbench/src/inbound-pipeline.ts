@@ -132,6 +132,14 @@ export class InboundPipeline {
     return this.registry.getExecutingTurnContext(sessionId)
   }
 
+  claimActiveTurnReaction(input: {
+    readonly sessionId: string
+    readonly botId: string
+    readonly messageId: string
+  }): { readonly reactionId: string } | undefined {
+    return this.registry.claimActiveTurnReaction(input)
+  }
+
   registerEphemeralExecutingContext(
     sessionId: string,
     ctx: ExecutingTurnContext,
@@ -513,12 +521,22 @@ export class InboundPipeline {
         ctx: this.host.ctx,
         store: this.host.store,
         runtimes: this.host.runtimes,
+        ...(this.host.topics ? { topics: this.host.topics } : {}),
+        shutdownSignal: this.host.shutdownSignal,
         unbindRoute: (key, opts) => this.host.sessions.unbindRoute(key, opts),
         cancelRouteTurns: (req) =>
           cancelTurnsByUserRequest(this.host, this.registry, this.delivery, req),
         ...(this.host.peerCollab?.stopSinglePeer
           ? { stopTargetPeer: (req) => this.host.peerCollab!.stopSinglePeer!(req) }
           : {}),
+        listThreadMessages: async (targetBotId, chatId, threadOrRootId, limit) => {
+          const targetTransport = this.host.connections.getTransport(targetBotId) ?? transport
+          return await targetTransport.listMessages({
+            chatId,
+            threadId: threadOrRootId,
+            limit,
+          })
+        },
         sessionWebUrl: (sid) => this.host.sessionWebUrl(sid),
         ...(this.host.identity ? { identity: this.host.identity } : {}),
         ...(this.host.issueConsoleLoginLink
@@ -534,6 +552,7 @@ export class InboundPipeline {
         ...(groupConfig ? { group: groupConfig } : {}),
         chatType: msg.chatType,
         chatId: msg.chatId,
+        messageId: msg.messageId,
         ...(msg.threadId ? { threadId: msg.threadId } : {}),
         ...(msg.rootId ? { rootId: msg.rootId } : {}),
         ...(msg.parentId ? { parentId: msg.parentId } : {}),
@@ -592,6 +611,14 @@ export class InboundPipeline {
           : {}),
         reply: async (text) => {
           await reply(text)
+        },
+        replyCard: async (card) => {
+          await transport.sendReply({
+            chatId: msg.chatId,
+            replyToMessageId: msg.messageId,
+            replyMode: decision.replyMode,
+            card,
+          })
         },
         react: async (emojiType) => {
           if (!msg.messageId) return false
