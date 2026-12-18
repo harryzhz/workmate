@@ -745,6 +745,24 @@ describe('runtime-quota-model pure helpers', () => {
     expect(animDeclIdx).toBeGreaterThan(-1)
     expect(reducedMotionIdx).toBeGreaterThan(animDeclIdx)
 
+    // Box-sizing & flex-shrink regressions:
+    // 1) Both `.fb-obs-quota-tile` (shared by <button> and skeleton <div>) and `.fb-obs-quota-popover`
+    //    must enforce border-box so skeleton tiles never inflate by +24px width / +20px height.
+    const tileRule = quotaSlice.match(/\.fb-obs-quota-tile\s*\{([^}]*)\}/)?.[1] ?? ''
+    const popoverRule = quotaSlice.match(/\.fb-obs-quota-popover\s*\{([^}]*)\}/)?.[1] ?? ''
+    expect(tileRule).toContain('box-sizing: border-box;')
+    expect(popoverRule).toContain('box-sizing: border-box;')
+
+    // 2) Secondary profile suffix must shrink aggressively before the primary runtime name truncates.
+    const rtNameRule = quotaSlice.match(/\.fb-obs-quota-rt-name\s*\{([^}]*)\}/)?.[1] ?? ''
+    const profileRule = quotaSlice.match(/\.fb-obs-quota-profile\s*\{([^}]*)\}/)?.[1] ?? ''
+    const rtNameShrink = Number(rtNameRule.match(/flex:\s*0\s+(\d+)\s+auto/)?.[1] ?? '0')
+    const profileShrink = Number(profileRule.match(/flex:\s*0\s+(\d+)\s+auto/)?.[1] ?? '0')
+    expect(rtNameRule).toContain('min-width: 0;')
+    expect(profileRule).toContain('min-width: 0;')
+    expect(rtNameShrink).toBeGreaterThan(0)
+    expect(profileShrink).toBeGreaterThanOrEqual(rtNameShrink * 100)
+
     // Dead legacy 2-column selectors are completely removed
     expect(css).not.toContain('.fb-obs-quota-grid[data-multi]')
     expect(css).not.toContain('.fb-obs-quota-groups[data-split]')

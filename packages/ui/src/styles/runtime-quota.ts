@@ -5,6 +5,7 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   gap: 10px;
 }
 .fb-obs-quota-tile {
+  box-sizing: border-box;
   appearance: none;
   font: inherit;
   color: inherit;
@@ -62,6 +63,7 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 .fb-obs-quota-rt-name {
   font-size: 13px;
@@ -81,7 +83,7 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 0 2 auto;
+  flex: 0 1000 auto;
   min-width: 0;
 }
 .fb-obs-quota-count {
@@ -169,6 +171,7 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   white-space: nowrap;
 }
 .fb-obs-quota-popover {
+  box-sizing: border-box;
   position: fixed;
   z-index: 100;
   display: flex;
@@ -186,6 +189,7 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   to { opacity: 1; }
 }
 .fb-obs-quota-popover-head {
+  box-sizing: border-box;
   flex: none;
   display: flex;
   align-items: center;
@@ -231,6 +235,7 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, transparent);
 }
 .fb-obs-quota-popover-body {
+  box-sizing: border-box;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -245,6 +250,7 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
 }
 .fb-obs-quota-popover-foot {
+  box-sizing: border-box;
   flex: none;
   padding: 7px 14px 9px;
   border-top: 0.5px solid var(--dsw-alias-border-l2);
