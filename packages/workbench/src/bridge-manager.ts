@@ -255,9 +255,9 @@ export class LarkBridgeManager {
       },
       onChatsSynced: (_botId, chats) => {
         if (this.disposed || chats.length === 0) return
-        void this.collabTeamService
-          ?.refreshBindingsForChats(chats.map((c) => c.chatId))
-          .catch(() => {})
+        const chatIds = chats.map((c) => c.chatId)
+        void this.collabTeamService?.refreshBindingsForChats(chatIds).catch(() => {})
+        void this.peerCollab?.refreshLocalPeerOpenIdsForChats(chatIds).catch(() => {})
       },
     })
     store.attachBotOpenIdProvider(

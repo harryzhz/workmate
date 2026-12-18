@@ -883,9 +883,10 @@ function routeDirectMentionSlashCommand(
 ): RoutingDecision | undefined {
   const cmdRouteKey =
     groupCtx.groupSessionMode === 'chat' ? groupCtx.chatRouteKey : groupCtx.threadRouteKey
-  const collabPeerOpenIds = groupCtx.group?.collab?.enabled
-    ? new Set(groupCtx.group.collab.peers.map((p) => p.openId.trim()).filter(Boolean))
-    : undefined
+  const collabPeerOpenIds =
+    groupCtx.group?.collab?.enabled && groupCtx.group.collab.peers.length > 0
+      ? new Set(groupCtx.group.collab.peers.map((p) => p.openId.trim()).filter(Boolean))
+      : undefined
 
   if (!cmd) {
     if (msg.mentions.length <= 1) return undefined
@@ -1285,7 +1286,7 @@ export function decideLarkRouting(
   // 1.5 Group chat: bare `/cancel` or `/stop` from a human inside a collab-enabled thread
   // - No args -> emergency all-stop broadcast across the thread (`silentIfIdle: true`)
   // - With target arg (e.g. `/stop Beta`) -> targeted single-agent stop only for the matching bot
-  if (group?.collab?.enabled) {
+  if (group?.collab?.enabled && group.collab.peers.length > 0) {
     const bareCancel = parseBareCollabCancelCommand(msg)
     if (bareCancel?.mode === 'all') {
       return {

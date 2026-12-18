@@ -215,6 +215,8 @@ const BOOL_FLAGS = new Set([
   'no-listener-auto-close',
   'collab-on',
   'collab-off',
+  'auto-local-peers',
+  'no-auto-local-peers',
   'sync-local-peers',
   'no-sync-local-peers',
   'force-replace',

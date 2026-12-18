@@ -37,6 +37,7 @@ export {
 export {
   inspectEffectiveGroupConfig,
   resolveEffectiveGroupConfig,
+  type AutoLocalCollabPeerInput,
   type EffectiveGroupInspection,
   type ResolveEffectiveGroupInput,
   type ResolveEffectiveGroupResult,
@@ -247,6 +248,7 @@ export {
   type CollabPeerEntry,
   type CollabPeerRosterEntry,
   type CollabPeerRosterSnapshot,
+  type EffectiveCollabSource,
   type GroupCollabCandidate,
   type GroupCollabConfig,
   type PeerArtifactKind,

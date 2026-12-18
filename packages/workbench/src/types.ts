@@ -1,5 +1,6 @@
 import type {
   ConfigValueSource,
+  EffectiveCollabSource,
   GroupReplyMode,
   InboundLarkMessage,
   LarkBotStatus,
@@ -397,6 +398,9 @@ export interface LarkGroupView {
   readonly effectiveReasoningEffort?: string
   readonly activeSessionCount: number
   readonly inboundTotal: number
+  readonly effectiveCollabEnabled: boolean
+  readonly collabSource: EffectiveCollabSource
+  readonly effectiveCollabPeerCount: number
   readonly config: LarkGroupConfig
   readonly teamMeta?: LarkGroupTeamMeta
 }

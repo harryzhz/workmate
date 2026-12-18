@@ -19,20 +19,15 @@ import {
 } from '@workmate/channel-lark'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { LarkBridgeStore } from '../store.js'
-import { PeerCollabError, withTimeout } from './helpers.js'
+import {
+  PeerCollabError,
+  isPlaceholderLocalOpenId,
+  resolveBotOpenIdInViewerMembers,
+  summarizeBotRole,
+  withTimeout,
+} from './helpers.js'
 
 const MEMBER_LOOKUP_TIMEOUT_MS = 2_000
-
-function summarizeBotRole(bot: Pick<LarkBotConfig, 'role' | 'description'>): string {
-  if (bot.role.enabled && bot.role.name.trim()) return bot.role.name.trim()
-  const descLine = bot.description
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean)
-  if (!descLine) return ''
-  return descLine.length > 60 ? `${descLine.slice(0, 59).trim()}…` : descLine
-}
 
 export interface CollabTeamServiceHost {
   readonly store: LarkBridgeStore
@@ -102,51 +97,6 @@ export interface PreviewEffectiveMemberResult {
 
 function createShortId(prefix: string): string {
   return `${prefix}_${randomBytes(4).toString('hex')}`
-}
-
-function resolveOpenIdInViewerApp(
-  targetBot: Pick<LarkBotConfig, 'id' | 'name' | 'larkAppId'>,
-  viewerBotMembers: readonly LarkChatMember[],
-  viewerExistingPeers: readonly CollabPeerEntry[],
-  previousCachedOpenId?: string,
-): string | undefined {
-  const cleanAppId = targetBot.larkAppId.trim()
-  if (cleanAppId) {
-    const byApp = viewerBotMembers.find(
-      (m) =>
-        m.larkAppId?.trim() === cleanAppId &&
-        m.openId.trim() &&
-        !m.openId.trim().startsWith('local:'),
-    )
-    if (byApp) return byApp.openId.trim()
-  }
-
-  const cleanName = targetBot.name.trim()
-  if (cleanName) {
-    const sameName = viewerBotMembers.filter(
-      (m) =>
-        m.name.trim() === cleanName &&
-        m.openId.trim() &&
-        !m.openId.trim().startsWith('local:') &&
-        (!cleanAppId || !m.larkAppId?.trim()),
-    )
-    if (sameName.length === 1) {
-      return sameName[0]!.openId.trim()
-    }
-  }
-
-  const fromLegacyPeers = viewerExistingPeers.find(
-    (p) =>
-      ((p.localBotId?.trim() && p.localBotId.trim() === targetBot.id) ||
-        (cleanAppId && p.larkAppId?.trim() === cleanAppId)) &&
-      p.openId.trim() &&
-      !p.openId.trim().startsWith('local:'),
-  )
-  if (fromLegacyPeers) return fromLegacyPeers.openId.trim()
-
-  const cached = previousCachedOpenId?.trim()
-  if (cached && !cached.startsWith('local:')) return cached
-  return undefined
 }
 
 function areOpenIdMapsEqual(
@@ -415,12 +365,12 @@ export class CollabTeamService {
       const resolvedForViewer: Record<string, string> = {}
       for (const targetBot of teamBots) {
         if (targetBot.id === viewerBot.id) continue
-        const resolved = resolveOpenIdInViewerApp(
-          targetBot,
+        const resolved = resolveBotOpenIdInViewerMembers({
+          target: targetBot,
           viewerBotMembers,
           viewerExistingPeers,
-          prevViewerCache[targetBot.id],
-        )
+          ...(prevViewerCache[targetBot.id] ? { previousCachedOpenId: prevViewerCache[targetBot.id] } : {}),
+        })
         if (resolved) {
           resolvedForViewer[targetBot.id] = resolved
         }
@@ -476,8 +426,12 @@ export class CollabTeamService {
     if (!sourceBot) {
       throw new PeerCollabError('bot_not_found', `未找到数字伙伴 "${cleanBotId}"`, 404)
     }
-    const sourceGroup = this.host.store.getGroup(cleanBotId, cleanChatId)
-    const sourceCollab = sourceGroup?.collab
+    const rawSourceGroup = this.host.store.getGroup(cleanBotId, cleanChatId)
+    const effectiveSourceGroup =
+      typeof this.host.store.getEffectiveGroup === 'function'
+        ? this.host.store.getEffectiveGroup(cleanBotId, cleanChatId)
+        : rawSourceGroup
+    const sourceCollab = effectiveSourceGroup?.collab ?? rawSourceGroup?.collab
     const allBots = this.host.store.listBots()
     const botsById = new Map(allBots.map((b) => [b.id, b]))
     const botsByAppId = new Map(allBots.map((b) => [b.larkAppId, b]))
@@ -514,16 +468,19 @@ export class CollabTeamService {
         allowHandoff: peer.allowHandoff !== false,
         allowAsk: peer.allowAsk !== false,
       })
-      if (peer.openId.trim() && !peer.openId.trim().startsWith('local:')) {
+      if (!isPlaceholderLocalOpenId(peer.openId)) {
         seededOpenIds[sourceBot.id] ??= {}
         seededOpenIds[sourceBot.id]![localBot.id] = peer.openId.trim()
       }
     }
 
-    // Also inspect peer bots' existing group configs to capture sourceBot's roleSummary & cross open_ids.
+    // Also inspect peer bots' effective/raw group configs to capture sourceBot's roleSummary & cross open_ids.
     for (const botId of participantBotIds) {
       if (botId === sourceBot.id) continue
-      const peerGroup = this.host.store.getGroup(botId, cleanChatId)
+      const peerGroup =
+        (typeof this.host.store.getEffectiveGroup === 'function'
+          ? this.host.store.getEffectiveGroup(botId, cleanChatId)
+          : undefined) ?? this.host.store.getGroup(botId, cleanChatId)
       for (const p of peerGroup?.collab?.peers ?? []) {
         const targetLocal = resolveLocalPeerBot(p)
         if (!targetLocal || targetLocal.id === botId) continue
@@ -534,7 +491,7 @@ export class CollabTeamService {
         ) {
           participantRoleSummaries.set(sourceBot.id, p.roleSummary.trim())
         }
-        if (p.openId.trim() && !p.openId.trim().startsWith('local:')) {
+        if (!isPlaceholderLocalOpenId(p.openId)) {
           seededOpenIds[botId] ??= {}
           seededOpenIds[botId]![targetLocal.id] = p.openId.trim()
         }
@@ -587,7 +544,7 @@ export class CollabTeamService {
 
     const team = this.createTeam({
       name: teamName,
-      description: `由「${chatName}」手动多体协作转存`,
+      description: `由「${chatName}」多体协作转存`,
       coordinatorMemberId: coordMember.memberId,
       maxHops: sourceCollab?.maxHops ?? 4,
       multiMentionWaitSec: sourceCollab?.multiMentionWaitSec ?? 8,
@@ -596,8 +553,8 @@ export class CollabTeamService {
 
     const binding = await this.upsertGroupBinding(team.id, cleanChatId, {
       enabled: true,
-      workingDir: sourceGroup?.workingDir ?? '',
-      workspaceName: sourceGroup?.workspaceName ?? '',
+      workingDir: rawSourceGroup?.workingDir ?? '',
+      workspaceName: rawSourceGroup?.workspaceName ?? '',
       maxHops: sourceCollab?.maxHops,
       multiMentionWaitSec: sourceCollab?.multiMentionWaitSec,
       externalPeers,

@@ -134,10 +134,18 @@ export function applyCollabTeamTemplateToDraft(input: {
     }
   }
 
+  const assignedLocalBotIds = new Set(
+    peers.map((p) => p.localBotId?.trim() ?? '').filter(Boolean),
+  )
+  const nextExcludedLocalBotIds = (currentConfig.excludedLocalBotIds ?? []).filter(
+    (id) => !assignedLocalBotIds.has(id.trim()),
+  )
+
   return {
     config: {
       ...currentConfig,
       enabled: true,
+      excludedLocalBotIds: nextExcludedLocalBotIds,
       maxHops: template.defaultMaxHops,
       multiMentionWaitSec: template.defaultMultiMentionWaitSec,
       ...(coordinatorOpenId ? { coordinatorOpenId } : { coordinatorOpenId: undefined }),

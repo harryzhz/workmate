@@ -679,4 +679,45 @@ describe('peer-collab protocol helpers', () => {
     expect(feishuText).not.toContain('/tmp/demo/secret-host-path.md')
     expect(feishuText).toContain('• 文档：https://example.com/doc/1')
   })
+
+  it('keeps single-bot default B1 groups (enabled: true, peers: []) out of collab bare-cancel and multi-@ arbitration', () => {
+    const bot = makeBot()
+    const defaultSoloGroup = LarkGroupConfigSchema.parse({
+      key: 'bot-a:oc_solo',
+      botId: 'bot-a',
+      chatId: 'oc_solo',
+      chatName: '单伙伴群',
+      enabled: true,
+    })
+    expect(defaultSoloGroup.collab.enabled).toBe(true)
+    expect(defaultSoloGroup.collab.peers).toEqual([])
+
+    const bareStop = decideLarkRouting(
+      bot,
+      makeMsg({ chatId: 'oc_solo', text: '/stop' }),
+      {
+        groupConfig: defaultSoloGroup,
+        hasActiveSessionForRoute: () => true,
+      },
+    )
+    expect(bareStop).toMatchObject({
+      action: 'command',
+      command: { name: 'stop', args: '' },
+    })
+
+    const multiMention = resolveMultiMentionCoordinator({
+      msg: makeMsg({
+        chatId: 'oc_solo',
+        text: '@_user_1 @_user_2 看下',
+        mentions: [
+          { key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' },
+          { key: '@_user_2', openId: 'ou_unknown', name: 'Unknown' },
+        ],
+      }),
+      collab: defaultSoloGroup.collab,
+      selfBotOpenId: 'ou_alpha',
+      selfBotName: 'Alpha',
+    })
+    expect(multiMention).toBeUndefined()
+  })
 })

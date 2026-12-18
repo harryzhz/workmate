@@ -28,7 +28,7 @@ const GROUP_HELP = `用法：workmate group <子命令> [选项]
   --idle-close <分钟|inherit>                       空闲归档时长
   --role-mode inherit|append|override               角色模式（--role-name / --role-prompt / --role-prompt-file）
   --listener-on | --listener-off                    主动监听总开关（--listener-scope / --listener-mention-filter / --listener-sender-types / --listener-prompt / --listener-prompt-file 等）
-  --collab-on | --collab-off                        多智能体协作开关（--collab-peer <openId|botId|名称[::分工]> / --collab-coordinator / --collab-max-hops / --sync-local-peers）
+  --collab-on | --collab-off                        多智能体协作开关（默认开启；--auto-local-peers / --no-auto-local-peers / --collab-peer <openId|botId|名称[::分工]> / --collab-coordinator / --collab-max-hops / --sync-local-peers）
   --patch-json <JSON> | --patch-file <路径>         深度合并任意嵌套配置（分流/难度分档/成员覆写等）
 `
 
@@ -174,6 +174,8 @@ function buildGroupPatchFromFlags(flags) {
   const collabPatch = {}
   const collabOn = parseTriBool(flags, 'collab-on', 'collab-off')
   if (collabOn !== undefined) collabPatch.enabled = collabOn
+  const autoLocalPeers = parseTriBool(flags, 'auto-local-peers', 'no-auto-local-peers')
+  if (autoLocalPeers !== undefined) collabPatch.autoLocalPeers = autoLocalPeers
   const maxHops = parseIntOption(flags['collab-max-hops'], 'collab-max-hops', { min: 1, max: 10 })
   if (maxHops !== undefined) collabPatch.maxHops = maxHops
   const waitSec = parseIntOption(flags['collab-wait-sec'], 'collab-wait-sec', { min: 3, max: 20 })
@@ -398,7 +400,28 @@ export async function handleGroupCommand({
       flags,
     })
     if (Object.keys(collabResolved).length > 0) {
-      flagPatch.collab = { ...(flagPatch.collab || {}), ...collabResolved }
+      const explicitAutoLocal =
+        flagPatch.collab?.autoLocalPeers !== undefined ||
+        jsonPatch?.collab?.autoLocalPeers !== undefined
+      flagPatch.collab = {
+        ...(flagPatch.collab || {}),
+        ...collabResolved,
+        // Passing explicit `--collab-peer` preserves legacy manual-only whitelist semantics
+        // unless `--auto-local-peers` (or `--patch-json` autoLocalPeers) was explicitly specified.
+        ...(Array.isArray(collabResolved.peers) && !explicitAutoLocal
+          ? { autoLocalPeers: false }
+          : {}),
+      }
+      if (Array.isArray(collabResolved.peers) && Array.isArray(baseConfig.collab?.excludedLocalBotIds)) {
+        const addedLocalIds = new Set(
+          collabResolved.peers.map((p) => p.localBotId?.trim() || '').filter(Boolean),
+        )
+        if (addedLocalIds.size > 0) {
+          flagPatch.collab.excludedLocalBotIds = baseConfig.collab.excludedLocalBotIds.filter(
+            (id) => !addedLocalIds.has(String(id).trim()),
+          )
+        }
+      }
     }
 
     const syncLocalPeers = parseTriBool(flags, 'sync-local-peers', 'no-sync-local-peers')

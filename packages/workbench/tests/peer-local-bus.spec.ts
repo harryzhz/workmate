@@ -1388,13 +1388,14 @@ describe('LocalPeerBus — zero-tail handoff, deterministic multi-@ arbitration 
         }),
       ).rejects.toMatchObject({ code: 'peer_target_collab_disabled', status: 403 })
 
-      // 2c. Target group has collab enabled, but source bot is NOT in reciprocal peers whitelist
+      // 2c. Target group has collab enabled (manual-only), but source bot is NOT in reciprocal peers whitelist
       store.upsertGroup({
         botId: botB.id,
         chatId: 'oc_team',
         enabled: true,
         collab: {
           enabled: true,
+          autoLocalPeers: false,
           maxHops: 4,
           peers: [{ openId: 'ou_gamma', larkAppId: 'cli_c', localBotId: 'bot-c', name: 'Gamma' }],
         },

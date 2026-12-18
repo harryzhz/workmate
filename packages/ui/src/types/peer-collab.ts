@@ -10,8 +10,12 @@ export interface CollabPeerEntry {
   allowAsk: boolean
 }
 
+export type EffectiveCollabSource = 'team' | 'auto_local' | 'manual' | 'disabled'
+
 export interface GroupCollabConfig {
   enabled: boolean
+  autoLocalPeers?: boolean
+  excludedLocalBotIds?: string[]
   coordinatorOpenId?: string
   maxHops: number
   multiMentionWaitSec: number
@@ -27,6 +31,7 @@ export interface GroupCollabCandidate {
   localBotId?: string
   connected?: boolean
   defaultRoleSummary?: string
+  autoEligible?: boolean
 }
 
 

@@ -730,7 +730,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(28)
+      expect(store.getStorageStats().schemaVersion).toBe(29)
       const dreamWatermarkCols = (
         store.db
           .prepare('PRAGMA table_info(dream_session_watermarks)')
@@ -929,7 +929,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(28)
+      expect(store.getStorageStats().schemaVersion).toBe(29)
       const afterUpgrade = store.listPendingTurns()
       expect(afterUpgrade).toHaveLength(1)
       expect(afterUpgrade[0]).toMatchObject({
@@ -1065,7 +1065,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: migrationsWithout025,
     })
     try {
-      expect(with024And026Only.getStats().schemaVersion).toBe(28)
+      expect(with024And026Only.getStats().schemaVersion).toBe(29)
       const tables = (
         with024And026Only
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1101,7 +1101,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: ALL_MIGRATIONS,
     })
     try {
-      expect(withReal025Backfill.getStats().schemaVersion).toBe(28)
+      expect(withReal025Backfill.getStats().schemaVersion).toBe(29)
       const applied = withReal025Backfill.listAppliedMigrations()
       expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
         true,
@@ -1200,7 +1200,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // 2. Opening with full LarkBridgeStore (ALL_MIGRATIONS v1..v26) MUST succeed losslessly.
     const upgradedStore = new LarkBridgeStore(dir)
     try {
-      expect(upgradedStore.getStorageStats().schemaVersion).toBe(28)
+      expect(upgradedStore.getStorageStats().schemaVersion).toBe(29)
       const applied = upgradedStore.db.listAppliedMigrations()
       expect(applied.some((m) => m.version === 3 && m.name === '003_bridge_memory')).toBe(true)
       expect(applied.some((m) => m.version === 23 && m.name === '023_pending_turn_collab_state')).toBe(
@@ -1276,7 +1276,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // First open applies migration 028 and defaults existing rows to delegate_creator_identity = 0
     const store1 = new LarkBridgeStore(dir)
     try {
-      expect(store1.getStorageStats().schemaVersion).toBe(28)
+      expect(store1.getStorageStats().schemaVersion).toBe(29)
       expect(
         store1.db
           .listAppliedMigrations()
@@ -1338,7 +1338,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // Re-opening store is idempotent at schema v28
     const store2 = new LarkBridgeStore(dir)
     try {
-      expect(store2.getStorageStats().schemaVersion).toBe(28)
+      expect(store2.getStorageStats().schemaVersion).toBe(29)
       expect(store2.getScheduleBinding('sched-legacy-v27')?.delegateCreatorIdentity).toBeUndefined()
     } finally {
       store2.close()
@@ -1417,6 +1417,176 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       expect(defaultOff?.delegateCreatorIdentity).toBeUndefined()
     } finally {
       storeAfter.close()
+    }
+  })
+
+  it('migrates v28 groups.config_json cleanly to v29 Plan B1 defaults while preserving explicit disables and legacy manual whitelists', () => {
+    const dir = makeTempDir('workmate-mig-029-')
+    const dbPath = join(dir, DB_FILENAME)
+    const v28Migrations = ALL_MIGRATIONS.filter((m) => m.version <= 28)
+    expect(v28Migrations[v28Migrations.length - 1]?.version).toBe(28)
+
+    const legacyDb = new BridgeDatabase(dbPath, { migrations: v28Migrations })
+    try {
+      expect(legacyDb.getStats().schemaVersion).toBe(28)
+      const insertGroup = legacyDb.prepare(
+        `INSERT INTO groups (key, bot_id, chat_id, chat_name, enabled, listener_enabled, config_json, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+
+      // 1. Missing `collab` field -> upgrades to enabled: true, autoLocalPeers: true
+      insertGroup.run(
+        'bot-a:oc_missing',
+        'bot-a',
+        'oc_missing',
+        '无 collab 群',
+        1,
+        0,
+        JSON.stringify({ key: 'bot-a:oc_missing', botId: 'bot-a', chatId: 'oc_missing', chatName: '无 collab 群', enabled: true }),
+        1_700_000_000_000,
+      )
+      // 2. Old unmodified default (`enabled: false`, empty peers/coordinator, maxHops=4, waitSec=8) -> upgrades to auto
+      insertGroup.run(
+        'bot-a:oc_old_default',
+        'bot-a',
+        'oc_old_default',
+        '旧默认群',
+        1,
+        0,
+        JSON.stringify({
+          key: 'bot-a:oc_old_default',
+          botId: 'bot-a',
+          chatId: 'oc_old_default',
+          chatName: '旧默认群',
+          enabled: true,
+          collab: { enabled: false, peers: [], coordinatorOpenId: '', maxHops: 4, multiMentionWaitSec: 8 },
+        }),
+        1_700_000_000_000,
+      )
+      // 3a. Explicitly disabled with custom peers -> stays enabled: false
+      insertGroup.run(
+        'bot-a:oc_disabled_peers',
+        'bot-a',
+        'oc_disabled_peers',
+        '显式关含名单群',
+        1,
+        0,
+        JSON.stringify({
+          key: 'bot-a:oc_disabled_peers',
+          botId: 'bot-a',
+          chatId: 'oc_disabled_peers',
+          chatName: '显式关含名单群',
+          enabled: true,
+          collab: {
+            enabled: false,
+            peers: [{ openId: 'ou_beta', localBotId: 'bot-b', name: 'Beta', roleSummary: '研发' }],
+            coordinatorOpenId: '',
+            maxHops: 4,
+            multiMentionWaitSec: 8,
+          },
+        }),
+        1_700_000_000_000,
+      )
+      // 3b. Explicitly disabled with custom maxHops -> stays enabled: false
+      insertGroup.run(
+        'bot-a:oc_disabled_custom_hops',
+        'bot-a',
+        'oc_disabled_custom_hops',
+        '显式关改轮次群',
+        1,
+        0,
+        JSON.stringify({
+          key: 'bot-a:oc_disabled_custom_hops',
+          botId: 'bot-a',
+          chatId: 'oc_disabled_custom_hops',
+          chatName: '显式关改轮次群',
+          enabled: true,
+          collab: { enabled: false, peers: [], coordinatorOpenId: '', maxHops: 6, multiMentionWaitSec: 8 },
+        }),
+        1_700_000_000_000,
+      )
+      // 4. Legacy manually enabled group -> sets autoLocalPeers: false to preserve exact whitelist
+      insertGroup.run(
+        'bot-a:oc_legacy_manual',
+        'bot-a',
+        'oc_legacy_manual',
+        '历史手动协作群',
+        1,
+        0,
+        JSON.stringify({
+          key: 'bot-a:oc_legacy_manual',
+          botId: 'bot-a',
+          chatId: 'oc_legacy_manual',
+          chatName: '历史手动协作群',
+          enabled: true,
+          collab: {
+            enabled: true,
+            peers: [{ openId: 'ou_beta', localBotId: 'bot-b', name: 'Beta', roleSummary: '研发' }],
+            coordinatorOpenId: 'ou_beta',
+            maxHops: 6,
+            multiMentionWaitSec: 8,
+          },
+        }),
+        1_700_000_000_000,
+      )
+    } finally {
+      legacyDb.close({ checkpoint: true })
+    }
+
+    const store = new LarkBridgeStore(dir)
+    try {
+      expect(store.getStorageStats().schemaVersion).toBe(29)
+      expect(
+        store.db
+          .listAppliedMigrations()
+          .some((m) => m.version === 29 && m.name === '029_default_group_collab'),
+      ).toBe(true)
+
+      const missing = store.getGroup('bot-a', 'oc_missing')
+      expect(missing?.collab).toMatchObject({
+        enabled: true,
+        autoLocalPeers: true,
+        excludedLocalBotIds: [],
+        peers: [],
+      })
+
+      const oldDefault = store.getGroup('bot-a', 'oc_old_default')
+      expect(oldDefault?.collab).toMatchObject({
+        enabled: true,
+        autoLocalPeers: true,
+        excludedLocalBotIds: [],
+        peers: [],
+      })
+
+      const disabledPeers = store.getGroup('bot-a', 'oc_disabled_peers')
+      expect(disabledPeers?.collab.enabled).toBe(false)
+      expect(disabledPeers?.collab.peers).toHaveLength(1)
+
+      const disabledHops = store.getGroup('bot-a', 'oc_disabled_custom_hops')
+      expect(disabledHops?.collab.enabled).toBe(false)
+      expect(disabledHops?.collab.maxHops).toBe(6)
+
+      const legacyManual = store.getGroup('bot-a', 'oc_legacy_manual')
+      expect(legacyManual?.collab).toMatchObject({
+        enabled: true,
+        autoLocalPeers: false,
+        excludedLocalBotIds: [],
+        coordinatorOpenId: 'ou_beta',
+        maxHops: 6,
+      })
+      expect(legacyManual?.collab.peers).toHaveLength(1)
+
+      // Verify stored JSON contains native JSON booleans (not integer 0/1)
+      const rawJson = (
+        store.db
+          .prepare('SELECT config_json FROM groups WHERE key = ?')
+          .get('bot-a:oc_old_default') as { config_json: string }
+      ).config_json
+      const parsedRaw = JSON.parse(rawJson) as { collab: { enabled: unknown; autoLocalPeers: unknown } }
+      expect(parsedRaw.collab.enabled).toBe(true)
+      expect(parsedRaw.collab.autoLocalPeers).toBe(true)
+    } finally {
+      store.close()
     }
   })
 })

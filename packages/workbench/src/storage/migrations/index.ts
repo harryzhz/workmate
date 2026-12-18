@@ -30,6 +30,7 @@ import { TELEMETRY_INDEX_SLIMMING_MIGRATION } from './025-telemetry-index-slimmi
 import { COLLAB_TEAMS_MIGRATION } from './026-collab-teams.js'
 import { COLLAB_TASK_SESSIONS_MIGRATION } from './027-collab-task-sessions.js'
 import { SCHEDULE_DELEGATE_IDENTITY_MIGRATION } from './028-schedule-delegate-identity.js'
+import { DEFAULT_GROUP_COLLAB_MIGRATION } from './029-default-group-collab.js'
 
 export type { SqlMigration }
 export {
@@ -61,6 +62,7 @@ export {
   COLLAB_TEAMS_MIGRATION,
   COLLAB_TASK_SESSIONS_MIGRATION,
   SCHEDULE_DELEGATE_IDENTITY_MIGRATION,
+  DEFAULT_GROUP_COLLAB_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -92,6 +94,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   COLLAB_TEAMS_MIGRATION,
   COLLAB_TASK_SESSIONS_MIGRATION,
   SCHEDULE_DELEGATE_IDENTITY_MIGRATION,
+  DEFAULT_GROUP_COLLAB_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

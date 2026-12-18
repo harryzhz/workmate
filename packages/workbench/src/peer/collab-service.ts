@@ -30,7 +30,6 @@ import {
 } from './collab-handoff-dispatcher.js'
 import {
   listGroupCollabCandidates as listGroupCollabCandidatesImpl,
-  summarizeBotRole,
   syncLocalPeerGroupConfigs as syncLocalPeerGroupConfigsImpl,
   type PeerRosterSyncDeps,
 } from './collab-roster-sync.js'
@@ -48,7 +47,14 @@ import type {
   PeerCollabServicePort,
   ResolvedCollabPeer,
 } from './contracts.js'
-import { PeerCollabError, findLocalBotByPeer, withTimeout } from './helpers.js'
+import {
+  PeerCollabError,
+  findLocalBotByPeer,
+  isPlaceholderLocalOpenId,
+  resolveBotOpenIdInViewerMembers,
+  summarizeBotRole,
+  withTimeout,
+} from './helpers.js'
 import { OriginHumanResolver } from './origin-human-resolver.js'
 import type {
   MultiMentionArbitrationResult,
@@ -74,6 +80,12 @@ export {
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
 const THREAD_HISTORY_FETCH_LIMIT = 50
+const LOCAL_PEER_OPENID_LOOKUP_TIMEOUT_MS = 2_000
+const DISABLED_FALLBACK_GROUP_COLLAB: GroupCollabConfig = {
+  ...DEFAULT_GROUP_COLLAB_CONFIG,
+  enabled: false,
+  peers: [],
+}
 
 export interface PeerCollabServiceHost {
   readonly ctx: Context
@@ -184,6 +196,10 @@ export class PeerCollabService
   private readonly rosterSyncDeps: PeerRosterSyncDeps
   private readonly stopControllerDeps: PeerStopControllerDeps
   private readonly handoffDispatcherDeps: PeerHandoffDispatcherDeps
+  private readonly inflightLocalPeerLookups = new Map<
+    string,
+    Promise<Readonly<Record<string, string>>>
+  >()
 
   constructor(private readonly host: PeerCollabServiceHost) {
     this.originHumanResolver = new OriginHumanResolver(host.store, host.connections)
@@ -210,6 +226,8 @@ export class PeerCollabService
       resolveScopedTarget: (input) => this.resolveScopedTarget(input),
       listGroupPeers: (input) => this.listGroupPeers(input),
       dispatchStagedHandoff: (input) => this.dispatchStagedHandoff(input),
+      ensureLocalPeerOpenIds: (viewerBotId, chatId) =>
+        this.ensureLocalPeerOpenIds(viewerBotId, chatId),
     }
   }
 
@@ -419,7 +437,7 @@ export class PeerCollabService
       typeof this.host.store.getEffectiveGroup === 'function'
         ? this.host.store.getEffectiveGroup(botId, chatId)
         : this.host.store.getGroup(botId, chatId)
-    const collab = group?.collab ?? DEFAULT_GROUP_COLLAB_CONFIG
+    const collab = group?.collab ?? DISABLED_FALLBACK_GROUP_COLLAB
     const statuses = this.host.connections.listBotStatuses()
     const bots = this.host.store.listBots()
 
@@ -471,7 +489,10 @@ export class PeerCollabService
     if (filteredPeers.length === 0) return undefined
 
     const coordOpenId = collab.coordinatorOpenId?.trim() || ''
-    const isSelfCoordinator = Boolean(coordOpenId && selfOpenId && coordOpenId === selfOpenId)
+    const isSelfCoordinator = Boolean(
+      coordOpenId &&
+        ((selfOpenId && coordOpenId === selfOpenId) || coordOpenId === `local:${input.botId}`),
+    )
     const coordPeer =
       coordOpenId && !isSelfCoordinator
         ? filteredPeers.find((p) => p.openId === coordOpenId)
@@ -502,12 +523,123 @@ export class PeerCollabService
     return {
       botId: scope.botId,
       chatId: scope.chatId,
-      enabled: Boolean(collab.enabled),
+      enabled: Boolean(collab.enabled && peers.length > 0),
       maxHops: collab.maxHops,
       ...(collab.coordinatorOpenId ? { coordinatorOpenId: collab.coordinatorOpenId } : {}),
       multiMentionWaitSec: collab.multiMentionWaitSec,
       peers,
     }
+  }
+
+  async ensureLocalPeerOpenIds(
+    viewerBotId: string,
+    chatId: string,
+  ): Promise<Readonly<Record<string, string>>> {
+    const cleanViewerId = viewerBotId.trim()
+    const cleanChatId = chatId.trim()
+    if (!cleanViewerId || !cleanChatId) return {}
+
+    const key = `${cleanViewerId}:${cleanChatId}`
+    const inflight = this.inflightLocalPeerLookups.get(key)
+    if (inflight) return await inflight
+
+    const task = this.resolveAndCacheLocalPeerOpenIds(cleanViewerId, cleanChatId).finally(() => {
+      this.inflightLocalPeerLookups.delete(key)
+    })
+    this.inflightLocalPeerLookups.set(key, task)
+    return await task
+  }
+
+  async refreshLocalPeerOpenIdsForChats(chatIds: readonly string[]): Promise<void> {
+    const uniqueChats = new Set(chatIds.map((id) => id.trim()).filter(Boolean))
+    if (uniqueChats.size === 0) return
+    const enabledBots = this.host.store.listBots().filter((b) => b.enabled)
+    if (enabledBots.length < 2) return
+
+    for (const chatId of uniqueChats) {
+      for (const bot of enabledBots) {
+        if (!this.host.store.isBotInChat(bot.id, chatId)) continue
+        const resolved = this.host.store.resolveEffectiveGroupWithInspection?.(bot.id, chatId)
+        if (!resolved || resolved.inspection.managed || !resolved.inspection.collabEnabled) continue
+        const hasPlaceholder = Boolean(
+          resolved.group?.collab?.peers.some(
+            (p) => p.localBotId && isPlaceholderLocalOpenId(p.openId),
+          ),
+        )
+        if (!hasPlaceholder) continue
+        try {
+          await this.ensureLocalPeerOpenIds(bot.id, chatId)
+        } catch {
+          // Non-fatal background cache warmup; never disrupt chat sync.
+        }
+      }
+    }
+  }
+
+  private async resolveAndCacheLocalPeerOpenIds(
+    viewerBotId: string,
+    chatId: string,
+  ): Promise<Readonly<Record<string, string>>> {
+    const prevCache = this.host.store.getLocalPeerOpenIds?.(viewerBotId, chatId) ?? {}
+    const viewerBot = this.host.store.getBot(viewerBotId)
+    if (!viewerBot || !viewerBot.enabled) return prevCache
+
+    const allBots = this.host.store.listBots()
+    const botsById = new Map(allBots.map((b) => [b.id, b]))
+    const effective = this.host.store.getEffectiveGroup?.(viewerBotId, chatId)
+    const rawGroup = this.host.store.getGroup(viewerBotId, chatId)
+    const targetIds = new Set<string>()
+    for (const peer of effective?.collab?.peers ?? []) {
+      const id = peer.localBotId?.trim()
+      if (id && id !== viewerBotId) targetIds.add(id)
+    }
+    if (typeof this.host.store.listAutoLocalPeersInChat === 'function') {
+      for (const lp of this.host.store.listAutoLocalPeersInChat(viewerBotId, chatId)) {
+        if (lp.id && lp.id !== viewerBotId) targetIds.add(lp.id)
+      }
+    }
+    if (targetIds.size === 0) return prevCache
+
+    const viewerStatus = this.host.connections
+      .listBotStatuses?.()
+      .find((s) => s.botId === viewerBotId)
+    const canQueryLive =
+      typeof this.host.connections.listGroupMembers === 'function' &&
+      (viewerStatus === undefined || viewerStatus.connected)
+
+    let viewerBotMembers: readonly import('@workmate/channel-lark').LarkChatMember[] = []
+    if (canQueryLive) {
+      const fetched =
+        (await withTimeout(
+          this.host.connections
+            .listGroupMembers(viewerBotId, chatId, { includeAvatars: false })
+            // Degrade cleanly to existing peers / cached open_ids when member lookup fails transiently.
+            .catch(() => []),
+          LOCAL_PEER_OPENID_LOOKUP_TIMEOUT_MS,
+        )) ?? []
+      viewerBotMembers = fetched.filter((m) => m.memberType === 'bot')
+    }
+
+    const viewerExistingPeers = rawGroup?.collab?.peers ?? []
+    const resolvedMap: Record<string, string> = {}
+    for (const targetId of targetIds) {
+      const targetBot = botsById.get(targetId)
+      if (!targetBot) continue
+      const openId = resolveBotOpenIdInViewerMembers({
+        target: targetBot,
+        viewerBotMembers,
+        viewerExistingPeers,
+        ...(prevCache[targetId] ? { previousCachedOpenId: prevCache[targetId] } : {}),
+      })
+      if (openId && !isPlaceholderLocalOpenId(openId)) {
+        resolvedMap[targetId] = openId
+      }
+    }
+
+    if (Object.keys(resolvedMap).length > 0 && typeof this.host.store.mergeLocalPeerOpenIds === 'function') {
+      return this.host.store.mergeLocalPeerOpenIds(viewerBotId, chatId, resolvedMap) ?? resolvedMap
+    }
+    return prevCache
   }
 
   async listGroupCollabCandidates(botId: string, chatId: string): Promise<GroupCollabCandidate[]> {

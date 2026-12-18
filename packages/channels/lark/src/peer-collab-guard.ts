@@ -147,7 +147,7 @@ export function evaluateBotDirectMention(input: {
   const collab = input.group?.collab
   const senderOpenId = input.msg.senderOpenId?.trim() || undefined
 
-  if (collab?.enabled) {
+  if (collab?.enabled && collab.peers.length > 0) {
     const peer = findCollabPeer(collab, senderOpenId)
     if (peer) {
       if (peer.allowHandoff === false) {

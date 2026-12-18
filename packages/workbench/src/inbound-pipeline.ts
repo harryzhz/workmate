@@ -4,6 +4,7 @@ import {
   composeMultiMentionCoordinatorReminder,
   composeTurnPrompt,
   isCollabPeerSender,
+  isGroupEnabled,
   isPurePoliteClosingText,
   normalizeReplyText,
   resolveEffectiveRouterConfig,
@@ -39,6 +40,7 @@ import {
   ListenerDebounceBuffer,
   type DebouncedListenerEntry,
 } from './listener-debounce.js'
+import { isPlaceholderLocalOpenId } from './peer/helpers.js'
 import { PeerHopTracker } from './peer/hop-tracker.js'
 import type { PeerCollabOriginHuman, PendingPeerHandoff } from './peer/types.js'
 import type { AgentDecision } from './session-coordinator.js'
@@ -267,16 +269,31 @@ export class InboundPipeline {
       this.host.peerCollab?.observeInboundBotMessage?.(msg)
     }
 
-    const groupConfig =
+    const loadGroupConfig = (): LarkGroupConfig | undefined =>
       msg.chatType === 'group'
         ? (typeof this.host.store.getEffectiveGroup === 'function'
             ? this.host.store.getEffectiveGroup(bot.id, msg.chatId)
             : this.host.store.getGroup(bot.id, msg.chatId))
         : undefined
+    let groupConfig = loadGroupConfig()
+    const isActiveGroup = msg.chatType === 'group' && bot.enabled && isGroupEnabled(bot, groupConfig)
+    const needsLazyPeerOpenIdHeal =
+      isActiveGroup &&
+      Boolean(groupConfig?.collab?.enabled) &&
+      Boolean(groupConfig?.collab?.peers.some((p) => isPlaceholderLocalOpenId(p.openId))) &&
+      ((msg.senderType === 'bot' && !msg.localBusSynthetic) ||
+        (msg.senderType === 'user' && msg.mentions.length >= 2)) &&
+      typeof this.host.peerCollab?.ensureLocalPeerOpenIds === 'function'
+    if (needsLazyPeerOpenIdHeal) {
+      // Lazy self-heal app-scoped open_ids only for native bot @ and human multi-@ arbitration.
+      await this.host.peerCollab!.ensureLocalPeerOpenIds!(bot.id, msg.chatId).catch(() => undefined)
+      groupConfig = loadGroupConfig()
+    }
     const knownChatName =
       msg.chatType === 'group' ? this.host.store.resolveChatName(bot.id, msg.chatId) : undefined
     const collabSnapshot =
-      msg.chatType === 'group' &&
+      isActiveGroup &&
+      isGroupEnabled(bot, groupConfig) &&
       msg.senderType === 'bot' &&
       !msg.localBusSynthetic &&
       groupConfig?.collab?.enabled &&

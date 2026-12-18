@@ -50,7 +50,7 @@ import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import {
   GroupCollabSection,
-  matchesCollabPeerCandidate,
+  hasSelectedLocalCollabPeer,
   reconcileGroupCollabWithCandidates,
 } from './GroupCollabSection.js'
 import {
@@ -138,6 +138,7 @@ export function GroupConfigDialog({
   const [collabCandidates, setCollabCandidates] = useState<GroupCollabCandidate[]>([])
   const [loadingCollabCandidates, setLoadingCollabCandidates] = useState(false)
   const [collabReloadTick, setCollabReloadTick] = useState(0)
+  const [collabDirty, setCollabDirty] = useState(false)
   const [syncLocalPeers, setSyncLocalPeers] = useState(true)
   const [adoptingTeam, setAdoptingTeam] = useState(false)
   const [rolePreview, setRolePreview] = useState<CollabTeamPreviewResult | null>(null)
@@ -174,6 +175,7 @@ export function GroupConfigDialog({
     setDirPickerOpen(false)
     setMembers([])
     setCollabCandidates([])
+    setCollabDirty(false)
     setSyncLocalPeers(true)
     setRolePreview(null)
     setAdoptingTeam(false)
@@ -354,19 +356,27 @@ export function GroupConfigDialog({
         }
       }
       const finalDraft =
-        savedDraft.collab && collabCandidates.length > 0
+        savedDraft.collab && (collabCandidates.length > 0 || bot?.status?.botOpenId)
           ? {
               ...savedDraft,
-              collab: reconcileGroupCollabWithCandidates(savedDraft.collab, collabCandidates),
+              collab: reconcileGroupCollabWithCandidates(
+                savedDraft.collab,
+                collabCandidates,
+                bot
+                  ? {
+                      id: bot.id,
+                      ...(bot.status?.botOpenId ? { openId: bot.status.botOpenId } : {}),
+                    }
+                  : undefined,
+              ),
             }
           : savedDraft
       const shouldSyncLocalPeers = Boolean(
         !isTeamManaged &&
+          collabDirty &&
           syncLocalPeers &&
           finalDraft.collab?.enabled &&
-          finalDraft.collab.peers.some((p) =>
-            collabCandidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal),
-          ),
+          hasSelectedLocalCollabPeer(finalDraft.collab, collabCandidates),
       )
       await onSave(finalDraft, shouldSyncLocalPeers ? { syncLocalPeers: true } : undefined)
       onClose()
@@ -601,7 +611,10 @@ export function GroupConfigDialog({
                 }
               : undefined
           }
-          onChange={(collab) => patch({ collab })}
+          onChange={(collab) => {
+            setCollabDirty(true)
+            patch({ collab })
+          }}
         />
       )}
     </ConfigDialog>
