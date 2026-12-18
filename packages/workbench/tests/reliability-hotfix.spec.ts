@@ -1064,7 +1064,7 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
     expect(limiter.getStats()).toMatchObject({ active: 0, queued: 0 })
   })
 
-  it('runLiveTurnReattach adopts a runtimeLimiter lease during reattach and releases it on settlement', async () => {
+  it('runLiveTurnReattach resolves exposed preset concurrency key via host.runtimes.resolveConcurrencyKey, blocks new turns on that bucket, and releases on settlement', async () => {
     const store = makeStore()
     const bot = store.upsertBot({
       id: 'bot_reattach',
@@ -1072,7 +1072,7 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
       larkAppId: 'cli_reattach',
       larkAppSecret: 'sec_reattach',
       defaultWorkingDir: '/Users/demo/project',
-      agentPreset: 'codex',
+      agentPreset: 'codex-work',
       enabled: true,
     })
     const limiter = new RuntimeConcurrencyLimiter(1)
@@ -1102,6 +1102,11 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
       cancel: vi.fn(),
     }
 
+    const resolveConcurrencyKey = vi.fn((preset?: string, profileId?: string) => {
+      if (preset === 'codex-work') return 'codex::work'
+      return profileId ? `${preset ?? 'default'}::${profileId}` : (preset ?? 'default')
+    })
+
     const host = {
       ctx: {
         logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -1111,7 +1116,7 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
         }),
       },
       store,
-      runtimes: { list: async () => [] },
+      runtimes: { list: async () => [], resolveConcurrencyKey },
       runtimeLimiter: limiter,
       sessions: {
         acquireTurnSlot: vi.fn(async () => () => {}),
@@ -1170,7 +1175,7 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
         members: [lead],
         decision: makeDecision({
           routeKey: 'cli_reattach:oc_team:om_msg_1',
-          agentPreset: 'codex',
+          agentPreset: 'codex-work',
           useCard: false,
         }),
         groupConfig: undefined as unknown as LarkGroupConfig | undefined,
@@ -1202,10 +1207,29 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
     )
 
     await vi.waitFor(() => expect(activeDuringReattach).toBe(1))
-    expect(limiter.getStats().byRuntime.codex?.active).toBe(1)
+    expect(resolveConcurrencyKey).toHaveBeenCalledWith('codex-work', undefined)
+    expect(limiter.getStats().byRuntime['codex::work']?.active).toBe(1)
+    expect(limiter.getStats().byRuntime['codex-work']).toBeUndefined()
+
+    // New turn targeting the canonical `codex::work` bucket MUST block until reattach finishes
+    let queuedAcquired = false
+    const queuedPromise = limiter
+      .acquire({ runtimeKey: 'codex::work', priority: 'interactive' })
+      .then((lease) => {
+        queuedAcquired = true
+        return lease
+      })
+    await Promise.resolve()
+    expect(queuedAcquired).toBe(false)
+    expect(limiter.getStats().byRuntime['codex::work']).toEqual({ active: 1, queued: 1 })
 
     releaseTurnEnd()
     await reattachPromise
+
+    const nextLease = await queuedPromise
+    expect(queuedAcquired).toBe(true)
+    expect(nextLease?.runtimeKey).toBe('codex::work')
+    nextLease?.release()
     expect(limiter.getStats().active).toBe(0)
   })
 

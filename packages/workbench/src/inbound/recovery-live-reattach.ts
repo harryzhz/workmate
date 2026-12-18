@@ -645,10 +645,16 @@ export async function runLiveTurnReattach(
       })
       return
     }
-    const runtimeKey = buildRuntimeConcurrencyKey(
-      prepared.boundDecision.agentPreset,
-      prepared.boundDecision.runtimeProfileId,
-    )
+    const runtimeKey =
+      typeof host.runtimes?.resolveConcurrencyKey === 'function'
+        ? host.runtimes.resolveConcurrencyKey(
+            prepared.boundDecision.agentPreset,
+            prepared.boundDecision.runtimeProfileId,
+          )
+        : buildRuntimeConcurrencyKey(
+            prepared.boundDecision.agentPreset,
+            prepared.boundDecision.runtimeProfileId,
+          )
     runtimeLease = host.runtimeLimiter?.adoptActiveLease(runtimeKey)
     host.store.recordEvent({
       botId: bot.id,
