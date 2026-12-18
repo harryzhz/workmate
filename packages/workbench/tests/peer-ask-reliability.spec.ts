@@ -220,8 +220,14 @@ function makeFakeBusDeps(
   overrides?: {
     readonly threadAnchor?: string
     readonly rootId?: string
-    readonly acquireSessionId?: () => string
-    readonly currentAgent?: () => Agent
+    readonly acquireSessionId?: (bot: { readonly id: string }) => string
+    readonly currentAgent?: (bot: { readonly id: string }) => Agent
+    readonly extraBots?: readonly {
+      readonly botId: string
+      readonly larkAppId: string
+      readonly name: string
+      readonly botOpenId: string
+    }[]
     readonly runTurn?: (
       agent: Agent,
       content: readonly { type: string; text?: string }[],
@@ -239,6 +245,14 @@ function makeFakeBusDeps(
     listMessages: vi.fn(async () => []),
     resolveUserSummary: vi.fn(async () => ({ name: 'never' })),
   } as unknown as LarkBotTransport
+  const extraTransports = new Map<string, LarkBotTransport>()
+  for (const extra of overrides?.extraBots ?? []) {
+    extraTransports.set(extra.botId, {
+      state: { botOpenId: extra.botOpenId },
+      listMessages: vi.fn(async () => []),
+      resolveUserSummary: vi.fn(async () => ({ name: 'never' })),
+    } as unknown as LarkBotTransport)
+  }
   const connections = {
     listBotStatuses: vi.fn(() => [
       {
@@ -259,24 +273,50 @@ function makeFakeBusDeps(
         botOpenId: 'ou_beta_demo',
         activeBindings: 0,
       },
+      ...(overrides?.extraBots ?? []).map((extra) => ({
+        botId: extra.botId,
+        larkAppId: extra.larkAppId,
+        name: extra.name,
+        enabled: true,
+        connected: true,
+        botOpenId: extra.botOpenId,
+        activeBindings: 0,
+      })),
     ]),
     getTransport: vi.fn((id: string) =>
-      id === 'bot-alpha' ? transportA : id === 'bot-beta' ? transportB : undefined,
+      id === 'bot-alpha'
+        ? transportA
+        : id === 'bot-beta'
+          ? transportB
+          : extraTransports.get(id),
     ),
-    transportFor: vi.fn((b: { id: string }) => (b.id === 'bot-beta' ? transportB : transportA)),
+    transportFor: vi.fn(
+      (b: { id: string }) =>
+        extraTransports.get(b.id) ?? (b.id === 'bot-beta' ? transportB : transportA),
+    ),
   }
+  const ephemeralExecContexts = new Map<string, Record<string, unknown>>()
   const facade = {
     resolveCliSessionIdentity: vi.fn((sid?: string) => ({
       provided: Boolean(sid),
       canonicalSessionId: sid,
     })),
-    resolveAgentContext: vi.fn(() => ({
-      bound: true,
-      botId: 'bot-alpha',
-      chatId: 'oc_team_demo',
-    })),
+    resolveAgentContext: vi.fn((sid?: string) => {
+      const ep = sid ? ephemeralExecContexts.get(sid) : undefined
+      if (ep) {
+        return {
+          bound: true,
+          botId: String(ep.botId),
+          chatId: String(ep.chatId),
+        }
+      }
+      return {
+        bound: true,
+        botId: 'bot-alpha',
+        chatId: 'oc_team_demo',
+      }
+    }),
   }
-  const ephemeralExecContexts = new Map<string, Record<string, unknown>>()
   const anchor = overrides?.threadAnchor ?? 'om_thread_anchor_1'
   const inbound = {
     getExecutingTurnContext: vi.fn((sid: string) => {
@@ -313,11 +353,11 @@ function makeFakeBusDeps(
   const acquiredOpts: Array<Record<string, unknown>> = []
   const sessions = {
     acquireAgent: vi.fn(
-      async (_b: unknown, _m: unknown, _d: unknown, opts?: Record<string, unknown>) => {
+      async (bot: { readonly id: string }, _m: unknown, _d: unknown, opts?: Record<string, unknown>) => {
         acquiredOpts.push(opts ?? {})
-        const sid = overrides?.acquireSessionId?.() ?? 'sess_ephemeral_beta'
+        const sid = overrides?.acquireSessionId?.(bot) ?? 'sess_ephemeral_beta'
         const agent =
-          overrides?.currentAgent?.() ?? ({ status: 'running' } as unknown as Agent)
+          overrides?.currentAgent?.(bot) ?? ({ status: 'running' } as unknown as Agent)
         return { sessionId: sid, agent }
       },
     ),
@@ -1045,6 +1085,260 @@ describe('PR-2 peer ask reliability, budget guard, thread memory, and human-wait
       } finally {
         approvals.dispose()
         questions.dispose()
+      }
+    } finally {
+      store.close()
+    }
+  })
+
+  it('6) unwinds unsettled human-wait locks to ancestor peer ask when nested child peer ask exits early before settlePending', async () => {
+    vi.useFakeTimers()
+    const dataDir = makeTempDir('wm-pr2-nested-wait-')
+    const workDir = makeTempDir('wm-pr2-nested-wait-work-')
+    const store = new LarkBridgeStore(dataDir)
+    try {
+      const { botB } = seedTeamBots(store, workDir)
+      const botC = store.upsertBot(
+        LarkBotConfigSchema.parse({
+          id: 'bot-gamma',
+          name: 'Gamma',
+          larkAppId: 'cli_gamma_demo',
+          larkAppSecret: 'sec_gamma',
+          defaultWorkingDir: workDir,
+          groupAccessMode: 'all_joined',
+          agentPreset: 'codex',
+          model: 'gpt-demo-pro',
+          reasoningEffort: 'xhigh',
+        }),
+      )
+      store.upsertGroup({
+        botId: botB.id,
+        chatId: 'oc_team_demo',
+        chatName: '协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          maxHops: 4,
+          peers: [
+            {
+              openId: 'ou_alpha_demo',
+              larkAppId: 'cli_alpha_demo',
+              localBotId: 'bot-alpha',
+              name: 'Alpha',
+              roleSummary: '统筹伙伴',
+            },
+            {
+              openId: 'ou_gamma_demo',
+              larkAppId: 'cli_gamma_demo',
+              localBotId: 'bot-gamma',
+              name: 'Gamma',
+              roleSummary: '执行伙伴',
+            },
+          ],
+        },
+      })
+      store.upsertGroup({
+        botId: botC.id,
+        chatId: 'oc_team_demo',
+        chatName: '协作群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          maxHops: 4,
+          peers: [
+            {
+              openId: 'ou_beta_demo',
+              larkAppId: 'cli_beta_demo',
+              localBotId: 'bot-beta',
+              name: 'Beta',
+              roleSummary: '复核伙伴',
+            },
+          ],
+        },
+      })
+      store.upsertSenderProfile({
+        botId: botC.id,
+        openId: 'ou_human_c',
+        unionId: 'on_human_demo',
+        name: '林工',
+        senderType: 'user',
+      })
+
+      const eventCtx = createEventBusCtx()
+      const steerSpyA = vi.fn(async (_msg: UserMessage) => 'steered' as const)
+      const steerSpyB = vi.fn(async (_msg: UserMessage) => 'steered' as const)
+      const agentA = {
+        id: 'agent-a',
+        status: 'running',
+        trySteerActiveTurn: steerSpyA,
+      } as unknown as Agent
+      const agentB = {
+        id: 'agent-b',
+        status: 'running',
+        trySteerActiveTurn: steerSpyB,
+      } as unknown as Agent
+
+      let cancelSignalA!: AbortSignal
+      let cancelSignalB!: AbortSignal
+      const { bus, inbound } = makeFakeBusDeps(store, eventCtx, {
+        extraBots: [
+          {
+            botId: 'bot-gamma',
+            larkAppId: 'cli_gamma_demo',
+            name: 'Gamma',
+            botOpenId: 'ou_gamma_demo',
+          },
+        ],
+        acquireSessionId: (bot) =>
+          bot.id === 'bot-gamma' ? 'sess_nested_gamma_b' : 'sess_nested_beta_a',
+        currentAgent: (bot) => (bot.id === 'bot-gamma' ? agentB : agentA),
+        runTurn: (agent, _content, opts) =>
+          new Promise<string>((_resolve, reject) => {
+            if (agent === agentA) {
+              cancelSignalA = opts.cancelSignal
+            } else {
+              cancelSignalB = opts.cancelSignal
+            }
+            opts.cancelSignal.addEventListener(
+              'abort',
+              () => reject(new TurnAbortedError('user', 'aborted')),
+              { once: true },
+            )
+          }),
+      })
+
+      const interactiveHost = {
+        ctx: eventCtx as unknown as Context,
+        store,
+        sessionWebUrl: () => undefined,
+        getExecutingTurnContext: (sid: string) => inbound.getExecutingTurnContext(sid) as never,
+        sendOriginCard: vi.fn(async () => ({ messageId: 'om_card_nested' })),
+        patchOriginCard: vi.fn(async () => {}),
+        onHumanWaitChanged: (ev: {
+          readonly sessionId: string
+          readonly interactionId: string
+          readonly waiting: boolean
+        }) => {
+          if (ev.waiting) bus.beginSessionHumanWait(ev.sessionId, ev.interactionId)
+          else bus.endSessionHumanWait(ev.sessionId, ev.interactionId)
+        },
+      }
+      const approvals = new FeishuApprovalService(interactiveHost)
+
+      try {
+        // Outer peer ask A (parent -> Beta, 10s wall-clock budget)
+        const askAPromise = bus.executePeerAsk({
+          sessionId: 'sess_parent_alpha',
+          to: 'Beta',
+          question: '检查嵌套委派状态',
+          timeoutMs: 10_000,
+          enforceCliScope: true,
+        })
+        const askAResultPromise = askAPromise.then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+
+        // Advance 2,000ms on A (remaining wall clock = 8,000ms, remaining to 75% soft brake = 5,500ms)
+        await vi.advanceTimersByTimeAsync(2_000)
+        expect(cancelSignalA.aborted).toBe(false)
+
+        // Mark an in-flight tool on A so A's 75% soft brake arms cleanly on tool/result
+        const sessionA = { id: 'sess_nested_beta_a' } as unknown as Session
+        eventCtx.emitSessionEvent(sessionA, {
+          seq: 1,
+          time: Date.now(),
+          type: 'tool/call',
+          data: { callId: 'c_nested_a', name: 'peer_ask', arguments: '{}' },
+        } as unknown as SessionEvent)
+
+        // Nested child peer ask B (Beta -> Gamma)
+        const childAbort = new AbortController()
+        const askBPromise = bus.executePeerAsk({
+          sessionId: 'sess_nested_beta_a',
+          to: 'Gamma',
+          question: '执行需人类审批的只读诊断',
+          timeoutMs: 10_000,
+          signal: childAbort.signal,
+          enforceCliScope: true,
+        })
+        const askBResultPromise = askBPromise.then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+
+        await vi.advanceTimersByTimeAsync(10)
+        expect(cancelSignalB.aborted).toBe(false)
+
+        // B triggers human approval card -> pauses BOTH B and ancestor A
+        const approvalPromise = approvals.requestForSession({
+          sessionId: 'sess_nested_gamma_b',
+          toolName: 'run_command',
+          reason: '嵌套审批测试',
+          timeoutMs: 300_000,
+        })
+        await Promise.resolve()
+        const pendingApproval = approvals.listPending()[0]
+        expect(pendingApproval?.sessionId).toBe('sess_nested_gamma_b')
+
+        // While paused for 60s (6x budget), neither A nor B may time out or fire 75% soft brake
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(cancelSignalA.aborted).toBe(false)
+        expect(cancelSignalB.aborted).toBe(false)
+        expect(steerSpyA).not.toHaveBeenCalled()
+        expect(steerSpyB).not.toHaveBeenCalled()
+
+        // Cancel B BEFORE settlePending fires: B exits `finally` synchronously while approval is still pending
+        childAbort.abort(new TurnAbortedError('user', 'cancel nested child'))
+        const bOutcome = await askBResultPromise
+        expect(bOutcome.ok).toBe(false)
+        if (!bOutcome.ok) {
+          expect(bOutcome.error).toMatchObject({
+            code: 'peer_ask_cancelled',
+            status: 499,
+          })
+        }
+
+        // Advance 1,000ms BEFORE settlePending fires to prove A's wall clock resumed immediately in B's finally
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(cancelSignalA.aborted).toBe(false)
+        expect(steerSpyA).not.toHaveBeenCalled()
+
+        // Now simulate late asynchronous settlePending & duplicate endSessionHumanWait calls (must be idempotent)
+        const decided = approvals.decideFromOwnerWeb(pendingApproval!.id, 'deny', '林工')
+        expect(decided.ok).toBe(true)
+        await approvalPromise
+        bus.endSessionHumanWait('sess_nested_gamma_b', pendingApproval!.id)
+        bus.endSessionHumanWait('sess_nested_beta_a', pendingApproval!.id)
+
+        // Outer A had 2,010ms + 1,000ms = 3,010ms active -> 4,490ms left to 75% brake (7,500ms)
+        await vi.advanceTimersByTimeAsync(4_489)
+        expect(cancelSignalA.aborted).toBe(false)
+        expect(steerSpyA).not.toHaveBeenCalled()
+
+        // At 75% elapsed (7,500ms active), completing A's in-flight tool fires A's 75% soft brake cleanly
+        await vi.advanceTimersByTimeAsync(1)
+        eventCtx.emitSessionEvent(sessionA, {
+          seq: 2,
+          time: Date.now(),
+          type: 'tool/result',
+          data: { message: { toolCallId: 'c_nested_a' } },
+        } as unknown as SessionEvent)
+        expect(steerSpyA).toHaveBeenCalledTimes(1)
+        expect(cancelSignalA.aborted).toBe(false)
+
+        // Advancing remaining 2,500ms triggers A's wall-clock timeout cleanly (never permanently hung!)
+        await vi.advanceTimersByTimeAsync(2_500)
+        const aOutcome = await askAResultPromise
+        expect(aOutcome.ok).toBe(false)
+        if (!aOutcome.ok) {
+          expect(aOutcome.error).toMatchObject({
+            code: 'peer_ask_timeout',
+            status: 504,
+          })
+        }
+      } finally {
+        approvals.dispose()
       }
     } finally {
       store.close()

@@ -1511,9 +1511,14 @@ export class LocalPeerBus implements LocalPeerBusPort {
     } finally {
       budgetGuard?.dispose()
       deadlineTimer.dispose()
-      clockControl.activeHumanWaitIds.clear()
       clockControl.pause = undefined
       clockControl.resume = undefined
+      if (ephemeralSessionId && clockControl.activeHumanWaitIds.size > 0) {
+        for (const waitId of [...clockControl.activeHumanWaitIds]) {
+          this.endSessionHumanWait(ephemeralSessionId, waitId)
+        }
+      }
+      clockControl.activeHumanWaitIds.clear()
       linked.dispose()
       unregisterExecCtx?.()
       this.activeAsksById.delete(askId)
