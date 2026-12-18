@@ -242,7 +242,10 @@ export class ConfigRepo {
     return this.loadBotsCache().byId.get(id)
   }
 
-  upsertBot(raw: unknown): LarkBotConfig {
+  upsertBot(
+    raw: unknown,
+    options: { readonly preserveUninitializedAdmins?: boolean } = {},
+  ): LarkBotConfig {
     const candidate = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {}
     const existing = typeof candidate.id === 'string' ? this.getBot(candidate.id) : undefined
     if (existing && (!candidate.larkAppSecret || String(candidate.larkAppSecret).trim() === '')) {
@@ -251,19 +254,41 @@ export class ConfigRepo {
     if (existing && !candidate.avatarUrl && existing.avatarUrl) {
       candidate.avatarUrl = existing.avatarUrl
     }
+    const hasExplicitAdminUsers =
+      Object.prototype.hasOwnProperty.call(candidate, 'adminUsers') ||
+      Object.prototype.hasOwnProperty.call(candidate, 'adminUserProfiles')
+    if (existing?.adminUsersInitialized === true && candidate.adminUsersInitialized === undefined) {
+      candidate.adminUsersInitialized = true
+    }
     const parsed = LarkBotConfigSchema.parse(candidate)
     const allowedSet = new Set(parsed.allowedUsers)
     const syncedAllowed = parsed.allowedUserProfiles.filter((p) => allowedSet.has(p.openId))
     const adminSet = new Set(parsed.adminUsers)
     const syncedAdmins = parsed.adminUserProfiles.filter((p) => adminSet.has(p.openId))
+    const markAdminsInitialized =
+      parsed.adminUsersInitialized === true ||
+      parsed.adminUsers.length > 0 ||
+      Boolean(
+        existing &&
+          !options.preserveUninitializedAdmins &&
+          hasExplicitAdminUsers,
+      )
+    const needsProfileSync =
+      syncedAllowed.length !== parsed.allowedUserProfiles.length ||
+      syncedAdmins.length !== parsed.adminUserProfiles.length
+    const needsInitFlag = markAdminsInitialized && parsed.adminUsersInitialized !== true
     const finalBot: LarkBotConfig =
-      syncedAllowed.length === parsed.allowedUserProfiles.length &&
-      syncedAdmins.length === parsed.adminUserProfiles.length
+      !needsProfileSync && !needsInitFlag
         ? parsed
         : {
             ...parsed,
-            allowedUserProfiles: syncedAllowed,
-            adminUserProfiles: syncedAdmins,
+            ...(needsProfileSync
+              ? {
+                  allowedUserProfiles: syncedAllowed,
+                  adminUserProfiles: syncedAdmins,
+                }
+              : {}),
+            ...(needsInitFlag ? { adminUsersInitialized: true } : {}),
           }
 
     this.db

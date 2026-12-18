@@ -353,4 +353,111 @@ describe('CollabTeamBuilderService', () => {
     builder.dispose()
     store.close()
   })
+
+  it('preserves adminUsersInitialized as unset when applyRoleToExisting updates a legacy bot and forwards adminCliControlEnabled=false', async () => {
+    const dataDir = makeTempDir()
+    const workDir = makeTempDir()
+    const store = new LarkBridgeStore(dataDir)
+    try {
+      store.upsertBot({
+        id: 'legacy-uninit',
+        name: 'Legacy Uninit',
+        larkAppId: 'cli_legacy_uninit',
+        larkAppSecret: 'sec_legacy',
+        defaultWorkingDir: workDir,
+        adminUsers: [],
+      })
+      expect(store.getBot('legacy-uninit')?.adminUsersInitialized).toBeUndefined()
+
+      const qrJobs = new Map<string, LarkQrJobView>()
+      const startAutoCreateBot = vi.fn(async (rawBody: Record<string, unknown>) => {
+        store.upsertBot({
+          id: 'auto-child-1',
+          name: String(rawBody.name ?? 'Auto Child'),
+          larkAppId: 'cli_auto_child_1',
+          larkAppSecret: 'sec_child_1',
+          defaultWorkingDir: workDir,
+          adminCliControlEnabled: rawBody.adminCliControlEnabled === true,
+        })
+        const job: LarkQrJobView = {
+          jobId: 'qr-child-1',
+          status: 'succeeded',
+          stepMessage: 'ok',
+          createdBotId: 'auto-child-1',
+          larkAppId: 'cli_auto_child_1',
+        }
+        qrJobs.set(job.jobId, job)
+        return job
+      })
+
+      const connections = {
+        startAutoCreateBot,
+        listBotStatuses: () => [
+          { botId: 'legacy-uninit', botOpenId: 'ou_legacy_bot', connected: true },
+          { botId: 'auto-child-1', botOpenId: 'ou_child_bot', connected: true },
+        ],
+        listGroupMembers: vi.fn(async () => []),
+      } as unknown as BotConnectionPool
+      const teamService = new CollabTeamService({ store, connections })
+      const builder = new CollabTeamBuilderService({
+        store,
+        platform: {
+          inspectOpenPlatformSession: vi.fn(async () => ({ authenticated: true })),
+          getJob: (id: string) => qrJobs.get(id),
+        },
+        connections,
+        peerCollab: { syncLocalPeerGroupConfigs: vi.fn(async () => []) } as unknown as PeerCollabService,
+        teamService,
+        syncGroupWorkspace: vi.fn(async () => {}),
+        pollIntervalMs: 5,
+      })
+
+      const initial = await builder.startCreateTeam({
+        teamName: 'PreserveTeam',
+        defaultWorkingDir: workDir,
+        adminCliControlEnabled: false,
+        members: [
+          {
+            roleKey: 'lead',
+            mode: 'existing',
+            existingBotId: 'legacy-uninit',
+            name: 'Legacy Lead',
+            roleName: 'Team Lead',
+            roleSummary: '协调调度',
+            systemPrompt: '负责拆解任务',
+            applyRoleToExisting: true,
+            isCoordinator: true,
+          },
+          {
+            roleKey: 'worker',
+            mode: 'auto_create',
+            name: 'Auto Worker',
+            roleSummary: '执行开发',
+          },
+        ],
+      })
+
+      let latest = builder.getJob(initial.jobId)
+      for (let i = 0; i < 40 && latest?.status === 'running'; i += 1) {
+        await new Promise((r) => setTimeout(r, 15))
+        latest = builder.getJob(initial.jobId)
+      }
+      expect(latest?.status).toBe('succeeded')
+
+      // Legacy bot's role was updated, yet adminUsersInitialized remains undefined so creator backfill still works
+      const updatedLegacy = store.getBot('legacy-uninit')
+      expect(updatedLegacy?.role.name).toBe('Team Lead')
+      expect(updatedLegacy?.adminUsers).toEqual([])
+      expect(updatedLegacy?.adminUsersInitialized).toBeUndefined()
+
+      // Explicit adminCliControlEnabled=false was forwarded into startAutoCreateBot
+      expect(startAutoCreateBot).toHaveBeenCalledWith(
+        expect.objectContaining({ adminCliControlEnabled: false }),
+      )
+
+      builder.dispose()
+    } finally {
+      store.close()
+    }
+  })
 })

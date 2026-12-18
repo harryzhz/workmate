@@ -900,12 +900,33 @@ describe('Group slash-command permission tightening', () => {
       runTurn: vi.fn(async () => ''),
     }
 
-    // Group /agent rejected without mutating bot or group config
+    // Group /agent read-only status works for any group member
     await handleSlashCommand(deps, {
       bot,
       group,
       chatType: 'group',
+      chatId: 'oc_team',
       senderOpenId: 'ou_member',
+      senderType: 'user',
+      command: { name: 'agent', args: '' },
+      routeKey: 'cli_test:oc_team:om_1',
+      workingDir: dir,
+      workspaceName: '研发群',
+      reply: async (text) => {
+        replies.push(text)
+      },
+    })
+    expect(replies.at(-1)).toContain('本群生效运行时：standard（跟随数字伙伴默认）')
+    expect(replies.at(-1)).toContain('/agent inherit')
+
+    // Group /agent mutation rejected fail-closed when adminUsers is empty
+    await handleSlashCommand(deps, {
+      bot,
+      group,
+      chatType: 'group',
+      chatId: 'oc_team',
+      senderOpenId: 'ou_member',
+      senderType: 'user',
       command: { name: 'agent', args: 'codex' },
       routeKey: 'cli_test:oc_team:om_1',
       workingDir: dir,
@@ -914,9 +935,73 @@ describe('Group slash-command permission tightening', () => {
         replies.push(text)
       },
     })
-    expect(replies.at(-1)).toContain('群聊中禁止通过 /agent 修改运行时配置')
+    expect(replies.at(-1)).toContain('尚未为数字伙伴「Team Bot」配置管理员')
     expect(store.getBot('bot-1')?.agentPreset).toBe('standard')
     expect(store.getGroup('bot-1', 'oc_team')?.agentPreset).toBe('')
+
+    // Group /agent mutation allows configured human admin to set group override without mutating bot global default
+    const adminBot = store.upsertBot({ ...bot, adminUsers: ['ou_admin'] })
+    await handleSlashCommand(deps, {
+      bot: adminBot,
+      group,
+      chatType: 'group',
+      chatId: 'oc_team',
+      senderOpenId: 'ou_member',
+      senderType: 'user',
+      command: { name: 'agent', args: 'codex' },
+      routeKey: 'cli_test:oc_team:om_1',
+      workingDir: dir,
+      workspaceName: '研发群',
+      reply: async (text) => {
+        replies.push(text)
+      },
+    })
+    expect(replies.at(-1)).toContain('仅数字伙伴「Team Bot」配置的管理员可在群聊中修改本群运行时')
+    expect(store.getGroup('bot-1', 'oc_team')?.runtimeMode).toBe('inherit')
+
+    await handleSlashCommand(deps, {
+      bot: adminBot,
+      group,
+      chatType: 'group',
+      chatId: 'oc_team',
+      senderOpenId: 'ou_admin',
+      senderType: 'user',
+      command: { name: 'agent', args: 'codex' },
+      routeKey: 'cli_test:oc_team:om_1',
+      workingDir: dir,
+      workspaceName: '研发群',
+      reply: async (text) => {
+        replies.push(text)
+      },
+    })
+    expect(replies.at(-1)).toContain('本群独立运行时已切换为 Codex')
+    expect(store.getBot('bot-1')?.agentPreset).toBe('standard')
+    expect(store.getGroup('bot-1', 'oc_team')).toMatchObject({
+      runtimeMode: 'override',
+      agentPreset: 'codex',
+    })
+
+    // Group /agent inherit restores following bot default
+    await handleSlashCommand(deps, {
+      bot: adminBot,
+      group: store.getGroup('bot-1', 'oc_team'),
+      chatType: 'group',
+      chatId: 'oc_team',
+      senderOpenId: 'ou_admin',
+      senderType: 'user',
+      command: { name: 'agent', args: 'inherit' },
+      routeKey: 'cli_test:oc_team:om_1',
+      workingDir: dir,
+      workspaceName: '研发群',
+      reply: async (text) => {
+        replies.push(text)
+      },
+    })
+    expect(replies.at(-1)).toContain('本群运行时已恢复跟随数字伙伴默认（当前生效：standard）')
+    expect(store.getGroup('bot-1', 'oc_team')?.runtimeMode).toBe('inherit')
+
+    // Restore empty-admin bot for remaining assertions below
+    store.upsertBot({ ...bot, adminUsers: [] })
 
     // Group /model without args is allowed read-only even with no active session
     await handleSlashCommand(deps, {
@@ -963,7 +1048,7 @@ describe('Group slash-command permission tightening', () => {
     expect(store.getBot('bot-1')?.model).toBe('provider/default')
     expect(store.getGroup('bot-1', 'oc_team')?.runtimeMode).toBe('inherit')
 
-    // Group /help omits /agent command, documents /model viewing + session/group switching, and notes restriction
+    // Group /help documents group /agent, /admin-cli, and /model viewing + switching
     await handleSlashCommand(deps, {
       bot,
       group,
@@ -978,10 +1063,10 @@ describe('Group slash-command permission tightening', () => {
       },
     })
     expect(replies.at(-1)).toContain('/status')
+    expect(replies.at(-1)).toContain('/agent [运行时 ID [启动配置 ID] | inherit | status]')
+    expect(replies.at(-1)).toContain('/admin-cli [on|off|status [all]]')
     expect(replies.at(-1)).toContain('/model [模型 ID] [思考强度]')
     expect(replies.at(-1)).toContain('/model inherit')
-    expect(replies.at(-1)).toContain('仅允许在 WorkMate 控制台或私聊中修改')
-    expect(replies.at(-1)).not.toContain('/agent <')
 
     // Group /status still works and keeps backward-compatible format
     await handleSlashCommand(deps, {
@@ -1015,5 +1100,144 @@ describe('Group slash-command permission tightening', () => {
     })
     expect(replies.at(-1)).toContain('默认运行时已切换为 Codex')
     expect(store.getBot('bot-1')?.agentPreset).toBe('codex')
+  })
+
+  it('handles deterministic /admin-cli on|off|status across self and target bots with strict human admin checks and audit logging', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const botA = store.upsertBot({
+      id: 'bot-alpha',
+      name: 'Alpha Bot',
+      larkAppId: 'cli_alpha',
+      larkAppSecret: 'sec_alpha',
+      defaultWorkingDir: dir,
+      adminUsers: ['ou_admin'],
+      adminCliControlEnabled: false,
+    })
+    store.upsertBot({
+      id: 'bot-beta',
+      name: 'Beta Helper',
+      larkAppId: 'cli_beta',
+      larkAppSecret: 'sec_beta',
+      defaultWorkingDir: dir,
+      adminUsers: ['ou_admin'],
+      adminCliControlEnabled: false,
+    })
+    store.upsertBot({
+      id: 'bot-other',
+      name: 'Other Admin Bot',
+      larkAppId: 'cli_other',
+      larkAppSecret: 'sec_other',
+      defaultWorkingDir: dir,
+      adminUsers: ['ou_other_admin'],
+      adminCliControlEnabled: false,
+    })
+
+    const fakeCtx = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => undefined,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      agents: { get: () => undefined },
+      sessions: { list: () => [] },
+    } as unknown as Context
+    const runtimes = new RuntimeCatalog(fakeCtx)
+    const replies: string[] = []
+    const deps = {
+      ctx: fakeCtx,
+      store,
+      runtimes,
+      unbindRoute: vi.fn(async () => false),
+      sessionWebUrl: (sid: string) => `https://dsh.example.com/#session=${sid}`,
+      runTurn: vi.fn(async () => ''),
+    }
+
+    const runAdminCli = async (
+      args: string,
+      overrides: { senderOpenId?: string; senderType?: 'user' | 'bot'; bot?: typeof botA } = {},
+    ) => {
+      await handleSlashCommand(deps, {
+        bot: overrides.bot ?? store.getBot('bot-alpha')!,
+        chatType: 'p2p',
+        chatId: 'oc_p2p',
+        senderOpenId: overrides.senderOpenId ?? 'ou_admin',
+        senderType: overrides.senderType ?? 'user',
+        command: { name: 'admin-cli', args },
+        routeKey: 'cli_alpha:p2p:ou_admin',
+        workingDir: dir,
+        workspaceName: 'Alpha Bot',
+        reply: async (text) => {
+          replies.push(text)
+        },
+      })
+      return replies.at(-1) ?? ''
+    }
+
+    // 1. Non-human sender, empty-admin bot & non-admin sender rejected
+    expect(await runAdminCli('on', { senderType: 'bot' })).toContain('仅支持人类管理员本人触发')
+    expect(await runAdminCli('on', { senderOpenId: 'ou_stranger' })).toContain(
+      '仅数字伙伴「Alpha Bot」配置的管理员可使用 /admin-cli',
+    )
+    const noAdminBot = store.upsertBot({
+      id: 'bot-no-admin',
+      name: 'NoAdmin',
+      larkAppId: 'cli_no_admin',
+      larkAppSecret: 'sec_no_admin',
+      defaultWorkingDir: dir,
+      adminUsers: [],
+      adminCliControlEnabled: false,
+    })
+    expect(await runAdminCli('on', { bot: noAdminBot })).toContain('尚未为数字伙伴「NoAdmin」配置管理员')
+    expect(store.getBot('bot-alpha')?.adminCliControlEnabled).toBe(false)
+
+    // 2. status & status all (lists all local bots since Feishu open_id is app-scoped)
+    expect(await runAdminCli('status')).toContain('数字伙伴「Alpha Bot」（bot-alpha）管理员 CLI 控制台权限：已关闭')
+    const allStatus = await runAdminCli('status all')
+    expect(allStatus).toContain('Alpha Bot（bot-alpha）：已关闭')
+    expect(allStatus).toContain('Beta Helper（bot-beta）：已关闭')
+    expect(allStatus).toContain('Other Admin Bot（bot-other）：已关闭')
+
+    // 3. Turn ON and OFF current bot, with audit logging
+    expect(await runAdminCli('on')).toContain(
+      '已为数字伙伴「Alpha Bot」（bot-alpha）开启管理员 CLI 控制台权限',
+    )
+    expect(store.getBot('bot-alpha')?.adminCliControlEnabled).toBe(true)
+    expect(
+      store.listEvents(10).some((e) => e.botId === 'bot-alpha' && e.summary.includes('/admin-cli on')),
+    ).toBe(true)
+
+    expect(await runAdminCli('off')).toContain(
+      '已为数字伙伴「Alpha Bot」（bot-alpha）关闭管理员 CLI 控制台权限',
+    )
+    expect(store.getBot('bot-alpha')?.adminCliControlEnabled).toBe(false)
+
+    // 4. Cross-bot toggle by bot name & by bot ID (validated against current bot's adminUsers to avoid app-scoped open_id mismatch)
+    expect(await runAdminCli('on Beta Helper')).toContain(
+      '已为数字伙伴「Beta Helper」（bot-beta）开启管理员 CLI 控制台权限',
+    )
+    expect(store.getBot('bot-beta')?.adminCliControlEnabled).toBe(true)
+
+    expect(await runAdminCli('on bot-other')).toContain(
+      '已为数字伙伴「Other Admin Bot」（bot-other）开启管理员 CLI 控制台权限',
+    )
+    expect(store.getBot('bot-other')?.adminCliControlEnabled).toBe(true)
+
+    // 5. Ambiguous duplicate bot name prompts caller to specify unique bot ID
+    store.upsertBot({
+      id: 'bot-dup-1',
+      name: 'Twin Bot',
+      larkAppId: 'cli_dup_1',
+      larkAppSecret: 'sec_dup_1',
+      defaultWorkingDir: dir,
+      adminUsers: ['ou_admin'],
+    })
+    store.upsertBot({
+      id: 'bot-dup-2',
+      name: 'Twin Bot',
+      larkAppId: 'cli_dup_2',
+      larkAppSecret: 'sec_dup_2',
+      defaultWorkingDir: dir,
+      adminUsers: ['ou_admin'],
+    })
+    expect(await runAdminCli('on Twin Bot')).toContain('存在多个同名数字伙伴')
   })
 })

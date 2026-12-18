@@ -7,7 +7,7 @@ const OPS_HELP = `用法：workmate ops <子命令> [选项]
   events [--limit <n>] [--trace <traceId>]               查询桥接运行审计日志
   observability [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--sender <id>] [--refresh-storage]
   peer-collab [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--limit <n>]
-  checkpoint                                             触发 SQLite WAL TRUNCATE checkpoint（本机终端）
+  checkpoint                                             触发 SQLite WAL TRUNCATE checkpoint
   diagnostics                                            查询桥接健康诊断与告警
   clear-split-brain <botId>                              清除指定伙伴的多实例拆脑告警
   viewer rotate-secret                                   轮换只读会话链接签名密钥（会话内需审批确认）
@@ -96,16 +96,13 @@ export async function handleOpsCommand({
   }
 
   if (sub === 'checkpoint') {
-    if (inAgentSession && !flags['allow-in-session']) {
-      throw new Error('拒绝在 Agent 会话内直接执行 WAL checkpoint；请在宿主机终端执行')
-    }
     printJson(
       await apiRequest(
         endpoint,
         'POST',
         '/observability/checkpoint',
         undefined,
-        loadOperatorHeaders(),
+        adminHeaders(),
         { retryOnReload: false },
       ),
     )

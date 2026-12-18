@@ -252,16 +252,18 @@ export function OverviewView({
                   >
                     {busy ? '处理中…' : '允许本次'}
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={Boolean(decidingApprovalId)}
-                    onClick={() => {
-                      void handleDecideApproval(item, 'allow_session')
-                    }}
-                  >
-                    本会话允许
-                  </Button>
+                  {item.allowSessionGrant !== false && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(decidingApprovalId)}
+                      onClick={() => {
+                        void handleDecideApproval(item, 'allow_session')
+                      }}
+                    >
+                      本会话允许
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="ghost"

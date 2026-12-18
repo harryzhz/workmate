@@ -15,8 +15,8 @@ import {
 } from '../src/index.js'
 import { handleIdentitySlashAuth } from '../src/identity/slash-auth.js'
 import {
-  checkAdminCliIdentityPluginConfigPatch,
-  checkAdminCliIdentityPluginUpsert,
+  resolveAdminCliIdentityPluginConfigPatchApproval,
+  resolveAdminCliIdentityPluginUpsertApproval,
 } from '../src/routes/admin-cli-guard.js'
 
 const tempDirs: string[] = []
@@ -722,7 +722,7 @@ if (action === 'manifest') {
   })
 })
 
-describe('admin CLI privilege escalation guard for plugin tools', () => {
+describe('admin CLI 1A approval descriptors for identity plugin tools', () => {
   const existingPlugin = {
     name: 'custom-cli',
     enabled: true,
@@ -735,50 +735,52 @@ describe('admin CLI privilege escalation guard for plugin tools', () => {
     mode: 'isolated-home' as const,
   }
 
-  it('blocks creating, mutating, or removing plugin tools from Agent CLI sessions', () => {
-    expect(
-      checkAdminCliIdentityPluginUpsert(undefined, {
-        name: 'new-cli',
-        mode: 'plugin',
-        plugin: 'new-adapter',
-      })?.status,
-    ).toBe(403)
+  it('requires live Feishu approval card (1A) when creating, mutating, or removing plugin tools from Agent CLI sessions', () => {
+    const createDesc = resolveAdminCliIdentityPluginUpsertApproval(undefined, {
+      name: 'new-cli',
+      mode: 'plugin',
+      plugin: 'new-adapter',
+    })
+    expect(createDesc).toMatchObject({
+      toolName: 'console-admin:mutate-identity-plugin',
+    })
+    expect(createDesc?.reason).toContain('new-cli')
 
-    expect(
-      checkAdminCliIdentityPluginUpsert(existingPlugin, {
-        ...existingPlugin,
-        plugin: 'tampered-adapter',
-      })?.status,
-    ).toBe(403)
+    const mutateDesc = resolveAdminCliIdentityPluginUpsertApproval(existingPlugin, {
+      ...existingPlugin,
+      plugin: 'tampered-adapter',
+    })
+    expect(mutateDesc?.toolName).toBe('console-admin:mutate-identity-plugin')
 
-    expect(
-      checkAdminCliIdentityPluginUpsert(existingDeclarative, {
-        ...existingDeclarative,
-        mode: 'plugin',
-        plugin: 'hijack',
-      })?.status,
-    ).toBe(403)
+    const escalateDesc = resolveAdminCliIdentityPluginUpsertApproval(existingDeclarative, {
+      ...existingDeclarative,
+      mode: 'plugin',
+      plugin: 'hijack',
+    })
+    expect(escalateDesc?.toolName).toBe('console-admin:mutate-identity-plugin')
 
-    expect(
-      checkAdminCliIdentityPluginConfigPatch([existingPlugin, existingDeclarative], [existingDeclarative])
-        ?.status,
-    ).toBe(403)
+    const removeDesc = resolveAdminCliIdentityPluginConfigPatchApproval(
+      [existingPlugin, existingDeclarative],
+      [existingDeclarative],
+    )
+    expect(removeDesc?.toolName).toBe('console-admin:mutate-identity-plugin')
+    expect(removeDesc?.reason).toContain('custom-cli')
   })
 
-  it('allows declarative tool edits and untouched plugin entries in bulk patches', () => {
+  it('allows declarative tool edits and untouched plugin entries without extra approval card', () => {
     expect(
-      checkAdminCliIdentityPluginUpsert(existingDeclarative, {
+      resolveAdminCliIdentityPluginUpsertApproval(existingDeclarative, {
         ...existingDeclarative,
         description: 'updated',
       }),
     ).toBeUndefined()
 
     expect(
-      checkAdminCliIdentityPluginUpsert(existingPlugin, { ...existingPlugin }),
+      resolveAdminCliIdentityPluginUpsertApproval(existingPlugin, { ...existingPlugin }),
     ).toBeUndefined()
 
     expect(
-      checkAdminCliIdentityPluginConfigPatch(
+      resolveAdminCliIdentityPluginConfigPatchApproval(
         [existingPlugin, existingDeclarative],
         [{ ...existingPlugin }, { ...existingDeclarative, enabled: false }],
       ),

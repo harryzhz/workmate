@@ -178,6 +178,8 @@ export interface ApprovalCardOptions {
   readonly requesterName?: string
   readonly timeoutMinutes?: number
   readonly sessionUrl?: string
+  /** When false, hides the "本会话允许" button so the caller must approve each action individually. */
+  readonly allowSessionGrant?: boolean
 }
 
 export interface ApprovalStatusCardOptions {
@@ -200,6 +202,61 @@ export function buildApprovalCard(options: ApprovalCardOptions): Record<string, 
       : []),
   ]
 
+  const actionColumns: Record<string, unknown>[] = [
+    {
+      tag: 'column',
+      width: 'auto',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '允许本次' },
+          type: 'primary',
+          value: {
+            kind: 'dsh_approval',
+            approvalId: options.approvalId,
+            decision: 'allow_once',
+          },
+        },
+      ],
+    },
+    ...(options.allowSessionGrant === false
+      ? []
+      : [
+          {
+            tag: 'column',
+            width: 'auto',
+            elements: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: '本会话允许' },
+                type: 'default',
+                value: {
+                  kind: 'dsh_approval',
+                  approvalId: options.approvalId,
+                  decision: 'allow_session',
+                },
+              },
+            ],
+          },
+        ]),
+    {
+      tag: 'column',
+      width: 'auto',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '拒绝' },
+          type: 'danger',
+          value: {
+            kind: 'dsh_approval',
+            approvalId: options.approvalId,
+            decision: 'reject',
+          },
+        },
+      ],
+    },
+  ]
+
   const elements: Record<string, unknown>[] = [
     {
       tag: 'markdown',
@@ -208,56 +265,7 @@ export function buildApprovalCard(options: ApprovalCardOptions): Record<string, 
     {
       tag: 'column_set',
       flex_mode: 'none',
-      columns: [
-        {
-          tag: 'column',
-          width: 'auto',
-          elements: [
-            {
-              tag: 'button',
-              text: { tag: 'plain_text', content: '允许本次' },
-              type: 'primary',
-              value: {
-                kind: 'dsh_approval',
-                approvalId: options.approvalId,
-                decision: 'allow_once',
-              },
-            },
-          ],
-        },
-        {
-          tag: 'column',
-          width: 'auto',
-          elements: [
-            {
-              tag: 'button',
-              text: { tag: 'plain_text', content: '本会话允许' },
-              type: 'default',
-              value: {
-                kind: 'dsh_approval',
-                approvalId: options.approvalId,
-                decision: 'allow_session',
-              },
-            },
-          ],
-        },
-        {
-          tag: 'column',
-          width: 'auto',
-          elements: [
-            {
-              tag: 'button',
-              text: { tag: 'plain_text', content: '拒绝' },
-              type: 'danger',
-              value: {
-                kind: 'dsh_approval',
-                approvalId: options.approvalId,
-                decision: 'reject',
-              },
-            },
-          ],
-        },
-      ],
+      columns: actionColumns,
     },
   ]
 

@@ -3,11 +3,11 @@ import type { RuntimeProfileInput } from '../runtime-catalog.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
-  // ── Local Directory Browser (Owner Web/Desktop session strictly required) ─
+  // ── Local Directory Browser (Console Admin) ────────────────────────────
   {
     method: 'GET',
     pattern: '/fs/dirs',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ ctx, url }) => {
       const rawPath = url.searchParams.get('path') ?? undefined
       const listing = await browseHostDirectories(ctx, rawPath)
@@ -17,7 +17,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/fs/dirs',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ ctx, request }) => {
       const body = bodyRecord(request.body) as { parentPath?: string; name?: string }
       const createdPath = await createHostSubdirectory(

@@ -9,7 +9,11 @@ import type { LarkBridgeManager } from '../bridge-manager.js'
 import { DreamingAlreadyRunningError } from '../dreaming-service.js'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import type { GeneratePromptInput, PromptGenerationTarget } from '../prompt-generator-service.js'
-import { checkAdminCliBotPrivilegeEscalation } from './admin-cli-guard.js'
+import {
+  requireDestructiveAdminCliApproval,
+  resolveAdminCliBootstrapApproval,
+  resolveAdminCliBotPrivilegeApproval,
+} from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 async function buildBotRecordView(
@@ -233,9 +237,17 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
     policy: 'console_admin',
     handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body)
-      if (auth.isAdminCliSession) {
-        const denied = checkAdminCliBotPrivilegeEscalation(undefined, body)
-        if (denied) return denied
+      if (auth.isAdminCliSession && auth.adminCli) {
+        const approval = resolveAdminCliBotPrivilegeApproval(undefined, body)
+        if (approval) {
+          const denied = await requireDestructiveAdminCliApproval(
+            manager,
+            auth.adminCli,
+            approval,
+            request.signal,
+          )
+          if (denied) return denied
+        }
       }
       const job = await manager.startAutoCreateBot(body)
       return ok({ ok: true, job })
@@ -247,9 +259,17 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
     policy: 'console_admin',
     handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body)
-      if (auth.isAdminCliSession) {
-        const denied = checkAdminCliBotPrivilegeEscalation(undefined, body)
-        if (denied) return denied
+      if (auth.isAdminCliSession && auth.adminCli) {
+        const approval = resolveAdminCliBotPrivilegeApproval(undefined, body)
+        if (approval) {
+          const denied = await requireDestructiveAdminCliApproval(
+            manager,
+            auth.adminCli,
+            approval,
+            request.signal,
+          )
+          if (denied) return denied
+        }
       }
       const { bot: saved, eventSync } = await manager.importExistingOpenPlatformBot(body)
       return ok({ ok: true, bot: toPublicBotView(saved), ...(eventSync ? { eventSync } : {}) }, 201)
@@ -263,9 +283,19 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
       const body = bodyRecord(request.body)
       const requestedId = typeof body.id === 'string' ? body.id.trim() : ''
       const prev = requestedId ? manager.store.getBot(requestedId) : undefined
-      if (auth.isAdminCliSession) {
-        const denied = checkAdminCliBotPrivilegeEscalation(prev, body)
-        if (denied) return denied
+      if (auth.isAdminCliSession && auth.adminCli) {
+        const approval = resolveAdminCliBotPrivilegeApproval(prev, body, {
+          manualCredentials: !prev,
+        })
+        if (approval) {
+          const denied = await requireDestructiveAdminCliApproval(
+            manager,
+            auth.adminCli,
+            approval,
+            request.signal,
+          )
+          if (denied) return denied
+        }
       }
       assertExistingWorkingDirectory(
         typeof body.defaultWorkingDir === 'string' ? body.defaultWorkingDir : '',
@@ -370,13 +400,43 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
     method: 'PUT',
     pattern: '/bots/:botId',
     policy: 'console_admin',
+    adminCliBootstrapApproval: ({ manager, request, params }) => {
+      const botId = params.botId ?? ''
+      const prev = manager.store?.getBot?.(botId)
+      const liveAvatarUrl = manager
+        .listBotStatuses?.()
+        .find((s) => s.botId === botId)?.avatarUrl
+      return resolveAdminCliBootstrapApproval(prev, bodyRecord(request.body), {
+        ...(liveAvatarUrl ? { liveAvatarUrl } : {}),
+      })
+    },
     handler: async ({ manager, request, params, auth }) => {
       const botId = params.botId!
       const prev = manager.store.getBot(botId)
       const body = bodyRecord(request.body)
-      if (auth.isAdminCliSession) {
-        const denied = checkAdminCliBotPrivilegeEscalation(prev, body)
-        if (denied) return denied
+      if (auth.isAdminCliBootstrap && prev) {
+        const saved = manager.store.upsertBot(
+          { ...prev, adminCliControlEnabled: true },
+          { preserveUninitializedAdmins: true },
+        )
+        await manager.syncBot(saved.id)
+        manager.sessionViewer?.invalidateAccess()
+        const refreshed = manager.store.getBot(saved.id) ?? saved
+        return ok({ ok: true, bot: toPublicBotView(refreshed) })
+      }
+      if (auth.isAdminCliSession && auth.adminCli) {
+        const approval = resolveAdminCliBotPrivilegeApproval(prev, body, {
+          manualCredentials: !prev,
+        })
+        if (approval) {
+          const denied = await requireDestructiveAdminCliApproval(
+            manager,
+            auth.adminCli,
+            approval,
+            request.signal,
+          )
+          if (denied) return denied
+        }
       }
       const nextDefaultDir =
         typeof body.defaultWorkingDir === 'string'
@@ -440,7 +500,10 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
       if (!bot.enabled) {
         assertExistingWorkingDirectory(bot.defaultWorkingDir)
       }
-      const updated = manager.store.upsertBot({ ...bot, enabled: !bot.enabled })
+      const updated = manager.store.upsertBot(
+        { ...bot, enabled: !bot.enabled },
+        { preserveUninitializedAdmins: true },
+      )
       await manager.syncBot(updated.id)
       manager.sessionViewer?.invalidateAccess()
       return ok({ ok: true, bot: toPublicBotView(updated) })
@@ -495,7 +558,10 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
           400,
         )
       }
-      manager.store.upsertBot({ ...bot, avatarUrl: result.avatarUrl })
+      manager.store.upsertBot(
+        { ...bot, avatarUrl: result.avatarUrl },
+        { preserveUninitializedAdmins: true },
+      )
       await manager.syncBotProfile?.(botId).catch(() => {})
       const refreshed = manager.store.getBot(botId) ?? { ...bot, avatarUrl: result.avatarUrl }
       const finalAvatarUrl = refreshed.avatarUrl || result.avatarUrl

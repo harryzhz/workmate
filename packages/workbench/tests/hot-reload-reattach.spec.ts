@@ -1415,8 +1415,9 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       ).rejects.toThrow(/HTTP 401/)
       expect(unauthHits).toBe(1)
 
-      // 4. Inside an active Agent session, `plugin update workmate --no-wait` is allowed (seamless!),
-      //    while `plugin update all` stays blocked without --detached.
+      // 4. Inside an active Agent session, `plugin update workmate --no-wait` forwards to the server
+      //    without attaching operator-token (so server enforces Admin CLI + 1A approval), while
+      //    `--detached` is blocked in-session to prevent bypassing approval cards.
       const bridgeRes = await execFileAsync(
         process.execPath,
         [CLI_ENTRY_PATH, 'plugin', 'update', 'workmate', '--no-wait', '--data-dir', dataDir],
@@ -1428,10 +1429,10 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       await expect(
         execFileAsync(
           process.execPath,
-          [CLI_ENTRY_PATH, 'plugin', 'update', 'all', '--data-dir', dataDir],
+          [CLI_ENTRY_PATH, 'plugin', 'update', 'all', '--detached', '--data-dir', dataDir],
           { env: { ...baseEnv, DSH_IN_AGENT_SESSION: '1' } },
         ),
-      ).rejects.toThrow(/拒绝在活跃 Agent 会话内直接热更新插件/)
+      ).rejects.toThrow(/禁止使用 --detached 绕过管理员审批卡片/)
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
     }

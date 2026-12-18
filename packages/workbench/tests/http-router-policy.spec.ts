@@ -38,6 +38,8 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
       'owner_or_operator',
       'console_admin',
       'console_admin_destructive',
+      'console_admin_or_operator',
+      'console_admin_destructive_or_operator',
       'ops_read',
       'owner_or_cli',
       'owner_or_cli_no_operator',
@@ -48,7 +50,10 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
       const resolved = typeof def.policy === 'function' ? def.policy(sampleUrl) : def.policy
       expect(validPolicies.has(resolved)).toBe(true)
       expect(typeof def.handler).toBe('function')
-      if (resolved === 'console_admin_destructive') {
+      if (
+        resolved === 'console_admin_destructive' ||
+        resolved === 'console_admin_destructive_or_operator'
+      ) {
         expect(typeof def.destructiveApproval, `${def.pattern} must declare destructiveApproval`).toBe(
           'function',
         )
@@ -150,11 +155,11 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
     const { manager } = makeStubManager()
     const ctx = {} as Context
 
-    // Pure operator hitting strictly owner-only route (approvals/fs/dirs) -> operator_scope_forbidden
+    // Pure operator hitting strictly owner-only route (desktop channel) -> operator_scope_forbidden
     const opOnOwnerOnly = await dispatchLarkApiRequest(ctx, manager, {
       method: 'POST',
-      path: '/approvals/app-1/decide',
-      body: { decision: 'allow_once' },
+      path: '/desktop/open-ack',
+      body: {},
       isCliAuthenticated: false,
       isOperatorAuthenticated: true,
       principalKind: 'operator',
@@ -190,17 +195,42 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
       payload: { ok: false, error: 'owner_session_required' },
     })
 
-    // CLI hitting owner_or_operator route -> owner_or_operator_required
+    // CLI hitting strictly owner_or_operator route (/console-login/issue) -> owner_or_operator_required
+    const cliOnConsoleLogin = await dispatchLarkApiRequest(ctx, manager, {
+      method: 'POST',
+      path: '/console-login/issue',
+      isCliAuthenticated: true,
+      principalKind: 'cli',
+    })
+    expect(cliOnConsoleLogin).toEqual({
+      status: 403,
+      payload: { ok: false, error: 'owner_or_operator_required' },
+    })
+
+    // Unbound CLI hitting console_admin_destructive_or_operator route -> admin_cli_session_required
     const cliOnDrain = await dispatchLarkApiRequest(ctx, manager, {
       method: 'POST',
       path: '/lifecycle/drain',
       isCliAuthenticated: true,
       principalKind: 'cli',
     })
-    expect(cliOnDrain).toEqual({
-      status: 403,
-      payload: { ok: false, error: 'owner_or_operator_required' },
-    })
+    expect(cliOnDrain.status).toBe(403)
+    expect((cliOnDrain.payload as { code?: string }).code).toBe('admin_cli_session_required')
+
+    // Verify upgraded console-admin route policies & preserved strict owner/operator boundaries
+    expect(LARK_API_ROUTER.match('GET', ['fs', 'dirs'])?.definition.policy).toBe('console_admin')
+    expect(LARK_API_ROUTER.match('POST', ['fs', 'dirs'])?.definition.policy).toBe('console_admin')
+    expect(LARK_API_ROUTER.match('POST', ['approvals', 'a1', 'decide'])?.definition.policy).toBe('console_admin')
+    expect(LARK_API_ROUTER.match('POST', ['questions', 'q1', 'answer'])?.definition.policy).toBe('console_admin')
+    expect(LARK_API_ROUTER.match('POST', ['reminders', 'r1', 'approve'])?.definition.policy).toBe('console_admin')
+    expect(LARK_API_ROUTER.match('POST', ['observability', 'checkpoint'])?.definition.policy).toBe('console_admin_or_operator')
+    expect(LARK_API_ROUTER.match('POST', ['lifecycle', 'resume-intake'])?.definition.policy).toBe('console_admin_or_operator')
+    expect(LARK_API_ROUTER.match('POST', ['lifecycle', 'drain'])?.definition.policy).toBe('console_admin_destructive_or_operator')
+    expect(LARK_API_ROUTER.match('POST', ['plugins', 'update'])?.definition.policy).toBe('console_admin_destructive_or_operator')
+    expect(LARK_API_ROUTER.match('POST', ['plugins', 'update', 'force'])?.definition.policy).toBe('console_admin_destructive_or_operator')
+    expect(LARK_API_ROUTER.match('POST', ['console-login', 'issue'])?.definition.policy).toBe('owner_or_operator')
+    expect(LARK_API_ROUTER.match('GET', ['desktop', 'open-wait'])?.definition.policy).toBe('owner')
+    expect(LARK_API_ROUTER.match('POST', ['desktop', 'open-ack'])?.definition.policy).toBe('owner')
 
     // Dual CLI+Operator hitting owner_or_cli_no_operator route -> owner_or_cli_required
     const dualOnAgentSchedule = await dispatchLarkApiRequest(ctx, manager, {

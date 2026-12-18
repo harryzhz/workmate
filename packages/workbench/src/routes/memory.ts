@@ -19,6 +19,7 @@ import type { LarkApiResponse } from '../http-api.js'
 import { canAccessPeerMemoryEntry } from '../memory-trust.js'
 import { MemoryStateError } from '../storage/memory-repo.js'
 import type { MemorySortBy } from '../storage/memory-search.js'
+import { isPrivilegedConsoleCaller } from './admin-cli-guard.js'
 import {
   bodyRecord,
   ok,
@@ -167,15 +168,17 @@ interface ResolvedMemoryCallerScope {
 
 /**
  * Unified fail-closed caller scope enforcement across all `/memory*` endpoints:
- * - Web Owner (`isOwnerWebSession`) and Host Terminal Operator (`isHostOperator`) may inspect
- *   or manage any bot's memory freely.
- * - Agent-session CLI (`isCliAuthenticated && !isHostOperator`) MUST resolve to a bound bot
- *   session and is strictly confined to that single bot (missing/unbound session or cross-bot
+ * - Web Owner (`isOwnerWebSession`), Host Terminal Operator (`isHostOperator`), and
+ *   authorized Admin CLI Agent sessions (`isPrivilegedConsoleCaller`) may inspect or
+ *   manage any bot's memory freely.
+ * - Regular Agent-session CLI callers MUST resolve to a bound bot session and are
+ *   strictly confined to that single bot (missing/unbound session or cross-bot
  *   `botId` / entry ownership returns HTTP 403).
  */
 function resolveAndAssertMemoryCallerScope(input: {
   readonly manager: LarkBridgeManager
   readonly auth: ResolvedCallerAuth
+  readonly requestSessionId?: string
   readonly rawSessionId?: string
   readonly externalSessionId?: string
   readonly explicitBotId?: string
@@ -191,7 +194,16 @@ function resolveAndAssertMemoryCallerScope(input: {
     : { bound: false }
   const explicitBotId = input.explicitBotId?.trim() || undefined
 
-  if (input.auth.isCliAuthenticated && !input.auth.isHostOperator) {
+  const isPrivileged = isPrivilegedConsoleCaller(
+    input.manager,
+    {
+      ...(input.requestSessionId ? { sessionId: input.requestSessionId } : {}),
+      ...(input.externalSessionId ? { externalSessionId: input.externalSessionId } : {}),
+    },
+    input.auth,
+  )
+
+  if (input.auth.isCliAuthenticated && !isPrivileged) {
     const callerBotId = hints.bound ? hints.botId?.trim() || undefined : undefined
     if (!callerBotId) {
       const code = identity.provided ? 'unresolved_session_context' : 'memory_session_required'
@@ -349,6 +361,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,
@@ -434,6 +447,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,
@@ -459,6 +473,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
@@ -509,6 +524,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,
@@ -573,6 +589,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
@@ -657,6 +674,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
@@ -759,6 +777,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
@@ -883,6 +902,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const caller = resolveAndAssertMemoryCallerScope({
         manager,
         auth,
+        requestSessionId: request.sessionId,
         rawSessionId: resolveMemoryRawSessionId(url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,

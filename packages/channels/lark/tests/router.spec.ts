@@ -3088,3 +3088,153 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(groupOffDecision.action === 'agent' ? groupOffDecision.steerMode : undefined).toBeUndefined()
   })
 })
+
+describe('Admin CLI defaults, /admin-cli command parsing, and P2P admin exemptions', () => {
+  it('defaults buildDefaultNewBotSettings().adminCliControlEnabled to true while legacy schema defaults to false', () => {
+    expect(buildDefaultNewBotSettings().adminCliControlEnabled).toBe(true)
+    const legacyParsed = LarkBotConfigSchema.parse({
+      id: 'legacy-bot',
+      name: 'Legacy Bot',
+      larkAppId: 'cli_legacy',
+      larkAppSecret: 'sec_legacy',
+      defaultWorkingDir: '~',
+    })
+    expect(legacyParsed.adminCliControlEnabled).toBe(false)
+    expect(legacyParsed.adminUsersInitialized).toBeUndefined()
+  })
+
+  it('parses /admin-cli slash commands in P2P and group chats', () => {
+    const bot = createBot({ adminUsers: ['ou_admin'] })
+    const p2pCmd = decideLarkRouting(
+      bot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_admin',
+        senderOpenId: 'ou_admin',
+        text: '/admin-cli on regular-bot',
+      }),
+      { hasActiveSessionForRoute: () => false },
+    )
+    expect(p2pCmd).toMatchObject({
+      action: 'command',
+      command: { name: 'admin-cli', args: 'on regular-bot' },
+    })
+
+    const groupCmd = decideLarkRouting(
+      bot,
+      createMessage({
+        chatType: 'group',
+        chatId: 'oc_team',
+        senderOpenId: 'ou_admin',
+        text: '@DSH-Bot /admin-cli status all',
+        mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'DSH-Bot' }],
+      }),
+      { hasActiveSessionForRoute: () => false },
+    )
+    expect(groupCmd).toMatchObject({
+      action: 'command',
+      command: { name: 'admin-cli', args: 'status all' },
+    })
+  })
+
+  it('exempts human adminUsers from P2P allowedUsers whitelist and preserves /console & /admin-cli when p2pEnabled is false', () => {
+    const restrictedBot = createBot({
+      p2pEnabled: true,
+      allowedUsers: ['ou_owner'],
+      adminUsers: ['ou_admin'],
+    })
+
+    // Human admin not in allowedUsers is still allowed in P2P
+    const adminP2p = decideLarkRouting(
+      restrictedBot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_admin',
+        senderOpenId: 'ou_admin',
+        senderType: 'user',
+        text: 'hello admin',
+      }),
+      { hasActiveSessionForRoute: () => false },
+    )
+    expect(adminP2p).toMatchObject({ action: 'agent', trigger: 'p2p' })
+
+    // Non-admin user not in allowedUsers is still rejected
+    const strangerP2p = decideLarkRouting(
+      restrictedBot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_stranger',
+        senderOpenId: 'ou_stranger',
+        senderType: 'user',
+        text: 'hello stranger',
+      }),
+      { hasActiveSessionForRoute: () => false },
+    )
+    expect(strangerP2p).toEqual({ action: 'ignore', reason: 'p2p_not_allowed' })
+
+    // Bot-type sender claiming an admin open_id is NOT exempted
+    const spoofedBotP2p = decideLarkRouting(
+      restrictedBot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_spoof',
+        senderOpenId: 'ou_admin',
+        senderType: 'bot',
+        text: 'spoofed bot',
+      }),
+      { hasActiveSessionForRoute: () => false },
+    )
+    expect(spoofedBotP2p).toEqual({ action: 'ignore', reason: 'p2p_not_allowed' })
+
+    // When p2pEnabled is false, human admin can STILL run /console and /admin-cli (anti-lockout)
+    const p2pDisabledBot = createBot({
+      p2pEnabled: false,
+      allowedUsers: ['ou_owner'],
+      adminUsers: ['ou_admin'],
+    })
+    for (const cmdText of ['/console', '/admin-cli status', '/admin-cli on']) {
+      const allowed = decideLarkRouting(
+        p2pDisabledBot,
+        createMessage({
+          chatType: 'p2p',
+          chatId: 'oc_p2p_lockout',
+          senderOpenId: 'ou_admin',
+          senderType: 'user',
+          text: cmdText,
+        }),
+        { hasActiveSessionForRoute: () => false },
+      )
+      expect(allowed.action, cmdText).toBe('command')
+    }
+
+    // Regular text & other slash commands remain ignored when p2pEnabled is false
+    for (const blockedText of ['hello', '/help', '/status']) {
+      const blocked = decideLarkRouting(
+        p2pDisabledBot,
+        createMessage({
+          chatType: 'p2p',
+          chatId: 'oc_p2p_lockout',
+          senderOpenId: 'ou_admin',
+          senderType: 'user',
+          text: blockedText,
+        }),
+        { hasActiveSessionForRoute: () => false },
+      )
+      expect(blocked, blockedText).toEqual({ action: 'ignore', reason: 'p2p_not_allowed' })
+    }
+
+    // Non-admin trying /console or /admin-cli when p2pEnabled is false is still ignored
+    const nonAdminLockout = decideLarkRouting(
+      p2pDisabledBot,
+      createMessage({
+        chatType: 'p2p',
+        chatId: 'oc_p2p_lockout',
+        senderOpenId: 'ou_owner',
+        senderType: 'user',
+        text: '/admin-cli on',
+      }),
+      { hasActiveSessionForRoute: () => false },
+    )
+    expect(nonAdminLockout).toEqual({ action: 'ignore', reason: 'p2p_not_allowed' })
+  })
+})

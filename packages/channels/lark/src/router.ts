@@ -193,8 +193,20 @@ function resolveIdleCloseMs(bot: LarkBotConfig, group?: LarkGroupConfig): number
   return minutes > 0 ? minutes * 60_000 : undefined
 }
 
-function isUserAllowedForP2p(bot: LarkBotConfig, senderOpenId?: string): boolean {
+const ADMIN_LOCKOUT_EXEMPT_P2P_COMMANDS = new Set(['console', 'admin-cli'])
+
+function isBotAdmin(bot: LarkBotConfig, senderOpenId?: string): boolean {
+  const clean = senderOpenId?.trim()
+  return Boolean(clean && bot.adminUsers.includes(clean))
+}
+
+function isUserAllowedForP2p(
+  bot: LarkBotConfig,
+  senderOpenId?: string,
+  senderType?: 'user' | 'bot',
+): boolean {
   if (!bot.p2pEnabled) return false
+  if (senderType !== 'bot' && isBotAdmin(bot, senderOpenId)) return true
   if (bot.allowedUsers.length === 0) return true
   if (!senderOpenId) return false
   return bot.allowedUsers.includes(senderOpenId)
@@ -764,13 +776,27 @@ function routeP2pMessage(
   msg: InboundLarkMessage,
   defaults: ResolvedRoutingDefaults,
 ): RoutingDecision {
-  if (!isUserAllowedForP2p(bot, msg.senderOpenId)) {
-    return { action: 'ignore', reason: 'p2p_not_allowed' }
-  }
   const clean = stripBotMentions(msg.text, msg.mentions, msg.botOpenId)
+  const cmd = parseSlashCommand(clean)
+  if (!isUserAllowedForP2p(bot, msg.senderOpenId, msg.senderType)) {
+    const isAdminLockoutExemptCommand =
+      msg.senderType === 'user' &&
+      isBotAdmin(bot, msg.senderOpenId) &&
+      Boolean(cmd && ADMIN_LOCKOUT_EXEMPT_P2P_COMMANDS.has(cmd.name))
+    if (!isAdminLockoutExemptCommand) {
+      return { action: 'ignore', reason: 'p2p_not_allowed' }
+    }
+    return {
+      action: 'command',
+      command: cmd!,
+      routeKey: buildRouteKey(bot.larkAppId, msg.chatId, 'p2p'),
+      workingDir: defaults.workingDir,
+      workspaceName: defaults.workspaceName,
+      replyMode: 'chat',
+    }
+  }
   const p2pScope = bot.p2pSessionMode === 'per_message' ? `msg:${msg.messageId}` : 'p2p'
   const routeKey = buildRouteKey(bot.larkAppId, msg.chatId, p2pScope)
-  const cmd = parseSlashCommand(clean)
   const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
   const isExplicitSwarm = isExplicitSwarmTask(cmd, msg, false)
   if (cmd && !isExplicitSteer && !isExplicitSwarm) {

@@ -499,4 +499,115 @@ describe('FeishuApprovalService interactive HITL closed loop', () => {
 
     service.dispose()
   })
+
+  it('disables allow_session across card rendering, card actions, owner web API, and session cache for protected console-admin and identity tools', async () => {
+    const store = createTestStore()
+    const fake = createFakeContext()
+    const sentCards: Array<{ origin: unknown; card: Record<string, unknown> }> = []
+    const service = new FeishuApprovalService({
+      ctx: fake.ctx,
+      store,
+      sessionWebUrl: (sid) => `http://127.0.0.1:3980/#session=${sid}`,
+      getExecutingTurnContext: (sid) =>
+        sid === 'sess_protected'
+          ? {
+              botId: 'bot_alpha',
+              larkAppId: 'cli_test_alpha',
+              chatId: 'oc_team',
+              chatType: 'group',
+              senderOpenId: 'ou_admin',
+              senderName: 'Sam Admin',
+              routeKey: 'bot_alpha:oc_team:om_root_p',
+              messageId: 'om_msg_p',
+              replyMode: 'new-topic',
+              replyToMessageId: 'om_root_p',
+              replyInThread: true,
+            }
+          : undefined,
+      sendOriginCard: async (origin, card) => {
+        sentCards.push({ origin, card })
+        return { messageId: `om_card_${sentCards.length}` }
+      },
+      patchOriginCard: async () => {},
+    })
+    service.start()
+
+    try {
+      for (const protectedTool of ['console-admin:delete-bot', 'workmate_identity_auth']) {
+        const prevCardCount = sentCards.length
+        const req1 = service.requestForSession({
+          sessionId: 'sess_protected',
+          toolName: protectedTool,
+          reason: `执行 ${protectedTool}`,
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+
+        // 1. View exposes allowSessionGrant=false & Feishu card omits allow_session button
+        const pending = service.listPending()
+        expect(pending).toHaveLength(1)
+        expect(pending[0]!.allowSessionGrant).toBe(false)
+        const card = sentCards[prevCardCount]!.card as {
+          body: {
+            elements: Array<{
+              columns?: Array<{ elements: Array<{ value?: Record<string, unknown> }> }>
+            }>
+          }
+        }
+        const decisions = (card.body.elements[1]?.columns ?? []).map(
+          (c) => c.elements[0]?.value?.decision,
+        )
+        expect(decisions).toEqual(['allow_once', 'reject'])
+
+        // 2. Forged Feishu card action with allow_session is rejected with warning and keeps ticket pending
+        const cardRes = await service.handleCardAction(
+          { kind: 'dsh_approval', approvalId: pending[0]!.id, decision: 'allow_session' },
+          { operatorOpenId: 'ou_admin', botId: 'bot_alpha' },
+        )
+        expect(cardRes?.toastType).toBe('warning')
+        expect(cardRes?.toast).toContain('不支持「本会话允许」')
+        expect(service.listPending()).toHaveLength(1)
+
+        // 3. Web/API decideFromOwnerWeb with allow_session is rejected and keeps ticket pending
+        const webRes = service.decideFromOwnerWeb(pending[0]!.id, 'allow_session', '控制台 Owner')
+        expect(webRes.ok).toBe(false)
+        expect(webRes.error).toContain('不支持「本会话允许」')
+        expect(service.listPending()).toHaveLength(1)
+
+        // 4. allow_once resolves the first request cleanly
+        const allowRes = service.decideFromOwnerWeb(pending[0]!.id, 'allow_once', '控制台 Owner')
+        expect(allowRes.ok).toBe(true)
+        const res1 = await req1
+        expect(res1).toMatchObject({ outcome: 'allowed-once', grantScope: 'once' })
+        expect(res1.autoApproved).toBeUndefined()
+
+        // 5. A second request for the same protected tool still requires a fresh approval card
+        const req2 = service.requestForSession({
+          sessionId: 'sess_protected',
+          toolName: protectedTool,
+          reason: `再次执行 ${protectedTool}`,
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(service.listPending()).toHaveLength(1)
+        service.decideFromOwnerWeb(service.listPending()[0]!.id, 'reject', '控制台 Owner')
+        const res2 = await req2
+        expect(res2.outcome).toBe('rejected')
+      }
+
+      // 6. Normal (non-protected) tool still exposes allowSessionGrant=true and supports allow_session
+      const normalReq = service.requestForSession({
+        sessionId: 'sess_protected',
+        toolName: 'bash',
+        reason: '运行构建',
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(service.listPending()[0]!.allowSessionGrant).toBe(true)
+      expect(service.decideFromOwnerWeb(service.listPending()[0]!.id, 'allow_session').ok).toBe(true)
+      expect((await normalReq).grantScope).toBe('session')
+    } finally {
+      service.dispose()
+    }
+  })
 })

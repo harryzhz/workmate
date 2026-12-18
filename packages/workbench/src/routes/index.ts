@@ -15,13 +15,19 @@ import { runtimeAndFsRoutes } from './runtime-and-fs.js'
 import { sessionRoutes } from './sessions.js'
 
 export {
-  checkAdminCliBotPrivilegeEscalation,
   evaluateAdminCliAccess,
+  isPrivilegedConsoleCaller,
+  isProtectedAdminApprovalTool,
   requireDestructiveAdminCliApproval,
+  resolveAdminCliBootstrapApproval,
+  resolveAdminCliBotPrivilegeApproval,
+  resolveAdminCliIdentityPluginConfigPatchApproval,
+  resolveAdminCliIdentityPluginUpsertApproval,
   type AdminCliAccessOutcome,
   type AdminCliErrorCode,
   type AdminCliPrincipal,
   type DestructiveApprovalDescriptor,
+  type EvaluateAdminCliAccessOptions,
 } from './admin-cli-guard.js'
 export {
   DEFAULT_MAX_BODY_BYTES,

@@ -209,6 +209,7 @@ export interface BotConfig {
   allowedUserProfiles?: SubstituteTarget[]
   adminUsers: string[]
   adminUserProfiles?: SubstituteTarget[]
+  adminUsersInitialized?: boolean
   adminCliControlEnabled?: boolean
   sendIntermediateMessages: boolean
   cotEnabled?: boolean
@@ -606,6 +607,7 @@ export interface PendingToolApprovalView {
   chatName?: string
   chatType: 'p2p' | 'group'
   toolName: string
+  allowSessionGrant?: boolean
   callId?: string
   reason: string
   requesterOpenId?: string

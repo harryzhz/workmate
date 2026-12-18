@@ -131,8 +131,9 @@ export async function handlePluginCommand({
   endpoint,
   positionals,
   flags,
+  inAgentSession,
   apiRequest,
-  loadOperatorToken,
+  adminHeaders,
   resolveDataDir,
   sleepMs,
   printJson,
@@ -162,28 +163,16 @@ export async function handlePluginCommand({
     }
 
     if (flags.detached) {
+      if (inAgentSession) {
+        throw new Error(
+          '安全限制：Agent 会话内禁止使用 --detached 绕过管理员审批卡片；请直接运行 `workmate plugin update [target] --no-wait`（服务端经飞书审批确认后异步执行无损热更新）。',
+        )
+      }
       spawnDetachedPluginUpdate(target, flags, resolveDataDir, printJson)
       return
     }
 
-    const inAgentSession = Boolean(
-      process.env.DSH_SESSION_ID ||
-        process.env.DSH_IN_AGENT_SESSION ||
-        process.env.ANTIGRAVITY_CONVERSATION_ID,
-    )
-    const normalizedTarget = target.toLowerCase()
-    const isSeamlessTarget =
-      normalizedTarget === 'workmate' ||
-      normalizedTarget === '@harryzhz/workmate' ||
-      normalizedTarget === 'bridge'
-    if (inAgentSession && !flags['allow-in-session'] && !isSeamlessTarget) {
-      throw new Error(
-        '拒绝在活跃 Agent 会话内直接热更新插件；请使用 --detached 派发后台热更新，或明确指定 `workmate plugin update workmate`（支持无损热更新）。',
-      )
-    }
-
-    const operatorToken = loadOperatorToken(flags, endpoint)
-    const headers = { 'x-workmate-operator': operatorToken }
+    const headers = adminHeaders()
     const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 90
     const drainTimeoutMs = Number.isFinite(timeoutSec) ? Math.max(0, timeoutSec * 1000) : 90_000
 
@@ -200,6 +189,7 @@ export async function handlePluginCommand({
         allowRestartRequired: Boolean(flags['allow-restart-required']),
       },
       headers,
+      { retryOnReload: false },
     )
 
     if (flags['no-wait']) {
@@ -226,7 +216,6 @@ export async function handlePluginCommand({
   }
 
   if (sub === 'force-drain') {
-    const operatorToken = loadOperatorToken(flags, endpoint)
     const operationId = String(positionals[2] || flags['operation-id'] || '').trim()
     printJson(
       await apiRequest(
@@ -234,7 +223,7 @@ export async function handlePluginCommand({
         'POST',
         '/plugins/update/force',
         operationId ? { operationId } : {},
-        { 'x-workmate-operator': operatorToken },
+        adminHeaders(),
         { retryOnReload: false },
       ),
     )

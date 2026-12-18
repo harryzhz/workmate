@@ -4,7 +4,10 @@ import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import { PeerCollabError } from '../peer/collab-service.js'
 import type { CreateCollabTeamInput, CreateCollabTeamMemberInput } from '../peer/team-builder.js'
 import type { PendingPeerHandoffFile } from '../peer/types.js'
-import { checkAdminCliBotPrivilegeEscalation } from './admin-cli-guard.js'
+import {
+  requireDestructiveAdminCliApproval,
+  resolveAdminCliBotPrivilegeApproval,
+} from './admin-cli-guard.js'
 import {
   UPLOAD_MAX_BODY_BYTES,
   bodyRecord,
@@ -51,16 +54,31 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
     handler: async ({ manager, request, auth }) => {
       try {
         const body = bodyRecord(request.body)
-        if (auth.isAdminCliSession) {
-          const denied = checkAdminCliBotPrivilegeEscalation(undefined, body)
-          if (denied) return denied
+        const rawMembers = Array.isArray(body.members) ? body.members : []
+        const hasAutoCreateMember = rawMembers.some(
+          (item) =>
+            Boolean(item && typeof item === 'object') &&
+            (item as { mode?: unknown }).mode !== 'existing',
+        )
+        if (auth.isAdminCliSession && auth.adminCli) {
+          const approval = resolveAdminCliBotPrivilegeApproval(undefined, body, {
+            createsNewBot: hasAutoCreateMember,
+          })
+          if (approval) {
+            const denied = await requireDestructiveAdminCliApproval(
+              manager,
+              auth.adminCli,
+              approval,
+              request.signal,
+            )
+            if (denied) return denied
+          }
         }
         const defaultWorkingDir =
           typeof body.defaultWorkingDir === 'string' ? body.defaultWorkingDir.trim() : ''
         if (defaultWorkingDir) {
           assertExistingWorkingDirectory(defaultWorkingDir, '协作小队共享工作目录')
         }
-        const rawMembers = Array.isArray(body.members) ? body.members : []
         const members: CreateCollabTeamMemberInput[] = rawMembers
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
           .map((m) => ({
@@ -106,6 +124,9 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
           ...(typeof body.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {}),
           ...(typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()
             ? { reasoningEffort: body.reasoningEffort.trim() }
+            : {}),
+          ...(typeof body.adminCliControlEnabled === 'boolean'
+            ? { adminCliControlEnabled: body.adminCliControlEnabled }
             : {}),
           ...(typeof body.maxHops === 'number' ? { maxHops: body.maxHops } : {}),
           ...(typeof body.multiMentionWaitSec === 'number'

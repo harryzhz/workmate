@@ -78,6 +78,7 @@ const P2P_HELP_TEXT = [
   '/swarm [<任务> | on | off | status] - 单轮触发蜂群协作，或查看/开关当前会话常驻蜂群模式',
   '/cot [on|off|status] - 查看或开关原生思考过程展示',
   '/console - 获取 WorkMate 控制台一次性登录链接（仅限管理员）',
+  '/admin-cli [on|off|status [all]] [伙伴 ID/名称] - 查看或开关管理员 CLI 控制台权限（仅限管理员）',
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
@@ -91,19 +92,17 @@ const GROUP_HELP_TEXT = [
   '可用命令：',
   '/status - 查看当前会话、工作区与会话链接',
   '/swarm [<任务> | on | off | status] - 单轮触发蜂群协作，或查看/开关当前会话常驻蜂群模式',
+  '/agent [运行时 ID [启动配置 ID] | inherit | status] - 查看或切换本群运行时（修改仅限管理员，不影响全局默认）',
   '/model [模型 ID] [思考强度] - 查看本群/当前会话模型与可用列表；活跃话题内切换当前会话，群主消息流修改本群默认（修改群默认仅限管理员，支持 /model inherit 恢复默认）',
   '/cot [on|off|inherit|status] - 查看或开关本群思考过程展示（修改仅限管理员）',
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
+  '/admin-cli [on|off|status [all]] [伙伴 ID/名称] - 查看或开关管理员 CLI 控制台权限（仅限管理员）',
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权（链接仅私聊发送）',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
   '/cancel（或 /stop） [伙伴名] - 中断当前任务，或在多智能体协作群精准停止指定单个伙伴',
-  '（安全限制：运行时 /agent 配置仅允许在 WorkMate 控制台或私聊中修改）',
 ].join('\n')
-
-const GROUP_AGENT_COMMAND_DENIED_TEXT =
-  '安全限制：群聊中禁止通过 /agent 修改运行时配置，请在 WorkMate 控制台或私聊中调整。'
 
 interface CatalogModelEntry {
   readonly id: string
@@ -467,15 +466,14 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
     case 'console':
       await handleConsoleCommand(host, input, isGroupChat)
       return
+    case 'admin-cli':
+      await handleAdminCliCommand(host, input)
+      return
     case 'cot':
       await handleCotCommand(host, input, isGroupChat)
       return
     case 'agent':
-      if (isGroupChat) {
-        await reply(GROUP_AGENT_COMMAND_DENIED_TEXT)
-        return
-      }
-      await switchRuntime(host, input)
+      await switchRuntime(host, input, isGroupChat)
       return
     case 'model':
       await switchModel(host, input, liveAgent, isGroupChat)
@@ -713,10 +711,13 @@ async function handleCotCommand(
     return
   }
 
-  host.store.upsertBot({
-    ...bot,
-    cotEnabled: normalized === 'on',
-  })
+  host.store.upsertBot(
+    {
+      ...bot,
+      cotEnabled: normalized === 'on',
+    },
+    { preserveUninitializedAdmins: true },
+  )
   await reply(
     normalized === 'on'
       ? `已开启数字伙伴「${bot.name}」默认原生思考过程展示，从下一轮对话开始生效。`
@@ -833,6 +834,161 @@ async function handleConsoleCommand(
   }
 }
 
+const ADMIN_CLI_USAGE_TEXT =
+  '用法：/admin-cli [status [all | <伙伴 ID 或名称>] | on [伙伴 ID 或名称] | off [伙伴 ID 或名称]]'
+
+function resolveTargetBotByQuery(
+  bots: readonly LarkBotConfig[],
+  query: string,
+): { readonly ok: true; readonly bot: LarkBotConfig } | { readonly ok: false; readonly message: string } {
+  const clean = query.trim()
+  const lower = clean.toLowerCase()
+  const byExactId = bots.find((b) => b.id === clean)
+  if (byExactId) return { ok: true, bot: byExactId }
+
+  const byCiId = bots.find((b) => b.id.toLowerCase() === lower)
+  if (byCiId) return { ok: true, bot: byCiId }
+
+  const byName = bots.filter((b) => b.name.trim().toLowerCase() === lower)
+  if (byName.length === 1) return { ok: true, bot: byName[0]! }
+  if (byName.length > 1) {
+    const candidates = byName.map((b) => `${b.name} (${b.id})`).join('、')
+    return {
+      ok: false,
+      message: `存在多个同名数字伙伴「${clean}」：${candidates}，请改用唯一伙伴 ID 指定。`,
+    }
+  }
+
+  const available = bots.map((b) => `- ${b.name}（${b.id}）`).join('\n')
+  return {
+    ok: false,
+    message: available
+      ? `未找到数字伙伴「${clean}」。\n当前本机数字伙伴：\n${available}`
+      : `未找到数字伙伴「${clean}」。`,
+  }
+}
+
+async function handleAdminCliCommand(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+): Promise<void> {
+  const { bot, command, reply } = input
+  const senderOpenId = input.senderOpenId?.trim() || ''
+  if ((input.senderType && input.senderType !== 'user') || !senderOpenId) {
+    host.store.recordEvent({
+      botId: bot.id,
+      routeKey: input.routeKey,
+      kind: 'command',
+      summary: '/admin-cli 已拒绝（仅支持人类管理员）',
+    })
+    await reply('安全限制：/admin-cli 仅支持人类管理员本人触发。')
+    return
+  }
+
+  const latestSelf = host.store.getBot(bot.id) ?? bot
+  const admins = latestSelf.adminUsers ?? []
+  if (admins.length === 0) {
+    host.store.recordEvent({
+      botId: bot.id,
+      routeKey: input.routeKey,
+      kind: 'command',
+      summary: '/admin-cli 已拒绝（未配置 adminUsers）',
+    })
+    await reply(
+      `安全限制：尚未为数字伙伴「${latestSelf.name}」配置管理员，请先在 WorkMate 控制台 → 数字伙伴配置中添加管理员。`,
+    )
+    return
+  }
+
+  if (!admins.includes(senderOpenId)) {
+    host.store.recordEvent({
+      botId: bot.id,
+      routeKey: input.routeKey,
+      kind: 'command',
+      summary: '/admin-cli 已拒绝（非管理员用户）',
+    })
+    await reply(`安全限制：仅数字伙伴「${latestSelf.name}」配置的管理员可使用 /admin-cli。`)
+    return
+  }
+
+  const parts = command.args.trim().split(/\s+/).filter(Boolean)
+  const action = (parts[0] || 'status').toLowerCase()
+  const targetArg = parts.slice(1).join(' ').trim()
+
+  if (action === 'status') {
+    if (targetArg.toLowerCase() === 'all') {
+      const allBots = host.store.listBots()
+      if (allBots.length === 0) {
+        await reply('当前没有已配置的数字伙伴。')
+        return
+      }
+      const lines = allBots.map((b) => {
+        const badge = b.adminCliControlEnabled ? '已开启' : '已关闭'
+        const currentTag = b.id === latestSelf.id ? ' ← 当前' : ''
+        return `- ${b.name}（${b.id}）：${badge}${currentTag}`
+      })
+      await reply(
+        ['全部数字伙伴管理员 CLI 控制台权限状态：', ...lines, '', ADMIN_CLI_USAGE_TEXT].join('\n'),
+      )
+      return
+    }
+    const resolved = targetArg
+      ? resolveTargetBotByQuery(host.store.listBots(), targetArg)
+      : { ok: true as const, bot: latestSelf }
+    if (!resolved.ok) {
+      await reply(resolved.message)
+      return
+    }
+    const target = resolved.bot
+    const stateLabel = target.adminCliControlEnabled ? '已开启' : '已关闭'
+    await reply(
+      [
+        `数字伙伴「${target.name}」（${target.id}）管理员 CLI 控制台权限：${stateLabel}`,
+        ADMIN_CLI_USAGE_TEXT,
+      ].join('\n'),
+    )
+    return
+  }
+
+  if (action !== 'on' && action !== 'off') {
+    await reply(ADMIN_CLI_USAGE_TEXT)
+    return
+  }
+
+  const resolved = targetArg
+    ? resolveTargetBotByQuery(host.store.listBots(), targetArg)
+    : { ok: true as const, bot: latestSelf }
+  if (!resolved.ok) {
+    await reply(resolved.message)
+    return
+  }
+  const target = resolved.bot
+  const nextEnabled = action === 'on'
+  const unchanged = Boolean(target.adminCliControlEnabled) === nextEnabled
+  if (!unchanged) {
+    host.store.upsertBot(
+      {
+        ...target,
+        adminCliControlEnabled: nextEnabled,
+      },
+      { preserveUninitializedAdmins: true },
+    )
+  }
+  const crossNote = target.id !== latestSelf.id ? `（由 ${latestSelf.name} 触发）` : ''
+  host.store.recordEvent({
+    botId: target.id,
+    routeKey: input.routeKey,
+    kind: 'command',
+    summary: `/admin-cli ${action}：${nextEnabled ? '已开启' : '已关闭'}管理员 CLI 控制台权限${crossNote}`,
+  })
+  const verb = nextEnabled ? '开启' : '关闭'
+  await reply(
+    unchanged
+      ? `数字伙伴「${target.name}」（${target.id}）的管理员 CLI 控制台权限当前已处于${verb}状态。`
+      : `已为数字伙伴「${target.name}」（${target.id}）${verb}管理员 CLI 控制台权限，立即生效。`,
+  )
+}
+
 function parseAgentCommandArgs(rawArgs: string): {
   readonly runtimeTarget: string
   readonly profileTarget: string
@@ -856,49 +1012,147 @@ function parseAgentCommandArgs(rawArgs: string): {
   }
 }
 
-async function switchRuntime(host: SlashCommandHost, input: SlashCommandInput): Promise<void> {
+async function handleGroupAgentStatus(
+  input: SlashCommandInput,
+  options: readonly Awaited<ReturnType<SlashCommandHost['runtimes']['list']>>[number][],
+): Promise<void> {
+  const effective = resolveEffectiveAgentRuntime(input.bot, input.group)
+  const runtimeLabel = formatRuntimeWithProfile(effective.agentPreset, effective.runtimeProfileId)
+  const sourceLabel = effective.source === 'group' ? '本群独立配置' : '跟随数字伙伴默认'
+  const availableLines = options.map((o) => {
+    const isCur = o.id === effective.agentPreset
+    const profiles = o.profiles?.length ? `（配置：${o.profiles.map((p) => p.id).join(' / ')}）` : ''
+    return `- ${o.id}（${o.name}）${profiles}${isCur ? '  ← 当前' : ''}`
+  })
+  await input.reply(
+    [
+      `本群生效运行时：${runtimeLabel}（${sourceLabel}）`,
+      ...(availableLines.length > 0 ? ['', '可用运行时：', ...availableLines] : []),
+      '',
+      '用法：/agent <运行时 ID> [启动配置 ID]（仅修改本群，仅限管理员）｜/agent inherit（恢复跟随默认，仅限管理员）',
+    ].join('\n'),
+  )
+}
+
+async function handleGroupAgentInherit(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+  targetChatId: string,
+): Promise<void> {
+  const existingGroup = host.store.getGroup(input.bot.id, targetChatId)
+  host.store.upsertGroup({
+    ...(existingGroup ?? { botId: input.bot.id, chatId: targetChatId, enabled: true }),
+    runtimeMode: 'inherit',
+    agentPreset: '',
+    runtimeProfileId: '',
+    model: '',
+    reasoningEffort: '',
+  })
+  await host.unbindRoute(input.routeKey, { archive: true })
+  const restoredGroup =
+    typeof host.store.getEffectiveGroup === 'function'
+      ? host.store.getEffectiveGroup(input.bot.id, targetChatId)
+      : host.store.getGroup(input.bot.id, targetChatId)
+  const effective = resolveEffectiveAgentRuntime(input.bot, restoredGroup)
+  const runtimeLabel = formatRuntimeWithProfile(effective.agentPreset, effective.runtimeProfileId)
+  await input.reply(
+    `本群运行时已恢复跟随数字伙伴默认（当前生效：${runtimeLabel}），已归档当前会话，下一条消息生效。`,
+  )
+}
+
+async function switchRuntime(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+  isGroupChat: boolean,
+): Promise<void> {
   const { runtimeTarget, profileTarget } = parseAgentCommandArgs(input.command.args)
   const options = await host.runtimes.list()
+
+  if (isGroupChat) {
+    if (!runtimeTarget || runtimeTarget.toLowerCase() === 'status') {
+      await handleGroupAgentStatus(input, options)
+      return
+    }
+    const denied = validateGroupAdminAction(input.bot, input, {
+      actionLabel: '修改本群运行时配置',
+      consoleHintTarget: '本群运行时配置',
+    })
+    if (denied) {
+      await input.reply(denied)
+      return
+    }
+    const targetChatId = input.chatId?.trim() || input.group?.chatId?.trim() || ''
+    if (!targetChatId) {
+      await input.reply('无法识别当前群聊 ID，请在 WorkMate 控制台修改本群运行时配置。')
+      return
+    }
+    if (
+      !profileTarget &&
+      runtimeTarget.toLowerCase() === 'inherit' &&
+      !options.some((o) => o.id.toLowerCase() === 'inherit')
+    ) {
+      await handleGroupAgentInherit(host, input, targetChatId)
+      return
+    }
+    const known = options.find((o) => o.id === runtimeTarget)
+    if (!known) {
+      await input.reply(
+        `用法：/agent <${options.map((o) => o.id).join(' | ')}> [启动配置 ID]｜/agent inherit｜/agent status`,
+      )
+      return
+    }
+    const resolvedProfile = resolveRuntimeProfileSelection(known, profileTarget)
+    if (!resolvedProfile.ok) {
+      await input.reply(resolvedProfile.errorMessage)
+      return
+    }
+    const nextModel = await host.runtimes
+      .resolveDefaultModel(known.id, known.defaultModel, resolvedProfile.profileId || undefined)
+      .catch(() => known.defaultModel ?? '')
+    const displayTarget = resolvedProfile.profileName
+      ? `${known.name}（${resolvedProfile.profileName}）`
+      : known.name
+    const existingGroup = host.store.getGroup(input.bot.id, targetChatId)
+    host.store.upsertGroup({
+      ...(existingGroup ?? { botId: input.bot.id, chatId: targetChatId, enabled: true }),
+      runtimeMode: 'override',
+      agentPreset: known.id,
+      runtimeProfileId: resolvedProfile.profileId,
+      model: nextModel,
+      reasoningEffort: '',
+    })
+    await host.unbindRoute(input.routeKey, { archive: true })
+    await input.reply(
+      `本群独立运行时已切换为 ${displayTarget}（仅对本群生效，不影响其他群与全局默认），已归档当前会话，下一条消息生效。`,
+    )
+    return
+  }
+
   const known = options.find((o) => o.id === runtimeTarget)
   if (!known) {
     await input.reply(`用法：/agent <${options.map((o) => o.id).join(' | ')}> [启动配置 ID]`)
     return
   }
 
-  let nextProfileId = ''
-  let nextProfileName = ''
-  if (profileTarget && profileTarget !== 'default' && profileTarget !== '默认') {
-    const profiles = known.profiles ?? []
-    const matched = profiles.find(
-      (p) =>
-        p.id === profileTarget ||
-        p.id.toLowerCase() === profileTarget.toLowerCase() ||
-        p.name === profileTarget,
-    )
-    if (!matched) {
-      const available = profiles.map((p) => p.id).join(' | ')
-      await input.reply(
-        available
-          ? `运行时 ${known.name} 未找到启动配置 "${profileTarget}"，可用配置：${available}（留空或 default 使用默认配置）`
-          : `运行时 ${known.name} 暂无已配置的启动配置，请省略配置参数或先在 DSH 控制台创建。`,
-      )
-      return
-    }
-    nextProfileId = matched.id
-    nextProfileName = matched.name
+  const resolvedProfile = resolveRuntimeProfileSelection(known, profileTarget)
+  if (!resolvedProfile.ok) {
+    await input.reply(resolvedProfile.errorMessage)
+    return
   }
 
   const nextModel = await host.runtimes
-    .resolveDefaultModel(known.id, known.defaultModel, nextProfileId || undefined)
+    .resolveDefaultModel(known.id, known.defaultModel, resolvedProfile.profileId || undefined)
     .catch(() => known.defaultModel ?? '')
-  const displayTarget = nextProfileName ? `${known.name}（${nextProfileName}）` : known.name
+  const displayTarget = resolvedProfile.profileName
+    ? `${known.name}（${resolvedProfile.profileName}）`
+    : known.name
 
   if (input.group?.runtimeMode === 'override') {
     host.store.upsertGroup({
       ...input.group,
       runtimeMode: 'override',
       agentPreset: known.id,
-      runtimeProfileId: nextProfileId,
+      runtimeProfileId: resolvedProfile.profileId,
       model: nextModel,
       reasoningEffort: '',
     })
@@ -906,15 +1160,46 @@ async function switchRuntime(host: SlashCommandHost, input: SlashCommandInput): 
     await input.reply(`本群独立运行时已切换为 ${displayTarget}，下一条消息生效。`)
     return
   }
-  host.store.upsertBot({
-    ...input.bot,
-    agentPreset: known.id,
-    runtimeProfileId: nextProfileId || undefined,
-    model: nextModel || undefined,
-    reasoningEffort: undefined,
-  })
+  host.store.upsertBot(
+    {
+      ...input.bot,
+      agentPreset: known.id,
+      runtimeProfileId: resolvedProfile.profileId || undefined,
+      model: nextModel || undefined,
+      reasoningEffort: undefined,
+    },
+    { preserveUninitializedAdmins: true },
+  )
   await host.unbindRoute(input.routeKey, { archive: true })
   await input.reply(`默认运行时已切换为 ${displayTarget}，下一条消息生效。`)
+}
+
+function resolveRuntimeProfileSelection(
+  known: Awaited<ReturnType<SlashCommandHost['runtimes']['list']>>[number],
+  profileTarget: string,
+):
+  | { readonly ok: true; readonly profileId: string; readonly profileName: string }
+  | { readonly ok: false; readonly errorMessage: string } {
+  if (!profileTarget || profileTarget === 'default' || profileTarget === '默认') {
+    return { ok: true, profileId: '', profileName: '' }
+  }
+  const profiles = known.profiles ?? []
+  const matched = profiles.find(
+    (p) =>
+      p.id === profileTarget ||
+      p.id.toLowerCase() === profileTarget.toLowerCase() ||
+      p.name === profileTarget,
+  )
+  if (!matched) {
+    const available = profiles.map((p) => p.id).join(' | ')
+    return {
+      ok: false,
+      errorMessage: available
+        ? `运行时 ${known.name} 未找到启动配置 "${profileTarget}"，可用配置：${available}（留空或 default 使用默认配置）`
+        : `运行时 ${known.name} 暂无已配置的启动配置，请省略配置参数或先在 DSH 控制台创建。`,
+    }
+  }
+  return { ok: true, profileId: matched.id, profileName: matched.name }
 }
 
 function parseModelCommandArgs(rawArgs: string): {
@@ -1374,11 +1659,14 @@ async function switchModel(
   }
 
   // P2P without active session: update Bot default model.
-  host.store.upsertBot({
-    ...input.bot,
-    model: targetModel,
-    ...(targetEffort ? { reasoningEffort: targetEffort } : { reasoningEffort: undefined }),
-  })
+  host.store.upsertBot(
+    {
+      ...input.bot,
+      model: targetModel,
+      ...(targetEffort ? { reasoningEffort: targetEffort } : { reasoningEffort: undefined }),
+    },
+    { preserveUninitializedAdmins: true },
+  )
   const effortNote = targetEffort ? `（思考强度 ${targetEffort}）` : ''
   await input.reply(`默认模型已更新为 ${targetModel}${effortNote}`)
 }

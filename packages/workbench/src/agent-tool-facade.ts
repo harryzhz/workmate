@@ -48,12 +48,16 @@ export type SessionIdentityErrorCode =
   | 'cross_scope_schedule_forbidden'
   | 'cross_scope_reminder_forbidden'
   | 'run_as_override_forbidden'
+  | 'delegate_identity_requires_explicit_member'
   | 'approval_missing_session'
   | 'approval_cross_session_forbidden'
   | 'approval_unbound_session'
   | 'ask_user_missing_session'
   | 'ask_user_cross_session_forbidden'
   | 'ask_user_unbound_session'
+
+export const DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR =
+  '开启同机协作透传执行身份时，须显式指定执行身份或具备任务创建人记录（不会自动回退到智能体管理员）'
 
 export class SessionIdentityError extends Error {
   readonly code: SessionIdentityErrorCode
@@ -899,6 +903,8 @@ export class AgentToolFacade {
     readonly skipNonWorkdays?: boolean
     readonly runAsUnionId?: string
     readonly allowExplicitRunAs?: boolean
+    readonly delegateCreatorIdentity?: boolean
+    readonly bypassCliScope?: boolean
   }) {
     const identity = this.resolveCliSessionIdentity(input.sessionId, input.externalSessionId)
     const ctxInfo = this.resolveAgentContext(input.sessionId, input.externalSessionId)
@@ -911,7 +917,7 @@ export class AgentToolFacade {
         400,
       )
     }
-    if (identity.provided && ctxInfo.bound && ctxInfo.botId) {
+    if (!input.bypassCliScope && identity.provided && ctxInfo.bound && ctxInfo.botId) {
       if (explicitBotId && explicitBotId !== ctxInfo.botId) {
         throw new SessionIdentityError(
           'cross_scope_schedule_forbidden',
@@ -969,6 +975,13 @@ export class AgentToolFacade {
     const normalizedRunAs = explicitRunAs
       ? this.host.resolveMemberUnionId?.(explicitRunAs) ?? explicitRunAs
       : undefined
+    if (input.delegateCreatorIdentity === true && !normalizedRunAs && !creator.createdByUnionId) {
+      throw new SessionIdentityError(
+        'delegate_identity_requires_explicit_member',
+        DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR,
+        400,
+      )
+    }
     const targetHints =
       botId && chatId
         ? {
@@ -1009,6 +1022,7 @@ export class AgentToolFacade {
       ...(creator.createdByUnionId ? { createdByUnionId: creator.createdByUnionId } : {}),
       ...(creator.createdByName ? { createdByName: creator.createdByName } : {}),
       ...(normalizedRunAs ? { runAsUnionId: normalizedRunAs } : {}),
+      ...(input.delegateCreatorIdentity === true ? { delegateCreatorIdentity: true } : {}),
     })
   }
 

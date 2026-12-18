@@ -10,6 +10,16 @@ import type { LarkBridgeStore } from './store.js'
 
 export type ApprovalBridgeOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 
+/**
+ * Shared SSOT predicate for high-risk console-admin and identity-sandbox approval tools.
+ * Protected tools must never be decided by Agent CLI sessions and must never accept
+ * session-wide `allow_session` grant caching (strict one-shot `allow_once` only).
+ */
+export function isProtectedAdminApprovalTool(toolName: string): boolean {
+  const clean = toolName.trim()
+  return clean.startsWith('console-admin:') || clean.startsWith('workmate_identity_')
+}
+
 export interface PendingToolApprovalView {
   readonly id: string
   readonly sessionId: string
@@ -19,6 +29,7 @@ export interface PendingToolApprovalView {
   readonly chatName?: string
   readonly chatType: 'p2p' | 'group'
   readonly toolName: string
+  readonly allowSessionGrant: boolean
   readonly callId?: string
   readonly reason: string
   readonly requesterOpenId?: string
