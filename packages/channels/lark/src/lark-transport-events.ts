@@ -21,11 +21,13 @@ export interface CardActionEvent {
   readonly tag?: string
   readonly name?: string
   readonly messageId?: string
+  readonly chatId?: string
 }
 
 export interface CardActionResult {
   readonly toast?: string
   readonly toastType?: 'info' | 'success' | 'warning' | 'error'
+  readonly card?: Record<string, unknown>
 }
 
 export interface ExternalSelfMessageEvent {
@@ -315,5 +317,8 @@ export function normalizeCardAction(
     ...(typeof action?.tag === 'string' ? { tag: action.tag } : {}),
     ...(typeof action?.name === 'string' ? { name: action.name } : {}),
     ...(typeof context.open_message_id === 'string' ? { messageId: context.open_message_id } : {}),
+    ...(typeof context.open_chat_id === 'string' && context.open_chat_id.trim()
+      ? { chatId: context.open_chat_id.trim() }
+      : {}),
   }
 }

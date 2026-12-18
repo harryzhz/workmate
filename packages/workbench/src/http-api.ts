@@ -21,6 +21,10 @@ import {
   type LoopbackConnectionAuth,
 } from './session-handoff.js'
 import { LARK_VIEW_RPC_PATH, LARK_VIEW_STREAM_PATH } from './session-viewer.js'
+import {
+  WORKMATE_CHAT_BOARD_PATH,
+  WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
+} from './topics/topic-board-viewer.js'
 
 export interface ConnectionAdmitter extends LoopbackConnectionAuth {
   admit(req: IncomingMessage): { peer: unknown } | { rejection: 401 | 403 | 503 }
@@ -167,6 +171,28 @@ async function handlePublicNavigationEndpoint(
     })
     return true
   }
+  if (requestPath === WORKMATE_CHAT_BOARD_PATH) {
+    if (!manager.topicBoardViewer) {
+      sendJson(res, 503, { ok: false, error: 'topic_board_viewer_unavailable' })
+      return true
+    }
+    manager.topicBoardViewer.handleBoardPageRequest(req, res, {
+      liveOrigin: manager.getLiveWebOrigin?.() ?? '',
+      advertisedOrigin,
+    })
+    return true
+  }
+  if (requestPath === WORKMATE_PUBLIC_CHAT_BOARD_API_PATH) {
+    if (!manager.topicBoardViewer) {
+      sendJson(res, 503, { ok: false, error: 'topic_board_viewer_unavailable' })
+      return true
+    }
+    manager.topicBoardViewer.handlePublicBoardApiRequest(req, res, {
+      liveOrigin: manager.getLiveWebOrigin?.() ?? '',
+      advertisedOrigin,
+    })
+    return true
+  }
   return false
 }
 
@@ -249,7 +275,9 @@ export function createLarkNavigationRequestHandler(
     }
     if (
       requestPath !== LARK_SESSION_OPEN_PATH &&
-      requestPath !== LARK_CONSOLE_LOGIN_PATH
+      requestPath !== LARK_CONSOLE_LOGIN_PATH &&
+      requestPath !== WORKMATE_CHAT_BOARD_PATH &&
+      requestPath !== WORKMATE_PUBLIC_CHAT_BOARD_API_PATH
     ) {
       await next()
       return

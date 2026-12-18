@@ -149,8 +149,10 @@ export {
   LarkBotTransport,
   type CardActionEvent,
   type CardActionResult,
+  type CreateLarkChatTabInput,
   type ExternalSelfMessageEvent,
   type LarkBotProfile,
+  type LarkChatTab,
   type LarkConnectionLifecycleEvent,
   type LarkTransportCallbacks,
   type ListChatMembersOptions,
@@ -158,6 +160,7 @@ export {
   type SendLarkReplyOptions,
   type SendLarkReplyResult,
   type TransportDiagnosticsSnapshot,
+  type UpdateLarkChatTabInput,
 } from './lark-transport.js'
 export {
   DEFAULT_LARK_WS_HANDSHAKE_TIMEOUT_MS,
@@ -192,9 +195,13 @@ export {
   type TopicTitleSource,
 } from './topic-title.js'
 export {
+  LIVE_TOPIC_BOARD_CARD_MAX_BYTES,
+  buildLiveTopicBoardCard,
   buildTopicListCard,
   buildTopicSummaryCard,
   formatRelativeTopicTime,
+  type LiveTopicBoardCardItem,
+  type LiveTopicBoardCardOptions,
   type TopicListCardCounts,
   type TopicListCardItem,
   type TopicListCardOptions,
@@ -600,6 +607,8 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
+  resolveEffectiveTopicBoardEnabled,
+  resolveEffectiveTopicChatTabEnabled,
   resolveEffectiveTopicStatusReaction,
   resolveEffectiveWorkingDir,
   resolveEffectiveWorkspaceName,

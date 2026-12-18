@@ -16,11 +16,12 @@ import {
 } from '../components/fields.js'
 import { resolveRuntimeDisplayName } from '../components/options.js'
 import { resolveNativeModelLabel } from '../components/TriageConfigFields.js'
-import { fetchBridgeCollabTasks, formatDuration, formatTime } from '../state.js'
+import { fetchBridgeCollabTasks, fetchBridgeTopics, formatDuration, formatTime } from '../state.js'
 import type {
   AuditEvent,
   AuditEventKind,
   BotRecord,
+  ChatTopicView,
   CollabTaskSummary,
   CollabTeamConfig,
   ModelGroup,
@@ -34,13 +35,14 @@ import {
 } from './collab-task-timeline-model.js'
 import { formatCompactTokens } from './dreaming-history-model.js'
 import { eventTag } from './OverviewView.js'
+import { TopicsListPanel, filterTopicItems, topicStatusTag } from './TopicsListPanel.js'
 
 type Pane = 'sessions' | 'events'
-export type SessionFilter = 'all' | 'chat' | 'collab' | 'triage'
+export type SessionFilter = 'all' | 'chat' | 'topics' | 'collab' | 'triage'
 export type EventFilter = 'all' | AuditEventKind
 
 export interface SessionsNavIntent {
-  readonly filter: 'chat' | 'collab' | 'triage'
+  readonly filter: 'chat' | 'topics' | 'collab' | 'triage'
   readonly teamId?: string
   readonly seq: number
 }
@@ -153,6 +155,8 @@ function triageActionTag(t: TriageSession) {
 
 export function SessionsView({
   bindings,
+  topics = [],
+  topicsLoaded = true,
   collabTasks = [],
   collabTasksLoaded = true,
   collabTeams = [],
@@ -170,6 +174,8 @@ export function SessionsView({
   onToast,
 }: {
   bindings: readonly SessionBinding[]
+  topics?: readonly ChatTopicView[]
+  topicsLoaded?: boolean
   collabTasks?: readonly CollabTaskSummary[]
   collabTasksLoaded?: boolean
   collabTeams?: readonly CollabTeamConfig[]
@@ -204,6 +210,12 @@ export function SessionsView({
   }, [collabTasksLoaded])
 
   useEffect(() => {
+    if (!topicsLoaded) {
+      void fetchBridgeTopics(false).catch(() => {})
+    }
+  }, [topicsLoaded])
+
+  useEffect(() => {
     if (!navIntent) return
     setPane('sessions')
     setSessionFilter(navIntent.filter)
@@ -211,6 +223,8 @@ export function SessionsView({
     setQuery('')
     if (navIntent.filter === 'collab') {
       void fetchBridgeCollabTasks(true).catch(() => {})
+    } else if (navIntent.filter === 'topics') {
+      void fetchBridgeTopics(true).catch(() => {})
     }
   }, [navIntent?.seq])
 
@@ -218,6 +232,19 @@ export function SessionsView({
     () => (effectiveBotId ? bindings.filter((b) => b.botId === effectiveBotId) : bindings),
     [bindings, effectiveBotId],
   )
+  const scopedTopics = useMemo(
+    () => filterTopicItems(topics, { botId: effectiveBotId }),
+    [topics, effectiveBotId],
+  )
+  const topicBySessionId = useMemo(() => {
+    const map = new Map<string, ChatTopicView>()
+    for (const topic of topics) {
+      if (topic.latestSessionId && !map.has(topic.latestSessionId)) {
+        map.set(topic.latestSessionId, topic)
+      }
+    }
+    return map
+  }, [topics])
   const botTriageSessions = useMemo(
     () => (effectiveBotId ? triageSessions.filter((t) => t.botId === effectiveBotId) : triageSessions),
     [triageSessions, effectiveBotId],
@@ -281,11 +308,13 @@ export function SessionsView({
   const searchPlaceholder =
     pane === 'events'
       ? '搜索日志内容、群聊或数字伙伴'
-      : sessionFilter === 'collab'
-        ? '搜索任务标题、小队、群聊或参与成员'
-        : sessionFilter === 'triage'
-          ? '搜索群聊、成员、分流原因或数字伙伴'
-          : '搜索群聊、工作区或数字伙伴'
+      : sessionFilter === 'topics'
+        ? '搜索话题标题、群聊或参与成员'
+        : sessionFilter === 'collab'
+          ? '搜索任务标题、小队、群聊或参与成员'
+          : sessionFilter === 'triage'
+            ? '搜索群聊、成员、分流原因或数字伙伴'
+            : '搜索群聊、工作区或数字伙伴'
 
   return (
     <>
@@ -309,12 +338,16 @@ export function SessionsView({
               value={sessionFilter}
               options={[
                 { value: 'chat', label: '对话', count: botBindings.length },
+                { value: 'topics', label: '话题', count: scopedTopics.length },
                 { value: 'collab', label: '协作任务', count: scopedCollabTasks.length },
                 { value: 'triage', label: '智能分流', count: botTriageSessions.length },
               ]}
               onChange={(next) => {
                 setSessionFilter(next)
                 setQuery('')
+                if (next === 'topics') {
+                  void fetchBridgeTopics(false).catch(() => {})
+                }
               }}
             />
             {sessionFilter === 'collab' && teamFilterId && (
@@ -362,7 +395,16 @@ export function SessionsView({
         onBotIdChange={setBotId}
       />
 
-      {pane === 'sessions' && sessionFilter === 'collab' ? (
+      {pane === 'sessions' && sessionFilter === 'topics' ? (
+        <TopicsListPanel
+          topics={topics}
+          loaded={topicsLoaded}
+          effectiveBotId={effectiveBotId}
+          query={query}
+          onOpen={onOpen}
+          onToast={onToast}
+        />
+      ) : pane === 'sessions' && sessionFilter === 'collab' ? (
         <div className="fb-card fb-list">
           {visibleCollabTasks.length === 0 && <div className="fb-empty">{emptyCollabText}</div>}
           {visibleCollabTasks.map((task) => {
@@ -448,13 +490,17 @@ export function SessionsView({
                   ? `私聊 · ${b.userName}`
                   : '私聊'
                 : b.chatName || b.chatId
+              const linkedTopic = !isP2p ? topicBySessionId.get(b.sessionId) : undefined
+              const rowTitle = linkedTopic?.title || sessionChatLabel
               return (
                 <div key={`chat:${b.routeKey}`} className="fb-item">
                   <div className="fb-item-main">
                     <div className="fb-item-title">
-                      <span>{sessionChatLabel}</span>
+                      <span title={rowTitle}>{rowTitle}</span>
+                      {linkedTopic && topicStatusTag(linkedTopic.status)}
                     </div>
                     <div className="fb-item-meta">
+                      {linkedTopic ? `${sessionChatLabel} · ` : ''}
                       {runtimeLabel} · 工作区 {b.workspaceName} ·{' '}
                       {b.listenerName ? `监听「${b.listenerName}」` : b.botName ?? b.botId}
                     </div>

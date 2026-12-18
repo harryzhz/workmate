@@ -15,6 +15,7 @@ import {
   createLarkNavigationRequestHandler,
 } from './http-api.js'
 import { LarkBridgeStore } from './store.js'
+import { WORKMATE_CHAT_BOARD_PATH } from './topics/topic-board-viewer.js'
 import type { LarkBridgeConfig } from './types.js'
 
 export const name = 'workmate'
@@ -175,8 +176,21 @@ export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<
         auth: 'anonymous',
         handler,
       } as WebRoute
+      const chatBoardRoute = {
+        kind: 'exact',
+        path: WORKMATE_CHAT_BOARD_PATH,
+        auth: 'anonymous',
+        handler,
+      } as WebRoute
       routeCtx.effect(
-        () => routeCtx.webServer.register(route),
+        () => {
+          const disposeApi = routeCtx.webServer.register(route)
+          const disposeBoard = routeCtx.webServer.register(chatBoardRoute)
+          return () => {
+            disposeBoard()
+            disposeApi()
+          }
+        },
         'workmate.http-api',
       )
     }
@@ -593,3 +607,25 @@ export {
   type PendingTurnInterruptKind,
   type PendingTurnStatus,
 } from './types.js'
+export {
+  TopicBoardRepo,
+  type ChatTopicBoardRecord,
+  type TopicBoardPinnedMode,
+  type UpsertChatTopicBoardInput,
+} from './storage/topic-board-repo.js'
+export {
+  DEFAULT_BOARD_DEBOUNCE_MS,
+  DEFAULT_BOARD_ROLL_AGE_MS,
+  DEFAULT_CHAT_TAB_NAME,
+  TopicBoardService,
+  type TopicBoardServiceHost,
+  type TopicBoardSyncResult,
+  type TopicChatTabSyncResult,
+} from './topics/topic-board-service.js'
+export {
+  TopicBoardViewerService,
+  WORKMATE_CHAT_BOARD_PATH,
+  WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
+  type TopicBoardViewerRequestOptions,
+} from './topics/topic-board-viewer.js'
+export type { PublicTopicBoardItem, PublicTopicBoardPayload } from './topics/topic-board-html.js'

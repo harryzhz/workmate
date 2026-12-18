@@ -222,6 +222,8 @@ export interface BotConfig {
   replyFooterSignature: boolean
   replyFooterTopicTitle?: boolean
   topicStatusReaction?: boolean
+  topicBoardEnabled?: boolean
+  topicChatTabEnabled?: boolean
   signature: string
   receivedReactionEmoji: string
   idleCloseMinutes: number
@@ -389,6 +391,8 @@ export interface GroupConfig {
   replyFooterModel: Inheritable<'on' | 'off'>
   replyFooterTopicTitle?: Inheritable<'on' | 'off'>
   topicStatusReaction?: Inheritable<'on' | 'off'>
+  topicBoardEnabled?: Inheritable<'on' | 'off'>
+  topicChatTabEnabled?: Inheritable<'on' | 'off'>
   signatureMode: 'inherit' | 'custom' | 'off'
   signature: string
   router?: GroupRouterConfig
@@ -742,5 +746,77 @@ export interface CockpitPayload {
   recentEvents: AuditEvent[]
   listenerTemplates?: ListenerTemplate[]
   triageDefaults?: TriageDefaultsPayload
+}
+
+export type TopicStatus = 'active' | 'waiting' | 'done'
+export type TopicBoardPinnedMode = 'top_notice' | 'pin' | 'none'
+
+export interface ChatTopicView {
+  chatId: string
+  chatName: string
+  topicAnchor: string
+  rootMessageId?: string
+  threadId?: string
+  ownerBotId: string
+  ownerBotName: string
+  latestSessionId?: string
+  title: string
+  titleSource: 'heuristic' | 'llm' | 'manual'
+  status: TopicStatus
+  statusReason?: string
+  creatorOpenId?: string
+  creatorName?: string
+  lastActorBotId?: string
+  lastActorName?: string
+  turnCount: number
+  summaryText?: string
+  createdAtMs: number
+  updatedAtMs: number
+  closedAtMs?: number
+  threadUrl?: string
+  sessionUrl?: string
+}
+
+export interface ChatTopicBoardView {
+  chatId: string
+  botId: string
+  boardMessageId?: string
+  boardCreatedAtMs?: number
+  pinnedMode: TopicBoardPinnedMode
+  chatTabId?: string
+  chatTabUrl?: string
+  lastSyncedAtMs?: number
+  lastError?: string
+  updatedAtMs: number
+}
+
+export interface TopicsListPayload {
+  topics: ChatTopicView[]
+  counts: {
+    active: number
+    waiting: number
+    done: number
+  }
+  boards: ChatTopicBoardView[]
+}
+
+export interface TopicBoardSyncResponse {
+  ok: boolean
+  action?: 'patched' | 'created' | 'rolled' | 'unpinned'
+  messageId?: string
+  pinnedMode?: TopicBoardPinnedMode
+  warning?: string
+  error?: string
+  board?: ChatTopicBoardView
+}
+
+export interface TopicChatTabSyncResponse {
+  ok: boolean
+  action?: 'created' | 'updated' | 'unchanged' | 'removed'
+  tabId?: string
+  url?: string
+  code?: string
+  error?: string
+  board?: ChatTopicBoardView
 }
 

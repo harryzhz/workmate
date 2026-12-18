@@ -5,6 +5,7 @@ import { pluginRecordOf, type Session, type SessionId } from '@deepseek-ai/dsh-s
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import {
   LarkPlatformManager,
+  extractRouteScope,
   type DiscoveredLarkChat,
   type InboundLarkMessage,
   type LarkBaselineEventSyncOptions,
@@ -93,6 +94,9 @@ import type {
   ListCollabTasksResult,
 } from './storage/collab-task-query.js'
 import { DEFAULT_COLLAB_TASK_RETENTION_MS } from './storage/collab-task-repo.js'
+import type { ChatTopicRecord } from './storage/topic-repo.js'
+import { TopicBoardService } from './topics/topic-board-service.js'
+import { TopicBoardViewerService } from './topics/topic-board-viewer.js'
 import { DEFAULT_PEER_COLLAB_RETENTION_MS } from './storage/peer-collab-repo.js'
 import { TriageSessionRecorder } from './triage-session-recorder.js'
 import { LlmTriageService } from './triage-service.js'
@@ -163,6 +167,7 @@ export class LarkBridgeManager {
   readonly sessionHandoff = new LoopbackSessionHandoff()
   readonly consoleLogin = new ConsoleLoginHandoff()
   readonly sessionViewer: LarkSessionViewerService
+  readonly topicBoardViewer: TopicBoardViewerService
   readonly connections: BotConnectionPool
   readonly sessions: SessionCoordinator
   readonly runtimeLimiter: RuntimeConcurrencyLimiter
@@ -174,6 +179,7 @@ export class LarkBridgeManager {
   readonly backoffCoordinator = new CrossHostBackoffCoordinator()
   readonly inbound: InboundPipeline
   readonly topics: TopicService
+  readonly topicBoard: TopicBoardService
   readonly facade: AgentToolFacade
   readonly titleGuard: SessionTitleGuard
   readonly splitBrain: SplitBrainDetector
@@ -208,6 +214,7 @@ export class LarkBridgeManager {
     this.workspaces = new WorkspaceGrouping(ctx, store)
     this.platform = new LarkPlatformManager(config.dataDir)
     this.sessionViewer = new LarkSessionViewerService(ctx, store)
+    this.topicBoardViewer = new TopicBoardViewerService(store, () => this.sessionViewer)
     this.directoryEnricher = new LarkDirectoryEnricher(this.platform, () => this.store.listBots())
     this.cliAuth = ensureCliAuthEndpoint(config.dataDir, config.publicBaseUrl, { deferWrite: true })
     this.operatorAuth = ensureOperatorAuth(config.dataDir)
@@ -241,6 +248,10 @@ export class LarkBridgeManager {
         const askUserResult = await this.questions.handleCardAction(action)
         if (askUserResult !== undefined) {
           return askUserResult
+        }
+        const topicBoardResult = await this.topicBoard?.handleCardAction(action)
+        if (topicBoardResult !== undefined) {
+          return topicBoardResult
         }
         const toast = await this.reminders.handleCardAction(action.actionValue, {
           ...(action.operatorOpenId ? { operatorOpenId: action.operatorOpenId } : {}),
@@ -300,6 +311,20 @@ export class LarkBridgeManager {
           this.approvals?.listPending().some((p) => p.sessionId === sessionId) ||
             this.questions?.listPending().some((q) => q.sessionId === sessionId),
         ),
+      isDisposed: () => this.disposed,
+    })
+
+    this.topicBoard = new TopicBoardService({
+      ctx,
+      store,
+      topics: this.topics,
+      getTransport: (botId) => this.connections.getTransport(botId),
+      getAdvertisedWebOrigin: () => this.getAdvertisedWebOrigin(),
+      sessionWebUrl: (sid) => this.sessionWebUrl(sid),
+      buildPublicBoardUrl: (origin, chatId) => this.topicBoardViewer.buildBoardUrl(origin, chatId),
+      listChatMembers: (botId, chatId) =>
+        this.listGroupMembers(botId, chatId, { includeAvatars: false }),
+      unbindTopicSession: (topic) => this.unbindTopicSession(topic),
       isDisposed: () => this.disposed,
     })
 
@@ -491,6 +516,7 @@ export class LarkBridgeManager {
       triage: this.triage,
       peerCollab: this.peerCollab,
       topics: this.topics,
+      topicBoard: this.topicBoard,
       titleGuard: this.titleGuard,
       shutdownSignal: this.shutdownController.signal,
       isDisposed: () => this.disposed,
@@ -1040,6 +1066,7 @@ export class LarkBridgeManager {
     this.backoffCoordinator.dispose()
     this.approvals.dispose()
     this.questions.dispose()
+    this.topicBoard.dispose()
     this.topics.dispose()
     this.runtimeLimiter.dispose()
     this.shutdownController.abort()
@@ -1369,6 +1396,34 @@ export class LarkBridgeManager {
 
   listArchivedSessionIds(): string[] {
     return this.workspaces.listArchivedSessionIds()
+  }
+
+  async unbindTopicSession(topic: ChatTopicRecord): Promise<void> {
+    const routeKeys = new Set<string>()
+    if (topic.latestSessionId) {
+      const bySession = this.store.getBindingBySessionId?.(topic.latestSessionId)
+      if (bySession && bySession.chatId === topic.chatId) {
+        routeKeys.add(bySession.routeKey)
+      }
+    }
+    const anchors = new Set(
+      [topic.topicAnchor, topic.threadId, topic.rootMessageId].filter(
+        (v): v is string => Boolean(v?.trim()),
+      ),
+    )
+    for (const binding of this.store.listBindings()) {
+      if (binding.chatId !== topic.chatId) continue
+      const scopes = [
+        extractRouteScope(binding.routeKey),
+        ...(binding.aliasRouteKeys ?? []).map((k) => extractRouteScope(k)),
+      ]
+      if (scopes.some((s) => anchors.has(s))) {
+        routeKeys.add(binding.routeKey)
+      }
+    }
+    for (const routeKey of routeKeys) {
+      await this.sessions.unbindRoute(routeKey, { archive: true }).catch(() => {})
+    }
   }
 
   // ── Web Origin & Session Handoff ─────────────────────────────────────────

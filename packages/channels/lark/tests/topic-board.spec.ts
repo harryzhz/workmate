@@ -1,0 +1,176 @@
+import { describe, expect, it } from 'vitest'
+import {
+  LIVE_TOPIC_BOARD_CARD_MAX_BYTES,
+  LarkBotConfigSchema,
+  LarkGroupConfigSchema,
+  buildLiveTopicBoardCard,
+  parseSlashCommand,
+  resolveEffectiveTopicBoardEnabled,
+  resolveEffectiveTopicChatTabEnabled,
+  type LiveTopicBoardCardItem,
+} from '../src/index.js'
+import { normalizeCardAction } from '../src/lark-transport-events.js'
+
+function makeItem(
+  index: number,
+  status: 'active' | 'waiting' | 'done',
+  overrides: Partial<LiveTopicBoardCardItem> = {},
+): LiveTopicBoardCardItem {
+  return {
+    topicAnchor: `om_anchor_${status}_${index}`,
+    title: `话题任务 ${status} #${index}`,
+    status,
+    ownerName: 'BuilderBot',
+    lastActorName: 'Alex',
+    updatedAtMs: 1_700_000_000_000 - index * 60_000,
+    turnCount: 3,
+    threadUrl: `https://applink.feishu.cn/client/message/link/open?chat_id=oc_demo&thread_id=omt_${index}`,
+    sessionUrl: `https://workmate.example.com/api/workmate/open?session=sess_${index}&ticket=tok_${index}`,
+    ...overrides,
+  }
+}
+
+describe('Phase 2 topic board cards, config resolution & slash commands', () => {
+  it('defaults topicBoardEnabled and topicChatTabEnabled to false and resolves group overrides', () => {
+    const bot = LarkBotConfigSchema.parse({
+      id: 'bot_1',
+      name: 'Demo Bot',
+      larkAppId: 'cli_demo',
+      larkAppSecret: 'sec_demo',
+      defaultWorkingDir: '/tmp',
+    })
+    expect(bot.topicBoardEnabled).toBe(false)
+    expect(bot.topicChatTabEnabled).toBe(false)
+    expect(resolveEffectiveTopicBoardEnabled(bot)).toBe(false)
+    expect(resolveEffectiveTopicChatTabEnabled(bot)).toBe(false)
+
+    const groupInherit = LarkGroupConfigSchema.parse({
+      key: 'bot_1:oc_chat',
+      botId: 'bot_1',
+      chatId: 'oc_chat',
+    })
+    expect(groupInherit.topicBoardEnabled).toBe('inherit')
+    expect(groupInherit.topicChatTabEnabled).toBe('inherit')
+    expect(resolveEffectiveTopicBoardEnabled(bot, groupInherit)).toBe(false)
+    expect(resolveEffectiveTopicChatTabEnabled(bot, groupInherit)).toBe(false)
+
+    const groupOn = LarkGroupConfigSchema.parse({
+      key: 'bot_1:oc_chat',
+      botId: 'bot_1',
+      chatId: 'oc_chat',
+      topicBoardEnabled: 'on',
+      topicChatTabEnabled: 'on',
+    })
+    expect(resolveEffectiveTopicBoardEnabled(bot, groupOn)).toBe(true)
+    expect(resolveEffectiveTopicChatTabEnabled(bot, groupOn)).toBe(true)
+
+    const botOn = { ...bot, topicBoardEnabled: true, topicChatTabEnabled: true }
+    const groupOff = LarkGroupConfigSchema.parse({
+      key: 'bot_1:oc_chat',
+      botId: 'bot_1',
+      chatId: 'oc_chat',
+      topicBoardEnabled: 'off',
+      topicChatTabEnabled: 'off',
+    })
+    expect(resolveEffectiveTopicBoardEnabled(botOn, groupInherit)).toBe(true)
+    expect(resolveEffectiveTopicChatTabEnabled(botOn, groupInherit)).toBe(true)
+    expect(resolveEffectiveTopicBoardEnabled(botOn, groupOff)).toBe(false)
+    expect(resolveEffectiveTopicChatTabEnabled(botOn, groupOff)).toBe(false)
+  })
+
+  it('parses /board and /tasks pin|unpin|tab|untab slash commands', () => {
+    expect(parseSlashCommand('/board')).toEqual({ name: 'board', args: '' })
+    expect(parseSlashCommand('/tasks pin')).toEqual({ name: 'tasks', args: 'pin' })
+    expect(parseSlashCommand('/tasks unpin')).toEqual({ name: 'tasks', args: 'unpin' })
+    expect(parseSlashCommand('/tasks tab')).toEqual({ name: 'tasks', args: 'tab' })
+    expect(parseSlashCommand('/tasks untab')).toEqual({ name: 'tasks', args: 'untab' })
+  })
+
+  it('extracts open_chat_id into CardActionEvent.chatId', () => {
+    const normalized = normalizeCardAction(
+      {
+        operator: { open_id: 'ou_user_1' },
+        action: { value: { kind: 'topic_board', op: 'refresh', chatId: 'oc_group_1' } },
+        context: { open_message_id: 'om_board_1', open_chat_id: 'oc_group_1' },
+      },
+      { botId: 'bot_1', larkAppId: 'cli_demo' },
+    )
+    expect(normalized?.chatId).toBe('oc_group_1')
+    expect(normalized?.messageId).toBe('om_board_1')
+    expect(normalized?.operatorOpenId).toBe('ou_user_1')
+  })
+
+  it('builds a Schema 2.0 live topic board card with grouped rows, action buttons, and optional full board link', () => {
+    const openItems = [
+      makeItem(1, 'active'),
+      makeItem(2, 'waiting'),
+    ]
+    const doneItems = [makeItem(3, 'done')]
+
+    const card = buildLiveTopicBoardCard({
+      chatId: 'oc_demo',
+      counts: { active: 1, waiting: 1, done: 1 },
+      openItems,
+      doneItems,
+      boardUrl: 'https://workmate.example.com/workmate/chat-board?chat=oc_demo&ticket=abc',
+      nowMs: 1_700_000_060_000,
+    })
+
+    expect(card.schema).toBe('2.0')
+    const serialized = JSON.stringify(card)
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(LIVE_TOPIC_BOARD_CARD_MAX_BYTES)
+    expect(serialized).toContain('本群任务看板')
+    expect(serialized).toContain('进行中 1 · 待确认 1 · 已完成 1')
+    expect(serialized).toContain('"op":"mark_done"')
+    expect(serialized).toContain('"op":"reopen"')
+    expect(serialized).toContain('"op":"refresh"')
+    expect(serialized).toContain('打开完整看板')
+    expect(serialized).toContain('https://workmate.example.com/workmate/chat-board?chat=oc_demo&ticket=abc')
+
+    const withoutBoardUrl = buildLiveTopicBoardCard({
+      chatId: 'oc_demo',
+      counts: { active: 0, waiting: 0, done: 0 },
+      openItems: [],
+      doneItems: [],
+      nowMs: 1_700_000_060_000,
+    })
+    expect(JSON.stringify(withoutBoardUrl)).not.toContain('打开完整看板')
+    expect(JSON.stringify(withoutBoardUrl)).toContain('刷新看板')
+  })
+
+  it('enforces the <= 20KB payload guardrail by progressively trimming overflow rows', () => {
+    const longUrl = `https://workmate.example.com/api/workmate/open?session=${'s'.repeat(600)}&ticket=${'t'.repeat(400)}`
+    const openItems = Array.from({ length: 12 }, (_, idx) =>
+      makeItem(idx, idx % 2 === 0 ? 'active' : 'waiting', {
+        title: `这是一个非常长的话题标题用于压测飞书卡片字节上限护栏 #${idx} ${'测试'.repeat(20)}`,
+        sessionUrl: longUrl,
+      }),
+    )
+    const doneItems = Array.from({ length: 8 }, (_, idx) =>
+      makeItem(100 + idx, 'done', {
+        title: `近期已完成长标题话题 #${idx} ${'归档'.repeat(20)}`,
+        sessionUrl: longUrl,
+      }),
+    )
+
+    const card = buildLiveTopicBoardCard({
+      chatId: 'oc_heavy',
+      counts: { active: 6, waiting: 6, done: 8 },
+      openItems,
+      doneItems,
+      boardUrl: 'https://workmate.example.com/workmate/chat-board?chat=oc_heavy&ticket=tok',
+    })
+    expect(Buffer.byteLength(JSON.stringify(card), 'utf8')).toBeLessThanOrEqual(
+      LIVE_TOPIC_BOARD_CARD_MAX_BYTES,
+    )
+
+    const tightCard = buildLiveTopicBoardCard({
+      chatId: 'oc_heavy',
+      counts: { active: 6, waiting: 6, done: 8 },
+      openItems,
+      doneItems,
+      maxBytes: 6_000,
+    })
+    expect(Buffer.byteLength(JSON.stringify(tightCard), 'utf8')).toBeLessThanOrEqual(6_000)
+  })
+})

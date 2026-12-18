@@ -24,6 +24,110 @@ const MAX_TASKS_DISPLAY = 15
 const SUMMARY_LLM_TIMEOUT_MS = 10_000
 const MAX_SUMMARY_TRANSCRIPT_CHARS = 7_500
 
+type TasksSubAction = 'pin' | 'unpin' | 'tab' | 'untab'
+
+function parseTasksSubAction(rawArgs: string): TasksSubAction | undefined {
+  const token = rawArgs.trim().toLowerCase()
+  if (token === 'pin' || token === 'board') return 'pin'
+  if (token === 'unpin') return 'unpin'
+  if (token === 'tab') return 'tab'
+  if (token === 'untab') return 'untab'
+  return undefined
+}
+
+function persistGroupTopicToggle(
+  host: SlashCommandHost,
+  chatId: string,
+  botId: string,
+  patch: {
+    readonly topicBoardEnabled?: 'on' | 'off'
+    readonly topicChatTabEnabled?: 'on' | 'off'
+  },
+): void {
+  const ownerBotId = host.topics?.resolveOwnerBotId(chatId, botId) ?? botId
+  const targetBotIds = new Set([botId, ownerBotId])
+  for (const targetId of targetBotIds) {
+    if (!host.store.getBot(targetId)) continue
+    const existing = host.store.getGroup(targetId, chatId)
+    host.store.upsertGroup({
+      ...(existing ?? {}),
+      botId: targetId,
+      chatId,
+      ...patch,
+    })
+  }
+}
+
+async function handleTasksBoardOrTabAction(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+  action: TasksSubAction,
+): Promise<void> {
+  if (input.chatType !== 'group' || !input.chatId) {
+    await input.reply('群顶看板与群顶栏标签页仅适用于群聊。')
+    return
+  }
+  const chatId = input.chatId
+  if (!host.topicBoard) {
+    await input.reply('任务看板服务暂未就绪，请稍后重试。')
+    return
+  }
+
+  if (action === 'pin') {
+    persistGroupTopicToggle(host, chatId, input.bot.id, { topicBoardEnabled: 'on' })
+    const res = await host.topicBoard.syncBoardNow(chatId, input.bot.id)
+    if (!res.ok) {
+      await input.reply(`已开启本群动态任务看板，但立即刷新失败：${res.error ?? '未知错误'}`)
+      return
+    }
+    const modeNote =
+      res.pinnedMode === 'top_notice'
+        ? '已置顶到群顶部'
+        : res.pinnedMode === 'pin'
+          ? '已降级固定到群 Pin'
+          : '已发送任务看板卡片'
+    const actionNote = res.action === 'patched' ? '已刷新现有群顶任务看板' : `已开启本群动态任务看板，${modeNote}`
+    await input.reply(res.warning ? `${actionNote}（${res.warning}）。` : `${actionNote}。`)
+    return
+  }
+
+  if (action === 'unpin') {
+    persistGroupTopicToggle(host, chatId, input.bot.id, { topicBoardEnabled: 'off' })
+    const res = await host.topicBoard.unpinBoard(chatId, input.bot.id)
+    await input.reply(
+      res.warning
+        ? `已关闭本群动态任务看板（${res.warning}）。`
+        : '已关闭本群动态任务看板并取消置顶。',
+    )
+    return
+  }
+
+  if (action === 'tab') {
+    persistGroupTopicToggle(host, chatId, input.bot.id, { topicChatTabEnabled: 'on' })
+    const res = await host.topicBoard.syncChatTab(chatId, input.bot.id)
+    if (!res.ok) {
+      await input.reply(`已记录群顶栏标签页开启状态，但挂载失败：${res.error ?? '未知错误'}`)
+      return
+    }
+    const label =
+      res.action === 'unchanged'
+        ? '群顶栏「任务看板」标签页已是最新状态。'
+        : res.action === 'updated'
+          ? '已更新群顶栏「任务看板」标签页。'
+          : '已为本群挂载群顶栏「任务看板」标签页。'
+    await input.reply(label)
+    return
+  }
+
+  persistGroupTopicToggle(host, chatId, input.bot.id, { topicChatTabEnabled: 'off' })
+  const res = await host.topicBoard.removeChatTab(chatId, input.bot.id)
+  if (!res.ok) {
+    await input.reply(`已关闭群顶栏标签页配置，但移除远端标签页失败：${res.error ?? '未知错误'}`)
+    return
+  }
+  await input.reply('已关闭并移除本群顶栏「任务看板」标签页。')
+}
+
 interface ParsedTasksFilter {
   readonly status?: TopicStatus
   readonly query?: string
@@ -263,6 +367,11 @@ async function handleTasksCommand(
   }
 
   const chatId = input.chatId
+  const subAction = parseTasksSubAction(input.command.args)
+  if (subAction) {
+    await handleTasksBoardOrTabAction(host, input, subAction)
+    return
+  }
   const filter = parseTasksFilter(input.command.args)
   const counts = host.store.topicRepo.countTopicsByChat(chatId)
   let topics: ChatTopicRecord[]
@@ -650,6 +759,9 @@ export async function handleTopicSlashCommand(
     case 'tasks':
     case 'topics':
       await handleTasksCommand(host, input)
+      return true
+    case 'board':
+      await handleTasksBoardOrTabAction(host, input, 'pin')
       return true
     case 'summary':
       await handleSummaryCommand(host, input, binding)

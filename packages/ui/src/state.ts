@@ -8,6 +8,7 @@ import type {
   AuditEvent,
   AuthStatusPayload,
   BotRecord,
+  ChatTopicView,
   CockpitPayload,
   CollabTaskSummary,
   CollabTeamConfig,
@@ -38,6 +39,8 @@ export interface BridgeData {
   scheduleAvailable: boolean
   reminders: ReminderItem[]
   bindings: SessionBinding[]
+  topics: ChatTopicView[]
+  topicsLoaded: boolean
   collabTasks: CollabTaskSummary[]
   collabTasksLoaded: boolean
   dreamSessions: DreamSession[]
@@ -72,6 +75,8 @@ const EMPTY: BridgeData = {
   scheduleAvailable: true,
   reminders: [],
   bindings: [],
+  topics: [],
+  topicsLoaded: false,
   collabTasks: [],
   collabTasksLoaded: false,
   dreamSessions: [],
@@ -313,23 +318,45 @@ export async function fetchBridgeCollabTasks(force = false): Promise<CollabTaskS
   })
 }
 
+export async function fetchBridgeTopics(force = false): Promise<ChatTopicView[]> {
+  if (!force && isFresh('topics', MOUNT_STALE_MS) && sharedStore.fetchedAt.has('topics')) {
+    return sharedStore.data.topics
+  }
+  return runDedup('topics', async () => {
+    const res = await bridgeApi.topics({ limit: 100 })
+    markFetched('topics')
+    markConnectivitySuccess(false)
+    patchStore((prev) => ({
+      ...prev,
+      topics: res.topics,
+      topicsLoaded: true,
+    }))
+    return res.topics
+  })
+}
+
 async function fetchBridgeSessionsAndEvents(force = false): Promise<void> {
   if (!force && isFresh('sessions', MOUNT_STALE_MS)) return
   await runDedup('sessions', async () => {
-    const [sessionOverview, events, collabTaskResult] = await Promise.all([
+    const [sessionOverview, events, collabTaskResult, topicsResult] = await Promise.all([
       bridgeApi.sessionsOverview(),
       bridgeApi.events(),
       bridgeApi.collabTasks({ status: 'all', limit: 60 }).catch(() => null),
+      bridgeApi.topics({ limit: 100 }).catch(() => null),
     ])
     markFetched('sessions')
     markFetched('dreamSessions')
     if (collabTaskResult) markFetched('collabTasks')
+    if (topicsResult) markFetched('topics')
     markConnectivitySuccess(false)
     patchStore((prev) => ({
       ...prev,
       bindings: sessionOverview.bindings,
       ...(collabTaskResult
         ? { collabTasks: collabTaskResult.tasks, collabTasksLoaded: true }
+        : {}),
+      ...(topicsResult
+        ? { topics: topicsResult.topics, topicsLoaded: true }
         : {}),
       dreamSessions: sessionOverview.dreamSessions,
       triageSessions: sessionOverview.triageSessions,

@@ -10,6 +10,7 @@ import type {
   CardCallbackStatus,
   CatalogModelItem,
   ChatMemberItem,
+  ChatTopicView,
   CockpitPayload,
   CollabTaskDetail,
   CollabTaskListPayload,
@@ -60,6 +61,10 @@ import type {
   ScheduleView,
   SessionBinding,
   SessionPreviewPayload,
+  TopicBoardSyncResponse,
+  TopicChatTabSyncResponse,
+  TopicStatus,
+  TopicsListPayload,
   TriageSession,
   UpsertCollabTeamBindingPayload,
   UpsertCollabTeamPayload,
@@ -663,6 +668,54 @@ export const bridgeApi = {
     post<{ matched: boolean }>('/desktop/open-ack', { requestId, opened }),
 
   unbind: (routeKey: string) => del(`/bindings/${seg(routeKey)}`),
+  topics: (
+    params: {
+      chatId?: string
+      botId?: string
+      status?: TopicStatus
+      q?: string
+      limit?: number
+    } = {},
+  ) => {
+    const qs = new URLSearchParams()
+    if (params.chatId?.trim()) qs.set('chatId', params.chatId.trim())
+    if (params.botId?.trim()) qs.set('botId', params.botId.trim())
+    if (params.status) qs.set('status', params.status)
+    if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString()
+    return request<TopicsListPayload>(`/topics${suffix ? `?${suffix}` : ''}`)
+  },
+  renameTopic: (input: {
+    chatId: string
+    topicAnchor: string
+    title: string
+    botId?: string
+  }) => post<{ ok: boolean; topic: ChatTopicView }>('/topics/rename', input),
+  setTopicStatus: (input: {
+    chatId: string
+    topicAnchor: string
+    status: 'done' | 'active'
+    botId?: string
+  }) => post<{ ok: boolean; topic: ChatTopicView }>('/topics/status', input),
+  syncGroupTopicBoard: (
+    botId: string,
+    chatId: string,
+    input: { action?: 'sync' | 'unpin'; forceNewCard?: boolean } = {},
+  ) =>
+    post<TopicBoardSyncResponse>(
+      `/groups/${seg(botId)}/${seg(chatId)}/topic-board/sync`,
+      input,
+    ),
+  syncGroupTopicTab: (
+    botId: string,
+    chatId: string,
+    input: { action?: 'sync' | 'remove' } = {},
+  ) =>
+    post<TopicChatTabSyncResponse>(
+      `/groups/${seg(botId)}/${seg(chatId)}/topic-tab/sync`,
+      input,
+    ),
   rotateViewerSecret: () => post<{ ok: boolean }>('/viewer/rotate-secret'),
   diagnostics: () => request<Record<string, unknown>>('/diagnostics'),
   observability: (params: {
