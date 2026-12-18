@@ -49,6 +49,7 @@ import {
 } from './storage/collab-task-query.js'
 import {
   CollabTaskRepo,
+  type CollabTaskSessionRecord,
   type PromoteCollabTaskAnchorResult,
   type UpsertCollabTaskSessionInput,
 } from './storage/collab-task-repo.js'
@@ -1304,6 +1305,15 @@ export class LarkBridgeStore {
 
   findCollabTaskAnchorBySession(sessionId: string, chatId?: string): string | undefined {
     return this.collabTaskRepo.findLatestAnchorBySessionId(sessionId, chatId)?.taskAnchor
+  }
+
+  findLatestCollabBotSessionInThread(
+    botId: string,
+    chatId: string,
+    anchors: readonly string[],
+    options?: { readonly excludeSessionId?: string },
+  ): CollabTaskSessionRecord | undefined {
+    return this.collabTaskRepo.findLatestBotSessionInThread(botId, chatId, anchors, options)
   }
 
   pruneOldCollabTaskSessions(cutoffMs: number): number {

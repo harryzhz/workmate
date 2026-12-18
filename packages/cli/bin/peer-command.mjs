@@ -7,7 +7,10 @@ export const MAX_PEER_ASK_TIMEOUT_SEC = 600
 export const PEER_ASK_HTTP_TIMEOUT_BUFFER_MS = 30_000
 
 const PEER_ASK_USAGE_NOTE =
-  '说明：peer ask 仅适用于 1–2 分钟内可返回的单点口径确认/轻量只读查核（同步等待，默认 120s，上限 600s；默认快问自动按模型能力降档并启用 6 步工具上限，传 --deep 保留原推理档位并放宽工具步数）；多步复核、长耗时排查或需对方修改代码/独立验收的任务必须直接使用 workmate peer handoff 异步交棒，勿先 peer ask 超时再交棒。'
+  '说明：peer ask 仅适用于 1–2 分钟内可返回的单点口径确认/轻量只读查核（同步等待，默认 120s，上限 600s；自动按模型能力降档并启用 6 步工具上限）；多步复核、长耗时排查或需对方修改代码/独立验收的任务必须直接使用 workmate peer handoff 异步交棒，勿先 peer ask 超时再交棒。'
+
+export const PEER_ASK_DEEP_DEPRECATED_MESSAGE =
+  'peer ask 已废弃 --deep 重度模式（同步快问仅限单点轻量只读查核，上限 6 步）；多步复核、长耗时排查或独立验收请改用 workmate peer handoff 异步交棒'
 
 function toArray(value) {
   if (value === undefined || value === null) return []
@@ -80,7 +83,7 @@ export async function handlePeerCommand({
         '  workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '  workmate peer handoff --to <伙伴名|botId|openId> --summary "<结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--context-file <[标签::]路径>] [--file <路径>] [--immediate]',
-        '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认120，上限600>] [--deep]',
+        '  workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<补充上下文>"] [--doc <URL>] [--pr <URL>] [--branch <分支>] [--timeout <秒，默认120，上限600>]',
         '  workmate peer stop (--to <同机伙伴名|botId|openId> | --ask-id <askId>) [--scope ask|turn|all] [--bot <botId>] [--chat <chatId>] [--session <id>]',
         '',
         PEER_ASK_USAGE_NOTE,
@@ -162,11 +165,14 @@ export async function handlePeerCommand({
   }
 
   if (sub === 'ask') {
+    if (flags.deep) {
+      throw new Error(PEER_ASK_DEEP_DEPRECATED_MESSAGE)
+    }
     const to = String(flags.to ?? positionals[2] ?? '').trim()
     if (!to) {
       throw new Error(
         [
-          '用法：workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<上下文>"] [--doc <URL>] [--pr <URL>] [--timeout <秒，默认120，上限600>] [--deep]',
+          '用法：workmate peer ask --to <同机伙伴名|botId|openId> --question "<问题>" [--context "<上下文>"] [--doc <URL>] [--pr <URL>] [--timeout <秒，默认120，上限600>]',
           PEER_ASK_USAGE_NOTE,
         ].join('\n'),
       )
@@ -215,7 +221,6 @@ export async function handlePeerCommand({
       ...(context ? { context } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      ...(flags.deep ? { deep: true } : {}),
     }
 
     const effectiveAskTimeoutMs = Math.min(

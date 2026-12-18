@@ -103,6 +103,17 @@ export interface FeishuApprovalServiceHost {
     readonly replyToMessageId?: string
     readonly kind: 'approval' | 'ask_user'
   }) => void
+  /**
+   * Synchronous lifecycle hook fired immediately when a session enters or exits a
+   * foreground human-wait state (approval / ask-user card), allowing callers such as
+   * `LocalPeerBus` to pause and resume wall-clock deadlines without losing budget.
+   */
+  readonly onHumanWaitChanged?: (input: {
+    readonly sessionId: string
+    readonly interactionId: string
+    readonly waiting: boolean
+    readonly kind: 'approval' | 'ask_user'
+  }) => void
 }
 
 export function formatApprovalClock(ms: number): string {

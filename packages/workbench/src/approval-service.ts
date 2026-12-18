@@ -281,6 +281,12 @@ export class FeishuApprovalService {
         },
       }
       this.pending.set(approvalId, record)
+      this.host.onHumanWaitChanged?.({
+        sessionId: cleanSid,
+        interactionId: approvalId,
+        waiting: true,
+        kind: 'approval',
+      })
 
       record.timer = setTimeout(() => {
         this.settlePending(approvalId, {
@@ -569,6 +575,12 @@ export class FeishuApprovalService {
     if (!record || record.settled) return
     record.settled = true
     this.pending.delete(approvalId)
+    this.host.onHumanWaitChanged?.({
+      sessionId: record.view.sessionId,
+      interactionId: approvalId,
+      waiting: false,
+      kind: 'approval',
+    })
     if (record.timer) {
       clearTimeout(record.timer)
       record.timer = undefined

@@ -517,6 +517,53 @@ export class CollabTaskRepo {
     return rows.map(hydrateRow)
   }
 
+  /**
+   * Finds the most recently active non-ephemeral (`role_kind != 'peer_ask'`) session
+   * belonging strictly to `(botId, chatId)` within the given thread anchor set.
+   */
+  findLatestBotSessionInThread(
+    rawBotId: string,
+    rawChatId: string,
+    rawAnchors: readonly string[],
+    options: { readonly excludeSessionId?: string } = {},
+  ): CollabTaskSessionRecord | undefined {
+    const botId = rawBotId.trim()
+    const chatId = rawChatId.trim()
+    const anchors = [...new Set(rawAnchors.map((a) => a.trim()).filter(Boolean))].slice(0, 16)
+    if (!botId || !chatId || anchors.length === 0) return undefined
+    const placeholders = anchors.map(() => '?').join(', ')
+    const excludeSessionId = options.excludeSessionId?.trim() || ''
+    const row = (
+      excludeSessionId
+        ? this.db
+            .prepare(
+              `SELECT *
+                 FROM collab_task_sessions
+                WHERE bot_id = ?
+                  AND chat_id = ?
+                  AND role_kind != 'peer_ask'
+                  AND session_id != ?
+                  AND (task_anchor IN (${placeholders}) OR thread_id IN (${placeholders}))
+                ORDER BY last_activity_ms DESC
+                LIMIT 1`,
+            )
+            .get(botId, chatId, excludeSessionId, ...anchors, ...anchors)
+        : this.db
+            .prepare(
+              `SELECT *
+                 FROM collab_task_sessions
+                WHERE bot_id = ?
+                  AND chat_id = ?
+                  AND role_kind != 'peer_ask'
+                  AND (task_anchor IN (${placeholders}) OR thread_id IN (${placeholders}))
+                ORDER BY last_activity_ms DESC
+                LIMIT 1`,
+            )
+            .get(botId, chatId, ...anchors, ...anchors)
+    ) as unknown as CollabTaskSessionRow | undefined
+    return row ? hydrateRow(row) : undefined
+  }
+
   trimExcess(limit = this.maxRows): number {
     const effectiveLimit = Math.floor(limit)
     if (effectiveLimit <= 0) return 0

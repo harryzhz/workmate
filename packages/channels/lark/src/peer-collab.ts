@@ -402,7 +402,6 @@ export function composePeerAskPrompt(input: {
   readonly artifacts?: readonly PeerArtifactRef[]
   readonly timeoutSec?: number
   readonly maxToolCalls?: number
-  readonly deep?: boolean
 }): string {
   const timeoutSec =
     input.timeoutSec !== undefined && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
@@ -412,7 +411,7 @@ export function composePeerAskPrompt(input: {
     input.maxToolCalls !== undefined && Number.isFinite(input.maxToolCalls) && input.maxToolCalls > 0
       ? Math.round(input.maxToolCalls)
       : undefined
-  const modeAttr = ` mode="${input.deep ? 'deep-consult' : 'fast-consult'}"`
+  const modeAttr = ' mode="fast-consult"'
   const timeoutAttr = timeoutSec ? ` timeout_sec="${timeoutSec}"` : ''
   const toolCapAttr = maxToolCalls ? ` max_tool_calls="${maxToolCalls}"` : ''
   const toolBudgetHint = maxToolCalls ? `，工具调用上限 ${maxToolCalls} 步` : ''

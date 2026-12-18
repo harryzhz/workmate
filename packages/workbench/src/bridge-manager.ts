@@ -671,6 +671,18 @@ export class LarkBridgeManager {
             )
           })
       },
+      onHumanWaitChanged: (input: {
+        readonly sessionId: string
+        readonly interactionId: string
+        readonly waiting: boolean
+        readonly kind: 'approval' | 'ask_user'
+      }) => {
+        if (input.waiting) {
+          this.localPeerBus.beginSessionHumanWait(input.sessionId, input.interactionId)
+        } else {
+          this.localPeerBus.endSessionHumanWait(input.sessionId, input.interactionId)
+        }
+      },
     }
     this.approvals = new FeishuApprovalService(interactiveHost)
     this.questions = new FeishuAskUserService(interactiveHost)

@@ -16,7 +16,10 @@ import {
   resolveHostAgents,
   stashDetachedAgentHandle,
 } from './hot-reload-handoff.js'
-import type { RuntimeCatalog } from './runtime-catalog.js'
+import {
+  EXTERNAL_CONNECT_OPTIONS_RECORD_TYPE,
+  type RuntimeCatalog,
+} from './runtime-catalog.js'
 import {
   SessionActor,
   type CoalescedTurnSlot,
@@ -48,6 +51,12 @@ export interface AcquireAgentOptions {
    * agent and recording `LARK_ORIGIN_RECORD_TYPE` for live Observability attribution.
    */
   readonly ephemeralUntracked?: boolean
+  /**
+   * Runtime-agnostic hint allowing re-entrant short-lived callers (such as same-host
+   * `peer ask`) to borrow a healthy soft-retiring pooled runtime process and fail fast
+   * on busy hard-draining entries instead of deadlocking in drain wait.
+   */
+  readonly allowRetiringBorrow?: boolean
 }
 
 export type AgentDecision = Extract<ReturnType<typeof decideLarkRouting>, { action: 'agent' }>
@@ -537,6 +546,11 @@ export class SessionCoordinator {
         },
         setup: async (agentCtx, agent) => {
           await launch.mountPreset(agentCtx, agent)
+          if (options?.allowRetiringBorrow === true || options?.ephemeralUntracked === true) {
+            appendPluginRecord(agent.session, EXTERNAL_CONNECT_OPTIONS_RECORD_TYPE, {
+              allowRetiringBorrow: true,
+            })
+          }
           const isP2p = msg.chatType === 'p2p'
           const replyAnchor = msg.threadId
             ? (msg.rootId ?? (msg.threadId.startsWith('om_') ? msg.threadId : undefined) ?? msg.messageId)

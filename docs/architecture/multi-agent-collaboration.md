@@ -67,9 +67,9 @@ flowchart TB
 
 `LocalPeerBus.executePeerAsk` 面向「主控先在后台做单次快速口径确认/轻量查核，再由主控统一回复人类」的场景；对于多步复核、长耗时排查或需对方修改代码/独立验收的任务，请直接使用 `workmate peer handoff` 异步交棒，避免同步长等阻塞主控回合：
 
-- **严格限定同机**：跨机伙伴显式报错（`peer_ask_local_only`），引导改用 `workmate peer handoff`；禁止跨群、跨伙伴越权调用（fail-closed CLI 会话作用域校验）。
-- **隔离临时会话与防死锁**：在目标伙伴侧创建一次性临时会话执行（结束后自动释放并归档），通过 `RuntimeConcurrencyLimiter` 的 `bypassConcurrencyLimit` 避免父回合持槽等子回合导致自死锁。
-- **确定性护栏与精准单点停止**：调用链环路检测（A→B→A 立即拒）、最大嵌套深度 ≤ 2、全局并发上限 ≤ 4、超时控制（默认 120s 快速问询，范围 5–600s；同时将本次 `timeout_sec` 预算注入被问伙伴 `<peer_ask>` 提示词，遇到多步重任务时主动快速拒接并引导改用 `handoff`；CLI 侧通过 `node:http(s)` 自动按 `timeoutMs + 30s` 放宽客户端请求超时，避免 Node `fetch` 默认 300s 响应头超时提前断连；超时报错会提示改用 `workmate peer handoff`），并与父会话及话题级裸 `/cancel`（或裸 `/stop`）绑定级联取消；同时支持按单智能体或 `askId` 精准停止，不中断主控或其他并行伙伴：
+- **严格限定同机与单点快问**：跨机伙伴显式报错（`peer_ask_local_only`），引导改用 `workmate peer handoff`；已废弃 `--deep` 重度模式（CLI 与后端均 fail-closed 报错 `peer_ask_deep_deprecated` 引导改用 `peer handoff`）；禁止跨群、跨伙伴越权调用（fail-closed CLI 会话作用域校验）。
+- **隔离临时会话、防排水死锁与同话题只读记忆**：在目标伙伴侧创建无痕一次性临时会话执行（`ephemeralUntracked: true`，不污染工作区树与 `managed_sessions`），通过能力无关连接选项 `allowRetiringBorrow` 在软退休健康进程上安全重入借用（保持单进程 `--app-data-dir` 写锁独占）、在硬退休忙碌时 fail-fast 避免 60s 排水死锁；首轮本地只读提取目标伙伴自己在本话题最近 1–2 轮结论摘要注入 `<target_thread_memory>`（≤ 1,500 字、严格按 `(botId, chatId)` 隔离、零飞书 HTTP）。
+- **预算守卫、人类审批暂停墙钟与精准单点停止**：调用链环路检测（A→B→A 立即拒）、最大嵌套深度 ≤ 2、全局并发上限 ≤ 4、超时控制（默认 120s，范围 5–600s；按模型能力动态降档，冷态目录查询超时 2s；`PeerAskBudgetGuard` 追踪在途 `activeToolCallIds`，75% 时间预算绝不打断纯推理收尾，仅在工具返回边界或后续新工具调用时软刹车；不支持中途 steer 的标准 ACP 超步 `maxToolCalls + 2` 提前止损并返回已捕获 `partialAnswer`；进入人类审批/提问卡等待态时自动暂停墙钟与 75% 计时器，人类响应后按剩余预算恢复；超时/止损响应附带 `partialAnswer` / `softBrakeReason` / `toolCalls` 诊断字段），并与父会话及话题级裸 `/cancel`（或裸 `/stop`）绑定级联取消；同时支持按单智能体或 `askId` 精准停止，不中断主控或其他并行伙伴：
   - **飞书群聊**：`@某伙伴 /stop`、`/stop @某伙伴`、裸 `/stop <伙伴名>` 或 `@主控 /stop <伙伴名|@伙伴|askId>` 均只停止目标单智能体；仅无 `@` 且无参数的裸 `/cancel` / `/stop` 触发全员急停。
   - **CLI / 控制面**：`workmate peer status`（`GET /agent/peer/active`）查看活跃伙伴与在途 `peer ask`；`workmate peer stop --to <伙伴> | --ask-id <askId>`（`POST /agent/peer/stop`）精准终止目标并写入 `peer_collab_events(kind='cancel')` 审计。
 - **跨应用人类审批回溯**：解析话题内最近人类发起人的 `union_id` 并通过目标伙伴应用映射为目标应用视角下的 `open_id`，确保后台 `peer ask` 触发的 `workmate approval` / `workmate ask` 仍只接受真实人类审批。

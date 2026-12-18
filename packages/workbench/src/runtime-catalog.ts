@@ -11,10 +11,15 @@ import { buildRuntimeConcurrencyKey } from './runtime-concurrency.js'
  * to a specific launch profile (env/configFile/cliProfile/args/authMethodId).
  */
 export const EXTERNAL_LAUNCH_RECORD_TYPE = 'plugin:external-agent/launch' as const
+export const EXTERNAL_CONNECT_OPTIONS_RECORD_TYPE = 'plugin:external-agent/connect-options' as const
 
 export interface ExternalLaunchRecord {
   readonly runtimeId: string
   readonly profileId: string
+}
+
+export interface ExternalConnectOptionsRecord {
+  readonly allowRetiringBorrow?: boolean
 }
 
 declare module '@deepseek-ai/dsh-session/types' {
@@ -22,6 +27,9 @@ declare module '@deepseek-ai/dsh-session/types' {
     'plugin:external-agent/launch': {
       runtimeId: string
       profileId: string
+    }
+    'plugin:external-agent/connect-options': {
+      allowRetiringBorrow?: boolean
     }
   }
 }

@@ -337,15 +337,6 @@ describe('peer-collab protocol helpers', () => {
     expect(fastAskPrompt).toContain('max_tool_calls="6"')
     expect(fastAskPrompt).toContain('受控只读快问')
 
-    const deepAskPrompt = composePeerAskPrompt({
-      fromBotName: 'Alpha',
-      question: '深度核查状态机',
-      maxToolCalls: 18,
-      deep: true,
-    })
-    expect(deepAskPrompt).toContain('mode="deep-consult"')
-    expect(deepAskPrompt).toContain('max_tool_calls="18"')
-
     // peer-ask trigger never enters smart triage and renders dedicated context reminder
     expect(
       shouldRunTriage(

@@ -8,6 +8,7 @@ export type ExternalDriverKind = string
 
 export const EXTERNAL_BINDING_RECORD_TYPE = 'plugin:external-agent/binding'
 export const EXTERNAL_LAUNCH_RECORD_TYPE = 'plugin:external-agent/launch'
+export const EXTERNAL_CONNECT_OPTIONS_RECORD_TYPE = 'plugin:external-agent/connect-options'
 
 export interface ExternalBindingRecord {
   readonly driver: ExternalDriverKind
@@ -19,6 +20,10 @@ export interface ExternalLaunchRecord {
   readonly profileId: string
 }
 
+export interface ExternalConnectOptionsRecord {
+  readonly allowRetiringBorrow?: boolean
+}
+
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     'plugin:external-agent/binding': {
@@ -28,6 +33,9 @@ declare module '@deepseek-ai/dsh-session/types' {
     'plugin:external-agent/launch': {
       runtimeId: string
       profileId: string
+    }
+    'plugin:external-agent/connect-options': {
+      allowRetiringBorrow?: boolean
     }
   }
 }
@@ -249,6 +257,12 @@ export interface ExternalTurnRequest {
 
 export interface ExternalDriverConnectOptions {
   readonly swarmActive?: boolean
+  /**
+   * Allows short-lived re-entrant callers (such as same-host `peer ask`) to borrow
+   * a healthy soft-retiring pooled runtime process past `softBorrowMaxWindowMs`
+   * and fail fast on busy hard-draining entries instead of deadlocking in drain wait.
+   */
+  readonly allowRetiringBorrow?: boolean
 }
 
 export interface ExternalRuntimeDriver {
