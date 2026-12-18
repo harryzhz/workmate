@@ -685,6 +685,24 @@ describe('/cot slash command, SQLite v12 migration, and turn-runner event forwar
       expect(nonAdminReplies[0]).toContain('管理员')
       expect(store.getGroup('cot-bot', 'oc_group_1')).toBeUndefined()
 
+      // Group: bot sender cannot toggle even with admin openId
+      await handleSlashCommand(deps, {
+        bot: store.getBot('cot-bot')!,
+        chatType: 'group',
+        chatId: 'oc_group_1',
+        senderOpenId: 'ou_admin_1',
+        senderType: 'bot',
+        command: { name: 'cot', args: 'off' },
+        routeKey: 'cli_cot_cmd:oc_group_1',
+        workingDir: dir,
+        workspaceName: 'demo',
+        reply: async (t) => {
+          nonAdminReplies.push(t)
+        },
+      })
+      expect(nonAdminReplies.at(-1)).toContain('仅人类管理员')
+      expect(store.getGroup('cot-bot', 'oc_group_1')).toBeUndefined()
+
       // Group: admin can override to off and back to inherit
       const adminReplies: string[] = []
       await handleSlashCommand(deps, {

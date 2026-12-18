@@ -91,7 +91,7 @@ const GROUP_HELP_TEXT = [
   '可用命令：',
   '/status - 查看当前会话、工作区与会话链接',
   '/swarm [<任务> | on | off | status] - 单轮触发蜂群协作，或查看/开关当前会话常驻蜂群模式',
-  '/model [模型 ID] [思考强度] - 查看当前会话可用模型，或仅切换当前会话模型（不改群默认配置）',
+  '/model [模型 ID] [思考强度] - 查看本群/当前会话模型与可用列表；活跃话题内切换当前会话，群主消息流修改本群默认（修改群默认仅限管理员，支持 /model inherit 恢复默认）',
   '/cot [on|off|inherit|status] - 查看或开关本群思考过程展示（修改仅限管理员）',
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权（链接仅私聊发送）',
@@ -105,8 +105,233 @@ const GROUP_HELP_TEXT = [
 const GROUP_AGENT_COMMAND_DENIED_TEXT =
   '安全限制：群聊中禁止通过 /agent 修改运行时配置，请在 WorkMate 控制台或私聊中调整。'
 
+interface CatalogModelEntry {
+  readonly id: string
+  readonly name: string
+  readonly provider?: string
+  readonly reasoningEfforts?: readonly string[]
+  readonly defaultEffort?: string
+  readonly isDefault?: boolean
+}
+
+interface ModelCatalogResult {
+  readonly isExternal: boolean
+  readonly provider?: string
+  readonly models: readonly CatalogModelEntry[]
+}
+
+interface DisplayModelSelection {
+  readonly modelId: string
+  readonly displayModel: string
+  readonly effort: string
+  readonly effortIsDefault: boolean
+}
+
+const EMPTY_MODEL_CATALOG: ModelCatalogResult = { isExternal: false, models: [] }
+
 function formatRuntimeWithProfile(presetId: string, profileId?: string): string {
   return profileId ? `${presetId} (${profileId})` : presetId
+}
+
+function validateGroupAdminAction(
+  bot: LarkBotConfig,
+  input: Pick<SlashCommandInput, 'senderOpenId' | 'senderType'>,
+  options: {
+    readonly actionLabel: string
+    readonly consoleHintTarget: string
+    readonly extraHint?: string
+  },
+): string | undefined {
+  const senderOpenId = input.senderOpenId?.trim() || ''
+  const admins = bot.adminUsers ?? []
+  const suffix = options.extraHint ? `\n${options.extraHint}` : ''
+  if ((input.senderType && input.senderType !== 'user') || !senderOpenId) {
+    return `安全限制：群聊中仅人类管理员可${options.actionLabel}。${suffix}`
+  }
+  if (admins.length === 0) {
+    return `安全限制：尚未为数字伙伴「${bot.name}」配置管理员，请在 WorkMate 控制台修改${options.consoleHintTarget}或先添加管理员。${suffix}`
+  }
+  if (!admins.includes(senderOpenId)) {
+    return `安全限制：仅数字伙伴「${bot.name}」配置的管理员可在群聊中${options.actionLabel}。${suffix}`
+  }
+  return undefined
+}
+
+async function fetchAvailableModelsForPreset(
+  host: SlashCommandHost,
+  presetId: string,
+  profileId?: string,
+): Promise<ModelCatalogResult> {
+  if (!presetId || typeof host.runtimes?.listAvailableModelsForPreset !== 'function') {
+    return EMPTY_MODEL_CATALOG
+  }
+  // Best-effort read of cached runtime catalog so transient probe errors do not block slash commands.
+  return await host.runtimes
+    .listAvailableModelsForPreset(presetId, profileId)
+    .catch(() => EMPTY_MODEL_CATALOG)
+}
+
+function findCatalogModel(
+  models: readonly CatalogModelEntry[] | undefined,
+  modelId: string,
+): CatalogModelEntry | undefined {
+  if (!models || !modelId) return undefined
+  const lower = modelId.toLowerCase()
+  return models.find((m) => m.id === modelId) ?? models.find((m) => m.id.toLowerCase() === lower)
+}
+
+function readExplicitModelContext(
+  binding: LarkSessionBinding | undefined,
+  liveAgent: Agent | undefined,
+  effective: ReturnType<typeof resolveEffectiveAgentRuntime>,
+): {
+  readonly selection: ReturnType<Agent['model']['current']> | undefined
+  readonly explicitModel: string
+  readonly explicitEffort: string
+} {
+  const selection = liveAgent?.model.current()
+  const selModel = selection?.model?.trim() || ''
+  const selEffort = selection?.reasoningEffort ? String(selection.reasoningEffort).trim() : ''
+  const bindModel = binding?.model?.trim() || ''
+  const bindEffort = binding?.reasoningEffort?.trim() || ''
+
+  if (selModel) {
+    const sameModelAsBinding = Boolean(
+      bindModel && bindModel.toLowerCase() === selModel.toLowerCase(),
+    )
+    return {
+      selection,
+      explicitModel: selModel,
+      explicitEffort: selEffort || (sameModelAsBinding ? bindEffort : ''),
+    }
+  }
+
+  if (bindModel) {
+    return {
+      selection,
+      explicitModel: bindModel,
+      explicitEffort: bindEffort,
+    }
+  }
+
+  const canInheritEffective =
+    !binding ||
+    (!binding.runtimePinned &&
+      binding.agentPreset === effective.agentPreset &&
+      (binding.runtimeProfileId ?? '') === (effective.runtimeProfileId ?? ''))
+  if (canInheritEffective) {
+    return {
+      selection,
+      explicitModel: effective.model?.trim() || '',
+      explicitEffort: effective.reasoningEffort?.trim() || '',
+    }
+  }
+
+  return { selection, explicitModel: '', explicitEffort: '' }
+}
+
+function formatDisplayEffortSuffix(
+  display: Pick<DisplayModelSelection, 'effort' | 'effortIsDefault'>,
+): string {
+  if (!display.effort) return ''
+  return display.effortIsDefault ? ` (默认 ${display.effort})` : ` (${display.effort})`
+}
+
+async function resolveDisplayModelSelection(
+  host: SlashCommandHost,
+  input: {
+    readonly agentPreset: string
+    readonly runtimeProfileId?: string
+    readonly explicitModel?: string
+    readonly explicitEffort?: string
+    readonly availableModels?: readonly CatalogModelEntry[]
+  },
+): Promise<DisplayModelSelection> {
+  const agentPreset = input.agentPreset.trim()
+  const runtimeProfileId = input.runtimeProfileId?.trim() || undefined
+  const explicitModel = input.explicitModel?.trim() || ''
+  const explicitEffort = input.explicitEffort?.trim() || ''
+
+  if (explicitModel && explicitEffort) {
+    return {
+      modelId: explicitModel,
+      displayModel: explicitModel,
+      effort: explicitEffort,
+      effortIsDefault: false,
+    }
+  }
+
+  const launch =
+    agentPreset && typeof host.runtimes?.resolveAgentLaunch === 'function'
+      ? await host.runtimes
+          .resolveAgentLaunch({
+            agentPreset,
+            ...(runtimeProfileId ? { runtimeProfileId } : {}),
+            ...(explicitModel ? { explicitModel } : {}),
+          })
+          // Best-effort launch inspection for display fallback; never block /status or /model.
+          .catch(() => undefined)
+      : undefined
+
+  let modelId = explicitModel || launch?.model?.trim() || ''
+  let models = input.availableModels
+  if (models === undefined && (!modelId || !explicitEffort)) {
+    models = (await fetchAvailableModelsForPreset(host, agentPreset, runtimeProfileId)).models
+  }
+
+  if (!modelId) {
+    modelId = models?.find((m) => m.isDefault)?.id?.trim() || ''
+  }
+  if (!modelId && agentPreset && typeof host.runtimes?.resolveDefaultModel === 'function') {
+    modelId =
+      (
+        await host.runtimes
+          .resolveDefaultModel(agentPreset, undefined, runtimeProfileId)
+          // Best-effort default model lookup for display; fall back to 'default' on error.
+          .catch(() => '')
+      )?.trim() || ''
+  }
+
+  if (explicitEffort) {
+    return {
+      modelId,
+      displayModel: modelId || 'default',
+      effort: explicitEffort,
+      effortIsDefault: false,
+    }
+  }
+
+  const catalogEntry = findCatalogModel(models, modelId)
+  if (catalogEntry?.reasoningEfforts !== undefined && catalogEntry.reasoningEfforts.length === 0) {
+    return {
+      modelId,
+      displayModel: modelId || 'default',
+      effort: '',
+      effortIsDefault: false,
+    }
+  }
+
+  const launchEffort = launch?.reasoningEffort ? String(launch.reasoningEffort).trim() : ''
+  const launchEffortCompatible =
+    !launchEffort ||
+    !catalogEntry?.reasoningEfforts ||
+    catalogEntry.reasoningEfforts.some((e) => e.toLowerCase() === launchEffort.toLowerCase())
+  if (launchEffort && launchEffortCompatible) {
+    return {
+      modelId,
+      displayModel: modelId || 'default',
+      effort: launchEffort,
+      effortIsDefault: false,
+    }
+  }
+
+  const defaultEffort = catalogEntry?.defaultEffort?.trim() || ''
+  return {
+    modelId,
+    displayModel: modelId || 'default',
+    effort: defaultEffort,
+    effortIsDefault: Boolean(defaultEffort),
+  }
 }
 
 function formatTierBadge(tier: 'lite' | 'standard' | 'heavy' | undefined): string {
@@ -137,38 +362,9 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       await reply(existed ? '已归档当前会话，下一条消息将开启新会话。' : '当前没有活跃会话。')
       return
     }
-    case 'status': {
-      const effective = resolveEffectiveAgentRuntime(bot, input.group)
-      if (!binding) {
-        await reply(
-          [
-            '当前没有活跃会话',
-            `工作区：${input.workspaceName}`,
-            `生效运行时：${formatRuntimeWithProfile(effective.agentPreset, effective.runtimeProfileId)}（${effective.model ?? 'default'}${effective.source === 'group' ? ' · 群独立配置' : ''}）`,
-            `工作目录：${input.workingDir}`,
-          ].join('\n'),
-        )
-        return
-      }
-      const selection = liveAgent?.model.current()
-      const currentEffort = selection?.reasoningEffort ?? binding.reasoningEffort
-      const effortSuffix = currentEffort ? ` (${currentEffort})` : ''
-      const tierInfo = formatTierBadge(binding.routedTier)
-      const swarmEnabled = Boolean(liveAgent && isSessionTeamModeEnabled(host.ctx, liveAgent))
-      await reply(
-        [
-          `会话：${binding.sessionId}`,
-          `工作区：${binding.workspaceName}`,
-          `运行时：${formatRuntimeWithProfile(binding.agentPreset, binding.runtimeProfileId)}（${liveAgent?.status ?? '休眠，可恢复'}${binding.runtimePinned ? ' · 会话锁定' : effective.source === 'group' ? ' · 群独立配置' : ''}）`,
-          ...(tierInfo ? [`路由档位：${tierInfo}`] : []),
-          `模型：${selection ? `${selection.provider}/${selection.model}` : binding.model ?? effective.model ?? 'default'}${effortSuffix}`,
-          ...(swarmEnabled ? ['蜂群模式：已开启（会话常驻）'] : []),
-          `工作目录：${binding.workingDir}`,
-          `接管链接：${host.sessionWebUrl(binding.sessionId)}`,
-        ].join('\n'),
-      )
+    case 'status':
+      await handleStatusCommand(host, input, binding, liveAgent)
       return
-    }
     case 'swarm':
       await handleSwarmCommand(host, input, binding, liveAgent, isGroupChat)
       return
@@ -285,6 +481,69 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       await switchModel(host, input, liveAgent, isGroupChat)
       return
   }
+}
+
+async function handleStatusCommand(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+  binding: LarkSessionBinding | undefined,
+  liveAgent: Agent | undefined,
+): Promise<void> {
+  const { bot, reply } = input
+  const effective = resolveEffectiveAgentRuntime(
+    bot,
+    input.chatType === 'p2p' ? undefined : input.group,
+  )
+  if (!binding) {
+    const display = await resolveDisplayModelSelection(host, {
+      agentPreset: effective.agentPreset,
+      ...(effective.runtimeProfileId ? { runtimeProfileId: effective.runtimeProfileId } : {}),
+      ...(effective.model ? { explicitModel: effective.model } : {}),
+      ...(effective.reasoningEffort ? { explicitEffort: effective.reasoningEffort } : {}),
+    })
+    const effortSuffix = formatDisplayEffortSuffix(display)
+    const runtimeLabel = formatRuntimeWithProfile(effective.agentPreset, effective.runtimeProfileId)
+    await reply(
+      [
+        '当前没有活跃会话',
+        `工作区：${input.workspaceName}`,
+        `生效运行时：${runtimeLabel}（${display.displayModel}${effortSuffix}${effective.source === 'group' ? ' · 群独立配置' : ''}）`,
+        `工作目录：${input.workingDir}`,
+      ].join('\n'),
+    )
+    return
+  }
+
+  const { selection, explicitModel, explicitEffort } = readExplicitModelContext(
+    binding,
+    liveAgent,
+    effective,
+  )
+  const display = await resolveDisplayModelSelection(host, {
+    agentPreset: binding.agentPreset,
+    ...(binding.runtimeProfileId ? { runtimeProfileId: binding.runtimeProfileId } : {}),
+    ...(explicitModel ? { explicitModel } : {}),
+    ...(explicitEffort ? { explicitEffort } : {}),
+  })
+  const effortSuffix = formatDisplayEffortSuffix(display)
+  const modelLabel =
+    selection?.provider && selection.model
+      ? `${selection.provider}/${selection.model}`
+      : display.displayModel
+  const tierInfo = formatTierBadge(binding.routedTier)
+  const swarmEnabled = Boolean(liveAgent && isSessionTeamModeEnabled(host.ctx, liveAgent))
+  await reply(
+    [
+      `会话：${binding.sessionId}`,
+      `工作区：${binding.workspaceName}`,
+      `运行时：${formatRuntimeWithProfile(binding.agentPreset, binding.runtimeProfileId)}（${liveAgent?.status ?? '休眠，可恢复'}${binding.runtimePinned ? ' · 会话锁定' : effective.source === 'group' ? ' · 群独立配置' : ''}）`,
+      ...(tierInfo ? [`路由档位：${tierInfo}`] : []),
+      `模型：${modelLabel}${effortSuffix}`,
+      ...(swarmEnabled ? ['蜂群模式：已开启（会话常驻）'] : []),
+      `工作目录：${binding.workingDir}`,
+      `接管链接：${host.sessionWebUrl(binding.sessionId)}`,
+    ].join('\n'),
+  )
 }
 
 async function resolveSwarmCapabilityForCommand(
@@ -426,20 +685,12 @@ async function handleCotCommand(
   }
 
   if (isGroupChat) {
-    const senderOpenId = input.senderOpenId?.trim() || ''
-    const admins = bot.adminUsers ?? []
-    if ((input.senderType && input.senderType !== 'user') || !senderOpenId) {
-      await reply('安全限制：群聊中仅人类管理员可修改 /cot 开关。')
-      return
-    }
-    if (admins.length === 0) {
-      await reply(
-        `安全限制：尚未为数字伙伴「${bot.name}」配置管理员，请在 WorkMate 控制台修改本群思考过程开关或先添加管理员。`,
-      )
-      return
-    }
-    if (!admins.includes(senderOpenId)) {
-      await reply(`安全限制：仅数字伙伴「${bot.name}」配置的管理员可在群聊中修改 /cot 开关。`)
+    const denied = validateGroupAdminAction(bot, input, {
+      actionLabel: '修改 /cot 开关',
+      consoleHintTarget: '本群思考过程开关',
+    })
+    if (denied) {
+      await reply(denied)
       return
     }
     const targetChatId = input.chatId?.trim() || group?.chatId?.trim() || ''
@@ -681,6 +932,335 @@ function parseModelCommandArgs(rawArgs: string): {
   }
 }
 
+function formatModelUsageLine(isGroupChat: boolean, hasBinding: boolean): string {
+  if (!isGroupChat) {
+    return '用法：/model <模型 ID> [思考强度]'
+  }
+  if (hasBinding) {
+    return '用法：/model <模型 ID> [思考强度]（仅对当前会话生效，不改群默认配置）'
+  }
+  return '用法：/model <模型 ID> [思考强度]（修改本群默认模型，仅限管理员；在活跃话题内发送则仅切换当前会话）｜/model inherit（恢复跟随默认，仅限管理员）'
+}
+
+async function replyModelCatalog(input: {
+  readonly host: SlashCommandHost
+  readonly reply: (text: string) => Promise<void>
+  readonly agentPreset: string
+  readonly runtimeProfileId?: string
+  readonly runtimeLabel: string
+  readonly isGroupChat: boolean
+  readonly hasBinding: boolean
+  readonly effectiveSource: 'bot' | 'group'
+  readonly explicitModelId: string
+  readonly explicitEffort: string
+  readonly availableModels: readonly CatalogModelEntry[]
+}): Promise<void> {
+  const {
+    host,
+    reply,
+    agentPreset,
+    runtimeProfileId,
+    runtimeLabel,
+    isGroupChat,
+    hasBinding,
+    effectiveSource,
+    explicitModelId,
+    explicitEffort,
+    availableModels,
+  } = input
+  const display = await resolveDisplayModelSelection(host, {
+    agentPreset,
+    ...(runtimeProfileId ? { runtimeProfileId } : {}),
+    ...(explicitModelId ? { explicitModel: explicitModelId } : {}),
+    ...(explicitEffort ? { explicitEffort } : {}),
+    availableModels,
+  })
+  const runtimeHeader =
+    isGroupChat && !hasBinding
+      ? `当前运行时：${runtimeLabel}（${effectiveSource === 'group' ? '群独立配置' : '数字伙伴默认配置'}）`
+      : `当前运行时：${runtimeLabel}`
+  const header = [
+    runtimeHeader,
+    `当前模型：${display.displayModel}${formatDisplayEffortSuffix(display)}`,
+  ]
+  const usageLine = formatModelUsageLine(isGroupChat, hasBinding)
+  if (availableModels.length === 0) {
+    await reply([...header, '暂未探测到可用模型列表。', usageLine].join('\n'))
+    return
+  }
+  const currentLower = display.modelId.toLowerCase()
+  const lines = availableModels.map((m) => {
+    const isCur = Boolean(display.modelId && m.id.toLowerCase() === currentLower)
+    const aliasName = m.name && m.name !== m.id ? ` (${m.name})` : ''
+    const efforts =
+      m.reasoningEfforts && m.reasoningEfforts.length > 0
+        ? ` [${m.reasoningEfforts.join('/')}]`
+        : ''
+    return `- ${m.id}${aliasName}${efforts}${isCur ? '  ← 当前' : ''}`
+  })
+  await reply(
+    [...header, '', `可用模型（共 ${availableModels.length} 个）：`, ...lines, '', usageLine].join(
+      '\n',
+    ),
+  )
+}
+
+async function handleGroupModelInherit(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+  targetChatId: string,
+): Promise<void> {
+  const { bot, reply } = input
+  const existingGroup = host.store.getGroup(bot.id, targetChatId)
+  host.store.upsertGroup({
+    ...(existingGroup ?? { botId: bot.id, chatId: targetChatId, enabled: true }),
+    runtimeMode: 'inherit',
+    agentPreset: '',
+    runtimeProfileId: '',
+    model: '',
+    reasoningEffort: '',
+  })
+  const restoredGroup =
+    typeof host.store.getEffectiveGroup === 'function'
+      ? host.store.getEffectiveGroup(bot.id, targetChatId)
+      : host.store.getGroup(bot.id, targetChatId)
+  const restoredEffective = resolveEffectiveAgentRuntime(bot, restoredGroup)
+  const restoredRuntime = formatRuntimeWithProfile(
+    restoredEffective.agentPreset,
+    restoredEffective.runtimeProfileId,
+  )
+  const restoredDisplay = await resolveDisplayModelSelection(host, {
+    agentPreset: restoredEffective.agentPreset,
+    ...(restoredEffective.runtimeProfileId
+      ? { runtimeProfileId: restoredEffective.runtimeProfileId }
+      : {}),
+    ...(restoredEffective.model ? { explicitModel: restoredEffective.model } : {}),
+    ...(restoredEffective.reasoningEffort
+      ? { explicitEffort: restoredEffective.reasoningEffort }
+      : {}),
+  })
+  const restoredEffortSuffix = formatDisplayEffortSuffix(restoredDisplay)
+  await reply(
+    `本群模型配置已恢复跟随默认（当前生效：${restoredRuntime} · ${restoredDisplay.displayModel}${restoredEffortSuffix}；新对话及未锁定话题下一轮起生效）。`,
+  )
+}
+
+type ModelSelectionResolution =
+  | {
+      readonly ok: true
+      readonly targetModel: string
+      readonly targetEffort?: string
+      readonly matchedEntry?: CatalogModelEntry
+    }
+  | {
+      readonly ok: false
+      readonly errorMessage: string
+    }
+
+function resolveTargetModelAndEffort(input: {
+  readonly modelQuery: string
+  readonly effortQuery: string
+  readonly runtimeLabel: string
+  readonly explicitCurrentEffort: string
+  readonly availableModels: readonly CatalogModelEntry[]
+}): ModelSelectionResolution {
+  const { modelQuery, effortQuery, runtimeLabel, explicitCurrentEffort, availableModels } = input
+  const queryLower = modelQuery.toLowerCase()
+  const matchedEntry =
+    availableModels.find((m) => m.id === modelQuery) ??
+    availableModels.find((m) => m.id.toLowerCase() === queryLower) ??
+    availableModels.find((m) => m.name.toLowerCase() === queryLower)
+
+  if (availableModels.length > 0 && !matchedEntry) {
+    const preview = availableModels.map((m) => m.id).join('、')
+    return {
+      ok: false,
+      errorMessage: `运行时 ${runtimeLabel} 下未找到模型 "${modelQuery}"。\n当前可用模型：${preview}\n发送 /model 可查看完整列表与支持的思考强度。`,
+    }
+  }
+
+  const targetModel = matchedEntry?.id ?? modelQuery
+  if (effortQuery) {
+    if (matchedEntry?.reasoningEfforts !== undefined) {
+      if (matchedEntry.reasoningEfforts.length === 0) {
+        return {
+          ok: false,
+          errorMessage: `模型 ${targetModel} 不支持手动调节思考强度，请省略思考强度参数。`,
+        }
+      }
+      const matchedEffort = matchedEntry.reasoningEfforts.find(
+        (e) => e.toLowerCase() === effortQuery,
+      )
+      if (!matchedEffort) {
+        return {
+          ok: false,
+          errorMessage: `模型 ${targetModel} 不支持思考强度 "${effortQuery}"，可选：${matchedEntry.reasoningEfforts.join(' / ')}`,
+        }
+      }
+      return { ok: true, targetModel, targetEffort: matchedEffort, matchedEntry }
+    }
+    return { ok: true, targetModel, targetEffort: effortQuery, matchedEntry }
+  }
+
+  if (matchedEntry?.reasoningEfforts !== undefined) {
+    if (matchedEntry.reasoningEfforts.length === 0) {
+      return { ok: true, targetModel, matchedEntry }
+    }
+    const preservedEffort = explicitCurrentEffort
+      ? matchedEntry.reasoningEfforts.find(
+          (e) => e.toLowerCase() === explicitCurrentEffort.toLowerCase(),
+        )
+      : undefined
+    const nextEffort = preservedEffort ?? matchedEntry.defaultEffort
+    return {
+      ok: true,
+      targetModel,
+      ...(nextEffort ? { targetEffort: nextEffort } : {}),
+      matchedEntry,
+    }
+  }
+
+  return {
+    ok: true,
+    targetModel,
+    ...(explicitCurrentEffort ? { targetEffort: explicitCurrentEffort } : {}),
+    ...(matchedEntry ? { matchedEntry } : {}),
+  }
+}
+
+async function applySessionModelSwitch(input: {
+  readonly host: SlashCommandHost
+  readonly cmdInput: SlashCommandInput
+  readonly binding: LarkSessionBinding
+  readonly liveAgent: Agent | undefined
+  readonly effectivePreset: string
+  readonly effectiveProfileId?: string
+  readonly runtimeLabel: string
+  readonly catalogProvider?: string
+  readonly currentProvider?: string
+  readonly targetModel: string
+  readonly targetEffort?: string
+  readonly matchedEntry?: CatalogModelEntry
+  readonly displayModel: string
+}): Promise<void> {
+  const {
+    host,
+    cmdInput,
+    binding,
+    liveAgent,
+    effectivePreset,
+    effectiveProfileId,
+    runtimeLabel,
+    catalogProvider,
+    currentProvider,
+    targetModel,
+    targetEffort,
+    matchedEntry,
+    displayModel,
+  } = input
+  const launch =
+    effectivePreset && typeof host.runtimes?.resolveAgentLaunch === 'function'
+      ? await host.runtimes
+          .resolveAgentLaunch({
+            agentPreset: effectivePreset,
+            ...(effectiveProfileId ? { runtimeProfileId: effectiveProfileId } : {}),
+            explicitModel: targetModel,
+            ...(targetEffort ? { explicitReasoningEffort: targetEffort } : {}),
+          })
+          // Best-effort provider lookup; fall back to catalog/binding provider below.
+          .catch(() => undefined)
+      : undefined
+  const provider =
+    matchedEntry?.provider ??
+    launch?.provider ??
+    catalogProvider ??
+    currentProvider ??
+    (typeof host.runtimes?.providerFor === 'function'
+      ? host.runtimes.providerFor(binding.agentPreset)
+      : undefined)
+
+  if (liveAgent && provider) {
+    try {
+      liveAgent.model.select({
+        provider,
+        model: targetModel,
+        ...(targetEffort
+          ? { reasoningEffort: brandString<ReasoningEffortId>(targetEffort) }
+          : {}),
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      await cmdInput.reply(`切换当前会话模型失败（${runtimeLabel}）：${msg}`)
+      return
+    }
+  }
+  host.store.upsertBinding({
+    ...binding,
+    model: targetModel,
+    ...(targetEffort ? { reasoningEffort: targetEffort } : { reasoningEffort: undefined }),
+    runtimePinned: true,
+  })
+  const effortNote = targetEffort ? ` · 思考强度 ${targetEffort}` : ''
+  await cmdInput.reply(
+    `当前会话模型已切换为 ${displayModel}${effortNote}（仅对本会话生效，不改默认配置；下一轮对话起生效）。`,
+  )
+}
+
+function resolveGroupModelWriteTarget(
+  input: SlashCommandInput,
+): { readonly ok: true; readonly chatId: string } | { readonly ok: false; readonly message: string } {
+  const denied = validateGroupAdminAction(input.bot, input, {
+    actionLabel: '修改本群默认模型',
+    consoleHintTarget: '本群默认模型',
+    extraHint: '如需临时切换单话题模型，请在对应活跃话题内使用 /model。',
+  })
+  if (denied) {
+    return { ok: false, message: denied }
+  }
+  const chatId = input.chatId?.trim() || input.group?.chatId?.trim() || ''
+  if (!chatId) {
+    return { ok: false, message: '无法识别当前群聊 ID，请在 WorkMate 控制台修改本群默认模型。' }
+  }
+  return { ok: true, chatId }
+}
+
+async function applyGroupDefaultModelSwitch(input: {
+  readonly host: SlashCommandHost
+  readonly cmdInput: SlashCommandInput
+  readonly targetChatId: string
+  readonly effectivePreset: string
+  readonly effectiveProfileId?: string
+  readonly runtimeLabel: string
+  readonly targetModel: string
+  readonly targetEffort?: string
+  readonly displayModel: string
+}): Promise<void> {
+  const {
+    host,
+    cmdInput,
+    targetChatId,
+    effectivePreset,
+    effectiveProfileId,
+    runtimeLabel,
+    targetModel,
+    targetEffort,
+    displayModel,
+  } = input
+  const existingGroup = host.store.getGroup(cmdInput.bot.id, targetChatId)
+  host.store.upsertGroup({
+    ...(existingGroup ?? { botId: cmdInput.bot.id, chatId: targetChatId, enabled: true }),
+    runtimeMode: 'override',
+    agentPreset: effectivePreset,
+    runtimeProfileId: effectiveProfileId ?? '',
+    model: targetModel,
+    reasoningEffort: targetEffort ?? '',
+  })
+  const effortNote = targetEffort ? ` · 思考强度 ${targetEffort}` : ''
+  await cmdInput.reply(
+    `本群默认模型已切换为 ${displayModel}${effortNote}（运行时 ${runtimeLabel}，仅对本群生效，不影响其他群与全局默认；新对话及未锁定话题下一轮起生效）。`,
+  )
+}
+
 async function switchModel(
   host: SlashCommandHost,
   input: SlashCommandInput,
@@ -691,181 +1271,109 @@ async function switchModel(
   const binding = host.store.getBinding(input.routeKey)
   const effective = resolveEffectiveAgentRuntime(input.bot, isGroupChat ? input.group : undefined)
 
-  if (isGroupChat && !binding) {
-    await input.reply(
-      '当前话题没有活跃会话：群聊中 /model 仅用于查看或切换当前活跃会话的模型（不修改群默认配置）。请先发起对话后在对应话题内使用。',
-    )
-    return
+  let targetGroupChatId = ''
+  if (isGroupChat && !binding && modelQuery) {
+    const gate = resolveGroupModelWriteTarget(input)
+    if (!gate.ok) {
+      await input.reply(gate.message)
+      return
+    }
+    targetGroupChatId = gate.chatId
   }
 
   const effectivePreset = binding?.agentPreset ?? effective.agentPreset
-  const effectiveProfileId = binding
-    ? binding.runtimeProfileId
-    : effective.runtimeProfileId
+  const effectiveProfileId = binding ? binding.runtimeProfileId : effective.runtimeProfileId
   const runtimeLabel = formatRuntimeWithProfile(effectivePreset, effectiveProfileId)
-  const currentSel = liveAgent?.model.current()
-  const currentModelId = currentSel?.model ?? binding?.model ?? effective.model ?? ''
-  const currentEffort =
-    (currentSel?.reasoningEffort ? String(currentSel.reasoningEffort) : undefined) ??
-    binding?.reasoningEffort ??
-    effective.reasoningEffort ??
-    ''
+  const {
+    selection: currentSel,
+    explicitModel: explicitModelId,
+    explicitEffort,
+  } = readExplicitModelContext(binding, liveAgent, effective)
 
-  const emptyCatalog: {
-    readonly isExternal: boolean
-    readonly provider?: string
-    readonly models: readonly {
-      readonly id: string
-      readonly name: string
-      readonly provider?: string
-      readonly reasoningEfforts?: readonly string[]
-      readonly defaultEffort?: string
-    }[]
-  } = { isExternal: false, models: [] }
-  const catalogResult =
-    typeof host.runtimes.listAvailableModelsForPreset === 'function'
-      ? await host.runtimes
-          .listAvailableModelsForPreset(effectivePreset, effectiveProfileId)
-          .catch(() => emptyCatalog)
-      : emptyCatalog
+  const catalogResult = await fetchAvailableModelsForPreset(host, effectivePreset, effectiveProfileId)
   const availableModels = catalogResult.models
 
   if (!modelQuery) {
-    const header = [
-      `当前运行时：${runtimeLabel}`,
-      `当前模型：${currentModelId || 'default'}${currentEffort ? ` (${currentEffort})` : ''}`,
-    ]
-    if (availableModels.length === 0) {
-      await input.reply(
-        [
-          ...header,
-          '暂未探测到可用模型列表。',
-          '用法：/model <模型 ID> [思考强度]',
-        ].join('\n'),
-      )
-      return
-    }
-    const lines = availableModels.map((m) => {
-      const isCur = Boolean(currentModelId && m.id === currentModelId)
-      const aliasName = m.name && m.name !== m.id ? ` (${m.name})` : ''
-      const efforts =
-        m.reasoningEfforts && m.reasoningEfforts.length > 0
-          ? ` [${m.reasoningEfforts.join('/')}]`
-          : ''
-      return `- ${m.id}${aliasName}${efforts}${isCur ? '  ← 当前' : ''}`
+    await replyModelCatalog({
+      host,
+      reply: input.reply,
+      agentPreset: effectivePreset,
+      ...(effectiveProfileId ? { runtimeProfileId: effectiveProfileId } : {}),
+      runtimeLabel,
+      isGroupChat,
+      hasBinding: Boolean(binding),
+      effectiveSource: effective.source,
+      explicitModelId,
+      explicitEffort,
+      availableModels,
     })
-    await input.reply(
-      [
-        ...header,
-        '',
-        `可用模型（共 ${availableModels.length} 个）：`,
-        ...lines,
-        '',
-        isGroupChat
-          ? '用法：/model <模型 ID> [思考强度]（仅对当前会话生效，不改群默认配置）'
-          : '用法：/model <模型 ID> [思考强度]',
-      ].join('\n'),
-    )
     return
   }
 
-  const matchedEntry =
-    availableModels.find((m) => m.id === modelQuery) ??
-    availableModels.find((m) => m.id.toLowerCase() === modelQuery.toLowerCase()) ??
-    availableModels.find((m) => m.name.toLowerCase() === modelQuery.toLowerCase())
-
-  if (availableModels.length > 0 && !matchedEntry) {
-    const preview = availableModels.map((m) => m.id).join('、')
-    await input.reply(
-      `运行时 ${runtimeLabel} 下未找到模型 "${modelQuery}"。\n当前可用模型：${preview}\n发送 /model 可查看完整列表与支持的思考强度。`,
-    )
+  if (
+    isGroupChat &&
+    !binding &&
+    !effortQuery &&
+    modelQuery.toLowerCase() === 'inherit' &&
+    !availableModels.some((m) => m.id.toLowerCase() === 'inherit')
+  ) {
+    await handleGroupModelInherit(host, input, targetGroupChatId)
     return
   }
 
-  const targetModel = matchedEntry?.id ?? modelQuery
-  let targetEffort: string | undefined
-  if (effortQuery) {
-    if (matchedEntry?.reasoningEfforts !== undefined) {
-      if (matchedEntry.reasoningEfforts.length === 0) {
-        await input.reply(`模型 ${targetModel} 不支持手动调节思考强度，请省略思考强度参数。`)
-        return
-      }
-      const matchedEffort = matchedEntry.reasoningEfforts.find(
-        (e) => e.toLowerCase() === effortQuery,
-      )
-      if (!matchedEffort) {
-        await input.reply(
-          `模型 ${targetModel} 不支持思考强度 "${effortQuery}"，可选：${matchedEntry.reasoningEfforts.join(' / ')}`,
-        )
-        return
-      }
-      targetEffort = matchedEffort
-    } else {
-      targetEffort = effortQuery
-    }
-  } else if (matchedEntry?.reasoningEfforts !== undefined) {
-    if (matchedEntry.reasoningEfforts.length === 0) {
-      targetEffort = undefined
-    } else if (currentEffort && matchedEntry.reasoningEfforts.includes(currentEffort)) {
-      targetEffort = currentEffort
-    } else {
-      targetEffort = matchedEntry.defaultEffort
-    }
-  } else {
-    targetEffort = currentEffort || undefined
+  const resolved = resolveTargetModelAndEffort({
+    modelQuery,
+    effortQuery,
+    runtimeLabel,
+    explicitCurrentEffort: explicitEffort,
+    availableModels,
+  })
+  if (!resolved.ok) {
+    await input.reply(resolved.errorMessage)
+    return
   }
 
-  const launch = effectivePreset
-    ? await host.runtimes
-        .resolveAgentLaunch({
-          agentPreset: effectivePreset,
-          ...(effectiveProfileId ? { runtimeProfileId: effectiveProfileId } : {}),
-          explicitModel: targetModel,
-          ...(targetEffort ? { explicitReasoningEffort: targetEffort } : {}),
-        })
-        .catch(() => undefined)
-    : undefined
-  const provider =
-    matchedEntry?.provider ??
-    launch?.provider ??
-    catalogResult.provider ??
-    currentSel?.provider ??
-    (binding ? host.runtimes.providerFor(binding.agentPreset) : undefined)
+  const { targetModel, targetEffort, matchedEntry } = resolved
+  const displayModel =
+    matchedEntry?.name && matchedEntry.name !== targetModel
+      ? `${matchedEntry.name} (${targetModel})`
+      : targetModel
 
   if (binding) {
-    if (liveAgent && provider) {
-      try {
-        liveAgent.model.select({
-          provider,
-          model: targetModel,
-          ...(targetEffort
-            ? { reasoningEffort: brandString<ReasoningEffortId>(targetEffort) }
-            : {}),
-        })
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        await input.reply(`切换当前会话模型失败（${runtimeLabel}）：${msg}`)
-        return
-      }
-    }
-    host.store.upsertBinding({
-      ...binding,
-      model: targetModel,
-      ...(targetEffort ? { reasoningEffort: targetEffort } : { reasoningEffort: undefined }),
-      runtimePinned: true,
+    await applySessionModelSwitch({
+      host,
+      cmdInput: input,
+      binding,
+      liveAgent,
+      effectivePreset,
+      ...(effectiveProfileId ? { effectiveProfileId } : {}),
+      runtimeLabel,
+      ...(catalogResult.provider ? { catalogProvider: catalogResult.provider } : {}),
+      ...(currentSel?.provider ? { currentProvider: currentSel.provider } : {}),
+      targetModel,
+      ...(targetEffort ? { targetEffort } : {}),
+      ...(matchedEntry ? { matchedEntry } : {}),
+      displayModel,
     })
-    const displayModel =
-      matchedEntry?.name && matchedEntry.name !== targetModel
-        ? `${matchedEntry.name} (${targetModel})`
-        : targetModel
-    const effortNote = targetEffort ? ` · 思考强度 ${targetEffort}` : ''
-    await input.reply(
-      `当前会话模型已切换为 ${displayModel}${effortNote}（仅对本会话生效，不改默认配置；下一轮对话起生效）。`,
-    )
     return
   }
 
-  // P2P without active session: keep updating Bot default model (never reached in group chat).
+  if (isGroupChat) {
+    await applyGroupDefaultModelSwitch({
+      host,
+      cmdInput: input,
+      targetChatId: targetGroupChatId,
+      effectivePreset,
+      ...(effectiveProfileId ? { effectiveProfileId } : {}),
+      runtimeLabel,
+      targetModel,
+      ...(targetEffort ? { targetEffort } : {}),
+      displayModel,
+    })
+    return
+  }
+
+  // P2P without active session: update Bot default model.
   host.store.upsertBot({
     ...input.bot,
     model: targetModel,

@@ -842,7 +842,7 @@ describe('Read-only guest session viewer & RBAC policy', () => {
 })
 
 describe('Group slash-command permission tightening', () => {
-  it('blocks /agent and /model in group chats while keeping P2P /agent, /model and group /status, /help working', async () => {
+  it('blocks /agent and non-admin group /model mutations while allowing read-only /model, P2P /agent, and group /status, /help', async () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
     const bot = store.upsertBot({
@@ -875,6 +875,7 @@ describe('Group slash-command permission tightening', () => {
         name: 'Standard',
         description: '',
         kind: 'native',
+        group: 'builtin',
         supportsReasoningEffort: false,
         isDefault: true,
       },
@@ -883,6 +884,7 @@ describe('Group slash-command permission tightening', () => {
         name: 'Codex',
         description: '',
         kind: 'external',
+        group: 'custom',
         supportsReasoningEffort: true,
         isDefault: false,
       },
@@ -916,12 +918,37 @@ describe('Group slash-command permission tightening', () => {
     expect(store.getBot('bot-1')?.agentPreset).toBe('standard')
     expect(store.getGroup('bot-1', 'oc_team')?.agentPreset).toBe('')
 
-    // Group /model without active session is rejected without mutating bot or group config
+    // Group /model without args is allowed read-only even with no active session
     await handleSlashCommand(deps, {
       bot,
       group,
       chatType: 'group',
+      chatId: 'oc_team',
       senderOpenId: 'ou_member',
+      senderType: 'user',
+      command: { name: 'model', args: '' },
+      routeKey: 'cli_test:oc_team:om_1',
+      workingDir: dir,
+      workspaceName: '研发群',
+      reply: async (text) => {
+        replies.push(text)
+      },
+    })
+    expect(replies.at(-1)).toContain('当前运行时：standard（数字伙伴默认配置）')
+    expect(replies.at(-1)).toContain('当前模型：provider/default')
+    expect(replies.at(-1)).toContain('/model inherit')
+    expect(store.getBot('bot-1')?.model).toBe('provider/default')
+    expect(store.getGroup('bot-1', 'oc_team')?.runtimeMode).toBe('inherit')
+
+    // Group /model mutation without active session fails closed when adminUsers is empty
+    const listModelsSpy = vi.spyOn(runtimes, 'listAvailableModelsForPreset')
+    await handleSlashCommand(deps, {
+      bot,
+      group,
+      chatType: 'group',
+      chatId: 'oc_team',
+      senderOpenId: 'ou_member',
+      senderType: 'user',
       command: { name: 'model', args: 'provider/other' },
       routeKey: 'cli_test:oc_team:om_1',
       workingDir: dir,
@@ -930,10 +957,13 @@ describe('Group slash-command permission tightening', () => {
         replies.push(text)
       },
     })
-    expect(replies.at(-1)).toContain('当前话题没有活跃会话')
+    expect(replies.at(-1)).toContain('尚未为数字伙伴「Team Bot」配置管理员')
+    expect(replies.at(-1)).toContain('如需临时切换单话题模型，请在对应活跃话题内使用 /model')
+    expect(listModelsSpy).not.toHaveBeenCalled()
     expect(store.getBot('bot-1')?.model).toBe('provider/default')
+    expect(store.getGroup('bot-1', 'oc_team')?.runtimeMode).toBe('inherit')
 
-    // Group /help omits /agent command, documents session-only /model, and notes the restriction
+    // Group /help omits /agent command, documents /model viewing + session/group switching, and notes restriction
     await handleSlashCommand(deps, {
       bot,
       group,
@@ -949,10 +979,11 @@ describe('Group slash-command permission tightening', () => {
     })
     expect(replies.at(-1)).toContain('/status')
     expect(replies.at(-1)).toContain('/model [模型 ID] [思考强度]')
+    expect(replies.at(-1)).toContain('/model inherit')
     expect(replies.at(-1)).toContain('仅允许在 WorkMate 控制台或私聊中修改')
     expect(replies.at(-1)).not.toContain('/agent <')
 
-    // Group /status still works
+    // Group /status still works and keeps backward-compatible format
     await handleSlashCommand(deps, {
       bot,
       group,
@@ -969,7 +1000,7 @@ describe('Group slash-command permission tightening', () => {
     expect(replies.at(-1)).toContain('工作区：研发群')
     expect(replies.at(-1)).toContain('生效运行时：standard（provider/default）')
 
-    // P2P /agent and /model continue to work
+    // P2P /agent continues to work
     await handleSlashCommand(deps, {
       bot,
       chatType: 'p2p',
