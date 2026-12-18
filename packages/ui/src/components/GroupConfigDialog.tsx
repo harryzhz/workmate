@@ -50,7 +50,7 @@ import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import {
   GroupCollabSection,
-  matchesCollabPeerCandidate,
+  hasSelectedLocalCollabPeer,
   reconcileGroupCollabWithCandidates,
 } from './GroupCollabSection.js'
 import {
@@ -356,10 +356,19 @@ export function GroupConfigDialog({
         }
       }
       const finalDraft =
-        savedDraft.collab && collabCandidates.length > 0
+        savedDraft.collab && (collabCandidates.length > 0 || bot?.status?.botOpenId)
           ? {
               ...savedDraft,
-              collab: reconcileGroupCollabWithCandidates(savedDraft.collab, collabCandidates),
+              collab: reconcileGroupCollabWithCandidates(
+                savedDraft.collab,
+                collabCandidates,
+                bot
+                  ? {
+                      id: bot.id,
+                      ...(bot.status?.botOpenId ? { openId: bot.status.botOpenId } : {}),
+                    }
+                  : undefined,
+              ),
             }
           : savedDraft
       const shouldSyncLocalPeers = Boolean(
@@ -367,9 +376,7 @@ export function GroupConfigDialog({
           collabDirty &&
           syncLocalPeers &&
           finalDraft.collab?.enabled &&
-          finalDraft.collab.peers.some((p) =>
-            collabCandidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal),
-          ),
+          hasSelectedLocalCollabPeer(finalDraft.collab, collabCandidates),
       )
       await onSave(finalDraft, shouldSyncLocalPeers ? { syncLocalPeers: true } : undefined)
       onClose()

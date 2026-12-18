@@ -608,4 +608,344 @@ describe('Plan B1: default group multi-agent collaboration (auto-local trust, ca
     await run({ 'auto-local-peers': true, 'collab-peer': 'bot-b' })
     expect((putPayloads[3]?.collab as Record<string, unknown>)?.autoLocalPeers).toBe(true)
   })
+
+  it('aligns store.listAutoLocalPeersInChat and listGroupCollabCandidates with resolveEffectiveGroup under binding_disabled, member_disabled_in_group, and disabled viewer/group', async () => {
+    const dir = makeTempDir('wm-b1-team-suppress-')
+    const sharedDir = makeTempDir('wm-b1-team-suppress-work-')
+    const store = new LarkBridgeStore(dir)
+    try {
+      const botA = seedBot(store, 'bot-a', 'Alpha', sharedDir)
+      const botB = seedBot(store, 'bot-b', 'Beta', sharedDir)
+      const botC = seedBot(store, 'bot-c', 'Gamma', sharedDir)
+
+      for (const chatId of ['oc_paused', 'oc_member_off', 'oc_viewer_off']) {
+        for (const b of [botA, botB, botC]) {
+          store.mergeDiscoveredChats(b.id, [
+            { botId: b.id, botName: b.name, larkAppId: b.larkAppId, chatId: 'oc_paused', name: '暂停小队群' },
+            { botId: b.id, botName: b.name, larkAppId: b.larkAppId, chatId: 'oc_member_off', name: '成员停用群' },
+            { botId: b.id, botName: b.name, larkAppId: b.larkAppId, chatId: 'oc_viewer_off', name: '停用群' },
+          ])
+        }
+      }
+
+      store.upsertCollabTeam({
+        id: 'team_sup',
+        name: '交付小队',
+        members: [
+          { memberId: 'tm_a', botId: botA.id, roleName: 'Lead' },
+          { memberId: 'tm_b', botId: botB.id, roleName: 'Dev' },
+        ],
+      })
+      store.upsertCollabTeamBinding({
+        chatId: 'oc_paused',
+        teamId: 'team_sup',
+        enabled: false,
+      })
+      store.upsertCollabTeamBinding({
+        chatId: 'oc_member_off',
+        teamId: 'team_sup',
+        enabled: true,
+        memberOverrides: {
+          tm_a: { enabled: false },
+        },
+      })
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_viewer_off',
+        chatName: '停用群',
+        enabled: false,
+      })
+
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: botA.id, larkAppId: botA.larkAppId, name: botA.name, enabled: true, connected: true, botOpenId: 'ou_a_self', activeBindings: 0 },
+          { botId: botB.id, larkAppId: botB.larkAppId, name: botB.name, enabled: true, connected: true, botOpenId: 'ou_b_self', activeBindings: 0 },
+          { botId: botC.id, larkAppId: botC.larkAppId, name: botC.name, enabled: true, connected: true, botOpenId: 'ou_c_self', activeBindings: 0 },
+        ]),
+        listGroupMembers: vi.fn(async () => [
+          { openId: 'ou_b_in_a', name: 'Beta', memberType: 'bot' as const, larkAppId: botB.larkAppId },
+          { openId: 'ou_c_in_a', name: 'Gamma', memberType: 'bot' as const, larkAppId: botC.larkAppId },
+        ]),
+      }
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => ({}) as never,
+        getInbound: () => ({}) as never,
+      })
+
+      // 1. Formal team binding paused (`binding_disabled`): auto-local suppressed everywhere consistently
+      expect(store.listAutoLocalPeersInChat(botA.id, 'oc_paused')).toEqual([])
+      const pausedEff = store.resolveEffectiveGroupWithInspection(botA.id, 'oc_paused')
+      expect(pausedEff?.inspection.unmanagedReason).toBe('binding_disabled')
+      expect(pausedEff?.inspection.collabEnabled).toBe(false)
+      const pausedCands = await collabService.listGroupCollabCandidates(botA.id, 'oc_paused')
+      expect(pausedCands.every((c) => c.autoEligible === false)).toBe(true)
+
+      // 2. Team member disabled in group (`member_disabled_in_group`): auto-local suppressed everywhere consistently
+      expect(store.listAutoLocalPeersInChat(botA.id, 'oc_member_off')).toEqual([])
+      const memberOffEff = store.resolveEffectiveGroupWithInspection(botA.id, 'oc_member_off')
+      expect(memberOffEff?.inspection.unmanagedReason).toBe('member_disabled_in_group')
+      expect(memberOffEff?.inspection.collabEnabled).toBe(false)
+      const memberOffCands = await collabService.listGroupCollabCandidates(botA.id, 'oc_member_off')
+      expect(memberOffCands.every((c) => c.autoEligible === false)).toBe(true)
+
+      // 3. Disabled viewer group also yields empty auto-local peers
+      expect(store.listAutoLocalPeersInChat(botA.id, 'oc_viewer_off')).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('syncs non-excluded auto-local peers with cross-app coordinatorOpenId mapping, preserves autoLocalPeers & custom roleSummary, and skips excluded peers', async () => {
+    const dir = makeTempDir('wm-b1-auto-sync-')
+    const sharedDir = makeTempDir('wm-b1-auto-sync-work-')
+    const store = new LarkBridgeStore(dir)
+    try {
+      const botA = seedBot(store, 'bot-a', 'Alpha', sharedDir)
+      const botB = seedBot(store, 'bot-b', 'Beta', sharedDir)
+      const botC = seedBot(store, 'bot-c', 'Gamma', sharedDir)
+
+      for (const b of [botA, botB, botC]) {
+        store.mergeDiscoveredChats(b.id, [
+          { botId: b.id, botName: b.name, larkAppId: b.larkAppId, chatId: 'oc_auto_sync', name: '自动同步群' },
+        ])
+      }
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_auto_sync',
+        chatName: '自动同步群',
+        enabled: true,
+      })
+      // Beta has an existing custom roleSummary for Alpha that must be preserved on sync
+      store.upsertGroup({
+        botId: botB.id,
+        chatId: 'oc_auto_sync',
+        chatName: '自动同步群',
+        enabled: true,
+        collab: {
+          enabled: true,
+          autoLocalPeers: true,
+          peers: [
+            {
+              openId: 'ou_a_in_b',
+              larkAppId: botA.larkAppId,
+              localBotId: botA.id,
+              name: 'Alpha',
+              roleSummary: '自定义核心统筹职责',
+            },
+          ],
+        },
+      })
+
+      const membersByBot: Record<string, Array<{ openId: string; name: string; memberType: 'bot'; larkAppId: string }>> = {
+        'bot-a': [
+          { openId: 'ou_b_in_a', name: 'Beta', memberType: 'bot', larkAppId: botB.larkAppId },
+          { openId: 'ou_c_in_a', name: 'Gamma', memberType: 'bot', larkAppId: botC.larkAppId },
+        ],
+        'bot-b': [
+          { openId: 'ou_a_in_b', name: 'Alpha', memberType: 'bot', larkAppId: botA.larkAppId },
+          { openId: 'ou_c_in_b', name: 'Gamma', memberType: 'bot', larkAppId: botC.larkAppId },
+        ],
+        'bot-c': [
+          { openId: 'ou_a_in_c', name: 'Alpha', memberType: 'bot', larkAppId: botA.larkAppId },
+          { openId: 'ou_b_in_c', name: 'Beta', memberType: 'bot', larkAppId: botB.larkAppId },
+        ],
+      }
+      const connections = {
+        listBotStatuses: vi.fn(() => [
+          { botId: botA.id, larkAppId: botA.larkAppId, name: botA.name, enabled: true, connected: true, botOpenId: 'ou_a_self', activeBindings: 0 },
+          { botId: botB.id, larkAppId: botB.larkAppId, name: botB.name, enabled: true, connected: true, botOpenId: 'ou_b_self', activeBindings: 0 },
+          { botId: botC.id, larkAppId: botC.larkAppId, name: botC.name, enabled: true, connected: true, botOpenId: 'ou_c_self', activeBindings: 0 },
+        ]),
+        listGroupMembers: vi.fn(async (viewerBotId: string) => membersByBot[viewerBotId] ?? []),
+        transportFor: vi.fn(),
+      }
+
+      const svc = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => ({}) as never,
+        getInbound: () => ({}) as never,
+      })
+
+      // 1. Auto-local mode (`peers: []`), coordinator = Beta (`ou_b_in_a`), Gamma excluded (`excludedLocalBotIds: ['bot-c']`)
+      // Cold open_id cache forces on-demand source member lookup to accurately resolve `ou_b_in_a` -> Beta
+      const synced1 = await svc.syncLocalPeerGroupConfigs(botA.id, 'oc_auto_sync', {
+        enabled: true,
+        autoLocalPeers: true,
+        excludedLocalBotIds: [botC.id],
+        coordinatorOpenId: 'ou_b_in_a',
+        maxHops: 7,
+        multiMentionWaitSec: 8,
+        peers: [],
+      })
+      expect(synced1).toEqual([botB.id])
+      expect(store.getGroup(botC.id, 'oc_auto_sync')).toBeUndefined()
+
+      const groupB1 = store.getGroup(botB.id, 'oc_auto_sync')
+      expect(groupB1?.collab).toMatchObject({
+        enabled: true,
+        autoLocalPeers: true,
+        maxHops: 7,
+        coordinatorOpenId: 'ou_b_self',
+      })
+      expect(groupB1?.collab?.excludedLocalBotIds).toContain(botC.id)
+      expect(groupB1?.collab?.peers).toEqual([
+        expect.objectContaining({
+          localBotId: botA.id,
+          roleSummary: '自定义核心统筹职责',
+        }),
+      ])
+
+      // 2. Auto-local mode (`peers: []`), coordinator = Alpha (`ou_a_self`), no exclusions -> maps to target app domain on both Beta & Gamma
+      const synced2 = await svc.syncLocalPeerGroupConfigs(botA.id, 'oc_auto_sync', {
+        enabled: true,
+        autoLocalPeers: true,
+        excludedLocalBotIds: [],
+        coordinatorOpenId: 'ou_a_self',
+        maxHops: 6,
+        multiMentionWaitSec: 8,
+        peers: [],
+      })
+      expect(synced2.sort()).toEqual([botB.id, botC.id])
+      expect(store.getGroup(botB.id, 'oc_auto_sync')?.collab?.coordinatorOpenId).toBe('ou_a_in_b')
+      expect(store.getGroup(botB.id, 'oc_auto_sync')?.collab?.maxHops).toBe(6)
+      const groupC2 = store.getGroup(botC.id, 'oc_auto_sync')
+      expect(groupC2?.collab).toMatchObject({
+        enabled: true,
+        autoLocalPeers: true,
+        maxHops: 6,
+        coordinatorOpenId: 'ou_a_in_c',
+        peers: [],
+      })
+      expect(store.resolveEffectiveGroupWithInspection(botC.id, 'oc_auto_sync')?.inspection.collabSource).toBe(
+        'auto_local',
+      )
+
+      // 3. Coordinator = Beta (`ou_b_in_a`) across all 3 bots -> Beta gets `ou_b_self`, Gamma gets `ou_b_in_c` (never raw `ou_b_in_a`)
+      const synced3 = await svc.syncLocalPeerGroupConfigs(botA.id, 'oc_auto_sync', {
+        enabled: true,
+        autoLocalPeers: true,
+        excludedLocalBotIds: [],
+        coordinatorOpenId: 'ou_b_in_a',
+        maxHops: 5,
+        multiMentionWaitSec: 8,
+        peers: [],
+      })
+      expect(synced3.sort()).toEqual([botB.id, botC.id])
+      expect(store.getGroup(botB.id, 'oc_auto_sync')?.collab?.coordinatorOpenId).toBe('ou_b_self')
+      expect(store.getGroup(botC.id, 'oc_auto_sync')?.collab?.coordinatorOpenId).toBe('ou_b_in_c')
+
+      // 4. Team-managed guard aligns with MIN_ACTIVE_COLLAB_TEAM_MEMBERS and memberOverrides.enabled !== false:
+      // a 1-member team binding does NOT block unmanaged local sync
+      store.upsertCollabTeam({
+        id: 'team_solo',
+        name: '单人失效小队',
+        members: [{ memberId: 'tm_a', botId: botA.id, roleName: 'Lead' }],
+      })
+      store.upsertCollabTeamBinding({
+        chatId: 'oc_auto_sync',
+        teamId: 'team_solo',
+        enabled: true,
+      })
+      const syncedWithInsufficientTeam = await svc.syncLocalPeerGroupConfigs(botA.id, 'oc_auto_sync', {
+        enabled: true,
+        autoLocalPeers: true,
+        excludedLocalBotIds: [],
+        coordinatorOpenId: 'ou_a_self',
+        maxHops: 4,
+        multiMentionWaitSec: 8,
+        peers: [],
+      })
+      expect(syncedWithInsufficientTeam.sort()).toEqual([botB.id, botC.id])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('short-circuits InboundPipeline lazy open_id heal and history snapshot queries when bot or group is disabled', async () => {
+    const dir = makeTempDir('wm-b1-shortcircuit-')
+    const workDir = makeTempDir('wm-b1-shortcircuit-work-')
+    const store = new LarkBridgeStore(dir)
+    try {
+      const botA = seedBot(store, 'bot-a', 'Alpha', workDir)
+      const botB = seedBot(store, 'bot-b', 'Beta', workDir)
+      store.upsertGroup({
+        botId: botA.id,
+        chatId: 'oc_disabled_grp',
+        chatName: '已停用群',
+        enabled: false,
+        collab: {
+          enabled: true,
+          autoLocalPeers: true,
+          peers: [{ openId: 'local:bot-b', localBotId: botB.id, larkAppId: botB.larkAppId, name: 'Beta' }],
+        },
+      })
+
+      const listMessages = vi.fn(async () => [])
+      const transportA = {
+        state: { botOpenId: 'ou_alpha_self' },
+        listMessages,
+      } as unknown as LarkBotTransport
+      const listGroupMembers = vi.fn(async () => [
+        { openId: 'ou_beta_in_alpha', name: 'Beta', memberType: 'bot' as const, larkAppId: botB.larkAppId },
+      ])
+      const connections = {
+        getTransport: vi.fn(() => transportA),
+        isActiveTransport: vi.fn(() => true),
+        listBotStatuses: vi.fn(() => [
+          { botId: botA.id, larkAppId: botA.larkAppId, name: botA.name, enabled: true, connected: true, botOpenId: 'ou_alpha_self', activeBindings: 0 },
+        ]),
+        listGroupMembers,
+      }
+      const acquireAgent = vi.fn()
+      let pipeline!: InboundPipeline
+      const collabService = new PeerCollabService({
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        connections: connections as never,
+        getFacade: () => ({}) as never,
+        getInbound: () => pipeline,
+      })
+      const host: InboundPipelineHost = {
+        ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never,
+        store,
+        runtimes: { list: vi.fn(async () => []) } as never,
+        connections: connections as never,
+        sessions: { acquireAgent } as never,
+        titleGuard: { ensureCleanSessionTitle: vi.fn() } as never,
+        peerCollab: collabService,
+        shutdownSignal: new AbortController().signal,
+        isDisposed: () => false,
+        sessionWebUrl: (sid) => `http://127.0.0.1/sessions/${sid}`,
+      }
+      pipeline = new InboundPipeline(host)
+
+      const inboundMsg: InboundLarkMessage = {
+        botId: botA.id,
+        larkAppId: botA.larkAppId,
+        botOpenId: 'ou_alpha_self',
+        messageId: 'om_disabled_bot_msg',
+        chatId: 'oc_disabled_grp',
+        chatType: 'group',
+        msgType: 'text',
+        senderOpenId: 'ou_beta_in_alpha',
+        senderType: 'bot',
+        text: '@_user_1 请处理',
+        rawContent: '{"text":"@_user_1 请处理"}',
+        mentions: [{ key: '@_user_1', openId: 'ou_alpha_self', name: 'Alpha' }],
+        imageKeys: [],
+        createTimeMs: Date.now(),
+      }
+      await pipeline.handleInbound(botA.id, transportA, inboundMsg)
+      expect(listGroupMembers).not.toHaveBeenCalled()
+      expect(listMessages).not.toHaveBeenCalled()
+      expect(acquireAgent).not.toHaveBeenCalled()
+    } finally {
+      store.close()
+    }
+  })
 })

@@ -4,6 +4,7 @@ import {
   composeMultiMentionCoordinatorReminder,
   composeTurnPrompt,
   isCollabPeerSender,
+  isGroupEnabled,
   isPurePoliteClosingText,
   normalizeReplyText,
   resolveEffectiveRouterConfig,
@@ -275,8 +276,9 @@ export class InboundPipeline {
             : this.host.store.getGroup(bot.id, msg.chatId))
         : undefined
     let groupConfig = loadGroupConfig()
+    const isActiveGroup = msg.chatType === 'group' && bot.enabled && isGroupEnabled(bot, groupConfig)
     const needsLazyPeerOpenIdHeal =
-      msg.chatType === 'group' &&
+      isActiveGroup &&
       Boolean(groupConfig?.collab?.enabled) &&
       Boolean(groupConfig?.collab?.peers.some((p) => isPlaceholderLocalOpenId(p.openId))) &&
       ((msg.senderType === 'bot' && !msg.localBusSynthetic) ||
@@ -290,7 +292,8 @@ export class InboundPipeline {
     const knownChatName =
       msg.chatType === 'group' ? this.host.store.resolveChatName(bot.id, msg.chatId) : undefined
     const collabSnapshot =
-      msg.chatType === 'group' &&
+      isActiveGroup &&
+      isGroupEnabled(bot, groupConfig) &&
       msg.senderType === 'bot' &&
       !msg.localBusSynthetic &&
       groupConfig?.collab?.enabled &&

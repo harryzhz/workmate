@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  hasSelectedLocalCollabPeer,
   isCollabCandidateSelected,
   matchesCollabPeerCandidate,
   normalizeGroupCollabConfig,
@@ -184,5 +185,71 @@ describe('GroupCollabSection helpers', () => {
     )
     expect(unchecked.peers).toHaveLength(0)
     expect(unchecked.coordinatorOpenId).toBeUndefined()
+  })
+
+  it('detects selected local peers in both auto-local and explicit modes via hasSelectedLocalCollabPeer and normalizes placeholder coordinatorOpenId when peers is empty', () => {
+    const localCand = {
+      openId: 'ou_beta_in_alpha',
+      name: 'Beta',
+      larkAppId: 'cli_beta',
+      isLocal: true,
+      localBotId: 'bot-beta',
+      connected: true,
+    }
+    const ineligibleLocalCand = {
+      ...localCand,
+      openId: 'ou_off_in_alpha',
+      localBotId: 'bot-off',
+      autoEligible: false,
+    }
+    const crossHostCand = {
+      openId: 'ou_remote_qa',
+      name: 'RemoteQA',
+      isLocal: false,
+    }
+
+    const defaultCfg = normalizeGroupCollabConfig(undefined)
+    // Auto-local mode with empty explicit peers still recognizes eligible local candidate
+    expect(hasSelectedLocalCollabPeer(defaultCfg, [localCand])).toBe(true)
+    expect(hasSelectedLocalCollabPeer(defaultCfg, [ineligibleLocalCand, crossHostCand])).toBe(false)
+
+    // Unchecking the auto-selected local candidate turns off sync eligibility
+    const excluded = toggleCollabPeerCandidate(defaultCfg, localCand, false)
+    expect(hasSelectedLocalCollabPeer(excluded, [localCand])).toBe(false)
+
+    // Manual-only mode (`autoLocalPeers: false`) only returns true when an explicit local peer exists
+    const manualEmpty = normalizeGroupCollabConfig({
+      enabled: true,
+      autoLocalPeers: false,
+      maxHops: 4,
+      multiMentionWaitSec: 8,
+      peers: [],
+    })
+    expect(hasSelectedLocalCollabPeer(manualEmpty, [localCand])).toBe(false)
+    const manualWithLocal = toggleCollabPeerCandidate(manualEmpty, localCand, true)
+    expect(hasSelectedLocalCollabPeer(manualWithLocal, [localCand])).toBe(true)
+
+    // Placeholder `local:<botId>` coordinatorOpenId normalizes even when `peers` is empty
+    const healedPeerCoord = reconcileGroupCollabWithCandidates(
+      {
+        ...defaultCfg,
+        coordinatorOpenId: 'local:bot-beta',
+        peers: [],
+      },
+      [localCand],
+    )
+    expect(healedPeerCoord.coordinatorOpenId).toBe('ou_beta_in_alpha')
+    expect(healedPeerCoord.peers).toEqual([])
+
+    const healedSelfCoord = reconcileGroupCollabWithCandidates(
+      {
+        ...defaultCfg,
+        coordinatorOpenId: 'local:bot-alpha',
+        peers: [],
+      },
+      [localCand],
+      { id: 'bot-alpha', openId: 'ou_alpha_self' },
+    )
+    expect(healedSelfCoord.coordinatorOpenId).toBe('ou_alpha_self')
   })
 })

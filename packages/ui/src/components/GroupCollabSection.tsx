@@ -76,6 +76,20 @@ export function isCollabCandidateSelected(
   return !normalizeExcludedLocalBotIds(config.excludedLocalBotIds).includes(localBotId)
 }
 
+export function hasSelectedLocalCollabPeer(
+  collab: GroupCollabConfig,
+  candidates: readonly GroupCollabCandidate[],
+): boolean {
+  if (candidates.some((c) => c.isLocal === true && isCollabCandidateSelected(collab, c))) {
+    return true
+  }
+  return collab.peers.some(
+    (p) =>
+      Boolean(p.localBotId?.trim()) &&
+      !candidates.some((c) => matchesCollabPeerCandidate(p, c) && !c.isLocal),
+  )
+}
+
 export function matchesCollabPeerCandidate(
   peer: Pick<CollabPeerEntry, 'openId' | 'larkAppId' | 'localBotId'>,
   candidate: Pick<GroupCollabCandidate, 'openId' | 'larkAppId' | 'localBotId'>,
@@ -93,9 +107,33 @@ export function matchesCollabPeerCandidate(
 export function reconcileGroupCollabWithCandidates(
   config: GroupCollabConfig,
   candidates: readonly GroupCollabCandidate[],
+  selfBot?: { readonly id?: string; readonly openId?: string },
 ): GroupCollabConfig {
-  if (candidates.length === 0 || config.peers.length === 0) return config
-  let coordinatorOpenId = config.coordinatorOpenId
+  if (candidates.length === 0 && !selfBot?.openId?.trim()) return config
+  let coordinatorOpenId = config.coordinatorOpenId?.trim() || undefined
+  if (coordinatorOpenId?.startsWith('local:')) {
+    const localBotId = coordinatorOpenId.slice('local:'.length).trim()
+    if (localBotId) {
+      if (selfBot?.id?.trim() === localBotId && selfBot.openId?.trim()) {
+        coordinatorOpenId = selfBot.openId.trim()
+      } else {
+        const matchedCoord = candidates.find(
+          (c) => c.localBotId?.trim() === localBotId && c.openId.trim(),
+        )
+        if (matchedCoord) {
+          coordinatorOpenId = matchedCoord.openId.trim()
+        }
+      }
+    }
+  }
+  if (candidates.length === 0 || config.peers.length === 0) {
+    return coordinatorOpenId === config.coordinatorOpenId
+      ? config
+      : {
+          ...config,
+          ...(coordinatorOpenId ? { coordinatorOpenId } : { coordinatorOpenId: undefined }),
+        }
+  }
   const seenOpenIds = new Set<string>()
   const nextPeers: CollabPeerEntry[] = []
 
@@ -426,12 +464,9 @@ export function GroupCollabSection({
     () => candidates.filter((c) => isCollabCandidateSelected(collab, c)).length,
     [candidates, collab],
   )
-  const hasExplicitLocalPeer = useMemo(
-    () =>
-      collab.peers.some((p) =>
-        candidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal === true),
-      ),
-    [collab.peers, candidates],
+  const hasSelectedLocalPeer = useMemo(
+    () => hasSelectedLocalCollabPeer(collab, candidates),
+    [collab, candidates],
   )
   const selectedHasCrossHostPeer = useMemo(
     () =>
@@ -440,6 +475,19 @@ export function GroupCollabSection({
       ),
     [collab.peers, candidates],
   )
+  const displayCoordinatorOpenId = useMemo(() => {
+    const raw = collab.coordinatorOpenId?.trim() || ''
+    if (!raw.startsWith('local:')) return raw
+    const localBotId = raw.slice('local:'.length).trim()
+    if (!localBotId) return raw
+    if (bot?.id === localBotId && bot.status?.botOpenId?.trim()) {
+      return bot.status.botOpenId.trim()
+    }
+    const matched = candidates.find(
+      (c) => c.localBotId?.trim() === localBotId && c.openId.trim(),
+    )
+    return matched?.openId.trim() || raw
+  }, [bot?.id, bot?.status?.botOpenId, collab.coordinatorOpenId, candidates])
 
   const coordinatorOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [
@@ -461,16 +509,16 @@ export function GroupCollabSection({
       opts.push({ value: peer.openId, label: peer.name || peer.openId })
     }
     if (
-      collab.coordinatorOpenId &&
-      !opts.some((o) => o.value === collab.coordinatorOpenId)
+      displayCoordinatorOpenId &&
+      !opts.some((o) => o.value === displayCoordinatorOpenId)
     ) {
       opts.push({
-        value: collab.coordinatorOpenId,
-        label: collab.coordinatorOpenId,
+        value: displayCoordinatorOpenId,
+        label: displayCoordinatorOpenId,
       })
     }
     return opts
-  }, [bot?.name, bot?.status?.botOpenId, candidates, collab])
+  }, [bot?.name, bot?.status?.botOpenId, candidates, collab, displayCoordinatorOpenId])
 
   return (
     <>
@@ -478,15 +526,7 @@ export function GroupCollabSection({
       {collab.enabled && selectedCandidateCount >= 1 && onAdoptGroupAsTeam && (
         <div className="fb-managed-notice">
           <div className="fb-managed-notice-text">
-            {collab.autoLocalPeers !== false && !selectedHasCrossHostPeer ? (
-              <>
-                当前群已通过默认自动互信开启本机协作。如需固化角色分工、复用到更多群聊或配置公共章程，可一键转存为正式协作小队（不修改各伙伴全局基础人设）。
-              </>
-            ) : (
-              <>
-                当前为<strong>手动协作</strong>模式。如需将这套分工复用到更多群聊并避免单人配置漂移，可一键转存为正式协作小队（不修改各伙伴全局基础人设）。
-              </>
-            )}
+            如需固化角色分工、配置公共章程并复用到更多群聊，可一键转存为协作小队（不影响各伙伴基础人设）。
           </div>
           <Button
             size="sm"
@@ -498,15 +538,10 @@ export function GroupCollabSection({
           </Button>
         </div>
       )}
-      <div className="fb-banner" style={{ margin: '6px 0 2px' }}>
-        <div className="fb-row-desc" style={{ minWidth: 0, flex: 1 }}>
-          默认自动开启同群本机数字伙伴之间的协作互信；未知跨机或三方机器人仍默认拦截。可按需取消勾选个别伙伴、补充跨机伙伴或关闭本群协作。
-        </div>
-      </div>
 
       <SettingRow
         title="启用多智能体协作"
-        desc="默认自动互信同群本机伙伴；关闭时禁止其他机器人直接 @ 触发本伙伴"
+        desc="默认自动互信同群本机伙伴，未知跨机或三方机器人仍默认拦截；关闭后禁止其他机器人直接 @ 触发"
       >
         <Switch
           label="启用多智能体协作"
@@ -631,7 +666,7 @@ export function GroupCollabSection({
             desc="人类在群里同时 @ 多个伙伴时优先由此伙伴主持分工"
           >
             <SelectMenu
-              value={collab.coordinatorOpenId ?? ''}
+              value={displayCoordinatorOpenId}
               options={coordinatorOptions}
               onChange={(coordinatorOpenId) =>
                 patchCollab({
@@ -678,10 +713,10 @@ export function GroupCollabSection({
             </SettingRow>
           )}
 
-          {hasExplicitLocalPeer && (
+          {hasSelectedLocalPeer && (
             <SettingRow
               title="同步本机同群伙伴"
-              desc="保存时自动为已选的本机伙伴写入对等协作开关、上限与互信白名单"
+              desc="保存时自动为已选的本机伙伴同步协作开关、主控、上限与白名单"
             >
               <Switch
                 label="同步本机同群伙伴"

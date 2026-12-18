@@ -374,11 +374,23 @@ export class LarkBridgeStore {
     },
   ): AutoLocalCollabPeerInput[] {
     const viewerBot = this.configRepo.getBot(viewerBotId)
-    if (!viewerBot || !this.isBotInChat(viewerBotId, chatId)) return []
+    if (!viewerBot || !viewerBot.enabled || !this.isBotInChat(viewerBotId, chatId)) return []
+    const viewerRawGroup = this.configRepo.getGroup(viewerBotId, chatId)
+    if (!isGroupEnabled(viewerBot, viewerRawGroup)) return []
     const binding = overrides?.binding ?? this.collabTeamRepo.getBindingByChatId(chatId)
     const team =
       overrides?.team ?? (binding ? this.collabTeamRepo.getTeam(binding.teamId) : undefined)
-    const activeTeamBotIds = this.collectActiveManagedTeamBotIds(team, binding)
+    let activeTeamBotIds: ReadonlySet<string> | undefined
+    if (binding && team) {
+      if (!binding.enabled) return []
+      activeTeamBotIds = this.collectActiveManagedTeamBotIds(team, binding)
+      if (activeTeamBotIds) {
+        const selfMember = team.members.find((m) => m.botId === viewerBotId)
+        if (selfMember && binding.memberOverrides[selfMember.memberId]?.enabled === false) {
+          return []
+        }
+      }
+    }
     const viewerAppId = viewerBot.larkAppId.trim()
     const peers: AutoLocalCollabPeerInput[] = []
 
