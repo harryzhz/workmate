@@ -42,12 +42,14 @@ interface TitleServiceLike {
  */
 export class SessionTitleGuard {
   private warnedHostDrift = false
+  private suppressingTopicTitleSync = false
 
   constructor(
     private readonly ctx: Context,
     private readonly store: LarkBridgeStore,
     private readonly workspaces: WorkspaceGrouping,
     private readonly archiveSession: (sessionId: string) => Promise<boolean>,
+    private readonly onGeneratedTopicTitle?: (sessionId: string, cleanTitle: string) => void,
   ) {}
 
   install(): () => void {
@@ -73,11 +75,17 @@ export class SessionTitleGuard {
             // Ignore if session is closing.
           }
           this.syncCollabTaskTitle(String(session.id), repaired)
+          if (!this.suppressingTopicTitleSync) {
+            this.syncTopicGeneratedTitle(String(session.id), repaired)
+          }
           return
         }
         const cleanTitle = rawTitle.trim()
         if (cleanTitle) {
           this.syncCollabTaskTitle(String(session.id), cleanTitle)
+          if (!this.suppressingTopicTitleSync) {
+            this.syncTopicGeneratedTitle(String(session.id), cleanTitle)
+          }
         }
       },
       { global: true },
@@ -108,10 +116,13 @@ export class SessionTitleGuard {
         !/^(hi|hello|hey|你好|您好|在吗|测试|test)$/i.test(candidate))
 
     if (shouldWrite && candidate !== current) {
+      this.suppressingTopicTitleSync = true
       try {
         titleService.rename(session, candidate)
       } catch {
         // Ignore if session closed.
+      } finally {
+        this.suppressingTopicTitleSync = false
       }
       this.syncCollabTaskTitle(String(session.id), candidate)
     }
@@ -282,6 +293,16 @@ export class SessionTitleGuard {
       this.store.updateCollabTaskTitleBySessionId?.(sessionId, cleanTitle)
     } catch {
       // Non-fatal side effect: ignore if SQLite store is already closed during shutdown.
+    }
+  }
+
+  private syncTopicGeneratedTitle(sessionId: string, title: string): void {
+    const cleanTitle = title.trim()
+    if (!sessionId || !cleanTitle || hasInjectedPromptMarkup(cleanTitle)) return
+    try {
+      this.onGeneratedTopicTitle?.(sessionId, cleanTitle)
+    } catch {
+      // Non-fatal side effect: ignore topic title sync errors during shutdown.
     }
   }
 

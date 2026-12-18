@@ -96,6 +96,7 @@ import { DEFAULT_COLLAB_TASK_RETENTION_MS } from './storage/collab-task-repo.js'
 import { DEFAULT_PEER_COLLAB_RETENTION_MS } from './storage/peer-collab-repo.js'
 import { TriageSessionRecorder } from './triage-session-recorder.js'
 import { LlmTriageService } from './triage-service.js'
+import { TopicService } from './topics/topic-service.js'
 import { runTurnAndCollectReply } from './turn-runner.js'
 import type {
   BridgeLifecyclePhase,
@@ -172,6 +173,7 @@ export class LarkBridgeManager {
   readonly collabTeams: CollabTeamBuilderService
   readonly backoffCoordinator = new CrossHostBackoffCoordinator()
   readonly inbound: InboundPipeline
+  readonly topics: TopicService
   readonly facade: AgentToolFacade
   readonly titleGuard: SessionTitleGuard
   readonly splitBrain: SplitBrainDetector
@@ -287,8 +289,26 @@ export class LarkBridgeManager {
       persistedConcurrencyLimits,
     )
 
-    this.titleGuard = new SessionTitleGuard(ctx, store, this.workspaces, (sid) =>
-      this.sessions.archiveManagedSession(sid),
+    this.topics = new TopicService({
+      ctx,
+      store,
+      getTransport: (botId) => this.connections.getTransport(botId),
+      hasPendingInteractionForSession: (sessionId) =>
+        Boolean(
+          this.approvals?.listPending().some((p) => p.sessionId === sessionId) ||
+            this.questions?.listPending().some((q) => q.sessionId === sessionId),
+        ),
+      isDisposed: () => this.disposed,
+    })
+
+    this.titleGuard = new SessionTitleGuard(
+      ctx,
+      store,
+      this.workspaces,
+      (sid) => this.sessions.archiveManagedSession(sid),
+      (sid, cleanTitle) => {
+        this.topics.syncGeneratedTitle(sid, cleanTitle)
+      },
     )
 
     const triageRecorder = new TriageSessionRecorder(ctx, store, this.workspaces)
@@ -468,6 +488,7 @@ export class LarkBridgeManager {
       identity: this.identity,
       triage: this.triage,
       peerCollab: this.peerCollab,
+      topics: this.topics,
       titleGuard: this.titleGuard,
       shutdownSignal: this.shutdownController.signal,
       isDisposed: () => this.disposed,
@@ -576,6 +597,49 @@ export class LarkBridgeManager {
         this.facade.patchOriginCard(botId, messageId, card),
       resolveMemberName: (botId: string, chatId: string, openId: string) =>
         this.facade.resolveMemberName(botId, chatId, openId),
+      onInteractionPending: (input: {
+        readonly sessionId: string
+        readonly botId: string
+        readonly chatId: string
+        readonly chatType: 'p2p' | 'group'
+        readonly replyToMessageId?: string
+        readonly kind: 'approval' | 'ask_user'
+      }) => {
+        void this.topics
+          .markWaitingBySession({
+            sessionId: input.sessionId,
+            chatId: input.chatId,
+            chatType: input.chatType,
+            ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+            reason: input.kind,
+          })
+          .catch((err) => {
+            // Non-fatal topic waiting status sync error must never block approval/question flow.
+            this.ctx.logger.warn(
+              `[workmate][topics] markWaitingBySession failed: ${err instanceof Error ? err.message : String(err)}`,
+            )
+          })
+      },
+      onInteractionSettled: (input: {
+        readonly sessionId: string
+        readonly botId: string
+        readonly chatId: string
+        readonly chatType: 'p2p' | 'group'
+        readonly kind: 'approval' | 'ask_user'
+      }) => {
+        void this.topics
+          .markActiveAfterInteractionBySession({
+            sessionId: input.sessionId,
+            chatId: input.chatId,
+            chatType: input.chatType,
+          })
+          .catch((err) => {
+            // Non-fatal topic active status sync error must never block approval/question settlement.
+            this.ctx.logger.warn(
+              `[workmate][topics] markActiveAfterInteractionBySession failed: ${err instanceof Error ? err.message : String(err)}`,
+            )
+          })
+      },
     }
     this.approvals = new FeishuApprovalService(interactiveHost)
     this.questions = new FeishuAskUserService(interactiveHost)
@@ -971,6 +1035,7 @@ export class LarkBridgeManager {
     this.backoffCoordinator.dispose()
     this.approvals.dispose()
     this.questions.dispose()
+    this.topics.dispose()
     this.runtimeLimiter.dispose()
     this.shutdownController.abort()
     this.sessionHandoff.dispose()

@@ -697,7 +697,14 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     expect(h.submittedWorkerPrompts).toHaveLength(2)
     expect(fx.sentReplies).toHaveLength(2)
     expect(fx.sentReplies[1]?.replyToMessageId).toBe('om_burst_4')
-    expect(fx.removedReactions).toHaveLength(4)
+    // Root message `om_burst_1` retains its adopted OnIt topic status reaction; all 3 follow-up reactions are removed.
+    expect(h.store.topicRepo.getTopic('oc_team', 'om_burst_1')?.statusReactionEmoji).toBe('OnIt')
+    expect(fx.removedReactions).toHaveLength(3)
+    expect(fx.removedReactions.map((r) => r.messageId).sort()).toEqual([
+      'om_burst_2',
+      'om_burst_3',
+      'om_burst_4',
+    ])
     expect(h.store.listPendingTurns()).toHaveLength(0)
 
     await h.manager.stop()

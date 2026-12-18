@@ -107,6 +107,8 @@ function buildBotPatchFromFlags(flags, secret) {
   setIf('dshSessionLinkInCard', parseTriBool(flags, 'session-link', 'no-session-link'))
   setIf('sessionLinkGuestReadOnly', parseTriBool(flags, 'guest-readonly', 'no-guest-readonly'))
   setIf('replyFooterModel', parseTriBool(flags, 'footer-model', 'no-footer-model'))
+  setIf('replyFooterTopicTitle', parseTriBool(flags, 'footer-topic-title', 'no-footer-topic-title'))
+  setIf('topicStatusReaction', parseTriBool(flags, 'topic-status-reaction', 'no-topic-status-reaction'))
   if (flags.signature !== undefined) {
     patch.signature = String(flags.signature)
     patch.replyFooterSignature = Boolean(String(flags.signature).trim())

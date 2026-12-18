@@ -1037,6 +1037,16 @@ function GroupConversationAndMessageSection({
           onChange={(receivedReactionEmoji) => patch({ receivedReactionEmoji })}
         />
       </SettingRow>
+      <SettingRow title="话题根消息状态表情">
+        <SelectMenu
+          value={draft.topicStatusReaction ?? 'inherit'}
+          options={withInherit(
+            BINARY_SWITCH_MODES,
+            bot.topicStatusReaction !== false ? 'on' : 'off',
+          )}
+          onChange={(topicStatusReaction) => patch({ topicStatusReaction })}
+        />
+      </SettingRow>
       <SettingRow title="展示思考过程">
         <SelectMenu
           value={draft.cotEnabled ?? 'inherit'}
@@ -1091,6 +1101,16 @@ function GroupConversationAndMessageSection({
           </SettingRow>
         </NestedSettings>
       )}
+      <SettingRow title="页脚显示话题标题">
+        <SelectMenu
+          value={draft.replyFooterTopicTitle ?? 'inherit'}
+          options={withInherit(
+            BINARY_SWITCH_MODES,
+            bot.replyFooterTopicTitle !== false ? 'on' : 'off',
+          )}
+          onChange={(replyFooterTopicTitle) => patch({ replyFooterTopicTitle })}
+        />
+      </SettingRow>
       <SettingRow title="显示模型信息">
         <SelectMenu
           value={draft.replyFooterModel ?? 'inherit'}

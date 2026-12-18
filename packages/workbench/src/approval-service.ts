@@ -330,6 +330,18 @@ export class FeishuApprovalService {
             cleanSid,
             `高危操作待审批 [${cleanTool}]：${safeReason.slice(0, 120)}`,
           )
+          if (!record.settled && !this.disposed && resolved.origin.chatId) {
+            this.host.onInteractionPending?.({
+              sessionId: cleanSid,
+              botId: resolved.bot.id,
+              chatId: resolved.origin.chatId,
+              chatType: resolved.origin.chatType,
+              ...(resolved.origin.replyToMessageId
+                ? { replyToMessageId: resolved.origin.replyToMessageId }
+                : {}),
+              kind: 'approval',
+            })
+          }
         })
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err)
@@ -571,6 +583,16 @@ export class FeishuApprovalService {
         settlement.operatorLabel ? ` (${settlement.operatorLabel})` : ''
       }`,
     )
+
+    if (!this.disposed && record.view.chatId) {
+      this.host.onInteractionSettled?.({
+        sessionId: record.view.sessionId,
+        botId: record.bot.id,
+        chatId: record.view.chatId,
+        chatType: record.view.chatType,
+        kind: 'approval',
+      })
+    }
 
     record.resolve({
       outcome: settlement.outcome,

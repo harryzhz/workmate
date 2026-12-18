@@ -180,6 +180,21 @@ export class InboundTurnExecutor {
       }
       if (await cancelGuard.abortPreTurnIfCancelled(reactionId)) return
 
+      if (!recovery && msg.chatType === 'group' && msg.senderType === 'user') {
+        void this.host.topics
+          ?.onHumanMessageInbound({
+            msg,
+            sessionMode: preStage.routedDecision.sessionMode,
+            routeKey: preStage.routedDecision.routeKey,
+          })
+          .catch((err) => {
+            // Non-fatal topic re-activation error must never block inbound turn execution.
+            this.host.ctx.logger.warn(
+              `[workmate][topics] onHumanMessageInbound failed: ${err instanceof Error ? err.message : String(err)}`,
+            )
+          })
+      }
+
       const normalizedOriginHuman = normalizeOriginHuman(originHuman)
       const activeTurn = this.registerInboundActiveTurn({
         bot,
@@ -1668,6 +1683,15 @@ export class InboundTurnExecutor {
     for (const item of options.batchItems) {
       if (!item.activeTurn.reactionRemoved && item.activeTurn.reactionId) {
         item.activeTurn.reactionRemoved = true
+        if (
+          this.host.topics?.isManagedStatusReaction(
+            item.activeTurn.botId,
+            item.msg.messageId,
+            item.activeTurn.reactionId,
+          )
+        ) {
+          continue
+        }
         await options.transport
           .removeReaction(item.msg.messageId, item.activeTurn.reactionId)
           .catch(() => {})

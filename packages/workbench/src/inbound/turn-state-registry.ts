@@ -30,6 +30,7 @@ import type { RuntimeConcurrencyLimiter } from '../runtime-concurrency.js'
 import type { AgentDecision, SessionCoordinator } from '../session-coordinator.js'
 import type { SessionTitleGuard } from '../session-title-guard.js'
 import type { LarkBridgeStore } from '../store.js'
+import type { TopicService } from '../topics/topic-service.js'
 import type { LlmTriageService } from '../triage-service.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { TurnAbortedError } from '../turn-runner.js'
@@ -214,6 +215,7 @@ export interface InboundPipelineHost {
   readonly identity?: MemberIdentityService
   readonly triage?: LlmTriageService
   readonly peerCollab?: PeerCollabPipelineBridge
+  readonly topics?: TopicService
   readonly titleGuard: SessionTitleGuard
   readonly shutdownSignal: AbortSignal
   readonly isDisposed: () => boolean

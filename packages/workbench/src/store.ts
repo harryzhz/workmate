@@ -91,6 +91,7 @@ import {
 } from './storage/peer-collab-repo.js'
 import { RuntimeRepo } from './storage/runtime-repo.js'
 import { TelemetryRepo } from './storage/telemetry-repo.js'
+import { TopicRepo } from './storage/topic-repo.js'
 import type {
   DreamSessionWatermark,
   LarkAuditEvent,
@@ -120,6 +121,7 @@ export class LarkBridgeStore {
   readonly observabilityRepo: ObservabilityRepo
   readonly peerCollabRepo: PeerCollabRepo
   readonly collabTaskRepo: CollabTaskRepo
+  readonly topicRepo: TopicRepo
   readonly targetResolver: ChatTargetResolver
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
@@ -151,6 +153,7 @@ export class LarkBridgeStore {
     this.observabilityRepo = new ObservabilityRepo(this.db, this.configRepo, this.targetResolver)
     this.peerCollabRepo = new PeerCollabRepo(this.db)
     this.collabTaskRepo = new CollabTaskRepo(this.db)
+    this.topicRepo = new TopicRepo(this.db)
     this.projector = new CockpitProjector(
       this.configRepo,
       this.runtimeRepo,

@@ -139,7 +139,11 @@ export function resolveEffectiveCardBot(
   bot: LarkBotConfig,
   group?: Pick<
     LarkGroupConfig,
-    'dshSessionLinkInCard' | 'replyFooterModel' | 'signatureMode' | 'signature'
+    | 'dshSessionLinkInCard'
+    | 'replyFooterModel'
+    | 'replyFooterTopicTitle'
+    | 'signatureMode'
+    | 'signature'
   >,
 ): LarkBotConfig {
   const dshSessionLinkInCard =
@@ -154,6 +158,12 @@ export function resolveEffectiveCardBot(
       : group?.replyFooterModel === 'off'
         ? false
         : Boolean(bot.replyFooterEnabled && bot.replyFooterModel)
+  const showTopicTitle =
+    group?.replyFooterTopicTitle === 'on'
+      ? true
+      : group?.replyFooterTopicTitle === 'off'
+        ? false
+        : bot.replyFooterTopicTitle !== false
   const effectiveSignature =
     !group || group.signatureMode === 'inherit'
       ? bot.replyFooterEnabled && bot.replyFooterSignature
@@ -169,8 +179,18 @@ export function resolveEffectiveCardBot(
     replyFooterEnabled: showModel || hasSignature,
     replyFooterModel: showModel,
     replyFooterSignature: hasSignature,
+    replyFooterTopicTitle: showTopicTitle,
     signature: effectiveSignature,
   }
+}
+
+export function resolveEffectiveTopicStatusReaction(
+  bot: Pick<LarkBotConfig, 'topicStatusReaction'>,
+  group?: Pick<LarkGroupConfig, 'topicStatusReaction'>,
+): boolean {
+  if (group?.topicStatusReaction === 'on') return true
+  if (group?.topicStatusReaction === 'off') return false
+  return bot.topicStatusReaction !== false
 }
 
 export function resolveEffectiveGuestReadOnly(

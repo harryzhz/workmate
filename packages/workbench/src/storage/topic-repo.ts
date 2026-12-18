@@ -1,0 +1,682 @@
+import type { TopicStatus, TopicTitleSource } from '@workmate/channel-lark'
+import type { BridgeDatabase } from './database.js'
+
+export const DEFAULT_MAX_CHAT_TOPICS = 5_000
+export const DEFAULT_CHAT_TOPIC_RETENTION_MS = 90 * 24 * 60 * 60_000
+const PRUNE_EVERY_N_WRITES = 50
+const DEFAULT_LIST_LIMIT = 15
+const MAX_LIST_LIMIT = 100
+
+export interface ChatTopicRecord {
+  readonly chatId: string
+  readonly topicAnchor: string
+  readonly rootMessageId?: string
+  readonly threadId?: string
+  readonly ownerBotId: string
+  readonly latestSessionId?: string
+  readonly title: string
+  readonly titleSource: TopicTitleSource
+  readonly status: TopicStatus
+  readonly statusReason?: string
+  readonly statusReactionId?: string
+  readonly statusReactionBotId?: string
+  readonly statusReactionEmoji?: string
+  readonly creatorOpenId?: string
+  readonly creatorName?: string
+  readonly lastActorBotId?: string
+  readonly lastActorName?: string
+  readonly turnCount: number
+  readonly summaryText?: string
+  readonly createdAtMs: number
+  readonly updatedAtMs: number
+  readonly closedAtMs?: number
+}
+
+export interface ResolveChatTopicLookup {
+  readonly topicAnchor?: string
+  readonly rootMessageId?: string
+  readonly threadId?: string
+  readonly sessionId?: string
+}
+
+export interface UpsertChatTopicInput {
+  readonly chatId: string
+  readonly topicAnchor: string
+  readonly rootMessageId?: string
+  readonly threadId?: string
+  readonly ownerBotId: string
+  readonly latestSessionId?: string
+  readonly title?: string
+  readonly titleSource?: TopicTitleSource
+  readonly status?: TopicStatus
+  readonly statusReason?: string | null
+  readonly creatorOpenId?: string
+  readonly creatorName?: string
+  readonly lastActorBotId?: string
+  readonly lastActorName?: string
+  readonly incrementTurnCount?: boolean
+  readonly nowMs?: number
+}
+
+export interface ListChatTopicsOptions {
+  readonly status?: TopicStatus
+  readonly query?: string
+  readonly limit?: number
+}
+
+export interface ChatTopicStatusCounts {
+  readonly active: number
+  readonly waiting: number
+  readonly done: number
+}
+
+interface ChatTopicRow {
+  readonly chat_id: string
+  readonly topic_anchor: string
+  readonly root_message_id: string | null
+  readonly thread_id: string | null
+  readonly owner_bot_id: string
+  readonly latest_session_id: string | null
+  readonly title: string
+  readonly title_source: string
+  readonly status: string
+  readonly status_reason: string | null
+  readonly status_reaction_id: string | null
+  readonly status_reaction_bot_id: string | null
+  readonly status_reaction_emoji: string | null
+  readonly creator_open_id: string | null
+  readonly creator_name: string | null
+  readonly last_actor_bot_id: string | null
+  readonly last_actor_name: string | null
+  readonly turn_count: number
+  readonly summary_text: string | null
+  readonly created_at_ms: number
+  readonly updated_at_ms: number
+  readonly closed_at_ms: number | null
+}
+
+function normalizeStatus(raw: string | undefined): TopicStatus {
+  if (raw === 'waiting' || raw === 'done') return raw
+  return 'active'
+}
+
+function normalizeTitleSource(raw: string | undefined): TopicTitleSource {
+  if (raw === 'llm' || raw === 'manual') return raw
+  return 'heuristic'
+}
+
+function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
+  return {
+    chatId: row.chat_id,
+    topicAnchor: row.topic_anchor,
+    ...(row.root_message_id ? { rootMessageId: row.root_message_id } : {}),
+    ...(row.thread_id ? { threadId: row.thread_id } : {}),
+    ownerBotId: row.owner_bot_id,
+    ...(row.latest_session_id ? { latestSessionId: row.latest_session_id } : {}),
+    title: row.title ?? '',
+    titleSource: normalizeTitleSource(row.title_source),
+    status: normalizeStatus(row.status),
+    ...(row.status_reason ? { statusReason: row.status_reason } : {}),
+    ...(row.status_reaction_id ? { statusReactionId: row.status_reaction_id } : {}),
+    ...(row.status_reaction_bot_id ? { statusReactionBotId: row.status_reaction_bot_id } : {}),
+    ...(row.status_reaction_emoji ? { statusReactionEmoji: row.status_reaction_emoji } : {}),
+    ...(row.creator_open_id ? { creatorOpenId: row.creator_open_id } : {}),
+    ...(row.creator_name ? { creatorName: row.creator_name } : {}),
+    ...(row.last_actor_bot_id ? { lastActorBotId: row.last_actor_bot_id } : {}),
+    ...(row.last_actor_name ? { lastActorName: row.last_actor_name } : {}),
+    turnCount: Number(row.turn_count ?? 0),
+    ...(row.summary_text ? { summaryText: row.summary_text } : {}),
+    createdAtMs: Number(row.created_at_ms),
+    updatedAtMs: Number(row.updated_at_ms),
+    ...(row.closed_at_ms !== null && row.closed_at_ms !== undefined
+      ? { closedAtMs: Number(row.closed_at_ms) }
+      : {}),
+  }
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+}
+
+function titleSourceRank(source: TopicTitleSource): number {
+  if (source === 'manual') return 3
+  if (source === 'llm') return 2
+  return 1
+}
+
+/**
+ * Bounded SQLite repository for Feishu group topic ledgers (`chat_topics`).
+ * All lookups, filtering, and status aggregations push down to SQLite indexes.
+ */
+export class TopicRepo {
+  private writeCounter = 0
+
+  constructor(
+    private readonly db: BridgeDatabase,
+    private readonly maxRows = DEFAULT_MAX_CHAT_TOPICS,
+    private readonly retentionMs = DEFAULT_CHAT_TOPIC_RETENTION_MS,
+  ) {}
+
+  getTopic(rawChatId: string, rawTopicAnchor: string): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const topicAnchor = rawTopicAnchor.trim()
+    if (!chatId || !topicAnchor) return undefined
+    const row = this.db
+      .prepare('SELECT * FROM chat_topics WHERE chat_id = ? AND topic_anchor = ? LIMIT 1')
+      .get(chatId, topicAnchor) as ChatTopicRow | undefined
+    return row ? hydrateRow(row) : undefined
+  }
+
+  findTopicByThread(rawChatId: string, rawThreadId: string): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const threadId = rawThreadId.trim()
+    if (!chatId || !threadId) return undefined
+    const row = this.db
+      .prepare(
+        `SELECT * FROM chat_topics
+          WHERE chat_id = ? AND (thread_id = ? OR topic_anchor = ?)
+          ORDER BY updated_at_ms DESC
+          LIMIT 1`,
+      )
+      .get(chatId, threadId, threadId) as ChatTopicRow | undefined
+    return row ? hydrateRow(row) : undefined
+  }
+
+  findTopicByRootMessage(rawChatId: string, rawRootMessageId: string): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const rootMessageId = rawRootMessageId.trim()
+    if (!chatId || !rootMessageId) return undefined
+    const direct = this.getTopic(chatId, rootMessageId)
+    if (direct) return direct
+    const row = this.db
+      .prepare(
+        `SELECT * FROM chat_topics
+          WHERE chat_id = ? AND root_message_id = ?
+          ORDER BY updated_at_ms DESC
+          LIMIT 1`,
+      )
+      .get(chatId, rootMessageId) as ChatTopicRow | undefined
+    return row ? hydrateRow(row) : undefined
+  }
+
+  findTopicBySession(rawSessionId: string, rawChatId?: string): ChatTopicRecord | undefined {
+    const sessionId = rawSessionId.trim()
+    if (!sessionId) return undefined
+    const chatId = rawChatId?.trim()
+    const row = (
+      chatId
+        ? this.db
+            .prepare(
+              `SELECT * FROM chat_topics
+                WHERE latest_session_id = ? AND chat_id = ?
+                ORDER BY updated_at_ms DESC
+                LIMIT 1`,
+            )
+            .get(sessionId, chatId)
+        : this.db
+            .prepare(
+              `SELECT * FROM chat_topics
+                WHERE latest_session_id = ?
+                ORDER BY updated_at_ms DESC
+                LIMIT 1`,
+            )
+            .get(sessionId)
+    ) as ChatTopicRow | undefined
+    return row ? hydrateRow(row) : undefined
+  }
+
+  resolveTopic(rawChatId: string, lookup: ResolveChatTopicLookup): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    if (!chatId) return undefined
+    if (lookup.topicAnchor?.trim()) {
+      const hit = this.getTopic(chatId, lookup.topicAnchor)
+      if (hit) return hit
+    }
+    if (lookup.rootMessageId?.trim()) {
+      const hit = this.findTopicByRootMessage(chatId, lookup.rootMessageId)
+      if (hit) return hit
+    }
+    if (lookup.threadId?.trim()) {
+      const hit = this.findTopicByThread(chatId, lookup.threadId)
+      if (hit) return hit
+    }
+    if (lookup.sessionId?.trim()) {
+      const hit = this.findTopicBySession(lookup.sessionId, chatId)
+      if (hit) return hit
+    }
+    return undefined
+  }
+
+  hasManagedStatusReaction(
+    rawBotId: string,
+    rawRootMessageId: string,
+    rawReactionId: string,
+  ): boolean {
+    const botId = rawBotId.trim()
+    const rootMessageId = rawRootMessageId.trim()
+    const reactionId = rawReactionId.trim()
+    if (!botId || !rootMessageId || !reactionId) return false
+    const hit = this.db
+      .prepare(
+        `SELECT 1 AS found FROM chat_topics
+          WHERE root_message_id = ?
+            AND status_reaction_bot_id = ?
+            AND status_reaction_id = ?
+          LIMIT 1`,
+      )
+      .get(rootMessageId, botId, reactionId) as { found?: number } | undefined
+    return Boolean(hit?.found)
+  }
+
+  upsertTopic(input: UpsertChatTopicInput): ChatTopicRecord | undefined {
+    const chatId = input.chatId.trim()
+    const requestedAnchor = input.topicAnchor.trim()
+    const ownerBotId = input.ownerBotId.trim()
+    if (!chatId || !requestedAnchor || !ownerBotId) return undefined
+
+    const nowMs = Math.floor(input.nowMs ?? Date.now())
+    const rootMessageId = input.rootMessageId?.trim() || null
+    const threadId = input.threadId?.trim() || null
+    const latestSessionId = input.latestSessionId?.trim() || null
+    const incomingTitle = (input.title ?? '').trim()
+    const incomingSource = normalizeTitleSource(input.titleSource)
+    const creatorOpenId = input.creatorOpenId?.trim() || null
+    const creatorName = input.creatorName?.trim() || null
+    const lastActorBotId = input.lastActorBotId?.trim() || null
+    const lastActorName = input.lastActorName?.trim() || null
+
+    const existing = this.resolveTopic(chatId, {
+      topicAnchor: requestedAnchor,
+      ...(rootMessageId ? { rootMessageId } : {}),
+      ...(threadId ? { threadId } : {}),
+    })
+
+    if (!existing) {
+      return this.insertNewTopic(input, {
+        chatId,
+        topicAnchor: requestedAnchor,
+        rootMessageId,
+        threadId,
+        ownerBotId,
+        latestSessionId,
+        incomingTitle,
+        incomingSource,
+        creatorOpenId,
+        creatorName,
+        lastActorBotId,
+        lastActorName,
+        nowMs,
+      })
+    }
+
+    return this.updateExistingTopic(existing, input, {
+      rootMessageId,
+      threadId,
+      latestSessionId,
+      incomingTitle,
+      incomingSource,
+      creatorOpenId,
+      creatorName,
+      lastActorBotId,
+      lastActorName,
+      nowMs,
+    })
+  }
+
+  private insertNewTopic(
+    input: UpsertChatTopicInput,
+    fields: {
+      readonly chatId: string
+      readonly topicAnchor: string
+      readonly rootMessageId: string | null
+      readonly threadId: string | null
+      readonly ownerBotId: string
+      readonly latestSessionId: string | null
+      readonly incomingTitle: string
+      readonly incomingSource: TopicTitleSource
+      readonly creatorOpenId: string | null
+      readonly creatorName: string | null
+      readonly lastActorBotId: string | null
+      readonly lastActorName: string | null
+      readonly nowMs: number
+    },
+  ): ChatTopicRecord | undefined {
+    const status = normalizeStatus(input.status)
+    const statusReason = input.statusReason?.trim() || null
+    const closedAtMs = status === 'done' ? fields.nowMs : null
+    const turnCount = input.incrementTurnCount ? 1 : 0
+    this.db
+      .prepare(
+        `INSERT INTO chat_topics (
+           chat_id, topic_anchor, root_message_id, thread_id, owner_bot_id,
+           latest_session_id, title, title_source, status, status_reason,
+           creator_open_id, creator_name, last_actor_bot_id, last_actor_name,
+           turn_count, created_at_ms, updated_at_ms, closed_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        fields.chatId,
+        fields.topicAnchor,
+        fields.rootMessageId,
+        fields.threadId,
+        fields.ownerBotId,
+        fields.latestSessionId,
+        fields.incomingTitle,
+        fields.incomingSource,
+        status,
+        statusReason,
+        fields.creatorOpenId,
+        fields.creatorName,
+        fields.lastActorBotId,
+        fields.lastActorName,
+        turnCount,
+        fields.nowMs,
+        fields.nowMs,
+        closedAtMs,
+      )
+    this.maybePrune(fields.nowMs)
+    return this.getTopic(fields.chatId, fields.topicAnchor)
+  }
+
+  private updateExistingTopic(
+    existing: ChatTopicRecord,
+    input: UpsertChatTopicInput,
+    fields: {
+      readonly rootMessageId: string | null
+      readonly threadId: string | null
+      readonly latestSessionId: string | null
+      readonly incomingTitle: string
+      readonly incomingSource: TopicTitleSource
+      readonly creatorOpenId: string | null
+      readonly creatorName: string | null
+      readonly lastActorBotId: string | null
+      readonly lastActorName: string | null
+      readonly nowMs: number
+    },
+  ): ChatTopicRecord | undefined {
+    const shouldReplaceTitle =
+      Boolean(fields.incomingTitle) &&
+      (!existing.title.trim() ||
+        fields.incomingSource === 'manual' ||
+        (fields.incomingSource === 'llm' && existing.titleSource !== 'manual') ||
+        titleSourceRank(fields.incomingSource) > titleSourceRank(existing.titleSource))
+
+    const nextTitle = shouldReplaceTitle ? fields.incomingTitle : existing.title
+    const nextTitleSource = shouldReplaceTitle ? fields.incomingSource : existing.titleSource
+    const nextStatus = input.status ? normalizeStatus(input.status) : existing.status
+    const nextStatusReason =
+      input.statusReason === undefined
+        ? (existing.statusReason ?? null)
+        : input.statusReason
+          ? input.statusReason.trim()
+          : null
+    const nextClosedAtMs =
+      nextStatus === 'done'
+        ? (existing.closedAtMs ?? fields.nowMs)
+        : input.status
+          ? null
+          : (existing.closedAtMs ?? null)
+    const nextTurnCount = existing.turnCount + (input.incrementTurnCount ? 1 : 0)
+
+    this.db
+      .prepare(
+        `UPDATE chat_topics
+            SET root_message_id = COALESCE(NULLIF(?, ''), root_message_id),
+                thread_id = COALESCE(NULLIF(?, ''), thread_id),
+                latest_session_id = COALESCE(NULLIF(?, ''), latest_session_id),
+                title = ?,
+                title_source = ?,
+                status = ?,
+                status_reason = ?,
+                creator_open_id = COALESCE(NULLIF(creator_open_id, ''), NULLIF(?, '')),
+                creator_name = COALESCE(NULLIF(creator_name, ''), NULLIF(?, '')),
+                last_actor_bot_id = COALESCE(NULLIF(?, ''), last_actor_bot_id),
+                last_actor_name = COALESCE(NULLIF(?, ''), last_actor_name),
+                turn_count = ?,
+                updated_at_ms = MAX(updated_at_ms, ?),
+                closed_at_ms = ?
+          WHERE chat_id = ? AND topic_anchor = ?`,
+      )
+      .run(
+        fields.rootMessageId ?? '',
+        fields.threadId ?? '',
+        fields.latestSessionId ?? '',
+        nextTitle,
+        nextTitleSource,
+        nextStatus,
+        nextStatusReason,
+        fields.creatorOpenId ?? '',
+        fields.creatorName ?? '',
+        fields.lastActorBotId ?? '',
+        fields.lastActorName ?? '',
+        nextTurnCount,
+        fields.nowMs,
+        nextClosedAtMs,
+        existing.chatId,
+        existing.topicAnchor,
+      )
+    this.maybePrune(fields.nowMs)
+    return this.getTopic(existing.chatId, existing.topicAnchor)
+  }
+
+  updateTitle(
+    rawChatId: string,
+    rawTopicAnchor: string,
+    rawTitle: string,
+    source: TopicTitleSource,
+    options: { readonly forceManual?: boolean; readonly updatedAtMs?: number } = {},
+  ): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const topicAnchor = rawTopicAnchor.trim()
+    const title = rawTitle.trim()
+    if (!chatId || !topicAnchor || !title) return undefined
+
+    const existing = this.getTopic(chatId, topicAnchor)
+    if (!existing) return undefined
+    const effectiveSource: TopicTitleSource = options.forceManual ? 'manual' : source
+    if (effectiveSource === 'llm' && existing.titleSource === 'manual') {
+      return existing
+    }
+    if (effectiveSource === 'heuristic' && existing.title.trim()) {
+      return existing
+    }
+    const nowMs = Math.floor(options.updatedAtMs ?? Date.now())
+    this.db
+      .prepare(
+        `UPDATE chat_topics
+            SET title = ?,
+                title_source = ?,
+                updated_at_ms = MAX(updated_at_ms, ?)
+          WHERE chat_id = ? AND topic_anchor = ?`,
+      )
+      .run(title, effectiveSource, nowMs, chatId, topicAnchor)
+    return this.getTopic(chatId, topicAnchor)
+  }
+
+  updateStatus(
+    rawChatId: string,
+    rawTopicAnchor: string,
+    status: TopicStatus,
+    options: {
+      readonly reason?: string | null
+      readonly updatedAtMs?: number
+      readonly closedAtMs?: number | null
+    } = {},
+  ): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const topicAnchor = rawTopicAnchor.trim()
+    if (!chatId || !topicAnchor) return undefined
+    const existing = this.getTopic(chatId, topicAnchor)
+    if (!existing) return undefined
+
+    const nowMs = Math.floor(options.updatedAtMs ?? Date.now())
+    const nextReason =
+      options.reason === undefined
+        ? (existing.statusReason ?? null)
+        : options.reason
+          ? options.reason.trim()
+          : null
+    const nextClosedAt =
+      options.closedAtMs !== undefined
+        ? options.closedAtMs
+        : status === 'done'
+          ? (existing.closedAtMs ?? nowMs)
+          : null
+
+    this.db
+      .prepare(
+        `UPDATE chat_topics
+            SET status = ?,
+                status_reason = ?,
+                updated_at_ms = MAX(updated_at_ms, ?),
+                closed_at_ms = ?
+          WHERE chat_id = ? AND topic_anchor = ?`,
+      )
+      .run(status, nextReason, nowMs, nextClosedAt, chatId, topicAnchor)
+    return this.getTopic(chatId, topicAnchor)
+  }
+
+  updateReactionState(
+    rawChatId: string,
+    rawTopicAnchor: string,
+    state: {
+      readonly reactionId: string | null
+      readonly botId: string | null
+      readonly emoji: string | null
+    },
+  ): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const topicAnchor = rawTopicAnchor.trim()
+    if (!chatId || !topicAnchor) return undefined
+    this.db
+      .prepare(
+        `UPDATE chat_topics
+            SET status_reaction_id = ?,
+                status_reaction_bot_id = ?,
+                status_reaction_emoji = ?
+          WHERE chat_id = ? AND topic_anchor = ?`,
+      )
+      .run(
+        state.reactionId?.trim() || null,
+        state.botId?.trim() || null,
+        state.emoji?.trim() || null,
+        chatId,
+        topicAnchor,
+      )
+    return this.getTopic(chatId, topicAnchor)
+  }
+
+  updateSummary(
+    rawChatId: string,
+    rawTopicAnchor: string,
+    rawSummaryText: string,
+    updatedAtMs = Date.now(),
+  ): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const topicAnchor = rawTopicAnchor.trim()
+    const summaryText = rawSummaryText.trim()
+    if (!chatId || !topicAnchor || !summaryText) return undefined
+    this.db
+      .prepare(
+        `UPDATE chat_topics
+            SET summary_text = ?,
+                updated_at_ms = MAX(updated_at_ms, ?)
+          WHERE chat_id = ? AND topic_anchor = ?`,
+      )
+      .run(summaryText, Math.floor(updatedAtMs), chatId, topicAnchor)
+    return this.getTopic(chatId, topicAnchor)
+  }
+
+  listTopicsByChat(rawChatId: string, options: ListChatTopicsOptions = {}): ChatTopicRecord[] {
+    const chatId = rawChatId.trim()
+    if (!chatId) return []
+    const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? DEFAULT_LIST_LIMIT)))
+    const where: string[] = ['chat_id = ?']
+    const params: Array<string | number> = [chatId]
+
+    if (options.status) {
+      where.push('status = ?')
+      params.push(options.status)
+    }
+    const query = options.query?.trim()
+    if (query) {
+      const pattern = `%${escapeLikePattern(query)}%`
+      where.push(
+        `(title LIKE ? ESCAPE '\\' OR COALESCE(creator_name, '') LIKE ? ESCAPE '\\' OR COALESCE(last_actor_name, '') LIKE ? ESCAPE '\\')`,
+      )
+      params.push(pattern, pattern, pattern)
+    }
+    params.push(limit)
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM chat_topics
+          WHERE ${where.join(' AND ')}
+          ORDER BY updated_at_ms DESC
+          LIMIT ?`,
+      )
+      .all(...params) as unknown as ChatTopicRow[]
+    return rows.map(hydrateRow)
+  }
+
+  countTopicsByChat(rawChatId: string): ChatTopicStatusCounts {
+    const chatId = rawChatId.trim()
+    if (!chatId) return { active: 0, waiting: 0, done: 0 }
+    const rows = this.db
+      .prepare(
+        `SELECT status, COUNT(*) AS cnt
+           FROM chat_topics
+          WHERE chat_id = ?
+          GROUP BY status`,
+      )
+      .all(chatId) as unknown as Array<{ status: string; cnt: number }>
+    let active = 0
+    let waiting = 0
+    let done = 0
+    for (const row of rows) {
+      if (row.status === 'active') active = Number(row.cnt)
+      else if (row.status === 'waiting') waiting = Number(row.cnt)
+      else if (row.status === 'done') done = Number(row.cnt)
+    }
+    return { active, waiting, done }
+  }
+
+  trimExcess(limit = this.maxRows): number {
+    const effectiveLimit = Math.floor(limit)
+    if (effectiveLimit <= 0) return 0
+    const boundary = this.db
+      .prepare(
+        `SELECT updated_at_ms, rowid
+           FROM chat_topics
+          ORDER BY updated_at_ms DESC, rowid DESC
+          LIMIT 1 OFFSET ?`,
+      )
+      .get(effectiveLimit - 1) as { updated_at_ms?: number; rowid?: number } | undefined
+    if (boundary?.updated_at_ms === undefined || boundary.rowid === undefined) return 0
+    return Number(
+      this.db
+        .prepare(
+          `DELETE FROM chat_topics
+            WHERE updated_at_ms < ?
+               OR (updated_at_ms = ? AND rowid < ?)`,
+        )
+        .run(boundary.updated_at_ms, boundary.updated_at_ms, boundary.rowid).changes,
+    )
+  }
+
+  pruneOlderThan(cutoffMs: number): number {
+    return Number(
+      this.db
+        .prepare('DELETE FROM chat_topics WHERE updated_at_ms < ?')
+        .run(Math.floor(cutoffMs)).changes,
+    )
+  }
+
+  private maybePrune(nowMs: number): void {
+    this.writeCounter += 1
+    if (this.writeCounter < PRUNE_EVERY_N_WRITES) return
+    this.writeCounter = 0
+    this.pruneOlderThan(nowMs - this.retentionMs)
+    this.trimExcess()
+  }
+}

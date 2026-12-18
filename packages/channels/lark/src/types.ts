@@ -660,6 +660,8 @@ export function buildDefaultNewBotSettings(
   readonly replyFooterEnabled: boolean
   readonly replyFooterModel: boolean
   readonly replyFooterSignature: boolean
+  readonly replyFooterTopicTitle: boolean
+  readonly topicStatusReaction: boolean
   readonly signature: string
   readonly substituteMode: z.output<typeof SubstituteModeSchema>
   readonly router: z.output<typeof BotRouterConfigSchema>
@@ -688,6 +690,8 @@ export function buildDefaultNewBotSettings(
     replyFooterEnabled: true,
     replyFooterModel: true,
     replyFooterSignature: true,
+    replyFooterTopicTitle: true,
+    topicStatusReaction: true,
     signature: DEFAULT_BOT_SIGNATURE,
     substituteMode: {
       ...DEFAULT_SUBSTITUTE_MODE,
@@ -786,6 +790,8 @@ export const LarkBotConfigSchema = z.preprocess(
     replyFooterEnabled: z.boolean().default(true),
     replyFooterModel: z.boolean().default(true),
     replyFooterSignature: z.boolean().default(true),
+    replyFooterTopicTitle: z.boolean().default(true),
+    topicStatusReaction: z.boolean().default(true),
     signature: z.string().default(DEFAULT_BOT_SIGNATURE),
     receivedReactionEmoji: z.string().default('OnIt'),
     idleCloseMinutes: z.number().min(0).default(720),
@@ -896,6 +902,8 @@ export const LarkGroupConfigSchema = z.preprocess(
     dshSessionLinkInCard: z.enum(['inherit', 'on', 'off']).default('inherit'),
     sessionLinkGuestReadOnly: z.enum(['inherit', 'on', 'off']).default('inherit'),
     replyFooterModel: z.enum(['inherit', 'on', 'off']).default('inherit'),
+    replyFooterTopicTitle: z.enum(['inherit', 'on', 'off']).default('inherit'),
+    topicStatusReaction: z.enum(['inherit', 'on', 'off']).default('inherit'),
     signatureMode: z.enum(['inherit', 'custom', 'off']).default('inherit'),
     signature: z.string().default(''),
 
@@ -1254,6 +1262,11 @@ export interface ParsedSlashCommand {
     | 'auth'
     | 'console'
     | 'cot'
+    | 'title'
+    | 'tasks'
+    | 'topics'
+    | 'summary'
+    | 'done'
     | 'help'
   readonly args: string
 }
@@ -1355,6 +1368,7 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
+  resolveEffectiveTopicStatusReaction,
   resolveEffectiveWorkingDir,
   resolveEffectiveWorkspaceName,
   toPublicBotView,

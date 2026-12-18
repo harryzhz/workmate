@@ -734,7 +734,9 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     const recoveredFooterBlocks = tV2.sentReplies[2]?.post?.zh_cn?.content ?? []
     expect(recoveredFooterBlocks[1]?.[0]).toEqual({ tag: 'hr' })
     expect(recoveredFooterBlocks[2]?.[0]?.text).toMatch(/^> .*AI 可能出错/)
-    expect(tV2.removedReactions).toEqual([{ messageId: 'om_hot_1', reactionId: 'rx_hot_1' }])
+    // Root-message `rx_hot_1` (OnIt) is adopted as the active group-topic status reaction.
+    expect(storeV2.topicRepo.getTopic('oc_hot_group', 'om_hot_1')?.statusReactionId).toBe('rx_hot_1')
+    expect(tV2.removedReactions).toEqual([])
 
     // Now the queued second message executes cleanly as turn 2
     await waitUntil(() => fixture.liveTurns.length === 2)

@@ -768,6 +768,17 @@ export class TurnReplyDelivery {
       originHuman: explicitOriginHuman,
     } = input
     try {
+      const adoptedReaction =
+        deliveryItem.activeTurn.reactionId &&
+        !deliveryItem.activeTurn.reactionRemoved &&
+        effectiveDecision.receivedReactionEmoji
+          ? {
+              botId: bot.id,
+              messageId: deliveryItem.msg.messageId,
+              reactionId: deliveryItem.activeTurn.reactionId,
+              emojiType: effectiveDecision.receivedReactionEmoji,
+            }
+          : undefined
       const delivered = await this.deliverReply(
         bot,
         transport,
@@ -784,6 +795,7 @@ export class TurnReplyDelivery {
           ...(explicitOriginHuman || deliveryItem.originHuman
             ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
             : {}),
+          ...(adoptedReaction ? { adoptedReaction } : {}),
         },
       )
       return {
@@ -1381,7 +1393,12 @@ export class TurnReplyDelivery {
     const card = decision.useCard
       ? buildReplyCard({
           markdown: text,
-          bot: { ...bot, dshSessionLinkInCard: false, replyFooterEnabled: false },
+          bot: {
+            ...bot,
+            dshSessionLinkInCard: false,
+            replyFooterEnabled: false,
+            replyFooterTopicTitle: false,
+          },
         })
       : undefined
     const sent = await transport.sendReply({
@@ -1436,6 +1453,12 @@ export class TurnReplyDelivery {
       readonly startedMs?: number
       readonly senderName?: string
       readonly originHuman?: PeerCollabOriginHuman
+      readonly adoptedReaction?: {
+        readonly botId: string
+        readonly messageId: string
+        readonly reactionId: string
+        readonly emojiType: string
+      }
     },
   ): Promise<{ readonly routeKey: string; readonly sent?: SendLarkReplyResult }> {
     const text =
@@ -1446,6 +1469,24 @@ export class TurnReplyDelivery {
       bot,
       msg.chatType === 'group' ? groupConfig : undefined,
     )
+    const topicTitle =
+      cardBot.replyFooterTopicTitle !== false
+        ? this.host.topics?.resolveFooterTopicTitle({
+            chatId: msg.chatId,
+            chatType: msg.chatType,
+            sessionMode: decision.sessionMode,
+            replyMode: decision.replyMode,
+            routeKey: decision.routeKey,
+            ...(msg.rootId ? { rootId: msg.rootId } : {}),
+            ...(msg.threadId ? { threadId: msg.threadId } : {}),
+            messageId: msg.messageId,
+            ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
+            sessionId,
+            userText: decision.userText,
+            rawText: msg.text,
+            hasImages: msg.imageKeys.length > 0,
+          })
+        : undefined
     const modelLabel =
       cardBot.replyFooterEnabled && cardBot.replyFooterModel
         ? await this.formatReplyModelLabel(
@@ -1460,6 +1501,7 @@ export class TurnReplyDelivery {
       ? buildReplyCard({
           markdown: text,
           bot: cardBot,
+          ...(topicTitle ? { topicTitle } : {}),
           modelLabel,
           sessionUrl,
         })
@@ -1468,6 +1510,7 @@ export class TurnReplyDelivery {
       ? buildReplyPost({
           markdown: text,
           bot: cardBot,
+          ...(topicTitle ? { topicTitle } : {}),
           modelLabel,
           sessionUrl,
         })
@@ -1492,6 +1535,31 @@ export class TurnReplyDelivery {
       ...(collabMeta?.senderName ? { senderName: collabMeta.senderName } : {}),
       ...(collabMeta?.originHuman ? { originHuman: collabMeta.originHuman } : {}),
     })
+    await this.host.topics
+      ?.recordReplyDelivery({
+        bot,
+        msg,
+        sessionMode: decision.sessionMode,
+        replyMode: decision.replyMode,
+        routeKey,
+        sessionId,
+        ...(sent ? { sent } : {}),
+        userText: decision.userText,
+        ...(collabMeta?.senderName ? { senderName: collabMeta.senderName } : {}),
+        ...(collabMeta?.originHuman?.openId
+          ? { originHumanOpenId: collabMeta.originHuman.openId }
+          : {}),
+        ...(collabMeta?.originHuman?.name
+          ? { originHumanName: collabMeta.originHuman.name }
+          : {}),
+        ...(collabMeta?.adoptedReaction ? { adoptedReaction: collabMeta.adoptedReaction } : {}),
+      })
+      .catch((err) => {
+        // Non-fatal topic ledger / reaction sync error must never fail an already delivered reply.
+        this.host.ctx.logger.warn(
+          `[workmate][topics] recordReplyDelivery failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      })
     return { routeKey, ...(sent ? { sent } : {}) }
   }
 

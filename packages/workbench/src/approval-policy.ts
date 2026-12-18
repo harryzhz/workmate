@@ -76,6 +76,21 @@ export interface FeishuApprovalServiceHost {
     chatId: string,
     openId: string,
   ) => Promise<string | undefined>
+  readonly onInteractionPending?: (input: {
+    readonly sessionId: string
+    readonly botId: string
+    readonly chatId: string
+    readonly chatType: 'p2p' | 'group'
+    readonly replyToMessageId?: string
+    readonly kind: 'approval' | 'ask_user'
+  }) => void
+  readonly onInteractionSettled?: (input: {
+    readonly sessionId: string
+    readonly botId: string
+    readonly chatId: string
+    readonly chatType: 'p2p' | 'group'
+    readonly kind: 'approval' | 'ask_user'
+  }) => void
 }
 
 export function formatApprovalClock(ms: number): string {

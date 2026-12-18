@@ -583,6 +583,9 @@ async function cleanupReattachResources(
   for (const bi of batchItems) {
     if (bi.activeTurn.reactionRemoved || !bi.activeTurn.reactionId) continue
     bi.activeTurn.reactionRemoved = true
+    if (host.topics?.isManagedStatusReaction(bi.activeTurn.botId, bi.msg.messageId, bi.activeTurn.reactionId)) {
+      continue
+    }
     await transport.removeReaction(bi.msg.messageId, bi.activeTurn.reactionId).catch(() => {})
   }
   const otherTurnsInFlight = host.sessions.markTurnFinished(sessionId)
@@ -762,10 +765,11 @@ function buildRecoveredReplyPayload(input: {
   readonly cardBot: LarkBotConfig | undefined
   readonly useCard: boolean
   readonly sessionId?: string
+  readonly topicTitle?: string
   readonly markdown: string
   readonly isFinalMessage: boolean
 }): { readonly card?: Record<string, unknown>; readonly text?: string; readonly post?: Record<string, unknown> } {
-  const { host, bot, cardBot, useCard, sessionId, markdown, isFinalMessage } = input
+  const { host, bot, cardBot, useCard, sessionId, topicTitle, markdown, isFinalMessage } = input
   const sessionUrl = isFinalMessage && sessionId ? host.sessionWebUrl(sessionId) : undefined
   if (useCard && bot && cardBot && sessionId) {
     return {
@@ -773,7 +777,13 @@ function buildRecoveredReplyPayload(input: {
         markdown,
         bot: isFinalMessage
           ? cardBot
-          : { ...cardBot, dshSessionLinkInCard: false, replyFooterEnabled: false },
+          : {
+              ...cardBot,
+              dshSessionLinkInCard: false,
+              replyFooterEnabled: false,
+              replyFooterTopicTitle: false,
+            },
+        ...(isFinalMessage && topicTitle ? { topicTitle } : {}),
         ...(sessionUrl ? { sessionUrl } : {}),
       }),
     }
@@ -783,6 +793,7 @@ function buildRecoveredReplyPayload(input: {
       ? buildReplyPost({
           markdown,
           bot: cardBot,
+          ...(topicTitle ? { topicTitle } : {}),
           ...(sessionUrl ? { sessionUrl } : {}),
         })
       : undefined
@@ -795,13 +806,14 @@ async function deliverRecoveredMidTurnReplies(input: {
   readonly transport: LarkBotTransport
   readonly turn: LarkPendingTurn
   readonly plan: RecoveredTurnPlan
+  readonly topicTitle?: string
 }): Promise<{
   readonly sentMissedIntermediates: number
   readonly sentReply: SendLarkReplyResult | undefined
   readonly sendError: unknown
   readonly targetRecalled: boolean
 }> {
-  const { host, bot, transport, turn, plan } = input
+  const { host, bot, transport, turn, plan, topicTitle } = input
   const { effectiveCleanMissedReplies, normalized, useCard, cardBot } = plan
   if (effectiveCleanMissedReplies.length === 0 || !bot || !cardBot) {
     return { sentMissedIntermediates: 0, sentReply: undefined, sendError: undefined, targetRecalled: false }
@@ -820,6 +832,7 @@ async function deliverRecoveredMidTurnReplies(input: {
       cardBot,
       useCard,
       ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+      ...(topicTitle ? { topicTitle } : {}),
       markdown: cleanPart,
       isFinalMessage: !normalized && i === effectiveCleanMissedReplies.length - 1,
     })
@@ -852,8 +865,9 @@ async function deliverRecoveredTurnReplies(input: {
   readonly transport: LarkBotTransport
   readonly turn: LarkPendingTurn
   readonly plan: RecoveredTurnPlan
+  readonly topicTitle?: string
 }): Promise<RecoveredTurnDeliveryResult> {
-  const { host, bot, transport, turn, plan } = input
+  const { host, bot, transport, turn, plan, topicTitle } = input
   const midTurn = await deliverRecoveredMidTurnReplies(input)
   let { sentReply, sendError, targetRecalled } = midTurn
   const { sentMissedIntermediates } = midTurn
@@ -875,6 +889,7 @@ async function deliverRecoveredTurnReplies(input: {
       cardBot: plan.cardBot,
       useCard: plan.useCard,
       ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+      ...(topicTitle ? { topicTitle } : {}),
       markdown: text,
       isFinalMessage: true,
     })
@@ -1121,7 +1136,33 @@ export async function deliverRecoveredCompletedTurn(
     return
   }
 
-  const delivered = await deliverRecoveredTurnReplies({ host, bot, transport, turn, plan })
+  const topicTitle =
+    plan.cardBot?.replyFooterTopicTitle !== false && turn.inboundMsg
+      ? host.topics?.resolveFooterTopicTitle({
+          chatId: turn.chatId,
+          chatType: turn.inboundMsg.chatType,
+          replyMode: turn.replyMode,
+          routeKey: turn.routeKey,
+          ...(turn.inboundMsg.rootId ? { rootId: turn.inboundMsg.rootId } : {}),
+          ...(turn.inboundMsg.threadId ? { threadId: turn.inboundMsg.threadId } : {}),
+          messageId: turn.inboundMsg.messageId,
+          ...(turn.inboundMsg.replyAnchorMessageId
+            ? { replyAnchorMessageId: turn.inboundMsg.replyAnchorMessageId }
+            : {}),
+          ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+          rawText: turn.inboundMsg.text,
+          hasImages: turn.inboundMsg.imageKeys.length > 0,
+        })
+      : undefined
+
+  const delivered = await deliverRecoveredTurnReplies({
+    host,
+    bot,
+    transport,
+    turn,
+    plan,
+    ...(topicTitle ? { topicTitle } : {}),
+  })
   const settled = recordRecoveredDeliveryOutcome({
     host,
     turn,
@@ -1131,6 +1172,27 @@ export async function deliverRecoveredCompletedTurn(
     fromHotReload,
   })
   if (!settled) return
+
+  if (bot && turn.inboundMsg) {
+    await host.topics
+      ?.recordReplyDelivery({
+        bot,
+        msg: turn.inboundMsg,
+        replyMode: turn.replyMode,
+        routeKey: turn.routeKey,
+        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+        ...(delivered.sentReply ? { sent: delivered.sentReply } : {}),
+        ...(turn.senderName ? { senderName: turn.senderName } : {}),
+        ...(turn.originHuman?.openId ? { originHumanOpenId: turn.originHuman.openId } : {}),
+        ...(turn.originHuman?.name ? { originHumanName: turn.originHuman.name } : {}),
+      })
+      .catch((err) => {
+        // Non-fatal topic ledger sync error on recovered reply delivery.
+        host.ctx.logger.warn(
+          `[workmate][topics] recovered recordReplyDelivery failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      })
+  }
 
   await dispatchRecoveredStagedHandoff({
     host,

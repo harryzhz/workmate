@@ -1,0 +1,884 @@
+import type { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import {
+  TOPIC_STATUS_EMOJI,
+  deriveHeuristicTopicTitle,
+  extractRouteScope,
+  hasInjectedPromptMarkup,
+  normalizeTopicTitle,
+  resolveEffectiveTopicStatusReaction,
+  type GroupReplyMode,
+  type GroupSessionMode,
+  type InboundLarkMessage,
+  type LarkBotConfig,
+  type LarkBotTransport,
+  type LarkGroupConfig,
+  type SendLarkReplyResult,
+  type TopicStatus,
+} from '@workmate/channel-lark'
+import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-repo.js'
+import type { LarkBridgeStore } from '../store.js'
+
+export type TopicChangeKind =
+  | 'created'
+  | 'updated'
+  | 'title_changed'
+  | 'status_changed'
+  | 'summary_updated'
+
+export interface TopicChangeEvent {
+  readonly kind: TopicChangeKind
+  readonly chatId: string
+  readonly topicAnchor: string
+  readonly topic: ChatTopicRecord
+  readonly previousStatus?: TopicStatus
+  readonly previousTitle?: string
+  readonly timestampMs: number
+}
+
+export interface TopicServiceHost {
+  readonly ctx: Context
+  readonly store: LarkBridgeStore
+  readonly getTransport: (botId: string) => LarkBotTransport | undefined
+  readonly hasPendingInteractionForSession?: (sessionId: string) => boolean
+  readonly isDisposed?: () => boolean
+}
+
+export interface TopicEligibilityInput {
+  readonly chatType?: string
+  readonly sessionMode?: GroupSessionMode | 'p2p' | string
+  readonly routeKey?: string
+  readonly threadId?: string
+  readonly rootId?: string
+}
+
+export interface ResolvedTopicAnchorInfo {
+  readonly topicAnchor: string
+  readonly rootMessageId?: string
+  readonly threadId?: string
+}
+
+interface TitleServiceLike {
+  readonly rename?: (s: Session, nextTitle: string) => unknown
+}
+
+function isRealFeishuMessageId(raw: string | undefined): raw is string {
+  const clean = raw?.trim() ?? ''
+  if (!clean) return false
+  if (clean.startsWith('local_handoff_')) return false
+  if (clean.startsWith('omt_')) return false
+  if (clean === 'chat' || clean === 'p2p' || clean.startsWith('msg:') || clean.startsWith('schedule:')) {
+    return false
+  }
+  return true
+}
+
+function isNativeThreadId(raw: string | undefined): raw is string {
+  const clean = raw?.trim() ?? ''
+  return clean.startsWith('omt_')
+}
+
+/**
+ * Pure check enforcing the topic scope boundary:
+ * only Feishu group thread conversations enter `chat_topics` and reply footers;
+ * P2P chats, chat-wide single-track (`sessionMode === 'chat'`), and stateless
+ * `per_message` turns are excluded.
+ */
+export function isGroupTopicEligible(input: TopicEligibilityInput): boolean {
+  if (input.chatType !== 'group') return false
+  if (input.sessionMode === 'chat' || input.sessionMode === 'per_message') return false
+  if (input.sessionMode === 'thread') return true
+
+  const scope = input.routeKey ? extractRouteScope(input.routeKey).trim() : ''
+  if (
+    scope === 'chat' ||
+    scope === 'p2p' ||
+    scope.startsWith('msg:') ||
+    scope.startsWith('schedule:')
+  ) {
+    return false
+  }
+  return Boolean(input.threadId?.trim() || input.rootId?.trim() || scope.startsWith('om_') || scope.startsWith('omt_'))
+}
+
+/**
+ * Resolves canonical `(topicAnchor, rootMessageId, threadId)` for a group topic.
+ * Always prefers the root message `om_*` as `topicAnchor` so first-turn creation
+ * and follow-up replies converge on one row without duplication.
+ */
+export function resolveCanonicalTopicAnchor(input: {
+  readonly sentRootId?: string
+  readonly sentThreadId?: string
+  readonly sentMessageId?: string
+  readonly rootId?: string
+  readonly threadId?: string
+  readonly replyAnchorMessageId?: string
+  readonly messageId?: string
+  readonly replyMode?: GroupReplyMode
+  readonly routeKey?: string
+}): ResolvedTopicAnchorInfo | undefined {
+  const threadId = [input.sentThreadId, input.threadId].find(isNativeThreadId)?.trim()
+
+  // Replying `reply_in_thread: true` (`new-topic`) to a main-stream quote reply spawns a
+  // brand-new Feishu thread rooted at `msg.messageId`, NOT the quoted `msg.rootId`.
+  const spawnsIndependentTopicFromQuote =
+    input.replyMode === 'new-topic' &&
+    !input.threadId &&
+    !input.sentRootId &&
+    Boolean(input.rootId)
+
+  const rootCandidates = spawnsIndependentTopicFromQuote
+    ? [input.replyAnchorMessageId, input.messageId, input.sentMessageId]
+    : input.threadId && input.rootId
+      ? [input.rootId, input.sentRootId, input.replyAnchorMessageId, input.messageId]
+      : [input.sentRootId, input.rootId, input.replyAnchorMessageId, input.messageId]
+
+  const rootMessageId = rootCandidates.find(isRealFeishuMessageId)?.trim()
+  const routeScope = input.routeKey ? extractRouteScope(input.routeKey).trim() : ''
+  const routeScopeMsg = isRealFeishuMessageId(routeScope) ? routeScope : undefined
+  const routeScopeThread = isNativeThreadId(routeScope) ? routeScope : undefined
+
+  const effectiveRoot = rootMessageId ?? routeScopeMsg
+  const effectiveThread = threadId ?? routeScopeThread
+  const topicAnchor = effectiveRoot ?? effectiveThread ?? (isRealFeishuMessageId(input.sentMessageId) ? input.sentMessageId.trim() : undefined)
+  if (!topicAnchor) return undefined
+
+  return {
+    topicAnchor,
+    ...(effectiveRoot ? { rootMessageId: effectiveRoot } : {}),
+    ...(effectiveThread ? { threadId: effectiveThread } : {}),
+  }
+}
+
+/**
+ * Coordinates Feishu group topic lifecycle:
+ * - SSOT persistence via `TopicRepo`
+ * - Heuristic / LLM / manual title precedence (`manual > llm > heuristic`)
+ * - Single-owner (`owner_bot_id`) root-message status Emoji (`OnIt` / `OneSecond` / `DONE`)
+ *   serialized per `(chatId, topicAnchor)` to eliminate reaction races
+ * - `onTopicChanged` event hook for Phase 2 live topic boards
+ */
+export class TopicService {
+  private readonly listeners = new Set<(event: TopicChangeEvent) => void>()
+  private readonly reactionQueues = new Map<string, Promise<void>>()
+  private disposed = false
+
+  constructor(private readonly host: TopicServiceHost) {}
+
+  dispose(): void {
+    this.disposed = true
+    this.listeners.clear()
+    this.reactionQueues.clear()
+  }
+
+  onTopicChanged(listener: (event: TopicChangeEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private emitChange(event: TopicChangeEvent): void {
+    if (this.disposed || this.listeners.size === 0) return
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event)
+      } catch (err) {
+        this.host.ctx.logger?.warn?.(
+          `[workmate][topics] onTopicChanged listener failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+  }
+
+  /**
+   * Resolves the unique owner bot responsible for root-message status reactions
+   * (and Phase 2 group boards). In team-managed collaboration chats, the enabled
+   * coordinator bot always owns the topic; otherwise the first responding bot owns it.
+   */
+  resolveOwnerBotId(chatId: string, fallbackBotId: string): string {
+    const cleanChatId = chatId.trim()
+    const cleanFallback = fallbackBotId.trim()
+    const teamRepo = this.host.store.collabTeamRepo
+    if (!cleanChatId || !teamRepo) return cleanFallback
+
+    const binding = teamRepo.getBindingByChatId(cleanChatId)
+    if (!binding?.enabled) return cleanFallback
+    const team = teamRepo.getTeam(binding.teamId)
+    if (!team) return cleanFallback
+
+    const coordMemberId = binding.coordinatorMemberId.trim() || team.coordinatorMemberId.trim()
+    if (!coordMemberId) return cleanFallback
+    const coordMember = team.members.find(
+      (m) => m.memberId === coordMemberId && binding.memberOverrides?.[m.memberId]?.enabled !== false,
+    )
+    if (!coordMember?.botId) return cleanFallback
+    const coordBot = this.host.store.getBot(coordMember.botId)
+    if (coordBot && coordBot.enabled) {
+      return coordBot.id
+    }
+    return cleanFallback
+  }
+
+  resolveTopic(chatId: string, lookup: ResolveChatTopicLookup): ChatTopicRecord | undefined {
+    return this.host.store.topicRepo.resolveTopic(chatId, lookup)
+  }
+
+  isManagedStatusReaction(botId: string, messageId: string, reactionId: string): boolean {
+    if (!botId || !messageId || !reactionId) return false
+    return this.host.store.topicRepo.hasManagedStatusReaction(botId, messageId, reactionId)
+  }
+
+  /**
+   * Resolves the compact topic title to display in a reply card/post footer BEFORE
+   * sending the Feishu reply. Pure read + heuristic derivation (no DB write, so
+   * silent skips or failed deliveries never pollute `chat_topics`).
+   */
+  resolveFooterTopicTitle(input: {
+    readonly chatId: string
+    readonly chatType?: string
+    readonly sessionMode?: GroupSessionMode | string
+    readonly replyMode?: GroupReplyMode
+    readonly routeKey?: string
+    readonly rootId?: string
+    readonly threadId?: string
+    readonly messageId?: string
+    readonly replyAnchorMessageId?: string
+    readonly sessionId?: string
+    readonly userText?: string
+    readonly rawText?: string
+    readonly hasImages?: boolean
+  }): string | undefined {
+    if (
+      !isGroupTopicEligible({
+        ...(input.chatType ? { chatType: input.chatType } : {}),
+        ...(input.sessionMode ? { sessionMode: input.sessionMode } : {}),
+        ...(input.routeKey ? { routeKey: input.routeKey } : {}),
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+        ...(input.rootId ? { rootId: input.rootId } : {}),
+      })
+    ) {
+      return undefined
+    }
+
+    const anchorInfo = resolveCanonicalTopicAnchor({
+      ...(input.rootId ? { rootId: input.rootId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.replyAnchorMessageId ? { replyAnchorMessageId: input.replyAnchorMessageId } : {}),
+      ...(input.messageId ? { messageId: input.messageId } : {}),
+      ...(input.replyMode ? { replyMode: input.replyMode } : {}),
+      ...(input.routeKey ? { routeKey: input.routeKey } : {}),
+    })
+
+    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
+      ...(anchorInfo?.topicAnchor ? { topicAnchor: anchorInfo.topicAnchor } : {}),
+      ...(anchorInfo?.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
+      ...(anchorInfo?.threadId ? { threadId: anchorInfo.threadId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    })
+    if (existing?.title.trim()) {
+      return existing.title.trim()
+    }
+    const derived = deriveHeuristicTopicTitle(input.userText || input.rawText, {
+      ...(input.hasImages ? { hasImages: true } : {}),
+    })
+    return derived || undefined
+  }
+
+  /**
+   * Re-opens an existing `waiting` or `done` group topic back to `active` when a
+   * human posts a follow-up message in that topic. Never creates new rows on inbound
+   * so silent listener messages cannot pollute `chat_topics`.
+   */
+  async onHumanMessageInbound(input: {
+    readonly msg: InboundLarkMessage
+    readonly sessionMode?: GroupSessionMode
+    readonly routeKey?: string
+    readonly sessionId?: string
+  }): Promise<ChatTopicRecord | undefined> {
+    const { msg } = input
+    if (msg.senderType !== 'user') return undefined
+    if (
+      !isGroupTopicEligible({
+        chatType: msg.chatType,
+        ...(input.sessionMode ? { sessionMode: input.sessionMode } : {}),
+        ...(input.routeKey ? { routeKey: input.routeKey } : {}),
+        ...(msg.threadId ? { threadId: msg.threadId } : {}),
+        ...(msg.rootId ? { rootId: msg.rootId } : {}),
+      })
+    ) {
+      return undefined
+    }
+
+    const anchorInfo = resolveCanonicalTopicAnchor({
+      ...(msg.rootId ? { rootId: msg.rootId } : {}),
+      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+      ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
+      messageId: msg.messageId,
+      ...(input.routeKey ? { routeKey: input.routeKey } : {}),
+    })
+    const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, {
+      ...(anchorInfo?.topicAnchor ? { topicAnchor: anchorInfo.topicAnchor } : {}),
+      ...(anchorInfo?.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
+      ...(anchorInfo?.threadId ? { threadId: anchorInfo.threadId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    })
+    if (!existing || existing.status === 'active') return existing
+
+    const previousStatus = existing.status
+    const nowMs = Date.now()
+    const updated = this.host.store.topicRepo.updateStatus(
+      existing.chatId,
+      existing.topicAnchor,
+      'active',
+      {
+        reason: 'user_followup',
+        updatedAtMs: nowMs,
+        closedAtMs: null,
+      },
+    )
+    if (!updated) return undefined
+
+    this.emitChange({
+      kind: 'status_changed',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      previousStatus,
+      timestampMs: nowMs,
+    })
+    await this.syncStatusReaction(updated)
+    return updated
+  }
+
+  /**
+   * Upserts/updates the group topic ledger after a real (non-silent) Feishu reply
+   * is delivered, and synchronizes the root-message status Emoji via `owner_bot_id`.
+   */
+  async recordReplyDelivery(input: {
+    readonly bot: LarkBotConfig
+    readonly msg: InboundLarkMessage
+    readonly sessionMode?: GroupSessionMode
+    readonly replyMode?: GroupReplyMode
+    readonly routeKey?: string
+    readonly sessionId?: string
+    readonly sent?: SendLarkReplyResult
+    readonly userText?: string
+    readonly senderName?: string
+    readonly originHumanOpenId?: string
+    readonly originHumanName?: string
+    readonly adoptedReaction?: {
+      readonly botId: string
+      readonly messageId: string
+      readonly reactionId: string
+      readonly emojiType: string
+    }
+  }): Promise<ChatTopicRecord | undefined> {
+    const { bot, msg, sent } = input
+    if (
+      !isGroupTopicEligible({
+        chatType: msg.chatType,
+        ...(input.sessionMode ? { sessionMode: input.sessionMode } : {}),
+        ...(input.routeKey ? { routeKey: input.routeKey } : {}),
+        ...(sent?.threadId ?? msg.threadId ? { threadId: sent?.threadId ?? msg.threadId } : {}),
+        ...(sent?.rootId ?? msg.rootId ? { rootId: sent?.rootId ?? msg.rootId } : {}),
+      })
+    ) {
+      return undefined
+    }
+
+    const anchorInfo = resolveCanonicalTopicAnchor({
+      ...(sent?.rootId ? { sentRootId: sent.rootId } : {}),
+      ...(sent?.threadId ? { sentThreadId: sent.threadId } : {}),
+      ...(sent?.messageId ? { sentMessageId: sent.messageId } : {}),
+      ...(msg.rootId ? { rootId: msg.rootId } : {}),
+      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+      ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
+      messageId: msg.messageId,
+      ...(input.replyMode ? { replyMode: input.replyMode } : {}),
+      ...(input.routeKey ? { routeKey: input.routeKey } : {}),
+    })
+    if (!anchorInfo) return undefined
+
+    const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, {
+      topicAnchor: anchorInfo.topicAnchor,
+      ...(anchorInfo.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
+      ...(anchorInfo.threadId ? { threadId: anchorInfo.threadId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    })
+
+    const ownerBotId = existing?.ownerBotId || this.resolveOwnerBotId(msg.chatId, bot.id)
+    const heuristicTitle =
+      existing?.title.trim()
+        ? undefined
+        : deriveHeuristicTopicTitle(input.userText || msg.text, {
+            hasImages: msg.imageKeys.length > 0,
+          })
+    const hasPendingInteraction = Boolean(
+      input.sessionId && this.host.hasPendingInteractionForSession?.(input.sessionId),
+    )
+    const targetStatus: TopicStatus = hasPendingInteraction ? 'waiting' : 'active'
+
+    const creatorOpenId =
+      msg.senderType === 'user' ? msg.senderOpenId : input.originHumanOpenId
+    const creatorName =
+      msg.senderType === 'user' ? input.senderName : input.originHumanName
+    const nowMs = Date.now()
+
+    let saved = this.host.store.topicRepo.upsertTopic({
+      chatId: msg.chatId,
+      topicAnchor: existing?.topicAnchor ?? anchorInfo.topicAnchor,
+      ...(anchorInfo.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
+      ...(anchorInfo.threadId ? { threadId: anchorInfo.threadId } : {}),
+      ownerBotId,
+      ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
+      ...(heuristicTitle ? { title: heuristicTitle, titleSource: 'heuristic' } : {}),
+      status: targetStatus,
+      statusReason: hasPendingInteraction ? 'pending_interaction' : null,
+      ...(creatorOpenId ? { creatorOpenId } : {}),
+      ...(creatorName ? { creatorName } : {}),
+      lastActorBotId: bot.id,
+      lastActorName: bot.name,
+      incrementTurnCount: true,
+      nowMs,
+    })
+    if (!saved) return undefined
+
+    saved = this.adoptInitialTurnReactionIfEligible(saved, input.adoptedReaction)
+
+    const changeKind: TopicChangeKind = !existing
+      ? 'created'
+      : existing.status !== saved.status
+        ? 'status_changed'
+        : 'updated'
+    this.emitChange({
+      kind: changeKind,
+      chatId: saved.chatId,
+      topicAnchor: saved.topicAnchor,
+      topic: saved,
+      ...(existing && existing.status !== saved.status ? { previousStatus: existing.status } : {}),
+      timestampMs: nowMs,
+    })
+
+    await this.syncStatusReaction(saved)
+    return saved
+  }
+
+  private adoptInitialTurnReactionIfEligible(
+    saved: ChatTopicRecord,
+    adopted:
+      | {
+          readonly botId: string
+          readonly messageId: string
+          readonly reactionId: string
+          readonly emojiType: string
+        }
+      | undefined,
+  ): ChatTopicRecord {
+    // If the turn already placed an identical received-reaction on the topic root
+    // message under `ownerBotId`, adopt it directly to avoid redundant Feishu API
+    // calls and prevent turn cleanup from deleting the status reaction.
+    if (
+      !adopted ||
+      saved.statusReactionId ||
+      !saved.rootMessageId ||
+      adopted.botId !== saved.ownerBotId ||
+      adopted.messageId !== saved.rootMessageId ||
+      adopted.emojiType !== TOPIC_STATUS_EMOJI[saved.status]
+    ) {
+      return saved
+    }
+    const ownerBot = this.host.store.getBot(saved.ownerBotId)
+    const ownerGroup = ownerBot ? this.loadEffectiveGroup(ownerBot.id, saved.chatId) : undefined
+    if (!ownerBot || !resolveEffectiveTopicStatusReaction(ownerBot, ownerGroup)) {
+      return saved
+    }
+    return (
+      this.host.store.topicRepo.updateReactionState(saved.chatId, saved.topicAnchor, {
+        reactionId: adopted.reactionId,
+        botId: adopted.botId,
+        emoji: adopted.emojiType,
+      }) ?? saved
+    )
+  }
+
+  /**
+   * Syncs an LLM-generated session title from `SessionTitleGuard` into `chat_topics`
+   * unless the topic already carries a higher-priority `manual` title.
+   */
+  syncGeneratedTitle(sessionId: string, rawTitle: string): ChatTopicRecord | undefined {
+    const cleanSid = sessionId.trim()
+    if (!cleanSid || hasInjectedPromptMarkup(rawTitle)) return undefined
+    const cleanTitle = normalizeTopicTitle(rawTitle)
+    if (!cleanTitle) return undefined
+
+    const existing = this.host.store.topicRepo.findTopicBySession(cleanSid)
+    if (!existing || existing.titleSource === 'manual' || existing.title === cleanTitle) {
+      return existing
+    }
+    const nowMs = Date.now()
+    const updated = this.host.store.topicRepo.updateTitle(
+      existing.chatId,
+      existing.topicAnchor,
+      cleanTitle,
+      'llm',
+      { updatedAtMs: nowMs },
+    )
+    if (!updated) return undefined
+    this.emitChange({
+      kind: 'title_changed',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      previousTitle: existing.title,
+      timestampMs: nowMs,
+    })
+    return updated
+  }
+
+  /**
+   * Manually renames a group topic (`/title`), persisting `titleSource = 'manual'`
+   * and keeping DSH `sessionTitle` and `collab_task_sessions` consistent.
+   */
+  renameTopic(input: {
+    readonly chatId: string
+    readonly botId: string
+    readonly rawTitle: string
+    readonly topicAnchor?: string
+    readonly rootMessageId?: string
+    readonly threadId?: string
+    readonly sessionId?: string
+    readonly createIfMissing?: boolean
+  }): { readonly ok: true; readonly topic: ChatTopicRecord } | { readonly ok: false; readonly error: string } {
+    const cleanTitle = normalizeTopicTitle(input.rawTitle)
+    if (!cleanTitle) {
+      return { ok: false, error: '话题标题不能为空，请提供有效文字。' }
+    }
+
+    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
+      ...(input.topicAnchor ? { topicAnchor: input.topicAnchor } : {}),
+      ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    })
+
+    const nowMs = Date.now()
+    let updated: ChatTopicRecord | undefined
+    if (existing) {
+      updated = this.host.store.topicRepo.updateTitle(
+        existing.chatId,
+        existing.topicAnchor,
+        cleanTitle,
+        'manual',
+        { forceManual: true, updatedAtMs: nowMs },
+      )
+    } else if (input.createIfMissing) {
+      const anchor = input.topicAnchor?.trim() || input.rootMessageId?.trim() || input.threadId?.trim()
+      if (!anchor) {
+        return { ok: false, error: '未找到当前话题上下文，请在具体群聊话题内使用 /title。' }
+      }
+      updated = this.host.store.topicRepo.upsertTopic({
+        chatId: input.chatId,
+        topicAnchor: anchor,
+        ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+        ownerBotId: this.resolveOwnerBotId(input.chatId, input.botId),
+        ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
+        title: cleanTitle,
+        titleSource: 'manual',
+        status: 'active',
+        nowMs,
+      })
+    } else {
+      return { ok: false, error: '未找到当前话题记录，请在具体群聊话题内使用 /title。' }
+    }
+
+    if (!updated) {
+      return { ok: false, error: '更新话题标题失败，请重试。' }
+    }
+
+    const targetSessionId = input.sessionId?.trim() || updated.latestSessionId?.trim()
+    if (targetSessionId) {
+      this.syncExternalSessionTitle(targetSessionId, cleanTitle)
+    }
+
+    this.emitChange({
+      kind: 'title_changed',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      ...(existing ? { previousTitle: existing.title } : {}),
+      timestampMs: nowMs,
+    })
+    return { ok: true, topic: updated }
+  }
+
+  /**
+   * Marks a group topic as `waiting` (`OneSecond`) when an approval or ask-user card
+   * is issued for its session.
+   */
+  async markWaitingBySession(input: {
+    readonly sessionId: string
+    readonly chatId: string
+    readonly chatType?: string
+    readonly replyToMessageId?: string
+    readonly reason: 'approval' | 'ask_user'
+  }): Promise<ChatTopicRecord | undefined> {
+    if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
+    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
+      sessionId: input.sessionId,
+      ...(input.replyToMessageId ? { rootMessageId: input.replyToMessageId } : {}),
+    })
+    if (!existing || existing.status === 'done') return existing
+    if (existing.status === 'waiting') {
+      await this.syncStatusReaction(existing)
+      return existing
+    }
+
+    const nowMs = Date.now()
+    const updated = this.host.store.topicRepo.updateStatus(
+      existing.chatId,
+      existing.topicAnchor,
+      'waiting',
+      {
+        reason: input.reason,
+        updatedAtMs: nowMs,
+      },
+    )
+    if (!updated) return undefined
+    this.emitChange({
+      kind: 'status_changed',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      previousStatus: existing.status,
+      timestampMs: nowMs,
+    })
+    await this.syncStatusReaction(updated)
+    return updated
+  }
+
+  /**
+   * Transitions a `waiting` group topic back to `active` (`OnIt`) once all pending
+   * approvals/questions on its session have settled.
+   */
+  async markActiveAfterInteractionBySession(input: {
+    readonly sessionId: string
+    readonly chatId: string
+    readonly chatType?: string
+  }): Promise<ChatTopicRecord | undefined> {
+    if (this.disposed || this.host.isDisposed?.()) return undefined
+    if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
+    if (this.host.hasPendingInteractionForSession?.(input.sessionId)) {
+      return undefined
+    }
+    const existing = this.host.store.topicRepo.findTopicBySession(input.sessionId, input.chatId)
+    if (!existing || existing.status !== 'waiting') return existing
+
+    const nowMs = Date.now()
+    const updated = this.host.store.topicRepo.updateStatus(
+      existing.chatId,
+      existing.topicAnchor,
+      'active',
+      {
+        reason: null,
+        updatedAtMs: nowMs,
+      },
+    )
+    if (!updated) return undefined
+    this.emitChange({
+      kind: 'status_changed',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      previousStatus: 'waiting',
+      timestampMs: nowMs,
+    })
+    await this.syncStatusReaction(updated)
+    return updated
+  }
+
+  /**
+   * Explicitly marks a group topic as `done` (`DONE`) from `/done` or `/close`.
+   * Idle timeout archival (`sweepIdleBindings`) intentionally never invokes this.
+   */
+  async markDone(input: {
+    readonly chatId: string
+    readonly botId: string
+    readonly topicAnchor?: string
+    readonly rootMessageId?: string
+    readonly threadId?: string
+    readonly sessionId?: string
+    readonly reason?: string
+    readonly createIfMissing?: boolean
+  }): Promise<ChatTopicRecord | undefined> {
+    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
+      ...(input.topicAnchor ? { topicAnchor: input.topicAnchor } : {}),
+      ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    })
+
+    const nowMs = Date.now()
+    let updated: ChatTopicRecord | undefined
+    if (existing) {
+      updated = this.host.store.topicRepo.updateStatus(
+        existing.chatId,
+        existing.topicAnchor,
+        'done',
+        {
+          reason: input.reason ?? 'manual_done',
+          updatedAtMs: nowMs,
+          closedAtMs: nowMs,
+        },
+      )
+    } else if (input.createIfMissing) {
+      const anchor = input.topicAnchor?.trim() || input.rootMessageId?.trim() || input.threadId?.trim()
+      if (!anchor) return undefined
+      updated = this.host.store.topicRepo.upsertTopic({
+        chatId: input.chatId,
+        topicAnchor: anchor,
+        ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+        ownerBotId: this.resolveOwnerBotId(input.chatId, input.botId),
+        ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
+        status: 'done',
+        statusReason: input.reason ?? 'manual_done',
+        nowMs,
+      })
+    }
+
+    if (!updated) return undefined
+    this.emitChange({
+      kind: existing ? 'status_changed' : 'created',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      ...(existing && existing.status !== 'done' ? { previousStatus: existing.status } : {}),
+      timestampMs: nowMs,
+    })
+    await this.syncStatusReaction(updated)
+    return updated
+  }
+
+  saveSummary(
+    chatId: string,
+    topicAnchor: string,
+    summaryText: string,
+  ): ChatTopicRecord | undefined {
+    const nowMs = Date.now()
+    const updated = this.host.store.topicRepo.updateSummary(chatId, topicAnchor, summaryText, nowMs)
+    if (!updated) return undefined
+    this.emitChange({
+      kind: 'summary_updated',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      timestampMs: nowMs,
+    })
+    return updated
+  }
+
+  /**
+   * Serializes root-message status Emoji synchronization per `(chatId, topicAnchor)`
+   * and enforces that only `owner_bot_id` adds the topic status reaction.
+   */
+  syncStatusReaction(topic: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): Promise<void> {
+    if (this.disposed || this.host.isDisposed?.()) return Promise.resolve()
+    const queueKey = `${topic.chatId}:${topic.topicAnchor}`
+    const prev = this.reactionQueues.get(queueKey) ?? Promise.resolve()
+    const next = prev
+      .catch(() => {
+        // Prior reaction error was already logged; continue serialized queue cleanly.
+      })
+      .then(() => this.performReactionSync(topic.chatId, topic.topicAnchor))
+    const tracked = next.finally(() => {
+      if (this.reactionQueues.get(queueKey) === tracked) {
+        this.reactionQueues.delete(queueKey)
+      }
+    })
+    this.reactionQueues.set(queueKey, tracked)
+    return tracked
+  }
+
+  private async performReactionSync(chatId: string, topicAnchor: string): Promise<void> {
+    if (this.disposed || this.host.isDisposed?.()) return
+    const latest = this.host.store.topicRepo.getTopic(chatId, topicAnchor)
+    if (!latest || !latest.rootMessageId) return
+
+    const ownerBot = this.host.store.getBot(latest.ownerBotId)
+    if (!ownerBot) return
+    const ownerGroup = this.loadEffectiveGroup(ownerBot.id, latest.chatId)
+    if (!resolveEffectiveTopicStatusReaction(ownerBot, ownerGroup)) return
+
+    const targetEmoji = TOPIC_STATUS_EMOJI[latest.status]
+    if (
+      latest.statusReactionEmoji === targetEmoji &&
+      latest.statusReactionId &&
+      latest.statusReactionBotId === latest.ownerBotId
+    ) {
+      return
+    }
+
+    const ownerTransport = this.host.getTransport(latest.ownerBotId)
+    if (!ownerTransport) {
+      this.host.ctx.logger?.warn?.(
+        `[workmate][topics] owner bot "${latest.ownerBotId}" transport offline; skipped status emoji ${targetEmoji}`,
+      )
+      return
+    }
+
+    if (latest.statusReactionId) {
+      const oldBotId = latest.statusReactionBotId || latest.ownerBotId
+      const oldTransport = this.host.getTransport(oldBotId) ?? ownerTransport
+      try {
+        await oldTransport.removeReaction(latest.rootMessageId, latest.statusReactionId)
+      } catch (err) {
+        // Graceful degradation: old reaction may already be removed or message recalled.
+        this.host.ctx.logger?.warn?.(
+          `[workmate][topics] removeReaction(${latest.statusReactionEmoji ?? 'unknown'}) failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+
+    let newReactionId: string | undefined
+    try {
+      newReactionId = await ownerTransport.addReaction(latest.rootMessageId, targetEmoji)
+    } catch (err) {
+      // Graceful degradation: permission errors or recalled root messages must never block replies.
+      this.host.ctx.logger?.warn?.(
+        `[workmate][topics] addReaction(${targetEmoji}) failed on root message: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+
+    this.host.store.topicRepo.updateReactionState(latest.chatId, latest.topicAnchor, {
+      reactionId: newReactionId ?? null,
+      botId: newReactionId ? latest.ownerBotId : null,
+      emoji: newReactionId ? targetEmoji : null,
+    })
+  }
+
+  private loadEffectiveGroup(botId: string, chatId: string): LarkGroupConfig | undefined {
+    return typeof this.host.store.getEffectiveGroup === 'function'
+      ? this.host.store.getEffectiveGroup(botId, chatId)
+      : this.host.store.getGroup(botId, chatId)
+  }
+
+  private syncExternalSessionTitle(sessionId: string, cleanTitle: string): void {
+    try {
+      const live = this.host.ctx.agents?.get?.(brandString<SessionId>(sessionId))
+      if (live?.session) {
+        const titleSvc = this.host.ctx.get?.('sessionTitle' as never) as TitleServiceLike | undefined
+        titleSvc?.rename?.(live.session, cleanTitle)
+      }
+    } catch {
+      // Non-fatal side effect: ignore if live session is closing.
+    }
+    try {
+      this.host.store.updateCollabTaskTitleBySessionId?.(sessionId, cleanTitle)
+    } catch {
+      // Non-fatal side effect: keep topic rename intact if collab task table has no row.
+    }
+  }
+}

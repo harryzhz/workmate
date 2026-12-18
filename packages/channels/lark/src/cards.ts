@@ -23,6 +23,7 @@ export interface ReplyCardOptions {
   readonly title?: string
   readonly markdown: string
   readonly bot: LarkBotConfig
+  readonly topicTitle?: string
   readonly modelLabel?: string
   readonly sessionUrl?: string
   readonly template?: 'blue' | 'green' | 'orange' | 'red' | 'grey'

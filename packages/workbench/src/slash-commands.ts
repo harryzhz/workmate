@@ -9,6 +9,7 @@ import {
   resolveEffectiveCotConfig,
   type LarkBotConfig,
   type LarkGroupConfig,
+  type LarkHistoryMessage,
   type ParsedSlashCommand,
 } from '@workmate/channel-lark'
 import type { IssuedConsoleLoginLink } from './console-login.js'
@@ -24,6 +25,8 @@ import {
   isSessionTeamModeEnabled,
   setSessionTeamModeEnabled,
 } from './swarm-mode.js'
+import { handleTopicSlashCommand, syncTopicOnCloseCommand } from './topics/topic-commands.js'
+import type { TopicService } from './topics/topic-service.js'
 import type { LarkSessionBinding } from './types.js'
 
 /** Everything a slash command needs from the bridge, injected to keep it testable. */
@@ -32,9 +35,17 @@ export interface SlashCommandHost {
   readonly store: LarkBridgeStore
   readonly runtimes: RuntimeCatalog
   readonly identity?: MemberIdentityService
+  readonly topics?: TopicService
+  readonly shutdownSignal?: AbortSignal
   unbindRoute(routeKey: string, options?: { archive?: boolean }): Promise<boolean>
   cancelRouteTurns?(input: UserCancelTurnRequest): Promise<UserCancelTurnResult>
   stopTargetPeer?(input: PeerStopRequestInput): Promise<PeerStopResult>
+  listThreadMessages?(
+    botId: string,
+    chatId: string,
+    threadOrRootId: string,
+    limit: number,
+  ): Promise<LarkHistoryMessage[]>
   sessionWebUrl(sessionId: string): string
   issueConsoleLoginLink?(input: {
     readonly botId: string
@@ -51,6 +62,7 @@ export interface SlashCommandInput {
   readonly group?: LarkGroupConfig
   readonly chatId?: string
   readonly chatType?: 'p2p' | 'group' | string
+  readonly messageId?: string
   readonly threadId?: string
   readonly rootId?: string
   readonly parentId?: string
@@ -67,6 +79,7 @@ export interface SlashCommandInput {
     result: UserCancelTurnResult,
   ) => Promise<{ readonly cascadeCancelled?: number } | void> | { readonly cascadeCancelled?: number } | void
   readonly reply: (text: string) => Promise<void>
+  readonly replyCard?: (card: Record<string, unknown>, fallbackText?: string) => Promise<void>
   /** Add a lightweight confirmation reaction to the command message; returns true if accepted. */
   readonly react?: (emojiType: string) => Promise<boolean>
   readonly sendDirectMessage?: (openId: string, text: string) => Promise<void>
@@ -96,7 +109,11 @@ const GROUP_HELP_TEXT = [
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权（链接仅私聊发送）',
   '/new - 归档当前会话并开启新会话',
-  '/close - 关闭并归档当前会话',
+  '/close - 关闭并归档当前会话（群话题同步标为已完成）',
+  '/title [新标题] - 查看或修改当前群话题短标题',
+  '/tasks（或 /topics） [关键词|active|waiting|done|all] - 查看本群话题任务清单卡片',
+  '/summary - 生成当前群话题的结构化回顾卡片（不污染主会话）',
+  '/done - 标记当前群话题已完成并归档会话（后续发言自动重开）',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
   '/cancel（或 /stop） [伙伴名] - 中断当前任务，或在多智能体协作群精准停止指定单个伙伴',
   '（安全限制：运行时 /agent 配置仅允许在 WorkMate 控制台或私聊中修改）',
@@ -356,12 +373,24 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
         '用法：/steer <补充内容>（任务执行中可立即将补充信息发给当前轮次，不中断本轮；也可附带图片或引用消息后发 /steer）',
       )
       return
-    case 'new':
-    case 'close': {
+    case 'new': {
       const existed = await host.unbindRoute(routeKey, { archive: true })
       await reply(existed ? '已归档当前会话，下一条消息将开启新会话。' : '当前没有活跃会话。')
       return
     }
+    case 'close': {
+      const existed = await host.unbindRoute(routeKey, { archive: true })
+      await syncTopicOnCloseCommand(host, input, binding)
+      await reply(existed ? '已归档当前会话，下一条消息将开启新会话。' : '当前没有活跃会话。')
+      return
+    }
+    case 'title':
+    case 'done':
+    case 'tasks':
+    case 'topics':
+    case 'summary':
+      await handleTopicSlashCommand(host, input, binding)
+      return
     case 'status':
       await handleStatusCommand(host, input, binding, liveAgent)
       return

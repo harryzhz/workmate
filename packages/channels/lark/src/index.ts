@@ -177,6 +177,29 @@ export {
   type ReplyPostOptions,
 } from './markdown.js'
 export {
+  IMAGE_FALLBACK_TOPIC_TITLE,
+  TOPIC_FOOTER_TITLE_MAX_WIDTH,
+  TOPIC_STATUS_EMOJI,
+  TOPIC_TITLE_HEURISTIC_MAX_WIDTH,
+  TOPIC_TITLE_MANUAL_MAX_CHARS,
+  buildFeishuThreadAppLink,
+  deriveHeuristicTopicTitle,
+  formatFooterTopicTitle,
+  normalizeTopicTitle,
+  truncateTopicTextByWidth,
+  type TopicStatus,
+  type TopicTitleSource,
+} from './topic-title.js'
+export {
+  buildTopicListCard,
+  buildTopicSummaryCard,
+  formatRelativeTopicTime,
+  type TopicListCardCounts,
+  type TopicListCardItem,
+  type TopicListCardOptions,
+  type TopicSummaryCardOptions,
+} from './topic-cards.js'
+export {
   formatCardReplyFooterMarkdown,
   formatPostReplyFooterMarkdown,
   resolveReplyFooterParts,
@@ -576,6 +599,7 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
+  resolveEffectiveTopicStatusReaction,
   resolveEffectiveWorkingDir,
   resolveEffectiveWorkspaceName,
   toPublicBotView,
