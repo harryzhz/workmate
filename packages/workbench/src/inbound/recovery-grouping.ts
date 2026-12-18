@@ -1,3 +1,10 @@
+import {
+  composeTurnPrompt,
+  type InboundLarkMessage,
+  type RouterHandoffTurn,
+} from '@workmate/channel-lark'
+import type { ImageRefTarget } from '../media-intake.js'
+import type { AgentDecision } from '../session-coordinator.js'
 import type { LarkPendingTurn } from '../types.js'
 
 export interface PendingTurnGroup {
@@ -138,4 +145,133 @@ export function buildSessionRecoveryPlans(
   }
 
   return plans
+}
+
+export interface MergedReplayBatchPayload {
+  readonly mergedMsg: InboundLarkMessage
+  readonly mergedDecision: AgentDecision
+  readonly extraImageTargets: readonly ImageRefTarget[]
+  readonly handoffTurns: readonly RouterHandoffTurn[]
+  readonly totalIntermediateSentCount: number
+  readonly peerCollabFinalRound: boolean
+  readonly batchSourceMsgs: readonly InboundLarkMessage[]
+}
+
+/**
+ * Merges `[...peerItems, item]` in chronological order when a coalesced pending-turn
+ * group falls back to replay recovery, preserving every earlier message's text,
+ * sender/message attribution, mentions, image references, handoff turns, and
+ * final-round collaboration flags.
+ */
+export function mergeReplayPendingBatch(input: {
+  readonly item: LarkPendingTurn & { readonly inboundMsg: InboundLarkMessage }
+  readonly peerItems: readonly LarkPendingTurn[]
+  readonly primaryDecision: AgentDecision
+  readonly resolvePeerDecision?: (
+    msg: InboundLarkMessage,
+  ) => Pick<AgentDecision, 'userText' | 'turnReminders'> | undefined
+}): MergedReplayBatchPayload {
+  const { item, peerItems, primaryDecision, resolvePeerDecision } = input
+  const orderedPeers = [...peerItems].sort((a, b) => a.startedAtMs - b.startedAtMs)
+  const orderedAll: readonly LarkPendingTurn[] = [...orderedPeers, item]
+  const totalIntermediateSentCount = orderedAll.reduce(
+    (sum, m) => sum + (m.intermediateSentCount ?? 0),
+    0,
+  )
+  const peerCollabFinalRound = orderedAll.some((m) => Boolean(m.peerCollabFinalRound))
+  const handoffTurns = orderedAll.flatMap((m) => m.handoffTurns ?? [])
+  const batchSourceMsgs = orderedAll
+    .map((m) => m.inboundMsg)
+    .filter((m): m is InboundLarkMessage => Boolean(m))
+
+  if (orderedPeers.length === 0 || batchSourceMsgs.length <= 1) {
+    return {
+      mergedMsg: item.inboundMsg,
+      mergedDecision: primaryDecision,
+      extraImageTargets: [],
+      handoffTurns,
+      totalIntermediateSentCount,
+      peerCollabFinalRound,
+      batchSourceMsgs,
+    }
+  }
+
+  const extraImageTargets: ImageRefTarget[] = []
+  const seenMentions = new Set<string>()
+  const mergedMentions = [...item.inboundMsg.mentions]
+  for (const m of item.inboundMsg.mentions) {
+    seenMentions.add(m.openId || m.key)
+  }
+
+  const seenReminders = new Set<string>()
+  const mergedReminders: string[] = []
+  const addReminders = (reminders: readonly string[] | undefined) => {
+    for (const r of reminders ?? []) {
+      if (!seenReminders.has(r)) {
+        seenReminders.add(r)
+        mergedReminders.push(r)
+      }
+    }
+  }
+
+  const textLines: string[] = []
+  let entryIdx = 0
+  for (const member of orderedAll) {
+    const memberMsg = member.inboundMsg
+    if (!memberMsg) continue
+    entryIdx += 1
+    let memberText: string
+    if (member === item) {
+      memberText = primaryDecision.userText
+      addReminders(primaryDecision.turnReminders)
+    } else {
+      const peerDecision = resolvePeerDecision?.(memberMsg)
+      addReminders(peerDecision?.turnReminders)
+      memberText =
+        peerDecision?.userText ||
+        memberMsg.text.trim() ||
+        (memberMsg.imageKeys.length > 0 ? '[图片消息]' : '')
+      for (const imageKey of memberMsg.imageKeys) {
+        extraImageTargets.push({ messageId: memberMsg.messageId, imageKey })
+      }
+      for (const mention of memberMsg.mentions) {
+        const key = mention.openId || mention.key
+        if (!seenMentions.has(key)) {
+          seenMentions.add(key)
+          mergedMentions.push(mention)
+        }
+      }
+    }
+    const who = member.senderName || memberMsg.senderOpenId || '成员'
+    textLines.push(
+      `[${entryIdx}] ${who} (message_id="${memberMsg.messageId}"): ${memberText || '[空消息]'}`,
+    )
+  }
+
+  const mergedUserText = [
+    `以下 ${textLines.length} 条同一会话的连续消息在重启恢复时合并重放，请按时间顺序结合全部内容统一处理：`,
+    ...textLines,
+  ].join('\n')
+
+  const mergedMsg: InboundLarkMessage = {
+    ...item.inboundMsg,
+    text: mergedUserText,
+    mentions: mergedMentions,
+  }
+  const mergedDecision: AgentDecision = {
+    ...primaryDecision,
+    turnReminders: mergedReminders,
+    userText: mergedUserText,
+    promptText: composeTurnPrompt(mergedReminders, mergedUserText),
+  }
+
+  return {
+    mergedMsg,
+    mergedDecision,
+    extraImageTargets,
+    handoffTurns,
+    totalIntermediateSentCount,
+    peerCollabFinalRound,
+    batchSourceMsgs,
+  }
 }

@@ -25,6 +25,7 @@ import {
   extractOriginFromSessionEvent,
   extractSenderFromUserMessageEvent,
   formatClockLabel,
+  isToolResultErrorEventData,
   normalizeTokenUsage,
   readHeaderAgentPreset,
   SessionStepReplayCollector,
@@ -1177,8 +1178,8 @@ export class ObservabilityService {
     }
 
     if (event.type === 'tool/result') {
-      const data = event.data as { turn?: number; isError?: boolean; name?: string }
-      if (!data?.isError) return
+      const data = event.data as { turn?: number; name?: string }
+      if (!isToolResultErrorEventData(data)) return
       const attr = this.resolveSessionAttribution(sid, session)
       if (!attr) return
       const modelState = this.resolveLiveSessionModel(sid, session)
@@ -1458,7 +1459,7 @@ export class ObservabilityService {
       }
     }
 
-    if (found) {
+    if (found && found.agentPreset) {
       this.cacheSessionAttr(sessionId, found)
     }
     return found

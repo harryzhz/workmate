@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -1812,4 +1812,75 @@ describe('RuntimeSubscriptionQuotaService (cache, singleflight, dedup, stale, co
     svc.dispose()
     genSvc.dispose()
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'kills start_new_session agy PTY process group and grandchildren on SIGKILL escalation without leaking orphans',
+    async () => {
+      const tmp = makeTempDir('wm-agy-orphan-')
+      const agyPidPath = join(tmp, 'fake-agy.pid')
+      const childPidPath = join(tmp, 'fake-grandchild.pid')
+      const fakeAgyScript = join(tmp, 'fake-agy.sh')
+      // Fake agy ignores SIGTERM and spawns a long-lived grandchild in the same process group.
+      writeFileSync(
+        fakeAgyScript,
+        [
+          '#!/bin/sh',
+          'trap "" TERM INT',
+          `echo $$ > "${agyPidPath}"`,
+          `sleep 60 &`,
+          `echo $! > "${childPidPath}"`,
+          'wait',
+        ].join('\n'),
+        { encoding: 'utf8', mode: 0o700 },
+      )
+      chmodSync(fakeAgyScript, 0o700)
+
+      const isPidAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
+
+      const ac = new AbortController()
+      const probePromise = runAgyStatusLineFallback({
+        agyBinary: fakeAgyScript,
+        env: { ...process.env, HOME: tmp },
+        timeoutMs: 10_000,
+        killGraceMs: 150,
+        signal: ac.signal,
+      })
+
+      // Wait until both fake agy and its grandchild have started and written their PIDs
+      const startDeadline = Date.now() + 5_000
+      while (
+        (!existsSync(agyPidPath) || !existsSync(childPidPath)) &&
+        Date.now() < startDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(existsSync(agyPidPath)).toBe(true)
+      expect(existsSync(childPidPath)).toBe(true)
+
+      const agyPid = Number.parseInt(readFileSync(agyPidPath, 'utf8').trim(), 10)
+      const grandchildPid = Number.parseInt(readFileSync(childPidPath, 'utf8').trim(), 10)
+      expect(agyPid).toBeGreaterThan(0)
+      expect(grandchildPid).toBeGreaterThan(0)
+      expect(isPidAlive(agyPid)).toBe(true)
+      expect(isPidAlive(grandchildPid)).toBe(true)
+
+      // Abort immediately -> Node sends SIGTERM, then escalates to SIGKILL after 150ms grace
+      ac.abort(new Error('quota timeout abort'))
+      await expect(probePromise).rejects.toThrow('quota timeout abort')
+
+      const deathDeadline = Date.now() + 4_000
+      while ((isPidAlive(agyPid) || isPidAlive(grandchildPid)) && Date.now() < deathDeadline) {
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      expect(isPidAlive(agyPid)).toBe(false)
+      expect(isPidAlive(grandchildPid)).toBe(false)
+    },
+  )
 })

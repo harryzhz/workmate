@@ -1152,4 +1152,129 @@ describe('CodexRuntimeClient', () => {
     })
     expect(quotaTimeoutTransport.closed).toBe(true)
   })
+
+  it('interrupts and rejects stalled Codex turns via idle watchdog while refreshing on stream events, widening on open tools, and pausing on approvals', async () => {
+    vi.useFakeTimers()
+    try {
+      // 1. Stalled turn triggers turn/interrupt and rejects with explicit stalled/timed out error
+      const interruptedTurns: Array<Record<string, unknown>> = []
+      const stalledTransport = new MockTransport((msg, t) => {
+        if (msg.method === 'initialize') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else if (msg.method === 'thread/start') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_stall' } } })
+        } else if (msg.method === 'turn/start') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_stall_1' } } })
+        } else if (msg.method === 'turn/interrupt') {
+          interruptedTurns.push((msg.params ?? {}) as Record<string, unknown>)
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+        }
+      })
+
+      const stalledClient = new CodexRuntimeClient({
+        cwd: '/tmp',
+        transportFactory: () => stalledTransport,
+        turnIdleTimeoutMs: 5_000,
+      })
+      await stalledClient.startOrResume()
+      const stalledPromise = stalledClient.runTurn({ text: 'hang forever' })
+      const stalledCatch = stalledPromise.catch((err) => err as Error)
+      await vi.advanceTimersByTimeAsync(5_050)
+      const stallErr = await stalledCatch
+      expect(stallErr).toBeInstanceOf(Error)
+      expect(stallErr.message).toMatch(/stalled\/timed out/i)
+      expect(interruptedTurns).toEqual([{ threadId: 'thr_stall', turnId: 'turn_stall_1' }])
+      await stalledClient.close()
+
+      // 2. Stream notifications refresh timer, active tool widens timeout, approval pauses timer
+      let liveTransport!: MockTransport
+      const activeTransport = new MockTransport((msg, t) => {
+        liveTransport = t
+        if (msg.method === 'initialize') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: {} })
+        } else if (msg.method === 'thread/start') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_active' } } })
+        } else if (msg.method === 'turn/start') {
+          t.emit({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_active_1' } } })
+        }
+      })
+      const activeClient = new CodexRuntimeClient({
+        cwd: '/tmp',
+        transportFactory: () => activeTransport,
+        turnIdleTimeoutMs: 2_000,
+        activeToolIdleTimeoutMs: 10_000,
+      })
+      await activeClient.startOrResume()
+
+      let resolveApproval!: (decision: 'allow-once') => void
+      const approvalPromise = new Promise<'allow-once'>((resolve) => {
+        resolveApproval = resolve
+      })
+
+      const activePromise = activeClient.runTurn(
+        { text: 'stream steadily' },
+        {
+          onApproval: async () => await approvalPromise,
+        },
+      )
+
+      // Advance 1.5s (<2s) and emit delta -> refreshes idle timer
+      await vi.advanceTimersByTimeAsync(1_500)
+      liveTransport.emit({
+        jsonrpc: '2.0',
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thr_active', delta: 'part-1 ' },
+      })
+      await vi.advanceTimersByTimeAsync(1_500)
+      liveTransport.emit({
+        jsonrpc: '2.0',
+        method: 'item/started',
+        params: {
+          threadId: 'thr_active',
+          item: { type: 'commandExecution', id: 'cmd_long_1', command: 'echo hi' },
+        },
+      })
+
+      // Tool open -> timeout widened to 10s; advancing 5s (>2s base) must NOT stall
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      // Interactive approval request pauses idle timer even beyond 10s
+      liveTransport.emit({
+        jsonrpc: '2.0',
+        id: 700,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: 'thr_active', itemId: 'cmd_long_1', command: 'echo hi' },
+      })
+      await vi.advanceTimersByTimeAsync(15_000)
+      resolveApproval('allow-once')
+      await vi.advanceTimersByTimeAsync(10)
+
+      // Close tool and complete turn normally
+      liveTransport.emit({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          threadId: 'thr_active',
+          item: { type: 'commandExecution', id: 'cmd_long_1', command: 'echo hi', exitCode: 0 },
+        },
+      })
+      liveTransport.emit({
+        jsonrpc: '2.0',
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thr_active', delta: 'done' },
+      })
+      liveTransport.emit({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: { threadId: 'thr_active', turn: { id: 'turn_active_1', status: 'completed' } },
+      })
+
+      const result = await activePromise
+      expect(result.status).toBe('completed')
+      expect(result.text).toBe('done')
+      await activeClient.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

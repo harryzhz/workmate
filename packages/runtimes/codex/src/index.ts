@@ -2,6 +2,8 @@ export {
   CodexQuotaProbeError,
   CodexRpcError,
   CodexRuntimeClient,
+  DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS,
+  DEFAULT_TURN_IDLE_TIMEOUT_MS,
   isThreadNotFoundError,
 } from './client.js'
 export {

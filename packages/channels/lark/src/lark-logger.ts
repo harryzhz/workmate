@@ -26,7 +26,33 @@ const KNOWN_ERROR_HINTS: Readonly<Record<string, string>> = {
     '飞书接口触发限流（11232）：请降低短时间内的并发推送频率。',
   '99991400':
     '飞书接口调用频次超限（99991400）：稍后自动重试或降低轮询频率。',
+  '99991403':
+    '飞书接口触发限流（99991403）：稍后自动重试或降低请求频率。',
 }
+
+const LARK_RATE_LIMIT_CODES = new Set(['99991400', '99991403', '11232'])
+const LARK_CARD_FALLBACK_CODES = new Set([
+  '230025',
+  '230028',
+  '230099',
+  '200072',
+  '200621',
+  '300301',
+  '300309',
+  '300317',
+])
+const LARK_CARD_FALLBACK_EXCLUDED_CODES = new Set([
+  '230002',
+  '230006',
+  '230013',
+  '41050',
+  '99991663',
+  '99991664',
+  '99991668',
+  '99991672',
+])
+const LARK_CARD_FALLBACK_MSG_RE =
+  /(?:card|interactive)[\s\S]{0,60}(?:size|limit|exceed|too\s+large|invalid|schema|format|parse|render|content|fail|error|30\s*kb)|(?:content|message|body|payload|size|length)[\s\S]{0,40}(?:exceed(?:s|ed)?|limit|too\s+large|too\s+long|30\s*kb)|schema\s*(?:2\.0|error|invalid|validation)|卡片[\s\S]{0,30}(?:超限|过大|超长|格式|校验|失败|长度|解析)/i
 
 export function explainLarkErrorCode(code: string | number | undefined): string | undefined {
   if (code === undefined || code === null) return undefined
@@ -38,6 +64,46 @@ export function isLarkMessageRecalledError(err: unknown): boolean {
   if (err === undefined || err === null) return false
   const formatted = formatSdkLogArgs([err])
   return formatted.code === '230006'
+}
+
+function hasHttpStatus429(item: unknown): boolean {
+  if (!item || typeof item !== 'object') return false
+  const rec = item as Record<string, unknown>
+  if (rec.status === 429 || rec.statusCode === 429) return true
+  const response =
+    rec.response && typeof rec.response === 'object'
+      ? (rec.response as Record<string, unknown>)
+      : undefined
+  return response?.status === 429 || response?.statusCode === 429
+}
+
+/**
+ * Returns true ONLY when the error represents an explicit Feishu/HTTP rate-limit
+ * rejection (HTTP 429 or Feishu rate-limit codes 99991400 / 99991403 / 11232),
+ * where the gateway definitively rejected the request without delivering a message.
+ */
+export function isLarkRateLimitError(err: unknown): boolean {
+  if (err === undefined || err === null) return false
+  const items = Array.isArray(err) ? err : [err]
+  if (items.some(hasHttpStatus429)) return true
+  const detail = describeLarkApiError(err)
+  return Boolean(detail.code && LARK_RATE_LIMIT_CODES.has(detail.code))
+}
+
+/**
+ * Returns true when sending an interactive card failed due to card payload size
+ * overflow (e.g. >30KB) or card schema/content validation failure, making plain
+ * `post` delivery a safe automatic fallback.
+ */
+export function isLarkCardFallbackError(err: unknown): boolean {
+  if (err === undefined || err === null) return false
+  if (isLarkMessageRecalledError(err) || isLarkRateLimitError(err)) return false
+  const detail = describeLarkApiError(err)
+  if (detail.code) {
+    if (LARK_CARD_FALLBACK_EXCLUDED_CODES.has(detail.code)) return false
+    if (LARK_CARD_FALLBACK_CODES.has(detail.code)) return true
+  }
+  return LARK_CARD_FALLBACK_MSG_RE.test(detail.message)
 }
 
 const REDACT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [

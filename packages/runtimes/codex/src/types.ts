@@ -28,6 +28,8 @@ export interface CodexTurnInput {
   readonly reasoningEffort?: string
   readonly approvalPolicy?: CodexApprovalPolicy
   readonly sandbox?: CodexSandboxMode
+  /** Optional per-turn inactivity timeout (ms) overriding the client default (`<= 0` disables). */
+  readonly idleTimeoutMs?: number
 }
 
 export interface CodexSteerInput {
@@ -129,6 +131,10 @@ export interface CodexRuntimeOptions {
   readonly args?: readonly string[]
   readonly env?: NodeJS.ProcessEnv
   readonly requestTimeoutMs?: number
+  /** Inactivity timeout (ms) for an in-flight turn with no open tool calls (`<= 0` disables). */
+  readonly turnIdleTimeoutMs?: number
+  /** Inactivity timeout (ms) while one or more tool calls or child turns are active. */
+  readonly activeToolIdleTimeoutMs?: number
   readonly clientName?: string
   readonly clientVersion?: string
   readonly logger?: (message: string) => void

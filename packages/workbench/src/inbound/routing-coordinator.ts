@@ -26,6 +26,7 @@ import type { PeerHopTracker } from '../peer/hop-tracker.js'
 import { buildRuntimeConcurrencyKey } from '../runtime-concurrency.js'
 import { bindingHasNativeThread, type AgentDecision } from '../session-coordinator.js'
 import { resolveExistingBindingDecision } from '../session-resume-policy.js'
+import { TRIAGE_AGENT_KEY } from '../storage/observability-repo.js'
 import type { LlmTriageService } from '../triage-service.js'
 import type { LarkSessionBinding } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
@@ -813,6 +814,9 @@ export class TurnRoutingCoordinator {
       trigger: decision.trigger,
       ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
       silenceSource: 'triage',
+      agentPreset: TRIAGE_AGENT_KEY,
+      ...(result.provider ? { provider: result.provider } : {}),
+      ...(result.model ? { model: result.model } : {}),
       ...triageSender,
       kind: 'silent_skip',
       latencyMs: silentLatencyMs,
@@ -897,6 +901,9 @@ export class TurnRoutingCoordinator {
       ...(result.triageSessionId ? { sessionId: result.triageSessionId } : {}),
       trigger: 'triage',
       ...(decision.listenerName ? { listenerName: decision.listenerName } : {}),
+      agentPreset: TRIAGE_AGENT_KEY,
+      ...(result.provider ? { provider: result.provider } : {}),
+      ...(result.model ? { model: result.model } : {}),
       ...triageSender,
       ...chatName,
       kind: 'replied',

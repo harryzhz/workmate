@@ -55,6 +55,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
   protected readonly child: ChildProcess
   private readonly rl: Interface
   private readonly label: string
+  private readonly detachedProcessGroup: boolean
   private readonly readExitDiagnostics?: (ctx: StdioExitDiagnosticContext) => string | undefined
   private readonly messageListeners = new Set<(message: JsonRpcMessage) => void>()
   private readonly closeListeners = new Set<(error?: Error) => void>()
@@ -68,11 +69,13 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     this.readExitDiagnostics = options.readExitDiagnostics
     const needsWindowsShell =
       process.platform === 'win32' && !/\.exe$/i.test(options.command)
+    this.detachedProcessGroup = process.platform !== 'win32'
     this.child = spawn(options.command, [...options.args], {
       cwd,
       env: options.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(this.detachedProcessGroup ? { detached: true } : {}),
       ...(needsWindowsShell ? { shell: true } : {}),
     })
 
@@ -184,6 +187,19 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     this.notifyClosed(undefined)
   }
 
+  private signalChild(signal: NodeJS.Signals): void {
+    const pid = this.child.pid
+    if (this.detachedProcessGroup && pid !== undefined && pid > 0) {
+      try {
+        process.kill(-pid, signal)
+        return
+      } catch {
+        // Process group may already be gone; fall back to direct child signal.
+      }
+    }
+    this.child.kill(signal)
+  }
+
   private terminateChild(): Promise<void> {
     if (this.closePromise) return this.closePromise
     this.closePromise = (async () => {
@@ -205,7 +221,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
         }
         const timer = setTimeout(() => {
           try {
-            this.child.kill('SIGKILL')
+            this.signalChild('SIGKILL')
           } catch {
             // Process already exited.
           }
@@ -214,7 +230,7 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
         timer.unref?.()
         this.child.once('exit', done)
         try {
-          this.child.kill('SIGTERM')
+          this.signalChild('SIGTERM')
         } catch {
           done()
         }

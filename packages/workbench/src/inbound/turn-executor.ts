@@ -9,7 +9,7 @@ import {
   type LarkGroupConfig,
   type RecentContextImageRef,
 } from '@workmate/channel-lark'
-import { InboundMediaCache } from '../media-intake.js'
+import { InboundMediaCache, type ImageRefTarget } from '../media-intake.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
 import {
   buildRuntimeConcurrencyKey,
@@ -45,7 +45,11 @@ import {
   extractOriginHumanFromExecutingContext,
 } from './turn-execution-envelope.js'
 import { createTurnExecutionHooks } from './turn-execution-hooks.js'
-import { attemptMidTurnSteer } from './turn-steer.js'
+import {
+  attemptMidTurnSteer,
+  startQueuedTurnWaitFeedback,
+  type QueuedTurnWaitFeedbackHandle,
+} from './turn-steer.js'
 import {
   disabledCancelSummary,
   isEligibleForNativeCot,
@@ -59,6 +63,18 @@ import {
   type RecoveryRunContext,
   type TurnStateRegistry,
 } from './turn-state-registry.js'
+
+function collectExtraImageTargets(
+  debounced?: DebouncedTurnRunOptions,
+  recovery?: RecoveryRunContext,
+): readonly ImageRefTarget[] | undefined {
+  const fromDebounced = debounced?.extraImageTargets ?? []
+  const fromRecovery = recovery?.extraImageTargets ?? []
+  if (fromDebounced.length === 0 && fromRecovery.length === 0) return undefined
+  if (fromRecovery.length === 0) return fromDebounced
+  if (fromDebounced.length === 0) return fromRecovery
+  return [...fromRecovery, ...fromDebounced]
+}
 
 /**
  * Executes a single inbound Feishu agent turn from pre-acquire triage and session
@@ -371,10 +387,12 @@ export class InboundTurnExecutor {
     let leaderRegistered = false
     let releaseTurnSlot: (() => void) | undefined
     let runtimeLease: ConcurrencyLease | undefined
+    let queueWaitFeedback: QueuedTurnWaitFeedbackHandle | undefined
     let disposeBatchCancel: (() => void) | undefined
     let finishBatch: (() => void) | undefined
     let shouldDisposeEphemeral = false
     let shouldArchiveEphemeral = false
+    const extraImageTargets = collectExtraImageTargets(debounced, recovery)
     let batchItems: readonly QueuedWorkerTurnItem[] = [
       {
         msg,
@@ -382,9 +400,7 @@ export class InboundTurnExecutor {
         activeTurn,
         cancelController: msgCancelController,
         mediaCache,
-        ...(debounced?.extraImageTargets?.length
-          ? { extraImageTargets: debounced.extraImageTargets }
-          : {}),
+        ...(extraImageTargets ? { extraImageTargets } : {}),
         ...(recentContextImages?.length ? { recentContextImages } : {}),
         ...(prefetchedQuote ? { prefetchedQuote } : {}),
         traceId,
@@ -475,6 +491,21 @@ export class InboundTurnExecutor {
       }
 
       slotSessionId = trackedSessionId
+      queueWaitFeedback = startQueuedTurnWaitFeedback({
+        transport,
+        msg,
+        decision: boundDecision,
+        activeTurn,
+        isDisposed: () => this.host.isDisposed(),
+        isAborted: () =>
+          activeTurn.settled ||
+          activeTurn.cancelledByRecall ||
+          activeTurn.cancelledByUser ||
+          Boolean(activeTurn.cancelledByDisable) ||
+          Boolean(cancelGuard.getSelfDisabledScope()) ||
+          cancelGuard.isSelfUserCancelled() ||
+          cancelGuard.isSelfRecalled(),
+      })
       const slotOutcome = await this.acquireSessionBatchSlot({
         bot,
         msg,
@@ -493,10 +524,12 @@ export class InboundTurnExecutor {
         },
       })
       if (slotOutcome.kind === 'follower') {
+        await queueWaitFeedback.stop()
         batchItems = []
         return
       }
       if (slotOutcome.kind === 'aborted') {
+        await queueWaitFeedback.stop()
         batchItems = slotOutcome.orphanedItems
         shouldDisposeEphemeral = slotOutcome.disposeEphemeral
         shouldArchiveEphemeral = slotOutcome.archiveEphemeral
@@ -537,6 +570,7 @@ export class InboundTurnExecutor {
         isBatchCancelled,
         assertBatchNotCancelled,
       })
+      await queueWaitFeedback.stop()
       assertBatchNotCancelled(true)
 
       const syncAcquired = (next: AcquiredAgent): void => {
@@ -618,6 +652,7 @@ export class InboundTurnExecutor {
       shouldDisposeEphemeral = failure.dispose
       shouldArchiveEphemeral = failure.archive
     } finally {
+      await queueWaitFeedback?.stop()
       await this.cleanupBatchTurnResources({
         transport,
         ...(disposeBatchCancel ? { disposeBatchCancel } : {}),
@@ -1204,15 +1239,14 @@ export class InboundTurnExecutor {
           })
         : undefined
 
+    const extraImageTargets = collectExtraImageTargets(debounced, recovery)
     const selfItem: QueuedWorkerTurnItem = {
       msg,
       decision: boundDecision,
       activeTurn,
       cancelController: msgCancelController,
       mediaCache,
-      ...(debounced?.extraImageTargets?.length
-        ? { extraImageTargets: debounced.extraImageTargets }
-        : {}),
+      ...(extraImageTargets ? { extraImageTargets } : {}),
       ...(recentContextImages?.length ? { recentContextImages } : {}),
       ...(prefetchedQuote ? { prefetchedQuote } : {}),
       traceId,
@@ -1521,6 +1555,8 @@ export class InboundTurnExecutor {
       ...(resolvedChatName ? { resolvedChatName } : {}),
       cancelSignal: linkedCancel.signal,
       fallbackOriginForItem: (bi) => (bi === selfItem ? originHuman : undefined),
+      ...(recovery?.originHumanConflict ? { forceOriginHumanConflict: true } : {}),
+      ...(recovery?.batchSourceMsgs?.length ? { extraSourceMsgs: recovery.batchSourceMsgs } : {}),
       resolveCanonicalUnionId: (query) =>
         this.host.identity?.resolveCanonicalMemberId(query).unionId,
     })

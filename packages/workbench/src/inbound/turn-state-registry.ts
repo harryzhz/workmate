@@ -162,6 +162,8 @@ export interface ActiveTurnRecord {
   /** Set when an explicit `/steer` or non-silent mid-turn supplement forbids silencing this turn. */
   silenceForbidden?: boolean
   reactionId?: string
+  /** Set once explicit `/steer` already swapped the message reaction to the queued emoji. */
+  queuedReactionApplied?: boolean
   readonly startedAtMs: number
   readonly transport: LarkBotTransport
   readonly inboundMsg?: InboundLarkMessage
@@ -262,6 +264,12 @@ export interface RecoveryRunContext {
   readonly totalRecoveryAttempts: number
   readonly previousIntermediateSentCount: number
   readonly handoffTurns?: readonly RouterHandoffTurn[]
+  readonly extraImageTargets?: readonly ImageRefTarget[]
+  readonly originHumanConflict?: boolean
+  readonly batchSourceMsgs?: readonly Pick<
+    InboundLarkMessage,
+    'senderType' | 'senderOpenId' | 'senderUnionId'
+  >[]
   readonly peerCollabFinalRound?: boolean
   readonly peerCollabHopIndex?: number
   readonly startedAtMs: number

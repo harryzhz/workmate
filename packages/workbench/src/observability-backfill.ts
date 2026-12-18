@@ -7,6 +7,7 @@ import {
   extractModelSelectionFromEvent,
   extractSenderFromUserMessageEvent,
   inferErrorCodeFromSummary,
+  isToolResultErrorEventData,
   normalizeTokenUsage,
   readHeaderAgentPreset,
   SessionStepReplayCollector,
@@ -899,8 +900,7 @@ export class ObservabilityBackfillRunner {
               })
             }
           } else if (ev.type === 'tool/result') {
-            const data = ev.data as { isError?: boolean }
-            if (data?.isError && (agentPreset || provider || model)) {
+            if (isToolResultErrorEventData(ev.data) && (agentPreset || provider || model)) {
               updates.push({
                 id: `toolerr:${sessionId}:${seq}`,
                 ...(agentPreset ? { agentPreset } : {}),
@@ -1044,12 +1044,12 @@ export class ObservabilityBackfillRunner {
               })
             }
           } else if (ev.type === 'tool/result') {
-            const data = ev.data as { turn?: number; isError?: boolean }
+            const data = ev.data as { turn?: number }
             const stepSender =
               data.turn !== undefined && senderByTurn.has(data.turn)
                 ? senderByTurn.get(data.turn) ?? null
                 : currentSender
-            if (data?.isError && stepSender && (stepSender.senderId || stepSender.senderName)) {
+            if (isToolResultErrorEventData(data) && stepSender && (stepSender.senderId || stepSender.senderName)) {
               updates.push({
                 id: `toolerr:${sessionId}:${seq}`,
                 ...(stepSender.senderId ? { senderId: stepSender.senderId } : {}),

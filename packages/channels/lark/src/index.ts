@@ -140,7 +140,9 @@ export {
   describeLarkApiError,
   explainLarkErrorCode,
   formatSdkLogArgs,
+  isLarkCardFallbackError,
   isLarkMessageRecalledError,
+  isLarkRateLimitError,
   type LarkApiErrorDetail,
   type LarkSdkErrorRecord,
   type LarkSdkLoggerAdapter,
@@ -171,12 +173,14 @@ export {
   type StaleWsLifecyclePhase,
 } from './ws-lifecycle.js'
 export {
+  DEFAULT_LARK_POST_CHUNK_MAX_BYTES,
   buildLarkPostPayload,
   buildReplyPost,
   formatLarkEmotionToken,
   formatMarkdownForLarkCard,
   formatMarkdownForLarkPost,
   resolveLarkEmojiType,
+  splitLarkPostMarkdownChunks,
   type LarkPostPayloadOptions,
   type ReplyPostOptions,
 } from './markdown.js'

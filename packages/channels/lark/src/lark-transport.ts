@@ -34,7 +34,12 @@ import {
   searchLarkUsersWithDirectory,
   type LarkDirectoryHost,
 } from './lark-directory.js'
-import { createLarkSdkLogger, type LarkSdkErrorRecord } from './lark-logger.js'
+import {
+  createLarkSdkLogger,
+  describeLarkApiError,
+  isLarkRateLimitError,
+  type LarkSdkErrorRecord,
+} from './lark-logger.js'
 import {
   extractMessageResources,
   inferLarkUploadFileType,
@@ -81,6 +86,9 @@ export type {
   LarkChatTab,
   UpdateLarkChatTabInput,
 } from './lark-chat-surface.js'
+
+const SEND_REPLY_RATE_LIMIT_DELAYS_MS: readonly number[] = [500, 1500]
+const SEND_REPLY_RATE_LIMIT_JITTER_MS = 250
 
 function assertLarkApiResponseOk(res: unknown, action: string): void {
   if (!res || typeof res !== 'object') return
@@ -1148,16 +1156,40 @@ export class LarkBotTransport {
       ? JSON.stringify(options.card)
       : JSON.stringify(options.post ?? buildLarkPostPayload(options.text ?? ''))
 
-    if (options.replyToMessageId && options.replyMode !== 'chat') {
-      const res = await this.client.im.message.reply({
-        path: { message_id: options.replyToMessageId },
+    const performSend = async (): Promise<SendLarkReplyResult> => {
+      if (options.replyToMessageId && options.replyMode !== 'chat') {
+        const res = await this.client.im.message.reply({
+          path: { message_id: options.replyToMessageId },
+          data: {
+            msg_type: msgType,
+            content,
+            reply_in_thread: options.replyMode === 'new-topic',
+          },
+        })
+        assertLarkApiResponseOk(res, 'sendReply')
+        const data = (
+          res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
+        )?.data
+        this.recordSentMessageId(data?.message_id)
+        return {
+          messageId: data?.message_id,
+          rootId: data?.root_id,
+          threadId: data?.thread_id,
+        }
+      }
+
+      const res = await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
         data: {
+          receive_id: options.chatId,
           msg_type: msgType,
           content,
-          reply_in_thread: options.replyMode === 'new-topic',
         },
       })
-      const data = (res as { data?: { message_id?: string; root_id?: string; thread_id?: string } })?.data
+      assertLarkApiResponseOk(res, 'sendReply')
+      const data = (
+        res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
+      )?.data
       this.recordSentMessageId(data?.message_id)
       return {
         messageId: data?.message_id,
@@ -1166,20 +1198,35 @@ export class LarkBotTransport {
       }
     }
 
-    const res = await this.client.im.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: {
-        receive_id: options.chatId,
-        msg_type: msgType,
-        content,
-      },
-    })
-    const data = (res as { data?: { message_id?: string; root_id?: string; thread_id?: string } })?.data
-    this.recordSentMessageId(data?.message_id)
-    return {
-      messageId: data?.message_id,
-      rootId: data?.root_id,
-      threadId: data?.thread_id,
+    return await this.runWithRateLimitRetry(performSend, options.chatId)
+  }
+
+  private async runWithRateLimitRetry<T>(
+    operation: () => Promise<T>,
+    chatId: string,
+  ): Promise<T> {
+    let attempt = 0
+    while (true) {
+      try {
+        return await operation()
+      } catch (err) {
+        if (!isLarkRateLimitError(err) || attempt >= SEND_REPLY_RATE_LIMIT_DELAYS_MS.length) {
+          throw err
+        }
+        const baseDelay = SEND_REPLY_RATE_LIMIT_DELAYS_MS[attempt]!
+        const jitter = Math.floor(Math.random() * SEND_REPLY_RATE_LIMIT_JITTER_MS)
+        const delayMs = baseDelay + jitter
+        const detail = describeLarkApiError(err)
+        attempt += 1
+        this.log(
+          'warn',
+          `sendReply rate-limited (chat=${chatId}, code=${detail.code ?? '429'}, attempt=${attempt}/${SEND_REPLY_RATE_LIMIT_DELAYS_MS.length}), retrying in ${delayMs}ms`,
+        )
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delayMs)
+          timer.unref?.()
+        })
+      }
     }
   }
 

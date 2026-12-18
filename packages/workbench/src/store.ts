@@ -23,6 +23,7 @@ import {
 } from '@workmate/channel-lark'
 import { summarizeBotRole } from './peer/helpers.js'
 import { LocalPeerOpenIdCache } from './peer/local-peer-openid-cache.js'
+import { inferErrorCodeFromSummary } from './observability-event-parsers.js'
 import type {
   ObservabilityWindow,
   TelemetrySenderProfileRecord,
@@ -79,6 +80,7 @@ import {
 } from './storage/memory-repo.js'
 import {
   ObservabilityRepo,
+  TRIAGE_AGENT_KEY,
   type ObservabilityRepoAggregate,
 } from './storage/observability-repo.js'
 import {
@@ -987,6 +989,7 @@ export class LarkBridgeStore {
     readonly provider?: string
     readonly model?: string
     readonly errorCode?: string
+    readonly errorSummary?: string
     readonly kind: 'inbound' | 'replied' | 'listener' | 'silent_skip' | 'ignored' | 'error'
     readonly latencyMs?: number
     readonly queueWaitMs?: number
@@ -1024,7 +1027,11 @@ export class LarkBridgeStore {
     let agentPreset = input.agentPreset?.trim() ?? ''
     let provider = input.provider?.trim() ?? ''
     let model = input.model?.trim() ?? ''
-    if ((recordKind === 'turn' || recordKind === 'proactive') && (!agentPreset || !model)) {
+    if (
+      (recordKind === 'turn' || recordKind === 'proactive') &&
+      agentPreset !== TRIAGE_AGENT_KEY &&
+      (!agentPreset || !model)
+    ) {
       if (input.sessionId) {
         const binding = this.runtimeRepo.getBindingBySessionId(input.sessionId)
         if (binding) {
@@ -1044,6 +1051,14 @@ export class LarkBridgeStore {
       }
     }
 
+    const resolvedErrorCode =
+      outcome === 'error'
+        ? input.errorCode?.trim() ||
+          (input.errorSummary?.trim()
+            ? inferErrorCodeFromSummary(input.errorSummary)
+            : 'turn_error')
+        : input.errorCode?.trim() || ''
+
     this.observabilityRepo.recordUsageEvent({
       id: `metric:${ts}:${randomUUID()}`,
       timestampMs: ts,
@@ -1061,7 +1076,7 @@ export class LarkBridgeStore {
       ...(agentPreset ? { agentPreset } : {}),
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
-      ...(input.errorCode ? { errorCode: input.errorCode } : {}),
+      ...(resolvedErrorCode ? { errorCode: resolvedErrorCode } : {}),
       outcome,
       ...(input.latencyMs !== undefined ? { latencyMs: input.latencyMs } : {}),
       ...(input.queueWaitMs !== undefined ? { queueWaitMs: input.queueWaitMs } : {}),

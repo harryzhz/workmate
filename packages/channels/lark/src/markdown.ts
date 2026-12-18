@@ -408,3 +408,77 @@ export function buildReplyPost(options: ReplyPostOptions): Record<string, unknow
     footer: options,
   })
 }
+
+export const DEFAULT_LARK_POST_CHUNK_MAX_BYTES = 12_000
+
+function sliceStringByUtf8Bytes(input: string, maxBytes: number): string[] {
+  const parts: string[] = []
+  let current = ''
+  let currentBytes = 0
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (current && currentBytes + chBytes > maxBytes) {
+      parts.push(current)
+      current = ch
+      currentBytes = chBytes
+    } else {
+      current += ch
+      currentBytes += chBytes
+    }
+  }
+  if (current) parts.push(current)
+  return parts
+}
+
+/**
+ * Splits oversized markdown into UTF-8 byte-bounded chunks suitable for plain
+ * Feishu `post` messages, preferring paragraph (`\n\n`) and line (`\n`) boundaries
+ * and never splitting UTF-16 surrogate pairs.
+ */
+export function splitLarkPostMarkdownChunks(
+  markdown: string,
+  maxUtf8Bytes = DEFAULT_LARK_POST_CHUNK_MAX_BYTES,
+): string[] {
+  const normalized = trimInvisibleText(normalizeLineEndings(markdown))
+  if (!normalized) return []
+  const limit = Math.max(512, Math.floor(maxUtf8Bytes))
+  if (Buffer.byteLength(normalized, 'utf8') <= limit) return [normalized]
+
+  const chunks: string[] = []
+  let current = ''
+  const flush = () => {
+    const clean = current.trim()
+    if (clean) chunks.push(clean)
+    current = ''
+  }
+  const appendSegment = (segment: string, sep: string) => {
+    const candidate = current ? `${current}${sep}${segment}` : segment
+    if (Buffer.byteLength(candidate, 'utf8') <= limit) {
+      current = candidate
+      return
+    }
+    flush()
+    if (Buffer.byteLength(segment, 'utf8') <= limit) {
+      current = segment
+      return
+    }
+    if (sep === '\n\n' && segment.includes('\n')) {
+      for (const line of segment.split('\n')) {
+        appendSegment(line, '\n')
+      }
+      return
+    }
+    const sliced = sliceStringByUtf8Bytes(segment, limit)
+    for (let i = 0; i < sliced.length - 1; i += 1) {
+      const piece = sliced[i]!.trim()
+      if (piece) chunks.push(piece)
+    }
+    current = sliced[sliced.length - 1] ?? ''
+  }
+
+  for (const paragraph of normalized.split(/\n{2,}/)) {
+    appendSegment(paragraph, '\n\n')
+  }
+  flush()
+  return chunks
+}

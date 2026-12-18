@@ -64,15 +64,26 @@ export function normalizeTokenUsage(usage?: TokenUsage): NormalizedTokenUsage {
 
 export function inferErrorCodeFromSummary(summary: string): string {
   const s = summary.toLowerCase()
-  if (/timeout|timed?\s*out|超时/.test(s)) return 'timeout'
-  if (/429|rate[\s_-]?limit|限流|频控|quota/.test(s)) return 'rate_limited'
+  if (/timeout|timed?\s*out|超时|stall(?:ed)?/.test(s)) return 'timeout'
+  if (/429|rate[\s_-]?limit|9999140[03]|11232|限流|频控|quota/.test(s)) return 'rate_limited'
   if (/401|403|auth|权限|鉴权|token/.test(s)) return 'auth_error'
   if (/5\d\d|unavailable|overloaded|网关/.test(s)) return 'upstream_5xx'
   if (/econn|enotfound|network|socket|fetch failed|连接|网络/.test(s)) return 'network_error'
   if (/230006|撤回|recall/.test(s)) return 'message_recalled'
   if (/中断|abort|取消|停止/.test(s)) return 'turn_aborted'
+  if (/投递失败|推送失败|发送失败|deliver(?:y)?[\s_-]?error|sendreply/.test(s)) return 'delivery_error'
   if (/分流|triage/.test(s)) return 'triage_fallback'
   return 'turn_error'
+}
+
+export function isToolResultErrorEventData(data: unknown): boolean {
+  if (!data || typeof data !== 'object') return false
+  const rec = data as {
+    readonly isError?: unknown
+    readonly error?: unknown
+    readonly message?: { readonly isError?: unknown } | null
+  }
+  return Boolean(rec.isError || rec.message?.isError || rec.error)
 }
 
 export function formatClockLabel(ms: number): string {
@@ -318,8 +329,8 @@ export class SessionStepReplayCollector {
         toolCalls,
       })
     } else if (ev.type === 'tool/result') {
-      const data = ev.data as { turn?: number; isError?: boolean }
-      if (!data?.isError) return true
+      const data = ev.data as { turn?: number }
+      if (!isToolResultErrorEventData(data)) return true
       const stepSender = resolveSender(data.turn)
       const ts = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : Date.now()
       this.batch.push({
