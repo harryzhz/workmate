@@ -38,7 +38,18 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/lifecycle/drain',
-    policy: 'owner_or_operator',
+    policy: 'console_admin_destructive_or_operator',
+    destructiveApproval: ({ request }) => {
+      const body = bodyRecord(request.body)
+      const reason =
+        typeof body.reason === 'string' && body.reason.trim()
+          ? `（原因：${body.reason.trim()}）`
+          : ''
+      return {
+        toolName: 'console-admin:lifecycle-drain',
+        reason: `暂停 WorkMate 飞书入站并排空在途任务${reason}`,
+      }
+    },
     handler: async ({ manager, request }) => {
       const body = bodyRecord(request.body)
       const reason = typeof body.reason === 'string' ? body.reason.trim() : undefined
@@ -57,7 +68,7 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/lifecycle/resume-intake',
-    policy: 'owner_or_operator',
+    policy: 'console_admin_or_operator',
     handler: async ({ manager }) => {
       const status = await manager.cancelDrain()
       return ok({ ok: true, ...status })
@@ -162,7 +173,7 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/observability/checkpoint',
-    policy: 'owner_or_operator',
+    policy: 'console_admin_or_operator',
     handler: ({ manager }) => {
       const result = manager.store.checkpointWal({ mode: 'TRUNCATE' })
       const stats = manager.store.getStorageStats()
@@ -206,7 +217,18 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/plugins/update/force',
-    policy: 'owner_or_operator',
+    policy: 'console_admin_destructive_or_operator',
+    destructiveApproval: ({ request }) => {
+      const body = bodyRecord(request.body)
+      const opId =
+        typeof body.operationId === 'string' && body.operationId.trim()
+          ? `（${body.operationId.trim()}）`
+          : ''
+      return {
+        toolName: 'console-admin:plugin-update-force',
+        reason: `跳过排空等待并强制继续插件热更新${opId}`,
+      }
+    },
     handler: ({ manager, request }) => {
       const body = bodyRecord(request.body)
       const operationId =
@@ -220,7 +242,18 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/plugins/update',
-    policy: 'owner_or_operator',
+    policy: 'console_admin_destructive_or_operator',
+    destructiveApproval: ({ request }) => {
+      const body = bodyRecord(request.body)
+      const target =
+        typeof body.target === 'string' && body.target.trim() ? body.target.trim() : 'all'
+      const version =
+        typeof body.version === 'string' && body.version.trim() ? `@${body.version.trim()}` : ''
+      return {
+        toolName: 'console-admin:plugin-update',
+        reason: `执行 WorkMate 插件热更新（target=${target}${version}）`,
+      }
+    },
     handler: async ({ manager, request }) => {
       const body = bodyRecord(request.body)
       const rawTarget = typeof body.target === 'string' ? body.target.trim().toLowerCase() : 'all'

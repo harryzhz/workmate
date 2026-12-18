@@ -14,6 +14,7 @@ const SLASH_COMMANDS = new Set([
   'agent',
   'auth',
   'console',
+  'admin-cli',
   'cot',
   'help',
 ])

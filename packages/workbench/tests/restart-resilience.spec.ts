@@ -584,7 +584,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
       principalKind: 'cli',
     })
     expect(cliDrain.status).toBe(403)
-    expect((cliDrain.payload as { error?: string }).error).toBe('owner_or_operator_required')
+    expect((cliDrain.payload as { code?: string }).code).toBe('admin_cli_session_required')
 
     // 2. Start an in-flight turn, then initiate operator drain with wait=true.
     const turnPromise = manager.inbound.handleInbound(

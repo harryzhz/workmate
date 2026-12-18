@@ -4,7 +4,10 @@ import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import { PeerCollabError } from '../peer/collab-service.js'
 import type { CreateCollabTeamInput, CreateCollabTeamMemberInput } from '../peer/team-builder.js'
 import type { PendingPeerHandoffFile } from '../peer/types.js'
-import { checkAdminCliBotPrivilegeEscalation } from './admin-cli-guard.js'
+import {
+  requireDestructiveAdminCliApproval,
+  resolveAdminCliBotPrivilegeApproval,
+} from './admin-cli-guard.js'
 import {
   UPLOAD_MAX_BODY_BYTES,
   bodyRecord,
@@ -51,9 +54,17 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
     handler: async ({ manager, request, auth }) => {
       try {
         const body = bodyRecord(request.body)
-        if (auth.isAdminCliSession) {
-          const denied = checkAdminCliBotPrivilegeEscalation(undefined, body)
-          if (denied) return denied
+        if (auth.isAdminCliSession && auth.adminCli) {
+          const approval = resolveAdminCliBotPrivilegeApproval(undefined, body)
+          if (approval) {
+            const denied = await requireDestructiveAdminCliApproval(
+              manager,
+              auth.adminCli,
+              approval,
+              request.signal,
+            )
+            if (denied) return denied
+          }
         }
         const defaultWorkingDir =
           typeof body.defaultWorkingDir === 'string' ? body.defaultWorkingDir.trim() : ''

@@ -486,15 +486,19 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
     }
   })
 
-  it('falls back to ext:<ANTIGRAVITY_CONVERSATION_ID> in lark-bridge CLI, sends cross-check header, and enforces pooled in-session guards', async () => {
+  it('falls back to ext:<ANTIGRAVITY_CONVERSATION_ID> in lark-bridge CLI, sends cross-check header, and keeps operator-token out of Agent sessions', async () => {
     const dir = makeTempDir('lark-cli-ext-')
-    const receivedRequests: Array<{ url: string; extHeader?: string }> = []
+    const receivedRequests: Array<{ url: string; extHeader?: string; opHeader?: string }> = []
     const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       receivedRequests.push({
         url: req.url ?? '',
         extHeader:
           typeof req.headers[EXTERNAL_SESSION_ID_HEADER] === 'string'
             ? req.headers[EXTERNAL_SESSION_ID_HEADER]
+            : undefined,
+        opHeader:
+          typeof req.headers['x-workmate-operator'] === 'string'
+            ? req.headers['x-workmate-operator']
             : undefined,
       })
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -526,6 +530,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
       expect(receivedRequests.at(-1)).toEqual({
         url: '/api/workmate/agent/context?sessionId=ext%3Aconv-uuid-123',
         extHeader: 'conv-uuid-123',
+        opHeader: undefined,
       })
 
       // 2. Ambient DSH_SESSION_ID + ANTIGRAVITY_CONVERSATION_ID sends BOTH so server can detect cross-route mismatch
@@ -539,6 +544,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
       expect(receivedRequests.at(-1)).toEqual({
         url: '/api/workmate/agent/context?sessionId=session-explicit-9',
         extHeader: 'conv-uuid-123',
+        opHeader: undefined,
       })
 
       // 3. Explicit --session flag skips ambient external header override
@@ -552,20 +558,44 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
       expect(receivedRequests.at(-1)).toEqual({
         url: '/api/workmate/agent/context?sessionId=session-manual-7',
         extHeader: undefined,
+        opHeader: undefined,
       })
 
-      // 4. In-session guard blocks plugin update and lifecycle drain under DSH_IN_AGENT_SESSION=1
-      await expect(
-        execFileAsync(process.execPath, [cliEntryPath, 'plugin', 'update'], {
-          env: { ...baseEnv, DSH_IN_AGENT_SESSION: '1' },
-        }),
-      ).rejects.toThrow(/拒绝在活跃 Agent 会话内直接热更新插件/)
+      // 4. In-session plugin update (--no-wait) and lifecycle drain forward to server via Admin CLI session headers
+      //    WITHOUT attaching x-workmate-operator (even if WORKMATE_OPERATOR_TOKEN is present in env),
+      //    while `plugin update --detached` remains strictly blocked inside Agent sessions.
+      await execFileAsync(process.execPath, [cliEntryPath, 'plugin', 'update', '--no-wait'], {
+        env: {
+          ...baseEnv,
+          DSH_IN_AGENT_SESSION: '1',
+          ANTIGRAVITY_CONVERSATION_ID: 'conv-uuid-123',
+          WORKMATE_OPERATOR_TOKEN: 'op_should_never_be_sent',
+        },
+      })
+      expect(receivedRequests.at(-1)).toEqual({
+        url: '/api/workmate/plugins/update',
+        extHeader: 'conv-uuid-123',
+        opHeader: undefined,
+      })
+
+      await execFileAsync(process.execPath, [cliEntryPath, 'lifecycle', 'drain'], {
+        env: {
+          ...baseEnv,
+          ANTIGRAVITY_CONVERSATION_ID: 'conv-uuid-123',
+          WORKMATE_OPERATOR_TOKEN: 'op_should_never_be_sent',
+        },
+      })
+      expect(receivedRequests.at(-1)).toEqual({
+        url: '/api/workmate/lifecycle/drain',
+        extHeader: 'conv-uuid-123',
+        opHeader: undefined,
+      })
 
       await expect(
-        execFileAsync(process.execPath, [cliEntryPath, 'lifecycle', 'drain'], {
-          env: { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: 'conv-uuid-123' },
+        execFileAsync(process.execPath, [cliEntryPath, 'plugin', 'update', '--detached'], {
+          env: { ...baseEnv, DSH_IN_AGENT_SESSION: '1' },
         }),
-      ).rejects.toThrow(/拒绝在 Agent 会话内直接变更桥接排空状态/)
+      ).rejects.toThrow(/禁止使用 --detached 绕过管理员审批卡片/)
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
     }

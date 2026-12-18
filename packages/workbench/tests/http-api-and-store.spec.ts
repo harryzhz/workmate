@@ -1012,11 +1012,6 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     // 2. Pure operator token is blocked fail-closed from strictly owner-only and business CLI endpoints
     const operatorBlockedCases: Array<{ method: string; url: string; body?: unknown }> = [
-      { method: 'GET', url: '/api/workmate/fs/dirs' },
-      { method: 'POST', url: '/api/workmate/fs/dirs', body: { parentPath: validDir, name: 'x' } },
-      { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
-      { method: 'POST', url: '/api/workmate/approvals/app-1/decide', body: { decision: 'allow_once' } },
-      { method: 'POST', url: '/api/workmate/questions/q-1/answer', body: { skip: true } },
       { method: 'POST', url: '/api/workmate/desktop/open-ack', body: {} },
       { method: 'GET', url: '/api/workmate/bots' },
       { method: 'POST', url: '/api/workmate/agent/send', body: { text: 'blocked' } },
@@ -1029,11 +1024,6 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
 
     // 3. Strictly owner-only endpoints block viewer AND CLI+operator dual headers
     const strictOwnerOnlyCases: Array<{ method: string; url: string; body?: unknown; expectedError?: string }> = [
-      { method: 'GET', url: '/api/workmate/fs/dirs' },
-      { method: 'POST', url: '/api/workmate/fs/dirs', body: { parentPath: validDir, name: 'x' } },
-      { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
-      { method: 'POST', url: '/api/workmate/approvals/app-1/decide', body: { decision: 'allow_once' }, expectedError: '仅控制台 Owner 可在网页端直接审批高危操作' },
-      { method: 'POST', url: '/api/workmate/questions/q-1/answer', body: { skip: true }, expectedError: '仅控制台 Owner 可在网页端直接回复交互提问' },
       { method: 'POST', url: '/api/workmate/desktop/open-ack', body: {}, expectedError: 'owner_session_required' },
     ]
     for (const c of strictOwnerOnlyCases) {
@@ -1047,8 +1037,23 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     }
 
     // 4. Console-admin endpoints block viewer and unbound CLI bearer tokens fail-closed
-    const consoleAdminCases: Array<{ method: string; url: string; body?: unknown }> = [
+    const consoleAdminCases: Array<{ method: string; url: string; body?: unknown; expectedViewerError?: string }> = [
       { method: 'GET', url: '/api/workmate/auth/status' },
+      { method: 'GET', url: '/api/workmate/fs/dirs' },
+      { method: 'POST', url: '/api/workmate/fs/dirs', body: { parentPath: validDir, name: 'x' } },
+      { method: 'POST', url: '/api/workmate/reminders/rem-1/approve' },
+      {
+        method: 'POST',
+        url: '/api/workmate/approvals/app-1/decide',
+        body: { decision: 'allow_once' },
+        expectedViewerError: '仅控制台 Owner、本机宿主机终端或已授权管理员 CLI 可审批高危操作',
+      },
+      {
+        method: 'POST',
+        url: '/api/workmate/questions/q-1/answer',
+        body: { skip: true },
+        expectedViewerError: '仅控制台 Owner、本机宿主机终端或已授权管理员 CLI 可回复交互提问',
+      },
       { method: 'POST', url: '/api/workmate/bots', body: { name: 'X', larkAppId: 'cli_x', larkAppSecret: 's', defaultWorkingDir: validDir } },
       { method: 'POST', url: '/api/workmate/bots/auto-create', body: {} },
       { method: 'POST', url: '/api/workmate/bots/import-existing', body: {} },
@@ -1067,7 +1072,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     for (const c of consoleAdminCases) {
       const viewerRes = await invokeHandler(handler, c)
       expect(viewerRes.status, `viewer ${c.method} ${c.url}`).toBe(403)
-      expect(viewerRes.json.error).toBe('owner_web_session_required')
+      expect(viewerRes.json.error).toBe(c.expectedViewerError ?? 'owner_web_session_required')
 
       const cliRes = await invokeHandler(handler, { ...c, headers: cliOnlyHeaders })
       expect(cliRes.status, `cli ${c.method} ${c.url}`).toBe(403)
@@ -1385,6 +1390,8 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
       expect(manualRes.status).toBe(201)
       expect(manualRes.json.bot).toMatchObject({
         id: 'bot-manual-creator',
+        adminCliControlEnabled: true,
+        adminUsersInitialized: true,
         adminUsers: ['ou_creator_manual'],
         adminUserProfiles: [
           {
@@ -1545,6 +1552,107 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
           email: 'alex@example.com',
         },
       ])
+
+      // 6. Legacy bot backfill: existing bot with adminUsers=[] and adminUsersInitialized=undefined
+      //    auto-backfills creator admin on sync-profile, while preserving manual clear afterward
+      creatorByAppId['cli_legacy_backfill'] = 'ou_creator_manual'
+      store.upsertBot({
+        id: 'bot-legacy-backfill',
+        name: 'LegacyBackfillBot',
+        larkAppId: 'cli_legacy_backfill',
+        larkAppSecret: 'sec_legacy_1',
+        defaultWorkingDir: validDir,
+        adminUsers: [],
+      })
+      expect(store.getBot('bot-legacy-backfill')?.adminUsersInitialized).toBeUndefined()
+      await invokeHandler(handler, {
+        method: 'POST',
+        url: '/api/workmate/bots/bot-legacy-backfill/sync-profile',
+      })
+      expect(store.getBot('bot-legacy-backfill')).toMatchObject({
+        adminUsers: ['ou_creator_manual'],
+        adminUsersInitialized: true,
+      })
+
+      // 7. POST /bots retries profile fetch once if start() hit a transient fetch error
+      let flakyCalls = 0
+      creatorByAppId['cli_flaky_retry'] = 'ou_creator_manual'
+      fetchProfileSpy.mockImplementation(async function (this: LarkBotTransport) {
+        const appId = this.state.larkAppId
+        if (appId === 'cli_flaky_retry') {
+          flakyCalls += 1
+          if (flakyCalls === 1) {
+            throw new Error('transient network timeout')
+          }
+        }
+        const creatorOpenId = creatorByAppId[appId]
+        return {
+          openId: `ou_bot_${appId}`,
+          name: this.state.name,
+          avatarUrl: 'https://example.com/bot.png',
+          description: 'desc',
+          ...(creatorOpenId ? { creatorOpenId } : {}),
+        }
+      })
+      startSpy.mockImplementation(async function (this: LarkBotTransport) {
+        try {
+          const profile = await this.fetchBotProfile()
+          const cbs = (this as unknown as { callbacks?: { onBotProfile?: (p: typeof profile) => void } })
+            .callbacks
+          cbs?.onBotProfile?.(profile)
+        } catch {
+          // Simulate transport swallowing transient startup profile error
+        }
+      })
+      const retryRes = await invokeHandler(handler, {
+        method: 'POST',
+        url: '/api/workmate/bots',
+        body: {
+          id: 'bot-flaky-retry',
+          name: 'FlakyRetryBot',
+          larkAppId: 'cli_flaky_retry',
+          larkAppSecret: 'sec_flaky_1',
+          defaultWorkingDir: validDir,
+          adminUsers: [],
+        },
+      })
+      expect(retryRes.status).toBe(201)
+      expect(flakyCalls).toBeGreaterThanOrEqual(2)
+      expect((retryRes.json.bot as Record<string, unknown>).adminUsers).toEqual(['ou_creator_manual'])
+
+      // 8. Missing application:application:self_info permission records audit event WITHOUT locking adminUsersInitialized
+      creatorByAppId['cli_no_perm'] = undefined
+      const noPermRes = await invokeHandler(handler, {
+        method: 'POST',
+        url: '/api/workmate/bots',
+        body: {
+          id: 'bot-no-perm',
+          name: 'NoPermBot',
+          larkAppId: 'cli_no_perm',
+          larkAppSecret: 'sec_noperm_1',
+          defaultWorkingDir: validDir,
+          adminUsers: [],
+        },
+      })
+      expect(noPermRes.status).toBe(201)
+      expect(store.getBot('bot-no-perm')?.adminUsers).toEqual([])
+      expect(store.getBot('bot-no-perm')?.adminUsersInitialized).toBeUndefined()
+      expect(
+        store
+          .listEvents(50)
+          .some((e) => e.botId === 'bot-no-perm' && e.summary.includes('application:application:self_manage')),
+      ).toBe(true)
+
+      // Once permission is granted, later sync-profile succeeds in auto-backfilling creator admin
+      creatorByAppId['cli_no_perm'] = 'ou_creator_manual'
+      await invokeHandler(handler, {
+        method: 'POST',
+        url: '/api/workmate/bots/bot-no-perm/sync-profile',
+      })
+      expect(store.getBot('bot-no-perm')).toMatchObject({
+        adminUsers: ['ou_creator_manual'],
+        adminUsersInitialized: true,
+      })
     } finally {
       fetchProfileSpy.mockRestore()
       resolveEmailSpy.mockRestore()

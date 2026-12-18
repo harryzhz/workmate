@@ -7,6 +7,7 @@ export async function handleReminderCommand({
   flags,
   sessionId,
   apiRequest,
+  adminHeaders,
   optionalOperatorHeaders,
   parseMentions,
   printJson,
@@ -103,6 +104,21 @@ export async function handleReminderCommand({
     return
   }
 
+  if (sub === 'approve') {
+    const reminderId = positionals[2]
+    if (!reminderId) throw new Error('用法：workmate reminder approve <reminderId>')
+    const data = await apiRequest(
+      endpoint,
+      'POST',
+      `/reminders/${encodeURIComponent(reminderId)}/approve`,
+      undefined,
+      adminHeaders(),
+      { retryOnReload: false },
+    )
+    printJson(data)
+    return
+  }
+
   if (sub === 'cancel' || sub === 'run') {
     const reminderId = positionals[2]
     if (!reminderId) throw new Error(`用法：workmate reminder ${sub} <reminderId>`)
@@ -133,5 +149,7 @@ export async function handleReminderCommand({
     return
   }
 
-  throw new Error(`未知的 reminder 子命令 "${sub}"（支持 list | create | update | cancel | run | delete）`)
+  throw new Error(
+    `未知的 reminder 子命令 "${sub}"（支持 list | create | update | approve | cancel | run | delete）`,
+  )
 }

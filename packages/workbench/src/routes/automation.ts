@@ -1,3 +1,4 @@
+import { DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR } from '../agent-tool-facade.js'
 import {
   SessionIdentityError,
   type ResolvedCliSessionIdentity,
@@ -10,11 +11,8 @@ import type {
   LarkScheduleNotifyOn,
   LarkScheduleTarget,
 } from '../types.js'
-import { evaluateAdminCliAccess } from './admin-cli-guard.js'
+import { isPrivilegedConsoleCaller } from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
-
-const DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR =
-  '开启同机协作透传执行身份时，须显式指定执行身份或具备任务创建人记录（不会自动回退到智能体管理员）'
 
 export const automationRoutes: readonly LarkRouteDefinition[] = [
   // ── Schedules ──────────────────────────────────────────────────────────
@@ -125,9 +123,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
       const body = bodyRecord(request.body)
-      const isPrivilegedCli =
-        auth.isHostOperator ||
-        (auth.isCliAuthenticated && evaluateAdminCliAccess(manager, request).ok)
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
         !isPrivilegedCli &&
@@ -336,9 +332,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/schedules/:scheduleId/run',
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
-      const isPrivilegedCli =
-        auth.isHostOperator ||
-        (auth.isCliAuthenticated && evaluateAdminCliAccess(manager, request).ok)
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
         !isPrivilegedCli &&
@@ -426,8 +420,10 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           400,
         )
       }
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
+        !isPrivilegedCli &&
         identity.provided &&
         !identity.unresolved &&
         typeof manager.resolveAgentContext === 'function'
@@ -494,9 +490,10 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         url.searchParams.get('sessionId')?.trim() ||
         request.sessionId?.trim() ||
         undefined
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
-        !auth.isHostOperator &&
+        !isPrivilegedCli &&
         typeof manager.assertCliReminderScope === 'function'
       ) {
         manager.assertCliReminderScope(params.reminderId!, {
@@ -520,7 +517,7 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/reminders/:reminderId/approve',
-    policy: 'owner',
+    policy: 'console_admin',
     handler: async ({ manager, params }) => {
       const approved = await manager.reminders.approve(params.reminderId!)
       return ok({ ok: true, reminder: approved })
@@ -531,9 +528,10 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/reminders/:reminderId/cancel',
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
-        !auth.isHostOperator &&
+        !isPrivilegedCli &&
         typeof manager.assertCliReminderScope === 'function'
       ) {
         const rawSessionId =
@@ -553,9 +551,10 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: async ({ manager, request, params, auth, url }) => {
       const reminderId = params.reminderId!
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
-        !auth.isHostOperator &&
+        !isPrivilegedCli &&
         typeof manager.assertCliReminderScope === 'function'
       ) {
         const rawSessionId =
@@ -578,9 +577,10 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/reminders/:reminderId',
     policy: 'owner_or_cli',
     handler: ({ manager, request, params, auth, url }) => {
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
-        !auth.isHostOperator &&
+        !isPrivilegedCli &&
         typeof manager.assertCliReminderScope === 'function'
       ) {
         const rawSessionId =

@@ -253,7 +253,7 @@ export function newBotConfig(
     allowedUserProfiles: [],
     adminUsers: [],
     adminUserProfiles: [],
-    adminCliControlEnabled: false,
+    adminCliControlEnabled: true,
     sendIntermediateMessages: false,
     cotEnabled: true,
     cotToolResultEnabled: true,
@@ -1785,7 +1785,7 @@ function AccessSection({
       <GroupTitle>管理权限</GroupTitle>
       <SettingRow
         title="数字伙伴管理员"
-        desc={renderSearchHint('默认设为应用创建人，拥有群提醒、/cot 与 /console 权限；留空时需在控制台处理。')}
+        desc={renderSearchHint('默认设为应用创建人，拥有私聊免白名单、/admin-cli、/console、群 /agent /model /cot 与提醒审批权限；留空时需在控制台处理。')}
         stack
       >
         <UserSearchPicker
@@ -1802,7 +1802,7 @@ function AccessSection({
       </SettingRow>
       <SettingRow
         title="允许管理员通过 CLI 管理控制台"
-        desc="仅建议为主力运维伙伴开启；开启后，上述管理员在直接 @、私聊或活跃话题中可授权本伙伴执行控制台配置 CLI（删除等高危操作仍需飞书审批确认）"
+        desc="新建默认开启；开启后，管理员在直接 @、私聊或活跃话题中可通过自然语言/CLI 管理控制台（改权限、身份插件及删除等高危操作仍需飞书审批卡片确认），也可随时发 /admin-cli 开关"
       >
         <Switch
           label="允许管理员通过 CLI 管理控制台"

@@ -677,7 +677,7 @@ export function buildDefaultNewBotSettings(
     groupReplyMode: DEFAULT_BOT_GROUP_REPLY_MODE,
     p2pEnabled: true,
     p2pSessionMode: 'chat',
-    adminCliControlEnabled: false,
+    adminCliControlEnabled: true,
     receivedReactionEmoji: 'OnIt',
     cotEnabled: true,
     cotToolResultEnabled: true,
@@ -773,6 +773,8 @@ export const LarkBotConfigSchema = z.preprocess(
     allowedUserProfiles: z.array(SubstituteTargetSchema).default([]),
     adminUsers: z.array(z.string()).default([]),
     adminUserProfiles: z.array(SubstituteTargetSchema).default([]),
+    /** True once `adminUsers` has been seeded or explicitly edited so manual clears are never resurrected. */
+    adminUsersInitialized: z.boolean().optional(),
     /** Opt-in per-bot switch allowing human `adminUsers` to invoke console-admin CLI from interactive sessions. */
     adminCliControlEnabled: z.boolean().default(false),
 
@@ -1253,6 +1255,7 @@ export interface ParsedSlashCommand {
     | 'agent'
     | 'auth'
     | 'console'
+    | 'admin-cli'
     | 'cot'
     | 'help'
   readonly args: string

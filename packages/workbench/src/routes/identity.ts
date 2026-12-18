@@ -6,8 +6,9 @@ import {
   type MemberIdentityStatus,
 } from '../identity/types.js'
 import {
-  checkAdminCliIdentityPluginConfigPatch,
-  checkAdminCliIdentityPluginUpsert,
+  requireDestructiveAdminCliApproval,
+  resolveAdminCliIdentityPluginConfigPatchApproval,
+  resolveAdminCliIdentityPluginUpsertApproval,
 } from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
@@ -118,14 +119,22 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
     method: 'PUT',
     pattern: '/identity/config',
     policy: 'console_admin',
-    handler: ({ manager, request, auth }) => {
+    handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body) as Partial<IdentitySandboxConfig>
-      if (auth.isAdminCliSession) {
-        const escalation = checkAdminCliIdentityPluginConfigPatch(
+      if (auth.isAdminCliSession && auth.adminCli) {
+        const approval = resolveAdminCliIdentityPluginConfigPatchApproval(
           manager.identity.getConfig().tools,
           body.tools,
         )
-        if (escalation) return escalation
+        if (approval) {
+          const denied = await requireDestructiveAdminCliApproval(
+            manager,
+            auth.adminCli,
+            approval,
+            request.signal,
+          )
+          if (denied) return denied
+        }
       }
       try {
         const result = manager.identity.updateConfig(body)
@@ -188,15 +197,23 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/identity/tools',
     policy: 'console_admin',
-    handler: ({ manager, request, auth }) => {
+    handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body)
-      if (auth.isAdminCliSession) {
+      if (auth.isAdminCliSession && auth.adminCli) {
         const toolName = typeof body.name === 'string' ? body.name.trim() : ''
         const prev = toolName
           ? manager.identity.getConfig().tools.find((t) => t.name === toolName)
           : undefined
-        const escalation = checkAdminCliIdentityPluginUpsert(prev, body)
-        if (escalation) return escalation
+        const approval = resolveAdminCliIdentityPluginUpsertApproval(prev, body)
+        if (approval) {
+          const denied = await requireDestructiveAdminCliApproval(
+            manager,
+            auth.adminCli,
+            approval,
+            request.signal,
+          )
+          if (denied) return denied
+        }
       }
       try {
         const result = manager.identity.upsertTool(body)

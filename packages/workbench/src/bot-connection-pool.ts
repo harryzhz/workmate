@@ -71,6 +71,12 @@ export interface SeedDefaultCreatorAdminOptions {
    * used if `creatorOpenId` itself was resolved from `creatorEmail`.
    */
   readonly creatorHintsMatchAppCreator?: boolean
+  /**
+   * Whether to retry `fetchBotProfile()` once when no cached `creatorOpenId` is
+   * present (defaults to `true` so transient hydration failures during creation
+   * do not permanently skip creator-admin seeding).
+   */
+  readonly allowProfileRetry?: boolean
 }
 
 export interface ManagedTransport {
@@ -119,6 +125,7 @@ export class BotConnectionPool {
   private readonly hydratedProfileBots = new Set<string>()
   private readonly profileAttemptedBots = new Set<string>()
   private readonly botCreatorOpenIds = new Map<string, string>()
+  private readonly creatorAdminSeedInFlight = new Map<string, Promise<boolean>>()
   private readonly handledBotAddedEvents = new Map<string, number>()
   private readonly recentBotAddedChats = new Map<string, number>()
   private readonly autoCallbackSyncedAppIds = new Set<string>()
@@ -494,20 +501,55 @@ export class BotConnectionPool {
       this.botCreatorOpenIds.set(botId, creatorOpenId)
     }
     this.host.store.updateBotProfile(botId, merged)
+    const refreshed = this.host.store.getBot(botId)
+    if (
+      creatorOpenId &&
+      refreshed &&
+      refreshed.adminUsers.length === 0 &&
+      !refreshed.adminUsersInitialized
+    ) {
+      await this.ensureDefaultCreatorAdmin(botId, {
+        creatorOpenId,
+        allowProfileRetry: false,
+      }).catch(() => false)
+    }
     return merged
   }
 
   /**
    * Seeds the Feishu app creator as the bot's default administrator on initial
-   * bot creation/import. Never overwrites existing `adminUsers` and never runs
-   * on subsequent edits, so explicitly clearing `adminUsers` stays respected.
+   * bot creation/import or for uninitialized legacy bots. Never overwrites
+   * existing `adminUsers` and respects explicit clears (`adminUsersInitialized: true`).
    */
   async ensureDefaultCreatorAdmin(
     botId: string,
     options: SeedDefaultCreatorAdminOptions = {},
   ): Promise<boolean> {
+    const existingFlight = this.creatorAdminSeedInFlight.get(botId)
+    if (existingFlight) {
+      if (!options.creatorOpenId && !options.creatorEmail) {
+        return await existingFlight
+      }
+      await existingFlight.catch(() => false)
+    }
+
+    const task = this.runEnsureDefaultCreatorAdmin(botId, options)
+    this.creatorAdminSeedInFlight.set(botId, task)
+    try {
+      return await task
+    } finally {
+      if (this.creatorAdminSeedInFlight.get(botId) === task) {
+        this.creatorAdminSeedInFlight.delete(botId)
+      }
+    }
+  }
+
+  private async runEnsureDefaultCreatorAdmin(
+    botId: string,
+    options: SeedDefaultCreatorAdminOptions,
+  ): Promise<boolean> {
     const bot = this.host.store.getBot(botId)
-    if (!bot || bot.adminUsers.length > 0) return false
+    if (!bot || bot.adminUsers.length > 0 || bot.adminUsersInitialized === true) return false
 
     const liveTransport = this.transports.get(botId)?.transport
     let creatorOpenId: string | undefined
@@ -529,7 +571,7 @@ export class BotConnectionPool {
       }
     }
 
-    if (!creatorOpenId && !this.profileAttemptedBots.has(botId)) {
+    if (!creatorOpenId && options.allowProfileRetry !== false) {
       this.profileAttemptedBots.add(botId)
       const fetched = await this.transportFor(bot)
         .fetchBotProfile()
@@ -553,7 +595,15 @@ export class BotConnectionPool {
       }
     }
 
-    if (!creatorOpenId) return false
+    if (!creatorOpenId) {
+      this.host.store.recordEvent({
+        botId,
+        kind: 'lifecycle',
+        summary:
+          '未能自动解析应用创建人并设为默认管理员（可能缺少飞书应用自管理权限 application:application:self_manage 或通讯录权限），请在控制台「权限与代答」中手动添加管理员',
+      })
+      return false
+    }
 
     const trustHints =
       source === 'email_fallback' || options.creatorHintsMatchAppCreator === true
@@ -580,12 +630,15 @@ export class BotConnectionPool {
         : undefined
 
     const latest = this.host.store.getBot(botId)
-    if (!latest || latest.adminUsers.length > 0) return false
+    if (!latest || latest.adminUsers.length > 0 || latest.adminUsersInitialized === true) {
+      return false
+    }
 
     const updated = this.host.store.upsertBot({
       ...latest,
       adminUsers: [creatorOpenId],
       adminUserProfiles: initialProfile ? [initialProfile] : [],
+      adminUsersInitialized: true,
     })
     if (
       initialProfile &&
@@ -1188,6 +1241,18 @@ export class BotConnectionPool {
         this.host.store.updateBotProfile(bot.id, profile, {
           preserveNonEmptyDescription: this.preserveLocalDescriptionBots.has(bot.id),
         })
+        const latestBot = this.host.store.getBot(bot.id)
+        if (
+          creatorOpenId &&
+          latestBot &&
+          latestBot.adminUsers.length === 0 &&
+          !latestBot.adminUsersInitialized
+        ) {
+          void this.ensureDefaultCreatorAdmin(bot.id, {
+            creatorOpenId,
+            allowProfileRetry: false,
+          }).catch(() => false)
+        }
       },
       logger: (level, message) =>
         this.host.ctx.logger[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info'](
@@ -1292,18 +1357,24 @@ export class BotConnectionPool {
       const latestBot = this.host.store.getBot(bot.id) ?? bot
       const resolvedProfiles = result.filter((p) => p.name !== p.openId)
       if (profileField === 'substituteSenderProfiles') {
-        this.host.store.upsertBot({
-          ...latestBot,
-          substituteMode: {
-            ...latestBot.substituteMode,
-            senderProfiles: resolvedProfiles,
+        this.host.store.upsertBot(
+          {
+            ...latestBot,
+            substituteMode: {
+              ...latestBot.substituteMode,
+              senderProfiles: resolvedProfiles,
+            },
           },
-        })
+          { preserveUninitializedAdmins: true },
+        )
       } else {
-        this.host.store.upsertBot({
-          ...latestBot,
-          [profileField]: resolvedProfiles,
-        })
+        this.host.store.upsertBot(
+          {
+            ...latestBot,
+            [profileField]: resolvedProfiles,
+          },
+          { preserveUninitializedAdmins: true },
+        )
       }
     }
     return result

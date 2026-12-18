@@ -402,6 +402,7 @@ export class FeishuApprovalService {
   decideFromOwnerWeb(
     approvalId: string,
     rawDecision: unknown,
+    operatorLabel = '控制台 Owner',
   ): {
     readonly ok: boolean
     readonly error?: string
@@ -416,7 +417,7 @@ export class FeishuApprovalService {
     if (!record || record.settled) {
       return { ok: false, error: '审批请求不存在或已结束' }
     }
-    this.applyHumanDecision(cleanId, decision, '控制台 Owner')
+    this.applyHumanDecision(cleanId, decision, operatorLabel)
     const resolved = this.recent.find((r) => r.id === cleanId)
     return { ok: true, ...(resolved ? { item: resolved } : {}) }
   }

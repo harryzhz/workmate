@@ -259,8 +259,11 @@ export class LarkBridgeStore {
     return this.configRepo.getBot(id)
   }
 
-  upsertBot(raw: unknown): LarkBotConfig {
-    return this.configRepo.upsertBot(raw)
+  upsertBot(
+    raw: unknown,
+    options?: { readonly preserveUninitializedAdmins?: boolean },
+  ): LarkBotConfig {
+    return this.configRepo.upsertBot(raw, options)
   }
 
   updateBotAvatar(botId: string, avatarUrl: string): void {

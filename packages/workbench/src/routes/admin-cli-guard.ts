@@ -1,4 +1,8 @@
-import type { LarkBotConfig } from '@workmate/channel-lark'
+import {
+  LarkBotConfigSchema,
+  type LarkBotConfig,
+  type SubstituteTarget,
+} from '@workmate/channel-lark'
 import type { IdentityToolConfig } from '../identity/types.js'
 import type { LarkBridgeManager } from '../bridge-manager.js'
 import type { LarkApiRequest, LarkApiResponse } from '../http-api.js'
@@ -14,7 +18,8 @@ export type AdminCliErrorCode =
   | 'admin_cli_not_admin'
   | 'admin_cli_approval_unavailable'
   | 'admin_cli_approval_denied'
-  | 'admin_cli_privilege_escalation_forbidden'
+  | 'admin_cli_self_approval_forbidden'
+  | 'admin_cli_self_answer_forbidden'
 
 export interface AdminCliPrincipal {
   readonly sessionId: string
@@ -22,16 +27,32 @@ export interface AdminCliPrincipal {
   readonly senderOpenId: string
 }
 
+export interface EvaluateAdminCliAccessOptions {
+  /**
+   * When true, passes even if `bot.adminCliControlEnabled === false` so a route
+   * with an explicit bootstrap approval gate can verify the remaining 4 invariants.
+   */
+  readonly allowControlDisabled?: boolean
+}
+
 export type AdminCliAccessOutcome =
-  | { readonly ok: true; readonly principal: AdminCliPrincipal }
-  | { readonly ok: false; readonly response: LarkApiResponse }
+  | {
+      readonly ok: true
+      readonly principal: AdminCliPrincipal
+      readonly controlDisabled: boolean
+    }
+  | { readonly ok: false; readonly code: AdminCliErrorCode; readonly response: LarkApiResponse }
 
 export interface DestructiveApprovalDescriptor {
   readonly toolName: string
   readonly reason: string
 }
 
-function deny(code: AdminCliErrorCode, error: string, extra?: Record<string, unknown>): LarkApiResponse {
+function deny(
+  code: AdminCliErrorCode,
+  error: string,
+  extra?: Record<string, unknown>,
+): LarkApiResponse {
   return {
     status: 403,
     payload: {
@@ -43,12 +64,20 @@ function deny(code: AdminCliErrorCode, error: string, extra?: Record<string, unk
   }
 }
 
+function failAccess(
+  code: AdminCliErrorCode,
+  error: string,
+): Extract<AdminCliAccessOutcome, { ok: false }> {
+  return { ok: false, code, response: deny(code, error) }
+}
+
 /**
  * Evaluates whether an interactive Agent CLI session is authorized to execute
  * console-admin operations. Strictly fail-closed across 5 invariants:
  * 1. Valid canonical session context (`X-Workmate-Session-Id` / external session).
  * 2. Live executing turn context (`ExecutingTurnContext`) exists on the server.
- * 3. Session's bot is enabled and explicitly opted in via `adminCliControlEnabled === true`.
+ * 3. Session's bot is enabled and opted in via `adminCliControlEnabled === true`
+ *    (unless `options.allowControlDisabled` is set for single-field bootstrap).
  * 4. Turn was explicitly triggered by human interaction (`p2p` | `mention` | `active-thread`),
  *    never passive listener, substitute, peer-collab, peer-ask, schedule, reminder, or dreaming.
  * 5. Every message in the executing turn/batch came from a human user in `bot.adminUsers`.
@@ -56,18 +85,16 @@ function deny(code: AdminCliErrorCode, error: string, extra?: Record<string, unk
 export function evaluateAdminCliAccess(
   manager: LarkBridgeManager,
   request: Pick<LarkApiRequest, 'sessionId' | 'externalSessionId'>,
+  options: EvaluateAdminCliAccessOptions = {},
 ): AdminCliAccessOutcome {
   const rawSessionId = request.sessionId?.trim() || undefined
   const extSessionId = request.externalSessionId?.trim() || undefined
 
   if (!rawSessionId && !extSessionId) {
-    return {
-      ok: false,
-      response: deny(
-        'admin_cli_session_required',
-        '该控制台管理接口仅允许 Owner 网页会话、本机终端运维凭证，或已开启管理权限的管理员交互会话调用',
-      ),
-    }
+    return failAccess(
+      'admin_cli_session_required',
+      '该控制台管理接口仅允许 Owner 网页会话、本机终端运维凭证，或已开启管理权限的管理员交互会话调用',
+    )
   }
 
   const identity =
@@ -83,55 +110,46 @@ export function evaluateAdminCliAccess(
 
   const canonicalSessionId = identity.canonicalSessionId?.trim()
   if (identity.unresolved || !canonicalSessionId) {
-    return {
-      ok: false,
-      response: deny(
-        'admin_cli_unresolved_session',
-        '无法解析当前会话上下文，已拒绝执行控制台管理操作',
-      ),
-    }
+    return failAccess(
+      'admin_cli_unresolved_session',
+      '无法解析当前会话上下文，已拒绝执行控制台管理操作',
+    )
   }
 
   const execTurn = manager.inbound?.getExecutingTurnContext?.(canonicalSessionId)
   if (!execTurn) {
-    return {
-      ok: false,
-      response: deny(
-        'admin_cli_no_active_turn',
-        '仅允许在人类管理员发起的活跃交互回合内执行控制台管理操作',
-      ),
-    }
+    return failAccess(
+      'admin_cli_no_active_turn',
+      '仅允许在人类管理员发起的活跃交互回合内执行控制台管理操作',
+    )
   }
 
   const bot = manager.store?.getBot?.(execTurn.botId)
-  if (!bot || !bot.enabled || !bot.adminCliControlEnabled) {
-    return {
-      ok: false,
-      response: deny(
-        'admin_cli_control_disabled',
-        '当前数字伙伴未开启「允许管理员通过 CLI 管理控制台」权限开关，请在控制台「权限与代答」中为主力运维伙伴开启',
-      ),
-    }
+  if (!bot || !bot.enabled) {
+    return failAccess(
+      'admin_cli_control_disabled',
+      '当前数字伙伴不存在或已停用，已拒绝执行控制台管理操作',
+    )
+  }
+  if (!bot.adminCliControlEnabled && !options.allowControlDisabled) {
+    return failAccess(
+      'admin_cli_control_disabled',
+      '当前数字伙伴未开启「允许管理员通过 CLI 管理控制台」权限开关，请由管理员发送 /admin-cli on 或在控制台开启',
+    )
   }
 
   if (!execTurn.trigger || !ALLOWED_ADMIN_CLI_TRIGGERS.has(execTurn.trigger)) {
-    return {
-      ok: false,
-      response: deny(
-        'admin_cli_trigger_forbidden',
-        '仅限管理员直接 @、私聊或活跃话题触发的交互回合执行控制台管理操作，禁止在监听、代答或智能体协作回合中执行',
-      ),
-    }
+    return failAccess(
+      'admin_cli_trigger_forbidden',
+      '仅限管理员直接 @、私聊或活跃话题触发的交互回合执行控制台管理操作，禁止在监听、代答或智能体协作回合中执行',
+    )
   }
 
   if (execTurn.senderType !== 'user' || execTurn.batchAllHuman === false) {
-    return {
-      ok: false,
-      response: deny(
-        'admin_cli_not_admin',
-        '仅数字伙伴管理员（adminUsers）可在会话中调用控制台管理 CLI',
-      ),
-    }
+    return failAccess(
+      'admin_cli_not_admin',
+      '仅数字伙伴管理员（adminUsers）可在会话中调用控制台管理 CLI',
+    )
   }
 
   const senders =
@@ -146,17 +164,15 @@ export function evaluateAdminCliAccess(
     bot.adminUsers.length === 0 ||
     !senders.every((openId) => bot.adminUsers.includes(openId))
   ) {
-    return {
-      ok: false,
-      response: deny(
-        'admin_cli_not_admin',
-        '仅数字伙伴管理员（adminUsers）可在会话中调用控制台管理 CLI',
-      ),
-    }
+    return failAccess(
+      'admin_cli_not_admin',
+      '仅数字伙伴管理员（adminUsers）可在会话中调用控制台管理 CLI',
+    )
   }
 
   return {
     ok: true,
+    controlDisabled: !bot.adminCliControlEnabled,
     principal: {
       sessionId: canonicalSessionId,
       botId: bot.id,
@@ -167,7 +183,7 @@ export function evaluateAdminCliAccess(
 
 /**
  * Enforces live Feishu human-admin approval before allowing an Admin CLI Agent
- * session to perform irreversible / destructive console mutations.
+ * session to perform sensitive / irreversible console mutations.
  */
 export async function requireDestructiveAdminCliApproval(
   manager: LarkBridgeManager,
@@ -209,6 +225,36 @@ export async function requireDestructiveAdminCliApproval(
   return undefined
 }
 
+/**
+ * Returns true for approval tickets protecting console-admin or identity-sandbox
+ * high-risk operations, which must never be decided via Agent CLI sessions.
+ */
+export function isProtectedAdminApprovalTool(toolName: string): boolean {
+  const clean = toolName.trim()
+  return clean.startsWith('console-admin:') || clean.startsWith('workmate_identity_')
+}
+
+/**
+ * Shared SSOT predicate for privileged console callers across scope-restricted
+ * endpoints (`/memory`, `/reminders`, `/schedules`, `/agent/schedules`):
+ * Web Owner, Host Terminal Operator, or an authorized Admin CLI Agent session.
+ */
+export function isPrivilegedConsoleCaller(
+  manager: LarkBridgeManager,
+  request: Pick<LarkApiRequest, 'sessionId' | 'externalSessionId'>,
+  auth: {
+    readonly isOwnerWebSession: boolean
+    readonly isHostOperator: boolean
+    readonly isAdminCliSession: boolean
+    readonly isCliAuthenticated: boolean
+  },
+): boolean {
+  if (auth.isOwnerWebSession || auth.isHostOperator || auth.isAdminCliSession) {
+    return true
+  }
+  return auth.isCliAuthenticated && evaluateAdminCliAccess(manager, request).ok
+}
+
 function normalizeOpenIdList(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const set = new Set<string>()
@@ -243,19 +289,18 @@ function sameSortedIds(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * Prevents an Admin CLI Agent session from escalating privileges by toggling
- * `adminCliControlEnabled` or modifying `adminUsers` / `adminUserProfiles`.
+ * Resolves whether an Admin CLI bot create/update payload touches privileged
+ * permission fields (`adminCliControlEnabled`, `adminUsers`, `adminUserProfiles`).
+ * Returns a live Feishu approval descriptor when confirmation is required.
  */
-export function checkAdminCliBotPrivilegeEscalation(
+export function resolveAdminCliBotPrivilegeApproval(
   prevBot: LarkBotConfig | undefined,
   body: Record<string, unknown>,
-): LarkApiResponse | undefined {
+): DestructiveApprovalDescriptor | undefined {
   if (!prevBot) {
+    const changes: string[] = []
     if (body.adminCliControlEnabled === true) {
-      return deny(
-        'admin_cli_privilege_escalation_forbidden',
-        '禁止在 Agent 会话中开启「允许管理员通过 CLI 管理控制台」权限开关，请在控制台网页或本机终端操作',
-      )
+      changes.push('显式开启 CLI 控制台管理权限')
     }
     const requestedAdmins = normalizeOpenIdList(body.adminUsers)
     const requestedProfiles = normalizeProfileOpenIds(body.adminUserProfiles)
@@ -263,47 +308,145 @@ export function checkAdminCliBotPrivilegeEscalation(
       (requestedAdmins && requestedAdmins.length > 0) ||
       (requestedProfiles && requestedProfiles.length > 0)
     ) {
-      return deny(
-        'admin_cli_privilege_escalation_forbidden',
-        '禁止在 Agent 会话中自定义 adminUsers 列表，新智能体将自动继承创建人管理员身份',
-      )
+      changes.push('指定自定义管理员名单（adminUsers）')
     }
-    return undefined
+    if (changes.length === 0) return undefined
+    const targetName =
+      (typeof body.name === 'string' && body.name.trim()) ||
+      (typeof body.teamName === 'string' && body.teamName.trim()) ||
+      (typeof body.id === 'string' && body.id.trim()) ||
+      '新数字伙伴'
+    return {
+      toolName: 'console-admin:update-bot-permissions',
+      reason: `新建「${targetName}」时配置管理权限：${changes.join('、')}`,
+    }
   }
 
+  const changes: string[] = []
   if (
     'adminCliControlEnabled' in body &&
     Boolean(body.adminCliControlEnabled) !== Boolean(prevBot.adminCliControlEnabled)
   ) {
-    return deny(
-      'admin_cli_privilege_escalation_forbidden',
-      '禁止在 Agent 会话中修改「允许管理员通过 CLI 管理控制台」权限开关，请在控制台网页或本机终端操作',
-    )
+    changes.push(body.adminCliControlEnabled ? '开启 CLI 控制台管理权限' : '关闭 CLI 控制台管理权限')
   }
 
   const prevAdmins = [...new Set(prevBot.adminUsers.map((id) => id.trim()).filter(Boolean))].sort()
+  let adminsChanged = false
   if ('adminUsers' in body) {
     const nextAdmins = normalizeOpenIdList(body.adminUsers)
     if (!nextAdmins || !sameSortedIds(prevAdmins, nextAdmins)) {
-      return deny(
-        'admin_cli_privilege_escalation_forbidden',
-        '禁止在 Agent 会话中修改数字伙伴管理员（adminUsers）名单，请在控制台网页或本机终端操作',
-      )
+      adminsChanged = true
+      changes.push('修改管理员名单（adminUsers）')
     }
   }
 
-  if ('adminUserProfiles' in body) {
+  if (!adminsChanged && 'adminUserProfiles' in body) {
     const prevSet = new Set(prevAdmins)
     const nextProfileIds = normalizeProfileOpenIds(body.adminUserProfiles)
     if (!nextProfileIds || nextProfileIds.some((id) => !prevSet.has(id))) {
-      return deny(
-        'admin_cli_privilege_escalation_forbidden',
-        '禁止在 Agent 会话中修改数字伙伴管理员（adminUsers）名单，请在控制台网页或本机终端操作',
-      )
+      changes.push('修改管理员资料（adminUserProfiles）')
     }
   }
 
-  return undefined
+  if (changes.length === 0) return undefined
+  return {
+    toolName: 'console-admin:update-bot-permissions',
+    reason: `修改数字伙伴「${prevBot.name}」（${prevBot.id}）管理权限：${changes.join('、')}`,
+  }
+}
+
+function normalizeProfilesForBootstrapDiff(
+  profiles: readonly SubstituteTarget[],
+  allowedIds: readonly string[],
+): SubstituteTarget[] {
+  const idSet = new Set(allowedIds)
+  return profiles
+    .filter((p) => {
+      if (!idSet.has(p.openId)) return false
+      const isPlaceholder = p.name === p.openId && !p.avatarUrl && !p.email && !p.note
+      return !isPlaceholder
+    })
+    .sort((a, b) => a.openId.localeCompare(b.openId))
+}
+
+function normalizeBotForBootstrapDiff(bot: LarkBotConfig, liveAvatarUrl?: string): unknown {
+  const normalizedAvatar =
+    !bot.avatarUrl && liveAvatarUrl ? liveAvatarUrl : bot.avatarUrl
+  return {
+    ...bot,
+    avatarUrl: normalizedAvatar,
+    adminCliControlEnabled: false,
+    adminUsersInitialized: undefined,
+    allowedUserProfiles: normalizeProfilesForBootstrapDiff(
+      bot.allowedUserProfiles,
+      bot.allowedUsers,
+    ),
+    adminUserProfiles: normalizeProfilesForBootstrapDiff(
+      bot.adminUserProfiles,
+      bot.adminUsers,
+    ),
+    substituteMode: {
+      ...bot.substituteMode,
+      senderProfiles: normalizeProfilesForBootstrapDiff(
+        bot.substituteMode.senderProfiles,
+        bot.substituteMode.senderOpenIds,
+      ),
+    },
+  }
+}
+
+/**
+ * Checks whether a `PUT /bots/:botId` payload exclusively flips
+ * `adminCliControlEnabled` from `false` to `true` without bundling any other
+ * configuration edits. Enables human-confirmed bootstrap out of a disabled state.
+ */
+export function resolveAdminCliBootstrapApproval(
+  prevBot: LarkBotConfig | undefined,
+  body: Record<string, unknown>,
+  options: { readonly liveAvatarUrl?: string } = {},
+): DestructiveApprovalDescriptor | undefined {
+  if (!prevBot || prevBot.adminCliControlEnabled !== false) return undefined
+  if (body.adminCliControlEnabled !== true) return undefined
+
+  if (
+    typeof body.larkAppSecret === 'string' &&
+    body.larkAppSecret.trim() !== '' &&
+    body.larkAppSecret !== prevBot.larkAppSecret
+  ) {
+    return undefined
+  }
+
+  const nonIdKeys = Object.keys(body).filter((k) => k !== 'id')
+  if (nonIdKeys.length === 1 && nonIdKeys[0] === 'adminCliControlEnabled') {
+    return {
+      toolName: 'console-admin:enable-admin-cli',
+      reason: `为数字伙伴「${prevBot.name}」（${prevBot.id}）开启「允许管理员通过 CLI 管理控制台」权限开关`,
+    }
+  }
+
+  const candidate: Record<string, unknown> = {
+    ...body,
+    id: prevBot.id,
+    larkAppSecret: prevBot.larkAppSecret,
+  }
+  if (!candidate.avatarUrl && prevBot.avatarUrl) {
+    candidate.avatarUrl = prevBot.avatarUrl
+  }
+  const parsed = LarkBotConfigSchema.safeParse(candidate)
+  if (!parsed.success || parsed.data.adminCliControlEnabled !== true) {
+    return undefined
+  }
+
+  const prevNorm = stableJson(normalizeBotForBootstrapDiff(prevBot, options.liveAvatarUrl))
+  const nextNorm = stableJson(normalizeBotForBootstrapDiff(parsed.data, options.liveAvatarUrl))
+  if (prevNorm !== nextNorm) {
+    return undefined
+  }
+
+  return {
+    toolName: 'console-admin:enable-admin-cli',
+    reason: `为数字伙伴「${prevBot.name}」（${prevBot.id}）开启「允许管理员通过 CLI 管理控制台」权限开关`,
+  }
 }
 
 function stableJson(value: unknown): string {
@@ -328,14 +471,13 @@ function isPluginToolPayload(raw: unknown): boolean {
 }
 
 /**
- * Prevents an Admin CLI Agent session from registering or mutating executable
- * `mode: "plugin"` identity tool adapters. Plugin executables must only be
- * registered from an Owner Web/Desktop session or a local host terminal.
+ * Returns a live Feishu approval descriptor whenever an Admin CLI Agent session
+ * registers or mutates an executable `mode: "plugin"` identity tool adapter.
  */
-export function checkAdminCliIdentityPluginUpsert(
+export function resolveAdminCliIdentityPluginUpsertApproval(
   prevTool: IdentityToolConfig | undefined,
   candidate: Record<string, unknown>,
-): LarkApiResponse | undefined {
+): DestructiveApprovalDescriptor | undefined {
   if (!isPluginToolPayload(candidate) && prevTool?.mode !== 'plugin') {
     return undefined
   }
@@ -347,35 +489,51 @@ export function checkAdminCliIdentityPluginUpsert(
   ) {
     return undefined
   }
-  return deny(
-    'admin_cli_privilege_escalation_forbidden',
-    '禁止在 Agent 会话中注册或修改 mode="plugin" 可执行身份插件，请在控制台网页或宿主机本地终端操作',
-  )
+  const toolName =
+    (typeof candidate.name === 'string' && candidate.name.trim()) || prevTool?.name || 'unknown'
+  const pluginRef =
+    (typeof candidate.plugin === 'string' && candidate.plugin.trim()) ||
+    prevTool?.plugin ||
+    undefined
+  const action = prevTool?.mode === 'plugin' ? '修改' : '注册'
+  return {
+    toolName: 'console-admin:mutate-identity-plugin',
+    reason: `${action}可执行身份插件工具 "${toolName}"${pluginRef ? `（plugin=${pluginRef}）` : ''}`,
+  }
 }
 
-export function checkAdminCliIdentityPluginConfigPatch(
+export function resolveAdminCliIdentityPluginConfigPatchApproval(
   prevTools: readonly IdentityToolConfig[],
   rawNextTools: unknown,
-): LarkApiResponse | undefined {
+): DestructiveApprovalDescriptor | undefined {
   if (!Array.isArray(rawNextTools)) return undefined
   const prevMap = new Map(prevTools.map((t) => [t.name, t]))
   const seenPrevPlugins = new Set<string>()
+  const descriptions: string[] = []
+
   for (const item of rawNextTools) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const rec = item as Record<string, unknown>
     const name = typeof rec.name === 'string' ? rec.name.trim() : ''
     const prev = name ? prevMap.get(name) : undefined
     if (prev?.mode === 'plugin') seenPrevPlugins.add(prev.name)
-    const denied = checkAdminCliIdentityPluginUpsert(prev, rec)
-    if (denied) return denied
+    const approval = resolveAdminCliIdentityPluginUpsertApproval(prev, rec)
+    if (approval) descriptions.push(approval.reason)
   }
+
+  const removedPlugins: string[] = []
   for (const prev of prevTools) {
     if (prev.mode === 'plugin' && !seenPrevPlugins.has(prev.name)) {
-      return deny(
-        'admin_cli_privilege_escalation_forbidden',
-        '禁止在 Agent 会话中移除 mode="plugin" 可执行身份插件，请在控制台网页或宿主机本地终端操作',
-      )
+      removedPlugins.push(prev.name)
     }
   }
-  return undefined
+  if (removedPlugins.length > 0) {
+    descriptions.push(`移除可执行身份插件工具 "${removedPlugins.join('、')}"`)
+  }
+
+  if (descriptions.length === 0) return undefined
+  return {
+    toolName: 'console-admin:mutate-identity-plugin',
+    reason: descriptions.join('；'),
+  }
 }

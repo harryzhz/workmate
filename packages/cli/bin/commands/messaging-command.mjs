@@ -14,9 +14,8 @@ export async function handleLifecycleCommand({
   endpoint,
   positionals,
   flags,
-  inAgentSession,
   apiRequest,
-  loadOperatorToken,
+  adminHeaders,
   printJson,
 }) {
   const sub = positionals[1] || 'status'
@@ -25,13 +24,7 @@ export async function handleLifecycleCommand({
     return
   }
   if (sub === 'drain' || sub === 'resume-intake') {
-    if (inAgentSession && !flags['allow-in-session']) {
-      throw new Error(
-        '拒绝在 Agent 会话内直接变更桥接排空状态；请在宿主机运维终端执行（或在明确需要时传 --allow-in-session）。',
-      )
-    }
-    const operatorToken = loadOperatorToken(flags, endpoint)
-    const headers = { 'x-workmate-operator': operatorToken }
+    const headers = adminHeaders()
     if (sub === 'drain') {
       const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 120
       const timeoutMs = Number.isFinite(timeoutSec) ? Math.max(0, timeoutSec * 1000) : 120_000
@@ -45,6 +38,7 @@ export async function handleLifecycleCommand({
           ...(flags.reason ? { reason: String(flags.reason) } : {}),
         },
         headers,
+        { retryOnReload: false },
       )
       printJson(result)
       if (flags.wait && !result.drained) {
@@ -52,7 +46,11 @@ export async function handleLifecycleCommand({
       }
       return
     }
-    printJson(await apiRequest(endpoint, 'POST', '/lifecycle/resume-intake', {}, headers))
+    printJson(
+      await apiRequest(endpoint, 'POST', '/lifecycle/resume-intake', {}, headers, {
+        retryOnReload: false,
+      }),
+    )
     return
   }
   throw new Error(
@@ -159,11 +157,29 @@ export async function handleApprovalCommand({
   flags,
   sessionId,
   apiRequest,
+  adminHeaders,
   printJson,
 }) {
   const sub = positionals[1] || 'list'
   if (sub === 'list') {
     printJson(await apiRequest(endpoint, 'GET', '/approvals'))
+    return
+  }
+  if (sub === 'decide') {
+    const approvalId = String(positionals[2] ?? flags.id ?? '').trim()
+    const decision = String(positionals[3] ?? flags.decision ?? '').trim()
+    if (!approvalId || !decision) {
+      throw new Error('用法：workmate approval decide <approvalId> <allow_once|allow_session|reject>')
+    }
+    const data = await apiRequest(
+      endpoint,
+      'POST',
+      `/approvals/${encodeURIComponent(approvalId)}/decide`,
+      { decision },
+      adminHeaders(),
+      { retryOnReload: false },
+    )
+    printJson(data)
     return
   }
   if (sub === 'request') {
@@ -194,7 +210,7 @@ export async function handleApprovalCommand({
     }
     return
   }
-  throw new Error('用法：workmate approval <request|list>')
+  throw new Error('用法：workmate approval <request|list|decide>')
 }
 
 export async function handleAskCommand({
@@ -203,11 +219,50 @@ export async function handleAskCommand({
   flags,
   sessionId,
   apiRequest,
+  adminHeaders,
   printJson,
 }) {
   const sub = positionals[1]
   if (sub === 'list') {
     printJson(await apiRequest(endpoint, 'GET', '/questions'))
+    return
+  }
+  if (sub === 'answer') {
+    const questionId = String(positionals[2] ?? flags.id ?? '').trim()
+    if (!questionId) {
+      throw new Error(
+        '用法：workmate ask answer <questionId> (--skip | --answers-json <JSON> | --answers-file <路径>)',
+      )
+    }
+    const skip = Boolean(flags.skip)
+    let answers
+    if (!skip) {
+      let rawJson
+      if (flags['answers-file']) {
+        rawJson = readFileSync(resolve(String(flags['answers-file'])), 'utf8')
+      } else if (flags['answers-json'] !== undefined) {
+        rawJson = String(flags['answers-json'])
+      }
+      if (!rawJson) {
+        throw new Error(
+          '用法：workmate ask answer <questionId> (--skip | --answers-json <JSON> | --answers-file <路径>)',
+        )
+      }
+      const parsed = JSON.parse(rawJson)
+      if (!Array.isArray(parsed)) {
+        throw new Error('--answers-json 必须是 JSON 数组（[{ id, selected, custom? }]）')
+      }
+      answers = parsed
+    }
+    const data = await apiRequest(
+      endpoint,
+      'POST',
+      `/questions/${encodeURIComponent(questionId)}/answer`,
+      skip ? { skip: true } : { answers },
+      adminHeaders(),
+      { retryOnReload: false },
+    )
+    printJson(data)
     return
   }
   let questions

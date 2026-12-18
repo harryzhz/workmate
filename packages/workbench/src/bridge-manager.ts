@@ -1750,6 +1750,8 @@ export class LarkBridgeManager {
     readonly skipNonWorkdays?: boolean
     readonly runAsUnionId?: string
     readonly allowExplicitRunAs?: boolean
+    readonly delegateCreatorIdentity?: boolean
+    readonly bypassCliScope?: boolean
   }) {
     return this.facade.agentCreateSchedule(input)
   }

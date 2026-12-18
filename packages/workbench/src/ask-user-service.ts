@@ -498,6 +498,7 @@ export class FeishuAskUserService {
       readonly skip?: boolean
       readonly answers?: readonly LarkAskUserAnswerItem[]
     },
+    operatorLabel = '控制台 Owner',
   ): {
     readonly ok: boolean
     readonly error?: string
@@ -514,7 +515,7 @@ export class FeishuAskUserService {
         return { ok: false, error: '该确认必须明确选择允许或拒绝，不支持跳过' }
       }
       const emptyAnswers = record.view.questions.map((q) => ({ id: q.id, selected: [] as string[] }))
-      const result = this.commitHumanAnswer(record, emptyAnswers, 'skipped', '控制台 Owner')
+      const result = this.commitHumanAnswer(record, emptyAnswers, 'skipped', operatorLabel)
       if (result.toastType === 'warning') {
         return { ok: false, error: result.toast }
       }
@@ -541,7 +542,7 @@ export class FeishuAskUserService {
     if (!hasAnyAnswer) {
       return { ok: false, error: '请至少选择一个选项或填写自定义回答' }
     }
-    const result = this.commitHumanAnswer(record, normalized, 'answered', '控制台 Owner')
+    const result = this.commitHumanAnswer(record, normalized, 'answered', operatorLabel)
     if (result.toastType === 'warning') {
       return { ok: false, error: result.toast }
     }

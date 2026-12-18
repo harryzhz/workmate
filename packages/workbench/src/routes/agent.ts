@@ -1,6 +1,9 @@
-import type { AgentCliSendInput } from '../bridge-manager.js'
+import {
+  DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR,
+  type AgentCliSendInput,
+} from '../agent-tool-facade.js'
 import type { ScheduleCreateInputLike } from '../schedule-notifier.js'
-import { evaluateAdminCliAccess } from './admin-cli-guard.js'
+import { isPrivilegedConsoleCaller } from './admin-cli-guard.js'
 import type { LarkScheduleDeliveryMode, LarkScheduleNotifyOn } from '../types.js'
 import {
   UPLOAD_MAX_BODY_BYTES,
@@ -277,13 +280,14 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         runAsUnionId?: string
         delegateCreatorIdentity?: unknown
       }
-      if (body.delegateCreatorIdentity === true) {
+      const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
+      if (body.delegateCreatorIdentity === true && !isPrivileged) {
         return ok(
           {
             ok: false,
             code: 'delegate_identity_override_forbidden',
             error:
-              'Agent 会话中禁止自设定时任务的同机协作执行身份透传（delegateCreatorIdentity）；请在控制台由管理员显式开启',
+              '普通会话中禁止自设定时任务的同机协作执行身份透传（delegateCreatorIdentity）；请由管理员或在控制台显式开启',
           },
           403,
         )
@@ -292,10 +296,6 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         return ok({ ok: false, error: 'title, prompt and timing are required' }, 400)
       }
       const sessionId = body.sessionId?.trim() || request.sessionId?.trim() || undefined
-      const allowExplicitRunAs =
-        auth.isOwnerWebSession ||
-        auth.isHostOperator ||
-        (auth.isCliAuthenticated && evaluateAdminCliAccess(manager, request).ok)
       const created = await manager.agentCreateSchedule({
         ...(sessionId ? { sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
@@ -312,8 +312,10 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
           ? { skipNonWorkdays: body.skipNonWorkdays }
           : {}),
         ...(typeof body.runAsUnionId === 'string' && body.runAsUnionId.trim()
-          ? { runAsUnionId: body.runAsUnionId.trim(), allowExplicitRunAs }
+          ? { runAsUnionId: body.runAsUnionId.trim(), allowExplicitRunAs: isPrivileged }
           : {}),
+        ...(body.delegateCreatorIdentity === true ? { delegateCreatorIdentity: true } : {}),
+        ...(isPrivileged ? { bypassCliScope: true } : {}),
       })
       return ok({ ok: true, ...created }, 201)
     },
@@ -333,13 +335,14 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         active?: unknown
         delegateCreatorIdentity?: unknown
       }
-      if (body.delegateCreatorIdentity === true) {
+      const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
+      if (body.delegateCreatorIdentity === true && !isPrivileged) {
         return ok(
           {
             ok: false,
             code: 'delegate_identity_override_forbidden',
             error:
-              'Agent 会话中禁止自设定时任务的同机协作执行身份透传（delegateCreatorIdentity）；请在控制台由管理员显式开启',
+              '普通会话中禁止自设定时任务的同机协作执行身份透传（delegateCreatorIdentity）；请由管理员或在控制台显式开启',
           },
           403,
         )
@@ -347,35 +350,78 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
       if (body.active !== undefined && typeof body.active !== 'boolean') {
         return ok({ ok: false, error: 'active must be a boolean' }, 400)
       }
+      const scheduleId = params.scheduleId!
+      const wantsDelegatePatch =
+        isPrivileged && typeof body.delegateCreatorIdentity === 'boolean'
+      const existingBinding = wantsDelegatePatch
+        ? manager.store.getScheduleBinding(scheduleId)
+        : undefined
+      if (
+        wantsDelegatePatch &&
+        body.delegateCreatorIdentity === true &&
+        !existingBinding?.runAsUnionId?.trim() &&
+        !existingBinding?.createdByUnionId?.trim()
+      ) {
+        return ok(
+          {
+            ok: false,
+            code: 'delegate_identity_requires_explicit_member',
+            error: DELEGATE_IDENTITY_REQUIRES_EXPLICIT_MEMBER_ERROR,
+          },
+          400,
+        )
+      }
       const rawSessionId =
         (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
         url.searchParams.get('sessionId')?.trim() ||
         request.sessionId?.trim() ||
         undefined
-      const updated = await manager.agentUpdateSchedule(
-        params.scheduleId!,
-        {
-          ...(rawSessionId ? { sessionId: rawSessionId } : {}),
-          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
-          ...(typeof body.title === 'string' ? { title: body.title } : {}),
-          ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
-          ...(body.timing !== undefined ? { timing: body.timing } : {}),
-          ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
-          ...(typeof body.agentPreset === 'string' ? { agentPreset: body.agentPreset } : {}),
-          ...(typeof body.active === 'boolean' ? { active: body.active } : {}),
-        },
-        { enforceCliScope: auth.isCliAuthenticated },
-      )
-      if (!updated.ok) {
-        const status =
-          updated.code === 'schedule_not_found'
-            ? 404
-            : updated.code === 'schedule_conflict'
-              ? 409
-              : 400
-        return ok(updated, status)
+      const hasRuleUpdates =
+        typeof body.title === 'string' ||
+        typeof body.prompt === 'string' ||
+        body.timing !== undefined ||
+        typeof body.cwd === 'string' ||
+        typeof body.agentPreset === 'string' ||
+        typeof body.active === 'boolean'
+      let updatedPayload: Record<string, unknown> = { ok: true }
+      if (hasRuleUpdates || !wantsDelegatePatch) {
+        const updated = await manager.agentUpdateSchedule(
+          scheduleId,
+          {
+            ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+            ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+            ...(body.timing !== undefined ? { timing: body.timing } : {}),
+            ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
+            ...(typeof body.agentPreset === 'string' ? { agentPreset: body.agentPreset } : {}),
+            ...(typeof body.active === 'boolean' ? { active: body.active } : {}),
+          },
+          { enforceCliScope: auth.isCliAuthenticated && !isPrivileged },
+        )
+        if (!updated.ok) {
+          const status =
+            updated.code === 'schedule_not_found'
+              ? 404
+              : updated.code === 'schedule_conflict'
+                ? 409
+                : 400
+          return ok(updated, status)
+        }
+        updatedPayload = updated as Record<string, unknown>
       }
-      return ok(updated)
+      if (wantsDelegatePatch) {
+        if (!existingBinding) {
+          return ok({ ok: false, code: 'schedule_not_found', error: '定时任务绑定不存在' }, 404)
+        }
+        const binding = manager.store.upsertScheduleBinding({
+          ...existingBinding,
+          delegateCreatorIdentity: body.delegateCreatorIdentity === true,
+        })
+        void manager.schedules?.refreshScheduleContextCache?.().catch(() => {})
+        return ok({ ...updatedPayload, binding })
+      }
+      return ok(updatedPayload)
     },
   },
   {
@@ -383,12 +429,13 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/agent/schedules/:scheduleId',
     policy: 'owner_or_cli_no_operator',
     handler: async ({ manager, request, params, auth, url }) => {
+      const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
       const rawSessionId =
         url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
       const deleted = await manager.agentDeleteSchedule(params.scheduleId!, {
         ...(rawSessionId ? { sessionId: rawSessionId } : {}),
         ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
-        enforceCliScope: auth.isCliAuthenticated,
+        enforceCliScope: auth.isCliAuthenticated && !isPrivileged,
       })
       if (!deleted.ok) {
         const status =

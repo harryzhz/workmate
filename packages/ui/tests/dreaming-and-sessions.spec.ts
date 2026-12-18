@@ -331,6 +331,7 @@ describe('Dreaming status presentation & unified SessionsView merging', () => {
       idleCloseMinutes: 720,
       groupReplyMode: 'reply',
       receivedReactionEmoji: 'OnIt',
+      adminCliControlEnabled: true,
       cotEnabled: true,
       cotToolResultEnabled: true,
       sendIntermediateMessages: false,

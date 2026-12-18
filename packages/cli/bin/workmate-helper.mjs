@@ -15,6 +15,7 @@ import {
 import { handlePeerCommand } from './peer-command.mjs'
 import { handleAuthCommand } from './commands/auth-command.mjs'
 import { handleBotCommand } from './commands/bot-command.mjs'
+import { handleFsCommand } from './commands/fs-command.mjs'
 import { handleGroupCommand } from './commands/group-command.mjs'
 import { handleIdentityCommand } from './commands/identity-command.mjs'
 import { handleMemoryCommand } from './commands/memory-command.mjs'
@@ -51,6 +52,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate session <list|preview|collab|unbind|sweep|dream|triage|help>
   workmate template <list|reset|help>
   workmate prompt generate --kind <role|listener> --desc "<描述>" [选项]
+  workmate fs <ls|mkdir|help> [选项]
   workmate ops <cockpit|events|observability|peer-collab|checkpoint|diagnostics|clear-split-brain|viewer|console-login|help>
   workmate bots
   workmate chats [--bot <botId>]
@@ -60,9 +62,11 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate silence [--reason <原因>] [--force] [--session <id>]
   workmate approval request --tool <名称> [--reason <说明>] [--timeout <秒>] [--session <id>]
   workmate approval list
+  workmate approval decide <approvalId> <allow_once|allow_session|reject>
   workmate ask --question <问题> [--header <标题>] [--detail <说明>] [--option <选项>] [--multi-select] [--timeout <秒>] [--session <id>]
   workmate ask --questions-json <JSON> | --questions-file <路径> [--timeout <秒>] [--session <id>]
   workmate ask list
+  workmate ask answer <questionId> (--skip | --answers-json <JSON> | --answers-file <路径>)
   workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate peer status [--bot <botId>] [--chat <chatId>] [--session <id>]
   workmate peer handoff --to <伙伴名|botId|openId> --summary "<核心结论>" [--doc <URL>] [--pr <URL>] [--branch <分支>] [--issue <工单>] [--ref <URL>] [--context-file <[标签::]路径>] [--file <路径>] [--immediate]
@@ -73,7 +77,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
   workmate memory <list|search|get|facets|upsert|update|supersede|verify|forget|delete> [选项]
   workmate workday [YYYY-MM-DD] [--next]
-  workmate reminder <list|create|update|cancel|run|delete> [选项]
+  workmate reminder <list|create|update|approve|cancel|run|delete> [选项]
   workmate worktree create <slug> [--prefix agent/] [--base HEAD] [--cwd <仓库目录>]
   workmate worktree list [--cwd <仓库目录>]
   workmate schedule <list|create|update|delete|bind|unbind|run|history|clear-ended> [选项]
@@ -82,7 +86,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate plugin <status|check|update|force-drain> [选项]
   workmate doctor [--data-dir <目录>] [--json]
 
-提示：运行 \`workmate <bot|group|auth|runtime|session|template|prompt|ops> --help\` 查看对应领域的完整选项说明。
+提示：运行 \`workmate <bot|group|auth|runtime|session|template|prompt|fs|ops> --help\` 查看对应领域的完整选项说明。
 
 send 选项:
   --bot <botId>             指定发送智能体（默认使用当前会话绑定的智能体）
@@ -112,6 +116,7 @@ const SUBCOMMAND_HELP_DOMAINS = new Set([
   'session',
   'template',
   'prompt',
+  'fs',
   'ops',
 ])
 
@@ -158,6 +163,7 @@ const BOOL_FLAGS = new Set([
   'resume',
   'next',
   'skip-non-workdays',
+  'skip',
   'multi-select',
   'immediate',
   'deep',
@@ -700,6 +706,7 @@ const DOMAIN_COMMAND_HANDLERS = {
   identity: handleIdentityCommand,
   runtime: handleRuntimeCommand,
   session: handleSessionCommand,
+  fs: handleFsCommand,
   ops: handleOpsCommand,
   template: handleTemplateCommand,
   prompt: handlePromptCommand,
@@ -831,7 +838,12 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   // call so server-side scope checks and hijack detection apply uniformly across all subcommands.
   defaultRequestHeaders = reqHeaders
 
-  const loadOperatorHeaders = () => ({ 'x-workmate-operator': loadOperatorToken(flags, endpoint) })
+  const loadOperatorHeaders = () => {
+    if (!isHostTerminal) {
+      throw new Error('仅宿主机终端可使用本机运维凭证（operator-token）')
+    }
+    return { 'x-workmate-operator': loadOperatorToken(flags, endpoint) }
+  }
   const optionalOperatorHeaders = () => {
     if (!isHostTerminal) return undefined
     const token = tryLoadOperatorToken(flags, endpoint)
@@ -861,9 +873,8 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       endpoint,
       positionals,
       flags,
-      inAgentSession,
       apiRequest,
-      loadOperatorToken,
+      adminHeaders,
       printJson,
     })
     return
@@ -874,8 +885,9 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       endpoint,
       positionals,
       flags,
+      inAgentSession,
       apiRequest,
-      loadOperatorToken,
+      adminHeaders,
       resolveDataDir,
       sleepMs,
       printJson,
@@ -902,12 +914,28 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   }
 
   if (cmd === 'approval') {
-    await handleApprovalCommand({ endpoint, positionals, flags, sessionId, apiRequest, printJson })
+    await handleApprovalCommand({
+      endpoint,
+      positionals,
+      flags,
+      sessionId,
+      apiRequest,
+      adminHeaders,
+      printJson,
+    })
     return
   }
 
   if (cmd === 'ask') {
-    await handleAskCommand({ endpoint, positionals, flags, sessionId, apiRequest, printJson })
+    await handleAskCommand({
+      endpoint,
+      positionals,
+      flags,
+      sessionId,
+      apiRequest,
+      adminHeaders,
+      printJson,
+    })
     return
   }
 
@@ -977,6 +1005,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       flags,
       sessionId,
       apiRequest,
+      adminHeaders,
       optionalOperatorHeaders,
       parseMentions,
       printJson,

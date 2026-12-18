@@ -209,6 +209,7 @@ export interface BotConfig {
   allowedUserProfiles?: SubstituteTarget[]
   adminUsers: string[]
   adminUserProfiles?: SubstituteTarget[]
+  adminUsersInitialized?: boolean
   adminCliControlEnabled?: boolean
   sendIntermediateMessages: boolean
   cotEnabled?: boolean

@@ -161,8 +161,9 @@ workmate reminder create \
   --cc "<A_open_id>:<发起人A>" \
   --prompt '同时运行 workmate history --limit 20 与 workmate history --thread none --limit 20 检查进展：已闭环则调 workmate silence 静默；若 B 已回应（如“收到/在看”）但尚未给出结果则顺延复查并静默；仍无进展则直接 @ B 询问当前进展或是否需要协助，并 cc A。'
 
-# 改期/更新已有提醒，或立即手动触发，或提前闭环取消/删除
+# 改期/更新已有提醒，或审批/立即触发/提前闭环取消/删除
 workmate reminder update <reminderId> [--at "<YYYY-MM-DD HH:mm>"|--after 1800] [--title "..."] [--prompt "..."]
+workmate reminder approve <reminderId>
 workmate reminder run <reminderId>
 workmate reminder cancel <reminderId>
 workmate reminder delete <reminderId>
@@ -224,11 +225,11 @@ workmate memory forget <memoryId> --reason "临时迁移窗口已结束"
 workmate memory delete <memoryId> [--hard]   # --hard 在 Agent 会话内需管理员审批卡片
 ```
 
-### 10. 控制台全量管理 CLI（`bot` / `group` / `auth` / `runtime` / `session` / `ops`）
+### 10. 控制台全量管理 CLI（`bot` / `group` / `team` / `auth` / `identity` / `runtime` / `session` / `fs` / `ops`）
 
 控制台可配置的全部资源均可通过 CLI 管理。权限采用分层 fail-closed 策略：
 - **本机宿主机终端**（持有本机 `0600` `operator-token` 且无会话上下文）：完整管理权限。
-- **飞书 Agent 会话内**：仅当目标数字伙伴开启「允许管理员通过 CLI 管理控制台」（`adminCliControlEnabled`，默认关闭）且当轮（及合批全部消息）由 `bot.adminUsers` 中的人类通过私聊 / `@提及` / 活跃话题发起时才允许写入；**禁止自助提权**（不能改 `adminCliControlEnabled` 或 `adminUsers`）；删除数字伙伴 / 删除运行时配置 / 永久删除记忆 / 重置只读链接密钥等破坏性操作会**强制向管理员发送飞书审批卡片**确认。
+- **飞书 Agent 会话内**：新建数字伙伴默认开启「允许管理员通过 CLI 管理控制台」（`adminCliControlEnabled: true`，存量伙伴可由管理员在飞书发 `/admin-cli on [botId|botName]` 立即开启，或直接调用 `workmate bot update <botId> --admin-cli` 触发关闭态 Bootstrap 飞书卡片确认开启）。仅当当轮（及合批全部消息）由 `bot.adminUsers` 中的人类通过私聊 / `@提及` / 活跃话题直接触发时放行（`peer-collab`/`peer-ask`/旁听/代答不透传）。涉及权限/管理员变更、可执行身份插件（`mode="plugin"`）变更、删除数字伙伴/运行时配置/协作小队、硬删除记忆、轮换只读密钥、排空入站或插件热更新等高危操作时，后端会**强制向管理员发送飞书交互审批卡片**确认；`approval decide` 强制禁止审批自身会话或任何 `console-admin:*` / `workmate_identity_*` 审批单，`console-login` 仅宿主机终端可用（飞书内用 `/console`）。
 
 所有配置写入命令支持高频 flags + `--patch-json` / `--patch-file`（与当前配置深度合并，不丢未传字段和密钥）+ `--dry-run` 预览；运行 `workmate <domain> --help` 查看完整选项：
 
@@ -310,7 +311,9 @@ workmate session triage list [--bot <botId>] | delete <sessionId> | clear [--bot
 workmate template list | reset
 workmate prompt generate --kind role|listener --desc "<需求描述>" [--bot <botId>] [--chat <chatId>]
 
-# 6) 观测枢与运维诊断（ops）
+# 6) 宿主机目录浏览（fs）与观测枢运维诊断（ops）
+workmate fs ls [path]
+workmate fs mkdir --parent <dir> --name <name>
 workmate ops cockpit | diagnostics | checkpoint
 workmate ops events [--limit <n>] [--trace <traceId>]
 workmate ops observability [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--refresh-storage]
@@ -326,13 +329,16 @@ workmate ops console-login [--bot <botId>] [--name <标签>]   # 仅宿主机终
 # 向当前飞书群/私聊发送高危操作交互审批卡片并阻塞等待（批准返回退出码 0，拒绝/超时返回退出码 2）
 workmate approval request --tool "deploy-prod" --reason "发布生产配置变更" [--timeout 300]
 workmate approval list
+workmate approval decide <approvalId> <allow_once|allow_session|reject>   # 禁批自身会话及 console-admin/identity 审批单
 
 # 向当前飞书群/私聊发送结构化提问卡片（支持选项点选与自定义输入，回答/跳过退出码 0，超时/取消退出码 2）
 workmate ask --question "请选择发布策略" --option "灰度发布 (Recommended)::先放 10% 流量" --option "全量发布" [--multi-select] [--timeout 300]
 workmate ask list
+workmate ask answer <questionId> (--skip | --answers-json '[{"id":"q1","selected":["灰度发布"]}]')
 
 workmate silence --reason "常规确认消息，无需介入" [--force]
 workmate db status | backup | verify | compact
 workmate doctor
-workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--detached] | force-drain
+workmate lifecycle status | drain [--wait] [--timeout 120] [--reason "..."] | resume-intake
+workmate plugin status [--check] | check [--force] | update [workmate|all] [--version <vX.Y.Z>] [--no-wait] | force-drain
 ```
