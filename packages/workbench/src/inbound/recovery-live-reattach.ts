@@ -6,6 +6,7 @@ import {
   isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
+  resolveEffectiveReactionEmoji,
   resolveEffectiveUseCard,
   type LarkBotConfig,
   type LarkBotTransport,
@@ -490,7 +491,10 @@ async function handleReattachNotFound(
     host.store.deletePendingTurn(member.id)
   }
   for (const peer of members.slice(0, -1)) {
-    if (peer.reactionId) {
+    if (
+      peer.reactionId &&
+      !host.topics?.isManagedStatusReaction(peer.botId, peer.messageId, peer.reactionId)
+    ) {
       await transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {})
     }
   }
@@ -1087,6 +1091,46 @@ async function dispatchRecoveredStagedHandoff(input: {
   }
 }
 
+async function recordRecoveredTopicDelivery(input: {
+  readonly host: InboundPipelineHost
+  readonly bot: LarkBotConfig | undefined
+  readonly turn: LarkPendingTurn
+  readonly effectiveGroupConfig: LarkGroupConfig | undefined
+  readonly sentReply: SendLarkReplyResult | undefined
+}): Promise<void> {
+  const { host, bot, turn, effectiveGroupConfig, sentReply } = input
+  if (!bot || !turn.inboundMsg) return
+  const receivedEmoji = resolveEffectiveReactionEmoji(bot, effectiveGroupConfig)
+  const adoptedReaction =
+    turn.reactionId && receivedEmoji
+      ? {
+          botId: bot.id,
+          messageId: turn.messageId,
+          reactionId: turn.reactionId,
+          emojiType: receivedEmoji,
+        }
+      : undefined
+  await host.topics
+    ?.recordReplyDelivery({
+      bot,
+      msg: turn.inboundMsg,
+      replyMode: turn.replyMode,
+      routeKey: turn.routeKey,
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+      ...(sentReply ? { sent: sentReply } : {}),
+      ...(turn.senderName ? { senderName: turn.senderName } : {}),
+      ...(turn.originHuman?.openId ? { originHumanOpenId: turn.originHuman.openId } : {}),
+      ...(turn.originHuman?.name ? { originHumanName: turn.originHuman.name } : {}),
+      ...(adoptedReaction ? { adoptedReaction } : {}),
+    })
+    .catch((err) => {
+      // Non-fatal topic ledger sync error on recovered reply delivery.
+      host.ctx.logger.warn(
+        `[workmate][topics] recovered recordReplyDelivery failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
+}
+
 export async function deliverRecoveredCompletedTurn(
   host: InboundPipelineHost,
   hydrator: InboundPayloadHydrator,
@@ -1113,9 +1157,14 @@ export async function deliverRecoveredCompletedTurn(
     missedIntermediates,
     silencedByTool,
   })
-  for (const item of [turn, ...peerTurns]) {
-    if (item.reactionId) {
-      await transport.removeReaction(item.messageId, item.reactionId).catch(() => {})
+  const cleanupUnmanagedReactions = async () => {
+    for (const item of [turn, ...peerTurns]) {
+      if (
+        item.reactionId &&
+        !host.topics?.isManagedStatusReaction(item.botId, item.messageId, item.reactionId)
+      ) {
+        await transport.removeReaction(item.messageId, item.reactionId).catch(() => {})
+      }
     }
   }
   const recoveredSender = hydrator.resolveTelemetrySender(
@@ -1125,6 +1174,7 @@ export async function deliverRecoveredCompletedTurn(
     turn.senderName,
   )
   if (plan.isSilent) {
+    await cleanupUnmanagedReactions()
     recordRecoveredSilentCompletion({
       host,
       turn,
@@ -1136,6 +1186,7 @@ export async function deliverRecoveredCompletedTurn(
     return
   }
 
+  const effectiveGroupConfig = turn.inboundMsg?.chatType === 'group' ? groupConfig : undefined
   const topicTitle =
     plan.cardBot?.replyFooterTopicTitle !== false && turn.inboundMsg
       ? host.topics?.resolveFooterTopicTitle({
@@ -1171,28 +1222,19 @@ export async function deliverRecoveredCompletedTurn(
     recoveredSender,
     fromHotReload,
   })
-  if (!settled) return
-
-  if (bot && turn.inboundMsg) {
-    await host.topics
-      ?.recordReplyDelivery({
-        bot,
-        msg: turn.inboundMsg,
-        replyMode: turn.replyMode,
-        routeKey: turn.routeKey,
-        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
-        ...(delivered.sentReply ? { sent: delivered.sentReply } : {}),
-        ...(turn.senderName ? { senderName: turn.senderName } : {}),
-        ...(turn.originHuman?.openId ? { originHumanOpenId: turn.originHuman.openId } : {}),
-        ...(turn.originHuman?.name ? { originHumanName: turn.originHuman.name } : {}),
-      })
-      .catch((err) => {
-        // Non-fatal topic ledger sync error on recovered reply delivery.
-        host.ctx.logger.warn(
-          `[workmate][topics] recovered recordReplyDelivery failed: ${err instanceof Error ? err.message : String(err)}`,
-        )
-      })
+  if (!settled) {
+    await cleanupUnmanagedReactions()
+    return
   }
+
+  await recordRecoveredTopicDelivery({
+    host,
+    bot,
+    turn,
+    effectiveGroupConfig,
+    sentReply: delivered.sentReply,
+  })
+  await cleanupUnmanagedReactions()
 
   await dispatchRecoveredStagedHandoff({
     host,

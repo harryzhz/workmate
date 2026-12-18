@@ -1,4 +1,5 @@
 import {
+  FEISHU_CARD_FALLBACK_TEXT,
   buildFeishuThreadAppLink,
   buildTopicListCard,
   buildTopicSummaryCard,
@@ -7,6 +8,8 @@ import {
   extractRouteScope,
   redactSecretsAndPii,
   resolveEffectiveCardBot,
+  type GroupReplyMode,
+  type GroupSessionMode,
   type LarkHistoryMessage,
   type TopicListCardItem,
   type TopicStatus,
@@ -76,21 +79,45 @@ function resolveGroupTopicContext(
     return { eligible: false }
   }
 
-  const routeScope = extractRouteScope(input.routeKey).trim()
-  const isChatSingleTrack = routeScope === 'chat'
-  const effectiveSessionId = binding?.sessionId
-  const anchorInfo = !isChatSingleTrack
-    ? resolveCanonicalTopicAnchor({
-        ...(input.rootId ? { rootId: input.rootId } : {}),
-        ...(input.threadId ? { threadId: input.threadId } : {}),
-        ...(input.messageId ? { messageId: input.messageId } : {}),
-        routeKey: input.routeKey,
-      })
-    : undefined
+  const effectiveGroup =
+    input.group ??
+    (typeof host.store.getEffectiveGroup === 'function'
+      ? host.store.getEffectiveGroup(input.bot.id, chatId)
+      : host.store.getGroup(input.bot.id, chatId))
+  const effectiveSessionMode: GroupSessionMode =
+    effectiveGroup && effectiveGroup.sessionMode !== 'inherit'
+      ? effectiveGroup.sessionMode
+      : input.bot.groupSessionMode
+  const configuredReplyMode: GroupReplyMode =
+    effectiveGroup && effectiveGroup.replyMode !== 'inherit'
+      ? effectiveGroup.replyMode
+      : input.bot.groupReplyMode
+  const effectiveReplyMode: GroupReplyMode = input.threadId ? 'new-topic' : configuredReplyMode
 
-  // Do not bind a bare top-level command message (`!threadId && !rootId && !binding`) as a topic.
+  const routeScope = extractRouteScope(input.routeKey).trim()
+  const isNonTopicMode =
+    routeScope === 'chat' ||
+    effectiveSessionMode === 'chat' ||
+    effectiveSessionMode === 'per_message'
+  if (isNonTopicMode) {
+    return { eligible: false }
+  }
+
+  const effectiveSessionId = binding?.sessionId
+  const anchorInfo = resolveCanonicalTopicAnchor({
+    ...(input.rootId ? { rootId: input.rootId } : {}),
+    ...(input.threadId ? { threadId: input.threadId } : {}),
+    ...(input.messageId ? { messageId: input.messageId } : {}),
+    replyMode: effectiveReplyMode,
+    routeKey: input.routeKey,
+  })
+
+  // In `new-topic` mode, a main-stream quote reply (`!threadId && rootId`) spawns a separate
+  // topic rather than targeting the quoted thread; do not bind a bare command message as a topic.
+  const isMainStreamQuoteInNewTopicMode =
+    effectiveReplyMode === 'new-topic' && !input.threadId && Boolean(input.rootId)
   const hasRealTopicContext = Boolean(
-    !isChatSingleTrack &&
+    !isMainStreamQuoteInNewTopicMode &&
       (input.threadId ||
         input.rootId ||
         binding ||
@@ -111,6 +138,7 @@ function resolveGroupTopicContext(
     hasRealTopicContext &&
     isGroupTopicEligible({
       chatType: input.chatType,
+      sessionMode: effectiveSessionMode,
       routeKey: input.routeKey,
       ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.rootId ? { rootId: input.rootId } : {}),
@@ -246,8 +274,12 @@ async function handleTasksCommand(
       ...(filter.query ? { query: filter.query } : {}),
       limit: MAX_TASKS_DISPLAY,
     })
-    totalMatched =
-      filter.status && !filter.query
+    totalMatched = filter.query
+      ? host.store.topicRepo.countTopicsByChatFiltered(chatId, {
+          ...(filter.status ? { status: filter.status } : {}),
+          query: filter.query,
+        })
+      : filter.status
         ? counts[filter.status]
         : topics.length
   } else {
@@ -347,6 +379,7 @@ function collectFeishuHistoryTurns(messages: readonly LarkHistoryMessage[]): Top
   for (const m of messages) {
     const clean = extractPureUserIntent(m.text)
     if (!clean) continue
+    if (clean === FEISHU_CARD_FALLBACK_TEXT) continue
     if (m.senderType === 'user' && /^\/(?:summary|tasks|topics|title|done|help)\b/i.test(clean)) {
       continue
     }

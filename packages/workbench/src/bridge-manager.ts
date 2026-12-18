@@ -293,6 +293,8 @@ export class LarkBridgeManager {
       ctx,
       store,
       getTransport: (botId) => this.connections.getTransport(botId),
+      getExecutingTurnContext: (sessionId) => this.inbound?.getExecutingTurnContext(sessionId),
+      claimActiveTurnReaction: (input) => this.inbound?.claimActiveTurnReaction(input),
       hasPendingInteractionForSession: (sessionId) =>
         Boolean(
           this.approvals?.listPending().some((p) => p.sessionId === sessionId) ||
@@ -608,6 +610,7 @@ export class LarkBridgeManager {
         void this.topics
           .markWaitingBySession({
             sessionId: input.sessionId,
+            botId: input.botId,
             chatId: input.chatId,
             chatType: input.chatType,
             ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
@@ -625,6 +628,7 @@ export class LarkBridgeManager {
         readonly botId: string
         readonly chatId: string
         readonly chatType: 'p2p' | 'group'
+        readonly replyToMessageId?: string
         readonly kind: 'approval' | 'ask_user'
       }) => {
         void this.topics
@@ -632,6 +636,7 @@ export class LarkBridgeManager {
             sessionId: input.sessionId,
             chatId: input.chatId,
             chatType: input.chatType,
+            ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
           })
           .catch((err) => {
             // Non-fatal topic active status sync error must never block approval/question settlement.

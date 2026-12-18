@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
+  FEISHU_CARD_FALLBACK_TEXT,
   detectImageMediaType,
   extensionForImageMediaType,
   type LarkBotTransport,
@@ -10,7 +11,6 @@ import {
 const QUOTE_PREFETCH_TIMEOUT_MS = 2_000
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 3_000
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
-const FEISHU_CARD_FALLBACK_TEXT = '请升级至最新版本客户端，以查看内容'
 
 interface HostAttachmentStore {
   saveImage?(input: {

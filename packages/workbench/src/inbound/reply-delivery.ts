@@ -354,7 +354,11 @@ export class TurnReplyDelivery {
   }): Promise<void> {
     const { transport, turn, intermediateSentCount, auditSummary, replyText } = input
     const tasks: Array<Promise<unknown>> = []
-    if (input.removeReaction !== false && turn.reactionId) {
+    if (
+      input.removeReaction !== false &&
+      turn.reactionId &&
+      !this.host.topics?.isManagedStatusReaction(turn.botId, turn.messageId, turn.reactionId)
+    ) {
       tasks.push(transport.removeReaction(turn.messageId, turn.reactionId).catch(() => {}))
     }
     const interruptedSender = this.hydrator.resolveTelemetrySender(

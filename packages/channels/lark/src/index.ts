@@ -60,6 +60,7 @@ export {
   type LarkCardCallbackStatus,
 } from './card-callback-guide.js'
 export {
+  FEISHU_CARD_FALLBACK_TEXT,
   buildApprovalCard,
   buildApprovalStatusCard,
   buildReminderConfirmCard,

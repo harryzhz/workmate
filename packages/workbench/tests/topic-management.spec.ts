@@ -1,8 +1,13 @@
+import { execFile } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  FEISHU_CARD_FALLBACK_TEXT,
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
   type InboundLarkMessage,
@@ -11,6 +16,9 @@ import {
   type LarkHistoryMessage,
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
+import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
+import type { InboundPipelineHost } from '../src/inbound/turn-state-registry.js'
 import { SessionCoordinator } from '../src/session-coordinator.js'
 import { handleSlashCommand, type SlashCommandHost } from '../src/slash-commands.js'
 import { BridgeDatabase } from '../src/storage/database.js'
@@ -20,6 +28,10 @@ import { LarkBridgeStore } from '../src/store.js'
 import { TopicService, type TopicChangeEvent } from '../src/topics/topic-service.js'
 import type { RuntimeCatalog } from '../src/runtime-catalog.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+
+const execFileAsync = promisify(execFile)
+const here = fileURLToPath(new URL('.', import.meta.url))
+const cliEntryPath = resolve(here, '../../cli/bin/workmate.mjs')
 
 const tempDirs: string[] = []
 
@@ -947,6 +959,544 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       expect(JSON.stringify(cards[0])).toContain('上线话题管理一期')
       expect(JSON.stringify(cards[0])).toContain('执行 3981 E2E 实测')
       expect(JSON.stringify(cards[0])).not.toContain('快速抽取')
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
+  it('supports CLI boolean topic flags in both trailing and leading argument orders (--dry-run)', async () => {
+    const server = createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/workmate/bots/bot_alpha') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            bot: {
+              id: 'bot_alpha',
+              name: 'Alpha Bot',
+              larkAppId: 'cli_alpha',
+              defaultWorkingDir: '/tmp',
+              enabled: true,
+            },
+          }),
+        )
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: 'not_found' }))
+    })
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    const addr = server.address() as { port: number }
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
+
+    try {
+      const runDry = async (args: string[]) => {
+        const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
+          env: {
+            ...process.env,
+            WORKMATE_API_URL: apiBaseUrl,
+            WORKMATE_CLI_TOKEN: 'test-cli-token',
+            WORKMATE_OPERATOR_TOKEN: 'test-op-token',
+            DSH_SESSION_ID: '',
+            DSH_IN_AGENT_SESSION: '',
+            ANTIGRAVITY_CONVERSATION_ID: '',
+            CLAUDE_SESSION_ID: '',
+            CODEX_THREAD_ID: '',
+          },
+        })
+        return JSON.parse(stdout) as {
+          readonly ok: boolean
+          readonly dryRun: boolean
+          readonly botId: string
+          readonly payload: Record<string, unknown>
+        }
+      }
+
+      const trailingOff = await runDry([
+        'bot',
+        'update',
+        'bot_alpha',
+        '--no-footer-topic-title',
+        '--no-topic-status-reaction',
+        '--dry-run',
+      ])
+      expect(trailingOff.ok).toBe(true)
+      expect(trailingOff.dryRun).toBe(true)
+      expect(trailingOff.botId).toBe('bot_alpha')
+      expect(trailingOff.payload.replyFooterTopicTitle).toBe(false)
+      expect(trailingOff.payload.topicStatusReaction).toBe(false)
+
+      const leadingOff = await runDry([
+        'bot',
+        'update',
+        '--no-footer-topic-title',
+        '--no-topic-status-reaction',
+        'bot_alpha',
+        '--dry-run',
+      ])
+      expect(leadingOff.botId).toBe('bot_alpha')
+      expect(leadingOff.payload.replyFooterTopicTitle).toBe(false)
+      expect(leadingOff.payload.topicStatusReaction).toBe(false)
+
+      const mixedOrderOn = await runDry([
+        'bot',
+        'update',
+        '--footer-topic-title',
+        'bot_alpha',
+        '--topic-status-reaction',
+        '--dry-run',
+      ])
+      expect(mixedOrderOn.botId).toBe('bot_alpha')
+      expect(mixedOrderOn.payload.replyFooterTopicTitle).toBe(true)
+      expect(mixedOrderOn.payload.topicStatusReaction).toBe(true)
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+  })
+
+  it('handles Turn 1 waiting state (claims in-flight OnIt before OneSecond, scopes out per_message/chat, anchors settle by replyToMessageId)', async () => {
+    const dir = createTempDir()
+    const store = new LarkBridgeStore(dir)
+    const bot = makeBot({ receivedReactionEmoji: 'OnIt', groupSessionMode: 'thread' })
+    store.upsertBot(bot)
+    const mock = createMockTransport(bot.id)
+
+    let inFlightReactionRemoved = false
+    let pendingInteraction = true
+    const executingTurns = new Map<
+      string,
+      {
+        readonly botId: string
+        readonly chatId: string
+        readonly chatType: 'group'
+        readonly routeKey: string
+        readonly sessionMode: 'thread' | 'per_message' | 'chat'
+        readonly replyMode: 'new-topic' | 'reply' | 'chat'
+        readonly messageId: string
+        readonly replyToMessageId: string
+        readonly senderType: 'user'
+        readonly senderOpenId: string
+        readonly senderName: string
+      }
+    >([
+      [
+        'sess_turn1',
+        {
+          botId: bot.id,
+          chatId: 'oc_team',
+          chatType: 'group',
+          routeKey: `${bot.larkAppId}:oc_team:om_turn1_root`,
+          sessionMode: 'thread',
+          replyMode: 'new-topic',
+          messageId: 'om_turn1_root',
+          replyToMessageId: 'om_turn1_root',
+          senderType: 'user',
+          senderOpenId: 'ou_alice',
+          senderName: 'Alex',
+        },
+      ],
+      [
+        'sess_per_msg',
+        {
+          botId: bot.id,
+          chatId: 'oc_team',
+          chatType: 'group',
+          routeKey: `${bot.larkAppId}:oc_team:msg:om_pm_1`,
+          sessionMode: 'per_message',
+          replyMode: 'reply',
+          messageId: 'om_pm_1',
+          replyToMessageId: 'om_pm_1',
+          senderType: 'user',
+          senderOpenId: 'ou_alice',
+          senderName: 'Alex',
+        },
+      ],
+    ])
+
+    const service = new TopicService({
+      ctx: createMockContext(),
+      store,
+      getTransport: (id) => (id === bot.id ? mock.transport : undefined),
+      getExecutingTurnContext: (sid) => executingTurns.get(sid),
+      claimActiveTurnReaction: (req) => {
+        if (
+          req.sessionId === 'sess_turn1' &&
+          req.botId === bot.id &&
+          req.messageId === 'om_turn1_root' &&
+          !inFlightReactionRemoved
+        ) {
+          inFlightReactionRemoved = true
+          return { reactionId: 'rx_inflight_onit' }
+        }
+        return undefined
+      },
+      hasPendingInteractionForSession: () => pendingInteraction,
+    })
+
+    try {
+      // Non-eligible per_message session must NOT create a chat_topics row or add reactions
+      const skipped = await service.markWaitingBySession({
+        sessionId: 'sess_per_msg',
+        botId: bot.id,
+        chatId: 'oc_team',
+        chatType: 'group',
+        replyToMessageId: 'om_pm_1',
+        reason: 'ask_user',
+      })
+      expect(skipped).toBeUndefined()
+      expect(store.topicRepo.getTopic('oc_team', 'om_pm_1')).toBeUndefined()
+      expect(mock.added).toHaveLength(0)
+
+      // Turn 1 eligible thread session: creates waiting row, removes claimed OnIt, adds OneSecond
+      const waiting = await service.markWaitingBySession({
+        sessionId: 'sess_turn1',
+        botId: bot.id,
+        chatId: 'oc_team',
+        chatType: 'group',
+        replyToMessageId: 'om_turn1_root',
+        reason: 'ask_user',
+      })
+      expect(inFlightReactionRemoved).toBe(true)
+      expect(waiting?.status).toBe('waiting')
+      expect(waiting?.turnCount).toBe(0)
+      expect(waiting?.title).toBe('')
+      expect(mock.removed).toEqual([{ messageId: 'om_turn1_root', reactionId: 'rx_inflight_onit' }])
+      expect(mock.added.map((a) => a.emoji)).toEqual(['OneSecond'])
+
+      // Seed a second waiting topic sharing the same sessionId to verify replyToMessageId anchoring
+      store.topicRepo.upsertTopic({
+        chatId: 'oc_team',
+        topicAnchor: 'om_other_branch',
+        rootMessageId: 'om_other_branch',
+        ownerBotId: bot.id,
+        latestSessionId: 'sess_turn1',
+        title: '另一分支话题',
+        status: 'waiting',
+        nowMs: Date.now() + 5_000,
+      })
+
+      pendingInteraction = false
+      await service.markActiveAfterInteractionBySession({
+        sessionId: 'sess_turn1',
+        chatId: 'oc_team',
+        chatType: 'group',
+        replyToMessageId: 'om_turn1_root',
+      })
+      expect(store.topicRepo.getTopic('oc_team', 'om_turn1_root')?.status).toBe('active')
+      expect(store.topicRepo.getTopic('oc_team', 'om_turn1_root')?.statusReactionEmoji).toBe('OnIt')
+      // The other branch topic must stay untouched
+      expect(store.topicRepo.getTopic('oc_team', 'om_other_branch')?.status).toBe('waiting')
+
+      // Turn 1 reply delivery populates heuristic title, increments turnCount to 1, and skips redundant OnIt API
+      const addedBeforeReply = mock.added.length
+      const delivered = await service.recordReplyDelivery({
+        bot,
+        msg: makeGroupMsg({ messageId: 'om_turn1_root' }),
+        sessionMode: 'thread',
+        replyMode: 'new-topic',
+        sessionId: 'sess_turn1',
+        sent: { messageId: 'om_bot_r1', rootId: 'om_turn1_root', threadId: 'omt_turn1' },
+        userText: '帮我排查一下首轮审批问题',
+        senderName: 'Alex',
+      })
+      expect(delivered?.title).toBe('首轮审批问题')
+      expect(delivered?.turnCount).toBe(1)
+      expect(delivered?.threadId).toBe('omt_turn1')
+      expect(mock.added.length).toBe(addedBeforeReply)
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
+  it('does not reopen a done topic on main-stream quote in new-topic mode and respects group sessionMode overrides in slash commands', async () => {
+    const dir = createTempDir()
+    const store = new LarkBridgeStore(dir)
+    const bot = makeBot({ groupReplyMode: 'new-topic', groupSessionMode: 'thread' })
+    store.upsertBot(bot)
+    const mock = createMockTransport(bot.id)
+    const service = new TopicService({
+      ctx: createMockContext(),
+      store,
+      getTransport: () => mock.transport,
+    })
+
+    try {
+      store.topicRepo.upsertTopic({
+        chatId: 'oc_team',
+        topicAnchor: 'om_done_root',
+        rootMessageId: 'om_done_root',
+        threadId: 'omt_done_1',
+        ownerBotId: bot.id,
+        title: '已结单历史话题',
+        status: 'done',
+        nowMs: Date.now() - 60_000,
+      })
+
+      // Main-stream quote (`!threadId && rootId`) under `replyMode: 'new-topic'` spawns an independent topic,
+      // so it must NOT reopen the quoted done topic.
+      await service.onHumanMessageInbound({
+        msg: makeGroupMsg({
+          messageId: 'om_new_quote_msg',
+          rootId: 'om_done_root',
+          text: '顺便引用之前结论提个新需求',
+        }),
+        sessionMode: 'thread',
+        replyMode: 'new-topic',
+      })
+      expect(store.topicRepo.getTopic('oc_team', 'om_done_root')?.status).toBe('done')
+      expect(mock.added).toHaveLength(0)
+
+      // Group override `sessionMode: 'per_message'` rejects /title and /done cleanly
+      const perMessageGroup = LarkGroupConfigSchema.parse({
+        key: `${bot.id}:oc_pm_group`,
+        botId: bot.id,
+        chatId: 'oc_pm_group',
+        sessionMode: 'per_message',
+      })
+      store.upsertGroup(perMessageGroup)
+
+      const host: SlashCommandHost = {
+        ctx: createMockContext(),
+        store,
+        runtimes: {} as unknown as RuntimeCatalog,
+        topics: service,
+        unbindRoute: vi.fn(async () => false),
+        sessionWebUrl: (sid) => `http://127.0.0.1:3980/#session=${sid}`,
+        runTurn: vi.fn(async () => ''),
+      }
+      const replies: string[] = []
+      await handleSlashCommand(host, {
+        bot,
+        group: perMessageGroup,
+        chatType: 'group',
+        chatId: 'oc_pm_group',
+        messageId: 'om_pm_cmd',
+        rootId: 'om_pm_root',
+        threadId: 'omt_pm_1',
+        command: { name: 'title', args: '不应创建标题' },
+        routeKey: `${bot.larkAppId}:oc_pm_group:om_pm_root`,
+        workingDir: '/Users/demo/project',
+        workspaceName: 'demo',
+        reply: async (t) => {
+          replies.push(t)
+        },
+      })
+      expect(replies[0]).toContain('请在具体群聊话题内使用 `/title')
+      expect(store.topicRepo.countTopicsByChat('oc_pm_group')).toEqual({
+        active: 0,
+        waiting: 0,
+        done: 0,
+      })
+
+      // Main-stream quote under `new-topic` mode sending /done must not close quoted topic or create a fake row
+      const quoteCmdReplies: string[] = []
+      await handleSlashCommand(host, {
+        bot,
+        chatType: 'group',
+        chatId: 'oc_team',
+        messageId: 'om_quote_done_cmd',
+        rootId: 'om_done_root',
+        command: { name: 'done', args: '' },
+        routeKey: `${bot.larkAppId}:oc_team:om_quote_done_cmd`,
+        workingDir: '/Users/demo/project',
+        workspaceName: 'demo',
+        reply: async (t) => {
+          quoteCmdReplies.push(t)
+        },
+      })
+      expect(quoteCmdReplies[0]).toContain('请在具体群聊话题内使用 `/done`')
+      expect(store.topicRepo.getTopic('oc_team', 'om_quote_done_cmd')).toBeUndefined()
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
+  it('preserves managed root status reactions and adopts root reaction on process-restart recovery', async () => {
+    const dir = createTempDir()
+    const store = new LarkBridgeStore(dir)
+    const bot = makeBot({ receivedReactionEmoji: 'OnIt', useInteractiveCard: true })
+    store.upsertBot(bot)
+    const mock = createMockTransport(bot.id)
+    const sentReplies: Array<Record<string, unknown>> = []
+    ;(mock.transport as unknown as Record<string, unknown>).sendReply = vi.fn(
+      async (opts: Record<string, unknown>) => {
+        sentReplies.push(opts)
+        return { messageId: 'om_rec_reply_1', rootId: 'om_rec_root', threadId: 'omt_rec_1' }
+      },
+    )
+    const ctx = createMockContext()
+    const service = new TopicService({
+      ctx,
+      store,
+      getTransport: () => mock.transport,
+    })
+    const host = {
+      ctx,
+      store,
+      topics: service,
+      sessionWebUrl: (sid: string) => `http://127.0.0.1:3980/#session=${sid}`,
+      isDisposed: () => false,
+    } as unknown as InboundPipelineHost
+    const hydrator = new InboundPayloadHydrator(host)
+
+    try {
+      await deliverRecoveredCompletedTurn(host, hydrator, {
+        bot,
+        transport: mock.transport,
+        groupConfig: undefined,
+        turn: {
+          id: 'pt_root',
+          botId: bot.id,
+          chatId: 'oc_team',
+          messageId: 'om_rec_root',
+          routeKey: `${bot.larkAppId}:oc_team:om_rec_root`,
+          replyMode: 'new-topic',
+          trigger: 'mention',
+          allowSilentEmptyReply: false,
+          reactionId: 'rx_root_preserved',
+          sessionId: 'sess_rec_1',
+          startedAtMs: Date.now() - 10_000,
+          status: 'interrupted',
+          inboundMsg: makeGroupMsg({ messageId: 'om_rec_root', text: '重启恢复话题测试' }),
+        },
+        peerTurns: [
+          {
+            id: 'pt_peer',
+            botId: bot.id,
+            chatId: 'oc_team',
+            messageId: 'om_rec_followup',
+            routeKey: `${bot.larkAppId}:oc_team:om_rec_root`,
+            replyMode: 'new-topic',
+            trigger: 'active-thread',
+            allowSilentEmptyReply: false,
+            reactionId: 'rx_followup_temp',
+            sessionId: 'sess_rec_1',
+            startedAtMs: Date.now() - 8_000,
+            status: 'interrupted',
+          },
+        ],
+        replyText: '重启后补发最终回复完成',
+        silencedByTool: false,
+      })
+
+      expect(sentReplies).toHaveLength(1)
+      const saved = store.topicRepo.getTopic('oc_team', 'om_rec_root')
+      expect(saved?.statusReactionId).toBe('rx_root_preserved')
+      expect(saved?.statusReactionEmoji).toBe('OnIt')
+      // Root reaction is adopted & preserved; only the follow-up temporary reaction is removed
+      expect(mock.removed).toEqual([{ messageId: 'om_rec_followup', reactionId: 'rx_followup_temp' }])
+      expect(mock.added).toHaveLength(0)
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
+  it('pushes down exact filtered COUNT for /tasks keyword queries (>15 hits) and filters Feishu card fallback text in /summary', async () => {
+    const dir = createTempDir()
+    const store = new LarkBridgeStore(dir)
+    const bot = makeBot()
+    store.upsertBot(bot)
+    const mock = createMockTransport(bot.id)
+    const service = new TopicService({
+      ctx: createMockContext(),
+      store,
+      getTransport: () => mock.transport,
+    })
+
+    const now = Date.now()
+    for (let i = 1; i <= 18; i += 1) {
+      store.topicRepo.upsertTopic({
+        chatId: 'oc_team',
+        topicAnchor: `om_alert_${i}`,
+        rootMessageId: `om_alert_${i}`,
+        ownerBotId: bot.id,
+        title: `线上告警排查 #${i}`,
+        status: i <= 10 ? 'active' : 'done',
+        nowMs: now + i * 1_000,
+      })
+    }
+
+    const host: SlashCommandHost = {
+      ctx: createMockContext(),
+      store,
+      runtimes: {} as unknown as RuntimeCatalog,
+      topics: service,
+      unbindRoute: vi.fn(async () => false),
+      sessionWebUrl: (sid) => `http://127.0.0.1:3980/#session=${sid}`,
+      listThreadMessages: vi.fn(async () => [
+        {
+          messageId: 'om_card_1',
+          senderType: 'user' as const,
+          msgType: 'text',
+          text: '核查告警阈值配置',
+          createTimeMs: now,
+          resources: [],
+        },
+        {
+          messageId: 'om_card_2',
+          senderType: 'bot' as const,
+          msgType: 'interactive',
+          text: FEISHU_CARD_FALLBACK_TEXT,
+          createTimeMs: now + 1_000,
+          resources: [],
+        },
+        {
+          messageId: 'om_card_3',
+          senderType: 'bot' as const,
+          msgType: 'text',
+          text: '已确认阈值偏低并调整为 500ms。',
+          createTimeMs: now + 2_000,
+          resources: [],
+        },
+      ]),
+      runTurn: vi.fn(async () => ''),
+    }
+
+    try {
+      expect(store.topicRepo.countTopicsByChatFiltered('oc_team', { query: '告警' })).toBe(18)
+
+      const taskCards: Array<Record<string, unknown>> = []
+      await handleSlashCommand(host, {
+        bot,
+        chatType: 'group',
+        chatId: 'oc_team',
+        messageId: 'om_cmd_tasks',
+        command: { name: 'tasks', args: '告警' },
+        routeKey: `${bot.larkAppId}:oc_team:om_cmd_tasks`,
+        workingDir: '/Users/demo/project',
+        workspaceName: 'demo',
+        reply: async () => {},
+        replyCard: async (c) => {
+          taskCards.push(c)
+        },
+      })
+      const taskCardJson = JSON.stringify(taskCards[0])
+      expect(taskCardJson).toContain('仅展示最近 15 条（共 18 条匹配）')
+
+      const summaryCards: Array<Record<string, unknown>> = []
+      await handleSlashCommand(host, {
+        bot,
+        chatType: 'group',
+        chatId: 'oc_team',
+        messageId: 'om_cmd_sum',
+        rootId: 'om_alert_1',
+        threadId: 'omt_alert_1',
+        command: { name: 'summary', args: '' },
+        routeKey: `${bot.larkAppId}:oc_team:om_alert_1`,
+        workingDir: '/Users/demo/project',
+        workspaceName: 'demo',
+        reply: async () => {},
+        replyCard: async (c) => {
+          summaryCards.push(c)
+        },
+      })
+      const summaryJson = JSON.stringify(summaryCards[0])
+      expect(summaryJson).toContain('已确认阈值偏低并调整为 500ms')
+      expect(summaryJson).not.toContain(FEISHU_CARD_FALLBACK_TEXT)
     } finally {
       service.dispose()
       store.close()

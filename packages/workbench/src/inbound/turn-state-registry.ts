@@ -359,6 +359,38 @@ export class TurnStateRegistry {
     return sid ? this.executingTurnBySession.get(sid) : undefined
   }
 
+  /**
+   * Transfers ownership of an in-flight turn's initial reaction on a topic root message
+   * to `TopicService` (e.g. when Turn 1 enters `waiting` before reply delivery), marking
+   * `reactionRemoved = true` so turn-end cleanup will not double-remove or race with it.
+   */
+  claimActiveTurnReaction(input: {
+    readonly sessionId: string
+    readonly botId: string
+    readonly messageId: string
+  }): { readonly reactionId: string } | undefined {
+    const sid = input.sessionId.trim()
+    const botId = input.botId.trim()
+    const messageId = input.messageId.trim()
+    if (!sid || !botId || !messageId) return undefined
+    for (const turn of this.activeTurns.values()) {
+      if (
+        turn.settled ||
+        turn.reactionRemoved ||
+        !turn.reactionId ||
+        turn.sessionId !== sid ||
+        turn.botId !== botId ||
+        turn.messageId !== messageId
+      ) {
+        continue
+      }
+      const reactionId = turn.reactionId
+      turn.reactionRemoved = true
+      return { reactionId }
+    }
+    return undefined
+  }
+
   registerExecutingTurnContext(
     sessionId: string,
     ctx: ExecutingTurnContext,

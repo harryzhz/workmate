@@ -89,6 +89,7 @@ export interface FeishuApprovalServiceHost {
     readonly botId: string
     readonly chatId: string
     readonly chatType: 'p2p' | 'group'
+    readonly replyToMessageId?: string
     readonly kind: 'approval' | 'ask_user'
   }) => void
 }

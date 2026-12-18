@@ -7,6 +7,7 @@ import {
   extractRouteScope,
   hasInjectedPromptMarkup,
   normalizeTopicTitle,
+  resolveEffectiveReactionEmoji,
   resolveEffectiveTopicStatusReaction,
   type GroupReplyMode,
   type GroupSessionMode,
@@ -37,10 +38,34 @@ export interface TopicChangeEvent {
   readonly timestampMs: number
 }
 
+export interface TopicExecutingTurnLike {
+  readonly botId: string
+  readonly chatId: string
+  readonly chatType: 'p2p' | 'group'
+  readonly routeKey: string
+  readonly sessionMode?: GroupSessionMode | 'p2p' | string
+  readonly replyMode?: GroupReplyMode
+  readonly messageId?: string
+  readonly rootId?: string
+  readonly threadId?: string
+  readonly replyToMessageId?: string
+  readonly senderType?: 'user' | 'bot'
+  readonly senderOpenId?: string
+  readonly senderName?: string
+  readonly originHumanOpenId?: string
+  readonly originHumanName?: string
+}
+
 export interface TopicServiceHost {
   readonly ctx: Context
   readonly store: LarkBridgeStore
   readonly getTransport: (botId: string) => LarkBotTransport | undefined
+  readonly getExecutingTurnContext?: (sessionId: string) => TopicExecutingTurnLike | undefined
+  readonly claimActiveTurnReaction?: (input: {
+    readonly sessionId: string
+    readonly botId: string
+    readonly messageId: string
+  }) => { readonly reactionId: string } | undefined
   readonly hasPendingInteractionForSession?: (sessionId: string) => boolean
   readonly isDisposed?: () => boolean
 }
@@ -294,6 +319,7 @@ export class TopicService {
   async onHumanMessageInbound(input: {
     readonly msg: InboundLarkMessage
     readonly sessionMode?: GroupSessionMode
+    readonly replyMode?: GroupReplyMode
     readonly routeKey?: string
     readonly sessionId?: string
   }): Promise<ChatTopicRecord | undefined> {
@@ -316,6 +342,7 @@ export class TopicService {
       ...(msg.threadId ? { threadId: msg.threadId } : {}),
       ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
       messageId: msg.messageId,
+      ...(input.replyMode ? { replyMode: input.replyMode } : {}),
       ...(input.routeKey ? { routeKey: input.routeKey } : {}),
     })
     const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, {
@@ -616,21 +643,27 @@ export class TopicService {
 
   /**
    * Marks a group topic as `waiting` (`OneSecond`) when an approval or ask-user card
-   * is issued for its session.
+   * is issued for its session. On Turn 1 (before any reply has been delivered), creates
+   * an initial `waiting` ledger row after verifying group-thread eligibility and claims
+   * any same-owner in-flight received reaction on the root message so `OneSecond`
+   * cleanly replaces `OnIt` instead of stacking two reactions.
    */
   async markWaitingBySession(input: {
     readonly sessionId: string
+    readonly botId?: string
     readonly chatId: string
     readonly chatType?: string
     readonly replyToMessageId?: string
     readonly reason: 'approval' | 'ask_user'
   }): Promise<ChatTopicRecord | undefined> {
+    if (this.disposed || this.host.isDisposed?.()) return undefined
     if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
-    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
-      sessionId: input.sessionId,
-      ...(input.replyToMessageId ? { rootMessageId: input.replyToMessageId } : {}),
-    })
-    if (!existing || existing.status === 'done') return existing
+    const { execTurn, turnAnchor, existing } = this.resolveTopicForSessionInteraction(input)
+
+    if (!existing) {
+      return await this.createWaitingTopicForFirstTurn(input, execTurn, turnAnchor)
+    }
+    if (existing.status === 'done') return existing
     if (existing.status === 'waiting') {
       await this.syncStatusReaction(existing)
       return existing
@@ -659,6 +692,147 @@ export class TopicService {
     return updated
   }
 
+  private async createWaitingTopicForFirstTurn(
+    input: {
+      readonly sessionId: string
+      readonly botId?: string
+      readonly chatId: string
+      readonly replyToMessageId?: string
+      readonly reason: 'approval' | 'ask_user'
+    },
+    execTurn: TopicExecutingTurnLike | undefined,
+    precomputedAnchor: ResolvedTopicAnchorInfo | undefined,
+  ): Promise<ChatTopicRecord | undefined> {
+    const binding = this.host.store.getBindingBySessionId?.(input.sessionId)
+    const botId = input.botId?.trim() || execTurn?.botId?.trim() || binding?.botId?.trim() || ''
+    if (!botId) return undefined
+
+    const bot = this.host.store.getBot(botId)
+    const effectiveGroup = bot ? this.loadEffectiveGroup(bot.id, input.chatId) : undefined
+    const effectiveSessionMode =
+      execTurn?.sessionMode ??
+      (effectiveGroup && effectiveGroup.sessionMode !== 'inherit'
+        ? effectiveGroup.sessionMode
+        : bot?.groupSessionMode)
+    const routeKey = execTurn?.routeKey ?? binding?.routeKey
+    if (
+      !isGroupTopicEligible({
+        chatType: 'group',
+        ...(effectiveSessionMode ? { sessionMode: effectiveSessionMode } : {}),
+        ...(routeKey ? { routeKey } : {}),
+        ...(execTurn?.threadId ? { threadId: execTurn.threadId } : {}),
+        ...(execTurn?.rootId ?? input.replyToMessageId
+          ? { rootId: execTurn?.rootId ?? input.replyToMessageId }
+          : {}),
+      })
+    ) {
+      return undefined
+    }
+
+    const anchorInfo =
+      precomputedAnchor ??
+      resolveCanonicalTopicAnchor({
+        ...(input.replyToMessageId ? { replyAnchorMessageId: input.replyToMessageId } : {}),
+        ...(routeKey ? { routeKey } : {}),
+      })
+    if (!anchorInfo?.topicAnchor || !anchorInfo.rootMessageId) return undefined
+
+    const ownerBotId = this.resolveOwnerBotId(input.chatId, botId)
+    const creatorOpenId =
+      execTurn?.senderType === 'user' ? execTurn.senderOpenId : execTurn?.originHumanOpenId
+    const creatorName =
+      execTurn?.senderType === 'user' ? execTurn.senderName : execTurn?.originHumanName
+    const nowMs = Date.now()
+
+    let saved = this.host.store.topicRepo.upsertTopic({
+      chatId: input.chatId,
+      topicAnchor: anchorInfo.topicAnchor,
+      rootMessageId: anchorInfo.rootMessageId,
+      ...(anchorInfo.threadId ? { threadId: anchorInfo.threadId } : {}),
+      ownerBotId,
+      latestSessionId: input.sessionId,
+      title: '',
+      titleSource: 'heuristic',
+      status: 'waiting',
+      statusReason: input.reason,
+      ...(creatorOpenId ? { creatorOpenId } : {}),
+      ...(creatorName ? { creatorName } : {}),
+      incrementTurnCount: false,
+      nowMs,
+    })
+    if (!saved) return undefined
+
+    // Claim any same-owner in-flight received reaction on the root message before syncing
+    // `OneSecond` so `syncStatusReaction` removes `OnIt` first and prevents dual reactions.
+    const ownerBot = this.host.store.getBot(saved.ownerBotId)
+    const ownerGroup = ownerBot ? this.loadEffectiveGroup(ownerBot.id, saved.chatId) : undefined
+    if (
+      saved.rootMessageId &&
+      !saved.statusReactionId &&
+      ownerBot &&
+      resolveEffectiveTopicStatusReaction(ownerBot, ownerGroup) &&
+      this.host.getTransport(saved.ownerBotId)
+    ) {
+      const claimed = this.host.claimActiveTurnReaction?.({
+        sessionId: input.sessionId,
+        botId: saved.ownerBotId,
+        messageId: saved.rootMessageId,
+      })
+      if (claimed?.reactionId) {
+        const claimedEmoji = resolveEffectiveReactionEmoji(ownerBot, ownerGroup) ?? 'OnIt'
+        saved =
+          this.host.store.topicRepo.updateReactionState(saved.chatId, saved.topicAnchor, {
+            reactionId: claimed.reactionId,
+            botId: saved.ownerBotId,
+            emoji: claimedEmoji,
+          }) ?? saved
+      }
+    }
+
+    this.emitChange({
+      kind: 'created',
+      chatId: saved.chatId,
+      topicAnchor: saved.topicAnchor,
+      topic: saved,
+      timestampMs: nowMs,
+    })
+    await this.syncStatusReaction(saved)
+    return this.host.store.topicRepo.getTopic(saved.chatId, saved.topicAnchor) ?? saved
+  }
+
+  private resolveTopicForSessionInteraction(input: {
+    readonly sessionId: string
+    readonly chatId: string
+    readonly replyToMessageId?: string
+  }): {
+    readonly execTurn: TopicExecutingTurnLike | undefined
+    readonly turnAnchor: ResolvedTopicAnchorInfo | undefined
+    readonly existing: ChatTopicRecord | undefined
+  } {
+    const execTurn = this.host.getExecutingTurnContext?.(input.sessionId)
+    const turnAnchor = execTurn
+      ? resolveCanonicalTopicAnchor({
+          ...(execTurn.rootId ? { rootId: execTurn.rootId } : {}),
+          ...(execTurn.threadId ? { threadId: execTurn.threadId } : {}),
+          ...(input.replyToMessageId ?? execTurn.replyToMessageId
+            ? { replyAnchorMessageId: input.replyToMessageId ?? execTurn.replyToMessageId }
+            : {}),
+          ...(execTurn.messageId ? { messageId: execTurn.messageId } : {}),
+          ...(execTurn.replyMode ? { replyMode: execTurn.replyMode } : {}),
+          routeKey: execTurn.routeKey,
+        })
+      : undefined
+    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
+      ...(turnAnchor?.topicAnchor ? { topicAnchor: turnAnchor.topicAnchor } : {}),
+      ...(turnAnchor?.rootMessageId ?? input.replyToMessageId
+        ? { rootMessageId: turnAnchor?.rootMessageId ?? input.replyToMessageId }
+        : {}),
+      ...(turnAnchor?.threadId ? { threadId: turnAnchor.threadId } : {}),
+      sessionId: input.sessionId,
+    })
+    return { execTurn, turnAnchor, existing }
+  }
+
   /**
    * Transitions a `waiting` group topic back to `active` (`OnIt`) once all pending
    * approvals/questions on its session have settled.
@@ -667,13 +841,14 @@ export class TopicService {
     readonly sessionId: string
     readonly chatId: string
     readonly chatType?: string
+    readonly replyToMessageId?: string
   }): Promise<ChatTopicRecord | undefined> {
     if (this.disposed || this.host.isDisposed?.()) return undefined
     if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
     if (this.host.hasPendingInteractionForSession?.(input.sessionId)) {
       return undefined
     }
-    const existing = this.host.store.topicRepo.findTopicBySession(input.sessionId, input.chatId)
+    const { existing } = this.resolveTopicForSessionInteraction(input)
     if (!existing || existing.status !== 'waiting') return existing
 
     const nowMs = Date.now()

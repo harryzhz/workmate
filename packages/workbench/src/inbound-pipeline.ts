@@ -132,6 +132,14 @@ export class InboundPipeline {
     return this.registry.getExecutingTurnContext(sessionId)
   }
 
+  claimActiveTurnReaction(input: {
+    readonly sessionId: string
+    readonly botId: string
+    readonly messageId: string
+  }): { readonly reactionId: string } | undefined {
+    return this.registry.claimActiveTurnReaction(input)
+  }
+
   registerEphemeralExecutingContext(
     sessionId: string,
     ctx: ExecutingTurnContext,

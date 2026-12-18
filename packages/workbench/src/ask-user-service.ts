@@ -661,6 +661,9 @@ export class FeishuAskUserService {
         botId: record.bot.id,
         chatId: record.view.chatId,
         chatType: record.view.chatType,
+        ...(record.origin.replyToMessageId
+          ? { replyToMessageId: record.origin.replyToMessageId }
+          : {}),
         kind: 'ask_user',
       })
     }

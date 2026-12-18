@@ -587,10 +587,10 @@ export class TopicRepo {
     return this.getTopic(chatId, topicAnchor)
   }
 
-  listTopicsByChat(rawChatId: string, options: ListChatTopicsOptions = {}): ChatTopicRecord[] {
-    const chatId = rawChatId.trim()
-    if (!chatId) return []
-    const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? DEFAULT_LIST_LIMIT)))
+  private buildChatFilterClause(
+    chatId: string,
+    options: { readonly status?: TopicStatus; readonly query?: string },
+  ): { readonly whereSql: string; readonly params: Array<string | number> } {
     const where: string[] = ['chat_id = ?']
     const params: Array<string | number> = [chatId]
 
@@ -606,17 +606,38 @@ export class TopicRepo {
       )
       params.push(pattern, pattern, pattern)
     }
+    return { whereSql: where.join(' AND '), params }
+  }
+
+  listTopicsByChat(rawChatId: string, options: ListChatTopicsOptions = {}): ChatTopicRecord[] {
+    const chatId = rawChatId.trim()
+    if (!chatId) return []
+    const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? DEFAULT_LIST_LIMIT)))
+    const { whereSql, params } = this.buildChatFilterClause(chatId, options)
     params.push(limit)
 
     const rows = this.db
       .prepare(
         `SELECT * FROM chat_topics
-          WHERE ${where.join(' AND ')}
+          WHERE ${whereSql}
           ORDER BY updated_at_ms DESC
           LIMIT ?`,
       )
       .all(...params) as unknown as ChatTopicRow[]
     return rows.map(hydrateRow)
+  }
+
+  countTopicsByChatFiltered(
+    rawChatId: string,
+    options: { readonly status?: TopicStatus; readonly query?: string } = {},
+  ): number {
+    const chatId = rawChatId.trim()
+    if (!chatId) return 0
+    const { whereSql, params } = this.buildChatFilterClause(chatId, options)
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM chat_topics WHERE ${whereSql}`)
+      .get(...params) as { cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
   }
 
   countTopicsByChat(rawChatId: string): ChatTopicStatusCounts {

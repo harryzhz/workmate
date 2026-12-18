@@ -819,13 +819,21 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     expect(store.listPendingTurns()).toHaveLength(0)
     // Zero new agent turns invoked for all 3 cases!
     expect(host.submittedWorkerPrompts).toHaveLength(0)
+    // Case A (`om_already_done`) delivered its group-topic reply, so `react_done_1` is adopted by `chat_topics`;
+    // Cases B & C were interrupted/cleaned up without a topic, so their reactions are removed.
+    expect(store.topicRepo.getTopic('oc_team_res', 'om_already_done')?.statusReactionId).toBe(
+      'react_done_1',
+    )
     expect(removedReactions).toEqual(
       expect.arrayContaining([
-        { messageId: 'om_already_done', reactionId: 'react_done_1' },
         { messageId: 'om_poison_1', reactionId: 'react_poison_1' },
         { messageId: 'om_expired_1', reactionId: 'react_expired_1' },
       ]),
     )
+    expect(removedReactions).not.toContainEqual({
+      messageId: 'om_already_done',
+      reactionId: 'react_done_1',
+    })
     const doneReply = sentReplies.find((r) => r.replyToMessageId === 'om_already_done')
     expect(doneReply?.text).toContain('构建已通过，共 42 项单测全绿。')
     const poisonReply = sentReplies.find((r) => r.replyToMessageId === 'om_poison_1')
@@ -1240,10 +1248,13 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
 
     const count = await manager.recoverStalePendingTurns(undefined, now)
     expect(count).toBe(2)
+    // Active-thread silent skip removes `react_at_1`; intercepted @mention fallback reply adopts `react_mention_1`.
     expect(removedReactions).toEqual([
       { messageId: 'om_at_silent_done', reactionId: 'react_at_1' },
-      { messageId: 'om_mention_sentinel_done', reactionId: 'react_mention_1' },
     ])
+    expect(
+      store.topicRepo.getTopic('oc_team_res_silent', 'om_mention_sentinel_done')?.statusReactionId,
+    ).toBe('react_mention_1')
     // Active-thread turn stayed completely silent; only @mention turn received fallback reply.
     expect(sentReplies).toHaveLength(1)
     expect(sentReplies[0]?.replyToMessageId).toBe('om_mention_sentinel_done')

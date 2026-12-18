@@ -185,6 +185,7 @@ export class InboundTurnExecutor {
           ?.onHumanMessageInbound({
             msg,
             sessionMode: preStage.routedDecision.sessionMode,
+            replyMode: preStage.routedDecision.replyMode,
             routeKey: preStage.routedDecision.routeKey,
           })
           .catch((err) => {
