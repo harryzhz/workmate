@@ -7,6 +7,7 @@ import { DREAMING_DRAWER_CSS } from './styles/dreaming-drawer.js'
 import { INTERACTIVE_AND_RESPONSIVE_CSS } from './styles/interactive-and-responsive.js'
 import { LAYOUT_AND_FIELDS_CSS } from './styles/layout-and-fields.js'
 import { MEMORY_CSS } from './styles/memory.js'
+import { RUNTIME_QUOTA_CSS } from './styles/runtime-quota.js'
 
 const STYLE_ELEMENT_ID = 'workmate-styles'
 
@@ -24,6 +25,7 @@ export const WORKMATE_UI_CSS = [
   COLLAB_TASK_DRAWER_CSS,
   AUTOMATION_AND_UPDATES_CSS,
   COCKPIT_AND_ROUTING_CSS,
+  RUNTIME_QUOTA_CSS,
   COLLAB_TEAMS_CSS,
   INTERACTIVE_AND_RESPONSIVE_CSS,
   '',
