@@ -265,6 +265,8 @@ export function newBotConfig(
     replyFooterSignature: true,
     replyFooterTopicTitle: true,
     topicStatusReaction: true,
+    topicBoardEnabled: false,
+    topicChatTabEnabled: false,
     signature: DEFAULT_BOT_SIGNATURE,
     receivedReactionEmoji: 'OnIt',
     idleCloseMinutes: 720,
@@ -318,6 +320,8 @@ function toBotConfig(record: BotRecord): BotConfig {
     sessionLinkGuestReadOnly: cloned.sessionLinkGuestReadOnly ?? true,
     replyFooterTopicTitle: cloned.replyFooterTopicTitle ?? true,
     topicStatusReaction: cloned.topicStatusReaction ?? true,
+    topicBoardEnabled: Boolean(cloned.topicBoardEnabled),
+    topicChatTabEnabled: Boolean(cloned.topicChatTabEnabled),
     substituteMode: cloneSubstituteMode(cloned.substituteMode, ['user', 'bot']),
     router: {
       ...DEFAULT_ROUTER_CONFIG,
@@ -1618,6 +1622,26 @@ function BotConversationAndMessageSection({
           label="话题根消息状态表情"
           checked={draft.topicStatusReaction !== false}
           onChange={(topicStatusReaction) => patch({ topicStatusReaction })}
+        />
+      </SettingRow>
+      <SettingRow
+        title="群顶动态任务看板"
+        desc="在群顶部维护单张自动刷新的任务看板卡片（也可在群内发 /board 开启）"
+      >
+        <Switch
+          label="群顶动态任务看板"
+          checked={Boolean(draft.topicBoardEnabled)}
+          onChange={(topicBoardEnabled) => patch({ topicBoardEnabled })}
+        />
+      </SettingRow>
+      <SettingRow
+        title="群顶栏任务标签页"
+        desc="为群聊顶栏挂载只读任务看板标签页（需配置非本机访问地址）"
+      >
+        <Switch
+          label="群顶栏任务标签页"
+          checked={Boolean(draft.topicChatTabEnabled)}
+          onChange={(topicChatTabEnabled) => patch({ topicChatTabEnabled })}
         />
       </SettingRow>
       <SettingRow

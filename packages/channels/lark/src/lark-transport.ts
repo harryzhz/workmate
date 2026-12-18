@@ -15,6 +15,19 @@ import {
   type CreateCotMessageResult,
 } from './cot.js'
 import {
+  createLarkChatTab,
+  deleteLarkChatTabs,
+  deleteLarkChatTopNotice,
+  listLarkChatTabs,
+  pinLarkMessage,
+  putLarkChatTopNotice,
+  unpinLarkMessage,
+  updateLarkChatTab,
+  type CreateLarkChatTabInput,
+  type LarkChatTab,
+  type UpdateLarkChatTabInput,
+} from './lark-chat-surface.js'
+import {
   isReadableMemberName,
   listChatMembersAndBotsWithDirectory,
   listJoinedLarkChats,
@@ -63,6 +76,11 @@ export type {
   ExternalSelfMessageEvent,
   LarkConnectionLifecycleEvent,
 } from './lark-transport-events.js'
+export type {
+  CreateLarkChatTabInput,
+  LarkChatTab,
+  UpdateLarkChatTabInput,
+} from './lark-chat-surface.js'
 
 function assertLarkApiResponseOk(res: unknown, action: string): void {
   if (!res || typeof res !== 'object') return
@@ -447,8 +465,13 @@ export class LarkBotTransport {
           const event = normalizeCardAction(data, this.getEventScope())
           if (!event || !this.callbacks.onCardAction) return {}
           const result = await this.callbacks.onCardAction(event)
-          if (result?.toast) {
-            return { toast: { type: result.toastType ?? 'info', content: result.toast } }
+          if (result?.toast || result?.card) {
+            return {
+              ...(result.toast
+                ? { toast: { type: result.toastType ?? 'info', content: result.toast } }
+                : {}),
+              ...(result.card ? { card: { type: 'raw', data: result.card } } : {}),
+            }
           }
           return {}
         } catch (err) {
@@ -1160,18 +1183,64 @@ export class LarkBotTransport {
     }
   }
 
-  async patchMessageCard(messageId: string, card: Record<string, unknown>): Promise<void> {
+  async patchMessageCard(
+    messageId: string,
+    card: Record<string, unknown>,
+    options?: { readonly throwOnError?: boolean },
+  ): Promise<void> {
     try {
-      await this.client.im.message.patch({
+      const res = await this.client.im.message.patch({
         path: { message_id: messageId },
         data: { content: JSON.stringify(card) },
       })
+      if (options?.throwOnError) {
+        assertLarkApiResponseOk(res, 'patchMessageCard')
+      }
     } catch (err) {
+      if (options?.throwOnError) throw err
       this.log(
         'warn',
         `patchMessageCard(${messageId}) failed: ${err instanceof Error ? err.message : String(err)}`,
       )
     }
+  }
+
+  async pinMessage(messageId: string): Promise<void> {
+    await pinLarkMessage(this.client, assertLarkApiResponseOk, messageId)
+  }
+
+  async unpinMessage(messageId: string): Promise<void> {
+    await unpinLarkMessage(this.client, assertLarkApiResponseOk, messageId)
+  }
+
+  async putChatTopNotice(chatId: string, messageId: string): Promise<void> {
+    await putLarkChatTopNotice(this.client, assertLarkApiResponseOk, chatId, messageId)
+  }
+
+  async deleteChatTopNotice(chatId: string): Promise<void> {
+    await deleteLarkChatTopNotice(this.client, assertLarkApiResponseOk, chatId)
+  }
+
+  async listChatTabs(chatId: string): Promise<LarkChatTab[]> {
+    return listLarkChatTabs(this.client, assertLarkApiResponseOk, chatId)
+  }
+
+  async createChatTab(
+    chatId: string,
+    input: CreateLarkChatTabInput,
+  ): Promise<LarkChatTab | undefined> {
+    return createLarkChatTab(this.client, assertLarkApiResponseOk, chatId, input)
+  }
+
+  async updateChatTab(
+    chatId: string,
+    input: UpdateLarkChatTabInput,
+  ): Promise<LarkChatTab | undefined> {
+    return updateLarkChatTab(this.client, assertLarkApiResponseOk, chatId, input)
+  }
+
+  async deleteChatTabs(chatId: string, tabIds: readonly string[]): Promise<void> {
+    await deleteLarkChatTabs(this.client, assertLarkApiResponseOk, chatId, tabIds)
   }
 
   private async requestWithTimeout<T>(

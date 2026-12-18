@@ -199,6 +199,10 @@ const BOOL_FLAGS = new Set([
   'no-footer-topic-title',
   'topic-status-reaction',
   'no-topic-status-reaction',
+  'topic-board',
+  'no-topic-board',
+  'topic-chat-tab',
+  'no-topic-chat-tab',
   'p2p',
   'no-p2p',
   'auto-steer',
@@ -258,6 +262,15 @@ function parseCliArgs(argv) {
     if (BOOL_FLAGS.has(key) && val === undefined) {
       const next = argv[i + 1]
       if (key === 'thread' && positionals[0] === 'history' && next !== undefined && !next.startsWith('-')) {
+        flags[key] = next
+        i += 1
+        continue
+      }
+      if (
+        (key === 'topic-board' || key === 'topic-chat-tab') &&
+        positionals[0] === 'group' &&
+        (next === 'inherit' || next === 'on' || next === 'off')
+      ) {
         flags[key] = next
         i += 1
         continue

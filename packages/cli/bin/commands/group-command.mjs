@@ -26,6 +26,8 @@ const GROUP_HELP = `用法：workmate group <子命令> [选项]
   --session-mode inherit|thread|per_message|chat    会话策略
   --trigger-mode inherit|mention_and_active_thread|mention_only  触发方式
   --idle-close <分钟|inherit>                       空闲归档时长
+  --topic-board inherit|on|off                      群顶动态任务看板开关
+  --topic-chat-tab inherit|on|off                   群顶栏任务标签页开关
   --role-mode inherit|append|override               角色模式（--role-name / --role-prompt / --role-prompt-file）
   --listener-on | --listener-off                    主动监听总开关（--listener-scope / --listener-mention-filter / --listener-sender-types / --listener-prompt / --listener-prompt-file 等）
   --collab-on | --collab-off                        多智能体协作开关（默认开启；--auto-local-peers / --no-auto-local-peers / --collab-peer <openId|botId|名称[::分工]> / --collab-coordinator / --collab-max-hops / --sync-local-peers）
@@ -114,6 +116,14 @@ function buildGroupPatchFromFlags(flags) {
       ? String(flags['topic-status-reaction-mode']).trim()
       : undefined,
   )
+  const rawTopicBoard = flags['topic-board'] ?? flags['topic-board-mode']
+  if (rawTopicBoard !== undefined && rawTopicBoard !== true) {
+    setIf('topicBoardEnabled', String(rawTopicBoard).trim())
+  }
+  const rawTopicChatTab = flags['topic-chat-tab'] ?? flags['topic-chat-tab-mode']
+  if (rawTopicChatTab !== undefined && rawTopicChatTab !== true) {
+    setIf('topicChatTabEnabled', String(rawTopicChatTab).trim())
+  }
   setIf(
     'signatureMode',
     flags['signature-mode'] !== undefined ? String(flags['signature-mode']).trim() : undefined,

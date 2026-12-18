@@ -64,6 +64,11 @@ export interface ListChatTopicsOptions {
   readonly limit?: number
 }
 
+export interface ListAllChatTopicsOptions extends ListChatTopicsOptions {
+  readonly chatId?: string
+  readonly botId?: string
+}
+
 export interface ChatTopicStatusCounts {
   readonly active: number
   readonly waiting: number
@@ -587,13 +592,25 @@ export class TopicRepo {
     return this.getTopic(chatId, topicAnchor)
   }
 
-  private buildChatFilterClause(
-    chatId: string,
-    options: { readonly status?: TopicStatus; readonly query?: string },
-  ): { readonly whereSql: string; readonly params: Array<string | number> } {
-    const where: string[] = ['chat_id = ?']
-    const params: Array<string | number> = [chatId]
+  private buildFilterClause(options: {
+    readonly chatId?: string
+    readonly botId?: string
+    readonly status?: TopicStatus
+    readonly query?: string
+  }): { readonly whereSql: string; readonly params: Array<string | number> } {
+    const where: string[] = []
+    const params: Array<string | number> = []
 
+    const chatId = options.chatId?.trim()
+    if (chatId) {
+      where.push('chat_id = ?')
+      params.push(chatId)
+    }
+    const botId = options.botId?.trim()
+    if (botId) {
+      where.push('(owner_bot_id = ? OR last_actor_bot_id = ?)')
+      params.push(botId, botId)
+    }
     if (options.status) {
       where.push('status = ?')
       params.push(options.status)
@@ -606,14 +623,59 @@ export class TopicRepo {
       )
       params.push(pattern, pattern, pattern)
     }
-    return { whereSql: where.join(' AND '), params }
+    return {
+      whereSql: where.length > 0 ? where.join(' AND ') : '1 = 1',
+      params,
+    }
+  }
+
+  listTopics(options: ListAllChatTopicsOptions = {}): ChatTopicRecord[] {
+    const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? 50)))
+    const { whereSql, params } = this.buildFilterClause(options)
+    params.push(limit)
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM chat_topics
+          WHERE ${whereSql}
+          ORDER BY updated_at_ms DESC
+          LIMIT ?`,
+      )
+      .all(...params) as unknown as ChatTopicRow[]
+    return rows.map(hydrateRow)
+  }
+
+  countTopics(
+    options: { readonly chatId?: string; readonly botId?: string; readonly query?: string } = {},
+  ): ChatTopicStatusCounts {
+    const { whereSql, params } = this.buildFilterClause({
+      ...(options.chatId ? { chatId: options.chatId } : {}),
+      ...(options.botId ? { botId: options.botId } : {}),
+      ...(options.query ? { query: options.query } : {}),
+    })
+    const rows = this.db
+      .prepare(
+        `SELECT status, COUNT(*) AS cnt
+           FROM chat_topics
+          WHERE ${whereSql}
+          GROUP BY status`,
+      )
+      .all(...params) as unknown as Array<{ status: string; cnt: number }>
+    let active = 0
+    let waiting = 0
+    let done = 0
+    for (const row of rows) {
+      if (row.status === 'active') active = Number(row.cnt)
+      else if (row.status === 'waiting') waiting = Number(row.cnt)
+      else if (row.status === 'done') done = Number(row.cnt)
+    }
+    return { active, waiting, done }
   }
 
   listTopicsByChat(rawChatId: string, options: ListChatTopicsOptions = {}): ChatTopicRecord[] {
     const chatId = rawChatId.trim()
     if (!chatId) return []
     const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? DEFAULT_LIST_LIMIT)))
-    const { whereSql, params } = this.buildChatFilterClause(chatId, options)
+    const { whereSql, params } = this.buildFilterClause({ chatId, ...options })
     params.push(limit)
 
     const rows = this.db
@@ -633,7 +695,7 @@ export class TopicRepo {
   ): number {
     const chatId = rawChatId.trim()
     if (!chatId) return 0
-    const { whereSql, params } = this.buildChatFilterClause(chatId, options)
+    const { whereSql, params } = this.buildFilterClause({ chatId, ...options })
     const row = this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM chat_topics WHERE ${whereSql}`)
       .get(...params) as { cnt?: number } | undefined
@@ -643,23 +705,7 @@ export class TopicRepo {
   countTopicsByChat(rawChatId: string): ChatTopicStatusCounts {
     const chatId = rawChatId.trim()
     if (!chatId) return { active: 0, waiting: 0, done: 0 }
-    const rows = this.db
-      .prepare(
-        `SELECT status, COUNT(*) AS cnt
-           FROM chat_topics
-          WHERE chat_id = ?
-          GROUP BY status`,
-      )
-      .all(chatId) as unknown as Array<{ status: string; cnt: number }>
-    let active = 0
-    let waiting = 0
-    let done = 0
-    for (const row of rows) {
-      if (row.status === 'active') active = Number(row.cnt)
-      else if (row.status === 'waiting') waiting = Number(row.cnt)
-      else if (row.status === 'done') done = Number(row.cnt)
-    }
-    return { active, waiting, done }
+    return this.countTopics({ chatId })
   }
 
   trimExcess(limit = this.maxRows): number {

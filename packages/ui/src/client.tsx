@@ -659,6 +659,8 @@ function WorkmateWorkbenchPage() {
         {tab === 'sessions' && (
           <SessionsView
             bindings={data.bindings}
+            topics={data.topics}
+            topicsLoaded={data.topicsLoaded}
             collabTasks={data.collabTasks}
             collabTasksLoaded={data.collabTasksLoaded}
             collabTeams={data.collabTeams}

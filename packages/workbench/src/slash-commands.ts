@@ -26,6 +26,7 @@ import {
   setSessionTeamModeEnabled,
 } from './swarm-mode.js'
 import { handleTopicSlashCommand, syncTopicOnCloseCommand } from './topics/topic-commands.js'
+import type { TopicBoardService } from './topics/topic-board-service.js'
 import type { TopicService } from './topics/topic-service.js'
 import type { LarkSessionBinding } from './types.js'
 
@@ -36,6 +37,7 @@ export interface SlashCommandHost {
   readonly runtimes: RuntimeCatalog
   readonly identity?: MemberIdentityService
   readonly topics?: TopicService
+  readonly topicBoard?: TopicBoardService
   readonly shutdownSignal?: AbortSignal
   unbindRoute(routeKey: string, options?: { archive?: boolean }): Promise<boolean>
   cancelRouteTurns?(input: UserCancelTurnRequest): Promise<UserCancelTurnResult>
@@ -114,7 +116,8 @@ const GROUP_HELP_TEXT = [
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话（群话题同步标为已完成）',
   '/title [新标题] - 查看或修改当前群话题短标题',
-  '/tasks（或 /topics） [关键词|active|waiting|done|all] - 查看本群话题任务清单卡片',
+  '/tasks（或 /topics） [关键词|active|waiting|done|all|pin|unpin|tab|untab] - 查看任务清单，或开关群顶动态看板与群顶栏标签页',
+  '/board - 开启并置顶/刷新本群动态任务看板（等同 /tasks pin）',
   '/summary - 生成当前群话题的结构化回顾卡片（不污染主会话）',
   '/done - 标记当前群话题已完成并归档会话（后续发言自动重开）',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
@@ -387,6 +390,7 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
     case 'done':
     case 'tasks':
     case 'topics':
+    case 'board':
     case 'summary':
       await handleTopicSlashCommand(host, input, binding)
       return

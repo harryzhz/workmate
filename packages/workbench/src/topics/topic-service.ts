@@ -937,6 +937,54 @@ export class TopicService {
     return updated
   }
 
+  /**
+   * Reopens a `done` group topic back to `active` (`OnIt`), clearing `closed_at_ms`
+   * and emitting a `status_changed` event for board/UI subscribers.
+   */
+  async reopenTopic(input: {
+    readonly chatId: string
+    readonly topicAnchor?: string
+    readonly rootMessageId?: string
+    readonly threadId?: string
+    readonly sessionId?: string
+    readonly reason?: string
+  }): Promise<ChatTopicRecord | undefined> {
+    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
+      ...(input.topicAnchor ? { topicAnchor: input.topicAnchor } : {}),
+      ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    })
+    if (!existing) return undefined
+    if (existing.status !== 'done') {
+      await this.syncStatusReaction(existing)
+      return existing
+    }
+
+    const nowMs = Date.now()
+    const updated = this.host.store.topicRepo.updateStatus(
+      existing.chatId,
+      existing.topicAnchor,
+      'active',
+      {
+        reason: input.reason ?? 'reopened',
+        updatedAtMs: nowMs,
+        closedAtMs: null,
+      },
+    )
+    if (!updated) return undefined
+    this.emitChange({
+      kind: 'status_changed',
+      chatId: updated.chatId,
+      topicAnchor: updated.topicAnchor,
+      topic: updated,
+      previousStatus: 'done',
+      timestampMs: nowMs,
+    })
+    await this.syncStatusReaction(updated)
+    return updated
+  }
+
   saveSummary(
     chatId: string,
     topicAnchor: string,

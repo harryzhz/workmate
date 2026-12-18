@@ -522,6 +522,7 @@ export class InboundPipeline {
         store: this.host.store,
         runtimes: this.host.runtimes,
         ...(this.host.topics ? { topics: this.host.topics } : {}),
+        ...(this.host.topicBoard ? { topicBoard: this.host.topicBoard } : {}),
         shutdownSignal: this.host.shutdownSignal,
         unbindRoute: (key, opts) => this.host.sessions.unbindRoute(key, opts),
         cancelRouteTurns: (req) =>

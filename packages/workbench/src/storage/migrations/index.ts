@@ -32,6 +32,7 @@ import { COLLAB_TASK_SESSIONS_MIGRATION } from './027-collab-task-sessions.js'
 import { SCHEDULE_DELEGATE_IDENTITY_MIGRATION } from './028-schedule-delegate-identity.js'
 import { DEFAULT_GROUP_COLLAB_MIGRATION } from './029-default-group-collab.js'
 import { CHAT_TOPICS_MIGRATION } from './030-chat-topics.js'
+import { CHAT_TOPIC_BOARDS_MIGRATION } from './031-chat-topic-boards.js'
 
 export type { SqlMigration }
 export {
@@ -65,6 +66,7 @@ export {
   SCHEDULE_DELEGATE_IDENTITY_MIGRATION,
   DEFAULT_GROUP_COLLAB_MIGRATION,
   CHAT_TOPICS_MIGRATION,
+  CHAT_TOPIC_BOARDS_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -98,6 +100,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   SCHEDULE_DELEGATE_IDENTITY_MIGRATION,
   DEFAULT_GROUP_COLLAB_MIGRATION,
   CHAT_TOPICS_MIGRATION,
+  CHAT_TOPIC_BOARDS_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -120,6 +123,7 @@ export const ENTITY_TABLE_NAMES = [
   'collab_team_group_bindings',
   'collab_task_sessions',
   'chat_topics',
+  'chat_topic_boards',
 ] as const
 
 export type EntityTableName = (typeof ENTITY_TABLE_NAMES)[number]

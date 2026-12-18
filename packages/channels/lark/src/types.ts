@@ -794,6 +794,8 @@ export const LarkBotConfigSchema = z.preprocess(
     replyFooterSignature: z.boolean().default(true),
     replyFooterTopicTitle: z.boolean().default(true),
     topicStatusReaction: z.boolean().default(true),
+    topicBoardEnabled: z.boolean().default(false),
+    topicChatTabEnabled: z.boolean().default(false),
     signature: z.string().default(DEFAULT_BOT_SIGNATURE),
     receivedReactionEmoji: z.string().default('OnIt'),
     idleCloseMinutes: z.number().min(0).default(720),
@@ -906,6 +908,8 @@ export const LarkGroupConfigSchema = z.preprocess(
     replyFooterModel: z.enum(['inherit', 'on', 'off']).default('inherit'),
     replyFooterTopicTitle: z.enum(['inherit', 'on', 'off']).default('inherit'),
     topicStatusReaction: z.enum(['inherit', 'on', 'off']).default('inherit'),
+    topicBoardEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
+    topicChatTabEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
     signatureMode: z.enum(['inherit', 'custom', 'off']).default('inherit'),
     signature: z.string().default(''),
 
@@ -1268,6 +1272,7 @@ export interface ParsedSlashCommand {
     | 'title'
     | 'tasks'
     | 'topics'
+    | 'board'
     | 'summary'
     | 'done'
     | 'help'
@@ -1371,6 +1376,8 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
+  resolveEffectiveTopicBoardEnabled,
+  resolveEffectiveTopicChatTabEnabled,
   resolveEffectiveTopicStatusReaction,
   resolveEffectiveWorkingDir,
   resolveEffectiveWorkspaceName,

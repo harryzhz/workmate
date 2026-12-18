@@ -808,6 +808,38 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
 .fb-dream-status-note[data-warning] {
   color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
 }
+.fb-topic-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+.fb-topic-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.fb-topic-rename-input {
+  flex: 1;
+  min-width: 120px;
+  max-width: 360px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-input, var(--dsw-alias-bg-layer1));
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 13px;
+}
+.fb-topic-rename-input:focus {
+  outline: none;
+  border-color: var(--dsw-alias-state-info-primary, var(--dsw-alias-border-focus));
+}
 .fb-banner button,
 .fb-toolbar > button,
 .fb-dir-toolbar button,

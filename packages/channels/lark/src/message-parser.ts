@@ -19,6 +19,7 @@ const SLASH_COMMANDS = new Set([
   'title',
   'tasks',
   'topics',
+  'board',
   'summary',
   'done',
   'help',

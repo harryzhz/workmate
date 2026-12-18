@@ -956,6 +956,69 @@ function GroupConversationAndMessageSection({
     (draft.cotEnabled ?? 'inherit') === 'inherit'
       ? Boolean(bot.cotEnabled)
       : draft.cotEnabled === 'on'
+  const effectiveTopicBoard =
+    (draft.topicBoardEnabled ?? 'inherit') === 'inherit'
+      ? Boolean(bot.topicBoardEnabled)
+      : draft.topicBoardEnabled === 'on'
+  const effectiveTopicChatTab =
+    (draft.topicChatTabEnabled ?? 'inherit') === 'inherit'
+      ? Boolean(bot.topicChatTabEnabled)
+      : draft.topicChatTabEnabled === 'on'
+  const [boardSync, setBoardSync] = useState<{ busy: boolean; note: string }>({
+    busy: false,
+    note: '',
+  })
+  const [tabSync, setTabSync] = useState<{ busy: boolean; note: string }>({
+    busy: false,
+    note: '',
+  })
+  useEffect(() => {
+    setBoardSync({ busy: false, note: '' })
+    setTabSync({ busy: false, note: '' })
+  }, [draft.botId, draft.chatId])
+
+  const handleSyncBoard = async () => {
+    if (boardSync.busy) return
+    setBoardSync({ busy: true, note: '正在同步群顶看板…' })
+    try {
+      const res = await bridgeApi.syncGroupTopicBoard(draft.botId, draft.chatId, { action: 'sync' })
+      if (!res.ok) {
+        setBoardSync({ busy: false, note: res.error || '同步失败' })
+        return
+      }
+      const modeText =
+        res.pinnedMode === 'top_notice'
+          ? '已置顶'
+          : res.pinnedMode === 'pin'
+            ? '已降级 Pin'
+            : '已发送卡片'
+      const label = res.action === 'patched' ? '已原位刷新现有看板' : `已同步群顶看板（${modeText}）`
+      setBoardSync({ busy: false, note: res.warning ? `${label}：${res.warning}` : label })
+    } catch (err) {
+      setBoardSync({ busy: false, note: err instanceof Error ? err.message : '同步失败' })
+    }
+  }
+
+  const handleSyncTab = async () => {
+    if (tabSync.busy) return
+    setTabSync({ busy: true, note: '正在同步群顶栏标签页…' })
+    try {
+      const res = await bridgeApi.syncGroupTopicTab(draft.botId, draft.chatId, { action: 'sync' })
+      if (!res.ok) {
+        setTabSync({ busy: false, note: res.error || '同步失败' })
+        return
+      }
+      const label =
+        res.action === 'unchanged'
+          ? '标签页已是最新状态'
+          : res.action === 'updated'
+            ? '已更新群顶栏「任务看板」标签页'
+            : '已挂载群顶栏「任务看板」标签页'
+      setTabSync({ busy: false, note: label })
+    } catch (err) {
+      setTabSync({ busy: false, note: err instanceof Error ? err.message : '同步失败' })
+    }
+  }
   const botSignature =
     bot.replyFooterEnabled && bot.replyFooterSignature ? bot.signature.trim() : ''
   const signatureMode = draft.signatureMode ?? 'inherit'
@@ -1047,6 +1110,54 @@ function GroupConversationAndMessageSection({
           onChange={(topicStatusReaction) => patch({ topicStatusReaction })}
         />
       </SettingRow>
+      <SettingRow title="群顶动态任务看板">
+        <SelectMenu
+          value={draft.topicBoardEnabled ?? 'inherit'}
+          options={withInherit(BINARY_SWITCH_MODES, bot.topicBoardEnabled ? 'on' : 'off')}
+          onChange={(topicBoardEnabled) => patch({ topicBoardEnabled })}
+        />
+      </SettingRow>
+      {effectiveTopicBoard && (
+        <NestedSettings>
+          <SettingRow
+            title="立即同步群顶看板"
+            desc={boardSync.note || '在群顶创建或刷新任务看板卡片（保存后自动随话题变化刷新）'}
+          >
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={boardSync.busy}
+              onClick={() => void handleSyncBoard()}
+            >
+              {boardSync.busy ? '同步中…' : '同步看板'}
+            </Button>
+          </SettingRow>
+        </NestedSettings>
+      )}
+      <SettingRow title="群顶栏任务标签页">
+        <SelectMenu
+          value={draft.topicChatTabEnabled ?? 'inherit'}
+          options={withInherit(BINARY_SWITCH_MODES, bot.topicChatTabEnabled ? 'on' : 'off')}
+          onChange={(topicChatTabEnabled) => patch({ topicChatTabEnabled })}
+        />
+      </SettingRow>
+      {effectiveTopicChatTab && (
+        <NestedSettings>
+          <SettingRow
+            title="同步群顶栏标签页"
+            desc={tabSync.note || '将本群只读任务看板挂载到飞书群顶栏（需非本机公网/内网地址）'}
+          >
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={tabSync.busy}
+              onClick={() => void handleSyncTab()}
+            >
+              {tabSync.busy ? '同步中…' : '同步标签页'}
+            </Button>
+          </SettingRow>
+        </NestedSettings>
+      )}
       <SettingRow title="展示思考过程">
         <SelectMenu
           value={draft.cotEnabled ?? 'inherit'}

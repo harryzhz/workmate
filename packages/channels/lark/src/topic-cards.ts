@@ -7,6 +7,9 @@ import {
 import { normalizeTopicTitle, type TopicStatus } from './topic-title.js'
 
 const MAX_LIST_CARD_ITEMS = 15
+export const LIVE_TOPIC_BOARD_CARD_MAX_BYTES = 20_000
+const MAX_BOARD_OPEN_ITEMS = 10
+const MAX_BOARD_DONE_ITEMS = 5
 
 export interface TopicListCardCounts {
   readonly active: number
@@ -47,6 +50,21 @@ export interface TopicSummaryCardOptions {
   readonly bot: ReplyFooterBotConfig
   readonly sessionUrl?: string
   readonly threadUrl?: string
+}
+
+export interface LiveTopicBoardCardItem extends TopicListCardItem {
+  readonly topicAnchor: string
+}
+
+export interface LiveTopicBoardCardOptions {
+  readonly chatId: string
+  readonly chatName?: string
+  readonly counts: TopicListCardCounts
+  readonly openItems: readonly LiveTopicBoardCardItem[]
+  readonly doneItems: readonly LiveTopicBoardCardItem[]
+  readonly boardUrl?: string
+  readonly nowMs?: number
+  readonly maxBytes?: number
 }
 
 const STATUS_META: Readonly<
@@ -246,4 +264,214 @@ export function buildTopicSummaryCard(options: TopicSummaryCardOptions): Record<
     },
     body: { elements },
   }
+}
+
+function formatBoardClockTime(timestampMs: number): string {
+  const d = new Date(timestampMs)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+function buildLiveBoardRowElement(
+  chatId: string,
+  item: LiveTopicBoardCardItem,
+  nowMs: number,
+  maxTitleChars: number,
+): Record<string, unknown> {
+  const meta = STATUS_META[item.status]
+  const safeTitle = escapeCardMarkdownInline(
+    normalizeTopicTitle(item.title, maxTitleChars) || '未命名话题',
+  )
+  const actor = escapeCardMarkdownInline(
+    redactSecretsAndPii(item.lastActorName || item.ownerName || item.creatorName || ''),
+  )
+  const relTime = formatRelativeTopicTime(item.updatedAtMs, nowMs)
+  const metaParts = [actor, relTime].filter(Boolean).join(' · ')
+  const links: string[] = []
+  if (item.threadUrl) links.push(`[进入话题](${item.threadUrl})`)
+  if (item.sessionUrl) links.push(`[查看](${item.sessionUrl})`)
+  const secondLine = [metaParts, links.join(' · ')].filter(Boolean).join('  ')
+  const content = secondLine
+    ? `${meta.icon} **${safeTitle}**\n<font color='grey'>${secondLine}</font>`
+    : `${meta.icon} **${safeTitle}**`
+
+  const isDone = item.status === 'done'
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    horizontal_spacing: '8px',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 5,
+        vertical_align: 'center',
+        elements: [
+          {
+            tag: 'markdown',
+            text_size: 'notation',
+            content,
+          },
+        ],
+      },
+      {
+        tag: 'column',
+        width: 'auto',
+        vertical_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: isDone ? '重开' : '结单' },
+            type: 'default',
+            size: 'tiny',
+            value: {
+              kind: 'topic_board',
+              op: isDone ? 'reopen' : 'mark_done',
+              chatId,
+              topicAnchor: item.topicAnchor,
+            },
+          },
+        ],
+      },
+    ],
+  }
+}
+
+function assembleLiveBoardCard(
+  options: LiveTopicBoardCardOptions,
+  openSlice: readonly LiveTopicBoardCardItem[],
+  doneSlice: readonly LiveTopicBoardCardItem[],
+  maxTitleChars: number,
+): Record<string, unknown> {
+  const nowMs = options.nowMs ?? Date.now()
+  const { counts, chatId } = options
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'markdown',
+      text_size: 'notation',
+      content: `<font color='grey'>进行中 ${counts.active} · 待确认 ${counts.waiting} · 已完成 ${counts.done} · 更新于 ${formatBoardClockTime(nowMs)}</font>`,
+    },
+  ]
+
+  if (openSlice.length === 0 && doneSlice.length === 0) {
+    elements.push({
+      tag: 'markdown',
+      content: '本群暂无话题任务记录。在群内发起话题讨论后会自动同步至此看板。',
+    })
+  } else {
+    const activeItems = openSlice.filter((i) => i.status === 'active')
+    const waitingItems = openSlice.filter((i) => i.status === 'waiting')
+    const groups: Array<{ readonly title: string; readonly list: readonly LiveTopicBoardCardItem[] }> = [
+      { title: '进行中', list: activeItems },
+      { title: '待确认', list: waitingItems },
+      { title: '近期完成', list: doneSlice },
+    ]
+    for (const group of groups) {
+      if (group.list.length === 0) continue
+      elements.push({ tag: 'hr' })
+      elements.push({
+        tag: 'markdown',
+        text_size: 'notation',
+        content: `**${group.title}** (${group.list.length})`,
+      })
+      for (const item of group.list) {
+        elements.push(buildLiveBoardRowElement(chatId, item, nowMs, maxTitleChars))
+      }
+    }
+  }
+
+  const footerColumns: Record<string, unknown>[] = [
+    {
+      tag: 'column',
+      width: 'auto',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '刷新看板' },
+          type: 'default',
+          size: 'small',
+          value: {
+            kind: 'topic_board',
+            op: 'refresh',
+            chatId,
+          },
+        },
+      ],
+    },
+  ]
+  if (options.boardUrl) {
+    footerColumns.push({
+      tag: 'column',
+      width: 'auto',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '打开完整看板' },
+          type: 'primary_text',
+          size: 'small',
+          behaviors: [
+            {
+              type: 'open_url',
+              default_url: options.boardUrl,
+              pc_url: options.boardUrl,
+              ios_url: options.boardUrl,
+              android_url: options.boardUrl,
+            },
+          ],
+        },
+      ],
+    })
+  }
+  elements.push({ tag: 'hr' })
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    horizontal_spacing: '8px',
+    columns: footerColumns,
+  })
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'fill',
+    },
+    header: {
+      title: { tag: 'plain_text', content: '本群任务看板' },
+      template: 'blue',
+    },
+    body: { elements },
+  }
+}
+
+/**
+ * Builds the single living group task board card (Schema 2.0) with strict byte-size
+ * guardrails (`<= 20KB`), compact status groups (`进行中`/`待确认` <= 10, `近期完成` <= 5),
+ * per-row quick actions (`结单`/`重开`), and a footer refresh + optional read-only web link.
+ */
+export function buildLiveTopicBoardCard(
+  options: LiveTopicBoardCardOptions,
+): Record<string, unknown> {
+  const maxBytes = Math.max(4_096, options.maxBytes ?? LIVE_TOPIC_BOARD_CARD_MAX_BYTES)
+  let openSlice = options.openItems.slice(0, MAX_BOARD_OPEN_ITEMS)
+  let doneSlice = options.doneItems.slice(0, MAX_BOARD_DONE_ITEMS)
+  let maxTitleChars = 32
+
+  let card = assembleLiveBoardCard(options, openSlice, doneSlice, maxTitleChars)
+  while (Buffer.byteLength(JSON.stringify(card), 'utf8') > maxBytes) {
+    if (doneSlice.length > 0) {
+      doneSlice = doneSlice.slice(0, doneSlice.length - 1)
+    } else if (openSlice.length > 1) {
+      openSlice = openSlice.slice(0, openSlice.length - 1)
+    } else if (maxTitleChars > 14) {
+      maxTitleChars = Math.max(14, maxTitleChars - 6)
+    } else if (openSlice.length > 0) {
+      openSlice = []
+    } else {
+      break
+    }
+    card = assembleLiveBoardCard(options, openSlice, doneSlice, maxTitleChars)
+  }
+  return card
 }

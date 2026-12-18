@@ -193,6 +193,24 @@ export function resolveEffectiveTopicStatusReaction(
   return bot.topicStatusReaction !== false
 }
 
+export function resolveEffectiveTopicBoardEnabled(
+  bot: Pick<LarkBotConfig, 'topicBoardEnabled'>,
+  group?: Pick<LarkGroupConfig, 'topicBoardEnabled'>,
+): boolean {
+  if (group?.topicBoardEnabled === 'on') return true
+  if (group?.topicBoardEnabled === 'off') return false
+  return Boolean(bot.topicBoardEnabled)
+}
+
+export function resolveEffectiveTopicChatTabEnabled(
+  bot: Pick<LarkBotConfig, 'topicChatTabEnabled'>,
+  group?: Pick<LarkGroupConfig, 'topicChatTabEnabled'>,
+): boolean {
+  if (group?.topicChatTabEnabled === 'on') return true
+  if (group?.topicChatTabEnabled === 'off') return false
+  return Boolean(bot.topicChatTabEnabled)
+}
+
 export function resolveEffectiveGuestReadOnly(
   bot: Pick<LarkBotConfig, 'dshSessionLinkInCard' | 'sessionLinkGuestReadOnly'>,
   group?: Pick<LarkGroupConfig, 'dshSessionLinkInCard' | 'sessionLinkGuestReadOnly'>,
