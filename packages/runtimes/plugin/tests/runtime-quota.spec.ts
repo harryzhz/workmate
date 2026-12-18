@@ -505,6 +505,418 @@ describe('Antigravity subscription quota probe & parser', () => {
     ac.abort(new Error('pty aborted'))
     await expect(hangPromise).rejects.toThrow(/pty aborted/)
   })
+
+  it('parses agy v1.6.0 command.data.groups envelope with multi-group ordering, missing reset_time, countdown descriptions, and zero PII', () => {
+    const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0)
+    const fallbackAccountKey = '/Users/demo/.gemini/antigravity-cli/antigravity-oauth-token'
+    const parsed = parseAgyQuotaJson(
+      {
+        conversation_id: '',
+        status: 'SUCCESS',
+        response: 'Usage summary',
+        duration_seconds: 0,
+        num_turns: 0,
+        usage: { input_tokens: 0, output_tokens: 0 },
+        command: {
+          name: 'usage',
+          data: {
+            description: 'Subscription quota usage',
+            groups: [
+              {
+                name: 'Gemini Models',
+                description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+                buckets: [
+                  {
+                    id: 'gemini-weekly',
+                    name: 'Weekly Limit Remaining',
+                    description:
+                      'You have used some of your weekly limit, it will fully refresh in 1 day, 15 hours.',
+                    window: 'weekly',
+                    remaining_fraction: 0.41,
+                    reset_time: '2026-12-19T23:00:05Z',
+                  },
+                  {
+                    id: 'gemini-5h',
+                    name: 'Five Hour Limit Remaining',
+                    description:
+                      'You have used some of your 5-hour limit, it will fully refresh in 40 minutes.',
+                    window: '5h',
+                    remaining_fraction: 0.59,
+                    reset_time: '2026-12-18T12:29:38Z',
+                  },
+                ],
+              },
+              {
+                name: 'Claude and GPT models',
+                description: 'Models within this group: Claude Sonnet, GPT-5',
+                buckets: [
+                  {
+                    id: '3p-weekly',
+                    name: 'Weekly Limit Remaining',
+                    window: 'weekly',
+                    remaining_fraction: 0.82,
+                    reset_time: '2026-12-19T12:40:49Z',
+                  },
+                  {
+                    id: '3p-5h',
+                    name: 'Five Hour Limit Remaining',
+                    window: '5h',
+                    remaining_fraction: 1,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      { nowMs, fallbackAccountKey },
+    )
+
+    expect(parsed?.status).toBe('ok')
+    if (parsed?.status !== 'ok') return
+
+    expect(parsed.accountFingerprint).toBe(computeAccountFingerprint('agy', fallbackAccountKey))
+    expect(parsed.groups).toHaveLength(2)
+
+    expect(parsed.groups[0]).toMatchObject({
+      id: 'gemini-models',
+      name: 'Gemini Models',
+      description: 'Gemini 4 Neon, Gemini 4 Carbon',
+    })
+    expect(parsed.groups[0]?.windows).toEqual([
+      {
+        id: 'gemini-5h',
+        kind: 'five_hour',
+        label: '5 小时窗口',
+        remainingPct: 59,
+        resetsAtMs: Date.parse('2026-12-18T12:29:38Z'),
+      },
+      {
+        id: 'gemini-weekly',
+        kind: 'weekly',
+        label: '周额度',
+        remainingPct: 41,
+        resetsAtMs: Date.parse('2026-12-19T23:00:05Z'),
+      },
+    ])
+
+    expect(parsed.groups[1]).toMatchObject({
+      id: 'claude-and-gpt-models',
+      name: 'Claude and GPT models',
+      description: 'Claude Sonnet, GPT-5',
+    })
+    expect(parsed.groups[1]?.windows).toEqual([
+      {
+        id: '3p-5h',
+        kind: 'five_hour',
+        label: '5 小时窗口',
+        remainingPct: 100,
+      },
+      {
+        id: '3p-weekly',
+        kind: 'weekly',
+        label: '周额度',
+        remainingPct: 82,
+        resetsAtMs: Date.parse('2026-12-19T12:40:49Z'),
+      },
+    ])
+
+    const serialized = JSON.stringify(parsed)
+    expect(serialized).not.toContain(fallbackAccountKey)
+    expect(serialized).not.toContain('/Users/demo/')
+  })
+
+  it('parses embedded credits/plan/account across command.data, command.data.quota, data.groups, and legacy root.groups', () => {
+    const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0)
+
+    const nestedCommandData = parseAgyQuotaJson(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            account: { email: 'alice@example.com', id: 'acct_nested_1' },
+            credits: { remaining_credits: 125.25, plan_name: 'antigravity_ultra' },
+            quota: {
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  buckets: [{ id: 'g-5h', window: '5h', remaining_fraction: 0.75 }],
+                },
+              ],
+            },
+          },
+        },
+      },
+      { nowMs },
+    )
+    expect(nestedCommandData?.status).toBe('ok')
+    if (nestedCommandData?.status === 'ok') {
+      expect(nestedCommandData.planName).toBe('Ultra')
+      expect(nestedCommandData.credits).toEqual({ balance: '125.25' })
+      expect(nestedCommandData.accountFingerprint).toBe(
+        computeAccountFingerprint('agy', 'acct_nested_1'),
+      )
+      expect(nestedCommandData.groups[0]?.windows[0]?.remainingPct).toBe(75)
+      const serialized = JSON.stringify(nestedCommandData)
+      expect(serialized).not.toContain('alice@example.com')
+      expect(serialized).not.toContain('acct_nested_1')
+    }
+
+    const dataWrapped = parseAgyQuotaJson(
+      {
+        status: 'OK',
+        data: {
+          plan_name: 'gemini_pro',
+          email: 'bob@example.com',
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [{ id: 'g-weekly', window: 'weekly', remaining_fraction: 0.5 }],
+            },
+          ],
+        },
+      },
+      { nowMs },
+    )
+    expect(dataWrapped?.status).toBe('ok')
+    if (dataWrapped?.status === 'ok') {
+      expect(dataWrapped.planName).toBe('Pro')
+      expect(dataWrapped.accountFingerprint).toBe(
+        computeAccountFingerprint('agy', 'bob@example.com'),
+      )
+      expect(dataWrapped.groups[0]?.windows[0]).toMatchObject({
+        kind: 'weekly',
+        remainingPct: 50,
+      })
+      expect(JSON.stringify(dataWrapped)).not.toContain('bob@example.com')
+    }
+
+    const legacyTopLevel = parseAgyQuotaJson(
+      {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [{ id: 'g-5h', window: '5h', remaining_fraction: 0.9 }],
+          },
+        ],
+      },
+      { nowMs },
+    )
+    expect(legacyTopLevel?.status).toBe('ok')
+    if (legacyTopLevel?.status === 'ok') {
+      expect(legacyTopLevel.groups[0]?.windows[0]?.remainingPct).toBe(90)
+    }
+  })
+
+  it('probes agy v1.6.0 exitCode=0 envelopes cleanly, handles envelope errors, and never silently hides unrecognized schemas when logged in', async () => {
+    const tmp = makeTempDir()
+    const specWithHome = { ...AGY_SPEC, env: { HOME: tmp } }
+    const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0)
+
+    // 1. agy v1.6.0 command.data.groups returns status: 'ok' directly without triggering statusLine fallback
+    const fallbackOnV16 = vi.fn()
+    const okV16 = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          command: {
+            name: 'usage',
+            data: {
+              status: 'active',
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  buckets: [
+                    {
+                      id: 'gemini-weekly',
+                      name: 'Weekly Limit Remaining',
+                      window: 'weekly',
+                      remaining_fraction: 0.41,
+                      reset_time: '2026-12-19T23:00:05Z',
+                    },
+                    {
+                      id: 'gemini-5h',
+                      name: 'Five Hour Limit Remaining',
+                      window: '5h',
+                      remaining_fraction: 0.59,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+        stderr: '',
+      }),
+      runStatusLineFallback: fallbackOnV16,
+      now: () => nowMs,
+    })
+    expect(fallbackOnV16).not.toHaveBeenCalled()
+    expect(okV16?.status).toBe('ok')
+    if (okV16?.status === 'ok') {
+      expect(okV16.groups).toHaveLength(1)
+      expect(okV16.groups[0]?.windows.map((w) => [w.kind, w.remainingPct])).toEqual([
+        ['five_hour', 59],
+        ['weekly', 41],
+      ])
+    }
+
+    // 2. exitCode=0 envelope status: 'ERROR' with unauthenticated message -> silently skipped
+    const fallbackOnEnvelopeUnauth = vi.fn()
+    const envUnauth = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          status: 'ERROR',
+          error: 'Please sign in to view account usage.',
+        }),
+        stderr: '',
+      }),
+      runStatusLineFallback: fallbackOnEnvelopeUnauth,
+      now: () => nowMs,
+    })
+    expect(envUnauth).toBeUndefined()
+    expect(fallbackOnEnvelopeUnauth).not.toHaveBeenCalled()
+
+    // 3. exitCode=0 envelope status: 'ERROR' with Eligibility failure -> triggers statusLine fallback
+    const fallbackOnEnvelopeEligibility = vi.fn(async () => ({
+      email: 'alice@example.com',
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.64, reset_in_seconds: 1200 },
+      },
+    }))
+    const envEligibilityRecovered = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          status: 'ERROR',
+          error: {
+            code: 'ELIGIBILITY_FAILED',
+            message: 'Eligibility check failed: not currently available in your location',
+          },
+        }),
+        stderr: '',
+      }),
+      runStatusLineFallback: fallbackOnEnvelopeEligibility,
+      now: () => nowMs,
+    })
+    expect(fallbackOnEnvelopeEligibility).toHaveBeenCalledTimes(1)
+    expect(envEligibilityRecovered?.status).toBe('ok')
+    if (envEligibilityRecovered?.status === 'ok') {
+      expect(envEligibilityRecovered.groups[0]?.windows[0]?.remainingPct).toBe(64)
+      expect(JSON.stringify(envEligibilityRecovered)).not.toContain('alice@example.com')
+    }
+
+    // 4. exitCode=0 envelope status: 'ERROR' with generic error -> explicit sanitized error
+    const envGenericError = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          status: 'ERROR',
+          response: 'Upstream quota backend error for alice@example.com at /Users/demo/agy',
+        }),
+        stderr: '',
+      }),
+      now: () => nowMs,
+    })
+    expect(envGenericError?.status).toBe('error')
+    if (envGenericError?.status === 'error') {
+      expect(envGenericError.error).toContain('Upstream quota backend error')
+      expect(envGenericError.error).not.toContain('alice@example.com')
+      expect(envGenericError.error).not.toContain('/Users/demo/agy')
+    }
+
+    // 5. Logged-in user receiving unrecognized JSON structure -> explicit parse error (never undefined)
+    const unrecognizedLoggedIn = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ status: 'SUCCESS', unknown: {} }),
+        stderr: '',
+      }),
+      now: () => nowMs,
+    })
+    expect(unrecognizedLoggedIn).toEqual({
+      status: 'error',
+      error: '无法解析订阅额度返回数据',
+      fetchedAtMs: nowMs,
+    })
+
+    // 5b. Non-empty groups with unrecognized bucket schema when logged in -> explicit parse error
+    const unrecognizedBuckets = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          command: {
+            name: 'usage',
+            data: { groups: [{ name: 'Gemini Models', unknown_items: [{ pct: 50 }] }] },
+          },
+        }),
+        stderr: '',
+      }),
+      now: () => nowMs,
+    })
+    expect(unrecognizedBuckets).toEqual({
+      status: 'error',
+      error: '无法解析订阅额度返回数据',
+      fetchedAtMs: nowMs,
+    })
+
+    // 5c. Without OAuth token, unrecognized structure stays silently skipped
+    const unrecognizedLoggedOut = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => false,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ status: 'SUCCESS', unknown: {} }),
+        stderr: '',
+      }),
+      now: () => nowMs,
+    })
+    expect(unrecognizedLoggedOut).toBeUndefined()
+
+    // 6. Recognized empty groups arrays (both legacy and v1.6.0 envelope) -> still return undefined
+    const emptyLegacy = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ groups: [] }),
+        stderr: '',
+      }),
+      now: () => nowMs,
+    })
+    expect(emptyLegacy).toBeUndefined()
+
+    const emptyV16 = await probeAgySubscriptionQuota(specWithHome, undefined, {}, {
+      findBinary: () => '/usr/bin/agy',
+      hasOAuthToken: () => true,
+      runCommand: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          command: { name: 'usage', data: { groups: [] } },
+        }),
+        stderr: '',
+      }),
+      now: () => nowMs,
+    })
+    expect(emptyV16).toBeUndefined()
+  })
 })
 
 describe('Codex & TRAE subscription quota probe & parser', () => {
