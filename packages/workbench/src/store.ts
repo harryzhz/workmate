@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
+  MIN_ACTIVE_COLLAB_TEAM_MEMBERS,
   buildGroupKey,
+  isGroupEnabled,
   resolveEffectiveAgentRuntime,
   resolveEffectiveGroupConfig,
+  type AutoLocalCollabPeerInput,
   type CollabTeamConfig,
   type CollabTeamGroupBinding,
   type DiscoveredLarkChat,
@@ -18,6 +21,8 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
+import { summarizeBotRole } from './peer/helpers.js'
+import { LocalPeerOpenIdCache } from './peer/local-peer-openid-cache.js'
 import type {
   ObservabilityWindow,
   TelemetrySenderProfileRecord,
@@ -119,6 +124,7 @@ export class LarkBridgeStore {
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
   private botOpenIdProvider?: (botId: string) => string | undefined
+  private readonly localPeerOpenIdCache = new LocalPeerOpenIdCache()
 
   constructor(
     private readonly dataDir: string,
@@ -167,6 +173,7 @@ export class LarkBridgeStore {
   }
 
   close(): void {
+    this.localPeerOpenIdCache.clear()
     this.configRepo.dispose()
     this.db.close({ checkpoint: true })
   }
@@ -276,7 +283,11 @@ export class LarkBridgeStore {
   }
 
   deleteBot(id: string): boolean {
-    return this.configRepo.deleteBot(id)
+    const deleted = this.configRepo.deleteBot(id)
+    if (deleted) {
+      this.localPeerOpenIdCache.deleteBot(id)
+    }
+    return deleted
   }
 
   listListenerTemplates(): ListenerTemplate[] {
@@ -321,6 +332,86 @@ export class LarkBridgeStore {
     return discovered.has(key) || Boolean(this.configRepo.getGroup(botId, chatId))
   }
 
+  getLocalPeerOpenIds(
+    viewerBotId: string,
+    chatId: string,
+  ): Readonly<Record<string, string>> | undefined {
+    return this.localPeerOpenIdCache.get(viewerBotId, chatId)
+  }
+
+  mergeLocalPeerOpenIds(
+    viewerBotId: string,
+    chatId: string,
+    resolved: Readonly<Record<string, string>>,
+  ): Readonly<Record<string, string>> | undefined {
+    return this.localPeerOpenIdCache.merge(viewerBotId, chatId, resolved)
+  }
+
+  private collectActiveManagedTeamBotIds(
+    team: CollabTeamConfig | undefined,
+    binding: CollabTeamGroupBinding | undefined,
+  ): ReadonlySet<string> | undefined {
+    if (!binding?.enabled || !team) return undefined
+    const unique = new Set<string>()
+    for (const m of team.members) {
+      const id = m.botId.trim()
+      if (id) unique.add(id)
+    }
+    return unique.size >= MIN_ACTIVE_COLLAB_TEAM_MEMBERS ? unique : undefined
+  }
+
+  /**
+   * Evaluates all 6 admission rules for automatically including same-chat local
+   * peer bots into unmanaged group collaboration (single source of truth shared
+   * by effective group resolution and UI candidate eligibility).
+   */
+  listAutoLocalPeersInChat(
+    viewerBotId: string,
+    chatId: string,
+    overrides?: {
+      readonly team?: CollabTeamConfig
+      readonly binding?: CollabTeamGroupBinding
+    },
+  ): AutoLocalCollabPeerInput[] {
+    const viewerBot = this.configRepo.getBot(viewerBotId)
+    if (!viewerBot || !this.isBotInChat(viewerBotId, chatId)) return []
+    const binding = overrides?.binding ?? this.collabTeamRepo.getBindingByChatId(chatId)
+    const team =
+      overrides?.team ?? (binding ? this.collabTeamRepo.getTeam(binding.teamId) : undefined)
+    const activeTeamBotIds = this.collectActiveManagedTeamBotIds(team, binding)
+    const viewerAppId = viewerBot.larkAppId.trim()
+    const peers: AutoLocalCollabPeerInput[] = []
+
+    for (const otherBot of this.configRepo.listBots()) {
+      if (otherBot.id === viewerBotId || !otherBot.enabled) continue
+      if (!this.isBotInChat(otherBot.id, chatId)) continue
+      const otherRawGroup = this.configRepo.getGroup(otherBot.id, chatId)
+      if (!isGroupEnabled(otherBot, otherRawGroup)) continue
+      const otherCollab = otherRawGroup?.collab
+      if (otherCollab?.enabled === false) continue
+      if (otherCollab?.excludedLocalBotIds?.includes(viewerBotId)) continue
+      if (otherCollab?.autoLocalPeers === false) {
+        const listsViewer = otherCollab.peers.some(
+          (p) =>
+            p.localBotId?.trim() === viewerBotId ||
+            (viewerAppId && p.larkAppId?.trim() === viewerAppId),
+        )
+        if (!listsViewer) continue
+      }
+      if (activeTeamBotIds?.has(otherBot.id)) continue
+
+      const roleSummary = summarizeBotRole(otherBot)
+      peers.push({
+        id: otherBot.id,
+        name: otherBot.name,
+        larkAppId: otherBot.larkAppId,
+        ...(roleSummary ? { roleSummary } : {}),
+      })
+    }
+
+    return peers
+  }
+
   resolveEffectiveGroupWithInspection(
     botId: string,
     chatId: string,
@@ -350,6 +441,11 @@ export class LarkBridgeStore {
       inChatBotIds.add(botId)
     }
     const selfBotOpenId = this.botOpenIdProvider?.(botId)?.trim() || undefined
+    const localPeerBotsInChat = this.listAutoLocalPeersInChat(botId, chatId, {
+      ...(team ? { team } : {}),
+      ...(binding ? { binding } : {}),
+    })
+    const resolvedLocalPeerOpenIds = this.localPeerOpenIdCache.get(botId, chatId)
     return resolveEffectiveGroupConfig({
       bot,
       ...(rawGroup ? { rawGroup } : {}),
@@ -360,6 +456,8 @@ export class LarkBridgeStore {
       teamBotsById,
       inChatBotIds,
       ...(selfBotOpenId ? { selfBotOpenId } : {}),
+      ...(localPeerBotsInChat.length > 0 ? { localPeerBotsInChat } : {}),
+      ...(resolvedLocalPeerOpenIds ? { resolvedLocalPeerOpenIds } : {}),
     })
   }
 
@@ -417,7 +515,9 @@ export class LarkBridgeStore {
   }
 
   deleteGroup(botId: string, chatId: string): boolean {
-    return this.configRepo.deleteGroup(botId, chatId)
+    const deleted = this.configRepo.deleteGroup(botId, chatId)
+    this.localPeerOpenIdCache.deleteGroup(botId, chatId)
+    return deleted
   }
 
   mergeDiscoveredChats(botId: string, chats: readonly DiscoveredLarkChat[]): void {
@@ -987,28 +1087,53 @@ export class LarkBridgeStore {
     const groups = this.configRepo.listGroups()
     const peerNameByOpenId = new Map<string, string>()
     const enabledChatIds = new Set<string>()
-    for (const g of groups) {
-      for (const peer of g.collab?.peers ?? []) {
+    const filterBotId = options.botId?.trim() || ''
+    const filterChatId = options.chatId?.trim() || ''
+    const candidatePairs = new Map<string, { readonly botId: string; readonly chatId: string }>()
+
+    const recordPair = (botId: string, chatId: string): void => {
+      const cleanBotId = botId.trim()
+      const cleanChatId = chatId.trim()
+      if (!cleanBotId || !cleanChatId) return
+      if (filterBotId && cleanBotId !== filterBotId) return
+      if (filterChatId && cleanChatId !== filterChatId) return
+      const key = buildGroupKey(cleanBotId, cleanChatId)
+      if (!candidatePairs.has(key)) {
+        candidatePairs.set(key, { botId: cleanBotId, chatId: cleanChatId })
+      }
+    }
+
+    const collectPeerNames = (peers: readonly { readonly openId: string; readonly name: string }[] | undefined) => {
+      for (const peer of peers ?? []) {
         const oid = peer.openId.trim()
         const name = peer.name.trim()
         if (oid && name && !peerNameByOpenId.has(oid)) {
           peerNameByOpenId.set(oid, name)
         }
       }
-      if (!g.collab?.enabled) continue
-      if (options.botId?.trim() && g.botId !== options.botId.trim()) continue
-      if (options.chatId?.trim() && g.chatId !== options.chatId.trim()) continue
-      enabledChatIds.add(g.chatId)
+    }
+
+    for (const g of groups) {
+      collectPeerNames(g.collab?.peers)
+      recordPair(g.botId, g.chatId)
+    }
+    for (const disc of this.configRepo.getDiscoveredChats().values()) {
+      recordPair(disc.botId, disc.chatId)
     }
     for (const binding of this.collabTeamRepo.listBindings()) {
       if (!binding.enabled) continue
-      if (options.chatId?.trim() && binding.chatId !== options.chatId.trim()) continue
       const team = this.collabTeamRepo.getTeam(binding.teamId)
-      if (!team || team.members.length < 2) continue
-      if (options.botId?.trim() && !team.members.some((m) => m.botId === options.botId!.trim())) {
-        continue
+      if (!team) continue
+      for (const member of team.members) {
+        recordPair(member.botId, binding.chatId)
       }
-      enabledChatIds.add(binding.chatId)
+    }
+    for (const { botId, chatId } of candidatePairs.values()) {
+      const resolved = this.resolveEffectiveGroupWithInspection(botId, chatId)
+      collectPeerNames(resolved?.group?.collab?.peers)
+      if (resolved?.inspection.collabEnabled && resolved.group?.collab?.enabled) {
+        enabledChatIds.add(chatId)
+      }
     }
     const enabledGroupCount = enabledChatIds.size
 
@@ -1108,7 +1233,7 @@ export class LarkBridgeStore {
     const chatId = input.chatId.trim()
     if (!chatId || isInternalChatId(chatId)) return false
     if (input.trigger === 'peer-collab' || input.trigger === 'peer-ask') return true
-    if (input.groupConfig?.collab?.enabled) return true
+    if (input.groupConfig?.collab?.enabled && input.groupConfig.collab.peers.length > 0) return true
     const teamBinding = this.collabTeamRepo.getBindingByChatId(chatId)
     if (teamBinding?.enabled) return true
     if (input.taskAnchor?.trim() && this.peerCollabRepo.hasEventsForTask(chatId, input.taskAnchor)) {

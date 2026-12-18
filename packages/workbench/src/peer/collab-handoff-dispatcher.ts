@@ -22,6 +22,7 @@ import type {
 import {
   MAX_PEER_ARTIFACTS,
   PeerCollabError,
+  isPlaceholderLocalOpenId,
   normalizePeerArtifacts,
   resolveTargetCollabPeer,
 } from './helpers.js'
@@ -92,6 +93,10 @@ export interface PeerHandoffDispatcherDeps {
   readonly resolveScopedTarget: (input: ListGroupPeersInput) => ScopedHandoffTarget
   readonly listGroupPeers: (input: ListGroupPeersInput) => ListGroupPeersResult
   readonly dispatchStagedHandoff: (input: PeerHandoffDispatchInput) => Promise<void>
+  readonly ensureLocalPeerOpenIds?: (
+    viewerBotId: string,
+    chatId: string,
+  ) => Promise<Readonly<Record<string, string>>>
 }
 
 interface FeishuHandoffInput {
@@ -655,6 +660,47 @@ function recordFeishuHandoffEvent(
   })
 }
 
+async function resolveFeishuHandoffTargetOpenId(
+  deps: PeerHandoffDispatcherDeps,
+  botId: string,
+  chatId: string,
+  pending: PendingPeerHandoff,
+): Promise<string> {
+  if (!isPlaceholderLocalOpenId(pending.targetOpenId)) {
+    return pending.targetOpenId.trim()
+  }
+  const placeholderBotId = pending.targetOpenId.trim().startsWith('local:')
+    ? pending.targetOpenId.trim().slice('local:'.length).trim()
+    : ''
+  const targetLocalBotId = pending.targetLocalBotId?.trim() || placeholderBotId
+  if (deps.ensureLocalPeerOpenIds) {
+    const resolvedMap: Readonly<Record<string, string>> = await deps
+      .ensureLocalPeerOpenIds(botId, chatId)
+      .catch(() => ({}) as Record<string, string>)
+    const fromMap = targetLocalBotId ? resolvedMap[targetLocalBotId]?.trim() : undefined
+    if (fromMap && !isPlaceholderLocalOpenId(fromMap)) {
+      return fromMap
+    }
+  }
+  try {
+    const listed = deps.listGroupPeers({ botId, chatId })
+    const matched = listed.peers.find(
+      (p) =>
+        !isPlaceholderLocalOpenId(p.openId) &&
+        ((targetLocalBotId && p.localBotId === targetLocalBotId) ||
+          (pending.targetAppId && p.larkAppId === pending.targetAppId)),
+    )
+    if (matched) return matched.openId.trim()
+  } catch {
+    // Fall through to explicit unresolved open_id error below.
+  }
+  throw new PeerCollabError(
+    'peer_open_id_unresolved',
+    `无法解析目标伙伴「${pending.targetName}」在当前应用视角下的飞书 open_id，已中止发送飞书原生 @ 交棒（请确认双方均已入群并保持连接）`,
+    502,
+  )
+}
+
 async function dispatchFeishuHandoff(
   deps: PeerHandoffDispatcherDeps,
   input: FeishuHandoffInput,
@@ -665,6 +711,12 @@ async function dispatchFeishuHandoff(
   const effectiveArtifacts: PeerArtifactRef[] = [...pending.artifacts]
 
   try {
+    const targetOpenId = await resolveFeishuHandoffTargetOpenId(deps, bot.id, chatId, pending)
+    const effectiveInput: FeishuHandoffInput =
+      targetOpenId === pending.targetOpenId
+        ? input
+        : { ...input, pending: { ...pending, targetOpenId } }
+
     await uploadAndSendHandoffFiles(
       transport,
       chatId,
@@ -678,7 +730,7 @@ async function dispatchFeishuHandoff(
     // Cross-host handoff MUST use native `msg_type: 'text'` with `<at user_id="...">`
     // so Feishu reliably populates `event.message.mentions` for the target bot.
     const text = formatFeishuHandoffMessageText({
-      targetOpenId: pending.targetOpenId,
+      targetOpenId,
       targetName: pending.targetName,
       summary: pending.summary,
       artifacts: effectiveArtifacts,
@@ -699,7 +751,7 @@ async function dispatchFeishuHandoff(
       sent.threadId,
     )
 
-    recordFeishuHandoffEvent(deps.store, input, {
+    recordFeishuHandoffEvent(deps.store, effectiveInput, {
       status: 'ok',
       durationMs: Date.now() - startedMs,
       summary: pending.summary,

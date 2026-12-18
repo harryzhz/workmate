@@ -10,6 +10,7 @@ import {
   resolveEffectiveAgentRuntime,
   resolveEffectiveWorkingDir,
   resolveEffectiveWorkspaceName,
+  type EffectiveCollabSource,
   type EffectiveGroupInspection,
   type LarkBotConfig,
   type LarkBotStatus,
@@ -238,6 +239,20 @@ export class CockpitProjector {
         }
       }
 
+      const effectiveCollabEnabled = Boolean(
+        resolved
+          ? resolved.inspection.collabEnabled
+          : effectiveGroup.collab?.enabled && effectiveGroup.collab.peers.length > 0,
+      )
+      const collabSource: EffectiveCollabSource = resolved
+        ? resolved.inspection.collabSource
+        : effectiveCollabEnabled
+          ? 'manual'
+          : 'disabled'
+      const effectiveCollabPeerCount = effectiveCollabEnabled
+        ? (resolved?.inspection.collabPeerCount ?? effectiveGroup.collab?.peers.length ?? 0)
+        : 0
+
       views.push({
         key,
         botId,
@@ -264,6 +279,9 @@ export class CockpitProjector {
           : {}),
         activeSessionCount,
         inboundTotal: traffic?.inboundTotal ?? 0,
+        effectiveCollabEnabled,
+        collabSource,
+        effectiveCollabPeerCount,
         config: fullConfig,
         ...(teamMeta ? { teamMeta } : {}),
       })

@@ -170,6 +170,7 @@ function buildSharedTrustHarness() {
     workingDir: repoSoloB,
     collab: {
       enabled: true,
+      autoLocalPeers: false,
       role: 'member',
       peers: [],
     },

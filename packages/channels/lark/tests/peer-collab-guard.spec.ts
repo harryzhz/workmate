@@ -60,10 +60,13 @@ function createBotMentionMessage(overrides: Partial<InboundLarkMessage> = {}): I
 }
 
 describe('Peer-collab bot direct-mention guard (Step 0)', () => {
-  it('defaults LarkGroupConfig.collab to disabled with safe limits', () => {
+  it('defaults LarkGroupConfig.collab to B1 auto-local enabled while keeping Step 0 fail-closed when peers are empty', () => {
     const group = createGroup()
     expect(group.collab).toEqual(DEFAULT_GROUP_COLLAB_CONFIG)
-    expect(group.collab.enabled).toBe(false)
+    expect(group.collab.enabled).toBe(true)
+    expect(group.collab.autoLocalPeers).toBe(true)
+    expect(group.collab.excludedLocalBotIds).toEqual([])
+    expect(group.collab.peers).toEqual([])
     expect(group.collab.maxHops).toBe(4)
   })
 

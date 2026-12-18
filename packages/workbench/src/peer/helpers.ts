@@ -3,6 +3,7 @@ import {
   type CollabPeerEntry,
   type LarkBotConfig,
   type LarkBotStatus,
+  type LarkChatMember,
   type PeerArtifactRef,
 } from '@workmate/channel-lark'
 import type { PendingPeerHandoff, PendingPeerHandoffFile } from './types.js'
@@ -72,6 +73,92 @@ export function normalizePeerArtifacts(
     })
   }
   return out
+}
+
+export function isPlaceholderLocalOpenId(openId: string | undefined): boolean {
+  const clean = openId?.trim() ?? ''
+  return !clean || clean.startsWith('local:')
+}
+
+/**
+ * Single source of truth for deriving a concise bot role brief for collaboration
+ * rosters, candidate lists, and team adoption.
+ */
+export function summarizeBotRole(
+  bot: Pick<LarkBotConfig, 'role' | 'description'>,
+  maxChars = 80,
+): string {
+  const roleName = bot.role?.enabled ? bot.role.name.trim() : ''
+  if (roleName) return roleName.slice(0, maxChars)
+  const descLine = bot.description
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean)
+  if (!descLine) return ''
+  const compact = descLine.replace(/\s+/g, ' ')
+  return compact.length > maxChars ? `${compact.slice(0, Math.max(1, maxChars - 1)).trim()}…` : compact
+}
+
+/**
+ * Single source of truth for resolving a target bot's Feishu app-scoped `open_id`
+ * from a viewer bot's own group member list (never returning `local:*` placeholders).
+ */
+export function resolveBotOpenIdInViewerMembers(input: {
+  readonly target: {
+    readonly id?: string
+    readonly localBotId?: string
+    readonly name: string
+    readonly larkAppId?: string
+    readonly sourceOpenId?: string
+  }
+  readonly viewerBotMembers: readonly LarkChatMember[]
+  readonly viewerExistingPeers?: readonly CollabPeerEntry[]
+  readonly previousCachedOpenId?: string
+}): string | undefined {
+  const { target, viewerBotMembers, viewerExistingPeers = [], previousCachedOpenId } = input
+  const cleanAppId = target.larkAppId?.trim() || ''
+  const cleanTargetBotId = target.localBotId?.trim() || target.id?.trim() || ''
+  const cleanSourceOpenId = target.sourceOpenId?.trim() || ''
+
+  if (cleanAppId) {
+    const byApp = viewerBotMembers.find(
+      (m) => m.larkAppId?.trim() === cleanAppId && !isPlaceholderLocalOpenId(m.openId),
+    )
+    if (byApp) return byApp.openId.trim()
+  }
+
+  const cleanName = target.name.trim()
+  if (cleanName) {
+    const sameName = viewerBotMembers.filter(
+      (m) =>
+        m.name.trim() === cleanName &&
+        !isPlaceholderLocalOpenId(m.openId) &&
+        (!cleanAppId || !m.larkAppId?.trim()),
+    )
+    if (sameName.length === 1) {
+      return sameName[0]!.openId.trim()
+    }
+  }
+
+  if (cleanSourceOpenId && !isPlaceholderLocalOpenId(cleanSourceOpenId)) {
+    const byOpenId = viewerBotMembers.find((m) => m.openId.trim() === cleanSourceOpenId)
+    if (byOpenId) return byOpenId.openId.trim()
+  }
+
+  const fromExistingPeers = viewerExistingPeers.find(
+    (p) =>
+      !isPlaceholderLocalOpenId(p.openId) &&
+      ((cleanTargetBotId && p.localBotId?.trim() === cleanTargetBotId) ||
+        (cleanAppId && p.larkAppId?.trim() === cleanAppId) ||
+        (cleanSourceOpenId && p.openId.trim() === cleanSourceOpenId)),
+  )
+  if (fromExistingPeers) return fromExistingPeers.openId.trim()
+
+  if (!isPlaceholderLocalOpenId(previousCachedOpenId)) {
+    return previousCachedOpenId!.trim()
+  }
+  return undefined
 }
 
 export function findLocalBotByPeer(

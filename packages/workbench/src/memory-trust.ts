@@ -38,11 +38,19 @@ export function resolveTrustedMemoryScopes(
     .filter((bot) => bot.enabled && bot.id !== cleanCallerId)
   if (enabledPeerBots.length === 0) return []
 
-  // Collect all candidate chats from explicit group configs + bound collaboration teams.
+  // Collect all candidate chats from explicit group configs, discovered chats, and bound collaboration teams.
   const candidateChatIds = new Set<string>()
   for (const group of store.listGroups(cleanCallerId)) {
     const cid = group.chatId.trim()
     if (cid) candidateChatIds.add(cid)
+  }
+  const discoveredChats = store.configRepo?.getDiscoveredChats?.()
+  if (discoveredChats) {
+    for (const disc of discoveredChats.values()) {
+      if (disc.botId !== cleanCallerId) continue
+      const cid = disc.chatId.trim()
+      if (cid) candidateChatIds.add(cid)
+    }
   }
   const callerTeamIds = new Set(
     store.listCollabTeamsForBot(cleanCallerId).map((team) => team.id),

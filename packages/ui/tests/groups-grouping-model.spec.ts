@@ -33,6 +33,9 @@ function makeGroupView(
     workspace?: string
     activeSessionCount?: number
     manualCollab?: boolean
+    effectiveCollabEnabled?: boolean
+    collabSource?: 'team' | 'auto_local' | 'manual' | 'disabled'
+    effectiveCollabPeerCount?: number
   } = {},
 ): GroupView {
   return {
@@ -50,6 +53,21 @@ function makeGroupView(
     effectiveAgentPreset: 'standard',
     activeSessionCount: opts.activeSessionCount ?? 0,
     inboundTotal: 0,
+    ...(opts.effectiveCollabEnabled !== undefined
+      ? { effectiveCollabEnabled: opts.effectiveCollabEnabled }
+      : opts.manualCollab
+        ? { effectiveCollabEnabled: true }
+        : {}),
+    ...(opts.collabSource
+      ? { collabSource: opts.collabSource }
+      : opts.manualCollab
+        ? { collabSource: 'manual' as const }
+        : {}),
+    ...(opts.effectiveCollabPeerCount !== undefined
+      ? { effectiveCollabPeerCount: opts.effectiveCollabPeerCount }
+      : opts.manualCollab
+        ? { effectiveCollabPeerCount: 1 }
+        : {}),
     config: {
       key: `${botId}:${chatId}`,
       botId,
@@ -255,5 +273,57 @@ describe('groups-grouping-model (two-level collaboration space tree)', () => {
     })
     expect(teamFiltered).toHaveLength(1)
     expect(teamFiltered[0]?.rows).toHaveLength(4)
+  })
+
+  it('derives collabMode from backend SSOT fields and suppresses collab badges/maxHops on single-bot default groups', () => {
+    const groups: GroupView[] = [
+      // Auto-local multi-bot chat
+      makeGroupView('bot_nova', 'Nova', 'chat_auto', '自动互信群', {
+        enabled: true,
+        effectiveCollabEnabled: true,
+        collabSource: 'auto_local',
+        effectiveCollabPeerCount: 1,
+      }),
+      makeGroupView('bot_forge', 'Forge', 'chat_auto', '自动互信群', {
+        enabled: true,
+        effectiveCollabEnabled: true,
+        collabSource: 'auto_local',
+        effectiveCollabPeerCount: 1,
+      }),
+      // Single-bot chat with default raw collab.enabled=true but SSOT disabled
+      {
+        ...makeGroupView('bot_nova', 'Nova', 'chat_solo', '单伙伴群', {
+          enabled: true,
+          effectiveCollabEnabled: false,
+          collabSource: 'disabled',
+          effectiveCollabPeerCount: 0,
+        }),
+        config: {
+          ...makeGroupView('bot_nova', 'Nova', 'chat_solo', '单伙伴群').config,
+          collab: { enabled: true, autoLocalPeers: true, excludedLocalBotIds: [], maxHops: 4, multiMentionWaitSec: 8, peers: [] },
+        },
+      },
+      // Manual cross-host collab chat
+      makeGroupView('bot_nova', 'Nova', 'chat_manual_only', '跨机手动群', {
+        enabled: true,
+        effectiveCollabEnabled: true,
+        collabSource: 'manual',
+        effectiveCollabPeerCount: 1,
+      }),
+    ]
+
+    const grouped = buildGroupedChats({
+      groups,
+      bots,
+      collabTeams: [],
+      collabTeamBindings: [],
+    })
+    const byId = new Map(grouped.map((c) => [c.chatId, c]))
+    expect(byId.get('chat_auto')?.collabMode).toBe('auto_local')
+    expect(byId.get('chat_auto')?.manualCollab).toBe(false)
+    expect(byId.get('chat_solo')?.collabMode).toBe('none')
+    expect(byId.get('chat_solo')?.maxHops).toBeUndefined()
+    expect(byId.get('chat_manual_only')?.collabMode).toBe('manual')
+    expect(byId.get('chat_manual_only')?.manualCollab).toBe(true)
   })
 })

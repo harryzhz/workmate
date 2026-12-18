@@ -168,6 +168,10 @@ export interface PeerStopResult {
 }
 
 export interface PeerCollabPipelineBridge {
+  ensureLocalPeerOpenIds?(
+    viewerBotId: string,
+    chatId: string,
+  ): Promise<Readonly<Record<string, string>>>
   resolveInboundCollabSnapshot(
     bot: LarkBotConfig,
     transport: LarkBotTransport,

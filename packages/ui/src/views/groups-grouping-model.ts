@@ -3,6 +3,7 @@ import type {
   CollabTeamConfig,
   CollabTeamGroupBinding,
   CollabTeamMember,
+  EffectiveCollabSource,
   GroupView,
 } from '../types.js'
 
@@ -40,12 +41,15 @@ export interface GroupedChatAvatarItem {
   readonly avatarUrl?: string
 }
 
+export type GroupedChatCollabMode = 'team' | 'auto_local' | 'manual' | 'none'
+
 export interface GroupedChatItem {
   readonly chatId: string
   readonly chatName: string
   readonly avatar?: string
   readonly team?: CollabTeamConfig
   readonly binding?: CollabTeamGroupBinding
+  readonly collabMode: GroupedChatCollabMode
   readonly manualCollab: boolean
   readonly configured: boolean
   readonly enabledCount: number
@@ -84,6 +88,34 @@ function resolveChatDisplayName(groups: readonly GroupView[], chatId: string): s
     if (trimmed && trimmed !== chatId) return trimmed
   }
   return groups[0]?.chatName.trim() || chatId
+}
+
+function hasEffectiveGroupCollab(g: GroupView): boolean {
+  if (typeof g.effectiveCollabEnabled === 'boolean') return g.effectiveCollabEnabled
+  return Boolean(g.config.collab?.enabled && g.config.collab.peers.length > 0)
+}
+
+function getEffectiveCollabSource(g: GroupView): EffectiveCollabSource {
+  if (g.collabSource) return g.collabSource
+  return hasEffectiveGroupCollab(g) ? 'manual' : 'disabled'
+}
+
+function resolveChatCollabMode(
+  chatGroups: readonly GroupView[],
+  team: CollabTeamConfig | undefined,
+  binding: CollabTeamGroupBinding | undefined,
+): GroupedChatCollabMode {
+  if (team && binding?.enabled) return 'team'
+  if (team) return 'none'
+  const effective = chatGroups.filter(hasEffectiveGroupCollab)
+  if (effective.length === 0) return 'none'
+  if (effective.some((g) => getEffectiveCollabSource(g) === 'auto_local')) {
+    return 'auto_local'
+  }
+  if (effective.some((g) => getEffectiveCollabSource(g) === 'manual')) {
+    return 'manual'
+  }
+  return 'none'
 }
 
 function resolveWorkspaceSummary(
@@ -225,13 +257,14 @@ export function buildGroupedChats(input: {
     const enabledCount = inChatGroups.filter((g) => g.config.enabled).length
     const totalPresentCount = inChatGroups.length > 0 ? inChatGroups.length : chatGroups.length
     const activeSessionCount = chatGroups.reduce((sum, g) => sum + g.activeSessionCount, 0)
-    const manualCollab = Boolean(!team && chatGroups.some((g) => g.config.collab?.enabled))
+    const collabMode = resolveChatCollabMode(chatGroups, team, binding)
+    const manualCollab = collabMode === 'manual'
     const configured = Boolean(team || chatGroups.some((g) => g.configured))
     const maxHops =
       team && binding?.enabled
         ? binding.maxHops || team.maxHops
-        : manualCollab
-          ? chatGroups.find((g) => g.config.collab?.enabled)?.config.collab?.maxHops
+        : collabMode === 'auto_local' || collabMode === 'manual'
+          ? chatGroups.find(hasEffectiveGroupCollab)?.config.collab?.maxHops
           : undefined
     const avatar = chatGroups.find((g) => g.avatar)?.avatar
 
@@ -241,6 +274,7 @@ export function buildGroupedChats(input: {
       ...(avatar ? { avatar } : {}),
       ...(team ? { team } : {}),
       ...(binding ? { binding } : {}),
+      collabMode,
       manualCollab,
       configured,
       enabledCount,

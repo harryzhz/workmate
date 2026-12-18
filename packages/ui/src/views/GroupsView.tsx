@@ -440,7 +440,9 @@ export function GroupsView({
                         <IconUsersOutlineRegular size={12} />
                         <span>{chat.team.name}</span>
                       </button>
-                    ) : chat.manualCollab ? (
+                    ) : chat.collabMode === 'auto_local' ? (
+                      <Tag tone="neutral">自动协作</Tag>
+                    ) : chat.collabMode === 'manual' ? (
                       <Tag tone="neutral">手动协作</Tag>
                     ) : null}
                     {chat.team && chat.binding && !chat.binding.enabled && (
@@ -607,7 +609,9 @@ export function GroupsView({
                             {cfg.router?.mode === 'off' && bot?.router?.enabled && (
                               <Tag tone="neutral">已关分流</Tag>
                             )}
-                            {!chat.team && cfg.collab?.enabled && <Tag tone="neutral">多体协作</Tag>}
+                            {!chat.team && chat.totalPresentCount >= 2 && cfg.collab?.enabled === false && (
+                              <Tag tone="neutral">已关协作</Tag>
+                            )}
                             {hasRoleOverrideEscapeHatch && <Tag tone="warning">独立角色覆盖</Tag>}
                             {!g.inChat && <Tag tone="warning">数字伙伴不在群内</Tag>}
                           </div>

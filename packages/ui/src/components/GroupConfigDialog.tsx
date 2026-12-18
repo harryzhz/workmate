@@ -138,6 +138,7 @@ export function GroupConfigDialog({
   const [collabCandidates, setCollabCandidates] = useState<GroupCollabCandidate[]>([])
   const [loadingCollabCandidates, setLoadingCollabCandidates] = useState(false)
   const [collabReloadTick, setCollabReloadTick] = useState(0)
+  const [collabDirty, setCollabDirty] = useState(false)
   const [syncLocalPeers, setSyncLocalPeers] = useState(true)
   const [adoptingTeam, setAdoptingTeam] = useState(false)
   const [rolePreview, setRolePreview] = useState<CollabTeamPreviewResult | null>(null)
@@ -174,6 +175,7 @@ export function GroupConfigDialog({
     setDirPickerOpen(false)
     setMembers([])
     setCollabCandidates([])
+    setCollabDirty(false)
     setSyncLocalPeers(true)
     setRolePreview(null)
     setAdoptingTeam(false)
@@ -362,6 +364,7 @@ export function GroupConfigDialog({
           : savedDraft
       const shouldSyncLocalPeers = Boolean(
         !isTeamManaged &&
+          collabDirty &&
           syncLocalPeers &&
           finalDraft.collab?.enabled &&
           finalDraft.collab.peers.some((p) =>
@@ -601,7 +604,10 @@ export function GroupConfigDialog({
                 }
               : undefined
           }
-          onChange={(collab) => patch({ collab })}
+          onChange={(collab) => {
+            setCollabDirty(true)
+            patch({ collab })
+          }}
         />
       )}
     </ConfigDialog>

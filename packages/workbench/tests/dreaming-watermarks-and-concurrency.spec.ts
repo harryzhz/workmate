@@ -218,7 +218,7 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
 
     const store = new LarkBridgeStore(dataDir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(28)
+      expect(store.getStorageStats().schemaVersion).toBe(29)
       expect(
         store.db
           .listAppliedMigrations()

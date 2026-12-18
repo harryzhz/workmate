@@ -1,15 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import {
+  isCollabCandidateSelected,
   matchesCollabPeerCandidate,
   normalizeGroupCollabConfig,
   reconcileGroupCollabWithCandidates,
   toggleCollabPeerCandidate,
+  updateCollabPeerRoleSummary,
 } from '../src/components/GroupCollabSection.js'
 
 describe('GroupCollabSection helpers', () => {
-  it('normalizes defaults and clamps maxHops / multiMentionWaitSec to schema bounds', () => {
+  it('normalizes Plan B1 defaults and clamps maxHops / multiMentionWaitSec to schema bounds', () => {
     expect(normalizeGroupCollabConfig(undefined)).toEqual({
-      enabled: false,
+      enabled: true,
+      autoLocalPeers: true,
+      excludedLocalBotIds: [],
       maxHops: 4,
       multiMentionWaitSec: 8,
       peers: [],
@@ -18,6 +22,8 @@ describe('GroupCollabSection helpers', () => {
     expect(
       normalizeGroupCollabConfig({
         enabled: true,
+        autoLocalPeers: false,
+        excludedLocalBotIds: [' bot-b ', 'bot-b', ''],
         coordinatorOpenId: '  ou_alpha  ',
         maxHops: 99,
         multiMentionWaitSec: 1,
@@ -25,6 +31,8 @@ describe('GroupCollabSection helpers', () => {
       }),
     ).toEqual({
       enabled: true,
+      autoLocalPeers: false,
+      excludedLocalBotIds: ['bot-b'],
       coordinatorOpenId: 'ou_alpha',
       maxHops: 10,
       multiMentionWaitSec: 3,
@@ -32,7 +40,45 @@ describe('GroupCollabSection helpers', () => {
     })
   })
 
-  it('toggles candidates on/off and clears coordinatorOpenId if coordinator is unchecked', () => {
+  it('auto-selects eligible local candidates by default while leaving cross-host and ineligible candidates unchecked', () => {
+    const localCand = {
+      openId: 'ou_beta',
+      name: 'Beta',
+      larkAppId: 'cli_beta',
+      isLocal: true,
+      localBotId: 'bot-beta',
+      defaultRoleSummary: '后端开发',
+      connected: true,
+    }
+    const ineligibleLocalCand = {
+      ...localCand,
+      openId: 'ou_disabled',
+      localBotId: 'bot-disabled',
+      autoEligible: false,
+    }
+    const crossHostCand = {
+      openId: 'ou_remote',
+      name: 'RemoteQA',
+      isLocal: false,
+    }
+
+    const defaultCfg = normalizeGroupCollabConfig(undefined)
+    expect(isCollabCandidateSelected(defaultCfg, localCand)).toBe(true)
+    expect(isCollabCandidateSelected(defaultCfg, ineligibleLocalCand)).toBe(false)
+    expect(isCollabCandidateSelected(defaultCfg, crossHostCand)).toBe(false)
+
+    // Manual-only mode (`autoLocalPeers: false`) requires explicit entry in `peers`
+    const manualOnlyCfg = normalizeGroupCollabConfig({
+      enabled: true,
+      autoLocalPeers: false,
+      maxHops: 4,
+      multiMentionWaitSec: 8,
+      peers: [],
+    })
+    expect(isCollabCandidateSelected(manualOnlyCfg, localCand)).toBe(false)
+  })
+
+  it('toggles local candidates via excludedLocalBotIds + peers, clears coordinator, and materializes role edits', () => {
     const candidate = {
       openId: 'ou_beta',
       name: 'Beta',
@@ -43,13 +89,22 @@ describe('GroupCollabSection helpers', () => {
       connected: true,
     }
 
-    const added = toggleCollabPeerCandidate(
-      normalizeGroupCollabConfig({ enabled: true, maxHops: 4, multiMentionWaitSec: 8, peers: [] }),
-      candidate,
-      true,
-    )
-    expect(added.peers).toHaveLength(1)
-    expect(added.peers[0]).toMatchObject({
+    // Unchecking an auto-selected local candidate records `excludedLocalBotIds` and clears coordinator
+    const defaultWithCoord = {
+      ...normalizeGroupCollabConfig(undefined),
+      coordinatorOpenId: 'ou_beta',
+    }
+    const excluded = toggleCollabPeerCandidate(defaultWithCoord, candidate, false)
+    expect(excluded.peers).toHaveLength(0)
+    expect(excluded.excludedLocalBotIds).toEqual(['bot-beta'])
+    expect(excluded.coordinatorOpenId).toBeUndefined()
+    expect(isCollabCandidateSelected(excluded, candidate)).toBe(false)
+
+    // Re-checking removes from `excludedLocalBotIds` and appends to `peers`
+    const readded = toggleCollabPeerCandidate(excluded, candidate, true)
+    expect(readded.excludedLocalBotIds).toEqual([])
+    expect(readded.peers).toHaveLength(1)
+    expect(readded.peers[0]).toMatchObject({
       openId: 'ou_beta',
       name: 'Beta',
       larkAppId: 'cli_beta',
@@ -58,14 +113,21 @@ describe('GroupCollabSection helpers', () => {
       allowHandoff: true,
       allowAsk: true,
     })
+    expect(isCollabCandidateSelected(readded, candidate)).toBe(true)
 
-    const removed = toggleCollabPeerCandidate(
-      { ...added, coordinatorOpenId: 'ou_beta' },
+    // Editing roleSummary on an auto-included local peer materializes it into `peers`
+    const materialized = updateCollabPeerRoleSummary(
+      normalizeGroupCollabConfig(undefined),
       candidate,
-      false,
+      '支付核心研发',
     )
-    expect(removed.peers).toHaveLength(0)
-    expect(removed.coordinatorOpenId).toBeUndefined()
+    expect(materialized.peers).toEqual([
+      expect.objectContaining({
+        openId: 'ou_beta',
+        localBotId: 'bot-beta',
+        roleSummary: '支付核心研发',
+      }),
+    ])
   })
 
   it('matches and heals stale cross-app peer openIds and remaps coordinatorOpenId against canonical candidates', () => {

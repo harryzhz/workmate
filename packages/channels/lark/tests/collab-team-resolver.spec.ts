@@ -404,4 +404,218 @@ describe('collab-team-resolver (4-layer SSOT inheritance & collab derivation)', 
     })
     expect(nonTeam?.reminder).not.toContain('当前处于多智能体协作小队群')
   })
+
+  it('resolves Plan B1 unmanaged auto-local collab, single-bot silence, exclusions, and team mutual-exclusion boundaries', () => {
+    const nova = makeBot('bot_nova', 'Nova', { groupAccessMode: 'all_joined' })
+    const forge = makeBot('bot_forge', 'Forge', { groupAccessMode: 'all_joined' })
+    const iris = makeBot('bot_iris', 'Iris', { groupAccessMode: 'configured_only' })
+    const localPeers = [
+      { id: 'bot_forge', name: 'Forge', larkAppId: 'app_bot_forge', roleSummary: '研发执行' },
+      { id: 'bot_echo', name: 'Echo', larkAppId: 'app_bot_echo', roleSummary: '质量保障' },
+    ]
+
+    // 1. Single-bot group (no peers): effectiveCollab.enabled === false, group remains undefined if unconfigured
+    const soloUnconfigured = resolveEffectiveGroupConfig({
+      bot: nova,
+      chatId: 'oc_solo',
+      inChatBotIds: new Set(['bot_nova']),
+    })
+    expect(soloUnconfigured.group).toBeUndefined()
+    expect(soloUnconfigured.inspection.collabEnabled).toBe(false)
+    expect(soloUnconfigured.inspection.collabSource).toBe('disabled')
+    expect(soloUnconfigured.inspection.collabPeerCount).toBe(0)
+
+    const soloRawGroup = LarkGroupConfigSchema.parse({
+      key: 'bot_nova:oc_solo',
+      botId: 'bot_nova',
+      chatId: 'oc_solo',
+      enabled: true,
+    })
+    const soloConfigured = resolveEffectiveGroupConfig({
+      bot: nova,
+      rawGroup: soloRawGroup,
+      chatId: 'oc_solo',
+      inChatBotIds: new Set(['bot_nova']),
+    })
+    expect(soloConfigured.group?.collab.enabled).toBe(false)
+    expect(soloConfigured.group?.collab.peers).toEqual([])
+    expect(soloConfigured.inspection.collabEnabled).toBe(false)
+    expect(soloConfigured.inspection.collabSource).toBe('disabled')
+
+    // 2. Unconfigured `all_joined` group with >= 1 eligible local peer: synthesizes group with auto_local peers
+    const autoSynth = resolveEffectiveGroupConfig({
+      bot: nova,
+      chatId: 'oc_auto',
+      chatName: '自动协作群',
+      inChatBotIds: new Set(['bot_nova']),
+      localPeerBotsInChat: localPeers,
+      resolvedLocalPeerOpenIds: { bot_forge: 'ou_forge_in_nova' },
+    })
+    expect(autoSynth.group?.enabled).toBe(true)
+    expect(autoSynth.group?.chatName).toBe('自动协作群')
+    expect(autoSynth.group?.collab.enabled).toBe(true)
+    expect(autoSynth.inspection.collabEnabled).toBe(true)
+    expect(autoSynth.inspection.collabSource).toBe('auto_local')
+    expect(autoSynth.inspection.collabPeerCount).toBe(2)
+    expect(autoSynth.group?.collab.peers).toEqual([
+      expect.objectContaining({
+        openId: 'ou_forge_in_nova',
+        localBotId: 'bot_forge',
+        larkAppId: 'app_bot_forge',
+        roleSummary: '研发执行',
+      }),
+      expect.objectContaining({
+        openId: 'local:bot_echo',
+        localBotId: 'bot_echo',
+        larkAppId: 'app_bot_echo',
+        roleSummary: '质量保障',
+      }),
+    ])
+
+    // 3. `configured_only` without rawGroup, disabled bot, or `!inChat` never synthesizes or enables collab
+    const configuredOnlyUnconfigured = resolveEffectiveGroupConfig({
+      bot: iris,
+      chatId: 'oc_auto',
+      inChatBotIds: new Set(['bot_iris']),
+      localPeerBotsInChat: localPeers,
+    })
+    expect(configuredOnlyUnconfigured.group).toBeUndefined()
+    expect(configuredOnlyUnconfigured.inspection.collabEnabled).toBe(false)
+    expect(configuredOnlyUnconfigured.inspection.collabSource).toBe('disabled')
+
+    const notInChat = resolveEffectiveGroupConfig({
+      bot: nova,
+      chatId: 'oc_auto',
+      inChatBotIds: new Set(),
+      localPeerBotsInChat: localPeers,
+    })
+    expect(notInChat.group).toBeUndefined()
+    expect(notInChat.inspection.collabEnabled).toBe(false)
+
+    // 4. Explicit opt-out (`collab.enabled = false`) and single-peer exclusion (`excludedLocalBotIds`)
+    const optedOut = resolveEffectiveGroupConfig({
+      bot: nova,
+      rawGroup: LarkGroupConfigSchema.parse({
+        key: 'bot_nova:oc_auto',
+        botId: 'bot_nova',
+        chatId: 'oc_auto',
+        enabled: true,
+        collab: { enabled: false },
+      }),
+      chatId: 'oc_auto',
+      inChatBotIds: new Set(['bot_nova']),
+      localPeerBotsInChat: localPeers,
+    })
+    expect(optedOut.group?.collab.enabled).toBe(false)
+    expect(optedOut.inspection.collabEnabled).toBe(false)
+    expect(optedOut.inspection.collabSource).toBe('disabled')
+
+    const excludedOne = resolveEffectiveGroupConfig({
+      bot: nova,
+      rawGroup: LarkGroupConfigSchema.parse({
+        key: 'bot_nova:oc_auto',
+        botId: 'bot_nova',
+        chatId: 'oc_auto',
+        enabled: true,
+        collab: { enabled: true, autoLocalPeers: true, excludedLocalBotIds: ['bot_echo'] },
+      }),
+      chatId: 'oc_auto',
+      inChatBotIds: new Set(['bot_nova']),
+      localPeerBotsInChat: localPeers,
+      resolvedLocalPeerOpenIds: { bot_forge: 'ou_forge_in_nova' },
+    })
+    expect(excludedOne.inspection.collabSource).toBe('auto_local')
+    expect(excludedOne.group?.collab.peers.map((p) => p.localBotId)).toEqual(['bot_forge'])
+
+    // 5. Explicit peer placeholder healing + coordinatorOpenId remapping + cross-host peer marks source as 'manual'
+    const mixedExplicit = resolveEffectiveGroupConfig({
+      bot: nova,
+      rawGroup: LarkGroupConfigSchema.parse({
+        key: 'bot_nova:oc_auto',
+        botId: 'bot_nova',
+        chatId: 'oc_auto',
+        enabled: true,
+        collab: {
+          enabled: true,
+          autoLocalPeers: true,
+          coordinatorOpenId: 'local:bot_forge',
+          peers: [
+            { openId: 'local:bot_forge', localBotId: 'bot_forge', name: 'Forge', roleSummary: '自定义分工', allowAsk: false },
+            { openId: 'ou_remote_bot', name: 'RemoteQA', roleSummary: '跨机评审' },
+          ],
+        },
+      }),
+      chatId: 'oc_auto',
+      inChatBotIds: new Set(['bot_nova']),
+      localPeerBotsInChat: localPeers,
+      resolvedLocalPeerOpenIds: { bot_forge: 'ou_forge_in_nova', bot_echo: 'ou_echo_in_nova' },
+    })
+    expect(mixedExplicit.inspection.collabSource).toBe('manual')
+    expect(mixedExplicit.group?.collab.coordinatorOpenId).toBe('ou_forge_in_nova')
+    expect(mixedExplicit.group?.collab.peers).toEqual([
+      expect.objectContaining({
+        openId: 'ou_forge_in_nova',
+        localBotId: 'bot_forge',
+        roleSummary: '自定义分工',
+        allowAsk: false,
+      }),
+      expect.objectContaining({ openId: 'ou_remote_bot', name: 'RemoteQA' }),
+      expect.objectContaining({ openId: 'ou_echo_in_nova', localBotId: 'bot_echo' }),
+    ])
+
+    // 6. Paused team binding & group-disabled member do NOT silently reactivate via auto-local
+    const team = makeBaseTeam()
+    const pausedBinding = CollabTeamGroupBindingSchema.parse({
+      chatId: 'oc_paused_team',
+      teamId: team.id,
+      enabled: false,
+    })
+    const pausedRes = resolveEffectiveGroupConfig({
+      bot: forge,
+      chatId: 'oc_paused_team',
+      team,
+      binding: pausedBinding,
+      inChatBotIds: new Set(['bot_forge', 'bot_nova']),
+      localPeerBotsInChat: localPeers,
+    })
+    expect(pausedRes.inspection.unmanagedReason).toBe('binding_disabled')
+    expect(pausedRes.inspection.collabEnabled).toBe(false)
+    expect(pausedRes.inspection.collabSource).toBe('disabled')
+
+    const activeBinding = CollabTeamGroupBindingSchema.parse({
+      chatId: 'oc_active_team',
+      teamId: team.id,
+      enabled: true,
+      memberOverrides: {
+        tm_builder: { enabled: false, roleMode: 'inherit', rolePrompt: '' },
+      },
+    })
+    const disabledMemberRes = resolveEffectiveGroupConfig({
+      bot: forge,
+      chatId: 'oc_active_team',
+      team,
+      binding: activeBinding,
+      inChatBotIds: new Set(['bot_forge', 'bot_nova', 'bot_iris']),
+      localPeerBotsInChat: localPeers,
+    })
+    expect(disabledMemberRes.inspection.unmanagedReason).toBe('member_disabled_in_group')
+    expect(disabledMemberRes.inspection.collabEnabled).toBe(false)
+
+    // Non-team bot in an active team chat never absorbs managed team members via auto-local
+    const outsider = makeBot('bot_outsider', 'Outsider', { groupAccessMode: 'all_joined' })
+    const outsiderRes = resolveEffectiveGroupConfig({
+      bot: outsider,
+      chatId: 'oc_active_team',
+      team,
+      binding: activeBinding,
+      inChatBotIds: new Set(['bot_outsider', 'bot_nova', 'bot_forge']),
+      localPeerBotsInChat: [
+        { id: 'bot_nova', name: 'Nova', larkAppId: 'app_bot_nova' },
+        { id: 'bot_forge', name: 'Forge', larkAppId: 'app_bot_forge' },
+      ],
+    })
+    expect(outsiderRes.inspection.unmanagedReason).toBe('not_team_member')
+    expect(outsiderRes.inspection.collabEnabled).toBe(false)
+    expect(outsiderRes.group).toBeUndefined()
+  })
 })

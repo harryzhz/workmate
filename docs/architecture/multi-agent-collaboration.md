@@ -1,6 +1,6 @@
 # 多智能体协作架构（Multi-Agent Collaboration）
 
-WorkMate 的「多智能体协作」（实验性功能，位于群聊配置 **「实验性 → 多智能体协作」**）采用**零后台群、零自建中继、双模自动路由**架构，用统一的 `workmate peer` CLI 和安全护栏覆盖「同群讨论」与「跨角色开发小队」两大协作场景。
+WorkMate 的「多智能体协作」（实验性功能，位于群聊配置 **「实验性 → 多智能体协作」**，默认开启）采用**零后台群、零自建中继、同群本机伙伴默认自动互信 + 双模自动路由**架构，用统一的 `workmate peer` CLI 和安全护栏覆盖「同群自动协作」「手动混编跨机协作」与「跨角色开发小队」场景。
 
 ## 1. 总体拓扑与双模自动路由
 
@@ -29,8 +29,19 @@ flowchart TB
 
 1. **记忆与凭证本机自治**：不同步 `workmate.db`，不跨机传递密钥或本地环境；拥有对应代码仓与工具权限的数字伙伴在自己所在宿主机执行任务。
 2. **大产物全部走外部真相源**：代码通过 Git 分支 / PR URL 传递，方案、评审与长日志通过飞书云文档或附件传递；话题正文只发精简结论与产物链接。
-3. **硬协议防循环**：由代码层的白名单、轮次计数（`maxHops`，默认 `4`，范围 `1–10`）、收尾轮硬阻断（`final_round`）与纯客套收尾零 LLM 跳过兜底，不依赖 Prompt 自觉；人类任意发言清零本话题计数，裸 `/cancel` 级联停止全员。
-4. **高危审批本群回流**：任意机器或后台 `peer ask` 触发 `workmate approval` / `workmate ask` 时，一律在当前业务群原话题弹交互卡片并映射为真实人类发起人，严禁 Bot 互批。
+3. **同群本机自动互信与未知机器人 fail-closed**：未绑定小队的群默认 `collab.enabled = true`、`autoLocalPeers = true`；同一飞书群内存在 **≥ 2 个启用且允许在本群响应的本机数字伙伴** 时，SSOT（`resolveEffectiveGroupConfig`）自动将其纳入有效协作白名单；单 Bot 群有效态恒为 `effectiveCollab.enabled = false`（零污染、零多余标签）；未知跨机或三方机器人始终默认拦截，必须显式加入白名单或通过小队绑定。
+4. **硬协议防循环与高危审批本群回流**：由代码层的白名单、轮次计数（`maxHops`，默认 `4`，范围 `1–10`）、收尾轮硬阻断（`final_round`）与纯客套收尾零 LLM 跳过兜底，不依赖 Prompt 自觉；人类任意发言清零本话题计数，裸 `/cancel` 级联停止全员。任意机器或后台 `peer ask` 触发 `workmate approval` / `workmate ask` 时，一律在当前业务群原话题弹交互卡片并映射为真实人类发起人，严禁 Bot 互批。
+
+### 默认自动本机互信规则（方案 B1）与安全边界
+
+- **6 项准入条件**：`LarkBridgeStore.listAutoLocalPeersInChat` 与 `resolveEffectiveGroupConfig` 共同把关，仅当同群另一本机伙伴同时满足（1）非自身、（2）`otherBot.enabled === true`、（3）`isBotInChat(otherBot.id, chatId) === true`、（4）`isGroupEnabled(otherBot, otherRawGroup) === true`、（5）未显式关闭本群协作（`enabled !== false`）、未将当前伙伴放入 `excludedLocalBotIds` 且未锁定为不包含当前伙伴的纯手动白名单（`autoLocalPeers === false`）、（6）未被本群生效协作小队托管时，才自动互信纳入有效白名单。
+- **尊重显式退订与小队互斥**：
+  - 用户可在群配置或 CLI（`--collab-off`）显式关闭单群协作，或仅取消勾选个别本机伙伴（写入 `excludedLocalBotIds`），显式配置始终优先。
+  - 已绑定生效小队的群由小队 SSOT 托管，同群非小队成员不会自动混入小队白名单；已暂停的小队绑定（`binding_disabled`）或本群停用小队角色的成员（`member_disabled_in_group`）不会经自动协作在后台偷偷重新拉起。
+  - SQLite Migration 029（`029_default_group_collab`）严格区分存量状态：旧版未触碰默认值自动升级为 `enabled: true, autoLocalPeers: true`；历史显式自定义后关闭的配置保持 `enabled: false`；历史手工启用的白名单自动补写 `autoLocalPeers: false`，避免旧精准白名单意外混入其他本机伙伴。
+- **应用隔离 `open_id` 有界缓存与入站懒自愈**：
+  - `LocalPeerOpenIdCache` 按 `(viewerBotId, chatId)` 维护上限 2,000 条的 LRU 缓存（删除伙伴或群配置时清理），通过 `resolveBotOpenIdInViewerMembers` 单点算法解析并仅缓存真实飞书 `ou_*`（永不混用跨应用 `botOpenId` 或持久化 `local:*`）。
+  - `onChatsSynced` 后台异步预热多本机伙伴群的真实 `open_id`；`listGroupCollabCandidates` 顺手回写；入站热路径（`InboundPipeline`）仅在存在 `local:*` 占位符且遇到飞书原生机器人 `@` 或人类同消息多 `@` 时按需触发 2s 超时 + in-flight 去重懒自愈，普通人类单 `@` 消息零额外延迟；跨机/降级发送飞书原生 `text @` 前若仍为 `local:*` 会先按需解析，仍解析失败则显式报错，严禁发出无效 `<at user_id="local:...">` 标签。
 
 ## 2. 入站护栏与防循环协议
 

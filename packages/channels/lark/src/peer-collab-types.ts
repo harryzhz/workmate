@@ -54,7 +54,12 @@ export const CollabPeerEntrySchema = z.object({
 })
 
 export const GroupCollabConfigSchema = z.object({
-  enabled: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  autoLocalPeers: z.boolean().default(true),
+  excludedLocalBotIds: z
+    .array(z.string().trim().min(1))
+    .default([])
+    .transform((ids) => Array.from(new Set(ids))),
   peers: z.array(CollabPeerEntrySchema).default([]),
   coordinatorOpenId: z.string().trim().default(''),
   maxHops: z
@@ -75,12 +80,16 @@ export type CollabPeerEntry = z.output<typeof CollabPeerEntrySchema>
 export type GroupCollabConfig = z.output<typeof GroupCollabConfigSchema>
 
 export const DEFAULT_GROUP_COLLAB_CONFIG: GroupCollabConfig = {
-  enabled: false,
+  enabled: true,
+  autoLocalPeers: true,
+  excludedLocalBotIds: [],
   peers: [],
   coordinatorOpenId: '',
   maxHops: DEFAULT_COLLAB_MAX_HOPS,
   multiMentionWaitSec: DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC,
 }
+
+export type EffectiveCollabSource = 'team' | 'auto_local' | 'manual' | 'disabled'
 
 export interface PeerCollabTurnMeta {
   readonly peerOpenId?: string
@@ -123,4 +132,5 @@ export interface GroupCollabCandidate {
   readonly localBotId?: string
   readonly defaultRoleSummary?: string
   readonly connected?: boolean
+  readonly autoEligible?: boolean
 }

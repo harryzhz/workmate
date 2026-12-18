@@ -21,23 +21,59 @@ import { applyCollabTeamTemplateToDraft } from './collab-team-model.js'
 import { Avatar, GroupTitle, NumberField, SelectMenu, SettingRow } from './fields.js'
 
 export const DEFAULT_GROUP_COLLAB: GroupCollabConfig = {
-  enabled: false,
+  enabled: true,
+  autoLocalPeers: true,
+  excludedLocalBotIds: [],
   maxHops: 4,
   multiMentionWaitSec: 8,
   peers: [],
 }
 
+function normalizeExcludedLocalBotIds(ids: readonly string[] | undefined): string[] {
+  if (!Array.isArray(ids) || ids.length === 0) return []
+  return Array.from(
+    new Set(
+      ids
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter(Boolean),
+    ),
+  )
+}
+
 export function normalizeGroupCollabConfig(
   raw: GroupCollabConfig | undefined,
 ): GroupCollabConfig {
-  if (!raw) return { ...DEFAULT_GROUP_COLLAB, peers: [] }
+  if (!raw) {
+    return {
+      ...DEFAULT_GROUP_COLLAB,
+      excludedLocalBotIds: [],
+      peers: [],
+    }
+  }
   return {
     enabled: Boolean(raw.enabled),
+    autoLocalPeers: raw.autoLocalPeers !== false,
+    excludedLocalBotIds: normalizeExcludedLocalBotIds(raw.excludedLocalBotIds),
     ...(raw.coordinatorOpenId?.trim() ? { coordinatorOpenId: raw.coordinatorOpenId.trim() } : {}),
     maxHops: Math.min(10, Math.max(1, Math.floor(raw.maxHops || 4))),
     multiMentionWaitSec: Math.min(20, Math.max(3, Math.floor(raw.multiMentionWaitSec || 8))),
     peers: Array.isArray(raw.peers) ? raw.peers.map((p) => ({ ...p })) : [],
   }
+}
+
+export function isCollabCandidateSelected(
+  config: GroupCollabConfig,
+  candidate: GroupCollabCandidate,
+): boolean {
+  if (config.peers.some((p) => matchesCollabPeerCandidate(p, candidate))) {
+    return true
+  }
+  if (config.autoLocalPeers === false || !candidate.isLocal || candidate.autoEligible === false) {
+    return false
+  }
+  const localBotId = candidate.localBotId?.trim()
+  if (!localBotId) return true
+  return !normalizeExcludedLocalBotIds(config.excludedLocalBotIds).includes(localBotId)
 }
 
 export function matchesCollabPeerCandidate(
@@ -97,10 +133,16 @@ export function toggleCollabPeerCandidate(
   checked: boolean,
 ): GroupCollabConfig {
   const matchedPeers = config.peers.filter((p) => matchesCollabPeerCandidate(p, candidate))
+  const localBotId = candidate.isLocal ? candidate.localBotId?.trim() || '' : ''
+  const currentExcluded = normalizeExcludedLocalBotIds(config.excludedLocalBotIds)
+  let nextExcluded = currentExcluded
   let nextPeers: CollabPeerEntry[]
   let nextCoordinatorOpenId = config.coordinatorOpenId
 
   if (checked) {
+    if (localBotId) {
+      nextExcluded = currentExcluded.filter((id) => id !== localBotId)
+    }
     if (matchedPeers.length > 0) {
       const primary = matchedPeers[0]!
       if (nextCoordinatorOpenId && matchedPeers.some((p) => p.openId === nextCoordinatorOpenId)) {
@@ -142,6 +184,9 @@ export function toggleCollabPeerCandidate(
       ]
     }
   } else {
+    if (localBotId && !currentExcluded.includes(localBotId)) {
+      nextExcluded = [...currentExcluded, localBotId]
+    }
     nextPeers = config.peers.filter((p) => !matchesCollabPeerCandidate(p, candidate))
     if (
       nextCoordinatorOpenId &&
@@ -154,6 +199,66 @@ export function toggleCollabPeerCandidate(
 
   return {
     ...config,
+    excludedLocalBotIds: nextExcluded,
+    ...(nextCoordinatorOpenId
+      ? { coordinatorOpenId: nextCoordinatorOpenId }
+      : { coordinatorOpenId: undefined }),
+    peers: nextPeers,
+  }
+}
+
+export function updateCollabPeerRoleSummary(
+  config: GroupCollabConfig,
+  candidate: GroupCollabCandidate,
+  roleSummary: string,
+): GroupCollabConfig {
+  let nextCoordinatorOpenId = config.coordinatorOpenId
+  const nextPeers: CollabPeerEntry[] = []
+  let updated = false
+
+  for (const p of config.peers) {
+    if (!matchesCollabPeerCandidate(p, candidate)) {
+      nextPeers.push(p)
+      continue
+    }
+    if (nextCoordinatorOpenId && p.openId === nextCoordinatorOpenId) {
+      nextCoordinatorOpenId = candidate.openId
+    }
+    if (updated) continue
+    updated = true
+    nextPeers.push({
+      ...p,
+      openId: candidate.openId,
+      name: candidate.name || p.name,
+      ...(candidate.larkAppId || p.larkAppId ? { larkAppId: candidate.larkAppId || p.larkAppId } : {}),
+      ...(candidate.localBotId || p.localBotId
+        ? { localBotId: candidate.localBotId || p.localBotId }
+        : {}),
+      roleSummary,
+    })
+  }
+
+  // Materialize an auto-included local peer into explicit `peers` when editing its roleSummary.
+  if (!updated) {
+    nextPeers.push({
+      openId: candidate.openId,
+      name: candidate.name,
+      ...(candidate.larkAppId ? { larkAppId: candidate.larkAppId } : {}),
+      ...(candidate.localBotId ? { localBotId: candidate.localBotId } : {}),
+      roleSummary,
+      allowHandoff: true,
+      allowAsk: true,
+    })
+  }
+
+  const localBotId = candidate.isLocal ? candidate.localBotId?.trim() || '' : ''
+  const nextExcluded = localBotId
+    ? normalizeExcludedLocalBotIds(config.excludedLocalBotIds).filter((id) => id !== localBotId)
+    : normalizeExcludedLocalBotIds(config.excludedLocalBotIds)
+
+  return {
+    ...config,
+    excludedLocalBotIds: nextExcluded,
     ...(nextCoordinatorOpenId
       ? { coordinatorOpenId: nextCoordinatorOpenId }
       : { coordinatorOpenId: undefined }),
@@ -314,42 +419,14 @@ export function GroupCollabSection({
     collab.peers.find((p) => matchesCollabPeerCandidate(p, cand))
 
   const updatePeerRole = (cand: GroupCollabCandidate, roleSummary: string) => {
-    let nextCoordinatorOpenId = collab.coordinatorOpenId
-    const nextPeers: CollabPeerEntry[] = []
-    let updated = false
-    for (const p of collab.peers) {
-      if (!matchesCollabPeerCandidate(p, cand)) {
-        nextPeers.push(p)
-        continue
-      }
-      if (nextCoordinatorOpenId && p.openId === nextCoordinatorOpenId) {
-        nextCoordinatorOpenId = cand.openId
-      }
-      if (updated) continue
-      updated = true
-      nextPeers.push({
-        ...p,
-        openId: cand.openId,
-        ...(cand.larkAppId || p.larkAppId ? { larkAppId: cand.larkAppId || p.larkAppId } : {}),
-        ...(cand.localBotId || p.localBotId
-          ? { localBotId: cand.localBotId || p.localBotId }
-          : {}),
-        roleSummary,
-      })
-    }
-    patchCollab({
-      ...(nextCoordinatorOpenId
-        ? { coordinatorOpenId: nextCoordinatorOpenId }
-        : { coordinatorOpenId: undefined }),
-      peers: nextPeers,
-    })
+    onChange(updateCollabPeerRoleSummary(collab, cand, roleSummary))
   }
 
   const selectedCandidateCount = useMemo(
-    () => candidates.filter((c) => collab.peers.some((p) => matchesCollabPeerCandidate(p, c))).length,
-    [candidates, collab.peers],
+    () => candidates.filter((c) => isCollabCandidateSelected(collab, c)).length,
+    [candidates, collab],
   )
-  const selectedHasLocalPeer = useMemo(
+  const hasExplicitLocalPeer = useMemo(
     () =>
       collab.peers.some((p) =>
         candidates.some((c) => matchesCollabPeerCandidate(p, c) && c.isLocal === true),
@@ -372,6 +449,12 @@ export function GroupCollabSection({
     if (selfOpenId) {
       opts.push({ value: selfOpenId, label: `${bot?.name ?? '当前伙伴'}（本伙伴）` })
     }
+    for (const cand of candidates) {
+      if (!isCollabCandidateSelected(collab, cand)) continue
+      if (cand.openId === selfOpenId) continue
+      if (opts.some((o) => o.value === cand.openId)) continue
+      opts.push({ value: cand.openId, label: cand.name || cand.openId })
+    }
     for (const peer of collab.peers) {
       if (peer.openId === selfOpenId) continue
       if (opts.some((o) => o.value === peer.openId)) continue
@@ -387,15 +470,23 @@ export function GroupCollabSection({
       })
     }
     return opts
-  }, [bot?.name, bot?.status?.botOpenId, collab.peers, collab.coordinatorOpenId])
+  }, [bot?.name, bot?.status?.botOpenId, candidates, collab])
 
   return (
     <>
       <GroupTitle>多智能体协作</GroupTitle>
-      {collab.enabled && onAdoptGroupAsTeam && (
+      {collab.enabled && selectedCandidateCount >= 1 && onAdoptGroupAsTeam && (
         <div className="fb-managed-notice">
           <div className="fb-managed-notice-text">
-            当前为<strong>手动协作</strong>模式（向下兼容）。如需将这套分工复用到更多群聊并避免单人配置漂移，可一键转存为正式协作小队（不修改各伙伴全局基础人设）。
+            {collab.autoLocalPeers !== false && !selectedHasCrossHostPeer ? (
+              <>
+                当前群已通过默认自动互信开启本机协作。如需固化角色分工、复用到更多群聊或配置公共章程，可一键转存为正式协作小队（不修改各伙伴全局基础人设）。
+              </>
+            ) : (
+              <>
+                当前为<strong>手动协作</strong>模式。如需将这套分工复用到更多群聊并避免单人配置漂移，可一键转存为正式协作小队（不修改各伙伴全局基础人设）。
+              </>
+            )}
           </div>
           <Button
             size="sm"
@@ -409,13 +500,13 @@ export function GroupCollabSection({
       )}
       <div className="fb-banner" style={{ margin: '6px 0 2px' }}>
         <div className="fb-row-desc" style={{ minWidth: 0, flex: 1 }}>
-          允许本群已选白名单数字伙伴之间接力交棒与互相 @；未入选的机器人触发会被默认拦截。同一话题触达连续协作上限时自动汇总并请人类拍板，发送裸 /cancel 可立即停止本话题内所有运行中的伙伴。
+          默认自动开启同群本机数字伙伴之间的协作互信；未知跨机或三方机器人仍默认拦截。可按需取消勾选个别伙伴、补充跨机伙伴或关闭本群协作。
         </div>
       </div>
 
       <SettingRow
         title="启用多智能体协作"
-        desc="仅在当前群生效，关闭时禁止其他机器人直接 @ 触发本伙伴"
+        desc="默认自动互信同群本机伙伴；关闭时禁止其他机器人直接 @ 触发本伙伴"
       >
         <Switch
           label="启用多智能体协作"
@@ -465,7 +556,11 @@ export function GroupCollabSection({
               {candidates.length > 0 ? (
                 <div className="fb-collab-peer-list">
                   {candidates.map((cand) => {
-                    const selected = findSelectedPeer(cand)
+                    const selectedPeer = findSelectedPeer(cand)
+                    const isChecked = isCollabCandidateSelected(collab, cand)
+                    const roleValue = selectedPeer
+                      ? selectedPeer.roleSummary
+                      : (cand.defaultRoleSummary ?? '')
                     return (
                       <div key={cand.openId} className="fb-collab-peer-item">
                         <div className="fb-collab-peer-row">
@@ -488,18 +583,18 @@ export function GroupCollabSection({
                           </div>
                           <Switch
                             label={`允许与 ${cand.name} 协作`}
-                            checked={Boolean(selected)}
+                            checked={isChecked}
                             onChange={(checked) =>
                               onChange(toggleCollabPeerCandidate(collab, cand, checked))
                             }
                           />
                         </div>
-                        {selected && (
+                        {isChecked && (
                           <div className="fb-collab-peer-role">
                             <input
                               type="text"
                               className="fb-field fb-collab-role-input"
-                              value={selected.roleSummary}
+                              value={roleValue}
                               maxLength={120}
                               autoComplete="off"
                               spellCheck={false}
@@ -515,7 +610,7 @@ export function GroupCollabSection({
               ) : (
                 !loadingCandidates && (
                   <div className="fb-collab-empty">
-                    <span>将其他数字伙伴拉入本群后，点击右上角「刷新」即可勾选加入白名单。</span>
+                    <span>将其他数字伙伴拉入本群后会自动开启本机互信，也可点击右上角「刷新」调整白名单。</span>
                     {onOpenCreateTeam && (
                       <button
                         type="button"
@@ -583,7 +678,7 @@ export function GroupCollabSection({
             </SettingRow>
           )}
 
-          {selectedHasLocalPeer && (
+          {hasExplicitLocalPeer && (
             <SettingRow
               title="同步本机同群伙伴"
               desc="保存时自动为已选的本机伙伴写入对等协作开关、上限与互信白名单"

@@ -20,8 +20,10 @@ import {
 import {
   DEFAULT_GROUP_COLLAB_CONFIG,
   type CollabPeerEntry,
+  type EffectiveCollabSource,
   type GroupCollabConfig,
 } from './peer-collab-types.js'
+import { isGroupEnabled } from './router.js'
 import {
   DEFAULT_NEW_GROUP_CONVERSATION_CONFIG,
   LarkGroupConfigSchema,
@@ -38,6 +40,13 @@ export type TeamPeerBotProfile = Pick<
   'id' | 'name' | 'larkAppId' | 'enabled' | 'role'
 >
 
+export interface AutoLocalCollabPeerInput {
+  readonly id: string
+  readonly name: string
+  readonly larkAppId: string
+  readonly roleSummary?: string
+}
+
 export interface ResolveEffectiveGroupInput {
   readonly bot: LarkBotConfig
   readonly rawGroup?: LarkGroupConfig
@@ -48,6 +57,8 @@ export interface ResolveEffectiveGroupInput {
   readonly teamBotsById?: ReadonlyMap<string, TeamPeerBotProfile>
   readonly inChatBotIds?: ReadonlySet<string>
   readonly selfBotOpenId?: string
+  readonly localPeerBotsInChat?: readonly AutoLocalCollabPeerInput[]
+  readonly resolvedLocalPeerOpenIds?: Readonly<Record<string, string>>
 }
 
 export interface EffectiveGroupInspection {
@@ -72,6 +83,8 @@ export interface EffectiveGroupInspection {
   readonly maxHops: number
   readonly multiMentionWaitSec: number
   readonly collabEnabled: boolean
+  readonly collabSource: EffectiveCollabSource
+  readonly collabPeerCount: number
   readonly activePeerBotIds: readonly string[]
   readonly missingPeerBotIds: readonly string[]
   readonly disabledPeerBotIds: readonly string[]
@@ -109,9 +122,320 @@ function createSyntheticBaseGroup(
   })
 }
 
+function isPlaceholderOpenId(openId: string | undefined): boolean {
+  const clean = openId?.trim() ?? ''
+  return !clean || clean.startsWith('local:')
+}
+
+function extractPlaceholderLocalBotId(openId: string | undefined): string {
+  const clean = openId?.trim() ?? ''
+  return clean.startsWith('local:') ? clean.slice('local:'.length).trim() : ''
+}
+
+function buildDisabledCollab(base: GroupCollabConfig): GroupCollabConfig {
+  return {
+    enabled: false,
+    autoLocalPeers: base.autoLocalPeers !== false,
+    excludedLocalBotIds: [...(base.excludedLocalBotIds ?? [])],
+    peers: [],
+    coordinatorOpenId: '',
+    maxHops: base.maxHops,
+    multiMentionWaitSec: base.multiMentionWaitSec,
+  }
+}
+
+interface UnmanagedCollabResolution {
+  readonly group: LarkGroupConfig | undefined
+  readonly collab: GroupCollabConfig
+  readonly collabSource: EffectiveCollabSource
+}
+
+function collectExplicitUnmanagedPeers(params: {
+  readonly bot: LarkBotConfig
+  readonly rawPeers: readonly CollabPeerEntry[]
+  readonly initialCoordinatorOpenId: string
+  readonly selfOpenId: string
+  readonly localById: ReadonlyMap<string, AutoLocalCollabPeerInput>
+  readonly localByAppId: ReadonlyMap<string, AutoLocalCollabPeerInput>
+  readonly resolvedOpenIds: Readonly<Record<string, string>>
+}): {
+  readonly peers: CollabPeerEntry[]
+  readonly seenOpenIds: Set<string>
+  readonly seenLocalBotIds: Set<string>
+  readonly seenAppIds: Set<string>
+  readonly coordinatorOpenId: string
+  readonly hasExternalPeer: boolean
+} {
+  const { bot, rawPeers, selfOpenId, localById, localByAppId, resolvedOpenIds } = params
+  const selfAppId = bot.larkAppId.trim()
+  let coordinatorOpenId = params.initialCoordinatorOpenId
+  const peers: CollabPeerEntry[] = []
+  const seenOpenIds = new Set<string>()
+  const seenLocalBotIds = new Set<string>()
+  const seenAppIds = new Set<string>()
+  let hasExternalPeer = false
+
+  for (const peer of rawPeers) {
+    const rawOpenId = peer.openId.trim()
+    const rawAppId = peer.larkAppId.trim()
+    const inferredLocalId =
+      peer.localBotId.trim() ||
+      extractPlaceholderLocalBotId(rawOpenId) ||
+      (rawAppId ? localByAppId.get(rawAppId)?.id.trim() ?? '' : '')
+    if (
+      inferredLocalId === bot.id ||
+      (rawAppId && selfAppId && rawAppId === selfAppId) ||
+      (selfOpenId && rawOpenId === selfOpenId)
+    ) {
+      continue
+    }
+
+    const cachedOpenId = inferredLocalId ? resolvedOpenIds[inferredLocalId]?.trim() : undefined
+    const effectiveOpenId =
+      inferredLocalId && isPlaceholderOpenId(rawOpenId) && cachedOpenId && !isPlaceholderOpenId(cachedOpenId)
+        ? cachedOpenId
+        : rawOpenId || (inferredLocalId ? `local:${inferredLocalId}` : '')
+    if (!effectiveOpenId) continue
+
+    if (coordinatorOpenId && rawOpenId && coordinatorOpenId === rawOpenId && effectiveOpenId !== rawOpenId) {
+      coordinatorOpenId = effectiveOpenId
+    }
+    if (seenOpenIds.has(effectiveOpenId)) continue
+    if (inferredLocalId && seenLocalBotIds.has(inferredLocalId)) continue
+    if (rawAppId && seenAppIds.has(rawAppId)) continue
+
+    seenOpenIds.add(effectiveOpenId)
+    if (inferredLocalId) seenLocalBotIds.add(inferredLocalId)
+    if (rawAppId) seenAppIds.add(rawAppId)
+    if (!inferredLocalId) hasExternalPeer = true
+
+    const fallbackAppId = inferredLocalId ? localById.get(inferredLocalId)?.larkAppId.trim() ?? '' : ''
+    peers.push({
+      ...peer,
+      openId: effectiveOpenId,
+      larkAppId: rawAppId || fallbackAppId,
+      localBotId: inferredLocalId,
+    })
+  }
+
+  return { peers, seenOpenIds, seenLocalBotIds, seenAppIds, coordinatorOpenId, hasExternalPeer }
+}
+
+function collectActiveManagedTeamBotIds(
+  reason: UnmanagedTeamReason,
+  team: CollabTeamConfig | undefined,
+  binding: CollabTeamGroupBinding | undefined,
+): ReadonlySet<string> {
+  const botIds = new Set<string>()
+  if (
+    reason !== 'not_team_member' ||
+    !binding?.enabled ||
+    !team ||
+    countUniqueBotIds(team.members) < MIN_ACTIVE_COLLAB_TEAM_MEMBERS
+  ) {
+    return botIds
+  }
+  for (const member of team.members) {
+    const id = member.botId.trim()
+    if (id) botIds.add(id)
+  }
+  return botIds
+}
+
+function appendAutoLocalPeers(params: {
+  readonly bot: LarkBotConfig
+  readonly localPeers: readonly AutoLocalCollabPeerInput[]
+  readonly excludedSet: ReadonlySet<string>
+  readonly activeManagedTeamBotIds: ReadonlySet<string>
+  readonly resolvedOpenIds: Readonly<Record<string, string>>
+  readonly seenOpenIds: Set<string>
+  readonly seenLocalBotIds: Set<string>
+  readonly seenAppIds: Set<string>
+  readonly targetPeers: CollabPeerEntry[]
+}): boolean {
+  const {
+    bot,
+    localPeers,
+    excludedSet,
+    activeManagedTeamBotIds,
+    resolvedOpenIds,
+    seenOpenIds,
+    seenLocalBotIds,
+    seenAppIds,
+    targetPeers,
+  } = params
+  const selfAppId = bot.larkAppId.trim()
+  let addedAny = false
+
+  for (const lp of localPeers) {
+    const peerId = lp.id.trim()
+    if (!peerId || peerId === bot.id) continue
+    if (excludedSet.has(peerId) || activeManagedTeamBotIds.has(peerId)) continue
+    const peerAppId = lp.larkAppId.trim()
+    if (peerAppId && selfAppId && peerAppId === selfAppId) continue
+
+    const cachedOpenId = resolvedOpenIds[peerId]?.trim()
+    const openId =
+      cachedOpenId && !isPlaceholderOpenId(cachedOpenId) ? cachedOpenId : `local:${peerId}`
+    if (
+      seenLocalBotIds.has(peerId) ||
+      (peerAppId && seenAppIds.has(peerAppId)) ||
+      seenOpenIds.has(openId)
+    ) {
+      continue
+    }
+
+    seenLocalBotIds.add(peerId)
+    if (peerAppId) seenAppIds.add(peerAppId)
+    seenOpenIds.add(openId)
+    addedAny = true
+    targetPeers.push({
+      openId,
+      larkAppId: peerAppId,
+      localBotId: peerId,
+      name: lp.name.trim() || peerId,
+      roleSummary: lp.roleSummary?.trim() || '',
+      allowHandoff: true,
+      allowAsk: true,
+    })
+  }
+
+  return addedAny
+}
+
+function healPlaceholderCoordinatorOpenId(
+  coordinatorOpenId: string,
+  selfBotId: string,
+  selfOpenId: string,
+  resolvedOpenIds: Readonly<Record<string, string>>,
+): string {
+  const placeholderBotId = extractPlaceholderLocalBotId(coordinatorOpenId)
+  if (!placeholderBotId) return coordinatorOpenId
+  if (placeholderBotId === selfBotId && selfOpenId && !isPlaceholderOpenId(selfOpenId)) {
+    return selfOpenId
+  }
+  const resolvedCoord = resolvedOpenIds[placeholderBotId]?.trim()
+  return resolvedCoord && !isPlaceholderOpenId(resolvedCoord) ? resolvedCoord : coordinatorOpenId
+}
+
+function resolveUnmanagedCollab(
+  input: ResolveEffectiveGroupInput,
+  reason: UnmanagedTeamReason,
+): UnmanagedCollabResolution {
+  const { bot, rawGroup, chatId, chatName, team, binding, selfBotOpenId } = input
+  const rawCollab = rawGroup?.collab ?? DEFAULT_GROUP_COLLAB_CONFIG
+
+  if (!bot.enabled || !isGroupEnabled(bot, rawGroup)) {
+    return { group: rawGroup, collab: buildDisabledCollab(rawCollab), collabSource: 'disabled' }
+  }
+  if (rawCollab.enabled === false) {
+    const disabledCollab = buildDisabledCollab(rawCollab)
+    return {
+      group: rawGroup ? { ...rawGroup, collab: disabledCollab } : undefined,
+      collab: disabledCollab,
+      collabSource: 'disabled',
+    }
+  }
+
+  const selfInChat = input.inChatBotIds ? input.inChatBotIds.has(bot.id) : true
+  const suppressAutoLocal =
+    !selfInChat || reason === 'binding_disabled' || reason === 'member_disabled_in_group'
+  const allowAutoLocal = !suppressAutoLocal && rawCollab.autoLocalPeers !== false
+  const localPeers = input.localPeerBotsInChat ?? []
+  const resolvedOpenIds = input.resolvedLocalPeerOpenIds ?? {}
+  const selfOpenId = selfBotOpenId?.trim() || ''
+  const excludedSet = new Set(
+    (rawCollab.excludedLocalBotIds ?? []).map((id) => id.trim()).filter(Boolean),
+  )
+
+  const localById = new Map<string, AutoLocalCollabPeerInput>()
+  const localByAppId = new Map<string, AutoLocalCollabPeerInput>()
+  for (const lp of localPeers) {
+    const id = lp.id.trim()
+    if (!id || id === bot.id) continue
+    localById.set(id, lp)
+    if (lp.larkAppId.trim()) localByAppId.set(lp.larkAppId.trim(), lp)
+  }
+
+  const explicit = collectExplicitUnmanagedPeers({
+    bot,
+    rawPeers: rawGroup?.collab?.peers ?? [],
+    initialCoordinatorOpenId: rawCollab.coordinatorOpenId?.trim() || '',
+    selfOpenId,
+    localById,
+    localByAppId,
+    resolvedOpenIds,
+  })
+
+  const mergedPeers = [...explicit.peers]
+  const hasAutoLocalPeer = allowAutoLocal
+    ? appendAutoLocalPeers({
+        bot,
+        localPeers,
+        excludedSet,
+        activeManagedTeamBotIds: collectActiveManagedTeamBotIds(reason, team, binding),
+        resolvedOpenIds,
+        seenOpenIds: explicit.seenOpenIds,
+        seenLocalBotIds: explicit.seenLocalBotIds,
+        seenAppIds: explicit.seenAppIds,
+        targetPeers: mergedPeers,
+      })
+    : false
+
+  if (mergedPeers.length === 0) {
+    const disabledCollab = buildDisabledCollab(rawCollab)
+    return {
+      group: rawGroup ? { ...rawGroup, collab: disabledCollab } : undefined,
+      collab: disabledCollab,
+      collabSource: 'disabled',
+    }
+  }
+
+  const coordinatorOpenId = healPlaceholderCoordinatorOpenId(
+    explicit.coordinatorOpenId,
+    bot.id,
+    selfOpenId,
+    resolvedOpenIds,
+  )
+  const effectiveCollab: GroupCollabConfig = {
+    enabled: true,
+    autoLocalPeers: rawCollab.autoLocalPeers !== false,
+    excludedLocalBotIds: [...(rawCollab.excludedLocalBotIds ?? [])],
+    peers: mergedPeers,
+    coordinatorOpenId,
+    maxHops: rawCollab.maxHops,
+    multiMentionWaitSec: rawCollab.multiMentionWaitSec,
+  }
+  const collabSource: EffectiveCollabSource =
+    allowAutoLocal && hasAutoLocalPeer && !explicit.hasExternalPeer ? 'auto_local' : 'manual'
+  const baseGroup = rawGroup ?? createSyntheticBaseGroup(bot, chatId, chatName)
+  return {
+    group: {
+      ...baseGroup,
+      chatName: baseGroup.chatName || chatName?.trim() || '',
+      collab: effectiveCollab,
+    },
+    collab: effectiveCollab,
+    collabSource,
+  }
+}
+
+function resolveUnmanagedResult(
+  input: ResolveEffectiveGroupInput,
+  reason: UnmanagedTeamReason,
+  selfMember?: CollabTeamMember,
+): ResolveEffectiveGroupResult {
+  const unmanagedCollab = resolveUnmanagedCollab(input, reason)
+  return {
+    group: unmanagedCollab.group,
+    inspection: resolveUnmanagedInspection(input, reason, unmanagedCollab, selfMember),
+  }
+}
+
 function resolveUnmanagedInspection(
   input: ResolveEffectiveGroupInput,
   reason: UnmanagedTeamReason,
+  unmanagedCollab: UnmanagedCollabResolution,
   selfMember?: CollabTeamMember,
 ): EffectiveGroupInspection {
   const { bot, rawGroup, team, binding, inChatBotIds } = input
@@ -165,7 +489,7 @@ function resolveUnmanagedInspection(
     }
   }
 
-  const collab = rawGroup?.collab ?? DEFAULT_GROUP_COLLAB_CONFIG
+  const collab = unmanagedCollab.collab
   const warnings: string[] = []
   if (reason === 'team_insufficient_members' && team) {
     warnings.push(`小队「${team.name}」有效成员不足 ${MIN_ACTIVE_COLLAB_TEAM_MEMBERS} 人，小队协作已自动暂停`)
@@ -202,7 +526,9 @@ function resolveUnmanagedInspection(
     maxHops: collab.maxHops,
     multiMentionWaitSec: collab.multiMentionWaitSec,
     collabEnabled: Boolean(collab.enabled && collab.peers.length > 0),
-    activePeerBotIds: collab.peers.map((p) => p.localBotId).filter(Boolean),
+    collabSource: unmanagedCollab.collabSource,
+    collabPeerCount: collab.enabled ? collab.peers.length : 0,
+    activePeerBotIds: collab.enabled ? collab.peers.map((p) => p.localBotId).filter(Boolean) : [],
     missingPeerBotIds: [],
     disabledPeerBotIds: [],
     roleOverriddenByBotGroup,
@@ -561,6 +887,8 @@ function resolveManagedCollab(input: {
   return {
     collab: {
       enabled: peers.length >= 1,
+      autoLocalPeers: false,
+      excludedLocalBotIds: [],
       peers,
       coordinatorOpenId,
       maxHops,
@@ -585,40 +913,25 @@ export function resolveEffectiveGroupConfig(
     input
 
   if (!binding || !team) {
-    return {
-      group: rawGroup,
-      inspection: resolveUnmanagedInspection(input, 'no_binding'),
-    }
+    return resolveUnmanagedResult(input, 'no_binding')
   }
   if (!binding.enabled) {
     const selfMember = team.members.find((m) => m.botId === bot.id)
-    return {
-      group: rawGroup,
-      inspection: resolveUnmanagedInspection(input, 'binding_disabled', selfMember),
-    }
+    return resolveUnmanagedResult(input, 'binding_disabled', selfMember)
   }
   if (countUniqueBotIds(team.members) < MIN_ACTIVE_COLLAB_TEAM_MEMBERS) {
     const selfMember = team.members.find((m) => m.botId === bot.id)
-    return {
-      group: rawGroup,
-      inspection: resolveUnmanagedInspection(input, 'team_insufficient_members', selfMember),
-    }
+    return resolveUnmanagedResult(input, 'team_insufficient_members', selfMember)
   }
 
   const selfMember = team.members.find((m) => m.botId === bot.id)
   if (!selfMember) {
-    return {
-      group: rawGroup,
-      inspection: resolveUnmanagedInspection(input, 'not_team_member'),
-    }
+    return resolveUnmanagedResult(input, 'not_team_member')
   }
 
   const selfOverride = binding.memberOverrides[selfMember.memberId]
   if (selfOverride?.enabled === false) {
-    return {
-      group: rawGroup,
-      inspection: resolveUnmanagedInspection(input, 'member_disabled_in_group', selfMember),
-    }
+    return resolveUnmanagedResult(input, 'member_disabled_in_group', selfMember)
   }
 
   const baseGroup = rawGroup ?? createSyntheticBaseGroup(bot, chatId, chatName)
@@ -745,6 +1058,8 @@ export function resolveEffectiveGroupConfig(
       maxHops: collabRes.collab.maxHops,
       multiMentionWaitSec: collabRes.collab.multiMentionWaitSec,
       collabEnabled: collabRes.collab.enabled,
+      collabSource: collabRes.collab.enabled ? 'team' : 'disabled',
+      collabPeerCount: collabRes.collab.enabled ? collabRes.collab.peers.length : 0,
       activePeerBotIds: collabRes.activePeerBotIds,
       missingPeerBotIds: collabRes.missingPeerBotIds,
       disabledPeerBotIds: collabRes.disabledPeerBotIds,
