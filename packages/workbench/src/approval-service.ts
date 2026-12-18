@@ -11,6 +11,7 @@ import {
 import {
   formatApprovalClock,
   isOperatorAuthorizedForApproval,
+  isProtectedAdminApprovalTool,
   normalizeApprovalDecision,
   resolveFeishuApprovalOrigin,
   type ApprovalBridgeOutcome,
@@ -23,6 +24,7 @@ import {
 
 export {
   isOperatorAuthorizedForApproval,
+  isProtectedAdminApprovalTool,
   type ApprovalBridgeOutcome,
   type ApprovalCardActionResult,
   type FeishuApprovalServiceHost,
@@ -218,7 +220,9 @@ export class FeishuApprovalService {
       return { outcome: 'unavailable', status: 'rejected' }
     }
 
-    if (this.hasSessionToolGrant(cleanSid, cleanTool)) {
+    const allowSessionGrant = !isProtectedAdminApprovalTool(cleanTool)
+
+    if (allowSessionGrant && this.hasSessionToolGrant(cleanSid, cleanTool)) {
       this.recordScopeMarker(cleanSid, cleanTool, input.callId, 'session')
       return {
         outcome: 'allowed-once',
@@ -251,6 +255,7 @@ export class FeishuApprovalService {
       ...(resolved.origin.chatName ? { chatName: resolved.origin.chatName } : {}),
       chatType: resolved.origin.chatType,
       toolName: cleanTool,
+      allowSessionGrant,
       ...(input.callId ? { callId: input.callId } : {}),
       reason: safeReason,
       ...(resolved.requesterOpenId ? { requesterOpenId: resolved.requesterOpenId } : {}),
@@ -301,6 +306,7 @@ export class FeishuApprovalService {
       const card = buildApprovalCard({
         approvalId,
         toolName: cleanTool,
+        allowSessionGrant,
         reason: safeReason,
         ...(resolved.requesterName ? { requesterName: resolved.requesterName } : {}),
         timeoutMinutes: Math.max(1, Math.round(timeoutMs / 60_000)),
@@ -417,6 +423,12 @@ export class FeishuApprovalService {
     if (!record || record.settled) {
       return { ok: false, error: '审批请求不存在或已结束' }
     }
+    if (decision === 'allow_session' && !record.view.allowSessionGrant) {
+      return {
+        ok: false,
+        error: '该高危操作不支持「本会话允许」，请使用「允许本次」或「拒绝」',
+      }
+    }
     this.applyHumanDecision(cleanId, decision, operatorLabel)
     const resolved = this.recent.find((r) => r.id === cleanId)
     return { ok: true, ...(resolved ? { item: resolved } : {}) }
@@ -457,6 +469,12 @@ export class FeishuApprovalService {
     }
 
     if (decision === 'allow_session') {
+      if (!record.view.allowSessionGrant) {
+        return {
+          toast: '该高危操作不支持「本会话允许」，请点击「允许本次」或「拒绝」',
+          toastType: 'warning',
+        }
+      }
       this.grantSessionTool(record.view.sessionId, record.view.toolName)
       this.recordScopeMarker(
         record.view.sessionId,
@@ -500,7 +518,7 @@ export class FeishuApprovalService {
   private grantSessionTool(sessionId: string, toolName: string): void {
     const cleanSid = sessionId.trim()
     const cleanTool = toolName.trim()
-    if (!cleanSid || !cleanTool) return
+    if (!cleanSid || !cleanTool || isProtectedAdminApprovalTool(cleanTool)) return
     let set = this.sessionToolGrants.get(cleanSid)
     if (!set) {
       if (this.sessionToolGrants.size >= MAX_SESSION_GRANT_ENTRIES) {

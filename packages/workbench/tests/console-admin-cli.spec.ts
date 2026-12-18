@@ -58,6 +58,7 @@ function buildTestHarness() {
   const executingTurns = new Map<string, ExecutingTurnContext>()
   const approvalCalls: Array<{ sessionId?: string; toolName: string; reason?: string }> = []
   let approvalOutcome: 'allowed-once' | 'rejected' | 'cancelled' = 'allowed-once'
+  let approvalMeta: { grantScope?: 'once' | 'session'; autoApproved?: boolean } = {}
   let concurrencyLimit: number | null = null
   let pendingApprovals: Array<{ id: string; sessionId: string; toolName: string }> = []
   let pendingQuestions: Array<{ id: string; sessionId: string }> = []
@@ -137,8 +138,33 @@ function buildTestHarness() {
       return {
         outcome: approvalOutcome,
         approvalId: 'apr_test_1',
+        ...approvalMeta,
       }
     }),
+    startAutoCreateBot: vi.fn(async (rawBody: Record<string, unknown>) => ({
+      jobId: 'job-auto-1',
+      status: 'working',
+      stepMessage: 'creating',
+      received: rawBody,
+    })),
+    importExistingOpenPlatformBot: vi.fn(async (rawBody: Record<string, unknown>) => ({
+      bot: store.upsertBot({
+        id: 'imported-bot-1',
+        name: 'Imported Bot',
+        larkAppId: String(rawBody.larkAppId ?? 'cli_imported'),
+        larkAppSecret: 'sec_imported',
+        defaultWorkingDir: workDir,
+        adminCliControlEnabled: rawBody.adminCliControlEnabled !== false,
+      }),
+    })),
+    collabTeams: {
+      startCreateTeam: vi.fn(async (input: Record<string, unknown>) => ({
+        jobId: 'team-job-1',
+        status: 'running',
+        teamName: String(input.teamName ?? 'Demo Team'),
+        received: input,
+      })),
+    },
     listBotStatuses: () => [
       {
         botId: 'ops-bot',
@@ -362,8 +388,12 @@ function buildTestHarness() {
     operatorAuth,
     executingTurns,
     approvalCalls,
-    setApprovalOutcome: (next: 'allowed-once' | 'rejected' | 'cancelled') => {
+    setApprovalOutcome: (
+      next: 'allowed-once' | 'rejected' | 'cancelled',
+      meta: { grantScope?: 'once' | 'session'; autoApproved?: boolean } = {},
+    ) => {
       approvalOutcome = next
+      approvalMeta = meta
     },
     setPendingApprovals: (next: Array<{ id: string; sessionId: string; toolName: string }>) => {
       pendingApprovals = next
@@ -586,6 +616,150 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
       expect(h.store.getBot('priv-bot')?.adminCliControlEnabled).toBe(true)
       expect(h.approvalCalls.at(-1)?.toolName).toBe('console-admin:update-bot-permissions')
 
+      // P0 regression: omitting adminCliControlEnabled & adminUsers on POST /bots, auto-create, import-existing,
+      // and collab-teams/create (with auto_create member) MUST require 1A approval card per 2A defaults;
+      // manual POST /bots with explicit adminCliControlEnabled=false STILL requires 1A card because it imports external credentials!
+      h.setApprovalOutcome('rejected')
+      const createOmittedDenied = await callApi('POST', '/bots', adminSessionHeaders, {
+        id: 'sneaky-default-bot',
+        name: 'Sneaky Default',
+        larkAppId: 'cli_sneaky_1',
+        larkAppSecret: 'sec_sneaky_1',
+        defaultWorkingDir: h.workDir,
+      })
+      expect(createOmittedDenied.status).toBe(403)
+      expect(createOmittedDenied.json.code).toBe('admin_cli_approval_denied')
+      expect(h.store.getBot('sneaky-default-bot')).toBeUndefined()
+
+      const createManualFalseDenied = await callApi('POST', '/bots', adminSessionHeaders, {
+        id: 'sneaky-manual-false',
+        name: 'Sneaky Manual False',
+        larkAppId: 'cli_sneaky_2',
+        larkAppSecret: 'sec_sneaky_2',
+        defaultWorkingDir: h.workDir,
+        adminCliControlEnabled: false,
+        adminUsers: [],
+      })
+      expect(createManualFalseDenied.status).toBe(403)
+      expect(createManualFalseDenied.json.code).toBe('admin_cli_approval_denied')
+      expect(h.store.getBot('sneaky-manual-false')).toBeUndefined()
+
+      const autoCreateOmittedDenied = await callApi('POST', '/bots/auto-create', adminSessionHeaders, {
+        name: 'Auto Bot',
+        defaultWorkingDir: h.workDir,
+      })
+      expect(autoCreateOmittedDenied.status).toBe(403)
+      expect(autoCreateOmittedDenied.json.code).toBe('admin_cli_approval_denied')
+
+      const autoCreateOptOutOk = await callApi('POST', '/bots/auto-create', adminSessionHeaders, {
+        name: 'Auto Bot Disabled',
+        defaultWorkingDir: h.workDir,
+        adminCliControlEnabled: false,
+      })
+      expect(autoCreateOptOutOk.status).toBe(200)
+
+      const importOmittedDenied = await callApi('POST', '/bots/import-existing', adminSessionHeaders, {
+        larkAppId: 'cli_import_default',
+        defaultWorkingDir: h.workDir,
+      })
+      expect(importOmittedDenied.status).toBe(403)
+      expect(importOmittedDenied.json.code).toBe('admin_cli_approval_denied')
+
+      const importOptOutOk = await callApi('POST', '/bots/import-existing', adminSessionHeaders, {
+        larkAppId: 'cli_import_disabled',
+        defaultWorkingDir: h.workDir,
+        adminCliControlEnabled: false,
+      })
+      expect(importOptOutOk.status).toBe(201)
+      expect((importOptOutOk.json.bot as Record<string, unknown>).adminCliControlEnabled).toBe(false)
+
+      const teamAutoOmittedDenied = await callApi('POST', '/collab-teams/create', adminSessionHeaders, {
+        teamName: 'Auto Squad',
+        defaultWorkingDir: h.workDir,
+        members: [
+          { roleKey: 'lead', mode: 'auto_create', name: 'Lead', roleSummary: 'Lead', isCoordinator: true },
+          { roleKey: 'dev', mode: 'existing', existingBotId: 'ops-bot', name: 'Dev', roleSummary: 'Dev' },
+        ],
+      })
+      expect(teamAutoOmittedDenied.status).toBe(403)
+      expect(teamAutoOmittedDenied.json.code).toBe('admin_cli_approval_denied')
+
+      const teamAutoOptOutOk = await callApi('POST', '/collab-teams/create', adminSessionHeaders, {
+        teamName: 'Auto Squad OptOut',
+        defaultWorkingDir: h.workDir,
+        adminCliControlEnabled: false,
+        members: [
+          { roleKey: 'lead', mode: 'auto_create', name: 'Lead', roleSummary: 'Lead', isCoordinator: true },
+          { roleKey: 'dev', mode: 'existing', existingBotId: 'ops-bot', name: 'Dev', roleSummary: 'Dev' },
+        ],
+      })
+      expect(teamAutoOptOutOk.status).toBe(200)
+
+      const teamExistingOnlyOk = await callApi('POST', '/collab-teams/create', adminSessionHeaders, {
+        teamName: 'Existing Squad',
+        members: [
+          { roleKey: 'lead', mode: 'existing', existingBotId: 'ops-bot', name: 'Lead', roleSummary: 'Lead', isCoordinator: true },
+          { roleKey: 'dev', mode: 'existing', existingBotId: 'regular-bot', name: 'Dev', roleSummary: 'Dev' },
+        ],
+      })
+      expect(teamExistingOnlyOk.status).toBe(200)
+
+      // P1 regression (Fix 2 fallback): requireDestructiveAdminCliApproval rejects grantScope='session' and autoApproved=true
+      h.setApprovalOutcome('allowed-once', { grantScope: 'session' })
+      const sessionScopeRejected = await callApi('POST', '/bots/auto-create', adminSessionHeaders, {
+        name: 'Session Grant Rejected',
+        defaultWorkingDir: h.workDir,
+      })
+      expect(sessionScopeRejected.status).toBe(403)
+      expect(sessionScopeRejected.json.code).toBe('admin_cli_approval_denied')
+
+      h.setApprovalOutcome('allowed-once', { autoApproved: true })
+      const autoApprovedRejected = await callApi('POST', '/bots/auto-create', adminSessionHeaders, {
+        name: 'Auto Approved Rejected',
+        defaultWorkingDir: h.workDir,
+      })
+      expect(autoApprovedRejected.status).toBe(403)
+      expect(autoApprovedRejected.json.code).toBe('admin_cli_approval_denied')
+
+      // P1 regression (Fix 3): full-replace PUT /bots/:botId or overwrite POST /bots omitting adminUsers or adminCliControlEnabled
+      // MUST trigger 1A approval card instead of silently wiping admins or disabling adminCliControlEnabled
+      h.setApprovalOutcome('rejected')
+      const omitFieldsPutDenied = await callApi('PUT', '/bots/ops-bot', adminSessionHeaders, {
+        name: 'Ops Wipe Attempt',
+        larkAppId: 'cli_ops',
+        larkAppSecret: '',
+        defaultWorkingDir: h.workDir,
+      })
+      expect(omitFieldsPutDenied.status).toBe(403)
+      expect(omitFieldsPutDenied.json.code).toBe('admin_cli_approval_denied')
+      expect(h.store.getBot('ops-bot')?.adminUsers).toEqual(['ou_admin'])
+      expect(h.store.getBot('ops-bot')?.adminCliControlEnabled).toBe(true)
+
+      const omitFieldsPostOverwriteDenied = await callApi('POST', '/bots', adminSessionHeaders, {
+        id: 'ops-bot',
+        name: 'Ops Overwrite Wipe Attempt',
+        larkAppId: 'cli_ops',
+        larkAppSecret: '',
+        defaultWorkingDir: h.workDir,
+      })
+      expect(omitFieldsPostOverwriteDenied.status).toBe(403)
+      expect(omitFieldsPostOverwriteDenied.json.code).toBe('admin_cli_approval_denied')
+      expect(h.store.getBot('ops-bot')?.adminUsers).toEqual(['ou_admin'])
+      expect(h.store.getBot('ops-bot')?.adminCliControlEnabled).toBe(true)
+
+      // PUT preserving admins via adminUserProfiles (matching LarkBotConfigSchema preprocess) needs NO approval card
+      const callsBeforeProfileOnly = h.approvalCalls.length
+      const profileOnlyPut = await callApi('PUT', '/bots/regular-bot', adminSessionHeaders, {
+        ...h.store.getBot('regular-bot'),
+        adminUsers: undefined,
+        adminUserProfiles: [{ openId: 'ou_admin', name: 'Admin' }],
+        larkAppSecret: '',
+        name: 'Regular Profile Sync',
+      })
+      expect(profileOnlyPut.status).toBe(200)
+      expect(h.approvalCalls.length).toBe(callsBeforeProfileOnly)
+      expect(h.store.getBot('regular-bot')?.adminUsers).toEqual(['ou_admin'])
+
       // Modifying adminUsers on another bot also requires 1A card (rejected -> 403, allowed -> 200)
       h.setApprovalOutcome('rejected')
       const updateAdminsDenied = await callApi('PUT', '/bots/regular-bot', adminSessionHeaders, {
@@ -662,7 +836,10 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
       const bootstrapAllowed = await callApi('PUT', '/bots/regular-bot', regSessionHeaders, {
         ...h.store.getBot('regular-bot'),
         larkAppSecret: '',
-        adminUserProfiles: [{ openId: 'ou_admin', name: 'ou_admin' }],
+        adminUserProfiles: [
+          { openId: 'ou_admin', name: 'Admin' },
+          { openId: 'ou_co_admin', name: 'ou_co_admin' },
+        ],
         adminCliControlEnabled: true,
       })
       expect(bootstrapAllowed.status).toBe(200)
@@ -817,6 +994,20 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
         bypassCliScope: true,
         delegateCreatorIdentity: true,
       })
+
+      // Fix 5 regression: PATCH /agent/schedules/:id with delegateCreatorIdentity on missing binding returns 404 early (not 400 and no premature rule update)
+      const updateSchedCallsBefore = (h.manager.agentUpdateSchedule as ReturnType<typeof vi.fn>).mock.calls.length
+      const missingBindingDelegate = await callApi(
+        'PATCH',
+        '/agent/schedules/sched-does-not-exist',
+        adminSessionHeaders,
+        { title: 'Should not write', delegateCreatorIdentity: true },
+      )
+      expect(missingBindingDelegate.status).toBe(404)
+      expect(missingBindingDelegate.json.code).toBe('schedule_not_found')
+      expect((h.manager.agentUpdateSchedule as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
+        updateSchedCallsBefore,
+      )
 
       h.store.upsertScheduleBinding({
         scheduleId: 'sched-no-member',

@@ -967,6 +967,10 @@ export class BotConnectionPool {
             systemPrompt: typeof rawRole.systemPrompt === 'string' ? rawRole.systemPrompt.trim() : '',
           }
         : undefined
+    const explicitAdminCli =
+      typeof rawBody.adminCliControlEnabled === 'boolean'
+        ? rawBody.adminCliControlEnabled
+        : undefined
     const defaults = await this.resolveNewBotRuntimeDefaults(rawBody)
 
     return this.host.platform.startAutoCreateBot(
@@ -991,6 +995,7 @@ export class BotConnectionPool {
           larkAppId: created.larkAppId,
           larkAppSecret: created.larkAppSecret,
           enabled: true,
+          ...(explicitAdminCli !== undefined ? { adminCliControlEnabled: explicitAdminCli } : {}),
           ...(initialCreatorOpenId ? { adminUsers: [initialCreatorOpenId] } : {}),
           defaultWorkingDir: defaults.defaultWorkingDir,
           workspaceName: defaults.workspaceName,
@@ -1050,6 +1055,10 @@ export class BotConnectionPool {
     const requestedDescription =
       typeof rawBody.description === 'string' ? rawBody.description.trim() : ''
     const shouldSyncEvents = rawBody.syncBaselineEvents === true
+    const explicitAdminCli =
+      typeof rawBody.adminCliControlEnabled === 'boolean'
+        ? rawBody.adminCliControlEnabled
+        : undefined
     const name = requestedName || creds.name || larkAppId
     const description = requestedDescription || creds.description || ''
     const baseId = requestedId || slugifyBotId(name, larkAppId)
@@ -1068,6 +1077,7 @@ export class BotConnectionPool {
       larkAppId: creds.appId,
       larkAppSecret: creds.appSecret,
       enabled: true,
+      ...(explicitAdminCli !== undefined ? { adminCliControlEnabled: explicitAdminCli } : {}),
       defaultWorkingDir: defaults.defaultWorkingDir,
       workspaceName: defaults.workspaceName,
       agentPreset: defaults.agentPreset,

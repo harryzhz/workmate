@@ -284,7 +284,9 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
       const requestedId = typeof body.id === 'string' ? body.id.trim() : ''
       const prev = requestedId ? manager.store.getBot(requestedId) : undefined
       if (auth.isAdminCliSession && auth.adminCli) {
-        const approval = resolveAdminCliBotPrivilegeApproval(prev, body)
+        const approval = resolveAdminCliBotPrivilegeApproval(prev, body, {
+          manualCredentials: !prev,
+        })
         if (approval) {
           const denied = await requireDestructiveAdminCliApproval(
             manager,
@@ -423,7 +425,9 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
         return ok({ ok: true, bot: toPublicBotView(refreshed) })
       }
       if (auth.isAdminCliSession && auth.adminCli) {
-        const approval = resolveAdminCliBotPrivilegeApproval(prev, body)
+        const approval = resolveAdminCliBotPrivilegeApproval(prev, body, {
+          manualCredentials: !prev,
+        })
         if (approval) {
           const denied = await requireDestructiveAdminCliApproval(
             manager,

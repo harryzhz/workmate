@@ -192,6 +192,24 @@ describe('Feishu Card JSON 2.0 width_mode configuration', () => {
     const decisions = columns.map((c) => c.elements[0]?.value?.decision)
     expect(decisions).toEqual(['allow_once', 'allow_session', 'reject'])
 
+    // Protected tools set allowSessionGrant: false -> hides "本会话允许" button
+    const restrictedCard = buildApprovalCard({
+      approvalId: 'appr_protected',
+      toolName: 'console-admin:delete-bot',
+      reason: '删除数字伙伴',
+      allowSessionGrant: false,
+    }) as {
+      body: { elements: Array<Record<string, unknown>> }
+    }
+    const restrictedCols =
+      (restrictedCard.body.elements[1]?.columns as Array<{
+        elements: Array<{ value?: Record<string, unknown> }>
+      }>) ?? []
+    expect(restrictedCols.map((c) => c.elements[0]?.value?.decision)).toEqual([
+      'allow_once',
+      'reject',
+    ])
+
     const approvedStatus = buildApprovalStatusCard({
       toolName: 'bash',
       reason: rawReason,

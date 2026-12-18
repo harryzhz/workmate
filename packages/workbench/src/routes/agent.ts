@@ -356,6 +356,9 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
       const existingBinding = wantsDelegatePatch
         ? manager.store.getScheduleBinding(scheduleId)
         : undefined
+      if (wantsDelegatePatch && !existingBinding) {
+        return ok({ ok: false, code: 'schedule_not_found', error: '定时任务绑定不存在' }, 404)
+      }
       if (
         wantsDelegatePatch &&
         body.delegateCreatorIdentity === true &&
@@ -410,10 +413,7 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         }
         updatedPayload = updated as Record<string, unknown>
       }
-      if (wantsDelegatePatch) {
-        if (!existingBinding) {
-          return ok({ ok: false, code: 'schedule_not_found', error: '定时任务绑定不存在' }, 404)
-        }
+      if (wantsDelegatePatch && existingBinding) {
         const binding = manager.store.upsertScheduleBinding({
           ...existingBinding,
           delegateCreatorIdentity: body.delegateCreatorIdentity === true,

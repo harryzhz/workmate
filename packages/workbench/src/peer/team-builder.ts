@@ -63,6 +63,7 @@ export interface CreateCollabTeamInput {
   readonly maxHops?: number
   readonly multiMentionWaitSec?: number
   readonly bindChatId?: string
+  readonly adminCliControlEnabled?: boolean
   readonly members: readonly CreateCollabTeamMemberInput[]
 }
 
@@ -324,14 +325,17 @@ export class CollabTeamBuilderService {
           if (this.disposed) return
           // Never overwrite existing bot's global `bot.role` unless explicitly requested.
           if (m.applyRoleToExisting === true && (m.roleName || m.systemPrompt)) {
-            this.host.store.upsertBot({
-              ...existing,
-              role: {
-                enabled: true,
-                name: m.roleName || existing.role.name || m.name,
-                systemPrompt: m.systemPrompt || existing.role.systemPrompt,
+            this.host.store.upsertBot(
+              {
+                ...existing,
+                role: {
+                  enabled: true,
+                  name: m.roleName || existing.role.name || m.name,
+                  systemPrompt: m.systemPrompt || existing.role.systemPrompt,
+                },
               },
-            })
+              { preserveUninitializedAdmins: true },
+            )
           }
           this.updateMember(state, i, {
             status: 'ready',
@@ -512,6 +516,9 @@ export class CollabTeamBuilderService {
       ...(member.model || input.model ? { model: member.model || input.model } : {}),
       ...(member.reasoningEffort || input.reasoningEffort
         ? { reasoningEffort: member.reasoningEffort || input.reasoningEffort }
+        : {}),
+      ...(typeof input.adminCliControlEnabled === 'boolean'
+        ? { adminCliControlEnabled: input.adminCliControlEnabled }
         : {}),
       ...(member.roleName || member.systemPrompt
         ? {

@@ -3,9 +3,12 @@ import {
   type LarkBotConfig,
   type SubstituteTarget,
 } from '@workmate/channel-lark'
+import { isProtectedAdminApprovalTool } from '../approval-policy.js'
 import type { IdentityToolConfig } from '../identity/types.js'
 import type { LarkBridgeManager } from '../bridge-manager.js'
 import type { LarkApiRequest, LarkApiResponse } from '../http-api.js'
+
+export { isProtectedAdminApprovalTool }
 
 const ALLOWED_ADMIN_CLI_TRIGGERS = new Set(['p2p', 'mention', 'active-thread'])
 
@@ -208,11 +211,21 @@ export async function requireDestructiveAdminCliApproval(
     { enforceCliScope: true },
   )
 
-  if (result.outcome !== 'allowed-once') {
+  if (
+    result.outcome !== 'allowed-once' ||
+    result.grantScope === 'session' ||
+    result.autoApproved === true
+  ) {
     return deny(
       'admin_cli_approval_denied',
-      `该高危控制台操作未获得管理员审批确认（${result.outcome}），已取消执行`,
-      { outcome: result.outcome },
+      result.grantScope === 'session' || result.autoApproved === true
+        ? '该高危控制台操作仅支持逐次人工审批（allow_once），禁止通过本会话缓存自动放行'
+        : `该高危控制台操作未获得管理员审批确认（${result.outcome}），已取消执行`,
+      {
+        outcome: result.outcome,
+        ...(result.grantScope ? { grantScope: result.grantScope } : {}),
+        ...(result.autoApproved !== undefined ? { autoApproved: result.autoApproved } : {}),
+      },
     )
   }
 
@@ -223,15 +236,6 @@ export async function requireDestructiveAdminCliApproval(
     summary: `管理员已审批通过会话内高危 CLI 操作：${descriptor.toolName}（${descriptor.reason}）`,
   })
   return undefined
-}
-
-/**
- * Returns true for approval tickets protecting console-admin or identity-sandbox
- * high-risk operations, which must never be decided via Agent CLI sessions.
- */
-export function isProtectedAdminApprovalTool(toolName: string): boolean {
-  const clean = toolName.trim()
-  return clean.startsWith('console-admin:') || clean.startsWith('workmate_identity_')
 }
 
 /**
@@ -288,19 +292,46 @@ function sameSortedIds(a: readonly string[], b: readonly string[]): boolean {
   return true
 }
 
+export interface BotPrivilegeApprovalOptions {
+  /**
+   * True for manual `POST /bots` with caller-supplied `larkAppId`/`larkAppSecret`,
+   * which automatically trusts that external Feishu app's creator as bot admin.
+   */
+  readonly manualCredentials?: boolean
+  /**
+   * Whether a create-flow request actually creates a new bot (default `true`).
+   * Set to `false` for `POST /collab-teams/create` when all members reuse existing bots.
+   */
+  readonly createsNewBot?: boolean
+}
+
 /**
- * Resolves whether an Admin CLI bot create/update payload touches privileged
- * permission fields (`adminCliControlEnabled`, `adminUsers`, `adminUserProfiles`).
+ * Resolves whether an Admin CLI bot create/update payload introduces or mutates
+ * privileged bot permissions (`adminCliControlEnabled`, `adminUsers`, `adminUserProfiles`,
+ * or manual external Feishu credentials), evaluated strictly against the actual
+ * persisted semantics of `buildDefaultNewBotSettings` / `LarkBotConfigSchema` + `upsertBot`.
  * Returns a live Feishu approval descriptor when confirmation is required.
  */
 export function resolveAdminCliBotPrivilegeApproval(
   prevBot: LarkBotConfig | undefined,
   body: Record<string, unknown>,
+  options: BotPrivilegeApprovalOptions = {},
 ): DestructiveApprovalDescriptor | undefined {
   if (!prevBot) {
+    const createsNewBot = options.createsNewBot !== false
+    const effectiveAdminCli = createsNewBot
+      ? body.adminCliControlEnabled !== false
+      : body.adminCliControlEnabled === true
     const changes: string[] = []
-    if (body.adminCliControlEnabled === true) {
-      changes.push('显式开启 CLI 控制台管理权限')
+    if (options.manualCredentials === true) {
+      changes.push('手动接入外部飞书应用凭证（将自动信任该应用创建人为管理员）')
+    }
+    if (effectiveAdminCli) {
+      changes.push(
+        body.adminCliControlEnabled === true
+          ? '显式开启 CLI 控制台管理权限'
+          : '默认开启 CLI 控制台管理权限',
+      )
     }
     const requestedAdmins = normalizeOpenIdList(body.adminUsers)
     const requestedProfiles = normalizeProfileOpenIds(body.adminUserProfiles)
@@ -318,29 +349,52 @@ export function resolveAdminCliBotPrivilegeApproval(
       '新数字伙伴'
     return {
       toolName: 'console-admin:update-bot-permissions',
-      reason: `新建「${targetName}」时配置管理权限：${changes.join('、')}`,
+      reason: `新建/导入「${targetName}」涉及管理权限：${changes.join('、')}`,
     }
   }
 
+  // Evaluate against the exact persisted state produced by `LarkBotConfigSchema` + `upsertBot`
+  // so omitting `adminCliControlEnabled` or `adminUsers` on a full-replace PUT/POST cannot
+  // silently disable admin CLI control or wipe configured admins.
   const changes: string[] = []
   if (
-    'adminCliControlEnabled' in body &&
-    Boolean(body.adminCliControlEnabled) !== Boolean(prevBot.adminCliControlEnabled)
+    typeof body.larkAppId === 'string' &&
+    body.larkAppId.trim() &&
+    body.larkAppId.trim() !== prevBot.larkAppId
   ) {
-    changes.push(body.adminCliControlEnabled ? '开启 CLI 控制台管理权限' : '关闭 CLI 控制台管理权限')
+    changes.push('更换绑定的飞书应用凭证（larkAppId）')
+  }
+  const nextAdminCli =
+    'adminCliControlEnabled' in body && body.adminCliControlEnabled !== undefined
+      ? Boolean(body.adminCliControlEnabled)
+      : false
+  if (nextAdminCli !== Boolean(prevBot.adminCliControlEnabled)) {
+    changes.push(nextAdminCli ? '开启 CLI 控制台管理权限' : '关闭 CLI 控制台管理权限')
   }
 
   const prevAdmins = [...new Set(prevBot.adminUsers.map((id) => id.trim()).filter(Boolean))].sort()
-  let adminsChanged = false
-  if ('adminUsers' in body) {
-    const nextAdmins = normalizeOpenIdList(body.adminUsers)
-    if (!nextAdmins || !sameSortedIds(prevAdmins, nextAdmins)) {
-      adminsChanged = true
-      changes.push('修改管理员名单（adminUsers）')
-    }
+  let nextAdmins: string[] | undefined
+  if (Array.isArray(body.adminUsers)) {
+    nextAdmins = normalizeOpenIdList(body.adminUsers)
+  } else if ('adminUsers' in body && body.adminUsers !== undefined) {
+    nextAdmins = undefined
+  } else if (Array.isArray(body.adminUserProfiles)) {
+    nextAdmins = normalizeProfileOpenIds(body.adminUserProfiles)
+  } else {
+    nextAdmins = []
   }
 
-  if (!adminsChanged && 'adminUserProfiles' in body) {
+  let adminsChanged = false
+  if (!nextAdmins || !sameSortedIds(prevAdmins, nextAdmins)) {
+    adminsChanged = true
+    changes.push(
+      nextAdmins && nextAdmins.length === 0 && prevAdmins.length > 0
+        ? '清空管理员名单（adminUsers）'
+        : '修改管理员名单（adminUsers）',
+    )
+  }
+
+  if (!adminsChanged && 'adminUserProfiles' in body && body.adminUserProfiles !== undefined) {
     const prevSet = new Set(prevAdmins)
     const nextProfileIds = normalizeProfileOpenIds(body.adminUserProfiles)
     if (!nextProfileIds || nextProfileIds.some((id) => !prevSet.has(id))) {
