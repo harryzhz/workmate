@@ -225,6 +225,20 @@ export class RuntimeConcurrencyLimiter {
     }
   }
 
+  /**
+   * Registers an already-running external turn (e.g., an in-flight agent reclaimed
+   * across hot-reload) into the runtime bucket's active count without blocking, so
+   * newly arriving turns respect the configured concurrency cap while the reattached
+   * turn finishes. Releasing the lease decrements `active` and pumps queued waiters.
+   */
+  adoptActiveLease(rawRuntimeKey: string): ConcurrencyLease | undefined {
+    if (this.disposed) return undefined
+    const runtimeKey = normalizeRuntimeConcurrencyKey(rawRuntimeKey)
+    const bucket = this.ensureBucket(runtimeKey)
+    bucket.active += 1
+    return this.createLease(runtimeKey, bucket, 0)
+  }
+
   async acquire(options: ConcurrencyAcquireOptions): Promise<ConcurrencyLease | undefined> {
     const runtimeKey = normalizeRuntimeConcurrencyKey(options.runtimeKey)
     if (this.disposed || options.signal?.aborted || options.isAborted?.()) {

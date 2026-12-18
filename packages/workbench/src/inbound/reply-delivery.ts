@@ -1,13 +1,17 @@
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
+  buildLarkPostPayload,
   buildReplyCard,
   buildReplyPost,
   buildRouteKey,
+  describeLarkApiError,
   extractRouteScope,
+  isLarkCardFallbackError,
   isLarkMessageRecalledError,
   isSilentReplySentinel,
   normalizeReplyText,
   resolveEffectiveCardBot,
+  splitLarkPostMarkdownChunks,
   type CreateCotMessageResult,
   type InboundLarkMessage,
   type LarkBotConfig,
@@ -20,6 +24,7 @@ import {
   closeOrphanCotBubble,
   type TurnCotFinishStatus,
 } from '../cot-stream-controller.js'
+import { inferErrorCodeFromSummary } from '../observability-event-parsers.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import {
@@ -350,6 +355,7 @@ export class TurnReplyDelivery {
     readonly intermediateSentCount: number
     readonly auditSummary: string
     readonly replyText: string
+    readonly errorCode?: string
     readonly removeReaction?: boolean
   }): Promise<void> {
     const { transport, turn, intermediateSentCount, auditSummary, replyText } = input
@@ -367,6 +373,7 @@ export class TurnReplyDelivery {
       turn.inboundMsg,
       turn.senderName,
     )
+    const errorCode = input.errorCode?.trim() || inferErrorCodeFromSummary(auditSummary)
     this.host.store.recordMetric({
       botId: turn.botId,
       chatId: turn.chatId,
@@ -375,6 +382,8 @@ export class TurnReplyDelivery {
       trigger: turn.trigger,
       ...(turn.listenerName ? { listenerName: turn.listenerName } : {}),
       ...interruptedSender,
+      errorCode,
+      errorSummary: auditSummary,
       kind: 'error',
     })
     this.host.store.recordEvent({
@@ -1288,6 +1297,8 @@ export class TurnReplyDelivery {
       agentPreset: targetDecision.agentPreset,
       ...(targetDecision.model ? { model: targetDecision.model } : {}),
       ...failSender,
+      errorCode: inferErrorCodeFromSummary(errorMsg),
+      errorSummary: errorMsg,
       kind: 'error',
       latencyMs: Math.max(0, Date.now() - targetTurn.startedAtMs),
     })
@@ -1405,14 +1416,19 @@ export class TurnReplyDelivery {
           },
         })
       : undefined
-    const sent = await transport.sendReply({
+    const sid = collabMeta?.sessionId ?? (session?.id as string | undefined)
+    const sent = await this.sendReplyWithCardFallback({
+      botId: bot.id,
+      transport,
       chatId: msg.chatId,
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
-      ...(card ? { card } : { text }),
+      text,
+      ...(card ? { card } : {}),
+      buildFallbackPost: (chunk) => buildLarkPostPayload(chunk),
+      ...(sid ? { sessionId: sid } : {}),
+      ...(session ? { session } : {}),
     })
-    const sid = collabMeta?.sessionId ?? (session?.id as string | undefined)
-    this.hydrator.recordSentLarkMessage(sid, session, sent?.messageId)
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
     if (sid) {
       const effectiveGroup =
@@ -1519,13 +1535,28 @@ export class TurnReplyDelivery {
           sessionUrl,
         })
       : undefined
-    const sent = await transport.sendReply({
+    const sent = await this.sendReplyWithCardFallback({
+      botId: bot.id,
+      transport,
       chatId: msg.chatId,
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
-      ...(card ? { card } : { text, ...(post ? { post } : {}) }),
+      text,
+      ...(card ? { card } : {}),
+      ...(post ? { post } : {}),
+      buildFallbackPost: (chunk, isLast) =>
+        isLast
+          ? buildReplyPost({
+              markdown: chunk,
+              bot: cardBot,
+              ...(topicTitle ? { topicTitle } : {}),
+              modelLabel,
+              sessionUrl,
+            })
+          : buildLarkPostPayload(chunk),
+      sessionId,
+      ...(session ? { session } : {}),
     })
-    this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
     this.syncCollabTaskOnReplyDelivery({
       bot,
@@ -1565,6 +1596,86 @@ export class TurnReplyDelivery {
         )
       })
     return { routeKey, ...(sent ? { sent } : {}) }
+  }
+
+  private async sendReplyWithCardFallback(input: {
+    readonly botId: string
+    readonly transport: LarkBotTransport
+    readonly chatId: string
+    readonly replyToMessageId: string
+    readonly replyMode: AgentDecision['replyMode']
+    readonly text: string
+    readonly card?: Record<string, unknown>
+    readonly post?: Record<string, unknown>
+    readonly buildFallbackPost: (chunk: string, isLast: boolean) => Record<string, unknown>
+    readonly sessionId?: string
+    readonly session?: Session
+  }): Promise<SendLarkReplyResult | undefined> {
+    const {
+      botId,
+      transport,
+      chatId,
+      replyToMessageId,
+      replyMode,
+      text,
+      card,
+      post,
+      buildFallbackPost,
+      sessionId,
+      session,
+    } = input
+    if (!card) {
+      const sent = await transport.sendReply({
+        chatId,
+        replyToMessageId,
+        replyMode,
+        text,
+        ...(post ? { post } : {}),
+      })
+      this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
+      return sent
+    }
+
+    try {
+      const sent = await transport.sendReply({
+        chatId,
+        replyToMessageId,
+        replyMode,
+        card,
+      })
+      this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
+      return sent
+    } catch (err) {
+      if (!isLarkCardFallbackError(err)) throw err
+      const detail = describeLarkApiError(err)
+      const cardBytes = Buffer.byteLength(JSON.stringify(card), 'utf8')
+      const rawChunks = splitLarkPostMarkdownChunks(text)
+      const chunks = rawChunks.length > 0 ? rawChunks : [text]
+      this.host.ctx.logger.warn(
+        `[workmate][bot=${botId}][chat=${chatId}] card delivery failed (code=${detail.code ?? 'unknown'}, cardBytes=${cardBytes}, chunks=${chunks.length}): ${detail.message}; falling back to plain post`,
+      )
+      let firstSent: SendLarkReplyResult | undefined
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunk = chunks[i]!
+        const isLast = i === chunks.length - 1
+        const chunkReplyTo =
+          i === 0
+            ? replyToMessageId
+            : replyMode === 'new-topic'
+              ? firstSent?.rootId || firstSent?.messageId || replyToMessageId
+              : replyToMessageId
+        const sentChunk = await transport.sendReply({
+          chatId,
+          replyToMessageId: chunkReplyTo,
+          replyMode,
+          text: chunk,
+          post: buildFallbackPost(chunk, isLast),
+        })
+        this.hydrator.recordSentLarkMessage(sessionId, session, sentChunk?.messageId)
+        if (i === 0) firstSent = sentChunk
+      }
+      return firstSent
+    }
   }
 
   private syncCollabTaskOnReplyDelivery(input: {

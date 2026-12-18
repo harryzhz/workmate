@@ -17,6 +17,7 @@ import {
 } from '@workmate/channel-lark'
 import { InboundPayloadHydrator } from './inbound/payload-hydrator.js'
 import {
+  inferIgnoredTrigger,
   shouldAuditIgnoredDecision,
   shouldRecordIgnoredGroupContext,
 } from './inbound/ignore-policy.js'
@@ -476,6 +477,7 @@ export class InboundPipeline {
         botId: bot.id,
         chatId: msg.chatId,
         chatType: msg.chatType,
+        trigger: inferIgnoredTrigger(msg, reason),
         ...senderMeta,
         kind: 'ignored',
       })

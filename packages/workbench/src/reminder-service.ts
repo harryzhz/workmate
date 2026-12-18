@@ -38,6 +38,7 @@ import { assertExistingWorkingDirectory } from './fs-browser.js'
 import { resolveHostAgents } from './hot-reload-handoff.js'
 import { BackgroundTaskScope } from './lifecycle/background-task-scope.js'
 import type { MemoryService } from './memory-service.js'
+import { inferErrorCodeFromSummary } from './observability-event-parsers.js'
 import {
   formatFriendlyLocalTime,
   parseReminderTargetIso,
@@ -1245,15 +1246,19 @@ export class ProactiveReminderService {
     readonly botId: string
     readonly sessionId?: string
     readonly summary: string
+    readonly errorCode?: string
     readonly latencyMs?: number
   }): void {
     const { item, botId, sessionId, summary, latencyMs } = input
+    const errorCode = input.errorCode?.trim() || inferErrorCodeFromSummary(summary)
     this.host.store.recordMetric({
       botId,
       ...(item.origin.chatId ? { chatId: item.origin.chatId } : {}),
       chatType: item.origin.chatType,
       ...(sessionId ? { sessionId } : {}),
       trigger: 'reminder',
+      errorCode,
+      errorSummary: summary,
       kind: 'error',
       ...(latencyMs !== undefined ? { latencyMs } : {}),
     })

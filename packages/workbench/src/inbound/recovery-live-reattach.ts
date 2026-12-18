@@ -14,7 +14,9 @@ import {
   type SendLarkReplyResult,
 } from '@workmate/channel-lark'
 import { InboundMediaCache } from '../media-intake.js'
+import { inferErrorCodeFromSummary } from '../observability-event-parsers.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
+import { buildRuntimeConcurrencyKey, type ConcurrencyLease } from '../runtime-concurrency.js'
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { reattachTurnAndCollectReply, type ReattachTurnResult } from '../turn-runner.js'
@@ -564,6 +566,7 @@ async function cleanupReattachResources(
     readonly shouldDisposeEphemeral: boolean
     readonly shouldArchiveEphemeral: boolean
     readonly releaseTurnSlot?: () => void
+    readonly runtimeLease?: ConcurrencyLease
   },
 ): Promise<void> {
   const { host, registry } = deps
@@ -575,7 +578,10 @@ async function cleanupReattachResources(
     shouldDisposeEphemeral,
     shouldArchiveEphemeral,
     releaseTurnSlot,
+    runtimeLease,
   } = state
+
+  runtimeLease?.release()
 
   if (fellBackToReplay) {
     untrackInflight()
@@ -615,6 +621,7 @@ export async function runLiveTurnReattach(
   const prepared = prepareReattachContext(deps, input)
 
   let releaseTurnSlot: (() => void) | undefined
+  let runtimeLease: ConcurrencyLease | undefined
   let shouldDisposeEphemeral = false
   let shouldArchiveEphemeral = false
   let trackedRouteKey = lead.routeKey
@@ -638,6 +645,11 @@ export async function runLiveTurnReattach(
       })
       return
     }
+    const runtimeKey = buildRuntimeConcurrencyKey(
+      prepared.boundDecision.agentPreset,
+      prepared.boundDecision.runtimeProfileId,
+    )
+    runtimeLease = host.runtimeLimiter?.adoptActiveLease(runtimeKey)
     host.store.recordEvent({
       botId: bot.id,
       chatId: lead.chatId,
@@ -664,6 +676,8 @@ export async function runLiveTurnReattach(
         releaseActiveResources: () => {
           prepared.unregisterExecCtx()
           prepared.linkedCancel.dispose()
+          runtimeLease?.release()
+          runtimeLease = undefined
           host.sessions.markTurnFinished(sessionId)
           releaseTurnSlot?.()
           releaseTurnSlot = undefined
@@ -703,6 +717,7 @@ export async function runLiveTurnReattach(
       shouldDisposeEphemeral,
       shouldArchiveEphemeral,
       ...(releaseTurnSlot ? { releaseTurnSlot } : {}),
+      ...(runtimeLease ? { runtimeLease } : {}),
     })
   }
 }
@@ -995,6 +1010,7 @@ function recordRecoveredDeliveryOutcome(input: {
   ) {
     const errMsg =
       delivered.sendError instanceof Error ? delivered.sendError.message : String(delivered.sendError)
+    const deliveryErrorSummary = `已补发回复投递失败：${errMsg}`
     host.store.recordMetric({
       botId: turn.botId,
       chatId: turn.chatId,
@@ -1003,13 +1019,15 @@ function recordRecoveredDeliveryOutcome(input: {
       trigger: turn.trigger,
       ...recoveredSender,
       ...(turn.chatName ? { chatName: turn.chatName } : {}),
+      errorCode: inferErrorCodeFromSummary(deliveryErrorSummary),
+      errorSummary: deliveryErrorSummary,
       kind: 'error',
       latencyMs: durationMs,
     })
     host.store.recordEvent({
       ...baseEvent,
       kind: 'error',
-      summary: `已补发回复投递失败：${errMsg}`,
+      summary: deliveryErrorSummary,
     })
     return false
   }

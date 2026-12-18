@@ -283,6 +283,11 @@ export interface AssembleBatchExecutionEnvelopeInput<T extends BatchTurnItemLike
   readonly cancelSignal?: AbortSignal
   readonly fallbackOriginForItem?: (item: T) => PeerCollabOriginHuman | undefined
   readonly precomputedOrigin?: BatchOriginHumanResolution
+  readonly forceOriginHumanConflict?: boolean
+  readonly extraSourceMsgs?: readonly Pick<
+    InboundLarkMessage,
+    'senderType' | 'senderOpenId' | 'senderUnionId'
+  >[]
   readonly resolveCanonicalUnionId?: ResolveCanonicalMemberUnionId
 }
 
@@ -298,10 +303,12 @@ export function assembleBatchExecutionEnvelope<T extends BatchTurnItemLike>(
     cancelSignal,
     fallbackOriginForItem,
     precomputedOrigin,
+    forceOriginHumanConflict,
+    extraSourceMsgs,
     resolveCanonicalUnionId,
   } = input
 
-  const batchOrigin: BatchOriginHumanResolution =
+  const rawBatchOrigin: BatchOriginHumanResolution =
     precomputedOrigin ??
     resolveBatchOriginHuman(
       batchItems.map((bi) => bi.originHuman ?? fallbackOriginForItem?.(bi)),
@@ -312,8 +319,15 @@ export function assembleBatchExecutionEnvelope<T extends BatchTurnItemLike>(
           ...(origin.unionId ? { unionId: origin.unionId } : {}),
         }),
     )
+  const batchOrigin: BatchOriginHumanResolution = forceOriginHumanConflict
+    ? { conflict: true }
+    : rawBatchOrigin
 
   const activeTurnIds = batchItems.map((bi) => bi.activeTurn.id)
+  const sourceMsgs =
+    extraSourceMsgs && extraSourceMsgs.length > 0
+      ? [...extraSourceMsgs, ...batchItems.map((bi) => bi.msg)]
+      : batchItems.map((bi) => bi.msg)
   const executingTurnCtx = buildExecutingTurnContext(
     bot,
     latestItem.msg,
@@ -321,7 +335,7 @@ export function assembleBatchExecutionEnvelope<T extends BatchTurnItemLike>(
     resolvedChatName,
     latestItem.senderName,
     batchOrigin.conflict ? undefined : batchOrigin.originHuman,
-    batchItems.map((bi) => bi.msg),
+    sourceMsgs,
     {
       activeTurnIds,
       ...(cancelSignal ? { cancelSignal } : {}),

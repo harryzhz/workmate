@@ -36,6 +36,10 @@ import type {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const DEFAULT_QUOTA_PROBE_TIMEOUT_MS = 12_000
+/** Default inactivity timeout (ms) for an in-flight Codex turn with no open tool calls. */
+export const DEFAULT_TURN_IDLE_TIMEOUT_MS = 30 * 60_000
+/** Default inactivity timeout (ms) while one or more tool calls or child turns remain open. */
+export const DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS = 2 * 60 * 60_000
 const DEFAULT_APP_SERVER_ARGS: readonly string[] = ['app-server', '--stdio']
 const MAX_MODEL_LIST_PAGES = 20
 const MAX_TRACKED_CHILD_THREADS = 256
@@ -126,6 +130,12 @@ interface ActiveTurnState {
   text: string
   currentItemStreamed: boolean
   usage?: CodexTokenUsage
+  readonly activeToolCallIds: Set<string>
+  pausedApprovalCount: number
+  lastActivityLabel?: string
+  readonly touchActivity: (label?: string) => void
+  readonly pauseIdleTimer: () => void
+  readonly resumeIdleTimer: () => void
   readonly handlers: CodexTurnHandlers
   readonly abortController: AbortController
   readonly settle: (result: CodexTurnResult) => void
@@ -139,6 +149,8 @@ export class CodexRuntimeClient {
   private readonly args: readonly string[]
   private readonly env: NodeJS.ProcessEnv
   private readonly requestTimeoutMs: number
+  private readonly turnIdleTimeoutMs: number
+  private readonly activeToolIdleTimeoutMs: number
   private readonly clientName: string
   private readonly clientVersion: string
   private readonly logger: (message: string) => void
@@ -162,6 +174,9 @@ export class CodexRuntimeClient {
     this.args = options.args ?? DEFAULT_APP_SERVER_ARGS
     this.env = options.env ?? process.env
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.turnIdleTimeoutMs = options.turnIdleTimeoutMs ?? DEFAULT_TURN_IDLE_TIMEOUT_MS
+    this.activeToolIdleTimeoutMs =
+      options.activeToolIdleTimeoutMs ?? DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS
     this.clientName = options.clientName ?? 'workmate'
     this.clientVersion = options.clientVersion ?? '0.1.0'
     this.logger = options.logger ?? (() => {})
@@ -349,7 +364,15 @@ export class CodexRuntimeClient {
     })
     return await new Promise<CodexTurnResult>((resolve, reject) => {
       let settled = false
+      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      const clearIdleTimer = () => {
+        if (idleTimer !== undefined) {
+          clearTimeout(idleTimer)
+          idleTimer = undefined
+        }
+      }
       const cleanup = () => {
+        clearIdleTimer()
         signal?.removeEventListener('abort', onExternalAbort)
         resolveNativeTurnId(undefined)
         if (this.activeTurn?.abortController === turnAbort) {
@@ -371,7 +394,42 @@ export class CodexRuntimeClient {
         reject(error)
       }
 
+      const computeEffectiveIdleTimeoutMs = (): number => {
+        const baseIdleMs = input.idleTimeoutMs ?? this.turnIdleTimeoutMs
+        if (!Number.isFinite(baseIdleMs) || baseIdleMs <= 0) return 0
+        if (state.activeToolCallIds.size > 0 || this.activeChildTurns.size > 0) {
+          const activeToolIdleMs =
+            Number.isFinite(this.activeToolIdleTimeoutMs) && this.activeToolIdleTimeoutMs > 0
+              ? this.activeToolIdleTimeoutMs
+              : 0
+          return Math.max(baseIdleMs, activeToolIdleMs)
+        }
+        return baseIdleMs
+      }
+
+      const armIdleTimer = () => {
+        clearIdleTimer()
+        if (settled || state.cancelRequested || state.pausedApprovalCount > 0) return
+        const timeoutMs = computeEffectiveIdleTimeoutMs()
+        if (timeoutMs <= 0) return
+        idleTimer = setTimeout(() => {
+          if (settled) return
+          state.cancelRequested = true
+          turnAbort.abort()
+          void this.interruptActiveTurn()
+          const seconds = Math.max(1, Math.round(timeoutMs / 1000))
+          const lastEvent = state.lastActivityLabel ?? 'turn/start'
+          fail(
+            new Error(
+              `${this.label} turn stalled/timed out after ${seconds}s without stream activity (lastEvent=${lastEvent}, openTools=${state.activeToolCallIds.size})`,
+            ),
+          )
+        }, timeoutMs)
+        idleTimer.unref?.()
+      }
+
       const onExternalAbort = () => {
+        clearIdleTimer()
         state.cancelRequested = true
         turnAbort.abort(signal?.reason)
         void this.interruptActiveTurn()
@@ -383,12 +441,29 @@ export class CodexRuntimeClient {
         resolveNativeTurnId,
         text: '',
         currentItemStreamed: false,
+        activeToolCallIds: new Set<string>(),
+        pausedApprovalCount: 0,
+        touchActivity: (label?: string) => {
+          if (label) state.lastActivityLabel = label
+          armIdleTimer()
+        },
+        pauseIdleTimer: () => {
+          state.pausedApprovalCount += 1
+          clearIdleTimer()
+        },
+        resumeIdleTimer: () => {
+          state.pausedApprovalCount = Math.max(0, state.pausedApprovalCount - 1)
+          if (state.pausedApprovalCount === 0) {
+            armIdleTimer()
+          }
+        },
         handlers,
         abortController: turnAbort,
         settle,
         fail,
       }
       this.activeTurn = state
+      armIdleTimer()
 
       const inputBlocks = buildCodexInputBlocks(input)
 
@@ -410,13 +485,16 @@ export class CodexRuntimeClient {
       this.request('turn/start', params)
         .then((res) => {
           const nativeId = (res as { turn?: { id?: string } } | undefined)?.turn?.id
-          if (nativeId && this.activeTurn === state) {
-            const wasUnset = !state.nativeTurnId
-            state.nativeTurnId = nativeId
-            state.resolveNativeTurnId(nativeId)
-            if (wasUnset && state.cancelRequested) {
-              void this.interruptActiveTurn()
+          if (this.activeTurn === state) {
+            if (nativeId) {
+              const wasUnset = !state.nativeTurnId
+              state.nativeTurnId = nativeId
+              state.resolveNativeTurnId(nativeId)
+              if (wasUnset && state.cancelRequested) {
+                void this.interruptActiveTurn()
+              }
             }
+            state.touchActivity('turn/start')
           }
         })
         .catch((err: unknown) => {
@@ -458,6 +536,7 @@ export class CodexRuntimeClient {
         input: buildCodexInputBlocks(input),
       })) as { turnId?: unknown } | undefined
       const returnedTurnId = typeof res?.turnId === 'string' && res.turnId ? res.turnId : expectedTurnId
+      turn.touchActivity('turn/steer')
       return { status: 'steered', turnId: returnedTurnId }
     } catch (err) {
       if (isSteerMethodUnsupportedError(err)) {
@@ -687,6 +766,7 @@ export class CodexRuntimeClient {
         this.dispatcher.respond(id, { answers: {} })
         return
       }
+      turn?.pauseIdleTimer()
       try {
         const answer = await handler(normalizeCodexUserInputRequest(params), signal)
         if (!signal.aborted && !this.closed) {
@@ -697,6 +777,8 @@ export class CodexRuntimeClient {
           `codex requestUserInput failed; interrupting turn: ${err instanceof Error ? err.message : String(err)}`,
         )
         await this.interruptActiveTurn()
+      } finally {
+        turn?.resumeIdleTimer()
       }
       return
     }
@@ -712,6 +794,7 @@ export class CodexRuntimeClient {
       return
     }
 
+    turn?.pauseIdleTimer()
     try {
       const decision = await approvalHandler(normalizeCodexApprovalRequest(method, params), signal)
       if (!signal.aborted && !this.closed) {
@@ -721,6 +804,8 @@ export class CodexRuntimeClient {
       if (!this.closed) {
         this.dispatcher.respond(id, mapApprovalResponse(method, 'reject'))
       }
+    } finally {
+      turn?.resumeIdleTimer()
     }
   }
 
@@ -746,6 +831,8 @@ export class CodexRuntimeClient {
       this.handleChildThreadNotification(method, params, incomingThreadId, turn)
       return
     }
+
+    turn.touchActivity(method)
 
     if (method === 'item/started' || method === 'item/completed') {
       this.trackChildThreadsFromItem((params as { item?: unknown } | undefined)?.item)
@@ -773,6 +860,11 @@ export class CodexRuntimeClient {
       } else if (event.type === 'tool-start') {
         turn.text = ''
         turn.currentItemStreamed = false
+        turn.activeToolCallIds.add(event.callId)
+        turn.touchActivity(method)
+      } else if (event.type === 'tool-complete') {
+        turn.activeToolCallIds.delete(event.callId)
+        turn.touchActivity(method)
       } else if (event.type === 'text-delta') {
         turn.text += event.text
         turn.currentItemStreamed = true
@@ -879,6 +971,7 @@ export class CodexRuntimeClient {
   ): void {
     if (method === 'item/started' || method === 'item/completed') {
       this.trackChildThreadsFromItem((params as { item?: unknown } | undefined)?.item)
+      turn.touchActivity(`child:${method}`)
       return
     }
 
@@ -892,6 +985,7 @@ export class CodexRuntimeClient {
           this.logger(`codex event handler threw: ${err instanceof Error ? err.message : String(err)}`)
         }
       }
+      turn.touchActivity(`child:${method}`)
       return
     }
 
@@ -903,6 +997,7 @@ export class CodexRuntimeClient {
           void this.interruptSingleTurn(childThreadId, childTurnId)
         }
       }
+      turn.touchActivity(`child:${method}`)
       return
     }
 
@@ -917,6 +1012,7 @@ export class CodexRuntimeClient {
         }
       }
       this.activeChildTurns.delete(childThreadId)
+      turn.touchActivity(`child:${method}`)
       return
     }
 
@@ -929,6 +1025,7 @@ export class CodexRuntimeClient {
     ) {
       this.activeChildTurns.delete(childThreadId)
     }
+    turn.touchActivity(`child:${method}`)
   }
 
   private isKnownChildThread(threadId: string | undefined): threadId is string {

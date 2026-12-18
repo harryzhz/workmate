@@ -202,6 +202,57 @@ describe('StdioJsonRpcTransport', () => {
     expect(isStdioProcessExitError(err2)).toBe(true)
     expect(err2?.message).toBe('throwing-diag exited unexpectedly (code=3, signal=null)')
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'terminates child and grandchild processes in detached process group on close()',
+    async () => {
+      const script = [
+        "const { spawn } = require('node:child_process');",
+        "const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { stdio: 'ignore' });",
+        'console.log(JSON.stringify({ jsonrpc: "2.0", method: "ready", params: { grandPid: grand.pid } }));',
+        'setInterval(() => {}, 10000);',
+      ].join('')
+      const transport = new StdioJsonRpcTransport({
+        command: process.execPath,
+        args: ['-e', script],
+        cwd: process.cwd(),
+        env: process.env,
+        label: 'pgid-cleanup-test',
+      })
+
+      let grandPid: number | undefined
+      transport.onMessage((msg) => {
+        const params = msg.params as { grandPid?: number } | undefined
+        if (typeof params?.grandPid === 'number') {
+          grandPid = params.grandPid
+        }
+      })
+
+      const readyDeadline = Date.now() + 3_000
+      while (grandPid === undefined && Date.now() < readyDeadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      expect(grandPid).toBeGreaterThan(0)
+
+      const isPidAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
+      expect(isPidAlive(grandPid!)).toBe(true)
+
+      await transport.close()
+
+      const deathDeadline = Date.now() + 3_000
+      while (isPidAlive(grandPid!) && Date.now() < deathDeadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(isPidAlive(grandPid!)).toBe(false)
+    },
+  )
 })
 
 describe('JsonRpcDispatcher', () => {

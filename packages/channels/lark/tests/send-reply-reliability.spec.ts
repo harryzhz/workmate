@@ -1,0 +1,205 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  LarkBotConfigSchema,
+  LarkBotTransport,
+  isLarkCardFallbackError,
+  isLarkRateLimitError,
+  splitLarkPostMarkdownChunks,
+} from '../src/index.js'
+
+function createTransport() {
+  const logs: Array<{ level: string; message: string }> = []
+  const transport = new LarkBotTransport(
+    LarkBotConfigSchema.parse({
+      id: 'bot-alpha',
+      name: 'AlphaBot',
+      larkAppId: 'cli_alpha_001',
+      larkAppSecret: 'sec_alpha_001',
+      defaultWorkingDir: '~',
+    }),
+    {
+      onMessage: () => {},
+      logger: (level, message) => logs.push({ level, message }),
+    },
+  )
+  const internals = transport as unknown as {
+    client: {
+      im: {
+        message: {
+          reply: ReturnType<typeof vi.fn>
+          create: ReturnType<typeof vi.fn>
+        }
+      }
+    }
+  }
+  return { transport, internals, logs }
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('Lark error classification & post chunking helpers', () => {
+  it('detects only confirmed HTTP 429 and Feishu rate-limit codes in isLarkRateLimitError', () => {
+    expect(isLarkRateLimitError({ response: { status: 429 } })).toBe(true)
+    expect(isLarkRateLimitError({ status: 429 })).toBe(true)
+    expect(isLarkRateLimitError(Object.assign(new Error('rate limited'), { code: 99991400 }))).toBe(true)
+    expect(isLarkRateLimitError(Object.assign(new Error('throttled'), { code: 99991403 }))).toBe(true)
+    expect(isLarkRateLimitError([{ response: { status: 400, data: { code: 11232, msg: 'limit' } } }])).toBe(true)
+
+    // Must never retry ambiguous timeouts, 5xx, recalled messages, or generic errors.
+    expect(isLarkRateLimitError(new Error('ETIMEDOUT socket hang up'))).toBe(false)
+    expect(isLarkRateLimitError({ response: { status: 502 } })).toBe(false)
+    expect(isLarkRateLimitError(Object.assign(new Error('recalled'), { code: 230006 }))).toBe(false)
+    expect(isLarkRateLimitError(undefined)).toBe(false)
+  })
+
+  it('detects card size/schema errors while excluding recalled, auth, and rate-limit errors', () => {
+    expect(isLarkCardFallbackError(Object.assign(new Error('content length exceeds limit'), { code: 230025 }))).toBe(true)
+    expect(isLarkCardFallbackError(Object.assign(new Error('Failed to create card content'), { code: 230099 }))).toBe(true)
+    expect(isLarkCardFallbackError(Object.assign(new Error('card schema invalid'), { code: 200621 }))).toBe(true)
+    expect(isLarkCardFallbackError(new Error('card size exceeds 30KB limit'))).toBe(true)
+    expect(isLarkCardFallbackError(new Error('interactive card schema 2.0 validation failed'))).toBe(true)
+
+    expect(isLarkCardFallbackError(Object.assign(new Error('recalled'), { code: 230006 }))).toBe(false)
+    expect(isLarkCardFallbackError(Object.assign(new Error('bot not in chat'), { code: 230002 }))).toBe(false)
+    expect(isLarkCardFallbackError(Object.assign(new Error('rate limited'), { code: 99991400 }))).toBe(false)
+    expect(isLarkCardFallbackError(Object.assign(new Error('token invalid'), { code: 99991663 }))).toBe(false)
+    expect(isLarkCardFallbackError(new Error('ECONNRESET'))).toBe(false)
+  })
+
+  it('splits oversized markdown into UTF-8 byte-bounded chunks preserving surrogate pairs', () => {
+    const short = '简短回复内容'
+    expect(splitLarkPostMarkdownChunks(short, 1024)).toEqual([short])
+
+    const para1 = '第一段中文内容。'.repeat(30)
+    const para2 = '第二段中文内容🚀。'.repeat(30)
+    const para3 = '第三段中文内容。'.repeat(30)
+    const chunks = splitLarkPostMarkdownChunks(`${para1}\n\n${para2}\n\n${para3}`, 600)
+    expect(chunks.length).toBeGreaterThanOrEqual(3)
+    for (const chunk of chunks) {
+      expect(Buffer.byteLength(chunk, 'utf8')).toBeLessThanOrEqual(600)
+      // Ensure no broken surrogate pairs after splitting
+      expect(chunk.includes('\uFFFD')).toBe(false)
+    }
+    expect(chunks.join('\n\n')).toContain('第一段中文内容')
+    expect(chunks.join('\n\n')).toContain('第二段中文内容🚀')
+    expect(chunks.join('\n\n')).toContain('第三段中文内容')
+  })
+})
+
+describe('LarkBotTransport.sendReply response checking & rate-limit retry', () => {
+  it('throws on non-zero Feishu business code for both im.message.reply and im.message.create', async () => {
+    const { transport, internals } = createTransport()
+
+    internals.client.im.message.reply = vi.fn(async () => ({
+      code: 230025,
+      msg: 'The length of the message content exceeds the limit',
+    }))
+    await expect(
+      transport.sendReply({
+        chatId: 'oc_team',
+        replyToMessageId: 'om_msg_1',
+        replyMode: 'reply',
+        text: 'hello',
+      }),
+    ).rejects.toMatchObject({
+      code: 230025,
+      message: 'The length of the message content exceeds the limit',
+    })
+
+    internals.client.im.message.create = vi.fn(async () => ({
+      code: 230099,
+      msg: 'Failed to create card content',
+    }))
+    await expect(
+      transport.sendReply({
+        chatId: 'oc_team',
+        replyMode: 'chat',
+        card: { schema: '2.0', body: { elements: [] } },
+      }),
+    ).rejects.toMatchObject({
+      code: 230099,
+      message: 'Failed to create card content',
+    })
+  })
+
+  it('retries up to 2 times with exponential backoff on HTTP 429 / 99991400 / 99991403 and succeeds on 3rd try', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0.2)
+    const { transport, internals, logs } = createTransport()
+
+    let attempt = 0
+    internals.client.im.message.reply = vi.fn(async () => {
+      attempt += 1
+      if (attempt === 1) {
+        return { code: 99991400, msg: 'frequency limit exceeded' }
+      }
+      if (attempt === 2) {
+        const err = Object.assign(new Error('Request failed with status code 429'), {
+          response: { status: 429 },
+        })
+        throw err
+      }
+      return {
+        code: 0,
+        data: { message_id: 'om_sent_ok', root_id: 'om_root_1', thread_id: 'omt_1' },
+      }
+    })
+
+    const promise = transport.sendReply({
+      chatId: 'oc_team',
+      replyToMessageId: 'om_msg_1',
+      replyMode: 'new-topic',
+      text: 'retry me',
+    })
+
+    await vi.advanceTimersByTimeAsync(500 + 50)
+    expect(attempt).toBe(2)
+    await vi.advanceTimersByTimeAsync(1500 + 50)
+    const res = await promise
+    expect(attempt).toBe(3)
+    expect(res).toEqual({
+      messageId: 'om_sent_ok',
+      rootId: 'om_root_1',
+      threadId: 'omt_1',
+    })
+    expect(logs.filter((l) => l.message.includes('rate-limited'))).toHaveLength(2)
+  })
+
+  it('gives up after 2 retries when rate-limited persistently and does NOT retry non-rate-limit errors', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const { transport, internals } = createTransport()
+
+    internals.client.im.message.create = vi.fn(async () => ({
+      code: 99991403,
+      msg: 'rate limit exceeded',
+    }))
+    const persistentPromise = transport.sendReply({
+      chatId: 'oc_team',
+      replyMode: 'chat',
+      text: 'always limited',
+    })
+    const handled = persistentPromise.catch((err) => err)
+    await vi.advanceTimersByTimeAsync(2500)
+    const err = await handled
+    expect(err).toMatchObject({ code: 99991403 })
+    expect(internals.client.im.message.create).toHaveBeenCalledTimes(3)
+
+    // Non-rate-limit timeout error MUST fail immediately on first attempt without retrying.
+    internals.client.im.message.reply = vi.fn(async () => {
+      throw new Error('ETIMEDOUT')
+    })
+    await expect(
+      transport.sendReply({
+        chatId: 'oc_team',
+        replyToMessageId: 'om_msg_2',
+        replyMode: 'reply',
+        text: 'do not duplicate',
+      }),
+    ).rejects.toThrow('ETIMEDOUT')
+    expect(internals.client.im.message.reply).toHaveBeenCalledTimes(1)
+  })
+})

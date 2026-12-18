@@ -41,3 +41,20 @@ export function shouldAuditIgnoredDecision(
   }
   return true
 }
+
+/**
+ * Infers the logical inbound trigger category for an audited `ignore` decision
+ * so `inbound/ignored` telemetry never records an empty `trigger`.
+ */
+export function inferIgnoredTrigger(
+  msg: Pick<InboundLarkMessage, 'chatType' | 'botOpenId' | 'mentions' | 'threadId'>,
+  reason: string,
+): 'p2p' | 'listener' | 'peer-collab' | 'substitute' | 'mention' | 'active-thread' {
+  if (reason.startsWith('p2p_') || msg.chatType === 'p2p') return 'p2p'
+  if (reason.startsWith('listener_')) return 'listener'
+  if (reason.startsWith('peer_') || reason.includes('peer_collab')) return 'peer-collab'
+  if (reason.startsWith('substitute_')) return 'substitute'
+  if (isDirectBotMention(msg)) return 'mention'
+  if (msg.threadId) return 'active-thread'
+  return 'listener'
+}

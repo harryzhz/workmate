@@ -7,6 +7,7 @@ import {
   normalizeReplyText,
 } from '@workmate/channel-lark'
 import { resolveScheduledDelegatedOriginHuman } from '../identity/schedule-delegation.js'
+import { inferErrorCodeFromSummary } from '../observability-event-parsers.js'
 import type { PendingPeerHandoff } from '../peer/types.js'
 import type {
   ScheduleDeliveryHost,
@@ -367,6 +368,7 @@ async function deliverFinalScheduleTarget(input: {
     })) ?? undefined
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
+    const deliveryErrorSummary = `自动化任务「${entry.title}」推送失败：${msg}`
     ctx.host.ctx.logger.error(`[workmate] schedule notify failed (${entry.title}): ${msg}`)
     ctx.host.store.recordMetric({
       botId: target.botId,
@@ -374,6 +376,8 @@ async function deliverFinalScheduleTarget(input: {
       sessionId,
       trigger: 'schedule',
       ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
+      errorCode: inferErrorCodeFromSummary(deliveryErrorSummary),
+      errorSummary: deliveryErrorSummary,
       kind: 'error',
       latencyMs,
     })
@@ -383,7 +387,7 @@ async function deliverFinalScheduleTarget(input: {
       sessionId,
       durationMs: latencyMs,
       kind: 'error',
-      summary: `自动化任务「${entry.title}」推送失败：${msg}`,
+      summary: deliveryErrorSummary,
     })
     return false
   }
@@ -394,6 +398,12 @@ async function deliverFinalScheduleTarget(input: {
     sessionId,
     trigger: 'schedule',
     ...(schedulePreset ? { agentPreset: schedulePreset } : {}),
+    ...(isError
+      ? {
+          errorCode: inferErrorCodeFromSummary(auditSummary),
+          errorSummary: auditSummary,
+        }
+      : {}),
     kind: isError ? 'error' : 'replied',
     latencyMs,
   })

@@ -79,9 +79,11 @@ const STATUSLINE_CAPTURE_PY = [
   'sys.stdout.flush()',
 ].join('\n')
 
+const STATUSLINE_AGY_PID_PREFIX = '__WORKMATE_AGY_PID__='
+
 const STATUSLINE_PTY_LAUNCHER_PY = [
   'import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time',
-  'agy_bin, settings_file, out_file, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])',
+  'agy_bin, settings_file, out_file, timeout_s, pid_file = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]',
   'stop_requested = False',
   'def _handle_stop(_signum, _frame):',
   '    global stop_requested',
@@ -101,6 +103,14 @@ const STATUSLINE_PTY_LAUNCHER_PY = [
   '        start_new_session=True,',
   '        close_fds=True,',
   '    )',
+  '    try:',
+  '        fd = os.open(pid_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)',
+  '        with os.fdopen(fd, "w", encoding="utf-8") as f:',
+  '            f.write(str(proc.pid))',
+  '    except OSError:',
+  '        pass',
+  `    sys.stderr.write("${STATUSLINE_AGY_PID_PREFIX}" + str(proc.pid) + "\\n")`,
+  '    sys.stderr.flush()',
   '    os.close(slave_fd)',
   '    slave_fd = -1',
   '    deadline = time.monotonic() + timeout_s',
@@ -174,6 +184,7 @@ export interface AgyStatusLineFallbackOptions {
   readonly env: NodeJS.ProcessEnv
   readonly baseSettingsFile?: string
   readonly timeoutMs?: number
+  readonly killGraceMs?: number
   readonly signal?: AbortSignal
   readonly findBinary?: (command: string, env: NodeJS.ProcessEnv) => string | undefined
 }
@@ -375,6 +386,7 @@ export async function runAgyStatusLineFallback(
   if (!python3Bin) return undefined
 
   const timeoutMs = options.timeoutMs ?? AGY_STATUSLINE_TIMEOUT_MS
+  const killGraceMs = Math.max(50, options.killGraceMs ?? AGY_STATUSLINE_KILL_GRACE_MS)
   const innerTimeoutSec = Math.max(0.5, (timeoutMs - Math.min(2_000, timeoutMs * 0.2)) / 1000)
   const tmpDir = mkdtempSync(join(tmpdir(), 'wm-agy-quota-'))
   let removeScheduledOnClose = false
@@ -390,6 +402,7 @@ export async function runAgyStatusLineFallback(
   try {
     chmodSync(tmpDir, 0o700)
     const outFile = join(tmpDir, 'quota.json')
+    const pidFile = join(tmpDir, 'agy.pid')
     const capturePy = join(tmpDir, 'capture.py')
     const captureSh = join(tmpDir, 'capture.sh')
     const settingsFile = join(tmpDir, 'settings.json')
@@ -428,33 +441,73 @@ export async function runAgyStatusLineFallback(
           settingsFile,
           outFile,
           String(innerTimeoutSec),
+          pidFile,
         ],
         {
           cwd: tmpDir,
           env: childEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true,
         },
       )
       removeScheduledOnClose = true
 
       let settled = false
       let killTimer: ReturnType<typeof setTimeout> | undefined
+      let trackedAgyPid: number | undefined
+      let stderrCarry = ''
 
-      const terminate = () => {
-        if (child.exitCode !== null || child.signalCode !== null) return
+      const resolveTrackedAgyPid = (): number | undefined => {
+        if (trackedAgyPid !== undefined && trackedAgyPid > 0) return trackedAgyPid
         try {
-          child.kill('SIGTERM')
+          if (!existsSync(pidFile)) return undefined
+          const raw = readFileSync(pidFile, 'utf8').trim()
+          const parsed = Number.parseInt(raw, 10)
+          if (Number.isInteger(parsed) && parsed > 0) {
+            trackedAgyPid = parsed
+            return parsed
+          }
+        } catch {
+          // Best-effort pidfile read during process cleanup.
+        }
+        return undefined
+      }
+
+      const killProcessGroupSafe = (pid: number | undefined, signal: NodeJS.Signals): void => {
+        if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return
+        try {
+          process.kill(-pid, signal)
+          return
+        } catch {
+          // Process group may already be gone; fall back to direct PID signal.
+        }
+        try {
+          process.kill(pid, signal)
         } catch {
           // Process already exited.
         }
+      }
+
+      const terminate = () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            // Process already exited.
+          }
+        }
         if (!killTimer) {
           killTimer = setTimeout(() => {
+            killTimer = undefined
+            const agyPid = resolveTrackedAgyPid()
+            killProcessGroupSafe(agyPid, 'SIGKILL')
+            killProcessGroupSafe(child.pid, 'SIGKILL')
             try {
               child.kill('SIGKILL')
             } catch {
               // Process already exited.
             }
-          }, AGY_STATUSLINE_KILL_GRACE_MS)
+          }, killGraceMs)
           killTimer.unref?.()
         }
       }
@@ -487,18 +540,36 @@ export async function runAgyStatusLineFallback(
       }, timeoutMs)
       timeoutTimer.unref?.()
 
-      // Drain pipes continuously to prevent subprocess blocking on stdout/stderr writes.
+      // Drain pipes continuously; parse inner agy PID marker from launcher stderr so SIGKILL
+      // escalation can clean up its separate `start_new_session=True` process group.
       child.stdout?.resume()
-      child.stderr?.resume()
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (trackedAgyPid !== undefined) return
+        stderrCarry = (stderrCarry + chunk.toString('utf8')).slice(-256)
+        const match = /__WORKMATE_AGY_PID__=(\d+)/.exec(stderrCarry)
+        if (match?.[1]) {
+          const parsed = Number.parseInt(match[1], 10)
+          if (Number.isInteger(parsed) && parsed > 0) {
+            trackedAgyPid = parsed
+          }
+        }
+      })
 
       child.on('error', () => {
-        removeScheduledOnClose = false
-        finish()
-      })
-      child.once('close', () => {
         if (killTimer) {
           clearTimeout(killTimer)
           killTimer = undefined
+        }
+        removeScheduledOnClose = false
+        finish()
+      })
+      child.once('close', (_code, signal) => {
+        if (killTimer) {
+          clearTimeout(killTimer)
+          killTimer = undefined
+        }
+        if (signal === 'SIGKILL') {
+          killProcessGroupSafe(resolveTrackedAgyPid(), 'SIGKILL')
         }
         if (settled) {
           removeTmpDirSafe()

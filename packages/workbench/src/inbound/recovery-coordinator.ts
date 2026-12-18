@@ -25,6 +25,7 @@ import {
 } from './origin-human.js'
 import {
   buildSessionRecoveryPlans,
+  mergeReplayPendingBatch,
   type PendingTurnGroup,
   type SessionRecoveryPlan,
 } from './recovery-grouping.js'
@@ -256,16 +257,57 @@ export class TurnRecoveryCoordinator {
     return { surviving, recalledCount }
   }
 
-  private handleOfflinePendingGroup(
+  private async handleOfflinePendingGroup(
     lead: LarkPendingTurn,
     survivingMembers: readonly LarkPendingTurn[],
     nowMs: number,
-  ): number {
+  ): Promise<number> {
     const bot = this.host.store.getBot(lead.botId)
     const expired = nowMs - lead.startedAtMs > STALE_PENDING_TURN_MAX_AGE_MS
     if (bot?.enabled && !expired) return 0
+    const resolveCleanupTransport = (botId: string): LarkBotTransport | undefined => {
+      const existing = this.host.connections.getTransport(botId)
+      if (existing) return existing
+      const cfg = botId === lead.botId ? bot : this.host.store.getBot(botId)
+      if (!cfg?.larkAppId || !cfg?.larkAppSecret) return undefined
+      return typeof this.host.connections.transportFor === 'function'
+        ? this.host.connections.transportFor(cfg)
+        : undefined
+    }
+    const cleanupTasks: Array<Promise<unknown>> = []
     for (const member of survivingMembers) {
       this.host.store.deletePendingTurn(member.id)
+      const needsRemoteCleanup = Boolean(
+        member.reactionId || (member.cotId && member.cotMessageId),
+      )
+      const cleanupTransport = needsRemoteCleanup
+        ? resolveCleanupTransport(member.botId)
+        : undefined
+      if (cleanupTransport) {
+        if (member.reactionId && typeof cleanupTransport.removeReaction === 'function') {
+          cleanupTasks.push(
+            cleanupTransport.removeReaction(member.messageId, member.reactionId).catch(() => {
+              // Best-effort reaction cleanup when abandoning offline/expired pending turn.
+            }),
+          )
+        }
+        if (
+          member.cotId &&
+          member.cotMessageId &&
+          typeof cleanupTransport.completeCotMessage === 'function'
+        ) {
+          cleanupTasks.push(
+            closePendingTurnOrphanCot(
+              cleanupTransport,
+              member,
+              'error',
+              '本轮执行因服务重启中断',
+            ).catch(() => {
+              // Best-effort orphan CoT closure when abandoning offline/expired pending turn.
+            }),
+          )
+        }
+      }
       this.host.store.recordEvent({
         botId: member.botId,
         chatId: member.chatId,
@@ -276,6 +318,18 @@ export class TurnRecoveryCoordinator {
         kind: 'error',
         summary: '本轮执行因服务重启中断',
       })
+    }
+    if (cleanupTasks.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, SHUTDOWN_TURN_CLEANUP_TIMEOUT_MS)
+        timer.unref?.()
+      })
+      try {
+        await Promise.race([Promise.allSettled(cleanupTasks), timeout])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
     }
     return survivingMembers.length
   }
@@ -578,7 +632,7 @@ export class TurnRecoveryCoordinator {
     for (const followup of followups) {
       const transport = this.host.connections.getTransport(followup.botId)
       if (!transport) {
-        this.handleOfflinePendingGroup(followup, [followup], nowMs)
+        await this.handleOfflinePendingGroup(followup, [followup], nowMs)
         releaseFollowupId(followup.id)
         continue
       }
@@ -661,7 +715,7 @@ export class TurnRecoveryCoordinator {
     const peerItems = survivingMembers.slice(0, -1)
     const transport = this.host.connections.getTransport(item.botId)
     if (!transport) {
-      return recalledCount + this.handleOfflinePendingGroup(item, survivingMembers, nowMs)
+      return recalledCount + (await this.handleOfflinePendingGroup(item, survivingMembers, nowMs))
     }
 
     for (const member of survivingMembers) {
@@ -858,9 +912,26 @@ export class TurnRecoveryCoordinator {
       (targetSessionId
         ? this.host.store.listBindings().find((b) => b.sessionId === targetSessionId)
         : undefined) ?? this.host.store.getBinding(rawDecision.routeKey)
-    const decision = existingBinding
+    const baseDecision = existingBinding
       ? resolveExistingBindingDecision(rawDecision, existingBinding)
       : rawDecision
+
+    const mergedBatch = mergeReplayPendingBatch({
+      item: { ...item, inboundMsg: replayMsg },
+      peerItems,
+      primaryDecision: baseDecision,
+      resolvePeerDecision: (peerMsg) => {
+        const peerRaw = this.routing.resolveDecisionForMessage(
+          bot,
+          peerMsg,
+          groupConfig,
+          knownChatName,
+        )
+        return peerRaw.action === 'agent' ? peerRaw : undefined
+      },
+    })
+    const effectiveReplayMsg = mergedBatch.mergedMsg
+    const decision = mergedBatch.mergedDecision
 
     const isGracefulShutdown =
       item.interruptKind === 'graceful_shutdown' || item.interruptKind === 'hot_reload'
@@ -873,13 +944,20 @@ export class TurnRecoveryCoordinator {
     const totalAttempts = nextCrashAttempts + nextGracefulAttempts
     const traceId = item.traceId || createTraceId()
 
-    for (const peer of peerItems) {
-      this.host.store.deletePendingTurn(peer.id)
-      if (peer.reactionId) {
-        void transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {})
-      }
-      if (peer.cotId && peer.cotMessageId) {
-        void closePendingTurnOrphanCot(transport, peer, 'done', '服务重启后正在自动恢复执行')
+    let peerItemsCleaned = false
+    const cleanupPeerItemsOnce = () => {
+      if (peerItemsCleaned || peerItems.length === 0) return
+      peerItemsCleaned = true
+      for (const peer of peerItems) {
+        this.host.store.deletePendingTurn(peer.id)
+        if (peer.reactionId) {
+          void transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {
+            // Best-effort reaction cleanup after replay batch takes over peer items.
+          })
+        }
+        if (peer.cotId && peer.cotMessageId) {
+          void closePendingTurnOrphanCot(transport, peer, 'done', '服务重启后正在自动恢复执行')
+        }
       }
     }
     if (item.cotId && item.cotMessageId) {
@@ -931,7 +1009,7 @@ export class TurnRecoveryCoordinator {
     const task = this.runReplayTurn(
       bot,
       transport,
-      replayMsg,
+      effectiveReplayMsg,
       decision,
       groupConfig,
       traceId,
@@ -943,16 +1021,24 @@ export class TurnRecoveryCoordinator {
         recoveryAttempts: nextCrashAttempts,
         gracefulRecoveryAttempts: nextGracefulAttempts,
         totalRecoveryAttempts: totalAttempts,
-        previousIntermediateSentCount: item.intermediateSentCount ?? 0,
-        ...(item.handoffTurns ? { handoffTurns: item.handoffTurns } : {}),
-        ...(item.peerCollabFinalRound || peerItems.some((p) => p.peerCollabFinalRound)
-          ? { peerCollabFinalRound: true }
+        previousIntermediateSentCount: mergedBatch.totalIntermediateSentCount,
+        ...(mergedBatch.handoffTurns.length > 0 ? { handoffTurns: mergedBatch.handoffTurns } : {}),
+        ...(mergedBatch.extraImageTargets.length > 0
+          ? { extraImageTargets: mergedBatch.extraImageTargets }
           : {}),
+        ...(batchOrigin.conflict ? { originHumanConflict: true } : {}),
+        ...(mergedBatch.batchSourceMsgs.length > 1
+          ? { batchSourceMsgs: mergedBatch.batchSourceMsgs }
+          : {}),
+        ...(mergedBatch.peerCollabFinalRound ? { peerCollabFinalRound: true } : {}),
         ...(item.peerCollabHopIndex !== undefined
           ? { peerCollabHopIndex: item.peerCollabHopIndex }
           : {}),
         startedAtMs: item.startedAtMs,
-        ...(onTurnSlotAcquired ? { onTurnSlotAcquired } : {}),
+        onTurnSlotAcquired: () => {
+          cleanupPeerItemsOnce()
+          onTurnSlotAcquired?.()
+        },
         ...(isHotReloadPrimary
           ? {
               onSessionAcquired: ({ previousSessionId, acquiredSessionId, isNew }) => {
@@ -987,6 +1073,9 @@ export class TurnRecoveryCoordinator {
         )
       })
       .finally(() => {
+        if (!this.host.isDisposed() && !this.host.shutdownSignal.aborted) {
+          cleanupPeerItemsOnce()
+        }
         this.recoveryTasks.delete(task)
         onDone?.()
       })
