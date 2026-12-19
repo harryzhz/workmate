@@ -409,6 +409,7 @@ export class RuntimeProfileStore {
       }
     }
 
+    const REDACTED_ENV_MASK = '***'
     const removedKeys = new Set((input.removeEnvKeys ?? []).map((k) => k.trim()).filter(Boolean))
     const mergedEnv: Record<string, string> = {}
     if (input.env !== undefined) {
@@ -416,8 +417,15 @@ export class RuntimeProfileStore {
         const envKey = rawKey.trim()
         if (!envKey || removedKeys.has(envKey)) continue
         const val = String(rawVal ?? '')
-        if (!val && isSecretEnvKey(envKey) && existing?.env?.[envKey]) {
-          mergedEnv[envKey] = existing.env[envKey]!
+        const hasExistingVal =
+          existing?.env !== undefined &&
+          Object.prototype.hasOwnProperty.call(existing.env, envKey)
+        if (
+          hasExistingVal &&
+          (val === REDACTED_ENV_MASK ||
+            (!val && isSecretEnvKey(envKey) && Boolean(existing!.env![envKey])))
+        ) {
+          mergedEnv[envKey] = existing!.env![envKey]!
         } else {
           mergedEnv[envKey] = val
         }

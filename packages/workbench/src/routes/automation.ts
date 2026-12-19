@@ -12,7 +12,7 @@ import type {
   LarkScheduleTarget,
 } from '../types.js'
 import { isPrivilegedConsoleCaller } from './admin-cli-guard.js'
-import { resolveCliCallerScope } from './cli-scope.js'
+import { resolveCliCallerScope, resolveScopedRequestSessionId } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const automationRoutes: readonly LarkRouteDefinition[] = [
@@ -132,8 +132,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         !isPrivilegedCli &&
         typeof manager.assertCliScheduleScope === 'function'
       ) {
-        const rawSessionId =
-          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        const rawSessionId = resolveScopedRequestSessionId(
+          request,
+          url.searchParams.get('sessionId') ?? undefined,
+          { isPrivileged: isPrivilegedCli, isCliAuthenticated: auth.isCliAuthenticated },
+        )
         const rawTargets: LarkScheduleTarget[] = Array.isArray(body.targets)
           ? body.targets
               .filter(
@@ -341,8 +344,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         !isPrivilegedCli &&
         typeof manager.assertCliScheduleScope === 'function'
       ) {
-        const rawSessionId =
-          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        const rawSessionId = resolveScopedRequestSessionId(
+          request,
+          url.searchParams.get('sessionId') ?? undefined,
+          { isPrivileged: isPrivilegedCli, isCliAuthenticated: auth.isCliAuthenticated },
+        )
         await manager.assertCliScheduleScope(params.scheduleId!, {
           ...(rawSessionId ? { sessionId: rawSessionId } : {}),
           ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
@@ -398,10 +404,12 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         createdByName: rawCreatedByName,
         ...restBody
       } = rawBody
-      const effectiveRawSessionId =
-        (typeof rawSessionId === 'string' && rawSessionId.trim()) ||
-        request.sessionId?.trim() ||
-        undefined
+      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
+      const effectiveRawSessionId = resolveScopedRequestSessionId(
+        request,
+        typeof rawSessionId === 'string' ? rawSessionId : undefined,
+        { isPrivileged: isPrivilegedCli, isCliAuthenticated: auth.isCliAuthenticated },
+      )
       const identity: ResolvedCliSessionIdentity =
         typeof manager.resolveCliSessionIdentity === 'function'
           ? manager.resolveCliSessionIdentity(effectiveRawSessionId, request.externalSessionId)
@@ -438,7 +446,6 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
           400,
         )
       }
-      const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
       if (
         auth.isCliAuthenticated &&
         !isPrivilegedCli &&
@@ -503,12 +510,13 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         return ok({ ok: false, error: 'reminder_service_unavailable' }, 400)
       }
       const rawBody = bodyRecord(request.body) as unknown as UpdateReminderInput
-      const rawSessionId =
-        (typeof rawBody.sessionId === 'string' && rawBody.sessionId.trim()) ||
-        url.searchParams.get('sessionId')?.trim() ||
-        request.sessionId?.trim() ||
-        undefined
       const isPrivilegedCli = isPrivilegedConsoleCaller(manager, request, auth)
+      const rawSessionId = resolveScopedRequestSessionId(
+        request,
+        typeof rawBody.sessionId === 'string' ? rawBody.sessionId : undefined,
+        { isPrivileged: isPrivilegedCli, isCliAuthenticated: auth.isCliAuthenticated },
+        url.searchParams.get('sessionId') ?? undefined,
+      )
       if (
         auth.isCliAuthenticated &&
         !isPrivilegedCli &&
@@ -552,8 +560,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         !isPrivilegedCli &&
         typeof manager.assertCliReminderScope === 'function'
       ) {
-        const rawSessionId =
-          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        const rawSessionId = resolveScopedRequestSessionId(
+          request,
+          url.searchParams.get('sessionId') ?? undefined,
+          { isPrivileged: isPrivilegedCli, isCliAuthenticated: auth.isCliAuthenticated },
+        )
         manager.assertCliReminderScope(params.reminderId!, {
           ...(rawSessionId ? { sessionId: rawSessionId } : {}),
           ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
@@ -575,8 +586,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         !isPrivilegedCli &&
         typeof manager.assertCliReminderScope === 'function'
       ) {
-        const rawSessionId =
-          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        const rawSessionId = resolveScopedRequestSessionId(
+          request,
+          url.searchParams.get('sessionId') ?? undefined,
+          { isPrivileged: isPrivilegedCli, isCliAuthenticated: auth.isCliAuthenticated },
+        )
         manager.assertCliReminderScope(reminderId, {
           ...(rawSessionId ? { sessionId: rawSessionId } : {}),
           ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
@@ -601,8 +615,11 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
         !isPrivilegedCli &&
         typeof manager.assertCliReminderScope === 'function'
       ) {
-        const rawSessionId =
-          url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+        const rawSessionId = resolveScopedRequestSessionId(
+          request,
+          url.searchParams.get('sessionId') ?? undefined,
+          { isPrivileged: isPrivilegedCli, isCliAuthenticated: auth.isCliAuthenticated },
+        )
         manager.assertCliReminderScope(params.reminderId!, {
           ...(rawSessionId ? { sessionId: rawSessionId } : {}),
           ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),

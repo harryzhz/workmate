@@ -31,6 +31,9 @@ export interface ResolvedCliCallerScope {
   readonly chatId?: string
   readonly chatType?: 'group' | 'p2p'
   readonly p2pUserOpenId?: string
+  readonly replyToMessageId?: string
+  readonly threadId?: string
+  readonly rootId?: string
   readonly source?: string
   readonly scheduleTargets?: readonly {
     readonly botId: string
@@ -45,23 +48,28 @@ export interface SessionOwnershipSummary {
   readonly isDream?: boolean
 }
 
+/**
+ * Console-admin configuration routes where `body.sessionId` denotes a managed
+ * resource target (e.g. binding a schedule rule to a session) rather than the
+ * calling CLI's own session identity.
+ */
+const CONFIG_TARGET_SESSION_ID_ROUTE_RE = /^schedules\/[^/]+\/rule$/
+
 function extractBodySessionId(pathname: string, body: unknown): string | undefined {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined
-  const isSessionBearingBodyRoute =
-    pathname.startsWith('agent/') ||
-    pathname === 'reminders' ||
-    pathname.startsWith('reminders/')
-  if (!isSessionBearingBodyRoute) return undefined
+  if (CONFIG_TARGET_SESSION_ID_ROUTE_RE.test(pathname)) return undefined
   const raw = (body as { sessionId?: unknown }).sessionId
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
 }
 
 /**
- * Resolves a CLI request's session identity and enforces per-session proof invariants:
+ * Resolves a CLI request's session identity and enforces per-session proof & consistency invariants:
  * 1. If `x-workmate-session-proof` is supplied, it MUST pass HMAC-SHA256 verification.
  * 2. If the canonical session has an `external_session_links` binding (external runtime),
  *    bare `sessionId` spoofing without either a matching `externalSessionId` (`ext:` / header)
  *    or a valid `x-workmate-session-proof` is rejected fail-closed with `403 session_proof_required`.
+ * 3. Non-privileged CLI callers MUST NOT override `x-workmate-session-id` (or mix conflicting
+ *    `query.sessionId` / `body.sessionId` values), rejected upfront with `403 session_identity_mismatch`.
  */
 export function verifyCliSessionProofGuard(
   manager: LarkBridgeManager,
@@ -109,55 +117,66 @@ export function verifyCliSessionProofGuard(
       }
 
   const canonicalSessionId = identity.canonicalSessionId?.trim()
-  if (!canonicalSessionId) {
-    return undefined
-  }
-
-  let proofVerified = false
-  if (sessionProof) {
-    const verifyFn = manager.cliAuth?.verifySessionProof
-    if (typeof verifyFn !== 'function' || !verifyFn(canonicalSessionId, sessionProof)) {
-      return ok(
-        {
-          ok: false,
-          code: 'session_proof_invalid',
-          error: '会话身份证明（x-workmate-session-proof）无效或与会话不匹配，已拒绝请求',
-        },
-        403,
-      )
+  if (canonicalSessionId) {
+    let proofVerified = false
+    if (sessionProof) {
+      const verifyFn = manager.cliAuth?.verifySessionProof
+      if (typeof verifyFn !== 'function' || !verifyFn(canonicalSessionId, sessionProof)) {
+        return ok(
+          {
+            ok: false,
+            code: 'session_proof_invalid',
+            error: '会话身份证明（x-workmate-session-proof）无效或与会话不匹配，已拒绝请求',
+          },
+          403,
+        )
+      }
+      proofVerified = true
     }
-    proofVerified = true
-  }
 
-  const hasExternalLink =
-    typeof manager.store?.hasExternalSessionLinkForSession === 'function' &&
-    manager.store.hasExternalSessionLinkForSession(canonicalSessionId)
+    const hasExternalLink =
+      typeof manager.store?.hasExternalSessionLinkForSession === 'function' &&
+      manager.store.hasExternalSessionLinkForSession(canonicalSessionId)
 
-  if (!hasExternalLink) {
-    return undefined
-  }
+    if (hasExternalLink && !proofVerified) {
+      let hasMatchingExternalIdentity = false
+      if (extSessionId && resolveIdentity) {
+        const extOnly = resolveIdentity(undefined, extSessionId)
+        if (extOnly.canonicalSessionId === canonicalSessionId) {
+          hasMatchingExternalIdentity = true
+        }
+      } else if (
+        rawSessionId?.startsWith('ext:') &&
+        identity.canonicalSessionId === canonicalSessionId
+      ) {
+        hasMatchingExternalIdentity = true
+      }
 
-  if (proofVerified) {
-    return undefined
-  }
-
-  let hasMatchingExternalIdentity = false
-  if (extSessionId && resolveIdentity) {
-    const extOnly = resolveIdentity(undefined, extSessionId)
-    if (extOnly.canonicalSessionId === canonicalSessionId) {
-      hasMatchingExternalIdentity = true
+      if (!hasMatchingExternalIdentity) {
+        return ok(
+          {
+            ok: false,
+            code: 'session_proof_required',
+            error:
+              '外置运行时会话禁止仅凭裸 sessionId 调用 CLI，请提供有效的外部会话映射（x-workmate-external-session-id）或会话身份证明（x-workmate-session-proof）',
+          },
+          403,
+        )
+      }
     }
-  } else if (rawSessionId?.startsWith('ext:') && identity.canonicalSessionId === canonicalSessionId) {
-    hasMatchingExternalIdentity = true
   }
 
-  if (!hasMatchingExternalIdentity) {
+  const hasSessionIdConflict = Boolean(
+    (headerSessionId && querySessionId && headerSessionId !== querySessionId) ||
+      (headerSessionId && bodySessionId && headerSessionId !== bodySessionId) ||
+      (!headerSessionId && querySessionId && bodySessionId && querySessionId !== bodySessionId),
+  )
+  if (hasSessionIdConflict && !isPrivilegedConsoleCaller(manager, request, auth)) {
     return ok(
       {
         ok: false,
-        code: 'session_proof_required',
-        error:
-          '外置运行时会话禁止仅凭裸 sessionId 调用 CLI，请提供有效的外部会话映射（x-workmate-external-session-id）或会话身份证明（x-workmate-session-proof）',
+        code: 'session_identity_mismatch',
+        error: '禁止通过 query/body 参数覆盖当前 CLI 会话标识（sessionId）',
       },
       403,
     )
@@ -167,7 +186,7 @@ export function verifyCliSessionProofGuard(
 }
 
 /**
- * Resolves the effective session ID from header + explicit param for CLI callers,
+ * Resolves the effective session ID from header + explicit param(s) for CLI callers,
  * rejecting cross-session mismatch when a non-privileged CLI session tries to override
  * its authenticated `x-workmate-session-id` header with a different body/query `sessionId`.
  */
@@ -175,25 +194,29 @@ export function resolveScopedRequestSessionId(
   request: Pick<LarkApiRequest, 'sessionId' | 'externalSessionId'>,
   explicitSessionId: string | undefined,
   options: { readonly isPrivileged: boolean; readonly isCliAuthenticated: boolean },
+  secondaryExplicitSessionId?: string,
 ): string | undefined {
   const headerSid = request.sessionId?.trim() || undefined
-  const explicitSid = explicitSessionId?.trim() || undefined
-  if (
-    options.isCliAuthenticated &&
-    !options.isPrivileged &&
-    headerSid &&
-    explicitSid &&
-    headerSid !== explicitSid
-  ) {
-    throw new SessionIdentityError(
-      'session_identity_mismatch',
-      '禁止通过参数覆盖当前 CLI 会话标识（sessionId）',
-      403,
-    )
+  const explicitA = explicitSessionId?.trim() || undefined
+  const explicitB = secondaryExplicitSessionId?.trim() || undefined
+  if (options.isCliAuthenticated && !options.isPrivileged) {
+    if (headerSid && ((explicitA && headerSid !== explicitA) || (explicitB && headerSid !== explicitB))) {
+      throw new SessionIdentityError(
+        'session_identity_mismatch',
+        '禁止通过参数覆盖当前 CLI 会话标识（sessionId）',
+        403,
+      )
+    }
+    if (!headerSid && explicitA && explicitB && explicitA !== explicitB) {
+      throw new SessionIdentityError(
+        'session_identity_mismatch',
+        '请求 query 与 body 中的会话标识（sessionId）不一致，已拒绝请求',
+        403,
+      )
+    }
+    return headerSid ?? explicitA ?? explicitB
   }
-  return options.isCliAuthenticated && !options.isPrivileged
-    ? headerSid ?? explicitSid
-    : explicitSid ?? headerSid
+  return explicitA ?? explicitB ?? headerSid
 }
 
 /**
@@ -302,6 +325,11 @@ export function resolveCliCallerScope(
     ...(t.userOpenId ? { userOpenId: t.userOpenId } : {}),
   }))
 
+  const replyToMessageId =
+    ctxInfo?.replyToMessageId?.trim() || executingTurn?.replyToMessageId?.trim() || undefined
+  const threadId = ctxInfo?.threadId?.trim() || executingTurn?.threadId?.trim() || undefined
+  const rootId = ctxInfo?.rootId?.trim() || executingTurn?.rootId?.trim() || undefined
+
   return {
     enforced: true,
     isPrivileged: false,
@@ -314,8 +342,90 @@ export function resolveCliCallerScope(
     ...(chatId ? { chatId } : {}),
     ...(chatType ? { chatType } : {}),
     ...(p2pUserOpenId ? { p2pUserOpenId } : {}),
+    ...(replyToMessageId ? { replyToMessageId } : {}),
+    ...(threadId ? { threadId } : {}),
+    ...(rootId ? { rootId } : {}),
     ...(ctxInfo?.source ? { source: ctxInfo.source } : {}),
     ...(scheduleTargets && scheduleTargets.length > 0 ? { scheduleTargets } : {}),
+  }
+}
+
+async function fetchReplyTargetMessageDetail(
+  manager: LarkBridgeManager,
+  botId: string,
+  messageId: string,
+): Promise<LarkMessageDetail | undefined> {
+  const bot = manager.store?.getBot?.(botId)
+  if (bot && typeof manager.connections?.transportFor === 'function') {
+    const transport = manager.connections.transportFor(bot)
+    if (typeof transport?.getMessageDetail === 'function') {
+      return await transport.getMessageDetail(messageId, { downloadResources: false })
+    }
+  }
+  if (typeof manager.agentGetMessage === 'function') {
+    return await manager.agentGetMessage({
+      botId,
+      messageId,
+      downloadResources: false,
+    })
+  }
+  return undefined
+}
+
+/**
+ * Verifies that an explicit `replyToMessageId` on `POST /agent/send` from a
+ * restricted non-Dreaming CLI session belongs to the caller's authorized chat
+ * (or bound schedule target chat), preventing cross-chat reply smuggling when
+ * `chatId` is omitted or mismatched.
+ */
+export async function assertCliSendReplyTargetScope(
+  manager: LarkBridgeManager,
+  scope: ResolvedCliCallerScope,
+  input: AgentCliSendInput,
+): Promise<void> {
+  if (!scope.enforced || scope.isDreaming || !scope.botId) return
+  const replyToMessageId = input.replyToMessageId?.trim() || undefined
+  if (!replyToMessageId) return
+
+  if (
+    replyToMessageId === scope.replyToMessageId ||
+    replyToMessageId === scope.threadId ||
+    (scope.rootId && replyToMessageId === scope.rootId)
+  ) {
+    return
+  }
+
+  const targetBotId = input.botId?.trim() || scope.botId
+  let detail: LarkMessageDetail | undefined
+  try {
+    detail = await fetchReplyTargetMessageDetail(manager, targetBotId, replyToMessageId)
+  } catch {
+    throw new SessionIdentityError(
+      'cross_scope_send_forbidden',
+      `无法校验回复目标消息 "${replyToMessageId}" 的所属会话，已按 fail-closed 原则拒绝发送`,
+      403,
+    )
+  }
+
+  const targetChatId = detail?.chatId?.trim() || ''
+  if (!targetChatId) {
+    throw new SessionIdentityError(
+      'cross_scope_send_forbidden',
+      `回复目标消息 "${replyToMessageId}" 不存在或缺少所属群聊信息，已拒绝发送`,
+      403,
+    )
+  }
+
+  const allowedSameChat = Boolean(scope.chatId) && targetChatId === scope.chatId
+  const allowedScheduleTarget = Boolean(
+    scope.scheduleTargets?.some((t) => t.botId === targetBotId && t.chatId === targetChatId),
+  )
+  if (!allowedSameChat && !allowedScheduleTarget) {
+    throw new SessionIdentityError(
+      'cross_scope_send_forbidden',
+      `回复目标消息 "${replyToMessageId}" 归属其他会话，禁止跨群回复`,
+      403,
+    )
   }
 }
 
@@ -890,25 +1000,33 @@ function maskSensitiveObjectValues(value: unknown, depth = 0): unknown {
 }
 
 /**
+ * Masks environment variable values on a single runtime profile for Admin CLI
+ * sessions so API keys/secrets cannot leak into chat LLM context while preserving key names.
+ */
+export function maskRuntimeProfileForAdminCli(
+  profile: RuntimeProfileSummary,
+): RuntimeProfileSummary & { readonly hasSecret?: boolean } {
+  const envKeys = profile.env ? Object.keys(profile.env) : []
+  const hasSecret =
+    envKeys.length > 0 || Boolean(profile.secretEnvKeys && profile.secretEnvKeys.length > 0)
+  return {
+    ...profile,
+    ...(profile.env ? { env: maskStringRecord(profile.env) } : {}),
+    ...(hasSecret ? { hasSecret: true } : {}),
+  }
+}
+
+/**
  * Masks environment variable values on runtime profiles for Admin CLI sessions
  * so API keys/secrets cannot leak into chat LLM context while preserving key names.
  */
 export function maskRuntimeProfilesForAdminCli(
   profiles: readonly RuntimeProfileSummary[],
 ): Array<RuntimeProfileSummary & { readonly hasSecret?: boolean }> {
-  return profiles.map((profile) => {
-    const envKeys = profile.env ? Object.keys(profile.env) : []
-    const hasSecret =
-      envKeys.length > 0 || Boolean(profile.secretEnvKeys && profile.secretEnvKeys.length > 0)
-    return {
-      ...profile,
-      ...(profile.env ? { env: maskStringRecord(profile.env) } : {}),
-      ...(hasSecret ? { hasSecret: true } : {}),
-    }
-  })
+  return profiles.map(maskRuntimeProfileForAdminCli)
 }
 
-function maskIdentityToolForAdminCli(tool: IdentityToolConfig): IdentityToolConfig {
+export function maskIdentityToolForAdminCli(tool: IdentityToolConfig): IdentityToolConfig {
   return {
     ...tool,
     ...(tool.extraEnv ? { extraEnv: maskStringRecord(tool.extraEnv) } : {}),

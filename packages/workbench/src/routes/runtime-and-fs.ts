@@ -1,6 +1,9 @@
 import { browseHostDirectories, createHostSubdirectory } from '../fs-browser.js'
 import type { RuntimeProfileInput } from '../runtime-catalog.js'
-import { maskRuntimeProfilesForAdminCli } from './cli-scope.js'
+import {
+  maskRuntimeProfileForAdminCli,
+  maskRuntimeProfilesForAdminCli,
+} from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
@@ -52,7 +55,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/runtime-profiles',
     policy: 'console_admin',
-    handler: async ({ manager, request }) => {
+    handler: async ({ manager, request, auth }) => {
       const body = bodyRecord(request.body) as unknown as Partial<RuntimeProfileInput>
       if (typeof body.runtimeId !== 'string' || !body.runtimeId.trim()) {
         return ok({ ok: false, error: 'runtimeId is required' }, 400)
@@ -60,12 +63,13 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
       if (typeof body.name !== 'string' || !body.name.trim()) {
         return ok({ ok: false, error: 'name is required' }, 400)
       }
-      const profile = await manager.runtimes.upsertProfile({
+      const saved = await manager.runtimes.upsertProfile({
         ...body,
         runtimeId: body.runtimeId.trim(),
         name: body.name.trim(),
       })
       manager.syncLocalCliAndSkill?.()
+      const profile = auth.isAdminCliSession ? maskRuntimeProfileForAdminCli(saved) : saved
       return ok({ ok: true, profile }, 201)
     },
   },
@@ -73,7 +77,7 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
     method: 'PUT',
     pattern: '/runtime-profiles/:runtimeId/:profileId',
     policy: 'console_admin',
-    handler: async ({ manager, request, params }) => {
+    handler: async ({ manager, request, params, auth }) => {
       const runtimeId = params.runtimeId!
       const profileId = params.profileId!
       const body = bodyRecord(request.body) as unknown as Partial<RuntimeProfileInput>
@@ -82,13 +86,39 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
         typeof body.name === 'string' && body.name.trim()
           ? body.name.trim()
           : existing?.name || profileId
-      const profile = await manager.runtimes.upsertProfile({
+      let effectiveEnv = body.env
+      if (
+        auth.isAdminCliSession &&
+        body.env &&
+        typeof body.env === 'object' &&
+        !Array.isArray(body.env) &&
+        existing?.env
+      ) {
+        const removed = new Set(
+          Array.isArray(body.removeEnvKeys)
+            ? body.removeEnvKeys.map((k) => String(k).trim()).filter(Boolean)
+            : [],
+        )
+        const preserved: Record<string, string> = {}
+        for (const existingKey of Object.keys(existing.env)) {
+          if (
+            !removed.has(existingKey) &&
+            !Object.prototype.hasOwnProperty.call(body.env, existingKey)
+          ) {
+            preserved[existingKey] = '***'
+          }
+        }
+        effectiveEnv = { ...preserved, ...body.env }
+      }
+      const saved = await manager.runtimes.upsertProfile({
         ...body,
+        ...(effectiveEnv !== undefined ? { env: effectiveEnv } : {}),
         id: profileId,
         runtimeId,
         name: resolvedName,
       })
       manager.syncLocalCliAndSkill?.()
+      const profile = auth.isAdminCliSession ? maskRuntimeProfileForAdminCli(saved) : saved
       return ok({ ok: true, profile })
     },
   },

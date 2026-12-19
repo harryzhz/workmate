@@ -1,20 +1,28 @@
 import { execFile } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LarkBotTransport, LarkChatTab } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildRuntimeEnv } from '../../runtimes/plugin/src/runtime/config.js'
+import { RuntimeProfileStore } from '../../runtimes/plugin/src/runtime/profile-store.js'
 import {
   ensureCliAuthEndpoint,
   ensureOperatorAuth,
   signCliSessionProof,
   verifyCliSessionProof,
 } from '../src/cli-support.js'
-import { dispatchLarkApiRequest, type LarkApiRequest } from '../src/http-api.js'
+import {
+  createLarkHttpHandler,
+  dispatchLarkApiRequest,
+  type ConnectionAdmitter,
+  type LarkApiRequest,
+} from '../src/http-api.js'
 import { buildIdentityShimContent, shellSingleQuote } from '../src/identity/shim-installer.js'
 import type { ExecutingTurnContext } from '../src/inbound/turn-state-registry.js'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
@@ -341,10 +349,13 @@ function buildSecurityHarness() {
   const collabListCalls: Array<Record<string, unknown>> = []
   const approvalDecideCalls: Array<{ id: string; decision: string }> = []
 
-  const messageDetails: Record<string, { readonly messageId: string; readonly chatId: string; readonly text: string }> = {
+  const messageDetails: Record<string, { readonly messageId: string; readonly chatId?: string; readonly text: string } | undefined> = {
     om_msg_chat1: { messageId: 'om_msg_chat1', chatId: 'oc_chat_1', text: 'Secret from chat 1' },
     om_msg_chat2: { messageId: 'om_msg_chat2', chatId: 'oc_chat_2', text: 'Secret from chat 2' },
+    om_msg_chat3: { messageId: 'om_msg_chat3', chatId: 'oc_chat_3', text: 'Secret from chat 3' },
+    om_msg_no_chat: { messageId: 'om_msg_no_chat', text: 'Missing chatId metadata' },
   }
+  const getMessageCalls: string[] = []
 
   const collabTasksByKey: Record<string, Record<string, unknown>> = {
     'oc_chat_1:task-1': {
@@ -394,8 +405,64 @@ function buildSecurityHarness() {
           },
         ],
       }),
+      updateConfig: vi.fn((patch: Record<string, unknown>) => ({
+        config: {
+          enabled: true,
+          defaultMode: 'isolated-home',
+          ...patch,
+          tools: [
+            {
+              name: 'gh',
+              enabled: true,
+              mode: 'isolated-home',
+              extraEnv: { GH_TOKEN: 'ghp_demo_plaintext_secret' },
+              serviceIdentityOverride: { SERVICE_TOKEN: 'svc_demo_secret' },
+              pluginConfig: { endpoint: 'https://example.invalid', apiToken: 'tok_demo_secret' },
+            },
+          ],
+        },
+        shims: { created: [], updated: [], removed: [] },
+      })),
+      upsertTool: vi.fn((rawTool: Record<string, unknown>) => {
+        const tool = {
+          name: String(rawTool.name ?? 'gh'),
+          enabled: true,
+          mode: 'isolated-home',
+          extraEnv: { GH_TOKEN: 'ghp_demo_plaintext_secret' },
+          serviceIdentityOverride: { SERVICE_TOKEN: 'svc_demo_secret' },
+          pluginConfig: { endpoint: 'https://example.invalid', apiToken: 'tok_demo_secret' },
+        }
+        return {
+          tool,
+          config: { enabled: true, defaultMode: 'isolated-home', tools: [tool] },
+          shims: { created: [], updated: [], removed: [] },
+        }
+      }),
+      removeTool: vi.fn(() => ({
+        removed: true,
+        config: {
+          enabled: true,
+          defaultMode: 'isolated-home',
+          tools: [
+            {
+              name: 'gh',
+              enabled: true,
+              mode: 'isolated-home',
+              extraEnv: { GH_TOKEN: 'ghp_demo_plaintext_secret' },
+              serviceIdentityOverride: { SERVICE_TOKEN: 'svc_demo_secret' },
+              pluginConfig: { endpoint: 'https://example.invalid', apiToken: 'tok_demo_secret' },
+            },
+          ],
+        },
+        shims: { created: [], updated: [], removed: [] },
+      })),
       resolveForTool: vi.fn(() => ({ allowed: true, mode: 'service', env: {} })),
     },
+    schedules: {
+      updateSchedule: vi.fn(async () => ({ ok: true })),
+      runNow: vi.fn(async () => ({ ok: true })),
+    },
+    agentRequestApproval: vi.fn(async () => ({ outcome: 'allowed-once', approvalId: 'apr-demo' })),
     resolveCliSessionIdentity: (raw?: string, ext?: string) => {
       const cleanRaw = raw?.trim()
       const cleanExt = ext?.trim()
@@ -438,7 +505,16 @@ function buildSecurityHarness() {
       }
       const b = store.getBindingBySessionId(sid)
       if (b) {
-        return { bound: true, source: 'binding', botId: b.botId, chatId: b.chatId }
+        const replyToMessageId = b.routeKey.includes(':root:')
+          ? b.routeKey.slice(b.routeKey.indexOf(':root:') + ':root:'.length)
+          : undefined
+        return {
+          bound: true,
+          source: 'binding',
+          botId: b.botId,
+          chatId: b.chatId,
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+        }
       }
       return { bound: false }
     },
@@ -451,7 +527,14 @@ function buildSecurityHarness() {
       return { messages: [{ messageId: 'om_hist_1', text: 'ok' }] }
     }),
     agentGetMessage: vi.fn(async (input: { messageId: string }) => {
-      return messageDetails[input.messageId] ?? { messageId: input.messageId, chatId: 'oc_chat_1', text: 'ok' }
+      getMessageCalls.push(input.messageId)
+      if (input.messageId === 'om_msg_throw') {
+        throw new Error('simulated transport lookup failure')
+      }
+      if (Object.prototype.hasOwnProperty.call(messageDetails, input.messageId)) {
+        return messageDetails[input.messageId]
+      }
+      return undefined
     }),
     listBotStatuses: () =>
       store.listBots().map((b) => ({
@@ -530,8 +613,11 @@ function buildSecurityHarness() {
     ownerAuthHeader,
     sendCalls,
     historyCalls,
+    getMessageCalls,
     collabListCalls,
     approvalDecideCalls,
+    runtimes,
+    manager,
   }
 }
 
@@ -1234,5 +1320,448 @@ describe('CLI session security hardening, scope enforcement, and v2 viewer ticke
     expect(boardSync.ok).toBe(true)
     expect(updateChatTab).toHaveBeenCalledTimes(2)
     expect(tabs[0]!.url).not.toBe(renewedUrl)
+  })
+
+  it('blocks body-only external sessionId spoofing on /memory* and rejects header vs query/body sessionId overrides across /memory*, /agent/schedules*, /schedules*, and /reminders*', async () => {
+    const h = buildSecurityHarness()
+
+    // 1. Body-only bare sessionId pointing to an external_session_links session without proof -> 403 session_proof_required
+    for (const req of [
+      {
+        method: 'POST',
+        path: '/memory',
+        body: { sessionId: 'sess-alpha-chat1', type: 'project', title: 't', content: 'c' },
+      },
+      {
+        method: 'PUT',
+        path: '/memory/mem-demo-1',
+        body: { sessionId: 'sess-alpha-chat1', title: 't2' },
+      },
+    ]) {
+      const res = await h.handler({
+        ...req,
+        authorization: h.cliAuthHeader,
+      })
+      expect(res.status, `${req.method} ${req.path}`).toBe(403)
+      expect(res.body).toMatchObject({ ok: false, code: 'session_proof_required' })
+    }
+
+    // 2. Authenticated sessionA + valid proofA attempting to override via query/body sessionB -> 403 session_identity_mismatch
+    const proofA = h.cliAuth.signSessionProof('sess-alpha-chat1')
+    const overrideCases: Array<{
+      readonly method: string
+      readonly path: string
+      readonly body?: Record<string, unknown>
+    }> = [
+      { method: 'GET', path: '/memory?sessionId=sess-alpha-chat2' },
+      {
+        method: 'POST',
+        path: '/memory',
+        body: { sessionId: 'sess-alpha-chat2', type: 'project', title: 't', content: 'c' },
+      },
+      {
+        method: 'PUT',
+        path: '/memory/mem-demo-1',
+        body: { sessionId: 'sess-alpha-chat2', title: 't2' },
+      },
+      {
+        method: 'POST',
+        path: '/agent/schedules',
+        body: {
+          sessionId: 'sess-alpha-chat2',
+          title: 's',
+          prompt: 'p',
+          timing: { kind: 'after', seconds: 60 },
+        },
+      },
+      {
+        method: 'PATCH',
+        path: '/agent/schedules/sch-1',
+        body: { sessionId: 'sess-alpha-chat2', title: 's2' },
+      },
+      { method: 'DELETE', path: '/agent/schedules/sch-1?sessionId=sess-alpha-chat2' },
+      { method: 'PUT', path: '/schedules/sch-1?sessionId=sess-alpha-chat2', body: { enabled: false } },
+      { method: 'POST', path: '/schedules/sch-1/run?sessionId=sess-alpha-chat2' },
+      {
+        method: 'POST',
+        path: '/reminders',
+        body: {
+          sessionId: 'sess-alpha-chat2',
+          title: 'r',
+          prompt: 'p',
+          afterSeconds: 60,
+        },
+      },
+      {
+        method: 'PUT',
+        path: '/reminders/rem-chat1',
+        body: { sessionId: 'sess-alpha-chat2', title: 'r2' },
+      },
+      { method: 'POST', path: '/reminders/rem-chat1/cancel?sessionId=sess-alpha-chat2' },
+      { method: 'POST', path: '/reminders/rem-chat1/run?sessionId=sess-alpha-chat2' },
+      { method: 'DELETE', path: '/reminders/rem-chat1?sessionId=sess-alpha-chat2' },
+    ]
+
+    for (const c of overrideCases) {
+      const res = await h.handler({
+        method: c.method,
+        path: c.path,
+        ...(c.body ? { body: c.body } : {}),
+        authorization: h.cliAuthHeader,
+        sessionId: 'sess-alpha-chat1',
+        sessionProof: proofA,
+      })
+      expect(res.status, `${c.method} ${c.path}`).toBe(403)
+      expect(res.body, `${c.method} ${c.path}`).toMatchObject({
+        ok: false,
+        code: 'session_identity_mismatch',
+      })
+    }
+
+    // 3. Config-target route PATCH /schedules/:id/rule with body.sessionId is NOT falsely blocked for Admin CLI
+    const ruleUpdate = await h.handler({
+      method: 'PATCH',
+      path: '/schedules/sch-1/rule',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-admin-live',
+      body: { targetKind: 'session', sessionId: 'sess-alpha-chat2' },
+    })
+    expect(ruleUpdate.status).toBe(200)
+  })
+
+  it('preserves stored runtime profile env across Admin CLI `runtime profile update` and masks Admin CLI write responses', async () => {
+    const h = buildSecurityHarness()
+
+    // 1. Direct RuntimeProfileStore + end-to-end Admin CLI `workmate runtime profile update`
+    const profileDir = makeTempDir('workmate-prof-store-')
+    const storedSecretVal = 'stored-secret-original'
+    const storedUrlVal = 'https://orig.example.invalid/v1'
+    const codexSpec = {
+      id: 'codex',
+      kind: 'codex-app-server' as const,
+      enabled: true,
+      displayName: 'Codex',
+      description: '',
+      providerId: 'codex',
+      command: 'codex',
+      args: [],
+      env: {},
+      stripSshEnv: false,
+      defaultModel: 'o3',
+      defaultReasoningEffort: 'medium',
+      fallbackModels: [],
+    }
+    const profileStore = new RuntimeProfileStore({
+      dataDir: profileDir,
+      specs: [codexSpec],
+      processEnv: {},
+    })
+    profileStore.upsert({
+      id: 'p1',
+      runtimeId: 'codex',
+      name: 'Primary Codex',
+      env: {
+        GEMINI_API_KEY: storedSecretVal,
+        OPENAI_BASE_URL: storedUrlVal,
+      },
+    })
+
+    // Direct store-level guard: literal '***' never overwrites stored secret or non-secret env
+    profileStore.upsert({
+      id: 'p1',
+      runtimeId: 'codex',
+      name: 'Primary Codex',
+      env: {
+        GEMINI_API_KEY: '***',
+        OPENAI_BASE_URL: '***',
+      },
+    })
+    expect(profileStore.get('codex', 'p1')?.env).toEqual({
+      GEMINI_API_KEY: storedSecretVal,
+      OPENAI_BASE_URL: storedUrlVal,
+    })
+
+    // Wire real RuntimeProfileStore into harness runtimes
+    vi.spyOn(h.runtimes, 'listProfiles').mockImplementation((rid) => profileStore.listPublic(rid))
+    vi.spyOn(h.runtimes, 'getProfile').mockImplementation((rid, pid) => profileStore.getPublic(rid, pid))
+    vi.spyOn(h.runtimes, 'upsertProfile').mockImplementation(async (input) => {
+      const saved = profileStore.upsert(input)
+      return profileStore.getPublic(saved.runtimeId, saved.id)!
+    })
+
+    const admitter: ConnectionAdmitter = {
+      admit: () => ({ rejection: 401 }),
+    }
+    const httpHandler = createLarkHttpHandler(
+      (h.manager as { ctx: Context }).ctx,
+      admitter,
+      h.manager,
+    )
+    const server = createServer((req, res) => {
+      void httpHandler(req, res)
+    })
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    const addr = server.address() as { port: number }
+    const endpointFile = join(profileDir, 'cli-endpoint.json')
+    writeFileSync(
+      endpointFile,
+      JSON.stringify({
+        apiBaseUrl: `http://127.0.0.1:${addr.port}/api/workmate`,
+        token: h.cliAuth.token,
+      }),
+      'utf8',
+    )
+
+    const hereDir = dirname(fileURLToPath(import.meta.url))
+    const cliEntry = resolve(hereDir, '../../cli/bin/workmate.mjs')
+    const runAdminCli = async (args: readonly string[]) => {
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
+      for (const k of [
+        'WORKMATE_OPERATOR_TOKEN',
+        'WORKMATE_SESSION_PROOF',
+        'ANTIGRAVITY_CONVERSATION_ID',
+        'CLAUDE_SESSION_ID',
+        'CODEX_THREAD_ID',
+      ]) {
+        delete cleanEnv[k]
+      }
+      const { stdout } = await execFileAsync(process.execPath, [cliEntry, ...args], {
+        env: {
+          ...cleanEnv,
+          WORKMATE_ENDPOINT_FILE: endpointFile,
+          WORKMATE_CLI_RETRY_MAX_MS: '0',
+          DSH_IN_AGENT_SESSION: '1',
+          DSH_SESSION_ID: 'sess-admin-live',
+        },
+        timeout: 15_000,
+      })
+      return JSON.parse(stdout) as Record<string, unknown>
+    }
+
+    try {
+      // 1a. Update model only: stored secret & non-secret env remain untouched, response is masked
+      const updModel = await runAdminCli(['runtime', 'profile', 'update', 'codex', 'p1', '--model', 'o3'])
+      expect(updModel.ok).toBe(true)
+      expect((updModel.profile as { env?: Record<string, string> }).env).toEqual({
+        GEMINI_API_KEY: '***',
+        OPENAI_BASE_URL: '***',
+      })
+      expect(profileStore.get('codex', 'p1')?.env).toEqual({
+        GEMINI_API_KEY: storedSecretVal,
+        OPENAI_BASE_URL: storedUrlVal,
+      })
+
+      // 1b. Update single --env: existing secret & non-secret env preserved, new key added
+      const updEnv = await runAdminCli([
+        'runtime',
+        'profile',
+        'update',
+        'codex',
+        'p1',
+        '--env',
+        'EXTRA_FLAG=1',
+      ])
+      expect(updEnv.ok).toBe(true)
+      expect((updEnv.profile as { env?: Record<string, string> }).env).toEqual({
+        GEMINI_API_KEY: '***',
+        OPENAI_BASE_URL: '***',
+        EXTRA_FLAG: '***',
+      })
+      expect(profileStore.get('codex', 'p1')?.env).toEqual({
+        GEMINI_API_KEY: storedSecretVal,
+        OPENAI_BASE_URL: storedUrlVal,
+        EXTRA_FLAG: '1',
+      })
+
+      // 1c. --remove-env deletes only the requested key while preserving stored secrets
+      const remEnv = await runAdminCli([
+        'runtime',
+        'profile',
+        'update',
+        'codex',
+        'p1',
+        '--remove-env',
+        'EXTRA_FLAG',
+      ])
+      expect(remEnv.ok).toBe(true)
+      expect(profileStore.get('codex', 'p1')?.env).toEqual({
+        GEMINI_API_KEY: storedSecretVal,
+        OPENAI_BASE_URL: storedUrlVal,
+      })
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+
+    // 2. All 5 write endpoints mask secrets for Admin CLI and keep plaintext for Owner Web
+    const postProfileAdmin = await h.handler({
+      method: 'POST',
+      path: '/runtime-profiles',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-admin-live',
+      body: {
+        runtimeId: 'codex',
+        name: 'Created By Admin',
+        env: { OPENAI_BASE_URL: storedUrlVal },
+      },
+    })
+    expect(postProfileAdmin.status).toBe(201)
+    expect((postProfileAdmin.body as { profile: { env?: Record<string, string> } }).profile.env).toEqual({
+      OPENAI_BASE_URL: '***',
+    })
+
+    const postProfileOwner = await h.handler({
+      method: 'POST',
+      path: '/runtime-profiles',
+      authorization: h.ownerAuthHeader,
+      body: {
+        runtimeId: 'codex',
+        name: 'Created By Owner',
+        env: { OPENAI_BASE_URL: storedUrlVal },
+      },
+    })
+    expect(postProfileOwner.status).toBe(201)
+    expect((postProfileOwner.body as { profile: { env?: Record<string, string> } }).profile.env).toEqual({
+      OPENAI_BASE_URL: storedUrlVal,
+    })
+
+    const putIdentityAdmin = await h.handler({
+      method: 'PUT',
+      path: '/identity/config',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-admin-live',
+      body: { enabled: true },
+    })
+    expect(putIdentityAdmin.status).toBe(200)
+    expect(JSON.stringify(putIdentityAdmin.body)).not.toContain('ghp_demo_plaintext_secret')
+    expect(JSON.stringify(putIdentityAdmin.body)).not.toContain('svc_demo_secret')
+    expect(JSON.stringify(putIdentityAdmin.body)).not.toContain('tok_demo_secret')
+
+    const putIdentityOwner = await h.handler({
+      method: 'PUT',
+      path: '/identity/config',
+      authorization: h.ownerAuthHeader,
+      body: { enabled: true },
+    })
+    expect(putIdentityOwner.status).toBe(200)
+    expect(JSON.stringify(putIdentityOwner.body)).toContain('ghp_demo_plaintext_secret')
+
+    const postToolAdmin = await h.handler({
+      method: 'POST',
+      path: '/identity/tools',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-admin-live',
+      body: { name: 'gh', enabled: true, mode: 'isolated-home' },
+    })
+    expect(postToolAdmin.status).toBe(200)
+    expect(JSON.stringify(postToolAdmin.body)).not.toContain('ghp_demo_plaintext_secret')
+    expect(JSON.stringify(postToolAdmin.body)).not.toContain('tok_demo_secret')
+
+    const delToolAdmin = await h.handler({
+      method: 'DELETE',
+      path: '/identity/tools/demo-other',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-admin-live',
+    })
+    expect(delToolAdmin.status).toBe(200)
+    expect(JSON.stringify(delToolAdmin.body)).not.toContain('ghp_demo_plaintext_secret')
+
+    const delToolOwner = await h.handler({
+      method: 'DELETE',
+      path: '/identity/tools/demo-other',
+      authorization: h.ownerAuthHeader,
+    })
+    expect(delToolOwner.status).toBe(200)
+    expect(JSON.stringify(delToolOwner.body)).toContain('ghp_demo_plaintext_secret')
+  })
+
+  it('validates explicit replyToMessageId target chat on POST /agent/send for restricted sessions (fail-closed on foreign/missing/error)', async () => {
+    const h = buildSecurityHarness()
+    const proofChat1 = h.cliAuth.signSessionProof('sess-alpha-chat1')
+
+    // 1. Cross-chat replyToMessageId with omitted chatId -> 403 cross_scope_send_forbidden, agentSend NOT called
+    const foreignReply = await h.handler({
+      method: 'POST',
+      path: '/agent/send',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-alpha-chat1',
+      sessionProof: proofChat1,
+      body: { replyToMessageId: 'om_msg_chat2', text: 'smuggled reply' },
+    })
+    expect(foreignReply.status).toBe(403)
+    expect(foreignReply.body).toMatchObject({ ok: false, code: 'cross_scope_send_forbidden' })
+    expect(h.sendCalls).toHaveLength(0)
+
+    // 2. Cross-chat replyToMessageId even when own chatId is explicitly provided -> 403
+    const foreignWithOwnChat = await h.handler({
+      method: 'POST',
+      path: '/agent/send',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-alpha-chat1',
+      sessionProof: proofChat1,
+      body: { chatId: 'oc_chat_1', replyToMessageId: 'om_msg_chat2', text: 'smuggled' },
+    })
+    expect(foreignWithOwnChat.status).toBe(403)
+    expect(foreignWithOwnChat.body).toMatchObject({ ok: false, code: 'cross_scope_send_forbidden' })
+    expect(h.sendCalls).toHaveLength(0)
+
+    // 3. Missing message, message without chatId, or lookup error -> fail-closed 403
+    for (const badMsgId of ['om_nonexistent', 'om_msg_no_chat', 'om_msg_throw']) {
+      const denied = await h.handler({
+        method: 'POST',
+        path: '/agent/send',
+        authorization: h.cliAuthHeader,
+        sessionId: 'sess-alpha-chat1',
+        sessionProof: proofChat1,
+        body: { replyToMessageId: badMsgId, text: 'fail-closed check' },
+      })
+      expect(denied.status, badMsgId).toBe(403)
+      expect(denied.body, badMsgId).toMatchObject({ ok: false, code: 'cross_scope_send_forbidden' })
+    }
+    expect(h.sendCalls).toHaveLength(0)
+
+    // 4. Same-chat message reply -> 200 allowed
+    const sameChatReply = await h.handler({
+      method: 'POST',
+      path: '/agent/send',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-alpha-chat1',
+      sessionProof: proofChat1,
+      body: { replyToMessageId: 'om_msg_chat1', text: 'legit same-chat reply' },
+    })
+    expect(sameChatReply.status).toBe(200)
+    expect(h.sendCalls).toHaveLength(1)
+
+    // 5. Replying to current session's bound anchor (`om_r1`) hits fast-path without extra lookup
+    const lookupCountBefore = h.getMessageCalls.length
+    const anchorReply = await h.handler({
+      method: 'POST',
+      path: '/agent/send',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-alpha-chat1',
+      sessionProof: proofChat1,
+      body: { replyToMessageId: 'om_r1', text: 'anchor reply' },
+    })
+    expect(anchorReply.status).toBe(200)
+    expect(h.getMessageCalls.length).toBe(lookupCountBefore)
+
+    // 6. Schedule multi-target session allows replyToMessageId in bound schedule target chat, blocks unbound chat
+    const schedAllowedReply = await h.handler({
+      method: 'POST',
+      path: '/agent/send',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-schedule-multi',
+      body: { replyToMessageId: 'om_msg_chat2', text: 'scheduled reply' },
+    })
+    expect(schedAllowedReply.status).toBe(200)
+
+    const schedDeniedReply = await h.handler({
+      method: 'POST',
+      path: '/agent/send',
+      authorization: h.cliAuthHeader,
+      sessionId: 'sess-schedule-multi',
+      body: { replyToMessageId: 'om_msg_chat3', text: 'unbound chat reply' },
+    })
+    expect(schedDeniedReply.status).toBe(403)
+    expect(schedDeniedReply.body).toMatchObject({ ok: false, code: 'cross_scope_send_forbidden' })
   })
 })

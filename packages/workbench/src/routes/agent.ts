@@ -8,6 +8,7 @@ import {
   assertCliHistoryScope,
   assertCliMessageScopeAfter,
   assertCliMessageScopeBefore,
+  assertCliSendReplyTargetScope,
   assertCliSendScope,
   resolveCliCallerScope,
   resolveScopedRequestSessionId,
@@ -51,6 +52,7 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         ...(typeof body.sessionId === 'string' ? { rawSessionId: body.sessionId } : {}),
       })
       assertCliSendScope(scope, body)
+      await assertCliSendReplyTargetScope(manager, scope, body)
       const effectiveSessionId = resolveScopedRequestSessionId(
         request,
         typeof body.sessionId === 'string' ? body.sessionId : undefined,
@@ -346,7 +348,11 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
       if (!body.title?.trim() || !body.prompt?.trim() || !body.timing) {
         return ok({ ok: false, error: 'title, prompt and timing are required' }, 400)
       }
-      const sessionId = body.sessionId?.trim() || request.sessionId?.trim() || undefined
+      const sessionId = resolveScopedRequestSessionId(
+        request,
+        typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+      )
       const created = await manager.agentCreateSchedule({
         ...(sessionId ? { sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
@@ -425,11 +431,12 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
           400,
         )
       }
-      const rawSessionId =
-        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
-        url.searchParams.get('sessionId')?.trim() ||
-        request.sessionId?.trim() ||
-        undefined
+      const rawSessionId = resolveScopedRequestSessionId(
+        request,
+        typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+        url.searchParams.get('sessionId') ?? undefined,
+      )
       const hasRuleUpdates =
         typeof body.title === 'string' ||
         typeof body.prompt === 'string' ||
@@ -481,8 +488,11 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli_no_operator',
     handler: async ({ manager, request, params, auth, url }) => {
       const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
-      const rawSessionId =
-        url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+      const rawSessionId = resolveScopedRequestSessionId(
+        request,
+        url.searchParams.get('sessionId') ?? undefined,
+        { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+      )
       const deleted = await manager.agentDeleteSchedule(params.scheduleId!, {
         ...(rawSessionId ? { sessionId: rawSessionId } : {}),
         ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
