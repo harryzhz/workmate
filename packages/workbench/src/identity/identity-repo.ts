@@ -18,6 +18,9 @@ import {
 
 const IDENTITY_CONFIG_META_KEY = 'identity_sandbox_config_json'
 export const MAX_IDENTITY_AUDIT_EVENTS = 5_000
+export const IDENTITY_RESOLVE_ALLOWED_DEDUP_WINDOW_MS = 10 * 60_000
+export const PENDING_AUTH_FALLBACK_TTL_MS = 24 * 60 * 60_000
+const MAX_RESOLVE_DEDUP_ENTRIES = 2_000
 const AUDIT_PRUNE_CHECK_EVERY = 64
 
 interface MemberRow {
@@ -131,6 +134,60 @@ function rowToAudit(row: AuditRow): IdentityAuditEventRecord {
   }
 }
 
+/**
+ * Scrubs sensitive ephemeral auth fields (`deviceCode`, `userCode`, `verificationUrl`,
+ * `completeToken`, `stateToken`, `qrAscii`) from expired `pending` grants and transitions
+ * them to `expired`. Shared SSOT invoked by `IdentityRepo`, startup/periodic maintenance,
+ * Dreaming tail, and `workmate db compact`.
+ */
+export function purgeExpiredPendingAuthMeta(db: BridgeDatabase, nowMs = Date.now()): number {
+  const rows = db
+    .prepare(
+      `SELECT union_id, tool_name, auth_meta_json, updated_at_ms
+       FROM member_tool_grants
+       WHERE status = 'pending'`,
+    )
+    .all() as unknown as Array<{
+    union_id: string
+    tool_name: string
+    auth_meta_json: string | null
+    updated_at_ms: number
+  }>
+  if (rows.length === 0) return 0
+
+  const staleFallbackCutoffMs = nowMs - PENDING_AUTH_FALLBACK_TTL_MS
+  let purged = 0
+  const updateStmt = db.prepare(
+    `UPDATE member_tool_grants
+     SET status = 'expired', auth_meta_json = ?, updated_at_ms = ?
+     WHERE union_id = ? AND tool_name = ? AND status = 'pending'`,
+  )
+  db.transaction(() => {
+    for (const row of rows) {
+      const meta = parseAuthMeta(row.auth_meta_json)
+      const expiresAtMs =
+        typeof meta?.expiresAtMs === 'number' && Number.isFinite(meta.expiresAtMs)
+          ? meta.expiresAtMs
+          : undefined
+      const isExpired =
+        (expiresAtMs !== undefined && expiresAtMs < nowMs) ||
+        Number(row.updated_at_ms) < staleFallbackCutoffMs
+      if (!isExpired) continue
+
+      const scrubbedMeta: MemberToolAuthMeta = {
+        ...(meta?.accountLabel ? { accountLabel: meta.accountLabel } : {}),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+        lastMessage: '授权会话已过期，临时凭据已自动擦除',
+      }
+      const res = updateStmt.run(JSON.stringify(scrubbedMeta), nowMs, row.union_id, row.tool_name)
+      if (Number(res.changes ?? 0) > 0) {
+        purged += 1
+      }
+    }
+  })
+  return purged
+}
+
 export interface RecordIdentityAuditInput {
   readonly unionId?: string
   readonly memberSlug?: string
@@ -153,8 +210,14 @@ export interface ListIdentityAuditOptions {
 export class IdentityRepo {
   private configCache: IdentitySandboxConfig | null = null
   private auditWriteCount = 0
+  private readonly resolveAllowedLastPersistMs = new Map<string, number>()
+  private throttledResolveAllowedCount = 0
 
   constructor(private readonly db: BridgeDatabase) {}
+
+  getThrottledResolveAllowedCount(): number {
+    return this.throttledResolveAllowedCount
+  }
 
   getConfig(): IdentitySandboxConfig {
     if (this.configCache) return this.configCache
@@ -266,6 +329,7 @@ export class IdentityRepo {
   }
 
   listGrantsForMember(unionId: string): MemberToolGrantRecord[] {
+    this.purgeExpiredPendingAuthMeta()
     const rows = this.db
       .prepare('SELECT * FROM member_tool_grants WHERE union_id = ? ORDER BY tool_name ASC')
       .all(unionId) as unknown as GrantRow[]
@@ -273,10 +337,15 @@ export class IdentityRepo {
   }
 
   listAllGrants(): MemberToolGrantRecord[] {
+    this.purgeExpiredPendingAuthMeta()
     const rows = this.db
       .prepare('SELECT * FROM member_tool_grants ORDER BY union_id ASC, tool_name ASC')
       .all() as unknown as GrantRow[]
     return rows.map(rowToGrant)
+  }
+
+  purgeExpiredPendingAuthMeta(nowMs = Date.now()): number {
+    return purgeExpiredPendingAuthMeta(this.db, nowMs)
   }
 
   upsertGrant(input: {
@@ -355,9 +424,50 @@ export class IdentityRepo {
     }
   }
 
-  recordAudit(input: RecordIdentityAuditInput): IdentityAuditEventRecord {
+  recordAudit(input: RecordIdentityAuditInput, nowMs = Date.now()): IdentityAuditEventRecord {
     const id = `ida_${randomUUID().replace(/-/g, '').slice(0, 16)}`
-    const now = Date.now()
+    const now = nowMs
+
+    // Throttle high-frequency routine `resolve/allowed` writes per `(unionId, toolName, sessionId)`
+    // within a 10-minute window so critical security audits (`denied`, `auth_required`, `grant`,
+    // `auth_begin`, `auth_complete`, `revoke`, `reset`, `error`) survive for weeks without churn.
+    if (input.action === 'resolve' && input.outcome === 'allowed') {
+      const dedupKey = `${input.unionId ?? ''}\u0000${input.toolName}\u0000${input.sessionId ?? ''}`
+      const lastMs = this.resolveAllowedLastPersistMs.get(dedupKey)
+      if (lastMs !== undefined && now - lastMs < IDENTITY_RESOLVE_ALLOWED_DEDUP_WINDOW_MS) {
+        this.throttledResolveAllowedCount += 1
+        return {
+          seq: 0,
+          id,
+          ...(input.unionId ? { unionId: input.unionId } : {}),
+          ...(input.memberSlug ? { memberSlug: input.memberSlug } : {}),
+          toolName: input.toolName,
+          action: input.action,
+          outcome: input.outcome,
+          ...(input.reason ? { reason: input.reason } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.botId ? { botId: input.botId } : {}),
+          ...(input.chatId ? { chatId: input.chatId } : {}),
+          createdAtMs: now,
+        }
+      }
+      this.resolveAllowedLastPersistMs.delete(dedupKey)
+      this.resolveAllowedLastPersistMs.set(dedupKey, now)
+      if (this.resolveAllowedLastPersistMs.size > MAX_RESOLVE_DEDUP_ENTRIES) {
+        for (const [k, ts] of this.resolveAllowedLastPersistMs) {
+          if (now - ts >= IDENTITY_RESOLVE_ALLOWED_DEDUP_WINDOW_MS) {
+            this.resolveAllowedLastPersistMs.delete(k)
+          }
+          if (this.resolveAllowedLastPersistMs.size <= MAX_RESOLVE_DEDUP_ENTRIES) break
+        }
+        while (this.resolveAllowedLastPersistMs.size > MAX_RESOLVE_DEDUP_ENTRIES) {
+          const oldest = this.resolveAllowedLastPersistMs.keys().next().value
+          if (oldest === undefined) break
+          this.resolveAllowedLastPersistMs.delete(oldest)
+        }
+      }
+    }
+
     const res = this.db
       .prepare(
         `INSERT INTO identity_audit_events

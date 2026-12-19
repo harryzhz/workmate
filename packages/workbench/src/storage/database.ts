@@ -154,6 +154,19 @@ export interface WalCheckpointResult {
   readonly truncated: boolean
 }
 
+export interface AutoVacuumInfo {
+  readonly mode: number
+  readonly freelistCount: number
+  readonly pageSize: number
+  readonly freelistBytes: number
+}
+
+export interface EnsureIncrementalAutoVacuumResult {
+  readonly migrated: boolean
+  readonly beforeBytes: number
+  readonly afterBytes: number
+}
+
 export interface BridgeDatabaseOptions {
   readonly readOnly?: boolean
   readonly migrations?: readonly SqlMigration[]
@@ -490,6 +503,55 @@ export class BridgeDatabase {
     this.tightenPermissions()
     const afterBytes = safeFileSize(this.dbPath) + safeFileSize(`${this.dbPath}-wal`)
     return { beforeBytes, afterBytes }
+  }
+
+  getAutoVacuumInfo(): AutoVacuumInfo {
+    if (this.closed || !this.db.isOpen) {
+      return { mode: 0, freelistCount: 0, pageSize: 0, freelistBytes: 0 }
+    }
+    const modeRow = this.prepare('PRAGMA auto_vacuum').get() as Record<string, unknown> | undefined
+    const freelistRow = this.prepare('PRAGMA freelist_count').get() as
+      | Record<string, unknown>
+      | undefined
+    const pageSizeRow = this.prepare('PRAGMA page_size').get() as
+      | Record<string, unknown>
+      | undefined
+    const mode = Number(Object.values(modeRow ?? {})[0] ?? 0)
+    const freelistCount = Number(Object.values(freelistRow ?? {})[0] ?? 0)
+    const pageSize = Number(Object.values(pageSizeRow ?? {})[0] ?? 0)
+    return { mode, freelistCount, pageSize, freelistBytes: freelistCount * pageSize }
+  }
+
+  /**
+   * One-shot off-peak self-healing migration for legacy SQLite files stuck on `auto_vacuum = NONE (0)`.
+   * When `mode === 0` and freelist reaches `minFreelistBytes`, switches to `INCREMENTAL (2)` via
+   * `VACUUM` + `wal_checkpoint(TRUNCATE)` so routine `incrementalVacuum()` actually reclaims pages.
+   * NEVER invoke on synchronous startup hot paths.
+   */
+  ensureIncrementalAutoVacuumIfNeeded(
+    minFreelistBytes = 16 * 1024 * 1024,
+  ): EnsureIncrementalAutoVacuumResult {
+    if (
+      this.readOnly ||
+      this.closed ||
+      !this.db.isOpen ||
+      this.db.isTransaction ||
+      this.dbPath === ':memory:'
+    ) {
+      return { migrated: false, beforeBytes: 0, afterBytes: 0 }
+    }
+    const info = this.getAutoVacuumInfo()
+    const beforeBytes = safeFileSize(this.dbPath) + safeFileSize(`${this.dbPath}-wal`)
+    if (info.mode !== 0 || info.freelistBytes < minFreelistBytes) {
+      return { migrated: false, beforeBytes, afterBytes: beforeBytes }
+    }
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL')
+    this.db.exec('VACUUM')
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    this.integrityCache = null
+    this.tightenPermissions()
+    const afterBytes = safeFileSize(this.dbPath) + safeFileSize(`${this.dbPath}-wal`)
+    return { migrated: true, beforeBytes, afterBytes }
   }
 
   /**

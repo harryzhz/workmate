@@ -528,6 +528,39 @@ export class InboundPayloadHydrator {
           earlierBatchMessageIds.has(primary.msg.parentId)),
     )
 
+    const seenTurnReminders = new Set<string>()
+    const staticListenerReminders: string[] = []
+    const dynamicTurnReminders: string[] = []
+    for (const item of items) {
+      for (const r of item.decision.turnReminders) {
+        if (seenTurnReminders.has(r)) continue
+        seenTurnReminders.add(r)
+        if (r.trimStart().startsWith('<listener')) {
+          staticListenerReminders.push(r)
+        } else {
+          dynamicTurnReminders.push(r)
+        }
+      }
+    }
+
+    const isFinalCollabRound = Boolean(
+      effectiveDecision.peerCollab?.finalRound ||
+        items.some((item) => item.decision.peerCollab?.finalRound),
+    )
+    const collabHints = this.resolveCollabPromptHints({
+      botId: bot.id,
+      chatType: primary.msg.chatType,
+      chatId: primary.msg.chatId,
+      ...(transport.state?.botOpenId ?? primary.msg.botOpenId
+        ? { selfBotOpenId: transport.state?.botOpenId ?? primary.msg.botOpenId }
+        : {}),
+      isNewSession,
+      isFinalCollabRound,
+    })
+
+    // First-turn prompt-cache layout: keep high-stability static blocks first
+    // (<role> -> <proactive> -> <collab_peers> -> <listener>), followed by
+    // per-session / per-turn dynamic blocks (<memory> -> handoff -> recovery -> <lark_context>).
     if (isNewSession && effectiveDecision.roleReminder) {
       reminders.push(effectiveDecision.roleReminder)
     }
@@ -538,7 +571,14 @@ export class InboundPayloadHydrator {
         config: bot.experimental.proactive,
       })
       if (proactiveReminder) reminders.push(proactiveReminder)
-
+    }
+    if (collabHints.firstTurnReminder) {
+      reminders.push(collabHints.firstTurnReminder)
+    }
+    if (isNewSession && staticListenerReminders.length > 0) {
+      reminders.push(...staticListenerReminders)
+    }
+    if (isNewSession) {
       const memoryQueryParts = [
         ...items.map((item) => item.decision.userText.trim()).filter(Boolean),
         primary.prefetchedQuote?.text?.trim() ?? '',
@@ -562,24 +602,6 @@ export class InboundPayloadHydrator {
         },
       )
       if (memoryReminder) reminders.push(memoryReminder)
-    }
-
-    const isFinalCollabRound = Boolean(
-      effectiveDecision.peerCollab?.finalRound ||
-        items.some((item) => item.decision.peerCollab?.finalRound),
-    )
-    const collabHints = this.resolveCollabPromptHints({
-      botId: bot.id,
-      chatType: primary.msg.chatType,
-      chatId: primary.msg.chatId,
-      ...(transport.state?.botOpenId ?? primary.msg.botOpenId
-        ? { selfBotOpenId: transport.state?.botOpenId ?? primary.msg.botOpenId }
-        : {}),
-      isNewSession,
-      isFinalCollabRound,
-    })
-    if (collabHints.firstTurnReminder) {
-      reminders.push(collabHints.firstTurnReminder)
     }
 
     const handoffTurns = items.flatMap((i) => i.handoffTurns ?? [])
@@ -720,14 +742,11 @@ export class InboundPayloadHydrator {
       }),
     )
 
-    const seenReminders = new Set<string>()
-    for (const item of items) {
-      for (const r of item.decision.turnReminders) {
-        if (!seenReminders.has(r)) {
-          seenReminders.add(r)
-          reminders.push(r)
-        }
-      }
+    if (!isNewSession && staticListenerReminders.length > 0) {
+      reminders.push(...staticListenerReminders)
+    }
+    if (dynamicTurnReminders.length > 0) {
+      reminders.push(...dynamicTurnReminders)
     }
 
     const combinedUserText =

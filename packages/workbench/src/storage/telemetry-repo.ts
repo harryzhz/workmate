@@ -33,7 +33,7 @@ export class TelemetryRepo {
   constructor(
     private readonly db: BridgeDatabase,
     private readonly config: ConfigRepo,
-    private readonly maxAuditEvents = 2000,
+    private readonly maxAuditEvents = 10_000,
   ) {}
 
   recordMetric(input: {

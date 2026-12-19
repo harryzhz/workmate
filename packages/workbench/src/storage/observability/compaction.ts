@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import type { BridgeDatabase } from '../database.js'
 import { formatDayKey } from './window-totals.js'
 
-/** Days of raw per-step `llm_step` rows preserved verbatim (protects 24h & 7d bucket fidelity). */
-export const COMPACT_RAW_RETENTION_DAYS = 14
+/** Days of raw per-step `llm_step` rows preserved verbatim (protects 24h sub-day drilldown fidelity). */
+export const COMPACT_RAW_RETENTION_DAYS = 3
 export const COMPACT_LLM_STEP_ID_PREFIX = 'compact:llm_step:'
 
 export interface CompactHistoricalLlmStepsResult {
@@ -84,8 +84,8 @@ export function buildCompactLlmStepId(dayKey: string, group: Pick<
 }
 
 /**
- * In-place lossless compaction (Scheme A) for historical (15–90d) clean `llm_step` rows:
- * - Preserves the most recent 14 local calendar days verbatim (protects 24h/7d sub-day buckets).
+ * In-place lossless compaction (Scheme A) for historical (4–90d) clean `llm_step` rows:
+ * - Preserves the most recent 3 local calendar days verbatim (protects 24h sub-day drilldown).
  * - Preserves all non-`llm_step` rows and any error / `tool_errors > 0` / `error_code != ''`
  *   rows verbatim so error breakdowns, tool-error markers, and error timestamps stay exact.
  * - Groups clean `llm_step` rows by local calendar day + full business dimensions, summing
@@ -98,7 +98,7 @@ export function compactHistoricalLlmSteps(
   db: BridgeDatabase,
   nowMs = Date.now(),
 ): CompactHistoricalLlmStepsResult {
-  const cutoff14dMs = startOfLocalDayMs(nowMs - COMPACT_RAW_RETENTION_DAYS * 24 * 3_600_000)
+  const cutoffMs = startOfLocalDayMs(nowMs - COMPACT_RAW_RETENTION_DAYS * 24 * 3_600_000)
 
   const boundsRow = db
     .prepare(
@@ -110,14 +110,14 @@ export function compactHistoricalLlmSteps(
          AND tool_errors = 0
          AND error_code = ''`,
     )
-    .get(cutoff14dMs) as { min_ts?: number | null } | undefined
+    .get(cutoffMs) as { min_ts?: number | null } | undefined
 
   if (boundsRow?.min_ts === undefined || boundsRow.min_ts === null) {
     return { compactedGroups: 0, compactedRowsRemoved: 0 }
   }
 
   const minTs = Number(boundsRow.min_ts)
-  if (!Number.isFinite(minTs) || minTs >= cutoff14dMs) {
+  if (!Number.isFinite(minTs) || minTs >= cutoffMs) {
     return { compactedGroups: 0, compactedRowsRemoved: 0 }
   }
 
@@ -153,6 +153,7 @@ export function compactHistoricalLlmSteps(
   const deleteGroupBySessionStmt = db.prepare(
     `DELETE FROM telemetry_usage_events
      WHERE session_id = ?
+       AND session_id != ''
        AND timestamp_ms >= ? AND timestamp_ms < ?
        AND record_kind = 'llm_step'
        AND outcome = ?
@@ -212,10 +213,10 @@ export function compactHistoricalLlmSteps(
   const cursor = new Date(minTs)
   cursor.setHours(0, 0, 0, 0)
 
-  while (cursor.getTime() < cutoff14dMs) {
+  while (cursor.getTime() < cutoffMs) {
     const dayStartMs = cursor.getTime()
     const nextDate = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1)
-    const dayEndMs = Math.min(cutoff14dMs, nextDate.getTime())
+    const dayEndMs = Math.min(cutoffMs, nextDate.getTime())
     const dayKey = formatDayKey(dayStartMs)
 
     const groups = selectDayGroupsStmt.all(dayStartMs, dayEndMs) as unknown as CompactGroupRow[]

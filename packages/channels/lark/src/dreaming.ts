@@ -2,6 +2,7 @@ import { z } from 'zod'
 import {
   compareMemoryEntriesByPriority,
   formatMemoryDateIso,
+  MEMORY_LAYER1_MAX_ENTRIES,
   MEMORY_SCOPE_LABELS,
   MEMORY_TYPE_LABELS,
   type LarkMemoryEntry,
@@ -631,7 +632,7 @@ export function renderMemoryAuditReport(input: MemoryAuditReportInput): string {
   const coldWarnDays = Math.min(coldPruneDays, input.coldWarningDaysThreshold ?? 7)
   const staleProjectDays = input.staleProjectDaysThreshold ?? 7
   const softLimit = Math.max(1, input.memorySoftLimit ?? DEFAULT_DREAMING_MEMORY_SOFT_LIMIT)
-  const layer1Limit = Math.max(1, input.layer1PreviewLimit ?? 15)
+  const layer1Limit = Math.max(1, input.layer1PreviewLimit ?? MEMORY_LAYER1_MAX_ENTRIES)
   const dayMs = 24 * 60 * 60_000
   const active = input.entries.filter((e) => e.status === 'active')
   const dateStr = formatMemoryDateIso(input.nowMs)
@@ -1197,7 +1198,7 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
           `- 先读取精简索引镜像 \`${input.memoryMarkdownPath}\`（当前有效 ${input.activeMemoryCount ?? 0} 条，单行展示全部标题、ID、作用域与钩子），无需整库导出全量 JSON。`,
         ]
       : []),
-    `- 仅在发现与本批增量可能冲突或需合并的特定条目时，按需调用 \`workmate memory get <id>\` 或 \`workmate memory search "<关键词>" --bot ${input.botId}\` 查单条全文。`,
+    `- 仅在发现与本批增量可能冲突或需合并的特定条目时，按需调用 \`workmate memory get <id1> [<id2> ...]\` 或 \`workmate memory search "<关键词>" --bot ${input.botId}\` 查全文。`,
   ]
 
   const gatherLines = [
@@ -1215,10 +1216,12 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
     '### Phase 3 · 沉淀、合并与双时态纠偏（Consolidate & Supersede）',
     scopeBlock,
     '- 使用运行时无关的 Memory CLI 持久化写入（4 类语义分类：`feedback` 纠偏/防踩坑规则/可复用 SOP、`user` 用户/团队偏好、`project` 项目决策与背景、`reference` 外部系统/文档指针）：',
-    `  - 新增或幂等更新：\`workmate memory upsert --bot ${input.botId} --type <feedback|user|project|reference> --title "<自包含触发标题(≤35字)>" --content "<事实要点>" [--scope bot|chat|workspace] [--scope-id <chatId或目录>] [--tags "a,b"] [--pin]\`（标题须直接写清核心结论或触发词；可复用排障流程请加 \`sop\` 标签）`,
+    `  - 新增全新条目：\`workmate memory upsert --bot ${input.botId} --type <feedback|user|project|reference> --title "<自包含触发标题(≤35字)>" --content "<事实要点(≤1200字)>" [--scope bot|chat|workspace] [--scope-id <chatId或目录>] [--tags "a,b"] [--pin]\`（标题须直接写清核心结论或触发词；可复用排障流程请加 \`sop\` 标签；**严禁**用无 ID 的 \`upsert\` 改已有记忆标题造重复条目）`,
+    `  - 原意微调 / 重写冷记忆标题 / 补齐标签 / 置顶：一律使用 \`workmate memory update <id> --bot ${input.botId} [--title "<新标题>"] [--content "<正文>"] [--tags "a,b"] [--pin|--unpin]\` 原位修改，切勿先 \`upsert\` 新条目再 \`supersede\``,
     config.cleanupAndCorrect
-      ? `  - 事实纠偏与旧结论替代（优先 \`代码库与文档现状 > 最新用户明确反馈 > 历史旧记忆\`）：\`workmate memory supersede <oldId> --bot ${input.botId} --reason "<纠偏依据>" --type <type> --title "<新标题>" --content "<新结论>"\``
-      : '  - 合并重复条目时使用 `workmate memory supersede <oldId> --bot ' + input.botId + ' --reason "合并重复条目"`。',
+      ? `  - 事实推翻或合并多条碎片/冲突记忆（优先 \`代码库与文档现状 > 最新用户明确反馈 > 历史旧记忆\`）：\`workmate memory supersede <oldId1> [<oldId2> ...] --bot ${input.botId} --reason "<纠偏或合并依据>" (--type <type> --title "<新标题>" --content "<新结论>" | --into <targetId>)\``
+      : `  - 合并重复条目时使用 \`workmate memory supersede <oldId1> [<oldId2> ...] --bot ${input.botId} --reason "合并重复条目" [--into <targetId>]\`。`,
+    `  - 经核验仍准确（无需改正文）：批量调用 \`workmate memory verify <id1> <id2> ... --bot ${input.botId}\``,
     `  - 彻底过期或已闭环临时事项归档：\`workmate memory forget <oldId> --bot ${input.botId} --reason "<过期原因>"\``,
     `- 以 \`${currentDateIso}\` 为基准将相对时间（如“昨天”“下周三”）统一转为绝对日期 \`YYYY-MM-DD\`；群聊专属规则用 \`--scope chat --scope-id <chatId>\`，仓库专属规则用 \`--scope workspace --scope-id <目录>\`，禁止在业务目录新建记忆文件。`,
   ]
@@ -1245,7 +1248,7 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
   }
 
   const dreamSection = [
-    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" date="${escapeXmlAttr(currentDateIso)}" sessions="${input.sessionCount}" stage="ingest">`,
+    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" stage="ingest">`,
     `执行离线 **Auto-Dream 阶段一：增量会话提炼与记忆沉淀${batchSuffix}**：`,
     '',
     ...orientationLines,
@@ -1261,6 +1264,7 @@ export function composeDreamExecutionPrompt(input: DreamExecutionPromptInput): s
       ? ['- 若发现潜在未闭环事项，另附 `未闭环线索：` 列表（无则省略）。']
       : []),
     '- 如实汇报工具执行结果，严禁虚报未落盘的记忆更新。',
+    `- 运行批次元数据：date=${currentDateIso}, sessions=${input.sessionCount}`,
     '</dream_job>',
   ].join('\n')
 
@@ -1327,18 +1331,18 @@ export function composeDreamDeepConsolidationPrompt(
       : 0
 
   const sections: string[] = [
-    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" date="${escapeXmlAttr(input.currentDateIso)}" stage="deep_consolidate"${hasRuleReflection ? ' weekly_rule_reflection="true"' : ''}${budgetMinutes ? ` budget_minutes="${budgetMinutes}"` : ''}>`,
+    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" stage="deep_consolidate"${hasRuleReflection ? ' weekly_rule_reflection="true"' : ''}${budgetMinutes ? ` budget_minutes="${budgetMinutes}"` : ''}>`,
     headerDesc,
     '',
     '### 1. 读取索引、确定性体检报告与阶段一摘要',
     ...(input.memoryMarkdownPath && hasMemoryAudit
       ? [
-          `- 读取精简记忆索引：\`${input.memoryMarkdownPath}\`（当前有效 **${input.activeMemoryCount} / ${softLimit}** 条；需查单条完整正文时按需 \`workmate memory get <id>\`）。`,
+          `- 读取精简记忆索引：\`${input.memoryMarkdownPath}\`（当前有效 **${input.activeMemoryCount} / ${softLimit}** 条；需查完整正文时可批量 \`workmate memory get <id1> [<id2> ...]\`）。`,
         ]
       : []),
     ...(input.memoryAuditPath && hasMemoryAudit
       ? [
-          `- 读取记忆健康体检报告：\`${input.memoryAuditPath}\`（已由系统预生成：远端代码库近期变更与命中条目、≥7天待验真列表、分层冷记忆候选、TF-IDF Top-10 高相似记忆对及首轮 Layer 1 前 15 黄金位预览）。`,
+          `- 读取记忆健康体检报告：\`${input.memoryAuditPath}\`（已由系统预生成：远端代码库近期变更与命中条目、≥7天待验真列表、分层冷记忆候选、TF-IDF Top-10 高相似记忆对及首轮 Layer 1 前 ${MEMORY_LAYER1_MAX_ENTRIES} 黄金位预览）。`,
         ]
       : []),
     ...(input.listenerRuleReportPath
@@ -1371,9 +1375,9 @@ export function composeDreamDeepConsolidationPrompt(
       '',
       `### ${nextStep + 1}. 容量压缩瘦身、相似对合并、冷记忆与首轮黄金位治理`,
       capacityDirective,
-      '- **高相似对合并与去瞬时快照**：逐对审视 `memory-audit.md` 第 4 节 TF-IDF Top-10 高相似记忆对，将同一主题的零散多条碎片整合为一条结构清晰的权威记忆（旧条目以 `supersede` 退场）；同时剥离记忆正文中仅属于某次故障当刻的瞬时快照数字（如单次偶发时间戳或瞬时副本数），只保留长期稳定规律、阈值红线与排查步骤。',
-      '- **冷记忆分层治理**：审视第 3 节淘汰候选（≥21天零召回）与零召回预警条目——确已过时或属一次性事件则 `forget` 归档；若仍有长期价值但标题/标签太泛导致白天检索命中不了，调用 `workmate memory upsert` 重写自包含触发标题并补齐精准中英文 `--tags`。',
-      '- **首轮黄金位（Layer 1 前 15）审计**：检查第 5 节前 15 坑位排位，若发现低频或过期条目占据置顶/高优位置，及时降级、合并或归档，把黄金位留给高频铁律与核心 SOP。',
+      '- **高相似对合并与去瞬时快照**：逐对审视 `memory-audit.md` 第 4 节 TF-IDF Top-10 高相似记忆对，将同一主题的零散多条碎片整合为一条结构清晰的权威记忆（支持一次传入多条旧 ID：`workmate memory supersede <oldId1> <oldId2> ... --reason "..." (--type ... --title ... --content ... | --into <targetId>)`）；同时剥离记忆正文中仅属于某次故障当刻的瞬时快照数字（如单次偶发时间戳或瞬时副本数），只保留长期稳定规律、阈值红线与排查步骤。',
+      '- **冷记忆分层治理**：审视第 3 节淘汰候选（≥21天零召回）与零召回预警条目——确已过时或属一次性事件则 `forget` 归档；若仍有长期价值但标题/标签太泛导致白天检索命中不了，一律调用 `workmate memory update <id> --title "<新标题>" --tags "<精准中英文标签>"` 原位改写（**严禁**用无 ID 的 `workmate memory upsert` 改标题造重复条目再 `supersede`）。',
+      `- **首轮黄金位（Layer 1 前 ${MEMORY_LAYER1_MAX_ENTRIES}）审计**：检查第 5 节前 ${MEMORY_LAYER1_MAX_ENTRIES} 坑位排位，若发现低频或过期条目占据置顶/高优位置，及时降级、合并或归档，把黄金位留给高频铁律与核心 SOP。`,
       '- **程序性 SOP 沉淀**：若多轮会话反复出现同类排障套路、发布检查清单或高频踩坑处置流程，提炼成结构化 SOP（`--type feedback --tags "sop,<领域>"`，写明“触发症状 → 核查步骤 → 根治原则”）。',
     )
     nextStep += 2
@@ -1414,6 +1418,7 @@ export function composeDreamDeepConsolidationPrompt(
       : hasRuleReflection
         ? '- 用 3~5 行简体中文以 `规则反思：` 开头汇报本周各监听规则的量化效果评估与 1~3 条可落地的具体调优建议（若全部健康则写 `规则反思：本周监听规则整体健康，暂无需调整。`）。'
         : '- 用 3~5 行简体中文汇报本次远端代码验真（含 `verify` 刷新条数）、合并/归档、冷记忆优化与 SOP 沉淀结果；若全库健康无需内容变更，如实列出已 `verify` 条数并说明“全库核验健康，无需内容变更”。',
+    `- 运行批次元数据：date=${input.currentDateIso}`,
     '</dream_job>',
   )
 
@@ -1456,7 +1461,7 @@ export function composeDreamProactivePrompt(input: DreamProactiveAuditPromptInpu
   const canAutoCode = proactive.autoCodeEnabled
 
   const sections: string[] = [
-    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" date="${escapeXmlAttr(currentDateIso)}" stage="proactive_audit" max_reminders="${config.maxRemindersPerRun}">`,
+    `<dream_job agent="${escapeXmlAttr(input.botName)}" bot_id="${escapeXmlAttr(input.botId)}" stage="proactive_audit" max_reminders="${config.maxRemindersPerRun}">`,
     '执行离线 **Auto-Dream 阶段三：前瞻记忆盘点（未完成事项核查、主动提醒与夜间隔离预备）**：',
     '',
     '### 1. 读取运行现场快照与增量线索',
@@ -1504,6 +1509,7 @@ export function composeDreamProactivePrompt(input: DreamProactiveAuditPromptInpu
     '',
     '### 输出要求',
     '- 用 3~5 行简体中文总结：核查了哪些候选未完事项、哪些经远端验真已完结跳过、实际新建或更新了几条提醒（含标题与触发时间）及是否产出隔离分支；若无确切未闭环事项，直接说明“未发现需要新增跟进提醒的未闭环事项”。',
+    `- 运行批次元数据：date=${currentDateIso}`,
     '</dream_job>',
   )
 

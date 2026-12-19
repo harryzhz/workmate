@@ -19,6 +19,7 @@ import type {
   MemoryFacets,
   MemoryPageResult,
   MemoryQueryOptions,
+  MemorySupersedeManyOutcome,
   MemorySupersedeOutcome,
   MemoryUpdateInput,
   MemoryUpsertInput,
@@ -233,6 +234,24 @@ export class MemoryService {
     return entry
   }
 
+  getMany(
+    ids: readonly string[],
+    options: { readonly recordRecall?: boolean } = {},
+  ): {
+    readonly entries: readonly LarkMemoryEntry[]
+    readonly missingIds: readonly string[]
+  } {
+    const initial = this.store.getMemoryEntries(ids)
+    if (options.recordRecall !== false && initial.entries.length > 0) {
+      const activeIds = initial.entries.filter((e) => e.status === 'active').map((e) => e.id)
+      if (activeIds.length > 0) {
+        this.store.recordMemoryRecalls(activeIds)
+        return this.store.getMemoryEntries(ids)
+      }
+    }
+    return initial
+  }
+
   upsert(
     input: MemoryUpsertInput & { readonly callerBotId?: string },
     nowMs = Date.now(),
@@ -281,6 +300,7 @@ export class MemoryService {
     oldId: string,
     input: {
       readonly reason: string
+      readonly intoId?: string
       readonly replacement?: Omit<MemoryUpsertInput, 'botId' | 'supersedesId' | 'supersedeReason'>
       readonly callerBotId?: string
     },
@@ -303,7 +323,7 @@ export class MemoryService {
     if (!outcome) return undefined
     const trackerBotId = callerBotId || outcome.oldEntry.botId
     this.recordMutation(trackerBotId, 'superseded')
-    if (outcome.replacementEntry) {
+    if (outcome.replacementEntry && !input.intoId) {
       this.recordMutation(trackerBotId, 'created')
     }
     this.syncAffectedMirrorsBestEffort(
@@ -312,6 +332,53 @@ export class MemoryService {
       nowMs,
     )
     return outcome
+  }
+
+  supersedeMany(
+    oldIds: readonly string[],
+    input: {
+      readonly reason: string
+      readonly intoId?: string
+      readonly replacement?: Omit<MemoryUpsertInput, 'botId' | 'supersedesId' | 'supersedeReason'>
+      readonly callerBotId?: string
+    },
+    nowMs = Date.now(),
+  ): MemorySupersedeManyOutcome {
+    const beforeEntries = oldIds.map((id) => this.store.getMemoryEntry(id))
+    const callerBotId = input.callerBotId?.trim() || undefined
+    const trustedPeerScopes = callerBotId
+      ? resolveTrustedMemoryScopes(this.store, callerBotId)
+      : undefined
+    const outcome = this.store.supersedeMemoryEntries(
+      oldIds,
+      {
+        ...input,
+        ...(callerBotId ? { callerBotId } : {}),
+        ...(trustedPeerScopes && trustedPeerScopes.length > 0 ? { trustedPeerScopes } : {}),
+      },
+      nowMs,
+    )
+    const trackerBotId = callerBotId || outcome.oldEntries[0]?.botId
+    if (trackerBotId) {
+      this.recordMutationCount(trackerBotId, 'superseded', outcome.oldEntries.length)
+      if (outcome.targetMode === 'created' && outcome.replacementEntry) {
+        this.recordMutation(trackerBotId, 'created')
+      }
+    }
+    this.syncAffectedMirrorsBestEffort(
+      [...beforeEntries, ...outcome.oldEntries, outcome.replacementEntry],
+      [callerBotId],
+      nowMs,
+    )
+    return outcome
+  }
+
+  pruneHistorical(retentionDays = 90, nowMs = Date.now()): number {
+    return this.store.pruneHistoricalMemories(retentionDays, nowMs)
+  }
+
+  optimizeFts(): void {
+    this.store.optimizeMemoryFts()
   }
 
   archive(

@@ -53,17 +53,34 @@ export async function handleMemoryCommand({
   }
 
   if (sub === 'get') {
-    const memoryId = positionals[2]
-    if (!memoryId) throw new Error('用法：workmate memory get <memoryId>')
+    const ids = positionals
+      .slice(2)
+      .flatMap((token) => String(token).split(','))
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (ids.length === 0) throw new Error('用法：workmate memory get <memoryId> [<memoryId2> ...]')
     const params = new URLSearchParams()
     if (sessionId) params.set('sessionId', sessionId)
     if (flags.bot) params.set('botId', String(flags.bot))
-    const qs = params.toString()
+    if (ids.length === 1) {
+      const qs = params.toString()
+      printJson(
+        await apiRequest(
+          endpoint,
+          'GET',
+          `/memory/${encodeURIComponent(ids[0])}${qs ? `?${qs}` : ''}`,
+          undefined,
+          hostOpHeaders(),
+        ),
+      )
+      return
+    }
+    params.set('ids', ids.join(','))
     printJson(
       await apiRequest(
         endpoint,
         'GET',
-        `/memory/${encodeURIComponent(memoryId)}${qs ? `?${qs}` : ''}`,
+        `/memory/batch?${params.toString()}`,
         undefined,
         hostOpHeaders(),
       ),
@@ -103,22 +120,28 @@ export async function handleMemoryCommand({
   }
 
   if (sub === 'supersede') {
-    const memoryId = positionals[2]
+    const oldIds = positionals
+      .slice(2)
+      .flatMap((token) => String(token).split(','))
+      .map((s) => s.trim())
+      .filter(Boolean)
     const reason = String(flags.reason || '').trim()
-    if (!memoryId || !reason) {
+    if (oldIds.length === 0 || !reason) {
       throw new Error(
-        '用法：workmate memory supersede <memoryId> --reason <原因> [--type <type> --title <标题> --content <正文>]',
+        '用法：workmate memory supersede <oldId1> [<oldId2> ...] --reason <原因> [--into <targetId> | --type <type> --title <标题> --content <正文>]',
       )
     }
+    const intoId = flags.into ? String(flags.into).trim() : undefined
     const content = flags['content-file']
       ? readFileSync(resolve(String(flags['content-file'])), 'utf8').trim()
       : flags.content
         ? String(flags.content).trim()
         : undefined
-    const payload = {
+    const commonPayload = {
       ...(sessionId ? { sessionId } : {}),
       ...(flags.bot ? { botId: String(flags.bot) } : {}),
       reason,
+      ...(intoId ? { intoId } : {}),
       ...(flags.type ? { type: String(flags.type) } : {}),
       ...(flags.title ? { title: String(flags.title) } : {}),
       ...(content ? { content } : {}),
@@ -128,12 +151,24 @@ export async function handleMemoryCommand({
       ...(flags.confidence ? { confidence: String(flags.confidence) } : {}),
       ...(flags.pin ? { pinned: true } : {}),
     }
+    if (oldIds.length === 1) {
+      printJson(
+        await apiRequest(
+          endpoint,
+          'POST',
+          `/memory/${encodeURIComponent(oldIds[0])}/supersede`,
+          commonPayload,
+          hostOpHeaders(),
+        ),
+      )
+      return
+    }
     printJson(
       await apiRequest(
         endpoint,
         'POST',
-        `/memory/${encodeURIComponent(memoryId)}/supersede`,
-        payload,
+        '/memory/supersede',
+        { ...commonPayload, oldIds },
         hostOpHeaders(),
       ),
     )

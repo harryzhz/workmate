@@ -363,15 +363,16 @@ export const DEFAULT_TRIAGE_SYSTEM_PROMPT = [
   '2. `silent`（静默跳过，不发消息也不唤醒主运行时；显式 `@` 本智能体时严禁使用）：',
   '   - 群友之间的闲聊、寒暄、表情包/梗图/生活晒图、无关插话、明确指派或仅 @ 他人/其他智能体向对方提问交办的事项（即便位于活跃话题中或附带截图，只要未 @ 本智能体且未明确要求本智能体介入）；',
   '   - 无需回应的纯陈述确认语（如“收到”“好的”“了解”“+1”“辛苦了”“谢谢”），前提是它**不是**对上一轮提问的确认答复。',
-  '{{active_session_rule}}',
+  '',
+  '{{bot_role}}',
+  '',
+  '{{listener_prompt}}',
   '',
   '{{tier_routing_guide}}',
   '',
   '{{trigger_guide}}',
   '',
-  '{{listener_prompt}}',
-  '',
-  '{{bot_role}}',
+  '{{active_session_rule}}',
   '',
   `请优先调用工具 \`${TRIAGE_TOOL_NAME}\` 返回裁决；若当前通道不支持工具调用，仅输出一行合法 JSON：{"action":"silent|quick_reply|handoff","reason":"...","reply_text":"...","tier":"lite|standard|heavy"}。`,
 ].join('\n')
@@ -546,10 +547,6 @@ function triggerGuideOf(
   },
 ): string {
   const botLabel = options?.botName?.trim() ? `「${options.botName.trim()}」` : ''
-  const peerLabel =
-    options?.peerMentions && options.peerMentions.length > 0
-      ? `（当前消息仅 @ 了 ${formatPeerMentionsLabel(options.peerMentions)}，并非本智能体${botLabel}）`
-      : ''
 
   if (trigger === 'mention') {
     return [
@@ -561,23 +558,18 @@ function triggerGuideOf(
   if (trigger === 'listener') {
     return [
       '## 触发信号：群主动监听（旁听）',
-      `- 用户并未 @ 本智能体${botLabel}，请严格参照下方监听规则过滤噪音；无关讨论与常规状态同步直接 \`silent\`，符合规则需要核实或执行的 \`handoff\`。`,
-      `- **收紧旁听误触发**：成员间正在自行讨论、互相答疑、确认进展，或发送未向本智能体求助的日常/状态同步截图时，优先选 \`silent\`；仅当消息明确命中下方监听规则且确实需要本智能体核实代码/日志/监控或提供专业结论时再选 \`handoff\`。`,
-      `- **严防错认 @ 对象**：若消息或 \`peer_mentions\` 提及了其他成员或其他智能体${peerLabel}，严禁误认为在呼叫本智能体，也**禁止使用 \`quick_reply\` 抢答**；除命中业务监听规则需 \`handoff\` 外，一律 \`silent\`。`,
+      `- 用户并未 @ 本智能体${botLabel}，请严格参照上方监听规则过滤噪音；无关讨论与常规状态同步直接 \`silent\`，符合规则需要核实或执行的 \`handoff\`。`,
+      `- **收紧旁听误触发**：成员间正在自行讨论、互相答疑、确认进展，或发送未向本智能体求助的日常/状态同步截图时，优先选 \`silent\`；仅当消息明确命中上方监听规则且确实需要本智能体核实代码/日志/监控或提供专业结论时再选 \`handoff\`。`,
+      `- **严防错认 @ 对象**：若 User Message \`<triage_meta>\` 中的 \`peer_mentions\` 显示当前消息仅 @ 了其他成员或其他智能体而未 @ 本智能体${botLabel}，严禁误认为在呼叫本智能体，也**禁止使用 \`quick_reply\` 抢答**；除明确命中业务监听规则需 \`handoff\` 外，一律 \`silent\`。`,
       '- **避免同话题并发重复拉起**：若 `<active_chat_listeners>` 显示本群已有正在处理同一讨论/故障的主会话，且当前消息只是成员间的连续补充、确认、回复或配套报错截图（未显式 `@` 本智能体），直接选 `silent` 避免重复拉起并发主会话；仅当出现明确独立的新故障或新诉求时再选 `handoff`。',
     ].join('\n')
   }
   if (trigger === 'active-thread') {
-    const lines = [
+    return [
       '## 触发信号：活跃话题内免 @ 续聊',
       `- 消息位于已有对话话题中：请结合最近对话与上一轮主回复判断是否面向本智能体${botLabel}继续推进；若只是同事间旁白或纯确认收尾则 \`silent\`，否则 \`handoff\`。`,
-    ]
-    if (options?.peerMentions && options.peerMentions.length > 0) {
-      lines.push(
-        `- **严防错认 @ 对象**：当前消息未 @ 本智能体${botLabel}，而是显式 @ 了 ${formatPeerMentionsLabel(options.peerMentions)}；即便内容延续了上一轮话题或附带截图，默认也是在向被 @ 成员提问或交办，**优先选择 \`silent\`**，仅当明确要求本智能体介入核实或执行时再 \`handoff\`。`,
-      )
-    }
-    return lines.join('\n')
+      `- **严防错认 @ 对象**：若 User Message \`<triage_meta>\` 中的 \`peer_mentions\` 显示当前消息未 @ 本智能体${botLabel}、而是显式 @ 了其他成员或智能体，即便内容延续了上一轮话题或附带截图，默认也是在向被 @ 成员提问或交办，严禁使用 \`quick_reply\` 抢答，**优先选择 \`silent\`**，仅当明确要求本智能体介入核实或执行时再 \`handoff\`。`,
+    ].join('\n')
   }
   if (trigger === 'peer-collab') {
     return [
@@ -613,11 +605,11 @@ function activeSessionRuleOf(
     return '3. **当前消息属于多智能体协作交棒（`trigger=peer-collab`）**：禁止使用 `quick_reply`，只能在 `silent`（纯客套确认收尾）与 `handoff`（移交主运行时实质推进）之间二选一。'
   }
   if (isUnmentionedPeerDirected(options?.trigger, options?.peerMentions)) {
-    return `3. **当前消息仅 @ 了其他成员/智能体（${formatPeerMentionsLabel(options!.peerMentions!)}），未 @ 本智能体**：禁止使用 \`quick_reply\` 抢答，只能在 \`silent\` 与 \`handoff\` 之间二选一。`
+    return '3. **当前消息仅 @ 了其他成员或智能体（以 `<triage_meta>` 的 `peer_mentions` 为准），未 @ 本智能体**：禁止使用 `quick_reply` 抢答，只能在 `silent` 与 `handoff` 之间二选一。'
   }
   return [
     '3. `quick_reply`（仅在 `has_active_session=false` 时允许）：',
-    '   - 仅用于明确面向本智能体的简单打招呼、轻松寒暄、礼貌致谢，或对纯表情包/梗图/生活趣图的简短互动（1-2 句自然简体中文）；',
+    '   - 仅用于明确面向本智能体的简单打招呼、轻松寒暄、礼貌致谢，或对纯表情包/梗图/生活趣图的简短互动（1-2 句自然简体中文）；若 `<triage_meta>` 显示消息仅 `@` 了其他成员或智能体而未 `@` 本智能体，严禁使用 `quick_reply` 抢答；',
     '   - 严禁在 `quick_reply` 中猜测或回答任何需要查代码、文档、系统状态、业务图表/报错截图或专业深思的问题；',
     '   - 严禁因为缺少前文上下文或看不到 `<recent_context>` 中未附带的图片（如 `[image]`/`[图片消息]`）而用 `quick_reply` 反问用户“你在哪看到的/能贴下上下文吗”：符合介入条件或明确求助的追问应选 `handoff` 交给主智能体查阅群历史与图片，未 `@` 本智能体的群友闲聊或拿不准是否需要介入直接选 `silent`。',
   ].join('\n')

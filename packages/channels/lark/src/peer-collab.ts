@@ -548,7 +548,7 @@ export function composeCollabPeersFollowupNote(input: CollabPeerRosterSnapshot):
   if (actionable.some((p) => p.mode === 'local' && p.allowAsk)) cmds.push('ask')
   const actionNote =
     cmds.includes('handoff') && cmds.includes('ask')
-      ? '请用 `workmate peer handoff / ask` 协同（仅 1–2 分钟内单点快问用 `ask`，多步复核/独立验收/改代码/长排查直接用 `handoff`，严禁先 `ask` 超时再交棒，也勿独自包办或在正文手写多个 @）'
-      : `请用 \`workmate peer ${cmds.join(' / ')}\` 协同（勿独自包办或在正文手写多个 @）`
-  return `协作伙伴：${roster}；涉及伙伴职责落地或独立复核时，${actionNote}。`
+      ? '用 `workmate peer handoff / ask`（多步复核/改代码用 `handoff`，勿手写多 @）'
+      : `用 \`workmate peer ${cmds.join(' / ')}\` 协同（勿手写多 @）`
+  return `协作伙伴：${roster}；${actionNote}。`
 }

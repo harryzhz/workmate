@@ -5,8 +5,8 @@ import { escapeXmlAttr } from './xml-attr.js'
 export const MEMORY_MAX_TITLE_CHARS = 100
 export const MEMORY_MAX_CONTENT_CHARS = 1200
 export const MEMORY_MAX_TAGS = 8
-export const MEMORY_LAYER1_MAX_ENTRIES = 15
-export const MEMORY_LAYER1_MAX_CHARS = 1600
+export const MEMORY_LAYER1_MAX_ENTRIES = 25
+export const MEMORY_LAYER1_MAX_CHARS = 2000
 export const MEMORY_LAYER1_MAX_EXPANDED = 2
 export const MEMORY_LAYER1_EXPANDED_EXCERPT_CHARS = 180
 export const MEMORY_LAYER1_MIN_QUERY_SCORE = 4
@@ -593,11 +593,12 @@ function computeQueryTermWeights(
  * Computes a lightweight lexical + tag relevance score for an active memory entry
  * against the user's first-turn message. Short ASCII tokens use identifier-boundary
  * matching (reusing precompiled regexes) to avoid false positives (e.g. `pr` vs `prompt`),
- * while CJK title hits align with ASCII title weights (`+4`) so core 2-char Chinese domain
- * terms (e.g. `限流`, `发版`, `会话`, `上线`, `去重`) reliably trigger Layer 1 expansion.
+ * while single CJK bigrams score `2.5` on title (`< 4`) so generic 2-char Chinese words
+ * cannot falsely trigger Layer 1 expansion without >= 2 distinct CJK hits, a >= 4-char
+ * ASCII/identifier hit, or an exact tag / memory-ID hit.
  */
 export function scoreMemoryEntryForQuery(
-  entry: Pick<LarkMemoryEntry, 'title' | 'content' | 'tags'>,
+  entry: Pick<LarkMemoryEntry, 'title' | 'content' | 'tags'> & { readonly id?: string },
   terms: MemoryQueryTerms,
   options?: {
     readonly asciiWeights?: ReadonlyMap<string, number>
@@ -605,11 +606,18 @@ export function scoreMemoryEntryForQuery(
     readonly tagWeights?: ReadonlyMap<string, number>
   },
 ): number {
-  if (terms.asciiTokens.length === 0 && terms.cjkBigrams.length === 0) return 0
+  if (!terms.normalizedQuery) return 0
 
   const titleLower = entry.title.toLowerCase()
   const contentLower = entry.content.toLowerCase()
   let score = 0
+
+  const entryIdLower = entry.id?.trim().toLowerCase()
+  if (entryIdLower && entryIdLower.length >= 4 && terms.normalizedQuery.includes(entryIdLower)) {
+    score += 6
+  }
+
+  if (terms.asciiTokens.length === 0 && terms.cjkBigrams.length === 0) return score
 
   for (const rawTag of entry.tags) {
     const tag = rawTag.trim().toLowerCase()
@@ -627,17 +635,19 @@ export function scoreMemoryEntryForQuery(
   for (const token of terms.asciiTokens) {
     const precompiled = terms.asciiTokenRegexes?.get(token)
     const weight = options?.asciiWeights?.get(token) ?? 1
+    const titleWeight = token.length >= 4 ? 4 : 2.5
+    const contentWeight = token.length >= 4 ? 2 : 1.5
     if (matchesAsciiTerm(titleLower, token, precompiled)) {
-      score += 4 * weight
+      score += titleWeight * weight
     } else if (matchesAsciiTerm(contentLower, token, precompiled)) {
-      score += 2 * weight
+      score += contentWeight * weight
     }
   }
 
   for (const gram of terms.cjkBigrams) {
     const weight = options?.cjkWeights?.get(gram) ?? 1
     if (titleLower.includes(gram)) {
-      score += 4 * weight
+      score += 2.5 * weight
     } else if (contentLower.includes(gram)) {
       score += 1.5 * weight
     }

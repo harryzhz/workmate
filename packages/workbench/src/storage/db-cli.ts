@@ -17,8 +17,11 @@ import {
   verifyDbAgainstJson,
   type MigrationVerificationReport,
 } from './legacy-migrator.js'
+import { purgeExpiredPendingAuthMeta } from '../identity/identity-repo.js'
+import { MemoryRepo } from './memory-repo.js'
 import { ObservabilityRepo } from './observability-repo.js'
 import { RuntimeRepo } from './runtime-repo.js'
+import { pruneExpiredSessionDirs, resolveDshSessionsRoot } from './session-disk-pruner.js'
 
 const LOCK_FILENAME = 'bridge.lock'
 
@@ -304,16 +307,34 @@ export function runDbCliCommand(
       const nowMs = Date.now()
       const runtime = new RuntimeRepo(db)
       const prunedSeenMessages = runtime.pruneSeenMessages(nowMs)
+      const prunedTriageScopes = runtime.pruneTriageContextScopes(nowMs - 24 * 60 * 60_000)
+      const prunedManagedSessions = runtime.pruneManagedSessions(nowMs)
+      const memory = new MemoryRepo(db)
+      const prunedHistoricalMemories = memory.pruneHistoricalMemories(90, nowMs)
+      if (prunedHistoricalMemories === 0) {
+        memory.optimizeFts()
+      }
+      const purgedExpiredPendingGrants = purgeExpiredPendingAuthMeta(db, nowMs)
       const config = new ConfigRepo(db, dataDir)
       const observability = new ObservabilityRepo(db, config)
       const observabilityPrune = observability.prune(nowMs)
+      const prunedSessionDirs = pruneExpiredSessionDirs({
+        sessionsRoot: resolveDshSessionsRoot(dataDir),
+        db,
+        nowMs,
+      })
       const compacted = db.compact()
       const integrity = db.integrityCheck()
       return {
         ok: integrity.ok,
         dbPath: writeDbPath,
         prunedSeenMessages,
+        prunedTriageScopes,
+        prunedManagedSessions,
+        prunedHistoricalMemories,
+        purgedExpiredPendingGrants,
         observabilityPrune,
+        prunedSessionDirs,
         beforeBytes: compacted.beforeBytes,
         afterBytes: compacted.afterBytes,
         integrity,

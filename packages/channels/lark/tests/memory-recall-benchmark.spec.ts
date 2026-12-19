@@ -309,7 +309,7 @@ describe('PR-1C: Chinese R&D recall benchmark, DF suppression, anti-starvation &
         tags: ['ratelimit'],
       }),
     ]
-    const matched = selectQueryMatchedMemories(dfCorpus, 'WorkMate 限流')
+    const matched = selectQueryMatchedMemories(dfCorpus, 'WorkMate 限流退避')
     expect(matched[0]?.id).toBe('wm-ratelimit')
 
     // Anti-starvation: 20 zero-recall global feedback entries must NOT starve an exact-workspace project entry
@@ -349,7 +349,7 @@ describe('PR-1C: Chinese R&D recall benchmark, DF suppression, anti-starvation &
       entries: ranked,
       markdownPath: '/tmp/workmate-demo/memory/bot-bench/MEMORY.md',
     })
-    expect(MEMORY_LAYER1_MAX_CHARS).toBe(1600)
+    expect(MEMORY_LAYER1_MAX_CHARS).toBe(2000)
     expect(composed).toBeDefined()
     expect(composed!.includedEntryIds[0]).toBe('pin-1')
     expect(composed!.includedEntryIds).toContain('ws-proj-1')

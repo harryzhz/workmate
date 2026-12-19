@@ -43,6 +43,7 @@ import {
   appendDreamRuleReflectionOutcome,
   buildIngestCutoffSkip,
   buildStageCutoffSkip,
+  cleanupDreamingArtifactsDir,
   computeNextWorkdayMorning,
   extractRuleReflectionSummary,
   formatMemoryStatsBadge,
@@ -1162,5 +1163,26 @@ export async function executeDreamingRun(input: DreamRunExecutionInput): Promise
   } finally {
     mutationTracker?.dispose()
     reminderTracker?.dispose()
+    cleanupDreamingArtifactsDir(host.dataDir, bot.id)
+    if (!scope.isShuttingDown()) {
+      try {
+        const nowMs = Date.now()
+        const prunedHistory = host.store.pruneHistoricalMemories?.(90, nowMs) ?? 0
+        if (prunedHistory === 0) {
+          host.store.optimizeMemoryFts?.()
+        }
+        host.store.pruneManagedSessions?.(nowMs)
+        host.store.purgeExpiredPendingAuthMeta?.(nowMs)
+        host.store.pruneExpiredSessionDirs?.({
+          activeSessionIds: new Set(activeDreamingSessions.keys()),
+          nowMs,
+        })
+        host.store.ensureIncrementalAutoVacuumIfNeeded?.()
+      } catch (err) {
+        host.ctx.logger.warn(
+          `[workmate] off-peak storage maintenance failed for bot ${bot.id}: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
   }
 }

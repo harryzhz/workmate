@@ -23,7 +23,20 @@ import type {
 } from '../types.js'
 import type { BridgeDatabase } from './database.js'
 
-const MAX_MANAGED_SESSIONS = 600
+export const MANAGED_SESSION_DREAM_PROTECT_MS = 72 * 60 * 60_000
+export const INTERNAL_EPHEMERAL_SESSION_TRIGGERS = [
+  'listener',
+  'dreaming',
+  'reminder',
+  'triage',
+  'peer-ask',
+] as const
+
+export function computeMaxManagedSessions(botCount: number): number {
+  const safeBots = Number.isFinite(botCount) ? Math.max(1, Math.floor(botCount)) : 1
+  return Math.max(1_500, safeBots * 200)
+}
+
 const MAX_DREAM_SESSIONS = 100
 const MAX_TRIAGE_SESSIONS = 200
 const MAX_ARCHIVED_REMINDERS = 300
@@ -546,8 +559,9 @@ export class RuntimeRepo {
     return rows.map((r) => this.hydrateManagedSession(r))
   }
 
-  listAllManagedSessions(limit = 600): LarkManagedSession[] {
-    const bounded = Math.max(1, Math.min(Math.floor(limit) || 600, MAX_MANAGED_SESSIONS))
+  listAllManagedSessions(limit = 1_500): LarkManagedSession[] {
+    const maxCap = Math.max(this.resolveMaxManagedSessions(), 10_000)
+    const bounded = Math.max(1, Math.min(Math.floor(limit) || 1_500, maxCap))
     const rows = this.db
       .prepare('SELECT * FROM managed_sessions ORDER BY last_activity_ms DESC LIMIT ?')
       .all(bounded) as Array<{
@@ -1436,19 +1450,76 @@ export class RuntimeRepo {
     }
   }
 
-  private pruneManagedSessions(): void {
+  private resolveMaxManagedSessions(): number {
+    const botCountRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM bots').get() as {
+      cnt?: number
+    }
+    return computeMaxManagedSessions(Number(botCountRow?.cnt ?? 0))
+  }
+
+  /**
+   * Prunes excess `managed_sessions` above `computeMaxManagedSessions(botCount)` while enforcing:
+   * 1. Active (`archived_at_ms IS NULL`) sessions are NEVER evicted.
+   * 2. Non-internal sessions active within the last 72h that have not yet been recorded in
+   *    `dream_session_watermarks` are NEVER evicted.
+   * 3. Archived internal sessions (`listener`/`dreaming`/`reminder`/`triage`/`peer-ask`) are
+   *    evicted first (`last_activity_ms ASC`), then remaining eligible archived sessions.
+   * 4. Evicted sessions cascade-clean orphan `external_session_links` and aged (>72h)
+   *    `dream_session_watermarks` without touching watermarks of recent sessions.
+   */
+  pruneManagedSessions(nowMs = Date.now()): number {
     const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM managed_sessions').get() as {
       cnt?: number
     }
-    const excess = Number(countRow?.cnt ?? 0) - MAX_MANAGED_SESSIONS
-    if (excess <= 0) return
-    this.db
+    const maxSessions = this.resolveMaxManagedSessions()
+    const excess = Number(countRow?.cnt ?? 0) - maxSessions
+    if (excess <= 0) return 0
+
+    const dreamProtectCutoffMs = nowMs - MANAGED_SESSION_DREAM_PROTECT_MS
+    const victims = this.db
       .prepare(
-        `DELETE FROM managed_sessions WHERE session_id IN (
-           SELECT session_id FROM managed_sessions ORDER BY last_activity_ms ASC LIMIT ?
-         )`,
+        `SELECT m.session_id, m.last_activity_ms
+         FROM managed_sessions m
+         WHERE m.archived_at_ms IS NOT NULL
+           AND NOT (
+             m.last_activity_ms >= ?
+             AND COALESCE(m.trigger, '') NOT IN ('listener', 'dreaming', 'reminder', 'triage', 'peer-ask')
+             AND NOT EXISTS (
+               SELECT 1 FROM dream_session_watermarks w WHERE w.session_id = m.session_id
+             )
+           )
+         ORDER BY
+           CASE
+             WHEN COALESCE(m.trigger, '') IN ('listener', 'dreaming', 'reminder', 'triage', 'peer-ask')
+               THEN 0
+             ELSE 1
+           END ASC,
+           m.last_activity_ms ASC
+         LIMIT ?`,
       )
-      .run(excess)
+      .all(dreamProtectCutoffMs, excess) as Array<{ session_id: string; last_activity_ms: number }>
+
+    if (victims.length === 0) return 0
+
+    return this.db.transaction(() => {
+      const delManaged = this.db.prepare('DELETE FROM managed_sessions WHERE session_id = ?')
+      const delExternal = this.db.prepare('DELETE FROM external_session_links WHERE session_id = ?')
+      const delWatermark = this.db.prepare(
+        'DELETE FROM dream_session_watermarks WHERE session_id = ?',
+      )
+      let removed = 0
+      for (const victim of victims) {
+        const res = delManaged.run(victim.session_id)
+        if (Number(res.changes ?? 0) > 0) {
+          removed += 1
+          delExternal.run(victim.session_id)
+          if (Number(victim.last_activity_ms) < dreamProtectCutoffMs) {
+            delWatermark.run(victim.session_id)
+          }
+        }
+      }
+      return removed
+    })
   }
 
   private pruneDreamSessions(): void {

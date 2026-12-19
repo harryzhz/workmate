@@ -46,7 +46,7 @@ export const Config: z<Partial<LarkBridgeConfig>, LarkBridgeConfig> = z.object({
   dataDir: z.string().default(''),
   publicBaseUrl: z.string().default(''),
   idleSweepIntervalMs: z.number().min(0).default(5 * 60_000),
-  maxAuditEvents: z.number().min(20).max(10_000).default(2000),
+  maxAuditEvents: z.number().min(20).max(50_000).default(10_000),
   autoInstallCliAndSkill: z.boolean().default(true),
   syncGlobalCliAndSkill: z.boolean(),
   maxConcurrentTurnsPerRuntime: z.number().min(0).max(32).default(3),

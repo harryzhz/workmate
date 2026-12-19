@@ -911,6 +911,15 @@ export class LarkBridgeManager {
         `[workmate] historical session reconciliation warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
+    queueMicrotask(() => {
+      if (this.disposed || this.store.isOpen === false) return
+      this.triage.context.prunePersisted()
+      try {
+        this.store.purgeExpiredPendingAuthMeta?.()
+      } catch {
+        // Best-effort startup cleanup.
+      }
+    })
 
     if (this.config.idleSweepIntervalMs > 0) {
       this.idleTimer = setInterval(
@@ -934,6 +943,8 @@ export class LarkBridgeManager {
             .finally(() => {
               if (this.disposed || this.store.isOpen === false) return
               try {
+                this.triage.context.prunePersisted()
+                this.store.purgeExpiredPendingAuthMeta?.()
                 this.store.pruneOldPeerCollabEvents?.(
                   Date.now() - DEFAULT_PEER_COLLAB_RETENTION_MS,
                 )

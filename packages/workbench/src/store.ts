@@ -59,7 +59,9 @@ import {
   BridgeDatabase,
   DB_FILENAME,
   ensureWorkmateDbFilename,
+  type AutoVacuumInfo,
   type DatabasePerfSnapshot,
+  type EnsureIncrementalAutoVacuumResult,
   type IntegrityCheckResult,
   type StorageStats,
   type WalCheckpointMode,
@@ -74,6 +76,7 @@ import {
   type MemoryFacets,
   type MemoryPageResult,
   type MemoryQueryOptions,
+  type MemorySupersedeManyOutcome,
   type MemorySupersedeOutcome,
   type MemoryUpdateInput,
   type MemoryUpsertInput,
@@ -92,7 +95,13 @@ import {
   type RecordPeerCollabEventInput,
   type SummarizePeerCollabOptions,
 } from './storage/peer-collab-repo.js'
+import { purgeExpiredPendingAuthMeta } from './identity/identity-repo.js'
 import { RuntimeRepo } from './storage/runtime-repo.js'
+import {
+  pruneExpiredSessionDirs,
+  resolveDshSessionsRoot,
+  type PruneExpiredSessionDirsResult,
+} from './storage/session-disk-pruner.js'
 import { TelemetryRepo } from './storage/telemetry-repo.js'
 import { TopicBoardRepo } from './storage/topic-board-repo.js'
 import { TopicRepo } from './storage/topic-repo.js'
@@ -137,7 +146,7 @@ export class LarkBridgeStore {
 
   constructor(
     private readonly dataDir: string,
-    maxAuditEvents = 2000,
+    maxAuditEvents = 10_000,
   ) {
     ensureWorkmateDbFilename(dataDir)
     this.lastMigrationReport = migrateLegacyJsonToSqlite(dataDir, {
@@ -203,6 +212,40 @@ export class LarkBridgeStore {
     readonly truncateAboveBytes?: number
   }): WalCheckpointResult {
     return this.db.checkpointWal(options)
+  }
+
+  getAutoVacuumInfo(): AutoVacuumInfo {
+    return this.db.getAutoVacuumInfo()
+  }
+
+  ensureIncrementalAutoVacuumIfNeeded(
+    minFreelistBytes?: number,
+  ): EnsureIncrementalAutoVacuumResult {
+    return this.db.ensureIncrementalAutoVacuumIfNeeded(minFreelistBytes)
+  }
+
+  pruneManagedSessions(nowMs = Date.now()): number {
+    return this.runtimeRepo.pruneManagedSessions(nowMs)
+  }
+
+  purgeExpiredPendingAuthMeta(nowMs = Date.now()): number {
+    return purgeExpiredPendingAuthMeta(this.db, nowMs)
+  }
+
+  pruneExpiredSessionDirs(
+    options: {
+      readonly activeSessionIds?: ReadonlySet<string>
+      readonly nowMs?: number
+      readonly internalTtlMs?: number
+      readonly humanTtlMs?: number
+      readonly maxDeletePerRun?: number
+    } = {},
+  ): PruneExpiredSessionDirsResult {
+    return pruneExpiredSessionDirs({
+      sessionsRoot: resolveDshSessionsRoot(this.dataDir),
+      db: this.db,
+      ...options,
+    })
   }
 
   getDatabasePerfSnapshot(): DatabasePerfSnapshot {
@@ -812,6 +855,13 @@ export class LarkBridgeStore {
     return this.memoryRepo.get(id)
   }
 
+  getMemoryEntries(ids: readonly string[]): {
+    readonly entries: readonly LarkMemoryEntry[]
+    readonly missingIds: readonly string[]
+  } {
+    return this.memoryRepo.getMany(ids)
+  }
+
   listMemoryPredecessors(entryId: string): LarkMemoryEntry[] {
     return this.memoryRepo.listPredecessors(entryId)
   }
@@ -873,6 +923,22 @@ export class LarkBridgeStore {
     nowMs = Date.now(),
   ): MemorySupersedeOutcome | undefined {
     return this.memoryRepo.supersede(oldId, input, nowMs)
+  }
+
+  supersedeMemoryEntries(
+    oldIds: readonly string[],
+    input: Parameters<MemoryRepo['supersedeMany']>[1],
+    nowMs = Date.now(),
+  ): MemorySupersedeManyOutcome {
+    return this.memoryRepo.supersedeMany(oldIds, input, nowMs)
+  }
+
+  pruneHistoricalMemories(retentionDays = 90, nowMs = Date.now()): number {
+    return this.memoryRepo.pruneHistoricalMemories(retentionDays, nowMs)
+  }
+
+  optimizeMemoryFts(): void {
+    this.memoryRepo.optimizeFts()
   }
 
   archiveMemoryEntry(id: string, reason?: string, nowMs = Date.now()): LarkMemoryEntry | undefined {

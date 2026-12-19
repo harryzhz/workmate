@@ -275,7 +275,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
         lastVerifiedAtMs: now,
         recallCount: 0,
       },
-      ...Array.from({ length: 18 }, (_, i) => ({
+      ...Array.from({ length: 28 }, (_, i) => ({
         id: `mem-item${String(i).padStart(6, '0')}`,
         botId: 'bot-scale',
         scope: 'bot' as const,

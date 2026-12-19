@@ -19,6 +19,7 @@ import { InboundPayloadHydrator } from './inbound/payload-hydrator.js'
 import {
   inferIgnoredTrigger,
   shouldAuditIgnoredDecision,
+  shouldRecordIgnoredAuditDetail,
   shouldRecordIgnoredGroupContext,
 } from './inbound/ignore-policy.js'
 import { mergeOriginHuman } from './inbound/origin-human.js'
@@ -481,13 +482,15 @@ export class InboundPipeline {
         ...senderMeta,
         kind: 'ignored',
       })
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: msg.chatId,
-        traceId,
-        kind: 'ignored',
-        summary: `规则过滤（${reason}）`,
-      })
+      if (shouldRecordIgnoredAuditDetail(msg, reason)) {
+        this.host.store.recordEvent({
+          botId: bot.id,
+          chatId: msg.chatId,
+          traceId,
+          kind: 'ignored',
+          summary: `规则过滤（${reason}）`,
+        })
+      }
     }
   }
 

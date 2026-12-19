@@ -654,11 +654,11 @@ describe('PR-2D: Migration 025, 15–90d in-place Compaction, SQL Pushdown parit
         }
       }
 
-      const cutoff14dMs = startOfLocalDayMs(nowMs - 14 * DAY_MS)
+      const cutoff3dMs = startOfLocalDayMs(nowMs - 3 * DAY_MS)
       const recentCountBefore = (
         db
           .prepare('SELECT COUNT(*) AS cnt FROM telemetry_usage_events WHERE timestamp_ms >= ?')
-          .get(cutoff14dMs) as { cnt: number }
+          .get(cutoff3dMs) as { cnt: number }
       ).cnt
       const errorRowsBefore = (
         db
@@ -669,17 +669,17 @@ describe('PR-2D: Migration 025, 15–90d in-place Compaction, SQL Pushdown parit
           .get() as { cnt: number }
       ).cnt
 
-      // Execute first prune (deletes >90d expired row + compacts 15-90d clean multi-step llm_steps)
+      // Execute first prune (deletes >90d expired row + compacts 4-90d clean multi-step llm_steps)
       const firstPrune = repo.prune(nowMs)
       expect(firstPrune.deletedOldEvents).toBe(1)
-      expect(firstPrune.compactedGroups).toBe(15) // 5 historical days x 3 multi-step sessions/day
-      expect(firstPrune.compactedRowsRemoved).toBe(60) // 5 days x ((6-1) + (5-1) + (4-1)) = 60
+      expect(firstPrune.compactedGroups).toBe(21) // 3 days (5,10,13) x 2 + 5 historical days x 3 = 21
+      expect(firstPrune.compactedRowsRemoved).toBe(75) // 3*((4-1)+(3-1))=15 + 5*((6-1)+(5-1)+(4-1))=60
 
-      // Recent 14 days are 100% untouched (no compact IDs, exact row count preserved)
+      // Recent 3 days (days 0, 2) are 100% untouched (no compact IDs, exact row count preserved)
       const recentCountAfter = (
         db
           .prepare('SELECT COUNT(*) AS cnt FROM telemetry_usage_events WHERE timestamp_ms >= ?')
-          .get(cutoff14dMs) as { cnt: number }
+          .get(cutoff3dMs) as { cnt: number }
       ).cnt
       expect(recentCountAfter).toBe(recentCountBefore)
       const recentCompacted = (
@@ -688,7 +688,7 @@ describe('PR-2D: Migration 025, 15–90d in-place Compaction, SQL Pushdown parit
             `SELECT COUNT(*) AS cnt FROM telemetry_usage_events
              WHERE timestamp_ms >= ? AND id LIKE '${COMPACT_LLM_STEP_ID_PREFIX}%'`,
           )
-          .get(cutoff14dMs) as { cnt: number }
+          .get(cutoff3dMs) as { cnt: number }
       ).cnt
       expect(recentCompacted).toBe(0)
 
@@ -709,8 +709,8 @@ describe('PR-2D: Migration 025, 15–90d in-place Compaction, SQL Pushdown parit
           `SELECT id, step_count FROM telemetry_usage_events WHERE id LIKE '${COMPACT_LLM_STEP_ID_PREFIX}%'`,
         )
         .all() as Array<{ id: string; step_count: number }>
-      expect(compactedRows.length).toBe(15)
-      expect(compactedRows.every((r) => Number(r.step_count) >= 4)).toBe(true)
+      expect(compactedRows.length).toBe(21)
+      expect(compactedRows.every((r) => Number(r.step_count) >= 3)).toBe(true)
 
       // Verify 0 drift across ALL 20 window x filter combinations!
       for (const window of windows) {
