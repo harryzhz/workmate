@@ -909,7 +909,9 @@ describe('PR-2D: Migration 025, 15–90d in-place Compaction, SQL Pushdown parit
           })
           const refErrors = buildErrorBreakdown(curRows)
           const refBotStats = buildBotStatsMap(curRows)
-          const refChatRanking = buildChatRanking(config, curRows, resolver)
+          const refChatRanking = buildChatRanking(config, curRows, resolver, undefined, {
+            mergeByChatId: !c.botId,
+          })
           const refSenderRanking = buildSenderRanking(config, curRows, resolver)
           const refSenderFilterOptions = buildSenderFilterOptions(
             unfilteredCur,

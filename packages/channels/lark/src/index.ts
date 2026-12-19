@@ -150,6 +150,7 @@ export {
 } from './lark-logger.js'
 export {
   LarkBotTransport,
+  MAX_SDK_ERRORS,
   type CardActionEvent,
   type CardActionResult,
   type CreateLarkChatTabInput,

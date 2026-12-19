@@ -541,6 +541,25 @@ export class TopicRepo {
     return this.getTopic(chatId, topicAnchor)
   }
 
+  updateOwnerBotId(
+    rawChatId: string,
+    rawTopicAnchor: string,
+    rawOwnerBotId: string,
+  ): ChatTopicRecord | undefined {
+    const chatId = rawChatId.trim()
+    const topicAnchor = rawTopicAnchor.trim()
+    const ownerBotId = rawOwnerBotId.trim()
+    if (!chatId || !topicAnchor || !ownerBotId) return undefined
+    this.db
+      .prepare(
+        `UPDATE chat_topics
+            SET owner_bot_id = ?
+          WHERE chat_id = ? AND topic_anchor = ?`,
+      )
+      .run(ownerBotId, chatId, topicAnchor)
+    return this.getTopic(chatId, topicAnchor)
+  }
+
   updateReactionState(
     rawChatId: string,
     rawTopicAnchor: string,

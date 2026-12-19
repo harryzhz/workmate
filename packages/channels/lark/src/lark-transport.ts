@@ -213,6 +213,7 @@ const MAX_OBSERVED_BOTS_PER_CHAT = 200
 const SENT_MESSAGE_TTL_MS = 10 * 60_000
 const MAX_SENT_MESSAGE_CACHE = 500
 const MAX_ACK_SAMPLES = 100
+export const MAX_SDK_ERRORS = 100
 const SPLIT_BRAIN_STARTUP_GRACE_MS = 5_000
 
 function setBoundedCacheEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -337,12 +338,20 @@ export class LarkBotTransport {
 
   private recordSdkErrorCode(code: string, hint?: string): void {
     const prev = this.sdkErrors.get(code)
+    if (prev) {
+      this.sdkErrors.delete(code)
+    }
     this.sdkErrors.set(code, {
       code,
       count: (prev?.count ?? 0) + 1,
       lastAtMs: Date.now(),
       ...(hint ? { hint } : prev?.hint ? { hint: prev.hint } : {}),
     })
+    while (this.sdkErrors.size > MAX_SDK_ERRORS) {
+      const oldest = this.sdkErrors.keys().next().value
+      if (oldest === undefined) break
+      this.sdkErrors.delete(oldest)
+    }
   }
 
   getCardCallbackStatus(): LarkCardCallbackStatus | undefined {

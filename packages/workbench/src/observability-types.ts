@@ -235,6 +235,7 @@ export interface ObservabilityChatRow {
   readonly key: string
   readonly botId: string
   readonly botName: string
+  readonly botIds?: readonly string[]
   readonly chatId: string
   readonly chatName: string
   readonly chatType: 'group' | 'p2p' | 'internal'

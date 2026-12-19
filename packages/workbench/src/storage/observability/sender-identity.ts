@@ -357,3 +357,56 @@ export function createSenderIdentityResolver(
 
   return { resolve, resolveKnownById }
 }
+
+/**
+ * Collects all known sender identifiers belonging to locally managed WorkMate bots
+ * (`bot.id`, `bot.larkAppId`, live `botOpenId`, plus any `unionId` mapped from those
+ * IDs in `telemetry_sender_profiles`). External alert/webhook bots are intentionally
+ * NOT included so alert triggers remain visible in `senderRanking`.
+ */
+export function collectManagedBotSenderIds(
+  bots: ReturnType<ConfigRepo['listBots']>,
+  profiles: readonly TelemetrySenderProfileRecord[],
+  extraOpenIds?: Iterable<string>,
+): Set<string> {
+  const ids = new Set<string>()
+  for (const bot of bots) {
+    const id = bot.id.trim()
+    const appId = bot.larkAppId.trim()
+    if (id) ids.add(id)
+    if (appId) ids.add(appId)
+  }
+  if (extraOpenIds) {
+    for (const raw of extraOpenIds) {
+      const clean = raw?.trim()
+      if (clean) ids.add(clean)
+    }
+  }
+  for (const p of profiles) {
+    const openId = p.openId.trim()
+    const unionId = p.unionId?.trim()
+    if (openId && unionId && ids.has(openId)) {
+      ids.add(unionId)
+    }
+  }
+  return ids
+}
+
+/**
+ * Returns true when an event originates from local peer-to-peer bot collaboration
+ * (`trigger === 'peer-collab'`) or directly from a locally managed bot's app/open/union ID.
+ */
+export function isManagedPeerBotSender(
+  row: { readonly trigger?: string; readonly sender_id?: string },
+  resolved: Pick<ResolvedSenderIdentity, 'senderId' | 'rawOpenId'> | null,
+  managedBotIds: ReadonlySet<string>,
+): boolean {
+  if (row.trigger?.trim() === 'peer-collab') return true
+  const rawId = row.sender_id?.trim() ?? ''
+  if (rawId && managedBotIds.has(rawId)) return true
+  if (resolved) {
+    if (resolved.rawOpenId && managedBotIds.has(resolved.rawOpenId)) return true
+    if (resolved.senderId && managedBotIds.has(resolved.senderId)) return true
+  }
+  return false
+}

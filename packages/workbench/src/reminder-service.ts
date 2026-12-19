@@ -48,6 +48,11 @@ import {
   findSessionIdForReminder,
   resolveReminderOrigin,
 } from './reminders/origin-resolver.js'
+import {
+  fetchReminderRecentSnapshot,
+  formatReminderRecentSnapshot,
+  type ReminderRecentMessagesFetcher,
+} from './reminders/recent-snapshot.js'
 import type { RuntimeCatalog } from './runtime-catalog.js'
 import {
   buildRuntimeConcurrencyKey,
@@ -58,10 +63,11 @@ import type { LarkBridgeStore } from './store.js'
 import { LARK_ORIGIN_RECORD_TYPE } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
-export { parseReminderTargetIso }
+export { formatReminderRecentSnapshot, parseReminderTargetIso }
 
 const SWEEP_INTERVAL_MS = 30_000
 const MAX_CONCURRENT_REMINDERS = 3
+export const REMINDER_BACKGROUND_PROMOTE_WAIT_MS = 3 * 60_000
 
 export interface CreateReminderInput {
   readonly sessionId?: string
@@ -138,6 +144,7 @@ export interface ReminderServiceHost {
     readonly displayName?: string
   }): { readonly unionId?: string; readonly displayName?: string }
   resolveMemberName?(botId: string, chatId: string, openId: string): Promise<string | undefined>
+  listRecentMessages?: ReminderRecentMessagesFetcher
   runTurn(agent: Agent, content: ContentBlock[]): Promise<string>
   sendOriginCard(
     origin: LarkReminderOrigin,
@@ -1351,9 +1358,13 @@ export class ProactiveReminderService {
     let runtimeLease: ConcurrencyLease | undefined
     try {
       if (this.host.runtimeLimiter) {
+        const reminderPriority = item.urgency === 'high' ? 'interactive' : 'background'
         runtimeLease = await this.host.runtimeLimiter.acquire({
           runtimeKey,
-          priority: 'background',
+          priority: reminderPriority,
+          ...(reminderPriority === 'background'
+            ? { maxBackgroundWaitMs: REMINDER_BACKGROUND_PROMOTE_WAIT_MS }
+            : {}),
           ...(this.host.shutdownSignal ? { signal: this.host.shutdownSignal } : {}),
           isAborted: () => this.scope.isShuttingDown(),
         })
@@ -1361,8 +1372,17 @@ export class ProactiveReminderService {
           return this.readReminderForShutdown(item)
         }
       }
+      const recentSnapshot = await fetchReminderRecentSnapshot(
+        this.host.listRecentMessages,
+        bot.id,
+        item.origin,
+      )
+      if (this.isShutdownInterruption()) {
+        return this.readReminderForShutdown(item)
+      }
+      const turnPrompt = recentSnapshot ? `${prompt}\n\n${recentSnapshot}` : prompt
       const execStartedMs = Date.now()
-      const replyText = await this.host.runTurn(handle.agent, [{ type: 'text', text: prompt }])
+      const replyText = await this.host.runTurn(handle.agent, [{ type: 'text', text: turnPrompt }])
       if (this.isShutdownInterruption()) {
         return this.readReminderForShutdown(item)
       }

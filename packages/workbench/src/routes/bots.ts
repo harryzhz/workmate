@@ -8,6 +8,7 @@ import {
 import type { LarkBridgeManager } from '../bridge-manager.js'
 import { DreamingAlreadyRunningError } from '../dreaming-service.js'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
+import { inspectChatTopicSurfaceState } from '../topics/topic-surface-state.js'
 import type { GeneratePromptInput, PromptGenerationTarget } from '../prompt-generator-service.js'
 import {
   requireDestructiveAdminCliApproval,
@@ -481,6 +482,21 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
     },
     handler: async ({ manager, params }) => {
       const botId = params.botId!
+      const boardsOwnedByBot = manager.store.topicBoardRepo?.listBoards?.(botId) ?? []
+      if (boardsOwnedByBot.length > 0 && manager.topicBoard) {
+        for (const board of boardsOwnedByBot) {
+          const nextSurface = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
+          if (
+            !nextSurface.anyBoardEnabled &&
+            (board.boardMessageId || (board.pinnedMode && board.pinnedMode !== 'none'))
+          ) {
+            await manager.topicBoard.unpinBoard?.(board.chatId, botId).catch(() => {})
+          }
+          if (!nextSurface.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
+            await manager.topicBoard.removeChatTab?.(board.chatId, botId).catch(() => {})
+          }
+        }
+      }
       const existed = manager.store.deleteBot(botId)
       await manager.syncBot(botId)
       manager.sessionViewer?.invalidateAccess()

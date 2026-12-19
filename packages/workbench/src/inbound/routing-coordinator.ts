@@ -153,6 +153,8 @@ export function applyPinnedBindingRuntime(
   return bound.routeKey === acquiredRouteKey ? bound : { ...bound, routeKey: acquiredRouteKey }
 }
 
+export const MAX_TIER_TARGET_COOLDOWNS = 256
+
 /**
  * Coordinates rule-based routing decisions, Smart Triage evaluation, quick-reply
  * handoffs, and 3-tier weighted runtime routing with failure cooldowns.
@@ -289,8 +291,21 @@ export class TurnRoutingCoordinator {
     model?: string,
     now = Date.now(),
   ): void {
+    for (const [existingKey, until] of this.tierTargetCooldowns) {
+      if (now >= until) {
+        this.tierTargetCooldowns.delete(existingKey)
+      }
+    }
     const key = tierTargetCooldownKey(agentPreset, runtimeProfileId, model)
+    if (this.tierTargetCooldowns.has(key)) {
+      this.tierTargetCooldowns.delete(key)
+    }
     this.tierTargetCooldowns.set(key, now + TIER_TARGET_COOLDOWN_MS)
+    while (this.tierTargetCooldowns.size > MAX_TIER_TARGET_COOLDOWNS) {
+      const oldest = this.tierTargetCooldowns.keys().next().value
+      if (oldest === undefined) break
+      this.tierTargetCooldowns.delete(oldest)
+    }
   }
 
   isTierTargetInCooldown(target: TierRoutingTarget, now = Date.now()): boolean {

@@ -225,6 +225,8 @@ export interface WindowTotals {
   cacheWriteTokens: number
   reasoningTokens: number
   totalTokens: number
+  /** Tokens from background/triage workloads (`record_kind = 'triage'` or `trigger IN ('dreaming', 'triage')`). */
+  backgroundTokens: number
   triageTotal: number
   triageSilent: number
   triageQuickReply: number
@@ -260,6 +262,7 @@ export function emptyWindowTotals(): WindowTotals {
     cacheWriteTokens: 0,
     reasoningTokens: 0,
     totalTokens: 0,
+    backgroundTokens: 0,
     triageTotal: 0,
     triageSilent: 0,
     triageQuickReply: 0,
@@ -293,6 +296,9 @@ export function accumulateRow(target: WindowTotals, row: RawUsageEventRow): void
   target.cacheWriteTokens += cwTok
   target.reasoningTokens += rTok
   target.totalTokens += totTok
+  if (row.record_kind === 'triage' || row.trigger === 'dreaming' || row.trigger === 'triage') {
+    target.backgroundTokens += totTok
+  }
   target.toolCalls += row.tool_calls || 0
   target.toolErrors += row.tool_errors || 0
 

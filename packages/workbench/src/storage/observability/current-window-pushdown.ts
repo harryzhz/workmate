@@ -38,7 +38,9 @@ import {
   type WideAggRow,
 } from './current-window-queries.js'
 import {
+  collectManagedBotSenderIds,
   createSenderIdentityResolver,
+  isManagedPeerBotSender,
   isReadableSenderName,
   type ResolvedSenderIdentity,
   type SenderIdentityResolver,
@@ -78,6 +80,7 @@ export interface CurrentWindowPushdownInput {
   readonly senderId: string
   readonly profiles: readonly TelemetrySenderProfileRecord[]
   readonly bots: ReturnType<ConfigRepo['listBots']>
+  readonly managedBotSenderIds?: ReadonlySet<string>
 }
 
 export interface CurrentWindowPushdownBotStats {
@@ -173,6 +176,9 @@ interface BotStatsAcc {
 
 interface ChatAcc {
   botId: string
+  botIds: Set<string>
+  botTokens: Map<string, number>
+  botActivity: Map<string, number>
   chatId: string
   chatType: 'group' | 'p2p' | 'internal'
   peerName: string
@@ -536,6 +542,9 @@ function accumulateWindowTotalsRow(current: WindowTotals, row: WideAggRow, m: Wi
   current.cacheWriteTokens += m.cwTok
   current.reasoningTokens += m.rTok
   current.totalTokens += m.effTot
+  if (m.kind === 'triage' || row.trigger === 'dreaming' || row.trigger === 'triage') {
+    current.backgroundTokens += m.effTot
+  }
   current.toolCalls += m.toolCalls
   current.toolErrors += m.toolErrors
 
@@ -728,11 +737,13 @@ function accumulateChatRankingRow(
   m: WideRowMetrics,
   chatCtx: ChatResolutionContext,
   resolvedSender: ResolvedSenderIdentity | null,
+  mergeByChatId: boolean,
 ): void {
   if (!row.chat_id || !row.bot_id || row.bot_id === 'system') return
-  const key = buildGroupKey(row.bot_id, row.chat_id)
+  const groupKey = buildGroupKey(row.bot_id, row.chat_id)
+  const key = mergeByChatId ? row.chat_id : groupKey
   const isKnownGroup = Boolean(
-    chatCtx.groupsByKey.has(key) || chatCtx.groupNameByChatId.has(row.chat_id),
+    chatCtx.groupsByKey.has(groupKey) || chatCtx.groupNameByChatId.has(row.chat_id),
   )
   const inferredType: 'group' | 'p2p' | 'internal' =
     isInternalChatId(row.chat_id) || row.chat_type === 'internal'
@@ -742,6 +753,9 @@ function accumulateChatRankingRow(
         : 'group'
   const cCur = chatAcc.get(key) ?? {
     botId: row.bot_id,
+    botIds: new Set<string>(),
+    botTokens: new Map<string, number>(),
+    botActivity: new Map<string, number>(),
     chatId: row.chat_id,
     chatType: inferredType,
     peerName: '',
@@ -760,6 +774,7 @@ function accumulateChatRankingRow(
     latencyCount: 0,
     lastActiveMs: 0,
   }
+  cCur.botIds.add(row.bot_id)
   if (inferredType === 'internal') {
     cCur.chatType = 'internal'
   } else if (inferredType === 'p2p' && cCur.chatType === 'group' && !isKnownGroup) {
@@ -773,6 +788,9 @@ function accumulateChatRankingRow(
     }
   }
   cCur.totalTokens += m.rawTot
+  if (m.rawTot > 0) {
+    cCur.botTokens.set(row.bot_id, (cCur.botTokens.get(row.bot_id) ?? 0) + m.rawTot)
+  }
   cCur.inputTokens += m.inTok
   cCur.cacheReadTokens += m.crTok
   cCur.cacheWriteTokens += m.cwTok
@@ -782,13 +800,16 @@ function accumulateChatRankingRow(
   cCur.lastActiveMs = Math.max(cCur.lastActiveMs, m.maxTs)
   if (m.kind === 'inbound' && m.outcome !== 'ignored') {
     cCur.inbound += m.cnt
+    cCur.botActivity.set(row.bot_id, (cCur.botActivity.get(row.bot_id) ?? 0) + m.cnt)
   } else if (m.kind === 'turn' || m.kind === 'proactive') {
     if (m.outcome === 'replied' || m.outcome === 'quick_reply' || m.outcome === 'completed') {
       cCur.replied += m.cnt
+      cCur.botActivity.set(row.bot_id, (cCur.botActivity.get(row.bot_id) ?? 0) + m.cnt)
       cCur.latencySum += m.turnLatSum
       cCur.latencyCount += m.turnLatCnt
     } else if (m.outcome === 'error') {
       cCur.errors += m.cnt
+      cCur.botActivity.set(row.bot_id, (cCur.botActivity.get(row.bot_id) ?? 0) + m.cnt)
     }
   }
   chatAcc.set(key, cCur)
@@ -800,8 +821,10 @@ function accumulateSenderRankingRow(
   m: WideRowMetrics,
   botsById: ChatResolutionContext['botsById'],
   resolvedSender: ResolvedSenderIdentity | null,
+  managedBotSenderIds: ReadonlySet<string>,
 ): void {
   if (!resolvedSender) return
+  if (isManagedPeerBotSender(row, resolvedSender, managedBotSenderIds)) return
   const sCur = senderAcc.get(resolvedSender.senderId) ?? {
     senderId: resolvedSender.senderId,
     senderName: resolvedSender.senderName,
@@ -872,6 +895,10 @@ function accumulateWideRows(
   acc: PushdownAccumulators,
   chatCtx: ChatResolutionContext,
   senderResolver: SenderIdentityResolver,
+  options: {
+    readonly mergeByChatId: boolean
+    readonly managedBotSenderIds: ReadonlySet<string>
+  },
 ): void {
   for (const row of wideRows) {
     if (Number(row.has_listener_step) === 1) acc.hasDirectListenerSteps = true
@@ -884,8 +911,22 @@ function accumulateWideRows(
     accumulateTriggerRow(acc, row, m)
     // Error breakdown is handled selectively by queryErrorBreakdownSql when acc.hasErrorRows is true
     accumulateBotStatsRow(acc.botStatsAcc, row, m)
-    accumulateChatRankingRow(acc.chatAcc, row, m, chatCtx, resolvedSender)
-    accumulateSenderRankingRow(acc.senderAcc, row, m, chatCtx.botsById, resolvedSender)
+    accumulateChatRankingRow(
+      acc.chatAcc,
+      row,
+      m,
+      chatCtx,
+      resolvedSender,
+      options.mergeByChatId,
+    )
+    accumulateSenderRankingRow(
+      acc.senderAcc,
+      row,
+      m,
+      chatCtx.botsById,
+      resolvedSender,
+      options.managedBotSenderIds,
+    )
   }
 }
 
@@ -895,6 +936,10 @@ function streamExactSessionCounts(
   senderFilter: SqlSenderFilter | undefined,
   senderResolver: SenderIdentityResolver,
   acc: PushdownAccumulators,
+  options: {
+    readonly mergeByChatId: boolean
+    readonly managedBotSenderIds: ReadonlySet<string>
+  },
 ): Set<string>[] {
   const { db, fromMs, toMs, spec, botId, chatId } = input
   const seriesSessionSets: Set<string>[] = Array.from(
@@ -934,7 +979,8 @@ function streamExactSessionCounts(
       if (rowBotId && rowBotId !== 'system') {
         acc.botStatsAcc.get(rowBotId)?.sessions.add(sessionId)
         if (rowChatId) {
-          acc.chatAcc.get(buildGroupKey(rowBotId, rowChatId))?.sessions.add(sessionId)
+          const chatKey = options.mergeByChatId ? rowChatId : buildGroupKey(rowBotId, rowChatId)
+          acc.chatAcc.get(chatKey)?.sessions.add(sessionId)
         }
       }
       if (rowSenderId || rowSenderName) {
@@ -944,7 +990,14 @@ function streamExactSessionCounts(
           sender_name: rowSenderName,
           sender_type: rowSenderType,
         })
-        if (resolved) {
+        if (
+          resolved &&
+          !isManagedPeerBotSender(
+            { trigger: effTrigger, sender_id: rowSenderId },
+            resolved,
+            options.managedBotSenderIds,
+          )
+        ) {
           acc.senderAcc.get(resolved.senderId)?.sessions.add(sessionId)
         }
       }
@@ -1173,8 +1226,19 @@ function finalizeBotStatsMap(
   return botStats
 }
 
+function resolvePrimaryChatBotId(v: ChatAcc): string {
+  if (v.botIds.size <= 1) return v.botId
+  return [...v.botIds].sort(
+    (a, b) =>
+      (v.botTokens.get(b) ?? 0) - (v.botTokens.get(a) ?? 0) ||
+      (v.botActivity.get(b) ?? 0) - (v.botActivity.get(a) ?? 0) ||
+      a.localeCompare(b),
+  )[0]!
+}
+
 function resolveChatDisplayInfo(
-  key: string,
+  groupKey: string,
+  primaryBotId: string,
   v: ChatAcc,
   config: ConfigRepo,
   chatCtx: ChatResolutionContext,
@@ -1183,19 +1247,19 @@ function resolveChatDisplayInfo(
   if (v.chatType === 'p2p') {
     const peerName =
       v.peerName ||
-      targetResolver?.resolveChatTarget(v.botId, v.chatId, { chatType: 'p2p' }).userName
+      targetResolver?.resolveChatTarget(primaryBotId, v.chatId, { chatType: 'p2p' }).userName
     return {
       resolvedType: 'p2p',
       resolvedName: peerName ? `私聊 · ${peerName}` : '私聊',
     }
   }
-  const grp = chatCtx.groupsByKey.get(key)
-  const disc = chatCtx.discovered.get(key)
+  const grp = chatCtx.groupsByKey.get(groupKey)
+  const disc = chatCtx.discovered.get(groupKey)
   const directGroupName =
     (isReadableChatName(grp?.chatName, v.chatId) ? grp!.chatName.trim() : undefined) ||
     (isReadableChatName(disc?.name, v.chatId) ? disc!.name.trim() : undefined) ||
     (() => {
-      const direct = config.resolveChatName(v.botId, v.chatId)
+      const direct = config.resolveChatName(primaryBotId, v.chatId)
       return isReadableChatName(direct, v.chatId) ? direct!.trim() : undefined
     })() ||
     chatCtx.groupNameByChatId.get(v.chatId)
@@ -1203,7 +1267,7 @@ function resolveChatDisplayInfo(
     return { resolvedType: 'group', resolvedName: directGroupName }
   }
   if (targetResolver) {
-    const target = targetResolver.resolveChatTarget(v.botId, v.chatId)
+    const target = targetResolver.resolveChatTarget(primaryBotId, v.chatId)
     return { resolvedType: target.chatType, resolvedName: formatChatDisplayName(target) }
   }
   return { resolvedType: 'group', resolvedName: '未命名群聊' }
@@ -1213,6 +1277,7 @@ function finalizeChatRanking(
   chatAcc: ReadonlyMap<string, ChatAcc>,
   config: ConfigRepo,
   chatCtx: ChatResolutionContext,
+  mergeByChatId: boolean,
   targetResolver?: ChatTargetResolver,
 ): ObservabilityChatRow[] {
   return [...chatAcc.entries()]
@@ -1225,9 +1290,12 @@ function finalizeChatRanking(
     )
     .slice(0, 16)
     .map(([key, v]) => {
-      const bot = chatCtx.botsById.get(v.botId)
+      const primaryBotId = resolvePrimaryChatBotId(v)
+      const bot = chatCtx.botsById.get(primaryBotId)
+      const groupKey = buildGroupKey(primaryBotId, v.chatId)
       const { resolvedType, resolvedName } = resolveChatDisplayInfo(
-        key,
+        groupKey,
+        primaryBotId,
         v,
         config,
         chatCtx,
@@ -1235,8 +1303,9 @@ function finalizeChatRanking(
       )
       return {
         key,
-        botId: v.botId,
-        botName: bot?.name ?? v.botId,
+        botId: primaryBotId,
+        botName: bot?.name ?? primaryBotId,
+        ...(mergeByChatId ? { botIds: [...v.botIds].sort() } : {}),
         chatId: v.chatId,
         chatName: resolvedName,
         chatType: resolvedType,
@@ -1328,7 +1397,13 @@ function finalizeBreakdownsAndRankings(
     ),
     errors,
     botStats: finalizeBotStatsMap(acc.botStatsAcc),
-    chatRanking: finalizeChatRanking(acc.chatAcc, config, chatCtx, targetResolver),
+    chatRanking: finalizeChatRanking(
+      acc.chatAcc,
+      config,
+      chatCtx,
+      !botId.trim(),
+      targetResolver,
+    ),
     senderRanking: finalizeSenderRanking(acc.senderAcc),
   }
 }
@@ -1438,7 +1513,12 @@ export function queryCurrentWindowPushdown(
 
   const chatCtx = createChatResolutionContext(config, bots)
   const acc = createPushdownAccumulators()
-  accumulateWideRows(scope.wideRows, acc, chatCtx, scope.senderResolver)
+  const rankingOptions = {
+    mergeByChatId: !botId.trim(),
+    managedBotSenderIds:
+      input.managedBotSenderIds ?? collectManagedBotSenderIds(bots, input.profiles),
+  }
+  accumulateWideRows(scope.wideRows, acc, chatCtx, scope.senderResolver, rankingOptions)
 
   const seriesSessionSets = streamExactSessionCounts(
     input,
@@ -1446,6 +1526,7 @@ export function queryCurrentWindowPushdown(
     scope.senderFilter,
     scope.senderResolver,
     acc,
+    rankingOptions,
   )
   const seriesLatencies = streamLatencySamples(input, scope.senderFilter, acc)
   const series = materializeSeriesPoints(

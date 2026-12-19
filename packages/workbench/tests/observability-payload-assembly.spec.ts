@@ -377,18 +377,23 @@ describe('ObservabilityService.getPayload assembly contracts', () => {
     expect(full.technical.connections.totalSdkErrors).toBe(1)
     expect(full.technical.connections.splitBrainCount).toBe(1)
 
-    const chatBindings = new Map(
-      full.product.chatRanking.map((row) => [`${row.botId}::${row.chatId}`, row.activeBindings]),
-    )
-    expect(chatBindings.get('bot-a::oc_room_a')).toBe(2)
-    expect(chatBindings.get('bot-b::oc_room_b')).toBe(1)
-    expect(chatBindings.get('bot-a::oc_shared')).toBe(1)
-    expect(chatBindings.get('bot-b::oc_shared')).toBe(2)
+    // All-bots view merges shared physical chats (oc_shared) by chatId and sums activeBindings
+    const chatById = new Map(full.product.chatRanking.map((row) => [row.chatId, row]))
+    expect(chatById.get('oc_room_a')?.activeBindings).toBe(2)
+    expect(chatById.get('oc_room_b')?.activeBindings).toBe(1)
+    expect(chatById.get('oc_shared')?.activeBindings).toBe(3)
+    expect(chatById.get('oc_shared')?.totalTokens).toBe(650)
+    expect(chatById.get('oc_shared')?.botId).toBe('bot-b')
+    expect(chatById.get('oc_shared')?.botIds).toEqual(['bot-a', 'bot-b'])
 
     // Filter liveBindings by botId, chatId, P2P, and senderId (both matchedSessionIds and userOpenId)
     const byBot = await svc.getPayload({ window: '24h', botId: 'bot-a', nowMs })
     expect(byBot.product.sessions.liveBindings).toBe(4)
     expect(byBot.technical.connections.bots.map((b) => b.botId)).toEqual(['bot-a'])
+    const byBotShared = byBot.product.chatRanking.find((row) => row.chatId === 'oc_shared')
+    expect(byBotShared?.botId).toBe('bot-a')
+    expect(byBotShared?.activeBindings).toBe(1)
+    expect(byBotShared?.totalTokens).toBe(250)
 
     const byChat = await svc.getPayload({ window: '24h', chatId: 'oc_shared', nowMs })
     expect(byChat.product.sessions.liveBindings).toBe(3)

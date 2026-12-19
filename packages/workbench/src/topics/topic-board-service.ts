@@ -34,7 +34,7 @@ export const DEFAULT_CHAT_TAB_NAME = '任务看板'
 
 const MAX_BOARD_OPEN_ITEMS = 10
 const MAX_BOARD_DONE_ITEMS = 5
-const MEMBER_AUTH_CACHE_TTL_MS = 5 * 60_000
+export const MEMBER_AUTH_CACHE_TTL_MS = 60_000
 const MAX_MEMBER_AUTH_CACHE = 256
 
 export interface TopicBoardSyncResult {
@@ -170,9 +170,26 @@ export class TopicBoardService {
       : this.host.store.getGroup(botId, chatId)
   }
 
+  private resolveBoardOwnerBotId(
+    chatId: string,
+    fallbackBotId: string,
+    preferredOwnerBotId?: string,
+  ): string {
+    const live =
+      typeof this.host.topics.resolveLiveOwnerBotId === 'function'
+        ? this.host.topics.resolveLiveOwnerBotId(chatId, preferredOwnerBotId, fallbackBotId)
+        : undefined
+    if (live) return live
+    return this.host.topics.resolveOwnerBotId(chatId, fallbackBotId)
+  }
+
   private handleTopicChanged(event: TopicChangeEvent): void {
     if (this.isInactive()) return
-    const ownerBotId = this.host.topics.resolveOwnerBotId(event.chatId, event.topic.ownerBotId)
+    const ownerBotId = this.resolveBoardOwnerBotId(
+      event.chatId,
+      event.topic.ownerBotId,
+      event.topic.ownerBotId,
+    )
     const ownerBot = this.host.store.getBot(ownerBotId)
     if (!ownerBot || !ownerBot.enabled) return
     const ownerGroup = this.loadEffectiveGroup(ownerBot.id, event.chatId)
@@ -317,7 +334,7 @@ export class TopicBoardService {
   ): Promise<TopicBoardSyncResult> {
     if (this.isInactive()) return { ok: false, error: '服务已停止' }
 
-    const ownerBotId = this.host.topics.resolveOwnerBotId(chatId, fallbackBotId)
+    const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
     const ownerBot = this.host.store.getBot(ownerBotId)
     if (!ownerBot) return { ok: false, error: `未找到主控数字伙伴 ${ownerBotId}` }
 
@@ -538,12 +555,12 @@ export class TopicBoardService {
    * Best-effort removes top-notice / pin for the group's current board card and
    * clears tracked board message metadata.
    */
-  unpinBoard(rawChatId: string, fallbackBotId: string): Promise<TopicBoardSyncResult> {
+  unpinBoard(rawChatId: string, fallbackBotId = ''): Promise<TopicBoardSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     this.cancelPendingDebounce(chatId)
     return this.enqueueChatTask(chatId, async () => {
-      const ownerBotId = this.host.topics.resolveOwnerBotId(chatId, fallbackBotId)
+      const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
       const existing = this.host.store.topicBoardRepo.getBoard(chatId)
       const targetBotId = existing?.botId || ownerBotId
       const transport = this.host.getTransport(targetBotId) ?? this.host.getTransport(ownerBotId)
@@ -590,7 +607,7 @@ export class TopicBoardService {
     chatId: string,
     fallbackBotId: string,
   ): Promise<TopicChatTabSyncResult> {
-    const ownerBotId = this.host.topics.resolveOwnerBotId(chatId, fallbackBotId)
+    const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
     const nowMs = this.nowMs()
     const origin = this.host.getAdvertisedWebOrigin().trim()
     if (!origin || isLoopbackOrigin(origin)) {
@@ -699,11 +716,11 @@ export class TopicBoardService {
     }
   }
 
-  removeChatTab(rawChatId: string, fallbackBotId: string): Promise<TopicChatTabSyncResult> {
+  removeChatTab(rawChatId: string, fallbackBotId = ''): Promise<TopicChatTabSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     return this.enqueueChatTask(chatId, async () => {
-      const ownerBotId = this.host.topics.resolveOwnerBotId(chatId, fallbackBotId)
+      const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
       const existing = this.host.store.topicBoardRepo.getBoard(chatId)
       const transport =
         (existing?.botId ? this.host.getTransport(existing.botId) : undefined) ??
@@ -752,7 +769,7 @@ export class TopicBoardService {
       return { toast: '拒绝跨群操作任务看板。', toastType: 'error' }
     }
 
-    const ownerBotId = this.host.topics.resolveOwnerBotId(parsed.chatId, action.botId)
+    const ownerBotId = this.resolveBoardOwnerBotId(parsed.chatId, action.botId)
     const ownerBot = this.host.store.getBot(ownerBotId) ?? this.host.store.getBot(action.botId)
     if (!ownerBot) {
       return { toast: '未找到负责该群的数字伙伴。', toastType: 'error' }

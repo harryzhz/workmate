@@ -590,6 +590,8 @@ export class LarkBridgeManager {
       resolveCanonicalMemberId: (input) => this.identity.resolveCanonicalMemberId(input),
       resolveMemberName: (botId, chatId, openId) =>
         this.facade.resolveMemberName(botId, chatId, openId),
+      listRecentMessages: (botId, opts) =>
+        this.connections.getTransport(botId)?.listMessages(opts) ?? Promise.resolve([]),
       runTurn: (agent, content) =>
         runTurnAndCollectReply(this.ctx, agent, content, {
           signal: this.shutdownController.signal,

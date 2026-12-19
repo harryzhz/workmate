@@ -34,6 +34,7 @@ const MODEL_SOURCE_REPAIR_META_KEY = 'observability_model_source_repair_v1'
 const SENDER_REPAIR_V1_META_KEY = 'observability_sender_attribution_repair_v1'
 const SENDER_REPAIR_V2_META_KEY = 'observability_sender_attribution_repair_v2'
 const EXTERNAL_RECONCILE_7D_META_KEY = 'observability_external_usage_reconcile_7d_v1'
+export const AUDIT_PRESET_REPAIR_META_KEY = 'obs_audit_preset_repaired_v1'
 
 export interface ObservabilityBackfillHost {
   readonly ctx: Context
@@ -239,8 +240,24 @@ export class ObservabilityBackfillRunner {
 
   backfillSqliteTablesOnce(): void {
     const doneFlag = this.host.store.db.getMeta(SQLITE_BACKFILL_META_KEY)
-    if (doneFlag === '1') return
+    if (doneFlag !== '1') {
+      this.runInitialSqliteTablesBackfill()
+    }
+    this.repairHistoricalAuditPresetsOnce()
+  }
 
+  /**
+   * Idempotently backfills empty `agent_preset` on historical `id LIKE 'audit:%'` rows
+   * in `telemetry_usage_events` via same-session events/bindings/dreams or bot config.
+   */
+  repairHistoricalAuditPresetsOnce(): number {
+    if (this.host.store.db.getMeta(AUDIT_PRESET_REPAIR_META_KEY) === '1') return 0
+    const updated = this.host.store.observabilityRepo.repairHistoricalAuditPresets()
+    this.host.store.db.setMeta(AUDIT_PRESET_REPAIR_META_KEY, '1')
+    return updated
+  }
+
+  private runInitialSqliteTablesBackfill(): void {
     const installedAtMs = this.host.store.getObservabilityInstalledAtMs()
     const batch: TelemetryUsageEventInput[] = []
     const triggerBySession = new Map<string, string>()

@@ -24,6 +24,8 @@ import {
 } from '../chat-target-resolver.js'
 import type { ConfigRepo } from '../config-repo.js'
 import {
+  collectManagedBotSenderIds,
+  isManagedPeerBotSender,
   isReadableSenderName,
   type ResolvedSenderIdentity,
   type SenderIdentityResolver,
@@ -1032,7 +1034,9 @@ export function buildChatRanking(
   rows: readonly RawUsageEventRow[],
   senderResolver?: SenderIdentityResolver,
   targetResolver?: ChatTargetResolver,
+  options?: { readonly mergeByChatId?: boolean },
 ): ObservabilityChatRow[] {
+  const mergeByChatId = Boolean(options?.mergeByChatId)
   const botsById = new Map(config.listBots().map((b) => [b.id, b]))
   const groupsByKey = new Map(config.listGroups().map((g) => [g.key, g]))
   const discovered = config.getDiscoveredChats()
@@ -1045,6 +1049,9 @@ export function buildChatRanking(
     string,
     {
       botId: string
+      botIds: Set<string>
+      botTokens: Map<string, number>
+      botActivity: Map<string, number>
       chatId: string
       chatType: 'group' | 'p2p' | 'internal'
       peerName: string
@@ -1067,8 +1074,9 @@ export function buildChatRanking(
 
   for (const row of rows) {
     if (!row.chat_id || !row.bot_id || row.bot_id === 'system') continue
-    const key = buildGroupKey(row.bot_id, row.chat_id)
-    const isKnownGroup = Boolean(groupsByKey.has(key) || groupNameByChatId.has(row.chat_id))
+    const groupKey = buildGroupKey(row.bot_id, row.chat_id)
+    const key = mergeByChatId ? row.chat_id : groupKey
+    const isKnownGroup = Boolean(groupsByKey.has(groupKey) || groupNameByChatId.has(row.chat_id))
     const inferredType: 'group' | 'p2p' | 'internal' =
       isInternalChatId(row.chat_id) || row.chat_type === 'internal'
         ? 'internal'
@@ -1077,6 +1085,9 @@ export function buildChatRanking(
           : 'group'
     const cur = map.get(key) ?? {
       botId: row.bot_id,
+      botIds: new Set<string>(),
+      botTokens: new Map<string, number>(),
+      botActivity: new Map<string, number>(),
       chatId: row.chat_id,
       chatType: inferredType,
       peerName: '',
@@ -1095,6 +1106,7 @@ export function buildChatRanking(
       latencyCount: 0,
       lastActiveMs: 0,
     }
+    cur.botIds.add(row.bot_id)
     if (inferredType === 'internal') {
       cur.chatType = 'internal'
     } else if (inferredType === 'p2p' && cur.chatType === 'group' && !isKnownGroup) {
@@ -1115,6 +1127,9 @@ export function buildChatRanking(
     const outTok = row.output_tokens || 0
     const totTok = row.total_tokens || 0
     cur.totalTokens += totTok
+    if (totTok > 0) {
+      cur.botTokens.set(row.bot_id, (cur.botTokens.get(row.bot_id) ?? 0) + totTok)
+    }
     cur.inputTokens += inTok
     cur.cacheReadTokens += crTok
     cur.cacheWriteTokens += cwTok
@@ -1125,15 +1140,18 @@ export function buildChatRanking(
 
     if (row.record_kind === 'inbound' && row.outcome !== 'ignored') {
       cur.inbound += 1
+      cur.botActivity.set(row.bot_id, (cur.botActivity.get(row.bot_id) ?? 0) + 1)
     } else if (row.record_kind === 'turn' || row.record_kind === 'proactive') {
       if (row.outcome === 'replied' || row.outcome === 'quick_reply' || row.outcome === 'completed') {
         cur.replied += 1
+        cur.botActivity.set(row.bot_id, (cur.botActivity.get(row.bot_id) ?? 0) + 1)
         if (row.record_kind === 'turn' && row.latency_ms !== null && row.latency_ms >= 0) {
           cur.latencySum += row.latency_ms
           cur.latencyCount += 1
         }
       } else if (row.outcome === 'error') {
         cur.errors += 1
+        cur.botActivity.set(row.bot_id, (cur.botActivity.get(row.bot_id) ?? 0) + 1)
       }
     }
     map.set(key, cur)
@@ -1149,29 +1167,39 @@ export function buildChatRanking(
     )
     .slice(0, 16)
     .map(([key, v]) => {
-      const bot = botsById.get(v.botId)
-      const grp = groupsByKey.get(key)
-      const disc = discovered.get(key)
+      const primaryBotId =
+        v.botIds.size <= 1
+          ? v.botId
+          : [...v.botIds].sort(
+              (a, b) =>
+                (v.botTokens.get(b) ?? 0) - (v.botTokens.get(a) ?? 0) ||
+                (v.botActivity.get(b) ?? 0) - (v.botActivity.get(a) ?? 0) ||
+                a.localeCompare(b),
+            )[0]!
+      const bot = botsById.get(primaryBotId)
+      const groupKey = buildGroupKey(primaryBotId, v.chatId)
+      const grp = groupsByKey.get(groupKey)
+      const disc = discovered.get(groupKey)
       let resolvedType: 'group' | 'p2p' = v.chatType === 'p2p' ? 'p2p' : 'group'
       let resolvedName: string
       if (resolvedType === 'p2p') {
         const peerName =
           v.peerName ||
-          targetResolver?.resolveChatTarget(v.botId, v.chatId, { chatType: 'p2p' }).userName
+          targetResolver?.resolveChatTarget(primaryBotId, v.chatId, { chatType: 'p2p' }).userName
         resolvedName = peerName ? `私聊 · ${peerName}` : '私聊'
       } else {
         const directGroupName =
           (isReadableChatName(grp?.chatName, v.chatId) ? grp!.chatName.trim() : undefined) ||
           (isReadableChatName(disc?.name, v.chatId) ? disc!.name.trim() : undefined) ||
           (() => {
-            const direct = config.resolveChatName(v.botId, v.chatId)
+            const direct = config.resolveChatName(primaryBotId, v.chatId)
             return isReadableChatName(direct, v.chatId) ? direct!.trim() : undefined
           })() ||
           groupNameByChatId.get(v.chatId)
         if (directGroupName) {
           resolvedName = directGroupName
         } else if (targetResolver) {
-          const target = targetResolver.resolveChatTarget(v.botId, v.chatId)
+          const target = targetResolver.resolveChatTarget(primaryBotId, v.chatId)
           resolvedType = target.chatType
           resolvedName = formatChatDisplayName(target)
         } else {
@@ -1182,8 +1210,9 @@ export function buildChatRanking(
         v.promptTokens > 0 ? Math.round((v.cacheReadTokens / v.promptTokens) * 1000) / 10 : 0
       return {
         key,
-        botId: v.botId,
-        botName: bot?.name ?? v.botId,
+        botId: primaryBotId,
+        botName: bot?.name ?? primaryBotId,
+        ...(mergeByChatId ? { botIds: [...v.botIds].sort() } : {}),
         chatId: v.chatId,
         chatName: resolvedName,
         chatType: resolvedType,
@@ -1242,8 +1271,11 @@ export function buildSenderRanking(
   config: ConfigRepo,
   rows: readonly RawUsageEventRow[],
   resolver: SenderIdentityResolver,
+  managedBotSenderIds?: ReadonlySet<string>,
 ): ObservabilitySenderRow[] {
-  const botsById = new Map(config.listBots().map((b) => [b.id, b]))
+  const bots = config.listBots()
+  const botsById = new Map(bots.map((b) => [b.id, b]))
+  const effectiveManagedBotIds = managedBotSenderIds ?? collectManagedBotSenderIds(bots, [])
   const map = new Map<
     string,
     {
@@ -1275,6 +1307,7 @@ export function buildSenderRanking(
   for (const row of rows) {
     const resolved = resolver.resolve(row)
     if (!resolved) continue
+    if (isManagedPeerBotSender(row, resolved, effectiveManagedBotIds)) continue
     const cur = map.get(resolved.senderId) ?? {
       senderId: resolved.senderId,
       senderName: resolved.senderName,
