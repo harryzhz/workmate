@@ -285,12 +285,13 @@ export function accumulateUsageRangeSqlIntoTotals(
     }
   }
 
-  // Leverage `idx_tel_events_kind_ts (record_kind, timestamp_ms DESC)` for latencies!
+  // Leverage partial index `idx_tel_events_kind_ts (record_kind, timestamp_ms DESC) WHERE record_kind != 'llm_step'`
   const latRows = db
     .prepare(
       `SELECT record_kind, outcome, latency_ms, queue_wait_ms, exec_ms
        FROM telemetry_usage_events
        WHERE record_kind IN ('turn', 'proactive', 'triage')
+         AND record_kind != 'llm_step'
          AND (record_kind = 'triage' OR outcome IN ('replied', 'quick_reply', 'completed'))
          AND ${whereSql}
          AND (latency_ms IS NOT NULL OR queue_wait_ms IS NOT NULL OR exec_ms IS NOT NULL)`,

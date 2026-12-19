@@ -801,6 +801,7 @@ export class ObservabilityRepo {
         `SELECT id, timestamp_ms
          FROM telemetry_usage_events
          WHERE session_id = ?
+           AND session_id != ''
            AND record_kind != 'llm_step'
            AND trim(sender_id) = ''
            AND trim(sender_name) = ''
@@ -896,6 +897,7 @@ export class ObservabilityRepo {
                 reasoning_tokens, total_tokens
          FROM telemetry_usage_events
          WHERE session_id = ?
+           AND session_id != ''
          ORDER BY timestamp_ms ASC`,
       )
       .all(sessionId) as Array<{
@@ -1413,6 +1415,7 @@ export class ObservabilityRepo {
         `SELECT timestamp_ms, record_kind, bot_id, latency_ms, queue_wait_ms, exec_ms
          FROM telemetry_usage_events
          WHERE record_kind IN ('turn', 'proactive')
+           AND record_kind != 'llm_step'
            AND timestamp_ms >= ?
            AND timestamp_ms <= ?
            AND outcome IN ('replied', 'quick_reply', 'completed')

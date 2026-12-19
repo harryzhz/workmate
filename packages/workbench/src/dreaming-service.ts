@@ -13,9 +13,12 @@ import {
   type LarkBotConfig,
 } from '@workmate/channel-lark'
 import {
+  cleanupDreamingArtifactsDir,
   computeNextWorkdayMorning,
   formatDateKey,
+  MAX_DREAM_JOURNAL_ENTRIES,
   parseMinutesOfDay,
+  STANDARD_DREAMING_ARTIFACT_FILES,
 } from './dreaming/artifact-writer.js'
 import {
   clearRepoDiffCache,
@@ -44,10 +47,13 @@ import {
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
 export {
+  cleanupDreamingArtifactsDir,
   clearRepoDiffCache,
   computeNextWorkdayMorning,
   discoverAuditGitRepos,
   inspectRepoRemoteDiff,
+  MAX_DREAM_JOURNAL_ENTRIES,
+  STANDARD_DREAMING_ARTIFACT_FILES,
 }
 
 const TICK_INTERVAL_MS = 60_000

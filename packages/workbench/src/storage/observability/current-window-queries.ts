@@ -619,10 +619,10 @@ export function queryListenerSummarySql(
   }
 
   // With `botId`, `record_kind != 'llm_step'` hits partial index `idx_tel_events_listener_ts`;
-  // without `botId`, enumerating the 4 non-step kinds seeks `idx_tel_events_kind_ts` instead of scanning llm_step rows.
+  // without `botId`, adding `AND record_kind != 'llm_step'` proves eligibility for partial index `idx_tel_events_kind_ts`.
   const nonStepKindClause = filters.botId
     ? "record_kind != 'llm_step'"
-    : "record_kind IN ('inbound', 'triage', 'turn', 'proactive')"
+    : "record_kind IN ('inbound', 'triage', 'turn', 'proactive') AND record_kind != 'llm_step'"
 
   const nonStepRows = db
     .prepare(

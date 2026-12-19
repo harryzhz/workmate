@@ -524,11 +524,14 @@ function matchesListenerRule(
 
 function buildListenerReminder(listener: GroupListenerRule, msg: InboundLarkMessage): string {
   const name = escapeXmlAttr(listener.name || '群消息监听')
+  const trimmedPrompt = listener.prompt.trim()
   const lines = [
     `<listener name="${name}" chat_id="${escapeXmlAttr(msg.chatId)}" sender_type="${msg.senderType}" msg_type="${escapeXmlAttr(msg.msgType)}">`,
-    listener.prompt.trim(),
+    trimmedPrompt,
   ]
-  if (listener.allowSilentEmptyReply) {
+  const hasInlineSilenceRule =
+    trimmedPrompt.includes(SILENT_REPLY_SENTINEL) || /\bworkmate\s+silence\b/.test(trimmedPrompt)
+  if (listener.allowSilentEmptyReply && !hasInlineSilenceRule) {
     lines.push(
       `静默约定：判断无需回复时，仅输出 \`${SILENT_REPLY_SENTINEL}\` 或完全不输出正文（禁止输出空格、零宽字符或解释性拒答）。`,
     )

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWritePrivateFile } from '../atomic-fs.js'
 import {
@@ -21,7 +21,17 @@ import type { LarkBridgeStore } from '../store.js'
 import { inspectAllActiveWorktrees } from './repo-inspector.js'
 import type { PreparedDigestItem } from './transcript-collector.js'
 
-const MAX_JOURNAL_ENTRIES = 30
+export const MAX_DREAM_JOURNAL_ENTRIES = 30
+const MAX_JOURNAL_ENTRIES = MAX_DREAM_JOURNAL_ENTRIES
+export const STANDARD_DREAMING_ARTIFACT_FILES: ReadonlySet<string> = new Set([
+  'DREAMS.md',
+  'state.json',
+  'listener-rules-weekly.md',
+  'recent-transcripts.md',
+  'stage1-notes.md',
+  'memory-audit.md',
+  'open-loops-snapshot.md',
+])
 const RECENT_LOOP_WINDOW_MS = 48 * 60 * 60_000
 const MAX_RULE_REFLECTION_SUMMARY_CHARS = 280
 
@@ -614,4 +624,63 @@ export function appendDreamJournalEntry(
   } catch {
     // Journal output is best-effort and must never fail a completed Dreaming run.
   }
+}
+
+/**
+ * Ensures an existing `DREAMS.md` never exceeds `maxEntries` `## ` sections even when
+ * edited externally or carried over from older releases.
+ */
+export function trimDreamJournalFile(
+  journalPath: string,
+  maxEntries = MAX_DREAM_JOURNAL_ENTRIES,
+): boolean {
+  if (!existsSync(journalPath)) return false
+  const raw = readFileSync(journalPath, 'utf8')
+  const idx = raw.indexOf('\n## ')
+  if (idx < 0) return false
+  const headerPart = raw.slice(0, idx).trimEnd()
+  const sections = raw
+    .slice(idx + 1)
+    .split(/\n(?=## )/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (sections.length <= maxEntries) return false
+  const kept = sections.slice(0, Math.max(1, maxEntries))
+  atomicWritePrivate(journalPath, `${headerPart}\n\n${kept.join('\n\n')}\n`)
+  return true
+}
+
+/**
+ * Cleans extraneous temporary drafts/scripts under `<dataDir>/dreaming/<botId>/` outside the
+ * standard allowlisted artifact files and enforces the rolling 30-entry `DREAMS.md` cap.
+ */
+export function cleanupDreamingArtifactsDir(
+  dataDir: string,
+  botId: string,
+): { readonly removedEntries: readonly string[]; readonly journalTrimmed: boolean } {
+  const dreamDir = join(dataDir, 'dreaming', botId)
+  if (!existsSync(dreamDir)) {
+    return { removedEntries: [], journalTrimmed: false }
+  }
+  const removedEntries: string[] = []
+  try {
+    for (const dirent of readdirSync(dreamDir, { withFileTypes: true })) {
+      if (STANDARD_DREAMING_ARTIFACT_FILES.has(dirent.name)) continue
+      try {
+        rmSync(join(dreamDir, dirent.name), { recursive: true, force: true })
+        removedEntries.push(dirent.name)
+      } catch {
+        // Best-effort cleanup of individual scratch artifact.
+      }
+    }
+  } catch {
+    // Ignore unreadable directory errors.
+  }
+  let journalTrimmed = false
+  try {
+    journalTrimmed = trimDreamJournalFile(join(dreamDir, 'DREAMS.md'))
+  } catch {
+    // Best-effort journal rolling cap.
+  }
+  return { removedEntries, journalTrimmed }
 }

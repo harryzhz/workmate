@@ -311,6 +311,7 @@ function querySessionTelemetryBatch(
            END) AS has_error
          FROM telemetry_usage_events
          WHERE session_id IN (${placeholders})
+           AND session_id != ''
          GROUP BY session_id`,
       )
       .all(...chunk) as Array<{
@@ -359,6 +360,7 @@ function querySessionTelemetryBatch(
          END) AS has_error
        FROM telemetry_usage_events
        WHERE session_id = ?
+         AND session_id != ''
          AND timestamp_ms >= ?
          AND timestamp_ms <= ?`,
     )

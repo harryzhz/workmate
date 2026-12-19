@@ -474,6 +474,188 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
     },
   },
   {
+    method: 'GET',
+    pattern: '/memory/batch',
+    policy: 'owner_or_cli',
+    handler: ({ manager, url, request, auth }) => {
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        requestSessionId: request.sessionId,
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: url.searchParams.get('botId') ?? undefined,
+        actionLabel: '读取记忆',
+      })
+      if (!caller.ok) return caller.response
+      const { identity, hints, enforcedBotId } = caller.scope
+
+      const rawIds = url.searchParams.get('ids')?.trim() ?? ''
+      const ids = Array.from(
+        new Set(
+          rawIds
+            .split(/[\s,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        ),
+      )
+      if (ids.length === 0) {
+        return ok({ ok: false, error: 'ids is required' }, 400)
+      }
+      if (ids.length > 100) {
+        return ok({ ok: false, error: 'too many ids (max 100)' }, 400)
+      }
+
+      // Check authorization on every matched entry before recording recalls.
+      const peek = manager.memory.getMany(ids, { recordRecall: false })
+      for (const entry of peek.entries) {
+        const denied = assertMemoryEntryTrustedAccess(manager, entry, enforcedBotId, '读取记忆')
+        if (denied) return denied
+      }
+
+      const recordRecall = shouldRecordMemoryRecall({
+        isCliAuthenticated: auth.isCliAuthenticated,
+        url,
+        manager,
+        identity,
+        hints,
+      })
+      const fetched =
+        recordRecall && peek.entries.length > 0
+          ? manager.memory.getMany(ids, { recordRecall: true })
+          : peek
+      const viewerBotId = caller.scope.effectiveBotId
+      const botNamesById = buildBotNameMap(manager)
+      return ok({
+        ok: true,
+        entries: fetched.entries.map((entry) => toMemoryWireDto(entry, botNamesById, viewerBotId)),
+        missingIds: fetched.missingIds,
+      })
+    },
+  },
+  {
+    method: 'POST',
+    pattern: '/memory/supersede',
+    policy: 'owner_or_cli',
+    handler: ({ manager, url, request, auth }) => {
+      const memory = manager.memory
+      const body = bodyRecord(request.body)
+      const caller = resolveAndAssertMemoryCallerScope({
+        manager,
+        auth,
+        requestSessionId: request.sessionId,
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request, body),
+        externalSessionId: request.externalSessionId,
+        explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
+        actionLabel: '纠偏记忆',
+      })
+      if (!caller.ok) return caller.response
+
+      const rawOldIds = body.oldIds ?? body.ids
+      const oldIds: string[] = Array.isArray(rawOldIds)
+        ? rawOldIds
+            .filter((v): v is string => typeof v === 'string')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : typeof rawOldIds === 'string'
+          ? rawOldIds
+              .split(/[\s,]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : []
+      if (oldIds.length === 0) {
+        return ok({ ok: false, error: 'oldIds is required' }, 400)
+      }
+      if (oldIds.length > 50) {
+        return ok({ ok: false, error: 'too many oldIds (max 50)' }, 400)
+      }
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+      if (!reason) {
+        return ok({ ok: false, error: 'reason is required' }, 400)
+      }
+
+      const intoId =
+        typeof body.intoId === 'string' && body.intoId.trim() ? body.intoId.trim() : undefined
+      const titleProvided = typeof body.title === 'string' && body.title.trim().length > 0
+      const contentProvided = typeof body.content === 'string' && body.content.trim().length > 0
+      const rawTitleSupplied = body.title !== undefined
+      const rawContentSupplied = body.content !== undefined
+      if (intoId && (rawTitleSupplied || rawContentSupplied)) {
+        return ok(
+          {
+            ok: false,
+            code: 'conflicting_supersede_target',
+            error: '不能同时指定 intoId 与替代记忆正文（title/content）',
+          },
+          400,
+        )
+      }
+      if (
+        titleProvided !== contentProvided ||
+        (rawTitleSupplied && !titleProvided) ||
+        (rawContentSupplied && !contentProvided)
+      ) {
+        return ok(
+          {
+            ok: false,
+            code: 'incomplete_replacement',
+            error: '提供替代记忆时必须同时传入非空的 title 与 content（禁止仅传其一）',
+          },
+          400,
+        )
+      }
+      const hasReplacement = titleProvided && contentProvided
+      const enforcedBotId = caller.scope.enforcedBotId
+      const firstExisting = memory.get(oldIds[0]!, { recordRecall: false })
+      const sessionId = caller.scope.identity.canonicalSessionId
+      const tags = parseTagsInput(body.tags)
+      const scope = parseOptionalEnum(body.scope, (v) => LarkMemoryScopeSchema.parse(v))
+      const confidence = parseOptionalEnum(body.confidence, (v) =>
+        LarkMemoryConfidenceSchema.parse(v),
+      )
+
+      try {
+        const outcome = memory.supersedeMany(oldIds, {
+          reason,
+          ...(intoId ? { intoId } : {}),
+          ...(enforcedBotId ? { callerBotId: enforcedBotId } : {}),
+          ...(hasReplacement
+            ? {
+                replacement: {
+                  type:
+                    parseOptionalEnum(body.type, (v) => LarkMemoryTypeSchema.parse(v)) ??
+                    firstExisting?.type ??
+                    'project',
+                  title: String(body.title),
+                  content: String(body.content),
+                  ...(scope ? { scope } : {}),
+                  ...(typeof body.scopeId === 'string' ? { scopeId: body.scopeId } : {}),
+                  ...(tags !== undefined ? { tags } : {}),
+                  ...(confidence ? { confidence } : {}),
+                  ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+                  ...(sessionId ? { sourceSessionId: sessionId } : {}),
+                },
+              }
+            : {}),
+        })
+        const botNamesById = buildBotNameMap(manager)
+        const viewerBotId = caller.scope.effectiveBotId
+        return ok({
+          ok: true,
+          oldEntries: outcome.oldEntries.map((entry) =>
+            toMemoryWireDto(entry, botNamesById, viewerBotId),
+          ),
+          ...(outcome.replacementEntry
+            ? { replacementEntry: toMemoryWireDto(outcome.replacementEntry, botNamesById, viewerBotId) }
+            : {}),
+          targetMode: outcome.targetMode,
+        })
+      } catch (err) {
+        return memoryErrorResponse(err)
+      }
+    },
+  },
+  {
     method: 'POST',
     pattern: '/memory/verify',
     policy: 'owner_or_cli',
@@ -807,10 +989,22 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       const denied = assertMemoryEntryTrustedAccess(manager, existing, enforcedBotId, '纠偏记忆')
       if (denied) return denied
 
+      const intoId =
+        typeof body.intoId === 'string' && body.intoId.trim() ? body.intoId.trim() : undefined
       const titleProvided = typeof body.title === 'string' && body.title.trim().length > 0
       const contentProvided = typeof body.content === 'string' && body.content.trim().length > 0
       const rawTitleSupplied = body.title !== undefined
       const rawContentSupplied = body.content !== undefined
+      if (intoId && (rawTitleSupplied || rawContentSupplied)) {
+        return ok(
+          {
+            ok: false,
+            code: 'conflicting_supersede_target',
+            error: '不能同时指定 intoId 与替代记忆正文（title/content）',
+          },
+          400,
+        )
+      }
       if (
         titleProvided !== contentProvided ||
         (rawTitleSupplied && !titleProvided) ||
@@ -861,6 +1055,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
       try {
         const outcome = memory.supersede(memoryId, {
           reason,
+          ...(intoId ? { intoId } : {}),
           ...(enforcedBotId ? { callerBotId: enforcedBotId } : {}),
           ...(hasReplacement
             ? {

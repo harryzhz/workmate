@@ -443,8 +443,33 @@ export function composeReminderTriggerPrompt(input: ReminderTriggerPromptInput):
       ? `私聊「${item.origin.userName || item.origin.userOpenId || '用户'}」(bot_id="${item.origin.botId}", open_id="${item.origin.userOpenId ?? ''}")`
       : `群聊「${item.origin.chatName || item.origin.chatId || ''}」(bot_id="${item.origin.botId}", chat_id="${item.origin.chatId ?? ''}", delivery="${item.origin.deliveryMode}"${item.origin.replyToMessageId ? `, thread_root="${item.origin.replyToMessageId}"` : ''})`
 
+  const currentDepth = item.chainDepth ?? 0
+  const checkGuideline =
+    item.origin.chatType === 'group'
+      ? '  1. 同时核查原话题与群主消息流（运行 `workmate history --limit 20` 及 `workmate history --thread none --limit 20`），并按需核对关联提交/PR/工单/部署状态。'
+      : '  1. 先按下方指令核查最新事实（如 `workmate history` 查看最新消息、检查仓库提交/分支/PR 或部署状态）。'
+
+  const deferLine =
+    item.origin.chatType === 'group' && currentDepth < MAX_REMINDER_CHAIN_DEPTH
+      ? '  3. 若主负责人已回复（如“收到/在看/稍后处理”）但**尚未给出最终结果**：不要在群内重复催办，请结合承诺时间或自适应延迟（紧急故障 10–30m，常规协作/CR/审批 1–2h；跨天/下周顺延先用 `workmate workday` 核对工作日）运行 `workmate reminder create` 顺延复查（保留 `--mention` 主负责人与 `--cc` 抄送人），再调用 `workmate silence --reason "负责人已响应，已顺延复查"` 静默。'
+      : undefined
+
+  const outputStepNum = deferLine ? 4 : 3
+  const outputGuideline =
+    item.origin.chatType === 'group'
+      ? `  ${outputStepNum}. 若需发出消息：**群聊提醒严禁无 @ 群发**，必须以 \`<at id="ou_xxx">姓名</at>\` 明确 @ 主负责人，有抄送或关注人员时通过 \`cc <at id="ou_xxx">姓名</at>\` 一并周知；正文直接说明具体事项或询问当前进展（像群内同事自然沟通，勿将系统或提醒指令中的语气要求字面写进正文，且不武断断言“未处理”）；未给出 \`open_id\` 时先运行 \`workmate members --query <姓名>\` 按需查询本群真实 ID，禁止编造或跨应用混用；勿用 \`workmate send\` 重复发送正文。`
+      : `  ${outputStepNum}. 若需发出消息，直接输出简洁的简体中文 Markdown 正文说明事项或待确认点（勿将系统或提醒指令中的语气要求字面写进正文，勿用 \`workmate send\` 重复发送正文）。`
+
+  // Keep static execution guidelines before volatile per-trigger metadata (now/target/siblings)
+  // so reminders share a longer stable Prompt Cache prefix.
   const innerLines: string[] = [
-    `<reminder_trigger reminder_id="${escapeXmlAttr(item.id)}" title="${escapeXmlAttr(item.title)}" now="${escapeXmlAttr(input.currentLocalTimeStr)}">`,
+    `<reminder_trigger reminder_id="${escapeXmlAttr(item.id)}" title="${escapeXmlAttr(item.title)}">`,
+    '- 执行准则：',
+    checkGuideline,
+    `  2. 若事项已完成、已取消或无需干预，优先运行 \`workmate silence --reason "<简短原因>"\`（或仅输出 \`${REMINDER_SILENT_SENTINEL}\`）静默归档。`,
+    ...(deferLine ? [deferLine] : []),
+    outputGuideline,
+    `- ${FEISHU_PII_COMPLIANCE_NOTE}`,
     `- 投递目标：${originDesc}`,
   ]
 
@@ -482,7 +507,6 @@ export function composeReminderTriggerPrompt(input: ReminderTriggerPromptInput):
     )
   }
 
-  const currentDepth = item.chainDepth ?? 0
   if (currentDepth >= MAX_REMINDER_CHAIN_DEPTH) {
     innerLines.push(
       `- 链式续查额度：${currentDepth}/${MAX_REMINDER_CHAIN_DEPTH}（**本轮为链末次核查，系统已禁止继续创建续查提醒**；若事项仍未闭环请直接提醒主负责人${ccList.length > 0 ? '并 cc 抄送人' : ''}处理，或建议改用周期性 \`workmate schedule\`）`,
@@ -493,31 +517,7 @@ export function composeReminderTriggerPrompt(input: ReminderTriggerPromptInput):
     )
   }
 
-  const checkGuideline =
-    item.origin.chatType === 'group'
-      ? '  1. 同时核查原话题与群主消息流（运行 `workmate history --limit 20` 及 `workmate history --thread none --limit 20`），并按需核对关联提交/PR/工单/部署状态。'
-      : '  1. 先按下方指令核查最新事实（如 `workmate history` 查看最新消息、检查仓库提交/分支/PR 或部署状态）。'
-
-  const deferLine =
-    item.origin.chatType === 'group' && currentDepth < MAX_REMINDER_CHAIN_DEPTH
-      ? '  3. 若主负责人已回复（如“收到/在看/稍后处理”）但**尚未给出最终结果**：不要在群内重复催办，请结合承诺时间或自适应延迟（紧急故障 10–30m，常规协作/CR/审批 1–2h；跨天/下周顺延先用 `workmate workday` 核对工作日）运行 `workmate reminder create` 顺延复查（保留 `--mention` 主负责人与 `--cc` 抄送人），再调用 `workmate silence --reason "负责人已响应，已顺延复查"` 静默。'
-      : undefined
-
-  const outputStepNum = deferLine ? 4 : 3
-  const outputGuideline =
-    item.origin.chatType === 'group'
-      ? `  ${outputStepNum}. 若需发出消息：**群聊提醒严禁无 @ 群发**，必须以 \`<at id="ou_xxx">姓名</at>\` 明确 @ 主负责人，有抄送或关注人员时通过 \`cc <at id="ou_xxx">姓名</at>\` 一并周知；正文直接说明具体事项或询问当前进展（像群内同事自然沟通，勿将系统或提醒指令中的语气要求字面写进正文，且不武断断言“未处理”）；未给出 \`open_id\` 时先运行 \`workmate members --query <姓名>\` 按需查询本群真实 ID，禁止编造或跨应用混用；勿用 \`workmate send\` 重复发送正文。`
-      : `  ${outputStepNum}. 若需发出消息，直接输出简洁的简体中文 Markdown 正文说明事项或待确认点（勿将系统或提醒指令中的语气要求字面写进正文，勿用 \`workmate send\` 重复发送正文）。`
-
-  innerLines.push(
-    '- 执行准则：',
-    checkGuideline,
-    `  2. 若事项已完成、已取消或无需干预，优先运行 \`workmate silence --reason "<简短原因>"\`（或仅输出 \`${REMINDER_SILENT_SENTINEL}\`）静默归档。`,
-    ...(deferLine ? [deferLine] : []),
-    outputGuideline,
-    `- ${FEISHU_PII_COMPLIANCE_NOTE}`,
-    '</reminder_trigger>',
-  )
+  innerLines.push(`- 当前时间：${input.currentLocalTimeStr}`, '</reminder_trigger>')
 
   const systemBlock = composeSystemReminder([
     input.roleReminder,

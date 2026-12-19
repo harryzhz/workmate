@@ -43,6 +43,38 @@ export function shouldAuditIgnoredDecision(
 }
 
 /**
+ * Deterministic high-frequency listener filter reasons that should keep incrementing
+ * telemetry counters (`recordMetric`) without writing per-message rows into `audit_events`,
+ * preventing routine bot/keyword chatter from washing out real troubleshooting logs.
+ */
+function isHighFrequencyNoiseIgnoreReason(reason: string): boolean {
+  return (
+    reason.startsWith('listener_sender_type_excluded:') ||
+    reason.startsWith('listener_msg_type_excluded:') ||
+    reason === 'listener_keyword_miss' ||
+    reason === 'listener_keyword_excluded' ||
+    reason === 'listener_not_top_level' ||
+    reason === 'listener_outside_schedule' ||
+    reason === 'listener_rate_limited'
+  )
+}
+
+/**
+ * Whether an ignored decision should also write a row into the `audit_events` detail table
+ * (in addition to `recordMetric`). Explicit `@bot` mentions remain audited even when filtered.
+ */
+export function shouldRecordIgnoredAuditDetail(
+  msg: Pick<InboundLarkMessage, 'botOpenId' | 'mentions'>,
+  reason: string,
+): boolean {
+  if (!shouldAuditIgnoredDecision(msg, reason)) return false
+  if (isHighFrequencyNoiseIgnoreReason(reason)) {
+    return isDirectBotMention(msg)
+  }
+  return true
+}
+
+/**
  * Infers the logical inbound trigger category for an audited `ignore` decision
  * so `inbound/ignored` telemetry never records an empty `trigger`.
  */

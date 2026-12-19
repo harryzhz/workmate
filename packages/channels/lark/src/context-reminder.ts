@@ -220,7 +220,10 @@ function resolveReplyConstraintLine(input: LarkConversationContextInput): string
     return `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`
   }
   if (input.trigger === 'active-thread') {
-    return `回复约束：当前为活跃话题内免 @ 续聊；仅当判断消息属于同事间旁白、仅 @ 其他成员或无需介入的确认收尾且准备立即结束本轮时，调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默（未开启过程消息时，同轮前面步骤输出的正文尚未发往飞书；长任务中途、等待内置 \`schedule\` 定时器期间或收到后台命令/子任务完成通知被二次唤醒时，切勿误以为刚才已回复而调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`，以免吞掉最终回复），切勿回复“不在职责范围内”等拒答语。`
+    if (input.includeFullGuide === false) {
+      return `回复约束：活跃话题内免 @ 续聊；仅属旁白、仅 @ 他人或无需介入确认且准备立即结束本轮时调 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`（长任务中途/被定时唤醒勿误静默，勿回拒答语）。`
+    }
+    return `回复约束：当前为活跃话题内免 @ 续聊；仅当判断消息属旁白、仅 @ 他人或无需介入确认且准备立即结束本轮时，调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默（长任务中途或收到后台任务完成唤醒时切勿误静默吞掉最终回复），勿回复拒答语。`
   }
   if (input.trigger === 'peer-collab') {
     return `回复约束：当前消息来自协作同伴智能体；若仅是确认、致谢或结论已收口无需补充，请直接调用 \`workmate silence\` 或仅输出 \`${SILENT_REPLY_SENTINEL}\` 保持静默，切勿礼貌性互回造成循环。`

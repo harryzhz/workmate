@@ -28,6 +28,7 @@ export type MemberToolGrantStatus = (typeof MEMBER_TOOL_GRANT_STATUSES)[number]
 
 export const IDENTITY_AUDIT_ACTIONS = [
   'resolve',
+  'grant',
   'auth_begin',
   'auth_complete',
   'auth_verify',

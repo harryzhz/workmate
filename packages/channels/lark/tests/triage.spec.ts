@@ -618,7 +618,8 @@ describe('Smart triage config, per-group overrides & protocol', () => {
       peerMentions: ['Alex'],
     })
     expect(sysWithPeerMentions).toContain('严防错认 @ 对象')
-    expect(sysWithPeerMentions).toContain('显式 @ 了 Alex')
+    expect(sysWithPeerMentions).toContain('peer_mentions')
+    expect(sysWithPeerMentions).not.toContain('Alex')
     expect(sysWithPeerMentions).toContain('优先选择 `silent`')
     expect(sysWithPeerMentions).toContain('即便位于活跃话题中或附带截图')
     expect(sysWithPeerMentions).toContain('若面向本智能体的消息、引用消息或 `<recent_context>` 附带图片')
@@ -823,7 +824,8 @@ describe('Smart triage config, per-group overrides & protocol', () => {
       trigger: 'listener',
       peerMentions: ['PeerBot'],
     })
-    expect(listenerPeerSys).toContain('PeerBot')
+    expect(listenerPeerSys).toContain('peer_mentions')
+    expect(listenerPeerSys).not.toContain('PeerBot')
     expect(listenerPeerSys).toContain('禁止使用 `quick_reply` 抢答')
 
     const listenerPeerUser = buildTriageUserMessage({

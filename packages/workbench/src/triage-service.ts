@@ -38,6 +38,12 @@ const MAX_RETAINED_CONTEXT_TTL_MS = 24 * 60 * 60_000
 const MAX_SCOPE_ENTRIES = 200
 const MAX_MESSAGES_PER_SCOPE = 50
 const MAX_EPHEMERAL_TURNS = 12
+export const MAX_TRIAGE_STORED_TEXT_CHARS = 600
+
+function truncateTriageStoredText(raw: string): string {
+  if (raw.length <= MAX_TRIAGE_STORED_TEXT_CHARS) return raw
+  return `${raw.slice(0, MAX_TRIAGE_STORED_TEXT_CHARS - 1)}…`
+}
 
 interface ScopedHistoryBucket {
   readonly entries: TriageHistoryEntry[]
@@ -286,10 +292,12 @@ export class TriageContextStore {
       this.ephemeralThreads.set(primaryKey, thread)
     }
 
+    const cappedUserText = truncateTriageStoredText(input.userText)
+    const cappedRouterReply = truncateTriageStoredText(input.routerReply)
     thread.turns.push({
       ...(input.senderName ? { senderName: input.senderName } : {}),
-      userText: input.userText,
-      routerReply: input.routerReply,
+      userText: cappedUserText,
+      routerReply: cappedRouterReply,
       timestampMs: now,
     })
     if (thread.turns.length > MAX_EPHEMERAL_TURNS) {
@@ -308,7 +316,7 @@ export class TriageContextStore {
 
     const routerEntry: TriageHistoryEntry = {
       role: 'router',
-      text: input.routerReply,
+      text: cappedRouterReply,
       timestampMs: now,
     }
     this.appendHistory(primaryKey, routerEntry, now)
@@ -410,7 +418,7 @@ export class TriageContextStore {
       if (!entry.text.trim()) continue
       if (entry.messageId && existingIds.has(entry.messageId)) continue
       if (entry.messageId) existingIds.add(entry.messageId)
-      bucket.entries.push(entry)
+      bucket.entries.push({ ...entry, text: truncateTriageStoredText(entry.text) })
       changed = true
     }
 
@@ -431,8 +439,9 @@ export class TriageContextStore {
     now = Date.now(),
     options: { readonly chatScopeKey?: string; readonly messageId?: string } = {},
   ): void {
-    const trimmed = replyText.trim()
-    if (!trimmed) return
+    const rawTrimmed = replyText.trim()
+    if (!rawTrimmed) return
+    const trimmed = truncateTriageStoredText(rawTrimmed)
     const targetRouteKey = this.normalizeRouteKey(routeKey)
     const summary: WorkerReplyRecord = { text: trimmed, updatedAtMs: now }
     this.workerSummaryByRoute.set(targetRouteKey, summary)
@@ -598,7 +607,7 @@ export class TriageContextStore {
                 ...(typeof e.senderName === 'string' && e.senderName.trim()
                   ? { senderName: e.senderName.trim() }
                   : {}),
-                text: e.text,
+                text: truncateTriageStoredText(e.text),
                 timestampMs: e.timestampMs,
                 ...(typeof e.messageId === 'string' && e.messageId.trim()
                   ? { messageId: e.messageId.trim() }
@@ -617,7 +626,7 @@ export class TriageContextStore {
           const parsed = JSON.parse(row.payloadJson) as Partial<WorkerReplyRecord>
           if (typeof parsed.text !== 'string' || !parsed.text.trim()) continue
           this.workerSummaryByRoute.set(row.scopeKey, {
-            text: parsed.text,
+            text: truncateTriageStoredText(parsed.text),
             updatedAtMs:
               typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : row.updatedAtMs,
           })
@@ -702,7 +711,7 @@ export class TriageContextStore {
       role: entry.role,
       ...(entry.senderOpenId?.trim() ? { senderOpenId: entry.senderOpenId.trim() } : {}),
       ...(entry.senderName?.trim() ? { senderName: entry.senderName.trim() } : {}),
-      text: entry.text,
+      text: truncateTriageStoredText(entry.text),
       timestampMs: entry.timestampMs,
       ...(entry.messageId?.trim() ? { messageId: entry.messageId.trim() } : {}),
       ...(cleanImageKeys ? { imageKeys: cleanImageKeys } : {}),

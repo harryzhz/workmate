@@ -151,6 +151,20 @@ export interface MemorySupersedeOutcome {
   readonly replacementEntry?: LarkMemoryEntry
 }
 
+export interface MemorySupersedeManyOutcome {
+  readonly oldEntries: readonly LarkMemoryEntry[]
+  readonly replacementEntry?: LarkMemoryEntry
+  readonly targetMode: 'created' | 'existing' | 'none'
+}
+
+export interface MemorySupersedeInput {
+  readonly reason: string
+  readonly intoId?: string
+  readonly replacement?: Omit<MemoryUpsertInput, 'botId' | 'supersedesId' | 'supersedeReason'>
+  readonly callerBotId?: string
+  readonly trustedPeerScopes?: readonly TrustedMemoryPeerScope[]
+}
+
 function generateMemoryId(): string {
   return `mem-${randomBytes(5).toString('hex')}`
 }
@@ -164,7 +178,12 @@ function sanitizeTitle(raw: string): string {
 function sanitizeContent(raw: string): string {
   const clean = raw.trim()
   if (!clean) throw new Error('记忆内容不能为空')
-  return clean.slice(0, MEMORY_MAX_CONTENT_CHARS)
+  if (clean.length > MEMORY_MAX_CONTENT_CHARS) {
+    throw new Error(
+      `记忆内容过长（当前 ${clean.length} 字，上限 ${MEMORY_MAX_CONTENT_CHARS} 字），请精简后重试`,
+    )
+  }
+  return clean
 }
 
 function parseTagsJson(raw: string): string[] {
@@ -177,6 +196,9 @@ function parseTagsJson(raw: string): string[] {
 }
 
 export class MemoryRepo {
+  private static readonly FTS_OPTIMIZE_WRITE_INTERVAL = 50
+  private ftsWriteCount = 0
+
   constructor(private readonly db: BridgeDatabase) {}
 
   get(id: string): LarkMemoryEntry | undefined {
@@ -184,6 +206,33 @@ export class MemoryRepo {
       .prepare('SELECT * FROM memory_entries WHERE id = ?')
       .get(id.trim()) as unknown as MemoryRow | undefined
     return row ? this.hydrate(row) : undefined
+  }
+
+  getMany(ids: readonly string[]): {
+    readonly entries: readonly LarkMemoryEntry[]
+    readonly missingIds: readonly string[]
+  } {
+    const uniqueIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)))
+    if (uniqueIds.length === 0) {
+      return { entries: [], missingIds: [] }
+    }
+    const placeholders = uniqueIds.map(() => '?').join(', ')
+    const rows = this.db
+      .prepare(`SELECT * FROM memory_entries WHERE id IN (${placeholders})`)
+      .all(...uniqueIds) as unknown as MemoryRow[]
+    const byId = new Map<string, LarkMemoryEntry>()
+    for (const row of rows) {
+      const hydrated = this.hydrate(row)
+      byId.set(hydrated.id, hydrated)
+    }
+    const entries: LarkMemoryEntry[] = []
+    const missingIds: string[] = []
+    for (const id of uniqueIds) {
+      const found = byId.get(id)
+      if (found) entries.push(found)
+      else missingIds.push(id)
+    }
+    return { entries, missingIds }
   }
 
   listPredecessors(entryId: string): LarkMemoryEntry[] {
@@ -849,80 +898,212 @@ export class MemoryRepo {
           existing.id,
         )
       const updated = this.get(existing.id)!
-      this.syncFts(updated)
+      const tagsChanged =
+        existing.tags.length !== nextTags.length ||
+        existing.tags.some((t, idx) => t !== nextTags[idx])
+      const ftsFieldsChanged =
+        existing.title !== nextTitle ||
+        existing.content !== nextContent ||
+        existing.status !== nextStatus ||
+        tagsChanged
+      if (ftsFieldsChanged) {
+        this.syncFts(updated)
+      }
       return updated
     })
   }
 
   supersede(
     oldId: string,
-    input: {
-      readonly reason: string
-      readonly replacement?: Omit<MemoryUpsertInput, 'botId' | 'supersedesId' | 'supersedeReason'>
-      readonly callerBotId?: string
-      readonly trustedPeerScopes?: readonly TrustedMemoryPeerScope[]
-    },
+    input: MemorySupersedeInput,
     nowMs = Date.now(),
   ): MemorySupersedeOutcome | undefined {
+    const cleanOldId = oldId.trim()
+    if (!cleanOldId) return undefined
+    // Preserve backward-compatible `undefined` return when single target does not exist.
+    if (!this.get(cleanOldId)) {
+      const reason = input.reason.trim()
+      if (!reason) throw new Error('纠偏或替代原因 reason 不能为空')
+      return undefined
+    }
+    const outcome = this.supersedeMany([cleanOldId], input, nowMs)
+    return {
+      oldEntry: outcome.oldEntries[0]!,
+      ...(outcome.replacementEntry ? { replacementEntry: outcome.replacementEntry } : {}),
+    }
+  }
+
+  supersedeMany(
+    oldIds: readonly string[],
+    input: MemorySupersedeInput,
+    nowMs = Date.now(),
+  ): MemorySupersedeManyOutcome {
+    const uniqueOldIds = Array.from(new Set(oldIds.map((id) => id.trim()).filter(Boolean)))
+    if (uniqueOldIds.length === 0) {
+      throw new Error('至少需要提供一个待纠偏的记忆 ID')
+    }
     const reason = input.reason.trim()
     if (!reason) throw new Error('纠偏或替代原因 reason 不能为空')
+    const intoId = input.intoId?.trim() || undefined
+    if (intoId && input.replacement) {
+      throw new Error('不能同时指定 --into 已有目标记忆与新建替代记忆字段（title/content）')
+    }
 
     return this.db.transaction(() => {
-      const existing = this.get(oldId)
-      if (!existing) return undefined
-      const callerBotId = input.callerBotId?.trim()
-      if (
-        callerBotId &&
-        existing.botId !== callerBotId &&
-        !matchesTrustedPeerMemoryEntry(existing, input.trustedPeerScopes)
-      ) {
-        throw new MemoryStateError(
-          'memory_cross_bot_forbidden',
-          `记忆条目 "${existing.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
-          403,
-        )
-      }
-      if (existing.status !== 'active') {
-        throw new MemoryStateError(
-          'memory_not_active',
-          `记忆条目 "${existing.id}" 当前状态为 "${existing.status}"，仅支持对有效（active）记忆发起纠偏或替代`,
-          409,
-        )
+      const callerBotId = input.callerBotId?.trim() || undefined
+      const oldEntries: LarkMemoryEntry[] = []
+      for (const oldId of uniqueOldIds) {
+        const existing = this.get(oldId)
+        if (!existing) {
+          throw new MemoryStateError('memory_not_found', `记忆条目 "${oldId}" 不存在`, 404)
+        }
+        if (
+          callerBotId &&
+          existing.botId !== callerBotId &&
+          !matchesTrustedPeerMemoryEntry(existing, input.trustedPeerScopes)
+        ) {
+          throw new MemoryStateError(
+            'memory_cross_bot_forbidden',
+            `记忆条目 "${existing.id}" 属于其他智能体，禁止跨智能体纠偏或替代`,
+            403,
+          )
+        }
+        if (existing.status !== 'active') {
+          throw new MemoryStateError(
+            'memory_not_active',
+            `记忆条目 "${existing.id}" 当前状态为 "${existing.status}"，仅支持对有效（active）记忆发起纠偏或替代`,
+            409,
+          )
+        }
+        oldEntries.push(existing)
       }
 
-      let replacementEntry: LarkMemoryEntry | undefined
+      const oldIdSet = new Set(oldEntries.map((e) => e.id))
+
+      if (intoId) {
+        if (oldIdSet.has(intoId)) {
+          throw new Error(`目标记忆 "${intoId}" 不能同时出现在待替代列表中`)
+        }
+        const target = this.get(intoId)
+        if (!target) {
+          throw new MemoryStateError('memory_not_found', `目标记忆条目 "${intoId}" 不存在`, 404)
+        }
+        if (target.status !== 'active') {
+          throw new MemoryStateError(
+            'memory_not_active',
+            `目标记忆条目 "${target.id}" 当前状态为 "${target.status}"，仅支持合并至有效（active）记忆`,
+            409,
+          )
+        }
+        if (
+          callerBotId &&
+          target.botId !== callerBotId &&
+          !matchesTrustedPeerMemoryEntry(target, input.trustedPeerScopes)
+        ) {
+          throw new MemoryStateError(
+            'memory_cross_bot_forbidden',
+            `目标记忆条目 "${target.id}" 属于其他智能体，禁止跨智能体合并`,
+            403,
+          )
+        }
+        if (callerBotId) {
+          for (const old of oldEntries) {
+            if (old.botId === callerBotId) continue
+            if (
+              target.scope === 'bot' ||
+              !matchesTrustedPeerMemoryEntry(
+                { botId: old.botId, scope: target.scope, scopeId: target.scopeId },
+                input.trustedPeerScopes,
+              )
+            ) {
+              throw new MemoryStateError(
+                'memory_cross_bot_forbidden',
+                `禁止将其他智能体的共享记忆纠偏至非互信作用域（${target.scope}:${target.scopeId}）`,
+                403,
+              )
+            }
+          }
+        }
+        const markStmt = this.db.prepare(
+          `UPDATE memory_entries
+           SET status = 'superseded', superseded_by = ?, superseded_at_ms = ?,
+               supersede_reason = ?, updated_at_ms = ?
+           WHERE id = ?`,
+        )
+        const updatedOldEntries: LarkMemoryEntry[] = []
+        for (const old of oldEntries) {
+          markStmt.run(target.id, nowMs, reason, nowMs, old.id)
+          const updated = this.get(old.id)!
+          this.syncFts(updated)
+          updatedOldEntries.push(updated)
+        }
+        return {
+          oldEntries: updatedOldEntries,
+          replacementEntry: target,
+          targetMode: 'existing',
+        }
+      }
+
       if (input.replacement) {
-        const repOwnerBotId = input.callerBotId?.trim() || existing.botId
-        const repScope = LarkMemoryScopeSchema.parse(input.replacement.scope ?? existing.scope)
+        const primary = oldEntries[0]!
+        const repOwnerBotId = callerBotId || primary.botId
+        const repScope = LarkMemoryScopeSchema.parse(input.replacement.scope ?? primary.scope)
         const repScopeId =
           repScope === 'bot'
             ? ''
-            : normalizeMemoryScopeId(repScope, input.replacement.scopeId ?? existing.scopeId)
+            : normalizeMemoryScopeId(repScope, input.replacement.scopeId ?? primary.scopeId)
+        if (repScope !== 'bot' && !repScopeId) {
+          throw new Error(`scope="${repScope}" 必须提供有效的 scopeId`)
+        }
+        if (callerBotId) {
+          for (const old of oldEntries) {
+            if (old.botId === callerBotId) continue
+            if (
+              repScope === 'bot' ||
+              !matchesTrustedPeerMemoryEntry(
+                { botId: old.botId, scope: repScope, scopeId: repScopeId },
+                input.trustedPeerScopes,
+              )
+            ) {
+              throw new MemoryStateError(
+                'memory_cross_bot_forbidden',
+                `禁止将其他智能体的共享记忆纠偏至非互信作用域（${repScope}:${repScopeId}）`,
+                403,
+              )
+            }
+          }
+        }
         const repTitle = sanitizeTitle(input.replacement.title)
         const repTitleKey = normalizeMemoryTitleKey(repTitle)
-        const conflict =
-          this.findActiveTitleConflict(
-            repOwnerBotId,
+        const checkBotIds = new Set<string>([repOwnerBotId, ...oldEntries.map((e) => e.botId)])
+        for (const checkBotId of checkBotIds) {
+          const conflict = this.findActiveTitleConflict(
+            checkBotId,
             repScope,
             repScopeId,
             repTitleKey,
-            existing.id,
-          ) ??
-          (repOwnerBotId !== existing.botId
-            ? this.findActiveTitleConflict(
-                existing.botId,
-                repScope,
-                repScopeId,
-                repTitleKey,
-                existing.id,
-              )
-            : undefined)
-        if (conflict) {
-          throw new MemoryStateError(
-            'memory_active_title_conflict',
-            `目标作用域下已存在同标题有效记忆（${conflict}），请更换替代标题或直接更新该条目`,
-            409,
+            oldIdSet,
           )
+          if (conflict) {
+            throw new MemoryStateError(
+              'memory_active_title_conflict',
+              `目标作用域下已存在同标题有效记忆（${conflict}），请更换替代标题或直接更新该条目`,
+              409,
+            )
+          }
+        }
+
+        // Validate replacement content up front before mutating old entries (transaction also rolls back on throw).
+        sanitizeContent(input.replacement.content)
+
+        // Mark all old entries superseded before creating the replacement so reusing one of their titles never collides.
+        const markInitialStmt = this.db.prepare(
+          `UPDATE memory_entries
+           SET status = 'superseded', superseded_at_ms = ?, supersede_reason = ?, updated_at_ms = ?
+           WHERE id = ?`,
+        )
+        for (const old of oldEntries) {
+          markInitialStmt.run(nowMs, reason, nowMs, old.id)
         }
         const upserted = this.upsert(
           {
@@ -930,29 +1111,43 @@ export class MemoryRepo {
             botId: repOwnerBotId,
             scope: repScope,
             scopeId: repScopeId,
-            supersedesId: existing.id,
-            supersedeReason: reason,
             ...(input.trustedPeerScopes ? { trustedPeerScopes: input.trustedPeerScopes } : {}),
           },
           nowMs,
         )
-        replacementEntry = upserted.entry
+        const linkStmt = this.db.prepare(
+          'UPDATE memory_entries SET superseded_by = ? WHERE id = ?',
+        )
+        const updatedOldEntries: LarkMemoryEntry[] = []
+        for (const old of oldEntries) {
+          linkStmt.run(upserted.entry.id, old.id)
+          const updated = this.get(old.id)!
+          this.syncFts(updated)
+          updatedOldEntries.push(updated)
+        }
         return {
-          oldEntry: this.get(existing.id)!,
-          replacementEntry,
+          oldEntries: updatedOldEntries,
+          replacementEntry: upserted.entry,
+          targetMode: 'created',
         }
       }
 
-      this.db
-        .prepare(
-          `UPDATE memory_entries
-           SET status = 'superseded', superseded_at_ms = ?, supersede_reason = ?, updated_at_ms = ?
-           WHERE id = ?`,
-        )
-        .run(nowMs, reason, nowMs, existing.id)
-      const oldEntry = this.get(existing.id)!
-      this.syncFts(oldEntry)
-      return { oldEntry }
+      const markOnlyStmt = this.db.prepare(
+        `UPDATE memory_entries
+         SET status = 'superseded', superseded_at_ms = ?, supersede_reason = ?, updated_at_ms = ?
+         WHERE id = ?`,
+      )
+      const updatedOldEntries: LarkMemoryEntry[] = []
+      for (const old of oldEntries) {
+        markOnlyStmt.run(nowMs, reason, nowMs, old.id)
+        const updated = this.get(old.id)!
+        this.syncFts(updated)
+        updatedOldEntries.push(updated)
+      }
+      return {
+        oldEntries: updatedOldEntries,
+        targetMode: 'none',
+      }
     })
   }
 
@@ -980,8 +1175,43 @@ export class MemoryRepo {
       if (!existing) return undefined
       this.db.prepare('DELETE FROM memory_entries WHERE id = ?').run(existing.id)
       this.db.prepare('DELETE FROM memory_entries_fts WHERE entry_id = ?').run(existing.id)
+      this.recordFtsWrite()
       return existing
     })
+  }
+
+  /**
+   * Physically prunes historical (`superseded` / `archived`) memories older than `retentionDays`
+   * along with any residual FTS5 rows, and optimizes the FTS index when rows were removed.
+   * Active memories are never touched.
+   */
+  pruneHistoricalMemories(retentionDays = 90, nowMs = Date.now()): number {
+    const safeDays = Math.max(1, Math.floor(retentionDays))
+    const cutoffMs = nowMs - safeDays * 24 * 60 * 60_000
+    return this.db.transaction(() => {
+      const staleRows = this.db
+        .prepare(
+          `SELECT id FROM memory_entries
+           WHERE status IN ('superseded', 'archived') AND updated_at_ms < ?`,
+        )
+        .all(cutoffMs) as Array<{ id: string }>
+      if (staleRows.length === 0) return 0
+      const delEntry = this.db.prepare('DELETE FROM memory_entries WHERE id = ?')
+      const delFts = this.db.prepare('DELETE FROM memory_entries_fts WHERE entry_id = ?')
+      for (const row of staleRows) {
+        delEntry.run(row.id)
+        delFts.run(row.id)
+      }
+      this.optimizeFts()
+      return staleRows.length
+    })
+  }
+
+  optimizeFts(): void {
+    this.db
+      .prepare("INSERT INTO memory_entries_fts(memory_entries_fts) VALUES ('optimize')")
+      .run()
+    this.ftsWriteCount = 0
   }
 
   recordRecalls(ids: readonly string[], nowMs = Date.now()): void {
@@ -1054,16 +1284,40 @@ export class MemoryRepo {
     scope: LarkMemoryScope,
     scopeId: string,
     titleKey: string,
-    excludeId: string,
+    excludeId: string | ReadonlySet<string>,
   ): string | undefined {
+    if (typeof excludeId === 'string') {
+      const row = this.db
+        .prepare(
+          `SELECT id FROM memory_entries
+           WHERE bot_id = ? AND scope = ? AND scope_id = ? AND title_key = ?
+             AND status = 'active' AND id != ?
+           LIMIT 1`,
+        )
+        .get(botId, scope, scopeId, titleKey, excludeId) as { id?: string } | undefined
+      return row?.id?.trim() || undefined
+    }
+    const excluded = Array.from(excludeId)
+    if (excluded.length === 0) {
+      const row = this.db
+        .prepare(
+          `SELECT id FROM memory_entries
+           WHERE bot_id = ? AND scope = ? AND scope_id = ? AND title_key = ?
+             AND status = 'active'
+           LIMIT 1`,
+        )
+        .get(botId, scope, scopeId, titleKey) as { id?: string } | undefined
+      return row?.id?.trim() || undefined
+    }
+    const placeholders = excluded.map(() => '?').join(', ')
     const row = this.db
       .prepare(
         `SELECT id FROM memory_entries
          WHERE bot_id = ? AND scope = ? AND scope_id = ? AND title_key = ?
-           AND status = 'active' AND id != ?
+           AND status = 'active' AND id NOT IN (${placeholders})
          LIMIT 1`,
       )
-      .get(botId, scope, scopeId, titleKey, excludeId) as { id?: string } | undefined
+      .get(botId, scope, scopeId, titleKey, ...excluded) as { id?: string } | undefined
     return row?.id?.trim() || undefined
   }
 
@@ -1294,12 +1548,21 @@ export class MemoryRepo {
 
   private syncFts(entry: LarkMemoryEntry): void {
     this.db.prepare('DELETE FROM memory_entries_fts WHERE entry_id = ?').run(entry.id)
-    if (entry.status !== 'active') return
-    this.db
-      .prepare(
-        'INSERT INTO memory_entries_fts (entry_id, bot_id, title, content, tags) VALUES (?, ?, ?, ?, ?)',
-      )
-      .run(entry.id, entry.botId, entry.title, entry.content, entry.tags.join(' '))
+    if (entry.status === 'active') {
+      this.db
+        .prepare(
+          'INSERT INTO memory_entries_fts (entry_id, bot_id, title, content, tags) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(entry.id, entry.botId, entry.title, entry.content, entry.tags.join(' '))
+    }
+    this.recordFtsWrite()
+  }
+
+  private recordFtsWrite(): void {
+    this.ftsWriteCount += 1
+    if (this.ftsWriteCount >= MemoryRepo.FTS_OPTIMIZE_WRITE_INTERVAL) {
+      this.optimizeFts()
+    }
   }
 
   private hydrate(row: MemoryRow): LarkMemoryEntry {

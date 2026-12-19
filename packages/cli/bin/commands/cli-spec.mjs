@@ -380,11 +380,11 @@ export const CLI_COMMAND_SPECS = Object.freeze({
 子命令：
   list       列出记忆（支持 --scope/--type/--status/--limit/--compact）
   search     全文检索记忆（支持 --compact）
-  get        按 ID 查看单条记忆全文
+  get        按 ID 查看单条或批量记忆全文
   facets     查看各分类与作用域统计
   upsert     新建或合并记忆（feedback/user/project/reference）
   update     局部更新标题、正文、标签或置顶状态
-  supersede  双时态纠偏替代旧记忆
+  supersede  双时态纠偏替代（支持多 ID 合并至新记忆或 --into <targetId>）
   verify     批量刷新经核验仍准确的记忆时间戳
   forget     归档软失效记忆（别名 archive）
   delete     软删除或硬删除记忆（--hard 需管理员审批）
@@ -403,7 +403,7 @@ export const CLI_COMMAND_SPECS = Object.freeze({
       },
       get: {
         flags: ['bot'],
-        help: `用法：workmate memory get <memoryId> [--bot <botId>]`,
+        help: `用法：workmate memory get <memoryId> [<memoryId2> ...] [--bot <botId>]`,
       },
       facets: {
         flags: ['bot'],
@@ -455,9 +455,10 @@ export const CLI_COMMAND_SPECS = Object.freeze({
           'tags',
           'confidence',
           'reason',
+          'into',
           'pin',
         ],
-        help: `用法：workmate memory supersede <oldMemoryId> --reason "<替代原因>" --type <类型> --title "<新标题>" (--content "<新正文>" | --content-file <路径>)`,
+        help: `用法：workmate memory supersede <oldId1> [<oldId2> ...] --reason "<替代原因>" (--into <targetId> | --type <类型> --title "<新标题>" (--content "<新正文>" | --content-file <路径>))`,
       },
       verify: {
         flags: ['bot'],

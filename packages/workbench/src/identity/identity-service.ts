@@ -1043,11 +1043,25 @@ export class MemberIdentityService {
     if (config.tools.some((t) => t.name === cleanTool && t.mode === 'gh')) {
       this.syncMemberGitConfig(member, ensureMemberSandboxDirs(this.host.dataDir, member.slug), config)
     }
+    this.repo.recordAudit({
+      unionId: member.unionId,
+      memberSlug: member.slug,
+      toolName: cleanTool,
+      action: 'grant',
+      outcome: 'allowed',
+      reason: input.accountLabel
+        ? `管理员手动标记为已授权（${input.accountLabel}）`
+        : '管理员手动标记为已授权',
+    })
     return grant
   }
 
   listAuditEvents(options?: ListIdentityAuditOptions): IdentityAuditEventRecord[] {
     return this.repo.listAuditEvents(options)
+  }
+
+  purgeExpiredPendingAuthMeta(nowMs = Date.now()): number {
+    return this.repo.purgeExpiredPendingAuthMeta(nowMs)
   }
 
   dispose(): void {
