@@ -1,6 +1,6 @@
 {
   "name": "@workmate/workbench",
-  "version": "0.1.141",
+  "version": "0.1.142",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
