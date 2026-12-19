@@ -1,4 +1,4 @@
-import type { ScheduleEntryLike } from '../schedule-notifier.js'
+import type { ScheduleEntryLike } from './types.js'
 
 const WEEKDAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const RRULE_WEEKDAY_MAP: Record<string, number> = {
