@@ -163,6 +163,18 @@ export class BotConnectionPool {
   async stopAll(): Promise<void> {
     await Promise.all([...this.transports.values()].map((m) => m.transport.stop().catch(() => {})))
     this.transports.clear()
+    this.botSyncQueues.clear()
+    this.preserveLocalDescriptionBots.clear()
+    this.hydratedProfileBots.clear()
+    this.profileAttemptedBots.clear()
+    this.botCreatorOpenIds.clear()
+    this.creatorAdminSeedInFlight.clear()
+    this.handledBotAddedEvents.clear()
+    this.recentBotAddedChats.clear()
+    this.autoCallbackSyncedAppIds.clear()
+    this.callbackRefreshInFlight.clear()
+    this.groupMemberSyncCache.clear()
+    this.groupMemberSyncInFlight.clear()
   }
 
   /**

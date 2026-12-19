@@ -34,7 +34,7 @@ export const DEFAULT_CHAT_TAB_NAME = '任务看板'
 
 const MAX_BOARD_OPEN_ITEMS = 10
 const MAX_BOARD_DONE_ITEMS = 5
-const MEMBER_AUTH_CACHE_TTL_MS = 5 * 60_000
+export const MEMBER_AUTH_CACHE_TTL_MS = 60_000
 const MAX_MEMBER_AUTH_CACHE = 256
 
 export interface TopicBoardSyncResult {
@@ -538,7 +538,7 @@ export class TopicBoardService {
    * Best-effort removes top-notice / pin for the group's current board card and
    * clears tracked board message metadata.
    */
-  unpinBoard(rawChatId: string, fallbackBotId: string): Promise<TopicBoardSyncResult> {
+  unpinBoard(rawChatId: string, fallbackBotId = ''): Promise<TopicBoardSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     this.cancelPendingDebounce(chatId)
@@ -699,7 +699,7 @@ export class TopicBoardService {
     }
   }
 
-  removeChatTab(rawChatId: string, fallbackBotId: string): Promise<TopicChatTabSyncResult> {
+  removeChatTab(rawChatId: string, fallbackBotId = ''): Promise<TopicChatTabSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     return this.enqueueChatTask(chatId, async () => {

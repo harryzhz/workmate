@@ -481,6 +481,19 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
     },
     handler: async ({ manager, params }) => {
       const botId = params.botId!
+      const boardsOwnedByBot = manager.store.topicBoardRepo?.listBoards?.(botId) ?? []
+      if (boardsOwnedByBot.length > 0 && manager.topicBoard) {
+        const allGroups = manager.store.listGroups()
+        for (const board of boardsOwnedByBot) {
+          const hasOtherBotInChat = allGroups.some(
+            (g) => g.chatId === board.chatId && g.botId !== botId,
+          )
+          if (!hasOtherBotInChat) {
+            await manager.topicBoard.unpinBoard?.(board.chatId, botId).catch(() => {})
+            await manager.topicBoard.removeChatTab?.(board.chatId, botId).catch(() => {})
+          }
+        }
+      }
       const existed = manager.store.deleteBot(botId)
       await manager.syncBot(botId)
       manager.sessionViewer?.invalidateAccess()

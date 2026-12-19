@@ -73,12 +73,14 @@ const STORAGE_MAX_ENTRIES_PER_ROOT = 12_000
 const VITALS_SAMPLE_INTERVAL_MS = 60_000
 const VITALS_MAX_POINTS = 60
 const MAX_MODEL_CACHE_SESSIONS = 1000
+export const MAX_SENDER_TURNS_PER_SESSION = 256
 const RECENT_AUDIT_SCAN_LIMIT = 200
 const RECENT_ERROR_SCAN_LIMIT = 120
 const RECENT_ERROR_DISPLAY_LIMIT = 12
 
 interface ActiveBindingIndex {
   readonly byBot: ReadonlyMap<string, number>
+  readonly byChat: ReadonlyMap<string, number>
   readonly byBotChat: ReadonlyMap<string, ReadonlyMap<string, number>>
 }
 
@@ -94,9 +96,11 @@ function calcPctRate(numerator: number, denominator: number, zeroFallback = 0): 
 
 function indexActiveBindings(bindings: readonly LarkSessionBinding[]): ActiveBindingIndex {
   const byBot = new Map<string, number>()
+  const byChat = new Map<string, number>()
   const byBotChat = new Map<string, Map<string, number>>()
   for (const b of bindings) {
     byBot.set(b.botId, (byBot.get(b.botId) ?? 0) + 1)
+    byChat.set(b.chatId, (byChat.get(b.chatId) ?? 0) + 1)
     let chatCounts = byBotChat.get(b.botId)
     if (!chatCounts) {
       chatCounts = new Map<string, number>()
@@ -104,7 +108,7 @@ function indexActiveBindings(bindings: readonly LarkSessionBinding[]): ActiveBin
     }
     chatCounts.set(b.chatId, (chatCounts.get(b.chatId) ?? 0) + 1)
   }
-  return { byBot, byBotChat }
+  return { byBot, byChat, byBotChat }
 }
 
 function countFilteredBindings(
@@ -603,12 +607,17 @@ export class ObservabilityService {
     filters: PayloadFilters,
     explicitNowMs: number | undefined,
   ): Promise<ObservabilityRepoAggregate> {
+    const managedBotOpenIds = this.host
+      .listBotStatuses()
+      .map((s) => s.botOpenId?.trim() ?? '')
+      .filter(Boolean)
     const queryOptions = {
       ...(window ? { window } : {}),
       ...(filters.botId ? { botId: filters.botId } : {}),
       ...(filters.chatId ? { chatId: filters.chatId } : {}),
       ...(filters.senderId ? { senderId: filters.senderId } : {}),
       ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
+      ...(managedBotOpenIds.length > 0 ? { managedBotOpenIds } : {}),
     }
     const agg = this.host.store.queryObservabilityAggregate(queryOptions)
     if (agg.unresolvedSenderChats.length === 0 || !this.host.syncGroupMemberProfiles) {
@@ -734,7 +743,9 @@ export class ObservabilityService {
     )
     const chatRanking = agg.chatRanking.map((row) => ({
       ...row,
-      activeBindings: bindingIndex.byBotChat.get(row.botId)?.get(row.chatId) ?? 0,
+      activeBindings: botId
+        ? (bindingIndex.byBotChat.get(row.botId)?.get(row.chatId) ?? 0)
+        : (bindingIndex.byChat.get(row.chatId) ?? 0),
     }))
     return { allBotRows, botRanking, chatRanking }
   }
@@ -877,6 +888,7 @@ export class ObservabilityService {
       : agg.listeners
     const proactive = this.buildProactiveMetrics({ agg, botId, botsById, dreamSessions })
 
+    const replyScopedTokens = Math.max(0, cur.totalTokens - cur.backgroundTokens)
     return {
       tokens: {
         total: cur.totalTokens,
@@ -886,7 +898,7 @@ export class ObservabilityService {
         cacheWrite: cur.cacheWriteTokens,
         reasoning: cur.reasoningTokens,
         cacheHitRate: calcPctRate(cur.cacheReadTokens, promptTokens),
-        avgPerReply: cur.replied > 0 ? Math.round(cur.totalTokens / cur.replied) : 0,
+        avgPerReply: cur.replied > 0 ? Math.round(replyScopedTokens / cur.replied) : 0,
         deltaPct: calcDeltaPct(cur.totalTokens, prev.totalTokens),
       },
       sessions: {
@@ -1099,7 +1111,7 @@ export class ObservabilityService {
       const turn =
         typeof rawTurn === 'number' && Number.isFinite(rawTurn) ? rawTurn : state.currentTurn
       if (turn !== undefined) {
-        state.byTurn.set(turn, extracted)
+        this.recordSessionTurnSender(state, turn, extracted)
       }
       if (extracted?.openId) {
         const attr = this.resolveSessionAttribution(sid, session)
@@ -1212,6 +1224,22 @@ export class ObservabilityService {
     }
   }
 
+  private recordSessionTurnSender(
+    state: SessionSenderState,
+    turn: number,
+    sender: ExtractedTurnSender | null,
+  ): void {
+    if (state.byTurn.has(turn)) {
+      state.byTurn.delete(turn)
+    }
+    state.byTurn.set(turn, sender)
+    while (state.byTurn.size > MAX_SENDER_TURNS_PER_SESSION) {
+      const oldestTurn = state.byTurn.keys().next().value
+      if (oldestTurn === undefined) break
+      state.byTurn.delete(oldestTurn)
+    }
+  }
+
   private getOrCreateSessionSenderState(sessionId: string): SessionSenderState {
     let state = this.sessionSenders.get(sessionId)
     if (state) {
@@ -1303,7 +1331,7 @@ export class ObservabilityService {
         const effectiveTurn =
           typeof rawTurn === 'number' && Number.isFinite(rawTurn) ? rawTurn : curTurn
         if (effectiveTurn !== undefined) {
-          state.byTurn.set(effectiveTurn, extracted)
+          this.recordSessionTurnSender(state, effectiveTurn, extracted)
         }
       }
     }

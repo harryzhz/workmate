@@ -91,6 +91,8 @@ export function collectSessionRecentContextImageIds(session?: Session): Set<stri
   return ids
 }
 
+export const MAX_SENT_MESSAGE_IDS_PER_SESSION = 500
+
 /**
  * Hydrates inbound turn payloads: resolves sender identity/telemetry, backfills
  * cold triage history, tracks injected/sent Feishu message IDs for quote dedup,
@@ -366,8 +368,19 @@ export class InboundPayloadHydrator {
           const oldest = this.sentMessageIdsBySession.keys().next().value
           if (oldest) this.sentMessageIdsBySession.delete(oldest)
         }
+      } else {
+        this.sentMessageIdsBySession.delete(sid)
+        this.sentMessageIdsBySession.set(sid, bucket)
+      }
+      if (bucket.has(cleanId)) {
+        bucket.delete(cleanId)
       }
       bucket.add(cleanId)
+      while (bucket.size > MAX_SENT_MESSAGE_IDS_PER_SESSION) {
+        const oldestId = bucket.values().next().value
+        if (oldestId === undefined) break
+        bucket.delete(oldestId)
+      }
     }
     if (!session) return
     try {

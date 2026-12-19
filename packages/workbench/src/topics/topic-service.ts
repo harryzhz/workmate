@@ -246,6 +246,57 @@ export class TopicService {
     return cleanFallback
   }
 
+  /**
+   * Keeps `existingOwnerBotId` only while that bot still exists and is enabled;
+   * otherwise automatically re-resolves a live enabled owner bot for `chatId`
+   * so deleted/disabled historical owners never permanently deadlock emoji sync.
+   */
+  resolveLiveOwnerBotId(
+    chatId: string,
+    existingOwnerBotId: string | undefined,
+    fallbackBotId = '',
+  ): string | undefined {
+    const existingId = existingOwnerBotId?.trim() || ''
+    if (existingId) {
+      const existingBot = this.host.store.getBot(existingId)
+      if (existingBot && existingBot.enabled) {
+        return existingBot.id
+      }
+    }
+
+    const cleanChatId = chatId.trim()
+    const cleanFallback = fallbackBotId.trim()
+    const resolved = this.resolveOwnerBotId(cleanChatId, cleanFallback)
+    if (resolved) {
+      const resolvedBot = this.host.store.getBot(resolved)
+      if (resolvedBot && resolvedBot.enabled) {
+        return resolvedBot.id
+      }
+    }
+
+    if (cleanFallback) {
+      const fallbackBot = this.host.store.getBot(cleanFallback)
+      if (fallbackBot && fallbackBot.enabled) {
+        return fallbackBot.id
+      }
+    }
+
+    if (cleanChatId) {
+      const chatGroups = this.host.store
+        .listGroups()
+        .filter((g) => g.chatId === cleanChatId)
+        .sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.botId.localeCompare(b.botId))
+      for (const grp of chatGroups) {
+        const candidate = this.host.store.getBot(grp.botId)
+        if (candidate && candidate.enabled) {
+          return candidate.id
+        }
+      }
+    }
+
+    return undefined
+  }
+
   resolveTopic(chatId: string, lookup: ResolveChatTopicLookup): ChatTopicRecord | undefined {
     return this.host.store.topicRepo.resolveTopic(chatId, lookup)
   }
@@ -435,7 +486,9 @@ export class TopicService {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     })
 
-    const ownerBotId = existing?.ownerBotId || this.resolveOwnerBotId(msg.chatId, bot.id)
+    const ownerBotId =
+      this.resolveLiveOwnerBotId(msg.chatId, existing?.ownerBotId, bot.id) ||
+      this.resolveOwnerBotId(msg.chatId, bot.id)
     const heuristicTitle =
       existing?.title.trim()
         ? undefined
@@ -471,6 +524,11 @@ export class TopicService {
       nowMs,
     })
     if (!saved) return undefined
+    if (existing && ownerBotId && saved.ownerBotId !== ownerBotId) {
+      saved =
+        this.host.store.topicRepo.updateOwnerBotId(saved.chatId, saved.topicAnchor, ownerBotId) ??
+        saved
+    }
 
     saved = this.adoptInitialTurnReactionIfEligible(saved, input.adoptedReaction)
 
@@ -1030,8 +1088,26 @@ export class TopicService {
     const latest = this.host.store.topicRepo.getTopic(chatId, topicAnchor)
     if (!latest || !latest.rootMessageId) return
 
-    const ownerBot = this.host.store.getBot(latest.ownerBotId)
-    if (!ownerBot) return
+    let effectiveOwnerBotId = latest.ownerBotId
+    let ownerBot = this.host.store.getBot(effectiveOwnerBotId)
+    if (!ownerBot || !ownerBot.enabled) {
+      const healedOwnerBotId = this.resolveLiveOwnerBotId(
+        latest.chatId,
+        undefined,
+        latest.lastActorBotId ?? '',
+      )
+      if (!healedOwnerBotId) return
+      ownerBot = this.host.store.getBot(healedOwnerBotId)
+      if (!ownerBot || !ownerBot.enabled) return
+      effectiveOwnerBotId = ownerBot.id
+      if (effectiveOwnerBotId !== latest.ownerBotId) {
+        this.host.store.topicRepo.updateOwnerBotId(
+          latest.chatId,
+          latest.topicAnchor,
+          effectiveOwnerBotId,
+        )
+      }
+    }
     const ownerGroup = this.loadEffectiveGroup(ownerBot.id, latest.chatId)
     if (!resolveEffectiveTopicStatusReaction(ownerBot, ownerGroup)) return
 
@@ -1039,15 +1115,15 @@ export class TopicService {
     if (
       latest.statusReactionEmoji === targetEmoji &&
       latest.statusReactionId &&
-      latest.statusReactionBotId === latest.ownerBotId
+      latest.statusReactionBotId === effectiveOwnerBotId
     ) {
       return
     }
 
-    const ownerTransport = this.host.getTransport(latest.ownerBotId)
+    const ownerTransport = this.host.getTransport(effectiveOwnerBotId)
     if (!ownerTransport) {
       this.host.ctx.logger?.warn?.(
-        `[workmate][topics] owner bot "${latest.ownerBotId}" transport offline; skipped status emoji ${targetEmoji}`,
+        `[workmate][topics] owner bot "${effectiveOwnerBotId}" transport offline; skipped status emoji ${targetEmoji}`,
       )
       return
     }
@@ -1077,7 +1153,7 @@ export class TopicService {
 
     this.host.store.topicRepo.updateReactionState(latest.chatId, latest.topicAnchor, {
       reactionId: newReactionId ?? null,
-      botId: newReactionId ? latest.ownerBotId : null,
+      botId: newReactionId ? effectiveOwnerBotId : null,
       emoji: newReactionId ? targetEmoji : null,
     })
   }

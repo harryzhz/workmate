@@ -40,6 +40,7 @@ import {
 import { compactHistoricalLlmSteps } from './observability/compaction.js'
 import { queryCurrentWindowPushdown } from './observability/current-window-pushdown.js'
 import {
+  collectManagedBotSenderIds,
   createSenderIdentityResolver,
   isReadableSenderName,
   type ResolvedSenderIdentity,
@@ -231,6 +232,7 @@ export class ObservabilityRepo {
     private readonly db: BridgeDatabase,
     private readonly config: ConfigRepo,
     private readonly targetResolver?: ChatTargetResolver,
+    private readonly getBotOpenId?: (botId: string) => string | undefined,
   ) {}
 
   private invalidateAggregateCache(): void {
@@ -532,6 +534,135 @@ export class ObservabilityRepo {
           model,
         )
         if (Number(res.changes) > 0) updated += Number(res.changes)
+      }
+    })
+    if (updated > 0) {
+      this.invalidateAggregateCache()
+    }
+    return updated
+  }
+
+  /**
+   * Backfills empty `agent_preset` on historical `id LIKE 'audit:%'` telemetry rows
+   * using (1) same-session non-empty `telemetry_usage_events`, (2) `session_bindings`,
+   * (3) `dream_sessions`, or (4) bot's configured `agentPreset` (via row or `managed_sessions`).
+   */
+  repairHistoricalAuditPresets(): number {
+    const candidates = this.db
+      .prepare(
+        `SELECT id, bot_id, session_id
+         FROM telemetry_usage_events
+         WHERE id LIKE 'audit:%' AND trim(agent_preset) = ''`,
+      )
+      .all() as Array<{ id: string; bot_id: string; session_id: string }>
+    if (candidates.length === 0) return 0
+
+    const distinctSessions = [
+      ...new Set(candidates.map((c) => c.session_id.trim()).filter(Boolean)),
+    ]
+    const eventPresetBySession = new Map<string, string>()
+    const bindingPresetBySession = new Map<string, string>()
+    const dreamPresetBySession = new Map<string, string>()
+    const managedBotBySession = new Map<string, string>()
+
+    const CHUNK_SIZE = 400
+    for (let i = 0; i < distinctSessions.length; i += CHUNK_SIZE) {
+      const chunk = distinctSessions.slice(i, i + CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(', ')
+
+      const evRows = this.db
+        .prepare(
+          `SELECT session_id, agent_preset
+           FROM telemetry_usage_events
+           WHERE session_id IN (${placeholders}) AND trim(agent_preset) != ''
+           ORDER BY timestamp_ms DESC`,
+        )
+        .all(...chunk) as Array<{ session_id: string; agent_preset: string }>
+      for (const r of evRows) {
+        const sid = r.session_id.trim()
+        const preset = r.agent_preset.trim()
+        if (sid && preset && !eventPresetBySession.has(sid)) {
+          eventPresetBySession.set(sid, preset)
+        }
+      }
+
+      const bindingRows = this.db
+        .prepare(
+          `SELECT session_id, agent_preset
+           FROM session_bindings
+           WHERE session_id IN (${placeholders}) AND trim(agent_preset) != ''`,
+        )
+        .all(...chunk) as Array<{ session_id: string; agent_preset: string }>
+      for (const r of bindingRows) {
+        const sid = r.session_id.trim()
+        const preset = r.agent_preset.trim()
+        if (sid && preset && !bindingPresetBySession.has(sid)) {
+          bindingPresetBySession.set(sid, preset)
+        }
+      }
+
+      const dreamRows = this.db
+        .prepare(
+          `SELECT session_id, payload_json
+           FROM dream_sessions
+           WHERE session_id IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{ session_id: string; payload_json: string }>
+      for (const r of dreamRows) {
+        const sid = r.session_id.trim()
+        if (!sid || dreamPresetBySession.has(sid)) continue
+        try {
+          const parsed = JSON.parse(r.payload_json) as { agentPreset?: unknown }
+          const preset = typeof parsed.agentPreset === 'string' ? parsed.agentPreset.trim() : ''
+          if (preset) dreamPresetBySession.set(sid, preset)
+        } catch {
+          // Ignore malformed dream_sessions payload_json row.
+        }
+      }
+
+      const managedRows = this.db
+        .prepare(
+          `SELECT session_id, bot_id
+           FROM managed_sessions
+           WHERE session_id IN (${placeholders}) AND trim(bot_id) != ''`,
+        )
+        .all(...chunk) as Array<{ session_id: string; bot_id: string }>
+      for (const r of managedRows) {
+        const sid = r.session_id.trim()
+        const bId = r.bot_id.trim()
+        if (sid && bId && !managedBotBySession.has(sid)) {
+          managedBotBySession.set(sid, bId)
+        }
+      }
+    }
+
+    const botPresetById = new Map<string, string>()
+    for (const bot of this.config.listBots()) {
+      const preset = bot.agentPreset.trim()
+      if (preset) botPresetById.set(bot.id, preset)
+    }
+
+    const updateStmt = this.db.prepare(
+      `UPDATE telemetry_usage_events
+       SET agent_preset = ?
+       WHERE id = ? AND trim(agent_preset) = ''`,
+    )
+    let updated = 0
+    this.db.transaction(() => {
+      for (const row of candidates) {
+        const sid = row.session_id.trim()
+        const resolvedBotId = row.bot_id.trim() || (sid ? managedBotBySession.get(sid) ?? '' : '')
+        const preset =
+          (sid
+            ? eventPresetBySession.get(sid) ||
+              bindingPresetBySession.get(sid) ||
+              dreamPresetBySession.get(sid)
+            : undefined) ||
+          (resolvedBotId ? botPresetById.get(resolvedBotId) : undefined) ||
+          ''
+        if (!preset) continue
+        const res = updateStmt.run(preset, row.id)
+        updated += Number(res.changes) || 0
       }
     })
     if (updated > 0) {
@@ -1136,6 +1267,7 @@ export class ObservabilityRepo {
     readonly chatId?: string
     readonly senderId?: string
     readonly nowMs?: number
+    readonly managedBotOpenIds?: readonly string[]
   }): ObservabilityRepoAggregate {
     const spec = resolveWindowSpec(options.window)
     const nowMs = options.nowMs ?? Date.now()
@@ -1145,7 +1277,18 @@ export class ObservabilityRepo {
     const botId = options.botId?.trim() || ''
     const chatId = options.chatId?.trim() || ''
     const senderId = options.senderId?.trim() || ''
-    const cacheKey = `${spec.window}|${botId}|${chatId}|${senderId}|${alignedEndMs}`
+    const bots = this.config.listBots()
+    const extraOpenIds = new Set<string>()
+    for (const bot of bots) {
+      const openId = this.getBotOpenId?.(bot.id)?.trim()
+      if (openId) extraOpenIds.add(openId)
+    }
+    for (const raw of options.managedBotOpenIds ?? []) {
+      const openId = raw.trim()
+      if (openId) extraOpenIds.add(openId)
+    }
+    const managedOpenKey = extraOpenIds.size > 0 ? [...extraOpenIds].sort().join(',') : ''
+    const cacheKey = `${spec.window}|${botId}|${chatId}|${senderId}|${alignedEndMs}|${managedOpenKey}`
     const wallNow = Date.now()
     const isLiveNow = options.nowMs === undefined
     if (isLiveNow) {
@@ -1159,7 +1302,7 @@ export class ObservabilityRepo {
       this.ensureHourlyRollupsBackfilled()
     }
     const profiles = this.listSenderProfiles()
-    const bots = this.config.listBots()
+    const managedBotSenderIds = collectManagedBotSenderIds(bots, profiles, extraOpenIds)
 
     const pushdown = queryCurrentWindowPushdown({
       db: this.db,
@@ -1175,6 +1318,7 @@ export class ObservabilityRepo {
       senderId,
       profiles,
       bots,
+      managedBotSenderIds,
     })
 
     const {

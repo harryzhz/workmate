@@ -1,10 +1,34 @@
+import {
+  resolveEffectiveTopicBoardEnabled,
+  resolveEffectiveTopicChatTabEnabled,
+} from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
+import type { LarkBridgeStore } from '../store.js'
 import {
   assertCliGroupReadScope,
   filterGroupsForCliScope,
   resolveCliCallerScope,
 } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
+
+function inspectChatTopicSurfaceState(
+  store: LarkBridgeStore,
+  chatId: string,
+): { readonly anyBoardEnabled: boolean; readonly anyChatTabEnabled: boolean } {
+  let anyBoardEnabled = false
+  let anyChatTabEnabled = false
+  for (const grp of store.listGroups()) {
+    if (grp.chatId !== chatId) continue
+    const bot = store.getBot(grp.botId)
+    if (!bot || !bot.enabled) continue
+    const effective =
+      typeof store.getEffectiveGroup === 'function' ? store.getEffectiveGroup(bot.id, chatId) : grp
+    if (!effective || !effective.enabled) continue
+    if (resolveEffectiveTopicBoardEnabled(bot, effective)) anyBoardEnabled = true
+    if (resolveEffectiveTopicChatTabEnabled(bot, effective)) anyChatTabEnabled = true
+  }
+  return { anyBoardEnabled, anyChatTabEnabled }
+}
 
 export const groupRoutes: readonly LarkRouteDefinition[] = [
   {
@@ -100,6 +124,15 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
           assertExistingWorkingDirectory(bot.defaultWorkingDir, '继承的智能体工作目录')
         }
       }
+      const prevBoard = manager.store.topicBoardRepo?.getBoard?.(chatId)
+      const prevSurface = inspectChatTopicSurfaceState(manager.store, chatId)
+      const prevSelfBot = manager.store.getBot(botId)
+      const prevSelfBoard = Boolean(
+        prevSelfBot?.enabled && resolveEffectiveTopicBoardEnabled(prevSelfBot, existingGroup),
+      )
+      const prevSelfTab = Boolean(
+        prevSelfBot?.enabled && resolveEffectiveTopicChatTabEnabled(prevSelfBot, existingGroup),
+      )
       const { syncLocalPeers, ...groupPatch } = body
       const saved = manager.store.upsertGroup({ ...groupPatch, botId, chatId })
       manager.cancelDisabledTurns?.(botId, chatId)
@@ -110,6 +143,25 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
           : []
       for (const peerBotId of syncedLocalBotIds) {
         await manager.syncGroupWorkspace(peerBotId, chatId).catch(() => {})
+      }
+      const nextSurface = inspectChatTopicSurfaceState(manager.store, chatId)
+      const shouldUnpinBoard =
+        !nextSurface.anyBoardEnabled &&
+        (prevSurface.anyBoardEnabled ||
+          prevSelfBoard ||
+          Boolean(prevBoard?.boardMessageId) ||
+          Boolean(prevBoard?.pinnedMode && prevBoard.pinnedMode !== 'none'))
+      if (shouldUnpinBoard) {
+        await manager.topicBoard?.unpinBoard?.(chatId, botId).catch(() => {})
+      }
+      const shouldRemoveChatTab =
+        !nextSurface.anyChatTabEnabled &&
+        (prevSurface.anyChatTabEnabled ||
+          prevSelfTab ||
+          Boolean(prevBoard?.chatTabId) ||
+          Boolean(prevBoard?.chatTabUrl))
+      if (shouldRemoveChatTab) {
+        await manager.topicBoard?.removeChatTab?.(chatId, botId).catch(() => {})
       }
       manager.sessionViewer?.invalidateAccess()
       return ok({
@@ -124,11 +176,28 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
     method: 'DELETE',
     pattern: '/groups/:botId/:chatId',
     policy: 'console_admin',
-    handler: ({ manager, params }) => {
+    handler: async ({ manager, params }) => {
       const botId = params.botId!
       const chatId = params.chatId!
+      const prevBoard = manager.store.topicBoardRepo?.getBoard?.(chatId)
       const deleted = manager.store.deleteGroup(botId, chatId)
       manager.cancelDisabledTurns?.(botId, chatId)
+      if (deleted) {
+        const remainingForChat = manager.store.listGroups().filter((g) => g.chatId === chatId)
+        if (remainingForChat.length === 0) {
+          await manager.topicBoard?.unpinBoard?.(chatId, botId).catch(() => {})
+          await manager.topicBoard?.removeChatTab?.(chatId, botId).catch(() => {})
+          manager.store.topicBoardRepo?.deleteBoard?.(chatId)
+        } else if (prevBoard) {
+          const nextSurface = inspectChatTopicSurfaceState(manager.store, chatId)
+          if (!nextSurface.anyBoardEnabled && (prevBoard.boardMessageId || prevBoard.pinnedMode !== 'none')) {
+            await manager.topicBoard?.unpinBoard?.(chatId, botId).catch(() => {})
+          }
+          if (!nextSurface.anyChatTabEnabled && (prevBoard.chatTabId || prevBoard.chatTabUrl)) {
+            await manager.topicBoard?.removeChatTab?.(chatId, botId).catch(() => {})
+          }
+        }
+      }
       manager.sessionViewer?.invalidateAccess()
       return ok(
         deleted ? { ok: true } : { ok: false, error: 'group_not_found' },

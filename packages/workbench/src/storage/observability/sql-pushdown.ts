@@ -234,6 +234,7 @@ export function accumulateUsageRangeSqlIntoTotals(
            COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0) AS cache_write_tokens,
            COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0) AS reasoning_tokens,
            COALESCE(SUM(${totExpr}), 0) AS total_tokens,
+           COALESCE(SUM(CASE WHEN record_kind = 'triage' OR trigger IN ('dreaming', 'triage') THEN (${totExpr}) ELSE 0 END), 0) AS background_tokens,
            COALESCE(SUM(COALESCE(tool_calls, 0)), 0) AS tool_calls,
            COALESCE(SUM(COALESCE(tool_errors, 0)), 0) AS tool_errors,
            COALESCE(SUM(CASE WHEN record_kind = 'llm_step' THEN COALESCE(step_count, 1) ELSE 0 END), 0) AS llm_steps,
@@ -264,6 +265,7 @@ export function accumulateUsageRangeSqlIntoTotals(
       target.cacheWriteTokens += Number(agg.cache_write_tokens) || 0
       target.reasoningTokens += Number(agg.reasoning_tokens) || 0
       target.totalTokens += Number(agg.total_tokens) || 0
+      target.backgroundTokens += Number(agg.background_tokens) || 0
       target.toolCalls += Number(agg.tool_calls) || 0
       target.toolErrors += Number(agg.tool_errors) || 0
       target.llmSteps += Number(agg.llm_steps) || 0
@@ -419,7 +421,11 @@ export function accumulateDailyRollupsIntoTotals(
     target.cacheReadTokens += Number(row.cache_read_tokens) || 0
     target.cacheWriteTokens += Number(row.cache_write_tokens) || 0
     target.reasoningTokens += Number(row.reasoning_tokens) || 0
-    target.totalTokens += Number(row.total_tokens) || 0
+    const rowTotalTokens = Number(row.total_tokens) || 0
+    target.totalTokens += rowTotalTokens
+    if (trigger === 'dreaming' || trigger === 'triage') {
+      target.backgroundTokens += rowTotalTokens
+    }
     const runs = replied + silent + errors
     if (trigger === 'schedule') target.scheduleRuns += runs
     else if (trigger === 'reminder') target.reminderRuns += runs

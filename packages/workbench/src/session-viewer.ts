@@ -97,6 +97,9 @@ const MAX_VIEWER_BODY_BYTES = 2 * 1024 * 1024
 const STREAM_HEARTBEAT_MS = 25_000
 const MAX_MUXES_PER_SESSION = 16
 const MAX_STREAMS_PER_MUX = 64
+export const MAX_VIEWER_PEERS = 32
+export const VIEWER_PEER_IDLE_TTL_MS = 30 * 60_000
+const VIEWER_PEER_SWEEP_INTERVAL_MS = 5 * 60_000
 const VIEWER_READ_ONLY_DENIED_REASON = 'lark-viewer/read-only'
 
 interface ViewerStreamMux {
@@ -118,7 +121,21 @@ interface ViewerPeerLike {
   readonly id?: string
   readonly principal: LarkViewerPrincipal
   readonly signal: AbortSignal
-  dispose(): Promise<void> | void
+  dispose?(): Promise<void> | void
+  close?(): Promise<void> | void
+}
+
+interface ManagedViewerPeer {
+  readonly peer: ViewerPeerLike
+  lastAccessedAtMs: number
+}
+
+function releaseViewerPeer(peer: ViewerPeerLike): void {
+  if (typeof peer.dispose === 'function') {
+    void Promise.resolve(peer.dispose()).catch(() => undefined)
+  } else if (typeof peer.close === 'function') {
+    void Promise.resolve(peer.close()).catch(() => undefined)
+  }
 }
 
 interface ViewerRemoteAccessRole {
@@ -636,8 +653,9 @@ export function transformViewerIndexHtml(
  * Enforcement is performed by DSH's native `RemoteAccessService` + `TypertGateway`.
  */
 export class LarkSessionViewerService {
-  private readonly peers = new Map<string, ViewerPeerLike>()
+  private readonly peers = new Map<string, ManagedViewerPeer>()
   private readonly muxes = new Map<string, ViewerStreamMux>()
+  private idleSweepTimer: ReturnType<typeof setInterval> | undefined
   private policyDisposer: (() => void) | undefined
   private disposed = false
 
@@ -741,11 +759,11 @@ export class LarkSessionViewerService {
    */
   invalidateAccess(disposeAllPeers = false): void {
     this.remoteAccess()?.invalidate()
-    for (const [sid, peer] of [...this.peers.entries()]) {
+    for (const [sid, entry] of [...this.peers.entries()]) {
       if (disposeAllPeers || !this.canViewSession(sid)) {
         this.peers.delete(sid)
         this.closeMuxesForSession(sid)
-        void Promise.resolve(peer.dispose()).catch(() => undefined)
+        releaseViewerPeer(entry.peer)
       }
     }
     if (disposeAllPeers) {
@@ -753,6 +771,29 @@ export class LarkSessionViewerService {
         mux.close()
       }
     }
+    if (this.peers.size === 0) {
+      this.stopIdleSweepTimer()
+    }
+  }
+
+  /**
+   * Sweeps viewer peers that have no active mux subscriptions and have remained
+   * idle for at least `VIEWER_PEER_IDLE_TTL_MS` (or whose signal already aborted).
+   */
+  sweepIdlePeers(nowMs = Date.now()): number {
+    let evicted = 0
+    for (const [sid, entry] of [...this.peers.entries()]) {
+      if (this.hasActiveMuxForSession(sid)) continue
+      if (entry.peer.signal.aborted || nowMs - entry.lastAccessedAtMs >= VIEWER_PEER_IDLE_TTL_MS) {
+        this.peers.delete(sid)
+        releaseViewerPeer(entry.peer)
+        evicted += 1
+      }
+    }
+    if (this.peers.size === 0) {
+      this.stopIdleSweepTimer()
+    }
+    return evicted
   }
 
   computeBindings(principal: LarkViewerPrincipal): readonly ViewerRemoteAccessBinding[] {
@@ -997,16 +1038,52 @@ export class LarkSessionViewerService {
 
   dispose(): void {
     this.disposed = true
+    this.stopIdleSweepTimer()
     this.policyDisposer?.()
     this.policyDisposer = undefined
     for (const mux of [...this.muxes.values()]) {
       mux.close()
     }
     this.muxes.clear()
-    for (const peer of this.peers.values()) {
-      void Promise.resolve(peer.dispose()).catch(() => undefined)
+    for (const entry of this.peers.values()) {
+      releaseViewerPeer(entry.peer)
     }
     this.peers.clear()
+  }
+
+  private hasActiveMuxForSession(sessionId: string): boolean {
+    for (const mux of this.muxes.values()) {
+      if (mux.sessionId === sessionId && !mux.closed) return true
+    }
+    return false
+  }
+
+  private ensureIdleSweepTimer(): void {
+    if (this.disposed || this.idleSweepTimer) return
+    this.idleSweepTimer = setInterval(() => {
+      if (this.disposed) {
+        this.stopIdleSweepTimer()
+        return
+      }
+      this.sweepIdlePeers()
+    }, VIEWER_PEER_SWEEP_INTERVAL_MS)
+    this.idleSweepTimer.unref?.()
+  }
+
+  private stopIdleSweepTimer(): void {
+    if (!this.idleSweepTimer) return
+    clearInterval(this.idleSweepTimer)
+    this.idleSweepTimer = undefined
+  }
+
+  private evictExcessIdlePeers(protectedSessionId: string): void {
+    if (this.peers.size <= MAX_VIEWER_PEERS) return
+    for (const [sid, entry] of [...this.peers.entries()]) {
+      if (this.peers.size <= MAX_VIEWER_PEERS) break
+      if (sid === protectedSessionId || this.hasActiveMuxForSession(sid)) continue
+      this.peers.delete(sid)
+      releaseViewerPeer(entry.peer)
+    }
   }
 
   private muxKey(sessionId: string, muxId: string): string {
@@ -1077,6 +1154,10 @@ export class LarkSessionViewerService {
         if (mux.closed) return
         mux.closed = true
         if (this.muxes.get(key) === mux) this.muxes.delete(key)
+        const peerEntry = this.peers.get(auth.sessionId)
+        if (peerEntry) {
+          peerEntry.lastAccessedAtMs = Date.now()
+        }
         abort.abort()
         for (const streamAbort of mux.streams.values()) streamAbort.abort()
         mux.streams.clear()
@@ -1205,11 +1286,20 @@ export class LarkSessionViewerService {
     return { sessionId, peer }
   }
 
-  private getOrCreatePeer(sessionId: string): ViewerPeerLike | undefined {
+  private getOrCreatePeer(sessionId: string, nowMs = Date.now()): ViewerPeerLike | undefined {
     if (this.disposed) return undefined
     const existing = this.peers.get(sessionId)
-    if (existing && !existing.signal.aborted) return existing
-    this.peers.delete(sessionId)
+    if (existing && !existing.peer.signal.aborted) {
+      this.peers.delete(sessionId)
+      existing.lastAccessedAtMs = nowMs
+      this.peers.set(sessionId, existing)
+      return existing.peer
+    }
+    if (existing) {
+      this.peers.delete(sessionId)
+      releaseViewerPeer(existing.peer)
+    }
+    this.sweepIdlePeers(nowMs)
     const connection = this.connection()
     if (!connection || typeof connection.createPeer !== 'function') return undefined
     // Omit `interactions` so `$events` handshake is permitted; DSH Gateway still sets
@@ -1218,7 +1308,9 @@ export class LarkSessionViewerService {
     const peer = connection.createPeer({
       principal: { kind: LARK_VIEWER_PRINCIPAL_KIND, sessionId },
     })
-    this.peers.set(sessionId, peer)
+    this.peers.set(sessionId, { peer, lastAccessedAtMs: nowMs })
+    this.evictExcessIdlePeers(sessionId)
+    this.ensureIdleSweepTimer()
     return peer
   }
 

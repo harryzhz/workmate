@@ -3,6 +3,12 @@ export type ConcurrencyPriority = 'interactive' | 'background'
 export interface ConcurrencyAcquireOptions {
   readonly runtimeKey: string
   readonly priority: ConcurrencyPriority
+  /**
+   * Maximum duration (ms) a `background` waiter may stay behind incoming
+   * `interactive` requests before aging-promoting to interactive priority.
+   * Defaults to `DEFAULT_BACKGROUND_PROMOTE_WAIT_MS` (15m); `<= 0` or non-finite disables aging.
+   */
+  readonly maxBackgroundWaitMs?: number
   readonly signal?: AbortSignal
   readonly isAborted?: () => boolean
 }
@@ -37,6 +43,7 @@ interface QueuedWaiter {
   readonly rank: number
   readonly seq: number
   readonly enqueuedAtMs: number
+  readonly promoteAtMs?: number
   readonly signal?: AbortSignal
   readonly isAborted?: () => boolean
   readonly resolve: (lease: ConcurrencyLease | undefined) => void
@@ -52,6 +59,7 @@ interface RuntimeBucket {
 export const DEFAULT_MAX_CONCURRENT_TURNS_PER_RUNTIME = 3
 export const MIN_CONCURRENT_TURNS_PER_RUNTIME = 0
 export const MAX_CONCURRENT_TURNS_PER_RUNTIME = 32
+export const DEFAULT_BACKGROUND_PROMOTE_WAIT_MS = 15 * 60_000
 export const RUNTIME_CONCURRENCY_KEY_SEP = '::'
 
 export function normalizeRuntimeConcurrencyKey(raw?: string): string {
@@ -254,6 +262,14 @@ export class RuntimeConcurrencyLimiter {
 
     const enqueuedAtMs = Date.now()
     const rank = options.priority === 'interactive' ? 0 : 1
+    const rawPromoteWaitMs =
+      options.priority === 'background'
+        ? (options.maxBackgroundWaitMs ?? DEFAULT_BACKGROUND_PROMOTE_WAIT_MS)
+        : undefined
+    const promoteAtMs =
+      rawPromoteWaitMs !== undefined && Number.isFinite(rawPromoteWaitMs) && rawPromoteWaitMs > 0
+        ? enqueuedAtMs + rawPromoteWaitMs
+        : undefined
     const seq = ++this.seq
 
     return new Promise<ConcurrencyLease | undefined>((resolve) => {
@@ -270,6 +286,7 @@ export class RuntimeConcurrencyLimiter {
         rank,
         seq,
         enqueuedAtMs,
+        ...(promoteAtMs !== undefined ? { promoteAtMs } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.isAborted ? { isAborted: options.isAborted } : {}),
         resolve,
@@ -381,12 +398,39 @@ export class RuntimeConcurrencyLimiter {
     }
   }
 
+  private pickNextWaiter(list: QueuedWaiter[], nowMs: number): QueuedWaiter | undefined {
+    if (list.length === 0) return undefined
+    let bestIdx = 0
+    let best = list[0]!
+    let bestEffRank =
+      best.rank === 1 && best.promoteAtMs !== undefined && nowMs >= best.promoteAtMs ? 0 : best.rank
+    for (let i = 1; i < list.length; i += 1) {
+      const cand = list[i]!
+      const candEffRank =
+        cand.rank === 1 && cand.promoteAtMs !== undefined && nowMs >= cand.promoteAtMs
+          ? 0
+          : cand.rank
+      if (
+        candEffRank < bestEffRank ||
+        (candEffRank === bestEffRank &&
+          (cand.enqueuedAtMs < best.enqueuedAtMs ||
+            (cand.enqueuedAtMs === best.enqueuedAtMs && cand.seq < best.seq)))
+      ) {
+        bestIdx = i
+        best = cand
+        bestEffRank = candEffRank
+      }
+    }
+    return list.splice(bestIdx, 1)[0]
+  }
+
   private pumpBucket(runtimeKey: string, bucket: RuntimeBucket): void {
     while (!this.disposed && bucket.waiters.length > 0) {
       const effectiveLimit = this.getLimit(runtimeKey)
       if (effectiveLimit > 0 && bucket.active >= effectiveLimit) break
-      const next = bucket.waiters.shift()!
-      if (next.settled) continue
+      const nowMs = Date.now()
+      const next = this.pickNextWaiter(bucket.waiters, nowMs)
+      if (!next || next.settled) continue
       next.settled = true
       next.cleanup()
       if (next.signal?.aborted || next.isAborted?.()) {
@@ -394,7 +438,7 @@ export class RuntimeConcurrencyLimiter {
         continue
       }
       bucket.active += 1
-      const waitMs = Math.max(0, Date.now() - next.enqueuedAtMs)
+      const waitMs = Math.max(0, nowMs - next.enqueuedAtMs)
       next.resolve(this.createLease(runtimeKey, bucket, waitMs))
     }
     this.pruneBucketIfEmpty(runtimeKey, bucket)

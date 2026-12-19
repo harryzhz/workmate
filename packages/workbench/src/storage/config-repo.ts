@@ -365,6 +365,44 @@ export class ConfigRepo {
       this.db.prepare('DELETE FROM memory_entries WHERE bot_id = ?').run(id)
       this.db.prepare('DELETE FROM telemetry_sender_profiles WHERE bot_id = ?').run(id)
 
+      // Hand off or clean up group topic ledgers & boards owned by the deleted bot.
+      const affectedTopicChats = this.db
+        .prepare(
+          `SELECT DISTINCT chat_id FROM chat_topics WHERE owner_bot_id = ?
+           UNION
+           SELECT DISTINCT chat_id FROM chat_topic_boards WHERE bot_id = ?`,
+        )
+        .all(id, id) as Array<{ chat_id: string }>
+      const findSuccessorBotStmt = this.db.prepare(
+        `SELECT g.bot_id
+         FROM groups g
+         JOIN bots b ON b.id = g.bot_id
+         WHERE g.chat_id = ? AND g.bot_id != ?
+         ORDER BY b.enabled DESC, g.enabled DESC, g.bot_id ASC
+         LIMIT 1`,
+      )
+      const handoffTopicsStmt = this.db.prepare(
+        'UPDATE chat_topics SET owner_bot_id = ? WHERE chat_id = ? AND owner_bot_id = ?',
+      )
+      const handoffBoardStmt = this.db.prepare(
+        'UPDATE chat_topic_boards SET bot_id = ? WHERE chat_id = ? AND bot_id = ?',
+      )
+      const deleteTopicsByChatStmt = this.db.prepare('DELETE FROM chat_topics WHERE chat_id = ?')
+      const deleteBoardByChatStmt = this.db.prepare('DELETE FROM chat_topic_boards WHERE chat_id = ?')
+      for (const row of affectedTopicChats) {
+        const chatId = row.chat_id?.trim()
+        if (!chatId) continue
+        const successor = findSuccessorBotStmt.get(chatId, id) as { bot_id?: string } | undefined
+        const nextBotId = successor?.bot_id?.trim()
+        if (nextBotId) {
+          handoffTopicsStmt.run(nextBotId, chatId, id)
+          handoffBoardStmt.run(nextBotId, chatId, id)
+        } else {
+          deleteTopicsByChatStmt.run(chatId)
+          deleteBoardByChatStmt.run(chatId)
+        }
+      }
+
       const schedRows = this.db
         .prepare('SELECT schedule_id, enabled, targets_json FROM schedule_bindings')
         .all() as Array<{ schedule_id: string; enabled: number; targets_json: string }>

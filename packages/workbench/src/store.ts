@@ -166,7 +166,12 @@ export class LarkBridgeStore {
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
-    this.observabilityRepo = new ObservabilityRepo(this.db, this.configRepo, this.targetResolver)
+    this.observabilityRepo = new ObservabilityRepo(
+      this.db,
+      this.configRepo,
+      this.targetResolver,
+      (botId) => this.getBotOpenId(botId),
+    )
     this.peerCollabRepo = new PeerCollabRepo(this.db)
     this.collabTaskRepo = new CollabTaskRepo(this.db)
     this.topicRepo = new TopicRepo(this.db)
@@ -1027,6 +1032,7 @@ export class LarkBridgeStore {
     readonly chatId?: string
     readonly senderId?: string
     readonly nowMs?: number
+    readonly managedBotOpenIds?: readonly string[]
   }): ObservabilityRepoAggregate {
     return this.observabilityRepo.queryAggregate(options)
   }
