@@ -265,7 +265,9 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   color: var(--dsw-alias-state-business-primary);
   font-weight: 500;
 }
-.fb-ask-custom { max-width: 440px; }
+.fb-ask-custom { width: 100%; max-width: 460px; }
+.fb-ask-custom .fb-ask-custom-input { display: flex; width: 100%; box-sizing: border-box; }
+.fb-ask-custom .fb-ask-custom-input input { flex: 1; min-width: 0; }
 
 /* Settings rows (mirrors DSH settings: title + description left, control right) */
 .fb-row { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }

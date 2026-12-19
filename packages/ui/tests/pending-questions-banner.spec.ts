@@ -101,7 +101,7 @@ describe('PendingQuestionsBanner model helpers and token styles', () => {
     )
   })
 
-  it('defines .fb-ask-kind, .fb-ask-required, and .fb-ask-detail strictly with --dsw-* design tokens', () => {
+  it('defines .fb-ask-kind, .fb-ask-required, .fb-ask-detail, and full-width .fb-ask-custom input rules strictly with --dsw-* tokens', () => {
     const appended: Array<{ id?: string; textContent?: string }> = []
     vi.stubGlobal('document', {
       getElementById: () => null,
@@ -121,5 +121,12 @@ describe('PendingQuestionsBanner model helpers and token styles', () => {
     expect(css).toContain('.fb-ask-detail')
     expect(css).toMatch(/\.fb-ask-required\s*\{[^}]*var\(--dsw-alias-state-error-primary\)/)
     expect(css).toMatch(/\.fb-ask-kind\s*\{[^}]*var\(--dsw-alias-label-tertiary\)/)
+    expect(css).toMatch(/\.fb-ask-custom\s*\{[^}]*width:\s*100%[^}]*max-width:\s*460px/)
+    expect(css).toMatch(
+      /\.fb-ask-custom\s+\.fb-ask-custom-input\s*\{[^}]*display:\s*flex[^}]*width:\s*100%[^}]*box-sizing:\s*border-box/,
+    )
+    expect(css).toMatch(
+      /\.fb-ask-custom\s+\.fb-ask-custom-input\s+input\s*\{[^}]*flex:\s*1[^}]*min-width:\s*0/,
+    )
   })
 })

@@ -197,6 +197,7 @@ export function PendingQuestionsBanner({
                       {q.intent?.kind !== 'approval' && (
                         <div className="fb-ask-custom">
                           <Input
+                            className="fb-ask-custom-input"
                             value={customText}
                             placeholder={getAskQuestionCustomPlaceholder(q)}
                             disabled={Boolean(submittingId)}
