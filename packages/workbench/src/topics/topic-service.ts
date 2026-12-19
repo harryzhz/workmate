@@ -297,6 +297,38 @@ export class TopicService {
     return undefined
   }
 
+  /**
+   * Ensures `topic.ownerBotId` points to a currently existing & enabled bot,
+   * persisting any healed owner to SQLite before emitting change events or syncing emoji.
+   */
+  private ensureLiveTopicOwner(
+    topic: ChatTopicRecord,
+    fallbackBotId?: string,
+  ): ChatTopicRecord {
+    const liveOwnerBotId = this.resolveLiveOwnerBotId(
+      topic.chatId,
+      topic.ownerBotId,
+      fallbackBotId || topic.lastActorBotId || '',
+    )
+    if (!liveOwnerBotId || liveOwnerBotId === topic.ownerBotId) {
+      return topic
+    }
+    return (
+      this.host.store.topicRepo.updateOwnerBotId(
+        topic.chatId,
+        topic.topicAnchor,
+        liveOwnerBotId,
+      ) ?? { ...topic, ownerBotId: liveOwnerBotId }
+    )
+  }
+
+  private resolveNewTopicOwnerBotId(chatId: string, fallbackBotId: string): string {
+    return (
+      this.resolveLiveOwnerBotId(chatId, undefined, fallbackBotId) ||
+      this.resolveOwnerBotId(chatId, fallbackBotId)
+    )
+  }
+
   resolveTopic(chatId: string, lookup: ResolveChatTopicLookup): ChatTopicRecord | undefined {
     return this.host.store.topicRepo.resolveTopic(chatId, lookup)
   }
@@ -406,7 +438,7 @@ export class TopicService {
 
     const previousStatus = existing.status
     const nowMs = Date.now()
-    const updated = this.host.store.topicRepo.updateStatus(
+    let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
       'active',
@@ -417,6 +449,7 @@ export class TopicService {
       },
     )
     if (!updated) return undefined
+    updated = this.ensureLiveTopicOwner(updated, msg.botId)
 
     this.emitChange({
       kind: 'status_changed',
@@ -603,7 +636,7 @@ export class TopicService {
       return existing
     }
     const nowMs = Date.now()
-    const updated = this.host.store.topicRepo.updateTitle(
+    let updated = this.host.store.topicRepo.updateTitle(
       existing.chatId,
       existing.topicAnchor,
       cleanTitle,
@@ -611,6 +644,7 @@ export class TopicService {
       { updatedAtMs: nowMs },
     )
     if (!updated) return undefined
+    updated = this.ensureLiveTopicOwner(updated)
     this.emitChange({
       kind: 'title_changed',
       chatId: updated.chatId,
@@ -668,7 +702,7 @@ export class TopicService {
         topicAnchor: anchor,
         ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
         ...(input.threadId ? { threadId: input.threadId } : {}),
-        ownerBotId: this.resolveOwnerBotId(input.chatId, input.botId),
+        ownerBotId: this.resolveNewTopicOwnerBotId(input.chatId, input.botId),
         ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
         title: cleanTitle,
         titleSource: 'manual',
@@ -682,6 +716,7 @@ export class TopicService {
     if (!updated) {
       return { ok: false, error: '更新话题标题失败，请重试。' }
     }
+    updated = this.ensureLiveTopicOwner(updated, input.botId)
 
     const targetSessionId = input.sessionId?.trim() || updated.latestSessionId?.trim()
     if (targetSessionId) {
@@ -723,12 +758,13 @@ export class TopicService {
     }
     if (existing.status === 'done') return existing
     if (existing.status === 'waiting') {
-      await this.syncStatusReaction(existing)
-      return existing
+      const healed = this.ensureLiveTopicOwner(existing, input.botId)
+      await this.syncStatusReaction(healed)
+      return healed
     }
 
     const nowMs = Date.now()
-    const updated = this.host.store.topicRepo.updateStatus(
+    let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
       'waiting',
@@ -738,6 +774,7 @@ export class TopicService {
       },
     )
     if (!updated) return undefined
+    updated = this.ensureLiveTopicOwner(updated, input.botId)
     this.emitChange({
       kind: 'status_changed',
       chatId: updated.chatId,
@@ -795,7 +832,7 @@ export class TopicService {
       })
     if (!anchorInfo?.topicAnchor || !anchorInfo.rootMessageId) return undefined
 
-    const ownerBotId = this.resolveOwnerBotId(input.chatId, botId)
+    const ownerBotId = this.resolveNewTopicOwnerBotId(input.chatId, botId)
     const creatorOpenId =
       execTurn?.senderType === 'user' ? execTurn.senderOpenId : execTurn?.originHumanOpenId
     const creatorName =
@@ -819,6 +856,7 @@ export class TopicService {
       nowMs,
     })
     if (!saved) return undefined
+    saved = this.ensureLiveTopicOwner(saved, botId)
 
     // Claim any same-owner in-flight received reaction on the root message before syncing
     // `OneSecond` so `syncStatusReaction` removes `OnIt` first and prevents dual reactions.
@@ -910,7 +948,7 @@ export class TopicService {
     if (!existing || existing.status !== 'waiting') return existing
 
     const nowMs = Date.now()
-    const updated = this.host.store.topicRepo.updateStatus(
+    let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
       'active',
@@ -920,6 +958,7 @@ export class TopicService {
       },
     )
     if (!updated) return undefined
+    updated = this.ensureLiveTopicOwner(updated)
     this.emitChange({
       kind: 'status_changed',
       chatId: updated.chatId,
@@ -974,7 +1013,7 @@ export class TopicService {
         topicAnchor: anchor,
         ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
         ...(input.threadId ? { threadId: input.threadId } : {}),
-        ownerBotId: this.resolveOwnerBotId(input.chatId, input.botId),
+        ownerBotId: this.resolveNewTopicOwnerBotId(input.chatId, input.botId),
         ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
         status: 'done',
         statusReason: input.reason ?? 'manual_done',
@@ -983,6 +1022,7 @@ export class TopicService {
     }
 
     if (!updated) return undefined
+    updated = this.ensureLiveTopicOwner(updated, input.botId)
     this.emitChange({
       kind: existing ? 'status_changed' : 'created',
       chatId: updated.chatId,
@@ -1015,12 +1055,13 @@ export class TopicService {
     })
     if (!existing) return undefined
     if (existing.status !== 'done') {
-      await this.syncStatusReaction(existing)
-      return existing
+      const healed = this.ensureLiveTopicOwner(existing)
+      await this.syncStatusReaction(healed)
+      return healed
     }
 
     const nowMs = Date.now()
-    const updated = this.host.store.topicRepo.updateStatus(
+    let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
       'active',
@@ -1031,6 +1072,7 @@ export class TopicService {
       },
     )
     if (!updated) return undefined
+    updated = this.ensureLiveTopicOwner(updated)
     this.emitChange({
       kind: 'status_changed',
       chatId: updated.chatId,
@@ -1049,8 +1091,9 @@ export class TopicService {
     summaryText: string,
   ): ChatTopicRecord | undefined {
     const nowMs = Date.now()
-    const updated = this.host.store.topicRepo.updateSummary(chatId, topicAnchor, summaryText, nowMs)
+    let updated = this.host.store.topicRepo.updateSummary(chatId, topicAnchor, summaryText, nowMs)
     if (!updated) return undefined
+    updated = this.ensureLiveTopicOwner(updated)
     this.emitChange({
       kind: 'summary_updated',
       chatId: updated.chatId,
@@ -1088,26 +1131,10 @@ export class TopicService {
     const latest = this.host.store.topicRepo.getTopic(chatId, topicAnchor)
     if (!latest || !latest.rootMessageId) return
 
-    let effectiveOwnerBotId = latest.ownerBotId
-    let ownerBot = this.host.store.getBot(effectiveOwnerBotId)
-    if (!ownerBot || !ownerBot.enabled) {
-      const healedOwnerBotId = this.resolveLiveOwnerBotId(
-        latest.chatId,
-        undefined,
-        latest.lastActorBotId ?? '',
-      )
-      if (!healedOwnerBotId) return
-      ownerBot = this.host.store.getBot(healedOwnerBotId)
-      if (!ownerBot || !ownerBot.enabled) return
-      effectiveOwnerBotId = ownerBot.id
-      if (effectiveOwnerBotId !== latest.ownerBotId) {
-        this.host.store.topicRepo.updateOwnerBotId(
-          latest.chatId,
-          latest.topicAnchor,
-          effectiveOwnerBotId,
-        )
-      }
-    }
+    const healed = this.ensureLiveTopicOwner(latest)
+    const effectiveOwnerBotId = healed.ownerBotId
+    const ownerBot = this.host.store.getBot(effectiveOwnerBotId)
+    if (!ownerBot || !ownerBot.enabled) return
     const ownerGroup = this.loadEffectiveGroup(ownerBot.id, latest.chatId)
     if (!resolveEffectiveTopicStatusReaction(ownerBot, ownerGroup)) return
 

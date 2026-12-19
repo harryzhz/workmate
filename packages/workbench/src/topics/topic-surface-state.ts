@@ -1,0 +1,36 @@
+import {
+  resolveEffectiveTopicBoardEnabled,
+  resolveEffectiveTopicChatTabEnabled,
+} from '@workmate/channel-lark'
+import type { LarkBridgeStore } from '../store.js'
+
+export interface ChatTopicSurfaceState {
+  readonly anyBoardEnabled: boolean
+  readonly anyChatTabEnabled: boolean
+}
+
+/**
+ * Computes whether any enabled bot bound to `chatId` (optionally excluding `excludeBotId`,
+ * e.g. while deleting that bot) still has effective `topicBoardEnabled` or `topicChatTabEnabled`.
+ */
+export function inspectChatTopicSurfaceState(
+  store: LarkBridgeStore,
+  chatId: string,
+  excludeBotId?: string,
+): ChatTopicSurfaceState {
+  const excluded = excludeBotId?.trim() || ''
+  let anyBoardEnabled = false
+  let anyChatTabEnabled = false
+  for (const grp of store.listGroups()) {
+    if (grp.chatId !== chatId) continue
+    if (excluded && grp.botId === excluded) continue
+    const bot = store.getBot(grp.botId)
+    if (!bot || !bot.enabled) continue
+    const effective =
+      typeof store.getEffectiveGroup === 'function' ? store.getEffectiveGroup(bot.id, chatId) : grp
+    if (!effective || !effective.enabled) continue
+    if (resolveEffectiveTopicBoardEnabled(bot, effective)) anyBoardEnabled = true
+    if (resolveEffectiveTopicChatTabEnabled(bot, effective)) anyChatTabEnabled = true
+  }
+  return { anyBoardEnabled, anyChatTabEnabled }
+}

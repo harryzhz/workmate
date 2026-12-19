@@ -1044,10 +1044,29 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     store.upsertBot(makeBot({ id: 'bot-1', name: 'Bot 1', larkAppId: 'cli_1', defaultWorkingDir: dataDir }))
     store.upsertBot(makeBot({ id: 'bot-2', name: 'Bot 2', larkAppId: 'cli_2', defaultWorkingDir: dataDir }))
 
-    // chat_shared has bot-1 and bot-2; chat_solo has only bot-1
-    store.upsertGroup({ botId: 'bot-1', chatId: 'chat_shared', chatName: 'Shared', enabled: true })
-    store.upsertGroup({ botId: 'bot-2', chatId: 'chat_shared', chatName: 'Shared', enabled: true })
-    store.upsertGroup({ botId: 'bot-1', chatId: 'chat_solo', chatName: 'Solo', enabled: true })
+    // chat_shared has bot-1 and enabled successor bot-2 (with board enabled); chat_solo has only bot-1
+    store.upsertGroup({
+      botId: 'bot-1',
+      chatId: 'chat_shared',
+      chatName: 'Shared',
+      enabled: true,
+      topicBoardEnabled: 'on',
+    })
+    store.upsertGroup({
+      botId: 'bot-2',
+      chatId: 'chat_shared',
+      chatName: 'Shared',
+      enabled: true,
+      topicBoardEnabled: 'on',
+    })
+    store.upsertGroup({
+      botId: 'bot-1',
+      chatId: 'chat_solo',
+      chatName: 'Solo',
+      enabled: true,
+      topicBoardEnabled: 'on',
+      topicChatTabEnabled: 'on',
+    })
 
     store.topicRepo.upsertTopic({
       chatId: 'chat_shared',
@@ -1398,5 +1417,246 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(r3?.toastType).toBe('error')
     expect(r3?.toast).toContain('无权操作')
     expect(listChatMembers).toHaveBeenCalledTimes(2)
+  })
+
+  it('self-heals stale/disabled ownerBotId before emitChange on markDone & renameTopic and refreshes TopicBoardService via live successor bot', async () => {
+    const { dataDir, store } = makeStoreFixture('workmate-pr4b-board-heal-')
+    const disabledOldBot = store.upsertBot(
+      makeBot({
+        id: 'bot-old-owner',
+        name: 'Disabled Owner',
+        larkAppId: 'cli_old_owner',
+        enabled: false,
+        defaultWorkingDir: dataDir,
+      }),
+    )
+    const liveSuccessorBot = store.upsertBot(
+      makeBot({
+        id: 'bot-live-board',
+        name: 'Live Successor',
+        larkAppId: 'cli_live_board',
+        enabled: true,
+        defaultWorkingDir: dataDir,
+      }),
+    )
+
+    store.upsertGroup({
+      botId: disabledOldBot.id,
+      chatId: 'chat_board_heal',
+      chatName: 'Board Heal Group',
+      enabled: true,
+      topicBoardEnabled: 'on',
+    })
+    store.upsertGroup({
+      botId: liveSuccessorBot.id,
+      chatId: 'chat_board_heal',
+      chatName: 'Board Heal Group',
+      enabled: true,
+      topicBoardEnabled: 'on',
+    })
+
+    // Seed two topics still owned by disabledOldBot (and a deleted ghost bot)
+    store.topicRepo.upsertTopic({
+      chatId: 'chat_board_heal',
+      topicAnchor: 'root_done_heal',
+      rootMessageId: 'root_done_heal',
+      ownerBotId: disabledOldBot.id,
+      title: '待闭环任务',
+      status: 'active',
+    })
+    store.topicRepo.upsertTopic({
+      chatId: 'chat_board_heal',
+      topicAnchor: 'root_rename_heal',
+      rootMessageId: 'root_rename_heal',
+      ownerBotId: 'bot-deleted-owner',
+      title: '旧标题',
+      status: 'active',
+    })
+
+    const sentCards: Array<{ chatId: string; card: Record<string, unknown> }> = []
+    const patchedCards: Array<{ messageId: string; card: Record<string, unknown> }> = []
+    let boardMsgSeq = 0
+    const liveTransport = {
+      sendProactiveMessage: vi.fn(async (input: { receiveId?: string; content: string }) => {
+        boardMsgSeq += 1
+        sentCards.push({
+          chatId: input.receiveId ?? '',
+          card: JSON.parse(input.content) as Record<string, unknown>,
+        })
+        return { messageId: `msg_live_board_${boardMsgSeq}` }
+      }),
+      patchMessageCard: vi.fn(async (messageId: string, card: Record<string, unknown>) => {
+        patchedCards.push({ messageId, card })
+      }),
+      putChatTopNotice: vi.fn(async () => {}),
+      pinMessage: vi.fn(async () => {}),
+      addReaction: vi.fn(async () => 'react_live_1'),
+      removeReaction: vi.fn(async () => {}),
+    }
+
+    const topicService = new TopicService({
+      ctx: makeMockCtx(),
+      store,
+      getTransport: (botId) => (botId === liveSuccessorBot.id ? (liveTransport as never) : undefined),
+    })
+    const boardService = new TopicBoardService({
+      ctx: makeMockCtx(),
+      store,
+      topics: topicService,
+      getTransport: (botId) => (botId === liveSuccessorBot.id ? (liveTransport as never) : undefined),
+      getAdvertisedWebOrigin: () => '',
+      sessionWebUrl: (sid) => `https://example.com/s/${sid}`,
+      buildPublicBoardUrl: () => undefined,
+      debounceMs: 10,
+    })
+
+    try {
+      // 1. markDone on topic owned by disabledOldBot -> heals ownerBotId to liveSuccessorBot BEFORE emitChange
+      //    so TopicBoardService creates & pins board card via liveSuccessorBot!
+      const doneRes = await topicService.markDone({
+        chatId: 'chat_board_heal',
+        botId: disabledOldBot.id,
+        topicAnchor: 'root_done_heal',
+      })
+      expect(doneRes?.ownerBotId).toBe(liveSuccessorBot.id)
+      expect(store.topicRepo.getTopic('chat_board_heal', 'root_done_heal')?.ownerBotId).toBe(
+        liveSuccessorBot.id,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      expect(sentCards).toHaveLength(1)
+      expect(sentCards[0]?.chatId).toBe('chat_board_heal')
+
+      // 2. renameTopic on topic owned by deleted ghost bot -> heals ownerBotId BEFORE emitChange
+      //    so TopicBoardService patches the live board card via liveSuccessorBot!
+      const renameRes = topicService.renameTopic({
+        chatId: 'chat_board_heal',
+        botId: 'bot-deleted-owner',
+        topicAnchor: 'root_rename_heal',
+        rawTitle: '自愈后新标题',
+      })
+      expect(renameRes.ok).toBe(true)
+      if (renameRes.ok) {
+        expect(renameRes.topic.ownerBotId).toBe(liveSuccessorBot.id)
+      }
+      expect(store.topicRepo.getTopic('chat_board_heal', 'root_rename_heal')?.ownerBotId).toBe(
+        liveSuccessorBot.id,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      expect(patchedCards.length).toBeGreaterThanOrEqual(1)
+      expect(patchedCards[patchedCards.length - 1]?.messageId).toBe('msg_live_board_1')
+    } finally {
+      boardService.dispose()
+      topicService.dispose()
+    }
+  })
+
+  it('unpins remote board & removes chat tab on DELETE /bots/:botId when remaining co-group bots are disabled or have toggles turned off', async () => {
+    const { dataDir, store } = makeStoreFixture('workmate-pr4b-delbot-surface-')
+    store.upsertBot(
+      makeBot({
+        id: 'bot-owner',
+        name: 'Owner Bot',
+        larkAppId: 'cli_owner',
+        enabled: true,
+        defaultWorkingDir: dataDir,
+      }),
+    )
+    store.upsertBot(
+      makeBot({
+        id: 'bot-disabled',
+        name: 'Disabled Peer',
+        larkAppId: 'cli_disabled',
+        enabled: false,
+        defaultWorkingDir: dataDir,
+      }),
+    )
+    store.upsertBot(
+      makeBot({
+        id: 'bot-toggles-off',
+        name: 'No-Board Peer',
+        larkAppId: 'cli_toggles_off',
+        enabled: true,
+        topicBoardEnabled: false,
+        topicChatTabEnabled: false,
+        defaultWorkingDir: dataDir,
+      }),
+    )
+
+    // Chat A: remaining peer bot-disabled is disabled (enabled=false)
+    store.upsertGroup({
+      botId: 'bot-owner',
+      chatId: 'chat_disabled_peer',
+      chatName: 'Disabled Peer Chat',
+      enabled: true,
+      topicBoardEnabled: 'on',
+      topicChatTabEnabled: 'on',
+    })
+    store.upsertGroup({
+      botId: 'bot-disabled',
+      chatId: 'chat_disabled_peer',
+      chatName: 'Disabled Peer Chat',
+      enabled: true,
+      topicBoardEnabled: 'on',
+      topicChatTabEnabled: 'on',
+    })
+    store.topicBoardRepo.upsertBoard({
+      chatId: 'chat_disabled_peer',
+      botId: 'bot-owner',
+      boardMessageId: 'msg_board_a',
+      pinnedMode: 'top_notice',
+      chatTabId: 'tab_a',
+      chatTabUrl: 'https://example.com/workmate/chat-board?chat=chat_disabled_peer',
+    })
+
+    // Chat B: remaining peer bot-toggles-off is enabled, but explicitly turned off board & chat tab
+    store.upsertGroup({
+      botId: 'bot-owner',
+      chatId: 'chat_toggles_off_peer',
+      chatName: 'Toggles Off Peer Chat',
+      enabled: true,
+      topicBoardEnabled: 'on',
+      topicChatTabEnabled: 'on',
+    })
+    store.upsertGroup({
+      botId: 'bot-toggles-off',
+      chatId: 'chat_toggles_off_peer',
+      chatName: 'Toggles Off Peer Chat',
+      enabled: true,
+      topicBoardEnabled: 'off',
+      topicChatTabEnabled: 'off',
+    })
+    store.topicBoardRepo.upsertBoard({
+      chatId: 'chat_toggles_off_peer',
+      botId: 'bot-owner',
+      boardMessageId: 'msg_board_b',
+      pinnedMode: 'pin',
+      chatTabId: 'tab_b',
+      chatTabUrl: 'https://example.com/workmate/chat-board?chat=chat_toggles_off_peer',
+    })
+
+    const unpinBoard = vi.fn(async () => ({ ok: true as const }))
+    const removeChatTab = vi.fn(async () => ({ ok: true as const }))
+    const fakeManager = {
+      store,
+      syncBot: vi.fn(async () => {}),
+      topicBoard: { unpinBoard, removeChatTab },
+      sessionViewer: { invalidateAccess: vi.fn() },
+    } as unknown as LarkBridgeManager
+
+    const resp = await dispatchLarkApiRequest(makeMockCtx(), fakeManager, {
+      method: 'DELETE',
+      path: '/bots/bot-owner',
+      isCliAuthenticated: false,
+      principalKind: 'owner',
+    })
+    expect(resp.status).toBe(200)
+
+    // Both chats have NO remaining enabled bot keeping board/tab active -> MUST unpin & remove tab for BOTH!
+    expect(unpinBoard).toHaveBeenCalledTimes(2)
+    expect(unpinBoard).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner')
+    expect(unpinBoard).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner')
+    expect(removeChatTab).toHaveBeenCalledTimes(2)
+    expect(removeChatTab).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner')
   })
 })

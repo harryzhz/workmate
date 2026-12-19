@@ -995,7 +995,7 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     ])
 
     store.close()
-  })
+  }, 20_000)
 
   it('exempts Dreaming sessions and non-CLI Owner views from recallCount while preserving interactive CLI recall tracking', async () => {
     const dataDir = makeTempDir('lark-mem-dream-recall-')

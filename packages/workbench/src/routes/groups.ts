@@ -3,32 +3,13 @@ import {
   resolveEffectiveTopicChatTabEnabled,
 } from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
-import type { LarkBridgeStore } from '../store.js'
+import { inspectChatTopicSurfaceState } from '../topics/topic-surface-state.js'
 import {
   assertCliGroupReadScope,
   filterGroupsForCliScope,
   resolveCliCallerScope,
 } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
-
-function inspectChatTopicSurfaceState(
-  store: LarkBridgeStore,
-  chatId: string,
-): { readonly anyBoardEnabled: boolean; readonly anyChatTabEnabled: boolean } {
-  let anyBoardEnabled = false
-  let anyChatTabEnabled = false
-  for (const grp of store.listGroups()) {
-    if (grp.chatId !== chatId) continue
-    const bot = store.getBot(grp.botId)
-    if (!bot || !bot.enabled) continue
-    const effective =
-      typeof store.getEffectiveGroup === 'function' ? store.getEffectiveGroup(bot.id, chatId) : grp
-    if (!effective || !effective.enabled) continue
-    if (resolveEffectiveTopicBoardEnabled(bot, effective)) anyBoardEnabled = true
-    if (resolveEffectiveTopicChatTabEnabled(bot, effective)) anyChatTabEnabled = true
-  }
-  return { anyBoardEnabled, anyChatTabEnabled }
-}
 
 export const groupRoutes: readonly LarkRouteDefinition[] = [
   {
