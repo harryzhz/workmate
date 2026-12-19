@@ -71,7 +71,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
   workmate context | bots | chats | members | users | send | silence | history | message
   workmate peer <list|status|handoff|ask|stop>
   workmate approval <request|list>
-  workmate ask --question <问题> [--option <选项> ...] [--multi-select] | list
+  workmate ask --question <问题> [--option <选项> ...] [--multi-select] [--required] | --questions-file <路径|-> | list
   workmate memory <list|search|get|facets|upsert|update|supersede|verify|forget|delete>
   workmate reminder <list|create|update|cancel|run|delete>
   workmate schedule <list|create|update|delete|bind|unbind|run|history|clear-ended>

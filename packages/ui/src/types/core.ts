@@ -645,6 +645,7 @@ export interface AskUserQuestionItem {
   detail?: string
   options?: AskUserOption[]
   multiSelect?: boolean
+  required?: boolean
   intent?:
     | { kind: 'plan-review'; approve: string }
     | { kind: 'approval'; approve: string; reject: string; always?: string }

@@ -65,8 +65,8 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate approval request --tool <名称> [--reason <说明>] [--timeout <秒>] [--session <id>]
   workmate approval list
   workmate approval decide <approvalId> <allow_once|allow_session|reject>
-  workmate ask --question <问题> [--header <标题>] [--detail <说明>] [--option <选项>] [--multi-select] [--timeout <秒>] [--session <id>]
-  workmate ask --questions-json <JSON> | --questions-file <路径> [--timeout <秒>] [--session <id>]
+  workmate ask --question <问题> [--header <标题>] [--detail <说明>] [--option <选项>] [--multi-select] [--required] [--timeout <秒>] [--session <id>]
+  workmate ask --questions-json <JSON> | --questions-file <路径|-> [--timeout <秒>] [--session <id>]
   workmate ask list
   workmate ask answer <questionId> (--skip | --answers-json <JSON> | --answers-file <路径>)
   workmate peer list [--bot <botId>] [--chat <chatId>] [--session <id>]
@@ -175,6 +175,7 @@ const BOOL_FLAGS = new Set([
   'skip-non-workdays',
   'skip',
   'multi-select',
+  'required',
   'immediate',
   'deep',
   'enable',
@@ -1001,6 +1002,7 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
       apiRequest,
       adminHeaders,
       printJson,
+      readPipedStdin,
     })
     return
   }

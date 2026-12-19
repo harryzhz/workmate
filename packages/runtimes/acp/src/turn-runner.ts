@@ -1,10 +1,12 @@
 import { asRecord, type JsonRecord, type JsonRpcDispatcher } from '@workmate/runtime-shared-stdio'
 import {
   ACP_REQUEST_CANCELLED,
+  JSON_RPC_INVALID_PARAMS,
   JSON_RPC_METHOD_NOT_FOUND,
   isMethodNotFound,
   isRequestCancelled,
 } from './errors.js'
+import { normalizeAcpElicitationRequest } from './elicitation.js'
 import {
   addAcpTokenUsage,
   extractAcpPromptUsageFromResult,
@@ -53,6 +55,7 @@ export const DEFAULT_ACTIVE_TOOL_IDLE_TIMEOUT_MS = 2 * 60 * 60_000
 export const MAX_TOOL_DECLARED_WAIT_TIMEOUT_MS = 24 * 60 * 60_000
 
 const MAX_DIAGNOSTIC_TOOL_NAMES = 8
+const MAX_PENDING_INTERACTIONS = 64
 
 const TOOL_WAIT_SECONDS_KEYS = [
   'DurationSeconds',
@@ -168,13 +171,14 @@ export interface AcpTurnRunnerHost {
   readonly promptIdleTimeoutMs: number
   readonly activeToolIdleTimeoutMs: number
   readonly cancelGraceTimeoutMs: number
+  readonly enableFormElicitation: boolean
   readonly dispatcher: JsonRpcDispatcher
   readonly logger: (message: string) => void
   readonly isClosed: () => boolean
   readonly resolveTurnForSession: (sessionId?: string) => ActiveTurnContext | undefined
 }
 
-interface PendingPermissionEntry {
+interface PendingInteractionEntry {
   readonly id: number | string
   readonly turn: ActiveTurnContext
   readonly controller: AbortController
@@ -193,10 +197,11 @@ function extractCancelRequestId(params: unknown): number | string | undefined {
 /**
  * Encapsulates single-turn ACP `session/prompt` execution, activity-resetting
  * idle & cancel-grace timers, streaming `session/update` aggregation, and
- * interactive `session/request_permission` mediation.
+ * interactive `session/request_permission` / `elicitation/create` mediation.
  */
 export class AcpTurnRunner {
-  private readonly pendingPermissionsById = new Map<string, PendingPermissionEntry>()
+  private readonly pendingPermissionsById = new Map<string, PendingInteractionEntry>()
+  private readonly pendingElicitationsById = new Map<string, PendingInteractionEntry>()
 
   constructor(private readonly host: AcpTurnRunnerHost) {}
 
@@ -204,10 +209,25 @@ export class AcpTurnRunner {
     return this.pendingPermissionsById.size
   }
 
+  get pendingElicitationCount(): number {
+    return this.pendingElicitationsById.size
+  }
+
   abortPendingPermissions(turn?: ActiveTurnContext): void {
-    for (const [key, entry] of [...this.pendingPermissionsById.entries()]) {
+    this.abortPendingMap(this.pendingPermissionsById, turn)
+  }
+
+  abortPendingElicitations(turn?: ActiveTurnContext): void {
+    this.abortPendingMap(this.pendingElicitationsById, turn)
+  }
+
+  private abortPendingMap(
+    map: Map<string, PendingInteractionEntry>,
+    turn?: ActiveTurnContext,
+  ): void {
+    for (const [key, entry] of [...map.entries()]) {
       if (turn && entry.turn !== turn) continue
-      this.pendingPermissionsById.delete(key)
+      map.delete(key)
       entry.responded = true
       entry.controller.abort()
       entry.resumeIdleOnce()
@@ -379,6 +399,7 @@ export class AcpTurnRunner {
       turn.supersedePrompt = undefined
       turn.clearActivePromptTimers = undefined
       this.abortPendingPermissions(turn)
+      this.abortPendingElicitations(turn)
       abortController.abort()
       unbind()
     }
@@ -464,14 +485,21 @@ export class AcpTurnRunner {
     method: string,
     params: unknown,
   ): Promise<void> {
-    if (method !== 'session/request_permission') {
-      this.host.dispatcher.respondError(id, {
-        code: JSON_RPC_METHOD_NOT_FOUND,
-        message: `Method not found: ${method}`,
-      })
+    if (method === 'session/request_permission') {
+      await this.handlePermissionRequest(id, params)
       return
     }
+    if (method === 'elicitation/create' && this.host.enableFormElicitation) {
+      await this.handleElicitationRequest(id, params)
+      return
+    }
+    this.host.dispatcher.respondError(id, {
+      code: JSON_RPC_METHOD_NOT_FOUND,
+      message: `Method not found: ${method}`,
+    })
+  }
 
+  private async handlePermissionRequest(id: number | string, params: unknown): Promise<void> {
     const request = normalizeAcpPermissionRequest(params)
     const turn = this.host.resolveTurnForSession(request.sessionId)
     if (!turn || turn.cancelPending) {
@@ -488,22 +516,79 @@ export class AcpTurnRunner {
       )
       return
     }
+    if (this.pendingPermissionsById.size >= MAX_PENDING_INTERACTIONS) {
+      this.host.dispatcher.respond(id, { outcome: { outcome: 'cancelled' } })
+      return
+    }
+    await this.runPendingInteraction(
+      this.pendingPermissionsById,
+      id,
+      turn,
+      (sig) => handler(request, sig),
+      (outcome) => ({ outcome }),
+      () => ({ outcome: { outcome: 'cancelled' } }),
+    )
+  }
 
+  private async handleElicitationRequest(id: number | string, params: unknown): Promise<void> {
+    const request = normalizeAcpElicitationRequest(params)
+    if (
+      request.mode !== 'form' ||
+      !request.requestedSchema ||
+      Object.keys(request.requestedSchema.properties).length === 0
+    ) {
+      this.host.dispatcher.respondError(id, {
+        code: JSON_RPC_INVALID_PARAMS,
+        message:
+          request.mode !== 'form'
+            ? `Unsupported elicitation mode: ${request.mode || 'unknown'}`
+            : 'Form elicitation requires a non-empty requestedSchema.properties object',
+      })
+      return
+    }
+    const turn = this.host.resolveTurnForSession(request.sessionId)
+    if (!turn || turn.cancelPending) {
+      this.host.dispatcher.respond(id, { action: 'cancel' })
+      return
+    }
+    const handler = turn.handlers.onElicitation
+    if (!handler || this.pendingElicitationsById.size >= MAX_PENDING_INTERACTIONS) {
+      this.host.dispatcher.respond(id, { action: 'cancel' })
+      return
+    }
+    await this.runPendingInteraction(
+      this.pendingElicitationsById,
+      id,
+      turn,
+      (sig) => handler(request, sig),
+      (outcome) => outcome,
+      () => ({ action: 'cancel' }),
+    )
+  }
+
+  private async runPendingInteraction<T>(
+    map: Map<string, PendingInteractionEntry>,
+    id: number | string,
+    turn: ActiveTurnContext,
+    execute: (signal: AbortSignal) => Promise<T>,
+    formatResult: (result: T) => unknown,
+    formatFallback: () => unknown,
+  ): Promise<void> {
     const key = String(id)
-    const previous = this.pendingPermissionsById.get(key)
+    const previous = map.get(key)
     if (previous) {
-      this.pendingPermissionsById.delete(key)
+      map.delete(key)
       previous.responded = true
       previous.controller.abort()
       previous.resumeIdleOnce()
     }
 
-    const permissionAbort = new AbortController()
+    const interactionAbort = new AbortController()
     const onTurnAbort = () => {
-      permissionAbort.abort(turn.abortController.signal.reason)
+      interactionAbort.abort(turn.abortController.signal.reason)
     }
     if (turn.abortController.signal.aborted) {
-      permissionAbort.abort(turn.abortController.signal.reason)
+      interactionAbort.abort(turn.abortController.signal.reason)
     } else {
       turn.abortController.signal.addEventListener('abort', onTurnAbort, { once: true })
     }
@@ -516,42 +601,39 @@ export class AcpTurnRunner {
       turn.resumeIdleTimer?.()
     }
 
-    const entry: PendingPermissionEntry = {
+    const entry: PendingInteractionEntry = {
       id,
       turn,
-      controller: permissionAbort,
+      controller: interactionAbort,
       resumeIdleOnce,
       responded: false,
     }
-    this.pendingPermissionsById.set(key, entry)
+    map.set(key, entry)
 
     try {
-      const outcome = await handler(request, permissionAbort.signal)
+      const outcome = await execute(interactionAbort.signal)
       if (!entry.responded && !this.host.isClosed()) {
         entry.responded = true
-        this.host.dispatcher.respond(id, { outcome })
+        this.host.dispatcher.respond(id, formatResult(outcome))
       }
     } catch {
       if (!entry.responded && !this.host.isClosed()) {
         entry.responded = true
-        this.host.dispatcher.respond(id, { outcome: { outcome: 'cancelled' } })
+        this.host.dispatcher.respond(id, formatFallback())
       }
     } finally {
       turn.abortController.signal.removeEventListener('abort', onTurnAbort)
-      if (this.pendingPermissionsById.get(key) === entry) {
-        this.pendingPermissionsById.delete(key)
+      if (map.get(key) === entry) {
+        map.delete(key)
       }
       resumeIdleOnce()
     }
   }
 
-  handleCancelRequest(params: unknown): void {
-    const cancelId = extractCancelRequestId(params)
-    if (cancelId === undefined) return
-    const key = String(cancelId)
-    const entry = this.pendingPermissionsById.get(key)
-    if (!entry) return
-    this.pendingPermissionsById.delete(key)
+  private cancelPendingInMap(map: Map<string, PendingInteractionEntry>, key: string): boolean {
+    const entry = map.get(key)
+    if (!entry) return false
+    map.delete(key)
     entry.responded = true
     entry.controller.abort(new Error('Request cancelled by agent'))
     if (!this.host.isClosed()) {
@@ -561,6 +643,15 @@ export class AcpTurnRunner {
       })
     }
     entry.resumeIdleOnce()
+    return true
+  }
+
+  handleCancelRequest(params: unknown): void {
+    const cancelId = extractCancelRequestId(params)
+    if (cancelId === undefined) return
+    const key = String(cancelId)
+    if (this.cancelPendingInMap(this.pendingPermissionsById, key)) return
+    this.cancelPendingInMap(this.pendingElicitationsById, key)
   }
 
   handleSessionUpdate(params: unknown): void {
@@ -607,7 +698,7 @@ export class AcpTurnRunner {
     }
     const baseIdleTimeoutMs = turn.idleTimeoutMs ?? this.host.promptIdleTimeoutMs
     const activeToolIdleTimeoutMs = this.host.activeToolIdleTimeoutMs
-    let pendingPermissions = 0
+    let idlePauseCount = 0
     const isCurrentGen = () => turn.promptGeneration === generation
 
     return this.host.dispatcher.sendManagedRequest('session/prompt', { sessionId, prompt }, (ctx) => {
@@ -617,7 +708,7 @@ export class AcpTurnRunner {
           !isCurrentGen() ||
           turn.cancelPending ||
           baseIdleTimeoutMs <= 0 ||
-          pendingPermissions > 0 ||
+          idlePauseCount > 0 ||
           !ctx.isPending()
         ) {
           return
@@ -657,12 +748,12 @@ export class AcpTurnRunner {
       }
       turn.pauseIdleTimer = () => {
         if (!isCurrentGen()) return
-        pendingPermissions += 1
+        idlePauseCount += 1
         ctx.clearTimer()
       }
       turn.resumeIdleTimer = () => {
         if (!isCurrentGen()) return
-        pendingPermissions = Math.max(0, pendingPermissions - 1)
+        idlePauseCount = Math.max(0, idlePauseCount - 1)
         if (turn.cancelPending) return
         armIdleTimer()
       }

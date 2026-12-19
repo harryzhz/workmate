@@ -180,6 +180,8 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     expect(ctxReminder).toContain('quoted_message_id="om_quoted_99"')
     expect(ctxReminder).toContain('Sam(open_id="ou_peer")')
     expect(ctxReminder).toContain('workmate')
+    expect(ctxReminder).toContain('交互确认：')
+    expect(ctxReminder).toContain('workmate ask')
     expect(ctxReminder).toContain('手机号')
     expect(ctxReminder).toContain('邮箱')
     expect(ctxReminder).toContain('飞书')
@@ -194,6 +196,7 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
     })
     expect(compactCtx).toMatch(/^<lark_context\b[^>]*\/>$/)
     expect(compactCtx).not.toContain('手机号')
+    expect(compactCtx).not.toContain('交互确认：')
 
     const mentionCtx = composeLarkContextReminder({
       bot,

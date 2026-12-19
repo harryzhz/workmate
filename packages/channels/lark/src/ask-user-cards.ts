@@ -24,6 +24,7 @@ export interface LarkAskUserQuestionItem {
   readonly detail?: string
   readonly options?: readonly LarkAskUserOption[]
   readonly multiSelect?: boolean
+  readonly required?: boolean
   readonly intent?: LarkAskUserIntent
 }
 
@@ -87,10 +88,24 @@ function resolveButtonType(
   return index === 0 ? 'primary' : 'default'
 }
 
+function sanitizeFormNameSuffix(rawId: string): string {
+  const cleaned = rawId.replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
+  return cleaned.slice(0, 40) || 'q'
+}
+
+function buildQuestionBadges(item: LarkAskUserQuestionItem): string {
+  if (item.intent?.kind === 'approval') return ''
+  const hasOptions = (item.options?.length ?? 0) > 0
+  const kindTag = hasOptions ? (item.multiSelect ? '[多选]' : '[单选]') : '[填写]'
+  const reqTag = item.required ? (hasOptions ? '（必选）' : '（必填）') : ''
+  return `${kindTag}${reqTag} `
+}
+
 function buildQuestionMarkdown(item: LarkAskUserQuestionItem, index: number, total: number): string {
   const prefix = total > 1 ? `**${index + 1}. ` : '**'
+  const badges = buildQuestionBadges(item)
   const header = item.header?.trim() ? `[${sanitizeAskUserTextForCard(item.header, 40)}] ` : ''
-  const titleLine = `${prefix}${header}${sanitizeAskUserTextForCard(item.question, 300)}**`
+  const titleLine = `${prefix}${badges}${header}${sanitizeAskUserTextForCard(item.question, 300)}**`
   const lines = [titleLine]
 
   if (item.detail?.trim()) {
@@ -233,6 +248,10 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
     })
   }
 
+  const formSuffix = sanitizeFormNameSuffix(questionId)
+  const formName = `ask_user_form_${formSuffix}`
+  const submitButtonName = `ask_submit_${formSuffix}`
+
   if (isSingleQuickSelect && first) {
     elements.push({
       tag: 'markdown',
@@ -244,7 +263,7 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
       elements.push({ tag: 'hr' })
       elements.push({
         tag: 'form',
-        name: 'ask_user_custom_form',
+        name: formName,
         elements: [
           {
             tag: 'input',
@@ -253,13 +272,13 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
             max_length: 1000,
             placeholder: {
               tag: 'plain_text',
-              content: '或输入自定义回答…',
+              content: '或输入自定义新选项 / 补充说明…',
             },
           },
           {
             tag: 'button',
-            name: 'submit_custom',
-            text: { tag: 'plain_text', content: '提交自定义回答' },
+            name: submitButtonName,
+            text: { tag: 'plain_text', content: '提交自定义选项' },
             type: 'default',
             form_action_type: 'submit',
             value: {
@@ -290,7 +309,7 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
           placeholder: {
             tag: 'plain_text',
             content: q.multiSelect
-              ? '选择一个或多个选项（可留空改填下方自定义）'
+              ? '选择一个或多个选项（可留空或配合下方补充新选项）'
               : '请选择一个选项（或留空改填下方自定义）',
           },
           options: opts.map((opt, idx) => ({
@@ -314,16 +333,16 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
               opts.length === 0
                 ? '请输入你的回答…'
                 : q.multiSelect
-                  ? '补充其他自定义选项（可选）'
-                  : '或输入自定义回答（留空则采用上方所选）',
+                  ? '补充自定义新选项（可选；多条可用逗号/顿号分隔，会与上方已选项合并提交）'
+                  : '或输入自定义新选项 / 补充说明（可选）',
           },
         })
       }
     }
     formElements.push({
       tag: 'button',
-      name: 'submit_answers',
-      text: { tag: 'plain_text', content: '提交回答' },
+      name: submitButtonName,
+      text: { tag: 'plain_text', content: '确认提交' },
       type: 'primary',
       form_action_type: 'submit',
       value: {
@@ -334,7 +353,7 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
     })
     elements.push({
       tag: 'form',
-      name: 'ask_user_form',
+      name: formName,
       elements: formElements,
     })
     elements.push(
@@ -351,7 +370,7 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
     schema: '2.0',
     config: {
       update_multi: true,
-      width_mode: 'default',
+      width_mode: 'fill',
     },
     header: {
       title: { tag: 'plain_text', content: headerTitle },
@@ -397,14 +416,24 @@ export function buildAskUserStatusCard(options: AskUserStatusCardOptions): Recor
     const q = options.questions[i]!
     const ans = answerById.get(q.id)
     const qLabel = truncateText(sanitizeAskUserTextForCard(q.header || q.question, 80), 80)
-    const parts: string[] = []
-    if (ans?.selected && ans.selected.length > 0) {
-      parts.push(ans.selected.map((s) => `\`${sanitizeAskUserTextForCard(s, 80)}\``).join('、'))
+    const selectedText =
+      ans?.selected && ans.selected.length > 0
+        ? ans.selected.map((s) => `\`${sanitizeAskUserTextForCard(s, 80)}\``).join('、')
+        : ''
+    const customText = ans?.custom?.trim() ? sanitizeAskUserTextForCard(ans.custom, 160) : ''
+
+    let answerText: string
+    if (selectedText && customText) {
+      answerText = q.multiSelect
+        ? `${selectedText} ＋ 补充新选项：${customText}`
+        : `${selectedText}（补充：${customText}）`
+    } else if (selectedText) {
+      answerText = selectedText
+    } else if (customText) {
+      answerText = `自定义：${customText}`
+    } else {
+      answerText = options.status === 'answered' ? '（未填写）' : '—'
     }
-    if (ans?.custom?.trim()) {
-      parts.push(`自定义：${sanitizeAskUserTextForCard(ans.custom, 160)}`)
-    }
-    const answerText = parts.length > 0 ? parts.join('；') : options.status === 'answered' ? '（未填写）' : '—'
     lines.push(`${options.questions.length > 1 ? `${i + 1}. ` : ''}**${qLabel}**：${answerText}`)
   }
 
@@ -425,7 +454,7 @@ export function buildAskUserStatusCard(options: AskUserStatusCardOptions): Recor
     schema: '2.0',
     config: {
       update_multi: true,
-      width_mode: 'default',
+      width_mode: 'fill',
     },
     header: {
       title: { tag: 'plain_text', content: selectedMeta.title },
@@ -433,6 +462,61 @@ export function buildAskUserStatusCard(options: AskUserStatusCardOptions): Recor
     },
     body: { elements },
   }
+}
+
+function extractSelectionTokens(rawSel: unknown): string[] {
+  if (Array.isArray(rawSel)) {
+    return rawSel
+      .map((item) => (typeof item === 'string' || typeof item === 'number' ? String(item).trim() : ''))
+      .filter(Boolean)
+  }
+  if (typeof rawSel === 'number' && Number.isInteger(rawSel)) {
+    return [String(rawSel)]
+  }
+  if (typeof rawSel === 'string') {
+    const trimmed = rawSel.trim()
+    if (!trimmed) return []
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((item) =>
+              typeof item === 'string' || typeof item === 'number' ? String(item).trim() : '',
+            )
+            .filter(Boolean)
+        }
+      } catch {
+        // Not a JSON array string; treat as a single raw selection token.
+      }
+    }
+    return [trimmed]
+  }
+  return []
+}
+
+/**
+ * Shared required-question validator used by Feishu card form callbacks,
+ * Owner Web submissions, and UI client-side guards.
+ */
+export function validateRequiredAskUserAnswers(
+  questions: readonly LarkAskUserQuestionItem[],
+  answers: readonly LarkAskUserAnswerItem[],
+): string | undefined {
+  const byId = new Map(answers.map((a) => [a.id, a]))
+  const missing: string[] = []
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i]!
+    if (!q.required) continue
+    const ans = byId.get(q.id)
+    const hasSelected = Boolean(ans && ans.selected.length > 0)
+    const hasCustom = Boolean(ans?.custom?.trim())
+    if (hasSelected || hasCustom) continue
+    const label = truncateText(sanitizeAskUserTextForCard(q.header || q.question, 24), 24)
+    missing.push(questions.length > 1 ? `第 ${i + 1} 题「${label}」` : `「${label}」`)
+  }
+  if (missing.length === 0) return undefined
+  return `以下必填项尚未作答：${missing.join('、')}`
 }
 
 export function parseAskUserFormSubmission(
@@ -452,18 +536,14 @@ export function parseAskUserFormSubmission(
     const rawCustom = raw[`custom_${i}`]
 
     const selected: string[] = []
-    const rawIndices = Array.isArray(rawSel)
-      ? rawSel
-      : typeof rawSel === 'string' && rawSel.trim()
-        ? [rawSel]
-        : []
-    for (const token of rawIndices) {
+    const rawTokens = extractSelectionTokens(rawSel)
+    for (const token of rawTokens) {
       const idx = Number(token)
       if (Number.isInteger(idx) && idx >= 0 && idx < opts.length) {
         const label = opts[idx]!.label
         if (!selected.includes(label)) selected.push(label)
-      } else if (typeof token === 'string' && token.trim()) {
-        const matched = opts.find((o) => o.label === token.trim())
+      } else {
+        const matched = opts.find((o) => o.label === token)
         if (matched && !selected.includes(matched.label)) {
           selected.push(matched.label)
         }
@@ -479,6 +559,11 @@ export function parseAskUserFormSubmission(
       selected,
       ...(custom ? { custom } : {}),
     })
+  }
+
+  const requiredError = validateRequiredAskUserAnswers(questions, answers)
+  if (requiredError) {
+    return { ok: false, error: requiredError }
   }
 
   if (!hasAnyAnswer) {

@@ -14,6 +14,7 @@ export {
   ACP_UNSUPPORTED_PROTOCOL_VERSION,
   AcpAuthError,
   AcpRpcError,
+  JSON_RPC_INVALID_PARAMS,
   JSON_RPC_METHOD_NOT_FOUND,
   isAcpAuthError,
   isAuthRequired,
@@ -24,6 +25,15 @@ export {
   isResumeLoadFallbackHint,
   isUnsupportedProtocolVersion,
 } from './errors.js'
+export {
+  normalizeAcpElicitationRequest,
+  type AcpElicitationEnumOption,
+  type AcpElicitationItemsSchema,
+  type AcpElicitationOutcome,
+  type AcpElicitationPropertySchema,
+  type AcpElicitationRequest,
+  type AcpElicitationRequestedSchema,
+} from './elicitation.js'
 export {
   extractAcpPromptUsage,
   extractAcpPromptUsageFromResult,

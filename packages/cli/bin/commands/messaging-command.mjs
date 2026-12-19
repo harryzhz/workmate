@@ -221,6 +221,7 @@ export async function handleAskCommand({
   apiRequest,
   adminHeaders,
   printJson,
+  readPipedStdin,
 }) {
   const sub = positionals[1]
   if (sub === 'list') {
@@ -267,14 +268,24 @@ export async function handleAskCommand({
   }
   let questions
   if (flags['questions-file']) {
-    questions = JSON.parse(readFileSync(resolve(String(flags['questions-file'])), 'utf8'))
+    const fileArg = String(flags['questions-file']).trim()
+    let rawJson
+    if (fileArg === '-') {
+      rawJson = typeof readPipedStdin === 'function' ? await readPipedStdin() : ''
+      if (!rawJson.trim()) {
+        throw new Error('--questions-file - 需要通过管道或 heredoc 从标准输入提供问题 JSON 数组')
+      }
+    } else {
+      rawJson = readFileSync(resolve(fileArg), 'utf8')
+    }
+    questions = JSON.parse(rawJson)
   } else if (flags['questions-json']) {
     questions = JSON.parse(String(flags['questions-json']))
   } else {
     const qText = String(flags.question ?? positionals.slice(1).join(' ')).trim()
     if (!qText) {
       throw new Error(
-        '用法：workmate ask --question <问题> [--option <选项> ...] [--multi-select] [--timeout <秒>] 或 workmate ask --questions-json <JSON>',
+        '用法：workmate ask --question <问题> [--option <选项> ...] [--multi-select] [--required] [--timeout <秒>] 或 workmate ask --questions-file - <<\'EOF\'',
       )
     }
     const rawOpts = Array.isArray(flags.option) ? flags.option : []
@@ -299,6 +310,7 @@ export async function handleAskCommand({
         ...(flags.detail ? { detail: String(flags.detail).trim() } : {}),
         ...(options.length > 0 ? { options } : {}),
         ...(flags['multi-select'] ? { multiSelect: true } : {}),
+        ...(flags.required ? { required: true } : {}),
       },
     ]
   }

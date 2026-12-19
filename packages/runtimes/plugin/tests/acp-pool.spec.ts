@@ -1634,13 +1634,13 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     await pool.disposeAll()
   })
 
-  it('bumps ACP_POOL_PROTOCOL_VERSION to 9 and soft-drains reclaimed v8 pools across hot-reload', async () => {
-    expect(ACP_POOL_PROTOCOL_VERSION).toBe(9)
-    const fakeHome = makeTempDir('agy-v8-to-v9-')
+  it('bumps ACP_POOL_PROTOCOL_VERSION to 10 and soft-drains reclaimed v9 pools across hot-reload', async () => {
+    expect(ACP_POOL_PROTOCOL_VERSION).toBe(10)
+    const fakeHome = makeTempDir('agy-v9-to-v10-')
     const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
     const v7Clients: FakePoolClient[] = []
     const warnings: string[] = []
-    const handoffScopeKey = `scope-v8-to-v9-${Date.now()}`
+    const handoffScopeKey = `scope-v9-to-v10-${Date.now()}`
 
     let markV7Closed!: () => void
     const v7Closed = new Promise<void>((resolve) => {
@@ -1661,8 +1661,8 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
         return client
       },
     })
-    // Simulate a live v8 pool being reclaimed by v9 during plugin hot-reload.
-    ;(v7Pool as { protocolVersion: number }).protocolVersion = 8
+    // Simulate a live v9 pool being reclaimed by v10 during plugin hot-reload.
+    ;(v7Pool as { protocolVersion: number }).protocolVersion = 9
 
     let markV7Disposed!: () => void
     const v7Disposed = new Promise<void>((resolve) => {
@@ -1677,7 +1677,7 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     const activeV7 = await v7Pool.openSession(undefined, { cwd: '/workspace/v8' })
     expect(v7Clients).toHaveLength(1)
 
-    // 1. Verify createAcpRuntime does NOT pin v8 in place; it upgrades v8 -> v9 and logs the transition.
+    // 1. Verify createAcpRuntime does NOT pin v9 in place; it upgrades v9 -> v10 and logs the transition.
     stashAcpPoolForHotReload(handoffScopeKey, 'agy', v7Pool)
     const runtimeV8 = createAcpRuntime(agySpec, {
       dataDir: fakeHome,
@@ -1687,7 +1687,7 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     try {
       expect(runtimeV8.upgradedPoolAcrossHotReload).toBe(true)
       expect(
-        warnings.some((m) => m.includes('retiring legacy ACP pool "agy" across hot-reload upgrade (v8 -> v9)')),
+        warnings.some((m) => m.includes('retiring legacy ACP pool "agy" across hot-reload upgrade (v9 -> v10)')),
       ).toBe(true)
       expect(v7Clients[0]!.closed).toBe(false)
       expect(v7Pool.isDisposed).toBe(false)

@@ -242,9 +242,12 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   background: var(--dsw-alias-interactive-bg-hover-danger);
   color: var(--dsw-alias-state-error-primary);
 }
-.fb-ask-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 2px; }
+.fb-ask-list { display: flex; flex-direction: column; gap: 10px; margin: 4px 0 2px; }
 .fb-ask-item { display: flex; flex-direction: column; gap: 6px; }
 .fb-ask-q { font-size: 13px; line-height: 19px; color: var(--dsw-alias-label-primary); }
+.fb-ask-kind { margin-right: 5px; font-size: 11.5px; font-weight: 500; color: var(--dsw-alias-label-tertiary); }
+.fb-ask-required { margin-right: 6px; font-size: 11.5px; font-weight: 500; color: var(--dsw-alias-state-error-primary); }
+.fb-ask-detail { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .fb-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .fb-ask-chip {
   height: 28px; padding: 0 10px; border-radius: var(--dsw-radius-md);

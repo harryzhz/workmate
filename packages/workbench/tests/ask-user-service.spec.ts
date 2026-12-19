@@ -172,7 +172,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
     expect(unauth?.toastType).toBe('warning')
     expect(service.listPending()).toHaveLength(1)
 
-    // Requester clicks option 1 ("严谨模式")
+    // Requester clicks option 1 ("严谨模式") -> returns synchronous status card without duplicate async PATCH
     const okClick = await service.handleCardAction({
       botId: 'bot_alpha',
       larkAppId: 'cli_test_alpha',
@@ -187,12 +187,31 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
       },
     })
     expect(okClick?.toastType).toBe('success')
+    expect(okClick?.card).toBeDefined()
+    expect((okClick?.card as { header?: { template?: string } }).header?.template).toBe('green')
+    expect(JSON.stringify(okClick?.card)).toContain('严谨模式')
     expect(await q1Promise).toEqual({
       answers: [{ id: 'mode', selected: ['严谨模式'] }],
     })
-    expect(patchedCards).toHaveLength(1)
+    expect(patchedCards).toHaveLength(0)
 
-    // Second Feishu question: custom form submission (empty warns, filled succeeds)
+    // Repeated click on settled card refreshes status card synchronously
+    const repeatClick = await service.handleCardAction({
+      botId: 'bot_alpha',
+      larkAppId: 'cli_test_alpha',
+      operatorOpenId: 'ou_requester',
+      actionValue: {
+        kind: 'dsh_ask_user',
+        questionId: pending1.id,
+        mode: 'quick_option',
+        itemId: 'mode',
+        optionIndex: 0,
+      },
+    })
+    expect(repeatClick?.toastType).toBe('info')
+    expect(repeatClick?.card).toBeDefined()
+
+    // Second Feishu question: multi-question + multi-select + required + button name fallback
     const q2Promise = fake.dispatchWaterfall(
       'user-questions/request',
       {
@@ -200,8 +219,17 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
         questions: [
           {
             id: 'branch',
+            header: '分支',
             question: '目标发布分支？',
+            required: true,
             options: [{ label: 'main' }, { label: 'release' }],
+          },
+          {
+            id: 'checks',
+            header: '检查项',
+            question: '需要执行哪些检查？',
+            multiSelect: true,
+            options: [{ label: '单测' }, { label: 'E2E' }],
           },
         ],
       },
@@ -215,23 +243,67 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
       larkAppId: 'cli_test_alpha',
       operatorOpenId: 'ou_admin',
       actionValue: { kind: 'dsh_ask_user', questionId: pending2.id, mode: 'form' },
-      formValue: { custom_0: '   ' },
+      formValue: { sel_1: ['0'], custom_0: '   ' },
     })
     expect(emptyForm?.toastType).toBe('warning')
+    expect(emptyForm?.toast).toContain('以下必填项尚未作答')
     expect(service.listPending()).toHaveLength(1)
 
+    // Fallback identification via button name `ask_submit_<questionId>` when actionValue.kind is absent
     const customForm = await service.handleCardAction({
       botId: 'bot_alpha',
       larkAppId: 'cli_test_alpha',
       operatorOpenId: 'ou_admin',
       messageId: 'om_ask_card_2',
-      actionValue: { kind: 'dsh_ask_user', questionId: pending2.id, mode: 'form' },
-      formValue: { custom_0: 'hotfix/2026-11' },
+      name: `ask_submit_${pending2.id}`,
+      actionValue: {},
+      formValue: { custom_0: 'hotfix/2026-11', sel_1: '["0","1"]', custom_1: '冒烟' },
     })
     expect(customForm?.toastType).toBe('success')
+    expect(customForm?.card).toBeDefined()
+    expect(JSON.stringify(customForm?.card)).toContain('hotfix/2026-11')
+    expect(JSON.stringify(customForm?.card)).toContain('＋ 补充新选项：冒烟')
     expect(await q2Promise).toEqual({
-      answers: [{ id: 'branch', selected: [], custom: 'hotfix/2026-11' }],
+      answers: [
+        { id: 'branch', selected: [], custom: 'hotfix/2026-11' },
+        { id: 'checks', selected: ['单测', 'E2E'], custom: '冒烟' },
+      ],
     })
+    expect(patchedCards).toHaveLength(0)
+
+    // Third Feishu question answered via Owner Web still enforces required check and uses async patchOriginCard
+    const q3Promise = fake.dispatchWaterfall(
+      'user-questions/request',
+      {
+        agent: { session: { id: 'sess_feishu' } },
+        questions: [
+          {
+            id: 'env',
+            header: '环境',
+            question: '选择环境',
+            required: true,
+            options: [{ label: 'Staging' }, { label: 'Prod' }],
+          },
+        ],
+      },
+      async () => ({ answers: [] }),
+    )
+    await Promise.resolve()
+    const pending3 = service.listPending()[0]!
+    const webMissing = service.answerFromOwnerWeb(pending3.id, {
+      answers: [{ id: 'env', selected: [] }],
+    })
+    expect(webMissing.ok).toBe(false)
+    expect(webMissing.error).toContain('以下必填项尚未作答')
+
+    const webOk = service.answerFromOwnerWeb(pending3.id, {
+      answers: [{ id: 'env', selected: ['Staging'] }],
+    })
+    expect(webOk.ok).toBe(true)
+    expect(await q3Promise).toEqual({
+      answers: [{ id: 'env', selected: ['Staging'] }],
+    })
+    expect(patchedCards).toHaveLength(1)
 
     service.dispose()
   })

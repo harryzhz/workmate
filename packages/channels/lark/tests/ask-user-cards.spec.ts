@@ -25,21 +25,24 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
       sessionUrl: 'http://127.0.0.1:3980/#session=s1',
     }) as {
       schema: string
+      config: { width_mode: string }
       header: { template: string; title: { content: string } }
       body: { elements: Array<Record<string, unknown>> }
     }
 
     expect(card.schema).toBe('2.0')
+    expect(card.config.width_mode).toBe('fill')
     expect(card.header.template).toBe('blue')
     expect(card.header.title.content).toContain('发布方式')
 
     const serialized = JSON.stringify(card)
+    expect(serialized).toContain('[单选]')
     expect(serialized).not.toContain('demo@example.com')
     expect(serialized).not.toContain('13800138000')
     expect(serialized).not.toContain('secret_xyz')
     expect(serialized).toContain('Bearer [REDACTED]')
 
-    // Quick option row + inline custom form + skip button
+    // Quick option row + inline custom form with unique name + skip button
     const quickRow = card.body.elements.find(
       (el) =>
         el.tag === 'column_set' &&
@@ -47,12 +50,18 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
     )
     expect(quickRow).toBeDefined()
     const customForm = card.body.elements.find((el) => el.tag === 'form') as
-      | { elements: Array<Record<string, unknown>> }
+      | { name: string; elements: Array<Record<string, unknown>> }
       | undefined
     expect(customForm).toBeDefined()
+    expect(customForm?.name).toBe('ask_user_form_ask_demo_1')
     expect(customForm?.elements.some((el) => el.tag === 'input' && el.name === 'custom_0')).toBe(true)
     expect(
-      customForm?.elements.some((el) => el.tag === 'button' && el.form_action_type === 'submit'),
+      customForm?.elements.some(
+        (el) =>
+          el.tag === 'button' &&
+          el.form_action_type === 'submit' &&
+          el.name === 'ask_submit_ask_demo_1',
+      ),
     ).toBe(true)
     expect(serialized).toContain('"mode":"skip"')
   })
@@ -76,12 +85,13 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
     expect(JSON.stringify(card)).not.toContain('"mode":"skip"')
   })
 
-  it('builds single unified form with select_static, multi_select_static, and inputs for multi-question batches', () => {
+  it('builds single unified form with select_static, multi_select_static, required checks, JSON array fallback, and custom summary', () => {
     const questions: LarkAskUserQuestionItem[] = [
       {
         id: 'env',
         header: '环境',
         question: '目标部署环境？',
+        required: true,
         options: [{ label: 'Staging' }, { label: 'Prod' }],
       },
       {
@@ -89,6 +99,7 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
         header: '验收项',
         question: '需要执行哪些检查？',
         multiSelect: true,
+        required: true,
         options: [{ label: '单测' }, { label: 'E2E' }, { label: '压测' }],
       },
       {
@@ -100,21 +111,52 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
     const card = buildAskUserCard({
       questionId: 'ask_multi_1',
       questions,
-    }) as { body: { elements: Array<Record<string, unknown>> } }
+    }) as {
+      config: { width_mode: string }
+      body: { elements: Array<Record<string, unknown>> }
+    }
+    expect(card.config.width_mode).toBe('fill')
 
     const form = card.body.elements.find((el) => el.tag === 'form') as {
+      name: string
       elements: Array<Record<string, unknown>>
     }
     expect(form).toBeDefined()
+    expect(form.name).toBe('ask_user_form_ask_multi_1')
+    const serializedForm = JSON.stringify(form)
+    expect(serializedForm).toContain('[单选]（必选）')
+    expect(serializedForm).toContain('[多选]（必选）')
+    expect(serializedForm).toContain('[填写]')
     expect(form.elements.some((el) => el.tag === 'select_static' && el.name === 'sel_0')).toBe(true)
     expect(
       form.elements.some((el) => el.tag === 'multi_select_static' && el.name === 'sel_1'),
     ).toBe(true)
     expect(form.elements.some((el) => el.tag === 'input' && el.name === 'custom_2')).toBe(true)
+    expect(
+      form.elements.some(
+        (el) =>
+          el.tag === 'button' &&
+          el.name === 'ask_submit_ask_multi_1' &&
+          (el.text as { content?: string })?.content === '确认提交',
+      ),
+    ).toBe(true)
 
+    // Missing required question is blocked with clear Chinese error
+    const missingReq = parseAskUserFormSubmission(questions, {
+      sel_0: '1',
+      custom_2: '仅填了备注',
+    })
+    expect(missingReq.ok).toBe(false)
+    if (!missingReq.ok) {
+      expect(missingReq.error).toContain('以下必填项尚未作答')
+      expect(missingReq.error).toContain('第 2 题「验收项」')
+    }
+
+    // Supports JSON-encoded string array in multi_select_static form_value
     const parsed = parseAskUserFormSubmission(questions, {
       sel_0: '1',
-      sel_1: ['0', '2'],
+      custom_0: '灰度优先',
+      sel_1: '["0","2"]',
       custom_1: '冒烟验证',
       custom_2: '优先发布',
     })
@@ -122,7 +164,7 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
       ok: true,
       answer: {
         answers: [
-          { id: 'env', selected: ['Prod'] },
+          { id: 'env', selected: ['Prod'], custom: '灰度优先' },
           { id: 'checks', selected: ['单测', '压测'], custom: '冒烟验证' },
           { id: 'notes', selected: [], custom: '优先发布' },
         ],
@@ -138,10 +180,40 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
       status: 'answered',
       operatorLabel: 'Alex Chen',
       resolvedAtText: '13:55:00',
-    }) as { header: { template: string }; body: { elements: Array<Record<string, unknown>> } }
+    }) as {
+      config: { width_mode: string }
+      header: { template: string }
+      body: { elements: Array<Record<string, unknown>> }
+    }
+    expect(statusCard.config.width_mode).toBe('fill')
     expect(statusCard.header.template).toBe('green')
     expect(statusCard.body.elements.some((el) => el.tag === 'form')).toBe(false)
-    expect(JSON.stringify(statusCard)).toContain('Prod')
-    expect(JSON.stringify(statusCard)).toContain('优先发布')
+    const statusJson = JSON.stringify(statusCard)
+    expect(statusJson).toContain('Prod')
+    expect(statusJson).toContain('（补充：灰度优先）')
+    expect(statusJson).toContain('＋ 补充新选项：冒烟验证')
+    expect(statusJson).toContain('优先发布')
+  })
+
+  it('uses unified form card for single multi-select question', () => {
+    const card = buildAskUserCard({
+      questionId: 'ask_single_multi',
+      questions: [
+        {
+          id: 'targets',
+          header: '发布渠道',
+          question: '选择目标渠道',
+          multiSelect: true,
+          options: [{ label: 'Web' }, { label: 'CLI' }],
+        },
+      ],
+    }) as { body: { elements: Array<Record<string, unknown>> } }
+
+    const form = card.body.elements.find((el) => el.tag === 'form') as {
+      elements: Array<Record<string, unknown>>
+    }
+    expect(form).toBeDefined()
+    expect(form.elements.some((el) => el.tag === 'multi_select_static' && el.name === 'sel_0')).toBe(true)
+    expect(form.elements.some((el) => el.tag === 'input' && el.name === 'custom_0')).toBe(true)
   })
 })

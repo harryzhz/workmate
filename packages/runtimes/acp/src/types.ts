@@ -220,6 +220,10 @@ export interface AcpTurnHandlers {
     request: AcpPermissionRequest,
     signal: AbortSignal,
   ) => Promise<AcpPermissionOutcome>
+  readonly onElicitation?: (
+    request: AcpElicitationRequest,
+    signal: AbortSignal,
+  ) => Promise<AcpElicitationOutcome>
 }
 
 export interface AcpTurnResult {
@@ -328,6 +332,11 @@ export interface AcpRuntimeOptions {
    * settling the pending `session/prompt` request. Defaults to 5 seconds.
    */
   readonly cancelGraceTimeoutMs?: number
+  /**
+   * Advertise `clientCapabilities.elicitation.form: {}` during `initialize` so ACP agents
+   * can submit interactive structured form questions via `elicitation/create`. Defaults to `true`.
+   */
+  readonly enableFormElicitation?: boolean
   readonly clientName?: string
   readonly clientVersion?: string
   readonly logger?: (message: string) => void
@@ -340,6 +349,10 @@ export interface AcpRuntimeOptions {
   readonly transportFactory?: (options: AcpTransportFactoryOptions) => AcpJsonRpcTransport
 }
 
+import type {
+  AcpElicitationOutcome,
+  AcpElicitationRequest,
+} from './elicitation.js'
 import type {
   JsonRpcError,
   JsonRpcMessage,
