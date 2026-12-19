@@ -12,6 +12,7 @@ import type {
   LarkScheduleTarget,
 } from '../types.js'
 import { isPrivilegedConsoleCaller } from './admin-cli-guard.js'
+import { resolveCliCallerScope } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const automationRoutes: readonly LarkRouteDefinition[] = [
@@ -112,8 +113,10 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/schedules/clear-ended',
     policy: 'console_admin',
-    handler: async ({ manager }) => {
-      const res = await manager.schedules.deleteInactive()
+    handler: async ({ manager, request }) => {
+      const body = bodyRecord(request.body) as { botId?: unknown }
+      const botId = typeof body.botId === 'string' && body.botId.trim() ? body.botId.trim() : undefined
+      const res = await manager.schedules.deleteInactive(botId)
       return ok(res, res.ok ? 200 : 400)
     },
   },
@@ -355,10 +358,25 @@ export const automationRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/reminders',
     policy: 'owner_or_cli',
-    handler: ({ manager, url }) => {
+    handler: ({ manager, url, request, auth }) => {
       const rawFilter = url.searchParams.get('status')
       const filter = rawFilter === 'active' || rawFilter === 'archived' ? rawFilter : 'all'
-      return ok({ ok: true, reminders: manager.store.listReminders(filter) })
+      const scope = resolveCliCallerScope(manager, request, auth)
+      const allReminders = manager.store.listReminders(filter)
+      if (scope.enforced) {
+        if (scope.unresolved || !scope.botId) {
+          return ok({ ok: true, reminders: [] })
+        }
+        const scopedReminders = allReminders.filter((r) => {
+          if (r.origin.botId !== scope.botId) return false
+          if (!scope.isDreaming && scope.chatId) {
+            return r.origin.chatId === scope.chatId
+          }
+          return true
+        })
+        return ok({ ok: true, reminders: scopedReminders })
+      }
+      return ok({ ok: true, reminders: allReminders })
     },
   },
   {

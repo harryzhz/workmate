@@ -1,0 +1,163 @@
+import type { StatementSync } from 'node:sqlite'
+import {
+  OUTBOUND_CARD_TEXT_MAX_CHARS,
+  type OutboundMessageContentRecord,
+  type OutboundMessageContentStore,
+} from '@workmate/channel-lark'
+import type { BridgeDatabase } from './database.js'
+
+export const OUTBOUND_CARD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+export const OUTBOUND_CARD_MAX_ROWS = 5_000
+export const OUTBOUND_CARD_PRUNE_EVERY_WRITES = 50
+
+const GET_MANY_BATCH_SIZE = 400
+
+export interface OutboundCardRepoOptions {
+  readonly retentionMs?: number
+  readonly maxRows?: number
+  readonly pruneEveryWrites?: number
+}
+
+interface OutboundCardRow {
+  readonly message_id: string
+  readonly text: string
+}
+
+/**
+ * Cross-bot persistent SQLite repository for outbound Feishu interactive card
+ * Markdown bodies (`outbound_card_contents`). Bounded by 30-day TTL and a hard
+ * 5,000-row rolling cap pruned via the `idx_outbound_card_updated` index.
+ */
+export class OutboundCardRepo implements OutboundMessageContentStore {
+  private readonly retentionMs: number
+  private readonly maxRows: number
+  private readonly pruneEveryWrites: number
+  private writesSincePrune = 0
+
+  private readonly upsertStmt: StatementSync
+  private readonly pruneExpiredStmt: StatementSync
+  private readonly countStmt: StatementSync
+  private readonly pruneOverflowStmt: StatementSync
+
+  constructor(
+    private readonly db: BridgeDatabase,
+    options: OutboundCardRepoOptions = {},
+  ) {
+    this.retentionMs =
+      typeof options.retentionMs === 'number' && options.retentionMs > 0
+        ? Math.floor(options.retentionMs)
+        : OUTBOUND_CARD_RETENTION_MS
+    this.maxRows =
+      typeof options.maxRows === 'number' && options.maxRows > 0
+        ? Math.floor(options.maxRows)
+        : OUTBOUND_CARD_MAX_ROWS
+    this.pruneEveryWrites =
+      typeof options.pruneEveryWrites === 'number' && options.pruneEveryWrites > 0
+        ? Math.floor(options.pruneEveryWrites)
+        : OUTBOUND_CARD_PRUNE_EVERY_WRITES
+
+    this.upsertStmt = this.db.prepare(
+      `INSERT INTO outbound_card_contents (
+         message_id, bot_id, chat_id, text, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(message_id) DO UPDATE SET
+         bot_id = excluded.bot_id,
+         chat_id = COALESCE(excluded.chat_id, outbound_card_contents.chat_id),
+         text = excluded.text,
+         updated_at_ms = excluded.updated_at_ms`,
+    )
+    this.pruneExpiredStmt = this.db.prepare(
+      'DELETE FROM outbound_card_contents WHERE updated_at_ms < ?',
+    )
+    this.countStmt = this.db.prepare(
+      'SELECT COUNT(1) AS cnt FROM outbound_card_contents',
+    )
+    this.pruneOverflowStmt = this.db.prepare(
+      `DELETE FROM outbound_card_contents
+        WHERE message_id IN (
+          SELECT message_id
+            FROM outbound_card_contents
+           ORDER BY updated_at_ms ASC
+           LIMIT ?
+        )`,
+    )
+  }
+
+  record(entry: OutboundMessageContentRecord): void {
+    if (!this.db.isOpen) return
+    const messageId = entry.messageId?.trim()
+    const rawText = entry.text?.trim()
+    if (!messageId || !rawText) return
+
+    const botId = entry.botId?.trim() || 'unknown'
+    const chatId = entry.chatId?.trim() || null
+    const text =
+      rawText.length <= OUTBOUND_CARD_TEXT_MAX_CHARS
+        ? rawText
+        : `${rawText.slice(0, OUTBOUND_CARD_TEXT_MAX_CHARS - 1)}…`
+    const updatedAtMs = Number.isFinite(entry.updatedAtMs)
+      ? Math.floor(entry.updatedAtMs)
+      : Date.now()
+
+    this.upsertStmt.run(messageId, botId, chatId, text, updatedAtMs)
+    this.writesSincePrune += 1
+    if (this.writesSincePrune >= this.pruneEveryWrites) {
+      this.writesSincePrune = 0
+      this.prune(updatedAtMs)
+    }
+  }
+
+  getMany(messageIds: readonly string[]): ReadonlyMap<string, string> {
+    const result = new Map<string, string>()
+    if (!this.db.isOpen || messageIds.length === 0) return result
+
+    const uniqueIds: string[] = []
+    const seen = new Set<string>()
+    for (const rawId of messageIds) {
+      const id = rawId?.trim()
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      uniqueIds.push(id)
+    }
+    if (uniqueIds.length === 0) return result
+
+    for (let offset = 0; offset < uniqueIds.length; offset += GET_MANY_BATCH_SIZE) {
+      const batch = uniqueIds.slice(offset, offset + GET_MANY_BATCH_SIZE)
+      const placeholders = batch.map(() => '?').join(', ')
+      const rows = this.db
+        .prepare(
+          `SELECT message_id, text
+             FROM outbound_card_contents
+            WHERE message_id IN (${placeholders})`,
+        )
+        .all(...batch) as unknown as OutboundCardRow[]
+      for (const row of rows) {
+        if (row.message_id && row.text) {
+          result.set(row.message_id, row.text)
+        }
+      }
+    }
+
+    return result
+  }
+
+  prune(nowMs = Date.now()): { readonly expiredDeleted: number; readonly overflowDeleted: number } {
+    if (!this.db.isOpen) return { expiredDeleted: 0, overflowDeleted: 0 }
+    const cutoff = Math.floor(nowMs) - this.retentionMs
+    const expiredDeleted = Number(this.pruneExpiredStmt.run(cutoff).changes ?? 0)
+    const countRow = this.countStmt.get() as { readonly cnt?: number } | undefined
+    const total = Number(countRow?.cnt ?? 0)
+    let overflowDeleted = 0
+    if (total > this.maxRows) {
+      const excess = total - this.maxRows
+      overflowDeleted = Number(this.pruneOverflowStmt.run(excess).changes ?? 0)
+    }
+    return { expiredDeleted, overflowDeleted }
+  }
+
+  count(): number {
+    if (!this.db.isOpen) return 0
+    const row = this.countStmt.get() as { readonly cnt?: number } | undefined
+    return Number(row?.cnt ?? 0)
+  }
+}

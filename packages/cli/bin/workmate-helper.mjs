@@ -15,6 +15,8 @@ import {
 import { handlePeerCommand } from './peer-command.mjs'
 import { handleAuthCommand } from './commands/auth-command.mjs'
 import { handleBotCommand } from './commands/bot-command.mjs'
+import { resolveOfflineHelpText, validateCommandFlags } from './commands/cli-spec.mjs'
+import { formatHistoryCompact } from './commands/compact-output.mjs'
 import { handleFsCommand } from './commands/fs-command.mjs'
 import { handleGroupCommand } from './commands/group-command.mjs'
 import { handleIdentityCommand } from './commands/identity-command.mjs'
@@ -86,7 +88,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate plugin <status|check|update|force-drain> [选项]
   workmate doctor [--data-dir <目录>] [--json]
 
-提示：运行 \`workmate <bot|group|auth|runtime|session|template|prompt|fs|ops> --help\` 查看对应领域的完整选项说明。
+提示：运行 \`workmate <命令> --help\` 或 \`workmate <命令> <子命令> --help\` 查看对应命令与子命令的完整选项说明。
 
 send 选项:
   --bot <botId>             指定发送智能体（默认使用当前会话绑定的智能体）
@@ -135,10 +137,18 @@ const MULTI_FLAGS = new Set([
   'collab-peer',
   'member',
   'env',
+  'strip-env',
+  'service-env',
 ])
 const BOOL_FLAGS = new Set([
   'help',
   'h',
+  'compact',
+  'include-internal',
+  'callbacks-only',
+  'cancel',
+  'disabled',
+  'all',
   'thread',
   'top-level',
   'text-only',
@@ -261,7 +271,12 @@ function parseCliArgs(argv) {
 
     if (BOOL_FLAGS.has(key) && val === undefined) {
       const next = argv[i + 1]
-      if (key === 'thread' && positionals[0] === 'history' && next !== undefined && !next.startsWith('-')) {
+      if (
+        key === 'thread' &&
+        (positionals[0] === 'history' || positionals[0] === 'peer') &&
+        next !== undefined &&
+        !next.startsWith('-')
+      ) {
         flags[key] = next
         i += 1
         continue
@@ -354,6 +369,9 @@ function loadEndpointConfig() {
   return {
     apiBaseUrl: String(parsed.apiBaseUrl).replace(/\/+$/, ''),
     token: String(parsed.token),
+    ...(Array.isArray(parsed.ambientSessionEnvKeys)
+      ? { ambientSessionEnvKeys: parsed.ambientSessionEnvKeys }
+      : {}),
     dataDir: dirname(endpointFile),
   }
 }
@@ -611,6 +629,11 @@ function resolveOperatorTokenPath(flags, endpoint) {
 }
 
 function tryLoadOperatorToken(flags, endpoint) {
+  const explicitToken =
+    typeof flags['operator-token'] === 'string' ? flags['operator-token'].trim() : ''
+  if (explicitToken.length >= 32) {
+    return explicitToken
+  }
   const envToken = process.env.WORKMATE_OPERATOR_TOKEN?.trim()
   if (envToken && envToken.length >= 32) {
     return envToken
@@ -820,8 +843,12 @@ function resolveCliSessionContext(endpoint, flags) {
     explicitFlagSessionId ||
     envDshSessionId ||
     (envExternalSessionId ? `ext:${envExternalSessionId}` : undefined)
+  const envSessionProof = String(process.env.WORKMATE_SESSION_PROOF || '').trim()
   const reqHeaders = {
     ...(sessionId ? { 'x-workmate-session-id': sessionId } : {}),
+    ...(!explicitFlagSessionId && envSessionProof
+      ? { 'x-workmate-session-proof': envSessionProof }
+      : {}),
     ...(!explicitFlagSessionId && envExternalSessionId
       ? { 'x-workmate-external-session-id': envExternalSessionId }
       : {}),
@@ -841,10 +868,23 @@ function resolveCliSessionContext(endpoint, flags) {
 export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   const { positionals, flags } = parseCliArgs(rawArgv)
   const cmd = positionals[0]
-  if (!cmd || cmd === 'help' || (flags.help && !SUBCOMMAND_HELP_DOMAINS.has(cmd))) {
+  if (!cmd || cmd === 'help') {
     process.stdout.write(HELP)
     return
   }
+
+  const offlineHelp = resolveOfflineHelpText(cmd, positionals, flags)
+  if (offlineHelp) {
+    process.stdout.write(offlineHelp)
+    return
+  }
+
+  if (flags.help && !SUBCOMMAND_HELP_DOMAINS.has(cmd)) {
+    process.stdout.write(HELP)
+    return
+  }
+
+  validateCommandFlags(cmd, positionals, flags)
 
   if (await dispatchOfflineCommand(cmd, positionals, flags)) {
     return
@@ -922,13 +962,20 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
   if (cmd === 'silence') {
     const reason = String(flags.reason ?? positionals.slice(1).join(' ')).trim() || undefined
     const force = Boolean(flags.force)
-    printJson(
-      await apiRequest(endpoint, 'POST', '/agent/silence', {
-        ...(sessionId ? { sessionId } : {}),
-        ...(reason ? { reason } : {}),
-        ...(force ? { force: true } : {}),
-      }),
-    )
+    const result = await apiRequest(endpoint, 'POST', '/agent/silence', {
+      ...(sessionId ? { sessionId } : {}),
+      ...(reason ? { reason } : {}),
+      ...(force ? { force: true } : {}),
+    })
+    printJson(result)
+    if (result?.silenced === false) {
+      process.exitCode = 1
+      const errNote =
+        result.code === 'pending_reply_not_delivered'
+          ? '本轮存在尚未发往飞书的待送达正文，已拒绝静默；若确认丢弃并静默请显式加 --force'
+          : result.message || result.hint || result.reason || '当前轮次未能静默跳过'
+      process.stderr.write(`${errNote}\n`)
+    }
     return
   }
 
@@ -980,7 +1027,12 @@ export async function runWorkmateHelperCli(rawArgv = process.argv.slice(2)) {
     if (flags.chat) params.set('chatId', String(flags.chat))
     if (flags.thread) params.set('threadId', String(flags.thread))
     if (flags.limit) params.set('limit', String(flags.limit))
-    printJson(await apiRequest(endpoint, 'GET', `/agent/history?${params.toString()}`))
+    const data = await apiRequest(endpoint, 'GET', `/agent/history?${params.toString()}`)
+    if (flags.compact) {
+      process.stdout.write(formatHistoryCompact(data))
+      return
+    }
+    printJson(data)
     return
   }
 

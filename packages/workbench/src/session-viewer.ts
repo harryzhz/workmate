@@ -9,8 +9,88 @@ import type { LarkBridgeStore } from './store.js'
 export const LARK_VIEWER_PRINCIPAL_KIND = 'lark-viewer' as const
 export const LARK_VIEW_RPC_PATH = '/api/workmate/view/rpc'
 export const LARK_VIEW_STREAM_PATH = '/api/workmate/view/stream'
+export const DEFAULT_VIEWER_TICKET_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 const VIEWER_TICKET_DOMAIN = 'lark-viewer:v1:'
+
+export interface ViewerTicketSignOptions {
+  readonly ttlMs?: number
+  readonly nowMs?: number
+}
+
+/**
+ * Signs a domain-separated, time-bounded v2 HMAC-SHA256 viewer ticket:
+ * `v2.<expSec>.<base64url(HMAC-SHA256(secret, `${domainPrefix}v2:${subject}:${expSec}`))>`.
+ */
+export function signScopedViewerTicketV2(
+  secret: string,
+  domainPrefix: string,
+  subject: string,
+  options: ViewerTicketSignOptions = {},
+): string {
+  const nowMs =
+    typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now()
+  const ttlMs =
+    typeof options.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+      ? options.ttlMs
+      : DEFAULT_VIEWER_TICKET_TTL_MS
+  const expSec = Math.floor((nowMs + ttlMs) / 1000)
+  const sig = encodeBase64Url(
+    createHmac('sha256', secret)
+      .update(`${domainPrefix}v2:${subject}:${expSec}`, 'utf8')
+      .digest(),
+  )
+  return `v2.${expSec}.${sig}`
+}
+
+/**
+ * Extracts expiration epoch milliseconds from a `v2.<expSec>.<sig>` ticket without
+ * trusting its signature. Returns `undefined` for legacy v1 or malformed strings.
+ */
+export function parseViewerTicketV2ExpiryMs(ticket: string | undefined): number | undefined {
+  const clean = ticket?.trim() ?? ''
+  if (!clean) return undefined
+  const parts = clean.split('.')
+  if (parts.length !== 3 || parts[0] !== 'v2') return undefined
+  const rawExp = parts[1] ?? ''
+  const sig = parts[2] ?? ''
+  if (!/^\d+$/.test(rawExp) || !sig) return undefined
+  const expSec = Number(rawExp)
+  if (!Number.isSafeInteger(expSec) || expSec <= 0) return undefined
+  return expSec * 1000
+}
+
+/**
+ * Verifies a `v2.<expSec>.<sig>` HMAC ticket against `secret`, `domainPrefix`, `subject`,
+ * and `nowMs` (strictly rejecting expired, tampered, or legacy v1 non-expiring tickets).
+ */
+export function verifyScopedViewerTicketV2(
+  secret: string,
+  domainPrefix: string,
+  subject: string,
+  ticket: string | undefined,
+  nowMs = Date.now(),
+): boolean {
+  const cleanSubject = subject.trim()
+  const cleanTicket = ticket?.trim() ?? ''
+  if (!secret || !cleanSubject || !cleanTicket) return false
+  const expMs = parseViewerTicketV2ExpiryMs(cleanTicket)
+  if (expMs === undefined || nowMs > expMs) return false
+  const parts = cleanTicket.split('.')
+  const expSec = parts[1]!
+  const candidateSig = Buffer.from(parts[2]!, 'utf8')
+  const expectedSig = Buffer.from(
+    encodeBase64Url(
+      createHmac('sha256', secret)
+        .update(`${domainPrefix}v2:${cleanSubject}:${expSec}`, 'utf8')
+        .digest(),
+    ),
+    'utf8',
+  )
+  return expectedSig.byteLength === candidateSig.byteLength && timingSafeEqual(expectedSig, candidateSig)
+}
 const HEADER_SESSION = 'x-lark-view-session'
 const HEADER_TICKET = 'x-lark-view-ticket'
 const MAX_VIEWER_BODY_BYTES = 2 * 1024 * 1024
@@ -589,23 +669,28 @@ export class LarkSessionViewerService {
     }
   }
 
-  signTicket(sessionId: string): string {
+  signTicket(sessionId: string, options?: ViewerTicketSignOptions): string {
     const secret = this.store.getViewerTicketSecret()
-    return encodeBase64Url(
-      createHmac('sha256', secret).update(`${VIEWER_TICKET_DOMAIN}${sessionId}`, 'utf8').digest(),
-    )
+    return signScopedViewerTicketV2(secret, VIEWER_TICKET_DOMAIN, sessionId.trim(), options)
   }
 
-  verifyTicket(sessionId: string, ticket: string): boolean {
+  parseTicketExpiryMs(ticket: string): number | undefined {
+    return parseViewerTicketV2ExpiryMs(ticket)
+  }
+
+  verifyTicket(sessionId: string, ticket: string, nowMs = Date.now()): boolean {
     if (!sessionId || !ticket) return false
-    const expected = Buffer.from(this.signTicket(sessionId), 'utf8')
-    const candidate = Buffer.from(ticket, 'utf8')
-    return expected.byteLength === candidate.byteLength && timingSafeEqual(expected, candidate)
+    const secret = this.store.getViewerTicketSecret()
+    return verifyScopedViewerTicketV2(secret, VIEWER_TICKET_DOMAIN, sessionId, ticket, nowMs)
   }
 
-  buildViewerUrl(baseOrigin: string, sessionId: string): string {
+  buildViewerUrl(
+    baseOrigin: string,
+    sessionId: string,
+    options?: ViewerTicketSignOptions,
+  ): string {
     const cleanBase = baseOrigin.trim().replace(/\/+$/, '')
-    const ticket = this.signTicket(sessionId)
+    const ticket = this.signTicket(sessionId, options)
     return `${cleanBase}${LARK_SESSION_OPEN_PATH}?session=${encodeURIComponent(sessionId)}&ticket=${encodeURIComponent(ticket)}`
   }
 

@@ -216,7 +216,7 @@ export async function handlePluginCommand({
   }
 
   if (sub === 'force-drain') {
-    const operationId = String(positionals[2] || flags['operation-id'] || '').trim()
+    const operationId = String(positionals[2] || flags['operation-id'] || flags.operation || '').trim()
     printJson(
       await apiRequest(
         endpoint,

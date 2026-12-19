@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { formatMemoryListCompact } from './compact-output.mjs'
 
 export async function handleMemoryCommand({
   endpoint,
@@ -42,7 +43,12 @@ export async function handleMemoryCommand({
     } else if (flags.query || flags.q) {
       params.set('q', String(flags.query || flags.q).trim())
     }
-    printJson(await apiRequest(endpoint, 'GET', `/memory?${params.toString()}`, undefined, hostOpHeaders()))
+    const data = await apiRequest(endpoint, 'GET', `/memory?${params.toString()}`, undefined, hostOpHeaders())
+    if (flags.compact) {
+      process.stdout.write(formatMemoryListCompact(data))
+      return
+    }
+    printJson(data)
     return
   }
 

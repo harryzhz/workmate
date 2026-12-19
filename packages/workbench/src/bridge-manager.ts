@@ -322,6 +322,8 @@ export class LarkBridgeManager {
       getAdvertisedWebOrigin: () => this.getAdvertisedWebOrigin(),
       sessionWebUrl: (sid) => this.sessionWebUrl(sid),
       buildPublicBoardUrl: (origin, chatId) => this.topicBoardViewer.buildBoardUrl(origin, chatId),
+      verifyBoardTicket: (chatId, ticket, nowMs) =>
+        this.topicBoardViewer.verifyTicket(chatId, ticket, nowMs),
       listChatMembers: (botId, chatId) =>
         this.listGroupMembers(botId, chatId, { includeAvatars: false }),
       unbindTopicSession: (topic) => this.unbindTopicSession(topic),

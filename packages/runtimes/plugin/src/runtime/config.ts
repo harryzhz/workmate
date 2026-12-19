@@ -1,4 +1,5 @@
-import { accessSync, constants, existsSync, statSync } from 'node:fs'
+import { createHmac } from 'node:crypto'
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { stripSshSessionEnv } from '@workmate/runtime-acp'
@@ -467,9 +468,34 @@ export const RUNTIME_ENV_GENERATION = 2
 const INHERITED_SESSION_ENV_KEYS = [
   'DSH_SESSION_ID',
   'DSH_IN_AGENT_SESSION',
+  'WORKMATE_SESSION_PROOF',
   'ANTIGRAVITY_CONVERSATION_ID',
   'ANTIGRAVITY_TRAJECTORY_ID',
 ] as const
+
+const CLI_SESSION_PROOF_DOMAIN = 'workmate-cli-session:v1:'
+
+function deriveSessionProofForRuntime(
+  workmateDataDir: string,
+  sessionId: string,
+): string | undefined {
+  const cleanSessionId = sessionId.trim()
+  if (!cleanSessionId) return undefined
+  const endpointFile =
+    process.env.WORKMATE_ENDPOINT_FILE?.trim() || join(workmateDataDir, 'cli-endpoint.json')
+  if (!existsSync(endpointFile)) return undefined
+  try {
+    const parsed = JSON.parse(readFileSync(endpointFile, 'utf8')) as { token?: unknown }
+    const token = typeof parsed?.token === 'string' ? parsed.token.trim() : ''
+    if (token.length < 32) return undefined
+    return createHmac('sha256', token)
+      .update(`${CLI_SESSION_PROOF_DOMAIN}${cleanSessionId}`, 'utf8')
+      .digest('base64url')
+  } catch {
+    // Non-fatal fallback: endpoint file may not exist yet in isolated unit tests.
+    return undefined
+  }
+}
 
 export function computeRuntimeEnvFingerprint(env: NodeJS.ProcessEnv): string {
   const pathParts = String(env.PATH ?? '')
@@ -534,6 +560,17 @@ export function buildRuntimeEnv(
     WORKMATE_IDENTITY_SHIMS_DIR: workmateIdentityShimsDir,
     WORKMATE_BIN_DIR: workmateBinDir,
     WORKMATE_HOST_HOME: sanitizedHostEnv.WORKMATE_HOST_HOME?.trim() || homedir(),
+  }
+
+  // Dedicated per-session runtimes (e.g. codex / dedicated ACP) pass `DSH_SESSION_ID`
+  // via `extraEnv`; sign a matching per-session HMAC proof when the local endpoint token
+  // is available so the server can reject forged bare-sessionId CLI requests.
+  const boundSessionId = extraEnv?.DSH_SESSION_ID?.trim()
+  if (boundSessionId && !extraEnv?.WORKMATE_SESSION_PROOF) {
+    const proof = deriveSessionProofForRuntime(workmateDataDir, boundSessionId)
+    if (proof) {
+      merged.WORKMATE_SESSION_PROOF = proof
+    }
   }
 
   // On POSIX, route login/interactive subshells (e.g. macOS `zsh -lc` running `/etc/zprofile`

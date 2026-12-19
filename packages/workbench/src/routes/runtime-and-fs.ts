@@ -1,5 +1,6 @@
 import { browseHostDirectories, createHostSubdirectory } from '../fs-browser.js'
 import type { RuntimeProfileInput } from '../runtime-catalog.js'
+import { maskRuntimeProfilesForAdminCli } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
@@ -34,12 +35,16 @@ export const runtimeAndFsRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/runtime-profiles',
     policy: 'console_admin',
-    handler: ({ manager, url }) => {
+    handler: ({ manager, url, auth }) => {
       const runtimeId = url.searchParams.get('runtimeId')?.trim() || undefined
+      const rawProfiles = manager.runtimes.listProfiles(runtimeId)
+      const profiles = auth.isAdminCliSession
+        ? maskRuntimeProfilesForAdminCli(rawProfiles)
+        : rawProfiles
       return ok({
         ok: true,
         supported: manager.runtimes.supportsProfiles(),
-        profiles: manager.runtimes.listProfiles(runtimeId),
+        profiles,
       })
     },
   },

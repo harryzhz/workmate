@@ -129,7 +129,7 @@ export async function handleDirectoryCommand({
   if (cmd === 'users') {
     const sub = positionals[1]
     const query = positionals.slice(2).join(' ').trim()
-    if (sub !== 'search') {
+    if (sub !== 'search' || !query) {
       throw new Error('用法：workmate users search <关键词> [--bot <botId>]')
     }
     let botId = flags.bot ? String(flags.bot).trim() : ''

@@ -1,9 +1,10 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   symlinkSync,
@@ -19,6 +20,8 @@ export interface CliAuthEndpoint {
   readonly apiBaseUrl: string
   readonly token: string
   verify(candidateHeaderOrToken: string | undefined): boolean
+  signSessionProof(sessionId: string): string
+  verifySessionProof(sessionId: string, proof: string | undefined): boolean
   updateBaseUrl(
     nextPublicBaseUrl: string,
     extra?: { readonly ambientSessionEnvKeys?: readonly string[] },
@@ -35,6 +38,34 @@ export const OPERATOR_TOKEN_FILENAME = 'operator-token'
 export const OPERATOR_TOKEN_HEADER = 'x-workmate-operator'
 export const CLI_SESSION_ID_HEADER = 'x-workmate-session-id'
 export const EXTERNAL_SESSION_ID_HEADER = 'x-workmate-external-session-id'
+export const CLI_SESSION_PROOF_HEADER = 'x-workmate-session-proof'
+export const WORKMATE_SESSION_PROOF_ENV = 'WORKMATE_SESSION_PROOF'
+
+const CLI_SESSION_PROOF_DOMAIN = 'workmate-cli-session:v1:'
+
+export function signCliSessionProof(token: string, sessionId: string): string {
+  const cleanSessionId = sessionId.trim()
+  if (!token || !cleanSessionId) return ''
+  return createHmac('sha256', token)
+    .update(`${CLI_SESSION_PROOF_DOMAIN}${cleanSessionId}`, 'utf8')
+    .digest('base64url')
+}
+
+export function verifyCliSessionProof(
+  token: string,
+  sessionId: string,
+  proof: string | undefined,
+): boolean {
+  const cleanSessionId = sessionId.trim()
+  const cleanProof = proof?.trim() ?? ''
+  if (!token || !cleanSessionId || !cleanProof) return false
+  const expected = signCliSessionProof(token, cleanSessionId)
+  if (!expected) return false
+  const expectedBuf = Buffer.from(expected, 'utf8')
+  const candidateBuf = Buffer.from(cleanProof, 'utf8')
+  if (expectedBuf.length !== candidateBuf.length) return false
+  return timingSafeEqual(expectedBuf, candidateBuf)
+}
 
 /**
  * Separate host-operator secret (`0600`) for maintenance operations like graceful
@@ -164,6 +195,12 @@ export function ensureCliAuthEndpoint(
       const candBuf = Buffer.from(trimmed, 'utf8')
       if (candBuf.length !== tokenBuf.length) return false
       return timingSafeEqual(candBuf, tokenBuf)
+    },
+    signSessionProof(sessionId: string): string {
+      return signCliSessionProof(token, sessionId)
+    },
+    verifySessionProof(sessionId: string, proof: string | undefined): boolean {
+      return verifyCliSessionProof(token, sessionId, proof)
     },
     updateBaseUrl(
       nextPublicBaseUrl: string,
@@ -327,16 +364,66 @@ function safeRealpath(targetPath: string): string | undefined {
   }
 }
 
+interface SkillReferenceAsset {
+  readonly relativePath: string
+  readonly content: string
+}
+
+function readSkillReferenceMarkdownAssets(skillSourceFile: string): SkillReferenceAsset[] {
+  const refsRoot = join(dirname(skillSourceFile), 'references')
+  if (!existsSync(refsRoot)) return []
+  const assets: SkillReferenceAsset[] = []
+  const walk = (absDir: string, relPrefix: string): void => {
+    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+      const absPath = join(absDir, entry.name)
+      const relPath = relPrefix ? join(relPrefix, entry.name) : entry.name
+      if (entry.isDirectory()) {
+        walk(absPath, relPath)
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+        assets.push({ relativePath: relPath, content: readFileSync(absPath, 'utf8') })
+      }
+    }
+  }
+  walk(refsRoot, '')
+  return assets
+}
+
+function syncSkillReferencesDir(
+  targetSkillDir: string,
+  referenceAssets: readonly SkillReferenceAsset[],
+  logger?: { info?: (msg: string) => void; warn?: (msg: string) => void },
+): void {
+  if (referenceAssets.length === 0) return
+  const destRefsRoot = join(targetSkillDir, 'references')
+  for (const asset of referenceAssets) {
+    const destFile = join(destRefsRoot, asset.relativePath)
+    if (!existsSync(destFile) || readFileSync(destFile, 'utf8') !== asset.content) {
+      atomicWrite(destFile, asset.content)
+      logger?.info?.(`[workmate] synced skill reference -> ${destFile}`)
+    }
+  }
+}
+
 function tryLinkOrWriteSkill(options: {
   readonly skillRoot: string
   readonly destDir: string
   readonly destSkill: string
   readonly canonicalDir: string
   readonly skillBody: string
+  readonly referenceAssets: readonly SkillReferenceAsset[]
   readonly platform: NodeJS.Platform
   readonly logger?: { info?: (msg: string) => void; warn?: (msg: string) => void }
 }): void {
-  const { skillRoot, destDir, destSkill, canonicalDir, skillBody, platform, logger } = options
+  const {
+    skillRoot,
+    destDir,
+    destSkill,
+    canonicalDir,
+    skillBody,
+    referenceAssets,
+    platform,
+    logger,
+  } = options
   mkdirSync(skillRoot, { recursive: true })
   const rawRel = platform === 'win32' ? canonicalDir : relative(skillRoot, canonicalDir)
   const linkTarget = rawRel || canonicalDir
@@ -347,6 +434,7 @@ function tryLinkOrWriteSkill(options: {
   } catch (err) {
     // Fall back to atomic copy when OS policy or filesystem disallows symlinks/junctions.
     atomicWrite(destSkill, skillBody)
+    syncSkillReferencesDir(destDir, referenceAssets, logger)
     logger?.info?.(
       `[workmate] synced skill -> ${destSkill} (symlink fallback: ${
         err instanceof Error ? err.message : String(err)
@@ -360,10 +448,19 @@ function syncExtraSkillRoot(options: {
   readonly canonicalDir: string
   readonly canonicalRealDir: string
   readonly skillBody: string
+  readonly referenceAssets: readonly SkillReferenceAsset[]
   readonly platform: NodeJS.Platform
   readonly logger?: { info?: (msg: string) => void; warn?: (msg: string) => void }
 }): void {
-  const { skillRoot, canonicalDir, canonicalRealDir, skillBody, platform, logger } = options
+  const {
+    skillRoot,
+    canonicalDir,
+    canonicalRealDir,
+    skillBody,
+    referenceAssets,
+    platform,
+    logger,
+  } = options
   const destDir = join(skillRoot, 'workmate')
   const destSkill = join(destDir, 'SKILL.md')
 
@@ -375,14 +472,32 @@ function syncExtraSkillRoot(options: {
   }
 
   if (!stat) {
-    tryLinkOrWriteSkill({ skillRoot, destDir, destSkill, canonicalDir, skillBody, platform, logger })
+    tryLinkOrWriteSkill({
+      skillRoot,
+      destDir,
+      destSkill,
+      canonicalDir,
+      skillBody,
+      referenceAssets,
+      platform,
+      logger,
+    })
     return
   }
 
   if (stat.isSymbolicLink()) {
     if (safeRealpath(destDir) === canonicalRealDir) return
     unlinkSync(destDir)
-    tryLinkOrWriteSkill({ skillRoot, destDir, destSkill, canonicalDir, skillBody, platform, logger })
+    tryLinkOrWriteSkill({
+      skillRoot,
+      destDir,
+      destSkill,
+      canonicalDir,
+      skillBody,
+      referenceAssets,
+      platform,
+      logger,
+    })
     return
   }
 
@@ -392,6 +507,7 @@ function syncExtraSkillRoot(options: {
       atomicWrite(destSkill, skillBody)
       logger?.info?.(`[workmate] synced skill -> ${destSkill}`)
     }
+    syncSkillReferencesDir(destDir, referenceAssets, logger)
     return
   }
 
@@ -456,6 +572,7 @@ export function installLocalCliAndSkill(
   if (skillSource && syncGlobal) {
     try {
       const skillBody = readFileSync(skillSource, 'utf8')
+      const referenceAssets = readSkillReferenceMarkdownAssets(skillSource)
       const agentsHome =
         opts.agentsHome?.trim() || process.env.AGENTS_HOME?.trim() || join(homeDir, '.agents')
       const canonicalSkillsRoot = join(agentsHome, 'skills')
@@ -465,6 +582,7 @@ export function installLocalCliAndSkill(
         atomicWrite(destSkill, skillBody)
         opts.logger?.info?.(`[workmate] synced skill -> ${destSkill}`)
       }
+      syncSkillReferencesDir(canonicalDir, referenceAssets, opts.logger)
 
       const canonicalRealDir = safeRealpath(canonicalDir) ?? resolve(canonicalDir)
       const seenRoots = new Set<string>([
@@ -482,6 +600,7 @@ export function installLocalCliAndSkill(
             canonicalDir,
             canonicalRealDir,
             skillBody,
+            referenceAssets,
             platform: process.platform,
             logger: opts.logger,
           })

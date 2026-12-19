@@ -226,10 +226,18 @@ export async function handleScheduleCommand({
     return
   }
   if (sub === 'clear-ended') {
+    const botId = flags.bot ? String(flags.bot).trim() : ''
     printJson(
-      await apiRequest(endpoint, 'POST', '/schedules/clear-ended', undefined, adminHeaders(), {
-        retryOnReload: false,
-      }),
+      await apiRequest(
+        endpoint,
+        'POST',
+        '/schedules/clear-ended',
+        botId ? { botId } : undefined,
+        adminHeaders(),
+        {
+          retryOnReload: false,
+        },
+      ),
     )
     return
   }

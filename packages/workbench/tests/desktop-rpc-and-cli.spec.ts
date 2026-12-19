@@ -11,8 +11,9 @@ import {
 } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { LarkPlatformManager } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -739,5 +740,55 @@ describe('Desktop Connection RPC handler & cross-platform CLI support', () => {
     expect(authenticatedUrl).toHaveBeenCalledTimes(1)
 
     await manager.stop()
+  })
+
+  it('syncs SKILL.md and references/admin-cli.md to canonical agents dir and non-symlink extra skill roots, and packs skills/workmate/ in root package.json', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+      files?: string[]
+    }
+    expect(
+      rootPkg.files?.some(
+        (entry) => entry === 'skills/workmate/' || entry === 'skills/workmate/references/',
+      ),
+    ).toBe(true)
+
+    const skillLines = readFileSync(join(repoRoot, 'skills/workmate/SKILL.md'), 'utf8').split(/\r?\n/)
+    expect(skillLines.length).toBeLessThanOrEqual(200)
+    expect(skillLines.join('\n')).toContain('references/admin-cli.md')
+    expect(existsSync(join(repoRoot, 'skills/workmate/references/admin-cli.md'))).toBe(true)
+
+    const fakeHome = makeTempDir()
+    const dataDir = join(fakeHome, '.workmate', 'workmate')
+    const endpointFile = join(dataDir, 'cli-endpoint.json')
+    const agentsHome = join(fakeHome, '.agents')
+    const extraSymlinkRoot = join(fakeHome, '.claude', 'skills')
+    const extraRealDirRoot = join(fakeHome, '.custom-agent', 'skills')
+    // Pre-create a real directory at extraRealDirRoot/workmate so syncExtraSkillRoot uses atomic copy path
+    mkdirSync(join(extraRealDirRoot, 'workmate'), { recursive: true })
+
+    installLocalCliAndSkill(dataDir, endpointFile, {
+      homeDir: fakeHome,
+      agentsHome,
+      syncGlobalPaths: true,
+      extraSkillDirs: [extraSymlinkRoot, extraRealDirRoot],
+      baseDir: join(repoRoot, 'packages/workbench/src'),
+    })
+
+    const canonicalSkill = join(agentsHome, 'skills', 'workmate', 'SKILL.md')
+    const canonicalAdminRef = join(agentsHome, 'skills', 'workmate', 'references', 'admin-cli.md')
+    expect(existsSync(canonicalSkill)).toBe(true)
+    expect(existsSync(canonicalAdminRef)).toBe(true)
+    expect(readFileSync(canonicalAdminRef, 'utf8')).toContain('workmate bot list')
+
+    // Symlinked extra skill root shares the directory automatically
+    expect(existsSync(join(extraSymlinkRoot, 'workmate', 'references', 'admin-cli.md'))).toBe(true)
+
+    // Non-symlink real directory extra skill root receives both SKILL.md and references/admin-cli.md
+    const copiedSkill = join(extraRealDirRoot, 'workmate', 'SKILL.md')
+    const copiedAdminRef = join(extraRealDirRoot, 'workmate', 'references', 'admin-cli.md')
+    expect(existsSync(copiedSkill)).toBe(true)
+    expect(existsSync(copiedAdminRef)).toBe(true)
+    expect(readFileSync(copiedAdminRef, 'utf8')).toBe(readFileSync(canonicalAdminRef, 'utf8'))
   })
 })

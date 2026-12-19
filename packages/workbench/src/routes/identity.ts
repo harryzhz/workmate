@@ -10,6 +10,7 @@ import {
   resolveAdminCliIdentityPluginConfigPatchApproval,
   resolveAdminCliIdentityPluginUpsertApproval,
 } from './admin-cli-guard.js'
+import { maskIdentityConfigForAdminCli } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 function parseAuditOutcome(raw: string | null): IdentityAuditOutcome | undefined {
@@ -106,14 +107,16 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/identity/config',
     policy: 'console_admin',
-    handler: ({ manager }) =>
-      ok({
+    handler: ({ manager, auth }) => {
+      const rawConfig = manager.identity.getConfig()
+      return ok({
         ok: true,
-        config: manager.identity.getConfig(),
+        config: auth.isAdminCliSession ? maskIdentityConfigForAdminCli(rawConfig) : rawConfig,
         shimsDir: manager.identity.shimsDir,
         identitiesRoot: manager.identity.identitiesRoot,
         pluginsDir: manager.identity.pluginsRoot,
-      }),
+      })
+    },
   },
   {
     method: 'PUT',

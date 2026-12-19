@@ -876,28 +876,33 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
         expect(h.approvalCalls.at(-1)?.toolName).toBe(expectedTool)
       }
 
-      // POST /approvals/:id/decide: blocks self-session & protected console-admin/identity tools, allows other session normal tools
+      // POST /approvals/:id/decide: uniformly rejects ALL Admin CLI sessions (even for other sessions' normal tools); host terminal still succeeds
       h.setPendingApprovals([
         { id: 'apr-self', sessionId: 'sess-admin-ok', toolName: 'bash' },
         { id: 'apr-console', sessionId: 'sess-other', toolName: 'console-admin:delete-bot' },
         { id: 'apr-identity', sessionId: 'sess-other', toolName: 'workmate_identity_auth' },
         { id: 'apr-other-ok', sessionId: 'sess-other', toolName: 'bash' },
       ])
-      for (const forbiddenId of ['apr-self', 'apr-console', 'apr-identity']) {
+      for (const forbiddenId of ['apr-self', 'apr-console', 'apr-identity', 'apr-other-ok']) {
         const res = await callApi('POST', `/approvals/${forbiddenId}/decide`, adminSessionHeaders, {
           decision: 'allow_once',
         })
         expect(res.status, forbiddenId).toBe(403)
-        expect(res.json.code, forbiddenId).toBe('admin_cli_self_approval_forbidden')
+        expect(res.json.code, forbiddenId).toBe('admin_cli_approval_decide_forbidden')
       }
-      const otherApprove = await callApi('POST', '/approvals/apr-other-ok/decide', adminSessionHeaders, {
-        decision: 'allow_once',
-      })
-      expect(otherApprove.status).toBe(200)
-      expect(otherApprove.json.item).toMatchObject({
+      const hostApprove = await callApi(
+        'POST',
+        '/approvals/apr-other-ok/decide',
+        { ...cliBase, 'x-workmate-operator': h.operatorAuth.token },
+        {
+          decision: 'allow_once',
+        },
+      )
+      expect(hostApprove.status).toBe(200)
+      expect(hostApprove.json.item).toMatchObject({
         id: 'apr-other-ok',
         decision: 'allow_once',
-        operatorLabel: '管理员 CLI',
+        operatorLabel: '宿主机终端',
       })
 
       // POST /questions/:id/answer: blocks self-session question, allows other session question
@@ -1375,12 +1380,15 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
       expect(fsLsRes.ok).toBe(true)
       expect(fsLsRes.entries.some((e) => e.name === 'cli-created-dir')).toBe(true)
 
-      const aprDecideRes = JSON.parse(
-        await runCli(['approval', 'decide', 'apr-cli-other', 'allow_once'], adminEnv),
+      await expect(
+        runCli(['approval', 'decide', 'apr-cli-other', 'allow_once'], adminEnv),
+      ).rejects.toThrow(/禁止会话内 LLM 通过 CLI 代人类审批/)
+      const hostAprDecideRes = JSON.parse(
+        await runCli(['approval', 'decide', 'apr-cli-other', 'allow_once']),
       ) as { ok: boolean; item: { id: string; operatorLabel: string } }
-      expect(aprDecideRes).toMatchObject({
+      expect(hostAprDecideRes).toMatchObject({
         ok: true,
-        item: { id: 'apr-cli-other', operatorLabel: '管理员 CLI' },
+        item: { id: 'apr-cli-other', operatorLabel: '宿主机终端' },
       })
 
       const askAnswerRes = JSON.parse(

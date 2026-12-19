@@ -56,6 +56,12 @@ import {
 } from './lark-transport-events.js'
 import { buildLarkPostPayload } from './markdown.js'
 import { parseLarkMessageContent } from './message-parser.js'
+import {
+  InMemoryOutboundMessageContentStore,
+  backfillInteractiveHistoryMessages,
+  recordOutboundCardMessage,
+  type OutboundMessageContentStore,
+} from './outbound-card-content.js'
 import { hasVisibleText } from './reply-text.js'
 import { createGuardedLarkWsClient, forceCloseLarkWsClient } from './ws-lifecycle.js'
 import type {
@@ -131,6 +137,10 @@ export interface TransportDiagnosticsSnapshot {
   readonly ackSamples: number
   readonly sentCacheSize: number
   readonly sdkErrors: readonly LarkSdkErrorRecord[]
+}
+
+export interface LarkBotTransportOptions {
+  readonly outboundMessageStore?: OutboundMessageContentStore
 }
 
 export interface LarkTransportCallbacks {
@@ -239,11 +249,15 @@ export class LarkBotTransport {
   private readonly sentMessageIds = new Map<string, number>()
   private readonly ackLatenciesMs: number[] = []
   private readonly sdkErrors = new Map<string, { code: string; count: number; lastAtMs: number; hint?: string }>()
+  private readonly outboundMessageStore: OutboundMessageContentStore
 
   constructor(
     private readonly bot: LarkBotConfig,
     private readonly callbacks: LarkTransportCallbacks,
+    options?: LarkBotTransportOptions,
   ) {
+    this.outboundMessageStore =
+      options?.outboundMessageStore ?? new InMemoryOutboundMessageContentStore()
     this.sdkLogger = createLarkSdkLogger({
       botId: bot.id,
       botName: bot.name,
@@ -474,6 +488,13 @@ export class LarkBotTransport {
           if (!event || !this.callbacks.onCardAction) return {}
           const result = await this.callbacks.onCardAction(event)
           if (result?.toast || result?.card) {
+            if (result.card && event.messageId) {
+              this.recordOutboundCardContent(
+                event.messageId,
+                JSON.stringify(result.card),
+                event.chatId,
+              )
+            }
             return {
               ...(result.toast
                 ? { toast: { type: result.toastType ?? 'info', content: result.toast } }
@@ -1115,6 +1136,13 @@ export class LarkBotTransport {
       assertLarkApiResponseOk(res, 'im.message.reply')
       const data = (res as { data?: { message_id?: string; root_id?: string; thread_id?: string } })?.data
       this.recordSentMessageId(data?.message_id)
+      if (options.msgType === 'interactive') {
+        this.recordOutboundCardContent(
+          data?.message_id,
+          options.content,
+          options.receiveIdType === 'chat_id' ? options.receiveId : undefined,
+        )
+      }
       return {
         messageId: data?.message_id,
         rootId: data?.root_id,
@@ -1135,6 +1163,13 @@ export class LarkBotTransport {
     assertLarkApiResponseOk(res, 'im.message.create')
     const data = (res as { data?: { message_id?: string; root_id?: string; thread_id?: string } })?.data
     this.recordSentMessageId(data?.message_id)
+    if (options.msgType === 'interactive') {
+      this.recordOutboundCardContent(
+        data?.message_id,
+        options.content,
+        (options.receiveIdType ?? 'chat_id') === 'chat_id' ? options.receiveId : undefined,
+      )
+    }
     return {
       messageId: data?.message_id,
       rootId: data?.root_id,
@@ -1171,6 +1206,9 @@ export class LarkBotTransport {
           res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
         )?.data
         this.recordSentMessageId(data?.message_id)
+        if (msgType === 'interactive') {
+          this.recordOutboundCardContent(data?.message_id, content, options.chatId)
+        }
         return {
           messageId: data?.message_id,
           rootId: data?.root_id,
@@ -1191,6 +1229,9 @@ export class LarkBotTransport {
         res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
       )?.data
       this.recordSentMessageId(data?.message_id)
+      if (msgType === 'interactive') {
+        this.recordOutboundCardContent(data?.message_id, content, options.chatId)
+      }
       return {
         messageId: data?.message_id,
         rootId: data?.root_id,
@@ -1236,12 +1277,17 @@ export class LarkBotTransport {
     options?: { readonly throwOnError?: boolean },
   ): Promise<void> {
     try {
+      const rawContent = JSON.stringify(card)
       const res = await this.client.im.message.patch({
         path: { message_id: messageId },
-        data: { content: JSON.stringify(card) },
+        data: { content: rawContent },
       })
       if (options?.throwOnError) {
         assertLarkApiResponseOk(res, 'patchMessageCard')
+      }
+      const resCode = (res as { code?: unknown } | undefined)?.code
+      if (typeof resCode !== 'number' || resCode === 0) {
+        this.recordOutboundCardContent(messageId, rawContent)
       }
     } catch (err) {
       if (options?.throwOnError) throw err
@@ -1538,7 +1584,7 @@ export class LarkBotTransport {
       pageToken = nextToken
     }
 
-    return mapped.reverse()
+    return this.backfillInteractiveMessages(mapped.reverse())
   }
 
   async getMessageDetail(
@@ -1550,24 +1596,32 @@ export class LarkBotTransport {
     if (items.length === 0) return undefined
 
     const primary = items[0]!
-    const base = await this.formatApiMessageItem(primary)
-    let text = base.text
-    if (base.msgType === 'merge_forward' && items.length > 1) {
-      const lines: string[] = []
+    const rawBase = await this.formatApiMessageItem(primary)
+    const rawSubs: LarkHistoryMessage[] = []
+    if (rawBase.msgType === 'merge_forward' && items.length > 1) {
       for (const sub of items.slice(1)) {
-        const subFmt = await this.formatApiMessageItem(sub)
-        lines.push(`[${subFmt.senderName || subFmt.senderOpenId || subFmt.senderType}] ${subFmt.text}`)
+        rawSubs.push(await this.formatApiMessageItem(sub))
       }
-      text = lines.join('\n')
     }
+    const [base, ...backfilledSubs] = this.backfillInteractiveMessages([rawBase, ...rawSubs])
+    const resolvedBase = base!
+    const text =
+      resolvedBase.msgType === 'merge_forward' && backfilledSubs.length > 0
+        ? backfilledSubs
+            .map(
+              (subFmt) =>
+                `[${subFmt.senderName || subFmt.senderOpenId || subFmt.senderType}] ${subFmt.text}`,
+            )
+            .join('\n')
+        : resolvedBase.text
 
     const body = (primary.body ?? {}) as Record<string, unknown>
     const rawContent = typeof body.content === 'string' ? body.content : ''
     let downloaded: LarkDownloadedResource[] | undefined
 
-    if (options.downloadResources && base.resources.length > 0) {
+    if (options.downloadResources && resolvedBase.resources.length > 0) {
       downloaded = []
-      for (const r of base.resources.slice(0, 10)) {
+      for (const r of resolvedBase.resources.slice(0, 10)) {
         const buf = await this.downloadResourceBuffer(messageId, r.key, r.type)
         if (buf) {
           downloaded.push({
@@ -1581,11 +1635,31 @@ export class LarkBotTransport {
     }
 
     return {
-      ...base,
+      ...resolvedBase,
       text,
       ...(options.includeRaw ? { rawContent } : {}),
       ...(downloaded && downloaded.length > 0 ? { downloaded } : {}),
     }
+  }
+
+  private recordOutboundCardContent(
+    messageId: string | undefined,
+    rawCardContent: string,
+    chatId?: string,
+  ): void {
+    recordOutboundCardMessage(this.outboundMessageStore, {
+      ...(messageId ? { messageId } : {}),
+      botId: this.bot.id,
+      ...(chatId ? { chatId } : {}),
+      rawCardContent,
+      onWarn: (msg) => this.log('warn', msg),
+    })
+  }
+
+  private backfillInteractiveMessages(messages: LarkHistoryMessage[]): LarkHistoryMessage[] {
+    return backfillInteractiveHistoryMessages(messages, this.outboundMessageStore, (msg) =>
+      this.log('warn', msg),
+    )
   }
 
   private async formatApiMessageItem(item: Record<string, unknown>): Promise<LarkHistoryMessage> {

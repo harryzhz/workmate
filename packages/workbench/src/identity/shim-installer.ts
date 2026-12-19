@@ -32,8 +32,8 @@ export function resolveIdentityBashHookFile(dataDir: string): string {
   return join(dataDir, IDENTITY_SHELL_DIRNAME, 'bash-env.sh')
 }
 
-function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
+export function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'"'"'`)}'`
 }
 
 function buildZshStartupHookContent(options: {
@@ -218,11 +218,11 @@ export function buildIdentityShimContent(options: BuildIdentityShimOptions): {
     '#!/bin/sh',
     POSIX_SHIM_MARKER,
     'if [ -z "${WORKMATE_ENDPOINT_FILE:-}" ]; then',
-    `  export WORKMATE_ENDPOINT_FILE="${options.endpointFile}"`,
+    `  export WORKMATE_ENDPOINT_FILE=${shellSingleQuote(options.endpointFile)}`,
     'fi',
-    `export WORKMATE_IDENTITY_SHIMS_DIR="${options.shimsDir}"`,
+    `export WORKMATE_IDENTITY_SHIMS_DIR=${shellSingleQuote(options.shimsDir)}`,
     ...(isElectron ? ['export ELECTRON_RUN_AS_NODE=1'] : []),
-    `exec "${execPath}" "${options.cliEntry}" _identity-shim "${safeTool}" "$@"`,
+    `exec ${shellSingleQuote(execPath)} ${shellSingleQuote(options.cliEntry)} _identity-shim ${shellSingleQuote(safeTool)} "$@"`,
     '',
   ]
   return { fileName: safeTool, content: lines.join('\n') }

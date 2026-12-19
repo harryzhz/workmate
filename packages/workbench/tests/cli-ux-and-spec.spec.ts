@@ -1,0 +1,730 @@
+import { execFile } from 'node:child_process'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import type { Context } from '@deepseek-ai/cordis'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ensureCliAuthEndpoint, ensureOperatorAuth } from '../src/cli-support.js'
+import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
+import { ProactiveReminderService } from '../src/reminder-service.js'
+import { RuntimeCatalog } from '../src/runtime-catalog.js'
+import { ScheduleNotifier } from '../src/schedule-notifier.js'
+import { LarkBridgeStore } from '../src/store.js'
+import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+
+const execFileAsync = promisify(execFile)
+const here = dirname(fileURLToPath(import.meta.url))
+const cliBinDir = resolve(here, '../../cli/bin')
+const cliEntryPath = join(cliBinDir, 'workmate.mjs')
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'workmate-cli-ux-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+async function runCli(
+  args: readonly string[],
+  env: Record<string, string | undefined>,
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of [
+    'DSH_IN_AGENT_SESSION',
+    'DSH_SESSION_ID',
+    'WORKMATE_SESSION_PROOF',
+    'WORKMATE_OPERATOR_TOKEN',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'CLAUDE_SESSION_ID',
+    'CODEX_THREAD_ID',
+  ]) {
+    delete cleanEnv[key]
+  }
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
+      env: {
+        ...cleanEnv,
+        WORKMATE_CLI_RETRY_MAX_MS: '0',
+        ...env,
+      },
+      timeout: 15_000,
+    })
+    return { exitCode: 0, stdout, stderr }
+  } catch (err) {
+    const failed = err as { code?: number; stdout?: string; stderr?: string }
+    return {
+      exitCode: typeof failed.code === 'number' ? failed.code : 1,
+      stdout: failed.stdout ?? '',
+      stderr: failed.stderr ?? '',
+    }
+  }
+}
+
+async function startMockServer(
+  handler: (req: {
+    readonly method: string
+    readonly url: string
+    readonly headers: Record<string, string | string[] | undefined>
+    readonly body: unknown
+  }) => Promise<{ readonly status?: number; readonly body: unknown }> | { readonly status?: number; readonly body: unknown },
+): Promise<{
+  readonly baseUrl: string
+  readonly endpointFile: string
+  readonly close: () => Promise<void>
+}> {
+  const dataDir = makeTempDir('workmate-mock-srv-')
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    }
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    let parsedBody: unknown
+    if (rawBody.trim()) {
+      try {
+        parsedBody = JSON.parse(rawBody)
+      } catch {
+        parsedBody = rawBody
+      }
+    }
+    const out = await handler({
+      method: req.method ?? 'GET',
+      url: req.url ?? '/',
+      headers: req.headers,
+      body: parsedBody,
+    })
+    res.writeHead(out.status ?? 200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify(out.body))
+  })
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+  const addr = server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
+  const endpointFile = join(dataDir, 'cli-endpoint.json')
+  writeFileSync(
+    endpointFile,
+    JSON.stringify({ apiBaseUrl: baseUrl, token: 'test-cli-token' }),
+    'utf8',
+  )
+  return {
+    baseUrl,
+    endpointFile,
+    close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose())),
+  }
+}
+
+describe('CLI UX, declarative flag spec, offline help, and compact outputs', () => {
+  it('declares every CLI flag read across packages/cli/bin/** in cli-spec.mjs (SSOT audit)', async () => {
+    const specMod = (await import(join(cliBinDir, 'commands', 'cli-spec.mjs'))) as {
+      CLI_GLOBAL_FLAGS: readonly string[]
+      CLI_COMMAND_SPECS: Record<
+        string,
+        {
+          readonly flags?: readonly string[]
+          readonly subcommands?: Record<string, { readonly flags?: readonly string[] }>
+        }
+      >
+    }
+
+    const declaredFlags = new Set<string>(specMod.CLI_GLOBAL_FLAGS)
+    for (const cmdSpec of Object.values(specMod.CLI_COMMAND_SPECS)) {
+      for (const f of cmdSpec.flags ?? []) declaredFlags.add(f)
+      for (const subSpec of Object.values(cmdSpec.subcommands ?? {})) {
+        for (const f of subSpec.flags ?? []) declaredFlags.add(f)
+      }
+    }
+
+    const filesToScan = [
+      join(cliBinDir, 'workmate-helper.mjs'),
+      join(cliBinDir, 'peer-command.mjs'),
+      ...readdirSync(join(cliBinDir, 'commands'))
+        .filter((name) => name.endsWith('.mjs') && name !== 'cli-spec.mjs')
+        .map((name) => join(cliBinDir, 'commands', name)),
+    ]
+
+    const discovered = new Map<string, string[]>()
+    const recordFlag = (flag: string, file: string) => {
+      if (!flag || flag.startsWith('_')) return
+      const existing = discovered.get(flag) ?? []
+      if (!existing.includes(file)) existing.push(file)
+      discovered.set(flag, existing)
+    }
+
+    for (const filePath of filesToScan) {
+      const content = readFileSync(filePath, 'utf8')
+      const rel = filePath.slice(cliBinDir.length + 1)
+
+      for (const m of content.matchAll(/\bflags\.([a-zA-Z][a-zA-Z0-9_]*)\b/g)) {
+        const name = m[1]!
+        if (name === 'hasOwnProperty') continue
+        recordFlag(name, rel)
+      }
+      for (const m of content.matchAll(/\bflags\[['"]([a-zA-Z0-9_-]+)['"]\]/g)) {
+        recordFlag(m[1]!, rel)
+      }
+      for (const m of content.matchAll(
+        /\b(?:optString|collectFlagValues|parseBoolFlag|parseOptionalBoolean)\(\s*flags\s*,\s*['"]([a-zA-Z0-9_-]+)['"](?:\s*,\s*['"]([a-zA-Z0-9_-]+)['"])?/g,
+      )) {
+        recordFlag(m[1]!, rel)
+        if (m[2]) recordFlag(m[2], rel)
+      }
+    }
+
+    const undeclared = [...discovered.entries()]
+      .filter(([flag]) => !declaredFlags.has(flag))
+      .map(([flag, files]) => `${flag} (${files.join(', ')})`)
+
+    expect(undeclared).toEqual([])
+  })
+
+  it('serves concise offline subcommand --help / help without cli-endpoint.json', async () => {
+    const emptyHome = makeTempDir('workmate-offline-home-')
+    const offlineEnv = {
+      WORKMATE_HOME: emptyHome,
+      DSH_HOME: emptyHome,
+      WORKMATE_API_URL: '',
+      WORKMATE_CLI_TOKEN: '',
+      WORKMATE_ENDPOINT_FILE: join(emptyHome, 'missing-endpoint.json'),
+    }
+
+    const cases: Array<{ readonly args: string[]; readonly expectContains: string }> = [
+      { args: ['reminder', 'create', '--help'], expectContains: '--after' },
+      { args: ['reminder', 'update', '--help'], expectContains: '--after' },
+      { args: ['peer', 'handoff', '--help'], expectContains: '--summary' },
+      { args: ['memory', 'help'], expectContains: 'upsert' },
+      { args: ['history', '--help'], expectContains: '--compact' },
+      { args: ['send', '--help'], expectContains: '--content-file' },
+      { args: ['silence', '--help'], expectContains: '--force' },
+      { args: ['schedule', '--help'], expectContains: 'clear-ended' },
+      { args: ['schedule', 'clear-ended', '--help'], expectContains: '--bot' },
+      { args: ['message', '--help'], expectContains: '--no-download' },
+      { args: ['session', 'list', '--help'], expectContains: '--include-internal' },
+    ]
+
+    for (const c of cases) {
+      const res = await runCli(c.args, offlineEnv)
+      expect(res.exitCode, `command: workmate ${c.args.join(' ')} stderr=${res.stderr}`).toBe(0)
+      expect(res.stdout).toContain(c.expectContains)
+      expect(res.stdout).not.toContain('WorkMate CLI — 数字伙伴与宿主控制台命令行工具')
+      expect(res.stdout.split(/\r?\n/).length).toBeLessThan(50)
+    }
+  })
+
+  it('rejects unknown flags before issuing any HTTP request and prints typo corrections', async () => {
+    let requestCount = 0
+    const srv = await startMockServer(() => {
+      requestCount += 1
+      return { body: { ok: true } }
+    })
+
+    try {
+      const env = { WORKMATE_ENDPOINT_FILE: srv.endpointFile }
+      const cases: Array<{ readonly args: string[]; readonly expectedHint: string }> = [
+        { args: ['send', '--chat-id', 'oc_demo', 'hello'], expectedHint: '--chat' },
+        { args: ['history', '--bot-id', 'bot-alpha'], expectedHint: '--bot' },
+        { args: ['send', '--text', 'hello'], expectedHint: '--content-file' },
+        { args: ['reminder', 'create', '--delay', '60', '--prompt', 'ping'], expectedHint: '--after' },
+      ]
+
+      for (const c of cases) {
+        const res = await runCli(c.args, env)
+        expect(res.exitCode, `args=${c.args.join(' ')}`).not.toBe(0)
+        expect(res.stderr).toContain('未知参数')
+        expect(res.stderr).toContain(c.expectedHint)
+      }
+      expect(requestCount).toBe(0)
+    } finally {
+      await srv.close()
+    }
+  })
+
+  it('updates reminder via `reminder update --after 1800` and reopens archived reminders', async () => {
+    const dataDir = makeTempDir('workmate-rem-data-')
+    const workDir = makeTempDir('workmate-rem-ws-')
+    const store = new LarkBridgeStore(dataDir)
+    const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:0')
+    const operatorAuth = ensureOperatorAuth(dataDir)
+
+    store.upsertBot({
+      id: 'bot-alpha',
+      name: 'Alpha Bot',
+      larkAppId: 'cli_demo_alpha',
+      larkAppSecret: 'sec_demo_alpha',
+      defaultWorkingDir: workDir,
+      enabled: true,
+    })
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      get: () => undefined,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      agents: { get: () => undefined },
+    } as unknown as Context
+
+    const reminders = new ProactiveReminderService({
+      ctx: fakeCtx,
+      store,
+      runtimes: new RuntimeCatalog(fakeCtx),
+      workspaces: {} as WorkspaceGrouping,
+      runTurn: vi.fn(async () => ''),
+      sendOriginCard: vi.fn(async () => ({ messageId: 'om_demo_rem' })),
+    })
+
+    const created = await reminders.create({
+      botId: 'bot-alpha',
+      chatId: 'oc_demo_chat',
+      title: 'Follow-up Check',
+      prompt: 'Check status',
+      afterSeconds: 300,
+      creationMode: 'silent',
+      mentions: [{ openId: 'ou_demo_owner', name: 'Demo Owner' }],
+    })
+    reminders.cancel(created.id)
+    expect(store.getReminder(created.id)?.status).toBe('archived')
+
+    const manager = {
+      ctx: fakeCtx,
+      store,
+      cliAuth,
+      operatorAuth,
+      reminders,
+    } as never
+
+    const admitter: ConnectionAdmitter = {
+      admit: () => ({ rejection: 401 }),
+    }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+    const server = createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    const addr = server.address() as { port: number }
+    const endpointFile = join(dataDir, 'cli-endpoint.json')
+    writeFileSync(
+      endpointFile,
+      JSON.stringify({
+        apiBaseUrl: `http://127.0.0.1:${addr.port}/api/workmate`,
+        token: cliAuth.token,
+      }),
+      'utf8',
+    )
+
+    try {
+      const beforeMs = Date.now()
+      const okRes = await runCli(['reminder', 'update', created.id, '--after', '1800'], {
+        WORKMATE_ENDPOINT_FILE: endpointFile,
+      })
+      expect(okRes.exitCode, okRes.stderr).toBe(0)
+      const parsed = JSON.parse(okRes.stdout) as {
+        ok: boolean
+        reminder: { status: string; scheduledAt: string }
+      }
+      expect(parsed.ok).toBe(true)
+      expect(parsed.reminder.status).toBe('scheduled')
+      const scheduledMs = Date.parse(parsed.reminder.scheduledAt)
+      expect(scheduledMs).toBeGreaterThanOrEqual(beforeMs + 1_750_000)
+      expect(scheduledMs).toBeLessThanOrEqual(Date.now() + 1_850_000)
+
+      const conflictRes = await runCli(
+        ['reminder', 'update', created.id, '--after', '60', '--at', '2027-01-01 09:00'],
+        { WORKMATE_ENDPOINT_FILE: endpointFile },
+      )
+      expect(conflictRes.exitCode).not.toBe(0)
+      expect(conflictRes.stderr).toContain('不能同时使用')
+
+      const zeroRes = await runCli(['reminder', 'update', created.id, '--after', '0'], {
+        WORKMATE_ENDPOINT_FILE: endpointFile,
+      })
+      expect(zeroRes.exitCode).not.toBe(0)
+      expect(zeroRes.stderr).toContain('正数')
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+  })
+
+  it('clears only ended schedules belonging to the requested --bot via `schedule clear-ended --bot`', async () => {
+    const dataDir = makeTempDir('workmate-sched-data-')
+    const workDir = makeTempDir('workmate-sched-ws-')
+    const store = new LarkBridgeStore(dataDir)
+    const cliAuth = ensureCliAuthEndpoint(dataDir, 'http://127.0.0.1:0')
+    const operatorAuth = ensureOperatorAuth(dataDir)
+
+    store.upsertBot({
+      id: 'bot-alpha',
+      name: 'Alpha Bot',
+      larkAppId: 'cli_demo_alpha',
+      larkAppSecret: 'sec_demo_alpha',
+      defaultWorkingDir: workDir,
+      enabled: true,
+    })
+    store.upsertBot({
+      id: 'bot-beta',
+      name: 'Beta Bot',
+      larkAppId: 'cli_demo_beta',
+      larkAppSecret: 'sec_demo_beta',
+      defaultWorkingDir: workDir,
+      enabled: true,
+    })
+
+    const deletedIds: string[] = []
+    const catalogEntries = [
+      {
+        id: 'sch-alpha-ended',
+        title: 'Alpha Ended',
+        prompt: 'done',
+        kind: 'at',
+        target: { kind: 'new', cwd: workDir },
+        status: 'ended',
+        createdAt: 1000,
+        updatedAt: 1000,
+        nextFireAt: null,
+        lastFiredAt: 900,
+        fireCount: 1,
+        involvedSessionIds: [],
+      },
+      {
+        id: 'sch-alpha-active',
+        title: 'Alpha Active',
+        prompt: 'running',
+        kind: 'cron',
+        target: { kind: 'new', cwd: workDir },
+        status: 'active',
+        createdAt: 1000,
+        updatedAt: 1000,
+        nextFireAt: 9999999999999,
+        lastFiredAt: null,
+        fireCount: 0,
+        involvedSessionIds: [],
+      },
+      {
+        id: 'sch-beta-ended',
+        title: 'Beta Ended',
+        prompt: 'done',
+        kind: 'at',
+        target: { kind: 'new', cwd: workDir },
+        status: 'ended',
+        createdAt: 1000,
+        updatedAt: 1000,
+        nextFireAt: null,
+        lastFiredAt: 900,
+        fireCount: 1,
+        involvedSessionIds: [],
+      },
+      {
+        id: 'sch-shared-ended',
+        title: 'Shared Ended',
+        prompt: 'done',
+        kind: 'at',
+        target: { kind: 'new', cwd: workDir },
+        status: 'ended',
+        createdAt: 1000,
+        updatedAt: 1000,
+        nextFireAt: null,
+        lastFiredAt: 900,
+        fireCount: 1,
+        involvedSessionIds: [],
+      },
+    ]
+
+    store.upsertScheduleBinding({
+      scheduleId: 'sch-alpha-ended',
+      enabled: true,
+      targets: [{ botId: 'bot-alpha', chatId: 'oc_demo_chat' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sch-alpha-active',
+      enabled: true,
+      targets: [{ botId: 'bot-alpha', chatId: 'oc_demo_chat' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sch-beta-ended',
+      enabled: true,
+      targets: [{ botId: 'bot-beta', chatId: 'oc_demo_chat' }],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+    store.upsertScheduleBinding({
+      scheduleId: 'sch-shared-ended',
+      enabled: true,
+      targets: [
+        { botId: 'bot-alpha', chatId: 'oc_demo_chat' },
+        { botId: 'bot-beta', chatId: 'oc_demo_chat' },
+      ],
+      deliveryMode: 'chat',
+      notifyOn: 'non_empty',
+    })
+
+    const fakeScheduleService = {
+      catalog: vi.fn(async () => catalogEntries.filter((e) => !deletedIds.includes(e.id))),
+      edit: vi.fn(async (input: { id: string; action: string }) => {
+        if (input.action === 'delete') {
+          deletedIds.push(input.id)
+          return { id: input.id, deleted: true as const }
+        }
+        return { code: 'unsupported' }
+      }),
+      deleteInactive: vi.fn(async () => ({ deleted: 0 })),
+    }
+
+    const fakeCtx = {
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+      get: (key: string) => (key === 'schedule' ? fakeScheduleService : undefined),
+    } as unknown as Context
+
+    const notifier = new ScheduleNotifier({
+      ctx: fakeCtx,
+      store,
+      workspaces: {} as WorkspaceGrouping,
+      sendScheduleMessage: vi.fn(async () => {}),
+    })
+
+    const manager = {
+      ctx: fakeCtx,
+      store,
+      cliAuth,
+      operatorAuth,
+      schedules: notifier,
+    } as never
+
+    const admitter: ConnectionAdmitter = {
+      admit: () => ({ rejection: 401 }),
+    }
+    const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
+    const server = createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    const addr = server.address() as { port: number }
+    const endpointFile = join(dataDir, 'cli-endpoint.json')
+    writeFileSync(
+      endpointFile,
+      JSON.stringify({
+        apiBaseUrl: `http://127.0.0.1:${addr.port}/api/workmate`,
+        token: cliAuth.token,
+      }),
+      'utf8',
+    )
+
+    try {
+      const res = await runCli(
+        ['schedule', 'clear-ended', '--bot', 'bot-alpha', '--operator-token', operatorAuth.token],
+        {
+          WORKMATE_ENDPOINT_FILE: endpointFile,
+        },
+      )
+      expect(res.exitCode, res.stderr).toBe(0)
+      const parsed = JSON.parse(res.stdout) as { ok: boolean; deleted: number; botId: string }
+      expect(parsed).toEqual({ ok: true, deleted: 1, botId: 'bot-alpha' })
+      expect(deletedIds).toEqual(['sch-alpha-ended'])
+      // Active Alpha schedule, Beta's ended schedule, and multi-bot shared ended schedule stay intact
+      expect(store.getScheduleBinding('sch-alpha-active')).toBeDefined()
+      expect(store.getScheduleBinding('sch-beta-ended')).toBeDefined()
+      expect(store.getScheduleBinding('sch-shared-ended')).toBeDefined()
+      expect(fakeScheduleService.deleteInactive).not.toHaveBeenCalled()
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
+  })
+
+  it('exits non-zero with --force guidance when `workmate silence` returns silenced: false', async () => {
+    let forceSeen: boolean | undefined
+    const srv = await startMockServer((req) => {
+      if (req.url === '/api/workmate/agent/silence') {
+        const body = (req.body ?? {}) as { force?: boolean }
+        forceSeen = body.force
+        if (!body.force) {
+          return {
+            body: {
+              ok: true,
+              silenced: false,
+              code: 'pending_reply_not_delivered',
+              message: '本轮存在待发送正文',
+            },
+          }
+        }
+        return { body: { ok: true, silenced: true } }
+      }
+      return { body: { ok: true } }
+    })
+
+    try {
+      const refused = await runCli(['silence', '--reason', 'no_action'], {
+        WORKMATE_ENDPOINT_FILE: srv.endpointFile,
+      })
+      expect(refused.exitCode).toBe(1)
+      expect(JSON.parse(refused.stdout)).toMatchObject({ ok: true, silenced: false })
+      expect(refused.stderr).toContain('--force')
+      expect(refused.stderr).toContain('尚未发往飞书')
+      expect(forceSeen).toBeFalsy()
+
+      const forced = await runCli(['silence', '--force', '--reason', 'no_action'], {
+        WORKMATE_ENDPOINT_FILE: srv.endpointFile,
+      })
+      expect(forced.exitCode).toBe(0)
+      expect(JSON.parse(forced.stdout)).toMatchObject({ ok: true, silenced: true })
+      expect(forceSeen).toBe(true)
+    } finally {
+      await srv.close()
+    }
+  })
+
+  it('supports session list slimming (`sessions` alias, `--include-internal`) and `--compact` across high-frequency lists', async () => {
+    const srv = await startMockServer((req) => {
+      if (req.url.startsWith('/api/workmate/bindings')) {
+        return {
+          body: {
+            ok: true,
+            bindings: [
+              {
+                sessionId: 'sess-demo-1',
+                botId: 'bot-alpha',
+                chatId: 'oc_demo_chat',
+                chatName: 'Demo Chat',
+                chatType: 'group',
+                topicTitle: 'Fix login race',
+                lastActivityMs: 1700000000000,
+              },
+            ],
+            dreamSessions: [{ sessionId: 'dream-1', botId: 'bot-alpha', status: 'completed' }],
+            triageSessions: [{ sessionId: 'triage-1', botId: 'bot-alpha', chatId: 'oc_demo_chat' }],
+            archivedSessionIds: [],
+          },
+        }
+      }
+      if (req.url.startsWith('/api/workmate/agent/history')) {
+        return {
+          body: {
+            ok: true,
+            messages: [
+              {
+                messageId: 'om_demo_1',
+                senderName: 'Alice',
+                senderType: 'user',
+                createTimeMs: 1700000000000,
+                text: 'Please check PR #42',
+              },
+            ],
+          },
+        }
+      }
+      if (req.url.startsWith('/api/workmate/reminders')) {
+        return {
+          body: {
+            ok: true,
+            reminders: [
+              {
+                id: 'rem-demo-1',
+                title: 'Review release',
+                status: 'scheduled',
+                scheduledAtMs: 1700003600000,
+                origin: { botId: 'bot-alpha', chatId: 'oc_demo_chat' },
+              },
+            ],
+          },
+        }
+      }
+      if (req.url.startsWith('/api/workmate/memory')) {
+        return {
+          body: {
+            ok: true,
+            total: 1,
+            entries: [
+              {
+                id: 'mem-demo-1',
+                type: 'feedback',
+                scope: 'chat',
+                pinned: true,
+                title: 'Keep PRs small',
+                content: 'Split large features into reviewable PRs.',
+              },
+            ],
+          },
+        }
+      }
+      if (req.url.startsWith('/api/workmate/observability')) {
+        return {
+          body: {
+            ok: true,
+            window: '24h',
+            overview: {
+              totals: { turns: 12, replies: 11, errors: 1, totalTokens: 54000 },
+              latency: { p50Ms: 4200, p95Ms: 11800 },
+            },
+            technical: {
+              storage: { dbBytes: 1048576, walBytes: 4096, schemaVersion: 32 },
+            },
+            byBot: [{ botId: 'bot-alpha', botName: 'Alpha', turns: 12, errors: 1, totalTokens: 54000 }],
+          },
+        }
+      }
+      return { body: { ok: true } }
+    })
+
+    try {
+      const env = { WORKMATE_ENDPOINT_FILE: srv.endpointFile }
+
+      // Default session list omits dreamSessions / triageSessions and exposes `sessions` alias
+      const slimRes = await runCli(['session', 'list'], env)
+      expect(slimRes.exitCode, slimRes.stderr).toBe(0)
+      const slimJson = JSON.parse(slimRes.stdout) as Record<string, unknown>
+      expect(Array.isArray(slimJson.sessions)).toBe(true)
+      expect(slimJson.sessions).toEqual(slimJson.bindings)
+      expect(slimJson.dreamCount).toBe(1)
+      expect(slimJson.triageCount).toBe(1)
+      expect(slimJson.dreamSessions).toBeUndefined()
+      expect(slimJson.triageSessions).toBeUndefined()
+
+      // `--include-internal` restores dreamSessions and triageSessions
+      const fullRes = await runCli(['session', 'list', '--include-internal'], env)
+      expect(fullRes.exitCode, fullRes.stderr).toBe(0)
+      const fullJson = JSON.parse(fullRes.stdout) as Record<string, unknown>
+      expect(Array.isArray(fullJson.dreamSessions)).toBe(true)
+      expect(Array.isArray(fullJson.triageSessions)).toBe(true)
+
+      // `--compact` renders concise non-JSON lines across all 5 list commands
+      const compactSess = await runCli(['session', 'list', '--compact'], env)
+      expect(compactSess.exitCode, compactSess.stderr).toBe(0)
+      expect(compactSess.stdout).toContain('sess-demo-1')
+      expect(compactSess.stdout).toContain('Fix login race')
+
+      const compactHist = await runCli(['history', '--compact'], env)
+      expect(compactHist.exitCode, compactHist.stderr).toBe(0)
+      expect(compactHist.stdout).toContain('om_demo_1')
+      expect(compactHist.stdout).toContain('Please check PR #42')
+
+      const compactRem = await runCli(['reminder', 'list', '--compact'], env)
+      expect(compactRem.exitCode, compactRem.stderr).toBe(0)
+      expect(compactRem.stdout).toContain('rem-demo-1')
+      expect(compactRem.stdout).toContain('Review release')
+
+      const compactMemList = await runCli(['memory', 'list', '--compact'], env)
+      expect(compactMemList.exitCode, compactMemList.stderr).toBe(0)
+      expect(compactMemList.stdout).toContain('mem-demo-1')
+      expect(compactMemList.stdout).toContain('Keep PRs small')
+
+      const compactMemSearch = await runCli(['memory', 'search', 'PR', '--compact'], env)
+      expect(compactMemSearch.exitCode, compactMemSearch.stderr).toBe(0)
+      expect(compactMemSearch.stdout).toContain('mem-demo-1')
+
+      const compactObs = await runCli(['ops', 'observability', '--compact'], env)
+      expect(compactObs.exitCode, compactObs.stderr).toBe(0)
+      expect(compactObs.stdout).toContain('24h')
+      expect(compactObs.stdout).toContain('12')
+    } finally {
+      await srv.close()
+    }
+  })
+})

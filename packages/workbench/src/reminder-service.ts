@@ -94,6 +94,7 @@ export interface UpdateReminderInput {
   readonly prompt?: string
   readonly reason?: string
   readonly at?: string
+  readonly afterSeconds?: number
   readonly mentions?: readonly LarkReminderMention[]
   readonly ccMentions?: readonly LarkReminderMention[]
 }
@@ -700,11 +701,21 @@ export class ProactiveReminderService {
       )
     }
 
-    const nextScheduledAt = patch.at
-      ? parseReminderTargetIso({ at: patch.at }, nowMs)
+    if (patch.at !== undefined && patch.afterSeconds !== undefined) {
+      throw new Error('不能同时指定 at 与 afterSeconds，请二选一')
+    }
+    const hasScheduleTimeChange = patch.at !== undefined || patch.afterSeconds !== undefined
+    const nextScheduledAt = hasScheduleTimeChange
+      ? parseReminderTargetIso(
+          {
+            ...(patch.at !== undefined ? { at: patch.at } : {}),
+            ...(patch.afterSeconds !== undefined ? { afterSeconds: patch.afterSeconds } : {}),
+          },
+          nowMs,
+        )
       : existing.scheduledAt
     const nextStatus =
-      existing.status === 'archived' && patch.at ? 'scheduled' : existing.status
+      existing.status === 'archived' && hasScheduleTimeChange ? 'scheduled' : existing.status
 
     const nextMentions =
       patch.mentions !== undefined
@@ -727,7 +738,9 @@ export class ProactiveReminderService {
       mentions: nextMentions,
       ccMentions: nextCcMentions,
       scheduledAt: nextScheduledAt,
-      ...(patch.at ? { deferredFromScheduledAt: undefined, deferredReason: undefined } : {}),
+      ...(hasScheduleTimeChange
+        ? { deferredFromScheduledAt: undefined, deferredReason: undefined }
+        : {}),
       status: nextStatus,
       ...(nextStatus === 'scheduled' ? { resolution: undefined, archivedAtMs: undefined } : {}),
       updatedAtMs: nowMs,

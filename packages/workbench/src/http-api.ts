@@ -4,6 +4,7 @@ import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { SessionIdentityError, type LarkBridgeManager } from './bridge-manager.js'
 import {
   CLI_SESSION_ID_HEADER,
+  CLI_SESSION_PROOF_HEADER,
   EXTERNAL_SESSION_ID_HEADER,
   OPERATOR_TOKEN_HEADER,
 } from './cli-support.js'
@@ -43,6 +44,7 @@ export interface LarkApiRequest {
   readonly body?: unknown
   readonly sessionId?: string
   readonly externalSessionId?: string
+  readonly sessionProof?: string
   readonly isCliAuthenticated: boolean
   readonly isOperatorAuthenticated?: boolean
   readonly principalKind: string
@@ -380,6 +382,10 @@ export function createLarkHttpHandler(
       typeof req.headers[EXTERNAL_SESSION_ID_HEADER] === 'string'
         ? req.headers[EXTERNAL_SESSION_ID_HEADER].trim() || undefined
         : undefined
+    const sessionProofHeader =
+      typeof req.headers[CLI_SESSION_PROOF_HEADER] === 'string'
+        ? req.headers[CLI_SESSION_PROOF_HEADER].trim() || undefined
+        : undefined
     const abortController = new AbortController()
     const onClose = () => {
       if (!res.writableEnded) {
@@ -396,6 +402,7 @@ export function createLarkHttpHandler(
         body,
         ...(cliSessionHeader ? { sessionId: cliSessionHeader } : {}),
         ...(externalSessionHeader ? { externalSessionId: externalSessionHeader } : {}),
+        ...(sessionProofHeader ? { sessionProof: sessionProofHeader } : {}),
         isCliAuthenticated,
         isOperatorAuthenticated,
         principalKind,
@@ -417,6 +424,10 @@ export function createLarkHttpHandler(
  * Speaks DSH Connection's standard `ClientRequest` / `ServerResponse` JSON envelope so the
  * browser UI works identically across DSH Web, Electron Desktop (`file://` + `__DSH_TRANSPORT__`),
  * and in-process carriers without custom auth headers or CORS workarounds.
+ *
+ * Host invariant: DSH's `dsh-client-connection` enforces `peer.principal.kind === 'owner'`
+ * (returning HTTP 403 otherwise) before invoking registered exact fetch handlers, and
+ * `LarkSessionViewerService.handleViewerRpc` explicitly blocks `/api/workmate*` paths.
  */
 export function createLarkConnectionRpcHandler(
   ctx: Context,

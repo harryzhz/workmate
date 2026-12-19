@@ -7,6 +7,7 @@ import {
   type AdminCliPrincipal,
   type DestructiveApprovalDescriptor,
 } from './admin-cli-guard.js'
+import { verifyCliSessionProofGuard } from './cli-scope.js'
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
@@ -572,6 +573,11 @@ export class LarkDeclarativeRouter {
     const matched = this.match(parsed.method, parsed.segments)
     if (!matched) {
       return ok({ ok: false, error: 'not_found' }, 404)
+    }
+
+    const proofDenied = verifyCliSessionProofGuard(manager, request, parsed, auth)
+    if (proofDenied) {
+      return proofDenied
     }
 
     const resolvedPolicy =

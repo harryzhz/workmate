@@ -154,6 +154,7 @@ export {
   type CreateLarkChatTabInput,
   type ExternalSelfMessageEvent,
   type LarkBotProfile,
+  type LarkBotTransportOptions,
   type LarkChatTab,
   type LarkConnectionLifecycleEvent,
   type LarkTransportCallbacks,
@@ -164,6 +165,15 @@ export {
   type TransportDiagnosticsSnapshot,
   type UpdateLarkChatTabInput,
 } from './lark-transport.js'
+export {
+  DEFAULT_IN_MEMORY_OUTBOUND_CARD_CACHE_SIZE,
+  InMemoryOutboundMessageContentStore,
+  OUTBOUND_CARD_TEXT_MAX_CHARS,
+  extractInteractiveCardMarkdown,
+  isFeishuCardPlaceholderText,
+  type OutboundMessageContentRecord,
+  type OutboundMessageContentStore,
+} from './outbound-card-content.js'
 export {
   DEFAULT_LARK_WS_HANDSHAKE_TIMEOUT_MS,
   DEFAULT_LARK_WS_PING_TIMEOUT_SEC,

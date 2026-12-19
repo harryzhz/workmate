@@ -1,4 +1,5 @@
 import { buildFeishuThreadAppLink, type TopicStatus } from '@workmate/channel-lark'
+import { resolveCliCallerScope } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 function parseTopicStatus(raw: string | null | undefined): TopicStatus | undefined {
@@ -12,9 +13,9 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/topics',
     policy: 'owner_or_cli',
-    handler: ({ manager, url }) => {
-      const chatId = url.searchParams.get('chatId')?.trim() || undefined
-      const botId = url.searchParams.get('botId')?.trim() || undefined
+    handler: ({ manager, url, request, auth }) => {
+      const requestedChatId = url.searchParams.get('chatId')?.trim() || undefined
+      const requestedBotId = url.searchParams.get('botId')?.trim() || undefined
       const status = parseTopicStatus(url.searchParams.get('status'))
       const q = (url.searchParams.get('q') ?? url.searchParams.get('query') ?? '').trim() || undefined
       const rawLimit = url.searchParams.get('limit')
@@ -23,6 +24,31 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
         parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
           ? Math.min(Math.floor(parsedLimit), 100)
           : 50
+
+      const scope = resolveCliCallerScope(manager, request, auth)
+      let chatId = requestedChatId
+      let botId = requestedBotId
+      if (scope.enforced) {
+        if (scope.unresolved || !scope.botId) {
+          return ok({ ok: true, topics: [], counts: { active: 0, waiting: 0, done: 0 }, boards: [] })
+        }
+        if (scope.isDreaming) {
+          if (requestedBotId && requestedBotId !== scope.botId) {
+            return ok({ ok: true, topics: [], counts: { active: 0, waiting: 0, done: 0 }, boards: [] })
+          }
+          botId = scope.botId
+        } else if (scope.chatId) {
+          if (requestedChatId && requestedChatId !== scope.chatId) {
+            return ok({ ok: true, topics: [], counts: { active: 0, waiting: 0, done: 0 }, boards: [] })
+          }
+          chatId = scope.chatId
+        } else {
+          if (requestedBotId && requestedBotId !== scope.botId) {
+            return ok({ ok: true, topics: [], counts: { active: 0, waiting: 0, done: 0 }, boards: [] })
+          }
+          botId = scope.botId
+        }
+      }
 
       const records = manager.store.topicRepo.listTopics({
         ...(chatId ? { chatId } : {}),
@@ -71,7 +97,8 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
         }
       })
 
-      const boards = manager.store.topicBoardRepo.listBoards(botId)
+      const rawBoards = manager.store.topicBoardRepo.listBoards(botId)
+      const boards = chatId ? rawBoards.filter((b) => b.chatId === chatId) : rawBoards
       return ok({ ok: true, topics, counts, boards })
     },
   },
