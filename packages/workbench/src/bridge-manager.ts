@@ -1,8 +1,4 @@
-import { networkInterfaces } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
-import { brandString } from '@deepseek-ai/dsh-brand'
-import { pluginRecordOf, type Session, type SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import {
   LarkPlatformManager,
   extractRouteScope,
@@ -27,6 +23,7 @@ import {
   SessionIdentityError,
   type AgentCliSendInput,
   type ResolvedCliSessionIdentity,
+  type SessionIdentityErrorCode,
 } from './agent-tool-facade.js'
 import { FeishuApprovalService } from './approval-service.js'
 import { FeishuAskUserService, normalizeAskUserQuestions } from './ask-user-service.js'
@@ -40,12 +37,12 @@ import {
 } from './cli-support.js'
 import {
   ConsoleLoginHandoff,
-  DEFAULT_CONSOLE_LOGIN_TTL_MS,
   type IssuedConsoleLoginLink,
 } from './console-login.js'
 import { buildBridgeDiagnostics, type BridgeDiagnosticsPayload } from './diagnostics.js'
 import { LarkDirectoryEnricher } from './directory-enrichment.js'
 import { DreamingService } from './dreaming-service.js'
+import { ExternalSessionLinkTracker } from './external-session-links.js'
 import {
   clearBridgeHotReloadSwap,
   getHotReloadRecoveryReport,
@@ -58,6 +55,10 @@ import { resolveScheduledDelegatedOriginHuman } from './identity/schedule-delega
 import { InboundPipeline } from './inbound-pipeline.js'
 import { normalizeOriginHuman } from './inbound/origin-human.js'
 import { InstanceLock } from './instance-lock.js'
+import {
+  BridgeDrainController,
+  withShutdownBudget,
+} from './lifecycle/bridge-drain-controller.js'
 import { MemoryService } from './memory-service.js'
 import { ObservabilityService } from './observability-service.js'
 import type { ObservabilityPayload, ObservabilityWindow } from './observability-types.js'
@@ -82,7 +83,7 @@ import {
 } from './runtime-concurrency.js'
 import { ScheduleNotifier, type ScheduleCreateInputLike } from './schedule-notifier.js'
 import { SessionCoordinator } from './session-coordinator.js'
-import { LoopbackSessionHandoff, isLoopbackOrigin } from './session-handoff.js'
+import { LoopbackSessionHandoff } from './session-handoff.js'
 import { SessionTitleGuard } from './session-title-guard.js'
 import { LarkSessionViewerService } from './session-viewer.js'
 import type { SplitBrainDetector } from './split-brain-detector.js'
@@ -103,17 +104,16 @@ import { LlmTriageService } from './triage-service.js'
 import { TopicService } from './topics/topic-service.js'
 import { runTurnAndCollectReply } from './turn-runner.js'
 import type {
-  BridgeLifecyclePhase,
   BridgeLifecycleStatus,
   LarkBridgeConfig,
   LarkScheduleDeliveryMode,
   LarkScheduleNotifyOn,
   LarkScheduleTarget,
 } from './types.js'
+import { WebOriginResolver, type LiveConnectionLike } from './web-origin-resolver.js'
 import { WorkspaceGrouping } from './workspace-grouping.js'
 
 const SHUTDOWN_DISPOSE_BUDGET_MS = 2_500
-const EXTERNAL_BINDING_RECORD_TYPE = 'plugin:external-agent/binding'
 const WAL_PASSIVE_CHECKPOINT_THRESHOLD_BYTES = 2 * 1024 * 1024
 const WAL_IDLE_TRUNCATE_THRESHOLD_BYTES = 4 * 1024 * 1024
 const WAL_PERIODIC_CHECKPOINT_INTERVAL_MS = 15 * 60_000
@@ -123,21 +123,7 @@ export {
   type AgentCliSendInput,
   type ResolvedCliSessionIdentity,
 } from './agent-tool-facade.js'
-
-async function withShutdownBudget(work: Promise<unknown>, budgetMs: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await Promise.race([
-      work,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, budgetMs)
-        timer.unref?.()
-      }),
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
+export type { LiveConnectionLike } from './web-origin-resolver.js'
 
 /**
  * Thin lifecycle coordinator & public facade assembling:
@@ -147,11 +133,6 @@ async function withShutdownBudget(work: Promise<unknown>, budgetMs: number): Pro
  * - `AgentToolFacade` (CLI/HTTP agent endpoints & proactive schedule/reminder delivery)
  * - `SessionTitleGuard` (isolated DSH host title sanitization & historical reconciliation)
  */
-export interface LiveConnectionLike {
-  readonly authenticatedUrl?: (baseUrl: string) => string
-  readonly fetch?: unknown
-}
-
 export class LarkBridgeManager {
   readonly runtimes: RuntimeCatalog
   readonly schedules: ScheduleNotifier
@@ -190,18 +171,13 @@ export class LarkBridgeManager {
   private readonly instanceLock: InstanceLock
   private readonly directoryEnricher: LarkDirectoryEnricher
   private readonly workspaces: WorkspaceGrouping
+  private readonly webOrigin: WebOriginResolver
+  private readonly externalLinks: ExternalSessionLinkTracker
+  private readonly drain: BridgeDrainController
   private readonly shutdownController = new AbortController()
   private readonly disposers: Array<() => void> = []
-  private readonly drainWaiters = new Set<() => void>()
-  private readonly startedAtMs = Date.now()
-  private liveWebOrigin = ''
-  private liveConnection?: LiveConnectionLike
-  private liveWebServer?: unknown
   private idleTimer: ReturnType<typeof setInterval> | null = null
   private lastWalCheckpointAtMs = 0
-  private phase: BridgeLifecyclePhase = 'starting'
-  private drainRequestedAtMs?: number
-  private drainReason?: string
   private disposed = false
 
   constructor(
@@ -218,7 +194,53 @@ export class LarkBridgeManager {
     this.directoryEnricher = new LarkDirectoryEnricher(this.platform, () => this.store.listBots())
     this.cliAuth = ensureCliAuthEndpoint(config.dataDir, config.publicBaseUrl, { deferWrite: true })
     this.operatorAuth = ensureOperatorAuth(config.dataDir)
-    const notifyActivityChange = () => this.notifyDrainWaitersIfQuiescent()
+    this.webOrigin = new WebOriginResolver({
+      ctx,
+      publicBaseUrl: config.publicBaseUrl,
+      ...(config.enableInstanceLock !== undefined
+        ? { enableInstanceLock: config.enableInstanceLock }
+        : {}),
+      instanceLock: this.instanceLock,
+      cliAuth: this.cliAuth,
+      runtimes: this.runtimes,
+      sessionHandoff: this.sessionHandoff,
+      consoleLogin: this.consoleLogin,
+      sessionViewer: this.sessionViewer,
+    })
+    this.externalLinks = new ExternalSessionLinkTracker({
+      ctx,
+      store,
+      runtimes: this.runtimes,
+      isDisposed: () => this.disposed,
+    })
+    this.drain = new BridgeDrainController({
+      isDisposed: () => this.disposed,
+      isStoreOpen: () => this.store.isOpen !== false,
+      listActiveTurnSummaries: () => this.inbound.listActiveTurnSummaries(),
+      getActiveTurnsCount: () => this.inbound.getActiveCount(),
+      getActiveTriageCount: () => this.triage.getActiveCount(),
+      getActiveRemindersCount: () => this.reminders.getActiveCount(),
+      getActiveDreamingCount: () => this.dreaming.getActiveCount(),
+      countPendingTurns: () =>
+        typeof this.store.countPendingTurns === 'function'
+          ? this.store.countPendingTurns()
+          : this.store.listPendingTurns().length,
+      pauseWorkloads: async () => {
+        this.reminders.pauseDispatch()
+        this.dreaming.pauseDispatch()
+        this.inbound.flushListenerDebounce()
+        await this.connections.pauseAllInbound()
+      },
+      resumeWorkloads: async () => {
+        this.reminders.resumeDispatch()
+        this.dreaming.resumeDispatch()
+        await this.connections.resumeAllInbound()
+      },
+      recordLifecycleEvent: (summary) => {
+        this.store.recordEvent({ botId: 'system', kind: 'lifecycle', summary })
+      },
+    })
+    const notifyActivityChange = () => this.drain.notifyWaitersIfQuiescent()
 
     this.connections = new BotConnectionPool({
       ctx,
@@ -228,7 +250,7 @@ export class LarkBridgeManager {
       platform: this.platform,
       directoryEnricher: this.directoryEnricher,
       isDisposed: () => this.disposed,
-      isDraining: () => this.phase === 'draining' || this.phase === 'stopping',
+      isDraining: () => this.drain.isDrainingOrStopping(),
       onInboundMessage: (botId, transport, msg) =>
         this.inbound.handleInbound(botId, transport, msg),
       onMessageRecalled: (botId, transport, event) =>
@@ -259,7 +281,7 @@ export class LarkBridgeManager {
         return toast ? { toast } : undefined
       },
       onBotReady: (botId) => {
-        if (this.phase === 'draining' || this.disposed) return
+        if (this.drain.phase === 'draining' || this.disposed) return
         void this.inbound.recoverStalePendingTurns(botId).catch((err) => {
           this.ctx.logger.warn(
             `[workmate] bot "${botId}" pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
@@ -522,7 +544,7 @@ export class LarkBridgeManager {
       titleGuard: this.titleGuard,
       shutdownSignal: this.shutdownController.signal,
       isDisposed: () => this.disposed,
-      isDraining: () => this.phase === 'draining' || this.phase === 'stopping',
+      isDraining: () => this.drain.isDrainingOrStopping(),
       onActivityChange: notifyActivityChange,
       onHotReloadRecoveryUpdated: (report) => this.pluginUpdater?.applyRecoveryReport(report),
       onTriageRecorded: (input) => this.observability?.recordTriageEvaluation(input),
@@ -760,7 +782,7 @@ export class LarkBridgeManager {
       ctx,
       dataDir: config.dataDir,
       store,
-      startedAtMs: this.startedAtMs,
+      startedAtMs: this.drain.startedAtMs,
       enableBackgroundTimers: config.idleSweepIntervalMs > 0,
       listBotStatuses: () => this.listBotStatuses(),
       getTransportDiagnostics: (botId) => this.connections.getDiagnosticsSnapshot(botId),
@@ -841,9 +863,9 @@ export class LarkBridgeManager {
   }
 
   async start(): Promise<void> {
-    this.phase = 'starting'
+    this.drain.setPhase('starting')
     await this.acquireInstanceLock()
-    this.persistCliEndpointIfReady()
+    this.webOrigin.persistCliEndpointIfReady()
 
     this.sessionViewer.attachToHost()
     this.syncLocalCliAndSkill()
@@ -851,7 +873,7 @@ export class LarkBridgeManager {
       let runtimeSyncDisposed = false
       const runtimeFork = this.ctx.inject(['externalRuntimes' as never], () => {
         if (runtimeSyncDisposed || this.disposed) return
-        this.persistCliEndpointIfReady()
+        this.webOrigin.persistCliEndpointIfReady()
         this.syncLocalCliAndSkill()
       })
       this.disposers.push(() => {
@@ -866,7 +888,7 @@ export class LarkBridgeManager {
 
     this.disposers.push(this.workspaces.install())
     this.disposers.push(this.observability.install())
-    this.disposers.push(this.installExternalBindingPersistence())
+    this.disposers.push(this.externalLinks.install())
     this.approvals.start()
     this.questions.start()
     this.schedules.start()
@@ -883,14 +905,14 @@ export class LarkBridgeManager {
     if (!this.disposed) {
       this.reminders.start(this.config.idleSweepIntervalMs > 0 ? 30_000 : 0)
     }
-    this.phase = 'running'
+    this.drain.setPhase('running')
 
     await this.inbound.recoverStalePendingTurns().catch((err) => {
       this.ctx.logger.warn(
         `[workmate] stale pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
-    const hotReloadReport = getHotReloadRecoveryReport(this.config.dataDir, this.startedAtMs - 180_000)
+    const hotReloadReport = getHotReloadRecoveryReport(this.config.dataDir, this.drain.startedAtMs - 180_000)
     if (hotReloadReport) {
       this.pluginUpdater.applyRecoveryReport(hotReloadReport)
     }
@@ -903,7 +925,7 @@ export class LarkBridgeManager {
         `[workmate] schedule context cache refresh warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
-    void this.backfillExternalSessionLinks().catch((err) => {
+    void this.externalLinks.backfill().catch((err) => {
       this.ctx.logger.warn(
         `[workmate] external session link backfill warning: ${err instanceof Error ? err.message : String(err)}`,
       )
@@ -926,7 +948,7 @@ export class LarkBridgeManager {
     if (this.config.idleSweepIntervalMs > 0) {
       this.idleTimer = setInterval(
         () => {
-          if (this.phase === 'draining' || this.disposed) return
+          if (this.drain.phase === 'draining' || this.disposed) return
           void this.sweepIdleBindings()
             .then(() =>
               this.workspaces.reconcileBindings().catch((err) => {
@@ -966,34 +988,7 @@ export class LarkBridgeManager {
   }
 
   getLifecycleStatus(): BridgeLifecycleStatus {
-    const activeTurns = this.inbound.listActiveTurnSummaries()
-    const activeTurnsCount = this.inbound.getActiveCount()
-    const activeTriageCount = this.triage.getActiveCount()
-    const activeRemindersCount = this.reminders.getActiveCount()
-    const activeDreamingCount = this.dreaming.getActiveCount()
-    const totalInFlight =
-      activeTurnsCount + activeTriageCount + activeRemindersCount + activeDreamingCount
-    const persistedPendingTurns =
-      this.store.isOpen === false
-        ? 0
-        : typeof this.store.countPendingTurns === 'function'
-          ? this.store.countPendingTurns()
-          : this.store.listPendingTurns().length
-    return {
-      phase: this.phase,
-      draining: this.phase === 'draining',
-      ...(this.drainRequestedAtMs ? { drainRequestedAtMs: this.drainRequestedAtMs } : {}),
-      ...(this.drainReason ? { drainReason: this.drainReason } : {}),
-      drained: totalInFlight === 0,
-      activeTurns,
-      activeTriageCount,
-      activeRemindersCount,
-      activeDreamingCount,
-      totalInFlight,
-      persistedPendingTurns,
-      pid: process.pid,
-      startedAtMs: this.startedAtMs,
-    }
+    return this.drain.getLifecycleStatus()
   }
 
   /**
@@ -1001,80 +996,22 @@ export class LarkBridgeManager {
    * background reminder/dreaming dispatches while keeping REST clients alive so
    * every currently running turn can complete and deliver its final reply cleanly.
    */
-  async beginDrain(options: { readonly reason?: string } = {}): Promise<BridgeLifecycleStatus> {
-    if (this.disposed) return this.getLifecycleStatus()
-    if (this.phase !== 'draining') {
-      this.phase = 'draining'
-      this.drainRequestedAtMs = Date.now()
-      this.drainReason = options.reason?.trim() || 'operator_drain'
-      this.reminders.pauseDispatch()
-      this.dreaming.pauseDispatch()
-      this.inbound.flushListenerDebounce()
-      await this.connections.pauseAllInbound()
-      this.store.recordEvent({
-        botId: 'system',
-        kind: 'lifecycle',
-        summary: `已进入优雅排空模式（停止接入新消息，等待在途任务完成：${this.drainReason}）`,
-      })
-    }
-    return this.getLifecycleStatus()
+  beginDrain(options: { readonly reason?: string } = {}): Promise<BridgeLifecycleStatus> {
+    return this.drain.beginDrain(options)
   }
 
   /** Waits until all in-flight turns, triage calls, reminders and dreaming runs complete or timeout. */
-  async waitForDrain(timeoutMs = 120_000, signal?: AbortSignal): Promise<BridgeLifecycleStatus> {
-    const clampedTimeoutMs = Math.max(0, Math.min(timeoutMs, 15 * 60_000))
-    const initial = this.getLifecycleStatus()
-    if (initial.drained || clampedTimeoutMs === 0 || signal?.aborted) {
-      return initial
-    }
-
-    await new Promise<void>((resolve) => {
-      let settled = false
-      const done = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timeoutTimer)
-        clearInterval(pollTimer)
-        this.drainWaiters.delete(check)
-        signal?.removeEventListener('abort', done)
-        resolve()
-      }
-      const check = () => {
-        if (this.disposed || this.getLifecycleStatus().drained) {
-          done()
-        }
-      }
-      const timeoutTimer = setTimeout(done, clampedTimeoutMs)
-      timeoutTimer.unref?.()
-      const pollTimer = setInterval(check, 250)
-      pollTimer.unref?.()
-      this.drainWaiters.add(check)
-      signal?.addEventListener('abort', done, { once: true })
-      check()
-    })
-
-    return this.getLifecycleStatus()
+  waitForDrain(timeoutMs = 120_000, signal?: AbortSignal): Promise<BridgeLifecycleStatus> {
+    return this.drain.waitForDrain(timeoutMs, signal)
   }
 
   /** Exits graceful drain and resumes Feishu WSClient intake & background schedulers. */
-  async cancelDrain(): Promise<BridgeLifecycleStatus> {
-    if (this.disposed || this.phase !== 'draining') return this.getLifecycleStatus()
-    this.phase = 'running'
-    this.drainRequestedAtMs = undefined
-    this.drainReason = undefined
-    this.reminders.resumeDispatch()
-    this.dreaming.resumeDispatch()
-    await this.connections.resumeAllInbound()
-    this.store.recordEvent({
-      botId: 'system',
-      kind: 'lifecycle',
-      summary: '已取消排空模式并恢复飞书消息接入',
-    })
-    return this.getLifecycleStatus()
+  cancelDrain(): Promise<BridgeLifecycleStatus> {
+    return this.drain.cancelDrain()
   }
 
   async stop(): Promise<void> {
-    this.phase = 'stopping'
+    this.drain.setPhase('stopping')
     this.disposed = true
     this.identity.dispose()
     const preserveLiveAgents = isBridgeHotReloadSwapping(this.config.dataDir)
@@ -1125,18 +1062,8 @@ export class LarkBridgeManager {
     this.store.flushSeenMessages?.()
     this.store.flushConfigSnapshot?.()
     this.instanceLock.release()
-    this.phase = 'stopped'
-    this.notifyDrainWaitersIfQuiescent(true)
-  }
-
-  private notifyDrainWaitersIfQuiescent(force = false): void {
-    if (this.drainWaiters.size === 0) return
-    if (!force && (this.disposed || this.store.isOpen === false)) return
-    if (force || this.getLifecycleStatus().drained) {
-      for (const wake of [...this.drainWaiters]) {
-        wake()
-      }
-    }
+    this.drain.setPhase('stopped')
+    this.drain.notifyWaitersIfQuiescent(true)
   }
 
   // ── Diagnostics & Split-Brain ────────────────────────────────────────────
@@ -1148,7 +1075,7 @@ export class LarkBridgeManager {
       getTransportDiagnostics: (botId) => this.connections.getDiagnosticsSnapshot(botId),
       splitBrainAlerts: this.splitBrain.listAlerts(),
       instanceLock: this.instanceLock.status(),
-      startedAtMs: this.startedAtMs,
+      startedAtMs: this.drain.startedAtMs,
     })
   }
 
@@ -1387,7 +1314,7 @@ export class LarkBridgeManager {
    * and opportunistically truncates bloated WAL files when zero turns/tasks are in flight.
    */
   maybeCheckpointWal(now = Date.now()): boolean {
-    if (this.disposed || this.phase === 'draining' || typeof this.store.checkpointWal !== 'function') {
+    if (this.disposed || this.drain.phase === 'draining' || typeof this.store.checkpointWal !== 'function') {
       return false
     }
     try {
@@ -1460,138 +1387,30 @@ export class LarkBridgeManager {
     connection?: LiveConnectionLike,
     webServer?: unknown,
   ): void {
-    const clean = origin.trim().replace(/\/+$/, '')
-    if (!clean) return
-    this.liveWebOrigin = clean
-    if (connection) {
-      this.liveConnection = connection
-    }
-    if (webServer !== undefined) {
-      this.liveWebServer = webServer
-    }
-    this.persistCliEndpointIfReady()
+    this.webOrigin.bindLiveWebOrigin(origin, connection, webServer)
   }
 
-  private persistCliEndpointIfReady(): void {
-    if (this.config.enableInstanceLock !== false && !this.instanceLock.status().held) {
-      return
-    }
-    // Prefer the live local listener origin so local `workmate` CLI calls talk
-    // directly to this process without detouring through an external reverse proxy.
-    const targetBase = this.liveWebOrigin || this.config.publicBaseUrl.trim()
-    if (targetBase) {
-      this.cliAuth.updateBaseUrl(targetBase, {
-        ambientSessionEnvKeys: this.runtimes.listAmbientSessionEnvKeys(),
-      })
-    }
-  }
-
-  private isAuthenticatedEntryUrl(candidateUrl: string, baseUrl: string): boolean {
-    try {
-      const candidate = new URL(candidateUrl)
-      if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') return false
-      if (candidate.searchParams.has('token') && candidate.searchParams.get('token')?.trim()) {
-        return true
-      }
-      const base = new URL(baseUrl)
-      return candidate.href !== base.href && Boolean(candidate.search)
-    } catch {
-      return false
-    }
-  }
-
-  /**
-   * Checks whether this host can mint an authenticated entry URL without invoking
-   * `connection.authenticatedUrl` prematurely on DSH 0.2.2-rc.5.
-   */
   canResolveAuthenticatedEntryUrl(baseUrl: string): boolean {
-    const conn =
-      this.liveConnection ??
-      (this.ctx.get('connection' as never) as { authenticatedUrl?: (url: string) => string } | undefined)
-    if (typeof conn?.authenticatedUrl === 'function') return true
-    return Boolean(this.resolveAuthenticatedEntryUrl(baseUrl))
+    return this.webOrigin.canResolveAuthenticatedEntryUrl(baseUrl)
   }
 
-  /**
-   * Resolves a DSH authenticated entry URL across both:
-   * - DSH 0.2.2-rc.5 (`connection.authenticatedUrl(baseUrl)`)
-   * - DSH 0.2.3-alpha.2+ (`ctx.emit(webServer, 'webserver/entry-url', baseUrl, entries)`)
-   */
   resolveAuthenticatedEntryUrl(baseUrl: string): string | undefined {
-    const cleanBase = baseUrl.trim()
-    if (!cleanBase) return undefined
-
-    const conn =
-      this.liveConnection ??
-      (this.ctx.get('connection' as never) as { authenticatedUrl?: (url: string) => string } | undefined)
-    if (typeof conn?.authenticatedUrl === 'function') {
-      try {
-        const direct = conn.authenticatedUrl(cleanBase)
-        if (typeof direct === 'string' && direct.trim()) {
-          return direct.trim()
-        }
-      } catch {
-        // Fall through to event-based lookup.
-      }
-    }
-
-    const webServer = this.liveWebServer ?? this.ctx.get('webServer' as never)
-    const emitFn = (this.ctx as unknown as { emit?: (...args: unknown[]) => void }).emit
-    if (typeof emitFn === 'function') {
-      const entries: Array<{ readonly label?: string; readonly url?: string; readonly open?: boolean }> = []
-      try {
-        if (webServer !== undefined) {
-          emitFn.call(this.ctx, webServer, 'webserver/entry-url', cleanBase, entries)
-        } else {
-          emitFn.call(this.ctx, 'webserver/entry-url', cleanBase, entries)
-        }
-      } catch {
-        // Ignore emitter errors and fail closed below.
-      }
-      const preferred =
-        entries.find(
-          (entry) =>
-            entry?.open !== false &&
-            typeof entry?.url === 'string' &&
-            this.isAuthenticatedEntryUrl(entry.url.trim(), cleanBase),
-        ) ??
-        entries.find(
-          (entry) =>
-            typeof entry?.url === 'string' &&
-            this.isAuthenticatedEntryUrl(entry.url.trim(), cleanBase),
-        )
-      if (preferred?.url) {
-        return preferred.url.trim()
-      }
-    }
-
-    return undefined
+    return this.webOrigin.resolveAuthenticatedEntryUrl(baseUrl)
   }
 
   getLiveWebOrigin(): string {
-    return this.liveWebOrigin
+    return this.webOrigin.getLiveWebOrigin()
   }
 
   getAdvertisedWebOrigin(): string {
-    return this.resolveWebBaseUrl()
+    return this.webOrigin.getAdvertisedWebOrigin()
   }
 
   sessionWebUrl(
     sessionId: string,
     options: { readonly allowGuestViewer?: boolean } = {},
   ): string {
-    const base = this.resolveWebBaseUrl()
-    if (this.shouldUseLoopbackSessionHandoff(base)) {
-      return this.sessionHandoff.buildUrl(base, sessionId)
-    }
-    if (
-      options.allowGuestViewer !== false &&
-      !isLoopbackOrigin(base) &&
-      this.sessionViewer.canViewSession(sessionId)
-    ) {
-      return this.sessionViewer.buildViewerUrl(base, sessionId)
-    }
-    return `${base}/#session=${encodeURIComponent(sessionId)}`
+    return this.webOrigin.sessionWebUrl(sessionId, options)
   }
 
   issueConsoleLoginLink(input: {
@@ -1599,121 +1418,11 @@ export class LarkBridgeManager {
     readonly botName: string
     readonly adminOpenId: string
   }): IssuedConsoleLoginLink | undefined {
-    const base = this.resolveWebBaseUrl()
-    if (!base) return undefined
-    if (!this.canResolveAuthenticatedEntryUrl(`${base}/`)) return undefined
-    const ticket = this.consoleLogin.issue({
-      ...input,
-      ttlMs: DEFAULT_CONSOLE_LOGIN_TTL_MS,
-    })
-    return {
-      url: this.consoleLogin.buildUrl(base, ticket.code),
-      origin: base,
-      expiresInSec: Math.round((ticket.expiresAtMs - ticket.createdAtMs) / 1000),
-      expiresAtMs: ticket.expiresAtMs,
-    }
+    return this.webOrigin.issueConsoleLoginLink(input)
   }
-
-  // ── External Session Binding Persistence (durable ext:<id> -> sessionId) ─
 
   private resolveExternalSessionId(externalId: string): string | undefined {
-    const clean = externalId.trim()
-    if (!clean) return undefined
-    const live = this.runtimes.resolveSessionIdByExternalId(clean)
-    if (live) {
-      if (typeof this.store.upsertExternalSessionLink === 'function') {
-        try {
-          this.store.upsertExternalSessionLink(clean, live)
-        } catch {
-          // Best-effort read-through cache into SQLite.
-        }
-      }
-      return live
-    }
-    if (typeof this.store.resolveSessionIdByExternalId === 'function') {
-      return this.store.resolveSessionIdByExternalId(clean)
-    }
-    return undefined
-  }
-
-  private recordExternalBindingEvent(sessionId: string, event: unknown): void {
-    const rec = pluginRecordOf(event as never) as
-      | { type?: string; data?: unknown; payload?: unknown }
-      | undefined
-    if (rec?.type !== EXTERNAL_BINDING_RECORD_TYPE) return
-    const data = (rec.data ?? rec.payload) as { driver?: unknown; externalId?: unknown } | undefined
-    const externalId = typeof data?.externalId === 'string' ? data.externalId.trim() : ''
-    if (!externalId) return
-    const driver = typeof data?.driver === 'string' ? data.driver.trim() : ''
-    if (typeof this.store.upsertExternalSessionLink === 'function') {
-      try {
-        this.store.upsertExternalSessionLink(externalId, sessionId, driver)
-      } catch {
-        // Ignore persistence failures during shutdown/teardown.
-      }
-    }
-  }
-
-  private installExternalBindingPersistence(): () => void {
-    if (typeof this.ctx.on !== 'function') return () => {}
-    return this.ctx.on(
-      'session/event' as never,
-      ((session: Session, event: unknown) => {
-        if (!session?.id) return
-        this.recordExternalBindingEvent(String(session.id), event)
-      }) as never,
-    )
-  }
-
-  private async backfillExternalSessionLinks(): Promise<void> {
-    if (
-      typeof this.store.upsertExternalSessionLink !== 'function' ||
-      typeof this.store.hasExternalSessionLinkForSession !== 'function'
-    ) {
-      return
-    }
-    const candidateIds = new Set<string>()
-    for (const binding of this.store.listBindings()) {
-      if (binding.sessionId) candidateIds.add(binding.sessionId)
-    }
-    for (const rem of this.store.listReminders('active')) {
-      if (rem.lastSessionId) candidateIds.add(rem.lastSessionId)
-    }
-    if (candidateIds.size === 0) return
-
-    const liveSessions = this.ctx.sessions as unknown as {
-      get?: (id: SessionId) => Session | undefined
-    }
-    const persistence =
-      typeof this.ctx.get === 'function'
-        ? (this.ctx.get('sessionPersistence' as never) as SessionPersistence | undefined)
-        : undefined
-
-    for (const sid of candidateIds) {
-      if (this.disposed) return
-      if (this.store.hasExternalSessionLinkForSession(sid)) continue
-      const live = liveSessions?.get?.(brandString<SessionId>(sid))
-      if (live && typeof live.snapshotEvents === 'function') {
-        for (const ev of live.snapshotEvents()) {
-          this.recordExternalBindingEvent(sid, ev)
-        }
-        if (this.store.hasExternalSessionLinkForSession(sid)) continue
-      }
-      if (!persistence || typeof persistence.open !== 'function') continue
-      try {
-        const handle = await persistence.open(brandString<SessionId>(sid), 'read')
-        try {
-          const res = await handle.read(0, 60)
-          for (const ev of res.events) {
-            this.recordExternalBindingEvent(sid, ev)
-          }
-        } finally {
-          await handle.close().catch(() => {})
-        }
-      } catch {
-        // Ignore unreadable/archived sessions.
-      }
-    }
+    return this.externalLinks.resolveExternalSessionId(externalId)
   }
 
   // ── Agent CLI Tool Facade ────────────────────────────────────────────────
@@ -1742,6 +1451,39 @@ export class LarkBridgeManager {
     return this.facade.agentSilenceTurn(input)
   }
 
+  private resolveInteractiveCliSession(
+    input: { readonly sessionId?: string; readonly externalSessionId?: string },
+    enforceCliScope: boolean | undefined,
+    errors: {
+      readonly missingCode: SessionIdentityErrorCode
+      readonly missingMessage: string
+      readonly crossSessionCode: SessionIdentityErrorCode
+      readonly crossSessionMessage: string
+    },
+  ): string {
+    const identity = this.facade.resolveCliSessionIdentity(
+      input.sessionId,
+      input.externalSessionId,
+    )
+    const canonicalSessionId = identity.canonicalSessionId
+    if (!canonicalSessionId) {
+      throw new SessionIdentityError(errors.missingCode, errors.missingMessage, 400)
+    }
+    if (enforceCliScope && input.sessionId?.trim() && input.externalSessionId) {
+      const headerIdentity = this.facade.resolveCliSessionIdentity(
+        undefined,
+        input.externalSessionId,
+      )
+      if (
+        headerIdentity.canonicalSessionId &&
+        headerIdentity.canonicalSessionId !== canonicalSessionId
+      ) {
+        throw new SessionIdentityError(errors.crossSessionCode, errors.crossSessionMessage, 403)
+      }
+    }
+    return canonicalSessionId
+  }
+
   async agentRequestApproval(
     input: {
       readonly sessionId?: string
@@ -1753,34 +1495,12 @@ export class LarkBridgeManager {
     },
     options?: { readonly enforceCliScope?: boolean },
   ) {
-    const identity = this.facade.resolveCliSessionIdentity(
-      input.sessionId,
-      input.externalSessionId,
-    )
-    const canonicalSessionId = identity.canonicalSessionId
-    if (!canonicalSessionId) {
-      throw new SessionIdentityError(
-        'approval_missing_session',
-        '请求高危操作审批必须关联当前飞书会话（缺少有效会话标识）',
-        400,
-      )
-    }
-    if (options?.enforceCliScope && input.sessionId?.trim() && input.externalSessionId) {
-      const headerIdentity = this.facade.resolveCliSessionIdentity(
-        undefined,
-        input.externalSessionId,
-      )
-      if (
-        headerIdentity.canonicalSessionId &&
-        headerIdentity.canonicalSessionId !== canonicalSessionId
-      ) {
-        throw new SessionIdentityError(
-          'approval_cross_session_forbidden',
-          '禁止跨会话代发高危操作审批请求',
-          403,
-        )
-      }
-    }
+    const canonicalSessionId = this.resolveInteractiveCliSession(input, options?.enforceCliScope, {
+      missingCode: 'approval_missing_session',
+      missingMessage: '请求高危操作审批必须关联当前飞书会话（缺少有效会话标识）',
+      crossSessionCode: 'approval_cross_session_forbidden',
+      crossSessionMessage: '禁止跨会话代发高危操作审批请求',
+    })
     const origin = this.approvals.resolveFeishuOrigin(canonicalSessionId)
     if (!origin) {
       throw new SessionIdentityError(
@@ -1808,34 +1528,12 @@ export class LarkBridgeManager {
     },
     options?: { readonly enforceCliScope?: boolean },
   ) {
-    const identity = this.facade.resolveCliSessionIdentity(
-      input.sessionId,
-      input.externalSessionId,
-    )
-    const canonicalSessionId = identity.canonicalSessionId
-    if (!canonicalSessionId) {
-      throw new SessionIdentityError(
-        'ask_user_missing_session',
-        '发起交互提问必须关联当前飞书会话（缺少有效会话标识）',
-        400,
-      )
-    }
-    if (options?.enforceCliScope && input.sessionId?.trim() && input.externalSessionId) {
-      const headerIdentity = this.facade.resolveCliSessionIdentity(
-        undefined,
-        input.externalSessionId,
-      )
-      if (
-        headerIdentity.canonicalSessionId &&
-        headerIdentity.canonicalSessionId !== canonicalSessionId
-      ) {
-        throw new SessionIdentityError(
-          'ask_user_cross_session_forbidden',
-          '禁止跨会话代发交互提问卡片',
-          403,
-        )
-      }
-    }
+    const canonicalSessionId = this.resolveInteractiveCliSession(input, options?.enforceCliScope, {
+      missingCode: 'ask_user_missing_session',
+      missingMessage: '发起交互提问必须关联当前飞书会话（缺少有效会话标识）',
+      crossSessionCode: 'ask_user_cross_session_forbidden',
+      crossSessionMessage: '禁止跨会话代发交互提问卡片',
+    })
     const normalized = normalizeAskUserQuestions(input.questions)
     if (!normalized.ok) {
       throw new Error(normalized.error)
@@ -1955,41 +1653,5 @@ export class LarkBridgeManager {
     },
   ) {
     return this.facade.agentDeleteSchedule(scheduleId, options)
-  }
-
-  private shouldUseLoopbackSessionHandoff(base: string): boolean {
-    if (!this.liveWebOrigin || !isLoopbackOrigin(base) || !isLoopbackOrigin(this.liveWebOrigin)) {
-      return false
-    }
-    try {
-      if (new URL(base).origin !== new URL(this.liveWebOrigin).origin) return false
-    } catch {
-      return false
-    }
-    return this.canResolveAuthenticatedEntryUrl(this.liveWebOrigin)
-  }
-
-  private resolveWebBaseUrl(): string {
-    const explicit = this.config.publicBaseUrl.trim()
-    if (explicit) return explicit.replace(/\/+$/, '')
-    const webApp = this.ctx.get('webApp' as never) as { getAdvertisedUrl?: () => string } | undefined
-    const advertised = webApp?.getAdvertisedUrl?.()?.trim()
-    if (advertised) return advertised.replace(/\/+$/, '')
-    const webServer = this.ctx.get('webServer' as never) as { getOrigin?: () => string } | undefined
-    try {
-      const origin = webServer?.getOrigin?.()?.trim()
-      if (origin) return origin.replace(/\/+$/, '')
-    } catch {
-      // Listener may not be bound yet.
-    }
-    if (this.liveWebOrigin) return this.liveWebOrigin
-    for (const list of Object.values(networkInterfaces())) {
-      for (const addr of list ?? []) {
-        if (addr.family === 'IPv4' && !addr.internal) {
-          return `http://${addr.address}:3980`
-        }
-      }
-    }
-    return 'http://127.0.0.1:3980'
   }
 }

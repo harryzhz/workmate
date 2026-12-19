@@ -13,7 +13,7 @@ import type {
   ScheduleDeliveryHost,
   ScheduleEntryLike,
   SentScheduleMessageRef,
-} from '../schedule-notifier.js'
+} from './types.js'
 import type { TurnFinalReplyTracker } from '../turn-runner.js'
 import type {
   LarkScheduleBinding,
