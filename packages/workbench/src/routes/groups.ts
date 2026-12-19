@@ -1,4 +1,9 @@
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
+import {
+  assertCliGroupReadScope,
+  filterGroupsForCliScope,
+  resolveCliCallerScope,
+} from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 export const groupRoutes: readonly LarkRouteDefinition[] = [
@@ -6,9 +11,17 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/groups',
     policy: 'owner_or_cli',
-    handler: ({ manager, url }) => {
-      const botId = url.searchParams.get('botId')?.trim() || undefined
-      const groups = manager.store.listGroupViews(botId)
+    handler: ({ manager, url, request, auth }) => {
+      const requestedBotId = url.searchParams.get('botId')?.trim() || undefined
+      const scope = resolveCliCallerScope(manager, request, auth)
+      if (scope.enforced) {
+        if (scope.unresolved || !scope.botId || (requestedBotId && requestedBotId !== scope.botId)) {
+          return ok({ ok: true, groups: [] })
+        }
+        const groups = filterGroupsForCliScope(scope, manager.store.listGroupViews(scope.botId))
+        return ok({ ok: true, groups })
+      }
+      const groups = manager.store.listGroupViews(requestedBotId)
       return ok({ ok: true, groups })
     },
   },
@@ -16,9 +29,12 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/groups/:botId/:chatId',
     policy: 'owner_or_cli',
-    handler: ({ manager, params }) => {
+    handler: ({ manager, params, request, auth }) => {
       const botId = params.botId!
       const chatId = params.chatId!
+      const scope = resolveCliCallerScope(manager, request, auth)
+      const denied = assertCliGroupReadScope(scope, { botId, chatId, requireSameChat: false })
+      if (denied) return denied
       const group = manager.store.listGroupViews(botId).find((g) => g.chatId === chatId)
       if (!group) {
         return ok({ ok: false, error: 'group_not_found' }, 404)
@@ -40,9 +56,12 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/groups/:botId/:chatId/members',
     policy: 'owner_or_cli',
-    handler: async ({ manager, url, params }) => {
+    handler: async ({ manager, url, params, request, auth }) => {
       const botId = params.botId!
       const chatId = params.chatId!
+      const scope = resolveCliCallerScope(manager, request, auth)
+      const denied = assertCliGroupReadScope(scope, { botId, chatId, requireSameChat: true })
+      if (denied) return denied
       const rawQuery = (url.searchParams.get('q') ?? url.searchParams.get('query') ?? '')
         .trim()
         .toLowerCase()

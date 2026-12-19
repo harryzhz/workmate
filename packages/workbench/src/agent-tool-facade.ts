@@ -44,9 +44,16 @@ import type {
 
 export type SessionIdentityErrorCode =
   | 'session_identity_mismatch'
+  | 'session_proof_required'
+  | 'session_proof_invalid'
   | 'unresolved_session_context'
+  | 'cross_scope_send_forbidden'
+  | 'cross_scope_history_forbidden'
+  | 'cross_scope_group_forbidden'
   | 'cross_scope_schedule_forbidden'
   | 'cross_scope_reminder_forbidden'
+  | 'session_preview_forbidden'
+  | 'collab_task_forbidden'
   | 'run_as_override_forbidden'
   | 'delegate_identity_requires_explicit_member'
   | 'approval_missing_session'

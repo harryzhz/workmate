@@ -205,10 +205,12 @@ export async function runIdentityShim(toolName, toolArgs = []) {
   }
 
   const sessionId = process.env.DSH_SESSION_ID?.trim() || ''
+  const sessionProof = process.env.WORKMATE_SESSION_PROOF?.trim() || ''
   const externalSessionId = detectExternalSessionId(endpoint)
   const headers = {
     authorization: `Bearer ${endpoint.token}`,
     ...(sessionId ? { 'x-workmate-session-id': sessionId } : {}),
+    ...(sessionProof ? { 'x-workmate-session-proof': sessionProof } : {}),
     ...(externalSessionId ? { 'x-workmate-external-session-id': externalSessionId } : {}),
   }
 

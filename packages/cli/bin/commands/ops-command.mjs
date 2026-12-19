@@ -1,11 +1,12 @@
 import { deepMergePatch, parseIntOption, readJsonPatchFromFlags } from './cli-utils.mjs'
+import { formatObservabilityCompact } from './compact-output.mjs'
 
 const OPS_HELP = `用法：workmate ops <子命令> [选项]
 
 子命令：
   cockpit                                                查看控制台运行总览、告警与待审批项
   events [--limit <n>] [--trace <traceId>]               查询桥接运行审计日志
-  observability [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--sender <id>] [--refresh-storage]
+  observability [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--sender <id>] [--refresh-storage] [--compact]
   peer-collab [--window 24h|7d|30d|90d] [--bot <id>] [--chat <id>] [--limit <n>]
   checkpoint                                             触发 SQLite WAL TRUNCATE checkpoint
   diagnostics                                            查询桥接健康诊断与告警
@@ -77,7 +78,12 @@ export async function handleOpsCommand({
     if (flags.sender) params.set('senderId', String(flags.sender).trim())
     if (flags['refresh-storage']) params.set('refreshStorage', '1')
     const qs = params.toString()
-    printJson(await apiRequest(endpoint, 'GET', `/observability${qs ? `?${qs}` : ''}`))
+    const data = await apiRequest(endpoint, 'GET', `/observability${qs ? `?${qs}` : ''}`)
+    if (flags.compact) {
+      process.stdout.write(formatObservabilityCompact(data))
+      return
+    }
+    printJson(data)
     return
   }
 

@@ -1426,11 +1426,32 @@ export class ScheduleNotifier {
     return { ok: true, id, deleted: true, bindingDeleted }
   }
 
-  async deleteInactive(): Promise<
-    | { readonly ok: true; readonly deleted: number }
+  async deleteInactive(botId?: string): Promise<
+    | { readonly ok: true; readonly deleted: number; readonly botId?: string }
     | { readonly ok: false; readonly error: string }
   > {
+    const targetBotId = botId?.trim() || undefined
     const service = this.service()
+    if (targetBotId) {
+      if (!service?.edit) {
+        return { ok: false, error: '当前宿主未启用自动化任务删除能力' }
+      }
+      const { schedules } = await this.listViews()
+      let deleted = 0
+      for (const item of schedules) {
+        if (item.status !== 'ended') continue
+        const explicitTargets = item.binding?.targets ?? []
+        const belongsToBot =
+          explicitTargets.length > 0
+            ? explicitTargets.every((t) => t.botId === targetBotId)
+            : item.inferredOrigin?.botId === targetBotId
+        if (!belongsToBot) continue
+        const res = await this.deleteSchedule(item.id)
+        if (res.ok) deleted += 1
+      }
+      this.runBackground('schedule context cache refresh', () => this.refreshScheduleContextCache())
+      return { ok: true, deleted, botId: targetBotId }
+    }
     if (!service?.deleteInactive) {
       return { ok: false, error: '当前宿主未启用清理已结束任务能力' }
     }

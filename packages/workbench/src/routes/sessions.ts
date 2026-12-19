@@ -1,6 +1,14 @@
 import type { ObservabilityWindow } from '../observability-types.js'
 import { readSessionPreview, type SessionPreviewPayload } from '../session-preview.js'
 import { isSyntheticDreamRecordId } from '../types.js'
+import {
+  assertScopedCollabTaskDetailAccess,
+  assertScopedSessionPreviewAccess,
+  filterBindingsForCliScope,
+  filterEventsForCliScope,
+  resolveCliCallerScope,
+  resolveScopedCollabTaskListAccess,
+} from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 const MAX_BATCH_PREVIEW_SESSION_IDS = 12
@@ -18,18 +26,25 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/bindings',
     policy: 'owner_or_cli',
-    handler: ({ manager }) => {
-      const bindings = manager.store.listBindings().map((b) => ({
+    handler: ({ manager, request, auth }) => {
+      const scope = resolveCliCallerScope(manager, request, auth)
+      const scoped = filterBindingsForCliScope(scope, {
+        bindings: manager.store.listBindings(),
+        dreamSessions: manager.store.listDreamSessions?.() ?? [],
+        triageSessions: manager.store.listTriageSessions?.() ?? [],
+        archivedSessionIds: manager.listArchivedSessionIds(),
+      })
+      const bindings = scoped.bindings.map((b) => ({
         ...b,
         sessionUrl: manager.sessionWebUrl(b.sessionId),
       }))
-      const dreamSessions = (manager.store.listDreamSessions?.() ?? []).map((s) => ({
+      const dreamSessions = scoped.dreamSessions.map((s) => ({
         ...s,
         ...(isSyntheticDreamRecordId(s.sessionId)
           ? {}
           : { sessionUrl: manager.sessionWebUrl(s.sessionId, { allowGuestViewer: false }) }),
       }))
-      const triageSessions = (manager.store.listTriageSessions?.() ?? []).map((s) => ({
+      const triageSessions = scoped.triageSessions.map((s) => ({
         ...s,
         sessionUrl: manager.sessionWebUrl(s.sessionId, { allowGuestViewer: false }),
       }))
@@ -38,7 +53,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
         bindings,
         dreamSessions,
         triageSessions,
-        archivedSessionIds: manager.listArchivedSessionIds(),
+        archivedSessionIds: scoped.archivedSessionIds,
       })
     },
   },
@@ -46,9 +61,20 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/dream-sessions',
     policy: 'owner_or_cli',
-    handler: ({ manager, url }) => {
-      const botId = url.searchParams.get('botId')?.trim() || undefined
-      const dreamSessions = (manager.store.listDreamSessions?.(botId) ?? []).map((s) => ({
+    handler: ({ manager, url, request, auth }) => {
+      const requestedBotId = url.searchParams.get('botId')?.trim() || undefined
+      const scope = resolveCliCallerScope(manager, request, auth)
+      let effectiveBotId = requestedBotId
+      if (scope.enforced) {
+        if (scope.unresolved || !scope.botId) {
+          return ok({ ok: true, dreamSessions: [] })
+        }
+        if (requestedBotId && requestedBotId !== scope.botId) {
+          return ok({ ok: true, dreamSessions: [] })
+        }
+        effectiveBotId = scope.botId
+      }
+      const dreamSessions = (manager.store.listDreamSessions?.(effectiveBotId) ?? []).map((s) => ({
         ...s,
         ...(isSyntheticDreamRecordId(s.sessionId)
           ? {}
@@ -60,12 +86,14 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/sessions/:sessionId/preview',
-    policy: 'console_admin',
-    handler: async ({ ctx, params, url }) => {
+    policy: 'ops_read',
+    handler: async ({ ctx, manager, params, url, request, auth }) => {
       const sessionId = params.sessionId?.trim() ?? ''
       if (!sessionId) {
         return ok({ ok: false, error: 'session_id_required' }, 400)
       }
+      const denied = assertScopedSessionPreviewAccess(manager, request, auth, [sessionId])
+      if (denied) return denied
       const rawMax = url.searchParams.get('maxEvents')
       const parsedMax = rawMax !== null && rawMax.trim() !== '' ? Number(rawMax) : undefined
       const preview = await readSessionPreview(ctx, sessionId, {
@@ -77,10 +105,12 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
     pattern: '/sessions/batch-preview',
-    policy: 'console_admin',
-    handler: async ({ ctx, request }) => {
+    policy: 'ops_read',
+    handler: async ({ ctx, manager, request, auth }) => {
       const body = bodyRecord(request.body)
       if (!Array.isArray(body.sessionIds)) {
+        const preDenied = assertScopedSessionPreviewAccess(manager, request, auth, [])
+        if (preDenied) return preDenied
         return ok({ ok: false, error: 'session_ids_required' }, 400)
       }
       const uniqueIds: string[] = []
@@ -92,6 +122,8 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
         seen.add(clean)
         uniqueIds.push(clean)
       }
+      const denied = assertScopedSessionPreviewAccess(manager, request, auth, uniqueIds)
+      if (denied) return denied
       if (uniqueIds.length > MAX_BATCH_PREVIEW_SESSION_IDS) {
         return ok(
           {
@@ -123,11 +155,18 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/collab/tasks',
-    policy: 'console_admin',
-    handler: ({ manager, url }) => {
-      const botId = url.searchParams.get('botId')?.trim() || undefined
+    policy: 'ops_read',
+    handler: ({ manager, url, request, auth }) => {
+      const requestedBotId = url.searchParams.get('botId')?.trim() || undefined
       const teamId = url.searchParams.get('teamId')?.trim() || undefined
-      const chatId = url.searchParams.get('chatId')?.trim() || undefined
+      const requestedChatId = url.searchParams.get('chatId')?.trim() || undefined
+      const scopedAccess = resolveScopedCollabTaskListAccess(manager, request, auth, {
+        ...(requestedBotId ? { botId: requestedBotId } : {}),
+        ...(requestedChatId ? { chatId: requestedChatId } : {}),
+      })
+      if (!scopedAccess.ok) {
+        return scopedAccess.response
+      }
       const rawStatus = url.searchParams.get('status')?.trim()
       const status = rawStatus === 'active' || rawStatus === 'all' ? rawStatus : undefined
       const window = parseCollabTaskWindow(url.searchParams.get('window'))
@@ -139,9 +178,9 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
           ? Math.min(Math.floor(parsedLimit), 100)
           : undefined
       const result = manager.listCollabTasks({
-        ...(botId ? { botId } : {}),
+        ...(scopedAccess.botId ? { botId: scopedAccess.botId } : {}),
         ...(teamId ? { teamId } : {}),
-        ...(chatId ? { chatId } : {}),
+        ...(scopedAccess.chatId ? { chatId: scopedAccess.chatId } : {}),
         ...(status ? { status } : {}),
         ...(window ? { window } : {}),
         ...(q ? { q } : {}),
@@ -153,16 +192,20 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'GET',
     pattern: '/collab/tasks/:taskKey',
-    policy: 'console_admin',
-    handler: ({ manager, params }) => {
+    policy: 'ops_read',
+    handler: ({ manager, params, request, auth }) => {
       const taskKey = params.taskKey?.trim() ?? ''
       if (!taskKey) {
         return ok({ ok: false, error: 'task_key_required' }, 400)
       }
+      const preDenied = assertScopedCollabTaskDetailAccess(manager, request, auth, taskKey, undefined)
+      if (preDenied) return preDenied
       const task = manager.getCollabTaskDetail(taskKey)
       if (!task) {
         return ok({ ok: false, error: 'collab_task_not_found' }, 404)
       }
+      const postDenied = assertScopedCollabTaskDetailAccess(manager, request, auth, taskKey, task)
+      if (postDenied) return postDenied
       return ok({ ok: true, task })
     },
   },
@@ -221,12 +264,19 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/events',
     policy: 'owner_or_cli',
-    handler: ({ manager, url }) => {
+    handler: ({ manager, url, request, auth }) => {
+      const scope = resolveCliCallerScope(manager, request, auth)
       const traceId = url.searchParams.get('traceId')?.trim()
       if (traceId) {
-        return ok({ ok: true, events: manager.store.listEventsByTrace(traceId) })
+        const events = filterEventsForCliScope(scope, manager.store.listEventsByTrace(traceId))
+        return ok({ ok: true, events })
       }
-      const limit = Number(url.searchParams.get('limit') ?? 100)
+      const rawLimit = Number(url.searchParams.get('limit') ?? 100)
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 100
+      if (scope.enforced) {
+        const fetched = manager.store.listEvents(Math.max(limit * 4, 500))
+        return ok({ ok: true, events: filterEventsForCliScope(scope, fetched).slice(0, limit) })
+      }
       return ok({ ok: true, events: manager.store.listEvents(limit) })
     },
   },

@@ -1046,7 +1046,7 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
         method: 'POST',
         url: '/api/workmate/approvals/app-1/decide',
         body: { decision: 'allow_once' },
-        expectedViewerError: '仅控制台 Owner、本机宿主机终端或已授权管理员 CLI 可审批高危操作',
+        expectedViewerError: '仅控制台 Owner 或本机宿主机终端可审批高危操作',
       },
       {
         method: 'POST',

@@ -5,6 +5,7 @@ import {
   describeLarkApiError,
   resolveEffectiveCardBot,
   resolveEffectiveTopicBoardEnabled,
+  resolveEffectiveTopicChatTabEnabled,
   type CardActionEvent,
   type CardActionResult,
   type LarkBotConfig,
@@ -14,14 +15,21 @@ import {
   type LiveTopicBoardCardItem,
 } from '@workmate/channel-lark'
 import { isLoopbackOrigin } from '../session-handoff.js'
+import {
+  parseViewerTicketV2ExpiryMs,
+  verifyScopedViewerTicketV2,
+} from '../session-viewer.js'
 import type { ChatTopicBoardRecord, TopicBoardPinnedMode } from '../storage/topic-board-repo.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
+import { BOARD_TICKET_DOMAIN } from './topic-board-viewer.js'
 import type { TopicChangeEvent, TopicService } from './topic-service.js'
 
 export const DEFAULT_BOARD_DEBOUNCE_MS = 2_000
 /** Roll a fresh board card after 13 days (1 day safety margin before Feishu's 14-day patch limit). */
 export const DEFAULT_BOARD_ROLL_AGE_MS = 13 * 24 * 60 * 60_000
+/** Automatically renew Feishu Chat Tab board URLs when remaining v2 ticket TTL drops below 7 days. */
+export const CHAT_TAB_TICKET_REFRESH_LEAD_MS = 7 * 24 * 60 * 60_000
 export const DEFAULT_CHAT_TAB_NAME = '任务看板'
 
 const MAX_BOARD_OPEN_ITEMS = 10
@@ -57,6 +65,7 @@ export interface TopicBoardServiceHost {
   getAdvertisedWebOrigin(): string
   sessionWebUrl(sessionId: string): string
   buildPublicBoardUrl(origin: string, chatId: string): string | undefined
+  verifyBoardTicket?(chatId: string, ticket: string, nowMs?: number): boolean
   listChatMembers?(botId: string, chatId: string): Promise<readonly { readonly openId: string }[]>
   unbindTopicSession?(topic: ChatTopicRecord): Promise<void>
   isDisposed?(): boolean
@@ -341,6 +350,7 @@ export class TopicBoardService {
           lastError: null,
           updatedAtMs: nowMs,
         })
+        await this.maybeRefreshExpiringChatTab(chatId, ownerBot, ownerGroup, board ?? existing, nowMs)
         return {
           ok: true,
           action: 'patched',
@@ -356,7 +366,7 @@ export class TopicBoardService {
       }
     }
 
-    return await this.sendAndPinFreshBoardCard({
+    const freshResult = await this.sendAndPinFreshBoardCard({
       chatId,
       ownerBot,
       transport,
@@ -364,6 +374,88 @@ export class TopicBoardService {
       existing,
       nowMs,
     })
+    if (freshResult.ok) {
+      await this.maybeRefreshExpiringChatTab(
+        chatId,
+        ownerBot,
+        ownerGroup,
+        freshResult.board ?? existing,
+        nowMs,
+      )
+    }
+    return freshResult
+  }
+
+  private verifyExistingBoardTicket(chatId: string, ticket: string, nowMs: number): boolean {
+    if (typeof this.host.verifyBoardTicket === 'function') {
+      return this.host.verifyBoardTicket(chatId, ticket, nowMs)
+    }
+    if (typeof this.host.store.getViewerTicketSecret === 'function') {
+      return verifyScopedViewerTicketV2(
+        this.host.store.getViewerTicketSecret(),
+        BOARD_TICKET_DOMAIN,
+        chatId,
+        ticket,
+        nowMs,
+      )
+    }
+    const expMs = parseViewerTicketV2ExpiryMs(ticket)
+    return expMs !== undefined && nowMs <= expMs
+  }
+
+  private isBoardTabUrlFresh(
+    existingUrl: string | undefined,
+    targetUrl: string,
+    chatId: string,
+    nowMs: number,
+  ): boolean {
+    if (!existingUrl) return false
+    let existingParsed: URL
+    let targetParsed: URL
+    try {
+      existingParsed = new URL(existingUrl)
+      targetParsed = new URL(targetUrl)
+    } catch {
+      return false
+    }
+    if (
+      existingParsed.origin !== targetParsed.origin ||
+      existingParsed.pathname !== targetParsed.pathname ||
+      existingParsed.searchParams.get('chat') !== chatId
+    ) {
+      return false
+    }
+    const ticket = existingParsed.searchParams.get('ticket')?.trim() ?? ''
+    if (!ticket) return false
+    const expMs = parseViewerTicketV2ExpiryMs(ticket)
+    if (expMs === undefined) return false
+    if (expMs - nowMs < CHAT_TAB_TICKET_REFRESH_LEAD_MS) return false
+    return this.verifyExistingBoardTicket(chatId, ticket, nowMs)
+  }
+
+  private async maybeRefreshExpiringChatTab(
+    chatId: string,
+    ownerBot: LarkBotConfig,
+    ownerGroup: LarkGroupConfig | undefined,
+    board: ChatTopicBoardRecord | undefined,
+    nowMs: number,
+  ): Promise<void> {
+    if (!board?.chatTabId && !board?.chatTabUrl) return
+    if (!resolveEffectiveTopicChatTabEnabled(ownerBot, ownerGroup)) return
+    const origin = this.host.getAdvertisedWebOrigin().trim()
+    if (!origin || isLoopbackOrigin(origin)) return
+    const freshTarget = this.host.buildPublicBoardUrl(origin, chatId)
+    if (!freshTarget) return
+    if (this.isBoardTabUrlFresh(board.chatTabUrl, freshTarget, chatId, nowMs)) return
+    try {
+      // Runs inside the per-chat serialized queue of `performSyncBoard` (never re-enqueues).
+      await this.performSyncChatTab(chatId, ownerBot.id)
+    } catch (err) {
+      // Non-critical background tab renewal: never fail the primary board card sync.
+      this.host.ctx.logger?.warn?.(
+        `[workmate][topic-board] auto-renew chat tab failed for ${chatId}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
   }
 
   private async sendAndPinFreshBoardCard(input: {
@@ -530,16 +622,27 @@ export class TopicBoardService {
           ? tabs.find((t) => t.tabId === existingBoard.chatTabId)
           : undefined) ?? tabs.find((t) => tabMatchesChatBoard(t, chatId))
 
-      if (matched && matched.url === url && matched.tabName === DEFAULT_CHAT_TAB_NAME) {
+      if (
+        matched &&
+        matched.tabName === DEFAULT_CHAT_TAB_NAME &&
+        this.isBoardTabUrlFresh(matched.url, url, chatId, nowMs)
+      ) {
+        const preservedUrl = matched.url || url
         const board = this.host.store.topicBoardRepo.updateBoardTab(chatId, {
           botId: ownerBotId,
           chatTabId: matched.tabId,
-          chatTabUrl: url,
+          chatTabUrl: preservedUrl,
           lastSyncedAtMs: nowMs,
           lastError: null,
           updatedAtMs: nowMs,
         })
-        return { ok: true, action: 'unchanged', tabId: matched.tabId, url, ...(board ? { board } : {}) }
+        return {
+          ok: true,
+          action: 'unchanged',
+          tabId: matched.tabId,
+          url: preservedUrl,
+          ...(board ? { board } : {}),
+        }
       }
 
       if (matched) {

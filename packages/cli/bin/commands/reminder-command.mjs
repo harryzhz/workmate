@@ -1,5 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { formatReminderListCompact } from './compact-output.mjs'
+
+function firstFlagValue(raw) {
+  if (Array.isArray(raw)) return raw[0]
+  return raw
+}
 
 export async function handleReminderCommand({
   endpoint,
@@ -21,6 +27,10 @@ export async function handleReminderCommand({
       'GET',
       `/reminders?status=${encodeURIComponent(status)}`,
     )
+    if (flags.compact) {
+      process.stdout.write(formatReminderListCompact(data))
+      return
+    }
     printJson(data)
     return
   }
@@ -39,12 +49,14 @@ export async function handleReminderCommand({
     }
     const mentions = parseMentions(flags.mention)
     const ccMentions = parseMentions(flags.cc)
+    const branchVal = firstFlagValue(flags.branch)
+    const prVal = firstFlagValue(flags.pr)
     const worktree =
-      flags.worktree && flags.branch
+      flags.worktree && branchVal
         ? {
             worktreePath: resolve(String(flags.worktree)),
-            branch: String(flags.branch).trim(),
-            ...(flags.pr ? { prUrl: String(flags.pr).trim() } : {}),
+            branch: String(branchVal).trim(),
+            ...(prVal ? { prUrl: String(prVal).trim() } : {}),
           }
         : undefined
     const payload = {
@@ -75,8 +87,18 @@ export async function handleReminderCommand({
     const reminderId = positionals[2]
     if (!reminderId) {
       throw new Error(
-        '用法：workmate reminder update <reminderId> [--title ...] [--at ...] [--prompt ...] [--mention ...] [--cc ...]',
+        '用法：workmate reminder update <reminderId> [--title ...] [--at "<YYYY-MM-DD HH:mm>" | --after <秒>] [--prompt ...] [--mention ...] [--cc ...]',
       )
+    }
+    if (flags.at !== undefined && flags.after !== undefined) {
+      throw new Error('--at 与 --after 不能同时使用，请二选一')
+    }
+    let afterSeconds
+    if (flags.after !== undefined) {
+      afterSeconds = Number(flags.after)
+      if (!Number.isFinite(afterSeconds) || afterSeconds <= 0) {
+        throw new Error('--after 必须为正数（秒）')
+      }
     }
     const prompt = flags['prompt-file']
       ? readFileSync(resolve(String(flags['prompt-file'])), 'utf8').trim()
@@ -93,6 +115,7 @@ export async function handleReminderCommand({
         ...(sessionId ? { sessionId } : {}),
         ...(flags.title !== undefined ? { title: String(flags.title) } : {}),
         ...(flags.at !== undefined ? { at: String(flags.at) } : {}),
+        ...(afterSeconds !== undefined ? { afterSeconds } : {}),
         ...(flags.reason !== undefined ? { reason: String(flags.reason) } : {}),
         ...(prompt !== undefined ? { prompt } : {}),
         ...(mentions !== undefined ? { mentions } : {}),

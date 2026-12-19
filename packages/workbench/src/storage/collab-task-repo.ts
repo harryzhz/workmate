@@ -500,6 +500,24 @@ export class CollabTaskRepo {
     }
   }
 
+  findLatestSessionOwnership(
+    rawSessionId: string,
+  ): { readonly botId: string; readonly chatId: string } | undefined {
+    const sessionId = rawSessionId.trim()
+    if (!sessionId) return undefined
+    const row = this.db
+      .prepare(
+        `SELECT bot_id, chat_id
+           FROM collab_task_sessions
+          WHERE session_id = ?
+          ORDER BY last_activity_ms DESC
+          LIMIT 1`,
+      )
+      .get(sessionId) as { bot_id?: string; chat_id?: string } | undefined
+    if (!row?.bot_id || !row?.chat_id) return undefined
+    return { botId: row.bot_id, chatId: row.chat_id }
+  }
+
   listSessionsByTask(rawChatId: string, rawTaskAnchor: string): CollabTaskSessionRecord[] {
     const chatId = rawChatId.trim()
     const taskAnchor = rawTaskAnchor.trim()

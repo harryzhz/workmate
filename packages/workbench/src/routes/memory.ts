@@ -20,6 +20,7 @@ import { canAccessPeerMemoryEntry } from '../memory-trust.js'
 import { MemoryStateError } from '../storage/memory-repo.js'
 import type { MemorySortBy } from '../storage/memory-search.js'
 import { isPrivilegedConsoleCaller } from './admin-cli-guard.js'
+import { resolveScopedRequestSessionId } from './cli-scope.js'
 import {
   bodyRecord,
   ok,
@@ -125,13 +126,22 @@ interface SessionContextHints {
 }
 
 function resolveMemoryRawSessionId(
+  manager: LarkBridgeManager,
+  auth: ResolvedCallerAuth,
   url: URL,
-  request: { readonly sessionId?: string },
+  request: { readonly sessionId?: string; readonly externalSessionId?: string },
   body?: Record<string, unknown>,
 ): string | undefined {
+  const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
   const bodySessionId =
     body && typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined
-  return bodySessionId || url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+  const querySessionId = url.searchParams.get('sessionId')?.trim() || undefined
+  return resolveScopedRequestSessionId(
+    request,
+    bodySessionId,
+    { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+    querySessionId,
+  )
 }
 
 function resolveSessionContextHints(
@@ -362,7 +372,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,
         actionLabel: '读取记忆',
@@ -448,7 +458,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,
         actionLabel: '读取记忆统计',
@@ -474,7 +484,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
         actionLabel: '核验记忆',
@@ -525,7 +535,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,
         actionLabel: '读取记忆',
@@ -590,7 +600,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
         actionLabel: '写入记忆',
@@ -675,7 +685,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
         actionLabel: '修改记忆',
@@ -778,7 +788,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request, body),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request, body),
         externalSessionId: request.externalSessionId,
         explicitBotId: typeof body.botId === 'string' ? body.botId : undefined,
         actionLabel: '纠偏记忆',
@@ -903,7 +913,7 @@ export const memoryRoutes: readonly LarkRouteDefinition[] = [
         manager,
         auth,
         requestSessionId: request.sessionId,
-        rawSessionId: resolveMemoryRawSessionId(url, request),
+        rawSessionId: resolveMemoryRawSessionId(manager, auth, url, request),
         externalSessionId: request.externalSessionId,
         explicitBotId: url.searchParams.get('botId') ?? undefined,
         actionLabel: '删除或归档记忆',

@@ -52,7 +52,7 @@
     "dist/runtimes.js",
     "dist/client.js",
     "dist/workmate.mjs",
-    "skills/workmate/SKILL.md",
+    "skills/workmate/",
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",

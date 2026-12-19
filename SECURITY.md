@@ -18,12 +18,13 @@ WorkMate 是运行在用户本地宿主机的独立数字伙伴工作台（基�
     1. 触发来源必须为人类直接交互（`p2p` / `mention` / `active-thread`），严禁旁听监听（`listener`）、代答（`substitute`）、多智能体协作（`peer-collab` / `peer-ask`）或后台定时/提醒任务触发；
     2. 当轮及合批合并队列内**所有**消息发起人均为人类用户且全部属于该数字伙伴的 `adminUsers`（防合批搭便车）；
     3. **高危与敏感权限变更强制飞书审批卡片（1A）**：删除数字伙伴、删除运行时配置、硬删除记忆、轮换只读链接密钥、排空入站（`/lifecycle/drain`）、插件热更新（`/plugins/update` 及 `/plugins/update/force`）、修改 `adminCliControlEnabled` / `adminUsers`、关闭态单字段 Bootstrap 开启，以及注册/修改/移除 `mode: "plugin"` 可执行身份插件时，后端强制向管理员发出飞书交互审批卡片（仅 `allowed-once` 放行，拒绝或超时返回 `403`）；
-    4. **防自批与防自答护栏**：`POST /approvals/:id/decide` 开放给管理员 CLI 时，强制禁止审批当前会话自身发起的审批单，或任何 `console-admin:*` / `workmate_identity_*` 受保护审批单（返回 `403 admin_cli_self_approval_forbidden`）；`POST /questions/:id/answer` 强制禁止回答当前会话自身挂起的交互提问（返回 `403 admin_cli_self_answer_forbidden`）。
+    4. **审批单禁代批、脱敏与防自答护栏**：`POST /approvals/:id/decide` 全面禁止会话内 LLM（含管理员 CLI 会话）代人类审批任何高危操作单（统一返回 `403 admin_cli_approval_decide_forbidden`，仅人类可在飞书交互卡片、Web 控制台或宿主机终端确认）；`GET /runtime-profiles` 与 `GET /identity/config` 对会话内管理员 CLI 自动掩码 `env`/`extraEnv` 敏感值；`POST /questions/:id/answer` 强制禁止回答当前会话自身挂起的交互提问（返回 `403 admin_cli_self_answer_forbidden`）。
+    5. **外置运行时防裸 `sessionId` 冒用与受限作用域隔离**：已绑定 `external_session_links` 的外置运行时会话调用 CLI 时，必须携带匹配的外部会话标识（`x-workmate-external-session-id` / `ext:`）或有效的 Per-Session HMAC 证明（`x-workmate-session-proof`），否则 fail-closed 返回 `403 session_proof_required` / `403 session_proof_invalid`；普通受限 CLI 会话对 `/agent/send`、`/agent/history`、`/agent/messages/:id` 及 `/bindings`、`/reminders`、`/topics`、`/events`、`/groups` 等只读列表强制按所属数字伙伴/群聊作用域裁剪与拦截。
 - **鉴权与会话接管边界**：
   - `/api/workmate/*` 与 `/api/workmate-rpc` 默认 fail-closed，必须通过宿主 `ctx.connection.admit(req)` 或本地受限 CLI / Operator Bearer Token 鉴权，写操作额外执行同源（Origin/Host）校验。
   - 桌面端会话打开通道（`/api/workmate/desktop/*`）永远严格限定为 Owner 会话访问；控制台一次性登录签发接口（`/api/workmate/console-login/issue`）限定 Owner 会话或纯宿主机终端，严禁向 Agent 会话签发；本地目录浏览（`/api/workmate/fs/dirs`）、审批/提问裁决（附防自批/防自答护栏）与提醒审批（`/api/workmate/reminders/:id/approve`）面向 `console_admin`（Owner、宿主机终端与已授权管理员 CLI）开放。
   - **纯 loopback（本机访问）**：`/api/workmate/open` 使用进程级 32 字节随机密钥签发的 HMAC-SHA256 票据完成同源 Owner 跳转，绝不向群聊消息泄露主 `launchToken`。
-  - **非 loopback（局域网 / 服务器 / 反向代理）**：`/api/workmate/open` 绝不签发 `launchToken`。已认证的 Owner 点击后直接跳转进入完整会话；未登录的群成员仅在持有对应会话的有效 HMAC 票据且开启「允许群成员只读查看」时，通过只读隔离策略进入单会话只读视图，管理员可随时在控制台一键重置签名密钥令历史链接立即失效。
+  - **非 loopback（局域网 / 服务器 / 反向代理）**：`/api/workmate/open` 绝不签发 `launchToken`。已认证的 Owner 点击后直接跳转进入完整会话；未登录的群成员仅在持有对应会话的有效 `v2` HMAC 票据（默认 30 天 TTL，过期自动拒收，群顶栏任务看板标签页剩余不足 7 天自动续期）且开启「允许群成员只读查看」时，通过只读隔离策略进入单会话只读视图，管理员可随时在控制台一键重置签名密钥令历史链接立即失效。
   - **群内指令、私聊豁免与卡片按钮权限**：群聊内 `/agent`（修改本群独立运行时 / `inherit` 恢复默认）、`/model`（修改本群默认模型）、`/cot`、`/admin-cli` 与提醒事项卡片按钮均 fail-closed 限定数字伙伴 `adminUsers` 中的人类管理员；`adminUsers` 私聊豁免 `allowedUsers` 白名单，且在 `p2pEnabled: false` 时保留 `/console` 与 `/admin-cli` 防反锁入口。
   - **控制台一次性登录指令（`/console`）**：仅允许 `bot.adminUsers` 中的人类管理员触发，签发进程内存态 **2 分钟有效、单次使用** 的 256-bit 不透明登录码，群内触发时仅通过私聊发送给该管理员，`GET`/`HEAD` 仅渲染确认页而不消耗凭据，仅在同源 `POST` 确认时原子消费并换取 30 天 `SameSite=Strict` Owner Cookie。
 

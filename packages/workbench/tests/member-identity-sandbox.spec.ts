@@ -1168,7 +1168,7 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
         shimsDir: shimsReport.shimsDir,
         platform: 'darwin',
       })
-      expect(shimFile.content).toContain('_identity-shim "demo-tool"')
+      expect(shimFile.content).toContain("_identity-shim 'demo-tool'")
 
       // 1) Authorized member Alice runs `demo-tool hello` via PATH shim
       executingTurns.set('sess-alice', {

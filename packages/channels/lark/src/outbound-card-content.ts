@@ -1,0 +1,355 @@
+import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
+
+export const OUTBOUND_CARD_TEXT_MAX_CHARS = 16_000
+export const DEFAULT_IN_MEMORY_OUTBOUND_CARD_CACHE_SIZE = 500
+
+export interface OutboundMessageContentRecord {
+  readonly messageId: string
+  readonly botId?: string
+  readonly chatId?: string
+  readonly text: string
+  readonly updatedAtMs: number
+}
+
+export interface OutboundMessageContentStore {
+  record(entry: OutboundMessageContentRecord): void
+  getMany(messageIds: readonly string[]): ReadonlyMap<string, string>
+}
+
+const PLACEHOLDER_LINE_PATTERNS: readonly RegExp[] = [
+  /^请升级(?:到|至)最新版本(?:客户端)?[，,\s]*(?:以)?查看(?:内容|此消息)[。.!！]?$/,
+  /^please\s+(?:upgrade|update)\s+to\s+the\s+latest\s+version(?:\s+of\s+[^.!]+)?\s+to\s+view(?:\s+(?:this|the))?\s+(?:content|message)[.!]?$/i,
+  /^\[interactive\]$/i,
+]
+
+const PURE_SEPARATOR_PATTERN = /^[-*_─═—·•\s]{3,}$/
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return value as Record<string, unknown>
+}
+
+function isPlaceholderLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed) return true
+  if (trimmed === FEISHU_CARD_FALLBACK_TEXT) return true
+  return PLACEHOLDER_LINE_PATTERNS.some((pattern) => pattern.test(trimmed))
+}
+
+/**
+ * Detects Feishu OpenAPI fallback placeholder text returned when querying
+ * Schema 2.0 interactive cards via `im.v1.message.list` / `im.v1.message.get`.
+ */
+export function isFeishuCardPlaceholderText(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return true
+  if (isPlaceholderLine(trimmed)) return true
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (lines.length === 0) return true
+
+  let hasPlaceholderLine = false
+  let nonPlaceholderLines = 0
+  for (const line of lines) {
+    if (isPlaceholderLine(line)) {
+      hasPlaceholderLine = true
+    } else {
+      nonPlaceholderLines += 1
+    }
+  }
+  // Feishu sometimes echoes only the card header title followed by the upgrade notice.
+  return hasPlaceholderLine && nonPlaceholderLines <= 1
+}
+
+function extractTextObject(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  const rec = asRecord(value)
+  if (!rec) return ''
+  if (typeof rec.content === 'string' && rec.content.trim()) return rec.content.trim()
+  if (typeof rec.text === 'string' && rec.text.trim()) return rec.text.trim()
+  return ''
+}
+
+function pushFragment(chunks: string[], raw: string): void {
+  const normalized = raw.replace(/\r\n/g, '\n').trim()
+  if (!normalized) return
+  if (PURE_SEPARATOR_PATTERN.test(normalized)) return
+  if (isPlaceholderLine(normalized)) return
+  if (normalized === '(空回复)') return
+  if (chunks[chunks.length - 1] === normalized) return
+  chunks.push(normalized)
+}
+
+function collectElementFragments(node: unknown, chunks: string[]): void {
+  if (!node) return
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectElementFragments(item, chunks)
+    }
+    return
+  }
+  const rec = asRecord(node)
+  if (!rec) return
+
+  const tag = typeof rec.tag === 'string' ? rec.tag.trim().toLowerCase() : ''
+
+  if (
+    tag === 'hr' ||
+    tag === 'img' ||
+    tag === 'button' ||
+    tag === 'action' ||
+    tag === 'input' ||
+    tag === 'select_static' ||
+    tag === 'select_person' ||
+    tag === 'multi_select_static' ||
+    tag === 'date_picker' ||
+    tag === 'picker_time' ||
+    tag === 'picker_datetime' ||
+    tag === 'overflow' ||
+    tag === 'checker'
+  ) {
+    return
+  }
+
+  if (tag === 'markdown') {
+    if (typeof rec.content === 'string') {
+      pushFragment(chunks, rec.content)
+    }
+    return
+  }
+
+  if (tag === 'plain_text' || tag === 'lark_md') {
+    pushFragment(chunks, extractTextObject(rec))
+    return
+  }
+
+  if (tag === 'div') {
+    pushFragment(chunks, extractTextObject(rec.text))
+    if (Array.isArray(rec.fields)) {
+      for (const field of rec.fields) {
+        const fieldRec = asRecord(field)
+        if (fieldRec) {
+          pushFragment(chunks, extractTextObject(fieldRec.text))
+        }
+      }
+    }
+    return
+  }
+
+  if (tag === 'note') {
+    if (Array.isArray(rec.elements)) {
+      const noteParts: string[] = []
+      collectElementFragments(rec.elements, noteParts)
+      if (noteParts.length > 0) {
+        pushFragment(chunks, noteParts.join(' '))
+      }
+    }
+    return
+  }
+
+  if (tag === 'column_set') {
+    if (Array.isArray(rec.columns)) {
+      for (const col of rec.columns) {
+        const colRec = asRecord(col)
+        if (colRec && Array.isArray(colRec.elements)) {
+          collectElementFragments(colRec.elements, chunks)
+        }
+      }
+    }
+    return
+  }
+
+  if (tag === 'collapsible_panel') {
+    const headerRec = asRecord(rec.header)
+    if (headerRec) {
+      const panelTitle = extractTextObject(headerRec.title)
+      if (panelTitle) {
+        pushFragment(chunks, panelTitle)
+      }
+    }
+    if (Array.isArray(rec.elements)) {
+      collectElementFragments(rec.elements, chunks)
+    }
+    return
+  }
+
+  if (tag === 'column' || tag === 'form' || tag === 'interactive_container') {
+    if (Array.isArray(rec.elements)) {
+      collectElementFragments(rec.elements, chunks)
+    }
+    return
+  }
+
+  // Fallback for Schema 1.0 or custom nested containers
+  if (typeof rec.content === 'string') {
+    pushFragment(chunks, rec.content)
+  } else if (typeof rec.text === 'string') {
+    pushFragment(chunks, rec.text)
+  } else if (rec.text && typeof rec.text === 'object') {
+    pushFragment(chunks, extractTextObject(rec.text))
+  }
+  if (Array.isArray(rec.elements)) {
+    collectElementFragments(rec.elements, chunks)
+  }
+}
+
+/**
+ * Extracts readable Markdown text from an outbound Feishu interactive card JSON
+ * payload (supporting both Schema 2.0 `body.elements` and Schema 1.0 `elements`).
+ * Returns an empty string on malformed or non-card inputs.
+ */
+export function extractInteractiveCardMarkdown(rawCardContent: string): string {
+  if (!rawCardContent || typeof rawCardContent !== 'string') return ''
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawCardContent)
+  } catch {
+    return ''
+  }
+  const card = asRecord(parsed)
+  if (!card) return ''
+
+  const chunks: string[] = []
+
+  const header = asRecord(card.header)
+  if (header) {
+    const title = extractTextObject(header.title)
+    if (title) pushFragment(chunks, title)
+    const subtitle = extractTextObject(header.subtitle)
+    if (subtitle) pushFragment(chunks, subtitle)
+  }
+
+  const body = asRecord(card.body)
+  if (body && Array.isArray(body.elements)) {
+    collectElementFragments(body.elements, chunks)
+  }
+  if (Array.isArray(card.elements)) {
+    collectElementFragments(card.elements, chunks)
+  }
+
+  const joined = chunks
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+
+  if (!joined) return ''
+  if (joined.length <= OUTBOUND_CARD_TEXT_MAX_CHARS) return joined
+  return `${joined.slice(0, OUTBOUND_CARD_TEXT_MAX_CHARS - 1)}…`
+}
+
+/**
+ * Bounded in-memory LRU fallback store for outbound interactive card contents
+ * (used when callers do not inject a persistent SQLite-backed repository).
+ */
+export class InMemoryOutboundMessageContentStore implements OutboundMessageContentStore {
+  private readonly entries = new Map<string, string>()
+  private readonly maxEntries: number
+
+  constructor(maxEntries = DEFAULT_IN_MEMORY_OUTBOUND_CARD_CACHE_SIZE) {
+    this.maxEntries = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : 500
+  }
+
+  record(entry: OutboundMessageContentRecord): void {
+    const messageId = entry.messageId?.trim()
+    const rawText = entry.text?.trim()
+    if (!messageId || !rawText) return
+    const text =
+      rawText.length <= OUTBOUND_CARD_TEXT_MAX_CHARS
+        ? rawText
+        : `${rawText.slice(0, OUTBOUND_CARD_TEXT_MAX_CHARS - 1)}…`
+    this.entries.delete(messageId)
+    this.entries.set(messageId, text)
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value
+      if (oldest === undefined) break
+      this.entries.delete(oldest)
+    }
+  }
+
+  getMany(messageIds: readonly string[]): ReadonlyMap<string, string> {
+    const result = new Map<string, string>()
+    for (const rawId of messageIds) {
+      const id = rawId?.trim()
+      if (!id || result.has(id)) continue
+      const cached = this.entries.get(id)
+      if (cached !== undefined) {
+        // Refresh LRU position on hit
+        this.entries.delete(id)
+        this.entries.set(id, cached)
+        result.set(id, cached)
+      }
+    }
+    return result
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+}
+
+export function recordOutboundCardMessage(
+  store: OutboundMessageContentStore,
+  input: {
+    readonly messageId?: string
+    readonly botId: string
+    readonly chatId?: string
+    readonly rawCardContent: string
+    readonly onWarn?: (message: string) => void
+  },
+): void {
+  const cleanId = input.messageId?.trim()
+  if (!cleanId) return
+  const text = extractInteractiveCardMarkdown(input.rawCardContent)
+  if (!text) return
+  try {
+    store.record({
+      messageId: cleanId,
+      botId: input.botId,
+      ...(input.chatId ? { chatId: input.chatId } : {}),
+      text,
+      updatedAtMs: Date.now(),
+    })
+  } catch (err) {
+    // Non-critical cache write: degrade gracefully so message delivery never fails.
+    input.onWarn?.(
+      `recordOutboundCardContent(${cleanId}) failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
+
+export function backfillInteractiveHistoryMessages<
+  T extends { readonly messageId: string; readonly msgType: string; readonly text: string },
+>(
+  messages: readonly T[],
+  store: OutboundMessageContentStore,
+  onWarn?: (message: string) => void,
+): T[] {
+  const missingIds: string[] = []
+  for (const msg of messages) {
+    if (msg.msgType === 'interactive' && msg.messageId && isFeishuCardPlaceholderText(msg.text)) {
+      missingIds.push(msg.messageId)
+    }
+  }
+  if (missingIds.length === 0) return [...messages]
+  let cached: ReadonlyMap<string, string>
+  try {
+    cached = store.getMany(missingIds)
+  } catch (err) {
+    // Non-critical cache lookup: degrade gracefully to Feishu's original text.
+    onWarn?.(
+      `backfillInteractiveMessages failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return [...messages]
+  }
+  if (cached.size === 0) return [...messages]
+  return messages.map((msg) => {
+    if (msg.msgType !== 'interactive' || !msg.messageId || !isFeishuCardPlaceholderText(msg.text)) {
+      return msg
+    }
+    const resolved = cached.get(msg.messageId)
+    return resolved ? { ...msg, text: resolved } : msg
+  })
+}

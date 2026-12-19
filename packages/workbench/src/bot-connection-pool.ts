@@ -190,7 +190,14 @@ export class BotConnectionPool {
   }
 
   transportFor(bot: LarkBotConfig): LarkBotTransport {
-    return this.transports.get(bot.id)?.transport ?? new LarkBotTransport(bot, { onMessage: () => {} })
+    return (
+      this.transports.get(bot.id)?.transport ??
+      new LarkBotTransport(
+        bot,
+        { onMessage: () => {} },
+        { outboundMessageStore: this.host.store.outboundCardRepo },
+      )
+    )
   }
 
   getDiagnosticsSnapshot(botId: string): TransportDiagnosticsSnapshot | undefined {
@@ -1185,8 +1192,10 @@ export class BotConnectionPool {
     }
     if (this.host.isDisposed()) return
 
-    const transport: LarkBotTransport = new LarkBotTransport(bot, {
-      onMessage: (msg) => this.host.onInboundMessage(bot.id, transport, msg),
+    const transport: LarkBotTransport = new LarkBotTransport(
+      bot,
+      {
+        onMessage: (msg) => this.host.onInboundMessage(bot.id, transport, msg),
       onMessageRecalled: (event) => this.host.onMessageRecalled?.(bot.id, transport, event),
       onMessageReactionCreated: (event) =>
         this.host.onMessageReactionCreated?.(bot.id, transport, event),
@@ -1268,7 +1277,7 @@ export class BotConnectionPool {
         this.host.ctx.logger[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info'](
           `[workmate] ${message}`,
         ),
-    })
+    }, { outboundMessageStore: this.host.store.outboundCardRepo })
 
     this.transports.set(bot.id, { config: bot, transport })
     try {

@@ -166,7 +166,28 @@ export async function handleRuntimeCommand({
       const existing = (listed.profiles || []).find((p) => p.id === profileId)
       const jsonPatch = (await readJsonPatchFromFlags(flags, readPipedStdin)) ?? {}
       const flagPatch = buildProfilePatchFromFlags(flags)
-      const payload = deepMergePatch(deepMergePatch(existing || {}, jsonPatch), flagPatch)
+      const sanitizedExisting = existing ? { ...existing } : {}
+      delete sanitizedExisting.hasSecret
+      if (sanitizedExisting.env && typeof sanitizedExisting.env === 'object') {
+        const unmaskedEnv = {}
+        let sawMaskedEntry = false
+        for (const [k, v] of Object.entries(sanitizedExisting.env)) {
+          if (v === '***') {
+            sawMaskedEntry = true
+          } else {
+            unmaskedEnv[k] = v
+          }
+        }
+        const userTouchedEnv =
+          (jsonPatch.env && typeof jsonPatch.env === 'object') ||
+          (flagPatch.env && typeof flagPatch.env === 'object')
+        if (Object.keys(unmaskedEnv).length > 0) {
+          sanitizedExisting.env = unmaskedEnv
+        } else if (sawMaskedEntry || !userTouchedEnv) {
+          delete sanitizedExisting.env
+        }
+      }
+      const payload = deepMergePatch(deepMergePatch(sanitizedExisting, jsonPatch), flagPatch)
       payload.id = profileId
       payload.runtimeId = runtimeId
       if (flags['dry-run']) {

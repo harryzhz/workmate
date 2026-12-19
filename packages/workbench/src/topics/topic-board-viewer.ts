@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   buildFeishuThreadAppLink,
@@ -11,13 +10,18 @@ import {
   type TopicStatus,
 } from '@workmate/channel-lark'
 import {
-  encodeBase64Url,
   matchesAnyAllowedAuthority,
   sendPlainText,
   singleHeader,
 } from '../http-navigation-guard.js'
 import { isLoopbackOrigin } from '../session-handoff.js'
-import type { LarkSessionViewerService } from '../session-viewer.js'
+import {
+  parseViewerTicketV2ExpiryMs,
+  signScopedViewerTicketV2,
+  verifyScopedViewerTicketV2,
+  type LarkSessionViewerService,
+  type ViewerTicketSignOptions,
+} from '../session-viewer.js'
 import type { LarkBridgeStore } from '../store.js'
 import {
   renderChatBoardErrorHtml,
@@ -28,8 +32,7 @@ import {
 
 export const WORKMATE_CHAT_BOARD_PATH = '/workmate/chat-board'
 export const WORKMATE_PUBLIC_CHAT_BOARD_API_PATH = '/api/workmate/public/chat-board'
-
-const BOARD_TICKET_DOMAIN = 'lark-topic-board:v1:'
+export const BOARD_TICKET_DOMAIN = 'lark-topic-board:v1:'
 const HEADER_BOARD_TICKET = 'x-workmate-board-ticket'
 const MAX_PUBLIC_BOARD_LIMIT = 100
 const DEFAULT_PUBLIC_BOARD_LIMIT = 50
@@ -80,23 +83,24 @@ export class TopicBoardViewerService {
     private readonly getSessionViewer?: () => LarkSessionViewerService | undefined,
   ) {}
 
-  signTicket(chatId: string): string {
+  signTicket(chatId: string, options?: ViewerTicketSignOptions): string {
     const clean = chatId.trim()
     const secret = this.store.getViewerTicketSecret()
-    return encodeBase64Url(
-      createHmac('sha256', secret).update(`${BOARD_TICKET_DOMAIN}${clean}`, 'utf8').digest(),
-    )
+    return signScopedViewerTicketV2(secret, BOARD_TICKET_DOMAIN, clean, options)
   }
 
-  verifyTicket(chatId: string, ticket: string): boolean {
+  parseTicketExpiryMs(ticket: string): number | undefined {
+    return parseViewerTicketV2ExpiryMs(ticket)
+  }
+
+  verifyTicket(chatId: string, ticket: string, nowMs = Date.now()): boolean {
     const cleanChat = chatId.trim()
     const cleanTicket = ticket.trim()
     if (!cleanChat || !cleanTicket || cleanChat.length > 128 || /[\r\n]/.test(cleanChat)) {
       return false
     }
-    const expected = Buffer.from(this.signTicket(cleanChat), 'utf8')
-    const candidate = Buffer.from(cleanTicket, 'utf8')
-    return expected.byteLength === candidate.byteLength && timingSafeEqual(expected, candidate)
+    const secret = this.store.getViewerTicketSecret()
+    return verifyScopedViewerTicketV2(secret, BOARD_TICKET_DOMAIN, cleanChat, cleanTicket, nowMs)
   }
 
   /**
@@ -104,13 +108,17 @@ export class TopicBoardViewerService {
    * Returns `undefined` for loopback or empty origins so `localhost` / `127.0.0.1`
    * links are never leaked to group chats.
    */
-  buildBoardUrl(baseOrigin: string, chatId: string): string | undefined {
+  buildBoardUrl(
+    baseOrigin: string,
+    chatId: string,
+    options?: ViewerTicketSignOptions,
+  ): string | undefined {
     const cleanOrigin = baseOrigin.trim().replace(/\/+$/, '')
     const cleanChat = chatId.trim()
     if (!cleanOrigin || !cleanChat || isLoopbackOrigin(cleanOrigin)) {
       return undefined
     }
-    const ticket = this.signTicket(cleanChat)
+    const ticket = this.signTicket(cleanChat, options)
     return `${cleanOrigin}${WORKMATE_CHAT_BOARD_PATH}?chat=${encodeURIComponent(cleanChat)}&ticket=${encodeURIComponent(ticket)}`
   }
 

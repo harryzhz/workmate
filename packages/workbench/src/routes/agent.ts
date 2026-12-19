@@ -4,6 +4,15 @@ import {
 } from '../agent-tool-facade.js'
 import type { ScheduleCreateInputLike } from '../schedule-notifier.js'
 import { isPrivilegedConsoleCaller } from './admin-cli-guard.js'
+import {
+  assertCliHistoryScope,
+  assertCliMessageScopeAfter,
+  assertCliMessageScopeBefore,
+  assertCliSendReplyTargetScope,
+  assertCliSendScope,
+  resolveCliCallerScope,
+  resolveScopedRequestSessionId,
+} from './cli-scope.js'
 import type { LarkScheduleDeliveryMode, LarkScheduleNotifyOn } from '../types.js'
 import {
   UPLOAD_MAX_BODY_BYTES,
@@ -17,9 +26,14 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/agent/context',
     policy: 'owner_or_cli',
-    handler: ({ manager, url, request }) => {
+    handler: ({ manager, url, request, auth }) => {
       const extSessionId = request.externalSessionId?.trim() || undefined
-      const sessionId = url.searchParams.get('sessionId') ?? undefined
+      const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
+      const sessionId = resolveScopedRequestSessionId(
+        request,
+        url.searchParams.get('sessionId') ?? undefined,
+        { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+      )
       const resolved = extSessionId
         ? manager.resolveAgentContext(sessionId, extSessionId)
         : manager.resolveAgentContext(sessionId)
@@ -31,10 +45,24 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     pattern: '/agent/send',
     policy: 'owner_or_cli',
     maxBodyBytes: UPLOAD_MAX_BODY_BYTES,
-    handler: async ({ manager, request }) => {
+    handler: async ({ manager, request, auth }) => {
       const extSessionId = request.externalSessionId?.trim() || undefined
       const body = bodyRecord(request.body) as unknown as AgentCliSendInput
-      const sendInput = extSessionId ? { ...body, externalSessionId: extSessionId } : body
+      const scope = resolveCliCallerScope(manager, request, auth, {
+        ...(typeof body.sessionId === 'string' ? { rawSessionId: body.sessionId } : {}),
+      })
+      assertCliSendScope(scope, body)
+      await assertCliSendReplyTargetScope(manager, scope, body)
+      const effectiveSessionId = resolveScopedRequestSessionId(
+        request,
+        typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        { isPrivileged: scope.isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+      )
+      const sendInput: AgentCliSendInput = {
+        ...body,
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+        ...(extSessionId ? { externalSessionId: extSessionId } : {}),
+      }
       const result = await manager.agentSend(sendInput)
       return ok({ ok: true, ...result })
     },
@@ -43,15 +71,20 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     method: 'POST',
     pattern: '/agent/silence',
     policy: 'owner_or_cli',
-    handler: ({ manager, request }) => {
+    handler: ({ manager, request, auth }) => {
       const extSessionId = request.externalSessionId?.trim() || undefined
       const body = bodyRecord(request.body) as {
         sessionId?: string
         reason?: string
         force?: unknown
       }
+      const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
+      const effectiveSessionId = resolveScopedRequestSessionId(request, body.sessionId, {
+        isPrivileged,
+        isCliAuthenticated: auth.isCliAuthenticated,
+      })
       const result = manager.agentSilenceTurn({
-        ...(body.sessionId ? { sessionId: body.sessionId } : {}),
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
         ...(body.reason ? { reason: body.reason } : {}),
         ...(body.force === true ? { force: true } : {}),
@@ -217,13 +250,24 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/agent/history',
     policy: 'owner_or_cli',
-    handler: async ({ manager, url, request }) => {
+    handler: async ({ manager, url, request, auth }) => {
       const extSessionId = request.externalSessionId?.trim() || undefined
-      const sessionId = url.searchParams.get('sessionId') ?? undefined
+      const querySessionId = url.searchParams.get('sessionId') ?? undefined
       const botId = url.searchParams.get('botId') ?? undefined
       const chatId = url.searchParams.get('chatId') ?? undefined
       const threadId = url.searchParams.get('threadId') ?? undefined
       const limit = url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined
+      const scope = resolveCliCallerScope(manager, request, auth, {
+        ...(querySessionId ? { rawSessionId: querySessionId } : {}),
+      })
+      assertCliHistoryScope(scope, {
+        ...(botId ? { botId } : {}),
+        ...(chatId ? { chatId } : {}),
+      })
+      const sessionId = resolveScopedRequestSessionId(request, querySessionId, {
+        isPrivileged: scope.isPrivileged,
+        isCliAuthenticated: auth.isCliAuthenticated,
+      })
       const result = await manager.agentHistory({
         ...(sessionId ? { sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
@@ -239,12 +283,20 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/agent/messages/:messageId',
     policy: 'owner_or_cli',
-    handler: async ({ manager, url, request, params }) => {
+    handler: async ({ manager, url, request, params, auth }) => {
       const extSessionId = request.externalSessionId?.trim() || undefined
-      const sessionId = url.searchParams.get('sessionId') ?? undefined
+      const querySessionId = url.searchParams.get('sessionId') ?? undefined
       const botId = url.searchParams.get('botId') ?? undefined
       const downloadResources = url.searchParams.get('download') === '1'
       const includeRaw = url.searchParams.get('raw') === '1'
+      const scope = resolveCliCallerScope(manager, request, auth, {
+        ...(querySessionId ? { rawSessionId: querySessionId } : {}),
+      })
+      assertCliMessageScopeBefore(scope, botId)
+      const sessionId = resolveScopedRequestSessionId(request, querySessionId, {
+        isPrivileged: scope.isPrivileged,
+        isCliAuthenticated: auth.isCliAuthenticated,
+      })
       const detail = await manager.agentGetMessage({
         ...(sessionId ? { sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
@@ -253,6 +305,7 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
         downloadResources,
         includeRaw,
       })
+      assertCliMessageScopeAfter(scope, detail)
       if (!detail) {
         return ok({ ok: false, error: 'message_not_found' }, 404)
       }
@@ -295,7 +348,11 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
       if (!body.title?.trim() || !body.prompt?.trim() || !body.timing) {
         return ok({ ok: false, error: 'title, prompt and timing are required' }, 400)
       }
-      const sessionId = body.sessionId?.trim() || request.sessionId?.trim() || undefined
+      const sessionId = resolveScopedRequestSessionId(
+        request,
+        typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+      )
       const created = await manager.agentCreateSchedule({
         ...(sessionId ? { sessionId } : {}),
         ...(extSessionId ? { externalSessionId: extSessionId } : {}),
@@ -374,11 +431,12 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
           400,
         )
       }
-      const rawSessionId =
-        (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
-        url.searchParams.get('sessionId')?.trim() ||
-        request.sessionId?.trim() ||
-        undefined
+      const rawSessionId = resolveScopedRequestSessionId(
+        request,
+        typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+        url.searchParams.get('sessionId') ?? undefined,
+      )
       const hasRuleUpdates =
         typeof body.title === 'string' ||
         typeof body.prompt === 'string' ||
@@ -430,8 +488,11 @@ export const agentRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli_no_operator',
     handler: async ({ manager, request, params, auth, url }) => {
       const isPrivileged = isPrivilegedConsoleCaller(manager, request, auth)
-      const rawSessionId =
-        url.searchParams.get('sessionId')?.trim() || request.sessionId?.trim() || undefined
+      const rawSessionId = resolveScopedRequestSessionId(
+        request,
+        url.searchParams.get('sessionId') ?? undefined,
+        { isPrivileged, isCliAuthenticated: auth.isCliAuthenticated },
+      )
       const deleted = await manager.agentDeleteSchedule(params.scheduleId!, {
         ...(rawSessionId ? { sessionId: rawSessionId } : {}),
         ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),

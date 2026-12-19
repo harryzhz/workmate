@@ -1,9 +1,11 @@
 import { parseIntOption } from './cli-utils.mjs'
+import { formatSessionListCompact } from './compact-output.mjs'
 
 const SESSION_HELP = `用法：workmate session <子命令> [选项]
 
 子命令：
-  list [--bot <botId>]                      列出活跃会话绑定、Dreaming 会话与分流会话
+  list [--bot <botId>] [--include-internal] [--compact]
+                                            列出活跃会话绑定（默认省略 dream/triage 内部记录）
   preview <sessionId> [--max-events <n>]    预览会话消息与执行轨迹
   collab list [--team <id>] [--chat <id>] [--bot <id>] [--status active|all] [--window 24h|7d|30d|90d] [--q <关键词>] [--limit <n>]
                                             列出多智能体协作任务聚合列表
@@ -35,15 +37,38 @@ export async function handleSessionCommand({
   if (sub === 'list') {
     const data = await apiRequest(endpoint, 'GET', '/bindings')
     const botId = flags.bot ? String(flags.bot).trim() : ''
-    if (!botId) {
-      printJson(data)
+    const includeInternal = Boolean(flags['include-internal'])
+    const rawBindings = Array.isArray(data.bindings) ? data.bindings : []
+    const rawDream = Array.isArray(data.dreamSessions) ? data.dreamSessions : []
+    const rawTriage = Array.isArray(data.triageSessions) ? data.triageSessions : []
+    const bindings = botId ? rawBindings.filter((b) => b.botId === botId) : rawBindings
+    const dreamSessions = botId ? rawDream.filter((s) => s.botId === botId) : rawDream
+    const triageSessions = botId ? rawTriage.filter((s) => s.botId === botId) : rawTriage
+
+    if (flags.compact) {
+      process.stdout.write(
+        formatSessionListCompact({
+          sessions: bindings,
+          dreamCount: dreamSessions.length,
+          triageCount: triageSessions.length,
+          includeInternal,
+          dreamSessions,
+          triageSessions,
+        }),
+      )
       return
     }
+
     printJson({
-      ...data,
-      bindings: (data.bindings || []).filter((b) => b.botId === botId),
-      dreamSessions: (data.dreamSessions || []).filter((s) => s.botId === botId),
-      triageSessions: (data.triageSessions || []).filter((s) => s.botId === botId),
+      ok: data.ok !== false,
+      sessions: bindings,
+      bindings,
+      dreamCount: dreamSessions.length,
+      triageCount: triageSessions.length,
+      ...(includeInternal ? { dreamSessions, triageSessions } : {}),
+      ...(Array.isArray(data.archivedSessionIds)
+        ? { archivedSessionIds: data.archivedSessionIds }
+        : {}),
     })
     return
   }

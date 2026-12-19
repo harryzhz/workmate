@@ -10,6 +10,10 @@ import {
   resolveAdminCliIdentityPluginConfigPatchApproval,
   resolveAdminCliIdentityPluginUpsertApproval,
 } from './admin-cli-guard.js'
+import {
+  maskIdentityConfigForAdminCli,
+  maskIdentityToolForAdminCli,
+} from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
 
 function parseAuditOutcome(raw: string | null): IdentityAuditOutcome | undefined {
@@ -106,14 +110,16 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
     method: 'GET',
     pattern: '/identity/config',
     policy: 'console_admin',
-    handler: ({ manager }) =>
-      ok({
+    handler: ({ manager, auth }) => {
+      const rawConfig = manager.identity.getConfig()
+      return ok({
         ok: true,
-        config: manager.identity.getConfig(),
+        config: auth.isAdminCliSession ? maskIdentityConfigForAdminCli(rawConfig) : rawConfig,
         shimsDir: manager.identity.shimsDir,
         identitiesRoot: manager.identity.identitiesRoot,
         pluginsDir: manager.identity.pluginsRoot,
-      }),
+      })
+    },
   },
   {
     method: 'PUT',
@@ -138,7 +144,13 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
       }
       try {
         const result = manager.identity.updateConfig(body)
-        return ok({ ok: true, ...result })
+        return ok({
+          ok: true,
+          ...result,
+          ...(auth.isAdminCliSession && result.config
+            ? { config: maskIdentityConfigForAdminCli(result.config) }
+            : {}),
+        })
       } catch (err) {
         return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
       }
@@ -217,7 +229,16 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
       }
       try {
         const result = manager.identity.upsertTool(body)
-        return ok({ ok: true, ...result })
+        return ok({
+          ok: true,
+          ...result,
+          ...(auth.isAdminCliSession && result.tool
+            ? { tool: maskIdentityToolForAdminCli(result.tool) }
+            : {}),
+          ...(auth.isAdminCliSession && result.config
+            ? { config: maskIdentityConfigForAdminCli(result.config) }
+            : {}),
+        })
       } catch (err) {
         return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
       }
@@ -231,10 +252,16 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
       toolName: 'workmate_identity_tool_remove',
       reason: `删除成员身份沙箱工具配置 "${params.toolName ?? ''}"`,
     }),
-    handler: ({ manager, params }) => {
+    handler: ({ manager, params, auth }) => {
       try {
         const result = manager.identity.removeTool(decodeURIComponent(params.toolName ?? ''))
-        return ok({ ok: true, ...result })
+        return ok({
+          ok: true,
+          ...result,
+          ...(auth.isAdminCliSession && result.config
+            ? { config: maskIdentityConfigForAdminCli(result.config) }
+            : {}),
+        })
       } catch (err) {
         return ok({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400)
       }
