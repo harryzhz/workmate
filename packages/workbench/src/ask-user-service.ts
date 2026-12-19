@@ -4,7 +4,9 @@ import {
   buildAskUserStatusCard,
   parseAskUserFormSubmission,
   sanitizeAskUserTextForCard,
+  validateRequiredAskUserAnswers,
   type CardActionEvent,
+  type CardActionResult,
   type LarkAskUserAnswer,
   type LarkAskUserAnswerItem,
   type LarkAskUserQuestionItem,
@@ -16,7 +18,6 @@ import {
   formatApprovalClock,
   isOperatorAuthorizedForApproval,
   resolveFeishuApprovalOrigin,
-  type ApprovalCardActionResult,
 } from './approval-policy.js'
 import {
   createCodedQuestionError,
@@ -37,6 +38,7 @@ export {
 export const DEFAULT_ASK_USER_TIMEOUT_MS = 10 * 60_000
 const DEFAULT_CONTINUED_TTL_MS = 30 * 60_000
 const MAX_RECENT_QUESTIONS = 50
+const ASK_SUBMIT_BUTTON_NAME_RE = /^ask_submit_([a-zA-Z0-9_]+)$/
 
 interface UserQuestionServiceLike {
   answer?: (agent: unknown, callId: string, answer: LarkAskUserAnswer) => boolean
@@ -430,11 +432,25 @@ export class FeishuAskUserService {
     record.timer.unref?.()
   }
 
-  async handleCardAction(action: CardActionEvent): Promise<ApprovalCardActionResult | undefined> {
+  async handleCardAction(action: CardActionEvent): Promise<CardActionResult | undefined> {
     const val = action.actionValue
-    if (val.kind !== 'dsh_ask_user') return undefined
-    const questionId = typeof val.questionId === 'string' ? val.questionId.trim() : ''
-    const mode = typeof val.mode === 'string' ? val.mode.trim() : ''
+    let questionId = ''
+    let mode = ''
+    if (val.kind === 'dsh_ask_user') {
+      questionId = typeof val.questionId === 'string' ? val.questionId.trim() : ''
+      mode = typeof val.mode === 'string' ? val.mode.trim() : ''
+    } else if (
+      val.kind === undefined &&
+      typeof action.name === 'string' &&
+      (action.formValue !== undefined || action.inputValue !== undefined)
+    ) {
+      const match = ASK_SUBMIT_BUTTON_NAME_RE.exec(action.name.trim())
+      if (!match?.[1]) return undefined
+      questionId = match[1]
+      mode = 'form'
+    } else {
+      return undefined
+    }
     if (!questionId || !mode) {
       return { toast: '无效的提问卡片回调参数', toastType: 'warning' }
     }
@@ -451,7 +467,18 @@ export class FeishuAskUserService {
               : done.status === 'timed_out'
                 ? '已超时'
                 : '已取消'
-        return { toast: `该提问已结束（${label}）`, toastType: 'info' }
+        return {
+          toast: `该提问已结束（${label}）`,
+          toastType: 'info',
+          card: buildAskUserStatusCard({
+            questions: done.questions,
+            answers: done.answers,
+            status: done.status,
+            ...(done.decidedBy ? { operatorLabel: done.decidedBy } : {}),
+            resolvedAtText: formatApprovalClock(done.resolvedAtMs),
+            ...(done.sessionUrl ? { sessionUrl: done.sessionUrl } : {}),
+          }),
+        }
       }
       return { toast: '该提问已过期或已处理', toastType: 'info' }
     }
@@ -482,7 +509,7 @@ export class FeishuAskUserService {
         return { toast: '该确认必须明确选择允许或拒绝，不支持跳过', toastType: 'warning' }
       }
       const emptyAnswers = record.view.questions.map((q) => ({ id: q.id, selected: [] as string[] }))
-      return this.commitHumanAnswer(record, emptyAnswers, 'skipped', operatorLabel)
+      return this.commitHumanAnswer(record, emptyAnswers, 'skipped', operatorLabel, { syncCard: true })
     }
 
     if (mode === 'quick_option') {
@@ -496,7 +523,7 @@ export class FeishuAskUserService {
       const answers = record.view.questions.map((item) =>
         item.id === q.id ? { id: item.id, selected: [opt.label] } : { id: item.id, selected: [] },
       )
-      return this.commitHumanAnswer(record, answers, 'answered', operatorLabel)
+      return this.commitHumanAnswer(record, answers, 'answered', operatorLabel, { syncCard: true })
     }
 
     if (mode === 'form') {
@@ -510,7 +537,9 @@ export class FeishuAskUserService {
       if (!parsed.ok) {
         return { toast: parsed.error, toastType: 'warning' }
       }
-      return this.commitHumanAnswer(record, parsed.answer.answers, 'answered', operatorLabel)
+      return this.commitHumanAnswer(record, parsed.answer.answers, 'answered', operatorLabel, {
+        syncCard: true,
+      })
     }
 
     return { toast: '不支持的提问交互模式', toastType: 'warning' }
@@ -563,6 +592,10 @@ export class FeishuAskUserService {
         ...(custom ? { custom } : {}),
       })
     }
+    const requiredError = validateRequiredAskUserAnswers(record.view.questions, normalized)
+    if (requiredError) {
+      return { ok: false, error: requiredError }
+    }
     if (!hasAnyAnswer) {
       return { ok: false, error: '请至少选择一个选项或填写自定义回答' }
     }
@@ -574,45 +607,99 @@ export class FeishuAskUserService {
     return { ok: true, ...(resolved ? { item: resolved } : {}) }
   }
 
+  private buildStatusCardForRecord(
+    record: PendingQuestionRecord,
+    status: LarkAskUserResolutionStatus,
+    answers: readonly LarkAskUserAnswerItem[],
+    operatorLabel: string | undefined,
+    resolvedAtMs: number,
+  ): Record<string, unknown> {
+    return buildAskUserStatusCard({
+      questions: record.view.questions,
+      answers,
+      status,
+      ...(operatorLabel ? { operatorLabel } : {}),
+      resolvedAtText: formatApprovalClock(resolvedAtMs),
+      ...(record.view.sessionUrl ? { sessionUrl: record.view.sessionUrl } : {}),
+    })
+  }
+
   private commitHumanAnswer(
     record: PendingQuestionRecord,
     answers: readonly LarkAskUserAnswerItem[],
     status: 'answered' | 'skipped',
     operatorLabel: string,
-  ): ApprovalCardActionResult {
+    options?: { readonly syncCard?: boolean },
+  ): CardActionResult {
+    const syncCard = options?.syncCard === true
     if (record.mode === 'continued' && record.agent && record.waitCallId) {
       const uqSvc = this.host.ctx.get('userQuestions' as never) as UserQuestionServiceLike | undefined
       if (typeof uqSvc?.answer === 'function') {
         try {
           const accepted = uqSvc.answer(record.agent, record.waitCallId, { answers })
           if (!accepted) {
-            this.settlePending(record.view.id, {
+            const settled = this.settlePending(record.view.id, {
               status: 'timed_out',
               answers: [],
               operatorLabel: '会话已结束',
+              skipAsyncPatch: syncCard,
             })
-            return { toast: '该提问已过期，无法继续提交', toastType: 'warning' }
+            return {
+              toast: '该提问已过期，无法继续提交',
+              toastType: 'warning',
+              ...(syncCard && settled
+                ? {
+                    card: this.buildStatusCardForRecord(
+                      record,
+                      'timed_out',
+                      [],
+                      '会话已结束',
+                      settled.resolvedAtMs,
+                    ),
+                  }
+                : {}),
+            }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
-          this.settlePending(record.view.id, {
+          const settled = this.settlePending(record.view.id, {
             status: 'timed_out',
             answers: [],
             operatorLabel: '提交失效',
+            skipAsyncPatch: syncCard,
           })
-          return { toast: `提问已失效：${msg}`, toastType: 'warning' }
+          return {
+            toast: `提问已失效：${msg}`,
+            toastType: 'warning',
+            ...(syncCard && settled
+              ? {
+                  card: this.buildStatusCardForRecord(
+                    record,
+                    'timed_out',
+                    [],
+                    '提交失效',
+                    settled.resolvedAtMs,
+                  ),
+                }
+              : {}),
+          }
         }
       }
     }
 
-    this.settlePending(record.view.id, {
+    const settled = this.settlePending(record.view.id, {
       status,
       answers,
       operatorLabel,
+      skipAsyncPatch: syncCard,
     })
+    const card =
+      syncCard && settled
+        ? this.buildStatusCardForRecord(record, status, answers, operatorLabel, settled.resolvedAtMs)
+        : undefined
     return status === 'skipped'
-      ? { toast: '已跳过本次提问', toastType: 'info' }
-      : { toast: '已提交回答，数字伙伴将继续处理', toastType: 'success' }
+      ? { toast: '已跳过本次提问', toastType: 'info', ...(card ? { card } : {}) }
+      : { toast: '已提交回答，数字伙伴将继续处理', toastType: 'success', ...(card ? { card } : {}) }
   }
 
   private settlePending(
@@ -622,10 +709,11 @@ export class FeishuAskUserService {
       readonly answers: readonly LarkAskUserAnswerItem[]
       readonly operatorLabel?: string
       readonly rejectError?: Error
+      readonly skipAsyncPatch?: boolean
     },
-  ): void {
+  ): { readonly resolvedAtMs: number } | undefined {
     const record = this.pending.get(questionId)
-    if (!record || record.settled) return
+    if (!record || record.settled) return undefined
     record.settled = true
     this.pending.delete(questionId)
     this.host.onHumanWaitChanged?.({
@@ -657,7 +745,7 @@ export class FeishuAskUserService {
       this.recent.length = MAX_RECENT_QUESTIONS
     }
 
-    if (record.cardMessageId) {
+    if (record.cardMessageId && !settlement.skipAsyncPatch) {
       void this.patchStatusCard(
         record,
         settlement.status,
@@ -699,6 +787,7 @@ export class FeishuAskUserService {
         })
       }
     }
+    return { resolvedAtMs }
   }
 
   private async resolveOperatorLabel(

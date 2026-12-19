@@ -3,11 +3,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { TokenUsage, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
+import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import {
   AcpRuntimeClient,
   pickAllowAlwaysOptionId,
   pickAllowOnceOptionId,
   pickDefaultAllowOptionId,
+  type AcpElicitationOutcome,
+  type AcpElicitationRequest,
   type AcpPermissionOutcome,
   type AcpPermissionRequest,
   type AcpPromptBlock,
@@ -31,6 +34,10 @@ import {
   claimAcpPoolFromHotReload,
   stashAcpPoolForHotReload,
 } from '../runtime-handoff.js'
+import {
+  mapAcpElicitationToQuestions,
+  mapAskAnswersToElicitationOutcome,
+} from './acp-elicitation.js'
 import {
   ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
@@ -141,6 +148,41 @@ async function bridgeAcpPermission(
   return rejectOpt ? { outcome: 'selected', optionId: rejectOpt.optionId } : { outcome: 'cancelled' }
 }
 
+async function bridgeAcpElicitation(
+  ctx: Context,
+  agent: ExternalAgent,
+  request: AcpElicitationRequest,
+  signal: AbortSignal,
+): Promise<AcpElicitationOutcome> {
+  if (signal.aborted) {
+    return { action: 'cancel' }
+  }
+  const userQuestions = ctx.get('userQuestions') as UserQuestionService | undefined
+  if (!userQuestions) {
+    return { action: 'cancel' }
+  }
+  const { questions, plan } = mapAcpElicitationToQuestions(request)
+  if (questions.length === 0) {
+    return { action: 'cancel' }
+  }
+  try {
+    const res = await userQuestions.ask({
+      agent,
+      questions: [...questions],
+      signal,
+    })
+    return mapAskAnswersToElicitationOutcome(plan, res)
+  } catch (err) {
+    const code = (err as { code?: string } | undefined)?.code
+    if (code !== 'ASK_ABORTED' && code !== 'ASK_TIMED_OUT' && code !== 'NO_PROVIDER') {
+      ctx.logger?.warn?.(
+        `[workmate-runtimes] ACP elicitation bridge failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    return { action: 'cancel' }
+  }
+}
+
 function launchOptions(
   spec: ExternalRuntimeSpec,
   profile?: ExternalRuntimeProfile,
@@ -218,6 +260,7 @@ export async function executeAcpHandleTurn(
           onEvent(event)
         },
         onPermission: (req, sig) => bridgeAcpPermission(ctx, agent, req, sig),
+        onElicitation: (req, sig) => bridgeAcpElicitation(ctx, agent, req, sig),
       },
       signal,
       request.swarmMode ? { idleTimeoutMs: SWARM_PROMPT_IDLE_TIMEOUT_MS } : undefined,

@@ -376,6 +376,15 @@ export {
   type ReadAgyExitLogDiagnosticsOptions,
 } from './runtime/agy-crash-diagnostics.js'
 export {
+  mapAcpElicitationToQuestions,
+  mapAskAnswersToElicitationOutcome,
+  type AcpElicitationFieldKind,
+  type AcpElicitationFieldMapping,
+  type AcpElicitationMappedQuestions,
+  type AcpElicitationMappingPlan,
+  type AcpMappedAskUserQuestion,
+} from './runtime/acp-elicitation.js'
+export {
   ACP_POOL_PROTOCOL_VERSION,
   AcpRuntimePool,
   DEFAULT_SOFT_BORROW_MAX_WINDOW_MS,

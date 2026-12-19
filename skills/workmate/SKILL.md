@@ -15,6 +15,7 @@ description: WorkMate 数字伙伴控制台辅助技能与全量 CLI。用于查
 2. **输出、静默与合规红线**：
    - 常规文字/Markdown 回复直接作为本轮最终响应输出（默认仅发最终回复，中途思考不刷屏），不要再用 `workmate send` 重复发同一正文。
    - **飞书合规红线**：回复严禁含手机号或邮箱，否则会被安全策略拦截导致对方收不到消息。
+   - **交互确认卡片优先**：需要用户做单选/多选确认、一次性确认多个问题或补充自定义新选项时，优先调用内置交互提问工具（`ask_question` / `AskUserQuestion` / `ask_user_question`）或 `workmate ask` 发送飞书交互卡片，避免仅用纯文字列出选项让用户手打（简单是非追问除外）。
    - 仅发送本地图片/文件、原始 Schema 2.0 卡片 JSON、长等待前中途播报或授权范围内的跨目标推送时才用 `workmate send`。
    - 仅在旁听、活跃话题免 @ 续聊或提醒/定时巡检判断**整轮无需发任何飞书消息且准备立即结束**时调 `workmate silence --reason "<原因>"`；若同轮前面有未发往飞书的待送达正文，未传 `--force` 会拦截并以**退出码 1**报错（长任务中途、等 `schedule` 或后台任务完成二次唤醒时严禁误静默）。显式 `@`（`trigger="mention"`）或私聊禁静默。
 
@@ -130,8 +131,21 @@ workmate memory delete <memoryId> [--hard]   # --hard 会话内需管理员审�
 workmate approval request --tool "deploy-prod" --reason "发布生产配置变更" [--timeout 300]
 workmate approval list
 
-# 发送交互提问卡片（回答/跳过退出码 0，超时/取消退出码 2）
-workmate ask --question "请选择发布策略" --option "灰度发布 (Recommended)::先放 10%" --option "全量发布" [--multi-select] [--timeout 300]
+# 发送交互提问卡片（回答/跳过退出码 0，超时/取消退出码 2；每题自动支持自定义补充新选项）
+# 单题单选 / 多选（--required 标记必填）
+workmate ask --question "请选择发布策略" --header "发布方式" \
+  --option "灰度发布 (Recommended)::先放 10% 流量观察" --option "全量发布::直接全量生效" \
+  [--multi-select] [--required] [--timeout 300]
+
+# 多题同时确认（含单选 + 多选 + 自定义补充，推荐 --questions-file - 配合 heredoc 免 shell 转义）
+workmate ask --questions-file - <<'EOF'
+[
+  {"id":"env","header":"发布环境","question":"选择目标部署环境","required":true,"options":[{"label":"Staging","description":"预发验证"},{"label":"Prod","description":"生产发布"}]},
+  {"id":"checks","header":"验收项","question":"需要执行哪些检查？（可多选并在下方补充新项）","multiSelect":true,"options":[{"label":"单元测试"},{"label":"E2E 冒烟"},{"label":"UI 亮暗复核"}]},
+  {"id":"notes","header":"补充说明","question":"还有其他需要特别注意的事项吗？"}
+]
+EOF
+
 workmate ask list
 workmate ask answer <questionId> (--skip | --answers-json '[{"id":"q1","selected":["灰度发布"]}]')
 

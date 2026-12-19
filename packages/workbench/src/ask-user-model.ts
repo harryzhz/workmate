@@ -5,7 +5,7 @@ import type {
 } from '@workmate/channel-lark'
 import type { FeishuApprovalServiceHost } from './approval-policy.js'
 
-const MAX_QUESTIONS_PER_BATCH = 8
+const MAX_QUESTIONS_PER_BATCH = 16
 const MAX_OPTIONS_PER_QUESTION = 20
 
 export interface PendingUserQuestionView {
@@ -82,6 +82,7 @@ export function normalizeAskUserQuestions(
     const detail =
       typeof rec.detail === 'string' && rec.detail.trim() ? rec.detail.trim() : undefined
     const multiSelect = Boolean(rec.multiSelect ?? rec.multi_select)
+    const required = Boolean(rec.required)
     let options: Array<{ readonly label: string; readonly description?: string }> | undefined
     if (Array.isArray(rec.options) && rec.options.length > 0) {
       options = rec.options
@@ -131,6 +132,7 @@ export function normalizeAskUserQuestions(
       ...(detail ? { detail } : {}),
       ...(options ? { options } : {}),
       ...(multiSelect ? { multiSelect: true } : {}),
+      ...(required ? { required: true } : {}),
       ...(intent ? { intent } : {}),
     })
   }

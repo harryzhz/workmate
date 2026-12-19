@@ -168,6 +168,7 @@ export class AcpRuntimeClient {
   private readonly defaultAuthMethodId?: string
   private readonly defaultSessionMeta?: Readonly<Record<string, unknown>>
   private readonly allowUnlistedModel: boolean
+  private readonly enableFormElicitation: boolean
   private readonly label: string
   private readonly requestTimeoutMs: number
   private readonly clientName: string
@@ -203,6 +204,7 @@ export class AcpRuntimeClient {
         ? options.sessionMeta
         : undefined
     this.allowUnlistedModel = options.allowUnlistedModel === true
+    this.enableFormElicitation = options.enableFormElicitation !== false
     this.label = `acp(${options.command})`
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     const promptIdleTimeoutMs =
@@ -235,6 +237,7 @@ export class AcpRuntimeClient {
       promptIdleTimeoutMs,
       activeToolIdleTimeoutMs,
       cancelGraceTimeoutMs,
+      enableFormElicitation: this.enableFormElicitation,
       dispatcher: this.dispatcher,
       logger: this.logger,
       isClosed: () => this.closed,
@@ -266,6 +269,11 @@ export class AcpRuntimeClient {
   /** Number of currently pending interactive `session/request_permission` handlers. */
   get pendingPermissionCount(): number {
     return this.turnRunner.pendingPermissionCount
+  }
+
+  /** Number of currently pending interactive `elicitation/create` form handlers. */
+  get pendingElicitationCount(): number {
+    return this.turnRunner.pendingElicitationCount
   }
 
   /** Result of the most recent `initialize` handshake. */
@@ -580,6 +588,7 @@ export class AcpRuntimeClient {
             clientCapabilities: {
               fs: { readTextFile: false, writeTextFile: false },
               terminal: false,
+              ...(this.enableFormElicitation ? { elicitation: { form: {} } } : {}),
             },
             clientInfo: { name: this.clientName, version: this.clientVersion },
           },
@@ -1125,6 +1134,7 @@ export class AcpRuntimeClient {
 
   private abortAllActiveTurns(): void {
     this.turnRunner.abortPendingPermissions()
+    this.turnRunner.abortPendingElicitations()
     for (const state of this.sessions.values()) {
       if (state.activeTurn) {
         state.activeTurn.abortController.abort()

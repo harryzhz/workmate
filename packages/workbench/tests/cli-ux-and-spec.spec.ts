@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -68,6 +68,47 @@ async function runCli(
       stderr: failed.stderr ?? '',
     }
   }
+}
+
+async function runCliWithStdin(
+  args: readonly string[],
+  env: Record<string, string | undefined>,
+  stdinText: string,
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of [
+    'DSH_IN_AGENT_SESSION',
+    'DSH_SESSION_ID',
+    'WORKMATE_SESSION_PROOF',
+    'WORKMATE_OPERATOR_TOKEN',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'CLAUDE_SESSION_ID',
+    'CODEX_THREAD_ID',
+  ]) {
+    delete cleanEnv[key]
+  }
+  return await new Promise((resolveDone) => {
+    const child = spawn(process.execPath, [cliEntryPath, ...args], {
+      env: {
+        ...cleanEnv,
+        WORKMATE_CLI_RETRY_MAX_MS: '0',
+        ...env,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const outChunks: Buffer[] = []
+    const errChunks: Buffer[] = []
+    child.stdout.on('data', (c) => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+    child.stderr.on('data', (c) => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+    child.on('close', (code) => {
+      resolveDone({
+        exitCode: typeof code === 'number' ? code : 1,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      })
+    })
+    child.stdin.end(stdinText, 'utf8')
+  })
 }
 
 async function startMockServer(
@@ -207,6 +248,7 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
       { args: ['schedule', '--help'], expectContains: 'clear-ended' },
       { args: ['schedule', 'clear-ended', '--help'], expectContains: '--bot' },
       { args: ['message', '--help'], expectContains: '--no-download' },
+      { args: ['ask', '--help'], expectContains: '--required' },
       { args: ['session', 'list', '--help'], expectContains: '--include-internal' },
     ]
 
@@ -723,6 +765,105 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
       expect(compactObs.exitCode, compactObs.stderr).toBe(0)
       expect(compactObs.stdout).toContain('24h')
       expect(compactObs.stdout).toContain('12')
+    } finally {
+      await srv.close()
+    }
+  })
+
+  it('supports `workmate ask --questions-file -` via stdin heredoc and `--required` single-question flag', async () => {
+    const receivedBodies: unknown[] = []
+    const srv = await startMockServer((req) => {
+      if (req.method === 'POST' && req.url === '/api/workmate/agent/ask-user') {
+        receivedBodies.push(req.body)
+        const payload = req.body as { questions?: Array<{ id?: string }> }
+        const firstId = payload.questions?.[0]?.id ?? 'q1'
+        if (firstId === 'timeout_case') {
+          return { body: { ok: true, status: 'timed_out', answers: [] } }
+        }
+        return {
+          body: {
+            ok: true,
+            status: 'answered',
+            answers: [{ id: firstId, selected: ['Staging'] }],
+          },
+        }
+      }
+      return { body: { ok: true } }
+    })
+
+    try {
+      const env = { WORKMATE_ENDPOINT_FILE: srv.endpointFile }
+      const multiQuestions = [
+        {
+          id: 'env',
+          header: '环境',
+          question: '目标环境？',
+          required: true,
+          options: [{ label: 'Staging' }, { label: 'Prod' }],
+        },
+        {
+          id: 'checks',
+          header: '验收项',
+          question: '执行哪些检查？',
+          multiSelect: true,
+          options: [{ label: '单测' }, { label: 'E2E' }],
+        },
+      ]
+
+      const stdinRes = await runCliWithStdin(
+        ['ask', '--questions-file', '-'],
+        env,
+        JSON.stringify(multiQuestions),
+      )
+      expect(stdinRes.exitCode, stdinRes.stderr).toBe(0)
+      expect(receivedBodies[0]).toEqual({ questions: multiQuestions })
+
+      // Empty stdin fails cleanly before issuing HTTP request
+      const emptyStdinRes = await runCliWithStdin(['ask', '--questions-file', '-'], env, '   \n')
+      expect(emptyStdinRes.exitCode).not.toBe(0)
+      expect(emptyStdinRes.stderr).toContain('--questions-file -')
+
+      // Single-question mode with --required & --multi-select
+      const singleRes = await runCli(
+        [
+          'ask',
+          '--question',
+          '需要开启哪些能力？',
+          '--header',
+          '能力开关',
+          '--option',
+          '单测::运行单元测试',
+          '--option',
+          'E2E',
+          '--multi-select',
+          '--required',
+        ],
+        env,
+      )
+      expect(singleRes.exitCode, singleRes.stderr).toBe(0)
+      expect(receivedBodies[1]).toEqual({
+        questions: [
+          {
+            id: 'q1',
+            question: '需要开启哪些能力？',
+            header: '能力开关',
+            options: [
+              { label: '单测', description: '运行单元测试' },
+              { label: 'E2E' },
+            ],
+            multiSelect: true,
+            required: true,
+          },
+        ],
+      })
+
+      // Timeout preserves exit code 2 contract
+      const timeoutRes = await runCliWithStdin(
+        ['ask', '--questions-file', '-'],
+        env,
+        JSON.stringify([{ id: 'timeout_case', question: '确认？' }]),
+      )
+      expect(timeoutRes.exitCode).toBe(2)
     } finally {
       await srv.close()
     }

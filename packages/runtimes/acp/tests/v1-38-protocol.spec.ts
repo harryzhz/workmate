@@ -235,7 +235,7 @@ describe('ACP v1.38.0 RPC error handling and $/cancel_request loop', () => {
     transport.emit({
       jsonrpc: '2.0',
       id: 'srv-302',
-      method: 'elicitation/create',
+      method: 'terminal/create',
       params: {},
     })
     await Promise.resolve()
@@ -255,7 +255,7 @@ describe('ACP v1.38.0 RPC error handling and $/cancel_request loop', () => {
         id: 'srv-302',
         error: {
           code: JSON_RPC_METHOD_NOT_FOUND,
-          message: 'Method not found: elicitation/create',
+          message: 'Method not found: terminal/create',
         },
       },
     ])

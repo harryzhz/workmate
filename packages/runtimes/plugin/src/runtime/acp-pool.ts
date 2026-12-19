@@ -69,10 +69,12 @@ const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
  * permission cancellation/`session/options` fast catalog probe and drops <=v4
  * predecessor polling shims; v9 adds `_meta` deep merge, `agy-meta-append`
  * systemPrompt negotiation, per-turn idle timeout overrides, `available_commands_update`
- * caching, and `model_usage` subagent token aggregation)
+ * caching, and `model_usage` subagent token aggregation; v10 advertises ACP
+ * `clientCapabilities.elicitation.form` and bridges `elicitation/create` interactive
+ * form questions into WorkMate `userQuestions`)
  * so older pools drain gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 9
+export const ACP_POOL_PROTOCOL_VERSION = 10
 
 /**
  * Detect fatal Antigravity ACP executor errors that upstream emits as plain

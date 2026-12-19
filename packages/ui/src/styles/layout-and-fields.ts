@@ -242,9 +242,12 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   background: var(--dsw-alias-interactive-bg-hover-danger);
   color: var(--dsw-alias-state-error-primary);
 }
-.fb-ask-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 2px; }
+.fb-ask-list { display: flex; flex-direction: column; gap: 10px; margin: 4px 0 2px; }
 .fb-ask-item { display: flex; flex-direction: column; gap: 6px; }
 .fb-ask-q { font-size: 13px; line-height: 19px; color: var(--dsw-alias-label-primary); }
+.fb-ask-kind { margin-right: 5px; font-size: 11.5px; font-weight: 500; color: var(--dsw-alias-label-tertiary); }
+.fb-ask-required { margin-right: 6px; font-size: 11.5px; font-weight: 500; color: var(--dsw-alias-state-error-primary); }
+.fb-ask-detail { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .fb-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .fb-ask-chip {
   height: 28px; padding: 0 10px; border-radius: var(--dsw-radius-md);
@@ -262,7 +265,9 @@ export const LAYOUT_AND_FIELDS_CSS = `.fb-page {
   color: var(--dsw-alias-state-business-primary);
   font-weight: 500;
 }
-.fb-ask-custom { max-width: 440px; }
+.fb-ask-custom { width: 100%; max-width: 460px; }
+.fb-ask-custom .fb-ask-custom-input { display: flex; width: 100%; box-sizing: border-box; }
+.fb-ask-custom .fb-ask-custom-input input { flex: 1; min-width: 0; }
 
 /* Settings rows (mirrors DSH settings: title + description left, control right) */
 .fb-row { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }

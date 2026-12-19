@@ -703,22 +703,23 @@ export const CLI_COMMAND_SPECS = Object.freeze({
   },
 
   ask: {
-    summary: '向飞书会话发送结构化交互提问卡片（支持单选/多选与自定义输入）',
+    summary: '向飞书会话发送结构化交互提问卡片（支持多题、单选/多选、必填与自定义新选项）',
     help: `用法：
-  workmate ask --question "<问题>" [--option "<选项>[::说明]"] [--header "<标题>"] [--detail "<补充说明>"] [--multi-select] [--timeout <秒>]
-  workmate ask --questions-json '<JSON>' | --questions-file <路径> [--timeout <秒>]
+  workmate ask --question "<问题>" [--option "<选项>[::说明]"] [--header "<标题>"] [--detail "<补充说明>"] [--multi-select] [--required] [--timeout <秒>]
+  workmate ask --questions-json '<JSON>' | --questions-file <路径|-> [--timeout <秒>]
   workmate ask list
   workmate ask answer <questionId> (--skip | --answers-json '<JSON>' | --answers-file <路径>)
 
 选项：
-  --question <文本>         单个问题内容
-  --option <选项[::说明]>    候选项（可重复，支持 "::" 分隔补充说明）
-  --header <标题>           问题分组标题
-  --detail <说明>           问题补充说明
-  --multi-select            允许多选
-  --questions-json <JSON>   多问题 JSON 数组
-  --questions-file <路径>   从 JSON 文件读取多问题配置
-  --timeout <秒>            等待超时秒数
+  --question <文本>          单个问题内容
+  --option <选项[::说明]>     候选项（可重复，支持 "::" 分隔补充说明）
+  --header <标题>            问题分组标题
+  --detail <说明>            问题补充说明
+  --multi-select             允许多选
+  --required                 标记为必选/必填项
+  --questions-json <JSON>    多问题 JSON 数组
+  --questions-file <路径|->  从 JSON 文件或标准输入（传 "-" 配合 <<'EOF'）读取多问题配置
+  --timeout <秒>             等待超时秒数
   --id / --skip / --answers-json / --answers-file  用于 answer 子命令
 `,
     flags: [
@@ -733,6 +734,7 @@ export const CLI_COMMAND_SPECS = Object.freeze({
       'header',
       'detail',
       'multi-select',
+      'required',
       'timeout',
     ],
     subcommands: {

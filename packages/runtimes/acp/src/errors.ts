@@ -3,6 +3,9 @@ import type { AcpJsonRpcError } from './types.js'
 /** JSON-RPC 2.0 "method not found". */
 export const JSON_RPC_METHOD_NOT_FOUND = -32601
 
+/** JSON-RPC 2.0 "invalid params". */
+export const JSON_RPC_INVALID_PARAMS = -32602
+
 /** A JSON-RPC error response returned by the ACP agent, preserving its code. */
 export class AcpRpcError extends Error {
   readonly method: string

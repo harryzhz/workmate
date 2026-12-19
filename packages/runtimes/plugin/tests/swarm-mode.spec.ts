@@ -128,8 +128,8 @@ describe('External runtime Swarm mode SSOT & capability helpers', () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
-  it('exposes ACP_POOL_PROTOCOL_VERSION === 9 and accurate builtin Swarm capability declarations', () => {
-    expect(ACP_POOL_PROTOCOL_VERSION).toBe(9)
+  it('exposes ACP_POOL_PROTOCOL_VERSION === 10 and accurate builtin Swarm capability declarations', () => {
+    expect(ACP_POOL_PROTOCOL_VERSION).toBe(10)
     const byId = new Map(resolveRuntimeSpecs([]).map((s) => [s.id, s.swarmCapability]))
     expect(byId.get('agy')).toEqual({
       supported: true,
