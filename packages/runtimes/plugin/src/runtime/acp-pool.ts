@@ -48,6 +48,11 @@ const DEFAULT_UNCLAIMED_CRASH_CANCEL_GRACE_MS = 400
 const MAX_UNCLAIMED_CRASH_SESSIONS_PER_KEY = 32
 const UNCLAIMED_CRASH_SESSION_TTL_MS = 30 * 60_000
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
+const LICENSE_DENIAL_MESSAGE =
+  'You do not have a valid license of this product. Please contact your administrator to request a license.'
+const LICENSE_DENIAL_PREFIX =
+  `⚠ ${LICENSE_DENIAL_MESSAGE} If you are not an enterprise user and believe you are receiving this message ` +
+  'as an error, please try using the latest version and logging in again. '
 
 /**
  * Capability generation of `AcpRuntimePool` / `AcpSessionHandle` handed off across
@@ -77,7 +82,7 @@ const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*([^\r\n]+)$/u
 export const ACP_POOL_PROTOCOL_VERSION = 10
 
 /**
- * Detect fatal Antigravity ACP executor errors that upstream emits as plain
+ * Detect fatal Antigravity ACP executor and license errors that upstream emits as plain
  * `agent_message_chunk` text followed by `stopReason: "end_turn"`.
  * Only matches standalone single-line banners so normal explanations quoting the
  * error text are never misclassified.
@@ -85,6 +90,12 @@ export const ACP_POOL_PROTOCOL_VERSION = 10
 export function detectAcpExecutorError(text: string): string | undefined {
   const trimmed = text.trim()
   if (!trimmed) return undefined
+  if (
+    trimmed.startsWith(LICENSE_DENIAL_PREFIX) &&
+    /^\(#\d{4}\)$/u.test(trimmed.slice(LICENSE_DENIAL_PREFIX.length))
+  ) {
+    return LICENSE_DENIAL_MESSAGE
+  }
   const match = EXECUTOR_ERROR_BANNER_RE.exec(trimmed)
   if (!match?.[1]) return undefined
   return `agent executor error: ${match[1].trim()}`
