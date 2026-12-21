@@ -71,6 +71,7 @@ export function truncateTopicTextByWidth(text: string, maxWidth: number): string
   const budget = Math.max(1, maxWidth - 1)
   const chars = [...clean]
   let acc = 0
+  let retainedWidth = 0
   let cutIndex = 0
   let bestBoundary = -1
 
@@ -80,8 +81,10 @@ export function truncateTopicTextByWidth(text: string, maxWidth: number): string
     if (acc + w > budget) break
     acc += w
     cutIndex = i + 1
-    if (acc >= budget * 0.9 && BOUNDARY_PUNCT_RE.test(ch)) {
-      bestBoundary = i + 1
+    // A run of separators disappears when the chosen prefix is trimmed.
+    if (!TRAILING_EDGE_PUNCT_RE.test(ch)) retainedWidth = acc
+    if (retainedWidth >= budget * 0.9 && BOUNDARY_PUNCT_RE.test(ch)) {
+      bestBoundary = cutIndex
     }
   }
 

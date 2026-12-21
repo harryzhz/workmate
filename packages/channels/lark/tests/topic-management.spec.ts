@@ -108,6 +108,9 @@ describe('topic-title pure algorithms', () => {
     for (const render of [deriveHeuristicTopicTitle, formatFooterTopicTitle]) {
       expect(render(mixed)).toBe(mixed)
       expect(render(mixed + 'X')).toBe(mixed.slice(0, -2) + '…')
+      const prefix = '甲'.repeat(35)
+      expect(render(prefix + '，重新检查通知状态')).toBe(prefix + '，重新检…')
+      expect(render(prefix + 'A，重新检查通知状态')).toBe(prefix + 'A…')
       expect(render(nearEnd + '，再确认通知状态')).toBe(nearEnd + '…')
       expect(render('甲'.repeat(38) + '🌙乙丙')).toBe('甲'.repeat(38) + '🌙…')
     }
@@ -131,6 +134,18 @@ describe('topic-title pure algorithms', () => {
 })
 
 describe('reply footer topic title & effective config inheritance', () => {
+  it.each(['延迟', '重复'])('retains %s after consecutive separators in first questions and both footers', (word) => {
+    const prefix = '甲'.repeat(33) + ' —— '
+    const topicTitle = prefix + word + '通知原因复查及处理'
+    const expected = prefix + word + '通…'
+    expect(deriveHeuristicTopicTitle(topicTitle)).toBe(expected)
+
+    const bot = makeBot({ replyFooterTopicTitle: true, replyFooterEnabled: false })
+    const options = { bot, markdown: '已收到', topicTitle }
+    expect(JSON.stringify(buildReplyCard(options))).toContain(`📌 ${expected}</font>`)
+    expect(JSON.stringify(buildReplyPost(options))).toContain(`> 📌 ${expected}`)
+  })
+
   it('keeps the full title first and the takeover link last in both reply formats', () => {
     const topicTitle = '任务'.repeat(19) + '复核'
     const sessionUrl = 'https://example.com/session'
