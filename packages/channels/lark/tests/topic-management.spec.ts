@@ -82,12 +82,38 @@ describe('topic-title pure algorithms', () => {
     const longCn =
       '关于分布式任务调度系统在高并发峰值期间出现偶发队列堆积与超时重试风暴的深度根因排查'
     const truncated = deriveHeuristicTopicTitle(longCn)
-    expect(truncated.endsWith('…')).toBe(true)
-    expect([...truncated].length).toBeLessThanOrEqual(22)
+    expect(truncated).toBe(longCn.slice(0, 39) + '…')
 
     expect(deriveHeuristicTopicTitle('', { hasImages: true })).toBe('图片讨论')
     expect(deriveHeuristicTopicTitle('[图片消息]', { hasImages: true })).toBe('图片讨论')
     expect(deriveHeuristicTopicTitle('', { hasImages: false })).toBe('')
+  })
+
+  it('distinguishes first questions with the same 22-character prefix through the 40th character', () => {
+    const prefix = '核对定时任务在高峰时段的重试记录和消息投递后'
+    for (const suffix of ['的延迟通知问题', '的重复通知问题']) {
+      const title = prefix + suffix + '，检查是否影响当天排班'
+      expect(deriveHeuristicTopicTitle(title)).toBe(title)
+      expect(formatFooterTopicTitle(title)).toBe(title)
+      // The comma after the distinguishing phrase is too early to end a longer title.
+      const longer = title + '和次日值班'
+      expect(deriveHeuristicTopicTitle(longer)).toBe(title.slice(0, 39) + '…')
+      expect(formatFooterTopicTitle(longer)).toBe(title.slice(0, 39) + '…')
+    }
+  })
+
+  it('counts ASCII as half width and only prefers a natural break close to the limit', () => {
+    const mixed = '任务'.repeat(10) + 'APIv'.repeat(10)
+    const nearEnd = '检查'.repeat(18)
+    for (const render of [deriveHeuristicTopicTitle, formatFooterTopicTitle]) {
+      expect(render(mixed)).toBe(mixed)
+      expect(render(mixed + 'X')).toBe(mixed.slice(0, -2) + '…')
+      const prefix = '甲'.repeat(35)
+      expect(render(prefix + '，重新检查通知状态')).toBe(prefix + '，重新检…')
+      expect(render(prefix + 'A，重新检查通知状态')).toBe(prefix + 'A…')
+      expect(render(nearEnd + '，再确认通知状态')).toBe(nearEnd + '…')
+      expect(render('甲'.repeat(38) + '🌙乙丙')).toBe('甲'.repeat(38) + '🌙…')
+    }
   })
 
   it('normalizes manual titles to single-line redacted strings and formats footer titles compactly', () => {
@@ -108,6 +134,52 @@ describe('topic-title pure algorithms', () => {
 })
 
 describe('reply footer topic title & effective config inheritance', () => {
+  it.each(['延迟', '重复'])('retains %s after consecutive separators in first questions and both footers', (word) => {
+    const prefix = '甲'.repeat(33) + ' —— '
+    const topicTitle = prefix + word + '通知原因复查及处理'
+    const expected = prefix + word + '通…'
+    expect(deriveHeuristicTopicTitle(topicTitle)).toBe(expected)
+
+    const bot = makeBot({ replyFooterTopicTitle: true, replyFooterEnabled: false })
+    const options = { bot, markdown: '已收到', topicTitle }
+    expect(JSON.stringify(buildReplyCard(options))).toContain(`📌 ${expected}</font>`)
+    expect(JSON.stringify(buildReplyPost(options))).toContain(`> 📌 ${expected}`)
+  })
+
+  it('keeps the full title first and the takeover link last in both reply formats', () => {
+    const topicTitle = '任务'.repeat(19) + '复核'
+    const sessionUrl = 'https://example.com/session'
+    const options = {
+      bot: makeBot({
+        replyFooterEnabled: true,
+        replyFooterTopicTitle: true,
+        replyFooterModel: true,
+        replyFooterSignature: true,
+        signature: '示例',
+        dshSessionLinkInCard: true,
+      }),
+      markdown: '已收到',
+      modelLabel: 'Demo',
+      sessionUrl,
+      topicTitle,
+    }
+    const labels = `📌 ${topicTitle} · 示例 · Demo · `
+    const link = `[在 WorkMate 接管会话](${sessionUrl})`
+    expect(JSON.stringify(buildReplyCard(options))).toContain(`<font color='grey'>${labels}</font>${link}`)
+    expect(JSON.stringify(buildReplyPost(options))).toContain(`> ${labels}${link}`)
+  })
+
+  it('redacts sensitive text in the newly visible suffix before truncation', () => {
+    const raw = '任务'.repeat(12) + ' Bearer demo_value'
+    const redacted = '任务'.repeat(12) + ' Bearer [REDACTED]'
+    expect(deriveHeuristicTopicTitle(raw)).toBe(redacted)
+    for (const build of [buildReplyCard, buildReplyPost]) {
+      const reply = JSON.stringify(build({ bot: makeBot(), markdown: '已收到', topicTitle: raw }))
+      expect(reply).toContain(`📌 ${redacted}`)
+      expect(reply).not.toContain('demo_value')
+    }
+  })
+
   it('places topic title first in Card 2.0 and post footers even when model & signature are disabled', () => {
     const bot = makeBot({
       replyFooterEnabled: false,
@@ -225,10 +297,25 @@ describe('topic slash command parsing & active-thread routing', () => {
 })
 
 describe('topic list & summary Schema 2.0 cards', () => {
+  it('uses the full mixed-script title in a recap footer without widening the header', () => {
+    const topicTitle = '任务'.repeat(10) + 'APIv'.repeat(10)
+    const recap = buildTopicSummaryCard({
+      bot: makeBot(),
+      topicTitle: `「${topicTitle}」`,
+      status: 'active',
+      goal: '检查接口',
+      progress: '已开始',
+      nextSteps: '复核',
+    })
+    expect(JSON.stringify(recap.header)).toContain('话题回顾 · ' + topicTitle.slice(0, 39) + '…')
+    expect(JSON.stringify(recap.body)).toContain(`📌 ${topicTitle}`)
+  })
+
   it('groups /tasks items by status, caps to 15 items, and renders thread/session links', () => {
     const now = 1_700_000_000_000
+    const fullTitle = '任务'.repeat(19) + '复核'
     const items = Array.from({ length: 18 }, (_, i) => ({
-      title: `话题任务 ${i + 1}`,
+      title: i === 0 ? fullTitle : `话题任务 ${i + 1}`,
       status: (i < 6 ? 'active' : i < 10 ? 'waiting' : 'done') as 'active' | 'waiting' | 'done',
       lastActorName: 'Alex',
       updatedAtMs: now - (i + 1) * 60_000,
@@ -254,6 +341,7 @@ describe('topic list & summary Schema 2.0 cards', () => {
       .join('\n')
     expect(allMarkdown).toContain('进行中 6 · 待确认 4 · 已完成 8')
     expect(allMarkdown).toContain('**进行中** (6)')
+    expect(allMarkdown).toContain(`**${fullTitle}**`)
     expect(allMarkdown).toContain('**待确认** (4)')
     expect(allMarkdown).toContain('**近期完成** (5)')
     expect(allMarkdown).toContain('[进入话题]')

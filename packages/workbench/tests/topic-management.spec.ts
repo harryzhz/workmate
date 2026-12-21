@@ -305,6 +305,36 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
     }
   })
 
+  it('keeps a saved heuristic title on follow-up, including titles shortened by older versions', async () => {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = makeBot({ topicStatusReaction: false })
+    store.upsertBot(bot)
+    const service = new TopicService({ ctx: createMockContext(), store, getTransport: () => undefined })
+    try {
+      const title = '核对定时任务在高峰时段的重试记录和消息投递…'
+      const msg = makeGroupMsg({
+        messageId: 'om_followup',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        text: '顺便再检查另一批任务的通知状态',
+      })
+      store.topicRepo.upsertTopic({
+        chatId: msg.chatId,
+        topicAnchor: 'om_root_1',
+        ownerBotId: bot.id,
+        title,
+        titleSource: 'heuristic',
+        status: 'active',
+      })
+      expect(service.resolveFooterTopicTitle({ ...msg, sessionMode: 'thread', userText: msg.text })).toBe(title)
+      const saved = await service.recordReplyDelivery({ bot, msg, sessionMode: 'thread' })
+      expect(saved).toMatchObject({ title, titleSource: 'heuristic' })
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
   it('enforces title precedence (heuristic < llm < manual), status transitions, reopen, and reaction serialization', async () => {
     const dir = createTempDir()
     const store = new LarkBridgeStore(dir)
@@ -340,24 +370,26 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(mock.added.map((a) => a.emoji)).toEqual(['OnIt'])
 
       // 2. LLM title upgrades heuristic
-      const afterLlm = service.syncGeneratedTitle('sess_1', '排查单点登录超时故障')
-      expect(afterLlm?.title).toBe('排查单点登录超时故障')
+      const modelTitle = '登录'.repeat(19) + '故障'
+      const afterLlm = service.syncGeneratedTitle('sess_1', modelTitle)
+      expect(afterLlm?.title).toBe(modelTitle)
       expect(afterLlm?.titleSource).toBe('llm')
 
       // 3. Manual /title overrides LLM and syncs DSH sessionTitle
+      const manualTitle = '排查'.repeat(19) + '中…'
       const renamed = service.renameTopic({
         chatId: 'oc_team',
         botId: bot.id,
-        rawTitle: '登录超时专项',
+        rawTitle: '排查'.repeat(19) + '中断原因',
         threadId: 'omt_thread_1',
         sessionId: 'sess_1',
       })
       expect(renamed.ok).toBe(true)
-      expect(titleRenameSpy).toHaveBeenCalledWith({ id: 'sess_1' }, '登录超时专项')
+      expect(titleRenameSpy).toHaveBeenCalledWith({ id: 'sess_1' }, manualTitle)
 
       // 4. Subsequent LLM event cannot overwrite manual title
       const afterLateLlm = service.syncGeneratedTitle('sess_1', '另一个自动标题')
-      expect(afterLateLlm?.title).toBe('登录超时专项')
+      expect(afterLateLlm?.title).toBe(manualTitle)
       expect(afterLateLlm?.titleSource).toBe('manual')
 
       // 5. Approval/ask-user -> waiting (OneSecond), concurrent settle -> active (OnIt)

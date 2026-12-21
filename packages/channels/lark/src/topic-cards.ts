@@ -4,7 +4,13 @@ import {
   resolveReplyFooterParts,
   type ReplyFooterBotConfig,
 } from './reply-footer.js'
-import { normalizeTopicTitle, type TopicStatus } from './topic-title.js'
+import {
+  TOPIC_TITLE_MANUAL_MAX_CHARS,
+  normalizeTopicTitle,
+  sanitizeTopicTitle,
+  truncateTopicTextByChars,
+  type TopicStatus,
+} from './topic-title.js'
 
 const MAX_LIST_CARD_ITEMS = 15
 export const LIVE_TOPIC_BOARD_CARD_MAX_BYTES = 20_000
@@ -108,9 +114,7 @@ export function formatRelativeTopicTime(updatedAtMs: number, nowMs = Date.now())
 
 function formatTopicListLine(item: TopicListCardItem, nowMs: number): string {
   const meta = STATUS_META[item.status]
-  const safeTitle = escapeCardMarkdownInline(
-    normalizeTopicTitle(item.title, 36) || '未命名话题',
-  )
+  const safeTitle = escapeCardMarkdownInline(normalizeTopicTitle(item.title) || '未命名话题')
   const actor = escapeCardMarkdownInline(
     redactSecretsAndPii(item.lastActorName || item.ownerName || item.creatorName || ''),
   )
@@ -197,9 +201,7 @@ export function buildTopicListCard(options: TopicListCardOptions): Record<string
 function sanitizeSummarySection(raw: string, fallback: string, maxChars = 600): string {
   const clean = redactSecretsAndPii(raw).trim()
   if (!clean) return fallback
-  const chars = [...clean]
-  if (chars.length <= maxChars) return clean
-  return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`
+  return truncateTopicTextByChars(clean, maxChars)
 }
 
 /**
@@ -208,7 +210,8 @@ function sanitizeSummarySection(raw: string, fallback: string, maxChars = 600): 
  */
 export function buildTopicSummaryCard(options: TopicSummaryCardOptions): Record<string, unknown> {
   const statusMeta = STATUS_META[options.status]
-  const safeTitle = normalizeTopicTitle(options.topicTitle, 40) || '当前话题'
+  const safeTitle = sanitizeTopicTitle(options.topicTitle) || '当前话题'
+  const headerTitle = truncateTopicTextByChars(safeTitle, TOPIC_TITLE_MANUAL_MAX_CHARS)
   const goal = sanitizeSummarySection(options.goal, '（未提取到明确初始目标）')
   const progress = sanitizeSummarySection(options.progress, '（暂无明确进展记录）')
   const nextSteps = sanitizeSummarySection(options.nextSteps, '暂无明确待办或阻塞项')
@@ -259,7 +262,7 @@ export function buildTopicSummaryCard(options: TopicSummaryCardOptions): Record<
       width_mode: 'fill',
     },
     header: {
-      title: { tag: 'plain_text', content: `话题回顾 · ${safeTitle}` },
+      title: { tag: 'plain_text', content: `话题回顾 · ${headerTitle}` },
       template: statusMeta.template,
     },
     body: { elements },
@@ -456,7 +459,7 @@ export function buildLiveTopicBoardCard(
   const maxBytes = Math.max(4_096, options.maxBytes ?? LIVE_TOPIC_BOARD_CARD_MAX_BYTES)
   let openSlice = options.openItems.slice(0, MAX_BOARD_OPEN_ITEMS)
   let doneSlice = options.doneItems.slice(0, MAX_BOARD_DONE_ITEMS)
-  let maxTitleChars = 32
+  let maxTitleChars = TOPIC_TITLE_MANUAL_MAX_CHARS
 
   let card = assembleLiveBoardCard(options, openSlice, doneSlice, maxTitleChars)
   while (Buffer.byteLength(JSON.stringify(card), 'utf8') > maxBytes) {
