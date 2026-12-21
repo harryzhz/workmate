@@ -58,10 +58,11 @@ import {
   syncAgyOAuthToken,
   type AcpPoolClientLike,
 } from '../src/runtime/acp-pool.js'
-import { createAcpRuntime } from '../src/runtime/acp-runtime.js'
+import { createAcpRuntime, executeAcpHandleTurn } from '../src/runtime/acp-runtime.js'
 import { buildRuntimeEnv, resolveRuntimeSpecs } from '../src/runtime/config.js'
 import { createExternalRuntimeRegistry } from '../src/runtime/registry.js'
 import type { ExternalRuntimeProfile } from '../src/types.js'
+import { licenseBanner } from './fixtures/acp-license.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -133,6 +134,9 @@ class FakePoolClient implements AcpPoolClientLike {
       get catalog(): AcpCatalogSnapshot | undefined {
         return self.cachedCatalog
       },
+      steeringMode: 'none',
+      async setTitle() {},
+      async steerTurn() { return { status: 'unsupported' } },
       async setModel() {},
       async setThoughtLevel() {},
       async setMode() {},
@@ -350,6 +354,75 @@ describe('agy isolation helpers & executor error detection', () => {
   })
 })
 
+describe('ACP license refusal at the turn boundary', () => {
+  it('recognizes only the complete standalone warning', () => {
+    const message = detectAcpExecutorError(`\n${licenseBanner}\r\n`)
+    expect(message).toContain('valid license')
+    expect(message).not.toContain('(#1234)')
+    expect(detectAcpExecutorError(licenseBanner.replace('#1234', '#9876'))).toBe(message)
+    for (const reply of [
+      `> ${licenseBanner}`,
+      '```text\n' + licenseBanner + '\n```',
+      `说明：${licenseBanner}`,
+      `${licenseBanner}\n这是上游错误的示例。`,
+      `${licenseBanner} — example`,
+      licenseBanner.replace(' (#1234)', ''),
+      licenseBanner.replace('#1234', '#123'),
+      licenseBanner.replace('#1234', '#12345'),
+      licenseBanner.replace('#1234', '#123X'),
+      licenseBanner.slice(2),
+      '⚠ You do not have a valid license of this product.',
+      '⚠ license error: see the manual',
+    ]) {
+      expect(detectAcpExecutorError(reply)).toBeUndefined()
+    }
+  })
+
+  function execute(runTurn: AcpSessionHandle['runTurn'], signal: AbortSignal) {
+    return executeAcpHandleTurn(
+      new Context(),
+      {} as ExternalAgent,
+      { setModel: vi.fn(), setThoughtLevel: vi.fn(), runTurn },
+      { messages: [], model: 'demo', modelChangedSinceStart: false },
+      () => {},
+      signal,
+    )
+  }
+
+  it('preserves the upstream exception even after receiving a license banner', async () => {
+    const failure = new Error('structured RPC failure')
+    const turn = execute(async (_prompt, handlers) => {
+      handlers?.onEvent?.({ type: 'text-delta', text: licenseBanner })
+      throw failure
+    }, new AbortController().signal)
+    await expect(turn).rejects.toBe(failure)
+  })
+
+  it.each([
+    ['end_turn', false, 'failed'],
+    ['cancelled', false, 'interrupted'],
+    ['end_turn', true, 'interrupted'],
+  ] as const)('handles split text with stop=%s and aborted=%s', async (stopReason, abort, status) => {
+    const controller = new AbortController()
+    const usage = { inputTokens: 2, outputTokens: 1 }
+    const result = await execute(async (_prompt, handlers) => {
+      const emit = handlers?.onEvent
+      emit?.({ type: 'text-delta', text: 'Checking…' })
+      emit?.({ type: 'tool-start', name: 'check', callId: 'c1', arguments: '{}' })
+      emit?.({ type: 'tool-complete', name: 'check', callId: 'c1', output: 'ok', isError: false })
+      emit?.({ type: 'text-delta', text: licenseBanner.slice(0, 12) })
+      emit?.({ type: 'text-delta', text: licenseBanner.slice(12) })
+      if (abort) controller.abort()
+      return { text: 'Checking…' + licenseBanner, stopReason, usage }
+    }, controller.signal)
+    expect(result).toEqual({
+      status,
+      usage,
+      ...(status === 'failed' ? { errorMessage: expect.stringContaining('valid license') } : {}),
+    })
+  })
+})
+
 describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', () => {
   it('multiplexes same-profile sessions on one client with isolated --app-data-dir and separates profiles', async () => {
     const fakeHome = makeTempDir('agy-pool-home-')
@@ -482,7 +555,14 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     await pool.disposeAll()
   })
 
-  it('evicts idle pooled process after idleEvictMs and turns standalone executor error banner into failed turn/end', async () => {
+  it.each([
+    {
+      name: 'executor error',
+      banner: '⚠ agent executor error: expected pending tool step at index 79, got status CORTEX_STEP_STATUS_CANCELED',
+      reason: 'CORTEX_STEP_STATUS_CANCELED',
+    },
+    { name: 'license refusal', banner: licenseBanner, reason: 'valid license' },
+  ])('fails once for a standalone $name and completes a subsequent explanation', async ({ banner, reason }) => {
     const fakeHome = makeTempDir('agy-err-home-')
     const agySpec = resolveRuntimeSpecs([{ id: 'agy', env: { HOME: fakeHome } }]).find((s) => s.id === 'agy')!
     const createdClients: FakePoolClient[] = []
@@ -494,10 +574,9 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
       idleEvictMs: 50,
       clientFactory: (opts) => {
         const c = new FakePoolClient(opts, async (_sid, _prompt, handlers) => {
-          const text = returnErrorBanner
-            ? '\n⚠ agent executor error: expected pending tool step at index 79, got status CORTEX_STEP_STATUS_CANCELED\n'
-            : '⚠ agent executor error: 说明文档\n\n这是对错误码的正常解释，不应被拦截。'
-          handlers?.onEvent?.({ type: 'text-delta', text })
+          const text = returnErrorBanner ? `\n${banner}\n` : `${banner}\n\n这是错误说明。`
+          handlers?.onEvent?.({ type: 'text-delta', text: text.slice(0, 12) })
+          handlers?.onEvent?.({ type: 'text-delta', text: text.slice(12) })
           return { text, stopReason: 'end_turn' }
         })
         createdClients.push(c)
@@ -520,7 +599,9 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
       onExternalBinding: (extId, sid) => registry.registerExternalSession(extId, sid),
     })
 
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'trigger error banner' }] }))
+    agent.followup(createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'trigger error banner' }],
+    }))
     await agent.whenIdle()
 
     // ExternalId -> DSH sessionId mapping is registered for pooled CLI lookups
@@ -531,13 +612,15 @@ describe('AcpRuntimePool isolation, multiplexing, probe reuse, and lifecycle', (
     }>
     expect(turnEnds).toHaveLength(1)
     expect(turnEnds[0]!.data.reason.kind).toBe('error')
-    expect(turnEnds[0]!.data.reason.error?.message).toContain('CORTEX_STEP_STATUS_CANCELED')
+    expect(turnEnds[0]!.data.reason.error?.message).toContain(reason)
     // Failed turn closes its session handle, NOT the shared pool client immediately
     expect(createdClients[0]!.closedSessions).toContain('ext_sess_1')
 
     // Multi-line normal reply mentioning the error text must still succeed cleanly
     returnErrorBanner = false
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'explain error' }] }))
+    agent.followup(createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'explain error' }],
+    }))
     await agent.whenIdle()
     const turnEnds2 = mem.events.filter((e) => e.type === 'turn/end') as Array<{
       data: { reason: { kind: string } }
