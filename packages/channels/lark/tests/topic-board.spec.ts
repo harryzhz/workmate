@@ -138,6 +138,27 @@ describe('Phase 2 topic board cards, config resolution & slash commands', () => 
     expect(JSON.stringify(withoutBoardUrl)).toContain('刷新看板')
   })
 
+  it('shows 40 characters and shortens the final row before dropping its actions under pressure', () => {
+    const title = '任务'.repeat(19) + '复核'
+    const sessionUrl = 'https://example.com/session/' + 'a'.repeat(3_000)
+    const options = {
+      chatId: 'oc_demo',
+      counts: { active: 1, waiting: 0, done: 0 },
+      openItems: [makeItem(1, 'active', { title, sessionUrl })],
+      doneItems: [],
+      nowMs: 1_700_000_060_000,
+    }
+    const full = JSON.stringify(buildLiveTopicBoardCard(options))
+    expect(full).toContain(`**${title}**`)
+
+    const maxBytes = Buffer.byteLength(full) - 1
+    const compact = JSON.stringify(buildLiveTopicBoardCard({ ...options, maxBytes }))
+    expect(Buffer.byteLength(compact)).toBeLessThanOrEqual(maxBytes)
+    expect(compact).toContain('…**')
+    expect(compact).toContain(sessionUrl)
+    expect(compact).toContain('"op":"mark_done"')
+  })
+
   it('enforces the <= 20KB payload guardrail by progressively trimming overflow rows', () => {
     const longUrl = `https://workmate.example.com/api/workmate/open?session=${'s'.repeat(600)}&ticket=${'t'.repeat(400)}`
     const openItems = Array.from({ length: 12 }, (_, idx) =>

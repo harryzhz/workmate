@@ -11,9 +11,9 @@ export const TOPIC_STATUS_EMOJI: Readonly<Record<TopicStatus, string>> = {
   done: 'DONE',
 }
 
-export const TOPIC_TITLE_HEURISTIC_MAX_WIDTH = 22
+export const TOPIC_TITLE_HEURISTIC_MAX_WIDTH = 40
+export const TOPIC_FOOTER_TITLE_MAX_WIDTH = TOPIC_TITLE_HEURISTIC_MAX_WIDTH
 export const TOPIC_TITLE_MANUAL_MAX_CHARS = 40
-export const TOPIC_FOOTER_TITLE_MAX_WIDTH = 22
 export const IMAGE_FALLBACK_TOPIC_TITLE = '图片讨论'
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g
@@ -61,7 +61,7 @@ function countMeaningfulChars(text: string): number {
 
 /**
  * Truncates text by visual width (CJK/full-width = 1, ASCII = 0.5),
- * preferring punctuation or whitespace boundaries before appending `…`.
+ * preferring breaks only in the last 10% of the available prefix.
  */
 export function truncateTopicTextByWidth(text: string, maxWidth: number): string {
   const clean = text.trim()
@@ -80,7 +80,7 @@ export function truncateTopicTextByWidth(text: string, maxWidth: number): string
     if (acc + w > budget) break
     acc += w
     cutIndex = i + 1
-    if (acc >= budget * 0.6 && BOUNDARY_PUNCT_RE.test(ch)) {
+    if (acc >= budget * 0.9 && BOUNDARY_PUNCT_RE.test(ch)) {
       bestBoundary = i + 1
     }
   }
@@ -139,21 +139,24 @@ function cleanSingleLineBase(raw: string): string {
   return redacted.replace(/\s+/g, ' ').trim()
 }
 
-/**
- * Normalizes a manual or LLM-generated topic title to a safe single line:
- * strips control characters & newlines, redacts credentials/PII, and caps length.
- */
+export function sanitizeTopicTitle(rawTitle: string): string {
+  return cleanSingleLineBase(rawTitle)
+    .replace(/^["'“‘「『]+|["'”’」』]+$/g, '')
+    .trim()
+}
+
+export function truncateTopicTextByChars(text: string, maxChars: number): string {
+  const chars = [...text]
+  if (chars.length <= maxChars) return text
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`
+}
+
+/** Manual and model-generated titles are capped by character count, not visual width. */
 export function normalizeTopicTitle(
   rawTitle: string,
   maxChars = TOPIC_TITLE_MANUAL_MAX_CHARS,
 ): string {
-  const base = cleanSingleLineBase(rawTitle)
-    .replace(/^["'“‘「『]+|["'”’」』]+$/g, '')
-    .trim()
-  if (!base) return ''
-  const chars = [...base]
-  if (chars.length <= maxChars) return base
-  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`
+  return truncateTopicTextByChars(sanitizeTopicTitle(rawTitle), maxChars)
 }
 
 /**
