@@ -691,6 +691,13 @@ describe('joined chat discovery and board membership', () => {
     return { ...app, pool, connect, onChatsSynced, ...connect() }
   }
 
+  async function renameAndWait(app: ReturnType<typeof discovery>) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    app.store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: primary, title: 'before' })
+    expect(app.topics.renameTopic({ chatId, botId: primary, topicAnchor: 'topic', rawTitle: 'after' }).ok).toBe(true)
+    await vi.advanceTimersByTimeAsync(2_100)
+  }
+
   it('finds a page-six member, refreshes on rename, repairs twice and clears its only Pin', async () => {
     const app = discovery()
     await app.command(primary)
@@ -706,10 +713,7 @@ describe('joined chat discovery and board membership', () => {
     expect(await app.pool.syncJoinedChats(primary)).toHaveLength(501)
     expect(app.list).toHaveBeenCalledTimes(6)
     expect(app.store.isBotInChat(primary, chatId)).toBe(true)
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    app.store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: primary, title: 'before' })
-    expect(app.topics.renameTopic({ chatId, botId: primary, topicAnchor: 'topic', rawTitle: 'after' }).ok).toBe(true)
-    await vi.advanceTimersByTimeAsync(2_100)
+    await renameAndWait(app)
     expect(app.patch.mock.calls).toEqual([[primary, 'first-1']])
     for (const command of ['/board', '/tasks pin']) {
       app.pins.clear()
@@ -720,6 +724,113 @@ describe('joined chat discovery and board membership', () => {
     expect(app.pins.size).toBe(0)
     expect(app.send).toHaveBeenCalledTimes(1)
     expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([])
+  })
+
+  const unbound = 'unbound'
+  const bothChats = { code: 0, data: { items: [{ chat_id: chatId }, { chat_id: unbound }], has_more: false } }
+
+  it('rolls the board once on rename after switching from an absent app and timing out', async () => {
+    const app = discovery()
+    await app.command(primary)
+    app.list.mockResolvedValueOnce(empty)
+    await app.pool.syncJoinedChats(primary)
+    expect(app.store.isBotInChat(primary, chatId)).toBe(false)
+
+    const savedGroup = app.store.getGroup(primary, chatId)
+    const savedBoard = app.store.topicBoardRepo.getBoard(chatId)
+    app.store.upsertBot({ ...app.store.getBot(primary)!, larkAppId: 'replacement' })
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
+    const next = app.connect()
+    next.list.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(member)
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow(/同步失败/)
+    expect(app.store.getGroup(primary, chatId)).toEqual(savedGroup)
+    expect(app.store.topicBoardRepo.getBoard(chatId)).toEqual(savedBoard)
+    expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: primary, messageId: 'first-1' }])
+    expect(app.store.isBotInChat(primary, chatId)).toBe(true)
+
+    await renameAndWait(app)
+    expect(app.events).toEqual(['pin first-1', 'pin first-2', 'unpin first-1'])
+    expect(app.store.topicBoardRepo.boardSenderStatus(chatId, 'first-2', primary, 'replacement')).toBe('verified')
+    for (const text of ['/board', '/tasks pin']) {
+      app.pins.clear()
+      expect(await app.command(primary, text)).toContain('已刷新原任务看板')
+      expect(app.pins).toEqual(new Set(['first-2']))
+    }
+    await app.pool.syncJoinedChats(primary)
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(true)
+    expect(await app.command(primary)).toContain('已刷新原任务看板')
+    expect(app.send).toHaveBeenCalledTimes(2)
+    expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: primary, messageId: 'first-2' }])
+  })
+
+  it('drops old unbound chats, honors a new empty list and ignores late old-app membership', async () => {
+    const app = discovery()
+    const late = Promise.withResolvers<unknown>()
+    app.list.mockResolvedValueOnce(bothChats).mockReturnValueOnce(late.promise)
+    await app.pool.syncJoinedChats(primary)
+    expect(app.store.isBotInChat(primary, unbound)).toBe(true)
+    expect(app.store.getGroup(primary, unbound)).toBeUndefined()
+    const pending = app.pool.syncJoinedChats(primary)
+    app.store.upsertBot({ ...app.store.getBot(primary)!, larkAppId: 'replacement' })
+    expect(app.store.isBotInChat(primary, unbound)).toBe(false)
+    const next = app.connect()
+    next.list.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(empty)
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow(/同步失败/)
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
+    expect(app.store.isBotInChat(primary, unbound)).toBe(false)
+    expect(app.store.isBotInChat(primary, chatId)).toBe(true)
+    await app.pool.syncJoinedChats(primary)
+    late.resolve(bothChats)
+    expect(await pending).toEqual([])
+    expect(app.onChatsSynced).toHaveBeenCalledTimes(2)
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(true)
+    expect(app.store.isBotInChat(primary, chatId)).toBe(false)
+    expect(app.store.isBotInChat(primary, unbound)).toBe(false)
+    await renameAndWait(app)
+    for (const text of ['/board', '/tasks pin']) {
+      expect(await app.command(primary, text)).toContain('重试')
+    }
+    expect(app.send).not.toHaveBeenCalled()
+    expect(app.pin).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('retains same-app membership (%s) after edits and reconnect timeout', async (present) => {
+    const app = discovery()
+    app.list.mockResolvedValueOnce(present ? bothChats : empty)
+    await app.pool.syncJoinedChats(primary)
+    app.store.upsertBot({ ...app.store.getBot(primary)!, name: 'Renamed', larkAppSecret: 'updated-fixture' })
+    app.connect().list.mockRejectedValueOnce(new Error('timeout'))
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow(/同步失败/)
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(true)
+    expect(app.store.isBotInChat(primary, chatId)).toBe(present)
+    expect(app.store.isBotInChat(primary, unbound)).toBe(present)
+    expect(await app.command(primary)).toContain(present ? '已加入群 Pin' : '重试')
+  })
+
+  it('keeps both snapshots on a rejected application save and clears only the changed bot on retry', async () => {
+    const app = discovery()
+    app.bind(peer, 'off')
+    app.connect(peer).list.mockResolvedValueOnce(bothChats)
+    app.list.mockResolvedValueOnce(bothChats)
+    await app.pool.syncJoinedChats()
+    const bot = app.store.getBot(primary)!
+    const replacement = { ...bot, larkAppId: 'replacement' }
+    app.store.db.exec(`
+      CREATE TRIGGER reject_app_change BEFORE UPDATE OF lark_app_id ON bots
+      BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END
+    `)
+    expect(() => app.store.upsertBot(replacement)).toThrow(/fixture rollback/)
+    expect(app.store.getBot(primary)?.larkAppId).toBe(bot.larkAppId)
+    for (const id of [primary, peer]) {
+      expect(app.store.hasSyncedChatsForBot(id)).toBe(true)
+      expect(app.store.isBotInChat(id, unbound)).toBe(true)
+    }
+    app.store.db.exec('DROP TRIGGER reject_app_change')
+    app.store.upsertBot(replacement)
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
+    expect(app.store.isBotInChat(primary, unbound)).toBe(false)
+    expect(app.store.hasSyncedChatsForBot(peer)).toBe(true)
+    expect(app.store.isBotInChat(peer, unbound)).toBe(true)
   })
 
   it('keeps cold-start status and the last complete snapshot when discovery fails', async () => {

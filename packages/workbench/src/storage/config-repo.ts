@@ -312,6 +312,9 @@ export class ConfigRepo {
         Date.now(),
       )
     this.botsCache = null
+    if (existing && existing.larkAppId !== finalBot.larkAppId) {
+      this.clearDiscoveredChats(finalBot.id)
+    }
     this.scheduleConfigSnapshot()
     return finalBot
   }
@@ -433,10 +436,7 @@ export class ConfigRepo {
     if (deleted) {
       this.botsCache = null
       this.groupsCache = null
-      this.syncedChatBotIds.delete(id)
-      for (const key of [...this.discoveredChats.keys()]) {
-        if (key.startsWith(`${id}:`)) this.discoveredChats.delete(key)
-      }
+      this.clearDiscoveredChats(id)
       this.scheduleConfigSnapshot()
     }
     return deleted
@@ -605,6 +605,13 @@ export class ConfigRepo {
     return existed
   }
 
+  private clearDiscoveredChats(botId: string): void {
+    this.syncedChatBotIds.delete(botId)
+    for (const [key, chat] of this.discoveredChats) {
+      if (chat.botId === botId) this.discoveredChats.delete(key)
+    }
+  }
+
   mergeDiscoveredChats(botId: string, chats: readonly DiscoveredLarkChat[]): void {
     const now = Date.now()
     let configMutated = false
@@ -633,9 +640,7 @@ export class ConfigRepo {
       }
     })
     // Publish membership only after all associated database writes have committed.
-    for (const [key, chat] of this.discoveredChats) {
-      if (chat.botId === botId) this.discoveredChats.delete(key)
-    }
+    this.clearDiscoveredChats(botId)
     for (const chat of chats) this.discoveredChats.set(buildGroupKey(botId, chat.chatId), chat)
     this.syncedChatBotIds.add(botId)
     if (configMutated) {
