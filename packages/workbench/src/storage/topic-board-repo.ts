@@ -197,6 +197,28 @@ export class TopicBoardRepo {
     })
   }
 
+  trackPin(chatId: string, messageId: string, botId: string): boolean {
+    const result = this.db.prepare(
+      `INSERT INTO chat_topic_board_pins (chat_id, message_id, bot_id) VALUES (?, ?, ?)
+       ON CONFLICT (chat_id, message_id) DO NOTHING`,
+    ).run(chatId, messageId, botId)
+    return Number(result.changes) > 0
+  }
+
+  // Bound each cleanup pass even if the bot lacked permission for many card rotations.
+  listPins(chatId: string, exceptMessageId = ''): { messageId: string; botId: string }[] {
+    return this.db.prepare(
+      `SELECT message_id AS messageId, bot_id AS botId FROM chat_topic_board_pins
+       WHERE chat_id = ? AND message_id <> ? ORDER BY rowid DESC LIMIT 20`,
+    ).all(chatId, exceptMessageId) as { messageId: string; botId: string }[]
+  }
+
+  forgetPin(chatId: string, messageId: string): void {
+    this.db.prepare(
+      'DELETE FROM chat_topic_board_pins WHERE chat_id = ? AND message_id = ?',
+    ).run(chatId, messageId)
+  }
+
   updateBoardTab(
     rawChatId: string,
     input: {

@@ -61,6 +61,9 @@ export async function pinLarkMessage(
   if (!cleanId) throw new Error('messageId is required')
   const res = await client.im.pin.create({ data: { message_id: cleanId } })
   assertOk(res, 'pinMessage')
+  if (res?.data?.pin?.message_id !== cleanId) {
+    throw new Error('飞书未确认该消息的 Pin 状态')
+  }
 }
 
 export async function unpinLarkMessage(

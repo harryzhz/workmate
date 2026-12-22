@@ -75,19 +75,14 @@ async function handleTasksBoardOrTabAction(
 
   if (action === 'pin') {
     persistGroupTopicToggle(host, chatId, input.bot.id, { topicBoardEnabled: 'on' })
-    const res = await host.topicBoard.syncBoardNow(chatId, input.bot.id)
-    if (!res.ok) {
-      await input.reply(`已开启本群动态任务看板，但立即刷新失败：${res.error ?? '未知错误'}`)
+    const res = await host.topicBoard.syncBoardNow(chatId, input.bot.id, { ensurePin: true })
+    if (!res.ok && !res.messageId) {
+      await input.reply(`已开启本群动态任务看板，但同步失败：${res.error ?? '未知错误'}`)
       return
     }
-    const modeNote =
-      res.pinnedMode === 'top_notice'
-        ? '已置顶到群顶部'
-        : res.pinnedMode === 'pin'
-          ? '已降级固定到群 Pin'
-          : '已发送任务看板卡片'
-    const actionNote = res.action === 'patched' ? '已刷新现有群顶任务看板' : `已开启本群动态任务看板，${modeNote}`
-    await input.reply(res.warning ? `${actionNote}（${res.warning}）。` : `${actionNote}。`)
+    const card = res.action === 'patched' ? '已刷新原任务看板卡片' : '已在群主消息流发送动态任务看板'
+    const pin = res.ok ? '已加入群 Pin' : res.error
+    await input.reply([`${card}，${pin}`, res.warning].filter(Boolean).join('。') + '。')
     return
   }
 
@@ -96,8 +91,8 @@ async function handleTasksBoardOrTabAction(
     const res = await host.topicBoard.unpinBoard(chatId, input.bot.id)
     await input.reply(
       res.warning
-        ? `已关闭本群动态任务看板（${res.warning}）。`
-        : '已关闭本群动态任务看板并取消置顶。',
+        ? `已停止自动更新。${res.warning}。请用 /tasks unpin 重试。`
+        : '已关闭本群动态任务看板并取消看板 Pin 和置顶。',
     )
     return
   }

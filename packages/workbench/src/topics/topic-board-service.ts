@@ -3,6 +3,7 @@ import {
   buildFeishuThreadAppLink,
   buildLiveTopicBoardCard,
   describeLarkApiError,
+  redactSecretsAndPii,
   resolveEffectiveCardBot,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
@@ -36,6 +37,12 @@ const MAX_BOARD_OPEN_ITEMS = 10
 const MAX_BOARD_DONE_ITEMS = 5
 export const MEMBER_AUTH_CACHE_TTL_MS = 60_000
 const MAX_MEMBER_AUTH_CACHE = 256
+
+interface BoardSyncOptions {
+  readonly forceNewCard?: boolean
+  /** Explicit /tasks pin and /board requests also repair a manually removed Pin. */
+  readonly ensurePin?: boolean
+}
 
 export interface TopicBoardSyncResult {
   readonly ok: boolean
@@ -86,6 +93,12 @@ function formatLarkBoardError(err: unknown): string {
   return `${detail.code ? `飞书错误 ${detail.code}：` : ''}${detail.message}`
 }
 
+function formatBoardCardError(err: unknown): string {
+  // Missing-scope errors include an app-specific authorization URL.
+  if (describeLarkApiError(err).code === '99991672') return '飞书应用缺少对应权限（99991672）'
+  return redactSecretsAndPii(formatLarkBoardError(err))
+}
+
 function parseTopicBoardActionValue(value: Record<string, unknown>): ParsedBoardAction | undefined {
   if (value.kind !== 'topic_board') return undefined
   const rawOp = typeof value.op === 'string' ? value.op.trim() : ''
@@ -117,8 +130,8 @@ function tabMatchesChatBoard(tab: LarkChatTab, chatId: string): boolean {
 
 /**
  * Orchestrates each group's single living Feishu task board card (2s debounced
- * in-place `patch`, 13-day automatic card rolling, `top_notice -> pin -> none`
- * graceful degradation, unique owner enforcement, Fail-Closed card callbacks)
+ * in-place `patch`, 13-day automatic card rolling, independent message Pin and
+ * group notice, unique owner enforcement, Fail-Closed card callbacks)
  * and optional Feishu Chat Tab binding.
  */
 export class TopicBoardService {
@@ -311,13 +324,13 @@ export class TopicBoardService {
   }
 
   /**
-   * Immediately creates, patches, or rolls (after 13 days / patch failure) the group's
+   * Immediately creates, patches, or rolls (after 13 days / invalidation) the group's
    * single living task board card, serialized per `chatId`.
    */
   syncBoardNow(
     rawChatId: string,
     fallbackBotId: string,
-    options: { readonly forceNewCard?: boolean } = {},
+    options: BoardSyncOptions = {},
   ): Promise<TopicBoardSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
@@ -330,7 +343,7 @@ export class TopicBoardService {
   private async performSyncBoard(
     chatId: string,
     fallbackBotId: string,
-    options: { readonly forceNewCard?: boolean },
+    options: BoardSyncOptions,
   ): Promise<TopicBoardSyncResult> {
     if (this.isInactive()) return { ok: false, error: '服务已停止' }
 
@@ -338,69 +351,65 @@ export class TopicBoardService {
     const ownerBot = this.host.store.getBot(ownerBotId)
     if (!ownerBot) return { ok: false, error: `未找到主控数字伙伴 ${ownerBotId}` }
 
+    const repo = this.host.store.topicBoardRepo
+    const existing = repo.getBoard(chatId)
     const transport = this.host.getTransport(ownerBot.id)
     if (!transport) {
       const err = `主控数字伙伴「${ownerBot.name}」当前未连接飞书，暂无法更新群顶看板`
-      this.host.store.topicBoardRepo.recordError(chatId, ownerBot.id, err, this.nowMs())
+      repo.recordError(chatId, existing?.botId ?? ownerBot.id, err, this.nowMs())
       return { ok: false, error: err }
     }
 
     const ownerGroup = this.loadEffectiveGroup(ownerBot.id, chatId)
     const card = this.buildBoardCard(chatId, ownerBot, ownerGroup)
     const nowMs = this.nowMs()
-    const existing = this.host.store.topicBoardRepo.getBoard(chatId)
-    const ageMs =
-      existing?.boardCreatedAtMs !== undefined ? Math.max(0, nowMs - existing.boardCreatedAtMs) : Infinity
     const canPatch =
       !options.forceNewCard &&
-      Boolean(existing?.boardMessageId) &&
       existing?.botId === ownerBot.id &&
-      ageMs < this.rollCardAgeMs
+      (existing.boardCreatedAtMs === undefined || nowMs - existing.boardCreatedAtMs < this.rollCardAgeMs)
 
-    if (canPatch && existing?.boardMessageId) {
+    let patched = false
+    if (canPatch && existing.boardMessageId) {
       try {
         await transport.patchMessageCard(existing.boardMessageId, card, { throwOnError: true })
-        const board = this.host.store.topicBoardRepo.upsertBoard({
-          chatId,
-          botId: ownerBot.id,
-          lastSyncedAtMs: nowMs,
-          lastError: null,
-          updatedAtMs: nowMs,
-        })
-        await this.maybeRefreshExpiringChatTab(chatId, ownerBot, ownerGroup, board ?? existing, nowMs)
-        return {
-          ok: true,
-          action: 'patched',
-          messageId: existing.boardMessageId,
-          pinnedMode: existing.pinnedMode,
-          ...(board ? { board } : {}),
-        }
+        patched = true
       } catch (err) {
-        // Card may be deleted, recalled, or past Feishu's 14-day patch window — roll a fresh card below.
-        this.host.ctx.logger?.warn?.(
-          `[workmate][topic-board] patch failed for ${chatId}/${existing.boardMessageId}, rolling fresh card: ${err instanceof Error ? err.message : String(err)}`,
-        )
+        // Only a recalled, expired or deleted message warrants posting a replacement.
+        const { code } = describeLarkApiError(err)
+        if (code !== '230011' && code !== '230031' && code !== '230110') {
+          const error = `更新原卡片失败（${formatBoardCardError(err)}），已保留原卡，请稍后重试`
+          repo.recordError(chatId, ownerBot.id, error, nowMs)
+          return { ok: false, error }
+        }
       }
     }
 
-    const freshResult = await this.sendAndPinFreshBoardCard({
-      chatId,
-      ownerBot,
-      transport,
-      card,
-      existing,
-      nowMs,
-    })
-    if (freshResult.ok) {
-      await this.maybeRefreshExpiringChatTab(
+    let result: TopicBoardSyncResult
+    if (patched && existing?.boardMessageId) {
+      const board = repo.upsertBoard({
         chatId,
-        ownerBot,
-        ownerGroup,
-        freshResult.board ?? existing,
-        nowMs,
-      )
+        botId: ownerBot.id,
+        lastSyncedAtMs: nowMs,
+        updatedAtMs: nowMs,
+      })
+      result = {
+        ok: true,
+        action: 'patched',
+        messageId: existing.boardMessageId,
+        pinnedMode: existing.pinnedMode,
+        board,
+      }
+    } else {
+      result = await this.sendFreshBoardCard({ chatId, ownerBot, transport, card, existing, nowMs })
     }
-    return freshResult
+    if (!result.ok || !result.messageId) return result
+    if (!patched || options.ensurePin) {
+      result = await this.ensureBoardPin(chatId, ownerBot.id, transport, result.messageId, result)
+    }
+    if (result.ok) {
+      await this.maybeRefreshExpiringChatTab(chatId, ownerBot, ownerGroup, result.board, nowMs)
+    }
+    return result
   }
 
   private verifyExistingBoardTicket(chatId: string, ticket: string, nowMs: number): boolean {
@@ -475,7 +484,7 @@ export class TopicBoardService {
     }
   }
 
-  private async sendAndPinFreshBoardCard(input: {
+  private async sendFreshBoardCard(input: {
     readonly chatId: string
     readonly ownerBot: LarkBotConfig
     readonly transport: LarkBotTransport
@@ -494,13 +503,13 @@ export class TopicBoardService {
       })
       newMsgId = sent.messageId?.trim()
     } catch (err) {
-      const readable = `发送群任务看板卡片失败：${formatLarkBoardError(err)}`
-      this.host.store.topicBoardRepo.recordError(chatId, ownerBot.id, readable, nowMs)
+      const readable = `发送群任务看板卡片失败：${formatBoardCardError(err)}`
+      this.host.store.topicBoardRepo.recordError(chatId, existing?.botId ?? ownerBot.id, readable, nowMs)
       return { ok: false, error: readable }
     }
     if (!newMsgId) {
       const readable = '发送群任务看板卡片未返回 message_id'
-      this.host.store.topicBoardRepo.recordError(chatId, ownerBot.id, readable, nowMs)
+      this.host.store.topicBoardRepo.recordError(chatId, existing?.botId ?? ownerBot.id, readable, nowMs)
       return { ok: false, error: readable }
     }
 
@@ -510,28 +519,14 @@ export class TopicBoardService {
       await transport.putChatTopNotice(chatId, newMsgId)
       pinnedMode = 'top_notice'
     } catch (topErr) {
-      try {
-        await transport.pinMessage(newMsgId)
-        pinnedMode = 'pin'
-        warning = `群置顶不可用（${formatLarkBoardError(topErr)}），已自动降级为群 Pin`
-      } catch (pinErr) {
-        pinnedMode = 'none'
-        warning = `群置顶与 Pin 均不可用（${formatLarkBoardError(pinErr)}），已发送普通任务看板卡片`
-      }
+      warning = `群置顶不可用（${formatBoardCardError(topErr)}）`
     }
 
-    if (
-      existing?.boardMessageId &&
-      existing.boardMessageId !== newMsgId &&
-      existing.pinnedMode === 'pin'
-    ) {
-      const prevTransport = this.host.getTransport(existing.botId) ?? transport
-      await prevTransport.unpinMessage(existing.boardMessageId).catch(() => {
-        // Best-effort cleanup of superseded pinned board message.
-      })
+    const repo = this.host.store.topicBoardRepo
+    if (existing?.boardMessageId && existing.pinnedMode === 'pin') {
+      repo.trackPin(chatId, existing.boardMessageId, existing.botId)
     }
-
-    const board = this.host.store.topicBoardRepo.updateBoardMessage(chatId, {
+    const board = repo.updateBoardMessage(chatId, {
       botId: ownerBot.id,
       boardMessageId: newMsgId,
       boardCreatedAtMs: nowMs,
@@ -551,45 +546,121 @@ export class TopicBoardService {
     }
   }
 
-  /**
-   * Best-effort removes top-notice / pin for the group's current board card and
-   * clears tracked board message metadata.
-   */
+  private async ensureBoardPin(
+    chatId: string,
+    botId: string,
+    transport: LarkBotTransport,
+    messageId: string,
+    result: TopicBoardSyncResult,
+  ): Promise<TopicBoardSyncResult> {
+    const repo = this.host.store.topicBoardRepo
+    // A timeout can occur after Feishu accepted the Pin. Retain the target for
+    // idempotent deletion even when the acknowledgement is lost.
+    const newlyTracked = repo.trackPin(chatId, messageId, botId)
+    try {
+      await transport.pinMessage(messageId)
+    } catch (err) {
+      // A definite rejection cannot have created a new Pin. Keep any earlier target.
+      const { code } = describeLarkApiError(err)
+      if (newlyTracked && code && ['230027', '230046', '230047', '99991672'].includes(code)) {
+        repo.forgetPin(chatId, messageId)
+      }
+      const error = `消息 Pin 失败（${formatBoardCardError(err)}）。请用 /tasks pin 重试`
+      const board = repo.recordError(chatId, botId, error, this.nowMs())
+      return { ...result, ok: false, error, board }
+    }
+
+    const cleanup = await this.removeBoardPins(chatId, transport, messageId)
+    const warning = [result.warning, cleanup && `${cleanup}，请用 /tasks pin 重试`]
+      .filter(Boolean)
+      .join('。')
+    // Keep the legacy surface indicator for notice cleanup and existing clients.
+    const pinnedMode = result.pinnedMode === 'top_notice' ? 'top_notice' : 'pin'
+    const board = repo.upsertBoard({
+      chatId,
+      botId,
+      pinnedMode,
+      lastError: warning || null,
+      updatedAtMs: this.nowMs(),
+    })
+    return { ...result, pinnedMode, board, ...(warning ? { warning } : {}) }
+  }
+
+  private async removeBoardPins(
+    chatId: string,
+    fallback: LarkBotTransport | undefined,
+    keepMessageId?: string,
+  ): Promise<string | undefined> {
+    const repo = this.host.store.topicBoardRepo
+    const label = keepMessageId ? '旧卡' : '看板'
+    let warning: string | undefined
+    const targets = repo.listPins(chatId, keepMessageId)
+    for (const { messageId, botId } of targets) {
+      const transport = this.host.getTransport(botId) ?? fallback
+      if (!transport) {
+        warning ??= `无法取消${label} Pin，机器人未连接飞书`
+        continue
+      }
+      try {
+        await transport.unpinMessage(messageId)
+      } catch (err) {
+        warning ??= `取消${label} Pin 失败（${formatBoardCardError(err)}）`
+        continue
+      }
+      repo.forgetPin(chatId, messageId)
+    }
+    if (!warning && targets.length && repo.listPins(chatId, keepMessageId).length) {
+      return `仍有${label} Pin 待取消`
+    }
+    return warning
+  }
+
   unpinBoard(rawChatId: string, fallbackBotId = ''): Promise<TopicBoardSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     this.cancelPendingDebounce(chatId)
     return this.enqueueChatTask(chatId, async () => {
+      const repo = this.host.store.topicBoardRepo
       const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
-      const existing = this.host.store.topicBoardRepo.getBoard(chatId)
+      const existing = repo.getBoard(chatId)
       const targetBotId = existing?.botId || ownerBotId
       const transport = this.host.getTransport(targetBotId) ?? this.host.getTransport(ownerBotId)
-      let warning: string | undefined
+      const warnings: string[] = []
+      if (existing?.boardMessageId && existing.pinnedMode === 'pin') {
+        repo.trackPin(chatId, existing.boardMessageId, targetBotId)
+      }
+      const pinWarning = await this.removeBoardPins(chatId, transport)
+      if (pinWarning) warnings.push(pinWarning)
 
-      if (existing?.boardMessageId && transport) {
+      // Feishu deletes the notice by chat, never do this for a Pin-only card or on rotation.
+      let hasNotice = Boolean(existing?.boardMessageId && existing.pinnedMode === 'top_notice')
+      if (hasNotice && transport) {
         try {
-          if (existing.pinnedMode === 'top_notice') {
-            await transport.deleteChatTopNotice(chatId)
-          } else if (existing.pinnedMode === 'pin') {
-            await transport.unpinMessage(existing.boardMessageId)
-          }
+          await transport.deleteChatTopNotice(chatId)
+          hasNotice = false
         } catch (err) {
-          warning = `取消原卡片置顶/Pin 失败（${formatLarkBoardError(err)}），已停止自动更新`
+          warnings.push(`取消群置顶失败（${formatBoardCardError(err)}）`)
         }
+      } else if (hasNotice) {
+        warnings.push('无法取消群置顶，机器人未连接飞书')
       }
 
-      const board = this.host.store.topicBoardRepo.clearBoardMessage(chatId, {
-        botId: ownerBotId,
-        lastError: warning ?? null,
-        updatedAtMs: this.nowMs(),
-      })
-      return {
-        ok: true,
-        action: 'unpinned',
-        pinnedMode: 'none',
-        ...(warning ? { warning } : {}),
-        ...(board ? { board } : {}),
-      }
+      const warning = warnings.join('。')
+      const pinnedMode = hasNotice ? 'top_notice' : 'none'
+      const board = warning
+        ? repo.upsertBoard({
+            chatId,
+            botId: targetBotId,
+            pinnedMode,
+            lastError: warning,
+            updatedAtMs: this.nowMs(),
+          })
+        : repo.clearBoardMessage(chatId, {
+            botId: ownerBotId,
+            lastError: null,
+            updatedAtMs: this.nowMs(),
+          })
+      return { ok: true, action: 'unpinned', pinnedMode, board, ...(warning ? { warning } : {}) }
     })
   }
 
@@ -903,7 +974,6 @@ export class TopicBoardService {
         chatId,
         botId: ownerBot.id,
         lastSyncedAtMs: nowMs,
-        lastError: null,
         updatedAtMs: nowMs,
       })
     }
