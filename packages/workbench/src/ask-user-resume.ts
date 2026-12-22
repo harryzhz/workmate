@@ -3,8 +3,10 @@ import {
   type InboundLarkMessage, type LarkAskUserAnswerItem, type LarkReminderOrigin,
   type LarkBotConfig, type LarkGroupConfig,
 } from '@workmate/channel-lark'
+import { resolveFeishuApprovalOrigin } from './approval-policy.js'
 import type { FeishuAskUserServiceHost, PendingUserQuestionView } from './ask-user-model.js'
 import type { ExecutingTurnContext, InboundPipelineHost } from './inbound-pipeline.js'
+import type { QuestionDelivery } from './question-admission.js'
 import type { AgentDecision } from './session-coordinator.js'
 import type { LarkBridgeStore } from './store.js'
 
@@ -30,6 +32,7 @@ export interface QuestionTarget {
 }
 
 export interface WaitingQuestion {
+  readonly previous?: QuestionSubmission
   readonly view: PendingUserQuestionView
   readonly origin: LarkReminderOrigin
   readonly target: QuestionTarget
@@ -39,6 +42,7 @@ export interface WaitingQuestion {
 }
 
 export interface QuestionSubmission {
+  delivery?: QuestionDelivery
   readonly answers: readonly LarkAskUserAnswerItem[]
   readonly status: 'answered' | 'skipped'
   readonly operatorLabel: string
@@ -48,7 +52,8 @@ export interface QuestionSubmission {
 export interface QuestionResume extends WaitingQuestion, QuestionSubmission {
   /** Revalidate immediately before dispatch, after any time in the session mailbox. */
   readonly canSubmit: () => boolean
-  readonly onAccepted: () => void
+  readonly onDispatched: (messageId: string) => void
+  readonly onAccepted: (previous?: boolean) => void
   readonly onRejected: () => void
 }
 
@@ -62,13 +67,33 @@ export function captureQuestionTarget(host: FeishuAskUserServiceHost, sid: strin
   }
 }
 
-export function isQuestionCurrent(store: LarkBridgeStore, { view, origin, target }: WaitingQuestion): boolean {
+export function resolveQuestionOrigin(host: FeishuAskUserServiceHost, sid: string, ordinary: boolean) {
+  const base = resolveFeishuApprovalOrigin(host, sid)
+  const requester = ordinary && host.getExecutingTurnContext(sid)?.questionRequester
+  if (!base || !requester) return base
+  const { bot, origin } = base
+  if (requester.sessionId !== sid || !origin.chatId) return null
+  const view = {
+    sessionId: sid, botId: bot.id, chatId: origin.chatId, chatType: origin.chatType,
+    requesterOpenId: requester.openId,
+  }
+  const pinned = origin.chatType === 'p2p' ? { ...origin, userOpenId: requester.openId } : origin
+  if (!isQuestionCurrent(host.store, { view, origin: pinned, target: requester })) return null
+  return { bot, origin: pinned, requesterOpenId: requester.openId, requesterName: requester.name }
+}
+
+export function isQuestionCurrent(store: LarkBridgeStore, { view, origin, target }: {
+  view: Pick<PendingUserQuestionView, 'sessionId' | 'botId' | 'chatId' | 'chatType' | 'requesterOpenId'>
+  origin: LarkReminderOrigin
+  target: QuestionTarget
+}): boolean {
   const bot = store.getBot(view.botId)
   if (!bot?.enabled || bot.larkAppId !== origin.larkAppId) return false
   if (view.chatType === 'group') {
     if (!isGroupEnabled(bot, store.getEffectiveGroup(bot.id, view.chatId))) return false
   } else {
-    const peer = origin.userOpenId || view.requesterOpenId
+    const peer = origin.userOpenId
+    if (peer !== view.requesterOpenId) return false
     if (!bot.p2pEnabled || !peer || (bot.allowedUsers.length && !bot.allowedUsers.includes(peer) && !bot.adminUsers.includes(peer))) return false
   }
   const task = store.getManagedSession(view.sessionId)
@@ -77,7 +102,7 @@ export function isQuestionCurrent(store: LarkBridgeStore, { view, origin, target
   if (!binding) return !target.bound
   return binding.sessionId === view.sessionId && binding.botId === bot.id &&
     binding.chatId === view.chatId && binding.larkAppId === origin.larkAppId &&
-    (!binding.userOpenId || view.chatType !== 'p2p' || binding.userOpenId === origin.userOpenId)
+    binding.chatType === view.chatType && (view.chatType !== 'p2p' || binding.userOpenId === origin.userOpenId)
 }
 
 /** A reply is data for a pinned session, never an incoming user command or a new routing decision. */
@@ -87,6 +112,7 @@ export function prepareQuestionResume(host: InboundPipelineHost, input: Question
   const bot = host.store.getBot(botId)
   const transport = host.connections.getTransport(botId)
   if (!bot || !transport || host.isDisposed() || host.isDraining?.() || !input.canSubmit()) return
+  if (!isQuestionCurrent(host.store, input)) return
   const binding = host.store.getBindingBySessionId(sessionId)
   const runtime = binding ?? target.runtime
   if (!runtime || !target.routeKey || (!binding && !host.store.getManagedSession(sessionId))) return
@@ -98,6 +124,10 @@ export function prepareQuestionResume(host: InboundPipelineHost, input: Question
   ].join('\n')
   const msg: InboundLarkMessage = {
     botId, chatId, chatType, larkAppId: bot.larkAppId, senderType: 'bot',
+    ...(view.requesterOpenId ? { questionRequester: {
+      sessionId, routeKey: target.routeKey, bound: target.bound,
+      openId: view.requesterOpenId, name: view.requesterName,
+    } } : {}),
     messageId: questionReplyId(view.id), msgType: 'text', text, rawContent: '',
     createTimeMs: Date.now(), mentions: [], imageKeys: [],
     replyAnchorMessageId: origin.replyToMessageId || input.cardMessageId,

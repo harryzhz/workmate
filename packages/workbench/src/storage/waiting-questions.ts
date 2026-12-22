@@ -9,7 +9,7 @@ export function saveWaitingQuestion(db: BridgeDatabase, item: WaitingQuestion, s
   const { view, target, origin, waitCallId, cardMessageId, cardDeliveryError } = item
   db.setMeta(PREFIX + view.id, JSON.stringify({
     view: { ...view, sessionUrl: undefined }, target, origin, waitCallId,
-    cardMessageId, cardDeliveryError, submission,
+    cardMessageId, cardDeliveryError, submission, previous: item.previous,
   }))
 }
 

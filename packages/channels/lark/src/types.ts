@@ -1155,6 +1155,14 @@ export interface LarkMention {
 }
 
 export interface InboundLarkMessage {
+  /** Only for ordinary follow-up questions on an internal reply, never an actor or approval grant. */
+  readonly questionRequester?: {
+    readonly sessionId: string
+    readonly routeKey: string
+    readonly bound: boolean
+    readonly openId: string
+    readonly name?: string
+  }
   readonly botId: string
   readonly larkAppId: string
   readonly botOpenId?: string

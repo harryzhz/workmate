@@ -247,9 +247,9 @@ export class InboundPipeline {
     let accepted = false
     const questionReply = {
       ...input,
-      onAccepted: () => {
+      onAccepted: (previous?: boolean) => {
         accepted = true
-        input.onAccepted()
+        input.onAccepted(previous)
       },
     }
     void this.runAgentTurn(bot, transport, msg, decision, group, createTraceId(), {

@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { isQuestionReceipt, watchQuestionAdmission, withdrawQueuedAnswer } from './question-admission.js'
+import { loadSessionEventsForRecovery } from './turn-recovery.js'
 import {
   buildAskUserPresentation,
   buildAskUserStatusCard,
@@ -27,7 +31,7 @@ import {
 } from './ask-user-model.js'
 
 import {
-  captureQuestionTarget, isQuestionCurrent, questionReplyId, type QuestionSubmission, type WaitingQuestion,
+  captureQuestionTarget, isQuestionCurrent, questionReplyId, resolveQuestionOrigin, type QuestionSubmission, type WaitingQuestion,
 } from './ask-user-resume.js'
 import {
   loadWaitingQuestions, MAX_WAITING_QUESTIONS, removeWaitingQuestion, saveWaitingQuestion,
@@ -62,6 +66,8 @@ interface PendingQuestionRecord extends WaitingQuestion {
   cardDeliveryError?: string
   settled: boolean
   submission?: QuestionSubmission
+  previous?: QuestionSubmission
+  stopAdmission?: () => void
   dispatching?: boolean
   timer?: ReturnType<typeof setTimeout>
   cleanupAbort?: () => void
@@ -88,19 +94,27 @@ export class FeishuAskUserService {
   start(): void {
     this.disposed = false
     const waiting = loadWaitingQuestions(this.host.store.db)
-    // A crash can leave both the queued claim and the host's admission marker.
-    // Once the latter exists, recovery owns delivery and must never submit the answer again.
-    const admitted = new Set(waiting.some((q) => q.submission)
-      ? this.host.store.listPendingTurns().filter((t) => t.userMessageId || t.targetTurn !== undefined).map((t) => t.id)
-      : [])
+    const turns = new Map(waiting.some((q) => q.submission)
+      ? this.host.store.listPendingTurns().map((turn) => [turn.id, turn] as const) : [])
     for (const saved of waiting) {
-      if (saved.view.questions.some((q) => q.intent) || !isQuestionCurrent(this.host.store, saved) ||
-          admitted.has(questionReplyId(saved.view.id))) {
+      if (saved.view.questions.some((q) => q.intent) || !isQuestionCurrent(this.host.store, saved)) {
         removeWaitingQuestion(this.host.store.db, saved.view.id)
         continue
       }
       const view = { ...saved.view, sessionUrl: this.host.sessionWebUrl(saved.view.sessionId) }
-      this.pending.set(view.id, { ...saved, view, settled: false })
+      const record: PendingQuestionRecord = { ...saved, view, settled: false }
+      this.pending.set(view.id, record)
+      const turn = turns.get(questionReplyId(view.id))
+      // Older snapshots wrote the provisional ID only on pending_turns.
+      if (record.submission && !record.submission.delivery && turn?.sessionId === view.sessionId) {
+        if (turn.userMessageId) {
+          record.submission.delivery = { kind: 'followup', messageId: turn.userMessageId }
+          this.persist(record)
+        } else if (turn.targetTurn !== undefined) {
+          this.rejectDelivery(record, record.submission)
+          this.host.store.deletePendingTurn(turn.id)
+        }
+      }
     }
     const onFn = (this.host.ctx as unknown as {
       on?: (
@@ -158,6 +172,7 @@ export class FeishuAskUserService {
         this.expireWait(record)
       }
       if (record.view.mode === 'continued') {
+        record.stopAdmission?.()
         this.pending.delete(id)
         continue
       }
@@ -183,8 +198,8 @@ export class FeishuAskUserService {
     return this.recent.slice(0, Math.max(1, Math.min(MAX_RECENT_QUESTIONS, limit)))
   }
 
-  resolveFeishuOrigin(sessionId: string) {
-    return resolveFeishuApprovalOrigin(this.host, sessionId)
+  resolveFeishuOrigin(sessionId: string, ordinary = true) {
+    return resolveQuestionOrigin(this.host, sessionId, ordinary)
   }
 
   private async askFromWaterfall(input: {
@@ -255,7 +270,7 @@ export class FeishuAskUserService {
     rejectForeground: PendingQuestionRecord['rejectForeground'],
   ): void {
     const cleanSid = input.sessionId.trim()
-    const resolved = resolveFeishuApprovalOrigin(this.host, cleanSid)
+    const resolved = this.resolveFeishuOrigin(cleanSid, input.questions.every((q) => !q.intent))
     if (!resolved) {
       const err = createCodedQuestionError('当前会话未绑定飞书群聊或私聊', 'NO_PROVIDER')
       if (rejectForeground) rejectForeground(err)
@@ -440,10 +455,15 @@ export class FeishuAskUserService {
   }
 
   private cancel(record: PendingQuestionRecord): void {
-    this.settlePending(record.view.id, {
+    const delivery = record.submission?.delivery ?? record.previous?.delivery
+    const { id, sessionId } = record.view
+    this.settlePending(id, {
       status: 'cancelled', answers: [],
       rejectError: createCodedQuestionError('任务已取消', 'ASK_ABORTED'),
     })
+    if (!delivery) return
+    const agent = this.host.ctx.agents?.get?.(brandString<SessionId>(sessionId))
+    if (agent?.session.id === sessionId) withdrawQueuedAnswer(agent, delivery)
   }
 
   cancelMatching(scope: { botId?: string; sessionId?: string; messageId?: string; routeKey?: string }): number {
@@ -686,7 +706,7 @@ export class FeishuAskUserService {
     }
     if (view.mode === 'continued') {
       const submission = { status, answers, operatorLabel, operatorOpenId: options?.operatorOpenId }
-      return this.submitLate(record, submission, syncCard)
+      return this.submitLate(record, submission)
     }
     return this.finishAnswer(record, { answers, status, operatorLabel }, syncCard)
   }
@@ -708,67 +728,145 @@ export class FeishuAskUserService {
       : { toast: '已提交回答，数字伙伴将继续处理', toastType: 'success', ...(card ? { card } : {}) }
   }
 
-  resumeQueued(botId?: string): void {
+  private rejectDelivery(record: PendingQuestionRecord, submission: QuestionSubmission): void {
+    const { id, botId, chatId, sessionId } = record.view
+    if (this.disposed || this.pending.get(id) !== record || record.submission !== submission) return
+    record.stopAdmission?.()
+    record.stopAdmission = undefined
+    if (submission.delivery) record.previous = submission
+    if (record.previous) this.observePrevious(record, record.previous)
+    record.submission = undefined
+    record.dispatching = false
+    if (!isQuestionCurrent(this.host.store, record)) {
+      this.cancel(record)
+      return
+    }
+    record.view = { ...record.view, resumeError: '原会话暂未受理，请重新提交' }
+    this.persist(record)
+    this.recordAudit(botId, chatId, sessionId, '晚答续办未受理，保留原卡可重试', true)
+  }
+
+  // A delayed receiver can outlive its observer timeout or resume from the durable host inbox.
+  // This receipt-only listener never blocks retry and is detached on replacement, cancellation or shutdown.
+  private observePrevious(record: PendingQuestionRecord, previous: QuestionSubmission): void {
+    const delivery = previous.delivery
+    if (!delivery) return
+    record.stopAdmission?.()
+    record.stopAdmission = this.host.ctx.on('session/event', (session, event) => {
+      if (session.id !== record.view.sessionId || record.previous !== previous || !isQuestionReceipt(delivery, event)) return
+      if (!this.disposed && this.pending.get(record.view.id) === record) this.finishAnswer(record, previous, false)
+    }, { global: true })
+  }
+
+  private acceptDelivery(record: PendingQuestionRecord, submission: QuestionSubmission, previous = false): void {
+    if (this.disposed || this.pending.get(record.view.id) !== record || record.submission !== submission) return
+    this.finishAnswer(record, previous && record.previous ? record.previous : submission, false)
+  }
+
+  /** A restart may fall on either side of user/message. A provisional turn ID alone proves neither. */
+  async reconcileDispatched(): Promise<void> {
     for (const record of this.pending.values()) {
-      if (botId && record.view.botId !== botId) continue
-      if (!record.dispatching && record.submission) this.submitLate(record, record.submission, false)
+      if (record.dispatching) continue
+      const { view } = record
+      const attempt = record.submission?.delivery ? record.submission : record.previous
+      const delivery = attempt?.delivery
+      if (!attempt || !delivery) continue
+      if (attempt === record.previous) {
+        this.observePrevious(record, attempt)
+      } else {
+        record.dispatching = true
+        record.stopAdmission = watchQuestionAdmission(
+          this.host.ctx, view.sessionId, delivery,
+          () => this.acceptDelivery(record, attempt), () => this.rejectDelivery(record, attempt),
+        )
+      }
+      const match = (event: SessionEvent) => isQuestionReceipt(delivery, event)
+      const events = await loadSessionEventsForRecovery(this.host.ctx, view.sessionId, match)
+      if (this.disposed || this.pending.get(view.id) !== record) continue
+      if (attempt !== record.submission && attempt !== record.previous) continue
+      if (events?.some(match)) {
+        this.finishAnswer(record, attempt, false)
+        continue
+      }
+      if (attempt === record.previous) continue
+      const live = this.host.ctx.agents?.get?.(brandString<SessionId>(view.sessionId))
+      if (live?.status === 'running') continue
+      // No live consumer. Let the user retry, but check the restored inbox before replacing this attempt.
+      this.host.store.deletePendingTurn(questionReplyId(view.id))
+      this.rejectDelivery(record, attempt)
     }
   }
 
-  private submitLate(record: PendingQuestionRecord, submission: QuestionSubmission, syncCard: boolean): CardActionResult {
+  resumeQueued(botId?: string): void {
+    for (const record of this.pending.values()) {
+      if (botId && record.view.botId !== botId) continue
+      if (!record.dispatching && record.submission && !record.submission.delivery) {
+        this.submitLate(record, record.submission)
+      }
+    }
+  }
+
+  private tryNative(record: PendingQuestionRecord, submission: QuestionSubmission): boolean {
     const { view, waitCallId, target } = record
-    const agent = record.agent?.deref()
+    const agent = record.agent?.deref() as { status?: string; session?: { id: string } } | undefined
+    const current = this.host.getExecutingTurnContext(view.sessionId)
+    if (!agent || agent.session?.id !== view.sessionId || !waitCallId || !target.executionId || current?.executionId !== target.executionId ||
+        agent.status !== 'running' || record.previous) return false
+    const service = this.host.ctx.get('userQuestions' as never) as UserQuestionServiceLike | undefined
+    if (!service?.answer) return false
+
+    submission.delivery = { kind: 'native', callId: waitCallId, answers: submission.answers }
+    this.persist(record)
+    record.stopAdmission = watchQuestionAdmission(
+      this.host.ctx, view.sessionId, submission.delivery,
+      () => this.acceptDelivery(record, submission), () => this.rejectDelivery(record, submission),
+    )
+    try {
+      if (service.answer(agent, waitCallId, { answers: submission.answers })) return true
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'CALLER_NOT_LIVE') throw err
+    }
+    record.stopAdmission?.()
+    record.stopAdmission = undefined
+    submission.delivery = undefined
+    return false
+  }
+
+  private submitLate(record: PendingQuestionRecord, submission: QuestionSubmission): CardActionResult {
+    const { view, waitCallId, target } = record
     const { sessionId, id, botId, chatId } = view
-    const isReplay = Boolean(record.submission)
     record.view = { ...view, resumeError: undefined }
     record.submission = submission
     record.dispatching = true
     const canSubmit = () => !this.disposed && this.pending.get(id) === record &&
       record.submission === submission && isQuestionCurrent(this.host.store, record) &&
       (!submission.operatorOpenId || this.authorized(view, submission.operatorOpenId))
-    const onRejected = () => {
-      if (this.disposed || this.pending.get(id) !== record || record.submission !== submission) return
-      record.submission = undefined
-      record.dispatching = false
-      if (!isQuestionCurrent(this.host.store, record)) {
-        this.cancel(record)
-        return
-      }
-      record.view = { ...record.view, resumeError: '原会话暂未受理，请重新提交' }
-      this.persist(record)
-      this.recordAudit(botId, chatId, sessionId, '晚答续办未受理，保留原卡可重试', true)
-    }
+    const queued = { toast: '回答已排队，将在原会话继续处理', toastType: 'info' } as const
+    const retry = { toast: '原会话暂未受理，请稍后在此卡重试', toastType: 'warning' } as const
     try {
-      const current = this.host.getExecutingTurnContext(sessionId)
-      if (!isReplay && agent && waitCallId && target.executionId && current?.executionId === target.executionId &&
-          (agent as { status?: string }).status === 'running') {
-        const service = this.host.ctx.get('userQuestions' as never) as UserQuestionServiceLike | undefined
-        try {
-          if (service?.answer?.(agent, waitCallId, { answers: submission.answers })) {
-            return this.finishAnswer(record, submission, syncCard)
-          }
-        } catch (err) {
-          // A replaced live handle may still be resumed by its exact session ID.
-          if ((err as { code?: string })?.code !== 'CALLER_NOT_LIVE') throw err
-        }
+      if (canSubmit() && this.tryNative(record, submission)) {
+        return record.submission === submission ? queued : retry
       }
-      // Keep the durable claim until the original agent admits the follow-up.
       this.persist(record)
-      const queued = this.host.resumeQuestion?.({
+      if (this.host.resumeQuestion?.({
         view, origin: record.origin, target, waitCallId, cardMessageId: record.cardMessageId, ...submission,
-        canSubmit, onRejected,
-        onAccepted: () => {
-          if (!this.disposed && this.pending.get(id) === record && record.submission === submission) {
-            this.finishAnswer(record, submission, false)
-          }
+        previous: record.previous, canSubmit,
+        onDispatched: (messageId) => {
+          if (!canSubmit()) throw new Error('原提问已失效')
+          submission.delivery = { kind: 'followup', messageId }
+          record.stopAdmission?.()
+          record.stopAdmission = undefined
+          record.previous = undefined
+          this.persist(record)
         },
-      })
-      if (queued) return { toast: '回答已排队，将在原会话继续处理', toastType: 'info' }
+        onRejected: () => this.rejectDelivery(record, submission),
+        onAccepted: (previous) => this.acceptDelivery(record, submission, previous),
+      })) return queued
     } catch (err) {
       this.recordAudit(botId, chatId, sessionId, `晚答续办失败：${sanitizeAskUserTextForCard(String(err), 120)}`, true)
     }
-    onRejected()
-    return { toast: '原会话暂未受理，请稍后在此卡重试', toastType: 'warning' }
+    this.rejectDelivery(record, submission)
+    return retry
   }
 
   private settlePending(
@@ -784,6 +882,7 @@ export class FeishuAskUserService {
     const record = this.pending.get(questionId)
     if (!record || record.settled) return undefined
     record.settled = true
+    record.stopAdmission?.()
     this.pending.delete(questionId)
     if (record.view.mode === 'continued') removeWaitingQuestion(this.host.store.db, questionId)
     this.releaseWait(record, { questionId, status: settlement.status, answers: settlement.answers }, settlement.rejectError)

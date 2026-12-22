@@ -5,6 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { watchQuestionAdmission } from './question-admission.js'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import {
   TurnStreamCollector,
@@ -107,6 +108,7 @@ export function runTurnAndCollectReply(
     })
     const expectedUserMessageId = (userMessage as { id?: string }).id
 
+    let stopAdmission: (() => void) | undefined
     const collector = new TurnStreamCollector({
       ctx,
       agent,
@@ -130,12 +132,25 @@ export function runTurnAndCollectReply(
       ...(options.cancelFallbackTimeoutMs !== undefined
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
-      onComplete: ({ replyText }) => resolve(replyText),
-      onError: reject,
+      onComplete: ({ replyText }) => {
+        stopAdmission?.()
+        resolve(replyText)
+      },
+      onError: (error) => {
+        stopAdmission?.()
+        reject(error)
+      },
     })
 
     try {
       if (!collector.start({ bufferLiveEvents: false })) return
+      if (options.onAdmitted) {
+        if (!expectedUserMessageId) throw new Error('无法识别原会话答复')
+        stopAdmission = watchQuestionAdmission(
+          ctx, agent.session.id, { kind: 'followup', messageId: expectedUserMessageId }, options.onAdmitted,
+          () => collector.fail(new Error('原会话未接收回答，请在原卡重试')),
+        )
+      }
       if (expectedUserMessageId) {
         options.onUserMessageSubmitted?.(expectedUserMessageId)
       }
@@ -156,7 +171,6 @@ export function runTurnAndCollectReply(
       } else {
         agent.followup(userMessage)
       }
-      options.onAdmitted?.()
     } catch (err) {
       collector.fail(err instanceof Error ? err : new Error(String(err)))
     }

@@ -283,7 +283,8 @@ export class LarkBridgeManager {
         return toast ? { toast } : undefined
       },
       onBotReady: (botId) => {
-        if (this.drain.phase === 'draining' || this.disposed) return
+        // Startup reconciles question submissions before the single global turn recovery pass.
+        if (this.drain.phase !== 'running' || this.disposed) return
         void this.inbound.recoverStalePendingTurns(botId).catch((err) => {
           this.ctx.logger.warn(
             `[workmate] bot "${botId}" pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
@@ -926,6 +927,7 @@ export class LarkBridgeManager {
     if (!this.disposed) {
       this.reminders.start(this.config.idleSweepIntervalMs > 0 ? 30_000 : 0)
     }
+    await this.questions.reconcileDispatched()
     this.drain.setPhase('running')
 
     await this.inbound.recoverStalePendingTurns().catch((err) => {
@@ -1562,7 +1564,7 @@ export class LarkBridgeManager {
     if (!normalized.ok) {
       throw new Error(normalized.error)
     }
-    const origin = this.questions.resolveFeishuOrigin(canonicalSessionId)
+    const origin = this.questions.resolveFeishuOrigin(canonicalSessionId, normalized.questions.every((q) => !q.intent))
     if (!origin) {
       throw new SessionIdentityError(
         'ask_user_unbound_session',

@@ -1,3 +1,4 @@
+import { prepareQuestionRetry } from '../question-admission.js'
 import { isQuestionReply } from '../ask-user-resume.js'
 import {
   hasConfiguredTierRouting,
@@ -1724,6 +1725,7 @@ export class InboundTurnExecutor {
         isBatchCancelled: options.cancelHelpers.isBatchCancelled,
         onRoutePromoted: options.onRoutePromoted,
         onUserMessageSubmitted: (userMessageId) => {
+          turn.recovery?.questionReply?.onDispatched(userMessageId)
           for (const item of snapshot.batchItems) {
             item.activeTurn.sessionId = snapshot.acquired.sessionId
             item.activeTurn.userMessageId = userMessageId
@@ -1733,6 +1735,10 @@ export class InboundTurnExecutor {
       })
       const question = turn.recovery?.questionReply
       if (question && (!question.canSubmit() || snapshot.acquired.sessionId !== question.view.sessionId)) {
+        throw createUserCancelAbortError()
+      }
+      if (question?.previous?.delivery && !prepareQuestionRetry(snapshot.acquired.agent, question.previous.delivery)) {
+        question.onAccepted(true)
         throw createUserCancelAbortError()
       }
       const replyText = await runTurnAndCollectReply(

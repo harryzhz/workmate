@@ -5,6 +5,7 @@ import {
   type InboundLarkMessage,
   type LarkBotConfig,
 } from '@workmate/channel-lark'
+import { isQuestionReply } from '../ask-user-resume.js'
 import { classifyExecutingTurnActor } from '../identity/turn-actor.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AgentDecision } from '../session-coordinator.js'
@@ -27,6 +28,7 @@ export interface ExecutingTurnContext {
   readonly chatType: 'p2p' | 'group'
   readonly chatName?: string
   readonly trigger?: AgentDecision['trigger'] | 'peer-ask'
+  readonly questionRequester?: InboundLarkMessage['questionRequester']
   readonly senderOpenId?: string
   readonly senderUnionId?: string
   readonly senderType?: 'user' | 'bot'
@@ -230,6 +232,8 @@ export function buildExecutingTurnContext(
     chatType,
     ...(chatName ? { chatName } : {}),
     trigger: decision.trigger,
+    ...(msg.senderType === 'bot' && isQuestionReply(msg.messageId) && msg.questionRequester
+      ? { questionRequester: msg.questionRequester } : {}),
     ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
     ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
     senderType: msg.senderType,

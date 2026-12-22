@@ -901,7 +901,7 @@ export class TurnRecoveryCoordinator {
       onDone,
     } = input
     const replayMsg = item.inboundMsg
-    if (!replayMsg) return false
+    if (!replayMsg || isQuestionReply(item.id)) return false
     const knownChatName =
       item.chatName ||
       (replayMsg.chatType === 'group'
