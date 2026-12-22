@@ -1267,6 +1267,7 @@ describe('CLI session security hardening, scope enforcement, and v2 viewer ticke
       return created
     })
     const transport = {
+      state: { larkAppId: store.getBot('bot-alpha')!.larkAppId },
       listChatTabs: vi.fn(async () => [...tabs]),
       createChatTab,
       updateChatTab,

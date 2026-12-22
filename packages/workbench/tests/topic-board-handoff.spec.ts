@@ -94,7 +94,9 @@ function setup(legacy?: LegacyCard) {
   const notice = vi.fn(async () => {})
   function start() {
     const store = new LarkBridgeStore(dir)
-    const getTransport = (id: string) => store.getBot(id) && ({
+    const transports = new Map<string, LarkBotTransport>()
+    const makeTransport = (id: string, larkAppId: string) => ({
+      state: { botId: id, larkAppId },
       sendProactiveMessage: () => send(id),
       putChatTopNotice: notice,
       pinMessage: (messageId: string) => {
@@ -109,6 +111,15 @@ function setup(legacy?: LegacyCard) {
       listChatTabs: listTabs,
       createChatTab: async () => ({ tabId: 'board-tab' }),
     } as unknown as LarkBotTransport)
+    const getTransport = vi.fn((id: string) => {
+      const bot = store.getBot(id)
+      if (!bot) return undefined
+      const current = transports.get(id)
+      if (current?.state.larkAppId === bot.larkAppId) return current
+      const next = makeTransport(id, bot.larkAppId)
+      transports.set(id, next)
+      return next
+    })
     const topics = new TopicService({ ctx, store, getTransport })
     const board = new TopicBoardService({
       ctx, store, topics, getTransport, sessionWebUrl: () => '',
@@ -140,7 +151,7 @@ function setup(legacy?: LegacyCard) {
       store.close()
     }
     closeCurrent = close
-    return { board, store, topics, bind, remove, command, ctx }
+    return { board, store, topics, bind, remove, command, ctx, getTransport }
   }
   function restart() {
     closeCurrent?.()
@@ -149,6 +160,13 @@ function setup(legacy?: LegacyCard) {
   const service = start()
   service.bind(primary)
   return { ...service, restart, send, listTabs, notice, patch, pin, unpin, pins, events, pinActors, unpinActors }
+}
+
+async function renameAndWait(app: ReturnType<typeof setup>) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  app.store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: primary, title: 'before' })
+  expect(app.topics.renameTopic({ chatId, botId: primary, topicAnchor: 'topic', rawTitle: 'after' }).ok).toBe(true)
+  await vi.advanceTimersByTimeAsync(2_100)
 }
 
 describe('board sender and deletion lifecycle', () => {
@@ -691,13 +709,6 @@ describe('joined chat discovery and board membership', () => {
     return { ...app, pool, connect, onChatsSynced, ...connect() }
   }
 
-  async function renameAndWait(app: ReturnType<typeof discovery>) {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    app.store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: primary, title: 'before' })
-    expect(app.topics.renameTopic({ chatId, botId: primary, topicAnchor: 'topic', rawTitle: 'after' }).ok).toBe(true)
-    await vi.advanceTimersByTimeAsync(2_100)
-  }
-
   it('finds a page-six member, refreshes on rename, repairs twice and clears its only Pin', async () => {
     const app = discovery()
     await app.command(primary)
@@ -965,5 +976,199 @@ describe('joined chat discovery and board membership', () => {
     expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
     expect(app.store.isBotInChat(peer, chatId)).toBe(true)
     expect(app.onChatsSynced.mock.calls.map(([id]) => id)).toEqual([peer])
+  })
+})
+
+describe('board writes during a connection change', () => {
+  function switchApp(app: ReturnType<typeof setup>) {
+    app.store.upsertBot({ ...app.store.getBot(primary)!, larkAppId: 'replacement' })
+    app.store.mergeDiscoveredChats(primary, [{
+      botId: primary, botName: primary, chatId, name: 'fixture', larkAppId: 'replacement',
+    }])
+  }
+
+  function expectRetry(reply: string) {
+    expect(reply).toContain('重试')
+    expect(reply).not.toMatch(/已加入群 Pin|已刷新原任务看板|已清理看板消息 Pin/)
+  }
+
+  it('blocks rename, both repair commands, first send and unpin while PUT waits for profile sync', async () => {
+    const app = setup()
+    await app.command(primary)
+    const old = app.getTransport(primary)!
+    app.getTransport.mockReturnValue(old)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const manager = {
+      store: app.store,
+      platform: { syncBotBaseInfo: async () => { entered.resolve(); await resume.promise } },
+      syncBot: async () => { app.getTransport.mockReset() },
+    } as unknown as LarkBridgeManager
+    const updating = dispatchLarkApiRequest(app.ctx, manager, {
+      method: 'PUT', path: '/bots/' + primary, principalKind: 'owner', isCliAuthenticated: false,
+      body: { ...app.store.getBot(primary)!, name: 'Next', larkAppId: 'replacement' },
+    })
+    try {
+      await entered.promise
+      expect(app.store.getBot(primary)?.larkAppId).toBe('replacement')
+      await renameAndWait(app)
+      for (const text of ['/board', '/tasks pin']) expectRetry(await app.command(primary, text))
+      expect((await app.board.syncBoardNow(chatId, primary, { forceNewCard: true })).ok).toBe(false)
+      expectRetry(await app.command(primary, '/tasks unpin'))
+      expect(app.patch).not.toHaveBeenCalled()
+      expect(app.send).toHaveBeenCalledTimes(1)
+      expect(app.events).toEqual(['pin first-1'])
+      expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: primary, messageId: 'first-1' }])
+    } finally {
+      resume.resolve()
+      expect((await updating).status).toBe(200)
+    }
+    expect(await app.command(primary, '/tasks unpin')).toContain('已清理')
+    expect(app.pins.size).toBe(0)
+  })
+
+  it('does not use an unidentified connection for a first card', async () => {
+    const app = setup()
+    const active = app.getTransport(primary)!
+    app.getTransport.mockReturnValue({ ...active, state: {} } as LarkBotTransport)
+    expectRetry(await app.command(primary))
+    expect(app.send).not.toHaveBeenCalled()
+    expect(app.pin).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the publisher when a different bot is cleaning older Pins', async () => {
+    const app = setup()
+    app.bind(peer, 'off')
+    await app.command(primary)
+    for (const id of ['earlier', 'latest']) {
+      app.store.topicBoardRepo.trackPin(chatId, id, peer)
+      app.pins.add(id)
+    }
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    app.unpin.mockImplementationOnce(async (id) => {
+      entered.resolve()
+      await resume.promise
+      app.pins.delete(id)
+    })
+    const pending = app.command(primary)
+    await entered.promise
+    switchApp(app)
+    resume.resolve()
+    expectRetry(await pending)
+    expect(app.unpinActors).toEqual([peer])
+    expect(app.pins).toEqual(new Set(['first-1', 'earlier']))
+    expect(await app.command(primary)).toContain('已加入群 Pin')
+    expect(app.pins).toEqual(new Set(['first-2']))
+  })
+
+  it('stops a board tab write when the connection changed while listing tabs', async () => {
+    const app = setup()
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const old = app.getTransport(primary)!
+    const create = vi.spyOn(old, 'createChatTab')
+    app.listTabs.mockImplementationOnce(async () => {
+      entered.resolve()
+      await resume.promise
+      return []
+    })
+    const pending = app.board.syncChatTab(chatId, primary)
+    await entered.promise
+    switchApp(app)
+    resume.resolve()
+    expect(await pending).toMatchObject({ ok: false, error: expect.stringContaining('重试') })
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it.each(['patch', 'recalled', 'send', 'notice', 'same-app reconnect'] as const)(
+    'stops the previous connection after a delayed %s result and retries once',
+    async (phase) => {
+      const app = setup()
+      const entered = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const hold = async () => { entered.resolve(); await resume.promise }
+      if (phase === 'send') {
+        app.send.mockImplementationOnce(async () => { await hold(); return { messageId: 'first-old' } })
+      } else if (phase === 'notice') {
+        app.notice.mockImplementationOnce(hold)
+      } else {
+        await app.command(primary)
+        app.patch.mockImplementationOnce(async () => {
+          await hold()
+          if (phase === 'recalled') throw { code: 230031 }
+        })
+      }
+      const old = app.getTransport(primary)!
+      const pending = app.command(primary, '/tasks pin')
+      await entered.promise
+      const before = [app.send.mock.calls.length, app.notice.mock.calls.length, app.pin.mock.calls.length]
+      if (phase === 'same-app reconnect') app.getTransport.mockReturnValue({ ...old } as LarkBotTransport)
+      else switchApp(app)
+      resume.resolve()
+      expectRetry(await pending)
+      expect([app.send.mock.calls.length, app.notice.mock.calls.length, app.pin.mock.calls.length]).toEqual(before)
+      expect(app.unpin).not.toHaveBeenCalled()
+      expect(await app.command(primary)).toContain('已加入群 Pin')
+      const current = app.store.topicBoardRepo.getBoard(chatId)!.boardMessageId!
+      expect(app.pins).toEqual(new Set([current]))
+      expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: primary, messageId: current }])
+      expect(app.send).toHaveBeenCalledTimes(phase === 'same-app reconnect' ? 1 : 2)
+    },
+  )
+
+  it.each(['ack', 'timeout', 'denied'] as const)('accounts for an in-flight Pin %s before cleanup', async (result) => {
+    const app = setup()
+    await app.command(primary)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    app.patch.mockRejectedValueOnce({ code: 230031 })
+    app.notice.mockRejectedValueOnce({ code: 99991672 })
+    app.pin.mockImplementationOnce(async (messageId) => {
+      if (result !== 'denied') app.pins.add(messageId)
+      entered.resolve()
+      await resume.promise
+      if (result === 'timeout') throw new Error('timeout')
+      if (result === 'denied') throw { code: 230046 }
+    })
+    const pending = app.command(primary)
+    await entered.promise
+    switchApp(app)
+    resume.resolve()
+    expectRetry(await pending)
+    expect(app.unpin).not.toHaveBeenCalled()
+    const tracked = app.store.topicBoardRepo.listPins(chatId).map((target) => target.messageId)
+    expect(tracked).toEqual(result === 'denied' ? ['first-1'] : ['first-2', 'first-1'])
+    expect(app.store.topicBoardRepo.getBoard(chatId)?.pinnedMode).toBe(result === 'ack' ? 'pin' : 'none')
+    const next = app.restart()
+    expect(await next.command(primary)).toContain('已加入群 Pin')
+    expect(app.pins).toEqual(new Set(['first-3']))
+    expect(next.store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: primary, messageId: 'first-3' }])
+  })
+
+  it.each(['ack', 'timeout'] as const)('stops a multi-Pin cleanup after a late unpin %s', async (result) => {
+    const app = setup()
+    await app.command(primary)
+    app.pins.add('earlier')
+    app.store.topicBoardRepo.trackPin(chatId, 'earlier', primary)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    app.unpin.mockImplementationOnce(async (id) => {
+      entered.resolve()
+      await resume.promise
+      if (result === 'timeout') throw new Error('timeout')
+      app.pins.delete(id)
+    })
+    const pending = app.command(primary, '/tasks unpin')
+    await entered.promise
+    switchApp(app)
+    resume.resolve()
+    expectRetry(await pending)
+    expect(app.unpin.mock.calls).toEqual([['earlier']])
+    const remaining = app.store.topicBoardRepo.listPins(chatId).map((target) => target.messageId)
+    expect(remaining).toEqual(result === 'ack' ? ['first-1'] : ['earlier', 'first-1'])
+    expect(await app.command(primary, '/tasks unpin')).toContain('已清理')
+    expect(app.pins.size).toBe(0)
+    expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([])
   })
 })

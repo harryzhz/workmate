@@ -1477,6 +1477,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     const patchedCards: Array<{ messageId: string; card: Record<string, unknown> }> = []
     let boardMsgSeq = 0
     const liveTransport = {
+      state: { larkAppId: liveSuccessorBot.larkAppId },
       sendProactiveMessage: vi.fn(async (input: { receiveId?: string; content: string }) => {
         boardMsgSeq += 1
         sentCards.push({

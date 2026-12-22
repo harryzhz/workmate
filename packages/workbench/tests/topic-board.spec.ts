@@ -80,6 +80,7 @@ function makeMockCtx(): Context {
 }
 
 interface MockBoardTransportOptions {
+  readonly larkAppId?: string
   readonly failPatch?: boolean
   readonly failTopNotice?: boolean
   readonly failPin?: boolean
@@ -113,6 +114,7 @@ function createMockBoardTransport(options: MockBoardTransportOptions = {}) {
   let failChatTabs = Boolean(options.failChatTabs)
 
   const transport = {
+    state: { larkAppId: options.larkAppId ?? makeBot().larkAppId },
     sendProactiveMessage: vi.fn(async (input: { receiveId?: string; content: string }) => {
       msgSeq += 1
       const messageId = `om_board_${msgSeq}`
@@ -732,8 +734,8 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
       coordinatorMemberId: 'm_coord',
     })
 
-    const coordMock = createMockBoardTransport()
-    const workerMock = createMockBoardTransport()
+    const coordMock = createMockBoardTransport({ larkAppId: coord.larkAppId })
+    const workerMock = createMockBoardTransport({ larkAppId: worker.larkAppId })
     const ctx = makeMockCtx()
     const topicService = new TopicService({
       ctx,
@@ -1391,7 +1393,7 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
     })
 
     const ctx = makeMockCtx()
-    const mockTransport = createMockBoardTransport()
+    const mockTransport = createMockBoardTransport({ larkAppId: adminBot.larkAppId })
     const topicService = new TopicService({ ctx, store, getTransport: () => mockTransport.transport })
     const viewer = new TopicBoardViewerService(store)
     const boardService = new TopicBoardService({
@@ -1670,8 +1672,8 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
       nowMs: Date.now(),
     })
 
-    const coordMock = createMockBoardTransport()
-    const workerMock = createMockBoardTransport()
+    const coordMock = createMockBoardTransport({ larkAppId: coord.larkAppId })
+    const workerMock = createMockBoardTransport({ larkAppId: worker.larkAppId })
     const listChatMembers = vi.fn(async (botId: string) => {
       if (botId === worker.id) return [{ openId: 'ou_alice_worker_app' }]
       if (botId === coord.id) return [{ openId: 'ou_alice_coord_app' }]

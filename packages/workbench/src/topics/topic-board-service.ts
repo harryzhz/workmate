@@ -53,6 +53,17 @@ function conflictsWithRemoval(
   return removal.chatIds.has(chatId) || removal.botId === botId || removal.botId === ownerId
 }
 
+interface BoardWriter {
+  readonly chatId: string
+  readonly botId: string
+  readonly transport: LarkBotTransport
+}
+
+interface BoardWriteInterruption {
+  readonly ok: false
+  readonly error: string
+}
+
 interface BoardSyncOptions {
   readonly forceNewCard?: boolean
   /** Explicit /tasks pin and /board requests also repair a manually removed Pin. */
@@ -212,6 +223,24 @@ export class TopicBoardService {
     const { store } = this.host
     return Boolean(store.getBot(botId)?.enabled) &&
       (!store.hasSyncedChatsForBot(botId) || store.isBotInChat(botId, chatId))
+  }
+
+  // Stopped WS clients keep REST access for draining sessions. A board operation
+  // must still own the live connection, even after a reconnect to the same app.
+  private interruptedWrite({ chatId, botId, transport }: BoardWriter): BoardWriteInterruption | undefined {
+    if (this.isInactive() || !this.canOperateInChat(chatId, botId)) {
+      return { ok: false, error: '看板维护者已不在群内或已停用，请重试' }
+    }
+    const state = transport.state
+    if (
+      this.host.getTransport(botId) !== transport ||
+      !state?.larkAppId ||
+      (state.botId && state.botId !== botId) ||
+      state.larkAppId !== this.host.store.getBot(botId)?.larkAppId
+    ) {
+      return { ok: false, error: '看板维护者的飞书应用或连接已变更，请稍后重试' }
+    }
+    return undefined
   }
 
   private resolveMaintainer(
@@ -472,7 +501,10 @@ export class TopicBoardService {
     const ownerGroup = this.loadEffectiveGroup(ownerBot.id, chatId)
     const card = this.buildBoardCard(chatId, ownerBot, ownerGroup)
     const nowMs = this.nowMs()
-    const senderAppId = transport.state?.larkAppId ?? ownerBot.larkAppId
+    const writer = { chatId, botId: ownerBot.id, transport }
+    const blocked = this.interruptedWrite(writer)
+    if (blocked) return blocked
+    const senderAppId = ownerBot.larkAppId
     const sender = existing?.boardMessageId
       ? repo.boardSenderStatus(chatId, existing.boardMessageId, ownerBot.id, senderAppId)
       : 'different'
@@ -487,6 +519,8 @@ export class TopicBoardService {
         await transport.patchMessageCard(existing.boardMessageId, card, { throwOnError: true })
         patched = true
       } catch (err) {
+        const interrupted = this.interruptedWrite(writer)
+        if (interrupted) return interrupted
         const { code } = describeLarkApiError(err)
         const invalidCard = code === '230011' || code === '230031' || code === '230110'
         // An explicit Pin can recover an old card once. A verified sender's
@@ -500,13 +534,10 @@ export class TopicBoardService {
       }
     }
 
-    // Membership may change while Feishu is processing the patch. Do not
-    // publish a replacement or restore a Pin through a departed sender.
-    if (!this.canOperateInChat(chatId, ownerBot.id)) {
-      return { ok: false, error: '看板维护者已不在群内或已停用，请重试' }
-    }
     let result: TopicBoardSyncResult
     if (patched && existing?.boardMessageId) {
+      const interrupted = this.interruptedWrite(writer)
+      if (interrupted) return interrupted
       const board = repo.recordSuccessfulPatch(chatId, existing.boardMessageId, ownerBot.id, senderAppId, nowMs)
       if (!board) return { ok: false, error: '原看板已变更，请重试' }
       result = {
@@ -517,16 +548,17 @@ export class TopicBoardService {
         board,
       }
     } else {
-      result = await this.sendFreshBoardCard({ chatId, ownerBot, senderAppId, transport, card, existing, nowMs })
+      result = await this.sendFreshBoardCard({ writer, senderAppId, card, existing, nowMs })
     }
     if (!result.ok || !result.messageId) return result
     if (!patched || options.ensurePin) {
-      result = await this.ensureBoardPin(chatId, ownerBot.id, transport, result.messageId, result)
+      result = await this.ensureBoardPin(writer, result.messageId, result)
     }
-    if (result.ok) {
-      await this.maybeRefreshExpiringChatTab(chatId, ownerBot, ownerGroup, result.board, nowMs)
-    }
-    return result
+    if (!result.ok) return result
+    const interrupted = this.interruptedWrite(writer)
+    if (interrupted) return interrupted
+    await this.maybeRefreshExpiringChatTab(chatId, ownerBot, ownerGroup, result.board, nowMs)
+    return this.interruptedWrite(writer) ?? result
   }
 
   private verifyExistingBoardTicket(chatId: string, ticket: string, nowMs: number): boolean {
@@ -602,15 +634,16 @@ export class TopicBoardService {
   }
 
   private async sendFreshBoardCard(input: {
-    readonly chatId: string
-    readonly ownerBot: LarkBotConfig
-    readonly transport: LarkBotTransport
+    readonly writer: BoardWriter
     readonly senderAppId: string
     readonly card: Record<string, unknown>
     readonly existing: ChatTopicBoardRecord | undefined
     readonly nowMs: number
   }): Promise<TopicBoardSyncResult> {
-    const { chatId, ownerBot, transport, card, existing, nowMs } = input
+    const { writer, card, existing, nowMs } = input
+    const { chatId, botId, transport } = writer
+    const blocked = this.interruptedWrite(writer)
+    if (blocked) return blocked
     let newMsgId: string | undefined
     try {
       const sent = await transport.sendProactiveMessage({
@@ -621,19 +654,25 @@ export class TopicBoardService {
       })
       newMsgId = sent.messageId?.trim()
     } catch (err) {
+      const interrupted = this.interruptedWrite(writer)
+      if (interrupted) return interrupted
       const readable = `发送群任务看板卡片失败：${formatBoardCardError(err)}`
-      this.host.store.topicBoardRepo.recordError(chatId, existing?.botId ?? ownerBot.id, readable, nowMs)
+      this.host.store.topicBoardRepo.recordError(chatId, existing?.botId ?? botId, readable, nowMs)
       return { ok: false, error: readable }
     }
     if (!newMsgId) {
+      const interrupted = this.interruptedWrite(writer)
+      if (interrupted) return interrupted
       const readable = '发送群任务看板卡片未返回 message_id'
-      this.host.store.topicBoardRepo.recordError(chatId, existing?.botId ?? ownerBot.id, readable, nowMs)
+      this.host.store.topicBoardRepo.recordError(chatId, existing?.botId ?? botId, readable, nowMs)
       return { ok: false, error: readable }
     }
 
     let pinnedMode: TopicBoardPinnedMode = 'none'
     let warning: string | undefined
-    if (this.canOperateInChat(chatId, ownerBot.id)) {
+    // Keep an acknowledged card under its actual sender, even when this
+    // connection can no longer issue the notice or Pin.
+    if (!this.interruptedWrite(writer)) {
       try {
         await transport.putChatTopNotice(chatId, newMsgId)
         pinnedMode = 'top_notice'
@@ -646,16 +685,18 @@ export class TopicBoardService {
     if (existing?.boardMessageId && existing.pinnedMode === 'pin') {
       repo.trackPin(chatId, existing.boardMessageId, existing.boardSenderBotId ?? existing.botId)
     }
+    const interrupted = this.interruptedWrite(writer)
     const board = repo.updateBoardMessage(chatId, {
-      botId: ownerBot.id,
+      botId,
       boardMessageId: newMsgId,
       senderAppId: input.senderAppId,
       boardCreatedAtMs: nowMs,
       pinnedMode,
       lastSyncedAtMs: nowMs,
-      lastError: warning ?? null,
+      lastError: interrupted?.error ?? warning ?? null,
       updatedAtMs: nowMs,
     })
+    if (interrupted) return interrupted
 
     return {
       ok: true,
@@ -668,18 +709,14 @@ export class TopicBoardService {
   }
 
   private async ensureBoardPin(
-    chatId: string,
-    botId: string,
-    transport: LarkBotTransport,
+    writer: BoardWriter,
     messageId: string,
     result: TopicBoardSyncResult,
   ): Promise<TopicBoardSyncResult> {
+    const { chatId, botId, transport } = writer
     const repo = this.host.store.topicBoardRepo
-    if (!this.canOperateInChat(chatId, botId)) {
-      const error = '看板维护者已不在群内或已停用，未执行消息 Pin。请用 /tasks pin 重试'
-      const board = repo.recordError(chatId, botId, error, this.nowMs())
-      return { ...result, ok: false, error, board }
-    }
+    const blocked = this.interruptedWrite(writer)
+    if (blocked) return blocked
     // A timeout can occur after Feishu accepted the Pin. Retain the target for
     // idempotent deletion even when the acknowledgement is lost.
     const newlyTracked = repo.trackPin(chatId, messageId, botId)
@@ -691,39 +728,45 @@ export class TopicBoardService {
       if (newlyTracked && code && ['230027', '230046', '230047', '99991672'].includes(code)) {
         repo.forgetPin(chatId, messageId)
       }
-      const error = `消息 Pin 失败（${formatBoardCardError(err)}）。请用 /tasks pin 重试`
+      const interrupted = this.interruptedWrite(writer)
+      const error = interrupted?.error ?? `消息 Pin 失败（${formatBoardCardError(err)}）。请用 /tasks pin 重试`
       const board = repo.recordError(chatId, botId, error, this.nowMs())
-      return { ...result, ok: false, error, board }
+      return interrupted ?? { ...result, ok: false, error, board }
     }
 
-    const cleanup = await this.removeBoardPins(chatId, botId, messageId)
-    const warning = [result.warning, cleanup && `${cleanup}，请用 /tasks pin 重试`]
+    // A real acknowledgement is still authoritative if the connection changed.
+    // Keep both targets until a current publisher can confirm a replacement.
+    const cleanup = await this.removeBoardPins(chatId, botId, { writer, messageId })
+    const interrupted = cleanup.interrupted ?? this.interruptedWrite(writer)
+    const warning = [result.warning, cleanup.warning && `${cleanup.warning}，请用 /tasks pin 重试`]
       .filter(Boolean)
       .join('。')
-    // Remember whether the administrator may also need to check the group notice.
     const pinnedMode = result.pinnedMode === 'top_notice' ? 'top_notice' : 'pin'
     const board = repo.upsertBoard({
       chatId,
       botId,
       pinnedMode,
-      lastError: warning || null,
+      lastError: interrupted?.error ?? (warning || null),
       updatedAtMs: this.nowMs(),
     })
+    if (interrupted) return interrupted
     return { ...result, pinnedMode, board, ...(warning ? { warning } : {}) }
   }
 
-  private cleanupTransport(chatId: string, targetId: string, fallbackId: string): LarkBotTransport | undefined {
-    const connected = (id: string) => id && this.canOperateInChat(chatId, id)
-      ? this.host.getTransport(id)
-      : undefined
+  private cleanupWriter(chatId: string, targetId: string, fallbackId: string): BoardWriter | undefined {
+    const connected = (botId: string) => {
+      if (!botId || !this.canOperateInChat(chatId, botId)) return undefined
+      const transport = this.host.getTransport(botId)
+      return transport && { chatId, botId, transport }
+    }
     // Select once before making a request. Never cycle through identities
     // in response to a permission denial.
     const preferred = connected(targetId) ?? connected(fallbackId)
     if (preferred) return preferred
     for (const group of this.host.store.listGroups()) {
       if (group.chatId !== chatId || !group.enabled) continue
-      const transport = connected(group.botId)
-      if (transport) return transport
+      const writer = connected(group.botId)
+      if (writer) return writer
     }
     return undefined
   }
@@ -731,30 +774,38 @@ export class TopicBoardService {
   private async removeBoardPins(
     chatId: string,
     fallbackId: string,
-    keepMessageId?: string,
-  ): Promise<string | undefined> {
+    keep?: { writer: BoardWriter; messageId: string },
+  ): Promise<{ warning?: string; interrupted?: BoardWriteInterruption }> {
     const repo = this.host.store.topicBoardRepo
-    const label = keepMessageId ? '旧卡' : '看板'
+    const label = keep ? '旧卡' : '看板'
     let warning: string | undefined
-    const targets = repo.listPins(chatId, keepMessageId)
+    const targets = repo.listPins(chatId, keep?.messageId)
     for (const { messageId, botId } of targets) {
-      const transport = this.cleanupTransport(chatId, botId, fallbackId)
-      if (!transport) {
+      const publisherChanged = keep && this.interruptedWrite(keep.writer)
+      if (publisherChanged) return { interrupted: publisherChanged }
+      const writer = this.cleanupWriter(chatId, botId, fallbackId)
+      if (!writer) {
         warning ??= `无法取消${label} Pin，未找到已连接飞书的在群数字伙伴`
         continue
       }
+      const blocked = this.interruptedWrite(writer)
+      if (blocked) return { interrupted: blocked }
       try {
-        await transport.unpinMessage(messageId)
+        await writer.transport.unpinMessage(messageId)
       } catch (err) {
+        const interrupted = this.interruptedWrite(writer)
+        if (interrupted) return { interrupted }
         warning ??= `取消${label} Pin 失败（${formatBoardCardError(err)}）`
         continue
       }
       repo.forgetPin(chatId, messageId)
+      const interrupted = this.interruptedWrite(writer)
+      if (interrupted) return { interrupted }
     }
-    if (!warning && targets.length && repo.listPins(chatId, keepMessageId).length) {
-      return `仍有${label} Pin 待取消`
+    if (!warning && targets.length && repo.listPins(chatId, keep?.messageId).length) {
+      warning = `仍有${label} Pin 待取消`
     }
-    return warning
+    return warning ? { warning } : {}
   }
 
   unpinBoard(rawChatId: string, fallbackBotId = '', token?: symbol): Promise<TopicBoardSyncResult> {
@@ -773,7 +824,8 @@ export class TopicBoardService {
       const warning = existing?.pinnedMode === 'top_notice'
         ? '如群置顶仍是该看板，请群管理员手动取消置顶。'
         : undefined
-      const error = await this.removeBoardPins(chatId, ownerBotId || targetBotId)
+      const cleanup = await this.removeBoardPins(chatId, ownerBotId || targetBotId)
+      const error = cleanup.interrupted?.error ?? cleanup.warning
       if (error) {
         // Only tracked targets remain outstanding. Do not re-add an already
         // removed current Pin if a different, older Pin failed to clear.
@@ -834,9 +886,12 @@ export class TopicBoardService {
       return { ok: false, code: 'transport_offline', error }
     }
 
+    const writer = { chatId, botId: ownerBotId, transport }
     try {
       const existingBoard = this.host.store.topicBoardRepo.getBoard(chatId)
       const tabs = await transport.listChatTabs(chatId)
+      const blocked = this.interruptedWrite(writer)
+      if (blocked) return blocked
       const matched =
         (existingBoard?.chatTabId
           ? tabs.find((t) => t.tabId === existingBoard.chatTabId)
@@ -880,7 +935,9 @@ export class TopicBoardService {
           lastError: null,
           updatedAtMs: nowMs,
         })
-        return { ok: true, action: 'updated', tabId: finalTabId, url, ...(board ? { board } : {}) }
+        return this.interruptedWrite(writer) ?? {
+          ok: true, action: 'updated', tabId: finalTabId, url, ...(board ? { board } : {}),
+        }
       }
 
       const created = await transport.createChatTab(chatId, {
@@ -905,7 +962,7 @@ export class TopicBoardService {
             lastError: null,
             updatedAtMs: nowMs,
           })
-      return {
+      return this.interruptedWrite(writer) ?? {
         ok: true,
         action: 'created',
         ...(createdTabId ? { tabId: createdTabId } : {}),
@@ -924,9 +981,8 @@ export class TopicBoardService {
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     return this.enqueueChatTask(chatId, fallbackBotId, async (ownerBotId) => {
       const existing = this.host.store.topicBoardRepo.getBoard(chatId)
-      const transport =
-        (existing?.botId ? this.host.getTransport(existing.botId) : undefined) ??
-        this.host.getTransport(ownerBotId)
+      const previous = existing?.botId ? this.host.getTransport(existing.botId) : undefined
+      const transport = previous ?? this.host.getTransport(ownerBotId)
       const nowMs = this.nowMs()
 
       if (transport) {
@@ -937,7 +993,12 @@ export class TopicBoardService {
             tabId = tabs.find((t) => tabMatchesChatBoard(t, chatId))?.tabId
           }
           if (tabId) {
+            const writer = { chatId, botId: previous && existing ? existing.botId : ownerBotId, transport }
+            const blocked = this.interruptedWrite(writer)
+            if (blocked) return blocked
             await transport.deleteChatTabs(chatId, [tabId])
+            const interrupted = this.interruptedWrite(writer)
+            if (interrupted) return interrupted
           }
         } catch (err) {
           const error = `移除飞书群顶栏标签页失败：${formatLarkBoardError(err)}`
