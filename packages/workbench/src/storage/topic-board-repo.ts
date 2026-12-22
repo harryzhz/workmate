@@ -119,11 +119,35 @@ export class TopicBoardRepo {
   }
 
   // The app identifier is private storage metadata, never part of the public board view.
-  isBoardSender(chatId: string, botId: string, appId: string): boolean {
-    return Boolean(this.db.prepare(
-      `SELECT 1 FROM chat_topic_boards WHERE chat_id = ? AND board_sender_bot_id = ?
+  boardSenderStatus(
+    chatId: string,
+    messageId: string,
+    botId: string,
+    appId: string,
+  ): 'verified' | 'unknown' | 'different' {
+    const row = this.db.prepare(
+      `SELECT board_sender_app_id FROM chat_topic_boards
+       WHERE chat_id = ? AND board_message_id = ? AND board_sender_bot_id = ?`,
+    ).get(chatId, messageId, botId) as { board_sender_app_id: string | null } | undefined
+    if (!row) return 'different'
+    if (!row.board_sender_app_id) return 'unknown'
+    return row.board_sender_app_id === appId ? 'verified' : 'different'
+  }
+
+  // A late acknowledgement must never confirm the identity of a replacement card.
+  recordSuccessfulPatch(
+    chatId: string,
+    messageId: string,
+    botId: string,
+    appId: string,
+    nowMs: number,
+  ): ChatTopicBoardRecord | undefined {
+    const updated = this.db.prepare(
+      `UPDATE chat_topic_boards SET board_sender_app_id = ?, last_synced_at_ms = ?, updated_at_ms = ?
+       WHERE chat_id = ? AND board_message_id = ? AND board_sender_bot_id = ?
          AND (board_sender_app_id IS NULL OR board_sender_app_id = ?)`,
-    ).get(chatId, botId, appId))
+    ).run(appId, nowMs, nowMs, chatId, messageId, botId, appId)
+    return Number(updated.changes) ? this.getBoard(chatId) : undefined
   }
 
   listBoards(rawBotId?: string, options?: { includeBoundGroups: boolean }): ChatTopicBoardRecord[] {
@@ -164,7 +188,7 @@ export class TopicBoardRepo {
            chat_id, bot_id, board_message_id, board_created_at_ms,
            pinned_mode, chat_tab_id, chat_tab_url,
            last_synced_at_ms, last_error, updated_at_ms, board_sender_bot_id, board_sender_app_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT lark_app_id FROM bots WHERE id = ?)))
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(chat_id) DO UPDATE SET
            bot_id = excluded.bot_id,
            board_sender_bot_id = CASE WHEN board_message_id IS excluded.board_message_id
@@ -192,8 +216,7 @@ export class TopicBoardRepo {
         lastError,
         nowMs,
         boardMessageId ? botId : null,
-        input.senderAppId ?? null,
-        boardMessageId ? botId : null,
+        boardMessageId ? input.senderAppId ?? null : null,
       )
     return this.getBoard(chatId)
   }

@@ -1229,6 +1229,8 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       workerReply: () => '已定位告警根因，建议先回滚网关配置。',
     })
     const fx = makeFakeTransport()
+    // Identity lookups outside the inbound turn must use the same offline transport.
+    vi.spyOn(h.manager.connections, 'transportFor').mockReturnValue(fx.transport)
 
     h.store.upsertBot({
       id: 'bot-1',

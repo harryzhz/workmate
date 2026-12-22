@@ -279,7 +279,7 @@ describe('TopicBoardRepo migrations and persistence', () => {
     try {
       const repo = new TopicBoardRepo(db)
       expect(repo.getBoard('chat')).toMatchObject({ botId: 'next', boardSenderBotId: 'previous' })
-      expect(repo.isBoardSender('chat', 'next', 'next-app')).toBe(false)
+      expect(repo.boardSenderStatus('chat', 'previous-card', 'next', 'next-app')).toBe('different')
       expect(repo.listPins('chat')).toEqual([{ botId: 'previous', messageId: 'previous-card' }])
     } finally {
       db.close()

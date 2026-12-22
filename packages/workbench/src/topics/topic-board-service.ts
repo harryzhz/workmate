@@ -5,7 +5,6 @@ import {
   describeLarkApiError,
   redactSecretsAndPii,
   resolveEffectiveCardBot,
-  resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
   type CardActionEvent,
   type CardActionResult,
@@ -23,6 +22,7 @@ import {
 import type { ChatTopicBoardRecord, TopicBoardPinnedMode } from '../storage/topic-board-repo.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
+import { inspectChatTopicSurfaceState } from './topic-surface-state.js'
 import { BOARD_TICKET_DOMAIN } from './topic-board-viewer.js'
 import type { TopicChangeEvent, TopicService } from './topic-service.js'
 
@@ -200,31 +200,28 @@ export class TopicBoardService {
       : this.host.store.getGroup(botId, chatId)
   }
 
-  private resolveBoardOwnerBotId(
-    chatId: string,
-    fallbackBotId: string,
-    preferredOwnerBotId?: string,
-  ): string {
-    const live =
-      typeof this.host.topics.resolveLiveOwnerBotId === 'function'
-        ? this.host.topics.resolveLiveOwnerBotId(chatId, preferredOwnerBotId, fallbackBotId)
-        : undefined
-    if (live) return live
-    return this.host.topics.resolveOwnerBotId(chatId, fallbackBotId)
+  private resolveBoardOwnerBotId(chatId: string, fallbackBotId: string): string {
+    const { topics } = this.host
+    return topics.resolveLiveOwnerBotId?.(chatId, undefined, fallbackBotId)
+      ?? topics.resolveOwnerBotId(chatId, fallbackBotId)
+  }
+
+  // Topic ownership can survive an unbind. Automatic refresh requires an
+  // enabled board binding, even for the team's coordinator.
+  private resolveRefreshBotId(chatId: string, fallbackBotId: string): string | undefined {
+    const { store, topics } = this.host
+    const { boardBotIds } = inspectChatTopicSurfaceState(store, chatId)
+    if (!boardBotIds.size) return undefined
+    const coordinator = topics.resolveOwnerBotId(chatId, '')
+    if (boardBotIds.has(coordinator)) return coordinator
+    const current = store.topicBoardRepo.getBoard(chatId)?.botId
+    if (current && boardBotIds.has(current)) return current
+    if (boardBotIds.has(fallbackBotId)) return fallbackBotId
+    return [...boardBotIds].sort()[0]
   }
 
   private handleTopicChanged(event: TopicChangeEvent): void {
-    if (this.isInactive()) return
-    const ownerBotId = this.resolveBoardOwnerBotId(
-      event.chatId,
-      event.topic.ownerBotId,
-      event.topic.ownerBotId,
-    )
-    const ownerBot = this.host.store.getBot(ownerBotId)
-    if (!ownerBot || !ownerBot.enabled) return
-    const ownerGroup = this.loadEffectiveGroup(ownerBot.id, event.chatId)
-    if (!resolveEffectiveTopicBoardEnabled(ownerBot, ownerGroup)) return
-    this.scheduleRefresh(event.chatId, ownerBot.id)
+    this.scheduleRefresh(event.chatId, event.topic.ownerBotId)
   }
 
   /**
@@ -234,20 +231,24 @@ export class TopicBoardService {
   scheduleRefresh(rawChatId: string, fallbackBotId: string): void {
     if (this.isInactive()) return
     const chatId = rawChatId.trim()
-    if (!chatId || this.isRemoving(chatId, fallbackBotId)) return
+    if (!chatId) return
     this.cancelPendingDebounce(chatId)
+    const botId = this.resolveRefreshBotId(chatId, fallbackBotId)
+    if (!botId || this.conflictsWithPendingRemoval(chatId, botId, botId)) return
 
     const timer = setTimeout(() => {
       this.debounceTimers.delete(chatId)
       if (this.isInactive()) return
-      void this.syncBoardNow(chatId, fallbackBotId).catch((err) => {
+      void this.enqueueChatTask(
+        chatId, botId, (ownerId) => this.performSyncBoard(chatId, ownerId, {}), { automatic: true },
+      ).catch((err) => {
         this.host.ctx.logger?.warn?.(
           `[workmate][topic-board] debounced refresh failed for ${chatId}: ${err instanceof Error ? err.message : String(err)}`,
         )
       })
     }, this.debounceMs)
     timer.unref?.()
-    this.debounceTimers.set(chatId, { timer, botId: fallbackBotId })
+    this.debounceTimers.set(chatId, { timer, botId })
   }
 
   private cancelPendingDebounce(chatId: string): void {
@@ -258,9 +259,12 @@ export class TopicBoardService {
     }
   }
 
-  isRemoving(chatId: string, botId: string, token?: symbol): boolean {
+  isRemoving(chatId: string, botId: string): boolean {
     if (!this.removals.size) return false
-    const ownerId = this.resolveBoardOwnerBotId(chatId, botId)
+    return this.conflictsWithPendingRemoval(chatId, botId, this.resolveBoardOwnerBotId(chatId, botId))
+  }
+
+  private conflictsWithPendingRemoval(chatId: string, botId: string, ownerId: string, token?: symbol): boolean {
     for (const removal of this.removals) {
       if (removal.token === token) continue
       if (conflictsWithRemoval(removal, chatId, botId, ownerId)) return true
@@ -285,8 +289,7 @@ export class TopicBoardService {
       if (pending.botId === botId || [...chatIds].some((id) => pending.chatIds.has(id))) return null
     }
     for (const [id, pending] of this.debounceTimers) {
-      const ownerId = this.resolveBoardOwnerBotId(id, pending.botId)
-      if (conflictsWithRemoval(removal, id, pending.botId, ownerId)) this.cancelPendingDebounce(id)
+      if (chatIds.has(id) || removal.botId === pending.botId) this.cancelPendingDebounce(id)
     }
     this.removals.add(removal)
     return {
@@ -299,19 +302,24 @@ export class TopicBoardService {
   private enqueueChatTask<T>(
     chatId: string,
     botId: string,
-    task: () => Promise<T>,
-    token?: symbol,
+    task: (ownerId: string) => Promise<T>,
+    options: { token?: symbol; automatic?: boolean } = {},
   ): Promise<T | { ok: false; error: string }> {
     const busy = { ok: false as const, error: '正在删除数字伙伴或解绑群聊，请稍后重试' }
-    if (this.isRemoving(chatId, botId, token)) return Promise.resolve(busy)
-    const activity = { chatId, botId, ownerId: this.resolveBoardOwnerBotId(chatId, botId) }
+    const initial = options.automatic ? botId : this.resolveBoardOwnerBotId(chatId, botId)
+    if (this.conflictsWithPendingRemoval(chatId, botId, initial, options.token)) return Promise.resolve(busy)
+    const activity = { chatId, botId, ownerId: initial }
     this.activeTasks.add(activity)
     const prev = this.chatQueues.get(chatId) ?? Promise.resolve()
     const run = prev.then(async () => {
-      // A queued task's coordinator may have changed while waiting.
-      activity.ownerId = this.resolveBoardOwnerBotId(chatId, botId)
-      if (this.isRemoving(chatId, botId, token)) return busy
-      return task()
+      // Recheck after debounce and queueing, then execute with exactly that identity.
+      const ownerId = options.automatic
+        ? this.resolveRefreshBotId(chatId, botId)
+        : this.resolveBoardOwnerBotId(chatId, botId)
+      if (ownerId === undefined) return { ok: false as const, error: '本群没有启用看板的数字伙伴' }
+      if (this.conflictsWithPendingRemoval(chatId, botId, ownerId, options.token)) return busy
+      activity.ownerId = ownerId
+      return task(ownerId)
     }).finally(() => {
       this.activeTasks.delete(activity)
       if (this.chatQueues.get(chatId) === tail) this.chatQueues.delete(chatId)
@@ -395,19 +403,18 @@ export class TopicBoardService {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     this.cancelPendingDebounce(chatId)
-    return this.enqueueChatTask(chatId, fallbackBotId, () =>
-      this.performSyncBoard(chatId, fallbackBotId, options),
+    return this.enqueueChatTask(chatId, fallbackBotId, (ownerId) =>
+      this.performSyncBoard(chatId, ownerId, options),
     )
   }
 
   private async performSyncBoard(
     chatId: string,
-    fallbackBotId: string,
+    ownerBotId: string,
     options: BoardSyncOptions,
   ): Promise<TopicBoardSyncResult> {
     if (this.isInactive()) return { ok: false, error: '服务已停止' }
 
-    const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
     const ownerBot = this.host.store.getBot(ownerBotId)
     if (!ownerBot) return { ok: false, error: `未找到主控数字伙伴 ${ownerBotId}` }
 
@@ -424,20 +431,26 @@ export class TopicBoardService {
     const card = this.buildBoardCard(chatId, ownerBot, ownerGroup)
     const nowMs = this.nowMs()
     const senderAppId = transport.state?.larkAppId ?? ownerBot.larkAppId
+    const sender = existing?.boardMessageId
+      ? repo.boardSenderStatus(chatId, existing.boardMessageId, ownerBot.id, senderAppId)
+      : 'different'
     let patched = false
     if (
       existing?.boardMessageId &&
       !options.forceNewCard &&
-      (existing.boardCreatedAtMs === undefined || nowMs - existing.boardCreatedAtMs < this.rollCardAgeMs) &&
-      repo.isBoardSender(chatId, ownerBot.id, senderAppId)
+      sender !== 'different' &&
+      (existing.boardCreatedAtMs === undefined || nowMs - existing.boardCreatedAtMs < this.rollCardAgeMs)
     ) {
       try {
         await transport.patchMessageCard(existing.boardMessageId, card, { throwOnError: true })
         patched = true
       } catch (err) {
-        // Only a recalled, expired or deleted message warrants posting a replacement.
         const { code } = describeLarkApiError(err)
-        if (code !== '230011' && code !== '230031' && code !== '230110') {
+        const invalidCard = code === '230011' || code === '230031' || code === '230110'
+        // An explicit Pin can recover an old card once. A verified sender's
+        // permission failure, background refresh or timeout never authorizes this.
+        const recoverLegacy = options.ensurePin && sender === 'unknown' && code === '230027'
+        if (!invalidCard && !recoverLegacy) {
           const error = `更新原卡片失败（${formatBoardCardError(err)}），已保留原卡，请稍后重试`
           repo.recordError(chatId, ownerBot.id, error, nowMs)
           return { ok: false, error }
@@ -447,12 +460,8 @@ export class TopicBoardService {
 
     let result: TopicBoardSyncResult
     if (patched && existing?.boardMessageId) {
-      const board = repo.upsertBoard({
-        chatId,
-        botId: ownerBot.id,
-        lastSyncedAtMs: nowMs,
-        updatedAtMs: nowMs,
-      })
+      const board = repo.recordSuccessfulPatch(chatId, existing.boardMessageId, ownerBot.id, senderAppId, nowMs)
+      if (!board) return { ok: false, error: '原看板已变更，请重试' }
       result = {
         ok: true,
         action: 'patched',
@@ -682,9 +691,8 @@ export class TopicBoardService {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     this.cancelPendingDebounce(chatId)
-    return this.enqueueChatTask(chatId, fallbackBotId, async () => {
+    return this.enqueueChatTask(chatId, fallbackBotId, async (ownerBotId) => {
       const repo = this.host.store.topicBoardRepo
-      const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
       const existing = repo.getBoard(chatId)
       const targetBotId = existing?.botId || ownerBotId
       const transport = this.host.getTransport(targetBotId) ?? this.host.getTransport(ownerBotId)
@@ -716,7 +724,7 @@ export class TopicBoardService {
         updatedAtMs: this.nowMs(),
       })
       return { ok: true, action: 'unpinned', pinnedMode: 'none', board, warning }
-    }, token)
+    }, { token })
   }
 
   /**
@@ -845,8 +853,7 @@ export class TopicBoardService {
   removeChatTab(rawChatId: string, fallbackBotId = '', token?: symbol): Promise<TopicChatTabSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
-    return this.enqueueChatTask(chatId, fallbackBotId, async () => {
-      const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
+    return this.enqueueChatTask(chatId, fallbackBotId, async (ownerBotId) => {
       const existing = this.host.store.topicBoardRepo.getBoard(chatId)
       const transport =
         (existing?.botId ? this.host.getTransport(existing.botId) : undefined) ??
@@ -876,7 +883,7 @@ export class TopicBoardService {
         updatedAtMs: nowMs,
       })
       return { ok: true, action: 'removed', ...(board ? { board } : {}) }
-    }, token)
+    }, { token })
   }
 
   /**

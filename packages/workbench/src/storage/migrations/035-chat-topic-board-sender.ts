@@ -19,8 +19,7 @@ SET board_sender_bot_id = COALESCE(
 )
 WHERE board_message_id IS NOT NULL;
 
-UPDATE chat_topic_boards
-SET board_sender_app_id = (SELECT lark_app_id FROM bots WHERE id = board_sender_bot_id)
-WHERE board_sender_bot_id IS NOT NULL;
+-- Legacy rows have no record of the sending app. Only a successful message
+-- update can establish it, even when the original bot still exists.
 `,
 }
