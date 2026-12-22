@@ -32,6 +32,9 @@ function host(name: string, peer: string, maxHops = 30) {
     collab: { enabled: true, maxHops, peers: [{ openId: 'ou_' + peer, larkAppId: 'cli_' + peer }] },
   })
   const transport = new LarkBotTransport(bot, { onMessage: () => {} })
+  // Keep real history pagination, but never send a reaction or the simulated agent error to Feishu.
+  vi.spyOn(transport, 'addReaction').mockResolvedValue(undefined)
+  vi.spyOn(transport, 'sendReply').mockResolvedValue({})
   const list = vi.fn<(req: PageRequest) => Promise<unknown>>()
   const sdk = (transport as unknown as { client: { im: { message: { list: typeof list } } } }).client
   sdk.im.message.list = list
