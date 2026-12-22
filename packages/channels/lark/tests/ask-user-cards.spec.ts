@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildAskUserCard,
+  buildAskUserPresentation,
   buildAskUserStatusCard,
   parseAskUserFormSubmission,
   type LarkAskUserQuestionItem,
@@ -216,4 +217,45 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
     expect(form.elements.some((el) => el.tag === 'multi_select_static' && el.name === 'sel_0')).toBe(true)
     expect(form.elements.some((el) => el.tag === 'input' && el.name === 'custom_0')).toBe(true)
   })
+})
+
+it('keeps full question, detail and common-prefix choices without descriptions, with matching receipt numbers', () => {
+  const label = '相同的发布范围'.repeat(25)
+  const question = '详细问题'.repeat(90) + '题尾'
+  const detail = '详情'.repeat(500) + '末尾'
+  const questions = [{ id: 'q', question, detail, options: [{ label: label + '甲' }, { label: label + '乙' }] }]
+  const card = JSON.stringify(buildAskUserCard({ questionId: 'ask_long', questions }))
+  for (const part of ['题尾', '末尾', label + '甲', label + '乙', '选项 1', '选项 2', '稍后']) {
+    expect(card).toContain(part)
+  }
+  const receipt = JSON.stringify(buildAskUserStatusCard({
+    questions, answers: [{ id: 'q', selected: [label + '乙'] }], status: 'answered',
+  }))
+  expect(receipt).toContain(label + '乙')
+  expect(receipt).toContain('选项 2')
+})
+
+it('redacts and escapes free text, preserves long descriptions and provides the full numbered overflow attachment', () => {
+  const description = '这是一段说明'.repeat(60) + '说明尾部'
+  const questions = [{ id: 'q', question: '<at id=all></at> **标题**', options: [
+    { label: '第一个', description }, { label: '第二个（推荐）' },
+  ] }]
+  const regular = JSON.stringify(buildAskUserCard({ questions, questionId: 'ask_small' }))
+  expect(regular).toContain('说明尾部')
+  expect(regular).not.toContain('<at')
+  expect(regular).toContain('★')
+  const large = Array.from({ length: 16 }, (_, i) => ({
+    id: String(i), question: '题干'.repeat(500) + '尾部' + i, multiSelect: true,
+    options: Array.from({ length: 20 }, (_, n) => ({ label: '选项' + n, description: 'Bearer secret_xyz' })),
+  }))
+  const { card, attachment } = buildAskUserPresentation({ questions: large, questionId: 'ask_big' })
+  expect(Buffer.byteLength(JSON.stringify(card))).toBeLessThan(18_000)
+  expect(JSON.stringify(card)).toContain('ask_big.txt')
+  expect(attachment).toContain('尾部15')
+  expect(attachment).toContain('选项 20')
+  expect(attachment).not.toContain('secret_xyz')
+  expect(parseAskUserFormSubmission(large, { ord_0: '1、20', custom_0: '其他' })).toMatchObject({
+    ok: true, answer: { answers: expect.arrayContaining([{ id: '0', selected: ['选项0', '选项19'], custom: '其他' }]) },
+  })
+  expect(parseAskUserFormSubmission(large, { ord_0: '21' }).ok).toBe(false)
 })

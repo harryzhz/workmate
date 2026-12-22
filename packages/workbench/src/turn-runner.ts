@@ -1,3 +1,6 @@
+import type {} from '@deepseek-ai/dsh-user-questions'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -31,6 +34,8 @@ export interface RunTurnOptions {
   readonly onStandaloneReply?: (text: string) => void | Promise<void>
   readonly onCotEvent?: (event: TurnCotInputEvent) => void
   readonly onActivity?: (timestampMs: number) => void
+  readonly onAdmitted?: () => void
+  readonly questionCallId?: string
   readonly onUserMessageSubmitted?: (userMessageId: string) => void
   readonly onTurnBound?: (info: { readonly turn: number; readonly userMessageId?: string }) => void
   readonly onEventSeq?: (seq: number) => void
@@ -94,7 +99,12 @@ export function runTurnAndCollectReply(
   options: RunTurnOptions = {},
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    const userMessage = createUserMessage({ content, source: { kind: 'user' } })
+    const userMessage = createUserMessage({
+      content,
+      source: options.questionCallId
+        ? { kind: 'user-question-reply', callId: brandString<ToolCallId>(options.questionCallId), outcome: 'answered' }
+        : { kind: 'user' },
+    })
     const expectedUserMessageId = (userMessage as { id?: string }).id
 
     const collector = new TurnStreamCollector({
@@ -146,6 +156,7 @@ export function runTurnAndCollectReply(
       } else {
         agent.followup(userMessage)
       }
+      options.onAdmitted?.()
     } catch (err) {
       collector.fail(err instanceof Error ? err : new Error(String(err)))
     }

@@ -39,6 +39,7 @@ import type { WorkspaceGrouping } from './workspace-grouping.js'
 export { SessionActor, type CoalescedTurnSlot, type SessionActorState }
 
 export interface AcquireAgentOptions {
+  readonly requireOriginalSession?: boolean
   /** Force recovery onto a specific persisted sessionId without implicitly unbinding on config drift. */
   readonly forceResumeSessionId?: string
   /** Optional resolved human-readable sender name for persisting P2P userName metadata. */
@@ -77,6 +78,8 @@ export function bindingHasNativeThread(
 }
 
 export interface SessionCoordinatorHost {
+  readonly hasPendingQuestion?: (sessionId: string) => boolean
+  readonly cancelQuestions?: (sessionId: string) => void
   readonly ctx: Context
   readonly dataDir?: string
   readonly store: LarkBridgeStore
@@ -225,6 +228,7 @@ export class SessionCoordinator {
   async unbindRoute(routeKey: string, options: { archive?: boolean } = {}): Promise<boolean> {
     const removed = this.host.store.deleteBinding(routeKey)
     if (!removed) return false
+    this.host.cancelQuestions?.(removed.sessionId)
     await this.closeSessionActor(removed.sessionId, Boolean(options.archive))
     return true
   }
@@ -232,6 +236,7 @@ export class SessionCoordinator {
   async replaceRouteBinding(next: LarkSessionBinding): Promise<void> {
     const prev = this.host.store.getBinding(next.routeKey)
     this.host.store.upsertBinding(next)
+    if (prev && prev.sessionId !== next.sessionId) this.host.cancelQuestions?.(prev.sessionId)
     if (
       prev &&
       prev.routeKey === next.routeKey &&
@@ -247,7 +252,7 @@ export class SessionCoordinator {
     routeKey: string,
     options: { readonly archive: boolean },
   ): Promise<void> {
-    if ((this.inFlightTurns.get(sessionId) ?? 0) > 0) return
+    if ((this.inFlightTurns.get(sessionId) ?? 0) > 0 || this.host.hasPendingQuestion?.(sessionId)) return
     if (this.host.store.getBinding(routeKey)?.sessionId === sessionId) {
       this.host.store.deleteBinding(routeKey)
     }
@@ -255,6 +260,7 @@ export class SessionCoordinator {
   }
 
   async archiveManagedSession(sessionId: string): Promise<boolean> {
+    this.host.cancelQuestions?.(sessionId)
     await this.host.disposeReminderHandle(sessionId).catch(() => {})
     const archived = await this.host.workspaces.archiveSession(sessionId)
     this.host.store.markSessionArchived(sessionId)
@@ -270,6 +276,7 @@ export class SessionCoordinator {
     let archivedCount = 0
 
     for (const binding of this.host.store.listBindings()) {
+      if (this.host.hasPendingQuestion?.(binding.sessionId)) continue
       if (!binding.idleCloseMs || now - binding.lastActivityMs < binding.idleCloseMs) continue
       const actor = this.actors.get(binding.sessionId)
       // Actor invariant: never idle-archive a creating/running/queued session.
@@ -291,7 +298,7 @@ export class SessionCoordinator {
 
     const activeBoundSessionIds = new Set(this.host.store.listBindings().map((b) => b.sessionId))
     for (const ms of this.host.store.listExpiredManagedSessions(now)) {
-      if (activeBoundSessionIds.has(ms.sessionId)) continue
+      if (activeBoundSessionIds.has(ms.sessionId) || this.host.hasPendingQuestion?.(ms.sessionId)) continue
       const actor = this.actors.get(ms.sessionId)
       if (actor?.isBusy || (this.inFlightTurns.get(ms.sessionId) ?? 0) > 0) continue
 
@@ -468,6 +475,9 @@ export class SessionCoordinator {
             : this.host.store.listBindings().find((b) => b.sessionId === forceSessionId))
         : directBinding) ?? undefined
 
+    if (options?.requireOriginalSession && (!forceSessionId || (reuseSession && directBinding?.sessionId !== forceSessionId))) {
+      throw new Error('提问所属会话已切换')
+    }
     if (existing) {
       const existingActor = this.actors.get(existing.sessionId)
       const targetCwd = expandWorkingDir(decision.workingDir) || decision.workingDir
@@ -520,6 +530,7 @@ export class SessionCoordinator {
       if (resumed) return resumed
     }
 
+    if (options?.requireOriginalSession) throw new Error('无法恢复原提问会话，已阻止创建新会话')
     const sessionId = brandString<SessionId>(`session-${randomUUID()}`)
     const actor = new SessionActor(sessionId)
     actor.state = 'creating'

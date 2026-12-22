@@ -101,28 +101,33 @@ function buildQuestionBadges(item: LarkAskUserQuestionItem): string {
   return `${kindTag}${reqTag} `
 }
 
+// Reserve space for callback guidance added by the transport.
+const CARD_BUDGET = 18_000
+const fitsCard = (card: object) => Buffer.byteLength(JSON.stringify(card)) <= CARD_BUDGET
+
+function cardText(raw: string): string {
+  return redactSecretsAndPii(raw)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/([\\*_\x60~]|\[(?=[^\n]*\]\())/g, '\\$1')
+}
+
+function formatOption(option: LarkAskUserOption, index: number): string {
+  const label = redactSecretsAndPii(option.label)
+  const number = `选项 ${index + 1}`
+  if (label.length <= 6 && !/[\r\n]/.test(label)) return `${index + 1} · ${label}`
+  return /\(Recommended\)|（推荐）/.test(label) ? `${number} ★` : number
+}
+
 function buildQuestionMarkdown(item: LarkAskUserQuestionItem, index: number, total: number): string {
-  const prefix = total > 1 ? `**${index + 1}. ` : '**'
-  const badges = buildQuestionBadges(item)
-  const header = item.header?.trim() ? `[${sanitizeAskUserTextForCard(item.header, 40)}] ` : ''
-  const titleLine = `${prefix}${badges}${header}${sanitizeAskUserTextForCard(item.question, 300)}**`
-  const lines = [titleLine]
-
-  if (item.detail?.trim()) {
-    lines.push(sanitizeAskUserTextForCard(item.detail, 900))
+  const prefix = total > 1 ? `第 ${index + 1} 题 · ` : ''
+  const title = `${prefix}${buildQuestionBadges(item)}${cardText(item.header || '')}`.trim()
+  const lines = [...(title ? [`**${title}**`] : []), cardText(item.question)]
+  if (item.detail) lines.push(cardText(item.detail))
+  for (const [i, option] of (item.options ?? []).entries()) {
+    const label = `**选项 ${i + 1}**　${cardText(option.label)}`
+    lines.push(option.description ? `${label}\n${cardText(option.description)}` : label)
   }
-
-  const options = item.options ?? []
-  const hasDescriptions = options.some((opt) => opt.description?.trim())
-  if (hasDescriptions) {
-    for (let i = 0; i < options.length; i += 1) {
-      const opt = options[i]!
-      const label = sanitizeAskUserTextForCard(opt.label, 80)
-      const desc = opt.description?.trim() ? ` — ${sanitizeAskUserTextForCard(opt.description, 160)}` : ''
-      lines.push(`- **${label}**${desc}`)
-    }
-  }
-  return lines.join('\n')
+  return lines.join('\n\n')
 }
 
 function buildQuickOptionRows(
@@ -131,7 +136,7 @@ function buildQuickOptionRows(
 ): Record<string, unknown>[] {
   const options = item.options ?? []
   const rows: Record<string, unknown>[] = []
-  const perRow = options.length <= 3 ? options.length : 2
+  const perRow = 2
 
   for (let start = 0; start < options.length; start += perRow) {
     const slice = options.slice(start, start + perRow)
@@ -149,14 +154,13 @@ function buildQuickOptionRows(
               tag: 'button',
               text: {
                 tag: 'plain_text',
-                content: truncateText(sanitizeAskUserTextForCard(opt.label, 48) || `选项 ${idx + 1}`, 32),
+                content: formatOption(opt, idx),
               },
               type: resolveButtonType(item, opt, idx),
               value: {
                 kind: 'dsh_ask_user',
                 questionId,
                 mode: 'quick_option',
-                itemId: item.id,
                 optionIndex: idx,
               },
             },
@@ -210,7 +214,7 @@ function buildSkipAndLinkFooter(
   return out
 }
 
-export function buildAskUserCard(options: AskUserCardOptions): Record<string, unknown> {
+function renderAskUserCard(options: AskUserCardOptions): Record<string, unknown> {
   const { questionId, questions } = options
   const first = questions[0]
   const isSingleQuickSelect =
@@ -236,9 +240,11 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
   const elements: Record<string, unknown>[] = []
   const metaParts: string[] = []
   if (options.requesterName?.trim()) {
-    metaParts.push(`**发起成员**：${sanitizeAskUserTextForCard(options.requesterName, 40)}`)
+    metaParts.push(`**发起成员**：${cardText(sanitizeAskUserTextForCard(options.requesterName, 40))}`)
   }
-  if (options.timeoutMinutes && options.timeoutMinutes > 0) {
+  if (questions.every((q) => !q.intent)) {
+    metaParts.push('可稍后在原卡回复，提交后继续原任务')
+  } else if (options.timeoutMinutes && options.timeoutMinutes > 0) {
     metaParts.push(`*建议在 ${options.timeoutMinutes} 分钟内回复*`)
   }
   if (metaParts.length > 0) {
@@ -315,7 +321,7 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
           options: opts.map((opt, idx) => ({
             text: {
               tag: 'plain_text',
-              content: truncateText(sanitizeAskUserTextForCard(opt.label, 80) || `选项 ${idx + 1}`, 80),
+              content: formatOption(opt, idx),
             },
             value: String(idx),
           })),
@@ -380,6 +386,55 @@ export function buildAskUserCard(options: AskUserCardOptions): Record<string, un
   }
 }
 
+export function buildAskUserPresentation(options: AskUserCardOptions): {
+  card: Record<string, unknown>
+  attachment?: string
+} {
+  const card = renderAskUserCard(options)
+  if (fitsCard(card)) return { card }
+
+  const { questions, questionId } = options
+  const attachment = questions.map((q, i) => [
+    `第 ${i + 1} 题　${buildQuestionBadges(q)}${q.header || ''}`, q.question, q.detail,
+    ...(q.options ?? []).map((o, j) => `选项 ${j + 1}　${o.label}${o.description ? '\n' + o.description : ''}`),
+  ].filter(Boolean).map((line) => redactSecretsAndPii(line!)).join('\n')).join('\n\n')
+  const notice = `全文较长，请查看同一对话中的 ${questionId}.txt，按题内编号作答。`
+  const compact = renderAskUserCard({
+    ...options,
+    questions: questions.map((q, index) => ({
+      ...q, header: undefined, detail: undefined, question: index ? '按附件编号作答' : notice,
+      options: q.options?.map((opt) => ({ label: opt.label })),
+    })),
+  })
+  if (fitsCard(compact)) return { card: compact, attachment }
+
+  // A large batch can exceed the budget even with only dropdown controls.
+  const fields = questions.flatMap((q, i) => [
+    { tag: 'markdown', content: `第 ${i + 1} 题 ${buildQuestionBadges(q)}` },
+    ...(q.options?.length ? [{
+      tag: 'input', name: `ord_${i}`, width: 'fill',
+      placeholder: { tag: 'plain_text', content: q.multiSelect ? '填写选项编号，用逗号分隔' : '填写选项编号' },
+    }] : []),
+    { tag: 'input', name: `custom_${i}`, width: 'fill', placeholder: { tag: 'plain_text', content: '填写回答或补充' } },
+  ])
+  const form = {
+    tag: 'form', name: `ask_user_form_${questionId}`,
+    elements: [...fields, {
+      tag: 'button', type: 'primary', name: `ask_submit_${questionId}`, form_action_type: 'submit',
+      text: { tag: 'plain_text', content: '确认提交' }, value: { kind: 'dsh_ask_user', questionId, mode: 'form' },
+    }],
+  }
+  return {
+    card: { ...compact, body: { elements: [
+      { tag: 'markdown', content: notice + ' 可稍后提交。' }, form, ...buildSkipAndLinkFooter(questionId, true, options.sessionUrl),
+    ] } }, attachment,
+  }
+}
+
+export function buildAskUserCard(options: AskUserCardOptions): Record<string, unknown> {
+  return buildAskUserPresentation(options).card
+}
+
 export function buildAskUserStatusCard(options: AskUserStatusCardOptions): Record<string, unknown> {
   const meta: Record<
     LarkAskUserResolutionStatus,
@@ -388,12 +443,12 @@ export function buildAskUserStatusCard(options: AskUserStatusCardOptions): Recor
     answered: {
       title: '已收到你的回答',
       template: 'green',
-      summary: options.operatorLabel ? `已由 **${options.operatorLabel}** 提交` : '已提交回答',
+      summary: options.operatorLabel ? `已由 **${cardText(options.operatorLabel)}** 提交` : '已提交回答',
     },
     skipped: {
       title: '已跳过提问',
       template: 'grey',
-      summary: options.operatorLabel ? `已由 **${options.operatorLabel}** 跳过` : '已跳过本次提问',
+      summary: options.operatorLabel ? `已由 **${cardText(options.operatorLabel)}** 跳过` : '已跳过本次提问',
     },
     timed_out: {
       title: '提问已超时结束',
@@ -415,12 +470,15 @@ export function buildAskUserStatusCard(options: AskUserStatusCardOptions): Recor
   for (let i = 0; i < options.questions.length; i += 1) {
     const q = options.questions[i]!
     const ans = answerById.get(q.id)
-    const qLabel = truncateText(sanitizeAskUserTextForCard(q.header || q.question, 80), 80)
+    const qLabel = cardText([q.header, q.question].filter(Boolean).join(' · '))
     const selectedText =
       ans?.selected && ans.selected.length > 0
-        ? ans.selected.map((s) => `\`${sanitizeAskUserTextForCard(s, 80)}\``).join('、')
+        ? ans.selected.map((s) => {
+            const idx = q.options?.findIndex((o) => o.label === s) ?? -1
+            return `${idx >= 0 ? '选项 ' + (idx + 1) + '　' : ''}${cardText(s)}`
+          }).join('、')
         : ''
-    const customText = ans?.custom?.trim() ? sanitizeAskUserTextForCard(ans.custom, 160) : ''
+    const customText = ans?.custom?.trim() ? cardText(ans.custom) : ''
 
     let answerText: string
     if (selectedText && customText) {
@@ -443,6 +501,16 @@ export function buildAskUserStatusCard(options: AskUserStatusCardOptions): Recor
       content: lines.join('\n'),
     },
   ]
+  if (!fitsCard(elements)) {
+    // Retain stable numbers even when a receipt cannot fit the full question and answer text.
+    elements[0] = { tag: 'markdown', content: [
+      lines[0], ...options.questions.map((q, i) => {
+        const a = answerById.get(q.id)
+        const nums = a?.selected.map((label) => (q.options?.findIndex((o) => o.label === label) ?? -1) + 1)
+        return `第 ${i + 1} 题　${nums?.length ? '选项 ' + nums.join('、') : '—'}${a?.custom ? ' · 已填写补充' : ''}`
+      }), '回执较长，可通过 workmate ask list 查看最近的完整回答。',
+    ].join('\n') }
+  }
   if (options.sessionUrl) {
     elements.push({
       tag: 'markdown',
@@ -532,7 +600,12 @@ export function parseAskUserFormSubmission(
   for (let i = 0; i < questions.length; i += 1) {
     const q = questions[i]!
     const opts = q.options ?? []
-    const rawSel = raw[`sel_${i}`]
+    const ordinal = String(raw[`ord_${i}`] ?? '').trim()
+    const numbers = ordinal ? ordinal.split(/[,，、\s]+/).map(Number) : []
+    if (numbers.some((n) => !Number.isInteger(n) || n < 1 || n > opts.length)) {
+      return { ok: false, error: `第 ${i + 1} 题的编号无效，请对照附件检查` }
+    }
+    const rawSel = ordinal ? numbers.map((n) => n - 1) : raw[`sel_${i}`]
     const rawCustom = raw[`custom_${i}`]
 
     const selected: string[] = []
@@ -550,6 +623,8 @@ export function parseAskUserFormSubmission(
       }
     }
 
+    if (typeof rawCustom === 'string' && rawCustom.length > 1000) return { ok: false, error: '补充内容不能超过 1000 字' }
+    if (!q.multiSelect && selected.length > 1) return { ok: false, error: `第 ${i + 1} 题只能单选` }
     const custom = typeof rawCustom === 'string' ? rawCustom.trim() : ''
     if (selected.length > 0 || custom.length > 0) {
       hasAnyAnswer = true

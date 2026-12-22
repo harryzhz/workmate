@@ -48,6 +48,7 @@ export interface ExecutingTurnContext {
   readonly originFromAutomation?: boolean
   /** True when a coalesced batch or mid-turn steer mixed conflicting human origins. */
   readonly originHumanAmbiguous?: boolean
+  readonly questionRuntime?: Pick<AgentDecision, 'workingDir' | 'workspaceName' | 'agentPreset' | 'runtimeProfileId' | 'model' | 'reasoningEffort'>
   readonly workingDir?: string
   routeKey: string
   readonly sessionMode?: AgentDecision['sessionMode']
@@ -248,6 +249,10 @@ export function buildExecutingTurnContext(
       : {}),
     ...(execution?.originHumanAmbiguous ? { originHumanAmbiguous: true } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
+    questionRuntime: {
+      workingDir: decision.workingDir, workspaceName: decision.workspaceName, agentPreset: decision.agentPreset,
+      runtimeProfileId: decision.runtimeProfileId, model: decision.model, reasoningEffort: decision.reasoningEffort,
+    },
     routeKey: decision.routeKey,
     sessionMode: decision.sessionMode,
     messageId: msg.messageId,

@@ -253,8 +253,10 @@ export class LarkBridgeManager {
       isDraining: () => this.drain.isDrainingOrStopping(),
       onInboundMessage: (botId, transport, msg) =>
         this.inbound.handleInbound(botId, transport, msg),
-      onMessageRecalled: (botId, transport, event) =>
-        this.inbound.handleMessageRecalled(botId, transport, event),
+      onMessageRecalled: (botId, transport, event) => {
+        this.questions.cancelMatching({ botId, messageId: event.messageId })
+        this.inbound.handleMessageRecalled(botId, transport, event)
+      },
       onMessageReactionCreated: (_botId, _transport, event) => {
         this.backoffCoordinator.observeReaction(event)
       },
@@ -306,6 +308,8 @@ export class LarkBridgeManager {
       store,
       runtimes: this.runtimes,
       workspaces: this.workspaces,
+      hasPendingQuestion: (sessionId) => this.questions?.hasPending(sessionId),
+      cancelQuestions: (sessionId) => this.questions?.cancelMatching({ sessionId }),
       instrumentAgent: (agent) => this.schedules.instrumentAgent(agent),
       disposeReminderHandle: async (sessionId) => {
         this.approvals.clearSessionGrants(sessionId)
@@ -331,7 +335,7 @@ export class LarkBridgeManager {
       hasPendingInteractionForSession: (sessionId) =>
         Boolean(
           this.approvals?.listPending().some((p) => p.sessionId === sessionId) ||
-            this.questions?.listPending().some((q) => q.sessionId === sessionId),
+            this.questions?.hasPending(sessionId),
         ),
       isDisposed: () => this.disposed,
     })
@@ -524,6 +528,7 @@ export class LarkBridgeManager {
     })
 
     this.inbound = new InboundPipeline({
+      cancelQuestions: (scope) => this.questions.cancelMatching(scope),
       ctx,
       dataDir: config.dataDir,
       store,
@@ -711,7 +716,23 @@ export class LarkBridgeManager {
       },
     }
     this.approvals = new FeishuApprovalService(interactiveHost)
-    this.questions = new FeishuAskUserService(interactiveHost)
+    this.questions = new FeishuAskUserService({
+      ...interactiveHost,
+      sendOriginCard: (origin, card) => this.facade.sendOriginCard(origin, card, 'preserve-reply'),
+      resumeQuestion: (input) => this.inbound.resumeQuestion(input),
+      sendQuestionFile: async (origin, fileName, text) => {
+        const transport = this.connections.getTransport(origin.botId)
+        if (!transport || !origin.chatId) throw new Error('原对话暂不可用')
+        const { fileKey } = await transport.uploadFileBuffer(Buffer.from(text, 'utf8'), fileName)
+        const sent = await transport.sendProactiveMessage({
+          ...(origin.replyToMessageId
+            ? { replyToMessageId: origin.replyToMessageId, replyInThread: origin.deliveryMode === 'thread' }
+            : { receiveIdType: 'chat_id' as const, receiveId: origin.chatId }),
+          msgType: 'file', content: JSON.stringify({ file_key: fileKey }),
+        })
+        if (!sent.messageId) throw new Error('未收到全文附件的投递回执')
+      },
+    })
 
     this.pluginUpdater = new PluginUpdateService({
       ctx,
@@ -912,6 +933,7 @@ export class LarkBridgeManager {
         `[workmate] stale pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
+    this.questions.resumeQueued()
     const hotReloadReport = getHotReloadRecoveryReport(this.config.dataDir, this.drain.startedAtMs - 180_000)
     if (hotReloadReport) {
       this.pluginUpdater.applyRecoveryReport(hotReloadReport)
@@ -1029,7 +1051,7 @@ export class LarkBridgeManager {
     this.localPeerBus.dispose()
     this.backoffCoordinator.dispose()
     this.approvals.dispose()
-    this.questions.dispose()
+    this.questions.dispose({ preserveOrdinary: preserveLiveAgents })
     this.topicBoard.dispose()
     this.topics.dispose()
     this.runtimeLimiter.dispose()
@@ -1217,11 +1239,13 @@ export class LarkBridgeManager {
     botId: string,
     options: { readonly preserveLocalDescription?: boolean } = {},
   ): Promise<void> {
+    this.questions.cancelInvalid(botId)
     this.inbound.cancelDisabledTurns(botId)
     await this.connections.syncBot(botId, options)
   }
 
   cancelDisabledTurns(botId: string, chatId?: string): number {
+    this.questions.cancelInvalid(botId, chatId)
     return this.inbound.cancelDisabledTurns(botId, chatId)
   }
 

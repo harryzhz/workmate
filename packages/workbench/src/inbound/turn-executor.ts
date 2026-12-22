@@ -1,3 +1,4 @@
+import { isQuestionReply } from '../ask-user-resume.js'
 import {
   hasConfiguredTierRouting,
   resolveEffectiveRouterConfig,
@@ -541,6 +542,7 @@ export class InboundTurnExecutor {
       options.msg,
       options.routedDecision,
       {
+        ...(options.recovery?.questionReply ? { requireOriginalSession: true } : {}),
         ...(options.recovery?.forceResumeSessionId
           ? { forceResumeSessionId: options.recovery.forceResumeSessionId }
           : {}),
@@ -815,6 +817,7 @@ export class InboundTurnExecutor {
       onLeaderRegistered,
     } = options
     const allowCoalesce =
+      !isQuestionReply(msg.messageId) &&
       routerConfig.coalesceQueuedMessages && boundDecision.sessionMode !== 'per_message'
     const coalesceGroupKey = this.resolveCoalesceGroupKey(
       bot.id,
@@ -1460,6 +1463,7 @@ export class InboundTurnExecutor {
     } = options
     const nextAcquired = await this.host.sessions.acquireAgent(bot, msg, decision, {
       forceResumeSessionId: previous.sessionId,
+      requireOriginalSession: isQuestionReply(msg.messageId),
       ...(senderName ? { senderName } : {}),
       signal: this.host.shutdownSignal,
     })
@@ -1727,12 +1731,22 @@ export class InboundTurnExecutor {
           }
         },
       })
+      const question = turn.recovery?.questionReply
+      if (question && (!question.canSubmit() || snapshot.acquired.sessionId !== question.view.sessionId)) {
+        throw createUserCancelAbortError()
+      }
       const replyText = await runTurnAndCollectReply(
         this.host.ctx,
         snapshot.acquired.agent,
-        content,
+        question?.waitCallId ? [{
+          type: 'text', text: JSON.stringify({
+            kind: 'answer_to_pending_question', callId: question.waitCallId,
+            questions: question.view.questions, answers: question.answers, status: question.status,
+          }),
+        }, ...content] : content,
         {
           ...turnHooks,
+          ...(question ? { onAdmitted: question.onAccepted, questionCallId: question.waitCallId } : {}),
           ...(isExternalAgent && swarmPolicy.isOneShotSwarm
             ? { swarmMode: 'one-shot' as const }
             : {}),

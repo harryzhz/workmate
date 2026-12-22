@@ -325,9 +325,13 @@ export async function handleAskCommand({
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     },
     undefined,
-    { retryOnReload: false },
+    { retryOnReload: false, timeoutMs: Math.min(1_800_000, Math.max(5_000, timeoutMs ?? 600_000)) + 30_000 },
   )
   printJson(data)
+  if (data.status === 'pending') {
+    process.exitCode = 3
+    return
+  }
   if (data.status !== 'answered' && data.status !== 'skipped') {
     process.exitCode = 2
   }

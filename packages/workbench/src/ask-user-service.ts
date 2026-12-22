@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
-  buildAskUserCard,
+  buildAskUserPresentation,
   buildAskUserStatusCard,
   parseAskUserFormSubmission,
   sanitizeAskUserTextForCard,
@@ -11,8 +11,6 @@ import {
   type LarkAskUserAnswerItem,
   type LarkAskUserQuestionItem,
   type LarkAskUserResolutionStatus,
-  type LarkBotConfig,
-  type LarkReminderOrigin,
 } from '@workmate/channel-lark'
 import {
   formatApprovalClock,
@@ -28,6 +26,13 @@ import {
   type ResolvedUserQuestionView,
 } from './ask-user-model.js'
 
+import {
+  captureQuestionTarget, isQuestionCurrent, questionReplyId, type QuestionSubmission, type WaitingQuestion,
+} from './ask-user-resume.js'
+import {
+  loadWaitingQuestions, MAX_WAITING_QUESTIONS, removeWaitingQuestion, saveWaitingQuestion,
+} from './storage/waiting-questions.js'
+
 export {
   normalizeAskUserQuestions,
   type FeishuAskUserServiceHost,
@@ -36,7 +41,6 @@ export {
 }
 
 export const DEFAULT_ASK_USER_TIMEOUT_MS = 10 * 60_000
-const DEFAULT_CONTINUED_TTL_MS = 30 * 60_000
 const MAX_RECENT_QUESTIONS = 50
 const ASK_SUBMIT_BUTTON_NAME_RE = /^ask_submit_([a-zA-Z0-9_]+)$/
 
@@ -44,26 +48,25 @@ interface UserQuestionServiceLike {
   answer?: (agent: unknown, callId: string, answer: LarkAskUserAnswer) => boolean
 }
 
-interface PendingQuestionRecord {
+type ForegroundResult = {
+  readonly questionId: string
+  readonly status: LarkAskUserResolutionStatus | 'pending'
+  readonly answers: readonly LarkAskUserAnswerItem[]
+  readonly message?: string
+}
+
+interface PendingQuestionRecord extends WaitingQuestion {
   view: PendingUserQuestionView
-  readonly origin: LarkReminderOrigin
-  readonly bot: LarkBotConfig
-  readonly agent?: unknown
-  readonly waitCallId?: string
-  readonly timedWait?: boolean
+  agent?: WeakRef<object>
   cardMessageId?: string
   cardDeliveryError?: string
-  mode: 'blocking' | 'continued'
   settled: boolean
-  foregroundSettled: boolean
+  submission?: QuestionSubmission
+  dispatching?: boolean
   timer?: ReturnType<typeof setTimeout>
   cleanupAbort?: () => void
-  readonly resolveForeground: (result: {
-    readonly questionId: string
-    readonly status: LarkAskUserResolutionStatus
-    readonly answers: readonly LarkAskUserAnswerItem[]
-  }) => void
-  readonly rejectForeground?: (err: Error) => void
+  resolveForeground?: (result: ForegroundResult) => void
+  rejectForeground?: (err: Error) => void
 }
 
 /**
@@ -84,6 +87,21 @@ export class FeishuAskUserService {
 
   start(): void {
     this.disposed = false
+    const waiting = loadWaitingQuestions(this.host.store.db)
+    // A crash can leave both the queued claim and the host's admission marker.
+    // Once the latter exists, recovery owns delivery and must never submit the answer again.
+    const admitted = new Set(waiting.some((q) => q.submission)
+      ? this.host.store.listPendingTurns().filter((t) => t.userMessageId || t.targetTurn !== undefined).map((t) => t.id)
+      : [])
+    for (const saved of waiting) {
+      if (saved.view.questions.some((q) => q.intent) || !isQuestionCurrent(this.host.store, saved) ||
+          admitted.has(questionReplyId(saved.view.id))) {
+        removeWaitingQuestion(this.host.store.db, saved.view.id)
+        continue
+      }
+      const view = { ...saved.view, sessionUrl: this.host.sessionWebUrl(saved.view.sessionId) }
+      this.pending.set(view.id, { ...saved, view, settled: false })
+    }
     const onFn = (this.host.ctx as unknown as {
       on?: (
         event: string,
@@ -127,7 +145,7 @@ export class FeishuAskUserService {
     }
   }
 
-  dispose(): void {
+  dispose(options?: { preserveOrdinary?: boolean }): void {
     this.disposed = true
     try {
       this.unsubWaterfall?.()
@@ -135,7 +153,14 @@ export class FeishuAskUserService {
       // Ignore unsubscribe errors during plugin teardown.
     }
     this.unsubWaterfall = undefined
-    for (const id of [...this.pending.keys()]) {
+    for (const [id, record] of this.pending) {
+      if (options?.preserveOrdinary && record.view.questions.every((q) => !q.intent)) {
+        this.expireWait(record)
+      }
+      if (record.view.mode === 'continued') {
+        this.pending.delete(id)
+        continue
+      }
       this.settlePending(id, {
         status: 'cancelled',
         answers: [],
@@ -148,7 +173,7 @@ export class FeishuAskUserService {
   listPending(): PendingUserQuestionView[] {
     return [...this.pending.values()].map((r) => ({
       ...r.view,
-      mode: r.mode,
+      ...(r.submission ? { queued: true } : {}),
       ...(r.cardMessageId ? { cardMessageId: r.cardMessageId } : {}),
       ...(r.cardDeliveryError ? { cardDeliveryError: r.cardDeliveryError } : {}),
     }))
@@ -195,11 +220,7 @@ export class FeishuAskUserService {
     readonly questions: readonly LarkAskUserQuestionItem[]
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
-  }): Promise<{
-    readonly questionId?: string
-    readonly status: LarkAskUserResolutionStatus
-    readonly answers: readonly LarkAskUserAnswerItem[]
-  }> {
+  }): Promise<Omit<ForegroundResult, 'questionId'> & { questionId?: string }> {
     if (this.disposed || input.signal?.aborted) {
       return { status: 'cancelled', answers: [] }
     }
@@ -230,7 +251,7 @@ export class FeishuAskUserService {
       readonly timeoutMs?: number
       readonly signal?: AbortSignal
     },
-    resolveForeground: PendingQuestionRecord['resolveForeground'],
+    resolveForeground: NonNullable<PendingQuestionRecord['resolveForeground']>,
     rejectForeground: PendingQuestionRecord['rejectForeground'],
   ): void {
     const cleanSid = input.sessionId.trim()
@@ -248,6 +269,9 @@ export class FeishuAskUserService {
       return
     }
 
+    if (this.pending.size >= MAX_WAITING_QUESTIONS) {
+      throw createCodedQuestionError('待答卡片已达上限，请先处理已有提问', 'ASK_CAPACITY')
+    }
     const nowMs = Date.now()
     const timeoutMs = Math.max(
       5_000,
@@ -279,13 +303,12 @@ export class FeishuAskUserService {
     const record: PendingQuestionRecord = {
       view,
       origin: resolved.origin,
-      bot: resolved.bot,
-      ...(input.agent ? { agent: input.agent } : {}),
-      ...(input.wait?.callId ? { waitCallId: input.wait.callId } : {}),
-      ...(input.wait?.timed ? { timedWait: true } : {}),
-      mode: 'blocking',
+      target: captureQuestionTarget(this.host, cleanSid),
+      ...(input.wait?.timed && input.wait.callId ? {
+        waitCallId: input.wait.callId,
+        ...(input.agent && typeof input.agent === 'object' ? { agent: new WeakRef(input.agent) } : {}),
+      } : {}),
       settled: false,
-      foregroundSettled: false,
       resolveForeground,
       ...(rejectForeground ? { rejectForeground } : {}),
     }
@@ -296,39 +319,13 @@ export class FeishuAskUserService {
       waiting: true,
       kind: 'ask_user',
     })
-    this.armTimer(questionId, timeoutMs)
+    record.timer = setTimeout(() => this.expireWait(record), timeoutMs)
+    record.timer.unref?.()
 
     if (input.signal) {
       const onAbort = () => {
-        const reasonCode = (input.signal?.reason as { code?: string } | undefined)?.code
-        // DSH 0.2.3 timed `ask_user_question`: foreground wait expired -> transition card
-        // into `continued` late-reply mode so the human can still click/submit on Feishu!
-        if (
-          reasonCode === 'ASK_TIMED_OUT' &&
-          record.timedWait &&
-          record.waitCallId &&
-          record.agent &&
-          !record.settled
-        ) {
-          record.mode = 'continued'
-          record.view = {
-            ...record.view,
-            mode: 'continued',
-            expiresAtMs: Date.now() + DEFAULT_CONTINUED_TTL_MS,
-          }
-          if (!record.foregroundSettled) {
-            record.foregroundSettled = true
-            this.host.onHumanWaitChanged?.({
-              sessionId: record.view.sessionId,
-              interactionId: questionId,
-              waiting: false,
-              kind: 'ask_user',
-            })
-            record.rejectForeground?.(
-              createCodedQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT'),
-            )
-          }
-          this.armTimer(questionId, DEFAULT_CONTINUED_TTL_MS)
+        if ((input.signal?.reason as { code?: string })?.code === 'ASK_TIMED_OUT') {
+          this.expireWait(record)
           return
         }
         this.settlePending(questionId, {
@@ -342,94 +339,131 @@ export class FeishuAskUserService {
       record.cleanupAbort = () => input.signal?.removeEventListener('abort', onAbort)
     }
 
-    const card = buildAskUserCard({
-      questionId,
-      questions: input.questions,
-      ...(resolved.requesterName ? { requesterName: resolved.requesterName } : {}),
-      timeoutMinutes: Math.max(1, Math.round(timeoutMs / 60_000)),
-      ...(sessionUrl ? { sessionUrl } : {}),
-    })
-
-    const preview = sanitizeAskUserTextForCard(
-      input.questions[0]?.header || input.questions[0]?.question || '交互提问',
-      80,
-    )
-
-    void this.host
-      .sendOriginCard(resolved.origin, card)
-      .then((sent) => {
-        if (sent.messageId) {
-          record.cardMessageId = sent.messageId
-          if (record.settled) {
-            const latest = this.recent.find((r) => r.id === questionId)
-            if (latest) {
-              void this.patchStatusCard(
-                record,
-                latest.status,
-                latest.answers,
-                latest.decidedBy,
-                latest.resolvedAtMs,
-              )
-            }
-          }
-        }
-        this.recordAudit(
-          resolved.bot.id,
-          resolved.origin.chatId,
-          cleanSid,
-          `交互提问待回复 [${input.questions.length}题]：${preview}`,
-        )
-        if (!record.settled && !this.disposed && resolved.origin.chatId) {
-          this.host.onInteractionPending?.({
-            sessionId: cleanSid,
-            botId: resolved.bot.id,
-            chatId: resolved.origin.chatId,
-            chatType: resolved.origin.chatType,
-            ...(resolved.origin.replyToMessageId
-              ? { replyToMessageId: resolved.origin.replyToMessageId }
-              : {}),
-            kind: 'ask_user',
-          })
-        }
-      })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err)
-        record.cardDeliveryError = msg
-        this.recordAudit(
-          resolved.bot.id,
-          resolved.origin.chatId,
-          cleanSid,
-          `发送交互提问卡片失败：${msg}`,
-          true,
-        )
-      })
+    void this.deliverQuestion(record, timeoutMs)
   }
 
-  private armTimer(questionId: string, delayMs: number): void {
-    const record = this.pending.get(questionId)
-    if (!record || record.settled) return
-    if (record.timer) clearTimeout(record.timer)
-    record.timer = setTimeout(() => {
-      const current = this.pending.get(questionId)
-      if (!current || current.settled) return
-      // Strict approval intent fails closed by returning its declared `reject` label.
-      const first = current.view.questions[0]
-      if (isStrictApprovalQuestionBatch(current.view.questions) && first?.intent?.kind === 'approval') {
-        this.settlePending(questionId, {
-          status: 'timed_out',
-          answers: [{ id: first.id, selected: [first.intent.reject] }],
-          operatorLabel: '超时自动拒绝',
-        })
+  private async deliverQuestion(record: PendingQuestionRecord, timeoutMs: number): Promise<void> {
+    const { view, origin } = record
+    const { id: questionId, sessionId, questions, sessionUrl, botId, chatId } = view
+    try {
+      const { card, attachment } = buildAskUserPresentation({
+        questionId, questions, requesterName: view.requesterName,
+        timeoutMinutes: Math.max(1, Math.round(timeoutMs / 60_000)), sessionUrl,
+      })
+      if (attachment) {
+        if (!this.host.sendQuestionFile) throw new Error('暂不能发送全文附件，请在控制台查看')
+        await this.host.sendQuestionFile(origin, `${questionId}.txt`, attachment)
+        if (record.settled || this.disposed) return
+      }
+      const sent = await this.host.sendOriginCard(origin, card)
+      if (this.disposed) return
+      if (!sent.messageId) throw new Error('飞书没有返回卡片标识，请在控制台回复')
+      record.cardMessageId = sent.messageId
+      if (record.settled) {
+        const done = this.recent.find((r) => r.id === questionId)
+        if (done) await this.patchStatusCard(record, done.status, done.answers, done.decidedBy, done.resolvedAtMs)
         return
       }
-      this.settlePending(questionId, {
-        status: 'timed_out',
-        answers: [],
-        operatorLabel: '超时关闭',
-        rejectError: createCodedQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT'),
+      if (record.view.mode === 'continued') this.persist(record)
+      const preview = sanitizeAskUserTextForCard(questions[0]?.header || questions[0]?.question || '交互提问', 80)
+      this.recordAudit(botId, chatId, sessionId, `交互提问待回复 [${questions.length}题]：${preview}`)
+      this.host.onInteractionPending?.({
+        sessionId, botId, chatId, chatType: view.chatType, replyToMessageId: origin.replyToMessageId, kind: 'ask_user',
       })
-    }, delayMs)
-    record.timer.unref?.()
+    } catch (err) {
+      if (this.disposed) return
+      const msg = sanitizeAskUserTextForCard(err instanceof Error ? err.message : String(err), 200)
+      record.cardDeliveryError = msg
+      this.recordAudit(botId, chatId, sessionId, `发送交互提问卡片失败：${msg}`, true)
+    }
+  }
+
+  private persist(record: PendingQuestionRecord): void {
+    saveWaitingQuestion(this.host.store.db, record, record.submission)
+  }
+
+  private releaseWait(record: PendingQuestionRecord, result: ForegroundResult, error?: Error): void {
+    if (!record.resolveForeground) return
+    const { resolveForeground, rejectForeground } = record
+    record.resolveForeground = record.rejectForeground = undefined
+    clearTimeout(record.timer)
+    record.timer = undefined
+    record.cleanupAbort?.()
+    record.cleanupAbort = undefined
+    this.host.onHumanWaitChanged?.({
+      sessionId: record.view.sessionId, interactionId: record.view.id, waiting: false, kind: 'ask_user',
+    })
+    if (error && rejectForeground) rejectForeground(error)
+    else resolveForeground(result)
+  }
+
+  private expireWait(record: PendingQuestionRecord): void {
+    if (record.settled || !record.resolveForeground) return
+    const { id, questions } = record.view
+    const first = questions[0]!
+    if (questions.some((q) => q.intent)) {
+      const reject = first.intent?.kind === 'approval' ? first.intent.reject : undefined
+      this.settlePending(id, {
+        status: 'timed_out', answers: reject ? [{ id: first.id, selected: [reject] }] : [],
+        operatorLabel: '超时未授权',
+        ...(!reject ? { rejectError: createCodedQuestionError('方案确认超时，未授权', 'ASK_ABORTED') } : {}),
+      })
+      return
+    }
+    record.view = { ...record.view, mode: 'continued' }
+    try {
+      this.persist(record)
+    } catch (err) {
+      this.recordAudit(record.view.botId, record.view.chatId, record.view.sessionId,
+        `保存待答提问失败：${String(err)}`, true)
+      record.view = { ...record.view, mode: 'blocking' }
+      this.settlePending(id, { status: 'cancelled', answers: [],
+        rejectError: createCodedQuestionError('保存待答提问失败', 'ASK_ABORTED') })
+      return
+    }
+    const message = (record.cardDeliveryError ? '飞书投递失败，请在控制台回复。' : '原卡仍可作答。') +
+      '停止依赖答案的操作并结束本轮，不重问、不轮询。收到回复后自动续办。'
+    this.releaseWait(record, { questionId: id, status: 'pending', answers: [], message },
+      createCodedQuestionError(message, record.waitCallId ? 'ASK_TIMED_OUT' : 'ASK_PENDING'))
+  }
+
+  hasPending(sessionId: string): boolean {
+    for (const r of this.pending.values()) if (r.view.sessionId === sessionId) return true
+    return false
+  }
+
+  cancelInvalid(botId: string, chatId?: string): void {
+    for (const r of this.pending.values()) {
+      if (r.view.botId !== botId || (chatId && r.view.chatId !== chatId)) continue
+      if (!isQuestionCurrent(this.host.store, r)) this.cancel(r)
+    }
+  }
+
+  private cancel(record: PendingQuestionRecord): void {
+    this.settlePending(record.view.id, {
+      status: 'cancelled', answers: [],
+      rejectError: createCodedQuestionError('任务已取消', 'ASK_ABORTED'),
+    })
+  }
+
+  cancelMatching(scope: { botId?: string; sessionId?: string; messageId?: string; routeKey?: string }): number {
+    let count = 0
+    for (const r of this.pending.values()) {
+      if (scope.botId && r.view.botId !== scope.botId) continue
+      if (scope.sessionId && r.view.sessionId !== scope.sessionId) continue
+      if (scope.routeKey && r.target.routeKey !== scope.routeKey) continue
+      if (scope.messageId && ![r.target.messageId, r.cardMessageId, r.origin.replyToMessageId].includes(scope.messageId)) continue
+      this.cancel(r)
+      count++
+    }
+    return count
+  }
+
+  private authorized(view: PendingUserQuestionView, operatorOpenId?: string): boolean {
+    const bot = this.host.store.getBot(view.botId)
+    return Boolean(bot && isOperatorAuthorizedForApproval({
+      bot, operatorOpenId, chatType: view.chatType, requesterOpenId: view.requesterOpenId,
+    }))
   }
 
   async handleCardAction(action: CardActionEvent): Promise<CardActionResult | undefined> {
@@ -456,8 +490,17 @@ export class FeishuAskUserService {
     }
 
     const record = this.pending.get(questionId)
+    const done = !record ? this.recent.find((r) => r.id === questionId) : undefined
+    const view = record?.view ?? done
+    if (!view) return { toast: '该提问已过期或已处理', toastType: 'info' }
+    const bot = this.host.store.getBot(view.botId)
+    const cardId = record?.cardMessageId ?? done?.cardMessageId
+    if (!bot || action.botId !== bot.id || action.larkAppId !== bot.larkAppId ||
+        !cardId || action.messageId !== cardId || (action.chatId && action.chatId !== view.chatId) ||
+        !this.authorized(view, action.operatorOpenId)) {
+      return { toast: '请由发起人或当前管理员在原提问卡片上回复', toastType: 'warning' }
+    }
     if (!record || record.settled) {
-      const done = this.recent.find((r) => r.id === questionId)
       if (done) {
         const label =
           done.status === 'answered'
@@ -483,39 +526,26 @@ export class FeishuAskUserService {
       return { toast: '该提问已过期或已处理', toastType: 'info' }
     }
 
-    if (action.botId && action.botId !== record.bot.id) {
-      return { toast: '数字伙伴身份不匹配，拒绝操作', toastType: 'warning' }
-    }
-
-    const authorized = isOperatorAuthorizedForApproval({
-      operatorOpenId: action.operatorOpenId,
-      bot: record.bot,
-      chatType: record.view.chatType,
-      ...(record.view.requesterOpenId ? { requesterOpenId: record.view.requesterOpenId } : {}),
-      ...(record.origin.userOpenId ? { p2pUserOpenId: record.origin.userOpenId } : {}),
-    })
-    if (!authorized) {
-      return { toast: '仅当前发起人或数字伙伴管理员可回复该提问', toastType: 'warning' }
-    }
-
-    if (!record.cardMessageId && action.messageId?.trim()) {
-      record.cardMessageId = action.messageId.trim()
-    }
-
-    const operatorLabel = await this.resolveOperatorLabel(record, action.operatorOpenId)
+    const operatorLabel = sanitizeAskUserTextForCard(
+      await this.resolveOperatorLabel(record, action.operatorOpenId), 60,
+    )
+    const source = { syncCard: true, operatorOpenId: action.operatorOpenId }
 
     if (mode === 'skip') {
       if (isStrictApprovalQuestionBatch(record.view.questions)) {
         return { toast: '该确认必须明确选择允许或拒绝，不支持跳过', toastType: 'warning' }
       }
       const emptyAnswers = record.view.questions.map((q) => ({ id: q.id, selected: [] as string[] }))
-      return this.commitHumanAnswer(record, emptyAnswers, 'skipped', operatorLabel, { syncCard: true })
+      return this.commitHumanAnswer(record, emptyAnswers, 'skipped', operatorLabel, source)
     }
 
     if (mode === 'quick_option') {
       const itemId = typeof val.itemId === 'string' ? val.itemId : record.view.questions[0]?.id
       const optIdx = Number(val.optionIndex)
-      const q = record.view.questions.find((item) => item.id === itemId) ?? record.view.questions[0]
+      const q = record.view.questions.find((item) => item.id === itemId)
+      if (record.view.questions.length !== 1 || q?.multiSelect || typeof val.optionIndex !== 'number') {
+        return { toast: '请使用原卡上的选项或表单', toastType: 'warning' }
+      }
       const opt = q && Number.isInteger(optIdx) ? q.options?.[optIdx] : undefined
       if (!q || !opt) {
         return { toast: '选项不存在，请刷新后重试', toastType: 'warning' }
@@ -523,7 +553,7 @@ export class FeishuAskUserService {
       const answers = record.view.questions.map((item) =>
         item.id === q.id ? { id: item.id, selected: [opt.label] } : { id: item.id, selected: [] },
       )
-      return this.commitHumanAnswer(record, answers, 'answered', operatorLabel, { syncCard: true })
+      return this.commitHumanAnswer(record, answers, 'answered', operatorLabel, source)
     }
 
     if (mode === 'form') {
@@ -537,9 +567,7 @@ export class FeishuAskUserService {
       if (!parsed.ok) {
         return { toast: parsed.error, toastType: 'warning' }
       }
-      return this.commitHumanAnswer(record, parsed.answer.answers, 'answered', operatorLabel, {
-        syncCard: true,
-      })
+      return this.commitHumanAnswer(record, parsed.answer.answers, 'answered', operatorLabel, source)
     }
 
     return { toast: '不支持的提问交互模式', toastType: 'warning' }
@@ -585,6 +613,11 @@ export class FeishuAskUserService {
         ? raw.selected.map((s) => String(s).trim()).filter(Boolean)
         : []
       const custom = typeof raw?.custom === 'string' ? raw.custom.trim() : ''
+      const checkLabels = record.view.mode === 'continued' || Boolean(q.intent)
+      const invalid = checkLabels && selected.some((value) => !q.options?.some((opt) => opt.label === value))
+      if (custom.length > 1000 || (!q.multiSelect && selected.length > 1) || invalid) {
+        return { ok: false, error: '选项无效或补充内容过长，请按原题重新提交' }
+      }
       if (selected.length > 0 || custom.length > 0) hasAnyAnswer = true
       normalized.push({
         id: q.id,
@@ -629,64 +662,37 @@ export class FeishuAskUserService {
     answers: readonly LarkAskUserAnswerItem[],
     status: 'answered' | 'skipped',
     operatorLabel: string,
-    options?: { readonly syncCard?: boolean },
+    options?: { readonly syncCard?: boolean; readonly operatorOpenId?: string },
   ): CardActionResult {
     const syncCard = options?.syncCard === true
-    if (record.mode === 'continued' && record.agent && record.waitCallId) {
-      const uqSvc = this.host.ctx.get('userQuestions' as never) as UserQuestionServiceLike | undefined
-      if (typeof uqSvc?.answer === 'function') {
-        try {
-          const accepted = uqSvc.answer(record.agent, record.waitCallId, { answers })
-          if (!accepted) {
-            const settled = this.settlePending(record.view.id, {
-              status: 'timed_out',
-              answers: [],
-              operatorLabel: '会话已结束',
-              skipAsyncPatch: syncCard,
-            })
-            return {
-              toast: '该提问已过期，无法继续提交',
-              toastType: 'warning',
-              ...(syncCard && settled
-                ? {
-                    card: this.buildStatusCardForRecord(
-                      record,
-                      'timed_out',
-                      [],
-                      '会话已结束',
-                      settled.resolvedAtMs,
-                    ),
-                  }
-                : {}),
-            }
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          const settled = this.settlePending(record.view.id, {
-            status: 'timed_out',
-            answers: [],
-            operatorLabel: '提交失效',
-            skipAsyncPatch: syncCard,
-          })
-          return {
-            toast: `提问已失效：${msg}`,
-            toastType: 'warning',
-            ...(syncCard && settled
-              ? {
-                  card: this.buildStatusCardForRecord(
-                    record,
-                    'timed_out',
-                    [],
-                    '提交失效',
-                    settled.resolvedAtMs,
-                  ),
-                }
-              : {}),
-          }
-        }
+    if (record.view.mode === 'blocking' && Date.now() >= record.view.expiresAtMs) this.expireWait(record)
+    const { view } = record
+    if (record.settled || record.submission || this.pending.get(view.id) !== record) {
+      return { toast: '该提问已提交或已结束', toastType: 'warning' }
+    }
+    if (syncCard && !this.authorized(view, options?.operatorOpenId)) {
+      return { toast: '当前无权作答', toastType: 'warning' }
+    }
+    if (!isQuestionCurrent(this.host.store, record)) {
+      this.cancel(record)
+      return { toast: '原会话已失效，请在当前会话重新发起提问', toastType: 'warning' }
+    }
+    if (isStrictApprovalQuestionBatch(view.questions)) {
+      const [answer] = answers
+      if (!answer || answer.custom || answer.selected.length !== 1 ||
+          !view.questions[0]?.options?.some((o) => o.label === answer.selected[0])) {
+        return { toast: '请明确选择允许或拒绝', toastType: 'warning' }
       }
     }
+    if (view.mode === 'continued') {
+      const submission = { status, answers, operatorLabel, operatorOpenId: options?.operatorOpenId }
+      return this.submitLate(record, submission, syncCard)
+    }
+    return this.finishAnswer(record, { answers, status, operatorLabel }, syncCard)
+  }
 
+  private finishAnswer(record: PendingQuestionRecord, submission: QuestionSubmission, syncCard: boolean): CardActionResult {
+    const { answers, status, operatorLabel } = submission
     const settled = this.settlePending(record.view.id, {
       status,
       answers,
@@ -700,6 +706,69 @@ export class FeishuAskUserService {
     return status === 'skipped'
       ? { toast: '已跳过本次提问', toastType: 'info', ...(card ? { card } : {}) }
       : { toast: '已提交回答，数字伙伴将继续处理', toastType: 'success', ...(card ? { card } : {}) }
+  }
+
+  resumeQueued(botId?: string): void {
+    for (const record of this.pending.values()) {
+      if (botId && record.view.botId !== botId) continue
+      if (!record.dispatching && record.submission) this.submitLate(record, record.submission, false)
+    }
+  }
+
+  private submitLate(record: PendingQuestionRecord, submission: QuestionSubmission, syncCard: boolean): CardActionResult {
+    const { view, waitCallId, target } = record
+    const agent = record.agent?.deref()
+    const { sessionId, id, botId, chatId } = view
+    const isReplay = Boolean(record.submission)
+    record.view = { ...view, resumeError: undefined }
+    record.submission = submission
+    record.dispatching = true
+    const canSubmit = () => !this.disposed && this.pending.get(id) === record &&
+      record.submission === submission && isQuestionCurrent(this.host.store, record) &&
+      (!submission.operatorOpenId || this.authorized(view, submission.operatorOpenId))
+    const onRejected = () => {
+      if (this.disposed || this.pending.get(id) !== record || record.submission !== submission) return
+      record.submission = undefined
+      record.dispatching = false
+      if (!isQuestionCurrent(this.host.store, record)) {
+        this.cancel(record)
+        return
+      }
+      record.view = { ...record.view, resumeError: '原会话暂未受理，请重新提交' }
+      this.persist(record)
+      this.recordAudit(botId, chatId, sessionId, '晚答续办未受理，保留原卡可重试', true)
+    }
+    try {
+      const current = this.host.getExecutingTurnContext(sessionId)
+      if (!isReplay && agent && waitCallId && target.executionId && current?.executionId === target.executionId &&
+          (agent as { status?: string }).status === 'running') {
+        const service = this.host.ctx.get('userQuestions' as never) as UserQuestionServiceLike | undefined
+        try {
+          if (service?.answer?.(agent, waitCallId, { answers: submission.answers })) {
+            return this.finishAnswer(record, submission, syncCard)
+          }
+        } catch (err) {
+          // A replaced live handle may still be resumed by its exact session ID.
+          if ((err as { code?: string })?.code !== 'CALLER_NOT_LIVE') throw err
+        }
+      }
+      // Keep the durable claim until the original agent admits the follow-up.
+      this.persist(record)
+      const queued = this.host.resumeQuestion?.({
+        view, origin: record.origin, target, waitCallId, cardMessageId: record.cardMessageId, ...submission,
+        canSubmit, onRejected,
+        onAccepted: () => {
+          if (!this.disposed && this.pending.get(id) === record && record.submission === submission) {
+            this.finishAnswer(record, submission, false)
+          }
+        },
+      })
+      if (queued) return { toast: '回答已排队，将在原会话继续处理', toastType: 'info' }
+    } catch (err) {
+      this.recordAudit(botId, chatId, sessionId, `晚答续办失败：${sanitizeAskUserTextForCard(String(err), 120)}`, true)
+    }
+    onRejected()
+    return { toast: '原会话暂未受理，请稍后在此卡重试', toastType: 'warning' }
   }
 
   private settlePending(
@@ -716,23 +785,12 @@ export class FeishuAskUserService {
     if (!record || record.settled) return undefined
     record.settled = true
     this.pending.delete(questionId)
-    this.host.onHumanWaitChanged?.({
-      sessionId: record.view.sessionId,
-      interactionId: questionId,
-      waiting: false,
-      kind: 'ask_user',
-    })
-    if (record.timer) {
-      clearTimeout(record.timer)
-      record.timer = undefined
-    }
-    record.cleanupAbort?.()
-    record.cleanupAbort = undefined
+    if (record.view.mode === 'continued') removeWaitingQuestion(this.host.store.db, questionId)
+    this.releaseWait(record, { questionId, status: settlement.status, answers: settlement.answers }, settlement.rejectError)
 
     const resolvedAtMs = Date.now()
     const resolvedView: ResolvedUserQuestionView = {
       ...record.view,
-      mode: record.mode,
       ...(record.cardMessageId ? { cardMessageId: record.cardMessageId } : {}),
       ...(record.cardDeliveryError ? { cardDeliveryError: record.cardDeliveryError } : {}),
       status: settlement.status,
@@ -756,7 +814,7 @@ export class FeishuAskUserService {
     }
 
     this.recordAudit(
-      record.bot.id,
+      record.view.botId,
       record.view.chatId,
       record.view.sessionId,
       `交互提问结果 -> ${settlement.status}${settlement.operatorLabel ? ` (${settlement.operatorLabel})` : ''}`,
@@ -765,7 +823,7 @@ export class FeishuAskUserService {
     if (!this.disposed && record.view.chatId) {
       this.host.onInteractionSettled?.({
         sessionId: record.view.sessionId,
-        botId: record.bot.id,
+        botId: record.view.botId,
         chatId: record.view.chatId,
         chatType: record.view.chatType,
         ...(record.origin.replyToMessageId
@@ -775,18 +833,6 @@ export class FeishuAskUserService {
       })
     }
 
-    if (!record.foregroundSettled) {
-      record.foregroundSettled = true
-      if (settlement.rejectError && record.rejectForeground) {
-        record.rejectForeground(settlement.rejectError)
-      } else {
-        record.resolveForeground({
-          questionId,
-          status: settlement.status,
-          answers: settlement.answers,
-        })
-      }
-    }
     return { resolvedAtMs }
   }
 
@@ -799,7 +845,7 @@ export class FeishuAskUserService {
     if (record.view.chatId && this.host.resolveMemberName) {
       try {
         const resolvedName = await this.host.resolveMemberName(
-          record.bot.id,
+          record.view.botId,
           record.view.chatId,
           op,
         )
@@ -811,7 +857,7 @@ export class FeishuAskUserService {
     if (record.view.requesterOpenId === op && record.view.requesterName) {
       return record.view.requesterName
     }
-    return op
+    return '授权成员'
   }
 
   private async patchStatusCard(
@@ -822,16 +868,9 @@ export class FeishuAskUserService {
     resolvedAtMs: number,
   ): Promise<void> {
     if (!record.cardMessageId) return
-    const card = buildAskUserStatusCard({
-      questions: record.view.questions,
-      answers,
-      status,
-      ...(operatorLabel ? { operatorLabel } : {}),
-      resolvedAtText: formatApprovalClock(resolvedAtMs),
-      ...(record.view.sessionUrl ? { sessionUrl: record.view.sessionUrl } : {}),
-    })
+    const card = this.buildStatusCardForRecord(record, status, answers, operatorLabel, resolvedAtMs)
     try {
-      await this.host.patchOriginCard(record.bot.id, record.cardMessageId, card)
+      await this.host.patchOriginCard(record.view.botId, record.cardMessageId, card)
     } catch {
       // Ignore message patch race (e.g. card deleted or bot stopped).
     }

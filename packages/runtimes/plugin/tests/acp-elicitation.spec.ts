@@ -302,3 +302,23 @@ describe('ACP form elicitation <-> WorkMate userQuestions schema mapper', () => 
     ])
   })
 })
+
+it('ends only the current ACP prompt for pending answers and leaves the parent session resumable', async () => {
+  const ctx = { get: () => ({ ask: async () => { throw Object.assign(new Error('pending'), { code: 'ASK_PENDING' }) } }) }
+  const parent = new AbortController()
+  const onEvent = vi.fn()
+  const handle = {
+    setModel: vi.fn(), setThoughtLevel: vi.fn(),
+    runTurn: async (_prompt: unknown, handlers: AcpTurnHandlers, signal: AbortSignal) => {
+      const req = makeRequest({ choice: { type: 'string', title: '颜色' } })
+      expect(await handlers.onElicitation!(req, signal)).toEqual({ action: 'cancel' })
+      expect(signal.aborted).toBe(true)
+      return { text: '', stopReason: 'cancelled' }
+    },
+  }
+  const result = await executeAcpHandleTurn(ctx as unknown as Context, {} as ExternalAgent,
+    handle, { messages: [] } as never, onEvent, parent.signal)
+  expect(parent.signal.aborted).toBe(false)
+  expect(onEvent).toHaveBeenCalledWith({ type: 'text-delta', text: expect.stringContaining('原提问卡片') })
+  expect(result.status).toBe('completed')
+})

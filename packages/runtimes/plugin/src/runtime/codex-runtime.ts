@@ -1,3 +1,4 @@
+import { createQuestionWait, QUESTION_PENDING_NOTICE } from './question-wait.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -234,6 +235,7 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
       text = appendSwarmOrchestrationGuidance(text)
     }
     const images = await extractCodexImages(this.ctx, request.messages, signal)
+    const wait = createQuestionWait(signal)
     const res = await this.client.runTurn(
       {
         text,
@@ -249,12 +251,14 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
       {
         onEvent,
         onApproval: (req, sig) => bridgeCodexApproval(this.ctx, this.agent, req, sig),
-        onUserInput: (req, sig) => bridgeCodexUserInput(this.ctx, this.agent, req, sig),
+        onUserInput: (req, sig) =>
+          wait.request(() => bridgeCodexUserInput(this.ctx, this.agent, req, sig), { answers: {} }),
       },
-      signal,
+      wait.signal,
     )
+    if (wait.deferred && res.status !== 'failed') onEvent({ type: 'text-delta', text: QUESTION_PENDING_NOTICE })
     return {
-      status: res.status,
+      status: wait.deferred && res.status === 'interrupted' ? 'completed' : res.status,
       ...(res.usage ? { usage: res.usage } : {}),
       ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
     }

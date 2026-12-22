@@ -18,6 +18,8 @@ export interface PendingUserQuestionView {
   readonly chatType: 'p2p' | 'group'
   readonly questions: readonly LarkAskUserQuestionItem[]
   readonly mode: 'blocking' | 'continued'
+  readonly queued?: boolean
+  readonly resumeError?: string
   readonly requesterOpenId?: string
   readonly requesterName?: string
   readonly cardMessageId?: string
@@ -34,7 +36,10 @@ export interface ResolvedUserQuestionView extends PendingUserQuestionView {
   readonly decidedBy?: string
 }
 
-export type FeishuAskUserServiceHost = FeishuApprovalServiceHost
+export interface FeishuAskUserServiceHost extends FeishuApprovalServiceHost {
+  readonly resumeQuestion?: (input: import('./ask-user-resume.js').QuestionResume) => boolean
+  readonly sendQuestionFile?: (origin: import('@workmate/channel-lark').LarkReminderOrigin, fileName: string, text: string) => Promise<void>
+}
 
 export function createCodedQuestionError(message: string, code: string): Error & { code: string } {
   const err = new Error(message) as Error & { code: string }
@@ -85,8 +90,10 @@ export function normalizeAskUserQuestions(
     const required = Boolean(rec.required)
     let options: Array<{ readonly label: string; readonly description?: string }> | undefined
     if (Array.isArray(rec.options) && rec.options.length > 0) {
+      if (rec.options.length > MAX_OPTIONS_PER_QUESTION) {
+        return { ok: false, error: `每题最多支持 ${MAX_OPTIONS_PER_QUESTION} 个选项，请拆分提问` }
+      }
       options = rec.options
-        .slice(0, MAX_OPTIONS_PER_QUESTION)
         .map((opt) => {
           if (typeof opt === 'string') {
             return opt.trim() ? { label: opt.trim() } : null
@@ -125,6 +132,9 @@ export function normalizeAskUserQuestions(
         ...(typeof rawIntent.always === 'string' ? { always: rawIntent.always } : {}),
       }
     }
+    if (rec.intent !== undefined && (!intent || raw.length !== 1)) {
+      return { ok: false, error: '审批和方案确认必须单独发起，并明确授权选项' }
+    }
     out.push({
       id,
       question,
@@ -135,6 +145,9 @@ export function normalizeAskUserQuestions(
       ...(required ? { required: true } : {}),
       ...(intent ? { intent } : {}),
     })
+  }
+  if (Buffer.byteLength(JSON.stringify(out)) > 256 * 1024) {
+    return { ok: false, error: '问题全文超过 256 KiB，请拆分后发送' }
   }
   return { ok: true, questions: out }
 }

@@ -15,6 +15,7 @@ import {
   type LarkGroupConfig,
   type RecalledLarkMessageEvent,
 } from '@workmate/channel-lark'
+import { prepareQuestionResume, type QuestionResume } from './ask-user-resume.js'
 import { InboundPayloadHydrator } from './inbound/payload-hydrator.js'
 import {
   inferIgnoredTrigger,
@@ -237,6 +238,30 @@ export class InboundPipeline {
     event: RecalledLarkMessageEvent,
   ): void {
     this.registry.handleMessageRecalled(botId, transport, event, this.listenerDebounce)
+  }
+
+  resumeQuestion(input: QuestionResume): boolean {
+    const prepared = prepareQuestionResume(this.host, input)
+    if (!prepared) return false
+    const { bot, transport, msg, decision, group } = prepared
+    let accepted = false
+    const questionReply = {
+      ...input,
+      onAccepted: () => {
+        accepted = true
+        input.onAccepted()
+      },
+    }
+    void this.runAgentTurn(bot, transport, msg, decision, group, createTraceId(), {
+      pendingTurnId: msg.messageId, forceResumeSessionId: input.view.sessionId, questionReply,
+      startedAtMs: Date.now(), recoveryAttempts: 0, gracefulRecoveryAttempts: 0,
+      totalRecoveryAttempts: 0, previousIntermediateSentCount: 0,
+    }).catch((err) => {
+      this.host.ctx.logger.warn(`[workmate] question resume failed: ${String(err)}`)
+    }).finally(() => {
+      if (!accepted && !this.host.isDisposed()) input.onRejected()
+    })
+    return true
   }
 
   async recoverStalePendingTurns(botId?: string, nowMs = Date.now()): Promise<number> {
