@@ -2,10 +2,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { AcpCatalogSnapshot } from '@workmate/runtime-acp'
-import type { CodexModelInfo } from '@workmate/runtime-codex'
+import { parseCodexReasoning, type CodexModelInfo } from '@workmate/runtime-codex'
 import type { CatalogModelEntry } from '../catalog-adapter.js'
 import type { ExternalRuntimeProfile } from '../types.js'
-import { contextWindowFor, type ExternalRuntimeSpec } from './config.js'
+import {
+  codexGptFallbackEfforts,
+  contextWindowFor,
+  isCodexGptModel,
+  type ExternalRuntimeSpec,
+} from './config.js'
 import {
   mergeExtraArgs,
   readAgySettingsFile,
@@ -35,7 +40,9 @@ const DEFAULT_CODEX_PROXY_EFFORTS: readonly string[] = ['low', 'medium', 'high',
 
 export type ProxyEndpointProtocol = 'openai' | 'anthropic' | 'gemini'
 
-export interface ProxyDiscoveredModel {
+type ModelEfforts = Pick<CatalogModelEntry, 'reasoningEfforts' | 'defaultEffort'>
+
+export interface ProxyDiscoveredModel extends ModelEfforts {
   readonly id: string
   readonly name?: string
 }
@@ -127,7 +134,10 @@ function buildProxyProbeHeaders(options: ProxyEndpointDescriptor): Record<string
   return headers
 }
 
-function parseProxyModelsPayload(payload: unknown): ProxyDiscoveredModel[] {
+function parseProxyModelsPayload(
+  payload: unknown,
+  protocol: ProxyEndpointProtocol,
+): ProxyDiscoveredModel[] {
   const root = asRecord(payload)
   if (!root) return []
   const rawList = Array.isArray(root.data)
@@ -158,7 +168,11 @@ function parseProxyModelsPayload(payload: unknown): ProxyDiscoveredModel[] {
       asNonEmptyString(rec.label) ??
       asNonEmptyString(rec.name)
     const cleanName = rawName && rawName !== rawId && rawName !== `models/${id}` ? rawName : undefined
-    out.push({ id, ...(cleanName ? { name: cleanName } : {}) })
+    out.push({
+      id,
+      ...(cleanName ? { name: cleanName } : {}),
+      ...(protocol === 'openai' ? parseCodexReasoning(rec) : {}),
+    })
   }
   return out
 }
@@ -191,7 +205,7 @@ export async function probeProxyEndpointModels(
       })
       if (!response.ok) continue
       const payload = (await response.json()) as unknown
-      const models = parseProxyModelsPayload(payload)
+      const models = parseProxyModelsPayload(payload, options.protocol)
       if (models.length > 0) return models
     } catch {
       // Non-fatal: proxy may not implement this path or may be temporarily unreachable.
@@ -535,6 +549,43 @@ export function prepareIsolatedCodexProbeEnv(
   return undefined
 }
 
+export function resolveCodexModelEfforts(
+  spec: ExternalRuntimeSpec,
+  native: CodexModelInfo | undefined,
+  preferred: string | undefined,
+  gateway?: { model: ProxyDiscoveredModel; fallback?: CatalogModelEntry },
+): ModelEfforts {
+  const modelId = gateway?.model.id ?? native?.id ?? ''
+  const isGpt = isCodexGptModel(spec.id, modelId)
+  const proxy = isGpt ? gateway?.model : undefined
+  const declared =
+    native && (native.reasoningEffortsDeclared || native.supportedReasoningEfforts.length > 0)
+      ? native.supportedReasoningEfforts
+      : undefined
+  // A gateway can restrict a model even when the local CLI advertises more levels.
+  const reasoningEfforts =
+    proxy?.reasoningEfforts ??
+    declared ??
+    (isGpt ? codexGptFallbackEfforts(modelId) : gateway?.fallback?.reasoningEfforts) ??
+    (gateway ? DEFAULT_CODEX_PROXY_EFFORTS : undefined)
+  if (!reasoningEfforts) return {}
+  if (!reasoningEfforts.length) return { reasoningEfforts }
+
+  const offlineDefault = gateway
+    ? gateway.fallback?.defaultEffort
+    : isGpt && !declared
+      ? spec.fallbackModels.find((m) => m.id.toLowerCase() === modelId.toLowerCase())?.defaultEffort
+      : undefined
+  const defaultEffort = [
+    preferred,
+    proxy?.defaultEffort,
+    native?.defaultReasoningEffort,
+    offlineDefault,
+    gateway ? 'medium' : undefined,
+  ].find((id) => id && reasoningEfforts.includes(id)) ?? reasoningEfforts[0]
+  return { reasoningEfforts, defaultEffort }
+}
+
 /**
  * Build the authoritative Codex/TRAE model list from a custom proxy's `/v1/models`
  * response while enriching known model IDs with effort/context metadata from the
@@ -559,34 +610,14 @@ export function reconcileCodexProxyCatalogModels(
     const fallback = fallbackByLower.get(key)
     const isDefault = hasPreferred ? key === preferredLower : idx === 0
     const contextWindow = native?.contextWindow ?? contextWindowFor(spec, model.id)
-
-    let reasoningEfforts: readonly string[] | undefined
-    if (native && (native.supportedReasoningEfforts.length > 0 || native.reasoningEffortsDeclared)) {
-      reasoningEfforts = native.supportedReasoningEfforts
-    } else if (fallback?.reasoningEfforts !== undefined) {
-      reasoningEfforts = fallback.reasoningEfforts
-    } else {
-      reasoningEfforts = DEFAULT_CODEX_PROXY_EFFORTS
-    }
-
-    const defaultEffort =
-      reasoningEfforts.length === 0
-        ? undefined
-        : isDefault &&
-            plan.defaultReasoningEffort &&
-            reasoningEfforts.includes(plan.defaultReasoningEffort)
-          ? plan.defaultReasoningEffort
-          : native?.defaultReasoningEffort ??
-            fallback?.defaultEffort ??
-            (reasoningEfforts.includes('medium') ? 'medium' : reasoningEfforts[0])
+    const preferred = isDefault ? plan.defaultReasoningEffort : undefined
 
     return {
       id: model.id,
       name: model.name ?? native?.name ?? fallback?.name ?? model.id,
       ...(contextWindow ? { contextWindow } : {}),
       ...(isDefault ? { isDefault: true } : {}),
-      reasoningEfforts,
-      ...(defaultEffort ? { defaultEffort } : {}),
+      ...resolveCodexModelEfforts(spec, native, preferred, { model, fallback }),
     }
   })
 }

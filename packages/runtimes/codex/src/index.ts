@@ -12,6 +12,7 @@ export {
   normalizeCodexNotification,
   normalizeCodexUserInputRequest,
 } from './event-normalizer.js'
+export { parseCodexReasoning } from './protocol-helpers.js'
 export { CodexStdioTransport, resolveSafeCwd } from './stdio-transport.js'
 export type {
   CodexAccountQuotaProbeOptions,

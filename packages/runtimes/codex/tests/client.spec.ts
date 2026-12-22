@@ -101,8 +101,12 @@ describe('CodexRuntimeClient', () => {
     })
 
     const client = new CodexRuntimeClient({ cwd: '/tmp', transportFactory: () => transport })
-    const threadId = await client.startOrResume({ model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' })
+    const threadId = await client.startOrResume({ model: 'gpt-6.1-sol', reasoningEffort: 'ultra' })
     expect(threadId).toBe('thr_1')
+    expect(transport.sent.find((m) => m.method === 'thread/start')?.params).toMatchObject({
+      model: 'gpt-6.1-sol',
+      config: { model_reasoning_effort: 'ultra' },
+    })
 
     const events: CodexTurnEvent[] = []
     const result = await client.runTurn(
@@ -248,18 +252,21 @@ describe('CodexRuntimeClient', () => {
     await client.startOrResume({
       threadId: 'thr_existing',
       model: 'gpt-6.2-sol',
-      reasoningEffort: 'high',
+      reasoningEffort: 'ultra',
     })
     const resumeReq = transport.sent.find((m) => m.method === 'thread/resume')
     expect((resumeReq?.params as Record<string, unknown>).config).toBeUndefined()
 
     await client.runTurn({ text: 'turn 1 after cold resume' })
-    expect(turnParams[0]).toMatchObject({ model: 'gpt-6.2-sol', effort: 'high' })
+    expect(turnParams[0]).toMatchObject({ model: 'gpt-6.2-sol', effort: 'ultra' })
 
     // Consumed once; next turn without model change omits redundant overrides.
     await client.runTurn({ text: 'turn 2 same model' })
     expect(turnParams[1]?.model).toBeUndefined()
     expect(turnParams[1]?.effort).toBeUndefined()
+
+    await client.runTurn({ text: 'switch to Luna', model: 'gpt-6-luna', reasoningEffort: 'max' })
+    expect(turnParams[2]).toMatchObject({ model: 'gpt-6-luna', effort: 'max' })
     await client.close()
   })
 
@@ -1276,5 +1283,116 @@ describe('CodexRuntimeClient', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('Codex thread effort inheritance', () => {
+  const model = 'gpt-6.1-sol'
+  const target = 'gpt-6-luna'
+  const mode = {
+    mode: 'plan',
+    settings: { model, reasoning_effort: 'low', developer_instructions: 'Keep this plan intact.' },
+  }
+  const snapshot = { thread: { id: 'existing' }, model, reasoningEffort: 'low', collaborationMode: mode }
+
+  function setup(resume: unknown = snapshot) {
+    const transport = new MockTransport((msg, t) => {
+      const reply = (result: unknown) => t.emit({ jsonrpc: '2.0', id: msg.id, result })
+      if (msg.method === 'initialize') reply({})
+      if (msg.method === 'thread/start') reply({ thread: { id: 'existing' } })
+      if (msg.method === 'thread/resume' && resume !== 'pending') reply(resume)
+      if (msg.method === 'turn/start') {
+        reply({ turn: { id: 'turn' } })
+        queueMicrotask(() => t.emit({
+          jsonrpc: '2.0', method: 'turn/completed',
+          params: { threadId: 'existing', turn: { id: 'turn', status: 'completed' } },
+        }))
+      }
+    })
+    const client = new CodexRuntimeClient({ cwd: '/tmp', transportFactory: () => transport })
+    const calls = (method: string) => transport.sent.filter((m) => m.method === method).map((m) => m.params)
+    return { client, transport, calls }
+  }
+
+  it.each(['hot', 'cold'])('clears a sticky effort on a %s switch without replacing the thread or the plan', async (kind) => {
+    const { client, calls } = setup()
+    if (kind === 'hot') {
+      await client.startOrResume({ model, reasoningEffort: 'low' })
+    } else {
+      await client.startOrResume({ threadId: 'existing', model: target })
+    }
+    await client.runTurn({
+      text: 'continue',
+      ...(kind === 'hot' ? { model: target } : {}),
+      reasoningEffortDisabled: true,
+    })
+    const [first] = calls('turn/start')
+    expect(first).toMatchObject({
+      threadId: 'existing',
+      model: target,
+      collaborationMode: {
+        ...mode, settings: { ...mode.settings, model: target, reasoning_effort: null },
+      },
+    })
+    expect(first).not.toHaveProperty('effort')
+    expect(mode.settings.reasoning_effort).toBe('low')
+    expect(client.threadId).toBe('existing')
+    await client.runTurn({ text: 'again', reasoningEffortDisabled: true })
+    expect(calls('turn/start')[1]).not.toHaveProperty('collaborationMode')
+    expect(calls('thread/start')).toHaveLength(kind === 'hot' ? 1 : 0)
+    expect(calls('thread/resume')).toHaveLength(1)
+    if (kind === 'hot') expect(calls('thread/resume')[0]).toEqual({ threadId: 'existing', excludeTurns: true })
+    await client.close()
+  })
+
+  it('preserves live settings on same-model refresh, ignoring foreign updates and missing capabilities', async () => {
+    const { client, transport, calls } = setup()
+    await client.startOrResume({ model })
+    await client.runTurn({ text: 'no previous effort', reasoningEffortDisabled: true })
+    await client.runTurn({ text: 'select', model, reasoningEffort: 'low' })
+    await client.runTurn({ text: 'no capability data', model })
+    const update = (threadId: string, collaborationMode: unknown) => transport.emit({
+      jsonrpc: '2.0', method: 'thread/settings/updated',
+      params: { threadId, threadSettings: { collaborationMode } },
+    })
+    update('existing', mode)
+    update('other', { ...mode, settings: { ...mode.settings, developer_instructions: 'foreign' } })
+    await client.runTurn({ text: 'disabled', reasoningEffortDisabled: true })
+    const turns = calls('turn/start')
+    for (const turn of turns.slice(0, 3)) expect(turn).not.toHaveProperty('collaborationMode')
+    expect(turns[1]).toMatchObject({ effort: 'low' })
+    expect(turns[3]).toMatchObject({
+      collaborationMode: { ...mode, settings: { ...mode.settings, reasoning_effort: null } },
+    })
+    expect(calls('thread/resume')).toHaveLength(0)
+    await client.close()
+  })
+
+  it.each([
+    { thread: { id: 'existing' }, reasoningEffort: 'low' },
+    { ...snapshot, collaborationMode: { mode: 'plan', settings: { model, reasoning_effort: 'low' } } },
+    { ...snapshot, thread: { id: 'other' } },
+  ])('refuses to guess a missing or unrelated collaboration mode', async (resume) => {
+    const { client, calls } = setup(resume)
+    await client.startOrResume({ model, reasoningEffort: 'low' })
+    await expect(client.runTurn({ text: 'continue', model: target, reasoningEffortDisabled: true }))
+      .rejects.toThrow(/collaboration mode/)
+    expect(calls('turn/start')).toHaveLength(0)
+    expect(client.threadId).toBe('existing')
+    await client.close()
+  })
+
+  it('cancels a pending settings read and never starts a late turn', async () => {
+    const { client, calls, transport } = setup('pending')
+    await client.startOrResume({ model, reasoningEffort: 'low' })
+    const abort = new AbortController()
+    const turn = client.runTurn({ text: 'stop', reasoningEffortDisabled: true }, {}, abort.signal)
+    const read = transport.sent.find((m) => m.method === 'thread/resume')
+    expect(read).toBeDefined()
+    abort.abort()
+    await expect(turn).resolves.toMatchObject({ status: 'interrupted' })
+    transport.emit({ jsonrpc: '2.0', id: read!.id, result: snapshot })
+    expect(calls('turn/start')).toHaveLength(0)
+    await client.close()
   })
 })

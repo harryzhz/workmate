@@ -21,6 +21,8 @@ vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
   }
 })
 import { StdioProcessExitError } from '@workmate/runtime-acp'
+import { CodexRuntimeClient } from '@workmate/runtime-codex'
+import { createCodexRuntime } from '../src/runtime/codex-runtime.js'
 import { ExternalAgent } from '../src/external-agent.js'
 import { resolveRuntimeSpecs } from '../src/runtime/config.js'
 import type { ExternalRuntimeDefinition } from '../src/runtime/definition.js'
@@ -118,6 +120,41 @@ function createFakeRootCtx(): Context {
 }
 
 describe('ExternalAgent model persistence and profile fallback on cold resume', () => {
+  it('propagates only explicit GPT effort disablement through the agent and Codex driver', async () => {
+    const runtime = createCodexRuntime(resolveRuntimeSpecs([]).find((s) => s.id === 'codex')!)
+    const mem = createMemorySession('session-refresh', runtime.id)
+    const model = 'gpt-6.1-sol'
+    let efforts: string[] | undefined = ['low']
+    const start = vi.spyOn(CodexRuntimeClient.prototype, 'startOrResume').mockResolvedValue('existing')
+    const run = vi.spyOn(CodexRuntimeClient.prototype, 'runTurn').mockResolvedValue({
+      status: 'completed', text: 'ok',
+    })
+    try {
+      const agent = new ExternalAgent({
+        rootCtx: createFakeRootCtx(), id: mem.session.id, runtime, idleEvictMs: 0,
+        options: { provider: runtime.providerId, model, reasoningEffort: brandString<ReasoningEffortId>('ultra') },
+        session: mem.session, projections: mem.projections, lastTurn: 0,
+        resolveCatalogModels: async () => [{
+          id: model, name: 'Sol', reasoningEfforts: efforts, defaultEffort: efforts?.[0],
+        }],
+      })
+      for (const levels of [['low'], undefined, [], ['high']]) {
+        efforts = levels
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: 'continue' }] }))
+        await agent.whenIdle()
+      }
+      expect(start.mock.calls[0]?.[0]).toMatchObject({ model, reasoningEffort: 'low' })
+      expect(run.mock.calls.map(([turn]) => turn.reasoningEffortDisabled)).toEqual([
+        undefined, undefined, true, undefined,
+      ])
+      expect(run.mock.calls[2]?.[0]).not.toHaveProperty('reasoningEffort')
+      expect(run.mock.calls[3]?.[0]).toMatchObject({ model, reasoningEffort: 'high' })
+    } finally {
+      start.mockRestore()
+      run.mockRestore()
+    }
+  })
+
   it('persists model/selection on turn execution so cold resume without AgentOptions preserves exact model & effort', async () => {
     const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
     const observedConnections: Array<{ model?: string; effort?: string }> = []

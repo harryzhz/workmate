@@ -28,6 +28,7 @@ import {
   readPersistedConnectOptions,
   readPersistedExternalId,
   resolveSessionRuntimeSelection,
+  type ResolvedSessionRuntimeSelection,
 } from './runtime/session-runtime-state.js'
 import {
   readSessionTeamMode,
@@ -564,10 +565,7 @@ export class ExternalAgent implements Agent {
     readonly turn: number
     readonly driver: ExternalRuntimeDriver
     readonly messages: readonly UserMessage[]
-    readonly selection: {
-      readonly model: string
-      readonly reasoningEffort?: string
-    }
+    readonly selection: ResolvedSessionRuntimeSelection['selection']
     readonly modelChangedSinceStart: boolean
     readonly swarmMode?: ExternalTurnSwarmMode
     readonly recorder: ExternalStepRecorder
@@ -605,6 +603,7 @@ export class ExternalAgent implements Agent {
           messages,
           model: selection.model,
           ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+          ...(selection.reasoningEffortDisabled ? { reasoningEffortDisabled: true } : {}),
           modelChangedSinceStart,
           ...(swarmMode ? { swarmMode } : {}),
         },
@@ -639,11 +638,7 @@ export class ExternalAgent implements Agent {
     readonly claimed: readonly UserMessage[]
     readonly activeRuntime: ExternalRuntimeDefinition
     readonly activeProfile: ExternalRuntimeProfile | undefined
-    readonly selection: {
-      readonly provider: string
-      readonly model: string
-      readonly reasoningEffort?: string
-    }
+    readonly selection: ResolvedSessionRuntimeSelection['selection']
     readonly selectionKey: string
     readonly swarmMode?: ExternalTurnSwarmMode
     readonly recorder: ExternalStepRecorder

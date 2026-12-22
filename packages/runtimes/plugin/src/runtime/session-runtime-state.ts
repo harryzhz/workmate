@@ -10,6 +10,7 @@ import {
   type ExternalLaunchRecord,
   type ExternalRuntimeProfile,
 } from '../types.js'
+import { isCodexGptModel } from './config.js'
 import type { ExternalRuntimeDefinition } from './definition.js'
 import { resolveRuntimeModelSelection } from './profile-resolver.js'
 import { profileProviderId } from './profile-store.js'
@@ -162,6 +163,7 @@ export interface ResolvedSessionRuntimeSelection {
     readonly provider: string
     readonly model: string
     readonly reasoningEffort?: string
+    readonly reasoningEffortDisabled?: true
   }
 }
 
@@ -198,7 +200,8 @@ export async function resolveSessionRuntimeSelection(
     currentModelSelection?.provider === baseProvider
       ? currentModelSelection
       : undefined
-  const catalog = matched?.model
+  // A persisted GPT selection can outlive a change to its profile's allowed efforts.
+  const catalog = matched?.model && !isCodexGptModel(baseRuntimeId, matched.model)
     ? undefined
     : await resolveCatalogModels
         ?.(provider, baseRuntimeId, activeProfile?.id)
@@ -227,9 +230,12 @@ export async function resolveSessionRuntimeSelection(
     model: activeRuntime.defaultModel,
   }
 
+  const disabled =
+    isCodexGptModel(baseRuntimeId, selection.model) &&
+    catalog?.find((m) => m.id === selection.model)?.reasoningEfforts?.length === 0
   return {
     baseRuntimeId,
     ...(activeProfile ? { activeProfile } : {}),
-    selection,
+    selection: disabled ? { ...selection, reasoningEffortDisabled: true } : selection,
   }
 }
