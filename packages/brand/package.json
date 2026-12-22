@@ -1,6 +1,6 @@
 {
   "name": "@workmate/brand",
-  "version": "0.1.145",
+  "version": "0.1.146",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
