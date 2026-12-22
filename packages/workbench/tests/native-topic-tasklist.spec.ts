@@ -50,7 +50,10 @@ function remoteTasks() {
     faults.delete(key)
     if (fault instanceof Error) throw fault
     if (fault === 'timeout') throw new Error('timeout without a receipt')
-    if (typeof fault === 'number') return { code: fault, msg: 'secret upstream details' }
+    if (typeof fault === 'number') {
+      await after(key)
+      return { code: fault, msg: 'secret upstream details' }
+    }
     const page = (items: unknown[]) => params?.page_token
       ? { items, has_more: false } : { items: [], has_more: true, page_token: 'last' }
     const [, id, op] = path.split('/')
@@ -830,6 +833,107 @@ describe('native task assignee handoff', () => {
     expect(app.events.slice(before).every((key) => key.startsWith('GET '))).toBe(true)
     expect(pending(app)).toEqual(original)
     await expectRecovered(app)
+  })
+
+  function denySharingDuringConfirmation(app: ReturnType<typeof setup>, concurrent: () => void) {
+    app.after.mockImplementation(async (key) => {
+      if (key !== 'GET tasks/task-0') return
+      app.faults.set('GET tasklists/list-0', 1470403)
+      app.after.mockImplementationOnce(async () => concurrent())
+    })
+  }
+
+  it.each(['alone', 'leave', 'reconnect'])('persists the sharing rejection with %s and rechecks after restart', async (race) => {
+    const { app, command } = await unknownChange(add)
+    const original = pending(app)
+    const before = app.events.length
+    denySharingDuringConfirmation(app, () => {
+      if (race === 'leave') app.store.mergeDiscoveredChats(manager, [])
+      if (race === 'reconnect') app.connect(manager)
+    })
+    expect(await app.command(command)).toContain('恢复访问权限')
+    expect(app.store.isBotInChat(manager, chatId)).toBe(race !== 'leave')
+    expect(app.events.slice(before)).toEqual(['GET tasklists/list-0', 'GET tasks/task-0', 'GET tasklists/list-0'])
+    expect(app.store.nativeTopicRepo.get(chatId)).toMatchObject({ enabled: 1, blocked: 1, list_guid: 'list-0' })
+    expect(app.store.db.prepare('SELECT recovery_code FROM native_topic_assignee_changes').get()).toEqual({ recovery_code: null })
+    expect(pending(app)).toEqual(original)
+    app.after.mockReset()
+
+    const restarted = app.restart()
+    const count = app.events.length
+    restarted.nativeTopics.resume(manager, [chatId])
+    await flush()
+    expect(await restarted.command(command)).toContain('确认码无效')
+    expect(app.events).toHaveLength(count)
+    expect(restarted.store.nativeTopicRepo.outstanding(chatId)).toBe(1)
+    if (race === 'reconnect') {
+      app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+      await expectRecovered(restarted)
+      expect(pending(restarted)).toBeUndefined()
+      return
+    }
+    const result = await restarted.command()
+    const fresh = result.match(/native not-applied [a-f0-9]{12}/)?.[0]
+    expect(fresh).toBeDefined()
+    expect(fresh).not.toBe(command)
+    expect(pending(restarted)).toEqual(original)
+    expect(await restarted.command(command)).toContain('确认码无效')
+    expect(app.events.slice(count).every((key) => key.startsWith('GET '))).toBe(true)
+    expect(await restarted.command(fresh!)).toContain('已同步')
+    await expectRecovered(restarted)
+  })
+
+  it.each(['cancel', 'off', 'reconnect'])('preserves %s semantics when interrupted before a sharing request', async (action) => {
+    const { app, command } = await unknownChange(remove)
+    const original = pending(app)
+    app.after.mockImplementation(async (key) => {
+      if (key !== 'GET tasks/task-0') return
+      if (action === 'cancel') app.nativeTopics.dispose()
+      if (action === 'off') await app.command('native off')
+      if (action === 'reconnect') app.connect(manager)
+    })
+    const before = app.events.length
+    expect(await app.command(command)).toContain(action === 'reconnect' ? '连接' : '已停止')
+    expect(app.events.slice(before)).toEqual(['GET tasklists/list-0', 'GET tasks/task-0'])
+    expect(app.store.nativeTopicRepo.get(chatId)).toMatchObject({ enabled: Number(action !== 'off'), blocked: 0 })
+    expect(pending(app)).toEqual(original)
+    app.after.mockReset()
+    expect(await app.restart().command(command)).toContain(action === 'off' ? '确认码无效' : '已同步')
+  })
+
+  it('keeps a normal task failure local and continues the batch without revoking a pending code', async () => {
+    const { app, command } = await unknownChange(add)
+    app.tasks.set('task-1', { ...app.tasks.get('task-1'), summary: 'old' })
+    app.faults.set('PATCH tasks/task-1', 1470403)
+    app.seed('third')
+    expect(await app.command()).toContain('恢复访问权限')
+    expect(app.store.nativeTopicRepo.get(chatId)?.blocked).toBe(0)
+    expect(app.tasks.size).toBe(3)
+    expect(app.store.nativeTopicRepo.outstanding(chatId)).toBe(2)
+    expect(await app.command(command)).toContain('待同步')
+    expect(app.tasks.get('task-0')?.members).toEqual([member(next)])
+  })
+
+  it('revokes only the code for the affected group when sharing and membership fail together', async () => {
+    const { app, command } = await unknownChange(add)
+    const repo = app.store.nativeTopicRepo
+    const other = 'another'
+    app.store.topicRepo.upsertTopic({ chatId: other, topicAnchor: anchor, ownerBotId: peer, title: 'other' })
+    const list = repo.reserve(other, manager, 'app-' + manager)
+    repo.saveList(other, 'other-list')
+    repo.enable(other, { active: 'active', waiting: 'waiting', done: 'done' })
+    const task = repo.pending(other, 1)[0]!
+    repo.saveTask(task, 'other-task')
+    const changeId = repo.beginAssigneeChange(task, {
+      task_guid: 'other-task', list_guid: 'other-list', bot_id: list.bot_id, app_id: list.app_id,
+      operation: 'add', target_app: 'app-' + peer,
+    })
+    const code = repo.assigneeRecoveryCode(task, changeId)
+    denySharingDuringConfirmation(app, () => app.store.mergeDiscoveredChats(manager, []))
+    expect(await app.command(command)).toContain('恢复访问权限')
+    expect(repo.get(chatId)?.blocked).toBe(1)
+    expect(repo.get(other)).toMatchObject({ enabled: 1, blocked: 0 })
+    expect(repo.taskForRetry(other, { kind: 'not-applied', code })?.task_guid).toBe('other-task')
   })
 
   it('rechecks sharing after the task read even with an admin confirmation', async () => {

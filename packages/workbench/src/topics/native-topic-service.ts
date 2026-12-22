@@ -3,7 +3,7 @@ import {
 } from '@workmate/channel-lark'
 import type { NativeListRow, NativeRetry, SectionIds } from '../storage/native-topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
-import { NativeScopeError, verifyList } from './native-topic-access.js'
+import { NativeScopeError, NativeSyncInterrupted, verifyList } from './native-topic-access.js'
 import { ensureList } from './native-topic-creation.js'
 import { ensureSections, syncTask } from './native-topic-sync.js'
 import type { TopicService } from './topic-service.js'
@@ -184,7 +184,7 @@ export class NativeTopicService {
           (bound && !store.getGroup(botId, chatId)) ||
           transport.state.botId !== botId || transport.state.larkAppId !== appId ||
           store.getBot(botId)?.larkAppId !== appId || !this.eligible(chatId, botId) ||
-          (requireEnabled && !repo.get(chatId)?.enabled)) throw new NativeTaskError(RETRY)
+          (requireEnabled && !repo.get(chatId)?.enabled)) throw new NativeSyncInterrupted(RETRY)
     }
     check()
     const api = transport.nativeTasks(signal, check)
@@ -221,8 +221,9 @@ export class NativeTopicService {
       try {
         await syncTask(api, this.host.store, task, list, listId, sections, check, retry)
       } catch (err) {
+        // A concurrent disconnect must not mask an observed sharing failure.
+        if (err instanceof NativeScopeError || err instanceof NativeSyncInterrupted) throw err
         check()
-        if (err instanceof NativeScopeError) throw err
         failures.push(readable(err))
         repo.finish(task, false)
         continue

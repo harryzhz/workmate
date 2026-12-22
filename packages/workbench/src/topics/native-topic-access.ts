@@ -5,10 +5,14 @@ import type { NativeListRow } from '../storage/native-topic-repo.js'
 // background continuation. Only a fresh explicit sync may clear the block.
 export class NativeScopeError extends NativeTaskError {}
 
+// The local connection guard can stop a read before the SDK sends it.
+export class NativeSyncInterrupted extends NativeTaskError {}
+
 export async function readScope<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read()
   } catch (err) {
+    if (err instanceof NativeSyncInterrupted) throw err
     const detail = err instanceof NativeTaskError ? err.message : '无法确认飞书共享范围'
     throw new NativeScopeError(detail)
   }
