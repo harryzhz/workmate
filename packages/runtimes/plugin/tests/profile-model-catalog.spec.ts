@@ -24,6 +24,7 @@ import {
   readAgySettingsFile,
   resolveCodexProfileToml,
   resolveRuntimeLaunchPlan,
+  resolveRuntimeModelSelection,
 } from '../src/runtime/profile-resolver.js'
 import { resolveSessionRuntimeSelection } from '../src/runtime/session-runtime-state.js'
 
@@ -625,28 +626,91 @@ describe('Codex GPT reasoning efforts', () => {
     defaultReasoningEffort: 'ultra',
   }
 
-  it('uses the same per-ID fallback offline and for a bare model/list entry', async () => {
-    const runtime = createCodexRuntime(codex)
-    const expected = new Map([
-      ['gpt-6.1-sol', throughUltra],
-      ['gpt-6.2-sol', throughUltra],
-      ['gpt-6-astra', throughUltra],
-      ['gpt-6-luna', throughMax],
+  const expected = new Map([
+    ['gpt-6.3-astra', throughUltra],
+    ['gpt-6.2-astra', throughUltra],
+    ['gpt-6.2-sol', throughUltra],
+    ['gpt-6.1-terra', throughUltra],
+    ['gpt-6.1-sol', throughUltra],
+    ['gpt-6-astra', throughUltra],
+    ['gpt-6-sol', throughUltra],
+    ['gpt-6-luna', throughMax],
+    ['gpt-5.6-luna', throughMax],
+  ])
+
+  it('keeps the offline catalog limited to the original two Sol entries', async () => {
+    const adapter = new ExternalCatalogLlmAdapter({
+      displayName: 'Codex',
+      ttlMs: 60_000,
+      fallbackModels: codex.fallbackModels,
+      fetchModels: async () => [],
+    })
+    expect(await adapter.listCatalogEntries()).toEqual([
+      {
+        id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', contextWindow: 400_000,
+        reasoningEfforts: throughUltra, defaultEffort: 'xhigh',
+      },
+      {
+        id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', contextWindow: 400_000,
+        reasoningEfforts: throughUltra, defaultEffort: 'high',
+      },
     ])
+  })
+
+  it.each(['native', 'proxy'])('fills only missing efforts for exact IDs in a bare %s catalog', async (source) => {
+    const runtime = createCodexRuntime({ ...codex, defaultContextWindow: undefined })
+    const ids = [...expected.keys(), 'gpt-6.3-astra-custom', 'other']
+    const viaProxy = source === 'proxy'
     vi.spyOn(CodexRuntimeClient, 'probeModels').mockResolvedValue(
-      [...expected.keys(), 'gpt-unknown', 'other'].map((id) => ({
-        id, name: id, supportedReasoningEfforts: [],
-      })),
+      viaProxy ? [] : ids.map((id) => ({ id, name: id, supportedReasoningEfforts: [] })),
     )
-    const live = await runtime.probeModels()
-    for (const [id, efforts] of expected) {
-      for (const catalog of [runtime.fallbackModels, live]) {
-        const model = catalog.find((m) => m.id === id)
-        expect(model?.reasoningEfforts).toEqual(efforts)
-        expect(efforts).toContain(model?.defaultEffort)
+    if (viaProxy) {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ data: ids.map((id) => ({ id })) }))
+    }
+    const models = await runtime.probeModels(viaProxy ? profile : undefined)
+    expect(models.map((m) => m.id)).toEqual(ids)
+    for (const model of models) {
+      const efforts = expected.get(model.id)
+      if (!efforts) {
+        expect(model.reasoningEfforts).toEqual(viaProxy ? throughMax.slice(0, -1) : undefined)
+        continue
+      }
+      expect(model.reasoningEfforts, model.id).toEqual(efforts)
+      expect(efforts).toContain(model.defaultEffort)
+      for (const effort of efforts) {
+        const selection = resolveRuntimeModelSelection({
+          provider: runtime.providerId,
+          runtimeDefaultModel: runtime.defaultModel,
+          hasProfile: viaProxy,
+          catalog: models,
+          matched: { model: model.id, reasoningEffort: effort },
+        })
+        expect(selection?.reasoningEffort, model.id).toBe(effort)
+      }
+      if (!codex.fallbackModels.some((m) => m.id === model.id)) {
+        expect(model).not.toHaveProperty('contextWindow')
       }
     }
-    expect(live.slice(-2).map((m) => m.reasoningEfforts)).toEqual([undefined, undefined])
+  })
+
+  it('prefers explicit capabilities over a known model fallback', async () => {
+    vi.spyOn(CodexRuntimeClient, 'probeModels').mockResolvedValue([
+      { id: 'gpt-6.3-astra', name: 'Astra', supportedReasoningEfforts: ['low', 'medium'], contextWindow: 123_456 },
+      { id: 'gpt-6.1-terra', name: 'Terra', supportedReasoningEfforts: [], reasoningEffortsDeclared: true },
+      { id: 'gpt-5.6-luna', name: 'Luna', supportedReasoningEfforts: throughUltra },
+    ])
+    const runtime = createCodexRuntime(codex)
+    const native = await runtime.probeModels()
+    expect(native.map((m) => m.reasoningEfforts)).toEqual([['low', 'medium'], [], throughUltra])
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ data: [
+      { id: 'gpt-6.3-astra', supported_reasoning_efforts: [] },
+      { id: 'gpt-6.1-terra' },
+      { id: 'gpt-5.6-luna', supported_reasoning_efforts: ['high'] },
+    ] }))
+    const proxy = await runtime.probeModels(profile)
+    expect(proxy.map((m) => m.reasoningEfforts)).toEqual([[], [], ['high']])
+    expect(proxy[0]?.contextWindow).toBe(123_456)
+    expect(proxy[0]).not.toHaveProperty('defaultEffort')
   })
 
   it('honors proxy limits, empty arrays and valid defaults ahead of native and static metadata', async () => {
@@ -707,10 +771,12 @@ describe('Codex GPT reasoning efforts', () => {
     }
     expect(proxy[2]?.reasoningEfforts).toEqual(throughUltra)
   })
+
   it('rechecks persisted selections against the same profile catalog used by the picker', async () => {
     const runtime = createCodexRuntime(codex)
     const fetchModels = vi.fn().mockResolvedValue([
       ...runtime.fallbackModels,
+      { id: 'gpt-6-luna', name: 'Luna', reasoningEfforts: throughMax, defaultEffort: 'medium' },
       { id: 'gpt-limited', name: 'Limited', reasoningEfforts: ['low'], defaultEffort: 'low' },
       { id: 'gpt-fixed', name: 'Fixed', reasoningEfforts: [] },
     ])

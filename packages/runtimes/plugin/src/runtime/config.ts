@@ -90,36 +90,27 @@ export function isCodexGptModel(runtimeId: string, modelId: string): boolean {
 const CODEX_THROUGH_MAX = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 const CODEX_THROUGH_ULTRA = [...CODEX_THROUGH_MAX, 'ultra'] as const
 
+// Effort metadata only. A known ID does not make the model available offline.
+const CODEX_GPT_EFFORTS = new Map<string, readonly string[]>([
+  ['gpt-6.3-astra', CODEX_THROUGH_ULTRA],
+  ['gpt-6.2-astra', CODEX_THROUGH_ULTRA],
+  ['gpt-6.2-sol', CODEX_THROUGH_ULTRA],
+  ['gpt-6.1-terra', CODEX_THROUGH_ULTRA],
+  ['gpt-6.1-sol', CODEX_THROUGH_ULTRA],
+  ['gpt-6-astra', CODEX_THROUGH_ULTRA],
+  ['gpt-6-sol', CODEX_THROUGH_ULTRA],
+  ['gpt-6-luna', CODEX_THROUGH_MAX],
+  ['gpt-5.6-luna', CODEX_THROUGH_MAX],
+])
+
+export function codexGptFallbackEfforts(modelId: string): readonly string[] | undefined {
+  return CODEX_GPT_EFFORTS.get(modelId.toLowerCase())
+}
+
 const CODEX_FALLBACK_MODELS: readonly CatalogModelEntry[] = [
-  {
-    id: 'gpt-6.1-sol',
-    name: 'GPT-6.1-Sol',
-    contextWindow: 400_000,
-    reasoningEfforts: CODEX_THROUGH_ULTRA,
-    defaultEffort: 'xhigh',
-  },
-  {
-    id: 'gpt-6.2-sol',
-    name: 'GPT-6.2-Sol',
-    contextWindow: 400_000,
-    reasoningEfforts: CODEX_THROUGH_ULTRA,
-    defaultEffort: 'high',
-  },
-  {
-    id: 'gpt-6-astra',
-    name: 'GPT-6-Astra',
-    contextWindow: 400_000,
-    reasoningEfforts: CODEX_THROUGH_ULTRA,
-    defaultEffort: 'medium',
-  },
-  {
-    id: 'gpt-6-luna',
-    name: 'GPT-6-Luna',
-    contextWindow: 400_000,
-    reasoningEfforts: CODEX_THROUGH_MAX,
-    defaultEffort: 'medium',
-  },
-]
+  { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', contextWindow: 400_000, defaultEffort: 'xhigh' },
+  { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', contextWindow: 400_000, defaultEffort: 'high' },
+].map((model) => ({ ...model, reasoningEfforts: codexGptFallbackEfforts(model.id) }))
 
 const AGY_FALLBACK_MODELS: readonly CatalogModelEntry[] = [
   {

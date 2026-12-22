@@ -5,7 +5,12 @@ import type { AcpCatalogSnapshot } from '@workmate/runtime-acp'
 import { parseCodexReasoning, type CodexModelInfo } from '@workmate/runtime-codex'
 import type { CatalogModelEntry } from '../catalog-adapter.js'
 import type { ExternalRuntimeProfile } from '../types.js'
-import { contextWindowFor, isCodexGptModel, type ExternalRuntimeSpec } from './config.js'
+import {
+  codexGptFallbackEfforts,
+  contextWindowFor,
+  isCodexGptModel,
+  type ExternalRuntimeSpec,
+} from './config.js'
 import {
   mergeExtraArgs,
   readAgySettingsFile,
@@ -557,25 +562,25 @@ export function resolveCodexModelEfforts(
     native && (native.reasoningEffortsDeclared || native.supportedReasoningEfforts.length > 0)
       ? native.supportedReasoningEfforts
       : undefined
-  const fallback = gateway
-    ? gateway.fallback
-    : isGpt && !declared
-      ? spec.fallbackModels.find((m) => m.id.toLowerCase() === modelId.toLowerCase())
-      : undefined
   // A gateway can restrict a model even when the local CLI advertises more levels.
   const reasoningEfforts =
     proxy?.reasoningEfforts ??
     declared ??
-    fallback?.reasoningEfforts ??
+    (isGpt ? codexGptFallbackEfforts(modelId) : gateway?.fallback?.reasoningEfforts) ??
     (gateway ? DEFAULT_CODEX_PROXY_EFFORTS : undefined)
   if (!reasoningEfforts) return {}
   if (!reasoningEfforts.length) return { reasoningEfforts }
 
+  const offlineDefault = gateway
+    ? gateway.fallback?.defaultEffort
+    : isGpt && !declared
+      ? spec.fallbackModels.find((m) => m.id.toLowerCase() === modelId.toLowerCase())?.defaultEffort
+      : undefined
   const defaultEffort = [
     preferred,
     proxy?.defaultEffort,
     native?.defaultReasoningEffort,
-    fallback?.defaultEffort,
+    offlineDefault,
     gateway ? 'medium' : undefined,
   ].find((id) => id && reasoningEfforts.includes(id)) ?? reasoningEfforts[0]
   return { reasoningEfforts, defaultEffort }
