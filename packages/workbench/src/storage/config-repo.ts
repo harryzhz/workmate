@@ -29,6 +29,7 @@ import {
   tightenFileMode,
   type BridgeDatabase,
 } from './database.js'
+import { deleteUnpinnedBoard } from './topic-board-repo.js'
 
 const SNAPSHOT_DEBOUNCE_MS = 500
 const RUNTIME_CONCURRENCY_LIMITS_META_KEY = 'runtime_concurrency_limits_json'
@@ -388,7 +389,6 @@ export class ConfigRepo {
         'UPDATE chat_topic_boards SET bot_id = ? WHERE chat_id = ? AND bot_id = ?',
       )
       const deleteTopicsByChatStmt = this.db.prepare('DELETE FROM chat_topics WHERE chat_id = ?')
-      const deleteBoardByChatStmt = this.db.prepare('DELETE FROM chat_topic_boards WHERE chat_id = ?')
       for (const row of affectedTopicChats) {
         const chatId = row.chat_id?.trim()
         if (!chatId) continue
@@ -399,7 +399,7 @@ export class ConfigRepo {
           handoffBoardStmt.run(nextBotId, chatId, id)
         } else {
           deleteTopicsByChatStmt.run(chatId)
-          deleteBoardByChatStmt.run(chatId)
+          deleteUnpinnedBoard(this.db, chatId)
         }
       }
 
@@ -572,10 +572,14 @@ export class ConfigRepo {
   }
 
   deleteGroup(botId: string, chatId: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM groups WHERE key = ?')
-      .run(buildGroupKey(botId, chatId))
-    const existed = Number(res.changes) > 0
+    const existed = this.db.transaction(() => {
+      const res = this.db.prepare('DELETE FROM groups WHERE key = ?').run(buildGroupKey(botId, chatId))
+      if (!Number(res.changes)) return false
+      if (!this.db.prepare('SELECT 1 FROM groups WHERE chat_id = ? LIMIT 1').get(chatId)) {
+        deleteUnpinnedBoard(this.db, chatId)
+      }
+      return true
+    })
     if (existed) {
       this.groupsCache = null
       this.scheduleConfigSnapshot()

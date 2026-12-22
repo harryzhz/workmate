@@ -574,7 +574,7 @@ export class TopicBoardService {
     const warning = [result.warning, cleanup && `${cleanup}，请用 /tasks pin 重试`]
       .filter(Boolean)
       .join('。')
-    // Keep the legacy surface indicator for notice cleanup and existing clients.
+    // Remember whether the administrator may also need to check the group notice.
     const pinnedMode = result.pinnedMode === 'top_notice' ? 'top_notice' : 'pin'
     const board = repo.upsertBoard({
       chatId,
@@ -625,42 +625,34 @@ export class TopicBoardService {
       const existing = repo.getBoard(chatId)
       const targetBotId = existing?.botId || ownerBotId
       const transport = this.host.getTransport(targetBotId) ?? this.host.getTransport(ownerBotId)
-      const warnings: string[] = []
       if (existing?.boardMessageId && existing.pinnedMode === 'pin') {
         repo.trackPin(chatId, existing.boardMessageId, targetBotId)
       }
-      const pinWarning = await this.removeBoardPins(chatId, transport)
-      if (pinWarning) warnings.push(pinWarning)
-
-      // Feishu deletes the notice by chat, never do this for a Pin-only card or on rotation.
-      let hasNotice = Boolean(existing?.boardMessageId && existing.pinnedMode === 'top_notice')
-      if (hasNotice && transport) {
-        try {
-          await transport.deleteChatTopNotice(chatId)
-          hasNotice = false
-        } catch (err) {
-          warnings.push(`取消群置顶失败（${formatBoardCardError(err)}）`)
-        }
-      } else if (hasNotice) {
-        warnings.push('无法取消群置顶，机器人未连接飞书')
+      // Feishu only accepts a chat ID for notice deletion. The original notice
+      // may have been replaced, so even the first attempt must leave it alone.
+      const warning = existing?.pinnedMode === 'top_notice'
+        ? '如群置顶仍是该看板，请群管理员手动取消置顶。'
+        : undefined
+      const error = await this.removeBoardPins(chatId, transport)
+      if (error) {
+        // Only tracked targets remain outstanding. Do not re-add an already
+        // removed current Pin if a different, older Pin failed to clear.
+        const board = repo.upsertBoard({
+          chatId,
+          botId: targetBotId,
+          pinnedMode: existing?.pinnedMode === 'top_notice' ? 'top_notice' : 'none',
+          lastError: error,
+          updatedAtMs: this.nowMs(),
+        })
+        return { ok: false, error, warning, board }
       }
 
-      const warning = warnings.join('。')
-      const pinnedMode = hasNotice ? 'top_notice' : 'none'
-      const board = warning
-        ? repo.upsertBoard({
-            chatId,
-            botId: targetBotId,
-            pinnedMode,
-            lastError: warning,
-            updatedAtMs: this.nowMs(),
-          })
-        : repo.clearBoardMessage(chatId, {
-            botId: ownerBotId,
-            lastError: null,
-            updatedAtMs: this.nowMs(),
-          })
-      return { ok: true, action: 'unpinned', pinnedMode, board, ...(warning ? { warning } : {}) }
+      const board = repo.clearBoardMessage(chatId, {
+        botId: ownerBotId,
+        lastError: null,
+        updatedAtMs: this.nowMs(),
+      })
+      return { ok: true, action: 'unpinned', pinnedMode: 'none', board, warning }
     })
   }
 

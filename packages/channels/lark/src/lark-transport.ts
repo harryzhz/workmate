@@ -17,7 +17,6 @@ import {
 import {
   createLarkChatTab,
   deleteLarkChatTabs,
-  deleteLarkChatTopNotice,
   listLarkChatTabs,
   pinLarkMessage,
   putLarkChatTopNotice,
@@ -1317,10 +1316,6 @@ export class LarkBotTransport {
 
   async putChatTopNotice(chatId: string, messageId: string): Promise<void> {
     await putLarkChatTopNotice(this.client, assertLarkApiResponseOk, chatId, messageId)
-  }
-
-  async deleteChatTopNotice(chatId: string): Promise<void> {
-    await deleteLarkChatTopNotice(this.client, assertLarkApiResponseOk, chatId)
   }
 
   async listChatTabs(chatId: string): Promise<LarkChatTab[]> {

@@ -130,11 +130,10 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
         !nextSurface.anyBoardEnabled &&
         (prevSurface.anyBoardEnabled ||
           prevSelfBoard ||
-          Boolean(prevBoard?.boardMessageId) ||
-          Boolean(prevBoard?.pinnedMode && prevBoard.pinnedMode !== 'none'))
-      if (shouldUnpinBoard) {
-        await manager.topicBoard?.unpinBoard?.(chatId, botId).catch(() => {})
-      }
+          (prevBoard && manager.store.topicBoardRepo.needsPinCleanup(prevBoard)))
+      const cleanup = shouldUnpinBoard
+        ? await manager.topicBoard.unpinBoard(chatId, botId)
+        : undefined
       const shouldRemoveChatTab =
         !nextSurface.anyChatTabEnabled &&
         (prevSurface.anyChatTabEnabled ||
@@ -145,9 +144,13 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
         await manager.topicBoard?.removeChatTab?.(chatId, botId).catch(() => {})
       }
       manager.sessionViewer?.invalidateAccess()
+      if (cleanup && !cleanup.ok) {
+        return ok({ ok: false, error: `群配置已保存。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
+      }
       return ok({
         ok: true,
         group: saved,
+        ...(cleanup?.warning ? { warning: cleanup.warning } : {}),
         ...(syncedLocalBotIds.length > 0 ? { syncedLocalBotIds } : {}),
         listenerTemplates: manager.store.listListenerTemplates(),
       })
@@ -160,30 +163,30 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
     handler: async ({ manager, params }) => {
       const botId = params.botId!
       const chatId = params.chatId!
-      const prevBoard = manager.store.topicBoardRepo?.getBoard?.(chatId)
+      if (!manager.store.getGroup(botId, chatId)) {
+        return ok({ ok: false, error: 'group_not_found' }, 404)
+      }
+      const remaining = inspectChatTopicSurfaceState(manager.store, chatId, botId)
+      const board = manager.store.topicBoardRepo.getBoard(chatId)
+      const needsCleanup = board && manager.store.topicBoardRepo.needsPinCleanup(board)
+      if (needsCleanup && !remaining.anyBoardEnabled && !manager.topicBoard) {
+        return ok({ ok: false, error: '看板服务不可用，未解绑群聊，请稍后重试' }, 503)
+      }
+      // Also cancel any pending first publication when the last binding disappears.
+      const cleanup = !remaining.anyBoardEnabled && (!remaining.anyGroupBound || needsCleanup)
+        ? await manager.topicBoard?.unpinBoard(chatId, botId)
+        : undefined
+      if (cleanup && !cleanup.ok) {
+        return ok({ ok: false, error: `未解绑群聊。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
+      }
+      if (!remaining.anyChatTabEnabled && (!remaining.anyGroupBound || board?.chatTabId || board?.chatTabUrl)) {
+        await manager.topicBoard?.removeChatTab(chatId, botId)
+      }
       const deleted = manager.store.deleteGroup(botId, chatId)
       manager.cancelDisabledTurns?.(botId, chatId)
-      if (deleted) {
-        const remainingForChat = manager.store.listGroups().filter((g) => g.chatId === chatId)
-        if (remainingForChat.length === 0) {
-          await manager.topicBoard?.unpinBoard?.(chatId, botId).catch(() => {})
-          await manager.topicBoard?.removeChatTab?.(chatId, botId).catch(() => {})
-          manager.store.topicBoardRepo?.deleteBoard?.(chatId)
-        } else if (prevBoard) {
-          const nextSurface = inspectChatTopicSurfaceState(manager.store, chatId)
-          if (!nextSurface.anyBoardEnabled && (prevBoard.boardMessageId || prevBoard.pinnedMode !== 'none')) {
-            await manager.topicBoard?.unpinBoard?.(chatId, botId).catch(() => {})
-          }
-          if (!nextSurface.anyChatTabEnabled && (prevBoard.chatTabId || prevBoard.chatTabUrl)) {
-            await manager.topicBoard?.removeChatTab?.(chatId, botId).catch(() => {})
-          }
-        }
-      }
       manager.sessionViewer?.invalidateAccess()
-      return ok(
-        deleted ? { ok: true } : { ok: false, error: 'group_not_found' },
-        deleted ? 200 : 404,
-      )
+      if (!deleted) return ok({ ok: false, error: 'group_not_found' }, 404)
+      return ok({ ok: true, ...(cleanup?.warning ? { warning: cleanup.warning } : {}) })
     },
   },
 ]

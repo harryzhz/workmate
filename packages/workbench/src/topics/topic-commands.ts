@@ -89,11 +89,10 @@ async function handleTasksBoardOrTabAction(
   if (action === 'unpin') {
     persistGroupTopicToggle(host, chatId, input.bot.id, { topicBoardEnabled: 'off' })
     const res = await host.topicBoard.unpinBoard(chatId, input.bot.id)
-    await input.reply(
-      res.warning
-        ? `已停止自动更新。${res.warning}。请用 /tasks unpin 重试。`
-        : '已关闭本群动态任务看板并取消看板 Pin 和置顶。',
-    )
+    const status = res.ok
+      ? '已关闭本群动态任务看板，已清理看板消息 Pin。'
+      : `已停止自动更新。${res.error ?? '取消看板 Pin 失败'}。请用 /tasks unpin 重试。`
+    await input.reply(status + (res.warning ?? ''))
     return
   }
 

@@ -72,9 +72,10 @@ export async function unpinLarkMessage(
   messageId: string,
 ): Promise<void> {
   const cleanId = messageId.trim()
-  if (!cleanId) return
+  if (!cleanId) throw new Error('messageId is required')
   const res = await client.im.pin.delete({ path: { message_id: cleanId } })
   assertOk(res, 'unpinMessage')
+  if (res?.code !== 0) throw new Error('飞书未确认取消该消息的 Pin')
 }
 
 export async function putLarkChatTopNotice(
@@ -93,19 +94,6 @@ export async function putLarkChatTopNotice(
     },
   })
   assertOk(res, 'putChatTopNotice')
-}
-
-export async function deleteLarkChatTopNotice(
-  client: lark.Client,
-  assertOk: LarkApiErrorAssert,
-  chatId: string,
-): Promise<void> {
-  const cleanChat = chatId.trim()
-  if (!cleanChat) return
-  const res = await client.im.chatTopNotice.deleteTopNotice({
-    path: { chat_id: cleanChat },
-  })
-  assertOk(res, 'deleteChatTopNotice')
 }
 
 export async function listLarkChatTabs(

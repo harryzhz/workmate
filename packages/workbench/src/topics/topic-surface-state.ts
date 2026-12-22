@@ -5,6 +5,7 @@ import {
 import type { LarkBridgeStore } from '../store.js'
 
 export interface ChatTopicSurfaceState {
+  readonly anyGroupBound: boolean
   readonly anyBoardEnabled: boolean
   readonly anyChatTabEnabled: boolean
 }
@@ -19,11 +20,13 @@ export function inspectChatTopicSurfaceState(
   excludeBotId?: string,
 ): ChatTopicSurfaceState {
   const excluded = excludeBotId?.trim() || ''
+  let anyGroupBound = false
   let anyBoardEnabled = false
   let anyChatTabEnabled = false
   for (const grp of store.listGroups()) {
     if (grp.chatId !== chatId) continue
     if (excluded && grp.botId === excluded) continue
+    anyGroupBound = true
     const bot = store.getBot(grp.botId)
     if (!bot || !bot.enabled) continue
     const effective =
@@ -32,5 +35,5 @@ export function inspectChatTopicSurfaceState(
     if (resolveEffectiveTopicBoardEnabled(bot, effective)) anyBoardEnabled = true
     if (resolveEffectiveTopicChatTabEnabled(bot, effective)) anyChatTabEnabled = true
   }
-  return { anyBoardEnabled, anyChatTabEnabled }
+  return { anyGroupBound, anyBoardEnabled, anyChatTabEnabled }
 }

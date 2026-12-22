@@ -118,7 +118,7 @@ const GROUP_HELP_TEXT = [
   '/title [新标题] - 查看或修改当前群话题短标题',
   '/tasks（或 /topics） [关键词|active|waiting|done|all|pin|unpin|tab|untab] - 查看任务清单，或开关群顶动态看板与群顶栏标签页',
   '/tasks pin（或 /board） - 将动态任务看板加入群 Pin，重复执行可刷新原卡并恢复 Pin',
-  '/tasks unpin - 停止自动更新并取消看板 Pin 和置顶',
+  '/tasks unpin - 停止更新并取消看板消息 Pin，群置顶需管理员核对后手动取消',
   '/summary - 生成当前群话题的结构化回顾卡片（不污染主会话）',
   '/done - 标记当前群话题已完成并归档会话（后续发言自动重开）',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',

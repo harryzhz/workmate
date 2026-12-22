@@ -9,7 +9,7 @@ import {
   resolveEffectiveTopicChatTabEnabled,
   type LiveTopicBoardCardItem,
 } from '../src/index.js'
-import { pinLarkMessage } from '../src/lark-chat-surface.js'
+import { pinLarkMessage, unpinLarkMessage } from '../src/lark-chat-surface.js'
 import { normalizeCardAction } from '../src/lark-transport-events.js'
 
 function makeItem(
@@ -94,6 +94,19 @@ describe('Phase 2 topic board cards, config resolution & slash commands', () => 
     const result = pinLarkMessage(client, () => {}, 'om_board')
     if (id === 'om_board') await expect(result).resolves.toBeUndefined()
     else await expect(result).rejects.toThrow('未确认')
+  })
+
+  it('requires an explicit success when removing a Pin by message ID', async () => {
+    let confirmed = false
+    const client = {
+      im: { pin: { delete: async ({ path }: { path: { message_id: string } }) => {
+        expect(path.message_id).toBe('om_board')
+        return confirmed ? { code: 0 } : {}
+      } } },
+    } as unknown as Parameters<typeof unpinLarkMessage>[0]
+    await expect(unpinLarkMessage(client, () => {}, 'om_board')).rejects.toThrow('未确认')
+    confirmed = true
+    await expect(unpinLarkMessage(client, () => {}, 'om_board')).resolves.toBeUndefined()
   })
 
   it('extracts open_chat_id into CardActionEvent.chatId', () => {

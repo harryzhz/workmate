@@ -247,8 +247,11 @@ describe('TopicBoardRepo migrations and persistence', () => {
     try {
       const repo = new TopicBoardRepo(reopened)
       expect(repo.listPins('pin')).toHaveLength(2)
-      repo.deleteBoard('pin')
-      expect(repo.listPins('pin')).toEqual([])
+      expect(() => repo.deleteBoard('pin')).toThrow(/Pin/)
+      expect(repo.listPins('pin')).toHaveLength(2)
+      repo.forgetPin('pin', 'om_old')
+      repo.forgetPin('pin', 'om_new')
+      expect(repo.deleteBoard('pin')).toBe(true)
     } finally {
       reopened.close()
     }
@@ -298,12 +301,11 @@ describe('TopicBoardRepo migrations and persistence', () => {
 })
 
 describe('group task board Pin commands', () => {
-  function setup() {
-    const store = new LarkBridgeStore(createTempDir())
+  function setup(dir = createTempDir(), mock = createMockBoardTransport()) {
+    const store = new LarkBridgeStore(dir)
     const bot = makeBot()
     const chatId = 'oc_team'
-    store.upsertBot(bot)
-    const mock = createMockBoardTransport()
+    if (!store.getBot(bot.id)) store.upsertBot(bot)
     const ctx = makeMockCtx()
     const getTransport = () => mock.transport
     const topics = new TopicService({ ctx, store, getTransport })
@@ -325,12 +327,21 @@ describe('group task board Pin commands', () => {
       })
       return reply.mock.calls[0]![0]
     }
+    const syncBot = vi.fn(async () => {})
+    function remove(kind: 'group' | 'bot') {
+      return dispatchLarkApiRequest(ctx, { store, topicBoard: board, syncBot } as unknown as LarkBridgeManager, {
+        method: 'DELETE',
+        path: kind === 'group' ? `/groups/${bot.id}/${chatId}` : `/bots/${bot.id}`,
+        principalKind: 'owner',
+        isCliAuthenticated: false,
+      })
+    }
     function dispose() {
       board.dispose()
       topics.dispose()
       store.close()
     }
-    return { store, bot, chatId, mock, board, command, dispose }
+    return { store, bot, chatId, mock, board, command, remove, syncBot, dispose }
   }
 
   it.each(['none', 'pin', 'top_notice'] as const)('repairs a missing Pin on a legacy %s card without posting or replacing notices', async (pinnedMode) => {
@@ -349,9 +360,11 @@ describe('group task board Pin commands', () => {
       expect(mock.calls.sentCards).toHaveLength(0)
       expect(mock.calls.topNotices).toHaveLength(0)
       expect(store.getGroup(bot.id, chatId)?.topicBoardEnabled).toBe('on')
-      await command('tasks', 'unpin')
+      const reply = await command('tasks', 'unpin')
       expect(mock.calls.unpinned).toEqual(['om_existing'])
-      expect(mock.calls.deletedTopNotices).toEqual(pinnedMode === 'top_notice' ? [chatId] : [])
+      expect(mock.calls.deletedTopNotices).toEqual([])
+      expect(reply.includes('手动')).toBe(pinnedMode === 'top_notice')
+      expect(reply).not.toMatch(/重试|已取消置顶/)
       expect(store.topicBoardRepo.getBoard(chatId)?.boardMessageId).toBeUndefined()
     } finally {
       dispose()
@@ -414,17 +427,132 @@ describe('group task board Pin commands', () => {
     }
   })
 
-  it('retries failed Pin removal without deleting a newer group notice', async () => {
-    const { store, chatId, mock, command, dispose } = setup()
+  it.each(['first', 'retry', 'legacy'])('never clears a replacement notice on %s unpin', async (scenario) => {
+    const { store, bot, chatId, mock, command, dispose } = setup()
     try {
+      if (scenario === 'legacy') {
+        store.topicBoardRepo.upsertBoard({
+          chatId, botId: bot.id, boardMessageId: 'om_legacy', pinnedMode: 'top_notice',
+        })
+      } else {
+        await command('board')
+      }
+      if (scenario === 'retry') {
+        vi.mocked(mock.transport.unpinMessage).mockRejectedValueOnce({ code: 230046 })
+        const failure = await command('tasks', 'unpin')
+        expect(failure).toMatch(/230046.*重试/)
+        expect(store.topicBoardRepo.getBoard(chatId)?.boardMessageId).toBe('om_board_1')
+      }
+      // An administrator may have changed the notice before either attempt.
+      const reply = await command('tasks', 'unpin')
+      expect(mock.calls.deletedTopNotices).toEqual([])
+      expect(mock.calls.unpinned).toEqual(scenario === 'legacy' ? [] : ['om_board_1'])
+      expect(reply).toMatch(/管理员.*手动/)
+      expect(reply).not.toMatch(/重试|已取消置顶|失败/)
+      expect(store.topicBoardRepo.getBoard(chatId)?.lastError).toBeUndefined()
+      expect(store.topicBoardRepo.listPins(chatId)).toEqual([])
+    } finally {
+      dispose()
+    }
+  })
+
+  it('does not re-add the cleared current Pin when retrying an older one', async () => {
+    const { store, bot, chatId, mock, command, dispose } = setup()
+    try {
+      mock.setFlags({ failTopNotice: true })
       await command('board')
+      store.topicBoardRepo.trackPin(chatId, 'om_old', bot.id)
       vi.mocked(mock.transport.unpinMessage).mockRejectedValueOnce({ code: 230046 })
       expect(await command('tasks', 'unpin')).toContain('230046')
-      expect(mock.calls.deletedTopNotices).toEqual([chatId])
-      expect(store.topicBoardRepo.getBoard(chatId)?.boardMessageId).toBe('om_board_1')
-      expect(await command('tasks', 'unpin')).toContain('已关闭')
-      expect(mock.calls.deletedTopNotices).toEqual([chatId])
       expect(mock.calls.unpinned).toEqual(['om_board_1'])
+      expect(await command('tasks', 'unpin')).toContain('已关闭')
+      expect(mock.calls.unpinned).toEqual(['om_board_1', 'om_old'])
+    } finally {
+      dispose()
+    }
+  })
+
+  it.each(['group', 'bot'] as const)('keeps the final %s binding and retries only outstanding Pins after restart', async (kind) => {
+    const dir = createTempDir()
+    const initial = setup(dir)
+    const { bot, chatId, mock } = initial
+    const remaining = new Set(['om_old', 'om_board_1'])
+    let denied = true
+    vi.mocked(mock.transport.unpinMessage).mockImplementation(async (id) => {
+      if (denied && id === 'om_board_1') throw { code: 230046 }
+      remaining.delete(id)
+    })
+    try {
+      await initial.command('board')
+      initial.store.topicBoardRepo.trackPin(chatId, 'om_old', bot.id)
+      const result = await initial.remove(kind)
+      expect(result.status).toBe(409)
+      expect(result.payload).toMatchObject({ ok: false, error: expect.stringContaining('230046') })
+      expect(initial.syncBot).not.toHaveBeenCalled()
+      expect(remaining).toEqual(new Set(['om_board_1']))
+      expect(initial.store.getGroup(bot.id, chatId)).toBeDefined()
+      expect(initial.store.getBot(bot.id)).toBeDefined()
+    } finally {
+      initial.dispose()
+    }
+
+    const restarted = setup(dir, mock)
+    try {
+      expect(restarted.store.getGroup(bot.id, chatId)).toBeDefined()
+      expect(restarted.store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: bot.id, messageId: 'om_board_1' }])
+      expect(restarted.store.topicBoardRepo.getBoard(chatId)).toMatchObject({
+        botId: bot.id, boardMessageId: 'om_board_1', lastError: expect.stringContaining('230046'),
+      })
+      denied = false
+      const success = await restarted.remove(kind)
+      expect(success.status).toBe(200)
+      expect(success.payload).toMatchObject({ ok: true, warning: expect.stringContaining('手动') })
+      expect(remaining.size).toBe(0)
+      expect(mock.transport.unpinMessage).toHaveBeenCalledTimes(3)
+      expect(mock.calls.deletedTopNotices).toEqual([])
+      expect(restarted.store.getGroup(bot.id, chatId)).toBeUndefined()
+      expect(Boolean(restarted.store.getBot(bot.id))).toBe(kind === 'group')
+      expect(restarted.store.topicBoardRepo.getBoard(chatId)).toBeUndefined()
+      expect(restarted.store.topicBoardRepo.listPins(chatId)).toEqual([])
+    } finally {
+      restarted.dispose()
+    }
+  })
+
+  it.each(['group', 'bot'] as const)('preserves the live board for an enabled successor on %s deletion', async (kind) => {
+    const { store, bot, chatId, mock, command, remove, dispose } = setup()
+    try {
+      await command('board')
+      const peer = store.upsertBot(makeBot({ id: 'bot_peer', larkAppId: 'cli_peer' }))
+      store.upsertGroup({ botId: peer.id, chatId, enabled: true, topicBoardEnabled: 'on' })
+      expect((await remove(kind)).status).toBe(200)
+      expect(mock.transport.unpinMessage).not.toHaveBeenCalled()
+      expect(mock.calls.deletedTopNotices).toEqual([])
+      expect(store.topicBoardRepo.getBoard(chatId)?.boardMessageId).toBe('om_board_1')
+      expect(store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: bot.id, messageId: 'om_board_1' }])
+      expect(store.getGroup(peer.id, chatId)).toBeDefined()
+    } finally {
+      dispose()
+    }
+  })
+
+  it.each(['group', 'bot'] as const)('rolls back %s deletion if another Pin appeared after cleanup', async (kind) => {
+    const { store, bot, chatId, board, command, remove, dispose } = setup()
+    try {
+      await command('board')
+      const unpin = board.unpinBoard.bind(board)
+      vi.spyOn(board, 'unpinBoard').mockImplementationOnce(async (...args) => {
+        const result = await unpin(...args)
+        store.topicBoardRepo.trackPin(chatId, 'om_raced', bot.id)
+        return result
+      })
+      const result = await remove(kind)
+      expect(result.status).toBeGreaterThanOrEqual(400)
+      expect(result.payload).toMatchObject({ ok: false, error: expect.stringContaining('Pin') })
+      expect(store.getBot(bot.id)).toBeDefined()
+      expect(store.getGroup(bot.id, chatId)).toBeDefined()
+      expect(store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: bot.id, messageId: 'om_raced' }])
+      expect((await remove(kind)).status).toBe(200)
       expect(store.topicBoardRepo.listPins(chatId)).toEqual([])
     } finally {
       dispose()
@@ -1429,7 +1557,7 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
       expect(noneDegrade.error).not.toContain('[object Object]')
       expect(noneDegrade.error).toContain('230027')
 
-      // 4. unpin fails -> warning formatted cleanly
+      // 4. unpin fails -> error formatted cleanly
       store.topicBoardRepo.updateBoardMessage('oc_err', {
         botId: bot.id,
         boardMessageId: 'om_board_pinned',
@@ -1441,9 +1569,9 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
         msg: 'pin delete denied',
       })
       const unpinWarn = await boardService.unpinBoard('oc_err', bot.id)
-      expect(unpinWarn.ok).toBe(true)
-      expect(unpinWarn.warning).not.toContain('[object Object]')
-      expect(unpinWarn.warning).toContain('230027')
+      expect(unpinWarn.ok).toBe(false)
+      expect(unpinWarn.error).not.toContain('[object Object]')
+      expect(unpinWarn.error).toContain('230027')
 
       // 5. syncChatTab fails -> mentions both im:chat.tabs:read and im:chat.tabs:write_only, zero [object Object]
       mock.setFlags({ failChatTabs: true })

@@ -483,24 +483,24 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
     handler: async ({ manager, params }) => {
       const botId = params.botId!
       const boardsOwnedByBot = manager.store.topicBoardRepo?.listBoards?.(botId) ?? []
-      if (boardsOwnedByBot.length > 0 && manager.topicBoard) {
-        for (const board of boardsOwnedByBot) {
-          const nextSurface = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
-          if (
-            !nextSurface.anyBoardEnabled &&
-            (board.boardMessageId || (board.pinnedMode && board.pinnedMode !== 'none'))
-          ) {
-            await manager.topicBoard.unpinBoard?.(board.chatId, botId).catch(() => {})
+      let warning: string | undefined
+      for (const board of boardsOwnedByBot) {
+        const remaining = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
+        if (!remaining.anyBoardEnabled && manager.store.topicBoardRepo.needsPinCleanup(board)) {
+          const cleanup = await manager.topicBoard.unpinBoard(board.chatId, botId)
+          warning ??= cleanup.warning
+          if (!cleanup.ok) {
+            return ok({ ok: false, error: `未删除数字伙伴。${cleanup.error}，请重试`, warning }, 409)
           }
-          if (!nextSurface.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
-            await manager.topicBoard.removeChatTab?.(board.chatId, botId).catch(() => {})
-          }
+        }
+        if (!remaining.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
+          await manager.topicBoard.removeChatTab(board.chatId, botId)
         }
       }
       const existed = manager.store.deleteBot(botId)
       await manager.syncBot(botId)
       manager.sessionViewer?.invalidateAccess()
-      return ok({ ok: existed }, existed ? 200 : 404)
+      return ok({ ok: existed, ...(warning ? { warning } : {}) }, existed ? 200 : 404)
     },
   },
   {

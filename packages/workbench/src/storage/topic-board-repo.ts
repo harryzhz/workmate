@@ -84,6 +84,20 @@ function normalizeNullableNumber(
   return Number.isFinite(incoming) ? Math.floor(incoming) : null
 }
 
+// Keep the test and deletion in one SQL statement. A Pin can appear between
+// remote cleanup and the local deletion transaction (including on another bot).
+export function deleteUnpinnedBoard(db: BridgeDatabase, chatId: string): boolean {
+  const deleted = db.prepare(
+    `DELETE FROM chat_topic_boards WHERE chat_id = ?
+       AND NOT EXISTS (SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ?)`,
+  ).run(chatId, chatId)
+  if (Number(deleted.changes)) return true
+  if (db.prepare('SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ? LIMIT 1').get(chatId)) {
+    throw new Error('仍有看板消息 Pin 待清理，已保留配置，请重试')
+  }
+  return false
+}
+
 /**
  * SQLite repository for `chat_topic_boards` — persists each Feishu group's
  * single living task board card message and optional Chat Tab binding.
@@ -205,6 +219,13 @@ export class TopicBoardRepo {
     return Number(result.changes) > 0
   }
 
+  needsPinCleanup(board: ChatTopicBoardRecord): boolean {
+    if (board.boardMessageId || board.pinnedMode !== 'none') return true
+    return Boolean(this.db.prepare(
+      'SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ? LIMIT 1',
+    ).get(board.chatId))
+  }
+
   // Bound each cleanup pass even if the bot lacked permission for many card rotations.
   listPins(chatId: string, exceptMessageId = ''): { messageId: string; botId: string }[] {
     return this.db.prepare(
@@ -294,10 +315,6 @@ export class TopicBoardRepo {
   deleteBoard(rawChatId: string): boolean {
     const chatId = rawChatId.trim()
     if (!chatId) return false
-    return (
-      Number(
-        this.db.prepare('DELETE FROM chat_topic_boards WHERE chat_id = ?').run(chatId).changes,
-      ) > 0
-    )
+    return deleteUnpinnedBoard(this.db, chatId)
   }
 }
