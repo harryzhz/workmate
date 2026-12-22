@@ -33,6 +33,16 @@ export interface NativeTaskRow {
   assignee_app: string | null
 }
 
+export interface NativeAssigneeChange {
+  change_id: string
+  task_guid: string
+  list_guid: string
+  bot_id: string
+  app_id: string
+  operation: 'add' | 'remove'
+  target_app: string
+}
+
 export type SectionIds = Record<TopicStatus, string>
 
 export class NativeTopicRepo {
@@ -166,9 +176,48 @@ export class NativeTopicRepo {
     if (!result.changes) throw new Error('任务对应关系已变化')
   }
 
-  saveAssignee(row: NativeTaskRow, appId?: string): void {
-    this.db.prepare('UPDATE native_topic_tasks SET assignee_app = ? WHERE chat_id = ? AND topic_anchor = ?')
-      .run(appId ?? null, row.chat_id, row.topic_anchor)
+  assigneeState(row: NativeTaskRow, taskId: string) {
+    const state = this.db.prepare(`SELECT t.assignee_app, c.* FROM native_topic_tasks t
+      LEFT JOIN native_topic_assignee_changes c ON c.create_token = t.create_token
+      WHERE t.chat_id = ? AND t.topic_anchor = ? AND t.create_token = ? AND t.task_guid = ?`)
+      .get(row.chat_id, row.topic_anchor, row.create_token, taskId) as
+        | ({ assignee_app: string | null } & (NativeAssigneeChange | { change_id: null }))
+        | undefined
+    if (!state) throw new Error('原任务标识已变化')
+    return { confirmed: state.assignee_app, pending: state.change_id === null ? undefined : state }
+  }
+
+  beginAssigneeChange(row: NativeTaskRow, change: Omit<NativeAssigneeChange, 'change_id'>): string {
+    const id = randomUUID()
+    const result = this.db.prepare(`INSERT INTO native_topic_assignee_changes
+        (create_token, change_id, task_guid, list_guid, bot_id, app_id, operation, target_app)
+      SELECT t.create_token, ?, t.task_guid, l.list_guid, l.bot_id, l.app_id, ?, ?
+      FROM native_topic_tasks t JOIN native_topic_lists l ON l.chat_id = t.chat_id
+      WHERE t.chat_id = ? AND t.topic_anchor = ? AND t.create_token = ? AND t.revision = ?
+        AND t.task_guid = ? AND l.list_guid = ? AND l.bot_id = ? AND l.app_id = ?
+        AND l.enabled = 1 AND l.blocked = 0 AND t.assignee_app IS ?`)
+      .run(id, change.operation, change.target_app, row.chat_id, row.topic_anchor, row.create_token, row.revision,
+        change.task_guid, change.list_guid, change.bot_id, change.app_id,
+        change.operation === 'remove' ? change.target_app : null)
+    if (!result.changes) throw new Error('负责人变更前任务或清单已变化')
+    return id
+  }
+
+  discardAssigneeChange(row: NativeTaskRow, changeId: string): void {
+    const result = this.db.prepare('DELETE FROM native_topic_assignee_changes WHERE create_token = ? AND change_id = ?')
+      .run(row.create_token, changeId)
+    if (!result.changes) throw new Error('负责人变更记录已变化')
+  }
+
+  // A failed receipt write must leave the original intent available after restart.
+  recordAssignee(row: NativeTaskRow, taskId: string, appId: string | null, changeId?: string): void {
+    this.db.transaction(() => {
+      const result = this.db.prepare(`UPDATE native_topic_tasks SET assignee_app = ?
+        WHERE chat_id = ? AND topic_anchor = ? AND create_token = ? AND task_guid = ?`)
+        .run(appId, row.chat_id, row.topic_anchor, row.create_token, taskId)
+      if (!result.changes) throw new Error('负责人回执与任务不符')
+      if (changeId) this.discardAssigneeChange(row, changeId)
+    })
   }
 
   finish(row: NativeTaskRow, success: boolean): void {

@@ -1,5 +1,5 @@
 import type { Client } from '@larksuiteoapi/node-sdk'
-import { describeLarkApiError } from './lark-logger.js'
+import { describeLarkApiError, isLarkRateLimitError } from './lark-logger.js'
 
 interface Member {
   readonly type?: string
@@ -44,12 +44,25 @@ export class NativeTaskError extends Error {
   }
 }
 
-function requestError(code?: string): NativeTaskError {
+function requestError(code?: string, error?: unknown): NativeTaskError {
+  if (isLarkRateLimitError(error ?? { code })) {
+    return new NativeTaskError('飞书任务接口已限流，请稍后重试', true)
+  }
+  const transport = error as { code?: string; response?: { status?: number } } | undefined
+  if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(transport?.code ?? '')) {
+    return new NativeTaskError('无法连接飞书任务接口，请检查网络后重试', true)
+  }
   if (code === '99991672') {
     return new NativeTaskError('飞书应用缺少任务权限（99991672），请开通并发布 task:tasklist:write、task:section:write、task:task:write 后重试', true)
   }
   if (code === '1470403' || code === '1470404') {
     return new NativeTaskError('无法访问原清单、分组或任务，请恢复访问权限后重试', true)
+  }
+  if (code === '1470610' || code === '1470611') {
+    return new NativeTaskError('任务成员数量已达飞书限制，请检查成员后重试', true)
+  }
+  if ([400, 401, 403, 404].includes(transport?.response?.status ?? 0)) {
+    return new NativeTaskError('飞书拒绝了任务请求，请核对参数和权限', true)
   }
   const number = code && /^\d{3,9}$/.test(code) ? '（' + code + '）' : ''
   return new NativeTaskError('飞书任务接口未确认操作' + number + '，请用 /tasks native 重新核对', code === '1470400')
@@ -91,7 +104,7 @@ export class LarkNativeTasks {
         ...(method === 'GET' ? { params: data } : { data }),
       })
     } catch (error) {
-      throw requestError(describeLarkApiError(error).code)
+      throw requestError(describeLarkApiError(error).code, error)
     }
     if (result?.code !== 0 || !result.data) throw requestError(String(result?.code))
     return result.data
@@ -209,9 +222,9 @@ export class LarkNativeTasks {
     })
   }
 
-  async setAssignee(id: string, appId: string, add: boolean) {
-    await this.call('POST', 'tasks/' + encodeURIComponent(id) + (add ? '/add_members' : '/remove_members'), {
+  async setAssignee(id: string, appId: string, operation: 'add' | 'remove', onDispatch: () => void) {
+    await this.call('POST', 'tasks/' + encodeURIComponent(id) + '/' + operation + '_members', {
       members: [assignee(appId)],
-    })
+    }, onDispatch)
   }
 }

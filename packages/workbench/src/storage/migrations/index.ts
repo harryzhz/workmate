@@ -40,6 +40,7 @@ import { CHAT_TOPIC_BOARD_SENDER_MIGRATION } from './035-chat-topic-board-sender
 import { UNVERIFIED_BOARD_APP_MIGRATION } from './036-unverified-board-app.js'
 import { NATIVE_TOPIC_LISTS_MIGRATION } from './037-native-topic-lists.js'
 import { NATIVE_CREATE_RECOVERY_MIGRATION } from './038-native-create-recovery.js'
+import { NATIVE_ASSIGNEE_CHANGES_MIGRATION } from './039-native-assignee-changes.js'
 
 export type { SqlMigration }
 export {
@@ -81,6 +82,7 @@ export {
   UNVERIFIED_BOARD_APP_MIGRATION,
   NATIVE_TOPIC_LISTS_MIGRATION,
   NATIVE_CREATE_RECOVERY_MIGRATION,
+  NATIVE_ASSIGNEE_CHANGES_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -122,6 +124,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   UNVERIFIED_BOARD_APP_MIGRATION,
   NATIVE_TOPIC_LISTS_MIGRATION,
   NATIVE_CREATE_RECOVERY_MIGRATION,
+  NATIVE_ASSIGNEE_CHANGES_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -148,6 +151,7 @@ export const ENTITY_TABLE_NAMES = [
   'chat_topic_board_pins',
   'native_topic_lists',
   'native_topic_tasks',
+  'native_topic_assignee_changes',
   'outbound_card_contents',
 ] as const
 

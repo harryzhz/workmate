@@ -38,7 +38,7 @@ function remoteTasks() {
   const lists: NativeTaskList[] = []
   const sections = [{ guid: 'default', name: '默认', is_default: true }]
   const events: string[] = []
-  const faults = new Map<string, number | 'lost' | 'timeout'>()
+  const faults = new Map<string, number | 'lost' | 'timeout' | Error>()
   const after = vi.fn(async (_key: string) => {})
   const request = vi.fn(async ({ url, method, data, params }: Request) => {
     const path = url.replace(/^\/open-apis\/task\/v2\//, '')
@@ -46,6 +46,7 @@ function remoteTasks() {
     events.push(key)
     const fault = faults.get(key)
     faults.delete(key)
+    if (fault instanceof Error) throw fault
     if (fault === 'timeout') throw new Error('timeout without a receipt')
     if (typeof fault === 'number') return { code: fault, msg: 'secret upstream details' }
     const page = (items: unknown[]) => params?.page_token
@@ -126,7 +127,7 @@ function setup(legacy = false) {
       Object.defineProperty(transport, 'client', { value: { request: remote.request } })
       transports.set(id, transport)
     }
-    for (const id of [manager, peer]) {
+    for (const id of [manager, peer, 'successor']) {
       if (!store.getBot(id)) {
         store.upsertBot({
           id, name: id, larkAppId: 'app-' + id, larkAppSecret: 'fixture',
@@ -590,5 +591,194 @@ describe('native Feishu task lists', () => {
     app.lists[0] = { ...app.lists[0], members: [{ id: chatId, type: 'chat', role: 'viewer' }] }
     expect(await app.command()).toContain('已同步')
     expect(app.tasks.size).toBe(1)
+  })
+})
+
+describe('native task assignee handoff', () => {
+  const add = 'POST tasks/task-0/add_members'
+  const remove = 'POST tasks/task-0/remove_members'
+  const member = (id: string) => ({ type: 'app', role: 'assignee', id: 'app-' + id })
+  const next = 'successor'
+
+  async function handoff() {
+    const app = setup()
+    app.seed()
+    expect(await app.command()).toContain('已同步')
+    expect(app.tasks.get('task-0')?.members).toEqual([member(peer)])
+    app.store.topicRepo.updateOwnerBotId(chatId, anchor, manager)
+    return app
+  }
+
+  function reassign(app: ReturnType<typeof setup>) {
+    const restarted = app.restart()
+    restarted.store.topicRepo.updateOwnerBotId(chatId, anchor, next)
+    restarted.seed('second')
+    return restarted
+  }
+
+  async function expectRecovered(app: ReturnType<typeof setup>) {
+    expect(await app.command()).toContain('已同步')
+    expect(app.store.nativeTopicRepo.get(chatId)?.blocked).toBe(0)
+    expect(app.store.nativeTopicRepo.outstanding(chatId)).toBe(0)
+    expect(app.tasks.size).toBe(2)
+    expect(app.tasks.get('task-0')?.members).toEqual([member(next)])
+    expect(app.tasks.get('task-1')?.members).toEqual([member(peer)])
+    const writes = app.events.filter((event) => !event.startsWith('GET '))
+    expect(await app.command()).toContain('已同步')
+    expect(app.events.filter((event) => !event.startsWith('GET '))).toEqual(writes)
+  }
+
+  it.each([add, remove])('recovers %s with a lost receipt after restart and targets only the newest owner', async (key) => {
+    const app = await handoff()
+    app.faults.set(key, 'lost')
+    expect(await app.command()).toContain('未完成')
+    expect(app.tasks.get('task-0')?.members).toEqual(key === add ? [member(manager)] : [])
+    const before = app.events.length
+    await expectRecovered(reassign(app))
+    expect(app.events.slice(before).filter((event) => event === remove)).toHaveLength(key === add ? 1 : 0)
+  })
+
+  it.each([add, remove])('reconciles %s that timed out without landing and retires the old attempt', async (key) => {
+    const app = await handoff()
+    app.faults.set(key, 'timeout')
+    expect(await app.command()).toContain('未完成')
+    expect(app.tasks.get('task-0')?.members).toEqual(key === add ? [] : [member(peer)])
+    const restarted = reassign(app)
+    await expectRecovered(restarted)
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(key === add ? manager : peer)] })
+    const before = app.events.length
+    expect(await restarted.command()).toContain('额外成员')
+    expect(app.events.slice(before).every((event) => event.startsWith('GET '))).toBe(true)
+  })
+
+  it.each([add, remove])('retains a landed %s if SQLite rejects the receipt', async (key) => {
+    const app = await handoff()
+    const condition = key === add ? "NEW.assignee_app = 'app-maintainer'" : 'NEW.assignee_app IS NULL'
+    app.store.db.exec(`CREATE TRIGGER deny_receipt BEFORE UPDATE OF assignee_app ON native_topic_tasks
+      WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'receipt failed'); END`)
+    expect(await app.command()).toContain('本地保存')
+    expect(app.tasks.get('task-0')?.members).toEqual(key === add ? [member(manager)] : [])
+    app.store.db.exec('DROP TRIGGER deny_receipt')
+    await expectRecovered(reassign(app))
+  })
+
+  it.each([add, remove])('skips the obsolete %s after an explicit rejection', async (key) => {
+    const app = await handoff()
+    app.faults.set(key, 1470403)
+    expect(await app.command()).toContain('恢复访问权限')
+    expect(app.tasks.get('task-0')?.members).toEqual(key === add ? [] : [member(peer)])
+    await expectRecovered(reassign(app))
+  })
+
+  it.each([
+    1470403, 1470610, 99991672, 99991400,
+    Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }),
+    Object.assign(new Error('forbidden'), { response: { status: 403 } }),
+  ])('does not trust a separately added app after rejection %s', async (code) => {
+    const app = await handoff()
+    app.faults.set(add, code)
+    expect(await app.command()).toContain('未完成')
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    const before = app.events.length
+    expect(await reassign(app).command()).toContain('额外成员')
+    expect(app.events.slice(before).every((event) => event.startsWith('GET '))).toBe(true)
+  })
+
+  it.each(['multiple', 'role', 'foreign', 'list', 'marker', 'identity'])('does not widen sharing on %s while an addition is unresolved', async (kind) => {
+    const app = await handoff()
+    app.faults.set(add, 'lost')
+    expect(await app.command()).toContain('未完成')
+    const restarted = reassign(app)
+    const task = app.tasks.get('task-0')!
+    if (kind === 'multiple') app.tasks.set('task-0', { ...task, members: [member(manager), member(peer)] })
+    if (kind === 'role') app.tasks.set('task-0', { ...task, members: [{ ...member(manager), role: 'follower' }] })
+    if (kind === 'foreign') app.tasks.set('task-0', { ...task, members: [member(peer)] })
+    if (kind === 'list') app.tasks.set('task-0', { ...task, tasklists: [{ tasklist_guid: 'other' }] })
+    if (kind === 'marker') app.tasks.set('task-0', { ...task, extra: 'other-task' })
+    if (kind === 'identity') {
+      restarted.store.db.exec("UPDATE native_topic_lists SET bot_id = 'peer', app_id = 'app-peer'")
+      app.lists[0] = { ...app.lists[0], owner: { type: 'app', id: 'app-peer' } }
+    }
+    const before = app.events.length
+    expect(await restarted.command()).toContain('未完成')
+    expect(restarted.store.nativeTopicRepo.get(chatId)?.blocked).toBe(1)
+    expect(app.events.slice(before).every((event) => event.startsWith('GET '))).toBe(true)
+    expect(app.tasks.size).toBe(1)
+  })
+
+  it('keeps an in-flight addition scoped to its own task', async () => {
+    const app = setup()
+    app.seed()
+    app.seed('earlier')
+    await app.command()
+    app.store.topicRepo.updateOwnerBotId(chatId, anchor, manager)
+    app.faults.set('POST tasks/task-1/add_members', 'lost')
+    expect(await app.command()).toContain('未完成')
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    const before = app.events.length
+    expect(await reassign(app).command()).toContain('额外成员')
+    expect(app.events.slice(before).every((event) => event.startsWith('GET '))).toBe(true)
+  })
+
+  it('reads back an accepted addition instead of repeating it when the owner did not change', async () => {
+    const app = await handoff()
+    app.faults.set(add, 'lost')
+    expect(await app.command()).toContain('未完成')
+    expect(await app.restart().command()).toContain('已同步')
+    expect(app.events.filter((event) => event === add)).toHaveLength(1)
+  })
+
+  it.each(['add', 'remove'])('never dispatches %s when SQLite cannot persist the intent', async (operation) => {
+    const app = await handoff()
+    app.store.db.exec(`CREATE TRIGGER deny_intent BEFORE INSERT ON native_topic_assignee_changes
+      WHEN NEW.operation = '${operation}' BEGIN SELECT RAISE(ABORT, 'failed'); END`)
+    expect(await app.command()).toContain('本地保存')
+    expect(app.events).not.toContain(operation === 'add' ? add : remove)
+    app.store.db.exec('DROP TRIGGER deny_intent')
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    expect(await reassign(app).command()).toContain('额外成员')
+  })
+
+  it('retains an acknowledged addition through a stale read and revoked list access', async () => {
+    const app = await handoff()
+    app.after.mockImplementation(async (key) => {
+      if (key === add) app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [] })
+    })
+    expect(await app.command()).toContain('未完成')
+    expect(app.events.filter((event) => event === add)).toHaveLength(1)
+    app.after.mockReset()
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    const list = app.lists[0]!
+    shareElsewhere(app)
+    const restarted = reassign(app)
+    const before = app.events.length
+    expect(await restarted.command()).toContain('只读权限')
+    expect(app.events.slice(before).every((event) => event.startsWith('GET '))).toBe(true)
+    app.lists[0] = list
+    await expectRecovered(restarted)
+  })
+
+  it('does not transfer a pending assignment to a replacement task with the same marker', async () => {
+    const app = await handoff()
+    app.faults.set(add, 'lost')
+    await app.command()
+    const restarted = reassign(app)
+    restarted.store.db.exec("UPDATE native_topic_tasks SET task_guid = 'replacement' WHERE task_guid = 'task-0'")
+    app.tasks.set('replacement', { ...app.tasks.get('task-0'), guid: 'replacement' })
+    const before = app.events.length
+    expect(await restarted.command()).toContain('变更记录')
+    expect(restarted.store.nativeTopicRepo.get(chatId)?.blocked).toBe(1)
+    expect(app.events.slice(before).every((event) => event.startsWith('GET '))).toBe(true)
+  })
+
+  it('does not grant a skipped addition if the owner changes while removing the previous assignee', async () => {
+    const app = await handoff()
+    app.after.mockImplementation(async (key) => {
+      if (key === remove) app.store.topicRepo.updateOwnerBotId(chatId, anchor, next)
+    })
+    expect(await app.command()).toContain('已变化')
+    expect(app.events).not.toContain(add)
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    expect(await reassign(app).command()).toContain('额外成员')
   })
 })

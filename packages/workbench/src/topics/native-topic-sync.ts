@@ -2,7 +2,7 @@ import {
   buildFeishuThreadAppLink, NativeTaskError, redactSecretsAndPii,
   type LarkNativeTasks, type NativeSection, type NativeTask, type NativeTaskInput,
 } from '@workmate/channel-lark'
-import type { NativeListRow, NativeTaskRow, SectionIds } from '../storage/native-topic-repo.js'
+import type { NativeAssigneeChange, NativeListRow, NativeTaskRow, NativeTopicRepo, SectionIds } from '../storage/native-topic-repo.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
 import { NativeScopeError, readScope, verifyList } from './native-topic-access.js'
@@ -75,14 +75,27 @@ function taskInput(store: LarkBridgeStore, row: NativeTaskRow, topic: ChatTopicR
   }
 }
 
-function inspectTask(task: NativeTask, input: NativeTaskInput, previousOwner: string | null) {
+function pendingAddition(
+  change: NativeAssigneeChange | undefined, confirmed: string | null,
+  taskId: string, listId: string, list: NativeListRow,
+) {
+  if (!change) return undefined
+  const previous = change.operation === 'remove' ? change.target_app : null
+  if (change.task_guid !== taskId || change.list_guid !== listId || change.bot_id !== list.bot_id ||
+      change.app_id !== list.app_id || previous !== confirmed) {
+    throw new NativeScopeError('负责人变更记录与任务或应用不符，请核对后重试')
+  }
+  return change.operation === 'add' ? change.target_app : undefined
+}
+
+function inspectTask(task: NativeTask, input: NativeTaskInput, confirmed: string | null, pendingAdd?: string) {
   const lists = task.tasklists
   if (task.extra !== input.token || !Array.isArray(lists) || lists.length !== 1 || lists[0]?.tasklist_guid !== input.listId) {
     throw new NativeScopeError('无法核实任务与原清单的对应关系，已停止更新该任务')
   }
   const owners = task.members
   if (!Array.isArray(owners) || owners.length > 1 || owners.some((m) => !m || m.role !== 'assignee' || m.type !== 'app' ||
-      !m.id || (m.id !== input.ownerApp && m.id !== previousOwner))) {
+      !m.id || (m.id !== input.ownerApp && m.id !== confirmed && m.id !== pendingAdd))) {
     throw new NativeScopeError('任务有额外成员，请核对后重试')
   }
   const patches: { summary?: string; completed_at?: string; description?: string } = {}
@@ -93,10 +106,27 @@ function inspectTask(task: NativeTask, input: NativeTaskInput, previousOwner: st
     patches.description = input.link
   }
   const assigned = owners[0]?.id
-  const remove = assigned !== input.ownerApp ? assigned : undefined
-  const add = !assigned ? input.ownerApp : undefined
+  const assignee = assigned && assigned !== input.ownerApp
+    ? { operation: 'remove' as const, target_app: assigned }
+    : !assigned && input.ownerApp
+      ? { operation: 'add' as const, target_app: input.ownerApp }
+      : undefined
   const move = lists[0].section_guid !== input.sectionId
-  return { patches, remove, add, move }
+  return { patches, assignee, move, assigned: assigned ?? null }
+}
+
+async function changeAssignee(
+  api: LarkNativeTasks, repo: NativeTopicRepo, row: NativeTaskRow, change: Omit<NativeAssigneeChange, 'change_id'>,
+) {
+  let changeId: string | undefined
+  try {
+    await api.setAssignee(change.task_guid, change.target_app, change.operation, () => {
+      changeId = repo.beginAssigneeChange(row, change)
+    })
+  } catch (err) {
+    if (changeId && err instanceof NativeTaskError && err.rejected) repo.discardAssigneeChange(row, changeId)
+    throw err
+  }
 }
 
 export async function syncTask(
@@ -117,29 +147,30 @@ export async function syncTask(
   const id = await ensureTask(api, repo, row, input, list, checkOwner, retryCode)
   // Each update requires fresh task details followed by a fresh list check.
   // These calls are not atomic with writes made by other Feishu clients.
-  let previousOwner = row.assignee_app
   // At most one removal, addition, content patch and move, then a final read.
   const applied = new Set<string>()
   while (true) {
     const current = await readScope(() => api.getTask(id))
-    const diff = inspectTask(current, input, previousOwner)
+    const { confirmed, pending } = repo.assigneeState(row, id)
+    const pendingAdd = pendingAddition(pending, confirmed, id, listId, list)
+    const diff = inspectTask(current, input, confirmed, pendingAdd)
     await verify()
-    if (!diff.remove && !diff.add && !Object.keys(diff.patches).length && !diff.move) {
-      if (previousOwner !== (input.ownerApp ?? null)) repo.saveAssignee(row, input.ownerApp)
-      return
+    checkOwner()
+
+    // Settle only against a verified remote snapshot. A stale read immediately
+    // after an acknowledged write must not discard the evidence for the next run.
+    if (pending && applied.has(pending.operation) && diff.assigned !== (pendingAdd ?? null)) break
+    if (pending || confirmed !== diff.assigned) {
+      repo.recordAssignee(row, id, diff.assigned, pending?.change_id)
     }
-    const action = diff.remove ? 'remove' : diff.add ? 'add' : Object.keys(diff.patches).length ? 'patch' : 'move'
+    const action = diff.assignee?.operation ?? (Object.keys(diff.patches).length ? 'patch' : diff.move ? 'move' : undefined)
+    if (!action) return
     if (applied.has(action)) break
     applied.add(action)
-    checkOwner()
-    if (diff.remove) {
-      await api.setAssignee(id, diff.remove, false)
-      previousOwner = null
-      repo.saveAssignee(row)
-    } else if (diff.add) {
-      await api.setAssignee(id, diff.add, true)
-      previousOwner = diff.add
-      repo.saveAssignee(row, diff.add)
+    if (diff.assignee) {
+      await changeAssignee(api, repo, row, {
+        task_guid: id, list_guid: listId, bot_id: list.bot_id, app_id: list.app_id, ...diff.assignee,
+      })
     } else if (action === 'patch') {
       await api.patchTask(id, diff.patches)
     } else {
