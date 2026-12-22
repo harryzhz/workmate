@@ -83,20 +83,41 @@ export interface RuntimeSkillLocation {
   readonly envSubdir?: string
 }
 
+export function isCodexGptModel(runtimeId: string, modelId: string): boolean {
+  return runtimeId === 'codex' && /^gpt-/i.test(modelId)
+}
+
+const CODEX_THROUGH_MAX = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+const CODEX_THROUGH_ULTRA = [...CODEX_THROUGH_MAX, 'ultra'] as const
+
 const CODEX_FALLBACK_MODELS: readonly CatalogModelEntry[] = [
   {
     id: 'gpt-6.1-sol',
     name: 'GPT-6.1-Sol',
     contextWindow: 400_000,
-    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    reasoningEfforts: CODEX_THROUGH_ULTRA,
     defaultEffort: 'xhigh',
   },
   {
     id: 'gpt-6.2-sol',
     name: 'GPT-6.2-Sol',
     contextWindow: 400_000,
-    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    reasoningEfforts: CODEX_THROUGH_ULTRA,
     defaultEffort: 'high',
+  },
+  {
+    id: 'gpt-6-astra',
+    name: 'GPT-6-Astra',
+    contextWindow: 400_000,
+    reasoningEfforts: CODEX_THROUGH_ULTRA,
+    defaultEffort: 'medium',
+  },
+  {
+    id: 'gpt-6-luna',
+    name: 'GPT-6-Luna',
+    contextWindow: 400_000,
+    reasoningEfforts: CODEX_THROUGH_MAX,
+    defaultEffort: 'medium',
   },
 ]
 

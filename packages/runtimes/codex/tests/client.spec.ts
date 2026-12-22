@@ -101,8 +101,12 @@ describe('CodexRuntimeClient', () => {
     })
 
     const client = new CodexRuntimeClient({ cwd: '/tmp', transportFactory: () => transport })
-    const threadId = await client.startOrResume({ model: 'gpt-6.1-sol', reasoningEffort: 'xhigh' })
+    const threadId = await client.startOrResume({ model: 'gpt-6.1-sol', reasoningEffort: 'ultra' })
     expect(threadId).toBe('thr_1')
+    expect(transport.sent.find((m) => m.method === 'thread/start')?.params).toMatchObject({
+      model: 'gpt-6.1-sol',
+      config: { model_reasoning_effort: 'ultra' },
+    })
 
     const events: CodexTurnEvent[] = []
     const result = await client.runTurn(
@@ -248,18 +252,21 @@ describe('CodexRuntimeClient', () => {
     await client.startOrResume({
       threadId: 'thr_existing',
       model: 'gpt-6.2-sol',
-      reasoningEffort: 'high',
+      reasoningEffort: 'ultra',
     })
     const resumeReq = transport.sent.find((m) => m.method === 'thread/resume')
     expect((resumeReq?.params as Record<string, unknown>).config).toBeUndefined()
 
     await client.runTurn({ text: 'turn 1 after cold resume' })
-    expect(turnParams[0]).toMatchObject({ model: 'gpt-6.2-sol', effort: 'high' })
+    expect(turnParams[0]).toMatchObject({ model: 'gpt-6.2-sol', effort: 'ultra' })
 
     // Consumed once; next turn without model change omits redundant overrides.
     await client.runTurn({ text: 'turn 2 same model' })
     expect(turnParams[1]?.model).toBeUndefined()
     expect(turnParams[1]?.effort).toBeUndefined()
+
+    await client.runTurn({ text: 'switch to Luna', model: 'gpt-6-luna', reasoningEffort: 'max' })
+    expect(turnParams[2]).toMatchObject({ model: 'gpt-6-luna', effort: 'max' })
     await client.close()
   })
 

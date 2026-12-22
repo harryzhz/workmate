@@ -33,6 +33,7 @@ flowchart LR
 
 - **协议层零宿主依赖**：`packages/channels/lark` 不得反向依赖任何 `@deepseek-ai/*` 包。
 - **动态运行时发现**：业务桥接层与前端统一通过 `RuntimeCatalog` / `/api/workmate/runtimes` 动态读取 DSH 原生预设及可选的 `ctx.externalRuntimes`（由独立配套插件 `workmate-runtimes` 提供），**禁止硬编码引擎分支**。
+- **Codex GPT 推理强度**：启动配置的代理 `/v1/models` 明确列出档位时，以代理为准。未声明时依次使用 Codex `model/list` 和同名模型的内置档位。显式空数组表示不可调节，限档列表不扩充。GPT-6.1 Sol、GPT-6.2 Sol、GPT-6 Astra 的内置档位为 Low、Medium、High、XHigh、Max、Ultra，GPT-6 Luna 止于 Max。切换或恢复会话时只下发当前模型支持的档位。
 - **记忆路径解耦（跨运行时 Memory）**：桥接层不得感知或硬编码各 Agent 运行时私有的本地记忆文件路径，而是通过统一、运行时无关的 Memory 层（SQLite `memory_entries` + FTS5 trigram 索引 + `$WORKMATE_HOME/workmate/memory/<botId>/MEMORY.md` 只读镜像）提供首轮有界渐进披露注入与 `workmate memory` 按需检索/沉淀/双时态纠偏能力，供所有原生与外部运行时及 Auto-Dream 离线整理共享。
 
 ## 3. 产物目录边界

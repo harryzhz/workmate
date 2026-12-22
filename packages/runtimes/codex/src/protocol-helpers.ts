@@ -45,6 +45,35 @@ export function mapApprovalResponse(method: string, decision: CodexApprovalDecis
   return { decision: 'decline' }
 }
 
+function effortId(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.trim() || undefined
+  if (!value || typeof value !== 'object') return undefined
+  const entry = value as Record<string, unknown>
+  const id = entry.reasoningEffort ?? entry.reasoning_effort ?? entry.effort
+  return typeof id === 'string' ? id.trim() || undefined : undefined
+}
+
+/** Missing metadata allows a fallback. An explicit empty list disables the picker. */
+export function parseCodexReasoning(item: Record<string, unknown>): {
+  readonly reasoningEfforts?: readonly string[]
+  readonly defaultEffort?: string
+} {
+  const raw = [
+    item.supportedReasoningEfforts,
+    item.supported_reasoning_efforts,
+    item.supported_reasoning_levels,
+  ].find(Array.isArray)
+  const defaultEffort =
+    effortId(item.defaultReasoningEffort) ??
+    effortId(item.default_reasoning_effort) ??
+    effortId(item.default_reasoning_level)
+  const efforts = raw?.map(effortId).filter((id): id is string => id !== undefined)
+  return {
+    ...(efforts ? { reasoningEfforts: [...new Set(efforts)] } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+  }
+}
+
 export function parseModelList(result: unknown): { models: CodexModelInfo[]; nextCursor?: string } {
   const record = result && typeof result === 'object' ? (result as Record<string, unknown>) : {}
   const data = Array.isArray(record.data)
@@ -72,28 +101,7 @@ export function parseModelList(result: unknown): { models: CodexModelInfo[]; nex
         : typeof item.name === 'string' && item.name.trim()
           ? item.name.trim()
           : id
-    const rawEfforts = Array.isArray(item.supportedReasoningEfforts)
-      ? item.supportedReasoningEfforts
-      : Array.isArray(item.supported_reasoning_levels)
-        ? item.supported_reasoning_levels
-        : undefined
-    const supportedReasoningEfforts = (rawEfforts ?? [])
-      .map((entry) => {
-        if (typeof entry === 'string') return entry
-        if (entry && typeof entry === 'object') {
-          const rec = entry as Record<string, unknown>
-          if (typeof rec.reasoningEffort === 'string') return rec.reasoningEffort
-          if (typeof rec.effort === 'string') return rec.effort
-        }
-        return ''
-      })
-      .filter((v) => v.length > 0)
-    const defaultReasoningEffort =
-      typeof item.defaultReasoningEffort === 'string' && item.defaultReasoningEffort.length > 0
-        ? item.defaultReasoningEffort
-        : typeof item.default_reasoning_level === 'string' && item.default_reasoning_level.length > 0
-          ? item.default_reasoning_level
-          : undefined
+    const { reasoningEfforts, defaultEffort } = parseCodexReasoning(item)
     const rawWindow =
       typeof item.contextWindow === 'number'
         ? item.contextWindow
@@ -105,9 +113,9 @@ export function parseModelList(result: unknown): { models: CodexModelInfo[]; nex
     models.push({
       id,
       name,
-      supportedReasoningEfforts,
-      ...(rawEfforts !== undefined ? { reasoningEffortsDeclared: true } : {}),
-      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+      supportedReasoningEfforts: reasoningEfforts ?? [],
+      ...(reasoningEfforts !== undefined ? { reasoningEffortsDeclared: true } : {}),
+      ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
       ...(contextWindow ? { contextWindow } : {}),
       ...(item.isDefault === true ? { isDefault: true } : {}),
     })

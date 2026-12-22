@@ -35,6 +35,7 @@ import {
   prepareIsolatedCodexProbeEnv,
   probeProxyEndpointModels,
   reconcileCodexProxyCatalogModels,
+  resolveCodexModelEfforts,
   resolveCodexProxyEndpoint,
 } from './profile-model-catalog.js'
 import {
@@ -328,25 +329,12 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
         return models.map((m) => {
           const contextWindow = m.contextWindow ?? contextWindowFor(spec, m.id)
           const isDefault = hasPlanDefault ? m.id === plan.defaultModel : Boolean(m.isDefault)
-          const defaultEffort =
-            isDefault &&
-            plan.defaultReasoningEffort &&
-            m.supportedReasoningEfforts.includes(plan.defaultReasoningEffort)
-              ? plan.defaultReasoningEffort
-              : m.defaultReasoningEffort ?? m.supportedReasoningEfforts[0]
           return {
             id: m.id,
             name: m.name,
             ...(contextWindow ? { contextWindow } : {}),
             ...(isDefault ? { isDefault: true } : {}),
-            ...(m.supportedReasoningEfforts.length > 0
-              ? {
-                  reasoningEfforts: m.supportedReasoningEfforts,
-                  defaultEffort,
-                }
-              : m.reasoningEffortsDeclared
-                ? { reasoningEfforts: [] }
-                : {}),
+            ...resolveCodexModelEfforts(spec, m, isDefault ? plan.defaultReasoningEffort : undefined),
           }
         })
       } finally {

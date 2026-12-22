@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { buildPresetTierRouting } from '../src/presets.js'
 import { pickDefaultNewBotRuntime } from '../src/components/BotConfigDialog.js'
-import { resolveModelDisplayName } from '../src/components/options.js'
+import {
+  normalizeModelAndEffort,
+  reasoningEffortOptions,
+  resolveModelDisplayName,
+} from '../src/components/options.js'
 import {
   buildEffectiveModelsForProfile,
   resolveProfileCatalogModels,
@@ -68,6 +72,33 @@ const MODELS: ModelGroup[] = [
 ]
 
 describe('Profile-specific real model resolution & tier routing presets', () => {
+  it('shows only declared reasoning levels and clears stale selections when switching models', () => {
+    const runtime = RUNTIMES[1]!
+    const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+    const groups = [{
+      provider: 'codex-cli', name: 'Codex', models: [
+        { id: 'gpt-6.1-sol', name: 'Sol', reasoningEfforts: levels },
+        { id: 'gpt-6-luna', name: 'Luna', reasoningEfforts: levels.slice(0, -1) },
+        { id: 'gpt-fixed', name: 'Fixed', reasoningEfforts: [] },
+      ],
+    }]
+    const choose = (model: string, effort: string) => {
+      const choice = normalizeModelAndEffort(runtime, groups, model, effort)
+      const menu = reasoningEffortOptions(runtime, groups, choice.model, choice.reasoningEffort)
+      return { ...choice, ...menu }
+    }
+    const sol = choose('gpt-6.1-sol', 'ultra')
+    expect(sol.reasoningEffort).toBe('ultra')
+    expect(sol.options.slice(1).map((o) => o.label)).toEqual([
+      'Low', 'Medium', 'High', 'XHigh', 'Max', 'Ultra',
+    ])
+    const luna = choose('gpt-6-luna', sol.reasoningEffort)
+    expect(luna.reasoningEffort).toBe('')
+    expect(luna.options.map((o) => o.value)).not.toContain('ultra')
+    expect(choose('gpt-6-luna', 'max').reasoningEffort).toBe('max')
+    expect(choose('gpt-fixed', 'max')).toMatchObject({ supported: false, reasoningEffort: '' })
+  })
+
   it('resolves exposed profile provider models immediately without leaking incompatible base models', () => {
     const agy = RUNTIMES[0]!
     const direct = resolveProfileCatalogModels(agy, 'custom-proxy', MODELS, {})

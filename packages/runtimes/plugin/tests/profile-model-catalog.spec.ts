@@ -1,9 +1,11 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpRuntimeClient } from '@workmate/runtime-acp'
 import { CodexRuntimeClient } from '@workmate/runtime-codex'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ExternalCatalogLlmAdapter } from '../src/catalog-adapter.js'
 import { createAcpRuntime } from '../src/runtime/acp-runtime.js'
 import { createCodexRuntime } from '../src/runtime/codex-runtime.js'
 import { resolveRuntimeSpecs } from '../src/runtime/config.js'
@@ -23,6 +25,7 @@ import {
   resolveCodexProfileToml,
   resolveRuntimeLaunchPlan,
 } from '../src/runtime/profile-resolver.js'
+import { resolveSessionRuntimeSelection } from '../src/runtime/session-runtime-state.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -605,5 +608,146 @@ describe('Codex / TRAE isolated probing & custom proxy model catalog', () => {
       defaultEffort: 'xhigh',
       reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     })
+  })
+})
+
+describe('Codex GPT reasoning efforts', () => {
+  const codex = resolveRuntimeSpecs([]).find((s) => s.id === 'codex')!
+  const throughMax = ['low', 'medium', 'high', 'xhigh', 'max']
+  const throughUltra = [...throughMax, 'ultra']
+  const profile = {
+    id: 'gateway',
+    runtimeId: 'codex',
+    name: 'Gateway',
+    source: 'user' as const,
+    env: { OPENAI_BASE_URL: 'https://gateway.example.com/v1' },
+    defaultModel: 'gpt-6.1-sol',
+    defaultReasoningEffort: 'ultra',
+  }
+
+  it('uses the same per-ID fallback offline and for a bare model/list entry', async () => {
+    const runtime = createCodexRuntime(codex)
+    const expected = new Map([
+      ['gpt-6.1-sol', throughUltra],
+      ['gpt-6.2-sol', throughUltra],
+      ['gpt-6-astra', throughUltra],
+      ['gpt-6-luna', throughMax],
+    ])
+    vi.spyOn(CodexRuntimeClient, 'probeModels').mockResolvedValue(
+      [...expected.keys(), 'gpt-unknown', 'other'].map((id) => ({
+        id, name: id, supportedReasoningEfforts: [],
+      })),
+    )
+    const live = await runtime.probeModels()
+    for (const [id, efforts] of expected) {
+      for (const catalog of [runtime.fallbackModels, live]) {
+        const model = catalog.find((m) => m.id === id)
+        expect(model?.reasoningEfforts).toEqual(efforts)
+        expect(efforts).toContain(model?.defaultEffort)
+      }
+    }
+    expect(live.slice(-2).map((m) => m.reasoningEfforts)).toEqual([undefined, undefined])
+  })
+
+  it('honors proxy limits, empty arrays and valid defaults ahead of native and static metadata', async () => {
+    vi.spyOn(CodexRuntimeClient, 'probeModels').mockResolvedValue([
+      { id: 'gpt-6.1-sol', name: 'Sol', supportedReasoningEfforts: throughUltra, defaultReasoningEffort: 'high' },
+      { id: 'gpt-6-astra', name: 'Astra', supportedReasoningEfforts: throughUltra },
+    ])
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ data: [
+      {
+        id: 'gpt-6.1-sol',
+        supported_reasoning_efforts: ['low', { reasoning_effort: 'max' }, 'low', ' ', null],
+        default_reasoning_effort: 'max',
+      },
+      { id: 'gpt-6-astra', supportedReasoningEfforts: [], defaultReasoningEffort: 'ultra' },
+      { id: 'gpt-6.2-sol', supported_reasoning_levels: [{ effort: 'low' }], default_reasoning_level: 'high' },
+      { id: 'gpt-6-luna' },
+      { id: 'other', supported_reasoning_efforts: throughUltra },
+    ] }))
+    const models = await createCodexRuntime(codex).probeModels(profile)
+    expect(models[0]).toMatchObject({ reasoningEfforts: ['low', 'max'], defaultEffort: 'max' })
+    expect(models[1]?.reasoningEfforts).toEqual([])
+    expect(models[1]).not.toHaveProperty('defaultEffort')
+    expect(models[2]).toMatchObject({ reasoningEfforts: ['low'], defaultEffort: 'low' })
+    expect(models[3]?.reasoningEfforts).toEqual(throughMax)
+    expect(models[4]?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh'])
+  })
+
+  it('keeps the proxy catalog authoritative even if the isolated CLI probe fails', async () => {
+    vi.spyOn(CodexRuntimeClient, 'probeModels').mockRejectedValue(new Error('CLI unavailable'))
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ data: [
+      { id: 'gpt-6.1-sol', supported_reasoning_efforts: [] },
+      { id: 'gpt-6.2-sol', supportedReasoningEfforts: [{ reasoningEffort: 'max' }] },
+      { id: 'gpt-6-astra' },
+      { id: 'gpt-6-luna' },
+      { id: 'gpt-6-astra-custom' },
+    ] }))
+    const models = await createCodexRuntime(codex).probeModels(profile)
+    expect(models.map((m) => m.reasoningEfforts)).toEqual([
+      [], ['max'], throughUltra, throughMax, ['low', 'medium', 'high', 'xhigh'],
+    ])
+    expect(models[0]).not.toHaveProperty('defaultEffort')
+  })
+
+  it('keeps explicit CLI limits and empty lists with or without a bare gateway', async () => {
+    vi.spyOn(CodexRuntimeClient, 'probeModels').mockResolvedValue([
+      { id: 'gpt-6.1-sol', name: 'Sol', supportedReasoningEfforts: ['low'], defaultReasoningEffort: 'max' },
+      { id: 'gpt-6.2-sol', name: 'Sol 2', supportedReasoningEfforts: [], reasoningEffortsDeclared: true },
+    ])
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({
+      data: [{ id: 'gpt-6.1-sol' }, { id: 'gpt-6.2-sol' }, { id: 'gpt-6-astra' }],
+    }))
+    const runtime = createCodexRuntime(codex)
+    const proxy = await runtime.probeModels(profile)
+    for (const models of [await runtime.probeModels(), proxy]) {
+      expect(models[0]).toMatchObject({ reasoningEfforts: ['low'], defaultEffort: 'low' })
+      expect(models[1]?.reasoningEfforts).toEqual([])
+      expect(models[1]).not.toHaveProperty('defaultEffort')
+    }
+    expect(proxy[2]?.reasoningEfforts).toEqual(throughUltra)
+  })
+  it('rechecks persisted selections against the same profile catalog used by the picker', async () => {
+    const runtime = createCodexRuntime(codex)
+    const fetchModels = vi.fn().mockResolvedValue([
+      ...runtime.fallbackModels,
+      { id: 'gpt-limited', name: 'Limited', reasoningEfforts: ['low'], defaultEffort: 'low' },
+      { id: 'gpt-fixed', name: 'Fixed', reasoningEfforts: [] },
+    ])
+    const adapter = new ExternalCatalogLlmAdapter({
+      displayName: 'Codex', ttlMs: 60_000, fallbackModels: runtime.fallbackModels, fetchModels,
+    })
+    const provider = 'codex--gateway-cli'
+    const activeRuntime = {
+      ...runtime, id: 'codex:gateway', parentRuntimeId: 'codex', providerId: provider,
+      profileId: profile.id, boundProfile: profile,
+    }
+    const resolveCatalogModels = vi.fn(() => adapter.listCatalogEntries())
+    const select = async (model: string, reasoningEffort: string) => {
+      const { selection } = await resolveSessionRuntimeSelection({
+        session: { snapshotEvents: () => [] } as unknown as Session,
+        activeRuntime, resolveCatalogModels,
+        currentModelSelection: { provider, model, reasoningEffort },
+      })
+      return selection.reasoningEffort
+    }
+    const picker = await adapter.resolveModel(provider, 'gpt-6.1-sol')
+    expect(picker.reasoning?.efforts.map((e) => e.id)).toEqual(throughUltra)
+    expect(await select('gpt-6.1-sol', 'ultra')).toBe('ultra')
+    expect(await select('gpt-6-luna', 'max')).toBe('max')
+    expect(await select('gpt-6-luna', 'ultra')).toBe('medium')
+    expect(await select('gpt-limited', 'ultra')).toBe('low')
+    expect(await select('gpt-fixed', 'ultra')).toBeUndefined()
+    expect(resolveCatalogModels).toHaveBeenCalledWith(provider, 'codex', profile.id)
+    expect(fetchModels).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not apply Codex GPT proxy metadata or fallback levels to TRAE', () => {
+    const trae = resolveRuntimeSpecs([]).find((s) => s.id === 'trae')!
+    const plan = resolveRuntimeLaunchPlan(trae)
+    const [model] = reconcileCodexProxyCatalogModels(
+      [{ id: 'gpt-6-astra', reasoningEfforts: throughUltra }], [], plan, trae,
+    )
+    expect(model?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh'])
   })
 })

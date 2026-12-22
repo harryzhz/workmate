@@ -10,6 +10,7 @@ import {
   type ExternalLaunchRecord,
   type ExternalRuntimeProfile,
 } from '../types.js'
+import { isCodexGptModel } from './config.js'
 import type { ExternalRuntimeDefinition } from './definition.js'
 import { resolveRuntimeModelSelection } from './profile-resolver.js'
 import { profileProviderId } from './profile-store.js'
@@ -198,7 +199,8 @@ export async function resolveSessionRuntimeSelection(
     currentModelSelection?.provider === baseProvider
       ? currentModelSelection
       : undefined
-  const catalog = matched?.model
+  // A persisted GPT selection can outlive a change to its profile's allowed efforts.
+  const catalog = matched?.model && !isCodexGptModel(baseRuntimeId, matched.model)
     ? undefined
     : await resolveCatalogModels
         ?.(provider, baseRuntimeId, activeProfile?.id)
