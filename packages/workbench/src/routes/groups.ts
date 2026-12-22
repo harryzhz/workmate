@@ -92,6 +92,9 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       const botId = params.botId!
       const chatId = params.chatId!
       const body = bodyRecord(request.body)
+      if (manager.topicBoard?.isRemoving?.(chatId, botId)) {
+        return ok({ ok: false, error: '正在删除数字伙伴或解绑群聊，请稍后重试' }, 409)
+      }
       const existingGroup = manager.store.getGroup(botId, chatId)
       const nextWorkingDir =
         typeof body.workingDir === 'string' ? body.workingDir : existingGroup?.workingDir ?? ''
@@ -166,27 +169,36 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       if (!manager.store.getGroup(botId, chatId)) {
         return ok({ ok: false, error: 'group_not_found' }, 404)
       }
-      const remaining = inspectChatTopicSurfaceState(manager.store, chatId, botId)
-      const board = manager.store.topicBoardRepo.getBoard(chatId)
-      const needsCleanup = board && manager.store.topicBoardRepo.needsPinCleanup(board)
-      if (needsCleanup && !remaining.anyBoardEnabled && !manager.topicBoard) {
-        return ok({ ok: false, error: '看板服务不可用，未解绑群聊，请稍后重试' }, 503)
+      const removal = manager.topicBoard?.beginRemoval?.(botId, chatId)
+      if (removal === null) {
+        return ok({ ok: false, error: '看板操作进行中，已保留配置，请稍后重试' }, 409)
       }
-      // Also cancel any pending first publication when the last binding disappears.
-      const cleanup = !remaining.anyBoardEnabled && (!remaining.anyGroupBound || needsCleanup)
-        ? await manager.topicBoard?.unpinBoard(chatId, botId)
-        : undefined
-      if (cleanup && !cleanup.ok) {
-        return ok({ ok: false, error: `未解绑群聊。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
+      const cleanupService = removal ?? manager.topicBoard
+      try {
+        const remaining = inspectChatTopicSurfaceState(manager.store, chatId, botId)
+        const board = manager.store.topicBoardRepo.getBoard(chatId)
+        const needsCleanup = board && manager.store.topicBoardRepo.needsPinCleanup(board)
+        if (needsCleanup && !remaining.anyBoardEnabled && !cleanupService) {
+          return ok({ ok: false, error: '看板服务不可用，未解绑群聊，请稍后重试' }, 503)
+        }
+        // Also cancel any pending first publication when the last binding disappears.
+        const cleanup = !remaining.anyBoardEnabled && (!remaining.anyGroupBound || needsCleanup)
+          ? await cleanupService?.unpinBoard(chatId, botId)
+          : undefined
+        if (cleanup && !cleanup.ok) {
+          return ok({ ok: false, error: `未解绑群聊。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
+        }
+        if (!remaining.anyChatTabEnabled && (!remaining.anyGroupBound || board?.chatTabId || board?.chatTabUrl)) {
+          await cleanupService?.removeChatTab(chatId, botId)
+        }
+        const deleted = manager.store.deleteGroup(botId, chatId)
+        manager.cancelDisabledTurns?.(botId, chatId)
+        manager.sessionViewer?.invalidateAccess()
+        if (!deleted) return ok({ ok: false, error: 'group_not_found' }, 404)
+        return ok({ ok: true, ...(cleanup?.warning ? { warning: cleanup.warning } : {}) })
+      } finally {
+        removal?.release()
       }
-      if (!remaining.anyChatTabEnabled && (!remaining.anyGroupBound || board?.chatTabId || board?.chatTabUrl)) {
-        await manager.topicBoard?.removeChatTab(chatId, botId)
-      }
-      const deleted = manager.store.deleteGroup(botId, chatId)
-      manager.cancelDisabledTurns?.(botId, chatId)
-      manager.sessionViewer?.invalidateAccess()
-      if (!deleted) return ok({ ok: false, error: 'group_not_found' }, 404)
-      return ok({ ok: true, ...(cleanup?.warning ? { warning: cleanup.warning } : {}) })
     },
   },
 ]

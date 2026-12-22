@@ -482,25 +482,34 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
     },
     handler: async ({ manager, params }) => {
       const botId = params.botId!
-      const boardsOwnedByBot = manager.store.topicBoardRepo?.listBoards?.(botId) ?? []
-      let warning: string | undefined
-      for (const board of boardsOwnedByBot) {
-        const remaining = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
-        if (!remaining.anyBoardEnabled && manager.store.topicBoardRepo.needsPinCleanup(board)) {
-          const cleanup = await manager.topicBoard.unpinBoard(board.chatId, botId)
-          warning ??= cleanup.warning
-          if (!cleanup.ok) {
-            return ok({ ok: false, error: `未删除数字伙伴。${cleanup.error}，请重试`, warning }, 409)
+      const removal = manager.topicBoard?.beginRemoval?.(botId)
+      if (removal === null) {
+        return ok({ ok: false, error: '看板操作进行中，已保留配置，请稍后重试' }, 409)
+      }
+      const cleanupService = removal ?? manager.topicBoard
+      try {
+        const affectedBoards = manager.store.topicBoardRepo?.listBoards?.(botId, { includeBoundGroups: true }) ?? []
+        let warning: string | undefined
+        for (const board of affectedBoards) {
+          const remaining = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
+          if (!remaining.anyBoardEnabled && manager.store.topicBoardRepo.needsPinCleanup(board)) {
+            const cleanup = await cleanupService.unpinBoard(board.chatId, botId)
+            warning ??= cleanup.warning
+            if (!cleanup.ok) {
+              return ok({ ok: false, error: `未删除数字伙伴。${cleanup.error}，请重试`, warning }, 409)
+            }
+          }
+          if (!remaining.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
+            await cleanupService.removeChatTab(board.chatId, botId)
           }
         }
-        if (!remaining.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
-          await manager.topicBoard.removeChatTab(board.chatId, botId)
-        }
+        const existed = manager.store.deleteBot(botId)
+        await manager.syncBot(botId)
+        manager.sessionViewer?.invalidateAccess()
+        return ok({ ok: existed, ...(warning ? { warning } : {}) }, existed ? 200 : 404)
+      } finally {
+        removal?.release()
       }
-      const existed = manager.store.deleteBot(botId)
-      await manager.syncBot(botId)
-      manager.sessionViewer?.invalidateAccess()
-      return ok({ ok: existed, ...(warning ? { warning } : {}) }, existed ? 200 : 404)
     },
   },
   {

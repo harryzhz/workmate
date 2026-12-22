@@ -36,6 +36,7 @@ import { CHAT_TOPIC_BOARDS_MIGRATION } from './031-chat-topic-boards.js'
 import { OUTBOUND_CARD_CONTENTS_MIGRATION } from './032-outbound-card-contents.js'
 import { STORAGE_AND_INDEX_SLIMMING_MIGRATION } from './033-storage-and-index-slimming.js'
 import { CHAT_TOPIC_BOARD_PINS_MIGRATION } from './034-chat-topic-board-pins.js'
+import { CHAT_TOPIC_BOARD_SENDER_MIGRATION } from './035-chat-topic-board-sender.js'
 
 export type { SqlMigration }
 export {
@@ -73,6 +74,7 @@ export {
   OUTBOUND_CARD_CONTENTS_MIGRATION,
   STORAGE_AND_INDEX_SLIMMING_MIGRATION,
   CHAT_TOPIC_BOARD_PINS_MIGRATION,
+  CHAT_TOPIC_BOARD_SENDER_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -110,6 +112,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   OUTBOUND_CARD_CONTENTS_MIGRATION,
   STORAGE_AND_INDEX_SLIMMING_MIGRATION,
   CHAT_TOPIC_BOARD_PINS_MIGRATION,
+  CHAT_TOPIC_BOARD_SENDER_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

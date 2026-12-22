@@ -343,6 +343,20 @@ export class ConfigRepo {
     this.scheduleConfigSnapshot()
   }
 
+  private findRemainingGroupBot(chatId: string): string | undefined {
+    const row = this.db.prepare(
+      `SELECT g.bot_id FROM groups g JOIN bots b ON b.id = g.bot_id
+       WHERE g.chat_id = ? ORDER BY b.enabled DESC, g.enabled DESC, g.bot_id ASC LIMIT 1`,
+    ).get(chatId) as { bot_id: string } | undefined
+    return row?.bot_id
+  }
+
+  private handoffBoard(chatId: string, botId: string, nextBotId: string): void {
+    this.db.prepare(
+      'UPDATE chat_topic_boards SET bot_id = ? WHERE chat_id = ? AND bot_id = ?',
+    ).run(nextBotId, chatId, botId)
+  }
+
   deleteBot(id: string): boolean {
     const deleted = this.db.transaction(() => {
       const res = this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
@@ -374,29 +388,17 @@ export class ConfigRepo {
            SELECT DISTINCT chat_id FROM chat_topic_boards WHERE bot_id = ?`,
         )
         .all(id, id) as Array<{ chat_id: string }>
-      const findSuccessorBotStmt = this.db.prepare(
-        `SELECT g.bot_id
-         FROM groups g
-         JOIN bots b ON b.id = g.bot_id
-         WHERE g.chat_id = ? AND g.bot_id != ?
-         ORDER BY b.enabled DESC, g.enabled DESC, g.bot_id ASC
-         LIMIT 1`,
-      )
       const handoffTopicsStmt = this.db.prepare(
         'UPDATE chat_topics SET owner_bot_id = ? WHERE chat_id = ? AND owner_bot_id = ?',
-      )
-      const handoffBoardStmt = this.db.prepare(
-        'UPDATE chat_topic_boards SET bot_id = ? WHERE chat_id = ? AND bot_id = ?',
       )
       const deleteTopicsByChatStmt = this.db.prepare('DELETE FROM chat_topics WHERE chat_id = ?')
       for (const row of affectedTopicChats) {
         const chatId = row.chat_id?.trim()
         if (!chatId) continue
-        const successor = findSuccessorBotStmt.get(chatId, id) as { bot_id?: string } | undefined
-        const nextBotId = successor?.bot_id?.trim()
+        const nextBotId = this.findRemainingGroupBot(chatId)
         if (nextBotId) {
           handoffTopicsStmt.run(nextBotId, chatId, id)
-          handoffBoardStmt.run(nextBotId, chatId, id)
+          this.handoffBoard(chatId, id, nextBotId)
         } else {
           deleteTopicsByChatStmt.run(chatId)
           deleteUnpinnedBoard(this.db, chatId)
@@ -575,7 +577,10 @@ export class ConfigRepo {
     const existed = this.db.transaction(() => {
       const res = this.db.prepare('DELETE FROM groups WHERE key = ?').run(buildGroupKey(botId, chatId))
       if (!Number(res.changes)) return false
-      if (!this.db.prepare('SELECT 1 FROM groups WHERE chat_id = ? LIMIT 1').get(chatId)) {
+      const nextBotId = this.findRemainingGroupBot(chatId)
+      if (nextBotId) {
+        this.handoffBoard(chatId, botId, nextBotId)
+      } else {
         deleteUnpinnedBoard(this.db, chatId)
       }
       return true

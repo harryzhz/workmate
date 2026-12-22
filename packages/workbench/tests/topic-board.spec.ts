@@ -221,18 +221,24 @@ describe('TopicBoardRepo migrations and persistence', () => {
     const path = join(createTempDir(), 'legacy.db')
     const old = new BridgeDatabase(path, { migrations: ALL_MIGRATIONS.filter((m) => m.version < 34) })
     try {
-      const repo = new TopicBoardRepo(old)
-      for (const pinnedMode of ['none', 'pin', 'top_notice'] as const) {
-        repo.updateBoardMessage(pinnedMode, {
-          botId: 'bot_old', boardMessageId: 'om_old', boardCreatedAtMs: 100, pinnedMode,
-        })
+      for (const mode of ['none', 'pin', 'top_notice']) {
+        old.prepare(
+          `INSERT INTO chat_topic_boards (chat_id, bot_id, board_message_id, pinned_mode, updated_at_ms)
+           VALUES (?, 'bot_old', 'om_old', ?, 100)`,
+        ).run(mode, mode)
       }
+      old.prepare(
+        `INSERT INTO outbound_card_contents (message_id, bot_id, chat_id, text, updated_at_ms)
+         VALUES ('om_old', 'sender', 'top_notice', 'card', 100)`,
+      ).run()
     } finally {
       old.close()
     }
     const upgraded = new BridgeDatabase(path)
     try {
       const repo = new TopicBoardRepo(upgraded)
+      expect(repo.getBoard('top_notice')?.boardSenderBotId).toBe('sender')
+      expect(repo.getBoard('pin')?.boardSenderBotId).toBe('bot_old')
       expect(repo.listPins('none')).toEqual([])
       expect(repo.listPins('top_notice')).toEqual([])
       expect(repo.listPins('pin')).toEqual([{ messageId: 'om_old', botId: 'bot_old' }])
@@ -254,6 +260,29 @@ describe('TopicBoardRepo migrations and persistence', () => {
       expect(repo.deleteBoard('pin')).toBe(true)
     } finally {
       reopened.close()
+    }
+  })
+
+  it('recovers an already transferred card from its original Pin target when upgrading v34', () => {
+    const path = join(createTempDir(), 'handoff.db')
+    const old = new BridgeDatabase(path, { migrations: ALL_MIGRATIONS.filter((m) => m.version <= 34) })
+    try {
+      old.prepare(
+        `INSERT INTO chat_topic_boards (chat_id, bot_id, board_message_id, updated_at_ms)
+         VALUES ('chat', 'next', 'previous-card', 100)`,
+      ).run()
+      old.prepare("INSERT INTO chat_topic_board_pins VALUES ('chat', 'previous-card', 'previous')").run()
+    } finally {
+      old.close()
+    }
+    const db = new BridgeDatabase(path)
+    try {
+      const repo = new TopicBoardRepo(db)
+      expect(repo.getBoard('chat')).toMatchObject({ botId: 'next', boardSenderBotId: 'previous' })
+      expect(repo.isBoardSender('chat', 'next', 'next-app')).toBe(false)
+      expect(repo.listPins('chat')).toEqual([{ botId: 'previous', messageId: 'previous-card' }])
+    } finally {
+      db.close()
     }
   })
 

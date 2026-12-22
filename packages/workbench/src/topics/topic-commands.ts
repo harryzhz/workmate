@@ -73,6 +73,11 @@ async function handleTasksBoardOrTabAction(
     return
   }
 
+  if (host.topicBoard.isRemoving?.(chatId, input.bot.id)) {
+    await input.reply('正在删除数字伙伴或解绑群聊，请稍后重试。')
+    return
+  }
+
   if (action === 'pin') {
     persistGroupTopicToggle(host, chatId, input.bot.id, { topicBoardEnabled: 'on' })
     const res = await host.topicBoard.syncBoardNow(chatId, input.bot.id, { ensurePin: true })

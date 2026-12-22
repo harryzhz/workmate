@@ -6,6 +6,7 @@ export interface ChatTopicBoardRecord {
   readonly chatId: string
   readonly botId: string
   readonly boardMessageId?: string
+  readonly boardSenderBotId?: string
   readonly boardCreatedAtMs?: number
   readonly pinnedMode: TopicBoardPinnedMode
   readonly chatTabId?: string
@@ -19,6 +20,7 @@ export interface UpsertChatTopicBoardInput {
   readonly chatId: string
   readonly botId: string
   readonly boardMessageId?: string | null
+  readonly senderAppId?: string
   readonly boardCreatedAtMs?: number | null
   readonly pinnedMode?: TopicBoardPinnedMode
   readonly chatTabId?: string | null
@@ -32,6 +34,7 @@ interface ChatTopicBoardRow {
   readonly chat_id: string
   readonly bot_id: string
   readonly board_message_id: string | null
+  readonly board_sender_bot_id: string | null
   readonly board_created_at_ms: number | null
   readonly pinned_mode: string
   readonly chat_tab_id: string | null
@@ -50,6 +53,7 @@ function hydrateBoardRow(row: ChatTopicBoardRow): ChatTopicBoardRecord {
   return {
     chatId: row.chat_id,
     botId: row.bot_id,
+    ...(row.board_sender_bot_id ? { boardSenderBotId: row.board_sender_bot_id } : {}),
     ...(row.board_message_id ? { boardMessageId: row.board_message_id } : {}),
     ...(row.board_created_at_ms !== null && row.board_created_at_ms !== undefined
       ? { boardCreatedAtMs: Number(row.board_created_at_ms) }
@@ -114,24 +118,23 @@ export class TopicBoardRepo {
     return row ? hydrateBoardRow(row) : undefined
   }
 
-  listBoards(rawBotId?: string): ChatTopicBoardRecord[] {
-    const botId = rawBotId?.trim()
-    const rows = (
-      botId
-        ? this.db
-            .prepare(
-              `SELECT * FROM chat_topic_boards
-                WHERE bot_id = ?
-                ORDER BY updated_at_ms DESC`,
-            )
-            .all(botId)
-        : this.db
-            .prepare(
-              `SELECT * FROM chat_topic_boards
-                ORDER BY updated_at_ms DESC`,
-            )
-            .all()
-    ) as unknown as ChatTopicBoardRow[]
+  // The app identifier is private storage metadata, never part of the public board view.
+  isBoardSender(chatId: string, botId: string, appId: string): boolean {
+    return Boolean(this.db.prepare(
+      `SELECT 1 FROM chat_topic_boards WHERE chat_id = ? AND board_sender_bot_id = ?
+         AND (board_sender_app_id IS NULL OR board_sender_app_id = ?)`,
+    ).get(chatId, botId, appId))
+  }
+
+  listBoards(rawBotId?: string, options?: { includeBoundGroups: boolean }): ChatTopicBoardRecord[] {
+    const botId = rawBotId?.trim() ?? ''
+    const where = options?.includeBoundGroups
+      ? 'WHERE bot_id = ? OR chat_id IN (SELECT chat_id FROM groups WHERE bot_id = ?)'
+      : 'WHERE bot_id = ?'
+    const params = options?.includeBoundGroups ? [botId, botId] : [botId]
+    const rows = this.db.prepare(
+      `SELECT * FROM chat_topic_boards ${botId ? where : ''} ORDER BY updated_at_ms DESC`,
+    ).all(...(botId ? params : [])) as unknown as ChatTopicBoardRow[]
     return rows.map(hydrateBoardRow)
   }
 
@@ -141,6 +144,8 @@ export class TopicBoardRepo {
     if (!chatId || !botId) return undefined
 
     const existing = this.getBoard(chatId)
+    // Tab writes, error records and card callbacks are metadata, never a handoff.
+    const ownerId = existing && input.boardMessageId === undefined ? existing.botId : botId
     const nowMs = Math.floor(input.updatedAtMs ?? Date.now())
     const boardMessageId = normalizeNullableString(input.boardMessageId, existing?.boardMessageId)
     const boardCreatedAtMs = normalizeNullableNumber(
@@ -158,10 +163,14 @@ export class TopicBoardRepo {
         `INSERT INTO chat_topic_boards (
            chat_id, bot_id, board_message_id, board_created_at_ms,
            pinned_mode, chat_tab_id, chat_tab_url,
-           last_synced_at_ms, last_error, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           last_synced_at_ms, last_error, updated_at_ms, board_sender_bot_id, board_sender_app_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT lark_app_id FROM bots WHERE id = ?)))
          ON CONFLICT(chat_id) DO UPDATE SET
            bot_id = excluded.bot_id,
+           board_sender_bot_id = CASE WHEN board_message_id IS excluded.board_message_id
+             THEN board_sender_bot_id ELSE excluded.board_sender_bot_id END,
+           board_sender_app_id = CASE WHEN board_message_id IS excluded.board_message_id
+             THEN board_sender_app_id ELSE excluded.board_sender_app_id END,
            board_message_id = excluded.board_message_id,
            board_created_at_ms = excluded.board_created_at_ms,
            pinned_mode = excluded.pinned_mode,
@@ -173,7 +182,7 @@ export class TopicBoardRepo {
       )
       .run(
         chatId,
-        botId,
+        ownerId,
         boardMessageId,
         boardCreatedAtMs,
         pinnedMode,
@@ -182,6 +191,9 @@ export class TopicBoardRepo {
         lastSyncedAtMs,
         lastError,
         nowMs,
+        boardMessageId ? botId : null,
+        input.senderAppId ?? null,
+        boardMessageId ? botId : null,
       )
     return this.getBoard(chatId)
   }
@@ -191,6 +203,7 @@ export class TopicBoardRepo {
     input: {
       readonly botId: string
       readonly boardMessageId: string
+      readonly senderAppId?: string
       readonly boardCreatedAtMs: number
       readonly pinnedMode: TopicBoardPinnedMode
       readonly lastSyncedAtMs?: number
@@ -203,6 +216,7 @@ export class TopicBoardRepo {
       chatId: rawChatId,
       botId: input.botId,
       boardMessageId: input.boardMessageId,
+      senderAppId: input.senderAppId,
       boardCreatedAtMs: input.boardCreatedAtMs,
       pinnedMode: input.pinnedMode,
       lastSyncedAtMs: input.lastSyncedAtMs ?? nowMs,
