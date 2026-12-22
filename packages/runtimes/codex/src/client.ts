@@ -15,6 +15,8 @@ import {
   mapApprovalResponse,
   parseModelList,
   sandboxPolicyForTurn,
+  threadEffortOverride,
+  type ThreadEffortOverride,
 } from './protocol-helpers.js'
 import { CodexStdioTransport, resolveSafeCwd } from './stdio-transport.js'
 import type {
@@ -165,6 +167,7 @@ export class CodexRuntimeClient {
   private readonly lastObservedTotalUsageByThread = new Map<string, CodexTokenUsage>()
   private readonly activeChildTurns = new Map<string, string>()
   private pendingTurnSelection?: { readonly model?: string; readonly reasoningEffort?: string }
+  private threadEffort?: ThreadEffortOverride
   private activeTurn?: ActiveTurnState
 
   constructor(options: CodexRuntimeOptions) {
@@ -264,6 +267,7 @@ export class CodexRuntimeClient {
           this.resetThreadState()
         }
         this.currentThreadId = nextThreadId
+        this.threadEffort = threadEffortOverride(res)
         if (typeof options.enableMultiAgentV2 === 'boolean') {
           this.multiAgentV2Enabled = options.enableMultiAgentV2
         }
@@ -320,6 +324,7 @@ export class CodexRuntimeClient {
     if (!threadId) throw new Error(`${this.label} thread/start returned no thread.id`)
     this.resetThreadState()
     this.currentThreadId = threadId
+    this.threadEffort = threadEffortOverride(res, options.reasoningEffort)
     if (typeof options.enableMultiAgentV2 === 'boolean') {
       this.multiAgentV2Enabled = options.enableMultiAgentV2
     }
@@ -347,7 +352,8 @@ export class CodexRuntimeClient {
     handlers: CodexTurnHandlers = {},
     signal?: AbortSignal,
   ): Promise<CodexTurnResult> {
-    if (!this.currentThreadId) {
+    const threadId = this.currentThreadId
+    if (!threadId) {
       throw new Error('CodexRuntimeClient.runTurn called before startOrResume()')
     }
     if (this.activeTurn) {
@@ -465,42 +471,97 @@ export class CodexRuntimeClient {
       this.activeTurn = state
       armIdleTimer()
 
-      const inputBlocks = buildCodexInputBlocks(input)
-
-      const sandboxPolicy = sandboxPolicyForTurn(input.sandbox)
-      const pendingSelection = this.pendingTurnSelection
-      this.pendingTurnSelection = undefined
-      const effectiveModel = input.model ?? pendingSelection?.model
-      const effectiveEffort = input.reasoningEffort ?? pendingSelection?.reasoningEffort
-      const params: Record<string, unknown> = {
-        threadId: this.currentThreadId,
-        input: inputBlocks,
-        cwd: this.cwd,
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-        ...(input.approvalPolicy ? { approvalPolicy: input.approvalPolicy } : {}),
-        ...(sandboxPolicy ? { sandboxPolicy } : {}),
-      }
-
-      this.request('turn/start', params)
-        .then((res) => {
-          const nativeId = (res as { turn?: { id?: string } } | undefined)?.turn?.id
-          if (this.activeTurn === state) {
-            if (nativeId) {
-              const wasUnset = !state.nativeTurnId
-              state.nativeTurnId = nativeId
-              state.resolveNativeTurnId(nativeId)
-              if (wasUnset && state.cancelRequested) {
-                void this.interruptActiveTurn()
-              }
-            }
-            state.touchActivity('turn/start')
-          }
-        })
-        .catch((err: unknown) => {
-          fail(err instanceof Error ? err : new Error(String(err)))
-        })
+      this.sendTurnStart(threadId, input, state).catch((err: unknown) => {
+        if (state.cancelRequested && err === turnAbort.signal.reason) {
+          settle({ text: '', status: 'interrupted' })
+          return
+        }
+        fail(err instanceof Error ? err : new Error(String(err)))
+      })
     })
+  }
+
+  /** Rejoin the loaded thread without mutating its config or fetching turn history. */
+  private async readCollaborationMode(threadId: string, signal: AbortSignal): Promise<void> {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.requestTimeoutMs)])
+    let cancel: (() => void) | undefined
+    const snapshot = await this.dispatcher
+      .sendManagedRequest('thread/resume', { threadId, excludeTurns: true }, (ctx) => {
+        cancel = () => ctx.fail(deadline.reason)
+        deadline.addEventListener('abort', cancel, { once: true })
+      })
+      .finally(() => {
+        if (cancel) deadline.removeEventListener('abort', cancel)
+      })
+    signal.throwIfAborted()
+    const resumed = asRecord(snapshot)
+    if (this.currentThreadId !== threadId || asRecord(resumed?.thread)?.id !== threadId) {
+      throw new Error('Codex returned a different thread while reading collaboration mode')
+    }
+    // An intervening settings notification takes precedence over the snapshot.
+    if (this.threadEffort !== 'read-mode') return
+    const current = threadEffortOverride(snapshot)
+    if (current === 'read-mode' || (!current && resumed?.reasoningEffort !== null)) {
+      throw new Error('Codex did not report the collaboration mode needed to clear reasoning effort')
+    }
+    this.threadEffort = current
+  }
+
+  private async sendTurnStart(
+    threadId: string,
+    input: CodexTurnInput,
+    state: ActiveTurnState,
+  ): Promise<void> {
+    const { signal } = state.abortController
+    const pending = this.pendingTurnSelection
+    const model = input.model ?? pending?.model
+    const effort = input.reasoningEffortDisabled
+      ? undefined
+      : input.reasoningEffort ?? pending?.reasoningEffort
+    if (input.reasoningEffortDisabled && this.threadEffort === 'read-mode') {
+      await this.readCollaborationMode(threadId, signal)
+      signal.throwIfAborted()
+    }
+
+    // Top-level effort: null inherits the old setting. Only the full mode can clear it.
+    const previous = input.reasoningEffortDisabled ? this.threadEffort : undefined
+    const collaborationMode = previous && previous !== 'read-mode'
+      ? {
+          ...previous,
+          settings: {
+            ...previous.settings,
+            model: model ?? previous.settings.model,
+            reasoning_effort: null,
+          },
+        }
+      : undefined
+    const sandboxPolicy = sandboxPolicyForTurn(input.sandbox)
+    if (effort) this.threadEffort = 'read-mode'
+    if (!collaborationMode) this.pendingTurnSelection = undefined
+    const response = await this.request('turn/start', {
+      threadId,
+      input: buildCodexInputBlocks(input),
+      cwd: this.cwd,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(collaborationMode ? { collaborationMode } : {}),
+      ...(input.approvalPolicy ? { approvalPolicy: input.approvalPolicy } : {}),
+      ...(sandboxPolicy ? { sandboxPolicy } : {}),
+    })
+    if (collaborationMode && this.pendingTurnSelection === pending) this.pendingTurnSelection = undefined
+    if (collaborationMode && this.threadEffort === previous) this.threadEffort = undefined
+    if (this.activeTurn !== state) return
+    this.recordNativeTurnId(state, response)
+    state.touchActivity('turn/start')
+  }
+
+  private recordNativeTurnId(turn: ActiveTurnState, payload: unknown): void {
+    const id = asString(asRecord(asRecord(payload)?.turn)?.id)
+    if (!id) return
+    const wasUnset = !turn.nativeTurnId
+    turn.nativeTurnId = id
+    turn.resolveNativeTurnId(id)
+    if (wasUnset && turn.cancelRequested) void this.interruptActiveTurn()
   }
 
   /**
@@ -810,10 +871,17 @@ export class CodexRuntimeClient {
   }
 
   private handleNotification(method: string, params: unknown): void {
+    const incomingThreadId = extractCodexNotificationThreadId(params)
+    if (method === 'thread/settings/updated') {
+      const settings = asRecord(asRecord(params)?.threadSettings)
+      if (settings && incomingThreadId && incomingThreadId === this.currentThreadId) {
+        this.threadEffort = threadEffortOverride(settings)
+      }
+      return
+    }
     const turn = this.activeTurn
     if (!turn) return
 
-    const incomingThreadId = extractCodexNotificationThreadId(params)
     const isChildThread = this.isKnownChildThread(incomingThreadId)
     if (
       incomingThreadId &&
@@ -902,15 +970,7 @@ export class CodexRuntimeClient {
     }
 
     if (method === 'turn/started') {
-      const nativeId = (params as { turn?: { id?: string } } | undefined)?.turn?.id
-      if (nativeId) {
-        const wasUnset = !turn.nativeTurnId
-        turn.nativeTurnId = nativeId
-        turn.resolveNativeTurnId(nativeId)
-        if (wasUnset && turn.cancelRequested) {
-          void this.interruptActiveTurn()
-        }
-      }
+      this.recordNativeTurnId(turn, params)
       return
     }
 
@@ -1096,6 +1156,7 @@ export class CodexRuntimeClient {
 
   private resetThreadState(): void {
     this.multiAgentV2Enabled = false
+    this.threadEffort = undefined
     this.knownChildThreadIds.clear()
     this.lastObservedTotalUsageByThread.clear()
     this.activeChildTurns.clear()

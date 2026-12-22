@@ -239,6 +239,7 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
         text,
         ...(images.length > 0 ? { images } : {}),
         ...(request.modelChangedSinceStart ? { model: request.model } : {}),
+        ...(request.reasoningEffortDisabled ? { reasoningEffortDisabled: true } : {}),
         ...(request.modelChangedSinceStart && request.reasoningEffort
           ? { reasoningEffort: request.reasoningEffort }
           : {}),

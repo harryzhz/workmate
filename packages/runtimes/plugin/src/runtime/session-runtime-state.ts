@@ -163,6 +163,7 @@ export interface ResolvedSessionRuntimeSelection {
     readonly provider: string
     readonly model: string
     readonly reasoningEffort?: string
+    readonly reasoningEffortDisabled?: true
   }
 }
 
@@ -229,9 +230,12 @@ export async function resolveSessionRuntimeSelection(
     model: activeRuntime.defaultModel,
   }
 
+  const disabled =
+    isCodexGptModel(baseRuntimeId, selection.model) &&
+    catalog?.find((m) => m.id === selection.model)?.reasoningEfforts?.length === 0
   return {
     baseRuntimeId,
     ...(activeProfile ? { activeProfile } : {}),
-    selection,
+    selection: disabled ? { ...selection, reasoningEffortDisabled: true } : selection,
   }
 }

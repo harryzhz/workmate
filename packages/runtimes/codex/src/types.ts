@@ -26,6 +26,8 @@ export interface CodexTurnInput {
   readonly images?: readonly { readonly url?: string; readonly path?: string }[]
   readonly model?: string
   readonly reasoningEffort?: string
+  /** Only an explicit empty effort list disables a previous thread override. */
+  readonly reasoningEffortDisabled?: boolean
   readonly approvalPolicy?: CodexApprovalPolicy
   readonly sandbox?: CodexSandboxMode
   /** Optional per-turn inactivity timeout (ms) overriding the client default (`<= 0` disables). */

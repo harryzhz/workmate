@@ -1,3 +1,4 @@
+import { asRecord, asString } from '@workmate/runtime-shared-stdio'
 import type { CodexApprovalDecision, CodexModelInfo, CodexSandboxMode } from './types.js'
 
 export function extractCodexNotificationThreadId(params: unknown): string | undefined {
@@ -20,6 +21,40 @@ export function extractCodexNotificationThreadId(params: unknown): string | unde
       : undefined
   if (typeof thread?.id === 'string' && thread.id.trim()) return thread.id.trim()
   return undefined
+}
+
+// thread/start can report an effort without the current collaboration mode.
+// Rejoin that same thread only if a later turn needs to clear the override.
+export type ThreadEffortOverride = 'read-mode' | {
+  readonly mode: string
+  readonly settings: { readonly model: string; readonly developer_instructions: string | null }
+}
+
+export function threadEffortOverride(
+  response: unknown,
+  requestedEffort?: string,
+): ThreadEffortOverride | undefined {
+  const data = asRecord(response)
+  const collaboration = asRecord(data?.collaborationMode)
+  const settings = asRecord(collaboration?.settings)
+  const effort =
+    settings?.reasoning_effort ??
+    data?.reasoningEffort ??
+    data?.effort ??
+    asRecord(data?.thread)?.reasoningEffort ??
+    requestedEffort
+  if (!asString(effort)) return undefined
+  const mode = asString(collaboration?.mode)
+  const model = asString(settings?.model)
+  const instructions = settings?.developer_instructions
+  if (!mode || !model || (instructions !== null && typeof instructions !== 'string')) {
+    return 'read-mode'
+  }
+  return {
+    ...collaboration,
+    mode,
+    settings: { ...settings, model, developer_instructions: instructions },
+  }
 }
 
 export function sandboxPolicyForTurn(sandbox?: CodexSandboxMode): Record<string, unknown> | undefined {

@@ -250,6 +250,8 @@ export interface ExternalTurnRequest {
   readonly messages: readonly UserMessage[]
   readonly model: string
   readonly reasoningEffort?: string
+  /** Only an explicit empty effort list disables a previous thread override. */
+  readonly reasoningEffortDisabled?: boolean
   readonly modelChangedSinceStart: boolean
   /** Set when this turn runs in Swarm / Agent Team mode (`'one-shot'` or `'session'`). */
   readonly swarmMode?: ExternalTurnSwarmMode
