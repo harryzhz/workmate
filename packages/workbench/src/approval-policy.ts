@@ -88,6 +88,7 @@ export interface FeishuApprovalServiceHost {
     openId: string,
   ) => Promise<string | undefined>
   readonly onInteractionPending?: (input: {
+    readonly interactionId: string
     readonly sessionId: string
     readonly botId: string
     readonly chatId: string
@@ -96,6 +97,7 @@ export interface FeishuApprovalServiceHost {
     readonly kind: 'approval' | 'ask_user'
   }) => void
   readonly onInteractionSettled?: (input: {
+    readonly interactionId: string
     readonly sessionId: string
     readonly botId: string
     readonly chatId: string

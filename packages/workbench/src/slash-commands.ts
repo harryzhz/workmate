@@ -26,6 +26,7 @@ import {
   setSessionTeamModeEnabled,
 } from './swarm-mode.js'
 import { handleTopicSlashCommand, syncTopicOnCloseCommand } from './topics/topic-commands.js'
+import type { NativeTopicService } from './topics/native-topic-service.js'
 import type { TopicBoardService } from './topics/topic-board-service.js'
 import type { TopicService } from './topics/topic-service.js'
 import type { LarkSessionBinding } from './types.js'
@@ -37,6 +38,7 @@ export interface SlashCommandHost {
   readonly runtimes: RuntimeCatalog
   readonly identity?: MemberIdentityService
   readonly topics?: TopicService
+  readonly nativeTopics?: NativeTopicService
   readonly topicBoard?: TopicBoardService
   readonly shutdownSignal?: AbortSignal
   unbindRoute(routeKey: string, options?: { archive?: boolean }): Promise<boolean>
@@ -117,6 +119,9 @@ const GROUP_HELP_TEXT = [
   '/close - 关闭并归档当前会话（群话题同步标为已完成）',
   '/title [新标题] - 查看或修改当前群话题短标题',
   '/tasks（或 /topics） [关键词|active|waiting|done|all|pin|unpin|tab|untab] - 查看任务清单，或开关群顶动态看板与群顶栏标签页',
+  '/tasks native [off] - 管理员开启或重新同步本群只读飞书清单，off 停止同步并保留数据',
+  '/tasks native retry <确认码> - 仅在管理员核实飞书未创建后重新尝试',
+  '/tasks native not-applied <确认码> - 仅在日志证实负责人变更被拒绝或未发出后恢复',
   '/tasks pin（或 /board） - 将动态任务看板加入群 Pin，重复执行可刷新原卡并恢复 Pin',
   '/tasks unpin - 停止更新并取消看板消息 Pin，群置顶需管理员核对后手动取消',
   '/summary - 生成当前群话题的结构化回顾卡片（不污染主会话）',
@@ -387,9 +392,36 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       await reply(existed ? '已归档当前会话，下一条消息将开启新会话。' : '当前没有活跃会话。')
       return
     }
+    case 'tasks': {
+      const args = command.args.trim().toLowerCase()
+      const retry = /^native\s+(retry|not-applied)\s+([a-f0-9]{12})$/.exec(args)
+      if (!retry && /^native\s+(?:retry|not-applied)(?:\s|$)/.test(args)) {
+        await reply('确认码无效，请发送 /tasks native 重新核对。')
+        return
+      }
+      if (!retry && !/^native(?:\s+off)?$/.test(args)) {
+        await handleTopicSlashCommand(host, input, binding)
+        return
+      }
+      if (!isGroupChat || !input.chatId || input.senderType !== 'user') {
+        await reply('仅限群内人类管理员操作原生任务清单。')
+        return
+      }
+      const saved = host.store.getBot(bot.id)
+      if (!saved?.enabled || saved.larkAppId !== bot.larkAppId || !host.nativeTopics) {
+        await reply('原生清单服务或连接尚未就绪，请稍后重试。')
+        return
+      }
+      const denied = validateGroupAdminAction(saved, input, {
+        actionLabel: '管理本群的原生任务清单', consoleHintTarget: '数字伙伴管理员',
+      })
+      await reply(denied ?? await host.nativeTopics.command(input.chatId, saved.id, args.endsWith('off'), retry ? {
+        kind: retry[1] === 'retry' ? 'create' : 'not-applied', code: retry[2]!,
+      } : undefined))
+      return
+    }
     case 'title':
     case 'done':
-    case 'tasks':
     case 'topics':
     case 'board':
     case 'summary':

@@ -187,6 +187,11 @@ export function resolveCanonicalTopicAnchor(input: {
 export class TopicService {
   private readonly listeners = new Set<(event: TopicChangeEvent) => void>()
   private readonly reactionQueues = new Map<string, Promise<void>>()
+  // One entry per live approval/question. Settlement releases the exact key,
+  // even if another session has since become the latest one for this topic.
+  private readonly pendingTopics = new Map<string, {
+    chatId: string; topicAnchor: string; sessionId: string
+  }>()
   private disposed = false
 
   constructor(private readonly host: TopicServiceHost) {}
@@ -195,6 +200,7 @@ export class TopicService {
     this.disposed = true
     this.listeners.clear()
     this.reactionQueues.clear()
+    this.pendingTopics.clear()
   }
 
   onTopicChanged(listener: (event: TopicChangeEvent) => void): () => void {
@@ -394,11 +400,16 @@ export class TopicService {
     return derived || undefined
   }
 
-  /**
-   * Re-opens an existing `waiting` or `done` group topic back to `active` when a
-   * human posts a follow-up message in that topic. Never creates new rows on inbound
-   * so silent listener messages cannot pollute `chat_topics`.
-   */
+  private hasPending(chatId: string, topicAnchor: string): boolean {
+    for (const [key, pending] of this.pendingTopics) {
+      if (pending.chatId !== chatId || pending.topicAnchor !== topicAnchor) continue
+      if (this.host.hasPendingInteractionForSession?.(pending.sessionId) !== false) return true
+      this.pendingTopics.delete(key)
+    }
+    return false
+  }
+
+  /** Only a new, routed human message can implicitly reopen a completed topic. */
   async onHumanMessageInbound(input: {
     readonly msg: InboundLarkMessage
     readonly sessionMode?: GroupSessionMode
@@ -432,21 +443,23 @@ export class TopicService {
       ...(anchorInfo?.topicAnchor ? { topicAnchor: anchorInfo.topicAnchor } : {}),
       ...(anchorInfo?.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
       ...(anchorInfo?.threadId ? { threadId: anchorInfo.threadId } : {}),
-      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(!anchorInfo && input.sessionId ? { sessionId: input.sessionId } : {}),
     })
     if (!existing || existing.status === 'active') return existing
 
+    if (existing.status === 'done' && (
+      !Number.isFinite(msg.createTimeMs) ||
+      msg.createTimeMs <= (existing.closedAtMs ?? existing.updatedAtMs)
+    )) return existing
+    const waiting = this.hasPending(existing.chatId, existing.topicAnchor)
+    if (existing.status === 'waiting' && waiting) return existing
     const previousStatus = existing.status
     const nowMs = Date.now()
     let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
-      'active',
-      {
-        reason: 'user_followup',
-        updatedAtMs: nowMs,
-        closedAtMs: null,
-      },
+      waiting ? 'waiting' : 'active',
+      { reason: waiting ? 'pending_interaction' : 'user_followup', updatedAtMs: nowMs, closedAtMs: null },
     )
     if (!updated) return undefined
     updated = this.ensureLiveTopicOwner(updated, msg.botId)
@@ -516,7 +529,9 @@ export class TopicService {
       topicAnchor: anchorInfo.topicAnchor,
       ...(anchorInfo.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
       ...(anchorInfo.threadId ? { threadId: anchorInfo.threadId } : {}),
-      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      // Coalesced follow-ups can have a reply-specific root in the receipt.
+      // Never use a session fallback across explicit inbound threads.
+      ...(!msg.threadId && input.sessionId ? { sessionId: input.sessionId } : {}),
     })
 
     const ownerBotId =
@@ -528,10 +543,13 @@ export class TopicService {
         : deriveHeuristicTopicTitle(input.userText || msg.text, {
             hasImages: msg.imageKeys.length > 0,
           })
-    const hasPendingInteraction = Boolean(
-      input.sessionId && this.host.hasPendingInteractionForSession?.(input.sessionId),
+    const hasPendingInteraction = this.hasPending(
+      msg.chatId, existing?.topicAnchor ?? anchorInfo.topicAnchor,
     )
-    const targetStatus: TopicStatus = hasPendingInteraction ? 'waiting' : 'active'
+    // A delivery acknowledges an earlier turn. The inbound event owns reopening.
+    const targetStatus: TopicStatus = existing?.status === 'done'
+      ? 'done'
+      : hasPendingInteraction ? 'waiting' : 'active'
 
     const creatorOpenId =
       msg.senderType === 'user' ? msg.senderOpenId : input.originHumanOpenId
@@ -548,7 +566,7 @@ export class TopicService {
       ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
       ...(heuristicTitle ? { title: heuristicTitle, titleSource: 'heuristic' } : {}),
       status: targetStatus,
-      statusReason: hasPendingInteraction ? 'pending_interaction' : null,
+      ...(targetStatus === 'done' ? {} : { statusReason: hasPendingInteraction ? 'pending_interaction' : null }),
       ...(creatorOpenId ? { creatorOpenId } : {}),
       ...(creatorName ? { creatorName } : {}),
       lastActorBotId: bot.id,
@@ -742,6 +760,7 @@ export class TopicService {
    * cleanly replaces `OnIt` instead of stacking two reactions.
    */
   async markWaitingBySession(input: {
+    readonly interactionId?: string
     readonly sessionId: string
     readonly botId?: string
     readonly chatId: string
@@ -753,9 +772,16 @@ export class TopicService {
     if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
     const { execTurn, turnAnchor, existing } = this.resolveTopicForSessionInteraction(input)
 
-    if (!existing) {
-      return await this.createWaitingTopicForFirstTurn(input, execTurn, turnAnchor)
+    const key = input.interactionId ?? input.sessionId
+    const remember = (topic: ChatTopicRecord) => {
+      this.pendingTopics.set(key, {
+        chatId: topic.chatId, topicAnchor: topic.topicAnchor, sessionId: input.sessionId,
+      })
     }
+    if (!existing) {
+      return await this.createWaitingTopicForFirstTurn(input, execTurn, turnAnchor, remember)
+    }
+    remember(existing)
     if (existing.status === 'done') return existing
     if (existing.status === 'waiting') {
       const healed = this.ensureLiveTopicOwner(existing, input.botId)
@@ -797,6 +823,7 @@ export class TopicService {
     },
     execTurn: TopicExecutingTurnLike | undefined,
     precomputedAnchor: ResolvedTopicAnchorInfo | undefined,
+    remember: (topic: ChatTopicRecord) => void,
   ): Promise<ChatTopicRecord | undefined> {
     const binding = this.host.store.getBindingBySessionId?.(input.sessionId)
     const botId = input.botId?.trim() || execTurn?.botId?.trim() || binding?.botId?.trim() || ''
@@ -856,6 +883,7 @@ export class TopicService {
       nowMs,
     })
     if (!saved) return undefined
+    remember(saved)
     saved = this.ensureLiveTopicOwner(saved, botId)
 
     // Claim any same-owner in-flight received reaction on the root message before syncing
@@ -924,7 +952,7 @@ export class TopicService {
         ? { rootMessageId: turnAnchor?.rootMessageId ?? input.replyToMessageId }
         : {}),
       ...(turnAnchor?.threadId ? { threadId: turnAnchor.threadId } : {}),
-      sessionId: input.sessionId,
+      ...(!turnAnchor && !input.replyToMessageId ? { sessionId: input.sessionId } : {}),
     })
     return { execTurn, turnAnchor, existing }
   }
@@ -934,6 +962,7 @@ export class TopicService {
    * approvals/questions on its session have settled.
    */
   async markActiveAfterInteractionBySession(input: {
+    readonly interactionId?: string
     readonly sessionId: string
     readonly chatId: string
     readonly chatType?: string
@@ -941,11 +970,17 @@ export class TopicService {
   }): Promise<ChatTopicRecord | undefined> {
     if (this.disposed || this.host.isDisposed?.()) return undefined
     if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
-    if (this.host.hasPendingInteractionForSession?.(input.sessionId)) {
-      return undefined
-    }
-    const { existing } = this.resolveTopicForSessionInteraction(input)
+    const key = input.interactionId ?? input.sessionId
+    const pending = this.pendingTopics.get(key)
+    if (input.interactionId && !pending) return undefined
+    if (pending && (pending.chatId !== input.chatId || pending.sessionId !== input.sessionId)) return undefined
+    if (!input.interactionId && this.host.hasPendingInteractionForSession?.(input.sessionId)) return undefined
+    this.pendingTopics.delete(key)
+    const existing = pending
+      ? this.host.store.topicRepo.getTopic(pending.chatId, pending.topicAnchor)
+      : this.resolveTopicForSessionInteraction(input).existing
     if (!existing || existing.status !== 'waiting') return existing
+    if (this.hasPending(input.chatId, existing.topicAnchor)) return existing
 
     const nowMs = Date.now()
     let updated = this.host.store.topicRepo.updateStatus(
@@ -1036,7 +1071,7 @@ export class TopicService {
   }
 
   /**
-   * Reopens a `done` group topic back to `active` (`OnIt`), clearing `closed_at_ms`
+   * Reopens a completed topic, retaining any live interactions and clearing `closed_at_ms`
    * and emitting a `status_changed` event for board/UI subscribers.
    */
   async reopenTopic(input: {
@@ -1060,13 +1095,14 @@ export class TopicService {
       return healed
     }
 
+    const waiting = this.hasPending(existing.chatId, existing.topicAnchor)
     const nowMs = Date.now()
     let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
-      'active',
+      waiting ? 'waiting' : 'active',
       {
-        reason: input.reason ?? 'reopened',
+        reason: waiting ? 'pending_interaction' : input.reason ?? 'reopened',
         updatedAtMs: nowMs,
         closedAtMs: null,
       },

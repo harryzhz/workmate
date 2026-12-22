@@ -1134,11 +1134,10 @@ export class TopicBoardService {
         topicAnchor,
         reason: 'board_done',
       })
-      if (updated) {
-        await this.host.unbindTopicSession?.(updated).catch(() => {
-          // Best-effort archive of any active session bound to the completed topic.
-        })
-      }
+      if (updated?.status !== 'done') return { toast: '保存完成状态失败，请稍后重试', toastType: 'error' }
+      await this.host.unbindTopicSession?.(updated).catch(() => {
+        // Best-effort archive of any active session bound to the completed topic.
+      })
       toastType = 'success'
       toastContent = '已标记为已完成'
     } else if (op === 'reopen') {

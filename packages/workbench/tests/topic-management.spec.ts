@@ -161,7 +161,7 @@ describe('Migration 030 & TopicRepo', () => {
     const store = new LarkBridgeStore(dir)
     try {
       const stats = store.getStorageStats()
-      expect(stats.schemaVersion).toBe(36)
+      expect(stats.schemaVersion).toBe(40)
       expect(stats.tableCounts.chat_topics).toBe(0)
       const indexes = store.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'chat_topics'")
@@ -445,6 +445,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       const reopened = await service.onHumanMessageInbound({
         msg: makeGroupMsg({
           messageId: 'om_followup_1',
+          createTimeMs: Date.now() + 1,
           rootId: 'om_root_1',
           threadId: 'omt_thread_1',
           text: '顺便再看下另一个用例',
@@ -859,6 +860,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       await service.onHumanMessageInbound({
         msg: makeGroupMsg({
           messageId: 'om_reopen_1',
+          createTimeMs: Date.now() + 1,
           rootId: 'om_root_1',
           threadId: 'omt_thread_1',
         }),
@@ -1532,6 +1534,106 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
     } finally {
       service.dispose()
       store.close()
+    }
+  })
+})
+
+describe('topic state across human follow-ups, approvals and delayed deliveries', () => {
+  function setup() {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = store.upsertBot(makeBot({ topicStatusReaction: false }))
+    const ctx = createMockContext()
+    const topics = new TopicService({ ctx, store, getTransport: () => undefined })
+    const chatId = 'oc_team'
+    const rootId = 'om_original'
+    const threadId = 'omt_original'
+    const target = { chatId, botId: bot.id, topicAnchor: rootId }
+    const origin = { chatId, botId: bot.id, chatType: 'group', replyToMessageId: rootId } as const
+    const msg = makeGroupMsg({ chatId, rootId, threadId })
+    const deliver = (sessionId: string, senderType: 'user' | 'bot' = 'user') =>
+      topics.recordReplyDelivery({
+        bot, msg: { ...msg, senderType }, sessionMode: 'thread', replyMode: 'new-topic',
+        sessionId, sent: { messageId: 'om_reply', rootId, threadId },
+      })
+    const follow = (time: number) => topics.onHumanMessageInbound({
+      msg: { ...msg, messageId: 'om_follow', createTimeMs: time }, sessionMode: 'thread',
+    })
+    const read = () => store.topicRepo.getTopic(chatId, rootId)
+    const close = () => { topics.dispose(); store.close() }
+    return { store, topics, ctx, bot, origin, deliver, target, follow, read, close }
+  }
+
+  it('keeps completion time and reason through delayed replies, replay and late settlement', async () => {
+    const app = setup()
+    const wait = { ...app.origin, sessionId: 'original', interactionId: 'approval' }
+    try {
+      await app.deliver('original')
+      await app.topics.markWaitingBySession({ ...wait, reason: 'approval' })
+      const done = await app.topics.markDone({ ...app.target, reason: 'board_done' })
+      await app.deliver('original')
+      await app.deliver('peer', 'bot')
+      await app.follow(done!.closedAtMs! - 1)
+      await app.topics.markActiveAfterInteractionBySession(wait)
+      expect(app.read()).toMatchObject({ status: 'done', statusReason: 'board_done', closedAtMs: done!.closedAtMs })
+      await app.follow(done!.closedAtMs! + 1)
+      expect(app.read()?.status).toBe('active')
+      expect(app.read()?.closedAtMs).toBeUndefined()
+    } finally {
+      app.close()
+    }
+  })
+
+  it('waits for both sessions and keeps simultaneous questions on a different topic separate', async () => {
+    const app = setup()
+    const first = { ...app.origin, sessionId: 'original', interactionId: 'approval' }
+    const second = { ...app.origin, sessionId: 'peer', interactionId: 'question' }
+    const other = { ...second, interactionId: 'other-question', replyToMessageId: 'om_other' }
+    try {
+      await app.deliver('original')
+      await app.topics.markWaitingBySession({ ...first, reason: 'approval' })
+      await app.follow(Date.now() + 1)
+      await app.deliver('peer', 'bot')
+      expect(app.read()?.status).toBe('waiting')
+      await app.topics.markWaitingBySession({ ...second, reason: 'ask_user' })
+      app.store.topicRepo.upsertTopic({
+        chatId: other.chatId, topicAnchor: other.replyToMessageId, ownerBotId: app.bot.id,
+        latestSessionId: second.sessionId, title: '独立话题',
+      })
+      await app.topics.markWaitingBySession({ ...other, reason: 'ask_user' })
+      await app.topics.markActiveAfterInteractionBySession(first)
+      expect(app.read()?.status).toBe('waiting')
+      await app.topics.markDone(app.target)
+      await app.topics.reopenTopic(app.target)
+      expect(app.read()?.status).toBe('waiting')
+      await app.topics.markActiveAfterInteractionBySession(second)
+      expect(app.read()?.status).toBe('active')
+      await app.deliver('peer', 'bot')
+      expect(app.read()?.status).toBe('active')
+      expect(app.store.topicRepo.getTopic(other.chatId, other.replyToMessageId)?.status).toBe('waiting')
+      await app.topics.markActiveAfterInteractionBySession(other)
+      expect(app.store.topicRepo.getTopic(other.chatId, other.replyToMessageId)?.status).toBe('active')
+    } finally {
+      app.close()
+    }
+  })
+
+  it('does not archive or confirm /done when SQLite rejects the status change', async () => {
+    const app = setup()
+    try {
+      await app.deliver('original')
+      app.store.db.exec("CREATE TRIGGER deny_done BEFORE UPDATE OF status ON chat_topics BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+      const unbindRoute = vi.fn()
+      const reply = vi.fn(async (_text: string) => {})
+      await handleSlashCommand({ ...app, unbindRoute } as unknown as SlashCommandHost, {
+        bot: app.bot, chatType: 'group', chatId: app.target.chatId, messageId: 'om_command',
+        rootId: app.target.topicAnchor, threadId: 'omt_original', command: { name: 'done', args: '' },
+        routeKey: 'group:thread', workingDir: '.', workspaceName: 'demo', reply,
+      })
+      expect(reply).toHaveBeenCalledWith(expect.stringContaining('保存话题完成状态失败'))
+      expect(unbindRoute).not.toHaveBeenCalled()
+      expect(app.read()?.status).toBe('active')
+    } finally {
+      app.close()
     }
   })
 })

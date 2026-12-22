@@ -1,3 +1,4 @@
+import { LarkNativeTasks } from './native-tasks.js'
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
 import {
@@ -1311,6 +1312,10 @@ export class LarkBotTransport {
         `patchMessageCard(${messageId}) failed: ${err instanceof Error ? err.message : String(err)}`,
       )
     }
+  }
+
+  nativeTasks(signal: AbortSignal, check: () => void): LarkNativeTasks {
+    return new LarkNativeTasks(this.client, signal, check)
   }
 
   async pinMessage(messageId: string): Promise<void> {
