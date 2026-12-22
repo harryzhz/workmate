@@ -162,6 +162,29 @@ export class RuntimeRepo {
     return this.hydrateBinding(row, aliases)
   }
 
+  // Match the viewer's managed session → binding → reminder precedence in one
+  // bounded query. Ambiguous ownership at the same priority grants no link.
+  boardSessionOwners(ids: readonly string[], chatId: string): Map<string, string> {
+    if (!ids.length) return new Map()
+    const rows = this.db.prepare(`
+      WITH requested(sid) AS (SELECT DISTINCT value FROM json_each(?)),
+      owners(sid, bot, chat, priority) AS (
+        SELECT session_id, bot_id, chat_id, 1 FROM managed_sessions WHERE session_id IN requested
+        UNION ALL
+        SELECT session_id, bot_id, chat_id, 2 FROM session_bindings WHERE session_id IN requested
+        UNION ALL
+        SELECT json_extract(payload_json, '$.lastSessionId'), bot_id, json_extract(payload_json, '$.origin.chatId'), 3
+        FROM reminders WHERE json_extract(payload_json, '$.lastSessionId') IN requested
+      ), ranked AS (
+        SELECT *, min(priority) OVER (PARTITION BY sid) AS first_choice FROM owners
+      )
+      SELECT sid, min(bot) AS bot FROM ranked
+      WHERE priority = first_choice AND NOT EXISTS (SELECT 1 FROM dream_sessions WHERE session_id = sid)
+      GROUP BY sid HAVING min(chat IS ?) = 1 AND count(DISTINCT bot) = 1
+    `).all(JSON.stringify(ids), chatId) as Array<{ sid: string; bot: string }>
+    return new Map(rows.map(({ sid, bot }) => [sid, bot]))
+  }
+
   getBindingBySessionId(sessionId: string): LarkSessionBinding | undefined {
     const row = this.db
       .prepare('SELECT * FROM session_bindings WHERE session_id = ? LIMIT 1')

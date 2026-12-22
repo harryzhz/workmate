@@ -11,6 +11,7 @@ import { handleSlashCommand } from '../src/slash-commands.js'
 import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 import { BridgeDatabase, DB_FILENAME } from '../src/storage/database.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { TopicBoardViewerService } from '../src/topics/topic-board-viewer.js'
 import { TopicBoardService } from '../src/topics/topic-board-service.js'
 import { TopicService } from '../src/topics/topic-service.js'
 
@@ -76,7 +77,8 @@ function setup(legacy?: LegacyCard) {
   const unpinActors: string[] = []
   let seq = 0
   const send = vi.fn(async (id: string) => ({ messageId: id + '-' + ++seq }))
-  const listTabs = vi.fn(async () => [])
+  const tabs: Array<{ tabId: string; tabType: string; url: string; tabName: string; isBuiltIn: boolean }> = []
+  const listTabs = vi.fn(async () => [...tabs])
   let closeCurrent: (() => void) | undefined
   cleanups.push(() => closeCurrent?.())
   const pin = vi.fn(async (messageId: string) => {
@@ -109,7 +111,11 @@ function setup(legacy?: LegacyCard) {
       },
       patchMessageCard: (messageId: string) => patch(id, messageId),
       listChatTabs: listTabs,
-      createChatTab: async () => ({ tabId: 'board-tab' }),
+      createChatTab: async (_chat: string, input: { tabName: string; url: string; isBuiltIn: boolean }) => {
+        const tab = { ...input, tabId: 'board-tab', tabType: 'url' }
+        tabs.push(tab)
+        return tab
+      },
     } as unknown as LarkBotTransport)
     const getTransport = vi.fn((id: string) => {
       const bot = store.getBot(id)
@@ -124,7 +130,7 @@ function setup(legacy?: LegacyCard) {
     const board = new TopicBoardService({
       ctx, store, topics, getTransport, sessionWebUrl: () => '',
       getAdvertisedWebOrigin: () => 'https://fixture.example.org',
-      buildPublicBoardUrl: () => 'https://fixture.example.org/board',
+      buildPublicBoardUrl: (origin, chat) => new TopicBoardViewerService(store).buildBoardUrl(origin, chat),
     })
     const manager = { ctx, store, topics, topicBoard: board, syncBot: vi.fn() } as unknown as LarkBridgeManager
     function bind(id: string, enabled: 'on' | 'off' = 'on') {

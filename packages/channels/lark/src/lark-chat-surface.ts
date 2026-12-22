@@ -5,17 +5,17 @@ export interface LarkChatTab {
   readonly tabName: string
   readonly tabType: string
   readonly url?: string
+  readonly isBuiltIn?: boolean
 }
 
 export interface CreateLarkChatTabInput {
   readonly tabName: string
   readonly url: string
+  readonly isBuiltIn?: boolean
 }
 
-export interface UpdateLarkChatTabInput {
+export interface UpdateLarkChatTabInput extends CreateLarkChatTabInput {
   readonly tabId: string
-  readonly tabName: string
-  readonly url: string
 }
 
 export type LarkApiErrorAssert = (res: unknown, action: string) => void
@@ -24,6 +24,7 @@ interface RawChatTabItem {
   readonly tab_id?: string
   readonly tab_name?: string
   readonly tab_type?: string
+  readonly tab_config?: { readonly is_built_in?: boolean }
   readonly tab_content?: {
     readonly url?: string
   }
@@ -40,6 +41,7 @@ function mapChatTab(raw: RawChatTabItem | undefined): LarkChatTab | undefined {
     tabName,
     tabType,
     ...(url ? { url } : {}),
+    ...(typeof raw?.tab_config?.is_built_in === 'boolean' ? { isBuiltIn: raw.tab_config.is_built_in } : {}),
   }
 }
 
@@ -105,7 +107,20 @@ export async function listLarkChatTabs(
   if (!cleanChat) return []
   const res = await client.im.chatTab.listTabs({ path: { chat_id: cleanChat } })
   assertOk(res, 'listChatTabs')
-  return mapChatTabs(res?.data?.chat_tabs)
+  if (!Array.isArray(res?.data?.chat_tabs)) throw new Error('飞书未返回群标签页列表')
+  if (res.data.chat_tabs.some((tab) => tab.tab_type === 'url' && (!tab.tab_id?.trim() || !tab.tab_content?.url?.trim()))) {
+    throw new Error('飞书返回的网页标签页信息不完整，请稍后重试')
+  }
+  return mapChatTabs(res.data.chat_tabs)
+}
+
+function urlTab(input: CreateLarkChatTabInput) {
+  return {
+    tab_name: input.tabName.trim(),
+    tab_type: 'url' as const,
+    tab_content: { url: input.url.trim() },
+    ...(input.isBuiltIn !== undefined ? { tab_config: { is_built_in: input.isBuiltIn } } : {}),
+  }
 }
 
 export async function createLarkChatTab(
@@ -122,23 +137,11 @@ export async function createLarkChatTab(
   }
   const res = await client.im.chatTab.create({
     path: { chat_id: cleanChat },
-    data: {
-      chat_tabs: [
-        {
-          tab_name: cleanName,
-          tab_type: 'url',
-          tab_content: { url: cleanUrl },
-        },
-      ],
-    },
+    data: { chat_tabs: [urlTab(input)] },
   })
   assertOk(res, 'createChatTab')
   const tabs = mapChatTabs(res?.data?.chat_tabs)
-  return (
-    tabs.find((t) => t.tabType === 'url' && t.url === cleanUrl) ??
-    tabs.find((t) => t.tabType === 'url' && t.tabName === cleanName) ??
-    tabs.at(-1)
-  )
+  return tabs.find((t) => t.tabType === 'url' && t.url === cleanUrl)
 }
 
 export async function updateLarkChatTab(
@@ -156,20 +159,11 @@ export async function updateLarkChatTab(
   }
   const res = await client.im.chatTab.updateTabs({
     path: { chat_id: cleanChat },
-    data: {
-      chat_tabs: [
-        {
-          tab_id: cleanTabId,
-          tab_name: cleanName,
-          tab_type: 'url',
-          tab_content: { url: cleanUrl },
-        },
-      ],
-    },
+    data: { chat_tabs: [{ tab_id: cleanTabId, ...urlTab(input) }] },
   })
   assertOk(res, 'updateChatTab')
   const tabs = mapChatTabs(res?.data?.chat_tabs)
-  return tabs.find((t) => t.tabId === cleanTabId) ?? tabs.find((t) => t.url === cleanUrl)
+  return tabs.find((t) => t.tabId === cleanTabId)
 }
 
 export async function deleteLarkChatTabs(

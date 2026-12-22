@@ -62,6 +62,8 @@ export interface ListChatTopicsOptions {
   readonly status?: TopicStatus
   readonly query?: string
   readonly limit?: number
+  readonly offset?: number
+  readonly searchOwner?: boolean
 }
 
 export interface ListAllChatTopicsOptions extends ListChatTopicsOptions {
@@ -616,6 +618,7 @@ export class TopicRepo {
     readonly botId?: string
     readonly status?: TopicStatus
     readonly query?: string
+    readonly searchOwner?: boolean
   }): { readonly whereSql: string; readonly params: Array<string | number> } {
     const where: string[] = []
     const params: Array<string | number> = []
@@ -637,10 +640,15 @@ export class TopicRepo {
     const query = options.query?.trim()
     if (query) {
       const pattern = `%${escapeLikePattern(query)}%`
-      where.push(
-        `(title LIKE ? ESCAPE '\\' OR COALESCE(creator_name, '') LIKE ? ESCAPE '\\' OR COALESCE(last_actor_name, '') LIKE ? ESCAPE '\\')`,
-      )
-      params.push(pattern, pattern, pattern)
+      if (options.searchOwner) {
+        where.push(`(title LIKE ? ESCAPE '\\' OR owner_bot_id IN (SELECT id FROM bots WHERE name LIKE ? ESCAPE '\\'))`)
+        params.push(pattern, pattern)
+      } else {
+        where.push(
+          `(title LIKE ? ESCAPE '\\' OR COALESCE(creator_name, '') LIKE ? ESCAPE '\\' OR COALESCE(last_actor_name, '') LIKE ? ESCAPE '\\')`,
+        )
+        params.push(pattern, pattern, pattern)
+      }
     }
     return {
       whereSql: where.length > 0 ? where.join(' AND ') : '1 = 1',
@@ -664,12 +672,12 @@ export class TopicRepo {
   }
 
   countTopics(
-    options: { readonly chatId?: string; readonly botId?: string; readonly query?: string } = {},
+    options: { readonly chatId?: string; readonly botId?: string; readonly query?: string; readonly searchOwner?: boolean } = {},
   ): ChatTopicStatusCounts {
     const { whereSql, params } = this.buildFilterClause({
       ...(options.chatId ? { chatId: options.chatId } : {}),
       ...(options.botId ? { botId: options.botId } : {}),
-      ...(options.query ? { query: options.query } : {}),
+      ...(options.query ? { query: options.query, searchOwner: options.searchOwner } : {}),
     })
     const rows = this.db
       .prepare(
@@ -695,14 +703,14 @@ export class TopicRepo {
     if (!chatId) return []
     const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? DEFAULT_LIST_LIMIT)))
     const { whereSql, params } = this.buildFilterClause({ chatId, ...options })
-    params.push(limit)
+    params.push(limit, Math.max(0, Math.floor(options.offset ?? 0)))
 
     const rows = this.db
       .prepare(
         `SELECT * FROM chat_topics
           WHERE ${whereSql}
-          ORDER BY updated_at_ms DESC
-          LIMIT ?`,
+          ORDER BY updated_at_ms DESC, topic_anchor ASC
+          LIMIT ? OFFSET ?`,
       )
       .all(...params) as unknown as ChatTopicRow[]
     return rows.map(hydrateRow)

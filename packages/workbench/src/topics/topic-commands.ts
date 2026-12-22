@@ -114,7 +114,7 @@ async function handleTasksBoardOrTabAction(
         : res.action === 'updated'
           ? '已更新群顶栏「任务看板」标签页。'
           : '已为本群挂载群顶栏「任务看板」标签页。'
-    await input.reply(label)
+    await input.reply(label + '已确认飞书内嵌配置，群成员需能访问看板服务地址。')
     return
   }
 
@@ -340,8 +340,8 @@ async function handleDoneCommand(
     return
   }
 
-  if (host.topics) {
-    await host.topics.markDone({
+  try {
+    const saved = await host.topics?.markDone({
       chatId: input.chatId,
       botId: input.bot.id,
       ...(ctx.topicAnchor ? { topicAnchor: ctx.topicAnchor } : {}),
@@ -351,6 +351,13 @@ async function handleDoneCommand(
       reason: 'command_done',
       createIfMissing: Boolean(binding || ctx.threadId || ctx.rootMessageId),
     })
+    if (saved?.status !== 'done') {
+      await input.reply('未能保存话题完成状态，请稍后重试。')
+      return
+    }
+  } catch {
+    await input.reply('保存话题完成状态失败，未归档当前会话，请稍后重试。')
+    return
   }
   await host.unbindRoute(input.routeKey, { archive: true })
   await input.reply('已标记当前话题为已完成（后续在此话题继续发言会自动重新开启）。')

@@ -1249,19 +1249,18 @@ describe('CLI session security hardening, scope enforcement, and v2 viewer ticke
     let nowMs = t0
     const advertisedOrigin = 'https://workmate.example.com'
     const tabs: LarkChatTab[] = []
-    const updateChatTab = vi.fn(async (_chatId: string, tab: { tabId: string; tabName: string; url: string }) => {
+    const updateChatTab = vi.fn(async (_chatId: string, tab: { tabId: string; tabName: string; url: string; isBuiltIn?: boolean }) => {
       const idx = tabs.findIndex((t) => t.tabId === tab.tabId)
       if (idx >= 0) {
-        tabs[idx] = { tabId: tab.tabId, tabName: tab.tabName, tabType: 'url', url: tab.url }
+        tabs[idx] = { ...tab, tabType: 'url' }
       }
       return tabs[idx]!
     })
-    const createChatTab = vi.fn(async (_chatId: string, input: { tabName: string; url: string }) => {
+    const createChatTab = vi.fn(async (_chatId: string, input: { tabName: string; url: string; isBuiltIn?: boolean }) => {
       const created: LarkChatTab = {
+        ...input,
         tabId: 'tab-demo-1',
-        tabName: input.tabName,
         tabType: 'url',
-        url: input.url,
       }
       tabs.push(created)
       return created
@@ -1321,6 +1320,7 @@ describe('CLI session security hardening, scope enforcement, and v2 viewer ticke
     expect(boardSync.ok).toBe(true)
     expect(updateChatTab).toHaveBeenCalledTimes(2)
     expect(tabs[0]!.url).not.toBe(renewedUrl)
+    expect(tabs[0]!.isBuiltIn).toBe(true)
   })
 
   it('blocks body-only external sessionId spoofing on /memory* and rejects header vs query/body sessionId overrides across /memory*, /agent/schedules*, /schedules*, and /reminders*', async () => {
