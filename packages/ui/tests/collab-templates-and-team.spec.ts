@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_TEAM_MAX_HOPS,
+  TEAM_MAX_HOPS_OPTIONS,
   applyCollabTeamTemplateToDraft,
   applyTeamPrefixToDraftMembers,
   buildCreateCollabTeamPayload,
@@ -13,7 +15,7 @@ const SAMPLE_TEMPLATE: CollabTeamTemplate = {
   name: '研发三剑客（主控 / 开发 / 验收）',
   summary: '三权分立研发小队',
   category: 'engineering',
-  defaultMaxHops: 6,
+  defaultMaxHops: 30,
   defaultMultiMentionWaitSec: 8,
   roles: [
     {
@@ -48,6 +50,13 @@ const SAMPLE_TEMPLATE: CollabTeamTemplate = {
 }
 
 describe('collab team templates UI model', () => {
+  it('offers all 30 limits, including the old non-preset values', () => {
+    expect(DEFAULT_TEAM_MAX_HOPS).toBe(30)
+    expect(TEAM_MAX_HOPS_OPTIONS).toEqual(Array.from({ length: 30 }, (_, i) => ({
+      value: String(i + 1), label: `${i + 1} 轮`,
+    })))
+  })
+
   it('applies template to group collab draft by matching candidate names and setting coordinator', () => {
     const res = applyCollabTeamTemplateToDraft({
       template: SAMPLE_TEMPLATE,
@@ -60,7 +69,7 @@ describe('collab team templates UI model', () => {
     })
 
     expect(res.matchedCount).toBe(2)
-    expect(res.config.maxHops).toBe(6)
+    expect(res.config.maxHops).toBe(30)
     expect(res.config.coordinatorOpenId).toBe('user_self')
     expect(res.config.peers.map((p) => p.roleSummary)).toEqual([
       '编码实现与单测',
@@ -83,7 +92,7 @@ describe('collab team templates UI model', () => {
     expect(switched[2]?.existingBotId).toBe('bot-v')
     expect(switched[2]?.name).toBe('QA Bot')
 
-    const payload = buildCreateCollabTeamPayload({
+    const input = {
       template: SAMPLE_TEMPLATE,
       teamPrefix: 'Pay',
       defaultWorkingDir: '/tmp/repo',
@@ -93,11 +102,13 @@ describe('collab team templates UI model', () => {
       reasoningEffort: 'high',
       bindChatId: 'chat_demo_1',
       members: switched,
-    })
+    }
+    const payload = buildCreateCollabTeamPayload(input)
+    expect(buildCreateCollabTeamPayload({ ...input, maxHops: 17 }).maxHops).toBe(17)
 
     expect(payload.templateId).toBe('dev-trio')
     expect(payload.teamName).toBe('Pay')
-    expect(payload.maxHops).toBe(6)
+    expect(payload.maxHops).toBe(30)
     expect(payload.bindChatId).toBe('chat_demo_1')
     expect(payload.members[2]).toMatchObject({
       roleKey: 'verifier',

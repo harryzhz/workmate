@@ -1229,7 +1229,7 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
           'Listen for tasks',
           '--collab-on',
           '--collab-max-hops',
-          '6',
+          '30',
           '--collab-coordinator',
           'self',
           '--collab-peer',
@@ -1259,7 +1259,7 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
       })
       expect(groupUpdated.group.collab).toMatchObject({
         enabled: true,
-        maxHops: 6,
+        maxHops: 30,
         coordinatorOpenId: 'ou_bot_ops',
       })
       expect(groupUpdated.group.collab.peers).toEqual([

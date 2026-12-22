@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   CollabTeamConfigSchema,
   CollabTeamGroupBindingSchema,
+  GroupCollabConfigSchema,
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
   composeMemoryReminder,
@@ -99,6 +100,26 @@ function makeBaseTeam() {
 }
 
 describe('collab-team-resolver (4-layer SSOT inheritance & collab derivation)', () => {
+  it('defaults only teams to 30 and accepts every integer from 1 to 30 across all layers', () => {
+    const team = { id: 'team_demo', name: 'Demo' }
+    const binding = { teamId: team.id, chatId: 'chat_demo' }
+    expect(CollabTeamConfigSchema.parse(team).maxHops).toBe(30)
+    expect(GroupCollabConfigSchema.parse({}).maxHops).toBe(4)
+    for (const maxHops of [undefined, null, 0]) {
+      expect(CollabTeamGroupBindingSchema.parse({ ...binding, maxHops }).maxHops).toBeUndefined()
+    }
+    for (let maxHops = 1; maxHops <= 30; maxHops++) {
+      expect(CollabTeamConfigSchema.parse({ ...team, maxHops }).maxHops).toBe(maxHops)
+      expect(CollabTeamGroupBindingSchema.parse({ ...binding, maxHops }).maxHops).toBe(maxHops)
+      expect(GroupCollabConfigSchema.parse({ maxHops }).maxHops).toBe(maxHops)
+    }
+    for (const maxHops of [-1, 0, 1.5, 31, '30']) {
+      expect(CollabTeamConfigSchema.safeParse({ ...team, maxHops }).success).toBe(false)
+      expect(GroupCollabConfigSchema.safeParse({ maxHops }).success).toBe(false)
+      expect(CollabTeamGroupBindingSchema.safeParse({ ...binding, maxHops }).success).toBe(maxHops === 0)
+    }
+  })
+
   it('applies exact priority matrix across bot, team, team-group, member-group, and bot-group layers', () => {
     const nova = makeBot('bot_nova', 'Nova')
     const forge = makeBot('bot_forge', 'Forge')

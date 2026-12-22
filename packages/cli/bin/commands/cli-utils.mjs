@@ -1,6 +1,10 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { renderQrPngFromSvgDataUrl } from '@workmate/channel-lark'
+import {
+  MAX_COLLAB_MAX_HOPS,
+  MIN_COLLAB_MAX_HOPS,
+  renderQrPngFromSvgDataUrl,
+} from '@workmate/channel-lark'
 import qrcode from 'qrcode-terminal'
 
 export function isPlainObject(value) {
@@ -63,6 +67,8 @@ export function parseTriBool(flags, onKey, offKey) {
   }
   return undefined
 }
+
+export const COLLAB_HOP_RANGE = { min: MIN_COLLAB_MAX_HOPS, max: MAX_COLLAB_MAX_HOPS }
 
 export function parseIntOption(raw, flagName, { min, max } = {}) {
   if (raw === undefined || raw === null || raw === '') return undefined

@@ -202,6 +202,13 @@ interface CachedMemberProfile {
   readonly cachedAtMs: number
 }
 
+type PeerHistoryMessage = Pick<
+  LarkHistoryMessage,
+  'messageId' | 'senderOpenId' | 'senderType' | 'senderName' | 'msgType'
+>
+
+const HISTORY_PAGE_SIZE = 50
+const MAX_PEER_HISTORY_PAGES = 8
 const USER_DETAIL_TTL_MS = 30 * 60_000
 const MAX_USER_DETAIL_CACHE = 2_000
 const MEMBER_PROFILE_TTL_MS = 30 * 60_000
@@ -1521,12 +1528,10 @@ export class LarkBotTransport {
     }
   }
 
-  async listMessages(options: {
-    readonly chatId: string
-    readonly threadId?: string
-    readonly limit?: number
-  }): Promise<LarkHistoryMessage[]> {
-    const limit = Math.max(1, Math.min(options.limit ?? 30, 100))
+  private async resolveHistoryScope(
+    options: { readonly chatId: string; readonly threadId?: string },
+    mode: 'general' | 'collab',
+  ) {
     let containerIdType: 'chat' | 'thread' = 'chat'
     let containerId = options.chatId
     let filterRootMessageId: string | undefined
@@ -1541,37 +1546,113 @@ export class LarkBotTransport {
         try {
           const rootRes = await this.client.im.message.get({ path: { message_id: target } })
           const rootItem = rootRes.data?.items?.[0] as { thread_id?: string } | undefined
+          if (mode === 'collab') {
+            assertLarkApiResponseOk(rootRes, 'peer history root')
+            if (!rootItem) throw new Error('Missing peer history root')
+          }
           if (rootItem?.thread_id) {
             containerIdType = 'thread'
             containerId = rootItem.thread_id
           } else {
             filterRootMessageId = target
           }
-        } catch {
+        } catch (error) {
+          // General history permits a best-effort chat fallback, hop counting needs a known scope.
+          if (mode === 'collab') throw error
           filterRootMessageId = target
         }
       }
     }
 
-    const maxPageSize = 50
-    const maxPages = filterRootMessageId ? 4 : Math.ceil(limit / maxPageSize)
+    return { containerIdType, containerId, filterRootMessageId }
+  }
+
+  private fetchHistoryPage(
+    scope: { containerIdType: 'chat' | 'thread'; containerId: string },
+    pageSize: number,
+    pageToken?: string,
+  ) {
+    return this.client.im.message.list({
+      params: {
+        container_id_type: scope.containerIdType,
+        container_id: scope.containerId,
+        sort_type: 'ByCreateTimeDesc',
+        page_size: pageSize,
+        ...(pageToken ? { page_token: pageToken } : {}),
+      },
+    })
+  }
+
+  /** Newest page first. Only an explicit boundary proves that no older speaker is missing. */
+  async *listPeerCollabHistoryPages(options: {
+    readonly chatId: string
+    readonly threadId: string
+    readonly signal: AbortSignal
+  }) {
+    options.signal.throwIfAborted()
+    const scope = await this.resolveHistoryScope(options, 'collab')
+    if (scope.containerIdType !== 'thread' && !scope.filterRootMessageId) return
+    const seenTokens = new Set<string>()
+    let pageToken: string | undefined
+    for (let page = 0; page < MAX_PEER_HISTORY_PAGES; page++) {
+      options.signal.throwIfAborted()
+      const res = await this.fetchHistoryPage(scope, HISTORY_PAGE_SIZE, pageToken)
+      options.signal.throwIfAborted()
+      assertLarkApiResponseOk(res, 'peer history')
+      if (!Array.isArray(res.data?.items) || !res.data.items.length) return
+
+      const messages: PeerHistoryMessage[] = []
+      let atStart = false
+      for (const item of res.data.items) {
+        if (item.deleted) continue
+        const messageId = item.message_id?.trim()
+        if (!messageId) return
+        const root = scope.filterRootMessageId
+        if (root && messageId !== root && item.root_id !== root) continue
+        const senderOpenId = item.sender?.id?.trim()
+        const kind = item.sender?.sender_type
+        if (!senderOpenId || !item.msg_type) return
+        if (kind !== 'user' && kind !== 'bot' && kind !== 'app') return
+        const senderType = kind === 'user' ? 'user' : 'bot'
+        messages.push({
+          messageId,
+          senderOpenId,
+          senderType,
+          msgType: item.msg_type,
+          ...(senderType === 'user' ? { senderName: this.getCachedUserName(senderOpenId) } : {}),
+        })
+        if (senderType === 'user' || messageId === root) {
+          atStart = true
+          break
+        }
+      }
+      const complete = atStart || (!scope.filterRootMessageId && res.data.has_more === false)
+      yield { messages: messages.reverse(), complete }
+      if (complete || res.data.has_more !== true) return
+      pageToken = res.data.page_token?.trim()
+      if (!pageToken || seenTokens.has(pageToken)) return
+      seenTokens.add(pageToken)
+    }
+  }
+
+  async listMessages(options: {
+    readonly chatId: string
+    readonly threadId?: string
+    readonly limit?: number
+  }): Promise<LarkHistoryMessage[]> {
+    const limit = Math.max(1, Math.min(options.limit ?? 30, 100))
+    const scope = await this.resolveHistoryScope(options, 'general')
+    const { filterRootMessageId } = scope
+    const maxPages = filterRootMessageId ? 4 : Math.ceil(limit / HISTORY_PAGE_SIZE)
     const mapped: LarkHistoryMessage[] = []
     let pageToken: string | undefined
 
     for (let page = 0; page < maxPages && mapped.length < limit; page += 1) {
       const remaining = limit - mapped.length
       const pageSize = filterRootMessageId
-        ? maxPageSize
-        : Math.min(maxPageSize, remaining)
-      const res = await this.client.im.message.list({
-        params: {
-          container_id_type: containerIdType,
-          container_id: containerId,
-          sort_type: 'ByCreateTimeDesc',
-          page_size: pageSize,
-          ...(pageToken ? { page_token: pageToken } : {}),
-        },
-      })
+        ? HISTORY_PAGE_SIZE
+        : Math.min(HISTORY_PAGE_SIZE, remaining)
+      const res = await this.fetchHistoryPage(scope, pageSize, pageToken)
 
       const rawItems = [...(res.data?.items ?? [])]
       for (const raw of rawItems) {

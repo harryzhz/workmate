@@ -1,4 +1,5 @@
 import {
+  DEFAULT_COLLAB_MAX_HOPS,
   MessageDeduplicator,
   buildRouteKey,
   composeMultiMentionCoordinatorReminder,
@@ -332,6 +333,18 @@ export class InboundPipeline {
       return
     }
 
+    if (decision.trigger === 'peer-collab' && collabSnapshot?.historyIncomplete) {
+      this.handleIgnoredInboundDecision(
+        bot,
+        transport,
+        msg,
+        'peer_collab_history_incomplete',
+        groupConfig,
+        traceId,
+      )
+      return
+    }
+
     this.host.store.rememberSeenMessage?.(dedupKey)
     const preTurn = await this.runPreTurnCollabStages({
       bot,
@@ -455,7 +468,9 @@ export class InboundPipeline {
     groupConfig: LarkGroupConfig | undefined,
     traceId: string,
   ): void {
-    if (reason === 'peer_collab_hop_limit') {
+    const incomplete = reason === 'peer_collab_history_incomplete'
+    if (incomplete || reason === 'peer_collab_hop_limit') {
+      const maxHops = groupConfig?.collab?.maxHops ?? DEFAULT_COLLAB_MAX_HOPS
       const route = this.resolveInboundPeerCollabRoute(bot, transport, msg, groupConfig)
       this.host.store.recordPeerCollabEvent?.({
         kind: 'blocked',
@@ -463,10 +478,12 @@ export class InboundPipeline {
         chatId: msg.chatId,
         threadAnchor: resolvePeerCollabThreadAnchor(msg),
         traceId,
-        hopCount: groupConfig?.collab?.maxHops ?? 4,
-        maxHops: groupConfig?.collab?.maxHops ?? 4,
+        ...(incomplete ? {} : { hopCount: maxHops }),
+        maxHops,
         status: 'cancelled',
-        summary: '达到多智能体协作轮次上限，已停止接力',
+        summary: incomplete
+          ? '话题历史不完整，无法确认协作轮次，已停止本次接力'
+          : '达到多智能体协作轮次上限，已停止接力',
       })
     }
     if (shouldRecordIgnoredGroupContext(msg, reason)) {

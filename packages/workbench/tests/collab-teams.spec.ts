@@ -71,6 +71,55 @@ function seedThreeBots(store: LarkBridgeStore, workDir: string) {
 }
 
 describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => {
+  it('previews, inherits and clears overrides without migrating old teams or standalone groups', async () => {
+    const store = new LarkBridgeStore(makeTempDir())
+    try {
+      seedThreeBots(store, makeTempDir())
+      const service = new CollabTeamService({ store })
+      const chatId = 'chat_hops'
+      const botId = 'bot_nova'
+      const draftTeam = { name: 'Demo', members: [{ botId }, { botId: 'bot_forge' }] }
+      for (const id of [botId, 'bot_forge']) {
+        store.mergeDiscoveredChats(id, [{ chatId, name: 'Demo' }])
+      }
+      store.upsertGroup({ botId, chatId, enabled: true })
+      const effective = () => store.getEffectiveGroup(botId, chatId)?.collab?.maxHops
+      expect(effective()).toBe(4)
+      expect(service.previewEffectiveMember({ draftTeam, chatId, botId }).inspection.maxHops).toBe(30)
+      const team = service.createTeam(draftTeam)
+      expect(team.maxHops).toBe(30)
+      const teamId = team.id
+      const bind = (maxHops?: number | null) => service.upsertGroupBinding(teamId, chatId, { maxHops })
+      await bind()
+      expect(effective()).toBe(30)
+      await service.updateTeam(teamId, { ...team, maxHops: 10 })
+      expect(effective()).toBe(10)
+      await bind(7)
+      await service.updateTeam(teamId, { ...draftTeam, name: 'Renamed', members: team.members })
+      expect(store.getCollabTeam(teamId)?.maxHops).toBe(10)
+      await bind()
+      expect(effective()).toBe(7)
+      const preview = service.previewEffectiveMember({
+        teamId, chatId, botId, draftTeam: { maxHops: 29 }, draftBinding: { maxHops: null },
+      })
+      expect(preview.inspection.maxHops).toBe(29)
+      expect(effective()).toBe(7)
+      await bind(30)
+      expect(effective()).toBe(30)
+      await bind(0)
+      expect(effective()).toBe(10)
+      await bind(1)
+      await service.updateTeam(teamId, team)
+      expect(effective()).toBe(1)
+      await bind(null)
+      expect(effective()).toBe(30)
+      expect(service.deleteGroupBinding(teamId, chatId)).toBe(true)
+      expect(effective()).toBe(4)
+    } finally {
+      store.close()
+    }
+  })
+
   it('supports multi-team bot reuse, multi-group bindings, read/write separation, chat_id PK conflict, and unbind restoration', async () => {
     const dataDir = makeTempDir('wm-ct-data-')
     const repoA = makeTempDir('wm-ct-repo-a-')
@@ -266,6 +315,7 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
       })
       expect(adopted.team.name).toBe('转存协作小队')
       expect(adopted.team.maxHops).toBe(7)
+      expect(adopted.binding.maxHops).toBeUndefined()
       expect(adopted.team.members.map((m) => m.botId)).toEqual(['bot_nova', 'bot_forge'])
       expect(adopted.binding.chatId).toBe('chat_manual')
       expect(store.getBot('bot_nova')?.role.systemPrompt).toBe('Nova 全局基础人设')
@@ -329,6 +379,20 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
     })
     expect(createdRes.status).toBe(201)
     const createdTeamId = (createdRes.payload as { team: { id: string } }).team.id
+    expect(createdRes.payload).toMatchObject({ team: { maxHops: 30 } })
+    const bindingPath = `/collab-teams/${createdTeamId}/bindings/chat_cli`
+    for (const maxHops of [31, 1.5, '30']) {
+      const rejected = await dispatchLarkApiRequest(ctx, managerStub, {
+        method: 'PUT', path: bindingPath, principalKind: 'owner', body: { maxHops },
+      })
+      expect(rejected.status).toBe(400)
+    }
+    expect(store.getCollabTeamBinding('chat_cli')).toBeUndefined()
+    const draft = await dispatchLarkApiRequest(ctx, managerStub, {
+      method: 'POST', path: `${bindingPath}/preview`, principalKind: 'owner',
+      body: { draftTeam: { maxHops: 23 }, draftBinding: { maxHops: 0 } },
+    })
+    expect(draft.payload).toMatchObject({ preview: { inspection: { maxHops: 23 } } })
 
     // Spin up real loopback HTTP server to exercise `workmate team` CLI commands against live routes!
     const connection = { admit: () => ({ rejection: 401 as const }) }
@@ -364,6 +428,20 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
       const got = JSON.parse(getOut.stdout) as { team: { id: string } }
       expect(got.team.id).toBe(createdTeamId)
 
+      const runTeam = async (...args: string[]) => {
+        const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, 'team', ...args, '--json'], { env })
+        return JSON.parse(stdout)
+      }
+      expect(await runTeam('create', '--name', 'Demo', '--dry-run')).toMatchObject({ payload: { maxHops: 30 } })
+      expect(await runTeam('update', createdTeamId, '--max-hops', '29', '--dry-run'))
+        .toMatchObject({ payload: { maxHops: 29 } })
+      expect(await runTeam('bind', createdTeamId, 'chat_cli', '--max-hops', '30', '--dry-run'))
+        .toMatchObject({ payload: { maxHops: 30 } })
+      expect(await runTeam('bind', createdTeamId, 'chat_cli', '--max-hops', '0', '--dry-run'))
+        .toMatchObject({ payload: { maxHops: null } })
+      await expect(runTeam('create', '--name', 'Demo', '--max-hops', '31', '--dry-run'))
+        .rejects.toThrow(/不能大于 30/)
+
       const previewOut = await execFileAsync(
         process.execPath,
         [
@@ -382,6 +460,7 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
         preview: { botId: string; inspection: { workingDir: string } }
       }
       expect(previewed.preview.botId).toBe('bot_nova')
+      expect(previewed.preview.inspection).toMatchObject({ maxHops: 30 })
       expect(previewed.preview.inspection.workingDir).toBe(workDir)
     } finally {
       await new Promise<void>((r) => server.close(() => r()))

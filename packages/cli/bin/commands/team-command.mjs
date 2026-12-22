@@ -1,4 +1,6 @@
+import { DEFAULT_TEAM_MAX_HOPS } from '@workmate/channel-lark'
 import {
+  COLLAB_HOP_RANGE,
   deepMergePatch,
   parseIntOption,
   parseTriBool,
@@ -26,7 +28,7 @@ create / update 常用选项：
   --cwd <目录>  --workspace <名称>                  小队默认工作目录与工作区名
   --shared-prompt "<章程>" | --shared-prompt-file <路径>  小队公共协作章程
   --coordinator <memberId>                          默认主控成员 ID
-  --max-hops <1-10>                                 默认连续协作上限
+  --max-hops <${COLLAB_HOP_RANGE.min}-${COLLAB_HOP_RANGE.max}>                                 默认连续协作上限（新建默认 ${DEFAULT_TEAM_MAX_HOPS} 轮）
   --wait-sec <3-20>                                 跨机多 @ 等待秒数
   --member <botId[:角色名[:分工简述]]>              添加成员（可重复传参）
   --patch-json <JSON> | --patch-file <路径>         深度合并任意完整小队配置
@@ -37,7 +39,7 @@ bind 常用选项：
   --cwd <目录>  --workspace <名称>                  本群共享工作目录与工作区名
   --shared-prompt "<约定>" | --shared-prompt-file <路径>  本群公共约定与项目规范
   --coordinator <memberId>                          本群主控成员 ID（留空继承小队默认）
-  --max-hops <0|1-10>                               本群连续协作上限（0 继承小队默认）
+  --max-hops <0|${COLLAB_HOP_RANGE.min}-${COLLAB_HOP_RANGE.max}>                               本群连续协作上限（0 / inherit 恢复继承）
   --wait-sec <0|3-20>                               本群跨机等待秒数（0 继承小队默认）
   --reply-mode inherit|new-topic|reply|chat         本群回复方式覆盖
   --session-mode inherit|thread|per_message|chat    本群会话策略覆盖
@@ -76,7 +78,7 @@ function buildTeamPatchFromFlags(flags) {
   const sharedPrompt = readTextOption(flags, 'shared-prompt', 'shared-prompt-file')
   if (sharedPrompt !== undefined) patch.sharedPrompt = sharedPrompt
   if (flags.coordinator !== undefined) patch.coordinatorMemberId = String(flags.coordinator).trim()
-  const maxHops = parseIntOption(flags['max-hops'], 'max-hops', { min: 1, max: 10 })
+  const maxHops = parseIntOption(flags['max-hops'], 'max-hops', COLLAB_HOP_RANGE)
   if (maxHops !== undefined) patch.maxHops = maxHops
   const waitSec = parseIntOption(flags['wait-sec'], 'wait-sec', { min: 3, max: 20 })
   if (waitSec !== undefined) patch.multiMentionWaitSec = waitSec
@@ -99,7 +101,7 @@ function buildBindingPatchFromFlags(flags) {
     patch.maxHops =
       raw === '0' || raw === 'inherit' || raw === 'null'
         ? null
-        : parseIntOption(raw, 'max-hops', { min: 1, max: 10 })
+        : parseIntOption(raw, 'max-hops', COLLAB_HOP_RANGE)
   }
   if (flags['wait-sec'] !== undefined) {
     const raw = String(flags['wait-sec']).trim().toLowerCase()
@@ -150,6 +152,7 @@ export async function handleTeamCommand({
     const jsonPatch = await readJsonPatchFromFlags(flags, readPipedStdin)
     const flagPatch = buildTeamPatchFromFlags(flags)
     const payload = deepMergePatch(jsonPatch ?? {}, flagPatch)
+    if (payload.maxHops === undefined) payload.maxHops = DEFAULT_TEAM_MAX_HOPS
     if (!payload.name) {
       throw new Error('用法：workmate team create --name "<小队名称>" [--member <botId> ...] [--patch-json \'...\']')
     }

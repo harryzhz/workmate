@@ -523,6 +523,43 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
     expect(chatMsgs).toHaveLength(75)
   })
 
+  it('keeps general history capped at 100 and scopes peer pages to the requested root', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const sdk = (transport as unknown as {
+      client: { im: { message: { get: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn> } } }
+    }).client.im.message
+    const makeItem = (id: string, sender = 'app', root = 'om_root') => ({
+      message_id: id, root_id: root, msg_type: 'text',
+      sender: { id: 'sender_' + sender, sender_type: sender },
+    })
+    sdk.list = vi.fn(async ({ params }) => ({ data: {
+      has_more: true, page_token: 'more',
+      items: Array.from({ length: 50 }, (_, i) => makeItem(`om_${params.page_token ?? 'first'}_${i}`)),
+    } }))
+    expect(await transport.listMessages({ chatId: 'oc_demo', limit: 400 })).toHaveLength(100)
+    expect(sdk.list).toHaveBeenCalledTimes(2)
+
+    sdk.get = vi.fn().mockResolvedValue({ data: { items: [makeItem('om_root')] } })
+    sdk.list = vi.fn()
+      .mockResolvedValueOnce({ data: {
+        items: [makeItem('om_other', 'user', 'om_elsewhere'), makeItem('om_current')],
+        has_more: true, page_token: 'next',
+      } })
+      .mockResolvedValueOnce({ data: {
+        items: [makeItem('om_root'), makeItem('om_older')], has_more: true, page_token: 'unused',
+      } })
+    const options = { chatId: 'oc_demo', threadId: 'om_root', signal: new AbortController().signal }
+    const pages = []
+    for await (const page of transport.listPeerCollabHistoryPages(options)) {
+      pages.push([page.complete, page.messages.map((m) => m.messageId)])
+    }
+    expect(pages).toEqual([[false, ['om_current']], [true, ['om_root']]])
+    expect(sdk.list).toHaveBeenCalledTimes(2)
+    sdk.get.mockRejectedValueOnce(new Error('root lookup interrupted'))
+    await expect(transport.listPeerCollabHistoryPages(options).next()).rejects.toThrow('root lookup interrupted')
+    expect(sdk.list).toHaveBeenCalledTimes(2)
+  })
+
   it('normalizes and dispatches im.message.recalled_v1 without blocking ACK and recognizes 230006 recall errors', async () => {
     const recalledEvents: RecalledLarkMessageEvent[] = []
     let releaseRecallHandler!: () => void

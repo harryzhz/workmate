@@ -10,6 +10,13 @@ import type {
   GroupCollabConfig,
 } from '../types.js'
 
+export const MAX_COLLAB_HOPS = 30
+export const DEFAULT_TEAM_MAX_HOPS = MAX_COLLAB_HOPS
+export const TEAM_MAX_HOPS_OPTIONS = Array.from({ length: MAX_COLLAB_HOPS }, (_, index) => ({
+  value: String(index + 1),
+  label: `${index + 1} 轮`,
+}))
+
 export interface TeamMemberDraft {
   readonly roleKey: string
   readonly nameSuffix: string
@@ -217,6 +224,7 @@ export function switchMemberDraftSource(
 export function buildCreateCollabTeamPayload(input: {
   readonly template: CollabTeamTemplate
   readonly teamPrefix: string
+  readonly maxHops?: number
   readonly defaultWorkingDir: string
   readonly agentPreset: string
   readonly runtimeProfileId: string
@@ -245,7 +253,7 @@ export function buildCreateCollabTeamPayload(input: {
     ...(input.runtimeProfileId.trim() ? { runtimeProfileId: input.runtimeProfileId.trim() } : {}),
     ...(input.model.trim() ? { model: input.model.trim() } : {}),
     ...(input.reasoningEffort.trim() ? { reasoningEffort: input.reasoningEffort.trim() } : {}),
-    maxHops: input.template.defaultMaxHops,
+    maxHops: input.maxHops ?? input.template.defaultMaxHops,
     multiMentionWaitSec: input.template.defaultMultiMentionWaitSec,
     ...(input.bindChatId.trim() ? { bindChatId: input.bindChatId.trim() } : {}),
     members,

@@ -293,6 +293,12 @@ function makeMockTransport() {
   const removedReactions: Array<{ messageId: string; reactionId: string }> = []
   const transport = {
     state: { connected: true, botOpenId: 'ou_bot_cont', botName: 'ContBot' },
+    async *listPeerCollabHistoryPages() {
+      yield {
+        complete: true,
+        messages: [{ messageId: 'om_origin', senderType: 'user', senderOpenId: 'ou_alex', msgType: 'text' }],
+      }
+    },
     addReaction: vi.fn(async () => `rx_${sentReplies.length + removedReactions.length + 1}`),
     removeReaction: vi.fn(async (messageId: string, reactionId: string) => {
       removedReactions.push({ messageId, reactionId })

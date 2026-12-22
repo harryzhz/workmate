@@ -1,11 +1,10 @@
 import { z } from 'zod'
 import {
   CollabPeerEntrySchema,
-  DEFAULT_COLLAB_MAX_HOPS,
+  CollabMaxHopsSchema,
+  DEFAULT_TEAM_MAX_HOPS,
   DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC,
-  MAX_COLLAB_MAX_HOPS,
   MAX_COLLAB_MULTI_MENTION_WAIT_SEC,
-  MIN_COLLAB_MAX_HOPS,
   MIN_COLLAB_MULTI_MENTION_WAIT_SEC,
 } from './peer-collab-types.js'
 
@@ -93,12 +92,7 @@ export const CollabTeamConfigSchema = z.object({
   defaultWorkspaceName: z.string().trim().default(''),
   sharedPrompt: z.string().default(''),
   coordinatorMemberId: z.string().trim().default(''),
-  maxHops: z
-    .number()
-    .int()
-    .min(MIN_COLLAB_MAX_HOPS)
-    .max(MAX_COLLAB_MAX_HOPS)
-    .default(DEFAULT_COLLAB_MAX_HOPS),
+  maxHops: CollabMaxHopsSchema.default(DEFAULT_TEAM_MAX_HOPS),
   multiMentionWaitSec: z
     .number()
     .int()
@@ -150,7 +144,7 @@ export const CollabTeamGroupBindingSchema = z.preprocess(
     workspaceName: z.string().trim().default(''),
     sharedPrompt: z.string().default(''),
     coordinatorMemberId: z.string().trim().default(''),
-    maxHops: z.number().int().min(MIN_COLLAB_MAX_HOPS).max(MAX_COLLAB_MAX_HOPS).optional(),
+    maxHops: CollabMaxHopsSchema.optional(),
     multiMentionWaitSec: z
       .number()
       .int()

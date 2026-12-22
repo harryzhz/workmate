@@ -17,7 +17,7 @@ import type {
   GroupView,
 } from '../types.js'
 import { extractShortRoleName } from '../views/groups-grouping-model.js'
-import { applyCollabTeamTemplateToDraft } from './collab-team-model.js'
+import { applyCollabTeamTemplateToDraft, MAX_COLLAB_HOPS } from './collab-team-model.js'
 import { Avatar, GroupTitle, NumberField, SelectMenu, SettingRow } from './fields.js'
 
 export const DEFAULT_GROUP_COLLAB: GroupCollabConfig = {
@@ -55,7 +55,10 @@ export function normalizeGroupCollabConfig(
     autoLocalPeers: raw.autoLocalPeers !== false,
     excludedLocalBotIds: normalizeExcludedLocalBotIds(raw.excludedLocalBotIds),
     ...(raw.coordinatorOpenId?.trim() ? { coordinatorOpenId: raw.coordinatorOpenId.trim() } : {}),
-    maxHops: Math.min(10, Math.max(1, Math.floor(raw.maxHops || 4))),
+    maxHops: Math.min(
+      MAX_COLLAB_HOPS,
+      Math.max(1, Math.floor(raw.maxHops || DEFAULT_GROUP_COLLAB.maxHops)),
+    ),
     multiMentionWaitSec: Math.min(20, Math.max(3, Math.floor(raw.multiMentionWaitSec || 8))),
     peers: Array.isArray(raw.peers) ? raw.peers.map((p) => ({ ...p })) : [],
   }
@@ -683,10 +686,8 @@ export function GroupCollabSection({
             <NumberField
               value={collab.maxHops}
               min={1}
-              max={10}
-              onChange={(maxHops) =>
-                patchCollab({ maxHops: Math.min(10, Math.max(1, Math.floor(maxHops))) })
-              }
+              max={MAX_COLLAB_HOPS}
+              onChange={(maxHops) => patchCollab({ maxHops: Math.floor(maxHops) })}
               suffix="轮"
             />
           </SettingRow>

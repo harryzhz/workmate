@@ -281,7 +281,9 @@ export {
   type SelectRecentContextImagesInput,
 } from './recent-context-images.js'
 export {
+  CollabMaxHopsSchema,
   DEFAULT_COLLAB_MAX_HOPS,
+  DEFAULT_TEAM_MAX_HOPS,
   DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC,
   DEFAULT_GROUP_COLLAB_CONFIG,
   MAX_COLLAB_MAX_HOPS,

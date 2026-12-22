@@ -546,7 +546,7 @@ export class CollabTeamService {
       name: teamName,
       description: `由「${chatName}」多体协作转存`,
       coordinatorMemberId: coordMember.memberId,
-      maxHops: sourceCollab?.maxHops ?? 4,
+      maxHops: sourceCollab?.maxHops,
       multiMentionWaitSec: sourceCollab?.multiMentionWaitSec ?? 8,
       members,
     })
@@ -555,7 +555,6 @@ export class CollabTeamService {
       enabled: true,
       workingDir: rawSourceGroup?.workingDir ?? '',
       workspaceName: rawSourceGroup?.workspaceName ?? '',
-      maxHops: sourceCollab?.maxHops,
       multiMentionWaitSec: sourceCollab?.multiMentionWaitSec,
       externalPeers,
       resolvedPeerOpenIds: seededOpenIds,
@@ -709,7 +708,7 @@ export class CollabTeamService {
         input.defaultWorkspaceName?.trim() ?? existing?.defaultWorkspaceName ?? '',
       sharedPrompt: input.sharedPrompt ?? existing?.sharedPrompt ?? '',
       coordinatorMemberId,
-      maxHops: input.maxHops ?? existing?.maxHops ?? 4,
+      maxHops: input.maxHops ?? existing?.maxHops,
       multiMentionWaitSec: input.multiMentionWaitSec ?? existing?.multiMentionWaitSec ?? 8,
       members,
       ...(existing ? { createdAtMs: existing.createdAtMs } : {}),
@@ -746,7 +745,7 @@ export class CollabTeamService {
         draft?.coordinatorMemberId !== undefined
           ? draft.coordinatorMemberId.trim()
           : persisted?.coordinatorMemberId ?? '',
-      maxHops: draft?.maxHops ?? persisted?.maxHops ?? 4,
+      maxHops: draft?.maxHops ?? persisted?.maxHops,
       multiMentionWaitSec: draft?.multiMentionWaitSec ?? persisted?.multiMentionWaitSec ?? 8,
       members,
     })

@@ -1,4 +1,9 @@
-import type { CollabPeerEntry, CollabTeamMemberGroupOverride, CollabTeamRuntimeOverride } from '@workmate/channel-lark'
+import {
+  CollabMaxHopsSchema,
+  type CollabPeerEntry,
+  type CollabTeamMemberGroupOverride,
+  type CollabTeamRuntimeOverride,
+} from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import { PeerCollabError } from '../peer/collab-service.js'
 import type {
@@ -65,12 +70,17 @@ function parseTeamInput(body: Record<string, unknown>): UpsertCollabTeamInput {
     ...(typeof body.coordinatorMemberId === 'string'
       ? { coordinatorMemberId: body.coordinatorMemberId }
       : {}),
-    ...(typeof body.maxHops === 'number' ? { maxHops: body.maxHops } : {}),
+    ...('maxHops' in body ? { maxHops: CollabMaxHopsSchema.parse(body.maxHops) } : {}),
     ...(typeof body.multiMentionWaitSec === 'number'
       ? { multiMentionWaitSec: body.multiMentionWaitSec }
       : {}),
     members,
   }
+}
+
+function parseDraftTeam(body: Record<string, unknown>): Partial<UpsertCollabTeamInput> {
+  const { members, ...draft } = parseTeamInput(body)
+  return Array.isArray(body.members) ? { ...draft, members } : draft
 }
 
 function parseBindingPatch(body: Record<string, unknown>): UpsertCollabTeamBindingInput {
@@ -117,8 +127,12 @@ function parseBindingPatch(body: Record<string, unknown>): UpsertCollabTeamBindi
     ...(typeof body.coordinatorMemberId === 'string'
       ? { coordinatorMemberId: body.coordinatorMemberId }
       : {}),
-    ...(body.maxHops === null || typeof body.maxHops === 'number'
-      ? { maxHops: body.maxHops }
+    ...('maxHops' in body
+      ? {
+          maxHops: body.maxHops === null || body.maxHops === 0
+            ? null
+            : CollabMaxHopsSchema.parse(body.maxHops),
+        }
       : {}),
     ...(body.multiMentionWaitSec === null || typeof body.multiMentionWaitSec === 'number'
       ? { multiMentionWaitSec: body.multiMentionWaitSec }
@@ -313,7 +327,7 @@ export const collabTeamRoutes: readonly LarkRouteDefinition[] = [
         const botId = typeof body.botId === 'string' ? body.botId.trim() : undefined
         const draftTeam =
           body.draftTeam && typeof body.draftTeam === 'object' && !Array.isArray(body.draftTeam)
-            ? parseTeamInput(body.draftTeam as Record<string, unknown>)
+            ? parseDraftTeam(body.draftTeam as Record<string, unknown>)
             : undefined
         const draftBinding =
           body.draftBinding &&
