@@ -33,14 +33,25 @@ export interface NativeTaskRow {
   assignee_app: string | null
 }
 
-export interface NativeAssigneeChange {
-  change_id: string
+export interface NativeAssigneeIntent {
   task_guid: string
   list_guid: string
   bot_id: string
   app_id: string
   operation: 'add' | 'remove'
   target_app: string
+}
+
+export interface NativeAssigneeChange extends NativeAssigneeIntent {
+  change_id: string
+  acknowledged: number
+  started_at_ms: number | null
+  recovery_code: string | null
+}
+
+export interface NativeRetry {
+  kind: 'create' | 'not-applied'
+  code: string
 }
 
 export type SectionIds = Record<TopicStatus, string>
@@ -134,8 +145,11 @@ export class NativeTopicRepo {
   }
 
   pending(chatId: string, limit: number): NativeTaskRow[] {
-    return this.db.prepare(`SELECT * FROM native_topic_tasks WHERE chat_id = ? AND pending = 1
-      ORDER BY creating DESC, topic_anchor LIMIT ?`).all(chatId, limit) as unknown as NativeTaskRow[]
+    // Bring recovery prompts found by a background batch into the next command's reply.
+    return this.db.prepare(`SELECT t.* FROM native_topic_tasks t
+      LEFT JOIN native_topic_assignee_changes c ON c.create_token = t.create_token
+      WHERE t.chat_id = ? AND t.pending = 1
+      ORDER BY (c.recovery_code IS NOT NULL) DESC, t.creating DESC, t.topic_anchor LIMIT ?`).all(chatId, limit) as unknown as NativeTaskRow[]
   }
 
   outstanding(chatId: string): number {
@@ -143,7 +157,13 @@ export class NativeTopicRepo {
       WHERE chat_id = ? AND pending <> 0`).get(chatId) as { n: number }).n)
   }
 
-  taskForRetry(chatId: string, code: string): NativeTaskRow | undefined {
+  taskForRetry(chatId: string, { kind, code }: NativeRetry): NativeTaskRow | undefined {
+    if (kind === 'not-applied') {
+      return this.db.prepare(`SELECT t.* FROM native_topic_tasks t
+        JOIN native_topic_assignee_changes c ON c.create_token = t.create_token AND c.task_guid = t.task_guid
+        WHERE t.chat_id = ? AND c.acknowledged = 0 AND c.recovery_code = ?`)
+        .get(chatId, code) as NativeTaskRow | undefined
+    }
     return this.db.prepare(`SELECT * FROM native_topic_tasks WHERE chat_id = ? AND retry_code = ?
       AND creating = 1 AND task_guid IS NULL`).get(chatId, code) as NativeTaskRow | undefined
   }
@@ -187,20 +207,42 @@ export class NativeTopicRepo {
     return { confirmed: state.assignee_app, pending: state.change_id === null ? undefined : state }
   }
 
-  beginAssigneeChange(row: NativeTaskRow, change: Omit<NativeAssigneeChange, 'change_id'>): string {
+  beginAssigneeChange(row: NativeTaskRow, change: NativeAssigneeIntent): string {
     const id = randomUUID()
     const result = this.db.prepare(`INSERT INTO native_topic_assignee_changes
-        (create_token, change_id, task_guid, list_guid, bot_id, app_id, operation, target_app)
-      SELECT t.create_token, ?, t.task_guid, l.list_guid, l.bot_id, l.app_id, ?, ?
+        (create_token, change_id, task_guid, list_guid, bot_id, app_id, operation, target_app, started_at_ms)
+      SELECT t.create_token, ?, t.task_guid, l.list_guid, l.bot_id, l.app_id, ?, ?, ?
       FROM native_topic_tasks t JOIN native_topic_lists l ON l.chat_id = t.chat_id
       WHERE t.chat_id = ? AND t.topic_anchor = ? AND t.create_token = ? AND t.revision = ?
         AND t.task_guid = ? AND l.list_guid = ? AND l.bot_id = ? AND l.app_id = ?
         AND l.enabled = 1 AND l.blocked = 0 AND t.assignee_app IS ?`)
-      .run(id, change.operation, change.target_app, row.chat_id, row.topic_anchor, row.create_token, row.revision,
+      .run(id, change.operation, change.target_app, Date.now(), row.chat_id, row.topic_anchor, row.create_token, row.revision,
         change.task_guid, change.list_guid, change.bot_id, change.app_id,
         change.operation === 'remove' ? change.target_app : null)
     if (!result.changes) throw new Error('负责人变更前任务或清单已变化')
     return id
+  }
+
+  acknowledgeAssigneeChange(row: NativeTaskRow, changeId: string): void {
+    const result = this.db.prepare(`UPDATE native_topic_assignee_changes SET acknowledged = 1, recovery_code = NULL
+      WHERE create_token = ? AND change_id = ?`).run(row.create_token, changeId)
+    if (!result.changes) throw new Error('负责人回执与原操作不符')
+  }
+
+  assigneeRecoveryCode(row: NativeTaskRow, changeId: string): string {
+    const result = this.db.prepare(`UPDATE native_topic_assignee_changes
+      SET recovery_code = COALESCE(recovery_code, lower(hex(randomblob(6))))
+      WHERE create_token = ? AND change_id = ? AND acknowledged = 0
+      RETURNING recovery_code`).get(row.create_token, changeId) as { recovery_code: string } | undefined
+    if (!result) throw new Error('负责人变更记录已变化')
+    return result.recovery_code
+  }
+
+  confirmNotApplied(row: NativeTaskRow, changeId: string, code: string): void {
+    const result = this.db.prepare(`DELETE FROM native_topic_assignee_changes
+      WHERE create_token = ? AND change_id = ? AND acknowledged = 0 AND recovery_code = ?`)
+      .run(row.create_token, changeId, code)
+    if (!result.changes) throw new Error('负责人变更记录已变化')
   }
 
   discardAssigneeChange(row: NativeTaskRow, changeId: string): void {

@@ -2,7 +2,9 @@ import {
   buildFeishuThreadAppLink, NativeTaskError, redactSecretsAndPii,
   type LarkNativeTasks, type NativeSection, type NativeTask, type NativeTaskInput,
 } from '@workmate/channel-lark'
-import type { NativeAssigneeChange, NativeListRow, NativeTaskRow, NativeTopicRepo, SectionIds } from '../storage/native-topic-repo.js'
+import type {
+  NativeAssigneeChange, NativeAssigneeIntent, NativeListRow, NativeRetry, NativeTaskRow, NativeTopicRepo, SectionIds,
+} from '../storage/native-topic-repo.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
 import { NativeScopeError, readScope, verifyList } from './native-topic-access.js'
@@ -116,7 +118,7 @@ function inspectTask(task: NativeTask, input: NativeTaskInput, confirmed: string
 }
 
 async function changeAssignee(
-  api: LarkNativeTasks, repo: NativeTopicRepo, row: NativeTaskRow, change: Omit<NativeAssigneeChange, 'change_id'>,
+  api: LarkNativeTasks, repo: NativeTopicRepo, row: NativeTaskRow, change: NativeAssigneeIntent,
 ) {
   let changeId: string | undefined
   try {
@@ -127,14 +129,39 @@ async function changeAssignee(
     if (changeId && err instanceof NativeTaskError && err.rejected) repo.discardAssigneeChange(row, changeId)
     throw err
   }
+  if (!changeId) throw new Error('缺少负责人变更记录')
+  repo.acknowledgeAssigneeChange(row, changeId)
+}
+
+function changeVisible(change: NativeAssigneeChange, assigned: string | null) {
+  return change.operation === 'add' ? assigned === change.target_app : assigned !== change.target_app
+}
+
+function reportPendingAssignee(
+  repo: NativeTopicRepo, row: NativeTaskRow, change: NativeAssigneeChange, summary: string,
+): never {
+  const action = change.operation === 'add' ? '添加负责人' : '移除负责人'
+  const time = change.started_at_ms ? new Date(change.started_at_ms).toISOString() : '升级前'
+  const label = '任务「' + summary + '」的' + action + '请求（' + time + '）'
+  if (change.acknowledged) {
+    throw new NativeTaskError(label + '已获飞书回执，成员变化尚不可见。请在飞书核查任务动态，结果可见后发送 /tasks native。')
+  }
+  const code = repo.assigneeRecoveryCode(row, change.change_id)
+  throw new NativeTaskError(label + '结果未知。请发送 /tasks native 重新核对。仅当请求日志证实已拒绝或未发出时，' +
+    '由原应用管理员发送 /tasks native not-applied ' + code + '。仅凭成员列表不能确认。')
 }
 
 export async function syncTask(
   api: LarkNativeTasks, store: LarkBridgeStore, row: NativeTaskRow,
-  list: NativeListRow, listId: string, sections: SectionIds, retryCode?: string,
+  list: NativeListRow, listId: string, sections: SectionIds, check: () => void, retry?: NativeRetry,
 ) {
   const topic = store.topicRepo.getTopic(row.chat_id, row.topic_anchor)
-  if (!topic) return
+  if (!topic) {
+    if (row.task_guid && store.nativeTopicRepo.assigneeState(row, row.task_guid).pending) {
+      throw new NativeTaskError('原话题不存在，无法核对负责人变更')
+    }
+    return
+  }
   const input = taskInput(store, row, topic, listId, sections)
   const verify = () => verifyList(api, list, listId)
   const checkOwner = () => {
@@ -144,7 +171,8 @@ export async function syncTask(
     }
   }
   const repo = store.nativeTopicRepo
-  const id = await ensureTask(api, repo, row, input, list, checkOwner, retryCode)
+  const id = await ensureTask(api, repo, row, input, list, checkOwner, retry?.kind === 'create' ? retry.code : undefined)
+  let recovery = retry?.kind === 'not-applied' ? retry.code : undefined
   // Each update requires fresh task details followed by a fresh list check.
   // These calls are not atomic with writes made by other Feishu clients.
   // At most one removal, addition, content patch and move, then a final read.
@@ -155,12 +183,21 @@ export async function syncTask(
     const pendingAdd = pendingAddition(pending, confirmed, id, listId, list)
     const diff = inspectTask(current, input, confirmed, pendingAdd)
     await verify()
+    check()
     checkOwner()
 
-    // Settle only against a verified remote snapshot. A stale read immediately
-    // after an acknowledged write must not discard the evidence for the next run.
-    if (pending && applied.has(pending.operation) && diff.assigned !== (pendingAdd ?? null)) break
-    if (pending || confirmed !== diff.assigned) {
+    // The previous write can outlive this call or process. Only its own
+    // postcondition, never a matching desired owner, settles an in-flight change.
+    if (recovery) {
+      if (!pending || pending.acknowledged || pending.recovery_code !== recovery || diff.assigned !== confirmed) {
+        throw new NativeTaskError('原操作或成员已变化，请发送 /tasks native 重新核对。')
+      }
+      repo.confirmNotApplied(row, pending.change_id, recovery)
+      recovery = undefined
+    } else if (pending || confirmed !== diff.assigned) {
+      if (pending && !changeVisible(pending, diff.assigned)) {
+        reportPendingAssignee(repo, row, pending, input.summary)
+      }
       repo.recordAssignee(row, id, diff.assigned, pending?.change_id)
     }
     const action = diff.assignee?.operation ?? (Object.keys(diff.patches).length ? 'patch' : diff.move ? 'move' : undefined)

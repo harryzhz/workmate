@@ -35,10 +35,12 @@ interface Request {
 // Only replace the SDK boundary. Use real commands, connection identity, events and SQLite.
 function remoteTasks() {
   const tasks = new Map<string, NativeTask>()
+  const staleMembers = new Map<string, NonNullable<NativeTask['members']>>()
+  const delayed = new Map<string, () => void>()
   const lists: NativeTaskList[] = []
   const sections = [{ guid: 'default', name: '默认', is_default: true }]
   const events: string[] = []
-  const faults = new Map<string, number | 'lost' | 'timeout' | Error>()
+  const faults = new Map<string, number | 'lost' | 'timeout' | 'delayed' | Error>()
   const after = vi.fn(async (_key: string) => {})
   const request = vi.fn(async ({ url, method, data, params }: Request) => {
     const path = url.replace(/^\/open-apis\/task\/v2\//, '')
@@ -86,30 +88,53 @@ function remoteTasks() {
       let task = original
       if (method === 'PATCH') task = { ...task, ...data!.task as NativeTask }
       else if (op === 'add_tasklist') task = { ...task, tasklists: [data!] }
-      else if (op === 'remove_members') task = { ...task, members: [] }
-      else if (op === 'add_members') task = { ...task, ...data }
-      else if (method !== 'GET') throw new Error('unexpected operation')
-      tasks.set(id!, task)
-      result = { task }
+      else if (op === 'remove_members' || op === 'add_members') {
+        const apply = () => {
+          const latest = tasks.get(id!)!
+          const members = [...latest.members!]
+          for (const member of (data as NativeTask).members!) {
+            const index = members.findIndex((m) => m.type === member.type && m.id === member.id && m.role === member.role)
+            if (op === 'add_members' && index < 0) members.push(member)
+            if (op === 'remove_members' && index >= 0) members.splice(index, 1)
+          }
+          tasks.set(id!, { ...latest, members })
+        }
+        if (fault === 'delayed') {
+          delayed.set(key, apply)
+          throw new Error('timeout before the change is visible')
+        }
+        apply()
+        task = tasks.get(id!)!
+      } else if (method !== 'GET') throw new Error('unexpected operation')
+      if (method !== 'GET') tasks.set(id!, task)
+      const stale = method === 'GET' && staleMembers.get(id!)
+      result = { task: stale ? { ...task, members: stale } : task }
     }
     await after(key)
     if (fault === 'lost') throw new Error('request timed out')
     return { code: 0, data: structuredClone(result) }
   })
-  return { request, tasks, lists, sections, events, faults, after }
+  return { request, tasks, lists, sections, events, faults, after, staleMembers, delayed }
 }
 
-function setup(legacy = false) {
+function setup(legacy?: 37 | 39) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const dir = mkdtempSync(join(tmpdir(), 'native-tasks-'))
   if (legacy) {
     const db = new BridgeDatabase(join(dir, DB_FILENAME), {
-      migrations: ALL_MIGRATIONS.filter((m) => m.version <= 37),
+      migrations: ALL_MIGRATIONS.filter((m) => m.version <= legacy),
     })
     db.prepare(`INSERT INTO native_topic_lists (chat_id, bot_id, app_id, list_name, list_guid)
       VALUES (?, ?, ?, 'legacy', 'list-0')`).run(chatId, manager, 'app-' + manager)
     db.prepare(`INSERT INTO native_topic_tasks (chat_id, topic_anchor, create_token, creating)
       VALUES (?, ?, 'legacy-marker', 1)`).run(chatId, anchor)
+    if (legacy === 39) {
+      db.exec("UPDATE native_topic_tasks SET creating = 0, task_guid = 'task-0'")
+      db.prepare(`INSERT INTO native_topic_assignee_changes
+        (create_token, change_id, task_guid, list_guid, bot_id, app_id, operation, target_app)
+        VALUES ('legacy-marker', 'legacy-change', 'task-0', 'list-0', ?, ?, 'add', ?)`)
+        .run(manager, 'app-' + manager, 'app-' + manager)
+    }
     db.close()
   }
   const remote = remoteTasks()
@@ -533,7 +558,7 @@ describe('native Feishu task lists', () => {
   })
 
   it('does not grant v37 intents a new replay window on upgrade', async () => {
-    const app = setup(true)
+    const app = setup(37)
     app.lists.push({
       guid: 'list-0', owner: { type: 'app', id: 'app-' + manager },
       members: [{ type: 'chat', id: chatId, role: 'viewer' }],
@@ -616,12 +641,12 @@ describe('native task assignee handoff', () => {
     return restarted
   }
 
-  async function expectRecovered(app: ReturnType<typeof setup>) {
+  async function expectRecovered(app: ReturnType<typeof setup>, owner = next) {
     expect(await app.command()).toContain('已同步')
     expect(app.store.nativeTopicRepo.get(chatId)?.blocked).toBe(0)
     expect(app.store.nativeTopicRepo.outstanding(chatId)).toBe(0)
     expect(app.tasks.size).toBe(2)
-    expect(app.tasks.get('task-0')?.members).toEqual([member(next)])
+    expect(app.tasks.get('task-0')?.members).toEqual([member(owner)])
     expect(app.tasks.get('task-1')?.members).toEqual([member(peer)])
     const writes = app.events.filter((event) => !event.startsWith('GET '))
     expect(await app.command()).toContain('已同步')
@@ -638,9 +663,9 @@ describe('native task assignee handoff', () => {
     expect(app.events.slice(before).filter((event) => event === remove)).toHaveLength(key === add ? 1 : 0)
   })
 
-  it.each([add, remove])('reconciles %s that timed out without landing and retires the old attempt', async (key) => {
+  it.each([add, remove])('retires %s only when the request was definitely not sent', async (key) => {
     const app = await handoff()
-    app.faults.set(key, 'timeout')
+    app.faults.set(key, Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }))
     expect(await app.command()).toContain('未完成')
     expect(app.tasks.get('task-0')?.members).toEqual(key === add ? [] : [member(peer)])
     const restarted = reassign(app)
@@ -649,6 +674,181 @@ describe('native task assignee handoff', () => {
     const before = app.events.length
     expect(await restarted.command()).toContain('额外成员')
     expect(app.events.slice(before).every((event) => event.startsWith('GET '))).toBe(true)
+  })
+
+  function pending(app: ReturnType<typeof setup>) {
+    return app.store.db.prepare('SELECT change_id, operation, acknowledged FROM native_topic_assignee_changes').get()
+  }
+
+  it('preserves an unknown v39 operation through upgrade without assuming a receipt', async () => {
+    const app = setup(39)
+    app.lists.push({
+      guid: 'list-0', owner: { type: 'app', id: 'app-' + manager },
+      members: [{ type: 'chat', id: chatId, role: 'viewer' }],
+      url: 'https://applink.feishu.cn/client/todo/task_list?guid=list-0',
+    })
+    app.tasks.set('task-0', {
+      guid: 'task-0', extra: 'legacy-marker', members: [], tasklists: [{ tasklist_guid: 'list-0', section_guid: 'default' }],
+    })
+    app.seed()
+    expect(await app.command()).toContain('升级前')
+    expect(pending(app)).toMatchObject({ change_id: 'legacy-change', acknowledged: 0 })
+    expect(app.events).not.toContain(add)
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    await expectRecovered(reassign(app))
+  })
+
+  it('keeps the intent if saving the successful acknowledgement fails', async () => {
+    const app = await handoff()
+    app.store.db.exec(`CREATE TRIGGER deny_ack BEFORE UPDATE OF acknowledged ON native_topic_assignee_changes
+      WHEN NEW.operation = 'add' BEGIN SELECT RAISE(ABORT, 'ack failed'); END`)
+    expect(await app.command()).toContain('本地保存')
+    app.store.db.exec('DROP TRIGGER deny_ack')
+    expect(pending(app)).toMatchObject({ operation: 'add', acknowledged: 0 })
+    app.staleMembers.set('task-0', [])
+    const restarted = reassign(app)
+    expect(await restarted.command()).toContain('结果未知')
+    expect(app.events.filter((key) => key === add)).toHaveLength(1)
+    app.staleMembers.clear()
+    await expectRecovered(restarted)
+  })
+
+  describe.each([false, true])('delayed visibility with restart=%s', (restart) => {
+    it.each(['late add', 'accepted add', 'late removal'])('waits for the original %s before changing owners', async (scenario) => {
+      let app = await handoff()
+      const removing = scenario === 'late removal'
+      const accepted = scenario === 'accepted add'
+      const operation = removing ? remove : add
+      if (accepted) {
+        app.after.mockImplementation(async (key) => {
+          if (key === add) app.staleMembers.set('task-0', [])
+        })
+      } else app.faults.set(operation, 'delayed')
+      expect(await app.command()).toContain('未完成')
+      app.after.mockReset()
+      const original = pending(app)
+      expect(original).toMatchObject({ operation: removing ? 'remove' : 'add', acknowledged: Number(accepted) })
+      const before = app.events.length
+      if (restart) app = app.restart()
+      const owner = removing ? peer : next
+      app.store.topicRepo.updateOwnerBotId(chatId, anchor, owner)
+      app.seed('second')
+      for (let i = 0; i < 3; i++) {
+        const result = await app.command()
+        expect(result).toContain('未完成')
+        expect(result).not.toContain('已同步')
+        expect(result).toContain(accepted ? '已获飞书回执' : '结果未知')
+        if (accepted) expect(result).not.toContain('not-applied')
+        expect(pending(app)).toEqual(original)
+        expect(app.store.nativeTopicRepo.outstanding(chatId)).toBe(1)
+        expect(app.store.nativeTopicRepo.get(chatId)?.blocked).toBe(0)
+        expect(app.tasks.get('task-1')?.members).toEqual([member(peer)])
+      }
+      expect(app.events.slice(before).filter((key) => key.includes('task-0') && !key.startsWith('GET '))).toEqual([])
+      if (accepted) app.staleMembers.clear()
+      else app.delayed.get(operation)!()
+      expect(app.tasks.get('task-0')?.members).toEqual(removing ? [] : [member(manager)])
+      await expectRecovered(app, owner)
+      expect(pending(app)).toBeUndefined()
+    })
+  })
+
+  async function unknownChange(key: string) {
+    const app = await handoff()
+    app.faults.set(key, 'timeout')
+    expect(await app.command()).toContain('未完成')
+    const restarted = reassign(app)
+    const result = await restarted.command()
+    expect(result).toContain('请求日志')
+    const command = result.match(/native not-applied [a-f0-9]{12}/)?.[0]
+    expect(command).toBeDefined()
+    return { app: restarted, command: command! }
+  }
+
+  it.each([add, remove])('accepts logged non-execution for one %s only from the original admin', async (key) => {
+    const { app, command } = await unknownChange(key)
+    const original = pending(app)
+    const before = app.events.length
+    expect(await app.command(command, manager, 'visitor')).toContain('管理员')
+    expect(await app.command(command, manager, 'admin', 'bot')).toContain('人类管理员')
+    expect(await app.command(command, peer)).toContain('原清单')
+    expect(await app.command(command.replace('not-applied', 'retry'))).toContain('确认码无效')
+    expect(await app.command(command + 'x')).toContain('确认码无效')
+    expect(await app.nativeTopics.command('another', manager, false, {
+      kind: 'not-applied', code: command.split(' ')[2]!,
+    })).not.toContain('已同步')
+    expect(app.events).toHaveLength(before)
+    expect(pending(app)).toEqual(original)
+    const restarted = app.restart()
+    expect(await restarted.command(command)).toContain('已同步')
+    expect(pending(restarted)).toBeUndefined()
+    expect(await restarted.command(command)).toContain('确认码无效')
+    await expectRecovered(restarted)
+  })
+
+  it('surfaces a background recovery prompt on the next command even past the first batch', async () => {
+    const app = await handoff()
+    app.faults.set(add, 'timeout')
+    await app.command()
+    for (let i = 0; i < 12; i++) app.seed('earlier-' + i)
+    expect(await app.command()).toContain('待同步')
+    await flush()
+    expect(app.tasks.size).toBe(13)
+    expect(await app.command()).toContain('native not-applied')
+    expect(app.events.filter((event) => event === add)).toHaveLength(1)
+  })
+
+  it('does not apply a previous confirmation to a new operation on the same task', async () => {
+    const { app, command } = await unknownChange(add)
+    app.faults.set(add, 'timeout')
+    expect(await app.command(command)).toContain('未完成')
+    const newer = pending(app)
+    expect(await app.command()).toContain('native not-applied')
+    expect(await app.command(command)).toContain('确认码无效')
+    expect(pending(app)).toEqual(newer)
+    expect(app.events.filter((event) => event === add)).toHaveLength(2)
+  })
+
+  it('revokes the recovery code on disable but preserves the original operation', async () => {
+    const { app, command } = await unknownChange(add)
+    const original = pending(app)
+    await app.command('native off')
+    expect(await app.command(command)).toContain('确认码无效')
+    const again = await app.command()
+    expect(again).toContain('not-applied')
+    expect(again).not.toContain(command)
+    expect(await app.command(command)).toContain('确认码无效')
+    expect(pending(app)).toEqual(original)
+  })
+
+  it('refuses negative confirmation if the previous addition has become visible', async () => {
+    const { app, command } = await unknownChange(add)
+    const original = pending(app)
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    const before = app.events.length
+    expect(await app.command(command)).toContain('已变化')
+    expect(app.events.slice(before).every((key) => key.startsWith('GET '))).toBe(true)
+    expect(pending(app)).toEqual(original)
+    await expectRecovered(app)
+  })
+
+  it('rechecks sharing after the task read even with an admin confirmation', async () => {
+    const { app, command } = await unknownChange(remove)
+    const original = pending(app)
+    app.after.mockImplementation(async (key) => {
+      if (key === 'GET tasks/task-0') shareElsewhere(app)
+    })
+    const before = app.events.length
+    const list = app.lists[0]!
+    expect(await app.command(command)).toContain('只读权限')
+    expect(app.store.nativeTopicRepo.get(chatId)?.blocked).toBe(1)
+    expect(await app.command(command)).toContain('确认码无效')
+    expect(app.events.slice(before).every((key) => key.startsWith('GET '))).toBe(true)
+    expect(pending(app)).toEqual(original)
+    app.after.mockReset()
+    app.lists[0] = list
+    expect(await app.command()).not.toContain(command)
+    expect(await app.command(command)).toContain('确认码无效')
   })
 
   it.each([add, remove])('retains a landed %s if SQLite rejects the receipt', async (key) => {
@@ -742,12 +942,12 @@ describe('native task assignee handoff', () => {
   it('retains an acknowledged addition through a stale read and revoked list access', async () => {
     const app = await handoff()
     app.after.mockImplementation(async (key) => {
-      if (key === add) app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [] })
+      if (key === add) app.staleMembers.set('task-0', [])
     })
     expect(await app.command()).toContain('未完成')
     expect(app.events.filter((event) => event === add)).toHaveLength(1)
     app.after.mockReset()
-    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [member(manager)] })
+    app.staleMembers.clear()
     const list = app.lists[0]!
     shareElsewhere(app)
     const restarted = reassign(app)

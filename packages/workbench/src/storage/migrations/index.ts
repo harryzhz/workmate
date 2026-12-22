@@ -41,6 +41,7 @@ import { UNVERIFIED_BOARD_APP_MIGRATION } from './036-unverified-board-app.js'
 import { NATIVE_TOPIC_LISTS_MIGRATION } from './037-native-topic-lists.js'
 import { NATIVE_CREATE_RECOVERY_MIGRATION } from './038-native-create-recovery.js'
 import { NATIVE_ASSIGNEE_CHANGES_MIGRATION } from './039-native-assignee-changes.js'
+import { NATIVE_ASSIGNEE_RECEIPTS_MIGRATION } from './040-native-assignee-receipts.js'
 
 export type { SqlMigration }
 export {
@@ -83,6 +84,7 @@ export {
   NATIVE_TOPIC_LISTS_MIGRATION,
   NATIVE_CREATE_RECOVERY_MIGRATION,
   NATIVE_ASSIGNEE_CHANGES_MIGRATION,
+  NATIVE_ASSIGNEE_RECEIPTS_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -125,6 +127,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   NATIVE_TOPIC_LISTS_MIGRATION,
   NATIVE_CREATE_RECOVERY_MIGRATION,
   NATIVE_ASSIGNEE_CHANGES_MIGRATION,
+  NATIVE_ASSIGNEE_RECEIPTS_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

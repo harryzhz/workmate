@@ -161,7 +161,7 @@ describe('Migration 030 & TopicRepo', () => {
     const store = new LarkBridgeStore(dir)
     try {
       const stats = store.getStorageStats()
-      expect(stats.schemaVersion).toBe(39)
+      expect(stats.schemaVersion).toBe(40)
       expect(stats.tableCounts.chat_topics).toBe(0)
       const indexes = store.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'chat_topics'")
