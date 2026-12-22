@@ -88,16 +88,19 @@ function normalizeNullableNumber(
   return Number.isFinite(incoming) ? Math.floor(incoming) : null
 }
 
-// Keep the test and deletion in one SQL statement. A Pin can appear between
-// remote cleanup and the local deletion transaction (including on another bot).
-export function deleteUnpinnedBoard(db: BridgeDatabase, chatId: string): boolean {
+// A Pin or Tab may appear after remote cleanup. Reject the local deletion atomically.
+export function deleteClearedBoard(db: BridgeDatabase, chatId: string): boolean {
   const deleted = db.prepare(
     `DELETE FROM chat_topic_boards WHERE chat_id = ?
+       AND COALESCE(chat_tab_id, '') = '' AND COALESCE(chat_tab_url, '') = ''
        AND NOT EXISTS (SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ?)`,
   ).run(chatId, chatId)
   if (Number(deleted.changes)) return true
   if (db.prepare('SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ? LIMIT 1').get(chatId)) {
     throw new Error('仍有看板消息 Pin 待清理，已保留配置，请重试')
+  }
+  if (db.prepare('SELECT 1 FROM chat_topic_boards WHERE chat_id = ?').get(chatId)) {
+    throw new Error('仍有群标签页待清理，已保留配置，请重试')
   }
   return false
 }
@@ -352,6 +355,6 @@ export class TopicBoardRepo {
   deleteBoard(rawChatId: string): boolean {
     const chatId = rawChatId.trim()
     if (!chatId) return false
-    return deleteUnpinnedBoard(this.db, chatId)
+    return deleteClearedBoard(this.db, chatId)
   }
 }

@@ -111,6 +111,12 @@ function setup(legacy?: LegacyCard) {
       },
       patchMessageCard: (messageId: string) => patch(id, messageId),
       listChatTabs: listTabs,
+      deleteChatTabs: async (_chat: string, ids: readonly string[]) => {
+        for (const id of ids) {
+          const index = tabs.findIndex(tab => tab.tabId === id)
+          if (index >= 0) tabs.splice(index, 1)
+        }
+      },
       createChatTab: async (_chat: string, input: { tabName: string; url: string; isBuiltIn: boolean }) => {
         const tab = { ...input, tabId: 'board-tab', tabType: 'url' }
         tabs.push(tab)
@@ -189,7 +195,8 @@ describe('board sender and deletion lifecycle', () => {
     expect((await app.remove(kind)).status).toBe(200)
     expect(app.pins).toEqual(new Set(['first-1']))
     if (kind === 'group') {
-      expect((await app.board.syncChatTab(chatId, peer)).ok).toBe(true)
+      expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBeUndefined()
+      expect(await app.board.syncChatTab(chatId, peer)).toMatchObject({ ok: true, action: 'created' })
       app.listTabs.mockRejectedValueOnce({ code: 230027 })
       expect((await app.board.syncChatTab(chatId, peer)).ok).toBe(false)
     }

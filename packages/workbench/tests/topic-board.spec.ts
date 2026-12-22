@@ -929,6 +929,67 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
     expect(mock.tabs.map((tab) => tab.tabId)).toEqual(['other'])
   })
 
+  it.each([true, false])('upgrades a previous origin in place (stored ID=%s) and verifies the same Tab', async (withId) => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    mock.tabs.push({ tabId: 'legacy', tabName: '任务看板', tabType: 'url', url })
+    store.topicBoardRepo.upsertBoard({
+      chatId: 'oc_team', botId: bot.id, chatTabId: withId ? 'legacy' : undefined, chatTabUrl: url,
+    })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'updated', tabId: 'legacy' })
+    expect(mock.transport.listChatTabs).toHaveBeenCalledTimes(2)
+    expect(mock.tabs).toEqual([expect.objectContaining({ tabId: 'legacy', isBuiltIn: true })])
+    expect(new URL(mock.tabs[0]!.url!).origin).toBe('https://workmate.example.com')
+    expect(store.topicBoardRepo.getBoard('oc_team')).toMatchObject({ chatTabId: 'legacy', chatTabUrl: mock.tabs[0]!.url })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'unchanged' })
+    expect(mock.calls.createdTabs).toHaveLength(0)
+    expect(mock.calls.updatedTabs).toHaveLength(1)
+  })
+
+  it('removes only an exact URL-only legacy match after a change of origin', async () => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    const legacy = { tabId: 'legacy', tabName: '任务看板', tabType: 'url', url }
+    mock.tabs.push(legacy, { ...legacy, tabId: 'changed', url: url + '-changed' }, { ...legacy, tabId: 'doc', tabType: 'doc' })
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, chatTabUrl: url })
+    expect(await service.removeChatTab('oc_team', bot.id)).toMatchObject({ ok: true })
+    expect(mock.calls.deletedTabs).toEqual([{ chatId: 'oc_team', tabIds: ['legacy'] }])
+    expect(mock.tabs.map(tab => tab.tabId)).toEqual(['changed', 'doc'])
+    expect(store.topicBoardRepo.getBoard('oc_team')?.chatTabUrl).toBeUndefined()
+  })
+
+  it.each(['duplicate', 'current'])('stops both sync and removal on ambiguous %s URL matches', async (other) => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    const second = other === 'duplicate' ? url : viewer.buildBoardUrl('https://workmate.example.com', 'oc_team')
+    mock.tabs.push(
+      { tabId: 'old', tabName: '任务看板', tabType: 'url', url },
+      { tabId: 'second', tabName: '任务看板', tabType: 'url', url: second },
+    )
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, chatTabUrl: url })
+    for (const action of ['syncChatTab', 'removeChatTab'] as const) {
+      expect(await service[action]('oc_team', bot.id)).toMatchObject({ ok: false, error: expect.stringContaining('多个') })
+      expect(store.topicBoardRepo.getBoard('oc_team')?.chatTabUrl).toBe(url)
+    }
+    expect(mock.calls.createdTabs).toHaveLength(0)
+    expect(mock.calls.updatedTabs).toHaveLength(0)
+    expect(mock.calls.deletedTabs).toHaveLength(0)
+  })
+
+  it.each([
+    'https://old.example.org/workmate/chat-board?chat=other',
+    'https://old.example.org/other?chat=oc_team',
+    'https://old.example.org/workmate/chat-board?chat=oc_team&chat=other',
+    'file:///workmate/chat-board?chat=oc_team',
+  ])('does not adopt an unrelated saved URL %s', async (url) => {
+    const { store, service, mock, bot } = tabFixture()
+    mock.tabs.push({ tabId: 'other', tabName: '任务看板', tabType: 'url', url })
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, chatTabUrl: url })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'created' })
+    expect(mock.calls.updatedTabs).toHaveLength(0)
+    expect(mock.tabs[0]?.url).toBe(url)
+  })
+
   it('does not replace an unrelated link even when the name and a stale stored ID match', async () => {
     const { store, service, mock, bot } = tabFixture()
     mock.tabs.push({ tabId: 'unrelated', tabName: '任务看板', tabType: 'url', url: 'https://other.example.org/workmate/chat-board?chat=oc_team' })

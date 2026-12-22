@@ -119,7 +119,7 @@ function formatLarkBoardError(err: unknown): string {
   return `${detail.code ? `飞书错误 ${detail.code}：` : ''}${detail.message}`
 }
 
-function formatBoardCardError(err: unknown): string {
+export function formatBoardOperationError(err: unknown): string {
   // Missing-scope errors include an app-specific authorization URL.
   if (describeLarkApiError(err).code === '99991672') return '飞书应用缺少对应权限（99991672）'
   return redactSecretsAndPii(formatLarkBoardError(err))
@@ -149,11 +149,13 @@ function findBoardTab(
   const candidates = tabs.filter((tab) => {
     if (tab.tabType !== 'url' || !tab.url) return false
     const link = URL.parse(tab.url)
-    if (!link || link.pathname !== WORKMATE_CHAT_BOARD_PATH || link.searchParams.get('chat') !== chatId) return false
-    return link.origin === target?.origin || (tab.tabId === saved?.chatTabId && tab.url === saved.chatTabUrl)
+    if (!link || !['http:', 'https:'].includes(link.protocol) || link.username || link.password ||
+        link.pathname !== WORKMATE_CHAT_BOARD_PATH || link.searchParams.getAll('chat').length !== 1 ||
+        link.searchParams.get('chat') !== chatId) return false
+    if (link.origin === target?.origin) return true
+    // Older installations could persist the exact URL without a tab ID.
+    return tab.url === saved?.chatTabUrl && (!saved.chatTabId || saved.chatTabId === tab.tabId)
   })
-  const known = candidates.find((tab) => tab.tabId === saved?.chatTabId)
-  if (known) return known
   if (candidates.length > 1) throw new Error('群中存在多个看板链接，请核对后重试')
   return candidates[0]
 }
@@ -532,7 +534,7 @@ export class TopicBoardService {
         // permission failure, background refresh or timeout never authorizes this.
         const recoverLegacy = options.ensurePin && sender === 'unknown' && code === '230027'
         if (!invalidCard && !recoverLegacy) {
-          const error = `更新原卡片失败（${formatBoardCardError(err)}），已保留原卡，请稍后重试`
+          const error = `更新原卡片失败（${formatBoardOperationError(err)}），已保留原卡，请稍后重试`
           repo.recordError(chatId, ownerBot.id, error, nowMs)
           return { ok: false, error }
         }
@@ -663,7 +665,7 @@ export class TopicBoardService {
     } catch (err) {
       const interrupted = this.interruptedWrite(writer)
       if (interrupted) return interrupted
-      const readable = `发送群任务看板卡片失败：${formatBoardCardError(err)}`
+      const readable = `发送群任务看板卡片失败：${formatBoardOperationError(err)}`
       this.host.store.topicBoardRepo.recordError(chatId, existing?.botId ?? botId, readable, nowMs)
       return { ok: false, error: readable }
     }
@@ -684,7 +686,7 @@ export class TopicBoardService {
         await transport.putChatTopNotice(chatId, newMsgId)
         pinnedMode = 'top_notice'
       } catch (topErr) {
-        warning = `群置顶不可用（${formatBoardCardError(topErr)}）`
+        warning = `群置顶不可用（${formatBoardOperationError(topErr)}）`
       }
     }
 
@@ -736,7 +738,7 @@ export class TopicBoardService {
         repo.forgetPin(chatId, messageId)
       }
       const interrupted = this.interruptedWrite(writer)
-      const error = interrupted?.error ?? `消息 Pin 失败（${formatBoardCardError(err)}）。请用 /tasks pin 重试`
+      const error = interrupted?.error ?? `消息 Pin 失败（${formatBoardOperationError(err)}）。请用 /tasks pin 重试`
       const board = repo.recordError(chatId, botId, error, this.nowMs())
       return interrupted ?? { ...result, ok: false, error, board }
     }
@@ -802,7 +804,7 @@ export class TopicBoardService {
       } catch (err) {
         const interrupted = this.interruptedWrite(writer)
         if (interrupted) return { interrupted }
-        warning ??= `取消${label} Pin 失败（${formatBoardCardError(err)}）`
+        warning ??= `取消${label} Pin 失败（${formatBoardOperationError(err)}）`
         continue
       }
       repo.forgetPin(chatId, messageId)
@@ -908,13 +910,19 @@ export class TopicBoardService {
       const tabs = await transport.listChatTabs(chatId)
       const blocked = interrupted()
       if (blocked) return blocked
-      const matched = findBoardTab(tabs, chatId, origin, repo.getBoard(chatId))
+      const saved = repo.getBoard(chatId)
+      const matched = findBoardTab(tabs, chatId, origin, saved)
       const fresh = matched?.url && this.isBoardTabUrlFresh(matched.url, url, chatId, nowMs)
       const target = { tabName: DEFAULT_CHAT_TAB_NAME, url: fresh ? matched.url : url, isBuiltIn: true }
       let action: TopicChatTabSyncResult['action'] = 'unchanged'
       let tab = matched
       if (!matched || !fresh || matched.tabName !== target.tabName || !matched.isBuiltIn) {
         action = matched ? 'updated' : 'created'
+        // A concurrent disable or interrupted readback still needs a cleanup target.
+        // Only the verified response below can publish an ID and successful sync time.
+        if (!saved?.chatTabId && !saved?.chatTabUrl) {
+          repo.upsertBoard({ chatId, botId: ownerBotId, chatTabUrl: target.url, updatedAtMs: nowMs })
+        }
         const receipt = matched
           ? await transport.updateChatTab(chatId, { ...target, tabId: matched.tabId })
           : await transport.createChatTab(chatId, target)
@@ -937,7 +945,7 @@ export class TopicBoardService {
       })
       return { ok: true, action, tabId: tab.tabId, url: tab.url, board }
     } catch (err) {
-      const error = `同步飞书群顶栏标签页失败（请确认应用已开通 im:chat.tabs:read 与 im:chat.tabs:write_only 权限）：${formatBoardCardError(err)}`
+      const error = `同步飞书群顶栏标签页失败（请确认应用已开通 im:chat.tabs:read 与 im:chat.tabs:write_only 权限）：${formatBoardOperationError(err)}`
       this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
       return { ok: false, code: 'lark_api_error', error }
     }
@@ -970,7 +978,7 @@ export class TopicBoardService {
             if (interrupted) return interrupted
           }
         } catch (err) {
-          const error = `移除飞书群顶栏标签页失败：${formatBoardCardError(err)}`
+          const error = `移除飞书群顶栏标签页失败：${formatBoardOperationError(err)}`
           this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
           return { ok: false, code: 'lark_api_error', error }
         }

@@ -29,7 +29,7 @@ import {
   tightenFileMode,
   type BridgeDatabase,
 } from './database.js'
-import { deleteUnpinnedBoard } from './topic-board-repo.js'
+import { deleteClearedBoard } from './topic-board-repo.js'
 
 const SNAPSHOT_DEBOUNCE_MS = 500
 const RUNTIME_CONCURRENCY_LIMITS_META_KEY = 'runtime_concurrency_limits_json'
@@ -404,7 +404,7 @@ export class ConfigRepo {
           this.handoffBoard(chatId, id, nextBotId)
         } else {
           deleteTopicsByChatStmt.run(chatId)
-          deleteUnpinnedBoard(this.db, chatId)
+          deleteClearedBoard(this.db, chatId)
         }
       }
 
@@ -594,7 +594,7 @@ export class ConfigRepo {
       if (nextBotId) {
         this.handoffBoard(chatId, botId, nextBotId)
       } else {
-        deleteUnpinnedBoard(this.db, chatId)
+        deleteClearedBoard(this.db, chatId)
       }
       return true
     })
