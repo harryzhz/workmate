@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LarkAskUserAnswer, LarkAskUserQuestionItem } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -572,6 +572,121 @@ function lateFixture() {
   return { host, fake, service, input, binding, click }
 }
 
+
+function legacyQuestion(chatType: 'group' | 'p2p') {
+  const fixture = lateFixture()
+  const { store } = fixture.host
+  const binding = {
+    ...fixture.binding, chatType: undefined, trigger: chatType === 'p2p' ? 'p2p' : 'mention',
+    userOpenId: chatType === 'p2p' ? 'ou_peer' : undefined,
+  }
+  store.upsertBot({ ...store.getBot(binding.botId)!, p2pEnabled: true, allowedUsers: ['ou_peer'] })
+  store.upsertBinding(binding)
+  expect(store.getBinding(binding.routeKey)?.chatType).toBeUndefined()
+  return { ...fixture, binding }
+}
+
+it.each(['group', 'p2p'] as const)('accepts a valid early answer on a legacy %s binding', async (chatType) => {
+  const { service, host, input } = legacyQuestion(chatType)
+  const wait = service.requestForSession(input)
+  await Promise.resolve()
+  const card = service.listPending()[0]!
+  expect(card).toMatchObject({ chatType, cardMessageId: 'om_ask' })
+  const answers = [{ id: 'q', selected: ['青色'] }]
+  expect(service.answerFromOwnerWeb(card.id, { answers }).ok).toBe(true)
+  expect(await wait).toMatchObject({ status: 'answered', answers })
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  service.dispose()
+})
+
+it.each(['group', 'p2p'] as const)('reopens a legacy %s database and resumes the original card once', async (chatType) => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = legacyQuestion(chatType)
+  const wait = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const result = await wait
+  expect(result.status).toBe('pending')
+  const id = result.questionId!
+  service.dispose()
+  const dir = dirname(host.store.db.dbPath)
+  host.store.close()
+  openStores.splice(openStores.indexOf(host.store), 1)
+  host.store = new LarkBridgeStore(dir)
+  openStores.push(host.store)
+  const restored = new FeishuAskUserService(host)
+  restored.start()
+  const expected = { id, chatType, sessionId: input.sessionId, cardMessageId: 'om_ask', mode: 'continued' }
+  expect(restored.listPending()).toMatchObject([expected])
+  expect(host.store.getBinding(binding.routeKey)?.chatType).toBeUndefined()
+  expect(host.sendOriginCard).toHaveBeenCalledOnce()
+  const action = { ...click(id), operatorOpenId: chatType === 'p2p' ? 'ou_peer' : 'ou_admin' }
+  host.resumeQuestion.mockImplementationOnce(() => true)
+  await restored.handleCardAction(action)
+  expect(restored.answerFromOwnerWeb(id, { skip: true }).ok).toBe(false)
+  const job = host.resumeQuestion.mock.calls[0]![0]
+  expect(job.view).toMatchObject({ id, chatType, sessionId: input.sessionId })
+  expect(job.canSubmit()).toBe(true)
+  expect(job.cardMessageId).toBe(expected.cardMessageId)
+  expect(restored.listPending()[0]?.queued).toBe(true)
+  job.onAccepted()
+  await restored.handleCardAction(action)
+  expect(host.resumeQuestion).toHaveBeenCalledOnce()
+  expect(host.onInteractionSettled).toHaveBeenCalledOnce()
+  expect(loadWaitingQuestions(host.store.db)).toEqual([])
+  restored.dispose()
+})
+
+it.each([
+  ['group', { chatType: 'p2p' }], ['p2p', { chatType: 'group' }],
+  ['p2p', { userOpenId: 'ou_other' }], ['group', { sessionId: 'other' }],
+  ['group', { chatId: 'oc_other' }], ['p2p', { trigger: 'mention' }],
+] as const)('rejects a legacy %s answer after a conflicting binding change %j', async (chatType, change) => {
+  const { service, host, binding, input } = legacyQuestion(chatType)
+  const wait = service.requestForSession(input)
+  await Promise.resolve()
+  const card = service.listPending()[0]!
+  host.store.upsertBinding({ ...binding, ...change })
+  expect(service.answerFromOwnerWeb(card.id, { skip: true }).ok).toBe(false)
+  expect((await wait).status).toBe('cancelled')
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  service.dispose()
+})
+
+it('keeps the explicit binding requirement for an approval on a legacy session', async () => {
+  const { service, input } = legacyQuestion('group')
+  const wait = service.requestForSession({ ...input, questions: [{
+    id: 'auth', question: '是否授权', options: [{ label: '允许' }, { label: '拒绝' }],
+    intent: { kind: 'approval', approve: '允许', reject: '拒绝' },
+  }] })
+  const id = service.listPending()[0]!.id
+  expect(service.answerFromOwnerWeb(id, { answers: [{ id: 'auth', selected: ['允许'] }] }).ok).toBe(false)
+  expect((await wait).status).toBe('cancelled')
+  service.dispose()
+})
+
+it('does not restore a legacy private card after access was revoked', async () => {
+  vi.useFakeTimers()
+  const { service, host, binding, input } = legacyQuestion('p2p')
+  const wait = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect((await wait).status).toBe('pending')
+  service.dispose()
+  host.store.upsertBot({ ...host.store.getBot(binding.botId)!, allowedUsers: ['ou_other'] })
+  service.start()
+  expect(service.listPending()).toEqual([])
+  expect(loadWaitingQuestions(host.store.db)).toEqual([])
+  service.dispose()
+})
+
+it('does not infer a private target over an explicit group when sending a question', async () => {
+  const { service, host, binding, input } = legacyQuestion('p2p')
+  host.store.upsertBinding({ ...binding, chatType: 'group' })
+  const wait = service.requestForSession(input)
+  expect(host.sendOriginCard).not.toHaveBeenCalled()
+  expect((await wait).status).toBe('cancelled')
+  service.dispose()
+})
+
 it('releases CLI wait once, leaves the original card alone and resumes the same task once beyond 30 minutes', async () => {
   vi.useFakeTimers()
   const { service, host, input, click } = lateFixture()
@@ -752,13 +867,17 @@ it('does not steer the next task when the same agent is now running a different 
 })
 
 it.each([
-  ['p2p', 'owner', false], ['p2p', 'peer', true], ['group', 'peer', false], ['group', 'peer', true],
-] as const)('preserves only the original requester for a second %s question via %s (late=%s)', async (chatType, by, late) => {
+  ['p2p', 'owner', false, false], ['p2p', 'peer', true, false], ['group', 'peer', false, false], ['group', 'peer', true, false],
+  ['p2p', 'peer', true, true], ['group', 'peer', true, true],
+] as const)('preserves only the original requester for a second %s question via %s (late=%s, legacy=%s)', async (chatType, by, late, legacy) => {
   vi.useFakeTimers()
   const { host, service, binding, input, click } = lateFixture()
   const { store } = host
   store.upsertBot({ ...store.getBot(binding.botId)!, p2pEnabled: true, allowedUsers: ['ou_peer'] })
-  store.upsertBinding({ ...binding, chatType, userOpenId: chatType === 'p2p' ? 'ou_peer' : undefined })
+  store.upsertBinding({
+    ...binding, chatType: legacy ? undefined : chatType, trigger: chatType === 'p2p' ? 'p2p' : 'mention',
+    userOpenId: chatType === 'p2p' ? 'ou_peer' : undefined,
+  })
   Object.assign(host, { getExecutingTurnContext: () => ({
     ...binding, chatType, senderType: 'user', senderOpenId: 'ou_peer', messageId: 'om_root',
     replyMode: 'chat', replyInThread: false,

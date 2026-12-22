@@ -9,6 +9,7 @@ import type { ExecutingTurnContext, InboundPipelineHost } from './inbound-pipeli
 import type { QuestionDelivery } from './question-admission.js'
 import type { AgentDecision } from './session-coordinator.js'
 import type { LarkBridgeStore } from './store.js'
+import type { LarkSessionBinding } from './types.js'
 
 const REPLY_PREFIX = 'question_reply_'
 
@@ -67,10 +68,20 @@ export function captureQuestionTarget(host: FeishuAskUserServiceHost, sid: strin
   }
 }
 
+function matchesQuestionChatType(binding: LarkSessionBinding, expected: 'group' | 'p2p'): boolean {
+  // Only legacy bindings lack chatType. A private trigger cannot override an explicit group.
+  if (binding.chatType === 'group' && binding.trigger === 'p2p') return false
+  return (binding.chatType ?? (binding.trigger === 'p2p' ? 'p2p' : 'group')) === expected
+}
+
 export function resolveQuestionOrigin(host: FeishuAskUserServiceHost, sid: string, ordinary: boolean) {
   const base = resolveFeishuApprovalOrigin(host, sid)
-  const requester = ordinary && host.getExecutingTurnContext(sid)?.questionRequester
-  if (!base || !requester) return base
+  if (!base || !ordinary) return base
+  const requester = host.getExecutingTurnContext(sid)?.questionRequester
+  if (!requester) {
+    const binding = host.store.getBindingBySessionId(sid)
+    return binding && !matchesQuestionChatType(binding, base.origin.chatType) ? null : base
+  }
   const { bot, origin } = base
   if (requester.sessionId !== sid || !origin.chatId) return null
   const view = {
@@ -84,6 +95,7 @@ export function resolveQuestionOrigin(host: FeishuAskUserServiceHost, sid: strin
 
 export function isQuestionCurrent(store: LarkBridgeStore, { view, origin, target }: {
   view: Pick<PendingUserQuestionView, 'sessionId' | 'botId' | 'chatId' | 'chatType' | 'requesterOpenId'>
+    & Partial<Pick<PendingUserQuestionView, 'questions'>>
   origin: LarkReminderOrigin
   target: QuestionTarget
 }): boolean {
@@ -100,9 +112,10 @@ export function isQuestionCurrent(store: LarkBridgeStore, { view, origin, target
   if (task && (task.archivedAtMs || task.botId !== bot.id || task.chatId !== view.chatId)) return false
   const binding = target.routeKey && store.getBinding(target.routeKey)
   if (!binding) return !target.bound
+  if (binding.chatType === undefined && view.questions?.some((q) => q.intent)) return false
   return binding.sessionId === view.sessionId && binding.botId === bot.id &&
     binding.chatId === view.chatId && binding.larkAppId === origin.larkAppId &&
-    binding.chatType === view.chatType && (view.chatType !== 'p2p' || binding.userOpenId === origin.userOpenId)
+    matchesQuestionChatType(binding, view.chatType) && (view.chatType !== 'p2p' || binding.userOpenId === origin.userOpenId)
 }
 
 /** A reply is data for a pinned session, never an incoming user command or a new routing decision. */
