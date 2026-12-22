@@ -3,7 +3,9 @@ import {
 } from '@workmate/channel-lark'
 import type { NativeListRow, SectionIds } from '../storage/native-topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
-import { ensureList, ensureSections, syncTask, verifyList } from './native-topic-sync.js'
+import { NativeScopeError, verifyList } from './native-topic-access.js'
+import { ensureList } from './native-topic-creation.js'
+import { ensureSections, syncTask } from './native-topic-sync.js'
 import type { TopicService } from './topic-service.js'
 
 const BATCH_SIZE = 10
@@ -20,6 +22,7 @@ interface NativeHost {
 interface Run {
   controller: AbortController
   explicit: boolean
+  retryCode?: string
   result: Promise<string>
 }
 
@@ -72,7 +75,7 @@ export class NativeTopicService {
     }
   }
 
-  async command(chatId: string, botId: string, off: boolean): Promise<string> {
+  async command(chatId: string, botId: string, off: boolean, retryCode?: string): Promise<string> {
     if (this.disposed) return '同步服务已停止，请稍后重试'
     try {
       const repo = this.host.store.nativeTopicRepo
@@ -86,14 +89,24 @@ export class NativeTopicService {
       if (!bot?.enabled || !this.eligible(chatId, botId)) throw new NativeTaskError(RETRY)
       const current = this.runs.get(chatId)
       if (current?.controller.signal.aborted) return '正在停止原同步，请稍后重试'
-      if (current?.explicit) return await current.result
+      if (current?.explicit) {
+        if (retryCode && current.retryCode !== retryCode) return '正在同步，请完成后再核对重试。'
+        return await current.result
+      }
       if (current) {
         await current.result
         if (current.controller.signal.aborted || !repo.get(chatId)?.enabled) return '本次同步已停止。'
-        return await this.command(chatId, botId, false)
+        return await this.command(chatId, botId, false, retryCode)
       }
-      const row = repo.reserve(chatId, botId, bot.larkAppId)
-      return await this.start(row, true)
+      if (retryCode) {
+        const row = repo.get(chatId)
+        const match = row?.list_guid
+          ? row.enabled && !row.blocked && repo.taskForRetry(chatId, retryCode)
+          : row?.creating && row.retry_code === retryCode
+        if (!row || !match) return '确认码无效或已过期，请发送 /tasks native 重新核对。'
+        return await this.start(row, true, retryCode)
+      }
+      return await this.start(repo.reserve(chatId, botId, bot.larkAppId), true)
     } catch (err) {
       return '未能完成原生清单操作。' + readable(err)
     }
@@ -117,7 +130,7 @@ export class NativeTopicService {
       this.timers.delete(chatId)
       try {
         const row = this.host.store.nativeTopicRepo.get(chatId)
-        if (!row?.enabled || this.disposed) return
+        if (!row?.enabled || row.blocked || this.disposed) return
         void this.start(row, false).catch((err) => this.host.warn(readable(err)))
       } catch (err) {
         this.host.warn(readable(err))
@@ -127,7 +140,7 @@ export class NativeTopicService {
     this.timers.set(chatId, timer)
   }
 
-  private start(row: NativeListRow, explicit: boolean): Promise<string> {
+  private start(row: NativeListRow, explicit: boolean, retryCode?: string): Promise<string> {
     const chatId = row.chat_id
     this.cancelTimer(chatId)
     const controller = new AbortController()
@@ -135,24 +148,24 @@ export class NativeTopicService {
     const repo = this.host.store.nativeTopicRepo
     let continueBatch = false
     const result = Promise.resolve().then(async () => {
-      const message = await this.sync(row, signal, explicit)
+      const message = await this.sync(row, signal, explicit, retryCode)
       continueBatch = true
       return message
     }).catch((err) => {
       if (signal.aborted) return '本次同步已停止。'
       const detail = readable(err)
-      repo.setError(chatId, detail)
+      repo.setError(chatId, detail, err instanceof NativeScopeError)
       this.host.warn(detail)
       return '原生清单同步未完成。' + detail
     }).finally(() => {
       this.runs.delete(chatId)
       if (!signal.aborted && continueBatch && repo.pending(chatId, 1).length) this.schedule(chatId)
     })
-    this.runs.set(chatId, { controller, explicit, result })
+    this.runs.set(chatId, { controller, explicit, result, retryCode })
     return result
   }
 
-  private async sync(row: NativeListRow, signal: AbortSignal, explicit: boolean): Promise<string> {
+  private async sync(row: NativeListRow, signal: AbortSignal, explicit: boolean, retryCode?: string): Promise<string> {
     const { store } = this.host
     const { chat_id: chatId, bot_id: botId, app_id: appId } = row
     const repo = store.nativeTopicRepo
@@ -170,15 +183,18 @@ export class NativeTopicService {
     }
     check()
     const api = transport.nativeTasks(signal, check)
-    const listId = await ensureList(api, row, repo)
-    const url = await verifyList(api, row, listId)
-    const sections = explicit ? await ensureSections(api, row, listId) : sectionsOf(row)
+    const taskRetry = row.list_guid ? retryCode : undefined
+    const listId = await ensureList(api, row, repo, retryCode)
+    await verifyList(api, row, listId)
+    const initialize = explicit && !taskRetry
+    const sections = initialize ? await ensureSections(api, row, listId) : sectionsOf(row)
     check()
-    if (explicit) {
+    if (initialize) {
       repo.enable(chatId, sections)
       requireEnabled = true
     }
-    const failure = await this.processBatch(api, chatId, listId, sections, check)
+    const failure = await this.processBatch(api, row, listId, sections, check, taskRetry)
+    const url = await verifyList(api, row, listId)
     check()
     const count = repo.outstanding(chatId)
     const status = failure ? '本次同步未完成。' + failure
@@ -187,16 +203,21 @@ export class NativeTopicService {
   }
 
   private async processBatch(
-    api: LarkNativeTasks, chatId: string, listId: string, sections: SectionIds, check: () => void,
+    api: LarkNativeTasks, list: NativeListRow, listId: string, sections: SectionIds,
+    check: () => void, retryCode?: string,
   ): Promise<string | undefined> {
     const repo = this.host.store.nativeTopicRepo
+    const chatId = list.chat_id
+    const retry = retryCode && repo.taskForRetry(chatId, retryCode)
+    if (retryCode && !retry) throw new NativeTaskError('确认码无效，请重新核对')
     let failure: string | undefined
-    for (const task of repo.pending(chatId, BATCH_SIZE)) {
+    for (const task of retry ? [retry] : repo.pending(chatId, BATCH_SIZE)) {
       check()
       try {
-        await syncTask(api, this.host.store, task, listId, sections)
+        await syncTask(api, this.host.store, task, list, listId, sections, retryCode)
       } catch (err) {
         check()
+        if (err instanceof NativeScopeError) throw err
         failure ??= readable(err)
         repo.finish(task, false)
         continue

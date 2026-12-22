@@ -52,7 +52,7 @@ function requestError(code?: string): NativeTaskError {
     return new NativeTaskError('无法访问原清单、分组或任务，请恢复访问权限后重试', true)
   }
   const number = code && /^\d{3,9}$/.test(code) ? '（' + code + '）' : ''
-  return new NativeTaskError('飞书任务接口未确认操作' + number + '，请稍后重试', code === '1470400')
+  return new NativeTaskError('飞书任务接口未确认操作' + number + '，请用 /tasks native 重新核对', code === '1470400')
 }
 
 function assignee(id: string) {
@@ -77,9 +77,13 @@ export class LarkNativeTasks {
     private readonly check: () => void,
   ) {}
 
-  private async call<T>(method: 'GET' | 'POST' | 'PATCH', path: string, data?: unknown): Promise<T> {
+  private async call<T>(
+    method: 'GET' | 'POST' | 'PATCH', path: string, data?: unknown, onDispatch?: () => void,
+  ): Promise<T> {
     this.signal.throwIfAborted()
     this.check()
+    // The caller persists the attempt only once all local checks have passed.
+    onDispatch?.()
     let result: { code?: number; data?: T }
     try {
       result = await this.client.request({
@@ -110,10 +114,10 @@ export class LarkNativeTasks {
     throw new NativeTaskError('清单分页超过安全上限，未能核实已有记录')
   }
 
-  async createList(name: string, chatId: string) {
+  async createList(name: string, chatId: string, onDispatch: () => void) {
     const result = await this.call<{ tasklist?: NativeTaskList }>('POST', 'tasklists', {
       name, members: [{ id: chatId, type: 'chat', role: 'viewer' }],
-    })
+    }, onDispatch)
     return result.tasklist?.guid
   }
 
@@ -126,8 +130,11 @@ export class LarkNativeTasks {
     let found: string | undefined
     for await (const page of this.pages<NativeTaskList>('tasklists')) {
       for (const item of page) {
-        if (item.name !== name || item.owner?.type !== 'app' || item.owner.id !== appId) continue
-        if (found || !item.guid) throw new NativeTaskError('存在同名清单，无法确认原清单')
+        if (!item.guid || !item.name) throw requestError()
+        if (item.name !== name) continue
+        if (found || item.owner?.type !== 'app' || item.owner.id !== appId) {
+          throw new NativeTaskError('存在同名清单或归属冲突，无法确认原清单')
+        }
         found = item.guid
       }
     }
@@ -152,8 +159,8 @@ export class LarkNativeTasks {
     })
   }
 
-  async createTask(input: NativeTaskInput) {
-    const result = await this.call<{ task?: NativeTask }>('POST', 'tasks', {
+  async createTask(input: NativeTaskInput, clientToken: string, onDispatch: (body: string) => void) {
+    const data = {
       summary: input.summary,
       completed_at: input.completedAt,
       tasklists: [{ tasklist_guid: input.listId, section_guid: input.sectionId }],
@@ -162,9 +169,10 @@ export class LarkNativeTasks {
         platform_i18n_name: { zh_cn: 'WorkMate', en_us: 'WorkMate' },
         href: { title: '返回原话题', url: input.link },
       } } : {}),
-      client_token: input.token,
+      client_token: clientToken,
       extra: input.token,
-    })
+    }
+    const result = await this.call<{ task?: NativeTask }>('POST', 'tasks', data, () => onDispatch(JSON.stringify(data)))
     return result.task?.guid
   }
 
@@ -175,13 +183,20 @@ export class LarkNativeTasks {
   }
 
   async findTask(listId: string, token: string) {
+    let found: string | undefined
     for await (const page of this.pages<NativeTask>('tasklists/' + encodeURIComponent(listId) + '/tasks')) {
       for (const item of page) {
         if (!item.guid) throw requestError()
-        if ((await this.getTask(item.guid)).extra === token) return item.guid
+        const detail = await this.getTask(item.guid)
+        if (detail.extra !== token) continue
+        if (detail.tasklists?.length !== 1 || detail.tasklists[0]?.tasklist_guid !== listId) {
+          throw new NativeTaskError('任务归属已变化，无法确认原任务')
+        }
+        if (found) throw new NativeTaskError('同一话题存在多个任务，无法确认原任务')
+        found = item.guid
       }
     }
-    return undefined
+    return found
   }
 
   async patchTask(id: string, task: { summary?: string; completed_at?: string; description?: string }) {

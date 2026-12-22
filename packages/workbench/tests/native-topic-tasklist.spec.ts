@@ -9,6 +9,8 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { handleSlashCommand, type SlashCommandHost } from '../src/slash-commands.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { BridgeDatabase, DB_FILENAME } from '../src/storage/database.js'
+import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 import { NativeTopicService } from '../src/topics/native-topic-service.js'
 import { TopicService } from '../src/topics/topic-service.js'
 
@@ -36,7 +38,7 @@ function remoteTasks() {
   const lists: NativeTaskList[] = []
   const sections = [{ guid: 'default', name: '默认', is_default: true }]
   const events: string[] = []
-  const faults = new Map<string, number | 'lost'>()
+  const faults = new Map<string, number | 'lost' | 'timeout'>()
   const after = vi.fn(async (_key: string) => {})
   const request = vi.fn(async ({ url, method, data, params }: Request) => {
     const path = url.replace(/^\/open-apis\/task\/v2\//, '')
@@ -44,6 +46,7 @@ function remoteTasks() {
     events.push(key)
     const fault = faults.get(key)
     faults.delete(key)
+    if (fault === 'timeout') throw new Error('timeout without a receipt')
     if (typeof fault === 'number') return { code: fault, msg: 'secret upstream details' }
     const page = (items: unknown[]) => params?.page_token
       ? { items, has_more: false } : { items: [], has_more: true, page_token: 'last' }
@@ -95,9 +98,19 @@ function remoteTasks() {
   return { request, tasks, lists, sections, events, faults, after }
 }
 
-function setup() {
+function setup(legacy = false) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const dir = mkdtempSync(join(tmpdir(), 'native-tasks-'))
+  if (legacy) {
+    const db = new BridgeDatabase(join(dir, DB_FILENAME), {
+      migrations: ALL_MIGRATIONS.filter((m) => m.version <= 37),
+    })
+    db.prepare(`INSERT INTO native_topic_lists (chat_id, bot_id, app_id, list_name, list_guid)
+      VALUES (?, ?, ?, 'legacy', 'list-0')`).run(chatId, manager, 'app-' + manager)
+    db.prepare(`INSERT INTO native_topic_tasks (chat_id, topic_anchor, create_token, creating)
+      VALUES (?, ?, 'legacy-marker', 1)`).run(chatId, anchor)
+    db.close()
+  }
   const remote = remoteTasks()
   let close: (() => void) | undefined
   cleanups.push(() => { close?.(); rmSync(dir, { recursive: true, force: true }) })
@@ -150,6 +163,22 @@ function setup() {
 
 const flush = () => vi.advanceTimersByTimeAsync(600)
 const target = { chatId, topicAnchor: anchor, botId: peer }
+
+function shareElsewhere(app: ReturnType<typeof setup>) {
+  const list = app.lists[0]!
+  app.lists[0] = { ...list, members: [...list.members!, { id: 'elsewhere', type: 'chat', role: 'viewer' }] }
+}
+
+function retryCommand(message: string) {
+  const command = message.match(/native retry [a-f0-9]{12}/)?.[0]
+  expect(command).toBeDefined()
+  return command!
+}
+
+function taskCreates(app: ReturnType<typeof setup>) {
+  return app.request.mock.calls.filter(([req]) => req.method === 'POST' && req.url.endsWith('/v2/tasks'))
+    .map(([req]) => req.data!)
+}
 
 describe('native Feishu task lists', () => {
   it('requires explicit human admin opt-in and leaves other groups out of the initial import', async () => {
@@ -251,8 +280,9 @@ describe('native Feishu task lists', () => {
     app.rename('不得外发')
     const count = app.events.length
     await flush()
+    expect(app.events).toHaveLength(count)
     expect(await app.command()).toContain('只读权限')
-    expect(app.events.slice(count)).toEqual(['GET tasklists/list-0', 'GET tasklists/list-0'])
+    expect(app.events.slice(count)).toEqual(['GET tasklists/list-0'])
     expect(app.lists).toHaveLength(1)
   })
 
@@ -351,5 +381,214 @@ describe('native Feishu task lists', () => {
     expect(app.tasks.size).toBe(1)
     expect(app.lists).toHaveLength(1)
   })
+  it.each(['changed', 'unreadable'] as const)('halts the entire batch on %s sharing after a task read', async (fault) => {
+    const app = setup()
+    for (let i = 0; i < 14; i++) app.seed('item-' + i)
+    app.after.mockImplementation(async (key) => {
+      if (key !== 'GET tasks/task-0') return
+      if (fault === 'changed') shareElsewhere(app)
+      else app.faults.set('GET tasklists/list-0', 1470403)
+    })
+    expect(await app.command()).toContain('未完成')
+    expect(app.tasks.size).toBe(1)
+    expect(app.store.nativeTopicRepo.outstanding(chatId)).toBeGreaterThanOrEqual(13)
+    const count = app.events.length
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(app.events).toHaveLength(count)
+    app.after.mockReset()
+    app.lists[0] = { ...app.lists[0], members: [{ type: 'chat', id: chatId, role: 'viewer' }] }
+    const resumed = app.restart()
+    await resumed.command()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(app.lists).toHaveLength(1)
+    expect(app.tasks.size).toBe(14)
+    expect(resumed.store.nativeTopicRepo.outstanding(chatId)).toBe(0)
+  })
 
+  it.each(['title', 'owner', 'link', 'move'] as const)('checks sharing after detail before changing %s', async (change) => {
+    const app = setup()
+    app.seed(anchor, 'active', '')
+    await app.command()
+    if (change === 'title') app.rename('新内容')
+    if (change === 'owner') app.store.topicRepo.updateOwnerBotId(chatId, anchor, manager)
+    if (change === 'link') app.store.topicRepo.upsertTopic({ ...target, ownerBotId: peer, threadId: 'omt_late' })
+    if (change === 'move') await app.topics.markDone(target)
+    const count = app.events.length
+    app.after.mockImplementation(async (key) => {
+      if (key === 'GET tasks/task-0') shareElsewhere(app)
+    })
+    expect(await app.command()).toContain('只读权限')
+    expect(app.events.slice(count).every((key) => key.startsWith('GET '))).toBe(true)
+    expect(app.store.nativeTopicRepo.outstanding(chatId)).toBe(1)
+  })
+
+  it.each(['list', 'task'])('rechecks %s sharing between PATCH and a move', async (kind) => {
+    const app = setup()
+    app.seed()
+    await app.command()
+    await app.topics.markDone(target)
+    app.after.mockImplementation(async (key) => {
+      if (key !== 'PATCH tasks/task-0') return
+      if (kind === 'list') shareElsewhere(app)
+      else app.tasks.set('task-0', {
+        ...app.tasks.get('task-0'), members: [{ type: 'app', id: 'foreign', role: 'assignee' }],
+      })
+    })
+    expect(await app.command()).toContain('未完成')
+    expect(app.events).not.toContain('POST tasks/task-0/add_tasklist')
+    expect(app.store.nativeTopicRepo.outstanding(chatId)).toBe(1)
+  })
+
+  it('rechecks list membership before modifying each section', async () => {
+    const app = setup()
+    app.seed()
+    app.after.mockImplementation(async (key) => {
+      if (key === 'PATCH sections/default') shareElsewhere(app)
+    })
+    expect(await app.command()).toContain('只读权限')
+    expect(app.sections).toHaveLength(1)
+    expect(app.tasks.size).toBe(0)
+  })
+
+  it('fully scans then requires a scoped admin confirmation to recreate an undelivered list', async () => {
+    const app = setup()
+    app.seed()
+    app.faults.set('POST tasklists', 'timeout')
+    expect(await app.command()).toContain('未完成')
+    const resumed = app.restart()
+    const retry = retryCommand(await resumed.command())
+    expect(await resumed.command(retry, peer, 'visitor')).toContain('管理员')
+    expect(await resumed.command('native retry 000000000000')).toContain('无效')
+    expect(app.events.filter((key) => key === 'POST tasklists')).toHaveLength(1)
+    const responses = await Promise.all([resumed.command(retry), resumed.command(retry)])
+    expect(responses.every((response) => response.includes('已同步'))).toBe(true)
+    expect(app.events.filter((key) => key === 'GET tasklists')).toHaveLength(4)
+    expect(app.lists).toHaveLength(1)
+    expect(app.tasks.size).toBe(1)
+    expect(await resumed.command(retry)).toContain('无效')
+  })
+
+  it('recovers a late remote list instead of replaying a confirmed create', async () => {
+    const app = setup()
+    app.faults.set('POST tasklists', 'lost')
+    await app.command()
+    const delayed = app.lists.pop()!
+    const retry = retryCommand(await app.command())
+    app.lists.push(delayed)
+    expect(await app.restart().command(retry)).toContain('已同步')
+    expect(app.events.filter((key) => key === 'POST tasklists')).toHaveLength(1)
+  })
+
+  it('replays an unchanged task within the window only with the original request and identity', async () => {
+    const app = setup()
+    app.seed()
+    app.faults.set('POST tasks', 'timeout')
+    expect(await app.command()).toContain('未完成')
+    const resumed = app.restart()
+    expect(await resumed.command('native', peer)).toContain('已同步')
+    const creates = taskCreates(app)
+    expect(creates).toHaveLength(2)
+    expect(creates[1]).toEqual(creates[0])
+    expect(app.tasks.size).toBe(1)
+  })
+
+  it.each(['rename', 'expired'] as const)('requires confirmation and rotates the attempt token after %s', async (reason) => {
+    const app = setup()
+    app.seed()
+    app.faults.set('POST tasks', 'timeout')
+    await app.command()
+    const resumed = app.restart()
+    if (reason === 'rename') resumed.rename('新标题')
+    else resumed.store.db.exec('UPDATE native_topic_tasks SET attempted_at_ms = 1')
+    const retry = retryCommand(await resumed.command())
+    expect(taskCreates(app)).toHaveLength(1)
+    expect(await resumed.command(retry)).toContain('已同步')
+    const creates = taskCreates(app)
+    expect(creates).toHaveLength(2)
+    expect(creates[0]!.client_token).not.toBe(creates[1]!.client_token)
+    expect(creates[0]!.extra).toBe(creates[1]!.extra)
+    if (reason === 'rename') expect(app.tasks.get('task-0')?.summary).toBe('新标题')
+    expect(await resumed.command(retry)).toContain('无效')
+  })
+
+  it.each(['list', 'task'])('does not infer absence from incomplete pages or conflicting %s candidates', async (kind) => {
+    const app = setup()
+    app.seed()
+    const create = kind === 'list' ? 'POST tasklists' : 'POST tasks'
+    const scan = kind === 'list' ? 'GET tasklists' : 'GET tasklists/list-0/tasks'
+    app.faults.set(create, 'lost')
+    await app.command()
+    app.after.mockImplementation(async (key) => {
+      if (key === scan) app.faults.set(scan, 'timeout')
+    })
+    const partial = await app.command()
+    expect(partial).toContain('未完成')
+    expect(partial).not.toContain('native retry')
+    app.after.mockReset()
+    if (kind === 'list') app.lists.push({ ...app.lists[0], guid: 'another' })
+    else app.tasks.set('another', { ...app.tasks.get('task-0'), guid: 'another' })
+    expect(await app.command()).toContain('未完成')
+    expect(app.events.filter((key) => key === create)).toHaveLength(1)
+  })
+
+  it('does not grant v37 intents a new replay window on upgrade', async () => {
+    const app = setup(true)
+    app.lists.push({
+      guid: 'list-0', owner: { type: 'app', id: 'app-' + manager },
+      members: [{ type: 'chat', id: chatId, role: 'viewer' }],
+      url: 'https://applink.feishu.cn/client/todo/task_list?guid=list-0',
+    })
+    app.seed()
+    const retry = retryCommand(await app.command())
+    expect(taskCreates(app)).toHaveLength(0)
+    expect(await app.command(retry)).toContain('已同步')
+    expect(app.tasks.get('task-0')?.extra).toBe('legacy-marker')
+  })
+
+  it('recovers a renamed task by marker after a rejected replay', async () => {
+    const app = setup()
+    app.seed()
+    app.faults.set('POST tasks', 'lost')
+    await app.command()
+    const original = app.tasks.get('task-0')!
+    app.tasks.delete('task-0')
+    app.faults.set('POST tasks', 1470403)
+    expect(await app.command()).toContain('未完成')
+    app.rename('重命名后')
+    app.tasks.set('task-0', { ...original, summary: '远端标题' })
+    expect(await app.restart().command()).toContain('已同步')
+    expect(taskCreates(app)).toHaveLength(2)
+    expect(app.tasks.size).toBe(1)
+    expect(app.tasks.get('task-0')?.summary).toBe('重命名后')
+  })
+
+  it('consumes confirmation only after a fresh complete scan and invalidates it on off', async () => {
+    const app = setup()
+    app.faults.set('POST tasklists', 'timeout')
+    await app.command()
+    const retry = retryCommand(await app.command())
+    app.faults.set('GET tasklists', 'timeout')
+    expect(await app.command(retry)).toContain('未完成')
+    await app.command('native off')
+    expect(await app.command(retry)).toContain('无效')
+    expect(app.events.filter((key) => key === 'POST tasklists')).toHaveLength(1)
+    const next = retryCommand(await app.command())
+    expect(next).not.toBe(retry)
+    expect(await app.command(next)).toContain('已同步')
+  })
+
+  it('does not record a dispatched create when the pre-write check fails', async () => {
+    const app = setup()
+    app.seed()
+    app.after.mockImplementation(async (key) => {
+      if (key === 'GET sections' && app.sections.length === 3) shareElsewhere(app)
+    })
+    expect(await app.command()).toContain('只读权限')
+    expect(taskCreates(app)).toHaveLength(0)
+    expect(app.store.nativeTopicRepo.pending(chatId, 1)[0]?.creating).toBe(0)
+    app.after.mockReset()
+    app.lists[0] = { ...app.lists[0], members: [{ id: chatId, type: 'chat', role: 'viewer' }] }
+    expect(await app.command()).toContain('已同步')
+    expect(app.tasks.size).toBe(1)
+  })
 })

@@ -120,6 +120,7 @@ const GROUP_HELP_TEXT = [
   '/title [新标题] - 查看或修改当前群话题短标题',
   '/tasks（或 /topics） [关键词|active|waiting|done|all|pin|unpin|tab|untab] - 查看任务清单，或开关群顶动态看板与群顶栏标签页',
   '/tasks native [off] - 管理员开启或重新同步本群只读飞书清单，off 停止同步并保留数据',
+  '/tasks native retry <确认码> - 仅在管理员核实飞书未创建后重新尝试',
   '/tasks pin（或 /board） - 将动态任务看板加入群 Pin，重复执行可刷新原卡并恢复 Pin',
   '/tasks unpin - 停止更新并取消看板消息 Pin，群置顶需管理员核对后手动取消',
   '/summary - 生成当前群话题的结构化回顾卡片（不污染主会话）',
@@ -392,7 +393,12 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
     }
     case 'tasks': {
       const args = command.args.trim().toLowerCase()
-      if (!/^native(?:\s+off)?$/.test(args)) {
+      const retry = /^native\s+retry\s+([a-f0-9]{12})$/.exec(args)
+      if (!retry && /^native\s+retry(?:\s|$)/.test(args)) {
+        await reply('确认码无效，请发送 /tasks native 重新核对。')
+        return
+      }
+      if (!retry && !/^native(?:\s+off)?$/.test(args)) {
         await handleTopicSlashCommand(host, input, binding)
         return
       }
@@ -408,7 +414,7 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       const denied = validateGroupAdminAction(saved, input, {
         actionLabel: '管理本群的原生任务清单', consoleHintTarget: '数字伙伴管理员',
       })
-      await reply(denied ?? await host.nativeTopics.command(input.chatId, saved.id, args !== 'native'))
+      await reply(denied ?? await host.nativeTopics.command(input.chatId, saved.id, args.endsWith('off'), retry?.[1]))
       return
     }
     case 'title':

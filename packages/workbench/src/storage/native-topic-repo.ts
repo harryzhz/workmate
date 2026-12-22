@@ -14,6 +14,8 @@ export interface NativeListRow {
   enabled: number
   creating: number
   last_error: string | null
+  retry_code: string | null
+  blocked: number
 }
 
 export interface NativeTaskRow {
@@ -23,6 +25,12 @@ export interface NativeTaskRow {
   create_token: string
   creating: number
   revision: number
+  retry_code: string | null
+  attempt_token: string | null
+  attempt_hash: string | null
+  attempted_at_ms: number | null
+  attempt_summary: string | null
+  assignee_app: string | null
 }
 
 export type SectionIds = Record<TopicStatus, string>
@@ -38,7 +46,7 @@ export class NativeTopicRepo {
     const rows = this.db.prepare(`SELECT DISTINCT l.chat_id FROM native_topic_lists l
       JOIN native_topic_tasks t ON t.chat_id = l.chat_id
       JOIN chat_topics c ON c.chat_id = t.chat_id AND c.topic_anchor = t.topic_anchor
-      WHERE l.enabled = 1 AND t.pending <> 0 AND (l.bot_id = ? OR c.owner_bot_id = ?)`)
+      WHERE l.enabled = 1 AND l.blocked = 0 AND t.pending <> 0 AND (l.bot_id = ? OR c.owner_bot_id = ?)`)
       .all(botId, botId) as Array<{ chat_id: string }>
     return rows.map((r) => r.chat_id)
   }
@@ -60,20 +68,30 @@ export class NativeTopicRepo {
     return this.get(chatId)!
   }
 
-  claimList(chatId: string): boolean {
-    return Boolean(this.db.prepare(`UPDATE native_topic_lists SET creating = 1
-      WHERE chat_id = ? AND list_guid IS NULL AND creating = 0`).run(chatId).changes)
+  confirmListMissing(chatId: string): string {
+    const row = this.db.prepare(`UPDATE native_topic_lists SET retry_code = COALESCE(retry_code, lower(hex(randomblob(6))))
+      WHERE chat_id = ? AND creating = 1 AND list_guid IS NULL RETURNING retry_code`).get(chatId) as { retry_code: string } | undefined
+    if (!row) throw new Error('清单创建状态已变化')
+    return row.retry_code
+  }
+
+  claimList(row: NativeListRow, retryCode?: string): void {
+    const result = this.db.prepare(`UPDATE native_topic_lists SET creating = 1, retry_code = NULL
+      WHERE chat_id = ? AND bot_id = ? AND app_id = ? AND list_guid IS NULL
+        AND creating = ? AND retry_code IS ?`)
+      .run(row.chat_id, row.bot_id, row.app_id, retryCode ? 1 : 0, retryCode ?? null)
+    if (!result.changes) throw new Error('清单创建状态已变化')
   }
 
   saveList(chatId: string, guid: string | null): void {
-    const result = this.db.prepare(`UPDATE native_topic_lists SET list_guid = ?, creating = 0
+    const result = this.db.prepare(`UPDATE native_topic_lists SET list_guid = ?, creating = 0, retry_code = NULL
       WHERE chat_id = ? AND list_guid IS NULL`).run(guid, chatId)
     if (!result.changes) throw new Error('清单绑定已变化')
   }
 
   enable(chatId: string, sections: SectionIds): void {
     this.db.transaction(() => {
-      const result = this.db.prepare(`UPDATE native_topic_lists SET enabled = 1,
+      const result = this.db.prepare(`UPDATE native_topic_lists SET enabled = 1, blocked = 0,
         active_guid = ?, waiting_guid = ?, done_guid = ?, last_error = NULL
         WHERE chat_id = ? AND list_guid IS NOT NULL`)
         .run(sections.active, sections.waiting, sections.done, chatId)
@@ -83,11 +101,15 @@ export class NativeTopicRepo {
   }
 
   disable(chatId: string): void {
-    this.db.prepare('UPDATE native_topic_lists SET enabled = 0 WHERE chat_id = ?').run(chatId)
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE native_topic_lists SET enabled = 0, retry_code = NULL WHERE chat_id = ?').run(chatId)
+      this.db.prepare('UPDATE native_topic_tasks SET retry_code = NULL WHERE chat_id = ?').run(chatId)
+    })
   }
 
-  setError(chatId: string, error: string | null): void {
-    this.db.prepare('UPDATE native_topic_lists SET last_error = ? WHERE chat_id = ?').run(error, chatId)
+  setError(chatId: string, error: string | null, block = false): void {
+    this.db.prepare('UPDATE native_topic_lists SET last_error = ?, blocked = max(blocked, ?) WHERE chat_id = ?')
+      .run(error, block ? 1 : 0, chatId)
   }
 
   // A new revision arriving during an API call remains pending after that call settles.
@@ -103,7 +125,7 @@ export class NativeTopicRepo {
 
   pending(chatId: string, limit: number): NativeTaskRow[] {
     return this.db.prepare(`SELECT * FROM native_topic_tasks WHERE chat_id = ? AND pending = 1
-      ORDER BY topic_anchor LIMIT ?`).all(chatId, limit) as unknown as NativeTaskRow[]
+      ORDER BY creating DESC, topic_anchor LIMIT ?`).all(chatId, limit) as unknown as NativeTaskRow[]
   }
 
   outstanding(chatId: string): number {
@@ -111,16 +133,42 @@ export class NativeTopicRepo {
       WHERE chat_id = ? AND pending <> 0`).get(chatId) as { n: number }).n)
   }
 
-  claimTask(row: NativeTaskRow): boolean {
-    return Boolean(this.db.prepare(`UPDATE native_topic_tasks SET creating = 1
-      WHERE chat_id = ? AND topic_anchor = ? AND creating = 0 AND task_guid IS NULL`)
-      .run(row.chat_id, row.topic_anchor).changes)
+  taskForRetry(chatId: string, code: string): NativeTaskRow | undefined {
+    return this.db.prepare(`SELECT * FROM native_topic_tasks WHERE chat_id = ? AND retry_code = ?
+      AND creating = 1 AND task_guid IS NULL`).get(chatId, code) as NativeTaskRow | undefined
+  }
+
+  confirmTaskMissing(task: NativeTaskRow): string {
+    const row = this.db.prepare(`UPDATE native_topic_tasks SET retry_code = COALESCE(retry_code, lower(hex(randomblob(6))))
+      WHERE chat_id = ? AND topic_anchor = ? AND creating = 1 AND task_guid IS NULL
+        AND attempt_token IS ? RETURNING retry_code`)
+      .get(task.chat_id, task.topic_anchor, task.attempt_token) as { retry_code: string } | undefined
+    if (!row) throw new Error('任务创建状态已变化')
+    return row.retry_code
+  }
+
+  claimTask(row: NativeTaskRow, attempt: {
+    token: string; hash: string; summary: string; ownerApp?: string; retryCode?: string
+  }): void {
+    const result = this.db.prepare(`UPDATE native_topic_tasks SET creating = 1, retry_code = NULL,
+        attempt_token = ?, attempt_hash = ?, attempted_at_ms = ?, attempt_summary = ?, assignee_app = ?
+      WHERE chat_id = ? AND topic_anchor = ? AND task_guid IS NULL AND revision = ?
+        AND creating = ? AND retry_code IS ? AND attempt_token IS ?`)
+      .run(attempt.token, attempt.hash, Date.now(), attempt.summary, attempt.ownerApp ?? null,
+        row.chat_id, row.topic_anchor, row.revision, attempt.retryCode ? 1 : 0, attempt.retryCode ?? null, row.attempt_token)
+    if (!result.changes) throw new Error('任务创建状态已变化')
   }
 
   saveTask(row: NativeTaskRow, guid: string | null): void {
-    const result = this.db.prepare(`UPDATE native_topic_tasks SET task_guid = ?, creating = 0
+    const result = this.db.prepare(`UPDATE native_topic_tasks SET task_guid = ?, creating = 0,
+        attempt_token = NULL, attempt_hash = NULL, attempted_at_ms = NULL, attempt_summary = NULL, retry_code = NULL
       WHERE chat_id = ? AND topic_anchor = ? AND task_guid IS NULL`).run(guid, row.chat_id, row.topic_anchor)
     if (!result.changes) throw new Error('任务对应关系已变化')
+  }
+
+  saveAssignee(row: NativeTaskRow, appId?: string): void {
+    this.db.prepare('UPDATE native_topic_tasks SET assignee_app = ? WHERE chat_id = ? AND topic_anchor = ?')
+      .run(appId ?? null, row.chat_id, row.topic_anchor)
   }
 
   finish(row: NativeTaskRow, success: boolean): void {

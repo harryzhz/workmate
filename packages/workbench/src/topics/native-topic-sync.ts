@@ -2,51 +2,13 @@ import {
   buildFeishuThreadAppLink, NativeTaskError, redactSecretsAndPii,
   type LarkNativeTasks, type NativeSection, type NativeTask, type NativeTaskInput,
 } from '@workmate/channel-lark'
-import type { NativeListRow, NativeTaskRow, NativeTopicRepo, SectionIds } from '../storage/native-topic-repo.js'
+import type { NativeListRow, NativeTaskRow, SectionIds } from '../storage/native-topic-repo.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
+import { NativeScopeError, readScope, verifyList } from './native-topic-access.js'
+import { ensureTask } from './native-topic-creation.js'
 
 const COLUMNS = { active: '进行中', waiting: '待确认', done: '已完成' } as const
-
-export async function ensureList(api: LarkNativeTasks, row: NativeListRow, repo: NativeTopicRepo) {
-  if (row.list_guid) return row.list_guid
-  // Tasklist creation has no client_token. Commit the intent before sending.
-  // An ambiguous response can only be recovered by matching the owned list.
-  if (row.creating || !repo.claimList(row.chat_id)) {
-    const found = await api.findList(row.list_name, row.app_id)
-    if (!found) throw new NativeTaskError('上次创建清单的结果尚未确认，未重复创建，请稍后重试')
-    repo.saveList(row.chat_id, found)
-    return found
-  }
-  let guid: string | undefined
-  try {
-    guid = await api.createList(row.list_name, row.chat_id)
-  } catch (err) {
-    if (err instanceof NativeTaskError && err.rejected) repo.saveList(row.chat_id, null)
-    throw err
-  }
-  if (!guid) throw new NativeTaskError('飞书未返回清单标识，请稍后重试')
-  repo.saveList(row.chat_id, guid)
-  return guid
-}
-
-export async function verifyList(api: LarkNativeTasks, row: NativeListRow, listId: string) {
-  const list = await api.getList(listId)
-  const self = (member: { type?: string; id?: string }) =>
-    member.type === 'app' && member.id === row.app_id
-  const members = list?.members?.filter((member) => !self(member))
-  if (list?.guid !== listId || !list.owner || !self(list.owner) ||
-      members?.length !== 1 || members[0]?.type !== 'chat' ||
-      members[0].id !== row.chat_id || members[0].role !== 'viewer') {
-    throw new NativeTaskError('无法确认原清单归属或本群只读权限，请检查清单成员后重试')
-  }
-  const url = list.url && URL.parse(list.url)
-  if (!url || url.origin !== 'https://applink.feishu.cn' || url.pathname !== '/client/todo/task_list' ||
-      url.searchParams.get('guid') !== listId || url.username || url.password) {
-    throw new NativeTaskError('未能确认飞书返回的清单链接，请稍后重试')
-  }
-  return url.origin + url.pathname + '?guid=' + encodeURIComponent(listId)
-}
 
 function findColumn(sections: NativeSection[], name: string, savedId?: string | null) {
   const matches = sections.filter((s) => s.name === name)
@@ -66,12 +28,17 @@ export async function ensureSections(api: LarkNativeTasks, row: NativeListRow, l
     throw new NativeTaskError('无法确认清单默认分组')
   }
   findColumn(sections, COLUMNS.active, active.guid)
-  if (active.name !== COLUMNS.active) await api.renameSection(active.guid, COLUMNS.active)
+  if (active.name !== COLUMNS.active) {
+    await verifyList(api, row, listId)
+    await api.renameSection(active.guid, COLUMNS.active)
+  }
   for (const status of ['waiting', 'done'] as const) {
     const name = COLUMNS[status]
     const existing = findColumn(sections, name, status === 'waiting' ? row.waiting_guid : row.done_guid)
+    if (existing?.name === name) continue
+    await verifyList(api, row, listId)
     if (!existing) await api.createSection(listId, name)
-    else if (existing.guid && existing.name !== name) await api.renameSection(existing.guid, name)
+    else if (existing.guid) await api.renameSection(existing.guid, name)
   }
   const confirmed = await api.sections(listId)
   const ids = {
@@ -108,34 +75,15 @@ function taskInput(store: LarkBridgeStore, row: NativeTaskRow, topic: ChatTopicR
   }
 }
 
-async function ensureTask(api: LarkNativeTasks, repo: NativeTopicRepo, row: NativeTaskRow, input: NativeTaskInput) {
-  if (row.task_guid) return row.task_guid
-  let guid: string | undefined
-  if (row.creating || !repo.claimTask(row)) {
-    // Feishu's idempotency window is shorter than an offline restart. Recover
-    // lost acknowledgements by the opaque marker, never by title or session ID.
-    guid = await api.findTask(input.listId, input.token)
-  } else {
-    try {
-      guid = await api.createTask(input)
-    } catch (err) {
-      if (err instanceof NativeTaskError && err.rejected) repo.saveTask(row, null)
-      throw err
-    }
-  }
-  if (!guid) throw new NativeTaskError('飞书任务创建结果尚未确认，未重复创建，请稍后重试')
-  repo.saveTask(row, guid)
-  return guid
-}
-
-function inspectTask(task: NativeTask, input: NativeTaskInput) {
+function inspectTask(task: NativeTask, input: NativeTaskInput, previousOwner: string | null) {
   const lists = task.tasklists
-  if (task.extra !== input.token || lists?.length !== 1 || lists[0]?.tasklist_guid !== input.listId) {
-    throw new NativeTaskError('无法核实任务与原清单的对应关系，已停止更新该任务')
+  if (task.extra !== input.token || !Array.isArray(lists) || lists.length !== 1 || lists[0]?.tasklist_guid !== input.listId) {
+    throw new NativeScopeError('无法核实任务与原清单的对应关系，已停止更新该任务')
   }
-  const owners = task.members ?? []
-  if (owners.some((m) => m.role !== 'assignee' || m.type !== 'app' || !m.id)) {
-    throw new NativeTaskError('任务有额外成员，请核对后重试')
+  const owners = task.members
+  if (!Array.isArray(owners) || owners.length > 1 || owners.some((m) => !m || m.role !== 'assignee' || m.type !== 'app' ||
+      !m.id || (m.id !== input.ownerApp && m.id !== previousOwner))) {
+    throw new NativeScopeError('任务有额外成员，请核对后重试')
   }
   const patches: { summary?: string; completed_at?: string; description?: string } = {}
   if (task.summary !== input.summary) patches.summary = input.summary
@@ -144,31 +92,59 @@ function inspectTask(task: NativeTask, input: NativeTaskInput) {
   if (input.link && task.origin?.href?.url !== input.link && task.description !== input.link) {
     patches.description = input.link
   }
-  const apps = owners.map((m) => m.id!)
-  const remove = apps.filter((id) => id !== input.ownerApp)
-  const add = input.ownerApp && !apps.includes(input.ownerApp) ? input.ownerApp : undefined
+  const assigned = owners[0]?.id
+  const remove = assigned !== input.ownerApp ? assigned : undefined
+  const add = !assigned ? input.ownerApp : undefined
   const move = lists[0].section_guid !== input.sectionId
-  return { patches, remove, add, move, changed: Boolean(move || remove.length || add || Object.keys(patches).length) }
+  return { patches, remove, add, move }
 }
 
 export async function syncTask(
-  api: LarkNativeTasks, store: LarkBridgeStore, row: NativeTaskRow, listId: string, sections: SectionIds,
+  api: LarkNativeTasks, store: LarkBridgeStore, row: NativeTaskRow,
+  list: NativeListRow, listId: string, sections: SectionIds, retryCode?: string,
 ) {
   const topic = store.topicRepo.getTopic(row.chat_id, row.topic_anchor)
   if (!topic) return
   const input = taskInput(store, row, topic, listId, sections)
-  const id = await ensureTask(api, store.nativeTopicRepo, row, input)
-  const diff = inspectTask(await api.getTask(id), input)
-  if (!diff.changed) return
-  for (const app of diff.remove) await api.setAssignee(id, app, false)
-  if (diff.add) {
+  const verify = () => verifyList(api, list, listId)
+  const checkOwner = () => {
     const latest = store.topicRepo.getTopic(row.chat_id, row.topic_anchor)
-    if (!latest || verifiedOwner(store, latest) !== diff.add) throw new NativeTaskError('责任伙伴已变化，请重试')
-    await api.setAssignee(id, diff.add, true)
+    if (!latest || verifiedOwner(store, latest) !== input.ownerApp) {
+      throw new NativeTaskError('责任伙伴已变化，请重试')
+    }
   }
-  if (Object.keys(diff.patches).length) await api.patchTask(id, diff.patches)
-  if (diff.move) await api.moveTask(id, listId, input.sectionId)
-  if (inspectTask(await api.getTask(id), input).changed) {
-    throw new NativeTaskError('飞书未确认任务内容、负责人或分组，请重试')
+  const repo = store.nativeTopicRepo
+  const id = await ensureTask(api, repo, row, input, list, checkOwner, retryCode)
+  // Each update requires fresh task details followed by a fresh list check.
+  // These calls are not atomic with writes made by other Feishu clients.
+  let previousOwner = row.assignee_app
+  // At most one removal, addition, content patch and move, then a final read.
+  const applied = new Set<string>()
+  while (true) {
+    const current = await readScope(() => api.getTask(id))
+    const diff = inspectTask(current, input, previousOwner)
+    await verify()
+    if (!diff.remove && !diff.add && !Object.keys(diff.patches).length && !diff.move) {
+      if (previousOwner !== (input.ownerApp ?? null)) repo.saveAssignee(row, input.ownerApp)
+      return
+    }
+    const action = diff.remove ? 'remove' : diff.add ? 'add' : Object.keys(diff.patches).length ? 'patch' : 'move'
+    if (applied.has(action)) break
+    applied.add(action)
+    checkOwner()
+    if (diff.remove) {
+      await api.setAssignee(id, diff.remove, false)
+      previousOwner = null
+      repo.saveAssignee(row)
+    } else if (diff.add) {
+      await api.setAssignee(id, diff.add, true)
+      previousOwner = diff.add
+      repo.saveAssignee(row, diff.add)
+    } else if (action === 'patch') {
+      await api.patchTask(id, diff.patches)
+    } else {
+      await api.moveTask(id, listId, input.sectionId)
+    }
   }
+  throw new NativeTaskError('飞书未确认任务内容、负责人或分组，请重试')
 }
