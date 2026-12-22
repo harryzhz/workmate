@@ -3,8 +3,18 @@ import { describeLarkApiError, type LarkBotTransport, type LarkChatTab } from '@
 import type { ChatTopicBoardRecord, PendingTabCreation, TopicBoardRepo } from '../storage/topic-board-repo.js'
 import { WORKMATE_CHAT_BOARD_PATH } from './topic-board-viewer.js'
 
-export const PENDING_TAB_MESSAGE =
+const PENDING_TAB_MESSAGE =
   '群标签页创建结果仍待核对，请稍后重试。若确认始终未创建，请管理员使用 workmate group verify-tab 核对。'
+
+function hasCreationEvidence(pending: PendingTabCreation): boolean {
+  return Boolean(pending.accepted || pending.receiptId || pending.updateUrl)
+}
+
+export function pendingTabMessage(pending: PendingTabCreation): string {
+  return hasCreationEvidence(pending)
+    ? '群标签页已有成功回执或已核实原标签，暂未查到。请等待原标签可见后重试同步或清理，不能确认未创建。'
+    : PENDING_TAB_MESSAGE
+}
 
 // Only documented request/permission rejections prove that creation did not run.
 // https://open.feishu.cn/document/server-docs/group/chat-tab/create
@@ -24,15 +34,18 @@ export function findBoardTab(
     if (!link || !['http:', 'https:'].includes(link.protocol) || link.username || link.password ||
         link.pathname !== WORKMATE_CHAT_BOARD_PATH || link.searchParams.getAll('chat').length !== 1 ||
         link.searchParams.get('chat') !== chatId) return false
-    if (link.origin === target?.origin || tab.url === pending?.url) return true
+    if (link.origin === target?.origin || tab.url === pending?.url || tab.url === pending?.updateUrl) return true
     // Older installations could persist the exact URL without a tab ID.
     return tab.url === saved?.chatTabUrl && (!saved.chatTabId || saved.chatTabId === tab.tabId)
   })
   if (candidates.length > 1) throw new Error('群中存在多个看板链接，请核对后重试')
   const tab = candidates[0]
   if (tab && !tab.tabId.trim()) throw new Error('飞书未返回群标签页 ID，请稍后重试')
-  if (pending && tab && (tab.url !== pending.url || (pending.receiptId && tab.tabId !== pending.receiptId))) {
-    throw new Error('群标签页与上次创建目标不符，请核对后重试')
+  if (pending && tab) {
+    const expectedUrl = tab.url === pending.url || tab.url === pending.updateUrl
+    if (!expectedUrl || (pending.receiptId && tab.tabId !== pending.receiptId)) {
+      throw new Error('群标签页与上次写入目标不符，请核对后重试')
+    }
   }
   return tab
 }
@@ -42,7 +55,7 @@ export async function createBoardTab(
   target: { tabName: string; url: string; isBuiltIn: boolean },
 ): Promise<LarkChatTab | undefined> {
   const previous = repo.getBoard(chatId)
-  repo.beginTabCreation(chatId, botId, target.url)
+  repo.beginTabWrite(chatId, botId, { url: target.url })
   let receipt: LarkChatTab | undefined
   try {
     receipt = await transport.createChatTab(chatId, target)
@@ -53,7 +66,7 @@ export async function createBoardTab(
     }
     throw new Error(PENDING_TAB_MESSAGE, { cause: err })
   }
-  if (receipt?.tabId) repo.savePendingTab(chatId, { url: target.url, receiptId: receipt.tabId })
+  repo.savePendingTab(chatId, { url: target.url, accepted: true, receiptId: receipt?.tabId })
   return receipt
 }
 
@@ -63,6 +76,7 @@ export function verifyMissingTab(
   repo: TopicBoardRepo, chatId: string, botId: string, appId: string,
   pending: PendingTabCreation, nowMs: number, code?: string,
 ) {
+  if (hasCreationEvidence(pending)) return { ok: false, error: pendingTabMessage(pending) }
   if (code === undefined) {
     const verification = { code: randomBytes(6).toString('hex'), botId, appId, expiresAtMs: nowMs + 600_000 }
     repo.savePendingTab(chatId, { ...pending, verification })

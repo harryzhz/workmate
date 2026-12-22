@@ -93,9 +93,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       if (manager.topicBoard?.isRemoving?.(chatId, botId)) {
         return ok({ ok: false, error: '正在删除数字伙伴或解绑群聊，请稍后重试' }, 409)
       }
-      if (manager.topicBoard?.isTabClosing?.(chatId)) {
-        return ok({ ok: false, error: '正在移除本群标签页，未保存配置，请稍后重试' }, 409)
-      }
+      const tabClosing = manager.topicBoard?.isTabClosing?.(chatId)
       const existingGroup = manager.store.getGroup(botId, chatId)
       const nextWorkingDir =
         typeof body.workingDir === 'string' ? body.workingDir : existingGroup?.workingDir ?? ''
@@ -116,7 +114,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
         prevSelfBot?.enabled && resolveEffectiveTopicBoardEnabled(prevSelfBot, existingGroup),
       )
       const { syncLocalPeers, ...groupPatch } = body
-      const saved = manager.store.upsertGroup({ ...groupPatch, botId, chatId })
+      const saved = manager.store.upsertGroup({ ...groupPatch, botId, chatId }, { preventTabEnable: tabClosing })
       manager.cancelDisabledTurns?.(botId, chatId)
       await manager.syncGroupWorkspace(botId, chatId)
       const syncedLocalBotIds =
@@ -138,7 +136,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
         ? await manager.topicBoard?.unpinBoard(chatId, botId)
         : undefined
       const pinError = shouldUnpinBoard && !cleanup?.ok ? cleanup?.error || '看板 Pin 尚未清理' : undefined
-      const tabError = await removeUnusedChatTab(
+      const tabError = tabClosing ? undefined : await removeUnusedChatTab(
         manager.topicBoard, manager.store.topicBoardRepo?.getBoard?.(chatId), nextSurface, botId,
       )
       const error = [pinError, tabError].filter(Boolean).join('。')

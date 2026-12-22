@@ -6,6 +6,9 @@ export type TopicBoardPinnedMode = 'top_notice' | 'pin' | 'none'
 export interface PendingTabCreation {
   readonly url: string
   readonly receiptId?: string
+  readonly accepted?: boolean
+  // An update can leave this exact ID at either its witnessed or requested URL.
+  readonly updateUrl?: string
   readonly verification?: {
     readonly code: string
     readonly botId: string
@@ -316,15 +319,20 @@ export class TopicBoardRepo {
     this.db.setMeta(pendingTabKey(chatId), JSON.stringify(entry))
   }
 
-  beginTabCreation(chatId: string, botId: string, url: string): void {
+  beginTabWrite(chatId: string, botId: string, entry: PendingTabCreation): void {
     this.db.transaction(() => {
-      if (this.pendingTabCreation(chatId)) throw new Error('上次群标签页创建仍待核对')
+      if (!entry.updateUrl && this.pendingTabCreation(chatId)) throw new Error('上次群标签页创建仍待核对')
       const previous = this.getBoard(chatId)
       if (!previous?.chatTabId && !previous?.chatTabUrl) {
-        this.upsertBoard({ chatId, botId, chatTabUrl: url })
+        this.upsertBoard({ chatId, botId, chatTabUrl: entry.url })
       }
-      this.savePendingTab(chatId, { url })
+      this.savePendingTab(chatId, entry)
     })
+  }
+
+  observePendingTab(chatId: string, pending: PendingTabCreation, tabId: string): void {
+    if (pending.receiptId) return
+    this.savePendingTab(chatId, { ...pending, receiptId: tabId, verification: undefined })
   }
 
   rejectTabCreation(chatId: string, previous?: ChatTopicBoardRecord): void {

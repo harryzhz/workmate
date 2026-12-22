@@ -21,21 +21,27 @@ const operations = ['group', 'bot', 'disable'] as const
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'topic-tab-'))
   const ctx = { logger: { warn: vi.fn() } } as unknown as Context
+  let currentOrigin = origin
   const remote = new Map<string, LarkChatTab>()
   const list = vi.fn(async (chat: string) => remote.has(chat) ? [remote.get(chat)!] : [])
   const remove = vi.fn(async (chat: string, ids: readonly string[]) => {
     expect(ids).toEqual([remote.get(chat)?.tabId])
     remote.delete(chat)
   })
-  const create = vi.fn(async (chat: string, input: { tabName: string; url: string }) => {
+  const create = vi.fn(async (chat: string, input: { tabName: string; url: string }): Promise<LarkChatTab | undefined> => {
     const tab = { ...input, tabId: 'new', tabType: 'url' }
+    remote.set(chat, tab)
+    return tab
+  })
+  const update = vi.fn(async (chat: string, input: { tabId: string; url: string; tabName: string; isBuiltIn: boolean }) => {
+    const tab = { ...input, tabType: 'url' }
     remote.set(chat, tab)
     return tab
   })
   const unpin = vi.fn(async (_id: string) => {})
   const transport = {
     state: { botId, larkAppId: 'app-primary' }, listChatTabs: list, createChatTab: create,
-    deleteChatTabs: remove, unpinMessage: unpin,
+    updateChatTab: update, deleteChatTabs: remove, unpinMessage: unpin,
   } as unknown as LarkBotTransport
   const getTransport = vi.fn((): LarkBotTransport | undefined => transport)
   const invalidateAccess = vi.fn()
@@ -45,7 +51,7 @@ function fixture() {
     const topics = new TopicService({ ctx, store, getTransport })
     const viewer = new TopicBoardViewerService(store)
     const board = new TopicBoardService({
-      ctx, store, topics, getTransport, getAdvertisedWebOrigin: () => origin,
+      ctx, store, topics, getTransport, getAdvertisedWebOrigin: () => currentOrigin,
       sessionWebUrl: () => '', buildPublicBoardUrl: (base, chat) => viewer.buildBoardUrl(base, chat),
     })
     const manager = {
@@ -60,9 +66,20 @@ function fixture() {
         principalKind: 'owner', isCliAuthenticated: false,
       })
     }
-    function enable(id = botId, chat = chatId) {
+    function putGroup(id: string, chat: string, body: Record<string, unknown>) {
       return dispatchLarkApiRequest(ctx, manager as unknown as LarkBridgeManager, {
-        method: 'PUT', path: '/groups/' + id + '/' + chat, body: { topicChatTabEnabled: 'on' },
+        method: 'PUT', path: '/groups/' + id + '/' + chat, body,
+        principalKind: 'owner', isCliAuthenticated: false,
+      })
+    }
+    function enable(id = botId, chat = chatId) {
+      return putGroup(id, chat, { topicChatTabEnabled: 'on' })
+    }
+    function changeBot(id: string, patch?: Record<string, unknown>) {
+      return dispatchLarkApiRequest(ctx, manager as unknown as LarkBridgeManager, {
+        method: patch ? 'PUT' : 'POST',
+        path: '/bots/' + id + (patch ? '' : '/toggle'),
+        body: patch ? { ...store.getBot(id), ...patch } : undefined,
         principalKind: 'owner', isCliAuthenticated: false,
       })
     }
@@ -101,7 +118,7 @@ function fixture() {
       topics.dispose()
       store.close()
     }
-    return { store, board, manager, request, enable, verify, command, bind, mount, close }
+    return { store, board, manager, request, enable, verify, putGroup, changeBot, command, bind, mount, close }
   }
   let app = start()
   app.bind(botId)
@@ -114,7 +131,11 @@ function fixture() {
     app = start()
     return app
   }
-  return { ...app, remote, create, list, remove, unpin, getTransport, transport, syncBot, invalidateAccess, restart }
+  function moveOrigin() { currentOrigin = 'https://next.example.org' }
+  return {
+    ...app, remote, create, update, list, remove, unpin, getTransport, transport, syncBot, invalidateAccess,
+    restart, moveOrigin,
+  }
 }
 
 describe.each(operations)('persisted Chat Tab cleanup on %s', (action) => {
@@ -480,4 +501,229 @@ it('routes CLI absence checks through the admin endpoint without replay or remot
   expect(app.create).toHaveBeenCalledOnce()
   expect(app.remove).not.toHaveBeenCalled()
   expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
+})
+
+describe('inherited Tab settings while closing', () => {
+  it.each(['default', 'toggle', 'enable via PUT', 'explicit on'])('protects the in-flight delete from %s', async mode => {
+    const app = fixture()
+    app.mount()
+    app.bind('peer', 'other', false)
+    app.bind('peer')
+    app.store.upsertBot({
+      ...app.store.getBot('peer')!, enabled: mode === 'default', topicChatTabEnabled: mode !== 'default',
+    })
+    app.store.upsertGroup({ botId: 'peer', chatId, topicChatTabEnabled: mode === 'explicit on' ? 'on' : 'inherit' })
+    const previous = app.store.getBot('peer')
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    app.remove.mockImplementationOnce(async () => { entered.resolve(); await resume.promise; throw { code: 99991672 } })
+    const change = () => app.changeBot('peer', mode === 'default' ? { topicChatTabEnabled: true }
+      : mode === 'enable via PUT' ? { enabled: true } : undefined)
+    const closing = app.request('disable')
+    await entered.promise
+    try {
+      const conflict = await change()
+      expect(conflict.status).toBe(409)
+      expect(conflict.payload).toMatchObject({ error: expect.stringMatching(/标签页.*重试/) })
+      expect(app.store.getBot('peer')).toEqual(previous)
+      expect(app.syncBot).not.toHaveBeenCalled()
+    } finally {
+      resume.resolve()
+      await closing
+    }
+    expect((await change()).status).toBe(200)
+    expect(app.remote.size).toBe(1)
+  })
+
+  it.each(['default', 'toggle'])('honors %s enabled before the delete is issued', async mode => {
+    const app = fixture()
+    app.mount()
+    app.bind('peer')
+    app.store.upsertBot({ ...app.store.getBot('peer')!, enabled: mode === 'default', topicChatTabEnabled: mode === 'toggle' })
+    app.store.upsertGroup({ botId: 'peer', chatId, topicChatTabEnabled: 'inherit' })
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    app.list.mockImplementationOnce(async () => { entered.resolve(); await resume.promise; return [app.remote.get(chatId)!] })
+    const closing = app.request('disable')
+    await entered.promise
+    try {
+      expect((await app.changeBot('peer', mode === 'default' ? { topicChatTabEnabled: true } : undefined)).status).toBe(200)
+    } finally {
+      resume.resolve()
+      await closing
+    }
+    expect(app.remove).not.toHaveBeenCalled()
+    expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBe('tab-team')
+  })
+
+  it('allows unrelated edits, separate chats, explicit overrides and inactive bindings', async () => {
+    const app = fixture()
+    app.mount()
+    app.bind('peer', chatId, false)
+    app.bind('elsewhere', 'other', false)
+    app.bind('disabled')
+    app.store.upsertGroup({ botId: 'disabled', chatId, enabled: false, topicChatTabEnabled: 'inherit' })
+    app.bind('inherited', chatId)
+    app.store.upsertGroup({ botId: 'inherited', chatId, topicChatTabEnabled: 'inherit' })
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    app.remove.mockImplementationOnce(async () => { entered.resolve(); await resume.promise; app.remote.clear() })
+    const closing = app.request('disable')
+    await entered.promise
+    try {
+      for (const id of ['peer', 'elsewhere', 'disabled']) {
+        expect((await app.changeBot(id, { topicChatTabEnabled: true })).status).toBe(200)
+      }
+      expect((await app.putGroup('peer', chatId, { description: 'new', topicChatTabEnabled: 'off' })).status).toBe(200)
+      expect(app.store.getGroup('peer', chatId)?.description).toBe('new')
+      expect((await app.changeBot('inherited', { topicBoardEnabled: true })).status).toBe(200)
+      expect((await app.changeBot('inherited', { topicChatTabEnabled: true })).status).toBe(409)
+    } finally {
+      resume.resolve()
+      await closing
+    }
+    expect((await app.changeBot('inherited', { topicChatTabEnabled: true })).status).toBe(200)
+  })
+})
+
+async function hiddenReceipt() {
+  const app = fixture()
+  app.list.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+  expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+  return app
+}
+
+describe('confirmed creation and pending update recovery', () => {
+  it.each(['sync', ...operations] as const)('rejects absence checks and resumes the same ID on %s', async action => {
+    const app = await hiddenReceipt()
+    const reboot = app.restart()
+    const repo = reboot.store.topicBoardRepo
+    const saved = repo.pendingTabCreation(chatId)!
+    expect(saved.receiptId).toBe('new')
+    const stale = { code: 'stale', botId, appId: 'app-primary', expiresAtMs: Date.now() + 600_000 }
+    app.list.mockResolvedValue([])
+    for (const code of [undefined, stale.code]) {
+      repo.savePendingTab(chatId, { ...saved, verification: stale })
+      const response = await reboot.verify(code)
+      expect(response.status).toBe(409)
+      expect(response.payload).toMatchObject({ ok: false, error: expect.stringContaining('回执') })
+      expect(response.payload).not.toHaveProperty('confirmationCode')
+      expect(repo.pendingTabCreation(chatId)).toMatchObject({ receiptId: 'new' })
+      expect(repo.pendingTabCreation(chatId)?.verification).toBeUndefined()
+    }
+    expect((await reboot.board.syncChatTab(chatId, botId)).error).toContain('回执')
+    expect(app.create).toHaveBeenCalledOnce()
+    app.list.mockResolvedValue([app.remote.get(chatId)!])
+    if (action === 'sync') {
+      expect(await reboot.board.syncChatTab(chatId, botId)).toMatchObject({ ok: true, tabId: 'new' })
+    } else {
+      expect((await reboot.request(action)).status).toBe(200)
+      expect(app.remove).toHaveBeenCalledWith(chatId, ['new'])
+    }
+    expect(app.create).toHaveBeenCalledOnce()
+    expect(repo.pendingTabCreation(chatId)).toBeUndefined()
+  })
+
+  it('treats a legacy receipt ID alone as proof even with a previously issued confirmation', async () => {
+    const app = await hiddenReceipt()
+    const verification = { code: 'old', botId, appId: 'app-primary', expiresAtMs: Date.now() + 600_000 }
+    const url = app.remote.get(chatId)!.url!
+    app.store.topicBoardRepo.savePendingTab(chatId, { receiptId: 'new', url, verification })
+    app.list.mockResolvedValue([])
+    const reboot = app.restart()
+    expect((await reboot.verify('old')).status).toBe(409)
+    expect((await reboot.verify()).payload).not.toHaveProperty('confirmationCode')
+    expect((await reboot.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.create).toHaveBeenCalledOnce()
+    expect(reboot.store.topicBoardRepo.pendingTabCreation(chatId)?.receiptId).toBe('new')
+  })
+
+  it('keeps positive creation evidence when the API accepted a write but omitted its ID', async () => {
+    const app = fixture()
+    app.create.mockResolvedValueOnce(undefined)
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    const reboot = app.restart()
+    expect((await reboot.verify()).status).toBe(409)
+    expect((await reboot.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.create).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a target seen by an admin even when the original creation timed out', async () => {
+    const app = fixture()
+    app.create.mockRejectedValueOnce(timeout)
+    await app.board.syncChatTab(chatId, botId)
+    const { confirmationCode } = (await app.verify()).payload as { confirmationCode: string }
+    app.list.mockResolvedValueOnce([{ ...app.create.mock.calls[0]![1], tabId: 'late', tabType: 'url' }])
+    expect((await app.verify(confirmationCode)).status).toBe(409)
+    expect((await app.restart().verify()).status).toBe(409)
+    expect(app.create).toHaveBeenCalledOnce()
+  })
+
+  it.each(['readback', 'timeout after update', 'timeout before update', 'renewal'])(
+    'reconciles the original ID after %s across restart', async mode => {
+      const app = await hiddenReceipt()
+      const previous = app.remote.get(chatId)!
+      if (mode === 'renewal') app.store.rotateViewerTicketSecret()
+      else app.moveOrigin()
+      app.update.mockImplementationOnce(async (chat, input) => {
+        if (mode === 'timeout before update') throw timeout
+        const next = { ...input, tabType: 'url' }
+        app.remote.set(chat, next)
+        if (mode === 'readback') { app.list.mockRejectedValueOnce({ code: 99991672 }); return next }
+        throw timeout
+      })
+      expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+      expect(app.update).toHaveBeenCalledOnce()
+      const next = app.update.mock.calls[0]![1]
+      expect(next.url).not.toBe(previous.url)
+      const reboot = app.restart()
+      app.list.mockResolvedValueOnce([])
+      expect((await reboot.verify()).status).toBe(409)
+      expect(await reboot.board.syncChatTab(chatId, botId)).toMatchObject({ ok: true, tabId: previous.tabId })
+      expect(app.create).toHaveBeenCalledOnce()
+      expect(app.update).toHaveBeenCalledTimes(mode === 'timeout before update' ? 2 : 1)
+      expect(app.remote.get(chatId)?.url).toBe(next.url)
+      expect(reboot.store.topicBoardRepo.pendingTabCreation(chatId)).toBeUndefined()
+    },
+  )
+
+  it.each(operations)('can clean up the renewed URL on %s after a lost acknowledgement', async action => {
+    const app = await hiddenReceipt()
+    app.moveOrigin()
+    app.update.mockImplementationOnce(async (chat, input) => {
+      app.remote.set(chat, { ...input, tabType: 'url' })
+      throw timeout
+    })
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    const reboot = app.restart()
+    app.list.mockResolvedValueOnce([])
+    expect((await reboot.request(action)).status).toBe(409)
+    expect(reboot.store.getGroup(botId, chatId)).toBeDefined()
+    expect((await reboot.request(action)).status).toBe(200)
+    expect(app.remove).toHaveBeenCalledWith(chatId, ['new'])
+    expect(app.create).toHaveBeenCalledOnce()
+  })
+
+  it.each(['id', 'foreign origin', 'other chat', 'unrecorded token', 'duplicate'])(
+    'rejects an unverified %s after a lost update', async fault => {
+      const app = await hiddenReceipt()
+      app.moveOrigin()
+      app.update.mockRejectedValueOnce(timeout)
+      expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+      const target = { ...app.update.mock.calls[0]![1], tabType: 'url' }
+      const invalid = { ...target }
+      if (fault === 'id') invalid.tabId = 'wrong'
+      if (fault === 'foreign origin') invalid.url = invalid.url.replace('next.example.org', 'other.example.org')
+      if (fault === 'other chat') invalid.url = invalid.url.replace('chat=team', 'chat=other')
+      if (fault === 'unrecorded token') invalid.url += '-other'
+      app.list.mockResolvedValue(fault === 'duplicate' ? [target, { ...target, tabId: 'other' }] : [invalid])
+      const reboot = app.restart()
+      expect((await reboot.board.syncChatTab(chatId, botId)).ok).toBe(false)
+      expect((await reboot.verify()).status).toBe(409)
+      expect((await reboot.request('disable')).status).toBe(409)
+      expect(app.update).toHaveBeenCalledOnce()
+      expect(app.create).toHaveBeenCalledOnce()
+      expect(app.remove).not.toHaveBeenCalled()
+    },
+  )
 })

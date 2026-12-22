@@ -8,6 +8,7 @@ import {
   EXTERNAL_SESSION_ID_HEADER,
   OPERATOR_TOKEN_HEADER,
 } from './cli-support.js'
+import { TabDeletionConflict } from './storage/config-repo.js'
 import { LARK_CONSOLE_LOGIN_PATH, handleConsoleLogin } from './console-login.js'
 import {
   DEFAULT_MAX_BODY_BYTES,
@@ -125,6 +126,7 @@ export async function dispatchLarkApiRequest(
       segments,
     })
   } catch (err) {
+    if (err instanceof TabDeletionConflict) return ok({ ok: false, error: err.message }, 409)
     if (err instanceof SessionIdentityError) {
       return ok({ ok: false, code: err.code, error: err.message }, err.status)
     }

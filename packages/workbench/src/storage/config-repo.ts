@@ -8,6 +8,7 @@ import {
   LarkGroupConfigSchema,
   ListenerTemplateSchema,
   buildGroupKey,
+  resolveEffectiveTopicChatTabEnabled,
   type DiscoveredLarkChat,
   type LarkBotConfig,
   type LarkGroupConfig,
@@ -147,7 +148,18 @@ export interface ConfigRepoCollabTeamHooks {
   readonly listBindings: () => readonly unknown[]
 }
 
+export class TabDeletionConflict extends Error {
+  constructor() {
+    super('正在移除群标签页，未保存冲突的配置，请稍后重试')
+  }
+}
+
+function tabEnabled(bot?: LarkBotConfig, group?: LarkGroupConfig): boolean {
+  return Boolean(bot?.enabled && group?.enabled && resolveEffectiveTopicChatTabEnabled(bot, group))
+}
+
 export class ConfigRepo {
+  private readonly deletingTabs = new Set<string>()
   private readonly discoveredChats = new Map<string, DiscoveredLarkChat>()
   private readonly syncedChatBotIds = new Set<string>()
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null
@@ -243,6 +255,14 @@ export class ConfigRepo {
     return this.loadBotsCache().byId.get(id)
   }
 
+  // Listing can still observe a new successor. Once DELETE is issued, all config
+  // writers must reject a new effective binding until its receipt is processed.
+  reserveTabDeletion(chatId: string): () => void {
+    if (this.deletingTabs.has(chatId)) throw new TabDeletionConflict()
+    this.deletingTabs.add(chatId)
+    return () => { this.deletingTabs.delete(chatId) }
+  }
+
   upsertBot(
     raw: unknown,
     options: { readonly preserveUninitializedAdmins?: boolean } = {},
@@ -292,6 +312,10 @@ export class ConfigRepo {
             ...(needsInitFlag ? { adminUsersInitialized: true } : {}),
           }
 
+    for (const chatId of this.deletingTabs) {
+      const group = this.getGroup(finalBot.id, chatId)
+      if (!tabEnabled(existing, group) && tabEnabled(finalBot, group)) throw new TabDeletionConflict()
+    }
     this.db
       .prepare(
         `INSERT INTO bots (id, name, lark_app_id, enabled, config_json, updated_at_ms)
@@ -491,7 +515,7 @@ export class ConfigRepo {
     return this.loadGroupsCache().byKey.get(key)
   }
 
-  upsertGroup(raw: unknown): LarkGroupConfig {
+  upsertGroup(raw: unknown, preventTabEnable = false): LarkGroupConfig {
     const candidate = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {}
     const botId = String(candidate.botId ?? '')
     const chatId = String(candidate.chatId ?? '')
@@ -523,6 +547,10 @@ export class ConfigRepo {
       delete merged.idleCloseMinutes
     }
     const parsed = LarkGroupConfigSchema.parse(merged)
+    if (preventTabEnable || this.deletingTabs.has(chatId)) {
+      const bot = this.getBot(botId)
+      if (!tabEnabled(bot, existing) && tabEnabled(bot, parsed)) throw new TabDeletionConflict()
+    }
     const now = Date.now()
 
     this.db.transaction(() => {
