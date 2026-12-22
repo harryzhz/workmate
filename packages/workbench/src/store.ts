@@ -589,6 +589,10 @@ export class LarkBridgeStore {
     return this.configRepo.upsertGroup(raw)
   }
 
+  disableChatTopicBoard(chatId: string): void {
+    this.configRepo.disableChatTopicBoard(chatId)
+  }
+
   deleteGroup(botId: string, chatId: string): boolean {
     const deleted = this.configRepo.deleteGroup(botId, chatId)
     this.localPeerOpenIdCache.deleteGroup(botId, chatId)

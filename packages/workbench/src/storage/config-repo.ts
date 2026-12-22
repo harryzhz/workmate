@@ -573,6 +573,19 @@ export class ConfigRepo {
     return parsed
   }
 
+  // The slash command closes this chat's shared board. Update every current
+  // binding atomically, including inherited settings, without touching templates.
+  disableChatTopicBoard(chatId: string): void {
+    const result = this.db.prepare(
+      `UPDATE groups
+       SET config_json = json_set(config_json, '$.topicBoardEnabled', 'off'), updated_at_ms = ?
+       WHERE chat_id = ? AND json_extract(config_json, '$.topicBoardEnabled') IS NOT 'off'`,
+    ).run(Date.now(), chatId)
+    if (!Number(result.changes)) return
+    this.groupsCache = null
+    this.scheduleConfigSnapshot()
+  }
+
   deleteGroup(botId: string, chatId: string): boolean {
     const existed = this.db.transaction(() => {
       const res = this.db.prepare('DELETE FROM groups WHERE key = ?').run(buildGroupKey(botId, chatId))

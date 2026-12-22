@@ -35,14 +35,11 @@ function parseTasksSubAction(rawArgs: string): TasksSubAction | undefined {
   return undefined
 }
 
-function persistGroupTopicToggle(
+function persistChatTabToggle(
   host: SlashCommandHost,
   chatId: string,
   botId: string,
-  patch: {
-    readonly topicBoardEnabled?: 'on' | 'off'
-    readonly topicChatTabEnabled?: 'on' | 'off'
-  },
+  topicChatTabEnabled: 'on' | 'off',
 ): void {
   const ownerBotId = host.topics?.resolveOwnerBotId(chatId, botId) ?? botId
   const targetBotIds = new Set([botId, ownerBotId])
@@ -53,7 +50,7 @@ function persistGroupTopicToggle(
       ...(existing ?? {}),
       botId: targetId,
       chatId,
-      ...patch,
+      topicChatTabEnabled,
     })
   }
 }
@@ -79,7 +76,10 @@ async function handleTasksBoardOrTabAction(
   }
 
   if (action === 'pin') {
-    persistGroupTopicToggle(host, chatId, input.bot.id, { topicBoardEnabled: 'on' })
+    if (!host.topicBoard.enableBoardForCommand(chatId, input.bot.id)) {
+      await input.reply('没有可用的在群数字伙伴，未开启看板。请确认群成员和绑定后重试。')
+      return
+    }
     const res = await host.topicBoard.syncBoardNow(chatId, input.bot.id, { ensurePin: true })
     if (!res.ok && !res.messageId) {
       await input.reply(`已开启本群动态任务看板，但同步失败：${res.error ?? '未知错误'}`)
@@ -92,7 +92,7 @@ async function handleTasksBoardOrTabAction(
   }
 
   if (action === 'unpin') {
-    persistGroupTopicToggle(host, chatId, input.bot.id, { topicBoardEnabled: 'off' })
+    host.store.disableChatTopicBoard(chatId)
     const res = await host.topicBoard.unpinBoard(chatId, input.bot.id)
     const status = res.ok
       ? '已关闭本群动态任务看板，已清理看板消息 Pin。'
@@ -102,7 +102,7 @@ async function handleTasksBoardOrTabAction(
   }
 
   if (action === 'tab') {
-    persistGroupTopicToggle(host, chatId, input.bot.id, { topicChatTabEnabled: 'on' })
+    persistChatTabToggle(host, chatId, input.bot.id, 'on')
     const res = await host.topicBoard.syncChatTab(chatId, input.bot.id)
     if (!res.ok) {
       await input.reply(`已记录群顶栏标签页开启状态，但挂载失败：${res.error ?? '未知错误'}`)
@@ -118,7 +118,7 @@ async function handleTasksBoardOrTabAction(
     return
   }
 
-  persistGroupTopicToggle(host, chatId, input.bot.id, { topicChatTabEnabled: 'off' })
+  persistChatTabToggle(host, chatId, input.bot.id, 'off')
   const res = await host.topicBoard.removeChatTab(chatId, input.bot.id)
   if (!res.ok) {
     await input.reply(`已关闭群顶栏标签页配置，但移除远端标签页失败：${res.error ?? '未知错误'}`)

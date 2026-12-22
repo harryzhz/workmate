@@ -200,24 +200,62 @@ export class TopicBoardService {
       : this.host.store.getGroup(botId, chatId)
   }
 
-  private resolveBoardOwnerBotId(chatId: string, fallbackBotId: string): string {
+  private resolveTopicOwnerBotId(chatId: string, fallbackBotId: string): string {
     const { topics } = this.host
     return topics.resolveLiveOwnerBotId?.(chatId, undefined, fallbackBotId)
       ?? topics.resolveOwnerBotId(chatId, fallbackBotId)
   }
 
-  // Topic ownership can survive an unbind. Automatic refresh requires an
-  // enabled board binding, even for the team's coordinator.
-  private resolveRefreshBotId(chatId: string, fallbackBotId: string): string | undefined {
+  // Before the first discovery sync an incoming command can establish a binding.
+  // Afterwards a missing chat is authoritative, even with a live REST connection.
+  private canOperateInChat(chatId: string, botId: string): boolean {
+    const { store } = this.host
+    return Boolean(store.getBot(botId)?.enabled) &&
+      (!store.hasSyncedChatsForBot(botId) || store.isBotInChat(botId, chatId))
+  }
+
+  private resolveMaintainer(
+    chatId: string,
+    callerId: string,
+    mode: 'refresh' | 'sync' | 'enable',
+  ): string | undefined {
     const { store, topics } = this.host
-    const { boardBotIds } = inspectChatTopicSurfaceState(store, chatId)
-    if (!boardBotIds.size) return undefined
+    const { boardBotIds, anyGroupBound } = inspectChatTopicSurfaceState(store, chatId)
     const coordinator = topics.resolveOwnerBotId(chatId, '')
-    if (boardBotIds.has(coordinator)) return coordinator
     const current = store.topicBoardRepo.getBoard(chatId)?.botId
+    if (boardBotIds.has(coordinator)) return coordinator
     if (current && boardBotIds.has(current)) return current
-    if (boardBotIds.has(fallbackBotId)) return fallbackBotId
-    return [...boardBotIds].sort()[0]
+    if (boardBotIds.has(callerId)) return callerId
+    if (boardBotIds.size) return [...boardBotIds].sort()[0]
+    if (mode === 'refresh') return undefined
+
+    // An explicit first publication may precede both discovery and configuration.
+    // Once bindings exist, never recreate a removed coordinator on a peer's behalf.
+    for (const id of [coordinator, callerId]) {
+      if (!id || !this.canOperateInChat(chatId, id)) continue
+      const group = store.getGroup(id, chatId)
+      if (id !== callerId && !group) {
+        if (anyGroupBound || (mode === 'enable' && !store.isBotInChat(id, chatId))) continue
+      }
+      if (group && !this.loadEffectiveGroup(id, chatId)?.enabled) continue
+      if (mode === 'sync' && group?.topicBoardEnabled === 'off') continue
+      return id
+    }
+    return undefined
+  }
+
+  enableBoardForCommand(chatId: string, callerId: string): boolean {
+    const botId = this.resolveMaintainer(chatId, callerId, 'enable')
+    if (!botId) return false
+    // Keep the receiving bot eligible for takeover when a coordinator publishes.
+    const { store } = this.host
+    for (const id of new Set([botId, callerId])) {
+      if (!this.canOperateInChat(chatId, id)) continue
+      const binding = store.getGroup(id, chatId)
+      if (binding?.topicBoardEnabled === 'on' || (binding && !this.loadEffectiveGroup(id, chatId)?.enabled)) continue
+      store.upsertGroup({ botId: id, chatId, topicBoardEnabled: 'on' })
+    }
+    return true
   }
 
   private handleTopicChanged(event: TopicChangeEvent): void {
@@ -233,14 +271,14 @@ export class TopicBoardService {
     const chatId = rawChatId.trim()
     if (!chatId) return
     this.cancelPendingDebounce(chatId)
-    const botId = this.resolveRefreshBotId(chatId, fallbackBotId)
+    const botId = this.resolveMaintainer(chatId, fallbackBotId, 'refresh')
     if (!botId || this.conflictsWithPendingRemoval(chatId, botId, botId)) return
 
     const timer = setTimeout(() => {
       this.debounceTimers.delete(chatId)
       if (this.isInactive()) return
       void this.enqueueChatTask(
-        chatId, botId, (ownerId) => this.performSyncBoard(chatId, ownerId, {}), { automatic: true },
+        chatId, botId, (ownerId) => this.performSyncBoard(chatId, ownerId, {}), { route: 'refresh' },
       ).catch((err) => {
         this.host.ctx.logger?.warn?.(
           `[workmate][topic-board] debounced refresh failed for ${chatId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -261,7 +299,8 @@ export class TopicBoardService {
 
   isRemoving(chatId: string, botId: string): boolean {
     if (!this.removals.size) return false
-    return this.conflictsWithPendingRemoval(chatId, botId, this.resolveBoardOwnerBotId(chatId, botId))
+    const ownerId = this.resolveMaintainer(chatId, botId, 'enable') ?? botId
+    return this.conflictsWithPendingRemoval(chatId, botId, ownerId)
   }
 
   private conflictsWithPendingRemoval(chatId: string, botId: string, ownerId: string, token?: symbol): boolean {
@@ -303,20 +342,23 @@ export class TopicBoardService {
     chatId: string,
     botId: string,
     task: (ownerId: string) => Promise<T>,
-    options: { token?: symbol; automatic?: boolean } = {},
+    options: { token?: symbol; route?: 'refresh' | 'sync' | 'cleanup' } = {},
   ): Promise<T | { ok: false; error: string }> {
     const busy = { ok: false as const, error: '正在删除数字伙伴或解绑群聊，请稍后重试' }
-    const initial = options.automatic ? botId : this.resolveBoardOwnerBotId(chatId, botId)
+    const resolveOwner = () => {
+      if (options.route === 'cleanup') return botId
+      if (options.route) return this.resolveMaintainer(chatId, botId, options.route)
+      return this.resolveTopicOwnerBotId(chatId, botId)
+    }
+    const initial = options.route === 'refresh' ? botId : resolveOwner() ?? botId
     if (this.conflictsWithPendingRemoval(chatId, botId, initial, options.token)) return Promise.resolve(busy)
     const activity = { chatId, botId, ownerId: initial }
     this.activeTasks.add(activity)
     const prev = this.chatQueues.get(chatId) ?? Promise.resolve()
     const run = prev.then(async () => {
       // Recheck after debounce and queueing, then execute with exactly that identity.
-      const ownerId = options.automatic
-        ? this.resolveRefreshBotId(chatId, botId)
-        : this.resolveBoardOwnerBotId(chatId, botId)
-      if (ownerId === undefined) return { ok: false as const, error: '本群没有启用看板的数字伙伴' }
+      const ownerId = resolveOwner()
+      if (ownerId === undefined) return { ok: false as const, error: '没有可用的在群看板维护者，请检查群配置后重试' }
       if (this.conflictsWithPendingRemoval(chatId, botId, ownerId, options.token)) return busy
       activity.ownerId = ownerId
       return task(ownerId)
@@ -403,8 +445,8 @@ export class TopicBoardService {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
     this.cancelPendingDebounce(chatId)
-    return this.enqueueChatTask(chatId, fallbackBotId, (ownerId) =>
-      this.performSyncBoard(chatId, ownerId, options),
+    return this.enqueueChatTask(
+      chatId, fallbackBotId, (ownerId) => this.performSyncBoard(chatId, ownerId, options), { route: 'sync' },
     )
   }
 
@@ -458,6 +500,11 @@ export class TopicBoardService {
       }
     }
 
+    // Membership may change while Feishu is processing the patch. Do not
+    // publish a replacement or restore a Pin through a departed sender.
+    if (!this.canOperateInChat(chatId, ownerBot.id)) {
+      return { ok: false, error: '看板维护者已不在群内或已停用，请重试' }
+    }
     let result: TopicBoardSyncResult
     if (patched && existing?.boardMessageId) {
       const board = repo.recordSuccessfulPatch(chatId, existing.boardMessageId, ownerBot.id, senderAppId, nowMs)
@@ -586,11 +633,13 @@ export class TopicBoardService {
 
     let pinnedMode: TopicBoardPinnedMode = 'none'
     let warning: string | undefined
-    try {
-      await transport.putChatTopNotice(chatId, newMsgId)
-      pinnedMode = 'top_notice'
-    } catch (topErr) {
-      warning = `群置顶不可用（${formatBoardCardError(topErr)}）`
+    if (this.canOperateInChat(chatId, ownerBot.id)) {
+      try {
+        await transport.putChatTopNotice(chatId, newMsgId)
+        pinnedMode = 'top_notice'
+      } catch (topErr) {
+        warning = `群置顶不可用（${formatBoardCardError(topErr)}）`
+      }
     }
 
     const repo = this.host.store.topicBoardRepo
@@ -626,6 +675,11 @@ export class TopicBoardService {
     result: TopicBoardSyncResult,
   ): Promise<TopicBoardSyncResult> {
     const repo = this.host.store.topicBoardRepo
+    if (!this.canOperateInChat(chatId, botId)) {
+      const error = '看板维护者已不在群内或已停用，未执行消息 Pin。请用 /tasks pin 重试'
+      const board = repo.recordError(chatId, botId, error, this.nowMs())
+      return { ...result, ok: false, error, board }
+    }
     // A timeout can occur after Feishu accepted the Pin. Retain the target for
     // idempotent deletion even when the acknowledgement is lost.
     const newlyTracked = repo.trackPin(chatId, messageId, botId)
@@ -642,7 +696,7 @@ export class TopicBoardService {
       return { ...result, ok: false, error, board }
     }
 
-    const cleanup = await this.removeBoardPins(chatId, transport, messageId)
+    const cleanup = await this.removeBoardPins(chatId, botId, messageId)
     const warning = [result.warning, cleanup && `${cleanup}，请用 /tasks pin 重试`]
       .filter(Boolean)
       .join('。')
@@ -658,9 +712,25 @@ export class TopicBoardService {
     return { ...result, pinnedMode, board, ...(warning ? { warning } : {}) }
   }
 
+  private cleanupTransport(chatId: string, targetId: string, fallbackId: string): LarkBotTransport | undefined {
+    const connected = (id: string) => id && this.canOperateInChat(chatId, id)
+      ? this.host.getTransport(id)
+      : undefined
+    // Select once before making a request. Never cycle through identities
+    // in response to a permission denial.
+    const preferred = connected(targetId) ?? connected(fallbackId)
+    if (preferred) return preferred
+    for (const group of this.host.store.listGroups()) {
+      if (group.chatId !== chatId || !group.enabled) continue
+      const transport = connected(group.botId)
+      if (transport) return transport
+    }
+    return undefined
+  }
+
   private async removeBoardPins(
     chatId: string,
-    fallback: LarkBotTransport | undefined,
+    fallbackId: string,
     keepMessageId?: string,
   ): Promise<string | undefined> {
     const repo = this.host.store.topicBoardRepo
@@ -668,9 +738,9 @@ export class TopicBoardService {
     let warning: string | undefined
     const targets = repo.listPins(chatId, keepMessageId)
     for (const { messageId, botId } of targets) {
-      const transport = this.host.getTransport(botId) ?? fallback
+      const transport = this.cleanupTransport(chatId, botId, fallbackId)
       if (!transport) {
-        warning ??= `无法取消${label} Pin，机器人未连接飞书`
+        warning ??= `无法取消${label} Pin，未找到已连接飞书的在群数字伙伴`
         continue
       }
       try {
@@ -695,7 +765,6 @@ export class TopicBoardService {
       const repo = this.host.store.topicBoardRepo
       const existing = repo.getBoard(chatId)
       const targetBotId = existing?.botId || ownerBotId
-      const transport = this.host.getTransport(targetBotId) ?? this.host.getTransport(ownerBotId)
       if (existing?.boardMessageId && existing.pinnedMode === 'pin') {
         repo.trackPin(chatId, existing.boardMessageId, existing.boardSenderBotId ?? targetBotId)
       }
@@ -704,7 +773,7 @@ export class TopicBoardService {
       const warning = existing?.pinnedMode === 'top_notice'
         ? '如群置顶仍是该看板，请群管理员手动取消置顶。'
         : undefined
-      const error = await this.removeBoardPins(chatId, transport)
+      const error = await this.removeBoardPins(chatId, ownerBotId || targetBotId)
       if (error) {
         // Only tracked targets remain outstanding. Do not re-add an already
         // removed current Pin if a different, older Pin failed to clear.
@@ -724,7 +793,7 @@ export class TopicBoardService {
         updatedAtMs: this.nowMs(),
       })
       return { ok: true, action: 'unpinned', pinnedMode: 'none', board, warning }
-    }, { token })
+    }, { token, route: 'cleanup' })
   }
 
   /**
@@ -741,7 +810,7 @@ export class TopicBoardService {
     chatId: string,
     fallbackBotId: string,
   ): Promise<TopicChatTabSyncResult> {
-    const ownerBotId = this.resolveBoardOwnerBotId(chatId, fallbackBotId)
+    const ownerBotId = this.resolveTopicOwnerBotId(chatId, fallbackBotId)
     const nowMs = this.nowMs()
     const origin = this.host.getAdvertisedWebOrigin().trim()
     if (!origin || isLoopbackOrigin(origin)) {
@@ -902,7 +971,7 @@ export class TopicBoardService {
       return { toast: '拒绝跨群操作任务看板。', toastType: 'error' }
     }
 
-    const ownerBotId = this.resolveBoardOwnerBotId(parsed.chatId, action.botId)
+    const ownerBotId = this.resolveTopicOwnerBotId(parsed.chatId, action.botId)
     const ownerBot = this.host.store.getBot(ownerBotId) ?? this.host.store.getBot(action.botId)
     if (!ownerBot) {
       return { toast: '未找到负责该群的数字伙伴。', toastType: 'error' }

@@ -71,6 +71,8 @@ function setup(legacy?: LegacyCard) {
   if (legacy) seedLegacyBoard(dir, legacy)
   const pins = new Set<string>(legacy ? ['first-legacy'] : [])
   const events: string[] = []
+  const pinActors: string[] = []
+  const unpinActors: string[] = []
   let seq = 0
   const send = vi.fn(async (id: string) => ({ messageId: id + '-' + ++seq }))
   const listTabs = vi.fn(async () => [])
@@ -94,8 +96,14 @@ function setup(legacy?: LegacyCard) {
     const getTransport = (id: string) => store.getBot(id) && ({
       sendProactiveMessage: () => send(id),
       putChatTopNotice: notice,
-      pinMessage: pin,
-      unpinMessage: unpin,
+      pinMessage: (messageId: string) => {
+        pinActors.push(id)
+        return pin(messageId)
+      },
+      unpinMessage: (messageId: string) => {
+        unpinActors.push(id)
+        return unpin(messageId)
+      },
       patchMessageCard: (messageId: string) => patch(id, messageId),
       listChatTabs: listTabs,
       createChatTab: async () => ({ tabId: 'board-tab' }),
@@ -131,7 +139,7 @@ function setup(legacy?: LegacyCard) {
       store.close()
     }
     closeCurrent = close
-    return { board, store, topics, bind, remove, command }
+    return { board, store, topics, bind, remove, command, ctx }
   }
   function restart() {
     closeCurrent?.()
@@ -139,7 +147,7 @@ function setup(legacy?: LegacyCard) {
   }
   const service = start()
   service.bind(primary)
-  return { ...service, restart, send, listTabs, notice, patch, pin, unpin, pins, events }
+  return { ...service, restart, send, listTabs, notice, patch, pin, unpin, pins, events, pinActors, unpinActors }
 }
 
 describe('board sender and deletion lifecycle', () => {
@@ -282,6 +290,14 @@ describe('board sender and deletion lifecycle', () => {
   })
 })
 
+function setCoordinator(store: LarkBridgeStore, coordinator: string) {
+  store.collabTeamRepo.upsertTeam({
+    id: 'team', name: 'Test', coordinatorMemberId: coordinator,
+    members: [primary, peer].map((botId) => ({ memberId: botId, botId, roleName: botId, roleSummary: 'test' })),
+  })
+  store.collabTeamRepo.upsertBinding({ chatId, teamId: 'team', enabled: true, coordinatorMemberId: coordinator })
+}
+
 describe('automatic board maintenance after a topic rename', () => {
   function prepare() {
     const app = setup()
@@ -296,6 +312,227 @@ describe('automatic board maintenance after a topic rename', () => {
     }
     return { ...app, rename }
   }
+
+  it.each(['on', 'inherit'] as const)('keeps all current bindings closed after /tasks unpin, including %s', async (mode) => {
+    const app = prepare()
+    app.store.upsertBot({ ...app.store.getBot(peer)!, topicBoardEnabled: true })
+    app.store.upsertGroup({ botId: peer, chatId, topicBoardEnabled: mode, topicChatTabEnabled: 'on' })
+    app.store.upsertGroup({ botId: peer, chatId: 'elsewhere', topicBoardEnabled: 'on' })
+    await app.command(primary)
+    app.rename('pending')
+    expect(await app.command(primary, '/tasks unpin')).toContain('已关闭本群')
+    expect(app.pins.size).toBe(0)
+    app.rename('after closing')
+    await vi.advanceTimersByTimeAsync(2_100)
+    const reboot = app.restart()
+    for (const actor of [primary, peer]) {
+      expect(reboot.topics.renameTopic({ chatId, topicAnchor: 'topic', botId: actor, rawTitle: actor }).ok).toBe(true)
+      await vi.advanceTimersByTimeAsync(2_100)
+    }
+    expect(app.send).toHaveBeenCalledTimes(1)
+    expect(app.pins.size).toBe(0)
+    expect(reboot.store.topicBoardRepo.getBoard(chatId)?.boardMessageId).toBeUndefined()
+    expect(reboot.store.getBot(peer)?.topicBoardEnabled).toBe(true)
+    expect(reboot.store.getGroup(peer, chatId)?.topicChatTabEnabled).toBe('on')
+    expect(reboot.store.getGroup(peer, 'elsewhere')?.topicBoardEnabled).toBe('on')
+    expect(await reboot.command(peer, '/tasks pin')).toContain('已加入群 Pin')
+    expect(app.pins).toEqual(new Set(['second-2']))
+  })
+
+  it('stops queued updates even if unpin fails and retries only the retained ID after restart', async () => {
+    const app = prepare()
+    await app.command(primary)
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    app.patch.mockImplementationOnce(async () => {
+      started.resolve()
+      await release.promise
+    })
+    const previous = app.command(primary)
+    await started.promise
+    app.rename('queued')
+    await vi.advanceTimersByTimeAsync(2_100)
+    app.unpin.mockRejectedValueOnce({ code: 230046 })
+    const close = app.command(primary, '/tasks unpin')
+    release.resolve()
+    await previous
+    expect(await close).toContain('230046')
+    app.rename('remain closed')
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(app.patch).toHaveBeenCalledTimes(1)
+    expect(app.send).toHaveBeenCalledTimes(1)
+    expect(app.unpin).toHaveBeenCalledTimes(1)
+    expect(app.pins).toEqual(new Set(['first-1']))
+    const reboot = app.restart()
+    expect(reboot.store.topicBoardRepo.listPins(chatId)).toEqual([{ botId: primary, messageId: 'first-1' }])
+    expect(await reboot.command(peer, '/tasks unpin')).toContain('已关闭本群')
+    expect(app.pins.size).toBe(0)
+  })
+
+  it('uses the in-chat successor for handoff, both Pin repairs and final cleanup', async () => {
+    const app = prepare()
+    setCoordinator(app.store, primary)
+    await app.command(peer)
+    expect(app.pins).toEqual(new Set(['first-1']))
+    app.store.mergeDiscoveredChats(primary, [])
+    app.store.mergeDiscoveredChats(peer, [{ botId: peer, botName: peer, larkAppId: 'app-second', chatId, name: 'fixture' }])
+    expect(app.store.isBotInChat(primary, chatId)).toBe(false)
+    app.rename('coordinator departed')
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(app.pins).toEqual(new Set(['second-2']))
+    expect(app.unpinActors).toEqual([peer])
+    app.store.upsertGroup({ botId: primary, chatId, topicBoardEnabled: 'off' })
+    for (const cmd of ['/board', '/tasks pin']) {
+      app.pins.clear()
+      expect(await app.command(peer, cmd)).toContain('已刷新原任务看板')
+      expect(app.pins).toEqual(new Set(['second-2']))
+      expect(app.store.getGroup(primary, chatId)?.topicBoardEnabled).toBe('off')
+    }
+    expect(app.patch.mock.calls).toEqual([[peer, 'second-2'], [peer, 'second-2']])
+    expect(app.send.mock.calls).toEqual([[primary], [peer]])
+    expect(app.pinActors).toEqual([primary, peer, peer, peer])
+    expect(await app.command(peer, '/tasks unpin')).toContain('已关闭本群')
+    expect(app.unpinActors).toEqual([peer, peer])
+    expect(app.pins.size).toBe(0)
+    expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([])
+  })
+
+  it.each(['success', 'recalled'] as const)('stops using a coordinator that leaves before a %s patch receipt', async (result) => {
+    const app = prepare()
+    setCoordinator(app.store, primary)
+    await app.command(primary)
+    app.pins.clear()
+    const started = Promise.withResolvers<void>()
+    const receipt = Promise.withResolvers<void>()
+    app.patch.mockImplementationOnce(async () => {
+      started.resolve()
+      await receipt.promise
+      if (result === 'recalled') throw { code: 230031 }
+    })
+    const repair = app.command(peer)
+    await started.promise
+    app.store.mergeDiscoveredChats(primary, [])
+    receipt.resolve()
+    expect(await repair).toContain('重试')
+    expect(app.send.mock.calls).toEqual([[primary]])
+    expect(app.pinActors).toEqual([primary])
+    expect(await app.command(peer)).toContain('已加入群 Pin')
+    expect(app.pins).toEqual(new Set(['second-2']))
+    expect(app.unpinActors).toEqual([peer])
+  })
+
+  it('uses a present member to close a departed sender’s card before any automatic handoff', async () => {
+    const app = prepare()
+    setCoordinator(app.store, primary)
+    await app.command(primary)
+    app.store.mergeDiscoveredChats(primary, [])
+    expect(await app.command(peer, '/tasks unpin')).toContain('已关闭本群')
+    expect(app.unpinActors).toEqual([peer])
+    expect(app.pins.size).toBe(0)
+    app.rename('after close')
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(app.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('hands off when only a single group binding is switched off', async () => {
+    const app = prepare()
+    await app.command(primary)
+    const response = await dispatchLarkApiRequest(app.ctx, {
+      store: app.store, topicBoard: app.board, syncGroupWorkspace: vi.fn(),
+    } as unknown as LarkBridgeManager, {
+      method: 'PUT', path: '/groups/' + primary + '/' + chatId, body: { topicBoardEnabled: 'off' },
+      principalKind: 'owner', isCliAuthenticated: false,
+    })
+    expect(response.status).toBe(200)
+    expect(app.pins).toEqual(new Set(['first-1']))
+    app.rename('peer still enabled')
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(app.pins).toEqual(new Set(['second-2']))
+    expect(app.store.getGroup(peer, chatId)?.topicBoardEnabled).toBe('on')
+  })
+
+  it('keeps the receiver available after explicitly reopening a shared board', async () => {
+    const app = prepare()
+    setCoordinator(app.store, primary)
+    await app.command(primary)
+    await app.command(peer, '/tasks unpin')
+    await app.command(peer, '/tasks pin')
+    expect(app.pins).toEqual(new Set(['first-2']))
+    app.store.mergeDiscoveredChats(primary, [])
+    app.rename('take over after reopening')
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(app.pins).toEqual(new Set(['second-3']))
+    expect(app.unpinActors).toEqual([primary, peer])
+  })
+
+  it('does not put a notice or Pin through a bot that left while sending the first card', async () => {
+    const app = prepare()
+    setCoordinator(app.store, primary)
+    const started = Promise.withResolvers<void>()
+    const receipt = Promise.withResolvers<{ messageId: string }>()
+    app.send.mockImplementationOnce(() => {
+      started.resolve()
+      return receipt.promise
+    })
+    const create = app.command(peer)
+    await started.promise
+    app.store.mergeDiscoveredChats(primary, [])
+    receipt.resolve({ messageId: 'first-pending' })
+    expect(await create).toContain('重试')
+    expect(app.notice).not.toHaveBeenCalled()
+    expect(app.pin).not.toHaveBeenCalled()
+    expect(await app.command(peer)).toContain('已加入群 Pin')
+    expect(app.pinActors).toEqual([peer])
+    expect(app.pins).toEqual(new Set(['second-1']))
+  })
+
+  it('never creates a binding for a departed coordinator on first enable', async () => {
+    const app = prepare()
+    setCoordinator(app.store, primary)
+    app.store.mergeDiscoveredChats(primary, [])
+    app.store.deleteGroup(primary, chatId)
+    app.store.deleteGroup(peer, chatId)
+    expect(await app.command(peer)).toContain('已加入群 Pin')
+    expect(app.store.getGroup(primary, chatId)).toBeUndefined()
+    expect(app.store.getGroup(peer, chatId)?.topicBoardEnabled).toBe('on')
+    expect(app.send.mock.calls).toEqual([[peer]])
+    expect(app.pins).toEqual(new Set(['second-1']))
+  })
+
+  it('keeps the old target on permission denial without trying another identity', async () => {
+    const app = prepare()
+    setCoordinator(app.store, primary)
+    await app.command(primary)
+    app.store.mergeDiscoveredChats(primary, [])
+    app.bind('third')
+    app.unpin.mockRejectedValueOnce({ code: 230046 })
+    expect(await app.command(peer)).toContain('230046')
+    expect(app.unpinActors).toEqual([peer])
+    expect(app.pins).toEqual(new Set(['first-1', 'second-2']))
+    expect(app.store.topicBoardRepo.listPins(chatId)).toHaveLength(2)
+    expect(await app.command(peer)).toContain('已刷新原任务看板')
+    expect(app.unpinActors).toEqual([peer, peer])
+    expect(app.pins).toEqual(new Set(['second-2']))
+    expect(app.send).toHaveBeenCalledTimes(2)
+  })
+
+  it('retains the Pin when every connected bot is known to have left', async () => {
+    const app = prepare()
+    await app.command(primary)
+    app.store.mergeDiscoveredChats(primary, [])
+    app.store.mergeDiscoveredChats(peer, [])
+    expect(await app.command(peer, '/board')).toContain('重试')
+    expect(await app.command(peer, '/tasks unpin')).toContain('重试')
+    expect(app.unpin).not.toHaveBeenCalled()
+    expect(app.patch).not.toHaveBeenCalled()
+    expect(app.send).toHaveBeenCalledTimes(1)
+    expect(app.pins).toEqual(new Set(['first-1']))
+    expect(app.store.topicBoardRepo.listPins(chatId)).toHaveLength(1)
+    app.store.mergeDiscoveredChats(peer, [{ botId: peer, botName: peer, larkAppId: 'app-second', chatId, name: 'fixture' }])
+    expect(await app.command(peer, '/tasks unpin')).toContain('已关闭本群')
+    expect(app.unpinActors).toEqual([peer])
+    expect(app.pins.size).toBe(0)
+  })
 
   it.each(['group', 'bot', 'bot with disabled peer'] as const)('selects an enabled successor after removing %s', async (kind) => {
     const app = prepare()
@@ -351,11 +588,7 @@ describe('automatic board maintenance after a topic rename', () => {
 
   it('prefers a valid coordinator and rechecks disabled bindings before a deferred write', async () => {
     const app = prepare()
-    app.store.collabTeamRepo.upsertTeam({
-      id: 'team', name: 'Test', coordinatorMemberId: peer,
-      members: [primary, peer].map((botId) => ({ memberId: botId, botId, roleName: botId, roleSummary: 'test' })),
-    })
-    app.store.collabTeamRepo.upsertBinding({ chatId, teamId: 'team', enabled: true, coordinatorMemberId: peer })
+    setCoordinator(app.store, peer)
     app.rename('prefer coordinator')
     await vi.advanceTimersByTimeAsync(2_100)
     expect(app.send.mock.calls).toEqual([[peer]])
