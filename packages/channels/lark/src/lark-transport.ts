@@ -17,7 +17,6 @@ import {
 import {
   createLarkChatTab,
   deleteLarkChatTabs,
-  deleteLarkChatTopNotice,
   listLarkChatTabs,
   pinLarkMessage,
   putLarkChatTopNotice,
@@ -1326,10 +1325,6 @@ export class LarkBotTransport {
     await putLarkChatTopNotice(this.client, assertLarkApiResponseOk, chatId, messageId)
   }
 
-  async deleteChatTopNotice(chatId: string): Promise<void> {
-    await deleteLarkChatTopNotice(this.client, assertLarkApiResponseOk, chatId)
-  }
-
   async listChatTabs(chatId: string): Promise<LarkChatTab[]> {
     return listLarkChatTabs(this.client, assertLarkApiResponseOk, chatId)
   }
@@ -1480,8 +1475,12 @@ export class LarkBotTransport {
     }
   }
 
-  async listJoinedChats(): Promise<DiscoveredLarkChat[]> {
-    return listJoinedLarkChats(this.getDirectoryHost())
+  async listJoinedChats(isCurrent?: () => boolean): Promise<DiscoveredLarkChat[]> {
+    const epoch = this.lifecycleEpoch
+    return listJoinedLarkChats(
+      this.getDirectoryHost(),
+      () => epoch === this.lifecycleEpoch && (isCurrent?.() ?? true),
+    )
   }
 
   /**

@@ -29,6 +29,7 @@ import {
   tightenFileMode,
   type BridgeDatabase,
 } from './database.js'
+import { deleteUnpinnedBoard } from './topic-board-repo.js'
 
 const SNAPSHOT_DEBOUNCE_MS = 500
 const RUNTIME_CONCURRENCY_LIMITS_META_KEY = 'runtime_concurrency_limits_json'
@@ -311,6 +312,9 @@ export class ConfigRepo {
         Date.now(),
       )
     this.botsCache = null
+    if (existing && existing.larkAppId !== finalBot.larkAppId) {
+      this.clearDiscoveredChats(finalBot.id)
+    }
     this.scheduleConfigSnapshot()
     return finalBot
   }
@@ -340,6 +344,20 @@ export class ConfigRepo {
       .run(JSON.stringify(updated), Date.now(), botId)
     this.botsCache = null
     this.scheduleConfigSnapshot()
+  }
+
+  private findRemainingGroupBot(chatId: string): string | undefined {
+    const row = this.db.prepare(
+      `SELECT g.bot_id FROM groups g JOIN bots b ON b.id = g.bot_id
+       WHERE g.chat_id = ? ORDER BY b.enabled DESC, g.enabled DESC, g.bot_id ASC LIMIT 1`,
+    ).get(chatId) as { bot_id: string } | undefined
+    return row?.bot_id
+  }
+
+  private handoffBoard(chatId: string, botId: string, nextBotId: string): void {
+    this.db.prepare(
+      'UPDATE chat_topic_boards SET bot_id = ? WHERE chat_id = ? AND bot_id = ?',
+    ).run(nextBotId, chatId, botId)
   }
 
   deleteBot(id: string): boolean {
@@ -373,33 +391,20 @@ export class ConfigRepo {
            SELECT DISTINCT chat_id FROM chat_topic_boards WHERE bot_id = ?`,
         )
         .all(id, id) as Array<{ chat_id: string }>
-      const findSuccessorBotStmt = this.db.prepare(
-        `SELECT g.bot_id
-         FROM groups g
-         JOIN bots b ON b.id = g.bot_id
-         WHERE g.chat_id = ? AND g.bot_id != ?
-         ORDER BY b.enabled DESC, g.enabled DESC, g.bot_id ASC
-         LIMIT 1`,
-      )
       const handoffTopicsStmt = this.db.prepare(
         'UPDATE chat_topics SET owner_bot_id = ? WHERE chat_id = ? AND owner_bot_id = ?',
       )
-      const handoffBoardStmt = this.db.prepare(
-        'UPDATE chat_topic_boards SET bot_id = ? WHERE chat_id = ? AND bot_id = ?',
-      )
       const deleteTopicsByChatStmt = this.db.prepare('DELETE FROM chat_topics WHERE chat_id = ?')
-      const deleteBoardByChatStmt = this.db.prepare('DELETE FROM chat_topic_boards WHERE chat_id = ?')
       for (const row of affectedTopicChats) {
         const chatId = row.chat_id?.trim()
         if (!chatId) continue
-        const successor = findSuccessorBotStmt.get(chatId, id) as { bot_id?: string } | undefined
-        const nextBotId = successor?.bot_id?.trim()
+        const nextBotId = this.findRemainingGroupBot(chatId)
         if (nextBotId) {
           handoffTopicsStmt.run(nextBotId, chatId, id)
-          handoffBoardStmt.run(nextBotId, chatId, id)
+          this.handoffBoard(chatId, id, nextBotId)
         } else {
           deleteTopicsByChatStmt.run(chatId)
-          deleteBoardByChatStmt.run(chatId)
+          deleteUnpinnedBoard(this.db, chatId)
         }
       }
 
@@ -431,10 +436,7 @@ export class ConfigRepo {
     if (deleted) {
       this.botsCache = null
       this.groupsCache = null
-      this.syncedChatBotIds.delete(id)
-      for (const key of [...this.discoveredChats.keys()]) {
-        if (key.startsWith(`${id}:`)) this.discoveredChats.delete(key)
-      }
+      this.clearDiscoveredChats(id)
       this.scheduleConfigSnapshot()
     }
     return deleted
@@ -571,11 +573,31 @@ export class ConfigRepo {
     return parsed
   }
 
+  // The slash command closes this chat's shared board. Update every current
+  // binding atomically, including inherited settings, without touching templates.
+  disableChatTopicBoard(chatId: string): void {
+    const result = this.db.prepare(
+      `UPDATE groups
+       SET config_json = json_set(config_json, '$.topicBoardEnabled', 'off'), updated_at_ms = ?
+       WHERE chat_id = ? AND json_extract(config_json, '$.topicBoardEnabled') IS NOT 'off'`,
+    ).run(Date.now(), chatId)
+    if (!Number(result.changes)) return
+    this.groupsCache = null
+    this.scheduleConfigSnapshot()
+  }
+
   deleteGroup(botId: string, chatId: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM groups WHERE key = ?')
-      .run(buildGroupKey(botId, chatId))
-    const existed = Number(res.changes) > 0
+    const existed = this.db.transaction(() => {
+      const res = this.db.prepare('DELETE FROM groups WHERE key = ?').run(buildGroupKey(botId, chatId))
+      if (!Number(res.changes)) return false
+      const nextBotId = this.findRemainingGroupBot(chatId)
+      if (nextBotId) {
+        this.handoffBoard(chatId, botId, nextBotId)
+      } else {
+        deleteUnpinnedBoard(this.db, chatId)
+      }
+      return true
+    })
     if (existed) {
       this.groupsCache = null
       this.scheduleConfigSnapshot()
@@ -583,19 +605,19 @@ export class ConfigRepo {
     return existed
   }
 
-  mergeDiscoveredChats(botId: string, chats: readonly DiscoveredLarkChat[]): void {
-    this.syncedChatBotIds.add(botId)
-    for (const key of [...this.discoveredChats.keys()]) {
-      if (key.startsWith(`${botId}:`)) {
-        this.discoveredChats.delete(key)
-      }
+  private clearDiscoveredChats(botId: string): void {
+    this.syncedChatBotIds.delete(botId)
+    for (const [key, chat] of this.discoveredChats) {
+      if (chat.botId === botId) this.discoveredChats.delete(key)
     }
+  }
+
+  mergeDiscoveredChats(botId: string, chats: readonly DiscoveredLarkChat[]): void {
     const now = Date.now()
     let configMutated = false
     this.db.transaction(() => {
       for (const chat of chats) {
         const key = buildGroupKey(botId, chat.chatId)
-        this.discoveredChats.set(key, chat)
         const existing = this.getGroupByKey(key)
         if (existing && chat.name && existing.chatName !== chat.name) {
           const updated: LarkGroupConfig = {
@@ -617,6 +639,10 @@ export class ConfigRepo {
         }
       }
     })
+    // Publish membership only after all associated database writes have committed.
+    this.clearDiscoveredChats(botId)
+    for (const chat of chats) this.discoveredChats.set(buildGroupKey(botId, chat.chatId), chat)
+    this.syncedChatBotIds.add(botId)
     if (configMutated) {
       this.groupsCache = null
       this.scheduleConfigSnapshot()
