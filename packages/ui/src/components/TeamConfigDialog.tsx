@@ -33,8 +33,8 @@ import {
   formatMemberRuntimeOverride,
   getTeamsForBot,
   hasRuntimeOverrideValue,
-  TEAM_MAX_HOPS_OPTIONS,
 } from './collab-team-helpers.js'
+import { DEFAULT_TEAM_MAX_HOPS } from './collab-team-model.js'
 import { ConfigDialog, type ConfigDialogSubview, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import {
@@ -47,6 +47,7 @@ import {
   TextField,
 } from './fields.js'
 import { formatRuntimeSummary, leafDirectoryLabel } from './options.js'
+import { TeamHopLimitRow } from './TeamHopLimitRow.js'
 import { RuntimeProfilePanel } from './RuntimeProfileDialog.js'
 import { TeamGroupBindingSubview } from './TeamGroupBindingSubview.js'
 
@@ -121,7 +122,7 @@ function buildNewTeamDraft(
     defaultWorkspaceName: '',
     sharedPrompt: '',
     coordinatorMemberId: members[0]?.memberId ?? '',
-    maxHops: 4,
+    maxHops: DEFAULT_TEAM_MAX_HOPS,
     multiMentionWaitSec: 8,
     members,
     createdAtMs: 0,
@@ -832,16 +833,7 @@ export function TeamConfigDialog({
               />
             </SettingRow>
           )}
-          <SettingRow
-            title="默认连续协作上限"
-            desc="各绑定群可按场景单独调整（1–10 轮）"
-          >
-            <SelectMenu
-              value={String(draft.maxHops)}
-              options={TEAM_MAX_HOPS_OPTIONS}
-              onChange={(val) => patch({ maxHops: Math.min(10, Math.max(1, Number(val) || 4)) })}
-            />
-          </SettingRow>
+          <TeamHopLimitRow value={draft.maxHops} onChange={(maxHops) => patch({ maxHops })} />
           <SettingRow
             title="跨机协同等待"
             desc="跨机伙伴同时被 @ 时非主控等待窗口（3–20 秒）"

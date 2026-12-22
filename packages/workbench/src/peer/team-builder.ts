@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
+  CollabTeamConfigSchema,
   formatTeamMemberName,
   getCollabTeamTemplate,
   listCollabTeamTemplates,
@@ -183,6 +184,10 @@ export class CollabTeamBuilderService {
       throw new Error('单次一键创建协作小队最多支持 6 位成员')
     }
 
+    // Reject invalid limits before creating applications or changing any existing member.
+    const maxHops = CollabTeamConfigSchema.shape.maxHops.parse(
+      input.maxHops === undefined ? template?.defaultMaxHops : input.maxHops,
+    )
     const normalizedMembers = this.normalizeMemberInputs(input, template)
     const hasAutoCreate = normalizedMembers.some((m) => m.mode === 'auto_create')
     if (hasAutoCreate) {
@@ -220,7 +225,7 @@ export class CollabTeamBuilderService {
     }
     this.putJob(state)
 
-    void this.runTeamCreation(state, input, normalizedMembers, template)
+    void this.runTeamCreation(state, { ...input, maxHops }, normalizedMembers, template)
     return toPublicView(state)
   }
 
@@ -398,7 +403,6 @@ export class CollabTeamBuilderService {
       try {
         state.stepMessage = '正在保存持久化协作小队…'
         state.updatedAtMs = Date.now()
-        const maxHops = clampInt(input.maxHops, 1, 10, template?.defaultMaxHops ?? 4)
         const multiMentionWaitSec = clampInt(
           input.multiMentionWaitSec,
           3,
@@ -446,7 +450,7 @@ export class CollabTeamBuilderService {
           defaultWorkspaceName: input.workspaceName?.trim() ?? '',
           sharedPrompt: '',
           coordinatorMemberId,
-          maxHops,
+          maxHops: input.maxHops,
           multiMentionWaitSec,
           members: teamMembers,
         })
@@ -458,7 +462,6 @@ export class CollabTeamBuilderService {
           state.updatedAtMs = Date.now()
           await teamService.upsertGroupBinding(createdTeam.id, state.bindChatId, {
             enabled: true,
-            maxHops,
             multiMentionWaitSec,
           })
           if (this.disposed) return

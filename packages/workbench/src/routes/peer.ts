@@ -1,4 +1,4 @@
-import { listCollabTeamTemplates } from '@workmate/channel-lark'
+import { CollabMaxHopsSchema, listCollabTeamTemplates } from '@workmate/channel-lark'
 import { SessionIdentityError } from '../agent-tool-facade.js'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import { PeerCollabError } from '../peer/collab-service.js'
@@ -130,7 +130,7 @@ export const peerRoutes: readonly LarkRouteDefinition[] = [
           ...(typeof body.adminCliControlEnabled === 'boolean'
             ? { adminCliControlEnabled: body.adminCliControlEnabled }
             : {}),
-          ...(typeof body.maxHops === 'number' ? { maxHops: body.maxHops } : {}),
+          ...('maxHops' in body ? { maxHops: CollabMaxHopsSchema.parse(body.maxHops) } : {}),
           ...(typeof body.multiMentionWaitSec === 'number'
             ? { multiMentionWaitSec: body.multiMentionWaitSec }
             : {}),

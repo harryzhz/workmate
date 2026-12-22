@@ -127,6 +127,16 @@ describe('CollabTeamBuilderService', () => {
       pollIntervalMs: 5,
     })
 
+    await expect(builder.startCreateTeam({
+      teamName: 'Invalid',
+      maxHops: 31,
+      members: ['first', 'second'].map((name) => ({
+        roleKey: name, mode: 'auto_create', name, roleSummary: name,
+      })),
+    })).rejects.toThrow(/30/)
+    expect(platform.inspectOpenPlatformSession).not.toHaveBeenCalled()
+    expect(startAutoCreateBot).not.toHaveBeenCalled()
+
     const initial = await builder.startCreateTeam({
       templateId: 'dev-trio',
       teamName: 'Core',
@@ -162,7 +172,7 @@ describe('CollabTeamBuilderService', () => {
     // Persistent team & group binding exist without fan-out writing raw group.collab.
     const team = store.getCollabTeam(latest!.teamId!)
     expect(team?.name).toBe('Core')
-    expect(team?.maxHops).toBe(6)
+    expect(team?.maxHops).toBe(30)
     expect(team?.members).toHaveLength(3)
     const verifierMember = team?.members.find((m) => m.botId === 'existing-verifier')
     expect(verifierMember?.roleInheritanceMode).toBe('append')
@@ -170,6 +180,7 @@ describe('CollabTeamBuilderService', () => {
 
     const binding = store.getCollabTeamBinding('chat_team_demo')
     expect(binding?.teamId).toBe(team?.id)
+    expect(binding?.maxHops).toBeUndefined()
     expect(binding?.resolvedPeerOpenIds['auto-bot-1']).toEqual({
       'auto-bot-2': 'ou_in_leader_app_builder',
       'existing-verifier': 'ou_in_leader_app_verifier',
@@ -196,7 +207,7 @@ describe('CollabTeamBuilderService', () => {
       isGroupEnabled(verifierBot, store.getEffectiveGroup('existing-verifier', 'chat_team_demo')),
     ).toBe(true)
     expect(effectiveLeader?.collab?.enabled).toBe(true)
-    expect(effectiveLeader?.collab?.maxHops).toBe(6)
+    expect(effectiveLeader?.collab?.maxHops).toBe(30)
     expect(
       effectiveLeader?.collab?.peers.map((p) => ({ botId: p.localBotId, openId: p.openId })),
     ).toEqual([
@@ -260,6 +271,7 @@ describe('CollabTeamBuilderService', () => {
 
       const job1 = await builder1.startCreateTeam({
         teamName: 'New Team',
+        maxHops: 29,
         bindChatId: 'oc_conflict',
         members: [
           { roleKey: 'lead', mode: 'existing', existingBotId: 'bot-a', name: 'Team · Lead', roleSummary: '主控', isCoordinator: true },
@@ -275,6 +287,7 @@ describe('CollabTeamBuilderService', () => {
       expect(latest1?.status).toBe('partial_failed')
       expect(latest1?.teamId).toBeTruthy()
       expect(latest1?.collabConfigured).toBe(false)
+      expect(store.getCollabTeam(latest1!.teamId!)?.maxHops).toBe(29)
       expect(store.getCollabTeamBinding('oc_conflict')?.teamId).toBe(existingTeam.id)
       builder1.dispose()
 

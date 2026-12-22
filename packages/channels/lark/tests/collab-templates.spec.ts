@@ -13,8 +13,7 @@ describe('collab team templates', () => {
     expect(templates.length).toBeGreaterThanOrEqual(4)
     for (const tpl of templates) {
       expect(getCollabTeamTemplate(tpl.id)?.id).toBe(tpl.id)
-      expect(tpl.defaultMaxHops).toBeGreaterThanOrEqual(1)
-      expect(tpl.defaultMaxHops).toBeLessThanOrEqual(10)
+      expect(tpl.defaultMaxHops).toBe(30)
       expect(tpl.roles.length).toBeGreaterThanOrEqual(2)
       expect(tpl.roles.filter((r) => r.isCoordinator).length).toBe(1)
       for (const role of tpl.roles) {

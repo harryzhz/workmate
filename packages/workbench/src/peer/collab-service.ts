@@ -79,7 +79,7 @@ export {
 }
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
-const THREAD_HISTORY_FETCH_LIMIT = 50
+const MIN_THREAD_HISTORY_MESSAGES = 50
 const LOCAL_PEER_OPENID_LOOKUP_TIMEOUT_MS = 2_000
 const DISABLED_FALLBACK_GROUP_COLLAB: GroupCollabConfig = {
   ...DEFAULT_GROUP_COLLAB_CONFIG,
@@ -671,12 +671,15 @@ export class PeerCollabService
       return {}
     }
 
+    // Keep the initiating human and the first over-limit turn, allowing for
+    // a reasoning card, a reply and a separate handoff per speaker.
+    const historyLimit = Math.max(MIN_THREAD_HISTORY_MESSAGES, 1 + (group.collab.maxHops + 1) * 3)
     const history = await withTimeout(
       transport
         .listMessages({
           chatId: msg.chatId,
           threadId: threadRef,
-          limit: THREAD_HISTORY_FETCH_LIMIT,
+          limit: historyLimit,
         })
         // Degrade cleanly when thread history lookup fails transiently.
         .catch(() => undefined),

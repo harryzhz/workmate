@@ -1,4 +1,6 @@
+import { DEFAULT_COLLAB_MAX_HOPS } from '@workmate/channel-lark'
 import {
+  COLLAB_HOP_RANGE,
   deepMergePatch,
   parseCsvList,
   parseIntOption,
@@ -30,7 +32,8 @@ const GROUP_HELP = `用法：workmate group <子命令> [选项]
   --topic-chat-tab inherit|on|off                   群顶栏任务标签页开关
   --role-mode inherit|append|override               角色模式（--role-name / --role-prompt / --role-prompt-file）
   --listener-on | --listener-off                    主动监听总开关（--listener-scope / --listener-mention-filter / --listener-sender-types / --listener-prompt / --listener-prompt-file 等）
-  --collab-on | --collab-off                        多智能体协作开关（默认开启；--auto-local-peers / --no-auto-local-peers / --collab-peer <openId|botId|名称[::分工]> / --collab-coordinator / --collab-max-hops / --sync-local-peers）
+  --collab-on | --collab-off                        多智能体协作开关（默认开启；--auto-local-peers / --no-auto-local-peers / --collab-peer <openId|botId|名称[::分工]> / --collab-coordinator / --sync-local-peers）
+  --collab-max-hops <${COLLAB_HOP_RANGE.min}-${COLLAB_HOP_RANGE.max}>                          普通群连续协作上限（默认 ${DEFAULT_COLLAB_MAX_HOPS} 轮）
   --patch-json <JSON> | --patch-file <路径>         深度合并任意嵌套配置（分流/难度分档/成员覆写等）
 `
 
@@ -198,7 +201,7 @@ function buildGroupPatchFromFlags(flags) {
   if (collabOn !== undefined) collabPatch.enabled = collabOn
   const autoLocalPeers = parseTriBool(flags, 'auto-local-peers', 'no-auto-local-peers')
   if (autoLocalPeers !== undefined) collabPatch.autoLocalPeers = autoLocalPeers
-  const maxHops = parseIntOption(flags['collab-max-hops'], 'collab-max-hops', { min: 1, max: 10 })
+  const maxHops = parseIntOption(flags['collab-max-hops'], 'collab-max-hops', COLLAB_HOP_RANGE)
   if (maxHops !== undefined) collabPatch.maxHops = maxHops
   const waitSec = parseIntOption(flags['collab-wait-sec'], 'collab-wait-sec', { min: 3, max: 20 })
   if (waitSec !== undefined) collabPatch.multiMentionWaitSec = waitSec

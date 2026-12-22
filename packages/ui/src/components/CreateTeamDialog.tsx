@@ -28,6 +28,7 @@ import {
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import { GroupTitle, SelectMenu, SettingRow, TextField, type SelectOption } from './fields.js'
 import { effectiveDefaultModel } from './options.js'
+import { TeamHopLimitRow } from './TeamHopLimitRow.js'
 import { RuntimeProfilePanel } from './RuntimeProfileDialog.js'
 
 const AUTO_CREATE_VALUE = '__auto_create__'
@@ -62,6 +63,7 @@ export function CreateTeamDialog({
   onProfilesChanged?: () => Promise<void>
 }) {
   const [templateId, setTemplateId] = useState('')
+  const [maxHops, setMaxHops] = useState<number>()
   const [teamPrefix, setTeamPrefix] = useState('')
   const [defaultWorkingDir, setDefaultWorkingDir] = useState('~')
   const [agentPreset, setAgentPreset] = useState('')
@@ -90,6 +92,7 @@ export function CreateTeamDialog({
     const fallbackPreset = fallbackRuntime?.id ?? 'standard'
     setTemplateId(firstTemplate?.id ?? '')
     setTeamPrefix('')
+    setMaxHops(undefined)
     setDefaultWorkingDir('~')
     setAgentPreset(fallbackPreset)
     setRuntimeProfileId('')
@@ -200,6 +203,7 @@ export function CreateTeamDialog({
     try {
       const payload = buildCreateCollabTeamPayload({
         template: selectedTemplate,
+        maxHops,
         teamPrefix,
         defaultWorkingDir,
         agentPreset,
@@ -399,6 +403,13 @@ export function CreateTeamDialog({
                     placeholder="例如 TL、核心研发（留空使用角色名）"
                   />
                 </SettingRow>
+
+                {selectedTemplate && (
+                  <TeamHopLimitRow
+                    value={maxHops ?? selectedTemplate.defaultMaxHops}
+                    onChange={setMaxHops}
+                  />
+                )}
 
                 <SettingRow title="共享工作目录">
                   <DirectoryField

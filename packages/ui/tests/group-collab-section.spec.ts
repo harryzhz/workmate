@@ -35,7 +35,7 @@ describe('GroupCollabSection helpers', () => {
       autoLocalPeers: false,
       excludedLocalBotIds: ['bot-b'],
       coordinatorOpenId: 'ou_alpha',
-      maxHops: 10,
+      maxHops: 30,
       multiMentionWaitSec: 3,
       peers: [],
     })

@@ -2,7 +2,9 @@ import { z } from 'zod'
 
 export const DEFAULT_COLLAB_MAX_HOPS = 4
 export const MIN_COLLAB_MAX_HOPS = 1
-export const MAX_COLLAB_MAX_HOPS = 10
+export const MAX_COLLAB_MAX_HOPS = 30
+export const DEFAULT_TEAM_MAX_HOPS = MAX_COLLAB_MAX_HOPS
+export const CollabMaxHopsSchema = z.number().int().min(MIN_COLLAB_MAX_HOPS).max(MAX_COLLAB_MAX_HOPS)
 export const DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC = 8
 export const MIN_COLLAB_MULTI_MENTION_WAIT_SEC = 3
 export const MAX_COLLAB_MULTI_MENTION_WAIT_SEC = 20
@@ -62,12 +64,7 @@ export const GroupCollabConfigSchema = z.object({
     .transform((ids) => Array.from(new Set(ids))),
   peers: z.array(CollabPeerEntrySchema).default([]),
   coordinatorOpenId: z.string().trim().default(''),
-  maxHops: z
-    .number()
-    .int()
-    .min(MIN_COLLAB_MAX_HOPS)
-    .max(MAX_COLLAB_MAX_HOPS)
-    .default(DEFAULT_COLLAB_MAX_HOPS),
+  maxHops: CollabMaxHopsSchema.default(DEFAULT_COLLAB_MAX_HOPS),
   multiMentionWaitSec: z
     .number()
     .int()

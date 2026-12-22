@@ -100,13 +100,3 @@ export function getTeamsForBot(
 export function createClientMemberId(): string {
   return `tm_${Math.random().toString(36).slice(2, 10)}`
 }
-
-export const TEAM_MAX_HOPS_OPTIONS = [
-  { value: '1', label: '1 轮' },
-  { value: '2', label: '2 轮' },
-  { value: '3', label: '3 轮' },
-  { value: '4', label: '4 轮' },
-  { value: '6', label: '6 轮' },
-  { value: '8', label: '8 轮' },
-  { value: '10', label: '10 轮' },
-] as const

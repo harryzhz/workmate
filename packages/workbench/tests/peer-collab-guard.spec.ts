@@ -459,7 +459,31 @@ describe('PeerHopTracker & InboundPipeline peer-collab guard', () => {
     expect(snap.originHuman).toEqual({ openId: 'ou_human', name: 'Alex' })
   })
 
-  it('blocks unauthorized bot mentions in InboundPipeline and enforces maxHops with human reset', async () => {
+  it('recovers 30 prior handoffs across hosts when each turn emitted multiple messages', async () => {
+    const bot = makeBot()
+    const group = makeGroup({ maxHops: 30, peers: [{ openId: 'ou_beta' }] })
+    const history = Array.from({ length: 31 }, (_, i) =>
+      ['interactive', 'interactive', 'text'].map((msgType, j) => ({
+        messageId: `om_turn_${i}_${j}`, senderType: 'bot',
+        senderOpenId: i % 2 === 0 ? 'ou_beta' : 'ou_alpha', msgType,
+      })),
+    ).flat()
+    const transport = {
+      state: { botOpenId: 'ou_alpha' },
+      listMessages: async ({ limit }: { limit: number }) => history.slice(-limit),
+    } as unknown as LarkBotTransport
+    const svc = new PeerCollabService({
+      ctx: {} as never,
+      store: { listBots: () => [bot] } as never,
+      connections: { listBotStatuses: () => [] } as never,
+      getFacade: () => ({}) as never,
+      getInbound: () => ({}) as never,
+    })
+    const msg = makeMsg({ messageId: history.at(-1)!.messageId, threadId: 'omt_long' })
+    expect((await svc.resolveInboundCollabSnapshot(bot, transport, msg, group)).remotePriorHops).toBe(30)
+  })
+
+  it.each([2, 30])('enforces %i peer hops and resets on human input', async (maxHops) => {
     const bot = makeBot()
     let group = makeGroup({ enabled: false })
     const events: Array<{ kind: string; summary: string }> = []
@@ -515,43 +539,23 @@ describe('PeerHopTracker & InboundPipeline peer-collab guard', () => {
     expect(acquireAgent).not.toHaveBeenCalled()
     expect(events.some((e) => e.kind === 'ignored' && e.summary.includes('bot_mention_blocked'))).toBe(true)
 
-    // 2. Enable collab with maxHops = 2 for ou_beta
     group = makeGroup({
       enabled: true,
-      maxHops: 2,
+      maxHops,
       peers: [{ openId: 'ou_beta', name: 'Beta', allowHandoff: true }],
     })
-
-    await pipeline.handleInbound(
-      bot.id,
-      transport,
-      makeMsg({ messageId: 'om_root_hop', rootId: 'om_root_hop', threadId: 'omt_hop' }),
-    )
-    expect(acquireAgent).toHaveBeenCalledTimes(1)
+    const thread = { rootId: 'om_root_hop', threadId: 'omt_hop' }
+    for (let hop = 1; hop <= maxHops; hop++) {
+      await pipeline.handleInbound(bot.id, transport, makeMsg({ ...thread, messageId: `om_hop_${hop}` }))
+      expect(acquireAgent.mock.calls[hop - 1]?.[2]).toMatchObject({
+        trigger: 'peer-collab',
+        peerCollab: { hopCount: hop, maxHops, finalRound: hop === maxHops },
+      })
+    }
     expect((transport as { resolveUserSummary: ReturnType<typeof vi.fn> }).resolveUserSummary).not.toHaveBeenCalled()
-    expect(acquireAgent.mock.calls[0]?.[2]).toMatchObject({
-      trigger: 'peer-collab',
-      peerCollab: { hopCount: 1, maxHops: 2, finalRound: false },
-    })
 
-    await pipeline.handleInbound(
-      bot.id,
-      transport,
-      makeMsg({ messageId: 'om_hop_2', rootId: 'om_root_hop', threadId: 'omt_hop' }),
-    )
-    expect(acquireAgent).toHaveBeenCalledTimes(2)
-    expect(acquireAgent.mock.calls[1]?.[2]).toMatchObject({
-      trigger: 'peer-collab',
-      peerCollab: { hopCount: 2, maxHops: 2, finalRound: true },
-    })
-
-    // 3rd consecutive peer hop in same thread is blocked
-    await pipeline.handleInbound(
-      bot.id,
-      transport,
-      makeMsg({ messageId: 'om_hop_3', rootId: 'om_root_hop', threadId: 'omt_hop' }),
-    )
-    expect(acquireAgent).toHaveBeenCalledTimes(2)
+    await pipeline.handleInbound(bot.id, transport, makeMsg({ ...thread, messageId: 'om_over_limit' }))
+    expect(acquireAgent).toHaveBeenCalledTimes(maxHops)
     expect(events.some((e) => e.kind === 'ignored' && e.summary.includes('peer_collab_hop_limit'))).toBe(true)
 
     // Human message in the same thread (even unmentioned / ignored) resets hop counter
@@ -569,16 +573,16 @@ describe('PeerHopTracker & InboundPipeline peer-collab guard', () => {
       }),
     )
 
-    // Next peer message is accepted again as hop 1/2
+    // Next peer message is accepted again as hop 1.
     await pipeline.handleInbound(
       bot.id,
       transport,
       makeMsg({ messageId: 'om_hop_after_reset', rootId: 'om_root_hop', threadId: 'omt_hop' }),
     )
-    expect(acquireAgent).toHaveBeenCalledTimes(3)
-    expect(acquireAgent.mock.calls[2]?.[2]).toMatchObject({
+    expect(acquireAgent).toHaveBeenCalledTimes(maxHops + 1)
+    expect(acquireAgent.mock.calls[maxHops]?.[2]).toMatchObject({
       trigger: 'peer-collab',
-      peerCollab: { hopCount: 1, maxHops: 2, finalRound: false },
+      peerCollab: { hopCount: 1, maxHops, finalRound: false },
     })
   })
 

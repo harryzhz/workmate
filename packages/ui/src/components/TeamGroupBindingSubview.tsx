@@ -32,7 +32,6 @@ import {
   formatMemberRuntimeOverride,
   formatRoleLayerSourceTag,
   hasRuntimeOverrideValue,
-  TEAM_MAX_HOPS_OPTIONS,
 } from './collab-team-helpers.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import {
@@ -45,6 +44,7 @@ import {
   TextField,
 } from './fields.js'
 import { formatRuntimeSummary, leafDirectoryLabel } from './options.js'
+import { TeamHopLimitRow } from './TeamHopLimitRow.js'
 import { RuntimeProfilePanel } from './RuntimeProfileDialog.js'
 
 type BindingTab = 'settings' | 'members' | 'preview'
@@ -300,14 +300,6 @@ export function TeamGroupBindingSubview({
     [team.members, botsById, defaultCoordBot],
   )
 
-  const maxHopsOptions = useMemo(
-    () => [
-      { value: '0', label: `跟随小队默认（${team.maxHops} 轮）` },
-      ...TEAM_MAX_HOPS_OPTIONS,
-    ],
-    [team.maxHops],
-  )
-
   const replyModeOptions = useMemo(
     () => [
       { value: 'inherit' as const, label: '跟随各自数字伙伴' },
@@ -504,19 +496,11 @@ export function TeamGroupBindingSubview({
                 onChange={(coordinatorMemberId) => patch({ coordinatorMemberId })}
               />
             </SettingRow>
-            <SettingRow
-              title="连续协作上限"
-              desc="同一话题无人插话时的最大连续接力轮次（1–10 轮）"
-            >
-              <SelectMenu
-                value={String(draft.maxHops ?? 0)}
-                options={maxHopsOptions}
-                onChange={(val) => {
-                  const num = Number(val)
-                  patch({ maxHops: num > 0 ? num : undefined })
-                }}
-              />
-            </SettingRow>
+            <TeamHopLimitRow
+              value={draft.maxHops ?? 0}
+              teamDefault={team.maxHops}
+              onChange={(maxHops) => patch({ maxHops: maxHops === 0 ? undefined : maxHops })}
+            />
             <SettingRow
               title="回复方式统一覆盖"
               desc="默认跟随各自数字伙伴；需要整群统一拉话题时可一键覆盖"

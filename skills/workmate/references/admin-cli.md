@@ -48,20 +48,21 @@ workmate group update <botId> <chatId> [--enable|--disable] [--cwd <dir>] \
   [--trigger-mode inherit|mention_and_active_thread|mention_only] \
   [--role-mode inherit|append|override] [--role-name "..."] [--role-prompt "..."] \
   [--listener-on|--listener-off] [--listener-scope all|top_level] [--listener-mention-filter exclude_peer|any|none] [--listener-prompt "..."] \
-  [--collab-on|--collab-off] [--collab-peer <openId|botId|名称[::分工]>] [--collab-coordinator <botId|名称|self>] [--sync-local-peers] \
+  [--collab-on|--collab-off] [--collab-max-hops <1-30>] [--collab-peer <openId|botId|名称[::分工]>] [--collab-coordinator <botId|名称|self>] [--sync-local-peers] \
   [--patch-json '{...}'] [--dry-run]
 workmate group reset <botId> <chatId>
 workmate group collab candidates <botId> <chatId>
 
-# 持久化协作小队（单群至多绑定 1 队，SSOT 统一编排角色/目录/协作白名单）
+# 新建小队和内置模板默认 30 轮，普通群默认 4 轮。更新时省略上限保留原值。
+# 每群至多绑定一个小队。新绑定默认继承，bind --max-hops 0 或 inherit 可清除本群覆盖。
 workmate team list
 workmate team get <teamId>
 workmate team create --name "研发交付小队" [--desc "..."] [--cwd <dir>] [--shared-prompt "..."] \
-  [--member <botId[:角色名[:分工简述]]>] [--max-hops 6] [--patch-json '{...}']
-workmate team update <teamId> [--name "..."] [--cwd <dir>] [--shared-prompt "..."] [--patch-json '{...}'] [--dry-run]
+  [--member <botId[:角色名[:分工简述]]>] [--max-hops <1-30>] [--patch-json '{...}']
+workmate team update <teamId> [--max-hops <1-30>] [--name "..."] [--cwd <dir>] [--shared-prompt "..."] [--patch-json '{...}'] [--dry-run]
 workmate team delete <teamId>   # 破坏性操作：Agent 会话内自动触发管理员审批卡片
 workmate team bind <teamId> <chatId> [--cwd <dir>] [--shared-prompt "..."] [--coordinator <memberId>] \
-  [--max-hops <n>] [--reply-mode inherit|new-topic|reply|chat] [--session-mode inherit|thread|per_message|chat] [--force-replace] [--patch-json '{...}']
+  [--max-hops <0|1-30>] [--reply-mode inherit|new-topic|reply|chat] [--session-mode inherit|thread|per_message|chat] [--force-replace] [--patch-json '{...}']
 workmate team unbind <teamId> <chatId>
 workmate team adopt-group <botId> <chatId> [--name "..."]
 workmate team preview <teamId> <chatId> [--member <memberId|botId>]

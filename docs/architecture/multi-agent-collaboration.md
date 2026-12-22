@@ -30,7 +30,7 @@ flowchart TB
 1. **记忆与凭证本机自治**：不同步 `workmate.db`，不跨机传递密钥或本地环境；拥有对应代码仓与工具权限的数字伙伴在自己所在宿主机执行任务。
 2. **大产物全部走外部真相源**：代码通过 Git 分支 / PR URL 传递，方案、评审与长日志通过飞书云文档或附件传递；话题正文只发精简结论与产物链接。
 3. **同群本机自动互信与未知机器人 fail-closed**：未绑定小队的群默认 `collab.enabled = true`、`autoLocalPeers = true`；同一飞书群内存在 **≥ 2 个启用且允许在本群响应的本机数字伙伴** 时，SSOT（`resolveEffectiveGroupConfig`）自动将其纳入有效协作白名单；单 Bot 群有效态恒为 `effectiveCollab.enabled = false`（零污染、零多余标签）；未知跨机或三方机器人始终默认拦截，必须显式加入白名单或通过小队绑定。
-4. **硬协议防循环与高危审批本群回流**：由代码层的白名单、轮次计数（`maxHops`，默认 `4`，范围 `1–10`）、收尾轮硬阻断（`final_round`）与纯客套收尾零 LLM 跳过兜底，不依赖 Prompt 自觉；人类任意发言清零本话题计数，裸 `/cancel` 级联停止全员。任意机器或后台 `peer ask` 触发 `workmate approval` / `workmate ask` 时，一律在当前业务群原话题弹交互卡片并映射为真实人类发起人，严禁 Bot 互批。
+4. **硬协议防循环与高危审批本群回流**：由代码层的白名单、轮次计数（`maxHops`，整数 `1–30`）、收尾轮硬阻断（`final_round`）与纯客套收尾零 LLM 跳过兜底，不依赖 Prompt 自觉；人类任意发言清零本话题计数，裸 `/cancel` 级联停止全员。任意机器或后台 `peer ask` 触发 `workmate approval` / `workmate ask` 时，一律在当前业务群原话题弹交互卡片并映射为真实人类发起人，严禁 Bot 互批。
 
 ### 默认自动本机互信规则（方案 B1）与安全边界
 
@@ -50,7 +50,8 @@ flowchart TB
 `packages/channels/lark/src/peer-collab-guard.ts` 在 `decideLarkRouting` 的 Step 0 统一拦截 `senderType === 'bot'` 的群聊直接 `@` 提及：
 
 - 群未开启 `collab.enabled` 或发送方不在 `collab.peers` 白名单且 `allowHandoff !== false` 时，默认静默拒绝（不进入普通 `mention` 分支，但仍允许落入显式开启 `senderType: 'bot'` 的主动监听规则）。
-- 命中白名单时，按 `PeerHopTracker` 本地计数与远端话题历史重算（`countPriorPeerCollabHops`，跨机/重启恢复不丢计数）取最大值计算当前 `hopCount`：
+- 新建小队和四种内置模板默认接力 30 轮。新绑定的群跟随小队，群内单独设置的上限优先，`workmate team bind <teamId> <chatId> --max-hops 0` 恢复继承。已有小队和群绑定保留原值，普通群仍默认 4 轮。将普通群转存为小队时沿用原群上限。
+- 命中白名单时，按 `PeerHopTracker` 本地计数与远端话题历史重算（`countPriorPeerCollabHops`，同一伙伴连续发言合并为一轮）取最大值计算当前 `hopCount`：
   - `hopCount > maxHops`：直接阻断并记录 `peer_collab_events(kind='blocked')`。
   - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，通知 Agent 汇总共识/分歧并 `@发起人` 拍板，同时后端硬拒绝该轮再次调用 `handoff`。
 - 收到对方纯客套收尾（如「收到」「好的，辛苦了」「LGTM」）且无图片附件时，在 `InboundPipeline` 以零 LLM 成本快速静默跳过。

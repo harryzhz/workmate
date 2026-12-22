@@ -1,3 +1,5 @@
+import { DEFAULT_TEAM_MAX_HOPS } from './peer-collab-types.js'
+
 export type CollabTeamCategory = 'engineering' | 'operations' | 'research'
 
 export interface CollabTeamRoleTemplate {
@@ -34,7 +36,7 @@ export const DEFAULT_COLLAB_TEAM_TEMPLATES: readonly CollabTeamTemplate[] = [
     name: '研发三剑客（主控 / 开发 / 验收）',
     summary: '需求拆解、独立编码与独立验收三权分立，适合代码仓库研发与发布闭环。',
     category: 'engineering',
-    defaultMaxHops: 6,
+    defaultMaxHops: DEFAULT_TEAM_MAX_HOPS,
     defaultMultiMentionWaitSec: 8,
     roles: [
       {
@@ -87,7 +89,7 @@ export const DEFAULT_COLLAB_TEAM_TEMPLATES: readonly CollabTeamTemplate[] = [
     name: '开发与审查双人组（实现 / 审查）',
     summary: '轻量双角色协作，开发落地后由独立审查伙伴把关代码质量与风险。',
     category: 'engineering',
-    defaultMaxHops: 4,
+    defaultMaxHops: DEFAULT_TEAM_MAX_HOPS,
     defaultMultiMentionWaitSec: 8,
     roles: [
       {
@@ -124,7 +126,7 @@ export const DEFAULT_COLLAB_TEAM_TEMPLATES: readonly CollabTeamTemplate[] = [
     name: '运维巡检与排障小队（值班主控 / 根因排查）',
     summary: '告警响应与深度排障分离，主控稳节奏定级，排障专注日志指标取证。',
     category: 'operations',
-    defaultMaxHops: 4,
+    defaultMaxHops: DEFAULT_TEAM_MAX_HOPS,
     defaultMultiMentionWaitSec: 8,
     roles: [
       {
@@ -161,7 +163,7 @@ export const DEFAULT_COLLAB_TEAM_TEMPLATES: readonly CollabTeamTemplate[] = [
     name: '调研与方案评审组（主笔 / 挑战审查）',
     summary: '主笔负责深度调研起草，挑战者负责前提纠偏与反证审查，提升方案质量。',
     category: 'research',
-    defaultMaxHops: 4,
+    defaultMaxHops: DEFAULT_TEAM_MAX_HOPS,
     defaultMultiMentionWaitSec: 8,
     roles: [
       {
