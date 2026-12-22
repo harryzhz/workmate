@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { LarkBotConfigSchema, parseSlashCommand, type LarkBotTransport } from '@workmate/channel-lark'
+import { LarkBotConfigSchema, parseSlashCommand, LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BotConnectionPool, type BotConnectionPoolHost } from '../src/bot-connection-pool.js'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
 import { handleSlashCommand } from '../src/slash-commands.js'
@@ -666,5 +667,192 @@ describe.each([33, 34, 35] as const)('v%i legacy board upgrade', (version) => {
     app.patch.mockRejectedValueOnce({ code: 230027 })
     expect(await reboot.command(primary, text)).toContain('230027')
     expect(app.send).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('joined chat discovery and board membership', () => {
+  const member = { code: 0, data: { items: [{ chat_id: chatId }], has_more: false } }
+  const empty = { code: 0, data: { items: [], has_more: false } }
+
+  function discovery() {
+    const app = setup()
+    const onChatsSynced = vi.fn()
+    const pool = new BotConnectionPool({
+      store: app.store, ctx: app.ctx, isDisposed: () => false, onChatsSynced,
+    } as unknown as BotConnectionPoolHost)
+    function connect(id = primary) {
+      const config = app.store.getBot(id)!
+      const transport = new LarkBotTransport(config, { onMessage() {} })
+      const list = vi.fn()
+      Object.defineProperty(transport, 'client', { value: { im: { chat: { list } } } })
+      pool.transports.set(id, { config, transport })
+      return { list, transport }
+    }
+    return { ...app, pool, connect, onChatsSynced, ...connect() }
+  }
+
+  it('finds a page-six member, refreshes on rename, repairs twice and clears its only Pin', async () => {
+    const app = discovery()
+    await app.command(primary)
+    app.list.mockImplementation(async ({ params }) => {
+      const page = Number(params.page_token ?? 0)
+      expect(params.page_size).toBe(100)
+      if (page === 5) return member
+      return { code: 0, data: {
+        items: Array.from({ length: 100 }, (_, i) => ({ chat_id: 'fixture-' + page + '-' + i })),
+        has_more: true, page_token: String(page + 1),
+      } }
+    })
+    expect(await app.pool.syncJoinedChats(primary)).toHaveLength(501)
+    expect(app.list).toHaveBeenCalledTimes(6)
+    expect(app.store.isBotInChat(primary, chatId)).toBe(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    app.store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: primary, title: 'before' })
+    expect(app.topics.renameTopic({ chatId, botId: primary, topicAnchor: 'topic', rawTitle: 'after' }).ok).toBe(true)
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(app.patch.mock.calls).toEqual([[primary, 'first-1']])
+    for (const command of ['/board', '/tasks pin']) {
+      app.pins.clear()
+      expect(await app.command(primary, command)).toContain('已刷新原任务看板')
+      expect(app.pins).toEqual(new Set(['first-1']))
+    }
+    expect(await app.command(primary, '/tasks unpin')).toContain('已关闭本群')
+    expect(app.pins.size).toBe(0)
+    expect(app.send).toHaveBeenCalledTimes(1)
+    expect(app.store.topicBoardRepo.listPins(chatId)).toEqual([])
+  })
+
+  it('keeps cold-start status and the last complete snapshot when discovery fails', async () => {
+    const app = discovery()
+    app.list.mockResolvedValueOnce({ code: 230046 })
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow()
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
+    app.list.mockResolvedValueOnce(member)
+    await app.pool.syncJoinedChats(primary)
+    app.list.mockResolvedValueOnce({ code: 0, data: { items: [], has_more: true, page_token: 'next' } })
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ code: 0, data: { items: [], has_more: true } })
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow()
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow()
+    expect(app.onChatsSynced).toHaveBeenCalledTimes(1)
+    expect(app.store.isBotInChat(primary, chatId)).toBe(true)
+    expect(await app.command(primary)).toContain('已加入群 Pin')
+  })
+
+  it('does not publish membership or mark the first sync complete on database rollback', async () => {
+    const app = discovery()
+    const changed = { code: 0, data: {
+      items: [{ chat_id: 'uncommitted' }, { chat_id: chatId, name: 'Changed' }], has_more: false,
+    } }
+    app.store.db.exec(`
+      CREATE TRIGGER reject_discovery BEFORE UPDATE OF chat_name ON groups
+      BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END
+    `)
+    app.list.mockResolvedValueOnce(changed).mockResolvedValueOnce(empty).mockResolvedValueOnce(changed)
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow()
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
+    expect(app.store.isBotInChat(primary, 'uncommitted')).toBe(false)
+    await app.pool.syncJoinedChats(primary)
+    await expect(app.pool.syncJoinedChats(primary)).rejects.toThrow()
+    expect(app.store.isBotInChat(primary, chatId)).toBe(false)
+    expect(app.store.isBotInChat(primary, 'uncommitted')).toBe(false)
+    expect(app.onChatsSynced).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops fetching pages after the bot switches applications', async () => {
+    const app = discovery()
+    const first = Promise.withResolvers<unknown>()
+    app.list.mockReturnValueOnce(first.promise)
+    const pending = app.pool.syncJoinedChats(primary)
+    app.store.upsertBot({ ...app.store.getBot(primary)!, larkAppId: 'replacement' })
+    first.resolve({ code: 0, data: { items: [], has_more: true, page_token: 'next' } })
+    expect(await pending).toEqual([])
+    expect(app.list).toHaveBeenCalledTimes(1)
+    expect(app.onChatsSynced).not.toHaveBeenCalled()
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
+  })
+
+  it('rejects an interrupted transport query before it fetches another page', async () => {
+    const app = discovery()
+    const first = Promise.withResolvers<unknown>()
+    app.list.mockReturnValueOnce(first.promise)
+    const pending = app.transport.listJoinedChats()
+    await app.transport.stop()
+    first.resolve({ code: 0, data: { items: [], has_more: true, page_token: 'next' } })
+    await expect(pending).rejects.toThrow(/失效/)
+    expect(app.list).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([true, false])('ignores a delayed older result when the latest membership is %s', async (present) => {
+    const app = discovery()
+    await app.command(primary)
+    const late = Promise.withResolvers<unknown>()
+    app.list.mockReturnValueOnce(late.promise).mockResolvedValueOnce(present ? member : empty)
+    const older = app.pool.syncJoinedChats(primary)
+    await app.pool.syncJoinedChats(primary)
+    late.resolve(present ? empty : member)
+    expect(await older).toEqual([])
+    expect(app.onChatsSynced).toHaveBeenCalledTimes(1)
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(true)
+    expect(app.store.isBotInChat(primary, chatId)).toBe(present)
+    app.pins.clear()
+    expect(await app.command(primary, '/tasks pin')).toContain(present ? '已刷新原任务看板' : '重试')
+    expect(app.pins.size).toBe(Number(present))
+    expect(app.patch).toHaveBeenCalledTimes(Number(present))
+    expect(app.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not publish a superseded result while a newer request is still pending or fails', async () => {
+    const app = discovery()
+    app.list.mockResolvedValueOnce(member)
+    await app.pool.syncJoinedChats(primary)
+    const first = Promise.withResolvers<unknown>()
+    const second = Promise.withResolvers<unknown>()
+    app.list.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const older = app.pool.syncJoinedChats(primary)
+    const newer = app.pool.syncJoinedChats(primary)
+    first.resolve(empty)
+    await older
+    expect(app.store.isBotInChat(primary, chatId)).toBe(true)
+    second.resolve({ code: 0, data: { items: [], has_more: true } })
+    await expect(newer).rejects.toThrow()
+    expect(app.store.isBotInChat(primary, chatId)).toBe(true)
+    expect(app.onChatsSynced).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['replace', 'disable', 'remove', 'stop', 'drain'] as const)('drops a response after %s without notifying subscribers', async (action) => {
+    const app = discovery()
+    const late = Promise.withResolvers<unknown>()
+    app.list.mockReturnValueOnce(late.promise)
+    const pending = app.pool.syncJoinedChats(primary)
+    if (action === 'replace') {
+      app.connect().list.mockResolvedValueOnce(member)
+      await app.pool.syncJoinedChats(primary)
+    }
+    if (action === 'disable') app.store.upsertBot({ ...app.store.getBot(primary)!, enabled: false })
+    if (action === 'remove') app.pool.transports.delete(primary)
+    if (action === 'stop') await app.pool.stopAll()
+    if (action === 'drain') await app.pool.pauseAllInbound()
+    late.resolve(empty)
+    expect(await pending).toEqual([])
+    expect(app.onChatsSynced).toHaveBeenCalledTimes(action === 'replace' ? 1 : 0)
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(action === 'replace')
+    expect(app.store.isBotInChat(primary, chatId)).toBe(true)
+  })
+
+  it('keeps bots independent when one directory lookup stalls or fails', async () => {
+    const app = discovery()
+    app.bind(peer)
+    const other = app.connect(peer)
+    const first = Promise.withResolvers<unknown>()
+    app.list.mockReturnValueOnce(first.promise)
+    other.list.mockResolvedValueOnce(empty).mockResolvedValueOnce(member)
+    const all = app.pool.syncJoinedChats()
+    await app.pool.syncJoinedChats(peer)
+    first.resolve({ code: 230046 })
+    await expect(all).rejects.toThrow()
+    expect(app.store.hasSyncedChatsForBot(primary)).toBe(false)
+    expect(app.store.isBotInChat(peer, chatId)).toBe(true)
+    expect(app.onChatsSynced.mock.calls.map(([id]) => id)).toEqual([peer])
   })
 })

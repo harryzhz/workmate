@@ -118,20 +118,39 @@ export function pickDirectoryMatch(
   return undefined
 }
 
-export async function listJoinedLarkChats(host: LarkDirectoryHost): Promise<DiscoveredLarkChat[]> {
-  const out: DiscoveredLarkChat[] = []
+const JOINED_CHAT_PAGE_SIZE = 100
+const DISCOVERY_PAGE_LIMIT = 100
+const SEARCH_PAGE_LIMIT = 5
+const SEARCH_CHAT_LIMIT = 8
+
+// Only discovery publishes membership. Directory search samples a few groups.
+async function collectJoinedChats(
+  host: LarkDirectoryHost,
+  purpose: 'discovery' | 'search',
+  isCurrent?: () => boolean,
+): Promise<DiscoveredLarkChat[]> {
+  const chats = new Map<string, DiscoveredLarkChat>()
+  const cursors = new Set<string>()
+  const maxPages = purpose === 'search' ? SEARCH_PAGE_LIMIT : DISCOVERY_PAGE_LIMIT
   let pageToken: string | undefined
-  for (let page = 0; page < 5; page += 1) {
+  for (let page = 0; page < maxPages; page += 1) {
     const res = await host.client.im.chat.list({
       params: {
-        page_size: 100,
+        page_size: JOINED_CHAT_PAGE_SIZE,
         ...(pageToken ? { page_token: pageToken } : {}),
       },
     })
-    const items = res.data?.items ?? []
+    if (isCurrent && !isCurrent()) throw new Error('本次群列表查询已失效')
+    if (res?.code !== 0) throw new Error('飞书群列表查询失败')
+    const { items, has_more: hasMore, page_token: next } = res.data ?? {}
+    if (!Array.isArray(items) || items.length > JOINED_CHAT_PAGE_SIZE || typeof hasMore !== 'boolean') {
+      throw new Error('飞书群列表分页响应不完整')
+    }
     for (const item of items) {
-      if (!item.chat_id) continue
-      out.push({
+      if (typeof item?.chat_id !== 'string' || !item.chat_id.trim()) {
+        throw new Error('飞书群列表缺少群标识')
+      }
+      chats.set(item.chat_id, {
         botId: host.botId,
         botName: host.botName,
         larkAppId: host.larkAppId,
@@ -141,11 +160,23 @@ export async function listJoinedLarkChats(host: LarkDirectoryHost): Promise<Disc
         ...(item.avatar ? { avatar: item.avatar } : {}),
         ...(item.owner_id ? { ownerId: item.owner_id } : {}),
       })
+      if (purpose === 'search' && chats.size === SEARCH_CHAT_LIMIT) return [...chats.values()]
     }
-    if (!res.data?.has_more || !res.data?.page_token) break
-    pageToken = res.data.page_token
+    if (!hasMore) return [...chats.values()]
+    if (typeof next !== 'string' || !next.trim()) throw new Error('飞书群列表缺少翻页标记')
+    if (cursors.has(next)) throw new Error('飞书群列表翻页标记循环')
+    cursors.add(next)
+    pageToken = next
   }
-  return out
+  if (purpose === 'search') return [...chats.values()]
+  throw new Error('飞书群列表超过分页上限，未完成同步')
+}
+
+export function listJoinedLarkChats(
+  host: LarkDirectoryHost,
+  isCurrent?: () => boolean,
+): Promise<DiscoveredLarkChat[]> {
+  return collectJoinedChats(host, 'discovery', isCurrent)
 }
 
 async function fetchBotsFromMembersList(
@@ -513,10 +544,10 @@ export async function searchLarkUsersWithDirectory(
   }
 
   try {
-    const chats = await listJoinedLarkChats(host)
+    const chats = await collectJoinedChats(host, 'search')
     const selfOpenId = host.getBotOpenId()
     const qLower = q.toLowerCase()
-    for (const chat of chats.slice(0, 8)) {
+    for (const chat of chats) {
       const members = await listChatMembersAndBotsWithDirectory(host, chat.chatId, {
         ...(userAccessToken ? { userAccessToken } : {}),
         ...(userDirectoryLookup ? { userDirectoryLookup } : {}),
@@ -539,7 +570,7 @@ export async function searchLarkUsersWithDirectory(
       if (hits.size >= 25) break
     }
   } catch {
-    // Ignore if chat list fails.
+    host.log('warn', '群成员搜索失败，仅返回已获取的联系人')
   }
 
   return [...hits.values()].slice(0, 25)

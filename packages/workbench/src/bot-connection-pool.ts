@@ -120,6 +120,7 @@ export interface BotConnectionPoolHost {
 export class BotConnectionPool {
   readonly transports = new Map<string, ManagedTransport>()
   readonly splitBrain = new SplitBrainDetector()
+  private readonly chatDiscoveries = new WeakMap<ManagedTransport, symbol>()
   private readonly botSyncQueues = new Map<string, Promise<void>>()
   private readonly preserveLocalDescriptionBots = new Set<string>()
   private readonly hydratedProfileBots = new Set<string>()
@@ -161,8 +162,9 @@ export class BotConnectionPool {
   }
 
   async stopAll(): Promise<void> {
-    await Promise.all([...this.transports.values()].map((m) => m.transport.stop().catch(() => {})))
+    const entries = [...this.transports.values()]
     this.transports.clear()
+    await Promise.all(entries.map((m) => m.transport.stop().catch(() => {})))
     this.botSyncQueues.clear()
     this.preserveLocalDescriptionBots.clear()
     this.hydratedProfileBots.clear()
@@ -183,12 +185,14 @@ export class BotConnectionPool {
    */
   async pauseAllInbound(): Promise<void> {
     await Promise.all(
-      [...this.transports.values()].map((m) =>
-        (typeof m.transport.pauseInbound === 'function'
-          ? m.transport.pauseInbound()
-          : m.transport.stop()
-        ).catch(() => {}),
-      ),
+      [...this.transports.values()].map((entry) => {
+        this.chatDiscoveries.delete(entry)
+        const { transport } = entry
+        return (typeof transport.pauseInbound === 'function'
+          ? transport.pauseInbound()
+          : transport.stop()
+        ).catch(() => {})
+      }),
     )
   }
 
@@ -952,20 +956,49 @@ export class BotConnectionPool {
     const entries = targetBotId
       ? [this.transports.get(targetBotId)].filter((v): v is ManagedTransport => Boolean(v))
       : [...this.transports.values()]
-    const results: DiscoveredLarkChat[] = []
-    for (const entry of entries) {
-      try {
-        const chats = await entry.transport.listJoinedChats()
-        this.host.store.mergeDiscoveredChats(entry.config.id, chats)
-        this.host.onChatsSynced?.(entry.config.id, chats)
-        results.push(...chats)
-      } catch (err) {
-        this.host.ctx.logger.warn(
-          `[workmate] syncJoinedChats(${entry.config.name}) failed: ${err instanceof Error ? err.message : String(err)}`,
-        )
-      }
+    const results = await Promise.allSettled(entries.map((entry) => this.discoverChats(entry)))
+    const failures = results.filter((result) => result.status === 'rejected')
+    if (failures.length) {
+      throw new Error(`有 ${failures.length} 个数字伙伴的群列表同步失败，请重试`, {
+        cause: failures[0]!.reason,
+      })
     }
-    return results
+    return results.flatMap((result) => result.status === 'fulfilled' ? result.value : [])
+  }
+
+  private async discoverChats(entry: ManagedTransport): Promise<DiscoveredLarkChat[]> {
+    const { config, transport } = entry
+    // A newer attempt invalidates its predecessor even if the newer attempt fails.
+    const request = Symbol()
+    this.chatDiscoveries.set(entry, request)
+    const isCurrent = () => {
+      if (this.chatDiscoveries.get(entry) !== request || this.transports.get(config.id) !== entry) {
+        return false
+      }
+      if (this.host.isDisposed() || this.host.isDraining?.()) return false
+      const bot = this.host.store.getBot(config.id)
+      return bot?.enabled === true && bot.larkAppId === config.larkAppId
+    }
+    try {
+      if (!isCurrent()) return []
+      const chats = await transport.listJoinedChats(isCurrent)
+      if (!isCurrent()) return []
+      this.host.store.mergeDiscoveredChats(config.id, chats)
+      this.host.onChatsSynced?.(config.id, chats)
+      return chats
+    } catch (error) {
+      if (!isCurrent()) return []
+      throw error
+    } finally {
+      if (this.chatDiscoveries.get(entry) === request) this.chatDiscoveries.delete(entry)
+    }
+  }
+
+  private refreshJoinedChats(botId: string, transport: LarkBotTransport): void {
+    if (this.transports.get(botId)?.transport !== transport) return
+    void this.syncJoinedChats(botId).catch(() => {
+      this.host.ctx.logger.warn('[workmate] 群列表同步失败，保留上次同步结果')
+    })
   }
 
   async startAutoCreateBot(rawBody: Record<string, unknown>): Promise<LarkQrJobView> {
@@ -1213,7 +1246,7 @@ export class BotConnectionPool {
         this.host.onMessageReactionCreated?.(bot.id, transport, event),
       onCardAction: (action) => this.host.onCardAction(action),
       onChatMembershipChange: () => {
-        void this.syncJoinedChats(bot.id)
+        this.refreshJoinedChats(bot.id, transport)
       },
       onBotAddedToChat: async (event) => {
         await this.handleBotAddedToChat(bot.id, transport, event)
@@ -1316,7 +1349,7 @@ export class BotConnectionPool {
       })
     }
     await this.host.workspaces.syncBot(bot)
-    void this.syncJoinedChats(bot.id)
+    this.refreshJoinedChats(bot.id, transport)
     void this.maybeAutoConfigureCardCallback(bot.id).catch(() => {})
     this.host.onBotReady(bot.id)
   }

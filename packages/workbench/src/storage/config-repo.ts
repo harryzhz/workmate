@@ -606,18 +606,11 @@ export class ConfigRepo {
   }
 
   mergeDiscoveredChats(botId: string, chats: readonly DiscoveredLarkChat[]): void {
-    this.syncedChatBotIds.add(botId)
-    for (const key of [...this.discoveredChats.keys()]) {
-      if (key.startsWith(`${botId}:`)) {
-        this.discoveredChats.delete(key)
-      }
-    }
     const now = Date.now()
     let configMutated = false
     this.db.transaction(() => {
       for (const chat of chats) {
         const key = buildGroupKey(botId, chat.chatId)
-        this.discoveredChats.set(key, chat)
         const existing = this.getGroupByKey(key)
         if (existing && chat.name && existing.chatName !== chat.name) {
           const updated: LarkGroupConfig = {
@@ -639,6 +632,12 @@ export class ConfigRepo {
         }
       }
     })
+    // Publish membership only after all associated database writes have committed.
+    for (const [key, chat] of this.discoveredChats) {
+      if (chat.botId === botId) this.discoveredChats.delete(key)
+    }
+    for (const chat of chats) this.discoveredChats.set(buildGroupKey(botId, chat.chatId), chat)
+    this.syncedChatBotIds.add(botId)
     if (configMutated) {
       this.groupsCache = null
       this.scheduleConfigSnapshot()

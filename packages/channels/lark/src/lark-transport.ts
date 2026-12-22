@@ -1468,8 +1468,12 @@ export class LarkBotTransport {
     }
   }
 
-  async listJoinedChats(): Promise<DiscoveredLarkChat[]> {
-    return listJoinedLarkChats(this.getDirectoryHost())
+  async listJoinedChats(isCurrent?: () => boolean): Promise<DiscoveredLarkChat[]> {
+    const epoch = this.lifecycleEpoch
+    return listJoinedLarkChats(
+      this.getDirectoryHost(),
+      () => epoch === this.lifecycleEpoch && (isCurrent?.() ?? true),
+    )
   }
 
   /**
