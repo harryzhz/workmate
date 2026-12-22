@@ -280,6 +280,12 @@ function createWorkbenchSwarmHarness(options: {
   const reactions: string[] = []
   const transport = {
     state: { botOpenId: 'ou_bot' },
+    async *listPeerCollabHistoryPages({ threadId }: { threadId: string }) {
+      const [messageId, senderOpenId] = threadId === 'omt_swarm_1'
+        ? ['om_root_swarm', 'ou_human_1']
+        : ['om_nat_1', 'ou_user_1']
+      yield { complete: true, messages: [{ messageId, senderType: 'user', senderOpenId, msgType: 'text' }] }
+    },
     sendReply: vi.fn(async (req: { text?: string; card?: unknown }) => {
       sentReplies.push(req.text ?? JSON.stringify(req.card))
       return { messageId: `om_reply_${sentReplies.length}` }

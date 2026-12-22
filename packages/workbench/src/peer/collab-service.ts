@@ -79,7 +79,6 @@ export {
 }
 
 const THREAD_HISTORY_FETCH_TIMEOUT_MS = 1_500
-const MIN_THREAD_HISTORY_MESSAGES = 50
 const LOCAL_PEER_OPENID_LOOKUP_TIMEOUT_MS = 2_000
 const DISABLED_FALLBACK_GROUP_COLLAB: GroupCollabConfig = {
   ...DEFAULT_GROUP_COLLAB_CONFIG,
@@ -667,48 +666,63 @@ export class PeerCollabService
   ): Promise<PeerCollabInboundSnapshot> {
     if (!group.collab?.enabled) return {}
     const threadRef = msg.threadId?.trim() || msg.rootId?.trim()
-    if (!threadRef || typeof transport.listMessages !== 'function') {
-      return {}
+    if (!threadRef) return {}
+    const controller = new AbortController()
+    try {
+      const snapshot = await withTimeout(
+        this.readPeerHistory(bot, transport, msg, group.collab, threadRef, controller.signal),
+        THREAD_HISTORY_FETCH_TIMEOUT_MS,
+      )
+      return snapshot ?? { historyIncomplete: true }
+    } catch (error) {
+      this.host.ctx.logger.warn(
+        'Peer history read failed (%s)',
+        error instanceof Error ? error.name : 'unknown',
+      )
+      return { historyIncomplete: true }
+    } finally {
+      // The SDK cannot abort an in-flight request. Do not start another page after timeout.
+      controller.abort()
     }
+  }
 
-    // Keep the initiating human and the first over-limit turn, allowing for
-    // a reasoning card, a reply and a separate handoff per speaker.
-    const historyLimit = Math.max(MIN_THREAD_HISTORY_MESSAGES, 1 + (group.collab.maxHops + 1) * 3)
-    const history = await withTimeout(
-      transport
-        .listMessages({
-          chatId: msg.chatId,
-          threadId: threadRef,
-          limit: historyLimit,
-        })
-        // Degrade cleanly when thread history lookup fails transiently.
-        .catch(() => undefined),
-      THREAD_HISTORY_FETCH_TIMEOUT_MS,
-    )
-    if (!history || history.length === 0) return {}
-
+  private async readPeerHistory(
+    bot: LarkBotConfig,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    collab: GroupCollabConfig,
+    threadRef: string,
+    signal: AbortSignal,
+  ): Promise<PeerCollabInboundSnapshot> {
     const selfBotOpenId = transport.state?.botOpenId?.trim() || msg.botOpenId?.trim() || ''
-    const { allowedPeerOpenIds, participantCanonicalKeyById } = buildInboundParticipantKeyMaps(
+    const participants = buildInboundParticipantKeyMaps(
       bot,
       selfBotOpenId,
-      group.collab,
+      collab,
       this.host.connections.listBotStatuses(),
       this.host.store.listBots(),
     )
-
-    const remotePriorHops = countPriorPeerCollabHops(history, {
-      currentMessageId: msg.messageId,
-      ...(msg.senderOpenId ? { currentSenderOpenId: msg.senderOpenId } : {}),
-      allowedPeerOpenIds,
-      ...(selfBotOpenId ? { selfBotOpenId } : {}),
-      participantCanonicalKeyById,
-    })
-    const originHuman = findLastHumanSenderInHistory(history)
-
-    return {
-      remotePriorHops,
-      ...(originHuman ? { originHuman } : {}),
+    const history = []
+    for await (const page of transport.listPeerCollabHistoryPages({
+      chatId: msg.chatId,
+      threadId: threadRef,
+      signal,
+    })) {
+      // Recount across the page boundary so a split speaker turn still counts once.
+      history.unshift(...page.messages)
+      const remotePriorHops = countPriorPeerCollabHops(history, {
+        currentMessageId: msg.messageId,
+        currentSenderOpenId: msg.senderOpenId,
+        selfBotOpenId,
+        ...participants,
+      })
+      if (remotePriorHops >= collab.maxHops) return { remotePriorHops }
+      if (page.complete && history.length > 0) {
+        const originHuman = findLastHumanSenderInHistory(history)
+        return { remotePriorHops, ...(originHuman ? { originHuman } : {}) }
+      }
     }
+    return { historyIncomplete: true }
   }
 
   async stageOrDispatchHandoff(

@@ -244,6 +244,9 @@ function makeMockTransport(options: {
     resolveUserName: vi.fn(async () => undefined),
     resolveUserSummary: vi.fn(async () => undefined),
     listMessages: vi.fn(async () => [...(options.history ?? [])]),
+    async *listPeerCollabHistoryPages() {
+      yield { complete: true, messages: options.history ?? [] }
+    },
   } as unknown as LarkBotTransport
   return { transport, sentReplies }
 }

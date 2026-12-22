@@ -51,6 +51,7 @@ flowchart TB
 
 - 群未开启 `collab.enabled` 或发送方不在 `collab.peers` 白名单且 `allowHandoff !== false` 时，默认静默拒绝（不进入普通 `mention` 分支，但仍允许落入显式开启 `senderType: 'bot'` 的主动监听规则）。
 - 新建小队和四种内置模板默认接力 30 轮。新绑定的群跟随小队，群内单独设置的上限优先，`workmate team bind <teamId> <chatId> --max-hops 0` 恢复继承。已有小队和群绑定保留原值，普通群仍默认 4 轮。将普通群转存为小队时沿用原群上限。
+- 跨机话题从最新消息向前逐页读取，只取计数所需的消息和发送者信息。机器人附件不计轮次，同一伙伴跨页连续发言只算一轮。读到最近的人类发言、话题起点或已能确定超限时停止。每页最多 50 条，最多 8 页，共用 1.5 秒时限。历史中断、游标异常或预算耗尽仍无法确认轮数时，拦截本次接力并记录 `peer_collab_history_incomplete`。普通历史查询仍最多返回 100 条。
 - 命中白名单时，按 `PeerHopTracker` 本地计数与远端话题历史重算（`countPriorPeerCollabHops`，同一伙伴连续发言合并为一轮）取最大值计算当前 `hopCount`：
   - `hopCount > maxHops`：直接阻断并记录 `peer_collab_events(kind='blocked')`。
   - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，通知 Agent 汇总共识/分歧并 `@发起人` 拍板，同时后端硬拒绝该轮再次调用 `handoff`。

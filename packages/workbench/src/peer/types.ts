@@ -35,6 +35,8 @@ export interface PeerCollabOriginHuman {
 }
 
 export interface PeerCollabInboundSnapshot {
+  /** A partial thread is not a valid lower hop count. Block only peer handoffs. */
+  readonly historyIncomplete?: true
   readonly remotePriorHops?: number
   readonly originHuman?: PeerCollabOriginHuman
 }

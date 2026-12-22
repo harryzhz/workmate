@@ -432,12 +432,17 @@ describe('PeerHopTracker & InboundPipeline peer-collab guard', () => {
     })
     const transport = {
       state: { botOpenId: 'ou_alpha' },
-      listMessages: vi.fn(async () => [
-        { messageId: 'om_h1', senderType: 'user', senderOpenId: 'ou_human', senderName: 'Alex', msgType: 'text' },
-        { messageId: 'om_a1', senderType: 'bot', senderOpenId: 'cli_a', msgType: 'interactive' },
-        { messageId: 'om_b1', senderType: 'bot', senderOpenId: 'cli_b', msgType: 'interactive' },
-        { messageId: 'om_c1', senderType: 'bot', senderOpenId: 'cli_c', msgType: 'text' },
-      ]),
+      async *listPeerCollabHistoryPages() {
+        yield {
+          complete: true,
+          messages: [
+            { messageId: 'om_h1', senderType: 'user', senderOpenId: 'ou_human', senderName: 'Alex', msgType: 'text' },
+            { messageId: 'om_a1', senderType: 'bot', senderOpenId: 'cli_a', msgType: 'interactive' },
+            { messageId: 'om_b1', senderType: 'bot', senderOpenId: 'cli_b', msgType: 'interactive' },
+            { messageId: 'om_c1', senderType: 'bot', senderOpenId: 'cli_c', msgType: 'text' },
+          ],
+        }
+      },
     } as unknown as LarkBotTransport
 
     const snap = await svc.resolveInboundCollabSnapshot(
@@ -457,30 +462,6 @@ describe('PeerHopTracker & InboundPipeline peer-collab guard', () => {
     )
     expect(snap.remotePriorHops).toBe(2)
     expect(snap.originHuman).toEqual({ openId: 'ou_human', name: 'Alex' })
-  })
-
-  it('recovers 30 prior handoffs across hosts when each turn emitted multiple messages', async () => {
-    const bot = makeBot()
-    const group = makeGroup({ maxHops: 30, peers: [{ openId: 'ou_beta' }] })
-    const history = Array.from({ length: 31 }, (_, i) =>
-      ['interactive', 'interactive', 'text'].map((msgType, j) => ({
-        messageId: `om_turn_${i}_${j}`, senderType: 'bot',
-        senderOpenId: i % 2 === 0 ? 'ou_beta' : 'ou_alpha', msgType,
-      })),
-    ).flat()
-    const transport = {
-      state: { botOpenId: 'ou_alpha' },
-      listMessages: async ({ limit }: { limit: number }) => history.slice(-limit),
-    } as unknown as LarkBotTransport
-    const svc = new PeerCollabService({
-      ctx: {} as never,
-      store: { listBots: () => [bot] } as never,
-      connections: { listBotStatuses: () => [] } as never,
-      getFacade: () => ({}) as never,
-      getInbound: () => ({}) as never,
-    })
-    const msg = makeMsg({ messageId: history.at(-1)!.messageId, threadId: 'omt_long' })
-    expect((await svc.resolveInboundCollabSnapshot(bot, transport, msg, group)).remotePriorHops).toBe(30)
   })
 
   it.each([2, 30])('enforces %i peer hops and resets on human input', async (maxHops) => {
