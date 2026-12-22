@@ -247,6 +247,12 @@ describe('Feishu URL tabs', () => {
     ] } })
   })
 
+  it('never selects the first of multiple matching create receipts', async () => {
+    const create = vi.fn(async () => ({ data: { chat_tabs: [embedded, { ...embedded, tab_id: 'other' }] } }))
+    const client = { im: { chatTab: { create } } } as unknown as Parameters<typeof createLarkChatTab>[0]
+    await expect(createLarkChatTab(client, ok, path.chat_id, { tabName: raw.tab_name, url })).rejects.toThrow('多个')
+  })
+
   it('does not interpret a missing tabs response as permission to create', async () => {
     const client = { im: { chatTab: { listTabs: async () => ({ code: 0, data: {} }) } } } as unknown as Parameters<typeof listLarkChatTabs>[0]
     await expect(listLarkChatTabs(client, ok, path.chat_id)).rejects.toThrow('未返回')

@@ -2,6 +2,22 @@ import type { BridgeDatabase } from './database.js'
 
 export type TopicBoardPinnedMode = 'top_notice' | 'pin' | 'none'
 
+// Private operation state is separate from the confirmed Tab and Pin metadata.
+export interface PendingTabCreation {
+  readonly url: string
+  readonly receiptId?: string
+  readonly verification?: {
+    readonly code: string
+    readonly botId: string
+    readonly appId: string
+    readonly expiresAtMs: number
+  }
+}
+
+function pendingTabKey(chatId: string): string {
+  return 'pending_topic_tab:' + chatId
+}
+
 export interface ChatTopicBoardRecord {
   readonly chatId: string
   readonly botId: string
@@ -93,8 +109,9 @@ export function deleteClearedBoard(db: BridgeDatabase, chatId: string): boolean 
   const deleted = db.prepare(
     `DELETE FROM chat_topic_boards WHERE chat_id = ?
        AND COALESCE(chat_tab_id, '') = '' AND COALESCE(chat_tab_url, '') = ''
-       AND NOT EXISTS (SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ?)`,
-  ).run(chatId, chatId)
+       AND NOT EXISTS (SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ?)
+       AND NOT EXISTS (SELECT 1 FROM kv_meta WHERE key = ?)`,
+  ).run(chatId, chatId, pendingTabKey(chatId))
   if (Number(deleted.changes)) return true
   if (db.prepare('SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ? LIMIT 1').get(chatId)) {
     throw new Error('仍有看板消息 Pin 待清理，已保留配置，请重试')
@@ -280,6 +297,49 @@ export class TopicBoardRepo {
     ).run(chatId, messageId)
   }
 
+  pendingTabCreation(chatId: string): PendingTabCreation | undefined {
+    const raw = this.db.getMeta(pendingTabKey(chatId))
+    if (raw === undefined) return undefined
+    const entry = JSON.parse(raw) as PendingTabCreation
+    if (!entry?.url || typeof entry.url !== 'string') throw new Error('群标签页创建记录不完整')
+    return entry
+  }
+
+  // Any new observation supersedes the prior admin check, even if this read fails.
+  takeTabCheck(chatId: string): PendingTabCreation | undefined {
+    const pending = this.pendingTabCreation(chatId)
+    if (pending?.verification) this.savePendingTab(chatId, { ...pending, verification: undefined })
+    return pending
+  }
+
+  savePendingTab(chatId: string, entry: PendingTabCreation): void {
+    this.db.setMeta(pendingTabKey(chatId), JSON.stringify(entry))
+  }
+
+  beginTabCreation(chatId: string, botId: string, url: string): void {
+    this.db.transaction(() => {
+      if (this.pendingTabCreation(chatId)) throw new Error('上次群标签页创建仍待核对')
+      const previous = this.getBoard(chatId)
+      if (!previous?.chatTabId && !previous?.chatTabUrl) {
+        this.upsertBoard({ chatId, botId, chatTabUrl: url })
+      }
+      this.savePendingTab(chatId, { url })
+    })
+  }
+
+  rejectTabCreation(chatId: string, previous?: ChatTopicBoardRecord): void {
+    if (previous?.chatTabId || previous?.chatTabUrl) this.db.deleteMeta(pendingTabKey(chatId))
+    else this.clearBoardTab(chatId)
+  }
+
+  private finishTabOperation(input: UpsertChatTopicBoardInput): ChatTopicBoardRecord | undefined {
+    return this.db.transaction(() => {
+      const board = this.upsertBoard(input)
+      if (board) this.db.deleteMeta(pendingTabKey(board.chatId))
+      return board
+    })
+  }
+
   updateBoardTab(
     rawChatId: string,
     input: {
@@ -292,7 +352,7 @@ export class TopicBoardRepo {
     },
   ): ChatTopicBoardRecord | undefined {
     const nowMs = Math.floor(input.updatedAtMs ?? Date.now())
-    return this.upsertBoard({
+    return this.finishTabOperation({
       chatId: rawChatId,
       botId: input.botId,
       chatTabId: input.chatTabId,
@@ -328,7 +388,7 @@ export class TopicBoardRepo {
     const existing = this.getBoard(rawChatId)
     if (!existing && !options.botId) return undefined
     const nowMs = Math.floor(options.updatedAtMs ?? Date.now())
-    return this.upsertBoard({
+    return this.finishTabOperation({
       chatId: rawChatId,
       botId: options.botId?.trim() || existing!.botId,
       chatTabId: null,

@@ -93,6 +93,9 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       if (manager.topicBoard?.isRemoving?.(chatId, botId)) {
         return ok({ ok: false, error: '正在删除数字伙伴或解绑群聊，请稍后重试' }, 409)
       }
+      if (manager.topicBoard?.isTabClosing?.(chatId)) {
+        return ok({ ok: false, error: '正在移除本群标签页，未保存配置，请稍后重试' }, 409)
+      }
       const existingGroup = manager.store.getGroup(botId, chatId)
       const nextWorkingDir =
         typeof body.workingDir === 'string' ? body.workingDir : existingGroup?.workingDir ?? ''

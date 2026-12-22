@@ -101,6 +101,11 @@ async function handleTasksBoardOrTabAction(
     return
   }
 
+  if (host.topicBoard.isTabClosing?.(chatId)) {
+    await input.reply('正在移除本群标签页，请稍后重试。')
+    return
+  }
+
   if (action === 'tab') {
     persistChatTabToggle(host, chatId, input.bot.id, 'on')
     const res = await host.topicBoard.syncChatTab(chatId, input.bot.id)
@@ -119,12 +124,14 @@ async function handleTasksBoardOrTabAction(
   }
 
   persistChatTabToggle(host, chatId, input.bot.id, 'off')
-  const res = await host.topicBoard.removeChatTab(chatId, input.bot.id)
+  const res = await host.topicBoard.removeChatTab(chatId, input.bot.id, 'if-unused')
   if (!res.ok) {
     await input.reply(`已关闭群顶栏标签页配置，但移除远端标签页失败：${res.error ?? '未知错误'}`)
     return
   }
-  await input.reply('已关闭并移除本群顶栏「任务看板」标签页。')
+  await input.reply(res.action === 'unchanged'
+    ? '已关闭当前伙伴的群标签页配置。群内仍有其他伙伴启用看板，已保留标签页。'
+    : '已关闭并移除本群顶栏「任务看板」标签页。')
 }
 
 interface ParsedTasksFilter {

@@ -1003,6 +1003,44 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
     expect(mock.calls.deletedTabs).toHaveLength(0)
   })
 
+  it.each(['none', 'unique', 'duplicate', 'duplicate-with-id', 'wrong-id', 'wrong-url'])(
+    'checks the complete first readback with %s receipt or match', async mode => {
+      const { store, service, mock, bot } = tabFixture()
+      vi.mocked(mock.transport.createChatTab).mockImplementationOnce(async (_chat, input) => {
+        const tab = { ...input, tabId: 'first', tabType: 'url' }
+        if (mode !== 'none') mock.tabs.push(mode === 'wrong-url' ? { ...tab, url: input.url + '-other' } : tab)
+        if (mode.startsWith('duplicate')) mock.tabs.push({ ...tab, tabId: 'second' })
+        if (mode === 'wrong-id') return { ...tab, tabId: 'different' }
+        return mode === 'duplicate-with-id' ? tab : undefined
+      })
+      const first = await service.syncChatTab('oc_team', bot.id)
+      const board = store.topicBoardRepo.getBoard('oc_team')
+      expect(first.ok).toBe(mode === 'unique')
+      expect(board?.chatTabId).toBe(mode === 'unique' ? 'first' : undefined)
+      expect(Boolean(board?.lastSyncedAtMs)).toBe(mode === 'unique')
+      expect(board?.chatTabUrl).toBeTruthy()
+      if (mode !== 'unique') {
+        expect((await service.syncChatTab('oc_team', bot.id)).ok).toBe(false)
+        expect((await service.removeChatTab('oc_team', bot.id)).ok).toBe(false)
+        expect(mock.transport.createChatTab).toHaveBeenCalledOnce()
+        expect(mock.calls.deletedTabs).toHaveLength(0)
+      }
+    },
+  )
+
+  it('keeps the verified old ID and URL when an upgrade reads back multiple candidates', async () => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    const previous = { chatTabId: 'legacy', chatTabUrl: url, lastSyncedAtMs: 100 }
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, ...previous })
+    mock.tabs.push({ tabId: 'legacy', tabType: 'url', tabName: '任务看板', url })
+    vi.mocked(mock.transport.listChatTabs).mockResolvedValueOnce([...mock.tabs]).mockImplementationOnce(async () => [
+      mock.tabs[0]!, { ...mock.tabs[0]!, tabId: 'other' },
+    ])
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: false, error: expect.stringContaining('多个') })
+    expect(store.topicBoardRepo.getBoard('oc_team')).toMatchObject(previous)
+  })
+
   it.each(['missing', 'false', 'denied', 'changed app'])('never confirms an unverifiable write on %s readback', async (fault) => {
     const { store, service, mock, bot } = tabFixture()
     const read = vi.mocked(mock.transport.listChatTabs)

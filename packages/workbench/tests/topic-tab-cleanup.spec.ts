@@ -4,8 +4,10 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LarkBotTransport, LarkChatTab } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { handleGroupCommand } from '../../cli/bin/commands/group-command.mjs'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
+import { handleSlashCommand, type SlashCommandHost } from '../src/slash-commands.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { TopicBoardService } from '../src/topics/topic-board-service.js'
 import { TopicBoardViewerService } from '../src/topics/topic-board-viewer.js'
@@ -58,6 +60,27 @@ function fixture() {
         principalKind: 'owner', isCliAuthenticated: false,
       })
     }
+    function enable(id = botId, chat = chatId) {
+      return dispatchLarkApiRequest(ctx, manager as unknown as LarkBridgeManager, {
+        method: 'PUT', path: '/groups/' + id + '/' + chat, body: { topicChatTabEnabled: 'on' },
+        principalKind: 'owner', isCliAuthenticated: false,
+      })
+    }
+    function verify(code?: string, chat = chatId, cli = false) {
+      return dispatchLarkApiRequest(ctx, manager as unknown as LarkBridgeManager, {
+        method: 'POST', path: '/groups/' + botId + '/' + chat + '/topic-tab/verify',
+        body: { confirmAbsent: code }, principalKind: cli ? 'cli' : 'owner', isCliAuthenticated: cli,
+      })
+    }
+    async function command(args: string) {
+      let message = ''
+      await handleSlashCommand({ ...manager, ctx, topics } as unknown as SlashCommandHost, {
+        bot: store.getBot(botId)!, chatId, chatType: 'group', command: { name: 'tasks', args },
+        messageId: 'test', routeKey: 'test:thread', workingDir: dir, workspaceName: 'fixture',
+        reply: async text => { message = text },
+      })
+      return message
+    }
     function bind(id: string, chat = chatId, tab = true, pin = false) {
       if (!store.getBot(id)) {
         store.upsertBot({ id, name: id, larkAppId: 'app-' + id, larkAppSecret: 'fixture', defaultWorkingDir: dir })
@@ -78,7 +101,7 @@ function fixture() {
       topics.dispose()
       store.close()
     }
-    return { store, board, manager, request, bind, mount, close }
+    return { store, board, manager, request, enable, verify, command, bind, mount, close }
   }
   let app = start()
   app.bind(botId)
@@ -234,4 +257,227 @@ it('does not invent a cleanup target when initial discovery fails before a write
   expect(app.create).not.toHaveBeenCalled()
   expect((await app.request('group')).status).toBe(200)
   expect(app.list).toHaveBeenCalledOnce()
+})
+
+describe('Chat Tab close and re-enable', () => {
+  it.each(['list', 'delete'] as const)('rejects conflicting enables before saving during %s', async phase => {
+    const app = fixture()
+    app.mount()
+    app.bind('peer', chatId, false)
+    app.bind(botId, 'other', false)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const pause = () => { entered.resolve(); return resume.promise }
+    if (phase === 'list') app.list.mockImplementationOnce(async () => { await pause(); return [app.remote.get(chatId)!] })
+    else app.remove.mockImplementationOnce(async () => { await pause(); app.remote.delete(chatId) })
+    const closing = app.request('disable')
+    await entered.promise
+    try {
+      for (const id of [botId, 'peer']) {
+        const result = await app.enable(id)
+        expect(result.status).toBe(409)
+        expect(result.payload).toMatchObject({ error: expect.stringContaining('重试') })
+        expect(app.store.getGroup(id, chatId)?.topicChatTabEnabled).toBe('off')
+      }
+      expect(await app.command('tab')).toContain('重试')
+      expect(app.store.getGroup(botId, chatId)?.topicChatTabEnabled).toBe('off')
+      expect((await app.enable(botId, 'other')).status).toBe(200)
+    } finally {
+      resume.resolve()
+      await closing
+    }
+    expect((await closing).status).toBe(200)
+    expect(app.remote.size).toBe(0)
+    expect((await app.enable()).status).toBe(200)
+    expect(await app.command('tab')).toContain('已确认')
+    expect(app.remote.size).toBe(1)
+  })
+
+  it('blocks PUT during /tasks untab, then releases on failure', async () => {
+    const app = fixture()
+    app.mount()
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    app.remove.mockImplementationOnce(async () => { entered.resolve(); await resume.promise; throw { code: 99991672 } })
+    const closing = app.command('untab')
+    await entered.promise
+    try {
+      expect((await app.enable()).status).toBe(409)
+    } finally {
+      resume.resolve()
+      await closing
+    }
+    expect(await closing).toContain('失败')
+    expect((await app.enable()).status).toBe(200)
+    expect(app.remote.size).toBe(1)
+  })
+
+  it('keeps an enabled peer when the original bot receives /tasks untab', async () => {
+    const app = fixture()
+    app.mount()
+    app.bind('peer')
+    expect(await app.command('untab')).toContain('保留')
+    expect(app.remove).not.toHaveBeenCalled()
+    expect(app.remote.size).toBe(1)
+  })
+
+  it('rechecks the effective successor just before deletion', async () => {
+    const app = fixture()
+    app.mount()
+    app.list.mockImplementationOnce(async () => {
+      app.bind('peer')
+      return [app.remote.get(chatId)!]
+    })
+    await app.request('disable')
+    expect(app.remove).not.toHaveBeenCalled()
+    expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBe('tab-team')
+  })
+})
+
+const timeout = Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })
+
+describe('uncertain Chat Tab creation', () => {
+  it.each([...operations, 'sync'] as const)('reconciles late creation across restart for %s', async action => {
+    const app = fixture()
+    app.create.mockRejectedValueOnce(timeout)
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    const url = app.create.mock.calls[0]![1].url
+    const retry = app.restart()
+    const run = (current: typeof retry) => action === 'sync'
+      ? current.board.syncChatTab(chatId, botId).then(r => r.ok)
+      : current.request(action).then(r => r.status === 200)
+    expect(await run(retry)).toBe(false)
+    expect(retry.store.getGroup(botId, chatId)).toBeDefined()
+    expect(retry.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBe(url)
+    expect(app.create).toHaveBeenCalledOnce()
+    app.remote.set(chatId, { tabId: 'late', tabType: 'url', tabName: '任务看板', url, isBuiltIn: true })
+    const reboot = app.restart()
+    expect(await run(reboot)).toBe(true)
+    expect(app.create).toHaveBeenCalledOnce()
+    if (action === 'sync') {
+      expect(app.remote.size).toBe(1)
+      expect(reboot.store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBe('late')
+    } else {
+      expect(app.remove).toHaveBeenCalledWith(chatId, ['late'])
+      expect(app.remote.size).toBe(0)
+    }
+  })
+
+  it('keeps an empty first list pending when disable was queued before the timeout', async () => {
+    const app = fixture()
+    const entered = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    app.create.mockImplementationOnce(async () => { entered.resolve(); await finish.promise; throw timeout })
+    const first = app.board.syncChatTab(chatId, botId)
+    await entered.promise
+    const closing = app.request('disable')
+    await vi.waitFor(() => expect(app.invalidateAccess).toHaveBeenCalled())
+    finish.resolve()
+    expect((await first).ok).toBe(false)
+    expect((await closing).status).toBe(409)
+    expect(app.store.getGroup(botId, chatId)?.topicChatTabEnabled).toBe('off')
+    expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBe(app.create.mock.calls[0]![1].url)
+  })
+
+  it.each([99991672, 232055, 232048])('does not lock out a retry after explicit rejection %s', async code => {
+    const app = fixture()
+    app.create.mockRejectedValueOnce({ code })
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBeUndefined()
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
+    expect(app.create).toHaveBeenCalledTimes(2)
+  })
+
+  it('requires an admin, a fresh check and an operation-specific confirmation to release a missing target', async () => {
+    const app = fixture()
+    app.create.mockRejectedValueOnce(timeout)
+    await app.board.syncChatTab(chatId, botId)
+    expect((await app.verify(undefined, chatId, true)).status).toBe(403)
+    const check = await app.verify()
+    expect(check.status).toBe(200)
+    const { confirmationCode } = check.payload as { confirmationCode: string }
+    expect(confirmationCode).toBeTruthy()
+    expect((await app.verify(confirmationCode, 'other')).status).toBe(409)
+    expect((await app.verify('wrong')).status).toBe(409)
+    const fresh = (await app.verify()).payload as { confirmationCode: string }
+    expect(fresh.confirmationCode).not.toBe(confirmationCode)
+    expect((await app.verify(fresh.confirmationCode)).status).toBe(200)
+    expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBeUndefined()
+    expect(app.create).toHaveBeenCalledOnce()
+    expect(app.remove).not.toHaveBeenCalled()
+    app.create.mockRejectedValueOnce(timeout)
+    await app.board.syncChatTab(chatId, botId)
+    expect((await app.verify(fresh.confirmationCode)).status).toBe(409)
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.create).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['visible', 'denied', 'expired'])('never discards the pending target when confirmation is %s', async fault => {
+    const app = fixture()
+    app.create.mockRejectedValueOnce(timeout)
+    await app.board.syncChatTab(chatId, botId)
+    const { confirmationCode } = (await app.verify()).payload as { confirmationCode: string }
+    const url = app.create.mock.calls[0]![1].url
+    if (fault === 'visible') app.remote.set(chatId, { tabId: 'late', tabType: 'url', tabName: '任务看板', url })
+    if (fault === 'denied') app.list.mockRejectedValueOnce({ code: 99991672 })
+    if (fault === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000)
+    try {
+      expect((await app.verify(confirmationCode)).status).toBe(409)
+      expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBe(url)
+      expect(app.remove).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+})
+
+it.each(['sync', 'disable', 'app change'])('invalidates a previous check after %s', async action => {
+  const app = fixture()
+  app.create.mockRejectedValueOnce(timeout)
+  await app.board.syncChatTab(chatId, botId)
+  const { confirmationCode } = (await app.verify()).payload as { confirmationCode: string }
+  if (action === 'app change') {
+    app.store.upsertBot({ ...app.store.getBot(botId)!, larkAppId: 'replacement' })
+    const updated = { ...app.transport, state: { ...app.transport.state, larkAppId: 'replacement' } }
+    app.getTransport.mockReturnValue(updated as LarkBotTransport)
+  } else {
+    app.list.mockRejectedValueOnce({ code: 99991672 })
+    if (action === 'sync') await app.board.syncChatTab(chatId, botId)
+    else await app.request('disable')
+  }
+  expect((await app.verify(confirmationCode)).status).toBe(409)
+  expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBeTruthy()
+  expect(app.create).toHaveBeenCalledOnce()
+  expect(app.remove).not.toHaveBeenCalled()
+})
+
+it('routes CLI absence checks through the admin endpoint without replay or remote writes', async () => {
+  const app = fixture()
+  app.create.mockRejectedValueOnce(timeout)
+  await app.board.syncChatTab(chatId, botId)
+  const headers = { scope: 'fixture' }
+  const apiRequest = vi.fn(async (_endpoint, method, path, body, auth, opts) => {
+    expect(method).toBe('POST')
+    expect(path).toBe('/groups/primary/team/topic-tab/verify')
+    expect(auth).toBe(headers)
+    expect(opts.retryOnReload).toBe(false)
+    const response = await app.verify(body.confirmAbsent)
+    expect(response.status).toBe(200)
+    return response.payload
+  })
+  const printJson = vi.fn()
+  const run = (flags: Record<string, unknown>) => handleGroupCommand({
+    endpoint: origin, positionals: ['group', 'verify-tab', botId, chatId],
+    flags, apiRequest, adminHeaders: () => headers, printJson, readPipedStdin: async () => '',
+  })
+  await expect(run({ 'confirm-absent': true })).rejects.toThrow('用法')
+  expect(apiRequest).not.toHaveBeenCalled()
+  await run({})
+  const { confirmationCode } = printJson.mock.calls[0]![0]
+  expect(confirmationCode).toBeTruthy()
+  await run({ 'confirm-absent': confirmationCode })
+  expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBeUndefined()
+  expect(app.create).toHaveBeenCalledOnce()
+  expect(app.remove).not.toHaveBeenCalled()
+  expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
 })

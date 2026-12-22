@@ -140,8 +140,10 @@ export async function createLarkChatTab(
     data: { chat_tabs: [urlTab(input)] },
   })
   assertOk(res, 'createChatTab')
-  const tabs = mapChatTabs(res?.data?.chat_tabs)
-  return tabs.find((t) => t.tabType === 'url' && t.url === cleanUrl)
+  const matches = res?.data?.chat_tabs?.filter(t =>
+    t.tab_type === 'url' && t.tab_content?.url?.trim() === cleanUrl) ?? []
+  if (matches.length > 1) throw new Error('飞书创建回执包含多个匹配的标签页，请核对后重试')
+  return mapChatTab(matches[0])
 }
 
 export async function updateLarkChatTab(

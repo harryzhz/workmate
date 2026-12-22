@@ -10,7 +10,6 @@ import {
   type CardActionResult,
   type LarkBotConfig,
   type LarkBotTransport,
-  type LarkChatTab,
   type LarkGroupConfig,
   type LiveTopicBoardCardItem,
 } from '@workmate/channel-lark'
@@ -23,7 +22,8 @@ import type { ChatTopicBoardRecord, TopicBoardPinnedMode } from '../storage/topi
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
 import { inspectChatTopicSurfaceState } from './topic-surface-state.js'
-import { BOARD_TICKET_DOMAIN, WORKMATE_CHAT_BOARD_PATH } from './topic-board-viewer.js'
+import { BOARD_TICKET_DOMAIN } from './topic-board-viewer.js'
+import { createBoardTab, findBoardTab, PENDING_TAB_MESSAGE, verifyMissingTab } from './topic-tab-reconciliation.js'
 import type { TopicChangeEvent, TopicService } from './topic-service.js'
 
 export const DEFAULT_BOARD_DEBOUNCE_MS = 2_000
@@ -141,25 +141,6 @@ function parseTopicBoardActionValue(value: Record<string, unknown>): ParsedBoard
   }
 }
 
-function findBoardTab(
-  tabs: readonly LarkChatTab[], chatId: string, origin: string, saved?: ChatTopicBoardRecord,
-): LarkChatTab | undefined {
-  // A tab may have been repurposed by an administrator. Never use its name alone.
-  const target = URL.parse(origin)
-  const candidates = tabs.filter((tab) => {
-    if (tab.tabType !== 'url' || !tab.url) return false
-    const link = URL.parse(tab.url)
-    if (!link || !['http:', 'https:'].includes(link.protocol) || link.username || link.password ||
-        link.pathname !== WORKMATE_CHAT_BOARD_PATH || link.searchParams.getAll('chat').length !== 1 ||
-        link.searchParams.get('chat') !== chatId) return false
-    if (link.origin === target?.origin) return true
-    // Older installations could persist the exact URL without a tab ID.
-    return tab.url === saved?.chatTabUrl && (!saved.chatTabId || saved.chatTabId === tab.tabId)
-  })
-  if (candidates.length > 1) throw new Error('群中存在多个看板链接，请核对后重试')
-  return candidates[0]
-}
-
 /**
  * Orchestrates each group's single living Feishu task board card (2s debounced
  * in-place `patch`, 13-day automatic card rolling, independent message Pin and
@@ -170,6 +151,7 @@ export class TopicBoardService {
   private readonly debounceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; botId: string }>()
   private readonly activeTasks = new Set<{ chatId: string; botId: string; ownerId: string }>()
   private readonly removals = new Set<BoardRemoval>()
+  private readonly closingTabs = new Set<string>()
   private readonly chatQueues = new Map<string, Promise<void>>()
   private readonly memberAuthCache = new Map<
     string,
@@ -864,6 +846,7 @@ export class TopicBoardService {
   syncChatTab(rawChatId: string, fallbackBotId: string): Promise<TopicChatTabSyncResult> {
     const chatId = rawChatId.trim()
     if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
+    if (this.isTabClosing(chatId)) return Promise.resolve({ ok: false, error: '正在移除群标签页，请稍后重试' })
     return this.enqueueChatTask(chatId, fallbackBotId, () => this.performSyncChatTab(chatId, fallbackBotId))
   }
 
@@ -907,25 +890,25 @@ export class TopicBoardService {
       const unavailable = interrupted()
       if (unavailable) return unavailable
       const repo = this.host.store.topicBoardRepo
+      const pending = repo.takeTabCheck(chatId)
       const tabs = await transport.listChatTabs(chatId)
       const blocked = interrupted()
       if (blocked) return blocked
       const saved = repo.getBoard(chatId)
-      const matched = findBoardTab(tabs, chatId, origin, saved)
+      const matched = findBoardTab(tabs, chatId, origin, saved, pending)
+      if (pending && !matched) return { ok: false, error: PENDING_TAB_MESSAGE }
       const fresh = matched?.url && this.isBoardTabUrlFresh(matched.url, url, chatId, nowMs)
       const target = { tabName: DEFAULT_CHAT_TAB_NAME, url: fresh ? matched.url : url, isBuiltIn: true }
       let action: TopicChatTabSyncResult['action'] = 'unchanged'
       let tab = matched
       if (!matched || !fresh || matched.tabName !== target.tabName || !matched.isBuiltIn) {
         action = matched ? 'updated' : 'created'
-        // A concurrent disable or interrupted readback still needs a cleanup target.
-        // Only the verified response below can publish an ID and successful sync time.
-        if (!saved?.chatTabId && !saved?.chatTabUrl) {
-          repo.upsertBoard({ chatId, botId: ownerBotId, chatTabUrl: target.url, updatedAtMs: nowMs })
+        if (matched && !saved?.chatTabId && !saved?.chatTabUrl) {
+          repo.upsertBoard({ chatId, botId: ownerBotId, chatTabUrl: matched.url, updatedAtMs: nowMs })
         }
         const receipt = matched
           ? await transport.updateChatTab(chatId, { ...target, tabId: matched.tabId })
-          : await transport.createChatTab(chatId, target)
+          : await createBoardTab(repo, transport, chatId, ownerBotId, target)
         const stopped = interrupted()
         if (stopped) return stopped
         // A successful write alone doesn't confirm the client's opening mode.
@@ -933,7 +916,8 @@ export class TopicBoardService {
         const changed = interrupted()
         if (changed) return changed
         const id = matched?.tabId ?? receipt?.tabId
-        tab = confirmed.find((item) => id ? item.tabId === id : item.url === target.url)
+        tab = findBoardTab(confirmed, chatId, origin, saved)
+        if (id && tab?.tabId !== id) throw new Error('飞书未确认原标签页 ID，请核对后重试')
       }
       if (!tab?.tabId || tab.tabType !== 'url' || tab.url !== target.url ||
           tab.tabName !== target.tabName || tab.isBuiltIn !== true) {
@@ -945,52 +929,99 @@ export class TopicBoardService {
       })
       return { ok: true, action, tabId: tab.tabId, url: tab.url, board }
     } catch (err) {
-      const error = `同步飞书群顶栏标签页失败（请确认应用已开通 im:chat.tabs:read 与 im:chat.tabs:write_only 权限）：${formatBoardOperationError(err)}`
+      const scopeHint = describeLarkApiError(err).code === '99991672'
+        ? '（请确认应用已开通 im:chat.tabs:read 与 im:chat.tabs:write_only 权限）' : ''
+      const error = `同步飞书群顶栏标签页失败${scopeHint}：${formatBoardOperationError(err)}`
       this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
       return { ok: false, code: 'lark_api_error', error }
     }
   }
 
-  removeChatTab(rawChatId: string, fallbackBotId = '', token?: symbol): Promise<TopicChatTabSyncResult> {
+  isTabClosing(chatId: string): boolean {
+    return this.closingTabs.has(chatId)
+  }
+
+  verifyTabCreation(chatId: string, botId: string, confirmAbsent?: string) {
+    return this.enqueueChatTask(chatId, botId, async () => {
+      const repo = this.host.store.topicBoardRepo
+      const pending = repo.takeTabCheck(chatId)
+      if (!pending) return { ok: false, error: '本群没有待核对的标签页创建记录' }
+      const transport = this.host.getTransport(botId)
+      if (!transport || !this.host.store.getGroup(botId, chatId)) {
+        return { ok: false, error: '请使用本群已绑定且在线的数字伙伴核对' }
+      }
+      const writer = { chatId, botId, transport }
+      const unavailable = this.interruptedWrite(writer)
+      if (unavailable) return unavailable
+      try {
+        const tabs = await transport.listChatTabs(chatId)
+        const blocked = this.interruptedWrite(writer)
+        if (blocked) return blocked
+        const found = findBoardTab(tabs, chatId, this.host.getAdvertisedWebOrigin(), repo.getBoard(chatId), pending)
+        if (found) return { ok: false, error: '群标签页已经可见，请重试同步或清理，不可确认未创建' }
+        return verifyMissingTab(repo, chatId, botId, transport.state.larkAppId, pending, this.nowMs(), confirmAbsent)
+      } catch (err) {
+        return { ok: false, error: `群标签页核对失败：${formatBoardOperationError(err)}` }
+      }
+    }, { route: 'cleanup' })
+  }
+
+  async removeChatTab(
+    rawChatId: string, fallbackBotId = '', intent?: symbol | 'if-unused',
+  ): Promise<TopicChatTabSyncResult> {
     const chatId = rawChatId.trim()
-    if (!chatId) return Promise.resolve({ ok: false, error: '无效的群聊 ID' })
-    return this.enqueueChatTask(chatId, fallbackBotId, async (ownerBotId) => {
-      const existing = this.host.store.topicBoardRepo.getBoard(chatId)
-      const previous = existing?.botId ? this.host.getTransport(existing.botId) : undefined
-      const transport = previous ?? this.host.getTransport(ownerBotId)
-      const nowMs = this.nowMs()
+    if (!chatId) return { ok: false, error: '无效的群聊 ID' }
+    if (this.isTabClosing(chatId)) return { ok: false, error: '正在移除群标签页，请稍后重试' }
+    // Reserve synchronously, including while queued behind an in-flight creation.
+    this.closingTabs.add(chatId)
+    try {
+      const token = typeof intent === 'symbol' ? intent : undefined
+      return await this.enqueueChatTask(chatId, fallbackBotId, ownerBotId =>
+        this.performRemoveChatTab(chatId, ownerBotId, intent, fallbackBotId), { token })
+    } finally {
+      this.closingTabs.delete(chatId)
+    }
+  }
 
-      if (!transport && (existing?.chatTabId || existing?.chatTabUrl)) {
-        return { ok: false, code: 'transport_offline', error: '飞书连接不可用，尚未移除群标签页，请稍后重试' }
-      }
-      if (transport) {
-        try {
-          const writer = { chatId, botId: previous && existing ? existing.botId : ownerBotId, transport }
-          const unavailable = this.interruptedWrite(writer)
-          if (unavailable) return unavailable
-          const tabs = await transport.listChatTabs(chatId)
-          const blocked = this.interruptedWrite(writer)
-          if (blocked) return blocked
-          const tabId = findBoardTab(tabs, chatId, this.host.getAdvertisedWebOrigin(), existing)?.tabId
-          if (tabId) {
-            await transport.deleteChatTabs(chatId, [tabId])
-            const interrupted = this.interruptedWrite(writer)
-            if (interrupted) return interrupted
-          }
-        } catch (err) {
-          const error = `移除飞书群顶栏标签页失败：${formatBoardOperationError(err)}`
-          this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
-          return { ok: false, code: 'lark_api_error', error }
+  private async performRemoveChatTab(
+    chatId: string, ownerBotId: string, intent: symbol | 'if-unused' | undefined, fallbackBotId: string,
+  ): Promise<TopicChatTabSyncResult> {
+    const repo = this.host.store.topicBoardRepo
+    const existing = repo.getBoard(chatId)
+    const previous = existing?.botId ? this.host.getTransport(existing.botId) : undefined
+    const transport = previous ?? this.host.getTransport(ownerBotId)
+    const nowMs = this.nowMs()
+    if (!transport && (existing?.chatTabId || existing?.chatTabUrl)) {
+      return { ok: false, code: 'transport_offline', error: '飞书连接不可用，尚未移除群标签页，请稍后重试' }
+    }
+    if (transport) {
+      try {
+        const writer = { chatId, botId: previous && existing ? existing.botId : ownerBotId, transport }
+        const unavailable = this.interruptedWrite(writer)
+        if (unavailable) return unavailable
+        const pending = repo.takeTabCheck(chatId)
+        const tabs = await transport.listChatTabs(chatId)
+        const blocked = this.interruptedWrite(writer)
+        if (blocked) return blocked
+        const excluded = typeof intent === 'symbol' ? fallbackBotId : undefined
+        if (intent && inspectChatTopicSurfaceState(this.host.store, chatId, excluded).anyChatTabEnabled) {
+          return { ok: true, action: 'unchanged', board: existing }
         }
+        const tab = findBoardTab(tabs, chatId, this.host.getAdvertisedWebOrigin(), existing, pending)
+        if (!tab && pending) return { ok: false, error: PENDING_TAB_MESSAGE }
+        if (tab) {
+          await transport.deleteChatTabs(chatId, [tab.tabId])
+          const interrupted = this.interruptedWrite(writer)
+          if (interrupted) return interrupted
+        }
+      } catch (err) {
+        const error = `移除飞书群顶栏标签页失败：${formatBoardOperationError(err)}`
+        repo.recordError(chatId, ownerBotId, error, nowMs)
+        return { ok: false, code: 'lark_api_error', error }
       }
-
-      const board = this.host.store.topicBoardRepo.clearBoardTab(chatId, {
-        botId: ownerBotId,
-        lastError: null,
-        updatedAtMs: nowMs,
-      })
-      return { ok: true, action: 'removed', ...(board ? { board } : {}) }
-    }, { token })
+    }
+    const board = repo.clearBoardTab(chatId, { botId: ownerBotId, lastError: null, updatedAtMs: nowMs })
+    return { ok: true, action: 'removed', ...(board ? { board } : {}) }
   }
 
   /**

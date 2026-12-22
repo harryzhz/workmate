@@ -1127,7 +1127,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(unpinBoard).toHaveBeenCalledTimes(1)
     expect(unpinBoard).toHaveBeenCalledWith('chat_solo', 'bot-1')
     expect(removeChatTab).toHaveBeenCalledTimes(1)
-    expect(removeChatTab).toHaveBeenCalledWith('chat_solo', 'bot-1')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_solo', 'bot-1', 'if-unused')
     expect(store.topicRepo.getTopic('chat_solo', 'root_solo')).toBeUndefined()
     expect(store.topicBoardRepo.getBoard('chat_solo')).toBeUndefined()
 
@@ -1312,7 +1312,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(put1.status).toBe(200)
     expect(unpinBoard).not.toHaveBeenCalled()
     expect(removeChatTab).toHaveBeenCalledTimes(1)
-    expect(removeChatTab).toHaveBeenCalledWith('chat_g', 'bot-a')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_g', 'bot-a', 'if-unused')
 
     // 2. Turning off bot-b's topicBoardEnabled -> now NO enabled bot wants the board -> unpins!
     const put2 = await dispatchLarkApiRequest(makeMockCtx(), fakeManager, {
@@ -1665,7 +1665,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(unpinBoard).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner')
     expect(unpinBoard).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner')
     expect(removeChatTab).toHaveBeenCalledTimes(2)
-    expect(removeChatTab).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner')
-    expect(removeChatTab).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner', 'if-unused')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner', 'if-unused')
   })
 })

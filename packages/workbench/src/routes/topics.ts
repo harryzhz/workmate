@@ -191,6 +191,21 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
   },
   {
     method: 'POST',
+    pattern: '/groups/:botId/:chatId/topic-tab/verify',
+    policy: 'console_admin',
+    handler: async ({ manager, params, request }) => {
+      const botId = params.botId?.trim()
+      const chatId = params.chatId?.trim()
+      const { confirmAbsent } = bodyRecord(request.body)
+      if (!botId || !chatId || (confirmAbsent !== undefined && typeof confirmAbsent !== 'string')) {
+        return ok({ ok: false, error: 'invalid_tab_verification_request' }, 400)
+      }
+      const result = await manager.topicBoard.verifyTabCreation(chatId, botId, confirmAbsent)
+      return ok(result, result.ok ? 200 : 409)
+    },
+  },
+  {
+    method: 'POST',
     pattern: '/groups/:botId/:chatId/topic-tab/sync',
     policy: 'console_admin',
     handler: async ({ manager, params, request }) => {

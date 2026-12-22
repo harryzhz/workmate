@@ -12,7 +12,7 @@ export async function removeUnusedChatTab(
   if (remaining.anyChatTabEnabled || (!board?.chatTabId && !board?.chatTabUrl)) return
   if (!service?.removeChatTab) return '看板服务不可用，群标签页尚未清理'
   try {
-    const result = await service.removeChatTab(board.chatId, botId)
+    const result = await service.removeChatTab(board.chatId, botId, 'if-unused')
     if (!result.ok) return result.error || '群标签页尚未清理'
   } catch (err) {
     return `移除群标签页失败：${formatBoardOperationError(err)}`
