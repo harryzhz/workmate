@@ -96,6 +96,7 @@ import type {
 } from './storage/collab-task-query.js'
 import { DEFAULT_COLLAB_TASK_RETENTION_MS } from './storage/collab-task-repo.js'
 import type { ChatTopicRecord } from './storage/topic-repo.js'
+import { NativeTopicService } from './topics/native-topic-service.js'
 import { TopicBoardService } from './topics/topic-board-service.js'
 import { TopicBoardViewerService } from './topics/topic-board-viewer.js'
 import { DEFAULT_PEER_COLLAB_RETENTION_MS } from './storage/peer-collab-repo.js'
@@ -160,6 +161,7 @@ export class LarkBridgeManager {
   readonly backoffCoordinator = new CrossHostBackoffCoordinator()
   readonly inbound: InboundPipeline
   readonly topics: TopicService
+  readonly nativeTopics: NativeTopicService
   readonly topicBoard: TopicBoardService
   readonly facade: AgentToolFacade
   readonly titleGuard: SessionTitleGuard
@@ -291,6 +293,7 @@ export class LarkBridgeManager {
       onChatsSynced: (_botId, chats) => {
         if (this.disposed || chats.length === 0) return
         const chatIds = chats.map((c) => c.chatId)
+        this.nativeTopics?.resume(_botId, chatIds)
         void this.collabTeamService?.refreshBindingsForChats(chatIds).catch(() => {})
         void this.peerCollab?.refreshLocalPeerOpenIdsForChats(chatIds).catch(() => {})
       },
@@ -336,6 +339,12 @@ export class LarkBridgeManager {
       isDisposed: () => this.disposed,
     })
 
+    this.nativeTopics = new NativeTopicService({
+      store, topics: this.topics,
+      isDraining: () => this.drain.isDrainingOrStopping(),
+      getTransport: (id) => this.connections.getTransport(id),
+      warn: (message) => ctx.logger.warn('[workmate][native-tasks] ' + message),
+    })
     this.topicBoard = new TopicBoardService({
       ctx,
       store,
@@ -540,6 +549,7 @@ export class LarkBridgeManager {
       triage: this.triage,
       peerCollab: this.peerCollab,
       topics: this.topics,
+      nativeTopics: this.nativeTopics,
       topicBoard: this.topicBoard,
       titleGuard: this.titleGuard,
       shutdownSignal: this.shutdownController.signal,
@@ -652,6 +662,7 @@ export class LarkBridgeManager {
       resolveMemberName: (botId: string, chatId: string, openId: string) =>
         this.facade.resolveMemberName(botId, chatId, openId),
       onInteractionPending: (input: {
+        readonly interactionId: string
         readonly sessionId: string
         readonly botId: string
         readonly chatId: string
@@ -661,6 +672,7 @@ export class LarkBridgeManager {
       }) => {
         void this.topics
           .markWaitingBySession({
+            interactionId: input.interactionId,
             sessionId: input.sessionId,
             botId: input.botId,
             chatId: input.chatId,
@@ -676,6 +688,7 @@ export class LarkBridgeManager {
           })
       },
       onInteractionSettled: (input: {
+        readonly interactionId: string
         readonly sessionId: string
         readonly botId: string
         readonly chatId: string
@@ -685,6 +698,7 @@ export class LarkBridgeManager {
       }) => {
         void this.topics
           .markActiveAfterInteractionBySession({
+            interactionId: input.interactionId,
             sessionId: input.sessionId,
             chatId: input.chatId,
             chatType: input.chatType,
@@ -1030,6 +1044,7 @@ export class LarkBridgeManager {
     this.backoffCoordinator.dispose()
     this.approvals.dispose()
     this.questions.dispose()
+    this.nativeTopics.dispose()
     this.topicBoard.dispose()
     this.topics.dispose()
     this.runtimeLimiter.dispose()

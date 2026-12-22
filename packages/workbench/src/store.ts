@@ -103,6 +103,7 @@ import {
   type PruneExpiredSessionDirsResult,
 } from './storage/session-disk-pruner.js'
 import { TelemetryRepo } from './storage/telemetry-repo.js'
+import { NativeTopicRepo } from './storage/native-topic-repo.js'
 import { TopicBoardRepo } from './storage/topic-board-repo.js'
 import { TopicRepo } from './storage/topic-repo.js'
 import { OutboundCardRepo } from './storage/outbound-card-repo.js'
@@ -136,6 +137,7 @@ export class LarkBridgeStore {
   readonly peerCollabRepo: PeerCollabRepo
   readonly collabTaskRepo: CollabTaskRepo
   readonly topicRepo: TopicRepo
+  readonly nativeTopicRepo: NativeTopicRepo
   readonly topicBoardRepo: TopicBoardRepo
   readonly outboundCardRepo: OutboundCardRepo
   readonly targetResolver: ChatTargetResolver
@@ -175,6 +177,7 @@ export class LarkBridgeStore {
     this.peerCollabRepo = new PeerCollabRepo(this.db)
     this.collabTaskRepo = new CollabTaskRepo(this.db)
     this.topicRepo = new TopicRepo(this.db)
+    this.nativeTopicRepo = new NativeTopicRepo(this.db)
     this.topicBoardRepo = new TopicBoardRepo(this.db)
     this.outboundCardRepo = new OutboundCardRepo(this.db)
     this.projector = new CockpitProjector(

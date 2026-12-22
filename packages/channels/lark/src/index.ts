@@ -686,3 +686,5 @@ export {
   type TierRoutingTierConfig,
 } from './types.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
+
+export { LarkNativeTasks, NativeTaskError, type NativeTask, type NativeTaskInput, type NativeTaskList, type NativeSection } from './native-tasks.js'

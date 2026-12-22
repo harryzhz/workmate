@@ -1,0 +1,355 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  buildFeishuThreadAppLink, LarkBotTransport, parseSlashCommand,
+  type NativeTask, type NativeTaskList, type TopicStatus,
+} from '@workmate/channel-lark'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { handleSlashCommand, type SlashCommandHost } from '../src/slash-commands.js'
+import { LarkBridgeStore } from '../src/store.js'
+import { NativeTopicService } from '../src/topics/native-topic-service.js'
+import { TopicService } from '../src/topics/topic-service.js'
+
+const chatId = 'oc_fixture'
+const anchor = 'om_fixture'
+const manager = 'maintainer'
+const peer = 'peer'
+const cleanups: (() => void)[] = []
+
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()!()
+  vi.useRealTimers()
+})
+
+interface Request {
+  url: string
+  method: string
+  data?: Record<string, unknown>
+  params?: Record<string, string>
+}
+
+// Only replace the SDK boundary. Use real commands, connection identity, events and SQLite.
+function remoteTasks() {
+  const tasks = new Map<string, NativeTask>()
+  const lists: NativeTaskList[] = []
+  const sections = [{ guid: 'default', name: '默认', is_default: true }]
+  const events: string[] = []
+  const faults = new Map<string, number | 'lost'>()
+  const after = vi.fn(async (_key: string) => {})
+  const request = vi.fn(async ({ url, method, data, params }: Request) => {
+    const path = url.replace(/^\/open-apis\/task\/v2\//, '')
+    const key = method + ' ' + path
+    events.push(key)
+    const fault = faults.get(key)
+    faults.delete(key)
+    if (typeof fault === 'number') return { code: fault, msg: 'secret upstream details' }
+    const page = (items: unknown[]) => params?.page_token
+      ? { items, has_more: false } : { items: [], has_more: true, page_token: 'last' }
+    const [, id, op] = path.split('/')
+    let result: object
+    if (key === 'POST tasklists') {
+      const guid = 'list-' + lists.length
+      const list = {
+        ...data, guid, owner: { type: 'app', id: 'app-' + manager },
+        url: 'https://applink.feishu.cn/client/todo/task_list?guid=' + guid,
+      }
+      lists.push(list)
+      result = { tasklist: list }
+    } else if (key === 'GET tasklists') result = page(lists)
+    else if (key === 'GET tasklists/list-0') result = { tasklist: lists[0] }
+    else if (key === 'GET tasklists/list-0/tasks') result = page([...tasks.values()].map(({ guid }) => ({ guid })))
+    else if (key === 'GET sections') {
+      if (params?.resource_id !== 'list-0' || params.resource_type !== 'tasklist') throw new Error('wrong list')
+      result = page(sections)
+    } else if (key === 'POST sections') {
+      const section = { guid: 'section-' + sections.length, name: String(data!.name), is_default: false }
+      sections.push(section)
+      result = { section }
+    } else if (key.startsWith('PATCH sections/')) {
+      const section = sections.find((item) => item.guid === id)!
+      Object.assign(section, data!.section)
+      result = { section }
+    } else if (key === 'POST tasks') {
+      const guid = 'task-' + tasks.size
+      const task = { ...data, guid }
+      tasks.set(guid, task)
+      result = { task }
+    } else {
+      const original = tasks.get(id!)!
+      if (!original) throw new Error('unexpected request ' + key)
+      let task = original
+      if (method === 'PATCH') task = { ...task, ...data!.task as NativeTask }
+      else if (op === 'add_tasklist') task = { ...task, tasklists: [data!] }
+      else if (op === 'remove_members') task = { ...task, members: [] }
+      else if (op === 'add_members') task = { ...task, ...data }
+      else if (method !== 'GET') throw new Error('unexpected operation')
+      tasks.set(id!, task)
+      result = { task }
+    }
+    await after(key)
+    if (fault === 'lost') throw new Error('request timed out')
+    return { code: 0, data: structuredClone(result) }
+  })
+  return { request, tasks, lists, sections, events, faults, after }
+}
+
+function setup() {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const dir = mkdtempSync(join(tmpdir(), 'native-tasks-'))
+  const remote = remoteTasks()
+  let close: (() => void) | undefined
+  cleanups.push(() => { close?.(); rmSync(dir, { recursive: true, force: true }) })
+  function start() {
+    close?.()
+    const store = new LarkBridgeStore(dir)
+    const ctx = { logger: { warn: vi.fn() } } as unknown as Context
+    const transports = new Map<string, LarkBotTransport>()
+    function connect(id: string) {
+      const bot = store.getBot(id)!
+      store.mergeDiscoveredChats(id, [{ chatId, name: 'fixture', botId: id, botName: id, larkAppId: bot.larkAppId }])
+      const transport = new LarkBotTransport(bot, { onMessage: async () => {} })
+      Object.defineProperty(transport, 'client', { value: { request: remote.request } })
+      transports.set(id, transport)
+    }
+    for (const id of [manager, peer]) {
+      if (!store.getBot(id)) {
+        store.upsertBot({
+          id, name: id, larkAppId: 'app-' + id, larkAppSecret: 'fixture',
+          defaultWorkingDir: dir, topicStatusReaction: false, adminUsers: ['admin'],
+        })
+        store.upsertGroup({ chatId, botId: id, enabled: true, topicBoardEnabled: 'off' })
+      }
+      connect(id)
+    }
+    const getTransport = (id: string) => transports.get(id)
+    const topics = new TopicService({ ctx, store, getTransport: () => undefined })
+    const nativeTopics = new NativeTopicService({ store, topics, getTransport, warn: vi.fn() })
+    const host = { store, topics, nativeTopics, ctx } as unknown as SlashCommandHost
+    const command = async (args = 'native', botId = manager, sender = 'admin', type: 'user' | 'bot' = 'user') => {
+      const reply = vi.fn(async (_text: string) => {})
+      await handleSlashCommand(host, {
+        bot: store.getBot(botId)!, chatId, chatType: 'group', senderOpenId: sender, senderType: type,
+        messageId: 'command', command: parseSlashCommand('/tasks ' + args)!,
+        routeKey: 'fixture:thread', workingDir: dir, workspaceName: 'fixture', reply,
+      })
+      return reply.mock.calls[0]![0]
+    }
+    const seed = (topicAnchor = anchor, status: TopicStatus = 'active', threadId = 'omt_' + topicAnchor) =>
+      store.topicRepo.upsertTopic({
+        chatId, topicAnchor, rootMessageId: topicAnchor, ownerBotId: peer, title: '交付 ' + topicAnchor,
+        status, threadId, latestSessionId: 'private-session', creatorName: 'private-name',
+      })
+    const rename = (rawTitle: string) => topics.renameTopic({ chatId, topicAnchor: anchor, botId: peer, rawTitle })
+    close = () => { nativeTopics.dispose(); topics.dispose(); store.close() }
+    return { ...remote, nativeTopics, store, topics, seed, command, connect, rename, restart: start }
+  }
+  return start()
+}
+
+const flush = () => vi.advanceTimersByTimeAsync(600)
+const target = { chatId, topicAnchor: anchor, botId: peer }
+
+describe('native Feishu task lists', () => {
+  it('requires explicit human admin opt-in and leaves other groups out of the initial import', async () => {
+    const app = setup()
+    app.seed()
+    app.store.topicRepo.upsertTopic({ chatId: 'another', topicAnchor: anchor, ownerBotId: peer, title: 'private-title' })
+    app.rename('新标题 https://example.invalid/?ticket=hidden')
+    expect(await app.command('native', manager, 'visitor')).toContain('管理员')
+    expect(await app.command('native', manager, 'admin', 'bot')).toContain('人类管理员')
+    await flush()
+    expect(app.request).not.toHaveBeenCalled()
+    const messages = await Promise.all([app.command(), app.command('native', peer)])
+    expect(messages[0]).toContain('群顶')
+    expect(messages[0]).toContain('https://applink.feishu.cn/client/todo/task_list?guid=list-0')
+    expect(messages[1]).toBe(messages[0])
+    expect(app.lists).toHaveLength(1)
+    expect(app.lists[0]?.members).toEqual([{ type: 'chat', id: chatId, role: 'viewer' }])
+    expect(app.sections.map((s) => s.name)).toEqual(['进行中', '待确认', '已完成'])
+    expect(app.tasks.size).toBe(1)
+    expect(app.tasks.get('task-0')).toMatchObject({
+      summary: '新标题 [链接已隐藏]', completed_at: '0',
+      members: [{ type: 'app', id: 'app-peer', role: 'assignee' }],
+      origin: { href: { url: buildFeishuThreadAppLink(chatId, 'omt_' + anchor) } },
+      tasklists: [{ tasklist_guid: 'list-0', section_guid: 'default' }],
+    })
+    expect(JSON.stringify(app.request.mock.calls)).not.toMatch(/hidden|private-|ticket=/)
+    expect(await app.restart().command('native', peer)).toBe(messages[0])
+    expect(app.lists).toHaveLength(1)
+    expect(app.tasks.size).toBe(1)
+  })
+
+  it('updates title, waiting, completion and reopen on the same task, then stops across restarts', async () => {
+    const app = setup()
+    app.seed()
+    await app.command()
+    const wait = { chatId, chatType: 'group', sessionId: 'private-session', interactionId: 'question', replyToMessageId: anchor }
+    app.rename('修订标题')
+    await app.topics.markWaitingBySession({ ...wait, reason: 'ask_user' })
+    await flush()
+    expect(app.tasks.get('task-0')).toMatchObject({
+      summary: '修订标题', tasklists: [{ section_guid: 'section-1' }], completed_at: '0',
+    })
+    const done = await app.topics.markDone(target)
+    await app.topics.markActiveAfterInteractionBySession(wait)
+    await flush()
+    expect(app.tasks.get('task-0')).toMatchObject({
+      completed_at: String(done!.closedAtMs), tasklists: [{ section_guid: 'section-2' }],
+    })
+    await app.topics.reopenTopic(target)
+    await flush()
+    expect(app.tasks.get('task-0')).toMatchObject({ completed_at: '0', tasklists: [{ section_guid: 'default' }] })
+    expect(await app.command('native off', peer)).toContain('保留')
+    const before = app.events.length
+    app.rename('停用后')
+    await app.topics.markDone(target)
+    const reloaded = app.restart()
+    reloaded.nativeTopics.resume(manager, [chatId])
+    reloaded.rename('重启后')
+    await flush()
+    expect(app.events).toHaveLength(before)
+    await reloaded.command()
+    expect(app.tasks.get('task-0')?.summary).toBe('重启后')
+    expect(app.tasks.size).toBe(1)
+  })
+
+  it('resumes bounded batches past the card limit and omits unavailable thread links', async () => {
+    const app = setup()
+    for (let i = 0; i < 24; i++) app.seed('item-' + i, i === 0 ? 'done' : 'active', '')
+    expect(await app.command()).toContain('待同步')
+    expect(app.tasks.size).toBe(10)
+    const reloaded = app.restart()
+    reloaded.nativeTopics.resume(manager, [chatId])
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(app.tasks.size).toBe(24)
+    expect([...app.tasks.values()].every((t) => !t.origin)).toBe(true)
+    expect([...app.tasks.values()].filter((t) => t.completed_at !== '0')).toHaveLength(1)
+  })
+
+  it.each(['POST tasklists', 'POST tasks', 'POST sections'])('recovers a lost %s receipt after restart without duplication', async (key) => {
+    const app = setup()
+    app.seed()
+    app.faults.set(key, 'lost')
+    expect(await app.command()).toContain('未完成')
+    expect(await app.restart().command()).toContain('已同步')
+    expect(app.lists).toHaveLength(1)
+    expect(app.tasks.size).toBe(1)
+    expect(app.sections).toHaveLength(3)
+  })
+
+  it('does not replace an inaccessible list or write to a list shared with another group', async () => {
+    const app = setup()
+    app.seed()
+    app.faults.set('POST tasklists', 99991672)
+    expect(await app.command()).toContain('task:tasklist:write')
+    expect(await app.command()).toContain('已同步')
+    app.faults.set('GET tasklists/list-0', 1470403)
+    expect(await app.command()).toContain('恢复访问权限')
+    app.lists[0] = { ...app.lists[0], members: [{ id: 'elsewhere', type: 'chat', role: 'viewer' }] }
+    app.rename('不得外发')
+    const count = app.events.length
+    await flush()
+    expect(await app.command()).toContain('只读权限')
+    expect(app.events.slice(count)).toEqual(['GET tasklists/list-0', 'GET tasklists/list-0'])
+    expect(app.lists).toHaveLength(1)
+  })
+
+  it.each(['list_guid', 'enabled', 'task_guid'])('surfaces SQLite %s failure and reuses the remote object on retry', async (column) => {
+    const app = setup()
+    app.seed()
+    const table = column === 'task_guid' ? 'native_topic_tasks' : 'native_topic_lists'
+    app.store.db.exec('CREATE TRIGGER deny_write BEFORE UPDATE OF ' + column + ' ON ' + table +
+      " BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+    expect(await app.command()).toContain('本地保存')
+    app.store.db.exec('DROP TRIGGER deny_write')
+    expect(await app.command()).toContain('已同步')
+    expect(app.lists).toHaveLength(1)
+    expect(app.tasks.size).toBe(1)
+  })
+
+  it.each(['off', 'left', 'switch', 'reconnect'])('prevents the next write after %s during an in-flight read', async (action) => {
+    const app = setup()
+    app.seed()
+    await app.command()
+    app.rename('过期更新')
+    app.after.mockImplementation(async (key) => {
+      if (key !== 'GET tasks/task-0') return
+      if (action === 'off') await app.command('native off')
+      if (action === 'left') app.store.mergeDiscoveredChats(manager, [])
+      if (action === 'switch') app.store.upsertBot({ ...app.store.getBot(manager), larkAppId: 'switched' })
+      if (action === 'reconnect') app.connect(manager)
+    })
+    expect(await app.command()).not.toContain('已同步')
+    expect(app.tasks.get('task-0')?.summary).not.toBe('过期更新')
+    expect(app.events.at(-1)).toBe('GET tasks/task-0')
+    if (action === 'switch' || action === 'off') expect(app.store.nativeTopicRepo.get(chatId)?.enabled).toBe(0)
+  })
+
+  it('keeps a new revision arriving during a patch and retries a partial failure in place', async () => {
+    const app = setup()
+    app.seed()
+    await app.command()
+    app.rename('首次更新')
+    app.after.mockImplementation(async (key) => {
+      if (key === 'PATCH tasks/task-0') app.rename('最新更新')
+    })
+    await flush()
+    app.after.mockReset()
+    await flush()
+    expect(app.tasks.get('task-0')?.summary).toBe('最新更新')
+    await app.topics.markDone(target)
+    app.faults.set('POST tasks/task-0/add_tasklist', 1470403)
+    expect(await app.command()).toContain('未完成')
+    expect(await app.command()).toContain('已同步')
+    expect(app.tasks.get('task-0')?.tasklists?.[0]?.section_guid).toBe('section-2')
+    expect(app.tasks.size).toBe(1)
+  })
+
+  it('retains a delayed create receipt when stopped and never starts a second list', async () => {
+    const app = setup()
+    app.seed()
+    app.after.mockImplementationOnce(async () => { await app.command('native off') })
+    expect(await app.command()).toContain('已停止')
+    expect(app.events).toEqual(['POST tasklists'])
+    expect(app.store.nativeTopicRepo.get(chatId)).toMatchObject({ enabled: 0, list_guid: 'list-0' })
+    expect(await app.restart().command()).toContain('已同步')
+    expect(app.lists).toHaveLength(1)
+  })
+
+  it('updates the real owner and a late thread link and stops on unexpected recipients', async () => {
+    const app = setup()
+    app.seed(anchor, 'active', '')
+    await app.command()
+    app.store.topicRepo.updateOwnerBotId(chatId, anchor, manager)
+    app.store.topicRepo.upsertTopic({ ...target, ownerBotId: manager, threadId: 'omt_late' })
+    expect(await app.command()).toContain('已同步')
+    expect(app.tasks.get('task-0')).toMatchObject({
+      members: [{ type: 'app', role: 'assignee', id: 'app-' + manager }],
+      description: buildFeishuThreadAppLink(chatId, 'omt_late'),
+    })
+    app.tasks.set('task-0', { ...app.tasks.get('task-0'), members: [{ type: 'user', role: 'follower', id: 'unexpected' }] })
+    app.rename('不可分享')
+    expect(await app.command()).toContain('额外成员')
+    expect(app.tasks.get('task-0')?.summary).not.toBe('不可分享')
+  })
+
+  it('keeps a failed task pending across restart until membership and access are restored', async () => {
+    const app = setup()
+    app.seed()
+    app.faults.set('POST tasks', 1470403)
+    expect(await app.command()).toContain('未完成')
+    const reloaded = app.restart()
+    reloaded.store.mergeDiscoveredChats(manager, [])
+    reloaded.nativeTopics.resume(peer, [chatId])
+    await flush()
+    expect(app.tasks.size).toBe(0)
+    reloaded.connect(manager)
+    reloaded.nativeTopics.resume(manager, [chatId])
+    await flush()
+    expect(app.tasks.size).toBe(1)
+    expect(app.lists).toHaveLength(1)
+  })
+
+})

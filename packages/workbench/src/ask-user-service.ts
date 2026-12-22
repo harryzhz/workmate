@@ -290,6 +290,19 @@ export class FeishuAskUserService {
       ...(rejectForeground ? { rejectForeground } : {}),
     }
     this.pending.set(questionId, record)
+    if (resolved.origin.chatId) {
+      this.host.onInteractionPending?.({
+        interactionId: questionId,
+        sessionId: cleanSid,
+        botId: resolved.bot.id,
+        chatId: resolved.origin.chatId,
+        chatType: resolved.origin.chatType,
+        ...(resolved.origin.replyToMessageId
+          ? { replyToMessageId: resolved.origin.replyToMessageId }
+          : {}),
+        kind: 'ask_user',
+      })
+    }
     this.host.onHumanWaitChanged?.({
       sessionId: cleanSid,
       interactionId: questionId,
@@ -379,18 +392,6 @@ export class FeishuAskUserService {
           cleanSid,
           `交互提问待回复 [${input.questions.length}题]：${preview}`,
         )
-        if (!record.settled && !this.disposed && resolved.origin.chatId) {
-          this.host.onInteractionPending?.({
-            sessionId: cleanSid,
-            botId: resolved.bot.id,
-            chatId: resolved.origin.chatId,
-            chatType: resolved.origin.chatType,
-            ...(resolved.origin.replyToMessageId
-              ? { replyToMessageId: resolved.origin.replyToMessageId }
-              : {}),
-            kind: 'ask_user',
-          })
-        }
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err)
@@ -764,6 +765,7 @@ export class FeishuAskUserService {
 
     if (!this.disposed && record.view.chatId) {
       this.host.onInteractionSettled?.({
+        interactionId: questionId,
         sessionId: record.view.sessionId,
         botId: record.bot.id,
         chatId: record.view.chatId,
