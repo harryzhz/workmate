@@ -1062,19 +1062,38 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
     }
   })
 
-  it.each(['coordinator', 'member'])('guides the managed %s only on public turns, including a final follow-up', async (role) => {
+  it.each([
+    { coordinator: 'self', target: '当前回复伙伴「Alpha」' },
+    { coordinator: 'peer', target: '主控「Beta」' },
+    { coordinator: 'disabled', target: '当前回复伙伴「Alpha」' },
+    { coordinator: 'absent', target: '当前回复伙伴「Alpha」' },
+    { coordinator: 'offline', target: '当前回复伙伴「Alpha」' },
+    { coordinator: 'group-disabled', target: '当前回复伙伴「Alpha」' },
+  ])('guides managed public turns with coordinator: $coordinator', async ({ coordinator, target }) => {
     const store = createTempStore()
     try {
-      const bot = store.upsertBot(makeBot('bot-a', 'Alpha', 'cli_a'))
+      const bot = store.upsertBot({
+        ...makeBot('bot-a', 'Alpha', 'cli_a'),
+        mentionTriggerMode: 'mention_only',
+      })
       const peer = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+      const third = store.upsertBot(makeBot('bot-c', 'Gamma', 'cli_c'))
       const chatId = 'oc_team'
-      for (const member of [bot, peer]) {
+      for (const member of coordinator === 'absent' ? [bot, peer] : [bot, peer, third]) {
         store.mergeDiscoveredChats(member.id, [
           { botId: member.id, botName: member.name, larkAppId: member.larkAppId, chatId, name: '协作群' },
         ])
       }
+      if (coordinator === 'group-disabled') {
+        store.upsertGroup({ botId: third.id, chatId, enabled: false })
+      }
       const ctx = { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never
-      const connections = { listBotStatuses: () => [] } as never
+      const connections = {
+        listBotStatuses: () => [
+          { botId: peer.id, connected: true },
+          { botId: third.id, connected: coordinator !== 'offline' },
+        ],
+      } as never
       const peerCollab = new PeerCollabService({
         ctx,
         store,
@@ -1102,6 +1121,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
           decision,
           traceId: 'tr_test',
           mediaCache: new InboundMediaCache(),
+          cancelController: new AbortController(),
           activeTurn: { settled: false } as never,
         }
       }
@@ -1116,24 +1136,26 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         id: 'team_review',
         name: '复核小队',
         maxHops: 3,
-        coordinatorMemberId: role === 'coordinator' ? 'lead' : 'review',
+        coordinatorMemberId: coordinator === 'self' ? 'lead' : coordinator === 'peer' ? 'review' : 'other',
         members: [
           { memberId: 'lead', botId: bot.id, roleName: 'Alpha' },
           { memberId: 'review', botId: peer.id, roleName: 'Beta' },
+          { memberId: 'other', botId: third.id, roleName: 'Gamma' },
         ],
       })
       store.upsertCollabTeamBinding({
         chatId,
         teamId: 'team_review',
         enabled: true,
-        resolvedPeerOpenIds: { [bot.id]: { [peer.id]: 'ou_beta' } },
+        memberOverrides: coordinator === 'disabled' ? { other: { enabled: false } } : {},
+        resolvedPeerOpenIds: { [bot.id]: { [peer.id]: 'ou_beta', [third.id]: 'ou_gamma' } },
       })
       const initial = route(0, true)
       const middle = route(1)
       const last = route(2)
       const firstText = await render([initial], true)
       const middleText = await render([middle], false)
-      expect(firstText).toContain(`<collab_peers role="${role}"`)
+      expect(firstText).toContain(`<collab_peers role="${coordinator === 'self' ? 'coordinator' : 'member'}"`)
       expect(middleText).toContain('协作伙伴：')
       expect(middleText).not.toContain('<collab_peers')
       expect(middleText).not.toContain('继续接力')
@@ -1143,15 +1165,40 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         expect(text.match(/小队暂停/g)).toHaveLength(1)
         expect(text).toMatch(/仅确需人介入.*第一句.*谁.*哪里.*原因、完成标准/)
         expect(text).toMatch(/选项、影响、推荐及理由.*不在群里索要密钥/)
-        expect(text).toMatch(/已送达且有效的原卡.*不重问.*审批超时未授权/)
+        expect(text).toMatch(/有效的原卡.*提交.*不重问、不另要点名或文字.*审批超时未授权/)
+        expect(text).toMatch(/无有效原卡.*补资料.*原话题输入 @.*选中当前回复伙伴「Alpha」.*同一条消息.*不代为点名/)
         expect(text).toMatch(/内部可解决.*已完成.*不要人确认/)
       }
       for (const text of [lastFirst, lastFollowup]) {
         expect(text).toContain('final_round="true"')
-        expect(text).toMatch(/本话题提及主控并回复.*继续.*剩余任务.*直接复制/)
+        expect(text).toContain(`仅当只差继续接力，首句请发起人在原话题输入 @，从列表选中${target}`)
+        expect(text).toMatch(/「继续」开头.*剩余任务.*可复制/)
+        expect(text.includes('由你本人接收和跟进')).toBe(coordinator !== 'peer' && coordinator !== 'self')
+        if (coordinator === 'disabled' || coordinator === 'absent') {
+          expect(text).not.toMatch(/Gamma|提及主控|选中主控/)
+        }
+        expect(text).not.toMatch(/主控[：「]Gamma|选中主控「Gamma」/)
         expect(text).toContain('继续不等于授权')
         expect(text).not.toMatch(/协作伙伴：|协作指引：|handoff --to|礼貌性互回|确认拍板/)
       }
+      const replay = { ...middle, activeTurn: { peerCollabFinalRound: true } as never }
+      const recoveredText = await render([replay], false)
+      expect(recoveredText).toContain('禁止继续交棒')
+      expect(recoveredText).not.toMatch(/handoff --to|礼貌性互回/)
+      const supplement = (mention: boolean) => decideLarkRouting(bot, makeInboundMsg({
+        senderType: 'user',
+        senderOpenId: 'ou_human',
+        text: mention ? '@_user_1 2026-12' : '2026-12',
+        mentions: mention ? initial.msg.mentions : [],
+      }), {
+        groupConfig: store.getEffectiveGroup(bot.id, chatId),
+        hasActiveSessionForRoute: () => true,
+        getRouteTrigger: () => 'peer-collab',
+      })
+      expect(supplement(false)).toMatchObject({ action: 'ignore', reason: 'no_matching_rule' })
+      expect(supplement(true)).toMatchObject({
+        action: 'agent', trigger: 'mention', routeKey: middle.decision.routeKey, userText: '2026-12',
+      })
       const privateTurn = { ...initial, msg: { ...initial.msg, chatType: 'p2p' as const } }
       expect(await render([privateTurn], true)).not.toContain('小队暂停')
       const ask = { ...initial, decision: { ...initial.decision, trigger: 'peer-ask' as const } }

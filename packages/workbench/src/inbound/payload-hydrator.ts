@@ -1,11 +1,14 @@
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import {
+  PEER_COLLAB_FINAL_ROUND_GUIDANCE,
   buildAttachedRecentContextImageSummaries,
   composeCoalescedUserText,
   composeCollabPeersFollowupNote,
   composeCollabPeersReminder,
   composeLarkContextReminder,
+  composeMultiMentionCoordinatorReminder,
+  composePeerCollabTurnReminder,
   composeProactiveSessionReminder,
   composeRouterHandoffReminder,
   composeTurnPrompt,
@@ -33,6 +36,35 @@ import { composeDebouncedListenerUserText } from './turn-state-registry.js'
 const TRIAGE_HISTORY_BACKFILL_TIMEOUT_MS = 1_200
 const MAX_BATCH_IMAGES = 10
 const MAX_TRACKED_SESSIONS = 1_000
+
+function collectBatchReminders(items: readonly QueuedWorkerTurnItem[], effectiveDecision: AgentDecision) {
+  const finalTurn = effectiveDecision.peerCollab?.finalRound
+    ? effectiveDecision.peerCollab
+    : items.find((item) => item.decision.peerCollab?.finalRound)?.decision.peerCollab
+  const isFinalCollabRound = Boolean(
+    finalTurn || items.some((item) => item.activeTurn?.peerCollabFinalRound),
+  )
+  const staticListenerReminders = new Set<string>()
+  const dynamicTurnReminders = new Set<string>()
+  for (const { decision } of items) {
+    for (const reminder of decision.turnReminders) {
+      if (isFinalCollabRound && reminder.startsWith('<peer_collab ')) continue
+      if (reminder.trimStart().startsWith('<listener')) staticListenerReminders.add(reminder)
+      else dynamicTurnReminders.add(reminder)
+    }
+    if (decision.coMentionedPeers?.length) {
+      dynamicTurnReminders.add(
+        composeMultiMentionCoordinatorReminder(decision.coMentionedPeers, isFinalCollabRound),
+      )
+    }
+  }
+  if (isFinalCollabRound) {
+    dynamicTurnReminders.add(
+      finalTurn ? composePeerCollabTurnReminder(finalTurn) : PEER_COLLAB_FINAL_ROUND_GUIDANCE,
+    )
+  }
+  return { isFinalCollabRound, staticListenerReminders, dynamicTurnReminders }
+}
 
 export function collectSessionInjectedMessageIds(session?: Session): Set<string> {
   const ids = new Set<string>()
@@ -543,31 +575,8 @@ export class InboundPayloadHydrator {
           earlierBatchMessageIds.has(primary.msg.parentId)),
     )
 
-    const isFinalCollabRound = Boolean(
-      effectiveDecision.peerCollab?.finalRound ||
-        items.some((item) => item.decision.peerCollab?.finalRound),
-    )
-    const seenTurnReminders = new Set<string>()
-    const staticListenerReminders: string[] = []
-    const dynamicTurnReminders: string[] = []
-    for (const item of items) {
-      for (const reminder of item.decision.turnReminders) {
-        if (seenTurnReminders.has(reminder)) continue
-        if (
-          isFinalCollabRound &&
-          !item.decision.peerCollab?.finalRound &&
-          reminder.startsWith('<peer_collab ')
-        ) {
-          continue
-        }
-        seenTurnReminders.add(reminder)
-        if (reminder.trimStart().startsWith('<listener')) {
-          staticListenerReminders.push(reminder)
-        } else {
-          dynamicTurnReminders.push(reminder)
-        }
-      }
-    }
+    const { isFinalCollabRound, staticListenerReminders, dynamicTurnReminders } =
+      collectBatchReminders(items, effectiveDecision)
 
     const collabHints = this.resolveCollabPromptHints({
       botId: bot.id,
@@ -598,7 +607,7 @@ export class InboundPayloadHydrator {
     if (collabHints.firstTurnReminder) {
       reminders.push(collabHints.firstTurnReminder)
     }
-    if (isNewSession && staticListenerReminders.length > 0) {
+    if (isNewSession && staticListenerReminders.size > 0) {
       reminders.push(...staticListenerReminders)
     }
     if (isNewSession) {
@@ -767,12 +776,10 @@ export class InboundPayloadHydrator {
       }),
     )
 
-    if (!isNewSession && staticListenerReminders.length > 0) {
+    if (!isNewSession && staticListenerReminders.size > 0) {
       reminders.push(...staticListenerReminders)
     }
-    if (dynamicTurnReminders.length > 0) {
-      reminders.push(...dynamicTurnReminders)
-    }
+    reminders.push(...dynamicTurnReminders)
 
     const combinedUserText =
       items.length === 1

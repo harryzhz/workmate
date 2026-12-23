@@ -3,6 +3,7 @@ import {
   DEFAULT_GROUP_COLLAB_CONFIG,
   countPriorPeerCollabHops,
   findLastHumanSenderInHistory,
+  isGroupEnabled,
   type CollabPeerRosterEntry,
   type CollabPeerRosterSnapshot,
   type GroupCollabCandidate,
@@ -468,6 +469,12 @@ export class PeerCollabService
     return { collab, peers, teamManaged: resolved?.inspection.managed === true }
   }
 
+  private canReceiveTeamMention(peer: ResolvedCollabPeer, chatId: string): boolean {
+    if (!peer.localBotId || !peer.connected) return false
+    const bot = this.host.store.getBot(peer.localBotId)
+    return Boolean(bot?.enabled && isGroupEnabled(bot, this.host.store.getGroup(bot.id, chatId)))
+  }
+
   resolvePromptCollabRoster(input: {
     readonly botId: string
     readonly chatId: string
@@ -496,10 +503,10 @@ export class PeerCollabService
       coordOpenId &&
         ((selfOpenId && coordOpenId === selfOpenId) || coordOpenId === `local:${input.botId}`),
     )
-    const coordPeer =
-      coordOpenId && !isSelfCoordinator
-        ? filteredPeers.find((p) => p.openId === coordOpenId)
-        : undefined
+    const coordPeer = filteredPeers.find(
+      (peer) => !isSelfCoordinator && peer.openId === coordOpenId &&
+        (!teamManaged || this.canReceiveTeamMention(peer, input.chatId)),
+    )
     const rosterEntries: CollabPeerRosterEntry[] = filteredPeers.map((p) => ({
       name: p.name,
       openId: p.openId,
@@ -508,12 +515,13 @@ export class PeerCollabService
       mode: p.mode,
       allowHandoff: p.allowHandoff,
       allowAsk: p.allowAsk,
-      ...(coordOpenId && p.openId === coordOpenId ? { isCoordinator: true } : {}),
+      ...(p === coordPeer ? { isCoordinator: true } : {}),
     }))
 
     return {
       peers: rosterEntries,
       teamManaged,
+      ...(teamManaged && selfBot?.name ? { selfName: selfBot.name } : {}),
       selfRole: isSelfCoordinator ? 'coordinator' : 'member',
       ...(coordPeer ? { coordinatorName: coordPeer.name } : {}),
       maxHops: collab.maxHops,

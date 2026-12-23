@@ -382,13 +382,16 @@ export function resolveMultiMentionCoordinator(input: {
 
 export function composeMultiMentionCoordinatorReminder(
   coMentionedPeers: readonly { readonly openId: string; readonly name: string }[],
+  finalRound = false,
 ): string {
   if (coMentionedPeers.length === 0) return ''
   const names = coMentionedPeers.map((p) => p.name || p.openId).join('、')
   return [
     '<peer_collab_coordinator>',
     `本消息同时提及了协作伙伴（${names}）。你已作为本轮主控伙伴优先发言，其他同机伙伴已退让等待，不会重复抢答。`,
-    '请先给出你的分析、框架或结论；需要其他伙伴补充、评审或接力执行时，在结束本轮前调用 `workmate peer handoff --to <伙伴> --summary "<摘要>"`（切勿在正文手写多个 @ 触发并发）。',
+    finalRound
+      ? '请一并回应用户的问题，汇总各伙伴已完成和剩余的工作。'
+      : '请先给出你的分析、框架或结论；需要其他伙伴补充、评审或接力执行时，在结束本轮前调用 `workmate peer handoff --to <伙伴> --summary "<摘要>"`（切勿在正文手写多个 @ 触发并发）。',
     '</peer_collab_coordinator>',
   ].join('\n')
 }
@@ -469,15 +472,24 @@ type CollabPromptInput = CollabPeerRosterSnapshot & { readonly finalRound?: bool
 
 function teamHumanActionNote(input: CollabPromptInput): string {
   if (!input.teamManaged) return ''
+  const selfName = input.selfName?.trim()
+  const self = selfName ? `当前回复伙伴「${selfName}」` : '当前回复伙伴'
+  const select = '在原话题输入 @，从列表选中'
   const rules = [
     '小队暂停：仅确需人介入时，公开回复或交互卡第一句就说清请谁到哪里对什么做什么，或给出可复制的回复；再说明原因、完成标准和谁接着做什么。身份不明只称发起人或相应负责人，别把上游机器人当人。',
     '同批问题一次问清。决策优先用提问卡，列选项、影响、推荐及理由；操作给入口和步骤，只要最少回执或资料，不在群里索要密钥。',
-    '已送达且有效的原卡（含普通提问等待超时）优先：指出哪张卡、选什么或填什么并提交，不重问、不另要文字。未送达或失效只给可行路径；审批超时未授权，不代批、不默认授权，不编造链接或承诺自动恢复。',
+    '已送达且有效的原卡（含普通提问等待超时）只引导在原卡选择或填写并提交，说清哪张卡和内容，不重问、不另要点名或文字。未送达或失效只给可行路径；审批超时未授权，不代批、不默认授权，不编造链接或承诺自动恢复。',
+    `无有效原卡且确需文字回复（含补资料、选择或回执），首句请对方${select}${self}，在同一条消息中发所需内容。仅发文字可能收不到；只写操作步骤和名字，不代为点名机器人。`,
     '内部可解决、等待 CI、已完成、纯致谢或用户叫停时，不要人确认、传话或续接。',
   ]
   if (input.finalRound) {
+    const coordinator = input.coordinatorName?.trim()
+    const target = coordinator ? `主控「${coordinator}」` : self
+    if (input.selfRole === 'member' && !coordinator) {
+      rules.push('本轮无可接收的主控，以此为准，不沿用历史分工。需要续接时由你本人接收和跟进，后续安排用「我」说明，不要提主控或让其他人转达。')
+    }
     rules.push(
-      '仅当只差继续接力，首句请发起人在本话题提及主控并回复一句以「继续」开头、写明剩余任务的具体原话，供直接复制；再说明已达上限和下一步。继续不等于授权其他操作。',
+      `仅当只差继续接力，首句请发起人${select}${target}，并给出同条发送、以「继续」开头且写明剩余任务的可复制原话；再说明已达上限和下一步。继续不等于授权其他操作。`,
     )
   }
   return rules.join('')

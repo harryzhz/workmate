@@ -36,6 +36,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 4_000): Promise<v
 interface ControllableLiveTurn {
   readonly sessionId: string
   readonly turn: number
+  readonly prompt: string
   readonly complete: (finalText: string) => void
 }
 
@@ -101,6 +102,7 @@ function createBridgeTestHost() {
         liveTurns.push({
           sessionId,
           turn,
+          prompt: userMsg.content?.map((block) => block.text ?? '').join('') ?? '',
           complete: (finalText: string) => {
             emitEvent(session, {
               type: 'assistant/message',
@@ -204,6 +206,101 @@ function makeMockTransport(botOpenId: string) {
   } as unknown as LarkBotTransport
   return { transport, sentReplies }
 }
+
+function createQueuedTeam(maxHops: number) {
+  const dataDir = makeTempDir()
+  const { ctx, liveTurns } = createBridgeTestHost()
+  const store = new LarkBridgeStore(dataDir)
+  const manager = new LarkBridgeManager(ctx, {
+    dataDir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 200,
+    autoInstallCliAndSkill: false, enableInstanceLock: false,
+  }, store)
+  const chatId = 'oc_team'
+  const members = ['Alpha', 'Beta'].map((name) => {
+    const id = name.toLowerCase()
+    const bot = store.upsertBot({
+      id, name, larkAppId: `cli_${id}`, larkAppSecret: `sec_${id}`, defaultWorkingDir: dataDir,
+      groupAccessMode: 'all_joined', groupSessionMode: 'chat',
+      router: { enabled: true, scope: 'passive_only', coalesceQueuedMessages: true },
+    })
+    store.mergeDiscoveredChats(id, [{ botId: id, botName: name, larkAppId: bot.larkAppId, chatId, name: 'Team' }])
+    const { transport } = makeMockTransport(`ou_${id}`)
+    manager.connections.transports.set(id, { config: bot, transport })
+    return { memberId: id, botId: id, roleName: name }
+  })
+  store.upsertCollabTeam({ id: 'team', name: 'Team', members, coordinatorMemberId: 'alpha', maxHops })
+  store.upsertCollabTeamBinding({
+    teamId: 'team', chatId, enabled: true, resolvedPeerOpenIds: { alpha: { beta: 'ou_beta' } },
+  })
+  const transport = manager.connections.getTransport('alpha')!
+  const send = (kind: 'busy' | 'human' | 'peer') => {
+    const mentions = [{ key: '@_user_1', openId: 'ou_alpha', name: 'Alpha' }]
+    if (kind === 'human') mentions.push({ key: '@_user_2', openId: 'ou_beta', name: 'Beta' })
+    const text = {
+      busy: '@_user_1 开始核对',
+      human: '@_user_1 @_user_2 请说明缺失的行数',
+      peer: '@_user_1 字段已复核',
+    }[kind]
+    return manager.inbound.handleInbound('alpha', transport, {
+      botId: 'alpha', larkAppId: 'cli_alpha', botOpenId: 'ou_alpha', messageId: `om_${kind}`,
+      chatId, chatType: 'group', msgType: 'text', rootId: 'om_root', threadId: 'omt_team',
+      senderType: kind === 'peer' ? 'bot' : 'user', senderOpenId: kind === 'peer' ? 'ou_beta' : 'ou_user',
+      localBusSynthetic: kind === 'peer', text, rawContent: '{}', mentions, imageKeys: [], createTimeMs: Date.now(),
+    })
+  }
+  return { manager, store, liveTurns, send }
+}
+
+describe('coalesced human multi-mention and peer handoff', () => {
+  it.each([
+    { humanFirst: true, firstTurn: true, maxHops: 1 },
+    { humanFirst: false, firstTurn: true, maxHops: 1 },
+    { humanFirst: true, firstTurn: false, maxHops: 1 },
+    { humanFirst: false, firstTurn: false, maxHops: 1 },
+    { humanFirst: true, firstTurn: false, maxHops: 2 },
+  ])('humanFirst=$humanFirst firstTurn=$firstTurn maxHops=$maxHops', async ({ humanFirst, firstTurn, maxHops }) => {
+    const { manager, store, liveTurns, send } = createQueuedTeam(maxHops)
+    try {
+      const busy = send('busy')
+      await waitUntil(() => liveTurns.length === 1)
+      const acquire = manager.sessions.acquireAgent.bind(manager.sessions)
+      vi.spyOn(manager.sessions, 'acquireAgent').mockImplementation(async (...args) => ({
+        ...await acquire(...args), isNew: firstTurn,
+      }))
+      const slots = vi.spyOn(manager.sessions, 'acquireCoalescedTurnSlot')
+      const first = send(humanFirst ? 'human' : 'peer')
+      await waitUntil(() => slots.mock.calls.length === 1)
+      const second = send(humanFirst ? 'peer' : 'human')
+      await waitUntil(() => slots.mock.calls.length === 2)
+      liveTurns[0]!.complete('核对中')
+      await waitUntil(() => liveTurns.length === 2)
+      const { prompt, sessionId, complete } = liveTurns[1]!
+      expect(prompt.includes('<collab_peers ')).toBe(firstTurn)
+      expect(prompt).toContain('请说明缺失的行数')
+      expect(prompt).toContain('字段已复核')
+      expect(prompt).toContain('同时提及了协作伙伴（Beta）')
+      if (maxHops === 1) {
+        expect(prompt).toContain('禁止继续交棒')
+        expect(prompt).toContain('仅当只差继续接力')
+        expect(prompt).not.toMatch(/handoff --to|需要其他伙伴补充|礼貌性互回/)
+        for (const immediate of [false, true]) {
+          await expect(manager.peerCollab.stageOrDispatchHandoff({
+            sessionId, to: 'Beta', summary: '复核行数', immediate, enforceCliScope: true,
+          })).rejects.toMatchObject({ code: 'peer_collab_final_round', status: 409 })
+        }
+      } else {
+        expect(prompt).toMatch(/需要其他伙伴补充.*handoff --to/)
+        expect(prompt).not.toContain('禁止继续交棒')
+      }
+      complete('核对完毕')
+      await Promise.all([busy, first, second])
+      expect(liveTurns).toHaveLength(2)
+    } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
+})
 
 describe('PR-1B end-to-end protocol guards (multi-hop originHuman, synthetic hot-path, mixed-anchor cancel/stop)', () => {
   it('preserves hop-0 originHuman.unionId through hop 3 approval, enforces 4-bot maxHops, and skips listMessages & Smart Triage on localBusSynthetic', async () => {

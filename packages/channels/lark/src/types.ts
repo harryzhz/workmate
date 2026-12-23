@@ -1338,6 +1338,7 @@ export type RoutingDecision =
       readonly listenerName?: string
       readonly listenerDebounceMs?: number
       readonly peerCollab?: PeerCollabTurnMeta
+      readonly coMentionedPeers?: readonly { readonly openId: string; readonly name: string }[]
       /**
        * Mid-turn steering intent when a session turn is already running:
        * - `explicit`: user explicitly invoked `/steer <content>` (bypasses triage, falls back cleanly when idle)
