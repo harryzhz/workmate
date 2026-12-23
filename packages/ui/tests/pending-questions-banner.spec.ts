@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   getAskQuestionCustomPlaceholder,
   getAskQuestionKindLabel,
+  getQuestionWaitHint,
   validatePendingQuestionAnswers,
 } from '../src/components/PendingQuestionsBanner.js'
 import { ensureLarkUiStyles } from '../src/styles.js'
-import type { AskUserQuestionItem } from '../src/types.js'
+import type { AskUserQuestionItem, PendingUserQuestionView } from '../src/types.js'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -129,4 +130,11 @@ describe('PendingQuestionsBanner model helpers and token styles', () => {
       /\.fb-ask-custom\s+\.fb-ask-custom-input\s+input\s*\{[^}]*flex:\s*1[^}]*min-width:\s*0/,
     )
   })
+})
+
+it('does not turn the expired foreground deadline into a fake late-answer deadline', () => {
+  const item = { mode: 'continued', expiresAtMs: 1 } as PendingUserQuestionView
+  expect(getQuestionWaitHint(item)).toBe('可稍后回复，提交后继续原任务')
+  expect(getQuestionWaitHint({ ...item, queued: true })).toContain('无需重复提交')
+  expect(getQuestionWaitHint({ ...item, resumeError: '请重试' })).toBe('请重试')
 })

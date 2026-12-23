@@ -591,11 +591,46 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     expect(parsed.backend).toBe('uninitialized')
   })
 
-  it('benchmark: SQLite WAL write path drastically outperforms legacy full-file JSON rewrite under realistic payload', () => {
-    const dir = makeTempDir()
-    const now = Date.now()
+  const benchmarkTurns = 20
+  const turnsPerPair = 4
+  type WritePair = { jsonMs: number; sqliteMs: number }
+
+  function expectWalPerformance(samples: readonly WritePair[]) {
+    expect(samples).toHaveLength(benchmarkTurns / turnsPerPair)
+    // Pair before sorting. Independent medians can hide repeated losses behind a few large wins.
+    const deltas = samples.map(({ sqliteMs, jsonMs }) => sqliteMs - jsonMs).sort((a, b) => a - b)
+    const details = JSON.stringify(samples)
+    expect(deltas[Math.floor(deltas.length / 2)], `median paired WAL − JSON (ms) ${details}`).toBeLessThan(0)
+    // Include every measured turn in the absolute budget, even the slowest pair.
+    const sqliteMs = samples.reduce((sum, sample) => sum + sample.sqliteMs, 0)
+    expect(sqliteMs / benchmarkTurns, `WAL ms/turn ${details}`).toBeLessThan(30)
+  }
+
+  it('tolerates one isolated reversal within the WAL turn budget', () => {
+    const fast = { jsonMs: 40, sqliteMs: 30 }
+    expectWalPerformance([fast, fast, { jsonMs: 100, sqliteMs: 155 }, fast, fast])
+  })
+
+  it('rejects sustained WAL slowdowns and ties even with two large wins', () => {
+    const fast = { jsonMs: 100, sqliteMs: 5 }
+    const slow = { jsonMs: 20, sqliteMs: 22 }
+    for (const sqliteMs of [60, 62]) {
+      const samples = [fast, slow, fast, slow, { jsonMs: 60, sqliteMs }]
+      expect(() => expectWalPerformance(samples)).toThrow(/paired WAL/)
+    }
+  })
+
+  it('counts every WAL sample toward the strict 30 ms average even when SQLite wins', () => {
+    const fast = { jsonMs: 200, sqliteMs: 100 }
+    const samples = (sqliteMs: number) => [fast, fast, { jsonMs: 220, sqliteMs }, fast, fast]
+    expectWalPerformance(samples(199))
+    expect(() => expectWalPerformance(samples(200))).toThrow(/WAL ms\/turn/)
+    expect(() => expectWalPerformance(samples(201))).toThrow(/WAL ms\/turn/)
+  })
+
+  function makeBenchmarkState(now: number) {
     const largeState = makeRichLegacyState(now)
-    // Populate realistic production-scale payload: 40 large reminders + 150 sessions + 200 audit events (~350 KB).
+    // Add 40 large reminders and 150 sessions, and bring the audit history to 200 events.
     for (let i = 0; i < 40; i += 1) {
       largeState.reminders.push({
         id: `rem-bench-${i}`,
@@ -615,17 +650,15 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
         updatedAtMs: now - 10_000,
       })
     }
-    for (let i = 0; i < 150; i += 1) {
-      largeState.managedSessions.push({
-        sessionId: `sess-bench-${i}`,
-        botId: 'bot-alpha',
-        chatId: 'oc_team_1',
-        routeKey: `cli_alpha123:oc_team_1:om_${i}`,
-        trigger: 'mention',
-        createdAtMs: now - 200_000,
-        lastActivityMs: now - 50_000,
-      })
-    }
+    const sessions = Array.from({ length: 150 }, (_, i) => ({
+      sessionId: `sess-bench-${i}`,
+      botId: 'bot-alpha',
+      chatId: 'oc_team_1',
+      routeKey: `cli_alpha123:oc_team_1:om_${i}`,
+      trigger: 'mention',
+      createdAtMs: now - 200_000,
+      lastActivityMs: now - 50_000,
+    }))
     for (let i = 0; i < 198; i += 1) {
       largeState.auditEvents.push({
         id: `ev-bench-${i}`,
@@ -636,94 +669,128 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
         summary: `历史事件 ${i} `.repeat(15),
       })
     }
+    return { ...largeState, managedSessions: [...largeState.managedSessions, ...sessions] }
+  }
 
-    const legacyJsonPath = join(dir, LEGACY_STATE_FILENAME)
-    const initialJson = JSON.stringify(largeState, null, 2)
-    writeFileSync(legacyJsonPath, initialJson, 'utf8')
-    const payloadBytes = Buffer.byteLength(initialJson, 'utf8')
-    expect(payloadBytes).toBeGreaterThan(250_000)
-
-    // Baseline: simulate 20 turns * 10 full-file JSON sync rewrites
-    const baselinePath = join(dir, 'baseline-legacy.json')
-    const turns = 20
-    const jsonStart = performance.now()
-    for (let t = 0; t < turns; t += 1) {
+  function measureJsonWrites(path: string, state: ReturnType<typeof makeBenchmarkState>) {
+    const start = performance.now()
+    for (let t = 0; t < turnsPerPair; t += 1) {
       for (let w = 0; w < 10; w += 1) {
-        const tmp = `${baselinePath}.tmp`
-        writeFileSync(tmp, JSON.stringify(largeState, null, 2), 'utf8')
-        renameSync(tmp, baselinePath)
+        const tmp = `${path}.tmp`
+        writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8')
+        renameSync(tmp, path)
       }
     }
-    const jsonElapsedMs = performance.now() - jsonStart
+    return performance.now() - start
+  }
 
-    // SQLite WAL: migrate then run the exact 20 turns (10 mutations per turn)
-    const store = new LarkBridgeStore(dir)
-    let sqliteElapsedMs = 0
-    try {
-      const sqlStart = performance.now()
-      for (let t = 0; t < turns; t += 1) {
-        const turnId = `turn-bench-${t}`
-        const msgKey = `cli_alpha123:om_bench_${t}`
-        store.rememberSeenMessage(msgKey, now + t)
-        store.recordMetric({ botId: 'bot-alpha', chatId: 'oc_team_1', kind: 'inbound', now: now + t })
-        store.upsertPendingTurn({
-          id: turnId,
-          botId: 'bot-alpha',
-          chatId: 'oc_team_1',
-          messageId: `om_bench_${t}`,
-          routeKey: 'cli_alpha123:oc_team_1:om_root_1',
-          replyMode: 'reply',
-          trigger: 'mention',
-          allowSilentEmptyReply: false,
-          startedAtMs: now + t,
-        })
-        store.recordEvent({
-          botId: 'bot-alpha',
-          chatId: 'oc_team_1',
-          sessionId: 'sess-alpha-1',
-          kind: 'inbound',
-          summary: `bench turn ${t}`,
-        })
-        store.upsertPendingTurn({
-          id: turnId,
-          botId: 'bot-alpha',
-          chatId: 'oc_team_1',
-          messageId: `om_bench_${t}`,
-          routeKey: 'cli_alpha123:oc_team_1:om_root_1',
-          replyMode: 'reply',
-          trigger: 'mention',
-          allowSilentEmptyReply: false,
-          sessionId: 'sess-alpha-1',
-          startedAtMs: now + t,
-        })
-        store.deletePendingTurn(turnId)
-        store.touchBinding('cli_alpha123:oc_team_1:om_root_1', now + t)
-        store.markBindingReplied('cli_alpha123:oc_team_1:om_root_1', now + t)
-        store.recordMetric({
-          botId: 'bot-alpha',
-          chatId: 'oc_team_1',
-          kind: 'replied',
-          latencyMs: 1200,
-          now: now + t,
-        })
-        store.recordEvent({
-          botId: 'bot-alpha',
-          chatId: 'oc_team_1',
-          sessionId: 'sess-alpha-1',
-          durationMs: 1200,
-          kind: 'reply',
-          summary: `bench reply ${t}`,
-        })
-      }
-      sqliteElapsedMs = performance.now() - sqlStart
-      const stats = store.getStorageStats()
-      expect(stats.journalMode).toBe('wal')
-      expect(sqliteElapsedMs).toBeLessThan(jsonElapsedMs)
-      // Single turn average must stay fast even under parallel CI disk jitter.
-      expect(sqliteElapsedMs / turns).toBeLessThan(30)
-    } finally {
-      store.close()
+  function measureWalWrites(store: LarkBridgeStore, now: number, offset: number) {
+    const start = performance.now()
+    for (let t = offset; t < offset + turnsPerPair; t += 1) {
+      const turnId = `turn-bench-${t}`
+      const msgKey = `cli_alpha123:om_bench_${t}`
+      store.rememberSeenMessage(msgKey, now + t)
+      store.recordMetric({ botId: 'bot-alpha', chatId: 'oc_team_1', kind: 'inbound', now: now + t })
+      const pending = {
+        id: turnId,
+        botId: 'bot-alpha',
+        chatId: 'oc_team_1',
+        messageId: `om_bench_${t}`,
+        routeKey: 'cli_alpha123:oc_team_1:om_root_1',
+        replyMode: 'reply',
+        trigger: 'mention',
+        allowSilentEmptyReply: false,
+        startedAtMs: now + t,
+      } as const
+      store.upsertPendingTurn(pending)
+      store.recordEvent({
+        botId: 'bot-alpha',
+        chatId: 'oc_team_1',
+        sessionId: 'sess-alpha-1',
+        kind: 'inbound',
+        summary: `bench turn ${t}`,
+      })
+      store.upsertPendingTurn({ ...pending, sessionId: 'sess-alpha-1' })
+      store.deletePendingTurn(turnId)
+      store.touchBinding('cli_alpha123:oc_team_1:om_root_1', now + t)
+      store.markBindingReplied('cli_alpha123:oc_team_1:om_root_1', now + t)
+      store.recordMetric({
+        botId: 'bot-alpha',
+        chatId: 'oc_team_1',
+        kind: 'replied',
+        latencyMs: 1200,
+        now: now + t,
+      })
+      store.recordEvent({
+        botId: 'bot-alpha',
+        chatId: 'oc_team_1',
+        sessionId: 'sess-alpha-1',
+        durationMs: 1200,
+        kind: 'reply',
+        summary: `bench reply ${t}`,
+      })
     }
+    return performance.now() - start
+  }
+
+  function verifyWalWrites(dir: string, now: number, turns: number) {
+    const reopened = new LarkBridgeStore(dir)
+    try {
+      expect(reopened.listPendingTurns().map((turn) => turn.id)).toEqual(['turn-pending-1'])
+      expect(reopened.listSeenMessages().map((entry) => entry.key)).toEqual([
+        'cli_alpha123:om_seen_1',
+        ...Array.from({ length: turns }, (_, t) => `cli_alpha123:om_bench_${t}`),
+      ])
+      expect(reopened.getBinding('cli_alpha123:oc_team_1:om_root_1')?.lastActivityMs).toBe(now + turns - 1)
+      expect(reopened.telemetryRepo.listBotMetricsMap().get('bot-alpha')).toMatchObject({
+        inboundTotal: 5 + turns,
+        repliedTotal: 4 + turns,
+      })
+      expect(reopened.listEvents(2 * turns).map((event) => event.summary)).toEqual(
+        Array.from({ length: turns }, (_, t) => [`bench turn ${t}`, `bench reply ${t}`]).flat().reverse(),
+      )
+    } finally {
+      reopened.close()
+    }
+  }
+
+  it('benchmark: SQLite WAL writes outperform legacy full-file JSON rewrites under realistic payload', () => {
+    const now = Date.now()
+    const state = makeBenchmarkState(now)
+    const initialJson = JSON.stringify(state, null, 2)
+    expect(Buffer.byteLength(initialJson, 'utf8')).toBeGreaterThan(250_000)
+
+    function measurePairs(turns: number) {
+      const dir = makeTempDir()
+      const baselinePath = join(dir, 'baseline-legacy.json')
+      writeFileSync(join(dir, LEGACY_STATE_FILENAME), initialJson, 'utf8')
+      const store = new LarkBridgeStore(dir)
+      const pairs: WritePair[] = []
+      try {
+        expect(store.getMigrationReport()?.ok).toBe(true)
+        const json = () => measureJsonWrites(baselinePath, state)
+        for (let offset = 0; offset < turns; offset += turnsPerPair) {
+          const sqlite = () => measureWalWrites(store, now, offset)
+          pairs.push(
+            pairs.length % 2 === 0
+              ? { jsonMs: json(), sqliteMs: sqlite() }
+              : { sqliteMs: sqlite(), jsonMs: json() },
+          )
+        }
+        expect(store.getStorageStats().journalMode).toBe('wal')
+      } finally {
+        store.close()
+      }
+      expect(readFileSync(baselinePath, 'utf8')).toBe(initialJson)
+      verifyWalWrites(dir, now, turns)
+      return pairs
+    }
+
+    // Warm up on a separate copy, then keep all 20 measured turns on one fresh WAL store.
+    measurePairs(turnsPerPair)
+    const samples = measurePairs(benchmarkTurns)
+    console.info(`WAL benchmark (ms per ${turnsPerPair} turns, first writer listed first)`, JSON.stringify(samples))
+    expectWalPerformance(samples)
   })
 
   it('applies migration v6 index on triage_context_scopes(updated_at_ms) and counts pending turns without full JSON scan', () => {

@@ -1,3 +1,4 @@
+import { createQuestionWait, QUESTION_PENDING_NOTICE } from './question-wait.js'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -174,6 +175,7 @@ async function bridgeAcpElicitation(
     return mapAskAnswersToElicitationOutcome(plan, res)
   } catch (err) {
     const code = (err as { code?: string } | undefined)?.code
+    if (code === 'ASK_PENDING') throw err
     if (code !== 'ASK_ABORTED' && code !== 'ASK_TIMED_OUT' && code !== 'NO_PROVIDER') {
       ctx.logger?.warn?.(
         `[workmate-runtimes] ACP elicitation bridge failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -239,6 +241,7 @@ export async function executeAcpHandleTurn(
     ? reconcile.reconciler.beginTurn(reconcile.appDataDir, reconcile.externalId)
     : undefined
   let acpEmittedUsage: TokenUsage | undefined
+  const wait = createQuestionWait(signal)
   let lastStepText = ''
   let res: Awaited<ReturnType<typeof handle.runTurn>>
   try {
@@ -260,9 +263,10 @@ export async function executeAcpHandleTurn(
           onEvent(event)
         },
         onPermission: (req, sig) => bridgeAcpPermission(ctx, agent, req, sig),
-        onElicitation: (req, sig) => bridgeAcpElicitation(ctx, agent, req, sig),
+        onElicitation: (req, sig) =>
+          wait.request<AcpElicitationOutcome>(() => bridgeAcpElicitation(ctx, agent, req, sig), { action: 'cancel' }),
       },
-      signal,
+      wait.signal,
       request.swarmMode ? { idleTimeoutMs: SWARM_PROMPT_IDLE_TIMEOUT_MS } : undefined,
     )
   } catch (err) {
@@ -295,7 +299,8 @@ export async function executeAcpHandleTurn(
     }
   }
 
-  const interrupted = res.stopReason === 'cancelled' || signal.aborted
+  if (wait.deferred) onEvent({ type: 'text-delta', text: QUESTION_PENDING_NOTICE })
+  const interrupted = (res.stopReason === 'cancelled' && !wait.deferred) || signal.aborted
   if (!interrupted) {
     const executorError = detectAcpExecutorError(lastStepText)
     if (executorError) {

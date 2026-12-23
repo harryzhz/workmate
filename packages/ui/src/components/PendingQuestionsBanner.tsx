@@ -50,6 +50,14 @@ export function validatePendingQuestionAnswers(
   return undefined
 }
 
+export function getQuestionWaitHint(item: PendingUserQuestionView): string {
+  if (item.queued) return '等待原会话接收，无需重复提交'
+  if (item.resumeError) return item.resumeError
+  if (item.cardDeliveryError) return `飞书卡片投递异常（${item.cardDeliveryError}），可直接在此回复`
+  if (item.mode === 'continued') return '可稍后回复，提交后继续原任务'
+  return `建议在 ${formatTime(item.expiresAtMs)} 前回复`
+}
+
 export function PendingQuestionsBanner({
   questions,
   onOpenSession,
@@ -120,9 +128,13 @@ export function PendingQuestionsBanner({
     }
     setSubmittingId(item.id)
     try {
-      await bridgeApi.answerQuestion(item.id, skip ? { skip: true } : { answers })
-      setSettledIds((prev) => ({ ...prev, [item.id]: true }))
-      onToast?.(skip ? '已跳过该提问' : '已提交回答，数字伙伴将继续处理', true)
+      const res = await bridgeApi.answerQuestion(item.id, skip ? { skip: true } : { answers })
+      if (res.pending.some((q) => q.id === item.id && q.queued)) {
+        onToast?.('回答已排队，等待原会话接收', true)
+      } else {
+        setSettledIds((prev) => ({ ...prev, [item.id]: true }))
+        onToast?.(skip ? '已跳过该提问' : '已提交回答，数字伙伴将继续处理', true)
+      }
       await onRefreshOverview?.()
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : String(err), false)
@@ -145,7 +157,7 @@ export function PendingQuestionsBanner({
           <div key={item.id} className="fb-alert-row">
             <div className="fb-alert-main">
               <div className="fb-alert-head">
-                <Tag tone="info">待回复</Tag>
+                <Tag tone="info">{item.queued ? '已排队' : '待回复'}</Tag>
                 <span>
                   {item.questions.length === 1 && item.questions[0]?.header
                     ? item.questions[0].header
@@ -183,12 +195,13 @@ export function PendingQuestionsBanner({
                                 className="fb-ask-chip"
                                 aria-pressed={active}
                                 title={opt.description || opt.label}
-                                disabled={Boolean(submittingId)}
+                                disabled={Boolean(submittingId) || item.queued}
                                 onClick={() =>
                                   toggleOption(item.id, q.id, opt.label, q.multiSelect)
                                 }
                               >
                                 {opt.label}
+                                {opt.description && <span className="fb-ask-detail">{opt.description}</span>}
                               </button>
                             )
                           })}
@@ -200,7 +213,7 @@ export function PendingQuestionsBanner({
                             className="fb-ask-custom-input"
                             value={customText}
                             placeholder={getAskQuestionCustomPlaceholder(q)}
-                            disabled={Boolean(submittingId)}
+                            disabled={Boolean(submittingId) || item.queued}
                             onChange={(ev) => updateCustom(item.id, q.id, ev.target.value)}
                           />
                         </div>
@@ -212,11 +225,7 @@ export function PendingQuestionsBanner({
 
               <div className="fb-approval-hint-row">
                 <span className="fb-alert-hint">
-                  {item.cardDeliveryError
-                    ? `飞书卡片投递异常（${item.cardDeliveryError}），可直接在此回复`
-                    : item.mode === 'continued'
-                      ? `已转入异步待回复，截止 ${formatTime(item.expiresAtMs)}`
-                      : `建议在 ${formatTime(item.expiresAtMs)} 前回复`}
+                  {getQuestionWaitHint(item)}
                 </span>
                 {onOpenSession && (
                   <button
@@ -235,7 +244,7 @@ export function PendingQuestionsBanner({
               <Button
                 size="sm"
                 variant="primary"
-                disabled={Boolean(submittingId)}
+                disabled={Boolean(submittingId) || item.queued}
                 onClick={() => {
                   void handleSubmit(item, false)
                 }}
@@ -246,7 +255,7 @@ export function PendingQuestionsBanner({
                 <Button
                   size="sm"
                   variant="ghost"
-                  disabled={Boolean(submittingId)}
+                  disabled={Boolean(submittingId) || item.queued}
                   onClick={() => {
                     void handleSubmit(item, true)
                   }}

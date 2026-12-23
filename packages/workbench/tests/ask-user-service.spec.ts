@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LarkAskUserAnswer, LarkAskUserQuestionItem } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +10,13 @@ import {
   dispatchLarkApiRequest,
   type LarkBridgeManager,
 } from '../src/index.js'
+import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
+import { prepareQuestionResume, questionReplyId } from '../src/ask-user-resume.js'
+import { buildExecutingTurnContext } from '../src/inbound/turn-execution-envelope.js'
+import { prepareQuestionRetry } from '../src/question-admission.js'
+import { loadWaitingQuestions } from '../src/storage/waiting-questions.js'
+import { TopicService } from '../src/topics/topic-service.js'
+import { runTurnAndCollectReply } from '../src/turn-runner.js'
 
 function createFakeContext() {
   const services = new Map<string, unknown>()
@@ -50,7 +57,10 @@ function createFakeContext() {
     },
   }
 
-  return { ctx: ctx as unknown as Context, services, dispatchWaterfall: ctx.dispatchWaterfall }
+  const emit = (event: string, ...args: unknown[]) => {
+    for (const entry of listeners.filter((l) => l.event === event)) Reflect.apply(entry.fn, undefined, args)
+  }
+  return { ctx: ctx as unknown as Context, services, dispatchWaterfall: ctx.dispatchWaterfall, emit }
 }
 
 const tempDirs: string[] = []
@@ -68,6 +78,7 @@ function createTestStore() {
     larkAppSecret: 'sec_test_alpha',
     defaultWorkingDir: dir,
     adminUsers: ['ou_admin'],
+    groupAccessMode: 'all_joined',
   })
   return store
 }
@@ -158,6 +169,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
 
     // Unauthorized stranger is blocked
     const unauth = await service.handleCardAction({
+      messageId: 'om_ask_card_1',
       botId: 'bot_alpha',
       larkAppId: 'cli_test_alpha',
       operatorOpenId: 'ou_stranger',
@@ -197,6 +209,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
 
     // Repeated click on settled card refreshes status card synchronously
     const repeatClick = await service.handleCardAction({
+      messageId: 'om_ask_card_1',
       botId: 'bot_alpha',
       larkAppId: 'cli_test_alpha',
       operatorOpenId: 'ou_requester',
@@ -239,6 +252,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
     const pending2 = service.listPending()[0]!
 
     const emptyForm = await service.handleCardAction({
+      messageId: 'om_ask_card_2',
       botId: 'bot_alpha',
       larkAppId: 'cli_test_alpha',
       operatorOpenId: 'ou_admin',
@@ -333,14 +347,18 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
       ctx: fake.ctx,
       store,
       sessionWebUrl: () => undefined,
-      getExecutingTurnContext: () => undefined,
+      getExecutingTurnContext: () => ({
+        executionId: 'exec', botId: 'bot_alpha', larkAppId: 'cli_test_alpha',
+        chatType: 'group', chatId: 'oc_team', messageId: 'om_root', routeKey: 'bot_alpha:oc_team',
+        replyMode: 'chat', replyInThread: false,
+      }),
       sendOriginCard: async () => ({ messageId: 'om_timed_card' }),
       patchOriginCard: async () => {},
     })
     service.start()
 
     const ac = new AbortController()
-    const fakeAgent = { session: { id: 'sess_timed' } }
+    const fakeAgent = { session: { id: 'sess_timed' }, status: 'running' }
     const reqPromise = fake.dispatchWaterfall(
       'user-questions/request',
       {
@@ -369,6 +387,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
 
     // User clicks option later -> steers into live agent via ctx.userQuestions.answer()
     const lateClick = await service.handleCardAction({
+      messageId: 'om_timed_card',
       botId: 'bot_alpha',
       larkAppId: 'cli_test_alpha',
       operatorOpenId: 'ou_admin',
@@ -380,11 +399,30 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
         optionIndex: 0,
       },
     })
-    expect(lateClick?.toastType).toBe('success')
-    expect(lateAnswerSpy).toHaveBeenCalledWith(fakeAgent, 'call_timed_1', {
-      answers: [{ id: 'choice', selected: ['蓝'] }],
+    expect(lateClick?.toastType).toBe('info')
+    expect(lateClick?.card).toBeUndefined()
+    const answers = [{ id: 'choice', selected: ['蓝'] }]
+    expect(lateAnswerSpy).toHaveBeenCalledWith(fakeAgent, 'call_timed_1', { answers })
+    const native = (callId: string, value = answers) => ({
+      id: 'reply', source: { kind: 'user-question-reply', callId, outcome: 'answered' },
+      content: [{ type: 'text', text: JSON.stringify({ kind: 'answer_to_pending_question', callId, answers: value }) }],
     })
+    const message = native('call_timed_1')
+    const receipt = { type: 'user/message', data: message }
+    fake.emit('agent/inbox/claimed', { agent: fakeAgent, message, turn: 5 })
+    fake.emit('session/event', { id: 'elsewhere' }, receipt)
+    fake.emit('session/event', fakeAgent.session, { ...receipt, data: native('other') })
+    fake.emit('session/event', fakeAgent.session, { ...receipt, data: native('call_timed_1', []) })
+    expect(service.listRecent()).toEqual([])
+    expect(service.listPending()[0]?.queued).toBe(true)
+    expect(loadWaitingQuestions(store.db)[0]?.submission?.answers).toEqual(answers)
+    expect(service.answerFromOwnerWeb(continuedPending[0]!.id, { skip: true }).ok).toBe(false)
+    expect(lateAnswerSpy).toHaveBeenCalledOnce()
+    fake.emit('session/event', fakeAgent.session, receipt)
+    fake.emit('session/event', fakeAgent.session, receipt)
     expect(service.listPending()).toHaveLength(0)
+    expect(service.listRecent()).toHaveLength(1)
+    expect(loadWaitingQuestions(store.db)).toEqual([])
 
     service.dispose()
   })
@@ -503,4 +541,640 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
 
     service.dispose()
   })
+})
+
+function lateFixture() {
+  const store = createTestStore()
+  const fake = createFakeContext()
+  const routeKey = 'cli_test_alpha:oc_team:om_root'
+  const binding = {
+    routeKey, botId: 'bot_alpha', larkAppId: 'cli_test_alpha', chatType: 'group' as const,
+    chatId: 'oc_team', workspaceName: 'ws', sessionId: 's1', agentPreset: 'standard',
+    workingDir: '/Users/demo/ws', trigger: 'mention', createdAtMs: Date.now(), lastActivityMs: Date.now(),
+  }
+  store.upsertBinding(binding)
+  const host = {
+    ctx: fake.ctx, store, sessionWebUrl: () => undefined, getExecutingTurnContext: () => undefined,
+    sendOriginCard: vi.fn(async () => ({ messageId: 'om_ask' })), patchOriginCard: vi.fn(async () => {}),
+    onHumanWaitChanged: vi.fn(), onInteractionPending: vi.fn(), onInteractionSettled: vi.fn(), defaultTimeoutMs: 5000,
+    resumeQuestion: vi.fn((job: import('../src/ask-user-resume.js').QuestionResume) => {
+      job.onAccepted()
+      return true
+    }),
+  }
+  const service = new FeishuAskUserService(host)
+  service.start()
+  const questions = [{ id: 'q', question: '选色', options: [{ label: '青色' }] }]
+  const input = { sessionId: 's1', questions, timeoutMs: 5000 }
+  const click = (questionId: string) => ({
+    botId: binding.botId, larkAppId: binding.larkAppId, chatId: binding.chatId, messageId: 'om_ask',
+    operatorOpenId: 'ou_admin', actionValue: { kind: 'dsh_ask_user', mode: 'quick_option', itemId: 'q', optionIndex: 0, questionId },
+  })
+  return { host, fake, service, input, binding, click }
+}
+
+
+it('restores the waiting topic by question ID and clears it only after the original answer is accepted', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = lateFixture()
+  const wait = service.requestForSession(input)
+  expect(host.onInteractionPending).toHaveBeenCalledOnce()
+  const id = service.listPending()[0]!.id
+  const event = { interactionId: id, sessionId: input.sessionId, chatId: binding.chatId, kind: 'ask_user' }
+  expect(host.onInteractionPending).toHaveBeenCalledWith(expect.objectContaining(event))
+  await vi.advanceTimersByTimeAsync(5000)
+  expect((await wait).status).toBe('pending')
+  expect(host.onInteractionPending).toHaveBeenCalledOnce()
+  service.dispose()
+
+  const { store, ctx } = host
+  const anchor = binding.routeKey.split(':').at(-1)!
+  store.topicRepo.upsertTopic({
+    chatId: binding.chatId, ownerBotId: binding.botId, topicAnchor: anchor, rootMessageId: anchor,
+    latestSessionId: input.sessionId, status: 'waiting', title: '待答话题',
+  })
+  const status = () => store.topicRepo.getTopic(binding.chatId, anchor)?.status
+  const topics = new TopicService({ ctx, store, getTransport: () => undefined })
+  const restored = new FeishuAskUserService({
+    ...host,
+    onInteractionPending: e => topics.markWaitingBySession({ ...e, reason: e.kind }),
+    onInteractionSettled: e => topics.markActiveAfterInteractionBySession(e),
+  })
+  try {
+    restored.start()
+    host.resumeQuestion.mockImplementationOnce(() => true)
+    await restored.handleCardAction(click(id))
+    expect(host.resumeQuestion).toHaveBeenCalledOnce()
+    expect(status()).toBe('waiting')
+    host.resumeQuestion.mock.calls[0]![0].onAccepted()
+    expect(status()).toBe('active')
+    expect(host.sendOriginCard).toHaveBeenCalledOnce()
+  } finally {
+    restored.dispose()
+    topics.dispose()
+  }
+})
+
+function legacyQuestion(chatType: 'group' | 'p2p') {
+  const fixture = lateFixture()
+  const { store } = fixture.host
+  const binding = {
+    ...fixture.binding, chatType: undefined, trigger: chatType === 'p2p' ? 'p2p' : 'mention',
+    userOpenId: chatType === 'p2p' ? 'ou_peer' : undefined,
+  }
+  store.upsertBot({ ...store.getBot(binding.botId)!, p2pEnabled: true, allowedUsers: ['ou_peer'] })
+  store.upsertBinding(binding)
+  expect(store.getBinding(binding.routeKey)?.chatType).toBeUndefined()
+  return { ...fixture, binding }
+}
+
+it.each(['group', 'p2p'] as const)('accepts a valid early answer on a legacy %s binding', async (chatType) => {
+  const { service, host, input } = legacyQuestion(chatType)
+  const wait = service.requestForSession(input)
+  await Promise.resolve()
+  const card = service.listPending()[0]!
+  expect(card).toMatchObject({ chatType, cardMessageId: 'om_ask' })
+  const answers = [{ id: 'q', selected: ['青色'] }]
+  expect(service.answerFromOwnerWeb(card.id, { answers }).ok).toBe(true)
+  expect(await wait).toMatchObject({ status: 'answered', answers })
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  service.dispose()
+})
+
+it.each(['group', 'p2p'] as const)('reopens a legacy %s database and resumes the original card once', async (chatType) => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = legacyQuestion(chatType)
+  const wait = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const result = await wait
+  expect(result.status).toBe('pending')
+  const id = result.questionId!
+  service.dispose()
+  const dir = dirname(host.store.db.dbPath)
+  host.store.close()
+  openStores.splice(openStores.indexOf(host.store), 1)
+  host.store = new LarkBridgeStore(dir)
+  openStores.push(host.store)
+  const restored = new FeishuAskUserService(host)
+  restored.start()
+  const expected = { id, chatType, sessionId: input.sessionId, cardMessageId: 'om_ask', mode: 'continued' }
+  expect(restored.listPending()).toMatchObject([expected])
+  expect(host.store.getBinding(binding.routeKey)?.chatType).toBeUndefined()
+  expect(host.sendOriginCard).toHaveBeenCalledOnce()
+  const action = { ...click(id), operatorOpenId: chatType === 'p2p' ? 'ou_peer' : 'ou_admin' }
+  host.resumeQuestion.mockImplementationOnce(() => true)
+  await restored.handleCardAction(action)
+  expect(restored.answerFromOwnerWeb(id, { skip: true }).ok).toBe(false)
+  const job = host.resumeQuestion.mock.calls[0]![0]
+  expect(job.view).toMatchObject({ id, chatType, sessionId: input.sessionId })
+  expect(job.canSubmit()).toBe(true)
+  expect(job.cardMessageId).toBe(expected.cardMessageId)
+  expect(restored.listPending()[0]?.queued).toBe(true)
+  job.onAccepted()
+  await restored.handleCardAction(action)
+  expect(host.resumeQuestion).toHaveBeenCalledOnce()
+  expect(host.onInteractionSettled).toHaveBeenCalledOnce()
+  expect(loadWaitingQuestions(host.store.db)).toEqual([])
+  restored.dispose()
+})
+
+it.each([
+  ['group', { chatType: 'p2p' }], ['p2p', { chatType: 'group' }],
+  ['p2p', { userOpenId: 'ou_other' }], ['group', { sessionId: 'other' }],
+  ['group', { chatId: 'oc_other' }], ['p2p', { trigger: 'mention' }],
+] as const)('rejects a legacy %s answer after a conflicting binding change %j', async (chatType, change) => {
+  const { service, host, binding, input } = legacyQuestion(chatType)
+  const wait = service.requestForSession(input)
+  await Promise.resolve()
+  const card = service.listPending()[0]!
+  host.store.upsertBinding({ ...binding, ...change })
+  expect(service.answerFromOwnerWeb(card.id, { skip: true }).ok).toBe(false)
+  expect((await wait).status).toBe('cancelled')
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  service.dispose()
+})
+
+it('keeps the explicit binding requirement for an approval on a legacy session', async () => {
+  const { service, input } = legacyQuestion('group')
+  const wait = service.requestForSession({ ...input, questions: [{
+    id: 'auth', question: '是否授权', options: [{ label: '允许' }, { label: '拒绝' }],
+    intent: { kind: 'approval', approve: '允许', reject: '拒绝' },
+  }] })
+  const id = service.listPending()[0]!.id
+  expect(service.answerFromOwnerWeb(id, { answers: [{ id: 'auth', selected: ['允许'] }] }).ok).toBe(false)
+  expect((await wait).status).toBe('cancelled')
+  service.dispose()
+})
+
+it('does not restore a legacy private card after access was revoked', async () => {
+  vi.useFakeTimers()
+  const { service, host, binding, input } = legacyQuestion('p2p')
+  const wait = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect((await wait).status).toBe('pending')
+  service.dispose()
+  host.store.upsertBot({ ...host.store.getBot(binding.botId)!, allowedUsers: ['ou_other'] })
+  service.start()
+  expect(service.listPending()).toEqual([])
+  expect(loadWaitingQuestions(host.store.db)).toEqual([])
+  service.dispose()
+})
+
+it('does not infer a private target over an explicit group when sending a question', async () => {
+  const { service, host, binding, input } = legacyQuestion('p2p')
+  host.store.upsertBinding({ ...binding, chatType: 'group' })
+  const wait = service.requestForSession(input)
+  expect(host.sendOriginCard).not.toHaveBeenCalled()
+  expect((await wait).status).toBe('cancelled')
+  service.dispose()
+})
+
+it('releases CLI wait once, leaves the original card alone and resumes the same task once beyond 30 minutes', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, click } = lateFixture()
+  const result = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(await result).toMatchObject({ status: 'pending', answers: [] })
+  await vi.advanceTimersByTimeAsync(3600_000)
+  const pending = service.listPending()[0]!
+  expect(pending.mode).toBe('continued')
+  expect(host.sendOriginCard).toHaveBeenCalledTimes(1)
+  expect(host.patchOriginCard).not.toHaveBeenCalled()
+  expect(host.onInteractionSettled).not.toHaveBeenCalled()
+  await Promise.all([service.handleCardAction(click(pending.id)), service.handleCardAction(click(pending.id))])
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(1)
+  expect(host.onHumanWaitChanged.mock.calls.map(([event]) => event.waiting)).toEqual([true, false])
+  expect(host.onInteractionSettled).toHaveBeenCalledTimes(1)
+  service.dispose()
+})
+
+it('revalidates the actual card, actor and binding and only accepts one Owner/Feishu answer during name lookup', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, click } = lateFixture()
+  let finish!: (v: string) => void
+  Object.assign(host, { resolveMemberName: () => new Promise<string>((resolve) => { finish = resolve }) })
+  const result = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(4999)
+  const id = service.listPending()[0]!.id
+  for (const bad of [{ operatorOpenId: 'ou_other' }, { messageId: 'om_wrong' }, { chatId: 'oc_wrong' }, { botId: 'wrong' }, { larkAppId: 'cli_wrong' }]) {
+    expect((await service.handleCardAction({ ...click(id), ...bad }))?.toastType).toBe('warning')
+  }
+  const concurrent = service.handleCardAction(click(id))
+  await vi.advanceTimersByTimeAsync(1)
+  expect((await result).status).toBe('pending')
+  expect(service.answerFromOwnerWeb(id, { answers: [{ id: 'q', selected: [], custom: '红色' }] }).ok).toBe(true)
+  finish('Alex')
+  expect((await concurrent)?.toastType).toBe('warning')
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(1)
+  expect(host.resumeQuestion.mock.calls[0]![0]).toMatchObject({
+    view: { sessionId: 's1', questions: input.questions },
+    answers: [{ id: 'q', selected: [], custom: '红色' }],
+    origin: { replyToMessageId: 'om_root' },
+  })
+  expect(service.answerFromOwnerWeb(id, { skip: true }).ok).toBe(false)
+  service.dispose()
+})
+
+it('restores a continued card across restart, survives admission failure, and never submits to a new binding', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = lateFixture()
+  const req = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const id = (await req).questionId!
+  service.dispose()
+  const restored = new FeishuAskUserService(host)
+  restored.start()
+  expect(restored.listPending()[0]).toMatchObject({ id, cardMessageId: 'om_ask', mode: 'continued' })
+  expect(host.sendOriginCard).toHaveBeenCalledTimes(1)
+  host.resumeQuestion.mockReturnValueOnce(false)
+  expect((await restored.handleCardAction(click(id)))?.toast).toContain('重试')
+  expect(restored.listPending()).toHaveLength(1)
+  expect(host.onInteractionSettled).not.toHaveBeenCalled()
+  host.store.upsertBinding({ ...binding, sessionId: 'other' })
+  expect((await restored.handleCardAction(click(id)))?.toastType).toBe('warning')
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(1)
+  expect(restored.listPending()).toHaveLength(0)
+  restored.dispose()
+})
+
+it('keeps a queued claim until followup admission, retries on rejection, cancels without resurrection', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, click } = lateFixture()
+  host.resumeQuestion.mockImplementation(() => true)
+  const first = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const id = (await first).questionId!
+  expect((await service.handleCardAction(click(id)))?.toast).toContain('排队')
+  const job = host.resumeQuestion.mock.calls[0]![0]
+  expect(job.canSubmit()).toBe(true)
+  expect(service.listPending()[0]?.queued).toBe(true)
+  expect(service.answerFromOwnerWeb(id, { skip: true }).ok).toBe(false)
+  expect(host.onInteractionSettled).not.toHaveBeenCalled()
+  job.onRejected()
+  expect(job.canSubmit()).toBe(false)
+  expect(service.answerFromOwnerWeb(id, { skip: true }).ok).toBe(true)
+  expect(host.resumeQuestion.mock.calls[1]![0].status).toBe('skipped')
+  service.cancelMatching({ botId: 'bot_alpha', messageId: 'om_ask' })
+  const second = host.resumeQuestion.mock.calls[1]![0]
+  expect(second.canSubmit()).toBe(false)
+  second.onAccepted()
+  expect(service.listRecent()[0]?.status).toBe('cancelled')
+  service.dispose()
+  service.start()
+  expect(service.listPending()).toHaveLength(0)
+  service.dispose()
+})
+
+it('retains untimed waterfall questions after driver cleanup, but closes explicit aborts and timed authorization requests', async () => {
+  vi.useFakeTimers()
+  const { service, host, fake, input, click } = lateFixture()
+  const controller = new AbortController()
+  const res = fake.dispatchWaterfall('user-questions/request', {
+    agent: { session: { id: 's1' } }, questions: input.questions, signal: controller.signal,
+  }, async () => ({ answers: [] }))
+  const rejection = expect(res).rejects.toMatchObject({ code: 'ASK_PENDING' })
+  await vi.advanceTimersByTimeAsync(5000)
+  await rejection
+  controller.abort()
+  await service.handleCardAction(click(service.listPending()[0]!.id))
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(1)
+  const abort = new AbortController()
+  const cancelled = service.requestForSession({ ...input, signal: abort.signal })
+  abort.abort()
+  expect((await cancelled).status).toBe('cancelled')
+  for (const kind of ['approval', 'plan-review'] as const) {
+    const auth = service.requestForSession({ ...input, questions: [{
+      id: 'auth', question: '是否授权', detail: '本次操作',
+      options: [{ label: '允许' }, { label: '拒绝' }], intent: { kind, approve: '允许', reject: '拒绝' },
+    }] })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(await auth).toMatchObject({ status: 'timed_out', answers: kind === 'approval' ? [{ id: 'auth', selected: ['拒绝'] }] : [] })
+    expect(service.listPending()).toHaveLength(0)
+    expect(service.answerFromOwnerWeb((await auth).questionId!, { skip: true }).ok).toBe(false)
+  }
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(1)
+  service.dispose()
+})
+
+it('restores a queued answer on hot reload and refuses a revoked responder before dispatch', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, click } = lateFixture()
+  const result = service.requestForSession(input)
+  await Promise.resolve()
+  service.dispose({ preserveOrdinary: true })
+  const id = (await result).questionId!
+  service.start()
+  host.resumeQuestion.mockImplementation(() => true)
+  await service.handleCardAction(click(id))
+  const first = host.resumeQuestion.mock.calls[0]![0]
+  expect(first.canSubmit()).toBe(true)
+  service.dispose()
+  expect(first.canSubmit()).toBe(false)
+  service.start()
+  service.resumeQueued()
+  service.resumeQueued()
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(2)
+  const recovered = host.resumeQuestion.mock.calls[1]![0]
+  expect(recovered.answers).toEqual(first.answers)
+  host.store.upsertBot({ ...host.store.getBot('bot_alpha'), adminUsers: ['ou_other'] })
+  expect(recovered.canSubmit()).toBe(false)
+  recovered.onRejected()
+  expect((await service.handleCardAction(click(id)))?.toastType).toBe('warning')
+  expect(service.listRecent()).toHaveLength(0)
+  service.dispose()
+})
+
+it('does not steer the next task when the same agent is now running a different execution', async () => {
+  vi.useFakeTimers()
+  const { service, host, fake, input, click } = lateFixture()
+  const answer = vi.fn(() => true)
+  fake.services.set('userQuestions', { answer })
+  let executionId = 'first'
+  Object.assign(host, { getExecutingTurnContext: () => ({
+    botId: 'bot_alpha', chatId: 'oc_team', chatType: 'group', senderOpenId: 'ou_admin',
+    replyInThread: true, replyToMessageId: 'om_root', executionId,
+  }) })
+  const req = fake.dispatchWaterfall('user-questions/request', {
+    agent: { session: { id: 's1' }, status: 'running' }, questions: input.questions,
+    wait: { timed: true, callId: 'call_1' },
+  }, async () => ({ answers: [] }))
+  const expired = expect(req).rejects.toMatchObject({ code: 'ASK_TIMED_OUT' })
+  await vi.advanceTimersByTimeAsync(5000)
+  await expired
+  executionId = 'another'
+  await service.handleCardAction(click(service.listPending()[0]!.id))
+  expect(answer).not.toHaveBeenCalled()
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(1)
+  service.dispose()
+})
+
+it.each([
+  ['p2p', 'owner', false, false], ['p2p', 'peer', true, false], ['group', 'peer', false, false], ['group', 'peer', true, false],
+  ['p2p', 'peer', true, true], ['group', 'peer', true, true],
+] as const)('preserves only the original requester for a second %s question via %s (late=%s, legacy=%s)', async (chatType, by, late, legacy) => {
+  vi.useFakeTimers()
+  const { host, service, binding, input, click } = lateFixture()
+  const { store } = host
+  store.upsertBot({ ...store.getBot(binding.botId)!, p2pEnabled: true, allowedUsers: ['ou_peer'] })
+  store.upsertBinding({
+    ...binding, chatType: legacy ? undefined : chatType, trigger: chatType === 'p2p' ? 'p2p' : 'mention',
+    userOpenId: chatType === 'p2p' ? 'ou_peer' : undefined,
+  })
+  Object.assign(host, { getExecutingTurnContext: () => ({
+    ...binding, chatType, senderType: 'user', senderOpenId: 'ou_peer', messageId: 'om_root',
+    replyMode: 'chat', replyInThread: false,
+  }) })
+  const first = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const firstId = (await first).questionId!
+  host.resumeQuestion.mockImplementationOnce(() => true)
+  // An admin answers on behalf of the requester. The bot must not acquire either person's privileges.
+  await service.handleCardAction(click(firstId))
+  const job = host.resumeQuestion.mock.calls[0]![0]
+  const prepared = prepareQuestionResume({
+    store, connections: { getTransport: () => ({}) }, isDisposed: () => false,
+  } as never, job)!
+  job.onAccepted()
+  const turn = buildExecutingTurnContext(prepared.bot, prepared.msg, prepared.decision)
+  expect(turn.senderType).toBe('bot')
+  expect(turn.batchAllHuman).toBe(false)
+  expect(turn.senderOpenId).toBeUndefined()
+  expect(turn.originHumanOpenId).toBeUndefined()
+  Object.assign(host, { getExecutingTurnContext: () => turn })
+  expect(resolveFeishuApprovalOrigin(host, input.sessionId)?.requesterOpenId).toBeUndefined()
+
+  const second = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(late ? 5000 : 0)
+  const next = service.listPending()[0]!
+  expect(next.requesterOpenId).toBe('ou_peer')
+  if (chatType === 'p2p') {
+    expect(host.sendOriginCard).toHaveBeenLastCalledWith(expect.objectContaining({ userOpenId: 'ou_peer' }), expect.anything())
+  }
+  const answer = (operatorOpenId: string) => service.handleCardAction({ ...click(next.id), operatorOpenId })
+  expect((await answer('ou_other'))?.toastType).toBe('warning')
+  if (by === 'owner') {
+    expect(service.answerFromOwnerWeb(next.id, { answers: [{ id: 'q', selected: ['青色'] }] }).ok).toBe(true)
+  } else {
+    expect((await answer('ou_peer'))?.toastType).toBe(late ? 'info' : 'success')
+  }
+  expect((await second).status).toBe(late ? 'pending' : 'answered')
+  expect(service.listRecent()[0]).toMatchObject({ id: next.id, status: 'answered' })
+  expect(host.resumeQuestion).toHaveBeenCalledTimes(late ? 2 : 1)
+  if (chatType === 'p2p') {
+    store.upsertBot({ ...store.getBot(binding.botId)!, allowedUsers: ['ou_other'] })
+    expect((await service.requestForSession(input)).status).toBe('cancelled')
+    store.upsertBot({ ...store.getBot(binding.botId)!, allowedUsers: ['ou_peer'] })
+    store.upsertBinding({ ...binding, chatType, userOpenId: 'ou_other' })
+    expect((await service.requestForSession(input)).status).toBe('cancelled')
+  }
+  store.deleteBinding(binding.routeKey)
+  expect((await service.requestForSession(input)).status).toBe('cancelled')
+  expect(host.sendOriginCard).toHaveBeenCalledTimes(2)
+  service.dispose()
+})
+
+it.each(['admitted', 'discarded', 'idle', 'disposed', 'timeout'] as const)(
+  'waits for the exact session and user message before settling followup (%s)', async (outcome) => {
+    vi.useFakeTimers()
+    const { host, service, fake, input, click } = lateFixture()
+    const signal = new AbortController()
+    let completion!: Promise<unknown>
+    let message!: { id: string }
+    const agent = { session: { id: input.sessionId }, followup: vi.fn((msg) => { message = msg }) }
+    const event = (type: string, data: unknown) => fake.emit('session/event', agent.session, { type, data })
+    host.resumeQuestion.mockImplementation((job) => {
+      completion = runTurnAndCollectReply(fake.ctx, agent as never, [{ type: 'text', text: '回答' }], {
+        signal: signal.signal, onUserMessageSubmitted: job.onDispatched, onAdmitted: job.onAccepted,
+      }).catch(() => job.onRejected())
+      return true
+    })
+    const req = service.requestForSession(input)
+    await vi.advanceTimersByTimeAsync(5000)
+    const id = (await req).questionId!
+    await service.handleCardAction(click(id))
+    expect(agent.followup).toHaveBeenCalledOnce()
+    expect(loadWaitingQuestions(host.store.db)[0]?.submission?.delivery).toEqual({ kind: 'followup', messageId: message.id })
+    event('turn/start', { turn: 2 })
+    fake.emit('agent/inbox/claimed', { agent, message, turn: 2 })
+    event('step/start', { turn: 2, step: 0 })
+    fake.emit('session/event', { id: 'other' }, { type: 'user/message', data: message })
+    event('user/message', { id: 'other' })
+    expect(service.listPending()[0]?.queued).toBe(true)
+    expect(host.patchOriginCard).not.toHaveBeenCalled()
+    expect(service.listRecent()).toEqual([])
+    if (outcome === 'admitted') {
+      event('user/message', message)
+      event('user/message', message)
+      expect(host.patchOriginCard).toHaveBeenCalledOnce()
+      expect(service.listRecent()).toHaveLength(1)
+      expect(service.listPending()).toHaveLength(0)
+      signal.abort()
+    } else if (outcome === 'discarded') fake.emit('agent/inbox/discarded', { agent, message })
+    else if (outcome === 'idle') fake.emit('agent/status', { agent, status: 'idle' })
+    else if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(300_000)
+    else signal.abort()
+    await completion
+    if (outcome !== 'admitted') {
+      expect(service.listPending()[0]?.resumeError).toContain('重新提交')
+      expect(host.patchOriginCard).not.toHaveBeenCalled()
+      expect(service.listRecent()).toEqual([])
+      if (outcome === 'timeout') {
+        event('user/message', message)
+        expect(service.listPending()).toEqual([])
+        expect(host.patchOriginCard).toHaveBeenCalledOnce()
+        expect(agent.followup).toHaveBeenCalledOnce()
+      }
+    }
+    service.dispose()
+  },
+)
+
+it.each(['before', 'after', 'live', 'legacy'] as const)('reconciles a dispatched answer on restart (%s)', async (when) => {
+  vi.useFakeTimers()
+  const { host, service, fake, input, binding, click } = lateFixture()
+  const req = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const id = (await req).questionId!
+  host.resumeQuestion.mockImplementation((job) => {
+    if (when !== 'legacy') job.onDispatched('original')
+    return true
+  })
+  await service.handleCardAction(click(id))
+  const messageId = questionReplyId(id)
+  host.store.upsertPendingTurn({
+    id: messageId, messageId, sessionId: input.sessionId, userMessageId: 'original', targetTurn: 4,
+    botId: binding.botId, chatId: binding.chatId, routeKey: binding.routeKey, replyMode: 'chat',
+    trigger: 'mention', startedAtMs: Date.now(), allowSilentEmptyReply: false,
+  })
+  service.dispose()
+  const receipt = { type: 'user/message', data: { id: 'original' } }
+  const session = { id: input.sessionId, snapshotEvents: () => when === 'after' ? [receipt] : [] }
+  Object.assign(fake.ctx, {
+    sessions: { get: () => session },
+    agents: { get: () => when === 'live' ? { session, status: 'running' } : undefined },
+  })
+  const restored = new FeishuAskUserService(host)
+  restored.start()
+  expect(restored.listPending()[0]?.queued).toBe(true)
+  await restored.reconcileDispatched()
+  restored.resumeQueued()
+  expect(host.resumeQuestion).toHaveBeenCalledOnce()
+  if (when === 'live') {
+    expect(restored.listPending()[0]?.queued).toBe(true)
+    fake.emit('session/event', session, receipt)
+  }
+  if (when === 'before' || when === 'legacy') {
+    expect(restored.listPending()[0]?.resumeError).toContain('重新提交')
+    expect(host.store.listPendingTurns()).toHaveLength(0)
+    expect(host.patchOriginCard).not.toHaveBeenCalled()
+    const remove = vi.fn(() => true)
+    const inbox = { nextTurn: [{ id: 'other' }, { id: 'original' }], nextStep: [], remove }
+    host.resumeQuestion.mockImplementationOnce((job) => {
+      expect(prepareQuestionRetry({ session, inbox } as never, job.previous!.delivery!)).toBe(true)
+      expect(remove).toHaveBeenCalledExactlyOnceWith('original')
+      job.onDispatched('retry')
+      job.onAccepted()
+      return true
+    })
+    await restored.handleCardAction(click(id))
+    expect(host.resumeQuestion).toHaveBeenCalledTimes(2)
+  }
+  expect(host.patchOriginCard).toHaveBeenCalledOnce()
+  expect(restored.listPending()).toEqual([])
+  expect(restored.listRecent()).toHaveLength(1)
+  restored.dispose()
+  restored.start()
+  restored.resumeQueued()
+  expect(restored.listPending()).toEqual([])
+  expect(host.patchOriginCard).toHaveBeenCalledOnce()
+  restored.dispose()
+})
+
+it.each(['sync', 'discard', 'restart', 'cancel'] as const)(
+  'records a timed native reply before steering and settles only on receipt (%s)', async (when) => {
+    vi.useFakeTimers()
+    const { service, host, fake, input, click, binding } = lateFixture()
+    const agent = { session: { id: input.sessionId }, status: 'running' }
+    Object.assign(host, { getExecutingTurnContext: () => ({
+      ...binding, executionId: 'native', replyInThread: false, messageId: 'om_root',
+    }) })
+    const answers = [{ id: 'q', selected: ['青色'] }]
+    const callId = 'call_native'
+    const message = {
+      source: { kind: 'user-question-reply', callId, outcome: 'answered' },
+      content: [{ type: 'text', text: JSON.stringify({ kind: 'answer_to_pending_question', callId, answers }) }],
+    }
+    const receipt = { type: 'user/message', data: message }
+    const answer = vi.fn(() => {
+      expect(loadWaitingQuestions(host.store.db)[0]?.submission?.answers).toEqual(answers)
+      if (when === 'sync') fake.emit('session/event', agent.session, receipt)
+      return true
+    })
+    fake.services.set('userQuestions', { answer })
+    const req = fake.dispatchWaterfall('user-questions/request', {
+      agent, questions: input.questions, wait: { timed: true, callId },
+    }, async () => ({ answers: [] }))
+    const expired = expect(req).rejects.toMatchObject({ code: 'ASK_TIMED_OUT' })
+    await vi.advanceTimersByTimeAsync(5000)
+    await expired
+    const id = service.listPending()[0]!.id
+    await service.handleCardAction(click(id))
+    expect(answer).toHaveBeenCalledOnce()
+    if (when === 'restart') {
+      service.dispose()
+      const close = vi.fn(async () => {})
+      fake.services.set('sessionPersistence', { open: async () => ({
+        read: async () => ({ events: [receipt] }), close,
+      }) })
+      service.start()
+      await service.reconcileDispatched()
+      service.resumeQueued()
+      expect(close).toHaveBeenCalledOnce()
+      expect(host.resumeQuestion).not.toHaveBeenCalled()
+    } else if (when === 'discard') {
+      fake.emit('agent/inbox/discarded', { agent, message })
+      expect(service.listPending()[0]?.resumeError).toContain('重新提交')
+      expect(host.patchOriginCard).not.toHaveBeenCalled()
+      expect(service.answerFromOwnerWeb(id, { answers }).ok).toBe(true)
+      expect(host.resumeQuestion).toHaveBeenCalledOnce()
+    } else if (when === 'cancel') {
+      const remove = vi.fn(() => true)
+      const inbox = { nextStep: [{ id: 'unrelated' }, { ...message, id: 'answer' }], nextTurn: [], remove }
+      Object.assign(fake.ctx, { agents: { get: () => ({ ...agent, inbox }) } })
+      service.cancelMatching({ sessionId: input.sessionId })
+      expect(remove).toHaveBeenCalledExactlyOnceWith('answer')
+      fake.emit('session/event', agent.session, receipt)
+    }
+    expect(service.listPending()).toEqual([])
+    expect(service.listRecent()).toHaveLength(1)
+    expect(service.listRecent()[0]?.status).toBe(when === 'cancel' ? 'cancelled' : 'answered')
+    expect(host.patchOriginCard).toHaveBeenCalledOnce()
+    expect(answer).toHaveBeenCalledOnce()
+    service.dispose()
+  },
+)
+
+it('never treats a turn number as an admission or replays an unverified legacy answer', async () => {
+  vi.useFakeTimers()
+  const { host, service, input, click, binding } = lateFixture()
+  const req = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const id = (await req).questionId!
+  host.resumeQuestion.mockReturnValueOnce(true)
+  await service.handleCardAction(click(id))
+  const messageId = questionReplyId(id)
+  host.store.upsertPendingTurn({
+    id: messageId, messageId, sessionId: input.sessionId, targetTurn: 4, botId: binding.botId,
+    chatId: binding.chatId, routeKey: binding.routeKey, replyMode: 'chat', trigger: 'mention',
+    startedAtMs: Date.now(), allowSilentEmptyReply: false,
+  })
+  service.dispose()
+  service.start()
+  await service.reconcileDispatched()
+  service.resumeQueued()
+  expect(service.listPending()[0]?.resumeError).toContain('重新提交')
+  expect(service.listRecent()).toEqual([])
+  expect(host.resumeQuestion).toHaveBeenCalledOnce()
+  expect(host.store.listPendingTurns()).toHaveLength(0)
+  service.dispose()
 })

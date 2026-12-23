@@ -305,7 +305,10 @@ export async function cancelTurnsByUserRequest(
   }
 
   let cancelledAgent = false
-  let cancelledAsks = 0
+  let cancelledAsks = host.cancelQuestions?.({
+    botId: request.botId,
+    ...(knownSessionId ? { sessionId: knownSessionId } : { routeKey: request.routeKey }),
+  }) ?? 0
   for (const sessionId of targetSessionIds) {
     cancelledAsks += host.peerCollab?.cancelSessionLocalAsks?.(sessionId) ?? 0
     const liveAgent =

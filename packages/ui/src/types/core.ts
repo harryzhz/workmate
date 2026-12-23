@@ -669,6 +669,8 @@ export interface PendingUserQuestionView {
   chatType: 'p2p' | 'group'
   questions: AskUserQuestionItem[]
   mode: 'blocking' | 'continued'
+  readonly queued?: boolean
+  readonly resumeError?: string
   requesterOpenId?: string
   requesterName?: string
   cardMessageId?: string

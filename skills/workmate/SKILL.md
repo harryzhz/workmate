@@ -131,7 +131,9 @@ workmate memory delete <memoryId> [--hard]   # --hard 会话内需管理员审�
 workmate approval request --tool "deploy-prod" --reason "发布生产配置变更" [--timeout 300]
 workmate approval list
 
-# 发送交互提问卡片（回答/跳过退出码 0，超时/取消退出码 2；每题自动支持自定义补充新选项）
+# 发送交互提问卡片（回答/跳过退出码 0，取消或授权超时退出码 2，普通提问待答 pending 退出码 3；每题自动支持自定义补充新选项）
+# pending 表示已结束前台等待，原卡仍可答。停止依赖决定的步骤并结束本轮，不猜答案、不重问、不轮询。
+# 提交后自动在原会话续办一次。跳过不代表授权，审批仍须明确同意。超长内容见原对话同名编号附件。
 # 单题单选 / 多选（--required 标记必填）
 workmate ask --question "请选择发布策略" --header "发布方式" \
   --option "灰度发布 (Recommended)::先放 10% 流量观察" --option "全量发布::直接全量生效" \

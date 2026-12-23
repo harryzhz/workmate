@@ -1388,6 +1388,7 @@ export class AgentToolFacade {
   async sendOriginCard(
     origin: LarkReminderOrigin,
     card: Record<string, unknown>,
+    anchorMode: 'default' | 'preserve-reply' = 'default',
   ): Promise<{ readonly messageId?: string }> {
     const bot = this.host.store.getBot(origin.botId)
     if (!bot) return {}
@@ -1403,12 +1404,12 @@ export class AgentToolFacade {
       return { ...(sent.messageId ? { messageId: sent.messageId } : {}) }
     }
     if (!origin.chatId) return {}
-    const inThread = Boolean(origin.deliveryMode === 'thread' && origin.replyToMessageId)
+    const inThread = origin.deliveryMode === 'thread'
+    const anchor = inThread || anchorMode === 'preserve-reply' ? origin.replyToMessageId : undefined
     const sent = await transport.sendReply({
       chatId: origin.chatId,
-      ...(inThread
-        ? { replyToMessageId: origin.replyToMessageId!, replyMode: 'new-topic' as const }
-        : { replyMode: 'chat' as const }),
+      replyToMessageId: anchor,
+      replyMode: anchor ? (inThread ? 'new-topic' : 'reply') : 'chat',
       card: preparedCard,
     })
     return { ...(sent.messageId ? { messageId: sent.messageId } : {}) }

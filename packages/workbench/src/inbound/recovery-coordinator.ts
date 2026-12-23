@@ -1,3 +1,4 @@
+import { isQuestionReply, questionReplyDecision } from '../ask-user-resume.js'
 import type {
   InboundLarkMessage,
   LarkBotConfig,
@@ -98,7 +99,13 @@ export class TurnRecoveryCoordinator {
   async recoverStalePendingTurns(botId?: string, nowMs = Date.now()): Promise<number> {
     const stale = this.host.store.listPendingTurns().filter((item) => {
       if (botId && item.botId !== botId) return false
-      return !this.registry.activeTurns.has(item.id) && !this.recoveringTurnIds.has(item.id)
+      if (this.registry.activeTurns.has(item.id) || this.recoveringTurnIds.has(item.id)) return false
+      // The durable question claim owns queued replies. Never route an answer as a fresh inbound command.
+      if (isQuestionReply(item.id) && !item.userMessageId && item.targetTurn === undefined) {
+        this.host.store.deletePendingTurn(item.id)
+        return false
+      }
+      return true
     })
     if (stale.length === 0) return 0
 
@@ -507,12 +514,13 @@ export class TurnRecoveryCoordinator {
       (item.inboundMsg.chatType === 'group'
         ? this.host.store.resolveChatName(bot.id, item.inboundMsg.chatId)
         : undefined)
-    const decision = this.routing.resolveDecisionForMessage(
-      bot,
-      item.inboundMsg,
-      groupConfig,
-      knownChatName,
-    )
+    const binding = isQuestionReply(item.id) ? this.host.store.getBinding(item.routeKey) : undefined
+    if (isQuestionReply(item.id) && binding?.sessionId !== item.sessionId) return false
+    const decision = binding
+      ? questionReplyDecision(bot, groupConfig, binding, item.inboundMsg, {
+          routeKey: item.routeKey, sessionMode: 'thread', replyMode: item.replyMode,
+        })
+      : this.routing.resolveDecisionForMessage(bot, item.inboundMsg, groupConfig, knownChatName)
     if (decision.action !== 'agent') return false
     const isHotReload = item.interruptKind === 'hot_reload'
     if (isHotReload) {
@@ -808,7 +816,7 @@ export class TurnRecoveryCoordinator {
       }
 
       // 3. Fallback: automatically resume eligible interrupted turns by replaying into the existing session.
-      if (bot?.enabled && canAutoResumePendingTurn(item, nowMs, { phase: 'startup' })) {
+      if (bot?.enabled && !isQuestionReply(item.id) && canAutoResumePendingTurn(item, nowMs, { phase: 'startup' })) {
         const started = this.launchReplayRecoveryTask({
           bot,
           transport,
@@ -893,7 +901,7 @@ export class TurnRecoveryCoordinator {
       onDone,
     } = input
     const replayMsg = item.inboundMsg
-    if (!replayMsg) return false
+    if (!replayMsg || isQuestionReply(item.id)) return false
     const knownChatName =
       item.chatName ||
       (replayMsg.chatType === 'group'
