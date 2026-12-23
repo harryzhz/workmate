@@ -54,11 +54,15 @@ flowchart TB
 - 跨机话题从最新消息向前逐页读取，只取计数所需的消息和发送者信息。机器人附件不计轮次，同一伙伴跨页连续发言只算一轮。读到最近的人类发言、话题起点或已能确定超限时停止。每页最多 50 条，最多 8 页，共用 1.5 秒时限。历史中断、游标异常或预算耗尽仍无法确认轮数时，拦截本次接力并记录 `peer_collab_history_incomplete`。普通历史查询仍最多返回 100 条。
 - 命中白名单时，按 `PeerHopTracker` 本地计数与远端话题历史重算（`countPriorPeerCollabHops`，同一伙伴连续发言合并为一轮）取最大值计算当前 `hopCount`：
   - `hopCount > maxHops`：直接阻断并记录 `peer_collab_events(kind='blocked')`。
-  - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，通知 Agent 汇总共识/分歧并 `@发起人` 拍板，同时后端硬拒绝该轮再次调用 `handoff`。
+  - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，汇总结果并通知已核实的人类发起人，不默认要求确认。后端同时拒绝暂存交棒和 `--immediate`。
 - 收到对方纯客套收尾（如「收到」「好的，辛苦了」「LGTM」）且无图片附件时，在 `InboundPipeline` 以零 LLM 成本快速静默跳过。
 
 ### Turn-End Dispatch（回合末统一交棒）与协作名录注入
 
+- **小队暂停时怎么说**：仅当确需人介入时，生效小队的主控和成员在公开回复或卡片的第一句写清谁在哪里做什么，再说原因、完成标准和下一步。决策列选项、影响和推荐理由。内部可处理、等待 CI、已完成或用户叫停时不索要确认。
+- **让人能接着办**：有有效原卡，只引导在原卡提交，不另要点名或文字。否则，确需文字补资料时，请人在原话题输入 `@`、选中当前回复伙伴并同条发送内容；仅点名模式会忽略纯文字。只缺接力时点名生效主控；主控停用、未入群或离线时由当前伙伴接收并跟进。继续接力和审批超时都不代表授权。
+- **飞书选人和内部交棒分开**：选人提示只用接收者现有连接已核实的飞书显示名，不在入站时请求资料。名称不可靠时由当前伙伴接收，例如「请在原话题输入 `@`，选中与本条消息发送者同名、同头像的机器人，同条发送『继续核对导出文件行数』。」不猜别名、不代点名、不改触发策略。内部名录和 `peer handoff` 仍用 WorkMate 配置名。
+- **整批末轮优先**：无论首轮还是续聊，排队合批中只要有末轮，保留用户正文、多人分工和收尾通知，不再提示交棒。暂存和立即交棒均返回 409。
 - **协作名录自动注入（`<collab_peers>` + 续轮锚点）**：只要群聊开启 `collab.enabled` 且配置了协作伙伴，无论由 `listener`、单 `@` 还是多 `@` 触发，新会话首轮均由 `InboundPayloadHydrator` 自动注入 `<collab_peers>` 名录（包含伙伴名称、职责分工 `roleSummary`、路由模式 `local`/`feishu` 与主控身份）；长会话后续续轮（非末轮）则在 `<lark_context>` 内注入单行轻量协作锚点，防止长上下文稀释队友分工意识。对于单智能体 + 单群聊（非私聊、非复用原会话、非多群广播）的定时任务（`ScheduleNotifier`），首轮同样复用同一套 `resolvePromptCollabRoster` + `composeCollabPeersReminder` 自动注入 `<collab_peers>`。
 - **回合末统一交棒**：`workmate peer handoff` 默认将交棒请求暂存在当前活跃回合（群聊交互走 `TurnStateRegistry.stagePendingHandoff`，定时任务走 `ScheduleNotifier.stagePendingHandoff`，均保持同轮单槽替换语义防并发扇出），等待本轮主回复或定时任务主卡片成功投递飞书后再触发投递：
   - 若本轮被静默（`workmate silence` / 空输出 / `<no_reply/>`）、命中非工作日免打扰或 `notifyOn="error_only"`、撤回、禁用、裸 `/cancel` / `aborted` 取消或异常失败，暂存交棒自动清空，避免产生幽灵交棒；定时任务多目标广播时仅对归属 `(botId, chatId)` 的群聊派发一次。

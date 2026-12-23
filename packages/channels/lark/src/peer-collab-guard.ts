@@ -183,6 +183,9 @@ export function evaluateBotDirectMention(input: {
   return { kind: 'block', reason: 'bot_mention_blocked' }
 }
 
+export const PEER_COLLAB_FINAL_ROUND_GUIDANCE =
+  '本轮已达自动接力上限，禁止继续交棒、调用 `workmate peer handoff` 或 @ 其他智能体。请直接汇总结果和剩余工作，@ 已核实的人类发起人通知收尾；身份不明只用职责称谓。通知不等于要求确认，确需人介入时先说具体动作。'
+
 export function composePeerCollabTurnReminder(meta: PeerCollabTurnMeta): string {
   const attrs = [
     `hop="${meta.hopCount}"`,
@@ -196,9 +199,7 @@ export function composePeerCollabTurnReminder(meta: PeerCollabTurnMeta): string 
     `当前消息由协作同伴（${meta.peerName || meta.peerOpenId || '同伴智能体'}）触发，属于本话题第 ${meta.hopCount}/${meta.maxHops} 轮智能体协作。`,
   ]
   if (meta.finalRound) {
-    lines.push(
-      '末轮收敛约束：本轮已达最大自动协作轮次上限；请直接总结当前共识、分歧或交付结果并 @ 人类发起人确认拍板，禁止调用 `workmate peer handoff` 或继续 @ 其他智能体。',
-    )
+    lines.push(`末轮收敛约束：${PEER_COLLAB_FINAL_ROUND_GUIDANCE}`)
   } else {
     lines.push(
       '协作收敛约束：若对方仅做确认、致谢或结论已收口无需补充，请直接调用 `workmate silence` 保持静默，切勿礼貌性互回；确需交棒给其他同伴时，在输出最终结论前运行 `workmate peer handoff --to <同伴> --summary "<摘要>"`（切勿在正文手写多个 @ 触发并发）。',

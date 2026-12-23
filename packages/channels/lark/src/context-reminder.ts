@@ -136,6 +136,7 @@ export interface LarkConversationContextInput {
    * a collab-enabled group session so long conversations retain teammate awareness.
    */
   readonly collabFollowupNote?: string
+  readonly finalCollabRound?: boolean
 }
 
 function buildLarkContextAttrs(input: LarkConversationContextInput): string[] {
@@ -216,6 +217,7 @@ function formatQuotedMessageLines(input: LarkConversationContextInput): string[]
 }
 
 function resolveReplyConstraintLine(input: LarkConversationContextInput): string | undefined {
+  if (input.finalCollabRound) return undefined
   if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
     return `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`
   }

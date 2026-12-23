@@ -1,11 +1,14 @@
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import {
+  PEER_COLLAB_FINAL_ROUND_GUIDANCE,
   buildAttachedRecentContextImageSummaries,
   composeCoalescedUserText,
   composeCollabPeersFollowupNote,
   composeCollabPeersReminder,
   composeLarkContextReminder,
+  composeMultiMentionCoordinatorReminder,
+  composePeerCollabTurnReminder,
   composeProactiveSessionReminder,
   composeRouterHandoffReminder,
   composeTurnPrompt,
@@ -33,6 +36,35 @@ import { composeDebouncedListenerUserText } from './turn-state-registry.js'
 const TRIAGE_HISTORY_BACKFILL_TIMEOUT_MS = 1_200
 const MAX_BATCH_IMAGES = 10
 const MAX_TRACKED_SESSIONS = 1_000
+
+function collectBatchReminders(items: readonly QueuedWorkerTurnItem[], effectiveDecision: AgentDecision) {
+  const finalTurn = effectiveDecision.peerCollab?.finalRound
+    ? effectiveDecision.peerCollab
+    : items.find((item) => item.decision.peerCollab?.finalRound)?.decision.peerCollab
+  const isFinalCollabRound = Boolean(
+    finalTurn || items.some((item) => item.activeTurn?.peerCollabFinalRound),
+  )
+  const staticListenerReminders = new Set<string>()
+  const dynamicTurnReminders = new Set<string>()
+  for (const { decision } of items) {
+    for (const reminder of decision.turnReminders) {
+      if (isFinalCollabRound && reminder.startsWith('<peer_collab ')) continue
+      if (reminder.trimStart().startsWith('<listener')) staticListenerReminders.add(reminder)
+      else dynamicTurnReminders.add(reminder)
+    }
+    if (decision.coMentionedPeers?.length) {
+      dynamicTurnReminders.add(
+        composeMultiMentionCoordinatorReminder(decision.coMentionedPeers, isFinalCollabRound),
+      )
+    }
+  }
+  if (isFinalCollabRound) {
+    dynamicTurnReminders.add(
+      finalTurn ? composePeerCollabTurnReminder(finalTurn) : PEER_COLLAB_FINAL_ROUND_GUIDANCE,
+    )
+  }
+  return { isFinalCollabRound, staticListenerReminders, dynamicTurnReminders }
+}
 
 export function collectSessionInjectedMessageIds(session?: Session): Set<string> {
   const ids = new Set<string>()
@@ -488,25 +520,27 @@ export class InboundPayloadHydrator {
     readonly chatType: InboundLarkMessage['chatType']
     readonly chatId: string
     readonly selfBotOpenId?: string
+    readonly trigger: AgentDecision['trigger']
     readonly isNewSession: boolean
     readonly isFinalCollabRound: boolean
-  }): { readonly firstTurnReminder?: string; readonly followupNote?: string } {
-    if (input.chatType !== 'group') return {}
+  }): {
+    readonly firstTurnReminder?: string
+    readonly followupNote?: string
+    readonly teamManaged?: boolean
+  } {
+    if (input.chatType !== 'group' || input.trigger === 'peer-ask') return {}
     const roster = this.host.peerCollab?.resolvePromptCollabRoster?.({
       botId: input.botId,
       chatId: input.chatId,
       ...(input.selfBotOpenId ? { selfBotOpenId: input.selfBotOpenId } : {}),
     })
     if (!roster) return {}
+    const promptInput = { ...roster, finalRound: input.isFinalCollabRound }
     if (input.isNewSession) {
-      const firstTurnReminder = composeCollabPeersReminder({
-        ...roster,
-        ...(input.isFinalCollabRound ? { finalRound: true } : {}),
-      })
-      return firstTurnReminder ? { firstTurnReminder } : {}
+      const firstTurnReminder = composeCollabPeersReminder(promptInput)
+      return { firstTurnReminder, teamManaged: roster.teamManaged }
     }
-    if (input.isFinalCollabRound) return {}
-    const followupNote = composeCollabPeersFollowupNote(roster)
+    const followupNote = composeCollabPeersFollowupNote(promptInput)
     return followupNote ? { followupNote } : {}
   }
 
@@ -541,27 +575,12 @@ export class InboundPayloadHydrator {
           earlierBatchMessageIds.has(primary.msg.parentId)),
     )
 
-    const seenTurnReminders = new Set<string>()
-    const staticListenerReminders: string[] = []
-    const dynamicTurnReminders: string[] = []
-    for (const item of items) {
-      for (const r of item.decision.turnReminders) {
-        if (seenTurnReminders.has(r)) continue
-        seenTurnReminders.add(r)
-        if (r.trimStart().startsWith('<listener')) {
-          staticListenerReminders.push(r)
-        } else {
-          dynamicTurnReminders.push(r)
-        }
-      }
-    }
+    const { isFinalCollabRound, staticListenerReminders, dynamicTurnReminders } =
+      collectBatchReminders(items, effectiveDecision)
 
-    const isFinalCollabRound = Boolean(
-      effectiveDecision.peerCollab?.finalRound ||
-        items.some((item) => item.decision.peerCollab?.finalRound),
-    )
     const collabHints = this.resolveCollabPromptHints({
       botId: bot.id,
+      trigger: effectiveDecision.trigger,
       chatType: primary.msg.chatType,
       chatId: primary.msg.chatId,
       ...(transport.state?.botOpenId ?? primary.msg.botOpenId
@@ -588,7 +607,7 @@ export class InboundPayloadHydrator {
     if (collabHints.firstTurnReminder) {
       reminders.push(collabHints.firstTurnReminder)
     }
-    if (isNewSession && staticListenerReminders.length > 0) {
+    if (isNewSession && staticListenerReminders.size > 0) {
       reminders.push(...staticListenerReminders)
     }
     if (isNewSession) {
@@ -600,7 +619,8 @@ export class InboundPayloadHydrator {
 
       const inMultiTeamContext = Boolean(
         primary.msg.chatType === 'group' &&
-          this.host.store.inspectEffectiveGroup?.(bot.id, primary.msg.chatId)?.managed,
+          (collabHints.teamManaged ??
+            this.host.store.inspectEffectiveGroup?.(bot.id, primary.msg.chatId)?.managed),
       )
       const memoryReminder = this.host.memory?.composeFirstTurnReminder(
         {
@@ -733,6 +753,7 @@ export class InboundPayloadHydrator {
         replyMode: effectiveDecision.replyMode,
         useCard: effectiveDecision.useCard,
         includeFullGuide: isNewSession,
+        finalCollabRound: isFinalCollabRound,
         ...(collabHints.followupNote ? { collabFollowupNote: collabHints.followupNote } : {}),
         ...(primaryQuoteAlreadyInSession ? { quoteAlreadyInSession: true } : {}),
         ...(primaryQuote
@@ -755,12 +776,10 @@ export class InboundPayloadHydrator {
       }),
     )
 
-    if (!isNewSession && staticListenerReminders.length > 0) {
+    if (!isNewSession && staticListenerReminders.size > 0) {
       reminders.push(...staticListenerReminders)
     }
-    if (dynamicTurnReminders.length > 0) {
-      reminders.push(...dynamicTurnReminders)
-    }
+    reminders.push(...dynamicTurnReminders)
 
     const combinedUserText =
       items.length === 1

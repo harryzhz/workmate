@@ -2,8 +2,6 @@ import {
   DEFAULT_COLLAB_MAX_HOPS,
   MessageDeduplicator,
   buildRouteKey,
-  composeMultiMentionCoordinatorReminder,
-  composeTurnPrompt,
   isCollabPeerSender,
   isGroupEnabled,
   isPurePoliteClosingText,
@@ -752,12 +750,9 @@ export class InboundPipeline {
         return { kind: 'stop' }
       }
       if (arbitration.action === 'lead' && arbitration.coMentionedPeers.length > 0) {
-        const coordReminder = composeMultiMentionCoordinatorReminder(arbitration.coMentionedPeers)
-        const nextReminders = [...decision.turnReminders, coordReminder]
         effectiveDecision = {
           ...decision,
-          turnReminders: nextReminders,
-          promptText: composeTurnPrompt(nextReminders, decision.userText),
+          coMentionedPeers: arbitration.coMentionedPeers,
           ...(!decision.receivedReactionEmoji ? { receivedReactionEmoji: 'OnIt' } : {}),
         }
       }

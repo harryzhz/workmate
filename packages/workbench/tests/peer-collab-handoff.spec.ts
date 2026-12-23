@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
+  decideLarkRouting,
   type InboundLarkMessage,
   type LarkBotTransport,
   type LarkHistoryMessage,
@@ -644,23 +645,22 @@ describe('PeerCollabService — candidates, local sync, staging, Turn-End Dispat
 
       // Final round blocks both staged and immediate handoffs
       isFinalRound = true
-      await expect(
-        svc.stageOrDispatchHandoff({
-          sessionId: 'sess_1',
-          to: 'Beta',
-          summary: '试图越界交棒',
-          enforceCliScope: true,
-        }),
-      ).rejects.toMatchObject({ code: 'peer_collab_final_round', status: 409 })
-      await expect(
-        svc.stageOrDispatchHandoff({
-          sessionId: 'sess_1',
-          to: 'Beta',
-          summary: '试图立即越界交棒',
-          immediate: true,
-          enforceCliScope: true,
-        }),
-      ).rejects.toMatchObject({ code: 'peer_collab_final_round', status: 409 })
+      for (const immediate of [false, true]) {
+        await expect(
+          svc.stageOrDispatchHandoff({
+            sessionId: 'sess_1',
+            to: 'Beta',
+            summary: '试图越界交棒',
+            immediate,
+            enforceCliScope: true,
+          }),
+        ).rejects.toMatchObject({
+          code: 'peer_collab_final_round',
+          status: 409,
+          message: expect.stringMatching(/禁止继续交棒.*通知不等于要求确认/),
+        })
+      }
+      expect(sentProactive).toHaveLength(0)
       isFinalRound = false
 
       // Turn-End Dispatch sends file + native `msg_type: 'text'` with `<at user_id="ou_beta">`
@@ -1014,6 +1014,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
       )
       const firstText = (firstBlocks[0] as { type: 'text'; text: string }).text
       expect(firstText).toContain('<collab_peers role="coordinator" max_hops="6">')
+      expect(firstText).not.toContain('小队暂停')
       expect(firstText).toContain('Beta（同机在线，支持 handoff / ask）：负责编码实现与单测')
       expect(firstText).toContain('Gamma（跨机飞书，支持 handoff）：负责独立审查验证')
 
@@ -1035,6 +1036,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
       )
       const followupText = (followupBlocks[0] as { type: 'text'; text: string }).text
       expect(followupText).not.toContain('<collab_peers')
+      expect(followupText).not.toContain('小队暂停')
       expect(followupText).toContain('协作伙伴：Beta（负责编码实现与单测）、Gamma（负责独立审查验证）')
 
       // 3. Final peer-collab round follow-up -> skips handoff nudge so it does not contradict final_round
@@ -1054,6 +1056,246 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
       )
       const finalText = (finalBlocks[0] as { type: 'text'; text: string }).text
       expect(finalText).not.toContain('协作伙伴：')
+      expect(finalText).not.toContain('小队暂停')
+    } finally {
+      store.close()
+    }
+  })
+
+  function teamPromptFixture(store: LarkBridgeStore, coordinator: string) {
+    const bot = store.upsertBot({
+      ...makeBot('bot-a', 'Alpha', 'cli_a'),
+      mentionTriggerMode: 'mention_only',
+    })
+    const peer = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+    const third = store.upsertBot(makeBot('bot-c', 'Gamma', 'cli_c'))
+    const chatId = 'oc_team'
+    for (const member of coordinator === 'absent' ? [bot, peer] : [bot, peer, third]) {
+      store.mergeDiscoveredChats(member.id, [
+        { botId: member.id, botName: member.name, larkAppId: member.larkAppId, chatId, name: '协作群' },
+      ])
+    }
+    if (coordinator === 'group-disabled') {
+      store.upsertGroup({ botId: third.id, chatId, enabled: false })
+    }
+    const ctx = { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never
+    const states = [bot, peer, third].map((member, index) => ({
+      botId: member.id,
+      larkAppId: member.larkAppId,
+      name: member.name,
+      connected: member !== third || coordinator !== 'offline',
+      remoteBotName: ['飞书甲', '飞书乙', '飞书丙'][index],
+    }))
+    const fetchBotProfile = vi.fn()
+    const connections = {
+      listBotStatuses: () => states.map(({ botId, larkAppId, name, connected }) =>
+        ({ botId, larkAppId, name, connected })),
+      getTransport: (id: string) => {
+        const state = states.find((entry) => entry.botId === id)
+        return state ? { state, fetchBotProfile } : undefined
+      },
+    } as never
+    const peerCollab = new PeerCollabService({
+      ctx,
+      store,
+      connections,
+      getFacade: () => ({
+        resolveCliSessionIdentity: () => ({ canonicalSessionId: 'sess_team', provided: true }),
+        resolveAgentContext: () => ({ bound: true, botId: bot.id, chatId }),
+      }) as never,
+      getInbound: () => ({
+        stagePendingHandoff: () => ({ matched: true, finalRoundBlocked: false }),
+      }) as never,
+    })
+    const hydrator = new InboundPayloadHydrator({
+      ctx, store, connections, peerCollab,
+    } as unknown as InboundPipelineHost)
+    const transport = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+    const route = (priorHops: number, human = false) => {
+      const msg = makeInboundMsg({
+        messageId: `om_turn_${priorHops}`,
+        ...(human ? { senderType: 'user' as const, senderOpenId: 'ou_human' } : {}),
+      })
+      const decision = decideLarkRouting(bot, msg, {
+        groupConfig: store.getEffectiveGroup(bot.id, chatId),
+        hasActiveSessionForRoute: () => priorHops > 0,
+        getPeerCollabHopCount: () => priorHops,
+      })
+      if (decision.action !== 'agent') throw new Error(`Unexpected routing: ${decision.action}`)
+      return {
+        msg,
+        decision,
+        traceId: 'tr_test',
+        mediaCache: new InboundMediaCache(),
+        cancelController: new AbortController(),
+        activeTurn: { settled: false } as never,
+      }
+    }
+    const render = async (items: ReturnType<typeof route>[], first: boolean) => {
+      const blocks = await hydrator.buildBatchPrompt(bot, transport, items, items.at(-1)!.decision, first)
+      return blocks.map((block) => block.type === 'text' ? block.text : '').join('')
+    }
+    const bindTeam = () => {
+      store.upsertCollabTeam({
+        id: 'team_review',
+        name: '复核小队',
+        maxHops: 3,
+        coordinatorMemberId: coordinator === 'self' ? 'lead' : coordinator === 'peer' ? 'review' : 'other',
+        members: [
+          { memberId: 'lead', botId: bot.id, roleName: 'Alpha' },
+          { memberId: 'review', botId: peer.id, roleName: 'Beta' },
+          { memberId: 'other', botId: third.id, roleName: 'Gamma' },
+        ],
+      })
+      store.upsertCollabTeamBinding({
+        chatId,
+        teamId: 'team_review',
+        enabled: true,
+        memberOverrides: coordinator === 'disabled' ? { other: { enabled: false } } : {},
+        resolvedPeerOpenIds: { [bot.id]: { [peer.id]: 'ou_beta', [third.id]: 'ou_gamma' } },
+      })
+    }
+    return { bot, chatId, bindTeam, route, render, peerCollab, states, fetchBotProfile }
+  }
+
+  const coordinators = ['self', 'peer', 'disabled', 'absent', 'offline', 'group-disabled']
+  it.each(coordinators)('guides managed public turns with coordinator: %s', async (coordinator) => {
+    const store = createTempStore()
+    try {
+      const { bot, chatId, bindTeam, route, render } = teamPromptFixture(store, coordinator)
+      const target = coordinator === 'peer' ? '主控「飞书乙」' : '当前回复伙伴「飞书甲」'
+      expect(store.inspectEffectiveGroup(bot.id, chatId)?.collabSource).toBe('auto_local')
+      expect(await render([route(0, true)], true)).not.toContain('小队暂停')
+      bindTeam()
+      const initial = route(0, true)
+      const middle = route(1)
+      const last = route(2)
+      const firstText = await render([initial], true)
+      const middleText = await render([middle], false)
+      expect(firstText).toContain(`<collab_peers role="${coordinator === 'self' ? 'coordinator' : 'member'}"`)
+      expect(middleText).toContain('协作伙伴：')
+      expect(middleText).not.toContain('<collab_peers')
+      expect(middleText).not.toContain('继续接力')
+      const lastFirst = await render([last], true)
+      const lastFollowup = await render([middle, last], false)
+      for (const text of [firstText, middleText, lastFirst, lastFollowup]) {
+        expect(text.match(/小队暂停/g)).toHaveLength(1)
+        expect(text).toMatch(/仅确需人介入.*第一句.*谁.*哪里.*原因、完成标准/)
+        expect(text).toMatch(/选项、影响、推荐及理由.*不在群里索要密钥/)
+        expect(text).toMatch(/有效的原卡.*提交.*不重问、不另要点名或文字.*审批超时未授权/)
+        expect(text).toMatch(/无有效原卡.*补资料.*原话题输入 @.*选中当前回复伙伴「飞书甲」.*同一条消息.*不代为点名/)
+        expect(text).toMatch(/内部可解决.*已完成.*不要人确认/)
+      }
+      for (const text of [lastFirst, lastFollowup]) {
+        expect(text).toContain('final_round="true"')
+        expect(text).toContain(`仅当只差继续接力，首句请发起人在原话题输入 @，从列表选中${target}`)
+        expect(text).toMatch(/「继续」开头.*剩余任务.*可复制/)
+        expect(text.includes('由你本人接收和跟进')).toBe(coordinator !== 'peer' && coordinator !== 'self')
+        if (coordinator === 'disabled' || coordinator === 'absent') {
+          expect(text).not.toMatch(/Gamma|提及主控|选中主控/)
+        }
+        expect(text).not.toMatch(/主控[：「]Gamma|选中主控「Gamma」|飞书丙/)
+        expect(text).toContain('继续不等于授权')
+        expect(text).not.toMatch(/协作伙伴：|协作指引：|handoff --to|礼貌性互回|确认拍板/)
+      }
+      const replay = { ...middle, activeTurn: { peerCollabFinalRound: true } as never }
+      const recoveredText = await render([replay], false)
+      expect(recoveredText).toContain('禁止继续交棒')
+      expect(recoveredText).not.toMatch(/handoff --to|礼貌性互回/)
+      const supplement = (mention: boolean) => decideLarkRouting(bot, makeInboundMsg({
+        senderType: 'user',
+        senderOpenId: 'ou_human',
+        text: mention ? '@_user_1 2026-12' : '2026-12',
+        mentions: mention ? initial.msg.mentions : [],
+      }), {
+        groupConfig: store.getEffectiveGroup(bot.id, chatId),
+        hasActiveSessionForRoute: () => true,
+        getRouteTrigger: () => 'peer-collab',
+      })
+      expect(supplement(false)).toMatchObject({ action: 'ignore', reason: 'no_matching_rule' })
+      expect(supplement(true)).toMatchObject({
+        action: 'agent', trigger: 'mention', routeKey: middle.decision.routeKey, userText: '2026-12',
+      })
+      const privateTurn = { ...initial, msg: { ...initial.msg, chatType: 'p2p' as const } }
+      expect(await render([privateTurn], true)).not.toContain('小队暂停')
+      const ask = { ...initial, decision: { ...initial.decision, trigger: 'peer-ask' as const } }
+      const askText = await render([ask], false)
+      expect(askText).toContain('仅返回给发起伙伴')
+      expect(askText).not.toContain('小队暂停')
+      store.upsertCollabTeamBinding({ chatId, teamId: 'team_review', enabled: false })
+      expect(await render([initial], false)).not.toContain('小队暂停')
+    } finally {
+      store.close()
+    }
+  })
+
+  const senderTarget = '与本条消息发送者同名、同头像的机器人'
+  it.each([
+    { coordinator: 'self', currentName: undefined, leadName: '飞书乙', target: senderTarget },
+    { coordinator: 'disabled', currentName: ' ', leadName: '飞书乙', target: senderTarget },
+    { coordinator: 'peer', currentName: '飞书甲', leadName: undefined, target: senderTarget },
+    { coordinator: 'peer', currentName: undefined, leadName: '飞书乙', target: '主控「飞书乙」' },
+    { coordinator: 'peer', currentName: 'ou_alpha', leadName: 'cli_b', target: senderTarget },
+  ])('uses only verified mention names ($coordinator, $currentName, $leadName)', async ({
+    coordinator, currentName, leadName, target,
+  }) => {
+    const store = createTempStore()
+    try {
+      const { bindTeam, route, render, states, fetchBotProfile } = teamPromptFixture(store, coordinator)
+      bindTeam()
+      states[0]!.remoteBotName = currentName
+      states[1]!.remoteBotName = leadName
+      const receiver = currentName === '飞书甲' ? '当前回复伙伴「飞书甲」' : senderTarget
+      for (const first of [true, false]) {
+        const middle = await render([route(1)], first)
+        const final = await render([route(2)], first)
+        for (const text of [middle, final]) {
+          const instruction = text.match(/小队暂停：[^\n]*/)?.[0]
+          expect(instruction).toContain(`从列表选中${receiver}，在同一条消息中发所需内容`)
+          expect(instruction).not.toMatch(/Alpha|Beta|Gamma|ou_alpha|cli_b/)
+        }
+        expect(final).toContain(`从列表选中${target}，并给出同条发送`)
+        expect(final).not.toContain('handoff --to')
+      }
+      expect(fetchBotProfile).not.toHaveBeenCalled()
+    } finally {
+      store.close()
+    }
+  })
+
+  it('falls back to the sender when the transport belongs to a previous app', async () => {
+    const store = createTempStore()
+    try {
+      const { bindTeam, route, render, states } = teamPromptFixture(store, 'peer')
+      bindTeam()
+      states[0]!.larkAppId = 'cli_old'
+      states[1]!.larkAppId = 'cli_previous'
+      const prompt = await render([route(2)], false)
+      expect(prompt.split(`从列表选中${senderTarget}`)).toHaveLength(3)
+      expect(prompt).not.toMatch(/飞书甲|飞书乙/)
+      expect(prompt).toContain('由你本人接收和跟进')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('keeps internal aliases for handoffs when the Feishu display name changes', async () => {
+    const store = createTempStore()
+    try {
+      const { bindTeam, route, render, peerCollab, states } = teamPromptFixture(store, 'peer')
+      bindTeam()
+      const first = await render([route(0, true)], true)
+      expect(first).toContain('coordinator="Beta"')
+      expect(first).toContain('- Beta（')
+      states[1]!.remoteBotName = '飞书新名'
+      expect(await render([route(2)], false)).toContain('选中主控「飞书新名」')
+      const handoff = (to: string) => peerCollab.stageOrDispatchHandoff({
+        sessionId: 'sess_team', to, summary: '复核行数', enforceCliScope: true,
+      })
+      await expect(handoff('Beta')).resolves.toMatchObject({
+        staged: true, dispatched: false, target: { name: 'Beta', localBotId: 'bot-b' },
+      })
+      await expect(handoff('飞书新名')).rejects.toMatchObject({ code: 'peer_not_whitelisted', status: 403 })
     } finally {
       store.close()
     }

@@ -3,6 +3,7 @@ import {
   DEFAULT_GROUP_COLLAB_CONFIG,
   countPriorPeerCollabHops,
   findLastHumanSenderInHistory,
+  isGroupEnabled,
   type CollabPeerRosterEntry,
   type CollabPeerRosterSnapshot,
   type GroupCollabCandidate,
@@ -431,11 +432,15 @@ export class PeerCollabService
   private resolveGroupPeersSnapshot(botId: string, chatId: string): {
     readonly collab: GroupCollabConfig
     readonly peers: readonly ResolvedCollabPeer[]
+    readonly teamManaged: boolean
   } {
-    const group =
-      typeof this.host.store.getEffectiveGroup === 'function'
-        ? this.host.store.getEffectiveGroup(botId, chatId)
-        : this.host.store.getGroup(botId, chatId)
+    const { store } = this.host
+    const resolved = store.resolveEffectiveGroupWithInspection?.(botId, chatId)
+    const group = resolved
+      ? resolved.group
+      : typeof store.getEffectiveGroup === 'function'
+        ? store.getEffectiveGroup(botId, chatId)
+        : store.getGroup(botId, chatId)
     const collab = group?.collab ?? DISABLED_FALLBACK_GROUP_COLLAB
     const statuses = this.host.connections.listBotStatuses()
     const bots = this.host.store.listBots()
@@ -461,7 +466,19 @@ export class PeerCollabService
       }
     })
 
-    return { collab, peers }
+    return { collab, peers, teamManaged: resolved?.inspection.managed === true }
+  }
+
+  private canReceiveTeamMention(peer: ResolvedCollabPeer, chatId: string): boolean {
+    if (!peer.localBotId || !peer.connected) return false
+    const bot = this.host.store.getBot(peer.localBotId)
+    return Boolean(bot?.enabled && isGroupEnabled(bot, this.host.store.getGroup(bot.id, chatId)))
+  }
+
+  private connectedFeishuName(botId: string, appId: string | undefined): string | undefined {
+    const state = this.host.connections.getTransport(botId)?.state
+    if (!state?.connected || state.botId !== botId || state.larkAppId !== appId) return undefined
+    return state.remoteBotName?.trim() || undefined
   }
 
   resolvePromptCollabRoster(input: {
@@ -469,7 +486,7 @@ export class PeerCollabService
     readonly chatId: string
     readonly selfBotOpenId?: string
   }): CollabPeerRosterSnapshot | undefined {
-    const { collab, peers } = this.resolveGroupPeersSnapshot(input.botId, input.chatId)
+    const { collab, peers, teamManaged } = this.resolveGroupPeersSnapshot(input.botId, input.chatId)
     if (!collab.enabled || peers.length === 0) return undefined
 
     const selfBot = this.host.store.getBot(input.botId)
@@ -492,10 +509,10 @@ export class PeerCollabService
       coordOpenId &&
         ((selfOpenId && coordOpenId === selfOpenId) || coordOpenId === `local:${input.botId}`),
     )
-    const coordPeer =
-      coordOpenId && !isSelfCoordinator
-        ? filteredPeers.find((p) => p.openId === coordOpenId)
-        : undefined
+    const coordPeer = filteredPeers.find(
+      (peer) => !isSelfCoordinator && peer.openId === coordOpenId &&
+        (!teamManaged || this.canReceiveTeamMention(peer, input.chatId)),
+    )
     const rosterEntries: CollabPeerRosterEntry[] = filteredPeers.map((p) => ({
       name: p.name,
       openId: p.openId,
@@ -504,11 +521,20 @@ export class PeerCollabService
       mode: p.mode,
       allowHandoff: p.allowHandoff,
       allowAsk: p.allowAsk,
-      ...(coordOpenId && p.openId === coordOpenId ? { isCoordinator: true } : {}),
+      ...(p === coordPeer ? { isCoordinator: true } : {}),
     }))
 
     return {
       peers: rosterEntries,
+      teamManaged,
+      ...(teamManaged
+        ? {
+            selfFeishuName: this.connectedFeishuName(input.botId, selfAppId),
+            coordinatorFeishuName: coordPeer?.localBotId
+              ? this.connectedFeishuName(coordPeer.localBotId, coordPeer.larkAppId)
+              : undefined,
+          }
+        : {}),
       selfRole: isSelfCoordinator ? 'coordinator' : 'member',
       ...(coordPeer ? { coordinatorName: coordPeer.name } : {}),
       maxHops: collab.maxHops,

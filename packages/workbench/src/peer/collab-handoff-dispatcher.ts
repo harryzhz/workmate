@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  PEER_COLLAB_FINAL_ROUND_GUIDANCE,
   buildRouteKey,
   formatFeishuHandoffMessageText,
   resolvePeerCollabThreadAnchor,
@@ -221,17 +222,21 @@ function validateAndBuildPendingHandoff(
   return { selfBot, target, pending }
 }
 
+function finalRoundError(): PeerCollabError {
+  return new PeerCollabError(
+    'peer_collab_final_round',
+    `final_round：${PEER_COLLAB_FINAL_ROUND_GUIDANCE}`,
+    409,
+  )
+}
+
 function assertImmediateHandoffAllowed(
   inbound: InboundPipeline,
   schedules: ScheduleNotifier | undefined,
   canonicalSessionId: string,
 ): void {
   if (inbound.isSessionInFinalCollabRound(canonicalSessionId)) {
-    throw new PeerCollabError(
-      'peer_collab_final_round',
-      '当前为多智能体协作收尾轮（final_round），禁止继续交棒，请汇总结论并 @发起人 拍板',
-      409,
-    )
+    throw finalRoundError()
   }
   if (schedules?.isSessionTurnSilenced?.(canonicalSessionId)) {
     throw new PeerCollabError(
@@ -291,11 +296,7 @@ function tryStageActiveTurnHandoff(
 
   const inboundStaged = inbound.stagePendingHandoff(canonicalSessionId, pending)
   if (inboundStaged.finalRoundBlocked) {
-    throw new PeerCollabError(
-      'peer_collab_final_round',
-      '当前为多智能体协作收尾轮（final_round），禁止继续交棒，请汇总结论并 @发起人 拍板',
-      409,
-    )
+    throw finalRoundError()
   }
   if (inboundStaged.matched) {
     return buildStagedResult({
