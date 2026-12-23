@@ -13,6 +13,7 @@ import { ensureCliAuthEndpoint, ensureOperatorAuth } from '../src/cli-support.js
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
 import { MemoryService } from '../src/memory-service.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -373,18 +374,11 @@ describe('PR-1C: /memory* dual-side auth matrix & CLI pass-through', () => {
       const port = typeof addr === 'object' && addr ? addr.port : 0
       const apiUrl = `http://127.0.0.1:${port}/api/workmate`
 
-      const baseEnv: Record<string, string> = {
-        ...process.env,
+      const baseEnv = loopbackCliEnv({
         WORKMATE_API_URL: apiUrl,
         WORKMATE_CLI_TOKEN: h.cliAuth.token,
         WORKMATE_DATA_DIR: h.dataDir,
-        DSH_SESSION_ID: '',
-        DSH_IN_AGENT_SESSION: '',
-        ANTIGRAVITY_CONVERSATION_ID: '',
-        CLAUDE_SESSION_ID: '',
-        CODEX_THREAD_ID: '',
-      }
-      delete baseEnv.WORKMATE_OPERATOR_TOKEN
+      })
 
       const agentEnv = {
         ...baseEnv,

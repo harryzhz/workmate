@@ -35,6 +35,7 @@ import { BridgeDatabase, DB_FILENAME } from '../src/storage/database.js'
 import { ALL_MIGRATIONS, COLLAB_TASK_SESSIONS_MIGRATION } from '../src/storage/migrations/index.js'
 import { LarkBridgeStore } from '../src/store.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -1474,18 +1475,12 @@ describe('Collab Task Sessions (Migration v27, Repo, Runtime Wiring, Aggregation
       await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
       const addr = server.address() as { port: number }
       try {
-        const cliEnv: NodeJS.ProcessEnv = {
-          ...process.env,
+        const cliEnv = loopbackCliEnv({
           WORKMATE_API_URL: `http://127.0.0.1:${addr.port}/api/workmate`,
           WORKMATE_CLI_TOKEN: cliAuth.token,
           WORKMATE_OPERATOR_TOKEN: operatorAuth.token,
           WORKMATE_DATA_DIR: dir,
-          DSH_SESSION_ID: '',
-          DSH_IN_AGENT_SESSION: '',
-          ANTIGRAVITY_CONVERSATION_ID: '',
-          CLAUDE_SESSION_ID: '',
-          CODEX_THREAD_ID: '',
-        }
+        })
 
         const listOut = await execFileAsync(
           process.execPath,

@@ -39,6 +39,7 @@ import {
 import { LARK_API_ROUTER } from '../src/routes/index.js'
 import { SessionActor } from '../src/session-actor.js'
 import { BridgeDatabase } from '../src/storage/database.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 function spawnAsync(
   command: string,
@@ -1188,9 +1189,12 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
         replyInThread: false,
       })
 
+      const shimEnv = loopbackCliEnv({
+        WORKMATE_DATA_DIR: dataDir,
+        PATH: [shimsReport.shimsDir, fakeHostBinDir].join(delimiter),
+      })
       const okRun = await spawnAsync('demo-tool', ['hello', 'world'], {
-        ...process.env,
-        PATH: [shimsReport.shimsDir, fakeHostBinDir, process.env.PATH ?? ''].join(delimiter),
+        ...shimEnv,
         DSH_SESSION_ID: 'sess-alice',
         HOST_SECRET: 'host-owner-secret-must-be-stripped',
       })
@@ -1220,8 +1224,7 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       })
 
       const blockedRun = await spawnAsync('demo-tool', ['secret-op'], {
-        ...process.env,
-        PATH: [shimsReport.shimsDir, fakeHostBinDir, process.env.PATH ?? ''].join(delimiter),
+        ...shimEnv,
         DSH_SESSION_ID: 'sess-bob',
       })
       expect(blockedRun.status).toBe(77)

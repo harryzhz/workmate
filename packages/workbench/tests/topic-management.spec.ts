@@ -32,6 +32,7 @@ import { LarkBridgeStore } from '../src/store.js'
 import { TopicService, type TopicChangeEvent } from '../src/topics/topic-service.js'
 import type { RuntimeCatalog } from '../src/runtime-catalog.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -1245,20 +1246,14 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
     const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
 
     try {
+      const env = loopbackCliEnv({
+        WORKMATE_DATA_DIR: createTempDir(),
+        WORKMATE_API_URL: apiBaseUrl,
+        WORKMATE_CLI_TOKEN: 'test-cli-token',
+        WORKMATE_OPERATOR_TOKEN: 'test-op-token',
+      })
       const runDry = async (args: string[]) => {
-        const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
-          env: {
-            ...process.env,
-            WORKMATE_API_URL: apiBaseUrl,
-            WORKMATE_CLI_TOKEN: 'test-cli-token',
-            WORKMATE_OPERATOR_TOKEN: 'test-op-token',
-            DSH_SESSION_ID: '',
-            DSH_IN_AGENT_SESSION: '',
-            ANTIGRAVITY_CONVERSATION_ID: '',
-            CLAUDE_SESSION_ID: '',
-            CODEX_THREAD_ID: '',
-          },
-        })
+        const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], { env })
         return JSON.parse(stdout) as {
           readonly ok: boolean
           readonly dryRun: boolean

@@ -40,6 +40,7 @@ import {
   WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
 } from '../src/topics/topic-board-viewer.js'
 import { TopicService } from '../src/topics/topic-service.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -1352,20 +1353,14 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
     const port = (server.address() as { port: number }).port
     const apiBaseUrl = `http://127.0.0.1:${port}/api/workmate`
 
+    const env = loopbackCliEnv({
+      WORKMATE_DATA_DIR: createTempDir(),
+      WORKMATE_API_URL: apiBaseUrl,
+      WORKMATE_CLI_TOKEN: 'test-cli-token',
+      WORKMATE_OPERATOR_TOKEN: 'test-op-token',
+    })
     const runDry = async (args: string[]) => {
-      const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
-        env: {
-          ...process.env,
-          WORKMATE_API_URL: apiBaseUrl,
-          WORKMATE_CLI_TOKEN: 'test-cli-token',
-          WORKMATE_OPERATOR_TOKEN: 'test-op-token',
-          DSH_SESSION_ID: '',
-          DSH_IN_AGENT_SESSION: '',
-          ANTIGRAVITY_CONVERSATION_ID: '',
-          CLAUDE_SESSION_ID: '',
-          CODEX_THREAD_ID: '',
-        },
-      })
+      const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], { env })
       return JSON.parse(stdout) as {
         readonly ok: boolean
         readonly dryRun: boolean

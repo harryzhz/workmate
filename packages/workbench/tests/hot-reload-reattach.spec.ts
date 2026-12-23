@@ -28,6 +28,7 @@ import { UNEXPECTED_SILENT_SENTINEL_FALLBACK } from '../src/inbound/reply-delive
 import type { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
 import type { InboundPipelineHost } from '../src/inbound/turn-state-registry.js'
 import type { LarkPendingTurn } from '../src/types.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
@@ -1393,13 +1394,12 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       'utf8',
     )
 
-    const baseEnv = {
-      ...process.env,
+    const baseEnv = loopbackCliEnv({
       WORKMATE_API_URL: `http://127.0.0.1:${addr.port}/api/workmate`,
       WORKMATE_CLI_TOKEN: 'cli_token_retry_test',
       WORKMATE_DATA_DIR: dataDir,
       WORKMATE_CLI_RETRY_MAX_MS: '5000',
-    }
+    })
 
     try {
       // 1. Plain-text 401 (DSH 0.2.3) & 404 (DSH 0.2.2) during reload window are retried and succeed on hit #3

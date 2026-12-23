@@ -45,6 +45,7 @@ import {
 import { pruneExpiredSessionDirs } from '../src/storage/session-disk-pruner.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { MAX_TRIAGE_STORED_TEXT_CHARS, TriageContextStore } from '../src/triage-service.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const CLI_BIN = join(import.meta.dirname, '../../cli/bin/workmate.mjs')
@@ -461,28 +462,13 @@ describe('PR-4A Module 2: Memory >1200 explicit error, batch get, multi-supersed
 
     try {
       const runCli = async (args: string[], extraEnv: Record<string, string> = {}) => {
-        const cleanEnv: Record<string, string | undefined> = { ...process.env }
-        for (const k of Object.keys(cleanEnv)) {
-          if (
-            k.startsWith('WORKMATE_') ||
-            k.startsWith('DSH_') ||
-            k.startsWith('AGY_') ||
-            k.startsWith('ANTIGRAVITY_') ||
-            k.startsWith('CODEX_') ||
-            k.startsWith('CLAUDE_') ||
-            k.startsWith('TRAE_')
-          ) {
-            delete cleanEnv[k]
-          }
-        }
-        const { stdout } = await execFileAsync('node', [CLI_BIN, ...args], {
-          env: {
-            ...cleanEnv,
+        const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, ...args], {
+          env: loopbackCliEnv({
             WORKMATE_ENDPOINT_FILE: endpointFile,
             WORKMATE_DATA_DIR: dataDir,
             DSH_SESSION_ID: 'sess-bot-one',
             ...extraEnv,
-          },
+          }),
           encoding: 'utf8',
         })
         return JSON.parse(stdout)

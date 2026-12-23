@@ -38,6 +38,7 @@ import {
 } from '../src/topics/topic-board-service.js'
 import { TopicBoardViewerService } from '../src/topics/topic-board-viewer.js'
 import { TopicService } from '../src/topics/topic-service.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -1516,24 +1517,13 @@ describe('CLI session security hardening, scope enforcement, and v2 viewer ticke
     const hereDir = dirname(fileURLToPath(import.meta.url))
     const cliEntry = resolve(hereDir, '../../cli/bin/workmate.mjs')
     const runAdminCli = async (args: readonly string[]) => {
-      const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
-      for (const k of [
-        'WORKMATE_OPERATOR_TOKEN',
-        'WORKMATE_SESSION_PROOF',
-        'ANTIGRAVITY_CONVERSATION_ID',
-        'CLAUDE_SESSION_ID',
-        'CODEX_THREAD_ID',
-      ]) {
-        delete cleanEnv[k]
-      }
       const { stdout } = await execFileAsync(process.execPath, [cliEntry, ...args], {
-        env: {
-          ...cleanEnv,
+        env: loopbackCliEnv({
           WORKMATE_ENDPOINT_FILE: endpointFile,
           WORKMATE_CLI_RETRY_MAX_MS: '0',
           DSH_IN_AGENT_SESSION: '1',
           DSH_SESSION_ID: 'sess-admin-live',
-        },
+        }),
         timeout: 15_000,
       })
       return JSON.parse(stdout) as Record<string, unknown>

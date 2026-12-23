@@ -15,6 +15,7 @@ import { MemoryService } from '../src/memory-service.js'
 import { ProactiveReminderService } from '../src/reminder-service.js'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -518,10 +519,7 @@ describe('External session ID resolution (ext:<externalId>) & CLI in-session gua
     )
 
     try {
-      const baseEnv: NodeJS.ProcessEnv = { ...process.env, WORKMATE_ENDPOINT_FILE: endpointFile }
-      delete baseEnv.DSH_SESSION_ID
-      delete baseEnv.DSH_IN_AGENT_SESSION
-      delete baseEnv.ANTIGRAVITY_CONVERSATION_ID
+      const baseEnv = loopbackCliEnv({ WORKMATE_ENDPOINT_FILE: endpointFile })
 
       // 1. Pooled agy subprocess (no DSH_SESSION_ID, has ANTIGRAVITY_CONVERSATION_ID) sends ext:<id> + header
       await execFileAsync(process.execPath, [cliEntryPath, 'context'], {

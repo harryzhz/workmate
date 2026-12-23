@@ -16,6 +16,7 @@ import type { ExecutingTurnContext } from '../src/inbound/turn-state-registry.js
 import { MemoryService } from '../src/memory-service.js'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -1072,22 +1073,13 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
 
     try {
       const runCli = async (args: string[], extraEnv: Record<string, string | undefined> = {}) => {
-        const env: NodeJS.ProcessEnv = {
-          ...process.env,
+        const env = loopbackCliEnv({
           WORKMATE_API_URL: srv.apiBaseUrl,
           WORKMATE_CLI_TOKEN: h.cliAuth.token,
           WORKMATE_OPERATOR_TOKEN: h.operatorAuth.token,
           WORKMATE_DATA_DIR: h.dataDir,
-          DSH_SESSION_ID: '',
-          DSH_IN_AGENT_SESSION: '',
-          ANTIGRAVITY_CONVERSATION_ID: '',
-          CLAUDE_SESSION_ID: '',
-          CODEX_THREAD_ID: '',
-        }
-        for (const [k, v] of Object.entries(extraEnv)) {
-          if (v === undefined) delete env[k]
-          else env[k] = v
-        }
+          ...extraEnv,
+        })
         const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
           env,
           encoding: 'utf8',
@@ -1366,6 +1358,10 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
       h.setPendingApprovals([{ id: 'apr-cli-other', sessionId: 'sess-other', toolName: 'bash' }])
       h.setPendingQuestions([{ id: 'q-cli-other', sessionId: 'sess-other' }])
       const adminEnv = { DSH_SESSION_ID: 'sess-admin-cli-e2e' }
+
+      await expect(
+        runCli(['fs', 'ls', h.workDir], { ...adminEnv, WORKMATE_SESSION_PROOF: 'invalid-proof' }),
+      ).rejects.toThrow(/会话身份证明.*无效/)
 
       const fsMkdirRes = JSON.parse(
         await runCli(['fs', 'mkdir', '--parent', h.workDir, '--name', 'cli-created-dir'], adminEnv),
