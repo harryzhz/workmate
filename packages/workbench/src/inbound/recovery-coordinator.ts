@@ -32,6 +32,7 @@ import {
   type SessionRecoveryPlan,
 } from './recovery-grouping.js'
 import {
+  createRecoveredReplyTargets,
   deliverRecoveredCompletedTurn,
   runLiveTurnReattach,
 } from './recovery-live-reattach.js'
@@ -420,21 +421,21 @@ export class TurnRecoveryCoordinator {
     const claimed = survivingMembers.filter(member => this.host.store.deletePendingTurn(member.id))
     if (!claimed.length) return true
     const tracked = claimed.map(member => this.trackRecoveredDelivery(member))
-    const survivors = () => this.host.isDisposed() ? [] : tracked
+    const targets = createRecoveredReplyTargets(item, () => this.host.isDisposed() ? [] : tracked
       .filter(entry => !entry.signal.aborted)
-      .map(entry => entry.member)
+      .map(entry => entry.member))
     try {
       await Promise.all(claimed.map(member => closePendingTurnOrphanCot(transport, member, 'done')))
       const lead = claimed.at(-1)!
       await deliverRecoveredCompletedTurn(this.host, this.hydrator, {
-        bot, transport, turn: lead, peerTurns: claimed.slice(0, -1), groupConfig, survivors,
+        bot, transport, turn: lead, peerTurns: claimed.slice(0, -1), groupConfig, targets,
         replyText: inspection.replyText,
         missedIntermediates: inspection.missedIntermediates,
         silencedByTool: inspection.silencedByTool,
         ...(inspection.silenceReason ? { silenceReason: inspection.silenceReason } : {}),
         fromHotReload: lead.interruptKind === 'hot_reload',
       })
-      if (lead.interruptKind === 'hot_reload' && survivors().length > 0) {
+      if (lead.interruptKind === 'hot_reload' && targets.survivors().length > 0) {
         this.recordHotReloadDelta({ completedDuringSwapCount: 1 })
       }
     } finally {
