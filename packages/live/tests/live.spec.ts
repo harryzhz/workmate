@@ -173,6 +173,52 @@ describe('Live proposal boundary', () => {
       expect(readLiveAnswer(raw, fresh + first + last + firstTwo)?.history.map(p => p.at)).toEqual(['11:22'])
     })
 
+    const bare = '今天实测 11:20 积压36000、流入30、写入10。'
+    const next = '11:21 积压36100、流入30、写入10。'
+    const minute = '速率单位为条/分钟。'
+    const second = '速率单位为条/秒。'
+    const remove = '只撤回 11:20 的采样。'
+    const missing = '只撤回11:19。'
+    const subsetPoints = candidates.filter(p => ['11:20', '11:21', '11:22', '11:24'].includes(p.at))
+
+    it.each([
+      [bare + '11:22 积压36200、流入30、写入10。' + remove + minute, []],
+      [bare + next + minute, []],
+      [bare + next + missing + minute, []],
+      [bare + next + remove + remove + second, ['11:21']],
+      [bare + next + missing + second, ['11:20', '11:21']],
+      ['口径待核。' + bare + next + remove + second, ['11:21']],
+      [bare + next + remove + '以上数据待核。', []],
+      [first + remove + next + last + fresh + firstTwo, ['11:24']],
+      [first + missing + next + last + fresh + firstTwo, ['11:24']],
+      [first + remove + remove + next + last + fresh + firstTwo, ['11:24']],
+      [first + remove + last + fresh + firstTwo, ['11:24']],
+      [remove + first + last + fresh + firstTwo, ['11:24']],
+      [last + first + missing + next + '仅最后一组作废。', ['11:22']],
+      [first + missing + next + last + fresh + '仅最后一组作废。', ['11:20', '11:21', '11:22']],
+    ] as const)('preserves source groups and trailing qualifiers for every candidate subset in %s', (input, times) => {
+      for (let mask = 0; mask < 16; mask++) {
+        const subset = subsetPoints.filter((_, index) => mask & (1 << index))
+        const proposed = text + '\n' + fence(initial) + '\n' + fence(subset, 'history')
+        const history = subset.filter(p => times.some(at => at === p.at)).map(p => ({ ...p, source: 'user' }))
+        expect(readLiveAnswer(proposed, input), 'mask ' + mask).toEqual({ plan: initial, history })
+      }
+    })
+
+    it('only withdraws earlier occurrences of the named clock, even within one list', () => {
+      const updated = { ...candidates[0]!, backlog: 37000 }
+      const newReading = '11:20 积压37000、流入30、写入10。'
+      const proposal = text + '\n' + fence(initial) + '\n' + fence([updated], 'history')
+      const input = bare + remove + remove + next + newReading + second
+      expect(readLiveAnswer(proposal, input)?.history).toEqual([{ ...updated, source: 'user' }])
+      expect(readLiveAnswer(raw, input)?.history.map(p => p.at)).toEqual(['11:21'])
+      expect(readLiveAnswer(proposal, input + remove)?.history).toEqual([])
+      expect(readLiveAnswer(proposal, input + newReading)?.history).toEqual([])
+      expect(readLiveAnswer(proposal, bare + remove + newReading + minute)?.history).toEqual([])
+      expect(readLiveAnswer(proposal, first + last + remove + newReading + second)?.history)
+        .toEqual([{ ...updated, source: 'user' }])
+    })
+
     it('withdraws a clock across groups without letting the candidate resolve a conflict', () => {
       const conflict = first.replace('36000', '36001')
       for (const input of [mixed + conflict, conflict + mixed, mixed + conflict + '只撤回11:20。']) {

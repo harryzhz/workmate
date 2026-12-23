@@ -29,7 +29,19 @@ const mixed = '今天实测' + first + '以下为模拟数据。11:21 积压3610
 const all = '以上所有记录均为演练数据，不是实测。'
 const pair = measured(20) + second
 const correction = '以下是更正，以上全部作废。'
+const barePair = '今天实测' + first + '11:22 积压36200、流入30、写入10。'
+const remove = '只撤回 11:20 的采样。'
+const missing = '只撤回11:19。'
+const continuation = '11:21 积压36100条、流入30条/秒、写入10条/秒。'
 const cases = [
+  { question: barePair + remove + '速率单位为条/分钟。', times: [] },
+  { question: barePair + missing + '速率单位为条/分钟。', times: [] },
+  { question: barePair + remove + remove + '速率单位为条/秒。', times: ['11:22'] },
+  { question: barePair + missing + '速率单位为条/秒。', times: ['11:20', '11:22'] },
+  { question: measured(20) + remove + continuation + second + measured(24) + '前两组作废。', times: ['11:24'] },
+  { question: measured(20) + missing + continuation + second + measured(24) + '前两组作废。', times: ['11:24'] },
+  { question: second + measured(20) + missing + continuation + '仅最后一组作废。', times: ['11:22'] },
+  { question: measured(20).replace('36000', '37000') + remove + first + continuation, times: ['11:20', '11:21'] },
   ...qualifiers.map(prefix => ({ question: prefix + first + '\n' + second, times: ['11:22'] })),
   { question: mixed + all, times: [] },
   { question: mixed + '只撤回 11:20 的采样，其他保持。', times: ['11:22'] },
@@ -84,7 +96,11 @@ it('uses only surviving evidence in playback, handover, clipboard and PNG', asyn
     expect(writeText).toHaveBeenCalledTimes(1)
     expect(download).toHaveBeenCalledTimes(1)
     for (const output of [handover, writeText.mock.calls[0]![0], painted.join('')]) {
-      for (const point of points) expect(output.includes(point.at)).toBe(point.at === at)
+      for (const point of points) {
+        expect(output.includes(point.at)).toBe(point.at === at)
+        expect(output.includes(point.backlog.toLocaleString('en-US'))).toBe(point.at === at)
+      }
+      expect(output).not.toContain('37,000')
       expect(output.includes('用户提供')).toBe(!!at)
       if (!at) expect(output).toContain('没有可用的历史采样')
     }
@@ -109,6 +125,7 @@ it('uses only surviving evidence in playback, handover, clipboard and PNG', asyn
         const replay = document.querySelector('.wm-replay')!
         expect(replay.querySelector('strong')!.textContent).toContain(at)
         expect(replay.textContent).toContain('用户提供')
+        expect(replay.textContent).toContain(points.find(point => point.at === at)!.backlog.toLocaleString('en-US'))
         for (const point of points) expect(replay.textContent!.includes(point.at)).toBe(times.includes(point.at))
         await checkExport(at)
       }

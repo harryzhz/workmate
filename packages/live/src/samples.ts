@@ -5,13 +5,14 @@ const eventName = /^(降速|告警|回升|采样)$/
 const field = /^(积压|流入|实际写入|写入)(?:为|是|[:=])?(每秒)?(\d{1,10}|\d{1,3}(?:,\d{3}){1,3})(万)?(条(?:\/秒)?)?$/
 
 interface Reading {
+  position: number
   sample: Sample
   explicitRates: boolean
 }
 
 // A complete reading with a rate in the count field is unusable, but is not a
 // declaration changing the units of other readings. Unrecognized prose is different.
-function readRecord(at: string, raw: string): Reading | 'invalid-count' | undefined {
+function readRecord(at: string, raw: string, position: number): Reading | 'invalid-count' | undefined {
   if (raw.length > 160 || /\d\s+\d/.test(raw)) return undefined
   const parts = raw.replace(/\s+/g, '').replace(/^[:，,]/, '').split(/[，、]|,(?=\D)/)
   const event = eventName.exec(parts[0]!)?.[1] as Sample['event']
@@ -34,6 +35,7 @@ function readRecord(at: string, raw: string): Reading | 'invalid-count' | undefi
   if (values.size !== 3) return undefined
   if (invalidCount) return 'invalid-count'
   return {
+    position,
     explicitRates: rates === 2,
     sample: { source: 'user', at, backlog: values.get('积压')!, inflow: values.get('流入')!,
       written: values.get('写入')!, ...(event ? { event } : {}) },
@@ -57,7 +59,8 @@ interface Context {
 }
 
 type Records = Map<string, Sample | undefined>
-type Withdrawal = 'all' | 'last' | { first: number } | { at: string }
+type GroupWithdrawal = 'all' | 'last' | { first: number }
+type Withdrawal = GroupWithdrawal | { at: string }
 
 const correction = /^(?:(?:以下|下面|下列|接下来)(?:是|为)?)?(?:更正|修正|勘误)(?:如下)?[:，,]?/
 const groupTarget = /^(?:请)?(?:只|仅)?(撤回|撤销|作废)?(?:最后一组|刚才这组|刚才那组|上一组|这一组|这组|前([0-9]{1,4}|[一二两三四五六七八九十])组)(?:的?(?:数据|记录|采样))?:?(.*)$/
@@ -97,38 +100,38 @@ function withdrawal(text: string): Withdrawal | undefined {
 // Group numbers refer to the user's lists, including excluded lists and clocks
 // absent from the answer. Cutoffs avoid rescanning the turn for each correction.
 class SourceGroups {
-  private readonly groups: Sample[][] = []
+  private readonly groups: Reading[][] = []
   private readonly withdrawnBefore = new Map<string, number>()
   private firstKept = 0
 
   append(readings: Reading[], context: Context) {
-    const samples: Sample[] = []
-    if (context.reported && context.sameDay) {
-      for (const { sample, explicitRates } of readings) {
-        if (context.allowBareRates || explicitRates) samples.push(sample)
-      }
-    }
-    this.groups.push(samples)
+    const eligible = context.reported && context.sameDay
+      ? readings.filter(r => context.allowBareRates || r.explicitRates)
+      : []
+    this.groups.push(eligible)
   }
 
-  withdraw(scope: Withdrawal) {
+  // A clock correction cuts off earlier readings, even inside a still-open list.
+  withdrawAt(at: string, position: number) {
+    this.withdrawnBefore.set(at, position)
+  }
+
+  withdrawGroups(scope: GroupWithdrawal) {
     const end = this.groups.length
     if (scope === 'last') {
       if (end) this.groups[end - 1] = []
     } else if (scope === 'all') {
       this.firstKept = end
-    } else if ('first' in scope) {
-      this.firstKept = Math.max(this.firstKept, Math.min(scope.first, end))
     } else {
-      this.withdrawnBefore.set(scope.at, end)
+      this.firstKept = Math.max(this.firstKept, Math.min(scope.first, end))
     }
   }
 
   records(): Records {
     const records: Records = new Map()
     for (let i = this.firstKept; i < this.groups.length; i++) {
-      for (const sample of this.groups[i]!) {
-        if (i < (this.withdrawnBefore.get(sample.at) ?? 0)) continue
+      for (const { sample, position } of this.groups[i]!) {
+        if (position < (this.withdrawnBefore.get(sample.at) ?? 0)) continue
         // A surviving duplicate is ambiguous regardless of the model's value.
         records.set(sample.at, records.has(sample.at) ? undefined : sample)
       }
@@ -181,15 +184,19 @@ function sourceRecords(question: string, origin: string): Records {
     finish()
   }
 
-  for (const clause of clauses(question)) {
+  for (const [position, clause] of clauses(question).entries()) {
     const statement = clause.replace(/\s+/g, '')
     const text = statement.replace(correction, '')
     if (!text || request.test(text) || heading.test(text) || keepOthers.test(text)) continue
     const scope = withdrawal(text) ?? (text !== statement && !simulated.test(text) ? 'all' : undefined)
+    if (typeof scope === 'object' && 'at' in scope) {
+      groups.withdrawAt(scope.at, position)
+      continue
+    }
     if (scope) {
       finish()
-      groups.withdraw(scope)
-      if (typeof scope === 'string' || 'first' in scope) context = excluded
+      groups.withdrawGroups(scope)
+      context = excluded
       continue
     }
     if (unitNote.test(text)) {
@@ -203,7 +210,7 @@ function sourceRecords(question: string, origin: string): Records {
     // a match with today's samples, even if the same clock appears in both lists.
     if (match?.[1] === origin && originLabel.test(prefix) && /^(?:起算|开始)?$/.test(body.trim()) &&
         (context.sameDay || today.test(prefix))) continue
-    const point = match ? readRecord(match[1]!, body) : undefined
+    const point = match ? readRecord(match[1]!, body, position) : undefined
     const current = match?.[1] === origin && /^(?:现在|当前)$/.test(prefix)
     const observation = current ? currentObservation(body.replace(/\s+/g, '')) : undefined
     if (observation === 'partial') continue
