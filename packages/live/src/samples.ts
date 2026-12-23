@@ -51,46 +51,90 @@ const simulated = /^(?:(?:以下|下列|下面一组|下一组)(?:为|是)?)?(?:
 const unitNote = /^(?:速率|流入和写入)(?:均)?(?:单位)?(?:为|是|:)?条\/秒$/
 
 interface Context {
-  reported: boolean
-  sameDay: boolean
-  allowBareRates: boolean
+  readonly reported: boolean
+  readonly sameDay: boolean
+  readonly allowBareRates: boolean
 }
 
 type Records = Map<string, Sample | undefined>
+type Withdrawal = 'all' | 'last' | { first: number } | { at: string }
 
-// A trailing unit declaration can cover the entire group. Resolve ambiguous clocks
-// across groups before looking at any model-proposed values.
-function admit(records: Records, readings: Reading[], context: Context) {
-  if (!context.reported || !context.sameDay) return
-  for (const { sample, explicitRates } of readings) {
-    if (!context.allowBareRates && !explicitRates) continue
-    records.set(sample.at, records.has(sample.at) ? undefined : sample)
+const correction = /^(?:(?:以下|下面|下列|接下来)(?:是|为)?)?(?:更正|修正|勘误)(?:如下)?[:，,]?/
+const groupTarget = /^(?:请)?(?:只|仅)?(撤回|撤销|作废)?(?:最后一组|刚才这组|刚才那组|上一组|这一组|这组|前([0-9]{1,4}|[一二两三四五六七八九十])组)(?:的?(?:数据|记录|采样))?:?(.*)$/
+const negative = /^(?:均|都|全部)?(?:作废|撤回|不实|(?:是|为)(?:模拟|演练)(?:值|数据|记录|采样)?)$/
+const keepOthers = /^(?:其他|其余)(?:保持|保留|不变|保持不变)$/
+const namedAction = /^(?:请)?(?:只|仅)?(?:撤回|撤销|作废)$/
+const namedTarget = /^(?:的?(?:采样|记录|数据))?$/
+const retrospective = /以上|上述|上面|前面|之前|此前|这些|其中|(?:前|后|第|有|某|哪|刚才)[^，,:]{0,6}(?:组|条记录|个采样)|^(?:所有|全部|均为|都是)/
+const invalidate = /撤回|撤销|作废|全撤|不实|不作数|不要引用|勿作为实测/
+
+// A preamble cannot determine direction. Accept a narrow scope only when the
+// whole correction is accounted for, including any trailing qualifications.
+function withdrawal(text: string): Withdrawal | undefined {
+  const group = groupTarget.exec(text)
+  if (group) {
+    const [, action, count, rest = ''] = group
+    const [status = '', ...notes] = (action ? rest : rest.replace(/^[，,]/, '')).split(/[，,]/)
+    if (!notes.every(note => keepOthers.test(note) || /^(?:没有|不是|并非)实测$/.test(note))) return 'all'
+    if (!negative.test(status) && !(action && !status)) return 'all'
+    if (!count) return 'last'
+    const first = /^\d+$/.test(count) ? Number(count) : '一二三四五六七八九十'.indexOf(count.replace('两', '二')) + 1
+    return first > 0 ? { first } : 'all'
   }
+  const [target = '', ...notes] = text.split(/[，,]/)
+  const match = clock.exec(target)
+  if (match && notes.every(note => keepOthers.test(note))) {
+    const before = target.slice(0, match.index)
+    const after = target.slice(match.index + match[0].length)
+    if (namedAction.test(before) && namedTarget.test(after)) return { at: match[0] }
+    const status = after.replace(/^的?(?:采样|记录|数据)/, '')
+    if (/^(?:上面的?|只|仅)?$/.test(before) && negative.test(status)) return { at: match[0] }
+  }
+  if (retrospective.test(text) || invalidate.test(text)) return 'all'
+  return undefined
 }
 
-const forward = /^(?:以下|下列|接下来|下面|下一组)/
-const lastGroup = /^(?:请)?(?:只|仅)?(?:撤回|撤销|作废)?(?:最后一组|刚才这组|刚才那组|上一组|这一组|这组)(?:的?(?:数据|记录|采样))?(?:作废|不实|撤回|(?:均?是|均?为)(?:演练|模拟)(?:数据|记录)?)?$/
-const withdraw = /撤回|撤销|作废|全撤|不实|不作数|不要引用|勿作为实测/
-const retrospective = /^(?:以上|上述|上面|前面|之前|此前|所有|全部|这些|均为|都是|其中|有一组)/
-const namedAction = /^(?:请)?(?:只|仅)?(?:撤回|撤销|作废)$/
-const keepOthers = /^(?:其他|其余)(?:保持|保留|不变|保持不变)$/
-const namedTarget = /^(?:的?(?:采样|记录|数据))?$/
-const namedCorrection = /^(?:的?(?:采样|记录|数据))?(?:作废|撤回|不实|(?:是|为)(?:模拟|演练)(?:值|数据)?)$/
+// Group numbers refer to the user's lists, including excluded lists and clocks
+// absent from the answer. Cutoffs avoid rescanning the turn for each correction.
+class SourceGroups {
+  private readonly groups: Sample[][] = []
+  private readonly withdrawnBefore = new Map<string, number>()
+  private firstKept = 0
 
-// Resolve scope before interpreting a clock as a new reading. Unknown withdrawal
-// targets cannot authorize a subset of the preceding evidence.
-function withdrawal(text: string): 'all' | 'last' | { at: string } | undefined {
-  if (forward.test(text)) return undefined
-  const match = clock.exec(text)
-  if (match) {
-    const before = text.slice(0, match.index)
-    const after = text.slice(match.index + match[0].length)
-    const [target = '', ...notes] = after.split(/[，,]/)
-    if ((namedAction.test(before) && namedTarget.test(target) && notes.every(note => keepOthers.test(note))) ||
-        (/^(?:上面的?|只|仅)?$/.test(before) && namedCorrection.test(after))) return { at: match[0] }
-  } else if (lastGroup.test(text)) return 'last'
-  if (retrospective.test(text) || withdraw.test(text)) return 'all'
-  return undefined
+  append(readings: Reading[], context: Context) {
+    const samples: Sample[] = []
+    if (context.reported && context.sameDay) {
+      for (const { sample, explicitRates } of readings) {
+        if (context.allowBareRates || explicitRates) samples.push(sample)
+      }
+    }
+    this.groups.push(samples)
+  }
+
+  withdraw(scope: Withdrawal) {
+    const end = this.groups.length
+    if (scope === 'last') {
+      if (end) this.groups[end - 1] = []
+    } else if (scope === 'all') {
+      this.firstKept = end
+    } else if ('first' in scope) {
+      this.firstKept = Math.max(this.firstKept, Math.min(scope.first, end))
+    } else {
+      this.withdrawnBefore.set(scope.at, end)
+    }
+  }
+
+  records(): Records {
+    const records: Records = new Map()
+    for (let i = this.firstKept; i < this.groups.length; i++) {
+      for (const sample of this.groups[i]!) {
+        if (i < (this.withdrawnBefore.get(sample.at) ?? 0)) continue
+        // A surviving duplicate is ambiguous regardless of the model's value.
+        records.set(sample.at, records.has(sample.at) ? undefined : sample)
+      }
+    }
+    return records
+  }
 }
 
 // A current observation has its own time and labelled measurements. A bare request
@@ -113,36 +157,43 @@ function currentObservation(body: string) {
   return rates.has('流入') && (rates.has('单组') || rates.has('每组')) ? 'complete' : 'partial'
 }
 
+// A comma or colon can carry a correction over a line break. A new declaration
+// after a measurement starts its own clause, unlike the commas between fields.
+function clauses(question: string) {
+  return question.replaceAll('：', ':')
+    .replace(/([，,、:])[ \t]*[\r\n]+/g, '$1')
+    .replace(/[,，、](?=\s*(?:今天|今日|昨天|昨日|同日|当日))/g, '；')
+    .replace(/(?<=[秒条\d])[,，](?=\s*(?:以下|下列|接下来|更正|前|以上|上述|只撤回|仅最后))/g, '；')
+    .split(/[;；。！!\r\n]+|(?<=[？?])/)
+}
+
 function sourceRecords(question: string, origin: string): Records {
-  const records: Records = new Map()
-  const group = new Map<string, Reading[]>()
+  const groups = new SourceGroups()
+  let group: Reading[] | undefined
   let context: Context = { reported: true, sameDay: true, allowBareRates: true }
-  function exclude() {
-    group.clear()
-    context = { reported: false, sameDay: false, allowBareRates: false }
-  }
+  const excluded: Readonly<Context> = { reported: false, sameDay: false, allowBareRates: false }
   function finish() {
-    for (const readings of group.values()) admit(records, readings, context)
-    group.clear()
+    if (group) groups.append(group, context)
+    group = undefined
+  }
+  function exclude() {
+    context = excluded
+    finish()
   }
 
-  const input = question.replaceAll('：', ':').replace(/[,，、](?=\s*(?:今天|今日|昨天|昨日|同日|当日))/g, '；')
-  for (const clause of input.split(/[;；。！!\r\n]+|(?<=[？?])/)) {
-    const text = clause.replace(/\s+/g, '')
+  for (const clause of clauses(question)) {
+    const statement = clause.replace(/\s+/g, '')
+    const text = statement.replace(correction, '')
     if (!text || request.test(text) || heading.test(text) || keepOthers.test(text)) continue
-    const scope = withdrawal(text)
-    if (typeof scope === 'object') {
-      group.delete(scope.at)
-      records.delete(scope.at)
-      continue
-    }
+    const scope = withdrawal(text) ?? (text !== statement && !simulated.test(text) ? 'all' : undefined)
     if (scope) {
-      if (scope === 'all') records.clear()
-      exclude()
+      finish()
+      groups.withdraw(scope)
+      if (typeof scope === 'string' || 'first' in scope) context = excluded
       continue
     }
     if (unitNote.test(text)) {
-      if (context.reported && context.sameDay) context.allowBareRates = true
+      if (context.reported && context.sameDay) context = { ...context, allowBareRates: true }
       continue
     }
     const match = clock.exec(clause)
@@ -167,25 +218,23 @@ function sourceRecords(question: string, origin: string): Records {
       context = { ...context, reported: true, sameDay: true }
     } else if (today.test(prefix)) {
       if (!context.sameDay) finish()
-      context.sameDay = true
+      context = { ...context, sameDay: true }
     } else if (priorDay.test(prefix) || simulated.test(prefix)) {
       finish()
-      if (priorDay.test(prefix)) context.sameDay = false
-      else context.reported = false
+      context = priorDay.test(prefix) ? { ...context, sameDay: false } : { ...context, reported: false }
     } else if (prefix && !heading.test(prefix)) {
       // Unrecognized metadata can qualify an entire list, including a trailing disclaimer.
-      if (point || forward.test(prefix)) finish()
+      if (point) finish()
       exclude()
       continue
     }
-    if (point && point !== 'invalid-count') {
-      const readings = group.get(point.sample.at) ?? []
-      readings.push(point)
-      group.set(point.sample.at, readings)
+    if (point) {
+      group ??= []
+      if (point !== 'invalid-count') group.push(point)
     }
   }
   finish()
-  return records
+  return groups.records()
 }
 
 export function verifiedSamples(candidates: CandidateSample[], question: string, origin: string): Sample[] {

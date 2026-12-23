@@ -90,7 +90,7 @@ describe('Live proposal boundary', () => {
 
   describe('withdrawals within a single user turn', () => {
     const initial = { ...plan, at: '11:35' }
-    const candidates = [20, 21, 22, 23, 24].map(minute => ({
+    const candidates = [20, 21, 22, 23, 24, 26].map(minute => ({
       at: '11:' + minute, backlog: 34000 + minute * 100, inflow: 30, written: 10,
     }))
     const raw = text + '\n' + fence(initial) + '\n' + fence(candidates, 'history')
@@ -123,6 +123,54 @@ describe('Live proposal boundary', () => {
     ] as const)('resolves the scope of “%s” with every candidate present', (suffix, expected) => {
       const history = expected.map(minute => ({ ...candidates[minute - 20], source: 'user' }))
       expect(readLiveAnswer(raw, '起点 11:35。' + mixed + '\n' + suffix)).toEqual({ plan: initial, history })
+    })
+
+    const pair = first + last
+    const three = pair + fresh
+    const correction = '以下是更正，以上全部作废。'
+    const firstTwo = '前两组均为演练数据，没有实测。'
+    const replacement = '今天实测 11:26 积压36600条、流入30条/秒、写入10条/秒。'
+
+    it.each([
+      [pair + correction, []],
+      [pair + correction + replacement, ['11:26']],
+      [pair + '以下是更正：以上全部作废。请估算。历史采样为' + fresh.replace('今天实测', ''), []],
+      [pair + '以下为模拟采样。' + fresh.replace('今天实测', ''), ['11:20', '11:22']],
+      [pair + '以下为模拟采样：' + fresh.replace('今天实测', '') + replacement, ['11:20', '11:22', '11:26']],
+      [three + firstTwo, ['11:24']],
+      [three + '以下是更正：前2组均为演练数据，没有实测。', ['11:24']],
+      [three + '以下是更正，\n前两组，均为演练数据。', ['11:24']],
+      [three + '下列为更正，部分先前数据有误。', []],
+      [three + '前一组作废。', ['11:22', '11:24']],
+      [three + '更正如下：\n前两组作废。', ['11:24']],
+      [three + '只撤回前两组，其余保持。', ['11:24']],
+      [three + '前两组：均为演练数据，没有实测。', ['11:24']],
+      [three + '前两组均为演练数据，\n没有实测。', ['11:24']],
+      [three.slice(0, -1) + '，以下是更正，前两组作废。', ['11:24']],
+      [three + '前两组和另外一组作废。', []],
+      [three + '前几组为模拟数据。', []],
+      [three + '前0组作废。', []],
+      [three + '前四组作废。' + replacement, ['11:26']],
+      [three + '请推演。' + firstTwo + replacement, ['11:24', '11:26']],
+      [three + firstTwo + '只撤回 11:24 的采样。', []],
+      [mixed + firstTwo, ['11:22']],
+      [first + '11:21 积压36100、流入30、写入10。' + last + fresh + firstTwo, ['11:24']],
+      [first + last + first.replace('36000', '36001') + firstTwo, []],
+      [first.replace('36000', '36001') + last + first + firstTwo, ['11:20']],
+    ] as const)('applies a correction to the original groups in %s', (question, expected) => {
+      const answer = readLiveAnswer(raw, question)
+      expect(answer?.plan).toEqual(initial)
+      expect(answer?.history.map(p => p.at)).toEqual(expected)
+    })
+
+    it('counts the original groups independently of candidate coverage or chronology', () => {
+      const input = last + first + fresh + firstTwo
+      for (const subset of [[24], [20, 24], [22, 24], [20, 22], [20]]) {
+        const proposed = candidates.filter(p => subset.includes(Number(p.at.slice(-2))))
+        const partial = text + '\n' + fence(initial) + '\n' + fence(proposed, 'history')
+        expect(readLiveAnswer(partial, input)?.history.map(p => p.at)).toEqual(subset.includes(24) ? ['11:24'] : [])
+      }
+      expect(readLiveAnswer(raw, fresh + first + last + firstTwo)?.history.map(p => p.at)).toEqual(['11:22'])
     })
 
     it('withdraws a clock across groups without letting the candidate resolve a conflict', () => {
