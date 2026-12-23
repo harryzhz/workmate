@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { LivePlan } from '@workmate/live'
+import { snapshotRows } from '../src/live/snapshot.js'
 import { changeAssumptions, fitTarget, forecast, handoverLines, privateDraft } from '../src/live/scenario.js'
 import { attemptAfter, completedProposal, liveQuestion, questionForTurn, streamingNode } from '../src/host-compat/live-answer.js'
 
@@ -32,6 +33,15 @@ describe('one answer, one set of assumptions', () => {
     expect(forecast({ ...plan, backlog: 0, cap: 0 })).toMatchObject({ seconds: 0, minGroups: 0 })
     expect(forecast({ ...plan, at: '23:59', backlog: 120001 })).toMatchObject({ eta: '+1天 00:00:01' })
     expect(forecast({ ...plan, backlog: 1800001 })).toMatchObject({ minGroups: 11, required: 5001, met: false })
+  })
+  it('keeps clock times and measured rates intact when wrapping the exported handover', () => {
+    const lines = ['用户提供的写入 1,500 条/秒。', '预计清空 14:49，目标 15 分钟。', '备注一\n备注二']
+    const rows = snapshotRows(lines, row => row.length <= 12)
+    expect(rows).toContain('1,500 条/秒。')
+    expect(rows.some(row => row.includes('14:49'))).toBe(true)
+    expect(rows.join('')).toBe(lines.join('').replace('\n', ''))
+    expect(rows).toContain('备注二')
+    expect(snapshotRows(['123456'], row => row.length <= 3)).toEqual(['123', '456', ''])
   })
   it('separates selected evidence from the prediction origin and snapshots immutable text', () => {
     const point = { source: 'user' as const, at: '14:10', backlog: 540000, inflow: 3000, written: 1500 }

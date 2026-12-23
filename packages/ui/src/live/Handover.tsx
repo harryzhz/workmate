@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { LivePlan, Sample } from '@workmate/live'
 import { CountSegmentedSwitch } from '../components/fields.js'
+import { snapshotRows } from './snapshot.js'
 import { forecast, handoverLines, privateDraft, type Handover } from './scenario.js'
 
 async function copySnapshot(text: string) {
@@ -28,18 +29,7 @@ function exportSnapshot(lines: string[], eta: string, el: HTMLElement) {
   const css = getComputedStyle(el)
   const font = '28px system-ui'
   ctx.font = font
-  const rows: string[] = []
-  for (const line of lines) {
-    let row = ''
-    for (const char of line) {
-      if (char === '\n' || (!/[。，、！；）]/.test(char) && ctx.measureText(row + char).width > 944)) {
-        rows.push(row)
-        row = ''
-      }
-      if (char !== '\n') row += char
-    }
-    rows.push(row, '')
-  }
+  const rows = snapshotRows(lines, row => ctx.measureText(row).width <= 944)
   canvas.width = 1080
   canvas.height = 275 + rows.length * 44
   ctx.fillStyle = css.getPropertyValue('--dsw-alias-bg-base')
