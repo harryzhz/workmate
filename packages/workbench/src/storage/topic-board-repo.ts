@@ -475,8 +475,9 @@ export class TopicBoardRepo {
       const before = this.outstandingTabUpdates(chatId)
       this.beginTabWrite(chatId, botId, entry, next)
       // A rejection rolls back this dispatch, never the prior write proven by its preflight read.
-      if (pending?.operation === 'update' && pending.updateUrl === entry.url && outstanding.length < before.length) {
-        return { pending: { ...pending, accepted: true }, before: outstanding }
+      if (pending?.operation === 'update' && outstanding.length < before.length) {
+        if (pending.updateUrl === entry.url) return { pending: { ...pending, accepted: true }, before: outstanding }
+        if (pending.url === entry.url) return { pending: { ...pending, inlineUpgradeName: undefined }, before: outstanding }
       }
       return { pending, before }
     })

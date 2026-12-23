@@ -149,14 +149,21 @@ export function matchesInlineTab(tab: LarkChatTab, name: string): boolean {
   return tab.tabType === 'url' && tab.tabName === name && tab.isBuiltIn === true
 }
 
+// A later move can time out before the original upgrade lands at its starting URL.
+function unresolvedUpgrade(target: TabTarget | undefined, tab: LarkChatTab): string | undefined {
+  if (!target || target.url !== tab.url || target.receiptId !== tab.tabId) return undefined
+  const proof = updateEvidence(target)
+  if (proof?.accepted && updateAddress(target) === tab.url) return undefined
+  return proof?.inlineUpgradeName
+}
+
 // Both the preflight read and final readback can prove one transition, never all identical retries.
 export function remainingUpdates(target: TabTarget | undefined, tab: LarkChatTab, name: string): readonly string[] {
   const updates = target?.outstanding ?? []
   if (!updates.length || !tab.url || tab.tabId !== target?.receiptId || !matchesInlineTab(tab, name)) return updates
-  const proof = updateEvidence(target)
-  const requested = tab.url === updateAddress(target)
-  if (requested && proof?.accepted) return updates
-  if (tab.url === target.url && (!requested || proof?.inlineUpgradeName !== name)) return updates
+  if (tab.url === target.url) {
+    if (unresolvedUpgrade(target, tab) !== name) return updates
+  } else if (tab.url === updateAddress(target) && updateEvidence(target)?.accepted) return updates
   const index = outstandingIndex(target, tab.url)
   return index < 0 ? updates : updates.filter((_, i) => i !== index)
 }
@@ -190,8 +197,9 @@ export async function updateRemoteBoardTab(
   matched: LarkChatTab, target: { tabName: string; url: string; isBuiltIn: boolean },
 ): Promise<LarkChatTab | undefined> {
   if (!matched.url) throw new Error('原群标签页地址不完整')
-  const upgrade = matched.url === target.url && target.isBuiltIn &&
-    (matched.isBuiltIn === false || (matched.tabName.trim() !== '' && matched.tabName !== target.tabName))
+  const changed = matched.isBuiltIn === false || (matched.tabName.trim() !== '' && matched.tabName !== target.tabName)
+  const upgrade = target.isBuiltIn && !matchesInlineTab(matched, target.tabName) &&
+    ((matched.url === target.url && changed) || unresolvedUpgrade(original, matched) === target.tabName)
   const entry: TabUpdate = {
     operation: 'update', actor, url: matched.url, receiptId: matched.tabId,
     updateUrl: target.url, confirmedUrl: confirmedAddress(original),

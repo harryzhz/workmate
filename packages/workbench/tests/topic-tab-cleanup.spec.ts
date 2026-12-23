@@ -2198,6 +2198,57 @@ describe('same-address Tab upgrade readback across restarts', () => {
     expect(app.remove).not.toHaveBeenCalled()
   })
 
+  it.each(['domain', 'key', 'two moves', 'rejection', 'timeout'])(
+    'settles an upgrade that outlives a later move, %s', async mode => {
+      const changes = mode === 'two moves' ? 2 : 1
+      const { app, upgraded } = await pendingUpgrade(old, cap - changes)
+      for (let i = 0; i < changes; i++) {
+        const next = app.restart()
+        if (mode === 'key') next.store.rotateViewerTicketSecret()
+        else app.moveOrigin('https://next-' + i + '.example.org')
+        app.update.mockRejectedValueOnce(timeout)
+        expect((await next.board.syncChatTab(chatId, botId)).ok).toBe(false)
+      }
+      expect(app.update).toHaveBeenCalledTimes(cap)
+      app.remote.set(chatId, upgraded)
+      if (mode === 'rejection') app.update.mockRejectedValueOnce({ code: 99991672 })
+      if (mode === 'timeout') app.update.mockRejectedValueOnce(timeout)
+      const first = app.restart()
+      const sync = await first.board.syncChatTab(chatId, botId)
+      expect(app.update).toHaveBeenCalledTimes(cap + 1)
+      expect(sync.ok).toBe(!['rejection', 'timeout'].includes(mode))
+      expect(first.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(mode === 'timeout' ? cap : cap - 1)
+      if (mode === 'timeout') {
+        expect((await app.restart().board.syncChatTab(chatId, botId)).ok).toBe(false)
+        expect(app.update).toHaveBeenCalledTimes(cap + 1)
+        app.remote.set(chatId, { ...app.update.mock.calls.at(-1)![1], tabType: 'url' })
+      }
+      const next = app.restart()
+      const result = await next.board.syncChatTab(chatId, botId)
+      expect(result).toMatchObject({ ok: true, tabId: upgraded.tabId })
+      expect(next.viewer.verifyTicket(chatId, new URL(result.url!).searchParams.get('ticket')!)).toBe(true)
+      expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+      expect(app.create).not.toHaveBeenCalled()
+    },
+  )
+
+  it('does not infer an upgrade from a partial starting configuration when only a move was requested', async () => {
+    const app = fixture()
+    app.mount()
+    const tab = app.remote.get(chatId)!
+    app.remote.set(chatId, { ...tab, ...old })
+    app.moveOrigin()
+    for (let i = 0; i < cap; i++) {
+      app.update.mockRejectedValueOnce(timeout)
+      expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    }
+    app.remote.set(chatId, { ...tab, isBuiltIn: true })
+    expect(await app.restart().board.syncChatTab(chatId, botId)).toMatchObject({
+      ok: false, error: expect.stringContaining('上限'),
+    })
+    expect(app.update).toHaveBeenCalledTimes(cap)
+  })
+
   it('does not count an exact same-address receipt twice after a failed list read', async () => {
     const { app, tab } = await pendingUpgrade(old, cap - 1)
     app.list.mockResolvedValueOnce([tab]).mockRejectedValueOnce({ code: 99991672 })
