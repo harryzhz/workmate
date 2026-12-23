@@ -73,6 +73,7 @@ export interface ExternalRuntimeSummary {
   readonly providerId: string
   readonly defaultModel: string
   readonly defaultReasoningEffort?: string
+  readonly fallbackEffortsByModel?: Readonly<Record<string, readonly string[]>>
   readonly cliCommandAliases?: readonly string[]
   readonly ambientSessionEnvKeys?: readonly string[]
   readonly autoAuthMethodByEnv?: Readonly<Record<string, string>>
@@ -317,6 +318,7 @@ export interface RuntimeOption {
   readonly providerId?: string
   readonly defaultModel?: string
   readonly supportsReasoningEffort: boolean
+  readonly fallbackEffortsByModel?: Readonly<Record<string, readonly string[]>>
   readonly supportsProfiles?: boolean
   readonly profileCapabilities?: RuntimeProfileCapabilities
   readonly profiles?: readonly RuntimeProfileSummary[]
@@ -1005,6 +1007,7 @@ export class RuntimeCatalog {
 
     const attachExternalMeta = (ext: ExternalRuntimeSummary) => {
       const capabilityMeta = {
+        ...(ext.fallbackEffortsByModel ? { fallbackEffortsByModel: ext.fallbackEffortsByModel } : {}),
         ...(ext.cliCommandAliases?.length ? { cliCommandAliases: ext.cliCommandAliases } : {}),
         ...(ext.ambientSessionEnvKeys?.length
           ? { ambientSessionEnvKeys: ext.ambientSessionEnvKeys }

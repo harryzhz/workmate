@@ -97,6 +97,7 @@ function createRuntimeContext() {
       description: 'Codex CLI',
       providerId: 'codex-cli',
       defaultModel: 'gpt-6.1-sol',
+      fallbackEffortsByModel: { 'example-model': ['light', 'deep'] },
     },
     {
       id: 'agy',
@@ -300,6 +301,10 @@ describe('RuntimeCatalog, HTTP API, Slash Commands & ScheduleNotifier profile su
     expect(runtimesRes.status).toBe(200)
     const rtPayload = runtimesRes.payload as { runtimes: Array<{ id: string }>; exposedPresets: Array<{ presetId: string }> }
     expect(rtPayload.runtimes.map((r) => r.id)).toEqual(['codex', 'agy', 'standard'])
+    expect(rtPayload.runtimes[0]).toMatchObject({
+      fallbackEffortsByModel: { 'example-model': ['light', 'deep'] },
+    })
+    expect(rtPayload.runtimes[1]).not.toHaveProperty('fallbackEffortsByModel')
     expect(rtPayload.exposedPresets.map((p) => p.presetId)).toEqual(['agy:demo-proxy'])
 
     // Owner POST /runtime-profiles creates profile

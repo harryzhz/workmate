@@ -306,7 +306,6 @@ export function TierRoutingFields({
                       target.runtimeProfileId,
                       models,
                       profileCatalogs,
-                      { loading: isLoadingProfile },
                     )
                     const activeProfile = target.runtimeProfileId
                       ? rt?.profiles?.find((p) => p.id === target.runtimeProfileId)

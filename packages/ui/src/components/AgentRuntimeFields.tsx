@@ -133,11 +133,8 @@ export function AgentRuntimeFields({
   const loadingProfileModels = Boolean(cacheKey && loadingKeys.has(cacheKey))
 
   const effectiveModels = useMemo<readonly ModelGroup[]>(
-    () =>
-      buildEffectiveModelsForProfile(runtime, activeProfileId, models, profileCatalogs, {
-        loading: loadingProfileModels,
-      }),
-    [models, runtime, activeProfileId, profileCatalogs, loadingProfileModels],
+    () => buildEffectiveModelsForProfile(runtime, activeProfileId, models, profileCatalogs),
+    [models, runtime, activeProfileId, profileCatalogs],
   )
 
   const effectiveRuntime = useMemo<RuntimeOption | undefined>(() => {

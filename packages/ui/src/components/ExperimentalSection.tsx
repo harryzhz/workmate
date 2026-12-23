@@ -40,7 +40,6 @@ import {
 } from './options.js'
 import {
   buildEffectiveModelsForProfile,
-  profileCatalogCacheKey,
   useProfileModelCatalogs,
 } from './profile-models.js'
 
@@ -229,20 +228,14 @@ export function ExperimentalSection({
     () => (runtime && activeProfileId ? [{ runtimeId: runtime.id, profileId: activeProfileId }] : []),
     [runtime, activeProfileId],
   )
-  const { catalogs: profileCatalogs, loadingKeys } = useProfileModelCatalogs(
+  const { catalogs: profileCatalogs } = useProfileModelCatalogs(
     dreamProfilePairs,
     dreamRuntimes,
     models,
   )
-  const profileLoading = Boolean(
-    runtime && activeProfileId && loadingKeys.has(profileCatalogCacheKey(runtime.id, activeProfileId)),
-  )
   const effectiveModels = useMemo(
-    () =>
-      buildEffectiveModelsForProfile(runtime, activeProfileId, models, profileCatalogs, {
-        loading: profileLoading,
-      }),
-    [runtime, activeProfileId, models, profileCatalogs, profileLoading],
+    () => buildEffectiveModelsForProfile(runtime, activeProfileId, models, profileCatalogs),
+    [runtime, activeProfileId, models, profileCatalogs],
   )
   const runtimeCatalog = useMemo(
     () => catalogModelsForRuntime(runtime, effectiveModels),
@@ -531,7 +524,7 @@ export function ExperimentalSection({
           {effortMeta.supported && (
             <SettingRow title="夜间推理强度">
               <SelectMenu
-                value={dreamEffortValue}
+                value={dreamEffortChoices.some((o) => o.value === dreamEffortValue) ? dreamEffortValue : ''}
                 options={dreamEffortChoices}
                 onChange={(reasoningEffort) => patchDreaming({ reasoningEffort })}
               />
