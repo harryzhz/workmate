@@ -1646,3 +1646,91 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
     store.close()
   })
 })
+
+it.each(['busy', 'idle'])('admits a late answer once on the original %s actor, keeping the topic and no admin identity', async (state) => {
+  const dir = makeTempDir()
+  const store = new LarkBridgeStore(dir)
+  const runtime = createMockRuntimeCtx()
+  const manager = new LarkBridgeManager(runtime.ctx, {
+    dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
+    maxAuditEvents: 200, autoInstallCliAndSkill: false,
+  }, store)
+  const bot = store.upsertBot({
+    id: 'actor', name: 'Actor', larkAppId: 'cli_actor', larkAppSecret: 'mock-secret',
+    defaultWorkingDir: dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
+    idleCloseMinutes: 1, receivedReactionEmoji: 'NONE', adminUsers: ['ou_owner'],
+  })
+  const sendReply = vi.fn(async () => ({ messageId: 'om_sent', rootId: 'om_root' }))
+  const transport = {
+    state: { botOpenId: 'ou_actor', connected: true }, sendReply,
+    addReaction: vi.fn(), removeReaction: vi.fn(),
+  } as unknown as LarkBotTransport
+  vi.spyOn(manager.connections, 'getTransport').mockReturnValue(transport)
+  vi.spyOn(manager.facade, 'sendOriginCard').mockResolvedValue({ messageId: 'om_card' })
+  vi.spyOn(manager.facade, 'patchOriginCard').mockResolvedValue(undefined)
+  const sessions: string[] = []
+  const prompts: string[] = []
+  runtime.setOnTurnStarted((sid) => sessions.push(sid))
+  const turn = manager.inbound.handleInbound(bot.id, transport, {
+    botId: bot.id, larkAppId: bot.larkAppId, botOpenId: 'ou_actor',
+    messageId: 'om_in', rootId: 'om_root', threadId: 'omt_thread', chatId: 'oc_chat',
+    chatType: 'group', msgType: 'text', senderType: 'user', senderOpenId: 'ou_owner',
+    text: '@Actor choose', rawContent: '', imageKeys: [], createTimeMs: Date.now(),
+    mentions: [{ name: 'Actor', openId: 'ou_actor', key: '@_bot' }],
+  })
+  try {
+    await vi.waitFor(() => expect(sessions).toHaveLength(1), { timeout: 4000 })
+    const sessionId = sessions[0]!
+    const agent = manager.sessions.getActor(sessionId)!.handle!.agent
+    const followup = agent.followup.bind(agent)
+    vi.spyOn(agent, 'followup').mockImplementation((msg) => {
+      prompts.push(JSON.stringify(msg.content))
+      return followup(msg)
+    })
+    vi.useFakeTimers()
+    const req = manager.questions.requestForSession({
+      sessionId, timeoutMs: 5000,
+      questions: [{ id: 'q', question: '请选颜色', options: [{ label: '蓝' }, { label: '绿' }] }],
+    })
+    await vi.advanceTimersByTimeAsync(5000)
+    const result = await req
+    vi.useRealTimers()
+    expect(result.status).toBe('pending')
+    const finish = async () => {
+      runtime.finishCurrentTurn('待确认')
+      await turn
+    }
+    if (state === 'idle') {
+      await finish()
+      expect(await manager.sweepIdleBindings(Date.now() + 3600_000)).toBe(0)
+    }
+    const answer = () => manager.questions.answerFromOwnerWeb(result.questionId!, {
+      answers: [{ id: 'q', selected: ['绿'], custom: '松果' }],
+    })
+    expect(answer().ok).toBe(true)
+    expect(answer().ok).toBe(false)
+    if (state === 'busy') {
+      await new Promise((r) => setTimeout(r, 50))
+      expect(sessions).toHaveLength(1)
+      await finish()
+    }
+    await vi.waitFor(() => expect(sessions).toHaveLength(2), { timeout: 4000 })
+    expect(sessions[1]).toBe(sessionId)
+    expect(prompts).toHaveLength(1)
+    for (const text of ['请选颜色', '蓝', '绿', '松果']) expect(prompts[0]).toContain(text)
+    expect(manager.inbound.getExecutingTurnContext(sessionId)).toMatchObject({
+      senderType: 'bot', batchAllHuman: false, replyToMessageId: 'om_root',
+    })
+    runtime.finishCurrentTurn('绿 松果')
+    await vi.waitFor(() => expect(sendReply).toHaveBeenCalledTimes(2))
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
+      chatId: 'oc_chat', replyToMessageId: 'om_root', replyMode: 'new-topic',
+    }))
+    expect(manager.questions.listPending()).toHaveLength(0)
+    expect(manager.questions.listRecent()[0]?.status).toBe('answered')
+  } finally {
+    vi.useRealTimers()
+    await manager.stop()
+    store.close()
+  }
+}, 12000)

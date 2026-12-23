@@ -5,6 +5,7 @@ import {
   type InboundLarkMessage,
   type LarkBotConfig,
 } from '@workmate/channel-lark'
+import { isQuestionReply } from '../ask-user-resume.js'
 import { classifyExecutingTurnActor } from '../identity/turn-actor.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
 import type { AgentDecision } from '../session-coordinator.js'
@@ -27,6 +28,7 @@ export interface ExecutingTurnContext {
   readonly chatType: 'p2p' | 'group'
   readonly chatName?: string
   readonly trigger?: AgentDecision['trigger'] | 'peer-ask'
+  readonly questionRequester?: InboundLarkMessage['questionRequester']
   readonly senderOpenId?: string
   readonly senderUnionId?: string
   readonly senderType?: 'user' | 'bot'
@@ -48,6 +50,7 @@ export interface ExecutingTurnContext {
   readonly originFromAutomation?: boolean
   /** True when a coalesced batch or mid-turn steer mixed conflicting human origins. */
   readonly originHumanAmbiguous?: boolean
+  readonly questionRuntime?: Pick<AgentDecision, 'workingDir' | 'workspaceName' | 'agentPreset' | 'runtimeProfileId' | 'model' | 'reasoningEffort'>
   readonly workingDir?: string
   routeKey: string
   readonly sessionMode?: AgentDecision['sessionMode']
@@ -229,6 +232,8 @@ export function buildExecutingTurnContext(
     chatType,
     ...(chatName ? { chatName } : {}),
     trigger: decision.trigger,
+    ...(msg.senderType === 'bot' && isQuestionReply(msg.messageId) && msg.questionRequester
+      ? { questionRequester: msg.questionRequester } : {}),
     ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
     ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
     senderType: msg.senderType,
@@ -248,6 +253,10 @@ export function buildExecutingTurnContext(
       : {}),
     ...(execution?.originHumanAmbiguous ? { originHumanAmbiguous: true } : {}),
     ...(decision.workingDir ? { workingDir: decision.workingDir } : {}),
+    questionRuntime: {
+      workingDir: decision.workingDir, workspaceName: decision.workspaceName, agentPreset: decision.agentPreset,
+      runtimeProfileId: decision.runtimeProfileId, model: decision.model, reasoningEffort: decision.reasoningEffort,
+    },
     routeKey: decision.routeKey,
     sessionMode: decision.sessionMode,
     messageId: msg.messageId,

@@ -777,6 +777,9 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
         receivedBodies.push(req.body)
         const payload = req.body as { questions?: Array<{ id?: string }> }
         const firstId = payload.questions?.[0]?.id ?? 'q1'
+        if (firstId === 'pending_case') {
+          return { body: { ok: true, status: 'pending', questionId: 'ask_test', answers: [] } }
+        }
         if (firstId === 'timeout_case') {
           return { body: { ok: true, status: 'timed_out', answers: [] } }
         }
@@ -857,7 +860,14 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
         ],
       })
 
-      // Timeout preserves exit code 2 contract
+      const pending = await runCliWithStdin(
+        ['ask', '--questions-file', '-', '--timeout', '5'], env,
+        JSON.stringify([{ id: 'pending_case', question: '确认？' }]),
+      )
+      expect(pending.exitCode).toBe(3)
+      expect(JSON.parse(pending.stdout)).toMatchObject({ status: 'pending', questionId: 'ask_test', answers: [] })
+
+      // Terminal timeouts (e.g. approval) preserve exit code 2.
       const timeoutRes = await runCliWithStdin(
         ['ask', '--questions-file', '-'],
         env,

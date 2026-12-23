@@ -58,15 +58,20 @@ function extractUserMessageText(event: SessionEvent): string {
     .join('\n')
 }
 
-async function loadSessionEventsForRecovery(
+export async function loadSessionEventsForRecovery(
   ctx: Context,
   sessionId: string,
+  match?: (event: SessionEvent) => boolean,
 ): Promise<readonly SessionEvent[] | undefined> {
   const sid = brandString<SessionId>(sessionId)
   const sessionsSvc = ctx.sessions as { get?: (id: SessionId) => Session | undefined } | undefined
   const live = sessionsSvc?.get?.(sid)
   if (live && typeof live.snapshotEvents === 'function') {
     const snap = live.snapshotEvents()
+    if (match && snap.length > 0) {
+      const found = snap.find(match)
+      return found ? [found] : []
+    }
     if (snap.length > 0) return snap.slice(-MAX_INSPECT_EVENTS)
   }
 
@@ -82,7 +87,9 @@ async function loadSessionEventsForRecovery(
       while (scanned < MAX_PERSISTENCE_SCAN_EVENTS) {
         const res = await handle.read(offset, READ_PAGE_SIZE)
         if (!res.events || res.events.length === 0) break
-        tailEvents.push(...res.events)
+        const found = match && res.events.find(match)
+        if (found) return [found]
+        if (!match) tailEvents.push(...res.events)
         if (tailEvents.length > MAX_INSPECT_EVENTS) {
           tailEvents.splice(0, tailEvents.length - MAX_INSPECT_EVENTS)
         }

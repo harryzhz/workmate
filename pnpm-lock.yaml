@@ -231,6 +231,9 @@ importers:
       '@deepseek-ai/dsh-user-approval':
         specifier: 0.2.3-alpha.3
         version: 0.2.3-alpha.3(12ea5a93ce044e0a84cb1811655316c7)
+      '@deepseek-ai/dsh-user-questions':
+        specifier: 0.2.3-alpha.3
+        version: 0.2.3-alpha.3(561dfdc5fc08c8ff7e039b464175e51e)
       '@deepseek-ai/dsh-workspace':
         specifier: 0.2.3-alpha.3
         version: 0.2.3-alpha.3(44036c634b703c048df3fa7e17352a48)

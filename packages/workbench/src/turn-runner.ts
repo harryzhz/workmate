@@ -1,7 +1,11 @@
+import type {} from '@deepseek-ai/dsh-user-questions'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { watchQuestionAdmission } from './question-admission.js'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import {
   TurnStreamCollector,
@@ -31,6 +35,8 @@ export interface RunTurnOptions {
   readonly onStandaloneReply?: (text: string) => void | Promise<void>
   readonly onCotEvent?: (event: TurnCotInputEvent) => void
   readonly onActivity?: (timestampMs: number) => void
+  readonly onAdmitted?: () => void
+  readonly questionCallId?: string
   readonly onUserMessageSubmitted?: (userMessageId: string) => void
   readonly onTurnBound?: (info: { readonly turn: number; readonly userMessageId?: string }) => void
   readonly onEventSeq?: (seq: number) => void
@@ -94,9 +100,15 @@ export function runTurnAndCollectReply(
   options: RunTurnOptions = {},
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    const userMessage = createUserMessage({ content, source: { kind: 'user' } })
+    const userMessage = createUserMessage({
+      content,
+      source: options.questionCallId
+        ? { kind: 'user-question-reply', callId: brandString<ToolCallId>(options.questionCallId), outcome: 'answered' }
+        : { kind: 'user' },
+    })
     const expectedUserMessageId = (userMessage as { id?: string }).id
 
+    let stopAdmission: (() => void) | undefined
     const collector = new TurnStreamCollector({
       ctx,
       agent,
@@ -120,12 +132,25 @@ export function runTurnAndCollectReply(
       ...(options.cancelFallbackTimeoutMs !== undefined
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
-      onComplete: ({ replyText }) => resolve(replyText),
-      onError: reject,
+      onComplete: ({ replyText }) => {
+        stopAdmission?.()
+        resolve(replyText)
+      },
+      onError: (error) => {
+        stopAdmission?.()
+        reject(error)
+      },
     })
 
     try {
       if (!collector.start({ bufferLiveEvents: false })) return
+      if (options.onAdmitted) {
+        if (!expectedUserMessageId) throw new Error('无法识别原会话答复')
+        stopAdmission = watchQuestionAdmission(
+          ctx, agent.session.id, { kind: 'followup', messageId: expectedUserMessageId }, options.onAdmitted,
+          () => collector.fail(new Error('原会话未接收回答，请在原卡重试')),
+        )
+      }
       if (expectedUserMessageId) {
         options.onUserMessageSubmitted?.(expectedUserMessageId)
       }

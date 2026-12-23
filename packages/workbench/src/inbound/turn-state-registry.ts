@@ -205,6 +205,7 @@ export interface ActiveTurnRecord {
 }
 
 export interface InboundPipelineHost {
+  readonly cancelQuestions?: (scope: { botId: string; sessionId?: string; routeKey?: string }) => number
   readonly ctx: Context
   readonly dataDir?: string
   readonly store: LarkBridgeStore
@@ -254,6 +255,7 @@ export interface InboundPipelineHost {
 }
 
 export interface RecoveryRunContext {
+  readonly questionReply?: import('../ask-user-resume.js').QuestionResume
   readonly pendingTurnId: string
   readonly existingReactionId?: string
   readonly previousSessionId?: string

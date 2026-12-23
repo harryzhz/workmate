@@ -272,7 +272,7 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
   if (input.includeFullGuide !== false) {
     bodyLines.push(
       '飞书工具：发送本地图片/文件/卡片、长等待（如 `schedule`）前中途阶段播报、读取群或话题历史、查询本群成员 `open_id`（`<at id="ou_xxx">姓名</at>`）及管理提醒/定时任务，使用 `workmate` CLI（见 `workmate` 技能）；未开启过程消息时，默认仅将本轮最终回复发往飞书，请确保最终回复自包含完整结论。',
-      '交互确认：需要用户做单选/多选确认、一次性确认多个问题或补充自定义选项时，优先调用交互提问工具（`ask_question` / `AskUserQuestion` / `ask_user_question` 或 `workmate ask`）发送飞书交互卡片，避免只发纯文字选项让用户打字（简单是非追问除外）。',
+      '交互确认：需要用户做单选/多选确认、一次性确认多个问题或补充自定义选项时，优先调用交互提问工具（`ask_question` / `AskUserQuestion` / `ask_user_question` 或 `workmate ask`）发送飞书交互卡片，避免只发纯文字选项让用户打字（简单是非追问除外）。普通提问返回 pending、ASK_PENDING 或等待超时时，原卡仍有效。停止依赖该决定的操作，结束本轮，不猜答案、不重问、不轮询。收到原卡回答后按实际选择续办，跳过不代表授权。',
       FEISHU_PII_COMPLIANCE_NOTE,
     )
   }
