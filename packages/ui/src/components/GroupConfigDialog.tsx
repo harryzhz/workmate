@@ -333,7 +333,7 @@ export function GroupConfigDialog({
         }
       }
       const savedDraft = prepareGroupDraft(
-        { ...draft, runtimeMode, agentPreset: overridePreset }, runtimes, models, profileState.catalogs,
+        { ...draft, runtimeMode, agentPreset: overridePreset }, ...profileState.forSave(),
       )
       const finalDraft =
         savedDraft.collab && (collabCandidates.length > 0 || bot?.status?.botOpenId)

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { bridgeApi } from '../src/api.js'
 import { BotConfigDialog, newBotConfig } from '../src/components/BotConfigDialog.js'
 import { GroupConfigDialog } from '../src/components/GroupConfigDialog.js'
-import { prepareBotDraft, prepareGroupDraft } from '../src/components/runtime-draft.js'
+import { prepareBotDraft, prepareGroupDraft, useDraftCatalogs } from '../src/components/runtime-draft.js'
 import { cloneTierRouting } from '../src/presets.js'
 import type { BotRecord, CatalogModelItem, GroupConfig, GroupView, RuntimeOption } from '../src/types.js'
 
@@ -13,9 +13,11 @@ import type { BotRecord, CatalogModelItem, GroupConfig, GroupView, RuntimeOption
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   ...Object.fromEntries([
     'Settings', 'AgentPreset', 'NewChat', 'Personalization', 'Users', 'Refresh',
-    'Close', 'ChevronRight', 'ChevronDown', 'FolderOpen', 'Eye',
+    'Close', 'ChevronRight', 'ChevronDown', 'FolderOpen', 'Eye', 'Plus', 'Code',
   ].map((icon) => [`Icon${icon}OutlineRegular`, () => null])),
   IconSparkleRegular: () => null,
+  Input: () => null,
+  Pill: () => null,
   Switch: () => null,
   SegmentedControl: () => null,
   Tag: () => null,
@@ -87,30 +89,48 @@ describe('runtime draft submission', () => {
     onRefresh: vi.fn(), onAuthUpdated: vi.fn(), onOpenAuth: vi.fn(),
   }
 
+  const runtimeConcurrency = { defaultLimit: 3, maxLimit: 32, limits: {} }
+  function withRoutingAndDreaming() {
+    const tierRouting = cloneTierRouting({ enabled: true })
+    const lite = { ...selected, id: 'lite', enabled: true, weight: 1 }
+    tierRouting.tiers.lite.targets = [lite]
+    tierRouting.tiers.heavy.targets = [{ ...lite, id: 'heavy', model: 'other' }]
+    const router = { ...bot.router, enabled: true, tierRouting }
+    const dreaming = { ...bot.experimental.dreaming, enabled: true, model: '', reasoningEffort: 'ultra' }
+    return { ...bot, router, experimental: { ...bot.experimental, dreaming } }
+  }
+
+  async function openEditor(kind: 'bot' | 'group', configured = bot, onProfilesChanged?: () => Promise<void>) {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    const common = { ...botProps, runtimeConcurrency, onSave, onProfilesChanged }
+    const target = {
+      botId: bot.id, botName: bot.name, chatId: 'oc_team',
+      config: {
+        ...selected, botId: bot.id, runtimeMode: 'override',
+        ...(configured.router.enabled ? { router: { ...configured.router, mode: 'override' } } : {}),
+        listener: { enabled: false }, workingDir: '', workspaceName: '',
+      },
+    } as GroupView
+    await act(async () => root.render(kind === 'bot'
+      ? createElement(BotConfigDialog, { ...common, target: configured })
+      : createElement(GroupConfigDialog, { ...common, target, listenerTemplates: [] })))
+    await click(button('Agent 运行时'))
+    return onSave
+  }
+
   it.each([
     { kind: 'bot', efforts: ['high'] },
     { kind: 'group', efforts: [] },
-  ])('rechecks late limits after switching profiles and leaving the $kind runtime tab', async ({ kind, efforts }) => {
+  ] as const)('rechecks late limits after switching profiles and leaving the $kind runtime tab', async ({ kind, efforts }) => {
     const pending = Promise.withResolvers<CatalogModelItem[]>()
     const probe = vi.spyOn(bridgeApi, 'profileModels').mockReturnValue(pending.promise)
-    const save = vi.fn().mockResolvedValue(undefined)
-    const target = {
-      botId: bot.id, botName: bot.name, chatId: 'oc_team',
-      config: { ...selected, botId: bot.id, runtimeMode: 'override', listener: { enabled: false }, workingDir: '', workspaceName: '' },
-    } as GroupView
-    await act(async () => root.render(kind === 'bot'
-      ? createElement(BotConfigDialog, { ...botProps, target: bot, onSave: save })
-      : createElement(GroupConfigDialog, {
-          target, bots: [bot], runtimes: [runtime], models: base, listenerTemplates: [],
-          onClose: vi.fn(), onSave: save,
-        })))
-    await click(button('Agent 运行时'))
+    const save = await openEditor(kind)
     await choose('启动配置', '')
     await choose('启动配置', 'a')
     await choose('推理强度', 'ultra')
     expect(control('推理强度')?.textContent).toBe('Ultra')
     await click(button('基本信息'))
-    await act(async () => pending.resolve([{ ...limited, reasoningEfforts: efforts }]))
+    await act(async () => pending.resolve([{ ...limited, reasoningEfforts: [...efforts] }]))
     await click(button('保存'))
     expect(probe).toHaveBeenCalledTimes(1)
     expect(save).toHaveBeenCalledTimes(1)
@@ -118,6 +138,115 @@ describe('runtime draft submission', () => {
     expect(body).toMatchObject({ runtimeProfileId: 'a', model })
     if (kind === 'bot') expect(body).not.toHaveProperty('reasoningEffort')
     else expect(body.reasoningEffort).toBe('')
+  })
+
+  for (const kind of ['bot', 'group'] as const) {
+    it.each([
+      { phase: 'concurrency', entry: limited, expected: '模型默认' },
+      { phase: 'refresh', entry: { ...limited, reasoningEfforts: [] }, expected: 'disabled' },
+      { phase: 'refresh', entry: { ...limited, reasoningEfforts: ['ultra'] }, expected: 'Ultra' },
+      { phase: 'concurrency', entry: { id: model, name: 'Astra' }, expected: 'Ultra' },
+      { phase: 'refresh', entry: { ...limited, id: 'missing' }, expected: 'Ultra' },
+    ])(`${kind} matches $expected after a catalog update during $phase ($entry.id, $entry.reasoningEfforts)`, async ({ phase, entry, expected }) => {
+      const probe = Promise.withResolvers<CatalogModelItem[]>()
+      const limit = Promise.withResolvers<Awaited<ReturnType<typeof bridgeApi.setRuntimeConcurrency>>>()
+      const refresh = Promise.withResolvers<void>()
+      vi.spyOn(bridgeApi, 'profileModels').mockReturnValue(probe.promise)
+      const setLimit = vi.spyOn(bridgeApi, 'setRuntimeConcurrency').mockReturnValue(limit.promise)
+      const onProfilesChanged = vi.fn(() => refresh.promise)
+      const save = await openEditor(kind, withRoutingAndDreaming(), onProfilesChanged)
+      expect(control('推理强度')?.textContent).toBe('Ultra')
+      await choose('并发上限', 'unlimited')
+      await click(button('保存'))
+      expect(setLimit).toHaveBeenCalledWith({ runtimeId: 'demo', profileId: 'a', maxConcurrent: 0 })
+      expect(onProfilesChanged).not.toHaveBeenCalled()
+      expect(save).not.toHaveBeenCalled()
+      const load = () => act(async () => probe.resolve([entry]))
+      if (phase === 'concurrency') await load()
+      await act(async () => limit.resolve({ runtimeKey: 'demo::a', concurrency: runtimeConcurrency }))
+      expect(onProfilesChanged).toHaveBeenCalledTimes(1)
+      if (phase === 'refresh') await load()
+      expect(save).not.toHaveBeenCalled()
+      if (expected === 'disabled') expect(control('推理强度')?.hasAttribute('disabled')).toBe(true)
+      else expect(control('推理强度')?.textContent).toBe(expected)
+
+      await act(async () => refresh.resolve())
+      expect(save).toHaveBeenCalledTimes(1)
+      const body = JSON.parse(JSON.stringify(save.mock.calls[0]![0]))
+      expect(body).toMatchObject({ agentPreset: 'demo', runtimeProfileId: 'a', model })
+      const effort = expected === 'Ultra' ? 'ultra' : ''
+      if (!effort && kind === 'bot') expect(body).not.toHaveProperty('reasoningEffort')
+      else expect(body.reasoningEffort).toBe(effort)
+      expect(body.router.tierRouting.tiers.lite.targets[0].reasoningEffort).toBe(effort)
+      expect(body.router.tierRouting.tiers.heavy.targets[0].reasoningEffort).toBe('ultra')
+      if (kind === 'bot') expect(body.experimental.dreaming.reasoningEffort).toBe(effort)
+    })
+  }
+
+  it('uses an accepted probe even if React batches the paint with the end of refresh', async () => {
+    const probe = Promise.withResolvers<CatalogModelItem[]>()
+    const refresh = Promise.withResolvers<void>()
+    vi.spyOn(bridgeApi, 'profileModels').mockReturnValue(probe.promise)
+    vi.spyOn(bridgeApi, 'setRuntimeConcurrency').mockResolvedValue({
+      runtimeKey: 'demo::a', concurrency: runtimeConcurrency,
+    })
+    const save = await openEditor('group', bot, () => refresh.promise)
+    await choose('并发上限', 'unlimited')
+    await click(button('保存'))
+    await act(async () => {
+      probe.resolve([limited])
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(control('推理强度')?.textContent).toBe('Ultra')
+      refresh.resolve()
+    })
+    expect(save.mock.calls[0]![0]).toMatchObject({ ...selected, reasoningEffort: '' })
+  })
+
+  it('uses refreshed exposed models for the clicked profile and ignores limits for other profiles', async () => {
+    const refresh = Promise.withResolvers<void>()
+    vi.spyOn(bridgeApi, 'profileModels').mockResolvedValue([])
+    vi.spyOn(bridgeApi, 'setRuntimeConcurrency').mockResolvedValue({
+      runtimeKey: 'demo::a', concurrency: runtimeConcurrency,
+    })
+    const save = vi.fn().mockResolvedValue(undefined)
+    const props = { ...botProps, target: bot, runtimeConcurrency, onSave: save, onProfilesChanged: () => refresh.promise }
+    await act(async () => root.render(createElement(BotConfigDialog, props)))
+    await click(button('Agent 运行时'))
+    await choose('并发上限', 'unlimited')
+    await click(button('保存'))
+    expect(save).not.toHaveBeenCalled()
+    const profiles = runtime.profiles!.map((p) => ({ ...p, providerId: p.id }))
+    const models = [
+      ...base, { provider: 'a', models: [limited] },
+      { provider: 'b', models: [{ ...limited, reasoningEfforts: ['ultra'] }] },
+    ]
+    await act(async () => root.render(createElement(BotConfigDialog, {
+      ...props, runtimes: [{ ...runtime, profiles }], models,
+    })))
+    expect(control('推理强度')?.textContent).toBe('模型默认')
+    await choose('启动配置', 'b')
+    await act(async () => refresh.resolve())
+    expect(save.mock.calls[0]![0]).toMatchObject({ runtimeProfileId: 'a', model, reasoningEffort: undefined })
+  })
+
+  it('rejects a pending save across profile revisions and ignores a stale disable for the same key', async () => {
+    const stale = Promise.withResolvers<CatalogModelItem[]>()
+    vi.spyOn(bridgeApi, 'profileModels').mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce([{ ...limited, reasoningEfforts: ['ultra'] }])
+    const submit = vi.fn()
+    function Form({ revision }: { revision: number }) {
+      const state = useDraftCatalogs(selected, undefined, [runtime], base, revision)
+      return createElement('button', {
+        onClick: () => submit(() => prepareBotDraft(bot, ...state.forSave())),
+      }, '保存')
+    }
+    await act(async () => root.render(createElement(Form, { revision: 0 })))
+    await click(button('保存'))
+    await act(async () => root.render(createElement(Form, { revision: 1 })))
+    await click(button('保存'))
+    await act(async () => stale.resolve([{ ...limited, reasoningEfforts: [] }]))
+    expect(submit.mock.calls[0]![0]).toThrow('启动配置已变更')
+    expect(submit.mock.calls[1]![0]()).toMatchObject(selected)
   })
 
   it('ignores a late disable from a different profile and keeps the current valid choice', async () => {

@@ -66,6 +66,12 @@ export interface ProfileCatalogState {
   readonly loadingKeys: ReadonlySet<string>
 }
 
+type ProfileCache = Pick<ProfileCatalogState, 'catalogs'> & { readonly revision: number }
+
+function catalogsForRevision(cache: ProfileCache, revision: number): ProfileCatalogState['catalogs'] {
+  return cache.revision === revision ? cache.catalogs : {}
+}
+
 /**
  * Shared live profile model catalog loader for any set of `(runtimeId, profileId)` pairs.
  * Keeps `AgentRuntimeFields`, Dreaming model pickers, and Tier Routing target rows
@@ -76,11 +82,11 @@ export function useProfileModelCatalogs(
   runtimes: readonly RuntimeOption[],
   models: readonly ModelGroup[],
   revision = 0,
-): ProfileCatalogState {
-  const [cache, setCache] = useState<{ revision: number; catalogs: ProfileCatalogState['catalogs'] }>(
-    () => ({ revision, catalogs: {} }),
-  )
-  const catalogs = cache.revision === revision ? cache.catalogs : {}
+): ProfileCatalogState & { readCatalogs: () => ProfileCatalogState['catalogs'] } {
+  const [cache, setCache] = useState<ProfileCache>(() => ({ revision, catalogs: {} }))
+  const latestCache = useRef(cache)
+  const catalogs = catalogsForRevision(cache, revision)
+  const readCatalogs = () => catalogsForRevision(latestCache.current, revision)
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set())
   const inflightRef = useRef(new Map<string, Promise<readonly CatalogModelItem[]>>())
 
@@ -127,10 +133,10 @@ export function useProfileModelCatalogs(
       void request
         .then((items) => {
           if (cancelled || items.length === 0) return
-          setCache((prev) => ({
-            revision,
-            catalogs: { ...(prev.revision === revision ? prev.catalogs : {}), [item.key]: items },
-          }))
+          // Publish the same snapshot to pending saves even before React paints the update.
+          const next = { revision, catalogs: { ...readCatalogs(), [item.key]: items } }
+          latestCache.current = next
+          setCache(next)
         })
         .catch(() => {
           // Keep only this profile's exposed catalog or the explicitly selected model.
@@ -153,5 +159,5 @@ export function useProfileModelCatalogs(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedSig, revision])
 
-  return { catalogs, loadingKeys }
+  return { catalogs, loadingKeys, readCatalogs }
 }

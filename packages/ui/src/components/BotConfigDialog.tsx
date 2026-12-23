@@ -1151,7 +1151,7 @@ function EditBotDialog({
       }
       await onSave(
         {
-          ...prepareBotDraft(draft, runtimes, models, profileState.catalogs),
+          ...prepareBotDraft(draft, ...profileState.forSave()),
           replyFooterSignature: hasSignature,
           replyFooterEnabled: showModel || hasSignature,
         },

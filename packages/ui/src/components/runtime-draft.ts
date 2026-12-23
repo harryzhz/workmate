@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react'
 import { TASK_DIFFICULTY_TIERS } from '../presets.js'
 import type {
   BotConfig,
@@ -29,7 +30,19 @@ export function useDraftCatalogs(
     for (const tier of TASK_DIFFICULTY_TIERS) selections.push(...routing.tiers[tier].targets)
   }
   const pairs = selections.map((s) => ({ runtimeId: s.agentPreset, profileId: s.runtimeProfileId }))
-  return useProfileModelCatalogs(pairs, runtimes, models, revision)
+  const { readCatalogs, ...state } = useProfileModelCatalogs(pairs, runtimes, models, revision)
+  const latest = useRef({ revision, runtimes, models })
+  useLayoutEffect(() => {
+    latest.current = { revision, runtimes, models }
+  }, [revision, runtimes, models])
+
+  // Keep the clicked draft, but validate it after the concurrency write and runtime refresh.
+  function forSave() {
+    const current = latest.current
+    if (current.revision !== revision) throw new Error('启动配置已变更，请核对后重新保存')
+    return [current.runtimes, current.models, readCatalogs()] as const
+  }
+  return { ...state, forSave }
 }
 
 export function resolveDraftModel(
