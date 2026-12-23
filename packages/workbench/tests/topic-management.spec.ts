@@ -353,7 +353,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
     const unsub = service.onTopicChanged((e) => events.push(e))
 
     try {
-      // 1. First reply delivery -> heuristic title + OnIt reaction
+      // 1. First reply delivery -> heuristic title + DONE without closing the board entry
       const first = await service.recordReplyDelivery({
         bot,
         msg: makeGroupMsg(),
@@ -367,7 +367,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(first?.title).toBe('登录态超时问题')
       expect(first?.titleSource).toBe('heuristic')
       expect(first?.status).toBe('active')
-      expect(mock.added.map((a) => a.emoji)).toEqual(['OnIt'])
+      expect(mock.added.map((a) => a.emoji)).toEqual(['DONE'])
 
       // 2. LLM title upgrades heuristic
       const modelTitle = '登录'.repeat(19) + '故障'
@@ -393,6 +393,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(afterLateLlm?.titleSource).toBe('manual')
 
       // 5. Approval/ask-user -> waiting (OneSecond), concurrent settle -> active (OnIt)
+      service.beginExecution({ msg: makeGroupMsg(), startedAtMs: Date.now(), sessionMode: 'thread' })
       pendingInteraction = true
       await service.markWaitingBySession({
         sessionId: 'sess_1',
@@ -442,7 +443,8 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(doneRec?.statusReactionEmoji).toBe('DONE')
 
       // 7. Human follow-up automatically re-opens done topic -> active + OnIt
-      const reopened = await service.onHumanMessageInbound({
+      const execution = service.beginExecution({
+        startedAtMs: Date.now(),
         msg: makeGroupMsg({
           messageId: 'om_followup_1',
           rootId: 'om_root_1',
@@ -451,10 +453,13 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
         }),
         sessionMode: 'thread',
       })
+      await vi.waitFor(() => expect(mock.added.at(-1)?.emoji).toBe('OnIt'))
+      const reopened = store.topicRepo.getTopic('oc_team', 'om_root_1')
       expect(reopened?.status).toBe('active')
       expect(reopened?.closedAtMs).toBeUndefined()
       expect(store.topicRepo.getTopic('oc_team', 'om_root_1')?.statusReactionEmoji).toBe('OnIt')
 
+      await execution?.finish()
       expect(events.some((e) => e.kind === 'created')).toBe(true)
       expect(events.some((e) => e.kind === 'title_changed')).toBe(true)
       expect(events.some((e) => e.kind === 'status_changed')).toBe(true)
@@ -509,18 +514,18 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       })
       expect(topic?.ownerBotId).toBe(coordBot.id)
       expect(leadMock.added).toHaveLength(1)
-      expect(leadMock.added[0]?.emoji).toBe('OnIt')
+      expect(leadMock.added[0]?.emoji).toBe('DONE')
       expect(workerMock.added).toHaveLength(0)
 
-      // Worker marks topic done -> coordinator removes OnIt and adds DONE; worker stays silent on reactions
+      // Explicit closure reuses the existing DONE without another API call.
       await service.markDone({
         chatId: 'oc_team',
         botId: workerBot.id,
         threadId: 'omt_team_1',
       })
       expect(workerMock.added).toHaveLength(0)
-      expect(leadMock.removed).toHaveLength(1)
-      expect(leadMock.added.map((a) => a.emoji)).toEqual(['OnIt', 'DONE'])
+      expect(leadMock.removed).toHaveLength(0)
+      expect(leadMock.added.map((a) => a.emoji)).toEqual(['DONE'])
     } finally {
       service.dispose()
       store.close()
@@ -540,6 +545,9 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
     })
 
     try {
+      const execution = service.beginExecution({
+        msg: makeGroupMsg(), sessionMode: 'thread', startedAtMs: Date.now(),
+      })!
       const saved = await service.recordReplyDelivery({
         bot,
         msg: makeGroupMsg({ messageId: 'om_root_1' }),
@@ -559,6 +567,102 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(mock.added).toHaveLength(0)
       expect(service.isManagedStatusReaction(bot.id, 'om_root_1', 'rx_initial_1')).toBe(true)
       expect(service.isManagedStatusReaction(bot.id, 'om_root_1', 'rx_other')).toBe(false)
+      execution.outcome = 'delivered'
+      await execution.finish()
+      await execution.finish()
+      expect(mock.removed).toEqual([{ messageId: 'om_root_1', reactionId: 'rx_initial_1' }])
+      expect(mock.added.map((r) => r.emoji)).toEqual(['DONE'])
+      expect(service.isManagedStatusReaction(bot.id, 'om_root_1', 'rx_initial_1')).toBe(false)
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
+  it('orders overlapping results by admission, preserves other pending sessions and rejects stale receipts', async () => {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = makeBot()
+    store.upsertBot(bot)
+    const mock = createMockTransport(bot.id)
+    let waiting = false
+    const service = new TopicService({
+      ctx: createMockContext(), store, getTransport: () => mock.transport,
+      hasPendingInteractionForTopic: (chat, root) => waiting && chat === 'oc_team' && root === 'om_root_1',
+    })
+    const msg = makeGroupMsg({ rootId: 'om_root_1', threadId: 'omt_thread_1', messageId: 'om_next' })
+    const scope = { chatId: msg.chatId, rootMessageId: msg.rootId!, botId: bot.id }
+    const read = () => store.topicRepo.getTopic(msg.chatId, msg.rootId!)
+    const start = (startedAtMs: number) => service.beginExecution({ msg, startedAtMs, sessionMode: 'thread' })!
+    const deliver = (messageId: string, execution?: ReturnType<typeof start>) => service.recordReplyDelivery({
+      bot, msg, sessionId: 'sess_worker', sent: { messageId, rootId: msg.rootId }, execution,
+    })
+    try {
+      await deliver('om_first_receipt')
+      await deliver('om_first_receipt')
+      expect(read()?.turnCount).toBe(1)
+      const older = start(1)
+      const newer = start(2)
+      await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
+      await newer.finish() // newer request failed before the old reply arrived
+      expect(read()?.statusReactionEmoji).toBe('OnIt')
+      await deliver('om_delayed', older)
+      older.outcome = 'delivered'
+      await older.finish()
+      expect(read()?.statusReactionId).toBeUndefined()
+
+      const slow = start(3)
+      const fast = start(4)
+      await deliver('om_new', fast)
+      fast.outcome = 'delivered'
+      await fast.finish()
+      await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
+      await slow.finish()
+      expect(read()?.statusReactionEmoji).toBe('DONE')
+      const active = start(5)
+      waiting = true
+      const interaction = { sessionId: 'sess_lead', chatId: msg.chatId, chatType: 'group', replyToMessageId: msg.rootId }
+      await service.markWaitingBySession({ ...interaction, reason: 'approval' })
+      await deliver('om_worker', active)
+      active.outcome = 'delivered'
+      await active.finish()
+      await service.markActiveAfterInteractionBySession({ ...interaction, sessionId: 'sess_worker' })
+      expect(read()).toMatchObject({ status: 'waiting', statusReactionEmoji: 'OneSecond' })
+      waiting = false
+      const resumed = start(6)
+      await service.markActiveAfterInteractionBySession(interaction)
+      await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
+      await service.markDone(scope)
+      const closedAtMs = read()?.closedAtMs
+      await deliver('om_after_close', resumed)
+      expect(read()).toMatchObject({ status: 'done', statusReactionEmoji: 'DONE', closedAtMs })
+      await service.reopenTopic(scope)
+      await deliver('om_after_reopen', resumed)
+      resumed.outcome = 'delivered'
+      await resumed.finish()
+      expect(read()).toMatchObject({ status: 'active', statusReactionEmoji: 'OnIt' })
+      expect(read()?.closedAtMs).toBeUndefined()
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
+  it('does not add a second status if removal fails, and retries with the same owner and reaction ID', async () => {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = makeBot()
+    store.upsertBot(bot)
+    const mock = createMockTransport(bot.id)
+    const service = new TopicService({ ctx: createMockContext(), store, getTransport: () => mock.transport })
+    try {
+      const topic = await service.recordReplyDelivery({
+        bot, msg: makeGroupMsg(), sessionMode: 'thread', sent: { messageId: 'om_ack' },
+      })
+      vi.mocked(mock.transport.removeReaction).mockRejectedValueOnce(new Error('timeout'))
+      await service.syncStatusReaction(topic!)
+      expect(mock.added.map((r) => r.emoji)).toEqual(['DONE'])
+      await service.syncStatusReaction(topic!)
+      expect(mock.removed).toEqual([{ messageId: 'om_root_1', reactionId: topic!.statusReactionId }])
+      expect(mock.added.map((r) => r.emoji)).toEqual(['DONE', 'OnIt'])
     } finally {
       service.dispose()
       store.close()
@@ -835,7 +939,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       })
       expect(store.topicRepo.getTopic('oc_team', 'om_root_1')?.status).toBe('active')
 
-      // /done marks topic DONE and swaps OnIt -> DONE
+      // /done closes the topic while preserving the delivered reply's DONE
       await handleSlashCommand(host, {
         bot,
         chatType: 'group',
@@ -856,7 +960,8 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       expect(replies[replies.length - 1]).toContain('后续在此话题继续发言会自动重新开启')
 
       // Re-open then verify /close also marks topic DONE
-      await service.onHumanMessageInbound({
+      service.beginExecution({
+        startedAtMs: Date.now(),
         msg: makeGroupMsg({
           messageId: 'om_reopen_1',
           rootId: 'om_root_1',
@@ -1220,7 +1325,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       // The other branch topic must stay untouched
       expect(store.topicRepo.getTopic('oc_team', 'om_other_branch')?.status).toBe('waiting')
 
-      // Turn 1 reply delivery populates heuristic title, increments turnCount to 1, and skips redundant OnIt API
+      // Turn 1 reply delivery populates heuristic title, increments turnCount to 1, and replaces OnIt exactly once
       const addedBeforeReply = mock.added.length
       const delivered = await service.recordReplyDelivery({
         bot,
@@ -1235,7 +1340,8 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       expect(delivered?.title).toBe('首轮审批问题')
       expect(delivered?.turnCount).toBe(1)
       expect(delivered?.threadId).toBe('omt_turn1')
-      expect(mock.added.length).toBe(addedBeforeReply)
+      expect(mock.added.length).toBe(addedBeforeReply + 1)
+      expect(mock.added.at(-1)?.emoji).toBe('DONE')
     } finally {
       service.dispose()
       store.close()
@@ -1268,7 +1374,8 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
 
       // Main-stream quote (`!threadId && rootId`) under `replyMode: 'new-topic'` spawns an independent topic,
       // so it must NOT reopen the quoted done topic.
-      await service.onHumanMessageInbound({
+      service.beginExecution({
+        startedAtMs: Date.now(),
         msg: makeGroupMsg({
           messageId: 'om_new_quote_msg',
           rootId: 'om_done_root',
@@ -1346,7 +1453,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
     }
   })
 
-  it('preserves managed root status reactions and adopts root reaction on process-restart recovery', async () => {
+  it('replaces the claimed root reaction exactly once on process-restart recovery', async () => {
     const dir = createTempDir()
     const store = new LarkBridgeStore(dir)
     const bot = makeBot({ receivedReactionEmoji: 'OnIt', useInteractiveCard: true })
@@ -1416,11 +1523,14 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
 
       expect(sentReplies).toHaveLength(1)
       const saved = store.topicRepo.getTopic('oc_team', 'om_rec_root')
-      expect(saved?.statusReactionId).toBe('rx_root_preserved')
-      expect(saved?.statusReactionEmoji).toBe('OnIt')
-      // Root reaction is adopted & preserved; only the follow-up temporary reaction is removed
-      expect(mock.removed).toEqual([{ messageId: 'om_rec_followup', reactionId: 'rx_followup_temp' }])
-      expect(mock.added).toHaveLength(0)
+      expect(saved?.statusReactionId).toBe(mock.added[0]?.reactionId)
+      expect(saved?.statusReactionEmoji).toBe('DONE')
+      expect(saved?.status).toBe('active')
+      expect(mock.removed).toEqual([
+        { messageId: 'om_rec_followup', reactionId: 'rx_followup_temp' },
+        { messageId: 'om_rec_root', reactionId: 'rx_root_preserved' },
+      ])
+      expect(mock.added.map((r) => r.emoji)).toEqual(['DONE'])
     } finally {
       service.dispose()
       store.close()

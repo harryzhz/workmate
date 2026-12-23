@@ -289,6 +289,7 @@ describe('Plan B1: default group multi-agent collaboration (auto-local trust, ca
         })),
         registerEphemeralExecutingContext: vi.fn(() => () => {}),
         getSessionCancelSignal: vi.fn(() => undefined),
+        markImmediateHandoff: vi.fn(),
         isSessionInFinalCollabRound: vi.fn(() => false),
         stagePendingHandoff: vi.fn(() => ({ matched: false, finalRoundBlocked: false })),
       }
@@ -359,6 +360,7 @@ describe('Plan B1: default group multi-agent collaboration (auto-local trust, ca
         enforceCliScope: true,
       })
       expect(dispatched.dispatched).toBe(true)
+      expect(inbound.markImmediateHandoff).toHaveBeenCalledExactlyOnceWith('sess_a')
       expect(sentMessages).toHaveLength(1)
       expect(sentMessages[0]?.content).toContain('<at user_id=\\"ou_beta_in_alpha\\">Beta</at>')
       expect(sentMessages[0]?.content).not.toContain('local:bot-b')

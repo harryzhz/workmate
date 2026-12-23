@@ -984,13 +984,20 @@ export class LarkBotTransport {
     }
   }
 
-  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+  async removeReaction(
+    messageId: string,
+    reactionId: string,
+    options?: { readonly requireSuccess?: boolean },
+  ): Promise<void> {
     try {
-      await this.client.im.messageReaction.delete({
+      const res = await this.client.im.messageReaction.delete({
         path: { message_id: messageId, reaction_id: reactionId },
       })
-    } catch {
-      // Best-effort cleanup.
+      assertLarkApiResponseOk(res, 'removeReaction')
+    } catch (err) {
+      // Temporary feedback is best-effort. A status replacement must not stack on a failed delete.
+      if (options?.requireSuccess) throw err
+      this.log('warn', `removeReaction failed: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 

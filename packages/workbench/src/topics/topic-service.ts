@@ -19,6 +19,7 @@ import {
   type TopicStatus,
 } from '@workmate/channel-lark'
 import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-repo.js'
+import { TopicExecutions, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import type { LarkBridgeStore } from '../store.js'
 
 export type TopicChangeKind =
@@ -67,6 +68,7 @@ export interface TopicServiceHost {
     readonly messageId: string
   }) => { readonly reactionId: string } | undefined
   readonly hasPendingInteractionForSession?: (sessionId: string) => boolean
+  readonly hasPendingInteractionForTopic?: (chatId: string, rootMessageId: string) => boolean
   readonly isDisposed?: () => boolean
 }
 
@@ -187,6 +189,8 @@ export function resolveCanonicalTopicAnchor(input: {
 export class TopicService {
   private readonly listeners = new Set<(event: TopicChangeEvent) => void>()
   private readonly reactionQueues = new Map<string, Promise<void>>()
+  private readonly executions = new TopicExecutions()
+  private readonly recentReceipts = new Set<string>()
   private disposed = false
 
   constructor(private readonly host: TopicServiceHost) {}
@@ -195,6 +199,8 @@ export class TopicService {
     this.disposed = true
     this.listeners.clear()
     this.reactionQueues.clear()
+    this.executions.clear()
+    this.recentReceipts.clear()
   }
 
   onTopicChanged(listener: (event: TopicChangeEvent) => void): () => void {
@@ -394,47 +400,58 @@ export class TopicService {
     return derived || undefined
   }
 
-  /**
-   * Re-opens an existing `waiting` or `done` group topic back to `active` when a
-   * human posts a follow-up message in that topic. Never creates new rows on inbound
-   * so silent listener messages cannot pollute `chat_topics`.
-   */
-  async onHumanMessageInbound(input: {
+  /** Only admitted turns reach this point. Do not create board entries on inbound. */
+  beginExecution(input: {
     readonly msg: InboundLarkMessage
+    readonly startedAtMs: number
     readonly sessionMode?: GroupSessionMode
     readonly replyMode?: GroupReplyMode
     readonly routeKey?: string
     readonly sessionId?: string
-  }): Promise<ChatTopicRecord | undefined> {
+    readonly recovery?: boolean
+  }): TopicExecution | undefined {
     const { msg } = input
-    if (msg.senderType !== 'user') return undefined
-    if (
-      !isGroupTopicEligible({
-        chatType: msg.chatType,
-        ...(input.sessionMode ? { sessionMode: input.sessionMode } : {}),
-        ...(input.routeKey ? { routeKey: input.routeKey } : {}),
-        ...(msg.threadId ? { threadId: msg.threadId } : {}),
-        ...(msg.rootId ? { rootId: msg.rootId } : {}),
-      })
-    ) {
-      return undefined
-    }
-
-    const anchorInfo = resolveCanonicalTopicAnchor({
-      ...(msg.rootId ? { rootId: msg.rootId } : {}),
-      ...(msg.threadId ? { threadId: msg.threadId } : {}),
-      ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
-      messageId: msg.messageId,
-      ...(input.replyMode ? { replyMode: input.replyMode } : {}),
-      ...(input.routeKey ? { routeKey: input.routeKey } : {}),
-    })
+    if (this.disposed || !isGroupTopicEligible({
+      chatType: msg.chatType, rootId: msg.rootId, threadId: msg.threadId,
+      sessionMode: input.sessionMode, routeKey: input.routeKey,
+    })) return undefined
+    const anchor = resolveCanonicalTopicAnchor({ ...msg, replyMode: input.replyMode, routeKey: input.routeKey })
+    if (!anchor) return undefined
     const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, {
-      ...(anchorInfo?.topicAnchor ? { topicAnchor: anchorInfo.topicAnchor } : {}),
-      ...(anchorInfo?.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
-      ...(anchorInfo?.threadId ? { threadId: anchorInfo.threadId } : {}),
-      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...anchor, sessionId: input.sessionId,
     })
-    if (!existing || existing.status === 'active') return existing
+    const topic = { chatId: msg.chatId, topicAnchor: existing?.topicAnchor ?? anchor.topicAnchor }
+    const execution = this.executions.begin(topic, input.startedAtMs, async (reaction) => {
+      await this.syncStatusReaction(topic, reaction).catch((err) => this.logReactionError(err))
+    })
+    if (existing) {
+      const reopen = !input.recovery && msg.senderType === 'user'
+      void this.activateForExecution(existing, msg.botId, reopen).catch((err) => this.logReactionError(err))
+    }
+    return execution
+  }
+
+  private logReactionError(err: unknown): void {
+    this.host.ctx.logger?.warn?.(
+      `[workmate][topics] execution reaction failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+
+  private hasPendingInteraction(topic: ChatTopicRecord): boolean {
+    return Boolean(
+      (topic.latestSessionId && this.host.hasPendingInteractionForSession?.(topic.latestSessionId)) ||
+      (topic.rootMessageId && this.host.hasPendingInteractionForTopic?.(topic.chatId, topic.rootMessageId)),
+    )
+  }
+
+  private async activateForExecution(
+    existing: ChatTopicRecord, botId: string, reopen: boolean,
+  ): Promise<void> {
+    if (existing.status === 'done' && !reopen) return
+    if (existing.status === 'active' || (existing.status === 'waiting' && this.hasPendingInteraction(existing))) {
+      await this.syncStatusReaction(existing)
+      return
+    }
 
     const previousStatus = existing.status
     const nowMs = Date.now()
@@ -449,7 +466,7 @@ export class TopicService {
       },
     )
     if (!updated) return undefined
-    updated = this.ensureLiveTopicOwner(updated, msg.botId)
+    updated = this.ensureLiveTopicOwner(updated, botId)
 
     this.emitChange({
       kind: 'status_changed',
@@ -460,7 +477,6 @@ export class TopicService {
       timestampMs: nowMs,
     })
     await this.syncStatusReaction(updated)
-    return updated
   }
 
   /**
@@ -479,6 +495,7 @@ export class TopicService {
     readonly senderName?: string
     readonly originHumanOpenId?: string
     readonly originHumanName?: string
+    readonly execution?: TopicExecution
     readonly adoptedReaction?: {
       readonly botId: string
       readonly messageId: string
@@ -519,6 +536,14 @@ export class TopicService {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     })
 
+    // Delayed delivery must never undo a manual close. Only fresh human input reopens it.
+    if (existing?.status === 'done' || (input.execution && !input.execution.isLive())) return existing
+    if (sent?.messageId) {
+      const receipt = `${bot.id}:${msg.chatId}:${sent.messageId}`
+      if (this.recentReceipts.has(receipt)) return existing
+      this.recentReceipts.add(receipt)
+      if (this.recentReceipts.size > 2048) this.recentReceipts.delete(this.recentReceipts.values().next().value!)
+    }
     const ownerBotId =
       this.resolveLiveOwnerBotId(msg.chatId, existing?.ownerBotId, bot.id) ||
       this.resolveOwnerBotId(msg.chatId, bot.id)
@@ -529,7 +554,8 @@ export class TopicService {
             hasImages: msg.imageKeys.length > 0,
           })
     const hasPendingInteraction = Boolean(
-      input.sessionId && this.host.hasPendingInteractionForSession?.(input.sessionId),
+      (input.sessionId && this.host.hasPendingInteractionForSession?.(input.sessionId)) ||
+      (existing && this.hasPendingInteraction(existing)),
     )
     const targetStatus: TopicStatus = hasPendingInteraction ? 'waiting' : 'active'
 
@@ -542,7 +568,8 @@ export class TopicService {
     let saved = this.host.store.topicRepo.upsertTopic({
       chatId: msg.chatId,
       topicAnchor: existing?.topicAnchor ?? anchorInfo.topicAnchor,
-      ...(anchorInfo.rootMessageId ? { rootMessageId: anchorInfo.rootMessageId } : {}),
+      // A reply receipt can name the last quoted message. Never move a managed reaction off its root.
+      rootMessageId: existing?.rootMessageId ?? anchorInfo.rootMessageId,
       ...(anchorInfo.threadId ? { threadId: anchorInfo.threadId } : {}),
       ownerBotId,
       ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
@@ -579,8 +606,14 @@ export class TopicService {
       timestampMs: nowMs,
     })
 
-    await this.syncStatusReaction(saved)
-    return saved
+    // The caller still has to dispatch any staged handoff and clean up temporary
+    // reactions. A tracked execution publishes its final state only when it drains.
+    if (saved.status === 'waiting') {
+      await this.syncStatusReaction(saved)
+    } else if (!input.execution && !this.executions.has(saved)) {
+      await this.syncStatusReaction(saved, sent?.messageId?.trim() ? 'done' : null)
+    }
+    return this.host.store.topicRepo.getTopic(saved.chatId, saved.topicAnchor) ?? saved
   }
 
   private adoptInitialTurnReactionIfEligible(
@@ -944,8 +977,8 @@ export class TopicService {
     if (this.host.hasPendingInteractionForSession?.(input.sessionId)) {
       return undefined
     }
-    const { existing } = this.resolveTopicForSessionInteraction(input)
-    if (!existing || existing.status !== 'waiting') return existing
+    const { existing, execTurn } = this.resolveTopicForSessionInteraction(input)
+    if (!existing || existing.status !== 'waiting' || this.hasPendingInteraction(existing)) return existing
 
     const nowMs = Date.now()
     let updated = this.host.store.topicRepo.updateStatus(
@@ -967,7 +1000,8 @@ export class TopicService {
       previousStatus: 'waiting',
       timestampMs: nowMs,
     })
-    await this.syncStatusReaction(updated)
+    // Cancelling an expired card can settle it without resuming any turn.
+    await this.syncStatusReaction(updated, execTurn || this.executions.has(updated) ? 'active' : null)
     return updated
   }
 
@@ -1022,6 +1056,7 @@ export class TopicService {
     }
 
     if (!updated) return undefined
+    this.executions.invalidate(updated)
     updated = this.ensureLiveTopicOwner(updated, input.botId)
     this.emitChange({
       kind: existing ? 'status_changed' : 'created',
@@ -1056,11 +1091,13 @@ export class TopicService {
     if (!existing) return undefined
     if (existing.status !== 'done') {
       const healed = this.ensureLiveTopicOwner(existing)
-      await this.syncStatusReaction(healed)
+      // Reopening an already open topic must not restart a finished execution.
+      if (healed.status === 'waiting') await this.syncStatusReaction(healed)
       return healed
     }
 
     const nowMs = Date.now()
+    this.executions.invalidate(existing)
     let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
@@ -1108,7 +1145,10 @@ export class TopicService {
    * Serializes root-message status Emoji synchronization per `(chatId, topicAnchor)`
    * and enforces that only `owner_bot_id` adds the topic status reaction.
    */
-  syncStatusReaction(topic: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): Promise<void> {
+  syncStatusReaction(
+    topic: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>,
+    activeReaction: ExecutionReaction = 'active',
+  ): Promise<void> {
     if (this.disposed || this.host.isDisposed?.()) return Promise.resolve()
     const queueKey = `${topic.chatId}:${topic.topicAnchor}`
     const prev = this.reactionQueues.get(queueKey) ?? Promise.resolve()
@@ -1116,8 +1156,10 @@ export class TopicService {
       .catch(() => {
         // Prior reaction error was already logged; continue serialized queue cleanly.
       })
-      .then(() => this.performReactionSync(topic.chatId, topic.topicAnchor))
-    const tracked = next.finally(() => {
+      .then(() => this.performReactionSync(
+        topic, activeReaction, () => this.reactionQueues.get(queueKey) === tracked,
+      ))
+    const tracked: Promise<void> = next.finally(() => {
       if (this.reactionQueues.get(queueKey) === tracked) {
         this.reactionQueues.delete(queueKey)
       }
@@ -1126,8 +1168,12 @@ export class TopicService {
     return tracked
   }
 
-  private async performReactionSync(chatId: string, topicAnchor: string): Promise<void> {
-    if (this.disposed || this.host.isDisposed?.()) return
+  private async performReactionSync(
+    { chatId, topicAnchor }: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>,
+    activeReaction: ExecutionReaction,
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    if (!isCurrent() || this.disposed || this.host.isDisposed?.()) return
     const latest = this.host.store.topicRepo.getTopic(chatId, topicAnchor)
     if (!latest || !latest.rootMessageId) return
 
@@ -1138,7 +1184,9 @@ export class TopicService {
     const ownerGroup = this.loadEffectiveGroup(ownerBot.id, latest.chatId)
     if (!resolveEffectiveTopicStatusReaction(ownerBot, ownerGroup)) return
 
-    const targetEmoji = TOPIC_STATUS_EMOJI[latest.status]
+    const state = latest.status === 'active' ? activeReaction : latest.status
+    const targetEmoji = state && TOPIC_STATUS_EMOJI[state]
+    if (!targetEmoji && !latest.statusReactionId) return
     if (
       latest.statusReactionEmoji === targetEmoji &&
       latest.statusReactionId &&
@@ -1157,15 +1205,27 @@ export class TopicService {
 
     if (latest.statusReactionId) {
       const oldBotId = latest.statusReactionBotId || latest.ownerBotId
-      const oldTransport = this.host.getTransport(oldBotId) ?? ownerTransport
+      const oldTransport = this.host.getTransport(oldBotId)
+      if (!oldTransport) {
+        this.host.ctx.logger?.warn?.('[workmate][topics] previous reaction owner offline')
+        return
+      }
       try {
-        await oldTransport.removeReaction(latest.rootMessageId, latest.statusReactionId)
+        await oldTransport.removeReaction(latest.rootMessageId, latest.statusReactionId, { requireSuccess: true })
       } catch (err) {
-        // Graceful degradation: old reaction may already be removed or message recalled.
+        // Keep the exact old ID for a later retry rather than stacking contradictory reactions.
         this.host.ctx.logger?.warn?.(
           `[workmate][topics] removeReaction(${latest.statusReactionEmoji ?? 'unknown'}) failed: ${err instanceof Error ? err.message : String(err)}`,
         )
+        return
       }
+    }
+
+    if (!targetEmoji || !isCurrent()) {
+      this.host.store.topicRepo.updateReactionState(chatId, topicAnchor, {
+        reactionId: null, botId: null, emoji: null,
+      })
+      return
     }
 
     let newReactionId: string | undefined

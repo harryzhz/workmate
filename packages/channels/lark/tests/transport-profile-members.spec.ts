@@ -20,6 +20,14 @@ function createBot() {
 }
 
 describe('LarkBotTransport profile description sync & member/bot avatar resolution', () => {
+  it('surfaces rejected status replacements while allowing best-effort receipt cleanup', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const client = (transport as unknown as { client: lark.Client }).client
+    vi.spyOn(client.im.messageReaction, 'delete').mockResolvedValue({ code: 1, msg: 'denied' })
+    await expect(transport.removeReaction('om_root', 'rx_status', { requireSuccess: true })).rejects.toThrow('denied')
+    await expect(transport.removeReaction('om_root', 'rx_temporary')).resolves.toBeUndefined()
+  })
+
   it('fetches both bot/v3/info and application/v6/applications/:app_id to sync avatar and description', async () => {
     const observedProfiles: LarkBotProfile[] = []
     const transport = new LarkBotTransport(createBot(), {

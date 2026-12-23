@@ -573,7 +573,13 @@ export class TurnReplyDelivery {
         normalizedExecMs,
       })
       if (delivered.cancelled) return delivered.settlement
-      await this.dispatchBatchStagedHandoff({
+      // /stop and recall can arrive while the final Feishu request is in flight,
+      // after the batch has already left the active-turn registry.
+      if (surviving.deliveryItem.cancelController.signal.aborted || this.host.isDisposed()) {
+        this.clearBatchPendingHandoffs(batchItems)
+        return this.computePostSettleDisposition(acquired, effectiveDecision, false)
+      }
+      const handoff = await this.dispatchBatchStagedHandoff({
         input,
         latestItem,
         deliveryItem: surviving.deliveryItem,
@@ -581,6 +587,13 @@ export class TurnReplyDelivery {
         ...(delivered.sentReply ? { sentReply: delivered.sentReply } : {}),
         normalizedReply: outcome.normalizedReply,
       })
+      const deliveredFinal = outcome.hasFinalText && delivered.sentReply?.messageId?.trim()
+      for (const { activeTurn } of batchItems) {
+        if (!activeTurn.topicExecution) continue
+        if (activeTurn.topicExecution.outcome !== 'handoff') {
+          activeTurn.topicExecution.outcome = handoff ?? (deliveredFinal ? 'delivered' : 'stopped')
+        }
+      }
     }
 
     return this.computePostSettleDisposition(acquired, effectiveDecision, outcome.isSilentSkip)
@@ -808,6 +821,7 @@ export class TurnReplyDelivery {
           ...(explicitOriginHuman || deliveryItem.originHuman
             ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
             : {}),
+          execution: deliveryItem.activeTurn.topicExecution,
           ...(adoptedReaction ? { adoptedReaction } : {}),
         },
       )
@@ -963,7 +977,7 @@ export class TurnReplyDelivery {
     readonly deliveredRouteKey: string
     readonly sentReply?: SendLarkReplyResult
     readonly normalizedReply: string
-  }): Promise<void> {
+  }): Promise<'handoff' | 'stopped' | undefined> {
     const {
       input: {
         bot,
@@ -988,7 +1002,8 @@ export class TurnReplyDelivery {
       }
       item.activeTurn.pendingHandoff = undefined
     }
-    if (!stagedHandoff || !this.host.peerCollab) return
+    if (!stagedHandoff) return undefined
+    if (!this.host.peerCollab) return 'stopped'
 
     const liveExecCtx = this.registry.getExecutingTurnContext(acquired.sessionId)
     const resolvedHandoffOrigin = this.resolveHandoffOriginHuman(
@@ -1012,11 +1027,13 @@ export class TurnReplyDelivery {
         hopIndex: stagedHopIndex,
         ...(resolvedHandoffOrigin ? { originHuman: resolvedHandoffOrigin } : {}),
       })
+      return 'handoff'
     } catch (err) {
       // Handoff error is already recorded by PeerCollabService; never fail the settled main reply.
       this.host.ctx.logger.warn(
         `[workmate][trace=${latestItem.traceId}][bot=${bot.id}] turn-end staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
       )
+      return 'stopped'
     }
   }
 
@@ -1473,6 +1490,7 @@ export class TurnReplyDelivery {
       readonly startedMs?: number
       readonly senderName?: string
       readonly originHuman?: PeerCollabOriginHuman
+      readonly execution?: ActiveTurnRecord['topicExecution']
       readonly adoptedReaction?: {
         readonly botId: string
         readonly messageId: string
@@ -1587,6 +1605,7 @@ export class TurnReplyDelivery {
         ...(collabMeta?.originHuman?.name
           ? { originHumanName: collabMeta.originHuman.name }
           : {}),
+        execution: collabMeta?.execution,
         ...(collabMeta?.adoptedReaction ? { adoptedReaction: collabMeta.adoptedReaction } : {}),
       })
       .catch((err) => {
@@ -1655,6 +1674,7 @@ export class TurnReplyDelivery {
         `[workmate][bot=${botId}][chat=${chatId}] card delivery failed (code=${detail.code ?? 'unknown'}, cardBytes=${cardBytes}, chunks=${chunks.length}): ${detail.message}; falling back to plain post`,
       )
       let firstSent: SendLarkReplyResult | undefined
+      let allAcknowledged = true
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i]!
         const isLast = i === chunks.length - 1
@@ -1672,9 +1692,10 @@ export class TurnReplyDelivery {
           post: buildFallbackPost(chunk, isLast),
         })
         this.hydrator.recordSentLarkMessage(sessionId, session, sentChunk?.messageId)
+        if (!sentChunk?.messageId?.trim()) allAcknowledged = false
         if (i === 0) firstSent = sentChunk
       }
-      return firstSent
+      return allAcknowledged ? firstSent : undefined
     }
   }
 

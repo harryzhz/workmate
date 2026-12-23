@@ -225,6 +225,12 @@ export class InboundPipeline {
     return this.registry.stagePendingHandoff(sessionId, handoff)
   }
 
+  markImmediateHandoff(sessionId: string): void {
+    for (const turn of this.registry.resolveExecutingActiveTurns(sessionId)) {
+      if (turn.topicExecution) turn.topicExecution.outcome = 'handoff'
+    }
+  }
+
   isSessionInFinalCollabRound(sessionId: string): boolean {
     return this.registry.isSessionInFinalCollabRound(sessionId)
   }

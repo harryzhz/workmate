@@ -17,6 +17,7 @@ import {
   canAutoResumePendingTurn,
   inspectPersistedTurnCompletion,
 } from '../turn-recovery.js'
+import type { TopicExecution } from '../topics/topic-execution.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import {
@@ -595,14 +596,28 @@ export class TurnRecoveryCoordinator {
     const { surviving: survivingFollowups, recalledCount: recalledFollowups } =
       this.filterRecalledMembers(rawFollowups)
 
+    // A persisted primary can finish sending before its queued follow-ups even
+    // enter the executor. Reserve their topics until replay takes over or aborts.
+    const queuedTopics = new Map<string, TopicExecution>()
     for (const followup of survivingFollowups) {
       this.recoveringTurnIds.add(followup.id)
+      const execution = followup.inboundMsg && this.host.topics?.beginExecution({
+        msg: followup.inboundMsg, routeKey: followup.routeKey, replyMode: followup.replyMode,
+        startedAtMs: followup.startedAtMs, sessionId: followup.sessionId, recovery: true,
+      })
+      if (execution) queuedTopics.set(followup.id, execution)
     }
     if (survivingFollowups.length > 0) {
       this.host.onActivityChange?.()
     }
 
     const releaseFollowupId = (id: string) => {
+      const reservation = queuedTopics.get(id)
+      if (reservation) {
+        queuedTopics.delete(id)
+        const task = reservation.finish().finally(() => this.recoveryTasks.delete(task))
+        this.recoveryTasks.add(task)
+      }
       if (this.recoveringTurnIds.delete(id)) {
         this.host.onActivityChange?.()
       }

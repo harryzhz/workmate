@@ -20,6 +20,7 @@ import { buildRuntimeConcurrencyKey, type ConcurrencyLease } from '../runtime-co
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { reattachTurnAndCollectReply, type ReattachTurnResult } from '../turn-runner.js'
+import type { TopicExecution } from '../topics/topic-execution.js'
 import type { LarkPendingTurn } from '../types.js'
 import { resolveBatchOriginHuman, type BatchOriginHumanResolution } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
@@ -215,6 +216,10 @@ function buildReattachBatchItems(
       ...(restoredHopIndex !== undefined ? { peerCollabHopIndex: restoredHopIndex } : {}),
       ...(member.pendingHandoff ? { pendingHandoff: member.pendingHandoff } : {}),
       ...(memberOriginHuman ? { originHuman: memberOriginHuman } : {}),
+    })
+    mActiveTurn.topicExecution = host.topics?.beginExecution({
+      msg: mMsg, startedAtMs: member.startedAtMs, sessionId, recovery: true,
+      routeKey: mDecision.routeKey, replyMode: mDecision.replyMode, sessionMode: mDecision.sessionMode,
     })
     return {
       msg: mMsg,
@@ -477,7 +482,7 @@ async function handleReattachNotFound(
         ? { ...replayLeadRaw, originHuman: batchOrigin.originHuman }
         : replayLeadRaw
     const replayPeers = members.slice(0, -1).map(({ cotId: _c, cotMessageId: _m, ...rest }) => rest)
-    deps.onReattachNotFoundReplay({
+    const replaying = deps.onReattachNotFoundReplay({
       bot,
       transport,
       lead: replayLead,
@@ -486,7 +491,12 @@ async function handleReattachNotFound(
       sessionId,
       ...(onSlotAcquired ? { onTurnSlotAcquired: callbacks.notifySlotOnce } : {}),
     })
-    return
+    if (replaying) {
+      for (const { activeTurn } of batchItems) {
+        if (activeTurn.topicExecution) activeTurn.topicExecution.outcome = 'handoff'
+      }
+      return
+    }
   }
 
   for (const member of members) {
@@ -584,6 +594,7 @@ async function cleanupReattachResources(
   runtimeLease?.release()
 
   if (fellBackToReplay) {
+    for (const { activeTurn } of batchItems) await activeTurn.topicExecution?.finish()
     untrackInflight()
     return
   }
@@ -598,6 +609,7 @@ async function cleanupReattachResources(
     }
     await transport.removeReaction(bi.msg.messageId, bi.activeTurn.reactionId).catch(() => {})
   }
+  for (const { activeTurn } of batchItems) await activeTurn.topicExecution?.finish()
   const otherTurnsInFlight = host.sessions.markTurnFinished(sessionId)
   if (
     !otherTurnsInFlight &&
@@ -925,7 +937,7 @@ async function deliverRecoveredTurnReplies(input: {
         replyMode: turn.replyMode,
         ...payload,
       })
-      if (res) sentReply = res
+      sentReply = res
       finalSent = true
     } catch (err) {
       if (isLarkMessageRecalledError(err)) {
@@ -1000,7 +1012,7 @@ function recordRecoveredDeliveryOutcome(input: {
     durationMs,
   }
 
-  if (delivered.targetRecalled && delivered.sentMissedIntermediates === 0 && !delivered.finalSent) {
+  if (delivered.targetRecalled && !delivered.finalSent) {
     host.store.recordEvent({
       ...baseEvent,
       kind: 'lifecycle',
@@ -1010,9 +1022,8 @@ function recordRecoveredDeliveryOutcome(input: {
   }
   if (
     delivered.sendError &&
-    delivered.sentMissedIntermediates === 0 &&
     !delivered.finalSent &&
-    plan.priorMidTurnCount === 0
+    (delivered.text || (delivered.sentMissedIntermediates === 0 && plan.priorMidTurnCount === 0))
   ) {
     const errMsg =
       delivered.sendError instanceof Error ? delivered.sendError.message : String(delivered.sendError)
@@ -1077,7 +1088,7 @@ async function dispatchRecoveredStagedHandoff(input: {
   readonly peerTurns: readonly LarkPendingTurn[]
   readonly text: string
   readonly sentReply: SendLarkReplyResult | undefined
-}): Promise<void> {
+}): Promise<'handoff' | 'stopped' | undefined> {
   const { host, bot, transport, turn, peerTurns, text, sentReply } = input
   let stagedHandoff = turn.pendingHandoff
   let stagedHopIndex = turn.peerCollabHopIndex ?? 0
@@ -1087,9 +1098,8 @@ async function dispatchRecoveredStagedHandoff(input: {
       stagedHopIndex = candidate.peerCollabHopIndex ?? stagedHopIndex
     }
   }
-  if (!stagedHandoff || !bot || !turn.inboundMsg || !turn.sessionId || !host.peerCollab) {
-    return
-  }
+  if (!stagedHandoff) return undefined
+  if (!bot || !turn.inboundMsg || !turn.sessionId || !host.peerCollab) return 'stopped'
 
   const recoveredBatchOrigin = resolvePersistedBatchOrigin(host, bot.id, [...peerTurns, turn])
   const handoffOriginHuman = recoveredBatchOrigin.conflict ? undefined : recoveredBatchOrigin.originHuman
@@ -1108,14 +1118,17 @@ async function dispatchRecoveredStagedHandoff(input: {
       hopIndex: stagedHopIndex,
       ...(handoffOriginHuman ? { originHuman: handoffOriginHuman } : {}),
     })
+    return 'handoff'
   } catch (err) {
     host.ctx.logger.warn(
       `[workmate][bot=${bot.id}][msg=${turn.messageId}] recovered completed turn staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
     )
+    return 'stopped'
   }
 }
 
 async function recordRecoveredTopicDelivery(input: {
+  readonly execution?: TopicExecution
   readonly host: InboundPipelineHost
   readonly bot: LarkBotConfig | undefined
   readonly turn: LarkPendingTurn
@@ -1136,6 +1149,7 @@ async function recordRecoveredTopicDelivery(input: {
       : undefined
   await host.topics
     ?.recordReplyDelivery({
+      execution: input.execution,
       bot,
       msg: turn.inboundMsg,
       replyMode: turn.replyMode,
@@ -1160,6 +1174,25 @@ export async function deliverRecoveredCompletedTurn(
   hydrator: InboundPayloadHydrator,
   input: DeliverRecoveredCompletedTurnInput,
 ): Promise<void> {
+  const { turn } = input
+  const execution = turn.inboundMsg && host.topics?.beginExecution({
+    msg: turn.inboundMsg, startedAtMs: turn.startedAtMs, sessionId: turn.sessionId,
+    recovery: true, routeKey: turn.routeKey, replyMode: turn.replyMode,
+  })
+  try {
+    const outcome = await settleRecoveredTurn(host, hydrator, input, execution)
+    if (execution) execution.outcome = outcome
+  } finally {
+    await execution?.finish()
+  }
+}
+
+async function settleRecoveredTurn(
+  host: InboundPipelineHost,
+  hydrator: InboundPayloadHydrator,
+  input: DeliverRecoveredCompletedTurnInput,
+  execution: TopicExecution | undefined,
+): Promise<'handoff' | 'delivered' | 'stopped'> {
   const {
     bot,
     transport,
@@ -1207,7 +1240,7 @@ export async function deliverRecoveredCompletedTurn(
       ...(silenceReason ? { silenceReason } : {}),
       fromHotReload,
     })
-    return
+    return 'stopped'
   }
 
   const effectiveGroupConfig = turn.inboundMsg?.chatType === 'group' ? groupConfig : undefined
@@ -1248,10 +1281,11 @@ export async function deliverRecoveredCompletedTurn(
   })
   if (!settled) {
     await cleanupUnmanagedReactions()
-    return
+    return 'stopped'
   }
 
   await recordRecoveredTopicDelivery({
+    execution,
     host,
     bot,
     turn,
@@ -1260,7 +1294,7 @@ export async function deliverRecoveredCompletedTurn(
   })
   await cleanupUnmanagedReactions()
 
-  await dispatchRecoveredStagedHandoff({
+  const handoff = await dispatchRecoveredStagedHandoff({
     host,
     bot,
     transport,
@@ -1269,4 +1303,7 @@ export async function deliverRecoveredCompletedTurn(
     text: delivered.text,
     sentReply: delivered.sentReply,
   })
+  if (handoff) return handoff
+  return delivered.finalSent && plan.normalized && delivered.sentReply?.messageId?.trim()
+    ? 'delivered' : 'stopped'
 }

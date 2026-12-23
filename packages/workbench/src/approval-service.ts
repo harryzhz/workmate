@@ -10,6 +10,7 @@ import {
 } from '@workmate/channel-lark'
 import {
   formatApprovalClock,
+  hasPendingTopicInteraction,
   isOperatorAuthorizedForApproval,
   isProtectedAdminApprovalTool,
   normalizeApprovalDecision,
@@ -172,6 +173,10 @@ export class FeishuApprovalService {
       return 'session'
     }
     return undefined
+  }
+
+  hasPendingForTopic(chatId: string, rootMessageId: string): boolean {
+    return hasPendingTopicInteraction(this.pending.values(), chatId, rootMessageId)
   }
 
   listPending(): PendingToolApprovalView[] {

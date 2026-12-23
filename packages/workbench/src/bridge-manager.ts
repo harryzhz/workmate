@@ -333,6 +333,9 @@ export class LarkBridgeManager {
       getTransport: (botId) => this.connections.getTransport(botId),
       getExecutingTurnContext: (sessionId) => this.inbound?.getExecutingTurnContext(sessionId),
       claimActiveTurnReaction: (input) => this.inbound?.claimActiveTurnReaction(input),
+      hasPendingInteractionForTopic: (chatId, rootMessageId) =>
+        this.approvals?.hasPendingForTopic(chatId, rootMessageId) ||
+        this.questions?.hasPendingForTopic(chatId, rootMessageId),
       hasPendingInteractionForSession: (sessionId) =>
         Boolean(
           this.approvals?.listPending().some((p) => p.sessionId === sessionId) ||

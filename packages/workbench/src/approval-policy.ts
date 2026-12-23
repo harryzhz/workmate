@@ -59,6 +59,17 @@ export interface ResolvedFeishuApprovalOrigin {
   readonly requesterName?: string
 }
 
+export function hasPendingTopicInteraction(
+  records: Iterable<{ readonly origin: LarkReminderOrigin }>,
+  chatId: string,
+  rootMessageId: string,
+): boolean {
+  for (const { origin } of records) {
+    if (origin.chatId === chatId && origin.replyToMessageId === rootMessageId) return true
+  }
+  return false
+}
+
 export interface FeishuApprovalServiceHost {
   readonly ctx: Context
   readonly store: LarkBridgeStore
