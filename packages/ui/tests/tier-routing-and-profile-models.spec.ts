@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { buildPresetTierRouting } from '../src/presets.js'
 import { pickDefaultNewBotRuntime } from '../src/components/BotConfigDialog.js'
 import {
+  modelOptions,
   normalizeModelAndEffort,
   reasoningEffortOptions,
   resolveModelDisplayName,
@@ -72,6 +73,61 @@ const MODELS: ModelGroup[] = [
 ]
 
 describe('Profile-specific real model resolution & tier routing presets', () => {
+  const selected = 'gpt-6.3-astra'
+  const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+  const runtime: RuntimeOption = {
+    ...RUNTIMES[1]!,
+    fallbackEffortsByModel: { [selected]: levels, 'gpt-6-luna': levels.slice(0, -1) },
+  }
+  const other = { id: 'gpt-6.2-sol', name: 'Sol', isDefault: true }
+  const base = [{ provider: 'codex-cli', models: [{ id: selected, name: 'Astra', reasoningEfforts: [] }] }]
+  const cold = buildEffectiveModelsForProfile(runtime, 'cold', base, {
+    'codex::cold': [other],
+    'codex::limited': [{ id: selected, name: 'Astra', reasoningEfforts: ['low'] }],
+  })
+
+  it('shows known levels only for the selected model missing from a nonempty profile catalog', () => {
+    const choice = normalizeModelAndEffort(runtime, cold, selected, 'xhigh')
+    expect(choice).toEqual({ model: selected, reasoningEffort: 'xhigh' })
+    const menu = reasoningEffortOptions(runtime, cold, choice.model, choice.reasoningEffort)
+    expect(menu.options.map((o) => o.value)).toEqual(['', ...levels])
+    expect(menu.options[0]?.label).toBe('模型默认')
+    expect(modelOptions(runtime, cold, selected).map((o) => o.value)).toEqual([selected, other.id])
+    expect(modelOptions(runtime, cold, other.id).map((o) => o.value)).toEqual([other.id])
+    expect(cold[0]?.models).toEqual([other])
+    expect(normalizeModelAndEffort(runtime, cold, selected, 'ultra').reasoningEffort).toBe('ultra')
+    expect(reasoningEffortOptions(runtime, cold, 'GPT-6-LUNA', '').options.map((o) => o.value))
+      .toEqual(['', ...levels.slice(0, -1)])
+  })
+
+  it('does not borrow base restrictions while switching profiles or expand live limits on recovery', () => {
+    const waiting = buildEffectiveModelsForProfile(runtime, 'new', base, {})
+    expect(normalizeModelAndEffort(runtime, waiting, selected, 'max').reasoningEffort).toBe('max')
+    expect(reasoningEffortOptions(runtime, base, selected, 'max').supported).toBe(false)
+    const recovered = (reasoningEfforts?: string[]) => buildEffectiveModelsForProfile(
+      runtime, 'cold', base, { 'codex::cold': [{ id: selected, name: 'Astra', reasoningEfforts }] },
+    )
+    expect(reasoningEffortOptions(runtime, recovered(), selected, '').options.map((o) => o.value))
+      .toEqual(['', ...levels])
+    const limited = recovered(['high'])
+    expect(normalizeModelAndEffort(runtime, limited, selected, 'max').reasoningEffort).toBe('')
+    expect(reasoningEffortOptions(runtime, limited, selected, 'max').options.map((o) => o.value))
+      .toEqual(['', 'high'])
+    expect(reasoningEffortOptions(runtime, recovered([]), selected.toUpperCase(), 'max').supported).toBe(false)
+  })
+
+  it('keeps unknown selections, other runtimes and implicit defaults out of the fallback table', () => {
+    const generic = ['', 'low', 'medium', 'high', 'xhigh']
+    for (const id of [selected + '-custom', 'constructor', '__proto__']) {
+      expect(reasoningEffortOptions(runtime, cold, id, 'custom').options.map((o) => o.value))
+        .toEqual([...generic, 'custom'])
+    }
+    expect(reasoningEffortOptions(RUNTIMES[0], [], selected, '').options.map((o) => o.value))
+      .toEqual(generic)
+    expect(reasoningEffortOptions({ ...runtime, defaultModel: selected }, [], '', '').options.map((o) => o.value))
+      .toEqual(generic)
+  })
+
   it('shows only declared reasoning levels and clears stale selections when switching models', () => {
     const runtime = RUNTIMES[1]!
     const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
@@ -126,7 +182,6 @@ describe('Profile-specific real model resolution & tier routing presets', () => 
       'unexposed',
       MODELS,
       {},
-      { loading: true },
     )
     expect(effectiveLoading.find((g) => g.provider === 'agy-cli')?.models).toEqual([])
   })

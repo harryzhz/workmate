@@ -42,6 +42,8 @@ export function expandRuntimeCwd(rawCwd?: string): string {
 /** Resolved runtime configuration plus code-only catalog defaults. */
 export interface ExternalRuntimeSpec extends ExternalRuntimeConfig {
   readonly fallbackModels: readonly CatalogModelEntry[]
+  /** Static effort hints keyed by full, lowercase model ID. Never a model inventory. */
+  readonly fallbackEffortsByModel?: Readonly<Record<string, readonly string[]>>
   /** Context window assumed for probed models that have no fallback entry. */
   readonly defaultContextWindow?: number
   /** Ordered executable aliases probed across PATH when the user did not override `command`. */
@@ -204,6 +206,7 @@ export const BUILTIN_RUNTIMES: readonly ExternalRuntimeSpec[] = [
     defaultReasoningEffort: 'xhigh',
     ...CODEX_ONLY_DEFAULTS,
     fallbackModels: CODEX_FALLBACK_MODELS,
+    fallbackEffortsByModel: Object.fromEntries(CODEX_GPT_EFFORTS),
     defaultContextWindow: 400_000,
     swarmCapability: {
       supported: true,

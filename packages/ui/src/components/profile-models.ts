@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { bridgeApi } from '../api.js'
 import type { CatalogModelItem, ModelGroup, RuntimeOption } from '../types.js'
 
@@ -46,31 +46,30 @@ export function buildEffectiveModelsForProfile(
   profileId: string | undefined,
   models: readonly ModelGroup[],
   profileCatalogs: Readonly<Record<string, readonly CatalogModelItem[]>>,
-  options: { readonly loading?: boolean } = {},
 ): readonly ModelGroup[] {
-  if (!runtime?.providerId) return models
+  if (runtime?.kind !== 'external' || !runtime.providerId) return models
   const cleanProfile = profileId?.trim() ?? ''
   if (!cleanProfile) return models
 
-  const override = resolveProfileCatalogModels(runtime, cleanProfile, models, profileCatalogs)
-  if (override && override.length > 0) {
-    const exists = models.some((g) => g.provider === runtime.providerId)
-    if (!exists) {
-      return [...models, { provider: runtime.providerId, name: runtime.name, models: [...override] }]
-    }
-    return models.map((g) =>
-      g.provider === runtime.providerId ? { ...g, models: [...override] } : g,
-    )
+  // Even before the probe starts (profile switch), the base catalog cannot validate this profile.
+  const override = resolveProfileCatalogModels(runtime, cleanProfile, models, profileCatalogs) ?? []
+  if (!models.some((g) => g.provider === runtime.providerId)) {
+    return [...models, { provider: runtime.providerId, name: runtime.name, models: [...override] }]
   }
+  return models.map((g) =>
+    g.provider === runtime.providerId ? { ...g, models: [...override] } : g,
+  )
+}
 
-  // While a non-exposed profile's catalog is actively being probed for the first time,
-  // avoid showing the base runtime's unrelated models as if they belonged to this profile.
-  if (options.loading) {
-    return models.map((g) =>
-      g.provider === runtime.providerId ? { ...g, models: [] } : g,
-    )
-  }
-  return models
+export interface ProfileCatalogState {
+  readonly catalogs: Readonly<Record<string, readonly CatalogModelItem[]>>
+  readonly loadingKeys: ReadonlySet<string>
+}
+
+type ProfileCache = Pick<ProfileCatalogState, 'catalogs'> & { readonly revision: number }
+
+function catalogsForRevision(cache: ProfileCache, revision: number): ProfileCatalogState['catalogs'] {
+  return cache.revision === revision ? cache.catalogs : {}
 }
 
 /**
@@ -83,14 +82,13 @@ export function useProfileModelCatalogs(
   runtimes: readonly RuntimeOption[],
   models: readonly ModelGroup[],
   revision = 0,
-): {
-  readonly catalogs: Readonly<Record<string, readonly CatalogModelItem[]>>
-  readonly loadingKeys: ReadonlySet<string>
-  readonly invalidateRuntime: (runtimeId: string) => void
-} {
-  const [catalogs, setCatalogs] = useState<Record<string, readonly CatalogModelItem[]>>({})
+): ProfileCatalogState & { readCatalogs: () => ProfileCatalogState['catalogs'] } {
+  const [cache, setCache] = useState<ProfileCache>(() => ({ revision, catalogs: {} }))
+  const latestCache = useRef(cache)
+  const catalogs = catalogsForRevision(cache, revision)
+  const readCatalogs = () => catalogsForRevision(latestCache.current, revision)
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set())
-  const inflightRef = useRef<Set<string>>(new Set())
+  const inflightRef = useRef(new Map<string, Promise<readonly CatalogModelItem[]>>())
 
   const requestedKeys = useMemo(() => {
     const seen = new Set<string>()
@@ -110,40 +108,40 @@ export function useProfileModelCatalogs(
   const requestedSig = requestedKeys.map((item) => item.key).sort().join('|')
 
   useEffect(() => {
-    if (requestedKeys.length === 0) return
     let cancelled = false
+    const loading = new Set<string>()
 
     for (const item of requestedKeys) {
       const requestToken = `${item.key}@${revision}`
-      if (inflightRef.current.has(requestToken)) continue
       // Skip network fetch only if we already cached this revision.
-      if (catalogs[item.key] && revision === 0) continue
+      if (catalogs[item.key]) continue
 
       const rt = runtimes.find((r) => r.id === item.runtimeId)
       const hasInstantExposed = Boolean(
         rt && resolveProfileCatalogModels(rt, item.profileId, models, catalogs),
       )
 
-      inflightRef.current.add(requestToken)
-      if (!hasInstantExposed) {
-        setLoadingKeys((prev) => {
-          const next = new Set(prev)
-          next.add(item.key)
-          return next
-        })
+      if (!hasInstantExposed) loading.add(item.key)
+      // A → B → A must reattach to A's pending result after the old effect was cancelled.
+      let request = inflightRef.current.get(requestToken)
+      if (!request) {
+        request = bridgeApi.profileModels(item.runtimeId, item.profileId)
+          .finally(() => inflightRef.current.delete(requestToken))
+        inflightRef.current.set(requestToken, request)
       }
 
-      void bridgeApi
-        .profileModels(item.runtimeId, item.profileId)
+      void request
         .then((items) => {
           if (cancelled || items.length === 0) return
-          setCatalogs((prev) => ({ ...prev, [item.key]: items }))
+          // Publish the same snapshot to pending saves even before React paints the update.
+          const next = { revision, catalogs: { ...readCatalogs(), [item.key]: items } }
+          latestCache.current = next
+          setCache(next)
         })
         .catch(() => {
-          // Keep exposed/base catalog fallback if live probe fails.
+          // Keep only this profile's exposed catalog or the explicitly selected model.
         })
         .finally(() => {
-          inflightRef.current.delete(requestToken)
           if (cancelled) return
           setLoadingKeys((prev) => {
             if (!prev.has(item.key)) return prev
@@ -153,6 +151,7 @@ export function useProfileModelCatalogs(
           })
         })
     }
+    setLoadingKeys(loading)
 
     return () => {
       cancelled = true
@@ -160,15 +159,5 @@ export function useProfileModelCatalogs(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedSig, revision])
 
-  const invalidateRuntime = useCallback((runtimeId: string) => {
-    setCatalogs((prev) => {
-      const next: Record<string, readonly CatalogModelItem[]> = {}
-      for (const [k, v] of Object.entries(prev)) {
-        if (!k.startsWith(`${runtimeId}::`)) next[k] = v
-      }
-      return next
-    })
-  }, [])
-
-  return { catalogs, loadingKeys, invalidateRuntime }
+  return { catalogs, loadingKeys, readCatalogs }
 }

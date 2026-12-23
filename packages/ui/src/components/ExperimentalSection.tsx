@@ -36,13 +36,9 @@ import {
 import {
   catalogModelsForRuntime,
   modelOptions,
+  normalizeModelAndEffort,
   reasoningEffortOptions,
 } from './options.js'
-import {
-  buildEffectiveModelsForProfile,
-  profileCatalogCacheKey,
-  useProfileModelCatalogs,
-} from './profile-models.js'
 
 export interface DreamStatusPresentation {
   readonly dot: StateDotState
@@ -160,8 +156,7 @@ export function ExperimentalSection({
   experimental,
   dreamState,
   runtime,
-  runtimeProfileId,
-  models = [],
+  models: effectiveModels = [],
   botModel = '',
   onChange,
   onOpenSession,
@@ -171,7 +166,6 @@ export function ExperimentalSection({
   experimental: BotExperimentalConfig
   dreamState?: DreamRunState | undefined
   runtime?: RuntimeOption | undefined
-  runtimeProfileId?: string | undefined
   models?: readonly ModelGroup[]
   botModel?: string | undefined
   onChange: (next: BotExperimentalConfig) => void
@@ -222,27 +216,8 @@ export function ExperimentalSection({
   const statusView = buildDreamStatusPresentation(dreamState, runError, isRunning)
 
   const dreamModelValue = dreaming.model?.trim() ?? ''
-  const dreamEffortValue = dreaming.reasoningEffort?.trim() ?? ''
-  const activeProfileId = runtimeProfileId?.trim() ?? ''
-  const dreamRuntimes = useMemo(() => (runtime ? [runtime] : []), [runtime])
-  const dreamProfilePairs = useMemo(
-    () => (runtime && activeProfileId ? [{ runtimeId: runtime.id, profileId: activeProfileId }] : []),
-    [runtime, activeProfileId],
-  )
-  const { catalogs: profileCatalogs, loadingKeys } = useProfileModelCatalogs(
-    dreamProfilePairs,
-    dreamRuntimes,
-    models,
-  )
-  const profileLoading = Boolean(
-    runtime && activeProfileId && loadingKeys.has(profileCatalogCacheKey(runtime.id, activeProfileId)),
-  )
-  const effectiveModels = useMemo(
-    () =>
-      buildEffectiveModelsForProfile(runtime, activeProfileId, models, profileCatalogs, {
-        loading: profileLoading,
-      }),
-    [runtime, activeProfileId, models, profileCatalogs, profileLoading],
+  const { model: effectiveModelForEffort, reasoningEffort: dreamEffortValue } = normalizeModelAndEffort(
+    runtime, effectiveModels, dreamModelValue || botModel, dreaming.reasoningEffort,
   )
   const runtimeCatalog = useMemo(
     () => catalogModelsForRuntime(runtime, effectiveModels),
@@ -256,7 +231,6 @@ export function ExperimentalSection({
     ],
     [runtime, effectiveModels, dreamModelValue],
   )
-  const effectiveModelForEffort = dreamModelValue || botModel?.trim() || ''
   const effortMeta = useMemo(
     () =>
       reasoningEffortOptions(runtime, effectiveModels, effectiveModelForEffort, dreamEffortValue),

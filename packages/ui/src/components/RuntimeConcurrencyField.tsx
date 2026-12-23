@@ -1,3 +1,5 @@
+import { bridgeApi } from '../api.js'
+import type { RefreshRuntimes } from '../state.js'
 import type { RuntimeConcurrencyConfig } from '../types.js'
 import { NestedSettings, NumberField, SelectMenu, SettingRow } from './fields.js'
 
@@ -28,6 +30,21 @@ export function resolveRuntimeConcurrencyState(
   const inheritedLimit = isProfile ? (limits[baseKey] ?? defaultLimit) : defaultLimit
   const customLimit = Object.prototype.hasOwnProperty.call(limits, poolKey) ? limits[poolKey]! : null
   return { poolKey, isProfile, customLimit, inheritedLimit, maxLimit }
+}
+
+export async function saveRuntimeConcurrency(
+  selection: { agentPreset: string; runtimeProfileId?: string },
+  maxConcurrent: number | null,
+  concurrency: RuntimeConcurrencyConfig | undefined,
+  refresh: RefreshRuntimes | undefined,
+) {
+  const runtimeId = selection.agentPreset.trim()
+  const profileId = selection.runtimeProfileId?.trim()
+  if (!runtimeId) return
+  const { customLimit } = resolveRuntimeConcurrencyState(concurrency, runtimeId, profileId)
+  if (maxConcurrent === customLimit) return
+  await bridgeApi.setRuntimeConcurrency({ runtimeId, ...(profileId ? { profileId } : {}), maxConcurrent })
+  return refresh?.()
 }
 
 function formatConcurrencyLabel(limit: number): string {

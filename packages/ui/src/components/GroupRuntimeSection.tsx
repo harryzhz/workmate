@@ -1,5 +1,6 @@
 import { SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import { cloneRouterBypass, DEFAULT_ROUTER_BYPASS } from '../presets.js'
+import type { RefreshRuntimes } from '../state.js'
 import type {
   BotRecord,
   GroupConfig,
@@ -10,6 +11,7 @@ import type {
   RuntimeOption,
   TriageDefaultsPayload,
 } from '../types.js'
+import type { ProfileCatalogState } from './profile-models.js'
 import { AgentRuntimeFields } from './AgentRuntimeFields.js'
 import { GroupTitle, SettingRow } from './fields.js'
 import {
@@ -56,7 +58,7 @@ export function GroupRuntimeSection({
   runtimeConcurrency,
   concurrencyDraft,
   onConcurrencyChange,
-  profileRevision,
+  profileState,
   onProfilesChanged,
   onManageProfiles,
   onSwitchRuntimeMode,
@@ -73,8 +75,8 @@ export function GroupRuntimeSection({
   runtimeConcurrency?: RuntimeConcurrencyConfig
   concurrencyDraft: number | null | undefined
   onConcurrencyChange: (next: number | null | undefined) => void
-  profileRevision: number
-  onProfilesChanged?: () => Promise<void>
+  profileState: ProfileCatalogState
+  onProfilesChanged?: RefreshRuntimes
   onManageProfiles: (rt: RuntimeOption, initialProfileId?: string) => void
   onSwitchRuntimeMode: (nextMode: 'inherit' | 'override') => void
   patch: (p: Partial<GroupConfig>) => void
@@ -124,7 +126,7 @@ export function GroupRuntimeSection({
           concurrency={runtimeConcurrency}
           concurrencyDraft={concurrencyDraft}
           onConcurrencyChange={onConcurrencyChange}
-          profileRevision={profileRevision}
+          profileState={profileState}
           onProfilesChanged={onProfilesChanged}
           onManageProfiles={onManageProfiles}
           onChange={({ agentPreset, runtimeProfileId, model, reasoningEffort }) => {
@@ -196,6 +198,7 @@ export function GroupRuntimeSection({
       </SettingRow>
       {currentRouter.mode === 'override' && (
         <TriageConfigFields
+          profileState={profileState}
           value={currentRouter}
           runtimes={runtimes}
           models={models}

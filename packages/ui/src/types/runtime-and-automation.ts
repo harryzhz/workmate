@@ -112,6 +112,7 @@ export interface RuntimeOption {
   providerId?: string
   defaultModel?: string
   supportsReasoningEffort: boolean
+  fallbackEffortsByModel?: Record<string, readonly string[]>
   supportsProfiles?: boolean
   profileCapabilities?: RuntimeProfileCapabilities
   profiles?: RuntimeProfileSummary[]

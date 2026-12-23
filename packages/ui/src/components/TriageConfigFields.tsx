@@ -36,6 +36,7 @@ import {
   TagInput,
   type SelectOption,
 } from './fields.js'
+import type { ProfileCatalogState } from './profile-models.js'
 import { TierRoutingFields } from './TierRoutingFields.js'
 
 export interface TriageFieldsValue {
@@ -358,6 +359,7 @@ function TriagePromptSection({
  * "分流 Prompt" subgroup.
  */
 export function TriageConfigFields({
+  profileState,
   value,
   runtimes,
   models,
@@ -368,6 +370,7 @@ export function TriageConfigFields({
   defaultModel,
   onChange,
 }: {
+  profileState: ProfileCatalogState
   value: TriageFieldsValue
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
@@ -475,6 +478,7 @@ export function TriageConfigFields({
       </SettingRow>
 
       <TierRoutingFields
+        profileState={profileState}
         value={value.tierRouting}
         runtimes={runtimes}
         models={models}
