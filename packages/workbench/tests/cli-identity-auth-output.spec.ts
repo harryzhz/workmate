@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { apiRequest, extractApiErrorDetail } from '../../cli/bin/workmate-helper.mjs'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -89,14 +90,7 @@ async function runWorkmateCli(
   endpointFile: string,
   args: readonly string[],
 ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    WORKMATE_ENDPOINT_FILE: endpointFile,
-  }
-  delete env.DSH_SESSION_ID
-  delete env.WORKMATE_SESSION_ID
-  delete env.CODEX_THREAD_ID
-  delete env.CLAUDE_SESSION_ID
+  const env = loopbackCliEnv({ WORKMATE_ENDPOINT_FILE: endpointFile })
   try {
     const { stdout, stderr } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
       env,

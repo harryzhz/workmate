@@ -18,6 +18,7 @@ import { ensureCliAuthEndpoint, ensureOperatorAuth } from '../src/cli-support.js
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
 import { MemoryService } from '../src/memory-service.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -393,12 +394,12 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
     try {
       const runCli = async (args: string[]) => {
         const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
-          env: {
-            ...process.env,
+          env: loopbackCliEnv({
+            WORKMATE_DATA_DIR: dataDir,
             WORKMATE_API_URL: apiBaseUrl,
             WORKMATE_CLI_TOKEN: cliAuth.token,
             DSH_SESSION_ID: 'sess-ctx-1',
-          },
+          }),
           encoding: 'utf8',
         })
         return JSON.parse(stdout) as Record<string, unknown>
@@ -770,18 +771,12 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
         process.execPath,
         [cliEntryPath, 'memory', 'verify', created.entry.id, '--bot', 'cli-bot'],
         {
-          env: {
-            ...process.env,
+          env: loopbackCliEnv({
+            WORKMATE_DATA_DIR: dataDir,
             WORKMATE_API_URL: `http://127.0.0.1:${port}/api/workmate`,
             WORKMATE_CLI_TOKEN: cliAuth.token,
             WORKMATE_OPERATOR_TOKEN: operatorAuth.token,
-            WORKMATE_DATA_DIR: dataDir,
-            DSH_SESSION_ID: '',
-            DSH_IN_AGENT_SESSION: '',
-            ANTIGRAVITY_CONVERSATION_ID: '',
-            CLAUDE_SESSION_ID: '',
-            CODEX_THREAD_ID: '',
-          },
+          }),
           encoding: 'utf8',
         },
       )
@@ -1143,12 +1138,12 @@ describe('MemoryService: SOTA typed memory, scope isolation, FTS5 search, bi-tem
       const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
       const runCliWithSession = async (sessionId: string, args: string[]) => {
         const { stdout } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
-          env: {
-            ...process.env,
+          env: loopbackCliEnv({
+            WORKMATE_DATA_DIR: dataDir,
             WORKMATE_API_URL: apiBaseUrl,
             WORKMATE_CLI_TOKEN: cliAuth.token,
             DSH_SESSION_ID: sessionId,
-          },
+          }),
           encoding: 'utf8',
         })
         return JSON.parse(stdout) as Record<string, unknown>

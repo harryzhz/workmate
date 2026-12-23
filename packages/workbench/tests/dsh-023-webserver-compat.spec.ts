@@ -23,6 +23,7 @@ import {
 } from '../src/index.js'
 import { InstanceLock, InstanceLockConflictError } from '../src/instance-lock.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
 const LARK_BRIDGE_CLI = resolve(THIS_DIR, '../../cli/bin/workmate.mjs')
@@ -614,11 +615,11 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
           process.execPath,
           [LARK_BRIDGE_CLI, 'context'],
           {
-            env: {
-              ...process.env,
+            env: loopbackCliEnv({
+              WORKMATE_DATA_DIR: makeTempDir(),
               WORKMATE_API_URL: `http://127.0.0.1:${addr.port}/api/workmate`,
               WORKMATE_CLI_TOKEN: 'dummy-token-0123456789abcdef0123456789abcdef',
-            },
+            }),
             encoding: 'utf8',
           },
           (_err, _stdout, errOut) => resolvePromise(String(errOut ?? '')),

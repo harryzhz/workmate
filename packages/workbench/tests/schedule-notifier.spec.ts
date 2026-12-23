@@ -26,6 +26,7 @@ import {
 } from '../src/schedule-notifier.js'
 import { LarkBridgeStore } from '../src/store.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -1075,11 +1076,11 @@ describe('ScheduleNotifier, <system_reminder><schedule> injection & /api/workmat
     const apiBaseUrl = `http://127.0.0.1:${addr.port}/api/workmate`
 
     const cliScript = resolve(import.meta.dirname, '../../cli/bin/workmate.mjs')
-    const env = {
-      ...process.env,
+    const env = loopbackCliEnv({
+      WORKMATE_DATA_DIR: makeTempDir(),
       WORKMATE_API_URL: apiBaseUrl,
       WORKMATE_CLI_TOKEN: token,
-    }
+    })
 
     try {
       const { stdout: updateOut } = await execFileAsync(

@@ -14,6 +14,7 @@ import { ensureCliAuthEndpoint, ensureOperatorAuth } from '../src/cli-support.js
 import { createLarkHttpHandler, dispatchLarkApiRequest } from '../src/http-api.js'
 import { CollabTeamService } from '../src/peer/team-service.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -410,11 +411,7 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
     ;(managerStub as { cliAuth: ReturnType<typeof ensureCliAuthEndpoint> }).cliAuth =
       ensureCliAuthEndpoint(dataDir, baseUrl)
 
-    const env = {
-      ...process.env,
-      WORKMATE_HOME: homeDir,
-      WORKMATE_DATA_DIR: dataDir,
-    }
+    const env = loopbackCliEnv({ WORKMATE_HOME: homeDir, WORKMATE_DATA_DIR: dataDir })
     try {
       const listOut = await execFileAsync(process.execPath, [cliEntryPath, 'team', 'list', '--json'], { env })
       const listed = JSON.parse(listOut.stdout) as { teams: Array<{ id: string; name: string }> }

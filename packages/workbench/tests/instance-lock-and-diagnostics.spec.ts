@@ -30,6 +30,7 @@ import {
 } from '../src/instance-lock.js'
 import { SplitBrainDetector } from '../src/split-brain-detector.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '../../..')
@@ -361,23 +362,16 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
       expect(offline.storage.backend).toBe('sqlite_wal')
       expect(offline.instanceLock.alive).toBe(true)
 
-      const bundledCli = join(repoRoot, 'dist', 'lark-bridge.mjs')
-      if (existsSync(bundledCli)) {
-        const out = execFileSync(
-          process.execPath,
-          [bundledCli, 'doctor', '--data-dir', dir, '--json'],
-          {
-            encoding: 'utf8',
-            env: {
-              ...process.env,
-              WORKMATE_ENDPOINT_FILE: join(dir, 'nonexistent-endpoint.json'),
-            },
-          },
-        )
-        const doc = JSON.parse(out) as { ok: boolean; offline: { storage: { backend: string } } }
-        expect(doc.ok).toBe(true)
-        expect(doc.offline.storage.backend).toBe('sqlite_wal')
-      }
+      const bundledCli = join(repoRoot, 'dist', 'workmate.mjs')
+      const out = execFileSync(process.execPath, [bundledCli, 'doctor', '--data-dir', dir, '--json'], {
+        encoding: 'utf8',
+        env: loopbackCliEnv({ WORKMATE_ENDPOINT_FILE: join(dir, 'nonexistent-endpoint.json') }),
+      })
+      expect(JSON.parse(out)).toMatchObject({
+        ok: true,
+        offline: { storage: { backend: 'sqlite_wal' } },
+        liveUnavailableReason: expect.stringContaining('nonexistent-endpoint.json'),
+      })
     } finally {
       lock.release()
       store.close()

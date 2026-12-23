@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -14,6 +14,7 @@ import { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { ScheduleNotifier } from '../src/schedule-notifier.js'
 import { LarkBridgeStore } from '../src/store.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+import { loopbackCliEnv } from './loopback-cli-env.js'
 
 const execFileAsync = promisify(execFile)
 const here = dirname(fileURLToPath(import.meta.url))
@@ -38,25 +39,10 @@ async function runCli(
   args: readonly string[],
   env: Record<string, string | undefined>,
 ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
-  const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of [
-    'DSH_IN_AGENT_SESSION',
-    'DSH_SESSION_ID',
-    'WORKMATE_SESSION_PROOF',
-    'WORKMATE_OPERATOR_TOKEN',
-    'ANTIGRAVITY_CONVERSATION_ID',
-    'CLAUDE_SESSION_ID',
-    'CODEX_THREAD_ID',
-  ]) {
-    delete cleanEnv[key]
-  }
+  const childEnv = loopbackCliEnv({ WORKMATE_CLI_RETRY_MAX_MS: '0', ...env })
   try {
     const { stdout, stderr } = await execFileAsync(process.execPath, [cliEntryPath, ...args], {
-      env: {
-        ...cleanEnv,
-        WORKMATE_CLI_RETRY_MAX_MS: '0',
-        ...env,
-      },
+      env: childEnv,
       timeout: 15_000,
     })
     return { exitCode: 0, stdout, stderr }
@@ -75,27 +61,14 @@ async function runCliWithStdin(
   env: Record<string, string | undefined>,
   stdinText: string,
 ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
-  const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of [
-    'DSH_IN_AGENT_SESSION',
-    'DSH_SESSION_ID',
-    'WORKMATE_SESSION_PROOF',
-    'WORKMATE_OPERATOR_TOKEN',
-    'ANTIGRAVITY_CONVERSATION_ID',
-    'CLAUDE_SESSION_ID',
-    'CODEX_THREAD_ID',
-  ]) {
-    delete cleanEnv[key]
-  }
-  return await new Promise((resolveDone) => {
+  return await new Promise((resolveDone, reject) => {
     const child = spawn(process.execPath, [cliEntryPath, ...args], {
-      env: {
-        ...cleanEnv,
-        WORKMATE_CLI_RETRY_MAX_MS: '0',
-        ...env,
-      },
+      env: loopbackCliEnv({ WORKMATE_CLI_RETRY_MAX_MS: '0', ...env }),
       stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 15_000,
     })
+    child.on('error', reject)
+    child.stdin.on('error', reject)
     const outChunks: Buffer[] = []
     const errChunks: Buffer[] = []
     child.stdout.on('data', (c) => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
@@ -120,10 +93,12 @@ async function startMockServer(
   }) => Promise<{ readonly status?: number; readonly body: unknown }> | { readonly status?: number; readonly body: unknown },
 ): Promise<{
   readonly baseUrl: string
+  readonly dataDir: string
   readonly endpointFile: string
   readonly close: () => Promise<void>
 }> {
-  const dataDir = makeTempDir('workmate-mock-srv-')
+  const dataDir = join(makeTempDir('workmate-mock-srv-'), 'workmate')
+  mkdirSync(dataDir)
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const chunk of req) {
@@ -158,6 +133,7 @@ async function startMockServer(
   )
   return {
     baseUrl,
+    dataDir,
     endpointFile,
     close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose())),
   }
@@ -258,6 +234,63 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
       expect(res.stdout).toContain(c.expectContains)
       expect(res.stdout).not.toContain('WorkMate CLI — 数字伙伴与宿主控制台命令行工具')
       expect(res.stdout.split(/\r?\n/).length).toBeLessThan(50)
+    }
+  })
+
+  it.each(['API', 'endpoint file'])('isolates both CLI launchers from the parent %s and identity', async (source) => {
+    let parentCalls = 0
+    const parent = await startMockServer(() => {
+      parentCalls++
+      return { status: 403, body: { ok: false } }
+    })
+    const requests: Array<{ url: string; headers: Record<string, string | string[] | undefined> }> = []
+    const fixture = await startMockServer(({ url, headers }) => {
+      requests.push({ url, headers })
+      return { body: { ok: true, status: 'answered', answers: [] } }
+    })
+    try {
+      const outer = {
+        WORKMATE_API_URL: source === 'API' ? parent.baseUrl : '',
+        WORKMATE_CLI_TOKEN: source === 'API' ? 'parent-cli-token' : '',
+        WORKMATE_ENDPOINT_FILE: parent.endpointFile,
+        WORKMATE_DATA_DIR: parent.dataDir,
+        WORKMATE_HOME: dirname(parent.dataDir),
+        WORKMATE_OPERATOR_TOKEN: 'parent-operator-token'.repeat(2),
+        WORKMATE_SESSION_PROOF: 'parent-proof',
+        DSH_SESSION_ID: 'parent-session',
+        DSH_IN_AGENT_SESSION: '1',
+        CODEX_THREAD_ID: 'parent-thread',
+      }
+      for (const [key, value] of Object.entries(outer)) vi.stubEnv(key, value)
+
+      writeFileSync(join(parent.dataDir, 'operator-token'), outer.WORKMATE_OPERATOR_TOKEN, { mode: 0o600 })
+      const { dataDir } = fixture
+      const operator = 'fixture-operator-token'.repeat(2)
+      writeFileSync(join(dataDir, 'operator-token'), operator, { mode: 0o600 })
+      // Exercise file lookup without an explicit path so an inherited endpoint file would win.
+      const env =
+        source === 'API'
+          ? { WORKMATE_ENDPOINT_FILE: fixture.endpointFile }
+          : { WORKMATE_HOME: dirname(dataDir), WORKMATE_DATA_DIR: dataDir }
+      const list = await runCli(['fs', 'ls'], env)
+      const ask = await runCliWithStdin(['ask', '--questions-file', '-'], env, '[{"id":"q1","question":"Test?"}]')
+
+      expect({ parentCalls, fixtureCalls: requests.length }).toEqual({ parentCalls: 0, fixtureCalls: 2 })
+      expect(list.exitCode, list.stderr).toBe(0)
+      expect(ask.exitCode, ask.stderr).toBe(0)
+      expect(requests.map((req) => req.url)).toEqual(['/api/workmate/fs/dirs', '/api/workmate/agent/ask-user'])
+      expect(requests[0]!.headers['x-workmate-operator']).toBe(operator)
+      expect(requests[1]!.headers['x-workmate-operator']).toBeUndefined()
+      for (const { headers } of requests) {
+        expect(headers.authorization).toBe('Bearer test-cli-token')
+        expect(headers['x-workmate-session-id']).toBeUndefined()
+        expect(headers['x-workmate-external-session-id']).toBeUndefined()
+        expect(headers['x-workmate-session-proof']).toBeUndefined()
+      }
+      for (const [key, value] of Object.entries(outer)) expect(process.env[key]).toBe(value)
+    } finally {
+      vi.unstubAllEnvs()
+      await Promise.all([parent.close(), fixture.close()])
     }
   })
 
