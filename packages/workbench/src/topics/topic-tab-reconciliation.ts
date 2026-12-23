@@ -78,8 +78,8 @@ function storedTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget | unde
       if (saved?.chatTabId === pending.receiptId && saved.chatTabUrl === confirmedUrl &&
           boardLink(confirmedUrl, chatId) && boardLink(pending.url, chatId) && boardLink(pending.updateUrl, chatId)) {
         return {
-          operation: 'confirmed-update', actor, receiptId: pending.receiptId,
-          confirmedUrl, url: pending.url, updateUrl: pending.updateUrl, accepted: pending.accepted,
+          ...pending, operation: 'confirmed-update', actor, receiptId: pending.receiptId,
+          confirmedUrl, updateUrl: pending.updateUrl,
         }
       }
     }
@@ -126,8 +126,18 @@ export function updateAddress(target?: TabTarget): string | undefined {
   return target && 'updateUrl' in target ? target.updateUrl : undefined
 }
 
+function updateEvidence(target?: TabTarget | TabCheck) {
+  if (target?.operation === 'update' || target?.operation === 'confirmed-update' ||
+      target?.operation === 'update-external-delete') {
+    return { accepted: target.accepted, inlineUpgradeName: target.inlineUpgradeName }
+  }
+}
+
 function sameUpdates(a?: TabTarget | TabCheck, b?: TabTarget): boolean {
-  return JSON.stringify(a?.outstanding) === JSON.stringify(b?.outstanding)
+  const left = updateEvidence(a)
+  const right = updateEvidence(b)
+  return left?.accepted === right?.accepted && left?.inlineUpgradeName === right?.inlineUpgradeName &&
+    JSON.stringify(a?.outstanding) === JSON.stringify(b?.outstanding)
 }
 
 function outstandingIndex(target: TabTarget | undefined, url: string): number {
@@ -135,12 +145,19 @@ function outstandingIndex(target: TabTarget | undefined, url: string): number {
   return target.outstanding.indexOf(tabUpdateDigest(target.actor, target.receiptId, url))
 }
 
-// Seeing an unchanged URL repeatedly is not evidence for multiple timed-out requests.
-export function remainingUpdates(target: TabTarget | undefined, observed: string, written = false): readonly string[] {
+export function matchesInlineTab(tab: LarkChatTab, name: string): boolean {
+  return tab.tabType === 'url' && tab.tabName === name && tab.isBuiltIn === true
+}
+
+// Both the preflight read and final readback can prove one transition, never all identical retries.
+export function remainingUpdates(target: TabTarget | undefined, tab: LarkChatTab, name: string): readonly string[] {
   const updates = target?.outstanding ?? []
-  if (!written && observed === target?.url) return updates
-  if (target && 'accepted' in target && target.accepted && observed === updateAddress(target)) return updates
-  const index = outstandingIndex(target, observed)
+  if (!updates.length || !tab.url || tab.tabId !== target?.receiptId || !matchesInlineTab(tab, name)) return updates
+  const proof = updateEvidence(target)
+  const requested = tab.url === updateAddress(target)
+  if (requested && proof?.accepted) return updates
+  if (tab.url === target.url && (!requested || proof?.inlineUpgradeName !== name)) return updates
+  const index = outstandingIndex(target, tab.url)
   return index < 0 ? updates : updates.filter((_, i) => i !== index)
 }
 
@@ -173,11 +190,14 @@ export async function updateRemoteBoardTab(
   matched: LarkChatTab, target: { tabName: string; url: string; isBuiltIn: boolean },
 ): Promise<LarkChatTab | undefined> {
   if (!matched.url) throw new Error('原群标签页地址不完整')
+  const upgrade = matched.url === target.url && target.isBuiltIn &&
+    (matched.isBuiltIn === false || (matched.tabName.trim() !== '' && matched.tabName !== target.tabName))
   const entry: TabUpdate = {
     operation: 'update', actor, url: matched.url, receiptId: matched.tabId,
     updateUrl: target.url, confirmedUrl: confirmedAddress(original),
+    ...(upgrade ? { inlineUpgradeName: target.tabName } : {}),
   }
-  const settle = repo.beginTabUpdate(entry, remainingUpdates(original, matched.url))
+  const settle = repo.beginTabUpdate(entry, remainingUpdates(original, matched, target.tabName))
   let receipt: LarkChatTab | undefined
   try {
     receipt = await transport.updateChatTab(actor.chatId, { ...target, tabId: matched.tabId })
@@ -186,7 +206,8 @@ export async function updateRemoteBoardTab(
     if (describeLarkApiError(err).code === '99991672') settle('rejected')
     throw err
   }
-  if (receipt?.tabId === matched.tabId && receipt.url === target.url) settle('accepted')
+  if (receipt?.tabId === matched.tabId && receipt.url === target.url &&
+      (matched.url !== target.url || matchesInlineTab(receipt, target.tabName))) settle('accepted')
   return receipt
 }
 
@@ -230,7 +251,7 @@ export function verifyMissingTab(
     repo.saveTabCheck({
       ...actor, code, operation, url: target.url, receiptId: target.receiptId,
       confirmedUrl: confirmedAddress(target), updateUrl: updateAddress(target),
-      outstanding: target.outstanding, expiresAtMs: nowMs + 600_000,
+      ...updateEvidence(target), outstanding: target.outstanding, expiresAtMs: nowMs + 600_000,
     })
     const message = {
       'legacy-external-delete': '旧版记录未保存原飞书应用，无法核实历史应用。请管理员确认本群旧标签已手动删除，10 分钟内用同一伙伴和应用加 --confirm-deleted 及确认码重查。只清除本地记录。',

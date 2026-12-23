@@ -10,7 +10,13 @@ export interface TabActor {
   readonly appId: string
 }
 
-export interface TabCheck extends TabActor {
+interface TabWriteEvidence {
+  readonly accepted?: boolean
+  // Set only when the original name or opening mode was known to require an in-place upgrade.
+  readonly inlineUpgradeName?: string
+}
+
+export interface TabCheck extends TabActor, TabWriteEvidence {
   readonly code: string
   readonly outstanding?: readonly string[]
   readonly operation: 'create' | 'delete' | 'external-delete' | 'legacy-external-delete' | 'update-external-delete'
@@ -21,23 +27,22 @@ export interface TabCheck extends TabActor {
   readonly expiresAtMs: number
 }
 
-export type PendingTabOperation = {
+export type PendingTabOperation = (TabWriteEvidence & {
   readonly url: string
-} & ({
   // Older create/update entries predate the operation and actor fields.
   readonly operation?: 'create' | 'update'
   readonly actor?: TabActor
   readonly receiptId?: string
-  readonly accepted?: boolean
   readonly confirmedUrl?: string
   readonly updateUrl?: string
-} | {
+}) | {
   readonly operation: 'delete'
+  readonly url: string
   readonly actor: TabActor
   readonly receiptId: string
-})
+}
 
-export type TabUpdate = {
+export type TabUpdate = TabWriteEvidence & {
   readonly operation: 'update'
   readonly actor: TabActor
   readonly receiptId: string
@@ -48,7 +53,7 @@ export type TabUpdate = {
 
 export type TabTarget = { readonly outstanding?: readonly string[] } & (PendingTabOperation
   | { operation: 'confirmed'; actor: TabActor; receiptId: string; url: string }
-  | { operation: 'confirmed-update'; actor: TabActor; receiptId: string; url: string; updateUrl: string; confirmedUrl: string; accepted?: boolean }
+  | (Omit<TabUpdate, 'operation'> & { operation: 'confirmed-update'; confirmedUrl: string })
   | { operation: 'legacy'; actor?: undefined; receiptId?: string; url: string })
 
 export const MAX_OUTSTANDING_TAB_UPDATES = 16
@@ -469,6 +474,10 @@ export class TopicBoardRepo {
       const pending = this.pendingTabOperation(chatId)
       const before = this.outstandingTabUpdates(chatId)
       this.beginTabWrite(chatId, botId, entry, next)
+      // A rejection rolls back this dispatch, never the prior write proven by its preflight read.
+      if (pending?.operation === 'update' && pending.updateUrl === entry.url && outstanding.length < before.length) {
+        return { pending: { ...pending, accepted: true }, before: outstanding }
+      }
       return { pending, before }
     })
     return outcome => this.db.transaction(() => {

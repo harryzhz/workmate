@@ -1997,3 +1997,214 @@ describe('card patch error ownership', () => {
     expect(app.send).not.toHaveBeenCalled()
   })
 })
+
+async function pendingUpgrade(
+  initial: Pick<LarkChatTab, 'tabName' | 'isBuiltIn'>, count = MAX_OUTSTANDING_TAB_UPDATES, confirmed = false,
+) {
+  const app = fixture()
+  app.mount()
+  const tab = { ...app.remote.get(chatId)!, ...initial }
+  app.remote.set(chatId, tab)
+  if (confirmed) app.store.topicBoardRepo.updateBoardTab(chatId, {
+    botId, appId: app.transport.state.larkAppId, chatTabId: tab.tabId, chatTabUrl: tab.url!,
+  })
+  for (let i = 0; i < count; i++) {
+    app.update.mockRejectedValueOnce(timeout)
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+  }
+  expect(app.update).toHaveBeenCalledTimes(count)
+  const upgraded = { ...app.update.mock.calls.at(-1)![1], tabType: 'url' }
+  expect(upgraded).toMatchObject({ tabId: tab.tabId, url: tab.url, tabName: '任务看板', isBuiltIn: true })
+  return { app, tab, upgraded }
+}
+
+describe('same-address Tab upgrade readback across restarts', () => {
+  const cap = MAX_OUTSTANDING_TAB_UPDATES
+  const old = { tabName: '旧看板', isBuiltIn: false }
+
+  it.each([
+    ['name only', { ...old, isBuiltIn: true }, cap],
+    ['embed only', { ...old, tabName: '任务看板' }, cap],
+    ['both', old, cap],
+    ['below cap', old, cap - 1],
+    ['single', old, 1],
+    ['confirmed', old, cap],
+  ] as const)('settles one observed upgrade for %s, then renews the original ID', async (mode, initial, count) => {
+    const { app, upgraded } = await pendingUpgrade(initial, count, mode === 'confirmed')
+    app.remote.set(chatId, upgraded)
+    for (let i = 0; i < 3; i++) {
+      const next = app.restart()
+      expect(await next.board.syncChatTab(chatId, botId)).toMatchObject({ action: 'unchanged', tabId: upgraded.tabId })
+      expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count - 1)
+      expect((await next.verify()).status).toBe(409)
+    }
+    expect(app.update).toHaveBeenCalledTimes(count)
+    const current = app.restart()
+    current.store.rotateViewerTicketSecret()
+    const renewed = await current.board.syncChatTab(chatId, botId)
+    expect(renewed).toMatchObject({ ok: true, action: 'updated', tabId: upgraded.tabId })
+    expect(current.viewer.verifyTicket(chatId, new URL(renewed.url!).searchParams.get('ticket')!)).toBe(true)
+    expect(current.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count - 1)
+    expect(app.update).toHaveBeenCalledTimes(count + 1)
+    expect(app.create).not.toHaveBeenCalled()
+    expect(app.remove).not.toHaveBeenCalled()
+  })
+
+  it.each(['domain', 'key', 'automatic', 'confirmed'])('settles before checking capacity on a direct %s change', async mode => {
+    const { app, upgraded } = await pendingUpgrade(old, cap, mode === 'confirmed')
+    app.remote.set(chatId, upgraded)
+    const current = app.restart()
+    if (mode === 'domain') app.moveOrigin()
+    else current.store.rotateViewerTicketSecret()
+    expect((await current.verify()).status).toBe(409)
+    expect(app.update).toHaveBeenCalledTimes(cap)
+    expect(current.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap)
+    if (mode === 'automatic') await refreshByRename(current)
+    else expect((await current.board.syncChatTab(chatId, botId)).action).toBe('updated')
+    const live = app.remote.get(chatId)!
+    expect(live.tabId).toBe(upgraded.tabId)
+    expect(live.url).not.toBe(upgraded.url)
+    expect(new URL(live.url!).origin).toBe(mode === 'domain' ? 'https://next.example.org' : origin)
+    expect(current.viewer.verifyTicket(chatId, new URL(live.url!).searchParams.get('ticket')!)).toBe(true)
+    const next = app.restart()
+    expect((await next.board.syncChatTab(chatId, botId)).action).toBe('unchanged')
+    expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+    expect(app.create).not.toHaveBeenCalled()
+  })
+
+  it.each(['no change', 'name only', 'embed only', 'missing mode', 'wrong ID', 'wrong app', 'wrong URL', 'duplicate', 'denied'])(
+    'keeps the cap and original target on %s', async fault => {
+      const { app, tab, upgraded } = await pendingUpgrade(old)
+      const live: Omit<typeof upgraded, 'isBuiltIn'> & { isBuiltIn?: boolean } = { ...upgraded }
+      if (fault === 'name only') live.isBuiltIn = false
+      if (fault === 'embed only') live.tabName = old.tabName
+      if (fault === 'missing mode') delete live.isBuiltIn
+      if (fault === 'wrong ID') live.tabId = 'replacement'
+      if (fault === 'wrong URL') live.url += '&manual=true'
+      if (fault === 'duplicate') app.list.mockResolvedValue([live, { ...live, tabId: 'copy' }])
+      if (fault === 'denied') app.list.mockRejectedValue({ code: 99991672 })
+      if (fault === 'wrong app') {
+        app.store.upsertBot({ ...app.store.getBot(botId)!, larkAppId: 'replacement' })
+        Object.assign(app.transport.state, { larkAppId: 'replacement' })
+      }
+      if (fault !== 'no change') app.remote.set(chatId, live)
+      app.moveOrigin()
+      const next = app.restart()
+      expect((await next.board.syncChatTab(chatId, botId)).ok).toBe(false)
+      expect(next.store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBe(tab.tabId)
+      expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap)
+      expect(app.update).toHaveBeenCalledTimes(cap)
+      expect(app.create).not.toHaveBeenCalled()
+      expect(app.remove).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['rejected', 'timeout', 'acknowledged but unreadable'])('does not reuse the observation after the next write is %s', async mode => {
+    const { app, upgraded } = await pendingUpgrade(old)
+    app.remote.set(chatId, upgraded)
+    app.moveOrigin()
+    if (mode === 'rejected') app.update.mockRejectedValueOnce({ code: 99991672 })
+    if (mode === 'timeout') app.update.mockRejectedValueOnce(timeout)
+    if (mode === 'acknowledged but unreadable') app.list.mockResolvedValueOnce([upgraded]).mockRejectedValueOnce({ code: 99991672 })
+    const next = app.restart()
+    expect((await next.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+    expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(mode === 'timeout' ? cap : cap - 1)
+    if (mode === 'timeout') {
+      expect((await app.restart().board.syncChatTab(chatId, botId)).ok).toBe(false)
+      expect(app.update).toHaveBeenCalledTimes(cap + 1)
+      app.remote.set(chatId, { ...app.update.mock.calls.at(-1)![1], tabType: 'url' })
+    }
+    for (let i = 0; i < 2; i++) {
+      const retry = app.restart()
+      expect((await retry.board.syncChatTab(chatId, botId)).ok).toBe(true)
+      expect(retry.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    }
+    expect(app.update).toHaveBeenCalledTimes(mode === 'rejected' ? cap + 2 : cap + 1)
+    app.remote.set(chatId, upgraded)
+    const late = app.restart()
+    expect(await late.board.syncChatTab(chatId, botId)).toMatchObject({ action: 'updated', tabId: upgraded.tabId })
+    expect(late.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 2)
+    expect(app.create).not.toHaveBeenCalled()
+  })
+
+  it.each(['legacy snapshot', 'missing old mode', 'missing old name'])(
+    'requires positive evidence of a pre-write difference for %s', async mode => {
+      const initial = mode === 'missing old mode' ? { tabName: '任务看板' } :
+        mode === 'missing old name' ? { tabName: '', isBuiltIn: true } : old
+      const { app, upgraded } = await pendingUpgrade(initial)
+      if (mode === 'legacy snapshot') {
+        const repo = app.store.topicBoardRepo
+        const pending = repo.pendingTabOperation(chatId)!
+        if (pending.operation !== 'update') throw new Error('Expected pending upgrade')
+        const { inlineUpgradeName: _proof, ...legacy } = pending
+        repo.savePendingTab(chatId, legacy)
+      }
+      app.remote.set(chatId, upgraded)
+      const next = app.restart()
+      expect((await next.board.syncChatTab(chatId, botId)).action).toBe('unchanged')
+      expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap)
+      next.store.rotateViewerTicketSecret()
+      expect(await app.restart().board.syncChatTab(chatId, botId)).toMatchObject({
+        ok: false, error: expect.stringContaining('上限'),
+      })
+      expect(app.update).toHaveBeenCalledTimes(cap)
+    },
+  )
+
+  it.each(['name', 'mode'])('keeps a receipt with wrong %s pending until the full target appears', async field => {
+    const { app, upgraded } = await pendingUpgrade(old, cap - 1)
+    const partial = field === 'name' ? { ...upgraded, tabName: old.tabName } : { ...upgraded, isBuiltIn: false }
+    app.update.mockImplementationOnce(async () => {
+      app.remote.set(chatId, partial)
+      return partial
+    })
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    const next = app.restart()
+    expect((await next.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap)
+    app.remote.set(chatId, upgraded)
+    const complete = app.restart()
+    expect((await complete.board.syncChatTab(chatId, botId)).action).toBe('unchanged')
+    expect(complete.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    expect(app.update).toHaveBeenCalledTimes(cap)
+  })
+
+  it.each(['sync', 'confirm'])('rejects a change in the upgrade evidence during %s', async mode => {
+    const { app, upgraded } = await pendingUpgrade(old, 2, true)
+    const repo = app.store.topicBoardRepo
+    const pending = repo.pendingTabOperation(chatId)!
+    if (pending.operation !== 'update') throw new Error('Expected pending upgrade')
+    const change = () => repo.savePendingTab(chatId, { ...pending, inlineUpgradeName: '另一名称' })
+    if (mode === 'sync') {
+      app.list.mockImplementationOnce(async () => {
+        change()
+        return [upgraded]
+      })
+      expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    } else {
+      app.remote.clear()
+      const first = await app.verify()
+      expect(first.status).toBe(200)
+      const { confirmationCode } = first.payload as { confirmationCode: string }
+      change()
+      expect((await app.restart().verifyDeleted(confirmationCode)).status).toBe(409)
+    }
+    const restored = app.restart().store.topicBoardRepo
+    expect(restored.getBoard(chatId)?.chatTabId).toBe(upgraded.tabId)
+    expect(restored.outstandingTabUpdates(chatId)).toHaveLength(2)
+    expect(app.update).toHaveBeenCalledTimes(2)
+    expect(app.remove).not.toHaveBeenCalled()
+  })
+
+  it('does not count an exact same-address receipt twice after a failed list read', async () => {
+    const { app, tab } = await pendingUpgrade(old, cap - 1)
+    app.list.mockResolvedValueOnce([tab]).mockRejectedValueOnce({ code: 99991672 })
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.update).toHaveBeenCalledTimes(cap)
+    const next = app.restart()
+    expect((await next.board.syncChatTab(chatId, botId)).action).toBe('unchanged')
+    expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+  })
+})
