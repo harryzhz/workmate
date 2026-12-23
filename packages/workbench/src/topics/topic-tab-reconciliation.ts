@@ -61,9 +61,14 @@ export function readTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget |
     // A pending write alone does not prove that this ID was ever confirmed.
     if (pending.operation === 'update' && actor && pending.actor && pending.receiptId?.trim() && pending.updateUrl) {
       const saved = repo.getBoard(chatId)
-      if (saved?.chatTabId === pending.receiptId && saved.chatTabUrl === pending.url &&
-          boardLink(pending.url, chatId) && boardLink(pending.updateUrl, chatId)) {
-        return { operation: 'confirmed-update', actor, receiptId: pending.receiptId, url: pending.url, updateUrl: pending.updateUrl }
+      // Older single-step updates started at the last confirmed address.
+      const confirmedUrl = pending.confirmedUrl ?? pending.url
+      if (saved?.chatTabId === pending.receiptId && saved.chatTabUrl === confirmedUrl &&
+          boardLink(confirmedUrl, chatId) && boardLink(pending.url, chatId) && boardLink(pending.updateUrl, chatId)) {
+        return {
+          operation: 'confirmed-update', actor, receiptId: pending.receiptId,
+          confirmedUrl, url: pending.url, updateUrl: pending.updateUrl,
+        }
       }
     }
     if (actor && !pending.actor) return { ...pending, actor }
@@ -84,16 +89,25 @@ export function readTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget |
 export function checkTabTarget(repo: TopicBoardRepo, actor: TabActor, target?: TabTarget): void {
   const current = readTabTarget(repo, actor.chatId)
   checkTabActor(current?.actor, actor)
+  // Old chains without a recorded base can still recover by an exact live match.
+  // A conflicting stored base, however, must never be silently downgraded.
   if (current?.operation === 'update' && repo.tabActor(actor.chatId) &&
-      repo.getBoard(actor.chatId)?.chatTabId !== current.receiptId) {
-    throw new Error('待更新的群标签页与已确认的原 ID 不符，请核对后重试')
+      (current.confirmedUrl !== undefined || repo.getBoard(actor.chatId)?.chatTabId !== current.receiptId)) {
+    throw new Error('待更新的群标签页与已确认的原目标不符，请核对后重试')
   }
   if (current?.operation !== target?.operation || current?.url !== target?.url ||
       current?.receiptId !== target?.receiptId || current?.actor?.appId !== target?.actor?.appId ||
-      updateAddress(current) !== updateAddress(target) ||
+      confirmedAddress(current) !== confirmedAddress(target) || updateAddress(current) !== updateAddress(target) ||
       (current && target && verificationOperation(current) !== verificationOperation(target))) {
     throw new Error('群标签页目标已变更，请重新核对后重试')
   }
+}
+
+// Only a confirmed target can pass its proof to the next uniquely matched update.
+export function confirmedAddress(target?: TabTarget): string | undefined {
+  if (target?.operation === 'confirmed') return target.url
+  if (target?.operation === 'confirmed-update') return target.confirmedUrl
+  return undefined
 }
 
 export function updateAddress(target?: TabTarget): string | undefined {
@@ -108,7 +122,7 @@ export function findBoardTab(
   const candidates = tabs.filter(tab => {
     if (tab.tabType !== 'url') return false
     const link = boardLink(tab.url, chatId)
-    return link && (link.origin === currentOrigin || expectedUrl(tab.url))
+    return link && (link.origin === currentOrigin || expectedUrl(tab.url) || tab.url === confirmedAddress(target))
   })
   if (candidates.length > 1) throw new Error('群中存在多个看板链接，请核对后重试')
   const tab = candidates[0]
@@ -162,7 +176,7 @@ export function verifyMissingTab(
     const code = randomBytes(6).toString('hex')
     repo.saveTabCheck({
       ...actor, code, operation, url: target.url, receiptId: target.receiptId,
-      updateUrl: updateAddress(target), expiresAtMs: nowMs + 600_000,
+      confirmedUrl: confirmedAddress(target), updateUrl: updateAddress(target), expiresAtMs: nowMs + 600_000,
     })
     const message = {
       'legacy-external-delete': '旧版记录未保存原飞书应用，无法核实历史应用。请管理员确认本群旧标签已手动删除，10 分钟内用同一伙伴和应用加 --confirm-deleted 及确认码重查。只清除本地记录。',
@@ -176,7 +190,8 @@ export function verifyMissingTab(
   const confirmation = operation === 'create' ? 'create' : 'delete'
   if (!check || confirm.operation !== confirmation || check.operation !== operation || check.code !== confirm.code ||
       check.expiresAtMs <= nowMs || check.botId !== actor.botId || check.appId !== actor.appId ||
-      check.chatId !== actor.chatId || check.updateUrl !== updateAddress(target) ||
+      check.chatId !== actor.chatId || check.confirmedUrl !== confirmedAddress(target) ||
+      check.updateUrl !== updateAddress(target) ||
       check.url !== target.url || check.receiptId !== target.receiptId) {
     return { ok: false, error: '核对操作不符、确认码无效或已过期，请重新核对群标签页' }
   }

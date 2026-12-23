@@ -12,6 +12,7 @@ export interface TabActor {
 export interface TabCheck extends TabActor {
   readonly code: string
   readonly operation: 'create' | 'delete' | 'external-delete' | 'legacy-external-delete' | 'update-external-delete'
+  readonly confirmedUrl?: string
   readonly updateUrl?: string
   readonly url: string
   readonly receiptId?: string
@@ -26,6 +27,7 @@ export type PendingTabOperation = {
   readonly actor?: TabActor
   readonly receiptId?: string
   readonly accepted?: boolean
+  readonly confirmedUrl?: string
   readonly updateUrl?: string
 } | {
   readonly operation: 'delete'
@@ -35,12 +37,19 @@ export type PendingTabOperation = {
 
 export type TabTarget = PendingTabOperation
   | { operation: 'confirmed'; actor: TabActor; receiptId: string; url: string }
-  | { operation: 'confirmed-update'; actor: TabActor; receiptId: string; url: string; updateUrl: string }
+  | { operation: 'confirmed-update'; actor: TabActor; receiptId: string; url: string; updateUrl: string; confirmedUrl: string }
   | { operation: 'legacy'; actor?: undefined; receiptId?: string; url: string }
 
 function tabCheckKey(chatId: string): string {
   return 'topic_tab_check:' + chatId
 }
+
+function tabErrorKey(chatId: string): string {
+  return 'topic_tab_error:' + chatId
+}
+
+// Keep the card's error independent. Older readers still see the Tab error if it is the only one.
+const boardColumns = `*, (SELECT value FROM kv_meta WHERE key = '${tabErrorKey('')}' || chat_topic_boards.chat_id) AS tab_error`
 
 function tabActorKey(chatId: string): string {
   return 'topic_tab_actor:' + chatId
@@ -77,6 +86,7 @@ export interface ChatTopicBoardRecord {
   readonly chatTabUrl?: string
   readonly lastSyncedAtMs?: number
   readonly lastError?: string
+  readonly chatTabLastError?: string
   readonly updatedAtMs: number
 }
 
@@ -105,6 +115,7 @@ interface ChatTopicBoardRow {
   readonly chat_tab_url: string | null
   readonly last_synced_at_ms: number | null
   readonly last_error: string | null
+  readonly tab_error: string | null
   readonly updated_at_ms: number
 }
 
@@ -114,6 +125,7 @@ function normalizePinnedMode(raw: string | undefined): TopicBoardPinnedMode {
 }
 
 function hydrateBoardRow(row: ChatTopicBoardRow): ChatTopicBoardRecord {
+  const lastError = row.last_error ?? row.tab_error
   return {
     chatId: row.chat_id,
     botId: row.bot_id,
@@ -128,7 +140,8 @@ function hydrateBoardRow(row: ChatTopicBoardRow): ChatTopicBoardRecord {
     ...(row.last_synced_at_ms !== null && row.last_synced_at_ms !== undefined
       ? { lastSyncedAtMs: Number(row.last_synced_at_ms) }
       : {}),
-    ...(row.last_error ? { lastError: row.last_error } : {}),
+    ...(row.tab_error ? { chatTabLastError: row.tab_error } : {}),
+    ...(lastError ? { lastError } : {}),
     updatedAtMs: Number(row.updated_at_ms),
   }
 }
@@ -160,7 +173,10 @@ export function deleteClearedBoard(db: BridgeDatabase, chatId: string): boolean 
        AND NOT EXISTS (SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ?)
        AND NOT EXISTS (SELECT 1 FROM kv_meta WHERE key = ?)`,
   ).run(chatId, chatId, pendingTabKey(chatId))
-  if (Number(deleted.changes)) return true
+  if (Number(deleted.changes)) {
+    db.deleteMeta(tabErrorKey(chatId))
+    return true
+  }
   if (db.prepare('SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ? LIMIT 1').get(chatId)) {
     throw new Error('仍有看板消息 Pin 待清理，已保留配置，请重试')
   }
@@ -181,7 +197,7 @@ export class TopicBoardRepo {
     const chatId = rawChatId.trim()
     if (!chatId) return undefined
     const row = this.db
-      .prepare('SELECT * FROM chat_topic_boards WHERE chat_id = ? LIMIT 1')
+      .prepare(`SELECT ${boardColumns} FROM chat_topic_boards WHERE chat_id = ? LIMIT 1`)
       .get(chatId) as ChatTopicBoardRow | undefined
     return row ? hydrateBoardRow(row) : undefined
   }
@@ -225,7 +241,7 @@ export class TopicBoardRepo {
       : 'WHERE bot_id = ?'
     const params = options?.includeBoundGroups ? [botId, botId, botId] : [botId]
     const rows = this.db.prepare(
-      `SELECT * FROM chat_topic_boards ${botId ? where : ''} ORDER BY updated_at_ms DESC`,
+      `SELECT ${boardColumns} FROM chat_topic_boards ${botId ? where : ''} ORDER BY updated_at_ms DESC`,
     ).all(...(botId ? params : [])) as unknown as ChatTopicBoardRow[]
     return rows.map(hydrateBoardRow)
   }
@@ -248,7 +264,7 @@ export class TopicBoardRepo {
     const chatTabId = normalizeNullableString(input.chatTabId, existing?.chatTabId)
     const chatTabUrl = normalizeNullableString(input.chatTabUrl, existing?.chatTabUrl)
     const lastSyncedAtMs = normalizeNullableNumber(input.lastSyncedAtMs, existing?.lastSyncedAtMs)
-    const lastError = normalizeNullableString(input.lastError, existing?.lastError)
+    const lastError = normalizeNullableString(input.lastError, undefined)
 
     this.db
       .prepare(
@@ -269,7 +285,7 @@ export class TopicBoardRepo {
            chat_tab_id = excluded.chat_tab_id,
            chat_tab_url = excluded.chat_tab_url,
            last_synced_at_ms = excluded.last_synced_at_ms,
-           last_error = excluded.last_error,
+           last_error = CASE WHEN ? THEN excluded.last_error ELSE chat_topic_boards.last_error END,
            updated_at_ms = excluded.updated_at_ms`,
       )
       .run(
@@ -285,6 +301,7 @@ export class TopicBoardRepo {
         nowMs,
         boardMessageId ? botId : null,
         boardMessageId ? input.senderAppId ?? null : null,
+        input.lastError !== undefined ? 1 : 0,
       )
     return this.getBoard(chatId)
   }
@@ -410,7 +427,10 @@ export class TopicBoardRepo {
 
   private finishTabOperation(input: UpsertChatTopicBoardInput, actor?: TabActor): ChatTopicBoardRecord | undefined {
     return this.db.transaction(() => {
-      const board = this.upsertBoard(input)
+      const key = tabErrorKey(input.chatId.trim())
+      if (input.lastError) this.db.setMeta(key, input.lastError)
+      else this.db.deleteMeta(key)
+      const board = this.upsertBoard({ ...input, lastError: undefined })
       if (board) {
         this.db.deleteMeta(pendingTabKey(board.chatId))
         this.db.deleteMeta(tabCheckKey(board.chatId))
@@ -477,6 +497,13 @@ export class TopicBoardRepo {
       chatTabUrl: null,
       ...(options.lastError !== undefined ? { lastError: options.lastError } : {}),
       updatedAtMs: nowMs,
+    })
+  }
+
+  recordTabError(chatId: string, botId: string, error: string, updatedAtMs: number): void {
+    this.db.transaction(() => {
+      this.db.setMeta(tabErrorKey(chatId), error)
+      this.upsertBoard({ chatId, botId, updatedAtMs })
     })
   }
 
