@@ -38,8 +38,11 @@ function fixture() {
     remote.set(chat, tab)
     return tab
   })
+  const patch = vi.fn(async () => {})
+  const send = vi.fn()
   const unpin = vi.fn(async (_id: string) => {})
   const transport = {
+    patchMessageCard: patch, sendProactiveMessage: send,
     state: { botId, larkAppId: 'app-primary' }, listChatTabs: list, createChatTab: create,
     updateChatTab: update, deleteChatTabs: remove, unpinMessage: unpin,
   } as unknown as LarkBotTransport
@@ -92,10 +95,10 @@ function fixture() {
     }
     const verify = (confirmAbsent?: string, chat = chatId, cli = false) => verifyRequest({ confirmAbsent }, chat, cli)
     const verifyDeleted = (confirmDeleted: string) => verifyRequest({ confirmDeleted })
-    async function command(args: string) {
+    async function command(args: string, id = botId) {
       let message = ''
       await handleSlashCommand({ ...manager, ctx, topics } as unknown as SlashCommandHost, {
-        bot: store.getBot(botId)!, chatId, chatType: 'group', command: { name: 'tasks', args },
+        bot: store.getBot(id)!, chatId, chatType: 'group', command: { name: 'tasks', args },
         messageId: 'test', routeKey: 'test:thread', workingDir: dir, workspaceName: 'fixture',
         reply: async text => { message = text },
       })
@@ -121,7 +124,7 @@ function fixture() {
       topics.dispose()
       store.close()
     }
-    return { store, board, manager, request, enable, verify, verifyDeleted, verifyRequest, putGroup, changeBot, command, bind, mount, close }
+    return { store, board, manager, topics, viewer, request, enable, verify, verifyDeleted, verifyRequest, putGroup, changeBot, command, bind, mount, close }
   }
   let app = start()
   app.bind(botId)
@@ -136,7 +139,7 @@ function fixture() {
   }
   function moveOrigin() { currentOrigin = 'https://next.example.org' }
   return {
-    ...app, remote, create, update, list, remove, unpin, getTransport, transport, syncBot, invalidateAccess,
+    ...app, remote, create, update, list, remove, unpin, patch, send, getTransport, transport, syncBot, invalidateAccess,
     restart, moveOrigin,
   }
 }
@@ -1176,13 +1179,273 @@ describe('externally removed confirmed Tab', () => {
     },
   )
 
-  it('cannot confirm an external removal for an unverified legacy address', async () => {
+  it('cannot confirm an external removal for a legacy address without an ID', async () => {
     const app = fixture()
     app.mount()
+    app.store.topicBoardRepo.upsertBoard({ botId, chatId, chatTabId: null })
     app.remote.clear()
     expect((await app.verify()).status).toBe(409)
     expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
     expect(app.create).not.toHaveBeenCalled()
     expect(app.remove).not.toHaveBeenCalled()
   })
+})
+
+async function splitOwnership(peerTab: boolean) {
+  const { app, target } = await confirmedTab()
+  app.bind('peer', chatId, peerTab, true)
+  const { collabTeamRepo, topicBoardRepo } = app.store
+  collabTeamRepo.upsertTeam({
+    id: 'team', name: 'Test', coordinatorMemberId: 'peer',
+    members: [botId, 'peer'].map(id => ({ memberId: id, botId: id, roleName: id, roleSummary: 'test' })),
+  })
+  collabTeamRepo.upsertBinding({ chatId, teamId: 'team', enabled: true, coordinatorMemberId: 'peer' })
+  topicBoardRepo.upsertBoard({
+    chatId, botId: 'peer', senderAppId: 'app-peer', boardMessageId: 'kept', boardCreatedAtMs: Date.now(), pinnedMode: 'pin',
+  })
+  app.list.mockClear()
+  app.store.rotateViewerTicketSecret()
+  return { app, target }
+}
+
+async function refreshByRename(app: Pick<ReturnType<typeof fixture>, 'store' | 'topics'>) {
+  const topic = { chatId, topicAnchor: 'topic' }
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    app.store.topicRepo.upsertTopic({ ...topic, ownerBotId: 'peer', title: 'before' })
+    expect(app.topics.renameTopic({ ...topic, botId: 'peer', rawTitle: 'after' }).ok).toBe(true)
+    await vi.advanceTimersByTimeAsync(2200)
+  } finally {
+    vi.useRealTimers()
+  }
+}
+
+describe('Tab renewal after a coordinator and Pin handoff', () => {
+  it.each([true, false])('uses only the original app on rename, sync and /tasks tab with peer switch %s', async enabled => {
+    const { app, target } = await splitOwnership(enabled)
+    const currentTicket = () => new URL(app.remote.get(chatId)!.url!).searchParams.get('ticket')!
+    expect(app.viewer.verifyTicket(chatId, currentTicket())).toBe(false)
+    await refreshByRename(app)
+    expect(app.patch).toHaveBeenCalledOnce()
+    expect(app.patch.mock.contexts[0]).toBe(app.getTransport('peer'))
+    expect(app.viewer.verifyTicket(chatId, currentTicket())).toBe(true)
+    expect(app.update).toHaveBeenCalledOnce()
+    app.store.rotateViewerTicketSecret()
+    expect((await app.board.syncChatTab(chatId, 'peer')).ok).toBe(false)
+    expect(await app.command('tab', 'peer')).toContain('原群绑定')
+    expect(await app.board.syncChatTab(chatId, botId)).toMatchObject({ action: 'updated', tabId: target.tabId })
+    expect(app.viewer.verifyTicket(chatId, currentTicket())).toBe(true)
+    app.store.rotateViewerTicketSecret()
+    expect(await app.command('tab')).toContain('已更新')
+    expect(app.viewer.verifyTicket(chatId, currentTicket())).toBe(true)
+    expect(app.store.getGroup('peer', chatId)?.topicChatTabEnabled).toBe(enabled ? 'on' : 'off')
+    expect(app.update).toHaveBeenCalledTimes(3)
+    expect(app.list).toHaveBeenCalledTimes(6)
+    for (const caller of [...app.list.mock.contexts, ...app.update.mock.contexts]) expect(caller).toBe(app.transport)
+    expect(app.create).toHaveBeenCalledOnce()
+    expect(app.send).not.toHaveBeenCalled()
+    expect(app.store.topicBoardRepo.getBoard(chatId)).toMatchObject({
+      chatTabId: target.tabId, boardMessageId: 'kept', botId: 'peer', pinnedMode: 'pin',
+    })
+    expect(app.store.topicBoardRepo.boardSenderStatus(chatId, 'kept', 'peer', 'app-peer')).toBe('verified')
+  })
+
+  it.each([true, false])('recovers an interrupted renewal across restart, applied=%s', async landed => {
+    const { app, target } = await splitOwnership(false)
+    app.update.mockImplementationOnce(async (chat, input) => {
+      if (landed) app.remote.set(chat, { ...input, tabType: 'url' })
+      throw timeout
+    })
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    const next = app.restart()
+    await refreshByRename(next)
+    expect(app.update).toHaveBeenCalledTimes(landed ? 1 : 2)
+    expect(app.remote.get(chatId)).toMatchObject({ tabId: target.tabId, url: app.update.mock.calls[0]![1].url })
+    expect(next.store.topicBoardRepo.pendingTabOperation(chatId)).toBeUndefined()
+    expect(next.store.topicBoardRepo.tabActor(chatId)).toEqual({ botId, chatId, appId: 'app-primary' })
+    expect(app.patch).toHaveBeenCalledOnce()
+    expect(app.send).not.toHaveBeenCalled()
+  })
+
+  it.each(['off', 'inherited off', 'disabled', 'unbound', 'departed', 'changed app', 'reconnected', 'disabled during list'])(
+    'never borrows the publisher connection when the original app is %s', async fault => {
+      const { app, target } = await splitOwnership(true)
+      const { store } = app
+      if (fault === 'off') app.bind(botId, chatId, false)
+      if (fault === 'inherited off') store.upsertGroup({ botId, chatId, topicChatTabEnabled: 'inherit' })
+      if (fault === 'disabled') store.upsertBot({ ...store.getBot(botId)!, enabled: false })
+      if (fault === 'departed') store.mergeDiscoveredChats(botId, [])
+      if (fault === 'unbound') {
+        const get = store.getGroup.bind(store)
+        vi.spyOn(store, 'getGroup').mockImplementation((id, chat) => id === botId ? undefined : get(id, chat))
+        expect(await app.command('tab')).toContain('原群绑定')
+      }
+      if (fault === 'changed app') {
+        store.upsertBot({ ...store.getBot(botId)!, larkAppId: 'replacement' })
+        Object.assign(app.transport.state, { larkAppId: 'replacement' })
+      }
+      if (fault === 'reconnected' || fault === 'disabled during list') {
+        app.list.mockImplementation(async () => {
+          if (fault === 'disabled during list') store.upsertGroup({ botId, chatId, enabled: false })
+          else {
+            const peer = app.getTransport('peer')
+            const replacement = { ...app.transport } as LarkBotTransport
+            app.getTransport.mockImplementation(id => id === botId ? replacement : peer)
+          }
+          return [target]
+        })
+      }
+      await refreshByRename(app)
+      expect(app.patch).toHaveBeenCalledOnce()
+      expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+      expect(app.remote.get(chatId)).toEqual(target)
+      expect(app.update).not.toHaveBeenCalled()
+      expect(app.create).toHaveBeenCalledOnce()
+      expect(app.send).not.toHaveBeenCalled()
+      expect(store.topicBoardRepo.tabActor(chatId)?.botId).toBe(botId)
+    },
+  )
+})
+
+type MissingTab = 'legacy' | 'before update' | 'after update'
+
+async function externallyRemoved(mode: MissingTab) {
+  const app = fixture()
+  if (mode === 'legacy') app.mount()
+  else expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
+  const original = app.remote.get(chatId)!
+  if (mode !== 'legacy') {
+    app.moveOrigin()
+    app.update.mockImplementationOnce(async (chat, input) => {
+      if (mode === 'after update') app.remote.set(chat, { ...input, tabType: 'url' })
+      throw timeout
+    })
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.remote.get(chatId)?.url === original.url).toBe(mode === 'before update')
+  }
+  app.remote.clear()
+  app.list.mockClear()
+  app.create.mockClear()
+  app.update.mockClear()
+  return { app, original }
+}
+
+describe.each(['legacy', 'before update', 'after update'] as const)('external removal, %s', mode => {
+  it.each(['unbind', 'reopen'])('requires two successful admin reads before %s and preserves the Pin', async action => {
+    const { app, original } = await externallyRemoved(mode)
+    app.bind('peer', chatId, false, true)
+    app.store.topicBoardRepo.upsertBoard({ chatId, botId: 'peer', boardMessageId: 'kept', pinnedMode: 'pin' })
+    const first = app.restart()
+    expect((await first.request('disable')).status).toBe(409)
+    app.list.mockClear()
+    expect((await first.verify(undefined, chatId, true)).status).toBe(403)
+    expect(app.list).not.toHaveBeenCalled()
+    const check = await first.verify()
+    expect(check.status).toBe(200)
+    expect(check.payload).toMatchObject({
+      operation: mode === 'legacy' ? 'legacy-external-delete' : 'update-external-delete',
+      message: expect.stringMatching(mode === 'legacy' ? /无法核实历史应用.*--confirm-deleted/ : /更新前后.*--confirm-deleted/),
+    })
+    const { confirmationCode } = check.payload as { confirmationCode: string }
+    expect(confirmationCode).toBeTruthy()
+    expect(app.list).toHaveBeenCalledOnce()
+    const next = app.restart()
+    expect(next.store.topicBoardRepo.getBoard(chatId)).toMatchObject({ chatTabId: original.tabId, chatTabUrl: original.url })
+    if (mode === 'legacy') expect(next.store.topicBoardRepo.tabActor(chatId)).toBeUndefined()
+    expect((await next.verifyDeleted(confirmationCode)).status).toBe(200)
+    expect(app.list).toHaveBeenCalledTimes(2)
+    expect((await next.verifyDeleted(confirmationCode)).status).toBe(409)
+    expect(next.store.topicBoardRepo.getBoard(chatId)).toMatchObject({ botId: 'peer', boardMessageId: 'kept', pinnedMode: 'pin' })
+    expect(next.store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBeUndefined()
+    expect(next.store.topicBoardRepo.pendingTabOperation(chatId)).toBeUndefined()
+    expect(next.store.topicBoardRepo.tabActor(chatId)).toBeUndefined()
+    expect(app.remove).not.toHaveBeenCalled()
+    expect(app.create).not.toHaveBeenCalled()
+    expect(app.update).not.toHaveBeenCalled()
+    if (action === 'unbind') expect((await next.request('group')).status).toBe(200)
+    else {
+      expect((await next.enable()).status).toBe(200)
+      expect(await next.board.syncChatTab(chatId, botId)).toMatchObject({ ok: true, action: 'created' })
+      expect(app.create).toHaveBeenCalledOnce()
+    }
+  })
+
+  it.each(['visible', 'different ID', 'reused ID', 'denied', 'peer', 'changed app', 'disabled during read', 'wrong operation'])(
+    'retains the target and consumes the code on %s', async fault => {
+      const { app, original } = await externallyRemoved(mode)
+      const { confirmationCode } = (await app.verify()).payload as { confirmationCode: string }
+      expect(confirmationCode).toBeTruthy()
+      const next = app.restart()
+      if (fault === 'visible') app.list.mockResolvedValueOnce([original])
+      if (fault === 'different ID') app.list.mockResolvedValueOnce([{ ...original, tabId: 'different' }])
+      if (fault === 'reused ID') app.list.mockResolvedValueOnce([{ ...original, url: 'https://example.org/other' }])
+      if (fault === 'denied') app.list.mockRejectedValueOnce({ code: 99991672 })
+      if (fault === 'peer') next.bind('peer')
+      if (fault === 'changed app') {
+        next.store.upsertBot({ ...next.store.getBot(botId)!, larkAppId: 'replacement' })
+        Object.assign(app.transport.state, { larkAppId: 'replacement' })
+      }
+      if (fault === 'disabled during read') app.list.mockImplementationOnce(async () => {
+        next.store.upsertGroup({ botId, chatId, enabled: false })
+        return []
+      })
+      const response = fault === 'wrong operation' ? await next.verify(confirmationCode)
+        : await next.verifyRequest({ confirmDeleted: confirmationCode }, chatId, false, fault === 'peer' ? 'peer' : botId)
+      expect(response.status).toBe(409)
+      const reboot = app.restart()
+      expect((await reboot.verifyDeleted(confirmationCode)).status).toBe(409)
+      expect(reboot.store.topicBoardRepo.getBoard(chatId)).toMatchObject({ chatTabId: original.tabId, chatTabUrl: original.url })
+      expect(app.create).not.toHaveBeenCalled()
+      expect(app.remove).not.toHaveBeenCalled()
+      expect(app.update).not.toHaveBeenCalled()
+    },
+  )
+})
+
+describe('external deletion evidence', () => {
+  it.each(['other chat', 'wrong path', 'extra chat', 'no ID'])('rejects a legacy record with %s before reading', async fault => {
+    const { app, original } = await externallyRemoved('legacy')
+    let url = original.url!
+    if (fault === 'other chat') url = url.replace('chat=team', 'chat=other')
+    if (fault === 'wrong path') url = url.replace('/workmate/chat-board', '/unrelated')
+    if (fault === 'extra chat') url += '&chat=team'
+    app.store.topicBoardRepo.upsertBoard({ botId, chatId, chatTabUrl: url, chatTabId: fault === 'no ID' ? null : original.tabId })
+    expect((await app.verify()).status).toBe(409)
+    expect(app.list).not.toHaveBeenCalled()
+    expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBe(url)
+  })
+
+  it.each(['new URL visible', 'new URL changed', 'original ID changed', 'missing actor', 'invalid update URL', 'different operation'])(
+    'refuses to clear a previously confirmed update after %s', async fault => {
+      const { app, original } = await externallyRemoved('after update')
+      const { confirmationCode } = (await app.verify()).payload as { confirmationCode: string }
+      expect(confirmationCode).toBeTruthy()
+      const next = app.restart()
+      const repo = next.store.topicBoardRepo
+      const pending = repo.pendingTabOperation(chatId)!
+      if (pending.operation !== 'update' || !pending.updateUrl || !pending.actor) throw new Error('Missing pending update')
+      if (fault === 'new URL visible') app.list.mockResolvedValueOnce([{ ...original, url: pending.updateUrl }])
+      if (fault === 'new URL changed') repo.savePendingTab(chatId, { ...pending, updateUrl: pending.updateUrl + '-changed' })
+      if (fault === 'invalid update URL') repo.savePendingTab(chatId, { ...pending, updateUrl: 'https://example.org/other' })
+      if (fault === 'original ID changed') repo.upsertBoard({ botId, chatId, chatTabId: 'other' })
+      if (fault === 'missing actor') repo.savePendingTab(chatId, { ...pending, actor: undefined })
+      if (fault === 'different operation') repo.savePendingTab(chatId, {
+        operation: 'delete', actor: pending.actor, receiptId: original.tabId, url: original.url!,
+      })
+      expect((await next.verifyDeleted(confirmationCode)).status).toBe(409)
+      if (['invalid update URL', 'missing actor', 'original ID changed'].includes(fault)) {
+        expect((await next.verify()).status).toBe(409)
+      }
+      if (fault === 'original ID changed') {
+        app.remote.set(chatId, original)
+        expect((await next.board.syncChatTab(chatId, botId)).ok).toBe(false)
+        expect((await next.request('disable')).status).toBe(409)
+      }
+      expect(repo.pendingTabOperation(chatId)).toBeDefined()
+      expect(repo.getBoard(chatId)?.chatTabUrl).toBe(original.url)
+      expect(app.remove).not.toHaveBeenCalled()
+      expect(app.create).not.toHaveBeenCalled()
+      expect(app.update).not.toHaveBeenCalled()
+    },
+  )
 })

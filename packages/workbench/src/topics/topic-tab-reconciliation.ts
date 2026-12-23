@@ -10,9 +10,10 @@ export const PENDING_DELETE =
 
 function verificationOperation(target: TabTarget): TabCheck['operation'] | undefined {
   if (target.operation === 'confirmed') return 'external-delete'
+  if (target.operation === 'confirmed-update') return 'update-external-delete'
+  if (target.operation === 'legacy') return target.receiptId?.trim() ? 'legacy-external-delete' : undefined
   if (target.operation === 'delete') return 'delete'
-  if (target.operation === 'legacy' || target.operation === 'update' ||
-      target.accepted || target.receiptId || target.updateUrl) return undefined
+  if (target.operation === 'update' || target.accepted || target.receiptId || target.updateUrl) return undefined
   return 'create'
 }
 
@@ -20,6 +21,9 @@ export function missingTabMessage(target: TabTarget): string {
   switch (verificationOperation(target)) {
     case 'delete': return PENDING_DELETE
     case 'create': return PENDING_CREATE
+    case 'legacy-external-delete':
+      return '旧版群标签页未保存原应用，已保留原目标。若已在飞书手动删除，请管理员运行 workmate group verify-tab 核对旧记录。'
+    case 'update-external-delete':
     case 'external-delete':
       return '暂未查到已确认的群标签页，已保留原目标。若已在飞书手动删除，请管理员用原伙伴运行 workmate group verify-tab 核对。'
     default:
@@ -54,6 +58,14 @@ export function readTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget |
   const actor = repo.tabActor(chatId)
   if (pending) {
     if (pending.actor) checkTabActor(actor, pending.actor)
+    // A pending write alone does not prove that this ID was ever confirmed.
+    if (pending.operation === 'update' && actor && pending.actor && pending.receiptId?.trim() && pending.updateUrl) {
+      const saved = repo.getBoard(chatId)
+      if (saved?.chatTabId === pending.receiptId && saved.chatTabUrl === pending.url &&
+          boardLink(pending.url, chatId) && boardLink(pending.updateUrl, chatId)) {
+        return { operation: 'confirmed-update', actor, receiptId: pending.receiptId, url: pending.url, updateUrl: pending.updateUrl }
+      }
+    }
     if (actor && !pending.actor) return { ...pending, actor }
     return pending
   }
@@ -72,6 +84,10 @@ export function readTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget |
 export function checkTabTarget(repo: TopicBoardRepo, actor: TabActor, target?: TabTarget): void {
   const current = readTabTarget(repo, actor.chatId)
   checkTabActor(current?.actor, actor)
+  if (current?.operation === 'update' && repo.tabActor(actor.chatId) &&
+      repo.getBoard(actor.chatId)?.chatTabId !== current.receiptId) {
+    throw new Error('待更新的群标签页与已确认的原 ID 不符，请核对后重试')
+  }
   if (current?.operation !== target?.operation || current?.url !== target?.url ||
       current?.receiptId !== target?.receiptId || current?.actor?.appId !== target?.actor?.appId ||
       updateAddress(current) !== updateAddress(target) ||
@@ -144,18 +160,24 @@ export function verifyMissingTab(
   if (!operation) return { ok: false, error: missingTabMessage(target) }
   if (!confirm) {
     const code = randomBytes(6).toString('hex')
-    repo.saveTabCheck({ ...actor, code, operation, url: target.url, receiptId: target.receiptId, expiresAtMs: nowMs + 600_000 })
+    repo.saveTabCheck({
+      ...actor, code, operation, url: target.url, receiptId: target.receiptId,
+      updateUrl: updateAddress(target), expiresAtMs: nowMs + 600_000,
+    })
     const message = {
+      'legacy-external-delete': '旧版记录未保存原飞书应用，无法核实历史应用。请管理员确认本群旧标签已手动删除，10 分钟内用同一伙伴和应用加 --confirm-deleted 及确认码重查。只清除本地记录。',
+      'update-external-delete': '更新结果未确认，更新前后的地址均未查到。请确认原标签已在飞书手动删除，10 分钟内用 --confirm-deleted 加确认码重查。',
       'external-delete': '本次未由 WorkMate 发起删除。请确认原标签已在飞书手动删除，10 分钟内用 --confirm-deleted 加确认码重查。',
       delete: '暂未查到原标签。请在飞书确认原标签已删除，10 分钟内用 --confirm-deleted 加确认码重查。',
       create: '暂未查到目标。请核实原请求没有生效，确认后在 10 分钟内用 --confirm-absent 加确认码重查。',
     }
     return { ok: true, operation, confirmationCode: code, message: message[operation] }
   }
-  const confirmation = operation === 'external-delete' ? 'delete' : operation
+  const confirmation = operation === 'create' ? 'create' : 'delete'
   if (!check || confirm.operation !== confirmation || check.operation !== operation || check.code !== confirm.code ||
       check.expiresAtMs <= nowMs || check.botId !== actor.botId || check.appId !== actor.appId ||
-      check.chatId !== actor.chatId || check.url !== target.url || check.receiptId !== target.receiptId) {
+      check.chatId !== actor.chatId || check.updateUrl !== updateAddress(target) ||
+      check.url !== target.url || check.receiptId !== target.receiptId) {
     return { ok: false, error: '核对操作不符、确认码无效或已过期，请重新核对群标签页' }
   }
   repo.clearBoardTab(actor.chatId, { botId: actor.botId, lastError: null, updatedAtMs: nowMs })

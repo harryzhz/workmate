@@ -11,7 +11,8 @@ export interface TabActor {
 
 export interface TabCheck extends TabActor {
   readonly code: string
-  readonly operation: 'create' | 'delete' | 'external-delete'
+  readonly operation: 'create' | 'delete' | 'external-delete' | 'legacy-external-delete' | 'update-external-delete'
+  readonly updateUrl?: string
   readonly url: string
   readonly receiptId?: string
   readonly expiresAtMs: number
@@ -34,6 +35,7 @@ export type PendingTabOperation = {
 
 export type TabTarget = PendingTabOperation
   | { operation: 'confirmed'; actor: TabActor; receiptId: string; url: string }
+  | { operation: 'confirmed-update'; actor: TabActor; receiptId: string; url: string; updateUrl: string }
   | { operation: 'legacy'; actor?: undefined; receiptId?: string; url: string }
 
 function tabCheckKey(chatId: string): string {

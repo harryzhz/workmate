@@ -1242,6 +1242,9 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
       expect(created.tabId).toBe('tab_1')
       expect(created.url).toContain('/workmate/chat-board?chat=oc_team&ticket=')
 
+      // The first mount can precede discovery, but renewal needs an active binding.
+      expect((await boardService.syncChatTab('oc_team', bot.id)).ok).toBe(false)
+      store.upsertGroup({ botId: bot.id, chatId: 'oc_team', topicChatTabEnabled: 'on', enabled: true })
       // Repeat sync is idempotent (unchanged)
       const repeat = await boardService.syncChatTab('oc_team', bot.id)
       expect(repeat.ok).toBe(true)
@@ -1706,7 +1709,7 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
     })
     store.upsertBot(adminBot)
     store.upsertBot(plainBot)
-    store.upsertGroup({ botId: adminBot.id, chatId: 'oc_team', chatName: '开发群', enabled: true })
+    store.upsertGroup({ botId: adminBot.id, chatId: 'oc_team', topicChatTabEnabled: 'on', enabled: true })
     store.topicRepo.upsertTopic({
       chatId: 'oc_team',
       topicAnchor: 'om_t_1',

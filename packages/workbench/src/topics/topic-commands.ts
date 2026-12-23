@@ -18,6 +18,7 @@ import { readSessionPreview } from '../session-preview.js'
 import type { SlashCommandHost, SlashCommandInput } from '../slash-commands.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkSessionBinding } from '../types.js'
+import { readTabTarget } from './topic-tab-reconciliation.js'
 import { isGroupTopicEligible, resolveCanonicalTopicAnchor } from './topic-service.js'
 
 const MAX_TASKS_DISPLAY = 15
@@ -40,8 +41,14 @@ function persistChatTabToggle(
   chatId: string,
   botId: string,
   topicChatTabEnabled: 'on' | 'off',
-): void {
-  const ownerBotId = host.topics?.resolveOwnerBotId(chatId, botId) ?? botId
+): boolean {
+  const actor = readTabTarget(host.store.topicBoardRepo, chatId)?.actor
+  if (actor && topicChatTabEnabled === 'on') {
+    const bot = host.store.getBot(botId)
+    if (!bot?.enabled || actor.chatId !== chatId || actor.botId !== botId ||
+        actor.appId !== bot.larkAppId || !host.store.getGroup(botId, chatId)?.enabled) return false
+  }
+  const ownerBotId = actor ? botId : host.topics?.resolveOwnerBotId(chatId, botId) ?? botId
   const targetBotIds = new Set([botId, ownerBotId])
   for (const targetId of targetBotIds) {
     if (!host.store.getBot(targetId)) continue
@@ -53,6 +60,7 @@ function persistChatTabToggle(
       topicChatTabEnabled,
     })
   }
+  return true
 }
 
 async function handleTasksBoardOrTabAction(
@@ -107,7 +115,10 @@ async function handleTasksBoardOrTabAction(
   }
 
   if (action === 'tab') {
-    persistChatTabToggle(host, chatId, input.bot.id, 'on')
+    if (!persistChatTabToggle(host, chatId, input.bot.id, 'on')) {
+      await input.reply('群标签页已有维护伙伴，请使用原群绑定的原应用重试。')
+      return
+    }
     const res = await host.topicBoard.syncChatTab(chatId, input.bot.id)
     if (!res.ok) {
       await input.reply(`已记录群顶栏标签页开启状态，但挂载失败：${res.error ?? '未知错误'}`)
