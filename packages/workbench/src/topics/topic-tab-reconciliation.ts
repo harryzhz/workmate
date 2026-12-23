@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { describeLarkApiError, LarkTabReceiptError, type LarkBotTransport, type LarkChatTab } from '@workmate/channel-lark'
-import type { ChatTopicBoardRecord, PendingTabOperation, TabActor, TopicBoardRepo } from '../storage/topic-board-repo.js'
+import type { TabActor, TabCheck, TabTarget, TopicBoardRepo } from '../storage/topic-board-repo.js'
 import { WORKMATE_CHAT_BOARD_PATH } from './topic-board-viewer.js'
 
 const PENDING_CREATE =
@@ -8,15 +8,23 @@ const PENDING_CREATE =
 export const PENDING_DELETE =
   '群标签页删除结果仍待核对。原标签可见时请重试关闭或解绑，已删除时请管理员使用 workmate group verify-tab 核对。'
 
-function canConfirmAbsent(pending: PendingTabOperation): boolean {
-  return pending.operation !== 'delete' && pending.operation !== 'update' &&
-    !pending.accepted && !pending.receiptId && !pending.updateUrl
+function verificationOperation(target: TabTarget): TabCheck['operation'] | undefined {
+  if (target.operation === 'confirmed') return 'external-delete'
+  if (target.operation === 'delete') return 'delete'
+  if (target.operation === 'legacy' || target.operation === 'update' ||
+      target.accepted || target.receiptId || target.updateUrl) return undefined
+  return 'create'
 }
 
-export function pendingTabMessage(pending: PendingTabOperation): string {
-  if (pending.operation === 'delete') return PENDING_DELETE
-  if (canConfirmAbsent(pending)) return PENDING_CREATE
-  return '群标签页已有成功回执或已核实原标签，暂未查到。请等待原标签可见后重试同步或清理，不能确认未创建。'
+export function missingTabMessage(target: TabTarget): string {
+  switch (verificationOperation(target)) {
+    case 'delete': return PENDING_DELETE
+    case 'create': return PENDING_CREATE
+    case 'external-delete':
+      return '暂未查到已确认的群标签页，已保留原目标。若已在飞书手动删除，请管理员用原伙伴运行 workmate group verify-tab 核对。'
+    default:
+      return '群标签页已有成功回执或已核实原标签，暂未查到。请等待原标签可见后重试同步或清理，不能确认未创建。'
+  }
 }
 
 export function checkTabActor(expected: TabActor | undefined, current: TabActor): void {
@@ -32,29 +40,66 @@ const CREATE_REJECTIONS = new Set([
   '232033', '232034', '232046', '232047', '232048', '232050', '232051', '232055', '232056',
 ])
 
+function boardLink(url: string | undefined, chatId: string): URL | undefined {
+  const link = url && URL.parse(url)
+  if (!link || !['http:', 'https:'].includes(link.protocol) || link.username || link.password ||
+      link.pathname !== WORKMATE_CHAT_BOARD_PATH || link.searchParams.getAll('chat').length !== 1 ||
+      link.searchParams.get('chat') !== chatId) return undefined
+  return link
+}
+
+// A completed write still owns its exact Tab. Only first discovery may choose by origin.
+export function readTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget | undefined {
+  const pending = repo.pendingTabOperation(chatId)
+  const actor = repo.tabActor(chatId)
+  if (pending) {
+    if (pending.actor) checkTabActor(actor, pending.actor)
+    if (actor && !pending.actor) return { ...pending, actor }
+    return pending
+  }
+  const saved = repo.getBoard(chatId)
+  const url = saved?.chatTabUrl
+  const receiptId = saved?.chatTabId
+  if (actor) {
+    if (!receiptId || !url || !boardLink(url, chatId)) throw new Error('已确认的群标签页目标不完整，请核对原记录')
+    return { operation: 'confirmed', actor, receiptId, url }
+  }
+  // Historical records do not prove an app identity. Only an exact, valid URL can be upgraded.
+  if (url && boardLink(url, chatId)) return { operation: 'legacy', receiptId, url }
+  return undefined
+}
+
+export function checkTabTarget(repo: TopicBoardRepo, actor: TabActor, target?: TabTarget): void {
+  const current = readTabTarget(repo, actor.chatId)
+  checkTabActor(current?.actor, actor)
+  if (current?.operation !== target?.operation || current?.url !== target?.url ||
+      current?.receiptId !== target?.receiptId || current?.actor?.appId !== target?.actor?.appId ||
+      updateAddress(current) !== updateAddress(target) ||
+      (current && target && verificationOperation(current) !== verificationOperation(target))) {
+    throw new Error('群标签页目标已变更，请重新核对后重试')
+  }
+}
+
+export function updateAddress(target?: TabTarget): string | undefined {
+  return target && 'updateUrl' in target ? target.updateUrl : undefined
+}
+
 export function findBoardTab(
-  tabs: readonly LarkChatTab[], chatId: string, origin: string,
-  saved?: ChatTopicBoardRecord, pending?: PendingTabOperation,
+  tabs: readonly LarkChatTab[], chatId: string, origin: string, target?: TabTarget,
 ): LarkChatTab | undefined {
-  const target = URL.parse(origin)
-  const expectedUrl = (url?: string) => Boolean(url && pending &&
-    (url === pending.url || (pending.operation !== 'delete' && url === pending.updateUrl)))
+  const currentOrigin = URL.parse(origin)?.origin
+  const expectedUrl = (url?: string) => Boolean(url && target && (url === target.url || url === updateAddress(target)))
   const candidates = tabs.filter(tab => {
-    if (tab.tabType !== 'url' || !tab.url) return false
-    const link = URL.parse(tab.url)
-    if (!link || !['http:', 'https:'].includes(link.protocol) || link.username || link.password ||
-        link.pathname !== WORKMATE_CHAT_BOARD_PATH || link.searchParams.getAll('chat').length !== 1 ||
-        link.searchParams.get('chat') !== chatId) return false
-    if (link.origin === target?.origin || expectedUrl(tab.url)) return true
-    // Older installations could persist the exact URL without a tab ID.
-    return tab.url === saved?.chatTabUrl && (!saved.chatTabId || saved.chatTabId === tab.tabId)
+    if (tab.tabType !== 'url') return false
+    const link = boardLink(tab.url, chatId)
+    return link && (link.origin === currentOrigin || expectedUrl(tab.url))
   })
   if (candidates.length > 1) throw new Error('群中存在多个看板链接，请核对后重试')
   const tab = candidates[0]
   if (tab && !tab.tabId.trim()) throw new Error('飞书未返回群标签页 ID，请稍后重试')
-  if (!pending) return tab
+  if (!target) return tab
   // An ID that now points elsewhere is a conflict, never evidence of absence.
-  const originalId = pending.receiptId
+  const originalId = target.receiptId
   const changed = originalId && tabs.some(item => item.tabId === originalId && item !== tab)
   if (changed || (tab && (!expectedUrl(tab.url) || (originalId && tab.tabId !== originalId)))) {
     throw new Error('群标签页与上次写入目标不符，请核对后重试')
@@ -92,29 +137,27 @@ export type TabConfirmation = { operation: 'create' | 'delete'; code: string }
 
 // Only the admin route can reach this step, after a fresh read on both requests.
 export function verifyMissingTab(
-  repo: TopicBoardRepo, actor: TabActor, pending: PendingTabOperation, nowMs: number, confirm?: TabConfirmation,
+  repo: TopicBoardRepo, actor: TabActor, target: TabTarget, nowMs: number,
+  check?: TabCheck, confirm?: TabConfirmation,
 ) {
-  const { chatId, botId, appId } = actor
-  const deleting = pending.operation === 'delete'
-  if (!deleting && !canConfirmAbsent(pending)) {
-    return { ok: false, error: pendingTabMessage(pending) }
-  }
-  const operation: TabConfirmation['operation'] = deleting ? 'delete' : 'create'
+  const operation = verificationOperation(target)
+  if (!operation) return { ok: false, error: missingTabMessage(target) }
   if (!confirm) {
-    const verification = { code: randomBytes(6).toString('hex'), operation, botId, appId, expiresAtMs: nowMs + 600_000 }
-    repo.savePendingTab(chatId, { ...pending, verification })
-    return {
-      ok: true, operation, confirmationCode: verification.code,
-      message: deleting
-        ? '暂未查到原标签。请在飞书确认原标签已删除，10 分钟内用 --confirm-deleted 加确认码重查。'
-        : '暂未查到目标。请核实原请求没有生效，确认后在 10 分钟内用 --confirm-absent 加确认码重查。',
+    const code = randomBytes(6).toString('hex')
+    repo.saveTabCheck({ ...actor, code, operation, url: target.url, receiptId: target.receiptId, expiresAtMs: nowMs + 600_000 })
+    const message = {
+      'external-delete': '本次未由 WorkMate 发起删除。请确认原标签已在飞书手动删除，10 分钟内用 --confirm-deleted 加确认码重查。',
+      delete: '暂未查到原标签。请在飞书确认原标签已删除，10 分钟内用 --confirm-deleted 加确认码重查。',
+      create: '暂未查到目标。请核实原请求没有生效，确认后在 10 分钟内用 --confirm-absent 加确认码重查。',
     }
+    return { ok: true, operation, confirmationCode: code, message: message[operation] }
   }
-  const check = pending.verification
-  if (!check || confirm.operation !== operation || check.operation !== operation || check.code !== confirm.code ||
-      check.expiresAtMs <= nowMs || check.botId !== botId || check.appId !== appId) {
+  const confirmation = operation === 'external-delete' ? 'delete' : operation
+  if (!check || confirm.operation !== confirmation || check.operation !== operation || check.code !== confirm.code ||
+      check.expiresAtMs <= nowMs || check.botId !== actor.botId || check.appId !== actor.appId ||
+      check.chatId !== actor.chatId || check.url !== target.url || check.receiptId !== target.receiptId) {
     return { ok: false, error: '核对操作不符、确认码无效或已过期，请重新核对群标签页' }
   }
-  repo.clearBoardTab(chatId, { botId, lastError: null, updatedAtMs: nowMs })
+  repo.clearBoardTab(actor.chatId, { botId: actor.botId, lastError: null, updatedAtMs: nowMs })
   return { ok: true, operation, message: '已解除此次待核对状态。未操作远端标签页，请重试原操作。' }
 }

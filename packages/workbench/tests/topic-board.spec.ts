@@ -1083,6 +1083,38 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
     }
   })
 
+  it.each(['replacement app', 'replacement ID', 'empty read', 'original'])(
+    'checks confirmed ownership when a card refresh renews a ticket with %s', async mode => {
+      const { store, service, mock, bot, topics } = tabFixture()
+      const chatId = 'oc_team'
+      const original = await service.syncChatTab(chatId, bot.id)
+      expect(original.ok).toBe(true)
+      expect((await service.syncBoardNow(chatId, bot.id)).ok).toBe(true)
+      const tab = mock.tabs[0]!
+      if (mode === 'replacement app') {
+        store.upsertBot({ ...bot, larkAppId: 'other-app' })
+        Object.assign(mock.transport.state, { larkAppId: 'other-app' })
+      }
+      if (mode === 'replacement ID') mock.tabs[0] = { ...tab, tabId: 'replacement' }
+      if (mode === 'empty read') vi.mocked(mock.transport.listChatTabs).mockResolvedValueOnce([])
+      store.rotateViewerTicketSecret()
+      store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: bot.id, title: 'old' })
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        topics.renameTopic({ chatId, topicAnchor: 'topic', botId: bot.id, rawTitle: 'new' })
+        await vi.advanceTimersByTimeAsync(2200)
+      } finally {
+        vi.useRealTimers()
+      }
+      expect(mock.calls.patchedCards.length + mock.calls.sentCards.length).toBeGreaterThan(1)
+      expect(mock.calls.createdTabs).toHaveLength(1)
+      expect(mock.calls.updatedTabs).toHaveLength(mode === 'original' ? 1 : 0)
+      expect(store.topicBoardRepo.tabActor(chatId)).toMatchObject({ botId: bot.id, appId: bot.larkAppId })
+      expect(store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBe(tab.tabId)
+      if (mode !== 'original') expect(store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBe(tab.url)
+    },
+  )
+
   it('pages each status independently and searches titles or actual owners with matching totals', () => {
     const { store, viewer, bot } = tabFixture()
     const chatId = 'oc_team'

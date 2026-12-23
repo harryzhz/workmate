@@ -7,7 +7,7 @@ import {
   resolveCliCallerScope,
 } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
-import { removeUnusedChatTab } from './topic-cleanup.js'
+import { removeUnusedChatTab, tabHandoffConflict } from './topic-cleanup.js'
 
 export const groupRoutes: readonly LarkRouteDefinition[] = [
   {
@@ -170,6 +170,8 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       try {
         const remaining = inspectChatTopicSurfaceState(manager.store, chatId, botId)
         const board = manager.store.topicBoardRepo.getBoard(chatId)
+        const conflict = tabHandoffConflict(manager.store.topicBoardRepo, board, botId, remaining)
+        if (conflict) return ok({ ok: false, error: conflict }, 409)
         const needsCleanup = board && manager.store.topicBoardRepo.needsPinCleanup(board)
         if (needsCleanup && !remaining.anyBoardEnabled && !cleanupService) {
           return ok({ ok: false, error: '看板服务不可用，未解绑群聊，请稍后重试' }, 503)
@@ -181,7 +183,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
         if (cleanup && !cleanup.ok) {
           return ok({ ok: false, error: `未解绑群聊。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
         }
-        const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId, manager.store.topicBoardRepo)
+        const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId)
         if (tabError) {
           return ok({ ok: false, error: `未解绑群聊。${tabError}，请重试`, warning: cleanup?.warning }, 409)
         }

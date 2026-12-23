@@ -9,17 +9,16 @@ export interface TabActor {
   readonly appId: string
 }
 
-interface TabCheck {
+export interface TabCheck extends TabActor {
   readonly code: string
-  readonly operation: 'create' | 'delete'
-  readonly botId: string
-  readonly appId: string
+  readonly operation: 'create' | 'delete' | 'external-delete'
+  readonly url: string
+  readonly receiptId?: string
   readonly expiresAtMs: number
 }
 
 export type PendingTabOperation = {
   readonly url: string
-  readonly verification?: TabCheck
 } & ({
   // Older create/update entries predate the operation and actor fields.
   readonly operation?: 'create' | 'update'
@@ -33,6 +32,14 @@ export type PendingTabOperation = {
   readonly receiptId: string
 })
 
+export type TabTarget = PendingTabOperation
+  | { operation: 'confirmed'; actor: TabActor; receiptId: string; url: string }
+  | { operation: 'legacy'; actor?: undefined; receiptId?: string; url: string }
+
+function tabCheckKey(chatId: string): string {
+  return 'topic_tab_check:' + chatId
+}
+
 function tabActorKey(chatId: string): string {
   return 'topic_tab_actor:' + chatId
 }
@@ -40,6 +47,22 @@ function tabActorKey(chatId: string): string {
 function pendingTabKey(chatId: string): string {
   return 'pending_topic_tab:' + chatId
 }
+
+// Tab ownership is independent of the Pin publisher and can outlive group discovery.
+const maintainedTab = `EXISTS (
+  SELECT 1 FROM kv_meta
+  WHERE key IN ('${tabActorKey('')}' || chat_topic_boards.chat_id, '${pendingTabKey('')}' || chat_topic_boards.chat_id)
+    AND COALESCE(json_extract(value, '$.actor.botId'), json_extract(value, '$.botId')) = ?
+)`
+
+export function hasMaintainedTab(db: BridgeDatabase, botId: string, chatId?: string): boolean {
+  const filter = chatId ? 'chat_id = ? AND ' : ''
+  return Boolean(db.prepare(`SELECT 1 FROM chat_topic_boards WHERE ${filter}${maintainedTab} LIMIT 1`)
+    .get(...(chatId ? [chatId, botId] : [botId])))
+}
+
+export const TAB_MAINTAINER_REQUIRED =
+  '原伙伴仍在维护群标签页。请先关闭其他伙伴的标签页，用原伙伴清理后重试，再由新伙伴开启。'
 
 export interface ChatTopicBoardRecord {
   readonly chatId: string
@@ -196,9 +219,9 @@ export class TopicBoardRepo {
   listBoards(rawBotId?: string, options?: { includeBoundGroups: boolean }): ChatTopicBoardRecord[] {
     const botId = rawBotId?.trim() ?? ''
     const where = options?.includeBoundGroups
-      ? 'WHERE bot_id = ? OR chat_id IN (SELECT chat_id FROM groups WHERE bot_id = ?)'
+      ? `WHERE bot_id = ? OR chat_id IN (SELECT chat_id FROM groups WHERE bot_id = ?) OR ${maintainedTab}`
       : 'WHERE bot_id = ?'
-    const params = options?.includeBoundGroups ? [botId, botId] : [botId]
+    const params = options?.includeBoundGroups ? [botId, botId, botId] : [botId]
     const rows = this.db.prepare(
       `SELECT * FROM chat_topic_boards ${botId ? where : ''} ORDER BY updated_at_ms DESC`,
     ).all(...(botId ? params : [])) as unknown as ChatTopicBoardRow[]
@@ -337,11 +360,20 @@ export class TopicBoardRepo {
     return entry
   }
 
-  // Any new observation supersedes the prior admin check, even if this read fails.
-  takeTabCheck(chatId: string): PendingTabOperation | undefined {
+  // A check is single-use and never turns a confirmed Tab into a pending write.
+  takeTabCheck(chatId: string): TabCheck | undefined {
+    // Retire pre-upgrade checks that were not bound to a specific URL and ID.
     const pending = this.pendingTabOperation(chatId)
-    if (pending?.verification) this.savePendingTab(chatId, { ...pending, verification: undefined })
-    return pending
+    if (pending && 'verification' in pending) {
+      const { verification: _legacy, ...entry } = pending
+      this.savePendingTab(chatId, entry)
+    }
+    const row = this.db.prepare('DELETE FROM kv_meta WHERE key = ? RETURNING value').get(tabCheckKey(chatId)) as { value: string } | undefined
+    return row ? JSON.parse(row.value) as TabCheck : undefined
+  }
+
+  saveTabCheck(check: TabCheck): void {
+    this.db.setMeta(tabCheckKey(check.chatId), JSON.stringify(check))
   }
 
   savePendingTab(chatId: string, entry: PendingTabOperation): void {
@@ -351,20 +383,22 @@ export class TopicBoardRepo {
   beginTabWrite(chatId: string, botId: string, entry: PendingTabOperation): void {
     this.db.transaction(() => {
       const pending = this.pendingTabOperation(chatId)
-      if (pending && (entry.operation === 'create' || (pending.operation === 'delete' && entry.operation !== 'delete'))) {
+      if ((entry.operation === 'create' && (pending || this.tabActor(chatId))) ||
+          (pending?.operation === 'delete' && entry.operation !== 'delete')) {
         throw new Error('上次群标签页操作仍待核对')
       }
       const previous = this.getBoard(chatId)
       if (!previous?.chatTabId && !previous?.chatTabUrl) {
         this.upsertBoard({ chatId, botId, chatTabUrl: entry.url })
       }
+      this.db.deleteMeta(tabCheckKey(chatId))
       this.savePendingTab(chatId, entry)
     })
   }
 
   observePendingTab(chatId: string, pending: PendingTabOperation, tabId: string): void {
     if (pending.receiptId) return
-    this.savePendingTab(chatId, { ...pending, receiptId: tabId, verification: undefined })
+    this.savePendingTab(chatId, { ...pending, receiptId: tabId })
   }
 
   rejectTabCreation(chatId: string, previous?: ChatTopicBoardRecord): void {
@@ -377,6 +411,7 @@ export class TopicBoardRepo {
       const board = this.upsertBoard(input)
       if (board) {
         this.db.deleteMeta(pendingTabKey(board.chatId))
+        this.db.deleteMeta(tabCheckKey(board.chatId))
         if (actor) this.db.setMeta(tabActorKey(board.chatId), JSON.stringify(actor))
         else this.db.deleteMeta(tabActorKey(board.chatId))
       }

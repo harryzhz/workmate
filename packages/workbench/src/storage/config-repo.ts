@@ -30,7 +30,7 @@ import {
   tightenFileMode,
   type BridgeDatabase,
 } from './database.js'
-import { deleteClearedBoard } from './topic-board-repo.js'
+import { deleteClearedBoard, hasMaintainedTab, TAB_MAINTAINER_REQUIRED } from './topic-board-repo.js'
 
 const SNAPSHOT_DEBOUNCE_MS = 500
 const RUNTIME_CONCURRENCY_LIMITS_META_KEY = 'runtime_concurrency_limits_json'
@@ -149,8 +149,8 @@ export interface ConfigRepoCollabTeamHooks {
 }
 
 export class TabDeletionConflict extends Error {
-  constructor() {
-    super('正在移除群标签页，未保存冲突的配置，请稍后重试')
+  constructor(message = '正在移除群标签页，未保存冲突的配置，请稍后重试') {
+    super(message)
   }
 }
 
@@ -386,6 +386,7 @@ export class ConfigRepo {
 
   deleteBot(id: string): boolean {
     const deleted = this.db.transaction(() => {
+      if (hasMaintainedTab(this.db, id)) throw new TabDeletionConflict(TAB_MAINTAINER_REQUIRED)
       const res = this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
       if (Number(res.changes) === 0) return false
       this.db.prepare('DELETE FROM groups WHERE bot_id = ?').run(id)
@@ -616,6 +617,7 @@ export class ConfigRepo {
 
   deleteGroup(botId: string, chatId: string): boolean {
     const existed = this.db.transaction(() => {
+      if (hasMaintainedTab(this.db, botId, chatId)) throw new TabDeletionConflict(TAB_MAINTAINER_REQUIRED)
       const res = this.db.prepare('DELETE FROM groups WHERE key = ?').run(buildGroupKey(botId, chatId))
       if (!Number(res.changes)) return false
       const nextBotId = this.findRemainingGroupBot(chatId)
