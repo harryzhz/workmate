@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { LarkBotTransport, LarkChatTab } from '@workmate/channel-lark'
+import { LarkBotTransport, type LarkChatTab } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { handleGroupCommand } from '../../cli/bin/commands/group-command.mjs'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
@@ -83,12 +83,14 @@ function fixture() {
         principalKind: 'owner', isCliAuthenticated: false,
       })
     }
-    function verify(code?: string, chat = chatId, cli = false) {
+    function verifyRequest(body: { confirmAbsent?: string; confirmDeleted?: string }, chat = chatId, cli = false) {
       return dispatchLarkApiRequest(ctx, manager as unknown as LarkBridgeManager, {
         method: 'POST', path: '/groups/' + botId + '/' + chat + '/topic-tab/verify',
-        body: { confirmAbsent: code }, principalKind: cli ? 'cli' : 'owner', isCliAuthenticated: cli,
+        body, principalKind: cli ? 'cli' : 'owner', isCliAuthenticated: cli,
       })
     }
+    const verify = (confirmAbsent?: string, chat = chatId, cli = false) => verifyRequest({ confirmAbsent }, chat, cli)
+    const verifyDeleted = (confirmDeleted: string) => verifyRequest({ confirmDeleted })
     async function command(args: string) {
       let message = ''
       await handleSlashCommand({ ...manager, ctx, topics } as unknown as SlashCommandHost, {
@@ -118,7 +120,7 @@ function fixture() {
       topics.dispose()
       store.close()
     }
-    return { store, board, manager, request, enable, verify, putGroup, changeBot, command, bind, mount, close }
+    return { store, board, manager, request, enable, verify, verifyDeleted, verifyRequest, putGroup, changeBot, command, bind, mount, close }
   }
   let app = start()
   app.bind(botId)
@@ -232,8 +234,12 @@ it.each(['group', 'bot'] as const)('rolls back %s deletion if a new Tab appears 
   expect(response.payload).toMatchObject({ error: expect.stringMatching(/标签页.*重试/) })
   expect(app.store.getBot(botId)).toBeDefined()
   expect(app.store.getGroup(botId, chatId)).toBeDefined()
-  expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBeDefined()
+  const url = app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl
+  expect(url).toBeDefined()
+  expect((await app.request(action)).status).toBe(409)
+  app.remote.set(chatId, { tabId: 'late', tabName: '任务看板', tabType: 'url', url })
   expect((await app.request(action)).status).toBe(200)
+  expect(app.remove).toHaveBeenLastCalledWith(chatId, ['late'])
 })
 
 it('queues disable behind a first creation even before the Tab ID is available', async () => {
@@ -482,7 +488,7 @@ it('routes CLI absence checks through the admin endpoint without replay or remot
     expect(path).toBe('/groups/primary/team/topic-tab/verify')
     expect(auth).toBe(headers)
     expect(opts.retryOnReload).toBe(false)
-    const response = await app.verify(body.confirmAbsent)
+    const response = await app.verifyRequest(body)
     expect(response.status).toBe(200)
     return response.payload
   })
@@ -492,6 +498,8 @@ it('routes CLI absence checks through the admin endpoint without replay or remot
     flags, apiRequest, adminHeaders: () => headers, printJson, readPipedStdin: async () => '',
   })
   await expect(run({ 'confirm-absent': true })).rejects.toThrow('用法')
+  await expect(run({ 'confirm-deleted': true })).rejects.toThrow('用法')
+  await expect(run({ 'confirm-deleted': 'a', 'confirm-absent': 'b' })).rejects.toThrow('用法')
   expect(apiRequest).not.toHaveBeenCalled()
   await run({})
   const { confirmationCode } = printJson.mock.calls[0]![0]
@@ -501,6 +509,14 @@ it('routes CLI absence checks through the admin endpoint without replay or remot
   expect(app.create).toHaveBeenCalledOnce()
   expect(app.remove).not.toHaveBeenCalled()
   expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
+  app.remove.mockImplementationOnce(async () => { app.remote.clear(); throw timeout })
+  expect((await app.request('disable')).status).toBe(409)
+  await run({})
+  const deletion = printJson.mock.calls.at(-1)![0]
+  expect(deletion).toMatchObject({ operation: 'delete', message: expect.stringContaining('--confirm-deleted') })
+  await run({ 'confirm-deleted': deletion.confirmationCode })
+  expect(app.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBeUndefined()
+  expect(app.remove).toHaveBeenCalledOnce()
 })
 
 describe('inherited Tab settings while closing', () => {
@@ -598,9 +614,9 @@ describe('confirmed creation and pending update recovery', () => {
     const app = await hiddenReceipt()
     const reboot = app.restart()
     const repo = reboot.store.topicBoardRepo
-    const saved = repo.pendingTabCreation(chatId)!
+    const saved = repo.pendingTabOperation(chatId)!
     expect(saved.receiptId).toBe('new')
-    const stale = { code: 'stale', botId, appId: 'app-primary', expiresAtMs: Date.now() + 600_000 }
+    const stale = { code: 'stale', operation: 'create' as const, botId, appId: 'app-primary', expiresAtMs: Date.now() + 600_000 }
     app.list.mockResolvedValue([])
     for (const code of [undefined, stale.code]) {
       repo.savePendingTab(chatId, { ...saved, verification: stale })
@@ -608,8 +624,8 @@ describe('confirmed creation and pending update recovery', () => {
       expect(response.status).toBe(409)
       expect(response.payload).toMatchObject({ ok: false, error: expect.stringContaining('回执') })
       expect(response.payload).not.toHaveProperty('confirmationCode')
-      expect(repo.pendingTabCreation(chatId)).toMatchObject({ receiptId: 'new' })
-      expect(repo.pendingTabCreation(chatId)?.verification).toBeUndefined()
+      expect(repo.pendingTabOperation(chatId)).toMatchObject({ receiptId: 'new' })
+      expect(repo.pendingTabOperation(chatId)?.verification).toBeUndefined()
     }
     expect((await reboot.board.syncChatTab(chatId, botId)).error).toContain('回执')
     expect(app.create).toHaveBeenCalledOnce()
@@ -621,12 +637,12 @@ describe('confirmed creation and pending update recovery', () => {
       expect(app.remove).toHaveBeenCalledWith(chatId, ['new'])
     }
     expect(app.create).toHaveBeenCalledOnce()
-    expect(repo.pendingTabCreation(chatId)).toBeUndefined()
+    expect(repo.pendingTabOperation(chatId)).toBeUndefined()
   })
 
   it('treats a legacy receipt ID alone as proof even with a previously issued confirmation', async () => {
     const app = await hiddenReceipt()
-    const verification = { code: 'old', botId, appId: 'app-primary', expiresAtMs: Date.now() + 600_000 }
+    const verification = { code: 'old', operation: 'create' as const, botId, appId: 'app-primary', expiresAtMs: Date.now() + 600_000 }
     const url = app.remote.get(chatId)!.url!
     app.store.topicBoardRepo.savePendingTab(chatId, { receiptId: 'new', url, verification })
     app.list.mockResolvedValue([])
@@ -635,7 +651,7 @@ describe('confirmed creation and pending update recovery', () => {
     expect((await reboot.verify()).payload).not.toHaveProperty('confirmationCode')
     expect((await reboot.board.syncChatTab(chatId, botId)).ok).toBe(false)
     expect(app.create).toHaveBeenCalledOnce()
-    expect(reboot.store.topicBoardRepo.pendingTabCreation(chatId)?.receiptId).toBe('new')
+    expect(reboot.store.topicBoardRepo.pendingTabOperation(chatId)?.receiptId).toBe('new')
   })
 
   it('keeps positive creation evidence when the API accepted a write but omitted its ID', async () => {
@@ -683,7 +699,7 @@ describe('confirmed creation and pending update recovery', () => {
       expect(app.create).toHaveBeenCalledOnce()
       expect(app.update).toHaveBeenCalledTimes(mode === 'timeout before update' ? 2 : 1)
       expect(app.remote.get(chatId)?.url).toBe(next.url)
-      expect(reboot.store.topicBoardRepo.pendingTabCreation(chatId)).toBeUndefined()
+      expect(reboot.store.topicBoardRepo.pendingTabOperation(chatId)).toBeUndefined()
     },
   )
 
@@ -726,4 +742,221 @@ describe('confirmed creation and pending update recovery', () => {
       expect(app.remove).not.toHaveBeenCalled()
     },
   )
+})
+
+describe('accepted but unreadable Tab creation', () => {
+  it.each(['multiple', 'malformed', 'bad ID'])('never treats a successful %s receipt as a lost request', async mode => {
+    const app = fixture()
+    app.create.mockImplementationOnce(async (chat, input) => {
+      const tab = { ...input, tabType: 'url', tabId: 'original' }
+      app.remote.set(chat, tab)
+      const raw = { tab_id: tab.tabId, tab_type: 'url', tab_content: { url: tab.url } }
+      const items = mode === 'multiple' ? [raw, { ...raw, tab_id: 'other' }]
+        : mode === 'malformed' ? [null] : [{ ...raw, tab_id: 42 }]
+      const create = async () => ({ code: 0, data: { chat_tabs: items } })
+      return LarkBotTransport.prototype.createChatTab.call(
+        { client: { im: { chatTab: { create } } } } as unknown as LarkBotTransport, chat, input,
+      )
+    })
+    const first = await app.board.syncChatTab(chatId, botId)
+    expect(first).toMatchObject({ ok: false, error: expect.stringContaining('创建成功') })
+    const reboot = app.restart()
+    app.list.mockResolvedValue([])
+    for (const code of [undefined, 'old']) {
+      expect((await reboot.verify(code)).status).toBe(409)
+      expect((await reboot.verifyDeleted(code ?? 'invalid')).status).toBe(409)
+      expect((await reboot.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    }
+    expect((await reboot.request('group')).status).toBe(409)
+    const original = app.remote.get(chatId)!
+    app.list.mockResolvedValueOnce([original, { ...original, tabId: 'other' }])
+    expect((await reboot.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    app.list.mockResolvedValue([original])
+    expect(await app.restart().board.syncChatTab(chatId, botId)).toMatchObject({ ok: true, tabId: original.tabId })
+    expect(app.create).toHaveBeenCalledOnce()
+    expect(app.remove).not.toHaveBeenCalled()
+  })
+})
+
+async function lostDelete(source: 'creation' | 'update' | 'synced', landed: boolean) {
+  const app = source === 'creation' ? await hiddenReceipt() : fixture()
+  if (source !== 'creation') expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
+  if (source === 'update') {
+    app.moveOrigin()
+    app.update.mockImplementationOnce(async (chat, input) => {
+      app.remote.set(chat, { ...input, tabType: 'url' })
+      throw timeout
+    })
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+  }
+  const target = app.remote.get(chatId)!
+  app.remove.mockImplementationOnce(async chat => {
+    if (landed) app.remote.delete(chat)
+    throw timeout
+  })
+  const close = await app.request('disable')
+  expect(close.status).toBe(409)
+  expect(close.payload).toMatchObject({ error: expect.stringContaining('verify-tab') })
+  expect(app.remove).toHaveBeenCalledWith(chatId, [target.tabId])
+  return { app, target }
+}
+
+describe.each(['creation', 'update', 'synced'] as const)('lost DELETE for %s', source => {
+  it.each(operations)('keeps the original target across an empty read and retries only that ID on %s', async action => {
+    const { app, target } = await lostDelete(source, false)
+    app.list.mockResolvedValueOnce([])
+    const reboot = app.restart()
+    expect((await reboot.request(action)).status).toBe(409)
+    expect(reboot.store.getGroup(botId, chatId)).toBeDefined()
+    expect(app.remote.get(chatId)).toEqual(target)
+    expect(app.remove).toHaveBeenCalledOnce()
+    expect((await reboot.verify()).status).toBe(409)
+    expect((await app.restart().request(action)).status).toBe(200)
+    expect(app.remove).toHaveBeenCalledTimes(2)
+    expect(app.remove).toHaveBeenLastCalledWith(chatId, [target.tabId])
+    expect(app.remote.size).toBe(0)
+  })
+
+  it.each(operations)('recovers an applied delete after two admin reads, then allows %s', async action => {
+    const { app } = await lostDelete(source, true)
+    const reboot = app.restart()
+    expect((await reboot.request(action)).status).toBe(409)
+    expect((await reboot.enable()).status).toBe(200)
+    expect((await reboot.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    expect(app.create).toHaveBeenCalledOnce()
+    expect((await reboot.verify(undefined, chatId, true)).status).toBe(403)
+    const check = await reboot.verify()
+    expect(check.payload).toMatchObject({ operation: 'delete', message: expect.stringContaining('--confirm-deleted') })
+    const { confirmationCode } = check.payload as { confirmationCode: string }
+    expect((await reboot.verify(confirmationCode)).status).toBe(409)
+    expect((await reboot.verifyDeleted(confirmationCode)).status).toBe(409)
+    const next = (await reboot.verify()).payload as { confirmationCode: string }
+    expect(next.confirmationCode).not.toBe(confirmationCode)
+    const after = app.restart()
+    expect((await after.verifyDeleted(next.confirmationCode)).status).toBe(200)
+    expect((await after.verifyDeleted(next.confirmationCode)).status).toBe(409)
+    expect((await after.request(action)).status).toBe(200)
+    expect(app.remove).toHaveBeenCalledOnce()
+    expect(app.remote.size).toBe(0)
+    if (action === 'disable') {
+      expect((await after.enable()).status).toBe(200)
+      expect((await after.board.syncChatTab(chatId, botId)).ok).toBe(true)
+      expect(app.remote.size).toBe(1)
+    } else {
+      expect(after.store.getGroup(botId, chatId)).toBeUndefined()
+    }
+  })
+})
+
+describe('Tab deletion target and verification boundaries', () => {
+  it.each(['same URL other ID', 'changed URL', 'foreign origin', 'other chat', 'non-url', 'duplicate', 'app'])(
+    'blocks a conflicting %s before initial deletion and after a lost reply', async fault => {
+      const app = fixture()
+      expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
+      const target = app.remote.get(chatId)!
+      const different = { ...target }
+      if (fault === 'same URL other ID') different.tabId = 'replacement'
+      if (fault === 'changed URL') different.url += '-changed'
+      if (fault === 'foreign origin') different.url = 'https://other.example.org'
+      if (fault === 'other chat') different.url = target.url!.replace('chat=team', 'chat=other')
+      if (fault === 'non-url') different.tabType = 'doc'
+      const visible = fault === 'duplicate' ? [target, { ...target, tabId: 'second' }] : [different]
+      const changeApp = (current: ReturnType<typeof app.restart>, appId: string) => {
+        current.store.upsertBot({ ...current.store.getBot(botId)!, larkAppId: appId })
+        app.getTransport.mockReturnValue({
+          ...app.transport, state: { ...app.transport.state, larkAppId: appId },
+        } as LarkBotTransport)
+      }
+      if (fault === 'app') changeApp(app, 'replacement')
+      app.list.mockResolvedValue(visible)
+      expect((await app.request('disable')).status).toBe(409)
+      expect(app.remove).not.toHaveBeenCalled()
+      changeApp(app, 'app-primary')
+      app.list.mockResolvedValueOnce([target])
+      app.remove.mockRejectedValueOnce(timeout)
+      expect((await app.request('disable')).status).toBe(409)
+      const reboot = app.restart()
+      app.list.mockResolvedValueOnce([])
+      const { confirmationCode } = (await reboot.verify()).payload as { confirmationCode: string }
+      expect(confirmationCode).toBeTruthy()
+      if (fault === 'app') changeApp(reboot, 'replacement')
+      expect((await reboot.verifyDeleted(confirmationCode)).status).toBe(409)
+      expect((await reboot.verify()).status).toBe(409)
+      expect((await reboot.request('group')).status).toBe(409)
+      expect(app.remove).toHaveBeenCalledOnce()
+      expect(app.remote.get(chatId)).toEqual(target)
+    },
+  )
+
+  it.each(['denied', 'visible', 'expired', 'retry', 'new check'])('invalidates a delete check after %s', async fault => {
+    const { app, target } = await lostDelete('synced', true)
+    const { confirmationCode } = (await app.verify()).payload as { confirmationCode: string }
+    expect(confirmationCode).toBeTruthy()
+    if (fault === 'visible') app.list.mockResolvedValueOnce([target])
+    if (fault === 'denied') app.list.mockRejectedValueOnce({ code: 99991672 })
+    if (fault === 'retry') expect((await app.request('disable')).status).toBe(409)
+    if (fault === 'new check') expect((await app.verify()).status).toBe(200)
+    const clock = fault === 'expired' ? vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 600_001) : undefined
+    try {
+      expect((await app.verifyDeleted(confirmationCode)).status).toBe(409)
+    } finally {
+      clock?.mockRestore()
+    }
+    expect((await app.restart().verifyDeleted(confirmationCode)).status).toBe(409)
+    expect(app.remove).toHaveBeenCalledOnce()
+  })
+
+  it('rejects mixed confirmations, cross-chat codes and codes issued for a different operation', async () => {
+    const { app } = await lostDelete('synced', true)
+    const { confirmationCode } = (await app.verify()).payload as { confirmationCode: string }
+    expect((await app.verifyRequest({ confirmAbsent: confirmationCode, confirmDeleted: confirmationCode })).status).toBe(400)
+    expect((await app.verifyRequest({ confirmDeleted: confirmationCode }, 'other')).status).toBe(409)
+    expect((await app.verifyDeleted(confirmationCode)).status).toBe(200)
+    await app.enable()
+    app.create.mockRejectedValueOnce(timeout)
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    const check = (await app.verify()).payload as { confirmationCode: string }
+    expect((await app.verifyDeleted(check.confirmationCode)).status).toBe(409)
+    expect((await app.verify(confirmationCode)).status).toBe(409)
+    expect((await app.request('group')).status).toBe(409)
+    expect(app.remove).toHaveBeenCalledOnce()
+  })
+
+  it('does not issue DELETE if the target cannot be persisted', async () => {
+    const app = fixture()
+    app.mount()
+    vi.spyOn(app.store.topicBoardRepo, 'savePendingTab').mockImplementationOnce(() => { throw new Error('storage failure') })
+    expect((await app.request('disable')).status).toBe(409)
+    expect(app.remove).not.toHaveBeenCalled()
+    expect(app.remote.size).toBe(1)
+    expect((await app.restart().request('disable')).status).toBe(200)
+    expect(app.remove).toHaveBeenCalledOnce()
+  })
+
+  it('does not mistake one empty list for deletion of a synced Tab, or allow a check before sending DELETE', async () => {
+    const app = fixture()
+    expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(true)
+    app.list.mockResolvedValueOnce([])
+    expect((await app.request('disable')).status).toBe(409)
+    expect((await app.restart().verify()).status).toBe(409)
+    expect(app.remove).not.toHaveBeenCalled()
+    expect((await app.restart().request('disable')).status).toBe(200)
+    expect(app.remove).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the Tab and Pin if a successor enables the Tab before a retry', async () => {
+    const { app, target } = await lostDelete('update', false)
+    const reboot = app.restart()
+    reboot.bind('peer', chatId, true, true)
+    reboot.store.topicBoardRepo.upsertBoard({ chatId, botId, boardMessageId: 'kept', pinnedMode: 'pin' })
+    expect((await reboot.request('disable')).status).toBe(200)
+    for (const action of ['group', 'bot'] as const) {
+      expect((await reboot.request(action)).status).toBe(409)
+      expect(reboot.store.getGroup(botId, chatId)).toBeDefined()
+    }
+    expect(app.remote.get(chatId)).toEqual(target)
+    expect(app.remove).toHaveBeenCalledOnce()
+    expect(app.unpin).not.toHaveBeenCalled()
+    expect(reboot.store.topicBoardRepo.getBoard(chatId)?.boardMessageId).toBe('kept')
+  })
 })

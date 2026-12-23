@@ -503,7 +503,7 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
               return ok({ ok: false, error: `未删除数字伙伴。${cleanup.error}，请重试`, warning }, 409)
             }
           }
-          const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId)
+          const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId, manager.store.topicBoardRepo)
           if (tabError) {
             return ok({ ok: false, error: `未删除数字伙伴。${tabError}，请重试`, warning }, 409)
           }

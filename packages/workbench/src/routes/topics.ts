@@ -196,11 +196,15 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
     handler: async ({ manager, params, request }) => {
       const botId = params.botId?.trim()
       const chatId = params.chatId?.trim()
-      const { confirmAbsent } = bodyRecord(request.body)
-      if (!botId || !chatId || (confirmAbsent !== undefined && typeof confirmAbsent !== 'string')) {
+      const { confirmAbsent, confirmDeleted } = bodyRecord(request.body)
+      const code = confirmAbsent !== undefined ? confirmAbsent : confirmDeleted
+      if (!botId || !chatId || (confirmAbsent !== undefined && confirmDeleted !== undefined) ||
+          (code !== undefined && (typeof code !== 'string' || !code.trim()))) {
         return ok({ ok: false, error: 'invalid_tab_verification_request' }, 400)
       }
-      const result = await manager.topicBoard.verifyTabCreation(chatId, botId, confirmAbsent)
+      const result = await manager.topicBoard.verifyTabOperation(chatId, botId, code === undefined ? undefined : {
+        operation: confirmAbsent !== undefined ? 'create' : 'delete', code: code.trim(),
+      })
       return ok(result, result.ok ? 200 : 409)
     },
   },

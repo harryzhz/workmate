@@ -1049,6 +1049,7 @@ export const CLI_COMMAND_SPECS = Object.freeze({
       'topic-chat-tab',
       'topic-chat-tab-mode',
       'confirm-absent',
+      'confirm-deleted',
       'signature-mode',
       'signature',
       'triage-mode',

@@ -107,8 +107,9 @@ export async function listLarkChatTabs(
   if (!cleanChat) return []
   const res = await client.im.chatTab.listTabs({ path: { chat_id: cleanChat } })
   assertOk(res, 'listChatTabs')
-  if (!Array.isArray(res?.data?.chat_tabs)) throw new Error('飞书未返回群标签页列表')
-  if (res.data.chat_tabs.some((tab) => tab.tab_type === 'url' && (!tab.tab_id?.trim() || !tab.tab_content?.url?.trim()))) {
+  if (res?.code !== 0 || !Array.isArray(res.data?.chat_tabs)) throw new Error('飞书未返回有效的群标签页列表')
+  if (res.data.chat_tabs.some(tab => !tab?.tab_type?.trim() ||
+      (tab.tab_type === 'url' && (!tab.tab_id?.trim() || !tab.tab_content?.url?.trim())))) {
     throw new Error('飞书返回的网页标签页信息不完整，请稍后重试')
   }
   return mapChatTabs(res.data.chat_tabs)
@@ -122,6 +123,9 @@ function urlTab(input: CreateLarkChatTabInput) {
     ...(input.isBuiltIn !== undefined ? { tab_config: { is_built_in: input.isBuiltIn } } : {}),
   }
 }
+
+// A successful request with an unusable receipt is never a failed creation.
+export class LarkTabReceiptError extends Error {}
 
 export async function createLarkChatTab(
   client: lark.Client,
@@ -140,10 +144,16 @@ export async function createLarkChatTab(
     data: { chat_tabs: [urlTab(input)] },
   })
   assertOk(res, 'createChatTab')
-  const matches = res?.data?.chat_tabs?.filter(t =>
-    t.tab_type === 'url' && t.tab_content?.url?.trim() === cleanUrl) ?? []
-  if (matches.length > 1) throw new Error('飞书创建回执包含多个匹配的标签页，请核对后重试')
-  return mapChatTab(matches[0])
+  if (res?.code !== 0) throw new Error('飞书未确认群标签页创建结果')
+  try {
+    const matches = res.data?.chat_tabs?.filter(t =>
+      t.tab_type === 'url' && t.tab_content?.url?.trim() === cleanUrl) ?? []
+    if (matches.length > 1) throw new LarkTabReceiptError('飞书创建成功，但回执包含多个匹配的标签页')
+    return mapChatTab(matches[0])
+  } catch (cause) {
+    if (cause instanceof LarkTabReceiptError) throw cause
+    throw new LarkTabReceiptError('飞书创建成功，但标签页回执格式异常', { cause })
+  }
 }
 
 export async function updateLarkChatTab(
@@ -176,10 +186,11 @@ export async function deleteLarkChatTabs(
 ): Promise<void> {
   const cleanChat = chatId.trim()
   const cleanIds = tabIds.map((id) => id.trim()).filter(Boolean)
-  if (!cleanChat || cleanIds.length === 0) return
+  if (!cleanChat || cleanIds.length === 0) throw new Error('chatId and tabIds are required')
   const res = await client.im.chatTab.deleteTabs({
     path: { chat_id: cleanChat },
     data: { tab_ids: cleanIds },
   })
   assertOk(res, 'deleteChatTabs')
+  if (res?.code !== 0) throw new Error('飞书未确认群标签页删除结果')
 }

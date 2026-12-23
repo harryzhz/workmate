@@ -3,18 +3,38 @@ import type { BridgeDatabase } from './database.js'
 export type TopicBoardPinnedMode = 'top_notice' | 'pin' | 'none'
 
 // Private operation state is separate from the confirmed Tab and Pin metadata.
-export interface PendingTabCreation {
+export interface TabActor {
+  readonly chatId: string
+  readonly botId: string
+  readonly appId: string
+}
+
+interface TabCheck {
+  readonly code: string
+  readonly operation: 'create' | 'delete'
+  readonly botId: string
+  readonly appId: string
+  readonly expiresAtMs: number
+}
+
+export type PendingTabOperation = {
   readonly url: string
+  readonly verification?: TabCheck
+} & ({
+  // Older create/update entries predate the operation and actor fields.
+  readonly operation?: 'create' | 'update'
+  readonly actor?: TabActor
   readonly receiptId?: string
   readonly accepted?: boolean
-  // An update can leave this exact ID at either its witnessed or requested URL.
   readonly updateUrl?: string
-  readonly verification?: {
-    readonly code: string
-    readonly botId: string
-    readonly appId: string
-    readonly expiresAtMs: number
-  }
+} | {
+  readonly operation: 'delete'
+  readonly actor: TabActor
+  readonly receiptId: string
+})
+
+function tabActorKey(chatId: string): string {
+  return 'topic_tab_actor:' + chatId
 }
 
 function pendingTabKey(chatId: string): string {
@@ -300,28 +320,40 @@ export class TopicBoardRepo {
     ).run(chatId, messageId)
   }
 
-  pendingTabCreation(chatId: string): PendingTabCreation | undefined {
+  // The Pin publisher can change independently of the app that verified the Tab.
+  tabActor(chatId: string): TabActor | undefined {
+    const raw = this.db.getMeta(tabActorKey(chatId))
+    return raw === undefined ? undefined : JSON.parse(raw) as TabActor
+  }
+
+  pendingTabOperation(chatId: string): PendingTabOperation | undefined {
     const raw = this.db.getMeta(pendingTabKey(chatId))
     if (raw === undefined) return undefined
-    const entry = JSON.parse(raw) as PendingTabCreation
-    if (!entry?.url || typeof entry.url !== 'string') throw new Error('群标签页创建记录不完整')
+    const entry = JSON.parse(raw) as PendingTabOperation
+    if (!entry?.url || typeof entry.url !== 'string' ||
+        (entry.operation === 'delete' && (!entry.receiptId || !entry.actor))) {
+      throw new Error('群标签页操作记录不完整')
+    }
     return entry
   }
 
   // Any new observation supersedes the prior admin check, even if this read fails.
-  takeTabCheck(chatId: string): PendingTabCreation | undefined {
-    const pending = this.pendingTabCreation(chatId)
+  takeTabCheck(chatId: string): PendingTabOperation | undefined {
+    const pending = this.pendingTabOperation(chatId)
     if (pending?.verification) this.savePendingTab(chatId, { ...pending, verification: undefined })
     return pending
   }
 
-  savePendingTab(chatId: string, entry: PendingTabCreation): void {
+  savePendingTab(chatId: string, entry: PendingTabOperation): void {
     this.db.setMeta(pendingTabKey(chatId), JSON.stringify(entry))
   }
 
-  beginTabWrite(chatId: string, botId: string, entry: PendingTabCreation): void {
+  beginTabWrite(chatId: string, botId: string, entry: PendingTabOperation): void {
     this.db.transaction(() => {
-      if (!entry.updateUrl && this.pendingTabCreation(chatId)) throw new Error('上次群标签页创建仍待核对')
+      const pending = this.pendingTabOperation(chatId)
+      if (pending && (entry.operation === 'create' || (pending.operation === 'delete' && entry.operation !== 'delete'))) {
+        throw new Error('上次群标签页操作仍待核对')
+      }
       const previous = this.getBoard(chatId)
       if (!previous?.chatTabId && !previous?.chatTabUrl) {
         this.upsertBoard({ chatId, botId, chatTabUrl: entry.url })
@@ -330,7 +362,7 @@ export class TopicBoardRepo {
     })
   }
 
-  observePendingTab(chatId: string, pending: PendingTabCreation, tabId: string): void {
+  observePendingTab(chatId: string, pending: PendingTabOperation, tabId: string): void {
     if (pending.receiptId) return
     this.savePendingTab(chatId, { ...pending, receiptId: tabId, verification: undefined })
   }
@@ -340,10 +372,14 @@ export class TopicBoardRepo {
     else this.clearBoardTab(chatId)
   }
 
-  private finishTabOperation(input: UpsertChatTopicBoardInput): ChatTopicBoardRecord | undefined {
+  private finishTabOperation(input: UpsertChatTopicBoardInput, actor?: TabActor): ChatTopicBoardRecord | undefined {
     return this.db.transaction(() => {
       const board = this.upsertBoard(input)
-      if (board) this.db.deleteMeta(pendingTabKey(board.chatId))
+      if (board) {
+        this.db.deleteMeta(pendingTabKey(board.chatId))
+        if (actor) this.db.setMeta(tabActorKey(board.chatId), JSON.stringify(actor))
+        else this.db.deleteMeta(tabActorKey(board.chatId))
+      }
       return board
     })
   }
@@ -352,6 +388,7 @@ export class TopicBoardRepo {
     rawChatId: string,
     input: {
       readonly botId: string
+      readonly appId?: string
       readonly chatTabId: string
       readonly chatTabUrl: string
       readonly lastSyncedAtMs?: number
@@ -368,7 +405,7 @@ export class TopicBoardRepo {
       lastSyncedAtMs: input.lastSyncedAtMs ?? nowMs,
       lastError: input.lastError === undefined ? null : input.lastError,
       updatedAtMs: nowMs,
-    })
+    }, input.appId ? { chatId: rawChatId.trim(), botId: input.botId, appId: input.appId } : undefined)
   }
 
   clearBoardMessage(

@@ -23,7 +23,9 @@ import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
 import { inspectChatTopicSurfaceState } from './topic-surface-state.js'
 import { BOARD_TICKET_DOMAIN } from './topic-board-viewer.js'
-import { createBoardTab, findBoardTab, pendingTabMessage, verifyMissingTab } from './topic-tab-reconciliation.js'
+import {
+  checkTabActor, createBoardTab, findBoardTab, pendingTabMessage, PENDING_DELETE, verifyMissingTab, type TabConfirmation,
+} from './topic-tab-reconciliation.js'
 import type { TopicChangeEvent, TopicService } from './topic-service.js'
 
 export const DEFAULT_BOARD_DEBOUNCE_MS = 2_000
@@ -891,6 +893,9 @@ export class TopicBoardService {
       if (unavailable) return unavailable
       const repo = this.host.store.topicBoardRepo
       const pending = repo.takeTabCheck(chatId)
+      const actor = { chatId, botId: ownerBotId, appId: transport.state.larkAppId }
+      checkTabActor(pending?.actor, actor)
+      if (pending?.operation === 'delete') return { ok: false, error: PENDING_DELETE }
       const tabs = await transport.listChatTabs(chatId)
       const blocked = interrupted()
       if (blocked) return blocked
@@ -907,12 +912,12 @@ export class TopicBoardService {
         action = matched ? 'updated' : 'created'
         if (matched?.url) {
           repo.beginTabWrite(chatId, ownerBotId, {
-            url: matched.url, receiptId: matched.tabId, updateUrl: target.url,
+            operation: 'update', actor, url: matched.url, receiptId: matched.tabId, updateUrl: target.url,
           })
         }
         const receipt = matched
           ? await transport.updateChatTab(chatId, { ...target, tabId: matched.tabId })
-          : await createBoardTab(repo, transport, chatId, ownerBotId, target)
+          : await createBoardTab(repo, transport, actor, target)
         const stopped = interrupted()
         if (stopped) return stopped
         // A successful write alone doesn't confirm the client's opening mode.
@@ -920,7 +925,7 @@ export class TopicBoardService {
         const changed = interrupted()
         if (changed) return changed
         const id = matched?.tabId ?? receipt?.tabId
-        const write = repo.pendingTabCreation(chatId)
+        const write = repo.pendingTabOperation(chatId)
         tab = findBoardTab(confirmed, chatId, origin, saved, write)
         if (!tab && write) return { ok: false, error: pendingTabMessage(write) }
         if (id && tab?.tabId !== id) throw new Error('飞书未确认原标签页 ID，请核对后重试')
@@ -930,7 +935,7 @@ export class TopicBoardService {
         throw new Error('飞书未确认原群标签页的内嵌配置，请稍后重试 /tasks tab')
       }
       const board = repo.updateBoardTab(chatId, {
-        botId: ownerBotId, chatTabId: tab.tabId, chatTabUrl: tab.url,
+        botId: ownerBotId, appId: actor.appId, chatTabId: tab.tabId, chatTabUrl: tab.url,
         lastSyncedAtMs: nowMs, lastError: null, updatedAtMs: nowMs,
       })
       return { ok: true, action, tabId: tab.tabId, url: tab.url, board }
@@ -947,11 +952,11 @@ export class TopicBoardService {
     return this.closingTabs.has(chatId)
   }
 
-  verifyTabCreation(chatId: string, botId: string, confirmAbsent?: string) {
+  verifyTabOperation(chatId: string, botId: string, confirm?: TabConfirmation) {
     return this.enqueueChatTask(chatId, botId, async () => {
       const repo = this.host.store.topicBoardRepo
       const pending = repo.takeTabCheck(chatId)
-      if (!pending) return { ok: false, error: '本群没有待核对的标签页创建记录' }
+      if (!pending) return { ok: false, error: '本群没有待核对的标签页操作' }
       const transport = this.host.getTransport(botId)
       if (!transport || !this.host.store.getGroup(botId, chatId)) {
         return { ok: false, error: '请使用本群已绑定且在线的数字伙伴核对' }
@@ -960,15 +965,19 @@ export class TopicBoardService {
       const unavailable = this.interruptedWrite(writer)
       if (unavailable) return unavailable
       try {
+        const actor = { chatId, botId, appId: transport.state.larkAppId }
+        checkTabActor(pending.actor, actor)
         const tabs = await transport.listChatTabs(chatId)
         const blocked = this.interruptedWrite(writer)
         if (blocked) return blocked
+        checkTabActor(actor, { chatId, botId, appId: transport.state.larkAppId })
         const found = findBoardTab(tabs, chatId, this.host.getAdvertisedWebOrigin(), repo.getBoard(chatId), pending)
         if (found) {
+          if (pending.operation === 'delete') return { ok: false, error: '原标签仍可见，请重试关闭或解绑，不能确认已删除' }
           repo.observePendingTab(chatId, pending, found.tabId)
           return { ok: false, error: '群标签页已经可见，请重试同步或清理，不可确认未创建' }
         }
-        return verifyMissingTab(repo, chatId, botId, transport.state.larkAppId, pending, this.nowMs(), confirmAbsent)
+        return verifyMissingTab(repo, actor, pending, this.nowMs(), confirm)
       } catch (err) {
         return { ok: false, error: `群标签页核对失败：${formatBoardOperationError(err)}` }
       }
@@ -997,46 +1006,55 @@ export class TopicBoardService {
   ): Promise<TopicChatTabSyncResult> {
     const repo = this.host.store.topicBoardRepo
     const existing = repo.getBoard(chatId)
-    const previous = existing?.botId ? this.host.getTransport(existing.botId) : undefined
-    const transport = previous ?? this.host.getTransport(ownerBotId)
+    const pending = repo.takeTabCheck(chatId)
+    if (!pending && !existing?.chatTabId && !existing?.chatTabUrl) return { ok: true, action: 'removed', board: existing }
+    const expected = pending?.actor ?? repo.tabActor(chatId)
+    const botId = expected?.botId ?? (existing?.botId && this.host.getTransport(existing.botId) ? existing.botId : ownerBotId)
+    const transport = this.host.getTransport(botId)
+    if (!transport) {
+      return { ok: false, code: 'transport_offline', error: '原飞书连接不可用，尚未移除群标签页，请稍后重试' }
+    }
+    const writer = { chatId, botId, transport }
     const nowMs = this.nowMs()
-    if (!transport && (existing?.chatTabId || existing?.chatTabUrl)) {
-      return { ok: false, code: 'transport_offline', error: '飞书连接不可用，尚未移除群标签页，请稍后重试' }
-    }
-    if (transport) {
-      try {
-        const writer = { chatId, botId: previous && existing ? existing.botId : ownerBotId, transport }
-        const unavailable = this.interruptedWrite(writer)
-        if (unavailable) return unavailable
-        const pending = repo.takeTabCheck(chatId)
-        const tabs = await transport.listChatTabs(chatId)
-        const blocked = this.interruptedWrite(writer)
-        if (blocked) return blocked
-        const excluded = typeof intent === 'symbol' ? fallbackBotId : undefined
-        if (intent && inspectChatTopicSurfaceState(this.host.store, chatId, excluded).anyChatTabEnabled) {
-          return { ok: true, action: 'unchanged', board: existing }
+    try {
+      const unavailable = this.interruptedWrite(writer)
+      if (unavailable) return unavailable
+      const actor = { chatId, botId, appId: transport.state.larkAppId }
+      checkTabActor(expected, actor)
+      const tabs = await transport.listChatTabs(chatId)
+      const blocked = this.interruptedWrite(writer)
+      if (blocked) return blocked
+      checkTabActor(actor, { chatId, botId, appId: transport.state.larkAppId })
+      const excluded = intent === 'if-unused' ? undefined : fallbackBotId
+      if (inspectChatTopicSurfaceState(this.host.store, chatId, excluded).anyChatTabEnabled) {
+        if (typeof intent === 'symbol' && pending?.actor?.botId === fallbackBotId) {
+          return { ok: false, error: pendingTabMessage(pending) }
         }
-        const tab = findBoardTab(tabs, chatId, this.host.getAdvertisedWebOrigin(), existing, pending)
-        if (!tab && pending) return { ok: false, error: pendingTabMessage(pending) }
-        if (tab) {
-          if (pending) repo.observePendingTab(chatId, pending, tab.tabId)
-          const release = this.host.store.configRepo.reserveTabDeletion(chatId)
-          try {
-            await transport.deleteChatTabs(chatId, [tab.tabId])
-          } finally {
-            release()
-          }
-          const interrupted = this.interruptedWrite(writer)
-          if (interrupted) return interrupted
-        }
-      } catch (err) {
-        const error = `移除飞书群顶栏标签页失败：${formatBoardOperationError(err)}`
-        repo.recordError(chatId, ownerBotId, error, nowMs)
-        return { ok: false, code: 'lark_api_error', error }
+        return { ok: true, action: 'unchanged', board: existing }
       }
+      const target = pending ?? (existing?.chatTabUrl ? { url: existing.chatTabUrl, receiptId: existing.chatTabId } : undefined)
+      const tab = findBoardTab(tabs, chatId, this.host.getAdvertisedWebOrigin(), existing, target)
+      if (!target || !tab?.url) {
+        const error = pending ? pendingTabMessage(pending) : '未核实原群标签页的 ID 和地址，已保留目标。请等原标签可见后重试'
+        return { ok: false, error }
+      }
+      const release = this.host.store.configRepo.reserveTabDeletion(chatId)
+      try {
+        repo.beginTabWrite(chatId, botId, { operation: 'delete', actor, receiptId: tab.tabId, url: tab.url })
+        await transport.deleteChatTabs(chatId, [tab.tabId])
+      } finally {
+        release()
+      }
+      const interrupted = this.interruptedWrite(writer)
+      if (interrupted) return interrupted
+      const board = repo.clearBoardTab(chatId, { botId: ownerBotId, lastError: null, updatedAtMs: nowMs })
+      return { ok: true, action: 'removed', board }
+    } catch (err) {
+      const hint = repo.pendingTabOperation(chatId)?.operation === 'delete' ? '。' + PENDING_DELETE : ''
+      const error = `移除飞书群顶栏标签页失败：${formatBoardOperationError(err)}${hint}`
+      repo.recordError(chatId, ownerBotId, error, nowMs)
+      return { ok: false, code: 'lark_api_error', error }
     }
-    const board = repo.clearBoardTab(chatId, { botId: ownerBotId, lastError: null, updatedAtMs: nowMs })
-    return { ok: true, action: 'removed', ...(board ? { board } : {}) }
   }
 
   /**

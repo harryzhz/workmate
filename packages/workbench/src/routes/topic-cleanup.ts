@@ -1,5 +1,6 @@
-import type { ChatTopicBoardRecord } from '../storage/topic-board-repo.js'
+import type { ChatTopicBoardRecord, TopicBoardRepo } from '../storage/topic-board-repo.js'
 import { formatBoardOperationError, type TopicBoardService } from '../topics/topic-board-service.js'
+import { pendingTabMessage } from '../topics/topic-tab-reconciliation.js'
 import type { ChatTopicSurfaceState } from '../topics/topic-surface-state.js'
 
 /** Disabling or deleting a binding only cleans up a recorded Tab with no successor. */
@@ -8,8 +9,15 @@ export async function removeUnusedChatTab(
   board: ChatTopicBoardRecord | undefined,
   remaining: ChatTopicSurfaceState,
   botId: string,
+  unbinding?: TopicBoardRepo,
 ): Promise<string | undefined> {
-  if (remaining.anyChatTabEnabled || (!board?.chatTabId && !board?.chatTabUrl)) return
+  if (!board?.chatTabId && !board?.chatTabUrl) return
+  if (remaining.anyChatTabEnabled) {
+    // Keep the original binding available for verification even if a successor arrived.
+    const pending = unbinding?.pendingTabOperation(board.chatId)
+    if (pending?.actor?.botId === botId) return pendingTabMessage(pending)
+    return
+  }
   if (!service?.removeChatTab) return '看板服务不可用，群标签页尚未清理'
   try {
     const result = await service.removeChatTab(board.chatId, botId, 'if-unused')

@@ -181,7 +181,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
         if (cleanup && !cleanup.ok) {
           return ok({ ok: false, error: `未解绑群聊。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
         }
-        const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId)
+        const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId, manager.store.topicBoardRepo)
         if (tabError) {
           return ok({ ok: false, error: `未解绑群聊。${tabError}，请重试`, warning: cleanup?.warning }, 409)
         }

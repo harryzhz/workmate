@@ -148,6 +148,7 @@ export {
   type LarkSdkErrorRecord,
   type LarkSdkLoggerAdapter,
 } from './lark-logger.js'
+export { LarkTabReceiptError } from './lark-chat-surface.js'
 export {
   LarkBotTransport,
   MAX_SDK_ERRORS,
