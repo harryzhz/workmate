@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { BridgeDatabase } from './database.js'
 
 export type TopicBoardPinnedMode = 'top_notice' | 'pin' | 'none'
@@ -11,6 +12,7 @@ export interface TabActor {
 
 export interface TabCheck extends TabActor {
   readonly code: string
+  readonly outstanding?: readonly string[]
   readonly operation: 'create' | 'delete' | 'external-delete' | 'legacy-external-delete' | 'update-external-delete'
   readonly confirmedUrl?: string
   readonly updateUrl?: string
@@ -35,10 +37,33 @@ export type PendingTabOperation = {
   readonly receiptId: string
 })
 
-export type TabTarget = PendingTabOperation
+export type TabUpdate = {
+  readonly operation: 'update'
+  readonly actor: TabActor
+  readonly receiptId: string
+  readonly url: string
+  readonly updateUrl: string
+  readonly confirmedUrl?: string
+}
+
+export type TabTarget = { readonly outstanding?: readonly string[] } & (PendingTabOperation
   | { operation: 'confirmed'; actor: TabActor; receiptId: string; url: string }
-  | { operation: 'confirmed-update'; actor: TabActor; receiptId: string; url: string; updateUrl: string; confirmedUrl: string }
-  | { operation: 'legacy'; actor?: undefined; receiptId?: string; url: string }
+  | { operation: 'confirmed-update'; actor: TabActor; receiptId: string; url: string; updateUrl: string; confirmedUrl: string; accepted?: boolean }
+  | { operation: 'legacy'; actor?: undefined; receiptId?: string; url: string })
+
+export const MAX_OUTSTANDING_TAB_UPDATES = 16
+
+export function tabUpdateDigest(actor: TabActor, tabId: string, url: string): string {
+  return createHash('sha256').update(JSON.stringify([actor.chatId, actor.botId, actor.appId, tabId, url])).digest('hex')
+}
+
+function tabUpdatesKey(chatId: string): string {
+  return 'topic_tab_updates:' + chatId
+}
+
+function patchErrorKey(chatId: string): string {
+  return 'topic_patch_error:' + chatId
+}
 
 function tabCheckKey(chatId: string): string {
   return 'topic_tab_check:' + chatId
@@ -49,7 +74,9 @@ function tabErrorKey(chatId: string): string {
 }
 
 // Keep the card's error independent. Older readers still see the Tab error if it is the only one.
-const boardColumns = `*, (SELECT value FROM kv_meta WHERE key = '${tabErrorKey('')}' || chat_topic_boards.chat_id) AS tab_error`
+const boardColumns = `*,
+  (SELECT value FROM kv_meta WHERE key = '${tabErrorKey('')}' || chat_topic_boards.chat_id) AS tab_error,
+  (SELECT value FROM kv_meta WHERE key = '${patchErrorKey('')}' || chat_topic_boards.chat_id) AS patch_error`
 
 function tabActorKey(chatId: string): string {
   return 'topic_tab_actor:' + chatId
@@ -116,6 +143,7 @@ interface ChatTopicBoardRow {
   readonly last_synced_at_ms: number | null
   readonly last_error: string | null
   readonly tab_error: string | null
+  readonly patch_error: string | null
   readonly updated_at_ms: number
 }
 
@@ -125,7 +153,7 @@ function normalizePinnedMode(raw: string | undefined): TopicBoardPinnedMode {
 }
 
 function hydrateBoardRow(row: ChatTopicBoardRow): ChatTopicBoardRecord {
-  const lastError = row.last_error ?? row.tab_error
+  const lastError = row.patch_error ?? row.last_error ?? row.tab_error
   return {
     chatId: row.chat_id,
     botId: row.bot_id,
@@ -175,6 +203,8 @@ export function deleteClearedBoard(db: BridgeDatabase, chatId: string): boolean 
   ).run(chatId, chatId, pendingTabKey(chatId))
   if (Number(deleted.changes)) {
     db.deleteMeta(tabErrorKey(chatId))
+    db.deleteMeta(tabUpdatesKey(chatId))
+    db.deleteMeta(patchErrorKey(chatId))
     return true
   }
   if (db.prepare('SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ? LIMIT 1').get(chatId)) {
@@ -218,6 +248,12 @@ export class TopicBoardRepo {
     return row.board_sender_app_id === appId ? 'verified' : 'different'
   }
 
+  recordPatchError(chatId: string, messageId: string, botId: string, appId: string, error: string): void {
+    if (this.boardSenderStatus(chatId, messageId, botId, appId) !== 'different') {
+      this.db.setMeta(patchErrorKey(chatId), error)
+    }
+  }
+
   // A late acknowledgement must never confirm the identity of a replacement card.
   recordSuccessfulPatch(
     chatId: string,
@@ -226,12 +262,16 @@ export class TopicBoardRepo {
     appId: string,
     nowMs: number,
   ): ChatTopicBoardRecord | undefined {
-    const updated = this.db.prepare(
-      `UPDATE chat_topic_boards SET board_sender_app_id = ?, last_synced_at_ms = ?, updated_at_ms = ?
-       WHERE chat_id = ? AND board_message_id = ? AND board_sender_bot_id = ?
-         AND (board_sender_app_id IS NULL OR board_sender_app_id = ?)`,
-    ).run(appId, nowMs, nowMs, chatId, messageId, botId, appId)
-    return Number(updated.changes) ? this.getBoard(chatId) : undefined
+    return this.db.transaction(() => {
+      const updated = this.db.prepare(
+        `UPDATE chat_topic_boards SET board_sender_app_id = ?, last_synced_at_ms = ?, updated_at_ms = ?
+         WHERE chat_id = ? AND board_message_id = ? AND board_sender_bot_id = ?
+           AND (board_sender_app_id IS NULL OR board_sender_app_id = ?)`,
+      ).run(appId, nowMs, nowMs, chatId, messageId, botId, appId)
+      if (!Number(updated.changes)) return undefined
+      this.db.deleteMeta(patchErrorKey(chatId))
+      return this.getBoard(chatId)
+    })
   }
 
   listBoards(rawBotId?: string, options?: { includeBoundGroups: boolean }): ChatTopicBoardRecord[] {
@@ -303,6 +343,7 @@ export class TopicBoardRepo {
         boardMessageId ? input.senderAppId ?? null : null,
         input.lastError !== undefined ? 1 : 0,
       )
+    if (existing?.boardMessageId !== (boardMessageId ?? undefined)) this.db.deleteMeta(patchErrorKey(chatId))
     return this.getBoard(chatId)
   }
 
@@ -399,7 +440,57 @@ export class TopicBoardRepo {
     this.db.setMeta(pendingTabKey(chatId), JSON.stringify(entry))
   }
 
-  beginTabWrite(chatId: string, botId: string, entry: PendingTabOperation): void {
+  outstandingTabUpdates(chatId: string): string[] {
+    const raw = this.db.getMeta(tabUpdatesKey(chatId))
+    if (raw === undefined) return []
+    const values: unknown = JSON.parse(raw)
+    if (!Array.isArray(values) || values.length > MAX_OUTSTANDING_TAB_UPDATES ||
+        values.some(value => typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value))) {
+      throw new Error('群标签页未决更新记录不完整，请核对后重试')
+    }
+    return values
+  }
+
+  private saveOutstanding(chatId: string, values: readonly string[]): void {
+    if (values.length > MAX_OUTSTANDING_TAB_UPDATES) throw new Error('群标签页未决更新记录超出上限')
+    if (values.length) this.db.setMeta(tabUpdatesKey(chatId), JSON.stringify(values))
+    else this.db.deleteMeta(tabUpdatesKey(chatId))
+  }
+
+  // Reserve before dispatch. Unknown outcomes survive a restart, even if another write succeeds.
+  beginTabUpdate(entry: TabUpdate, outstanding: readonly string[]): (outcome: 'accepted' | 'rejected') => void {
+    const { actor, receiptId, updateUrl } = entry
+    const { chatId, botId } = actor
+    const next = [...outstanding, tabUpdateDigest(actor, receiptId, updateUrl)]
+    if (next.length > MAX_OUTSTANDING_TAB_UPDATES) {
+      throw new Error('群标签页未决更新已达上限，请等待原请求生效后重试同步，或核实原标签后关闭')
+    }
+    const previous = this.db.transaction(() => {
+      const pending = this.pendingTabOperation(chatId)
+      const before = this.outstandingTabUpdates(chatId)
+      this.beginTabWrite(chatId, botId, entry, next)
+      return { pending, before }
+    })
+    return outcome => this.db.transaction(() => {
+      if (this.db.getMeta(pendingTabKey(chatId)) !== JSON.stringify(entry) ||
+          this.db.getMeta(tabUpdatesKey(chatId)) !== JSON.stringify(next)) {
+        throw new Error('群标签页更新目标已变更，请重新核对')
+      }
+      if (outcome === 'accepted') {
+        // The exact receipt settles this request, but the live configuration still needs a list read.
+        this.savePendingTab(chatId, { ...entry, accepted: true })
+        this.saveOutstanding(chatId, outstanding)
+        return
+      }
+      if (previous.pending) this.savePendingTab(chatId, previous.pending)
+      else this.db.deleteMeta(pendingTabKey(chatId))
+      this.saveOutstanding(chatId, previous.before)
+    })
+  }
+
+  beginTabWrite(
+    chatId: string, botId: string, entry: PendingTabOperation, outstanding?: readonly string[],
+  ): void {
     this.db.transaction(() => {
       const pending = this.pendingTabOperation(chatId)
       if ((entry.operation === 'create' && (pending || this.tabActor(chatId))) ||
@@ -411,6 +502,7 @@ export class TopicBoardRepo {
         this.upsertBoard({ chatId, botId, chatTabUrl: entry.url })
       }
       this.db.deleteMeta(tabCheckKey(chatId))
+      if (outstanding) this.saveOutstanding(chatId, outstanding)
       this.savePendingTab(chatId, entry)
     })
   }
@@ -425,13 +517,16 @@ export class TopicBoardRepo {
     else this.clearBoardTab(chatId)
   }
 
-  private finishTabOperation(input: UpsertChatTopicBoardInput, actor?: TabActor): ChatTopicBoardRecord | undefined {
+  private finishTabOperation(
+    input: UpsertChatTopicBoardInput, actor?: TabActor, outstanding: readonly string[] = [],
+  ): ChatTopicBoardRecord | undefined {
     return this.db.transaction(() => {
       const key = tabErrorKey(input.chatId.trim())
       if (input.lastError) this.db.setMeta(key, input.lastError)
       else this.db.deleteMeta(key)
       const board = this.upsertBoard({ ...input, lastError: undefined })
       if (board) {
+        this.saveOutstanding(board.chatId, outstanding)
         this.db.deleteMeta(pendingTabKey(board.chatId))
         this.db.deleteMeta(tabCheckKey(board.chatId))
         if (actor) this.db.setMeta(tabActorKey(board.chatId), JSON.stringify(actor))
@@ -448,6 +543,7 @@ export class TopicBoardRepo {
       readonly appId?: string
       readonly chatTabId: string
       readonly chatTabUrl: string
+      readonly outstanding?: readonly string[]
       readonly lastSyncedAtMs?: number
       readonly lastError?: string | null
       readonly updatedAtMs?: number
@@ -462,7 +558,7 @@ export class TopicBoardRepo {
       lastSyncedAtMs: input.lastSyncedAtMs ?? nowMs,
       lastError: input.lastError === undefined ? null : input.lastError,
       updatedAtMs: nowMs,
-    }, input.appId ? { chatId: rawChatId.trim(), botId: input.botId, appId: input.appId } : undefined)
+    }, input.appId ? { chatId: rawChatId.trim(), botId: input.botId, appId: input.appId } : undefined, input.outstanding)
   }
 
   clearBoardMessage(

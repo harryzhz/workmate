@@ -24,8 +24,8 @@ import type { LarkBridgeStore } from '../store.js'
 import { inspectChatTopicSurfaceState } from './topic-surface-state.js'
 import { BOARD_TICKET_DOMAIN } from './topic-board-viewer.js'
 import {
-  checkTabActor, checkTabTarget, confirmedAddress, createBoardTab, findBoardTab, missingTabMessage, PENDING_DELETE,
-  readTabTarget, updateAddress, verifyMissingTab, type TabConfirmation,
+  checkTabActor, checkTabTarget, createBoardTab, findBoardTab, missingTabMessage, PENDING_DELETE,
+  readTabTarget, remainingUpdates, updateAddress, updateRemoteBoardTab, verifyMissingTab, type TabConfirmation,
 } from './topic-tab-reconciliation.js'
 import type { TopicChangeEvent, TopicService } from './topic-service.js'
 
@@ -548,7 +548,7 @@ export class TopicBoardService {
         const recoverLegacy = options.ensurePin && sender === 'unknown' && code === '230027'
         if (!invalidCard && !recoverLegacy) {
           const error = `更新原卡片失败（${formatBoardOperationError(err)}），已保留原卡，请稍后重试`
-          repo.recordError(chatId, ownerBot.id, error, nowMs)
+          repo.recordPatchError(chatId, existing.boardMessageId, ownerBot.id, senderAppId, error)
           return { ok: false, error }
         }
       }
@@ -637,7 +637,8 @@ export class TopicBoardService {
       if (!origin || isLoopbackOrigin(origin)) return
       const freshTarget = this.host.buildPublicBoardUrl(origin, chatId)
       if (!freshTarget) return
-      if (!explicit && !updateAddress(pending) && this.isBoardTabUrlFresh(board.chatTabUrl, freshTarget, chatId, this.nowMs())) return
+      if (!explicit && !updateAddress(pending) && !repo.outstandingTabUpdates(chatId).length &&
+          this.isBoardTabUrlFresh(board.chatTabUrl, freshTarget, chatId, this.nowMs())) return
       const result = await this.performSyncChatTab(chatId, botId, 'refresh')
       if (!result.ok) this.host.ctx.logger?.warn?.(`[workmate][topic-board] auto-renew chat tab failed: ${result.error}`)
     } catch (err) {
@@ -963,34 +964,31 @@ export class TopicBoardService {
     checkTabTarget(repo, actor, original)
     const matched = findBoardTab(tabs, chatId, origin, original)
     if (original && !matched) return { ok: false, error: missingTabMessage(original) }
-    const fresh = matched?.url && this.isBoardTabUrlFresh(matched.url, url, chatId, nowMs)
     const updateUrl = updateAddress(original)
+    // A superseded write may have landed late. Always restore the current destination.
+    const late = original && matched?.url !== original.url && matched?.url !== updateUrl
+    const fresh = !late && matched?.url && this.isBoardTabUrlFresh(matched.url, url, chatId, nowMs)
     const retryUrl = updateUrl && this.isBoardTabUrlFresh(updateUrl, url, chatId, nowMs) ? updateUrl : url
     const target = { tabName: DEFAULT_CHAT_TAB_NAME, url: fresh ? matched.url : retryUrl, isBuiltIn: true }
     let action: TopicChatTabSyncResult['action'] = 'unchanged'
     let tab = matched
+    let evidence = original
     if (!matched || !fresh || matched.tabName !== target.tabName || !matched.isBuiltIn) {
       action = matched ? 'updated' : 'created'
-      if (matched?.url) {
-        repo.beginTabWrite(chatId, ownerBotId, {
-          operation: 'update', actor, url: matched.url, receiptId: matched.tabId, updateUrl: target.url,
-          confirmedUrl: confirmedAddress(original),
-        })
-      }
       const receipt = matched
-        ? await transport.updateChatTab(chatId, { ...target, tabId: matched.tabId })
+        ? await updateRemoteBoardTab(repo, transport, actor, original, matched, target)
         : await createBoardTab(repo, transport, actor, target)
       const stopped = interrupted()
       if (stopped) return stopped
       // A successful write alone doesn't confirm the client's opening mode.
-      const write = readTabTarget(repo, chatId)
+      evidence = readTabTarget(repo, chatId)
       const confirmed = await transport.listChatTabs(chatId)
       const changed = interrupted()
       if (changed) return changed
       const id = matched?.tabId ?? receipt?.tabId
-      checkTabTarget(repo, actor, write)
-      tab = findBoardTab(confirmed, chatId, origin, write)
-      if (!tab && write) return { ok: false, error: missingTabMessage(write) }
+      checkTabTarget(repo, actor, evidence)
+      tab = findBoardTab(confirmed, chatId, origin, evidence)
+      if (!tab && evidence) return { ok: false, error: missingTabMessage(evidence) }
       if (id && tab?.tabId !== id) throw new Error('飞书未确认原标签页 ID，请核对后重试')
     }
     if (!tab?.tabId || tab.tabType !== 'url' || tab.url !== target.url ||
@@ -999,6 +997,7 @@ export class TopicBoardService {
     }
     const board = repo.updateBoardTab(chatId, {
       botId: ownerBotId, appId: actor.appId, chatTabId: tab.tabId, chatTabUrl: tab.url,
+      outstanding: remainingUpdates(evidence, tab.url, action === 'updated'),
       lastSyncedAtMs: nowMs, lastError: null, updatedAtMs: nowMs,
     })
     return { ok: true, action, tabId: tab.tabId, url: tab.url, board }
@@ -1105,7 +1104,7 @@ export class TopicBoardService {
       const deletion = { operation: 'delete' as const, actor, receiptId: tab.tabId, url: tab.url }
       const release = this.host.store.configRepo.reserveTabDeletion(chatId)
       try {
-        repo.beginTabWrite(chatId, botId, deletion)
+        repo.beginTabWrite(chatId, botId, deletion, target.outstanding)
         await transport.deleteChatTabs(chatId, [tab.tabId])
       } finally {
         release()
@@ -1113,7 +1112,7 @@ export class TopicBoardService {
       const interrupted = this.interruptedWrite(writer)
       if (interrupted) return interrupted
       checkTabActor(actor, { chatId, botId, appId: transport.state.larkAppId })
-      checkTabTarget(repo, actor, deletion)
+      checkTabTarget(repo, actor, { ...deletion, outstanding: target.outstanding })
       const board = repo.clearBoardTab(chatId, { botId: ownerBotId, lastError: null, updatedAtMs: nowMs })
       return { ok: true, action: 'removed', board }
     } catch (err) {

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { describeLarkApiError, LarkTabReceiptError, type LarkBotTransport, type LarkChatTab } from '@workmate/channel-lark'
-import type { TabActor, TabCheck, TabTarget, TopicBoardRepo } from '../storage/topic-board-repo.js'
+import { tabUpdateDigest, type TabActor, type TabCheck, type TabTarget, type TabUpdate, type TopicBoardRepo } from '../storage/topic-board-repo.js'
 import { WORKMATE_CHAT_BOARD_PATH } from './topic-board-viewer.js'
 
 const PENDING_CREATE =
@@ -54,6 +54,18 @@ function boardLink(url: string | undefined, chatId: string): URL | undefined {
 
 // A completed write still owns its exact Tab. Only first discovery may choose by origin.
 export function readTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget | undefined {
+  const target = storedTabTarget(repo, chatId)
+  if (!target?.actor || !target.receiptId) return target
+  const outstanding = repo.outstandingTabUpdates(chatId)
+  // Before the ledger existed, only the in-flight request itself was persisted.
+  if (!outstanding.length && (target.operation === 'confirmed-update' || target.operation === 'update') &&
+      !target.accepted && target.updateUrl) {
+    outstanding.push(tabUpdateDigest(target.actor, target.receiptId, target.updateUrl))
+  }
+  return outstanding.length ? { ...target, outstanding } : target
+}
+
+function storedTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget | undefined {
   const pending = repo.pendingTabOperation(chatId)
   const actor = repo.tabActor(chatId)
   if (pending) {
@@ -67,7 +79,7 @@ export function readTabTarget(repo: TopicBoardRepo, chatId: string): TabTarget |
           boardLink(confirmedUrl, chatId) && boardLink(pending.url, chatId) && boardLink(pending.updateUrl, chatId)) {
         return {
           operation: 'confirmed-update', actor, receiptId: pending.receiptId,
-          confirmedUrl, url: pending.url, updateUrl: pending.updateUrl,
+          confirmedUrl, url: pending.url, updateUrl: pending.updateUrl, accepted: pending.accepted,
         }
       }
     }
@@ -95,7 +107,7 @@ export function checkTabTarget(repo: TopicBoardRepo, actor: TabActor, target?: T
       (current.confirmedUrl !== undefined || repo.getBoard(actor.chatId)?.chatTabId !== current.receiptId)) {
     throw new Error('待更新的群标签页与已确认的原目标不符，请核对后重试')
   }
-  if (current?.operation !== target?.operation || current?.url !== target?.url ||
+  if (!sameUpdates(current, target) || current?.operation !== target?.operation || current?.url !== target?.url ||
       current?.receiptId !== target?.receiptId || current?.actor?.appId !== target?.actor?.appId ||
       confirmedAddress(current) !== confirmedAddress(target) || updateAddress(current) !== updateAddress(target) ||
       (current && target && verificationOperation(current) !== verificationOperation(target))) {
@@ -114,11 +126,30 @@ export function updateAddress(target?: TabTarget): string | undefined {
   return target && 'updateUrl' in target ? target.updateUrl : undefined
 }
 
+function sameUpdates(a?: TabTarget | TabCheck, b?: TabTarget): boolean {
+  return JSON.stringify(a?.outstanding) === JSON.stringify(b?.outstanding)
+}
+
+function outstandingIndex(target: TabTarget | undefined, url: string): number {
+  if (!target?.actor || !target.receiptId || !target.outstanding) return -1
+  return target.outstanding.indexOf(tabUpdateDigest(target.actor, target.receiptId, url))
+}
+
+// Seeing an unchanged URL repeatedly is not evidence for multiple timed-out requests.
+export function remainingUpdates(target: TabTarget | undefined, observed: string, written = false): readonly string[] {
+  const updates = target?.outstanding ?? []
+  if (!written && observed === target?.url) return updates
+  if (target && 'accepted' in target && target.accepted && observed === updateAddress(target)) return updates
+  const index = outstandingIndex(target, observed)
+  return index < 0 ? updates : updates.filter((_, i) => i !== index)
+}
+
 export function findBoardTab(
   tabs: readonly LarkChatTab[], chatId: string, origin: string, target?: TabTarget,
 ): LarkChatTab | undefined {
   const currentOrigin = URL.parse(origin)?.origin
-  const expectedUrl = (url?: string) => Boolean(url && target && (url === target.url || url === updateAddress(target)))
+  const expectedUrl = (url?: string) => Boolean(url && target &&
+    (url === target.url || url === updateAddress(target) || outstandingIndex(target, url) >= 0))
   const candidates = tabs.filter(tab => {
     if (tab.tabType !== 'url') return false
     const link = boardLink(tab.url, chatId)
@@ -135,6 +166,28 @@ export function findBoardTab(
     throw new Error('群标签页与上次写入目标不符，请核对后重试')
   }
   return tab
+}
+
+export async function updateRemoteBoardTab(
+  repo: TopicBoardRepo, transport: LarkBotTransport, actor: TabActor, original: TabTarget | undefined,
+  matched: LarkChatTab, target: { tabName: string; url: string; isBuiltIn: boolean },
+): Promise<LarkChatTab | undefined> {
+  if (!matched.url) throw new Error('原群标签页地址不完整')
+  const entry: TabUpdate = {
+    operation: 'update', actor, url: matched.url, receiptId: matched.tabId,
+    updateUrl: target.url, confirmedUrl: confirmedAddress(original),
+  }
+  const settle = repo.beginTabUpdate(entry, remainingUpdates(original, matched.url))
+  let receipt: LarkChatTab | undefined
+  try {
+    receipt = await transport.updateChatTab(actor.chatId, { ...target, tabId: matched.tabId })
+  } catch (err) {
+    // An explicit permission rejection cannot produce a delayed write.
+    if (describeLarkApiError(err).code === '99991672') settle('rejected')
+    throw err
+  }
+  if (receipt?.tabId === matched.tabId && receipt.url === target.url) settle('accepted')
+  return receipt
 }
 
 export async function createBoardTab(
@@ -176,7 +229,8 @@ export function verifyMissingTab(
     const code = randomBytes(6).toString('hex')
     repo.saveTabCheck({
       ...actor, code, operation, url: target.url, receiptId: target.receiptId,
-      confirmedUrl: confirmedAddress(target), updateUrl: updateAddress(target), expiresAtMs: nowMs + 600_000,
+      confirmedUrl: confirmedAddress(target), updateUrl: updateAddress(target),
+      outstanding: target.outstanding, expiresAtMs: nowMs + 600_000,
     })
     const message = {
       'legacy-external-delete': '旧版记录未保存原飞书应用，无法核实历史应用。请管理员确认本群旧标签已手动删除，10 分钟内用同一伙伴和应用加 --confirm-deleted 及确认码重查。只清除本地记录。',
@@ -188,7 +242,7 @@ export function verifyMissingTab(
     return { ok: true, operation, confirmationCode: code, message: message[operation] }
   }
   const confirmation = operation === 'create' ? 'create' : 'delete'
-  if (!check || confirm.operation !== confirmation || check.operation !== operation || check.code !== confirm.code ||
+  if (!check || !sameUpdates(check, target) || confirm.operation !== confirmation || check.operation !== operation || check.code !== confirm.code ||
       check.expiresAtMs <= nowMs || check.botId !== actor.botId || check.appId !== actor.appId ||
       check.chatId !== actor.chatId || check.confirmedUrl !== confirmedAddress(target) ||
       check.updateUrl !== updateAddress(target) ||
