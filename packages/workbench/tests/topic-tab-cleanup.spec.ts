@@ -34,7 +34,7 @@ function fixture() {
     remote.set(chat, tab)
     return tab
   })
-  const update = vi.fn(async (chat: string, input: { tabId: string; url: string; tabName: string; isBuiltIn: boolean }) => {
+  const update = vi.fn(async (chat: string, input: { tabId: string; url: string; tabName: string; isBuiltIn: boolean }): Promise<LarkChatTab | undefined> => {
     const tab = { ...input, tabType: 'url' }
     remote.set(chat, tab)
     return tab
@@ -2258,4 +2258,236 @@ describe('same-address Tab upgrade readback across restarts', () => {
     expect((await next.board.syncChatTab(chatId, botId)).action).toBe('unchanged')
     expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
   })
+})
+
+describe('different-address Tab arrival and configuration readback', () => {
+  const cap = MAX_OUTSTANDING_TAB_UPDATES
+  const destination = 'https://current.example.org'
+
+  async function pendingMoves(count = cap, repeated = false) {
+    const { app, target } = await confirmedTab()
+    for (let i = 0; i < count; i++) {
+      app.moveOrigin('https://stage-' + (repeated ? 0 : i) + '.example.org')
+      app.update.mockRejectedValueOnce(timeout)
+      expect((await app.board.syncChatTab(chatId, botId)).ok).toBe(false)
+    }
+    expect(app.update).toHaveBeenCalledTimes(count)
+    const moves = app.update.mock.calls.map(([, input]) => ({ ...input, tabType: 'url' }))
+    if (repeated) expect(new Set(moves.map(tab => tab.url)).size).toBe(1)
+    app.moveOrigin(destination)
+    const sync = () => app.restart().board.syncChatTab(chatId, botId)
+    return { app, target, moves, sync }
+  }
+
+  it.each([
+    ['first renamed', 0], ['middle renamed', 7], ['last external', cap - 1], ['missing mode', 0],
+    ['one missing read', 0], ['below cap', 0], ['repeated URL', 0], ['rotate key', 0],
+  ] as const)('settles one exact move before repairing the original ID, %s', async (mode, index) => {
+    const count = mode === 'below cap' ? cap - 1 : cap
+    const { app, target, moves, sync } = await pendingMoves(count, mode === 'repeated URL')
+    const landed = moves[index]!
+    const missing = { ...landed, isBuiltIn: undefined }
+    const current = mode === 'last external' ? { ...landed, isBuiltIn: false } :
+      mode === 'missing mode' ? missing : { ...landed, tabName: '外部改名' }
+    app.remote.set(chatId, current)
+    const sameOrigin = mode === 'rotate key'
+    if (sameOrigin) {
+      app.moveOrigin(new URL(landed.url).origin)
+      app.store.rotateViewerTicketSecret()
+      expect(app.viewer.verifyTicket(chatId, new URL(landed.url).searchParams.get('ticket')!)).toBe(false)
+    }
+    expect((await app.verify()).status).toBe(409)
+    expect(app.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count)
+    expect(app.update).toHaveBeenCalledTimes(count)
+    if (mode === 'one missing read') app.list.mockResolvedValueOnce([missing])
+    const result = await sync()
+    expect(result).toMatchObject({ ok: true, tabId: target.tabId, action: 'updated' })
+    expect(new URL(result.url!).origin).toBe(sameOrigin ? new URL(landed.url).origin : destination)
+    const next = app.restart()
+    expect(next.viewer.verifyTicket(chatId, new URL(result.url!).searchParams.get('ticket')!)).toBe(true)
+    expect(next.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count - 1)
+    expect(app.remote.get(chatId)).toMatchObject({ ...target, url: result.url })
+    expect((await sync()).action).toBe('unchanged')
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count - 1)
+    expect(app.update).toHaveBeenCalledTimes(count + 1)
+    expect(app.create).toHaveBeenCalledOnce()
+    expect(app.remove).not.toHaveBeenCalled()
+  })
+
+  it.each(['renamed', 'external', 'missing', 'denied'])('does not report success when the final read is %s', async mode => {
+    const { app, target, moves, sync } = await pendingMoves()
+    app.remote.set(chatId, { ...moves[0]!, tabName: '外部改名' })
+    app.list.mockResolvedValueOnce([app.remote.get(chatId)!]).mockImplementationOnce(async () => {
+      if (mode === 'denied') throw { code: 99991672 }
+      const live = app.remote.get(chatId)!
+      if (mode === 'renamed') return [{ ...live, tabName: '外部改名' }]
+      return [{ ...live, isBuiltIn: mode === 'external' ? false : undefined }]
+    })
+    expect((await sync()).ok).toBe(false)
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+    const repo = app.restart().store.topicBoardRepo
+    expect(repo.getBoard(chatId)?.chatTabUrl).toBe(target.url)
+    expect(repo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    expect(await sync()).toMatchObject({ ok: true, tabId: target.tabId, action: 'unchanged' })
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+  })
+
+  it.each(['earliest', 'latest', 'same destination', 'after confirmation'])(
+    'retains exactly one observation through a refused repair for %s', async mode => {
+      const confirmed = mode === 'after confirmation'
+      const count = confirmed ? cap - 1 : cap
+      const { app, moves, sync } = await pendingMoves(count, mode === 'same destination')
+      if (confirmed) {
+        expect((await sync()).ok).toBe(true)
+        app.moveOrigin('https://another.example.org')
+      }
+      const landed = moves[mode === 'latest' ? count - 1 : 0]!
+      app.remote.set(chatId, { ...landed, isBuiltIn: false })
+      for (let i = 0; i < 2; i++) {
+        app.update.mockRejectedValueOnce({ code: 99991672 })
+        expect(await sync()).toMatchObject({ ok: false, error: expect.stringContaining('99991672') })
+        expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count - 1)
+      }
+      expect(await sync()).toMatchObject({ ok: true, tabId: landed.tabId, action: 'updated' })
+      expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count - 1)
+      app.remote.set(chatId, moves[1]!)
+      expect(await sync()).toMatchObject({ ok: true, tabId: landed.tabId, action: 'updated' })
+      expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(count - 2)
+      expect(app.create).toHaveBeenCalledOnce()
+    },
+  )
+
+  it.each([false, true])('never consumes the same read again after a repair timeout, applied=%s', async applied => {
+    const { app, moves, sync } = await pendingMoves(cap, true)
+    app.remote.set(chatId, { ...moves[0]!, isBuiltIn: false })
+    app.update.mockImplementationOnce(async (chat, input) => {
+      if (applied) app.remote.set(chat, { ...input, tabType: 'url' })
+      throw timeout
+    })
+    expect((await sync()).ok).toBe(false)
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap)
+    if (!applied) {
+      expect(await sync()).toMatchObject({ ok: false, error: expect.stringContaining('上限') })
+      app.remote.set(chatId, { ...app.update.mock.calls.at(-1)![1], tabType: 'url' })
+    }
+    expect((await sync()).action).toBe('unchanged')
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+  })
+
+  it.each(['success', 'denied', 'timeout'])('separates arrival from a same-URL repair with %s', async mode => {
+    const { app, moves, sync } = await pendingMoves(cap, true)
+    const arrived = moves[0]!
+    app.remote.set(chatId, { ...arrived, tabName: '外部改名' })
+    app.moveOrigin(new URL(arrived.url).origin)
+    if (mode === 'denied') app.update.mockRejectedValueOnce({ code: 99991672 })
+    if (mode === 'timeout') app.update.mockRejectedValueOnce(timeout)
+    expect((await sync()).ok).toBe(mode === 'success')
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+    expect(app.update.mock.calls.at(-1)![1].url).toBe(arrived.url)
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(mode === 'timeout' ? cap : cap - 1)
+    if (mode === 'timeout') {
+      expect(await sync()).toMatchObject({ ok: false, error: expect.stringContaining('上限') })
+      app.remote.set(chatId, arrived)
+    }
+    expect(await sync()).toMatchObject({ ok: true, tabId: arrived.tabId, url: arrived.url })
+    expect((await sync()).action).toBe('unchanged')
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    expect(app.update).toHaveBeenCalledTimes(mode === 'denied' ? cap + 2 : cap + 1)
+  })
+
+  it('does not debit an identical earlier attempt after an exact but incomplete move receipt', async () => {
+    const { app, moves, sync } = await pendingMoves(cap - 1, true)
+    app.moveOrigin(new URL(moves[0]!.url).origin)
+    app.update.mockImplementationOnce(async (chat, input) => {
+      const landed = { ...input, tabType: 'url', isBuiltIn: false }
+      app.remote.set(chat, landed)
+      return landed
+    })
+    expect((await sync()).ok).toBe(false)
+    expect(app.remote.get(chatId)?.url).toBe(moves[0]!.url)
+    app.moveOrigin(destination)
+    expect((await sync()).action).toBe('updated')
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+  })
+
+  it.each(['missing mode', 'changed name', 'external'])('counts an observed move without a receipt on %s readback', async mode => {
+    const { app, target, moves, sync } = await pendingMoves(cap - 1)
+    app.update.mockImplementationOnce(async (chat, input) => {
+      app.remote.set(chat, { ...input, tabType: 'url' })
+      return undefined
+    })
+    app.list.mockResolvedValueOnce([target]).mockImplementationOnce(async () => {
+      const live = app.remote.get(chatId)!
+      if (mode === 'changed name') return [{ ...live, tabName: '外部改名' }]
+      return [{ ...live, isBuiltIn: mode === 'external' ? false : undefined }]
+    })
+    expect(await sync()).toMatchObject({ ok: false, error: expect.stringContaining('内嵌') })
+    const repo = app.restart().store.topicBoardRepo
+    expect(repo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    expect(repo.getBoard(chatId)?.chatTabUrl).toBe(target.url)
+    expect((await sync()).action).toBe('unchanged')
+    expect(app.update).toHaveBeenCalledTimes(cap)
+    app.remote.set(chatId, moves[0]!)
+    expect((await sync()).action).toBe('updated')
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 2)
+  })
+
+  it('requires complete configuration even if the list consistently omits the opening mode', async () => {
+    const { app, target, moves, sync } = await pendingMoves()
+    app.remote.set(chatId, moves[0]!)
+    const list = app.list.getMockImplementation()!
+    app.list.mockImplementation(async () => [{ ...app.remote.get(chatId)!, isBuiltIn: undefined }])
+    for (let i = 0; i < 2; i++) {
+      expect(await sync()).toMatchObject({ ok: false, error: expect.stringContaining('内嵌') })
+      const repo = app.restart().store.topicBoardRepo
+      expect(repo.getBoard(chatId)?.chatTabUrl).toBe(target.url)
+      expect(repo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+    }
+    app.list.mockImplementation(list)
+    expect(await sync()).toMatchObject({ ok: true, action: 'unchanged', tabId: target.tabId })
+    expect(app.update).toHaveBeenCalledTimes(cap + 2)
+  })
+
+  it('retains the observed earlier address but never trusts the refused destination', async () => {
+    const { app, target, moves, sync } = await pendingMoves()
+    const arrived = { ...moves[0]!, isBuiltIn: false }
+    app.remote.set(chatId, arrived)
+    app.update.mockRejectedValueOnce({ code: 99991672 })
+    expect(await sync()).toMatchObject({ ok: false, error: expect.stringContaining('99991672') })
+    app.remote.set(chatId, { ...app.update.mock.calls.at(-1)![1], tabType: 'url' })
+    expect((await sync()).ok).toBe(false)
+    expect(app.update).toHaveBeenCalledTimes(cap + 1)
+    app.remote.set(chatId, arrived)
+    expect(await sync()).toMatchObject({ ok: true, action: 'updated', tabId: target.tabId })
+    expect(app.restart().store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap - 1)
+  })
+
+  it.each(['wrong ID', 'other app', 'wrong URL', 'wrong type', 'duplicate', 'not applied', 'read denied'])(
+    'cannot release a slot or recreate the Tab on %s', async fault => {
+      const { app, target, moves, sync } = await pendingMoves()
+      const live = { ...moves[0]!, tabName: '外部改名' }
+      if (fault === 'wrong ID') live.tabId = 'other'
+      if (fault === 'wrong URL') live.url += '&extra=1'
+      if (fault === 'wrong type') live.tabType = 'doc'
+      if (fault === 'duplicate') app.list.mockResolvedValue([live, { ...live, tabId: 'copy' }])
+      if (fault === 'not applied') live.url = target.url!
+      if (fault === 'read denied') app.list.mockRejectedValue({ code: 99991672 })
+      if (fault === 'other app') {
+        app.store.upsertBot({ ...app.store.getBot(botId)!, larkAppId: 'other' })
+        Object.assign(app.transport.state, { larkAppId: 'other' })
+      }
+      app.remote.set(chatId, live)
+      expect((await sync()).ok).toBe(false)
+      const current = app.restart()
+      expect((await current.verify()).status).toBe(409)
+      expect(current.store.topicBoardRepo.outstandingTabUpdates(chatId)).toHaveLength(cap)
+      expect(current.store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBe(target.url)
+      expect(app.update).toHaveBeenCalledTimes(cap)
+      expect(app.create).toHaveBeenCalledOnce()
+      expect(app.remove).not.toHaveBeenCalled()
+    },
+  )
 })

@@ -462,6 +462,15 @@ export class TopicBoardRepo {
     else this.db.deleteMeta(tabUpdatesKey(chatId))
   }
 
+  // Persist the observed address separately from the last fully confirmed configuration.
+  recordTabArrival(entry: TabUpdate, outstanding: readonly string[]): void {
+    const { chatId } = entry.actor
+    this.db.transaction(() => {
+      this.savePendingTab(chatId, entry)
+      this.saveOutstanding(chatId, outstanding)
+    })
+  }
+
   // Reserve before dispatch. Unknown outcomes survive a restart, even if another write succeeds.
   beginTabUpdate(entry: TabUpdate, outstanding: readonly string[]): (outcome: 'accepted' | 'rejected') => void {
     const { actor, receiptId, updateUrl } = entry
@@ -472,14 +481,8 @@ export class TopicBoardRepo {
     }
     const previous = this.db.transaction(() => {
       const pending = this.pendingTabOperation(chatId)
-      const before = this.outstandingTabUpdates(chatId)
       this.beginTabWrite(chatId, botId, entry, next)
-      // A rejection rolls back this dispatch, never the prior write proven by its preflight read.
-      if (pending?.operation === 'update' && outstanding.length < before.length) {
-        if (pending.updateUrl === entry.url) return { pending: { ...pending, accepted: true }, before: outstanding }
-        if (pending.url === entry.url) return { pending: { ...pending, inlineUpgradeName: undefined }, before: outstanding }
-      }
-      return { pending, before }
+      return pending
     })
     return outcome => this.db.transaction(() => {
       if (this.db.getMeta(pendingTabKey(chatId)) !== JSON.stringify(entry) ||
@@ -489,12 +492,12 @@ export class TopicBoardRepo {
       if (outcome === 'accepted') {
         // The exact receipt settles this request, but the live configuration still needs a list read.
         this.savePendingTab(chatId, { ...entry, accepted: true })
-        this.saveOutstanding(chatId, outstanding)
-        return
+      } else if (previous) {
+        this.savePendingTab(chatId, previous)
+      } else {
+        this.db.deleteMeta(pendingTabKey(chatId))
       }
-      if (previous.pending) this.savePendingTab(chatId, previous.pending)
-      else this.db.deleteMeta(pendingTabKey(chatId))
-      this.saveOutstanding(chatId, previous.before)
+      this.saveOutstanding(chatId, outstanding)
     })
   }
 

@@ -160,12 +160,33 @@ function unresolvedUpgrade(target: TabTarget | undefined, tab: LarkChatTab): str
 // Both the preflight read and final readback can prove one transition, never all identical retries.
 export function remainingUpdates(target: TabTarget | undefined, tab: LarkChatTab, name: string): readonly string[] {
   const updates = target?.outstanding ?? []
-  if (!updates.length || !tab.url || tab.tabId !== target?.receiptId || !matchesInlineTab(tab, name)) return updates
+  if (!updates.length || tab.tabType !== 'url' || !tab.url || tab.tabId !== target?.receiptId) return updates
+  // A different dispatched URL proves arrival even if the tab was renamed or its opening mode changed.
   if (tab.url === target.url) {
-    if (unresolvedUpgrade(target, tab) !== name) return updates
+    if (unresolvedUpgrade(target, tab) !== name || !matchesInlineTab(tab, name)) return updates
   } else if (tab.url === updateAddress(target) && updateEvidence(target)?.accepted) return updates
   const index = outstandingIndex(target, tab.url)
   return index < 0 ? updates : updates.filter((_, i) => i !== index)
+}
+
+// A later repair may be refused. Keep the address we actually saw, not its proposed replacement.
+export function recordTabArrival(
+  repo: TopicBoardRepo, target: TabTarget | undefined, tab: LarkChatTab, name: string,
+): readonly string[] {
+  const outstanding = remainingUpdates(target, tab, name)
+  if (!target?.actor || !target.outstanding || outstanding.length === target.outstanding.length || !tab.url) {
+    return outstanding
+  }
+  const requested = updateAddress(target)
+  const latest = tab.url === requested
+  const proof = updateEvidence(target)
+  repo.recordTabArrival({
+    operation: 'update', actor: target.actor, receiptId: tab.tabId, confirmedUrl: confirmedAddress(target),
+    url: latest ? target.url : tab.url, updateUrl: requested ?? tab.url,
+    accepted: !requested || latest || proof?.accepted,
+    inlineUpgradeName: latest ? proof?.inlineUpgradeName : undefined,
+  }, outstanding)
+  return outstanding
 }
 
 export function findBoardTab(
@@ -205,7 +226,8 @@ export async function updateRemoteBoardTab(
     updateUrl: target.url, confirmedUrl: confirmedAddress(original),
     ...(upgrade ? { inlineUpgradeName: target.tabName } : {}),
   }
-  const settle = repo.beginTabUpdate(entry, remainingUpdates(original, matched, target.tabName))
+  const outstanding = recordTabArrival(repo, original, matched, target.tabName)
+  const settle = repo.beginTabUpdate(entry, outstanding)
   let receipt: LarkChatTab | undefined
   try {
     receipt = await transport.updateChatTab(actor.chatId, { ...target, tabId: matched.tabId })

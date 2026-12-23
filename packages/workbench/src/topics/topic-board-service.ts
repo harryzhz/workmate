@@ -25,7 +25,7 @@ import { inspectChatTopicSurfaceState } from './topic-surface-state.js'
 import { BOARD_TICKET_DOMAIN } from './topic-board-viewer.js'
 import {
   checkTabActor, checkTabTarget, createBoardTab, findBoardTab, matchesInlineTab, missingTabMessage, PENDING_DELETE,
-  readTabTarget, remainingUpdates, updateAddress, updateRemoteBoardTab, verifyMissingTab, type TabConfirmation,
+  readTabTarget, recordTabArrival, remainingUpdates, updateAddress, updateRemoteBoardTab, verifyMissingTab, type TabConfirmation,
 } from './topic-tab-reconciliation.js'
 import type { TopicChangeEvent, TopicService } from './topic-service.js'
 
@@ -1001,6 +1001,7 @@ export class TopicBoardService {
       if (id && tab?.tabId !== id) throw new Error('飞书未确认原标签页 ID，请核对后重试')
     }
     if (!tab?.tabId || tab.url !== target.url || !matchesInlineTab(tab, target.tabName)) {
+      if (tab) recordTabArrival(repo, evidence, tab, target.tabName)
       throw new Error('飞书未确认原群标签页的内嵌配置，请稍后重试 /tasks tab')
     }
     const board = repo.updateBoardTab(chatId, {
