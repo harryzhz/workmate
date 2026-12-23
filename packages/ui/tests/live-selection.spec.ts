@@ -12,7 +12,9 @@ it('hands a preview to its own revision once, isolating retries, interrupted run
   const root = createRoot(document.querySelector('main')!)
   const plan = { v: 1 as const, scope: 'ab12ab12ab12ab12', at: '14:24', backlog: 1800000,
     perGroup: 500, inflow: 3000, minutes: 20, groups: 10, cap: null }
-  const answer = { plan, history: [] }
+  const answer: SelectionProps['answer'] = { plan, history: [
+    { source: 'user', at: '14:10', backlog: 540000, inflow: 3000, written: 1500 },
+  ] }
   let current: ReturnType<typeof useSelection>
   function Panel(props: SelectionProps) {
     current = useSelection(props)
@@ -34,6 +36,8 @@ it('hands a preview to its own revision once, isolating retries, interrupted run
     expect(await mount(5, 'direct-final')).toEqual(initial)
     expect(await mount(3, undefined, 'another')).toEqual(initial)
     expect(await mount(3, undefined, 'example', 2)).toEqual(initial)
+    // Withdrawing all evidence in the same attempt leaves the edited forecast and draft intact.
+    answer.history = []
     expect(await mount(3, 'final')).toEqual(edited)
     expect(await mount(3, 'revision')).toEqual(initial)
     expect(await mount(3, 'final')).toEqual(edited)

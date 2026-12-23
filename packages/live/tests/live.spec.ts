@@ -88,6 +88,56 @@ describe('Live proposal boundary', () => {
     expect(readLiveAnswer(raw, '今天实测' + first + '以下为模拟数据。' + second)?.history).toEqual([verified])
   })
 
+  describe('withdrawals within a single user turn', () => {
+    const initial = { ...plan, at: '11:35' }
+    const candidates = [20, 21, 22, 23, 24].map(minute => ({
+      at: '11:' + minute, backlog: 34000 + minute * 100, inflow: 30, written: 10,
+    }))
+    const raw = text + '\n' + fence(initial) + '\n' + fence(candidates, 'history')
+    const first = '今天实测 11:20 积压36000条、流入30条/秒、写入10条/秒。'
+    const last = '今天实测 11:22 积压36200条、流入30条/秒、写入10条/秒。'
+    const mixed = first + '以下为模拟数据。\n11:21 积压36100、流入30、写入10。' + last
+    const fresh = '今天实测 11:24 积压36400条、流入30条/秒、写入10条/秒。'
+    const all = '以上所有记录均为演练数据，不是实测。'
+
+    it.each([
+      ['', [20, 22]],
+      [all, []],
+      ['以上全部作废。', []],
+      ['只撤回 11:20 的采样，其他保持。', [22]],
+      ['撤回11：22。', [20]],
+      ['撤回11:20。\n其他保持。', [22]],
+      ['这组和之前的组全部作废。', []],
+      ['其中一组是演练数据。', []],
+      ['上面的 11:20 是模拟值。', [22]],
+      ['仅最后一组是演练数据。', [20]],
+      ['仅刚才这组不实。', [20]],
+      ['下面一组模拟。11:23 积压36300、流入30、写入10。', [20, 22]],
+      ['有一组要撤回。', []],
+      ['请撤回11:2的记录。', []],
+      [all + '请估算。历史采样为' + last.replace('今天实测', ''), []],
+      [all + '\n' + fresh, [24]],
+      [fresh + '仅刚才这组不实。', [20, 22]],
+      [fresh + '\n以上全部作废。', []],
+      ['撤回11:20。\n' + fresh + '只撤回11:22。', [24]],
+    ] as const)('resolves the scope of “%s” with every candidate present', (suffix, expected) => {
+      const history = expected.map(minute => ({ ...candidates[minute - 20], source: 'user' }))
+      expect(readLiveAnswer(raw, '起点 11:35。' + mixed + '\n' + suffix)).toEqual({ plan: initial, history })
+    })
+
+    it('withdraws a clock across groups without letting the candidate resolve a conflict', () => {
+      const conflict = first.replace('36000', '36001')
+      for (const input of [mixed + conflict, conflict + mixed, mixed + conflict + '只撤回11:20。']) {
+        expect(readLiveAnswer(raw, input)?.history.map(p => p.at)).toEqual(['11:22'])
+      }
+      expect(readLiveAnswer(raw, mixed + conflict + '仅最后一组作废。')?.history.map(p => p.at))
+        .toEqual(['11:20', '11:22'])
+      expect(readLiveAnswer(raw, mixed + all + first)?.history.map(p => p.at)).toEqual(['11:20'])
+      expect(readLiveAnswer(raw, mixed + '速率单位为条/分钟。' + all +
+        fresh.replaceAll('条/秒', ''))?.history).toEqual([])
+    })
+  })
+
   it('resolves the day before comparing numbers and never picks an ambiguous clock by value', () => {
     const raw = answer + '\n' + fence([point], 'history')
     const first = '14:10告警，积压540000、流入3000、写入1500。'

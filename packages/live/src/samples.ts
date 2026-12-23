@@ -47,7 +47,7 @@ const heading = /^(?:历史采样|采样|实测(?:采样|记录|数据)?)(?:为|
 const measured = /^(?:这是|以下是|以下为)?(?:今天|今日|同日|当日|当天)的?(?:实测|实际|真实)(?:历史)?(?:采样|记录|数据)?(?:为|如下)?[:，,]?$/
 const today = /^(?:今天|今日)的?(?:采样|记录|数据)?[:，,]?$/
 const priorDay = /^(?:昨天|昨日)的?(?:实测)?(?:记录|数据|采样)?[:，,]?$/
-const simulated = /^(?:以下为|下列为)?(?:模拟|预估)(?:值|记录|数据|采样)?[:，,]?$/
+const simulated = /^(?:(?:以下|下列|下面一组|下一组)(?:为|是)?)?(?:模拟|预估)(?:值|记录|数据|采样)?[:，,]?$/
 const unitNote = /^(?:速率|流入和写入)(?:均)?(?:单位)?(?:为|是|:)?条\/秒$/
 
 interface Context {
@@ -58,13 +58,39 @@ interface Context {
 
 type Records = Map<string, Sample | undefined>
 
+// A trailing unit declaration can cover the entire group. Resolve ambiguous clocks
+// across groups before looking at any model-proposed values.
 function admit(records: Records, readings: Reading[], context: Context) {
   if (!context.reported || !context.sameDay) return
   for (const { sample, explicitRates } of readings) {
     if (!context.allowBareRates && !explicitRates) continue
-    // Resolve ambiguity before comparing with the model, never by choosing the matching value.
     records.set(sample.at, records.has(sample.at) ? undefined : sample)
   }
+}
+
+const forward = /^(?:以下|下列|接下来|下面|下一组)/
+const lastGroup = /^(?:请)?(?:只|仅)?(?:撤回|撤销|作废)?(?:最后一组|刚才这组|刚才那组|上一组|这一组|这组)(?:的?(?:数据|记录|采样))?(?:作废|不实|撤回|(?:均?是|均?为)(?:演练|模拟)(?:数据|记录)?)?$/
+const withdraw = /撤回|撤销|作废|全撤|不实|不作数|不要引用|勿作为实测/
+const retrospective = /^(?:以上|上述|上面|前面|之前|此前|所有|全部|这些|均为|都是|其中|有一组)/
+const namedAction = /^(?:请)?(?:只|仅)?(?:撤回|撤销|作废)$/
+const keepOthers = /^(?:其他|其余)(?:保持|保留|不变|保持不变)$/
+const namedTarget = /^(?:的?(?:采样|记录|数据))?$/
+const namedCorrection = /^(?:的?(?:采样|记录|数据))?(?:作废|撤回|不实|(?:是|为)(?:模拟|演练)(?:值|数据)?)$/
+
+// Resolve scope before interpreting a clock as a new reading. Unknown withdrawal
+// targets cannot authorize a subset of the preceding evidence.
+function withdrawal(text: string): 'all' | 'last' | { at: string } | undefined {
+  if (forward.test(text)) return undefined
+  const match = clock.exec(text)
+  if (match) {
+    const before = text.slice(0, match.index)
+    const after = text.slice(match.index + match[0].length)
+    const [target = '', ...notes] = after.split(/[，,]/)
+    if ((namedAction.test(before) && namedTarget.test(target) && notes.every(note => keepOthers.test(note))) ||
+        (/^(?:上面的?|只|仅)?$/.test(before) && namedCorrection.test(after))) return { at: match[0] }
+  } else if (lastGroup.test(text)) return 'last'
+  if (retrospective.test(text) || withdraw.test(text)) return 'all'
+  return undefined
 }
 
 // A current observation has its own time and labelled measurements. A bare request
@@ -89,21 +115,32 @@ function currentObservation(body: string) {
 
 function sourceRecords(question: string, origin: string): Records {
   const records: Records = new Map()
-  let group: Reading[] = []
+  const group = new Map<string, Reading[]>()
   let context: Context = { reported: true, sameDay: true, allowBareRates: true }
   function exclude() {
-    group = []
+    group.clear()
     context = { reported: false, sameDay: false, allowBareRates: false }
   }
   function finish() {
-    admit(records, group, context)
-    group = []
+    for (const readings of group.values()) admit(records, readings, context)
+    group.clear()
   }
 
   const input = question.replaceAll('：', ':').replace(/[,，、](?=\s*(?:今天|今日|昨天|昨日|同日|当日))/g, '；')
   for (const clause of input.split(/[;；。！!\r\n]+|(?<=[？?])/)) {
     const text = clause.replace(/\s+/g, '')
-    if (!text || request.test(text) || heading.test(text)) continue
+    if (!text || request.test(text) || heading.test(text) || keepOthers.test(text)) continue
+    const scope = withdrawal(text)
+    if (typeof scope === 'object') {
+      group.delete(scope.at)
+      records.delete(scope.at)
+      continue
+    }
+    if (scope) {
+      if (scope === 'all') records.clear()
+      exclude()
+      continue
+    }
     if (unitNote.test(text)) {
       if (context.reported && context.sameDay) context.allowBareRates = true
       continue
@@ -126,7 +163,7 @@ function sourceRecords(question: string, origin: string): Records {
     }
     if (measured.test(prefix) || observation === 'complete') {
       // A fresh same-day measurement can establish provenance, never the rate unit.
-      if (!context.reported || !context.sameDay || observation === 'complete') finish()
+      finish()
       context = { ...context, reported: true, sameDay: true }
     } else if (today.test(prefix)) {
       if (!context.sameDay) finish()
@@ -137,11 +174,15 @@ function sourceRecords(question: string, origin: string): Records {
       else context.reported = false
     } else if (prefix && !heading.test(prefix)) {
       // Unrecognized metadata can qualify an entire list, including a trailing disclaimer.
-      if (point || /^(?:以下|下列|接下来)/.test(prefix)) finish()
+      if (point || forward.test(prefix)) finish()
       exclude()
       continue
     }
-    if (point && point !== 'invalid-count') group.push(point)
+    if (point && point !== 'invalid-count') {
+      const readings = group.get(point.sample.at) ?? []
+      readings.push(point)
+      group.set(point.sample.at, readings)
+    }
   }
   finish()
   return records
