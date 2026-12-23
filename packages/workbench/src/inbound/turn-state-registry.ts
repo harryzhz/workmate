@@ -107,6 +107,8 @@ export interface InflightCancelEntry {
   readonly threadId?: string
   readonly rootId?: string
   readonly senderOpenId?: string
+  readonly sessionId?: string
+  readonly cotMessageId?: string
   readonly controller: AbortController
 }
 
@@ -728,6 +730,8 @@ export class TurnStateRegistry {
       readonly threadId?: string
       readonly rootId?: string
       readonly senderOpenId?: string
+      readonly sessionId?: string
+      readonly cotMessageId?: string
     },
   ): () => void {
     const entry: InflightCancelEntry = {
@@ -735,6 +739,8 @@ export class TurnStateRegistry {
       chatId,
       chatType,
       messageId,
+      ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(meta?.cotMessageId ? { cotMessageId: meta.cotMessageId } : {}),
       ...(meta?.routeKey ? { routeKey: meta.routeKey } : {}),
       ...(meta?.threadId ? { threadId: meta.threadId } : {}),
       ...(meta?.rootId ? { rootId: meta.rootId } : {}),

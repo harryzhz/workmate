@@ -859,7 +859,7 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
       expect(unbindSpy).toHaveBeenCalledTimes(1)
       expect(mock.calls.addedReactions.at(-1)?.emoji).toBe('DONE')
 
-      // Topic creator reopens topic -> status=active, closedAtMs cleared, OnIt restored
+      // Topic creator reopens topic -> status=active, closedAtMs cleared, no execution yet
       const reopenRes = await boardService.handleCardAction({
         botId: bot.id,
         larkAppId: bot.larkAppId,
@@ -871,7 +871,9 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
       const reopened = store.topicRepo.getTopic('oc_team', 'om_root_1')
       expect(reopened?.status).toBe('active')
       expect(reopened?.closedAtMs).toBeUndefined()
-      expect(mock.calls.addedReactions.at(-1)?.emoji).toBe('OnIt')
+      expect(reopened?.statusReactionId).toBeUndefined()
+      expect(mock.calls.addedReactions.at(-1)?.emoji).toBe('DONE')
+      expect(mock.calls.removedReactions.at(-1)?.messageId).toBe('om_root_1')
 
       // Refresh action returns fresh card
       const refreshRes = await boardService.handleCardAction({

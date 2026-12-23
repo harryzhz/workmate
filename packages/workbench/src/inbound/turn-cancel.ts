@@ -183,19 +183,7 @@ export async function cancelTurnsByUserRequest(
   )
 
   let matchedInflight = registry.listInflightCancels().filter((entry) =>
-    matchesExactTarget(
-      {
-        botId: entry.botId,
-        chatId: entry.chatId,
-        ...(entry.routeKey ? { routeKey: entry.routeKey } : {}),
-        messageId: entry.messageId,
-        ...(entry.threadId ? { threadId: entry.threadId } : {}),
-        ...(entry.rootId ? { rootId: entry.rootId } : {}),
-      },
-      request,
-      routeKeys,
-      knownSessionId,
-    ),
+    matchesExactTarget(entry, request, routeKeys, knownSessionId),
   )
 
   if (matchedTurns.length === 0 && matchedInflight.length === 0) {

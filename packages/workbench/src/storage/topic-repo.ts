@@ -252,6 +252,22 @@ export class TopicRepo {
     return undefined
   }
 
+  listManagedReactions(botId: string) {
+    return this.db.prepare(
+      `SELECT chat_id AS chatId, topic_anchor AS topicAnchor,
+              root_message_id AS rootMessageId, status_reaction_id AS statusReactionId
+         FROM chat_topics
+        WHERE status_reaction_id IS NOT NULL
+          AND COALESCE(status_reaction_bot_id, owner_bot_id) = ?
+        LIMIT ?`,
+    ).all(botId, MAX_LIST_LIMIT) as Array<{
+      chatId: string
+      topicAnchor: string
+      rootMessageId: string | null
+      statusReactionId: string
+    }>
+  }
+
   hasManagedStatusReaction(
     rawBotId: string,
     rawRootMessageId: string,

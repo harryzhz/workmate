@@ -994,11 +994,34 @@ export class LarkBotTransport {
         path: { message_id: messageId, reaction_id: reactionId },
       })
       assertLarkApiResponseOk(res, 'removeReaction')
+      if (options?.requireSuccess && res?.code !== 0) throw new Error('Unconfirmed reaction deletion')
     } catch (err) {
       // Temporary feedback is best-effort. A status replacement must not stack on a failed delete.
-      if (options?.requireSuccess) throw err
+      if (options?.requireSuccess) {
+        // A previous timed-out delete may have succeeded. Only a complete read
+        // under the same identity can confirm that the exact ID has gone.
+        if (await this.confirmReactionAbsent(messageId, reactionId)) return
+        throw err
+      }
       this.log('warn', `removeReaction failed: ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  private async confirmReactionAbsent(messageId: string, reactionId: string): Promise<boolean> {
+    let pageToken: string | undefined
+    for (let page = 0; page < 10; page++) {
+      const res = await this.client.im.messageReaction.list({
+        path: { message_id: messageId },
+        params: { page_size: 50, ...(pageToken ? { page_token: pageToken } : {}) },
+      })
+      const data = res?.data
+      if (res?.code !== 0 || !Array.isArray(data?.items)) return false
+      if (data.items.some(item => !item.reaction_id || item.reaction_id === reactionId)) return false
+      if (data.has_more === false) return true
+      if (data.has_more !== true || !data.page_token || data.page_token === pageToken) return false
+      pageToken = data.page_token
+    }
+    return false
   }
 
   async listMessageReactions(messageId: string): Promise<LarkMessageReactionItem[]> {

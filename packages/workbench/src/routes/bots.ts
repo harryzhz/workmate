@@ -503,7 +503,19 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
             await cleanupService.removeChatTab(board.chatId, botId)
           }
         }
-        const existed = manager.store.deleteBot(botId)
+        const reactions = manager.topics?.beginOwnerRemoval(botId)
+        let existed: boolean
+        try {
+          const cleared = reactions
+            ? await reactions.cleanup()
+            : reactions !== null && !manager.store.topicRepo.listManagedReactions(botId).length
+          if (!cleared) {
+            return ok({ ok: false, error: '话题表情清理未确认，已保留数字伙伴配置，请稍后重试' }, 409)
+          }
+          existed = manager.store.deleteBot(botId)
+        } finally {
+          reactions?.release()
+        }
         await manager.syncBot(botId)
         manager.sessionViewer?.invalidateAccess()
         return ok({ ok: existed, ...(warning ? { warning } : {}) }, existed ? 200 : 404)

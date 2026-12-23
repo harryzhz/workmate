@@ -79,6 +79,7 @@ interface RunLiveTurnReattachInput {
 }
 
 interface DeliverRecoveredCompletedTurnInput {
+  readonly survivors?: () => readonly LarkPendingTurn[]
   readonly bot: LarkBotConfig | undefined
   readonly transport: LarkBotTransport
   readonly turn: LarkPendingTurn
@@ -841,7 +842,7 @@ async function deliverRecoveredMidTurnReplies(input: {
   readonly host: InboundPipelineHost
   readonly bot: LarkBotConfig | undefined
   readonly transport: LarkBotTransport
-  readonly turn: LarkPendingTurn
+  readonly currentTurn: () => LarkPendingTurn | undefined
   readonly plan: RecoveredTurnPlan
   readonly topicTitle?: string
 }): Promise<{
@@ -850,7 +851,7 @@ async function deliverRecoveredMidTurnReplies(input: {
   readonly sendError: unknown
   readonly targetRecalled: boolean
 }> {
-  const { host, bot, transport, turn, plan, topicTitle } = input
+  const { host, bot, transport, plan, topicTitle } = input
   const { effectiveCleanMissedReplies, normalized, useCard, cardBot } = plan
   if (effectiveCleanMissedReplies.length === 0 || !bot || !cardBot) {
     return { sentMissedIntermediates: 0, sentReply: undefined, sendError: undefined, targetRecalled: false }
@@ -862,6 +863,8 @@ async function deliverRecoveredMidTurnReplies(input: {
   let targetRecalled = false
 
   for (let i = 0; i < effectiveCleanMissedReplies.length; i += 1) {
+    const turn = input.currentTurn()
+    if (!turn) break
     const cleanPart = effectiveCleanMissedReplies[i]!
     const payload = buildRecoveredReplyPayload({
       host,
@@ -900,11 +903,11 @@ async function deliverRecoveredTurnReplies(input: {
   readonly host: InboundPipelineHost
   readonly bot: LarkBotConfig | undefined
   readonly transport: LarkBotTransport
-  readonly turn: LarkPendingTurn
+  readonly currentTurn: () => LarkPendingTurn | undefined
   readonly plan: RecoveredTurnPlan
   readonly topicTitle?: string
 }): Promise<RecoveredTurnDeliveryResult> {
-  const { host, bot, transport, turn, plan, topicTitle } = input
+  const { host, bot, transport, plan, topicTitle } = input
   const midTurn = await deliverRecoveredMidTurnReplies(input)
   let { sentReply, sendError, targetRecalled } = midTurn
   const { sentMissedIntermediates } = midTurn
@@ -919,7 +922,8 @@ async function deliverRecoveredTurnReplies(input: {
           ? UNEXPECTED_SILENT_SENTINEL_FALLBACK
           : '（已完成，无文本输出）')
 
-  if (!targetRecalled && text) {
+  const turn = input.currentTurn()
+  if (turn && !targetRecalled && text) {
     const payload = buildRecoveredReplyPayload({
       host,
       bot,
@@ -1169,41 +1173,54 @@ async function recordRecoveredTopicDelivery(input: {
     })
 }
 
+async function cleanupRecoveredReactions(
+  host: InboundPipelineHost, input: DeliverRecoveredCompletedTurnInput,
+): Promise<void> {
+  for (const item of [input.turn, ...(input.peerTurns ?? [])]) {
+    if (!item.reactionId || host.topics?.isManagedStatusReaction(
+      item.botId, item.messageId, item.reactionId,
+    )) continue
+    await input.transport.removeReaction(item.messageId, item.reactionId)
+  }
+}
+
 export async function deliverRecoveredCompletedTurn(
   host: InboundPipelineHost,
   hydrator: InboundPayloadHydrator,
   input: DeliverRecoveredCompletedTurnInput,
 ): Promise<void> {
-  const { turn } = input
-  const execution = turn.inboundMsg && host.topics?.beginExecution({
+  const survivors = input.survivors ?? (() => [...(input.peerTurns ?? []), input.turn])
+  const members = survivors()
+  const turn = members.at(-1)
+  const execution = turn?.inboundMsg && host.topics?.beginExecution({
     msg: turn.inboundMsg, startedAtMs: turn.startedAtMs, sessionId: turn.sessionId,
     recovery: true, routeKey: turn.routeKey, replyMode: turn.replyMode,
   })
   try {
-    const outcome = await settleRecoveredTurn(host, hydrator, input, execution)
+    if (!turn) return
+    const outcome = await settleRecoveredTurn(host, hydrator, {
+      ...input, turn, peerTurns: members.slice(0, -1), survivors,
+    }, execution)
     if (execution) execution.outcome = outcome
   } finally {
-    await execution?.finish()
+    try {
+      await cleanupRecoveredReactions(host, input)
+    } finally {
+      if (execution && !survivors().length) execution.outcome = 'stopped'
+      await execution?.finish()
+    }
   }
 }
 
 async function settleRecoveredTurn(
   host: InboundPipelineHost,
   hydrator: InboundPayloadHydrator,
-  input: DeliverRecoveredCompletedTurnInput,
+  input: DeliverRecoveredCompletedTurnInput & { survivors: () => readonly LarkPendingTurn[] },
   execution: TopicExecution | undefined,
 ): Promise<'handoff' | 'delivered' | 'stopped'> {
   const {
-    bot,
-    transport,
-    turn,
-    peerTurns = [],
-    groupConfig,
-    replyText,
-    missedIntermediates = [],
-    silencedByTool,
-    silenceReason,
-    fromHotReload = false,
+    bot, transport, turn, peerTurns = [], groupConfig, replyText, missedIntermediates = [],
+    silencedByTool, silenceReason, fromHotReload = false, survivors,
   } = input
   const plan = resolveRecoveredTurnPlan({
     bot,
@@ -1214,29 +1231,15 @@ async function settleRecoveredTurn(
     missedIntermediates,
     silencedByTool,
   })
-  const cleanupUnmanagedReactions = async () => {
-    for (const item of [turn, ...peerTurns]) {
-      if (
-        item.reactionId &&
-        !host.topics?.isManagedStatusReaction(item.botId, item.messageId, item.reactionId)
-      ) {
-        await transport.removeReaction(item.messageId, item.reactionId).catch(() => {})
-      }
-    }
-  }
-  const recoveredSender = hydrator.resolveTelemetrySender(
-    turn.botId,
-    transport,
-    turn.inboundMsg,
-    turn.senderName,
+  const senderFor = (member: LarkPendingTurn) => hydrator.resolveTelemetrySender(
+    member.botId, transport, member.inboundMsg, member.senderName,
   )
   if (plan.isSilent) {
-    await cleanupUnmanagedReactions()
     recordRecoveredSilentCompletion({
       host,
       turn,
       plan,
-      recoveredSender,
+      recoveredSender: senderFor(turn),
       ...(silenceReason ? { silenceReason } : {}),
       fromHotReload,
     })
@@ -1264,44 +1267,26 @@ async function settleRecoveredTurn(
       : undefined
 
   const delivered = await deliverRecoveredTurnReplies({
-    host,
-    bot,
-    transport,
-    turn,
-    plan,
+    host, bot, transport, plan, currentTurn: () => survivors().at(-1),
     ...(topicTitle ? { topicTitle } : {}),
   })
+  // A late success from the platform must not revive a stopped or recalled turn.
+  const recipient = survivors().at(-1)
+  if (!recipient) return 'stopped'
   const settled = recordRecoveredDeliveryOutcome({
-    host,
-    turn,
-    plan,
-    delivered,
-    recoveredSender,
-    fromHotReload,
+    host, turn: recipient, plan, delivered, recoveredSender: senderFor(recipient), fromHotReload,
   })
-  if (!settled) {
-    await cleanupUnmanagedReactions()
-    return 'stopped'
-  }
+  if (!settled) return 'stopped'
 
   await recordRecoveredTopicDelivery({
-    execution,
-    host,
-    bot,
-    turn,
-    effectiveGroupConfig,
-    sentReply: delivered.sentReply,
+    execution, host, bot, turn: recipient, effectiveGroupConfig, sentReply: delivered.sentReply,
   })
-  await cleanupUnmanagedReactions()
-
+  const remaining = survivors()
+  const lead = remaining.at(-1)
+  if (!lead) return 'stopped'
   const handoff = await dispatchRecoveredStagedHandoff({
-    host,
-    bot,
-    transport,
-    turn,
-    peerTurns,
-    text: delivered.text,
-    sentReply: delivered.sentReply,
+    host, bot, transport, turn: lead, peerTurns: remaining.slice(0, -1),
+    text: delivered.text, sentReply: delivered.sentReply,
   })
   if (handoff) return handoff
   return delivered.finalSent && plan.normalized && delivered.sentReply?.messageId?.trim()

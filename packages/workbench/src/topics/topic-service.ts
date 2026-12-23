@@ -61,6 +61,7 @@ export interface TopicServiceHost {
   readonly ctx: Context
   readonly store: LarkBridgeStore
   readonly getTransport: (botId: string) => LarkBotTransport | undefined
+  readonly getCleanupTransport?: (bot: LarkBotConfig) => LarkBotTransport
   readonly getExecutingTurnContext?: (sessionId: string) => TopicExecutingTurnLike | undefined
   readonly claimActiveTurnReaction?: (input: {
     readonly sessionId: string
@@ -189,6 +190,8 @@ export function resolveCanonicalTopicAnchor(input: {
 export class TopicService {
   private readonly listeners = new Set<(event: TopicChangeEvent) => void>()
   private readonly reactionQueues = new Map<string, Promise<void>>()
+  private readonly retiringOwners = new Map<string, Promise<void>>()
+  private readonly reactionWrites = new Map<Promise<void>, readonly string[]>()
   private readonly executions = new TopicExecutions()
   private readonly recentReceipts = new Set<string>()
   private disposed = false
@@ -632,6 +635,7 @@ export class TopicService {
     // calls and prevent turn cleanup from deleting the status reaction.
     if (
       !adopted ||
+      this.retiringOwners.has(adopted.botId) ||
       saved.statusReactionId ||
       !saved.rootMessageId ||
       adopted.botId !== saved.ownerBotId ||
@@ -898,6 +902,7 @@ export class TopicService {
     if (
       saved.rootMessageId &&
       !saved.statusReactionId &&
+      !this.retiringOwners.has(saved.ownerBotId) &&
       ownerBot &&
       resolveEffectiveTopicStatusReaction(ownerBot, ownerGroup) &&
       this.host.getTransport(saved.ownerBotId)
@@ -1071,7 +1076,7 @@ export class TopicService {
   }
 
   /**
-   * Reopens a `done` group topic back to `active` (`OnIt`), clearing `closed_at_ms`
+   * Reopens a `done` group topic without starting an execution, clearing `closed_at_ms`
    * and emitting a `status_changed` event for board/UI subscribers.
    */
   async reopenTopic(input: {
@@ -1118,8 +1123,8 @@ export class TopicService {
       previousStatus: 'done',
       timestampMs: nowMs,
     })
-    await this.syncStatusReaction(updated)
-    return updated
+    await this.syncStatusReaction(updated, null)
+    return this.host.store.topicRepo.getTopic(updated.chatId, updated.topicAnchor) ?? updated
   }
 
   saveSummary(
@@ -1139,6 +1144,62 @@ export class TopicService {
       timestampMs: nowMs,
     })
     return updated
+  }
+
+  /** Freeze only this identity until the caller has committed or abandoned its removal. */
+  beginOwnerRemoval(botId: string) {
+    if (this.retiringOwners.has(botId)) return null
+    let resolve!: () => void
+    const gate = new Promise<void>(done => { resolve = done })
+    this.retiringOwners.set(botId, gate)
+    return {
+      cleanup: () => this.cleanupOwnerReactions(botId),
+      release: () => {
+        this.retiringOwners.delete(botId)
+        resolve()
+      },
+    }
+  }
+
+  private async cleanupOwnerReactions(botId: string): Promise<boolean> {
+    const pending = [...this.reactionWrites].filter(([, owners]) => owners.includes(botId))
+    await Promise.all(pending.map(([work]) => work))
+    const repo = this.host.store.topicRepo
+    let batch = repo.listManagedReactions(botId)
+    if (!batch.length) return true
+    const bot = this.host.store.getBot(botId)
+    const transport = this.host.getTransport(botId) ?? (bot && this.host.getCleanupTransport?.(bot))
+    if (!transport) return false
+    while (batch.length) {
+      for (const topic of batch) {
+        if (this.disposed || this.host.isDisposed?.()) return false
+        if (!(await this.removeManagedReaction(topic, transport))) return false
+        const current = repo.getTopic(topic.chatId, topic.topicAnchor)
+        if (!current?.statusReactionId) continue
+        if (current.statusReactionId !== topic.statusReactionId ||
+          current.rootMessageId !== topic.rootMessageId ||
+          (current.statusReactionBotId ?? current.ownerBotId) !== botId) return false
+        repo.updateReactionState(topic.chatId, topic.topicAnchor, {
+          reactionId: null, botId: null, emoji: null,
+        })
+      }
+      batch = repo.listManagedReactions(botId)
+    }
+    return true
+  }
+
+  private async removeManagedReaction(
+    topic: { readonly rootMessageId?: string | null; readonly statusReactionId?: string },
+    transport: LarkBotTransport,
+  ): Promise<boolean> {
+    if (!topic.rootMessageId || !topic.statusReactionId) return false
+    try {
+      await transport.removeReaction(topic.rootMessageId, topic.statusReactionId, { requireSuccess: true })
+      return true
+    } catch (err) {
+      this.logReactionError(err)
+      return false
+    }
   }
 
   /**
@@ -1177,8 +1238,28 @@ export class TopicService {
     const latest = this.host.store.topicRepo.getTopic(chatId, topicAnchor)
     if (!latest || !latest.rootMessageId) return
 
-    const healed = this.ensureLiveTopicOwner(latest)
-    const effectiveOwnerBotId = healed.ownerBotId
+    const effectiveOwnerBotId = this.ensureLiveTopicOwner(latest).ownerBotId
+    const previousOwner = latest.statusReactionBotId ?? latest.ownerBotId
+    const gate = this.retiringOwners.get(effectiveOwnerBotId) ?? this.retiringOwners.get(previousOwner)
+    if (gate) {
+      await gate
+      return this.performReactionSync({ chatId, topicAnchor }, activeReaction, isCurrent)
+    }
+    const work = this.writeStatusReaction(latest, effectiveOwnerBotId, activeReaction, isCurrent)
+    this.reactionWrites.set(work, [effectiveOwnerBotId, previousOwner])
+    try {
+      await work
+    } finally {
+      this.reactionWrites.delete(work)
+    }
+  }
+
+  private async writeStatusReaction(
+    latest: ChatTopicRecord, effectiveOwnerBotId: string,
+    activeReaction: ExecutionReaction, isCurrent: () => boolean,
+  ): Promise<void> {
+    const { chatId, topicAnchor } = latest
+    if (!latest.rootMessageId) return
     const ownerBot = this.host.store.getBot(effectiveOwnerBotId)
     if (!ownerBot || !ownerBot.enabled) return
     const ownerGroup = this.loadEffectiveGroup(ownerBot.id, latest.chatId)
@@ -1210,15 +1291,7 @@ export class TopicService {
         this.host.ctx.logger?.warn?.('[workmate][topics] previous reaction owner offline')
         return
       }
-      try {
-        await oldTransport.removeReaction(latest.rootMessageId, latest.statusReactionId, { requireSuccess: true })
-      } catch (err) {
-        // Keep the exact old ID for a later retry rather than stacking contradictory reactions.
-        this.host.ctx.logger?.warn?.(
-          `[workmate][topics] removeReaction(${latest.statusReactionEmoji ?? 'unknown'}) failed: ${err instanceof Error ? err.message : String(err)}`,
-        )
-        return
-      }
+      if (!(await this.removeManagedReaction(latest, oldTransport))) return
     }
 
     if (!targetEmoji || !isCurrent()) {

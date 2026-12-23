@@ -19,6 +19,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
 import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
 import type { InboundPipelineHost } from '../src/inbound/turn-state-registry.js'
+import { botRoutes } from '../src/routes/bots.js'
+import type { LarkRouteContext } from '../src/routes/router.js'
+import { topicRoutes } from '../src/routes/topics.js'
+import type { TopicExecution } from '../src/topics/topic-execution.js'
 import { SessionCoordinator } from '../src/session-coordinator.js'
 import { handleSlashCommand, type SlashCommandHost } from '../src/slash-commands.js'
 import { BridgeDatabase } from '../src/storage/database.js'
@@ -251,6 +255,39 @@ describe('Migration 030 & TopicRepo', () => {
     }
   })
 })
+
+function ownerFixture() {
+  const store = new LarkBridgeStore(createTempDir())
+  const first = makeBot()
+  const next = makeBot({ id: 'bot_beta', name: 'Beta', larkAppId: 'cli_beta' })
+  const old = createMockTransport(first.id)
+  const current = createMockTransport(next.id)
+  const transports = new Map([[first.id, old.transport], [next.id, current.transport]])
+  for (const bot of [first, next]) {
+    store.upsertBot(bot)
+    store.upsertGroup(LarkGroupConfigSchema.parse({
+      key: bot.id + ':oc_team', botId: bot.id, chatId: 'oc_team', enabled: true,
+    }))
+  }
+  const create = () => new TopicService({ ctx: createMockContext(), store, getTransport: id => transports.get(id) })
+  let topics = create()
+  const msg = (bot: LarkBotConfig) => makeGroupMsg({ botId: bot.id, rootId: 'om_root_1', threadId: 'omt_thread' })
+  const route = botRoutes.find(r => r.method === 'DELETE' && r.pattern === '/bots/:botId')!
+  return {
+    store, first, next, old, current, transports,
+    read: () => store.topicRepo.getTopic('oc_team', 'om_root_1')!,
+    restart: () => { topics.dispose(); topics = create() },
+    start: (bot: LarkBotConfig) => topics.beginExecution({ msg: msg(bot), startedAtMs: Date.now(), sessionMode: 'thread' })!,
+    deliver: (bot: LarkBotConfig, messageId: string, execution?: TopicExecution) => topics.recordReplyDelivery({
+      bot, msg: msg(bot), sent: { messageId, rootId: 'om_root_1' }, execution,
+    }),
+    remove: () => route.handler({
+      manager: { store, topics, syncBot: async (id: string) => { transports.delete(id) } },
+      params: { botId: first.id },
+    } as unknown as LarkRouteContext),
+    close: () => { topics.dispose(); store.close() },
+  }
+}
 
 describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency', () => {
   it('enforces scope isolation (excludes p2p, chat single-track, and per_message)', async () => {
@@ -626,6 +663,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       active.outcome = 'delivered'
       await active.finish()
       await service.markActiveAfterInteractionBySession({ ...interaction, sessionId: 'sess_worker' })
+      await service.reopenTopic(scope)
       expect(read()).toMatchObject({ status: 'waiting', statusReactionEmoji: 'OneSecond' })
       waiting = false
       const resumed = start(6)
@@ -635,16 +673,95 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       const closedAtMs = read()?.closedAtMs
       await deliver('om_after_close', resumed)
       expect(read()).toMatchObject({ status: 'done', statusReactionEmoji: 'DONE', closedAtMs })
-      await service.reopenTopic(scope)
+      const route = topicRoutes.find(r => r.pattern === '/topics/status')!
+      const reopen = () => route.handler({
+        manager: { store, topics: service },
+        request: { body: { chatId: msg.chatId, topicAnchor: msg.rootId, status: 'active' } },
+      } as unknown as LarkRouteContext)
+      expect((await reopen()).status).toBe(200)
+      expect((await reopen()).status).toBe(200)
       await deliver('om_after_reopen', resumed)
       resumed.outcome = 'delivered'
       await resumed.finish()
-      expect(read()).toMatchObject({ status: 'active', statusReactionEmoji: 'OnIt' })
+      expect(read()?.status).toBe('active')
+      expect(read()?.statusReactionId).toBeUndefined()
       expect(read()?.closedAtMs).toBeUndefined()
+      const next = start(7)
+      await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
+      await deliver('om_reopened_receipt', next)
+      next.outcome = 'delivered'
+      await next.finish()
+      expect(read()).toMatchObject({ status: 'active', statusReactionEmoji: 'DONE', latestSessionId: 'sess_worker' })
     } finally {
       service.dispose()
       store.close()
     }
+  })
+
+  it.each(['handoff', 'restart', 'completed'])('deletes the old owner without leaving its reaction (%s)', async mode => {
+    const f = ownerFixture()
+    try {
+      await f.deliver(f.first, 'om_prior')
+      if (mode !== 'completed') {
+        const handoff = f.start(f.first)
+        handoff.outcome = 'handoff'
+        await handoff.finish()
+      }
+      const before = f.read()
+      expect(before.statusReactionEmoji).toBe(mode === 'completed' ? 'DONE' : 'OnIt')
+      expect((await f.remove()).status).toBe(200)
+      expect(f.old.removed.at(-1)).toEqual({ messageId: 'om_root_1', reactionId: before.statusReactionId })
+      expect(f.read().ownerBotId).toBe(f.next.id)
+      if (mode === 'restart') f.restart()
+      const execution = f.start(f.next)
+      await vi.waitFor(() => expect(f.read().statusReactionEmoji).toBe('OnIt'))
+      expect(f.read().statusReactionBotId).toBe(f.next.id)
+      await f.deliver(f.next, 'om_new', execution)
+      execution.outcome = 'delivered'
+      await execution.finish()
+      expect(f.read()).toMatchObject({ status: 'active', statusReactionEmoji: 'DONE', statusReactionBotId: f.next.id })
+      expect(f.current.removed).toEqual([{ messageId: 'om_root_1', reactionId: f.current.added[0]!.reactionId }])
+    } finally { f.close() }
+  })
+
+  it('retains the previous credentials and exact reaction on an unknown deletion result until retry', async () => {
+    const f = ownerFixture()
+    try {
+      await f.deliver(f.first, 'om_prior')
+      const oldId = f.read().statusReactionId
+      f.transports.delete(f.first.id)
+      expect((await f.remove()).status).toBe(409)
+      f.transports.set(f.first.id, f.old.transport)
+      vi.mocked(f.old.transport.removeReaction).mockRejectedValueOnce(new Error('timeout'))
+      expect((await f.remove()).status).toBe(409)
+      expect(f.store.getBot(f.first.id)).toBeDefined()
+      expect(f.read()).toMatchObject({ statusReactionBotId: f.first.id, statusReactionId: oldId })
+      expect(f.current.removed).toEqual([])
+      expect(f.current.added).toEqual([])
+      expect((await f.remove()).status).toBe(200)
+      expect(f.old.removed).toEqual([{ messageId: 'om_root_1', reactionId: oldId }])
+      expect(f.read().statusReactionId).toBeUndefined()
+    } finally { f.close() }
+  })
+
+  it('drains an in-flight add before removal and routes concurrent delivery through the successor', async () => {
+    const f = ownerFixture()
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<string>()
+    vi.mocked(f.old.transport.addReaction).mockImplementationOnce(() => { started.resolve(); return resume.promise })
+    try {
+      const add = f.deliver(f.first, 'om_prior')
+      await started.promise
+      const deletion = f.remove()
+      const delivery = f.deliver(f.next, 'om_new')
+      resume.resolve('rx_delayed')
+      const [, result] = await Promise.all([add, deletion, delivery])
+      expect(result.status).toBe(200)
+      expect(f.old.removed).toEqual([{ messageId: 'om_root_1', reactionId: 'rx_delayed' }])
+      expect(f.current.removed).toEqual([])
+      expect(f.current.added.map(r => r.emoji)).toEqual(['DONE'])
+      expect(f.read()).toMatchObject({ turnCount: 2, statusReactionBotId: f.next.id, statusReactionEmoji: 'DONE' })
+    } finally { f.close() }
   })
 
   it('does not add a second status if removal fails, and retries with the same owner and reaction ID', async () => {
