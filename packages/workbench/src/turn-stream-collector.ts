@@ -475,10 +475,10 @@ export class TurnFinalReplyTracker {
         (b): b is Extract<ContentBlock, { type: 'text' }> =>
           b.type === 'text' && hasVisibleText(b.text),
       )
-      .map((b) => trimInvisibleText(b.text))
+      .map((b) => b.text)
 
     // Some runtimes split the conclusion and private fences across text blocks.
-    const nonEmptyTexts = publicReplyBlocks(texts)
+    const nonEmptyTexts = publicReplyBlocks(texts).map(trimInvisibleText)
 
     // Ignore purely invisible/reasoning trailing assistant messages so they neither erase
     // a previously committed visible response nor leak zero-width filler text.

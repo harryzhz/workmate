@@ -1,43 +1,15 @@
-import { useCallback, useLayoutEffect, useState, type CSSProperties } from 'react'
-import { LIMIT, type Assumptions, type LiveAnswer, type LivePlan } from '@workmate/live'
+import { useCallback, useState, type CSSProperties } from 'react'
+import { LIMIT, type Assumptions, type LivePlan } from '@workmate/live'
 import { ForecastChart } from './ForecastChart.js'
 import { HandoverEditor } from './Handover.js'
 import { Replay } from './Replay.js'
 import {
-  assumptionText, assumptions, changeAssumptions, fitTarget, forecast, number, rate, type Handover,
+  assumptionText, assumptions, changeAssumptions, fitTarget, forecast, number, rate,
 } from './scenario.js'
+import { useSelection, type SelectionProps } from './selection.js'
 
-interface Selection {
-  values: Assumptions
-  undo: Assumptions[]
-  cursor: number
-  pane?: 'history' | 'handover'
-  draft: Handover
-}
-interface Props {
-  answer: LiveAnswer
-  identity: string
-  revision?: string
+interface Props extends SelectionProps {
   quote: (text: string) => boolean
-}
-
-// Session/turn/step and validated base inputs identify the transient preview. Only the matching
-// final assistant revision can take it over. Keep recent drafts in this tab's memory, never on disk.
-const selections = new Map<string, Selection>()
-function useSelection({ identity, revision, answer }: Props) {
-  const key = JSON.stringify([identity, revision])
-  const preview = JSON.stringify([identity, null])
-  const [state, set] = useState<Selection>(() => selections.get(key) ?? selections.get(preview) ?? {
-    values: assumptions(answer.plan), cursor: 0, undo: [],
-    draft: { audience: '值班同学', recipient: '', note: '' },
-  })
-  useLayoutEffect(() => {
-    if (revision) selections.delete(preview)
-    selections.delete(key)
-    selections.set(key, state)
-    if (selections.size > 32) selections.delete(selections.keys().next().value!)
-  }, [key, preview, revision, state])
-  return [state, set] as const
 }
 
 function Slider({ label, unit, value, min, max, change }: {
@@ -88,7 +60,7 @@ export function LivePanel(props: Props) {
   const index = Math.min(state.cursor, history.length - 1)
   const point = history[index]
   const seek = useCallback((cursor: number) => set(s => ({ ...s, cursor })), [set])
-  const toggle = (pane?: Selection['pane']) => set(s => ({ ...s, pane: s.pane === pane ? undefined : pane }))
+  const toggle = (pane?: typeof state.pane) => set(s => ({ ...s, pane: s.pane === pane ? undefined : pane }))
   const change = (values: Assumptions) => {
     notify('')
     set(s => ({ ...s, values, undo: [...s.undo.slice(-31), s.values] }))

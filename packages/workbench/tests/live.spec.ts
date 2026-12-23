@@ -42,6 +42,18 @@ describe('Live admission and delivery', () => {
     expect((await read('owner')).payload).toEqual({ ok: true, scope: null })
   })
 
+  it('retains the conclusion when indented example lines arrive in separate blocks', async () => {
+    const send = vi.fn()
+    const tracker = new TurnFinalReplyTracker({ onIntermediate: send, onStandaloneReply: send })
+    const parts = ['示例', '    ```workmate-live', '    占位', '保留结论', '```workmate-history', 'private']
+    tracker.onEvent({ type: 'assistant/message', data: { turn: 1, message: {
+      content: parts.map(text => ({ type: 'text', text })),
+    } } } as unknown as SessionEvent)
+    await tracker.flush()
+    expect(tracker.result()).toBe(parts.slice(0, 4).join('\n'))
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it('joins split private blocks before intermediate dispatch, including recovery replay', async () => {
     const send = vi.fn()
     const tracker = new TurnFinalReplyTracker({ onIntermediate: send, onStandaloneReply: send })

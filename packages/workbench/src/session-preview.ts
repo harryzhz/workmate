@@ -332,7 +332,7 @@ function appendAssistantMessageEvent(
     if (block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim()) {
       reasoningParts.push(block.text.trim())
     } else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-      textParts.push(block.text.trim())
+      textParts.push(block.text)
     } else if (block.type === 'tool-call') {
       inlineTools.push({
         callId: typeof block.id === 'string' ? block.id : '',
@@ -343,7 +343,7 @@ function appendAssistantMessageEvent(
   }
 
   const reasoning = reasoningParts.join('\n\n')
-  const text = publicReply(textParts.join('\n\n'))
+  const text = publicReply(textParts.join('\n\n')).trim()
   if (text || reasoning || d?.interrupted) {
     pushProjectedItem(acc, {
       id: `asst-${seqKey}`,

@@ -1,4 +1,4 @@
-// This subpath is shared by the chat client and delivery. Keep it browser-only and data-only.
+import { verifiedSamples } from './samples.js'
 export const LIVE_FENCE = 'workmate-live'
 export const HISTORY_FENCE = 'workmate-history'
 export const LIMIT = { backlog: 1_000_000_000, rate: 10_000_000, groups: 10_000, minutes: 1440 }
@@ -19,12 +19,15 @@ export interface LivePlan extends Assumptions {
   backlog: number
   perGroup: number
 }
-export interface Sample {
+export interface CandidateSample {
   at: string
   backlog: number
   inflow: number
   written: number
   event?: '告警' | '降速' | '回升' | '采样'
+}
+export interface Sample extends CandidateSample {
+  source: 'user'
 }
 export interface LiveAnswer {
   plan: LivePlan
@@ -52,7 +55,7 @@ function validPlan(p: unknown): p is LivePlan {
     inRange(p.inflow, LIMIT.rate) && (p.cap === null || inRange(p.cap, LIMIT.rate))
 }
 
-function validHistory(value: unknown, plan: LivePlan): value is Sample[] {
+function validHistory(value: unknown, plan: LivePlan): value is CandidateSample[] {
   if (!Array.isArray(value) || value.length > MAX_POINTS) return false
   let previous = ''
   for (const p of value) {
@@ -86,7 +89,7 @@ function splitAnswer(raw: string) {
   let samples = ''
   let plans = 0
   let histories = 0
-  for (const match of raw.matchAll(/^[ \t]*(`{3,}|~{3,})([^\r\n]*)/gm)) {
+  for (const match of raw.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm)) {
     const [line, marker = '', rest = ''] = match
     const offset = match.index!
     const end = offset + line.length
@@ -118,10 +121,12 @@ function splitAnswer(raw: string) {
 const hasReservedName = (text: string) => /workmate-(?:live|history)/i.test(text)
 
 export function publicReplyBlocks(texts: string[]): string[] {
-  if (!texts.some(hasReservedName)) return texts
+  if (texts.length === 0 || !texts.some(hasReservedName)) return texts
   const joined = texts.join('\n')
   const visible = publicReply(joined)
-  return visible === joined ? texts : [visible]
+  // Do not let downstream per-block trimming turn an indented example into a private opener.
+  if (visible !== joined || /^(?: {4}| {0,3}\t)[ \t]*(?:`{3,}|~{3,})[ \t]*workmate-(?:live|history)\b/im.test(joined)) return [visible]
+  return texts
 }
 
 export function publicReply(raw: string): string {
@@ -134,12 +139,12 @@ export function publicReply(raw: string): string {
   return summary.length <= 2000 ? summary : summary.slice(0, 1999).replace(/[\uD800-\uDBFF]$/, '') + '…'
 }
 
-export function readLiveAnswer(raw: string): LiveAnswer | undefined {
+export function readLiveAnswer(raw: string, question = ''): LiveAnswer | undefined {
   if (raw.length > MAX_LIVE_ANSWER || !raw.includes(LIVE_FENCE)) return undefined
   const { base, samples, plans, histories, text } = splitAnswer(raw)
   if (plans !== 1 || !text.trim()) return undefined
   const plan = decode(base)
   if (!validPlan(plan)) return undefined
   const points = histories === 1 ? decode(samples) : undefined
-  return { plan, history: validHistory(points, plan) ? points : [] }
+  return { plan, history: validHistory(points, plan) ? verifiedSamples(points, question) : [] }
 }

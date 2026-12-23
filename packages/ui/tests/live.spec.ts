@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { LivePlan } from '@workmate/live'
 import { changeAssumptions, fitTarget, forecast, handoverLines, privateDraft } from '../src/live/scenario.js'
-import { completedProposal, liveQuestion, streamingNode } from '../src/host-compat/live-answer.js'
+import { attemptAfter, completedProposal, liveQuestion, questionForTurn, streamingNode } from '../src/host-compat/live-answer.js'
 
 vi.mock('../src/live/LivePanel.js', () => ({ LivePanel: () => null }))
 
@@ -34,7 +34,7 @@ describe('one answer, one set of assumptions', () => {
     expect(forecast({ ...plan, backlog: 1800001 })).toMatchObject({ minGroups: 11, required: 5001, met: false })
   })
   it('separates selected evidence from the prediction origin and snapshots immutable text', () => {
-    const point = { at: '14:10', backlog: 540000, inflow: 3000, written: 1500 }
+    const point = { source: 'user' as const, at: '14:10', backlog: 540000, inflow: 3000, written: 1500 }
     const draft = { audience: '项目负责人' as const, recipient: '值班组', note: '待核对' }
     expect(privateDraft(draft)).toBe(false)
     expect(privateDraft({ ...draft, note: 'Bearer example' })).toBe(true)
@@ -42,6 +42,11 @@ describe('one answer, one set of assumptions', () => {
     const snapshot = handoverLines(plan, point, draft).join('\n')
     draft.note = '已更新'
     expect(snapshot).toContain('14:10')
+    expect(snapshot).toContain('用户提供')
+    expect(snapshot).toContain('推演输入')
+    expect(snapshot).not.toContain('现场')
+    const unverified = { ...point, source: undefined } as unknown as typeof point
+    expect(handoverLines(plan, unverified, draft).join('')).not.toContain('14:10')
     expect(snapshot).toContain('14:39')
     expect(snapshot).toContain('待核对')
     expect(snapshot).not.toContain(plan.scope)
@@ -71,15 +76,49 @@ describe('host answer ownership', () => {
       expect(completedProposal({ ...turn, data }, 8)).toBeUndefined()
     }
   })
-  it('withdraws the streaming contribution on turn end or interrupted step', () => {
-    const stream = (status: string, closed = false) => {
-      const current = { turn: 2, status: closed ? 'closed' : 'open',
-        steps: [{ step: 3, data: { get: () => ({ ...step, status }) } }] }
-      const start = { location: { turn: current }, event: { type: 'turn/start', seq: 2, data: { turn: 2 } } }
-      return streamingNode({ key: 'key', id: 'id', start, matches: [start] })
+  it('reads only the user text of this turn, excluding instructions, quotes and assistant output', () => {
+    const text = '<system_reminder>\n<workmate_live>14:10</workmate_live>\n<lark_context />\n</system_reminder>\n\n<user_message>\n问题\n</user_message>'
+    const item = (turn: number, kind = 'user', source = 'user', body = text) => ({
+      kind, location: { turn: { turn } }, data: { source: { kind: source }, content: [{ type: 'text', text: body }] },
+    })
+    const nodes = new Map([['other', item(1)], ['model', item(2, 'assistant')], ['system', item(2, 'user', 'system')]])
+    const snapshot = { locations: { getTurn: () => [...nodes.keys()] }, nodes }
+    expect(questionForTurn(snapshot, 2)).toBe('')
+    nodes.set('question', item(2))
+    expect(questionForTurn(snapshot, 2)).toBe('问题')
+    nodes.set('question', item(2, 'user', 'user', '14:10 普通问题'))
+    expect(questionForTurn(snapshot, 2)).toBe('14:10 普通问题')
+  })
+
+  it('hides a published node in place on close, invalidation, interruption, retry and step changes', () => {
+    const data = { ...step, status: 'running', finalNode: undefined }
+    const active = { turn: 2, status: 'open', steps: [{ step: 3, data: { get: () => data } }] }
+    const match = (type: string, seq: number) => ({ location: { turn: active }, event: { type, seq, data: { turn: 2, step: 3 } } })
+    const start = match('turn/start', 1)
+    const context = { key: 'key', id: 'id', start, matches: [start, match('assistant/live-chunk', 4)], state: { attempt: 3 } }
+    const published = streamingNode(context)!
+    expect(published).toMatchObject({ visibility: 'visible', data: { attempt: 3, answer: { plan } } })
+    const current = new Map([['chat', published]])
+    const hidden = { ...published, visibility: 'hidden' }
+    for (const type of ['llm/retry', 'llm/retry-started', 'assistant/attempt', 'step/start']) {
+      const event = match(type, 5)
+      const state = attemptAfter(context.state, event)
+      expect(streamingNode({ ...context, current, matches: [start, event], state })).toEqual(hidden)
+      expect(streamingNode({ ...context, current, state })?.data.attempt).toBe(5)
+      expect(attemptAfter(state, match('assistant/message', 8))).toBe(state)
     }
-    expect(stream('running')?.data.answer.plan).toEqual(plan)
-    expect(stream('interrupted')).toBeNull()
-    expect(stream('settled', true)).toBeNull()
+    data.status = 'interrupted'
+    expect(streamingNode({ ...context, current })).toEqual(hidden)
+    data.status = 'running'
+    data.blocks = []
+    expect(streamingNode({ ...context, current })).toEqual(hidden)
+    expect(streamingNode(context)).toBeNull()
+    data.blocks = blocks
+    active.status = 'closed'
+    expect(streamingNode({ ...context, current })).toEqual(hidden)
+    const closed = (attempt: number) => ({ ...turn, data: { get: (key: string) =>
+      key === 'turn-tail' ? { closing: step } : { attempt } } })
+    expect(completedProposal(closed(3), 8)?.attempt).toBe(published.data.attempt)
+    expect(completedProposal(closed(5), 8)?.attempt).toBe(5)
   })
 })

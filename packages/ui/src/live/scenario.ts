@@ -105,8 +105,8 @@ export function handoverLines(p: LivePlan, point: Sample | undefined, draft: Han
   const technical = draft.audience === '值班同学'
   const lines = [
     `${technical ? '处置交接' : '影响与预期'} · 给${draft.recipient.trim() || draft.audience}`,
-    `现场｜${p.at} 积压 ${count(p.backlog)} 条，单组 ${rate(p.perGroup)}。`,
-    point ? '引用｜' + evidence(point) : '引用｜没有可用的历史采样。',
+    `推演输入｜${p.at} 积压 ${count(p.backlog)} 条，单组 ${rate(p.perGroup)}。`,
+    point?.source === 'user' ? '引用（用户提供）｜' + evidence(point) : '引用｜没有可用的历史采样。',
     '假设｜' + selectedRates(p),
     `推演｜${f.status}，${f.seconds === null ? '净速率非正' : '预计清空 ' + f.eta}。 ${f.target}。`,
     technical ? `速率｜预计写入 ${rate(f.written)}，净消化 ${rate(f.net)}。` : '',

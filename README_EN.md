@@ -137,7 +137,7 @@ workmate migrate --from ~/.dsh
 
 Enable **WorkMate Live** for an individual partner in its experimental settings. Ask when a backlog will clear and include the starting time, backlog size, throughput per group, arrival rate, deadline and any write limit. Feishu keeps the readable answer and the existing session link policy. In an authorized Owner session, a supported answer adds a local forecast, optional sample playback and an editable handover in the same conversation.
 
-The forecast assumes constant rates. Scrubbing actual samples changes the evidence cited in the handover and keeps the prediction origin fixed. Copy the text or download a PNG before refreshing. Drafts stay in page memory. Quoting a scenario only places it in the composer. Sending a question or applying a real change requires a separate user action.
+The forecast assumes constant rates. Playback accepts up to 48 same-day samples matched against the current question, such as “14:10 告警，积压 540000、流入 3000、写入 1500”. Selecting a user-provided sample changes the citation in the handover and keeps the forecast origin fixed. Forecasting still works without samples. Copy the text or download a PNG before refreshing. Drafts stay in page memory and start fresh on retry. Quoting a scenario only places it in the composer. Sending a question or applying a real change requires a separate user action.
 
 ## Real-World Use Cases
 

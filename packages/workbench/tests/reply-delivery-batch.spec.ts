@@ -640,6 +640,18 @@ describe('Live Feishu delivery', () => {
     }
     expect(sendReply.mock.calls[1]![0].post).toBeDefined()
   })
+  it('keeps ordinary indented examples and their conclusions in cards and fallback posts with Live off', async () => {
+    const sendReply = vi.fn().mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
+      .mockResolvedValueOnce({ messageId: 'reply' })
+    const { delivery, transport } = createHarness({ sendReply })
+    const example = ['示例', '', '    ```workmate-live', '    普通占位', '', '后续结论'].join('\n')
+    await delivery.deliverReply(makeBot(), transport, makeMsg(), makeDecision({ useCard: true }), 'test-session', example)
+    expect(sendReply).toHaveBeenCalledTimes(2)
+    for (const [input] of sendReply.mock.calls) {
+      expect(JSON.stringify(input)).toContain('普通占位')
+      expect(JSON.stringify(input)).toContain('后续结论')
+    }
+  })
   it('does not replay uncertain sends or add links when disabled', async () => {
     const sendReply = vi.fn().mockRejectedValue(new Error('network timeout'))
     const { delivery, transport } = createHarness({ sendReply })

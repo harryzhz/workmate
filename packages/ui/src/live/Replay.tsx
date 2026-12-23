@@ -42,7 +42,7 @@ export function Replay({ history, index, seek }: {
       <span>积压 / 条<b>{count(sample.backlog)}</b></span>
       <span>写入 / 秒<b>{number(sample.written)}</b></span>
     </div>
-    <small>只回放已提供的采样，缺失时段不作推断。</small>
+    <small>采样由用户提供，缺失时段不作推断。</small>
     {history.length > 1 && <>
       <div className="wm-live-row">
         <button type="button" onClick={() => {
