@@ -658,6 +658,7 @@ export class LarkBridgeManager {
       resolveMemberName: (botId: string, chatId: string, openId: string) =>
         this.facade.resolveMemberName(botId, chatId, openId),
       onInteractionPending: (input: {
+        readonly interactionId: string
         readonly sessionId: string
         readonly botId: string
         readonly chatId: string
@@ -667,6 +668,7 @@ export class LarkBridgeManager {
       }) => {
         void this.topics
           .markWaitingBySession({
+            interactionId: input.interactionId,
             sessionId: input.sessionId,
             botId: input.botId,
             chatId: input.chatId,
@@ -682,6 +684,7 @@ export class LarkBridgeManager {
           })
       },
       onInteractionSettled: (input: {
+        readonly interactionId: string
         readonly sessionId: string
         readonly botId: string
         readonly chatId: string
@@ -691,6 +694,7 @@ export class LarkBridgeManager {
       }) => {
         void this.topics
           .markActiveAfterInteractionBySession({
+            interactionId: input.interactionId,
             sessionId: input.sessionId,
             chatId: input.chatId,
             chatType: input.chatType,

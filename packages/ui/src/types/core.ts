@@ -788,6 +788,7 @@ export interface ChatTopicBoardView {
   pinnedMode: TopicBoardPinnedMode
   chatTabId?: string
   chatTabUrl?: string
+  chatTabLastError?: string
   lastSyncedAtMs?: number
   lastError?: string
   updatedAtMs: number

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   buildFeishuThreadAppLink,
+  isGroupEnabled,
   redactSecretsAndPii,
   resolveEffectiveGuestReadOnly,
   resolveEffectiveTopicBoardEnabled,
@@ -36,12 +37,22 @@ export const BOARD_TICKET_DOMAIN = 'lark-topic-board:v1:'
 const HEADER_BOARD_TICKET = 'x-workmate-board-ticket'
 const MAX_PUBLIC_BOARD_LIMIT = 100
 const DEFAULT_PUBLIC_BOARD_LIMIT = 50
+const COLUMN_SIZE = 12
+const STATUSES = ['active', 'waiting', 'done'] as const
+type Pages = Partial<Record<TopicStatus, number>>
 const BOARD_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self' https://*.feishu.cn https://*.larksuite.com https://*.larkoffice.com"
 
 export interface TopicBoardViewerRequestOptions {
   readonly liveOrigin: string
   readonly advertisedOrigin: string
+}
+
+function boardText(value: string): string {
+  return redactSecretsAndPii(value)
+    .replace(/(?:https?:\/\/|file:\/\/|\/(?:Users|home)\/)\S+/gi, '[链接已隐藏]')
+    .replace(/(?:ticket|launchToken|session)\s*[=:]\s*\S+|\bsession-[\da-f-]{16,}/gi, '[已隐藏]')
+    .replace(/(?:cli|om|ou|on|oc|omt)_[a-zA-Z0-9_-]+/g, '[标识已隐藏]')
 }
 
 function sendBoardJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -115,11 +126,13 @@ export class TopicBoardViewerService {
   ): string | undefined {
     const cleanOrigin = baseOrigin.trim().replace(/\/+$/, '')
     const cleanChat = chatId.trim()
-    if (!cleanOrigin || !cleanChat || isLoopbackOrigin(cleanOrigin)) {
+    const base = URL.parse(cleanOrigin)
+    if (!base || !['http:', 'https:'].includes(base.protocol) || base.username || base.password ||
+        base.pathname !== '/' || base.search || base.hash || !cleanChat || isLoopbackOrigin(cleanOrigin)) {
       return undefined
     }
     const ticket = this.signTicket(cleanChat, options)
-    return `${cleanOrigin}${WORKMATE_CHAT_BOARD_PATH}?chat=${encodeURIComponent(cleanChat)}&ticket=${encodeURIComponent(ticket)}`
+    return `${base.origin}${WORKMATE_CHAT_BOARD_PATH}?chat=${encodeURIComponent(cleanChat)}&ticket=${encodeURIComponent(ticket)}`
   }
 
   private resolveChatBoardContext(chatId: string): {
@@ -147,6 +160,8 @@ export class TopicBoardViewerService {
         typeof this.store.getEffectiveGroup === 'function'
           ? this.store.getEffectiveGroup(bot.id, chatId)
           : this.store.getGroup(bot.id, chatId)
+      if (!isGroupEnabled(bot, group)) continue
+      if (this.store.hasSyncedChatsForBot(bot.id) && !this.store.isBotInChat(bot.id, chatId)) continue
       if (!chatName && group?.chatName?.trim()) {
         chatName = group.chatName.trim()
       }
@@ -176,7 +191,7 @@ export class TopicBoardViewerService {
       accessible,
       ...(ownerBot ? { ownerBot } : {}),
       ...(ownerGroup ? { ownerGroup } : {}),
-      chatName: redactSecretsAndPii(chatName || '群聊任务看板'),
+      chatName: boardText(chatName || '群聊任务看板'),
     }
   }
 
@@ -187,26 +202,27 @@ export class TopicBoardViewerService {
   buildPublicPayload(
     chatId: string,
     origin: string,
-    filters: { readonly status?: TopicStatus; readonly query?: string; readonly limit?: number } = {},
+    filters: { readonly status?: TopicStatus; readonly query?: string; readonly limit?: number; readonly pages?: Pages } = {},
   ): PublicTopicBoardPayload {
     const ctx = this.resolveChatBoardContext(chatId)
-    const counts = this.store.topicRepo.countTopicsByChat(chatId)
-    const limit = Math.max(
-      1,
-      Math.min(MAX_PUBLIC_BOARD_LIMIT, Math.floor(filters.limit ?? DEFAULT_PUBLIC_BOARD_LIMIT)),
-    )
-    const topics = this.store.topicRepo.listTopicsByChat(chatId, {
-      ...(filters.status ? { status: filters.status } : {}),
-      ...(filters.query ? { query: filters.query } : {}),
-      limit,
+    const repo = this.store.topicRepo
+    const query = filters.query?.trim().slice(0, 120)
+    const columns = !filters.status && (filters.pages !== undefined || filters.limit === undefined)
+    const counts = repo.countTopics({ chatId, query, searchOwner: columns })
+    const totalMatched = filters.status ? counts[filters.status] : counts.active + counts.waiting + counts.done
+    const pages: Pages = {}
+    const topics = columns ? STATUSES.flatMap((status) => {
+      const requested = filters.pages?.[status] ?? 1
+      const last = Math.max(1, Math.ceil(counts[status] / COLUMN_SIZE))
+      const page = Number.isSafeInteger(requested) ? Math.max(1, Math.min(last, requested)) : 1
+      pages[status] = page
+      return counts[status] ? repo.listTopicsByChat(chatId, {
+        status, query, searchOwner: true, limit: COLUMN_SIZE, offset: (page - 1) * COLUMN_SIZE,
+      }) : []
+    }) : repo.listTopicsByChat(chatId, {
+      status: filters.status, query,
+      limit: Math.max(1, Math.min(MAX_PUBLIC_BOARD_LIMIT, Math.floor(filters.limit ?? DEFAULT_PUBLIC_BOARD_LIMIT))),
     })
-    const totalMatched =
-      filters.query || filters.status
-        ? this.store.topicRepo.countTopicsByChatFiltered(chatId, {
-            ...(filters.status ? { status: filters.status } : {}),
-            ...(filters.query ? { query: filters.query } : {}),
-          })
-        : counts.active + counts.waiting + counts.done
 
     const cleanOrigin = origin.trim().replace(/\/+$/, '')
     const sessionViewer = this.getSessionViewer?.()
@@ -216,24 +232,22 @@ export class TopicBoardViewerService {
       !isLoopbackOrigin(cleanOrigin) &&
       resolveEffectiveGuestReadOnly(ctx.ownerBot!, ctx.ownerGroup)
 
+    const links = allowGuestSessionLinks && sessionViewer
+      ? sessionViewer.boardSessionLinks(cleanOrigin, chatId, topics.flatMap((t) => t.latestSessionId ? [t.latestSessionId] : []))
+      : undefined
+    const owners = new Map(this.store.listBots().map((bot) => [bot.id, bot.name]))
     const items: PublicTopicBoardItem[] = topics.map((topic) => {
-      const botName = this.store.getBot(topic.ownerBotId)?.name
+      const botName = owners.get(topic.ownerBotId)
       const threadUrl = buildFeishuThreadAppLink(chatId, topic.threadId)
-      const sessionUrl =
-        allowGuestSessionLinks &&
-        sessionViewer &&
-        topic.latestSessionId &&
-        sessionViewer.canViewSession(topic.latestSessionId)
-          ? sessionViewer.buildViewerUrl(cleanOrigin, topic.latestSessionId)
-          : undefined
+      const sessionUrl = topic.latestSessionId && links?.get(topic.latestSessionId)
       const actorRaw = topic.lastActorName || botName || topic.creatorName || ''
-      const summaryRaw = topic.summaryText ? redactSecretsAndPii(topic.summaryText) : undefined
+      const summaryRaw = !columns && topic.summaryText ? boardText(topic.summaryText) : undefined
       return {
         topicAnchor: topic.topicAnchor,
-        title: redactSecretsAndPii(topic.title || '未命名话题'),
+        title: boardText(topic.title || '未命名话题'),
         status: topic.status,
-        ...(botName ? { ownerName: redactSecretsAndPii(botName) } : {}),
-        ...(actorRaw ? { actorName: redactSecretsAndPii(actorRaw) } : {}),
+        ...(botName ? { ownerName: boardText(botName) } : {}),
+        ...(!columns && actorRaw ? { actorName: boardText(actorRaw) } : {}),
         turnCount: topic.turnCount,
         updatedAtMs: topic.updatedAtMs,
         createdAtMs: topic.createdAtMs,
@@ -251,6 +265,7 @@ export class TopicBoardViewerService {
       chatName: ctx.chatName,
       counts,
       totalMatched,
+      ...(columns ? { pages, pageSize: COLUMN_SIZE } : {}),
       items,
       ...(boardRow?.lastSyncedAtMs !== undefined ? { lastSyncedAtMs: boardRow.lastSyncedAtMs } : {}),
     }
@@ -310,7 +325,7 @@ export class TopicBoardViewerService {
       return
     }
 
-    const payload = this.buildPublicPayload(auth.chatId, options.advertisedOrigin || options.liveOrigin)
+    const payload = this.buildPublicPayload(auth.chatId, options.advertisedOrigin || options.liveOrigin, { pages: {} })
     const html = renderChatBoardHtml({
       initialPayload: payload,
       apiPath: WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
@@ -337,15 +352,20 @@ export class TopicBoardViewerService {
 
     const status = parseStatusParam(auth.parsedUrl.searchParams.get('status'))
     const query = auth.parsedUrl.searchParams.get('q')?.trim() || undefined
-    const rawLimit = auth.parsedUrl.searchParams.get('limit')
+    const params = auth.parsedUrl.searchParams
+    const pages = !status && params.get('view') === 'columns'
+      ? Object.fromEntries(STATUSES.map((s) => [s, Number(params.get(s + 'Page'))]))
+      : undefined
+    const rawLimit = params.get('limit')
     const parsedLimit = rawLimit ? Number(rawLimit) : undefined
     const payload = this.buildPublicPayload(
       auth.chatId,
       options.advertisedOrigin || options.liveOrigin,
       {
+        pages,
         ...(status ? { status } : {}),
         ...(query ? { query } : {}),
-        ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+        limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : DEFAULT_PUBLIC_BOARD_LIMIT,
       },
     )
     sendBoardJson(res, 200, payload)

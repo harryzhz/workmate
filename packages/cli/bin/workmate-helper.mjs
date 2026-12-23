@@ -46,7 +46,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
 用法:
   workmate context [--session <id>]
   workmate bot <list|get|auto-create|import|create|update|set-avatar|enable|disable|toggle|reconnect|sync-profile|sync-chats|dream|delete|help>
-  workmate group <list|get|sync|update|reset|collab|help>
+  workmate group <list|get|sync|update|reset|verify-tab|collab|help>
   workmate team <list|get|create|update|delete|bind|unbind|adopt-group|preview|help>
   workmate auth <status|open-platform|user|job|help>
   workmate identity <status|enable|disable|config|me|tool|member|auth|audit|help>

@@ -13,7 +13,7 @@ import {
   type LarkBotTransport,
   type LarkChatTab,
 } from '@workmate/channel-lark'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
 import {
   createLarkHttpHandler,
@@ -152,7 +152,7 @@ function createMockBoardTransport(options: MockBoardTransportOptions = {}) {
       if (failChatTabs) throw new Error('code 99991672: lack im:chat.tabs:write_only')
       return [...tabs]
     }),
-    createChatTab: vi.fn(async (chatId: string, input: { tabName: string; url: string }) => {
+    createChatTab: vi.fn(async (chatId: string, input: { tabName: string; url: string; isBuiltIn?: boolean }) => {
       if (failChatTabs) throw new Error('code 99991672: lack im:chat.tabs:write_only')
       tabSeq += 1
       const tab: LarkChatTab = {
@@ -160,13 +160,14 @@ function createMockBoardTransport(options: MockBoardTransportOptions = {}) {
         tabName: input.tabName,
         tabType: 'url',
         url: input.url,
+        isBuiltIn: input.isBuiltIn,
       }
       tabs.push(tab)
       calls.createdTabs.push({ chatId, ...input, tabId: tab.tabId })
       return tab
     }),
     updateChatTab: vi.fn(
-      async (chatId: string, input: { tabId: string; tabName: string; url: string }) => {
+      async (chatId: string, input: { tabId: string; tabName: string; url: string; isBuiltIn?: boolean }) => {
         if (failChatTabs) throw new Error('code 99991672: lack im:chat.tabs:write_only')
         const idx = tabs.findIndex((t) => t.tabId === input.tabId)
         const next: LarkChatTab = {
@@ -174,6 +175,7 @@ function createMockBoardTransport(options: MockBoardTransportOptions = {}) {
           tabName: input.tabName,
           tabType: 'url',
           url: input.url,
+          isBuiltIn: input.isBuiltIn,
         }
         if (idx >= 0) tabs[idx] = next
         else tabs.push(next)
@@ -890,6 +892,321 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
     }
   })
 
+  function tabFixture() {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = makeBot()
+    store.upsertBot(bot)
+    store.upsertGroup({ botId: bot.id, chatId: 'oc_team', topicBoardEnabled: 'on', topicChatTabEnabled: 'on' })
+    const mock = createMockBoardTransport()
+    const ctx = makeMockCtx()
+    const topics = new TopicService({ ctx, store, getTransport: () => mock.transport })
+    const viewer = new TopicBoardViewerService(store)
+    const service = new TopicBoardService({
+      ctx, store, topics, getTransport: () => mock.transport,
+      getAdvertisedWebOrigin: () => 'https://workmate.example.com',
+      sessionWebUrl: () => '', buildPublicBoardUrl: (origin, chat) => viewer.buildBoardUrl(origin, chat),
+    })
+    onTestFinished(() => { service.dispose(); topics.dispose(); store.close() })
+    return { store, service, viewer, topics, mock, bot }
+  }
+
+  it.each([false, undefined])('upgrades a fresh legacy URL in place (embedded=%s) and preserves the existing Pin', async (isBuiltIn) => {
+    const { store, viewer, service, mock, bot } = tabFixture()
+    const url = viewer.buildBoardUrl('https://workmate.example.com', 'oc_team')!
+    mock.tabs.push({ tabId: 'other', tabName: '任务看板', tabType: 'url', url: 'https://other.example.com' })
+    mock.tabs.push({ tabId: 'legacy', tabName: '任务看板', tabType: 'url', url, isBuiltIn })
+    store.topicBoardRepo.upsertBoard({
+      chatId: 'oc_team', botId: bot.id, boardMessageId: 'kept', pinnedMode: 'pin',
+      chatTabId: 'legacy', chatTabUrl: url,
+    })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'updated', tabId: 'legacy', url })
+    expect(mock.calls.updatedTabs).toEqual([{ chatId: 'oc_team', tabId: 'legacy', tabName: '任务看板', url, isBuiltIn: true }])
+    expect(mock.calls.createdTabs).toHaveLength(0)
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ action: 'unchanged' })
+    expect(mock.calls.updatedTabs).toHaveLength(1)
+    expect(store.topicBoardRepo.getBoard('oc_team')).toMatchObject({ boardMessageId: 'kept', pinnedMode: 'pin' })
+    await service.removeChatTab('oc_team', bot.id)
+    expect(mock.tabs.map((tab) => tab.tabId)).toEqual(['other'])
+  })
+
+  it.each([true, false])('upgrades a previous origin in place (stored ID=%s) and verifies the same Tab', async (withId) => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    mock.tabs.push({ tabId: 'legacy', tabName: '任务看板', tabType: 'url', url })
+    store.topicBoardRepo.upsertBoard({
+      chatId: 'oc_team', botId: bot.id, chatTabId: withId ? 'legacy' : undefined, chatTabUrl: url,
+    })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'updated', tabId: 'legacy' })
+    expect(mock.transport.listChatTabs).toHaveBeenCalledTimes(2)
+    expect(mock.tabs).toEqual([expect.objectContaining({ tabId: 'legacy', isBuiltIn: true })])
+    expect(new URL(mock.tabs[0]!.url!).origin).toBe('https://workmate.example.com')
+    expect(store.topicBoardRepo.getBoard('oc_team')).toMatchObject({ chatTabId: 'legacy', chatTabUrl: mock.tabs[0]!.url })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'unchanged' })
+    expect(mock.calls.createdTabs).toHaveLength(0)
+    expect(mock.calls.updatedTabs).toHaveLength(1)
+  })
+
+  it('removes only an exact URL-only legacy match after a change of origin', async () => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    const legacy = { tabId: 'legacy', tabName: '任务看板', tabType: 'url', url }
+    mock.tabs.push(legacy, { ...legacy, tabId: 'changed', url: url + '-changed' }, { ...legacy, tabId: 'doc', tabType: 'doc' })
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, chatTabUrl: url })
+    expect(await service.removeChatTab('oc_team', bot.id)).toMatchObject({ ok: true })
+    expect(mock.calls.deletedTabs).toEqual([{ chatId: 'oc_team', tabIds: ['legacy'] }])
+    expect(mock.tabs.map(tab => tab.tabId)).toEqual(['changed', 'doc'])
+    expect(store.topicBoardRepo.getBoard('oc_team')?.chatTabUrl).toBeUndefined()
+  })
+
+  it.each(['duplicate', 'current'])('stops both sync and removal on ambiguous %s URL matches', async (other) => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    const second = other === 'duplicate' ? url : viewer.buildBoardUrl('https://workmate.example.com', 'oc_team')
+    mock.tabs.push(
+      { tabId: 'old', tabName: '任务看板', tabType: 'url', url },
+      { tabId: 'second', tabName: '任务看板', tabType: 'url', url: second },
+    )
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, chatTabUrl: url })
+    for (const action of ['syncChatTab', 'removeChatTab'] as const) {
+      expect(await service[action]('oc_team', bot.id)).toMatchObject({ ok: false, error: expect.stringContaining('多个') })
+      expect(store.topicBoardRepo.getBoard('oc_team')?.chatTabUrl).toBe(url)
+    }
+    expect(mock.calls.createdTabs).toHaveLength(0)
+    expect(mock.calls.updatedTabs).toHaveLength(0)
+    expect(mock.calls.deletedTabs).toHaveLength(0)
+  })
+
+  it.each([
+    'https://old.example.org/workmate/chat-board?chat=other',
+    'https://old.example.org/other?chat=oc_team',
+    'https://old.example.org/workmate/chat-board?chat=oc_team&chat=other',
+    'file:///workmate/chat-board?chat=oc_team',
+  ])('does not adopt an unrelated saved URL %s', async (url) => {
+    const { store, service, mock, bot } = tabFixture()
+    mock.tabs.push({ tabId: 'other', tabName: '任务看板', tabType: 'url', url })
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, chatTabUrl: url })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'created' })
+    expect(mock.calls.updatedTabs).toHaveLength(0)
+    expect(mock.tabs[0]?.url).toBe(url)
+  })
+
+  it('does not replace an unrelated link even when the name and a stale stored ID match', async () => {
+    const { store, service, mock, bot } = tabFixture()
+    mock.tabs.push({ tabId: 'unrelated', tabName: '任务看板', tabType: 'url', url: 'https://other.example.org/workmate/chat-board?chat=oc_team' })
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, chatTabId: 'unrelated' })
+    const created = await service.syncChatTab('oc_team', bot.id)
+    expect(created).toMatchObject({ ok: true, action: 'created', tabId: 'tab_1' })
+    expect(mock.calls.updatedTabs).toHaveLength(0)
+    expect(mock.tabs[1]?.isBuiltIn).toBe(true)
+    mock.tabs[1] = { ...mock.tabs[1]!, url: 'https://other.example.org/replaced' }
+    await service.removeChatTab('oc_team', bot.id)
+    expect(mock.calls.deletedTabs).toHaveLength(0)
+  })
+
+  it.each(['none', 'unique', 'duplicate', 'duplicate-with-id', 'wrong-id', 'wrong-url'])(
+    'checks the complete first readback with %s receipt or match', async mode => {
+      const { store, service, mock, bot } = tabFixture()
+      vi.mocked(mock.transport.createChatTab).mockImplementationOnce(async (_chat, input) => {
+        const tab = { ...input, tabId: 'first', tabType: 'url' }
+        if (mode !== 'none') mock.tabs.push(mode === 'wrong-url' ? { ...tab, url: input.url + '-other' } : tab)
+        if (mode.startsWith('duplicate')) mock.tabs.push({ ...tab, tabId: 'second' })
+        if (mode === 'wrong-id') return { ...tab, tabId: 'different' }
+        return mode === 'duplicate-with-id' ? tab : undefined
+      })
+      const first = await service.syncChatTab('oc_team', bot.id)
+      const board = store.topicBoardRepo.getBoard('oc_team')
+      expect(first.ok).toBe(mode === 'unique')
+      expect(board?.chatTabId).toBe(mode === 'unique' ? 'first' : undefined)
+      expect(Boolean(board?.lastSyncedAtMs)).toBe(mode === 'unique')
+      expect(board?.chatTabUrl).toBeTruthy()
+      if (mode !== 'unique') {
+        expect((await service.syncChatTab('oc_team', bot.id)).ok).toBe(false)
+        expect((await service.removeChatTab('oc_team', bot.id)).ok).toBe(false)
+        expect(mock.transport.createChatTab).toHaveBeenCalledOnce()
+        expect(mock.calls.deletedTabs).toHaveLength(0)
+      }
+    },
+  )
+
+  it('keeps the verified old ID and URL when an upgrade reads back multiple candidates', async () => {
+    const { store, service, mock, bot, viewer } = tabFixture()
+    const url = viewer.buildBoardUrl('https://old.example.org', 'oc_team')!
+    const previous = { chatTabId: 'legacy', chatTabUrl: url, lastSyncedAtMs: 100 }
+    store.topicBoardRepo.upsertBoard({ chatId: 'oc_team', botId: bot.id, ...previous })
+    mock.tabs.push({ tabId: 'legacy', tabType: 'url', tabName: '任务看板', url })
+    vi.mocked(mock.transport.listChatTabs).mockResolvedValueOnce([...mock.tabs]).mockImplementationOnce(async () => [
+      mock.tabs[0]!, { ...mock.tabs[0]!, tabId: 'other' },
+    ])
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: false, error: expect.stringContaining('多个') })
+    expect(store.topicBoardRepo.getBoard('oc_team')).toMatchObject(previous)
+  })
+
+  it.each(['missing', 'false', 'denied', 'changed app'])('never confirms an unverifiable write on %s readback', async (fault) => {
+    const { store, service, mock, bot } = tabFixture()
+    const read = vi.mocked(mock.transport.listChatTabs)
+    read.mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+      if (fault === 'denied') throw { code: 99991672 }
+      if (fault === 'changed app') store.upsertBot({ ...bot, larkAppId: 'changed' })
+      return [{ ...mock.tabs[0]!, isBuiltIn: fault === 'false' ? false : fault === 'missing' ? undefined : true }]
+    })
+    expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: false })
+    expect(store.topicBoardRepo.getBoard('oc_team')?.chatTabId).toBeUndefined()
+    expect(mock.calls.createdTabs).toHaveLength(1)
+    if (fault !== 'changed app') {
+      expect(await service.syncChatTab('oc_team', bot.id)).toMatchObject({ ok: true, action: 'unchanged' })
+      expect(mock.calls.createdTabs).toHaveLength(1)
+    }
+  })
+
+  it('renews expiring links with embedding enabled, skips list reads on ordinary renames and respects disable', async () => {
+    const { store, service, mock, bot, viewer, topics } = tabFixture()
+    const chatId = 'oc_team'
+    const url = viewer.buildBoardUrl('https://workmate.example.com', chatId, { ttlMs: 60_000 })!
+    mock.tabs.push({ tabId: 'legacy', tabName: '任务看板', tabType: 'url', url, isBuiltIn: false })
+    store.topicBoardRepo.upsertBoard({ chatId, botId: bot.id, chatTabId: 'legacy', chatTabUrl: url })
+    await service.syncBoardNow(chatId, bot.id)
+    expect(mock.calls.updatedTabs[0]).toMatchObject({ tabId: 'legacy', isBuiltIn: true })
+    expect(mock.tabs[0]?.url).not.toBe(url)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const reads = vi.mocked(mock.transport.listChatTabs).mock.calls.length
+      store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: bot.id, title: 'old' })
+      topics.renameTopic({ chatId, topicAnchor: 'topic', botId: bot.id, rawTitle: 'new' })
+      await vi.advanceTimersByTimeAsync(2200)
+      expect(mock.calls.patchedCards.length).toBeGreaterThan(0)
+      expect(mock.transport.listChatTabs).toHaveBeenCalledTimes(reads)
+      store.upsertGroup({ chatId, botId: bot.id, topicBoardEnabled: 'on', topicChatTabEnabled: 'off' })
+      expect((await service.syncChatTab(chatId, bot.id)).ok).toBe(false)
+      expect(mock.transport.listChatTabs).toHaveBeenCalledTimes(reads)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['replacement app', 'replacement ID', 'empty read', 'original'])(
+    'checks confirmed ownership when a card refresh renews a ticket with %s', async mode => {
+      const { store, service, mock, bot, topics } = tabFixture()
+      const chatId = 'oc_team'
+      const original = await service.syncChatTab(chatId, bot.id)
+      expect(original.ok).toBe(true)
+      expect((await service.syncBoardNow(chatId, bot.id)).ok).toBe(true)
+      const tab = mock.tabs[0]!
+      if (mode === 'replacement app') {
+        store.upsertBot({ ...bot, larkAppId: 'other-app' })
+        Object.assign(mock.transport.state, { larkAppId: 'other-app' })
+      }
+      if (mode === 'replacement ID') mock.tabs[0] = { ...tab, tabId: 'replacement' }
+      if (mode === 'empty read') vi.mocked(mock.transport.listChatTabs).mockResolvedValueOnce([])
+      store.rotateViewerTicketSecret()
+      store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic', ownerBotId: bot.id, title: 'old' })
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        topics.renameTopic({ chatId, topicAnchor: 'topic', botId: bot.id, rawTitle: 'new' })
+        await vi.advanceTimersByTimeAsync(2200)
+      } finally {
+        vi.useRealTimers()
+      }
+      expect(mock.calls.patchedCards.length + mock.calls.sentCards.length).toBeGreaterThan(1)
+      expect(mock.calls.createdTabs).toHaveLength(1)
+      expect(mock.calls.updatedTabs).toHaveLength(mode === 'original' ? 1 : 0)
+      expect(store.topicBoardRepo.tabActor(chatId)).toMatchObject({ botId: bot.id, appId: bot.larkAppId })
+      expect(store.topicBoardRepo.getBoard(chatId)?.chatTabId).toBe(tab.tabId)
+      if (mode !== 'original') expect(store.topicBoardRepo.getBoard(chatId)?.chatTabUrl).toBe(tab.url)
+    },
+  )
+
+  it('pages each status independently and searches titles or actual owners with matching totals', () => {
+    const { store, viewer, bot } = tabFixture()
+    const chatId = 'oc_team'
+    store.upsertBot(makeBot({ id: 'other', name: '海风', larkAppId: 'another' }))
+    for (let i = 0; i < 65; i++) {
+      store.topicRepo.upsertTopic({
+        chatId, topicAnchor: 'work-' + i, ownerBotId: bot.id, status: 'active',
+        title: '新任务 ' + i, nowMs: 2000, lastActorName: '海风',
+      })
+    }
+    for (const status of ['waiting', 'done'] as const) {
+      store.topicRepo.upsertTopic({ chatId, topicAnchor: status, ownerBotId: 'other', status, title: '旧任务 ' + status, nowMs: 10 })
+    }
+    store.topicRepo.upsertTopic({ chatId: 'elsewhere', topicAnchor: 'another', ownerBotId: 'other', title: '旧任务' })
+    const read = (pages = {}, query?: string) => viewer.buildPublicPayload(chatId, '', { pages, query })
+    const first = read()
+    expect(first.counts).toEqual({ active: 65, waiting: 1, done: 1 })
+    expect(first.items).toHaveLength(first.pageSize! + 2)
+    expect(first.items.filter((t) => t.status !== 'active')).toHaveLength(2)
+    const next = read({ active: 2, waiting: -1, done: 999 })
+    expect(next.pages).toEqual({ active: 2, waiting: 1, done: 1 })
+    const active = [...first.items, ...next.items].filter((t) => t.status === 'active').map((t) => t.topicAnchor)
+    expect(new Set(active).size).toBe(first.pageSize! * 2)
+    for (const query of ['旧任务', '海风']) {
+      const result = read({}, query)
+      expect(result.counts).toEqual({ active: 0, waiting: 1, done: 1 })
+      expect(result.totalMatched).toBe(2)
+      expect(result.items.map((t) => t.ownerName)).toEqual(['海风', '海风'])
+    }
+    expect(read({}, '%').totalMatched).toBe(0)
+  })
+
+  it('checks guest links in one batch and excludes private, cross-chat and dreaming sessions', () => {
+    const { store, bot } = tabFixture()
+    const chatId = 'oc_team'
+    const sessionViewer = new LarkSessionViewerService(makeMockCtx(), store)
+    onTestFinished(() => sessionViewer.dispose())
+    const viewer = new TopicBoardViewerService(store, () => sessionViewer)
+    store.upsertBot({ ...bot, dshSessionLinkInCard: true, sessionLinkGuestReadOnly: true })
+    store.upsertBot(makeBot({ id: 'private', larkAppId: 'other', sessionLinkGuestReadOnly: false }))
+    for (const key of ['ok', 'private', 'cross', 'dream', 'unknown']) {
+      const sid = 'session-' + key
+      store.topicRepo.upsertTopic({
+        chatId, topicAnchor: key, ownerBotId: bot.id, latestSessionId: sid, title: key,
+      })
+      if (key !== 'unknown') store.upsertManagedSession({
+        sessionId: sid, botId: key === 'private' ? 'private' : bot.id, chatId: key === 'cross' ? 'elsewhere' : chatId,
+        createdAtMs: 10, lastActivityMs: 20,
+      })
+    }
+    store.db.prepare('INSERT INTO dream_sessions (bot_id, session_id, status, date_key, last_activity_ms, payload_json) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(bot.id, 'session-dream', 'done', '2026-01-01', 10, '{}')
+    const batch = vi.spyOn(store.runtimeRepo, 'boardSessionOwners')
+    const read = () => viewer.buildPublicPayload(chatId, 'https://workmate.example.com', { pages: {} })
+    expect(read().items.filter((t) => t.sessionUrl).map((t) => t.title)).toEqual(['ok'])
+    expect(batch).toHaveBeenCalledTimes(1)
+    store.upsertBot({ ...bot, sessionLinkGuestReadOnly: false })
+    expect(read().items.every((t) => !t.sessionUrl)).toBe(true)
+    expect(batch).toHaveBeenCalledTimes(1)
+  })
+
+  it('upgrades a still-valid external tab on explicit board sync without creating a second card', async () => {
+    const { mock, bot, service } = tabFixture()
+    expect((await service.syncChatTab('oc_team', bot.id)).ok).toBe(true)
+    mock.tabs[0] = { ...mock.tabs[0]!, isBuiltIn: false }
+    await service.syncBoardNow('oc_team', bot.id)
+    await service.syncBoardNow('oc_team', bot.id)
+    expect(mock.calls.updatedTabs).toHaveLength(1)
+    expect(mock.calls.sentCards).toHaveLength(1)
+    expect(mock.calls.createdTabs).toHaveLength(1)
+    expect(mock.tabs[0]?.isBuiltIn).toBe(true)
+  })
+
+  it('keeps secrets out of display fields and refuses disabled or departed groups', () => {
+    const { viewer, bot, store } = tabFixture()
+    const chatId = 'oc_team'
+    store.topicRepo.upsertTopic({
+      chatId, topicAnchor: 'topic', ownerBotId: bot.id,
+      title: '交付 https://example.org/path?ticket=hidden launchToken=private-value',
+    })
+    const item = viewer.buildPublicPayload(chatId, '').items[0]!
+    expect(item.title).toContain('交付')
+    expect(item.title).not.toMatch(/hidden|private-value|launchToken/)
+    expect(viewer.buildBoardUrl('file:///tmp/board', chatId)).toBeUndefined()
+    expect(viewer.isChatBoardAccessible(chatId)).toBe(true)
+    store.mergeDiscoveredChats(bot.id, [])
+    expect(viewer.isChatBoardAccessible(chatId)).toBe(false)
+    store.mergeDiscoveredChats(bot.id, [{ botId: bot.id, chatId, chatName: 'fixture', botName: 'fixture', larkAppId: bot.larkAppId }])
+    store.upsertGroup({ botId: bot.id, chatId, topicChatTabEnabled: 'on', enabled: false })
+    expect(viewer.isChatBoardAccessible(chatId)).toBe(false)
+  })
+
   it('rejects loopback origin for Chat Tab and performs idempotent create -> unchanged -> update -> delete', async () => {
     const dir = createTempDir()
     const store = new LarkBridgeStore(dir)
@@ -925,6 +1242,9 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
       expect(created.tabId).toBe('tab_1')
       expect(created.url).toContain('/workmate/chat-board?chat=oc_team&ticket=')
 
+      // The first mount can precede discovery, but renewal needs an active binding.
+      expect((await boardService.syncChatTab('oc_team', bot.id)).ok).toBe(false)
+      store.upsertGroup({ botId: bot.id, chatId: 'oc_team', topicChatTabEnabled: 'on', enabled: true })
       // Repeat sync is idempotent (unchanged)
       const repeat = await boardService.syncChatTab('oc_team', bot.id)
       expect(repeat.ok).toBe(true)
@@ -1136,7 +1456,15 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
       expect(html).toContain('重构看板接口')
       expect(html).not.toContain('launchToken')
       expect(html).not.toContain('机密预算')
-      expect(htmlRes.headers.get('content-security-policy')).toContain('frame-ancestors')
+      expect(htmlRes.headers.get('content-security-policy')).toContain("frame-ancestors 'self' https://*.feishu.cn")
+      expect(htmlRes.headers.get('cache-control')).toBe('no-store')
+      expect(htmlRes.headers.get('referrer-policy')).toBe('no-referrer')
+      expect(html).not.toMatch(/<script[^>]* src=/)
+      const columns = await fetch(`${base}${WORKMATE_PUBLIC_CHAT_BOARD_API_PATH}?chat=oc_chat_a&view=columns&q=前端`, {
+        headers: { 'x-workmate-board-ticket': boardTicketA }, credentials: 'omit',
+      })
+      expect(columns.status).toBe(200)
+      expect(await columns.json()).toMatchObject({ counts: { active: 0, waiting: 0, done: 0 }, totalMatched: 0, items: [] })
 
       // Valid ticket -> 200 JSON (single-chat scoped)
       const apiRes = await fetch(
@@ -1381,7 +1709,7 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
     })
     store.upsertBot(adminBot)
     store.upsertBot(plainBot)
-    store.upsertGroup({ botId: adminBot.id, chatId: 'oc_team', chatName: '开发群', enabled: true })
+    store.upsertGroup({ botId: adminBot.id, chatId: 'oc_team', topicChatTabEnabled: 'on', enabled: true })
     store.topicRepo.upsertTopic({
       chatId: 'oc_team',
       topicAnchor: 'om_t_1',
@@ -1749,7 +2077,7 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
         chatId: 'oc_race',
         chatName: '竞态验证群',
         counts: { active: 1, waiting: 0, done: 1 },
-        totalMatched: 2,
+        totalMatched: 2, pageSize: 12, pages: { active: 1, waiting: 1, done: 1 },
         items: [
           {
             topicAnchor: 'om_1',
@@ -1782,7 +2110,9 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
       href: string
       target: string
       rel: string
-      style: Record<string, string>
+      id?: string
+      contains(el: unknown): boolean
+      style: { setProperty(name: string, value: string): void }
       attrs: Record<string, string>
       children: MockElement[]
       _text: string
@@ -1805,7 +2135,8 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
         href: '',
         target: '',
         rel: '',
-        style: {},
+        style: { setProperty() {} },
+        contains: () => false,
         attrs: {},
         children: [],
         _text: initialText,
@@ -1866,7 +2197,8 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
 
     runInNewContext(scriptMatch![1]!, {
       document: {
-        getElementById: (id: string) => elements[id] ?? null,
+        getElementById: (id: string) => elements[id] ?? Object.values(elements).flatMap((e) => e.children).find((e) => e.id === id),
+        addEventListener: vi.fn(),
         createElement: (tag: string) => makeEl(tag),
       },
       fetch: mockFetch,
@@ -1877,20 +2209,22 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
       clearTimeout,
     })
 
-    // Click "进行中" -> starts slow Request #1
-    const activeTab = elements['status-tabs']!.children.find((c) => c.textContent.includes('进行中'))
-    expect(activeTab).toBeDefined()
-    activeTab!.onclick!()
+    const filters = elements['status-tabs']!.children
+    const input = elements['search-input']!
+    const refresh = elements['refresh-btn']!.listeners.click![0]!
+    input.value = '进行中'
+    refresh()
+    refresh()
     expect(pendingFetches).toHaveLength(1)
-    expect(pendingFetches[0]!.url).toContain('status=active')
-
-    // Immediately click "已完成" while Request #1 is still in flight -> NOT dropped, aborts #1, starts #2
-    const doneTab = elements['status-tabs']!.children.find((c) => c.textContent.includes('已完成'))
-    expect(doneTab).toBeDefined()
-    doneTab!.onclick!()
-    expect(pendingFetches).toHaveLength(2)
+    expect(pendingFetches[0]!.url).not.toContain('ticket=')
+    expect(pendingFetches[0]!.url).toContain('view=columns')
+    filters[2]!.onclick!()
+    input.value = '已完成'
+    input.listeners.input![0]!()
     expect(pendingFetches[0]!.signal?.aborted).toBe(true)
-    expect(pendingFetches[1]!.url).toContain('status=done')
+    refresh()
+    expect(pendingFetches).toHaveLength(2)
+    expect(pendingFetches[1]!.url).toContain('q=' + encodeURIComponent('已完成'))
 
     // Request #2 resolves first with done item
     pendingFetches[1]!.resolve({
@@ -1935,7 +2269,7 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
     await new Promise((r) => setTimeout(r, 20))
     expect(elements['topic-list']!.textContent).toContain('已完成目标项')
     expect(elements['topic-list']!.textContent).not.toContain('过期进行中数据')
-    const activeTabAfter = elements['status-tabs']!.children.find((c) => c.className.includes('active'))
+    const activeTabAfter = filters.find((c) => c.attrs['aria-pressed'] === 'true')
     expect(activeTabAfter?.textContent).toContain('已完成')
   })
 })

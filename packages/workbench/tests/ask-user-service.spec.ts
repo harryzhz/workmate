@@ -15,6 +15,7 @@ import { prepareQuestionResume, questionReplyId } from '../src/ask-user-resume.j
 import { buildExecutingTurnContext } from '../src/inbound/turn-execution-envelope.js'
 import { prepareQuestionRetry } from '../src/question-admission.js'
 import { loadWaitingQuestions } from '../src/storage/waiting-questions.js'
+import { TopicService } from '../src/topics/topic-service.js'
 import { runTurnAndCollectReply } from '../src/turn-runner.js'
 
 function createFakeContext() {
@@ -555,7 +556,7 @@ function lateFixture() {
   const host = {
     ctx: fake.ctx, store, sessionWebUrl: () => undefined, getExecutingTurnContext: () => undefined,
     sendOriginCard: vi.fn(async () => ({ messageId: 'om_ask' })), patchOriginCard: vi.fn(async () => {}),
-    onHumanWaitChanged: vi.fn(), onInteractionSettled: vi.fn(), defaultTimeoutMs: 5000,
+    onHumanWaitChanged: vi.fn(), onInteractionPending: vi.fn(), onInteractionSettled: vi.fn(), defaultTimeoutMs: 5000,
     resumeQuestion: vi.fn((job: import('../src/ask-user-resume.js').QuestionResume) => {
       job.onAccepted()
       return true
@@ -572,6 +573,47 @@ function lateFixture() {
   return { host, fake, service, input, binding, click }
 }
 
+
+it('restores the waiting topic by question ID and clears it only after the original answer is accepted', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = lateFixture()
+  const wait = service.requestForSession(input)
+  expect(host.onInteractionPending).toHaveBeenCalledOnce()
+  const id = service.listPending()[0]!.id
+  const event = { interactionId: id, sessionId: input.sessionId, chatId: binding.chatId, kind: 'ask_user' }
+  expect(host.onInteractionPending).toHaveBeenCalledWith(expect.objectContaining(event))
+  await vi.advanceTimersByTimeAsync(5000)
+  expect((await wait).status).toBe('pending')
+  expect(host.onInteractionPending).toHaveBeenCalledOnce()
+  service.dispose()
+
+  const { store, ctx } = host
+  const anchor = binding.routeKey.split(':').at(-1)!
+  store.topicRepo.upsertTopic({
+    chatId: binding.chatId, ownerBotId: binding.botId, topicAnchor: anchor, rootMessageId: anchor,
+    latestSessionId: input.sessionId, status: 'waiting', title: '待答话题',
+  })
+  const status = () => store.topicRepo.getTopic(binding.chatId, anchor)?.status
+  const topics = new TopicService({ ctx, store, getTransport: () => undefined })
+  const restored = new FeishuAskUserService({
+    ...host,
+    onInteractionPending: e => topics.markWaitingBySession({ ...e, reason: e.kind }),
+    onInteractionSettled: e => topics.markActiveAfterInteractionBySession(e),
+  })
+  try {
+    restored.start()
+    host.resumeQuestion.mockImplementationOnce(() => true)
+    await restored.handleCardAction(click(id))
+    expect(host.resumeQuestion).toHaveBeenCalledOnce()
+    expect(status()).toBe('waiting')
+    host.resumeQuestion.mock.calls[0]![0].onAccepted()
+    expect(status()).toBe('active')
+    expect(host.sendOriginCard).toHaveBeenCalledOnce()
+  } finally {
+    restored.dispose()
+    topics.dispose()
+  }
+})
 
 function legacyQuestion(chatType: 'group' | 'p2p') {
   const fixture = lateFixture()

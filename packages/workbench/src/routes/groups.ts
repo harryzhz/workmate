@@ -1,7 +1,4 @@
-import {
-  resolveEffectiveTopicBoardEnabled,
-  resolveEffectiveTopicChatTabEnabled,
-} from '@workmate/channel-lark'
+import { resolveEffectiveTopicBoardEnabled } from '@workmate/channel-lark'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import { inspectChatTopicSurfaceState } from '../topics/topic-surface-state.js'
 import {
@@ -10,6 +7,7 @@ import {
   resolveCliCallerScope,
 } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
+import { removeUnusedChatTab, tabHandoffConflict } from './topic-cleanup.js'
 
 export const groupRoutes: readonly LarkRouteDefinition[] = [
   {
@@ -95,6 +93,7 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       if (manager.topicBoard?.isRemoving?.(chatId, botId)) {
         return ok({ ok: false, error: '正在删除数字伙伴或解绑群聊，请稍后重试' }, 409)
       }
+      const tabClosing = manager.topicBoard?.isTabClosing?.(chatId)
       const existingGroup = manager.store.getGroup(botId, chatId)
       const nextWorkingDir =
         typeof body.workingDir === 'string' ? body.workingDir : existingGroup?.workingDir ?? ''
@@ -114,11 +113,8 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       const prevSelfBoard = Boolean(
         prevSelfBot?.enabled && resolveEffectiveTopicBoardEnabled(prevSelfBot, existingGroup),
       )
-      const prevSelfTab = Boolean(
-        prevSelfBot?.enabled && resolveEffectiveTopicChatTabEnabled(prevSelfBot, existingGroup),
-      )
       const { syncLocalPeers, ...groupPatch } = body
-      const saved = manager.store.upsertGroup({ ...groupPatch, botId, chatId })
+      const saved = manager.store.upsertGroup({ ...groupPatch, botId, chatId }, { preventTabEnable: tabClosing })
       manager.cancelDisabledTurns?.(botId, chatId)
       await manager.syncGroupWorkspace(botId, chatId)
       const syncedLocalBotIds =
@@ -128,6 +124,8 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       for (const peerBotId of syncedLocalBotIds) {
         await manager.syncGroupWorkspace(peerBotId, chatId).catch(() => {})
       }
+      // The saved policy applies even when remote cleanup fails or takes time.
+      manager.sessionViewer?.invalidateAccess()
       const nextSurface = inspectChatTopicSurfaceState(manager.store, chatId)
       const shouldUnpinBoard =
         !nextSurface.anyBoardEnabled &&
@@ -135,20 +133,15 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
           prevSelfBoard ||
           (prevBoard && manager.store.topicBoardRepo.needsPinCleanup(prevBoard)))
       const cleanup = shouldUnpinBoard
-        ? await manager.topicBoard.unpinBoard(chatId, botId)
+        ? await manager.topicBoard?.unpinBoard(chatId, botId)
         : undefined
-      const shouldRemoveChatTab =
-        !nextSurface.anyChatTabEnabled &&
-        (prevSurface.anyChatTabEnabled ||
-          prevSelfTab ||
-          Boolean(prevBoard?.chatTabId) ||
-          Boolean(prevBoard?.chatTabUrl))
-      if (shouldRemoveChatTab) {
-        await manager.topicBoard?.removeChatTab?.(chatId, botId).catch(() => {})
-      }
-      manager.sessionViewer?.invalidateAccess()
-      if (cleanup && !cleanup.ok) {
-        return ok({ ok: false, error: `群配置已保存。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
+      const pinError = shouldUnpinBoard && !cleanup?.ok ? cleanup?.error || '看板 Pin 尚未清理' : undefined
+      const tabError = tabClosing ? undefined : await removeUnusedChatTab(
+        manager.topicBoard, manager.store.topicBoardRepo?.getBoard?.(chatId), nextSurface, botId,
+      )
+      const error = [pinError, tabError].filter(Boolean).join('。')
+      if (error) {
+        return ok({ ok: false, error: `群配置已保存。${error}，请重试`, warning: cleanup?.warning }, 409)
       }
       return ok({
         ok: true,
@@ -177,6 +170,8 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
       try {
         const remaining = inspectChatTopicSurfaceState(manager.store, chatId, botId)
         const board = manager.store.topicBoardRepo.getBoard(chatId)
+        const conflict = tabHandoffConflict(manager.store.topicBoardRepo, board, botId, remaining)
+        if (conflict) return ok({ ok: false, error: conflict }, 409)
         const needsCleanup = board && manager.store.topicBoardRepo.needsPinCleanup(board)
         if (needsCleanup && !remaining.anyBoardEnabled && !cleanupService) {
           return ok({ ok: false, error: '看板服务不可用，未解绑群聊，请稍后重试' }, 503)
@@ -188,8 +183,9 @@ export const groupRoutes: readonly LarkRouteDefinition[] = [
         if (cleanup && !cleanup.ok) {
           return ok({ ok: false, error: `未解绑群聊。${cleanup.error}，请重试`, warning: cleanup.warning }, 409)
         }
-        if (!remaining.anyChatTabEnabled && (!remaining.anyGroupBound || board?.chatTabId || board?.chatTabUrl)) {
-          await cleanupService?.removeChatTab(chatId, botId)
+        const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId)
+        if (tabError) {
+          return ok({ ok: false, error: `未解绑群聊。${tabError}，请重试`, warning: cleanup?.warning }, 409)
         }
         const deleted = manager.store.deleteGroup(botId, chatId)
         manager.cancelDisabledTurns?.(botId, chatId)

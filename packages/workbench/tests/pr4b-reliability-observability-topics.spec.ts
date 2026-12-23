@@ -1039,6 +1039,13 @@ describe('PR-4B Module 3: Memory caps & BotConnectionPool.stopAll() full cleanup
 // ── Module 4: Topic Board Lifecycle, ownerBotId Self-Heal & 60s Auth Cache ───
 
 describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 60s memberAuthCache', () => {
+  function mockTabRemoval(store: LarkBridgeStore) {
+    return vi.fn(async (chatId: string, botId: string) => {
+      store.topicBoardRepo.clearBoardTab(chatId, { botId })
+      return { ok: true as const }
+    })
+  }
+
   it('hands off chat_topics & chat_topic_boards on deleteBot when a successor exists, and cleans up + unpins remote board when last bot is deleted', async () => {
     const { dataDir, store } = makeStoreFixture('workmate-pr4b-delbot-')
     store.upsertBot(makeBot({ id: 'bot-1', name: 'Bot 1', larkAppId: 'cli_1', defaultWorkingDir: dataDir }))
@@ -1100,7 +1107,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     })
 
     const unpinBoard = vi.fn(async () => ({ ok: true as const }))
-    const removeChatTab = vi.fn(async () => ({ ok: true as const }))
+    const removeChatTab = mockTabRemoval(store)
     const fakeManager = {
       store,
       syncBot: vi.fn(async () => {}),
@@ -1120,7 +1127,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(unpinBoard).toHaveBeenCalledTimes(1)
     expect(unpinBoard).toHaveBeenCalledWith('chat_solo', 'bot-1')
     expect(removeChatTab).toHaveBeenCalledTimes(1)
-    expect(removeChatTab).toHaveBeenCalledWith('chat_solo', 'bot-1')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_solo', 'bot-1', 'if-unused')
     expect(store.topicRepo.getTopic('chat_solo', 'root_solo')).toBeUndefined()
     expect(store.topicBoardRepo.getBoard('chat_solo')).toBeUndefined()
 
@@ -1283,7 +1290,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     })
 
     const unpinBoard = vi.fn(async () => ({ ok: true as const }))
-    const removeChatTab = vi.fn(async () => ({ ok: true as const }))
+    const removeChatTab = mockTabRemoval(store)
     const fakeManager = {
       store,
       syncGroupWorkspace: vi.fn(async () => {}),
@@ -1305,7 +1312,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(put1.status).toBe(200)
     expect(unpinBoard).not.toHaveBeenCalled()
     expect(removeChatTab).toHaveBeenCalledTimes(1)
-    expect(removeChatTab).toHaveBeenCalledWith('chat_g', 'bot-a')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_g', 'bot-a', 'if-unused')
 
     // 2. Turning off bot-b's topicBoardEnabled -> now NO enabled bot wants the board -> unpins!
     const put2 = await dispatchLarkApiRequest(makeMockCtx(), fakeManager, {
@@ -1331,7 +1338,8 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(del1.status).toBe(200)
     expect(store.topicBoardRepo.getBoard('chat_g')).toBeDefined()
 
-    // 4. Deleting the last group binding (bot-b) -> unpins, removes tab, and calls deleteBoard(chat_g)
+    // Deleting the final binding must not try to remove the already cleared Tab again.
+    expect(store.topicBoardRepo.getBoard('chat_g')?.chatTabId).toBeUndefined()
     const del2 = await dispatchLarkApiRequest(makeMockCtx(), fakeManager, {
       method: 'DELETE',
       path: '/groups/bot-b/chat_g',
@@ -1340,7 +1348,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     })
     expect(del2.status).toBe(200)
     expect(unpinBoard).toHaveBeenCalledWith('chat_g', 'bot-b')
-    expect(removeChatTab).toHaveBeenCalledWith('chat_g', 'bot-b')
+    expect(removeChatTab).not.toHaveBeenCalled()
     expect(store.topicBoardRepo.getBoard('chat_g')).toBeUndefined()
   })
 
@@ -1636,7 +1644,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     })
 
     const unpinBoard = vi.fn(async () => ({ ok: true as const }))
-    const removeChatTab = vi.fn(async () => ({ ok: true as const }))
+    const removeChatTab = mockTabRemoval(store)
     const fakeManager = {
       store,
       syncBot: vi.fn(async () => {}),
@@ -1657,7 +1665,7 @@ describe('PR-4B Module 4: Topic board lifecycle closure, ownerBotId self-heal & 
     expect(unpinBoard).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner')
     expect(unpinBoard).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner')
     expect(removeChatTab).toHaveBeenCalledTimes(2)
-    expect(removeChatTab).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner')
-    expect(removeChatTab).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_disabled_peer', 'bot-owner', 'if-unused')
+    expect(removeChatTab).toHaveBeenCalledWith('chat_toggles_off_peer', 'bot-owner', 'if-unused')
   })
 })

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   LIVE_TOPIC_BOARD_CARD_MAX_BYTES,
   LarkBotConfigSchema,
@@ -9,7 +9,7 @@ import {
   resolveEffectiveTopicChatTabEnabled,
   type LiveTopicBoardCardItem,
 } from '../src/index.js'
-import { pinLarkMessage, unpinLarkMessage } from '../src/lark-chat-surface.js'
+import { createLarkChatTab, deleteLarkChatTabs, LarkTabReceiptError, listLarkChatTabs, updateLarkChatTab, pinLarkMessage, unpinLarkMessage } from '../src/lark-chat-surface.js'
 import { normalizeCardAction } from '../src/lark-transport-events.js'
 
 function makeItem(
@@ -217,4 +217,61 @@ describe('Phase 2 topic board cards, config resolution & slash commands', () => 
     })
     expect(Buffer.byteLength(JSON.stringify(tightCard), 'utf8')).toBeLessThanOrEqual(6_000)
   })
+})
+
+describe('Feishu URL tabs', () => {
+  const path = { chat_id: 'oc_team' }
+  const url = 'https://board.example.org/workmate/chat-board?chat=oc_team'
+  const raw = { tab_name: '任务看板', tab_id: 'demo', tab_type: 'url', tab_content: { url } }
+  const embedded = { ...raw, tab_config: { is_built_in: true } }
+  const ok = () => {}
+
+  it('passes and reads the embedded setting on create, update and list, without changing unrelated defaults', async () => {
+    const reply = { code: 0, data: { chat_tabs: [embedded] } }
+    const create = vi.fn(async () => reply)
+    const updateTabs = vi.fn(async () => reply)
+    const listTabs = vi.fn(async () => ({ code: 0, data: { chat_tabs: [
+      embedded, { ...raw, tab_id: 'old', tab_config: { is_built_in: false } }, { ...raw, tab_id: 'unknown' },
+    ] } }))
+    const client = { im: { chatTab: { create, updateTabs, listTabs } } } as unknown as Parameters<typeof listLarkChatTabs>[0]
+    const target = { tabName: raw.tab_name, url, isBuiltIn: true }
+    expect(await createLarkChatTab(client, ok, path.chat_id, target)).toMatchObject(target)
+    const { tab_id, ...input } = embedded
+    expect(create).toHaveBeenCalledWith({ path, data: { chat_tabs: [input] } })
+    expect(await updateLarkChatTab(client, ok, path.chat_id, { ...target, tabId: tab_id })).toMatchObject(target)
+    expect(updateTabs).toHaveBeenCalledWith({ path, data: { chat_tabs: [embedded] } })
+    expect((await listLarkChatTabs(client, ok, path.chat_id)).map((t) => t.isBuiltIn)).toEqual([true, false, undefined])
+    await createLarkChatTab(client, ok, path.chat_id, { tabName: '其他', url })
+    expect(create).toHaveBeenLastCalledWith({ path, data: { chat_tabs: [
+      { tab_name: '其他', tab_type: 'url', tab_content: { url } },
+    ] } })
+  })
+
+  it('never selects the first of multiple matching create receipts', async () => {
+    const create = vi.fn(async () => ({ code: 0, data: { chat_tabs: [embedded, { ...embedded, tab_id: 'other' }] } }))
+    const client = { im: { chatTab: { create } } } as unknown as Parameters<typeof createLarkChatTab>[0]
+    await expect(createLarkChatTab(client, ok, path.chat_id, { tabName: raw.tab_name, url })).rejects.toThrow('多个')
+  })
+
+  it.each([null, { ...embedded, tab_id: 10 }, { ...embedded, tab_content: { url: 42 } }])(
+    'preserves an accepted creation even when parsing %j fails', async entry => {
+      const create = async () => ({ code: 0, data: { chat_tabs: [entry] } })
+      const client = { im: { chatTab: { create } } } as unknown as Parameters<typeof createLarkChatTab>[0]
+      await expect(createLarkChatTab(client, ok, path.chat_id, { tabName: raw.tab_name, url }))
+        .rejects.toBeInstanceOf(LarkTabReceiptError)
+    },
+  )
+
+  it.each([undefined, {}, { code: '0' }, { code: 232001 }])('requires an explicit deletion acknowledgement for %j', async reply => {
+    const deleteTabs = async () => reply
+    const client = { im: { chatTab: { deleteTabs } } } as unknown as Parameters<typeof deleteLarkChatTabs>[0]
+    await expect(deleteLarkChatTabs(client, ok, path.chat_id, ['demo'])).rejects.toThrow('未确认')
+  })
+
+  it.each([{ code: 0, data: {} }, { data: { chat_tabs: [] } }, { code: 0, data: { chat_tabs: [{}] } }])(
+    'does not treat an invalid list response as an empty read %j', async reply => {
+      const client = { im: { chatTab: { listTabs: async () => reply } } } as unknown as Parameters<typeof listLarkChatTabs>[0]
+      await expect(listLarkChatTabs(client, ok, path.chat_id)).rejects.toThrow('标签页')
+    },
+  )
 })

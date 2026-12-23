@@ -8,6 +8,7 @@ import {
   LarkGroupConfigSchema,
   ListenerTemplateSchema,
   buildGroupKey,
+  resolveEffectiveTopicChatTabEnabled,
   type DiscoveredLarkChat,
   type LarkBotConfig,
   type LarkGroupConfig,
@@ -29,7 +30,7 @@ import {
   tightenFileMode,
   type BridgeDatabase,
 } from './database.js'
-import { deleteUnpinnedBoard } from './topic-board-repo.js'
+import { deleteClearedBoard, hasMaintainedTab, TAB_MAINTAINER_REQUIRED } from './topic-board-repo.js'
 
 const SNAPSHOT_DEBOUNCE_MS = 500
 const RUNTIME_CONCURRENCY_LIMITS_META_KEY = 'runtime_concurrency_limits_json'
@@ -147,7 +148,18 @@ export interface ConfigRepoCollabTeamHooks {
   readonly listBindings: () => readonly unknown[]
 }
 
+export class TabDeletionConflict extends Error {
+  constructor(message = '正在移除群标签页，未保存冲突的配置，请稍后重试') {
+    super(message)
+  }
+}
+
+function tabEnabled(bot?: LarkBotConfig, group?: LarkGroupConfig): boolean {
+  return Boolean(bot?.enabled && group?.enabled && resolveEffectiveTopicChatTabEnabled(bot, group))
+}
+
 export class ConfigRepo {
+  private readonly deletingTabs = new Set<string>()
   private readonly discoveredChats = new Map<string, DiscoveredLarkChat>()
   private readonly syncedChatBotIds = new Set<string>()
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null
@@ -243,6 +255,14 @@ export class ConfigRepo {
     return this.loadBotsCache().byId.get(id)
   }
 
+  // Listing can still observe a new successor. Once DELETE is issued, all config
+  // writers must reject a new effective binding until its receipt is processed.
+  reserveTabDeletion(chatId: string): () => void {
+    if (this.deletingTabs.has(chatId)) throw new TabDeletionConflict()
+    this.deletingTabs.add(chatId)
+    return () => { this.deletingTabs.delete(chatId) }
+  }
+
   upsertBot(
     raw: unknown,
     options: { readonly preserveUninitializedAdmins?: boolean } = {},
@@ -292,6 +312,10 @@ export class ConfigRepo {
             ...(needsInitFlag ? { adminUsersInitialized: true } : {}),
           }
 
+    for (const chatId of this.deletingTabs) {
+      const group = this.getGroup(finalBot.id, chatId)
+      if (!tabEnabled(existing, group) && tabEnabled(finalBot, group)) throw new TabDeletionConflict()
+    }
     this.db
       .prepare(
         `INSERT INTO bots (id, name, lark_app_id, enabled, config_json, updated_at_ms)
@@ -362,6 +386,7 @@ export class ConfigRepo {
 
   deleteBot(id: string): boolean {
     const deleted = this.db.transaction(() => {
+      if (hasMaintainedTab(this.db, id)) throw new TabDeletionConflict(TAB_MAINTAINER_REQUIRED)
       const res = this.db.prepare('DELETE FROM bots WHERE id = ?').run(id)
       if (Number(res.changes) === 0) return false
       this.db.prepare('DELETE FROM groups WHERE bot_id = ?').run(id)
@@ -404,7 +429,7 @@ export class ConfigRepo {
           this.handoffBoard(chatId, id, nextBotId)
         } else {
           deleteTopicsByChatStmt.run(chatId)
-          deleteUnpinnedBoard(this.db, chatId)
+          deleteClearedBoard(this.db, chatId)
         }
       }
 
@@ -491,7 +516,7 @@ export class ConfigRepo {
     return this.loadGroupsCache().byKey.get(key)
   }
 
-  upsertGroup(raw: unknown): LarkGroupConfig {
+  upsertGroup(raw: unknown, preventTabEnable = false): LarkGroupConfig {
     const candidate = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {}
     const botId = String(candidate.botId ?? '')
     const chatId = String(candidate.chatId ?? '')
@@ -523,6 +548,10 @@ export class ConfigRepo {
       delete merged.idleCloseMinutes
     }
     const parsed = LarkGroupConfigSchema.parse(merged)
+    if (preventTabEnable || this.deletingTabs.has(chatId)) {
+      const bot = this.getBot(botId)
+      if (!tabEnabled(bot, existing) && tabEnabled(bot, parsed)) throw new TabDeletionConflict()
+    }
     const now = Date.now()
 
     this.db.transaction(() => {
@@ -588,13 +617,14 @@ export class ConfigRepo {
 
   deleteGroup(botId: string, chatId: string): boolean {
     const existed = this.db.transaction(() => {
+      if (hasMaintainedTab(this.db, botId, chatId)) throw new TabDeletionConflict(TAB_MAINTAINER_REQUIRED)
       const res = this.db.prepare('DELETE FROM groups WHERE key = ?').run(buildGroupKey(botId, chatId))
       if (!Number(res.changes)) return false
       const nextBotId = this.findRemainingGroupBot(chatId)
       if (nextBotId) {
         this.handoffBoard(chatId, botId, nextBotId)
       } else {
-        deleteUnpinnedBoard(this.db, chatId)
+        deleteClearedBoard(this.db, chatId)
       }
       return true
     })

@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { encodeBase64Url, singleHeader } from './http-navigation-guard.js'
 import type { Context } from '@deepseek-ai/cordis'
-import { resolveEffectiveGuestReadOnly } from '@workmate/channel-lark'
+import { isGroupEnabled, resolveEffectiveGuestReadOnly } from '@workmate/channel-lark'
 import { LARK_SESSION_OPEN_PATH } from './session-handoff.js'
 import type { LarkBridgeStore } from './store.js'
 
@@ -738,6 +738,22 @@ export class LarkSessionViewerService {
             : this.store.getGroup(bot.id, ownership.chatId))
         : undefined
     return resolveEffectiveGuestReadOnly(bot, group)
+  }
+
+  boardSessionLinks(origin: string, chatId: string, ids: readonly string[]): Map<string, string> {
+    const links = new Map<string, string>()
+    const policies = new Map<string, boolean>()
+    for (const [sid, botId] of this.store.runtimeRepo.boardSessionOwners(ids, chatId)) {
+      if (!policies.has(botId)) {
+        const bot = this.store.getBot(botId)
+        const group = this.store.getEffectiveGroup(botId, chatId)
+        const inChat = !this.store.hasSyncedChatsForBot(botId) || this.store.isBotInChat(botId, chatId)
+        policies.set(botId, Boolean(bot?.enabled && inChat && isGroupEnabled(bot, group) &&
+          resolveEffectiveGuestReadOnly(bot, group)))
+      }
+      if (policies.get(botId)) links.set(sid, this.buildViewerUrl(origin, sid))
+    }
+    return links
   }
 
   isAvailable(): boolean {

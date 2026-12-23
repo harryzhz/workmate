@@ -18,6 +18,7 @@ import { readSessionPreview } from '../session-preview.js'
 import type { SlashCommandHost, SlashCommandInput } from '../slash-commands.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkSessionBinding } from '../types.js'
+import { readTabTarget } from './topic-tab-reconciliation.js'
 import { isGroupTopicEligible, resolveCanonicalTopicAnchor } from './topic-service.js'
 
 const MAX_TASKS_DISPLAY = 15
@@ -40,8 +41,14 @@ function persistChatTabToggle(
   chatId: string,
   botId: string,
   topicChatTabEnabled: 'on' | 'off',
-): void {
-  const ownerBotId = host.topics?.resolveOwnerBotId(chatId, botId) ?? botId
+): boolean {
+  const actor = readTabTarget(host.store.topicBoardRepo, chatId)?.actor
+  if (actor && topicChatTabEnabled === 'on') {
+    const bot = host.store.getBot(botId)
+    if (!bot?.enabled || actor.chatId !== chatId || actor.botId !== botId ||
+        actor.appId !== bot.larkAppId || !host.store.getGroup(botId, chatId)?.enabled) return false
+  }
+  const ownerBotId = actor ? botId : host.topics?.resolveOwnerBotId(chatId, botId) ?? botId
   const targetBotIds = new Set([botId, ownerBotId])
   for (const targetId of targetBotIds) {
     if (!host.store.getBot(targetId)) continue
@@ -53,6 +60,7 @@ function persistChatTabToggle(
       topicChatTabEnabled,
     })
   }
+  return true
 }
 
 async function handleTasksBoardOrTabAction(
@@ -101,8 +109,16 @@ async function handleTasksBoardOrTabAction(
     return
   }
 
+  if (host.topicBoard.isTabClosing?.(chatId)) {
+    await input.reply('正在移除本群标签页，请稍后重试。')
+    return
+  }
+
   if (action === 'tab') {
-    persistChatTabToggle(host, chatId, input.bot.id, 'on')
+    if (!persistChatTabToggle(host, chatId, input.bot.id, 'on')) {
+      await input.reply('群标签页已有维护伙伴，请使用原群绑定的原应用重试。')
+      return
+    }
     const res = await host.topicBoard.syncChatTab(chatId, input.bot.id)
     if (!res.ok) {
       await input.reply(`已记录群顶栏标签页开启状态，但挂载失败：${res.error ?? '未知错误'}`)
@@ -114,17 +130,19 @@ async function handleTasksBoardOrTabAction(
         : res.action === 'updated'
           ? '已更新群顶栏「任务看板」标签页。'
           : '已为本群挂载群顶栏「任务看板」标签页。'
-    await input.reply(label)
+    await input.reply(label + '已确认飞书内嵌配置，群成员需能访问看板服务地址。')
     return
   }
 
   persistChatTabToggle(host, chatId, input.bot.id, 'off')
-  const res = await host.topicBoard.removeChatTab(chatId, input.bot.id)
+  const res = await host.topicBoard.removeChatTab(chatId, input.bot.id, 'if-unused')
   if (!res.ok) {
     await input.reply(`已关闭群顶栏标签页配置，但移除远端标签页失败：${res.error ?? '未知错误'}`)
     return
   }
-  await input.reply('已关闭并移除本群顶栏「任务看板」标签页。')
+  await input.reply(res.action === 'unchanged'
+    ? '已关闭当前伙伴的群标签页配置。群内仍有其他伙伴启用看板，已保留标签页。'
+    : '已关闭并移除本群顶栏「任务看板」标签页。')
 }
 
 interface ParsedTasksFilter {
@@ -340,8 +358,8 @@ async function handleDoneCommand(
     return
   }
 
-  if (host.topics) {
-    await host.topics.markDone({
+  try {
+    const saved = await host.topics?.markDone({
       chatId: input.chatId,
       botId: input.bot.id,
       ...(ctx.topicAnchor ? { topicAnchor: ctx.topicAnchor } : {}),
@@ -351,6 +369,13 @@ async function handleDoneCommand(
       reason: 'command_done',
       createIfMissing: Boolean(binding || ctx.threadId || ctx.rootMessageId),
     })
+    if (saved?.status !== 'done') {
+      await input.reply('未能保存话题完成状态，请稍后重试。')
+      return
+    }
+  } catch {
+    await input.reply('保存话题完成状态失败，未归档当前会话，请稍后重试。')
+    return
   }
   await host.unbindRoute(input.routeKey, { archive: true })
   await input.reply('已标记当前话题为已完成（后续在此话题继续发言会自动重新开启）。')

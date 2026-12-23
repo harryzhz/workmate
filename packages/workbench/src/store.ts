@@ -585,8 +585,8 @@ export class LarkBridgeStore {
     return this.collabTeamRepo.deleteBinding(chatId)
   }
 
-  upsertGroup(raw: unknown): LarkGroupConfig {
-    return this.configRepo.upsertGroup(raw)
+  upsertGroup(raw: unknown, options?: { readonly preventTabEnable?: boolean }): LarkGroupConfig {
+    return this.configRepo.upsertGroup(raw, options?.preventTabEnable)
   }
 
   disableChatTopicBoard(chatId: string): void {

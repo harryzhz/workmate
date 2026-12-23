@@ -16,6 +16,7 @@ import {
   resolveAdminCliBotPrivilegeApproval,
 } from './admin-cli-guard.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
+import { removeUnusedChatTab, tabHandoffConflict } from './topic-cleanup.js'
 
 async function buildBotRecordView(
   manager: LarkBridgeManager,
@@ -489,18 +490,29 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
       const cleanupService = removal ?? manager.topicBoard
       try {
         const affectedBoards = manager.store.topicBoardRepo?.listBoards?.(botId, { includeBoundGroups: true }) ?? []
+        // Check all bound chats before removing any Pin or Tab in a different chat.
+        for (const board of affectedBoards) {
+          if (!board.chatTabId && !board.chatTabUrl) continue
+          const remaining = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
+          const conflict = tabHandoffConflict(manager.store.topicBoardRepo, board, botId, remaining)
+          if (conflict) return ok({ ok: false, error: conflict }, 409)
+        }
         let warning: string | undefined
         for (const board of affectedBoards) {
           const remaining = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
           if (!remaining.anyBoardEnabled && manager.store.topicBoardRepo.needsPinCleanup(board)) {
+            if (!cleanupService) {
+              return ok({ ok: false, error: '看板服务不可用，未删除数字伙伴，请稍后重试', warning }, 503)
+            }
             const cleanup = await cleanupService.unpinBoard(board.chatId, botId)
             warning ??= cleanup.warning
             if (!cleanup.ok) {
               return ok({ ok: false, error: `未删除数字伙伴。${cleanup.error}，请重试`, warning }, 409)
             }
           }
-          if (!remaining.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
-            await cleanupService.removeChatTab(board.chatId, botId)
+          const tabError = await removeUnusedChatTab(cleanupService, board, remaining, botId)
+          if (tabError) {
+            return ok({ ok: false, error: `未删除数字伙伴。${tabError}，请重试`, warning }, 409)
           }
         }
         const existed = manager.store.deleteBot(botId)
