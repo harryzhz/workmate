@@ -95,6 +95,22 @@ export type {
 const SEND_REPLY_RATE_LIMIT_DELAYS_MS: readonly number[] = [500, 1500]
 const SEND_REPLY_RATE_LIMIT_JITTER_MS = 250
 
+function waitForReplyRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, delayMs)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 function assertLarkApiResponseOk(res: unknown, action: string): void {
   if (!res || typeof res !== 'object') return
   const rec = res as { code?: unknown; msg?: unknown }
@@ -159,6 +175,10 @@ export interface LarkTransportCallbacks {
 }
 
 export interface SendLarkReplyOptions {
+  /** Cancels pending attempts, including the rate-limit wait. Does not revoke an in-flight request. */
+  readonly signal?: AbortSignal
+  /** Recheck the destination after a confirmed rate limit. No target cancels the retry. */
+  readonly resolveRetryTarget?: () => string | undefined
   readonly chatId: string
   readonly replyToMessageId?: string
   readonly replyMode: 'new-topic' | 'reply' | 'chat'
@@ -1236,10 +1256,15 @@ export class LarkBotTransport {
       ? JSON.stringify(options.card)
       : JSON.stringify(options.post ?? buildLarkPostPayload(options.text ?? ''))
 
-    const performSend = async (): Promise<SendLarkReplyResult> => {
-      if (options.replyToMessageId && options.replyMode !== 'chat') {
+    const performSend = async (attempt: number): Promise<SendLarkReplyResult> => {
+      let replyToMessageId = options.replyToMessageId
+      if (attempt > 0 && options.resolveRetryTarget) {
+        replyToMessageId = options.resolveRetryTarget()
+        if (!replyToMessageId) throw new DOMException('Reply target cancelled', 'AbortError')
+      }
+      if (replyToMessageId && options.replyMode !== 'chat') {
         const res = await this.client.im.message.reply({
-          path: { message_id: options.replyToMessageId },
+          path: { message_id: replyToMessageId },
           data: {
             msg_type: msgType,
             content,
@@ -1284,17 +1309,19 @@ export class LarkBotTransport {
       }
     }
 
-    return await this.runWithRateLimitRetry(performSend, options.chatId)
+    return await this.runWithRateLimitRetry(performSend, options.chatId, options.signal)
   }
 
   private async runWithRateLimitRetry<T>(
-    operation: () => Promise<T>,
+    operation: (attempt: number) => Promise<T>,
     chatId: string,
+    signal?: AbortSignal,
   ): Promise<T> {
     let attempt = 0
     while (true) {
+      signal?.throwIfAborted()
       try {
-        return await operation()
+        return await operation(attempt)
       } catch (err) {
         if (!isLarkRateLimitError(err) || attempt >= SEND_REPLY_RATE_LIMIT_DELAYS_MS.length) {
           throw err
@@ -1308,10 +1335,7 @@ export class LarkBotTransport {
           'warn',
           `sendReply rate-limited (chat=${chatId}, code=${detail.code ?? '429'}, attempt=${attempt}/${SEND_REPLY_RATE_LIMIT_DELAYS_MS.length}), retrying in ${delayMs}ms`,
         )
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, delayMs)
-          timer.unref?.()
-        })
+        await waitForReplyRetry(delayMs, signal)
       }
     }
   }

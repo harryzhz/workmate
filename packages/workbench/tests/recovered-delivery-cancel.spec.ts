@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  LarkBotConfigSchema, LarkGroupConfigSchema,
-  type InboundLarkMessage, type LarkBotTransport, type SendLarkReplyOptions,
+  LarkBotConfigSchema, LarkBotTransport, LarkGroupConfigSchema,
+  type InboundLarkMessage, type SendLarkReplyOptions,
 } from '@workmate/channel-lark'
 import { describe, expect, it, vi } from 'vitest'
 import { InboundPipeline, type InboundPipelineHost } from '../src/inbound-pipeline.js'
@@ -32,6 +32,8 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
   peers?: readonly (Partial<LarkPendingTurn> & { messageId: string })[]
   receipts?: readonly ('ok' | 'recalled' | 'timeout')[]
   blockAt?: number
+  adapter?: LarkBotTransport
+  replyMode?: SendLarkReplyOptions['replyMode']
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'workmate-recovery-'))
   const store = new LarkBridgeStore(dir)
@@ -43,9 +45,10 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
   const resume = Promise.withResolvers<void>()
   const pause = () => { blocked.resolve(); return resume.promise }
   let attempts = 0
-  const sendReply = vi.fn(async (_input: SendLarkReplyOptions) => {
+  const sendReply = vi.fn(async (input: SendLarkReplyOptions) => {
     const attempt = ++attempts
     if (phase !== 'read' && attempt === (options.blockAt ?? 1)) await pause()
+    if (options.adapter) return options.adapter.sendReply(input)
     const receipt = options.receipts?.[attempt - 1]
     if (receipt === 'recalled') throw Object.assign(new Error('recalled'), { code: 230006 })
     if (receipt === 'timeout') throw new Error('timeout')
@@ -91,7 +94,7 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
   members.forEach(({ messageId, ...overrides }, i) => store.upsertPendingTurn({
     id: 'pending-' + messageId, botId: bot.id, chatId: scope.chatId, messageId,
     routeKey: [bot.larkAppId, scope.chatId, scope.rootId].join(':'),
-    trigger: 'mention', replyMode: 'new-topic', allowSilentEmptyReply: false,
+    trigger: 'mention', replyMode: options.replyMode ?? 'new-topic', allowSilentEmptyReply: false,
     sessionId, startedAtMs: Date.now() - 5000 + i, status: 'interrupted',
     inboundMsg: msg(messageId), targetTurn: 1, traceId: 'trace_' + messageId, ...overrides,
   }))
@@ -102,6 +105,7 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
     store, topics, topic, sendReply, addReaction, dispatchStagedHandoff,
     recall: (messageId = 'om_next') => pipeline.handleMessageRecalled(bot.id, transport, { chatId: scope.chatId, messageId }),
     stop: () => pipeline.cancelThreadForBot({ botId: bot.id, ...scope }),
+    resume: () => resume.resolve(),
     finish: async () => {
       resume.resolve()
       await recovery
@@ -278,5 +282,147 @@ describe('completed batch recovery after a platform rejection', () => {
       expect(f.topic().turnCount).toBe(1)
       expect(f.store.listEvents(20).some(e => e.kind === 'reply')).toBe(false)
     } finally { f.close() }
+  })
+})
+
+type SdkResult = 'ok' | 'limited' | 'http429' | 'timeout' | 'recalled'
+
+function createRateLimitedAdapter(results: readonly SdkResult[]) {
+  const adapter = new LarkBotTransport(bot, { onMessage() {} })
+  const requests: string[] = []
+  const send = async ({ path, data }: { path?: { message_id: string }; data: { content: string; receive_id?: string } }) => {
+    const part = ['进度一', '进度二', '最终答复'].find(text => data.content.includes(text))
+    requests.push([path?.message_id ?? data.receive_id, part].join('/'))
+    switch (results[requests.length - 1]) {
+      case 'limited': return { code: 99991400, msg: 'limited' }
+      case 'http429': throw Object.assign(new Error('limited'), { response: { status: 429 } })
+      case 'timeout': throw new Error('timeout')
+      case 'recalled': return { code: 230006, msg: 'recalled' }
+      default: return { code: 0, data: {
+        message_id: 'om_sdk_' + requests.length, root_id: scope.rootId, thread_id: scope.threadId,
+      } }
+    }
+  }
+  Object.assign(adapter, { client: { im: { message: { reply: send, create: send } } } })
+  return { adapter, requests }
+}
+
+describe('completed recovery during Lark SDK rate-limit backoff', () => {
+  const final = 'om_next/最终答复'
+  const progress1 = 'om_next/进度一'
+  const progress2 = 'om_next/进度二'
+  const retry = 'om_first/最终答复'
+  // The first wait is 500–749 ms. At 800 ms the second wait is still pending.
+  const duringWait = (results: readonly SdkResult[]) =>
+    results.filter(r => r === 'limited' || r === 'http429').length === 2 ? 800 : 25
+
+  it.each([
+    { action: 'stop', results: ['limited'], before: [final] },
+    { action: 'stop', results: ['http429'], before: [final] },
+    { action: 'stop', results: ['limited', 'http429'], before: [final, final] },
+    { action: 'all', results: ['limited'], before: [final] },
+    { action: 'stop', results: ['limited'], before: [progress1] },
+    { action: 'all', results: ['ok', 'limited'], before: [progress1, progress2] },
+    { action: 'all', results: ['ok', 'limited', 'limited'], before: [progress1, progress2, progress2] },
+    { action: 'stop', results: ['limited'], before: ['oc_team/最终答复'] },
+  ] as const)('sends nothing after $action during $results for $before', async ({ action, results, before }) => {
+    const { adapter, requests } = createRateLimitedAdapter(results)
+    const f = await fixture(before[0] === progress1 ? 'intermediate' : 'send', true, {
+      peers: [survivor], adapter, replyMode: before[0].startsWith('oc_') ? 'chat' : 'new-topic',
+    })
+    try {
+      vi.useFakeTimers()
+      f.resume()
+      await vi.advanceTimersByTimeAsync(duringWait(results))
+      expect(requests).toEqual(before)
+      if (action === 'stop') expect(await f.stop()).toBe(2)
+      else {
+        f.recall()
+        f.recall(first.messageId)
+      }
+      await vi.advanceTimersByTimeAsync(5000)
+      await f.finish()
+      expect(requests).toEqual(before)
+      expect(f.store.listEvents(20).filter(e => e.kind === 'reply' || e.kind === 'error')).toEqual([])
+      expect(f.store.telemetryRepo.listBotMetricsMap().get(bot.id)?.repliedTotal ?? 0).toBe(0)
+      expect(f.topic()).toMatchObject({ turnCount: 1, status: 'active' })
+      expect(f.topic().statusReactionEmoji).toBeUndefined()
+      expect(f.dispatchStagedHandoff).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers(); f.close() }
+  })
+
+  it.each([
+    { recall: 'om_next', results: ['limited'], expected: [final, retry] },
+    { recall: 'om_next', results: ['limited', 'limited'], expected: [final, final, retry] },
+    { recall: 'om_next', results: ['ok', 'limited'], expected: [progress1, progress2, 'om_first/进度二', retry] },
+    { recall: 'om_first', results: ['http429'], expected: [final, final] },
+    { recall: '', results: ['limited', 'limited'], expected: [final, final, final] },
+    { recall: '', results: ['limited', 'recalled'], expected: [final, final, retry] },
+  ] as const)('delivers once to the live target after $results and recall "$recall"', async ({ recall, results, expected }) => {
+    const { adapter, requests } = createRateLimitedAdapter(results)
+    const f = await fixture(expected[0] === progress1 ? 'intermediate' : 'send', true, { adapter, peers: [survivor] })
+    try {
+      vi.useFakeTimers()
+      f.resume()
+      await vi.advanceTimersByTimeAsync(duringWait(results))
+      const limitedAt = results.findLastIndex(r => r === 'limited' || r === 'http429')
+      expect(requests).toEqual(expected.slice(0, limitedAt + 1))
+      if (recall) f.recall(recall)
+      await vi.advanceTimersByTimeAsync(5000)
+      await f.finish()
+      expect(requests).toEqual(expected)
+      const recipient = expected.at(-1) === retry ? 'om_first' : 'om_next'
+      const events = f.store.listEvents(20)
+      expect(events.filter(e => e.kind === 'reply').map(e => e.traceId)).toEqual(['trace_' + recipient])
+      expect(events.filter(e => e.summary.includes('230006'))).toHaveLength(results[1] === 'recalled' ? 1 : 0)
+      expect(f.topic()).toMatchObject({ turnCount: 2, statusReactionEmoji: 'OnIt' })
+      expect(f.dispatchStagedHandoff).toHaveBeenCalledTimes(1)
+      expect(f.dispatchStagedHandoff.mock.calls[0][0]).toMatchObject({
+        msg: { messageId: recipient }, traceId: 'trace_' + recipient,
+        pending: { summary: recipient === 'om_first' ? '有效请求' : '最新请求' },
+        sentReply: { messageId: 'om_sdk_' + expected.length },
+      })
+    } finally { vi.useRealTimers(); f.close() }
+  })
+
+  it('attributes a subsequent 230006 to the actual retry target and excludes its handoff', async () => {
+    const { adapter, requests } = createRateLimitedAdapter(['limited', 'recalled'])
+    const f = await fixture('send', true, {
+      adapter, peers: [first, { messageId: 'om_middle', pendingHandoff: handoff('已撤回') }],
+    })
+    try {
+      vi.useFakeTimers()
+      f.resume()
+      await vi.advanceTimersByTimeAsync(25)
+      f.recall()
+      await vi.advanceTimersByTimeAsync(5000)
+      await f.finish()
+      expect(requests).toEqual([final, 'om_middle/最终答复', retry])
+      const events = f.store.listEvents(20)
+      expect(events.filter(e => e.summary.includes('230006')).map(e => e.traceId)).toEqual(['trace_om_middle'])
+      expect(events.filter(e => e.kind === 'reply').map(e => e.traceId)).toEqual(['trace_om_first'])
+      expect(f.topic()).toMatchObject({ turnCount: 2, statusReactionEmoji: 'DONE' })
+      expect(f.dispatchStagedHandoff).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers(); f.close() }
+  })
+
+  it.each(['timeout', 'limited'] as const)('does not reset the retry limit or replay a %s after retargeting', async last => {
+    const { adapter, requests } = createRateLimitedAdapter(['limited', 'limited', last])
+    const f = await fixture('send', true, { adapter, peers: [survivor, { messageId: 'om_middle' }] })
+    try {
+      vi.useFakeTimers()
+      f.resume()
+      await vi.advanceTimersByTimeAsync(25)
+      f.recall()
+      await vi.advanceTimersByTimeAsync(800)
+      f.recall('om_middle')
+      await vi.advanceTimersByTimeAsync(5000)
+      await f.finish()
+      expect(requests).toEqual([final, 'om_middle/最终答复', retry])
+      expect(f.store.listEvents(20).filter(e => e.kind === 'reply')).toHaveLength(0)
+      expect(f.store.listEvents(20).filter(e => e.kind === 'error')).toHaveLength(1)
+      expect(f.topic().turnCount).toBe(1)
+      expect(f.dispatchStagedHandoff).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers(); f.close() }
   })
 })

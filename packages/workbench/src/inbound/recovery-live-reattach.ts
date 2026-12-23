@@ -860,14 +860,35 @@ function sameRecoveredReplyScope(lead: LarkPendingTurn, member: LarkPendingTurn)
   return lead.routeKey === member.routeKey && a?.rootId === b?.rootId
 }
 
-type RecoveredReplyTargets = ReturnType<typeof createRecoveredReplyTargets>
+interface RecoveredReplyTargets {
+  readonly signal: AbortSignal
+  readonly survivors: () => readonly LarkPendingTurn[]
+  readonly reject: (turn: LarkPendingTurn) => void
+  readonly dispose: () => void
+}
 
-export function createRecoveredReplyTargets(lead: LarkPendingTurn, active: () => readonly LarkPendingTurn[]) {
-  const rejected = new Set<string>()
+export function createRecoveredReplyTargets(
+  lead: LarkPendingTurn,
+  entries: readonly { member: LarkPendingTurn; signal?: AbortSignal }[],
+  isDisposed: () => boolean,
+): RecoveredReplyTargets {
+  // Keep the same backoff and retry budget while any eligible destination remains.
+  const batch = new AbortController()
+  const remaining = new Map<string, LarkPendingTurn>()
+  const exclude = (turn: LarkPendingTurn) => {
+    remaining.delete(turn.messageId)
+    if (!remaining.size) batch.abort()
+  }
+  for (const { member, signal } of entries) {
+    if (signal?.aborted || !sameRecoveredReplyScope(lead, member)) continue
+    remaining.set(member.messageId, member)
+    signal?.addEventListener('abort', () => exclude(member), { once: true, signal: batch.signal })
+  }
   return {
-    survivors: () => active().filter(member =>
-      !rejected.has(member.messageId) && sameRecoveredReplyScope(lead, member)),
-    reject(turn: LarkPendingTurn) { rejected.add(turn.messageId) },
+    signal: batch.signal,
+    survivors: () => isDisposed() ? [] : [...remaining.values()],
+    reject: exclude,
+    dispose: () => batch.abort(),
   }
 }
 
@@ -895,8 +916,9 @@ function recoveredDeliveryEvent(turn: LarkPendingTurn) {
 async function sendRecoveredPart(input: RecoveredReplyInput, markdown: string, isFinalMessage: boolean) {
   const { host, bot, transport, targets, plan, topicTitle } = input
   while (true) {
-    const turn = targets.survivors().at(-1)
-    if (!turn) return undefined
+    const initial = targets.survivors().at(-1)
+    if (!initial) return undefined
+    let turn = initial
     const payload = buildRecoveredReplyPayload({
       host, bot, cardBot: plan.cardBot, useCard: plan.useCard, markdown, isFinalMessage,
       ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
@@ -905,9 +927,17 @@ async function sendRecoveredPart(input: RecoveredReplyInput, markdown: string, i
     try {
       const receipt = await transport.sendReply({
         chatId: turn.chatId, replyToMessageId: turn.messageId, replyMode: turn.replyMode, ...payload,
+        signal: targets.signal,
+        resolveRetryTarget: () => {
+          const current = targets.survivors().at(-1)
+          if (!current) return undefined
+          turn = current
+          return turn.messageId
+        },
       })
       return { receipt }
     } catch (error) {
+      if (!targets.survivors().length) return undefined
       // Only a definitive rejection permits retrying this part. A recall event may already
       // have advanced the batch while the SDK was waiting for this exact target's receipt.
       if (!isLarkMessageRecalledError(error) || turn.replyMode === 'chat') {
@@ -917,7 +947,6 @@ async function sendRecoveredPart(input: RecoveredReplyInput, markdown: string, i
         )
         return { error }
       }
-      if (!targets.survivors().length) return undefined
       targets.reject(turn)
       host.store.recordEvent({
         ...recoveredDeliveryEvent(turn), kind: 'lifecycle',
@@ -1184,7 +1213,7 @@ export async function deliverRecoveredCompletedTurn(
   input: DeliverRecoveredCompletedTurnInput,
 ): Promise<void> {
   const targets = input.targets ?? createRecoveredReplyTargets(
-    input.turn, () => [...(input.peerTurns ?? []), input.turn],
+    input.turn, [...(input.peerTurns ?? []), input.turn].map(member => ({ member })), () => host.isDisposed(),
   )
   const { survivors } = targets
   const members = survivors()

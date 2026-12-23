@@ -437,7 +437,7 @@ sequenceDiagram
    - 每个在途回合在 `pending_turns` 持久化完整可重放的入站消息快照（`inbound_msg_json`）、`sessionId`、`reactionId`、`intermediate_sent_count`、`handoff_turns_json`、事件流活跃心跳（`last_activity_at_ms`，每 15s 节流落盘）、停机冻结时刻与中断类型（`interrupted_at_ms` / `interrupt_kind`）以及分离的崩溃/优雅重启恢复计数（`recovery_attempts` / `graceful_recovery_attempts`）；同时 `lifecycle status / drain` 的 `activeTurns` 实时暴露 `lastActivityAtMs`、`idleSec` 与 `willAutoResume`，便于运维区分活跃长任务与静默卡死任务；
    - 发生停机或 HMR 重载时，不再因单轮已运行超过 15 分钟就误杀在途长任务，而是只要未超绝对安全上限（6 小时）与恢复配额，一律将可恢复回合标记为 `interrupted`（`interrupt_kind = 'graceful_shutdown'` + `interrupted_at_ms`）落盘，并在 `2.5s` 并行停机预算内完成句柄释放、SQLite WAL checkpoint 与 `bridge.lock` 释放；
    - 新进程启动并连上飞书后自动按三步恢复：
-     1. **先查已完成未送达**：从持久化 DSH 会话**尾部 2000 条事件滑窗**（兼容超长复用会话）核对匹配该 `messageId` 的 turn 是否已 `turn/end (completed)`，若已完成，仅向仍有效的请求补发一次。读取期间停止或撤回的请求不再投递，等待回执期间取消的请求不记成功、不更新看板轮数、不交棒。合批补发过程消息或最终回复时，飞书若明确拒绝目标（`230006`），排除该目标及其交棒，只向同一回复范围内仍有效的成员重试被拒的这一段。已成功或结果未知的部分不重发。
+     1. **先查已完成未送达**：从持久化 DSH 会话**尾部 2000 条事件滑窗**（兼容超长复用会话）核对匹配该 `messageId` 的 turn 是否已 `turn/end (completed)`，若已完成，仅向仍有效的请求补发一次。读取期间停止或撤回的请求不再投递，等待回执期间取消的请求不记成功、不更新看板轮数、不交棒。合批补发过程消息或最终回复时，飞书若明确拒绝目标（`230006`），排除该目标及其交棒，只向同一回复范围内仍有效的成员重试被拒的这一段。已成功或结果未知的部分不重发。飞书明确限流后，整批取消会立即结束等待。每次重试前重新核对同范围有效目标。等待期间撤回当前目标，剩余请求接续该段并共用原有的两次限流重试机会。
      2. **自动续跑护栏**：按**停机中断距今时长**（`now - (interruptedAtMs ?? lastActivityAtMs ?? startedAtMs) <= 15 分钟`，而非单轮总耗时）且满足总时长上限（6 小时）与配额（计划内优雅重启允许最多连续 `3` 次续跑，异常崩溃严格限制 `1` 次防毒丸循环）时，沿用原 `reactionId` 自动恢复——已有 `sessionId` 则复用原会话并注入 `<restart_recovery>` 避免重复副作用，未建会话则按原消息重投；
      3. **防循环兜底**：停机超窗、超过恢复上限、缺快照（老版本记录）或 Bot/群已禁用时，才清理表情、记 `error` 审计并按需通知交互用户。
 3. **快速重启防撞锁（`InstanceLock.acquireAsync`）**：

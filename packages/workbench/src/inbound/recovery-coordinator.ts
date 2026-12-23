@@ -421,9 +421,7 @@ export class TurnRecoveryCoordinator {
     const claimed = survivingMembers.filter(member => this.host.store.deletePendingTurn(member.id))
     if (!claimed.length) return true
     const tracked = claimed.map(member => this.trackRecoveredDelivery(member))
-    const targets = createRecoveredReplyTargets(item, () => this.host.isDisposed() ? [] : tracked
-      .filter(entry => !entry.signal.aborted)
-      .map(entry => entry.member))
+    const targets = createRecoveredReplyTargets(item, tracked, () => this.host.isDisposed())
     try {
       await Promise.all(claimed.map(member => closePendingTurnOrphanCot(transport, member, 'done')))
       const lead = claimed.at(-1)!
@@ -439,6 +437,7 @@ export class TurnRecoveryCoordinator {
         this.recordHotReloadDelta({ completedDuringSwapCount: 1 })
       }
     } finally {
+      targets.dispose()
       for (const entry of tracked) entry.release()
     }
     return true

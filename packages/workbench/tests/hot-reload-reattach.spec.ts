@@ -1457,6 +1457,7 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     const dispatchStagedHandoff = vi.fn(async () => {})
     const host = {
       ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
+      isDisposed: () => false,
       store,
       sessionWebUrl: (sid: string) => `http://127.0.0.1:3980/#session=${sid}`,
       peerCollab: { dispatchStagedHandoff },
