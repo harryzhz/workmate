@@ -259,6 +259,12 @@ export function ExperimentalSection({
 
   return (
     <>
+      <GroupTitle>交互式回答</GroupTitle>
+      <SettingRow title="WorkMate Live" desc="在积压分析回答中调整假设、回放采样和导出交接单，所有推演仅在本地进行">
+        <Switch label="WorkMate Live" checked={experimental.live === true}
+          onChange={(live) => onChange({ ...experimental, live })} />
+      </SettingRow>
+
       <GroupTitle>Dreaming 与长期记忆</GroupTitle>
       <div className="fb-dream-card">
         <div className="fb-dream-head">

@@ -282,6 +282,7 @@ export function newBotConfig(
       tierRouting: buildDefaultNewBotTierRoutingConfig(runtimes, agentPreset, '', picked.model),
     },
     experimental: {
+      live: false,
       dreaming: {
         ...DEFAULT_DREAMING_CONFIG,
         enabled: true,
@@ -331,6 +332,7 @@ function toBotConfig(record: BotRecord): BotConfig {
       tierRouting: cloneTierRouting(cloned.router?.tierRouting),
     },
     experimental: {
+      live: cloned.experimental?.live === true,
       dreaming: {
         ...DEFAULT_DREAMING_CONFIG,
         ...(cloned.experimental?.dreaming ?? {}),

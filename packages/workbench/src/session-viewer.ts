@@ -624,6 +624,27 @@ export function renderViewerCarrierScript(options: ViewerCarrierScriptOptions): 
   return `(${installLarkViewerCarrier.toString()})(${arg},${createViewerMuxDriver.toString()});`
 }
 
+// The native boot graph includes Owner-only tools even for a read-only Peer. Exclude their
+// activation rows and batch references together. Bundles, RPC policies and Owner pages stay intact.
+const ownerTools = new Set([
+  '@deepseek-ai/dsh-cordis-client-runner',
+  '@deepseek-ai/dsh-client-ui-cordis',
+  '@deepseek-ai/dsh-client-ui-open-in-app',
+])
+
+function viewerBootGraph(html: string): string {
+  return html.replace(/(<script>globalThis\["__DSH_BOOT__"\]\s*=\s*)(\{[^<]*\})(<\/script>)/,
+    (_tag, prefix: string, json: string, suffix: string) => {
+      const graph = JSON.parse(json) as { entries: { id: string }[]; batches: { entries: string[] }[] }
+      graph.entries = graph.entries.filter(row => !ownerTools.has(row.id))
+      graph.batches = graph.batches.filter(batch => {
+        batch.entries = batch.entries.filter(id => !ownerTools.has(id))
+        return batch.entries.length > 0
+      })
+      return prefix + JSON.stringify(graph).replaceAll('<', '\\u003c') + suffix
+    })
+}
+
 /**
  * Transform DSH's native rendered `index.html` so it runs cleanly under
  * `/api/workmate/open?session=...&ticket=...` (2 segments below the app root)
@@ -633,7 +654,7 @@ export function transformViewerIndexHtml(
   rawHtml: string,
   options: ViewerCarrierScriptOptions,
 ): string {
-  const strippedManifest = rawHtml
+  const strippedManifest = viewerBootGraph(rawHtml)
     .split('\n')
     .filter((line) => !line.includes('rel="manifest"') && !line.includes("rel='manifest'"))
     .join('\n')

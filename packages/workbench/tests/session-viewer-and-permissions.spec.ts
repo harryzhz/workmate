@@ -298,6 +298,26 @@ describe('Read-only guest session viewer & RBAC policy', () => {
     expect(html).toContain('"sessionId":"sess-1"')
   })
 
+  it('omits Owner tools from the guest boot graph and leaves unrelated plugins and script safety intact', () => {
+    const runner = '@deepseek-ai/dsh-cordis-client-runner'
+    const cordis = '@deepseek-ai/dsh-client-ui-cordis'
+    const open = '@deepseek-ai/dsh-client-ui-open-in-app'
+    const chat = { id: 'chat', config: { title: '</script><script>unexpected()' } }
+    const graph = {
+      rev: 'test',
+      entries: [{ id: runner }, { id: cordis, inject: [runner] }, { id: open }, chat],
+      batches: [{ entries: [runner, cordis] }, { entries: [open, chat.id], url: 'chat-batch' }],
+    }
+    const input = JSON.stringify(graph).replaceAll('<', '\\u003c')
+    const script = (key: string) => '<script>globalThis["' + key + '"] = ' + input + '</script>'
+    const html = transformViewerIndexHtml('<head>' + script('__DSH_BOOT__') + script('other') + '</head>',
+      { sessionId: 'test', ticket: 'ticket' })
+    const output = html.split('globalThis["__DSH_BOOT__"] = ')[1]!.split('</script>')[0]!
+    expect(JSON.parse(output)).toEqual({ rev: 'test', entries: [chat], batches: [{ entries: ['chat'], url: 'chat-batch' }] })
+    expect(html).not.toContain('<script>unexpected()')
+    expect(html).toContain(script('other'))
+  })
+
   it('grants strictly read-only single-session + workspace bindings and denies Dreaming/disabled sessions', () => {
     const h = createViewerHarness({
       liveOrigin: 'http://198.51.100.10:3880',
