@@ -112,6 +112,51 @@ describe('Live proposal boundary', () => {
     expect(readLiveAnswer(raw, '今日实测 14:10 告警，积压54万条、流入3,000条/秒、实际写入每秒1500条')?.history).toEqual([verified])
   })
 
+  it('does not infer units from an assertion of authenticity or a question', () => {
+    const raw = answer + '\n' + fence([point], 'history')
+    const reading = question.replace('历史采样为', '')
+    const marked = reading.replace('流入3000', '流入3000条/秒').replace('写入1500', '写入每秒1500条')
+    const prefix = '本组按其他口径记录。请估算？\n历史采样为\n'
+    const minutes = '流入与写入均按条/分钟。'
+    for (const input of [
+      prefix + reading, prefix + marked, '请按每分钟条数估算。历史采样为' + reading,
+      '请按未确认的口径计算？历史采样为' + reading,
+      '11:00至15:00均按每分钟计算。请估算。历史采样为' + reading,
+      '今天实测11:00至15:00按分钟记录。请估算。历史采样为' + reading,
+      '数据属性待核。请估算。历史采样为' + marked,
+      minutes + '今天实测' + reading, minutes + '今天实测' + reading.replace('3000', '3000条/秒'),
+      minutes + '今天实测' + reading.replace('1500', '每秒1500条'),
+      minutes + '请推演。速率均为条/秒。今天实测' + reading,
+      '今天实测' + reading + '请按每分钟条数估算。',
+      '今天实测' + reading + '上述速率单位为条/分钟。',
+      '今天实测' + reading + '以上数据属性待核。请估算。历史采样为',
+    ]) expect(readLiveAnswer(raw, input), input).toEqual({ plan, history: [] })
+    for (const input of [minutes + '今天实测' + marked, prefix + '今天实测' + marked,
+      '请估算。历史采样为' + reading, '今天实测。速率均为条/秒。' + reading]) {
+      expect(readLiveAnswer(raw, input), input).toEqual({ plan, history: [verified] })
+    }
+  })
+
+  it('accepts a separate origin clock without erasing prior restrictions', () => {
+    const raw = answer + '\n' + fence([point], 'history')
+    const labelled = '今天实测14:10 告警，积压54万条、流入3000条/秒、写入1500条/秒。'
+    for (const origin of ['起点 14:24。', '今天14:24。', '当前是今天14:24。', '14:24起算。']) {
+      expect(readLiveAnswer(raw, origin + '数据属性待核。' + labelled)?.history).toEqual([verified])
+      expect(readLiveAnswer(raw, '速率单位为条/分钟。' + origin + question)?.history).toEqual([])
+    }
+    expect(readLiveAnswer(raw, '昨天。14:24起算。' + labelled)?.history).toEqual([])
+  })
+
+  it('scopes an explicit unit to its own measurement, not to later bare rates', () => {
+    const raw = answer + '\n' + fence([point, { ...point, at: '14:15' }], 'history')
+    const bare = question.replace('历史采样为', '')
+    const marked = bare.replace('3000', '每秒3000条').replace('1500', '1500条/秒')
+    const input = '下列速率单位为条/分钟。今天实测' + marked + bare.replace('14:10', '14:15')
+    expect(readLiveAnswer(raw, input)?.history).toEqual([verified])
+    expect(readLiveAnswer(raw, '今天实测' + bare + '今天实测' + bare.replace('14:10', '14:15') +
+      '以上均为假设。')?.history).toEqual([])
+  })
+
   it('preserves indented examples but conceals truncated top-level protocols across blocks', () => {
     for (const indent of ['    ', '\t', '  \t']) {
       const parts = ['示例', '', indent + '```workmate-live', indent + '普通占位', '', '结论保留']
