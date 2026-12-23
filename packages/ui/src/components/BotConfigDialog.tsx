@@ -14,7 +14,7 @@ import {
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
-import { fetchBridgeGroups } from '../state.js'
+import { fetchBridgeGroups, type RefreshRuntimes } from '../state.js'
 import {
   ACCESS_MODES,
   buildPresetTierRouting,
@@ -58,7 +58,7 @@ import { prepareBotDraft, resolveDraftModel, useDraftCatalogs } from './runtime-
 import { AgentRuntimeFields } from './AgentRuntimeFields.js'
 import { BotCardCallbackSetting } from './BotCardCallbackSetting.js'
 import { ChatSearchPicker } from './ChatSearchPicker.js'
-import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
+import { saveRuntimeConcurrency } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import { ExperimentalSection } from './ExperimentalSection.js'
@@ -392,7 +392,7 @@ export function BotConfigDialog({
   onAutoCreated: () => Promise<void>
   onExistingImported: (botName: string, eventSync?: BaselineEventSyncResult) => Promise<void>
   onRefresh: () => Promise<void>
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onAuthUpdated: () => Promise<void>
   onOpenAuth: () => void
   onOpenSession?: (sessionId: string) => void
@@ -544,7 +544,7 @@ function CreateBotDialog({
   onSave: (config: BotConfig, existingId: string | null) => Promise<void>
   onAutoCreated: () => Promise<void>
   onExistingImported: (botName: string, eventSync?: BaselineEventSyncResult) => Promise<void>
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onAuthUpdated: () => Promise<void>
 }) {
   const [createMode, setCreateMode] = useState<'auto' | 'existing'>('auto')
@@ -1053,7 +1053,7 @@ function EditBotDialog({
   onClose: () => void
   onSave: (config: BotConfig, existingId: string | null) => Promise<void>
   onSynced: () => Promise<void>
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onOpenAuth: () => void
   onOpenSession?: (sessionId: string) => void
 }) {
@@ -1133,25 +1133,12 @@ function EditBotDialog({
     try {
       const hasSignature = Boolean(draft.signature.trim())
       const showModel = Boolean(draft.replyFooterEnabled && draft.replyFooterModel)
-      const trimmedProfileId = draft.runtimeProfileId?.trim() || undefined
-      if (concurrencyDraft !== undefined && draft.agentPreset.trim()) {
-        const savedConcurrency = resolveRuntimeConcurrencyState(
-          runtimeConcurrency,
-          draft.agentPreset,
-          trimmedProfileId,
-        ).customLimit
-        if (concurrencyDraft !== savedConcurrency) {
-          await bridgeApi.setRuntimeConcurrency({
-            runtimeId: draft.agentPreset.trim(),
-            ...(trimmedProfileId ? { profileId: trimmedProfileId } : {}),
-            maxConcurrent: concurrencyDraft,
-          })
-          await onProfilesChanged?.()
-        }
-      }
+      const refreshed = concurrencyDraft === undefined
+        ? undefined
+        : await saveRuntimeConcurrency(draft, concurrencyDraft, runtimeConcurrency, onProfilesChanged)
       await onSave(
         {
-          ...prepareBotDraft(draft, ...profileState.forSave()),
+          ...prepareBotDraft(draft, ...profileState.forSave(refreshed)),
           replyFooterSignature: hasSignature,
           replyFooterEnabled: showModel || hasSignature,
         },

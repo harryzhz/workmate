@@ -8,6 +8,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
 import { REPLY_MODES, SESSION_MODES } from '../presets.js'
+import type { RefreshRuntimes } from '../state.js'
 import type {
   BotRecord,
   CollabTeamConfig,
@@ -145,7 +146,7 @@ export function TeamGroupBindingSubview({
   runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
   profileRevision?: number
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   registerBackHandler?: (handler: (() => boolean) | null) => void
   backLabel?: string
   onBack: () => void

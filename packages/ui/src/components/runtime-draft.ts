@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react'
 import { TASK_DIFFICULTY_TIERS } from '../presets.js'
+import type { RuntimeModelSnapshot } from '../state.js'
 import type {
   BotConfig,
   GroupConfig,
@@ -37,10 +38,12 @@ export function useDraftCatalogs(
   }, [revision, runtimes, models])
 
   // Keep the clicked draft, but validate it after the concurrency write and runtime refresh.
-  function forSave() {
+  function forSave(refreshed?: RuntimeModelSnapshot | void) {
     const current = latest.current
     if (current.revision !== revision) throw new Error('启动配置已变更，请核对后重新保存')
-    return [current.runtimes, current.models, readCatalogs()] as const
+    // The store can accept the refresh before React commits the new props.
+    const snapshot = refreshed ?? current
+    return [snapshot.runtimes, snapshot.models, readCatalogs()] as const
   }
   return { ...state, forSave }
 }

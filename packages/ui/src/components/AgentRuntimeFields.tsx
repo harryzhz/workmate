@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { IconSettingsOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { RefreshRuntimes } from '../state.js'
 import type {
   ModelGroup,
   RuntimeConcurrencyConfig,
@@ -109,7 +110,7 @@ export function AgentRuntimeFields({
   profileState?: ProfileCatalogState
   onChange: (next: AgentRuntimeSelection) => void
   onConcurrencyChange?: (next: number | null) => void
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onManageProfiles?: (runtime: RuntimeOption, initialProfileId?: string) => void
 }) {
   const runtime = runtimes.find((r) => r.id === value.agentPreset)

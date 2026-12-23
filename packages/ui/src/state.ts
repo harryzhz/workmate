@@ -58,6 +58,8 @@ export interface BridgeData {
 
 export type BridgeDataScope = 'cockpit' | 'workbench' | 'automation' | 'memory' | 'all'
 export type WorkbenchTabScope = 'bots' | 'groups' | 'sessions'
+export type RuntimeModelSnapshot = Pick<BridgeData, 'runtimes' | 'models'>
+export type RefreshRuntimes = () => Promise<RuntimeModelSnapshot | void>
 
 export interface UseBridgeDataOptions {
   readonly scope?: BridgeDataScope
@@ -380,8 +382,15 @@ export async function fetchBridgeAuth(force = false): Promise<void> {
   }
 }
 
-export async function fetchBridgeRuntimes(force = false): Promise<void> {
-  if (!force && isFresh('runtimes', RUNTIMES_TTL_MS) && sharedStore.data.runtimes.length > 0) return
+function currentRuntimeModels(): RuntimeModelSnapshot {
+  const { runtimes, models } = sharedStore.data
+  return { runtimes, models }
+}
+
+export async function fetchBridgeRuntimes(force = false): Promise<RuntimeModelSnapshot> {
+  if (!force && isFresh('runtimes', RUNTIMES_TTL_MS) && sharedStore.data.runtimes.length > 0) {
+    return currentRuntimeModels()
+  }
   try {
     await runDedup(force ? 'runtimes:force' : 'runtimes', async () => {
       const epoch = nextRequestEpoch('runtimes')
@@ -400,8 +409,10 @@ export async function fetchBridgeRuntimes(force = false): Promise<void> {
       }))
     })
   } catch {
-    // Non-fatal.
+    // A partial refresh cannot replace the last accepted pair.
   }
+  // A superseded request must also return the accepted pair, never its own response.
+  return currentRuntimeModels()
 }
 
 async function fetchBridgeListenerTemplates(force = false): Promise<void> {
@@ -581,7 +592,7 @@ export function prefetchScopeDependencies(
 export function useBridgeData(options: UseBridgeDataOptions = {}): BridgeData & {
   refresh: () => Promise<void>
   refreshAuth: (force?: boolean) => Promise<void>
-  refreshRuntimes: () => Promise<void>
+  refreshRuntimes: () => Promise<RuntimeModelSnapshot>
   refreshPluginUpdates: (options?: { check?: boolean; force?: boolean }) => Promise<PluginUpdatesOverview | null>
   error: string
 } {

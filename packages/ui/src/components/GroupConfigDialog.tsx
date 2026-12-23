@@ -26,6 +26,7 @@ import {
   TRIGGER_MODES,
   withInherit,
 } from '../presets.js'
+import type { RefreshRuntimes } from '../state.js'
 import type {
   BotRecord,
   ChatMemberItem,
@@ -45,7 +46,7 @@ import type {
   TriageDefaultsPayload,
 } from '../types.js'
 import { formatRoleLayerSourceTag } from './collab-team-helpers.js'
-import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
+import { saveRuntimeConcurrency } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import {
@@ -125,7 +126,7 @@ export function GroupConfigDialog({
   triageDefaults?: TriageDefaultsPayload
   onClose: () => void
   onSave: (config: GroupConfig, options?: { syncLocalPeers?: boolean }) => Promise<void>
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onOpenCreateTeam?: (chatId: string) => void
   onOpenTeamGroup?: (teamId: string, chatId: string) => void
   onAdoptGroupAsTeam?: (botId: string, chatId: string) => Promise<void>
@@ -316,25 +317,11 @@ export function GroupConfigDialog({
     setSaving(true)
     setError('')
     try {
-      if (runtimeMode === 'override' && concurrencyDraft !== undefined && overridePreset.trim()) {
-        const trimmedProfileId = draft.runtimeProfileId?.trim() || undefined
-        const savedConcurrency = resolveRuntimeConcurrencyState(
-          runtimeConcurrency,
-          overridePreset,
-          trimmedProfileId,
-        ).customLimit
-        if (concurrencyDraft !== savedConcurrency) {
-          await bridgeApi.setRuntimeConcurrency({
-            runtimeId: overridePreset.trim(),
-            ...(trimmedProfileId ? { profileId: trimmedProfileId } : {}),
-            maxConcurrent: concurrencyDraft,
-          })
-          await onProfilesChanged?.()
-        }
-      }
-      const savedDraft = prepareGroupDraft(
-        { ...draft, runtimeMode, agentPreset: overridePreset }, ...profileState.forSave(),
-      )
+      const selection = { ...draft, runtimeMode, agentPreset: overridePreset }
+      const refreshed = runtimeMode === 'override' && concurrencyDraft !== undefined
+        ? await saveRuntimeConcurrency(selection, concurrencyDraft, runtimeConcurrency, onProfilesChanged)
+        : undefined
+      const savedDraft = prepareGroupDraft(selection, ...profileState.forSave(refreshed))
       const finalDraft =
         savedDraft.collab && (collabCandidates.length > 0 || bot?.status?.botOpenId)
           ? {

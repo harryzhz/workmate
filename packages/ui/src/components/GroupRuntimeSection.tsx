@@ -1,5 +1,6 @@
 import { SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
 import { cloneRouterBypass, DEFAULT_ROUTER_BYPASS } from '../presets.js'
+import type { RefreshRuntimes } from '../state.js'
 import type {
   BotRecord,
   GroupConfig,
@@ -75,7 +76,7 @@ export function GroupRuntimeSection({
   concurrencyDraft: number | null | undefined
   onConcurrencyChange: (next: number | null | undefined) => void
   profileState: ProfileCatalogState
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onManageProfiles: (rt: RuntimeOption, initialProfileId?: string) => void
   onSwitchRuntimeMode: (nextMode: 'inherit' | 'override') => void
   patch: (p: Partial<GroupConfig>) => void
