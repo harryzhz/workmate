@@ -33,6 +33,7 @@ export interface CollabPeerRosterEntry {
 
 export interface CollabPeerRosterSnapshot {
   readonly peers: readonly CollabPeerRosterEntry[]
+  readonly teamManaged?: boolean
   readonly selfRole: 'coordinator' | 'member'
   readonly coordinatorName?: string
   readonly maxHops: number

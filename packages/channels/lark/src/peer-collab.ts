@@ -465,14 +465,30 @@ function truncateRoleBrief(raw: string | undefined, maxChars = 28): string {
   return clean.length > maxChars ? `${clean.slice(0, maxChars)}…` : clean
 }
 
+type CollabPromptInput = CollabPeerRosterSnapshot & { readonly finalRound?: boolean }
+
+function teamHumanActionNote(input: CollabPromptInput): string {
+  if (!input.teamManaged) return ''
+  const rules = [
+    '小队暂停：仅确需人介入时，公开回复或交互卡第一句就说清请谁到哪里对什么做什么，或给出可复制的回复；再说明原因、完成标准和谁接着做什么。身份不明只称发起人或相应负责人，别把上游机器人当人。',
+    '同批问题一次问清。决策优先用提问卡，列选项、影响、推荐及理由；操作给入口和步骤，只要最少回执或资料，不在群里索要密钥。',
+    '已送达且有效的原卡（含普通提问等待超时）优先：指出哪张卡、选什么或填什么并提交，不重问、不另要文字。未送达或失效只给可行路径；审批超时未授权，不代批、不默认授权，不编造链接或承诺自动恢复。',
+    '内部可解决、等待 CI、已完成、纯致谢或用户叫停时，不要人确认、传话或续接。',
+  ]
+  if (input.finalRound) {
+    rules.push(
+      '仅当只差继续接力，首句请发起人在本话题提及主控并回复一句以「继续」开头、写明剩余任务的具体原话，供直接复制；再说明已达上限和下一步。继续不等于授权其他操作。',
+    )
+  }
+  return rules.join('')
+}
+
 /**
  * Composes a first-turn `<collab_peers>` reminder block listing all configured
  * peer bots in a collaboration-enabled group so the agent knows its teammates,
  * responsibilities, and routing modes even on single-mention or listener turns.
  */
-export function composeCollabPeersReminder(
-  input: CollabPeerRosterSnapshot & { readonly finalRound?: boolean },
-): string {
+export function composeCollabPeersReminder(input: CollabPromptInput): string {
   if (input.peers.length === 0) return ''
   const roleHeader =
     input.selfRole === 'coordinator'
@@ -525,6 +541,8 @@ export function composeCollabPeersReminder(
     )
   }
 
+  const actionNote = teamHumanActionNote(input)
+  if (actionNote) lines.push(actionNote)
   lines.push('</collab_peers>')
   return lines.join('\n')
 }
@@ -534,9 +552,11 @@ export function composeCollabPeersReminder(
  * on subsequent turns of a long session so the agent retains teammate awareness
  * without repeating the full `<collab_peers>` block.
  */
-export function composeCollabPeersFollowupNote(input: CollabPeerRosterSnapshot): string {
+export function composeCollabPeersFollowupNote(input: CollabPromptInput): string {
+  const humanAction = teamHumanActionNote(input)
+  if (input.finalRound) return humanAction
   const actionable = input.peers.filter((p) => p.allowHandoff || (p.mode === 'local' && p.allowAsk))
-  if (actionable.length === 0) return ''
+  if (actionable.length === 0) return humanAction
   const roster = actionable
     .map((p) => {
       const brief = truncateRoleBrief(p.roleSummary)
@@ -550,5 +570,5 @@ export function composeCollabPeersFollowupNote(input: CollabPeerRosterSnapshot):
     cmds.includes('handoff') && cmds.includes('ask')
       ? '用 `workmate peer handoff / ask`（多步复核/改代码用 `handoff`，勿手写多 @）'
       : `用 \`workmate peer ${cmds.join(' / ')}\` 协同（勿手写多 @）`
-  return `协作伙伴：${roster}；${actionNote}。`
+  return `协作伙伴：${roster}；${actionNote}。${humanAction}`
 }

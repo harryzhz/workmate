@@ -488,25 +488,27 @@ export class InboundPayloadHydrator {
     readonly chatType: InboundLarkMessage['chatType']
     readonly chatId: string
     readonly selfBotOpenId?: string
+    readonly trigger: AgentDecision['trigger']
     readonly isNewSession: boolean
     readonly isFinalCollabRound: boolean
-  }): { readonly firstTurnReminder?: string; readonly followupNote?: string } {
-    if (input.chatType !== 'group') return {}
+  }): {
+    readonly firstTurnReminder?: string
+    readonly followupNote?: string
+    readonly teamManaged?: boolean
+  } {
+    if (input.chatType !== 'group' || input.trigger === 'peer-ask') return {}
     const roster = this.host.peerCollab?.resolvePromptCollabRoster?.({
       botId: input.botId,
       chatId: input.chatId,
       ...(input.selfBotOpenId ? { selfBotOpenId: input.selfBotOpenId } : {}),
     })
     if (!roster) return {}
+    const promptInput = { ...roster, finalRound: input.isFinalCollabRound }
     if (input.isNewSession) {
-      const firstTurnReminder = composeCollabPeersReminder({
-        ...roster,
-        ...(input.isFinalCollabRound ? { finalRound: true } : {}),
-      })
-      return firstTurnReminder ? { firstTurnReminder } : {}
+      const firstTurnReminder = composeCollabPeersReminder(promptInput)
+      return { firstTurnReminder, teamManaged: roster.teamManaged }
     }
-    if (input.isFinalCollabRound) return {}
-    const followupNote = composeCollabPeersFollowupNote(roster)
+    const followupNote = composeCollabPeersFollowupNote(promptInput)
     return followupNote ? { followupNote } : {}
   }
 
@@ -541,27 +543,35 @@ export class InboundPayloadHydrator {
           earlierBatchMessageIds.has(primary.msg.parentId)),
     )
 
-    const seenTurnReminders = new Set<string>()
-    const staticListenerReminders: string[] = []
-    const dynamicTurnReminders: string[] = []
-    for (const item of items) {
-      for (const r of item.decision.turnReminders) {
-        if (seenTurnReminders.has(r)) continue
-        seenTurnReminders.add(r)
-        if (r.trimStart().startsWith('<listener')) {
-          staticListenerReminders.push(r)
-        } else {
-          dynamicTurnReminders.push(r)
-        }
-      }
-    }
-
     const isFinalCollabRound = Boolean(
       effectiveDecision.peerCollab?.finalRound ||
         items.some((item) => item.decision.peerCollab?.finalRound),
     )
+    const seenTurnReminders = new Set<string>()
+    const staticListenerReminders: string[] = []
+    const dynamicTurnReminders: string[] = []
+    for (const item of items) {
+      for (const reminder of item.decision.turnReminders) {
+        if (seenTurnReminders.has(reminder)) continue
+        if (
+          isFinalCollabRound &&
+          !item.decision.peerCollab?.finalRound &&
+          reminder.startsWith('<peer_collab ')
+        ) {
+          continue
+        }
+        seenTurnReminders.add(reminder)
+        if (reminder.trimStart().startsWith('<listener')) {
+          staticListenerReminders.push(reminder)
+        } else {
+          dynamicTurnReminders.push(reminder)
+        }
+      }
+    }
+
     const collabHints = this.resolveCollabPromptHints({
       botId: bot.id,
+      trigger: effectiveDecision.trigger,
       chatType: primary.msg.chatType,
       chatId: primary.msg.chatId,
       ...(transport.state?.botOpenId ?? primary.msg.botOpenId
@@ -600,7 +610,8 @@ export class InboundPayloadHydrator {
 
       const inMultiTeamContext = Boolean(
         primary.msg.chatType === 'group' &&
-          this.host.store.inspectEffectiveGroup?.(bot.id, primary.msg.chatId)?.managed,
+          (collabHints.teamManaged ??
+            this.host.store.inspectEffectiveGroup?.(bot.id, primary.msg.chatId)?.managed),
       )
       const memoryReminder = this.host.memory?.composeFirstTurnReminder(
         {
@@ -733,6 +744,7 @@ export class InboundPayloadHydrator {
         replyMode: effectiveDecision.replyMode,
         useCard: effectiveDecision.useCard,
         includeFullGuide: isNewSession,
+        finalCollabRound: isFinalCollabRound,
         ...(collabHints.followupNote ? { collabFollowupNote: collabHints.followupNote } : {}),
         ...(primaryQuoteAlreadyInSession ? { quoteAlreadyInSession: true } : {}),
         ...(primaryQuote

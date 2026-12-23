@@ -171,6 +171,10 @@ describe('Peer-collab bot direct-mention guard (Step 0)', () => {
       expect(hop2.peerCollab?.finalRound).toBe(true)
       expect(hop2.promptText).toContain('final_round="true"')
       expect(hop2.promptText).toContain('末轮收敛约束')
+      expect(hop2.promptText).toContain('禁止继续交棒')
+      expect(hop2.promptText).toContain('人类发起人')
+      expect(hop2.promptText).not.toContain('拍板')
+      expect(hop2.promptText).not.toContain('小队暂停')
     }
 
     // Hop 3 (already at 2/2): hard blocked

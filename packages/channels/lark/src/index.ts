@@ -327,6 +327,7 @@ export {
   type MultiMentionCoordinatorElection,
 } from './peer-collab.js'
 export {
+  PEER_COLLAB_FINAL_ROUND_GUIDANCE,
   TOP_LEVEL_PEER_COLLAB_ANCHOR_PREFIX,
   TOP_LEVEL_PEER_COLLAB_ANCHOR_SUFFIX,
   composePeerCollabTurnReminder,

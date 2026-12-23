@@ -431,11 +431,15 @@ export class PeerCollabService
   private resolveGroupPeersSnapshot(botId: string, chatId: string): {
     readonly collab: GroupCollabConfig
     readonly peers: readonly ResolvedCollabPeer[]
+    readonly teamManaged: boolean
   } {
-    const group =
-      typeof this.host.store.getEffectiveGroup === 'function'
-        ? this.host.store.getEffectiveGroup(botId, chatId)
-        : this.host.store.getGroup(botId, chatId)
+    const { store } = this.host
+    const resolved = store.resolveEffectiveGroupWithInspection?.(botId, chatId)
+    const group = resolved
+      ? resolved.group
+      : typeof store.getEffectiveGroup === 'function'
+        ? store.getEffectiveGroup(botId, chatId)
+        : store.getGroup(botId, chatId)
     const collab = group?.collab ?? DISABLED_FALLBACK_GROUP_COLLAB
     const statuses = this.host.connections.listBotStatuses()
     const bots = this.host.store.listBots()
@@ -461,7 +465,7 @@ export class PeerCollabService
       }
     })
 
-    return { collab, peers }
+    return { collab, peers, teamManaged: resolved?.inspection.managed === true }
   }
 
   resolvePromptCollabRoster(input: {
@@ -469,7 +473,7 @@ export class PeerCollabService
     readonly chatId: string
     readonly selfBotOpenId?: string
   }): CollabPeerRosterSnapshot | undefined {
-    const { collab, peers } = this.resolveGroupPeersSnapshot(input.botId, input.chatId)
+    const { collab, peers, teamManaged } = this.resolveGroupPeersSnapshot(input.botId, input.chatId)
     if (!collab.enabled || peers.length === 0) return undefined
 
     const selfBot = this.host.store.getBot(input.botId)
@@ -509,6 +513,7 @@ export class PeerCollabService
 
     return {
       peers: rosterEntries,
+      teamManaged,
       selfRole: isSelfCoordinator ? 'coordinator' : 'member',
       ...(coordPeer ? { coordinatorName: coordPeer.name } : {}),
       maxHops: collab.maxHops,

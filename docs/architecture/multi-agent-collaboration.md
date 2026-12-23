@@ -54,11 +54,12 @@ flowchart TB
 - 跨机话题从最新消息向前逐页读取，只取计数所需的消息和发送者信息。机器人附件不计轮次，同一伙伴跨页连续发言只算一轮。读到最近的人类发言、话题起点或已能确定超限时停止。每页最多 50 条，最多 8 页，共用 1.5 秒时限。历史中断、游标异常或预算耗尽仍无法确认轮数时，拦截本次接力并记录 `peer_collab_history_incomplete`。普通历史查询仍最多返回 100 条。
 - 命中白名单时，按 `PeerHopTracker` 本地计数与远端话题历史重算（`countPriorPeerCollabHops`，同一伙伴连续发言合并为一轮）取最大值计算当前 `hopCount`：
   - `hopCount > maxHops`：直接阻断并记录 `peer_collab_events(kind='blocked')`。
-  - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，通知 Agent 汇总共识/分歧并 `@发起人` 拍板，同时后端硬拒绝该轮再次调用 `handoff`。
+  - `hopCount === maxHops`：注入 `<peer_collab final_round="true">`，汇总结果并通知已核实的人类发起人，不默认要求确认。后端同时拒绝暂存交棒和 `--immediate`。
 - 收到对方纯客套收尾（如「收到」「好的，辛苦了」「LGTM」）且无图片附件时，在 `InboundPipeline` 以零 LLM 成本快速静默跳过。
 
 ### Turn-End Dispatch（回合末统一交棒）与协作名录注入
 
+- **小队暂停时怎么说**：仅生效小队的公开协作轮次（含续聊和末轮）提示主控和成员：真要人介入，回复或卡片第一句写清谁在哪里做什么，再说原因、完成标准和下一步。决策列选项、影响和推荐理由；有效原卡只指引提交，不重复问，审批超时不算授权。仅缺接力时，例如「请发起人在本话题提及主控并回复『继续核对导出文件』。本轮已达上限，还剩文件核对，由主控接续安排。」继续不等于批准其他操作。内部可处理、等待 CI、已完成或用户叫停时不索要确认。这是提示规则，不改写出站消息或审批状态。
 - **协作名录自动注入（`<collab_peers>` + 续轮锚点）**：只要群聊开启 `collab.enabled` 且配置了协作伙伴，无论由 `listener`、单 `@` 还是多 `@` 触发，新会话首轮均由 `InboundPayloadHydrator` 自动注入 `<collab_peers>` 名录（包含伙伴名称、职责分工 `roleSummary`、路由模式 `local`/`feishu` 与主控身份）；长会话后续续轮（非末轮）则在 `<lark_context>` 内注入单行轻量协作锚点，防止长上下文稀释队友分工意识。对于单智能体 + 单群聊（非私聊、非复用原会话、非多群广播）的定时任务（`ScheduleNotifier`），首轮同样复用同一套 `resolvePromptCollabRoster` + `composeCollabPeersReminder` 自动注入 `<collab_peers>`。
 - **回合末统一交棒**：`workmate peer handoff` 默认将交棒请求暂存在当前活跃回合（群聊交互走 `TurnStateRegistry.stagePendingHandoff`，定时任务走 `ScheduleNotifier.stagePendingHandoff`，均保持同轮单槽替换语义防并发扇出），等待本轮主回复或定时任务主卡片成功投递飞书后再触发投递：
   - 若本轮被静默（`workmate silence` / 空输出 / `<no_reply/>`）、命中非工作日免打扰或 `notifyOn="error_only"`、撤回、禁用、裸 `/cancel` / `aborted` 取消或异常失败，暂存交棒自动清空，避免产生幽灵交棒；定时任务多目标广播时仅对归属 `(botId, chatId)` 的群聊派发一次。
