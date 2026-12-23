@@ -133,6 +133,12 @@ workmate migrate --from ~/.dsh
 
 ---
 
+## WorkMate Live (experimental, off by default)
+
+Enable **WorkMate Live** for an individual partner in its experimental settings. Ask when a backlog will clear and include the starting time, backlog size, throughput per group, arrival rate, deadline and any write limit. Feishu keeps the readable answer and the existing session link policy. In an authorized Owner session, a supported answer adds a local forecast, optional sample playback and an editable handover in the same conversation.
+
+The forecast assumes constant rates. Scrubbing actual samples changes the evidence cited in the handover and keeps the prediction origin fixed. Copy the text or download a PNG before refreshing. Drafts stay in page memory. Quoting a scenario only places it in the composer. Sending a question or applying a real change requires a separate user action.
+
 ## Real-World Use Cases
 
 | Use Case | Recommended Setup | Outcome |

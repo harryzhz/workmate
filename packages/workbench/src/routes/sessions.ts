@@ -1,3 +1,4 @@
+import { liveScope } from '../live.js'
 import type { ObservabilityWindow } from '../observability-types.js'
 import { readSessionPreview, type SessionPreviewPayload } from '../session-preview.js'
 import { isSyntheticDreamRecordId } from '../types.js'
@@ -22,6 +23,21 @@ function parseCollabTaskWindow(raw: string | null): ObservabilityWindow | undefi
 }
 
 export const sessionRoutes: readonly LarkRouteDefinition[] = [
+  {
+    method: 'GET',
+    pattern: '/sessions/:sessionId/live',
+    policy: 'owner',
+    handler: ({ manager, params }) => {
+      const id = params.sessionId ?? ''
+      const binding = manager.store.getBindingBySessionId(id)
+      const managed = manager.store.getManagedSession(id)
+      const owner = binding ?? managed
+      if (!owner || owner.sessionId !== id || (managed && managed.botId !== owner.botId)) {
+        return ok({ ok: true, scope: null })
+      }
+      return ok({ ok: true, scope: liveScope(manager.store.getBot(owner.botId), id) })
+    },
+  },
   {
     method: 'GET',
     pattern: '/bindings',

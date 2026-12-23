@@ -135,6 +135,7 @@ export interface GroupRouterConfig {
 }
 
 export interface BotExperimentalConfig {
+  live: boolean
   dreaming: BotDreamingConfig
   proactive: BotProactiveConfig
 }

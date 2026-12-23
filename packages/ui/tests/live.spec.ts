@@ -1,0 +1,85 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { LivePlan } from '@workmate/live'
+import { changeAssumptions, fitTarget, forecast, handoverLines, privateDraft } from '../src/live/scenario.js'
+import { completedProposal, liveQuestion, streamingNode } from '../src/host-compat/live-answer.js'
+
+vi.mock('../src/live/LivePanel.js', () => ({ LivePanel: () => null }))
+
+const plan: LivePlan = { v: 1, scope: 'ab12ab12ab12ab12', at: '14:24', backlog: 1800000,
+  perGroup: 500, inflow: 3000, minutes: 15, groups: 10, cap: null }
+const blocks = [{ kind: 'text', text: ['可按时清空。', '```workmate-live', JSON.stringify(plan), '```'].join('\n') }]
+
+describe('one answer, one set of assumptions', () => {
+  it('derives capacity and shows the binding limit even when adding groups cannot help', () => {
+    expect(forecast(plan)).toMatchObject({ minGroups: 10, eta: '14:39', met: true })
+    expect(fitTarget(plan, 10).groups).toBe(12)
+    const fast = changeAssumptions(plan, '目标10分钟，12组')!
+    expect(forecast({ ...plan, ...fast })).toMatchObject({ minGroups: 12, eta: '14:34', met: true })
+    const values = changeAssumptions(fast, '目标15分钟，流入3,600，写入上限4800')!
+    const f = forecast({ ...plan, ...values })
+    expect(f).toMatchObject({ written: 4800, net: 1200, required: 5600, capGap: 800, remaining: 720000,
+      deadline: '14:39', eta: '14:49', met: false })
+    expect(f.advice).toContain('仅加组数无效')
+    expect(changeAssumptions(values, '取消上限')?.cap).toBeNull()
+    expect(changeAssumptions(plan, '12组，流入-1')).toBeUndefined()
+    expect(changeAssumptions(plan, '组数20分钟')).toBeUndefined()
+    expect(changeAssumptions(plan, '请查询告警')).toBeUndefined()
+    expect(plan.groups).toBe(10)
+  })
+  it('handles nonpositive net, exact thresholds, zero backlog and day rollover', () => {
+    expect(forecast({ ...plan, groups: 6 })).toMatchObject({ eta: '无法清空', met: false })
+    expect(forecast({ ...plan, cap: 0 })).toMatchObject({ net: -3000, remaining: 4500000 })
+    expect(forecast({ ...plan, backlog: 0, cap: 0 })).toMatchObject({ seconds: 0, minGroups: 0 })
+    expect(forecast({ ...plan, at: '23:59', backlog: 120001 })).toMatchObject({ eta: '+1天 00:00:01' })
+    expect(forecast({ ...plan, backlog: 1800001 })).toMatchObject({ minGroups: 11, required: 5001, met: false })
+  })
+  it('separates selected evidence from the prediction origin and snapshots immutable text', () => {
+    const point = { at: '14:10', backlog: 540000, inflow: 3000, written: 1500 }
+    const draft = { audience: '项目负责人' as const, recipient: '值班组', note: '待核对' }
+    expect(privateDraft(draft)).toBe(false)
+    expect(privateDraft({ ...draft, note: 'Bearer example' })).toBe(true)
+    expect(privateDraft({ ...draft, note: '/private/test' })).toBe(true)
+    const snapshot = handoverLines(plan, point, draft).join('\n')
+    draft.note = '已更新'
+    expect(snapshot).toContain('14:10')
+    expect(snapshot).toContain('14:39')
+    expect(snapshot).toContain('待核对')
+    expect(snapshot).not.toContain(plan.scope)
+    expect(handoverLines(plan, undefined, draft).join('\n')).toContain('没有可用')
+  })
+})
+
+describe('host answer ownership', () => {
+  it('shows the original question without an injected protocol and preserves ordinary examples', () => {
+    const body = '示例 <workmate_live> 原样保留'
+    const raw = '<system_reminder>\n<workmate_live>hint</workmate_live>\n<lark_context />\n</system_reminder>\n\n<user_message>\n' + body + '\n</user_message>'
+    expect(liveQuestion(raw, 0)?.data.display).toBe(body)
+    expect(liveQuestion(body, 0)).toBeUndefined()
+    expect(liveQuestion(raw, 1)).toBeUndefined()
+  })
+  const node = { kind: 'assistant', turn: 2, step: 3, seq: 8, messageId: 'answer-a', blocks }
+  const step = { turn: 2, step: 3, blocks, status: 'settled', finalNode: node }
+  const turn = { turn: 2, status: 'closed', end: { data: { reason: { kind: 'completed' } } },
+    data: { get: () => ({ closing: step }) } }
+  it('only activates a completed, matching, durable assistant message', () => {
+    expect(completedProposal(turn, 8)?.revision).toBe('answer-a')
+    expect(completedProposal(turn, 7)).toBeUndefined()
+    expect(completedProposal({ ...turn, turn: 3 }, 8)).toBeUndefined()
+    expect(completedProposal({ ...turn, end: { data: { reason: { kind: 'aborted' } } } }, 8)).toBeUndefined()
+    for (const patch of [{ kind: 'user' }, { messageId: undefined }, { interrupted: true }, { step: 1 }]) {
+      const data = { get: () => ({ closing: { ...step, finalNode: { ...node, ...patch } } }) }
+      expect(completedProposal({ ...turn, data }, 8)).toBeUndefined()
+    }
+  })
+  it('withdraws the streaming contribution on turn end or interrupted step', () => {
+    const stream = (status: string, closed = false) => {
+      const current = { turn: 2, status: closed ? 'closed' : 'open',
+        steps: [{ step: 3, data: { get: () => ({ ...step, status }) } }] }
+      const start = { location: { turn: current }, event: { type: 'turn/start', seq: 2, data: { turn: 2 } } }
+      return streamingNode({ key: 'key', id: 'id', start, matches: [start] })
+    }
+    expect(stream('running')?.data.answer.plan).toEqual(plan)
+    expect(stream('interrupted')).toBeNull()
+    expect(stream('settled', true)).toBeNull()
+  })
+})

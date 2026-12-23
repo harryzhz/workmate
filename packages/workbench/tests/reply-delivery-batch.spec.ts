@@ -622,3 +622,30 @@ describe('TurnReplyDelivery batch settlement and failure handling contracts', ()
     )
   })
 })
+
+describe('Live Feishu delivery', () => {
+  const raw = ['可按时清空。', '```workmate-live', '{"v":1}', '```'].join('\n')
+  const bot = makeBot({ dshSessionLinkInCard: true })
+  it('publishes only the readable answer and the existing session footer on explicit card rejection', async () => {
+    const sendReply = vi.fn().mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
+      .mockResolvedValueOnce({ messageId: 'om_reply' })
+    const { delivery, transport } = createHarness({ sendReply })
+    await delivery.deliverReply(bot, transport, makeMsg(), makeDecision({ useCard: true }), 'test-session', raw)
+    expect(sendReply).toHaveBeenCalledTimes(2)
+    const [card, post] = sendReply.mock.calls.map(([input]) => JSON.stringify(input))
+    for (const body of [card, post]) {
+      expect(body).toContain('可按时清空')
+      expect(body).toContain('/sessions/test-session')
+      expect(body).not.toContain('workmate-live')
+    }
+    expect(sendReply.mock.calls[1]![0].post).toBeDefined()
+  })
+  it('does not replay uncertain sends or add links when disabled', async () => {
+    const sendReply = vi.fn().mockRejectedValue(new Error('network timeout'))
+    const { delivery, transport } = createHarness({ sendReply })
+    await expect(delivery.deliverReply(makeBot({ dshSessionLinkInCard: false }), transport, makeMsg(),
+      makeDecision({ useCard: true }), 'test-session', raw)).rejects.toThrow('network timeout')
+    expect(sendReply).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(sendReply.mock.calls)).not.toMatch(/workmate-live|test-session/)
+  })
+})

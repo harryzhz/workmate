@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { publicReply } from '@workmate/live'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -342,7 +343,7 @@ function appendAssistantMessageEvent(
   }
 
   const reasoning = reasoningParts.join('\n\n')
-  const text = textParts.join('\n\n')
+  const text = publicReply(textParts.join('\n\n'))
   if (text || reasoning || d?.interrupted) {
     pushProjectedItem(acc, {
       id: `asst-${seqKey}`,

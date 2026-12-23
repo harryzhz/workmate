@@ -223,6 +223,9 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'conversation.hero.brand.mark',
       'sidebar.brand.mark',
       'sidebar.brand.name',
+      'conversation.chat.markdown.fence',
+      'conversation.chat.markdown.fence',
+      'conversation.chat.turnTail',
       'main',
       'sidebar.panellist',
       'main',
@@ -237,6 +240,9 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       { name: 'conversation.hero.brand.mark' },
       { name: 'sidebar.brand.mark' },
       { name: 'sidebar.brand.name' },
+      { name: 'conversation.chat.markdown.fence', key: 'workmate-live', id: 'workmate.workmate-live' },
+      { name: 'conversation.chat.markdown.fence', key: 'workmate-history', id: 'workmate.workmate-history' },
+      { name: 'conversation.chat.turnTail', id: 'workmate.live', inject: expect.any(Function) },
       { name: 'main', key: 'workmate-workbench' },
       { name: 'sidebar.panellist', id: 'workmate-workbench', order: -30, label: '控制台' },
       { name: 'main', key: 'workmate-cockpit' },
@@ -301,6 +307,9 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'conversation.hero.brand.mark',
       'sidebar.brand.mark',
       'sidebar.brand.name',
+      'conversation.chat.markdown.fence',
+      'conversation.chat.markdown.fence',
+      'conversation.chat.turnTail',
       'main',
       'sidebar.panellist',
       'main',
@@ -462,6 +471,8 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'conversation.hero.brand.mark',
       'sidebar.brand.mark',
       'sidebar.brand.name',
+      'conversation.chat.markdown.fence',
+      'conversation.chat.markdown.fence',
     ])
     expect(rpcCall).not.toHaveBeenCalled()
     expect(unarchiveSession).not.toHaveBeenCalled()

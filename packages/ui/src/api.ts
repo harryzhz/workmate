@@ -285,6 +285,8 @@ export const bridgeApi = {
     const suffix = botId?.trim() ? `?botId=${seg(botId.trim())}` : ''
     return (await request<{ dreamSessions?: DreamSession[] }>(`/dream-sessions${suffix}`)).dreamSessions ?? []
   },
+  liveScope: async (sessionId: string, signal: AbortSignal) =>
+    (await request<{ scope: string | null }>(`/sessions/${seg(sessionId)}/live`, { signal })).scope,
   sessionPreview: async (
     sessionId: string,
     opts?: { maxEvents?: number; signal?: AbortSignal },

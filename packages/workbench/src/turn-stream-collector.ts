@@ -3,6 +3,7 @@ import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
+import { publicReplyBlocks } from '@workmate/live'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import {
   TurnSilenceTracker,
@@ -137,6 +138,11 @@ function emitSessionEventForCot(
     const hasToolCall = content.some((b) => b.type === 'tool-call')
     const stepKey =
       typeof data.step === 'number' ? `turn:${data.turn}:step:${data.step}` : undefined
+    const comments = hasToolCall
+      ? content.flatMap(block => block.type === 'text' && hasVisibleText(block.text) ? [block.text] : [])
+      : []
+    const visible = publicReplyBlocks(comments)
+    let index = 0
     for (const block of content) {
       if (block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim()) {
         onCotEvent({
@@ -144,16 +150,9 @@ function emitSessionEventForCot(
           ...(stepKey ? { stepKey } : {}),
           text: block.text,
         })
-      } else if (
-        hasToolCall &&
-        block.type === 'text' &&
-        typeof block.text === 'string' &&
-        hasVisibleText(block.text)
-      ) {
-        onCotEvent({
-          type: 'commentary-text',
-          text: trimInvisibleText(block.text),
-        })
+      } else if (hasToolCall && block.type === 'text' && hasVisibleText(block.text)) {
+        const text = visible[index++]
+        if (text) onCotEvent({ type: 'commentary-text', text: trimInvisibleText(text) })
       }
     }
     return
@@ -471,12 +470,15 @@ export class TurnFinalReplyTracker {
 
     const content = event.data.message.content
     const hasToolCall = content.some((b) => b.type === 'tool-call')
-    const nonEmptyTexts = content
+    const texts = content
       .filter(
         (b): b is Extract<ContentBlock, { type: 'text' }> =>
           b.type === 'text' && hasVisibleText(b.text),
       )
       .map((b) => trimInvisibleText(b.text))
+
+    // Some runtimes split the conclusion and private fences across text blocks.
+    const nonEmptyTexts = publicReplyBlocks(texts)
 
     // Ignore purely invisible/reasoning trailing assistant messages so they neither erase
     // a previously committed visible response nor leak zero-width filler text.

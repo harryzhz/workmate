@@ -22,6 +22,7 @@ import {
   type RecentContextImageRef,
   type TriageHistoryEntry,
 } from '@workmate/channel-lark'
+import { liveReminder } from '../live.js'
 import type { ImageRefTarget, InboundMediaCache } from '../media-intake.js'
 import type { AgentDecision } from '../session-coordinator.js'
 import { isSentMessagePluginRecordType, LARK_SENT_MESSAGE_RECORD_TYPE } from '../types.js'
@@ -740,6 +741,8 @@ export class InboundPayloadHydrator {
       recentContextAttachedByMessageId,
     )
 
+    const live = liveReminder(bot, sessionId, effectiveDecision.trigger)
+    if (live) reminders.push(live)
     reminders.push(
       composeLarkContextReminder({
         bot,

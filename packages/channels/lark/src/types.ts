@@ -500,6 +500,7 @@ function migrateLegacyExperimentalInput(input: unknown): unknown {
 export const BotExperimentalConfigSchema = z.preprocess(
   migrateLegacyExperimentalInput,
   z.object({
+    live: z.boolean().default(false),
     dreaming: BotDreamingConfigSchema.default(DEFAULT_BOT_DREAMING_CONFIG),
     proactive: BotProactiveConfigSchema.default(DEFAULT_BOT_PROACTIVE_CONFIG),
   }),
@@ -718,6 +719,7 @@ export function buildDefaultNewBotSettings(
       tierRouting: buildDefaultNewBotTierRouting(options),
     },
     experimental: {
+      live: false,
       dreaming: {
         ...DEFAULT_BOT_DREAMING_CONFIG,
         enabled: true,
@@ -805,6 +807,7 @@ export const LarkBotConfigSchema = z.preprocess(
     substituteMode: SubstituteModeSchema.default(DEFAULT_SUBSTITUTE_MODE),
     router: BotRouterConfigSchema.default(DEFAULT_BOT_ROUTER_CONFIG),
     experimental: BotExperimentalConfigSchema.default({
+      live: false,
       dreaming: DEFAULT_BOT_DREAMING_CONFIG,
       proactive: DEFAULT_BOT_PROACTIVE_CONFIG,
     }),

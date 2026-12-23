@@ -84,6 +84,9 @@ importers:
       '@larksuiteoapi/node-sdk':
         specifier: 1.73.0
         version: 1.73.0
+      '@workmate/live':
+        specifier: workspace:*
+        version: link:../../live
       qrcode-terminal:
         specifier: ^0.12.0
         version: 0.12.0
@@ -106,6 +109,8 @@ importers:
       '@workmate/workbench':
         specifier: workspace:*
         version: link:../workbench
+
+  packages/live: {}
 
   packages/runtimes/acp:
     dependencies:
@@ -175,6 +180,9 @@ importers:
       '@workmate/brand':
         specifier: workspace:*
         version: link:../brand
+      '@workmate/live':
+        specifier: workspace:*
+        version: link:../live
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 4.2.0-alpha.2
@@ -203,6 +211,9 @@ importers:
       '@workmate/channel-lark':
         specifier: workspace:*
         version: link:../channels/lark
+      '@workmate/live':
+        specifier: workspace:*
+        version: link:../live
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 4.2.0-alpha.2

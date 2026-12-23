@@ -10,7 +10,8 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "@workmate/brand": "workspace:*"
+    "@workmate/brand": "workspace:*",
+    "@workmate/live": "workspace:*"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.0-alpha.2",

@@ -1,3 +1,5 @@
+import { publicReply } from '@workmate/live'
+
 export const SILENT_REPLY_SENTINEL = '<no_reply/>'
 
 /**
@@ -64,7 +66,7 @@ export function normalizeReplyText(
   raw: string,
   options: NormalizeReplyTextOptions = {},
 ): string {
-  const trimmed = trimInvisibleText(raw)
+  const trimmed = trimInvisibleText(publicReply(raw))
   if (!trimmed) return ''
   if (options.allowSilentSentinel && isSilentReplySentinel(trimmed)) {
     return ''
