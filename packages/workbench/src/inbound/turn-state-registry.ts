@@ -31,6 +31,7 @@ import type { AgentDecision, SessionCoordinator } from '../session-coordinator.j
 import type { SessionTitleGuard } from '../session-title-guard.js'
 import type { LarkBridgeStore } from '../store.js'
 import type { TopicBoardService } from '../topics/topic-board-service.js'
+import type { TopicExecution } from '../topics/topic-execution.js'
 import type { TopicService } from '../topics/topic-service.js'
 import type { LlmTriageService } from '../triage-service.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
@@ -106,6 +107,8 @@ export interface InflightCancelEntry {
   readonly threadId?: string
   readonly rootId?: string
   readonly senderOpenId?: string
+  readonly sessionId?: string
+  readonly cotMessageId?: string
   readonly controller: AbortController
 }
 
@@ -199,6 +202,7 @@ export interface ActiveTurnRecord {
   peerCollabFinalRound?: boolean
   peerCollabHopIndex?: number
   readonly originHuman?: PeerCollabOriginHuman
+  topicExecution?: TopicExecution
   pendingHandoff?: PendingPeerHandoff
   settled: boolean
   reactionRemoved: boolean
@@ -489,7 +493,7 @@ export class TurnStateRegistry {
    * currently executing on `sessionId`, strictly excluding follow-up turns waiting
    * behind the session slot lock.
    */
-  private resolveExecutingActiveTurns(sessionId: string): ActiveTurnRecord[] {
+  resolveExecutingActiveTurns(sessionId: string): ActiveTurnRecord[] {
     const sid = sessionId.trim()
     if (!sid) return []
     const execCtx = this.executingTurnBySession.get(sid)
@@ -726,6 +730,8 @@ export class TurnStateRegistry {
       readonly threadId?: string
       readonly rootId?: string
       readonly senderOpenId?: string
+      readonly sessionId?: string
+      readonly cotMessageId?: string
     },
   ): () => void {
     const entry: InflightCancelEntry = {
@@ -733,6 +739,8 @@ export class TurnStateRegistry {
       chatId,
       chatType,
       messageId,
+      ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(meta?.cotMessageId ? { cotMessageId: meta.cotMessageId } : {}),
       ...(meta?.routeKey ? { routeKey: meta.routeKey } : {}),
       ...(meta?.threadId ? { threadId: meta.threadId } : {}),
       ...(meta?.rootId ? { rootId: meta.rootId } : {}),

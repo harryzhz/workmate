@@ -373,6 +373,9 @@ export async function stageOrDispatchHandoff(
     hopIndex: 0,
   })
 
+  if (input.immediate && scope.canonicalSessionId) {
+    deps.getInbound().markImmediateHandoff(scope.canonicalSessionId)
+  }
   return {
     staged: false,
     dispatched: true,

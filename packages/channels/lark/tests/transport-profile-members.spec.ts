@@ -20,6 +20,38 @@ function createBot() {
 }
 
 describe('LarkBotTransport profile description sync & member/bot avatar resolution', () => {
+  it('surfaces rejected status replacements while allowing best-effort receipt cleanup', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const client = (transport as unknown as { client: lark.Client }).client
+    vi.spyOn(client.im.messageReaction, 'delete').mockResolvedValue({ code: 1, msg: 'denied' })
+    vi.spyOn(client.im.messageReaction, 'list').mockResolvedValue({ code: 1, msg: 'denied' })
+    await expect(transport.removeReaction('om_root', 'rx_status', { requireSuccess: true })).rejects.toThrow('denied')
+    await expect(transport.removeReaction('om_root', 'rx_temporary')).resolves.toBeUndefined()
+  })
+
+  it('accepts a lost delete receipt only after checking all pages for the exact reaction', async () => {
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
+    const client = (transport as unknown as { client: lark.Client }).client
+    vi.spyOn(client.im.messageReaction, 'delete').mockResolvedValue({})
+    const list = vi.spyOn(client.im.messageReaction, 'list')
+    const remove = () => transport.removeReaction('om_root', 'rx_target', { requireSuccess: true })
+    const first = { code: 0, data: { has_more: true, page_token: 'next', items: [{ reaction_id: 'other' }] } }
+    const last = { code: 0, data: { has_more: false, page_token: '', items: [] } }
+    list.mockResolvedValueOnce(first).mockResolvedValueOnce({
+      code: 0, data: { ...last.data, items: [{ reaction_id: 'rx_target' }] },
+    })
+    await expect(remove()).rejects.toThrow('Unconfirmed')
+    list.mockResolvedValueOnce(first).mockResolvedValueOnce(first)
+    await expect(remove()).rejects.toThrow('Unconfirmed')
+    list.mockRejectedValueOnce(new Error('offline'))
+    await expect(remove()).rejects.toThrow('offline')
+    list.mockResolvedValueOnce(first).mockResolvedValueOnce(last)
+    await expect(remove()).resolves.toBeUndefined()
+    expect(list).toHaveBeenLastCalledWith({
+      path: { message_id: 'om_root' }, params: { page_size: 50, page_token: 'next' },
+    })
+  })
+
   it('fetches both bot/v3/info and application/v6/applications/:app_id to sync avatar and description', async () => {
     const observedProfiles: LarkBotProfile[] = []
     const transport = new LarkBotTransport(createBot(), {

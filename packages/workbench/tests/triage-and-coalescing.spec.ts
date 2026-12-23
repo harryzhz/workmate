@@ -594,6 +594,98 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     h.store.close()
   })
 
+  it('keeps the topic open, waits for the final receipt, and resumes on the original root', async () => {
+    const h = createHarness({ manualTurnControl: true })
+    const fx = makeFakeTransport()
+    const { manager, store } = h
+    const config = store.upsertBot({
+      id: 'bot-1', name: 'DevBot', larkAppId: 'cli_demo', larkAppSecret: 'sec_demo',
+      defaultWorkingDir: h.dir, agentPreset: 'standard', groupAccessMode: 'all_joined', groupReplyMode: 'new-topic',
+    })
+    manager.connections.transports.set(config.id, { config, transport: fx.transport })
+    const root = 'om_first'
+    let replies = 0
+    vi.mocked(fx.transport.sendReply).mockImplementation(async () => ({
+      messageId: 'om_reply_' + ++replies, rootId: root, threadId: 'omt_test',
+    }))
+    const read = () => store.topicRepo.getTopic('oc_team', root)
+    const send = (messageId: string) => manager.inbound.handleInbound(config.id, fx.transport,
+      makeGroupMsg({
+        messageId, ...(messageId === root ? {} : { rootId: root, threadId: 'omt_test' }),
+        mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'DevBot' }],
+        text: '@_user_1 请继续 ' + messageId,
+      }))
+    const rootHistory = () => fx.addedReactions.filter((r) => r.messageId === root).map((r) => r.emoji)
+    try {
+      const first = send(root)
+      await vi.waitFor(() => expect(h.createdSessions).toHaveLength(1))
+      h.finishNextTurn('第一轮结果')
+      await first
+      const sessionId = h.createdSessions[0]!
+      expect(read()).toMatchObject({ status: 'active', statusReactionEmoji: 'DONE', latestSessionId: sessionId })
+      expect(rootHistory()).toEqual(['OnIt', 'DONE'])
+      const receipt = Promise.withResolvers<{ messageId: string; rootId: string; threadId: string }>()
+      vi.mocked(fx.transport.sendReply).mockReturnValueOnce(receipt.promise)
+      const second = send('om_more')
+      await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
+      h.finishNextTurn('第二轮结果')
+      await vi.waitFor(() => expect(fx.transport.sendReply).toHaveBeenCalledTimes(2))
+      expect(rootHistory()).toEqual(['OnIt', 'DONE', 'OnIt'])
+      receipt.resolve({ messageId: 'om_final', rootId: root, threadId: 'omt_test' })
+      await second
+      expect(h.createdSessions).toEqual([sessionId])
+      expect(rootHistory()).toEqual(['OnIt', 'DONE', 'OnIt', 'DONE'])
+      expect(read()).toMatchObject({ status: 'active', turnCount: 2, latestSessionId: sessionId })
+      expect(read()?.closedAtMs).toBeUndefined()
+      expect(fx.removedReactions.map((r) => r.reactionId).sort()).toEqual(
+        fx.addedReactions.slice(0, -1).map((r) => r.reactionId).sort(),
+      )
+
+      const handoff = vi.spyOn(manager.peerCollab, 'dispatchStagedHandoff').mockResolvedValue(undefined)
+      const relay = async (messageId: string) => {
+        const pending = send(messageId)
+        await vi.waitFor(() => expect(manager.inbound.getExecutingTurnContext(sessionId)).toBeDefined())
+        expect(manager.inbound.stagePendingHandoff(sessionId, {
+          mode: 'local', targetName: 'Peer', targetOpenId: 'ou_peer', summary: '复核',
+          artifacts: [], files: [], stagedAtMs: Date.now(),
+        }).matched).toBe(true)
+        h.finishNextTurn('已提交复核')
+        await pending
+      }
+      await relay('om_relay')
+      expect(handoff).toHaveBeenCalledOnce()
+      expect(read()?.statusReactionEmoji).toBe('OnIt')
+      handoff.mockRejectedValueOnce(new Error('dispatch failed'))
+      await relay('om_failed_relay')
+      expect(read()?.statusReactionId).toBeUndefined()
+      expect(rootHistory()).toEqual(['OnIt', 'DONE', 'OnIt', 'DONE', 'OnIt'])
+
+      for (const kind of ['missing', 'error', 'recall', 'stopped'] as const) {
+        const blocked = Promise.withResolvers<{ messageId?: string }>()
+        vi.mocked(fx.transport.sendReply).mockReturnValueOnce(blocked.promise)
+        const count = vi.mocked(fx.transport.sendReply).mock.calls.length
+        const pending = send('om_' + kind)
+        await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
+        h.finishNextTurn('待投递的结果')
+        await vi.waitFor(() => expect(fx.transport.sendReply).toHaveBeenCalledTimes(count + 1))
+        if (kind === 'stopped') {
+          await manager.inbound.cancelThreadForBot({
+            botId: config.id, chatId: 'oc_team', rootId: root, threadId: 'omt_test',
+          })
+          blocked.resolve({ messageId: 'om_late_receipt' })
+        } else if (kind === 'error') blocked.reject(new Error('send failed'))
+        else if (kind === 'recall') blocked.reject(Object.assign(new Error('recalled'), { code: 230006 }))
+        else blocked.resolve({})
+        await pending
+        expect(read()?.statusReactionId, kind).toBeUndefined()
+        expect(rootHistory().filter((emoji) => emoji === 'DONE')).toHaveLength(2)
+      }
+    } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
+
   it('coalesces multiple messages queued while Worker is busy into a single follow-up turn and cleans up all reactions', async () => {
     const h = createHarness({
       manualTurnControl: true,
@@ -632,6 +724,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       if (turn === 2) resolveTurn2Started()
     })
 
+    vi.spyOn(h.manager.connections, 'getTransport').mockReturnValue(fx.transport)
     // Turn 1 starts and stays busy
     const p1 = h.manager.inbound.handleInbound(
       'bot-1',
@@ -683,6 +776,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     h.finishNextTurn('第一轮初步分析完成')
     await p1
     await turn2Started
+    expect(fx.addedReactions.some((r) => r.emoji === 'DONE')).toBe(false)
 
     expect(h.submittedWorkerPrompts).toHaveLength(2)
     expect(h.submittedWorkerPrompts[1]).toContain('以下 3 条消息')
@@ -697,10 +791,11 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     expect(h.submittedWorkerPrompts).toHaveLength(2)
     expect(fx.sentReplies).toHaveLength(2)
     expect(fx.sentReplies[1]?.replyToMessageId).toBe('om_burst_4')
-    // Root message `om_burst_1` retains its adopted OnIt topic status reaction; all 3 follow-up reactions are removed.
-    expect(h.store.topicRepo.getTopic('oc_team', 'om_burst_1')?.statusReactionEmoji).toBe('OnIt')
-    expect(fx.removedReactions).toHaveLength(3)
+    expect(h.store.topicRepo.getTopic('oc_team', 'om_burst_1')?.statusReactionEmoji).toBe('DONE')
+    expect(fx.addedReactions.filter((r) => r.emoji === 'DONE').map((r) => r.messageId)).toEqual(['om_burst_1'])
+    expect(fx.removedReactions).toHaveLength(4)
     expect(fx.removedReactions.map((r) => r.messageId).sort()).toEqual([
+      'om_burst_1',
       'om_burst_2',
       'om_burst_3',
       'om_burst_4',

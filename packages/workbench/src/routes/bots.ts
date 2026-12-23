@@ -488,22 +488,35 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
       }
       const cleanupService = removal ?? manager.topicBoard
       try {
-        const affectedBoards = manager.store.topicBoardRepo?.listBoards?.(botId, { includeBoundGroups: true }) ?? []
         let warning: string | undefined
-        for (const board of affectedBoards) {
-          const remaining = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
-          if (!remaining.anyBoardEnabled && manager.store.topicBoardRepo.needsPinCleanup(board)) {
-            const cleanup = await cleanupService.unpinBoard(board.chatId, botId)
-            warning ??= cleanup.warning
-            if (!cleanup.ok) {
-              return ok({ ok: false, error: `未删除数字伙伴。${cleanup.error}，请重试`, warning }, 409)
+        const reactions = manager.topics?.beginOwnerRemoval(botId)
+        let existed: boolean
+        try {
+          const cleared = reactions
+            ? await reactions.cleanup()
+            : reactions !== null && !manager.store.topicRepo.listManagedReactions(botId).length
+          if (!cleared) {
+            return ok({ ok: false, error: '话题表情清理未确认，已保留数字伙伴配置，请稍后重试' }, 409)
+          }
+          // Keep both reservations through deletion. A reaction conflict must leave board access intact.
+          const affectedBoards = manager.store.topicBoardRepo?.listBoards?.(botId, { includeBoundGroups: true }) ?? []
+          for (const board of affectedBoards) {
+            const remaining = inspectChatTopicSurfaceState(manager.store, board.chatId, botId)
+            if (!remaining.anyBoardEnabled && manager.store.topicBoardRepo.needsPinCleanup(board)) {
+              const cleanup = await cleanupService.unpinBoard(board.chatId, botId)
+              warning ??= cleanup.warning
+              if (!cleanup.ok) {
+                return ok({ ok: false, error: `未删除数字伙伴。${cleanup.error}，请重试`, warning }, 409)
+              }
+            }
+            if (!remaining.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
+              await cleanupService.removeChatTab(board.chatId, botId)
             }
           }
-          if (!remaining.anyChatTabEnabled && (board.chatTabId || board.chatTabUrl)) {
-            await cleanupService.removeChatTab(board.chatId, botId)
-          }
+          existed = manager.store.deleteBot(botId)
+        } finally {
+          reactions?.release()
         }
-        const existed = manager.store.deleteBot(botId)
         await manager.syncBot(botId)
         manager.sessionViewer?.invalidateAccess()
         return ok({ ok: existed, ...(warning ? { warning } : {}) }, existed ? 200 : 404)

@@ -10,7 +10,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   LarkBotConfigSchema,
   type LarkBotConfig,
-  type LarkBotTransport,
+  LarkBotTransport,
+  type InboundLarkMessage,
   type LarkChatTab,
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -360,7 +361,7 @@ describe('group task board Pin commands', () => {
     }
     const syncBot = vi.fn(async () => {})
     function remove(kind: 'group' | 'bot') {
-      return dispatchLarkApiRequest(ctx, { store, topicBoard: board, syncBot } as unknown as LarkBridgeManager, {
+      return dispatchLarkApiRequest(ctx, { store, topics, topicBoard: board, syncBot } as unknown as LarkBridgeManager, {
         method: 'DELETE',
         path: kind === 'group' ? `/groups/${bot.id}/${chatId}` : `/bots/${bot.id}`,
         principalKind: 'owner',
@@ -372,7 +373,7 @@ describe('group task board Pin commands', () => {
       topics.dispose()
       store.close()
     }
-    return { store, bot, chatId, mock, board, command, remove, syncBot, dispose }
+    return { store, bot, chatId, mock, board, topics, command, remove, syncBot, dispose }
   }
 
   it.each(['none', 'pin', 'top_notice'] as const)('repairs a missing Pin on a legacy %s card without posting or replacing notices', async (pinnedMode) => {
@@ -549,6 +550,62 @@ describe('group task board Pin commands', () => {
       restarted.dispose()
     }
   })
+
+  it.each(['present', 'unreadable', 'absent', 'success'] as const)(
+    'keeps Pin and Tab until the owner reaction deletion is confirmed (%s)', async mode => {
+      const { store, bot, chatId, mock, topics, remove, syncBot, dispose } = setup()
+      const owner = store.upsertBot({ ...bot, topicStatusReaction: true, topicBoardEnabled: true, topicChatTabEnabled: true })
+      store.upsertGroup({ botId: owner.id, chatId, enabled: true })
+      const adapter = new LarkBotTransport(owner, { onMessage() {} })
+      const drop = vi.fn(async () => ({ code: 0 }))
+      if (mode !== 'success') drop.mockRejectedValueOnce(new Error('timeout'))
+      const list = vi.fn(async () => {
+        if (mode === 'unreadable') throw new Error('offline')
+        const items = mode === 'present' ? [{ reaction_id: 'rx_1' }] : []
+        return { code: 0, data: { items, has_more: false } }
+      })
+      Object.assign(adapter, { client: { im: { messageReaction: { delete: drop, list } } } })
+      mock.transport.removeReaction = adapter.removeReaction.bind(adapter)
+      try {
+        await topics.recordReplyDelivery({
+          bot: owner, sessionMode: 'thread', sent: { messageId: 'om_reply' },
+          msg: { botId: owner.id, chatId, chatType: 'group', messageId: 'om_root', text: '测试', imageKeys: [] } as InboundLarkMessage,
+        })
+        const repo = store.topicBoardRepo
+        repo.upsertBoard({
+          chatId, botId: owner.id, boardMessageId: 'om_board', boardCreatedAtMs: Date.now(),
+          pinnedMode: 'pin', chatTabId: 'tab_board', chatTabUrl: 'https://example.com/board',
+        })
+        repo.trackPin(chatId, 'om_board', owner.id)
+        const initial = repo.getBoard(chatId)
+        const reaction = () => store.topicRepo.getTopic(chatId, 'om_root')
+        expect(reaction()).toMatchObject({ statusReactionId: 'rx_1', statusReactionEmoji: 'DONE' })
+        let result = await remove('bot')
+        const retry = mode === 'present' || mode === 'unreadable'
+        if (retry) {
+          expect(result.status).toBe(409)
+          expect(syncBot).not.toHaveBeenCalled()
+          expect(mock.transport.unpinMessage).not.toHaveBeenCalled()
+          expect(mock.transport.deleteChatTabs).not.toHaveBeenCalled()
+          expect(repo.getBoard(chatId)).toEqual(initial)
+          expect(repo.listPins(chatId)).toEqual([{ botId: owner.id, messageId: 'om_board' }])
+          expect(store.getBot(owner.id)).toBeDefined()
+          expect(reaction()).toMatchObject({ statusReactionId: 'rx_1', statusReactionBotId: owner.id })
+          result = await remove('bot')
+        }
+        expect(result.status).toBe(200)
+        expect(drop).toHaveBeenCalledTimes(retry ? 2 : 1)
+        expect(drop).toHaveBeenLastCalledWith({ path: { message_id: 'om_root', reaction_id: 'rx_1' } })
+        expect(list).toHaveBeenCalledTimes(mode === 'success' ? 0 : 1)
+        expect(drop).toHaveBeenCalledBefore(vi.mocked(mock.transport.unpinMessage))
+        expect(mock.calls.unpinned).toEqual(['om_board'])
+        expect(mock.calls.deletedTabs).toEqual([{ chatId, tabIds: ['tab_board'] }])
+        expect(syncBot).toHaveBeenCalledTimes(1)
+        expect(store.getBot(owner.id)).toBeUndefined()
+        expect(repo.getBoard(chatId)).toBeUndefined()
+      } finally { dispose() }
+    },
+  )
 
   it.each(['group', 'bot'] as const)('preserves the live board for an enabled successor on %s deletion', async (kind) => {
     const { store, bot, chatId, mock, command, remove, dispose } = setup()
@@ -859,7 +916,7 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
       expect(unbindSpy).toHaveBeenCalledTimes(1)
       expect(mock.calls.addedReactions.at(-1)?.emoji).toBe('DONE')
 
-      // Topic creator reopens topic -> status=active, closedAtMs cleared, OnIt restored
+      // Topic creator reopens topic -> status=active, closedAtMs cleared, no execution yet
       const reopenRes = await boardService.handleCardAction({
         botId: bot.id,
         larkAppId: bot.larkAppId,
@@ -871,7 +928,9 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
       const reopened = store.topicRepo.getTopic('oc_team', 'om_root_1')
       expect(reopened?.status).toBe('active')
       expect(reopened?.closedAtMs).toBeUndefined()
-      expect(mock.calls.addedReactions.at(-1)?.emoji).toBe('OnIt')
+      expect(reopened?.statusReactionId).toBeUndefined()
+      expect(mock.calls.addedReactions.at(-1)?.emoji).toBe('DONE')
+      expect(mock.calls.removedReactions.at(-1)?.messageId).toBe('om_root_1')
 
       // Refresh action returns fresh card
       const refreshRes = await boardService.handleCardAction({

@@ -826,6 +826,10 @@ export class LarkBridgeStore {
     return this.runtimeRepo.upsertPendingTurn(turn)
   }
 
+  hasPendingTurn(id: string): boolean {
+    return this.runtimeRepo.hasPendingTurn(id)
+  }
+
   deletePendingTurn(id: string): boolean {
     return this.runtimeRepo.deletePendingTurn(id)
   }

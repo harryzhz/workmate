@@ -1262,6 +1262,10 @@ export class RuntimeRepo {
     }
   }
 
+  hasPendingTurn(id: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM pending_turns WHERE id = ?').get(id))
+  }
+
   deletePendingTurn(id: string): boolean {
     const res = this.db.prepare('DELETE FROM pending_turns WHERE id = ?').run(id)
     return Number(res.changes) > 0

@@ -18,6 +18,7 @@ import {
 } from '@workmate/channel-lark'
 import {
   formatApprovalClock,
+  hasPendingTopicInteraction,
   isOperatorAuthorizedForApproval,
   resolveFeishuApprovalOrigin,
 } from './approval-policy.js'
@@ -183,6 +184,10 @@ export class FeishuAskUserService {
         rejectError: createCodedQuestionError('ask_user_question was aborted during shutdown', 'ASK_ABORTED'),
       })
     }
+  }
+
+  hasPendingForTopic(chatId: string, rootMessageId: string): boolean {
+    return hasPendingTopicInteraction(this.pending.values(), chatId, rootMessageId)
   }
 
   listPending(): PendingUserQuestionView[] {

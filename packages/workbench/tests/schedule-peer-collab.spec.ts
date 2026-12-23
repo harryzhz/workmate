@@ -297,6 +297,7 @@ function createCollabHarness(options?: {
     getExecutingTurnContext: vi.fn(() => undefined),
     markSessionTurnSilent: vi.fn(() => ({ matched: false, allowSilent: false })),
     stagePendingHandoff: vi.fn(() => ({ matched: false, finalRoundBlocked: false })),
+    markImmediateHandoff: vi.fn(),
     isSessionInFinalCollabRound: vi.fn(() => false),
     handleInbound: vi.fn(
       async (

@@ -695,10 +695,14 @@ describe('Hot-reload continuity, session binding lock & recovery grouping', () =
     await waitUntil(() => fixture.turns.length === 2)
     expect(fixture.turns[1]!.sessionId).toBe(originalSessionId)
     expect(fixture.turns[1]!.prompt).toContain('排队追问第二轮')
+    expect(tV2.transport.addReaction).not.toHaveBeenCalledWith('om_q_live_1', 'DONE')
 
     fixture.turns[1]!.complete('追问也已回复')
     await mgrV2.inbound.waitForRecoveries()
     expect(tV2.sentReplies.map((r) => r.text)).toEqual(['主任务已完成', '追问也已回复'])
+    expect(storeV2.topicRepo.getTopic('oc_cont_group', 'om_q_live_1')).toMatchObject({
+      status: 'active', statusReactionEmoji: 'DONE', latestSessionId: originalSessionId,
+    })
     expect(fixture.createdSessions).toHaveLength(1)
 
     const report = getHotReloadRecoveryReport(dir)

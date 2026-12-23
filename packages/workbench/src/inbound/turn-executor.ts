@@ -28,6 +28,7 @@ import {
   isExternalAgentLike,
   isSessionTeamModeEnabled,
 } from '../swarm-mode.js'
+import type { TopicExecution } from '../topics/topic-execution.js'
 import { composeRestartRecoveryReminder } from '../turn-recovery.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import { normalizeOriginHuman, resolveOriginHumanKey } from './origin-human.js'
@@ -243,6 +244,7 @@ export class InboundTurnExecutor {
       ...(recovery ? { recovery } : {}),
     })
 
+    let execution: TopicExecution | undefined
     try {
       if (await cancelGuard.abortPreTurnIfCancelled()) return
 
@@ -297,28 +299,20 @@ export class InboundTurnExecutor {
         }
       }
 
+      execution = this.host.topics?.beginExecution({
+        msg,
+        startedAtMs: startedMs,
+        sessionMode: preStage.routedDecision.sessionMode,
+        replyMode: preStage.routedDecision.replyMode,
+        routeKey: preStage.routedDecision.routeKey,
+        recovery: Boolean(recovery),
+      })
       const reactionId = await this.addInitialReaction(transport, msg, decision, recovery)
       if (this.host.isDisposed()) {
         if (!recovery && reactionId) await transport.removeReaction(msg.messageId, reactionId)
         return
       }
       if (await cancelGuard.abortPreTurnIfCancelled(reactionId)) return
-
-      if (!recovery && msg.chatType === 'group' && msg.senderType === 'user') {
-        void this.host.topics
-          ?.onHumanMessageInbound({
-            msg,
-            sessionMode: preStage.routedDecision.sessionMode,
-            replyMode: preStage.routedDecision.replyMode,
-            routeKey: preStage.routedDecision.routeKey,
-          })
-          .catch((err) => {
-            // Non-fatal topic re-activation error must never block inbound turn execution.
-            this.host.ctx.logger.warn(
-              `[workmate][topics] onHumanMessageInbound failed: ${err instanceof Error ? err.message : String(err)}`,
-            )
-          })
-      }
 
       const normalizedOriginHuman = normalizeOriginHuman(originHuman)
       const activeTurn = this.registerInboundActiveTurn({
@@ -336,6 +330,7 @@ export class InboundTurnExecutor {
         ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
       })
 
+      activeTurn.topicExecution = execution
       await this.executeRegisteredTurn({
         bot,
         transport,
@@ -362,6 +357,7 @@ export class InboundTurnExecutor {
       })
     } finally {
       untrackInflight()
+      await execution?.finish()
     }
   }
 
@@ -529,6 +525,7 @@ export class InboundTurnExecutor {
       isRecovery: Boolean(options.recovery),
     })
     if (steered) {
+      if (options.activeTurn.topicExecution) options.activeTurn.topicExecution.outcome = 'joined'
       state.batchItems = []
     }
     return steered

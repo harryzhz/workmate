@@ -168,6 +168,43 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
     expect(logs.filter((l) => l.message.includes('rate-limited'))).toHaveLength(2)
   })
 
+  it('aborts a pending retry immediately and refuses an already cancelled send', async () => {
+    vi.useFakeTimers()
+    const { transport, internals } = createTransport()
+    const controller = new AbortController()
+    const reply = vi.fn(async () => ({ code: 99991400, msg: 'limited' }))
+    internals.client.im.message.reply = reply
+    const send = () => transport.sendReply({
+      chatId: 'oc_team', replyToMessageId: 'om_msg', replyMode: 'reply',
+      text: 'test', signal: controller.signal,
+    })
+    const pending = send()
+    await vi.advanceTimersByTimeAsync(25)
+    expect(reply).toHaveBeenCalledTimes(1)
+    controller.abort()
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    expect(vi.getTimerCount()).toBe(0)
+    await expect(send()).rejects.toBe(controller.signal.reason)
+    expect(reply).toHaveBeenCalledTimes(1)
+  })
+
+  it('never falls back to chat delivery when the retry has no live target', async () => {
+    vi.useFakeTimers()
+    const { transport, internals } = createTransport()
+    const message = internals.client.im.message
+    message.reply = vi.fn(async () => ({ code: 99991403, msg: 'limited' }))
+    message.create = vi.fn()
+    const pending = transport.sendReply({
+      chatId: 'oc_team', replyToMessageId: 'om_msg', replyMode: 'new-topic',
+      text: 'test', resolveRetryTarget: () => undefined,
+    })
+    const cancelled = expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.advanceTimersByTimeAsync(800)
+    await cancelled
+    expect(message.reply).toHaveBeenCalledTimes(1)
+    expect(message.create).not.toHaveBeenCalled()
+  })
+
   it('gives up after 2 retries when rate-limited persistently and does NOT retry non-rate-limit errors', async () => {
     vi.useFakeTimers()
     vi.spyOn(Math, 'random').mockReturnValue(0)

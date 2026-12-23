@@ -387,7 +387,7 @@ function makeMockTransport() {
   const completedCots: Array<{ cotId: string; messageId: string; reason: 'done' | 'error' }> = []
   const transport = {
     state: { connected: true, botOpenId: 'ou_bot_hot', botName: 'HotBot' },
-    addReaction: vi.fn(async () => 'rx_hot_1'),
+    addReaction: vi.fn(async (_message: string, emoji: string) => emoji === 'DONE' ? 'rx_done' : 'rx_hot_1'),
     removeReaction: vi.fn(async (messageId: string, reactionId: string) => {
       removedReactions.push({ messageId, reactionId })
     }),
@@ -705,6 +705,7 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     // Gap progress #2 is flushed immediately, while progress #1 is NOT duplicated!
     await waitUntil(() => tV2.sentReplies.length === 1)
     expect(tV2.sentReplies[0]?.text).toBe('进度 2：热更空窗期已完成编译')
+    expect(tV2.transport.addReaction).not.toHaveBeenCalledWith('om_hot_1', 'DONE')
     // Zero prompt replay: agent.followup was only ever called once!
     expect(liveEntry.followupCalls).toBe(1)
     expect(fixture.submittedPrompts).toHaveLength(1)
@@ -734,7 +735,8 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     const recoveredFooterBlocks = tV2.sentReplies[2]?.post?.zh_cn?.content ?? []
     expect(recoveredFooterBlocks[1]?.[0]).toEqual({ tag: 'hr' })
     expect(recoveredFooterBlocks[2]?.[0]?.text).toMatch(/^> .*AI 可能出错/)
-    // Root-message `rx_hot_1` (OnIt) is adopted as the active group-topic status reaction.
+    // Turn 2 was queued during reattachment, so turn 1 must not flash DONE.
+    expect(tV2.transport.addReaction).not.toHaveBeenCalledWith('om_hot_1', 'DONE')
     expect(storeV2.topicRepo.getTopic('oc_hot_group', 'om_hot_1')?.statusReactionId).toBe('rx_hot_1')
     expect(tV2.removedReactions).toEqual([])
 
@@ -744,6 +746,8 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     fixture.liveTurns[1]!.complete('第二项也看完了')
     await secondInbound
     expect(tV2.sentReplies.at(-1)?.text).toBe('第二项也看完了')
+    expect(storeV2.topicRepo.getTopic('oc_hot_group', 'om_hot_1')?.statusReactionEmoji).toBe('DONE')
+    expect(tV2.removedReactions.map((r) => r.messageId).sort()).toEqual(['om_hot_1', 'om_hot_2'])
     expect(storeV2.listPendingTurns()).toHaveLength(0)
 
     await mgrV2.stop()
@@ -820,9 +824,10 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       '后台在热更新期间已顺利完成',
     ])
     expect(fixture.liveAgents.get(liveTurn.sessionId)?.followupCalls).toBe(1)
-    // Root-message `rx_hot_1` (OnIt) is adopted by `chat_topics` as the active group-topic status reaction.
-    expect(storeV2.topicRepo.getTopic('oc_hot_group', 'om_hot_1')?.statusReactionId).toBe('rx_hot_1')
-    expect(tV2.removedReactions).toEqual([])
+    expect(storeV2.topicRepo.getTopic('oc_hot_group', 'om_hot_1')).toMatchObject({
+      status: 'active', statusReactionId: 'rx_done', statusReactionEmoji: 'DONE',
+    })
+    expect(tV2.removedReactions).toEqual([{ messageId: 'om_hot_1', reactionId: 'rx_hot_1' }])
     expect(storeV2.listPendingTurns()).toHaveLength(0)
 
     await mgrV2.stop()
@@ -1452,6 +1457,7 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     const dispatchStagedHandoff = vi.fn(async () => {})
     const host = {
       ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
+      isDisposed: () => false,
       store,
       sessionWebUrl: (sid: string) => `http://127.0.0.1:3980/#session=${sid}`,
       peerCollab: { dispatchStagedHandoff },
@@ -1508,7 +1514,7 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     expect(store.telemetryRepo.listBotMetricsMap().get('bot-hot')?.errorTotal ?? 0).toBe(0)
     expect(dispatchStagedHandoff).not.toHaveBeenCalled()
 
-    // 2. Non-recall delivery error -> records error metric + error event, skips handoff
+    // 2. A successful intermediate must not mask the failed final delivery or trigger handoff.
     const failMock = makeMockTransport()
     ;(failMock.transport.sendReply as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
       new Error('network timeout'),
@@ -1519,6 +1525,7 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
       turn: baseTurn({
         id: 'pt-rec-2',
         messageId: 'om_rec_2',
+        intermediateSentCount: 1,
         pendingHandoff: {
           toBotId: 'bot-peer',
           toName: 'PeerBot',
