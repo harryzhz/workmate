@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { LivePlan } from '@workmate/live'
+import { readLiveAnswer, type LivePlan } from '@workmate/live'
 import { snapshotRows } from '../src/live/snapshot.js'
 import { changeAssumptions, fitTarget, forecast, handoverLines, privateDraft } from '../src/live/scenario.js'
 import { attemptAfter, completedProposal, liveQuestion, questionForTurn, streamingNode } from '../src/host-compat/live-answer.js'
@@ -33,6 +33,26 @@ describe('one answer, one set of assumptions', () => {
     expect(forecast({ ...plan, backlog: 0, cap: 0 })).toMatchObject({ seconds: 0, minGroups: 0 })
     expect(forecast({ ...plan, at: '23:59', backlog: 120001 })).toMatchObject({ eta: '+1天 00:00:01' })
     expect(forecast({ ...plan, backlog: 1800001 })).toMatchObject({ minGroups: 11, required: 5001, met: false })
+  })
+  it('exports only verified same-day records in both the copy text and the PNG rows', () => {
+    const draft = { audience: '值班同学' as const, recipient: '', note: '' }
+    const sample = { at: '14:10', backlog: 6000, inflow: 100, written: 50 }
+    const history = [sample, { ...sample, at: '14:15', backlog: 8000 }]
+    const raw = [blocks[0]!.text, '```workmate-history', JSON.stringify(history), '```'].join('\n')
+    const first = '14:10 积压6000、流入100、写入50。'
+    const second = '今天实测 14:15 积压8000条、流入100条/秒、写入50条/秒。'
+    for (const input of ['昨日' + first, '以下为模拟。\n' + first, first.replace('6000', '6000条/秒')]) {
+      const answer = readLiveAnswer(raw, input + second)!
+      expect(answer.history.map(p => p.at)).toEqual(['14:15'])
+      const lines = handoverLines(answer.plan, answer.history[0], draft)
+      for (const result of [lines.join('\n'), snapshotRows(lines, s => s.length <= 30).join('')]) {
+        expect(result).toContain('用户提供')
+        expect(result).toContain('14:15')
+        expect(result).not.toContain('14:10')
+      }
+      const none = readLiveAnswer(raw, input)!
+      expect(handoverLines(none.plan, none.history[0], draft).join('')).toContain('没有可用的历史采样')
+    }
   })
   it('keeps clock times and measured rates intact when wrapping the exported handover', () => {
     const lines = ['用户提供的写入 1,500 条/秒。', '预计清空 14:49，目标 15 分钟。', '备注一\n备注二']

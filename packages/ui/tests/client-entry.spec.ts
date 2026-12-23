@@ -261,6 +261,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
 
     // Pending deep-link session consumed without undeclared `ctx.layout` / `ctx.uiWorkspace` access
     expect(beginNavigation).toHaveBeenCalled()
+    expect(openSession).toHaveBeenCalledTimes(1)
     expect(openSession).toHaveBeenCalledWith('session-target-1')
     expect(win.history.replaceState).toHaveBeenCalled()
 
@@ -269,9 +270,12 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     await flushMicrotasks()
     win.location.href = 'http://127.0.0.1:3880/#session=session-target-2'
     win.location.hash = '#session=session-target-2'
+    // Both browser events may describe the same navigation. Consume the target only once.
+    win.dispatch('popstate')
     win.dispatch('hashchange')
     await flushMicrotasks()
 
+    expect(openSession).toHaveBeenCalledTimes(2)
     expect(openSession).toHaveBeenCalledWith('session-target-2')
     expect(cordisErrors).toEqual([])
 

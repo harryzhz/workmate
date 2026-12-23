@@ -120,12 +120,24 @@ function splitAnswer(raw: string) {
 
 const hasReservedName = (text: string) => /workmate-(?:live|history)/i.test(text)
 
+const indentedExample = /^(?: {4}| {0,3}\t)[ \t]*(?:`{3,}|~{3,})[ \t]*workmate-(?:live|history)\b/im
+
+// Trimming the indentation of the first visible line can promote a code example to a
+// private top-level fence the next time a collected reply is normalized for delivery.
+export function trimReplyEdges(raw: string, trimmed = raw.trim()): string {
+  if (!trimmed || !/^(?:`{3,}|~{3,})/.test(trimmed)) return trimmed
+  const first = raw.indexOf(trimmed)
+  const start = Math.max(raw.lastIndexOf('\n', first - 1), raw.lastIndexOf('\r', first - 1)) + 1
+  const line = raw.slice(start, first + trimmed.length)
+  return indentedExample.exec(line)?.index === 0 ? line : trimmed
+}
+
 export function publicReplyBlocks(texts: string[]): string[] {
   if (texts.length === 0 || !texts.some(hasReservedName)) return texts
   const joined = texts.join('\n')
   const visible = publicReply(joined)
   // Do not let downstream per-block trimming turn an indented example into a private opener.
-  if (visible !== joined || /^(?: {4}| {0,3}\t)[ \t]*(?:`{3,}|~{3,})[ \t]*workmate-(?:live|history)\b/im.test(joined)) return [visible]
+  if (visible !== joined || indentedExample.test(joined)) return [visible]
   return texts
 }
 
@@ -133,7 +145,7 @@ export function publicReply(raw: string): string {
   if (!hasReservedName(raw)) return raw
   const { plans, histories, text } = splitAnswer(raw)
   if (!plans && !histories) return raw
-  const summary = text.trim()
+  const summary = trimReplyEdges(text)
   if (!summary) return '推演数据不完整，请补充积压、流入和处理速率后重试。'
   // Even a rejected card must fit one ordinary post, including the existing footer.
   return summary.length <= 2000 ? summary : summary.slice(0, 1999).replace(/[\uD800-\uDBFF]$/, '') + '…'
@@ -146,5 +158,5 @@ export function readLiveAnswer(raw: string, question = ''): LiveAnswer | undefin
   const plan = decode(base)
   if (!validPlan(plan)) return undefined
   const points = histories === 1 ? decode(samples) : undefined
-  return { plan, history: validHistory(points, plan) ? verifiedSamples(points, question) : [] }
+  return { plan, history: validHistory(points, plan) ? verifiedSamples(points, question, plan.at) : [] }
 }

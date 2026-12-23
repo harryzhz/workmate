@@ -55,6 +55,63 @@ describe('Live proposal boundary', () => {
     expect(readLiveAnswer(plain, question.replace('告警', ''))?.history[0]?.event).toBeUndefined()
   })
 
+  it('applies qualifiers to the entire list, including across newlines and after the records', () => {
+    const later = { ...point, at: '14:15' }
+    const raw = answer + '\n' + fence([point, later], 'history')
+    const first = '14:10告警，积压540000、流入3000、写入1500。'
+    const second = first.replace('14:10', '14:15')
+    for (const input of [
+      '以下全部是模拟数据，仅用于举例。' + first + second,
+      '仅供演练。历史采样为' + first + second,
+      '以下数字未经核对。\n采样：' + first + second,
+      '以下是模拟数据。\n历史采样为' + first + '\n' + second,
+      '以下是模拟数据。\n今天' + first + '今天' + second,
+      '昨天的实测记录。\n' + first + second,
+      '当前是今天 14:24。昨天 ' + first + second,
+      '今天实测' + first + second + '\n以上均为模拟数据。',
+      first + second + '请勿作为实测。',
+      first + '上面的 14:10 是模拟值。',
+      first + second + '\n上述数据是昨天的。',
+      '昨天14:24起算。今天实测' + first,
+      '昨天。14:24起算。今天实测' + first,
+      '2026-01-01 14:24起算。今天实测' + second,
+      '仅为举例。' + '注意上下文。'.repeat(25) + first,
+      '> ' + first + '> ' + second,
+    ]) expect(readLiveAnswer(raw, input), input).toEqual({ plan, history: [] })
+    for (const prefix of ['昨天', '以下为模拟数据。\n', '预估值。']) {
+      const input = prefix + first + '\n今天实测：' + second
+      expect(readLiveAnswer(raw, input)?.history).toEqual([{ ...later, source: 'user' }])
+    }
+    expect(readLiveAnswer(raw, '昨天' + first.slice(0, -1) + '，今天实测' + second)?.history).toEqual([{ ...later, source: 'user' }])
+    expect(readLiveAnswer(raw, '这是同日实测。' + first + second)?.history).toHaveLength(2)
+    expect(readLiveAnswer(raw, '现在14:24积压180万，能按时清空吗？请推演。历史采样为' + first + second)?.history).toHaveLength(2)
+    expect(readLiveAnswer(raw, '今天实测' + first + '以下为模拟数据。' + second)?.history).toEqual([verified])
+  })
+
+  it('resolves the day before comparing numbers and never picks an ambiguous clock by value', () => {
+    const raw = answer + '\n' + fence([point], 'history')
+    const first = '14:10告警，积压540000、流入3000、写入1500。'
+    const other = first.replace('540000', '650000')
+    expect(readLiveAnswer(raw, '昨天' + first + '今天实测' + other)?.history).toEqual([])
+    expect(readLiveAnswer(raw, '昨天' + other + '今天实测' + first)?.history).toEqual([verified])
+    expect(readLiveAnswer(raw, '昨天' + other + '今天' + first)?.history).toEqual([verified])
+    expect(readLiveAnswer(raw, '昨天' + other + first)?.history).toEqual([])
+    expect(readLiveAnswer(raw, '同日实测' + other + first)?.history).toEqual([])
+  })
+
+  it('distinguishes a backlog count from rates and refuses ambiguous units', () => {
+    const raw = answer + '\n' + fence([point], 'history')
+    for (const [field, replacement] of [
+      ['积压540000', '积压540000条/秒'], ['积压540000', '积压每秒54万条'],
+      ['流入3000', '流入3000条'], ['流入3000', '流入每分3000条'],
+      ['写入1500', '写入1500条/分钟'], ['写入1500', '写入1500条'],
+      ['积压540000', '积压54,0000条'],
+    ] as const) {
+      expect(readLiveAnswer(raw, question.replace(field, replacement))).toEqual({ plan, history: [] })
+    }
+    expect(readLiveAnswer(raw, '今日实测 14:10 告警，积压54万条、流入3,000条/秒、实际写入每秒1500条')?.history).toEqual([verified])
+  })
+
   it('preserves indented examples but conceals truncated top-level protocols across blocks', () => {
     for (const indent of ['    ', '\t', '  \t']) {
       const parts = ['示例', '', indent + '```workmate-live', indent + '普通占位', '', '结论保留']

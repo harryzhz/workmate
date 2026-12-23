@@ -1,9 +1,14 @@
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { normalizeReplyText } from '@workmate/channel-lark'
 import type {
   InboundLarkMessage,
   LarkBotConfig,
   LarkBotTransport,
 } from '@workmate/channel-lark'
 import { describe, expect, it, vi } from 'vitest'
+import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
+import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
+import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
 import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
 import {
   TurnReplyDelivery,
@@ -211,6 +216,7 @@ function createHarness(options: {
   return {
     host,
     registry,
+    hydrator,
     delivery,
     transport,
     makeItem,
@@ -640,18 +646,79 @@ describe('Live Feishu delivery', () => {
     }
     expect(sendReply.mock.calls[1]![0].post).toBeDefined()
   })
-  it('keeps ordinary indented examples and their conclusions in cards and fallback posts with Live off', async () => {
-    const sendReply = vi.fn().mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
-      .mockResolvedValueOnce({ messageId: 'reply' })
-    const { delivery, transport } = createHarness({ sendReply })
-    const example = ['示例', '', '    ```workmate-live', '    普通占位', '', '后续结论'].join('\n')
-    await delivery.deliverReply(makeBot(), transport, makeMsg(), makeDecision({ useCard: true }), 'test-session', example)
-    expect(sendReply).toHaveBeenCalledTimes(2)
-    for (const [input] of sendReply.mock.calls) {
-      expect(JSON.stringify(input)).toContain('普通占位')
-      expect(JSON.stringify(input)).toContain('后续结论')
+  const example = (indent: string, name: string) => [
+    indent + '```workmate-' + name, indent + '普通占位', indent + '```', '', '后续结论',
+  ].join('\n')
+  const message = (parts: string[]) => ({ type: 'assistant/message', data: { turn: 1, message: {
+    content: parts.map(text => ({ type: 'text', text })),
+  } } } as unknown as SessionEvent)
+  const privateBlock = ['```workmate-history', 'internal-data', '```'].join('\n')
+
+  it.each([
+    { live: false, mode: 'post', indent: '    ', name: 'live', split: false },
+    { live: true, mode: 'card', indent: '\t', name: 'history', split: true },
+    { live: false, mode: 'fallback', indent: '\t', name: 'live', split: false },
+    { live: true, mode: 'fallback', indent: '    ', name: 'history', split: true },
+    { live: true, mode: 'timeout', indent: '    ', name: 'live', split: true },
+  ])('collects and delivers a leading $name example via $mode with Live $live', async ({ live, mode, indent, name, split }) => {
+    const bot = makeBot({ experimental: { ...makeBot().experimental, live } })
+    const sendReply = vi.fn().mockResolvedValue({ messageId: 'reply' })
+    if (mode === 'fallback') sendReply.mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
+    if (mode === 'timeout') sendReply.mockRejectedValueOnce(new Error('network timeout'))
+    const h = createHarness({ bot, sendReply })
+    const ordinary = example(indent, name)
+    const raw = mode === 'card' || mode === 'post' ? ordinary
+      : '\n\n' + ordinary + '\n' + privateBlock + '\n```workmate-live\nprivate-tail'
+    const tracker = new TurnFinalReplyTracker({})
+    tracker.onEvent(message(split ? raw.split('\n') : [raw]))
+    await tracker.flush()
+    const text = tracker.result()
+    expect(text).toBe(split ? ordinary.replace('\n\n', '\n') : ordinary)
+    expect(normalizeReplyText(normalizeReplyText(text))).toBe(text)
+    const result = h.delivery.settleBatchReply({
+      bot, transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems: [h.makeItem()], effectiveDecision: makeDecision({ useCard: mode !== 'post' }),
+      replyText: text, startedMs: Date.now(),
+    })
+    if (mode === 'timeout') await expect(result).rejects.toThrow('network timeout')
+    else await result
+    expect(sendReply).toHaveBeenCalledTimes(mode === 'fallback' ? 2 : 1)
+    for (const [i, [payload]] of sendReply.mock.calls.entries()) {
+      const body = JSON.stringify(i === 0 && mode !== 'post' ? payload.card : payload.post)
+      expect(body).toContain('workmate-' + name)
+      expect(body).toContain('普通占位')
+      expect(body).toContain('后续结论')
+      expect(body).not.toMatch(/internal-data|private-tail|推演数据不完整/)
     }
   })
+
+  it.each([true, false])('preserves examples through completed turn recovery (card %s)', async useInteractiveCard => {
+    const bot = makeBot({ useInteractiveCard, receivedReactionEmoji: 'NONE' })
+    const h = createHarness({ bot })
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      message([privateBlock, example('\t', 'history'), '```workmate-live', 'private-tail']),
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const ctx = { sessions: { get: () => ({ snapshotEvents: () => events }) } } as unknown as InboundPipelineHost['ctx']
+    const recovered = await inspectPersistedTurnCompletion(ctx, 'session', 'message', { targetTurn: 1 })
+    if (recovered.state !== 'completed') throw new Error('expected completed turn')
+    const { msg, decision } = h.makeItem()
+    await deliverRecoveredCompletedTurn(h.host, h.hydrator, {
+      bot, transport: h.transport, groupConfig: undefined, replyText: recovered.replyText,
+      missedIntermediates: recovered.missedIntermediates, silencedByTool: recovered.silencedByTool,
+      turn: { id: 'pending', botId: bot.id, sessionId: 'session', chatId: msg.chatId, messageId: msg.messageId,
+        routeKey: decision.routeKey, replyMode: decision.replyMode, trigger: decision.trigger,
+        allowSilentEmptyReply: false, startedAtMs: Date.now(), inboundMsg: msg },
+    })
+    expect(h.transport.sendReply).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(h.transport.sendReply).mock.calls[0]![0]
+    const body = JSON.stringify(useInteractiveCard ? payload.card : payload.post)
+    expect(body).toContain('普通占位')
+    expect(body).toContain('后续结论')
+    expect(body).not.toMatch(/private-tail|internal-data|推演数据不完整/)
+  })
+
   it('does not replay uncertain sends or add links when disabled', async () => {
     const sendReply = vi.fn().mockRejectedValue(new Error('network timeout'))
     const { delivery, transport } = createHarness({ sendReply })

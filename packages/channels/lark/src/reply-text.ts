@@ -1,4 +1,4 @@
-import { publicReply } from '@workmate/live'
+import { publicReply, trimReplyEdges } from '@workmate/live'
 
 export const SILENT_REPLY_SENTINEL = '<no_reply/>'
 
@@ -26,7 +26,7 @@ export function trimInvisibleText(raw: string): string {
   if (!raw) return ''
   const trimmed = raw.replace(LEADING_INVISIBLE_RE, '').replace(TRAILING_INVISIBLE_RE, '')
   if (!trimmed) return ''
-  return hasVisibleText(trimmed) ? trimmed : ''
+  return hasVisibleText(trimmed) ? trimReplyEdges(raw, trimmed) : ''
 }
 
 /**
