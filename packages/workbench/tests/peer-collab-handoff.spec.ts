@@ -1062,76 +1062,80 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
     }
   })
 
-  it.each([
-    { coordinator: 'self', target: '当前回复伙伴「Alpha」' },
-    { coordinator: 'peer', target: '主控「Beta」' },
-    { coordinator: 'disabled', target: '当前回复伙伴「Alpha」' },
-    { coordinator: 'absent', target: '当前回复伙伴「Alpha」' },
-    { coordinator: 'offline', target: '当前回复伙伴「Alpha」' },
-    { coordinator: 'group-disabled', target: '当前回复伙伴「Alpha」' },
-  ])('guides managed public turns with coordinator: $coordinator', async ({ coordinator, target }) => {
-    const store = createTempStore()
-    try {
-      const bot = store.upsertBot({
-        ...makeBot('bot-a', 'Alpha', 'cli_a'),
-        mentionTriggerMode: 'mention_only',
+  function teamPromptFixture(store: LarkBridgeStore, coordinator: string) {
+    const bot = store.upsertBot({
+      ...makeBot('bot-a', 'Alpha', 'cli_a'),
+      mentionTriggerMode: 'mention_only',
+    })
+    const peer = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
+    const third = store.upsertBot(makeBot('bot-c', 'Gamma', 'cli_c'))
+    const chatId = 'oc_team'
+    for (const member of coordinator === 'absent' ? [bot, peer] : [bot, peer, third]) {
+      store.mergeDiscoveredChats(member.id, [
+        { botId: member.id, botName: member.name, larkAppId: member.larkAppId, chatId, name: '协作群' },
+      ])
+    }
+    if (coordinator === 'group-disabled') {
+      store.upsertGroup({ botId: third.id, chatId, enabled: false })
+    }
+    const ctx = { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never
+    const states = [bot, peer, third].map((member, index) => ({
+      botId: member.id,
+      larkAppId: member.larkAppId,
+      name: member.name,
+      connected: member !== third || coordinator !== 'offline',
+      remoteBotName: ['飞书甲', '飞书乙', '飞书丙'][index],
+    }))
+    const fetchBotProfile = vi.fn()
+    const connections = {
+      listBotStatuses: () => states.map(({ botId, larkAppId, name, connected }) =>
+        ({ botId, larkAppId, name, connected })),
+      getTransport: (id: string) => {
+        const state = states.find((entry) => entry.botId === id)
+        return state ? { state, fetchBotProfile } : undefined
+      },
+    } as never
+    const peerCollab = new PeerCollabService({
+      ctx,
+      store,
+      connections,
+      getFacade: () => ({
+        resolveCliSessionIdentity: () => ({ canonicalSessionId: 'sess_team', provided: true }),
+        resolveAgentContext: () => ({ bound: true, botId: bot.id, chatId }),
+      }) as never,
+      getInbound: () => ({
+        stagePendingHandoff: () => ({ matched: true, finalRoundBlocked: false }),
+      }) as never,
+    })
+    const hydrator = new InboundPayloadHydrator({
+      ctx, store, connections, peerCollab,
+    } as unknown as InboundPipelineHost)
+    const transport = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
+    const route = (priorHops: number, human = false) => {
+      const msg = makeInboundMsg({
+        messageId: `om_turn_${priorHops}`,
+        ...(human ? { senderType: 'user' as const, senderOpenId: 'ou_human' } : {}),
       })
-      const peer = store.upsertBot(makeBot('bot-b', 'Beta', 'cli_b'))
-      const third = store.upsertBot(makeBot('bot-c', 'Gamma', 'cli_c'))
-      const chatId = 'oc_team'
-      for (const member of coordinator === 'absent' ? [bot, peer] : [bot, peer, third]) {
-        store.mergeDiscoveredChats(member.id, [
-          { botId: member.id, botName: member.name, larkAppId: member.larkAppId, chatId, name: '协作群' },
-        ])
-      }
-      if (coordinator === 'group-disabled') {
-        store.upsertGroup({ botId: third.id, chatId, enabled: false })
-      }
-      const ctx = { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as never
-      const connections = {
-        listBotStatuses: () => [
-          { botId: peer.id, connected: true },
-          { botId: third.id, connected: coordinator !== 'offline' },
-        ],
-      } as never
-      const peerCollab = new PeerCollabService({
-        ctx,
-        store,
-        connections,
-        getFacade: () => ({}) as never,
-        getInbound: () => ({}) as never,
+      const decision = decideLarkRouting(bot, msg, {
+        groupConfig: store.getEffectiveGroup(bot.id, chatId),
+        hasActiveSessionForRoute: () => priorHops > 0,
+        getPeerCollabHopCount: () => priorHops,
       })
-      const hydrator = new InboundPayloadHydrator({
-        ctx, store, connections, peerCollab,
-      } as unknown as InboundPipelineHost)
-      const transport = { state: { botOpenId: 'ou_alpha' } } as unknown as LarkBotTransport
-      const route = (priorHops: number, human = false) => {
-        const msg = makeInboundMsg({
-          messageId: `om_turn_${priorHops}`,
-          ...(human ? { senderType: 'user' as const, senderOpenId: 'ou_human' } : {}),
-        })
-        const decision = decideLarkRouting(bot, msg, {
-          groupConfig: store.getEffectiveGroup(bot.id, chatId),
-          hasActiveSessionForRoute: () => priorHops > 0,
-          getPeerCollabHopCount: () => priorHops,
-        })
-        if (decision.action !== 'agent') throw new Error(`Unexpected routing: ${decision.action}`)
-        return {
-          msg,
-          decision,
-          traceId: 'tr_test',
-          mediaCache: new InboundMediaCache(),
-          cancelController: new AbortController(),
-          activeTurn: { settled: false } as never,
-        }
+      if (decision.action !== 'agent') throw new Error(`Unexpected routing: ${decision.action}`)
+      return {
+        msg,
+        decision,
+        traceId: 'tr_test',
+        mediaCache: new InboundMediaCache(),
+        cancelController: new AbortController(),
+        activeTurn: { settled: false } as never,
       }
-      const render = async (items: ReturnType<typeof route>[], first: boolean) => {
-        const blocks = await hydrator.buildBatchPrompt(bot, transport, items, items.at(-1)!.decision, first)
-        return blocks.map((block) => block.type === 'text' ? block.text : '').join('')
-      }
-
-      expect(store.inspectEffectiveGroup(bot.id, chatId)?.collabSource).toBe('auto_local')
-      expect(await render([route(0, true)], true)).not.toContain('小队暂停')
+    }
+    const render = async (items: ReturnType<typeof route>[], first: boolean) => {
+      const blocks = await hydrator.buildBatchPrompt(bot, transport, items, items.at(-1)!.decision, first)
+      return blocks.map((block) => block.type === 'text' ? block.text : '').join('')
+    }
+    const bindTeam = () => {
       store.upsertCollabTeam({
         id: 'team_review',
         name: '复核小队',
@@ -1150,6 +1154,19 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         memberOverrides: coordinator === 'disabled' ? { other: { enabled: false } } : {},
         resolvedPeerOpenIds: { [bot.id]: { [peer.id]: 'ou_beta', [third.id]: 'ou_gamma' } },
       })
+    }
+    return { bot, chatId, bindTeam, route, render, peerCollab, states, fetchBotProfile }
+  }
+
+  const coordinators = ['self', 'peer', 'disabled', 'absent', 'offline', 'group-disabled']
+  it.each(coordinators)('guides managed public turns with coordinator: %s', async (coordinator) => {
+    const store = createTempStore()
+    try {
+      const { bot, chatId, bindTeam, route, render } = teamPromptFixture(store, coordinator)
+      const target = coordinator === 'peer' ? '主控「飞书乙」' : '当前回复伙伴「飞书甲」'
+      expect(store.inspectEffectiveGroup(bot.id, chatId)?.collabSource).toBe('auto_local')
+      expect(await render([route(0, true)], true)).not.toContain('小队暂停')
+      bindTeam()
       const initial = route(0, true)
       const middle = route(1)
       const last = route(2)
@@ -1166,7 +1183,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         expect(text).toMatch(/仅确需人介入.*第一句.*谁.*哪里.*原因、完成标准/)
         expect(text).toMatch(/选项、影响、推荐及理由.*不在群里索要密钥/)
         expect(text).toMatch(/有效的原卡.*提交.*不重问、不另要点名或文字.*审批超时未授权/)
-        expect(text).toMatch(/无有效原卡.*补资料.*原话题输入 @.*选中当前回复伙伴「Alpha」.*同一条消息.*不代为点名/)
+        expect(text).toMatch(/无有效原卡.*补资料.*原话题输入 @.*选中当前回复伙伴「飞书甲」.*同一条消息.*不代为点名/)
         expect(text).toMatch(/内部可解决.*已完成.*不要人确认/)
       }
       for (const text of [lastFirst, lastFollowup]) {
@@ -1177,7 +1194,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         if (coordinator === 'disabled' || coordinator === 'absent') {
           expect(text).not.toMatch(/Gamma|提及主控|选中主控/)
         }
-        expect(text).not.toMatch(/主控[：「]Gamma|选中主控「Gamma」/)
+        expect(text).not.toMatch(/主控[：「]Gamma|选中主控「Gamma」|飞书丙/)
         expect(text).toContain('继续不等于授权')
         expect(text).not.toMatch(/协作伙伴：|协作指引：|handoff --to|礼貌性互回|确认拍板/)
       }
@@ -1207,6 +1224,78 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
       expect(askText).not.toContain('小队暂停')
       store.upsertCollabTeamBinding({ chatId, teamId: 'team_review', enabled: false })
       expect(await render([initial], false)).not.toContain('小队暂停')
+    } finally {
+      store.close()
+    }
+  })
+
+  const senderTarget = '与本条消息发送者同名、同头像的机器人'
+  it.each([
+    { coordinator: 'self', currentName: undefined, leadName: '飞书乙', target: senderTarget },
+    { coordinator: 'disabled', currentName: ' ', leadName: '飞书乙', target: senderTarget },
+    { coordinator: 'peer', currentName: '飞书甲', leadName: undefined, target: senderTarget },
+    { coordinator: 'peer', currentName: undefined, leadName: '飞书乙', target: '主控「飞书乙」' },
+    { coordinator: 'peer', currentName: 'ou_alpha', leadName: 'cli_b', target: senderTarget },
+  ])('uses only verified mention names ($coordinator, $currentName, $leadName)', async ({
+    coordinator, currentName, leadName, target,
+  }) => {
+    const store = createTempStore()
+    try {
+      const { bindTeam, route, render, states, fetchBotProfile } = teamPromptFixture(store, coordinator)
+      bindTeam()
+      states[0]!.remoteBotName = currentName
+      states[1]!.remoteBotName = leadName
+      const receiver = currentName === '飞书甲' ? '当前回复伙伴「飞书甲」' : senderTarget
+      for (const first of [true, false]) {
+        const middle = await render([route(1)], first)
+        const final = await render([route(2)], first)
+        for (const text of [middle, final]) {
+          const instruction = text.match(/小队暂停：[^\n]*/)?.[0]
+          expect(instruction).toContain(`从列表选中${receiver}，在同一条消息中发所需内容`)
+          expect(instruction).not.toMatch(/Alpha|Beta|Gamma|ou_alpha|cli_b/)
+        }
+        expect(final).toContain(`从列表选中${target}，并给出同条发送`)
+        expect(final).not.toContain('handoff --to')
+      }
+      expect(fetchBotProfile).not.toHaveBeenCalled()
+    } finally {
+      store.close()
+    }
+  })
+
+  it('falls back to the sender when the transport belongs to a previous app', async () => {
+    const store = createTempStore()
+    try {
+      const { bindTeam, route, render, states } = teamPromptFixture(store, 'peer')
+      bindTeam()
+      states[0]!.larkAppId = 'cli_old'
+      states[1]!.larkAppId = 'cli_previous'
+      const prompt = await render([route(2)], false)
+      expect(prompt.split(`从列表选中${senderTarget}`)).toHaveLength(3)
+      expect(prompt).not.toMatch(/飞书甲|飞书乙/)
+      expect(prompt).toContain('由你本人接收和跟进')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('keeps internal aliases for handoffs when the Feishu display name changes', async () => {
+    const store = createTempStore()
+    try {
+      const { bindTeam, route, render, peerCollab, states } = teamPromptFixture(store, 'peer')
+      bindTeam()
+      const first = await render([route(0, true)], true)
+      expect(first).toContain('coordinator="Beta"')
+      expect(first).toContain('- Beta（')
+      states[1]!.remoteBotName = '飞书新名'
+      expect(await render([route(2)], false)).toContain('选中主控「飞书新名」')
+      const handoff = (to: string) => peerCollab.stageOrDispatchHandoff({
+        sessionId: 'sess_team', to, summary: '复核行数', enforceCliScope: true,
+      })
+      await expect(handoff('Beta')).resolves.toMatchObject({
+        staged: true, dispatched: false, target: { name: 'Beta', localBotId: 'bot-b' },
+      })
+      await expect(handoff('飞书新名')).rejects.toMatchObject({ code: 'peer_not_whitelisted', status: 403 })
     } finally {
       store.close()
     }

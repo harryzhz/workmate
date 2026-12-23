@@ -475,6 +475,12 @@ export class PeerCollabService
     return Boolean(bot?.enabled && isGroupEnabled(bot, this.host.store.getGroup(bot.id, chatId)))
   }
 
+  private connectedFeishuName(botId: string, appId: string | undefined): string | undefined {
+    const state = this.host.connections.getTransport(botId)?.state
+    if (!state?.connected || state.botId !== botId || state.larkAppId !== appId) return undefined
+    return state.remoteBotName?.trim() || undefined
+  }
+
   resolvePromptCollabRoster(input: {
     readonly botId: string
     readonly chatId: string
@@ -521,7 +527,14 @@ export class PeerCollabService
     return {
       peers: rosterEntries,
       teamManaged,
-      ...(teamManaged && selfBot?.name ? { selfName: selfBot.name } : {}),
+      ...(teamManaged
+        ? {
+            selfFeishuName: this.connectedFeishuName(input.botId, selfAppId),
+            coordinatorFeishuName: coordPeer?.localBotId
+              ? this.connectedFeishuName(coordPeer.localBotId, coordPeer.larkAppId)
+              : undefined,
+          }
+        : {}),
       selfRole: isSelfCoordinator ? 'coordinator' : 'member',
       ...(coordPeer ? { coordinatorName: coordPeer.name } : {}),
       maxHops: collab.maxHops,

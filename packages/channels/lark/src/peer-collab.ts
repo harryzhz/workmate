@@ -1,3 +1,4 @@
+import { isReadableMemberName } from './lark-directory.js'
 import type { InboundLarkMessage, LarkHistoryMessage } from './types.js'
 import type {
   CollabPeerRosterEntry,
@@ -472,21 +473,25 @@ type CollabPromptInput = CollabPeerRosterSnapshot & { readonly finalRound?: bool
 
 function teamHumanActionNote(input: CollabPromptInput): string {
   if (!input.teamManaged) return ''
-  const selfName = input.selfName?.trim()
-  const self = selfName ? `当前回复伙伴「${selfName}」` : '当前回复伙伴'
+  const sender = '与本条消息发送者同名、同头像的机器人'
+  const self = isReadableMemberName(input.selfFeishuName)
+    ? `当前回复伙伴「${input.selfFeishuName}」`
+    : sender
   const select = '在原话题输入 @，从列表选中'
   const rules = [
     '小队暂停：仅确需人介入时，公开回复或交互卡第一句就说清请谁到哪里对什么做什么，或给出可复制的回复；再说明原因、完成标准和谁接着做什么。身份不明只称发起人或相应负责人，别把上游机器人当人。',
     '同批问题一次问清。决策优先用提问卡，列选项、影响、推荐及理由；操作给入口和步骤，只要最少回执或资料，不在群里索要密钥。',
     '已送达且有效的原卡（含普通提问等待超时）只引导在原卡选择或填写并提交，说清哪张卡和内容，不重问、不另要点名或文字。未送达或失效只给可行路径；审批超时未授权，不代批、不默认授权，不编造链接或承诺自动恢复。',
-    `无有效原卡且确需文字回复（含补资料、选择或回执），首句请对方${select}${self}，在同一条消息中发所需内容。仅发文字可能收不到；只写操作步骤和名字，不代为点名机器人。`,
+    `无有效原卡且确需文字回复（含补资料、选择或回执），首句请对方${select}${self}，在同一条消息中发所需内容。仅发文字可能收不到；飞书选人只用这里指定的名称或发送者特征，不猜内部别名、不输出 ID、不代为点名机器人。`,
     '内部可解决、等待 CI、已完成、纯致谢或用户叫停时，不要人确认、传话或续接。',
   ]
   if (input.finalRound) {
-    const coordinator = input.coordinatorName?.trim()
-    const target = coordinator ? `主控「${coordinator}」` : self
-    if (input.selfRole === 'member' && !coordinator) {
-      rules.push('本轮无可接收的主控，以此为准，不沿用历史分工。需要续接时由你本人接收和跟进，后续安排用「我」说明，不要提主控或让其他人转达。')
+    const canSelectCoordinator = isReadableMemberName(input.coordinatorFeishuName)
+    const target = canSelectCoordinator
+      ? `主控「${input.coordinatorFeishuName}」`
+      : input.coordinatorName ? sender : self
+    if (input.selfRole === 'member' && !canSelectCoordinator) {
+      rules.push('本轮不指引用户找主控，不沿用历史分工。需要续接时由你本人接收和跟进，后续安排用「我」说明，不要提主控或让其他人转达。')
     }
     rules.push(
       `仅当只差继续接力，首句请发起人${select}${target}，并给出同条发送、以「继续」开头且写明剩余任务的可复制原话；再说明已达上限和下一步。继续不等于授权其他操作。`,
