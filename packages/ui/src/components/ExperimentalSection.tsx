@@ -36,12 +36,9 @@ import {
 import {
   catalogModelsForRuntime,
   modelOptions,
+  normalizeModelAndEffort,
   reasoningEffortOptions,
 } from './options.js'
-import {
-  buildEffectiveModelsForProfile,
-  useProfileModelCatalogs,
-} from './profile-models.js'
 
 export interface DreamStatusPresentation {
   readonly dot: StateDotState
@@ -159,8 +156,7 @@ export function ExperimentalSection({
   experimental,
   dreamState,
   runtime,
-  runtimeProfileId,
-  models = [],
+  models: effectiveModels = [],
   botModel = '',
   onChange,
   onOpenSession,
@@ -170,7 +166,6 @@ export function ExperimentalSection({
   experimental: BotExperimentalConfig
   dreamState?: DreamRunState | undefined
   runtime?: RuntimeOption | undefined
-  runtimeProfileId?: string | undefined
   models?: readonly ModelGroup[]
   botModel?: string | undefined
   onChange: (next: BotExperimentalConfig) => void
@@ -221,21 +216,8 @@ export function ExperimentalSection({
   const statusView = buildDreamStatusPresentation(dreamState, runError, isRunning)
 
   const dreamModelValue = dreaming.model?.trim() ?? ''
-  const dreamEffortValue = dreaming.reasoningEffort?.trim() ?? ''
-  const activeProfileId = runtimeProfileId?.trim() ?? ''
-  const dreamRuntimes = useMemo(() => (runtime ? [runtime] : []), [runtime])
-  const dreamProfilePairs = useMemo(
-    () => (runtime && activeProfileId ? [{ runtimeId: runtime.id, profileId: activeProfileId }] : []),
-    [runtime, activeProfileId],
-  )
-  const { catalogs: profileCatalogs } = useProfileModelCatalogs(
-    dreamProfilePairs,
-    dreamRuntimes,
-    models,
-  )
-  const effectiveModels = useMemo(
-    () => buildEffectiveModelsForProfile(runtime, activeProfileId, models, profileCatalogs),
-    [runtime, activeProfileId, models, profileCatalogs],
+  const { model: effectiveModelForEffort, reasoningEffort: dreamEffortValue } = normalizeModelAndEffort(
+    runtime, effectiveModels, dreamModelValue || botModel, dreaming.reasoningEffort,
   )
   const runtimeCatalog = useMemo(
     () => catalogModelsForRuntime(runtime, effectiveModels),
@@ -249,7 +231,6 @@ export function ExperimentalSection({
     ],
     [runtime, effectiveModels, dreamModelValue],
   )
-  const effectiveModelForEffort = dreamModelValue || botModel?.trim() || ''
   const effortMeta = useMemo(
     () =>
       reasoningEffortOptions(runtime, effectiveModels, effectiveModelForEffort, dreamEffortValue),
@@ -524,7 +505,7 @@ export function ExperimentalSection({
           {effortMeta.supported && (
             <SettingRow title="夜间推理强度">
               <SelectMenu
-                value={dreamEffortChoices.some((o) => o.value === dreamEffortValue) ? dreamEffortValue : ''}
+                value={dreamEffortValue}
                 options={dreamEffortChoices}
                 onChange={(reasoningEffort) => patchDreaming({ reasoningEffort })}
               />

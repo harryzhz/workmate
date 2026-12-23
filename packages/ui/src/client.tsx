@@ -742,6 +742,7 @@ function WorkmateWorkbenchPage() {
         onOpenSession={handleOpenSession}
       />
       <GroupConfigDialog
+        key={editingGroup?.key}
         target={editingGroup}
         bots={data.bots}
         groups={data.groups}

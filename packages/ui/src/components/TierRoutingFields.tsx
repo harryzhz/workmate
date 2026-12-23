@@ -39,8 +39,9 @@ import {
 import {
   buildEffectiveModelsForProfile,
   profileCatalogCacheKey,
-  useProfileModelCatalogs,
+  type ProfileCatalogState,
 } from './profile-models.js'
+import { resolveDraftModel } from './runtime-draft.js'
 
 function hasAnyTargets(config: TierRoutingConfig): boolean {
   return TASK_DIFFICULTY_TIERS.some((t) => config.tiers[t].targets.length > 0)
@@ -76,11 +77,13 @@ export function TierRoutingFields({
   defaultAgentPreset,
   defaultProfileId,
   defaultModel,
+  profileState,
   onChange,
 }: {
   value: TierRoutingConfig | undefined
   runtimes: readonly RuntimeOption[]
   models: readonly ModelGroup[]
+  profileState: ProfileCatalogState
   defaultAgentPreset?: string
   defaultProfileId?: string
   defaultModel?: string
@@ -89,21 +92,7 @@ export function TierRoutingFields({
   const [activeTier, setActiveTier] = useState<TaskDifficultyTier>('lite')
   const config = useMemo(() => cloneTierRouting(value), [value])
 
-  const allPairs = useMemo(
-    () =>
-      TASK_DIFFICULTY_TIERS.flatMap((tier) =>
-        config.tiers[tier].targets.map((t) => ({
-          runtimeId: t.agentPreset,
-          ...(t.runtimeProfileId ? { profileId: t.runtimeProfileId } : {}),
-        })),
-      ),
-    [config],
-  )
-  const { catalogs: profileCatalogs, loadingKeys } = useProfileModelCatalogs(
-    allPairs,
-    runtimes,
-    models,
-  )
+  const { catalogs: profileCatalogs, loadingKeys } = profileState
 
   const runtimeChoices = useMemo(() => runtimeOptions(runtimes), [runtimes])
 
@@ -301,25 +290,8 @@ export function TierRoutingFields({
                       target.runtimeProfileId,
                     )
                     const isLoadingProfile = Boolean(cacheKey && loadingKeys.has(cacheKey))
-                    const effModels = buildEffectiveModelsForProfile(
-                      rt,
-                      target.runtimeProfileId,
-                      models,
-                      profileCatalogs,
-                    )
-                    const activeProfile = target.runtimeProfileId
-                      ? rt?.profiles?.find((p) => p.id === target.runtimeProfileId)
-                      : undefined
-                    const effRt =
-                      rt && activeProfile?.defaultModel
-                        ? { ...rt, defaultModel: activeProfile.defaultModel }
-                        : rt
-                    const norm = normalizeModelAndEffort(
-                      effRt,
-                      effModels,
-                      target.model,
-                      target.reasoningEffort,
-                    )
+                    const { runtime: effRt, models: effModels, normalized: norm } =
+                      resolveDraftModel(target, runtimes, models, profileCatalogs)
                     const mOpts = modelOptions(effRt, effModels, norm.model)
                     const effortMeta = reasoningEffortOptions(
                       effRt,

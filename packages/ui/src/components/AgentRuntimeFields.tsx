@@ -15,7 +15,9 @@ import {
   reasoningEffortOptions,
   runtimeOptions,
 } from './options.js'
+import { resolveDraftModel } from './runtime-draft.js'
 import {
+  type ProfileCatalogState,
   buildEffectiveModelsForProfile,
   profileCatalogCacheKey,
   resolveProfileCatalogModels,
@@ -89,6 +91,7 @@ export function AgentRuntimeFields({
   concurrencyDraft,
   disabled,
   profileRevision = 0,
+  profileState,
   onChange,
   onConcurrencyChange,
   onProfilesChanged,
@@ -103,6 +106,7 @@ export function AgentRuntimeFields({
   concurrencyDraft?: number | null | undefined
   disabled?: boolean
   profileRevision?: number
+  profileState?: ProfileCatalogState
   onChange: (next: AgentRuntimeSelection) => void
   onConcurrencyChange?: (next: number | null) => void
   onProfilesChanged?: () => Promise<void>
@@ -120,35 +124,14 @@ export function AgentRuntimeFields({
   const [catalogRevision, setCatalogRevision] = useState(0)
 
   const cacheKey = runtime && activeProfileId ? profileCatalogCacheKey(runtime.id, activeProfileId) : ''
-  const effectiveRevision = catalogRevision + profileRevision
-  const requestedPairs = useMemo(
-    () => (runtime && activeProfileId ? [{ runtimeId: runtime.id, profileId: activeProfileId }] : []),
-    [runtime, activeProfileId],
+  const localState = useProfileModelCatalogs(
+    !profileState && runtime && activeProfileId ? [{ runtimeId: runtime.id, profileId: activeProfileId }] : [],
+    runtimes, models, catalogRevision + profileRevision,
   )
-  const {
-    catalogs: profileCatalogs,
-    loadingKeys,
-    invalidateRuntime,
-  } = useProfileModelCatalogs(requestedPairs, runtimes, models, effectiveRevision)
+  const { catalogs: profileCatalogs, loadingKeys } = profileState ?? localState
   const loadingProfileModels = Boolean(cacheKey && loadingKeys.has(cacheKey))
-
-  const effectiveModels = useMemo<readonly ModelGroup[]>(
-    () => buildEffectiveModelsForProfile(runtime, activeProfileId, models, profileCatalogs),
-    [models, runtime, activeProfileId, profileCatalogs],
-  )
-
-  const effectiveRuntime = useMemo<RuntimeOption | undefined>(() => {
-    if (!runtime) return undefined
-    if (!activeProfileId) return runtime
-    return { ...runtime, defaultModel: activeProfile?.defaultModel ?? '' }
-  }, [runtime, activeProfileId, activeProfile])
-
-  const normalized = normalizeModelAndEffort(
-    effectiveRuntime,
-    effectiveModels,
-    value.model,
-    value.reasoningEffort,
-  )
+  const { runtime: effectiveRuntime, models: effectiveModels, normalized } =
+    resolveDraftModel(value, runtimes, models, profileCatalogs)
   const catalog = catalogModelsForRuntime(effectiveRuntime, effectiveModels)
   const useModelDropdown = runtime?.kind === 'external' || catalog.length > 0
   const effortMeta = reasoningEffortOptions(
@@ -338,7 +321,6 @@ export function AgentRuntimeFields({
           concurrency={concurrency}
           onClose={() => setManageOpen(false)}
           onChanged={async (nextProfileId) => {
-            invalidateRuntime(runtime.id)
             setCatalogRevision((v) => v + 1)
             await onProfilesChanged?.()
             if (nextProfileId !== undefined) {

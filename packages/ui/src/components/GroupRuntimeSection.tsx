@@ -10,6 +10,7 @@ import type {
   RuntimeOption,
   TriageDefaultsPayload,
 } from '../types.js'
+import type { ProfileCatalogState } from './profile-models.js'
 import { AgentRuntimeFields } from './AgentRuntimeFields.js'
 import { GroupTitle, SettingRow } from './fields.js'
 import {
@@ -56,7 +57,7 @@ export function GroupRuntimeSection({
   runtimeConcurrency,
   concurrencyDraft,
   onConcurrencyChange,
-  profileRevision,
+  profileState,
   onProfilesChanged,
   onManageProfiles,
   onSwitchRuntimeMode,
@@ -73,7 +74,7 @@ export function GroupRuntimeSection({
   runtimeConcurrency?: RuntimeConcurrencyConfig
   concurrencyDraft: number | null | undefined
   onConcurrencyChange: (next: number | null | undefined) => void
-  profileRevision: number
+  profileState: ProfileCatalogState
   onProfilesChanged?: () => Promise<void>
   onManageProfiles: (rt: RuntimeOption, initialProfileId?: string) => void
   onSwitchRuntimeMode: (nextMode: 'inherit' | 'override') => void
@@ -124,7 +125,7 @@ export function GroupRuntimeSection({
           concurrency={runtimeConcurrency}
           concurrencyDraft={concurrencyDraft}
           onConcurrencyChange={onConcurrencyChange}
-          profileRevision={profileRevision}
+          profileState={profileState}
           onProfilesChanged={onProfilesChanged}
           onManageProfiles={onManageProfiles}
           onChange={({ agentPreset, runtimeProfileId, model, reasoningEffort }) => {
@@ -196,6 +197,7 @@ export function GroupRuntimeSection({
       </SettingRow>
       {currentRouter.mode === 'override' && (
         <TriageConfigFields
+          profileState={profileState}
           value={currentRouter}
           runtimes={runtimes}
           models={models}

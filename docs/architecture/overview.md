@@ -35,6 +35,7 @@ flowchart LR
 - **动态运行时发现**：业务桥接层与前端统一通过 `RuntimeCatalog` / `/api/workmate/runtimes` 动态读取 DSH 原生预设及可选的 `ctx.externalRuntimes`（由独立配套插件 `workmate-runtimes` 提供），**禁止硬编码引擎分支**。
 - **Codex GPT 推理强度**由当前代理 `/v1/models` 的显式声明决定。代理未声明时采用 Codex `model/list`，限档列表不扩充，空数组表示不可调节。两者均未声明时按完整模型 ID 回退。GPT-6.3 Astra、6.2 Astra、6.2 Sol、6.1 Terra、6.1 Sol、6 Astra、6 Sol 支持 Low、Medium、High、XHigh、Max、Ultra，GPT-6 Luna 和 5.6 Luna 止于 Max。档位表不提供上下文长度，也不扩充离线清单。离线仅列出 GPT-6.1 Sol 和 GPT-6.2 Sol。
   - 独立启动配置的目录即使非空，也可能漏掉已选模型。控制台仅为显式选中的模型查询 `/runtimes` 的 `fallbackEffortsByModel`，保留原值，不把缺项加入可用模型清单，也不借用其他配置的目录。当前目录恢复声明后，限档和禁用立即优先。
+  - 伙伴和群表单跨页共用当前启动配置的目录。提交时按主模型、各分档目标和夜间整理的实际模型分别校验。仅在目录明确排除手选档位时清空，伙伴主配置省略该字段，群覆盖显式提交空字符串，避免合并更新时保留旧值。
   - 只有目录明确返回空列表、原线程仍有手选档位时，才在下一轮沿用原协作模式和指令，将目标模型的 `settings.reasoning_effort` 清空。热切、冷恢复和同模型刷新遵循同一规则。无法确认原协作模式时会报错，保留原线程。
 - **记忆路径解耦（跨运行时 Memory）**：桥接层不得感知或硬编码各 Agent 运行时私有的本地记忆文件路径，而是通过统一、运行时无关的 Memory 层（SQLite `memory_entries` + FTS5 trigram 索引 + `$WORKMATE_HOME/workmate/memory/<botId>/MEMORY.md` 只读镜像）提供首轮有界渐进披露注入与 `workmate memory` 按需检索/沉淀/双时态纠偏能力，供所有原生与外部运行时及 Auto-Dream 离线整理共享。
 

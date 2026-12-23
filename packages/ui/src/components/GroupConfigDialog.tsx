@@ -69,9 +69,9 @@ import {
   effectiveDefaultModel,
   formatRuntimeSummary,
   leafDirectoryLabel,
-  normalizeModelAndEffort,
   reactionOptionsWithInherit,
 } from './options.js'
+import { prepareGroupDraft, useDraftCatalogs } from './runtime-draft.js'
 import { GroupRuntimeSection } from './GroupRuntimeSection.js'
 import { RuntimeProfilePanel } from './RuntimeProfileDialog.js'
 import { PromptGeneratorPanel } from './PromptGeneratorPanel.js'
@@ -244,16 +244,22 @@ export function GroupConfigDialog({
     }
   }, [target, section])
 
-  if (!target || !draft) return null
-  const bot = bots.find((b) => b.id === draft.botId)
-  const patch = (p: Partial<GroupConfig>) => setDraft((prev) => (prev ? { ...prev, ...p } : prev))
-  const runtimeMode: 'inherit' | 'override' =
-    draft.runtimeMode ??
-    (draft.agentPreset || draft.runtimeProfileId || draft.model || draft.reasoningEffort
+  const bot = bots.find((b) => b.id === draft?.botId)
+  const runtimeMode = draft?.runtimeMode ??
+    (draft?.agentPreset || draft?.runtimeProfileId || draft?.model || draft?.reasoningEffort
       ? 'override'
       : 'inherit')
-  const overridePreset = draft.agentPreset || bot?.agentPreset || runtimes[0]?.id || 'standard'
-  const overrideRuntime = runtimes.find((r) => r.id === overridePreset)
+  const overridePreset = draft?.agentPreset || bot?.agentPreset || runtimes[0]?.id || 'standard'
+  const profileState = useDraftCatalogs(
+    draft && runtimeMode === 'override'
+      ? { agentPreset: overridePreset, runtimeProfileId: draft.runtimeProfileId }
+      : undefined,
+    draft?.router?.mode === 'override' ? draft.router.tierRouting : undefined,
+    runtimes, models, profileRevision,
+  )
+
+  if (!target || !draft) return null
+  const patch = (p: Partial<GroupConfig>) => setDraft((prev) => (prev ? { ...prev, ...p } : prev))
   const profileViewRuntime = profileView ? runtimes.find((r) => r.id === profileView.runtimeId) : undefined
   const inheritedSummary = bot
     ? formatRuntimeSummary(
@@ -310,35 +316,6 @@ export function GroupConfigDialog({
     setSaving(true)
     setError('')
     try {
-      const savedDraft =
-        runtimeMode === 'override'
-          ? (() => {
-              const hasProfile = Boolean(draft.runtimeProfileId?.trim())
-              const norm = hasProfile
-                ? { model: draft.model.trim(), reasoningEffort: draft.reasoningEffort.trim() }
-                : normalizeModelAndEffort(
-                    overrideRuntime,
-                    models,
-                    draft.model,
-                    draft.reasoningEffort,
-                  )
-              return {
-                ...draft,
-                runtimeMode: 'override' as const,
-                agentPreset: overridePreset,
-                runtimeProfileId: draft.runtimeProfileId?.trim() ?? '',
-                model: norm.model,
-                reasoningEffort: norm.reasoningEffort,
-              }
-            })()
-          : {
-              ...draft,
-              runtimeMode: 'inherit' as const,
-              agentPreset: '',
-              runtimeProfileId: '',
-              model: '',
-              reasoningEffort: '',
-            }
       if (runtimeMode === 'override' && concurrencyDraft !== undefined && overridePreset.trim()) {
         const trimmedProfileId = draft.runtimeProfileId?.trim() || undefined
         const savedConcurrency = resolveRuntimeConcurrencyState(
@@ -355,6 +332,9 @@ export function GroupConfigDialog({
           await onProfilesChanged?.()
         }
       }
+      const savedDraft = prepareGroupDraft(
+        { ...draft, runtimeMode, agentPreset: overridePreset }, runtimes, models, profileState.catalogs,
+      )
       const finalDraft =
         savedDraft.collab && (collabCandidates.length > 0 || bot?.status?.botOpenId)
           ? {
@@ -515,7 +495,7 @@ export function GroupConfigDialog({
           runtimeConcurrency={runtimeConcurrency}
           concurrencyDraft={concurrencyDraft}
           onConcurrencyChange={setConcurrencyDraft}
-          profileRevision={profileRevision}
+          profileState={profileState}
           onProfilesChanged={onProfilesChanged}
           onManageProfiles={(rt, pid) =>
             setProfileView({ runtimeId: rt.id, ...(pid ? { initialProfileId: pid } : {}) })

@@ -26,6 +26,8 @@ import { ScheduleNotifier } from '../src/schedule-notifier.js'
 import { SessionCoordinator } from '../src/session-coordinator.js'
 import { handleSlashCommand } from '../src/slash-commands.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { prepareBotDraft, prepareGroupDraft } from '../../ui/src/components/runtime-draft.js'
+import type { BotConfig, GroupConfig, RuntimeOption } from '../../ui/src/types.js'
 import { WorkspaceGrouping } from '../src/workspace-grouping.js'
 
 const tempDirs: string[] = []
@@ -240,6 +242,47 @@ function createRuntimeContext() {
 }
 
 describe('RuntimeCatalog, HTTP API, Slash Commands & ScheduleNotifier profile support', () => {
+  it('clears stored bot and group efforts through their distinct JSON update contracts across reopen', () => {
+    const dir = makeTempDir()
+    const model = 'gpt-6.3-astra'
+    const selection = { agentPreset: 'demo', runtimeProfileId: 'a', model, reasoningEffort: 'ultra' }
+    const runtimes: RuntimeOption[] = [{
+      id: 'demo', providerId: 'demo-cli', kind: 'external', name: 'Demo', description: '',
+      supportsReasoningEffort: true, isDefault: true,
+    }]
+    let store = new LarkBridgeStore(dir)
+    try {
+      const bot = store.upsertBot({
+        ...selection, id: 'demo', name: 'Demo', defaultWorkingDir: dir,
+        larkAppId: 'cli_demo', larkAppSecret: 'test-secret',
+      })
+      const group = store.upsertGroup({
+        ...selection, botId: bot.id, chatId: 'oc_team', runtimeMode: 'override',
+      })
+      expect(store.getBot(bot.id)?.reasoningEffort).toBe('ultra')
+      expect(store.getGroup(bot.id, group.chatId)?.reasoningEffort).toBe('ultra')
+      const botBody = JSON.parse(JSON.stringify(prepareBotDraft(bot as BotConfig, runtimes, [], {
+        'demo::a': [{ id: model, name: 'Astra', reasoningEfforts: ['high'] }],
+      })))
+      const groupBody = JSON.parse(JSON.stringify(prepareGroupDraft(group as GroupConfig, runtimes, [], {
+        'demo::a': [{ id: model, name: 'Astra', reasoningEfforts: [] }],
+      })))
+      expect(botBody).not.toHaveProperty('reasoningEffort')
+      expect(groupBody.reasoningEffort).toBe('')
+      store.upsertBot(botBody)
+      store.upsertGroup(groupBody)
+      store.close()
+      store = new LarkBridgeStore(dir)
+      expect(store.getBot(bot.id)).toMatchObject({ runtimeProfileId: 'a', model })
+      expect(store.getBot(bot.id)?.reasoningEffort).toBeUndefined()
+      expect(store.getGroup(bot.id, group.chatId)).toMatchObject({
+        runtimeMode: 'override', runtimeProfileId: 'a', model, reasoningEffort: '',
+      })
+    } finally {
+      store.close()
+    }
+  })
+
   it('filters exposed profile presets out of base runtime list and writes launch record on mountPreset', async () => {
     const { ctx } = createRuntimeContext()
     const catalog = new RuntimeCatalog(ctx)
