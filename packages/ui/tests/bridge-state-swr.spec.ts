@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({}))
 
-import { configureBridgeTransport, type BridgeConnectionRpcLike } from '../src/api.js'
+import { bridgeApi, configureBridgeTransport, type BridgeConnectionRpcLike } from '../src/api.js'
 import { startVisibilityAwarePolling } from '../src/visibility-poll.js'
 import {
   fetchBridgeAuth,
@@ -10,6 +10,7 @@ import {
   fetchBridgeCockpit,
   fetchBridgeGroups,
   fetchBridgePluginUpdates,
+  fetchBridgeRuntimes,
   getBridgeStoreErrorForTests,
   getBridgeStoreSnapshotForTests,
   prefetchScopeDependencies,
@@ -96,6 +97,33 @@ describe('shared bridge SWR store', () => {
     expect(cockpitCallCount).toBe(1)
     await fetchBridgeCockpit()
     expect(cockpitCallCount).toBe(1)
+  })
+
+  it('returns only the accepted runtime and model pair for late, partial and cached refreshes', async () => {
+    const stale = Promise.withResolvers<Awaited<ReturnType<typeof bridgeApi.runtimeCatalog>>>()
+    const runtimes = [{
+      id: 'demo', name: 'Demo', kind: 'external' as const, description: '',
+      isDefault: true, supportsReasoningEffort: true,
+    }]
+    const models = [{ provider: 'demo-cli', models: [{ id: 'primary', name: 'Primary' }] }]
+    const catalog = vi.spyOn(bridgeApi, 'runtimeCatalog')
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce({ runtimes, exposedPresets: [] })
+      .mockResolvedValueOnce({ runtimes: [], exposedPresets: [] })
+    vi.spyOn(bridgeApi, 'models')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(models)
+      .mockRejectedValueOnce(new Error('models unavailable'))
+
+    const older = fetchBridgeRuntimes(true)
+    const accepted = await fetchBridgeRuntimes()
+    expect(accepted).toEqual({ runtimes, models })
+    stale.resolve({ runtimes: [], exposedPresets: [] })
+    expect(await older).toEqual(accepted)
+    expect(await fetchBridgeRuntimes(true)).toEqual(accepted)
+    expect(await fetchBridgeRuntimes()).toEqual(accepted)
+    expect(getBridgeStoreSnapshotForTests()).toMatchObject(accepted)
+    expect(catalog).toHaveBeenCalledTimes(3)
   })
 
   it('prevents slow non-forced responses from overwriting newer forced refreshes', async () => {

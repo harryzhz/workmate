@@ -24,6 +24,7 @@ export interface ExternalRuntimeSummary {
   readonly providerId: string
   readonly defaultModel: string
   readonly defaultReasoningEffort?: string
+  readonly fallbackEffortsByModel?: Readonly<Record<string, readonly string[]>>
   readonly cliCommandAliases?: readonly string[]
   readonly ambientSessionEnvKeys?: readonly string[]
   readonly autoAuthMethodByEnv?: Readonly<Record<string, string>>
@@ -100,6 +101,9 @@ export function toRuntimeSummary(source: ExternalRuntimeSummary): ExternalRuntim
     providerId: source.providerId,
     defaultModel: source.defaultModel,
     ...(source.defaultReasoningEffort ? { defaultReasoningEffort: source.defaultReasoningEffort } : {}),
+    ...(source.fallbackEffortsByModel
+      ? { fallbackEffortsByModel: structuredClone(source.fallbackEffortsByModel) }
+      : {}),
     ...(source.cliCommandAliases?.length
       ? { cliCommandAliases: [...source.cliCommandAliases] }
       : {}),

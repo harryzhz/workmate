@@ -12,6 +12,7 @@ import {
   Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
+import type { RefreshRuntimes } from '../state.js'
 import type {
   BotRecord,
   CollabTeamConfig,
@@ -180,7 +181,7 @@ function TeamMemberEditorSubview({
   runtimeConcurrency?: RuntimeConcurrencyConfig
   models: readonly ModelGroup[]
   profileRevision: number
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onManageProfiles: (rt: RuntimeOption, initialProfileId?: string) => void
   onBack: () => void
   onClose: () => void
@@ -420,7 +421,7 @@ export function TeamConfigDialog({
     options?: { readonly keepOpen?: boolean },
   ) => Promise<void> | void
   onBindingsChanged: (message?: string) => Promise<void> | void
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
 }) {
   const [section, setSection] = useState<TeamConfigSection>('basic')
   const [draft, setDraft] = useState<CollabTeamConfig | null>(null)

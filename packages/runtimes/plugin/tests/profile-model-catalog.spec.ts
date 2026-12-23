@@ -9,6 +9,7 @@ import { ExternalCatalogLlmAdapter } from '../src/catalog-adapter.js'
 import { createAcpRuntime } from '../src/runtime/acp-runtime.js'
 import { createCodexRuntime } from '../src/runtime/codex-runtime.js'
 import { resolveRuntimeSpecs } from '../src/runtime/config.js'
+import { createExternalRuntimeRegistry } from '../src/runtime/registry.js'
 import {
   isCustomProxyBaseUrl,
   prepareIsolatedCodexProbeEnv,
@@ -637,6 +638,35 @@ describe('Codex GPT reasoning efforts', () => {
     ['gpt-6-luna', throughMax],
     ['gpt-5.6-luna', throughMax],
   ])
+
+  it('publishes effort hints separately when an isolated probe omits the selected model', async () => {
+    const home = makeTempDir('codex-cold-')
+    const configFile = join(home, 'cold.config.toml')
+    const model = 'gpt-6.3-astra'
+    writeFileSync(configFile, `model_provider = "openai"\nmodel = "${model}"\n`)
+    const probe = vi.spyOn(CodexRuntimeClient, 'probeModels').mockResolvedValue([
+      { id: 'gpt-6.2-sol', name: 'Sol', isDefault: true, supportedReasoningEfforts: ['low'] },
+    ])
+    const registry = createExternalRuntimeRegistry([], { dataDir: home, enableDiscovery: false })
+    try {
+      const runtime = registry.list().find((r) => r.id === 'codex')!
+      const catalog = await registry.resolve('codex')!.probeModels({
+        id: 'cold', runtimeId: 'codex', name: 'Cold', source: 'user', configFile,
+        env: { CODEX_HOME: home, OPENAI_BASE_URL: 'https://api.openai.com/v1' },
+      })
+      expect(probe).toHaveBeenCalledTimes(1)
+      expect(catalog.map((entry) => entry.id)).toEqual(['gpt-6.2-sol'])
+      expect(catalog[0]?.reasoningEfforts).toEqual(['low'])
+      expect(runtime.fallbackEffortsByModel).toEqual(Object.fromEntries(expected))
+      expect(registry.get('trae')?.fallbackEffortsByModel).toBeUndefined()
+      expect(resolveRuntimeModelSelection({
+        provider: runtime.providerId, runtimeDefaultModel: runtime.defaultModel, hasProfile: true,
+        catalog, matched: { model, reasoningEffort: 'ultra' },
+      })).toMatchObject({ model, reasoningEffort: 'ultra' })
+    } finally {
+      await registry.dispose()
+    }
+  })
 
   it('keeps the offline catalog limited to the original two Sol entries', async () => {
     const adapter = new ExternalCatalogLlmAdapter({

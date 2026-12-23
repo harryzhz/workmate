@@ -7,6 +7,7 @@ import {
   Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
+import type { RefreshRuntimes } from '../state.js'
 import type {
   AuthStatusPayload,
   BotRecord,
@@ -60,7 +61,7 @@ export function CreateTeamDialog({
   onOpenAuth: () => void
   onCreated: (message: string) => Promise<void>
   onOpenTeam?: (teamId: string) => void
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
 }) {
   const [templateId, setTemplateId] = useState('')
   const [maxHops, setMaxHops] = useState<number>()

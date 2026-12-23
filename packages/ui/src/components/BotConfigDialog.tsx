@@ -14,7 +14,7 @@ import {
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { bridgeApi } from '../api.js'
-import { fetchBridgeGroups } from '../state.js'
+import { fetchBridgeGroups, type RefreshRuntimes } from '../state.js'
 import {
   ACCESS_MODES,
   buildPresetTierRouting,
@@ -54,10 +54,11 @@ import type {
   SubstituteTarget,
   TriageDefaultsPayload,
 } from '../types.js'
+import { prepareBotDraft, resolveDraftModel, useDraftCatalogs } from './runtime-draft.js'
 import { AgentRuntimeFields } from './AgentRuntimeFields.js'
 import { BotCardCallbackSetting } from './BotCardCallbackSetting.js'
 import { ChatSearchPicker } from './ChatSearchPicker.js'
-import { resolveRuntimeConcurrencyState } from './RuntimeConcurrencyField.js'
+import { saveRuntimeConcurrency } from './RuntimeConcurrencyField.js'
 import { ConfigDialog, type ConfigSection } from './ConfigDialog.js'
 import { DirectoryField, DirectoryPickerPanel } from './DirectoryPickerModal.js'
 import { ExperimentalSection } from './ExperimentalSection.js'
@@ -393,7 +394,7 @@ export function BotConfigDialog({
   onAutoCreated: () => Promise<void>
   onExistingImported: (botName: string, eventSync?: BaselineEventSyncResult) => Promise<void>
   onRefresh: () => Promise<void>
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onAuthUpdated: () => Promise<void>
   onOpenAuth: () => void
   onOpenSession?: (sessionId: string) => void
@@ -418,6 +419,7 @@ export function BotConfigDialog({
   const liveDreamState = bots.find((b) => b.id === target.id)?.dreamState
   return (
     <EditBotDialog
+      key={target.id}
       target={target}
       liveDreamState={liveDreamState}
       groups={groups}
@@ -544,7 +546,7 @@ function CreateBotDialog({
   onSave: (config: BotConfig, existingId: string | null) => Promise<void>
   onAutoCreated: () => Promise<void>
   onExistingImported: (botName: string, eventSync?: BaselineEventSyncResult) => Promise<void>
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onAuthUpdated: () => Promise<void>
 }) {
   const [createMode, setCreateMode] = useState<'auto' | 'existing'>('auto')
@@ -566,7 +568,7 @@ function CreateBotDialog({
   const isOpAuthenticated = Boolean(opAuth?.authenticated)
   const opState = useOpenPlatformAppsState(isOpAuthenticated, onAuthUpdated)
   const patch = (p: Partial<BotConfig>) => setDraft((prev) => ({ ...prev, ...p }))
-  const runtime = runtimes.find((r) => r.id === draft.agentPreset)
+  const profileState = useDraftCatalogs(draft, undefined, runtimes, models, profileRevision)
   const profileViewRuntime = profileView ? runtimes.find((r) => r.id === profileView.runtimeId) : undefined
 
   useEffect(() => {
@@ -640,10 +642,7 @@ function CreateBotDialog({
 
   const handlePrimarySubmit = async () => {
     setError('')
-    const hasProfile = Boolean(draft.runtimeProfileId?.trim())
-    const norm = hasProfile
-      ? { model: draft.model?.trim() ?? '', reasoningEffort: draft.reasoningEffort?.trim() ?? '' }
-      : normalizeModelAndEffort(runtime, models, draft.model, draft.reasoningEffort)
+    const normalized = prepareBotDraft(draft, runtimes, models, profileState.catalogs)
     if (createMode === 'auto') {
       if (!draft.name.trim() || !draft.defaultWorkingDir.trim()) {
         setError('请填写数字伙伴名称与工作目录')
@@ -659,9 +658,9 @@ function CreateBotDialog({
           workspaceName: draft.workspaceName.trim(),
           defaultWorkingDir: draft.defaultWorkingDir.trim(),
           agentPreset: draft.agentPreset,
-          ...(draft.runtimeProfileId?.trim() ? { runtimeProfileId: draft.runtimeProfileId.trim() } : {}),
-          ...(norm.model ? { model: norm.model } : {}),
-          ...(norm.reasoningEffort ? { reasoningEffort: norm.reasoningEffort } : {}),
+          ...(normalized.runtimeProfileId ? { runtimeProfileId: normalized.runtimeProfileId } : {}),
+          ...(normalized.model ? { model: normalized.model } : {}),
+          ...(normalized.reasoningEffort ? { reasoningEffort: normalized.reasoningEffort } : {}),
         })
         setAutoJob(job)
       } catch (err) {
@@ -688,9 +687,9 @@ function CreateBotDialog({
           workspaceName: draft.workspaceName.trim(),
           defaultWorkingDir: draft.defaultWorkingDir.trim(),
           agentPreset: draft.agentPreset,
-          ...(draft.runtimeProfileId?.trim() ? { runtimeProfileId: draft.runtimeProfileId.trim() } : {}),
-          ...(norm.model ? { model: norm.model } : {}),
-          ...(norm.reasoningEffort ? { reasoningEffort: norm.reasoningEffort } : {}),
+          ...(normalized.runtimeProfileId ? { runtimeProfileId: normalized.runtimeProfileId } : {}),
+          ...(normalized.model ? { model: normalized.model } : {}),
+          ...(normalized.reasoningEffort ? { reasoningEffort: normalized.reasoningEffort } : {}),
           ...(syncBaselineEvents ? { syncBaselineEvents: true } : {}),
         })
         await onExistingImported(res.bot.name, res.eventSync)
@@ -715,21 +714,17 @@ function CreateBotDialog({
     setSaving(true)
     try {
       const resolvedId = draft.id.trim() || generateFallbackBotId(draft.name, draft.larkAppId)
-      const cleanProfileId = draft.runtimeProfileId?.trim() ?? ''
       await onSave(
         {
-          ...draft,
+          ...normalized,
           id: resolvedId,
-          runtimeProfileId: cleanProfileId || undefined,
-          model: norm.model || undefined,
-          reasoningEffort: norm.reasoningEffort || undefined,
           router: {
-            ...draft.router,
+            ...normalized.router,
             tierRouting: buildDefaultNewBotTierRoutingConfig(
               runtimes,
               draft.agentPreset,
-              cleanProfileId,
-              norm.model || '',
+              normalized.runtimeProfileId ?? '',
+              normalized.model || '',
             ),
           },
         },
@@ -986,7 +981,7 @@ function CreateBotDialog({
           }}
           runtimes={runtimes}
           models={models}
-          profileRevision={profileRevision}
+          profileState={profileState}
           onProfilesChanged={onProfilesChanged}
           onManageProfiles={(rt, pid) =>
             setProfileView({ runtimeId: rt.id, ...(pid ? { initialProfileId: pid } : {}) })
@@ -1060,7 +1055,7 @@ function EditBotDialog({
   onClose: () => void
   onSave: (config: BotConfig, existingId: string | null) => Promise<void>
   onSynced: () => Promise<void>
-  onProfilesChanged?: () => Promise<void>
+  onProfilesChanged?: RefreshRuntimes
   onOpenAuth: () => void
   onOpenSession?: (sessionId: string) => void
 }) {
@@ -1122,7 +1117,10 @@ function EditBotDialog({
   }, [liveDreamState, target])
 
   const patch = (p: Partial<BotConfig>) => setDraft((prev) => ({ ...prev, ...p }))
-  const runtime = runtimes.find((r) => r.id === draft.agentPreset)
+  const profileState = useDraftCatalogs(
+    draft, draft.router.enabled ? draft.router.tierRouting : undefined, runtimes, models, profileRevision,
+  )
+  const primary = resolveDraftModel(draft, runtimes, models, profileState.catalogs)
   const profileViewRuntime = profileView ? runtimes.find((r) => r.id === profileView.runtimeId) : undefined
 
   const save = async () => {
@@ -1135,34 +1133,14 @@ function EditBotDialog({
     setSaving(true)
     setError('')
     try {
-      const hasProfile = Boolean(draft.runtimeProfileId?.trim())
-      const norm = hasProfile
-        ? { model: draft.model?.trim() ?? '', reasoningEffort: draft.reasoningEffort?.trim() ?? '' }
-        : normalizeModelAndEffort(runtime, models, draft.model, draft.reasoningEffort)
       const hasSignature = Boolean(draft.signature.trim())
       const showModel = Boolean(draft.replyFooterEnabled && draft.replyFooterModel)
-      const trimmedProfileId = draft.runtimeProfileId?.trim() || undefined
-      if (concurrencyDraft !== undefined && draft.agentPreset.trim()) {
-        const savedConcurrency = resolveRuntimeConcurrencyState(
-          runtimeConcurrency,
-          draft.agentPreset,
-          trimmedProfileId,
-        ).customLimit
-        if (concurrencyDraft !== savedConcurrency) {
-          await bridgeApi.setRuntimeConcurrency({
-            runtimeId: draft.agentPreset.trim(),
-            ...(trimmedProfileId ? { profileId: trimmedProfileId } : {}),
-            maxConcurrent: concurrencyDraft,
-          })
-          await onProfilesChanged?.()
-        }
-      }
+      const refreshed = concurrencyDraft === undefined
+        ? undefined
+        : await saveRuntimeConcurrency(draft, concurrencyDraft, runtimeConcurrency, onProfilesChanged)
       await onSave(
         {
-          ...draft,
-          runtimeProfileId: trimmedProfileId,
-          model: norm.model || undefined,
-          reasoningEffort: norm.reasoningEffort || undefined,
+          ...prepareBotDraft(draft, ...profileState.forSave(refreshed)),
           replyFooterSignature: hasSignature,
           replyFooterEnabled: showModel || hasSignature,
         },
@@ -1389,7 +1367,7 @@ function EditBotDialog({
             concurrency={runtimeConcurrency}
             concurrencyDraft={concurrencyDraft}
             onConcurrencyChange={setConcurrencyDraft}
-            profileRevision={profileRevision}
+            profileState={profileState}
             onProfilesChanged={onProfilesChanged}
             onManageProfiles={(rt, pid) =>
               setProfileView({ runtimeId: rt.id, ...(pid ? { initialProfileId: pid } : {}) })
@@ -1425,6 +1403,7 @@ function EditBotDialog({
 
           {draft.router.enabled && (
             <TriageConfigFields
+              profileState={profileState}
               value={draft.router}
               runtimes={runtimes}
               models={models}
@@ -1523,10 +1502,9 @@ function EditBotDialog({
           botId={existingId}
           experimental={draft.experimental}
           dreamState={localDreamState}
-          runtime={runtimes.find((r) => r.id === draft.agentPreset)}
-          runtimeProfileId={draft.runtimeProfileId}
-          models={models}
-          botModel={draft.model}
+          runtime={primary.runtime}
+          models={primary.models}
+          botModel={primary.normalized.model}
           onChange={(experimental) => patch({ experimental })}
           onOpenSession={(sid) => {
             onClose()

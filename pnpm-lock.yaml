@@ -190,6 +190,9 @@ importers:
       '@deepseek-ai/dsh-client-ui-primitives':
         specifier: 0.2.3-alpha.3
         version: 0.2.3-alpha.3(@deepseek-ai/cordis@4.2.0-alpha.2)
+      '@mixmark-io/domino':
+        specifier: 2.2.0
+        version: 2.2.0
       '@types/react':
         specifier: ~19.3.0
         version: 19.3.3

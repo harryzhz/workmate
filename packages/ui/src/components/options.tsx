@@ -141,6 +141,20 @@ export function effectiveDefaultModel(
   return catalog.find((m) => m.isDefault)?.id ?? catalog[0]?.id ?? configured
 }
 
+function modelEffortMetadata(
+  runtime: RuntimeOption | undefined,
+  catalog: readonly CatalogModelItem[],
+  model: string,
+) {
+  const key = model.toLowerCase()
+  const hints = runtime?.fallbackEffortsByModel
+  const fallback = hints && Object.hasOwn(hints, key) ? hints[key] : undefined
+  // A proxy may preserve different casing for a known ID. Its limits still win.
+  const entry = catalog.find((m) => m.id === model)
+    ?? (fallback && catalog.find((m) => m.id.toLowerCase() === key))
+  return { entry, fallback }
+}
+
 /**
  * Splits legacy pre-multiplied model IDs (e.g. `gemini-4-neon-xhigh`) into
  * `{ model: 'gemini-4-neon', reasoningEffort: 'xhigh' }` and clamps unsupported
@@ -165,14 +179,9 @@ export function normalizeModelAndEffort(
   }
 
   const effectiveModelId = model || effectiveDefaultModel(runtime, models)
-  const modelEntry = effectiveModelId ? catalog.find((m) => m.id === effectiveModelId) : undefined
-  if (modelEntry?.reasoningEfforts !== undefined) {
-    if (modelEntry.reasoningEfforts.length === 0) {
-      reasoningEffort = ''
-    } else if (reasoningEffort && !modelEntry.reasoningEfforts.includes(reasoningEffort)) {
-      reasoningEffort = ''
-    }
-  }
+  const { entry } = modelEffortMetadata(runtime, catalog, effectiveModelId)
+  // Hints populate the menu only. A partial probe must not clear a saved choice.
+  if (entry?.reasoningEfforts && !entry.reasoningEfforts.includes(reasoningEffort)) reasoningEffort = ''
 
   return { model, reasoningEffort }
 }
@@ -295,26 +304,29 @@ export function reasoningEffortOptions(
   currentEffort: string,
 ): { supported: boolean; options: SelectOption<string>[] } {
   const catalog = catalogModelsForRuntime(runtime, models)
-  const effectiveModelId = selectedModel.trim() || effectiveDefaultModel(runtime, models)
-  const modelEntry = effectiveModelId ? catalog.find((m) => m.id === effectiveModelId) : undefined
+  const selected = selectedModel.trim()
+  const { entry, fallback } = modelEffortMetadata(
+    runtime, catalog, selected || effectiveDefaultModel(runtime, models),
+  )
+  const declared = entry?.reasoningEfforts
 
-  if (modelEntry?.reasoningEfforts !== undefined && modelEntry.reasoningEfforts.length === 0) {
+  if (declared?.length === 0) {
     return {
       supported: false,
       options: [{ value: '', label: '模型内置（不支持调节）' }],
     }
   }
 
-  const allowedIds = modelEntry?.reasoningEfforts ?? DEFAULT_EFFORT_VALUES
-  const defaultHint = modelEntry?.defaultEffort
-    ? `模型默认（${effortDisplayLabel(modelEntry.defaultEffort)}）`
+  const allowedIds = declared ?? (selected ? fallback : undefined) ?? DEFAULT_EFFORT_VALUES
+  const defaultHint = entry?.defaultEffort
+    ? `模型默认（${effortDisplayLabel(entry.defaultEffort)}）`
     : '模型默认'
 
   const options: SelectOption<string>[] = [
     { value: '', label: defaultHint },
     ...allowedIds.map((id) => ({ value: id, label: effortDisplayLabel(id) })),
   ]
-  if (currentEffort && !options.some((o) => o.value === currentEffort)) {
+  if (!declared && currentEffort && !options.some((o) => o.value === currentEffort)) {
     options.push({ value: currentEffort, label: effortDisplayLabel(currentEffort) })
   }
   return { supported: true, options }
